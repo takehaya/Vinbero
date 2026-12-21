@@ -2809,11 +2809,14 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	defer func() { m.resyncBum(touched...) }() // after the unlock below
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
-	var prev HeadendEntry
-	if m.objs.HeadendL2Map.Lookup(key, &prev) == nil && prev.BdId != entry.BdId {
+	prevBD, err := m.headendL2BDLocked(key)
+	if err != nil {
+		return err
+	}
+	if prevBD != 0 && prevBD != entry.BdId {
 		// The AC left its old BD, rebuilt first: until then its devmaps
 		// still send that BD's BUM to the AC.
-		touched = []uint16{prev.BdId, entry.BdId}
+		touched = []uint16{prevBD, entry.BdId}
 	}
 	var ext BpfHeadendL2ExtVal
 	hadESI := m.objs.HeadendL2ExtMap.Lookup(key, &ext) == nil
@@ -2862,14 +2865,31 @@ func (m *MapOperations) DeleteHeadendL2(ifindex uint32, vlanID uint16) error {
 // there was none). The caller holds headendL2Lifecycle and owes the BD a
 // settleBdLocalEsi and a resyncBum.
 func (m *MapOperations) deleteHeadendL2Locked(key *HeadendL2Key) (uint16, error) {
-	var prev HeadendEntry
-	if err := m.objs.HeadendL2Map.Lookup(key, &prev); err != nil {
-		prev.BdId = 0
+	bd, err := m.headendL2BDLocked(key)
+	if err != nil {
+		return 0, err
 	}
 	if err := m.objs.HeadendL2Map.Delete(key); err != nil {
 		return 0, fmt.Errorf("failed to delete headend L2 entry: %w", err)
 	}
 	_ = m.objs.HeadendL2ExtMap.Delete(key)
+	return bd, nil
+}
+
+// headendL2BDLocked returns the BD of the headend_l2 entry at key, 0 when
+// there is none. A read that fails otherwise is an error, and the caller
+// changes nothing: going on, it would not rebuild the BD the entry was in,
+// whose devmaps would keep sending to the AC. The caller holds
+// headendL2Lifecycle.
+func (m *MapOperations) headendL2BDLocked(key *HeadendL2Key) (uint16, error) {
+	var prev HeadendEntry
+	err := m.objs.HeadendL2Map.Lookup(key, &prev)
+	switch {
+	case errors.Is(err, ebpf.ErrKeyNotExist):
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("failed to read headend L2 entry: %w", err)
+	}
 	return prev.BdId, nil
 }
 

@@ -1,8 +1,10 @@
 package bpf
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
@@ -157,5 +159,40 @@ func TestFlushHeadendL2(t *testing.T) {
 	n, err := h.mapOps.FlushHeadendL2()
 	if err != nil || n != 2 {
 		t.Fatalf("FlushHeadendL2 = %d, %v; want 2, nil", n, err)
+	}
+}
+
+// A headend_l2 change whose read of the entry fails (other than not found)
+// changes nothing: going on without the entry's BD, it would not rebuild
+// the BD the AC left, whose devmaps would keep sending to it.
+func TestHeadendL2ChangeStopsWhenTheEntryCannotBeRead(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	bad, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: h.objs.HeadendL2Map.KeySize(), ValueSize: 4, MaxEntries: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bad.Close() })
+	key := buildHeadendL2Key(12, 0)
+	if err := bad.Put(key, uint32(100)); err != nil {
+		t.Fatal(err)
+	}
+	o := *h.objs
+	o.HeadendL2Map = bad
+	m := NewMapOperations(&o)
+	if err := m.DeleteHeadendL2(12, 0); err == nil || !strings.HasPrefix(err.Error(), "failed to read headend L2 entry") {
+		t.Errorf("DeleteHeadendL2 = %v, want the read's error", err)
+	}
+	var v uint32
+	if err := bad.Lookup(key, &v); err != nil {
+		t.Errorf("the entry was deleted: %v", err)
+	}
+	if n, err := m.DeleteHeadendL2Where(func(uint32) bool { return true }); n != 0 || err == nil {
+		t.Errorf("DeleteHeadendL2Where = %d, %v; want 0 and an error", n, err)
+	}
+	if err := bad.Lookup(key, &v); err != nil {
+		t.Errorf("the entry was deleted: %v", err)
+	}
+	if err := m.CreateHeadendL2(12, 0, headendL2TestEntry(200), [ESILen]byte{}); err == nil || !strings.HasPrefix(err.Error(), "failed to read headend L2 entry") {
+		t.Errorf("CreateHeadendL2 = %v, want the read's error", err)
 	}
 }
