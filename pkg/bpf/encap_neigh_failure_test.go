@@ -694,3 +694,36 @@ func TestEncapNeighKeeperReprobesAnIdleNexthop(t *testing.T) {
 		t.Errorf("marked %v after the carrier came back, want %s re-probed", nt.sets, key)
 	}
 }
+
+// An entry a route left that the carrier loss flushed is made again when the
+// carrier comes back, so that it is resolved through the release grace: a
+// route that takes it back finds it ready.
+func TestEncapNeighKeeperRemakesAFlushedIdleNexthop(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // the route leaves fe80::1 on 2
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	delete(nt.entries, key) // the carrier loss flushed it
+	delete(nt.ours, key)
+	k.carrierUp(2)
+	nt.sets = nil
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+		t.Errorf("marked %v; want the flushed %s made again as the keeper's", nt.sets, key)
+	}
+	if _, owned := k.owned[key]; !owned {
+		t.Error("the keeper does not own the entry it made again")
+	}
+}

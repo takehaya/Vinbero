@@ -1612,8 +1612,10 @@ func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 // remarkIdleLocked runs the carrier re-probe of the devices in relink over the
 // owned entries no destination uses now: a route that takes one back within
 // the release grace finds it managed and would not re-probe it. One that is
-// gone or no longer managed is left: it is not wanted. A device whose re-probe
-// failed goes into failedDevs.
+// gone or no longer managed (the carrier loss flushed it) is made again, so
+// that it is resolved through the grace like the others; one someone else
+// made since is no longer the keeper's. A device whose re-probe failed goes
+// into failedDevs.
 func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relink, failedDevs map[uint32]struct{}) []error {
 	var errs []error
 	for key, t := range k.owned {
@@ -1622,7 +1624,14 @@ func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relin
 		if !up || used {
 			continue
 		}
-		if _, err := k.remark(t); err != nil {
+		gone, err := k.remark(t)
+		if err == nil && gone {
+			var mine bool
+			if mine, err = k.makeManaged(t); err == nil && !mine {
+				delete(k.owned, key)
+			}
+		}
+		if err != nil {
 			errs = append(errs, err)
 			failedDevs[t.Ifindex] = struct{}{}
 		}
