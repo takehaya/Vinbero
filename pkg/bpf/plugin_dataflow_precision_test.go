@@ -104,6 +104,55 @@ func TestPluginFlow_PointerDifferenceIsNumber(t *testing.T) {
 	wantRefused(t, prog(asm.Sub.Imm(asm.R8, 4)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
 }
 
+// A pointer minus a number that is not known still points into its map: only
+// a pointer minus a pointer is a number, and no store goes through a number.
+// The number here is read from the context, and once more cut to 0..7.
+func TestPluginFlow_PointerMinusUnknownNumber(t *testing.T) {
+	prog := func(mapName string, number ...asm.Instruction) *ebpf.ProgramSpec {
+		return plugin(concat(
+			append(asm.Instructions{asm.LoadMem(asm.R8, asm.R1, 4, asm.Word)}, number...),
+			lookupKeyAt(asm.R7, mapName, "out", -8),
+			asm.Instructions{
+				asm.Add.Imm(asm.R7, 8),
+				asm.Sub.Reg(asm.R7, asm.R8),
+				asm.StoreImm(asm.R7, 0, 1, asm.Byte),
+			}))
+	}
+	wantAccepted(t, prog("plugin_counter_map"))
+	wantAccepted(t, prog("plugin_counter_map", asm.And.Imm(asm.R8, 7)))
+	wantRefused(t, prog("tailcall_ctx_map", asm.And.Imm(asm.R8, 7)), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// A helper that writes the stack writes as many bytes as its length argument
+// says, and leaves a pointer spilled above them as it was. With a length that
+// reaches the pointer, or one that is not known, the store through what is
+// read back is not resolved.
+func TestPluginFlow_HelperOutputEndsAtItsLength(t *testing.T) {
+	prog := func(length ...asm.Instruction) *ebpf.ProgramSpec {
+		return plugin(concat(
+			asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1)},
+			lookupKeyAt(asm.R6, "plugin_counter_map", "out", -8),
+			asm.Instructions{
+				asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
+				asm.Mov.Reg(asm.R1, asm.R9),
+				asm.Mov.Imm(asm.R2, 0),
+				asm.Mov.Reg(asm.R3, asm.RFP),
+				asm.Add.Imm(asm.R3, -16),
+			},
+			length,
+			asm.Instructions{
+				asm.FnXdpLoadBytes.Call(),
+				asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+				asm.StoreImm(asm.R3, 0, 1, asm.Word),
+			}))
+	}
+	wantAccepted(t, prog(asm.Mov.Imm(asm.R4, 4)))
+	wantAccepted(t, prog(asm.Mov.Imm(asm.R4, 8)))
+	wantRefused(t, prog(asm.Mov.Imm(asm.R4, 9)), nil, "could not be resolved")
+	wantRefused(t, prog(asm.LoadMem(asm.R4, asm.R9, 4, asm.Word), asm.And.Imm(asm.R4, 7), asm.Add.Imm(asm.R4, 1)),
+		nil, "could not be resolved")
+}
+
 // Where a lookup's result compares equal to 0, a copy of it in a slot is 0 as
 // well, and adds nothing to a pointer.
 func TestPluginFlow_NullCheckAppliesToSpilledCopy(t *testing.T) {
@@ -117,6 +166,31 @@ func TestPluginFlow_NullCheckAppliesToSpilledCopy(t *testing.T) {
 				asm.FnMapLookupElem.Call(),
 				asm.StoreMem(asm.RFP, -8, asm.R0, asm.DWord),
 				miss.Imm(asm.R0, 0, "out"),
+			},
+			lookupKeyAt(asm.R7, "plugin_counter_map", "out", -16),
+			asm.Instructions{
+				asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+				asm.Add.Reg(asm.R7, asm.R3),
+				asm.StoreImm(asm.R7, 0, 1, asm.Byte),
+			}))
+	}
+	wantAccepted(t, prog(asm.JNE))
+	wantRefused(t, prog(asm.JEq), ErrPluginROWrite, "sid_aux_map")
+}
+
+// The comparison with 0 tells the same with 0 in the destination register.
+func TestPluginFlow_NullCheckEitherWayRound(t *testing.T) {
+	prog := func(miss asm.JumpOp) *ebpf.ProgramSpec {
+		return plugin(concat(
+			asm.Instructions{
+				clearSlot(-16),
+				asm.LoadMapPtr(asm.R1, 0).WithReference("sid_aux_map"),
+				asm.Mov.Reg(asm.R2, asm.RFP),
+				asm.Add.Imm(asm.R2, -16),
+				asm.FnMapLookupElem.Call(),
+				asm.StoreMem(asm.RFP, -8, asm.R0, asm.DWord),
+				asm.Mov.Imm(asm.R8, 0),
+				miss.Reg(asm.R8, asm.R0, "out"),
 			},
 			lookupKeyAt(asm.R7, "plugin_counter_map", "out", -16),
 			asm.Instructions{
@@ -229,6 +303,15 @@ func TestPluginFlow_CallbacksStayApart(t *testing.T) {
 	}
 	wantAccepted(t, prog("plugin_counter_map"))
 	wantRefused(t, prog("sid_aux_map"), ErrPluginROWrite, "sid_aux_map")
+	// Both of the two are the first call's: either writing its value is
+	// refused.
+	writeValue := func(name string) asm.Instructions {
+		return asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word).WithSymbol(name), asm.Mov.Imm(asm.R0, 0), asm.Return()}
+	}
+	wantRefused(t, plugin(concat(choose, forEach("plugin_counter_map", "bump")), writeValue("read_a"), readValue("read_b"), bumpValue),
+		ErrPluginROWrite, "sid_aux_map")
+	wantRefused(t, plugin(concat(choose, forEach("plugin_counter_map", "bump")), readValue("read_a"), writeValue("read_b"), bumpValue),
+		ErrPluginROWrite, "sid_aux_map")
 }
 
 // A function that returns the address of a callback is followed to its return

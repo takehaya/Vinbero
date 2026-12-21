@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -137,7 +138,7 @@ func (m *flowMachine) covers(o origin, v flowValue) bool {
 	}
 	switch v.kind {
 	case flowScalar:
-		return o.flags&originOther != 0 || o.flags&originNumber != 0 && int64(o.num) == v.num
+		return o.flags&(originOther|originScalar) != 0 || o.flags&originNumber != 0 && int64(o.num) == v.num
 	case flowCtx:
 		return o.flags&originOther != 0
 	case flowMap:
@@ -302,6 +303,17 @@ func (m *flowMachine) call(pc int, regs *[flowRegisters]flowValue) flowValue {
 		for range m.r.Intn(3) {
 			m.callback(callback.n, mapArg, mapArg, mapArg, m.read(ctx))
 		}
+	case asm.FnXdpLoadBytes:
+		// It writes R4 bytes from R3 on, or fails without writing.
+		buf, size := regs[asm.R3], regs[asm.R4]
+		if buf.kind != flowStack || size.kind != flowScalar || size.num <= 0 {
+			stop()
+		}
+		if m.r.Intn(4) > 0 {
+			for b := range size.num {
+				*m.slot(buf, int16(b), asm.Byte) = m.anyNumber()
+			}
+		}
 	}
 	return m.anyNumber()
 }
@@ -375,6 +387,10 @@ func (m *flowMachine) store(in *asm.Instruction, regs *[flowRegisters]flowValue)
 }
 
 func (m *flowMachine) arithmetic(in *asm.Instruction, regs *[flowRegisters]flowValue) {
+	if in.OpCode.ALUOp() == asm.Swap {
+		regs[in.Dst] = m.swap(in, m.read(regs[in.Dst]))
+		return
+	}
 	src := scalar(int64(int32(in.Constant)))
 	if in.OpCode.Source() == asm.RegSource {
 		src = m.read(regs[in.Src])
@@ -483,6 +499,49 @@ func (m *flowMachine) compute(in *asm.Instruction, dst, src int64) flowValue {
 	return scalar(int64(r))
 }
 
+// swap returns what the byte-order instruction in makes of v: the number whose
+// bytes in the host's order are those of v in the order in names (the
+// other order for the swap of an ALU64 instruction), as many as its width.
+// The kernel makes a number of a pointer too.
+func (m *flowMachine) swap(in *asm.Instruction, v flowValue) flowValue {
+	if v.kind != flowScalar {
+		return m.anyNumber()
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if in.OpCode.Source() == asm.RegSource {
+		order = binary.BigEndian
+	}
+	if in.OpCode.Class() == asm.ALU64Class {
+		order = binary.BigEndian
+		if binary.NativeEndian.Uint16([]byte{0, 1}) == 1 {
+			order = binary.LittleEndian
+		}
+	}
+	b := make([]byte, 8)
+	switch in.Constant {
+	case 16:
+		order.PutUint16(b, uint16(v.num))
+		return scalar(int64(binary.NativeEndian.Uint16(b)))
+	case 32:
+		order.PutUint32(b, uint32(v.num))
+		return scalar(int64(binary.NativeEndian.Uint32(b)))
+	case 64:
+		order.PutUint64(b, uint64(v.num))
+		return scalar(int64(binary.NativeEndian.Uint64(b)))
+	}
+	stop()
+	return flowValue{}
+}
+
+// randomSwap is a byte-order instruction of a random kind and width.
+func randomSwap(r *rand.Rand, dst asm.Register) asm.Instruction {
+	size := []asm.Size{asm.Half, asm.Word, asm.DWord}[r.Intn(3)]
+	if r.Intn(3) == 0 {
+		return asm.BSwap(dst, size)
+	}
+	return asm.HostTo([]asm.Endianness{asm.LE, asm.BE}[r.Intn(2)], dst, size)
+}
+
 // shiftKind is 0 for a left shift, 1 for a logical right shift and 2 for an
 // arithmetic one.
 func shiftKind(op asm.ALUOp) int {
@@ -557,6 +616,9 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 			return asm.Instructions{loadFuncPtr(reg(), later())}
 		case 33:
 			return concat(passArgs(r), asm.Instructions{asm.Mov.Imm(asm.R1+asm.Register(r.Intn(3)), int32(r.Intn(2))), callToSymbol(later())})
+		case 34:
+			// A helper that writes the stack as far as its length says.
+			return append(stackArg(asm.R3), asm.Mov.Imm(asm.R4, int32(4*(1+r.Intn(4)))), asm.FnXdpLoadBytes.Call())
 		}
 		return concat(passArgs(r), stackArg(asm.R1+asm.Register(r.Intn(3))), asm.Instructions{callToSymbol(later())})
 	}
@@ -634,6 +696,9 @@ func flowKfuncs(t *testing.T) *ebpf.CollectionSpec {
 // register, which may be one that only gives numbers.
 func randomALU(r *rand.Rand, dst asm.Register) asm.Instruction {
 	ops := []asm.ALUOp{asm.Mul, asm.Or, asm.And, asm.Xor, asm.LSh, asm.RSh, asm.ArSh, asm.Div, asm.Mod, asm.Neg, asm.Add, asm.Sub}
+	if r.Intn(len(ops)+1) == 0 {
+		return randomSwap(r, dst)
+	}
 	op := ops[r.Intn(len(ops))]
 	imm := []int32{0, 1, 2, 3, 31, 32, 63, -1, 0x7fffffff}[r.Intn(9)]
 	var in asm.Instruction
@@ -864,6 +929,22 @@ func TestPluginFlow_FoldsNumbersAsTheKernel(t *testing.T) {
 			}
 		}
 	}
+	// Every byte-order instruction, on numbers whose bytes all differ.
+	for _, in := range []asm.Instruction{
+		asm.HostTo(asm.LE, asm.R1, asm.Half), asm.HostTo(asm.LE, asm.R1, asm.Word), asm.HostTo(asm.LE, asm.R1, asm.DWord),
+		asm.HostTo(asm.BE, asm.R1, asm.Half), asm.HostTo(asm.BE, asm.R1, asm.Word), asm.HostTo(asm.BE, asm.R1, asm.DWord),
+		asm.BSwap(asm.R1, asm.Half), asm.BSwap(asm.R1, asm.Word), asm.BSwap(asm.R1, asm.DWord),
+	} {
+		for _, a := range append(values, 0x0102030405060708, -0x0102030405060708) {
+			st := flowState{}
+			st.regs[asm.R1] = number(a)
+			(&pluginFlow{}).stepALU(&in, &st)
+			got, want := st.regs[asm.R1], m.swap(&in, scalar(a))
+			if !got.isNumber() || got.num != want.num {
+				t.Errorf("%v of %#x: the analysis has %+v, the interpreter %#x", in, a, got, want.num)
+			}
+		}
+	}
 	// A signed division, as cilium/ebpf decodes it, is not folded.
 	for _, in := range []asm.Instruction{asm.SDiv.Reg(asm.R1, asm.R2), asm.SMod.Reg32(asm.R1, asm.R2)} {
 		if foldNumbers(&in, -4, 2).isNumber() {
@@ -965,8 +1046,9 @@ func writesR0(in asm.Instruction) bool {
 
 // exactly reports whether the analysis f of a program with one path has the
 // value v that the run had, and nothing else that matters to the check: a map
-// pointer points into that map only, a stack pointer to that place only, and a
-// number or the context into no map and no place. run is the analysis of the
+// pointer points into that map only, a stack pointer to that place only, both
+// resolved (a store through them is known to go there), and a number or the
+// context into no map and no place. run is the analysis of the
 // program the run was of, whose map numbers v uses.
 func exactly(f, run *pluginFlow, o origin, v flowValue) bool {
 	if v.kind == flowUninit {
@@ -978,10 +1060,10 @@ func exactly(f, run *pluginFlow, o origin, v flowValue) bool {
 	switch v.kind {
 	case flowMap:
 		bit, ok := f.bits[run.names[v.n]]
-		return ok && o.maps == 1<<bit && o.stack == noStack
+		return ok && o.maps == 1<<bit && o.stack == noStack && o.resolved()
 	case flowStack:
 		places, known := f.stacks.places(o.stack)
-		return o.maps == 0 && known && len(places) == 1 && places[0] == stackPlace{frame: 0, off: v.off}
+		return o.maps == 0 && known && len(places) == 1 && places[0] == stackPlace{frame: 0, off: v.off} && o.resolved()
 	}
 	return o.maps == 0 && o.stack == noStack
 }
@@ -1046,6 +1128,11 @@ func TestPluginFlow_ExactOnOnePath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed %d: the path program: %v", seed, err)
 		}
+		if pf.stray != (origin{}) {
+			// A store went to a place the analysis does not know, which it
+			// keeps for every load of the stack, also for those before it.
+			continue
+		}
 		states := flowStates(pf)
 		for k, rec := range trace {
 			if at[k] < 0 {
@@ -1099,6 +1186,8 @@ func randomConstantProgram(r *rand.Rand) asm.Instructions {
 			in = asm.StoreMem(asm.RFP, off(), reg(), asm.DWord)
 		case k == 4:
 			in = asm.LoadMem(reg(), asm.RFP, off(), asm.DWord)
+		case k == 5 && r.Intn(3) == 0:
+			in = randomSwap(r, reg())
 		case k == 5:
 			op := shifts[r.Intn(len(shifts))]
 			in = []asm.Instruction{op.Imm(reg(), int32(r.Intn(64))), op.Imm32(reg(), int32(r.Intn(32)))}[r.Intn(2)]

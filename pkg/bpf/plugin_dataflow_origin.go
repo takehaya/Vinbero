@@ -1,6 +1,9 @@
 package bpf
 
 import (
+	"encoding/binary"
+	"math/bits"
+
 	"github.com/cilium/ebpf/asm"
 )
 
@@ -14,8 +17,14 @@ const (
 	// number, the context, a packet pointer, or a kernel object.
 	originOther
 	// originNumber: the value may be the number num. It is not set beside
-	// originOther, which covers it.
+	// originOther or originScalar, which cover it.
 	originNumber
+	// originScalar: the value may be a number that is not known. It is not
+	// set beside originOther, which covers it. Unlike originOther it says
+	// that the value is no address: the kernel lets no program read or write
+	// memory through a number, so a value that is a pointer into a map or
+	// the stack or such a number is resolved.
+	originScalar
 )
 
 // originID names the value a register or slot holds. Two places of one state
@@ -41,6 +50,7 @@ type origin struct {
 var (
 	otherValue   = origin{flags: originOther}
 	unknownValue = origin{flags: originOther | originUnknown}
+	scalarValue  = origin{flags: originScalar}
 )
 
 // number returns the origin of the constant n.
@@ -96,7 +106,7 @@ func (o origin) equalTo(n int64) origin {
 	case n == 0:
 		o = origin{id: o.id, flags: originNumber}
 	case o.unknown():
-	case o.flags&originOther != 0:
+	case o.flags&(originOther|originScalar) != 0:
 		o.flags, o.num = originNumber, n
 	case o.num != n:
 		return o.withoutNumber()
@@ -138,9 +148,13 @@ func (f *pluginFlow) union(o, p origin) origin {
 		u.id = o.id
 	}
 	if o.flags&p.flags&originNumber != 0 && o.num != p.num {
-		u.flags |= originOther
+		u.flags |= originScalar
 	}
-	if u.flags&originOther != 0 {
+	switch {
+	case u.flags&originOther != 0:
+		u.flags &^= originNumber | originScalar
+		return u
+	case u.flags&originScalar != 0:
 		u.flags &^= originNumber
 		return u
 	}
@@ -174,8 +188,11 @@ func (f *pluginFlow) shift(o origin, delta int64) origin {
 func (f *pluginFlow) blur(o origin) origin {
 	o = o.unnamed()
 	o.stack = f.stacks.blur(o.stack)
-	if o.flags != 0 {
+	switch {
+	case o.flags&(originOther|originUnknown) != 0:
 		o.flags, o.num = o.flags&originUnknown|originOther, 0
+	case o.flags != 0:
+		o.flags, o.num = originScalar, 0
 	}
 	return o
 }
@@ -190,22 +207,30 @@ func (f *pluginFlow) add(o, p origin) origin {
 		return f.shift(p, o.num)
 	}
 	sum := f.blur(f.union(o.pointers(), p.pointers()))
-	if o.maybeScalar() && p.maybeScalar() {
-		sum.flags |= originOther
+	switch {
+	case !o.maybeScalar() || !p.maybeScalar():
+	case (o.flags|p.flags)&originOther != 0:
+		sum = f.union(sum, otherValue)
+	default:
+		sum = f.union(sum, scalarValue)
 	}
 	return sum
 }
 
 // sub returns the value o - p. A pointer minus a number is still that pointer,
-// and a pointer minus a pointer is a number.
+// and a pointer minus a pointer is a number. What originOther covers may be the
+// context or a packet pointer, and o minus one of them is a number too, so it
+// is no address either way.
 func (f *pluginFlow) sub(o, p origin) origin {
 	switch {
 	case p.isNumber():
 		return f.shift(o, -p.num)
 	case !p.maybeScalar():
-		return otherValue
+		return scalarValue
+	case !p.points() && p.flags&originOther == 0:
+		return f.blur(o)
 	}
-	return f.union(otherValue, f.blur(o))
+	return f.union(scalarValue, f.blur(o))
 }
 
 // compareNumbers evaluates the condition of the jump in for the operands a and
@@ -252,7 +277,7 @@ func compareNumbers(in *asm.Instruction, a, b int64) (taken, ok bool) {
 // modulo by 0 keeps a. A shift by the width or more gives a number that is not
 // known, and so does an operation not listed: the signed division and modulo
 // and the sign-extending movs, which cilium/ebpf decodes as asm.SDiv, asm.SMod
-// and asm.MovSX8/16/32, and a byte swap.
+// and asm.MovSX8/16/32. A byte swap has one operand (swapNumber).
 func foldNumbers(in *asm.Instruction, a, b int64) origin {
 	narrow := in.OpCode.Class() == asm.ALUClass
 	x, y, width := uint64(a), uint64(b), uint64(64)
@@ -277,21 +302,57 @@ func foldNumbers(in *asm.Instruction, a, b int64) origin {
 		r = -x
 	case asm.LSh, asm.RSh, asm.ArSh:
 		if y >= width {
-			return otherValue
+			return scalarValue
 		}
 		r = shiftNumber(op, x, y, narrow)
 	case asm.Div, asm.Mod:
 		if in.Offset != 0 {
-			return otherValue
+			return scalarValue
 		}
 		r = divideNumber(op, x, y)
 	default:
-		return otherValue
+		return scalarValue
 	}
 	if narrow {
 		r = uint64(uint32(r))
 	}
 	return number(int64(r))
+}
+
+// hostLittleEndian is the byte order the kernel runs a plugin in.
+var hostLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
+
+// swapNumber returns what the byte-order instruction in (asm.Swap, in.Constant
+// bits wide) makes of the value o. A conversion to the host's byte order only
+// cuts the number to the width; one to the other order, and the unconditional
+// swap of an ALU64 instruction, also reverse its bytes. Whatever o was, the
+// result is a number.
+func swapNumber(in *asm.Instruction, o origin) origin {
+	if !o.isNumber() {
+		return scalarValue
+	}
+	x := uint64(o.num)
+	toBig := in.OpCode.Source() == asm.RegSource // asm.BE
+	reverse := in.OpCode.Class() == asm.ALU64Class || toBig == hostLittleEndian
+	switch in.Constant {
+	case 16:
+		x = uint64(uint16(x))
+		if reverse {
+			x = uint64(bits.ReverseBytes16(uint16(x)))
+		}
+	case 32:
+		x = uint64(uint32(x))
+		if reverse {
+			x = uint64(bits.ReverseBytes32(uint32(x)))
+		}
+	case 64:
+		if reverse {
+			x = bits.ReverseBytes64(x)
+		}
+	default:
+		return scalarValue
+	}
+	return number(int64(x))
 }
 
 func shiftNumber(op asm.ALUOp, x, y uint64, narrow bool) uint64 {

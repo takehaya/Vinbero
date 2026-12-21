@@ -697,12 +697,20 @@ func (f *pluginFlow) branch(i, fn int, st *flowState) error {
 // where it is not, and nil for a side that is never reached.
 func (f *pluginFlow) condition(in *asm.Instruction, st *flowState) (taken, next *flowState) {
 	yes, no := *st, *st
-	dst, src := st.reg(in.Dst), number(int64(int32(in.Constant)))
+	reg, dst, src := in.Dst, st.reg(in.Dst), number(int64(int32(in.Constant)))
 	if in.OpCode.Source() == asm.RegSource {
 		src = st.reg(in.Src)
 	}
-	if relocated(in) || !src.isNumber() {
+	if relocated(in) {
 		return &yes, &no
+	}
+	if !src.isNumber() {
+		if !dst.isNumber() || in.OpCode.Source() != asm.RegSource {
+			return &yes, &no
+		}
+		// An equality holds both ways round, and only an equality is
+		// learnt from below.
+		reg, dst, src = in.Src, src, dst
 	}
 	if dst.isNumber() {
 		if holds, ok := compareNumbers(in, dst.num, src.num); ok && holds {
@@ -723,8 +731,8 @@ func (f *pluginFlow) condition(in *asm.Instruction, st *flowState) (taken, next 
 	default:
 		return &yes, &no
 	}
-	f.refine(equal, in.Dst, func(o origin) origin { return o.equalTo(src.num) })
-	f.refine(different, in.Dst, func(o origin) origin { return o.differentFrom(src.num) })
+	f.refine(equal, reg, func(o origin) origin { return o.equalTo(src.num) })
+	f.refine(different, reg, func(o origin) origin { return o.differentFrom(src.num) })
 	return &yes, &no
 }
 
@@ -830,9 +838,12 @@ func (f *pluginFlow) storeOuter(fn, frame, slot int, value origin) bool {
 	return grew || added
 }
 
-// overwrite records that a call may write numbers to the stack from base on. It
-// does not know how many.
-func (f *pluginFlow) overwrite(st *flowState, fn int, base origin) {
+// overwrite records that a call may write to the stack from base on: size bytes,
+// or as many as there are up to the top of the frame when size is negative.
+// What it writes is any bytes, not only a number: up to Linux 6.18 the
+// verifier takes the memory that bpf_fib_lookup and a few other helpers write
+// for memory they read, and keeps a pointer spilled there.
+func (f *pluginFlow) overwrite(st *flowState, fn int, base origin, size int64) {
 	places, known := f.stacks.places(base.stack)
 	grew := false
 	if !known || base.unknown() {
@@ -840,15 +851,24 @@ func (f *pluginFlow) overwrite(st *flowState, fn int, base origin) {
 	}
 	for _, p := range places {
 		first, _, ok := p.slot(0)
-		if !ok {
+		if !ok || size == 0 {
 			continue
 		}
+		end := flowStackSlots
+		if last, _, ok := p.slot(int16(size - 1)); ok && size > 0 && size <= 8*flowStackSlots {
+			end = last + 1
+		}
 		if p.frame == fn {
-			f.updateSlots(st, first, func(_ int, o origin) origin { return f.union(o, otherValue) })
+			f.updateSlots(st, first, func(i int, o origin) origin {
+				if i >= end {
+					return o
+				}
+				return f.union(o, otherValue)
+			})
 			continue
 		}
 		f.steps += flowStackSlots / 4
-		for slot := first; slot < flowStackSlots; slot++ {
+		for slot := first; slot < end; slot++ {
 			grew = f.storeOuter(fn, p.frame, slot, otherValue) || grew
 		}
 	}
@@ -1269,6 +1289,10 @@ func (f *pluginFlow) stepAtomic(in *asm.Instruction, fn int, st *flowState) {
 // only 64-bit moves, additions and subtractions; the result of anything else
 // is a number.
 func (f *pluginFlow) stepALU(in *asm.Instruction, st *flowState) {
+	if in.OpCode.ALUOp() == asm.Swap {
+		st.setReg(in.Dst, swapNumber(in, st.reg(in.Dst)))
+		return
+	}
 	src := number(int64(int32(in.Constant)))
 	if in.OpCode.Source() == asm.RegSource {
 		src = st.reg(in.Src)
@@ -1277,7 +1301,7 @@ func (f *pluginFlow) stepALU(in *asm.Instruction, st *flowState) {
 	}
 	op := in.OpCode.ALUOp()
 	dst := st.reg(in.Dst)
-	out := otherValue
+	out := scalarValue
 	switch {
 	case op != asm.Mov && dst.isNumber() && src.isNumber():
 		out = foldNumbers(in, dst.num, src.num)
@@ -1334,7 +1358,7 @@ func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 		}
 		for r := asm.R1; r <= asm.R5; r++ {
 			if written.has(r) && (st.regs[r].stack != noStack || st.regs[r].unknown()) {
-				f.overwrite(st, fn, st.regs[r])
+				f.overwrite(st, fn, st.regs[r], helperOutputSize(in, r, st))
 			}
 		}
 		f.applyCallbackWrites(in, fn, st)
