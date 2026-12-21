@@ -83,8 +83,8 @@ COMP_CWORD=$(($# - 1))
 printf -v COMP_LINE '%s ' "$@"
 COMP_LINE=${COMP_LINE% }
 COMP_POINT=${#COMP_LINE}
-if ((BASH_VERSINFO[0] < 4)) && (LC_ALL=C) 2>/dev/null; then
-	COMP_POINT=$(LC_ALL=C; echo "${#COMP_LINE}")
+if ((BASH_VERSINFO[0] < 4)); then
+	COMP_POINT=$(($(printf '%s' "$COMP_LINE" | wc -c)))
 fi
 if [[ -n ${completion_test_after-} ]]; then
 	COMP_WORDS+=($completion_test_after)
@@ -352,12 +352,14 @@ func TestBashTabWithShellSettings(t *testing.T) {
 // 4 can fail this test.
 func TestBashTabAfterAWideCharacter(t *testing.T) {
 	for _, sh := range []testShell{testShells()[0], testShells()[2]} {
-		t.Run(sh.name, func(t *testing.T) {
-			sh.setup = "LC_ALL=C.UTF-8\ncompletion_test_after=--help"
-			if got := pressTab(t, sh, testProg, "--server", "http://例.test", "sid", "de"); !slices.Contains(got, "delete") {
-				t.Errorf("TAB offered %q, want delete among them", got)
-			}
-		})
+		for _, locale := range []string{"LC_ALL=C.UTF-8", "readonly LC_ALL=C.UTF-8"} {
+			t.Run(sh.name+"/"+locale, func(t *testing.T) {
+				sh.setup = locale + "\ncompletion_test_after=--help"
+				if got := pressTab(t, sh, testProg, "--server", "http://例.test", "sid", "de"); !slices.Contains(got, "delete") {
+					t.Errorf("TAB offered %q, want delete among them", got)
+				}
+			})
+		}
 	}
 }
 

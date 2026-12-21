@@ -398,15 +398,20 @@ __{{prog}}_variables() {
 
 # __{{prog}}_point sets __vinbero_completion_point to the number of characters
 # before the cursor. bash 3 gives COMP_POINT in bytes, which only the C locale
-# counts; where LC_ALL is read-only, the locale stays as it is.
+# counts; where LC_ALL is read-only, head counts them instead.
 __{{prog}}_point() {
     local __vinbero_completion_head
     __vinbero_completion_point=$COMP_POINT
-    if [[ ${BASH_VERSINFO[0]} -lt 4 ]] && (LC_ALL=C) 2>/dev/null; then
+    if [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then
+        return 0
+    fi
+    if (LC_ALL=C) 2>/dev/null; then
         __vinbero_completion_head=$(LC_ALL=C; printf '%s.' "${COMP_LINE:0:COMP_POINT}")
-        if [[ -n $__vinbero_completion_head ]]; then
-            __vinbero_completion_point=$((${#__vinbero_completion_head} - 1))
-        fi
+    else
+        __vinbero_completion_head=$(printf '%s' "$COMP_LINE" | command head -c "$COMP_POINT" && printf .)
+    fi
+    if [[ -n $__vinbero_completion_head ]]; then
+        __vinbero_completion_point=$((${#__vinbero_completion_head} - 1))
     fi
 }
 
