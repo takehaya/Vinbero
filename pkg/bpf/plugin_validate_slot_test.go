@@ -155,9 +155,9 @@ func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
 // The constant that picks the array stays one through a byte-order conversion,
 // and past a helper that writes the stack below the slot it is spilled to.
 func TestValidatePluginForSlot_ConstantThroughSwapAndHelper(t *testing.T) {
-	handoff := func(name string, before asm.Instructions) asm.Instructions {
+	handoff := func(name string, endpoint int32, before asm.Instructions) asm.Instructions {
 		out := concat(before,
-			asm.Instructions{asm.JEq.Imm(asm.R2, 0, name+"_endpoint")},
+			asm.Instructions{asm.JEq.Imm(asm.R2, endpoint, name+"_endpoint")},
 			tailCallTo(MapNameHeadendV4Progs, 2),
 			asm.Instructions{asm.Ja.Label(name + "_out")},
 			tailCallTo(MapNameSidEndpointProgs, 1),
@@ -167,7 +167,9 @@ func TestValidatePluginForSlot_ConstantThroughSwapAndHelper(t *testing.T) {
 		out[len(out)-6] = out[len(out)-6].WithSymbol(name + "_endpoint")
 		return out
 	}
-	swap := asm.Instructions{asm.HostTo(asm.BE, asm.R2, asm.Word)}
+	// The swap takes 1 to 0x01000000 and back, so only the converted value
+	// picks the side: the endpoint program gives 0x01000000.
+	swap := asm.Instructions{asm.BSwap(asm.R2, asm.Word)}
 	helper := asm.Instructions{
 		asm.Mov.Reg(asm.R6, asm.R1),
 		asm.StoreMem(asm.RFP, -8, asm.R2, asm.DWord),
@@ -182,11 +184,20 @@ func TestValidatePluginForSlot_ConstantThroughSwapAndHelper(t *testing.T) {
 	}
 	spec := dispatchTo(MapNameSidEndpointProgs, MapNameHeadendV4Progs)
 	spec.Programs = map[string]*ebpf.ProgramSpec{}
-	for name, before := range map[string]asm.Instructions{"swap": swap, "helper": helper} {
+	for _, tc := range []struct {
+		name      string
+		before    asm.Instructions
+		endpoint  int32    // what the function compares the converted argument with
+		arguments [2]int32 // what the endpoint and the headend program give it
+	}{
+		{"swap", swap, 1, [2]int32{0x01000000, 1}},
+		{"helper", helper, 0, [2]int32{0, 1}},
+	} {
+		name, before := tc.name, tc.before
 		for headend, slot := range []string{MapTypeEndpoint, MapTypeHeadendV4} {
 			program := fmt.Sprintf("%s_%s", name, slot)
-			spec.Programs[program] = plugin(asm.Instructions{asm.Mov.Imm(asm.R2, int32(headend)), callToSymbol(name)},
-				handoff(name, before))
+			spec.Programs[program] = plugin(asm.Instructions{asm.Mov.Imm(asm.R2, tc.arguments[headend]), callToSymbol(name)},
+				handoff(name, tc.endpoint, before))
 			if _, err := ValidatePluginForSlot(spec, program, slot, roSet()); err != nil {
 				t.Errorf("%s in a slot of type %s: %v", program, slot, err)
 			}

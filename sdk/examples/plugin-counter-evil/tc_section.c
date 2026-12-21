@@ -2,9 +2,10 @@
 // program: tc_section_evil
 // expect-reject: must be SEC("xdp") (got type SchedCLS from section "tc")
 //
-// The validator once set the type to XDP before it looked at it, so this
-// program loaded as XDP. TC_ACT_SHOT and XDP_PASS are both 2: the packet
-// the program means to drop would go to the kernel.
+// The type is checked as the section gives it, before anything else and
+// before it could be changed to XDP: a tc program that otherwise followed the
+// plugin contract would run as XDP, where TC_ACT_SHOT is XDP_PASS (both 2) and
+// the packet it means to drop would go to the kernel.
 
 #include <linux/types.h>
 #include <linux/bpf.h>
