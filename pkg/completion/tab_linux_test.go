@@ -401,6 +401,8 @@ func TestRealTabResolvesTheProgram(t *testing.T) {
 			{"quoted dollar before an ampersand", link("$HOME/a$&"), `"$HOME/a$&"/` + p, false},
 			{"variable name in single quotes", `mkdir ~/'$cache' && ln -s "$HOME/bin/` + p + `" ~/'$cache'/` + "\nunset cache",
 				`~/'$cache'/` + p, false},
+			{"wide variable name in single quotes", `mkdir ~/'$café' && ln -s "$HOME/bin/` + p + `" ~/'$café'/` + "\nunset café",
+				`~/'$café'/` + p, false},
 			{"variable named like a local of the script", link("alt") + "word=./alt cur=./alt", "$word/../$cur/" + p, false},
 			{"array in single quotes", `mkdir ~/'${name[*]}' && ln -s "$HOME/bin/` + p + `" ~/'${name[*]}'/` + "\nunset name",
 				`~/'${name[*]}'/` + p, false},
