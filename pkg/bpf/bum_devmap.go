@@ -400,25 +400,26 @@ func (s *BumDevmapSync) SyncBDs(bdIDs ...uint16) error {
 	s.rebuildingLocked()
 	defer s.releaseUnusedNeighsLocked()
 	var errs []error
-	for _, bd := range bdIDs {
-		errs = append(errs, s.syncBDLocked(bd))
-	}
-	return errors.Join(errs...)
-}
-
-// syncBDLocked rebuilds one bridge domain within a rebuild (SyncBDs).
-func (s *BumDevmapSync) syncBDLocked(bdID uint16) error {
 	acs, err := s.listACs()
 	if err != nil {
-		s.unread[bdID] = struct{}{}
-		return s.failBDLocked(bdID, err)
+		for _, bd := range bdIDs {
+			s.unread[bd] = struct{}{}
+			errs = append(errs, s.failBDLocked(bd, err))
+		}
+		return errors.Join(errs...)
 	}
+	// Every BD is built, then all are swapped in together (installLocked)
+	// before any next hop is kept, as SyncAll does.
 	seen := map[string]error{}
-	b, err := s.buildBDLocked(bdID, acs[bdID], seen)
-	if err != nil || b == nil {
-		return err
+	var builds []*bdBuild
+	for _, bd := range bdIDs {
+		b, err := s.buildBDLocked(bd, acs[bd], seen)
+		errs = append(errs, err)
+		if b != nil {
+			builds = append(builds, b)
+		}
 	}
-	return s.installLocked([]*bdBuild{b}, seen)
+	return errors.Join(append(errs, s.installLocked(builds, seen))...)
 }
 
 // bumAC is one headend_l2 entry of a BD: a local AC.

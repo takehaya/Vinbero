@@ -1259,9 +1259,10 @@ func TestBumRebuildSwapsEveryDevmapBeforeKeepingNexthops(t *testing.T) {
 	}
 }
 
-// An AC moved to another BD is taken out of its old BD's devmaps before the
-// new BD is rebuilt: keeping the new BD's next hops may wait on netlink, and
-// the old devmaps would meanwhile send the old BD's BUM to the AC.
+// An AC moved to another BD is taken out of its old BD's devmaps, and put
+// into the new BD's, before any next hop is kept: keeping one may wait on
+// netlink, and meanwhile the AC would get the old BD's BUM, or miss the new
+// BD's.
 func TestBumMovedACLeavesItsOldBDFirst(t *testing.T) {
 	h := newXDPBumHelper(t)
 	up := dummyIfindex(t, "bumv-up")
@@ -1272,11 +1273,12 @@ func TestBumMovedACLeavesItsOldBDFirst(t *testing.T) {
 	}, zap.NewNop())
 	h.mapOps.SetBumDevmapSync(s)
 	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
-	var oldAtFirstKeep map[uint32]devmapVal
+	var oldAtFirstKeep, newAtFirstKeep map[uint32]devmapVal
 	watching := false
 	s.SetNeighKeeper(func(uint32, net.IP) error {
 		if watching && oldAtFirstKeep == nil {
 			oldAtFirstKeep = devmapEntries(t, h.objs.BumFloodMap, bumTestBD)
+			newAtFirstKeep = devmapEntries(t, h.objs.BumFloodMap, bd2)
 		}
 		return nil
 	})
@@ -1313,6 +1315,9 @@ func TestBumMovedACLeavesItsOldBDFirst(t *testing.T) {
 	}
 	if _, in := oldAtFirstKeep[y]; in {
 		t.Errorf("the old BD still sent to the moved AC when the first next hop was kept: %v", oldAtFirstKeep)
+	}
+	if _, in := newAtFirstKeep[y]; !in {
+		t.Errorf("the new BD did not send to the moved AC yet when the first next hop was kept: %v", newAtFirstKeep)
 	}
 	if _, in := devmapEntries(t, h.objs.BumFloodMap, bd2)[y]; !in {
 		t.Error("the moved AC is not in its new BD's devmap")
