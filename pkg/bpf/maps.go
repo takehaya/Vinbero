@@ -187,7 +187,7 @@ type MapOperations struct {
 	// encapWrites counts the writes between their two notifications
 	// (encapWriting): the keeper gives no next hop back while one runs.
 	encapWrites atomic.Int64
-	auxAlloc  *indexAllocator
+	auxAlloc    *indexAllocator
 	// Per-entry owner tracking for the main LPM maps. Paired HASH maps
 	// (key matches the corresponding main map) record the OwnerTag that
 	// wrote each entry; Create/Delete/Flush consult them to detect cross-
