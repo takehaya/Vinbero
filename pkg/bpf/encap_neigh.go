@@ -155,17 +155,7 @@ func (m *MapOperations) EncapDestinations() ([]netip.Addr, error) {
 	if err := iterateValues(m.objs.ServiceIngressMap, &svc, func() { add(serviceIngressDst(&svc)) }); err != nil {
 		errs = append(errs, err)
 	}
-	var ad AdCacheVal
-	if err := iterateValues(m.objs.AdCacheMap, &ad, func() {
-		// The cached outer IPv6 header, ready to prepend: DA at offset 24.
-		if ad.Valid != 0 && ad.HdrLen >= 40 {
-			var da [IPv6AddrLen]byte
-			copy(da[:], ad.Hdr[24:40])
-			if a, ok := segmentDst(da); ok {
-				set[a] = struct{}{}
-			}
-		}
-	}); err != nil {
+	if err := m.adCacheDsts(set); err != nil {
 		errs = append(errs, err)
 	}
 	var sid SidFunctionEntry
@@ -191,6 +181,33 @@ func (m *MapOperations) EncapDestinations() ([]netip.Addr, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
 	return out, errors.Join(errs...)
+}
+
+// adCacheDsts adds to set the destination of each End.AD cached header.
+func (m *MapOperations) adCacheDsts(set map[netip.Addr]struct{}) error {
+	var ad AdCacheVal
+	return iterateValues(m.objs.AdCacheMap, &ad, func() {
+		// The cached outer IPv6 header, ready to prepend: DA at offset 24.
+		if ad.Valid != 0 && ad.HdrLen >= 40 {
+			var da [IPv6AddrLen]byte
+			copy(da[:], ad.Hdr[24:40])
+			if a, ok := segmentDst(da); ok {
+				set[a] = struct{}{}
+			}
+		}
+	})
+}
+
+// seededEncapDestinations returns the encapsulation destinations the data
+// plane writes, with no notification: those of the End.AD cached headers,
+// which a forward packet seeds. What it read is returned with an error too.
+func (m *MapOperations) seededEncapDestinations() ([]netip.Addr, error) {
+	if m == nil {
+		return nil, nil
+	}
+	set := map[netip.Addr]struct{}{}
+	err := m.adCacheDsts(set)
+	return slices.Collect(maps.Keys(set)), err
 }
 
 // iterateValues runs each for every value of mp, decoded into val. Keys are
@@ -710,11 +727,15 @@ func neighManaged(n netlink.Neigh) bool { return n.FlagsExt&netlink.NTF_EXT_MANA
 // neighbour table once per device and family, and reads an entry alone again
 // right before it marks or deletes it.
 type EncapNeighKeeper struct {
-	walk    func() ([]netip.Addr, error)
-	res     resolver
-	neigh   neighOps
-	logger  *zap.Logger
-	resweep time.Duration
+	walk func() ([]netip.Addr, error)
+	// walkSeeded reads the destinations the data plane writes with no
+	// notification (seededEncapDestinations), which a resolution of the
+	// whole set outside a sweep reads before it gives a next hop back.
+	walkSeeded func() ([]netip.Addr, error)
+	res        resolver
+	neigh      neighOps
+	logger     *zap.Logger
+	resweep    time.Duration
 
 	wake chan struct{}
 	// subRoutes subscribes to route, nexthop-object and ip-rule changes
@@ -1018,19 +1039,20 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		logger = zap.NewNop()
 	}
 	k := &EncapNeighKeeper{
-		walk:    mapOps.EncapDestinations,
-		res:     defaultResolver(),
-		neigh:   kernelNeighOps(neighProtocol),
-		logger:  logger.Named("encap.neigh"),
-		resweep: encapNeighResweep,
-		wake:    make(chan struct{}, 1),
-		pending: map[netip.Addr]struct{}{},
-		watched: map[netip.Addr]struct{}{},
-		relink:  map[uint32]struct{}{},
-		dests:   map[netip.Addr][]NeighTarget{},
-		missed:  map[netip.Addr]int{},
-		owned:   map[string]NeighTarget{},
-		warned:  map[string]string{},
+		walk:       mapOps.EncapDestinations,
+		walkSeeded: mapOps.seededEncapDestinations,
+		res:        defaultResolver(),
+		neigh:      kernelNeighOps(neighProtocol),
+		logger:     logger.Named("encap.neigh"),
+		resweep:    encapNeighResweep,
+		wake:       make(chan struct{}, 1),
+		pending:    map[netip.Addr]struct{}{},
+		watched:    map[netip.Addr]struct{}{},
+		relink:     map[uint32]struct{}{},
+		dests:      map[netip.Addr][]NeighTarget{},
+		missed:     map[netip.Addr]int{},
+		owned:      map[string]NeighTarget{},
+		warned:     map[string]string{},
 
 		idleSince:    map[string]time.Time{},
 		releaseGrace: encapNeighReleaseGrace,
@@ -1259,10 +1281,12 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 		ev.reroute = ev.reroute || k.recheck
 		ev.relink = k.takeLeftLocked(ev.relink)
 	}
+	whole, serr := ev.reroute, error(nil)
 	if ev.reroute {
 		for d := range k.dests {
 			want[d] = struct{}{}
 		}
+		whole, serr = k.addSeededLocked(want)
 	}
 	for d := range ev.pending {
 		delete(k.missed, d) // written again: in use
@@ -1275,9 +1299,27 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 		return nil
 	}
 	if len(dsts) == 0 {
-		return k.applyLocked(ev.reroute, ev.relink)
+		return errors.Join(serr, k.applyLocked(whole, ev.relink))
 	}
-	return k.resolveLocked(dsts, false, ev.reroute, ev.relink)
+	return errors.Join(serr, k.resolveLocked(dsts, false, whole, ev.relink))
+}
+
+// addSeededLocked adds to want the destinations the data plane wrote with no
+// notification (walkSeeded), which only a walk finds: a resolution of the
+// whole set that may give next hops back must know their users. It reports
+// whether the set is whole; when the destinations cannot all be read, nothing
+// is given back and the retry checks again (recheck).
+func (k *EncapNeighKeeper) addSeededLocked(want map[netip.Addr]struct{}) (bool, error) {
+	seeded, err := k.walkSeeded()
+	for _, d := range seeded {
+		delete(k.missed, d) // in the maps: in use
+		want[d] = struct{}{}
+	}
+	if err != nil {
+		k.recheck = true
+		return false, fmt.Errorf("read the End.AD cache: %w", err)
+	}
+	return true, nil
 }
 
 // resolveLocked resolves dsts and merges them into the set: replace makes

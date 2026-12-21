@@ -998,6 +998,51 @@ func TestEncapNeighKeeperWaitsAgainForADestinationASweepTook(t *testing.T) {
 	}
 }
 
+// A resolution of the whole set after a route or rule change reads the
+// destinations the data plane wrote with no notification (the End.AD cache)
+// before it gives a next hop back, and gives nothing back while it cannot
+// read them: a forward packet may have seeded one that uses the next hop.
+func TestEncapNeighKeeperReadsSeededDestinationsBeforeARelease(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	clock := time.Unix(1000, 0)
+	k.now = func() time.Time { return clock }
+	k.releaseGrace = encapNeighReleaseGrace
+	var seeded []netip.Addr
+	var seedErr error
+	k.walkSeeded = func() ([]netip.Addr, error) { return seeded, seedErr }
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2), route("fc00:2::/32", "fe80::1", 2)}
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	clock = clock.Add(encapNeighReleaseGrace)
+	seedErr = errors.New("cannot read")
+	k.setFlag(true, false)
+	if err := k.pass(); err == nil {
+		t.Error("a pass that could not read the End.AD cache reports no error")
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v while the End.AD cache could not be read", nt.dels)
+	}
+	seeded, seedErr = []netip.Addr{netip.MustParseAddr("fc00:2::1")}, nil // a forward packet seeded it
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Errorf("released %v, which a destination of the End.AD cache uses", nt.dels)
+	}
+	if _, in := k.dests[netip.MustParseAddr("fc00:2::1")]; !in {
+		t.Error("the destination of the End.AD cache is not in the set")
+	}
+}
+
 // The main table index picks the longest prefix and, among equal prefixes,
 // the lowest metric. A reject route and a nexthop-object route have no next
 // hop; the latter is warned about once, however many passes see it, and a
