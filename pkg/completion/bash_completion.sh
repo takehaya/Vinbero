@@ -275,9 +275,11 @@ __{{prog}}_candidates() {
     __{{prog}}_ifs_readonly || IFS=$' \t\n'
     export VINBERO_COMPLETION_REQUEST=1
     if [[ $__vinbero_completion_prog == "$__vinbero_completion_raw" ]]; then
-        __vinbero_completion_opts=$(eval "$__vinbero_completion_raw \"\${__vinbero_completion_args[@]}\"")
+        __vinbero_completion_opts=$(eval "${__vinbero_completion_options-}"
+            eval "$__vinbero_completion_raw \"\${__vinbero_completion_args[@]}\"")
     else
-        __vinbero_completion_opts=$("$__vinbero_completion_prog" "${__vinbero_completion_args[@]}")
+        __vinbero_completion_opts=$(eval "${__vinbero_completion_options-}"
+            "$__vinbero_completion_prog" "${__vinbero_completion_args[@]}")
     fi
     # What the program prints is text, no shell code.
     __vinbero_completion_lines=()
@@ -446,9 +448,11 @@ __{{prog}}_point() {
 }
 
 # With set -k, local would take no assignment and list the variables instead,
-# and with nocasematch the candidates would be compared with the word without
-# regard to case, while readline replaces it with them as they are. Both are
-# off while the script completes.
+# and a word such as X=1 would not reach the append of a word's fields. With
+# nocasematch the candidates would be compared with the word without regard to
+# case, while readline replaces it with them as they are. Both are off while
+# the script completes, and __vinbero_completion_options turns them on again
+# for the call of the program, which may be a function of the user.
 __{{prog}}_bash_autocomplete() {
     if [[ $- != *k* ]] && ! shopt -q nocasematch; then
         __{{prog}}_bash_complete
@@ -457,12 +461,13 @@ __{{prog}}_bash_autocomplete() {
     set -- "$-" "$(shopt -p nocasematch)"
     set +k
     shopt -u nocasematch
-    __{{prog}}_bash_complete
-    set -- "$?" "$@"
-    if [[ $2 == *k* ]]; then
-        set -k
+    local __vinbero_completion_options=$2
+    if [[ $1 == *k* ]]; then
+        __vinbero_completion_options+="; set -k"
     fi
-    eval "$3"
+    __{{prog}}_bash_complete
+    set -- "$?"
+    eval "$__vinbero_completion_options"
     return "$1"
 }
 

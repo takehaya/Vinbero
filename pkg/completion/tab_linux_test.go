@@ -200,6 +200,9 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// bash compares the candidates with the word by case, also with
 			// nocasematch, and else completes a file name.
 			{"case-insensitive matching", "shopt -s nocasematch; touch DEMO", p + " sid DE\t", p + " sid DEMO"},
+			// The program is called with the user's options.
+			{"wrapper that matches without regard to case", "shopt -s nocasematch; profile=Dev; " + p + `() { [[ $profile == dev ]] && command ` + p + ` "$@"; }`,
+				p + " sid de\t", p + " sid delete"},
 			{"keyword option and a file name", "set -k; touch unique-name", p + " sid > uni\t", p + " sid > unique-name"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
