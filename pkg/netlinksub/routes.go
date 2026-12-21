@@ -170,7 +170,8 @@ func routeTable(m []byte) uint32 {
 }
 
 // decodeRoute decodes the parts of a route message a next-hop lookup needs:
-// family, table, type, protocol, scope, TOS, flags, destination, preferred
+// family, table, type, protocol, scope, TOS, flags, destination (the zero
+// prefix when there is none, as the netlink library decodes it), preferred
 // source, device, input device, gateway, metric and the members of a
 // multipath route (device, gateway, weight, flags). It passes over an
 // encapsulation. It reports false for a route it does not decode: one that is
@@ -214,6 +215,13 @@ func decodeRoute(m []byte) (netlink.Route, bool) {
 		case unix.RTA_VIA, unix.RTA_NEWDST:
 			return netlink.Route{}, false
 		}
+	}
+	if r.Dst == nil { // a default route: the zero prefix, as the library has it
+		zero, bits := net.IPv6zero, 8*net.IPv6len
+		if msg.Family == unix.AF_INET {
+			zero, bits = net.IPv4zero, 8*net.IPv4len
+		}
+		r.Dst = &net.IPNet{IP: zero, Mask: net.CIDRMask(int(msg.Dst_len), bits)}
 	}
 	return r, true
 }
