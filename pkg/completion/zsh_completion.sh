@@ -195,7 +195,7 @@ _{{prog}}() {
 	# and the word starts with "-", as with the cursor before --tri, "-" asks
 	# for the flags, so that a matcher may match them.
 	__vinbero_completion_word=$PREFIX
-	if [[ -z $PREFIX && $SUFFIX == -* ]]; then
+	if [[ -z $PREFIX && ${SUFFIX-} == -* ]]; then
 		__vinbero_completion_word=-
 	fi
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$__vinbero_completion_word" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
@@ -204,7 +204,7 @@ _{{prog}}() {
 	# that start with it, and zsh completed a file name where there were none,
 	# as for --tri.o. It still does so. Other candidates of the program do not
 	# depend on the word.
-	if [[ -n $SUFFIX && $PREFIX$SUFFIX == -* ]]; then
+	if [[ -n ${SUFFIX-} && $PREFIX$SUFFIX == -* ]]; then
 		__{{prog}}_keep_flags "$PREFIX$SUFFIX"
 	fi
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
