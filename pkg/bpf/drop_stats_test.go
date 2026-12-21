@@ -4,6 +4,8 @@ import (
 	"net"
 	"testing"
 
+	"github.com/vishvananda/netlink"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
@@ -241,4 +243,85 @@ func TestDropReasonStats_DisabledStaysZero(t *testing.T) {
 	if got["HOP_LIMIT_DROP"] != 0 || got["DROP"] != 0 {
 		t.Errorf("HOP_LIMIT_DROP=%d DROP=%d with enable_stats=0, want 0/0", got["HOP_LIMIT_DROP"], got["DROP"])
 	}
+}
+
+func TestDropReasonStats_EncapNoNeigh(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	enableIPv6Forwarding(t)
+
+	dum := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "drnn-dum0"}}
+	if err := netlink.LinkAdd(dum); err != nil {
+		t.Skipf("cannot create dummy link: %v", err)
+	}
+	defer func() { _ = netlink.LinkDel(dum) }()
+	if err := netlink.LinkSetUp(dum); err != nil {
+		t.Fatalf("dummy up: %v", err)
+	}
+	addr, _ := netlink.ParseAddr("fd00:7777::1/64")
+	if err := netlink.AddrAdd(dum, addr); err != nil {
+		t.Fatalf("addr add: %v", err)
+	}
+	_, dstNet, _ := net.ParseCIDR("fd00:8888::/48")
+	if err := netlink.RouteAdd(&netlink.Route{
+		LinkIndex: dum.Attrs().Index,
+		Dst:       dstNet,
+		Gw:        net.ParseIP("fd00:7777::2"), // unresolved neighbor -> NO_NEIGH
+	}); err != nil {
+		t.Fatalf("route add: %v", err)
+	}
+
+	srcAddr, err := ParseIPv6("fd00:7777::1")
+	if err != nil {
+		t.Fatalf("ParseIPv6: %v", err)
+	}
+	segs, numSegs, err := ParseSegments([]string{"fd00:8888::1"})
+	if err != nil {
+		t.Fatalf("ParseSegments: %v", err)
+	}
+
+	t.Run("l3_headend_no_neigh_pass", func(t *testing.T) {
+		if err := h.mapOps.ResetStats(); err != nil {
+			t.Fatalf("ResetStats: %v", err)
+		}
+		entry := &HeadendEntry{
+			Mode:        uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS),
+			NumSegments: numSegs,
+			SrcAddr:     srcAddr,
+			Segments:    segs,
+		}
+		if err := h.mapOps.CreateHeadendV4("203.0.113.0/24", entry, OwnerRPC); err != nil {
+			t.Fatalf("CreateHeadendV4: %v", err)
+		}
+		ret, _ := h.runOnIfindex(buildPlainIPv4(t), uint32(dum.Attrs().Index))
+		if ret != XDP_PASS {
+			t.Fatalf("L3 Headend NO_NEIGH action = %d, want XDP_PASS", ret)
+		}
+		got := readStatPackets(t, h)
+		if got["ENCAP_NO_NEIGH_PASS"] != 1 || got["ENCAP_FIB_DROP"] != 0 {
+			t.Errorf("ENCAP_NO_NEIGH_PASS=%d ENCAP_FIB_DROP=%d, want 1/0", got["ENCAP_NO_NEIGH_PASS"], got["ENCAP_FIB_DROP"])
+		}
+	})
+
+	t.Run("l2_headend_strict_no_neigh_drop", func(t *testing.T) {
+		if err := h.mapOps.ResetStats(); err != nil {
+			t.Fatalf("ResetStats: %v", err)
+		}
+		entry := &HeadendEntry{
+			Mode:        uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+			NumSegments: numSegs,
+			SrcAddr:     srcAddr,
+			Segments:    segs,
+		}
+		if err := h.mapOps.CreateHeadendL2(uint32(dum.Attrs().Index), 0, entry, [10]byte{}); err != nil {
+			t.Fatalf("CreateHeadendL2: %v", err)
+		}
+		ret, _ := h.runOnIfindex(buildPlainIPv4(t), uint32(dum.Attrs().Index))
+		if ret != XDP_DROP {
+			t.Fatalf("L2 Headend NO_NEIGH action = %d, want XDP_DROP", ret)
+		}
+		got := readStatPackets(t, h)
+		if got["ENCAP_FIB_DROP"] != 1 || got["ENCAP_NO_NEIGH_PASS"] != 0 {
+			t.Errorf("ENCAP_FIB_DROP=%d ENCAP_NO_NEIGH_PASS=%d, want 1/0", got["ENCAP_FIB_DROP"], got["ENCAP_NO_NEIGH_PASS"])
+		}
+	})
 }
