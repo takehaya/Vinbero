@@ -412,6 +412,102 @@ func TestRetainSIDsClaimOrphanSweptAndReleased(t *testing.T) {
 	}
 }
 
+func TestRetainSIDsClaimOrphanKeepsBindingWhenSiblingUsesFunctionRange(t *testing.T) {
+	orphanSID := netip.MustParseAddr("fd00:4:4:e010::")
+	siblingPrefix := "fd00:4:4:e010:2::/128"
+	inv := &inventorySidOps{
+		fakeSidOps: &fakeSidOps{},
+		entries: map[string]*bpf.SidFunctionEntry{
+			orphanSID.String() + "/128": {Action: endpointActionDT4, AuxIndex: 1},
+			siblingPrefix:               {Action: 1, AuxIndex: 2},
+		},
+		owners: map[string]bpf.OwnerTag{
+			orphanSID.String() + "/128": bpf.OwnerBuiltin,
+			siblingPrefix:               bpf.OwnerRPC,
+		},
+		aux: map[uint32]*bpf.SidAuxEntry{
+			1: {},
+		},
+	}
+
+	locs := locator.NewManager()
+	r := RetainSIDs(inv, locs, NewServiceSIDRecords(&memSIDStore{}, zap.NewNop()), mapResolver{}, zap.NewNop())
+
+	if err := locs.Add(&locator.Locator{
+		Name: "USID1", Prefix: netip.MustParsePrefix("fd00:4:4::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16,
+		Behavior: locator.BehaviorUSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatalf("Add(USID1): %v", err)
+	}
+	fn := uint32(0xe010)
+	if _, _, err := locs.AllocateSID("USID1", &fn); err != nil {
+		t.Fatalf("bind uSID fn 0xe010: %v", err)
+	}
+	r.ClaimOrphan(orphanSID)
+
+	if removed := r.Sweep(); removed != 1 {
+		t.Fatalf("Sweep removed %d, want 1", removed)
+	}
+	if !slices.Contains(inv.deleted, orphanSID.String()+"/128") {
+		t.Fatalf("orphan %s not deleted by Sweep (deleted=%v)", orphanSID, inv.deleted)
+	}
+	// Sibling uA at fd00:4:4:e010:2::/128 still occupies function range 0xe010.
+	if _, _, err := locs.AllocateSID("USID1", &fn); err == nil {
+		t.Fatalf("expected fn 0xe010 to remain bound while sibling %s exists", siblingPrefix)
+	}
+}
+
+func TestReserveTargetsChildLocatorDoesNotBreakParentAutoAlloc(t *testing.T) {
+	locs := locator.NewManager()
+	if err := locs.Add(&locator.Locator{
+		Name: "PARENT48", Prefix: netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20,
+	}); err != nil {
+		t.Fatalf("Add(PARENT48): %v", err)
+	}
+	if err := locs.Add(&locator.Locator{
+		Name: "CHILD56", Prefix: netip.MustParsePrefix("fd00:1:1::/56"),
+		BlockLen: 32, NodeLen: 24, FunctionLen: 8, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20,
+	}); err != nil {
+		t.Fatalf("Add(CHILD56): %v", err)
+	}
+
+	savedDT4 := netip.MustParseAddr("fd00:1:1:10::")
+	savedDT6 := netip.MustParseAddr("fd00:1:1:11::")
+	store := &memSIDStore{recs: []ServiceSIDRecord{
+		{SID: savedDT4, VRF: "vrf-child", Action: endpointActionDT4},
+		{SID: savedDT6, VRF: "vrf-child", Action: endpointActionDT6},
+	}}
+	recs := NewServiceSIDRecords(store, zap.NewNop())
+	recs.ReserveTargets(locs, []ServiceSIDTarget{
+		{VRF: "vrf-child", Action: endpointActionDT4, LocatorName: "CHILD56"},
+		{VRF: "vrf-child", Action: endpointActionDT6, LocatorName: "CHILD56"},
+	})
+
+	sidOps := &fakeSidOps{}
+	res := &multiVRFResolver{vrfs: map[string]resolvedVRF{
+		"vrf-parent": {ifindex: 10, table: 100},
+		"vrf-child":  {ifindex: 20, table: 200},
+	}}
+	exp := New(&fakeAdvertiser{}, sidOps, locs, vrfbgp.NewManager(), res, "2001:db8:ff::1", UnderlayConfig{}, zap.NewNop())
+	exp.SetServiceSIDRecords(recs)
+
+	// New VRF on PARENT48 must skip CHILD56's reserved 0x10 and 0x11 instead of failing on ErrBindingExists.
+	if _, err := exp.EnableVRF(makeL3Binding("vrf-parent", "65000:1", "PARENT48")); err != nil {
+		t.Fatalf("EnableVRF(vrf-parent) failed against child reservation: %v", err)
+	}
+	if _, err := exp.EnableVRF(makeL3Binding("vrf-child", "65000:2", "CHILD56")); err != nil {
+		t.Fatalf("EnableVRF(vrf-child): %v", err)
+	}
+	childSIDs := []string{sidOps.created[2].prefix, sidOps.created[3].prefix}
+	if !slices.Contains(childSIDs, savedDT4.String()+"/128") || !slices.Contains(childSIDs, savedDT6.String()+"/128") {
+		t.Fatalf("vrf-child did not reuse saved SIDs: got %v want %s and %s", childSIDs, savedDT4, savedDT6)
+	}
+}
+
 type resolvedVRF struct {
 	ifindex uint32
 	table   uint32

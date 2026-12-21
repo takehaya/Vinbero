@@ -1980,3 +1980,75 @@ func TestAddLocatorAndClaim_NestedNonCanonicalDoesNotStealCanonicalOwner(t *test
 		t.Fatalf("parent48 fn 0x%x not released after deleting SID: %v", fn, err)
 	}
 }
+
+func TestAddLocatorAndClaim_InvokesOnClaimedSID(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+
+	mapOps := bpf.NewMapOperations(objs)
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(mapOps, nil, mgr, nil)
+
+	const sidPrefix = "fd00:4:4:10::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: sidPrefix,
+	}); err != nil {
+		t.Fatalf("create %s: %v", sidPrefix, err)
+	}
+
+	var claimed []netip.Addr
+	s.SetOnClaimedSID(func(sid netip.Addr) {
+		claimed = append(claimed, sid)
+	})
+	loc := &locator.Locator{
+		Name:              "claim48",
+		Prefix:            netip.MustParsePrefix("fd00:4:4::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(loc); err != nil {
+		t.Fatalf("AddLocatorAndClaim: %v", err)
+	}
+	want := netip.MustParseAddr("fd00:4:4:10::")
+	if len(claimed) != 1 || claimed[0] != want {
+		t.Fatalf("onClaimedSID got %v, want [%s]", claimed, want)
+	}
+
+	// uSID uA (/64) must report the canonical bound SID (BuildSID(fn)) so
+	// rollback and ClaimOrphan match BindingTable.
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+		TriggerPrefix: "fd00:5:5:e010::/64",
+		Nexthop:       "fe80::1",
+		Oif:           1,
+	}); err != nil {
+		t.Fatalf("create uA SID: %v", err)
+	}
+	claimed = nil
+	usidLoc := &locator.Locator{
+		Name:              "usidClaim",
+		Prefix:            netip.MustParsePrefix("fd00:5:5::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		Behavior:          locator.BehaviorUSID,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(usidLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(usidClaim): %v", err)
+	}
+	wantUSID := netip.MustParseAddr("fd00:5:5:e010::")
+	if len(claimed) != 1 || claimed[0] != wantUSID {
+		t.Fatalf("uSID onClaimedSID got %v, want [%s]", claimed, wantUSID)
+	}
+}

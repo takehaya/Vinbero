@@ -372,11 +372,6 @@ func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
 
 func (r *RetainedSIDs) sweepKeptLocked() int {
 	current := r.currentServiceSIDs()
-	var sharing map[netip.Addr][]string
-	if r.inv != nil {
-		// Read failure leaves sharing nil: every function stays in use.
-		sharing, _ = entriesByAddress(r.inv)
-	}
 	n := 0
 	for sid, k := range r.pending {
 		if !r.stillEarlierRun(current, sid, k) {
@@ -389,13 +384,44 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 		delete(r.pending, sid)
 		r.records.drop(sid)
 		n++
-		// Another entry at the address (a shorter prefix) still uses the
-		// function.
-		if sharing != nil && !othersAt(sharing[sid], sid.String()+"/128") {
+		// Another entry at the address (a shorter prefix) or in the same
+		// function range (e.g. a uSID uA sharing the function) still uses it.
+		if !othersInFunctionRange(r.inv, r.locators, sid) {
 			r.locators.ReleaseSID(sid)
 		}
 	}
 	return n
+}
+
+func othersInFunctionRange(inv sidInventory, locators *locator.Manager, sid netip.Addr) bool {
+	if inv == nil {
+		return true
+	}
+	entries, err := inv.ListSidFunctions()
+	if err != nil {
+		return true
+	}
+	self := sid.String() + "/128"
+	var fnRange netip.Prefix
+	if b, bound := locators.BindingOf(sid); bound {
+		if loc, ok := locators.Get(b.LocatorName); ok {
+			fnRange = loc.FunctionRange(sid)
+		}
+	}
+	for prefix := range entries {
+		if prefix == self {
+			continue
+		}
+		p, err := netip.ParsePrefix(prefix)
+		if err != nil {
+			continue
+		}
+		addr := p.Masked().Addr()
+		if addr == sid || (fnRange.IsValid() && fnRange.Contains(addr)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RetainedSIDs) sweepOrphansLocked() int {

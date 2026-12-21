@@ -2089,7 +2089,6 @@ func (s *SidFunctionServer) claimInstalledEntryLocked(
 	if err != nil {
 		return netip.Addr{}, false, nil
 	}
-	sid := p.Masked().Addr()
 	fn, bindOwner, matched := s.matchInstalledClaim(loc, p, entry)
 	if !matched {
 		return netip.Addr{}, false, nil
@@ -2105,12 +2104,13 @@ func (s *SidFunctionServer) claimInstalledEntryLocked(
 		claimedFns[fn] = struct{}{}
 		return netip.Addr{}, false, nil
 	}
-	if _, _, err := s.locatorMgr.AllocateSID(loc.Name, &fn); err != nil {
+	allocSID, _, err := s.locatorMgr.AllocateSID(loc.Name, &fn)
+	if err != nil {
 		return netip.Addr{}, false, fmt.Errorf("%s holds function 0x%x in locator %q: %w",
 			prefix, fn, loc.Name, err)
 	}
 	claimedFns[fn] = struct{}{}
-	return sid, true, nil
+	return allocSID, true, nil
 }
 
 func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Prefix, entry *bpf.SidFunctionEntry) (uint32, bool, bool) {
@@ -2124,7 +2124,11 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Pre
 		if !found || owner.Name != loc.Name {
 			return 0, false, false
 		}
-		_, hasBinding := s.locatorMgr.BindingOf(sid)
+		built, err := loc.BuildSID(fn)
+		if err != nil {
+			return 0, false, false
+		}
+		_, hasBinding := s.locatorMgr.BindingOf(built)
 		return fn, !hasBinding, true
 	}
 	built, err := loc.BuildSID(fn)
