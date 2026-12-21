@@ -229,6 +229,7 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// bash completes the name of a variable itself; it offers $sub and
 			// $subcommand here.
 			{"variable name that is the start of another", "sub=de; subcommand=x", p + " sid $sub\t", p + " sid $sub"},
+			{"variable name that bash completes", "sub=de; subcommand=x", p + " sid $subc\t", p + " sid $subcommand"},
 			// After --tri the program offers --trigger-prefix, which does not
 			// start with pro, as vinbero offers --program after --prog. bash
 			// then completes a file name; zsh, as before, only where the
