@@ -444,9 +444,9 @@ __{{prog}}_word_break() {
 __{{prog}}_variables() {
     [[ ${COMP_LINE:0:COMP_POINT} == *\$* ]] || return 1
     if declare -F _comp_compgen_variables >/dev/null; then
-        set -- _comp_get_words _comp_compgen_variables
+        set -- _comp_get_words _comp_compgen_variables "$-"
     elif declare -F _variables >/dev/null; then
-        set -- _get_comp_words_by_ref _variables
+        set -- _get_comp_words_by_ref _variables "$-"
     else
         return 1
     fi
@@ -454,11 +454,16 @@ __{{prog}}_variables() {
         local IFS=$' \t\n'
     fi
     local cur 2>/dev/null || return 1
+    # On a read-only words or cword the helper reads variables it could not
+    # declare, which with set -u would end the completion and clear the line.
+    set +u
     "$1" -n "=:<>&" cur 2>/dev/null
-    # On a read-only words or cword the helper leaves cur empty. The word from
-    # COMP_WORDS then stands in, as before.
+    # It leaves cur empty then. The word from COMP_WORDS stands in, as before.
     [[ -n $cur ]] || cur=${COMP_WORDS[COMP_CWORD]-}
     [[ $cur == \$* ]] && "$2"
+    set -- "$?" "$3"
+    [[ $2 != *u* ]] || set -u
+    return "$1"
 }
 
 # __{{prog}}_redirection completes the file name of a redirection as

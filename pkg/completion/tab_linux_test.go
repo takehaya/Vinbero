@@ -303,6 +303,8 @@ func TestRealBashTabCompletesVariables(t *testing.T) {
 			{"read-only prev", "readonly prev=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
 			{"read-only cword", "readonly cword=1", p + " --server ${SERVE\t", p + " --server ${SERVERS["},
 			{"read-only words", "readonly words=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
+			{"read-only words with set -u", "sub=sid; readonly words=1; set -u", p + " $sub de\t", p + " $sub delete"},
+			{"read-only cword with set -u", "readonly cword=1; set -u", p + " --server ${SERVE\t", p + " --server ${SERVERS["},
 			// The script's own variables are no candidates.
 			{"array named like the script's variables", "__vinbero_server=(a b)", p + " --server ${__vinbero_\t", p + " --server ${__vinbero_server["},
 			{"key that holds the prefix of the script's variables", "declare -A KEYS=([foo__vinbero_completion_host]=a)",
