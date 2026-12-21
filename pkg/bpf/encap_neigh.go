@@ -1668,7 +1668,7 @@ func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relin
 // is resolved through the grace like the others. Only a missing entry is
 // made again: one someone else made since, a dynamic one the kernel learned
 // included, is no longer the keeper's, which would otherwise take it over
-// and, its wait over, delete it.
+// and, its wait over, delete it. One whose device went is forgotten.
 func (k *EncapNeighKeeper) remarkIdleOneLocked(key string, t NeighTarget, up bool) error {
 	n, exists, err := k.neigh.get(t.Ifindex, t.IP)
 	switch {
@@ -1690,6 +1690,8 @@ func (k *EncapNeighKeeper) remarkIdleOneLocked(key string, t NeighTarget, up boo
 	}
 	mine, err := k.makeManaged(t)
 	switch {
+	case errors.Is(err, unix.ENODEV):
+		delete(k.owned, key) // the device went, and its entries with it
 	case err != nil:
 		return err
 	case !mine:
