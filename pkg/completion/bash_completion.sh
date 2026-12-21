@@ -253,7 +253,10 @@ __{{prog}}_matches() {
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
+    # An expansion that fails, as of an unset variable with set -u, could end
+    # the subshell this runs in. A subshell of its own tries it first.
     if [[ $1 != "#"* ]] && __{{prog}}_safe_word "$1" &&
+        { [[ $1 != *\$* ]] || ( eval ": $1" ) >/dev/null 2>&1; } &&
         eval "__{{prog}}_append $1"; then
         return 0
     fi

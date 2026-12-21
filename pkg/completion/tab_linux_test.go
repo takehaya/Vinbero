@@ -144,6 +144,8 @@ func TestRealTabCompletes(t *testing.T) {
 			{"file name of a redirection", "touch unique-name", p + " sid > uniq\t", p + " sid > unique-name"},
 			{"after an unknown user name", "", p + " --server ~nobody-here sid de\t", p + " --server ~nobody-here sid delete"},
 			{"set -u", "set -u", p + " sid de\t", p + " sid delete"},
+			// The expansion fails, so the word reaches the program as typed.
+			{"unset variable with set -u", "unset missing; set -u", p + " --server $missing sid delete --tri\t", p + " --server $missing sid delete --trigger-prefix"},
 			// The completion system of zsh has locals of these names.
 			{"variable named like a local of the shell", "line=http://x", p + " --server $line sid de\t", p + " --server $line sid delete"},
 			{"variable in braces named like a local of the shell", "state=http://x", p + " --server ${state} sid de\t", p + " --server ${state} sid delete"},

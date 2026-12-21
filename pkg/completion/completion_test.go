@@ -472,23 +472,31 @@ func TestCompletionArguments(t *testing.T) {
 	}
 }
 
-// A word whose expansion fails, as a negative subscript does before bash 4.2,
-// reaches the program as typed, and an empty array in quotes gives no word,
-// also where the user has set ksh_arrays in zsh.
+// A word whose expansion fails, as a negative subscript does before bash 4.2
+// or an unset variable with set -u, reaches the program as typed, and an
+// empty array in quotes gives no word, also where the user has set ksh_arrays
+// in zsh.
 func TestTabExpandsWordsAsTheUsersShellDoes(t *testing.T) {
 	for _, sh := range testShells() {
-		sh.setup = "parts=(a sid); extras=()"
+		setup := "parts=(a sid); extras=(); unset missing"
 		if sh.binary() == "zsh" {
-			sh.setup += "\ntypeset -A _comp_caller_options; _comp_caller_options=(ksharrays on)"
+			setup += "\ntypeset -A _comp_caller_options; _comp_caller_options=(ksharrays on)"
 		}
-		for _, line := range [][]string{
-			{testProg, "--server", "${parts[-1]}", "sid", "de"},
-			{testProg, "--server", "x", `"${extras[@]}"`, "sid", "de"},
+		for _, tc := range []struct {
+			setup string
+			line  []string
+			want  string
+		}{
+			{"", []string{testProg, "--server", "${parts[-1]}", "sid", "de"}, "delete"},
+			{"", []string{testProg, "--server", "x", `"${extras[@]}"`, "sid", "de"}, "delete"},
+			{"set -u", []string{testProg, "--server", "$missing", "sid", "delete", "--tri"}, "--trigger-prefix"},
 		} {
-			t.Run(sh.name+"/"+strings.Join(line, " "), func(t *testing.T) {
+			caseShell := sh
+			caseShell.setup = setup + "\n" + tc.setup
+			t.Run(sh.name+"/"+strings.Join(tc.line, " "), func(t *testing.T) {
 				t.Parallel()
-				if got := pressTab(t, sh, line...); !slices.Equal(got, []string{"delete"}) {
-					t.Errorf("TAB on %q gave %q, want delete", line, got)
+				if got := pressTab(t, caseShell, tc.line...); !slices.Equal(got, []string{tc.want}) {
+					t.Errorf("TAB on %q gave %q, want %s", tc.line, got, tc.want)
 				}
 			})
 		}
