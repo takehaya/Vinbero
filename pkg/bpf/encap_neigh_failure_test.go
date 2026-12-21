@@ -760,3 +760,63 @@ func TestEncapNeighKeeperRemakesADeletedIdleNexthop(t *testing.T) {
 		t.Error("the keeper does not own the entry it made again")
 	}
 }
+
+// A deleted entry the set still used when the delete came is made again
+// when a route change in the same pass leaves it, as one already left.
+func TestEncapNeighKeeperRemakesADeletedNexthopARouteLeaves(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	delete(nt.entries, key) // flushed, the link staying up
+	delete(nt.ours, key)
+	k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1")}}, nil, func() {})
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // within the debounce
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+		t.Errorf("want the deleted %s made again as the keeper's", key)
+	}
+}
+
+// After the neighbour subscription comes back, an entry a route left that
+// was deleted while the subscription was down is made again.
+func TestEncapNeighKeeperRemakesAnIdleNexthopDeletedWhileUnsubscribed(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	k.neighSt = netlinksub.New(zap.NewNop(), "test")
+	k.subNeighs = func() (*neighSub, error) {
+		return &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}, nil
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // the route leaves fe80::1 on 2
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	delete(nt.entries, key) // flushed while unsubscribed: no event
+	delete(nt.ours, key)
+	if sub, _ := k.retryNeighSub(func() {}); sub == nil {
+		t.Fatal("no subscription")
+	}
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+		t.Errorf("want the deleted %s made again as the keeper's", key)
+	}
+}

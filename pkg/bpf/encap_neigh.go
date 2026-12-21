@@ -900,9 +900,11 @@ type EncapNeighKeeper struct {
 	// destination it rescues afterwards has its next hops there re-probed by
 	// the next pass (rescuePLocked).
 	relinked map[uint32]struct{}
-	// regone are the owned entries no destination uses that were deleted
-	// (deletedNeigh): the next pass makes them again, so that a route that
-	// takes one back within the release grace finds it resolved.
+	// regone are the owned entries that were deleted (deletedNeigh), or may
+	// have been while the neighbour subscription was down (regoneAllOwned):
+	// the next pass makes again those no destination uses then, so that a
+	// route that takes one back within the release grace finds it resolved.
+	// The pass makes the set's next hops again anyway.
 	regone map[string]struct{}
 	// wanted and wantedDevs are the next hops of the set and their
 	// devices, as of the last pass; the watch reads them.
@@ -1959,18 +1961,29 @@ func (k *EncapNeighKeeper) keepsNeigh(ifindex int, ip net.IP) bool {
 }
 
 // deletedNeigh reports whether a deleted entry is to be made again, as
-// keepsNeigh does, and notes an owned one no destination uses (regone): a
-// pass makes only the set's next hops, and remarkIdleLocked this one.
+// keepsNeigh does, and notes an owned one (regone): a pass makes only the
+// next hops of the set, which a route change coalesced with the delete may
+// no longer hold, and remarkIdleLocked the others.
 func (k *EncapNeighKeeper) deletedNeigh(ifindex int, ip net.IP) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	key := neighKey(uint32(ifindex), ip)
 	_, wanted := k.wanted[key]
 	_, owned := k.owned[key]
-	if owned && !wanted {
+	if owned {
 		k.noteRegoneLocked(key)
 	}
 	return wanted || owned
+}
+
+// regoneAllOwned notes every owned entry (regone) after the neighbour
+// subscription came back: one may have been deleted while it was down.
+func (k *EncapNeighKeeper) regoneAllOwned() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for key := range k.owned {
+		k.noteRegoneLocked(key)
+	}
 }
 
 // hasNexthopsOn reports whether a next hop of the set, or an entry the keeper
@@ -2150,6 +2163,7 @@ func (k *EncapNeighKeeper) retryNeighSub(pending func()) (*neighSub, <-chan time
 		return nil, time.After(k.neighSt.Failed(err))
 	}
 	k.neighSt.Restored()
+	k.regoneAllOwned()
 	k.setFlag(false, true)
 	pending()
 	return sub, nil
