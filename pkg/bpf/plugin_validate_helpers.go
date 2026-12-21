@@ -379,6 +379,6 @@ var helperReturnsPointer = map[asm.BuiltinFunc]bool{
 	asm.FnSkcToTcp6Sock: true, asm.FnSkcToTcpSock: true, asm.FnSkcToTcpTimewaitSock: true,
 	asm.FnSkcToTcpRequestSock: true, asm.FnSkcToUdp6Sock: true, asm.FnSkcToUnixSock: true,
 	asm.FnSkcToMptcpSock: true,
-	asm.FnSkStorageGet: true, asm.FnTaskStorageGet: true, asm.FnInodeStorageGet: true, asm.FnCgrpStorageGet: true,
+	asm.FnSkStorageGet:   true, asm.FnTaskStorageGet: true, asm.FnInodeStorageGet: true, asm.FnCgrpStorageGet: true,
 	asm.FnPerCpuPtr: true, asm.FnThisCpuPtr: true, asm.FnGetCurrentTaskBtf: true, asm.FnTaskPtRegs: true,
 }

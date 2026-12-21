@@ -799,6 +799,13 @@ func TestPluginFlow_NumberSourcesAtUnknownPlace(t *testing.T) {
 		{"kconfig", asm.Instructions{asm.LoadMapValue(asm.R9, 0, 0), asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord)}, true},
 		{"ktime", asm.Instructions{asm.FnKtimeGetNs.Call(), asm.Mov.Reg(asm.R9, asm.R0)}, true},
 		{"counter", asm.Instructions{asm.LoadMem(asm.R9, asm.R7, 0, asm.DWord)}, true},
+		{"atomic", asm.Instructions{
+			asm.Mov.Imm(asm.R9, 0),
+			asm.StoreMem(asm.RFP, -24, asm.R9, asm.DWord),
+			asm.Mov.Imm(asm.R9, 1),
+			asm.AddAtomic.Mem(asm.RFP, asm.R9, asm.DWord, -24),
+			asm.LoadMem(asm.R9, asm.RFP, -24, asm.DWord),
+		}, true},
 		{"context", asm.Instructions{asm.LoadMem(asm.R9, asm.R6, 0, asm.DWord)}, false},
 		{"kptr", concat(lookupKeyAt(asm.R9, "objs", "out", -24), asm.Instructions{asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord)}), false},
 		{"task", asm.Instructions{asm.FnGetCurrentTaskBtf.Call(), asm.Mov.Reg(asm.R9, asm.R0)}, false},
@@ -823,7 +830,7 @@ func TestPluginFlow_NumberSourcesAtUnknownPlace(t *testing.T) {
 // happens to hold, so the callback that bpf_loop runs later sees the slot of
 // its caller as it is at that call.
 func TestPluginFlow_FunctionInUnusedArgument(t *testing.T) {
-	prog := func(spare asm.Register) *ebpf.ProgramSpec {
+	prog := func(spare asm.Register, call asm.Instruction) *ebpf.ProgramSpec {
 		return plugin(concat(
 			lookupKeyAt(asm.R6, "tailcall_ctx_map", "out", -16),
 			asm.Instructions{asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord)},
@@ -832,7 +839,7 @@ func TestPluginFlow_FunctionInUnusedArgument(t *testing.T) {
 				asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
 				loadFuncPtr(spare, "cb"),
 				asm.Mov.Reg(asm.R8, spare),
-				asm.FnKtimeGetNs.Call(),
+				call,
 				asm.Mov.Imm(asm.R1, 1),
 				asm.Mov.Reg(asm.R2, asm.R8),
 				asm.Mov.Reg(asm.R3, asm.RFP),
@@ -846,8 +853,45 @@ func TestPluginFlow_FunctionInUnusedArgument(t *testing.T) {
 			asm.Return(),
 		})
 	}
-	wantAccepted(t, prog(asm.R8))
-	wantAccepted(t, prog(asm.R5))
+	// count_it is a kfunc that takes no argument.
+	for _, call := range []asm.Instruction{asm.FnKtimeGetNs.Call(), kfuncCall("count_it")} {
+		for _, spare := range []asm.Register{asm.R8, asm.R5} {
+			spec := flowKfuncs(t)
+			spec.Maps = map[string]*ebpf.MapSpec{
+				"plugin_counter_map": {Name: "plugin_counter_map"},
+				"tailcall_ctx_map":   {Name: "tailcall_ctx_map"},
+			}
+			spec.Programs = map[string]*ebpf.ProgramSpec{"flow": prog(spare, call)}
+			if _, err := ValidatePluginCollection(spec, "flow", roSet()); err != nil {
+				t.Errorf("%v with the function in %v: %v", call, spare, err)
+			}
+		}
+	}
+}
+
+// The index a bpf_loop callback gets is a number, also stored at a stack place
+// the analysis does not know.
+func TestPluginFlow_LoopIndexAtUnknownPlace(t *testing.T) {
+	wantAccepted(t, plugin(concat(
+		lookupKeyAt(asm.R7, "plugin_counter_map", "out", -16),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -8, asm.R7, asm.DWord),
+			asm.Mov.Imm(asm.R1, 2),
+			loadFuncPtr(asm.R2, "cb"),
+			asm.Mov.Imm(asm.R3, 0),
+			asm.Mov.Imm(asm.R4, 0),
+			asm.FnLoop.Call(),
+			asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+		}), asm.Instructions{
+		asm.Mov.Reg(asm.R8, asm.R1).WithSymbol("cb"),
+		asm.And.Imm(asm.R8, 8),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Reg(asm.R2, asm.R8),
+		asm.StoreMem(asm.R2, -24, asm.R1, asm.DWord),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+	}))
 }
 
 // A pointer that was compared with 0 already is not 0 in the function it is
