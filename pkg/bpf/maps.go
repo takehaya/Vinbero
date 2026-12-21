@@ -2869,11 +2869,20 @@ func (m *MapOperations) deleteHeadendL2Locked(key *HeadendL2Key) (uint16, error)
 	if err != nil {
 		return 0, err
 	}
+	if err := m.removeHeadendL2Locked(key); err != nil {
+		return 0, err
+	}
+	return bd, nil
+}
+
+// removeHeadendL2Locked deletes the entry at key and its ESI. The caller
+// holds headendL2Lifecycle and knows the entry's BD.
+func (m *MapOperations) removeHeadendL2Locked(key *HeadendL2Key) error {
 	if err := m.objs.HeadendL2Map.Delete(key); err != nil {
-		return 0, fmt.Errorf("failed to delete headend L2 entry: %w", err)
+		return fmt.Errorf("failed to delete headend L2 entry: %w", err)
 	}
 	_ = m.objs.HeadendL2ExtMap.Delete(key)
-	return bd, nil
+	return nil
 }
 
 // headendL2BDLocked returns the BD of the headend_l2 entry at key, 0 when
@@ -2991,11 +3000,12 @@ func (m *MapOperations) DeleteHeadendL2Where(match func(ifindex uint32) bool) (i
 	}
 	var errs []error
 	n := 0
-	for key := range entries {
+	for key, entry := range entries {
 		if !match(key.Ifindex) {
 			continue
 		}
-		bd, err := m.deleteHeadendL2Locked(&key)
+		// The list holds the BD: nothing else writes the map under the lock.
+		err := m.removeHeadendL2Locked(&key)
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			continue
 		}
@@ -3003,8 +3013,8 @@ func (m *MapOperations) DeleteHeadendL2Where(match func(ifindex uint32) bool) (i
 			errs = append(errs, fmt.Errorf("delete headend_l2 ifindex=%d vlan=%d: %w", key.Ifindex, key.VlanId, err))
 			continue
 		}
-		if bd != 0 {
-			touched[bd] = struct{}{}
+		if entry.BdId != 0 {
+			touched[entry.BdId] = struct{}{}
 		}
 		n++
 	}

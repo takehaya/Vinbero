@@ -186,6 +186,8 @@ func TestHeadendL2ChangeStopsWhenTheEntryCannotBeRead(t *testing.T) {
 	if err := bad.Lookup(key, &v); err != nil {
 		t.Errorf("the entry was deleted: %v", err)
 	}
+	// The bulk delete takes each entry's BD from its list of the map, which
+	// fails the same way.
 	if n, err := m.DeleteHeadendL2Where(func(uint32) bool { return true }); n != 0 || err == nil {
 		t.Errorf("DeleteHeadendL2Where = %d, %v; want 0 and an error", n, err)
 	}
