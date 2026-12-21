@@ -1013,3 +1013,39 @@ func TestEncapNeighKeeperForgetsAWantedEntrySomeoneReplaced(t *testing.T) {
 		t.Errorf("made %s again, which no destination uses and someone else made", key)
 	}
 }
+
+// On an IPv6 tunnel a neighbour update carries the tunnel's remote for its
+// address. A deleted entry a route left that the keeper keeps through its
+// wait is still made again.
+func TestEncapNeighKeeperRemakesADeletedIdleNexthopOnATunnel(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::5", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	k.linkEncap = func(ifindex int) string {
+		if ifindex == 2 {
+			return "tunnel6"
+		}
+		return "ether"
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3), route("fc00:2::/32", "fe80::5", 2)} // fe80::1 left
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	delete(nt.entries, key) // flushed, the link staying up
+	delete(nt.ours, key)
+	k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("2001:db8::9")}}, nil, func() {}) // the tunnel's remote
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+		t.Errorf("want the deleted %s made again as the keeper's", key)
+	}
+}

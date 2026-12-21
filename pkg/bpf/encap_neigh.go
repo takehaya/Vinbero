@@ -817,6 +817,10 @@ type EncapNeighKeeper struct {
 	subNeighs  func() (*neighSub, error)
 	subLinks   func() (*linkSub, error)
 	linkList   func() ([]netlink.Link, error)
+	// linkEncap is a device's encapsulation type (LinkAttrs.EncapType):
+	// on an IPv6 tunnel ("tunnel6") the library gives a neighbour update the
+	// link-layer address, the tunnel's remote, for its address.
+	linkEncap func(ifindex int) string
 	// routeSt, neighSt and linkSt follow the three subscriptions and log
 	// their state changes.
 	routeSt, neighSt, linkSt *netlinksub.State
@@ -1149,6 +1153,13 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 			return claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip)
 		},
 		reprobe: map[uint32]struct{}{},
+		linkEncap: func(ifindex int) string {
+			l, err := netlink.LinkByIndex(ifindex)
+			if err != nil {
+				return ""
+			}
+			return l.Attrs().EncapType
+		},
 	}
 	k.routeSt = netlinksub.New(k.logger, "encap next hops: routes")
 	k.neighSt = netlinksub.New(k.logger, "encap next hops: neighbours")
@@ -2036,6 +2047,25 @@ func (k *EncapNeighKeeper) deletedNeigh(ifindex int, ip net.IP) bool {
 	return wanted || owned
 }
 
+// deletedOnTunnel reports whether a deleted entry that deletedNeigh did not
+// know may still be one the keeper keeps: on an IPv6 tunnel the update
+// carries the tunnel's remote for the address. Every owned entry of the
+// device is then noted (regone), and the set's next hops are checked by the
+// pass.
+func (k *EncapNeighKeeper) deletedOnTunnel(ifindex int) bool {
+	if !k.hasNexthopsOn(ifindex) || k.linkEncap(ifindex) != "tunnel6" {
+		return false
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for key, t := range k.owned {
+		if t.Ifindex == uint32(ifindex) {
+			k.noteRegoneLocked(key)
+		}
+	}
+	return true
+}
+
 // regoneAllOwned notes every owned entry (regone) after the neighbour
 // subscription came back: one may have been deleted while it was down.
 func (k *EncapNeighKeeper) regoneAllOwned() {
@@ -2164,7 +2194,7 @@ func (c carrierState) cameUp(u netlink.LinkUpdate) bool {
 
 func (k *EncapNeighKeeper) handleNeighUpdate(u netlink.NeighUpdate, rearm map[int32]time.Time, pending func()) {
 	switch {
-	case u.Type == unix.RTM_DELNEIGH && k.deletedNeigh(u.LinkIndex, u.IP):
+	case u.Type == unix.RTM_DELNEIGH && (k.deletedNeigh(u.LinkIndex, u.IP) || k.deletedOnTunnel(u.LinkIndex)):
 		k.setFlag(false, true)
 		pending()
 	case u.Type == unix.RTM_NEWNEIGH && u.State == netlink.NUD_FAILED:
