@@ -915,6 +915,11 @@ func TestEncapNeighKeeperLeavesWhatTheBUMSlotsRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	ReleaseNeighResolved(ifindex, bum)
+	// The claim is gone, as after a restart: the entry's protocol alone
+	// keeps it.
+	if _, held := bumNeighClaims.Load(neighKey(ifindex, bum)); held {
+		t.Fatal("the BUM slots still claim the entry they released")
+	}
 	main, walk := []netlink.Route{}, []netip.Addr{}
 	k, _ := newFakeKeeper(t, &main, &walk, &fakeNeighTable{}, zap.NewNop())
 	useKernelNeighs(k)
@@ -922,8 +927,8 @@ func TestEncapNeighKeeperLeavesWhatTheBUMSlotsRelease(t *testing.T) {
 	if err := k.pass(); err != nil {
 		t.Fatal(err)
 	}
-	if n, ok, err := getNeighbour(ifindex, bum); err != nil || !ok || !neighManaged(n.Neigh) {
-		t.Errorf("the BUM slots' released entry: %+v found %v, %v; want it kept managed", n, ok, err)
+	if n, ok, err := getNeighbour(ifindex, bum); err != nil || !ok || !neighManaged(n.Neigh) || n.Protocol != bumNeighProtocol {
+		t.Errorf("the BUM slots' released entry: %+v found %v, %v; want it kept managed with protocol %d", n, ok, err, bumNeighProtocol)
 	}
 	if n, ok, err := getNeighbour(ifindex, earlier); ok || err != nil {
 		t.Errorf("an earlier keeper's unused entry is still there: %+v, %v", n, err)
