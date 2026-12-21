@@ -449,7 +449,10 @@ __{{prog}}_variables() {
         local IFS=$' \t\n'
     fi
     local cur 2>/dev/null || return 1
-    "$1" -n "=:<>&" cur 2>/dev/null || return 1
+    "$1" -n "=:<>&" cur 2>/dev/null
+    # On a read-only words or cword the helper leaves cur empty. The word from
+    # COMP_WORDS then stands in, as before.
+    [[ -n $cur ]] || cur=${COMP_WORDS[COMP_CWORD]-}
     [[ $cur == \$* ]] && "$2"
 }
 

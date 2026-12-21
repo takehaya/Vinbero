@@ -292,6 +292,8 @@ func TestRealBashTabCompletesVariables(t *testing.T) {
 			{"array name as the target of a redirection", "", p + " sid > ${SERVE\t", p + " sid > ${SERVERS["},
 			{"array index after a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS,"`, p + " --server a,${SERVERS[1\t", p + " --server a,${SERVERS[1]}"},
 			{"read-only prev", "readonly prev=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
+			{"read-only cword", "readonly cword=1", p + " --server ${SERVE\t", p + " --server ${SERVERS["},
+			{"read-only words", "readonly words=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
 			// The script's own variables are no candidates.
 			{"array named like the script's variables", "__vinbero_server=(a b)", p + " --server ${__vinbero_\t", p + " --server ${__vinbero_server["},
 			{"key that holds the prefix of the script's variables", "declare -A KEYS=([foo__vinbero_completion_host]=a)",
