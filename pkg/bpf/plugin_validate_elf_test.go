@@ -1,7 +1,9 @@
 package bpf
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +23,32 @@ func dispatchTo(mapNames ...string) *ebpf.CollectionSpec {
 	}
 	spec.Programs = map[string]*ebpf.ProgramSpec{"flow": plugin(entry)}
 	return spec
+}
+
+// The type comes from the section of a compiled object as cilium/ebpf reads
+// it: SEC("xdp") is accepted as XDP, SEC("tc") is refused.
+func TestValidatePluginCollection_ProgramTypeFromELF(t *testing.T) {
+	for _, tc := range []struct{ object, program, want string }{
+		{"plugin-counter/plugin.o", "plugin_counter", ""},
+		{"plugin-counter-evil/tc_section.o", "tc_section_evil", `got type SchedCLS from section "tc"`},
+	} {
+		spec, err := ebpf.LoadCollectionSpec("../../sdk/examples/" + tc.object)
+		if errors.Is(err, os.ErrNotExist) {
+			t.Skipf("build the examples: make -C sdk/examples/%s", strings.Split(tc.object, "/")[0])
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := ValidatePluginCollection(spec, tc.program, SharedReadOnlyMapNamesSet())
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: %v", tc.object, err)
+		case tc.want == "" && target.Type != ebpf.XDP:
+			t.Errorf("%s would load as %s", tc.object, target.Type)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: want an error with %q, got %v", tc.object, tc.want, err)
+		}
+	}
 }
 
 func TestValidatePluginCollection_ProgramType(t *testing.T) {

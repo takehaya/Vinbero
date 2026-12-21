@@ -127,12 +127,16 @@ jobs:
           VINBERO_CPLANE_PARITY=1 go test -race -run '^TestCDplaneMalformedConfigPreservesRunningInstance$' ./pkg/cplane
 
       # pkg/bpf's TestPluginSlotEquivalence compares these plugins with the
-      # built-in programs, and TestPluginFlow_SameVerdictForOneELF parses a
-      # negative plugin many times. Both skip when their objects are missing.
+      # built-in programs, TestPluginFlow_SameVerdictForOneELF parses a
+      # negative plugin many times, and
+      # TestValidatePluginCollection_ProgramTypeFromELF reads the program type
+      # of plugin-counter and of a negative plugin. They skip when their
+      # objects are missing.
       - name: Build the plugin slot fixtures
         run: |
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
+          make -C sdk/examples/plugin-counter BPF_CLANG=clang-18
           make -C sdk/examples/plugin-counter-evil BPF_CLANG=clang-18
 
       # The tests below run under sudo, and some build Go code themselves

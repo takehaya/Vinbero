@@ -21,6 +21,7 @@
 | `tailcall.c` | 条件によって `sid_endpoint_progs` か、許可されていない `service_return_progs` に `bpf_tail_call` する |
 | `cross_kind.c` | `endpoint` のスロット用なのに `headend_v6_progs` に `bpf_tail_call` する (`slot-type:` の行で `--type` を渡す) |
 | `detached.c` | アドレスだけを取った関数が、引数で受けた map に `bpf_tail_call` する。どの map かは分からないので拒否する。`pkg/bpf` は同じ object を何度も読み、毎回同じ理由で拒否されることを確かめる |
+| `tc_section.c` | `SEC("tc")` の program。型は XDP に書き換えずに検査し、拒否する。`pkg/bpf` はこの object と `plugin-counter` の object を ELF から読み、型の検査を確かめる |
 
 プラグインからは共有 read-only マップは **読み取り専用** です。コントロールプレーンの状態を
 プラグインが上書きすると、vinbero 全体の動作が壊れる可能性があります。検査は
