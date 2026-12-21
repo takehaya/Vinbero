@@ -361,7 +361,10 @@ type resolution struct {
 
 // resolve returns the next hops of each destination. A failed lookup is in
 // the error, and its destination in partial. A failed dump of the main table
-// makes every destination partial; the rule lookups still run.
+// makes every destination partial, and the routes it returned are not used:
+// an interrupted dump may lack a destination's longest match, and a shorter
+// one would make a next hop no lookup selects managed. The rule lookups
+// still run.
 func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 	res := &resolution{targets: make(map[netip.Addr][]NeighTarget, len(dsts)), partial: map[netip.Addr]struct{}{}, unreadable: map[netip.Addr]struct{}{}}
 	if len(dsts) == 0 {
@@ -379,6 +382,7 @@ func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 		for _, d := range dsts {
 			res.partial[d] = struct{}{}
 		}
+		routes = nil
 	}
 	main := newMainTable(routes)
 	for _, d := range dsts {

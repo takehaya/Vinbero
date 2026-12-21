@@ -105,6 +105,38 @@ func TestEncapNeighKeeperResolvesWithoutTheMainTable(t *testing.T) {
 	}
 }
 
+// An interrupted dump of the main table may lack a destination's longest
+// match: its routes are not used, so a shorter route's next hop, which no
+// lookup selects, is not made managed. The destination keeps what it had.
+func TestEncapNeighKeeperIgnoresAnInterruptedMainDump(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/48", "fe80::1", 2), route("fc00::/16", "fe80::9", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	for _, dumpErr := range []error{
+		netlink.ErrDumpInterrupted,
+		errors.Join(&netlinksub.RoutesUndecodedError{Err: errors.New("invalid SEG6 encap")}, netlink.ErrDumpInterrupted),
+	} {
+		k.res.dumpMain = func() ([]netlink.Route, error) { return main[1:], dumpErr }
+		nt.sets = nil
+		k.setFlag(true, false)
+		if err := k.pass(); err == nil {
+			t.Errorf("%v: a pass whose main-table dump was interrupted reports no error", dumpErr)
+		}
+		gw, short := neighKey(2, net.ParseIP("fe80::1")), neighKey(2, net.ParseIP("fe80::9"))
+		var keys []string
+		for _, nh := range k.targetsLocked() {
+			keys = append(keys, nh.key())
+		}
+		if slices.Contains(nt.sets, short) || !slices.Equal(keys, []string{gw}) {
+			t.Errorf("%v: managed %v, next hops %v; want only %s kept", dumpErr, nt.sets, keys, gw)
+		}
+	}
+}
+
 // A pass that fails does not lose what it was asked: a destination written
 // while the main table cannot be read, and a next hop whose entry cannot be
 // set, are tried again after a wait, without another event and long before
