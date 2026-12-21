@@ -1259,6 +1259,66 @@ func TestBumRebuildSwapsEveryDevmapBeforeKeepingNexthops(t *testing.T) {
 	}
 }
 
+// An AC moved to another BD is taken out of its old BD's devmaps before the
+// new BD is rebuilt: keeping the new BD's next hops may wait on netlink, and
+// the old devmaps would meanwhile send the old BD's BUM to the AC.
+func TestBumMovedACLeavesItsOldBDFirst(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumv-up")
+	x, y, z := dummyIfindex(t, "bumv-x"), dummyIfindex(t, "bumv-y"), dummyIfindex(t, "bumv-z")
+	const bd2 = bumTestBD + 1
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.mapOps.SetBumDevmapSync(s)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+	var oldAtFirstKeep map[uint32]devmapVal
+	watching := false
+	s.SetNeighKeeper(func(uint32, net.IP) error {
+		if watching && oldAtFirstKeep == nil {
+			oldAtFirstKeep = devmapEntries(t, h.objs.BumFloodMap, bumTestBD)
+		}
+		return nil
+	})
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	ac := func(ifindex uint32, bd uint16) {
+		t.Helper()
+		if err := h.mapOps.CreateHeadendL2(ifindex, 100, &HeadendEntry{
+			Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n,
+			SrcAddr: src, Segments: segs, BdId: bd,
+		}, [ESILen]byte{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createFloodPeer(t, h, 0)
+	psrc, _ := ParseIPv6("fc00:1::5")
+	psegs, pn, _ := ParseSegments([]string{"fc00:100:9::1"})
+	if err := h.mapOps.CreateBdPeer(bd2, 0, &HeadendEntry{
+		Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: pn,
+		SrcAddr: psrc, Segments: psegs,
+	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	ac(x, bumTestBD)
+	ac(y, bumTestBD)
+	ac(z, bd2)
+	if _, in := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[y]; !in {
+		t.Fatal("the AC is not in its first BD's devmap")
+	}
+	watching = true
+	ac(y, bd2)
+	if oldAtFirstKeep == nil {
+		t.Fatal("the move kept no next hop")
+	}
+	if _, in := oldAtFirstKeep[y]; in {
+		t.Errorf("the old BD still sent to the moved AC when the first next hop was kept: %v", oldAtFirstKeep)
+	}
+	if _, in := devmapEntries(t, h.objs.BumFloodMap, bd2)[y]; !in {
+		t.Error("the moved AC is not in its new BD's devmap")
+	}
+}
+
 // A devmap that refuses an entry for a device that exists fails the build,
 // and the watch retries it: left out, the AC would get no BUM and nothing
 // would say so. Only a device that is gone is left out.

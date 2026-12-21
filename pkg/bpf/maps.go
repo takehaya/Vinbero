@@ -2811,7 +2811,9 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	defer m.headendL2Lifecycle.Unlock()
 	var prev HeadendEntry
 	if m.objs.HeadendL2Map.Lookup(key, &prev) == nil && prev.BdId != entry.BdId {
-		touched = append(touched, prev.BdId) // the AC left its old BD
+		// The AC left its old BD, rebuilt first: until then its devmaps
+		// still send that BD's BUM to the AC.
+		touched = []uint16{prev.BdId, entry.BdId}
 	}
 	var ext BpfHeadendL2ExtVal
 	hadESI := m.objs.HeadendL2ExtMap.Lookup(key, &ext) == nil
