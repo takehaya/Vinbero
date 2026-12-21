@@ -844,6 +844,10 @@ type EncapNeighKeeper struct {
 	// back (usersKnownLocked).
 	walked     bool
 	unresolved map[netip.Addr]bool
+	// seededUnread says the last read of the End.AD cache failed
+	// (addSeededLocked), until a read or a complete walk succeeds: like an
+	// incomplete walk, it may hide a user.
+	seededUnread bool
 	// bumKnown says the BUM devmap sync knows every next hop its flood
 	// slots use; before that an entry may be one a slot has not claimed yet.
 	bumKnown func() bool
@@ -1235,6 +1239,9 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	relink := k.takeLeftLocked(ev.relink)
 	aerr := k.adoptEarlierLocked()
 	k.walked = werr == nil
+	if werr == nil {
+		k.seededUnread = false // the walk read the End.AD cache
+	}
 	seen := make(map[netip.Addr]struct{}, len(dsts)+len(notified))
 	for _, d := range dsts {
 		seen[d] = struct{}{}
@@ -1353,16 +1360,16 @@ func (k *EncapNeighKeeper) runEvents(retry bool) error {
 // notification (walkSeeded), which only a walk finds: a resolution of the
 // whole set that may give next hops back must know their users. It reports
 // whether the set is whole; when the destinations cannot all be read, nothing
-// is given back, the waits start again, as a user may be among those not read,
-// and the retry checks again (recheck).
+// is given back and the waits stop until a read succeeds (seededUnread), as a
+// user may be among those not read, and the retry checks again (recheck).
 func (k *EncapNeighKeeper) addSeededLocked(want map[netip.Addr]struct{}) (bool, error) {
 	seeded, err := k.walkSeeded()
 	for _, d := range seeded {
 		delete(k.missed, d) // in the maps: in use
 		want[d] = struct{}{}
 	}
+	k.seededUnread = err != nil
 	if err != nil {
-		clear(k.idleSince)
 		k.recheck = true
 		return false, fmt.Errorf("read the End.AD cache: %w", err)
 	}
@@ -1606,10 +1613,11 @@ func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relin
 }
 
 // usersKnownLocked reports whether the keeper knows every user of an owned
-// next hop: the last walk was complete, every destination is resolved, and the
-// BUM flood slots hold what they use.
+// next hop: the last walk, and any later read of the End.AD cache, was
+// complete, every destination is resolved, and the BUM flood slots hold what
+// they use.
 func (k *EncapNeighKeeper) usersKnownLocked() bool {
-	return k.walked && len(k.unresolved) == 0 && k.bumKnown()
+	return k.walked && !k.seededUnread && len(k.unresolved) == 0 && k.bumKnown()
 }
 
 // releaseUnusedLocked records which owned next hops wanted does not hold
@@ -1657,7 +1665,7 @@ var errReleaseHeld = errors.New("a release waits until every user of the next ho
 // often would otherwise keep every wait from ending.
 func (k *EncapNeighKeeper) idleLocked(wanted map[string]NeighTarget) []NeighTarget {
 	unknown := k.bumUnknown()
-	if !k.walked || len(k.unresolved) > 0 || !k.bumSettled() || k.queuedNewLocked() {
+	if !k.walked || k.seededUnread || len(k.unresolved) > 0 || !k.bumSettled() || k.queuedNewLocked() {
 		clear(k.idleSince)
 		k.bumUnknownSeen = unknown
 		return nil

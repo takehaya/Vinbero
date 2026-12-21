@@ -1063,7 +1063,10 @@ func TestEncapNeighKeeperReadsSeededDestinationsBeforeARelease(t *testing.T) {
 		t.Fatalf("released %v while the End.AD cache could not be read", nt.dels)
 	}
 	// The read that failed may have hidden a user that has gone since: the
-	// wait starts again.
+	// wait stops until a read succeeds, and starts again from there.
+	if len(k.idleSince) != 0 {
+		t.Errorf("waits %v go on while the End.AD cache cannot be read", k.idleSince)
+	}
 	seedErr = nil
 	clock = clock.Add(time.Second)
 	if err := k.retryPass(); err != nil {
