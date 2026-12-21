@@ -266,7 +266,9 @@ func TestRealZshTabCompletes(t *testing.T) {
 			{"variable named like the script's", "__vinbero_server=x", p + " --server $__vinbero_\t", p + " --server $__vinbero_server"},
 			{"subscript with a leading zero", "setopt octalzeroes; parts=(a b c d e f g sid)", p + " ${parts[010]} de\t", p + " ${parts[010]} delete"},
 			{"unset variable with a wide letter in its name", "addr=x; unset addré", p + " --server $addré sid de\t", p + " --server $addré sid delete"},
-			// A file name is offered only where no matcher matches a candidate.
+			// A file name is offered only where no candidate can match the word,
+			// so neither a later matcher nor another completer is cut off.
+			{"approximate completer", "zstyle ':completion:*' completer _complete _approximate; touch delta", p + " sid delt\t", p + " sid delete"},
 			{"case-insensitive matcher", "zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'; touch DEMO", p + " sid DE\t", p + " sid delete"},
 			{"file name after the last matcher", "zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'; touch probe.o",
 				p + " sid delete --tri pro --vrf x" + left(8) + "\t", p + " sid delete --tri probe.o --vrf x"},

@@ -172,17 +172,19 @@ _{{prog}}() {
 	fi
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
-	# Where no candidate starts with the word, a file name may, as in
-	# --prog pro before another flag, but only after the last matcher of the
-	# matcher-list style, as a later one may still match a candidate.
-	if [[ "${__vinbero_completion_opts[1]}" != "" ]] && _describe 'values' __vinbero_completion_opts; then
-		return 0
+	# A flag never matches a word without a "-" at its start, as where the
+	# program offers --program after --prog. Without other candidates a file
+	# name may.
+	if [[ $PREFIX != -* ]]; then
+		__vinbero_completion_opts=("${(@)__vinbero_completion_opts:#-*}")
+	fi
+	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
+		_describe 'values' __vinbero_completion_opts
 	elif __{{prog}}_unsafe_path "${words[CURRENT]}"; then
 		return 1
-	elif [[ "${__vinbero_completion_opts[1]}" != "" && -n ${_matchers+set} ]] && (( ${_matcher_num:-1} < ${#_matchers} )); then
-		return 1
+	else
+		_files
 	fi
-	_files
 }
 
 # Don't run the completion function when being source-ed or eval-ed.
