@@ -153,6 +153,61 @@ func TestPluginFlow_HelperOutputEndsAtItsLength(t *testing.T) {
 		nil, "could not be resolved")
 }
 
+// A number stored where the analysis does not know, such as an element of a
+// local array at a variable index, adds a number to what every load of the
+// stack may get, which leaves a spilled pointer resolved. A pointer stored
+// there may be what any load gets.
+func TestPluginFlow_NumberStoredAtUnknownPlace(t *testing.T) {
+	prog := func(store asm.Instructions) *ebpf.ProgramSpec {
+		return plugin(concat(
+			asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1)},
+			lookupKeyAt(asm.R6, "plugin_counter_map", "out", -8),
+			asm.Instructions{
+				asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
+				asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+				asm.StoreImm(asm.R3, 0, 1, asm.Word),
+				asm.LoadMem(asm.R8, asm.R9, 4, asm.Word),
+				asm.And.Imm(asm.R8, 1),
+				asm.LSh.Imm(asm.R8, 3),
+				asm.Mov.Reg(asm.R7, asm.RFP),
+				asm.Add.Imm(asm.R7, -32),
+				asm.Add.Reg(asm.R7, asm.R8),
+			},
+			store))
+	}
+	wantAccepted(t, prog(asm.Instructions{asm.StoreImm(asm.R7, 0, 5, asm.Word)}))
+	wantAccepted(t, prog(asm.Instructions{asm.StoreMem(asm.R7, 0, asm.R8, asm.DWord)}))
+	wantRefused(t, prog(concat(
+		lookupKeyAt(asm.R5, "tailcall_ctx_map", "out", -16),
+		asm.Instructions{asm.StoreMem(asm.R7, 0, asm.R5, asm.DWord)})),
+		ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// A helper whose output is of one size, such as the u32 of bpf_check_mtu,
+// writes that many bytes and leaves a pointer spilled beside them.
+func TestPluginFlow_FixedSizeHelperOutput(t *testing.T) {
+	prog := func(mtuLen int16) *ebpf.ProgramSpec {
+		return plugin(concat(
+			asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1)},
+			lookupKeyAt(asm.R6, "plugin_counter_map", "out", -16),
+			asm.Instructions{
+				asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
+				asm.StoreImm(asm.RFP, mtuLen, 0, asm.Word),
+				asm.Mov.Reg(asm.R1, asm.R9),
+				asm.Mov.Imm(asm.R2, 0),
+				asm.Mov.Reg(asm.R3, asm.RFP),
+				asm.Add.Imm(asm.R3, int32(mtuLen)),
+				asm.Mov.Imm(asm.R4, 0),
+				asm.Mov.Imm(asm.R5, 0),
+				asm.FnCheckMtu.Call(),
+				asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+				asm.StoreImm(asm.R3, 0, 1, asm.Word),
+			}))
+	}
+	wantAccepted(t, prog(-12))
+	wantRefused(t, prog(-8), nil, "could not be resolved")
+}
+
 // Where a lookup's result compares equal to 0, a copy of it in a slot is 0 as
 // well, and adds nothing to a pointer.
 func TestPluginFlow_NullCheckAppliesToSpilledCopy(t *testing.T) {

@@ -111,7 +111,11 @@ type flowMachine struct {
 	r      *rand.Rand
 	frames []*flowFrame
 	steps  int
-	wrong  string
+	// body marks the instructions of the random steps, after the ones that
+	// give the registers their first values; bodySteps counts their runs.
+	body      []bool
+	bodySteps int
+	wrong     string
 	// trace, when set, records every instruction the outermost function runs.
 	trace *[]flowRecord
 }
@@ -205,6 +209,9 @@ func (m *flowMachine) run(fn int, args ...flowValue) flowValue {
 	for pc := fn; ; pc++ {
 		if m.steps++; m.steps > 400 || pc >= len(m.flow.ins) {
 			stop()
+		}
+		if m.body != nil && m.body[pc] {
+			m.bodySteps++
 		}
 		m.check(pc, &regs)
 		var rec *flowRecord
@@ -801,7 +808,7 @@ func imprecise(f *pluginFlow, states []flowState) (lost string, checked bool) {
 
 // runRandomly executes the program once and returns what the analysis missed.
 func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) (wrong string, ran int) {
-	m := &flowMachine{flow: f, layout: newFlowLayout(f.ins), states: states, r: r}
+	m := &flowMachine{flow: f, layout: newFlowLayout(f.ins), states: states, r: r, body: randomBody(f.ins)}
 	func() {
 		defer func() {
 			if e := recover(); e != nil {
@@ -812,7 +819,24 @@ func runRandomly(f *pluginFlow, states []flowState, r *rand.Rand) (wrong string,
 		}()
 		m.run(0, flowValue{kind: flowCtx})
 	}()
-	return m.wrong, m.steps
+	return m.wrong, m.bodySteps
+}
+
+// randomBody marks the instructions of a randomFlowProgram from the first
+// random step of each function ("f<n>_0") to the start of the next one.
+func randomBody(ins asm.Instructions) []bool {
+	body := make([]bool, len(ins))
+	in := false
+	for i := range ins {
+		switch sym := ins[i].Symbol(); {
+		case strings.HasSuffix(sym, "_start"):
+			in = false
+		case strings.HasPrefix(sym, "f") && strings.HasSuffix(sym, "_0"):
+			in = true
+		}
+		body[i] = in
+	}
+	return body
 }
 
 // sameFlowState reports whether a and b hold the same registers and stack
@@ -885,14 +909,15 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 	if refused > programs/2 {
 		t.Errorf("%d of %d programs were refused, which leaves too few to check", refused, programs)
 	}
-	// The runs must get somewhere, or they check nothing.
-	if steps < programs*30*8 {
-		t.Errorf("the runs took %d steps in all, too few to check much", steps)
+	// The runs must get into the random steps, or they check nothing: the
+	// values the registers start with need no analysis.
+	if steps < programs*30*10 {
+		t.Errorf("the runs took %d random steps in all, too few to check much", steps)
 	}
 	if precise < programs/10 {
 		t.Errorf("only %d programs were checked for values the analysis gave up on", precise)
 	}
-	t.Logf("%d of %d programs refused, %d steps run, %d checked for lost values", refused, programs, steps, precise)
+	t.Logf("%d of %d programs refused, %d random steps run, %d checked for lost values", refused, programs, steps, precise)
 }
 
 // The analysis computes an operation on two numbers as the interpreter does,

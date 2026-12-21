@@ -44,11 +44,36 @@ var helperSizedArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnDynptrRead:          argR1,
 }
 
+// helperFixedOutputs gives the size of the written arguments of
+// helperWrittenArgs that are always of one size: the u32 of bpf_check_mtu,
+// the long of bpf_strtol and bpf_strtoul, and a struct bpf_dynptr.
+var helperFixedOutputs = map[helperOutput]int64{
+	{asm.FnCheckMtu, asm.R3}:             4,
+	{asm.FnStrtol, asm.R4}:               8,
+	{asm.FnStrtoul, asm.R4}:              8,
+	{asm.FnRingbufReserveDynptr, asm.R4}: 16,
+	{asm.FnDynptrFromMem, asm.R4}:        16,
+	{asm.FnRingbufSubmitDynptr, asm.R1}:  16,
+	{asm.FnRingbufDiscardDynptr, asm.R1}: 16,
+}
+
+// helperOutput is one argument of one helper.
+type helperOutput struct {
+	fn  asm.BuiltinFunc
+	arg asm.Register
+}
+
 // helperOutputSize returns how many bytes the helper call in writes through
 // argument r, or -1 when that is not known: its length argument is not a
 // constant, or the helper has none.
 func helperOutputSize(in *asm.Instruction, r asm.Register, st *flowState) int64 {
-	if !in.IsBuiltinCall() || !helperSizedArgs[asm.BuiltinFunc(in.Constant)].has(r) {
+	if !in.IsBuiltinCall() {
+		return -1
+	}
+	if size, fixed := helperFixedOutputs[helperOutput{asm.BuiltinFunc(in.Constant), r}]; fixed {
+		return size
+	}
+	if !helperSizedArgs[asm.BuiltinFunc(in.Constant)].has(r) {
 		return -1
 	}
 	if size := st.regs[r+1]; size.isNumber() && size.num >= 0 {
