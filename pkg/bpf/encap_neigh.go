@@ -1830,9 +1830,9 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 // (queued, or collected by the sweep), and reports whether there was one.
 // A rescue ends the releases and asks for one more pass, which resolves the
 // set again and so makes any next hop of the rescued destinations released
-// earlier in this one again. A next hop of theirs the pass did not check, on
-// a device whose carrier re-probe the pass ran, is re-probed by that one
-// too. Callers hold mu and pmu.
+// earlier in this one again. A next hop of theirs the pass did not check nor
+// own, on a device whose carrier re-probe the pass ran, is re-probed by that
+// one too. Callers hold mu and pmu.
 func (k *EncapNeighKeeper) rescuePLocked(dsts []netip.Addr) bool {
 	rescued := false
 	for _, d := range dsts {
@@ -1843,7 +1843,8 @@ func (k *EncapNeighKeeper) rescuePLocked(dsts []netip.Addr) bool {
 			k.unresolved[d] = true // its routes were not read this time
 			for _, t := range k.dests[d] {
 				_, checked := k.wanted[t.key()]
-				if _, up := k.relinked[t.Ifindex]; up && !checked {
+				_, owned := k.owned[t.key()] // re-probed all the same (remarkIdleLocked)
+				if _, up := k.relinked[t.Ifindex]; up && !checked && !owned {
 					k.relink[t.Ifindex] = struct{}{} // its re-probe ran without it
 				}
 				k.wanted[t.key()] = struct{}{}
