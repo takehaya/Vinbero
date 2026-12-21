@@ -130,6 +130,9 @@ func TestRealTabCompletes(t *testing.T) {
 			// bash takes a negative subscript from 4.2.
 			{"negative subscript", `parts=(a sid); [[ -z ${BASH_VERSION-} ]] || ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 402)) || : >"$HOME/skip"`,
 				p + " ${parts[-1]} de\t", p + " ${parts[-1]} delete"},
+			// Before 4.2 the word reaches the program as typed, so that sid is
+			// no value of --server.
+			{"negative subscript as a value", "parts=(a sid)", p + " --server ${parts[-1]} sid de\t", p + " --server ${parts[-1]} sid delete"},
 			{"value with colons", "", p + " --server=http://[::1]:80 sid de\t", p + " --server=http://[::1]:80 sid delete"},
 			{"quoted value with a colon", "", p + ` --server "a b":c sid de` + "\t", p + ` --server "a b":c sid delete`},
 			{"redirection", "", p + " 2>/dev/null sid de\t", p + " 2>/dev/null sid delete"},

@@ -472,15 +472,17 @@ func TestCompletionArguments(t *testing.T) {
 	}
 }
 
-// An empty array in quotes gives no word, also where the user has set
-// ksh_arrays in zsh.
+// A word whose expansion fails, as a negative subscript does before bash 4.2,
+// reaches the program as typed, and an empty array in quotes gives no word,
+// also where the user has set ksh_arrays in zsh.
 func TestTabExpandsWordsAsTheUsersShellDoes(t *testing.T) {
 	for _, sh := range testShells() {
-		sh.setup = "extras=()"
+		sh.setup = "parts=(a sid); extras=()"
 		if sh.binary() == "zsh" {
 			sh.setup += "\ntypeset -A _comp_caller_options; _comp_caller_options=(ksharrays on)"
 		}
 		for _, line := range [][]string{
+			{testProg, "--server", "${parts[-1]}", "sid", "de"},
 			{testProg, "--server", "x", `"${extras[@]}"`, "sid", "de"},
 		} {
 			t.Run(sh.name+"/"+strings.Join(line, " "), func(t *testing.T) {

@@ -198,7 +198,12 @@ __{{prog}}_descriptor() {
 # patterns are functions, not variables, so that no name of the script is
 # offered where the user completes the name of a variable.
 __{{prog}}_safe_word() {
-    __{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([-+]?[0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(["@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([-+]?[0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+    # bash before 4.2 fails on a negative subscript.
+    local __vinbero_completion_number='[-+]?[0-9]+'
+    if [[ $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1])) -lt 402 ]]; then
+        __vinbero_completion_number='\+?[0-9]+'
+    fi
+    __{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[('"$__vinbero_completion_number"'|[@*])\])?\}|\$[^A-Za-z0-9_{(["@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[('"$__vinbero_completion_number"'|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
 }
 
 # __{{prog}}_unsafe_path reports whether bash, when it completes the word $1 to
