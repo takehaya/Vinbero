@@ -1498,6 +1498,11 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 		if exists && k.adoptable(key, n) {
 			k.owned[key] = t // an earlier vinberod's
 		}
+		if exists && (neighStatic(n.Neigh) || neighManaged(n.Neigh)) && !n.ours() {
+			// Someone else's since, if it was the keeper's: made again
+			// after a delete only while the set uses it.
+			delete(k.owned, key)
+		}
 		if exists && neighStatic(n.Neigh) {
 			continue
 		}
