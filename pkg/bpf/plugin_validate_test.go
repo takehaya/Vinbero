@@ -1203,7 +1203,6 @@ func TestParseROEnforceMode(t *testing.T) {
 	}
 }
 
-// BTF absent (stripped ELF): validation falls back to asm-level checks and
 // Pins the check-ordering invariant inside ValidatePluginCollection:
 // when a plugin trips BOTH an always-fatal validator (here, oversize
 // aux struct) AND the warn-eligible RO-write check, the returned error
@@ -1212,16 +1211,22 @@ func TestParseROEnforceMode(t *testing.T) {
 // implicitly skip the aux-size check, loading an unsafe plugin.
 func TestValidatePluginCollection_RWWriteDoesNotMaskFatalErrors(t *testing.T) {
 	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{
-		asm.LoadMapPtr(asm.R1, 0).WithReference("sid_function_map"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("headend_l2_map"),
 		asm.StoreImm(asm.R1, 0, 99, asm.Word), // RO write violation
 		asm.Mov.Imm(asm.R0, 2),
 		callToSymbol(SymTailcallEpilogue),
 		asm.Return(),
 	})
 	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{"headend_l2_map": {Name: "headend_l2_map"}},
 		Programs: map[string]*ebpf.ProgramSpec{"xdp_entry": prog},
-		Types:    buildBTFSpec(t, []btf.Type{auxStruct("xdp_entry_aux", 300)}),
 	}
+	// Alone, the write is one that warn lets through.
+	if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); !errors.Is(err, ErrPluginROWrite) ||
+		errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Fatalf("want the write warn-eligible on its own, got: %v", err)
+	}
+	spec.Types = buildBTFSpec(t, []btf.Type{auxStruct("xdp_entry_aux", 300)})
 	_, err := ValidatePluginCollection(spec, "xdp_entry", roSet())
 	if err == nil {
 		t.Fatal("expected oversize aux to be rejected")
@@ -1263,6 +1268,7 @@ func TestValidatePluginCollection_PureROWriteIsWarnEligible(t *testing.T) {
 	}
 }
 
+// BTF absent (stripped ELF): validation falls back to asm-level checks and
 // must succeed if those pass.
 func TestValidatePluginCollection_BTF_MissingOK(t *testing.T) {
 	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{

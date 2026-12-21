@@ -1116,7 +1116,7 @@ func callbackCall(in *asm.Instruction, st *flowState) (callback asm.Register, ar
 	switch asm.BuiltinFunc(in.Constant) {
 	case asm.FnLoop:
 		// callback(index, ctx)
-		args.regs[asm.R1] = otherValue
+		args.regs[asm.R1] = scalarValue
 		args.regs[asm.R2] = st.regs[asm.R3]
 	case asm.FnUserRingbufDrain:
 		// callback(dynptr, ctx)
@@ -1161,8 +1161,12 @@ func (f *pluginFlow) enterCallbacks(in *asm.Instruction, fn int, st *flowState) 
 		// fixed, and those that do are above.
 		return
 	}
+	args := argsAll
+	if in.IsKfuncCall() {
+		args = kfuncArgs(in.Reference(), f.coll) // only these reach the kfunc
+	}
 	for r := asm.R1; r <= asm.R5; r++ {
-		if st.regs[r].code == 0 {
+		if st.regs[r].code == 0 || !args.has(r) {
 			continue
 		}
 		targets, known := f.codeTargets(st.regs[r])
@@ -1340,7 +1344,6 @@ func holdsKptr(t btf.Type, seen map[btf.Type]bool) bool {
 	return false
 }
 
-
 func (f *pluginFlow) stepStore(in *asm.Instruction, fn int, st *flowState) {
 	if in.OpCode.Class() == asm.StXClass && in.OpCode.Mode() == asm.AtomicMode {
 		f.stepAtomic(in, fn, st)
@@ -1369,7 +1372,7 @@ func (f *pluginFlow) stepAtomic(in *asm.Instruction, fn int, st *flowState) {
 		return
 	}
 	old := f.load(st, fn, in.Dst, in)
-	f.storeStack(st, fn, in, otherValue)
+	f.storeStack(st, fn, in, scalarValue)
 	if op == asm.CmpXchg {
 		st.regs[asm.R0] = old
 	} else if op&(asm.FetchAdd&^asm.AddAtomic) != 0 {

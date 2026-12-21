@@ -890,8 +890,8 @@ func TestPluginFlow_FollowsBuiltinPrograms(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		if flow.steps > maxFlowSteps/10 {
-			t.Errorf("%s: %d steps for %d instructions", name, flow.steps, len(prog.Instructions))
+		if work := flow.steps + flow.stacks.work; work > maxFlowSteps/10 {
+			t.Errorf("%s: %d steps for %d instructions", name, work, len(prog.Instructions))
 		}
 	}
 	t.Logf("%d programs in %v", len(spec.Programs), time.Since(start))
