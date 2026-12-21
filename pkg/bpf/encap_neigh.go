@@ -2234,10 +2234,18 @@ func (k *EncapNeighKeeper) retryLinkSub(rearm map[int32]time.Time, pending func(
 	if err != nil {
 		return nil, nil, time.After(k.linkSt.Failed(err))
 	}
-	k.linkSt.Restored()
 	carrier := carrierState{}
 	clear(rearm)
-	if k.resyncCarrier(carrier, rearm) {
+	queued, err := k.resyncCarrier(carrier, rearm)
+	if err != nil {
+		// Without the carrier state, a carrier that came back while the
+		// subscription was down would never be re-probed: subscribe again.
+		close(sub.done)
+		go drain(sub.updates)
+		return nil, nil, time.After(k.linkSt.Failed(err))
+	}
+	k.linkSt.Restored()
+	if queued {
 		pending()
 	}
 	return sub, carrier, nil
@@ -2393,12 +2401,11 @@ func (k *EncapNeighKeeper) watchFrom(ctx context.Context, routes *routeSub, neig
 // resyncCarrier records in c the carrier of every device and, as a carrier
 // that came back would, queues the re-probe of the next hops on each device
 // up with its carrier and opens its window in rearm. It reports whether one
-// was queued.
-func (k *EncapNeighKeeper) resyncCarrier(c carrierState, rearm map[int32]time.Time) bool {
+// was queued, or why the devices could not be listed.
+func (k *EncapNeighKeeper) resyncCarrier(c carrierState, rearm map[int32]time.Time) (bool, error) {
 	links, err := k.linkList()
 	if err != nil {
-		k.logger.Debug("list devices for the carrier state", zap.Error(err))
-		return false
+		return false, fmt.Errorf("list devices for the carrier state: %w", err)
 	}
 	queued := false
 	for _, l := range links {
@@ -2411,5 +2418,5 @@ func (k *EncapNeighKeeper) resyncCarrier(c carrierState, rearm map[int32]time.Ti
 			queued = true
 		}
 	}
-	return queued
+	return queued, nil
 }

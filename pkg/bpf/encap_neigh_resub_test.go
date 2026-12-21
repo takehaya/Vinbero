@@ -243,3 +243,41 @@ func TestEncapNeighKeeperLinkResubscribeResyncsCarrier(t *testing.T) {
 	}}
 	waitCond(t, "one more mark after a failure within the window", func() bool { return sets() > base })
 }
+
+// A link subscription that comes back but cannot list the devices for their
+// carrier is given up and subscribed again later: kept, it would never
+// re-probe a carrier that came back while it was down.
+func TestEncapNeighKeeperResubscribesLinksWhenTheCarrierListFails(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.linkSt = netlinksub.New(zap.NewNop(), "test")
+	var subs []*linkSub
+	k.subLinks = func() (*linkSub, error) {
+		s := &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}
+		subs = append(subs, s)
+		return s, nil
+	}
+	k.linkList = func() ([]netlink.Link, error) { return nil, unix.EINTR }
+	sub, carrier, again := k.retryLinkSub(map[int32]time.Time{}, func() {})
+	if sub != nil || carrier != nil || again == nil {
+		t.Fatalf("retryLinkSub = %v, %v, %v; want no subscription and a retry", sub, carrier, again)
+	}
+	select {
+	case <-subs[0].done:
+	default:
+		t.Error("the subscription given up is still open")
+	}
+	k.linkList = func() ([]netlink.Link, error) {
+		return []netlink.Link{&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 2, RawFlags: unix.IFF_UP | unix.IFF_LOWER_UP}}}, nil
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	queued := false
+	sub, carrier, again = k.retryLinkSub(map[int32]time.Time{}, func() { queued = true })
+	if sub == nil || again != nil || !carrier[2] || !queued {
+		t.Errorf("retryLinkSub = %v, %v, %v, queued %v; want the subscription, device 2 up, a re-probe queued", sub, carrier, again, queued)
+	}
+}
