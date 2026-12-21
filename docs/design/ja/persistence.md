@@ -28,7 +28,7 @@
 | XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |
 | Global stats / per-slot stats | 戻らない (pin しない) | 自然増加で埋まる |
 
-API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路やポリシーも `state.json` に保存され、`--bgp-enabled` の再起動で自動復旧します (`sid create` の手動 SID のみ `pin_maps: true` が必要)。
+API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路やポリシーも `state.json` に保存され、`--bgp-enabled` の再起動で自動復旧します (`sid create`、`hv4`/`hv6 create`、`peer`、`vt`、`fdb create` など data plane map に直接登録する entry は `pin_maps: true` が必要)。
 
 デフォルトは **外部コントローラが source of truth** として振る舞う設計 (`pin_maps: false`)。SRv6 制御状態は API クライアント側で保持します。`pin_maps: true` に切り替えれば kernel 側に BPF マップを残せるので、daemon 単体でステートフル運用できます。
 

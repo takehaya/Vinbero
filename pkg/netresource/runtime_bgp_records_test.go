@@ -46,8 +46,6 @@ func TestRuntimeBgpStateRoundTripAndPreservation(t *testing.T) {
 		t.Fatalf("SaveRuntimeBgpRoutes: %v", err)
 	}
 
-	// Simulate a boot with --bgp-enabled=false modifying an unrelated field:
-	// BGP runtime records must survive intact.
 	m2, err := NewResourceManager(path, zap.NewNop())
 	if err != nil {
 		t.Fatalf("reload state: %v", err)
@@ -72,7 +70,6 @@ func TestRuntimeBgpStateRoundTripAndPreservation(t *testing.T) {
 		t.Fatalf("RuntimeBgpRoutes mismatch:\ngot  %+v\nwant %+v", gotBgp, bgpRoutes)
 	}
 
-	// Saving empty clears the section cleanly.
 	if err := m3.SaveRuntimeBgpRoutes(&ManagedBgpRoutes{}); err != nil {
 		t.Fatalf("SaveRuntimeBgpRoutes(empty): %v", err)
 	}

@@ -78,7 +78,7 @@ func (r *ManagedBgpRoutes) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Empty reports whether all advertisement slices in r are empty.
+// Empty reports whether r is nil or holds no saved advertisements.
 func (r *ManagedBgpRoutes) Empty() bool {
 	if r == nil {
 		return true

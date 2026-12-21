@@ -249,7 +249,7 @@ func TestMupServer_CanonicalDeleteAndRestoreCap(t *testing.T) {
 	delResp, err := s.MupDelete(context.Background(), connect.NewRequest(&v1.MupDeleteRequest{
 		Routes: []*v1.BgpMupRoute{
 			{RouteType: "dsd", Rd: "65000:1", Address: "2001:db8::1"},
-			{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::2", Teid: 0x12340000, TeidLen: 16},
+			{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::2", Teid: 0x12345678, TeidLen: 16},
 		},
 	}))
 	if err != nil || len(delResp.Msg.Errors) != 0 {
@@ -288,6 +288,11 @@ func TestRestorePartialErrorsPreserveStateAndWrapErrors(t *testing.T) {
 	if len(s.saved) != 1 {
 		t.Fatalf("s.saved should keep restored local policy, got %d", len(s.saved))
 	}
+	for _, rec := range s.saved {
+		if !rec.Advertise {
+			t.Errorf("Restore advertise error must not clear saved Advertise=true")
+		}
+	}
 
 	pushErr := errors.New("gobgp push failed")
 	fe := &fakeEvpnAdv{err: pushErr}
@@ -299,6 +304,73 @@ func TestRestorePartialErrorsPreserveStateAndWrapErrors(t *testing.T) {
 	})
 	if !errors.Is(rerr, pushErr) {
 		t.Fatalf("Restore EVPN MAC push error = %v, want wrapped %v", rerr, pushErr)
+	}
+}
+
+type canonicalFakeAdvertiser struct {
+	*fakeAdvertiser
+}
+
+func (c canonicalFakeAdvertiser) CanonicalRD(rd string) (string, error) {
+	if rd == "065000:0001" {
+		return "65000:1", nil
+	}
+	return rd, nil
+}
+
+func TestUnrestoredRecordsSurviveUnrelatedWritesAndCanonicalRDWithdraw(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// SrPolicy: cap=1 leaves 2nd policy unrestored; unrelated update must preserve both.
+	ctrl := &fakeSRPolicyCtrl{}
+	adv := &fakeSRPolicyAdv{}
+	sp := NewSrPolicyServer(ctrl, adv, "2001:db8:ff::1", 1)
+	sp.SetStore(res)
+	_ = sp.Restore(context.Background(), []netresource.ManagedSrPolicy{
+		{Color: 100, Endpoint: "fd00:2::1", Segments: []string{"fd00:10::1"}},
+		{Color: 200, Endpoint: "fd00:2::2", Segments: []string{"fd00:10::2"}},
+	})
+	if resp, err := sp.SrPolicyUpdate(context.Background(), connect.NewRequest(&v1.SrPolicyUpdateRequest{
+		Policies: []*v1.SrPolicyDef{{Color: 100, Endpoint: "fd00:2::1", Segments: []string{"fd00:10::9"}}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("SrPolicyUpdate: %v %v", err, resp.Msg.Errors)
+	}
+	if got := res.RuntimeSrPolicies(); len(got) != 2 {
+		t.Fatalf("unrestored SR policy was wiped on unrelated write: got %+v", got)
+	}
+
+	// SrPolicyDelete failing WithdrawPolicy must keep local policy & record intact.
+	adv.err = errors.New("gobgp withdraw failed")
+	beforeApplied := len(ctrl.applied)
+	if resp, err := sp.SrPolicyDelete(context.Background(), connect.NewRequest(&v1.SrPolicyDeleteRequest{
+		Keys: []*v1.SrPolicyKey{{Color: 100, Endpoint: "fd00:2::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("expected withdraw failure error, got err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	if len(ctrl.applied) != beforeApplied || len(res.RuntimeSrPolicies()) != 2 {
+		t.Fatalf("local SR Policy or record removed despite WithdrawPolicy error: applied=%d/%d saved=%d", len(ctrl.applied), beforeApplied, len(res.RuntimeSrPolicies()))
+	}
+
+	// BgpRouteServer: canonical RD advertise + withdraw clears state.json.
+	fa := canonicalFakeAdvertiser{fakeAdvertiser: &fakeAdvertiser{}}
+	bs := NewBgpRouteServer(fa, nil, nil, nil, nil, nil)
+	bs.SetStore(res)
+	if resp, err := bs.BgpAdvertiseVpn(context.Background(), connect.NewRequest(&v1.BgpAdvertiseVpnRequest{
+		Routes: []*v1.BgpVpnRoute{{Family: "vpnv4", Prefix: "10.0.0.5/24", Rd: "065000:0001", RouteTargets: []string{"65000:1"}, Srv6Sid: "fd00:1:1:10::", NextHop: "2001:db8::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseVpn: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := bs.BgpWithdraw(context.Background(), connect.NewRequest(&v1.BgpWithdrawRequest{
+		Keys: []*v1.BgpRouteKey{{Family: "vpnv4", Prefix: "10.0.0.0/24", Rd: "65000:1"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("BgpWithdraw: %v %v", err, resp.Msg.Errors)
+	}
+	if got := res.RuntimeBgpRoutes(); got != nil {
+		t.Fatalf("canonical RD withdraw left persisted record: %+v", got)
 	}
 }
 

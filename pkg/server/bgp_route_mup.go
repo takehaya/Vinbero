@@ -2,32 +2,38 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"connectrpc.com/connect"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/netresource"
 )
+
+func validateMUPRange(teidLen, qfi, rqi, segmentID2 uint32) error {
+	if teidLen > 32 {
+		return fmt.Errorf("teid_len %d out of range (0-32)", teidLen)
+	}
+	if qfi > 63 {
+		return fmt.Errorf("qfi %d out of range (0-63)", qfi)
+	}
+	if rqi > 1 {
+		return fmt.Errorf("rqi %d out of range (0-1)", rqi)
+	}
+	if segmentID2 > 0xFFFF {
+		return fmt.Errorf("segment_id2 %d out of range (0-65535)", segmentID2)
+	}
+	return nil
+}
 
 // validateMUPRouteFields rejects wire values that do not fit the narrower fields
 // they map to. Without this an out-of-range proto uint32 would silently wrap to
 // a different in-range value (e.g. teid_len=288 -> uint8 32), slipping past the
 // downstream "TEIDLen > 32" guard and advertising an unintended route.
 func validateMUPRouteFields(r *v1.BgpMupRoute) error {
-	if v := r.GetTeidLen(); v > 32 {
-		return fmt.Errorf("teid_len %d out of range (0-32)", v)
-	}
-	if v := r.GetQfi(); v > 63 {
-		return fmt.Errorf("qfi %d out of range (0-63)", v)
-	}
-	if v := r.GetRqi(); v > 1 {
-		return fmt.Errorf("rqi %d out of range (0-1)", v)
-	}
-	if v := r.GetSegmentId2(); v > 0xFFFF {
-		return fmt.Errorf("segment_id2 %d out of range (0-65535)", v)
-	}
-	return nil
+	return validateMUPRange(r.GetTeidLen(), r.GetQfi(), r.GetRqi(), r.GetSegmentId2())
 }
 
 // protoToMUPRoute converts a wire BgpMupRoute into the bgpd-agnostic form.
@@ -93,7 +99,21 @@ func parseMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
 	}
 	mr := protoToMUPRoute(r)
 	mr.Type = typ
-	return mr, nil
+	return canonicalizeMUPRoute(mr), nil
+}
+
+func canonicalizeMUPRoute(mr bgp.MUPRoute) bgp.MUPRoute {
+	switch mr.Type {
+	case bgp.MUPRouteTypeISD:
+		mr.Prefix = canonicalPrefix(mr.Prefix)
+	case bgp.MUPRouteTypeDSD:
+		mr.Address = canonicalAddr(mr.Address)
+	case bgp.MUPRouteTypeT1ST:
+		mr.Prefix = canonicalPrefix(mr.Prefix)
+	case bgp.MUPRouteTypeT2ST:
+		mr.Endpoint = canonicalAddr(mr.Endpoint)
+	}
+	return mr
 }
 
 // pushMUPRoute advertises mr through the MUPController method for its type.
@@ -159,6 +179,7 @@ func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute)
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
 	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 	if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
@@ -166,8 +187,18 @@ func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute)
 	}
 	key := mupKeyFor(mr)
 	rec := managedMupFromRoute(mr)
-	if prev, hadPrev, err := persistBgpUpsert(s.persist, s.persist.mup, key, rec); err != nil {
-		s.rollbackBgpMup(ctx, mr, prev, hadPrev)
+	matchMup := func(m netresource.ManagedMupRoute) bool {
+		pmr, err := parseManagedMUPRoute(m)
+		if err != nil {
+			return false
+		}
+		pmr.RD = canonicalizeRD(s.mup, pmr.RD)
+		return mupKeyFor(pmr) == key
+	}
+	if prev, hadPrev, err := persistBgpUpsert(s.persist, s.persist.mup, key, rec, &s.persist.unrestored.Mup, matchMup); err != nil {
+		if rbErr := s.rollbackBgpMup(ctx, mr, prev, hadPrev); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
 		return err
 	}
 	return nil
@@ -201,14 +232,25 @@ func (s *BgpRouteServer) withdrawOneMup(ctx context.Context, r *v1.BgpMupRoute) 
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
-	prev, hadPrev, err := persistBgpDelete(s.persist, s.persist.mup, key)
+	matchMup := func(m netresource.ManagedMupRoute) bool {
+		pmr, err := parseManagedMUPRoute(m)
+		if err != nil {
+			return false
+		}
+		pmr.RD = canonicalizeRD(s.mup, pmr.RD)
+		return mupKeyFor(pmr) == key
+	}
+	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
 	if err != nil {
 		return err
 	}
 	if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
-		if hadPrev {
-			persistBgpReinsert(s.persist, s.persist.mup, key, prev)
+		if hadPrev || len(prevUn) != len(s.persist.unrestored.Mup) {
+			if rbErr := persistBgpReinsert(s.persist, s.persist.mup, key, prev, hadPrev, &s.persist.unrestored.Mup, prevUn); rbErr != nil {
+				return errors.Join(err, rbErr)
+			}
 		}
 		return err
 	}

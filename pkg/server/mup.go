@@ -23,7 +23,6 @@ type MupRouteStore interface {
 	SaveRuntimeMupRoutes([]netresource.ManagedMupRoute) error
 }
 
-// mupLocalKey identifies one locally-originated MUP route.
 type mupLocalKey struct {
 	typ      bgp.MUPRouteType
 	rd       string
@@ -46,7 +45,7 @@ func mupKeyFor(mr bgp.MUPRoute) mupLocalKey {
 		k.teid = mr.TEID
 	case bgp.MUPRouteTypeT2ST:
 		k.endpoint = canonicalAddr(mr.Endpoint)
-		k.teid = maskTEID(mr.TEID, mr.TEIDLen)
+		k.teid = mr.TEID
 		k.teidLen = mr.TEIDLen
 	}
 	return k
@@ -56,9 +55,8 @@ func mupKeyFor(mr bgp.MUPRoute) mupLocalKey {
 // node's local BGP MUP routes (SAFI 85) and tracks them in memory and in the
 // optional state store so MupList and restarts preserve them.
 type MupServer struct {
+	opMu        sync.Mutex
 	mu          sync.Mutex
-	persistMu   sync.Mutex
-	pending     int // NEW routes whose Push is in flight, reserved against the cap
 	maxRoutes   uint32
 	advertiser  bgp.MUPController
 	nextHop     string
@@ -67,6 +65,7 @@ type MupServer struct {
 	layout      mupSIDLayout
 	store       MupRouteStore
 	routes      map[mupLocalKey]bgp.MUPRoute
+	unrestored  []netresource.ManagedMupRoute
 }
 
 func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *MupServer {
@@ -80,10 +79,9 @@ func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32
 	}
 }
 
-// SetStore wires durable persistence for local MUP routes.
 func (s *MupServer) SetStore(store MupRouteStore) {
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.store = store
 }
 
@@ -93,29 +91,28 @@ func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupR
 	if s.advertiser == nil || len(saved) == 0 {
 		return nil
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	var errs []error
 	for _, rec := range saved {
-		r := managedMupToProto(rec)
-		mr, err := s.prepareMUPRoute(r)
+		mr, err := s.prepareManagedMUPRoute(rec)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("restore mup %s: %w", mupRouteID(r), err))
+			s.unrestored = append(s.unrestored, rec)
+			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
 			continue
 		}
 		key := mupKeyFor(mr)
-		reserved, err := s.reserveCapSlot(key)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("restore mup %s: %w", mupRouteID(r), err))
+		if err := s.checkCapLocked(key); err != nil {
+			s.unrestored = append(s.unrestored, rec)
+			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
 			continue
 		}
 		if err := pushMUPRoute(ctx, s.advertiser, mr); err != nil {
-			s.releaseCapSlot(reserved)
-			errs = append(errs, fmt.Errorf("restore mup %s: %w", mupRouteID(r), err))
+			s.unrestored = append(s.unrestored, rec)
+			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
 			continue
 		}
 		s.mu.Lock()
-		if reserved {
-			s.pending--
-		}
 		s.routes[key] = mr
 		s.mu.Unlock()
 	}
@@ -186,11 +183,8 @@ func fillMUPExportRTs(mr bgp.MUPRoute, vrfBindings *vrfbgp.Manager) []string {
 	return mr.RTs
 }
 
-func (s *MupServer) prepareMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
-	mr, err := parseMUPRoute(r)
-	if err != nil {
-		return bgp.MUPRoute{}, err
-	}
+func (s *MupServer) finalizeMUPRoute(mr bgp.MUPRoute) (bgp.MUPRoute, error) {
+	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
 	if mr.NextHop == "" {
 		mr.NextHop = s.nextHop
 	}
@@ -200,6 +194,22 @@ func (s *MupServer) prepareMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
 	mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
 	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 	return mr, nil
+}
+
+func (s *MupServer) prepareMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
+	mr, err := parseMUPRoute(r)
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	return s.finalizeMUPRoute(mr)
+}
+
+func (s *MupServer) prepareManagedMUPRoute(rec netresource.ManagedMupRoute) (bgp.MUPRoute, error) {
+	mr, err := parseManagedMUPRoute(rec)
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	return s.finalizeMUPRoute(mr)
 }
 
 func (s *MupServer) upsert(ctx context.Context, routes []*v1.BgpMupRoute) []*v1.OperationError {
@@ -217,79 +227,87 @@ func (s *MupServer) upsertOne(ctx context.Context, r *v1.BgpMupRoute) error {
 	if err != nil {
 		return err
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	key := mupKeyFor(mr)
-	reserved, err := s.reserveCapSlot(key)
-	if err != nil {
+	if err := s.checkCapLocked(key); err != nil {
 		return err
 	}
 	if err := pushMUPRoute(ctx, s.advertiser, mr); err != nil {
-		s.releaseCapSlot(reserved)
 		return err
 	}
-	return s.commitUpsert(ctx, key, mr, reserved)
+	return s.commitUpsertLocked(ctx, key, mr)
 }
 
-func (s *MupServer) reserveCapSlot(key mupLocalKey) (bool, error) {
+func (s *MupServer) checkCapLocked(key mupLocalKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.routes[key]; exists {
-		return false, nil
+		return nil
 	}
-	if s.maxRoutes > 0 && uint32(len(s.routes)+s.pending) >= s.maxRoutes {
-		return false, fmt.Errorf("MUP route limit reached (mup_max_routes=%d)", s.maxRoutes)
+	if s.maxRoutes > 0 && uint32(len(s.routes)) >= s.maxRoutes {
+		return fmt.Errorf("MUP route limit reached (mup_max_routes=%d)", s.maxRoutes)
 	}
-	s.pending++
-	return true, nil
+	return nil
 }
 
-func (s *MupServer) releaseCapSlot(reserved bool) {
-	if !reserved {
-		return
-	}
+func (s *MupServer) commitUpsertLocked(ctx context.Context, key mupLocalKey, mr bgp.MUPRoute) error {
 	s.mu.Lock()
-	s.pending--
-	s.mu.Unlock()
-}
-
-func (s *MupServer) commitUpsert(ctx context.Context, key mupLocalKey, mr bgp.MUPRoute, reserved bool) error {
-	s.persistMu.Lock()
-	s.mu.Lock()
-	if reserved {
-		s.pending--
-	}
 	prev, hadPrev := s.routes[key]
+	prevUnrestored := s.unrestored
+	s.unrestored = dropUnrestoredMup(s.unrestored, s.advertiser, key)
 	s.routes[key] = mr
 	snap := s.snapshotManagedLocked()
 	s.mu.Unlock()
 
-	var saveErr error
 	if s.store != nil {
-		saveErr = s.store.SaveRuntimeMupRoutes(snap)
-	}
-	if saveErr != nil {
-		s.mu.Lock()
-		if hadPrev {
-			s.routes[key] = prev
-		} else {
-			delete(s.routes, key)
+		if err := s.store.SaveRuntimeMupRoutes(snap); err != nil {
+			s.mu.Lock()
+			s.unrestored = prevUnrestored
+			if hadPrev {
+				s.routes[key] = prev
+			} else {
+				delete(s.routes, key)
+			}
+			s.mu.Unlock()
+			var rbErr error
+			if hadPrev {
+				rbErr = pushMUPRoute(ctx, s.advertiser, prev)
+			} else {
+				rbErr = withdrawMUPRoute(ctx, s.advertiser, mr)
+			}
+			if rbErr != nil {
+				return errors.Join(err, fmt.Errorf("rollback MUP route: %w", rbErr))
+			}
+			return err
 		}
-		s.mu.Unlock()
-		s.persistMu.Unlock()
-		if hadPrev {
-			_ = pushMUPRoute(ctx, s.advertiser, prev)
-		} else {
-			_ = withdrawMUPRoute(ctx, s.advertiser, mr)
-		}
-		return saveErr
 	}
-	s.persistMu.Unlock()
 	return nil
 }
 
 func (s *MupServer) snapshotManagedLocked() []netresource.ManagedMupRoute {
-	out := make([]netresource.ManagedMupRoute, 0, len(s.routes))
+	out := make([]netresource.ManagedMupRoute, 0, len(s.routes)+len(s.unrestored))
 	for _, mr := range s.routes {
 		out = append(out, managedMupFromRoute(mr))
+	}
+	out = append(out, s.unrestored...)
+	return out
+}
+
+func dropUnrestoredMup(in []netresource.ManagedMupRoute, adv any, key mupLocalKey) []netresource.ManagedMupRoute {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]netresource.ManagedMupRoute, 0, len(in))
+	for _, rec := range in {
+		if mr, err := parseManagedMUPRoute(rec); err == nil {
+			mr.RD = canonicalizeRD(adv, mr.RD)
+			if mupKeyFor(mr) == key {
+				continue
+			}
+		}
+		out = append(out, rec)
 	}
 	return out
 }
@@ -335,53 +353,64 @@ func (s *MupServer) deleteOne(ctx context.Context, r *v1.BgpMupRoute) error {
 	if err != nil {
 		return err
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
 	key := mupKeyFor(mr)
-	prev, existed, err := s.removePersisted(key)
+	prev, existed, prevUnrestored, err := s.removePersistedLocked(key)
 	if err != nil {
 		return err
 	}
 	if err := withdrawMUPRoute(ctx, s.advertiser, mr); err != nil {
-		if existed {
-			s.reinsertPersisted(key, prev)
+		if existed || len(prevUnrestored) != len(s.unrestored) {
+			if rbErr := s.reinsertPersistedLocked(key, prev, existed, prevUnrestored); rbErr != nil {
+				return errors.Join(err, fmt.Errorf("restore persisted MUP route: %w", rbErr))
+			}
 		}
 		return err
 	}
 	return nil
 }
 
-func (s *MupServer) removePersisted(key mupLocalKey) (bgp.MUPRoute, bool, error) {
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
+func (s *MupServer) removePersistedLocked(key mupLocalKey) (bgp.MUPRoute, bool, []netresource.ManagedMupRoute, error) {
 	s.mu.Lock()
 	prev, existed := s.routes[key]
-	if !existed {
+	prevUnrestored := s.unrestored
+	nextUnrestored := dropUnrestoredMup(s.unrestored, s.advertiser, key)
+	if !existed && len(nextUnrestored) == len(prevUnrestored) {
 		s.mu.Unlock()
-		return bgp.MUPRoute{}, false, nil
+		return bgp.MUPRoute{}, false, prevUnrestored, nil
 	}
 	delete(s.routes, key)
+	s.unrestored = nextUnrestored
 	snap := s.snapshotManagedLocked()
 	s.mu.Unlock()
 	if s.store != nil {
 		if err := s.store.SaveRuntimeMupRoutes(snap); err != nil {
 			s.mu.Lock()
-			s.routes[key] = prev
+			if existed {
+				s.routes[key] = prev
+			}
+			s.unrestored = prevUnrestored
 			s.mu.Unlock()
-			return bgp.MUPRoute{}, false, err
+			return bgp.MUPRoute{}, false, prevUnrestored, err
 		}
 	}
-	return prev, true, nil
+	return prev, existed, prevUnrestored, nil
 }
 
-func (s *MupServer) reinsertPersisted(key mupLocalKey, prev bgp.MUPRoute) {
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
+func (s *MupServer) reinsertPersistedLocked(key mupLocalKey, prev bgp.MUPRoute, existed bool, prevUnrestored []netresource.ManagedMupRoute) error {
 	s.mu.Lock()
-	s.routes[key] = prev
+	if existed {
+		s.routes[key] = prev
+	}
+	s.unrestored = prevUnrestored
 	snap := s.snapshotManagedLocked()
 	s.mu.Unlock()
 	if s.store != nil {
-		_ = s.store.SaveRuntimeMupRoutes(snap)
+		return s.store.SaveRuntimeMupRoutes(snap)
 	}
+	return nil
 }
 
 func (s *MupServer) MupList(
@@ -426,23 +455,42 @@ func managedMupFromRoute(mr bgp.MUPRoute) netresource.ManagedMupRoute {
 	}
 }
 
-func managedMupToProto(rec netresource.ManagedMupRoute) *v1.BgpMupRoute {
-	return &v1.BgpMupRoute{
-		RouteType:    rec.RouteType,
-		Rd:           rec.RD,
-		RouteTargets: slices.Clone(rec.RouteTargets),
-		Prefix:       rec.Prefix,
-		Address:      rec.Address,
-		Teid:         rec.TEID,
-		TeidLen:      rec.TEIDLen,
-		Qfi:          rec.QFI,
-		Rqi:          rec.RQI,
-		Endpoint:     rec.Endpoint,
-		Source:       rec.Source,
-		SegmentId2:   rec.SegmentID2,
-		SegmentId4:   rec.SegmentID4,
-		Srv6Sid:      rec.SRv6SID,
-		NextHop:      rec.NextHop,
+func parseManagedMUPRoute(rec netresource.ManagedMupRoute) (bgp.MUPRoute, error) {
+	typ, err := mupRouteType(rec.RouteType)
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	if err := validateMUPRange(rec.TEIDLen, rec.QFI, rec.RQI, rec.SegmentID2); err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	mr := bgp.MUPRoute{
+		Type:       typ,
+		RD:         rec.RD,
+		RTs:        slices.Clone(rec.RouteTargets),
+		Prefix:     rec.Prefix,
+		Address:    rec.Address,
+		TEID:       rec.TEID,
+		TEIDLen:    uint8(rec.TEIDLen),
+		QFI:        uint8(rec.QFI),
+		RQI:        uint8(rec.RQI),
+		Endpoint:   rec.Endpoint,
+		Source:     rec.Source,
+		SegmentID2: uint16(rec.SegmentID2),
+		SegmentID4: rec.SegmentID4,
+		SRv6SID:    rec.SRv6SID,
+		NextHop:    rec.NextHop,
+	}
+	return canonicalizeMUPRoute(mr), nil
+}
+
+func managedMupID(rec netresource.ManagedMupRoute) string {
+	switch rec.RouteType {
+	case "dsd":
+		return rec.Address
+	case "t2st":
+		return fmt.Sprintf("%s/teid:%d", rec.Endpoint, rec.TEID)
+	default:
+		return rec.Prefix
 	}
 }
 

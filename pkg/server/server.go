@@ -90,8 +90,6 @@ type Server struct {
 	l3ExportSrc   metrics.L3ExportSource
 	evpnExportSrc metrics.EVPNExportSource
 
-	// Lazily constructed BGP runtime RPC servers shared between
-	// RestoreBGPRuntimeState (before peer connections open) and Setup.
 	bgpRouteSrv *BgpRouteServer
 	srPolicySrv *SrPolicyServer
 	mupSrv      *MupServer
@@ -154,7 +152,30 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		}
 		s.replayer = newVPNReplayer(s.vpnReplay, tracked, s.logger)
 	}
+	s.initBGPRuntimeServers()
 	return s
+}
+
+func (s *Server) initBGPRuntimeServers() {
+	var nextHop string
+	var maxPolicies, maxMupRoutes uint32
+	if s.cfg != nil {
+		nextHop = s.cfg.BGP.Global.NextHop
+		maxPolicies = s.cfg.BGP.Global.SrPolicyMaxPolicies
+		maxMupRoutes = s.cfg.BGP.Global.MupMaxRoutes
+	}
+	s.bgpRouteSrv = NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
+	s.srPolicySrv = NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, nextHop, maxPolicies)
+	s.mupSrv = NewMupServer(s.mupAdv, nextHop, maxMupRoutes, s.vrfBgpMgr, s.locatorMgr)
+	if s.mapOps != nil && s.logger != nil {
+		s.bgpRouteSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
+		s.mupSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
+	}
+	if s.resMgr != nil {
+		s.bgpRouteSrv.SetStore(s.resMgr)
+		s.srPolicySrv.SetStore(s.resMgr)
+		s.mupSrv.SetStore(s.resMgr)
+	}
 }
 
 // VrfManager returns the first-class VRF manager (ingress facet) so the daemon
@@ -210,42 +231,6 @@ func (s *Server) pluginService() *PluginServer {
 	return s.plugins
 }
 
-func (s *Server) bgpRouteService() *BgpRouteServer {
-	if s.bgpRouteSrv == nil {
-		s.bgpRouteSrv = NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
-		if s.mapOps != nil {
-			s.bgpRouteSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
-		}
-		if s.resMgr != nil {
-			s.bgpRouteSrv.SetStore(s.resMgr)
-		}
-	}
-	return s.bgpRouteSrv
-}
-
-func (s *Server) srPolicyService() *SrPolicyServer {
-	if s.srPolicySrv == nil {
-		s.srPolicySrv = NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.SrPolicyMaxPolicies)
-		if s.resMgr != nil {
-			s.srPolicySrv.SetStore(s.resMgr)
-		}
-	}
-	return s.srPolicySrv
-}
-
-func (s *Server) mupService() *MupServer {
-	if s.mupSrv == nil {
-		s.mupSrv = NewMupServer(s.mupAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.MupMaxRoutes, s.vrfBgpMgr, s.locatorMgr)
-		if s.mapOps != nil {
-			s.mupSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
-		}
-		if s.resMgr != nil {
-			s.mupSrv.SetStore(s.resMgr)
-		}
-	}
-	return s.mupSrv
-}
-
 // RestoreBGPRuntimeState re-installs saved local SR Policies, local MUP
 // routes, and operator BGP advertisements from the resource manager before BGP
 // neighbors connect. A no-op when no resource manager is wired.
@@ -254,9 +239,9 @@ func (s *Server) RestoreBGPRuntimeState(ctx context.Context) error {
 		return nil
 	}
 	return errors.Join(
-		s.srPolicyService().Restore(ctx, s.resMgr.RuntimeSrPolicies()),
-		s.mupService().Restore(ctx, s.resMgr.RuntimeMupRoutes()),
-		s.bgpRouteService().Restore(ctx, s.resMgr.RuntimeBgpRoutes()),
+		s.srPolicySrv.Restore(ctx, s.resMgr.RuntimeSrPolicies()),
+		s.mupSrv.Restore(ctx, s.resMgr.RuntimeMupRoutes()),
+		s.bgpRouteSrv.Restore(ctx, s.resMgr.RuntimeBgpRoutes()),
 	)
 }
 
@@ -330,17 +315,15 @@ func (s *Server) Setup() {
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))
 
-	bgpRouteServer := s.bgpRouteService()
-	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(bgpRouteServer)
+	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(s.bgpRouteSrv)
 	s.mux.Handle(bgpRoutePath, bgpRouteHandler)
 	s.logger.Info("Registered BgpRouteService", zap.String("path", bgpRoutePath))
 
-	srPolicyServer := s.srPolicyService()
-	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(srPolicyServer)
+	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(s.srPolicySrv)
 	s.mux.Handle(srPolicyPath, srPolicyHandler)
 	s.logger.Info("Registered SrPolicyService", zap.String("path", srPolicyPath))
 
-	mupServer := s.mupService()
+	mupServer := s.mupSrv
 	proberServer := NewProberServer(s.proberSrc, s.proberIntervalMs, s.proberMultiplier)
 	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer)
 	s.mux.Handle(proberPath, proberHandler)
