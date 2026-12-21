@@ -820,3 +820,35 @@ func TestEncapNeighKeeperRemakesAnIdleNexthopDeletedWhileUnsubscribed(t *testing
 		t.Errorf("want the deleted %s made again as the keeper's", key)
 	}
 }
+
+// A deleted entry the set used, which the pass could not make again, is
+// still made again by the retry once a route left it.
+func TestEncapNeighKeeperRemakesADeletedNexthopAfterAFailedPass(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	delete(nt.entries, key) // flushed, the link staying up
+	delete(nt.ours, key)
+	k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1")}}, nil, func() {})
+	set := k.neigh.setManaged
+	k.neigh.setManaged = func(uint32, net.IP, neighMark) error { return unix.ENOBUFS }
+	if err := k.pass(); err == nil {
+		t.Fatal("the pass made the entry again with every change failing")
+	}
+	k.neigh.setManaged = set
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // before the retry
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[key]; !ok || !nt.ours[key] {
+		t.Errorf("want the deleted %s made again as the keeper's", key)
+	}
+}

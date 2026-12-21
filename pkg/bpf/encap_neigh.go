@@ -1635,8 +1635,8 @@ func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 // gone or no longer managed (the carrier loss or a flush removed it) is made
 // again, so that it is resolved through the grace like the others; one
 // someone else made since is no longer the keeper's. A device whose re-probe
-// failed goes into failedDevs, and a deleted entry not made again stays in
-// regone for the retry.
+// failed goes into failedDevs, and a deleted entry not made again, by this
+// or by the pass for a next hop of the set, stays in regone for the retry.
 func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relink, failedDevs map[uint32]struct{}) []error {
 	var errs []error
 	regone := k.regone
@@ -1644,8 +1644,13 @@ func (k *EncapNeighKeeper) remarkIdleLocked(wanted map[string]NeighTarget, relin
 	for key, t := range k.owned {
 		_, up := relink[t.Ifindex]
 		_, deleted := regone[key]
-		_, used := wanted[key]
-		if !(up || deleted) || used {
+		if !up && !deleted {
+			continue
+		}
+		if _, used := wanted[key]; used {
+			if _, failed := failedDevs[t.Ifindex]; failed && deleted {
+				k.noteRegoneLocked(key) // the pass could not make it again
+			}
 			continue
 		}
 		gone, err := k.remark(t)
