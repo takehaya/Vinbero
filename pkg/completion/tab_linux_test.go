@@ -265,6 +265,10 @@ func TestRealZshTabCompletes(t *testing.T) {
 			// The program offers --trigger-prefix for --tri, which does not fit ".o".
 			{"file name with the cursor in it", "setopt complete_in_word; touch -- --trigger.o", p + " sid delete --vrf --tri.o" + left(2) + "\t",
 				p + " sid delete --vrf --trigger.o"},
+			// A later matcher matches a subcommand, as where the whole word
+			// reached the program.
+			{"case-insensitive matcher with the cursor in the word", "setopt complete_in_word; zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'; touch DELexamplete",
+				p + " sid DELte" + left(2) + "\t", p + " sid delete"},
 			{"braces with ignore_braces", `setopt ignore_braces; mkdir 'a{b,c}' && ln -s "$HOME/bin/` + p + `" 'a{b,c}/'`,
 				"./a{b,c}/" + p + " sid de\t", "./a{b,c}/" + p + " sid delete"},
 			{"script loaded with sh_glob", "unfunction _" + p + "; setopt sh_glob; eval \"$COMPLETION_TEST_SCRIPT\"", p + " sid de\t", p + " sid delete"},

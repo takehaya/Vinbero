@@ -178,13 +178,15 @@ _{{prog}}() {
 	fi
 	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
-	# With complete_in_word and the cursor inside a word, the program gets only
-	# the text before the cursor, as --tri of --tri.o, and its candidates may
-	# not fit the text after it. A file name may, as it did where the whole word
-	# reached the program and it had none.
+	# With complete_in_word and the cursor inside a flag, the program gets only
+	# the text before the cursor, as --tri of --tri.o, and its flags may not fit
+	# the text after it. A file name may, as it did where the whole word reached
+	# the program, which then offered no flag. Other candidates of the program
+	# do not depend on the word, so a later matcher or completer may still match
+	# them, and no file name is offered for them.
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
 		_describe 'values' __vinbero_completion_opts && return 0
-		[[ -n $SUFFIX ]] || return 1
+		[[ -n $SUFFIX && $PREFIX == -* ]] || return 1
 	fi
 	if __{{prog}}_unsafe_path "${words[CURRENT]}"; then
 		return 1
