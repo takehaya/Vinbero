@@ -15,6 +15,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/metrics"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vinbero"
@@ -81,6 +82,11 @@ type Server struct {
 	// set over the API; nil saves nothing.
 	locatorStore   LocatorStore
 	vrfPolicyStore func(vrf.Policy) error
+
+	// Optional read-only observability sources exposed on /metrics.
+	bgpPeersSrc   metrics.BGPPeerSource
+	l3ExportSrc   metrics.L3ExportSource
+	evpnExportSrc metrics.EVPNExportSource
 }
 
 // SetRuntimeStores hands the server what saves the locators, the Ethernet
@@ -171,6 +177,14 @@ func (s *Server) SetL2Circuits(c *vinbero.L2Circuits) {
 // so the manager is only built where it can actually work.
 func (s *Server) SetCplaneManager(m CplaneManager) {
 	s.cplaneMgr = m
+}
+
+// SetBGPMetricsSources hands the server optional read-only BGP and exporter
+// sources exposed on the Prometheus /metrics endpoint. Call before Setup.
+func (s *Server) SetBGPMetricsSources(peers metrics.BGPPeerSource, l3 metrics.L3ExportSource, evpn metrics.EVPNExportSource) {
+	s.bgpPeersSrc = peers
+	s.l3ExportSrc = l3
+	s.evpnExportSrc = evpn
 }
 
 // pluginService returns the plugin server: the one the start built and set
@@ -434,6 +448,29 @@ func (s *Server) Setup() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 	})
+
+	// Prometheus metrics endpoint (per-server registry, no global state).
+	metricsHandler, _ := metrics.NewHandler(s.metricsSources(pluginServer))
+	s.mux.Handle("/metrics", metricsHandler)
+	s.logger.Info("Registered Prometheus metrics endpoint", zap.String("path", "/metrics"))
+}
+
+func (s *Server) metricsSources(pluginServer *PluginServer) metrics.Sources {
+	src := metrics.Sources{
+		StatsEnabled: s.cfg != nil && s.cfg.Setting.EnableStats,
+		Plugins:      pluginServer,
+		BGPPeers:     s.bgpPeersSrc,
+		L3Export:     s.l3ExportSrc,
+		EVPNExport:   s.evpnExportSrc,
+		Prober:       s.proberSrc,
+	}
+	if s.mapOps != nil {
+		src.Dataplane = s.mapOps
+	}
+	if s.cplaneMgr != nil {
+		src.Cplane = s.cplaneMgr
+	}
+	return src
 }
 
 // Start listens and serves until Shutdown, after a Setup by the caller. Like http.Server.ListenAndServe it

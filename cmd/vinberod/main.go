@@ -31,6 +31,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/logger"
+	"github.com/takehaya/vinbero/pkg/metrics"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/prober"
@@ -112,6 +113,25 @@ type bgpComponents struct {
 	// exporter SIDs are swept with the retained ones, or at start without
 	// graceful restart.
 	installedSIDs *export.InstalledSIDs
+}
+
+func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
+	if bc == nil {
+		return
+	}
+	var peers metrics.BGPPeerSource
+	var l3 metrics.L3ExportSource
+	var evpn metrics.EVPNExportSource
+	if bc.session != nil {
+		peers = bc.session
+	}
+	if bc.exporter != nil {
+		l3 = bc.exporter
+	}
+	if bc.evpnExporter != nil {
+		evpn = bc.evpnExporter
+	}
+	srv.SetBGPMetricsSources(peers, l3, evpn)
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
@@ -746,6 +766,7 @@ func run(cliCtx *cli.Context) error {
 		srv.SetProber(liveProber, proberIntervalMs, proberMultiplier)
 	}
 	srv.SetPluginServer(xdpPlugins)
+	wireBGPMetrics(srv, bc)
 
 	if bc.session != nil {
 		bgpCleanup, err := startBGPRuntime(ctx, cfg, restarted, peerRoutesUntil, vin, bc, srv, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore, &routeDemux, lg)
