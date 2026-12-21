@@ -1637,7 +1637,11 @@ func (k *EncapNeighKeeper) remark(t NeighTarget) (bool, error) {
 		return false, fmt.Errorf("read the neighbour %s on %d: %w", t.IP, t.Ifindex, err)
 	case !exists, !neighManaged(n.Neigh):
 		return true, nil
-	case !remarkAfterCarrier(n.Neigh):
+	}
+	if !n.ours() {
+		delete(k.owned, t.key()) // someone else's, if it was the keeper's
+	}
+	if !remarkAfterCarrier(n.Neigh) {
 		return false, nil
 	}
 	err = k.neigh.setManaged(t.Ifindex, t.IP, neighAgain)

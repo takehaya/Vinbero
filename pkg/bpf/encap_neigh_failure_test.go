@@ -549,7 +549,9 @@ func TestEncapNeighKeeperRetriesOnlyFailedReprobes(t *testing.T) {
 // A carrier re-probe reads the entry again right before it marks it: one
 // that someone replaced since the list with a managed entry without
 // extern_learn (the kernel keeps the protocol of the entry it replaces) is
-// left as it is, so it does not become vinberod's again and is not deleted.
+// left as it is, so it does not become vinberod's again and is not deleted,
+// and is no longer the keeper's: made again after a delete only while the
+// set uses it.
 func TestEncapNeighKeeperReprobeRereadsTheEntry(t *testing.T) {
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
 	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
@@ -578,6 +580,9 @@ func TestEncapNeighKeeperReprobeRereadsTheEntry(t *testing.T) {
 	}
 	if len(nt.sets) != 0 || nt.entries[key].Flags&netlink.NTF_EXT_LEARNED != 0 {
 		t.Errorf("marked %v, entry %+v; want the replaced entry left as it is", nt.sets, nt.entries[key])
+	}
+	if _, owned := k.owned[key]; owned {
+		t.Error("the keeper still owns the entry someone replaced")
 	}
 }
 
