@@ -327,13 +327,20 @@ func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
 			dir := t.TempDir()
 			s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
 			s.SetRecordDir(dir)
-			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
+			// Registering A changes the slot, as load does, which leaves the
+			// mark set: B's registration has to start from a clear one.
+			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+				s.slotWritten = true
+				return nil
+			}
 			if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
 				t.Fatal(err)
 			}
 
 			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
-				s.slotWritten = tc.slotWritten
+				if tc.slotWritten {
+					s.slotWritten = true
+				}
 				panic("loader")
 			}
 			func() {
