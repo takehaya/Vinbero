@@ -202,6 +202,8 @@ func TestRealBashTabCompletes(t *testing.T) {
 			{"read-only IFS without a newline", "readonly IFS=:", p + " sid delete --tr\t", p + " sid delete --trigger-prefix"},
 			// With set -k, local takes no assignment.
 			{"keyword option", "set -k", p + " --ser\t", p + " --server"},
+			// bash itself completes this one, without the package too.
+			{"variable named like the script's", "__vinbero_server=x", p + " --server $__vinbero_\t", p + " --server $__vinbero_server"},
 			// bash compares the candidates with the word by case, also with
 			// nocasematch, and else completes a file name.
 			{"case-insensitive matching", "shopt -s nocasematch; touch DEMO", p + " sid DE\t", p + " sid DEMO"},
@@ -275,7 +277,11 @@ func TestRealBashTabCompletesVariables(t *testing.T) {
 			{"array index after a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS,"`, p + " --server a,${SERVERS[1\t", p + " --server a,${SERVERS[1]}"},
 			{"read-only prev", "readonly prev=1", p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
 			// The script's own variables are no candidates.
-			{"variable named like the script's", "__vinbero_server=x", p + " --server $__vinbero_\t", p + " --server $__vinbero_server"},
+			{"array named like the script's variables", "__vinbero_server=(a b)", p + " --server ${__vinbero_\t", p + " --server ${__vinbero_server["},
+			{"key that holds the prefix of the script's variables", "declare -A KEYS=([foo__vinbero_completion_host]=a)",
+				p + " --server ${KEYS[foo\t", p + " --server ${KEYS[foo__vinbero_completion_host]}"},
+			{"localvar_unset", `shopt -s localvar_unset 2>/dev/null || : >"$HOME/skip"`, p + " --server ${SERVE\t", p + " --server ${SERVERS["},
+			{"localvar_unset and an index", `shopt -s localvar_unset 2>/dev/null || : >"$HOME/skip"`, p + " --server ${SERVERS[1\t", p + " --server ${SERVERS[1]}"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, arrays+"\n"+tc.setup, tc.keys); got != tc.want {

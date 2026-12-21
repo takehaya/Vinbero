@@ -179,19 +179,26 @@ __{{prog}}_descriptor() {
         ${1:1:${#1}-2} != *[!A-Za-z0-9_]* ]]
 }
 
-# Matches a word whose expansion runs nothing: plain characters, which may form
-# braces or a file name pattern, backslash escapes, quotes, and $name, ${name}
-# or ${name[@]} outside single quotes. A "~" at its start expands too. A "$" is
-# itself before a character that starts no expansion and at the end of the word
-# or of the quotes.
-__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(["@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+# __{{prog}}_safe_word reports whether expanding the word $1 runs nothing: it
+# holds plain characters, which may form braces or a file name pattern,
+# backslash escapes, quotes, and $name, ${name} or ${name[@]} outside single
+# quotes. A "~" at its start expands too. A "$" is itself before a character
+# that starts no expansion and at the end of the word or of the quotes. The
+# patterns are functions, not variables, so that no name of the script is
+# offered where the user completes the name of a variable.
+__{{prog}}_safe_word() {
+    __{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(["@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+}
 
-# Matches a word that bash, when it completes a file name, would evaluate beyond
-# $name, ${name} and ${name[0]}: what quotes do not make literal, and, since bash
-# evaluates the text after an open single quote too, $[...], $((...)), a
-# subscript in ${...} and a closed ${...} with an operator, which can run a
-# substitution in the value of a variable or in the word.
-__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*'\''[^'\'']*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))[^'\'']*$|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*\$'\''([^'\''\\]|\\.)*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))([^'\''\\]|\\.)*\\?$'
+# __{{prog}}_unsafe_path reports whether bash, when it completes the word $1 to
+# a file name, would evaluate it beyond $name, ${name} and ${name[0]}: what
+# quotes do not make literal, and, since bash evaluates the text after an open
+# single quote too, $[...], $((...)), a subscript in ${...} and a closed ${...}
+# with an operator, which can run a substitution in the value of a variable or
+# in the word.
+__{{prog}}_unsafe_path() {
+    __{{prog}}_matches "$1" '^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*)?(`|\$([[(]|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*'\''[^'\'']*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))[^'\'']*$|^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*\$'\''([^'\''\\]|\\.)*\$(\[|\(\(|\{[A-Za-z0-9_]*(\[([^]0-9@*]|[0-9@*]+([^]0-9]|\][^}]))|[^][A-Za-z0-9_}][^}]*\}))([^'\''\\]|\\.)*\\?$'
+}
 
 # __{{prog}}_literal_dir reports whether the word $1 ends in an open single
 # quote, and the directory of the text after that quote exists as it is: the
@@ -230,7 +237,7 @@ __{{prog}}_matches() {
 # __{{prog}}_expand appends the fields of the word $1 to __vinbero_completion_args,
 # or the word as typed when its expansion could run something or fails.
 __{{prog}}_expand() {
-    if [[ $1 != "#"* ]] && __{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
+    if [[ $1 != "#"* ]] && __{{prog}}_safe_word "$1" &&
         eval "__{{prog}}_append $1"; then
         return 0
     fi
@@ -251,7 +258,7 @@ __{{prog}}_candidates() {
     # program. When it expands to itself it may be an alias, which only a word
     # as typed in a command line resolves.
     __vinbero_completion_args=()
-    __{{prog}}_matches "$__vinbero_completion_raw" "$__vinbero_completion_safe_word" || return 0
+    __{{prog}}_safe_word "$__vinbero_completion_raw" || return 0
     __{{prog}}_expand "$__vinbero_completion_raw"
     [[ ${#__vinbero_completion_args[@]} -eq 1 ]] || return 0
     __vinbero_completion_prog=${__vinbero_completion_args[0]}
@@ -316,7 +323,7 @@ __{{prog}}_unquote_cur() {
         __vinbero_completion_noglob=
         set -f
     fi
-    if __{{prog}}_matches "$__vinbero_completion_cur" "$__vinbero_completion_safe_word" &&
+    if __{{prog}}_safe_word "$__vinbero_completion_cur" &&
         eval "__{{prog}}_append $__vinbero_completion_cur" 2>/dev/null &&
         [[ ${#__vinbero_completion_args[@]} -eq 1 ]]; then
         __vinbero_completion_cur=${__vinbero_completion_args[0]}
@@ -414,28 +421,23 @@ __{{prog}}_word_break() {
 # is loaded. As bash-completion itself does, it takes that word from the line
 # split also at the characters of COMP_WORDBREAKS other than "=", ":", "<", ">"
 # and "&", such as the "," of fc00::1,${SEGMENTS[1]}, and lets the helper read
-# it from cur.
+# it from cur. It runs before the script declares any variable of its own,
+# which the helper would offer too.
 __{{prog}}_variables() {
-    [[ $__vinbero_completion_typed_word == *\$* ]] || return 1
-    local __vinbero_completion_get __vinbero_completion_complete
+    [[ ${COMP_LINE:0:COMP_POINT} == *\$* ]] || return 1
     if declare -F _comp_compgen_variables >/dev/null; then
-        __vinbero_completion_get=_comp_get_words __vinbero_completion_complete=_comp_compgen_variables
+        set -- _comp_get_words _comp_compgen_variables
     elif declare -F _variables >/dev/null; then
-        __vinbero_completion_get=_get_comp_words_by_ref __vinbero_completion_complete=_variables
+        set -- _get_comp_words_by_ref _variables
     else
         return 1
     fi
+    if ! __{{prog}}_ifs_readonly; then
+        local IFS=$' \t\n'
+    fi
     local cur 2>/dev/null || return 1
-    "$__vinbero_completion_get" -n "=:<>&" cur 2>/dev/null || return 1
-    [[ $cur == \$* ]] && "$__vinbero_completion_complete" || return 1
-    # The names of the script's own variables are no candidates.
-    local -a __vinbero_completion_names=()
-    for __vinbero_completion_get in ${COMPREPLY[@]+"${COMPREPLY[@]}"}; do
-        if [[ $__vinbero_completion_get != *__vinbero_completion_* ]]; then
-            __vinbero_completion_names+=("$__vinbero_completion_get")
-        fi
-    done
-    COMPREPLY=(${__vinbero_completion_names[@]+"${__vinbero_completion_names[@]}"})
+    "$1" -n "=:<>&" cur 2>/dev/null || return 1
+    [[ $cur == \$* ]] && "$2"
 }
 
 # __{{prog}}_point sets __vinbero_completion_point to the number of characters
@@ -460,46 +462,48 @@ __{{prog}}_point() {
 # With set -k, local would take no assignment and list the variables instead,
 # and a word such as X=1 would not reach the append of a word's fields. With
 # nocasematch the candidates would be compared with the word without regard to
-# case, while readline replaces it with them as they are. Both are off while
-# the script completes, and __vinbero_completion_options turns them on again
-# for the call of the program, which may be a function of the user.
+# case, while readline replaces it with them as they are. With localvar_unset
+# bash-completion cannot set cur. All three are off while the script completes,
+# and its first argument turns them on again for the call of the program, which
+# may be a function of the user.
 __{{prog}}_bash_autocomplete() {
-    if [[ $- != *k* ]] && ! shopt -q nocasematch; then
+    if [[ $- != *k* ]] && ! shopt -q nocasematch && ! shopt -q localvar_unset 2>/dev/null; then
         __{{prog}}_bash_complete
         return
     fi
-    set -- "$-" "$(shopt -p nocasematch)"
+    set -- "$(shopt -p nocasematch localvar_unset 2>/dev/null)" "$-"
     set +k
     shopt -u nocasematch
-    local __vinbero_completion_options=$2
-    if [[ $1 == *k* ]]; then
-        __vinbero_completion_options+="; set -k"
+    shopt -u localvar_unset 2>/dev/null
+    if [[ $2 == *k* ]]; then
+        set -- "$1; set -k"
     fi
-    __{{prog}}_bash_complete
-    set -- "$?"
-    eval "$__vinbero_completion_options"
+    __{{prog}}_bash_complete "$1"
+    set -- "$?" "$1"
+    eval "$2"
     return "$1"
 }
 
 __{{prog}}_bash_complete() {
     if [[ "${COMP_WORDS[0]}" != "source" ]]; then
+        COMPREPLY=()
+        if __{{prog}}_variables; then
+            return 0
+        fi
         local __vinbero_completion_cur __vinbero_completion_word __vinbero_completion_point
         local __vinbero_completion_typed_word __vinbero_completion_before __vinbero_completion_split=0
+        local __vinbero_completion_options=${1-}
         local -a __vinbero_completion_words __vinbero_completion_lines
         if ! __{{prog}}_ifs_readonly; then
             local IFS=$' \t\n'
         fi
-        COMPREPLY=()
         __{{prog}}_point
         __{{prog}}_split || __vinbero_completion_split=1
-        if __{{prog}}_variables; then
-            return 0
-        fi
         # Without candidates bash completes a file name, also for a
         # redirection, from the text before the cursor. bash splits COMP_WORDS
         # also inside a substitution, so the whole word is checked. bash 3.2
         # has no compopt.
-        if __{{prog}}_matches "$__vinbero_completion_typed_word" "$__vinbero_completion_unsafe_path" &&
+        if __{{prog}}_unsafe_path "$__vinbero_completion_typed_word" &&
             ! __{{prog}}_literal_dir "$__vinbero_completion_typed_word"; then
             compopt +o bashdefault +o default 2>/dev/null
         fi
