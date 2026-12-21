@@ -176,6 +176,10 @@ func (s *Server) initBGPRuntimeServers() {
 		s.srPolicySrv.SetStore(s.resMgr)
 		s.mupSrv.SetStore(s.resMgr)
 	}
+	routeMu := &sync.Mutex{}
+	s.bgpRouteSrv.SetOpMutex(routeMu)
+	s.srPolicySrv.SetOpMutex(routeMu)
+	s.mupSrv.SetOpMutex(routeMu)
 	s.mupSrv.SetConflictCheck(s.bgpRouteSrv.HasMupRoute)
 	s.bgpRouteSrv.SetMupConflictCheck(s.mupSrv.HasRoute)
 	s.srPolicySrv.SetConflictCheck(s.bgpRouteSrv.HasSrPolicy)

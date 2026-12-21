@@ -55,7 +55,7 @@ func mupKeyFor(mr bgp.MUPRoute) mupLocalKey {
 // node's local BGP MUP routes (SAFI 85) and tracks them in memory and in the
 // optional state store so MupList and restarts preserve them.
 type MupServer struct {
-	opMu          sync.Mutex
+	opMu          *sync.Mutex
 	mu            sync.Mutex
 	maxRoutes     uint32
 	advertiser    bgp.MUPController
@@ -71,12 +71,19 @@ type MupServer struct {
 
 func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *MupServer {
 	return &MupServer{
+		opMu:        &sync.Mutex{},
 		advertiser:  advertiser,
 		nextHop:     nextHop,
 		maxRoutes:   maxRoutes,
 		vrfBindings: vrfBindings,
 		locators:    locators,
 		routes:      make(map[mupLocalKey]bgp.MUPRoute),
+	}
+}
+
+func (s *MupServer) SetOpMutex(mu *sync.Mutex) {
+	if mu != nil {
+		s.opMu = mu
 	}
 }
 
@@ -121,18 +128,18 @@ func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupR
 	for _, rec := range saved {
 		mr, err := s.prepareManagedMUPRoute(rec)
 		if err != nil {
-			s.unrestored = append(s.unrestored, rec)
+			s.appendUnrestored(rec)
 			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
 			continue
 		}
 		key := mupKeyFor(mr)
 		if err := s.checkCapLocked(key); err != nil {
-			s.unrestored = append(s.unrestored, rec)
+			s.appendUnrestored(rec)
 			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
 			continue
 		}
 		if err := pushMUPRoute(ctx, s.advertiser, mr); err != nil {
-			s.unrestored = append(s.unrestored, rec)
+			s.appendUnrestored(rec)
 			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
 			continue
 		}
@@ -141,6 +148,12 @@ func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupR
 		s.mu.Unlock()
 	}
 	return errors.Join(errs...)
+}
+
+func (s *MupServer) appendUnrestored(rec netresource.ManagedMupRoute) {
+	s.mu.Lock()
+	s.unrestored = append(s.unrestored, rec)
+	s.mu.Unlock()
 }
 
 func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.SIDStructure {
@@ -207,7 +220,22 @@ func fillMUPExportRTs(mr bgp.MUPRoute, vrfBindings *vrfbgp.Manager) []string {
 	return mr.RTs
 }
 
+func fillMUPExportRTsWithRD(mr bgp.MUPRoute, rawRD string, vrfBindings *vrfbgp.Manager) []string {
+	if len(mr.RTs) > 0 || vrfBindings == nil {
+		return mr.RTs
+	}
+	if rawRD != "" && rawRD != mr.RD {
+		raw := mr
+		raw.RD = rawRD
+		if rts := fillMUPExportRTs(raw, vrfBindings); len(rts) > 0 {
+			return rts
+		}
+	}
+	return fillMUPExportRTs(mr, vrfBindings)
+}
+
 func (s *MupServer) finalizeMUPRoute(mr bgp.MUPRoute) (bgp.MUPRoute, error) {
+	rawRD := mr.RD
 	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
 	if mr.NextHop == "" {
 		mr.NextHop = s.nextHop
@@ -215,7 +243,7 @@ func (s *MupServer) finalizeMUPRoute(mr bgp.MUPRoute) (bgp.MUPRoute, error) {
 	if _, err := bgp.ValidateIPv6NextHop(mr.NextHop); err != nil {
 		return bgp.MUPRoute{}, fmt.Errorf("bgp.global.next_hop %v (or set --next-hop)", err)
 	}
-	mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
+	mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
 	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 	return mr, nil
 }

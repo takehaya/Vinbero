@@ -210,6 +210,12 @@ func canonicalAddr(s string) string {
 	return s
 }
 
+func (s *BgpRouteServer) SetOpMutex(mu *sync.Mutex) {
+	if mu != nil {
+		s.opMu = mu
+	}
+}
+
 func (s *BgpRouteServer) SetStore(store BgpRouteStore) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -340,8 +346,9 @@ func (s *BgpRouteServer) restoreSrPolicyAndMup(ctx context.Context, saved *netre
 		for _, r := range saved.Mup {
 			mr, err := parseManagedMUPRoute(r)
 			if err == nil {
+				rawRD := mr.RD
 				mr.RD = canonicalizeRD(s.mup, mr.RD)
-				mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
+				mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
 				mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 				err = pushMUPRoute(ctx, s.mup, mr)
 			}
@@ -539,8 +546,9 @@ func (s *BgpRouteServer) rollbackEvpnAd(ctx context.Context, key bgp.EVPNADKey, 
 func (s *BgpRouteServer) rollbackBgpMup(ctx context.Context, cur bgp.MUPRoute, prev netresource.ManagedMupRoute, hadPrev bool) error {
 	if hadPrev {
 		if mr, err := parseManagedMUPRoute(prev); err == nil {
+			rawRD := mr.RD
 			mr.RD = canonicalizeRD(s.mup, mr.RD)
-			mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
+			mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
 			mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 			return pushMUPRoute(ctx, s.mup, mr)
 		}

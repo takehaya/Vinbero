@@ -31,7 +31,7 @@ type BgpRouteServer struct {
 	vrfBindings           *vrfbgp.Manager
 	locators              *locator.Manager
 	layout                mupSIDLayout
-	opMu                  sync.Mutex
+	opMu                  *sync.Mutex
 	persist               *bgpRoutePersistence
 	mupConflictCheck      func(mupLocalKey) bool
 	srPolicyConflictCheck func(uint32, netip.Addr) bool
@@ -45,6 +45,7 @@ func NewBgpRouteServer(advertiser bgp.RouteAdvertiser, srPolicy bgp.SRPolicyCont
 		mup:         mup,
 		vrfBindings: vrfBindings,
 		locators:    locators,
+		opMu:        &sync.Mutex{},
 		persist:     newBgpRoutePersistence(),
 	}
 }

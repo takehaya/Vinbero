@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -16,6 +17,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 type failingSrPolicyStore struct {
@@ -455,6 +457,101 @@ func TestUnrestoredRecordsSurviveUnrelatedWritesAndCanonicalRDWithdraw(t *testin
 		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.50", Srv6Sid: "fd00:1:1:51::", NextHop: "2001:db8::1"}},
 	})); err != nil || len(resp.Msg.Errors) != 1 {
 		t.Fatalf("expected cross-service MUP conflict error, got err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+}
+
+type canonicalFakeMUPController struct {
+	*fakeMUPController
+}
+
+func (canonicalFakeMUPController) CanonicalRD(rd string) (string, error) {
+	if rd == "065000:0001" {
+		return "65000:1", nil
+	}
+	return rd, nil
+}
+
+type withdrawErrSRPolicyAdv struct {
+	*fakeSRPolicyAdv
+	withdrawErr error
+}
+
+func (a *withdrawErrSRPolicyAdv) WithdrawPolicy(ctx context.Context, key bgp.SRPolicyKey) error {
+	if a.withdrawErr != nil {
+		return a.withdrawErr
+	}
+	return a.fakeSRPolicyAdv.WithdrawPolicy(ctx, key)
+}
+
+func TestCrossServiceAtomicSerializationAndRollbackAndNonCanonicalRDExportRT(t *testing.T) {
+	// 1. Concurrent MupCreate vs BgpAdvertiseMup with shared routeMu: exactly one wins.
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	vrfMgr := vrfbgp.NewManager()
+	if err := vrfMgr.Bind(vrfbgp.Binding{
+		VRFName: "vrf100",
+		RD:      "065000:0001",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyMUPIPv4: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionExport}}},
+		},
+	}); err != nil {
+		t.Fatalf("vrfMgr.Bind: %v", err)
+	}
+	mupCtrl := canonicalFakeMUPController{fakeMUPController: &fakeMUPController{}}
+	routeMu := &sync.Mutex{}
+	ms := NewMupServer(mupCtrl, "2001:db8::1", 0, vrfMgr, nil)
+	bs := NewBgpRouteServer(nil, nil, nil, mupCtrl, vrfMgr, nil)
+	ms.SetStore(res)
+	bs.SetStore(res)
+	ms.SetOpMutex(routeMu)
+	bs.SetOpMutex(routeMu)
+	ms.SetConflictCheck(bs.HasMupRoute)
+	bs.SetMupConflictCheck(ms.HasRoute)
+
+	var wg sync.WaitGroup
+	var mupOK, bgpOK bool
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resp, err := ms.MupCreate(context.Background(), connect.NewRequest(&v1.MupCreateRequest{
+			Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "065000:0001", Address: "192.0.2.77", Srv6Sid: "fd00:1:1:77::"}},
+		}))
+		mupOK = err == nil && len(resp.Msg.Errors) == 0
+	}()
+	go func() {
+		defer wg.Done()
+		resp, err := bs.BgpAdvertiseMup(context.Background(), connect.NewRequest(&v1.BgpAdvertiseMupRequest{
+			Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "065000:0001", Address: "192.0.2.77", Srv6Sid: "fd00:1:1:77::", NextHop: "2001:db8::1"}},
+		}))
+		bgpOK = err == nil && len(resp.Msg.Errors) == 0
+	}()
+	wg.Wait()
+	if mupOK == bgpOK {
+		t.Fatalf("expected exactly one service to win concurrent MUP race: mupOK=%v bgpOK=%v", mupOK, bgpOK)
+	}
+
+	// 2. Non-canonical RD ("065000:0001") still resolves export RTs from vrfbgp binding.
+	if len(mupCtrl.pushedDSD) != 1 || len(mupCtrl.pushedDSD[0].RTs) != 1 || mupCtrl.pushedDSD[0].RTs[0] != "65000:100" {
+		t.Fatalf("non-canonical RD lost binding export RTs: pushed=%+v", mupCtrl.pushedDSD)
+	}
+
+	// 3. SrPolicyCreate rollback withdraw failure is joined with original save error.
+	ctrl := newStatefulSRPolicyCtrl()
+	adv := &withdrawErrSRPolicyAdv{fakeSRPolicyAdv: &fakeSRPolicyAdv{}, withdrawErr: errors.New("gobgp withdraw down")}
+	sp := NewSrPolicyServer(ctrl, adv, "2001:db8::1", 0)
+	sp.SetStore(failingSrPolicyStore{err: errors.New("disk full")})
+	resp, err := sp.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{
+		Policies: []*v1.SrPolicyDef{{Color: 100, Endpoint: "2001:db8::10", Segments: []string{"fc00:1::1"}, Advertise: true}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("expected 1 op error, got err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	reason := resp.Msg.Errors[0].Reason
+	if !strings.Contains(reason, "disk full") || !strings.Contains(reason, "gobgp withdraw down") {
+		t.Fatalf("expected joined save + rollback error, got %q", reason)
 	}
 }
 

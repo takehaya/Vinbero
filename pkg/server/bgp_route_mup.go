@@ -179,12 +179,13 @@ func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute)
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	rawRD := mr.RD
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
 	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
 		return fmt.Errorf("MUP route %s is already managed by MupService", mupRouteID(r))
 	}
-	mr.RTs = fillMUPExportRTs(mr, s.vrfBindings)
+	mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
 	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 	if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
 		return err
