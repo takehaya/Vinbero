@@ -77,6 +77,10 @@ func (o origin) resolved() bool {
 
 func (o origin) unknown() bool { return o.flags&originUnknown != 0 }
 
+// neverZero reports whether the value can only be one of the pointers listed,
+// none of them the 0 of a failed lookup.
+func (o origin) neverZero() bool { return o.flags == 0 && o.points() }
+
 // maybeScalar reports whether the value may be something else than a pointer
 // that is listed.
 func (o origin) maybeScalar() bool { return o.flags != 0 || !o.points() }

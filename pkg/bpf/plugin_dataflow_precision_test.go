@@ -259,19 +259,13 @@ func TestPluginFlow_NullCheckEitherWayRound(t *testing.T) {
 	wantRefused(t, prog(asm.JEq), ErrPluginROWrite, "sid_aux_map")
 }
 
-// An integer __kconfig variable is a number.
+// An integer __kconfig variable is a number, also stored where the analysis
+// does not know.
 func TestPluginFlow_KconfigIsNumber(t *testing.T) {
-	wantAccepted(t, plugin(concat(
-		asm.Instructions{
-			asm.LoadMapValue(asm.R6, 0, 0),
-			asm.LoadMem(asm.R6, asm.R6, 0, asm.DWord),
-			asm.JGE.Imm(asm.R6, 8, "out"),
-		},
-		lookupKeyAt(asm.R7, "plugin_counter_map", "out", -8),
-		asm.Instructions{
-			asm.Add.Reg(asm.R7, asm.R6),
-			asm.StoreImm(asm.R7, 0, 1, asm.Byte),
-		})))
+	wantAccepted(t, storedAtUnknownPlace(asm.Instructions{
+		asm.LoadMapValue(asm.R9, 0, 0),
+		asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord),
+	}))
 }
 
 // A kfunc whose prototype returns an integer returns a number. One that returns
@@ -764,6 +758,125 @@ func TestPluginFlow_KfuncNumberStoredAtUnknownPlace(t *testing.T) {
 	}
 }
 
+// storedAtUnknownPlace spills a pointer into the plugin's own map, stores the
+// R9 that value leaves at one of two stack places chosen by the packet, and
+// writes through the pointer it reloads. The context is in R6 and the pointer
+// in R7 while value runs.
+func storedAtUnknownPlace(value asm.Instructions) *ebpf.ProgramSpec {
+	return plugin(concat(
+		asm.Instructions{asm.Mov.Reg(asm.R6, asm.R1)},
+		lookupKeyAt(asm.R7, "plugin_counter_map", "out", -16),
+		asm.Instructions{asm.StoreMem(asm.RFP, -8, asm.R7, asm.DWord)},
+		value,
+		asm.Instructions{
+			asm.LoadMem(asm.R8, asm.R6, 4, asm.Word),
+			asm.And.Imm(asm.R8, 8),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Reg(asm.R2, asm.R8),
+			asm.StoreMem(asm.R2, -40, asm.R9, asm.DWord),
+			asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+		}))
+}
+
+// A 64-bit number stored at a stack place the analysis does not know leaves a
+// pointer spilled elsewhere resolved: an integer __kconfig variable, what a
+// helper returns that returns an integer, and 8 bytes of a map value without a
+// kptr. 8 bytes of the context, or of a value with a kptr, may be a pointer.
+func TestPluginFlow_NumberSourcesAtUnknownPlace(t *testing.T) {
+	i64 := &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed}
+	v := &btf.Var{Name: "CONFIG_X86_L1_CACHE_SHIFT", Type: i64, Linkage: btf.GlobalVar}
+	ds := &btf.Datasec{Name: ".kconfig", Size: 8, Vars: []btf.VarSecinfo{{Type: v, Offset: 0, Size: 8}}}
+	task := &btf.Struct{Name: "task_struct"}
+	withKptr := &btf.Struct{Name: "obj", Size: 8, Members: []btf.Member{
+		{Name: "task", Type: &btf.Pointer{Target: &btf.TypeTag{Value: "kptr", Type: task}}},
+	}}
+	for _, tc := range []struct {
+		name  string
+		value asm.Instructions // puts the value in R9
+		ok    bool
+	}{
+		{"kconfig", asm.Instructions{asm.LoadMapValue(asm.R9, 0, 0), asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord)}, true},
+		{"ktime", asm.Instructions{asm.FnKtimeGetNs.Call(), asm.Mov.Reg(asm.R9, asm.R0)}, true},
+		{"counter", asm.Instructions{asm.LoadMem(asm.R9, asm.R7, 0, asm.DWord)}, true},
+		{"context", asm.Instructions{asm.LoadMem(asm.R9, asm.R6, 0, asm.DWord)}, false},
+		{"kptr", concat(lookupKeyAt(asm.R9, "objs", "out", -24), asm.Instructions{asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord)}), false},
+		{"task", asm.Instructions{asm.FnGetCurrentTaskBtf.Call(), asm.Mov.Reg(asm.R9, asm.R0)}, false},
+	} {
+		prog := storedAtUnknownPlace(tc.value)
+		spec := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{
+				"plugin_counter_map": {Name: "plugin_counter_map"},
+				"objs":               {Name: "objs", Type: ebpf.Array, Value: withKptr},
+			},
+			Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+			Types:    buildBTFSpec(t, []btf.Type{i64, v, ds}),
+		}
+		_, err := ValidatePluginCollection(spec, "flow", roSet())
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: accepted = %v, want %v (%v)", tc.name, err == nil, tc.ok, err)
+		}
+	}
+}
+
+// A helper that takes no function does not run one that an argument register
+// happens to hold, so the callback that bpf_loop runs later sees the slot of
+// its caller as it is at that call.
+func TestPluginFlow_FunctionInUnusedArgument(t *testing.T) {
+	prog := func(spare asm.Register) *ebpf.ProgramSpec {
+		return plugin(concat(
+			lookupKeyAt(asm.R6, "tailcall_ctx_map", "out", -16),
+			asm.Instructions{asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord)},
+			lookupKeyAt(asm.R6, "plugin_counter_map", "out", -16),
+			asm.Instructions{
+				asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
+				loadFuncPtr(spare, "cb"),
+				asm.Mov.Reg(asm.R8, spare),
+				asm.FnKtimeGetNs.Call(),
+				asm.Mov.Imm(asm.R1, 1),
+				asm.Mov.Reg(asm.R2, asm.R8),
+				asm.Mov.Reg(asm.R3, asm.RFP),
+				asm.Add.Imm(asm.R3, -8),
+				asm.Mov.Imm(asm.R4, 0),
+				asm.FnLoop.Call(),
+			}), asm.Instructions{
+			asm.LoadMem(asm.R3, asm.R2, 0, asm.DWord).WithSymbol("cb"),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		})
+	}
+	wantAccepted(t, prog(asm.R8))
+	wantAccepted(t, prog(asm.R5))
+}
+
+// A pointer that was compared with 0 already is not 0 in the function it is
+// passed to, so the function's own comparison goes one way.
+func TestPluginFlow_NonNullPointerInCallee(t *testing.T) {
+	prog := plugin(concat(
+		asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1)},
+		lookupKeyAt(asm.R6, "plugin_counter_map", "out", -24),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R6),
+			callToSymbol("size"),
+			asm.Mov.Reg(asm.R4, asm.R0),
+			asm.Mov.Reg(asm.R1, asm.R9),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.RFP),
+			asm.Add.Imm(asm.R3, -16),
+			asm.FnXdpLoadBytes.Call(),
+			asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+		}), asm.Instructions{
+		asm.Mov.Imm(asm.R0, 8).WithSymbol("size"),
+		asm.JNE.Imm(asm.R1, 0, "size_out"),
+		asm.Mov.Imm(asm.R0, 16),
+		asm.Return().WithSymbol("size_out"),
+	})
+	wantAccepted(t, prog)
+}
+
 // An integer __kconfig variable is a number in an ELF that declares the
 // variables, and a load of a map without a name is refused in one that does
 // not.
@@ -771,17 +884,10 @@ func TestValidatePluginCollection_KconfigIsNumber(t *testing.T) {
 	i64 := &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed}
 	v := &btf.Var{Name: "CONFIG_X86_L1_CACHE_SHIFT", Type: i64, Linkage: btf.GlobalVar}
 	ds := &btf.Datasec{Name: ".kconfig", Size: 8, Vars: []btf.VarSecinfo{{Type: v, Offset: 0, Size: 8}}}
-	prog := plugin(concat(
-		asm.Instructions{
-			asm.LoadMapValue(asm.R6, 0, 0),
-			asm.LoadMem(asm.R6, asm.R6, 0, asm.DWord),
-			asm.JGE.Imm(asm.R6, 8, "out"),
-		},
-		lookupKeyAt(asm.R7, "plugin_counter_map", "out", -8),
-		asm.Instructions{
-			asm.Add.Reg(asm.R7, asm.R6),
-			asm.StoreImm(asm.R7, 0, 1, asm.Byte),
-		}))
+	prog := storedAtUnknownPlace(asm.Instructions{
+		asm.LoadMapValue(asm.R9, 0, 0),
+		asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord),
+	})
 	for _, declared := range []bool{true, false} {
 		spec := &ebpf.CollectionSpec{
 			Maps:     map[string]*ebpf.MapSpec{"plugin_counter_map": {Name: "plugin_counter_map"}},
