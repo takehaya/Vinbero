@@ -187,6 +187,9 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// quote only the text after it.
 			{"cursor in closed quotes", "", p + ` sid "de"` + left(1) + "\t", p + ` sid "delete"`},
 			{"open quote in a flag", "", p + ` --"ser` + "\t", p + ` --"server"`},
+			// readline takes a backslash in single quotes for itself, also in
+			// $'...', so it sees no open quote here and replaces 'de.
+			{"open quote after ANSI-C quotes", "", p + ` --server $'it\'s' sid 'de` + "\t", p + ` --server $'it\'s' sid delete`},
 			{"open quote after a word break", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + ` sid delete --trigger-"p` + "\t", p + ` sid delete --trigger-"prefix"`},
 			{"hyphen as a word break at the cursor", `COMP_WORDBREAKS="$COMP_WORDBREAKS-"`, p + " sid delete --trigger-\t", p + " sid delete --trigger-prefix"},
 			{"read-only IFS with a hyphen", `readonly IFS=$'\n-'`, p + " --ser\t", p + " --server"},

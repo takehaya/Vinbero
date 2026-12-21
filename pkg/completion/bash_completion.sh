@@ -352,28 +352,57 @@ __{{prog}}_dequote() {
 # has added there. It fails where that text holds an expansion, which the
 # candidates do not show, or reaches beyond the word.
 __{{prog}}_replaced() {
-    local __vinbero_completion_line=${COMP_LINE:0:__vinbero_completion_point} __vinbero_completion_k __vinbero_completion_c
-    local __vinbero_completion_q= __vinbero_completion_start=0 __vinbero_completion_open=0
-    for ((__vinbero_completion_k = 0; __vinbero_completion_k < ${#__vinbero_completion_line}; __vinbero_completion_k++)); do
-        __vinbero_completion_c=${__vinbero_completion_line:__vinbero_completion_k:1}
-        if [[ $__vinbero_completion_c == "$__vinbero_completion_q" ]]; then
-            __vinbero_completion_q=
-        elif [[ -z $__vinbero_completion_q && ( $__vinbero_completion_c == \' || $__vinbero_completion_c == \" ) ]]; then
-            __vinbero_completion_q=$__vinbero_completion_c __vinbero_completion_open=$((__vinbero_completion_k + 1))
-        elif [[ $__vinbero_completion_c == \\ && $__vinbero_completion_q != \' ]]; then
-            __vinbero_completion_k=$((__vinbero_completion_k + 1))
-        elif [[ -z $__vinbero_completion_q && ( $__vinbero_completion_c == [$' \t\n'] || ${COMP_WORDBREAKS-} == *"$__vinbero_completion_c"* ) ]]; then
-            __vinbero_completion_start=$((__vinbero_completion_k + 1))
-        fi
-    done
-    if [[ -n $__vinbero_completion_q ]]; then
-        __vinbero_completion_start=$__vinbero_completion_open
-    fi
+    local __vinbero_completion_line=${COMP_LINE:0:__vinbero_completion_point} __vinbero_completion_start
+    __{{prog}}_open_quote || __{{prog}}_word_break
     __vinbero_completion_line=${__vinbero_completion_line:__vinbero_completion_start}
     [[ $__vinbero_completion_typed_word == *"$__vinbero_completion_line" ]] || return 1
     __vinbero_completion_before=${__vinbero_completion_typed_word%"$__vinbero_completion_line"}
     [[ $__vinbero_completion_before != *[\$\`]* ]] || return 1
     __vinbero_completion_before=$(__{{prog}}_dequote "$__vinbero_completion_before")
+}
+
+# __{{prog}}_open_quote sets __vinbero_completion_start to the index after the
+# quote that is open at the end of __vinbero_completion_line, as readline finds
+# it: a backslash escapes outside single quotes, and readline knows no $'...'.
+# It fails where no quote is open.
+__{{prog}}_open_quote() {
+    local __vinbero_completion_k __vinbero_completion_c __vinbero_completion_q=
+    for ((__vinbero_completion_k = 0; __vinbero_completion_k < ${#__vinbero_completion_line}; __vinbero_completion_k++)); do
+        __vinbero_completion_c=${__vinbero_completion_line:__vinbero_completion_k:1}
+        if [[ $__vinbero_completion_c == "$__vinbero_completion_q" ]]; then
+            __vinbero_completion_q=
+        elif [[ -z $__vinbero_completion_q && ( $__vinbero_completion_c == \' || $__vinbero_completion_c == \" ) ]]; then
+            __vinbero_completion_q=$__vinbero_completion_c __vinbero_completion_start=$((__vinbero_completion_k + 1))
+        elif [[ $__vinbero_completion_c == \\ && $__vinbero_completion_q != \' ]]; then
+            __vinbero_completion_k=$((__vinbero_completion_k + 1))
+        fi
+    done
+    [[ -n $__vinbero_completion_q ]]
+}
+
+# __{{prog}}_word_break sets __vinbero_completion_start to the index after the
+# last blank or character of COMP_WORDBREAKS in __vinbero_completion_line that
+# bash does not take as quoted. Unlike readline, bash knows $'...', in which a
+# backslash escapes a quote. A quote is never a break.
+__{{prog}}_word_break() {
+    local __vinbero_completion_k __vinbero_completion_c __vinbero_completion_q=
+    __vinbero_completion_start=0
+    for ((__vinbero_completion_k = 0; __vinbero_completion_k < ${#__vinbero_completion_line}; __vinbero_completion_k++)); do
+        __vinbero_completion_c=${__vinbero_completion_line:__vinbero_completion_k:1}
+        if [[ $__vinbero_completion_c == \\ && $__vinbero_completion_q != \' ]]; then
+            __vinbero_completion_k=$((__vinbero_completion_k + 1))
+        elif [[ -n $__vinbero_completion_q ]]; then
+            if [[ $__vinbero_completion_c == "${__vinbero_completion_q#\$}" ]]; then
+                __vinbero_completion_q=
+            fi
+        elif [[ $__vinbero_completion_c == \$ && ${__vinbero_completion_line:__vinbero_completion_k+1:1} == \' ]]; then
+            __vinbero_completion_q=\$\' __vinbero_completion_k=$((__vinbero_completion_k + 1))
+        elif [[ $__vinbero_completion_c == [\'\"] ]]; then
+            __vinbero_completion_q=$__vinbero_completion_c
+        elif [[ $__vinbero_completion_c == [$' \t\n'] || ${COMP_WORDBREAKS-} == *"$__vinbero_completion_c"* ]]; then
+            __vinbero_completion_start=$((__vinbero_completion_k + 1))
+        fi
+    done
 }
 
 # __{{prog}}_variables completes the name of a variable or the index of an
