@@ -1620,10 +1620,21 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 	}
 	kept("walks during which b was written")
 
-	// One complete miss, then a write, then one more miss: still kept.
+	// One complete miss, then a write, then one more miss: still kept. The
+	// first sweep takes the last walk's write, queued before its own walk,
+	// which counts as seen; the misses start after it.
 	k.walk = func() ([]netip.Addr, error) { return []netip.Addr{a}, nil }
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
+	}
+	if k.missed[b] != 0 {
+		t.Fatalf("missed fc00:2::1 %d times right after a write", k.missed[b])
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if k.missed[b] != 1 {
+		t.Fatalf("missed fc00:2::1 %d times, want 1", k.missed[b])
 	}
 	k.Notify([]netip.Addr{b})
 	if err := k.pass(); err != nil {
