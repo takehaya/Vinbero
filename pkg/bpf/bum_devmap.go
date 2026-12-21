@@ -900,6 +900,9 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]error) 
 		}
 	}
 
+	// Every devmap is swapped in, or a failed one taken out, before any next
+	// hop is kept: keeping one may wait on netlink, and meanwhile the old
+	// devmaps of the BDs not yet swapped would still send to old members.
 	var errs []error
 	for _, b := range builds {
 		err := failed[b.bd]
@@ -909,6 +912,8 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]error) 
 		if err != nil {
 			errs = append(errs, s.failBDLocked(b.bd, err))
 		}
+	}
+	for _, b := range builds {
 		s.keepNeighsLocked(b.bd, b.slots, seen) // the tc path needs them too
 	}
 	return errors.Join(errs...)

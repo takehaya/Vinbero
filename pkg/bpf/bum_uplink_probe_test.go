@@ -1190,6 +1190,67 @@ func TestBumSplitWithdrawsTheDevmapsFirst(t *testing.T) {
 	}
 }
 
+// A rebuild of several BDs swaps every devmap in before it keeps any next
+// hop: keeping one may wait on netlink, and the old devmap of a BD not yet
+// swapped would still send to an AC that left it.
+func TestBumRebuildSwapsEveryDevmapBeforeKeepingNexthops(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumo-up")
+	a1, b1 := dummyIfindex(t, "bumo-a1"), dummyIfindex(t, "bumo-b1")
+	a2, b2 := dummyIfindex(t, "bumo-a2"), dummyIfindex(t, "bumo-b2")
+	const bd2 = bumTestBD + 1
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	var atFirstKeep map[uint16]map[uint32]devmapVal
+	s.SetNeighKeeper(func(uint32, net.IP) error {
+		if atFirstKeep == nil {
+			atFirstKeep = map[uint16]map[uint32]devmapVal{
+				bumTestBD: devmapEntries(t, h.objs.BumFloodMap, bumTestBD),
+				bd2:       devmapEntries(t, h.objs.BumFloodMap, bd2),
+			}
+		}
+		return nil
+	})
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	h.bumAC(a1)
+	h.bumAC(b1)
+	h.createHeadendL2Entry(a2, 100, src, segs, n, bd2)
+	h.createHeadendL2Entry(b2, 100, src, segs, n, bd2)
+	createFloodPeer(t, h, 0)
+	psrc, _ := ParseIPv6("fc00:1::5")
+	psegs, pn, _ := ParseSegments([]string{"fc00:100:9::1"})
+	if err := h.mapOps.CreateBdPeer(bd2, 0, &HeadendEntry{
+		Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: pn,
+		SrcAddr: psrc, Segments: psegs,
+	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	for bd, ac := range map[uint16]uint32{bumTestBD: b1, bd2: b2} {
+		if _, in := devmapEntries(t, h.objs.BumFloodMap, bd)[ac]; !in {
+			t.Fatalf("AC %d is not in the first devmap of BD %d", ac, bd)
+		}
+	}
+	for _, ac := range []uint32{b1, b2} { // both leave their BDs
+		if err := h.objs.HeadendL2Map.Delete(&HeadendL2Key{Ifindex: ac, VlanId: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	atFirstKeep = nil
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	for bd, ac := range map[uint16]uint32{bumTestBD: b1, bd2: b2} {
+		if _, in := atFirstKeep[bd][ac]; in {
+			t.Errorf("BD %d still sent to AC %d when the first next hop was kept: %v", bd, ac, atFirstKeep[bd])
+		}
+	}
+}
+
 // A devmap that refuses an entry for a device that exists fails the build,
 // and the watch retries it: left out, the AC would get no BUM and nothing
 // would say so. Only a device that is gone is left out.
