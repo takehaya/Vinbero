@@ -228,3 +228,23 @@ func TestPutEcmpGroupFailures(t *testing.T) {
 		}
 	})
 }
+
+// A writer notifies the keeper before its write and again after it
+// (encapWriting): the data plane may use an entry as soon as it lands, and a
+// release decides against the destinations notified so far.
+func TestEncapWriterNotifiesBeforeAndAfterTheWrite(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const id = 7
+	var written []bool
+	h.mapOps.SetEncapChangeHook(func([]netip.Addr) {
+		var e HeadendEntry
+		written = append(written, h.objs.EcmpPathMap.Lookup(EcmpPathKey{GroupId: id, PathIndex: 0}, &e) == nil)
+	})
+	t.Cleanup(func() { h.mapOps.SetEncapChangeHook(nil) })
+	if err := h.mapOps.PutEcmpGroup(id, []EcmpPath{ecmpPutPath(1, 1)}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(written, []bool{false, true}) {
+		t.Errorf("path written at the notifications: %v, want [false true]", written)
+	}
+}
