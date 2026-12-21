@@ -103,7 +103,7 @@ printf '%s\n' "${COMPREPLY[@]}"
 const zshDriver = `
 compdef() { }
 _files() { }
-_describe() { print -rl -- "${(@P)2}" }
+_describe() { print -rl -- ${(M)${(@P)2}:#${(b)PREFIX}*} } # keeps those that start with the word, as zsh's does
 eval "$COMPLETION_TEST_SETUP"
 eval "$COMPLETION_TEST_SCRIPT"
 words=("$@")
@@ -231,8 +231,17 @@ func TestTabCompletes(t *testing.T) {
 			{[]string{testProg, "$(echo sid)", ""}, "sid"}, // passed as typed, not a command
 		} {
 			t.Run(fmt.Sprintf("%s/%s", sh.name, strings.Join(tc.line, " ")), func(t *testing.T) {
-				if got := pressTab(t, sh, tc.line...); !slices.Contains(got, tc.want) {
+				got := pressTab(t, sh, tc.line...)
+				if !slices.Contains(got, tc.want) {
 					t.Errorf("TAB on %q offered %q, want %q among them", tc.line, got, tc.want)
+				}
+				// After "--" the script asks for every flag, short ones too.
+				if cur := tc.line[len(tc.line)-1]; strings.HasPrefix(cur, "-") {
+					for _, c := range got {
+						if !strings.HasPrefix(c, cur) {
+							t.Errorf("TAB on %q offered %q, which does not start with %q", tc.line, c, cur)
+						}
+					}
 				}
 			})
 		}
