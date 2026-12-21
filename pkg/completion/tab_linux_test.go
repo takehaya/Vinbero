@@ -579,7 +579,9 @@ func bashBefore(sh interactiveShell, version int) bool {
 	if sh.binary() != "bash" {
 		return false
 	}
-	out, err := exec.Command("bash", "--norc", "--noprofile", "-c", `echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))`).Output()
+	cmd := exec.Command("bash", "--norc", "--noprofile", "-c", `echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))`)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")} // no BASH_ENV
+	out, err := cmd.Output()
 	if err != nil {
 		return false
 	}
