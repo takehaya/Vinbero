@@ -90,6 +90,9 @@ func measureMapUsage(name string, m *ebpf.Map) (MapUsage, error) {
 		if err != nil {
 			return MapUsage{}, fmt.Errorf("%s next_key: %w", name, err)
 		}
+		if uint64(count) >= uint64(info.MaxEntries) {
+			return MapUsage{}, fmt.Errorf("%s next_key: exceeded max_entries (%d) due to concurrent map churn", name, info.MaxEntries)
+		}
 		count++
 		cur, next = next, cur
 		prev = cur
