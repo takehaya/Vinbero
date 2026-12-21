@@ -912,6 +912,11 @@ func TestEncapNeighKeeperWaitsAgainForADestinationQueuedDuringAPass(t *testing.T
 	if err := k.pass(); err != nil {
 		t.Fatalf("pass: %v", err)
 	}
+	// Checked here: the next pass resolves the new destination, which starts
+	// the waits again by itself (TestEncapNeighKeeperWaitsAgainForANewDestination).
+	if _, waiting := k.idleSince[neighKey(2, net.ParseIP("fe80::1"))]; waiting {
+		t.Error("the wait of fe80::1 goes on with a new destination queued")
+	}
 	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2), route("fc00:2::/32", "fe80::2", 2)}
 	clock = clock.Add(time.Second)
 	k.setFlag(true, false)
