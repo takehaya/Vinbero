@@ -279,6 +279,9 @@ func TestRealZshTabCompletes(t *testing.T) {
 			// them too.
 			{"approximate completer", "zstyle ':completion:*' completer _complete _approximate; touch delta", p + " sid delt\t", p + " sid delete"},
 			{"case-insensitive matcher", "zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'; touch DEMO", p + " sid DE\t", p + " sid delete"},
+			// zsh would leave the cursor inside the closing quote, and the next
+			// word would go into the quotes. "--se"r is completed.
+			{"closed quotes", "", p + ` "--ser"` + "\tX", p + ` "--ser"X`},
 			{"matcher that matches inside a flag", "zstyle ':completion:*' matcher-list '' 'l:|=*'", p + " sid delete --tri - trigger\t", p + " sid delete --tri - --trigger-prefix"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
