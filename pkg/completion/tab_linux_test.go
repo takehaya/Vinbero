@@ -410,14 +410,16 @@ func TestRealTabCompletesAFileNameAfterASignedSubscript(t *testing.T) {
 	const setup = "mkdir dir; touch dir/unique-name; parts=(dir); bindkey '^I' complete-word 2>/dev/null\n" +
 		`[[ -z ${BASH_VERSION-} ]] || ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 402)) || : >"$HOME/skip"`
 	for _, sh := range interactiveShells() {
-		// bash 5.2 escapes the "$" of the word when it completes it.
-		keys, want := p+` sid delete -- "${parts[-1]}/uniq`, `/unique-name"`
+		keys, want := p+` sid delete -- "${parts[-1]}/uniq`, p+` sid delete -- "${parts[-1]}/unique-name"`
+		// bash 5.2 escapes the "$" of the word when it completes it, with the
+		// script of urfave/cli too.
+		escaped := p + ` sid delete -- "\${parts[-1]}/unique-name"`
 		if sh.binary() == "zsh" {
-			keys, want = p+" sid delete -- ${parts[-1]}/uniq", "/unique-name"
+			keys, want, escaped = p+" sid delete -- ${parts[-1]}/uniq", p+" sid delete -- ${parts[-1]}/unique-name", ""
 		}
 		t.Run(sh.name, func(t *testing.T) {
-			if got := typeTab(t, sh, setup, keys+"\t"); !strings.HasSuffix(got, want) {
-				t.Errorf("TAB in %q left %q, want it to end in %q", keys, got, want)
+			if got := typeTab(t, sh, setup, keys+"\t"); got != want && got != escaped {
+				t.Errorf("TAB in %q left %q, want %q", keys, got, want)
 			}
 		})
 	}
