@@ -1786,3 +1786,35 @@ func TestEncapNeighKeeperSweepKeepsANotifiedDestinationItsWalkMissed(t *testing.
 		t.Errorf("%s, in no map, is still in the set after %d sweeps", d, sweepsBeforeRelease)
 	}
 }
+
+// A write between its two notifications holds every release back: it may
+// have been notified long before it lands (a writer waiting on a lifecycle
+// lock), and its first notification may be gone from the set by then. The
+// retry gives the next hop back once the write is done.
+func TestEncapNeighKeeperHoldsReleasesWhileAWriteIsInFlight(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	m := &MapOperations{}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.writing = m.encapWritesInFlight
+	if _, err := k.Sweep(); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2)}
+	done := m.encapWriting(netip.MustParseAddr("fc00:1::1")) // a writer that waits before its write
+	k.setFlag(true, false)
+	if err := k.pass(); !errors.Is(err, errReleaseHeld) {
+		t.Fatalf("pass: %v, want the release held back for the write", err)
+	}
+	if len(nt.dels) != 0 {
+		t.Fatalf("released %v while a write was in flight", nt.dels)
+	}
+	done()
+	if err := k.retryPass(); err != nil {
+		t.Fatalf("retryPass: %v", err)
+	}
+	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::1"))}) {
+		t.Errorf("released %v after the write, want fe80::1", nt.dels)
+	}
+}

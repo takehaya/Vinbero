@@ -184,6 +184,9 @@ type MapOperations struct {
 	// encapHook receives the outer destinations of every write that can
 	// add an encapsulation (SetEncapChangeHook); nil disables it.
 	encapHook atomic.Pointer[func([]netip.Addr)]
+	// encapWrites counts the writes between their two notifications
+	// (encapWriting): the keeper gives no next hop back while one runs.
+	encapWrites atomic.Int64
 	auxAlloc  *indexAllocator
 	// Per-entry owner tracking for the main LPM maps. Paired HASH maps
 	// (key matches the corresponding main map) record the OwnerTag that

@@ -47,8 +47,25 @@ func (m *MapOperations) SetEncapChangeHook(fn func(dsts []netip.Addr)) {
 // in. A failed write notifies too: a destination the maps do not hold is
 // dropped by the keeper's later resweeps.
 func (m *MapOperations) encapWriting(dsts ...netip.Addr) func() {
+	if m == nil {
+		return func() {}
+	}
+	// Counted before the notification, which a release excludes (pmu), and
+	// until after the second one: a write that waits long between the two
+	// (on a lifecycle lock) holds the releases back meanwhile, whatever the
+	// keeper did with its first notification.
+	m.encapWrites.Add(1)
 	m.encapWrote(dsts)
-	return func() { m.encapWrote(dsts) }
+	return func() {
+		m.encapWrote(dsts)
+		m.encapWrites.Add(-1)
+	}
+}
+
+// encapWritesInFlight reports whether a write is between its two
+// notifications (encapWriting).
+func (m *MapOperations) encapWritesInFlight() bool {
+	return m != nil && m.encapWrites.Load() > 0
 }
 
 func (m *MapOperations) encapWrote(dsts []netip.Addr) {
@@ -892,6 +909,10 @@ type EncapNeighKeeper struct {
 	// bumSettled says the BUM sync's last rebuild that ended knew every
 	// next hop; one in progress does not stop a wait.
 	bumSettled func() bool
+	// writing says a map write is between its two notifications
+	// (encapWritesInFlight): a release waits for it, as it may have been
+	// notified long before it lands.
+	writing func() bool
 	// claim makes an entry a BUM flood slot claims the slots' (claimNeigh);
 	// tests replace it.
 	claim func(ifindex uint32, ip net.IP) error
@@ -1149,6 +1170,7 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		bumKnown:   mapOps.bumNeighsKnown,
 		bumUnknown: mapOps.bumNeighsUnknown,
 		bumSettled: mapOps.bumNeighsSettled,
+		writing:    mapOps.encapWritesInFlight,
 		claim: func(ifindex uint32, ip net.IP) error {
 			return claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip)
 		},
@@ -1924,6 +1946,9 @@ func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Add
 			clear(k.idleSince) // the wait starts again once it is resolved
 			return nil         // a new destination may use it: the next pass decides
 		}
+	}
+	if k.writing() {
+		return errReleaseHeld // a write in flight may use it; the retry decides
 	}
 	if _, bum := bumNeighClaims.Load(key); bum {
 		delete(k.owned, key) // the BUM flood slots hold it now, and it stays when they give it up
