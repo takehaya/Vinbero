@@ -267,7 +267,8 @@ static __always_inline int usid_shift_loop(struct xdp_md *ctx,
 // (endpoint_adj_hand_over), which leaves via the adjacency and keeps the
 // hop limit spent here.
 static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
-                                        __u16 l3_offset, __u32 fib_ifindex)
+                                        __u16 l3_offset, __u32 fib_ifindex,
+                                        enum stats_counter fib_drop_counter)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -304,7 +305,7 @@ static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
         ip6h->hop_limit++;
         return XDP_PASS;
     }
-    return xdp_drop_stat(STATS_USID_DROP, data_end - data);
+    return xdp_drop_stat(fib_drop_counter, data_end - data);
 }
 
 // uN / uT core, shared by the SRH and no-SRH dispatch paths. uT
@@ -334,7 +335,8 @@ static __always_inline int process_end_un_core(
     if (r == 1)
         return usid_forward(ctx, NULL, l3_offset,
                             is_ut ? aux_vrf_or_ingress_ifindex(aux, ctx)
-                                  : ctx->ingress_ifindex);
+                                  : ctx->ingress_ifindex,
+                            STATS_USID_DROP);
     if (r == 2) {
         // The shifted DA is a local SID that needs an SRH this packet does
         // not have. The kernel owns that address, so let it decide.
@@ -413,7 +415,7 @@ static __always_inline int process_end_ua_core(
             usid_shift(da, USID_UA_ARG_OFF);
         }
         return usid_forward(ctx, aux->usid.nexthop, l3_offset,
-                            ctx->ingress_ifindex);
+                            ctx->ingress_ifindex, STATS_USID_DROP);
     }
 
     // Nothing was shifted on this path (uA returns above whenever it

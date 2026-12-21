@@ -21,14 +21,14 @@ static __noinline int do_h_encaps_l2(
     __u32 vrf_id)
 {
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS) {
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     int srh_len = 8 + (16 * entry->num_segments);
     int new_headers_len = sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + srh_len;
 
     if (bpf_xdp_adjust_head(ctx, -(new_headers_len))) {
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     void *data = (void *)(long)ctx->data;
@@ -62,13 +62,13 @@ static __noinline int do_h_encaps_l2(
 
     void *srh_segments = (void *)srh + 8;
     if (copy_segments_to_srh(srh_segments, data_end, entry->segments, entry->num_segments) != 0) {
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, outer_ip6h, new_eth, &ifindex, vrf_id);
     // After encap, must not return XDP_PASS (stale pointers in caller)
-    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, 0);
+    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, FIB_ENCAP_STRICT_DROP);
 }
 
 // H.Encaps.L2.Red single-segment: no SRH, just outer Eth + IPv6 + inner L2
@@ -81,7 +81,7 @@ static __always_inline int do_h_encaps_l2_red_1seg(
     int new_headers_len = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
 
     if (bpf_xdp_adjust_head(ctx, -(new_headers_len)))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -102,7 +102,7 @@ static __always_inline int do_h_encaps_l2_red_1seg(
 
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, outer_ip6h, new_eth, &ifindex, vrf_id);
-    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, 0);
+    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, FIB_ENCAP_STRICT_DROP);
 }
 
 // H.Encaps.L2.Red multi-segment: reduced SRH with N-1 entries
@@ -113,19 +113,19 @@ static __always_inline int do_h_encaps_l2_red_multi(
     __u32 vrf_id)
 {
     if (entry->num_segments < 2 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // Use constant SRH sizes to help older kernel verifiers track bounds.
     // entry->num_segments is in [2, 10], so reduced_count is in [1, 9].
     __u8 reduced_count = entry->num_segments - 1;
     // Explicit re-check so verifier on kernel 6.1 knows reduced_count >= 1
     if (reduced_count < 1 || reduced_count > 9)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     int srh_len = 8 + (16 * (int)reduced_count);
     int new_headers_len = (int)sizeof(struct ethhdr) + (int)sizeof(struct ipv6hdr) + srh_len;
 
     if (bpf_xdp_adjust_head(ctx, -(new_headers_len)))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -158,11 +158,11 @@ static __always_inline int do_h_encaps_l2_red_multi(
 
     void *srh_segments = (void *)srh + 8;
     if (copy_segments_to_srh_reduced(srh_segments, data_end, entry->segments, entry->num_segments) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, outer_ip6h, new_eth, &ifindex, vrf_id);
-    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, 0);
+    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, FIB_ENCAP_STRICT_DROP);
 }
 
 // H.Encaps.L2.Red dispatcher
@@ -173,7 +173,7 @@ static __noinline int do_h_encaps_l2_red(
     __u32 vrf_id)
 {
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     if (entry->num_segments == 1)
         return do_h_encaps_l2_red_1seg(ctx, entry, l2_frame_len, vrf_id);

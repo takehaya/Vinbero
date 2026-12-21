@@ -309,7 +309,8 @@ static __always_inline int replace_exhaust_container(
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
                         l3_offset,
                         is_endx ? ctx->ingress_ifindex
-                                : aux_vrf_or_ingress_ifindex(aux, ctx));
+                                : aux_vrf_or_ingress_ifindex(aux, ctx),
+                        STATS_REPLACE_CSID_DROP);
 }
 
 // R01-R11 & R19-R21: walk within the current container (idx != 0).
@@ -479,7 +480,8 @@ static __always_inline int process_end_replace_core(
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
                         l3_offset,
                         is_endx ? ctx->ingress_ifindex
-                                : aux_vrf_or_ingress_ifindex(aux, ctx));
+                                : aux_vrf_or_ingress_ifindex(aux, ctx),
+                        STATS_REPLACE_CSID_DROP);
 }
 
 #endif // SRV6_ENDPOINT_REPLACE_H

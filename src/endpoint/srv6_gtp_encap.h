@@ -242,22 +242,22 @@ static __always_inline int process_end_m_gtp4_e_nosrh(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    if (!aux) return XDP_DROP;
+    if (!aux) return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     if (inner_nexthdr != IPPROTO_IPIP && inner_nexthdr != IPPROTO_IPV6)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     struct gtp4e_args args;
     if (gtp4e_parse_args(ctx, ip6h, aux, &args) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Two-step strip so the head ends at [Eth][Inner IP], matching what
     // gtp4e_build_and_redirect() expects (eth = data).
     int strip_len = (int)l3_offset + (int)sizeof(struct ipv6hdr);
     if (bpf_xdp_adjust_head(ctx, strip_len))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
     if (bpf_xdp_adjust_head(ctx, -(int)ETH_HLEN))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     return gtp4e_build_and_redirect(ctx, &args);
 }

@@ -4,7 +4,7 @@
 
 ## 1. 統計カウンタの有効化と確認
 
-`vinbero.yml` で `settings.enable_stats: true` を設定して `vinberod` を起動します。既定値 (`false`) では BPF プログラム内のカウンタ更新経路がコンパイル時に除去され、すべて 0 を返します。
+`vinbero.yml` で `settings.enable_stats: true` を設定して `vinberod` を起動します。`enable_stats` は `.rodata` の `const volatile` 変数として定義されており、既定値 (`false`) では BPF プログラムのロード時にカーネルの BPF verifier がカウンタ更新経路を dead-code 除去するためホットパスのコストは 0 になり、カウンタはすべて 0 を返します。
 
 ```yaml
 settings:
@@ -44,17 +44,17 @@ vinbero stats slot reset
 | カウンタ | 原因 | 確認・対処 |
 |---|---|---|
 | `VRF_DENY_DROP` | `vrfs.default_deny: true` で、どの VRF の AC にも属さない入力ポート/VLAN のパケットを破棄した | `vinbero vrf show` で AC 設定を確認する。underlay ポートは `global` VRF の AC に登録する |
-| `VLAN_UNMAPPED_DROP` | テナント VRF に属するポートに未登録の VLAN タグが到着し、どの L2/Service 回線にも一致しなかった | 必要な VLAN を `vinbero vrf ac-add` または `vinbero hl2 create` で登録する |
+| `VLAN_UNMAPPED_DROP` | テナント VRF に属するポートに未登録の VLAN タグが到着した、または End.DX2V で内側フレームが非 VLAN タグ / VLAN テーブル未登録だった | 必要な VLAN を `vinbero vrf ac-add`、`vinbero hl2 create`、または `vinbero vt create` で登録する |
 | `PKT_PARSE_DROP` | パケット長不足、必須 aux 欠落、`bpf_xdp_adjust_head` 失敗、segment 数の不正で破棄した | 入力フレームの MTU・VLAN タグ長と、対象 SID / Headend エントリの aux 設定を確認する |
-| `SRH_INVALID_DROP` | SRH の `segments_left > first_segment`、`hdrlen` 不足、または PSP/USP の SRH 除去に失敗した | 送信元ノードが生成した SRH の `Hdr Ext Len`・`Last Entry`・`Segments Left` を確認する |
+| `SRH_INVALID_DROP` | SRH の `segments_left > first_segment + 1` (reduced SRH を含む範囲超過)、`hdrlen` 不足、または PSP/USP の SRH 除去に失敗した | 送信元ノードが生成した SRH の `Hdr Ext Len`・`Last Entry`・`Segments Left` を確認する |
 | `HOP_LIMIT_DROP` | トランジット SID (End / End.X / End.T / uN / uA / uT / REPLACE) または End.X USD の内側パケットで Hop Limit / TTL が 1 以下だった | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認する |
 
 ### Headend 外側カプセル化 / ECMP
 
 | カウンタ | 原因 | 確認・対処 |
 |---|---|---|
-| `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend や Service Proxy 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
-| `ENCAP_NO_NEIGH_PASS` | L3 Headend 外側 IPv6 の経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した | `ip -6 neigh show` でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
+| `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend および End.AS / End.AD 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
+| `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した | `ip -6 neigh show` でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
 | `ECMP_DEAD_DROP` | ECMP グループ参照エントリで生存パスが 0 本だった | `vinbero prober status` と BGP 経路の受信状態を確認する |
 
 ### Decap / Adjacency / 機能別ドロップ
@@ -70,11 +70,11 @@ vinbero stats slot reset
 | `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DT2・End.DX2V) で未対応の内側プロトコル (`nexthdr`) を受信した | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
 | `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ | 一時的な NDP 解決で増える |
 | `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した | SID に設定した `nexthop` への経路と NIC の metadata 対応を確認する |
-| `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid list` で uSID prefix・block 長・VRF 紐付けを確認する |
-| `REPLACE_CSID_DROP` | REPLACE-CSID で aux 設定不正、コンテナ境界超過、またはローカル再ディスパッチに失敗した | C-SID 長 (16/32 bit) と SRH コンテナ構成を確認する |
-| `GTP_DROP` | H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E で GTP-U 長さ不正、`args_offset` 範囲外、または内側プロトコル異常で破棄した | GTP-U パケット形式と SID/Headend の `args_offset` を確認する |
-| `SERVICE_PROXY_DROP` | End.AS / End.AD / End.AM の往路または復路 (`service_return`) でキャッシュ未学習・プロトコル不一致・復路 FIB ミスが発生した | `vinbero sid list` の `iface_in` / `oif` / `inner_type` とサービス側 IF の設定を確認する |
-| `L2_HAIRPIN_DROP` | XDP モード BD で学習済み出力ポートが入力ポートと一致 (ヘアピン防止)、または End.DX2V で内側 VLAN が未登録だった | `vinbero fdb list` と `vinbero vt list` を確認する |
+| `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID prefix・block 長・VRF 紐付けを確認する |
+| `REPLACE_CSID_DROP` | REPLACE-CSID で aux 設定不正、コンテナ境界超過、未解決 FIB、またはローカル再ディスパッチに失敗した | C-SID 長 (16/32 bit) と SRH コンテナ構成を確認する |
+| `GTP_DROP` | H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E / End.M.GTP6.E で GTP-U 長さ不正、`args_offset` 範囲外、または内側プロトコル異常で破棄した | GTP-U パケット形式と SID/Headend の `args_offset` を確認する |
+| `SERVICE_PROXY_DROP` | End.AS / End.AD / End.AM の往路または復路 (`service_return`) でキャッシュ未学習・プロトコル不一致・aux 不正が発生した (復路の外側 FIB 失敗は `ENCAP_FIB_DROP` / `ENCAP_NO_NEIGH_PASS` に計上される) | `vinbero sid list` の `IFACE_IN` / `OIF` / `INNER` とサービス側 IF の設定を確認する |
+| `L2_HAIRPIN_DROP` | XDP モード BD で学習済み出力ポートが入力ポートと一致したためヘアピン防止で破棄した | `vinbero fdb list` で MAC 学習先インターフェースを確認する |
 
 ### L2VPN BUM / Multi-homing
 

@@ -191,7 +191,7 @@ static __always_inline int do_h_encaps_core(
     struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
     __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, __u16 l3_offset)
 {
-    struct h_encaps_args args = { inner_proto, false, 1, 0, inner_total_len, l3_offset, vrf_id };
+    struct h_encaps_args args = { inner_proto, false, FIB_ENCAP_ALLOW_NO_NEIGH_PASS, 0, inner_total_len, l3_offset, vrf_id };
     return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
 }
 
@@ -199,7 +199,7 @@ static __always_inline int do_h_encaps_strict_core(
     struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
     __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, __u16 l3_offset)
 {
-    struct h_encaps_args args = { inner_proto, false, 0, 0, inner_total_len, l3_offset, vrf_id };
+    struct h_encaps_args args = { inner_proto, false, FIB_ENCAP_STRICT_DROP, 0, inner_total_len, l3_offset, vrf_id };
     return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
 }
 
@@ -207,7 +207,7 @@ static __always_inline int do_h_encaps_red_core(
     struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
     __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, __u16 l3_offset)
 {
-    struct h_encaps_args args = { inner_proto, true, 1, 0, inner_total_len, l3_offset, vrf_id };
+    struct h_encaps_args args = { inner_proto, true, FIB_ENCAP_ALLOW_NO_NEIGH_PASS, 0, inner_total_len, l3_offset, vrf_id };
     return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
 }
 

@@ -44,9 +44,8 @@ enum stats_counter {
     STATS_ADJ_DROP           = 26,  // dropped: any other unresolved result (no route, local, blackhole, ...)
     STATS_ADJ_META_FAIL      = 27,  // dropped: neighbour unresolved, the driver gave no room for XDP metadata
     STATS_ADJ_TC_NEIGH       = 28,  // tc: a handed-over adjacency packet sent with bpf_redirect_neigh
-    // Ingress, header validation, outer encap FIB, and per-feature drop/fallback reasons.
     STATS_VRF_DENY_DROP      = 29,  // dropped: unmapped ingress AC rejected by VRF default_deny
-    STATS_VLAN_UNMAPPED_DROP = 30,  // dropped: unknown VLAN tag on a tenant port matched no circuit
+    STATS_VLAN_UNMAPPED_DROP = 30,  // dropped: unknown VLAN tag on a tenant port or End.DX2V VLAN lookup miss
     STATS_PKT_PARSE_DROP     = 31,  // dropped: truncated/malformed header, missing aux, or adjust_head failure
     STATS_SRH_INVALID_DROP   = 32,  // dropped: invalid SRH length, SL/Last Entry bounds, or SRH strip failure
     STATS_HOP_LIMIT_DROP     = 33,  // dropped: outer IPv6 hop limit <= 1 (or inner TTL/hop limit <= 1)
@@ -55,10 +54,10 @@ enum stats_counter {
     STATS_ECMP_DEAD_DROP     = 36,  // dropped: ECMP group has zero live paths
     STATS_DECAP_PROTO_DROP   = 37,  // dropped: unsupported inner protocol on decap (End.DT46, USD, L2 decap)
     STATS_USID_DROP          = 38,  // dropped: uSID (uN/uA/uT) invalid aux, FIB drop, or re-dispatch failure
-    STATS_REPLACE_CSID_DROP  = 39,  // dropped: REPLACE-CSID invalid aux, SRH bounds, or re-dispatch failure
+    STATS_REPLACE_CSID_DROP  = 39,  // dropped: REPLACE-CSID invalid aux, SRH bounds, FIB drop, or re-dispatch failure
     STATS_GTP_DROP           = 40,  // dropped: GTP-U / MUP validation, args offset, or encap/decap failure
     STATS_SERVICE_PROXY_DROP = 41,  // dropped: service proxy (End.AS/AD/AM) forward or return-circuit failure
-    STATS_L2_HAIRPIN_DROP    = 42,  // dropped: L2 unicast same-port hairpin or End.DX2V VLAN lookup miss
+    STATS_L2_HAIRPIN_DROP    = 42,  // dropped: L2 unicast same-port hairpin
     STATS_MAX,
 };
 
@@ -94,15 +93,37 @@ static __always_inline void stats_inc(enum stats_counter counter, __u64 bytes)
 // Helper macro for cleaner code
 #define STATS_INC(counter, bytes) stats_inc(counter, bytes)
 
+static __noinline int xdp_drop_stat_slow(__u32 key, __u64 bytes)
+{
+    struct stats_entry *stats = bpf_map_lookup_elem(&stats_map, &key);
+    if (stats) {
+        stats->packets++;
+        stats->bytes += bytes;
+    }
+    return XDP_DROP;
+}
+
 static __always_inline int xdp_drop_stat(enum stats_counter counter, __u64 bytes)
 {
-    STATS_INC(counter, bytes);
+    if (enable_stats)
+        return xdp_drop_stat_slow((__u32)counter, bytes);
+    return XDP_DROP;
+}
+
+static __noinline int xdp_drop_ctx_slow(struct xdp_md *ctx, __u32 key)
+{
+    struct stats_entry *stats = bpf_map_lookup_elem(&stats_map, &key);
+    if (stats) {
+        stats->packets++;
+        stats->bytes += ctx->data_end - ctx->data;
+    }
     return XDP_DROP;
 }
 
 static __always_inline int xdp_drop_ctx(struct xdp_md *ctx, enum stats_counter counter)
 {
-    STATS_INC(counter, ctx->data_end - ctx->data);
+    if (enable_stats)
+        return xdp_drop_ctx_slow(ctx, (__u32)counter);
     return XDP_DROP;
 }
 
