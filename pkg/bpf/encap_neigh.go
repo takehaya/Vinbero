@@ -1177,7 +1177,11 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		reprobe: map[uint32]struct{}{},
 		linkEncap: func(ifindex int) (string, error) {
 			l, err := netlink.LinkByIndex(ifindex)
-			if err != nil {
+			var gone netlink.LinkNotFoundError
+			switch {
+			case errors.As(err, &gone):
+				return "", nil // gone, and its entries with it: no tunnel
+			case err != nil:
 				return "", err
 			}
 			return l.Attrs().EncapType, nil
