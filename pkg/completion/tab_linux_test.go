@@ -267,6 +267,12 @@ func TestRealZshTabCompletes(t *testing.T) {
 				p + " sid delete --vrf --trigger.o"},
 			{"file name with the cursor at the start of a word", "setopt complete_in_word; touch sample-test.o", p + " sid delete --tri -test.o" + left(7) + "\t",
 				p + " sid delete --tri sample-test.o"},
+			// A later matcher matches the flag, as where the whole word reached
+			// the program, also before a file name that fits the word.
+			{"matcher with the cursor at the start of a flag", "setopt complete_in_word; zstyle ':completion:*' matcher-list '' 'r:|=*'",
+				p + " sid delete --tri" + left(5) + "\t", p + " sid delete --trigger-prefix"},
+			{"matcher with the cursor inside a flag", "setopt complete_in_word; zstyle ':completion:*' matcher-list '' 'r:|=*'; touch -- --tracing.ini",
+				p + " sid delete --tri" + left(1) + "\t", p + " sid delete --trigger-prefix"},
 			// A later matcher matches a subcommand, as where the whole word
 			// reached the program.
 			{"case-insensitive matcher with the cursor in the word", "setopt complete_in_word; zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'; touch DELexamplete",
