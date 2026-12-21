@@ -105,8 +105,8 @@ type bgpComponents struct {
 	// sweepRetry tries the earlier run's SIDs the restart sweep could not
 	// remove again; nil without graceful restart.
 	sweepRetry *export.SweepRetrier
-	// serviceSIDRecords names, in the state file, the VRF each
-	// auto-advertise End.DT4 / DT6 SID was minted for; nil with BGP off.
+	// serviceSIDRecords persists the VRF or bridge domain each auto-advertise
+	// service SID (End.DT4 / DT6 / DT2 / DT2M) was minted for; nil with BGP off.
 	serviceSIDRecords *export.ServiceSIDRecords
 	// installedSIDs keeps the functions of the SIDs installed in the pinned
 	// map at start from new allocations (MarkInstalledSIDs); its stale
@@ -186,6 +186,7 @@ func openCplaneStore(cfg *config.Config, locatorMgr *locator.Manager, bgpEnabled
 func initBGPControlPlane(
 	cfg *config.Config,
 	bgpEnabled bool,
+	restarted bool,
 	vin *vinbero.Vinbero,
 	locatorMgr *locator.Manager,
 	vrfBgpMgr *vrfbgp.Manager,
@@ -215,22 +216,18 @@ func initBGPControlPlane(
 	if err := restoreLocators(locatorMgr, restoredLocators, configLocators, vin.GetResourceManager(), lg); err != nil {
 		return nil, fmt.Errorf("locators: %w", err)
 	}
-	// Under graceful restart the service SIDs the earlier run advertised are
-	// reserved now: the locators are registered, and nothing has allocated
-	// from them yet (the exporters and the plugins come later).
-	// A SID is taken back only by the VRF its record names, and only while
-	// that VRF still has the device the SID decaps into. Without graceful
-	// restart the earlier SIDs are removed below, and their records with them.
+	// Under graceful restart with surviving pinned maps, retain the earlier
+	// run's L3 service SIDs now before anything allocates from the locators.
+	// On a cold start (empty bpffs, e.g. after host reboot) skip RetainSIDs so
+	// saved records remain intact for reserveSavedServiceSIDs to reuse.
 	gracefulRestart := bgpEnabled && cfg.Setting.GracefulRestart.Enabled
 	if bgpEnabled {
 		bc.serviceSIDRecords = export.NewServiceSIDRecords(
 			serviceSIDStateStore{res: vin.GetResourceManager(), logger: lg}, lg.Named("bgp.export"))
 	}
-	if gracefulRestart {
+	if gracefulRestart && restarted {
 		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, bc.serviceSIDRecords,
 			export.NetlinkVRFResolver{}, lg.Named("bgp.export"))
-	} else {
-		bc.serviceSIDRecords.ForgetEarlierRun()
 	}
 	// Then every other installed SID's function, so no allocation hands out
 	// the address of an entry that is still installed.
@@ -335,6 +332,7 @@ func initBGPControlPlane(
 			cfg.BGP.Global.NextHop,
 			lg,
 		)
+		bc.evpnExporter.SetServiceSIDRecords(bc.serviceSIDRecords)
 		bc.evpnCoord = server.NewEvpnCoordinator(
 			bc.evpnExporter,
 			// The coordinator resolves a binding's bridge domain through the
@@ -351,6 +349,7 @@ func initBGPControlPlane(
 		)
 		bc.evpnES = bc.evpnExporter
 	}
+	reserveSavedServiceSIDs(cfg, vrfBgpMgr, locatorMgr, bc.serviceSIDRecords)
 	return bc, nil
 }
 
@@ -744,7 +743,7 @@ func run(cliCtx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	bc, err := initBGPControlPlane(cfg, bgpEnabled, vin, locatorMgr, vrfBgpMgr, headendReconciler, restoredLocators, configLocators, lg)
+	bc, err := initBGPControlPlane(cfg, bgpEnabled, restarted, vin, locatorMgr, vrfBgpMgr, headendReconciler, restoredLocators, configLocators, lg)
 	if err != nil {
 		return err
 	}
@@ -762,6 +761,9 @@ func run(cliCtx *cli.Context) error {
 	srv.SetL2Circuits(vin.L2Circuits())
 	srv.SetRuntimeStores(locatorStateStore{res: vin.GetResourceManager(), configNames: configLocators},
 		vin.EthernetSegments(), vrfPolicyStore(vin.GetResourceManager(), cfg.VRFs))
+	if bc.retainedSIDs != nil {
+		srv.SetOnClaimedSID(bc.retainedSIDs.ClaimOrphan)
+	}
 	if liveProber != nil {
 		srv.SetProber(liveProber, proberIntervalMs, proberMultiplier)
 	}
@@ -1047,6 +1049,7 @@ func startBGPRuntime(
 		return nil, err
 	}
 	cleanups = append(cleanups, expCleanups...)
+	finishBootServiceSIDs(bc, locatorMgr)
 	if restartSync != nil {
 		// Stopped first on shutdown, so no sweep runs while the daemon
 		// tears down: what is left is the next run's to sweep. Armed only
@@ -1060,14 +1063,15 @@ func startBGPRuntime(
 }
 
 // markInstalledSIDs keeps the installed SIDs' functions from new
-// allocations. The earlier run's exporter SIDs nothing took back are removed
-// at once without graceful restart (the peers dropped their routes with the
-// sessions), and at the restart sweep with it (newRestartSync), so they go
-// on serving the peers' stale routes until then.
+// allocations. Without graceful restart every stale exporter SID is swept at
+// once; with graceful restart stale L2 EVPN SIDs are swept immediately (EVPN
+// is not gracefully restarted) while stale L3 SIDs wait for newRestartSync.
 func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, gracefulRestart bool, lg *zap.Logger) *export.InstalledSIDs {
 	installed := export.MarkInstalledSIDs(ops, locs, lg)
 	if !gracefulRestart {
 		installed.SweepStale()
+	} else {
+		installed.SweepStaleL2()
 	}
 	return installed
 }

@@ -98,7 +98,6 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		pending:        make(map[netip.Addr]retainedSID),
 		pendingOrphans: make(map[netip.Addr]retainedSID),
 	}
-	defer func() { records.keepOnly(r.kept) }()
 	inv, ok := sidOps.(sidInventory)
 	if !ok {
 		return r
@@ -109,12 +108,14 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		logger.Error("graceful restart: list the service SIDs an earlier run installed; new ones are minted", zap.Error(err))
 		return r
 	}
+	dropped := make(map[netip.Addr]struct{})
 	for prefix, entry := range entries {
 		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 {
 			continue
 		}
-		r.retain(inv, prefix, entry)
+		r.retain(inv, prefix, entry, dropped)
 	}
+	records.dropAll(dropped)
 	logger.Info("graceful restart: keeping the service SIDs of the earlier run",
 		zap.Int("sids", len(r.kept)), zap.Int("unreserved", len(r.orphans)))
 	return r
@@ -123,7 +124,7 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 // retain records one earlier-run SID: kept when its function could be
 // reserved, an orphan otherwise. A SID that is not the exporter's (another
 // owner, not a /128) is skipped.
-func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFunctionEntry) {
+func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFunctionEntry, dropped map[netip.Addr]struct{}) {
 	sid, ok := exporterSID(inv, prefix)
 	if !ok {
 		return
@@ -133,11 +134,13 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 		r.logger.Warn("graceful restart: service SID of an earlier run cannot be taken back; it is removed at the sweep",
 			zap.String("sid", prefix), zap.Error(err))
 		r.orphans[sid] = retainedSID{action: entry.Action, auxIndex: entry.AuxIndex}
+		dropped[sid] = struct{}{}
 		return
 	}
 	rs.vrf = r.recordedVRF(sid, rs.action)
 	if rs.vrf != "" && !r.vrfHoldsDevice(sid, rs) {
 		if r.removeNow(sid) {
+			dropped[sid] = struct{}{}
 			return
 		}
 		rs.vrf = "" // still installed: kept for the sweep, taken back by none
@@ -326,13 +329,50 @@ func (r *RetainedSIDs) Pending() int {
 	return len(r.pending) + len(r.pendingOrphans)
 }
 
+// ClaimOrphan promotes an earlier-run orphan SID that a newly registered
+// locator just bound into the kept/pending set so Sweep deletes the stale
+// entry and releases its binding rather than treating it as a new allocation.
+func (r *RetainedSIDs) ClaimOrphan(sid netip.Addr) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if o, ok := r.orphans[sid]; ok {
+		delete(r.orphans, sid)
+		r.kept[sid] = o
+		return
+	}
+	if o, ok := r.pendingOrphans[sid]; ok {
+		delete(r.pendingOrphans, sid)
+		r.pending[sid] = o
+	}
+}
+
+// ActiveSIDs returns the earlier-run SIDs still tracked (kept, adopted, or
+// pending removal), so boot-time record pruning leaves them for the sweep.
+func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]netip.Addr, 0, len(r.kept)+len(r.adopted)+len(r.pending))
+	for sid := range r.kept {
+		out = append(out, sid)
+	}
+	for sid := range r.adopted {
+		out = append(out, sid)
+	}
+	for sid := range r.pending {
+		out = append(out, sid)
+	}
+	return out
+}
+
 func (r *RetainedSIDs) sweepKeptLocked() int {
 	current := r.currentServiceSIDs()
-	var sharing map[netip.Addr][]string
-	if r.inv != nil {
-		// Read failure leaves sharing nil: every function stays in use.
-		sharing, _ = entriesByAddress(r.inv)
-	}
+	idx := buildSweepShareIndex(r.inv, r.locators)
 	n := 0
 	for sid, k := range r.pending {
 		if !r.stillEarlierRun(current, sid, k) {
@@ -345,13 +385,78 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 		delete(r.pending, sid)
 		r.records.drop(sid)
 		n++
-		// Another entry at the address (a shorter prefix) still uses the
-		// function.
-		if sharing != nil && !othersAt(sharing[sid], sid.String()+"/128") {
+		// Another entry at the address (a shorter prefix) or in the same
+		// function range (e.g. a uSID uA sharing the function) still uses it.
+		if idx != nil && !idx.releaseCheckAndDrop(sid, r.locators) {
 			r.locators.ReleaseSID(sid)
 		}
 	}
 	return n
+}
+
+// sweepShareIndex indexes installed sid_function_map prefixes once per Sweep
+// by masked address and locator FunctionRange so sweepKeptLocked checks shared
+// functions in O(1) without rescanning the BPF map for each removed SID.
+type sweepShareIndex struct {
+	prefixes map[string]struct{}
+	byAddr   map[netip.Addr]int
+	byRange  map[netip.Prefix]int
+	locs     []locator.Locator
+}
+
+func buildSweepShareIndex(inv sidInventory, locators *locator.Manager) *sweepShareIndex {
+	if inv == nil {
+		return nil
+	}
+	entries, err := inv.ListSidFunctions()
+	if err != nil {
+		return nil
+	}
+	idx := &sweepShareIndex{
+		prefixes: make(map[string]struct{}, len(entries)),
+		byAddr:   make(map[netip.Addr]int, len(entries)),
+		byRange:  make(map[netip.Prefix]int, len(entries)),
+		locs:     locators.List(),
+	}
+	for prefix := range entries {
+		idx.prefixes[prefix] = struct{}{}
+		p, err := netip.ParsePrefix(prefix)
+		if err != nil {
+			continue
+		}
+		addr := p.Masked().Addr()
+		idx.byAddr[addr]++
+		for i := range idx.locs {
+			if idx.locs[i].Prefix.Contains(addr) {
+				idx.byRange[idx.locs[i].FunctionRange(addr)]++
+			}
+		}
+	}
+	return idx
+}
+
+func (idx *sweepShareIndex) releaseCheckAndDrop(sid netip.Addr, locators *locator.Manager) bool {
+	self := sid.String() + "/128"
+	if _, existed := idx.prefixes[self]; existed {
+		delete(idx.prefixes, self)
+		idx.byAddr[sid]--
+		for i := range idx.locs {
+			if idx.locs[i].Prefix.Contains(sid) {
+				idx.byRange[idx.locs[i].FunctionRange(sid)]--
+			}
+		}
+	}
+	if idx.byAddr[sid] > 0 {
+		return true
+	}
+	if b, bound := locators.BindingOf(sid); bound {
+		if loc, ok := locators.Get(b.LocatorName); ok {
+			if idx.byRange[loc.FunctionRange(sid)] > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *RetainedSIDs) sweepOrphansLocked() int {

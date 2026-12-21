@@ -1819,3 +1819,236 @@ func TestAddLocatorAndClaim_ClaimsDoNotOutliveTheLocator(t *testing.T) {
 		t.Fatalf("re-add after the locator was deleted: %v", err)
 	}
 }
+
+func TestAddLocatorAndClaim_ClaimsPreexistingCanonicalSIDs(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(bpf.NewMapOperations(objs), nil, mgr, nil)
+
+	const (
+		classicSID = "fd00:1:1:10::/128"
+		argSID     = "fd00:1:1:11::1/128"
+		usidSID    = "fd00:aaaa:b002:c010::/128"
+	)
+	for _, prefix := range []string{classicSID, argSID, usidSID} {
+		if err := s.createOneSidFunction(&v1.SidFunction{
+			Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+			TriggerPrefix: prefix,
+		}); err != nil {
+			t.Fatalf("create %s: %v", prefix, err)
+		}
+		defer func(p string) { _ = s.deleteOneSidFunction(p) }(prefix)
+	}
+
+	classicLoc := &locator.Locator{
+		Name:              "classic1",
+		Prefix:            netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 0x10,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(classicLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(classic): %v", err)
+	}
+	fn10 := uint32(0x10)
+	if _, _, err := mgr.AllocateSID("classic1", &fn10); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical classic SID 0x10 not claimed: err = %v", err)
+	}
+	fn11 := uint32(0x11)
+	if _, _, err := mgr.AllocateSID("classic1", &fn11); err != nil {
+		t.Fatalf("non-canonical argument SID 0x11::1 should not be claimed: err = %v", err)
+	}
+
+	usidLoc := &locator.Locator{
+		Name:              "usid1",
+		Prefix:            netip.MustParsePrefix("fd00:aaaa:b002::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		Behavior:          locator.BehaviorUSID,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xffff,
+	}
+	if err := s.AddLocatorAndClaim(usidLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(usid): %v", err)
+	}
+	fnC010 := uint32(0xc010)
+	if _, _, err := mgr.AllocateSID("usid1", &fnC010); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical uSID /128 0xc010 not claimed: err = %v", err)
+	}
+
+	// A non-/128 non-uA canonical entry must occupy the function without
+	// creating a binding that DeleteLocatorGuarded(..., false) cannot release.
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: "fd00:2:2:20::/64",
+	}); err != nil {
+		t.Fatalf("create /64 END: %v", err)
+	}
+	shortLoc := &locator.Locator{
+		Name:              "short1",
+		Prefix:            netip.MustParsePrefix("fd00:2:2::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 0x10,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(shortLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(short1): %v", err)
+	}
+	fn20 := uint32(0x20)
+	if _, _, err := mgr.AllocateSID("short1", &fn20); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical /64 END function 0x20 not occupied: err = %v", err)
+	}
+	if err := s.deleteOneSidFunction("fd00:2:2:20::/64"); err != nil {
+		t.Fatalf("delete /64 END: %v", err)
+	}
+	if err := s.DeleteLocatorGuarded("short1", false); err != nil {
+		t.Fatalf("DeleteLocatorGuarded(short1, false) wedged by /64 END claim: %v", err)
+	}
+}
+
+func TestAddLocatorAndClaim_NestedNonCanonicalDoesNotStealCanonicalOwner(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(bpf.NewMapOperations(objs), nil, mgr, nil)
+
+	// More-specific /56 locator (function_len=8, bits 56..63) cannot canonically
+	// reproduce fd00:3:3:1:200::/128 (non-zero bits 64..71 in its argument space).
+	subLoc := &locator.Locator{
+		Name:              "sub56",
+		Prefix:            netip.MustParsePrefix("fd00:3:3:0100::/56"),
+		BlockLen:          40,
+		NodeLen:           16,
+		FunctionLen:       8,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfe,
+	}
+	if err := s.AddLocatorAndClaim(subLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(sub56): %v", err)
+	}
+
+	const sidPrefix = "fd00:3:3:0100:0200::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: sidPrefix,
+	}); err != nil {
+		t.Fatalf("create %s: %v", sidPrefix, err)
+	}
+
+	// Enclosing /48 locator (function_len=24, bits 48..71) CAN canonically
+	// reproduce sidPrefix (fn = 0x010002), so it must bind (not merely Occupy) it.
+	parentLoc := &locator.Locator{
+		Name:              "parent48",
+		Prefix:            netip.MustParsePrefix("fd00:3:3::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       24,
+		ArgumentLen:       56,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffffe,
+	}
+	if err := s.AddLocatorAndClaim(parentLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(parent48): %v", err)
+	}
+	fn := uint32(0x010002)
+	if _, _, err := mgr.AllocateSID("parent48", &fn); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("expected parent48 fn 0x%x in use before delete, got %v", fn, err)
+	}
+	if err := s.deleteOneSidFunction(sidPrefix); err != nil {
+		t.Fatalf("delete %s: %v", sidPrefix, err)
+	}
+	if _, _, err := mgr.AllocateSID("parent48", &fn); err != nil {
+		t.Fatalf("parent48 fn 0x%x not released after deleting SID: %v", fn, err)
+	}
+}
+
+func TestAddLocatorAndClaim_InvokesOnClaimedSID(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+
+	mapOps := bpf.NewMapOperations(objs)
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(mapOps, nil, mgr, nil)
+
+	const sidPrefix = "fd00:4:4:10::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: sidPrefix,
+	}); err != nil {
+		t.Fatalf("create %s: %v", sidPrefix, err)
+	}
+
+	var claimed []netip.Addr
+	s.SetOnClaimedSID(func(sid netip.Addr) {
+		claimed = append(claimed, sid)
+	})
+	loc := &locator.Locator{
+		Name:              "claim48",
+		Prefix:            netip.MustParsePrefix("fd00:4:4::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(loc); err != nil {
+		t.Fatalf("AddLocatorAndClaim: %v", err)
+	}
+	want := netip.MustParseAddr("fd00:4:4:10::")
+	if len(claimed) != 1 || claimed[0] != want {
+		t.Fatalf("onClaimedSID got %v, want [%s]", claimed, want)
+	}
+
+	// uSID uA (/64) must report the canonical bound SID (BuildSID(fn)) so
+	// rollback and ClaimOrphan match BindingTable.
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+		TriggerPrefix: "fd00:5:5:e010::/64",
+		Nexthop:       "fe80::1",
+		Oif:           1,
+	}); err != nil {
+		t.Fatalf("create uA SID: %v", err)
+	}
+	claimed = nil
+	usidLoc := &locator.Locator{
+		Name:              "usidClaim",
+		Prefix:            netip.MustParsePrefix("fd00:5:5::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		Behavior:          locator.BehaviorUSID,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(usidLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(usidClaim): %v", err)
+	}
+	wantUSID := netip.MustParseAddr("fd00:5:5:e010::")
+	if len(claimed) != 1 || claimed[0] != wantUSID {
+		t.Fatalf("uSID onClaimedSID got %v, want [%s]", claimed, wantUSID)
+	}
+}
