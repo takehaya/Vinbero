@@ -442,6 +442,15 @@ __{{prog}}_variables() {
     [[ $cur == \$* ]] && "$2"
 }
 
+# __{{prog}}_redirection completes the file name of a redirection as
+# bash-completion 2.12 and later do by themselves, where they are loaded: their
+# helper leaves out "." and "..". Elsewhere bash completes it.
+__{{prog}}_redirection() {
+    declare -F _comp_initialize >/dev/null || return 1
+    local cur prev words cword comp_args 2>/dev/null || return 1
+    _comp_initialize -n "=:" 2>/dev/null
+}
+
 # __{{prog}}_point sets __vinbero_completion_point to the number of characters
 # before the cursor. bash 3 gives COMP_POINT in bytes, which only the C locale
 # counts; where LC_ALL is read-only, head counts them instead.
@@ -508,6 +517,8 @@ __{{prog}}_bash_complete() {
         if __{{prog}}_unsafe_path "$__vinbero_completion_typed_word" &&
             ! __{{prog}}_literal_dir "$__vinbero_completion_typed_word"; then
             compopt +o bashdefault +o default 2>/dev/null
+        elif [[ $__vinbero_completion_split -ne 0 ]]; then
+            __{{prog}}_redirection
         fi
         if [[ $__vinbero_completion_split -ne 0 ]]; then
             return 1

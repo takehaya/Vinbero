@@ -295,6 +295,25 @@ func TestRealBashTabCompletesVariables(t *testing.T) {
 	}
 }
 
+// bash-completion 2.12 and later complete the file name of a redirection with
+// their own helper, which leaves out "." and "..", and the script lets them.
+func TestRealBashTabCompletesARedirectionWithThePackage(t *testing.T) {
+	p := testProg
+	for _, sh := range interactiveShells() {
+		if !strings.Contains(sh.setup, bashCompletionPackage) {
+			continue
+		}
+		setup := `declare -F _comp_initialize >/dev/null || : >"$HOME/skip"` + "\ntouch .hidden"
+		for _, keys := range []string{p + " sid > .", p + " sid 2>."} {
+			t.Run(keys, func(t *testing.T) {
+				if got, want := typeTab(t, sh, setup, keys+"\t"), keys+"hidden"; got != want {
+					t.Errorf("TAB in %q left %q, want %q", keys, got, want)
+				}
+			})
+		}
+	}
+}
+
 // A word may use the shell's last regular expression match, and TAB keeps it.
 // bash-completion 2 itself overwrites it.
 func TestRealBashTabKeepsTheLastMatch(t *testing.T) {
