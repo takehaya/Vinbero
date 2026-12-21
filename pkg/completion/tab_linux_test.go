@@ -422,7 +422,7 @@ func TestRealTabCompletesAFileNameAfterASignedSubscript(t *testing.T) {
 			keys, want, escaped = p+" sid delete -- ${parts[-1]}/uniq", p+" sid delete -- ${parts[-1]}/unique-name", ""
 		}
 		t.Run(sh.name, func(t *testing.T) {
-			if got := typeTab(t, sh, setup, keys+"\t"); got != want && got != escaped {
+			if got := typeTab(t, sh, setup, keys+"\t"); got != want && (escaped == "" || got != escaped) {
 				t.Errorf("TAB in %q left %q, want %q", keys, got, want)
 			}
 		})
