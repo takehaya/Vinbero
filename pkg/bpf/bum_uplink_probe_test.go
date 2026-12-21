@@ -1694,7 +1694,8 @@ func TestBumRebuildWaitsForARelease(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.SyncAll() }()
 	select {
-	case <-began: // the rebuild got past its start
+	case <-began:
+		t.Error("the rebuild got past its start while a release held bumNeighMu")
 	case <-time.After(100 * time.Millisecond):
 	}
 	known := h.mapOps.bumNeighsKnown()
