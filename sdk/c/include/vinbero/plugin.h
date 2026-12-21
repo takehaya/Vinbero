@@ -89,7 +89,8 @@
  *       program of another type than XDP (a section name that says
  *       nothing about the type is loaded as XDP, but cilium/ebpf matches
  *       names by prefix, so SEC("tc_acl") is a tc program: use
- *       SEC("xdp")); and map types an XDP program cannot use.
+ *       SEC("xdp")); and map types an XDP program cannot use, except
+ *       BPF_MAP_TYPE_STACK_TRACE, which the loader only creates.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
  * Plugins compiled against an older SDK remain valid across additive

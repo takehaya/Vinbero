@@ -152,6 +152,40 @@ func TestValidatePluginForSlot_SharedFunctionPicksByConstant(t *testing.T) {
 	}
 }
 
+// A function that picks the array by the high half of its argument: a 64-bit
+// literal reaches it whole, so 1<<32 takes the headend side and 0xffffffff
+// the endpoint one.
+func TestValidatePluginForSlot_SharedFunctionPicksByHighHalf(t *testing.T) {
+	handoff := concat(
+		asm.Instructions{
+			asm.RSh.Imm(asm.R2, 32).WithSymbol("high"),
+			asm.JEq.Imm(asm.R2, 0, "high_endpoint"),
+		},
+		tailCallTo(MapNameHeadendV4Progs, 2),
+		asm.Instructions{asm.Ja.Label("high_out")},
+		tailCallTo(MapNameSidEndpointProgs, 1),
+		asm.Instructions{asm.Mov.Imm(asm.R0, 1).WithSymbol("high_out"), asm.Return()},
+	)
+	handoff[len(handoff)-6] = handoff[len(handoff)-6].WithSymbol("high_endpoint")
+	spec := dispatchTo(MapNameSidEndpointProgs, MapNameHeadendV4Progs)
+	spec.Programs = map[string]*ebpf.ProgramSpec{
+		"low":  plugin(asm.Instructions{asm.LoadImm(asm.R2, 0xffffffff, asm.DWord), callToSymbol("high")}, handoff),
+		"high": plugin(asm.Instructions{asm.LoadImm(asm.R2, 1<<32, asm.DWord), callToSymbol("high")}, handoff),
+	}
+	for _, tc := range []struct {
+		program, slot string
+		ok            bool
+	}{
+		{"low", MapTypeEndpoint, true}, {"low", MapTypeHeadendV4, false},
+		{"high", MapTypeHeadendV4, true}, {"high", MapTypeEndpoint, false},
+	} {
+		_, err := ValidatePluginForSlot(spec, tc.program, tc.slot, roSet())
+		if (err == nil) != tc.ok {
+			t.Errorf("%s in a slot of type %s: accepted = %v, want %v (%v)", tc.program, tc.slot, err == nil, tc.ok, err)
+		}
+	}
+}
+
 // The constant that picks the array stays one through a byte-order conversion,
 // and past a helper that writes the stack below the slot it is spilled to.
 func TestValidatePluginForSlot_ConstantThroughSwapAndHelper(t *testing.T) {

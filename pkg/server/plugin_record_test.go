@@ -403,18 +403,25 @@ func TestPluginRegisterPanicAfterSlotChangeBPF(t *testing.T) {
 	if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
 		t.Fatalf("register: %v", err)
 	}
+	idA, err := slotProgram(objs, slot)
+	if err != nil || idA == 0 {
+		t.Fatalf("A is not in the slot: %d, %v", idA, err)
+	}
 
 	mapOps.SetEndpointSlotHooks(func(uint32) { panic("hook") }, nil)
 	reqB := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end",
 		BpfElf: append(slices.Clip(elf), 0)}
 	func() {
 		defer func() {
-			if recover() == nil {
-				t.Error("the hook did not run")
+			if r := recover(); r != "hook" {
+				t.Errorf("recovered %v, want the hook's panic", r)
 			}
 		}()
 		_, _ = s.PluginRegister(context.Background(), connect.NewRequest(reqB))
 	}()
+	if idB, err := slotProgram(objs, slot); err != nil || idB == 0 || idB == idA {
+		t.Fatalf("the slot holds %d (A was %d), want B: %v", idB, idA, err)
+	}
 	// The slot holds B, which the registry never described: it must not go
 	// on listing A, nor encode the slot's aux with A's type.
 	for _, e := range s.SnapshotEntries(bpf.MapTypeEndpoint) {
