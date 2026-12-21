@@ -1031,25 +1031,33 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 			keys[key] = struct{}{}
 			return dup || up.Nexthop == nil
 		})
-		for _, up := range now[index] {
-			s.keepOneNeigh(bd, index, up, seen)
-		}
+		// One whose device went is dropped: kept for an unsure slot, it
+		// would be made on a device made later with its index.
+		now[index] = slices.DeleteFunc(now[index], func(up BumUplink) bool {
+			return !s.keepOneNeigh(bd, index, up, seen)
+		})
 	}
 	s.neighsOf[bd] = now
 }
 
-func (s *BumDevmapSync) keepOneNeigh(bd, index uint16, up BumUplink, seen map[string]error) {
+// keepOneNeigh keeps one next hop of a slot resolved, and reports false for
+// one whose device went.
+func (s *BumDevmapSync) keepOneNeigh(bd, index uint16, up BumUplink, seen map[string]error) bool {
 	key := neighKey(up.Ifindex, up.Nexthop)
 	err, dup := seen[key]
 	if !dup {
 		err = s.keepNeigh(up.Ifindex, up.Nexthop)
 		seen[key] = err // each BD that uses it records the failure
 	}
+	if errors.Is(err, unix.ENODEV) {
+		return false
+	}
 	if err != nil {
 		s.neighFailed[bd] = struct{}{} // the watch tries again (retryPending)
 		s.logger.Debug("xdp BUM: cannot keep a flood slot's next hop resolved",
 			zap.Uint16("bd_id", bd), zap.Uint16("index", index), zap.Error(err))
 	}
+	return true
 }
 
 // clearBDLocked removes the BD's devmaps. reason, when set, says why an

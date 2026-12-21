@@ -1352,6 +1352,42 @@ func TestBumSyncBDsBuildsEachBDOnce(t *testing.T) {
 	}
 }
 
+// A next hop an unsure slot keeps from before whose device went is dropped:
+// kept, a later retry would make it managed on a device made with its index.
+func TestBumDropsAKeptNexthopWhoseDeviceWent(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumg-up")
+	failLookup := false
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		if failLookup {
+			return BumUplink{}, errors.New("lookup failed")
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::7")}, nil
+	}, zap.NewNop())
+	var kept []string
+	gone := false
+	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error {
+		kept = append(kept, neighKey(ifindex, ip))
+		if gone {
+			return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, unix.ENODEV)
+		}
+		return nil
+	})
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	failLookup, gone = true, true // the slot is unsure, and the uplink went
+	_ = s.SyncAll()
+	gone = false
+	kept = nil
+	_ = s.SyncAll() // the retry, the slot still unsure
+	if slices.Contains(kept, neighKey(up, net.ParseIP("fd00::7"))) {
+		t.Errorf("kept %v: the next hop of a device that went is still made", kept)
+	}
+}
+
 // An AC moved to another BD is taken out of its old BD's devmaps, and put
 // into the new BD's, before any next hop is kept: keeping one may wait on
 // netlink, and meanwhile the AC would get the old BD's BUM, or miss the new
