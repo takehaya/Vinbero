@@ -1106,3 +1106,38 @@ func TestEncapNeighKeeperDropsANexthopWhoseDeviceWent(t *testing.T) {
 		t.Error("a retry is pending for a next hop whose device went")
 	}
 }
+
+// A kept entry someone replaced just before a route left it is no longer the
+// keeper's once a resolution of the whole set reads it: deleted by its new
+// owner during the release grace, it is not made again.
+func TestEncapNeighKeeperForgetsAnIdleEntrySomeoneReplaced(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	k.releaseGrace = encapNeighReleaseGrace
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	key := neighKey(2, net.ParseIP("fe80::1"))
+	nt.entries[key] = netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1"), State: netlink.NUD_PERMANENT}
+	delete(nt.ours, key)                                       // someone else's static entry now
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 3)} // and the route leaves it
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, owned := k.owned[key]; owned {
+		t.Fatal("the keeper still owns the entry someone replaced")
+	}
+	delete(nt.entries, key) // its owner deletes it
+	k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: 2, IP: net.ParseIP("fe80::1")}}, nil, func() {})
+	nt.sets = nil
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(nt.sets, key) {
+		t.Errorf("made %s again, which no destination uses and someone else made", key)
+	}
+}
