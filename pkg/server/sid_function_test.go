@@ -1884,4 +1884,37 @@ func TestAddLocatorAndClaim_ClaimsPreexistingCanonicalSIDs(t *testing.T) {
 	if _, _, err := mgr.AllocateSID("usid1", &fnC010); !errors.Is(err, locator.ErrFunctionInUse) {
 		t.Fatalf("canonical uSID /128 0xc010 not claimed: err = %v", err)
 	}
+
+	// A non-/128 non-uA canonical entry must occupy the function without
+	// creating a binding that DeleteLocatorGuarded(..., false) cannot release.
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: "fd00:2:2:20::/64",
+	}); err != nil {
+		t.Fatalf("create /64 END: %v", err)
+	}
+	shortLoc := &locator.Locator{
+		Name:              "short1",
+		Prefix:            netip.MustParsePrefix("fd00:2:2::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 0x10,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(shortLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(short1): %v", err)
+	}
+	fn20 := uint32(0x20)
+	if _, _, err := mgr.AllocateSID("short1", &fn20); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical /64 END function 0x20 not occupied: err = %v", err)
+	}
+	if err := s.deleteOneSidFunction("fd00:2:2:20::/64"); err != nil {
+		t.Fatalf("delete /64 END: %v", err)
+	}
+	if err := s.DeleteLocatorGuarded("short1", false); err != nil {
+		t.Fatalf("DeleteLocatorGuarded(short1, false) wedged by /64 END claim: %v", err)
+	}
 }

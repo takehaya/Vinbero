@@ -2076,7 +2076,7 @@ func (s *SidFunctionServer) claimInstalledEntryLocked(
 		return netip.Addr{}, false, nil
 	}
 	sid := p.Masked().Addr()
-	fn, bindOwner, matched := s.matchInstalledClaim(loc, sid, entry)
+	fn, bindOwner, matched := s.matchInstalledClaim(loc, p, entry)
 	if !matched {
 		return netip.Addr{}, false, nil
 	}
@@ -2084,15 +2084,14 @@ func (s *SidFunctionServer) claimInstalledEntryLocked(
 		return netip.Addr{}, false, nil
 	}
 	if !bindOwner {
-		_ = s.locatorMgr.Occupy(loc.Name, fn)
+		if err := s.locatorMgr.Occupy(loc.Name, fn); err != nil && !errors.Is(err, locator.ErrFunctionInUse) {
+			return netip.Addr{}, false, fmt.Errorf("%s holds function 0x%x in locator %q: %w",
+				prefix, fn, loc.Name, err)
+		}
 		claimedFns[fn] = struct{}{}
 		return netip.Addr{}, false, nil
 	}
 	if _, _, err := s.locatorMgr.AllocateSID(loc.Name, &fn); err != nil {
-		if errors.Is(err, locator.ErrFunctionInUse) {
-			claimedFns[fn] = struct{}{}
-			return netip.Addr{}, false, nil
-		}
 		return netip.Addr{}, false, fmt.Errorf("%s holds function 0x%x in locator %q: %w",
 			prefix, fn, loc.Name, err)
 	}
@@ -2100,7 +2099,8 @@ func (s *SidFunctionServer) claimInstalledEntryLocked(
 	return sid, true, nil
 }
 
-func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, sid netip.Addr, entry *bpf.SidFunctionEntry) (uint32, bool, bool) {
+func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Prefix, entry *bpf.SidFunctionEntry) (uint32, bool, bool) {
+	sid := p.Masked().Addr()
 	fn, ok, err := loc.ParseSID(sid)
 	if err != nil || !ok {
 		return 0, false, false
@@ -2116,6 +2116,11 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, sid netip.A
 	built, err := loc.BuildSID(fn)
 	if err != nil || built != sid {
 		return 0, false, false
+	}
+	// Only /128 entries release their locator binding on SidFunctionDelete;
+	// shorter non-uA prefixes must occupy without creating an unreleased binding.
+	if p.Bits() != 128 {
+		return fn, false, true
 	}
 	_, hasBinding := s.locatorMgr.BindingOf(sid)
 	owner, found := s.locatorMgr.FindByContaining(sid)

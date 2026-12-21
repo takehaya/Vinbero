@@ -62,7 +62,6 @@ func makeEVPNBinding(name, rd, loc string) vrfbgp.Binding {
 func TestNormalRestartPreservesL3ServiceSIDs(t *testing.T) {
 	store := &memSIDStore{}
 
-	// Run 1: enable vrf-b, then clean shutdown via Close().
 	locs1 := locator.NewManager()
 	addClassicLocator(t, locs1, "LOC1", "fd00:1:1::/48")
 	sidOps1 := &fakeSidOps{}
@@ -83,7 +82,6 @@ func TestNormalRestartPreservesL3ServiceSIDs(t *testing.T) {
 		t.Fatalf("Close() dropped service SID records: got %v", store.recs)
 	}
 
-	// Run 2: new vrf-a is enabled BEFORE vrf-b. Pre-reservation must protect vrf-b's SIDs.
 	locs2 := locator.NewManager()
 	addClassicLocator(t, locs2, "LOC1", "fd00:1:1::/48")
 	sidOps2 := &fakeSidOps{}
@@ -160,7 +158,6 @@ func TestNormalRestartPreservesEVPNServiceSIDs(t *testing.T) {
 		t.Fatalf("BD 100 SIDs = %v, want %s and %s", got100, savedDT2U, savedDT2M)
 	}
 
-	// Explicit DisableBD drops the BD's records.
 	evpn2.DisableBD(100)
 	for _, r := range store.recs {
 		if r.BdID == 100 {
@@ -242,6 +239,99 @@ func TestReleaseUnclaimedAndPruneInactive(t *testing.T) {
 	}
 }
 
+func TestSweepStaleL2LeavesL3ForGracefulRestart(t *testing.T) {
+	e, _, base := newTestExporter(t)
+	inv := earlierRunSIDs(e, base)
+	dt2 := netip.MustParseAddr("fd00:1:1:14::")
+	dt2m := netip.MustParseAddr("fd00:1:1:15::")
+	inv.entries[dt2.String()+"/128"] = &bpf.SidFunctionEntry{Action: endpointActionDT2U}
+	inv.entries[dt2m.String()+"/128"] = &bpf.SidFunctionEntry{Action: endpointActionDT2M}
+	inv.owners[dt2.String()+"/128"] = bpf.OwnerBuiltin
+	inv.owners[dt2m.String()+"/128"] = bpf.OwnerBuiltin
+
+	installed := MarkInstalledSIDs(inv, e.locators, zap.NewNop())
+	pendingBefore := installed.Pending()
+	if pendingBefore <= 2 {
+		t.Fatalf("expected >2 stale entries (L3 + L2), got %d", pendingBefore)
+	}
+	if removed := installed.SweepStaleL2(); removed != 2 {
+		t.Fatalf("SweepStaleL2 removed %d, want 2", removed)
+	}
+	if !slices.Contains(inv.deleted, dt2.String()+"/128") || !slices.Contains(inv.deleted, dt2m.String()+"/128") || len(inv.deleted) != 2 {
+		t.Fatalf("SweepStaleL2 deleted %v, want only %s and %s", inv.deleted, dt2, dt2m)
+	}
+	if pending := installed.Pending(); pending != pendingBefore-2 {
+		t.Fatalf("SweepStaleL2 left %d pending, want %d L3 entries", pending, pendingBefore-2)
+	}
+	fn14 := uint32(0x14)
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn14); err != nil {
+		t.Fatalf("swept DT2U function 0x14 still occupied: %v", err)
+	}
+}
+
+func TestRebindPreservesServiceSIDs(t *testing.T) {
+	store := &memSIDStore{}
+	locs := locator.NewManager()
+	addClassicLocator(t, locs, "LOC1", "fd00:1:1::/48")
+	recs := NewServiceSIDRecords(store, zap.NewNop())
+
+	sidOps := &fakeSidOps{}
+	res := &multiVRFResolver{vrfs: map[string]resolvedVRF{"vrf1": {ifindex: 10, table: 100}}}
+	exp := New(&fakeAdvertiser{}, sidOps, locs, vrfbgp.NewManager(), res, "2001:db8:ff::1", UnderlayConfig{}, zap.NewNop())
+	exp.SetServiceSIDRecords(recs)
+	b1 := makeL3Binding("vrf1", "65000:1", "LOC1")
+	if _, err := exp.EnableVRF(b1); err != nil {
+		t.Fatalf("initial EnableVRF: %v", err)
+	}
+	origDT4, _ := sidForAction(sidOps.created, endpointActionDT4)
+	origDT6, _ := sidForAction(sidOps.created, endpointActionDT6)
+
+	b2 := makeL3Binding("vrf1", "65000:2", "LOC1")
+	if err := exp.AddVRF(b2); err != nil {
+		t.Fatalf("rebind AddVRF: %v", err)
+	}
+	active := exp.ActiveServiceSIDs()
+	wantDT4 := netip.MustParsePrefix(origDT4).Addr()
+	wantDT6 := netip.MustParsePrefix(origDT6).Addr()
+	if !slices.Contains(active, wantDT4) || !slices.Contains(active, wantDT6) {
+		t.Fatalf("AddVRF rebind minted new SIDs: got %v want %s and %s", active, wantDT4, wantDT6)
+	}
+
+	evpnOps := &fakeSidOps{}
+	evpn := NewEVPNExporter(&fakeEVPNAdv{}, evpnOps, locs, "2001:db8:ff::1", zap.NewNop())
+	evpn.SetServiceSIDRecords(recs)
+	if err := evpn.EnableBD(makeEVPNBinding("evi100", "65000:100", "LOC1"), 100, 10); err != nil {
+		t.Fatalf("initial EnableBD: %v", err)
+	}
+	origEVPN := evpn.SIDsForBD(100)
+	if err := evpn.EnableBD(makeEVPNBinding("evi100", "65000:101", "LOC1"), 100, 10); err != nil {
+		t.Fatalf("rebind EnableBD: %v", err)
+	}
+	gotEVPN := evpn.SIDsForBD(100)
+	for _, s := range origEVPN {
+		if !slices.Contains(gotEVPN, s) {
+			t.Fatalf("EnableBD rebind minted new SIDs: got %v want %v", gotEVPN, origEVPN)
+		}
+	}
+}
+
+func TestUnwindPreservesServiceSIDRecords(t *testing.T) {
+	store := &memSIDStore{}
+	locs := locator.NewManager()
+	addClassicLocator(t, locs, "LOC1", "fd00:1:1::/48")
+	recs := NewServiceSIDRecords(store, zap.NewNop())
+	res := &multiVRFResolver{vrfs: map[string]resolvedVRF{"vrf1": {ifindex: 10, table: 100}}}
+	exp := New(&fakeAdvertiser{}, &fakeSidOps{}, locs, vrfbgp.NewManager(), res, "2001:db8:ff::1", UnderlayConfig{}, zap.NewNop())
+	exp.SetServiceSIDRecords(recs)
+	if _, err := exp.EnableVRF(makeL3Binding("vrf1", "65000:1", "LOC1")); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	exp.unwind([]string{"vrf1"})
+	if len(store.recs) != 2 {
+		t.Fatalf("unwind dropped persisted records: got %+v", store.recs)
+	}
+}
+
 type resolvedVRF struct {
 	ifindex uint32
 	table   uint32
@@ -288,7 +378,6 @@ func BenchmarkReserveAndEnable256VRFs(b *testing.B) {
 		vrfs[name] = resolvedVRF{ifindex: uint32(100 + i), table: uint32(1000 + i)}
 	}
 	resolver := &multiVRFResolver{vrfs: vrfs}
-	_ = bpf.OwnerBuiltin
 
 	b.ResetTimer()
 	for range b.N {

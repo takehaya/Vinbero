@@ -332,7 +332,7 @@ func (e *Exporter) unwind(names []string) {
 			e.forgetVRF(name)
 			continue
 		}
-		e.DisableVRF(name)
+		e.disableVRF(name, keepPersistedRecords)
 	}
 	// Roll the underlay registration back too, so a failure after the underlay
 	// was enabled leaves no RT_TABLE_MAIN watch or underlay state behind.
@@ -457,10 +457,8 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	}
 	v6SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT6)
 	if err != nil {
-		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan. One
-		// the earlier run installed goes back to the retained SIDs instead
-		// (removeEndpointSID): its stale routes still need it.
-		e.removeEndpointSID(v4SID, true)
+		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan.
+		e.removeEndpointSID(v4SID, keepPersistedRecords)
 		return 0, fmt.Errorf("vrf %q: install End.DT6 SID: %w", b.VRFName, err)
 	}
 
@@ -499,10 +497,10 @@ func (e *Exporter) enableClaimedLocked(st *vrfState) {
 // release, and a withdrawal that fails for it is kept and retried
 // (pendingWithdraw): its route names a SID that may be about to go.
 func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
-	return e.disableVRF(vrfName, true)
+	return e.disableVRF(vrfName, dropPersistedRecords)
 }
 
-func (e *Exporter) disableVRF(vrfName string, dropRecords bool) (uint32, bool) {
+func (e *Exporter) disableVRF(vrfName string, policy recordPolicy) (uint32, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st, ok := e.vrfs[vrfName]
@@ -522,8 +520,8 @@ func (e *Exporter) disableVRF(vrfName string, dropRecords bool) (uint32, bool) {
 		e.deletePendingWithdrawLocked(key)
 	}
 	if st.claimed == nil {
-		e.removeEndpointSID(st.v4SID, dropRecords)
-		e.removeEndpointSID(st.v6SID, dropRecords)
+		e.removeEndpointSID(st.v4SID, policy)
+		e.removeEndpointSID(st.v6SID, policy)
 	}
 	delete(e.byTable, st.table)
 	delete(e.vrfs, vrfName)
@@ -577,7 +575,7 @@ func (e *Exporter) Close() {
 	}
 	e.mu.Unlock()
 	for _, name := range names {
-		e.disableVRF(name, false)
+		e.disableVRF(name, keepPersistedRecords)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -631,10 +629,11 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	// advertising while the handler rolls the manager binding back (desync).
 	// Holding opMu across the remove-then-enable makes this atomic against a
 	// concurrent AddVRF / RemoveVRF for the same VRF.
-	e.removeVRFLocked(b.VRFName)
 	if len(b.Redistribute) == 0 {
+		e.removeVRFLocked(b.VRFName, dropPersistedRecords)
 		return nil
 	}
+	e.removeVRFLocked(b.VRFName, keepPersistedRecords)
 	return e.enableAndWatch(b, true)
 }
 
@@ -689,7 +688,7 @@ func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 		return err
 	}
 	if err := e.watcher.RegisterTable(table, b.Redistribute); err != nil {
-		e.DisableVRF(b.VRFName)
+		e.disableVRF(b.VRFName, keepPersistedRecords)
 		return err
 	}
 	if replay {
@@ -720,14 +719,11 @@ func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 func (e *Exporter) RemoveVRF(vrfName string) {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
-	e.removeVRFLocked(vrfName)
+	e.removeVRFLocked(vrfName, dropPersistedRecords)
 }
 
-// removeVRFLocked disables the VRF and unregisters its table. The caller holds
-// opMu: AddVRF's replace step and RemoveVRF both go through here, so a runtime
-// add and a runtime remove for the same VRF cannot race.
-func (e *Exporter) removeVRFLocked(vrfName string) {
-	if table, ok := e.DisableVRF(vrfName); ok {
+func (e *Exporter) removeVRFLocked(vrfName string, policy recordPolicy) {
+	if table, ok := e.disableVRF(vrfName, policy); ok {
 		e.watcher.UnregisterTable(table)
 	}
 }
@@ -963,7 +959,7 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 // may still hold the earlier routes naming it, and the sweep removes it.
 // This covers every way a VRF that took one is disabled: an unbind, a failed
 // enable, a re-bind.
-func (e *Exporter) removeEndpointSID(sid netip.Addr, dropRecord bool) {
+func (e *Exporter) removeEndpointSID(sid netip.Addr, policy recordPolicy) {
 	if e.retained.giveBack(sid) {
 		return
 	}
@@ -979,7 +975,7 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr, dropRecord bool) {
 		e.logger.Warn("delete Endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
 	}
-	if dropRecord {
+	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}
 	e.locators.ReleaseSID(sid)

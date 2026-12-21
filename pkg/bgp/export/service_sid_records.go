@@ -30,6 +30,13 @@ type ServiceSIDTarget struct {
 	LocatorName string
 }
 
+type recordPolicy uint8
+
+const (
+	keepPersistedRecords recordPolicy = iota
+	dropPersistedRecords
+)
+
 type serviceSIDKey struct {
 	vrf    string
 	bdID   uint16
@@ -104,14 +111,10 @@ func (r *ServiceSIDRecords) lookup(sid netip.Addr) (ServiceSIDRecord, bool) {
 	return rec, ok
 }
 
-// put records that sid was minted for vrf with action (End.DT4/End.DT6),
-// replacing any earlier record for the same (vrf, action).
 func (r *ServiceSIDRecords) put(sid netip.Addr, vrf string, action uint8) {
 	r.putRecord(ServiceSIDRecord{SID: sid, VRF: vrf, Action: action})
 }
 
-// putBD records that sid was minted for bridge domain bdID with action
-// (End.DT2/End.DT2M), replacing any earlier record for the same (bdID, action).
 func (r *ServiceSIDRecords) putBD(sid netip.Addr, vrf string, bdID uint16, action uint8) {
 	r.putRecord(ServiceSIDRecord{SID: sid, VRF: vrf, BdID: bdID, Action: action})
 }
@@ -153,9 +156,6 @@ func (r *ServiceSIDRecords) drop(sid netip.Addr) {
 	r.saveLocked()
 }
 
-// keepOnlyL3 forgets every L3 (End.DT4/End.DT6) record not in keep, while
-// leaving EVPN (End.DT2/End.DT2M) records untouched. Used by RetainSIDs on
-// graceful restart, which manages only pinned L3 service SIDs.
 func (r *ServiceSIDRecords) keepOnlyL3(keep map[netip.Addr]retainedSID) {
 	if r == nil {
 		return
@@ -176,7 +176,6 @@ func (r *ServiceSIDRecords) keepOnlyL3(keep map[netip.Addr]retainedSID) {
 	}
 }
 
-// ForgetEarlierRun forgets every record.
 func (r *ServiceSIDRecords) ForgetEarlierRun() {
 	if r == nil {
 		return
@@ -300,8 +299,6 @@ func (r *ServiceSIDRecords) lookupPreferredLocked(key serviceSIDKey) (netip.Addr
 	return best, found
 }
 
-// allocatePreferredOrNew takes the pre-reserved or saved SID for key in
-// locatorName when usable, falling back to a fresh auto-allocation.
 func allocatePreferredOrNew(
 	locators *locator.Manager,
 	sidOps SidOps,
@@ -316,6 +313,9 @@ func allocatePreferredOrNew(
 			return sid, nil
 		}
 		locators.ReleaseSID(sid)
+		// The saved SID was refused by usable; skip retrying the same address.
+		fresh, _, err := locators.AllocateUsableSID(locatorName, nil, usable)
+		return fresh, err
 	}
 	if savedSID, ok := records.lookupPreferred(key); ok {
 		if sid, ok := tryAllocateSaved(locators, locatorName, savedSID, usable); ok {

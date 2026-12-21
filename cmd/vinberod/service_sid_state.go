@@ -67,11 +67,18 @@ func parseServiceSIDRecord(r netresource.ManagedServiceSID) (export.ServiceSIDRe
 func (s serviceSIDStateStore) SaveServiceSIDRecords(recs []export.ServiceSIDRecord) error {
 	out := make([]netresource.ManagedServiceSID, 0, len(recs))
 	for _, r := range recs {
+		behavior, ok := actionBehavior(r.Action)
+		if !ok {
+			s.logger.Warn("state file: unsupported service SID action; skipping",
+				zap.String("sid", r.SID.String()), zap.String("vrf", r.VRF),
+				zap.Uint16("bd_id", r.BdID), zap.Uint8("action", r.Action))
+			continue
+		}
 		out = append(out, netresource.ManagedServiceSID{
 			SID:      r.SID.String(),
 			VRF:      r.VRF,
 			BdID:     r.BdID,
-			Behavior: actionBehavior(r.Action),
+			Behavior: behavior,
 		})
 	}
 	return s.res.SaveServiceSIDs(out)
@@ -91,31 +98,26 @@ func behaviorAction(b string) (uint8, bool, bool) {
 	return 0, false, false
 }
 
-func actionBehavior(a uint8) string {
+func actionBehavior(a uint8) (string, bool) {
 	switch v1.Srv6LocalAction(a) {
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4:
-		return behaviorEndDT4
+		return behaviorEndDT4, true
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6:
-		return behaviorEndDT6
+		return behaviorEndDT6, true
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2:
-		return behaviorEndDT2
+		return behaviorEndDT2, true
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
-		return behaviorEndDT2M
+		return behaviorEndDT2M, true
 	default:
-		return behaviorEndDT6
+		return "", false
 	}
 }
 
-// reserveSavedServiceSIDs pre-reserves saved service SID functions for active
-// boot-time L3 and EVPN bindings before plugins or exporters auto-allocate, so
-// a newly-added VRF or bridge domain cannot steal a saved SID belonging to an
-// existing one enabled later in the boot loop.
 func reserveSavedServiceSIDs(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, locatorMgr *locator.Manager, records *export.ServiceSIDRecords) {
-	if records == nil || locatorMgr == nil || vrfBgpMgr == nil {
+	if records == nil {
 		return
 	}
-	targets := collectServiceSIDTargets(cfg, vrfBgpMgr)
-	records.ReserveTargets(locatorMgr, targets)
+	records.ReserveTargets(locatorMgr, collectServiceSIDTargets(cfg, vrfBgpMgr))
 }
 
 func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager) []export.ServiceSIDTarget {
@@ -142,10 +144,8 @@ func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager) []e
 	return targets
 }
 
-// finishBootServiceSIDs releases any pre-reserved SIDs not claimed during boot
-// and prunes records for VRFs or bridge domains no longer active.
 func finishBootServiceSIDs(bc *bgpComponents, locatorMgr *locator.Manager) {
-	if bc == nil || bc.serviceSIDRecords == nil {
+	if bc.serviceSIDRecords == nil {
 		return
 	}
 	bc.serviceSIDRecords.ReleaseUnclaimed(locatorMgr)

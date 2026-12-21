@@ -82,9 +82,7 @@ type EVPNExporter struct {
 	// es maps a locally-attached Ethernet Segment ID to the RD its RT4 was
 	// advertised with, so DisableES can build the withdraw key. RT4 carries no
 	// SRv6 SID, so there is no per-ES SID to track.
-	es map[[bpf.ESILen]byte]string
-	// records persists the End.DT2U / End.DT2M SIDs minted for each bridge
-	// domain so restarts reuse the same SIDs; nil records nothing.
+	es      map[[bpf.ESILen]byte]string
 	records *ServiceSIDRecords
 }
 
@@ -277,8 +275,9 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	if st, ok := e.bds[bdID]; ok && bdAdvertiseUnchanged(st, b, bridgeIfindex) {
 		return nil
 	}
-	// Replace any existing enablement so a re-enable updates cleanly.
-	e.disableBDLocked(bdID, true)
+	// Replace any existing enablement so a re-enable updates cleanly while
+	// keeping persisted SIDs reusable when the locator is unchanged.
+	e.disableBDLocked(bdID, keepPersistedRecords)
 
 	ref := bindingVRF(b)
 	dt2uSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2U)
@@ -287,10 +286,7 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 	}
 	dt2mSID, err := e.installL2SID(ref, b.DefaultLocator, bdID, bridgeIfindex, endpointActionDT2M)
 	if err != nil {
-		// Roll the DT2U SID back so a half-enabled BD leaves no orphan. If the
-		// rollback delete itself fails, surface it: the DT2U SID is then stranded
-		// in sid_function_map and would block a later VrfBridgeDetach reference check.
-		if rbErr := e.removeL2SID(dt2uSID, true); rbErr != nil {
+		if rbErr := e.removeL2SID(dt2uSID, keepPersistedRecords); rbErr != nil {
 			return fmt.Errorf("vrf %q: install End.DT2M SID: %w; rolling back the End.DT2U SID failed (%v): it may be stranded in sid_function_map", b.VRFName, err, rbErr)
 		}
 		return fmt.Errorf("vrf %q: install End.DT2M SID: %w", b.VRFName, err)
@@ -335,7 +331,7 @@ func (e *EVPNExporter) EnableBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uin
 func (e *EVPNExporter) DisableBD(bdID uint16) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.disableBDLocked(bdID, true)
+	e.disableBDLocked(bdID, dropPersistedRecords)
 }
 
 // ActiveServiceSIDs returns the End.DT2 and End.DT2M SIDs currently active for
@@ -379,16 +375,14 @@ func (e *EVPNExporter) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for bdID := range e.bds {
-		e.disableBDLocked(bdID, false)
+		e.disableBDLocked(bdID, keepPersistedRecords)
 	}
 	for esi := range e.es {
 		e.disableESLocked(esi)
 	}
 }
 
-// disableBDLocked withdraws the BD's RT3 and advertised RT2s, releases its
-// End.DT2U/DT2M SIDs, and drops the state. The caller holds e.mu.
-func (e *EVPNExporter) disableBDLocked(bdID uint16, dropRecords bool) {
+func (e *EVPNExporter) disableBDLocked(bdID uint16, policy recordPolicy) {
 	st, ok := e.bds[bdID]
 	if !ok {
 		return
@@ -406,8 +400,8 @@ func (e *EVPNExporter) disableBDLocked(bdID uint16, dropRecords bool) {
 		}
 	}
 	// Teardown is best-effort; removeL2SID logs a delete failure internally.
-	_ = e.removeL2SID(st.sid, dropRecords)
-	_ = e.removeL2SID(st.dt2mSID, dropRecords)
+	_ = e.removeL2SID(st.sid, policy)
+	_ = e.removeL2SID(st.dt2mSID, policy)
 	delete(e.bds, bdID)
 	e.logger.Info("bridge domain disabled for EVPN auto advertise", zap.Uint16("bd_id", bdID))
 }
@@ -502,11 +496,7 @@ func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, locatorName string, bdID
 	return sid, nil
 }
 
-// removeL2SID deletes an L2 endpoint SID and returns its function to the pool,
-// returning the delete error so a caller doing a rollback can surface a stranded
-// SID. When dropRecord is false (daemon shutdown), the persisted
-// ServiceSIDRecords entry is kept for the next start. The caller holds e.mu.
-func (e *EVPNExporter) removeL2SID(sid netip.Addr, dropRecord bool) error {
+func (e *EVPNExporter) removeL2SID(sid netip.Addr, policy recordPolicy) error {
 	prefix := sid.String() + "/128"
 	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
 		if !removedDespiteError(e.sidOps, sid) {
@@ -517,7 +507,7 @@ func (e *EVPNExporter) removeL2SID(sid netip.Addr, dropRecord bool) error {
 		e.logger.Warn("delete L2 endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
 	}
-	if dropRecord {
+	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}
 	e.locators.ReleaseSID(sid)
