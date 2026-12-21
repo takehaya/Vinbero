@@ -235,7 +235,7 @@ func TestTabCompletes(t *testing.T) {
 				if !slices.Contains(got, tc.want) {
 					t.Errorf("TAB on %q offered %q, want %q among them", tc.line, got, tc.want)
 				}
-				// After "--" the script asks for every flag, short ones too.
+				// After "--" the script asks for the flags, short ones too.
 				if cur := tc.line[len(tc.line)-1]; strings.HasPrefix(cur, "-") {
 					for _, c := range got {
 						if !strings.HasPrefix(c, cur) {

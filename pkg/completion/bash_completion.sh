@@ -295,7 +295,7 @@ __{{prog}}_candidates() {
     done
     __{{prog}}_unquote_cur
     if [[ $__vinbero_completion_cur == "--" ]]; then
-        __vinbero_completion_args+=("-") # lists every flag; the filter below keeps the long ones
+        __vinbero_completion_args+=("-") # lists the flags not on the line yet; the filter below keeps the long ones
     elif [[ $__vinbero_completion_cur == "-"* ]]; then
         __vinbero_completion_args+=("$__vinbero_completion_cur")
     fi

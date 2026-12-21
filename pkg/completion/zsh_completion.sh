@@ -149,7 +149,7 @@ __{{prog}}_candidates() {
 		return 0
 	fi
 	if [[ $__vinbero_completion_cur == "--" ]]; then
-		__vinbero_completion_args+=("-") # lists every flag; _describe keeps the long ones
+		__vinbero_completion_args+=("-") # lists the flags not on the line yet; _describe keeps the long ones
 	elif [[ $__vinbero_completion_cur == "-"* ]]; then
 		__vinbero_completion_args+=("$__vinbero_completion_cur")
 	fi
