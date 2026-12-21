@@ -3377,7 +3377,14 @@ func (m *MapOperations) createBdPeerLocked(bdID, index uint16, entry *HeadendEnt
 	// inconsistency this module exists to prevent.
 	restoreFwd := func() error {
 		if hadFwd {
-			return m.objs.BdPeerMap.Put(key, &prevFwd)
+			if err := m.objs.BdPeerMap.Put(key, &prevFwd); err != nil {
+				return err
+			}
+			// The slot sends to the previous destination again, which the
+			// notifications of entry do not name: a keeper that resolved
+			// while entry was in the slot has stopped wanting it.
+			m.encapWrote(headendDst(&prevFwd))
+			return nil
 		}
 		if derr := m.objs.BdPeerMap.Delete(key); derr != nil && !errors.Is(derr, ebpf.ErrKeyNotExist) {
 			return derr

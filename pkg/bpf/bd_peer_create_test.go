@@ -44,6 +44,7 @@ func newBdPeerMap(t *testing.T, like *ebpf.Map, kind string, fill func(*ebpf.Map
 // forward write puts back what the slot held before -- the previous
 // forward entry, or none and a cleared flood bit -- and the previous
 // reverse entry; a failed snapshot or flood-bit write changes nothing.
+// A restored forward entry is notified, as the write is.
 func TestCreateBdPeerLockedSteps(t *testing.T) {
 	h := newXDPTestHelper(t)
 	const bd = 1
@@ -167,8 +168,15 @@ func TestCreateBdPeerLockedSteps(t *testing.T) {
 			if errors.Is(err, ErrBdPeerForwardLeaked) != c.leaked {
 				t.Errorf("ErrBdPeerForwardLeaked = %v, want %v", !c.leaked, c.leaked)
 			}
-			if fd := netip.MustParseAddr("fd00::1"); !slices.Equal(notified, []netip.Addr{fd, fd}) {
-				t.Errorf("notified %v, want fd00::1 before and after the write", notified)
+			// A rollback that puts the previous entry back names its
+			// destination, between the two notifications of the write.
+			fd := netip.MustParseAddr("fd00::1")
+			want := []netip.Addr{fd, fd}
+			if c.err != "" && c.prevFwd && c.wantFwd == oldEntry {
+				want = []netip.Addr{fd, netip.MustParseAddr("fd00::2"), fd}
+			}
+			if !slices.Equal(notified, want) {
+				t.Errorf("notified %v, want %v", notified, want)
 			}
 			if c.fwd != "bad" {
 				var got HeadendEntry
