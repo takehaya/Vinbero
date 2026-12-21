@@ -16,7 +16,7 @@ https://github.com/takehaya/Vinbero-legacy/tree/master) has become outdated, so 
 - **Interop tested** — SRv6 L3VPN (including uSID), ECMP and SR Policy against FRR in CI; EVPN and MUP scenarios run Vinbero to Vinbero. See `examples/interop-clab/scenarios/`.
 - **Custom XDP plugins** — reserved tail-call slots, runtime register via `vinbero plugin`. SDK in `sdk/`.
 - **Control-plane plugins** — dynamically load WASM routing logic without rebuilding or restarting `vinberod`; shared Go controllers can also run through a statically linked native backend.
-- **Connect RPC + gRPC** — every primitive reachable over HTTP/2.
+- **Connect RPC + gRPC + Prometheus `/metrics`** — every primitive reachable over HTTP/2, with Prometheus metrics exposed on `/metrics`.
 
 ## Quickstart
 
