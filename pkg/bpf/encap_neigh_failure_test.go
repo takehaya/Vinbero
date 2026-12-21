@@ -134,6 +134,12 @@ func TestEncapNeighKeeperKeepsNexthopsWhileARouteIsLeftOut(t *testing.T) {
 	if k.usersKnownLocked() {
 		t.Error("every user counts as known while a route is left out of the dump")
 	}
+	d := walk[0]
+	for _, want := range []string{gw, neighKey(2, net.ParseIP("fe80::9"))} {
+		if !slices.ContainsFunc(k.dests[d], func(n NeighTarget) bool { return n.key() == want }) {
+			t.Errorf("next hops of %s = %v with its route left out, want %s among them", d, k.dests[d], want)
+		}
+	}
 }
 
 // An interrupted dump of the main table may lack a destination's longest
