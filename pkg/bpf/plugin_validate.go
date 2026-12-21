@@ -121,7 +121,7 @@ var ValidTailCallMaps = []string{
 // room for metadata could write that decision itself.
 var ForbiddenHelpers = map[asm.BuiltinFunc]string{
 	asm.FnRedirect:      "bpf_redirect (go through tailcall_epilogue)",
-	asm.FnRedirectMap:   "bpf_redirect_map (plugins cannot own redirect maps)",
+	asm.FnRedirectMap:   "bpf_redirect_map (go through tailcall_epilogue)",
 	asm.FnRedirectNeigh: "bpf_redirect_neigh",
 	asm.FnRedirectPeer:  "bpf_redirect_peer",
 	asm.FnXdpOutput:     "bpf_xdp_output",

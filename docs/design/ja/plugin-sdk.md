@@ -69,15 +69,22 @@ char _license[] SEC("license") = "GPL";
 
 ```c
 struct tailcall_ctx {
-    __u16 l3_offset;        // Ethからの距離 (14=タグなし, 18=VLAN, 22=QinQ)
-    __u8  dispatch_type;    // DISPATCH_LOCALSID / DISPATCH_NOSRH / DISPATCH_HEADEND
+    __u16 l3_offset;        // Ethからの距離 (14=タグなし, 18=VLAN, 22=QinQ)。DISPATCH_HEADEND_L2 では 0
+    __u8  dispatch_type;    // DISPATCH_LOCALSID / DISPATCH_NOSRH / DISPATCH_HEADEND_V4/V6 / DISPATCH_HEADEND_L2 など
     __u8  inner_proto;      // DISPATCH_NOSRH時: nexthdr (IPIP/IPV6/ETHERNET)
-    union {
+    __u8  slot;             // tail call 先のスロット (tailcall_epilogue が統計に使う)
+    __u8  _pad;
+    __u16 svc_vlan_id;      // DISPATCH_SERVICE_RETURN 時のみ
+    __u32 vrf_id;           // 入口の VRF
+    __u32 flow_hash;        // 内側の 5-tuple の hash (headend の dispatch 時)
+    union {                 // 先頭から 16 byte の位置
         struct sid_function_entry sid_entry;  // Endpoint時
         struct headend_entry headend;         // Headend時
     };
 };
 ```
+
+定義は `src/core/xdp_tailcall.h` にあります。union は先頭から 16 byte の位置にあり、どちらの型として書かれたかは `dispatch_type` で分かります。
 
 主な用途:
 
@@ -357,7 +364,7 @@ _    = aux.Free(ctx, idx)
 | l3_offset | 必ず 22 以下にバウンドしてからパケットアクセス (verifier 要件) |
 | l3_offset の定数化 | ヘルパー関数呼び出し時は `CALL_WITH_CONST_L3` か `switch(l3_off)` で定数化 |
 | プログラムタイプ | XDP (`SEC("xdp")`) のみ |
-| スロット範囲 | Endpoint 32-63、Headend 16-31。それ以外は `ErrReservedSlot` |
+| スロット範囲 | Endpoint 32-63、Headend (`headend_v4`、`headend_v6`、`headend_l2`) 16-31。範囲より小さい番号は組み込みの予約で `ErrReservedSlot`、範囲を超える番号は `ErrIndexTooHigh` |
 
 ## ビルド
 
