@@ -790,14 +790,17 @@ func (f *pluginFlow) returnFrom(fn int, ret origin) {
 
 // storeStack records what the store in of the function fn writes to the stack.
 // Only an aligned 8-byte store keeps a pointer usable. The kernel reads a slot
-// that anything else was stored to back as a number, and value is otherValue.
+// that anything else was stored to back as a number.
 func (f *pluginFlow) storeStack(st *flowState, fn int, in *asm.Instruction, value origin) {
 	base := f.address(st, in.Dst, in)
 	if base.stack == noStack && !base.unknown() {
 		return
 	}
-	if in.OpCode.Size() != asm.DWord || value == (origin{}) {
+	switch {
+	case value == (origin{}):
 		value = otherValue
+	case in.OpCode.Size() != asm.DWord:
+		value = scalarValue
 	}
 	places, known := f.stacks.places(base.stack)
 	grew := false
@@ -1232,10 +1235,15 @@ func (f *pluginFlow) stepLoadImm(i int, st *flowState) {
 // stack frame holds pointers into a map: what a map, the context, a packet or
 // a kernel object holds is not one the kernel lets a program write through.
 func (f *pluginFlow) load(st *flowState, fn int, base asm.Register, in *asm.Instruction) origin {
+	from := f.address(st, base, in)
 	if in.OpCode.Size() != asm.DWord {
+		// Fewer than 8 bytes of a map or the stack are a number. Of the
+		// context, they may be a packet pointer (xdp_md.data).
+		if from.resolved() {
+			return scalarValue
+		}
 		return otherValue
 	}
-	from := f.address(st, base, in)
 	out := origin{}
 	if from.stack != noStack {
 		out = f.loadStack(st, fn, from.stack, in.Offset)
