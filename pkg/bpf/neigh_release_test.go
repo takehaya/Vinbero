@@ -644,6 +644,9 @@ func TestBumKnowsItsNexthops(t *testing.T) {
 		if net.IP(q.Dst[:]).String() == failing {
 			return BumUplink{}, unix.ENOMEM
 		}
+		if net.IP(q.Dst[:]).String() == "fc00:100:2::1" { // slot 1 has a next hop of its own
+			return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::2")}, lookup
+		}
 		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, lookup
 	}, zap.NewNop())
 	s.SetNeighKeeper(func(uint32, net.IP) error { return keep })
@@ -677,19 +680,29 @@ func TestBumKnowsItsNexthops(t *testing.T) {
 		}
 	}
 
-	// The order the keeper relies on: unsure before anything is given up.
-	s.SetNeighRelease(func(uint32, net.IP) {
+	// The order the keeper relies on: unsure before anything is given up,
+	// from a sync that knew them all.
+	var released []string
+	s.SetNeighRelease(func(ifindex uint32, ip net.IP) {
+		released = append(released, neighKey(ifindex, ip))
 		if h.mapOps.bumNeighsKnown() {
 			t.Error("a next hop is given up while the sync still says that it knows them all")
 		}
 	})
-	failing = "fc00:100:2::1" // the slot a new peer takes is unsure
 	createFloodPeer(t, h, 1)
+	if !h.mapOps.bumNeighsKnown() {
+		t.Fatal("not known before the rebuild that becomes unsure")
+	}
+	failing = "fc00:100:2::1" // slot 1 becomes unsure as slot 0 goes
 	if err := h.objs.BdPeerMap.Delete(&BdPeerKey{BdId: bumTestBD, Index: 0}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SyncAll(); err != nil {
 		t.Fatal(err)
+	}
+	s.SetNeighRelease(nil) // a rebuild at cleanup gives slot 1's up, knowing them all
+	if want := []string{neighKey(up, net.ParseIP("fd00::1"))}; !slices.Equal(released, want) {
+		t.Errorf("gave up %v, want slot 0's %v", released, want)
 	}
 	if !linkGone(1<<30) || linkGone(up) {
 		t.Error("linkGone is wrong about a missing or an existing device")
