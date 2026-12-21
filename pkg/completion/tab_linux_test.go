@@ -282,6 +282,7 @@ func TestRealZshTabCompletes(t *testing.T) {
 			// zsh would leave the cursor inside the closing quote, and the next
 			// word would go into the quotes. "--se"r is completed.
 			{"closed quotes", "", p + ` "--ser"` + "\tX", p + ` "--ser"X`},
+			{"closed quotes and a file name", "touch -- --serial", p + ` "--ser"` + "\tX", p + ` "--ser"X`},
 			{"matcher that matches inside a flag", "zstyle ':completion:*' matcher-list '' 'l:|=*'", p + " sid delete --tri - trigger\t", p + " sid delete --tri - --trigger-prefix"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

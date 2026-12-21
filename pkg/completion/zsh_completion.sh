@@ -172,12 +172,11 @@ _{{prog}}() {
 	fi
 	# Where a closing quote follows the text to complete, as in "--ser", zsh
 	# leaves the cursor inside it, so that the next word would go into the
-	# quotes. Such a word gets no candidates of the program, as before.
+	# quotes. Such a word is not completed.
 	if [[ -n ${QISUFFIX-} ]]; then
-		__vinbero_completion_opts=()
-	else
-		__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
+		return 1
 	fi
+	__vinbero_completion_opts=("${(@f)$(__{{prog}}_candidates "$PREFIX" "${(@)words[1,CURRENT-1]}" 2>/dev/null)}")
 
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
 		_describe 'values' __vinbero_completion_opts
