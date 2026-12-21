@@ -1318,6 +1318,40 @@ func TestBumDeleteWhereRebuildsTheBDsAsOne(t *testing.T) {
 	}
 }
 
+// SyncBDs builds a BD named twice once, in the order given: a second build
+// would install over, or undo, what the first left.
+func TestBumSyncBDsBuildsEachBDOnce(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumd-up")
+	x, y := dummyIfindex(t, "bumd-x"), dummyIfindex(t, "bumd-y")
+	const bd2 = bumTestBD + 1
+	var queried []uint32
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		queried = append(queried, q.AC)
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	s.SetNeighKeeper(func(uint32, net.IP) error { return nil })
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	h.createHeadendL2Entry(x, 100, src, segs, n, bumTestBD)
+	h.createHeadendL2Entry(y, 100, src, segs, n, bd2)
+	createFloodPeer(t, h, 0)
+	psrc, _ := ParseIPv6("fc00:1::5")
+	psegs, pn, _ := ParseSegments([]string{"fc00:100:9::1"})
+	if err := h.mapOps.CreateBdPeer(bd2, 0, &HeadendEntry{
+		Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: pn,
+		SrcAddr: psrc, Segments: psegs,
+	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncBDs(bd2, bumTestBD, bd2, 0, bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(queried, []uint32{y, x}) {
+		t.Errorf("looked up the ACs %v, want [%d %d]: each BD once, in order", queried, y, x)
+	}
+}
+
 // An AC moved to another BD is taken out of its old BD's devmaps, and put
 // into the new BD's, before any next hop is kept: keeping one may wait on
 // netlink, and meanwhile the AC would get the old BD's BUM, or miss the new

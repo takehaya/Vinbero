@@ -388,13 +388,20 @@ type devmapVal struct {
 // SyncBD rebuilds the devmaps of one bridge domain.
 func (s *BumDevmapSync) SyncBD(bdID uint16) error { return s.SyncBDs(bdID) }
 
-// SyncBDs rebuilds the devmaps of the bridge domains in order, as one
-// rebuild: the flood slots' next hops count as known (neighsKnown), and those
+// SyncBDs rebuilds the devmaps of the bridge domains in order, each once, as
+// one rebuild: the flood slots' next hops count as known (neighsKnown), and those
 // no slot uses are given up, only once the last is done. Between two separate
 // rebuilds, an AC moved from the first domain to the second would be known in
 // neither, and the next hops only its new domain uses taken for unused.
 func (s *BumDevmapSync) SyncBDs(bdIDs ...uint16) error {
-	bdIDs = slices.DeleteFunc(slices.Clone(bdIDs), func(bd uint16) bool { return bd == 0 })
+	// Each BD once, in order: a second build of one would install over, or
+	// undo, what the first left (a failure's withdrawal and retry).
+	seenBD := map[uint16]bool{0: true}
+	bdIDs = slices.DeleteFunc(slices.Clone(bdIDs), func(bd uint16) bool {
+		dup := seenBD[bd]
+		seenBD[bd] = true
+		return dup
+	})
 	if len(bdIDs) == 0 {
 		return nil
 	}
