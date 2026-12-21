@@ -837,7 +837,7 @@ type EncapNeighKeeper struct {
 	// linkEncap is a device's encapsulation type (LinkAttrs.EncapType):
 	// on an IPv6 tunnel ("tunnel6") the library gives a neighbour update the
 	// link-layer address, the tunnel's remote, for its address.
-	linkEncap func(ifindex int) string
+	linkEncap func(ifindex int) (string, error)
 	// routeSt, neighSt and linkSt follow the three subscriptions and log
 	// their state changes.
 	routeSt, neighSt, linkSt *netlinksub.State
@@ -1175,12 +1175,12 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 			return claimNeigh(kernelNeighOps(bumNeighProtocol), ifindex, ip)
 		},
 		reprobe: map[uint32]struct{}{},
-		linkEncap: func(ifindex int) string {
+		linkEncap: func(ifindex int) (string, error) {
 			l, err := netlink.LinkByIndex(ifindex)
 			if err != nil {
-				return ""
+				return "", err
 			}
-			return l.Attrs().EncapType
+			return l.Attrs().EncapType, nil
 		},
 	}
 	k.routeSt = netlinksub.New(k.logger, "encap next hops: routes")
@@ -2091,11 +2091,14 @@ func (k *EncapNeighKeeper) deletedNeigh(ifindex int, ip net.IP) bool {
 
 // deletedOnTunnel reports whether a deleted entry may be one the keeper keeps
 // whatever address the update gives: on an IPv6 tunnel it carries the
-// tunnel's remote for the address. Every owned entry of the
-// device is then noted (regone), and the set's next hops are checked by the
-// pass.
+// tunnel's remote for the address. A device whose type cannot be read counts
+// as one. Every owned entry of the device is then noted (regone), and the
+// set's next hops are checked by the pass.
 func (k *EncapNeighKeeper) deletedOnTunnel(ifindex int) bool {
-	if !k.hasNexthopsOn(ifindex) || k.linkEncap(ifindex) != "tunnel6" {
+	if !k.hasNexthopsOn(ifindex) {
+		return false
+	}
+	if encap, err := k.linkEncap(ifindex); err == nil && encap != "tunnel6" {
 		return false
 	}
 	k.mu.Lock()

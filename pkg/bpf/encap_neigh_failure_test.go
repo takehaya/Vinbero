@@ -1023,11 +1023,15 @@ func TestEncapNeighKeeperRemakesADeletedIdleNexthopOnATunnel(t *testing.T) {
 	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
 	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
 	k.releaseGrace = encapNeighReleaseGrace
-	k.linkEncap = func(ifindex int) string {
-		if ifindex == 2 {
-			return "tunnel6"
+	var encapErr error
+	k.linkEncap = func(ifindex int) (string, error) {
+		if encapErr != nil {
+			return "", encapErr
 		}
-		return "ether"
+		if ifindex == 2 {
+			return "tunnel6", nil
+		}
+		return "ether", nil
 	}
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
@@ -1037,8 +1041,11 @@ func TestEncapNeighKeeperRemakesADeletedIdleNexthopOnATunnel(t *testing.T) {
 	if err := k.pass(); err != nil {
 		t.Fatal(err)
 	}
-	key := neighKey(2, net.ParseIP("fe80::1"))                  // flushed, the link staying up
-	for _, remote := range []string{"2001:db8::9", "fe80::5"} { // the tunnel's remote, maybe another next hop's address
+	key := neighKey(2, net.ParseIP("fe80::1"))                                 // flushed, the link staying up
+	for i, remote := range []string{"2001:db8::9", "fe80::5", "2001:db8::9"} { // the tunnel's remote, maybe another next hop's address
+		if i == 2 {
+			encapErr = unix.ENOBUFS // the device's type cannot be read: counts as a tunnel
+		}
 		delete(nt.entries, key)
 		delete(nt.ours, key)
 		k.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH,
