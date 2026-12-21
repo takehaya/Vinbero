@@ -332,7 +332,7 @@ func swapNumber(in *asm.Instruction, o origin) origin {
 		return scalarValue
 	}
 	x := uint64(o.num)
-	toBig := in.OpCode.Source() == asm.RegSource // asm.BE
+	toBig := in.OpCode.Endianness() == asm.BE
 	reverse := in.OpCode.Class() == asm.ALU64Class || toBig == hostLittleEndian
 	switch in.Constant {
 	case 16:
