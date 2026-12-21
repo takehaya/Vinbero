@@ -740,13 +740,16 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]
 	if reason == "" && split {
 		reason = splitACsReason
 	}
+	// The tc path needs the next hops resolved just the same. The devmaps go
+	// first: keeping a next hop may wait on netlink, and the old devmaps
+	// still send to the BD's old members.
 	if reason != "" {
+		err := s.clearBDLocked(bdID, reason)
 		s.keepNeighsLocked(bdID, slots, seen)
-		return nil, s.clearBDLocked(bdID, reason)
+		return nil, err
 	}
-	// A build that fails puts the BD on the tc path, which needs the next
-	// hops resolved just the same.
 	fail := func(err error) (*bdBuild, error) {
+		_ = s.withdrawDevmapsLocked(bdID) // failBDLocked does it again and reports
 		s.keepNeighsLocked(bdID, slots, seen)
 		return nil, s.failBDLocked(bdID, err)
 	}
@@ -1001,16 +1004,7 @@ func (s *BumDevmapSync) keepOneNeigh(bd, index uint16, up BumUplink, seen map[st
 // clearBDLocked removes the BD's devmaps. reason, when set, says why an
 // xdp-mode BD cannot run in xdp mode (it then takes the tc path).
 func (s *BumDevmapSync) clearBDLocked(bdID uint16, reason string) error {
-	key := uint32(bdID)
-	var errs []error
-	for _, m := range []*ebpf.Map{s.objs.BumFloodMap, s.objs.BumLocalMap} {
-		if err := m.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := s.objs.BumSlotsMap.Update(key, &BpfBumSlots{}, ebpf.UpdateAny); err != nil {
-		errs = append(errs, err)
-	}
+	errs := s.withdrawDevmapsLocked(bdID)
 	s.noteServedLocked(bdID, reason)
 	delete(s.built, bdID)
 	if reason == "" { // no xdp-mode BD left to retry the slots of
@@ -1030,6 +1024,22 @@ func (s *BumDevmapSync) clearBDLocked(bdID uint16, reason string) error {
 	}
 	delete(s.failed, bdID)
 	return nil
+}
+
+// withdrawDevmapsLocked takes the BD's devmaps out of the outer maps and
+// empties its slot set, so that its BUM takes the tc path.
+func (s *BumDevmapSync) withdrawDevmapsLocked(bdID uint16) []error {
+	key := uint32(bdID)
+	var errs []error
+	for _, m := range []*ebpf.Map{s.objs.BumFloodMap, s.objs.BumLocalMap} {
+		if err := m.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	if err := s.objs.BumSlotsMap.Update(key, &BpfBumSlots{}, ebpf.UpdateAny); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
 }
 
 // bumTxGrace outlasts any NAPI poll in flight when an uplink joins

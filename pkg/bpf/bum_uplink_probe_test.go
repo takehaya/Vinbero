@@ -1093,7 +1093,12 @@ func TestBumFailedBuildClearsAndRetries(t *testing.T) {
 	}, zap.New(core))
 	s.retryPoll = 5 * time.Millisecond
 	var kept []string
-	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error { kept = append(kept, neighKey(ifindex, ip)); return nil })
+	staleAtKeep := false // a devmap still in while a next hop is kept, which may wait on netlink
+	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error {
+		kept = append(kept, neighKey(ifindex, ip))
+		staleAtKeep = staleAtKeep || devmapInstalled(h, bumTestBD)
+		return nil
+	})
 	h.bumAC(ifA)
 	h.bumAC(ifB)
 	createFloodPeer(t, h, 0)
@@ -1103,6 +1108,7 @@ func TestBumFailedBuildClearsAndRetries(t *testing.T) {
 	if _, ok := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[ifB]; !ok {
 		t.Fatal("the AC is not in the first devmap")
 	}
+	staleAtKeep = false
 
 	// ifB leaves the BD, and the devmaps of the rebuild cannot be made.
 	if err := h.objs.HeadendL2Map.Delete(&HeadendL2Key{Ifindex: ifB, VlanId: 100}); err != nil {
@@ -1115,6 +1121,9 @@ func TestBumFailedBuildClearsAndRetries(t *testing.T) {
 	}
 	if want := []string{neighKey(up, net.ParseIP("fd00::1"))}; !slices.Equal(kept, want) {
 		t.Errorf("kept %v resolved for the tc path after the build failed, want %v", kept, want)
+	}
+	if staleAtKeep {
+		t.Error("the devmaps of the old members were still in while the next hops were kept")
 	}
 	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD); got != nil {
 		t.Errorf("the devmap of the old members is still in after the build failed: %v", got)
@@ -1135,6 +1144,49 @@ func TestBumFailedBuildClearsAndRetries(t *testing.T) {
 	got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)
 	if _, ok := got[ifA]; !ok || len(got) != 2 || got[BumSlotKeyBase].Ifindex != up {
 		t.Errorf("flood devmap after the retry = %v, want %d and the slot", got, ifA)
+	}
+}
+
+// devmapInstalled reports whether bd has a flood or local devmap installed.
+func devmapInstalled(h *xdpTestHelper, bd uint16) bool {
+	var id uint32
+	return h.objs.BumFloodMap.Lookup(uint32(bd), &id) == nil || h.objs.BumLocalMap.Lookup(uint32(bd), &id) == nil
+}
+
+// A BD that its ACs split puts on the tc path loses its devmaps before its
+// next hops are kept: keeping one may wait on netlink, and the old devmaps
+// still send to the BD's old members.
+func TestBumSplitWithdrawsTheDevmapsFirst(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upB := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2")
+	ifA, ifB := dummyIfindex(t, "bumw-a"), dummyIfindex(t, "bumw-b")
+	split := false
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		if split && q.AC == max(ifA, ifB) {
+			return BumUplink{Ifindex: upB, Nexthop: net.ParseIP("fd00:b::2")}, nil
+		}
+		return BumUplink{Ifindex: upA, Nexthop: net.ParseIP("fd00:a::2")}, nil
+	}, zap.NewNop())
+	staleAtKeep := false
+	s.SetNeighKeeper(func(uint32, net.IP) error {
+		staleAtKeep = staleAtKeep || devmapInstalled(h, bumTestBD)
+		return nil
+	})
+	h.bumAC(ifA)
+	h.bumAC(ifB)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	if !devmapInstalled(h, bumTestBD) {
+		t.Fatal("no devmap for ACs that agree")
+	}
+	split, staleAtKeep = true, false
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	if staleAtKeep || devmapInstalled(h, bumTestBD) {
+		t.Errorf("devmap in while the next hops were kept: %v, after: %v", staleAtKeep, devmapInstalled(h, bumTestBD))
 	}
 }
 
