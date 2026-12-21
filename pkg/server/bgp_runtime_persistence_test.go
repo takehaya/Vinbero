@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,8 @@ import (
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
@@ -318,6 +321,39 @@ func (c canonicalFakeAdvertiser) CanonicalRD(rd string) (string, error) {
 	return rd, nil
 }
 
+type statefulSRPolicyCtrl struct {
+	local map[srPolicyLocalKey]bgp.SRPolicy
+}
+
+func newStatefulSRPolicyCtrl() *statefulSRPolicyCtrl {
+	return &statefulSRPolicyCtrl{local: make(map[srPolicyLocalKey]bgp.SRPolicy)}
+}
+
+func (f *statefulSRPolicyCtrl) ApplyLocalSRPolicy(p bgp.SRPolicy, withdraw bool) {
+	k := srPolicyLocalKey{color: p.Color, endpoint: p.Endpoint}
+	if withdraw {
+		delete(f.local, k)
+		return
+	}
+	f.local[k] = p
+}
+
+func (f *statefulSRPolicyCtrl) ApplyLocalSRPolicyCapped(p bgp.SRPolicy, max uint32) error {
+	k := srPolicyLocalKey{color: p.Color, endpoint: p.Endpoint}
+	if _, exists := f.local[k]; !exists && max > 0 && uint32(len(f.local)) >= max {
+		return errors.New("limit reached")
+	}
+	f.local[k] = p
+	return nil
+}
+
+func (f *statefulSRPolicyCtrl) ListSRPolicies() []apply.SRPolicySnapshot { return nil }
+
+func (f *statefulSRPolicyCtrl) HasLocalSRPolicy(color uint32, endpoint netip.Addr) bool {
+	_, ok := f.local[srPolicyLocalKey{color: color, endpoint: endpoint}]
+	return ok
+}
+
 func TestUnrestoredRecordsSurviveUnrelatedWritesAndCanonicalRDWithdraw(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	res, err := netresource.NewResourceManager(path, zap.NewNop())
@@ -325,15 +361,18 @@ func TestUnrestoredRecordsSurviveUnrelatedWritesAndCanonicalRDWithdraw(t *testin
 		t.Fatal(err)
 	}
 
-	// SrPolicy: cap=1 leaves 2nd policy unrestored; unrelated update must preserve both.
-	ctrl := &fakeSRPolicyCtrl{}
+	// SrPolicy: cap=1 genuinely rejects 2nd policy into sp.unrestored; unrelated update preserves both.
+	ctrl := newStatefulSRPolicyCtrl()
 	adv := &fakeSRPolicyAdv{}
 	sp := NewSrPolicyServer(ctrl, adv, "2001:db8:ff::1", 1)
 	sp.SetStore(res)
-	_ = sp.Restore(context.Background(), []netresource.ManagedSrPolicy{
+	rerr := sp.Restore(context.Background(), []netresource.ManagedSrPolicy{
 		{Color: 100, Endpoint: "fd00:2::1", Segments: []string{"fd00:10::1"}},
 		{Color: 200, Endpoint: "fd00:2::2", Segments: []string{"fd00:10::2"}},
 	})
+	if rerr == nil || len(sp.unrestored) != 1 || len(ctrl.local) != 1 {
+		t.Fatalf("expected cap=1 to leave 1 unrestored: err=%v unrestored=%d local=%d", rerr, len(sp.unrestored), len(ctrl.local))
+	}
 	if resp, err := sp.SrPolicyUpdate(context.Background(), connect.NewRequest(&v1.SrPolicyUpdateRequest{
 		Policies: []*v1.SrPolicyDef{{Color: 100, Endpoint: "fd00:2::1", Segments: []string{"fd00:10::9"}}},
 	})); err != nil || len(resp.Msg.Errors) != 0 {
@@ -343,22 +382,40 @@ func TestUnrestoredRecordsSurviveUnrelatedWritesAndCanonicalRDWithdraw(t *testin
 		t.Fatalf("unrestored SR policy was wiped on unrelated write: got %+v", got)
 	}
 
-	// SrPolicyDelete failing WithdrawPolicy must keep local policy & record intact.
-	adv.err = errors.New("gobgp withdraw failed")
-	beforeApplied := len(ctrl.applied)
+	// Deleting an unrestored policy succeeds and removes it from state.json.
 	if resp, err := sp.SrPolicyDelete(context.Background(), connect.NewRequest(&v1.SrPolicyDeleteRequest{
-		Keys: []*v1.SrPolicyKey{{Color: 100, Endpoint: "fd00:2::1"}},
-	})); err != nil || len(resp.Msg.Errors) != 1 {
-		t.Fatalf("expected withdraw failure error, got err=%v opErrs=%v", err, resp.Msg.Errors)
+		Keys: []*v1.SrPolicyKey{{Color: 200, Endpoint: "fd00:2::2"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("delete unrestored SR policy: err=%v opErrs=%v", err, resp.Msg.Errors)
 	}
-	if len(ctrl.applied) != beforeApplied || len(res.RuntimeSrPolicies()) != 2 {
-		t.Fatalf("local SR Policy or record removed despite WithdrawPolicy error: applied=%d/%d saved=%d", len(ctrl.applied), beforeApplied, len(res.RuntimeSrPolicies()))
+	if got := res.RuntimeSrPolicies(); len(got) != 1 || got[0].Color != 100 {
+		t.Fatalf("state.json after deleting unrestored policy = %+v, want only color=100", got)
 	}
 
-	// BgpRouteServer: canonical RD advertise + withdraw clears state.json.
+	// SrPolicyDelete failing WithdrawPolicy must keep local policy & state.json record intact.
+	withdrawErr := errors.New("gobgp withdraw failed")
+	adv.err = withdrawErr
+	respDel, err := sp.SrPolicyDelete(context.Background(), connect.NewRequest(&v1.SrPolicyDeleteRequest{
+		Keys: []*v1.SrPolicyKey{{Color: 100, Endpoint: "fd00:2::1"}},
+	}))
+	if err != nil || len(respDel.Msg.Errors) != 1 || !strings.Contains(respDel.Msg.Errors[0].Reason, withdrawErr.Error()) {
+		t.Fatalf("expected withdraw failure error, got err=%v opErrs=%v", err, respDel.Msg.Errors)
+	}
+	if !ctrl.HasLocalSRPolicy(100, netip.MustParseAddr("fd00:2::1")) || len(res.RuntimeSrPolicies()) != 1 {
+		t.Fatalf("local SR Policy or record lost on WithdrawPolicy error: inCtrl=%v saved=%d",
+			ctrl.HasLocalSRPolicy(100, netip.MustParseAddr("fd00:2::1")), len(res.RuntimeSrPolicies()))
+	}
+
+	// BgpRouteServer: canonical RD withdraw + mismatched unicast family guard + cross-service conflict.
 	fa := canonicalFakeAdvertiser{fakeAdvertiser: &fakeAdvertiser{}}
-	bs := NewBgpRouteServer(fa, nil, nil, nil, nil, nil)
+	fm := &fakeMUPController{}
+	bs := NewBgpRouteServer(fa, nil, nil, fm, nil, nil)
 	bs.SetStore(res)
+	ms := NewMupServer(fm, "2001:db8:ff::1", 0, nil, nil)
+	ms.SetStore(res)
+	ms.SetConflictCheck(bs.HasMupRoute)
+	bs.SetMupConflictCheck(ms.HasRoute)
+
 	if resp, err := bs.BgpAdvertiseVpn(context.Background(), connect.NewRequest(&v1.BgpAdvertiseVpnRequest{
 		Routes: []*v1.BgpVpnRoute{{Family: "vpnv4", Prefix: "10.0.0.5/24", Rd: "065000:0001", RouteTargets: []string{"65000:1"}, Srv6Sid: "fd00:1:1:10::", NextHop: "2001:db8::1"}},
 	})); err != nil || len(resp.Msg.Errors) != 0 {
@@ -371,6 +428,33 @@ func TestUnrestoredRecordsSurviveUnrelatedWritesAndCanonicalRDWithdraw(t *testin
 	}
 	if got := res.RuntimeBgpRoutes(); got != nil {
 		t.Fatalf("canonical RD withdraw left persisted record: %+v", got)
+	}
+
+	// Mismatched unicast family withdraw must fail and leave saved IPv6 route untouched.
+	if resp, err := bs.BgpAdvertiseUnicast(context.Background(), connect.NewRequest(&v1.BgpAdvertiseUnicastRequest{
+		Routes: []*v1.BgpUnicastRoute{{Prefix: "2001:db8:5::/48", NextHop: "2001:db8::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseUnicast: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := bs.BgpWithdraw(context.Background(), connect.NewRequest(&v1.BgpWithdrawRequest{
+		Keys: []*v1.BgpRouteKey{{Family: "ipv4_unicast", Prefix: "2001:db8:5::/48"}},
+	})); err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("expected family mismatch error, got err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	if got := res.RuntimeBgpRoutes(); got == nil || len(got.Unicast) != 1 {
+		t.Fatalf("mismatched family withdraw deleted saved IPv6 unicast route: %+v", got)
+	}
+
+	// Cross-service MUP conflict rejected before touching GoBGP.
+	if resp, err := ms.MupCreate(context.Background(), connect.NewRequest(&v1.MupCreateRequest{
+		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.50", Srv6Sid: "fd00:1:1:50::"}},
+	})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("MupCreate: %v %v", err, resp.Msg.Errors)
+	}
+	if resp, err := bs.BgpAdvertiseMup(context.Background(), connect.NewRequest(&v1.BgpAdvertiseMupRequest{
+		Routes: []*v1.BgpMupRoute{{RouteType: "dsd", Rd: "65000:1", Address: "192.0.2.50", Srv6Sid: "fd00:1:1:51::", NextHop: "2001:db8::1"}},
+	})); err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("expected cross-service MUP conflict error, got err=%v opErrs=%v", err, resp.Msg.Errors)
 	}
 }
 

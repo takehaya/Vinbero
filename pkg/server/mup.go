@@ -55,17 +55,18 @@ func mupKeyFor(mr bgp.MUPRoute) mupLocalKey {
 // node's local BGP MUP routes (SAFI 85) and tracks them in memory and in the
 // optional state store so MupList and restarts preserve them.
 type MupServer struct {
-	opMu        sync.Mutex
-	mu          sync.Mutex
-	maxRoutes   uint32
-	advertiser  bgp.MUPController
-	nextHop     string
-	vrfBindings *vrfbgp.Manager
-	locators    *locator.Manager
-	layout      mupSIDLayout
-	store       MupRouteStore
-	routes      map[mupLocalKey]bgp.MUPRoute
-	unrestored  []netresource.ManagedMupRoute
+	opMu          sync.Mutex
+	mu            sync.Mutex
+	maxRoutes     uint32
+	advertiser    bgp.MUPController
+	nextHop       string
+	vrfBindings   *vrfbgp.Manager
+	locators      *locator.Manager
+	layout        mupSIDLayout
+	store         MupRouteStore
+	routes        map[mupLocalKey]bgp.MUPRoute
+	unrestored    []netresource.ManagedMupRoute
+	conflictCheck func(mupLocalKey) bool
 }
 
 func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *MupServer {
@@ -83,6 +84,29 @@ func (s *MupServer) SetStore(store MupRouteStore) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.store = store
+}
+
+func (s *MupServer) SetConflictCheck(fn func(mupLocalKey) bool) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.conflictCheck = fn
+}
+
+func (s *MupServer) HasRoute(key mupLocalKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.routes[key]; ok {
+		return true
+	}
+	for _, rec := range s.unrestored {
+		if mr, err := parseManagedMUPRoute(rec); err == nil {
+			mr.RD = canonicalizeRD(s.advertiser, mr.RD)
+			if mupKeyFor(mr) == key {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Restore re-originates saved local MUP routes at daemon startup without
@@ -231,6 +255,9 @@ func (s *MupServer) upsertOne(ctx context.Context, r *v1.BgpMupRoute) error {
 	defer s.opMu.Unlock()
 
 	key := mupKeyFor(mr)
+	if s.conflictCheck != nil && s.conflictCheck(key) {
+		return fmt.Errorf("MUP route %s is already advertised by BgpRouteService", mupRouteID(r))
+	}
 	if err := s.checkCapLocked(key); err != nil {
 		return err
 	}

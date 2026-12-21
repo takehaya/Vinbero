@@ -176,6 +176,10 @@ func (s *Server) initBGPRuntimeServers() {
 		s.srPolicySrv.SetStore(s.resMgr)
 		s.mupSrv.SetStore(s.resMgr)
 	}
+	s.mupSrv.SetConflictCheck(s.bgpRouteSrv.HasMupRoute)
+	s.bgpRouteSrv.SetMupConflictCheck(s.mupSrv.HasRoute)
+	s.srPolicySrv.SetConflictCheck(s.bgpRouteSrv.HasSrPolicy)
+	s.bgpRouteSrv.SetSrPolicyConflictCheck(s.srPolicySrv.HasAdvertisedPolicy)
 }
 
 // VrfManager returns the first-class VRF manager (ingress facet) so the daemon

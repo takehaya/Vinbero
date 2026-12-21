@@ -42,14 +42,15 @@ type srPolicyController interface {
 // read-only (visible in List, rejected by Update/Delete). A local policy whose
 // advertise flag is set is also originated into BGP (SAFI 73) via advertiser.
 type SrPolicyServer struct {
-	mu          sync.Mutex
-	ctrl        srPolicyController
-	advertiser  bgp.SRPolicyController
-	nextHop     string
-	maxPolicies uint32
-	store       SrPolicyStore
-	saved       map[srPolicyLocalKey]netresource.ManagedSrPolicy
-	unrestored  []netresource.ManagedSrPolicy
+	mu            sync.Mutex
+	ctrl          srPolicyController
+	advertiser    bgp.SRPolicyController
+	nextHop       string
+	maxPolicies   uint32
+	store         SrPolicyStore
+	saved         map[srPolicyLocalKey]netresource.ManagedSrPolicy
+	unrestored    []netresource.ManagedSrPolicy
+	conflictCheck func(bgp.SRPolicyKey) bool
 }
 
 func NewSrPolicyServer(ctrl srPolicyController, advertiser bgp.SRPolicyController, nextHop string, maxPolicies uint32) *SrPolicyServer {
@@ -66,6 +67,27 @@ func (s *SrPolicyServer) SetStore(store SrPolicyStore) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.store = store
+}
+
+func (s *SrPolicyServer) SetConflictCheck(fn func(bgp.SRPolicyKey) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conflictCheck = fn
+}
+
+func (s *SrPolicyServer) HasAdvertisedPolicy(color uint32, endpoint netip.Addr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := srPolicyLocalKey{color: color, endpoint: endpoint}
+	if rec, ok := s.saved[key]; ok && rec.Advertise {
+		return true
+	}
+	for _, rec := range s.unrestored {
+		if ep, err := netip.ParseAddr(rec.Endpoint); err == nil && rec.Color == color && ep == endpoint && rec.Advertise {
+			return true
+		}
+	}
+	return false
 }
 
 // Restore re-installs saved local SR Policies (and re-originates advertised
@@ -128,6 +150,9 @@ func (s *SrPolicyServer) upsertOne(ctx context.Context, def *v1.SrPolicyDef) err
 
 	key := srPolicyLocalKey{color: p.Color, endpoint: p.Endpoint}
 	prev, hadPrev := s.saved[key]
+	if def.GetAdvertise() && s.conflictCheck != nil && s.conflictCheck(srPolicyAdvertiseKey(p)) {
+		return fmt.Errorf("SR Policy %s (dist=0) is already advertised by BgpRouteService", srPolicyTrigger(p.Color, p.Endpoint.String()))
+	}
 
 	if err := s.ctrl.ApplyLocalSRPolicyCapped(p, s.maxPolicies); err != nil {
 		return fmt.Errorf("SR Policy limit reached (sr_policy_max_policies=%d)", s.maxPolicies)
@@ -177,6 +202,15 @@ func (s *SrPolicyServer) persistLocked() error {
 	}
 	out = append(out, s.unrestored...)
 	return s.store.SaveRuntimeSrPolicies(out)
+}
+
+func hasUnrestoredSrPolicy(in []netresource.ManagedSrPolicy, key srPolicyLocalKey) bool {
+	for _, rec := range in {
+		if ep, err := netip.ParseAddr(rec.Endpoint); err == nil && rec.Color == key.color && ep == key.endpoint {
+			return true
+		}
+	}
+	return false
 }
 
 func dropUnrestoredSrPolicy(in []netresource.ManagedSrPolicy, key srPolicyLocalKey) []netresource.ManagedSrPolicy {
@@ -280,28 +314,37 @@ func (s *SrPolicyServer) deleteOne(ctx context.Context, key *v1.SrPolicyKey) err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.ctrl.HasLocalSRPolicy(key.GetColor(), endpoint) {
-		return errors.New("no local SR Policy for this color/endpoint (BGP-learned policies are read-only)")
-	}
 	k := srPolicyLocalKey{color: key.GetColor(), endpoint: endpoint}
-	lp := apply.LocalSRPolicy(key.GetColor(), endpoint, nil, 0)
-	if s.advertiser != nil {
-		if err := s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(lp)); err != nil {
-			return err
-		}
+	inCtrl := s.ctrl.HasLocalSRPolicy(key.GetColor(), endpoint)
+	inUnrestored := hasUnrestoredSrPolicy(s.unrestored, k)
+	if !inCtrl && !inUnrestored {
+		return errors.New("no local SR Policy for this color/endpoint (BGP-learned policies are read-only)")
 	}
 	prev, hadPrev := s.saved[k]
 	prevUnrestored := s.unrestored
 	s.unrestored = dropUnrestoredSrPolicy(s.unrestored, k)
-	if hadPrev || len(s.unrestored) != len(prevUnrestored) {
+	if hadPrev || inUnrestored {
 		delete(s.saved, k)
 		if err := s.persistLocked(); err != nil {
 			s.unrestored = prevUnrestored
 			if hadPrev {
 				s.saved[k] = prev
-				if prevPolicy, perr := localSRPolicyFromRecord(prev); perr == nil && prev.Advertise {
-					_ = s.syncAdvertise(ctx, true, prevPolicy)
-				}
+			}
+			return err
+		}
+	}
+	if !inCtrl {
+		return nil
+	}
+	lp := apply.LocalSRPolicy(key.GetColor(), endpoint, nil, 0)
+	if s.advertiser != nil {
+		if err := s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(lp)); err != nil {
+			s.unrestored = prevUnrestored
+			if hadPrev {
+				s.saved[k] = prev
+			}
+			if rbErr := s.persistLocked(); rbErr != nil {
+				return errors.Join(err, fmt.Errorf("re-persist SR Policy after withdraw failure: %w", rbErr))
 			}
 			return err
 		}

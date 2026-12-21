@@ -24,15 +24,17 @@ import (
 // bgp.MUPController. Each is nil when vinberod runs without --bgp-enabled;
 // every RPC then fails with FailedPrecondition.
 type BgpRouteServer struct {
-	advertiser  bgp.RouteAdvertiser
-	srPolicy    bgp.SRPolicyController
-	evpn        bgp.EVPNController
-	mup         bgp.MUPController
-	vrfBindings *vrfbgp.Manager
-	locators    *locator.Manager
-	layout      mupSIDLayout
-	opMu        sync.Mutex
-	persist     *bgpRoutePersistence
+	advertiser            bgp.RouteAdvertiser
+	srPolicy              bgp.SRPolicyController
+	evpn                  bgp.EVPNController
+	mup                   bgp.MUPController
+	vrfBindings           *vrfbgp.Manager
+	locators              *locator.Manager
+	layout                mupSIDLayout
+	opMu                  sync.Mutex
+	persist               *bgpRoutePersistence
+	mupConflictCheck      func(mupLocalKey) bool
+	srPolicyConflictCheck func(uint32, netip.Addr) bool
 }
 
 func NewBgpRouteServer(advertiser bgp.RouteAdvertiser, srPolicy bgp.SRPolicyController, evpn bgp.EVPNController, mup bgp.MUPController, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *BgpRouteServer {
@@ -179,6 +181,13 @@ func (s *BgpRouteServer) withdrawOneRoute(ctx context.Context, k *v1.BgpRouteKey
 	defer s.opMu.Unlock()
 	normPrefix := canonicalPrefix(k.GetPrefix())
 	if fam == bgp.FamilyIPv4Unicast || fam == bgp.FamilyIPv6Unicast {
+		p, perr := netip.ParsePrefix(k.GetPrefix())
+		if perr != nil {
+			return fmt.Errorf("invalid prefix %q: %w", k.GetPrefix(), perr)
+		}
+		if (fam == bgp.FamilyIPv4Unicast && !p.Addr().Is4()) || (fam == bgp.FamilyIPv6Unicast && !p.Addr().Is6()) {
+			return fmt.Errorf("prefix %s does not match family %s", k.GetPrefix(), fam)
+		}
 		matchUni := func(u netresource.ManagedBgpUnicastRoute) bool {
 			return canonicalPrefix(u.Prefix) == normPrefix
 		}
@@ -244,6 +253,9 @@ func (s *BgpRouteServer) advertiseOneSrPolicy(ctx context.Context, p *v1.BgpSrPo
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	if p.GetDistinguisher() == 0 && s.srPolicyConflictCheck != nil && s.srPolicyConflictCheck(policy.Color, policy.Endpoint) {
+		return fmt.Errorf("SR Policy color=%d endpoint=%s (dist=0) is already advertised by SrPolicyService", policy.Color, policy.Endpoint)
+	}
 	if err := s.srPolicy.PushPolicy(ctx, policy); err != nil {
 		return err
 	}
