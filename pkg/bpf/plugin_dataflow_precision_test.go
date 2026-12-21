@@ -184,15 +184,16 @@ func TestPluginFlow_NumberStoredAtUnknownPlace(t *testing.T) {
 }
 
 // A helper whose output is of one size, such as the u32 of bpf_check_mtu,
-// writes that many bytes and leaves a pointer spilled beside them.
+// writes that many bytes and leaves a pointer spilled beside them. The pointer
+// is spilled last, so that only the helper can overwrite it.
 func TestPluginFlow_FixedSizeHelperOutput(t *testing.T) {
 	prog := func(mtuLen int16) *ebpf.ProgramSpec {
 		return plugin(concat(
 			asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1)},
 			lookupKeyAt(asm.R6, "plugin_counter_map", "out", -16),
 			asm.Instructions{
+				asm.StoreImm(asm.RFP, -12, 0, asm.Word),
 				asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
-				asm.StoreImm(asm.RFP, mtuLen, 0, asm.Word),
 				asm.Mov.Reg(asm.R1, asm.R9),
 				asm.Mov.Imm(asm.R2, 0),
 				asm.Mov.Reg(asm.R3, asm.RFP),
@@ -665,6 +666,101 @@ func TestPluginFlow_BloomPeekKeepsTheStack(t *testing.T) {
 	}
 	if err := validateWithMaps(prog, map[string]ebpf.MapType{"seen": ebpf.Queue}); !errors.Is(err, ErrPluginIntegrityMapWrite) {
 		t.Errorf("queue: want the store into tailcall_ctx_map refused, got %v", err)
+	}
+}
+
+// A peek or pop on a queue writes as many bytes as the queue's values have,
+// and leaves a pointer spilled above them; with values that reach the pointer
+// the store through it is not resolved.
+func TestPluginFlow_QueueOutputHasValueSize(t *testing.T) {
+	prog := plugin(concat(
+		lookupKeyAt(asm.R6, "plugin_counter_map", "out", -16),
+		asm.Instructions{
+			clearSlot(-16),
+			asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
+			asm.LoadMapPtr(asm.R1, 0).WithReference("jobs"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -16),
+			asm.FnMapPopElem.Call(),
+			asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+		}))
+	for _, tc := range []struct {
+		size uint32
+		ok   bool
+	}{{4, true}, {8, true}, {12, false}, {0, false}} {
+		spec := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{
+				"plugin_counter_map": {Name: "plugin_counter_map"},
+				"jobs":               {Name: "jobs", Type: ebpf.Queue, ValueSize: tc.size},
+			},
+			Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+		}
+		_, err := ValidatePluginCollection(spec, "flow", roSet())
+		if (err == nil) != tc.ok {
+			t.Errorf("values of %d bytes: accepted = %v, want %v (%v)", tc.size, err == nil, tc.ok, err)
+		}
+	}
+}
+
+// A pointer that a __noinline function stores through an out-parameter into
+// a slot the caller never wrote is that pointer after a NULL check: what the
+// slot held before is a number to the kernel.
+func TestPluginFlow_OutParameterIntoUnwrittenSlot(t *testing.T) {
+	prog := func(mapName string) *ebpf.ProgramSpec {
+		return plugin(asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.RFP),
+			asm.Add.Imm(asm.R1, -8),
+			callToSymbol("fill"),
+			asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+			asm.JEq.Imm(asm.R3, 0, "out"),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+		}, asm.Instructions{
+			asm.Mov.Reg(asm.R6, asm.R1).WithSymbol("fill"),
+			clearSlot(-8),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -8),
+			asm.FnMapLookupElem.Call(),
+			asm.StoreMem(asm.R6, 0, asm.R0, asm.DWord),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		})
+	}
+	wantAccepted(t, prog("plugin_counter_map"))
+	wantRefused(t, prog("tailcall_ctx_map"), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+}
+
+// A kfunc whose prototype returns an integer gives a number, also one stored
+// to the stack where the analysis does not know, which leaves a pointer
+// spilled elsewhere resolved.
+func TestPluginFlow_KfuncNumberStoredAtUnknownPlace(t *testing.T) {
+	u64 := &btf.Int{Name: "u64", Size: 8}
+	prog := plugin(concat(
+		asm.Instructions{asm.Mov.Reg(asm.R9, asm.R1)},
+		lookupKeyAt(asm.R6, "plugin_counter_map", "out", -8),
+		asm.Instructions{
+			asm.StoreMem(asm.RFP, -8, asm.R6, asm.DWord),
+			kfuncCall("count_it"),
+			asm.LoadMem(asm.R8, asm.R9, 4, asm.Word),
+			asm.And.Imm(asm.R8, 1),
+			asm.LSh.Imm(asm.R8, 3),
+			asm.Mov.Reg(asm.R7, asm.RFP),
+			asm.Add.Imm(asm.R7, -32),
+			asm.Add.Reg(asm.R7, asm.R8),
+			asm.StoreMem(asm.R7, 0, asm.R0, asm.DWord),
+			asm.LoadMem(asm.R3, asm.RFP, -8, asm.DWord),
+			asm.StoreImm(asm.R3, 0, 1, asm.Word),
+		}))
+	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{"plugin_counter_map": {Name: "plugin_counter_map"}},
+		Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+		Types: buildBTFSpec(t, []btf.Type{
+			&btf.Func{Name: "count_it", Type: &btf.FuncProto{Return: u64}, Linkage: btf.ExternFunc},
+		}),
+	}
+	if _, err := ValidatePluginCollection(spec, "flow", roSet()); err != nil {
+		t.Errorf("rejected: %v", err)
 	}
 }
 

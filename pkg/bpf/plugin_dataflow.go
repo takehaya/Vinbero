@@ -107,9 +107,12 @@ func (f *pluginFlow) updateSlots(st *flowState, first int, change func(i int, o 
 	return true
 }
 
+// slot returns what slot i of the frame holds. A slot that the function did
+// not write to holds what an earlier call left there, which the kernel reads
+// back as a number.
 func (st *flowState) slot(i int) origin {
 	if st.slots == nil {
-		return otherValue
+		return scalarValue
 	}
 	return st.slots[i]
 }
@@ -1366,7 +1369,7 @@ func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 		}
 		for r := asm.R1; r <= asm.R5; r++ {
 			if written.has(r) && (st.regs[r].stack != noStack || st.regs[r].unknown()) {
-				f.overwrite(st, fn, st.regs[r], helperOutputSize(in, r, st))
+				f.overwrite(st, fn, st.regs[r], f.outputSize(in, r, st))
 			}
 		}
 		f.applyCallbackWrites(in, fn, st)
@@ -1380,7 +1383,7 @@ func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 func callReturn(in *asm.Instruction, coll *ebpf.CollectionSpec, st *flowState) origin {
 	if in.IsKfuncCall() {
 		if kfuncReturnsNumber(in.Reference(), coll) {
-			return otherValue
+			return scalarValue
 		}
 		return unknownValue
 	}

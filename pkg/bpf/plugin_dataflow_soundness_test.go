@@ -514,8 +514,10 @@ func (m *flowMachine) swap(in *asm.Instruction, v flowValue) flowValue {
 	if v.kind != flowScalar {
 		return m.anyNumber()
 	}
+	// BPF_TO_BE is bit 0x08 of the opcode, read here from the raw byte and
+	// not through cilium/ebpf's accessors that the analysis uses.
 	var order binary.ByteOrder = binary.LittleEndian
-	if in.OpCode.Source() == asm.RegSource {
+	if uint8(in.OpCode)&0x08 != 0 {
 		order = binary.BigEndian
 	}
 	if in.OpCode.Class() == asm.ALU64Class {
@@ -853,6 +855,29 @@ func sameFlowState(a, b flowState) bool {
 	return a.regs == b.regs && *as == *bs
 }
 
+// sameAcross is sameFlowState for the states a of the analysis fa and b of
+// fb: their stack sets are numbered by each analysis, and compared by the
+// places they hold.
+func sameAcross(fa *pluginFlow, a flowState, fb *pluginFlow, b flowState) bool {
+	same := func(x, y origin) bool {
+		px, kx := fa.stacks.places(x.stack)
+		py, ky := fb.stacks.places(y.stack)
+		x.stack, y.stack = noStack, noStack
+		return x == y && kx == ky && slices.Equal(px, py)
+	}
+	for r := range a.regs {
+		if !same(a.regs[r], b.regs[r]) {
+			return false
+		}
+	}
+	for i := range flowStackSlots {
+		if !same(a.slot(i), b.slot(i)) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 	const programs = 3000
 	refused, steps, precise := 0, 0, 0
@@ -901,7 +926,7 @@ func TestPluginFlow_CoversEveryExecution(t *testing.T) {
 			t.Fatalf("seed %d: the second analysis failed: %v", seed, err)
 		}
 		for i, st := range flowStates(again) {
-			if !sameFlowState(st, states[i]) {
+			if !sameAcross(again, st, f, states[i]) {
 				t.Fatalf("seed %d: the second analysis differs at instruction #%d", seed, i)
 			}
 		}

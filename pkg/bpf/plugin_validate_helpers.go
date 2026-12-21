@@ -63,6 +63,48 @@ type helperOutput struct {
 	arg asm.Register
 }
 
+// outputSize is helperOutputSize, and for the value that bpf_map_peek_elem or
+// bpf_map_pop_elem writes, the value size of the queue or stack map.
+func (f *pluginFlow) outputSize(in *asm.Instruction, r asm.Register, st *flowState) int64 {
+	size := helperOutputSize(in, r, st)
+	if size >= 0 || r != asm.R2 || !in.IsBuiltinCall() {
+		return size
+	}
+	switch asm.BuiltinFunc(in.Constant) {
+	case asm.FnMapPeekElem, asm.FnMapPopElem:
+		return f.queueValueSize(st.regs[asm.R1])
+	}
+	return size
+}
+
+// queueValueSize returns the largest value size of the queue and stack maps
+// that the map argument m may be, or -1 when that is not known. A pointer with
+// the bit of a map-in-map is one of its inner maps. The kernel refuses a peek
+// or pop on any other type, and a Bloom filter's peek only reads.
+func (f *pluginFlow) queueValueSize(m origin) int64 {
+	if m.unknown() || m.maps == 0 || f.coll == nil {
+		return -1
+	}
+	size := int64(-1)
+	for _, name := range f.mapNames(m) {
+		spec := f.coll.Maps[name]
+		if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+			spec = spec.InnerMap
+		}
+		if spec == nil {
+			return -1
+		}
+		if spec.Type != ebpf.Queue && spec.Type != ebpf.Stack {
+			continue
+		}
+		if spec.ValueSize == 0 {
+			return -1 // not given, and no map the kernel creates
+		}
+		size = max(size, int64(spec.ValueSize))
+	}
+	return size
+}
+
 // helperOutputSize returns how many bytes the helper call in writes through
 // argument r, or -1 when that is not known: its length argument is not a
 // constant, or the helper has none.
