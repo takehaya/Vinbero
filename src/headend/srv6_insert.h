@@ -40,12 +40,12 @@ static __always_inline int do_h_insert_impl(
 {
     int srh_entries = reduced ? entry->num_segments : entry->num_segments + 1;
     if (srh_entries > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     int srh_len = 8 + (16 * srh_entries);
 
     if (bpf_xdp_adjust_head(ctx, -srh_len))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -63,7 +63,7 @@ static __always_inline int do_h_insert_impl(
     // Restore L2 headers (Eth + VLAN)
     __builtin_memcpy(new_eth, saved_eth, sizeof(struct ethhdr));
     if (restore_vlan_tags(saved_vlan, (void *)new_eth, data_end, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // Restore and modify IPv6 header
     __builtin_memcpy(new_ip6h, saved_ip6h, sizeof(struct ipv6hdr));
@@ -93,12 +93,12 @@ static __always_inline int do_h_insert_impl(
         ret = copy_segments_to_srh(srh_segments + 16, data_end,
                                     entry->segments, entry->num_segments);
     if (ret != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // FIB lookup and redirect
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, new_ip6h, new_eth, &ifindex, vrf_id);
-    return fib_result_to_xdp_action(fib_result, ifindex);
+    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, 1);
 }
 
 // H.Insert (non-reduced)

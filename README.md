@@ -83,8 +83,10 @@ settings:
 ```
 
 See [`docs/design/ja/configuration.md`](./docs/design/ja/configuration.md) for
-the full field reference and [`docs/design/ja/persistence.md`](./docs/design/ja/persistence.md)
-for what survives a restart with and without `pin_maps`.
+the full field reference, [`docs/design/ja/persistence.md`](./docs/design/ja/persistence.md)
+for what survives a restart with and without `pin_maps`, and
+[`docs/design/ja/troubleshooting.md`](./docs/design/ja/troubleshooting.md)
+for XDP drop-reason counters and live packet tracing with `bpf-ninja`.
 
 ## CLI
 

@@ -96,7 +96,7 @@ settings:
   enable_stats: true
 ```
 
-有効化しないと `vinbero stats show` / `stats slot show` は全ゼロを返します。
+有効化しないと `vinbero stats show` / `stats slot show` は全ゼロを返します。各カウンタの意味と切り分け手順、`bpf-ninja` を使ったパケット単位の追跡については [troubleshooting.md](troubleshooting.md) を参照してください。
 
 ### `settings.pin_maps.*`
 

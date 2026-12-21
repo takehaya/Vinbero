@@ -20,12 +20,12 @@ static __always_inline int dx2v_forward_l2(
     if (inner_eth->h_proto != bpf_htons(ETH_P_8021Q) &&
         inner_eth->h_proto != bpf_htons(ETH_P_8021AD)) {
         DEBUG_PRINT("End.DX2V: inner frame not VLAN-tagged\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_L2_HAIRPIN_DROP);
     }
 
     struct vlan_hdr *vhdr = (struct vlan_hdr *)(inner_eth + 1);
     if ((void *)(vhdr + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     __u16 vlan_id = bpf_ntohs(vhdr->h_vlan_TCI) & 0x0FFF;
 
@@ -33,7 +33,7 @@ static __always_inline int dx2v_forward_l2(
     struct dx2v_entry *entry = bpf_map_lookup_elem(&dx2v_map, &key);
     if (!entry || entry->oif == 0) {
         DEBUG_PRINT("End.DX2V: VLAN %d not found in table %d\n", vlan_id, table_id);
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_L2_HAIRPIN_DROP);
     }
 
     DEBUG_PRINT("End.DX2V: VLAN %d -> oif %d\n", vlan_id, entry->oif);
@@ -58,7 +58,7 @@ static __always_inline int process_end_dx2v(
 
     if (srh->nexthdr != IPPROTO_ETHERNET) {
         DEBUG_PRINT("End.DX2V: nexthdr is not Ethernet (%d)\n", srh->nexthdr);
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     }
 
     __u16 table_id = aux->dx2v.table_id;

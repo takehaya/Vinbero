@@ -1,0 +1,168 @@
+package bpf
+
+import (
+	"net"
+	"testing"
+)
+
+func TestStatsCounterNamesSync(t *testing.T) {
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatalf("LoadBpf: %v", err)
+	}
+	statsSpec, ok := spec.Maps["stats_map"]
+	if !ok {
+		t.Fatal("stats_map missing from BPF collection spec")
+	}
+	if int(statsSpec.MaxEntries) != StatsMax {
+		t.Fatalf("StatsMax = %d, BPF stats_map max_entries = %d", StatsMax, statsSpec.MaxEntries)
+	}
+	seen := make(map[string]int, StatsMax)
+	for i, name := range StatsCounterName {
+		if name == "" {
+			t.Errorf("StatsCounterName[%d] is empty", i)
+		}
+		if prev, dup := seen[name]; dup {
+			t.Errorf("StatsCounterName[%d] duplicates [%d]: %q", i, prev, name)
+		}
+		seen[name] = i
+	}
+}
+
+func TestDropReasonStats_VrfDenyAndVlanUnmapped(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	if err := h.mapOps.ResetStats(); err != nil {
+		t.Fatalf("ResetStats: %v", err)
+	}
+
+	// Default-deny drops an unmapped untagged packet and increments VRF_DENY_DROP.
+	if err := h.mapOps.SetIngressPolicy(true, true, 0); err != nil {
+		t.Fatalf("SetIngressPolicy: %v", err)
+	}
+	ret, _ := h.runOnIfindex(buildPlainIPv4(t), 1)
+	if ret != XDP_DROP {
+		t.Fatalf("default-deny action = %d, want XDP_DROP", ret)
+	}
+	got := readStatPackets(t, h)
+	if got["VRF_DENY_DROP"] != 1 {
+		t.Errorf("VRF_DENY_DROP = %d, want 1", got["VRF_DENY_DROP"])
+	}
+	if got["DROP"] != 1 {
+		t.Errorf("DROP = %d, want 1", got["DROP"])
+	}
+
+	// Default-deny off, port bound to tenant VRF 1 untagged: unknown VLAN tag drops with VLAN_UNMAPPED_DROP.
+	if err := h.mapOps.SetIngressPolicy(true, false, 0); err != nil {
+		t.Fatalf("SetIngressPolicy: %v", err)
+	}
+	if err := h.mapOps.SetIngressVrf(map[IngressACKey]uint32{{Ifindex: 1, VlanId: 0}: 1}); err != nil {
+		t.Fatalf("SetIngressVrf: %v", err)
+	}
+	vlanPkt, err := buildVlanTaggedIPv4Packet(200, net.ParseIP("192.0.2.1"), net.ParseIP("198.51.100.1"))
+	if err != nil {
+		t.Fatalf("buildVlanTaggedIPv4Packet: %v", err)
+	}
+	ret, _ = h.runOnIfindex(vlanPkt, 1)
+	if ret != XDP_DROP {
+		t.Fatalf("unmapped VLAN action = %d, want XDP_DROP", ret)
+	}
+	got = readStatPackets(t, h)
+	if got["VLAN_UNMAPPED_DROP"] != 1 {
+		t.Errorf("VLAN_UNMAPPED_DROP = %d, want 1", got["VLAN_UNMAPPED_DROP"])
+	}
+}
+
+func TestDropReasonStats_HopLimitAndInvalidSRH(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	if err := h.mapOps.ResetStats(); err != nil {
+		t.Fatalf("ResetStats: %v", err)
+	}
+	h.createSidFunction("fd00:1:100::2/128", actionEnd)
+
+	// Exhausted hop limit increments HOP_LIMIT_DROP.
+	pkt := endTestPacket(t, 1)
+	setPktHopLimit(t, pkt, 1)
+	ret, _ := h.run(pkt)
+	if ret != XDP_DROP {
+		t.Fatalf("hop-limit drop action = %d, want XDP_DROP", ret)
+	}
+	if got := readStatPackets(t, h)["HOP_LIMIT_DROP"]; got != 1 {
+		t.Errorf("HOP_LIMIT_DROP = %d, want 1", got)
+	}
+
+	// Invalid SL (SL=5 > first_segment=1) increments SRH_INVALID_DROP.
+	badSL := endTestPacket(t, 5)
+	ret, _ = h.run(badSL)
+	if ret != XDP_DROP {
+		t.Fatalf("invalid SL action = %d, want XDP_DROP", ret)
+	}
+	if got := readStatPackets(t, h)["SRH_INVALID_DROP"]; got != 1 {
+		t.Errorf("SRH_INVALID_DROP = %d, want 1", got)
+	}
+}
+
+func TestDropReasonStats_DecapProtoAndDx2vMiss(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	if err := h.mapOps.ResetStats(); err != nil {
+		t.Fatalf("ResetStats: %v", err)
+	}
+
+	// End.DT46 receiving SRH nexthdr=ICMPv6 (not IPIP/IPv6) increments DECAP_PROTO_DROP.
+	h.createSidFunction("fd00:1:200::46/128", actionEndDT46)
+	segs := []net.IP{net.ParseIP("fd00:1:200::46")}
+	dt46Pkt, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:200::46"), segs, 0)
+	if err != nil {
+		t.Fatalf("buildSRv6Packet: %v", err)
+	}
+	ret, _ := h.run(dt46Pkt)
+	if ret != XDP_DROP {
+		t.Fatalf("End.DT46 bad proto action = %d, want XDP_DROP", ret)
+	}
+	if got := readStatPackets(t, h)["DECAP_PROTO_DROP"]; got != 1 {
+		t.Errorf("DECAP_PROTO_DROP = %d, want 1", got)
+	}
+
+	// End.DX2V with an unconfigured inner VLAN increments L2_HAIRPIN_DROP.
+	h.createSidFunctionWithTableID("fd00:1:200::22/128", actionEndDX2V, 7)
+	dx2vPkt, err := buildL2EncapsulatedPacket(
+		net.ParseIP("fd00:1:1::1"),
+		net.ParseIP("fd00:1:200::22"),
+		[]net.IP{net.ParseIP("fd00:1:200::22")},
+		0,
+		999,
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("192.0.2.2"),
+		true,
+	)
+	if err != nil {
+		t.Fatalf("buildL2EncapsulatedPacket: %v", err)
+	}
+	ret, _ = h.run(dx2vPkt)
+	if ret != XDP_DROP {
+		t.Fatalf("End.DX2V missing VLAN action = %d, want XDP_DROP", ret)
+	}
+	if got := readStatPackets(t, h)["L2_HAIRPIN_DROP"]; got != 1 {
+		t.Errorf("L2_HAIRPIN_DROP = %d, want 1", got)
+	}
+}
+
+func TestDropReasonStats_DisabledStaysZero(t *testing.T) {
+	h := newXDPTestHelper(t) // enable_stats=0
+	if err := h.mapOps.ResetStats(); err != nil {
+		t.Fatalf("ResetStats: %v", err)
+	}
+	h.createSidFunction("fd00:1:100::2/128", actionEnd)
+	pkt := endTestPacket(t, 1)
+	setPktHopLimit(t, pkt, 1)
+	ret, _ := h.run(pkt)
+	if ret != XDP_DROP {
+		t.Fatalf("action = %d, want XDP_DROP", ret)
+	}
+	got := readStatPackets(t, h)
+	if got["HOP_LIMIT_DROP"] != 0 {
+		t.Errorf("HOP_LIMIT_DROP = %d with enable_stats=0, want 0", got["HOP_LIMIT_DROP"])
+	}
+	if got["DROP"] != 0 {
+		t.Errorf("DROP = %d with enable_stats=0, want 0", got["DROP"])
+	}
+}

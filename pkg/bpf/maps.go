@@ -1828,7 +1828,7 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 29
+const StatsMax = 43
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -1840,6 +1840,10 @@ var StatsCounterName = [StatsMax]string{
 	"DECAP_REDIRECT", "DECAP_FIB_DROP", "DECAP_KERNEL", "DECAP_NOT_HANDED",
 	"DECAP_META_FAIL", "DECAP_TC_NEIGH",
 	"ADJ_HANDED", "ADJ_DROP", "ADJ_META_FAIL", "ADJ_TC_NEIGH",
+	"VRF_DENY_DROP", "VLAN_UNMAPPED_DROP", "PKT_PARSE_DROP", "SRH_INVALID_DROP",
+	"HOP_LIMIT_DROP", "ENCAP_FIB_DROP", "ENCAP_NO_NEIGH_PASS", "ECMP_DEAD_DROP",
+	"DECAP_PROTO_DROP", "USID_DROP", "REPLACE_CSID_DROP", "GTP_DROP",
+	"SERVICE_PROXY_DROP", "L2_HAIRPIN_DROP",
 }
 
 type AggregatedStats struct {

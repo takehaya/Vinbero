@@ -69,17 +69,17 @@ static __always_inline int process_end_as(
 
     if (aux->service.inner_type == SVC_INNER_ETHERNET) {
         if (srh->nexthdr != IPPROTO_ETHERNET)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         if (aux->service.iface_out == 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         int strip_len = calc_decap_strip_len(srh, l3_offset);
         if (bpf_xdp_adjust_head(ctx, strip_len))
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
         struct ethhdr *inner_eth = data;
         if ((void *)(inner_eth + 1) > data_end)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         return xdp_redirect_dev(aux->service.iface_out);
     }
 
@@ -88,15 +88,15 @@ static __always_inline int process_end_as(
     // decap chain (each branch inlines its own fully-constant copy).
     if (aux->service.inner_type == SVC_INNER_IPV4) {
         if (srv6_decap(ctx, srh, IPPROTO_IPIP, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         return svc_fwd_l3_out(ctx, aux, SVC_INNER_IPV4);
     }
     if (aux->service.inner_type == SVC_INNER_IPV6) {
         if (srv6_decap(ctx, srh, IPPROTO_IPV6, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         return svc_fwd_l3_out(ctx, aux, SVC_INNER_IPV6);
     }
-    return XDP_DROP;
+    return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 }
 
 // The reduced-encap (no SRH) forward path lives directly in the

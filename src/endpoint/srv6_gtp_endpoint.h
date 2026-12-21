@@ -184,7 +184,7 @@ static __always_inline int process_end_m_gtp6_d(
     __u8 inner_nexthdr;
     if (detect_inner_proto((void *)udp_ptr + sizeof(struct udphdr) + gtp_info.hdr_total_len,
                            data_end, &inner_nexthdr) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     __u16 gtp_strip = sizeof(struct udphdr) + gtp_info.hdr_total_len;
     __u16 outer_headers = l3_offset + sizeof(struct ipv6hdr) + srh_total_len;
@@ -194,12 +194,12 @@ static __always_inline int process_end_m_gtp6_d(
     void *seg_base = (void *)srh + 8;
     void *next_seg = seg_base + ((__u32)new_sl * 16);
     if (next_seg + 16 > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Validate payload_len adjustment
     __u16 old_payload = bpf_ntohs(ip6h->payload_len);
     if (gtp_strip > old_payload)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Check scratch feasibility BEFORE mutating any headers.
     // If we can't do mid-packet stripping, return XDP_PASS with the packet untouched.
@@ -221,7 +221,7 @@ static __always_inline int process_end_m_gtp6_d(
     __u16 new_payload = bpf_htons(old_payload - gtp_strip);
     if (gtp6d_mutate_scratch(scratch, new_sl, inner_nexthdr, new_payload, next_seg,
                              aux, gtp_info.teid, gtp_info.qfi, gtp_info.rqi) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Step 3: Strip ETH + IPv6 + SRH + UDP + GTP-U
     int total_strip = (int)(outer_headers + gtp_strip);

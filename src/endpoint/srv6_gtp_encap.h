@@ -185,7 +185,7 @@ static __always_inline int gtp4e_build_and_redirect(
     udph->check = 0;
 
     if (gtpu_build_headers(gtpu_start, data_end, args->teid, args->qfi, args->rqi, inner_len) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     return srv6_fib_redirect_v4(ctx, outer_iph, new_eth, ctx->ingress_ifindex);
 }
@@ -207,16 +207,16 @@ static __always_inline int process_end_m_gtp4_e(
 
     struct gtp4e_args args;
     if (gtp4e_parse_args(ctx, ip6h, aux, &args) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Accept either IPIP or IPv6 inner.
     __u8 inner_nexthdr = srh->nexthdr;
     if (inner_nexthdr != IPPROTO_IPIP && inner_nexthdr != IPPROTO_IPV6)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Strip outer L2+IPv6+SRH, then leave [Eth][Inner IP] for the builder.
     if (srv6_decap(ctx, srh, inner_nexthdr, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     return gtp4e_build_and_redirect(ctx, &args);
 }
@@ -245,7 +245,7 @@ static __always_inline int process_end_m_gtp4_e_nosrh(
     if (!aux) return XDP_DROP;
 
     if (inner_nexthdr != IPPROTO_IPIP && inner_nexthdr != IPPROTO_IPV6)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     struct gtp4e_args args;
     if (gtp4e_parse_args(ctx, ip6h, aux, &args) != 0)

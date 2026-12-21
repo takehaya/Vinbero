@@ -8,6 +8,7 @@
 #include <bpf/bpf_helpers.h>
 
 #include "core/xdp_prog.h"
+#include "core/xdp_stats.h"
 #include "core/xdp_redirect.h"
 
 // FIB lookup result codes
@@ -311,6 +312,31 @@ static __always_inline int srv6_fib_redirect(
     return fib_result_to_xdp_action(result, out_ifindex);
 }
 
+// Convert headend outer FIB lookup result to XDP action and record
+// outer encap FIB drops / NO_NEIGH kernel fallbacks. When allow_pass is
+// false (L2 headends and dedicated proxy return circuits), any non-redirect
+// fails closed as XDP_DROP and is accounted as STATS_ENCAP_FIB_DROP.
+static __always_inline int fib_encap_result_to_xdp_action(
+    struct xdp_md *ctx,
+    int fib_result,
+    __u32 ifindex,
+    int allow_pass)
+{
+    switch (fib_result) {
+    case FIB_RESULT_REDIRECT:
+        return xdp_redirect_dev(ifindex);
+    case FIB_RESULT_DROP:
+        return xdp_drop_ctx(ctx, STATS_ENCAP_FIB_DROP);
+    case FIB_RESULT_NO_NEIGH:
+        if (!allow_pass)
+            return xdp_drop_ctx(ctx, STATS_ENCAP_FIB_DROP);
+        STATS_INC(STATS_ENCAP_NO_NEIGH_PASS, ctx->data_end - ctx->data);
+        return XDP_PASS;
+    default:
+        return allow_pass ? XDP_PASS : xdp_drop_ctx(ctx, STATS_ENCAP_FIB_DROP);
+    }
+}
+
 // srv6_fib_redirect for a headend's outer header.
 static __always_inline int srv6_fib_redirect_encap(
     struct xdp_md *ctx,
@@ -320,7 +346,7 @@ static __always_inline int srv6_fib_redirect_encap(
 {
     __u32 out_ifindex;
     int result = srv6_fib_lookup_encap(ctx, ip6h, eth, &out_ifindex, vrf_id);
-    return fib_result_to_xdp_action(result, out_ifindex);
+    return fib_encap_result_to_xdp_action(ctx, result, out_ifindex, 1);
 }
 
 // ========================================================================
