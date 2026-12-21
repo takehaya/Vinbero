@@ -158,12 +158,8 @@ func TestRealTabCompletes(t *testing.T) {
 			{"open double quote", "", p + ` sid "de` + "\t", p + ` sid "delete"`},
 			{"open single quote", "", p + ` sid 'de` + "\t", p + ` sid 'delete'`},
 			{"trailing backslash", "", p + ` sid de\` + "\t", p + " sid delete"},
-			// After --tri the program offers --trigger-prefix, which does not
-			// start with pro, as vinbero offers --program after --prog.
 			// After a partial flag the program offers the flags it may be.
 			{"flag at an empty word after a partial flag", "", p + " sid delete --tri \t", p + " sid delete --tri --trigger-prefix"},
-			{"file name where no candidate matches", "touch probe.o", p + " sid delete --tri pro --vrf x" + left(8) + "\t",
-				p + " sid delete --tri probe.o --vrf x"},
 		} {
 			t.Run(sh.name+"/"+tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
@@ -233,6 +229,12 @@ func TestRealBashTabCompletes(t *testing.T) {
 			// bash completes the name of a variable itself; it offers $sub and
 			// $subcommand here.
 			{"variable name that is the start of another", "sub=de; subcommand=x", p + " sid $sub\t", p + " sid $sub"},
+			// After --tri the program offers --trigger-prefix, which does not
+			// start with pro, as vinbero offers --program after --prog. bash
+			// then completes a file name; zsh, as before, only where the
+			// program offers nothing.
+			{"file name where no candidate matches", "touch probe.o", p + " sid delete --tri pro --vrf x" + left(8) + "\t",
+				p + " sid delete --tri probe.o --vrf x"},
 			// Also with the user's IFS, which zsh's completion system hides.
 			{"wrapper that splits with the user's IFS", "IFS=$' \\t\\n,'; profile=dev,localhost; " + p + `() { local name addr; read -r name addr <<<"$profile"; [[ $name == dev ]] && command ` + p + ` --server "$addr" "$@"; }`,
 				p + " sid de\t", p + " sid delete"},
@@ -273,12 +275,11 @@ func TestRealZshTabCompletes(t *testing.T) {
 			{"variable named like the script's", "__vinbero_server=x", p + " --server $__vinbero_\t", p + " --server $__vinbero_server"},
 			{"subscript with a leading zero", "setopt octalzeroes; parts=(a b c d e f g sid)", p + " ${parts[010]} de\t", p + " ${parts[010]} delete"},
 			{"unset variable with a wide letter in its name", "addr=x; unset addré", p + " --server $addré sid de\t", p + " --server $addré sid delete"},
-			// A file name is offered only where no candidate can match the word,
-			// so neither a later matcher nor another completer is cut off.
+			// Candidates go to _describe, so later matchers and completers see
+			// them too.
 			{"approximate completer", "zstyle ':completion:*' completer _complete _approximate; touch delta", p + " sid delt\t", p + " sid delete"},
 			{"case-insensitive matcher", "zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'; touch DEMO", p + " sid DE\t", p + " sid delete"},
-			{"file name after the last matcher", "zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'; touch probe.o",
-				p + " sid delete --tri pro --vrf x" + left(8) + "\t", p + " sid delete --tri probe.o --vrf x"},
+			{"matcher that matches inside a flag", "zstyle ':completion:*' matcher-list '' 'l:|=*'", p + " sid delete --tri - trigger\t", p + " sid delete --tri - --trigger-prefix"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got := typeTab(t, sh, tc.setup, tc.keys); got != tc.want {
