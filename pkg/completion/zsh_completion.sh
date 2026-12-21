@@ -14,18 +14,25 @@ compdef _{{prog}} {{prog}}
 # variable outside quotes, and one with ${name[*]}. The README says where zsh
 # itself evaluates the word under the cursor.
 
-# Matches a word whose expansion runs nothing: plain characters, backslash
-# escapes, quotes, and $name, ${name} or ${name[@]} outside single quotes. A "~"
-# at its start expands too. No "[" may stand in a word with a "$" unless it is
-# escaped or in single quotes, or in ${name[1]} or ${name[@]}: zsh evaluates a
-# subscript, which can run a substitution in the value of a variable. A "$" is
-# itself before a character that starts no expansion, also with a "+" between,
-# and at the end of the word or of the quotes. "$~", "$=" and "$^" are flags.
-__vinbero_completion_safe_word='^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(["@*#?!$`\\~=^+-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(['\''"@*#?!$`\\~=^+'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+# __{{prog}}_safe_word reports whether expanding the word $1 runs nothing: it
+# holds plain characters, backslash escapes, quotes, and $name, ${name} or
+# ${name[@]} outside single quotes. A "~" at its start expands too. No "[" may
+# stand in a word with a "$" unless it is escaped or in single quotes, or in
+# ${name[N]} with a number N or in ${name[@]}: zsh evaluates a subscript, which
+# can run a substitution in the value of a variable. A "$" is itself before a
+# character that starts no expansion, also with a "+" between, and at the end
+# of the word or of the quotes. "$~", "$=" and "$^" are flags. The patterns are
+# functions, not variables, so that no name of the script is offered where the
+# user completes the name of a variable.
+__{{prog}}_safe_word() {
+	__{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(["@*#?!$`\\~=^+-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(['\''"@*#?!$`\\~=^+'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+}
 
-# Matches a word that _files would evaluate beyond $name, ${name} and
-# ${name[1]}: what quotes do not make literal.
-__vinbero_completion_unsafe_path='^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*|\$'\''([^'\''\\]|\\.)*)?(`|\$([[(]|[A-Za-z0-9_]+\[([^0-9]|[0-9]+[^]0-9])|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))'
+# __{{prog}}_unsafe_path reports whether _files would evaluate the word $1
+# beyond $name, ${name} and ${name[N]}: what quotes do not make literal.
+__{{prog}}_unsafe_path() {
+	__{{prog}}_matches "$1" '^([^'\''"\\]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\]|\\.)*")*("([^"\\]|\\.)*|\$'\''([^'\''\\]|\\.)*)?(`|\$([[(]|[A-Za-z0-9_]+\[([^0-9]|[0-9]+[^]0-9])|\{[A-Za-z0-9_]*([^][A-Za-z0-9_}]|\[([^0-9@*]|[0-9@*]+([^]0-9]|\][^}])))))'
+}
 
 __{{prog}}_append() {
 	__vinbero_completion_args+=("$@")
@@ -110,7 +117,7 @@ __{{prog}}_expand() {
 	done
 	# "~[name]" calls a function of the user.
 	if [[ $1 != "#"* && $1 != "~["* ]] && ! __{{prog}}_wide_name "${__vinbero_completion_text//\\?/ }" &&
-		__{{prog}}_matches "$1" "$__vinbero_completion_safe_word" &&
+		__{{prog}}_safe_word "$1" &&
 		__{{prog}}_visible && ! __{{prog}}_ifs && eval "__{{prog}}_append $1" 2>/dev/null; then
 		return
 	fi
@@ -125,7 +132,7 @@ __{{prog}}_candidates() {
 	shift 2
 	# The program word must expand to one word, else the line runs another
 	# program. zsh has replaced an alias by its text before it completes.
-	__{{prog}}_matches "$__vinbero_completion_raw" "$__vinbero_completion_safe_word" || return 0
+	__{{prog}}_safe_word "$__vinbero_completion_raw" || return 0
 	__{{prog}}_expand "$__vinbero_completion_raw"
 	(( ${#__vinbero_completion_args} == 1 )) || return 0
 	__vinbero_completion_prog=${__vinbero_completion_args[1]}
@@ -164,7 +171,7 @@ _{{prog}}() {
 
 	if [[ "${__vinbero_completion_opts[1]}" != "" ]]; then
 		_describe 'values' __vinbero_completion_opts
-	elif __{{prog}}_matches "${words[CURRENT]}" "$__vinbero_completion_unsafe_path"; then
+	elif __{{prog}}_unsafe_path "${words[CURRENT]}"; then
 		return 1
 	else
 		_files

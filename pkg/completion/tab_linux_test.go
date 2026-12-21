@@ -244,8 +244,8 @@ func TestRealZshTabCompletes(t *testing.T) {
 			{"unset variable with a wide name", "unset 変数", p + " --server $変数 sid de\t", p + " --server $変数 sid delete"},
 			{"declared variable without a value", "setopt typesettounset; typeset srv", p + " --server $srv sid de\t", p + " --server $srv sid delete"},
 			// The completion system turns octal_zeroes off.
-			{"subscript with a leading zero", "setopt octalzeroes; servers=(a b c d e f g http://x)",
-				p + " --server ${servers[010]} sid de\t", p + " --server ${servers[010]} sid delete"},
+			{"variable named like the script's", "__vinbero_server=x", p + " --server $__vinbero_\t", p + " --server $__vinbero_server"},
+			{"subscript with a leading zero", "setopt octalzeroes; parts=(a b c d e f g sid)", p + " ${parts[010]} de\t", p + " ${parts[010]} delete"},
 			{"unset variable with a wide letter in its name", "addr=x; unset addré", p + " --server $addré sid de\t", p + " --server $addré sid delete"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
