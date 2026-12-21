@@ -458,6 +458,56 @@ func TestRetainSIDsClaimOrphanKeepsBindingWhenSiblingUsesFunctionRange(t *testin
 	}
 }
 
+func TestSweepStaleL2ReleasesParentOccupiedSlotForSavedEVPNReuse(t *testing.T) {
+	savedSID := netip.MustParseAddr("fd00:1:1:10::")
+	locs := locator.NewManager()
+	if err := locs.Add(&locator.Locator{
+		Name: "PARENT48", Prefix: netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20,
+	}); err != nil {
+		t.Fatalf("Add(PARENT48): %v", err)
+	}
+	if err := locs.Add(&locator.Locator{
+		Name: "CHILD56", Prefix: netip.MustParsePrefix("fd00:1:1::/56"),
+		BlockLen: 32, NodeLen: 24, FunctionLen: 8, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20,
+	}); err != nil {
+		t.Fatalf("Add(CHILD56): %v", err)
+	}
+
+	// Simulate crash with pin_maps: true leaving a stale EVPN End.DT2 SID in the map.
+	inv := &inventorySidOps{
+		fakeSidOps: &fakeSidOps{},
+		entries: map[string]*bpf.SidFunctionEntry{
+			savedSID.String() + "/128": {Action: endpointActionDT2U, AuxIndex: 7},
+		},
+		owners: map[string]bpf.OwnerTag{
+			savedSID.String() + "/128": bpf.OwnerBuiltin,
+		},
+		aux: map[uint32]*bpf.SidAuxEntry{},
+	}
+
+	// MarkInstalledSIDs binds CHILD56 and calls Occupy on PARENT48.
+	installed := MarkInstalledSIDs(inv, locs, zap.NewNop())
+	if removed := installed.SweepStaleL2(); removed != 1 {
+		t.Fatalf("SweepStaleL2 removed %d, want 1", removed)
+	}
+
+	// ReserveTargets for BD on PARENT48 must succeed with the exact saved SID.
+	store := &memSIDStore{recs: []ServiceSIDRecord{
+		{SID: savedSID, VRF: "vrf-l2", BdID: 100, Action: endpointActionDT2U},
+	}}
+	recs := NewServiceSIDRecords(store, zap.NewNop())
+	recs.ReserveTargets(locs, []ServiceSIDTarget{
+		{VRF: "vrf-l2", BdID: 100, Action: endpointActionDT2U, LocatorName: "PARENT48"},
+	})
+	got, ok := recs.takeReserved(serviceSIDKey{bdID: 100, action: endpointActionDT2U}, "PARENT48")
+	if !ok || got != savedSID {
+		t.Fatalf("PARENT48 failed to reserve saved EVPN SID after SweepStaleL2: ok=%v got=%v want=%v", ok, got, savedSID)
+	}
+}
+
 func TestReserveTargetsChildLocatorDoesNotBreakParentAutoAlloc(t *testing.T) {
 	locs := locator.NewManager()
 	if err := locs.Add(&locator.Locator{

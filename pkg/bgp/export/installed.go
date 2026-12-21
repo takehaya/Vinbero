@@ -43,12 +43,21 @@ type InstalledSIDs struct {
 	stale    map[netip.Addr]staleEntry
 }
 
+// occupiedFunc records a nested-locator function slot taken with Occupy for a
+// stale installed SID so SweepStale/SweepStaleL2 can release it when the stale
+// entry is removed.
+type occupiedFunc struct {
+	locatorName string
+	fn          uint32
+}
+
 // staleEntry is what a stale exporter SID's entry held when it was marked;
 // the sweep removes it only while it still holds that (an entry replaced in
 // between is someone else's now).
 type staleEntry struct {
 	action   uint8
 	auxIndex uint16
+	occupied []occupiedFunc
 }
 
 // MarkInstalledSIDs marks the function of every installed SID of a
@@ -111,13 +120,16 @@ func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 	locs := s.locators.List()
 	sort.Slice(locs, func(i, j int) bool { return locs[i].Prefix.Bits() > locs[j].Prefix.Bits() })
 	bound, claimed := false, false
+	var occupied []occupiedFunc
 	for i := range locs {
 		fn, ok := canonicalFunction(&locs[i], sid)
 		if !ok {
 			continue
 		}
 		if claimed {
-			_ = s.locators.Occupy(locs[i].Name, fn)
+			if err := s.locators.Occupy(locs[i].Name, fn); err == nil {
+				occupied = append(occupied, occupiedFunc{locatorName: locs[i].Name, fn: fn})
+			}
 			continue
 		}
 		claimed = true
@@ -133,7 +145,7 @@ func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 		return true
 	}
 	if known && owner == bpf.OwnerBuiltin && p.Bits() == 128 && entry != nil {
-		s.stale[sid] = staleEntry{action: entry.Action, auxIndex: entry.AuxIndex}
+		s.stale[sid] = staleEntry{action: entry.Action, auxIndex: entry.AuxIndex, occupied: occupied}
 	}
 	return true
 }
@@ -209,7 +221,8 @@ func (s *InstalledSIDs) sweepStaleFiltered(onlyL2 bool) int {
 	n := 0
 	for _, sid := range sids {
 		prefix := sid.String() + "/128"
-		if cur, ok := entries[prefix]; !ok || cur.Action != s.stale[sid].action || cur.AuxIndex != s.stale[sid].auxIndex {
+		st := s.stale[sid]
+		if cur, ok := entries[prefix]; !ok || cur.Action != st.action || cur.AuxIndex != st.auxIndex {
 			delete(s.stale, sid)
 			continue
 		}
@@ -224,6 +237,9 @@ func (s *InstalledSIDs) sweepStaleFiltered(onlyL2 bool) int {
 			continue
 		}
 		s.locators.ReleaseSID(sid)
+		for _, occ := range st.occupied {
+			s.locators.ReleaseOccupied(occ.locatorName, occ.fn)
+		}
 	}
 	if n > 0 {
 		s.logger.Info("removed the earlier run's exporter SIDs nothing took back", zap.Int("sids", n))

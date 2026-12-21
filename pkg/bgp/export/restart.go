@@ -372,6 +372,7 @@ func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
 
 func (r *RetainedSIDs) sweepKeptLocked() int {
 	current := r.currentServiceSIDs()
+	idx := buildSweepShareIndex(r.inv, r.locators)
 	n := 0
 	for sid, k := range r.pending {
 		if !r.stillEarlierRun(current, sid, k) {
@@ -386,39 +387,73 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 		n++
 		// Another entry at the address (a shorter prefix) or in the same
 		// function range (e.g. a uSID uA sharing the function) still uses it.
-		if !othersInFunctionRange(r.inv, r.locators, sid) {
+		if idx != nil && !idx.releaseCheckAndDrop(sid, r.locators) {
 			r.locators.ReleaseSID(sid)
 		}
 	}
 	return n
 }
 
-func othersInFunctionRange(inv sidInventory, locators *locator.Manager, sid netip.Addr) bool {
+// sweepShareIndex indexes installed sid_function_map prefixes once per Sweep
+// by masked address and locator FunctionRange so sweepKeptLocked checks shared
+// functions in O(1) without rescanning the BPF map for each removed SID.
+type sweepShareIndex struct {
+	prefixes map[string]struct{}
+	byAddr   map[netip.Addr]int
+	byRange  map[netip.Prefix]int
+	locs     []locator.Locator
+}
+
+func buildSweepShareIndex(inv sidInventory, locators *locator.Manager) *sweepShareIndex {
 	if inv == nil {
-		return true
+		return nil
 	}
 	entries, err := inv.ListSidFunctions()
 	if err != nil {
-		return true
+		return nil
 	}
-	self := sid.String() + "/128"
-	var fnRange netip.Prefix
-	if b, bound := locators.BindingOf(sid); bound {
-		if loc, ok := locators.Get(b.LocatorName); ok {
-			fnRange = loc.FunctionRange(sid)
-		}
+	idx := &sweepShareIndex{
+		prefixes: make(map[string]struct{}, len(entries)),
+		byAddr:   make(map[netip.Addr]int, len(entries)),
+		byRange:  make(map[netip.Prefix]int, len(entries)),
+		locs:     locators.List(),
 	}
 	for prefix := range entries {
-		if prefix == self {
-			continue
-		}
+		idx.prefixes[prefix] = struct{}{}
 		p, err := netip.ParsePrefix(prefix)
 		if err != nil {
 			continue
 		}
 		addr := p.Masked().Addr()
-		if addr == sid || (fnRange.IsValid() && fnRange.Contains(addr)) {
-			return true
+		idx.byAddr[addr]++
+		for i := range idx.locs {
+			if idx.locs[i].Prefix.Contains(addr) {
+				idx.byRange[idx.locs[i].FunctionRange(addr)]++
+			}
+		}
+	}
+	return idx
+}
+
+func (idx *sweepShareIndex) releaseCheckAndDrop(sid netip.Addr, locators *locator.Manager) bool {
+	self := sid.String() + "/128"
+	if _, existed := idx.prefixes[self]; existed {
+		delete(idx.prefixes, self)
+		idx.byAddr[sid]--
+		for i := range idx.locs {
+			if idx.locs[i].Prefix.Contains(sid) {
+				idx.byRange[idx.locs[i].FunctionRange(sid)]--
+			}
+		}
+	}
+	if idx.byAddr[sid] > 0 {
+		return true
+	}
+	if b, bound := locators.BindingOf(sid); bound {
+		if loc, ok := locators.Get(b.LocatorName); ok {
+			if idx.byRange[loc.FunctionRange(sid)] > 0 {
+				return true
+			}
 		}
 	}
 	return false
