@@ -5,8 +5,9 @@
 # Pressing TAB never runs the command line being typed, nor any command
 # substitution in it. The words before the cursor are expanded without being
 # evaluated: quotes, backslashes, a leading "~", braces, file name patterns,
-# $name, ${name} and ${name[@]} take effect as in the shell; a word with
-# anything else, such as $(...), is passed to the program as typed.
+# $name, ${name}, ${name[@]} and ${name[N]} with a number N take effect as in
+# the shell; a word with anything else, such as $(...), is passed to the
+# program as typed.
 
 # The variables of the script all have the prefix __vinbero_completion_, so
 # that none of them hides a variable of the user that a word uses, or fails
@@ -181,13 +182,14 @@ __{{prog}}_descriptor() {
 
 # __{{prog}}_safe_word reports whether expanding the word $1 runs nothing: it
 # holds plain characters, which may form braces or a file name pattern,
-# backslash escapes, quotes, and $name, ${name} or ${name[@]} outside single
-# quotes. A "~" at its start expands too. A "$" is itself before a character
+# backslash escapes, quotes, and $name, ${name}, ${name[@]} or ${name[N]} with
+# a number N, which may have a sign, outside single quotes. A "~" at its start
+# expands too. A "$" is itself before a character
 # that starts no expansion and at the end of the word or of the quotes. The
 # patterns are functions, not variables, so that no name of the script is
 # offered where the user completes the name of a variable.
 __{{prog}}_safe_word() {
-    __{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(["@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+    __{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([-+]?[0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(["@*#?!$`\\-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([-+]?[0-9]+|[@*])\])?\}|\$[^A-Za-z0-9_{(['\''"@*#?!$`\\'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
 }
 
 # __{{prog}}_unsafe_path reports whether bash, when it completes the word $1 to

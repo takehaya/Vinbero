@@ -6,10 +6,11 @@ compdef _{{prog}} {{prog}}
 #
 # The completion function never runs the command line being typed, nor any
 # command substitution in it. The words before the cursor are expanded without
-# being evaluated: quotes, backslashes, a leading "~", braces, $name, ${name}
-# and ${name[@]} take effect as in the shell; a word with anything else, such as
-# $(...), or with a variable that is unset or that a local of the completion
-# system hides, is passed to the program as typed. So is a word that IFS would
+# being evaluated: quotes, backslashes, a leading "~", braces, $name, ${name},
+# ${name[@]} and ${name[N]} with a number N take effect as in the shell; a
+# word with anything else, such as $(...), or with a variable that is unset or
+# that a local of the completion system hides, is passed to the program as
+# typed. So is a word that IFS would
 # split or join, since IFS is such a local: with sh_word_split one with a
 # variable outside quotes, and one with ${name[*]}. The README says where zsh
 # itself evaluates the word under the cursor.
@@ -18,14 +19,15 @@ compdef _{{prog}} {{prog}}
 # holds plain characters, backslash escapes, quotes, and $name, ${name} or
 # ${name[@]} outside single quotes. A "~" at its start expands too. No "[" may
 # stand in a word with a "$" unless it is escaped or in single quotes, or in
-# ${name[N]} with a number N or in ${name[@]}: zsh evaluates a subscript, which
-# can run a substitution in the value of a variable. A "$" is itself before a
-# character that starts no expansion, also with a "+" between, and at the end
-# of the word or of the quotes. "$~", "$=" and "$^" are flags. The patterns are
-# functions, not variables, so that no name of the script is offered where the
-# user completes the name of a variable.
+# ${name[N]} with a number N, which may have a sign, or in ${name[@]}: zsh
+# evaluates a subscript, which can run a substitution in the value of a
+# variable. A "$" is itself before a character that starts no expansion, also
+# with a "+" between, and at the end of the word or of the quotes. "$~", "$="
+# and "$^" are flags. The patterns are functions, not variables, so that no
+# name of the script is offered where the user completes the name of a
+# variable.
 __{{prog}}_safe_word() {
-	__{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(["@*#?!$`\\~=^+-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(['\''"@*#?!$`\\~=^+'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
+	__{{prog}}_matches "$1" '^([^'$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|"([^"\\$`]|\\.)*")+$|^([^['$' \t\n'''\''"\\$`;&|<>()]|\\.|'\''[^'\'']*'\''|\$'\''([^'\''\\]|\\.)*'\''|"([^"\\$`[]|\\.|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([-+]?[0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(["@*#?!$`\\~=^+-]|\$\\.)*\$?"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*(\[([-+]?[0-9]+|[@*])\])?\}|\$\+?[^A-Za-z0-9_{(['\''"@*#?!$`\\~=^+'$' \t\n'';&|<>)-]|\$\\.)+\$?$'
 }
 
 # __{{prog}}_unsafe_path reports whether _files would evaluate the word $1
