@@ -364,10 +364,12 @@ func (s *BumDevmapSync) releaseUnusedNeighsLocked() {
 	// so it does not take a next hop released here for unused while another
 	// slot may still use it (releaseLocked).
 	known := s.scanned && !s.scanFailed && len(s.unread) == 0 && len(s.unsure) == 0
+	// Settled first: a keeper that sees the count go up sees it unsettled
+	// too, and does not count the unsure time toward a release.
+	s.neighsSettled.Store(known)
 	if !known {
 		s.neighsUnknown.Add(1)
 	}
-	s.neighsSettled.Store(known)
 	s.neighsKnown.Store(known)
 	if s.releaseNeigh != nil {
 		for key, up := range s.kept {
