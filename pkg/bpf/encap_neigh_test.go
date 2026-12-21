@@ -801,6 +801,11 @@ func TestEncapNeighKeeperWaitsAgainAfterALeftRelease(t *testing.T) {
 			if len(nt.dels) != 0 {
 				t.Fatalf("released %v", nt.dels)
 			}
+			// Checked here: the next sweep takes the queued destination, which
+			// starts the waits again by itself.
+			if _, waiting := k.idleSince[neighKey(2, net.ParseIP("fe80::1"))]; waiting {
+				t.Error("the wait of fe80::1 goes on after its release was left")
+			}
 			// fc00:2::1, if queued, leaves fe80::1 before the next sweep.
 			main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2), route("fc00:2::/32", "fe80::2", 2)}
 			clock = clock.Add(time.Second)
