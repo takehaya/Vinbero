@@ -7,9 +7,9 @@ VinberoのSRv6機能を実際に試せるPlayground環境です。
 ここには2系統のサンプルがあります。
 
 - netns example（このディレクトリ直下の `end-*` / `headend-*` / `gtp*-*`）。各 SRv6 機能を単独の Linux network namespace 上で検証する自己完結スクリプト。`test.yaml` の matrix に登録した example を CI で並列実行します。matrix 未登録の example はローカル実行のみです。
-- interop ラボ（[`interop-clab/`](interop-clab/)）。Vinbero を FRR など第三者実装と相互運用させる containerlab シナリオ群。
+- interop ラボ（[`interop-clab/`](interop-clab/README.ja.md)）。Vinbero を FRR など第三者実装と相互運用させる containerlab シナリオ群。
 
-このページは netns example を説明します。interop ラボは [`interop-clab/README.md`](interop-clab/README.md) を参照してください。
+このページは netns example を説明します。interop ラボは [`interop-clab/README.ja.md`](interop-clab/README.ja.md) を参照してください。
 
 ## 前提のビルド
 
@@ -112,6 +112,6 @@ sudo ./teardown.sh # クリーンアップ
 
 | ディレクトリ | 機能 | 説明 |
 |---|---|---|
-| [`custom-cdplane-behavior/`](custom-cdplane-behavior/) | Cplane + Dplane | JSON設定による送信元prefixの許可、BGPによるSID広告とVRFへのデカプセル化、Native／WASMの動的交換 |
+| [`custom-cdplane-behavior/`](custom-cdplane-behavior/README.ja.md) | Cplane + Dplane | JSON設定による送信元prefixの許可、BGPによるSID広告とVRFへのデカプセル化、Native／WASMの動的交換 |
 
 プラグインによる拡張は SDK で行います。サンプル (ビルド確認 + E2E デモ) は [`../sdk/examples/`](../sdk/examples/) 参照、プラグインの書き方は [Plugin SDK ドキュメント](../docs/design/ja/plugin-sdk.md) 参照。

@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-教科書どおりの 2 拠点 SRv6 L3VPN を **Vinbero**（テスト対象）と **FRRouting** の 2 PE で構築する [containerlab](https://containerlab.dev/) シナリオ。**制御プレーン**（RFC 9252 SRv6 Service TLV を載せた VPNv4/VPNv6 経路を iBGP で交換、§4 SID-structure **transposition** を含む）と**データプレーン**（2 つの顧客ホスト間の実 `ping` が L3VPN を end-to-end で通る）を検証する。FRR は*このシナリオ*の peer — ライブラリ全体は [interop-clab 概要](../../README.md) を参照。
+教科書どおりの 2 拠点 SRv6 L3VPN を **Vinbero**（テスト対象）と **FRRouting** の 2 PE で構築する [containerlab](https://containerlab.dev/) シナリオ。**制御プレーン**（RFC 9252 SRv6 Service TLV を載せた VPNv4/VPNv6 経路を iBGP で交換、§4 SID-structure **transposition** を含む）と**データプレーン**（2 つの顧客ホスト間の実 `ping` が L3VPN を end-to-end で通る）を検証する。FRR は*このシナリオ*の peer — ライブラリ全体は [interop-clab 概要](../../README.ja.md) を参照。
 
 ## トポロジ
 

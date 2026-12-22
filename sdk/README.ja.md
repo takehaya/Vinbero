@@ -353,7 +353,7 @@ host は grants とは関係なく、すべての宣言を登録内容と照ら�
 apply 関数は、呼ぶと失敗するのではなく、import できない関数になります。
 apply 関数は宣言の種類をまたいで共有なので、plugin がどの種類を宣言できるかは、代わりに transaction を開くところで検査します。
 `advertise` だけを与えられた plugin は、headend の transaction を開こうとすると拒否されます。
-ABI、event の配送、認可、lifecycle の全体は [日本語の設計資料](../docs/design/ja/cplane-plugin.md) に書いてあります。
+ABI、event の配送、認可、lifecycle の全体は [設計資料](../docs/design/ja/cplane-plugin.md) に書いてあります。
 
 ### plugin を書く
 
