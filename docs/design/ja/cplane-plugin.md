@@ -1083,9 +1083,10 @@ VrfDelete の grant の確認がその SID を見ないので、SID の decap �
 RO map と違って `ro_enforce=warn` でも downgrade せず常に fatal にします。検査は entry
 body だけでなく到達する subprogram も走査し、map pointer への定数・register 加算でも
 map identity を保つので、offset や noinline helper で書き込みを隠せません。map を書くのは
-store 命令だけではないので、`bpf_map_update_elem` / `bpf_map_delete_elem` などの map 変更
-helper も第一引数の map provenance で検査します。entry body で解決できない書き込みは
-integrity map でないと証明できないため fail-closed で fatal にします。
+store 命令だけではないので、helper の呼び出しも、helper が書き込む引数 (`bpf_map_update_elem`
+の map、`bpf_xdp_load_bytes` の出力先など) の map provenance で検査します。entry body で書き込み先を
+解決できない store と、map を解決できない map 変更 helper は、integrity map でないと証明できない
+ため fail-closed で fatal にします。
 
 ここで plugin ELF の trust model を明示します。plugin ELF は operator が install し
 review する semi-trusted な artifact として扱い、`checkROWrites` は accidental な誤用の
@@ -1093,8 +1094,8 @@ review する semi-trusted な artifact として扱い、`checkROWrites` は ac
 call 引数として直接渡す形は callee の straight-line code 内だけを追跡し、分岐先で追跡を
 止めます。direct call site のいずれかが RO shared map の pointer を渡す場合は、その map の
 由来を優先します。一方、stack へ spill して reload した pointer、subprogram が返す pointer、
-callback の引数、helper の memory 引数を通じて渡す pointer は追跡しません。これらを完全に
-塞ぐには CFG / stack-slot / callback / helper の memory effect を含む provenance 追跡が要り、
+callback の引数は追跡しません。これらを完全に塞ぐには CFG / stack-slot / callback を含む
+provenance 追跡が要り、
 既知の限界として別途扱います。
 つまり scope 認可のうち、WASM の desired set 側は host が強制しますが、ELF data plane 側は
 semi-trusted 前提の best-effort です。第三者や tenant 提供の ELF を許す運用に広げる場合は、
