@@ -45,9 +45,10 @@ func (b *VrfBindingConfig) Validate() error {
 // operator-declared opaque family names from bgp.global.opaque_families.
 func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 	// bd_id tombstone: the binding no longer carries a bridge domain (it
-	// derives from the VRF's bridge facet). yaml decoding is lenient, so
-	// without this an old config's bd_id would be dropped silently and its
-	// EVPN routes would fail to install with no hint at the cause. The
+	// derives from the VRF's bridge facet). The field stays so an old
+	// config's bd_id gets this message rather than Load's bare unknown-key
+	// error: without either its EVPN routes would fail to install with no
+	// hint at the cause. The
 	// message also covers the legacy-RT half of the migration: the old
 	// "flat import_rts/export_rts + bd_id" form expanded to the evpn
 	// family, which flat lists no longer do -- dropping only bd_id would
@@ -85,6 +86,32 @@ func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 	return nil
 }
 
+// validateVrfBindings checks each binding and that every one names a VRF of
+// its own. The runtime keeps one binding per VRF and a second Bind replaces
+// the first, so two entries for one VRF (one for vpnv4 and one for evpn, say)
+// would keep only the last one's route targets; an entry without a name is
+// refused at boot by vrfbgp.Manager.Bind, and only when BGP is enabled.
+func validateVrfBindings(bindings []VrfBindingConfig, opaqueNames []string) error {
+	seen := make(map[string]int, len(bindings))
+	for i := range bindings {
+		b := &bindings[i]
+		if b.VRFName == "" {
+			return fmt.Errorf("bgp.vrf_bindings[%d]: vrf_name is required", i)
+		}
+		if first, dup := seen[b.VRFName]; dup {
+			return fmt.Errorf("bgp.vrf_bindings[%d]: vrf %q is already bound by bgp.vrf_bindings[%d]; declare every family of a VRF in one binding", i, b.VRFName, first)
+		}
+		seen[b.VRFName] = i
+		if err := b.decodeEndpointBehavior(); err != nil {
+			return err
+		}
+		if err := b.ValidateWithOpaque(opaqueNames); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Config is the top-level configuration
 type Config struct {
 	InternalConfig InternalConfig `yaml:"internal,omitempty"`
@@ -92,8 +119,10 @@ type Config struct {
 	BGP            BGPConfig      `yaml:"bgp,omitempty"`
 	VRFs           VRFsConfig     `yaml:"vrfs,omitempty"`
 	Prober         ProberConfig   `yaml:"prober,omitempty"`
-	Original       string
-	Configpath     string
+	// Original and Configpath are set by Load and LoadFile, not read from
+	// the file.
+	Original   string `yaml:"-"`
+	Configpath string `yaml:"-"`
 }
 
 // ProberConfig tunes the SRv6 liveness prober for ECMP path groups. The
@@ -192,9 +221,9 @@ type VRFACConfig struct {
 	VLAN      uint16 `yaml:"vlan,omitempty"`
 }
 
-// BGPConfig is the optional in-process BGP speaker configuration. It is
-// only consulted when vinberod is started with --bgp-enabled; an empty
-// section leaves BGP off.
+// BGPConfig is the optional in-process BGP speaker configuration. The
+// speaker runs only when vinberod is started with --bgp-enabled, but Load
+// checks the section's keys, peer timers and vrf_bindings either way.
 type BGPConfig struct {
 	Global         BGPGlobalConfig          `yaml:"global,omitempty"`
 	Peers          []BGPPeerConfig          `yaml:"peers,omitempty"`
@@ -245,8 +274,8 @@ type VrfBindingConfig struct {
 	DefaultLocator string `yaml:"default_locator,omitempty"`
 	// BDID is a tombstone: the binding no longer carries a bridge domain
 	// (it derives from the VRF's bridge facet). The field stays in the
-	// schema so an old YAML that still sets bd_id fails loudly at boot
-	// instead of the lenient yaml decode silently dropping the key.
+	// schema so an old YAML that still sets bd_id fails at boot with a
+	// message that says where the bridge domain went.
 	BDID uint32 `yaml:"bd_id,omitempty"`
 	// Redistribute lists the route protocols whose VRF-local prefixes are
 	// auto-advertised as VPNv4/VPNv6 when bgp.global.auto_advertise is on.
@@ -422,13 +451,19 @@ type BGPOpaqueFamilyConfig struct {
 
 // BGPPeerConfig describes one BGP neighbor.
 type BGPPeerConfig struct {
-	Neighbor     string   `yaml:"neighbor,omitempty"`
-	PeerASN      uint32   `yaml:"peer_asn,omitempty"`
-	Description  string   `yaml:"description,omitempty"`
-	LocalAddress string   `yaml:"local_address,omitempty"`
-	RemotePort   uint32   `yaml:"remote_port,omitempty"`
-	HoldTimeSec  uint32   `yaml:"hold_time_sec,omitempty" default:"90"`
-	KeepaliveSec uint32   `yaml:"keepalive_sec,omitempty" default:"30"`
+	Neighbor     string `yaml:"neighbor,omitempty"`
+	PeerASN      uint32 `yaml:"peer_asn,omitempty"`
+	Description  string `yaml:"description,omitempty"`
+	LocalAddress string `yaml:"local_address,omitempty"`
+	RemotePort   uint32 `yaml:"remote_port,omitempty"`
+	// HoldTimeSec is the Hold Time this end offers in its OPEN, 3..65535
+	// (RFC 4271 Section 4.2); 0 or left out is 90.
+	HoldTimeSec uint32 `yaml:"hold_time_sec,omitempty" default:"90"`
+	// KeepaliveSec is the KEEPALIVE interval while the session's Hold Time
+	// is HoldTimeSec, and must be less than it; 0 or left out is a third of
+	// HoldTimeSec. When the neighbor offers a shorter Hold Time, gobgp sends
+	// KEEPALIVEs at a third of that one instead.
+	KeepaliveSec uint32   `yaml:"keepalive_sec,omitempty"`
 	Families     []string `yaml:"families,omitempty"` // vpnv4 / vpnv6 / ipv6_unicast / sr_policy_ipv6 / evpn / mup_ipv4
 	// Passive stops this peer from dialing out; it only accepts the
 	// neighbor's inbound connection. Set it on exactly one end of each
@@ -453,6 +488,34 @@ type BGPPeerConfig struct {
 	AdminDown       bool               `yaml:"admin_down,omitempty"`
 	Auth            *BGPPeerAuthConfig `yaml:"auth,omitempty"`
 	Bfd             *BGPPeerBfdConfig  `yaml:"bfd,omitempty"`
+}
+
+// The range of bgp.peers[].hold_time_sec. An OPEN carries a Hold Time of 0
+// or 3..65535 in 16 bits (RFC 4271 Section 4.2); the config reads 0 as the
+// default of 90, so the range it takes starts at 3.
+const (
+	MinHoldTimeSec = 3
+	MaxHoldTimeSec = 65535
+)
+
+// setTimers checks the Hold Time and fills a KEEPALIVE interval left out
+// with a third of it, the maximum RFC 4271 Section 4.4 calls reasonable. A
+// fixed default would outlast a short Hold Time: the session negotiates this
+// end's Hold Time when it is the shorter one, and a neighbor that receives
+// no message within it, as on a session with no UPDATE to send, closes the
+// session.
+func (p *BGPPeerConfig) setTimers() error {
+	if p.HoldTimeSec < MinHoldTimeSec || p.HoldTimeSec > MaxHoldTimeSec {
+		return fmt.Errorf("neighbor %s: hold_time_sec %d out of range (%d..%d)", p.Neighbor, p.HoldTimeSec, MinHoldTimeSec, MaxHoldTimeSec)
+	}
+	if p.KeepaliveSec == 0 {
+		p.KeepaliveSec = p.HoldTimeSec / 3
+		return nil
+	}
+	if p.KeepaliveSec >= p.HoldTimeSec {
+		return fmt.Errorf("neighbor %s: keepalive_sec %d must be less than hold_time_sec %d (leave it out for a third of the hold time)", p.Neighbor, p.KeepaliveSec, p.HoldTimeSec)
+	}
+	return nil
 }
 
 // BpfConstants returns the set of read-only constants rewritten into every
@@ -672,19 +735,26 @@ func LoadFile(filename string) (*Config, error) {
 	}
 	cfg, err := Load(string(content))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", filename, err)
 	}
 	cfg.Configpath = filename
 	return cfg, nil
 }
 
-// Load parses the YAML input s into a Config.
+// Load parses the YAML input s into a Config. What the decoder would drop
+// without a word, such as a misspelled key, is refused (see checkDocument).
 func Load(s string) (*Config, error) {
 	cfg := Config{}
 	defaults.SetDefaults(&cfg)
 
-	err := yaml.Unmarshal([]byte(s), &cfg)
+	doc, err := parseDocument(s)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkDocument(doc); err != nil {
+		return nil, err
+	}
+	if err := doc.Decode(&cfg); err != nil {
 		return nil, err
 	}
 	// bgp.peers[] elements do not exist during the pre-unmarshal
@@ -695,6 +765,9 @@ func Load(s string) (*Config, error) {
 	// deliberately (e.g. settings.fdb_aging_seconds: 0 means "disabled").
 	for i := range cfg.BGP.Peers {
 		defaults.SetDefaults(&cfg.BGP.Peers[i])
+		if err := cfg.BGP.Peers[i].setTimers(); err != nil {
+			return nil, fmt.Errorf("bgp.peers[%d]: %w", i, err)
+		}
 	}
 	for i := range cfg.BGP.Locators {
 		defaults.SetDefaults(&cfg.BGP.Locators[i])
@@ -705,13 +778,8 @@ func Load(s string) (*Config, error) {
 			opaqueNames = append(opaqueNames, f.Name)
 		}
 	}
-	for i := range cfg.BGP.VrfBindings {
-		if err := cfg.BGP.VrfBindings[i].decodeEndpointBehavior(); err != nil {
-			return nil, err
-		}
-		if err := cfg.BGP.VrfBindings[i].ValidateWithOpaque(opaqueNames); err != nil {
-			return nil, err
-		}
+	if err := validateVrfBindings(cfg.BGP.VrfBindings, opaqueNames); err != nil {
+		return nil, err
 	}
 	if err := cfg.BGP.ValidatePeersAndAuth(); err != nil {
 		return nil, err
