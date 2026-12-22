@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -44,6 +46,49 @@ func bgpPolicyDefinedSetCommand() *cli.Command {
 	}
 }
 
+type verbatimStringSlice struct {
+	values []string
+}
+
+func (v *verbatimStringSlice) Set(value string) error {
+	v.values = append(v.values, value)
+	return nil
+}
+
+func (v *verbatimStringSlice) String() string {
+	return ""
+}
+
+// verbatimStringSliceFlag accepts a repeatable string flag without urfave/cli's
+// comma-splitting behavior, so regex entries like "_6500[0-9]{1,2}_" are kept intact.
+type verbatimStringSliceFlag struct {
+	cli.GenericFlag
+}
+
+func (f *verbatimStringSliceFlag) Apply(set *flag.FlagSet) error {
+	val := &verbatimStringSlice{}
+	for _, name := range f.Names() {
+		set.Var(val, name, f.Usage)
+	}
+	return nil
+}
+
+func (f *verbatimStringSliceFlag) IsSliceFlag() bool {
+	return true
+}
+
+func (f *verbatimStringSliceFlag) String() string {
+	return cli.FlagStringer(f)
+}
+
+func verbatimStringSliceValues(c *cli.Context, name string) []string {
+	v, ok := c.Generic(name).(*verbatimStringSlice)
+	if !ok || v == nil {
+		return nil
+	}
+	return slices.Clone(v.values)
+}
+
 func bgpDefinedSetPutCmd() *cli.Command {
 	return &cli.Command{
 		Name:  "put",
@@ -51,7 +96,7 @@ func bgpDefinedSetPutCmd() *cli.Command {
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "type", Required: true, Usage: "prefix | neighbor | as_path | community | ext_community | large_community"},
 			&cli.StringFlag{Name: "name", Required: true, Usage: "Defined set name"},
-			&cli.StringSliceFlag{Name: "entry", Usage: "Defined set entry (repeatable; for non-prefix sets)"},
+			&verbatimStringSliceFlag{GenericFlag: cli.GenericFlag{Name: "entry", Usage: "Defined set entry (repeatable; passed verbatim without comma splitting; for non-prefix sets)"}},
 			&cli.StringSliceFlag{Name: "prefix", Usage: "Prefix entry as CIDR or CIDR:min..max (repeatable; for prefix sets)"},
 		},
 		Action: func(c *cli.Context) error {
@@ -62,7 +107,7 @@ func bgpDefinedSetPutCmd() *cli.Command {
 			ds := &v1.BgpDefinedSet{
 				Type: typ,
 				Name: c.String("name"),
-				List: c.StringSlice("entry"),
+				List: verbatimStringSliceValues(c, "entry"),
 			}
 			if rawPrefixes := c.StringSlice("prefix"); len(rawPrefixes) > 0 {
 				prefixes, err := parseCLIPrefixMatches(rawPrefixes)

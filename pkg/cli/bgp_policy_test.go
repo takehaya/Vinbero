@@ -1,8 +1,13 @@
 package cli
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -118,6 +123,39 @@ statements:
 					Type: v1.BgpDefinedSetType_BGP_DEFINED_SET_TYPE_EXT_COMMUNITY,
 					Name: "rts",
 					List: []string{"rt:65001:100"},
+				},
+			},
+		},
+		{
+			name: "defined-set put as_path regex with comma quantifiers preserved verbatim",
+			args: []string{
+				"bgp", "policy", "defined-set", "put",
+				"--type", "as_path", "--name", "cust-as",
+				"--entry", "_6500[0-9]{1,2}_",
+				"--entry", "^65001_[0-9]{2,4}$",
+			},
+			rpc: dsPut,
+			want: &v1.BgpDefinedSetPutRequest{
+				DefinedSet: &v1.BgpDefinedSet{
+					Type: v1.BgpDefinedSetType_BGP_DEFINED_SET_TYPE_AS_PATH,
+					Name: "cust-as",
+					List: []string{"_6500[0-9]{1,2}_", "^65001_[0-9]{2,4}$"},
+				},
+			},
+		},
+		{
+			name: "defined-set put community regex with comma does not leak prior entries",
+			args: []string{
+				"bgp", "policy", "defined-set", "put",
+				"--type", "community", "--name", "comm-re",
+				"--entry", "^65001:[0-9]{1,3}$",
+			},
+			rpc: dsPut,
+			want: &v1.BgpDefinedSetPutRequest{
+				DefinedSet: &v1.BgpDefinedSet{
+					Type: v1.BgpDefinedSetType_BGP_DEFINED_SET_TYPE_COMMUNITY,
+					Name: "comm-re",
+					List: []string{"^65001:[0-9]{1,3}$"},
 				},
 			},
 		},
@@ -318,5 +356,55 @@ func TestJSONBgpPolicyCommands(t *testing.T) {
 	}
 	if pols, ok := assigns[0]["policies"].([]any); !ok || len(pols) != 0 {
 		t.Fatalf("empty policies should print as []: %s", out)
+	}
+}
+
+func TestBgpDefinedSetPutVerbatimEntryReuseAndHelp(t *testing.T) {
+	dsPut := &rpc[v1.BgpDefinedSetPutRequest, v1.BgpDefinedSetPutResponse]{
+		procedure: vinberov1connect.BgpPolicyServiceBgpDefinedSetPutProcedure,
+		resp: &v1.BgpDefinedSetPutResponse{DefinedSet: &v1.BgpDefinedSet{
+			Type: v1.BgpDefinedSetType_BGP_DEFINED_SET_TYPE_AS_PATH,
+			Name: "x",
+		}},
+	}
+	mux := http.NewServeMux()
+	dsPut.route(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	app := NewApp()
+	var helpBuf bytes.Buffer
+	app.Writer = &helpBuf
+	if err := app.Run([]string{"vinbero", "bgp", "policy", "defined-set", "put", "--help"}); err != nil {
+		t.Fatalf("help run: %v", err)
+	}
+	if !strings.Contains(helpBuf.String(), "--entry value [ --entry value ]") {
+		t.Fatalf("unexpected --entry help formatting:\n%s", helpBuf.String())
+	}
+
+	// Reuse the same *cli.App across two runs to verify Apply allocates fresh slice state per run.
+	if err := app.Run([]string{
+		"vinbero", "-s", srv.URL, "bgp", "policy", "defined-set", "put",
+		"--type", "as_path", "--name", "first",
+		"--entry", "_6500[0-9]{1,2}_",
+		"--entry", "_65010,65011_",
+	}); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	gotFirst := dsPut.got.GetDefinedSet().GetList()
+	if !slices.Equal(gotFirst, []string{"_6500[0-9]{1,2}_", "_65010,65011_"}) {
+		t.Fatalf("first run entries = %q, want verbatim entries", gotFirst)
+	}
+
+	if err := app.Run([]string{
+		"vinbero", "-s", srv.URL, "bgp", "policy", "defined-set", "put",
+		"--type", "as_path", "--name", "second",
+		"--entry", "^65001_[0-9]{2,3}$",
+	}); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	gotSecond := dsPut.got.GetDefinedSet().GetList()
+	if !slices.Equal(gotSecond, []string{"^65001_[0-9]{2,3}$"}) {
+		t.Fatalf("second run entries = %q, leaked prior run state", gotSecond)
 	}
 }
