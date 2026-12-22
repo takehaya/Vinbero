@@ -188,6 +188,33 @@ type fakeDeviceOps struct {
 	deleted   []string
 	// noUnreachable is the noUnreachableDefault each create passed, by name.
 	noUnreachable map[string]bool
+	// members is the record RecordedMembers reports, by device.
+	members map[string][]string
+}
+
+func (f *fakeDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return cloneMembers(f.members), nil
+}
+
+// recordMembers adds members to a fake's record of device, as the mechanics
+// layer merges a request into it.
+func recordMembers(rec *map[string][]string, device string, members ...string) {
+	if *rec == nil {
+		*rec = map[string][]string{}
+	}
+	for _, mb := range members {
+		if !slices.Contains((*rec)[device], mb) {
+			(*rec)[device] = append((*rec)[device], mb)
+		}
+	}
+}
+
+func cloneMembers(rec map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(rec))
+	for device, members := range rec {
+		out[device] = slices.Clone(members)
+	}
+	return out
 }
 
 func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
@@ -199,6 +226,7 @@ func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string,
 		f.noUnreachable = map[string]bool{}
 	}
 	f.noUnreachable[name] = noUnreachable
+	recordMembers(&f.members, name, members...)
 	if f.unsaved {
 		return f.ifindexes[name], errors.New("persist state: no space left on device")
 	}
@@ -244,6 +272,106 @@ func TestManager_CreateDevice(t *testing.T) {
 	}
 }
 
+// The facets list what the mechanics layer recorded: a create or attach
+// without members keeps those the device already had, and a member the record
+// lost is gone from the facet too.
+func TestManager_FacetsListRecordedMembers(t *testing.T) {
+	m := NewManager()
+	dev := &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}, members: map[string][]string{"vrf-a": {"eth1"}}}
+	v, err := m.CreateDevice("vrf-a", Device{TableID: 100, Members: []string{"eth2"}}, dev)
+	if err != nil {
+		t.Fatalf("CreateDevice: %v", err)
+	}
+	if got := v.Device.Members; !slices.Equal(got, []string{"eth1", "eth2"}) {
+		t.Errorf("device members = %v, want the record's [eth1 eth2]", got)
+	}
+
+	br := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}, members: map[string][]string{"br100": {"eth3", "eth4"}}}
+	if v, err = m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, br); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if got := v.Bridge.Members; !slices.Equal(got, []string{"eth3", "eth4"}) {
+		t.Errorf("bridge members = %v, want the record's [eth3 eth4]", got)
+	}
+	br.members["br100"] = []string{"eth4"}
+	if v, err = m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, br); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if got := v.Bridge.Members; !slices.Equal(got, []string{"eth4"}) {
+		t.Errorf("bridge members = %v, want [eth4]: the record lost eth3", got)
+	}
+}
+
+// movingOps is a mechanics layer for both facets whose calls change the
+// record to what after holds, as a port moving between devices does.
+type movingOps struct {
+	*fakeDeviceOps
+	*fakeBridgeOps
+	vrfs, bridges map[string][]string
+}
+
+func (o *movingOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return cloneMembers(o.vrfs), cloneMembers(o.bridges)
+}
+
+// A port that moves into one device leaves the facet of the one it was in,
+// for every call that can move it, and also when the call could not save its
+// record.
+func TestManager_MovedPortLeavesOldFacet(t *testing.T) {
+	m := NewManager()
+	ops := &movingOps{
+		fakeDeviceOps: &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}},
+		fakeBridgeOps: &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}},
+	}
+	check := func(when string, device, bridge []string) {
+		t.Helper()
+		if v, _ := m.Get("vrf-a"); !slices.Equal(v.Device.Members, device) {
+			t.Errorf("%s: device members = %v, want %v", when, v.Device.Members, device)
+		}
+		if v, _ := m.Get("evi-100"); v.Bridge != nil && !slices.Equal(v.Bridge.Members, bridge) {
+			t.Errorf("%s: bridge members = %v, want %v", when, v.Bridge.Members, bridge)
+		}
+	}
+	create := func() error {
+		_, err := m.CreateDevice("vrf-a", Device{TableID: 100}, ops)
+		return err
+	}
+	attach := func() error {
+		_, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, ops)
+		return err
+	}
+	set := func(device, bridge []string) {
+		ops.vrfs, ops.bridges = map[string][]string{"vrf-a": device}, map[string][]string{"br100": bridge}
+	}
+
+	set([]string{"eth1", "eth2"}, nil)
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	set([]string{"eth2"}, []string{"eth1"})
+	if err := attach(); err != nil {
+		t.Fatal(err)
+	}
+	check("attach", []string{"eth2"}, []string{"eth1"})
+	set([]string{"eth2", "eth1"}, nil)
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	check("create", []string{"eth2", "eth1"}, nil)
+	set([]string{"eth1"}, []string{"eth2"})
+	if _, err := m.AddBridgeMember("evi-100", "eth2", ops); err != nil {
+		t.Fatal(err)
+	}
+	check("member add", []string{"eth1"}, []string{"eth2"})
+
+	set(nil, []string{"eth2", "eth1"})
+	ops.fakeBridgeOps.createErr = errors.New("persist state: no space left on device")
+	if err := attach(); err == nil {
+		t.Fatal("a failing attach: want an error")
+	}
+	check("unsaved attach", nil, []string{"eth2", "eth1"})
+}
+
 // The unreachable-default opt-out reaches the mechanics layer and stays on
 // the facet; leaving it unset asks for the routes.
 func TestManager_CreateDevice_NoUnreachableDefault(t *testing.T) {
@@ -273,6 +401,20 @@ func TestManager_CreateDevice_OpsErrorLeavesNoIdentity(t *testing.T) {
 	}
 	if _, ok := m.IDForName("vrf-a"); ok {
 		t.Error("failed CreateDevice allocated an identity")
+	}
+}
+
+// A create whose device is in place but whose record was not saved returns
+// the VRF with its facet together with the error.
+func TestManager_CreateDevice_UnsavedReturnsTheVRF(t *testing.T) {
+	m := NewManager()
+	ops := &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}, unsaved: true}
+	v, err := m.CreateDevice("vrf-a", Device{TableID: 100, Members: []string{"eth1"}}, ops)
+	if err == nil {
+		t.Fatal("want the persist error")
+	}
+	if v.Name != "vrf-a" || v.ID == 0 || v.Device == nil || v.Device.Ifindex != 42 || !slices.Equal(v.Device.Members, []string{"eth1"}) {
+		t.Errorf("CreateDevice = %+v, want vrf-a with its facet (ifindex 42, [eth1])", v)
 	}
 }
 
@@ -1172,6 +1314,12 @@ type fakeBridgeOps struct {
 	deleted   []string
 	memberErr error
 	memberOps []string
+	// members is the record RecordedMembers reports, by bridge.
+	members map[string][]string
+}
+
+func (f *fakeBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return nil, cloneMembers(f.members)
 }
 
 func (f *fakeBridgeOps) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {
@@ -1183,6 +1331,7 @@ func (f *fakeBridgeOps) CreateBridge(name string, bdID uint16, members []string,
 		f.owners = map[string]string{}
 	}
 	f.owners[name] = ownerVRF
+	recordMembers(&f.members, name, members...)
 	return f.ifindexes[name], nil
 }
 
@@ -1196,6 +1345,7 @@ func (f *fakeBridgeOps) AddBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	f.memberOps = append(f.memberOps, "add:"+bridge+":"+member)
+	recordMembers(&f.members, bridge, member)
 	return nil
 }
 
@@ -1204,6 +1354,9 @@ func (f *fakeBridgeOps) RemoveBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	f.memberOps = append(f.memberOps, "remove:"+bridge+":"+member)
+	if members, ok := f.members[bridge]; ok {
+		f.members[bridge] = slices.DeleteFunc(members, func(n string) bool { return n == member })
+	}
 	return nil
 }
 
@@ -1264,6 +1417,41 @@ func TestManager_BridgeMembers(t *testing.T) {
 	mustEnsure(t, m, "no-bridge")
 	if _, err := m.AddBridgeMember("no-bridge", "veth3", ops); err == nil {
 		t.Error("VRF without a bridge facet: want error")
+	}
+}
+
+// When DeleteBridge removes the mechanics record in memory before its state
+// save fails, the VRF still carries the bridge facet. A subsequent member
+// remove succeeds with no record for syncMembers to read, and must still drop
+// the member from the facet so callers and VrfShow see the removal.
+func TestManager_RemoveBridgeMemberWithoutRecord(t *testing.T) {
+	m := NewManager()
+	ops := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}}
+	if _, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100, Members: []string{"eth1", "eth2"}}, ops); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	delete(ops.members, "br100")
+
+	v, err := m.RemoveBridgeMember("evi-100", "eth1", ops)
+	if err != nil {
+		t.Fatalf("RemoveBridgeMember(eth1): %v", err)
+	}
+	if !slices.Equal(v.Bridge.Members, []string{"eth2"}) {
+		t.Errorf("response members = %v, want [eth2]", v.Bridge.Members)
+	}
+	if got, _ := m.Get("evi-100"); !slices.Equal(got.Bridge.Members, []string{"eth2"}) {
+		t.Errorf("stored members = %v, want [eth2]", got.Bridge.Members)
+	}
+
+	v, err = m.RemoveBridgeMember("evi-100", "eth2", ops)
+	if err != nil {
+		t.Fatalf("RemoveBridgeMember(eth2): %v", err)
+	}
+	if len(v.Bridge.Members) != 0 {
+		t.Errorf("response members after removing last = %v, want empty", v.Bridge.Members)
+	}
+	if got, _ := m.Get("evi-100"); len(got.Bridge.Members) != 0 {
+		t.Errorf("stored members after removing last = %v, want empty", got.Bridge.Members)
 	}
 }
 

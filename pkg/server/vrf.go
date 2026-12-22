@@ -245,13 +245,21 @@ func (s *VrfServer) VrfCreate(
 		Created: make([]*v1.Vrf, 0),
 		Errors:  make([]*v1.OperationError, 0),
 	}
+	var done []string
 	for _, in := range req.Msg.Vrfs {
 		created, opErr := s.createOne(in)
 		if created != nil {
-			resp.Created = append(resp.Created, vrfToProto(*created))
+			done = append(done, created.Name)
 		}
 		if opErr != nil {
 			resp.Errors = append(resp.Errors, opErr)
+		}
+	}
+	// Read once all are done: a later item can take a port from the VRF of
+	// an earlier one.
+	for _, name := range done {
+		if v, ok := s.mgr.Get(name); ok {
+			resp.Created = append(resp.Created, vrfToProto(v))
 		}
 	}
 	// Also after an error: a device can be in place with its record unsaved.
@@ -290,10 +298,16 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 		L3mdevRuleOptOut:     in.EnableL3MdevRule != nil && !*in.EnableL3MdevRule,
 		NoUnreachableDefault: in.GetNoUnreachableDefault(),
 	}, s.dev)
-	if err != nil {
+	if err != nil && created.Device == nil {
 		return fail(err.Error())
 	}
-	if err := s.mgr.Save(); err != nil {
+	// Also when only the device's record was not written (the device is in
+	// place and holds its ports): the VRF's id is then recorded with the
+	// store, so the next write that succeeds has it.
+	if serr := s.mgr.Save(); err == nil {
+		err = serr
+	}
+	if err != nil {
 		return &created, &v1.OperationError{TriggerPrefix: in.GetName(), Reason: notSaved("created", err).Error()}
 	}
 	return &created, nil

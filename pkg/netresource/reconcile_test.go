@@ -101,7 +101,7 @@ func TestReconcile_FailsClosed(t *testing.T) {
 		m := newTestManager(t)
 		// Seed a state entry whose recreation cannot succeed: the member NIC
 		// does not exist in this netns (a renamed/removed NIC after reboot).
-		m.ensureBridgeInState("br-lost", 200, []string{"ghost0"}, 7, "evi-lost")
+		m.ensureBridgeInState("br-lost", 200, memberPlan{requested: []string{"ghost0"}}, 7, "evi-lost")
 		if err := m.persist(); err != nil {
 			t.Fatalf("persist: %v", err)
 		}
