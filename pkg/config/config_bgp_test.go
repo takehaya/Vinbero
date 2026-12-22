@@ -533,4 +533,9 @@ func TestValidatePeersAndAuth_DuplicateTrimmedKeychainName(t *testing.T) {
 	if err := cfg.ValidatePeersAndAuth(); err == nil || !strings.Contains(err.Error(), "duplicate keychain") {
 		t.Fatalf("ValidatePeersAndAuth = %v, want duplicate keychain error", err)
 	}
+	for _, bad := range []string{"::ffff:0.0.0.0", "::ffff:224.0.0.1"} {
+		if err := (&BGPPeerConfig{Neighbor: bad}).Validate(); err == nil {
+			t.Fatalf("BGPPeerConfig(%s).Validate() = nil, want error", bad)
+		}
+	}
 }

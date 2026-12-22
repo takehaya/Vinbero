@@ -166,7 +166,7 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 		s.runtimePeers[pc.Neighbor] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist updated peer %s: %w", pc.Neighbor, err))
 	}
-	res, err := s.mgr.UpdatePeer(ctx, pc, req.Msg.GetDoSoftResetIn())
+	res, err := s.mgr.UpdatePeer(context.WithoutCancel(ctx), pc, req.Msg.GetDoSoftResetIn())
 	if err != nil {
 		s.recoverFailedPeerUpdateLocked(context.WithoutCancel(ctx), prev)
 		return nil, classifyPeerError(err)
@@ -314,7 +314,7 @@ func (s *BgpPeerServer) PeerEnable(ctx context.Context, req *connect.Request[v1.
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer enable %s: %w", neighbor, err))
 		}
 	}
-	if err := s.mgr.EnablePeer(ctx, neighbor); err != nil {
+	if err := s.mgr.EnablePeer(context.WithoutCancel(ctx), neighbor); err != nil {
 		if changedAdmin {
 			p.AdminDown = true
 			s.runtimePeers[neighbor] = p
@@ -346,7 +346,7 @@ func (s *BgpPeerServer) PeerDisable(ctx context.Context, req *connect.Request[v1
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer disable %s: %w", neighbor, err))
 		}
 	}
-	if err := s.mgr.DisablePeer(ctx, neighbor, req.Msg.GetCommunication()); err != nil {
+	if err := s.mgr.DisablePeer(context.WithoutCancel(ctx), neighbor, req.Msg.GetCommunication()); err != nil {
 		if changedAdmin {
 			p.AdminDown = false
 			s.runtimePeers[neighbor] = p
@@ -694,6 +694,7 @@ func parseNeighborIP(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid neighbor address %q: %w", raw, err)
 	}
+	addr = addr.Unmap()
 	if addr.IsUnspecified() || addr.IsMulticast() {
 		return "", fmt.Errorf("invalid neighbor address %q: must be a unicast IP", raw)
 	}

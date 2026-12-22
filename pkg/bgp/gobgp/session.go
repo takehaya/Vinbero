@@ -332,14 +332,16 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	return nil
 }
 
-func (s *Session) lookupAPIPeer(ctx context.Context, srv *gobgpsrv.BgpServer, canonAddr string) *gobgpapi.Peer {
+func (s *Session) lookupAPIPeer(ctx context.Context, srv *gobgpsrv.BgpServer, canonAddr string) (*gobgpapi.Peer, error) {
 	var found *gobgpapi.Peer
-	_ = srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{Address: canonAddr}, func(p *gobgpapi.Peer) {
+	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{Address: canonAddr}, func(p *gobgpapi.Peer) {
 		if found == nil {
 			found = p
 		}
-	})
-	return found
+	}); err != nil {
+		return nil, err
+	}
+	return found, nil
 }
 
 // UpdatePeer updates an existing neighbor's configuration. Non-disruptive
@@ -351,7 +353,10 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		return bgp.UpdatePeerResult{}, bgp.ErrSessionNotStarted
 	}
 	canon := canonicalPeerAddr(p.Neighbor)
-	existing := s.lookupAPIPeer(ctx, srv, canon)
+	existing, err := s.lookupAPIPeer(ctx, srv, canon)
+	if err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("lookup peer %s: %w", p.Neighbor, err)
+	}
 
 	var resp *gobgpapi.UpdatePeerResponse
 	if err := withAPIPeer(p, func(peer *gobgpapi.Peer) error {
@@ -373,7 +378,11 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	}); err != nil {
 		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", p.Neighbor, err)
 	}
-	if err := reconcilePeerAdminState(ctx, srv, canon, s.lookupAPIPeer(ctx, srv, canon), p.AdminDown); err != nil {
+	after, err := s.lookupAPIPeer(ctx, srv, canon)
+	if err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("lookup updated peer %s: %w", p.Neighbor, err)
+	}
+	if err := reconcilePeerAdminState(ctx, srv, canon, after, p.AdminDown); err != nil {
 		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s admin state: %w", p.Neighbor, err)
 	}
 	s.setPeerDescription(p.Neighbor, p.Description)

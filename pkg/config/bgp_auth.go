@@ -65,6 +65,7 @@ func (c *BGPConfig) ValidatePeersAndAuth() error {
 func (p *BGPPeerConfig) Validate() error {
 	if p.Neighbor != "" {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(p.Neighbor)); err == nil {
+			addr = addr.Unmap()
 			if addr.IsUnspecified() || addr.IsMulticast() {
 				return fmt.Errorf("neighbor %q must be a unicast IP", p.Neighbor)
 			}

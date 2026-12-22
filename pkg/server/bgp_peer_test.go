@@ -400,8 +400,8 @@ func TestBgpPeerServer_InterrogateRegressions(t *testing.T) {
 		t.Fatalf("PeerAdd with nil resMgr panicked or failed: %v", err)
 	}
 
-	// 2. Unspecified/multicast neighbors are rejected before reaching GoBGP.
-	for _, bad := range []string{"0.0.0.0", "::", "224.0.0.1", "ff02::1"} {
+	// 2. Unspecified/multicast neighbors (including IPv4-mapped forms) are rejected before reaching GoBGP.
+	for _, bad := range []string{"0.0.0.0", "::", "::ffff:0.0.0.0", "224.0.0.1", "::ffff:224.0.0.1", "ff02::1"} {
 		if _, err := httpSrv.BgpPeerServer().PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
 			Peer: &v1.BgpPeerConfig{Neighbor: bad, PeerAsn: 65062},
 		})); connect.CodeOf(err) != connect.CodeInvalidArgument {
