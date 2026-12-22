@@ -237,7 +237,7 @@ key があれば書いたとおりに使うので、`"slot": 0`、`"locator": ""
 key は上の名前と完全に一致し、1 回だけ現れる必要があります。
 
 設定が与えた値は、登録と一致していなければなりません。
-設定が claim していない behavior、headend scope の外の受信 prefix、scope の外の locator、VRF、slot を与えると、登録は両方の値を示す error で失敗します。
+登録が claim していない behavior、headend scope の外の受信 prefix、scope の外の locator、VRF、slot を与えると、登録は両方の値を示す error で失敗します。
 登録が複数の候補を挙げていて設定がどれも指定しないときは、登録が失敗し、1 つを指定するよう求めます。
 登録が何も許可していない軸は検査しませんが、host は scope の外の宣言をすべて拒否します。
 広告する設定の behavior は、登録が何も claim していなくても検査します。
@@ -250,7 +250,7 @@ headend scope が IPv6 prefix しか持たないと、この IPv4 の受信側�
 設定によって mode が決まります。
 
 - 受信だけの mode は、SID と広告の key を持ちません。plugin は何も originate せず、自分の behavior を持つ経路にだけ反応します。これはごく普通の動かし方です。
-- 確保する mode は、`locator`、`slot`、`decap_vrf` のどれかを持ちます。plugin は host に SID を求め、address を知らされ、その SID を自分の slot に向けます。slot は eBPF の half が入る場所で、[`../plugin-custom-behavior`](../plugin-custom-behavior) がその half です。2 つは `cplane-plugin-2site` の interop シナリオで一緒に動かします。`slot` だけを変えて登録し直すと、登録が input policy を持たず、scope が新しい slot に加えて古い slot も含んでいる限り、SID は残ります。daemon は 1 回の map の更新で SID の dispatch entry を新しい slot に向けるので、SID は address を保ち、トラフィックは drop されず、広告も withdraw されません。scope が古い slot を含まなくなると、plugin が宣言し直す前に SID が消えます。`locator` を変えると、SID を消して別の SID を確保します。
+- 確保する mode は、`locator`、`slot`、`decap_vrf` のどれかを持ちます。plugin は host に SID を求め、address を知らされ、その SID を自分の slot に向けます。slot は eBPF の half が入る場所で、[`../plugin-custom-behavior`](../plugin-custom-behavior/README.ja.md) がその half です。2 つは `cplane-plugin-2site` の interop シナリオで一緒に動かします。`slot` だけを変えて登録し直すと、登録が input policy を持たず、scope が新しい slot に加えて古い slot も含んでいる限り、SID は残ります。daemon は 1 回の map の更新で SID の dispatch entry を新しい slot に向けるので、SID は address を保ち、トラフィックは drop されず、広告も withdraw されません。scope が古い slot を含まなくなると、plugin が宣言し直す前に SID が消えます。`locator` を変えると、SID を消して別の SID を確保します。
 - 広告する mode は、`prefix`、`next_hop`、`vrf` のどれかを持ち、SID の確保も行います。`prefix` と `next_hop` はどちらも必須です。daemon は next hop の無い広告を、next hop を推測せずに拒否します。
 
 受信 prefix が要るのは、guest が headend scope の外の経路も受け取るためです。

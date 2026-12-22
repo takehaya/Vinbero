@@ -212,7 +212,7 @@ host がその集合を保持して次の event で再試行するのは、input
 それ以外では、VRF ができてから宣言し直します。
 2 つの VRF にある同じ prefix は 2 つの entry です。
 data plane は、パケットが届いた access circuit の VRF でパケットを検索します。
-access circuit の VRF が無い port では global VRF で検索します。
+access circuit の無い port では global VRF で検索します。
 そのため、ある tenant のトラフィックを encapsulate する entry は、その tenant の VRF に置きます。
 
 input policy の下では、`Client.ApplyGroups` が headend を group ごとに宣言します。
@@ -230,7 +230,7 @@ replay の間に望む group をすべて宣言します。
 host が replay で宣言されなかった group を消すのは、その後だけです。
 それも、replay が始まってからの group の宣言をすべて受け取っていた場合に限ります。
 この表明が無ければ、宣言されなかったことを理由に消えるものはありません。
-group を作れなかったか送れなかったときは `CompleteGroups` を呼ばずにおけば、host は plugin が持っていたものを残します。
+group を作れなかったか送れなかったときは `CompleteGroups` を呼ばないでください。host は plugin が持っていたものを残します。
 key 付きの group を、適用済みか保留中かを問わず持ったまま、表明せずに replay を終えた plugin は、host の log と plugin の出力の状態で 1 回報告されます。
 そうした group を持たない plugin は表明をする必要がありません。
 
@@ -352,7 +352,7 @@ withdraw は destination の key と NLRI を保ち、属性を省きます。
 元の SDK だけを使う guest は、更新した host でも引き続き動きます。
 `input_features` を import する guest には、更新した host が必要です。
 古い host は、実行の前にこの未知の import を拒否します。
-完全な例は [read-only の observer](../../examples/cplane-bgp-observer) を参照してください。
+完全な例は [read-only の observer](../../examples/cplane-bgp-observer/README.ja.md) を参照してください。
 
 ## テスト
 

@@ -113,7 +113,7 @@ VPN の service SID から IPv6 unicast を最長一致で引く汎用の例は�
 
 `engine.Update(events)` が Ready を返した後、builder は解決した組を受け取り、その View の revision を付けた完全な `cplane.Composition` を作ります。
 `Client.ApplyComposition` は、大きさに上限のある既存の apply transaction の transport を使います。
-新しく commit された desired set は、それが適用できない場合でも、古い再試行に優先します。
+新しく commit された desired set は、それが適用できない場合でも、古い再試行に取って代わります。
 失敗した desired set は、次の event か tick で、最新の ready な View から作り直してください。
 replay の間と入力が不完全な間は書き込みを止めます。
 空で完全な set は出力を取り下げます。

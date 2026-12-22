@@ -118,7 +118,7 @@ make all SCENARIO=cplane-plugin-2site
 ```
 
 control plane の controller は、既定では native で動きます。
-同梱の `sdk/examples/cplane-custom-behavior/plugin.wasm` を選ぶには、変数を sudo 越しに渡して deploy します。
+コンテナに bind mount した `sdk/examples/cplane-custom-behavior/plugin.wasm` を選ぶには、変数を sudo 越しに渡して deploy します。
 
 ```sh
 make deploy SCENARIO=cplane-plugin-2site CPLANE_BACKEND=wasm

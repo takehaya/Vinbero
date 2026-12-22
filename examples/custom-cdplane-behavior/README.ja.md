@@ -149,7 +149,7 @@ sudo bpftool -j map dump name cdplane_policy |
 decision 0 は policy が許可した数を、decision 1 は拒否した数を数えます。
 許可は、prefix の検査を通ったことを意味します。
 パケットが届くかどうかは、そのあとも End.DT4 と host の VRF grant で決まります。
-plugin を複数ロードしている場合は、名前で引かずに、正しい map の ID を特定します。
+同じ plugin を複数ロードしている場合は、名前で引かずに、正しい map の ID を特定します。
 
 ## 既存の環境に登録する
 

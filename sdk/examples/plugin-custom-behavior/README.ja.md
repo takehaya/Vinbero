@@ -1,7 +1,7 @@
 # plugin-custom-behavior
 
 custom-behavior の example の data plane half です。
-cplane half は [`../cplane-custom-behavior`](../cplane-custom-behavior) で、どちらも片方だけではほとんど役に立ちません。
+cplane half は [`../cplane-custom-behavior`](../cplane-custom-behavior/README.ja.md) で、どちらも片方だけではほとんど役に立ちません。
 
 2 つを合わせると、operator が定義した 1 つの SRv6 endpoint behavior が端から端まで動きます。
 
