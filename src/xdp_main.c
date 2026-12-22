@@ -11,12 +11,9 @@ static __always_inline int process_l3(struct xdp_md *ctx, __u16 l3_offset, __u16
         struct ethhdr *eth;
         struct ipv6hdr *ip6h;
 
-        // Local SIDs serve the underlay: only a packet that entered on the
-        // global VRF looks up sid_function_map. A packet from a tenant AC
-        // skips both SID stages and goes to the headend lookup like any
-        // other tenant packet, so a tenant cannot address a local SID
-        // directly (e.g. an End.DT4 that decaps into another VRF).
-        if (vrf_id == 0) {
+        // Local SIDs serve the underlay: only a non-IRB packet that entered on
+        // the global VRF looks up sid_function_map.
+        if (vrf_id == 0 && !tailcall_ctx_is_irb_routed()) {
             // Stage 1: SRH-based endpoint processing
             REDERIVE_ETH_IP6(ctx, l3_offset, eth, ip6h);
             int action = process_srv6_localsid(ctx, eth, ip6h, l3_offset);
@@ -81,13 +78,18 @@ static __always_inline int process_vlan_packet(
     if (svc_action >= 0)
         return svc_action;
 
-    int l2_action = try_l2_headend(ctx, ctx->ingress_ifindex, vlan_id, pkt_len);
+    __u32 irb_vrf_id = 0;
+    int l2_action = try_l2_headend(ctx, ctx->ingress_ifindex, vlan_id, pkt_len, &irb_vrf_id);
     if (l2_action >= 0)
         return l2_action;
 
-    // No configured circuit took the unknown tag: it never reaches L3.
-    if (vrf_verdict == INGRESS_VRF_CIRCUIT_ONLY)
+    if (l2_action == L2_RESULT_IRB_ROUTE) {
+        vrf_id = irb_vrf_id;
+        tailcall_ctx_set_irb_vrf(vrf_id);
+    } else if (vrf_verdict == INGRESS_VRF_CIRCUIT_ONLY) {
+        // No configured circuit took the unknown tag: it never reaches L3.
         return xdp_drop_stat(STATS_VLAN_UNMAPPED_DROP, pkt_len);
+    }
 
     void *data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
@@ -131,9 +133,15 @@ static __always_inline int process_untagged_packet(
     if (svc_action >= 0)
         return svc_action;
 
-    int l2_action = try_l2_headend(ctx, ctx->ingress_ifindex, 0, pkt_len);
+    __u32 irb_vrf_id = 0;
+    int l2_action = try_l2_headend(ctx, ctx->ingress_ifindex, 0, pkt_len, &irb_vrf_id);
     if (l2_action >= 0)
         return l2_action;
+
+    if (l2_action == L2_RESULT_IRB_ROUTE) {
+        vrf_id = irb_vrf_id;
+        tailcall_ctx_set_irb_vrf(vrf_id);
+    }
 
     return process_l3(ctx, 14, eth_proto, vrf_id);
 }

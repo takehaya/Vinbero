@@ -206,6 +206,12 @@ const (
 	VrfServiceVrfSetPolicyProcedure = "/vinbero.v1.VrfService/VrfSetPolicy"
 	// VrfServiceVrfShowProcedure is the fully-qualified name of the VrfService's VrfShow RPC.
 	VrfServiceVrfShowProcedure = "/vinbero.v1.VrfService/VrfShow"
+	// VrfServiceVrfIrbAttachProcedure is the fully-qualified name of the VrfService's VrfIrbAttach RPC.
+	VrfServiceVrfIrbAttachProcedure = "/vinbero.v1.VrfService/VrfIrbAttach"
+	// VrfServiceVrfIrbDetachProcedure is the fully-qualified name of the VrfService's VrfIrbDetach RPC.
+	VrfServiceVrfIrbDetachProcedure = "/vinbero.v1.VrfService/VrfIrbDetach"
+	// VrfServiceVrfIrbListProcedure is the fully-qualified name of the VrfService's VrfIrbList RPC.
+	VrfServiceVrfIrbListProcedure = "/vinbero.v1.VrfService/VrfIrbList"
 )
 
 // These variables are the protoreflect.Descriptor objects for the RPCs defined in this package.
@@ -276,6 +282,9 @@ var (
 	vrfServiceVrfAcRemoveMethodDescriptor               = vrfServiceServiceDescriptor.Methods().ByName("VrfAcRemove")
 	vrfServiceVrfSetPolicyMethodDescriptor              = vrfServiceServiceDescriptor.Methods().ByName("VrfSetPolicy")
 	vrfServiceVrfShowMethodDescriptor                   = vrfServiceServiceDescriptor.Methods().ByName("VrfShow")
+	vrfServiceVrfIrbAttachMethodDescriptor              = vrfServiceServiceDescriptor.Methods().ByName("VrfIrbAttach")
+	vrfServiceVrfIrbDetachMethodDescriptor              = vrfServiceServiceDescriptor.Methods().ByName("VrfIrbDetach")
+	vrfServiceVrfIrbListMethodDescriptor                = vrfServiceServiceDescriptor.Methods().ByName("VrfIrbList")
 )
 
 // SidFunctionServiceClient is a client for the vinbero.v1.SidFunctionService service.
@@ -1889,6 +1898,9 @@ type VrfServiceClient interface {
 	VrfAcRemove(context.Context, *connect.Request[v1.VrfAcRemoveRequest]) (*connect.Response[v1.VrfAcRemoveResponse], error)
 	VrfSetPolicy(context.Context, *connect.Request[v1.VrfSetPolicyRequest]) (*connect.Response[v1.VrfSetPolicyResponse], error)
 	VrfShow(context.Context, *connect.Request[v1.VrfShowRequest]) (*connect.Response[v1.VrfShowResponse], error)
+	VrfIrbAttach(context.Context, *connect.Request[v1.VrfIrbAttachRequest]) (*connect.Response[v1.VrfIrbAttachResponse], error)
+	VrfIrbDetach(context.Context, *connect.Request[v1.VrfIrbDetachRequest]) (*connect.Response[v1.VrfIrbDetachResponse], error)
+	VrfIrbList(context.Context, *connect.Request[v1.VrfIrbListRequest]) (*connect.Response[v1.VrfIrbListResponse], error)
 }
 
 // NewVrfServiceClient constructs a client for the vinbero.v1.VrfService service. By default, it
@@ -1961,6 +1973,24 @@ func NewVrfServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...
 			connect.WithSchema(vrfServiceVrfShowMethodDescriptor),
 			connect.WithClientOptions(opts...),
 		),
+		vrfIrbAttach: connect.NewClient[v1.VrfIrbAttachRequest, v1.VrfIrbAttachResponse](
+			httpClient,
+			baseURL+VrfServiceVrfIrbAttachProcedure,
+			connect.WithSchema(vrfServiceVrfIrbAttachMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		vrfIrbDetach: connect.NewClient[v1.VrfIrbDetachRequest, v1.VrfIrbDetachResponse](
+			httpClient,
+			baseURL+VrfServiceVrfIrbDetachProcedure,
+			connect.WithSchema(vrfServiceVrfIrbDetachMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		vrfIrbList: connect.NewClient[v1.VrfIrbListRequest, v1.VrfIrbListResponse](
+			httpClient,
+			baseURL+VrfServiceVrfIrbListProcedure,
+			connect.WithSchema(vrfServiceVrfIrbListMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -1976,6 +2006,9 @@ type vrfServiceClient struct {
 	vrfAcRemove           *connect.Client[v1.VrfAcRemoveRequest, v1.VrfAcRemoveResponse]
 	vrfSetPolicy          *connect.Client[v1.VrfSetPolicyRequest, v1.VrfSetPolicyResponse]
 	vrfShow               *connect.Client[v1.VrfShowRequest, v1.VrfShowResponse]
+	vrfIrbAttach          *connect.Client[v1.VrfIrbAttachRequest, v1.VrfIrbAttachResponse]
+	vrfIrbDetach          *connect.Client[v1.VrfIrbDetachRequest, v1.VrfIrbDetachResponse]
+	vrfIrbList            *connect.Client[v1.VrfIrbListRequest, v1.VrfIrbListResponse]
 }
 
 // VrfCreate calls vinbero.v1.VrfService.VrfCreate.
@@ -2028,6 +2061,21 @@ func (c *vrfServiceClient) VrfShow(ctx context.Context, req *connect.Request[v1.
 	return c.vrfShow.CallUnary(ctx, req)
 }
 
+// VrfIrbAttach calls vinbero.v1.VrfService.VrfIrbAttach.
+func (c *vrfServiceClient) VrfIrbAttach(ctx context.Context, req *connect.Request[v1.VrfIrbAttachRequest]) (*connect.Response[v1.VrfIrbAttachResponse], error) {
+	return c.vrfIrbAttach.CallUnary(ctx, req)
+}
+
+// VrfIrbDetach calls vinbero.v1.VrfService.VrfIrbDetach.
+func (c *vrfServiceClient) VrfIrbDetach(ctx context.Context, req *connect.Request[v1.VrfIrbDetachRequest]) (*connect.Response[v1.VrfIrbDetachResponse], error) {
+	return c.vrfIrbDetach.CallUnary(ctx, req)
+}
+
+// VrfIrbList calls vinbero.v1.VrfService.VrfIrbList.
+func (c *vrfServiceClient) VrfIrbList(ctx context.Context, req *connect.Request[v1.VrfIrbListRequest]) (*connect.Response[v1.VrfIrbListResponse], error) {
+	return c.vrfIrbList.CallUnary(ctx, req)
+}
+
 // VrfServiceHandler is an implementation of the vinbero.v1.VrfService service.
 type VrfServiceHandler interface {
 	VrfCreate(context.Context, *connect.Request[v1.VrfCreateRequest]) (*connect.Response[v1.VrfCreateResponse], error)
@@ -2040,6 +2088,9 @@ type VrfServiceHandler interface {
 	VrfAcRemove(context.Context, *connect.Request[v1.VrfAcRemoveRequest]) (*connect.Response[v1.VrfAcRemoveResponse], error)
 	VrfSetPolicy(context.Context, *connect.Request[v1.VrfSetPolicyRequest]) (*connect.Response[v1.VrfSetPolicyResponse], error)
 	VrfShow(context.Context, *connect.Request[v1.VrfShowRequest]) (*connect.Response[v1.VrfShowResponse], error)
+	VrfIrbAttach(context.Context, *connect.Request[v1.VrfIrbAttachRequest]) (*connect.Response[v1.VrfIrbAttachResponse], error)
+	VrfIrbDetach(context.Context, *connect.Request[v1.VrfIrbDetachRequest]) (*connect.Response[v1.VrfIrbDetachResponse], error)
+	VrfIrbList(context.Context, *connect.Request[v1.VrfIrbListRequest]) (*connect.Response[v1.VrfIrbListResponse], error)
 }
 
 // NewVrfServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -2108,6 +2159,24 @@ func NewVrfServiceHandler(svc VrfServiceHandler, opts ...connect.HandlerOption) 
 		connect.WithSchema(vrfServiceVrfShowMethodDescriptor),
 		connect.WithHandlerOptions(opts...),
 	)
+	vrfServiceVrfIrbAttachHandler := connect.NewUnaryHandler(
+		VrfServiceVrfIrbAttachProcedure,
+		svc.VrfIrbAttach,
+		connect.WithSchema(vrfServiceVrfIrbAttachMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	vrfServiceVrfIrbDetachHandler := connect.NewUnaryHandler(
+		VrfServiceVrfIrbDetachProcedure,
+		svc.VrfIrbDetach,
+		connect.WithSchema(vrfServiceVrfIrbDetachMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	vrfServiceVrfIrbListHandler := connect.NewUnaryHandler(
+		VrfServiceVrfIrbListProcedure,
+		svc.VrfIrbList,
+		connect.WithSchema(vrfServiceVrfIrbListMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/vinbero.v1.VrfService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case VrfServiceVrfCreateProcedure:
@@ -2130,6 +2199,12 @@ func NewVrfServiceHandler(svc VrfServiceHandler, opts ...connect.HandlerOption) 
 			vrfServiceVrfSetPolicyHandler.ServeHTTP(w, r)
 		case VrfServiceVrfShowProcedure:
 			vrfServiceVrfShowHandler.ServeHTTP(w, r)
+		case VrfServiceVrfIrbAttachProcedure:
+			vrfServiceVrfIrbAttachHandler.ServeHTTP(w, r)
+		case VrfServiceVrfIrbDetachProcedure:
+			vrfServiceVrfIrbDetachHandler.ServeHTTP(w, r)
+		case VrfServiceVrfIrbListProcedure:
+			vrfServiceVrfIrbListHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2177,4 +2252,16 @@ func (UnimplementedVrfServiceHandler) VrfSetPolicy(context.Context, *connect.Req
 
 func (UnimplementedVrfServiceHandler) VrfShow(context.Context, *connect.Request[v1.VrfShowRequest]) (*connect.Response[v1.VrfShowResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.VrfService.VrfShow is not implemented"))
+}
+
+func (UnimplementedVrfServiceHandler) VrfIrbAttach(context.Context, *connect.Request[v1.VrfIrbAttachRequest]) (*connect.Response[v1.VrfIrbAttachResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.VrfService.VrfIrbAttach is not implemented"))
+}
+
+func (UnimplementedVrfServiceHandler) VrfIrbDetach(context.Context, *connect.Request[v1.VrfIrbDetachRequest]) (*connect.Response[v1.VrfIrbDetachResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.VrfService.VrfIrbDetach is not implemented"))
+}
+
+func (UnimplementedVrfServiceHandler) VrfIrbList(context.Context, *connect.Request[v1.VrfIrbListRequest]) (*connect.Response[v1.VrfIrbListResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.VrfService.VrfIrbList is not implemented"))
 }

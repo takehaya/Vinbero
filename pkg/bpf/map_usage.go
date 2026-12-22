@@ -47,6 +47,7 @@ func (m *MapOperations) ReadMapUsage() ([]MapUsage, error) {
 		{"mup_uplink_v6_map", m.objs.MupUplinkV6Map},
 		{"esi_map", m.objs.EsiMap},
 		{"ingress_vrf_map", m.objs.IngressVrfMap},
+		{"bd_irb_gw_map", m.objs.BdIrbGwMap},
 	}
 
 	out := make([]MapUsage, 0, len(targets)+1)

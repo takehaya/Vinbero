@@ -29,6 +29,9 @@ type fakeProgrammer struct {
 	enabled     bool
 	defaultDeny bool
 	denyAction  uint8
+	irbGateways map[bpf.BdIrbGwKey]bpf.BdIrbGwVal
+	irbEnabled  bool
+	irbErr      error
 	calls       int
 }
 
@@ -40,6 +43,19 @@ func (f *fakeProgrammer) SetIngressVrf(mapping map[bpf.IngressACKey]uint32) erro
 func (f *fakeProgrammer) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error {
 	f.enabled, f.defaultDeny, f.denyAction = enabled, defaultDeny, denyAction
 	f.calls++
+	return nil
+}
+
+func (f *fakeProgrammer) SetIrbGateways(gateways map[bpf.BdIrbGwKey]bpf.BdIrbGwVal) error {
+	if f.irbErr != nil {
+		return f.irbErr
+	}
+	f.irbGateways = gateways
+	return nil
+}
+
+func (f *fakeProgrammer) SetIrbPolicy(enabled bool) error {
+	f.irbEnabled = enabled
 	return nil
 }
 

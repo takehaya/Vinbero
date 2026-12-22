@@ -2213,6 +2213,9 @@ const (
 	VrfService_VrfAcRemove_FullMethodName           = "/vinbero.v1.VrfService/VrfAcRemove"
 	VrfService_VrfSetPolicy_FullMethodName          = "/vinbero.v1.VrfService/VrfSetPolicy"
 	VrfService_VrfShow_FullMethodName               = "/vinbero.v1.VrfService/VrfShow"
+	VrfService_VrfIrbAttach_FullMethodName          = "/vinbero.v1.VrfService/VrfIrbAttach"
+	VrfService_VrfIrbDetach_FullMethodName          = "/vinbero.v1.VrfService/VrfIrbDetach"
+	VrfService_VrfIrbList_FullMethodName            = "/vinbero.v1.VrfService/VrfIrbList"
 )
 
 // VrfServiceClient is the client API for VrfService service.
@@ -2229,6 +2232,9 @@ type VrfServiceClient interface {
 	VrfAcRemove(ctx context.Context, in *VrfAcRemoveRequest, opts ...grpc.CallOption) (*VrfAcRemoveResponse, error)
 	VrfSetPolicy(ctx context.Context, in *VrfSetPolicyRequest, opts ...grpc.CallOption) (*VrfSetPolicyResponse, error)
 	VrfShow(ctx context.Context, in *VrfShowRequest, opts ...grpc.CallOption) (*VrfShowResponse, error)
+	VrfIrbAttach(ctx context.Context, in *VrfIrbAttachRequest, opts ...grpc.CallOption) (*VrfIrbAttachResponse, error)
+	VrfIrbDetach(ctx context.Context, in *VrfIrbDetachRequest, opts ...grpc.CallOption) (*VrfIrbDetachResponse, error)
+	VrfIrbList(ctx context.Context, in *VrfIrbListRequest, opts ...grpc.CallOption) (*VrfIrbListResponse, error)
 }
 
 type vrfServiceClient struct {
@@ -2329,6 +2335,33 @@ func (c *vrfServiceClient) VrfShow(ctx context.Context, in *VrfShowRequest, opts
 	return out, nil
 }
 
+func (c *vrfServiceClient) VrfIrbAttach(ctx context.Context, in *VrfIrbAttachRequest, opts ...grpc.CallOption) (*VrfIrbAttachResponse, error) {
+	out := new(VrfIrbAttachResponse)
+	err := c.cc.Invoke(ctx, VrfService_VrfIrbAttach_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *vrfServiceClient) VrfIrbDetach(ctx context.Context, in *VrfIrbDetachRequest, opts ...grpc.CallOption) (*VrfIrbDetachResponse, error) {
+	out := new(VrfIrbDetachResponse)
+	err := c.cc.Invoke(ctx, VrfService_VrfIrbDetach_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *vrfServiceClient) VrfIrbList(ctx context.Context, in *VrfIrbListRequest, opts ...grpc.CallOption) (*VrfIrbListResponse, error) {
+	out := new(VrfIrbListResponse)
+	err := c.cc.Invoke(ctx, VrfService_VrfIrbList_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VrfServiceServer is the server API for VrfService service.
 // All implementations should embed UnimplementedVrfServiceServer
 // for forward compatibility
@@ -2343,6 +2376,9 @@ type VrfServiceServer interface {
 	VrfAcRemove(context.Context, *VrfAcRemoveRequest) (*VrfAcRemoveResponse, error)
 	VrfSetPolicy(context.Context, *VrfSetPolicyRequest) (*VrfSetPolicyResponse, error)
 	VrfShow(context.Context, *VrfShowRequest) (*VrfShowResponse, error)
+	VrfIrbAttach(context.Context, *VrfIrbAttachRequest) (*VrfIrbAttachResponse, error)
+	VrfIrbDetach(context.Context, *VrfIrbDetachRequest) (*VrfIrbDetachResponse, error)
+	VrfIrbList(context.Context, *VrfIrbListRequest) (*VrfIrbListResponse, error)
 }
 
 // UnimplementedVrfServiceServer should be embedded to have forward compatible implementations.
@@ -2378,6 +2414,15 @@ func (UnimplementedVrfServiceServer) VrfSetPolicy(context.Context, *VrfSetPolicy
 }
 func (UnimplementedVrfServiceServer) VrfShow(context.Context, *VrfShowRequest) (*VrfShowResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method VrfShow not implemented")
+}
+func (UnimplementedVrfServiceServer) VrfIrbAttach(context.Context, *VrfIrbAttachRequest) (*VrfIrbAttachResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method VrfIrbAttach not implemented")
+}
+func (UnimplementedVrfServiceServer) VrfIrbDetach(context.Context, *VrfIrbDetachRequest) (*VrfIrbDetachResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method VrfIrbDetach not implemented")
+}
+func (UnimplementedVrfServiceServer) VrfIrbList(context.Context, *VrfIrbListRequest) (*VrfIrbListResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method VrfIrbList not implemented")
 }
 
 // UnsafeVrfServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -2571,6 +2616,60 @@ func _VrfService_VrfShow_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VrfService_VrfIrbAttach_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VrfIrbAttachRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VrfServiceServer).VrfIrbAttach(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VrfService_VrfIrbAttach_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VrfServiceServer).VrfIrbAttach(ctx, req.(*VrfIrbAttachRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _VrfService_VrfIrbDetach_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VrfIrbDetachRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VrfServiceServer).VrfIrbDetach(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VrfService_VrfIrbDetach_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VrfServiceServer).VrfIrbDetach(ctx, req.(*VrfIrbDetachRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _VrfService_VrfIrbList_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VrfIrbListRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VrfServiceServer).VrfIrbList(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VrfService_VrfIrbList_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VrfServiceServer).VrfIrbList(ctx, req.(*VrfIrbListRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VrfService_ServiceDesc is the grpc.ServiceDesc for VrfService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2617,6 +2716,18 @@ var VrfService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "VrfShow",
 			Handler:    _VrfService_VrfShow_Handler,
+		},
+		{
+			MethodName: "VrfIrbAttach",
+			Handler:    _VrfService_VrfIrbAttach_Handler,
+		},
+		{
+			MethodName: "VrfIrbDetach",
+			Handler:    _VrfService_VrfIrbDetach_Handler,
+		},
+		{
+			MethodName: "VrfIrbList",
+			Handler:    _VrfService_VrfIrbList_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

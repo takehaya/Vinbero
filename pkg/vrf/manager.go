@@ -137,6 +137,7 @@ type VRF struct {
 	RemoveWithInterface []AC
 	Device              *Device
 	Bridge              *Bridge
+	IRB                 *IRB
 }
 
 // Manager owns the VRF objects, the id allocator (monotonic; 0 reserved for the
@@ -297,6 +298,10 @@ func (v *VRF) clone() VRF {
 		b.Members = append([]string(nil), v.Bridge.Members...)
 		b.ConfigMembers = append([]string(nil), v.Bridge.ConfigMembers...)
 		out.Bridge = &b
+	}
+	if v.IRB != nil {
+		irb := *v.IRB
+		out.IRB = &irb
 	}
 	return out
 }
@@ -616,7 +621,7 @@ func (m *Manager) DeleteIfBare(name string, id uint32) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	v, ok := m.byName[name]
-	if !ok || name == GlobalVRFName || v.ID != id || len(v.ACs) != 0 || v.Device != nil || v.Bridge != nil {
+	if !ok || name == GlobalVRFName || v.ID != id || len(v.ACs) != 0 || v.Device != nil || v.Bridge != nil || v.IRB != nil {
 		return false
 	}
 	m.deleteLocked(name, v)
@@ -894,7 +899,7 @@ func (m *Manager) FinishRestore(declared, held []string) []string {
 		_, isConfig := m.configOrigin[name]
 		_, isDeclared := decl[name]
 		isHeld := slices.Contains(held, name)
-		if wasRestored && isConfig && !isDeclared && !isHeld && len(v.ACs) == 0 && v.Device == nil && v.Bridge == nil {
+		if wasRestored && isConfig && !isDeclared && !isHeld && len(v.ACs) == 0 && v.Device == nil && v.Bridge == nil && v.IRB == nil && len(m.irbReferencingL3VRFLocked(name)) == 0 {
 			delete(m.byName, name)
 			delete(m.byID, v.ID)
 			delete(m.configOrigin, name)
@@ -1363,6 +1368,8 @@ func (m *Manager) Policy() Policy {
 type Programmer interface {
 	SetIngressVrf(mapping map[bpf.IngressACKey]uint32) error
 	SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error
+	SetIrbGateways(gateways map[bpf.BdIrbGwKey]bpf.BdIrbGwVal) error
+	SetIrbPolicy(enabled bool) error
 }
 
 // L3mdevRuleKeeper keeps the kernel's l3mdev ip rule for the VRFs whose ACs
@@ -1476,6 +1483,10 @@ func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programme
 func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Programmer) (saved func() error, err error) {
 	done := func() error { return nil }
 	snaps, pol := m.reconcileSnapshot()
+	gws, err := m.irbGatewaysSnapshot()
+	if err != nil {
+		return done, err
+	}
 	res, err := m.resolveACs(snaps, resolve)
 	if err != nil {
 		return done, err
@@ -1491,6 +1502,12 @@ func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Prog
 	}
 	m.setProgrammed(res.programmed)
 	m.keepL3mdevRule(snaps, res.mapping)
+	if err := prog.SetIrbGateways(gws); err != nil {
+		return done, err
+	}
+	if err := prog.SetIrbPolicy(len(gws) > 0); err != nil {
+		return done, err
+	}
 	if len(res.gone) > 0 && m.dropGoneACs(res.gone) {
 		return m.SaveLater(), nil
 	}

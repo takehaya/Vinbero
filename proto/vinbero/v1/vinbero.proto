@@ -649,6 +649,15 @@ message Vrf {
   // the route would cut off: that circuit. The table stays open until a
   // start that finds none. Server-reported (VrfShow).
   string table_held_open = 11;
+  VrfIrb irb = 12; // Symmetric EVPN IRB facet; unset = none
+}
+
+// VrfIrb configures Symmetric EVPN IRB on a VRF's bridge facet (SVI).
+message VrfIrb {
+  string l3_vrf = 1; // Target L3 VRF name (empty defaults to this VRF)
+  string anycast_mac = 2; // 48-bit unicast Anycast Gateway MAC
+  string anycast_ipv4 = 3; // Optional Anycast Gateway IPv4 CIDR (e.g. "10.10.0.1/24")
+  string anycast_ipv6 = 4; // Optional Anycast Gateway IPv6 CIDR (e.g. "2001:db8:10::1/64")
 }
 
 message VrfCreateRequest {
@@ -909,6 +918,9 @@ service VrfService {
   rpc VrfAcRemove(VrfAcRemoveRequest) returns (VrfAcRemoveResponse);
   rpc VrfSetPolicy(VrfSetPolicyRequest) returns (VrfSetPolicyResponse);
   rpc VrfShow(VrfShowRequest) returns (VrfShowResponse);
+  rpc VrfIrbAttach(VrfIrbAttachRequest) returns (VrfIrbAttachResponse);
+  rpc VrfIrbDetach(VrfIrbDetachRequest) returns (VrfIrbDetachResponse);
+  rpc VrfIrbList(VrfIrbListRequest) returns (VrfIrbListResponse);
 }
 
 // VrfAc is an ingress access circuit ({interface, VLAN}) that belongs to a VRF.
@@ -957,6 +969,33 @@ message VrfSetPolicyRequest {
 }
 message VrfSetPolicyResponse {
   VrfPolicy policy = 1;
+}
+
+message VrfIrbAttachRequest {
+  string vrf_name = 1;
+  VrfIrb irb = 2;
+}
+message VrfIrbAttachResponse {
+  Vrf vrf = 1;
+}
+
+message VrfIrbDetachRequest {
+  string vrf_name = 1;
+}
+message VrfIrbDetachResponse {}
+
+message VrfIrbEntry {
+  string vrf_name = 1;
+  string bridge_name = 2;
+  uint32 bd_id = 3;
+  uint32 svi_ifindex = 4;
+  uint32 l3_vrf_id = 5;
+  VrfIrb irb = 6;
+}
+
+message VrfIrbListRequest {}
+message VrfIrbListResponse {
+  repeated VrfIrbEntry irbs = 1;
 }
 
 message VrfShowRequest {

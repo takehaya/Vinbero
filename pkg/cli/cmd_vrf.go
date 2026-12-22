@@ -181,6 +181,9 @@ func vrfCommand() *cli.Command {
 					return nil
 				},
 			},
+			vrfIrbAttachCommand(),
+			vrfIrbDetachCommand(),
+			vrfIrbListCommand(),
 			{
 				Name:  "ac-add",
 				Usage: "Add an ingress access circuit {interface, vlan} to a VRF (creates the VRF)",
@@ -282,7 +285,7 @@ func vrfCommand() *cli.Command {
 					if p := resp.Msg.GetPolicy(); p != nil {
 						fmt.Printf("policy: default_deny=%t deny_action=%s\n", p.GetDefaultDeny(), p.GetDenyAction())
 					}
-					headers := []string{"VRF", "VRF_ID", "TABLE_ID", "IFINDEX", "BD_ID", "BRIDGE", "INTERFACE", "VLAN"}
+					headers := []string{"VRF", "VRF_ID", "TABLE_ID", "IFINDEX", "BD_ID", "BRIDGE", "IRB_VRF", "IRB_MAC", "INTERFACE", "VLAN"}
 					var rows [][]string
 					for _, v := range resp.Msg.Vrfs {
 						// Facet columns repeat per AC row; "-" = the facet is absent.
@@ -296,13 +299,18 @@ func vrfCommand() *cli.Command {
 							bdID = fmt.Sprintf("%d", b.GetBdId())
 							bridge = b.GetName()
 						}
+						irbVrf, irbMac := "-", "-"
+						if irb := v.GetIrb(); irb != nil {
+							irbVrf = irb.GetL3Vrf()
+							irbMac = irb.GetAnycastMac()
+						}
 						if len(v.Acs) == 0 {
-							rows = append(rows, []string{v.Name, fmt.Sprintf("%d", v.VrfId), tableID, ifindex, bdID, bridge, "-", "-"})
+							rows = append(rows, []string{v.Name, fmt.Sprintf("%d", v.VrfId), tableID, ifindex, bdID, bridge, irbVrf, irbMac, "-", "-"})
 							continue
 						}
 						for _, ac := range v.Acs {
 							rows = append(rows, []string{
-								v.Name, fmt.Sprintf("%d", v.VrfId), tableID, ifindex, bdID, bridge,
+								v.Name, fmt.Sprintf("%d", v.VrfId), tableID, ifindex, bdID, bridge, irbVrf, irbMac,
 								ac.InterfaceName, fmt.Sprintf("%d", ac.Vlan),
 							})
 						}

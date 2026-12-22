@@ -111,7 +111,7 @@ func (m *ResourceManager) Reconcile() error {
 	err := func() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		empty = len(m.state.Bridges) == 0 && len(m.state.VRFs) == 0
+		empty = len(m.state.Bridges) == 0 && len(m.state.VRFs) == 0 && len(m.state.IRBs) == 0
 		if err := m.settleSharedMembersLocked(); err != nil {
 			return fmt.Errorf("reconcile the members recorded in state %s: %w", m.statePath, err)
 		}
@@ -156,6 +156,12 @@ func (m *ResourceManager) Reconcile() error {
 			}
 		}
 		m.openHeldTablesLocked()
+		for i := range m.state.IRBs {
+			irb := &m.state.IRBs[i]
+			if err := m.reconcileIRBLocked(irb); err != nil {
+				return fix("irb "+irb.BridgeName, err)
+			}
+		}
 		return nil
 	}()
 	if err != nil {

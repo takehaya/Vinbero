@@ -15,9 +15,11 @@ import (
 )
 
 type recordingProg struct {
-	mapping map[bpf.IngressACKey]uint32
-	enabled bool
-	deny    bool
+	mapping     map[bpf.IngressACKey]uint32
+	enabled     bool
+	deny        bool
+	irbGateways map[bpf.BdIrbGwKey]bpf.BdIrbGwVal
+	irbEnabled  bool
 	// onWrite runs when ingress_vrf_map is written.
 	onWrite func()
 }
@@ -32,6 +34,16 @@ func (p *recordingProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
 
 func (p *recordingProg) SetIngressPolicy(enabled, defaultDeny bool, _ uint8) error {
 	p.enabled, p.deny = enabled, defaultDeny
+	return nil
+}
+
+func (p *recordingProg) SetIrbGateways(gws map[bpf.BdIrbGwKey]bpf.BdIrbGwVal) error {
+	p.irbGateways = gws
+	return nil
+}
+
+func (p *recordingProg) SetIrbPolicy(enabled bool) error {
+	p.irbEnabled = enabled
 	return nil
 }
 
@@ -310,5 +322,87 @@ func TestRestoreVRFs_RemovesACsThatGoWithTheirInterface(t *testing.T) {
 	if len(saved) != 2 || saved[0] != (netresource.ManagedAC{Interface: "lo", RemoveWithInterface: true}) ||
 		saved[1] != (netresource.ManagedAC{Interface: "vb-kept0"}) {
 		t.Errorf("saved runtime_acs = %+v, want lo (marked) and vb-kept0", saved)
+	}
+}
+
+func TestRestoreVRFs_SeedsPersistedIRBAndProgramsBeforeAttach(t *testing.T) {
+	state := `{
+		"vrfs": [{"name": "tenant-a", "table_id": 100, "members": [], "ifindex": 50}],
+		"bridges": [{"name": "br100", "bd_id": 100, "members": [], "ifindex": 60, "vrf": "evi-100"}],
+		"irbs": [{"bridge_name": "br100", "owner_vrf": "evi-100", "l3_vrf": "tenant-a", "anycast_mac": "02:00:00:00:01:00", "anycast_ipv4": "10.10.0.1/24"}]
+	}`
+	resMgr := resourceManagerWith(t, state)
+	mgr := vrf.NewManager()
+	prog := &recordingProg{}
+	if err := restoreVRFs(config.VRFsConfig{}, nil, false, mgr, prog, nil, resMgr, zap.NewNop()); err != nil {
+		t.Fatalf("restoreVRFs: %v", err)
+	}
+	v, ok := mgr.Get("evi-100")
+	if !ok || v.IRB == nil || v.IRB.L3VRF != "tenant-a" || v.IRB.AnycastMAC != "02:00:00:00:01:00" {
+		t.Fatalf("restored evi-100 IRB = %+v", v.IRB)
+	}
+	l3ID, _ := mgr.IDForName("tenant-a")
+	wantKey := bpf.BdIrbGwKey{BdId: 100, Mac: [6]uint8{0x02, 0, 0, 0, 1, 0}}
+	if !prog.irbEnabled || prog.irbGateways[wantKey] != (bpf.BdIrbGwVal{L3VrfId: l3ID, SviIfindex: 60}) {
+		t.Errorf("programmed IRB = enabled:%v gws:%+v", prog.irbEnabled, prog.irbGateways)
+	}
+}
+
+type fakeBootDeviceOps struct{}
+
+func (fakeBootDeviceOps) CreateVrf(string, uint32, []string, *bool, bool) (uint32, error) {
+	return 50, nil
+}
+func (fakeBootDeviceOps) DeleteVrf(string) error { return nil }
+func (fakeBootDeviceOps) RecordedMembers() (map[string][]string, map[string][]string) {
+	return nil, nil
+}
+
+type fakeBootBridgeOps struct{}
+
+func (fakeBootBridgeOps) CreateBridge(string, uint16, []string, string) (uint32, error) {
+	return 60, nil
+}
+func (fakeBootBridgeOps) DeleteBridge(string) error               { return nil }
+func (fakeBootBridgeOps) AddBridgeMember(string, string) error    { return nil }
+func (fakeBootBridgeOps) RemoveBridgeMember(string, string) error { return nil }
+func (fakeBootBridgeOps) RecordedMembers() (map[string][]string, map[string][]string) {
+	return nil, nil
+}
+
+type fakeBootIRBOps struct{ calls int }
+
+func (f *fakeBootIRBOps) ConfigureIRB(string, string, string, string, string, string) error {
+	f.calls++
+	return nil
+}
+func (f *fakeBootIRBOps) TeardownIRB(string) error { return nil }
+
+// Config entries may declare the EVI (with irb.l3_vrf) before the L3 VRF entry.
+func TestLoadVRFs_ForwardReferenceIRB(t *testing.T) {
+	cfg := config.VRFsConfig{
+		Entries: []config.VRFConfig{
+			{
+				Name:   "evi-100",
+				Bridge: &config.VRFBridgeConfig{Name: "br100", BdID: 100},
+				IRB:    &config.VRFIRBConfig{L3VRF: "tenant-a", AnycastMAC: "02:00:00:00:01:00", AnycastIPv4: "10.10.0.1/24"},
+			},
+			{
+				Name:    "tenant-a",
+				TableID: 100,
+			},
+		},
+	}
+	mgr := vrf.NewManager()
+	irbOps := &fakeBootIRBOps{}
+	if err := loadVRFs(cfg, mgr, fakeBootDeviceOps{}, fakeBootBridgeOps{}, irbOps, zap.NewNop()); err != nil {
+		t.Fatalf("loadVRFs forward reference: %v", err)
+	}
+	if irbOps.calls != 1 {
+		t.Errorf("ConfigureIRB calls = %d, want 1", irbOps.calls)
+	}
+	v, _ := mgr.Get("evi-100")
+	if v.IRB == nil || v.IRB.L3VRF != "tenant-a" {
+		t.Fatalf("evi-100 IRB = %+v", v.IRB)
 	}
 }
