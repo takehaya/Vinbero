@@ -665,7 +665,8 @@ func buildEVPNIPPrefixAttrs(r bgp.EVPNRoute, nlri *gobgppkt.EVPNNLRI, nh netip.A
 	}
 	if r.L3SRv6SID != "" {
 		sid, err := netip.ParseAddr(r.L3SRv6SID)
-		if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
+		if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() ||
+			sid.IsLoopback() || sid.IsLinkLocalUnicast() || sid.IsMulticast() {
 			return nil, fmt.Errorf("EVPN RT5 SID must be a usable IPv6 SID: %q", r.L3SRv6SID)
 		}
 		psid, err := buildSRv6ServicePrefixSID(

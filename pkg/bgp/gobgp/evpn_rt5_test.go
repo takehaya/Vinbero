@@ -182,6 +182,9 @@ func TestEncodeEVPNIPPrefix_RejectsInvalidInputs(t *testing.T) {
 		{"bad RouterMAC", func(r *bgp.EVPNRoute) { r.RouterMAC = "not-a-mac" }},
 		{"bad prefix", func(r *bgp.EVPNRoute) { r.Prefix = "not-a-cidr" }},
 		{"IPv4 next hop", func(r *bgp.EVPNRoute) { r.NextHop = "192.0.2.1" }},
+		{"loopback SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "::1" }},
+		{"link-local SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "fe80::1" }},
+		{"multicast SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "ff02::1" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
