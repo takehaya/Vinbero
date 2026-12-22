@@ -38,7 +38,7 @@ func TestDecodePrefixSIDSubSubTLVs(t *testing.T) {
 		unknownSubSubTLV(255, []byte{0x66}),
 	))
 
-	got := decodePrefixSIDSubSubTLVs(in, 0, gobgppkt.TLVTypeSRv6L3Service)
+	got := decodePrefixSIDSubSubTLVs(in, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
 	want := []bgp.PrefixSIDSubSubTLV{
 		{Type: bgp.MinCustomPrefixSIDSubSubTLVType, Value: []byte{0x22}},
 		{Type: 99, Value: []byte{0x33, 0x44}},
@@ -50,7 +50,7 @@ func TestDecodePrefixSIDSubSubTLVs(t *testing.T) {
 
 	// The values are copies: a consumer may keep the decoded route.
 	src := unknownSubSubTLV(7, []byte{1, 2, 3})
-	got = decodePrefixSIDSubSubTLVs(srv6InfoAttr(t, gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT4, src)), 0, gobgppkt.TLVTypeSRv6L3Service)
+	got = decodePrefixSIDSubSubTLVs(srv6InfoAttr(t, gobgppkt.NewSRv6InformationSubTLV(sid, gobgppkt.END_DT4, src)), vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
 	src.Value[0] = 0xff
 	if len(got) != 1 || got[0].Value[0] != 1 {
 		t.Fatalf("decoded value = %v, want a copy of [1 2 3]", got)
@@ -78,7 +78,7 @@ func TestDecodePrefixSIDSubSubTLVs_NoUsableInformationSubTLV(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := decodePrefixSIDSubSubTLVs(tc.in, 0, gobgppkt.TLVTypeSRv6L3Service); got != nil {
+			if got := decodePrefixSIDSubSubTLVs(tc.in, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service); got != nil {
 				t.Fatalf("decodePrefixSIDSubSubTLVs = %v, want nil", got)
 			}
 		})
@@ -94,12 +94,12 @@ func TestDecodePrefixSIDSubSubTLVs_RejectsNonZeroTransposedBits(t *testing.T) {
 	structure := gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 64)
 
 	clean := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:200::"), gobgppkt.END_DT4, custom, structure)
-	if got := decodePrefixSIDSubSubTLVs(srv6InfoAttr(t, clean), 1<<4, gobgppkt.TLVTypeSRv6L3Service); len(got) != 1 {
+	if got := decodePrefixSIDSubSubTLVs(srv6InfoAttr(t, clean), vpnServiceLabel(1<<4), gobgppkt.TLVTypeSRv6L3Service); len(got) != 1 {
 		t.Fatalf("zeroed transposition window: got %v, want one custom TLV", got)
 	}
 
 	dirty := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:200:0:0:1::"), gobgppkt.END_DT4, custom, structure)
-	if got := decodePrefixSIDSubSubTLVs(srv6InfoAttr(t, dirty), 1<<4, gobgppkt.TLVTypeSRv6L3Service); got != nil {
+	if got := decodePrefixSIDSubSubTLVs(srv6InfoAttr(t, dirty), vpnServiceLabel(1<<4), gobgppkt.TLVTypeSRv6L3Service); got != nil {
 		t.Fatalf("non-zero transposition window: got %v, want nil", got)
 	}
 }

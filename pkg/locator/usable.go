@@ -19,12 +19,14 @@ func (l *Locator) FunctionRange(sid netip.Addr) netip.Prefix {
 // allocation is one SID as the manager handed it out, read under its lock
 // together with the layout it was cut from and the locator entry it came
 // from. A check and a release of the SID use this value only: the locator's
-// name may name another entry by then.
+// name may name another entry by then. check is the token under which the
+// manager lists the SID as being checked until it is kept or released.
 type allocation struct {
 	sid     netip.Addr
 	binding Binding
 	layout  Locator
 	entry   *managerEntry
+	check   uint64
 }
 
 func (a allocation) functionRange() netip.Prefix { return a.layout.FunctionRange(a.sid) }
@@ -37,7 +39,17 @@ func (m *Manager) allocate(name string, requested *uint32) (allocation, error) {
 		return allocation{}, err
 	}
 	e := m.entries[name]
-	return allocation{sid: sid, binding: b, layout: *e.loc, entry: e}, nil
+	m.nextCheck++
+	m.checking[sid] = m.nextCheck
+	return allocation{sid: sid, binding: b, layout: *e.loc, entry: e, check: m.nextCheck}, nil
+}
+
+// endCheckLocked stops listing a's SID as being checked, unless another
+// allocation has bound the address since.
+func (m *Manager) endCheckLocked(a allocation) {
+	if m.checking[a.sid] == a.check {
+		delete(m.checking, a.sid)
+	}
 }
 
 // registered reports whether a's locator entry is still the one its name
@@ -48,12 +60,25 @@ func (m *Manager) registered(a allocation) bool {
 	return m.entries[a.binding.LocatorName] == a.entry
 }
 
+// keep hands a out: while a's locator entry is still registered, its SID is
+// no longer listed as being checked. It reports whether the entry was.
+func (m *Manager) keep(a allocation) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.entries[a.binding.LocatorName] != a.entry {
+		return false
+	}
+	m.endCheckLocked(a)
+	return true
+}
+
 // release gives a's function back while a's locator entry is still
 // registered. Once it is not, the binding went with the entry, and the
 // address may already be another caller's: nothing is freed.
 func (m *Manager) release(a allocation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.endCheckLocked(a)
 	if m.entries[a.binding.LocatorName] != a.entry {
 		return
 	}
@@ -88,7 +113,7 @@ func (m *Manager) AllocateUsableSID(name string, requested *uint32, usable func(
 			return netip.Addr{}, Binding{}, errors.Join(err, last)
 		}
 		last = usable(a.functionRange())
-		if last == nil && m.registered(a) {
+		if last == nil && m.keep(a) {
 			return a.sid, a.binding, nil
 		}
 		refused = append(refused, a)
@@ -194,11 +219,15 @@ func (m *Manager) reserve(key string, a allocation) (netip.Addr, SIDReservation,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if sid, r, ok, err := m.reservationLocked(key, a.binding.LocatorName); ok {
+		if sid == a.sid {
+			m.endCheckLocked(a)
+		}
 		return sid, r, true, err
 	}
 	if m.entries[a.binding.LocatorName] != a.entry {
 		return netip.Addr{}, SIDReservation{}, false, nil
 	}
+	m.endCheckLocked(a)
 	r := SIDReservation{Key: key, Locator: a.layout, Function: a.binding.Function}
 	m.reservations[key] = r
 	m.reservedSIDs[a.sid] = key

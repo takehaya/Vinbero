@@ -440,6 +440,7 @@ func (s *BgpRouteServer) restoreEVPNMacAndImet(ctx context.Context, saved *netre
 		rd := canonicalizeRD(s.evpn, r.RD)
 		route, err := advertiseEvpnMacFromFields(rd, r.RouteTargets, r.ESI, r.EthernetTag, r.MAC, r.SID, r.NextHop)
 		if err == nil {
+			route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
 			err = s.evpn.PushEVPNMac(ctx, route)
 		}
 		if err != nil {
@@ -455,7 +456,7 @@ func (s *BgpRouteServer) restoreEVPNMacAndImet(ctx context.Context, saved *netre
 		rd := canonicalizeRD(s.evpn, r.RD)
 		route := bgp.EVPNRoute{
 			Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: rd, RTs: slices.Clone(r.RouteTargets),
-			EthernetTag: r.EthernetTag, SRv6SID: r.SID, NextHop: r.NextHop,
+			EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: s.evpnSIDStructure(r.SID), NextHop: r.NextHop,
 		}
 		if err := s.evpn.PushEVPNInclusiveMulticast(ctx, route); err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnImet, r)
@@ -500,7 +501,8 @@ func (s *BgpRouteServer) restoreEVPNEsAndAd(ctx context.Context, saved *netresou
 		rd := canonicalizeRD(s.evpn, r.RD)
 		route := bgp.EVPNRoute{
 			Type: bgp.EVPNRouteTypeEthernetAD, RD: rd, RTs: slices.Clone(r.RouteTargets),
-			ESI: esi, EthernetTag: r.EthernetTag, SRv6SID: r.SID, NextHop: r.NextHop, SingleActive: r.SingleActive,
+			ESI: esi, EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: s.evpnSIDStructure(r.SID),
+			NextHop: r.NextHop, SingleActive: r.SingleActive,
 		}
 		if err := s.evpn.PushEVPNEthernetAD(ctx, route); err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnAd, r)
@@ -560,6 +562,7 @@ func (s *BgpRouteServer) rollbackSrPolicy(ctx context.Context, key bgp.SRPolicyK
 func (s *BgpRouteServer) rollbackEvpnMac(ctx context.Context, key bgp.EVPNMACKey, prev netresource.ManagedBgpEvpnMac, hadPrev bool) error {
 	if hadPrev {
 		if route, err := advertiseEvpnMacFromFields(prev.RD, prev.RouteTargets, prev.ESI, prev.EthernetTag, prev.MAC, prev.SID, prev.NextHop); err == nil {
+			route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
 			return s.evpn.PushEVPNMac(ctx, route)
 		}
 	}
@@ -573,7 +576,7 @@ func (s *BgpRouteServer) rollbackEvpnImet(ctx context.Context, key bgp.EVPNMcast
 	}
 	pushErr := s.evpn.PushEVPNInclusiveMulticast(ctx, bgp.EVPNRoute{
 		Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: prev.RD, RTs: slices.Clone(prev.RouteTargets),
-		EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, NextHop: prev.NextHop,
+		EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, SIDStructure: s.evpnSIDStructure(prev.SID), NextHop: prev.NextHop,
 	})
 	return errors.Join(wdErr, pushErr)
 }
@@ -599,7 +602,8 @@ func (s *BgpRouteServer) rollbackEvpnAd(ctx context.Context, key bgp.EVPNADKey, 
 		if esi, err := bpf.ParseValidESI(prev.ESI); err == nil {
 			return s.evpn.PushEVPNEthernetAD(ctx, bgp.EVPNRoute{
 				Type: bgp.EVPNRouteTypeEthernetAD, RD: prev.RD, RTs: slices.Clone(prev.RouteTargets),
-				ESI: esi, EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, NextHop: prev.NextHop, SingleActive: prev.SingleActive,
+				ESI: esi, EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, SIDStructure: s.evpnSIDStructure(prev.SID),
+				NextHop: prev.NextHop, SingleActive: prev.SingleActive,
 			})
 		}
 	}

@@ -9,6 +9,9 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
+// decodeEVPNRoute builds Vinbero's EVPNRoute view of a received EVPN NLRI
+// (AFI 25 / SAFI 70): RT1 (Ethernet A-D), RT2 (MAC/IP), RT3 (Inclusive
+// Multicast), RT4 (Ethernet Segment) and RT5 (IP Prefix).
 func decodeEVPNRoute(p *apiutil.Path) *bgp.EVPNRoute {
 	nlri, ok := p.Nlri.(*gobgppkt.EVPNNLRI)
 	if !ok {
@@ -56,16 +59,7 @@ func decodeEVPNEthernetAD(p *apiutil.Path, rt *gobgppkt.EVPNEthernetAutoDiscover
 	if rt.RD != nil {
 		r.RD = rt.RD.String()
 	}
-	// Where the transposed Argument bits live differs between the two forms.
-	// A per-EVI route transposes into the NLRI's MPLS label like RT2/RT3 do,
-	// but a per-ES route sets that label to 0 and carries the bits in the
-	// 24-bit label of the ESI Label extended community instead (RFC 9252:
-	// "The 24-bit ESI Label field of the ESI Label extended community
-	// carries the whole or a portion of the Argument part of the SRv6 SID
-	// when the ESI filtering approach is used along with the Transposition
-	// Scheme"). Reading the NLRI label for a per-ES route would drop the
-	// transposed bits and compose a SID that points somewhere else.
-	esiLabel, singleActive, haveESILabel := decodeESILabel(p.Attrs)
+	_, singleActive, haveESILabel := decodeESILabel(p.Attrs)
 	if r.IsPerES() && !haveESILabel {
 		// RFC 7432 §8.2.1 makes the ESI Label extended community mandatory on
 		// a per-ES route, so its absence is a malformed advertisement rather
@@ -75,12 +69,7 @@ func decodeEVPNEthernetAD(p *apiutil.Path, rt *gobgppkt.EVPNEthernetAutoDiscover
 		// would black-hole traffic landing on a non-DF.
 		singleActive = true
 	}
-	label := rt.Label
-	if r.IsPerES() {
-		label = esiLabel
-	}
-	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)
+	decodeEVPNServiceSID(p, r)
 	r.SingleActive = singleActive
 	return r
 }
@@ -126,8 +115,8 @@ func decodeEVPNEthernetSegment(p *apiutil.Path, rt *gobgppkt.EVPNEthernetSegment
 
 // decodeEVPNMacIP decodes an RT2 MAC/IP Advertisement. The End.DT2U
 // service SID rides in the BGP Prefix-SID attribute's SRv6 L2 Service TLV
-// (RFC 9252 §6.2); decodeSRv6SID handles both L2 and L3 TLVs and folds in
-// any RFC 9252 transposition carried in the NLRI's first label.
+// (RFC 9252 §6.2); decodeSRv6SID folds in any RFC 9252 transposition
+// carried in the NLRI's first label.
 func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) *bgp.EVPNRoute {
 	r := &bgp.EVPNRoute{
 		Type:        bgp.EVPNRouteTypeMACIP,
@@ -145,16 +134,14 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 	if rt.IPAddress.IsValid() && !rt.IPAddress.IsUnspecified() {
 		r.IPAddr = rt.IPAddress.String()
 	}
-	var l2Label, l3Label uint32
-	if len(rt.Labels) > 0 {
-		l2Label = rt.Labels[0]
-		l3Label = rt.Labels[0]
-	}
+	decodeEVPNServiceSID(p, r)
+	// Per RFC 9252 §6.2, MPLS Label2 (when present) carries the transposed
+	// bits of the SRv6 L3 Service SID on an IRB RT2; without Label2 there is
+	// no L3 label field, so only a non-transposed L3 SID can decode.
+	var l3Label serviceLabel
 	if len(rt.Labels) > 1 {
-		l3Label = rt.Labels[1]
+		l3Label = evpnServiceLabel(rt.Labels[1])
 	}
-	r.SRv6SID = decodeSRv6SID(p.Attrs, l2Label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, l2Label, defaultLocatorPrefixLen)
 	if sid, st, beh, ok := srv6ServiceSID(p.Attrs, l3Label, gobgppkt.TLVTypeSRv6L3Service); ok {
 		if addr, ok := netip.AddrFromSlice(sid); ok {
 			r.L3SRv6SID = addr.String()
@@ -167,7 +154,7 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 
 // decodeEVPNMulticast decodes an RT3 Inclusive Multicast Ethernet Tag route
 // (RFC 7432 §7.3). The End.DT2M flood SID rides in the Prefix-SID L2 Service
-// TLV (RFC 9252 §6.3); any transposition offset is carried in the PMSI Tunnel
+// TLV (RFC 9252 §6.3); any transposed bits are carried in the PMSI Tunnel
 // label rather than an NLRI label. RD, Ethernet Tag and originating router IP
 // (IPAddr) identify the route.
 func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagRoute) *bgp.EVPNRoute {
@@ -181,10 +168,25 @@ func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagR
 	if rt.RD != nil {
 		r.RD = rt.RD.String()
 	}
-	label := pmsiLabel(p.Attrs)
-	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)
+	decodeEVPNServiceSID(p, r)
 	return r
+}
+
+// decodeEVPNServiceSID fills the route's SID, its SID Structure and the
+// advertising PE's outer source, all from the one Information Sub-TLV that
+// supplies the SID.
+func decodeEVPNServiceSID(p *apiutil.Path, r *bgp.EVPNRoute) {
+	sid, structure, ok := srv6ServiceSIDBytes(p.Attrs, pathServiceLabel(p), gobgppkt.TLVTypeSRv6L2Service)
+	if !ok {
+		return
+	}
+	addr, ok := netip.AddrFromSlice(sid)
+	if !ok {
+		return
+	}
+	r.SRv6SID = addr.String()
+	r.SIDStructure = structure
+	r.RemoteSrc = remoteSrcOf(addr, structure, defaultLocatorPrefixLen)
 }
 
 // defaultLocatorPrefixLen is the assumed SRv6 locator length (bits) when a
@@ -192,16 +194,55 @@ func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagR
 // own encapSource() convention and the locators used in the interop labs.
 const defaultLocatorPrefixLen uint8 = 48
 
-// pmsiLabel returns the transposition label from the PMSI Tunnel attribute
-// (Ingress Replication), or 0 when absent. RFC 9252 §6.3 places the RT3
-// transposition offset here, mirroring RT2's NLRI label.
-func pmsiLabel(attrs []gobgppkt.PathAttributeInterface) uint32 {
+// evpnPathLabel returns the label field that carries an EVPN route's
+// transposed SID bits (RFC 9252 Sec. 6), all of them 24 bits wide.
+//
+// Where the bits live differs by route type. RT2 and a per-EVI RT1 use the
+// NLRI's MPLS Label (Label1 for the L2 Service TLV). RT3 uses the PMSI
+// Tunnel attribute's label (Sec. 6.3). A per-ES RT1 sets its NLRI label to
+// 0 and carries the bits in the 24-bit ESI Label field of the ESI Label
+// extended community when the ESI filtering approach is used along with the
+// Transposition Scheme (Sec. 6.1.1); reading the NLRI label there would drop
+// the transposed bits and compose a SID that points somewhere else.
+func evpnPathLabel(attrs []gobgppkt.PathAttributeInterface, nlri *gobgppkt.EVPNNLRI) serviceLabel {
+	switch rt := nlri.RouteTypeData.(type) {
+	case *gobgppkt.EVPNMacIPAdvertisementRoute:
+		if len(rt.Labels) == 0 {
+			return serviceLabel{}
+		}
+		return evpnServiceLabel(rt.Labels[0])
+	case *gobgppkt.EVPNEthernetAutoDiscoveryRoute:
+		if rt.ETag != bgp.EVPNMaxEthernetTag {
+			return evpnServiceLabel(rt.Label)
+		}
+		esiLabel, _, ok := decodeESILabel(attrs)
+		if !ok {
+			return serviceLabel{}
+		}
+		return evpnServiceLabel(esiLabel)
+	case *gobgppkt.EVPNMulticastEthernetTagRoute:
+		label, ok := pmsiLabel(attrs)
+		if !ok {
+			return serviceLabel{}
+		}
+		return evpnServiceLabel(label)
+	case *gobgppkt.EVPNIPPrefixRoute:
+		return evpnServiceLabel(rt.Label)
+	default:
+		return serviceLabel{}
+	}
+}
+
+// pmsiLabel returns the label of the PMSI Tunnel attribute (Ingress
+// Replication) and whether the attribute is there. RFC 9252 §6.3 places the
+// RT3 transposition here, mirroring RT2's NLRI label.
+func pmsiLabel(attrs []gobgppkt.PathAttributeInterface) (uint32, bool) {
 	for _, a := range attrs {
 		if p, ok := a.(*gobgppkt.PathAttributePmsiTunnel); ok {
-			return p.Label
+			return p.Label, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // decodeEVPNIPPrefix decodes an RT5 IP Prefix route (RFC 9136 / RFC 9252 §6.5).
@@ -229,7 +270,7 @@ func decodeEVPNIPPrefix(p *apiutil.Path, rt *gobgppkt.EVPNIPPrefixRoute) *bgp.EV
 	if rt.GWIPAddress.IsValid() && !rt.GWIPAddress.IsUnspecified() {
 		r.GWIPAddr = rt.GWIPAddress.Unmap().String()
 	}
-	if sid, st, beh, ok := srv6ServiceSID(p.Attrs, rt.Label, gobgppkt.TLVTypeSRv6L3Service); ok {
+	if sid, st, beh, ok := srv6ServiceSID(p.Attrs, pathServiceLabel(p), gobgppkt.TLVTypeSRv6L3Service); ok {
 		if addr, ok := netip.AddrFromSlice(sid); ok {
 			r.L3SRv6SID = addr.String()
 			r.L3SIDStructure = st

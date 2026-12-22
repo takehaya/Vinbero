@@ -27,6 +27,10 @@ func buildSRv6ServiceTLV(
 			return nil, fmt.Errorf("SID Structure with transposition %d/%d is not supported on advertise",
 				st.TranspositionLen, st.TranspositionOffset)
 		}
+		if int(st.LocatorBlockLen)+int(st.LocatorNodeLen)+int(st.FunctionLen)+int(st.ArgumentLen) > 128 {
+			return nil, fmt.Errorf("SID Structure %d/%d/%d/%d exceeds 128 bits",
+				st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen)
+		}
 		subSubs = append(subSubs, gobgppkt.NewSRv6SIDStructureSubSubTLV(
 			st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen,
 			st.ArgumentLen, st.TranspositionLen, st.TranspositionOffset))

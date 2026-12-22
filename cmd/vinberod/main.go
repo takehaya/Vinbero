@@ -334,6 +334,7 @@ func initBGPControlPlane(
 			cfg.BGP.Global.NextHop,
 			lg,
 		)
+		bc.evpnExporter.SetSourceLocator(cfg.BGP.Global.SourceLocator)
 		bc.evpnExporter.SetServiceSIDRecords(bc.serviceSIDRecords)
 		bc.evpnCoord = server.NewEvpnCoordinator(
 			bc.evpnExporter,
@@ -359,7 +360,12 @@ func initBGPControlPlane(
 // writer with the plugins, and under graceful restart it keeps the earlier
 // run's forwarding state (apply.WithGracefulRestart).
 func applierOptions(cfg *config.Config, headendReconciler *headend.Reconciler) []apply.Option {
-	opts := []apply.Option{apply.WithHeadendWriter(headendReconciler)}
+	opts := []apply.Option{
+		apply.WithHeadendWriter(headendReconciler),
+		// A plugin's claimed behaviors never reach the applier, so the
+		// behaviors it recognizes are Vinbero's own.
+		apply.WithBuiltinEndpointBehaviors(gobgp.BuiltinEndpointBehaviors()),
+	}
 	if cfg.Setting.GracefulRestart.Enabled {
 		opts = append(opts, apply.WithGracefulRestart())
 	}

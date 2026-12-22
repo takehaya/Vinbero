@@ -117,7 +117,8 @@ func TestDecodeEVPN_RT3(t *testing.T) {
 }
 
 // An RT3 with no PMSI Tunnel attribute still decodes: the End.DT2M SID comes
-// from the L2 Service TLV and the transposition label defaults to 0. This is
+// from the L2 Service TLV, whose SID signals no transposition and so needs no
+// label field. This is
 // untrusted wire input (a peer may omit or vary the PMSI), so it must not panic
 // or drop the SID.
 func TestDecodeEVPN_RT3NoPmsi(t *testing.T) {
@@ -197,17 +198,21 @@ func TestDecodeEVPN_RT4(t *testing.T) {
 	}
 }
 
-// decodeRemoteSrc derives the advertising PE's encap source by masking the
-// received SID to its locator length. rt2Path carries no SID Structure
-// sub-sub-TLV, so this exercises the configurable fallback length.
-func TestDecodeRemoteSrc_Fallback(t *testing.T) {
-	p := rt2Path(t, "aa:bb:cc:00:00:01", "fd00:200:0:2::")
-	if got := decodeRemoteSrc(p.Attrs, 0, 48); got != "fd00:200::" {
+// remoteSrcOf derives the advertising PE's encap source by masking the
+// received SID to its locator length. Without a SID Structure the fallback
+// length applies; with one, its locator block and node lengths do.
+func TestRemoteSrcOf(t *testing.T) {
+	sid := netip.MustParseAddr("fd00:200:0:2::")
+	if got := remoteSrcOf(sid, bgp.SIDStructure{}, 48); got != "fd00:200::" {
 		t.Errorf("remote src (/48) = %q, want fd00:200::", got)
 	}
 	// A different fallback length changes the mask.
-	if got := decodeRemoteSrc(p.Attrs, 0, 64); got != "fd00:200:0:2::" {
+	if got := remoteSrcOf(sid, bgp.SIDStructure{}, 64); got != "fd00:200:0:2::" {
 		t.Errorf("remote src (/64) = %q, want fd00:200:0:2::", got)
+	}
+	st := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}
+	if got := remoteSrcOf(sid, st, 48); got != "fd00:200:0:2::" {
+		t.Errorf("remote src (structure 48/16) = %q, want fd00:200:0:2::", got)
 	}
 }
 

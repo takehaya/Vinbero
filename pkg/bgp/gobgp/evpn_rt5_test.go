@@ -126,7 +126,9 @@ func TestEncodeDecodeEVPNIPPrefix_RoundTrip(t *testing.T) {
 
 func TestSubscriberEVPNIPPrefix_UsesL3ServiceTLVAndRT5Label(t *testing.T) {
 	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
-	label := uint32(0x0042) << 4
+	// EVPN RT5 uses the full 24-bit MPLS Label field (RFC 9252 §3.2.1, §6.5);
+	// 16 transposed bits occupy the high-order 16 bits of the 24-bit field.
+	label := uint32(0x0042) << 8
 	nlri, err := gobgppkt.NewEVPNIPPrefixRoute(
 		rd,
 		gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: make([]byte, 9)},
@@ -185,6 +187,9 @@ func TestEncodeEVPNIPPrefix_RejectsInvalidInputs(t *testing.T) {
 		{"loopback SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "::1" }},
 		{"link-local SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "fe80::1" }},
 		{"multicast SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "ff02::1" }},
+		{"SID structure exceeds 128 bits", func(r *bgp.EVPNRoute) {
+			r.L3SIDStructure = bgp.SIDStructure{LocatorBlockLen: 64, LocatorNodeLen: 32, FunctionLen: 32, ArgumentLen: 8}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -207,7 +212,8 @@ func TestDecodeEVPNMacIP_DecodesL3ServiceTLVWithLabel2(t *testing.T) {
 			MacAddress:       []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
 			IPAddressLength:  32,
 			IPAddress:        netip.MustParseAddr("10.0.0.1"),
-			Labels:           []uint32{uint32(0x00d2) << 4, uint32(0x00d4) << 4},
+			// EVPN RT2 MPLS Label1 / Label2 are 24-bit fields (RFC 9252 §6.2).
+			Labels: []uint32{uint32(0x00d2) << 8, uint32(0x00d4) << 8},
 		},
 	}
 	sub := gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 48)
@@ -234,6 +240,79 @@ func TestDecodeEVPNMacIP_DecodesL3ServiceTLVWithLabel2(t *testing.T) {
 	if r.L3EndpointBehavior != uint16(gobgppkt.END_DT4) {
 		t.Errorf("L3EndpointBehavior = %d, want %d", r.L3EndpointBehavior, gobgppkt.END_DT4)
 	}
+}
+
+func TestDecodeEVPNIPPrefix_TransposedLabelIs24Bits(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	esi := gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: make([]byte, 9)}
+	makePath := func(label uint32, fl, tl, to uint8) *apiutil.Path {
+		nlri, err := gobgppkt.NewEVPNIPPrefixRoute(rd, esi, 0, 24, netip.MustParseAddr("10.30.0.0"), netip.IPv4Unspecified(), label)
+		if err != nil {
+			t.Fatalf("NewEVPNIPPrefixRoute: %v", err)
+		}
+		info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::"), gobgppkt.END_DT4,
+			gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, fl, 0, tl, to))
+		return &apiutil.Path{
+			Family: gobgppkt.RF_EVPN,
+			Nlri:   wireEVPNNLRI(t, nlri),
+			Attrs:  []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributePrefixSID(gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, info))},
+		}
+	}
+	if got := decodeEVPNRoute(makePath(0xabcdef, 24, 24, 48)).L3SRv6SID; got != "fd00:1:1:abcd:ef00::" {
+		t.Errorf("TL=24: L3SRv6SID = %q, want fd00:1:1:abcd:ef00::", got)
+	}
+	if got := decodeEVPNRoute(makePath(0xabcdef, 32, 25, 48)).L3SRv6SID; got != "" {
+		t.Errorf("TL=25 exceeds 24-bit EVPN label: L3SRv6SID = %q, want empty", got)
+	}
+	if got := decodeEVPNRoute(makePath(0xe00100, 16, 16, 32)).L3SRv6SID; got != "" {
+		t.Errorf("TO=32 inside /48 locator: L3SRv6SID = %q, want empty", got)
+	}
+}
+
+func TestDecodeEVPNMacIP_L3TranspositionRequiresLabel2(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	nlri := &gobgppkt.EVPNNLRI{
+		RouteType: gobgppkt.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT,
+		RouteTypeData: &gobgppkt.EVPNMacIPAdvertisementRoute{
+			RD:               rd,
+			MacAddressLength: 48,
+			MacAddress:       []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+			IPAddressLength:  32,
+			IPAddress:        netip.MustParseAddr("10.0.0.1"),
+			Labels:           []uint32{uint32(0x00d2) << 8}, // Label1 only; no Label2
+		},
+	}
+	l2Info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::"), gobgppkt.END_DT2U,
+		gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 48))
+
+	t.Run("transposed L3 SID without Label2 is invalid", func(t *testing.T) {
+		l3Info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::"), gobgppkt.END_DT4,
+			gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 48))
+		psid := gobgppkt.NewPathAttributePrefixSID(
+			gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, l2Info),
+			gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, l3Info),
+		)
+		r := decodeEVPNRoute(&apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: []gobgppkt.PathAttributeInterface{psid}})
+		if r.SRv6SID != "fd00:1:1:d2::" {
+			t.Errorf("SRv6SID = %q, want fd00:1:1:d2::", r.SRv6SID)
+		}
+		if r.L3SRv6SID != "" {
+			t.Errorf("L3SRv6SID = %q, want empty (must not fold Label1 into transposed L3 SID)", r.L3SRv6SID)
+		}
+	})
+
+	t.Run("non-transposed L3 SID without Label2 still decodes", func(t *testing.T) {
+		l3Info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1:d4::"), gobgppkt.END_DT4,
+			gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 0, 0))
+		psid := gobgppkt.NewPathAttributePrefixSID(
+			gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, l2Info),
+			gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, l3Info),
+		)
+		r := decodeEVPNRoute(&apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: []gobgppkt.PathAttributeInterface{psid}})
+		if r.L3SRv6SID != "fd00:1:1:d4::" {
+			t.Errorf("L3SRv6SID = %q, want fd00:1:1:d4::", r.L3SRv6SID)
+		}
+	})
 }
 
 func TestEVPNIPPrefix_ProducerOwnershipIsolation(t *testing.T) {

@@ -72,6 +72,7 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 		out.EthernetTag = e.EthernetTag
 		esi := e.ESI
 		out.Esi = append([]byte(nil), esi[:]...)
+		out.SidStructure = encodeSIDStructure(e.SIDStructure)
 	case ev.MUP != nil:
 		out.Rd = ev.MUP.RD
 		out.Prefix = ev.MUP.Prefix

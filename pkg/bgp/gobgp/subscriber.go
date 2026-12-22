@@ -143,27 +143,18 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 // prefixSIDDecodeParams chooses the SRv6 Service TLV type and transposition
 // label for p. EVPN RT5 (IP Prefix) carries an SRv6 L3 Service TLV with
 // transposition in rt5.Label (RFC 9252 §6.5); all other EVPN route types use
-// SRv6 L2 Service TLVs.
-func prefixSIDDecodeParams(p *apiutil.Path, fam bgp.Family) (uint32, gobgppkt.TLVType) {
+// SRv6 L2 Service TLVs with their route-type-specific 24-bit label field.
+func prefixSIDDecodeParams(p *apiutil.Path, fam bgp.Family) (serviceLabel, gobgppkt.TLVType) {
+	label := pathServiceLabel(p)
 	if fam != bgp.FamilyEVPN {
-		return vpnLabel(p), gobgppkt.TLVTypeSRv6L3Service
+		return label, gobgppkt.TLVTypeSRv6L3Service
 	}
 	if nlri, ok := p.Nlri.(*gobgppkt.EVPNNLRI); ok {
-		if rt5, ok := nlri.RouteTypeData.(*gobgppkt.EVPNIPPrefixRoute); ok {
-			return rt5.Label, gobgppkt.TLVTypeSRv6L3Service
+		if _, ok := nlri.RouteTypeData.(*gobgppkt.EVPNIPPrefixRoute); ok {
+			return label, gobgppkt.TLVTypeSRv6L3Service
 		}
 	}
-	return vpnLabel(p), gobgppkt.TLVTypeSRv6L2Service
-}
-
-// vpnLabel returns the path's first MPLS label, or 0 when the NLRI carries
-// none. Only the transposition check needs it.
-func vpnLabel(p *apiutil.Path) uint32 {
-	vpn, ok := p.Nlri.(*gobgppkt.LabeledVPNIPAddrPrefix)
-	if !ok || len(vpn.Labels.Labels) == 0 {
-		return 0
-	}
-	return vpn.Labels.Labels[0]
+	return label, gobgppkt.TLVTypeSRv6L2Service
 }
 
 // decodeEndpointBehavior returns the SRv6 Endpoint Behavior codepoint of
@@ -177,7 +168,7 @@ func vpnLabel(p *apiutil.Path) uint32 {
 //
 // SID reconstruction and behavior selection share one decoder, including
 // service type filtering and malformed-transposition rejection.
-func decodeEndpointBehavior(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) uint16 {
+func decodeEndpointBehavior(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) uint16 {
 	_, _, behavior, _ := srv6ServiceSID(attrs, label, tlvType)
 	return behavior
 }

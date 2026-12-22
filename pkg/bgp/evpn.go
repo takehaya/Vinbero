@@ -63,14 +63,19 @@ type EVPNController interface {
 
 // EVPNRoute is a decoded BGP EVPN NLRI (AFI 25 / SAFI 70).
 type EVPNRoute struct {
-	Type               EVPNRouteType
-	RD                 string
-	RTs                []string
-	ESI                [10]byte
-	EthernetTag        uint32
-	MAC                string
-	IPAddr             string
-	SRv6SID            string
+	Type        EVPNRouteType
+	RD          string
+	RTs         []string
+	ESI         [10]byte
+	EthernetTag uint32
+	MAC         string
+	IPAddr      string
+	SRv6SID     string
+	// SIDStructure is the SID Structure Sub-Sub-TLV (RFC 9252 Sec. 3.2.1) of
+	// SRv6SID, zero when none is signalled. A receiver takes the advertising
+	// PE's locator length from it (see RemoteSrc), so a route originated
+	// from a locator that is not /48 must carry it.
+	SIDStructure       SIDStructure
 	NextHop            string
 	ESImportRT         string
 	SingleActive       bool

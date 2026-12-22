@@ -368,6 +368,7 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 		if ev.Family != bgp.FamilyEVPN || ev.EVPN == nil || ev.IsWithdraw {
 			return
 		}
+		ev = a.ignoreArgumentSIDOfUnknownBehavior(ev)
 		n++
 		if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
 			rt5Events = append(rt5Events, ev)

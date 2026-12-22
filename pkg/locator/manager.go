@@ -46,6 +46,13 @@ type Manager struct {
 	bindings     BindingTable
 	reservations map[string]SIDReservation
 	reservedSIDs map[netip.Addr]string
+	// checking holds the SIDs that AllocateUsableSID and
+	// AllocateUsableReservedSID have bound but not yet kept or freed, each
+	// with the token of the allocation that bound it. LocatorOfSID does not
+	// take a locator from them. An entry goes with its binding, whoever
+	// removes that.
+	checking  map[netip.Addr]uint64
+	nextCheck uint64
 }
 
 // NewManager returns a manager backed by an in-memory binding table.
@@ -55,6 +62,7 @@ func NewManager() *Manager {
 		bindings:     NewBindingTable(),
 		reservations: make(map[string]SIDReservation),
 		reservedSIDs: make(map[netip.Addr]string),
+		checking:     make(map[netip.Addr]uint64),
 	}
 }
 
@@ -137,6 +145,7 @@ func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) 
 	for _, sid := range used {
 		if _, reserved := m.reservedSIDs[sid]; !reserved {
 			m.bindings.Forget(sid)
+			delete(m.checking, sid)
 		}
 	}
 	delete(m.entries, name)
@@ -155,16 +164,18 @@ func (m *Manager) Get(name string) (Locator, bool) {
 }
 
 // FindByContaining returns the registered locator whose Prefix covers addr,
-// or ok=false when no locator owns it. Used at BGP advertise time to derive
-// the SRv6 SID Structure Sub-Sub-TLV (RFC 9252 §3.2.1.1) for a SID that
-// originated locally. When nested locator prefixes cover addr the longest
-// prefix wins, so the derived structure does not flap with map iteration
-// order across advertises; longest-match alone is deterministic because two
+// or ok=false when no locator owns it. When nested locator prefixes cover
+// addr the longest prefix wins, so the result does not flap with map
+// iteration order; longest-match alone is deterministic because two
 // same-length prefixes containing the same addr would be the same prefix,
 // which Add rejects.
 func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.findByContainingLocked(addr)
+}
+
+func (m *Manager) findByContainingLocked(addr netip.Addr) (Locator, bool) {
 	var best *Locator
 	for _, e := range m.entries {
 		if !e.loc.Prefix.Contains(addr) {
@@ -178,6 +189,29 @@ func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 		return Locator{}, false
 	}
 	return *best, true
+}
+
+// LocatorOfSID returns the locator sid was allocated from, or the longest one
+// that contains it when no allocation is recorded. Nested locators may both
+// contain a SID, and only the record tells which one it belongs to: ok is
+// false when it names a locator that is not registered (a restored SID
+// reservation may precede its locator), not another locator's layout. A
+// function that an allocation is still checking is not yet allocated, and
+// one it refuses never is: its binding is passed over.
+func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, pending := m.checking[sid]; pending {
+		return m.findByContainingLocked(sid)
+	}
+	if b, ok := m.bindings.Lookup(sid); ok {
+		e, ok := m.entries[b.LocatorName]
+		if !ok {
+			return Locator{}, false
+		}
+		return *e.loc, true
+	}
+	return m.findByContainingLocked(sid)
 }
 
 // Occupy marks function in use in the locator named name without recording a
@@ -321,6 +355,7 @@ func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	if !ok {
 		return
 	}
+	delete(m.checking, sid)
 	e := m.entries[b.LocatorName]
 	if e != nil {
 		e.alloc.Release(b.Function)

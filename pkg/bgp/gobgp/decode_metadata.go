@@ -8,10 +8,11 @@ import (
 
 // decodePrefixSIDSubSubTLVs extracts custom SRv6 Information Sub-Sub-TLVs
 // (types 2..254, kept by GoBGP as PrefixSIDUnknownTLV per RFC 9252 §2) from
-// the first valid SRv6 Information Sub-TLV matching tlvType.
-func decodePrefixSIDSubSubTLVs(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) []bgp.PrefixSIDSubSubTLV {
-	info := firstValidSRv6InfoSubTLV(attrs, label, tlvType)
-	if info == nil {
+// the Information Sub-TLV that supplies the path's service SID, so they
+// always describe the SID the route carries.
+func decodePrefixSIDSubSubTLVs(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) []bgp.PrefixSIDSubSubTLV {
+	info, _, _, ok := selectSRv6Information(attrs, label, tlvType)
+	if !ok {
 		return nil
 	}
 	var out []bgp.PrefixSIDSubSubTLV
@@ -30,53 +31,6 @@ func decodePrefixSIDSubSubTLVs(attrs []gobgppkt.PathAttributeInterface, label ui
 		})
 	}
 	return out
-}
-
-func firstValidSRv6InfoSubTLV(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) *gobgppkt.SRv6InformationSubTLV {
-	for _, a := range attrs {
-		psid, ok := a.(*gobgppkt.PathAttributePrefixSID)
-		if !ok {
-			continue
-		}
-		if info := validInfoFromPrefixSID(psid, label, tlvType); info != nil {
-			return info
-		}
-	}
-	return nil
-}
-
-func validInfoFromPrefixSID(psid *gobgppkt.PathAttributePrefixSID, label uint32, tlvType gobgppkt.TLVType) *gobgppkt.SRv6InformationSubTLV {
-	l3 := tlvType == gobgppkt.TLVTypeSRv6L3Service
-	for _, tlv := range psid.TLVs {
-		svc, ok := tlv.(*gobgppkt.SRv6ServiceTLV)
-		if !ok || svc.Type != tlvType {
-			continue
-		}
-		for _, st := range svc.SubTLVs {
-			info, ok := st.(*gobgppkt.SRv6InformationSubTLV)
-			if !ok || !isValidSRv6InfoSubTLV(info, label, l3) {
-				continue
-			}
-			return info
-		}
-	}
-	return nil
-}
-
-func isValidSRv6InfoSubTLV(info *gobgppkt.SRv6InformationSubTLV, label uint32, l3 bool) bool {
-	if len(info.SID) != 16 {
-		return false
-	}
-	structure, ok := sidStructureOf(info, l3)
-	if !ok {
-		return false
-	}
-	if structure.TranspositionLen == 0 {
-		return true
-	}
-	folded := make([]byte, 16)
-	copy(folded, info.SID)
-	return foldTransposedLabel(folded, label, structure.TranspositionLen, structure.TranspositionOffset)
 }
 
 // decodeLargeCommunities extracts RFC 8092 BGP Large Communities (type 32).

@@ -15,16 +15,13 @@ import (
 // communities, and the next hop from MP_REACH_NLRI.
 func decodeVPNRoute(p *apiutil.Path, fam bgp.Family) *bgp.VPNRoute {
 	vr := &bgp.VPNRoute{Family: fam}
-	var label uint32
+	// RFC 9252 transposition may carry part of the SRv6 SID in the VPN
+	// label; srv6ServiceSIDBytes folds it back into the SID.
+	label := pathServiceLabel(p)
 	if vpn, ok := p.Nlri.(*gobgppkt.LabeledVPNIPAddrPrefix); ok {
 		vr.Prefix = vpn.Prefix.String()
 		if vpn.RD != nil {
 			vr.RD = vpn.RD.String()
-		}
-		// RFC 9252 transposition may carry part of the SRv6 SID in the
-		// VPN label; decodeSRv6SID folds it back into the SID.
-		if len(vpn.Labels.Labels) > 0 {
-			label = vpn.Labels.Labels[0]
 		}
 	} else if p.Nlri != nil {
 		// Unexpected NLRI shape: keep the generic rendering rather than
@@ -68,12 +65,89 @@ func decodeColor(attrs []gobgppkt.PathAttributeInterface) uint32 {
 	return color
 }
 
+// Widths of the label fields an RFC 9252 transposition uses (Sec. 3.2.1):
+// the 20-bit Label of an RFC 8277 VPN NLRI, and the whole 24-bit label field
+// of an EVPN route -- the NLRI's MPLS Label of RT1 and RT2, the PMSI Tunnel
+// attribute's label of RT3, and the ESI Label extended community of a per-ES
+// RT1 (Sec. 6.1 to 6.3).
+const (
+	vpnLabelBits  = 20
+	evpnLabelBits = 24
+)
+
+// serviceLabel is the label field that carries the bits an RFC 9252
+// transposition takes out of a service SID: value holds the field
+// right-aligned in its bits low-order bits, and the transposed bits sit at
+// the top of the field. The zero value (bits 0) is a route with no such
+// field -- a MUP or opaque NLRI, an RT3 without a PMSI Tunnel attribute, a
+// per-ES RT1 without an ESI Label -- on which a transposition cannot be
+// carried, so a SID that signals one is invalid (RFC 9252 Sec. 7). Reading
+// a missing field as label 0 would instead hand out the bare locator as a
+// usable SID.
+type serviceLabel struct {
+	value uint32
+	bits  uint8
+	// keepTransposed takes a SID that signals a transposition as sent,
+	// without the transposed bits, instead of refusing it. The consumer must
+	// refuse such a SID by its structure.
+	keepTransposed bool
+}
+
+// gobgpRawWithdrawLabel is what GoBGP returns, unshifted, for a VPN label
+// whose three octets are 80 00 00: the RFC 8277 withdraw value. On an
+// advertisement those octets are label 0x80000 with the bottom-of-stack bit
+// clear, which RFC 8277 Sec. 2.2 says a receiver ignores, so a peer that
+// transposes function 0x8000 may send exactly them.
+const gobgpRawWithdrawLabel = 0x800000
+
+// vpnServiceLabel wraps a label from an RFC 8277 VPN NLRI, which GoBGP
+// returns as the 20-bit label value with the TC and S bits shifted out --
+// except the withdraw value, which it returns as the raw three octets.
+func vpnServiceLabel(label uint32) serviceLabel {
+	if label == gobgpRawWithdrawLabel {
+		label >>= 4
+	}
+	return serviceLabel{value: label & (1<<vpnLabelBits - 1), bits: vpnLabelBits}
+}
+
+// evpnServiceLabel wraps an EVPN label field, which GoBGP returns as the raw
+// 24 bits.
+func evpnServiceLabel(label uint32) serviceLabel {
+	return serviceLabel{value: label & (1<<evpnLabelBits - 1), bits: evpnLabelBits}
+}
+
+// pathServiceLabel returns the label field that carries a path's transposed
+// SID bits: the first label of a VPN NLRI, or the field RFC 9252 Sec. 6
+// names for the EVPN route type. Every consumer of the path's service SID --
+// the route view, the endpoint behavior, the custom Sub-Sub-TLVs -- reads
+// the SID through this one label, so they all describe the same SID.
+func pathServiceLabel(p *apiutil.Path) serviceLabel {
+	switch n := p.Nlri.(type) {
+	case *gobgppkt.LabeledVPNIPAddrPrefix:
+		if len(n.Labels.Labels) == 0 {
+			return serviceLabel{}
+		}
+		return vpnServiceLabel(n.Labels.Labels[0])
+	case *gobgppkt.EVPNNLRI:
+		return evpnPathLabel(p.Attrs, n)
+	case *gobgppkt.MUPNLRI:
+		// An ISD has no label field either, but the downlink layout refuses
+		// a transposed SID and an ISD refused there keeps blocking a shorter
+		// ISD. Refusing the SID here would send the sessions of the ISD's
+		// prefix to the shorter one's gateway instead.
+		_, isd := n.RouteTypeData.(*gobgppkt.MUPInterworkSegmentDiscoveryRoute)
+		return serviceLabel{keepTransposed: isd}
+	default:
+		return serviceLabel{}
+	}
+}
+
 // decodeSRv6SID walks the BGP Prefix-SID attribute (RFC 9252) and
 // returns the first SRv6 service SID as an IPv6 string. When the SID
 // Structure Sub-Sub-TLV signals transposition, the transposed bits are
-// folded back in from the VPN label (RFC 9252 §4); label is the route's
-// MPLS label. An empty result means the path carried no SRv6 SID.
-func decodeSRv6SID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) string {
+// folded back in from label, the route's label field (RFC 9252 §4). An
+// empty result means the path carried no SRv6 SID.
+func decodeSRv6SID(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) string {
 	sid, _, ok := srv6ServiceSIDBytes(attrs, label, tlvType)
 	if !ok {
 		return ""
@@ -88,98 +162,103 @@ func decodeSRv6SID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvTyp
 // srv6ServiceSIDBytes returns the reconstructed 16-byte service SID and
 // the SID Structure of the same Information Sub-TLV (zero when the peer did
 // not signal one), folding any RFC 9252 transposed label bits back in. Only
-// Service TLVs of tlvType are considered -- RFC 9252 ties the TLV type to
-// the route type (L3 for VPN-IP and MUP, L2 for EVPN), so a stray TLV of
-// the other kind on a path must not supply the SID. ok is false when no
-// usable SID is found. A Sub-TLV whose structure fails semantic validation
-// is skipped entirely (RFC 9252 Sec.7 treats a path without valid SID
-// information as ineligible).
-func srv6ServiceSIDBytes(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, bool) {
+// the first Service TLV of tlvType is considered -- RFC 9252 ties the TLV
+// type to the route type (L3 for VPN-IP and MUP, L2 for EVPN), so a stray
+// TLV of the other kind on a path must not supply the SID. ok is false when
+// no usable SID is found. A Sub-TLV whose structure fails semantic
+// validation is skipped entirely (RFC 9252 Sec.7 treats a path without valid
+// SID information as ineligible).
+func srv6ServiceSIDBytes(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, bool) {
 	sid, structure, _, ok := srv6ServiceSID(attrs, label, tlvType)
 	return sid, structure, ok
 }
 
 // srv6ServiceSID selects the SID, structure and behavior together so every
 // consumer uses the same valid Information Sub-TLV of the route's service type.
-func srv6ServiceSID(attrs []gobgppkt.PathAttributeInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
+func srv6ServiceSID(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
+	info, sid, structure, ok := selectSRv6Information(attrs, label, tlvType)
+	if !ok {
+		return nil, bgp.SIDStructure{}, 0, false
+	}
+	return sid, structure, info.EndpointBehavior, true
+}
+
+// selectSRv6Information picks the Information Sub-TLV that supplies a path's
+// service SID: the first usable one in the first Service TLV of tlvType.
+// RFC 9252 Sec. 7 says every Service TLV of a type but the first MUST be
+// ignored, so a first TLV with no usable SID leaves the path without one
+// rather than handing the choice to a later TLV. Within that TLV a Sub-TLV
+// that cannot describe a valid SID is skipped (Sec. 3.1 lets local policy
+// override the SHOULD that picks the first).
+func selectSRv6Information(attrs []gobgppkt.PathAttributeInterface, label serviceLabel, tlvType gobgppkt.TLVType) (*gobgppkt.SRv6InformationSubTLV, []byte, bgp.SIDStructure, bool) {
+	svc := firstServiceTLV(attrs, tlvType)
+	if svc == nil {
+		return nil, nil, bgp.SIDStructure{}, false
+	}
+	l3 := tlvType == gobgppkt.TLVTypeSRv6L3Service
+	for _, st := range svc.SubTLVs {
+		info, ok := st.(*gobgppkt.SRv6InformationSubTLV)
+		if !ok {
+			continue
+		}
+		if sid, structure, ok := srv6InformationSID(info, label, l3); ok {
+			return info, sid, structure, true
+		}
+	}
+	return nil, nil, bgp.SIDStructure{}, false
+}
+
+// firstServiceTLV returns the first SRv6 Service TLV of tlvType on the path,
+// or nil when there is none.
+func firstServiceTLV(attrs []gobgppkt.PathAttributeInterface, tlvType gobgppkt.TLVType) *gobgppkt.SRv6ServiceTLV {
 	for _, a := range attrs {
 		psid, ok := a.(*gobgppkt.PathAttributePrefixSID)
 		if !ok {
 			continue
 		}
-		if sid, structure, behavior, ok := srv6ServiceSIDInTLVs(psid.TLVs, label, tlvType); ok {
-			return sid, structure, behavior, true
+		for _, tlv := range psid.TLVs {
+			if svc, ok := tlv.(*gobgppkt.SRv6ServiceTLV); ok && svc.Type == tlvType {
+				return svc
+			}
 		}
 	}
-	return nil, bgp.SIDStructure{}, 0, false
+	return nil
 }
 
-// srv6ServiceSIDInTLVs returns the first usable service SID carried by the
-// Prefix-SID TLVs. Only Service TLVs of tlvType are considered -- RFC 9252
-// ties the TLV type to the route type -- and a Service TLV with no usable
-// Information Sub-TLV falls through to the next one.
-func srv6ServiceSIDInTLVs(tlvs []gobgppkt.PrefixSIDTLVInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
-	for _, tlv := range tlvs {
-		svc, ok := tlv.(*gobgppkt.SRv6ServiceTLV)
-		if !ok || svc.Type != tlvType {
-			continue
-		}
-		if sid, structure, behavior, ok := srv6ServiceSIDInSubTLVs(svc.SubTLVs, label, tlvType); ok {
-			return sid, structure, behavior, true
-		}
-	}
-	return nil, bgp.SIDStructure{}, 0, false
-}
-
-// srv6ServiceSIDInSubTLVs returns the SID of the first Information Sub-TLV
-// that resolves to a usable SID, skipping the ones that do not.
-func srv6ServiceSIDInSubTLVs(subTLVs []gobgppkt.PrefixSIDTLVInterface, label uint32, tlvType gobgppkt.TLVType) ([]byte, bgp.SIDStructure, uint16, bool) {
-	l3 := tlvType == gobgppkt.TLVTypeSRv6L3Service
-	for _, st := range subTLVs {
-		info, ok := st.(*gobgppkt.SRv6InformationSubTLV)
-		if !ok {
-			continue
-		}
-		if sid, structure, behavior, ok := srv6InformationSID(info, label, l3); ok {
-			return sid, structure, behavior, true
-		}
-	}
-	return nil, bgp.SIDStructure{}, 0, false
-}
-
-// srv6InformationSID resolves one Information Sub-TLV into a usable SID,
-// structure and behavior, folding transposed label bits back in when the SID
+// srv6InformationSID resolves one Information Sub-TLV into a usable SID and
+// structure, folding transposed label bits back in when the SID
 // Structure signals transposition. ok is false when the Sub-TLV cannot
 // describe a valid SID -- wrong width, invalid structure, or a malformed
 // transposition whose real SID cannot be rebuilt -- so the caller can try the
 // next one rather than use a wrong target.
-func srv6InformationSID(info *gobgppkt.SRv6InformationSubTLV, label uint32, l3 bool) ([]byte, bgp.SIDStructure, uint16, bool) {
+func srv6InformationSID(info *gobgppkt.SRv6InformationSubTLV, label serviceLabel, l3 bool) ([]byte, bgp.SIDStructure, bool) {
 	if len(info.SID) != 16 {
-		return nil, bgp.SIDStructure{}, 0, false
+		return nil, bgp.SIDStructure{}, false
 	}
 	structure, ok := sidStructureOf(info, l3)
 	if !ok {
-		return nil, bgp.SIDStructure{}, 0, false
+		return nil, bgp.SIDStructure{}, false
 	}
-	if structure.TranspositionLen == 0 {
-		return info.SID, structure, info.EndpointBehavior, true
+	if structure.TranspositionLen == 0 || label.keepTransposed {
+		return info.SID, structure, true
 	}
 	folded := make([]byte, 16)
 	copy(folded, info.SID)
 	if !foldTransposedLabel(folded, label, structure.TranspositionLen, structure.TranspositionOffset) {
-		return nil, bgp.SIDStructure{}, 0, false
+		return nil, bgp.SIDStructure{}, false
 	}
-	return folded, structure, info.EndpointBehavior, true
+	return folded, structure, true
 }
 
 // sidStructureOf returns the SID Structure Sub-Sub-TLV of an Information
 // Sub-TLV. ok is false when a structure is present but semantically invalid
 // -- all off-the-wire values are attacker-controlled. Rejected shapes:
 // length fields that cannot fit a 128-bit SID, a transposition offset
-// without a transposition length, and -- for an L3 Service TLV, where RFC
-// 9252 §4.1 transposes function bits -- a transposition longer than the
-// Function field. On an L2 Service TLV the TL/FL relation is not checked:
-// EVPN routes transpose argument bits (§6.1/§6.2). TO+TL is bounded only
+// without a transposition length, a transposition that starts inside the
+// locator, and -- for an L3 Service TLV, where RFC 9252 §4.1 transposes
+// function bits -- a transposition longer than the Function field. On an
+// L2 Service TLV the TL/FL relation is not checked: a per-ES RT1 transposes
+// argument bits (§6.1.1). TO+TL is bounded only
 // by the 128-bit SID, not by LBL+LNL+FL+AL: FRR's classic-mode
 // advertisements place the transposed function AFTER the declared
 // structure (32/16/16/0 with TO=64 -- see TestDecodeSRv6SID_Transposition,
@@ -201,19 +280,22 @@ func sidStructureOf(info *gobgppkt.SRv6InformationSubTLV, l3 bool) (bgp.SIDStruc
 		if int(st.TranspositionOffset)+int(st.TranspositionLength) > 128 {
 			return bgp.SIDStructure{}, false
 		}
-		if l3 && st.TranspositionLength != 0 {
-			if st.TranspositionLength > st.FunctionLength {
-				return bgp.SIDStructure{}, false
-			}
-			// The label carries (part of) the Function, which sits after
-			// Locator Block + Node: a transposition offset inside the
-			// locator would let the label rewrite the locator itself.
-			// FRR's real offsets (48 for usid-f3216, 64 for classic) both
-			// satisfy this.
-			if int(st.TranspositionOffset) <
-				int(st.LocatorBlockLength)+int(st.LocatorNodeLength) {
-				return bgp.SIDStructure{}, false
-			}
+		if l3 && st.TranspositionLength > st.FunctionLength {
+			return bgp.SIDStructure{}, false
+		}
+		// The label carries (part of) the Function, or for an EVPN route the
+		// Function or the Argument, all of which sit after Locator Block +
+		// Node: a transposition offset inside the locator would let the
+		// label rewrite the locator itself, and with it the outer source an
+		// EVPN receiver derives. FRR's real offsets (48 for usid-f3216, 64
+		// for classic) both satisfy this. An EVPN structure without locator
+		// lengths is bounded by the length remoteSrcOf assumes for it.
+		locLen := int(st.LocatorBlockLength) + int(st.LocatorNodeLength)
+		if locLen == 0 && !l3 {
+			locLen = int(defaultLocatorPrefixLen)
+		}
+		if st.TranspositionLength != 0 && int(st.TranspositionOffset) < locLen {
+			return bgp.SIDStructure{}, false
 		}
 		return bgp.SIDStructure{
 			LocatorBlockLen:     st.LocatorBlockLength,
@@ -231,7 +313,7 @@ func sidStructureOf(info *gobgppkt.SRv6InformationSubTLV, l3 bool) (bgp.SIDStruc
 // Sec.3.2.1) accompanying the path's service SID, or the zero value when
 // the peer did not signal one.
 func decodeSIDStructure(attrs []gobgppkt.PathAttributeInterface) bgp.SIDStructure {
-	_, st, _ := srv6ServiceSIDBytes(attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
+	_, st, _ := srv6ServiceSIDBytes(attrs, vpnServiceLabel(0), gobgppkt.TLVTypeSRv6L3Service)
 	return st
 }
 
@@ -246,51 +328,44 @@ func srv6SIDLocatorLen(st bgp.SIDStructure) uint8 {
 	return uint8(n)
 }
 
-// decodeRemoteSrc derives the advertising PE's SRv6 encap source from a
-// received L2 service SID: the SID masked to its locator length. The length
-// comes from the SID Structure Sub-Sub-TLV; when that is absent it falls back
-// to fallbackLen. Returns "" if there is no usable SID. The End.DT2 RX path
-// keys split-horizon and remote-MAC learning on this remote source -- distinct
-// from the local encap source the bd_peer's SrcAddr holds for TX.
+// remoteSrcOf derives the advertising PE's SRv6 encap source from a received
+// L2 service SID: the SID masked to its locator length. The length comes
+// from the SID Structure Sub-Sub-TLV; when that is absent it falls back to
+// fallbackLen. Returns "" if the length is unusable. The End.DT2 RX path
+// keys split-horizon and remote-MAC learning on this remote source --
+// distinct from the local encap source the bd_peer's SrcAddr holds for TX.
 //
-// This assumes the remote PE's outer encap source equals its SID's locator base
-// (true Vinbero-to-Vinbero, where encapSource() returns the source-locator
-// prefix). A third-party PE that sources packets from an address outside the
-// SID locator (e.g. a loopback) would not match the data plane's full-outer-src
-// reverse-map key; third-party interop is future work.
-func decodeRemoteSrc(attrs []gobgppkt.PathAttributeInterface, label uint32, fallbackLen uint8) string {
-	sid, structure, ok := srv6ServiceSIDBytes(attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	if !ok {
-		return ""
-	}
+// This assumes the remote PE's outer encap source equals its SID's locator
+// base. A Vinbero PE sources from its bgp.global.source_locator and mints
+// EVPN SIDs from the VRF's default_locator, so the two must have the
+// same locator address; a third-party PE that sources packets from an address outside the SID
+// locator (e.g. a loopback) would not match the data plane's full-outer-src
+// reverse-map key.
+func remoteSrcOf(sid netip.Addr, structure bgp.SIDStructure, fallbackLen uint8) string {
 	locLen := srv6SIDLocatorLen(structure)
 	if locLen == 0 {
 		locLen = fallbackLen
 	}
-	addr, ok := netip.AddrFromSlice(sid)
-	if !ok {
-		return ""
-	}
-	prefix, err := addr.Prefix(int(locLen))
+	prefix, err := sid.Prefix(int(locLen))
 	if err != nil {
 		return ""
 	}
 	return prefix.Addr().String()
 }
 
-// foldTransposedLabel reconstructs an SRv6 SID whose bits were
-// transposed into the VPN MPLS label (RFC 9252 §4): the high-order
-// `length` bits of the 20-bit label are OR-ed into sid at bit `offset`
-// counted from the SID's most significant bit. RFC 9252 §4 requires the
-// on-wire SID to have that bit range zeroed, so OR-folding is sufficient
-// -- and a range that is NOT zero is a malformed advertisement whose
-// real SID cannot be known, not something to merge bits into. It returns
-// false, leaving sid untouched, when the parameters or the SID bits --
-// all attacker-controlled off the wire -- cannot describe a valid
+// foldTransposedLabel reconstructs an SRv6 SID whose bits were transposed
+// into a label field (RFC 9252 §4): the high-order `length` bits of the
+// label field are OR-ed into sid at bit `offset` counted from the SID's most
+// significant bit. RFC 9252 §4 requires the on-wire SID to have that bit
+// range zeroed, so OR-folding is sufficient -- and a range that is NOT zero
+// is a malformed advertisement whose real SID cannot be known, not something
+// to merge bits into. A length longer than the label field -- any length
+// when the route has no label field -- makes the SID invalid (RFC 9252 §7).
+// It returns false, leaving sid untouched, when the parameters or the SID
+// bits -- all attacker-controlled off the wire -- cannot describe a valid
 // transposition.
-func foldTransposedLabel(sid []byte, label uint32, length, offset uint8) bool {
-	const mplsLabelBits = 20
-	if length == 0 || length > mplsLabelBits || int(offset)+int(length) > 8*len(sid) {
+func foldTransposedLabel(sid []byte, label serviceLabel, length, offset uint8) bool {
+	if length == 0 || length > label.bits || int(offset)+int(length) > 8*len(sid) {
 		return false
 	}
 	for i := 0; i < int(length); i++ {
@@ -299,7 +374,7 @@ func foldTransposedLabel(sid []byte, label uint32, length, offset uint8) bool {
 			return false
 		}
 	}
-	val := (label & (1<<mplsLabelBits - 1)) >> (mplsLabelBits - length)
+	val := label.value >> (label.bits - length)
 	for i := 0; i < int(length); i++ {
 		if (val>>uint(int(length)-1-i))&1 == 0 {
 			continue

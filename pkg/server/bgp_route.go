@@ -421,6 +421,7 @@ func (s *BgpRouteServer) advertiseOneEvpnMac(ctx context.Context, m *v1.BgpEvpnM
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	route.RD = canonicalizeRD(s.evpn, route.RD)
+	route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
 	if err := s.evpn.PushEVPNMac(ctx, route); err != nil {
 		return err
 	}
@@ -521,12 +522,13 @@ func (s *BgpRouteServer) advertiseOneEvpnImet(ctx context.Context, m *v1.BgpEvpn
 	defer s.opMu.Unlock()
 	rd := canonicalizeRD(s.evpn, m.GetRd())
 	route := bgp.EVPNRoute{
-		Type:        bgp.EVPNRouteTypeInclusiveMulticast,
-		RD:          rd,
-		RTs:         m.GetRouteTargets(),
-		EthernetTag: m.GetEthernetTag(),
-		SRv6SID:     m.GetSid(),
-		NextHop:     m.GetNextHop(),
+		Type:         bgp.EVPNRouteTypeInclusiveMulticast,
+		RD:           rd,
+		RTs:          m.GetRouteTargets(),
+		EthernetTag:  m.GetEthernetTag(),
+		SRv6SID:      m.GetSid(),
+		SIDStructure: s.evpnSIDStructure(m.GetSid()),
+		NextHop:      m.GetNextHop(),
 	}
 	if err := s.evpn.PushEVPNInclusiveMulticast(ctx, route); err != nil {
 		return err
@@ -749,6 +751,7 @@ func (s *BgpRouteServer) advertiseOneEvpnAd(ctx context.Context, m *v1.BgpEvpnAd
 		ESI:          esi,
 		EthernetTag:  m.GetEthernetTag(),
 		SRv6SID:      m.GetSid(),
+		SIDStructure: s.evpnSIDStructure(m.GetSid()),
 		NextHop:      m.GetNextHop(),
 		SingleActive: m.GetSingleActive(),
 	}
@@ -828,6 +831,17 @@ func (s *BgpRouteServer) withdrawOneEvpnAd(ctx context.Context, k *v1.BgpEvpnAdK
 
 func evpnAdTrigger(rd, esi string, etag uint32) string {
 	return fmt.Sprintf("rd=%s esi=%s etag=%d", rd, esi, etag)
+}
+
+// evpnSIDStructure returns the SID Structure an EVPN route advertises for
+// sid: the lengths of the registered locator it belongs to, zero when there
+// is none. A receiver takes the advertising PE's outer source from the
+// locator length in it, and assumes /48 without one. End.DT2U and End.DT2M
+// carry no argument, so ArgumentLen is 0 as for End.DT4 / End.DT6.
+func (s *BgpRouteServer) evpnSIDStructure(sid string) bgp.SIDStructure {
+	st := sidStructureFromLocators(sid, s.locators)
+	st.ArgumentLen = 0
+	return st
 }
 
 func (s *BgpRouteServer) BgpAdvertiseEvpnPrefix(
