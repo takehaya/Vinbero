@@ -1,0 +1,606 @@
+# Persistence and behavior on restart
+
+This document sums up "what remains, what is lost, and what comes back automatically after the daemon (`vinberod`) is stopped or restarted". It is the basis for deciding, in operations scripts and configuration management such as Ansible, which resources have to be applied again.
+
+## TL;DR
+
+The table below groups resources by what they come back from after a restart. Rows marked `state.json` come back with or without `pin_maps`. Rows marked `pin_maps` survive only with `pin_maps: true`; with `pin_maps: false` (default) they are lost, so put them back through the API after a restart. Rows marked BGP come back when the routes are received again.
+
+| Resource | Restored from | How it recovers, and caveats |
+|---|---|---|
+| `vinbero.yml` (config file) | disk | Reloaded as is |
+| Bridge / VRF devices and bridge members (`vrf create`, `vrf bridge-attach`, etc.) | `state.json` (they also remain in the kernel) | Reconciled automatically at startup |
+| VRF vrf_ids and runtime ACs (`vrf ac-add`) | `state.json` | Restored before XDP attach |
+| VRF ingress policy (`vrf policy`) | `state.json` | Restored before XDP attach. If the config sets `vrfs.default_deny` or `vrfs.deny_action`, the config wins ([VRF ingress policy](#vrf-ingress-policy)) |
+| Devices attached at runtime (`device attach`) | `state.json` | Attached again at startup. `internal.devices` comes from the config |
+| Runtime vrf-bgp bindings (`vrf-bgp bind`, etc.) | `state.json` | Restored before BGP. If the config binds the same VRF, the config wins |
+| Runtime locators (`locator create`) | `state.json` | Restored before bindings are applied and advertisements go out. If the config declares a locator with the same name or prefix, the config wins ([Locator](#locator)) |
+| L2 headend circuits (`hl2 create`) and ESIs | `state.json` | Restored before deciding whether to close VRF tables and before XDP attach ([L2 headend circuits](#l2-headend-circuits)) |
+| Ethernet Segments (`es create`, `es df-set` / `df-clear`) | `state.json` | Restored before the circuits and before XDP attach ([Ethernet Segment](#ethernet-segment)) |
+| cplane plugin modules, SID names and allocations | cplane store (when enabled) | Reservations are restored before locator registration. If a re-declaration matches the pinned entry, the entry is kept and only the grant is written; otherwise the entry is recreated |
+| Auto-advertised service SIDs (End.DT4 / DT6 / DT2U / DT2M) and their advertisements | `state.json` + binding / locator | At startup, the SIDs saved in `service_sids` are reused for the same VRF / bridge domain and locator (with or without `pin_maps` or `graceful_restart`) ([Auto-advertise service SIDs](#auto-advertise-service-sids)) |
+| SID functions / aux (`sid create`), SID owners | `pin_maps` | At startup and on `locator create` at runtime, the functions of the canonical SIDs of pinned / existing entries are marked in use again in the locator's allocator ([Locator](#locator)) |
+| Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | Entries written by the BGP applier are deleted from all VRFs at startup, with or without BGP ([vrf.md](vrf.md#removing-bgp-entries-at-startup)). In a `graceful_restart` start with BGP enabled, VPN entries of the same ASN are kept, and only those whose routes were not received again are deleted later ([Graceful restart](#graceful-restart)) |
+| BD peers / VLAN table / static FDB (`peer`, `vt`, `fdb create`) | `pin_maps` | The FDB is also filled by learning. EVPN FDB entries and peers written by the BGP applier are deleted at startup, with or without BGP. If entries that do not fit the peer index ranges remain, startup is refused ([BD peer indexes](#bd-peer-indexes)) |
+| Routes received over BGP (headend, EVPN FDB and peers, ES members and DF election, SR Policy) | BGP | Rewritten when the session comes up and the routes are received again. With `graceful_restart`, VPNv4 / VPNv6 / IPv6 unicast forwarding continues until then |
+| Operator BGP advertisements (`bgp advertise-*`), MUP routes (`mup create`), local SR Policies (`sr-policy`) | `state.json` | When started with `--bgp-enabled`, re-registered and re-advertised automatically before connecting to BGP neighbors (with or without `pin_maps`) ([Operator BGP advertisements, MUP, and local SR Policies](#operator-bgp-advertisements-mup-and-local-sr-policies)) |
+| Registered XDP plugins (`PROG_ARRAY`) | Registration records (`xdp-plugins/` in the same directory as the state file) | At the start of startup, the recorded ELF is loaded again into the same slot ([Plugin registration](#plugin-registration)) |
+| XDP program attachment | Not restored (gone with the fd). With `graceful_restart`, the pinned links remain | Attached again at startup to `internal.devices` and the devices in `state.json`. With `graceful_restart`, the remaining links are taken over ([Attaching the XDP program](#attaching-the-xdp-program)) |
+| Global stats / per-slot stats | Not restored (not pinned) | Fill up again as traffic is counted |
+
+An L3 tenant built only through the API (VRF device, ACs, device attach, binding, locator, auto-advertise) and an L2 segment built with EVPN auto-advertise (bridge facet, members, ACs, circuits, binding, locator) come back after a restart without putting anything back, even with `pin_maps: false`. Routes and policies registered with `bgp advertise-*`, `mup create` and `sr-policy create` are also saved in `state.json` and recover automatically on a restart with `--bgp-enabled` (entries registered directly in data plane maps, such as `sid create`, `hv4`/`hv6 create`, `peer`, `vt` and `fdb create`, need `pin_maps: true`).
+
+By default (`pin_maps: false`), an external controller is the source of truth, and the API client holds the SRv6 control state. Switching to `pin_maps: true` keeps the BPF maps in the kernel, so the daemon can run statefully on its own.
+
+## Persistence layer: `state.json`
+
+`state.json` persists Network Resources (Bridge / VRF), devices attached at runtime, the vrf_ids of VRF objects and the ACs added at runtime, VRF BGP bindings created through the API, L2 headend circuits, locators, Ethernet Segments, the VRF ingress policy, auto-advertised service SIDs for L3 VRFs and EVPN bridge domains, and the operator's local SR Policies / MUP routes / BGP advertisements. It is stored at `settings.state_path` (default `/var/lib/vinbero/state.json`).
+
+Control-plane plugin modules and their registrations are saved in a separate [cplane store](cplane-plugin.md).
+With the store enabled, `local-sids/state.json` also holds local SID names and addresses,
+locator definitions and dispatch declarations, and `local-sids.version` records that this has been set up.
+The allocations are reserved at startup, with or without `pin_maps`. When a plugin declares the same SID
+again and the pinned entry matches the declaration, the entry is kept and only the decap grant
+is written (the grant map is not pinned). If it does not match, the entry for the same SID is recreated.
+The aux index is read from the pinned entry, and the VRF ifindex is computed again at that point. If the inventory
+is missing or corrupt, startup is refused. With the store disabled, SID names live only in memory.
+For details, see [Local SIDs and daemon restart](cplane-plugin.md#local-sids-and-daemon-restart).
+
+The ResourceManager in `pkg/netresource/manager.go`:
+1. reads `state.json` at startup and checks the recorded Bridge / VRF devices over netlink
+   - if there is a record of a VRF with table 253–255, it stops startup first ([vrf.md](vrf.md#kernel-device-facet)). In that case it does not make the decision in the next item either, and leaves the recorded members unchanged
+   - if two device records hold the same port (state written by a version that did not fix the original record when a port moved), it first settles on one and prints a warning. The port stays with the device that holds it now and is removed from the other records. If no device holds it, as after a host reboot, nothing tells which record is newer, so the port stays in the last record that declares it as a member (counting bridges first, then VRFs). If no record declares it and it appears only in `runtime_members`, it stays in the first record. The warning names the device that kept the port and the devices it was removed from, so if that is the wrong way round, create or attach again, naming the port on the correct device
+2. recreates them if missing (the equivalent of `ip link add`)
+3. adopts those that exist, with the same validation and convergence as Create (link type check, up, enslaving missing members, the VRF table's unreachable default, ifindex update)
+   - at startup, members that the record declares are taken back even from another master, and startup is refused if they are not on the host. Create during operation does not take members that are not in the request from another master, and does not fail if they are not on the host ([vrf.md](vrf.md#kernel-device-facet))
+   - a VRF record holds the unreachable default setting (`no_unreachable_default`) and the families of the routes that Vinbero added itself (`unreachable_default_added`). An old record without the setting is treated as undecided; at startup it is settled from the config value (the default if the config does not declare it) and written back
+4. flushes to disk on every change made during operation with `vinbero vrf create` or `vinbero vrf bridge-attach` (both VRF devices and bridges are managed through VrfService as facets of a first-class VRF object with a vrf_id; the bridge state record also holds the owning VRF's name)
+
+As a result, even after `sudo reboot`, the BRIDGE / BD_ID columns of `vinbero vrf show` show the same Bridge as before (the daemon restores it automatically).
+
+Robustness rests on the following 3 points.
+
+- Writes are atomic. The state is written to a temp file in the same directory, fsynced, then renamed, and the directory is fsynced as well, so a crash or ENOSPC partway through a write leaves the previous state.json intact.
+- Changes that arrive at the same time are saved together in one write (group commit). Changes that arrive during a write ride along with the next write. The whole state is always written, so a write that includes a change includes every change before it. An RPC returns success only after the write that includes its change has finished its fsync. An RPC that changes nothing (such as adding the same AC again) also waits until the writes of earlier changes finish. AC addition and removal (`VrfAcAdd` / `VrfAcRemove`) and device attach and detach make their change and release the VRF or device lock before waiting for the write, so even while pods keep being created and deleted, these RPCs do not queue up behind one fsync each.
+- A failed save is returned as an RPC error. Device, bridge and VRF RPCs do not roll back the kernel device or the in-memory record; the next successful save rewrites everything and converges. RPCs for VRF BGP bindings, L2 headend circuits, locators, Ethernet Segments and the VRF ingress policy fail without changing anything (see below).
+- The boot reconcile is fail-closed. If a state entry cannot be materialized (a member NIC is gone, a link of another kind took the name, and so on), startup is refused with an error that gives the entry name and the repair steps (restore the device or delete the entry). Going on with a stale ifindex would make the FDB watcher / EVPN / SID reference guard work with the wrong index. A state.json that cannot be parsed also refuses startup (starting with an empty state would silently abandon the managed devices).
+
+VRF objects are saved in `vrf_objects`. `next_vrf_id` is the next id to assign, and `entries` holds the `vrf_id` and `runtime_acs` of each VRF name. `remove_with_interface` in `runtime_acs` marks an AC to remove when its interface disappears ([vrf.md](vrf.md#ingress-facet)). VRFs without a kernel device are here too. `config` shows that the VRF was created by the startup load (the config file, or a device / bridge record). VRFs created through the API do not have it.
+
+```json
+"vrf_objects": {
+  "next_vrf_id": 3,
+  "entries": [
+    {"name": "tenant-a", "vrf_id": 1, "runtime_acs": [{"interface": "vb1a2b3c", "vlan": 0, "remove_with_interface": true}]},
+    {"name": "tenant-b", "vrf_id": 2, "config": true}
+  ]
+}
+```
+
+State without `vrf_objects` can still be read; ids are then assigned at startup and recorded from the next save on. The following states refuse startup, because each could hand the id of a deleted VRF, or the reserved id 0, to another VRF:
+
+- `vrf_objects` exists, but `next_vrf_id` (1 or more) or `entries` is missing
+- `next_vrf_id` exceeds the upper limit of 4294967294
+- an entry has a `vrf_id` at or above `next_vrf_id`
+
+If pinned maps still hold state for a vrf_id that state.json does not record, for example because state.json was lost or could not be saved, startup assigns ids from above that id and deletes that id's headend entries. For the startup order and the handling of ACs whose interface disappeared, see [vrf.md](vrf.md#persistence-and-boot).
+
+The state.json format is an internal implementation detail, and editing it by hand is discouraged. Operate through the `vinbero` CLI (the exceptions are the repair steps above and reassigning the owning VRF of a bridge record).
+
+### VRF BGP bindings
+
+Bindings created or changed with `vbctl vrf-bgp bind`, `vrf-bgp update`, `vrf-bgp rt add` / `rt remove` and `vrf-bgp family add` / `family remove` (including bindings that a CNI ADD creates) are saved in `runtime_vrf_bindings`. The whole binding is saved, with no distinction between L3 (vpnv4 / vpnv6 / mup_ipv4 / mup_ipv6) and L2 (evpn). `vrf-bgp unbind` removes it from here. `bgp.vrf_bindings` in the config is not saved.
+
+```json
+"runtime_vrf_bindings": [
+  {
+    "vrf_name": "tenant-a",
+    "rd": "65100:1",
+    "import_rts": ["65000:100"],
+    "export_rts": ["65000:100"],
+    "families": {"vpnv4": {"route_targets": [{"rt": "65000:100", "direction": "both"}]}},
+    "redistribute": ["static"],
+    "default_locator": "LOC1"
+  }
+]
+```
+
+What is saved is the in-memory binding itself. The RTs in `families` are in registration order, and the direction is one of `import` / `export` / `both`. `import_rts` / `export_rts` are lists derived from `families`, but they are saved so that they come back exactly the same, order included. Families without RTs are kept too. At startup this is restored without being normalized again, so `vbctl vrf-bgp list` shows the same result before and after a restart. If an earlier version saved an RD or RT in another notation, such as an AS number with a dot, it is converted to the [decimal form](srv6_bgp.md#writing-rd-and-rt) on restore. RTs in a notation that is no longer accepted (such as `65000:01`) are restored as saved. Startup does not stop, but they match no route. `max_prefixes`, `mup_gtp4_source_prefix` and `endpoint_behavior` are also saved when set. A record whose `endpoint_behavior` is neither 0 nor in the range 0x8000 to 0xFFFE stops startup, like any other broken record.
+
+At startup:
+
+- If the config binds the same VRF in `bgp.vrf_bindings`, the config is used, and the saved binding is discarded and removed from state.json, with a one-line warning. Removing that binding from the config later does not bring the saved binding back
+- Changes made through the API to a VRF that the config binds (binding again, adding and removing RTs or families, unbind) are applied to memory and the data plane but not saved. The next startup goes back to the config's binding
+- The restore happens with or without BGP, and finishes before BGP sessions start, routes are received, auto-advertise runs and plugins are restored. From the first route received, the restored bindings decide where routes are imported
+- A VRF that a binding names stays, with its vrf_id, even if the config no longer declares it
+- The locator that a binding names in `default_locator` is restored before the binding even if it was registered through the API ([Locator](#locator)), so a saved binding starts auto-advertise right away
+- A binding with a plugin codepoint in `endpoint_behavior` does not advertise routes until the plugin declares the SID again ([srv6_bgp.md](srv6_bgp.md#advertisement-and-withdrawal)). Plugins are restored after the bindings and before BGP neighbors are added
+- If auto-advertise cannot be enabled for a saved binding (the locator it names is missing because it lost to the config and was discarded, vinberod started from a state.json of a version that does not save locators, and so on), a warning is printed and startup continues. The binding stays; only auto-advertise stops. Register the locator and then run `vbctl vrf-bgp bind` with the same contents to start advertising. For a config binding, startup stops if auto-advertise of VPN routes (`redistribute`) cannot be enabled. EVPN auto-advertise prints a warning and lets startup continue for either kind of binding ([vrf.md](vrf.md))
+
+Binding RPCs return success only when the write to state.json succeeds. An RPC whose write fails does not change the binding: memory, the data plane and state.json stay as they were, and the error says that the state file could not be written (per-VRF `errors` for `vrf-bgp bind` / `unbind`, `internal` for the others). Repeating the same RPC retries it. On bind, the binding is written to state.json before it is used to import routes and for EVPN advertisements. Auto-advertise of VPN routes is enabled with the new binding before the write and goes back to the previous binding if the write fails. On unbind, the binding is removed from state.json before it is taken down. Either way, a change that returned a failure never shows up after a restart. If vinberod stops after the write but before the RPC returns its result, it restarts with what was written. A VRF newly created by a failed bind is deleted if nothing else uses it. As an exception, if the EVPN SID cannot be allocated after the write to state.json and the write that puts state.json back also fails, the new binding remains in the file and the error says so. This is fixed the next time a binding change is written successfully. Also, if only the directory fsync fails after the rename of state.json, the file may hold the new contents even though an error was returned. The next write of state.json brings it in line with memory.
+
+- A state.json without `runtime_vrf_bindings` is read as having no saved bindings
+- A state.json whose binding records have fields this version does not know refuses startup, because silently dropping import restrictions written by a newer version could import another tenant's routes. Remove the field, or start the version that wrote it
+- A vinberod version that does not know `runtime_vrf_bindings` starts without reading this field and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and declare the bindings in the config or bind them again after startup
+- An earlier vinberod version that cannot read AS numbers above 65535 in decimal advertises the `70000:100` saved by this version as `65535:100`. A binding created in the dotted form `1.4464:100` also changes to decimal at the next save. When going back to such a version, use the copy of state.json you kept, or bind again in the dotted form
+
+### L2 headend circuits
+
+Circuits created with `vbctl hl2 create` (`HeadendL2Create`, including those created by CNI) are saved in `runtime_l2_circuits`. `hl2 delete`, `hl2 flush` and interface deletion (the link watcher deletes the whole circuit) also remove them from here.
+
+```json
+"runtime_l2_circuits": [
+  {
+    "interface": "vb1a2b3c",
+    "ifindex": 12,
+    "mac": "02:5e:10:00:00:01",
+    "vlan": 0,
+    "mode": "SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2",
+    "src_addr": "fc00:1::1",
+    "segments": ["fc00:3::3"],
+    "bd_id": 100,
+    "esi": "00:11:22:33:44:55:66:77:88:99"
+  }
+]
+```
+
+A circuit is identified by ifindex and VLAN, as in `headend_l2_map`. `interface` and `mac` are the interface's name and hardware address at creation time (or after a rename that the daemon saw). At startup a circuit is restored only if the interface with the saved ifindex still has the same name and hardware address. Nothing is restored by guessing.
+
+- The interface is gone, an interface with the same name was recreated with another ifindex, or another interface uses the ifindex (the name or hardware address differs): the circuit is not restored, the record is deleted, and a warning is printed. If an entry with that key remains in the pinned map, it is deleted too, so that a new interface does not inherit the old circuit. If you need the circuit, create it again on that interface
+- They match: the entry and the ESI are written again. In pinned maps the entry remains but the ESI (`headend_l2_ext_map`) is gone, so this is where the ESI comes back
+
+Renames and hardware address changes during operation are reflected in the record by the link watcher. After a rename while the daemon is stopped, the circuit is not restored.
+
+The restore happens right after the state is read, before the VRF table reconcile and XDP attach. The decision whether to close a table looks at `headend_l2_map`, so a table with a saved circuit is left open, with or without pinning ([vrf.md](vrf.md#outer-route-of-an-encap)).
+
+RPCs return success only when both `headend_l2_map` and `state.json` were written.
+
+- Create: writes the map, then saves. If the save fails, the map is put back to its state before the create (the overwritten circuit, if there was one) and an error is returned
+- Delete: marks the circuit's record as being deleted (`deleting`) and saves, deletes the circuit from the map, then deletes the record and saves. If the first save fails, nothing changes and an error is returned. If the map deletion or the last save fails, the record stays marked as being deleted and an error is returned. Repeating the same delete, or the next startup, completes the deletion. At startup, circuits being deleted are not restored, and their entries in pinned maps are deleted
+- `hl2 flush`: marks all circuits as being deleted, then empties the map and deletes the records. Failures are handled as for delete
+- Deleting a circuit whose interface is gone: even if the name can no longer be resolved, if a record with that name and VLAN remains (before the link watcher deletes it, for example), it is deleted and success is returned. If there is neither a record nor an entry, the result is `not_found` as before
+
+As with bindings, if only the directory fsync fails after the rename of state.json, the file may hold the new contents even though an error was returned. The next write of state.json brings it in line with memory.
+
+If the daemon is killed between a create's map write and its save, an entry without a record remains in the pinned map. The RPC did not return success. Entries without a record (such as those that a version unaware of this field left in pinned maps) are not taken in, and are left as they are. Creating the circuit again records it.
+
+- A state.json without `runtime_l2_circuits` is read as having no saved circuits
+- Records with fields this version does not know, a state.json with two records for the same ifindex and VLAN, and records whose mode or ESI cannot be interpreted refuse startup
+- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and create the circuits again
+
+### Locator
+
+Locators registered with `vbctl locator create` (`LocatorCreate`) are saved in `runtime_locators` in registration order. `locator delete` (including `--force`) removes them from here. `bgp.locators` in the config is not saved.
+
+```json
+"runtime_locators": [
+  {
+    "name": "LOC1",
+    "prefix": "fd00:200::/48",
+    "block_len": 32,
+    "node_len": 16,
+    "function_len": 16,
+    "argument_len": 64,
+    "behavior": "classic",
+    "function_auto_start": 1,
+    "function_auto_end": 65535
+  }
+]
+```
+
+`prefix` is stored with its host bits cleared, and `behavior` is `classic` or `usid`.
+
+At startup:
+
+- The restore happens in registration order, with or without BGP. It comes after the cplane plugins' SID reservations are restored and the config's locators are registered, and before the BGP applier, exporter, plugins, sessions and RPC server. Because it comes after the reservations, the functions that plugins hold are in use from the moment the locator is restored. Because it comes before bindings are applied and advertisements go out, auto-advertise SIDs, the encap source of received routes (`bgp.global.source_locator`) and plugins' locator references use the restored locators from the start
+- If the config declares a locator with the same name in `bgp.locators`, or a config locator has the same prefix, the config is used, and the saved locator is discarded and removed from state.json, with a one-line warning. Removing it from the config later does not bring the saved locator back
+- A locator that could produce IPv4-mapped SIDs (inside `::ffff:0:0/96`) cannot be registered. One saved by an earlier version is discarded with a one-line warning and removed from state.json
+- Changes that create through the API a locator with a name that the config declares (when started with BGP disabled, for example), or that delete one, are applied in memory but not saved. The name belongs to the config, with or without BGP
+- Among allocations from restored locators, the End.DT4 / DT6 that binding auto-advertise creates and EVPN's End.DT2U / DT2M reuse first the previous SIDs recorded in `service_sids` in `state.json` ([Auto-advertise service SIDs](#auto-advertise-service-sids)). The existing functions are reserved before anything is allocated to new VRFs or bridge domains, so existing SID values never shift because of the startup order or added VRFs
+- At startup, after the locators are registered and the previous reservations are taken (the plugin inventory, the auto-advertise SIDs that graceful restart takes over), every function is marked in use whose entry remaining in the pinned maps has the same address as the SID that a registered locator would create for that function (direct SIDs with argument bits and the like are excluded). Entries of SIDs allocated with `sid create --locator-ref` also survive with `pin_maps`, so automatic allocations after a restart (auto-advertise SIDs, another `sid create --locator-ref`, and so on) never take the same value and overwrite the entry. The in-use mark is cleared when that entry is deleted (`sid delete` of a /128 SID or a uA, the cleanup of leftover plugin entries, the cleanup of auto-advertise SIDs below). It is not cleared when another entry remains at the same address, when the entry could not be deleted, or when the entry disappeared or was replaced before the cleanup; it then stays in use until the next startup. SIDs with a prefix shorter than /128 (except uA) stay in use until the next restart even after they are deleted. For a locator registered through the API (`locator create`) after startup too, the functions of the uA / REPLACE-CSID and canonical SIDs present in `sid_function_map` at that moment are taken in as in use within the same critical section
+- Of the SIDs that the previous run's auto-advertise or EVPN exporter created and that this startup did not take over, EVPN's End.DT2U / DT2M are deleted at startup with or without `graceful_restart`, and End.DT4 / DT6 are deleted by the graceful restart cleanup with `graceful_restart: true`, or at startup with `graceful_restart: false`. The function of a SID whose entry could not be deleted stays in use
+- Automatic allocation from a locator hands out free functions in cursor order. When a function is freed, the cursor is moved past it if the cursor has not reached it yet, and is not moved back if it already has, so automatic allocation does not hand the freed function out again until it has gone once around the auto range. An allocation that names the function explicitly can take a freed function right away. The cursor is not saved, so after a daemon restart it starts at the beginning of the range
+- When an auto-advertise SID could not be deleted, its function is not freed and stays in use (the same as for EVPN SIDs)
+- The CSIDs of pinned uA entries also become in use through the startup marking above (the take-in done when a uSID locator is created is not done in the startup restore, but the result is the same). Overwriting a uA with another action frees the CSID at that point, as before. When an entry's address is contained in several nested locators, it is marked in use in all of them
+
+RPCs return success only when the write to state.json succeeds. Create saves after registering the locator and taking in the uA CSIDs; if the save fails, it rolls back the registration and the take-in and returns an error. The route rewrite that registering the source locator triggers happens only after the save succeeds. Delete saves after the in-use check and before deleting the locator; if the save fails, nothing is deleted. In both cases, repeating the same RPC retries it.
+
+- A state.json without `runtime_locators` is read as having no saved locators
+- Records with fields this version does not know; records with an empty name, a prefix or behavior that cannot be interpreted, or bit lengths that do not add up; and a state.json with two records of the same name or the same prefix refuse startup. Records whose layout does not match the cplane plugins' SID reservations also refuse startup (these are values that creation through the API would refuse)
+- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and declare the locators in the config or register them again
+
+### Ethernet Segment
+
+Ethernet Segments created with `vbctl es create` (`EsCreate`) are saved in `runtime_ethernet_segments` in ESI order. `es df-set` / `es df-clear` rewrite the recorded DF, and `es delete` removes the record from here.
+
+```json
+"runtime_ethernet_segments": [
+  {
+    "esi": "01:00:00:00:00:00:00:00:01:00",
+    "local_attached": true,
+    "redundancy_mode": "ESI_REDUNDANCY_MODE_ALL_ACTIVE",
+    "local_pe_src_addr": "fc00:1::1",
+    "df_pe_src_addr": "fc00:2::2",
+    "rd": "65000:1"
+  }
+]
+```
+
+`df_pe_src_addr` is the DF that the operator set with `es create` / `df-set` / `df-clear`. A DF written by BGP DF election is not recorded. `rd` is the RD used for RT4 auto-advertise; it is not in `esi_map`, so it is kept only here.
+
+`esi_map` is not pinned, so Ethernet Segments come back from state.json with or without `pin_maps`.
+
+- The restore happens right after the state is read, before the L2 headend circuits are restored, and before the VRF table reconcile, the EVPN cleanup, XDP attach and BGP. Split horizon and DF decisions apply from the first frame of a circuit with an ESI, and BGP DF election sees the local attachment from the first RT4 it receives
+- Ethernet Segment records have no interface, so they are restored as they are, without matching. Whether a circuit with an ESI comes back is decided by the circuit rules (ifindex, name and hardware address must match): a circuit whose interface is gone does not come back, but its Ethernet Segment does. Likewise, when an interface is deleted during operation, only the circuit disappears and the Ethernet Segment stays
+- In a start with BGP enabled, after the sessions start, the DF of locally attached Ethernet Segments is elected again, and if EVPN auto-advertise is enabled, RT4 is advertised for those that have an `rd` (the same as after `es create`)
+- Startup does not stop when the ESI of an Ethernet Segment or an L2 headend circuit in state.json does not meet the accepted form (the per-type layout of ESIs in [srv6_bgp.md](srv6_bgp.md)). Both are restored to the data plane, but a warning shows the ESI. Such an Ethernet Segment gets no DF election and no RT4 advertisement at startup (DF election on receiving another PE's RT4 runs as usual, because GoBGP's receiving side lets ESIs of type 6 and above through). Delete it with `vbctl es delete` (`hl2 delete` for circuits) and create it again with a correct ESI
+
+RPCs return success only when both `esi_map` and state.json were written.
+
+- Create (including overwrite): writes the map, then saves. If the save fails, the map is put back to its state before the create and a per-ESI error is returned. DF re-election and the RT4 advertisement happen after the save succeeds
+- Delete: deletes from the map, then saves. If the save fails, the entry is written back and an error is returned. The RT4 withdrawal happens after the save succeeds
+- `df-set` / `df-clear`: rewrite the DF in the map, then save. If the save fails, the previous DF is put back and `internal` is returned
+
+`esi_map` is not pinned, so if the daemon is killed between the map write and the save, the next startup begins with the contents of state.json. A create that did not return success does not come back, and a delete that did not return success is undone.
+
+- A state.json without `runtime_ethernet_segments` is read as having no saved Ethernet Segments
+- Records with fields this version does not know; records whose ESI (including all zeros), address or `redundancy_mode` cannot be interpreted; and a state.json with two records for the same ESI refuse startup
+- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and create the Ethernet Segments again
+
+### VRF ingress policy
+
+The ingress policy set with `vbctl vrf policy` (`VrfSetPolicy`) (default-deny and the deny action) is saved in `runtime_vrf_policy`. There is one policy for the whole daemon.
+
+```json
+"runtime_vrf_policy": {"default_deny": true, "deny_action": "drop"}
+```
+
+- If the config file has the key `vrfs.default_deny` or `vrfs.deny_action`, the policy belongs to the config even if the value equals the default. Changes made with `vrf policy` are then applied to memory and the data plane but not saved, and revert to the config value at the next startup. A saved policy, if any, is discarded and removed from state.json with a one-line warning
+- If the config does not set the policy, the saved policy is restored at startup after the config's VRFs are read and before `ingress_vrf_map` and the policy are written (before XDP attach). The restored policy applies from the first packet after attach
+
+The RPC returns success only when both the data plane and state.json were written. If the save fails, memory and the data plane go back to the previous policy and `internal` is returned.
+
+- A state.json without `runtime_vrf_policy` is read as having no saved policy (the config value is used)
+- Records with fields this version does not know, and records with a `deny_action` other than `drop` / `pass`, refuse startup
+- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json
+
+For saves of locators, Ethernet Segments and the policy too, as with bindings, if only the directory fsync fails after the rename of state.json, the file may hold the new contents even though an error was returned. The next write of state.json brings it in line with memory.
+
+### Auto-advertise service SIDs
+
+The L3 End.DT4 / End.DT6 and EVPN End.DT2 / End.DT2M SIDs that the auto-advertise exporter creates are saved in `service_sids` in SID order, together with the name of the VRF they serve (for EVPN, the `bd_id` and the VRF name). A record is added when a SID is created, and removed on an explicit disable such as a VRF unbind or a bridge detach. A normal daemon shutdown (`SIGTERM` and so on) keeps the records, so the next startup assigns the same SID values to the same VRF / bridge domain again (with or without `pin_maps` or `graceful_restart`).
+
+```json
+"service_sids": [
+  {"sid": "fd00:1:1:10::", "vrf": "vrf-a", "behavior": "End.DT4"},
+  {"sid": "fd00:1:1:11::", "vrf": "vrf-a", "behavior": "End.DT6"},
+  {"sid": "fd00:1:1:12::", "vrf": "evi100", "bd_id": 100, "behavior": "End.DT2"},
+  {"sid": "fd00:1:1:13::", "vrf": "evi100", "bd_id": 100, "behavior": "End.DT2M"}
+]
+```
+
+At startup:
+
+- Normal restart (`graceful_restart: false`): the saved SIDs of the VRF bindings and bridge domains active at startup are reserved on the locator before any other allocation (new VRFs, plugin restore), and the exporter recreates the entries with those SIDs. If the binding's `default_locator` changed, or another fixed SID / plugin has taken the function, a new SID is allocated and the record is updated. Old records of VRFs / bridge domains that are no longer active after startup are cleaned up automatically
+- `graceful_restart: true`: in a startup where pinned entries remain, End.DT4 / End.DT6 are taken over as they are (when bpffs is empty, as after a host reboot, they are recreated with the saved SIDs as in a normal restart). They are taken over only when the VRF name and behavior in the record match and the ifindex of that VRF's device matches the entry's ifindex. For EVPN End.DT2 / End.DT2M, the old pinned entries are cleaned up at startup, and the entries are then recreated with the same values, using the saved SIDs first
+- At startup, if the record's VRF does not exist or that VRF's device now has an ifindex different from the entry's (a start with `graceful_restart: true` and pinned entries), the SID is deleted right away, because the device with that ifindex belongs to another VRF or to none. Packets that the peers' stale routes send to that SID are dropped instead of being decapsulated into another VRF. The log gets one line per SID: `graceful restart: the VRF a service SID of the earlier run was minted for no longer has the device it decaps into; removing the SID now`. A SID that could not be deleted remains until the cleanup, but no VRF takes it over
+- When vinberod starts from a state.json without `service_sids`, or the daemon stopped before it could write the record, the SID has no record. With `graceful_restart: true`, no VRF takes over a SID without a record; a new SID is created and advertised, and the previous SID is removed by the cleanup. The log gets one line per SID: `graceful restart: no record names the VRF of a service SID of the earlier run`
+- Even if writing the record fails, SID creation and deletion go ahead. A warning is printed, and the record change stays in memory and is written the next time state.json is written
+- Records with fields this version does not know refuse startup. Records whose SID, VRF / `bd_id` or behavior cannot be interpreted are skipped with a warning
+- An old vinberod version that does not know `service_sids` at all starts without reading this field and deletes it the next time it writes state.json. When downgrading to a version that reads `service_sids` but does not know `bd_id`, a state.json that contains EVPN records (those with `bd_id`) is refused at startup because of the unknown field, so before the downgrade, remove the EVPN records from `service_sids` or keep a copy of state.json
+
+With `graceful_restart: true`, while pinned entries and links remain and the daemon is stopped, the previous program keeps forwarding with the previous entries. If another VRF is created with the same ifindex in the meantime, packets to that SID are decapsulated into that VRF until vinberod starts and deletes the SID.
+
+### Operator BGP advertisements, MUP, and local SR Policies
+
+The following BGP control state registered through the API is saved in `state.json`, with or without `pin_maps`.
+
+- `runtime_sr_policies`: local SR Policies registered with `SrPolicyCreate` / `SrPolicyUpdate` (including whether `advertise: true` is set). Removed by `SrPolicyDelete`
+- `runtime_mup_routes`: local MUP routes registered with `MupCreate` / `MupUpdate` (ISD / DSD / T1ST / T2ST). Removed by `MupDelete`
+- `runtime_bgp_routes`: routes advertised manually through `BgpRouteService` (`bgp advertise-vpn` / `advertise-unicast` / `advertise-sr-policy` / `advertise-evpn-*` / `advertise-mup`). Removed by the matching `bgp withdraw*`
+
+Behavior:
+
+- The restore at startup happens only when vinberod starts with `--bgp-enabled`. It runs after the GoBGP speaker has started and locators / VRF bindings / cplane plugins have been restored, and before connecting to BGP neighbors (`addBGPPeersThenListen`). This puts every route into the RIB before the first Update / End-of-RIB right after the peers connect, and `sr-policy list`, `mup list` and the `withdraw` / `delete` RPCs keep working after a restart
+- When vinberod starts without `--bgp-enabled`, these fields are not touched, and the records in `state.json` are kept as they are
+- If a create or update RPC fails to save to `state.json`, the changes to memory, the applier and GoBGP are rolled back and a per-item error is returned. If a delete or withdraw RPC fails to remove the record from `state.json`, it returns an error without withdrawing the BGP route
+- If these fields contain keys this version does not know, startup is refused, as with the other runtime records
+
+### Several vinberod instances on one host
+
+When running several vinberod instances on one host, give each its own `settings.state_path`. Give each its own `settings.pin_maps.path` too: even with `pin_maps` disabled, startup removes the links left under `links/` in this path (when `graceful_restart` is disabled). If they share the same file, one daemon matches another daemon's circuits against its own interfaces and deletes them, and restores the other daemon's locators, Ethernet Segments and policy as its own (the examples use a separate file per daemon). Keep the plugin records separate as well. XDP / TC plugin records are kept in `xdp-plugins/` in the same directory as the state file, so for daemons that register plugins, put each `settings.state_path` in its own directory. Control-plane plugin records are separated with `settings.cplane_plugins.path`. No lock is taken on these two directories.
+
+At the very start, vinberod takes an exclusive lock (`flock`) on the state file (through the adjacent `<state_path>.lock`) and on the pin directory, and holds them until the process exits. The state file is locked as the entry in the directory reached by following directory symbolic links, and the pin directory by its path with `..` and the like cleaned up, so the same file or directory specified in different ways gets the same lock. If the state file itself is a symbolic link, the first save replaces the link with a regular file, so the lock is on that entry rather than on the link's target. If another vinberod is using either one, startup stops without reading or writing anything. The reason is that a second instance started while sharing them would remove the running daemon's pinned links and delete the BGP entries from the pinned maps before failing at attach, and the running daemon would not rewrite the deleted entries.
+
+```text
+another vinberod is running with the state file /var/lib/vinbero/state.json: give each vinberod on a host its own settings.state_path
+```
+
+The pin directory is created and then locked, with or without `pin_maps`, because even with `pin_maps` disabled, every startup removes from it the links that the previous run left. When `pin_maps` is disabled and the directory cannot be created (no bpffs), only the state file is locked.
+
+Startup also continues when the state file's directory is not writable (read-only, no space, no permission). If the lock file already exists, it is locked, and if it cannot be locked, startup stops. If there is no lock file, a warning is printed and only the pin directory is locked. In that case the state file stays unlocked until vinberod is restarted, even if the directory becomes writable later.
+
+Do not run another vinberod with BGP enabled in the netns of a vinberod that receives BGP `ipv6_unicast`. Routes written to the kernel cannot be told apart by vinberod instance, so starting or stopping one would delete the other's routes ([IPv6 unicast routes](srv6_bgp.md#ipv6-unicast-routes)).
+
+## BPF maps: in-memory vs pinned
+
+The SRv6 control state (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `dx2v_map`, `sr_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_group_owner_map`) lives in eBPF maps that the daemon owns. `settings.pin_maps.enabled` switches the behavior.
+
+### `pin_maps.enabled: false` (default)
+
+- When the daemon exits, the maps and their data are gone
+- The next startup begins with empty maps
+- No existing entries are carried over at all
+- Assumes the client side (the API caller) holds the remaining state
+
+For deployments with many SIDs, the "external SoT" model fits: keep the master copy in an external DB / etcd / Kubernetes CRDs or the like, and reapply it all at once when the daemon starts.
+
+### `pin_maps.enabled: true`
+
+cilium/ebpf's `PinByName` pins the target control maps (`pinnedControlMaps` in `pkg/bpf/bpf.go`) at `/sys/fs/bpf/<path>/<map_name>` (`path` defaults to `/sys/fs/bpf/vinbero`).
+
+Behavior:
+- On daemon startup, if a map is not in the pin dir, it is created and pinned; if it is there, the [compatibility conditions](#pin-compatibility-conditions) are checked and the existing map is reused
+- On daemon exit, the user-side FDs are closed, but the pin in bpffs holds a reference, so the kernel map survives
+- On daemon restart with the same pin dir, every entry written last time is visible
+
+```yaml
+settings:
+  pin_maps:
+    enabled: true
+    path: /sys/fs/bpf/vinbero
+```
+
+Prerequisite: `/sys/fs/bpf` is mounted as bpffs (`mount -t bpf bpf /sys/fs/bpf/`). When running inside a netns, it must be mounted the same way in that netns's mount namespace.
+
+### Maps that are not pinned
+
+The following are not persisted:
+- `stats_map`, `slot_stats_*` (3 maps): counters are naturally reset on restart
+- `scratch_map`, `tailcall_ctx_map`: per-CPU ephemeral scratch space
+- `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `service_return_progs` (PROG_ARRAY): the program FDs differ every time, so they are not pinned in a form that the next process takes over. With `graceful_restart`, all 5 are pinned under per-load names for the programs that stay attached ([Attaching the XDP program](#attaching-the-xdp-program))
+- `ecmp_live_map`: the prober's liveness decisions are deliberately not pinned. So that stale decisions from before the restart cannot blackhole a path, a miss means every path is live until the prober registers again
+
+### In-memory numbering and pinned references
+
+Only the maps are pinned; the control plane's numbering state is lost on restart. The applier numbers the policy_ids of `sr_policy_map` in memory, but the `headend_*_map` entries that refer to those ids survive through pinning. Naively numbering from 0 again would give an id that a surviving entry points to to a new policy, and that prefix would be steered into an unrelated policy's transport SID list. The misforwarding would last until BGP re-advertises and overwrites the entry.
+
+So at startup the applier calls `HighestSRPolicyIDInUse` to find the largest policy_id that the pinned state still refers to, and resumes numbering above it. There are two sources of references. The keys of `sr_policy_map` show installed policies, and the policy_ids held by `headend_v4/v6_map` entries show actual references. Preventing misforwarding depends on the latter: even if a policy was withdrawn and has no entry in `sr_policy_map`, reusing its id is dangerous while the headend side still points to it.
+
+Surviving ids are single-use: when the corresponding policy is advertised again, it gets a new id. Ids are uint32, so running out is not a practical concern.
+
+### Pin compatibility conditions
+
+When a map with the same name exists in the pin dir at startup, before using it Vinbero checks that it matches the map that this build declares on these 5 points:
+
+- the map type
+- the key size
+- the value size
+- `max_entries`
+- flags
+
+None of these can be changed after a BPF map is created, so if even one differs, the load fails and the daemon does not start. Pinned maps are never deleted automatically, and their entries are never converted to another layout. The exception is when the flags differ only in the presence of `BPF_F_RDONLY_PROG`: such maps are recreated at startup as described below. The error shows the names of the mismatched maps, the pin dir, and the difference that cilium/ebpf reports (for example `KeySize: 8 changed to 12`).
+
+```
+pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
+```
+
+The key size is one of the compatibility conditions. For example, the key of `headend_v4_map` / `headend_v6_map` and of their owner maps is `{prefixlen, vrf_id, prefix}`: 12 bytes for IPv4 and 24 bytes for IPv6 (for the layout, see [plugin-sdk.md](plugin-sdk.md#headend-map-keys)). Pins created by a build with a different key layout are refused for a key size mismatch, both the main maps and the owner maps. Deleting only the main maps does not fix startup.
+
+Typical causes of a mismatch:
+
+- `settings.entries.*.capacity` was changed (`max_entries` changes)
+- Vinbero was replaced by a version with a different struct layout for a map's key or value. Versions in which the plugin SDK's `VINBERO_SDK_VERSION` is bumped as BREAKING are such versions
+- A map name changed (the old pin is left unused)
+
+On a mismatch, stop the daemon, delete the pin dir, start the daemon, and then put the state back.
+
+```bash
+sudo systemctl stop vinberod
+sudo rm -rf /sys/fs/bpf/vinbero
+sudo systemctl start vinberod
+```
+
+Deleting the pin dir deletes all the pinned control state: SIDs, headends, owners, SR Policies, ECMP groups and so on. Apply again the entries put in through RPC or vbctl and the plugin declarations; BGP-derived entries come back when the sessions come up and the routes are received again.
+
+### BD peer indexes
+
+Each range of `bd_peer_map` indexes has a fixed role (0–31 are flood slots, 32–63 are Ethernet Segment peers, and 64–127 are unicast-only peers such as RT2; see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd)). The key and value shapes are the same, so the [compatibility conditions](#pin-compatibility-conditions) cannot detect a difference. So at startup, before XDP is attached, the following is done.
+
+Pins written with the layout in which flood slots and RT2 peers share 0–7 and Ethernet Segment peers sit at 8–39 are handled by the same steps. In that layout, Ethernet Segment peers have an ECMP group (and `flood_exclude` is set). Nothing else writes a peer with an ECMP group into a flood slot.
+
+1. In a start with BGP enabled, the EVPN FDB entries and peers that the BGP applier wrote are deleted (judged by owner, whatever the index; if `bgp.global.local_asn` differs from the previous run, the entries of the previous ASN's applier are deleted too). In a start with BGP disabled, any remaining entries with a BGP applier owner are deleted the same way, whatever their ASN. Along with these, ownerless peers in the Ethernet Segment peer range (32–63) and the FDB entries pointing to them are deleted. In 8–31, only peers with an ECMP group (the Ethernet Segment peers of that layout) are deleted by the same rule, and the other peers are kept as flood slot peers. Learned MACs that pointed to the deleted peers (remote FDB entries with no owner that are not static) are deleted too. These MACs are deleted every time, even in a start with BGP disabled, because otherwise known unicast would reach another peer that later takes the same index (another PE's flood peer, for example).
+2. With or without BGP, if a peer with an ECMP group remains in a flood slot (0–31), startup is refused. Such peers have an owner other than the BGP applier, or are ownerless peers left in a start with BGP disabled when no other BGP applier entries exist, and they are not deleted by guessing. The error lists the BD, index, group and owner.
+
+```
+the pinned bridge-domain maps hold Ethernet Segment peers in the flood [0, 32) range (1 in all): peer {bd 300, index 10} with ECMP group 81 (no owner). ...
+```
+
+When startup is refused, either start with BGP enabled, which works for ownerless peers (rule 1 deletes them), or stop the daemon, delete the pin dir and put the state back. Operator peers (`vbctl peer create`) and plugin flood peers keep being used as flood slots, whichever slot they are in.
+
+The maps that hold the sets of flood slots (`bd_flood_slots_map`, `bum_slots_map`) are not pinned. They are rebuilt at startup from `bd_peer_map` and the devmap construction.
+
+### Aux index allocator recovery
+
+A mechanism that matters especially when pinning is enabled (`pkg/bpf/maps.go::RecoverAuxIndices`):
+
+Phase 2 introduced `aux_owner_map` (a BPF ARRAY map) with the same keyspace as `sid_aux_map`. It holds an owner tag for each index (`builtin:v1` or `plugin:v1:<mapType>:<slot>`) and is pinned as one of the `pinnedControlMaps`.
+
+The startup flow:
+
+1. Iterate over `aux_owner_map` to rebuild the owners. Standalone PluginAux is restored too, so indexes that are not bound to a SID also survive daemon restarts.
+2. Check that every aux index referred to by a `sid_function_map` entry with a builtin action (below `EndpointPluginBase`) has the `builtin` owner tag. If even one index lacks it, startup is refused.
+
+The aux of an entry with a builtin action is always allocated by vinberod, which writes the owner tag to `aux_owner_map` before allocating it. A missing tag means the tag was lost from `aux_owner_map`. In earlier versions, which could free a plugin aux that a SID still referred to, the tag of a builtin SID that later got that index could also be erased when the original SID was deleted. In either case startup stops.
+
+Entries with an action in the plugin range are not checked, because the action does not tell who owns the aux. Control-plane plugin local SIDs have a plugin slot as their action, but their aux is allocated by vinberod.
+
+An entry in the plugin range may refer to an untagged index, or to a `builtin` index that other entries also refer to. This is state left behind by earlier versions, which could free a plugin aux that a SID still referred to. Such an index is restored as owned by `reserved`. If it went back to the free pool, it would be handed to another SID, and deleting the original SID would erase that SID's aux. A control-plane plugin SID is also not taken over with such an index, because the other SID could then use its decap grant as well. SIDs that the plugin declares again are recreated with a new index, and a SID that was draining is removed, without a grant, after the period for which peers keep its routes. A `reserved` index is freed neither by SID deletion nor by `vbctl plugin aux free` or `purge`, and is not written to `aux_owner_map` either. It is decided again from the entries at every startup, so it returns to the free pool at the first startup after every SID that refers to it is gone, and an index with the `builtin` tag that only one SID refers to goes back to `builtin`. `vbctl plugin aux list` shows its owner as `reserved`. Each `reserved` index takes one slot away from the free pool, so on a node where the `sid_function` capacity has no headroom, startup can fail partway because a SID cannot be created. This failure happens before the RPC server starts, so the SIDs cannot be deleted through RPC. Start with fewer SIDs in the configuration (for example by removing a VRF binding for the time being), delete the plugin-range SIDs that refer to `reserved` indexes, then restore the configuration and start vinberod again. If no SID can be removed from the configuration, do as for the [pin compatibility conditions](#pin-compatibility-conditions): stop the daemon, delete the pin dir, start the daemon, and then recreate the configuration and the plugin-range SIDs.
+
+Previously, when `aux_owner_map` was empty, vinberod rebuilt the owners by assuming a plugin owner for every entry whose action was in the plugin range. That gave the aux of control-plane plugin local SIDs a plugin owner tag, and `vbctl plugin aux free` or `vbctl plugin aux purge` would overwrite that SID's aux with 0 and free the index. Also, vinberod started with an empty allocator even if `RecoverAuxIndices` failed, so it could hand an index that an entry referred to to another SID. Now the owner is never guessed, and startup also stops when `aux_owner_map` cannot be read.
+
+The error on refusal looks like this:
+
+```
+initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again: aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
+```
+
+The remedy is the same as for the [pin compatibility conditions](#pin-compatibility-conditions): stop the daemon, delete the pin dir, start the daemon, and apply the configuration again.
+
+You hit this refusal only when you deleted the `aux_owner_map` pin alone by hand, or when the owner tags became unreadable. A pin dir from a version without `aux_owner_map` has a different headend map key size, so it is refused by the [pin compatibility conditions](#pin-compatibility-conditions) before this check.
+
+With pinning disabled, the maps start empty every time, so vinberod starts with no owners and no entries that refer to an aux.
+
+The owner tag format is versioned by `pkg/bpf/maps.go::AuxOwnerVersion`, and `ParseAuxOwnerTag` accepts both the legacy unversioned format (`plugin:endpoint:32` / `builtin`) and the v1 versioned format (`plugin:v1:endpoint:32` / `builtin:v1`).
+
+#### Standalone PluginAux is restored (Phase 2)
+
+Up to Phase 1d, "standalone aux" handed out by `vbctl plugin aux alloc` (indexes not bound to a SID) was lost on daemon restart. Phase 2 introduced pinning of `aux_owner_map`, so with `pin_maps.enabled: true`, the owners and index usage, standalone aux included, are kept across restarts.
+
+For implementation details, see `pkg/bpf/maps.go::RecoverAuxIndices`.
+
+#### PluginUnregister does not free aux (free it explicitly with PluginAuxPurge)
+
+`PluginUnregister` only deletes the PROG_ARRAY slot and the server's registry entry. It does not automatically free the aux indexes that the slot owned. The operator frees them explicitly with `PluginAuxPurge`. Until they are purged, a plugin registered again in the same slot inherits the previous aux. When the server detects this state, it prints the warn log `plugin slot unregistered with live aux entries`.
+
+To free leftover indexes, use the RPCs introduced in Phase 2:
+
+- `vbctl plugin aux list --map-type <mt> --slot <n> --match-slot`: lists leftover indexes
+- `vbctl plugin aux purge --map-type <mt> --slot <n>`: frees leftover indexes in bulk
+
+An index that a SID refers to cannot be freed either way. `vbctl plugin aux free` returns `FailedPrecondition` with the prefix of the referring SID. `vbctl plugin aux purge` keeps that index, frees the others, and reports the kept indexes in `in_use_indices` in the response. Delete that SID and run it again. A kept index stays owned by its original slot, so if a plugin is registered again in that slot, the new plugin can read and write that aux, and SIDs whose action is that slot keep that aux and run with the new plugin.
+
+`PluginAuxPurge` zero-writes `sid_aux_map`, frees the allocator slot and clears `aux_owner_map` in one RPC. Up to Phase 1d, these indexes could not be reclaimed until a daemon restart; since Phase 2 they can be reclaimed online.
+
+## Attaching the XDP program
+
+XDP and TC (TCX) programs are attached with bpf_link.
+
+- Default (`graceful_restart` disabled): links are not pinned. On a normal daemon exit they are removed by `Close()` (`pkg/vinbero/vinbero.go::Close`), and on an abnormal exit (OOM kill / SIGKILL, etc.) the kernel closes the fds and removes them. Startup attaches again to `internal.devices` and the devices in state, so forwarding through this node stops from the stop until the attach
+- `settings.graceful_restart.enabled`: links are pinned under `<pin_maps.path>/links/` (`xdp_<ifindex>_<mode>`, `tcx_<ifindex>`). When the daemon stops (even on a crash), the links stay attached, and the programs keep forwarding with the maps that the previous process loaded (the pinned maps and the previous process's unpinned maps)
+  - The tail call tables (`PROG_ARRAY`) are also pinned per load under `links/progs/<id of the XDP entry program>/`. The kernel empties a `PROG_ARRAY` when its last user reference closes, so without the pin, every tail call of the still-attached programs would fail once the process ended. With BUM in xdp mode, `bum_flood_map` is pinned in the same place too (it is pinned with `pin_maps` alone as well; see [bum_mode.md](bum_mode.md#requirements-and-limitations))
+  - At the attach stage, the next daemon takes over the pins whose interface ifindex and XDP mode are the same. The programs are still the previous ones. Pins with a different ifindex (the interface was recreated) and pins with a different mode are removed and attached again, so only that device stops briefly
+  - If a device's pin cannot be read (cannot be loaded), the attach for that device fails, because a new TCX link would run side by side with the previous program, and XDP cannot be attached under the previous link. The XDP link that was taken over stays pinned as it was, so the previous program keeps forwarding. Deleting the pin lets the attach be done again
+  - For a device whose attach is complete, the XDP and TCX links are either both pinned or both unpinned. On a device where one pin fails, the other pin is removed too, and both links come off when the daemon stops
+  - Attach and pin go in the order TCX, then XDP, and a new XDP link is pinned only if the TCX link could be pinned. If the daemon stops between the two pins, only the TCX link remains pinned. On that interface XDP does not run until the next startup, and the kernel forwards the packets. The next daemon takes over that TCX link and immediately attaches and pins the XDP link
+  - When a new XDP link is attached next to a TCX link that was taken over (in the case above, and when the XDP mode changed), the TCX link's program is first replaced with the new daemon's own program. A TCX link whose replacement fails is removed and attached again
+  - At the end of startup (after the BGP runtime, plugins and exporter start, before the RPC server starts), the programs of the links that were taken over are replaced with the daemon's own programs (`bpf_link_update`). The replacement is atomic, with no moment without a program. By then, the unpinned maps that the new programs read (`ingress_vrf_map`, the policy, ES and so on) are fully written. Only the prober's `ecmp_live_map` is empty because the prober has just started, so every path is considered alive until the prober's decisions settle (interval × multiplier by default, 300 ms). The replacement goes TC first, then XDP, because the previous TC program may not be able to read packets that the new XDP program passes with metadata. A link whose replacement fails is removed and attached again
+  - After the devices in state are attached again, pins that no device took over are removed: those of devices removed from the config, devices dropped from state, and devices that could not be attached again (temporary failures included, so that the previous program does not keep forwarding with stale maps). `DeviceDetach` and an interface disappearing also remove the pins
+  - Pinned tail call tables of loads that no pinned XDP link uses (loads whose startup failed after pinning) are removed by the next startup
+  - After the replacement, the previous generation's pins are removed. `bum_flood_map` is emptied before removal to break the reference cycle between the flood devmap and the egress program. A start with `graceful_restart` disabled removes them together with the links
+  - Until the replacement, the previous programs' stats and FDB learning events go into the previous maps and are discarded. Registered XDP plugins are loaded again into the new programs' `PROG_ARRAY` at the start of startup, so plugin slots are never empty before or after the replacement ([Plugin registration](#plugin-registration))
+  - If the daemon does not come back, the programs keep running with the previous state. To remove them, start once with `graceful_restart` disabled (the `links/` pins are removed at the very start of startup, before any other stage, so they come off even if startup fails later; they are removed even with `pin_maps` disabled). Deleting the `links/` pins by hand also removes them, but with BUM in xdp mode this deletes `links/progs/<id>/bum_flood_map` without emptying it, and that load's maps and programs then remain until the host reboots ([bum_mode.md](bum_mode.md#requirements-and-limitations))
+  - Starting with a changed `pin_maps.path` neither takes over nor removes the links under the previous path. The attach for those devices fails, so before changing it, start once with `graceful_restart` disabled, or delete `links/` under the previous path
+- If another process has XDP attached, the attach fails. Remove it with `ip link set dev <iface> xdp off` before starting
+
+Devices attached at runtime with `vbctl device attach` are recorded in `devices` in `state.json` and attached again at the next startup. Entries whose interface is gone are dropped without stopping startup. For details, see [device_attach.md](device_attach.md).
+
+## Plugin registration
+
+Custom BPF plugins registered with `vinbero plugin register` go into slots of the PROG_ARRAYs (`sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`). The PROG_ARRAYs are not pinned and are recreated on every load, so a new daemon's slots start empty.
+
+- When a registration succeeds, the daemon records it (the map type, slot, program name, the ELF and its sha256) in `xdp-plugins/<map type>-<slot>.json` in the same directory as the state file (`pkg/server/plugin_record.go`). Registering again in the same slot replaces the record, and `plugin unregister` deletes it
+- At every startup, the recorded ELF is loaded again into the same slot through the same path as an RPC registration (validation, constants, binding to shared maps). This happens before device attach, the cplane plugin restore and the program replacement under `graceful_restart`. It is the same in a start without `graceful_restart`
+- Whether it is the same program as before the restart is decided by the slot number and the recorded sha256. The program id that the kernel assigns changes
+- If the record cannot be read, the sha256 does not match, or the load fails (for example, the verifier refuses it after a kernel update), a warning is logged and the slot stays empty. The record is kept, so the next startup tries again. Records you no longer need can be deleted with `plugin unregister`; it returns an error because the slot is empty, but the record is deleted
+- The next startup loads into a slot either the program that was in that slot when the registration RPC returned, or nothing; it never loads a program that was not in the slot. For this, the record is written in two stages: before the program is put into the slot, a record marked incomplete is written, and after it is in, the record is rewritten as complete. At startup only complete records are loaded again; for an incomplete record, an error is logged and the slot stays empty (the record is kept, so `plugin unregister` can delete it)
+- Before the record is written, the checks that need no kernel (the request contents, the slot range, reading the ELF, the plugin checks, constants) are done. A registration with a broken ELF is refused with invalid argument without touching the record
+- If something fails after the incomplete record is written (the record's fsync, the program load, the slot update), the slot's previous record is written back. If the loader panics, the record is also written back as long as the slot update has not started yet. On a panic after the update has started, it is unknown which program the slot holds, so the incomplete record is left. If writing back also fails, the incomplete record remains, and the next startup leaves that slot empty. If rewriting the record as complete fails, the program stays in the slot and the RPC returns an error. If the rewrite (rename) itself failed, the next startup leaves that slot empty. If only the directory fsync after the rename failed, the next startup loads this program if the complete record survived on disk, and leaves the slot empty if it did not. Either way, the result is the program that was in the slot when the registration RPC returned
+- Recorded XDP plugins are loaded again even if the cplane plugins do not come back. SIDs that a cplane plugin does not declare again stay unconfirmed, so routes of VRFs that use those SIDs are not advertised. The decap grant is not written either, so for DecapVRF SIDs the handoff from the plugin to End.DT drops packets
+- Maps that a plugin owns itself (counters and the like) start empty after it is loaded again. For how standalone aux is handled, see [plugin-sdk.md](plugin-sdk.md)
+
+## Stats values
+
+- `stats_map` / `slot_stats_*` are in-memory PERCPU_ARRAYs
+- Reset on daemon restart, the equivalent of `vinbero stats reset` / `stats slot reset`
+- The design assumes that long-term aggregation is kept by exporting to an external metrics system (Prometheus, etc.)
+
+## Bulk deletion (`vinbero ... flush`)
+
+When running with pinning enabled, there are times when you want to "clear everything for now". The following 7 commands have a `flush` subcommand that deletes entries in bulk. The `--yes` flag is required, and `--yes=false` deletes nothing and exits with an error. Other commands, such as `vrf`, do not have it. Flushes other than `hl2` and `vt` keep the entries that BGP or plugins wrote (`hl2` and `vt` entries have no owner records). Extra words that are not flags, as in `--yes false --bd-id 100`, also make it delete nothing and exit with an error:
+
+```bash
+vinbero sid flush --yes              # SID function + aux
+vinbero hv4 flush --yes --all-vrfs   # L3 Headend v4 (without --all-vrfs, only the global VRF)
+vinbero hv6 flush --yes --all-vrfs   # L3 Headend v6 (same as above)
+vinbero hl2 flush --yes              # L2 Headend
+vinbero peer flush --yes --bd-id 100 # partial flush (per BD)
+vinbero fdb flush --yes --keep-static # delete only dynamically learned entries
+vinbero vt flush --yes --table-id 5  # partial flush (per table)
+```
+
+On the server side, Flush iterates over `sid_function_map` → `Delete` + aux free, one entry at a time. With `pin_maps: true`, deletions take effect in the kernel maps immediately, so deleted entries do not come back from the pinned maps. Dynamically learned FDB entries, however, may be learned again from the bridge at the next startup if the Linux bridge still has the MAC. Use flush when you want to clear only the state while keeping the schema, rather than blowing away the pin dir with rm -rf.
+
+### Moving to `BPF_F_RDONLY_PROG`
+
+Maps that only the control plane writes are created with `BPF_F_RDONLY_PROG` ([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel)). Maps pinned by a build without this flag have different flags, so in principle they cannot be taken over. Before loading, if even one control map in the pin dir differs only in this flag, vinberod recreates all the pinned control maps: it creates new maps with this build's flags, copies the entries of the old maps, and replaces the old pins with the new maps by renaming them to the old pin names (if this stops partway, each map is left with either its old pin or its new pin, and the next startup recreates everything again). The names of the recreated maps appear in one log line (`recreated maps an earlier build pinned with BPF_F_RDONLY_PROG`). If even one pin differs in something besides the flag, such as capacity, nothing is recreated, and it is treated as the mismatch described above.
+
+All maps are recreated, including those whose flag already matches, for the sake of upgrades under `graceful_restart`. The previous programs keep forwarding with the maps they hold, and the new maps are used from the moment the daemon's own programs replace them at the end of startup ([Attaching the XDP program](#attaching-the-xdp-program)). The previous programs read some maps as sets, such as peers and owners (`bd_peer_map` and `bd_peer_owner_map`), or learned FDB entries and the peers they point to. If only some maps were recreated, maps that this startup rewrites would be paired with maps left from the previous run, and the previous programs would forward with inconsistent state. When everything is recreated, the previous programs use the previous complete set and this startup uses the new complete set. The only thing that writes to the previous maps is the previous programs' FDB learning; MACs learned before the replacement are learned again after it (until then they are flooded as unknown unicast). Changes that this startup wrote before the replacement take effect in forwarding at the moment of the replacement.
+
+On a downgrade (going back to a build without the flag), the old build refuses the pins with this flag as a mismatch and does not start. Delete the pin dir, start the old build, and put the state back (the steps above).
+
+## Graceful restart
+
+With `settings.graceful_restart.enabled`, which needs `pin_maps`, forwarding of routes learned over BGP continues through a restart. The idea is the same as the restarting speaker of BGP Graceful Restart (RFC 4724). The BGP side is described in [srv6_bgp.md](srv6_bgp.md#graceful-restart).
+
+- In the data plane, the XDP / TC links are pinned, so after a stop (crashes included) the programs stay attached and keep forwarding with the previous maps. The next daemon takes over the links and, once startup is done, replaces their programs with its own ([Attaching the XDP program](#attaching-the-xdp-program)).
+- When the daemon stops, auto-advertised routes are not withdrawn, and End.DT4 / DT6 SIDs are not deleted. BGP's kernel routes (`ipv6_unicast`) are not deleted either. Sessions are closed without sending a NOTIFICATION, so peers keep the routes as stale. A crash (SIGKILL) only closes TCP, so peers keep them in the same way.
+- In a start with `--bgp-enabled`, the VPN triggers and ECMP groups that the previous BGP applier wrote, and BGP's kernel routes, are kept rather than deleted and remembered as the "previous state". In a start where `bgp.global.local_asn` changed from the previous run, the previous ASN's triggers and ECMP groups are deleted instead of kept ([vrf.md](vrf.md#removing-bgp-entries-at-startup)). Auto-advertise takes over the previous End.DT4 / DT6 SIDs whose recorded VRF name, device and behavior are the same ([Auto-advertise service SIDs](#auto-advertise-service-sids)). If new SIDs were allocated, the SIDs that the peers' stale routes point to could end up decapsulating into another VRF. The functions of the previous SIDs are reserved right after the locators are registered, so they are never allocated to plugins or anything else. A SID whose locator is gone cannot be reserved and is not taken over, but the cleanup deletes it. If startup fails partway, nothing is withdrawn and no SID is deleted (the next startup takes them over or deletes them).
+- The cleanup of the previous state runs when End-of-RIB has arrived from every neighbor in the config for each of `vpnv4` / `vpnv6` / `ipv6_unicast` configured on that neighbor, or when `restart_time_sec` has passed since startup finished, counted from after the neighbors are added and auto-advertise has taken over the SIDs. It deletes the parts of the previous state whose routes were not received again in this run. Triggers are deleted first and ECMP groups after them, and SIDs that no VRF took over are deleted too (the same happens after a restart with `auto_advertise` disabled). For IPv6 unicast routes that were received again but could not be written to the kernel, the previous routes are kept rather than deleted. Writing these routes, and removing the BGP kernel routes, VPN triggers and ECMP groups that the cleanup could not delete, are retried by the mechanism in [Retrying failed writes](srv6_bgp.md#retrying-failed-writes). While a trigger cannot be deleted, it is unknown which group it points to, so all previous groups are kept and are deleted once the trigger has been deleted. Entries that meanwhile came to belong to another owner (an RPC, for example) are left untouched and dropped from the retry. The trigger of a prefix whose routes were received again is the previous one until this run rewrites it. However, the new group for that prefix may not fit alongside the previous group, so that is not a reason to keep the previous group. While every route of that prefix has been withdrawn and the trigger cannot be deleted yet, the previous group is kept. One line, `graceful restart: removed the forwarding state of the earlier run`, is logged, with `after` giving the time since startup (since BGP started).
+- Previous SIDs that the cleanup could not delete remain until they can be deleted, and keep decapsulating into the previous device, even if that device now belongs to another VRF. `service_sids_pending` in the cleanup log is their number. Each retry prints the warning `graceful restart: earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying`, with the remaining count in `pending` and the time until the next retry in `retry_in`. Retries start after 1 second and keep going, doubling the interval up to once a minute. When all are deleted, it prints `graceful restart: removed the earlier-run SIDs left by the sweep` and stops. A SID whose entry has changed from the previous one is dropped from the retry without touching that entry. Stopping the daemon also stops the retries; the remaining SIDs stay in the pinned maps, and the next startup handles them.
+- Only when the previous maps remained in the pin dir does vinberod tell peers that "forwarding state was preserved" (the Restart State bit and the Forwarding State bit of the Capability). When the pin dir is empty, as after a host reboot, it does not.
+
+What survives a restart under `graceful_restart`, by creator:
+
+| Creator | What survives | After the restart |
+|---|---|---|
+| Data plane programs (XDP / TC) | The pinned links. The previous programs keep forwarding with the previous maps | Taken over, and replaced with the daemon's own programs at the end of startup |
+| Routes received over BGP (VPNv4 / VPNv6 / IPv6 unicast) | Headend triggers and ECMP groups, kernel routes | Routes received again are rewritten; those not received again are deleted by the cleanup |
+| Routes received over BGP (EVPN / MUP / SR Policy) | Nothing (deleted at startup) | Come back when received again |
+| auto-advertise | Peers' routes (stale), End.DT4 / DT6 SIDs | The prefixes in the VRF tables are advertised again with the same SIDs. vinberod waits for this to finish before adding neighbors, so they arrive before this node's End-of-RIB (the wait is at most 5 seconds; beyond that, End-of-RIB may arrive first). Prefixes gone from the table are removed by the peers on this node's End-of-RIB |
+| EVPN auto-advertise | Nothing (withdrawn at stop, and pinned SIDs are also cleaned up at startup) | Recreated with the same End.DT2 / DT2M SIDs saved in `service_sids` in `state.json`, and advertised again at startup |
+| Operator RPC entries (`sid`, `hv4` / `hv6`, `peer`, `fdb`, etc.) | Entries in pinned maps (they survive through `pin_maps`, independent of `graceful_restart`) | Unchanged |
+| Operator BGP advertisements (`bgp advertise-*`), MUP (`mup create`), local SR Policies (`sr-policy`) | `state.json`, plus the peers' routes (stale) for VPNv4 / VPNv6 / IPv6 unicast | Re-registered and re-advertised from `state.json` before neighbors are added. VPNv4 / VPNv6 / IPv6 unicast are updated before this node's End-of-RIB, and EVPN / MUP / SR Policy are re-advertised after the session is established |
+| cplane plugins | Registrations (cplane store, with `settings.cplane_plugins.enabled` and `--bgp-enabled`), entries in pinned maps | Restored before neighbors are added, waiting up to 5 seconds for the first declaration. A local SID keeps its entry if the declaration matches the pinned entry, and is recreated otherwise. Entries that are not declared are deleted. For headends and the like, declaring before the routes arrive leaves the entries missing in the meantime |
+| XDP plugins | Registration records | At the start of startup (before device attach, the cplane plugin restore and the replacement), the recorded ELF is loaded again into the same slot. Maps the plugin owns start empty |
+
+Not covered:
+
+- EVPN, MUP and SR Policy routes behave as before: they are deleted at startup and received again, and these families are not put in the Capability, so peers also delete them when the session closes.
+- State that cplane plugins write, such as headends, behaves as before. A restored plugin declares again before routes arrive and deletes the previous entries ([cplane-plugin.md](cplane-plugin.md)). Local SIDs are as in the table above.
+- If a binding changed while the daemon was stopped, the previous entries keep forwarding under the old binding until the cleanup (at most `restart_time_sec`).
+- Until the cleanup, the previous and the current ECMP groups are in `ecmp_group_map` at the same time, so `settings.entries.ecmp_group.capacity` needs room for both. Without that room, prefixes whose new group could not be written keep forwarding with the previous trigger and group until the cleanup. As soon as the cleanup deletes the previous group, the new group is written ([Retrying failed writes](srv6_bgp.md#retrying-failed-writes)). Until it is written, forwarding uses the single SID that the previous trigger holds.
+
+Plugin local SIDs and the routes of the VRFs that use them have these limits:
+
+- A SID whose declaration differs from before the restart (aux, slot, argument length, locator) is recreated after its entry is deleted, so the SID stops in between. A declaration that changes the decap VRF is refused ([cplane-plugin.md](cplane-plugin.md)).
+- A plugin with an input policy clears all its state once the restore gets as far as registration and then declares again, so it does not take over the previous entries, and its SIDs stop until it declares again ([cplane-plugin.md](cplane-plugin.md#local-sids-and-daemon-restart)).
+- If a plugin's first declaration misses the 5-second wait, the routes of the VRFs that use its SIDs enter BGP after this node's End-of-RIB. Peers delete those routes in the meantime.
+- A slot whose recorded XDP plugin could not be loaded again stays empty. Until the plugin is registered again, packets to SIDs that dispatch to that slot are dropped, and the routes of VRFs that use those SIDs are not advertised. Registering again is possible only after the RPC server starts, that is, after the replacement.
+- Maps that an XDP plugin owns itself (counters and the like) start empty after a restart.
+
+To stop completely, so that peers also delete the routes, set `graceful_restart.enabled` to false, restart, and then stop.
+
+## Restart checklist
+
+Steps for a safe restart in production:
+
+1. If possible, drain traffic through upstream routing, for example by reducing SIDs or detaching through BGP
+2. Stop `vinberod`
+3. (If needed) run `ip link set dev <iface> xdp off`. Do not run it with `graceful_restart` (the next daemon takes over the links left in place)
+4. Restart with `vinberod -c vinbero.yml` → restoring Ethernet Segments and L2 headend circuits, Bridge/VRF reconcile, restoring vrf_ids, runtime ACs and the ingress policy, XDP attach (takeover with `graceful_restart`), and restoring the bindings and locators created through the API all run automatically
+5. Reapply SIDs / Headends:
+   - `pin_maps: false`: reapply everything from the external controller
+   - `pin_maps: true`: entries put in through RPC are restored from bpffs, so there is no need to reapply them. Entries written by the BGP applier are deleted at startup (even in a start with BGP disabled) and come back when the routes are received again. In a start with `graceful_restart` and BGP enabled, VPNv4 / VPNv6 / IPv6 unicast entries of the same ASN as before are not deleted and keep forwarding until they are received again ([Graceful restart](#graceful-restart))
+   - L2 headend circuits, locators, Ethernet Segments, auto-advertised service SIDs, and, with `--bgp-enabled`, local SR Policies, local MUP routes and operator BGP advertisements come back from `state.json` in either case, so there is no need to reapply them
+6. XDP plugins are loaded again from their registration records, so there is no need to register them again. Register again with `vinbero plugin register` only when changing the ELF. A plugin that fails the new version's checks is not loaded and its slot stays empty, so check the log for warnings ([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel))
+7. Confirm health by watching traffic (`vinbero stats show`, `stats slot show`)
+
+When the schema changed, run `rm -rf /sys/fs/bpf/vinbero/` after step 3 and then restart.
+
+## Possible future extensions
+
+- Graceful restart for EVPN, MUP and cplane plugin state (EVPN needs the BD peer indexes to be carried over; plugins need End-of-RIB notification and not deleting at restore)
+- A schema migration tool (applying capacity changes without downtime, with something like `vinbero admin pin-migrate`)
+
+These are not implemented. Today `pin_maps: true` keeps the data, but changing capacity/schema needs a reload. XDP is attached again at every startup unless `graceful_restart` is enabled.
