@@ -64,6 +64,10 @@ type Server struct {
 	// NewServer makes it, so a Shutdown that comes before or during Setup
 	// stops it too.
 	replayer *vpnReplayer
+	// unicastReplayer retries the kernel routes of unicast prefixes, with a
+	// budget and a cool-down of its own: a next hop can stay unreachable
+	// for as long as a peer announces it.
+	unicastReplayer *vpnReplayer
 
 	// Prober status surface (nil when the prober is disabled) and its
 	// config echo for the status RPC.
@@ -147,13 +151,7 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		s.mupSrc = srPolicyApplier
 		s.tracked = srPolicyApplier
 	}
-	if s.vpnReplay != nil {
-		var tracked func() error
-		if s.tracked != nil {
-			tracked = s.tracked.ReconcileTracked
-		}
-		s.replayer = newVPNReplayer(s.vpnReplay, tracked, s.logger)
-	}
+	s.buildReplayers()
 	s.initBGPRuntimeServers()
 	return s
 }
@@ -323,13 +321,11 @@ func (s *Server) Setup() {
 	vrfBgpServer := NewVrfBgpServer(s.vrfBgpMgr, s.vrfExporter, s.evpnCoord, s.mupSrc, s.evpnReplay, vrfMu)
 	// One replayer, and so one retry, serves every trigger: binding changes,
 	// the source locator registration, and tracked writes the applier saw
-	// fail outside a pass of its own.
+	// fail outside a pass of its own. Only the kernel routes have another.
+	s.wireRetries()
 	var requestReplay func([]bgp.Family)
 	if s.replayer != nil {
 		requestReplay = s.replayer.request
-		if r, ok := s.tracked.(trackedRetrySetter); ok {
-			r.SetTrackedRetry(s.replayer.requestTrackedAfterFailure)
-		}
 		// An EVPN route whose bridge domain had no free peer index left in
 		// the range it needs is not retried on its own: freeing an index of
 		// that range replays the EVPN routes, which installs it.
@@ -609,8 +605,10 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 // Connections still open when ctx ends are closed, so no new call arrives on
 // them; a call already running is not waited for.
 func (s *Server) Shutdown(ctx context.Context) error {
-	if s.replayer != nil {
-		s.replayer.stop()
+	for _, r := range []*vpnReplayer{s.replayer, s.unicastReplayer} {
+		if r != nil {
+			r.stop()
+		}
 	}
 	s.lifecycleMu.Lock()
 	s.stopped = true

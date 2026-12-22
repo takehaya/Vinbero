@@ -977,6 +977,16 @@ func startBGPRuntime(
 		})
 	}
 
+	// Writes a unicast route again when the kernel dropped it. Started
+	// unconditionally whenever BGP is enabled so peers added or updated
+	// dynamically via BgpPeerService with ipv6_unicast are covered too, before
+	// any route arrives, and stopped before CleanupFIB above.
+	stopWatch, err := bc.applier.WatchKernelRoutes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("start BGP: %w", err)
+	}
+	cleanups = append(cleanups, stopWatch)
+
 	// One subscription per daemon, fanned out by the demux. The applier is
 	// consumer zero; later consumers (plugins) register with the same demux
 	// rather than opening their own watch. The demux drops local-origin paths

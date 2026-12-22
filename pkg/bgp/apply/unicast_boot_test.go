@@ -31,7 +31,7 @@ func TestEarlierRunUnicastAtBoot(t *testing.T) {
 	}
 }
 
-// A route the boot cannot remove is pending: the applier asks for a tracked
+// A route the boot cannot remove is pending: the applier asks for a unicast
 // pass once the retry is wired, and the pass removes the route.
 func TestEarlierRunUnicastAtBootRetried(t *testing.T) {
 	p := netip.MustParsePrefix("2001:db8:1::/48")
@@ -41,12 +41,16 @@ func TestEarlierRunUnicastAtBootRetried(t *testing.T) {
 	if pending, _ := unicastState(a, p); !pending || !kf.has(p) {
 		t.Fatalf("after the failed delete: pending %v, route present %v; want both", pending, kf.has(p))
 	}
+	tracked := 0
+	a.SetTrackedRetry(func() { tracked++ })
 	asked := 0
-	a.SetTrackedRetry(func() { asked++ })
-	if asked != 1 {
-		t.Errorf("tracked passes asked for = %d, want 1", asked)
+	a.SetUnicastRetry(func() { asked++ })
+	if asked != 1 || tracked != 0 {
+		t.Errorf("passes asked for: unicast %d, tracked %d; want 1, 0", asked, tracked)
 	}
-	a.retryPendingUnicast()
+	if err := a.ReconcileUnicast(); err != nil {
+		t.Fatalf("ReconcileUnicast = %v", err)
+	}
 	if pending, _ := unicastState(a, p); pending || kf.has(p) {
 		t.Errorf("after the retry: pending %v, route present %v; want neither", pending, kf.has(p))
 	}
@@ -101,7 +105,7 @@ func TestEarlierRunUnicastAtBootListsAgain(t *testing.T) {
 
 // When an incomplete listing misses one route and deleting the returned route
 // fails, boot cleanup still lists again so the missed route is discovered and
-// removed while the failed route stays pending for tracked retry.
+// removed while the failed route stays pending for unicast retry.
 func TestEarlierRunUnicastAtBootMissAndDeleteFailure(t *testing.T) {
 	p1, p2 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48")
 	kf := newKernelFib(p1, p2)
@@ -124,8 +128,10 @@ func TestEarlierRunUnicastAtBootMissAndDeleteFailure(t *testing.T) {
 	if present != 1 {
 		t.Fatalf("routes still present after boot = %d, want 1 (failed delete pending, missed route removed)", present)
 	}
-	a.retryPendingUnicast()
+	if err := a.ReconcileUnicast(); err != nil {
+		t.Fatalf("ReconcileUnicast = %v", err)
+	}
 	if kf.has(p1) || kf.has(p2) {
-		t.Fatalf("after tracked retry: p1=%v p2=%v, want both removed", kf.has(p1), kf.has(p2))
+		t.Fatalf("after unicast retry: p1=%v p2=%v, want both removed", kf.has(p1), kf.has(p2))
 	}
 }

@@ -17,7 +17,7 @@ import (
 // unicastHeld is what the applier records of the unicast prefixes it receives
 // and of the kernel routes it writes for them. NewApplier sets it before it
 // runs the options; an Applier built without it must not reach the unicast
-// paths, ReconcileTracked or CleanupFIB.
+// paths, ReconcileUnicast or CleanupFIB.
 //
 // paths are the paths BGP announces for each prefix, by the source each came
 // from, with their next hop (the zero Addr for a path without one). Every
@@ -28,13 +28,14 @@ import (
 // installed are the prefixes whose route this run wrote to the kernel and did
 // not ask it to remove since, with the next hop last written.
 //
-// pending are the prefixes whose kernel route may be wrong after a failed
-// write: one still to be removed, when the prefix has no path, and
-// otherwise one still to be replaced by a path's. The tracked pass
-// (ReconcileTracked) writes them again, from paths as they are then.
+// pending are the prefixes whose last kernel write failed: one still to be
+// removed, when the prefix has no path, and otherwise one still to be
+// installed. So a prefix with a path is installed, pending or both. The
+// unicast pass (ReconcileUnicast) writes them again, from paths as they are
+// then.
 //
 // mu is held across a kernel write and its record, by applyUnicast, the
-// tracked pass, the sweep and CleanupFIB, so one that runs off the route
+// unicast pass, the sweep and CleanupFIB, so one that runs off the route
 // goroutine (the retry, the restart timer) cannot write a prefix between
 // another's write and its record.
 type unicastHeld struct {
@@ -103,6 +104,16 @@ func (a *Applier) writeUnicastLocked(p netip.Prefix) error {
 	return a.installUnicastLocked(p)
 }
 
+// unicastPendingLocked makes p pending, and asks for the unicast pass unless p
+// was pending already: the pass is arranged then. Callers hold a.unicast.mu.
+func (a *Applier) unicastPendingLocked(p netip.Prefix) {
+	if _, ok := a.unicast.pending[p]; ok {
+		return
+	}
+	a.unicast.pending[p] = struct{}{}
+	a.unicastRetry.ask()
+}
+
 // removeUnicastLocked removes p's kernel route. When the delete fails, p is
 // pending. Delete reports a route that is already gone as removed
 // (fib.Injector), so that ends a pending removal too. Callers hold
@@ -111,7 +122,7 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 	u := a.unicast
 	delete(u.installed, p)
 	if err := a.fib.Delete(p); err != nil {
-		u.pending[p] = struct{}{}
+		a.unicastPendingLocked(p)
 		return err
 	}
 	delete(u.pending, p)
@@ -119,35 +130,36 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 }
 
 // installUnicastLocked installs p's route over the most preferred next hop the
-// kernel takes, which ends what was pending for p. When it takes none, the
-// route written before stays and p is pending: removing that route instead
-// could leave an announced prefix without one for good. Two prefixes do not
-// become pending: one whose paths all have the next hop of that route, and one
-// without a route, whose install is tried again by the next event only. One
-// that is pending stays so until a write succeeds, since a failed write does
-// not tell what the kernel holds. Callers hold a.unicast.mu.
+// kernel takes, which ends what was pending for p. When it takes none, p is
+// pending until a write succeeds, also when the route written before has the
+// same next hop: a failed write does not tell what the kernel holds. A route
+// written before stays meanwhile, since removing it could leave an announced
+// prefix without one for longer than the failure lasts. Callers hold
+// a.unicast.mu.
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
-	u := a.unicast
-	prefix := zap.String("prefix", p.String())
-	hops := u.nextHops(p)
 	var refused []error
-	for _, nh := range hops {
+	for _, nh := range a.unicast.nextHops(p) {
 		if err := a.fib.Add(unicastRoute(p, nh)); err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", nh, err))
 			continue
 		}
-		if len(refused) > 0 {
-			a.logger.Warn("unicast route installed over a less preferred path",
-				prefix, zap.Stringer("nexthop", nh), zap.Error(errors.Join(refused...)))
-		}
-		delete(u.pending, p)
-		u.installed[p] = nh
+		a.unicastInstalledLocked(p, nh, refused)
 		return nil
 	}
-	if nh, ok := u.installed[p]; ok && (len(hops) != 1 || hops[0] != nh) {
-		u.pending[p] = struct{}{}
-	}
+	a.unicastPendingLocked(p)
 	return errors.Join(refused...)
+}
+
+// unicastInstalledLocked records that the kernel took p's route over nh, after
+// it refused the next hops p prefers with the errors refused. Callers hold
+// a.unicast.mu.
+func (a *Applier) unicastInstalledLocked(p netip.Prefix, nh netip.Addr, refused []error) {
+	if len(refused) > 0 {
+		a.logger.Warn("unicast route installed over a less preferred path", zap.String("prefix", p.String()),
+			zap.Stringer("nexthop", nh), zap.Error(errors.Join(refused...)))
+	}
+	delete(a.unicast.pending, p)
+	a.unicast.installed[p] = nh
 }
 
 // unicastRoute is the kernel route for p over nextHop, or a connected route
@@ -160,18 +172,43 @@ func unicastRoute(p netip.Prefix, nextHop netip.Addr) fib.Route {
 	return r
 }
 
+// ReconcileUnicast is the unicast pass: it writes the kernel routes of the
+// pending prefixes again, and returns a *TrackedWriteError when some are still
+// pending. It is apart from ReconcileTracked because a next hop can stay
+// unreachable for as long as a peer announces it, and the retries of such a
+// prefix must not use up those of the other families. Safe to call from any
+// goroutine.
+func (a *Applier) ReconcileUnicast() error {
+	if n := a.retryPendingUnicast(); n > 0 {
+		return &TrackedWriteError{Unicast: n}
+	}
+	return nil
+}
+
+// SetUnicastRetry is SetTrackedRetry for the unicast pass: f asks for another
+// ReconcileUnicast after a prefix became pending.
+func (a *Applier) SetUnicastRetry(f func()) { a.unicastRetry.set(f) }
+
 // retryPendingUnicast writes each pending prefix again, once, and returns how
-// many are still pending. ReconcileTracked calls it, and reports a failure by
-// that count rather than by a request for another pass. The lock is taken per
-// prefix, so a route event waits for one prefix's writes and not for all of
-// them.
+// many are still pending. The lock is taken per prefix, so a route event waits
+// for one prefix's writes and not for all of them. The failures share one log
+// line: the write that made a prefix pending was logged with its prefix, and
+// one unreachable next hop can keep many prefixes pending.
 func (a *Applier) retryPendingUnicast() int {
 	u := a.unicast
 	u.mu.Lock()
 	prefixes := slices.Collect(maps.Keys(u.pending))
 	u.mu.Unlock()
+	failed := 0
+	var example error
 	for _, p := range prefixes {
-		a.retryPendingPrefix(p)
+		if err := a.retryPendingPrefix(p); err != nil {
+			failed++
+			example = fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	if failed > 0 {
+		a.logger.Error("write pending unicast routes", zap.Int("failed", failed), zap.NamedError("last_error", example))
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -180,21 +217,20 @@ func (a *Applier) retryPendingUnicast() int {
 
 // retryPendingPrefix writes p again, unless a route event did since the
 // caller listed p.
-func (a *Applier) retryPendingPrefix(p netip.Prefix) {
+func (a *Applier) retryPendingPrefix(p netip.Prefix) error {
 	u := a.unicast
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if _, ok := u.pending[p]; !ok {
-		return
+		return nil
 	}
-	failed, done := "remove pending unicast route", "pending unicast route removed"
-	if len(u.paths[p]) > 0 {
-		failed, done = "install pending unicast route", "pending unicast route installed"
-	}
-	prefix := zap.String("prefix", p.String())
 	if err := a.writeUnicastLocked(p); err != nil {
-		a.logger.Error(failed, prefix, zap.Error(err))
-		return
+		return err
 	}
-	a.logger.Info(done, prefix)
+	done := "pending unicast route removed"
+	if len(u.paths[p]) > 0 {
+		done = "pending unicast route installed"
+	}
+	a.logger.Info(done, zap.String("prefix", p.String()))
+	return nil
 }
