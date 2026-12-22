@@ -22,7 +22,10 @@ type Behavior uint8
 const (
 	BehaviorUnspecified Behavior = 0
 	BehaviorClassic     Behavior = 1
-	BehaviorUSID        Behavior = 2
+	BehaviorNextCSID    Behavior = 2
+	// BehaviorUSID is kept as an alias for BehaviorNextCSID for existing
+	// callers and configs.
+	BehaviorUSID = BehaviorNextCSID
 )
 
 func (b Behavior) String() string {
@@ -73,12 +76,10 @@ var (
 	ErrFunctionReserved = errors.New("locator: function value is reserved")
 )
 
-// maxFunctionLenBits caps how large a function field the bitmap allocator
-// will materialize. function_len=24 backs a 2 MiB bitmap; beyond that the
-// memory cost crosses into "needs sparse storage" territory and is
-// intentionally rejected so an operator-side typo cannot accidentally
-// commit hundreds of megabytes.
-const maxFunctionLenBits = 24
+const (
+	maxBitmapFunctionLenBits = 24
+	maxFunctionLenBits       = 32
+)
 
 // Validate checks a locator before it is registered: its structure, and that
 // no SID it mints is IPv4-mapped. The SID API refuses to install such a SID
@@ -115,7 +116,7 @@ func (l *Locator) ValidateStored() error {
 	prefixLen := uint16(l.BlockLen) + uint16(l.NodeLen)
 	if prefixLen != uint16(l.Prefix.Bits()) {
 		return fmt.Errorf("%w: block_len + node_len (%d) must equal prefix bits (%d)",
-			ErrInvalidLocator, l.BlockLen+l.NodeLen, l.Prefix.Bits())
+			ErrInvalidLocator, prefixLen, l.Prefix.Bits())
 	}
 	if err := l.validateBehavior(prefixLen); err != nil {
 		return err
@@ -161,30 +162,17 @@ func (l *Locator) validateClassicLayout(prefixLen uint16) error {
 	return nil
 }
 
-// validateUSIDLayout checks the fixed F3216 field lengths and the node
-// CSID.
 func (l *Locator) validateUSIDLayout() error {
-	// F3216 is the only supported uSID structure: 32-bit locator
-	// block, 16-bit uSIDs. The data plane's shift offsets assume it.
-	if l.BlockLen != 32 {
-		return fmt.Errorf("%w: uSID block_len must be 32 (F3216)", ErrInvalidLocator)
+	if _, ok := LookupNextCSIDFormat(l.BlockLen, l.NodeLen, l.FunctionLen, l.ArgumentLen); !ok {
+		return fmt.Errorf("%w: unsupported NEXT-C-SID format %d/%d/%d/%d (supported: F3216 32/16/16/0, F4816 48/16/16/0, F3232 32/32/32/0)",
+			ErrInvalidLocator, l.BlockLen, l.NodeLen, l.FunctionLen, l.ArgumentLen)
 	}
-	if l.NodeLen != 16 {
-		return fmt.Errorf("%w: uSID node_len must be 16 (F3216)", ErrInvalidLocator)
-	}
-	if l.FunctionLen != 16 {
-		return fmt.Errorf("%w: uSID function_len must be 16", ErrInvalidLocator)
-	}
-	if l.ArgumentLen != 0 {
-		return fmt.Errorf("%w: uSID argument_len must be 0", ErrInvalidLocator)
-	}
-	// The 16 bits after the block are this node's own CSID; 0 is the
-	// container terminator (RFC 9800 Section 5), so a locator whose
-	// node field is zero would mint SIDs that start with the reserved
-	// end-of-container marker.
+	// The NodeLen bits after BlockLen are this node's own CSID; 0 is the
+	// container terminator (RFC 9800 Section 5), so a locator whose node
+	// field is zero would mint SIDs starting with the end-of-container marker.
 	if l.Prefix.IsValid() && l.Prefix.Addr().Is6() {
 		p16 := l.Prefix.Masked().Addr().As16()
-		if readBits(p16[:], 32, 16) == 0 {
+		if readBits(p16[:], uint(l.BlockLen), uint(l.NodeLen)) == 0 {
 			return fmt.Errorf("%w: uSID locator node CSID must be non-zero", ErrInvalidLocator)
 		}
 	}
@@ -196,7 +184,7 @@ func (l *Locator) validateUSIDLayout() error {
 // FunctionLen bits and are ordered.
 func (l *Locator) validateFunctionAutoRange() error {
 	if l.FunctionLen > maxFunctionLenBits {
-		return fmt.Errorf("%w: function_len > %d is not supported (bitmap memory cost)",
+		return fmt.Errorf("%w: function_len > %d is not supported",
 			ErrInvalidLocator, maxFunctionLenBits)
 	}
 	max := uint32((uint64(1) << l.FunctionLen) - 1)
@@ -223,7 +211,7 @@ func (l *Locator) MaxFunction() uint32 {
 // BuildSID returns the 128-bit SRv6 SID for (locator, function). The
 // function bits sit immediately after locator-block + locator-node; the
 // argument tail is left zero. For uSID this builds the zero-filled service
-// uSID form with a 16-bit function.
+// uSID form with a FunctionLen-bit function.
 func (l *Locator) BuildSID(function uint32) (netip.Addr, error) {
 	if l.Behavior != BehaviorClassic && l.Behavior != BehaviorUSID {
 		return netip.Addr{}, fmt.Errorf("%w: behavior %v BuildSID", ErrUnimplemented, l.Behavior)

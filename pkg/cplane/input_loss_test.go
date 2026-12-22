@@ -243,7 +243,7 @@ func TestTrackerDrops(t *testing.T) {
 		c := changed(t)
 		tracker.see(c, 4)
 		tracker.dropped(c, 4)
-		tracker.published()
+		tracker.published(nil)
 		if tracker.live([]uint64{h}, "vpn") {
 			t.Fatal("a replay that read the path before the drop cleared the loss")
 		}
@@ -293,7 +293,7 @@ func TestTrackerDrops(t *testing.T) {
 		tracker.see(c, 3)
 		tracker.dropped(c, 3)
 		tracker.beginReplay(5)
-		tracker.published()
+		tracker.published(nil)
 		tracker.mu.Lock()
 		path := tracker.paths[h]
 		tracker.mu.Unlock()
@@ -711,17 +711,16 @@ func TestDroppedEventWithoutIdentityIsStrict(t *testing.T) {
 	p.worker.onDrop(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
 		Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: m.seq.Add(1), Route: &v1.PluginRoute{Family: "vpnv4"},
 	}}})
-	p.ops.mu.Lock()
-	strict := p.ops.inputCleanupStrict
-	p.ops.mu.Unlock()
-	if !strict {
-		t.Fatal("the loss is not strict")
-	}
+	// The drop arms the sweeper, whose cleanup may run before or after
+	// this point and clears the strict flag once it succeeds: judge the
+	// loss by what a cleanup leaves. A sparing one keeps "x", which names
+	// a source.
+	p.input.sweeper.waitIdle()
 	if err := p.ops.cleanupInput(); err != nil {
 		t.Fatal(err)
 	}
 	if got := v4(ops); len(got) != 0 {
-		t.Fatalf("a strict cleanup kept %v", got)
+		t.Fatalf("the loss is not strict: the cleanup kept %v", got)
 	}
 }
 
@@ -1177,8 +1176,10 @@ func TestLateDropFollowsASecondReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := current(m)
+	// C's sweeper acts on what the adoption condemned: nothing.
+	c.input.sweeper.waitIdle()
 	if !installed(ops, "10.1.9.0/24") {
-		t.Fatalf("B's handoff to C was not clean: %v", v4(ops))
+		t.Fatalf("C did not keep the outputs B handed over: %v", v4(ops))
 	}
 	close(hold)
 	<-emitted
@@ -1937,7 +1938,7 @@ func TestUnshownWithdrawnEqualDropForgottenAfterReplayPublish(t *testing.T) {
 	tr.see(w, 1)
 	tr.dropped(w, 1)
 	tr.beginReplay(2)
-	if _, ok := tr.published(); !ok {
+	if _, _, ok := tr.published(nil); !ok {
 		t.Fatal("published returned false on open tracker")
 	}
 	tr.mu.Lock()

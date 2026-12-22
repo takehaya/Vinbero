@@ -98,12 +98,17 @@ type UnderlayConfig struct {
 // prefixes currently advertised (so DisableVRF can withdraw them all and a
 // per-prefix withdraw can drop exactly one).
 type vrfState struct {
-	binding    vrfbgp.Binding
-	table      uint32
-	ifindex    uint32 // the VRF l3mdev device, for the re-bind idempotency check
-	v4SID      netip.Addr
-	v6SID      netip.Addr
-	advertised map[bgp.RouteKey]struct{}
+	binding           vrfbgp.Binding
+	table             uint32
+	ifindex           uint32 // the VRF l3mdev device, for the re-bind idempotency check
+	v4SID             netip.Addr
+	v6SID             netip.Addr
+	dt46SID           netip.Addr
+	advertised        map[bgp.RouteKey]struct{}
+	evpnRT5Advertised map[bgp.EVPNIPPrefixKey]struct{}
+	// prefixRefs counts active advertisements per normalized prefix across
+	// both L3VPN and EVPN RT5 so MaxPrefixes admission is O(1).
+	prefixRefs map[string]int
 	// atLimit is set once the VRF crosses into the MaxPrefixes-capped state, so
 	// the cap-reached warning logs once per crossing instead of once per dropped
 	// prefix. A withdraw that frees headroom clears it.
@@ -140,6 +145,7 @@ type Exporter struct {
 	// zero counter) after Stop's dumpWG.Wait -- a sync.WaitGroup misuse.
 	stopped     bool
 	advertiser  bgp.RouteAdvertiser
+	evpnRT5     EVPNPrefixAdvertiser
 	sidOps      SidOps
 	locators    *locator.Manager
 	vrfBindings *vrfbgp.Manager
@@ -332,7 +338,7 @@ func (e *Exporter) unwind(names []string) {
 			e.forgetVRF(name)
 			continue
 		}
-		e.DisableVRF(name)
+		e.disableVRF(name, keepPersistedRecords)
 	}
 	// Roll the underlay registration back too, so a failure after the underlay
 	// was enabled leaves no RT_TABLE_MAIN watch or underlay state behind.
@@ -408,6 +414,9 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return 0, fmt.Errorf("vrf %q: rd is required for auto advertise", b.VRFName)
 	}
 	claimed := b.EndpointBehavior != 0
+	if claimed && b.EVPNRT5.Enabled {
+		return 0, fmt.Errorf("vrf %q: evpn_rt5 is not supported with claimed endpoint_behavior %d", b.VRFName, b.EndpointBehavior)
+	}
 	if b.DefaultLocator == "" && !claimed {
 		return 0, fmt.Errorf("vrf %q: default_locator is required for auto advertise", b.VRFName)
 	}
@@ -444,6 +453,7 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		table:      table,
 		ifindex:    ifindex,
 		advertised: make(map[bgp.RouteKey]struct{}),
+		prefixRefs: make(map[string]int),
 	}
 	if claimed {
 		e.enableClaimedLocked(st)
@@ -457,14 +467,24 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	}
 	v6SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT6)
 	if err != nil {
-		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan. One
-		// the earlier run installed goes back to the retained SIDs instead
-		// (removeEndpointSID): its stale routes still need it.
-		e.removeEndpointSID(v4SID)
+		// Roll the End.DT4 SID back so a half-enabled VRF leaves no orphan.
+		e.removeEndpointSID(v4SID, keepPersistedRecords)
 		return 0, fmt.Errorf("vrf %q: install End.DT6 SID: %w", b.VRFName, err)
 	}
 
 	st.v4SID, st.v6SID = v4SID, v6SID
+	if b.EVPNRT5.Enabled {
+		st.evpnRT5Advertised = make(map[bgp.EVPNIPPrefixKey]struct{})
+		if b.EVPNRT5.UseDT46 {
+			dt46SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT46)
+			if err != nil {
+				e.removeEndpointSID(v6SID, keepPersistedRecords)
+				e.removeEndpointSID(v4SID, keepPersistedRecords)
+				return 0, fmt.Errorf("vrf %q: install End.DT46 SID: %w", b.VRFName, err)
+			}
+			st.dt46SID = dt46SID
+		}
+	}
 	e.vrfs[b.VRFName] = st
 	e.byTable[table] = st
 	e.logger.Info("VRF enabled for auto advertise",
@@ -499,6 +519,10 @@ func (e *Exporter) enableClaimedLocked(st *vrfState) {
 // release, and a withdrawal that fails for it is kept and retried
 // (pendingWithdraw): its route names a SID that may be about to go.
 func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
+	return e.disableVRF(vrfName, dropPersistedRecords)
+}
+
+func (e *Exporter) disableVRF(vrfName string, policy recordPolicy) (uint32, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st, ok := e.vrfs[vrfName]
@@ -517,14 +541,44 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 		}
 		e.deletePendingWithdrawLocked(key)
 	}
+	e.withdrawAllEVPNRT5Locked(st)
 	if st.claimed == nil {
-		e.removeEndpointSID(st.v4SID)
-		e.removeEndpointSID(st.v6SID)
+		e.removeEndpointSID(st.v4SID, policy)
+		e.removeEndpointSID(st.v6SID, policy)
+		if st.dt46SID.IsValid() {
+			e.removeEndpointSID(st.dt46SID, policy)
+		}
 	}
 	delete(e.byTable, st.table)
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
 	return st.table, true
+}
+
+// ActiveServiceSIDs returns the End.DT4 and End.DT6 SIDs currently active for
+// built-in VRFs.
+func (e *Exporter) ActiveServiceSIDs() []netip.Addr {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]netip.Addr, 0, len(e.vrfs)*2)
+	for _, st := range e.vrfs {
+		if st.claimed != nil {
+			continue
+		}
+		if st.v4SID.IsValid() {
+			out = append(out, st.v4SID)
+		}
+		if st.v6SID.IsValid() {
+			out = append(out, st.v6SID)
+		}
+		if st.dt46SID.IsValid() {
+			out = append(out, st.dt46SID)
+		}
+	}
+	return out
 }
 
 // forgetVRF drops a VRF's state without withdrawing its routes or removing
@@ -550,7 +604,7 @@ func (e *Exporter) Close() {
 	}
 	e.mu.Unlock()
 	for _, name := range names {
-		e.DisableVRF(name)
+		e.disableVRF(name, keepPersistedRecords)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -604,10 +658,11 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	// advertising while the handler rolls the manager binding back (desync).
 	// Holding opMu across the remove-then-enable makes this atomic against a
 	// concurrent AddVRF / RemoveVRF for the same VRF.
-	e.removeVRFLocked(b.VRFName)
 	if len(b.Redistribute) == 0 {
+		e.removeVRFLocked(b.VRFName, dropPersistedRecords)
 		return nil
 	}
+	e.removeVRFLocked(b.VRFName, keepPersistedRecords)
 	return e.enableAndWatch(b, true)
 }
 
@@ -638,8 +693,10 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 		(b.EndpointBehavior == 0 && st.binding.DefaultLocator != b.DefaultLocator) ||
 		st.binding.MaxPrefixes != b.MaxPrefixes ||
 		st.binding.EndpointBehavior != b.EndpointBehavior ||
+		st.binding.EVPNRT5 != b.EVPNRT5 ||
 		!sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyVPNv4), b.ExportRTsForFamily(bgp.FamilyVPNv4)) ||
 		!sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyVPNv6), b.ExportRTsForFamily(bgp.FamilyVPNv6)) ||
+		(b.EVPNRT5.Enabled && !sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyEVPN), b.ExportRTsForFamily(bgp.FamilyEVPN))) ||
 		!sameStringSet(st.binding.Redistribute, b.Redistribute) {
 		return false
 	}
@@ -662,7 +719,7 @@ func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 		return err
 	}
 	if err := e.watcher.RegisterTable(table, b.Redistribute); err != nil {
-		e.DisableVRF(b.VRFName)
+		e.disableVRF(b.VRFName, keepPersistedRecords)
 		return err
 	}
 	if replay {
@@ -693,14 +750,11 @@ func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 func (e *Exporter) RemoveVRF(vrfName string) {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
-	e.removeVRFLocked(vrfName)
+	e.removeVRFLocked(vrfName, dropPersistedRecords)
 }
 
-// removeVRFLocked disables the VRF and unregisters its table. The caller holds
-// opMu: AddVRF's replace step and RemoveVRF both go through here, so a runtime
-// add and a runtime remove for the same VRF cannot race.
-func (e *Exporter) removeVRFLocked(vrfName string) {
-	if table, ok := e.DisableVRF(vrfName); ok {
+func (e *Exporter) removeVRFLocked(vrfName string, policy recordPolicy) {
+	if table, ok := e.disableVRF(vrfName, policy); ok {
 		e.watcher.UnregisterTable(table)
 	}
 }
@@ -727,16 +781,15 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		}
 		return
 	}
+	evpnRT5Advertised := e.applyEVPNRT5RouteLocked(st, prefix, added)
 	vr := e.buildVPNRoute(st, prefix)
 	key := vr.Key()
 	if added && len(vr.RTs) == 0 {
-		// Binding declares no export RTs for vr.Family (e.g. a vpnv4-only
-		// binding handling a v6 prefix in the same VRF table). Originating a
-		// VPN NLRI with no RT extended-communities is unimportable on every
-		// peer, so skip it rather than push wire-unusable advertisement.
-		e.logger.Warn("VRF prefix has no export RTs for its family; skip auto-advertise",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
-			zap.String("family", vr.Family.String()))
+		if !evpnRT5Advertised {
+			e.logger.Warn("VRF prefix has no export RTs for its family; skip auto-advertise",
+				zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
+				zap.String("family", vr.Family.String()))
+		}
 		return
 	}
 	if added {
@@ -746,7 +799,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 			// AddPath and log.
 			return
 		}
-		if st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {
+		if st.prefixCapReached(vr.Prefix) {
 			// Per-VRF prefix cap reached: do not originate more, bounding the
 			// blast radius of a flood of VRF-local routes. max_prefixes is a
 			// nondeterministic admission cap, not a deterministic selection: which
@@ -770,6 +823,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		// same route's withdrawal pending; this advertisement supersedes it.
 		e.deletePendingWithdrawLocked(key)
 		st.advertised[key] = struct{}{}
+		st.incPrefixRef(vr.Prefix)
 		e.logger.Info("auto-advertised VRF-local prefix",
 			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
 			zap.String("sid", vr.SRv6SID))
@@ -787,6 +841,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		return
 	}
 	delete(st.advertised, key)
+	st.decPrefixRef(key.Prefix)
 	// Headroom freed: allow the cap-reached warning to fire again if it refills.
 	st.atLimit = false
 }
@@ -908,7 +963,8 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 		return sid, nil
 	}
 	id := sidhold.VRF(ref, action)
-	sid, _, err := e.locators.AllocateUsableSID(locatorName, nil, usableFor(e.sidOps, bpf.OwnerBuiltin, id))
+	key := serviceSIDKey{vrf: ref.Name, action: action}
+	sid, err := allocatePreferredOrNew(e.locators, e.sidOps, e.records, key, locatorName, id)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -926,15 +982,16 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 // removeEndpointSID deletes the Endpoint SID from sid_function_map and returns
 // its function to the locator pool. Best-effort: a delete failure is logged,
 // not propagated, so teardown of the rest of the VRF still proceeds; the
-// function is then kept, since the entry may still be installed. The caller
-// holds e.mu.
+// function is then kept, since the entry may still be installed. When
+// dropRecord is false (daemon shutdown), the persisted ServiceSIDRecords entry
+// is kept so the next start reuses the same SID. The caller holds e.mu.
 //
 // Before the sweep of a graceful restart, a SID the earlier run installed
 // goes back to the retained SIDs instead (RetainedSIDs.giveBack): the peers
 // may still hold the earlier routes naming it, and the sweep removes it.
 // This covers every way a VRF that took one is disabled: an unbind, a failed
 // enable, a re-bind.
-func (e *Exporter) removeEndpointSID(sid netip.Addr) {
+func (e *Exporter) removeEndpointSID(sid netip.Addr, policy recordPolicy) {
 	if e.retained.giveBack(sid) {
 		return
 	}
@@ -950,6 +1007,8 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr) {
 		e.logger.Warn("delete Endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
 	}
-	e.records.drop(sid)
+	if policy == dropPersistedRecords {
+		e.records.drop(sid)
+	}
 	e.locators.ReleaseSID(sid)
 }

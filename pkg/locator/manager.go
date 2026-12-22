@@ -88,7 +88,7 @@ func (m *Manager) Add(loc *Locator) error {
 	if err := m.checkReservationLocatorLocked(copyLoc); err != nil {
 		return err
 	}
-	e := &managerEntry{loc: &copyLoc, alloc: NewBitmapAllocator(&copyLoc)}
+	e := &managerEntry{loc: &copyLoc, alloc: NewFunctionAllocator(&copyLoc)}
 	for _, r := range m.reservations {
 		if r.Locator.Name == loc.Name {
 			if _, err := e.alloc.Allocate(&r.Function); err != nil {
@@ -181,9 +181,10 @@ func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 }
 
 // Occupy marks function in use in the locator named name without recording a
-// binding, so nothing but a restart releases it. It is for a function that
-// an installed SID uses through a nested locator (export.MarkInstalledSIDs):
-// the binding goes to one locator, the others only keep it from allocation.
+// binding, so nothing but a restart or ReleaseOccupied releases it. It is for
+// a function that an installed SID uses through a nested locator
+// (export.MarkInstalledSIDs): the binding goes to one locator, the others only
+// keep it from allocation.
 func (m *Manager) Occupy(name string, function uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -193,6 +194,28 @@ func (m *Manager) Occupy(name string, function uint32) error {
 	}
 	_, err := e.alloc.Allocate(&function)
 	return err
+}
+
+// ReleaseOccupied frees a function previously taken with Occupy in name, as
+// long as no active binding in name or durable reservation holds that SID.
+func (m *Manager) ReleaseOccupied(name string, function uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[name]
+	if !ok {
+		return
+	}
+	sid, err := e.loc.BuildSID(function)
+	if err != nil {
+		return
+	}
+	if _, reserved := m.reservedSIDs[sid]; reserved {
+		return
+	}
+	if b, bound := m.bindings.Lookup(sid); bound && b.LocatorName == name && b.Function == function {
+		return
+	}
+	e.alloc.Release(function)
 }
 
 // List returns a snapshot of every registered locator.
@@ -221,7 +244,14 @@ func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32) (neti
 	if !ok {
 		return netip.Addr{}, Binding{}, fmt.Errorf("%w: %q", ErrLocatorNotFound, locatorName)
 	}
-	fn, err := e.alloc.Allocate(requested)
+	if requested != nil {
+		return m.allocateExplicitLocked(e, locatorName, *requested)
+	}
+	return m.allocateAutoLocked(e, locatorName)
+}
+
+func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, requested uint32) (netip.Addr, Binding, error) {
+	fn, err := e.alloc.Allocate(&requested)
 	if err != nil {
 		return netip.Addr{}, Binding{}, err
 	}
@@ -231,14 +261,46 @@ func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32) (neti
 		return netip.Addr{}, Binding{}, err
 	}
 	b := Binding{LocatorName: locatorName, Function: fn}
-	// Record cannot fail today (in-memory BindingTable). Phase 2 swaps in
-	// a BPF-backed implementation whose write can fail, so the rollback
-	// path is wired up now.
 	if err := m.bindings.Record(sid, b); err != nil {
 		e.alloc.Release(fn)
 		return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
 	}
 	return sid, b, nil
+}
+
+// allocateAutoLocked allocates the next free function whose built SID is not
+// already bound (for example by a nested locator covering the same address).
+// Colliding functions are held temporarily so the allocator advances past
+// them, and released when the call returns so they remain available once the
+// other locator frees that address.
+func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip.Addr, Binding, error) {
+	var skipped []uint32
+	defer func() {
+		for _, fn := range skipped {
+			e.alloc.Release(fn)
+		}
+	}()
+	for {
+		fn, err := e.alloc.Allocate(nil)
+		if err != nil {
+			return netip.Addr{}, Binding{}, err
+		}
+		sid, err := e.loc.BuildSID(fn)
+		if err != nil {
+			e.alloc.Release(fn)
+			return netip.Addr{}, Binding{}, err
+		}
+		b := Binding{LocatorName: locatorName, Function: fn}
+		if err := m.bindings.Record(sid, b); err != nil {
+			if errors.Is(err, ErrBindingExists) {
+				skipped = append(skipped, fn)
+				continue
+			}
+			e.alloc.Release(fn)
+			return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
+		}
+		return sid, b, nil
+	}
 }
 
 // ReleaseSID returns the function value behind sid (if known) to the

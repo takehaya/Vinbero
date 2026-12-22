@@ -140,3 +140,29 @@ func TestBuiltinEndpointBehaviorsKeepCustomClaims(t *testing.T) {
 		}
 	}
 }
+
+func TestIsReplaceCSIDBehavior(t *testing.T) {
+	wantReplace := make(map[uint16]bool)
+	for _, cp := range []uint16{
+		0x0065, 0x0066, 0x0067, 0x0068, 0x0069, 0x006A, 0x006B, 0x006C,
+		0x006D, 0x006E, 0x006F, 0x0070,
+		0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077, 0x0078, 0x0079,
+		0x007A, 0x007B, 0x007C,
+		0x007F, 0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086,
+		0x0087, 0x0088, 0x0089, 0x008A, 0x008B, 0x008C, 0x008D,
+	} {
+		wantReplace[cp] = true
+	}
+
+	// Exhaustively check 0x0000..0x00FF so NEXT-CSID (0x002B..0x0032,
+	// 0x0034..0x003B, 0x0055..0x0061), draft-only (0x0071), gaps
+	// (0x007D, 0x007E), and RFC 9801 (0x00A0) are all excluded.
+	for cp := uint16(0); cp <= 0x00FF; cp++ {
+		if got := IsReplaceCSIDBehavior(cp); got != wantReplace[cp] {
+			t.Errorf("IsReplaceCSIDBehavior(%#04x) = %v, want %v", cp, got, wantReplace[cp])
+		}
+	}
+	if IsReplaceCSIDBehavior(0x7FFF) || IsReplaceCSIDBehavior(0x8000) || IsReplaceCSIDBehavior(0xFFFF) {
+		t.Errorf("non-RFC-9800 high codepoints must not match IsReplaceCSIDBehavior")
+	}
+}

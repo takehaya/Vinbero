@@ -110,7 +110,14 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 `VINBERO_PLUGIN` を使う場合は `return XDP_DROP;` のように素の return で OK — ラッパーが必ず `tailcall_epilogue` を通します。`TAILCALL_PARSE_SRH` など直書きしたい高度なケースでは `SEC("xdp") int name(...)` を自分で書き、手動で `tailcall_epilogue` を呼んでください。
 
-サーバーは登録時に静的検証を行い、上記契約を満たさない ELF と vinbero 管理外の PROG_ARRAY を指す `bpf_tail_call` は拒否します。CLI で事前チェック可能:
+サーバーは登録時に静的検証を行い、上記契約を満たさない ELF と vinbero 管理外の PROG_ARRAY を指す `bpf_tail_call` は拒否します。
+
+次の helper を呼ぶ ELF も拒否します。パケットの送り先は、`tailcall_epilogue` か vinbero の PROG_ARRAY を通じてだけ決められます。
+
+- `bpf_redirect`、`bpf_redirect_map`、`bpf_redirect_neigh`、`bpf_redirect_peer`、`bpf_xdp_output`
+- `bpf_xdp_adjust_meta`。同じ port の tc ingress の program は、XDP の metadata に書かれた出口の device と next hop へパケットを送ります ([forwarding_model.md](forwarding_model.md#decap-後の転送))。plugin が metadata を書けると、grant の無い VRF の interface にも送れてしまいます。plugin から tc の program へ値を渡す用途にも使えません
+
+CLI で事前チェック可能:
 
 ```bash
 vinbero plugin validate --prog plugin.o --program my_plugin
@@ -126,7 +133,11 @@ vinbero plugin validate --prog plugin.o --program my_plugin
 | **Read-Only** (24 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map` | ルーティング / BD / ESI などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` 以外の 21 本は kernel が書き込みを拒否する (下記) |
 | **Read-Write** (13 本) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | 統計 / scratch / cache / PROG_ARRAY | 書き込み可 (ただし `slot_stats_*` は epilogue 経由、PROG_ARRAY は `bpf_tail_call` 専用) |
 
-プラグイン ELF が RO カテゴリのマップに write 命令 (`BPF_ST` / `BPF_STX` / `BPF_ATOMIC`) を含んでいると、Phase 2 の asm レベル静的検証 (`pkg/bpf/plugin_validate.go::checkROWrites`) が **load 前に検出**します。検査は `bpf_map_lookup_elem` の戻り値と register 間の移動に加え、BPF-to-BPF の helper 関数へ register 引数として直接渡した pointer を callee の straight-line code 内で追跡し、分岐先で追跡を止めます。entry body で書き込み先レジスタを解決できない場合は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vbctl plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
+プラグイン ELF が RO カテゴリのマップに write 命令 (`BPF_ST` / `BPF_STX` / `BPF_ATOMIC`) か、マップに書く helper の呼び出しを含んでいると、Phase 2 の asm レベル静的検証 (`pkg/bpf/plugin_validate.go::checkROWrites`) が **load 前に検出**します。検査は `bpf_map_lookup_elem` の戻り値と register 間の移動に加え、BPF-to-BPF の helper 関数へ register 引数として直接渡した pointer を callee の straight-line code 内で追跡し、分岐先で追跡を止めます。entry body で書き込み先レジスタを解決できない場合は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vbctl plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
+
+helper の呼び出しは、helper が書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go` の一覧)。`bpf_map_update_elem` などが変えるマップだけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような memory 引数に RO マップの値の pointer を渡すと拒否します。読むだけの引数 (lookup の key、`bpf_xdp_store_bytes` の入力など) には渡せます。`bpf_map_peek_elem` の値の引数は、マップが queue や stack なら取り出した値の書き込み先なので拒否し、Bloom filter (Bloom filter を入れた map-in-map から lookup したものを含む) なら探す値の読み取りなので渡せます。一覧に無い helper と kfunc は、どの引数にも書き込むものとして扱います。kfunc の引数の数は、ELF の BTF にある宣言で決めます。`__noinline` の関数の引数は、すべての呼び出しのものを合わせて扱います。1 つの関数を、RO マップの値を読む呼び出しと、自分のバッファに `bpf_xdp_load_bytes` で書き込ませる呼び出しの両方に使い、同じ引数で pointer を渡すと、RO マップへの書き込みとみなして拒否します。関数を用途ごとに分けるか `__always_inline` にしてください。RO マップの値を書き込む引数に使いたいときは、stack の変数か plugin 自身のマップに写してから渡します。`bpf_for_each_map_elem` に RO マップを渡すと、callback は各値への書き込める pointer を受け取り、検査はその callback の中を追わないので拒否します。値は `bpf_map_lookup_elem` で読んでください。
+
+検査は jump をたどり、複数の経路が合流する位置では、どれか 1 つの経路で RO マップを指す register への書き込みを、そのマップへの書き込みとして拒否します。ある経路で書き込み先を解決できない register は、entry body では、ほかの経路でマップを指していても解決できない書き込みとして拒否します。後ろへの jump が重なり、たどり終えるのに 16 回を超える走査が要る program は、検査できないものとして拒否します (`ro_enforce=warn` でも登録できません)。
 
 #### 共有マップの中身は宣言できない
 
@@ -142,9 +153,20 @@ ELF が共有マップ (RO と RW の両方) に `.values` などで中身を宣
 
 RO の 24 本のうち、vinbero 自身の program が書かない 21 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が subprogram の呼び出しと戻り値、stack への退避まで正確に追うので、上の静的検査が追えない書き方 (subprogram が返した pointer を別の subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
 
+例外があります。結果を書き込む引数を、読み取りの引数として宣言している helper です。kernel はこの引数に上の flag の map の値が渡されても拒否せず、helper が map の値に書きます。
+
+| helper | 書き込む引数 | 読み取りと宣言している kernel |
+|---|---|---|
+| `bpf_fib_lookup` | `params` (lookup が成り立つ値のとき) | 6.18 まで |
+| `bpf_snprintf`、`bpf_snprintf_btf` | `str` | 6.18 まで |
+| `bpf_check_mtu` | `mtu_len` | 6.6 |
+| `bpf_strtol`、`bpf_strtoul` | `res` | 6.6 |
+
+これを止めるのは上の静的検査で、RO の 24 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
+
 残る 3 本 (`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`) は vinbero 自身の program が書くので flag を付けられず、plugin の書き込みを止めるのは静的検査だけです。
 
-**破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みだけになります。out-of-tree の plugin は次のように直します。
+**破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
 - 21 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) か `scratch_map` に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
@@ -261,7 +283,7 @@ BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使え�
 Cplane が `LocalSID.AuxRaw` で作成した aux は host 管理であり、この独立 aux コマンドでは更新できません。
 Cplane プラグインの設定を変更し、同名で再登録して反映します。
 
-`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:<mapType>:<slot>` 形式) により保護されており、払い出したスロットからしか書き換え / 解放できません。別スロット経由で触ろうとすると `PermissionDenied` が返ります。
+`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:v1:<mapType>:<slot>` 形式) により保護されており、払い出したスロットからしか書き換え / 解放できません。別スロット経由で触ろうとすると `PermissionDenied` が返ります。SID が参照している間は解放できず、`free` は `FailedPrecondition` を返し、`purge` はその index を残して知らせます。
 
 ```bash
 # alloc: スロット 32 の owner タグで aux を 1 件払い出し
@@ -275,7 +297,7 @@ vinbero plugin aux update --map-type endpoint --slot 32 --index "$IDX" \
 # get: raw bytes を hex ダンプ + owner / has_aux_type を表示
 vinbero plugin aux get --map-type endpoint --slot 32 --index "$IDX"
 
-# free: 参照している SID が無い (または削除済み) 状態で解放
+# free: 参照している SID をすべて削除してから解放 (残っていれば拒否)
 vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 

@@ -1,0 +1,214 @@
+package cli
+
+import (
+	"testing"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+)
+
+func TestBgpPeerCLICommands(t *testing.T) {
+	peerAdd := &rpc[v1.PeerAddRequest, v1.PeerAddResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerAddProcedure,
+		resp:      &v1.PeerAddResponse{Peer: &v1.BgpPeerStatus{Neighbor: "2001:db8::2", PeerAsn: 65002}},
+	}
+	peerUpdate := &rpc[v1.PeerUpdateRequest, v1.PeerUpdateResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerUpdateProcedure,
+		resp:      &v1.PeerUpdateResponse{Peer: &v1.BgpPeerStatus{Neighbor: "2001:db8::2", PeerAsn: 65002}},
+	}
+	peerDelete := &rpc[v1.PeerDeleteRequest, v1.PeerDeleteResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerDeleteProcedure,
+		resp:      &v1.PeerDeleteResponse{},
+	}
+	peerGet := &rpc[v1.PeerGetRequest, v1.PeerGetResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerGetProcedure,
+		resp:      &v1.PeerGetResponse{Peer: &v1.BgpPeerStatus{Neighbor: "2001:db8::2", PeerAsn: 65002, SessionState: "established"}},
+	}
+	peerList := &rpc[v1.PeerListRequest, v1.PeerListResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerListProcedure,
+		resp:      &v1.PeerListResponse{},
+	}
+	peerReset := &rpc[v1.PeerResetRequest, v1.PeerResetResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerResetProcedure,
+		resp:      &v1.PeerResetResponse{},
+	}
+	peerEnable := &rpc[v1.PeerEnableRequest, v1.PeerEnableResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerEnableProcedure,
+		resp:      &v1.PeerEnableResponse{},
+	}
+	peerDisable := &rpc[v1.PeerDisableRequest, v1.PeerDisableResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerDisableProcedure,
+		resp:      &v1.PeerDisableResponse{},
+	}
+	aoPut := &rpc[v1.TcpAoKeychainPutRequest, v1.TcpAoKeychainPutResponse]{
+		procedure: vinberov1connect.BgpPeerServiceTcpAoKeychainPutProcedure,
+		resp:      &v1.TcpAoKeychainPutResponse{Keychain: &v1.BgpTcpAoKeychain{Name: "kc1"}},
+	}
+	aoDelete := &rpc[v1.TcpAoKeychainDeleteRequest, v1.TcpAoKeychainDeleteResponse]{
+		procedure: vinberov1connect.BgpPeerServiceTcpAoKeychainDeleteProcedure,
+		resp:      &v1.TcpAoKeychainDeleteResponse{},
+	}
+	aoList := &rpc[v1.TcpAoKeychainListRequest, v1.TcpAoKeychainListResponse]{
+		procedure: vinberov1connect.BgpPeerServiceTcpAoKeychainListProcedure,
+		resp:      &v1.TcpAoKeychainListResponse{},
+	}
+	bfdStatus := &rpc[v1.BfdStatusRequest, v1.BfdStatusResponse]{
+		procedure: vinberov1connect.BgpPeerServiceBfdStatusProcedure,
+		resp:      &v1.BfdStatusResponse{},
+	}
+
+	checkRequests(t, []fakeRPC{
+		peerAdd, peerUpdate, peerDelete, peerGet, peerList, peerReset, peerEnable, peerDisable,
+		aoPut, aoDelete, aoList, bfdStatus,
+	}, []requestCase{
+		{
+			name: "peer add md5 + bfd",
+			args: []string{
+				"bgp", "peer", "add",
+				"--neighbor", "2001:db8::2", "--peer-asn", "65002",
+				"--description", "spine-1", "--families", "vpnv4,evpn",
+				"--auth-mode", "md5", "--md5-password-ref", "file:/etc/vinbero/md5.key",
+				"--bfd", "--bfd-min-tx-ms", "100", "--bfd-min-rx-ms", "100", "--bfd-multiplier", "3",
+			},
+			rpc: peerAdd,
+			want: &v1.PeerAddRequest{
+				Peer: &v1.BgpPeerConfig{
+					Neighbor:        "2001:db8::2",
+					PeerAsn:         65002,
+					Description:     "spine-1",
+					HoldTimeSec:     90,
+					KeepaliveSec:    30,
+					ConnectRetrySec: 5,
+					Families:        []string{"vpnv4", "evpn"},
+					Auth: &v1.BgpPeerAuth{
+						Mode:           v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5,
+						Md5PasswordRef: "file:/etc/vinbero/md5.key",
+					},
+					Bfd: &v1.BgpPeerBfdConfig{
+						Enabled:    true,
+						MinTxMs:    100,
+						MinRxMs:    100,
+						Multiplier: 3,
+					},
+				},
+			},
+		},
+		{
+			name: "peer update",
+			args: []string{
+				"bgp", "peer", "update",
+				"--neighbor", "2001:db8::2", "--peer-asn", "65002",
+				"--description", "spine-1-v2", "--do-soft-reset-in",
+			},
+			rpc: peerUpdate,
+			want: &v1.PeerUpdateRequest{
+				Peer: &v1.BgpPeerConfig{
+					Neighbor:        "2001:db8::2",
+					PeerAsn:         65002,
+					Description:     "spine-1-v2",
+					HoldTimeSec:     90,
+					KeepaliveSec:    30,
+					ConnectRetrySec: 5,
+					Auth:            &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+				},
+				DoSoftResetIn: true,
+			},
+		},
+		{
+			name: "peer delete",
+			args: []string{"bgp", "peer", "delete", "--neighbor", "2001:db8::2"},
+			rpc:  peerDelete,
+			want: &v1.PeerDeleteRequest{Neighbor: "2001:db8::2"},
+		},
+		{
+			name: "peer get",
+			args: []string{"bgp", "peer", "get", "--neighbor", "2001:db8::2"},
+			rpc:  peerGet,
+			want: &v1.PeerGetRequest{Neighbor: "2001:db8::2"},
+		},
+		{
+			name: "peer list",
+			args: []string{"bgp", "peer", "list"},
+			rpc:  peerList,
+			want: &v1.PeerListRequest{},
+		},
+		{
+			name: "peer reset soft-in",
+			args: []string{"bgp", "peer", "reset", "--neighbor", "2001:db8::2", "--direction", "soft-in"},
+			rpc:  peerReset,
+			want: &v1.PeerResetRequest{
+				Neighbor:  "2001:db8::2",
+				Direction: v1.BgpPeerResetDirection_BGP_PEER_RESET_DIRECTION_SOFT_IN,
+			},
+		},
+		{
+			name: "peer enable",
+			args: []string{"bgp", "peer", "enable", "--neighbor", "2001:db8::2"},
+			rpc:  peerEnable,
+			want: &v1.PeerEnableRequest{Neighbor: "2001:db8::2"},
+		},
+		{
+			name: "peer disable",
+			args: []string{"bgp", "peer", "disable", "--neighbor", "2001:db8::2", "--communication", "drain"},
+			rpc:  peerDisable,
+			want: &v1.PeerDisableRequest{Neighbor: "2001:db8::2", Communication: "drain"},
+		},
+		{
+			name: "tcp-ao put",
+			args: []string{
+				"bgp", "tcp-ao", "put", "--name", "kc1",
+				"--key", "1:1:hmac-sha-1-96:file:/etc/vinbero/ao1.key:true",
+			},
+			rpc: aoPut,
+			want: &v1.TcpAoKeychainPutRequest{
+				Keychain: &v1.BgpTcpAoKeychain{
+					Name: "kc1",
+					Keys: []*v1.BgpTcpAoKey{{
+						SendId:            1,
+						ReceiveId:         1,
+						Algorithm:         v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA1_96,
+						MasterKeyRef:      "file:/etc/vinbero/ao1.key",
+						ExcludeTcpOptions: true,
+					}},
+				},
+			},
+		},
+		{
+			name: "tcp-ao delete",
+			args: []string{"bgp", "tcp-ao", "delete", "--name", "kc1"},
+			rpc:  aoDelete,
+			want: &v1.TcpAoKeychainDeleteRequest{Name: "kc1"},
+		},
+		{
+			name: "tcp-ao list",
+			args: []string{"bgp", "tcp-ao", "list"},
+			rpc:  aoList,
+			want: &v1.TcpAoKeychainListRequest{},
+		},
+		{
+			name: "peer add derives keepalive from hold-time when keepalive omitted",
+			args: []string{
+				"bgp", "peer", "add",
+				"--neighbor", "2001:db8::9", "--peer-asn", "65009",
+				"--hold-time", "3",
+			},
+			rpc: peerAdd,
+			want: &v1.PeerAddRequest{
+				Peer: &v1.BgpPeerConfig{
+					Neighbor:        "2001:db8::9",
+					PeerAsn:         65009,
+					HoldTimeSec:     3,
+					KeepaliveSec:    1,
+					ConnectRetrySec: 5,
+					Auth:            &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+				},
+			},
+		},
+		{
+			name: "bfd status",
+			args: []string{"bgp", "bfd", "status"},
+			rpc:  bfdStatus,
+			want: &v1.BfdStatusRequest{},
+		},
+	})
+}

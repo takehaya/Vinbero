@@ -1209,12 +1209,18 @@ type Headendv4 struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Mode          Srv6HeadendBehavior `protobuf:"varint,1,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`   // H.Insert or H.Encaps
+	// mode is H_ENCAPS, H_ENCAPS_RED, H_M_GTP4_D, H_M_GTP4_D_TEID or a
+	// headend_v4 plugin slot (16-31). Any other value, UNSPECIFIED included,
+	// is refused: headend_v4_progs has no program for it.
+	Mode          Srv6HeadendBehavior `protobuf:"varint,1,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`
 	TriggerPrefix string              `protobuf:"bytes,2,opt,name=trigger_prefix,json=triggerPrefix,proto3" json:"trigger_prefix,omitempty"` // IPv4 CIDR (e.g., "10.0.0.0/24")
 	SrcAddr       string              `protobuf:"bytes,3,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`                   // Outer IPv6 source address
 	DstAddr       string              `protobuf:"bytes,4,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`                   // Outer IPv6 destination (optional, usually derived from segments)
-	Segments      []string            `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`                                // SRv6 segment list
-	ArgsOffset    uint32              `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`         // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP4.D)
+	// segments are IPv6 addresses, at most 10. A built-in mode needs at
+	// least one, except H_M_GTP4_D_TEID, which uses the segments of the
+	// session it looks up.
+	Segments   []string `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
+	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP4.D)
 	// vrf_name is the VRF the entry belongs to: the entry is keyed by
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
@@ -1417,6 +1423,8 @@ func (x *Headendv4CreateResponse) GetErrors() []*OperationError {
 	return nil
 }
 
+// A prefix without an entry of its own comes back in errors with a reason
+// that starts with "not found", even when a broader prefix covers it.
 type Headendv4DeleteRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -1629,6 +1637,8 @@ func (x *Headendv4ListResponse) GetHeadendv4S() []*Headendv4 {
 	return nil
 }
 
+// Get answers with the entry of exactly trigger_prefix, or NotFound; an
+// entry of a broader prefix that covers it does not answer.
 type Headendv4GetRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -1839,12 +1849,19 @@ type Headendv6 struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
+	// mode is H_INSERT, H_ENCAPS, H_ENCAPS_RED, H_INSERT_RED, H_M_GTP6_D,
+	// H_M_GTP6_D_TEID or a headend_v6 plugin slot (16-31). Any other value,
+	// UNSPECIFIED included, is refused: headend_v6_progs has no program for it.
 	Mode          Srv6HeadendBehavior `protobuf:"varint,1,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`
 	TriggerPrefix string              `protobuf:"bytes,2,opt,name=trigger_prefix,json=triggerPrefix,proto3" json:"trigger_prefix,omitempty"` // IPv6 CIDR (e.g., "2001:db8::/32")
 	SrcAddr       string              `protobuf:"bytes,3,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`
 	DstAddr       string              `protobuf:"bytes,4,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`
-	Segments      []string            `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
-	ArgsOffset    uint32              `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP6.D)
+	// segments are IPv6 addresses, at most 10 (9 for H_INSERT, whose SRH
+	// also carries the original destination). A built-in mode needs at least
+	// one, except H_M_GTP6_D_TEID, which uses the segments of the session it
+	// looks up.
+	Segments   []string `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
+	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP6.D)
 	// vrf_name is the VRF the entry belongs to: the entry is keyed by
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
@@ -2047,6 +2064,8 @@ func (x *Headendv6CreateResponse) GetErrors() []*OperationError {
 	return nil
 }
 
+// A prefix without an entry of its own comes back in errors with a reason
+// that starts with "not found", even when a broader prefix covers it.
 type Headendv6DeleteRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -2259,6 +2278,8 @@ func (x *Headendv6ListResponse) GetHeadendv6S() []*Headendv6 {
 	return nil
 }
 
+// Get answers with the entry of exactly trigger_prefix, or NotFound; an
+// entry of a broader prefix that covers it does not answer.
 type Headendv6GetRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -2673,7 +2694,7 @@ type FdbCreateRequest struct {
 
 	BdId uint32 `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`
 	Mac  string `protobuf:"bytes,2,opt,name=mac,proto3" json:"mac,omitempty"`  // MAC address (e.g., "aa:bb:cc:dd:ee:ff")
-	Oif  uint32 `protobuf:"varint,3,opt,name=oif,proto3" json:"oif,omitempty"` // Output interface index
+	Oif  uint32 `protobuf:"varint,3,opt,name=oif,proto3" json:"oif,omitempty"` // Output interface index; must name an interface of this host
 }
 
 func (x *FdbCreateRequest) Reset() {
@@ -3424,11 +3445,16 @@ type BdPeer struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	BdId     uint32              `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                         // Bridge Domain ID this peer belongs to
-	SrcAddr  string              `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`                 // Outer IPv6 source address for SRv6 encap
-	Segments []string            `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`                              // Segment list to reach this PE
-	Mode     Srv6HeadendBehavior `protobuf:"varint,4,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"` // Headend mode (default: H_ENCAPS_L2, or H_ENCAPS_L2_RED for Reduced SRH)
-	Esi      string              `protobuf:"bytes,5,opt,name=esi,proto3" json:"esi,omitempty"`                                        // RFC 7432 Ethernet Segment Identifier this peer attaches to (empty=single-homing)
+	BdId     uint32   `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`         // Bridge Domain ID this peer belongs to, 1-65535
+	SrcAddr  string   `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"` // Outer IPv6 source address for SRv6 encap
+	Segments []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`              // Segment list to reach this PE: 1-10 IPv6 addresses
+	// Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
+	// a headend_l2 plugin slot (16-31), which unicast frames to this peer
+	// are sent through. The slot is not checked for a plugin: until one is
+	// registered there, unicast frames to this peer are dropped. BUM copies
+	// to the peer are encapsulated by vinbero.
+	Mode Srv6HeadendBehavior `protobuf:"varint,4,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`
+	Esi  string              `protobuf:"bytes,5,opt,name=esi,proto3" json:"esi,omitempty"` // RFC 7432 Ethernet Segment Identifier this peer attaches to (empty=single-homing)
 }
 
 func (x *BdPeer) Reset() {
@@ -5020,6 +5046,8 @@ type VrfBridgeDetachRequest struct {
 	// the bridge; the End.DT2U/DT2M SIDs the EVPN auto-advertise exporter
 	// installed for this bd are excluded from that check — the detach itself
 	// tears them down (route withdraw + SID removal) after the bridge delete.
+	// Fails with FAILED_PRECONDITION while a port added at runtime
+	// (VrfBridgeMemberAdd, e.g. a pod's veth) is still enslaved to the bridge.
 	VrfName string `protobuf:"bytes,1,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 }
 
@@ -5208,9 +5236,10 @@ func (x *VrfBridgeMemberAddResponse) GetVrf() *Vrf {
 }
 
 // VrfBridgeMemberRemoveRequest releases a port from the VRF's attached
-// bridge and forgets it. A port that is gone, or not a member, succeeds. A
-// port declared in the config file (vrfs.entries[].bridge.members) is
-// refused with FAILED_PRECONDITION: the config enslaves it again on start.
+// bridge and forgets it. A port that is gone, or not a member, succeeds,
+// and so does a port of a VRF without a bridge facet. A port declared in the
+// config file (vrfs.entries[].bridge.members) is refused with
+// FAILED_PRECONDITION: the config enslaves it again on start.
 type VrfBridgeMemberRemoveRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -5321,13 +5350,18 @@ type HeadendL2 struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	VlanId        uint32              `protobuf:"varint,1,opt,name=vlan_id,json=vlanId,proto3" json:"vlan_id,omitempty"`                     // VLAN ID to match (0 for untagged traffic)
-	SrcAddr       string              `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`                   // Outer IPv6 source address for SRv6 encap
-	Segments      []string            `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`                                // SRv6 segment list
-	BdId          uint32              `protobuf:"varint,4,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                           // Bridge Domain ID; 0 = direct encap (no BD), >0 = MAC learning enabled
-	InterfaceName string              `protobuf:"bytes,5,opt,name=interface_name,json=interfaceName,proto3" json:"interface_name,omitempty"` // Customer-facing interface name (resolved to ifindex internally)
-	Mode          Srv6HeadendBehavior `protobuf:"varint,6,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`   // Headend mode (default: H_ENCAPS_L2, or H_ENCAPS_L2_RED for Reduced SRH)
-	Esi           string              `protobuf:"bytes,7,opt,name=esi,proto3" json:"esi,omitempty"`                                          // RFC 7432 Ethernet Segment Identifier of the local AC (empty=single-homing)
+	VlanId  uint32 `protobuf:"varint,1,opt,name=vlan_id,json=vlanId,proto3" json:"vlan_id,omitempty"`   // VLAN ID to match, 0-4095 (0 for untagged traffic)
+	SrcAddr string `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"` // Outer IPv6 source address for SRv6 encap
+	// SRv6 segment list, at most 10 IPv6 addresses. Required when bd_id is
+	// 0; a circuit in a bridge domain sends with its BD peers' segments.
+	Segments      []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`
+	BdId          uint32   `protobuf:"varint,4,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                           // Bridge Domain ID, 0-65535; 0 = direct encap (no BD), >0 = MAC learning enabled
+	InterfaceName string   `protobuf:"bytes,5,opt,name=interface_name,json=interfaceName,proto3" json:"interface_name,omitempty"` // Customer-facing interface name (resolved to ifindex internally)
+	// Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED) or H_ENCAPS_L2_RED.
+	// Other modes, plugin slots included, are refused; a headend_l2 plugin
+	// is selected by the mode of a BdPeer.
+	Mode Srv6HeadendBehavior `protobuf:"varint,6,opt,name=mode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"mode,omitempty"`
+	Esi  string              `protobuf:"bytes,7,opt,name=esi,proto3" json:"esi,omitempty"` // RFC 7432 Ethernet Segment Identifier of the local AC (empty=single-homing)
 }
 
 func (x *HeadendL2) Reset() {

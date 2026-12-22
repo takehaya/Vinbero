@@ -54,6 +54,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if err := ops.Flush(); err != nil {
 		return fmt.Errorf("cplane: flush unrestored plugin %q: %w", name, err)
 	}
+	m.ownerFlushed(name)
 	if err := m.store.Remove(name); err != nil {
 		return err
 	}

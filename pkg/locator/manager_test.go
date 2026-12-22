@@ -264,3 +264,48 @@ func TestManager_DeleteRefusalListsTheBindings(t *testing.T) {
 		t.Errorf("refusal %q, want five SIDs and \"and 2 more\"", err)
 	}
 }
+
+func TestManager_AutoAllocateSkipsExistingBindingFromNestedLocator(t *testing.T) {
+	m := NewManager()
+	if err := m.Add(&Locator{
+		Name: "parent48", Prefix: netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
+		Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x12,
+	}); err != nil {
+		t.Fatalf("Add(parent48): %v", err)
+	}
+	if err := m.Add(&Locator{
+		Name: "child56", Prefix: netip.MustParsePrefix("fd00:1:1::/56"),
+		BlockLen: 32, NodeLen: 24, FunctionLen: 8, ArgumentLen: 64,
+		Behavior: BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x12,
+	}); err != nil {
+		t.Fatalf("Add(child56): %v", err)
+	}
+
+	// Child binds fd00:1:1:10:: (fn 0x10).
+	fn10 := uint32(0x10)
+	childSID, _, err := m.AllocateSID("child56", &fn10)
+	if err != nil {
+		t.Fatalf("AllocateSID(child56, 0x10): %v", err)
+	}
+
+	// Explicit allocation of the colliding function in parent still fails.
+	if _, _, err := m.AllocateSID("parent48", &fn10); !errors.Is(err, ErrBindingExists) {
+		t.Fatalf("explicit colliding AllocateSID: got %v, want ErrBindingExists", err)
+	}
+
+	// Auto allocation in parent skips 0x10 and picks 0x11.
+	parentSID, b, err := m.AllocateSID("parent48", nil)
+	if err != nil {
+		t.Fatalf("auto AllocateSID(parent48): %v", err)
+	}
+	if parentSID == childSID || b.Function != 0x11 {
+		t.Fatalf("parent auto alloc got %s (fn=0x%x), want fn=0x11 != %s", parentSID, b.Function, childSID)
+	}
+
+	// Release child's binding: parent's skipped 0x10 must not have leaked.
+	m.ReleaseSID(childSID)
+	if _, _, err := m.AllocateSID("parent48", &fn10); err != nil {
+		t.Fatalf("parent 0x10 unavailable after child released it: %v", err)
+	}
+}

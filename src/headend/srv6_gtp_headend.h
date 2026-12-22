@@ -44,7 +44,7 @@ static __always_inline int gtp4_d_build_srv6(
     void *data_end = (void *)(long)ctx->data_end;
 
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Save state
     struct ethhdr saved_eth;
@@ -57,12 +57,12 @@ static __always_inline int gtp4_d_build_srv6(
     __u16 strip_len = ipv4_hdr_len + sizeof(struct udphdr) + gtp_info->hdr_total_len;
     __u16 ipv4_total = bpf_ntohs(iph->tot_len);
     if (strip_len >= ipv4_total)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
     __u16 inner_total_len = ipv4_total - strip_len;
 
     __u8 inner_proto;
     if (detect_inner_proto((void *)iph + strip_len, data_end, &inner_proto) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Calculate single adjustment delta.
     // Positive delta = advance data pointer (shrink headers).
@@ -134,7 +134,7 @@ static __always_inline int gtp4_d_build_srv6(
     // direct/End.DT4 SID).
     if (patch_args) {
         if (args_offset > 7)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_GTP_DROP);
         __be32 teid_be = bpf_htonl(teid);
         __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
 
@@ -187,7 +187,7 @@ static __always_inline int gtp4_d_parse(
     if (iph->protocol != IPPROTO_UDP)
         return XDP_PASS;
     if (iph->ihl < 5)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     void *udp_ptr = (void *)iph + (iph->ihl * 4);
     if (udp_ptr + sizeof(struct udphdr) > data_end)
