@@ -106,10 +106,11 @@ type evpnEviADKey struct {
 
 // eviADState records what one per-EVI A-D advertisement contributed.
 type eviADState struct {
-	bdID uint16
-	pe   string
-	sid  string
-	rts  []string
+	bdID    uint16
+	pe      string
+	sid     string
+	reduced bool
+	rts     []string
 }
 
 // macDPKey is the data-plane identity of an FDB entry: {bd, MAC}. Several
@@ -121,8 +122,9 @@ type macDPKey struct {
 
 // esMember is one PE's aliasing contribution after eligibility filtering.
 type esMember struct {
-	pe  string
-	sid string
+	pe      string
+	sid     string
+	reduced bool
 }
 
 // allocESGroupID hands out group ids in the EVPN partition. Caller holds
@@ -413,7 +415,7 @@ func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16)
 	if old, known := a.evpn.eviAD[ak]; known && old.bdID != bdID {
 		a.withdrawEVPNPerEVIAD(ak)
 	}
-	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, rts: r.RTs}
+	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, reduced: isNextCSIDL2Route(r), rts: r.RTs}
 	a.reconcileESKey(esDestKey{bdID: bdID, esi: r.ESI})
 }
 
@@ -435,10 +437,34 @@ func (t *evpnTable) aliasable(m esMemberKey) bool {
 // SID (two PEs advertising one anycast SID are one forwarding outcome), then
 // capped at what the data plane programs -- the same reasoning as
 // vpnDest.members.
+func esMemberBetter(cand, cur esMember) bool {
+	if cand.sid != cur.sid {
+		return cand.sid < cur.sid
+	}
+	return cand.reduced && !cur.reduced
+}
+
+func compareESMembers(x, y esMember) int {
+	if c := cmp.Compare(x.sid, y.sid); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(x.pe, y.pe); c != 0 {
+		return c
+	}
+	if x.reduced == y.reduced {
+		return 0
+	}
+	if x.reduced {
+		return -1
+	}
+	return 1
+}
+
 func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD and
-	// source); the lowest SID represents it, deterministically.
-	perPE := make(map[string]string)
+	// source); the lowest SID (and reduced before classic on a tie) represents
+	// it deterministically.
+	perPE := make(map[string]esMember)
 	aliasable := make(map[string]bool)
 	for ak, st := range a.evpn.eviAD {
 		if ak.esi != dk.esi || st.bdID != dk.bdID {
@@ -456,20 +482,16 @@ func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 		if bdID, imported := a.matchEVPNBD(st.rts); !imported || bdID != dk.bdID {
 			continue // its import was taken back since
 		}
-		if cur, ok := perPE[st.pe]; !ok || st.sid < cur {
-			perPE[st.pe] = st.sid
+		cand := esMember{pe: st.pe, sid: st.sid, reduced: st.reduced}
+		if cur, ok := perPE[st.pe]; !ok || esMemberBetter(cand, cur) {
+			perPE[st.pe] = cand
 		}
 	}
 	out := make([]esMember, 0, len(perPE))
-	for pe, sid := range perPE {
-		out = append(out, esMember{pe: pe, sid: sid})
+	for _, m := range perPE {
+		out = append(out, m)
 	}
-	slices.SortFunc(out, func(x, y esMember) int {
-		if c := cmp.Compare(x.sid, y.sid); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.pe, y.pe)
-	})
+	slices.SortFunc(out, compareESMembers)
 	out = slices.CompactFunc(out, func(x, y esMember) bool { return x.sid == y.sid })
 	if len(out) > bpf.EcmpMaxPaths {
 		out = out[:bpf.EcmpMaxPaths]
@@ -591,7 +613,7 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 	// fallback forwards the way the first path would (same shape as the VPN
 	// trigger entries). It is parked above the flood range and marked
 	// flood-excluded, so BUM replication never sees it.
-	trigger, err := buildL2HeadendEntryFrom(src, members[0].sid, dk.bdID, true)
+	trigger, err := buildL2HeadendEntryFrom(src, members[0].sid, dk.bdID, true, members[0].reduced)
 	if err != nil {
 		a.logger.Error("build EVPN ES peer entry",
 			zap.Uint16("bd_id", dk.bdID), zap.Error(err))
@@ -699,7 +721,11 @@ func esFingerprint(members []esMember, src [bpf.IPv6AddrLen]byte) []string {
 	for i, m := range members {
 		// The PE is part of it: with an anycast SID the surviving member's
 		// probe destination changes even when the SID does not.
-		fingerprint[i] = m.sid + ">" + m.pe
+		token := m.sid + ">" + m.pe
+		if m.reduced {
+			token += ":red"
+		}
+		fingerprint[i] = token
 	}
 	return append(fingerprint, "src="+netip.AddrFrom16(src).String())
 }
@@ -707,7 +733,7 @@ func esFingerprint(members []esMember, src [bpf.IPv6AddrLen]byte) []string {
 func (a *Applier) buildESGroupPaths(dk esDestKey, src [bpf.IPv6AddrLen]byte, members []esMember) ([]bpf.EcmpPath, bool) {
 	paths := make([]bpf.EcmpPath, 0, len(members))
 	for _, m := range members {
-		entry, err := buildL2HeadendEntryFrom(src, m.sid, dk.bdID, true)
+		entry, err := buildL2HeadendEntryFrom(src, m.sid, dk.bdID, true, m.reduced)
 		if err != nil {
 			a.logger.Error("build EVPN aliasing member",
 				zap.Uint16("bd_id", dk.bdID), zap.String("sid", m.sid), zap.Error(err))

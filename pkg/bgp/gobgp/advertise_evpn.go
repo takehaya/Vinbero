@@ -170,7 +170,7 @@ func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	attrs = append(attrs, gobgppkt.NewPathAttributePmsiTunnel(
 		gobgppkt.PMSI_TUNNEL_TYPE_INGRESS_REPL, false, 0, tid))
 
-	psid, err := evpnPrefixSIDAttr(sid, gobgppkt.END_DT2M, r.SIDStructure)
+	psid, err := evpnPrefixSIDAttr(sid, evpnL2Behavior(r.EndpointBehavior, gobgppkt.END_DT2M), r.SIDStructure)
 	if err != nil {
 		return nil, fmt.Errorf("EVPN RT3: %w", err)
 	}
@@ -233,7 +233,7 @@ func encodeEVPNMacPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if len(ecs) > 0 {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
 	}
-	psid, err := evpnPrefixSIDAttr(sid, gobgppkt.END_DT2U, r.SIDStructure)
+	psid, err := evpnPrefixSIDAttr(sid, evpnL2Behavior(r.EndpointBehavior, gobgppkt.END_DT2U), r.SIDStructure)
 	if err != nil {
 		return nil, fmt.Errorf("EVPN RT2: %w", err)
 	}
@@ -445,7 +445,7 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 		if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
 			return nil, fmt.Errorf("EVPN per-EVI RT1 SID must be a usable IPv6 SID: %q", r.SRv6SID)
 		}
-		psid, err := evpnPrefixSIDAttr(sid, gobgppkt.END_DT2U, r.SIDStructure)
+		psid, err := evpnPrefixSIDAttr(sid, evpnL2Behavior(r.EndpointBehavior, gobgppkt.END_DT2U), r.SIDStructure)
 		if err != nil {
 			return nil, fmt.Errorf("EVPN per-EVI RT1: %w", err)
 		}
@@ -459,6 +459,13 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	}
 	attrs = append(attrs, mpReach)
 	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, nil
+}
+
+func evpnL2Behavior(override uint16, def gobgppkt.SRBehavior) gobgppkt.SRBehavior {
+	if override != 0 {
+		return gobgppkt.SRBehavior(override)
+	}
+	return def
 }
 
 // evpnPrefixSIDAttr builds the Prefix-SID attribute of an EVPN L2 route: the

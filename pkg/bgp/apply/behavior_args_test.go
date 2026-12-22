@@ -89,8 +89,15 @@ func TestIgnoreArgumentSIDOfUnknownBehavior_EVPNAndMUP(t *testing.T) {
 		Family: bgp.FamilyEVPN, EndpointBehavior: testUnknownBehav,
 		EVPN: &bgp.EVPNRoute{Type: bgp.EVPNRouteTypeMACIP, SRv6SID: testVPNArgSID, SIDStructure: st, RemoteSrc: "fd00:1:1::"},
 	})
-	if evpn.EVPN.SRv6SID != "" || evpn.EVPN.RemoteSrc != "" {
+	if evpn.EVPN.SRv6SID != "" || evpn.EVPN.RemoteSrc != "" || evpn.EVPN.EndpointBehavior != 0 {
 		t.Errorf("EVPN route = %+v, want no SID", evpn.EVPN)
+	}
+	evpnRouteBeh := a.ignoreArgumentSIDOfUnknownBehavior(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		EVPN:   &bgp.EVPNRoute{Type: bgp.EVPNRouteTypeMACIP, SRv6SID: testVPNArgSID, SIDStructure: st, EndpointBehavior: testUnknownBehav, RemoteSrc: "fd00:1:1::"},
+	})
+	if evpnRouteBeh.EVPN.SRv6SID != "" || evpnRouteBeh.EVPN.EndpointBehavior != 0 || evpnRouteBeh.EVPN.RemoteSrc != "" {
+		t.Errorf("EVPN route with route-level EndpointBehavior = %+v, want no SID", evpnRouteBeh.EVPN)
 	}
 	mup := a.ignoreArgumentSIDOfUnknownBehavior(bgp.RouteEvent{
 		Family: bgp.FamilyMUPIPv4, EndpointBehavior: testUnknownBehav,

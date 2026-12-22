@@ -168,7 +168,7 @@ func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagR
 // advertising PE's outer source, all from the one Information Sub-TLV that
 // supplies the SID.
 func decodeEVPNServiceSID(p *apiutil.Path, r *bgp.EVPNRoute) {
-	sid, structure, ok := srv6ServiceSIDBytes(p.Attrs, pathServiceLabel(p), gobgppkt.TLVTypeSRv6L2Service)
+	sid, structure, beh, ok := srv6ServiceSID(p.Attrs, pathServiceLabel(p), gobgppkt.TLVTypeSRv6L2Service)
 	if !ok {
 		return
 	}
@@ -178,6 +178,7 @@ func decodeEVPNServiceSID(p *apiutil.Path, r *bgp.EVPNRoute) {
 	}
 	r.SRv6SID = addr.String()
 	r.SIDStructure = structure
+	r.EndpointBehavior = beh
 	r.RemoteSrc = remoteSrcOf(addr, structure, defaultLocatorPrefixLen)
 }
 

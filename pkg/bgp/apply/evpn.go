@@ -100,8 +100,9 @@ type evpnPeerState struct {
 	// locator moves. The reverse-map entry is keyed by the remote PE's
 	// source and holds the index and ESI, none of which the local source
 	// changes, so that rewrite leaves it alone.
-	src [bpf.IPv6AddrLen]byte
-	esi [bpf.ESILen]byte
+	src     [bpf.IPv6AddrLen]byte
+	esi     [bpf.ESILen]byte
+	reduced bool
 }
 
 type evpnFdbState struct {
@@ -112,8 +113,14 @@ type evpnFdbState struct {
 	// this MAC, so a mass withdraw can find every MAC one PE contributed to
 	// a segment. esi is all-zero for a single-homed MAC, which is not
 	// indexed: there is no segment to converge off.
-	esi [bpf.ESILen]byte
-	pe  string
+	esi     [bpf.ESILen]byte
+	pe      string
+	reduced bool
+}
+
+type evpnMcastState struct {
+	peer    evpnPeerKey
+	reduced bool
 }
 
 // macPlace is the place, among all advertisements, of the last one that changed
@@ -139,7 +146,7 @@ func (st evpnFdbState) dpKey() macDPKey {
 // multi-homed segment (the ESI is not in the route key), and skipping it would
 // leave the MAC in the wrong segment index.
 func (st evpnFdbState) same(x evpnFdbState) bool {
-	return st.peer == x.peer && st.esi == x.esi && st.pe == x.pe
+	return st.peer == x.peer && st.esi == x.esi && st.pe == x.pe && st.reduced == x.reduced
 }
 
 // esMemberKey identifies one PE's contribution to one Ethernet Segment.
@@ -174,9 +181,9 @@ type evpnTable struct {
 	paths map[evpnRouteKey][]evpnPath
 	peers map[evpnPeerKey]*evpnPeerState
 	fdb   map[evpnFdbKey]evpnFdbState
-	// mcast maps an RT3 to the flood bd_peer it stands behind, by the bridge
-	// domain and End.DT2M SID it resolved to (the key of floods).
-	mcast map[evpnMcastKey]evpnPeerKey
+	// mcast maps an RT3 to the flood bd_peer and encap flavor it stands behind,
+	// by the bridge domain and End.DT2M SID it resolved to (the key of floods).
+	mcast map[evpnMcastKey]evpnMcastState
 	// floods holds the BUM flood bd_peers. RT3s that name one End.DT2M SID in
 	// one bridge domain share one: a PE that advertises its SID under a second
 	// RD or originating router IP must not get every BUM frame twice.
@@ -253,7 +260,7 @@ func newEVPNTable() *evpnTable {
 		paths:       make(map[evpnRouteKey][]evpnPath),
 		peers:       make(map[evpnPeerKey]*evpnPeerState),
 		fdb:         make(map[evpnFdbKey]evpnFdbState),
-		mcast:       make(map[evpnMcastKey]evpnPeerKey),
+		mcast:       make(map[evpnMcastKey]evpnMcastState),
 		floods:      make(map[evpnPeerKey]*evpnPeerState),
 		macsByES:    make(map[esMemberKey]map[evpnFdbKey]struct{}),
 		esMembers:   make(map[[bpf.ESILen]byte]map[string]struct{}),
@@ -297,6 +304,15 @@ func (a *Applier) matchEVPNBD(rts []string) (uint16, bool) {
 		return 0, false
 	}
 	return bdID, true
+}
+
+func isNextCSIDL2Route(r *bgp.EVPNRoute) bool {
+	return r != nil && r.SIDStructure.Classification(r.EndpointBehavior) == bgp.SIDClassNextCSID
+}
+
+func evpnPeerModeMismatch(peers map[evpnPeerKey]*evpnPeerState, pk evpnPeerKey, reduced bool) bool {
+	st, ok := peers[pk]
+	return !ok || st.refs == 0 || st.reduced != reduced
 }
 
 // isUsableSRv6SID reports whether sid is a global-scope IPv6 SID a remote
@@ -417,20 +433,20 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 		return esWaiting
 	}
 	prev, replaces := a.evpn.fdb[fk]
-	st, out := a.acquireFirstMacIP(mac, paths, prev, replaces)
+	st, acquired, out := a.acquireFirstMacIP(mac, paths, prev, replaces)
 	if st.mac == nil && replaces && (out == esWaiting || !namesPeer(paths, prev.peer)) {
 		if !a.withdrawEVPNMac(fk, prev) {
 			return esFailed
 		}
 		replaces = false
 		if out == esWaiting {
-			st, out = a.acquireFirstMacIP(mac, paths, prev, false)
+			st, acquired, out = a.acquireFirstMacIP(mac, paths, prev, false)
 		}
 	}
 	if st.mac == nil {
 		return out
 	}
-	if !replaces || !st.same(prev) {
+	if acquired {
 		if !a.replaceEVPNMac(fk, st, prev, replaces) {
 			return esFailed
 		}
@@ -442,28 +458,32 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 }
 
 // acquireFirstMacIP takes the bd_peer of the first of paths it can be had for,
-// and returns the state to install; its mac is nil without one. The state prev,
-// if installed, needs no second reference. The outcome is esFailed if a path
-// before the one that was taken failed, so the caller tries again.
-func (a *Applier) acquireFirstMacIP(mac net.HardwareAddr, paths []evpnTarget, prev evpnFdbState, installed bool) (evpnFdbState, esOutcome) {
+// and returns the state to install, whether a new peer reference was acquired,
+// and the outcome; its mac is nil without one. The state prev, if installed
+// with a matching peer encap mode, needs no second reference. The outcome is
+// esFailed if a path before the one that was taken failed, so the caller tries
+// again.
+func (a *Applier) acquireFirstMacIP(mac net.HardwareAddr, paths []evpnTarget, prev evpnFdbState, installed bool) (evpnFdbState, bool, esOutcome) {
 	out := esWaiting
 	for _, p := range paths {
 		pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
-		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop}
+		reduced := isNextCSIDL2Route(p.route)
+		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop, reduced: reduced}
+		needAcquire := !installed || !st.same(prev) || evpnPeerModeMismatch(a.evpn.peers, pk, reduced)
 		got := esDone
-		if !installed || !st.same(prev) {
+		if needAcquire {
 			got = a.acquireEVPNPeer(pk, p.route)
 		}
 		switch {
 		case got == esDone && out == esFailed:
-			return st, esFailed
+			return st, needAcquire, esFailed
 		case got == esDone:
-			return st, esDone
+			return st, needAcquire, esDone
 		case got == esFailed:
 			out = esFailed
 		}
 	}
-	return evpnFdbState{}, out
+	return evpnFdbState{}, false, out
 }
 
 // namesPeer reports whether one of paths is over the bd_peer pk.
@@ -631,7 +651,8 @@ func (a *Applier) acquireEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 		return esWaiting
 	}
 	bdID := pk.bdID
-	entry, err := buildL2HeadendEntryFrom(src, r.SRv6SID, bdID, true)
+	reduced := isNextCSIDL2Route(r)
+	entry, err := buildL2HeadendEntryFrom(src, r.SRv6SID, bdID, true, reduced)
 	if err != nil {
 		a.logger.Error("build EVPN headend entry",
 			zap.String("mac", r.MAC), zap.Error(err))
@@ -647,7 +668,7 @@ func (a *Applier) acquireEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 			return esFailed
 		}
 		st.refs++
-		st.src, st.esi = entry.SrcAddr, r.ESI
+		st.src, st.esi, st.reduced = entry.SrcAddr, r.ESI, reduced
 		return esDone
 	}
 	// Probe-and-create runs inside one critical section: probing here and
@@ -658,7 +679,7 @@ func (a *Applier) acquireEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 	if err != nil {
 		return a.evpnPeerNotWritten(bdID, r, err)
 	}
-	a.evpn.peers[pk] = &evpnPeerState{index: newIdx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
+	a.evpn.peers[pk] = &evpnPeerState{index: newIdx, refs: 1, src: entry.SrcAddr, esi: r.ESI, reduced: reduced}
 	return esDone
 }
 
@@ -823,53 +844,59 @@ func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 // goes, unless none of the paths can be had.
 func (a *Applier) installEVPNMcast(mk evpnMcastKey, paths []evpnTarget) esOutcome {
 	prev, replaces := a.evpn.mcast[mk]
-	pk, out := a.acquireFirstFlood(paths, prev, replaces)
-	if out != esDone && pk.sid == "" && replaces {
-		a.withdrawEVPNMcast(mk, prev)
+	cur, acquired, out := a.acquireFirstFlood(paths, prev, replaces)
+	if cur.peer.sid == "" && replaces && (out == esWaiting || !namesPeer(paths, prev.peer)) {
+		a.withdrawEVPNMcast(mk, prev.peer)
 		replaces = false
 		if out == esWaiting {
-			pk, out = a.acquireFirstFlood(paths, prev, false)
+			cur, acquired, out = a.acquireFirstFlood(paths, prev, false)
 		}
 	}
-	if pk.sid == "" || replaces && pk == prev {
+	if cur.peer.sid == "" || !acquired {
 		return out
 	}
 	if replaces {
-		a.withdrawEVPNMcast(mk, prev)
+		a.withdrawEVPNMcast(mk, prev.peer)
 	}
-	a.evpn.mcast[mk] = pk
+	a.evpn.mcast[mk] = cur
 	a.logger.Info("EVPN inclusive multicast (BUM) peer installed",
-		zap.String("rd", mk.rd), zap.Uint16("bd_id", pk.bdID), zap.String("sid", pk.sid))
+		zap.String("rd", mk.rd), zap.Uint16("bd_id", cur.peer.bdID), zap.String("sid", cur.peer.sid))
 	return out
 }
 
 // acquireFirstFlood is acquireFirstMacIP for an RT3: it returns the flood peer
-// taken, with an empty SID without one.
-func (a *Applier) acquireFirstFlood(paths []evpnTarget, prev evpnPeerKey, installed bool) (evpnPeerKey, esOutcome) {
+// state taken, whether a new reference was acquired, and the outcome, with an
+// empty SID without one.
+func (a *Applier) acquireFirstFlood(paths []evpnTarget, prev evpnMcastState, installed bool) (evpnMcastState, bool, esOutcome) {
 	out := esWaiting
 	for _, p := range paths {
 		pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
+		reduced := isNextCSIDL2Route(p.route)
+		cur := evpnMcastState{peer: pk, reduced: reduced}
+		needAcquire := !installed || cur != prev || evpnPeerModeMismatch(a.evpn.floods, pk, reduced)
 		got := esDone
-		if !installed || pk != prev {
+		if needAcquire {
 			got = a.acquireEVPNFloodPeer(pk, p.route)
 		}
 		switch {
 		case got == esDone && out == esFailed:
-			return pk, esFailed
+			return cur, needAcquire, esFailed
 		case got == esDone:
-			return pk, esDone
+			return cur, needAcquire, esDone
 		case got == esFailed:
 			out = esFailed
 		}
 	}
-	return evpnPeerKey{}, out
+	return evpnMcastState{}, false, out
 }
 
 // acquireEVPNFloodPeer takes a reference to pk's flood bd_peer, installing it
-// for the first RT3 that names it.
+// for the first RT3 that names it, or refreshing its encap mode in place when
+// an active peer switches between Classic and NEXT-C-SID.
 func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
+	reduced := isNextCSIDL2Route(r)
 	st, tracked := a.evpn.floods[pk]
-	if tracked && st.refs > 0 {
+	if tracked && st.refs > 0 && st.reduced == reduced {
 		st.refs++
 		return esDone
 	}
@@ -879,7 +906,7 @@ func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutco
 	}
 	var entry *bpf.HeadendEntry
 	if err == nil {
-		entry, err = buildL2HeadendEntryFrom(src, r.SRv6SID, pk.bdID, false)
+		entry, err = buildL2HeadendEntryFrom(src, r.SRv6SID, pk.bdID, false, reduced)
 	}
 	if err != nil {
 		a.logger.Error("build EVPN RT3 headend entry",
@@ -896,20 +923,22 @@ func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutco
 	var noRemoteSrc [bpf.IPv6AddrLen]byte
 	owner := bpf.OwnerBGPEVPN(a.localASN)
 	if tracked {
-		// Its removal failed; write it anew at the index it holds.
+		// Either its removal failed (refs == 0), or its encap mode changed
+		// (refs > 0): write it anew in place at the index it holds.
 		if err := a.fdbBd.CreateBdPeerOwned(pk.bdID, st.index, entry, r.ESI, noRemoteSrc, false, owner); err != nil {
 			a.logger.Error("install EVPN BUM bd_peer",
 				zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", st.index), zap.Error(err))
 			return esFailed
 		}
-		st.refs, st.src, st.esi = 1, entry.SrcAddr, r.ESI
+		st.refs++
+		st.src, st.esi, st.reduced = entry.SrcAddr, r.ESI, reduced
 		return esDone
 	}
 	idx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(pk.bdID, entry, r.ESI, noRemoteSrc, false, owner)
 	if err != nil {
 		return a.evpnPeerNotWritten(pk.bdID, r, err)
 	}
-	a.evpn.floods[pk] = &evpnPeerState{index: idx, refs: 1, src: entry.SrcAddr, esi: r.ESI}
+	a.evpn.floods[pk] = &evpnPeerState{index: idx, refs: 1, src: entry.SrcAddr, esi: r.ESI, reduced: reduced}
 	return esDone
 }
 
@@ -989,13 +1018,17 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte) {
 // source (the outer IPv6 source on the wire); the destination is the SID, taken
 // from Segments[0] by the data plane, so DstAddr is left unset to match the
 // server's L2 peer construction.
-func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16, floodExclude bool) (*bpf.HeadendEntry, error) {
+func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16, floodExclude, reduced bool) (*bpf.HeadendEntry, error) {
 	segments, numSegments, err := bpf.ParseSegments([]string{sid})
 	if err != nil {
 		return nil, fmt.Errorf("parse L2 service SID %q: %w", sid, err)
 	}
+	mode := uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+	if reduced {
+		mode = uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
+	}
 	e := &bpf.HeadendEntry{
-		Mode:        uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+		Mode:        mode,
 		NumSegments: numSegments,
 		SrcAddr:     src,
 		Segments:    segments,
@@ -1098,7 +1131,7 @@ func (a *Applier) rewriteEVPNPeers(src [bpf.IPv6AddrLen]byte) int {
 			if st.refs == 0 || st.src == src {
 				continue
 			}
-			entry, err := buildL2HeadendEntryFrom(src, pk.sid, pk.bdID, floodExclude)
+			entry, err := buildL2HeadendEntryFrom(src, pk.sid, pk.bdID, floodExclude, st.reduced)
 			if err != nil {
 				a.logger.Error("build EVPN bd_peer for the new encap source",
 					zap.Uint16("bd_id", pk.bdID), zap.String("sid", pk.sid), zap.Error(err))
