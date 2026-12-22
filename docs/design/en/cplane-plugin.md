@@ -17,7 +17,7 @@ The goal is for an operator to bring their own SRv6 endpoint behavior and get it
 working as a network with nothing but plugins.
 
 1. A data plane plugin implements forwarding in an endpoint slot. The existing
-   plugin SDK already does this.
+   plugin SDK supports this.
 2. A control plane plugin claims that behavior's codepoint.
 3. The plugin requests a local SID. The host allocates an address from a
    locator, writes a dispatch entry pointing at the plugin's slot, and returns
@@ -236,8 +236,8 @@ sequenceDiagram
 A plugin declares the codepoints it claims at registration. Routes with a claimed
 codepoint are not delivered to the built-in applier.
 
-- A claim is all-or-nothing. A plugin that fails partway never ends up holding half
-  a behavior.
+- A claim is all-or-nothing. A plugin that fails partway never ends up holding only
+  part of its behaviors.
 - Collisions are rejected at registration, not at delivery.
 - Codepoint 0 means no behavior, so it cannot be claimed.
 - Standardized codepoints cannot be claimed. The receiver builds entries from the
@@ -427,8 +427,8 @@ the next full apply.
 The record is correct as long as every write that changes that owner's entries goes through
 the reconciler. Changes outside the record that go through the reconciler (incremental
 writes and deletes by the same owner, the owner's prune) discard the record. A prune for a
-narrowed scope applies a subset read from the map, so it discards the record and makes the
-next apply full. Operator RPCs and the built-in applier cannot write another owner's entries
+narrowed scope applies a subset read from the map, so it discards the record and is applied as a
+full apply. Operator RPCs and the built-in applier cannot write another owner's entries
 because of the BPF owner check, so they do not shift a plugin's record.
 
 For a plugin without an input policy, recovery by snapshot when the delivery queue overflows
@@ -683,7 +683,7 @@ When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`,
 name no sources are deleted, and groups that name sources are kept and declared again in the
 restart's replay. However, if the trapped delivery contained an event that withdraws a source,
 the groups that name that source are deleted before the restart (see the source withdrawal
-section). Until the replay arrives, the groups are treated as affected from the time of the trap.
+section). Groups the replay has not yet reached are treated as affected from the time of the trap.
 Even if the replay keeps failing, they disappear after T_stale under `KEEP` and at once under
 `REMOVE`. Even if deleting the outputs that name no sources fails temporarily, the instance
 restarts and retries the deletion before publication. When the restart count exceeds the limit
@@ -1082,8 +1082,8 @@ restart (the position starts from the beginning of the range), a removed address
 SID of another VRF, and packets from a peer that has not yet processed the withdraw can be
 decapped there. This is a known constraint. A plugin without an input policy that can give the
 SID another name can avoid it: add the new VRF to the scope, declare under a new name, and once
-the routes have moved, remove the old name and the old VRF. A plugin with an input policy deletes
-all of its state once when the scope changes, so it cannot follow this order. The example plugin
+the routes have moved, remove the old name and the old VRF. For a plugin with an input policy, a
+scope change deletes all of its state once, so it cannot follow this order. The example plugin
 (`cplane-custom-behavior`) cannot either, because its SID name is fixed to the single name
 `self`.
 
@@ -1096,7 +1096,7 @@ install's resolution fails.
 This lock is taken only innermost, and inside it only the VRF manager's own lock and BPF maps are
 touched, so it does not deadlock with applyMu or the VRF mutation mutex. Reusing the VRF mutation
 mutex as the grant lock would deadlock. A binding update takes applyMu in `ReconcileAdvertised`
-while holding the mutation mutex (mutation mutex, then applyMu), and a plugin install takes the
+while holding the mutation mutex (mutation mutex, then applyMu), and a plugin install would take the
 mutation mutex while holding applyMu (applyMu, then mutation mutex), so these two paths run in
 opposite orders.
 VrfDelete itself does not take applyMu, but it shares the mutation mutex with the binding side,
@@ -1138,7 +1138,7 @@ misuse and is not a sandbox against hostile ELFs. The check is a data flow analy
 control flow graph (`pkg/bpf/plugin_dataflow.go`) that computes, per register and stack slot,
 the set of maps it can point to, taking the union at branch merge points. It also follows BPF
 function arguments and return values, spills to and fills from the stack, and the arguments
-received by `bpf_for_each_map_elem`, `bpf_loop` and timer callbacks.
+received by the callbacks of `bpf_for_each_map_elem`, `bpf_loop` and timers.
 On the other hand, pointers obtained from kfuncs or dynptrs, and the arguments of callbacks
 passed to kfuncs, cannot be resolved. Unresolvable writes are refused in the entry body but let
 through inside subprograms, because there they cannot be told apart from packet rewrites. This is
@@ -1300,7 +1300,7 @@ So taking and releasing claims is matched against the flow of routes.
   claims even though they are not running, so showing only running plugins would make them
   look as if they were not there at all. Local SIDs being drained, if any, are listed in the
   same section, each with the earliest time it ends on its own (drains of `held` and drains of
-  plugins that ran once after this startup have no time and remain until the plugin runs or is
+  plugins that have run at least once since this startup have no time and remain until the plugin runs or is
   unregistered). The same list is also logged at startup as one Info line.
   If the operator decides a plugin is not coming back, `vinbero plugin cplane forget` drops its
   claims, delegations and store registration. Forget of a plugin that still has an inventory of
@@ -1329,7 +1329,7 @@ operator does.
 | The retract after a claim is taken runs once the plugin has been built and has subscribed, withdrawing routes with the target behavior in the rib from the built-in applier and freeing the prefix before the first declaration. | No retract runs for a module that fails before publish, such as in admission. This prevents leaving only an irreversible side effect behind. | Nothing needed. |
 | Unregister releases the claim only after the flush of the owner state succeeds. If the flush fails, the claim and store are kept, and the plugin goes back into the registry as dead. | The flush proceeds per surface and does not roll back partial deletions. Also, the built-in applier applies its own ECMP / steering / encap rules, and the mode, segment list or source the plugin declared are not reproduced. | For a failed flush, retry unregister. Treat the fact that forwarding can change shape with churn after unregister as an operating condition. |
 | An upgrade widens the behavior claims to the union of the old and new sets before the build, and narrows them to the new set before subscribing. This avoids a state where another plugin takes a codepoint partway and the change can no longer be rolled back. A failure before publish goes back to the previous set. | In an upgrade that removes behaviors, the claim on a removed codepoint is returned before the old state is reconciled, and routes arriving in between go to the built-in applier. | To avoid the window, flush with unregister and then register again with the new set. Addresses are allocated anew. |
-| With the store enabled, owner state can be removed from the SID inventory after a restart even before the plugin declares again. | SID names from before the inventory was introduced cannot be restored. Old entries whose owner record was also lost cannot be swept. | Unregister a plugin with an inventory even if its WASM cannot be read. If old entries are found to remain, do not reuse their slots and locators. |
+| With the store enabled, owner state can be removed using the SID inventory after a restart, even before the plugin declares again. | SID names from before the inventory was introduced cannot be restored. Old entries whose owner record was also lost cannot be swept. | Unregister a plugin with an inventory even if its WASM cannot be read. If old entries are found to remain, do not reuse their slots and locators. |
 | If the manifest and state are consistent, claims are reserved at restart too, keeping the correspondence between pinned state and the built-in applier. | If a new registration or an upgrade that adds behaviors fails at persist before the manifest rename, that run works with the instance, claims and state, but at restart there is no manifest, so the claims are not reserved and the pinned state's codepoint flows to the built-in applier. | On a persist failure error, retry the registration to bring the manifest in line, or flush the state with unregister. |
 | The overall invariant is that a claim's lifetime follows the lifetime of the plugin's state. | Forget of a plugin without a local SID inventory returns the claim and scope reservations while leaving the leftover state. | Check the leftover state, and do not reuse the returned slots and locators until a force-delete path exists. From then on the operator takes on the leftover state (see the known limitations section). |
 
@@ -1585,7 +1585,7 @@ A plugin that is not to be brought back is removed with `unregister` or `forget`
 claims and delegations once the store deletion succeeds, and hand the delegated routes to the
 built-in applier. The reservations do not come back even if the daemon restarts.
 However, if a path with a claimed behavior also remains on the same NLRI as a delegated route,
-Refresh does not pass that NLRI's paths as a group, and releasing the claim does not pass them again.
+Refresh withholds all of that NLRI's paths, and releasing the claim does not pass them again.
 That route does not reach the built-in applier until the next update, a RIB replay, or the next
 Refresh, for example from another plugin's `unregister`.
 `forget` leaves the map state, so it is refused for a plugin with a forwarding state inventory.
@@ -1610,8 +1610,8 @@ Refresh, for example from another plugin's `unregister`.
   is delivered, and then it converges. The new instance remembers nothing, so without a replay its
   first declaration would be the set of only the events that arrived after the restart, and it would
   prune every other entry. When consecutive failures exceed the limit, the plugin stops with its state
-  kept. The limit is a count of consecutive failures, reset by a successful delivery to an instance
-  that has finished its replay or by a successful tick. Deliveries in the middle of a replay (such as
+  kept. The limit is a count of consecutive failures, reset, once the instance has finished its
+  replay, by a successful delivery or a successful tick. Deliveries in the middle of a replay (such as
   the start marker) do not count, so a plugin that fails every time on a replayed route also stops at
   the limit.
   A plugin without an input policy keeps its state after it stops.
@@ -1642,7 +1642,7 @@ Refresh, for example from another plugin's `unregister`.
   After the old instance has stopped, there is no takeover. For a plugin with an input policy, all of the owner's state is deleted, and failures are retried as above.
   For a plugin without an input policy, the old instance's last outputs remain, not updated, until the plugin is replaced or unregistered.
   The plugin shows as dead in stats, and the host logs this once as an error.
-  If it stops in the middle of the takeover, it finishes the takeover and then stops as a plugin that holds the owner.
+  If the new instance stops in the middle of the takeover, the takeover is finished first, and then it is stopped as a plugin that holds the owner.
   The takeover does not wait on plugin events, only on its own map and route operations, so there is no timeout.
   If the takeover fails, the new instance is closed, the registration fails, and the plugin remains as unrestored.
   If the takeover panics, the stop is applied at the end of the registration.
@@ -1724,7 +1724,7 @@ it succeeds; what remains after partial failures is summarized after the table.
 In a same-name replacement that uses the input API, a change to the opaque configuration bytes is also a condition for not keeping the old forwarding set.
 The host does not interpret plugin-specific settings such as `observe_only`.
 This way, a configuration change from writing to observe-only removes the old state without asking the observer for an empty desired set or write permissions.
-A replacement between healthy native and WASM instances that use the same configuration, input permissions and limits keeps state.
+A replacement between healthy native and WASM instances that use the same configuration, input permissions and limits is eligible for keeping state.
 There is no guarantee of detecting a transition to observe-only when a module change alone changes the meaning of the same configuration.
 
 Partial failures each leave the following.
