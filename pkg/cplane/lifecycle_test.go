@@ -104,7 +104,7 @@ func TestGenerationMoves(t *testing.T) {
 		}
 		if s.dead() || s == genRetired {
 			p := &PluginOps{gen: s}
-			if got := p.die(); got != deathNone || p.generation() != s {
+			if got := p.die(""); got != deathNone || p.generation() != s {
 				t.Errorf("state %d: a second death mark did %d, now %d", s, got, p.generation())
 			}
 		}
@@ -848,7 +848,7 @@ func TestBindingEditWithoutAnInputPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.die {
-				ops.die()
+				ops.die("")
 				if got := ops.generation(); got != genDeadKept {
 					t.Fatalf("after the death mark: state %d", got)
 				}

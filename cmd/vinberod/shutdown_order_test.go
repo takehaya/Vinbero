@@ -30,3 +30,48 @@ func TestWatchersCancelledBeforeMapsClose(t *testing.T) {
 		t.Error("run does not defer endWatchers() between the deferred vin.Close() and the watchers' start")
 	}
 }
+
+// The daemon runs the aux index release: without it the old aux index of
+// an in-place change, and a release that failed, would wait for the next
+// start, and a VrfDelete would be refused until then.
+func TestDaemonWatchersStartTheAuxRelease(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, watchers, ok := strings.Cut(string(body), "\nfunc startDaemonWatchers(")
+	if !ok {
+		t.Fatal("startDaemonWatchers not found in main.go")
+	}
+	watchers, _, _ = strings.Cut(watchers, "\n}\n")
+	if !strings.Contains(watchers, "\n\tvin.StartAuxRelease(ctx)\n") {
+		t.Error("startDaemonWatchers does not call vin.StartAuxRelease(ctx)")
+	}
+}
+
+// startBGPRuntime starts the kernel main-table route watch unconditionally
+// (so ipv6_unicast peers added or updated dynamically via BgpPeerService are
+// covered too), registered after CleanupFIB and before routeDemux.Stop so
+// LIFO teardown stops the watcher before CleanupFIB removes kernel routes.
+func TestBGPRuntimeStartsKernelRouteWatchBeforeDemux(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bgpRT, ok := strings.Cut(string(body), "\nfunc startBGPRuntime(")
+	if !ok {
+		t.Fatal("startBGPRuntime not found in main.go")
+	}
+	bgpRT, _, _ = strings.Cut(bgpRT, "\n}\n")
+	_, afterCleanup, ok := strings.Cut(bgpRT, "bc.applier.CleanupFIB()")
+	if !ok {
+		t.Fatal("startBGPRuntime does not register CleanupFIB")
+	}
+	beforeDemux, _, ok := strings.Cut(afterCleanup, "routeDemux.Stop")
+	if !ok {
+		t.Fatal("startBGPRuntime does not register routeDemux.Stop after CleanupFIB")
+	}
+	if !strings.Contains(beforeDemux, "\n\tstopWatch, err := bc.applier.WatchKernelRoutes(ctx)\n") {
+		t.Error("startBGPRuntime does not unconditionally start WatchKernelRoutes between CleanupFIB and routeDemux.Stop")
+	}
+}

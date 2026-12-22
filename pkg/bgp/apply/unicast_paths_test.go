@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
@@ -58,7 +59,7 @@ func newRefusingFib(earlier ...netip.Prefix) *refusingFib {
 func (f *refusingFib) Add(r fib.Route) error {
 	if len(r.NextHops) == 1 && f.refuse[r.NextHops[0].Gw] {
 		f.writes++
-		return errAddFailed
+		return unix.EHOSTUNREACH
 	}
 	return f.kernelFib.Add(r)
 }
@@ -162,19 +163,18 @@ func TestUnicastRefusedNextHopUsesOtherPeer(t *testing.T) {
 			kf := newRefusingFib()
 			kf.refuse[hopA] = true
 			a := newUnicastApplier(t, kf, false, zap.NewNop())
-			requests := countRetryRequests(a)
 			a.Apply(order[0])
 			a.Apply(order[1])
 			wantGateway(t, kf, hopB)
-			if n := requests.Load(); n != 0 {
-				t.Errorf("tracked retry requests = %d, want none: the prefix has a route", n)
+			if pending, _ := unicastState(a, sharedPrefix); pending {
+				t.Error("pending, though the prefix has a route")
 			}
 		})
 	}
 }
 
 // When the path that is left cannot be installed, the prefix is pending: the
-// tracked pass installs it, over the path that is left by then, and never
+// unicast pass installs it, over the path that is left by then, and never
 // deletes the prefix.
 func TestUnicastFailedMoveToOtherPeerIsRetried(t *testing.T) {
 	kf := newRefusingFib()
@@ -187,15 +187,15 @@ func TestUnicastFailedMoveToOtherPeerIsRetried(t *testing.T) {
 	if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
 		t.Fatalf("pending %v, requests %d; want pending and 1 request", pending, requests.Load())
 	}
-	if err := a.ReconcileTracked(); err == nil {
-		t.Fatal("ReconcileTracked = nil with the next hop still refused")
+	if err := a.ReconcileUnicast(); err == nil {
+		t.Fatal("ReconcileUnicast = nil with the next hop still refused")
 	}
 	// The path that is left changes while it waits.
 	kf.refuse[hopC] = true
 	a.Apply(unicastFrom(fromB, sharedPrefix, hopC))
 	clear(kf.refuse)
-	if err := a.ReconcileTracked(); err != nil {
-		t.Fatalf("ReconcileTracked = %v", err)
+	if err := a.ReconcileUnicast(); err != nil {
+		t.Fatalf("ReconcileUnicast = %v", err)
 	}
 	wantGateway(t, kf, hopC)
 	if n := kf.deleteCount(); n != 0 {
@@ -204,7 +204,7 @@ func TestUnicastFailedMoveToOtherPeerIsRetried(t *testing.T) {
 }
 
 // Two peers withdraw in turn and the removal fails each time, with a failed
-// install in between: the tracked pass removes the route.
+// install in between: the unicast pass removes the route.
 func TestUnicastPendingRemovalFollowsPaths(t *testing.T) {
 	kf := newRefusingFib()
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
@@ -219,11 +219,11 @@ func TestUnicastPendingRemovalFollowsPaths(t *testing.T) {
 		t.Fatalf("pending %v, route left %v; want the removal pending", pending, kf.has(sharedPrefix))
 	}
 	kf.refuse[hopB] = false
-	if err := a.ReconcileTracked(); err != nil {
-		t.Fatalf("ReconcileTracked = %v", err)
+	if err := a.ReconcileUnicast(); err != nil {
+		t.Fatalf("ReconcileUnicast = %v", err)
 	}
 	if kf.has(sharedPrefix) {
-		t.Error("the withdrawn route is in the kernel after the tracked pass")
+		t.Error("the withdrawn route is in the kernel after the unicast pass")
 	}
 }
 
@@ -264,45 +264,34 @@ func TestUnicastAllWritesRefusedIsPending(t *testing.T) {
 	wantGateway(t, kf, hopB)
 }
 
-// A failed write of the route the kernel already holds leaves nothing to
-// retry.
-func TestUnicastFailedRewriteIsNotPending(t *testing.T) {
+// A failed write of the route last installed is retried too: whether the kernel
+// still holds it is not known. The prefix stays pending, with one request for
+// the pass, however many writes fail until one succeeds.
+func TestUnicastFailedRewriteIsRetried(t *testing.T) {
 	kf := newRefusingFib()
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
 	requests := countRetryRequests(a)
 	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
 	kf.refuse[hopA], kf.refuse[hopC] = true, true
-	before := kf.writes
-	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
-	if kf.writes != before+1 {
-		t.Errorf("the repeated announce wrote %d times, want 1", kf.writes-before)
-	}
-	if pending, installed := unicastState(a, sharedPrefix); pending || !installed || requests.Load() != 0 {
-		t.Errorf("pending %v, installed %v, requests %d; want installed only", pending, installed, requests.Load())
-	}
-	// Moving to hopC fails and is pending, and stays so when moving back fails
-	// too: the kernel may have taken hopC.
-	a.Apply(unicastFrom(fromA, sharedPrefix, hopC))
-	if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
-		t.Errorf("pending %v, requests %d; want the route over a next hop nobody announces retried",
-			pending, requests.Load())
-	}
-	before = kf.writes
-	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
-	if pending, _ := unicastState(a, sharedPrefix); !pending || kf.writes != before+1 {
-		t.Errorf("pending %v after %d writes, want still pending after one that failed", pending, kf.writes-before)
+	for _, hop := range []netip.Addr{hopA, hopC, hopA} {
+		before := kf.writes
+		a.Apply(unicastFrom(fromA, sharedPrefix, hop))
+		if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 || kf.writes != before+1 {
+			t.Errorf("after the failed write via %s: pending %v, requests %d, writes %d; want pending and one of each",
+				hop, pending, requests.Load(), kf.writes-before)
+		}
 	}
 	clear(kf.refuse)
-	before = kf.writes
-	if err := a.ReconcileTracked(); err != nil || kf.writes != before+1 {
-		t.Errorf("ReconcileTracked = %v with %d writes, want hopA written once", err, kf.writes-before)
+	before := kf.writes
+	if err := a.ReconcileUnicast(); err != nil || kf.writes != before+1 {
+		t.Errorf("ReconcileUnicast = %v with %d writes, want hopA written once", err, kf.writes-before)
 	}
 	wantGateway(t, kf, hopA)
 }
 
 // The sweep keeps the earlier run's route of a prefix a peer announces again:
 // one this run installed as it is, also after another peer withdrew it, and
-// one whose install failed until the tracked pass has replaced it. A prefix
+// one whose install failed until the unicast pass has replaced it. A prefix
 // every peer withdrew again is not kept.
 func TestUnicastSweepKeepsAnnounced(t *testing.T) {
 	t.Run("one of two peers withdrew", func(t *testing.T) {
@@ -326,11 +315,11 @@ func TestUnicastSweepKeepsAnnounced(t *testing.T) {
 			t.Fatalf("SweepRetained = %+v, %v, route kept %v; want it kept", swept, err, kf.has(sharedPrefix))
 		}
 		if n := requests.Load(); n != 1 {
-			t.Errorf("tracked retry requests after the sweep = %d, want 1", n)
+			t.Errorf("unicast retry requests after the sweep = %d, want 1", n)
 		}
 		kf.refuse[hopA] = false
-		if err := a.ReconcileTracked(); err != nil {
-			t.Fatalf("ReconcileTracked = %v", err)
+		if err := a.ReconcileUnicast(); err != nil {
+			t.Fatalf("ReconcileUnicast = %v", err)
 		}
 		wantGateway(t, kf, hopA)
 	})
@@ -370,8 +359,14 @@ func TestCleanupFIBForgetsPaths(t *testing.T) {
 // pluginBehavior, as the daemon does.
 func unicastDemux(t *testing.T, f fib.Injector) *identityRouteSource {
 	t.Helper()
-	a := newUnicastApplier(t, f, false, zap.NewNop())
-	src := &identityRouteSource{}
+	src, _ := unicastDemuxFor(t, newUnicastApplier(t, f, false, zap.NewNop()))
+	return src
+}
+
+// unicastDemuxFor is unicastDemux for a, and returns what releases the claim.
+func unicastDemuxFor(t *testing.T, a *Applier) (src *identityRouteSource, release func()) {
+	t.Helper()
+	src = &identityRouteSource{}
 	d := demux.New(src, nil, nil)
 	claims := demux.NewClaimRegistry(nil)
 	if err := claims.Claim("custom", []uint16{pluginBehavior}); err != nil {
@@ -386,7 +381,10 @@ func unicastDemux(t *testing.T, f fib.Injector) *identityRouteSource {
 		t.Fatal(err)
 	}
 	t.Cleanup(d.Stop)
-	return src
+	return src, func() {
+		claims.Release("custom")
+		d.RefreshBuiltinClaims()
+	}
 }
 
 // The demux delivers the withdraw of one peer's path and does not deliver the
@@ -452,4 +450,30 @@ func TestDemuxUnicastClaimAfterBothDelivered(t *testing.T) {
 			wantGateway(t, kf, want)
 		})
 	}
+}
+
+// The install that follows the release of a claim is retried when it fails: the
+// demux delivers the retained paths once.
+func TestDemuxUnicastInstallAfterClaimIsRetried(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	requests := countRetryRequests(a)
+	src, release := unicastDemuxFor(t, a)
+	src.handler(unicastFrom(fromA, sharedPrefix, hopA))
+	claimed := unicastFrom(fromB, sharedPrefix, hopB)
+	claimed.EndpointBehavior = pluginBehavior
+	src.handler(claimed)
+	kf.refuse[hopA], kf.refuse[hopB] = true, true
+	release()
+	if kf.has(sharedPrefix) {
+		t.Fatal("setup: the refused install left a route")
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("unicast retry requests = %d, want 1", n)
+	}
+	clear(kf.refuse)
+	if err := a.ReconcileUnicast(); err != nil {
+		t.Fatalf("ReconcileUnicast = %v", err)
+	}
+	wantGateway(t, kf, hopA)
 }

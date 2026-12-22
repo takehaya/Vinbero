@@ -66,8 +66,11 @@ static __always_inline int process_vlan_packet(
     // INGRESS_VRF_CIRCUIT_ONLY (a tag with no AC on a tenant port) still
     // runs the two circuit lookups below and is dropped after them.
     int vrf_verdict = resolve_ingress_vrf(ctx, vlan_id, &vrf_id);
-    if (vrf_verdict >= 0)
+    if (vrf_verdict >= 0) {
+        if (vrf_verdict == XDP_DROP)
+            STATS_INC(STATS_VRF_DENY_DROP, pkt_len);
         return vrf_verdict;
+    }
     tailcall_ctx_set_vrf(vrf_id);
 
     // Service-proxy return path. Before try_l2_headend: a proxy
@@ -84,7 +87,7 @@ static __always_inline int process_vlan_packet(
 
     // No configured circuit took the unknown tag: it never reaches L3.
     if (vrf_verdict == INGRESS_VRF_CIRCUIT_ONLY)
-        return XDP_DROP;
+        return xdp_drop_stat(STATS_VLAN_UNMAPPED_DROP, pkt_len);
 
     void *data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
@@ -114,8 +117,11 @@ static __always_inline int process_untagged_packet(
 
     // Front door with vlan_id 0 (untagged AC).
     int vrf_verdict = resolve_ingress_vrf(ctx, 0, &vrf_id);
-    if (vrf_verdict != INGRESS_VRF_CONTINUE)
+    if (vrf_verdict != INGRESS_VRF_CONTINUE) {
+        if (vrf_verdict == XDP_DROP)
+            STATS_INC(STATS_VRF_DENY_DROP, pkt_len);
         return vrf_verdict;
+    }
     tailcall_ctx_set_vrf(vrf_id);
 
     // Service-proxy return path (untagged circuit). Same ordering

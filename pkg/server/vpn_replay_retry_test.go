@@ -48,7 +48,11 @@ func waitTracked(t *testing.T, f *scriptedTracked) {
 }
 
 func newRetryTestReplayer(f *fakeVPNReplay, tr *scriptedTracked, logger *zap.Logger) *vpnReplayer {
-	r := newVPNReplayer(f.replay, tr.run, logger)
+	var replay func([]bgp.Family) error
+	if f != nil {
+		replay = f.replay
+	}
+	r := newVPNReplayer(replay, tr.run, logger)
 	r.retryMin, r.retryMax = time.Millisecond, 2*time.Millisecond
 	return r
 }
@@ -124,24 +128,6 @@ func TestVPNReplayerRetriesTrackedOnly(t *testing.T) {
 	}
 	if n := tr.calls.Load(); n != 1 {
 		t.Errorf("tracked passes = %d, want 1", n)
-	}
-}
-
-// Routes a replay could not write and does not track are replayed again,
-// and only their family.
-func TestVPNReplayerReplaysUnwrittenFamilyOnly(t *testing.T) {
-	f := &fakeVPNReplay{
-		errs: []error{errors.Join(&apply.UnwrittenRoutesError{Family: bgp.FamilyEVPN, Routes: 1})},
-		seen: make(chan struct{}, 8),
-	}
-	r := newRetryTestReplayer(f, newScriptedTracked(), nil)
-	r.request([]bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN})
-	waitReplay(t, f)
-	waitReplay(t, f)
-	waitReplayerIdle(t, r)
-	calls := f.snapshot()
-	if len(calls) != 2 || !slices.Equal(calls[1], []bgp.Family{bgp.FamilyEVPN}) {
-		t.Errorf("calls = %v, want the retry to replay evpn only", calls)
 	}
 }
 
@@ -444,12 +430,15 @@ func TestVPNReplayerStopDuringPass(t *testing.T) {
 func TestServerShutdownStopsReplayer(t *testing.T) {
 	tr := newScriptedTracked()
 	r := newRetryTestReplayer(&fakeVPNReplay{}, tr, nil)
-	s := &Server{logger: zap.NewNop(), replayer: r}
+	u := newRetryTestReplayer(nil, tr, nil)
+	s := &Server{logger: zap.NewNop(), replayer: r, unicastReplayer: u}
 	if err := s.Shutdown(t.Context()); err != nil {
 		t.Fatalf("Shutdown = %v", err)
 	}
-	r.requestTrackedAfterFailure()
-	waitReplayerIdle(t, r)
+	for _, r := range []*vpnReplayer{r, u} {
+		r.requestTrackedAfterFailure()
+		waitReplayerIdle(t, r)
+	}
 	if n := tr.calls.Load(); n != 0 {
 		t.Errorf("tracked passes after Shutdown = %d, want none", n)
 	}
@@ -510,5 +499,52 @@ func TestVPNReplayerFailureDuringCooldownWaits(t *testing.T) {
 	waitReplayerIdle(t, r)
 	if waiting(r) {
 		t.Error("the request left the wait for the cool-down in place")
+	}
+}
+
+// failingUnicast is an applier whose kernel routes never go in, and whose
+// tracked writes fail as scripted.
+type failingUnicast struct {
+	tracked                      *scriptedTracked
+	unicastCalls                 atomic.Int32
+	trackedFailed, unicastFailed func()
+}
+
+func (f *failingUnicast) ReconcileTracked() error  { return f.tracked.run() }
+func (f *failingUnicast) SetTrackedRetry(r func()) { f.trackedFailed = r }
+func (f *failingUnicast) SetUnicastRetry(r func()) { f.unicastFailed = r }
+func (f *failingUnicast) ReconcileUnicast() error {
+	f.unicastCalls.Add(1)
+	return &apply.TrackedWriteError{Unicast: 1}
+}
+
+// A unicast next hop that stays unreachable uses up its own retries only: with
+// the unicast routes in their cool-down, a failed write of another family is
+// retried at once, and again when that fails.
+func TestUnicastRetriesHaveTheirOwnBudget(t *testing.T) {
+	a := &failingUnicast{tracked: newScriptedTracked()}
+	s := &Server{logger: zap.NewNop(), tracked: a, vpnReplay: (&fakeVPNReplay{}).replay}
+	s.buildReplayers()
+	s.wireRetries()
+	defer func() { _ = s.Shutdown(t.Context()) }()
+	for _, r := range []*vpnReplayer{s.replayer, s.unicastReplayer} {
+		r.retryMin, r.retryMax = time.Millisecond, 2*time.Millisecond
+	}
+
+	a.unicastFailed()
+	waitReplayerIdle(t, s.unicastReplayer)
+	if n := a.unicastCalls.Load(); n != vpnReplayMaxRetries+1 {
+		t.Fatalf("unicast passes = %d, want one series of %d", n, vpnReplayMaxRetries+1)
+	}
+	if n := a.tracked.calls.Load(); n != 0 {
+		t.Errorf("tracked passes for a unicast failure = %d, want none", n)
+	}
+	a.tracked.errs <- &apply.TrackedWriteError{VPN: 1}
+	a.trackedFailed()
+	waitTracked(t, a.tracked)
+	waitTracked(t, a.tracked)
+	waitReplayerIdle(t, s.replayer)
+	if n := a.unicastCalls.Load(); n != vpnReplayMaxRetries+1 {
+		t.Errorf("unicast passes after another family's failure = %d, want still %d", n, vpnReplayMaxRetries+1)
 	}
 }

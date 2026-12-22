@@ -220,6 +220,39 @@ func TestLocatorRestart_ConfigWins(t *testing.T) {
 	}
 }
 
+// An IPv4-mapped locator an earlier version saved, and a SID reservation
+// made from it, do not stop the start: the locator is dropped from the state
+// file, and a new one is refused.
+func TestLocatorRestart_DropsAnIPv4MappedLocator(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped := netresource.ManagedLocator{Name: "MAPPED", Prefix: "::ffff:10.0.0.0/112", BlockLen: 96, NodeLen: 16, FunctionLen: 16, Behavior: "classic", FunctionAutoStart: 1, FunctionAutoEnd: 9}
+	covering := netresource.ManagedLocator{Name: "COVERING", Prefix: "::/80", BlockLen: 64, NodeLen: 16, FunctionLen: 16, ArgumentLen: 32, Behavior: "classic", FunctionAutoStart: 1, FunctionAutoEnd: 9}
+	good := netresource.ManagedLocator{Name: "GOOD", Prefix: "fd00:1::/48", BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, Behavior: "classic", FunctionAutoStart: 1, FunctionAutoEnd: 9}
+	if err := res.SaveRuntimeLocators([]netresource.ManagedLocator{mapped, covering, good}); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := recordToLocator(mapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := mustBootLocators(t, path, locatorBoot{reservations: []locator.SIDReservation{{Key: "plugin/a", Locator: loc, Function: 5}}})
+	if !sameNames(n.names(), "GOOD") {
+		t.Errorf("locators = %v, want GOOD alone", n.names())
+	}
+	if recs := n.res.RuntimeLocators(); len(recs) != 1 || recs[0].Name != "GOOD" {
+		t.Errorf("records = %+v, want GOOD alone", recs)
+	}
+	l := classicLocator("NEW", "::ffff:10.1.0.0/112")
+	l.BlockLen, l.NodeLen, l.FunctionLen, l.ArgumentLen = 96, 16, 16, 0
+	if reason := n.create(t, l); !strings.Contains(reason, "IPv4-mapped") {
+		t.Errorf("create of an IPv4-mapped locator: %q, want a refusal", reason)
+	}
+}
+
 // A create or a delete whose save fails changes nothing, and the same call
 // made again succeeds and is written.
 func TestLocatorRestart_SaveFailureThenRetry(t *testing.T) {

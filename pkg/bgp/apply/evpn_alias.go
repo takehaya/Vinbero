@@ -3,6 +3,7 @@ package apply
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -86,20 +87,21 @@ type esDest struct {
 	hasSrc bool
 }
 
-// esNLRIKey is the stable identity of a per-ES Ethernet A-D NLRI
-// ({RD, ESI}; the Ethernet Tag is fixed at MAX-ET).
-type esNLRIKey struct {
-	rd  string
-	esi [bpf.ESILen]byte
+// esADPath is one path of a per-ES Ethernet A-D route ({RD, ESI}; the Ethernet
+// Tag is fixed at MAX-ET), within the ESI of the esMemberKey it attaches.
+type esADPath struct {
+	rd     string
+	source bgp.PathSource
 }
 
-// evpnEviADKey is the stable identity of a per-EVI Ethernet A-D NLRI
-// ({RD, ESI, EthernetTag}), the reverse index a withdrawal -- which may
+// evpnEviADKey identifies one path of a per-EVI Ethernet A-D route ({RD, ESI,
+// EthernetTag} and its source), the reverse index a withdrawal -- which may
 // carry no route targets -- recovers the bridge domain from.
 type evpnEviADKey struct {
-	rd   string
-	esi  [bpf.ESILen]byte
-	etag uint32
+	rd     string
+	esi    [bpf.ESILen]byte
+	etag   uint32
+	source bgp.PathSource
 }
 
 // eviADState records what one per-EVI A-D advertisement contributed.
@@ -107,6 +109,7 @@ type eviADState struct {
 	bdID uint16
 	pe   string
 	sid  string
+	rts  []string
 }
 
 // macDPKey is the data-plane identity of an FDB entry: {bd, MAC}. Several
@@ -382,167 +385,25 @@ func (a *Applier) seedEVPNGroupIDs() {
 	}
 }
 
-// applyEVPNPerESAD tracks a per-ES Ethernet A-D route. An advertisement
-// declares the PE's attachment (and, through the ESI Label extended
-// community, whether the segment may be aliased); a withdrawal is the mass
-// withdraw of RFC 7432 §8.2.
-//
-// On withdrawal the segment's groups shrink first, so a MAC whose bridge
-// domain still has a live aliasing group stays where it is -- forwarding
-// converges onto the surviving PEs at group level, and the withdrawn PE's
-// RT2 ledger entries drain as their own withdrawals arrive. Only a MAC with
-// no surviving group left to cover it is torn down here, one route instead
-// of thousands. Caller holds evpnMu.
-func (a *Applier) applyEVPNPerESAD(r *bgp.EVPNRoute, withdraw bool) {
-	var zeroESI [bpf.ESILen]byte
-	if r.ESI == zeroESI {
-		return
-	}
-	nk := esNLRIKey{rd: r.RD, esi: r.ESI}
-
-	if withdraw {
-		// A withdrawal arrives as MP_UNREACH: just the NLRI, no next hop
-		// attribute. The PE it names is resolved through the NLRI ledger the
-		// advertisement filled -- the same reverse-index shape the per-EVI
-		// withdraw path uses -- with the event's next hop (a synthetic local
-		// withdraw, say) taking precedence when present.
-		pe := r.NextHop
-		if pe == "" {
-			pe = a.evpn.esADByNLRI[nk]
-		}
-		if pe == "" {
-			// An NLRI this process never saw advertised: there is no way to
-			// say whose contribution it was, and guessing would tear down
-			// state that is still backed.
-			return
-		}
-		delete(a.evpn.esADByNLRI, nk)
-		a.dropESContribution(esMemberKey{esi: r.ESI, pe: pe})
-		return
-	}
-
-	if r.NextHop == "" {
-		// An advertisement without a next hop names no PE; without one we
-		// cannot say whose contribution this is.
-		return
-	}
-	k := esMemberKey{esi: r.ESI, pe: r.NextHop}
-
-	// A re-advertisement of the same NLRI under a new next hop is an
-	// implicit replace of the old PE's contribution -- the NLRI identity
-	// carries no PE, so no withdrawal will ever name it.
-	if oldPE, known := a.evpn.esADByNLRI[nk]; known && oldPE != r.NextHop {
-		a.dropESContribution(esMemberKey{esi: r.ESI, pe: oldPE})
-	}
-
-	if _, known := a.evpn.esAD[k]; !known && len(a.evpn.esAD) >= maxTrackedESADs {
-		a.logger.Warn("EVPN per-ES A-D table full; ignoring route",
-			zap.String("pe", r.NextHop), zap.Int("max", maxTrackedESADs))
-		return
-	}
-	// The NLRI ledger has its own bound: the aggregated esAD count above
-	// does not grow when one {ESI, PE} is re-advertised under ever-new RDs,
-	// but this ledger would.
-	if _, known := a.evpn.esADByNLRI[nk]; !known && len(a.evpn.esADByNLRI) >= maxTrackedESADs {
-		a.logger.Warn("EVPN per-ES A-D NLRI ledger full; ignoring route",
-			zap.String("rd", r.RD), zap.Int("max", maxTrackedESADs))
-		return
-	}
-	a.evpn.esADByNLRI[nk] = r.NextHop
-	a.evpn.esAD[k] = r.SingleActive
-	delete(a.evpn.esWithdrawn, k) // the segment is back on this PE
-	a.reconcileESDestsForESI(r.ESI)
-}
-
-// dropESContribution runs the per-ES withdrawal semantics for one {ESI, PE}:
-// the segment's groups shrink first, uncovered MACs are mass-withdrawn, and
-// covered ones are marked for the sweep a later dissolve finishes.
-func (a *Applier) dropESContribution(k esMemberKey) {
-	delete(a.evpn.esAD, k)
-	a.reconcileESDestsForESI(k.esi)
-	a.massWithdrawUncovered(k)
-	if len(a.evpn.macsByES[k]) > 0 {
-		a.evpn.esWithdrawn[k] = struct{}{}
-	}
-}
-
-// massWithdrawUncovered withdraws every MAC the departed PE taught on the
-// segment whose bridge domain has no live aliasing group left to cover it.
-func (a *Applier) massWithdrawUncovered(k esMemberKey) {
-	macs := a.evpn.macsByES[k]
-	if len(macs) == 0 {
-		return
-	}
-	// withdrawEVPNMac deletes from this very map through unindexMACByES,
-	// which Go permits during a range: an entry removed before it is reached
-	// is simply not produced. A segment can hold thousands of MACs, so
-	// copying the keys first would add an allocation proportional to the
-	// convergence event for no benefit.
-	n := 0
-	for fk := range macs {
-		st, ok := a.evpn.fdb[fk]
-		if !ok {
-			continue
-		}
-		// installed != nil: the group write is known good. A dest whose
-		// last reconcile failed (installed cleared) may still list the
-		// withdrawn PE, so it does not count as coverage -- tearing the
-		// MAC down converges at MAC level, the pre-aliasing behavior.
-		if d := a.evpn.esDests[esDestKey{bdID: st.bdID, esi: st.esi}]; d != nil && d.active && d.installed != nil {
-			continue // the surviving PEs' group still forwards this MAC
-		}
-		a.withdrawEVPNMac(fk, st)
-		n++
-	}
-	a.logger.Info("EVPN mass withdraw", zap.String("pe", k.pe), zap.Int("macs", n))
-}
-
-// applyEVPNPerEVIAD tracks a per-EVI Ethernet A-D route, the carrier of the
-// aliasing SID (RFC 7432 §8.4). Caller holds evpnMu.
-func (a *Applier) applyEVPNPerEVIAD(r *bgp.EVPNRoute, withdraw bool) {
-	ak := evpnEviADKey{rd: r.RD, esi: r.ESI, etag: r.EthernetTag}
-
-	if withdraw {
-		// The bridge domain comes from the reverse index: a withdrawal may
-		// carry no route targets. An unknown withdraw is a no-op.
-		st, ok := a.evpn.eviAD[ak]
-		if !ok {
-			return
-		}
-		delete(a.evpn.eviAD, ak)
-		a.reconcileESKey(esDestKey{bdID: st.bdID, esi: ak.esi})
-		return
-	}
-
-	// dropTracked fails closed for an unusable re-advertisement of a
-	// tracked NLRI: it is an implicit replace of the old path, so keeping
-	// the old contribution would leave the PE in a group its route no
-	// longer backs.
-	dropTracked := func() {
-		if old, known := a.evpn.eviAD[ak]; known {
-			delete(a.evpn.eviAD, ak)
-			a.reconcileESKey(esDestKey{bdID: old.bdID, esi: ak.esi})
-		}
-	}
-
-	var zeroESI [bpf.ESILen]byte
-	if r.ESI == zeroESI || r.NextHop == "" {
-		dropTracked()
-		a.logger.Warn("EVPN per-EVI A-D without ESI or next hop; skipping",
-			zap.String("rd", r.RD))
-		return
-	}
-	bdID, ok := a.matchEVPNBD(r.RTs)
+// withdrawEVPNPerEVIAD takes a per-EVI Ethernet A-D path's contribution out of
+// its segment's group. Caller holds evpnMu.
+func (a *Applier) withdrawEVPNPerEVIAD(ak evpnEviADKey) {
+	st, ok := a.evpn.eviAD[ak]
 	if !ok {
-		dropTracked()
-		a.logger.Warn("EVPN per-EVI A-D matches no bridge-domain binding; dropping",
-			zap.String("rd", r.RD), zap.Strings("rts", r.RTs))
 		return
 	}
-	if !isUsableSRv6SID(r.SRv6SID) {
-		dropTracked()
-		a.logger.Warn("EVPN per-EVI A-D SID is not a usable IPv6 SID; skipping",
-			zap.String("rd", r.RD), zap.String("sid", r.SRv6SID))
+	delete(a.evpn.eviAD, ak)
+	a.reconcileESKey(esDestKey{bdID: st.bdID, esi: ak.esi})
+}
+
+// syncEVPNPerEVI tracks a path of a per-EVI Ethernet A-D route, the carrier of
+// the aliasing SID (RFC 7432 §8.4), in bridge domain bdID; r is nil when the
+// path is gone. Every path contributes the PE it names, as with the per-ES
+// routes: preferring one would hide the PE of another when only that one is
+// still attached. Caller holds evpnMu.
+func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16) {
+	if r == nil {
+		a.withdrawEVPNPerEVIAD(ak)
 		return
 	}
 	// The import surface can move an NLRI to another bridge domain (an RT
@@ -550,16 +411,22 @@ func (a *Applier) applyEVPNPerEVIAD(r *bgp.EVPNRoute, withdraw bool) {
 	// as an implicit replace with no withdraw for the old bd, so take the
 	// contribution out of the old bd's group here.
 	if old, known := a.evpn.eviAD[ak]; known && old.bdID != bdID {
-		delete(a.evpn.eviAD, ak)
-		a.reconcileESKey(esDestKey{bdID: old.bdID, esi: r.ESI})
+		a.withdrawEVPNPerEVIAD(ak)
 	}
-	if _, known := a.evpn.eviAD[ak]; !known && len(a.evpn.eviAD) >= maxTrackedEviADs {
-		a.logger.Warn("EVPN per-EVI A-D table full; ignoring route",
-			zap.String("rd", r.RD), zap.Int("max", maxTrackedEviADs))
-		return
-	}
-	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID}
+	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, rts: r.RTs}
 	a.reconcileESKey(esDestKey{bdID: bdID, esi: r.ESI})
+}
+
+// aliasable reports whether m's PE is attached and every per-ES route that says
+// so declares the segment all-active. One that says Single-Active forbids
+// aliasing: spreading flows over it would black-hole those that reach a non-DF.
+func (t *evpnTable) aliasable(m esMemberKey) bool {
+	for _, single := range t.esAD[m] {
+		if single {
+			return false
+		}
+	}
+	return len(t.esAD[m]) > 0
 }
 
 // collectESMembers derives the aliasing member set for one {bd, ESI} from
@@ -569,16 +436,25 @@ func (a *Applier) applyEVPNPerEVIAD(r *bgp.EVPNRoute, withdraw bool) {
 // capped at what the data plane programs -- the same reasoning as
 // vpnDest.members.
 func (a *Applier) collectESMembers(dk esDestKey) []esMember {
-	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD); the
-	// lowest SID represents it, deterministically.
+	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD and
+	// source); the lowest SID represents it, deterministically.
 	perPE := make(map[string]string)
+	aliasable := make(map[string]bool)
 	for ak, st := range a.evpn.eviAD {
 		if ak.esi != dk.esi || st.bdID != dk.bdID {
 			continue
 		}
-		single, attached := a.evpn.esAD[esMemberKey{esi: ak.esi, pe: st.pe}]
-		if !attached || single {
+		// Once per PE: it can have many routes of both kinds.
+		ok, seen := aliasable[st.pe]
+		if !seen {
+			ok = a.evpn.aliasable(esMemberKey{esi: ak.esi, pe: st.pe})
+			aliasable[st.pe] = ok
+		}
+		if !ok {
 			continue
+		}
+		if bdID, imported := a.matchEVPNBD(st.rts); !imported || bdID != dk.bdID {
+			continue // its import was taken back since
 		}
 		if cur, ok := perPE[st.pe]; !ok || st.sid < cur {
 			perPE[st.pe] = st.sid
@@ -631,12 +507,13 @@ func (a *Applier) reconcileESDestsForESI(esi [bpf.ESILen]byte) {
 	}
 }
 
-// esOutcome is how one segment reconcile ended.
+// esOutcome is how the reconcile of one segment, or the sync of one route,
+// ended.
 type esOutcome int
 
 const (
 	esDone    esOutcome = iota // in line with the member set, or not to be aliased
-	esWaiting                  // cannot be formed until the source locator is registered
+	esWaiting                  // waits for the source locator or a free peer index, whose arrival leads back here
 	esFailed                   // a write or teardown failed
 )
 
@@ -732,17 +609,35 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 		d.active = true
 		// A MAC whose repoint failed still forwards through its per-PE
 		// peer, so nothing is broken -- but remember the debt and clear
-		// the fingerprint, so the next event for this key re-runs the
-		// repoint instead of early-returning on an unchanged member set.
-		d.needRepoint = !a.repointSegmentMacs(dk, d.peerIdx)
+		// the fingerprint, so the tracked pass re-runs the repoint instead
+		// of early-returning on an unchanged member set.
+		d.needRepoint = !a.pointSegmentMacs(dk)
 		if d.needRepoint {
 			d.installed = nil
+			return esFailed
 		}
+		a.adoptDepartedMacs(dk.esi)
 	}
 	a.logger.Info("EVPN segment aliased",
 		zap.Uint16("bd_id", dk.bdID), zap.Uint32("group_id", d.groupID),
 		zap.Int("members", len(members)))
 	return esDone
+}
+
+// adoptDepartedMacs installs, over the group that just formed, the MACs of the
+// segment whose own PE withdrew its attachment and whose RT2s are still there.
+// They are the MACs the group would have kept, had it formed before the mass
+// withdraw.
+func (a *Applier) adoptDepartedMacs(esi [bpf.ESILen]byte) {
+	routes := map[evpnRouteKey]struct{}{}
+	for m := range a.evpn.esWithdrawn {
+		if m.esi == esi {
+			maps.Copy(routes, a.evpn.rt2ByES[m])
+		}
+	}
+	for _, k := range sortedRouteKeys(routes) {
+		a.syncEVPNRoute(k)
+	}
 }
 
 // resolveESEncapSource picks one encap source for the whole ES write, falling
@@ -913,76 +808,56 @@ func (a *Applier) teardownESDest(dk esDestKey, d *esDest) bool {
 	return true
 }
 
-// repointSegmentMacs points every learned MAC on {bd, ESI} at the ES peer.
-// Runs at formation, so MACs that arrived before the A-D routes join the
-// group; a MAC arriving after formation targets the ES peer directly in
-// applyEVPNMacIP. Reports whether every write landed.
-func (a *Applier) repointSegmentMacs(dk esDestKey, toIdx uint16) bool {
+// pointSegmentMacs writes the FDB entry of every MAC that was installed from a
+// route on {bd, ESI} again, towards where that route's MACs go now
+// (fdbTargetIndex): the ES peer once the segment is aliased, so MACs that
+// arrived before the A-D routes join the group, and the advertising PE's own
+// bd_peer once it is not. An entry installed from a route outside the segment
+// does not depend on it and is left alone. Reports whether every write landed.
+func (a *Applier) pointSegmentMacs(dk esDestKey) bool {
 	ok := true
-	a.forEachSegmentMac(dk, func(fk evpnFdbKey, st evpnFdbState) {
-		fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: toIdx, BdId: st.bdID, Esi: st.esi}
-		if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-			a.logger.Error("repoint EVPN MAC to ES peer",
-				zap.String("mac", st.mac.String()), zap.Error(err))
-			ok = false
+	for _, fk := range a.segmentMacs(dk) {
+		st := a.evpn.fdb[fk]
+		if a.evpn.fdbFrom[st.dpKey()] != fk || a.departing(st) {
+			continue // not from here, or still to be removed: not towards a PE that left
 		}
-	})
-	return ok
-}
-
-// sweepSegmentMacs hands every learned MAC on a dissolving {bd, ESI} its
-// terminal state. A MAC taught by a PE whose per-ES withdrawal was deferred
-// (retained because the group still covered it) is withdrawn outright: the
-// PE declared the segment gone, and pointing it back at the departed PE
-// would re-create the blackhole the mass withdraw removed. Every other MAC
-// falls back to its advertising PE's own bd_peer. Reports whether every MAC
-// reached its terminal state -- a false return means some FDB entry still
-// aims at the ES peer.
-func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
-	ok := true
-	handled := make(map[macDPKey]struct{})
-	a.forEachSegmentMac(dk, func(fk evpnFdbKey, st evpnFdbState) {
-		if _, gone := a.evpn.esWithdrawn[esMemberKey{esi: st.esi, pe: st.pe}]; gone {
-			a.withdrawEVPNMac(fk, st)
-			if _, still := a.evpn.fdb[fk]; still {
-				// The withdraw kept the ledger because a map write failed;
-				// the shared entry may still point at the ES peer.
-				ok = false
-			}
-			return
-		}
-		// The data-plane key is shared across the MAC's contributions;
-		// write it once, from the deterministic representative, so the
-		// post-dissolve target does not depend on map iteration order.
-		mk := macDPKey{bdID: st.bdID, mac: st.mac.String()}
-		if _, done := handled[mk]; done {
-			return
-		}
-		handled[mk] = struct{}{}
-		_, repSt, found := a.pickContrib(mk, func(_ evpnFdbKey, cst evpnFdbState) bool {
-			_, w := a.evpn.esWithdrawn[esMemberKey{esi: cst.esi, pe: cst.pe}]
-			return w
-		})
-		if !found {
-			repSt = st
-		}
-		ps, resolvable := a.evpn.peers[repSt.peer]
+		idx, resolvable := a.fdbTargetIndex(st)
 		if !resolvable {
 			// The per-PE peer should exist for as long as the fdb ledger
 			// holds the MAC; a miss means the ledgers disagree.
 			a.logger.Error("EVPN MAC has no per-PE peer to fall back to",
-				zap.String("mac", repSt.mac.String()))
+				zap.String("mac", st.mac.String()))
 			ok = false
-			return
+			continue
 		}
-		fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: ps.index, BdId: repSt.bdID, Esi: repSt.esi}
-		if err := a.fdbBd.CreateFdbOwned(repSt.bdID, repSt.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-			a.logger.Error("repoint EVPN MAC to per-PE peer",
-				zap.String("mac", repSt.mac.String()), zap.Error(err))
+		if err := a.writeEVPNFdb(fk, st, idx); err != nil {
+			a.logger.Error("repoint EVPN MAC of a segment",
+				zap.String("mac", st.mac.String()), zap.Error(err))
 			ok = false
 		}
-	})
+	}
 	return ok
+}
+
+// sweepSegmentMacs hands every learned MAC on a dissolving {bd, ESI} its
+// terminal state. A MAC the group only kept for a PE that withdrew its
+// attachment is withdrawn, or moves to a path over another PE: pointing it back
+// at the departed PE would re-create the blackhole the mass withdraw removed.
+// Every other MAC falls back to its advertising PE's own bd_peer. Reports
+// whether every MAC reached its terminal state -- a false return means some FDB
+// entry still aims at the ES peer.
+func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
+	ok := true
+	for _, fk := range a.segmentMacs(dk) {
+		if a.syncEVPNRoute(fk.route()) != esFailed {
+			continue
+		}
+		if _, held := a.evpn.fdb[fk]; held {
+			// A map write failed; the entry may still point at the ES peer.
+			ok = false
+		}
+	}
+	return a.pointSegmentMacs(dk) && ok
 }
 
 // freeESPeerIndex picks the lowest ES-range bd_peer index that neither the
@@ -1019,32 +894,18 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 	return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd
 }
 
-// pickContrib selects a contribution of the shared {bd, MAC} data-plane
-// key, deterministically (lowest {rd, etag}) so every caller converges on
-// the same one regardless of map iteration order. Contributions for which
-// skip returns true are not considered.
-func (a *Applier) pickContrib(mk macDPKey, skip func(evpnFdbKey, evpnFdbState) bool) (evpnFdbKey, evpnFdbState, bool) {
-	var (
-		best   evpnFdbKey
-		bestSt evpnFdbState
-		found  bool
-	)
+// survivingContrib picks the contribution that takes over the shared {bd, MAC}
+// FDB entry mk when contribution gone withdraws: of those a path still asks
+// for, the one with the latest place.
+func (a *Applier) survivingContrib(mk macDPKey, gone evpnFdbKey) (evpnFdbKey, evpnFdbState, bool) {
+	var best evpnFdbKey
+	found := false
 	for fk := range a.evpn.macContribs[mk] {
-		st, ok := a.evpn.fdb[fk]
-		if !ok || skip(fk, st) {
-			continue
-		}
-		if !found || fk.rd < best.rd || (fk.rd == best.rd && fk.etag < best.etag) {
-			best, bestSt, found = fk, st, true
+		if fk != gone && (!found || a.evpn.later(fk, best, mk.bdID)) && a.backed(fk) {
+			best, found = fk, true
 		}
 	}
-	return best, bestSt, found
-}
-
-// survivingContrib picks the contribution that re-installs a shared {bd,
-// MAC} FDB entry after another contribution withdraws.
-func (a *Applier) survivingContrib(mk macDPKey, withdrawn evpnFdbKey) (evpnFdbKey, evpnFdbState, bool) {
-	return a.pickContrib(mk, func(fk evpnFdbKey, _ evpnFdbState) bool { return fk == withdrawn })
+	return best, a.evpn.fdb[best], found
 }
 
 // fdbTargetIndex resolves where a contribution's FDB entry should point: the
@@ -1061,19 +922,23 @@ func (a *Applier) fdbTargetIndex(st evpnFdbState) (uint16, bool) {
 	return ps.index, true
 }
 
-// forEachSegmentMac visits every fdb-ledger MAC learned on {bd, ESI},
-// across all the PEs that taught it.
-func (a *Applier) forEachSegmentMac(dk esDestKey, visit func(evpnFdbKey, evpnFdbState)) {
+// segmentMacs lists the fdb-ledger MACs learned on {bd, ESI}, across all the
+// PEs that taught them, in a fixed order. It is a copy: what the callers do with a MAC can add
+// and remove others in the index.
+func (a *Applier) segmentMacs(dk esDestKey) []evpnFdbKey {
+	var out []evpnFdbKey
 	for k, macs := range a.evpn.macsByES {
 		if k.esi != dk.esi {
 			continue
 		}
 		for fk := range macs {
-			st, ok := a.evpn.fdb[fk]
-			if !ok || st.bdID != dk.bdID {
-				continue
+			if st, ok := a.evpn.fdb[fk]; ok && st.bdID == dk.bdID {
+				out = append(out, fk)
 			}
-			visit(fk, st)
 		}
 	}
+	slices.SortFunc(out, func(x, y evpnFdbKey) int {
+		return cmp.Or(cmp.Compare(x.rd, y.rd), cmp.Compare(x.etag, y.etag), cmp.Compare(x.mac, y.mac), cmp.Compare(x.ip, y.ip))
+	})
+	return out
 }

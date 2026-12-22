@@ -221,3 +221,52 @@ func TestWithBdPeerForwardRestore(t *testing.T) {
 		t.Errorf("failed restore: err = %v, want %q wrapping both", err, want)
 	}
 }
+
+// Every reverse entry that points at a deleted peer goes, and no other,
+// also when the reverse map is full: the scan collects them before it
+// deletes any, since a deletion restarts a hash map's iteration, which then
+// exceeds its limit and fails the deletion. A start that removes an earlier
+// run's peers would otherwise stop on every attempt.
+func TestDeleteBdPeerWithFullReverseMap(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const bd, perPeer = 1, 2
+	o := *h.objs
+	o.BdPeerReverseMap = newBdPeerMap(t, h.objs.BdPeerReverseMap, "", nil)
+	m := NewMapOperations(&o)
+	entry := &HeadendEntry{NumSegments: 1, BdId: bd}
+	entry.Segments[0] = netip.MustParseAddr("fd00::1").As16()
+	peers := int(o.BdPeerReverseMap.MaxEntries()) / perPeer
+	for i := range peers {
+		if err := m.CreateBdPeerOwned(bd, uint16(i), entry, [ESILen]byte{}, [IPv6AddrLen]byte{}, false, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		for j := range perPeer {
+			rKey := &BdPeerReverseKey{BdId: bd}
+			rKey.SrcAddr[0], rKey.SrcAddr[14], rKey.SrcAddr[15] = 0xfc, byte(i), byte(j)
+			if err := o.BdPeerReverseMap.Put(rKey, &BdPeerReverseVal{Index: uint16(i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i := range peers {
+		if existed, err := m.DeleteBdPeer(bd, uint16(i)); err != nil || !existed {
+			t.Fatalf("delete peer %d: existed %v, err %v", i, existed, err)
+		}
+		left := 0
+		var k BdPeerReverseKey
+		var v BdPeerReverseVal
+		iter := o.BdPeerReverseMap.Iterate()
+		for iter.Next(&k, &v) {
+			left++
+			if int(v.Index) <= i {
+				t.Errorf("a reverse entry of the deleted peer %d is left", v.Index)
+			}
+		}
+		if err := iter.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if want := (peers - i - 1) * perPeer; left != want {
+			t.Fatalf("after peer %d: %d reverse entries left, want %d", i, left, want)
+		}
+	}
+}

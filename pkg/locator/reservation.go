@@ -65,7 +65,7 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 	if r.Key == "" {
 		return fmt.Errorf("SID reservation: empty key")
 	}
-	if err := r.Locator.Validate(); err != nil {
+	if err := r.Locator.ValidateStored(); err != nil {
 		return err
 	}
 	r.Locator.Prefix = r.Locator.Prefix.Masked()

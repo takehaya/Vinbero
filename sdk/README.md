@@ -27,17 +27,36 @@ See [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) for a l
 
 ## Slot ranges
 
-| Map              | Builtin | Reserved | Plugin     |
-|------------------|---------|----------|------------|
-| `sid_endpoint_progs` | 0-21   | 22-31    | **32-63**  |
-| `headend_v4_progs`   | 0-7    | 8-15     | **16-31**  |
-| `headend_v6_progs`   | 0-7    | 8-15     | **16-31**  |
+Indices below the plugin range hold the built-in behaviors (at the index of
+their enum value) and room for more; plugins cannot be registered there.
+
+| Map                  | `--type`     | Built-in and reserved | Plugin    |
+|----------------------|--------------|-----------------------|-----------|
+| `sid_endpoint_progs` | `endpoint`   | 0-31                  | **32-63** |
+| `headend_v4_progs`   | `headend_v4` | 0-15                  | **16-31** |
+| `headend_v6_progs`   | `headend_v6` | 0-15                  | **16-31** |
+| `headend_l2_progs`   | `headend_l2` | 0-15                  | **16-31** |
+
+The L2 headend dispatcher currently tail-calls only for an entry whose mode is
+H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in
+`src/headend/srv6_headend.h`), so a plugin registered in a `headend_l2` slot
+passes validation but no packet reaches it yet.
 
 ## Return contract
 
 Plugins either return through `tailcall_epilogue(ctx, action)` (leaf) or
-`bpf_tail_call` into one of the vinbero PROG_ARRAYs (handoff). The
-server validator rejects ELFs that satisfy neither.
+`bpf_tail_call` into a vinbero PROG_ARRAY of the kind they are registered
+in (handoff): `sid_endpoint_progs` from an endpoint slot, `headend_v4_progs`,
+`headend_v6_progs` or `headend_l2_progs` from a headend slot, and never
+`service_return_progs`. The server validator rejects ELFs that satisfy neither.
+It also wants each exit of the entry function to have the `tailcall_epilogue`
+call or the `bpf_tail_call` within 64 instructions before it, and looks only at
+calls in the entry function itself: an entry that hands the packet on through a
+`__noinline` function, and returns without calling the epilogue, is rejected
+unless another path's epilogue call or tail call happens to lie within those 64
+instructions (the check goes by distance in the object file, not by path). Make
+such a function `__always_inline`, or keep the `bpf_tail_call` in the
+entry (`docs/design/ja/plugin-sdk.md`).
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns
@@ -101,7 +120,7 @@ Use this checkout for the documentation, examples, and Go packages.
    `VINBERO_SDK_ROOT` / `VINBERO_CORE_ROOT` for local builds).
 2. Validate locally before uploading:
    ```
-   vinbero plugin validate --prog plugin.o --program my_plugin
+   vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
    ```
 3. Register with a running vinbero:
    ```

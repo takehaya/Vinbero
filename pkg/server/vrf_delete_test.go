@@ -81,7 +81,8 @@ func TestVrfServer_DeleteOneReasonsAndOrder(t *testing.T) {
 		{name: "grant error", vrf: "vrf-a", device: true, grantErr: boom, kept: true,
 			reason: "failed to check plugin decap-VRF grants: boom", calls: []string{"list", "grants"}},
 		{name: "grant ref", vrf: "vrf-a", device: true, sids: fakeSidTable{grantRefs: map[uint32]uint32{7: 100}}, kept: true,
-			reason: "VRF is referenced by a plugin decap-VRF grant (aux index 7)", calls: []string{"list", "grants"}},
+			reason: "VRF is referenced by a plugin decap-VRF grant (aux index 7); " +
+				"the grant of a SID that was just changed in place is withdrawn about a second later, and retried if that fails, so retry if no SID uses this VRF", calls: []string{"list", "grants"}},
 		{name: "device delete error", vrf: "vrf-a", device: true, deleteErr: boom, kept: true,
 			reason: "delete kernel device: boom", calls: []string{"list", "grants", "delete"}},
 		{name: "purge error", vrf: "vrf-a", device: true, purgeErr: boom, kept: true,

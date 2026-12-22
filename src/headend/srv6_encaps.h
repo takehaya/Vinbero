@@ -88,7 +88,8 @@ static __always_inline int do_h_encaps_impl(
     __u16 inner_total_len,
     __u16 l3_offset,
     bool reduced,
-    __u32 vrf_id)
+    __u32 vrf_id,
+    int allow_pass)
 {
     bool no_srh = reduced && (entry->num_segments == 1);
     int srh_entries = 0;
@@ -97,7 +98,7 @@ static __always_inline int do_h_encaps_impl(
     if (!no_srh) {
         srh_entries = reduced ? entry->num_segments - 1 : entry->num_segments;
         if (srh_entries < 1 || srh_entries > MAX_SEGMENTS)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         srh_len = 8 + (16 * srh_entries);
     }
 
@@ -106,7 +107,7 @@ static __always_inline int do_h_encaps_impl(
     // Make room for new headers, reclaiming VLAN tag space
     int vlan_len = l3_offset - ETH_HLEN;
     if (bpf_xdp_adjust_head(ctx, -(new_headers_len - vlan_len)))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -148,7 +149,7 @@ static __always_inline int do_h_encaps_impl(
             ret = copy_segments_to_srh(srh_segments, data_end,
                                        entry->segments, entry->num_segments);
         if (ret != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     // Restore Ethernet header
@@ -158,13 +159,15 @@ static __always_inline int do_h_encaps_impl(
     // FIB lookup and redirect
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, outer_ip6h, new_eth, &ifindex, vrf_id);
-    return fib_result_to_xdp_action(fib_result, ifindex);
+    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, allow_pass);
 }
 
 // Args struct for noinline subprogram (BPF functions support max 5 register args)
 struct h_encaps_args {
     __u8 inner_proto;
     bool reduced;
+    __u8 allow_pass;
+    __u8 _pad;
     __u16 inner_total_len;
     __u16 l3_offset;
     __u32 vrf_id;    // ingress VRF, for the outer lookup (srv6_fib_v6_params_set)
@@ -179,7 +182,7 @@ static __noinline int __do_h_encaps_subprog(
 {
     return do_h_encaps_impl(ctx, saved_eth, entry, args->inner_proto,
                             args->inner_total_len, args->l3_offset, args->reduced,
-                            args->vrf_id);
+                            args->vrf_id, args->allow_pass);
 }
 
 // Inline wrappers. vrf_id is the packet's ingress VRF (0 for End.B6.Encaps,
@@ -188,7 +191,15 @@ static __always_inline int do_h_encaps_core(
     struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
     __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, __u16 l3_offset)
 {
-    struct h_encaps_args args = { inner_proto, false, inner_total_len, l3_offset, vrf_id };
+    struct h_encaps_args args = { inner_proto, false, FIB_ENCAP_ALLOW_NO_NEIGH_PASS, 0, inner_total_len, l3_offset, vrf_id };
+    return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
+}
+
+static __always_inline int do_h_encaps_strict_core(
+    struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
+    __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, __u16 l3_offset)
+{
+    struct h_encaps_args args = { inner_proto, false, FIB_ENCAP_STRICT_DROP, 0, inner_total_len, l3_offset, vrf_id };
     return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
 }
 
@@ -196,7 +207,7 @@ static __always_inline int do_h_encaps_red_core(
     struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
     __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, __u16 l3_offset)
 {
-    struct h_encaps_args args = { inner_proto, true, inner_total_len, l3_offset, vrf_id };
+    struct h_encaps_args args = { inner_proto, true, FIB_ENCAP_ALLOW_NO_NEIGH_PASS, 0, inner_total_len, l3_offset, vrf_id };
     return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
 }
 
@@ -212,7 +223,7 @@ static __always_inline int do_h_encaps_v4(
     struct headend_entry composed;
     entry = resolve_sr_policy(entry, &composed);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));
@@ -228,7 +239,7 @@ static __always_inline int do_h_encaps_v6(
     struct headend_entry composed;
     entry = resolve_sr_policy(entry, &composed);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));
@@ -244,7 +255,7 @@ static __always_inline int do_h_encaps_red_v4(
     struct headend_entry composed;
     entry = resolve_sr_policy(entry, &composed);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));
@@ -260,7 +271,7 @@ static __always_inline int do_h_encaps_red_v6(
     struct headend_entry composed;
     entry = resolve_sr_policy(entry, &composed);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));

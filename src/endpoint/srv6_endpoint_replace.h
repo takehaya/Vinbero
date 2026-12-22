@@ -230,7 +230,7 @@ static __always_inline int replace_handle_terminal(
     if (!terminal) {
         __u32 c;
         if (replace_read_csid(srh, data_end, 0, idx - 1, csid_bytes, &c) != 0) {
-            *out_action = XDP_DROP;
+            *out_action = xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
             return 1;
         }
         terminal = (c == 0);
@@ -283,11 +283,11 @@ static __always_inline int replace_exhaust_container(
     __u16 l3_offset)
 {
     if (sl == 0)
-        return XDP_DROP; // S02 would have terminated; malformed
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP); // S02 would have terminated; malformed
     __u8 nsl = sl - 1;
     void *seg_base = (void *)srh + 8;
     if (copy_segment_by_index(da, seg_base, data_end, nsl) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
     srh->segments_left = nsl;
     ip6h->hop_limit--;
     // PSP inserted after R09 (RFC 9800 Sec.4.2.8) runs first --
@@ -298,10 +298,10 @@ static __always_inline int replace_exhaust_container(
     // End(REP) can land on itself.
     if (nsl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP &&
         endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     if (!is_endx &&
         replace_local_redispatch(ctx, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
     // End.X(REP) keeps the ingress context: its aux leading bytes
     // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
     // resolve through aux_vrf_or_ingress_ifindex -- zero for a
@@ -309,7 +309,8 @@ static __always_inline int replace_exhaust_container(
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
                         l3_offset,
                         is_endx ? ctx->ingress_ifindex
-                                : aux_vrf_or_ingress_ifindex(aux, ctx));
+                                : aux_vrf_or_ingress_ifindex(aux, ctx),
+                        STATS_REPLACE_CSID_DROP);
 }
 
 // R01-R11 & R19-R21: walk within the current container (idx != 0).
@@ -332,13 +333,13 @@ static __always_inline int replace_advance_in_container(
     int *out_action)
 {
     if (sl > last) {
-        *out_action = XDP_DROP;
+        *out_action = xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
         return 1;
     }
     idx--;
     __u32 c;
     if (replace_read_csid(srh, data_end, sl, idx, csid_bytes, &c) != 0) {
-        *out_action = XDP_DROP;
+        *out_action = xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
         return 1;
     }
     if (c == 0) {
@@ -350,7 +351,7 @@ static __always_inline int replace_advance_in_container(
     // End.LBS/End.XLBS, compose it on the target block).
     ip6h->hop_limit--;
     if (replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask) != 0) {
-        *out_action = XDP_DROP;
+        *out_action = xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
         return 1;
     }
     return 0;
@@ -413,7 +414,7 @@ static __always_inline int process_end_replace_core(
     // The C-SID write lands at [bl..bl+csid_bytes) and the index bits live
     // in byte 15; keep them disjoint and the block non-empty.
     if (bl < 1 || bl + csid_bytes > 15)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
 
     if (dispatch_type == DISPATCH_NOSRH) {
         // A REPLACE-CSID flavor SID can be the last C-SID of a
@@ -439,7 +440,7 @@ static __always_inline int process_end_replace_core(
     // a short SRH could be read as C-SIDs through an inflated Last Entry
     // (Hdr Ext Len is in 8-octet units; each entry is 16 bytes).
     if (last >= MAX_SEGMENTS || srh->hdrlen < 2 * (last + 1))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (sl == 0) {
         int term_action = XDP_DROP;
@@ -453,7 +454,7 @@ static __always_inline int process_end_replace_core(
     // (same convention as endpoint_common_processing: exhaustion is a
     // silent drop, no ICMPv6).
     if (ip6h->hop_limit <= 1)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     if (idx != 0) {
         int adv_action = XDP_DROP;
@@ -464,7 +465,7 @@ static __always_inline int process_end_replace_core(
             return adv_action;
     } else if (replace_cross_container(ip6h, srh, data_end, da, aux,
                                        csid_bytes, idx_mask, sl, last) != 0) {
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
     }
 
     // PSP (the R20 insertion point) runs before the local re-dispatch for
@@ -472,14 +473,15 @@ static __always_inline int process_end_replace_core(
     // own step, whatever node the next C-SID lives on.
     int r = replace_maybe_psp(ctx, ip6h, srh, entry, csid_bytes, l3_offset);
     if (r < 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     if (!is_endx && replace_local_redispatch(ctx, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
     // Same VRF resolution as the R06-R10 branch above.
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
                         l3_offset,
                         is_endx ? ctx->ingress_ifindex
-                                : aux_vrf_or_ingress_ifindex(aux, ctx));
+                                : aux_vrf_or_ingress_ifindex(aux, ctx),
+                        STATS_REPLACE_CSID_DROP);
 }
 
 #endif // SRV6_ENDPOINT_REPLACE_H

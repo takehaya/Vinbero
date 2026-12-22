@@ -121,7 +121,7 @@ func TestFormatAge(t *testing.T) {
 		{90 * time.Second, "1m30s"},
 		{time.Hour - 1, "59m59s"},
 		{time.Hour, "1h0m"},
-		{2*time.Hour + 30*time.Minute, "2h30m"},
+		{2*time.Hour + 30*time.Minute + 45*time.Second, "2h30m"},
 		{50 * time.Hour, "50h0m"},
 	} {
 		if got := formatAge(tc.age); got != tc.want {
@@ -130,8 +130,8 @@ func TestFormatAge(t *testing.T) {
 	}
 }
 
-// A failing RPC fails the command; none of these mutations may report
-// success when the server refused or was unreachable.
+// A failing RPC fails the command; none of these commands may report success
+// when the server returned an error.
 func TestFdbCommandsFailWhenTheServerDoes(t *testing.T) {
 	rpcs := []fakeRPC{
 		&rpc[v1.FdbCreateRequest, v1.FdbCreateResponse]{procedure: vinberov1connect.FdbServiceFdbCreateProcedure, err: errFakeFdbRPC},
@@ -139,15 +139,10 @@ func TestFdbCommandsFailWhenTheServerDoes(t *testing.T) {
 		&rpc[v1.FdbFlushRequest, v1.FdbFlushResponse]{procedure: vinberov1connect.FdbServiceFdbFlushProcedure, err: errFakeFdbRPC},
 		&rpc[v1.FdbListRequest, v1.FdbListResponse]{procedure: vinberov1connect.FdbServiceFdbListProcedure, err: errFakeFdbRPC},
 	}
-	run := vinberoCLI(t, rpcs...)
-	for _, args := range [][]string{
+	checkFails(t, vinberoCLI(t, rpcs...), errFakeFdbRPC, [][]string{
 		{"fdb", "create", "--bd-id", "10", "--mac", "aa:bb:cc:dd:ee:ff", "--oif", "7"},
 		{"fdb", "delete", "--bd-id", "10", "--mac", "aa:bb:cc:dd:ee:ff"},
 		{"fdb", "flush", "--yes"},
 		{"fdb", "list"},
-	} {
-		if _, _, err := run(args...); err == nil {
-			t.Errorf("%v exited 0 after the RPC failed", args)
-		}
-	}
+	})
 }

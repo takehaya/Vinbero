@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1070,6 +1071,25 @@ func TestAbortedEndpointUnregisterNotifiesSlotChange(t *testing.T) {
 	}
 	if got := takeChanges(); len(got) != 1 || got[0] != slot {
 		t.Fatalf("change notifications after RegisterPlugin = %v, want [%d]", got, slot)
+	}
+}
+
+// The payload reads back without its trailing zeros, and writing it again
+// gives the same entry.
+func TestSidAuxPluginRawData(t *testing.T) {
+	full := make([]byte, SidAuxPluginRawMax)
+	full[SidAuxPluginRawMax-1] = 9
+	for _, tc := range []struct{ in, want []byte }{
+		{[]byte{1, 2}, []byte{1, 2}},
+		{[]byte{1, 0, 2, 0, 0}, []byte{1, 0, 2}},
+		{[]byte{0, 0}, []byte{0}},
+		{full, full},
+	} {
+		entry := NewSidAuxPluginRaw(tc.in)
+		got := SidAuxPluginRawData(entry)
+		if !bytes.Equal(got, tc.want) || !SidAuxPluginRawEqual(entry, got) {
+			t.Errorf("payload %x reads back as %x, want %x", tc.in, got, tc.want)
+		}
 	}
 }
 

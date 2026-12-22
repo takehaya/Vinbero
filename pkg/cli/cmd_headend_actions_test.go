@@ -46,10 +46,28 @@ func TestHeadendV6Commands(t *testing.T) {
 		{name: "delete", rpc: del,
 			args: []string{"headend-v6", "delete", "--trigger-prefix", "2001:db8::/32", "--vrf", "tenant-a"},
 			want: &v1.Headendv6DeleteRequest{TriggerPrefixes: []string{"2001:db8::/32"}, VrfName: "tenant-a"}},
+		// A numeric mode goes to the daemon as given; 16 is a plugin slot.
+		{name: "create with a plugin slot as the mode", rpc: create,
+			args: []string{"headend-v6", "create", "--trigger-prefix", "2001:db8::/32", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "16"},
+			want: &v1.Headendv6CreateRequest{Headendv6S: []*v1.Headendv6{{
+				Mode:          16,
+				TriggerPrefix: "2001:db8::/32",
+				SrcAddr:       "fc00::1",
+				Segments:      []string{"fc00::a"},
+			}}}},
+		// Without --vrf or --all-vrfs, flush and list stay in the global VRF.
+		{name: "flush the global VRF", rpc: flush, args: []string{"headend-v6", "flush", "--yes"},
+			want: &v1.Headendv6FlushRequest{}},
+		{name: "list the global VRF", rpc: list, args: []string{"headend-v6", "list"},
+			want: &v1.Headendv6ListRequest{}},
 		{name: "flush every VRF", rpc: flush, args: []string{"headend-v6", "flush", "--yes", "--all-vrfs"},
 			want: &v1.Headendv6FlushRequest{AllVrfs: true}},
+		{name: "flush one VRF", rpc: flush, args: []string{"headend-v6", "flush", "--yes", "--vrf", "tenant-a"},
+			want: &v1.Headendv6FlushRequest{VrfName: "tenant-a"}},
 		{name: "list all VRFs", rpc: list, args: []string{"headend-v6", "list", "--all-vrfs"},
 			want: &v1.Headendv6ListRequest{AllVrfs: true}},
+		{name: "list one VRF", rpc: list, args: []string{"headend-v6", "list", "--vrf", "tenant-a"},
+			want: &v1.Headendv6ListRequest{VrfName: "tenant-a"}},
 	})
 
 	run := vinberoCLI(t, rpcs...)
@@ -59,7 +77,7 @@ func TestHeadendV6Commands(t *testing.T) {
 		{[]string{"headend-v6", "flush", "--yes"}, "Flushed 3 Headend v6 entries\n"},
 	})
 
-	out, _, err := run("headend-v6", "list")
+	out, _, err := run("headend-v6", "list", "--all-vrfs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,6 +85,17 @@ func TestHeadendV6Commands(t *testing.T) {
 		{"TRIGGER PREFIX": "2001:db8::/32", "VRF": "global", "MODE": "H_ENCAPS", "SRC ADDR": "fc00::1", "SEGMENTS": "fc00::a,fc00::b"},
 		{"TRIGGER PREFIX": "2001:db8:1::/48", "VRF": "tenant-a", "MODE": "", "SRC ADDR": "fc00::1", "SEGMENTS": "fc00::c"},
 		{"TRIGGER PREFIX": "2001:db8:2::/48", "VRF": "vrf_id=9", "MODE": "", "SRC ADDR": "fc00::1", "SEGMENTS": "fc00::d"},
+	})
+	checkJSON(t, run, list.resp.Headendv6S, "headend-v6", "list", "--all-vrfs")
+
+	// The default list is the global VRF, whose entries carry no VRF name.
+	list.resp = &v1.Headendv6ListResponse{Headendv6S: list.resp.Headendv6S[:1]}
+	out, _, err = run("headend-v6", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows(t, out, []map[string]string{
+		{"TRIGGER PREFIX": "2001:db8::/32", "VRF": "global", "MODE": "H_ENCAPS", "SRC ADDR": "fc00::1", "SEGMENTS": "fc00::a,fc00::b"},
 	})
 	checkJSON(t, run, list.resp.Headendv6S, "headend-v6", "list")
 }
@@ -167,11 +196,19 @@ func TestHeadendCreateReportsPerItemErrors(t *testing.T) {
 	}
 }
 
-// A mode the daemon would refuse is rejected before the request is sent.
+// A mode name the CLI does not know is rejected before the request is sent.
+// A numeric mode is not checked here: it may be a plugin slot, which only the
+// daemon can judge.
 func TestHeadendRejectsUnknownMode(t *testing.T) {
-	create := &rpc[v1.Headendv6CreateRequest, v1.Headendv6CreateResponse]{procedure: vinberov1connect.Headendv6ServiceHeadendv6CreateProcedure}
-	checkRejected(t, create, []rejectCase{
-		{name: "unknown mode", args: []string{"headend-v6", "create", "--trigger-prefix", "2001:db8::/32", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "H_BOGUS"}, wantErr: "unknown value"},
+	const wantErr = "unknown value: H_BOGUS "
+	checkRejected(t, &rpc[v1.Headendv4CreateRequest, v1.Headendv4CreateResponse]{procedure: vinberov1connect.Headendv4ServiceHeadendv4CreateProcedure}, []rejectCase{
+		{name: "v4", args: []string{"headend-v4", "create", "--trigger-prefix", "10.0.0.0/24", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "H_BOGUS"}, wantErr: wantErr},
+	})
+	checkRejected(t, &rpc[v1.Headendv6CreateRequest, v1.Headendv6CreateResponse]{procedure: vinberov1connect.Headendv6ServiceHeadendv6CreateProcedure}, []rejectCase{
+		{name: "v6", args: []string{"headend-v6", "create", "--trigger-prefix", "2001:db8::/32", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "H_BOGUS"}, wantErr: wantErr},
+	})
+	checkRejected(t, &rpc[v1.HeadendL2CreateRequest, v1.HeadendL2CreateResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2CreateProcedure}, []rejectCase{
+		{name: "l2", args: []string{"headend-l2", "create", "--interface", "eth1", "--vlan-id", "100", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "H_BOGUS"}, wantErr: wantErr},
 	})
 }
 
@@ -192,8 +229,7 @@ func TestHeadendCommandsFailWhenTheServerDoes(t *testing.T) {
 		&rpc[v1.HeadendL2FlushRequest, v1.HeadendL2FlushResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2FlushProcedure, err: err},
 		&rpc[v1.HeadendL2ListRequest, v1.HeadendL2ListResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2ListProcedure, err: err},
 	}
-	run := vinberoCLI(t, rpcs...)
-	for _, args := range [][]string{
+	checkFails(t, vinberoCLI(t, rpcs...), err, [][]string{
 		{"headend-v4", "create", "--trigger-prefix", "10.0.0.0/24", "--src-addr", "fc00::1", "--segments", "fc00::a"},
 		{"headend-v4", "delete", "--trigger-prefix", "10.0.0.0/24"},
 		{"headend-v4", "flush", "--yes"},
@@ -206,15 +242,11 @@ func TestHeadendCommandsFailWhenTheServerDoes(t *testing.T) {
 		{"headend-l2", "delete", "--interface", "eth1", "--vlan-id", "100"},
 		{"headend-l2", "flush", "--yes"},
 		{"headend-l2", "list"},
-	} {
-		if _, _, err := run(args...); err == nil {
-			t.Errorf("%v exited 0 after the RPC failed", args)
-		}
-	}
+	})
 }
 
 // Numeric flags whose value does not survive the narrowing to the request
-// field are refused before the command runs.
+// field are refused before the request is sent.
 func TestHeadendRejectsOutOfRangeFlags(t *testing.T) {
 	rpcs := []fakeRPC{
 		&rpc[v1.Headendv4CreateRequest, v1.Headendv4CreateResponse]{procedure: vinberov1connect.Headendv4ServiceHeadendv4CreateProcedure},
@@ -222,14 +254,12 @@ func TestHeadendRejectsOutOfRangeFlags(t *testing.T) {
 		&rpc[v1.HeadendL2CreateRequest, v1.HeadendL2CreateResponse]{procedure: vinberov1connect.HeadendL2ServiceHeadendL2CreateProcedure},
 	}
 	checkRejected(t, rpcs[0], []rejectCase{
-		{name: "v4 unknown mode", args: []string{"headend-v4", "create", "--trigger-prefix", "10.0.0.0/24", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "H_BOGUS"}, wantErr: "unknown value"},
 		{name: "v4 args-offset past 32 bits", args: []string{"headend-v4", "create", "--trigger-prefix", "10.0.0.0/24", "--src-addr", "fc00::1", "--segments", "fc00::a", "--args-offset", "4294967296"}, wantErr: "--args-offset"},
 	})
 	checkRejected(t, rpcs[1], []rejectCase{
 		{name: "v6 args-offset past 32 bits", args: []string{"headend-v6", "create", "--trigger-prefix", "2001:db8::/32", "--src-addr", "fc00::1", "--segments", "fc00::a", "--args-offset", "4294967296"}, wantErr: "--args-offset"},
 	})
 	checkRejected(t, rpcs[2], []rejectCase{
-		{name: "l2 unknown mode", args: []string{"headend-l2", "create", "--interface", "eth1", "--vlan-id", "100", "--src-addr", "fc00::1", "--segments", "fc00::a", "--mode", "H_BOGUS"}, wantErr: "unknown value"},
 		{name: "l2 vlan-id past 32 bits", args: []string{"headend-l2", "create", "--interface", "eth1", "--vlan-id", "4294967296", "--src-addr", "fc00::1", "--segments", "fc00::a"}, wantErr: "--vlan-id"},
 		{name: "l2 bd-id past 32 bits", args: []string{"headend-l2", "create", "--interface", "eth1", "--vlan-id", "100", "--src-addr", "fc00::1", "--segments", "fc00::a", "--bd-id", "4294967296"}, wantErr: "--bd-id"},
 	})

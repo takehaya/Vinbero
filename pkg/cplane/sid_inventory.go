@@ -169,7 +169,7 @@ func (r *sidRecord) check(version int) error {
 	if err := validateLocalSID(r.desired()); err != nil {
 		return err
 	}
-	if err := r.Locator.Validate(); err != nil {
+	if err := r.Locator.ValidateStored(); err != nil {
 		return err
 	}
 	if err := checkLocatorArgumentLen(r.Name, r.Locator, r.ArgumentLen); err != nil {

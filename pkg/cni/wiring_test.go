@@ -30,20 +30,30 @@ type recorder struct {
 	fail string
 	// down makes every vinberod RPC fail as an unreachable vinberod does;
 	// upAfter, when set, ends that after so many more RPCs. hangFor makes
-	// EnsureVRF, EnsureBridgeDomain, DeviceDetach and VrfAcRemove hang that
+	// VRFReady, EnsureVRF, EnsureBridgeDomain, DeviceDetach and VrfAcRemove hang that
 	// long (vinberod's RPC timeout), or until their context ends, and fail
 	// with DeadlineExceeded.
 	down    bool
 	upAfter int
 	hangFor time.Duration
 	// hangOnly, when set, limits hangFor to the RPCs it names
-	// ("vrf-create", "bd-verify", "device-detach", "ac-remove").
+	// ("vrf-show", "vrf-create", "bd-verify", "device-detach", "ac-remove").
 	hangOnly map[string]bool
+	// hangs counts the RPCs that hung; one whose context had ended before
+	// it started did not.
+	hangs int
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
-	// ipamDels are the owners IPAM DEL released, in order.
-	ipamDels []Owner
+	// vrfErr is what checking the VRF's device finds after vrfErrAfter
+	// checks, and vrfPorts whether the VRF has ports.
+	vrfErr                 error
+	vrfErrAfter, vrfChecks int
+	vrfPorts               bool
+	// ipamDels are the owners IPAM DEL released, in order, and
+	// ipamDelConfs the network configurations it read.
+	ipamDels     []Owner
+	ipamDelConfs []string
 	// slow delays the calls whose log line starts with a key, outside mu,
 	// so commands that run at once overlap there.
 	slow map[string]time.Duration
@@ -112,7 +122,27 @@ func (f fakeNet) DisablePodTxChecksum(ns, podIf string) error {
 func (f fakeNet) ConfigurePod(p PodConfig) error {
 	return f.r.do("pod %s %s routes=%v gw=%s", p.IfName, p.Address, p.Routes, p.GwMAC)
 }
-func (f fakeNet) EnslaveHost(hostIf, vrf string) error { return f.r.do("enslave %s %s", hostIf, vrf) }
+func (f fakeNet) EnslaveHost(hostIf, vrf string, _ uint32) error {
+	return f.r.do("enslave %s %s", hostIf, vrf)
+}
+
+// CheckVRF and HasPorts are not logged: most tests do not care.
+func (f fakeNet) CheckVRF(_ string, _, ifindex uint32) (err error) {
+	f.r.locked(func() {
+		f.r.vrfChecks++
+		if f.r.vrfErr != nil && f.r.vrfChecks > f.r.vrfErrAfter {
+			err = f.r.vrfErr
+		}
+	})
+	if ifindex != 7 {
+		return fmt.Errorf("the VRF's device checked with ifindex %d, not the one vinberod has", ifindex)
+	}
+	return err
+}
+func (f fakeNet) HasPorts(string) (used bool, err error) {
+	f.r.locked(func() { used = f.r.vrfPorts })
+	return used, nil
+}
 func (f fakeNet) AddHostRoute(h HostConfig) error {
 	return f.r.do("route-add %s table=%d %s lladdr=%s", h.Veth, h.TableID, h.PodIP, h.PodMAC)
 }
@@ -137,17 +167,38 @@ func (f fakeNet) HostLinks() (map[string]struct{}, error) {
 	})
 	return out, nil
 }
+func (f fakeNet) HasHostLink(name string) (there bool, err error) {
+	f.r.locked(func() { there = f.r.links[name] })
+	return there, nil
+}
 func (f fakeNet) CheckPod(p PodConfig) error {
 	return f.r.do("check-pod %s %s txcsum-off=%v", p.IfName, p.Address, p.TxChecksumOff)
 }
 func (f fakeNet) CheckHost(h HostConfig) error { return f.r.do("check-host %s %s", h.Veth, h.PodIP) }
 
-func (f fakeNet) LinkUp(ifname string) error { return f.r.do("link-up %s", ifname) }
+func (f fakeNet) LinkUp(ifname string) error   { return f.r.do("link-up %s", ifname) }
+func (f fakeNet) LinkDown(ifname string) error { return f.r.do("link-down %s", ifname) }
+func (f fakeNet) ForwardReservedGroups(hostIf string) error {
+	return f.r.do("fwd-groups %s", hostIf)
+}
 func (f fakeNet) ConfigurePodL2(p PodL2Config) error {
 	return f.r.do("pod-l2 %s %s", p.IfName, p.Address)
 }
-func (f fakeNet) HardenBridge(bridge string) error         { return f.r.do("harden %s", bridge) }
-func (f fakeNet) CheckBridgeHardening(bridge string) error { return f.r.do("check-harden %s", bridge) }
+func (f fakeNet) HardenBridge(bridge string, ifindex uint32) error {
+	return f.r.do("harden %s%s", bridge, bridgeIndex(ifindex))
+}
+func (f fakeNet) CheckBridgeHardening(bridge string, ifindex uint32) error {
+	return f.r.do("check-harden %s%s", bridge, bridgeIndex(ifindex))
+}
+
+// bridgeIndex is how the fakes record the ifindex of the bridge vinberod
+// has: nothing for 0.
+func bridgeIndex(ifindex uint32) string {
+	if ifindex == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" ifindex %d", ifindex)
+}
 func (f fakeNet) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	return f.r.do("fdb-add %s %s", hostIf, mac)
 }
@@ -179,12 +230,15 @@ func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result,
 	ipn.IP, _, _ = net.ParseCIDR(f.ip)
 	return &current.Result{IPs: []*current.IPConfig{{Address: *ipn}}}, nil
 }
-func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte, owner Owner) error {
+func (f fakeIPAM) Del(_ context.Context, typ string, conf []byte, owner Owner) error {
 	time.Sleep(f.delDelay)
 	if err := f.r.do("ipam-del %s", typ); err != nil {
 		return err
 	}
-	f.r.locked(func() { f.r.ipamDels = append(f.r.ipamDels, owner) })
+	f.r.locked(func() {
+		f.r.ipamDels = append(f.r.ipamDels, owner)
+		f.r.ipamDelConfs = append(f.r.ipamDelConfs, string(conf))
+	})
 	return nil
 }
 func (f fakeIPAM) Check(_ context.Context, typ string, _ []byte) error {
@@ -210,15 +264,50 @@ type fakeDaemon struct {
 	circuits map[string]uint32
 	// keepsAC answers VrfAcAdd as a vinberod without remove_with_interface.
 	keepsAC bool
+	// ready: the VRF and its binding are there; known: the VRF is, without
+	// a device.
+	ready, known bool
+	// ifindexOf, when set, finds the device EnsureVRF answers with, for tests
+	// with a VRF in the kernel.
+	ifindexOf func(vrf string) uint32
+	// bindErr, when set, is EnsureBinding's answer.
+	bindErr error
+	// bridgeIfindex is the ifindex EnsureBridgeDomain answers with.
+	bridgeIfindex uint32
 }
 
-func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) error {
-	if err := f.r.hang(ctx, "vrf-create"); err != nil {
-		return err
+// VRFReady and BindingReady find nothing, unless ready is set, so ADDs go on
+// to EnsureVRF and EnsureBinding.
+func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (uint32, error) {
+	if err := f.r.hang(ctx, "vrf-show"); err != nil {
+		return 0, err
 	}
-	return f.r.do("rpc vrf-create %s %d", name, table)
+	var ifindex uint32
+	if f.ready {
+		ifindex = 7
+	}
+	return ifindex, f.r.do("rpc vrf-show %s", name)
+}
+func (f *fakeDaemon) BindingReady(_ context.Context, b Binding) (bool, error) {
+	return f.ready, f.r.do("rpc vrf-bgp-list %s", b.VRF)
+}
+func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) (uint32, bool, error) {
+	if err := f.r.hang(ctx, "vrf-create"); err != nil {
+		return 0, false, err
+	}
+	ifindex := uint32(7)
+	if f.ifindexOf != nil {
+		ifindex = f.ifindexOf(name)
+	}
+	return ifindex, !f.known, f.r.do("rpc vrf-create %s %d", name, table)
+}
+func (f *fakeDaemon) DeleteVRF(_ context.Context, name string) error {
+	return f.r.do("rpc vrf-delete %s", name)
 }
 func (f *fakeDaemon) EnsureBinding(_ context.Context, b Binding) error {
+	if f.bindErr != nil {
+		return f.bindErr
+	}
 	return f.r.do("rpc vrf-bgp-bind %s %s %s", b.VRF, b.RD, b.Locator)
 }
 func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) (bool, error) {
@@ -237,6 +326,9 @@ func (f *fakeDaemon) RemoveAC(ctx context.Context, vrf, ifname string) error {
 func (r *recorder) hang(ctx context.Context, rpc string) error {
 	if r.hangFor == 0 || (r.hangOnly != nil && !r.hangOnly[rpc]) {
 		return nil
+	}
+	if ctx.Err() == nil {
+		r.locked(func() { r.hangs++ })
 	}
 	select {
 	case <-ctx.Done():
@@ -264,11 +356,11 @@ func (f *fakeDaemon) DeviceAttached(_ context.Context, ifname string) (bool, err
 	f.r.locked(func() { attached = f.attached[ifname] })
 	return attached, err
 }
-func (f *fakeDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
+func (f *fakeDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) (uint32, error) {
 	if err := f.r.hang(ctx, "bd-verify"); err != nil {
-		return err
+		return 0, err
 	}
-	return f.r.do("rpc bd-verify %s %s %d", vrf, bridge, bdID)
+	return f.bridgeIfindex, f.r.do("rpc bd-verify %s %s %d", vrf, bridge, bdID)
 }
 func (f *fakeDaemon) AddBridgeMember(_ context.Context, vrf, ifname string) error {
 	return f.r.do("rpc bridge-member-add %s %s", vrf, ifname)
@@ -336,6 +428,7 @@ func TestAddWiresInOrder(t *testing.T) {
 		"veth /var/run/netns/c1 net1 " + host + " mtu=1436",
 		"pod-txcsum-off /var/run/netns/c1 net1",
 		"pod net1 10.100.1.5 routes=[10.100.0.0/16] gw=02:00:00:00:00:01",
+		"rpc vrf-show tenant-a",
 		"rpc vrf-create tenant-a 100",
 		"rpc vrf-bgp-bind tenant-a 65000:100 LOC1",
 		"enslave " + host + " tenant-a",
@@ -474,18 +567,18 @@ func TestDelIsIdempotent(t *testing.T) {
 		t.Error("record left after DEL")
 	}
 
-	// A second DEL (and a DEL without netns) has no record: it still
-	// undoes the derived veth and the IPAM lease, without a route.
+	// A second DEL (and a DEL without netns) has no record and finds no
+	// veth: it releases the IPAM lease and asks vinberod once to forget
+	// the veth.
 	r.calls = nil
 	args.Netns = ""
 	if err := p.Del(args); err != nil {
 		t.Fatal(err)
 	}
 	want = []string{
+		"ipam-del host-local",
 		"rpc device-detach " + host,
 		"rpc ac-remove tenant-a " + host,
-		"veth-del " + host,
-		"ipam-del host-local",
 	}
 	if !slices.Equal(r.calls, want) {
 		t.Errorf("repeated DEL calls = %v, want %v", r.calls, want)

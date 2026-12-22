@@ -45,9 +45,12 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 	if _, ok := m.GetBridgeByName(bridge); !ok {
 		return fmt.Errorf("bridge %s is not managed", bridge)
 	}
-	br, err := netlink.LinkByName(bridge)
+	br, err := bridgeLink(bridge)
 	if err != nil {
-		return fmt.Errorf("bridge %s lookup: %w", bridge, err)
+		return err
+	}
+	if br == nil {
+		return fmt.Errorf("bridge %s: there is no bridge device of that name", bridge)
 	}
 	port, err := netlink.LinkByName(member)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
@@ -66,6 +69,9 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 			e.RuntimeMembers = append(e.RuntimeMembers, member)
 		}
 	}
+	// The port had no master, but a device it was released from behind
+	// Vinbero's back may still record it.
+	m.dropFromOthersLocked(bridge, []memberPort{{name: member, link: port}})
 	// Persist even when nothing changed, so a retry after a failed write
 	// does not report success with the member still missing on disk.
 	g := m.stageLocked()
@@ -77,38 +83,77 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 	return nil
 }
 
-// RemoveBridgeMember releases a port from a managed bridge and drops it from
-// the bridge's members, whether it was declared at attach time or added at
-// runtime. A port that is gone, or no longer enslaved to this bridge, only
-// loses its state entry; removing a port that is not a member succeeds. A
-// port that goes after its lookup (a pod's veth, which the kernel removes a
-// moment after the pod's network namespace) is gone too: the kernel answers
-// the release with ENODEV.
-func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
-	if _, ok := m.GetBridgeByName(bridge); !ok {
-		return fmt.Errorf("bridge %s is not managed", bridge)
+// bridgeLink returns the bridge device of the name, or nil when there is
+// none: no link has the name, or one that is no bridge took it after the
+// bridge was deleted (DeleteBridge leaves that one alone too).
+func bridgeLink(name string) (netlink.Link, error) {
+	l, err := netlink.LinkByName(name)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return nil, nil
 	}
-	br, err := netlink.LinkByName(bridge)
 	if err != nil {
-		return fmt.Errorf("bridge %s lookup: %w", bridge, err)
+		return nil, fmt.Errorf("bridge %s lookup: %w", name, err)
 	}
+	if _, ok := l.(*netlink.Bridge); !ok {
+		return nil, nil
+	}
+	return l, nil
+}
+
+// releasePort looks up member, releases it from br when br is non-nil and
+// holds it, and returns all names of the port so recorded altnames are
+// dropped with it. A port that is gone returns just [member].
+func (m *ResourceManager) releasePort(br netlink.Link, member string) ([]string, error) {
 	lookup := netlink.LinkByName
 	if m.memberByName != nil {
 		lookup = m.memberByName
 	}
+	names := []string{member}
 	port, err := lookup(member)
-	switch {
-	case err == nil:
-		if port.Attrs().MasterIndex == br.Attrs().Index {
-			if err := netlink.LinkSetNoMaster(port); err != nil && !errors.Is(err, unix.ENODEV) {
-				return fmt.Errorf("release %s from %s: %w", member, bridge, err)
-			}
-		}
-	case errors.As(err, &netlink.LinkNotFoundError{}):
-	default:
-		return fmt.Errorf("member %s lookup: %w", member, err)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return names, nil
 	}
-	isMember := func(n string) bool { return n == member }
+	if err != nil {
+		return nil, fmt.Errorf("member %s lookup: %w", member, err)
+	}
+	names = memberPort{name: member, link: port}.names()
+	if br == nil || port.Attrs().MasterIndex != br.Attrs().Index {
+		return names, nil
+	}
+	if err := netlink.LinkSetNoMaster(port); err != nil && !errors.Is(err, unix.ENODEV) {
+		return nil, fmt.Errorf("release %s from %s: %w", member, br.Attrs().Name, err)
+	}
+	return names, nil
+}
+
+// RemoveBridgeMember releases a port from a managed bridge and drops it from
+// the bridge's members, whether it was declared at attach time or added at
+// runtime. A port that is gone, or no longer enslaved to this bridge, only
+// loses its state entry; removing a port that is not a member succeeds. A
+// recorded altname of the port goes with it, or the next attach would put
+// the port back. A port that goes after its lookup (a pod's veth, which the
+// kernel removes a moment after the pod's network namespace) is gone too:
+// the kernel answers the release with ENODEV. A bridge device that is gone
+// has no ports left, so its members only lose their state entries too; that
+// includes a bridge DeleteBridge removed and could not save the removal of,
+// which is not managed any more while its VRF still names it.
+func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
+	_, managed := m.GetBridgeByName(bridge)
+	br, err := bridgeLink(bridge)
+	if err != nil {
+		return err
+	}
+	if br != nil && !managed {
+		return fmt.Errorf("bridge %s is not managed", bridge)
+	}
+	names := []string{member}
+	if managed {
+		names, err = m.releasePort(br, member)
+		if err != nil {
+			return err
+		}
+	}
+	isMember := func(n string) bool { return slices.Contains(names, n) }
 	m.mu.Lock()
 	for i := range m.state.Bridges {
 		e := &m.state.Bridges[i]
@@ -124,6 +169,35 @@ func (m *ResourceManager) RemoveBridgeMember(bridge, member string) error {
 	}
 	m.logger.Info("Removed bridge member", zap.String("bridge", bridge), zap.String("member", member))
 	return nil
+}
+
+// EnslavedRuntimeMembers returns the members added to a managed bridge at
+// runtime (AddBridgeMember: a workload's veth) that are still its ports. A
+// runtime member that is gone, or now enslaved elsewhere, is left out: it
+// carries no traffic of the bridge any more.
+func (m *ResourceManager) EnslavedRuntimeMembers(bridge string) ([]string, error) {
+	mb, ok := m.GetBridgeByName(bridge)
+	if !ok || len(mb.RuntimeMembers) == 0 {
+		return nil, nil
+	}
+	br, err := bridgeLink(bridge)
+	if err != nil || br == nil {
+		return nil, err
+	}
+	var out []string
+	for _, member := range mb.RuntimeMembers {
+		port, err := netlink.LinkByName(member)
+		if errors.As(err, &netlink.LinkNotFoundError{}) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("member %s lookup: %w", member, err)
+		}
+		if port.Attrs().MasterIndex == br.Attrs().Index {
+			out = append(out, member)
+		}
+	}
+	return out, nil
 }
 
 // enslaveRuntimeMembers re-enslaves a reconciled bridge's runtime members

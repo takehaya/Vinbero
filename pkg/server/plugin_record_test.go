@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -294,6 +295,148 @@ func TestPluginRegisterFailurePointsKeepTheInvariant(t *testing.T) {
 			}
 		})
 	}
+}
+
+// net/http recovers from a panic in a handler. A loader that panics before it
+// changes the slot must leave the record as it was, like one that returns an
+// error. From the change on, the slot may hold the new program, and neither
+// record is right: the next start must load nothing.
+func TestPluginRegisterPanicKeepsTheInvariant(t *testing.T) {
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	const slot = 32
+	// A is in the slot, and registering B panics. B is A's ELF with a byte
+	// more, which the parser ignores, so that the two have other digests.
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	reqB := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end",
+		BpfElf: append(slices.Clip(elf), 0)}
+	for _, tc := range []struct {
+		name        string
+		slotWritten bool
+		wantLoads   int
+	}{
+		{"before the slot changes", false, 1},
+		{"while the slot changes", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+			s.SetRecordDir(dir)
+			// Registering A changes the slot, as load does, which leaves the
+			// mark set: B's registration has to start from a clear one.
+			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+				s.slotWritten = true
+				return nil
+			}
+			if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
+				t.Fatal(err)
+			}
+
+			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+				if tc.slotWritten {
+					s.slotWritten = true
+				}
+				panic("loader")
+			}
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Error("the panic was swallowed")
+					}
+				}()
+				_, _ = s.PluginRegister(context.Background(), connect.NewRequest(reqB))
+			}()
+
+			loads := 0
+			next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+			next.SetRecordDir(dir)
+			next.loadFn = func(msg *v1.PluginRegisterRequest, _ *ebpf.CollectionSpec) error {
+				loads++
+				if !bytes.Equal(msg.BpfElf, req.BpfElf) {
+					t.Error("the next start loads B, which never was in the slot")
+				}
+				return nil
+			}
+			next.RestoreRecorded()
+			if loads != tc.wantLoads {
+				t.Errorf("the next start loads %d programs, want %d", loads, tc.wantLoads)
+			}
+
+			// The slot lock was released, and the slot can be registered again.
+			s.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error { return nil }
+			if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
+				t.Errorf("register after the panic: %v", err)
+			}
+		})
+	}
+}
+
+// The same with the real loader: the hook that runs after the slot has changed
+// panics, so the slot holds a program the old record does not name.
+func TestPluginRegisterPanicAfterSlotChangeBPF(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root for BPF_PROG_LOAD")
+	}
+	elf, err := os.ReadFile(recordFixture)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-end")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatalf("ReadCollection: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mapOps := bpf.NewMapOperations(objs)
+	dir := t.TempDir()
+	s := NewPluginServer(mapOps, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	s.SetRecordDir(dir)
+	const slot = 34
+	req := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end", BpfElf: elf}
+	if _, err := s.PluginRegister(context.Background(), connect.NewRequest(req)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	idA, err := slotProgram(objs, slot)
+	if err != nil || idA == 0 {
+		t.Fatalf("A is not in the slot: %d, %v", idA, err)
+	}
+
+	mapOps.SetEndpointSlotHooks(func(uint32) { panic("hook") }, nil)
+	reqB := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot, Program: "plugin_end",
+		BpfElf: append(slices.Clip(elf), 0)}
+	func() {
+		defer func() {
+			if r := recover(); r != "hook" {
+				t.Errorf("recovered %v, want the hook's panic", r)
+			}
+		}()
+		_, _ = s.PluginRegister(context.Background(), connect.NewRequest(reqB))
+	}()
+	if idB, err := slotProgram(objs, slot); err != nil || idB == 0 || idB == idA {
+		t.Fatalf("the slot holds %d (A was %d), want B: %v", idB, idA, err)
+	}
+	// The slot holds B, which the registry never described: it must not go
+	// on listing A, nor encode the slot's aux with A's type.
+	for _, e := range s.SnapshotEntries(bpf.MapTypeEndpoint) {
+		if e.Slot == slot {
+			t.Errorf("the slot is still listed as %q after the panic", e.Program)
+		}
+	}
+
+	next := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	next.SetRecordDir(dir)
+	next.loadFn = func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error {
+		t.Error("the next start loads a program")
+		return nil
+	}
+	next.RestoreRecorded()
 }
 
 // A recorded program that cannot be loaded leaves its slot empty and its

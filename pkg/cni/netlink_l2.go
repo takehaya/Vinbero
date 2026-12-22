@@ -19,14 +19,17 @@ import (
 // bridge's MAC. With forwarding on (Vinbero needs it for the underlay), a
 // frame a pod addresses to another PE's SID would be routed out and decapsulated
 // into another tenant, and an IPv4/UDP packet could reach a node service or a
-// MUP headend. bridgeHardening closes that path for both families. None of
-// these settings touch the L2 data path: the host veth's XDP program runs
-// before the stack, the decap redirect is L2 transmit (not IP input), and
-// FDB learning is L2, so pod-to-pod forwarding is unaffected.
+// MUP headend. bridgeHardening closes that path for both families, but for
+// what the kernel accepts without a valid source: that, and everything else
+// the bridge would hand to the stack, is dropped before it (dropBridgeInput).
+// None of these settings touch the L2 data path: the host veth's XDP program
+// runs before the stack, the decap redirect is L2 transmit (not IP input),
+// and FDB learning is L2, so pod-to-pod forwarding is unaffected.
 //
-// Each setting is the interface-scoped value; where the kernel takes the
-// maximum of conf/all and conf/<bridge> (rp_filter, arp_ignore), setting the
-// interface value is enough regardless of conf/all.
+// Each setting is the interface-scoped value. For rp_filter and arp_ignore
+// the kernel takes the maximum of conf/all and conf/<bridge>: conf/all
+// rp_filter=2 (a common default) makes the check loose whatever is set here,
+// and the drop is what holds.
 type sysctlSetting struct {
 	// path is the /proc/sys path with one %s for the bridge name.
 	path string
@@ -44,7 +47,7 @@ func bridgeHardening() []sysctlSetting {
 		{"/proc/sys/net/ipv4/conf/%s/forwarding", "0", false,
 			"do not forward IPv4 packets received on the bridge"},
 		{"/proc/sys/net/ipv4/conf/%s/rp_filter", "1", false,
-			"strict reverse-path: the bridge has no route back to a pod source, so local delivery, forwarding and broadcast from pods fail source validation"},
+			"strict reverse-path: the bridge has no route back to a pod source, so packets from a pod's address fail source validation"},
 		{"/proc/sys/net/ipv4/conf/%s/arp_ignore", "8", false,
 			"never answer ARP for a local address on the bridge"},
 		{"/proc/sys/net/ipv4/conf/%s/accept_local", "0", false,
@@ -66,9 +69,33 @@ func readSysctl(path string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-func (kernelNetops) HardenBridge(bridge string) error {
-	if _, err := netlink.LinkByName(bridge); err != nil {
-		return fmt.Errorf("bridge %s: %w", bridge, err)
+// bridgeDevice returns the bridge of the name. vinberod answers for it from
+// its records, so another device may have taken the name: hardening that one
+// would cut it off. A bridge made again under the name (another ifindex than
+// vinberod's, unless that is 0) is refused too: vinberod's FDB watch and the
+// End.DT2U/DT2M SIDs still point to the old one, so with tc BUM the pod's
+// MAC may not be advertised and frames from other nodes may not reach it.
+func bridgeDevice(name string, ifindex uint32) (netlink.Link, error) {
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		return nil, fmt.Errorf("bridge %s: %w", name, err)
+	}
+	if _, ok := l.(*netlink.Bridge); !ok {
+		return nil, fmt.Errorf("bridge %s: the device of that name is a %s, not a bridge", name, l.Type())
+	}
+	if ifindex != 0 && uint32(l.Attrs().Index) != ifindex {
+		return nil, fmt.Errorf("bridge %s: it was made again outside Vinbero (ifindex %d, vinberod has %d); restart vinberod, which still watches and redirects to the old one", name, l.Attrs().Index, ifindex)
+	}
+	return l, nil
+}
+
+func (kernelNetops) HardenBridge(bridge string, ifindex uint32) error {
+	br, err := bridgeDevice(bridge, ifindex)
+	if err != nil {
+		return err
+	}
+	if err := dropBridgeInput(br); err != nil {
+		return fmt.Errorf("harden bridge %s (drop what it hands to the node's stack): %w", bridge, err)
 	}
 	for _, s := range bridgeHardening() {
 		path := fmt.Sprintf(s.path, bridge)
@@ -84,9 +111,15 @@ func (kernelNetops) HardenBridge(bridge string) error {
 	return nil
 }
 
-func (kernelNetops) CheckBridgeHardening(bridge string) error {
-	if _, err := netlink.LinkByName(bridge); err != nil {
-		return fmt.Errorf("bridge %s: %w", bridge, err)
+func (kernelNetops) CheckBridgeHardening(bridge string, ifindex uint32) error {
+	br, err := bridgeDevice(bridge, ifindex)
+	if err != nil {
+		return err
+	}
+	if dropped, err := bridgeInputDropped(br); err != nil {
+		return err
+	} else if !dropped {
+		return fmt.Errorf("bridge %s is missing the tc filter %s that drops what it hands to the node's stack", bridge, inputDropName)
 	}
 	for _, s := range bridgeHardening() {
 		path := fmt.Sprintf(s.path, bridge)
@@ -115,6 +148,23 @@ func (kernelNetops) LinkUp(ifname string) error {
 	return netlink.LinkSetUp(l)
 }
 
+// LinkDown takes the host veth down, so nothing the pod sends is received
+// any more. One that is gone is down, and a device that is no veth is not the
+// one ADD created (DeleteVeth).
+func (k kernelNetops) LinkDown(ifname string) error {
+	l, err := k.hostLink(ifname)
+	if err == nil {
+		if _, ok := l.(*netlink.Veth); !ok {
+			return nil
+		}
+		err = netlink.LinkSetDown(l)
+	}
+	if err != nil && !linkGone(err) {
+		return fmt.Errorf("set %s down: %w", ifname, err)
+	}
+	return nil
+}
+
 func (kernelNetops) ConfigurePodL2(p PodL2Config) error {
 	pod, closeNS, err := openNetns(p.Netns)
 	if err != nil {
@@ -125,12 +175,43 @@ func (kernelNetops) ConfigurePodL2(p PodL2Config) error {
 	if err != nil {
 		return err
 	}
+	if err := refuseRoutedPrefix(pod, link, p.Address.Masked()); err != nil {
+		return err
+	}
 	// The whole prefix on-link: pods of the bridge domain reach each other
 	// with ordinary ARP/ND, no gateway.
 	if err := pod.AddrReplace(link, &netlink.Addr{IPNet: prefixToIPNet(p.Address)}); err != nil {
 		return fmt.Errorf("address %s on %s: %w", p.Address, p.IfName, err)
 	}
 	return pod.LinkSetUp(link)
+}
+
+// refuseRoutedPrefix refuses an on-link prefix the pod already reaches over
+// another interface. The kernel would add a second connected route behind
+// the first, and the pod's traffic for this network would leave through the
+// other one.
+func refuseRoutedPrefix(pod *netlink.Handle, link netlink.Link, prefix netip.Prefix) error {
+	routes, err := pod.RouteListFiltered(unix.AF_INET, &netlink.Route{Dst: prefixToIPNet(prefix)}, netlink.RT_FILTER_DST)
+	if err != nil {
+		return fmt.Errorf("list the pod's routes to %s: %w", prefix, err)
+	}
+	for _, r := range routes {
+		// The connected route will have metric 0: it goes before a blackhole
+		// or unreachable route with a higher one, but behind one with 0.
+		fallback := r.Type != unix.RTN_UNICAST && r.Priority != 0
+		if r.LinkIndex == link.Attrs().Index || fallback {
+			continue
+		}
+		if r.Type != unix.RTN_UNICAST {
+			return fmt.Errorf("the pod has a route with metric 0 that drops %s (%s); it would stay ahead of the network's own", prefix, r)
+		}
+		dev := fmt.Sprintf("ifindex %d", r.LinkIndex)
+		if l, err := pod.LinkByIndex(r.LinkIndex); err == nil {
+			dev = l.Attrs().Name
+		}
+		return fmt.Errorf("the pod already routes %s through %s; a pod cannot join two networks with the same subnet", prefix, dev)
+	}
+	return nil
 }
 
 func (kernelNetops) CheckPodL2(p PodL2Config) error {
@@ -181,6 +262,16 @@ func (kernelNetops) CheckL2Host(hostIf, bridge string) error {
 	if host.Attrs().MasterIndex != br.Attrs().Index {
 		return fmt.Errorf("host veth %s is not a member of bridge %s", hostIf, bridge)
 	}
+	if host.Attrs().Flags&net.FlagUp == 0 {
+		return fmt.Errorf("host veth %s is down", hostIf)
+	}
+	mask, err := groupFwdMask(host)
+	if err != nil {
+		return err
+	}
+	if mask != reservedGroups {
+		return fmt.Errorf("host veth %s has group_fwd_mask %#x, want %#x: the bridge leaves frames to reserved group addresses to the node's stack", hostIf, mask, reservedGroups)
+	}
 	return nil
 }
 
@@ -207,6 +298,11 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	if err != nil {
 		return err
 	}
+	// Sticky: a frame another port sends with the pod's MAC as its source
+	// does not move the entry to that port. A moved entry would stay, and
+	// stay advertised, after DEL removed the pod's port, which finds no
+	// entry on it to remove.
+	n.Flags |= netlink.NTF_STICKY
 	// Replace, not append: a retried ADD must not leave two FDB entries for
 	// the same MAC. A static entry on a bridge port (not the port's own
 	// MAC) is synced to fdb_map and advertised as RT2 by the FDB watcher.
@@ -218,7 +314,9 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 
 // DelStaticFDB removes the pod's static FDB entry. It goes with the port,
 // so a host veth that is gone, before or during the call, leaves nothing to
-// remove (linkGone).
+// remove (linkGone). A host veth that is not a bridge port (an ADD that
+// failed before it joined the bridge) has no entry either: the kernel
+// answers EOPNOTSUPP there.
 func (k kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	n, _, err := fdbNeigh(k.hostLink, hostIf, mac)
 	if linkGone(err) {
@@ -227,7 +325,7 @@ func (k kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	if err != nil {
 		return err
 	}
-	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) && !linkGone(err) {
+	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EOPNOTSUPP) && !linkGone(err) {
 		return fmt.Errorf("delete static fdb %s dev %s: %w", mac, hostIf, err)
 	}
 	return nil

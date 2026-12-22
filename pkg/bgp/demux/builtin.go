@@ -1,6 +1,7 @@
 package demux
 
 import (
+	"net/netip"
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -45,21 +46,36 @@ func (d *Demux) newBuiltinView(h bgp.RouteHandler) *builtinView {
 	return &builtinView{state: state, handler: h, claimed: d.routeClaimed}
 }
 
-// vpnPlacement is the VRFs the built-in applier places a VPN path in, and
-// false when that is unknown: another family, or no resolver installed.
+// vpnPlacement is the VRFs the built-in applier places a VPN or EVPN RT5 path
+// in, and false when that is unknown: another family, or no resolver installed.
 func (d *Demux) vpnPlacement(ev bgp.RouteEvent) ([]uint32, bool) {
 	d.mu.RLock()
-	resolve := d.importVRFs
+	resolveVPN := d.importVRFs
+	resolveEVPNL3 := d.evpnL3ImportVRFs
 	d.mu.RUnlock()
-	if ev.VPN == nil || resolve == nil {
-		return nil, false
+	if ev.VPN != nil && resolveVPN != nil {
+		return resolveVPN(ev.VPN), true
 	}
-	return resolve(ev.VPN), true
+	if ev.EVPN != nil && ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix && resolveEVPNL3 != nil {
+		return resolveEVPNL3(ev.EVPN), true
+	}
+	return nil, false
 }
 
 func forwardingKey(ev bgp.RouteEvent) string {
 	if ev.VPN != nil {
 		return join("vpn-prefix", string(ev.Family), ev.VPN.Prefix)
+	}
+	if ev.EVPN != nil && ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
+		if pfx, err := netip.ParsePrefix(ev.EVPN.Prefix); err == nil {
+			addr := pfx.Addr().Unmap()
+			fam := bgp.FamilyVPNv6
+			if addr.Is4() {
+				fam = bgp.FamilyVPNv4
+			}
+			norm := netip.PrefixFrom(addr, pfx.Bits()).Masked().String()
+			return join("vpn-prefix", string(fam), norm)
+		}
 	}
 	return nlriKey(ev)
 }
