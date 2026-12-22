@@ -258,6 +258,80 @@ func TestStoredDelegationLeavesDiscoveryRoutes(t *testing.T) {
 	}
 }
 
+// A stored policy with EVPN delegation on an invalid bridge domain (0 or
+// above 65535) delegates nothing: EVPN RT5 routes resolve with bridge domain 0,
+// so treating 0 as a valid bridge domain would withhold L3 EVPN routes from
+// the built-in applier. Forgetting a stored policy whose only delegation fields
+// are non-delegable also leaves the built-in appliers alone (no refresh).
+func TestStoredDelegationIgnoresInvalidTargetsAndForgetLeavesBuiltinsAlone(t *testing.T) {
+	evpnRT5Target := func(bgp.RouteEvent) (string, uint16, bool) { return "tenant-vrf", 0, true }
+	evpnRoute := evpnPolicyPath(t, false, "65000:7", 7, "02:00:00:00:00:01", "2001:db8::1", "fd00:2::1")
+
+	for _, tc := range []struct {
+		name   string
+		change func(*v1.CplaneInputContext)
+		reason string
+	}{
+		{
+			name: "evpn bridge domain zero",
+			change: func(c *v1.CplaneInputContext) {
+				c.DelegateMupTypes, c.DelegateEvpn, c.BridgeDomain = nil, true, 0
+			},
+			reason: "needs a bridge domain",
+		},
+		{
+			name: "evpn bridge domain out of range",
+			change: func(c *v1.CplaneInputContext) {
+				c.DelegateMupTypes, c.DelegateEvpn, c.BridgeDomain = nil, true, 65536
+			},
+			reason: "needs a bridge domain",
+		},
+		{
+			name: "only discovery MUP types",
+			change: func(c *v1.CplaneInputContext) {
+				c.DelegateMupTypes, c.DelegateEvpn, c.BridgeDomain = []uint32{1, 2}, false, 0
+			},
+			reason: "only MUP ST1/ST2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := compositionPolicy()
+			tc.change(raw.Contexts[0])
+			stored := storedDelegation(raw)
+			if stored.hasDelegation() {
+				t.Fatalf("storedDelegation.hasDelegation() = true, want false")
+			}
+			if stored.delegates(evpnRoute, evpnRT5Target) {
+				t.Fatalf("storedDelegation delegated an EVPN route resolved with bd=0")
+			}
+
+			store := newTestStore(t)
+			reg := delegatingRegistration(t)
+			tc.change(reg.Input.Contexts[0])
+			if err := store.Save(reg); err != nil {
+				t.Fatal(err)
+			}
+			r := startDelegationDaemon(t, store)
+			if err := r.m.Restore(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if un := r.m.Unrestored(); len(un) != 1 || !strings.Contains(un[0].Reason, tc.reason) {
+				t.Fatalf("unrestored = %+v, want reason containing %q", un, tc.reason)
+			}
+			r.feed.emit(mupFixture(t)[2])
+			if r.installed != 1 {
+				t.Fatalf("setup: built-in received route %d times, want 1", r.installed)
+			}
+			if err := r.m.Forget(reg.Name); err != nil {
+				t.Fatal(err)
+			}
+			if r.installed != 1 {
+				t.Fatalf("after forget: built-in received route %d times, want 1 (no refresh)", r.installed)
+			}
+		})
+	}
+}
+
 // A manifest that could only be read after the manager was built has its
 // delegation reserved by the restore. A damaged context in it is skipped, also
 // when another plugin asks for a delegation.

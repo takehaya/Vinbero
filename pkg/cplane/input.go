@@ -293,7 +293,7 @@ func parseInputContext(c *v1.CplaneInputContext, families []bgp.Family) (inputCo
 	if len(c.DelegateMupTypes) > 0 && !familySet["mup_ipv4"] && !familySet["mup_ipv6"] {
 		return inputContext{}, fmt.Errorf("input %q: MUP delegation without MUP input", c.Name)
 	}
-	if c.DelegateEvpn && (c.BridgeDomain == 0 || c.BridgeDomain > 65535 || !familySet["evpn"]) {
+	if c.DelegateEvpn && (!delegableBridgeDomain(c.BridgeDomain) || !familySet["evpn"]) {
 		return inputContext{}, fmt.Errorf("input %q: EVPN delegation needs a bridge domain and EVPN grant", c.Name)
 	}
 	return ctx, nil
@@ -612,7 +612,8 @@ type delegationSource interface {
 // contextDelegates reports whether a context keeps routes away from the built-in
 // appliers.
 func contextDelegates(c *v1.CplaneInputContext) bool {
-	return len(c.GetDelegateMupTypes()) > 0 || c.GetDelegateEvpn()
+	return (c.GetDelegateEvpn() && delegableBridgeDomain(c.GetBridgeDomain())) ||
+		slices.ContainsFunc(c.GetDelegateMupTypes(), delegableMUPType)
 }
 
 func (p *inputPolicy) hasDelegation() bool {
@@ -653,7 +654,7 @@ func (p *inputPolicy) delegates(ev bgp.RouteEvent, target func(bgp.RouteEvent) (
 // target resolves the route's bridge domain, and is asked only when the event
 // carries EVPN data and the context delegates EVPN.
 func (c *inputContext) delegatesEVPN(ev bgp.RouteEvent, target func(bgp.RouteEvent) (string, uint16, bool)) bool {
-	if ev.EVPN == nil || !c.spec.DelegateEvpn {
+	if ev.EVPN == nil || !c.spec.DelegateEvpn || !delegableBridgeDomain(c.spec.BridgeDomain) {
 		return false
 	}
 	_, bd, ok := target(ev)
@@ -826,6 +827,9 @@ func storedDelegation(raw *v1.CplaneInputPolicy) *inputPolicy {
 		}
 		c = proto.Clone(c).(*v1.CplaneInputContext)
 		c.DelegateMupTypes = slices.DeleteFunc(c.DelegateMupTypes, func(t uint32) bool { return !delegableMUPType(t) })
+		if !delegableBridgeDomain(c.BridgeDomain) {
+			c.DelegateEvpn = false
+		}
 		ctx := inputContext{spec: c}
 		for _, g := range c.Grants {
 			ctx.grants = append(ctx.grants, storedGrant(g))
@@ -882,6 +886,12 @@ func (c *inputContext) grantUnnamed(families ...string) {
 // policy may delegate.
 func delegableMUPType(t uint32) bool {
 	return t == uint32(bgp.MUPRouteTypeT1ST) || t == uint32(bgp.MUPRouteTypeT2ST)
+}
+
+// delegableBridgeDomain reports whether bd names a bridge domain an EVPN
+// context may delegate. Zero means no bridge domain (for example EVPN RT5).
+func delegableBridgeDomain(bd uint32) bool {
+	return bd > 0 && bd <= 65535
 }
 
 func (m *Manager) delegationMatcher(p *inputPolicy) func(bgp.RouteEvent) bool {
