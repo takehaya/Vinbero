@@ -360,10 +360,18 @@ func (b Binding) CheckLegacyRTs(stored Binding) error {
 	return fmt.Errorf("vrf binding %q: families and import_rts/export_rts disagree; declare every route target under families and leave import_rts/export_rts empty", b.VRFName)
 }
 
-// sameRTSet reports whether a and b name the same route targets, in any order.
+// sameRTSet reports whether a and b name the same route targets, in any order
+// and spelling (e.g. 1.4464:100 and 70000:100).
 func sameRTSet(a, b []string) bool {
-	sorted := func(in []string) []string { return slices.Compact(slices.Sorted(slices.Values(in))) }
-	return slices.Equal(sorted(a), sorted(b))
+	canon := func(in []string) []string {
+		out := make([]string, len(in))
+		for i, rt := range in {
+			out[i] = vpnid.CanonicalRouteTarget(rt)
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	return slices.Equal(canon(a), canon(b))
 }
 
 // legacyToFamilies expands the flat ImportRTs / ExportRTs into a Families

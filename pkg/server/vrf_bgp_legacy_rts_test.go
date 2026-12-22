@@ -101,3 +101,70 @@ func TestBindRefusedForLegacyListsCreatesNothing(t *testing.T) {
 		t.Error("the refused bind created the VRF")
 	}
 }
+
+// Equivalent 4-octet AS spellings (1.10:42 and 65546:42) agree between
+// families and legacy lists, while distinct wire encodings (0.65000:100 vs
+// 65000:100) disagree. Sending a dotted-AS RT under families (the payload
+// `vrf-bgp update --import-rts 1.10:42` produces) canonicalizes and merges
+// with the stored export direction.
+func TestBindingLegacyListsAndUpdate_DottedFourOctetAS(t *testing.T) {
+	ctx := context.Background()
+	s := bindForRPC(t, "vrf1", map[string]*v1.VrfBgpFamily{
+		"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65546:42", Direction: "both"}}},
+	})
+
+	// Bind with dotted-AS legacy list matching decimal families.
+	bindResp, err := s.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
+		VrfName:   "dotted-agree",
+		ImportRts: []string{"1.10:42"},
+		ExportRts: []string{"65546:42"},
+		Families: map[string]*v1.VrfBgpFamily{
+			"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{
+				{Rt: "65546:42", Direction: "import"},
+				{Rt: "1.10:42", Direction: "export"},
+			}},
+		},
+	}}}))
+	if err != nil || len(bindResp.Msg.GetErrors()) != 0 || len(bindResp.Msg.GetBound()) != 1 {
+		t.Fatalf("bind with equivalent spellings: resp=%v err=%v", bindResp, err)
+	}
+
+	// Bind where legacy list uses 4-octet AS 0.65000:100 while families uses
+	// 2-octet AS 65000:100 (different wire values) must be refused.
+	diffResp, err := s.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
+		VrfName:   "wire-diff",
+		ImportRts: []string{"0.65000:100"},
+		Families: map[string]*v1.VrfBgpFamily{
+			"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:100", Direction: "import"}}},
+		},
+	}}}))
+	if err != nil || len(diffResp.Msg.GetErrors()) != 1 || !strings.Contains(diffResp.Msg.GetErrors()[0].GetReason(), "disagree") {
+		t.Fatalf("bind with distinct wire types: resp=%v err=%v, want disagreement refusal", diffResp, err)
+	}
+
+	// UpdateBinding with families carrying stored export + dotted import merges
+	// into one canonical "65546:42" with direction "both".
+	updResp, err := s.UpdateBinding(ctx, connect.NewRequest(&v1.UpdateBindingRequest{Binding: &v1.VrfBgpBinding{
+		VrfName: "vrf1",
+		Families: map[string]*v1.VrfBgpFamily{
+			"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{
+				{Rt: "65546:42", Direction: "export"},
+				{Rt: "1.10:42", Direction: "import"},
+			}},
+			"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{
+				{Rt: "1.10:42", Direction: "import"},
+			}},
+		},
+	}}))
+	if err != nil {
+		t.Fatalf("UpdateBinding with dotted-AS RT: %v", err)
+	}
+	v4 := updResp.Msg.GetBinding().GetFamilies()["vpnv4"].GetRouteTargets()
+	if len(v4) != 1 || v4[0].GetRt() != "65546:42" || v4[0].GetDirection() != "both" {
+		t.Errorf("vpnv4 RTs = %v, want single 65546:42(both)", v4)
+	}
+	v6 := updResp.Msg.GetBinding().GetFamilies()["vpnv6"].GetRouteTargets()
+	if len(v6) != 1 || v6[0].GetRt() != "65546:42" || v6[0].GetDirection() != "import" {
+		t.Errorf("vpnv6 RTs = %v, want single 65546:42(import)", v6)
+	}
+}

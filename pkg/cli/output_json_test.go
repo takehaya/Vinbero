@@ -89,3 +89,50 @@ func TestJSONShapes(t *testing.T) {
 	}
 	wantLines(t, out, "\"families\": {\n    \"evpn\": {\n      \"route_targets\": []\n    }\n  }")
 }
+
+// BgpPeerService commands print zero booleans/counters, empty lists, numeric
+// enums/64-bit counters, and omit unset submessages like bfd_state.
+func TestJSONBgpPeerCommands(t *testing.T) {
+	peerList := &rpc[v1.PeerListRequest, v1.PeerListResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerListProcedure,
+		resp: &v1.PeerListResponse{Peers: []*v1.BgpPeerStatus{{
+			Neighbor:     "2001:db8::2",
+			PeerAsn:      65002,
+			SessionState: "idle",
+			Auth:         &v1.BgpPeerAuthStatus{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5, Configured: false},
+		}}},
+	}
+	bfdStatus := &rpc[v1.BfdStatusRequest, v1.BfdStatusResponse]{
+		procedure: vinberov1connect.BgpPeerServiceBfdStatusProcedure,
+		resp:      &v1.BfdStatusResponse{},
+	}
+	run := vinberoCLI(t, peerList, bfdStatus)
+
+	out, _, err := run("--json", "bgp", "peer", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peers []map[string]any
+	decodeJSON(t, out, &peers)
+	if len(peers) != 1 {
+		t.Fatalf("peers len = %d, want 1:\n%s", len(peers), out)
+	}
+	p := peers[0]
+	for _, key := range []string{"passive", "admin_down", "config_owned"} {
+		if v, ok := p[key].(bool); !ok || v {
+			t.Errorf("%s = %#v, want false:\n%s", key, p[key], out)
+		}
+	}
+	if _, present := p["bfd_state"]; present {
+		t.Errorf("unset bfd_state should be omitted:\n%s", out)
+	}
+	if fams, ok := p["families"].([]any); !ok || len(fams) != 0 {
+		t.Errorf("families = %#v, want []:\n%s", p["families"], out)
+	}
+	auth := p["auth"].(map[string]any)
+	if auth["mode"] != float64(v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5) || auth["configured"] != false {
+		t.Errorf("auth = %#v, want mode=2 configured=false:\n%s", auth, out)
+	}
+
+	checkOutputs(t, run, []outputCase{{[]string{"--json", "bgp", "bfd", "status"}, "[]\n"}})
+}
