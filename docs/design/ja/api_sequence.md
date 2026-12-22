@@ -245,7 +245,7 @@ sequenceDiagram
     Note over VB: headend → policy_id → sr_policy_map<br/>→ transport ++ service を H.Encaps
 ```
 
-受信時の best-path 選定は RFC 9256 §2.9 に従います。Preference が高い候補、次に protocol-origin (local > BGP > PCEP)、最後に distinguisher の小さい候補が active になります。operator 定義 (origin local) と BGP 学習 (origin BGP) は同一の {color, endpoint} テーブルで競合し、同じ規則で選定されます。
+受信時の best-path 選定は RFC 9256 §2.9 に従います。Preference が高い候補、次に protocol-origin (local > BGP > PCEP)、次に originator (AS 番号とアドレス) の小さい候補、最後に distinguisher の大きい候補が active になります。operator 定義 (origin local) と BGP 学習 (origin BGP) は同一の {color, endpoint} テーブルで競合し、同じ規則で選定されます。
 
 ---
 
@@ -274,6 +274,8 @@ sequenceDiagram
     Op->>V: Headendv4List
     V-->>Op: [{mode: H.Encaps, prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, prefix: "10.1.0.0/24"}]
 ```
+
+`mode` は、その map の PROG_ARRAY に built-in の program がある値と、plugin のスロットだけを受け付けます。スロットに plugin が登録されているかは検査しないので、登録するまでパケットは encap されずに kernel へ進みます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin のスロット (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` は他の node から届く IPv6 のユニキャストアドレスに限り、IPv4、IPv4-mapped、loopback、link-local、multicast のアドレスと空の segment を拒否します。`src_addr` も、packet の送信元に書く mode では同じ検査をします。H.Insert と H.Insert.Red は packet の送信元を残し、F-TEID の mode は session の送信元を使うので、`src_addr` を packet に書かず、アドレスとして読めることだけを検査します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin のスロットは segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
 
 headend の entry は `{vrf_id, prefix}` で区別されます。`vrf_name` を省略した要求は、List と Flush を含めて global VRF (vrf_id 0) の entry を扱い、全 VRF は `all_vrfs` で指定します。名前を指定するとその VRF の entry になり、存在しない VRF は拒否します (VRF は作りません)。data plane はパケットを入口の AC の VRF の entry で引きます ([vrf.md](vrf.md#headend-entry-の-vrf))。
 
@@ -419,10 +421,12 @@ sequenceDiagram
     V-->>Op: Created
 
     Note over Op,V: パケットフロー
-    Note right of V: 受信SRv6パケットのSIDがEnd.B6.Encapsにマッチ<br/>→ decap + 新しい外部ヘッダ付与<br/>→ バインドされたポリシーのsegment listで転送
+    Note right of V: 受信SRv6パケットのSIDがEnd.B6.Encapsにマッチ<br/>→ SRHを次のsegmentへ進めて宛先を更新し、パケット全体を新しい外部ヘッダで包む<br/>→ バインドされたポリシーのsegment listで転送
 ```
 
 **ユースケース:** ドメイン境界でのSRv6ポリシーの切り替え（inter-domain SRv6）
+
+作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。
 
 ---
 

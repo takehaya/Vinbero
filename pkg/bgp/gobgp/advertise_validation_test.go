@@ -12,6 +12,31 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
+// A path is filed under the family it names, whatever its NLRI is, so a VPN
+// route that names another family must not reach gobgp: in the EVPN table it
+// panics in gobgp's goroutine and ends the process.
+func TestAdvertiseRefusesNonVPNFamily(t *testing.T) {
+	s := newTestSession(t)
+	startTestSession(t, s)
+	operator := s.AsProducer(ProducerOperator)
+
+	opaque := bgp.Family("test_opaque_vpn_route")
+	registerOpaqueTestFamily(t, opaqueTestSpec(opaque))
+
+	for _, fam := range []bgp.Family{
+		bgp.FamilyEVPN, bgp.FamilyIPv6Unicast,
+		bgp.FamilySRPolicyIPv6, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, opaque,
+	} {
+		t.Run(string(fam), func(t *testing.T) {
+			err := operator.Advertise(context.Background(), bgp.VPNRoute{
+				Family: fam, Prefix: "10.0.0.0/24", RD: "65000:1",
+				SRv6SID: "fd00::1", NextHop: "2001:db8::1",
+			})
+			checkValidateError(t, "Advertise", err, "unsupported BGP family")
+		})
+	}
+}
+
 // Validation runs the encoder without installing anything, so it reports the
 // same verdict Advertise would reach from its own encoder.
 func TestValidateVPNRoute(t *testing.T) {
@@ -33,12 +58,23 @@ func TestValidateVPNRoute(t *testing.T) {
 		{"unsupported family", func(r *bgp.VPNRoute) { r.Family = "test_unknown_family" }, "unsupported BGP family"},
 		{"unparsable RD", func(r *bgp.VPNRoute) { r.RD = "not-an-rd" }, "parse RD"},
 		{"unparsable prefix", func(r *bgp.VPNRoute) { r.Prefix = "not-a-prefix" }, "parse prefix"},
+		{"VPNv6 prefix", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6; r.Prefix = "2001:db8::/64" }, ""},
+		{"VPNv6 default route", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6; r.Prefix = "::/0" }, ""},
+		{"IPv6 prefix in VPNv4", func(r *bgp.VPNRoute) { r.Prefix = "2001:db8::/64" }, "is not IPv4"},
+		{"IPv6 default route in VPNv4", func(r *bgp.VPNRoute) { r.Prefix = "::/0" }, "is not IPv4"},
+		{"IPv4-mapped prefix in VPNv4", func(r *bgp.VPNRoute) { r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv4"},
+		{"IPv4 prefix in VPNv6", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6 }, "is not IPv6"},
+		{"IPv4-mapped prefix in VPNv6", func(r *bgp.VPNRoute) { r.Family = bgp.FamilyVPNv6; r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv6"},
 		{"unparsable route target", func(r *bgp.VPNRoute) { r.RTs = []string{"not-a-rt"} }, "parse RT"},
 		{"sub-sub-TLVs need a SID", func(r *bgp.VPNRoute) {
 			r.SRv6SID = ""
 			r.PrefixSIDSubSubTLVs = []bgp.PrefixSIDSubSubTLV{{Type: 5, Value: []byte{1}}}
 		}, "require an SRv6 SID"},
 		{"unparsable SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "not-a-sid" }, "parse SRv6 SID"},
+		{"IPv4 SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "10.1.1.1" }, "not a usable IPv6 address"},
+		{"IPv4-mapped SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "::ffff:10.1.1.1" }, "not a usable IPv6 address"},
+		{"unspecified SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "::" }, "not a usable IPv6 address"},
+		{"zoned SRv6 SID", func(r *bgp.VPNRoute) { r.SRv6SID = "fd00:1::1%eth0" }, ""},
 		{"transposed SID structure", func(r *bgp.VPNRoute) {
 			r.SIDStructure = bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, TranspositionLen: 16, TranspositionOffset: 64}
 		}, "transposition"},
@@ -57,7 +93,16 @@ func TestValidateVPNRoute(t *testing.T) {
 		{"too many large communities", func(r *bgp.VPNRoute) {
 			r.LargeCommunities = manyLargeCommunities(bgp.MaxLargeCommunities + 1)
 		}, "limit 32"},
-		{"unparsable next hop", func(r *bgp.VPNRoute) { r.NextHop = "not-an-address" }, "parse nexthop"},
+		{"unparsable next hop", func(r *bgp.VPNRoute) { r.NextHop = "not-an-address" }, "next hop \"not-an-address\" is not a valid IP address"},
+		{"missing next hop", func(r *bgp.VPNRoute) { r.NextHop = "" }, "next hop is required"},
+		{"IPv4 next hop", func(r *bgp.VPNRoute) { r.NextHop = "10.1.1.1" }, ""},
+		{"IPv4-mapped next hop", func(r *bgp.VPNRoute) { r.NextHop = "::ffff:10.1.1.1" }, ""},
+		{"link-local next hop", func(r *bgp.VPNRoute) { r.NextHop = "fe80::1" }, ""},
+		{"session address as next hop", func(r *bgp.VPNRoute) { r.NextHop = "::" }, ""},
+		{"session address as IPv4 next hop", func(r *bgp.VPNRoute) { r.NextHop = "0.0.0.0" }, ""},
+		{"unspecified next hop with a zone", func(r *bgp.VPNRoute) { r.NextHop = "::%eth0" }, "is not a next hop a peer accepts"},
+		{"multicast next hop", func(r *bgp.VPNRoute) { r.NextHop = "ff02::1" }, "is not a next hop a peer accepts"},
+		{"class E next hop", func(r *bgp.VPNRoute) { r.NextHop = "240.0.0.1" }, "is not a next hop a peer accepts"},
 	}
 
 	s := newTestSession(t)
@@ -86,7 +131,19 @@ func TestValidateUnicastRoute(t *testing.T) {
 	}{
 		{"valid", func(*bgp.UnicastRoute) {}, ""},
 		{"unparsable prefix", func(r *bgp.UnicastRoute) { r.Prefix = "not-a-prefix" }, "parse prefix"},
-		{"unparsable next hop", func(r *bgp.UnicastRoute) { r.NextHop = "not-an-address" }, "parse nexthop"},
+		{"IPv4 prefix", func(r *bgp.UnicastRoute) { r.Prefix = "10.0.0.0/24" }, "is not IPv6"},
+		{"IPv4 default route", func(r *bgp.UnicastRoute) { r.Prefix = "0.0.0.0/0" }, "is not IPv6"},
+		{"IPv4-mapped prefix", func(r *bgp.UnicastRoute) { r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv6"},
+		{"unparsable next hop", func(r *bgp.UnicastRoute) { r.NextHop = "not-an-address" }, "next hop \"not-an-address\" is not a valid IP address"},
+		{"missing next hop", func(r *bgp.UnicastRoute) { r.NextHop = "" }, "next hop is required"},
+		{"IPv4 next hop", func(r *bgp.UnicastRoute) { r.NextHop = "10.1.1.1" }, ""},
+		{"IPv4-mapped next hop", func(r *bgp.UnicastRoute) { r.NextHop = "::ffff:10.1.1.1" }, ""},
+		{"link-local next hop", func(r *bgp.UnicastRoute) { r.NextHop = "fe80::1" }, ""},
+		{"session address as next hop", func(r *bgp.UnicastRoute) { r.NextHop = "::" }, ""},
+		{"session address as IPv4 next hop", func(r *bgp.UnicastRoute) { r.NextHop = "0.0.0.0" }, ""},
+		{"unspecified next hop with a zone", func(r *bgp.UnicastRoute) { r.NextHop = "::%eth0" }, "is not a next hop a peer accepts"},
+		{"multicast next hop", func(r *bgp.UnicastRoute) { r.NextHop = "ff02::1" }, "is not a next hop a peer accepts"},
+		{"class E next hop", func(r *bgp.UnicastRoute) { r.NextHop = "240.0.0.1" }, "is not a next hop a peer accepts"},
 		{"duplicate large community", func(r *bgp.UnicastRoute) {
 			r.LargeCommunities = []bgp.LargeCommunity{{GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}, {GlobalAdmin: 1, LocalData1: 2, LocalData2: 3}}
 		}, "duplicate large community 1:2:3"},
@@ -204,6 +261,35 @@ func TestWithdrawRejectsMalformedKey(t *testing.T) {
 	}
 	if err := s.Withdraw(context.Background(), bgp.RouteKey{Family: bgp.FamilyVPNv4, RD: "65000:1", Prefix: "not-a-prefix"}); err == nil || !strings.Contains(err.Error(), "parse prefix") {
 		t.Errorf("Withdraw with an invalid prefix = %v, want a parse prefix error", err)
+	}
+}
+
+// A prefix no route of the family can have must not be masked into the key of
+// one that is advertised.
+func TestWithdrawRefusesPrefixOfAnotherFamily(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+	if err := s.Advertise(ctx, bgp.VPNRoute{
+		Family: bgp.FamilyVPNv6, Prefix: "::/0", RD: "65000:1", SRv6SID: "fd00::1", NextHop: "2001:db8::1",
+	}); err != nil {
+		t.Fatalf("Advertise: %v", err)
+	}
+	for _, tc := range []struct {
+		key     bgp.RouteKey
+		wantErr string
+	}{
+		{bgp.RouteKey{Family: bgp.FamilyVPNv6, RD: "65000:1", Prefix: "::ffff:10.0.0.1/0"}, "is not IPv6"},
+		{bgp.RouteKey{Family: bgp.FamilyVPNv4, RD: "65000:1", Prefix: "::/0"}, "is not IPv4"},
+		{bgp.RouteKey{Family: bgp.FamilyIPv6Unicast, Prefix: "0.0.0.0/0"}, "is not IPv6"},
+	} {
+		checkValidateError(t, "Withdraw "+tc.key.Prefix, s.Withdraw(ctx, tc.key), tc.wantErr)
+	}
+	s.advMu.Lock()
+	n := len(s.advertised)
+	s.advMu.Unlock()
+	if n != 1 {
+		t.Errorf("%d routes tracked after the refused withdrawals, want the default route", n)
 	}
 }
 

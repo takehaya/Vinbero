@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/vishvananda/netlink"
+	"math"
 	"net"
 	"sync"
 
@@ -104,6 +105,25 @@ func (s *HeadendL2Server) deleteTarget(name string, vlan uint16) error {
 		return fmt.Errorf("%s: interface %q has no entry for VLAN %d", v1.ReasonNotFound, name, vlan)
 	}
 	return err
+}
+
+// checkVLANKey refuses a vlan_id the uint16 key would wrap onto another
+// circuit's (65636 onto 100). Get and Delete take every value the key
+// holds, not only the 0-4095 Create takes: a version without that limit
+// may have saved a circuit above it, which has to stay removable.
+func checkVLANKey(vlan uint32) error {
+	if vlan > math.MaxUint16 {
+		return fmt.Errorf("vlan_id %d out of range (max %d)", vlan, math.MaxUint16)
+	}
+	return nil
+}
+
+// deleteChecked removes the circuit target names, after checkVLANKey.
+func (s *HeadendL2Server) deleteChecked(target *v1.HeadendL2DeleteTarget) error {
+	if err := checkVLANKey(target.VlanId); err != nil {
+		return err
+	}
+	return s.deleteTarget(target.InterfaceName, uint16(target.VlanId))
 }
 
 // refuseVrfPort rejects an L2 circuit on a port enslaved to a managed VRF
@@ -239,7 +259,7 @@ func (s *HeadendL2Server) HeadendL2Delete(
 	}
 
 	for _, target := range req.Msg.Targets {
-		if err := s.deleteTarget(target.InterfaceName, uint16(target.VlanId)); err != nil {
+		if err := s.deleteChecked(target); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: fmt.Sprintf("%s:vlan_%d", target.InterfaceName, target.VlanId),
 				Reason:        err.Error(),
@@ -291,6 +311,9 @@ func (s *HeadendL2Server) HeadendL2Get(
 	ctx context.Context,
 	req *connect.Request[v1.HeadendL2GetRequest],
 ) (*connect.Response[v1.HeadendL2GetResponse], error) {
+	if err := checkVLANKey(req.Msg.VlanId); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	ifindex, err := resolveIfindex(req.Msg.InterfaceName)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -298,7 +321,7 @@ func (s *HeadendL2Server) HeadendL2Get(
 
 	entry, err := s.mapOps.GetHeadendL2(ifindex, uint16(req.Msg.VlanId))
 	if err != nil {
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		return nil, headendGetError(err)
 	}
 
 	key := bpf.HeadendL2Key{Ifindex: ifindex, VlanId: uint16(req.Msg.VlanId)}
@@ -309,24 +332,52 @@ func (s *HeadendL2Server) HeadendL2Get(
 	return connect.NewResponse(resp), nil
 }
 
-// buildL2HeadendEntry builds a HeadendEntry from L2 headend parameters.
-// Shared by HeadendL2Server and BdPeerServer.
-func buildL2HeadendEntry(srcAddrStr string, segments []string, mode v1.Srv6HeadendBehavior, bdID uint32) (*bpf.HeadendEntry, error) {
-	srcAddr, err := bpf.ParseIPv6(srcAddrStr)
-	if err != nil {
-		return nil, err
-	}
-
-	segs, numSegments, err := bpf.ParseSegments(segments)
-	if err != nil {
-		return nil, err
-	}
-
-	m := uint8(mode)
+// l2HeadendMode is the mode an L2 entry stores. UNSPECIFIED is
+// H_ENCAPS_L2. Otherwise the mode must have a program in headend_l2_progs:
+// H_ENCAPS_L2, H_ENCAPS_L2_RED or, with allowPlugin, a plugin slot.
+//
+// A circuit takes the two built-in modes only. The dispatcher treats a
+// circuit with any other mode as no circuit: its frames would not be
+// encapsulated for it but go on to the L3 path (or be dropped on a VLAN
+// that only circuits take), and no BUM copy would leave. A
+// headend_l2 plugin runs from the mode of the BD peer the dispatcher
+// encapsulates towards, which is why a peer may name a slot.
+func l2HeadendMode(mode v1.Srv6HeadendBehavior, allowPlugin bool) (uint8, error) {
 	if mode == v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_UNSPECIFIED {
-		m = uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+		return uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), nil
 	}
+	m, err := headendMode(bpf.MapTypeHeadendL2, mode)
+	if !allowPlugin && (err != nil || isHeadendPluginSlot(m)) {
+		return 0, fmt.Errorf("mode %s: a circuit takes H_ENCAPS_L2 or H_ENCAPS_L2_RED "+
+			"(a headend_l2 plugin runs from the mode of a BD peer)", modeName(mode))
+	}
+	return m, err
+}
 
+// buildL2HeadendEntry builds an L2 entry with mode m and bridge domain
+// bdID. With encaps the data plane puts the entry's own source and segments
+// into the packets it sends, so they must name SRv6 nodes and there must be
+// a segment. Without it no packet is sent with them, and any value an
+// earlier version took still passes.
+func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uint32, encaps bool) (*bpf.HeadendEntry, error) {
+	if bdID > maxBdID {
+		return nil, fmt.Errorf("bd_id %d out of range (max %d)", bdID, maxBdID)
+	}
+	parseSrc, parseSegs := bpf.ParseIPv6, bpf.ParseSegments
+	if encaps {
+		parseSrc = func(s string) ([bpf.IPv6AddrLen]uint8, error) { return parseSRv6Addr("src_addr", s) }
+		parseSegs = func(s []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, uint8, error) {
+			return parseSRv6Segments(s, 1)
+		}
+	}
+	srcAddr, err := parseSrc(srcAddrStr)
+	if err != nil {
+		return nil, err
+	}
+	segs, numSegments, err := parseSegs(segments)
+	if err != nil {
+		return nil, err
+	}
 	return &bpf.HeadendEntry{
 		Mode:        m,
 		NumSegments: numSegments,
@@ -336,9 +387,24 @@ func buildL2HeadendEntry(srcAddrStr string, segments []string, mode v1.Srv6Heade
 	}, nil
 }
 
+// circuitEntry builds the entry of an L2 circuit. A circuit without a
+// bridge domain encapsulates every frame with its own source and segments.
+// A circuit in a bridge domain sends with those of the BD peers, so its
+// own are not used for encapsulation and may be left out.
+func circuitEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
+	if headend.VlanId > maxVLANID {
+		return nil, fmt.Errorf("vlan_id %d out of range (0..%d)", headend.VlanId, maxVLANID)
+	}
+	m, err := l2HeadendMode(headend.Mode, false)
+	if err != nil {
+		return nil, err
+	}
+	return buildL2HeadendEntry(headend.SrcAddr, headend.Segments, m, headend.BdId, headend.BdId == 0)
+}
+
 // protoToEntry converts a protobuf HeadendL2 to a BPF map entry
 func (s *HeadendL2Server) protoToEntry(headend *v1.HeadendL2) (*bpf.HeadendEntry, error) {
-	return buildL2HeadendEntry(headend.SrcAddr, headend.Segments, headend.Mode, headend.BdId)
+	return circuitEntry(headend)
 }
 
 // entryToProto converts a BPF map entry to a protobuf HeadendL2

@@ -71,7 +71,7 @@ decap した後、Vinbero は内側のパケットの宛先を `bpf_fib_lookup` 
 
 VRF device で引いた lookup は、kernel には引き直せません。入口の interface は VRF に属さないので、kernel は main table を引いてしまいます。neighbour が未解決のときは、lookup が答えた出口の device と next hop を XDP の metadata に書いて XDP_PASS し、TCX ingress の `vinbero_tc_ingress` がそれを読んで `bpf_redirect_neigh` で出口へ送ります。kernel が neighbour を解決するまで、パケットは neighbour の queue で待ちます。解決した後のパケットは XDP の redirect で送ります。GRO は metadata が同じパケットだけをまとめるので、まとめた skb もそのまま出口へ送れます。
 
-`vinbero_main` は、どのパケットも metadata を消してから処理します。ほかの XDP program から redirect されてきたフレームに metadata が付いていても、tc がそれを Vinbero の書いた答えと取り違えることはありません。ただし、ほかの tc program が `BPF_F_INGRESS` で入口へ redirect したフレームは `vinbero_main` を通らないので、付いてきた metadata が残ります。そうしたフレームを送れるのは特権を持つ BPF program だけで、その program は自分で `bpf_redirect_neigh` を呼べます。
+`vinbero_main` は、どのパケットも metadata を消してから処理します。ほかの XDP program から redirect されてきたフレームに metadata が付いていても、tc がそれを Vinbero の書いた答えと取り違えることはありません。その後に動く plugin も metadata を書けません (`bpf_xdp_adjust_meta` を呼ぶ plugin は登録で拒否します)。ただし、ほかの tc program が `BPF_F_INGRESS` で入口へ redirect したフレームは `vinbero_main` を通らないので、付いてきた metadata が残ります。そうしたフレームを送れるのは特権を持つ BPF program だけで、その program は自分で `bpf_redirect_neigh` を呼べます。
 
 service proxy (End.AS/End.AD) の FIB mode は、payload を service へ向けてだけ送ります。neighbour が未解決なら kernel へ渡して解決させ、ほかの結果はすべて drop します。kernel へ渡すと、local の socket に届いたり別の経路で送られたりするためです。
 

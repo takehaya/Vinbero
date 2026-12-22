@@ -21,6 +21,8 @@ type bgpRPCs struct {
 	evpnEsWd     *rpc[v1.BgpWithdrawEvpnEsRequest, v1.BgpWithdrawEvpnEsResponse]
 	evpnAd       *rpc[v1.BgpAdvertiseEvpnAdRequest, v1.BgpAdvertiseEvpnAdResponse]
 	evpnAdWd     *rpc[v1.BgpWithdrawEvpnAdRequest, v1.BgpWithdrawEvpnAdResponse]
+	evpnPrefix   *rpc[v1.BgpAdvertiseEvpnPrefixRequest, v1.BgpAdvertiseEvpnPrefixResponse]
+	evpnPrefixWd *rpc[v1.BgpWithdrawEvpnPrefixRequest, v1.BgpWithdrawEvpnPrefixResponse]
 	mup          *rpc[v1.BgpAdvertiseMupRequest, v1.BgpAdvertiseMupResponse]
 	mupWithdrawn *rpc[v1.BgpWithdrawMupRequest, v1.BgpWithdrawMupResponse]
 }
@@ -40,6 +42,8 @@ func newBgpRPCs() *bgpRPCs {
 		evpnEsWd:     &rpc[v1.BgpWithdrawEvpnEsRequest, v1.BgpWithdrawEvpnEsResponse]{procedure: vinberov1connect.BgpRouteServiceBgpWithdrawEvpnEsProcedure},
 		evpnAd:       &rpc[v1.BgpAdvertiseEvpnAdRequest, v1.BgpAdvertiseEvpnAdResponse]{procedure: vinberov1connect.BgpRouteServiceBgpAdvertiseEvpnAdProcedure},
 		evpnAdWd:     &rpc[v1.BgpWithdrawEvpnAdRequest, v1.BgpWithdrawEvpnAdResponse]{procedure: vinberov1connect.BgpRouteServiceBgpWithdrawEvpnAdProcedure},
+		evpnPrefix:   &rpc[v1.BgpAdvertiseEvpnPrefixRequest, v1.BgpAdvertiseEvpnPrefixResponse]{procedure: vinberov1connect.BgpRouteServiceBgpAdvertiseEvpnPrefixProcedure},
+		evpnPrefixWd: &rpc[v1.BgpWithdrawEvpnPrefixRequest, v1.BgpWithdrawEvpnPrefixResponse]{procedure: vinberov1connect.BgpRouteServiceBgpWithdrawEvpnPrefixProcedure},
 		mup:          &rpc[v1.BgpAdvertiseMupRequest, v1.BgpAdvertiseMupResponse]{procedure: vinberov1connect.BgpRouteServiceBgpAdvertiseMupProcedure},
 		mupWithdrawn: &rpc[v1.BgpWithdrawMupRequest, v1.BgpWithdrawMupResponse]{procedure: vinberov1connect.BgpRouteServiceBgpWithdrawMupProcedure},
 	}
@@ -47,7 +51,7 @@ func newBgpRPCs() *bgpRPCs {
 
 func (r *bgpRPCs) all() []fakeRPC {
 	return []fakeRPC{r.vpn, r.unicast, r.withdraw, r.srPolicy, r.srPolicyWd, r.evpnMac, r.evpnMacWd,
-		r.evpnImet, r.evpnImetWd, r.evpnEs, r.evpnEsWd, r.evpnAd, r.evpnAdWd, r.mup, r.mupWithdrawn}
+		r.evpnImet, r.evpnImetWd, r.evpnEs, r.evpnEsWd, r.evpnAd, r.evpnAdWd, r.evpnPrefix, r.evpnPrefixWd, r.mup, r.mupWithdrawn}
 }
 
 func TestBgpRequests(t *testing.T) {
@@ -104,6 +108,12 @@ func TestBgpRequests(t *testing.T) {
 		{name: "withdraw EVPN RT1 per ES", rpc: r.evpnAdWd,
 			args: bgp("withdraw-evpn-ad", "--rd", "65000:1", "--esi", esi, "--per-es"),
 			want: &v1.BgpWithdrawEvpnAdRequest{Keys: []*v1.BgpEvpnAdKey{{Rd: "65000:1", Esi: esi, EthernetTag: maxET}}}},
+		{name: "EVPN RT5 prefix", rpc: r.evpnPrefix,
+			args: bgp("advertise-evpn-prefix", "--rd", "65000:100", "--route-targets", "65000:200", "--ethernet-tag", "5", "--prefix", "10.50.0.0/24", "--sid", "fd00:1:1:40::", "--next-hop", "fc00::1", "--color", "100", "--router-mac", "02:aa:bb:cc:dd:ee"),
+			want: &v1.BgpAdvertiseEvpnPrefixRequest{Prefixes: []*v1.BgpEvpnPrefix{{Rd: "65000:100", RouteTargets: []string{"65000:200"}, EthernetTag: 5, Prefix: "10.50.0.0/24", Sid: "fd00:1:1:40::", NextHop: "fc00::1", Color: 100, RouterMac: "02:aa:bb:cc:dd:ee"}}}},
+		{name: "withdraw EVPN RT5 prefix", rpc: r.evpnPrefixWd,
+			args: bgp("withdraw-evpn-prefix", "--rd", "65000:100", "--ethernet-tag", "5", "--prefix", "10.50.0.0/24"),
+			want: &v1.BgpWithdrawEvpnPrefixRequest{Keys: []*v1.BgpEvpnPrefixKey{{Rd: "65000:100", EthernetTag: 5, Prefix: "10.50.0.0/24"}}}},
 		{name: "MUP isd", rpc: r.mup,
 			args: bgp("advertise-mup", "--route-type", "isd", "--rd", "65000:1", "--route-targets", "65000:10", "--prefix", "10.0.0.0/24", "--sid", "fd00::1", "--next-hop", "fc00::1"),
 			want: &v1.BgpAdvertiseMupRequest{Routes: []*v1.BgpMupRoute{{RouteType: "isd", Rd: "65000:1", RouteTargets: []string{"65000:10"}, Prefix: "10.0.0.0/24", TeidLen: 32, Srv6Sid: "fd00::1", NextHop: "fc00::1"}}}},

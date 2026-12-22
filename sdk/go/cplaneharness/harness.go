@@ -15,6 +15,7 @@ package cplaneharness
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -100,7 +101,11 @@ type Options struct {
 	Scope cplane.ScopeSpec
 	// Behaviors are the endpoint behavior codepoints the registration
 	// claims, and Families the BGP families it subscribes to (empty means
-	// every family). The harness delivers whatever events a test gives it;
+	// every family). A family the daemon negotiates with peers but never
+	// delivers to a plugin (ipv4_unicast) fails the test, as the daemon
+	// refuses the registration. Any other name is taken as written: an opaque
+	// family is defined by the daemon's configuration, which the harness does
+	// not have. The harness delivers whatever events a test gives it;
 	// these shape the grants the plugin reads, together with Capabilities
 	// and Scope. When Scope is given, Behaviors also bound what the plugin
 	// may advertise, as they do in the daemon: a claimed codepoint or the
@@ -132,6 +137,9 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	}
 	families := make([]bgp.Family, 0, len(opts.Families))
 	for _, f := range opts.Families {
+		if err := bgp.CheckDeliverableFamily(bgp.Family(f)); errors.Is(err, bgp.ErrFamilyNotDelivered) {
+			tb.Fatalf("families: %v", err)
+		}
 		families = append(families, bgp.Family(f))
 	}
 	grants, err := cplane.EncodeGrants(caps, families, opts.Behaviors, scope)

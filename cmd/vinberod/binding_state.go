@@ -62,6 +62,13 @@ func bindingToRecord(b vrfbgp.Binding) netresource.ManagedVrfBinding {
 	if b.MupGTP4SourcePrefix.IsValid() {
 		r.MupGTP4SourcePrefix = b.MupGTP4SourcePrefix.String()
 	}
+	if b.EVPNRT5 != (vrfbgp.EVPNRT5Config{}) {
+		r.EVPNRT5 = &netresource.ManagedEVPNRT5Config{
+			Enabled:   b.EVPNRT5.Enabled,
+			UseDT46:   b.EVPNRT5.UseDT46,
+			RouterMAC: b.EVPNRT5.RouterMAC,
+		}
+	}
 	return r
 }
 
@@ -73,6 +80,17 @@ func recordToBinding(r netresource.ManagedVrfBinding) (vrfbgp.Binding, error) {
 	if err != nil {
 		return vrfbgp.Binding{}, err
 	}
+	var evpnRT5 vrfbgp.EVPNRT5Config
+	if r.EVPNRT5 != nil {
+		evpnRT5, err = vrfbgp.ParseEVPNRT5Config(vrfbgp.EVPNRT5Config{
+			Enabled:   r.EVPNRT5.Enabled,
+			UseDT46:   r.EVPNRT5.UseDT46,
+			RouterMAC: r.EVPNRT5.RouterMAC,
+		})
+		if err != nil {
+			return vrfbgp.Binding{}, err
+		}
+	}
 	b := vrfbgp.Binding{
 		VRFName:             r.VRFName,
 		RD:                  r.RD,
@@ -83,6 +101,7 @@ func recordToBinding(r netresource.ManagedVrfBinding) (vrfbgp.Binding, error) {
 		DefaultLocator:      r.DefaultLocator,
 		MupGTP4SourcePrefix: mupSrc,
 		EndpointBehavior:    r.EndpointBehavior,
+		EVPNRT5:             evpnRT5,
 	}
 	if r.Families != nil {
 		b.Families = make(map[bgp.Family]vrfbgp.FamilyPolicy, len(r.Families))

@@ -2,6 +2,8 @@ package bpf
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
@@ -47,22 +49,19 @@ var expectedMapKeyTypes = map[string]string{
 // MapReplacements size check at load still refuses a key or value of the
 // wrong size.
 func validatePluginMapTypes(spec *ebpf.CollectionSpec) error {
-	for name, expected := range expectedMapValueTypes {
-		ms, ok := spec.Maps[name]
-		if !ok {
-			continue
+	// In name order, so that an ELF with several stale declarations gets the
+	// same error every time.
+	for _, name := range slices.Sorted(maps.Keys(spec.Maps)) {
+		ms := spec.Maps[name]
+		if expected, ok := expectedMapKeyTypes[name]; ok {
+			if err := checkMapTypeName(name, "key", ms.Key, expected); err != nil {
+				return err
+			}
 		}
-		if err := checkMapTypeName(name, "value", ms.Value, expected); err != nil {
-			return err
-		}
-	}
-	for name, expected := range expectedMapKeyTypes {
-		ms, ok := spec.Maps[name]
-		if !ok {
-			continue
-		}
-		if err := checkMapTypeName(name, "key", ms.Key, expected); err != nil {
-			return err
+		if expected, ok := expectedMapValueTypes[name]; ok {
+			if err := checkMapTypeName(name, "value", ms.Value, expected); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

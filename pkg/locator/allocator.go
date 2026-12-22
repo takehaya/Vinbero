@@ -39,8 +39,20 @@ type FunctionAllocator interface {
 	InUse(function uint32) bool
 }
 
-// compile-time assertion that *bitmapAllocator satisfies the interface.
-var _ FunctionAllocator = (*bitmapAllocator)(nil)
+var (
+	_ FunctionAllocator = (*bitmapAllocator)(nil)
+	_ FunctionAllocator = (*sparseAllocator)(nil)
+)
+
+// NewFunctionAllocator selects bitmapAllocator for FunctionLen <= 24 and
+// sparseAllocator for 24 < FunctionLen <= 32 (e.g. F3232) so wide function
+// fields avoid multi-hundred-MiB bitmap allocations.
+func NewFunctionAllocator(loc *Locator) FunctionAllocator {
+	if loc.FunctionLen > maxBitmapFunctionLenBits {
+		return NewSparseAllocator(loc)
+	}
+	return NewBitmapAllocator(loc)
+}
 
 // bitmapAllocator is the default FunctionAllocator: an in-memory bitmap
 // sized by the locator's FunctionLen (clamped at 32 bits to keep memory
@@ -195,4 +207,112 @@ func (a *bitmapAllocator) clearLocked(function uint32) {
 	word := function / 64
 	bit := function % 64
 	a.bits[word] &^= uint64(1) << bit
+}
+
+type sparseAllocator struct {
+	mu          sync.Mutex
+	used        map[uint32]struct{}
+	max         uint32
+	autoStart   uint32
+	autoEnd     uint32
+	autoNext    uint32
+	reserveZero bool
+}
+
+// NewSparseAllocator returns a map-backed FunctionAllocator configured for loc.
+func NewSparseAllocator(loc *Locator) FunctionAllocator {
+	return &sparseAllocator{
+		used:        make(map[uint32]struct{}),
+		max:         loc.MaxFunction(),
+		autoStart:   loc.FunctionAutoStart,
+		autoEnd:     loc.FunctionAutoEnd,
+		autoNext:    loc.FunctionAutoStart,
+		reserveZero: loc.Behavior == BehaviorNextCSID,
+	}
+}
+
+func (a *sparseAllocator) Allocate(requested *uint32) (uint32, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if requested != nil {
+		return a.allocateExplicitLocked(*requested)
+	}
+	if cand, ok := a.autoFindLocked(a.autoNext, a.autoEnd); ok {
+		a.used[cand] = struct{}{}
+		a.advanceAutoNextLocked(cand)
+		return cand, nil
+	}
+	if a.autoNext > a.autoStart {
+		if cand, ok := a.autoFindLocked(a.autoStart, a.autoNext-1); ok {
+			a.used[cand] = struct{}{}
+			a.advanceAutoNextLocked(cand)
+			return cand, nil
+		}
+	}
+	return 0, ErrPoolExhausted
+}
+
+func (a *sparseAllocator) allocateExplicitLocked(f uint32) (uint32, error) {
+	if a.reserveZero && f == 0 {
+		return 0, fmt.Errorf("%w: uSID CSID 0 is the container terminator", ErrFunctionReserved)
+	}
+	if f > a.max {
+		return 0, fmt.Errorf("%w: %d > %d", ErrFunctionOutsideAutoRange, f, a.max)
+	}
+	if _, ok := a.used[f]; ok {
+		return 0, fmt.Errorf("%w: function=%d", ErrFunctionInUse, f)
+	}
+	a.used[f] = struct{}{}
+	return f, nil
+}
+
+func (a *sparseAllocator) autoFindLocked(from, to uint32) (uint32, bool) {
+	if from > to {
+		return 0, false
+	}
+	start := uint64(from)
+	if a.reserveZero && start == 0 {
+		start = 1
+	}
+	end := uint64(to)
+	for cand := start; cand <= end; cand++ {
+		v := uint32(cand)
+		if _, ok := a.used[v]; !ok {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func (a *sparseAllocator) advanceAutoNextLocked(cand uint32) {
+	if cand == a.autoEnd {
+		a.autoNext = a.autoStart
+	} else {
+		a.autoNext = cand + 1
+	}
+}
+
+func (a *sparseAllocator) Release(function uint32) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if function > a.max {
+		return
+	}
+	if _, ok := a.used[function]; !ok {
+		return
+	}
+	delete(a.used, function)
+	if function >= a.autoNext && function <= a.autoEnd {
+		a.advanceAutoNextLocked(function)
+	}
+}
+
+func (a *sparseAllocator) InUse(function uint32) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if function > a.max {
+		return false
+	}
+	_, ok := a.used[function]
+	return ok
 }

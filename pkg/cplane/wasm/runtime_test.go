@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -172,6 +173,15 @@ func TestConfigWithoutConfigureExportIsRejected(t *testing.T) {
 	}
 	if !errors.Is(err, ErrAdmission) {
 		t.Fatalf("error = %v, want ErrAdmission", err)
+	}
+}
+
+// A config that does not fit the module's buffers is the
+// operator's to fix, like a module that cannot be admitted.
+func TestOversizedConfigIsRejected(t *testing.T) {
+	_, err := instantiate(t, "echo", Config{ConfigBlob: make([]byte, 1025), Limits: Limits{MaxBufferBytes: 1024}})
+	if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), "1025 bytes, limit 1024") {
+		t.Fatalf("error = %v, want ErrAdmission naming the limit", err)
 	}
 }
 

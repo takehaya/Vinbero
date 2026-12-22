@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -218,6 +219,38 @@ func TestHandoffDuringAReplayKeepsGroups(t *testing.T) {
 		if len(got) != 2 || !strings.HasPrefix(got[0], "10.1.1.0/24") || !strings.HasPrefix(got[1], "10.1.2.0/24") {
 			t.Fatalf("entries after the replacement: %v", got)
 		}
+	})
+}
+
+// The same when the old instance was handed the replay's start and the
+// replay failed, so it knows no path any more: the groups naming a source
+// are inherited and stay until a replay of the replacement publishes.
+func TestHandoffAfterAFailedReplayKeepsSourcedGroups(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	src.mu.Lock()
+	src.snapshotErr = errors.New("no rib")
+	src.mu.Unlock()
+	// The first replacement inherits from an instance that published its
+	// replay, the later ones from one whose own replay failed.
+	for i := range 3 {
+		if err := m.Register(context.Background(), p.reg); err != nil {
+			t.Fatal(err)
+		}
+		next := current(m)
+		waitFor(t, "the failed replay's deliveries", next.worker.caughtUp)
+		next.input.sweeper.waitIdle()
+		if got := sortedV4(ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24", "10.1.9.0/24"}) {
+			t.Fatalf("entries after replacement %d: %v", i+1, got)
+		}
+	}
+	// The rib first: a retry may read it as soon as the error is gone.
+	src.setRib(r1)
+	src.mu.Lock()
+	src.snapshotErr = nil
+	src.mu.Unlock()
+	waitFor(t, "the replay to remove the groups it does not state again", func() bool {
+		return slices.Equal(sortedV4(ops), []string{"10.1.1.0/24"})
 	})
 }
 

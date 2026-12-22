@@ -42,6 +42,21 @@ type ManagedState struct {
 	// minted for, ordered by SID. Absent on a file written before they were
 	// recorded: a graceful restart then takes back none of the SIDs.
 	ServiceSIDs []ManagedServiceSID `json:"service_sids,omitempty"`
+	// RuntimeSrPolicies are operator-defined local SR Policies
+	// (SrPolicyCreate/Update), ordered by Color and Endpoint.
+	RuntimeSrPolicies []ManagedSrPolicy `json:"runtime_sr_policies,omitempty"`
+	// RuntimeMupRoutes are local BGP MUP routes (MupCreate/Update),
+	// ordered by route type and identifying fields.
+	RuntimeMupRoutes []ManagedMupRoute `json:"runtime_mup_routes,omitempty"`
+	// RuntimeBgpRoutes are explicit operator BGP advertisements
+	// (BgpRouteService), grouped by route family/type.
+	RuntimeBgpRoutes *ManagedBgpRoutes `json:"runtime_bgp_routes,omitempty"`
+	// RuntimeBgpPeers are dynamic BGP neighbors configured via BgpPeerService
+	// (ordered by Neighbor). Only AuthRef URIs are persisted, never raw secrets.
+	RuntimeBgpPeers []ManagedBgpPeer `json:"runtime_bgp_peers,omitempty"`
+	// RuntimeTcpAoKeychains are dynamic TCP-AO keychains configured via
+	// BgpPeerService (ordered by Name). Only MasterKeyRef URIs are persisted.
+	RuntimeTcpAoKeychains []ManagedTcpAoKeychain `json:"runtime_tcp_ao_keychains,omitempty"`
 }
 
 // ManagedVrfBinding is one VRF's BGP binding as it was in memory. The legacy
@@ -60,6 +75,25 @@ type ManagedVrfBinding struct {
 	DefaultLocator      string                         `json:"default_locator,omitempty"`
 	MupGTP4SourcePrefix string                         `json:"mup_gtp4_source_prefix,omitempty"`
 	EndpointBehavior    uint16                         `json:"endpoint_behavior,omitempty"`
+	EVPNRT5             *ManagedEVPNRT5Config          `json:"evpn_rt5,omitempty"`
+}
+
+// ManagedEVPNRT5Config persists a binding's EVPN RT5 auto-advertisement
+// settings across restarts.
+type ManagedEVPNRT5Config struct {
+	Enabled   bool   `json:"enabled,omitempty"`
+	UseDT46   bool   `json:"use_dt46,omitempty"`
+	RouterMAC string `json:"router_mac,omitempty"`
+}
+
+func (c *ManagedEVPNRT5Config) UnmarshalJSON(data []byte) error {
+	type plain ManagedEVPNRT5Config
+	var p plain
+	if err := decodeStrict(data, &p); err != nil {
+		return fmt.Errorf("runtime_vrf_bindings.evpn_rt5: %w (a newer vinberod may have written it)", err)
+	}
+	*c = ManagedEVPNRT5Config(p)
+	return nil
 }
 
 // ManagedFamilyPolicy is one family's route targets, in registration order.
@@ -104,6 +138,10 @@ func cloneVrfBindings(in []ManagedVrfBinding) []ManagedVrfBinding {
 				fams[fam] = ManagedFamilyPolicy{RouteTargets: slices.Clone(fp.RouteTargets)}
 			}
 			b.Families = fams
+		}
+		if b.EVPNRT5 != nil {
+			cp := *b.EVPNRT5
+			b.EVPNRT5 = &cp
 		}
 		out[i] = b
 	}

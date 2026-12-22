@@ -443,6 +443,248 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, nil
 }
 
+// PushEVPNIPPrefix advertises a local EVPN RT5 (IP Prefix, RFC 9136 / RFC 9252
+// §6.5) into the BGP RIB. The path UUID is tracked under canonical
+// {RD, EthernetTag, Prefix} so a later WithdrawEVPNIPPrefix removes it.
+func (s *Session) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
+	srv := s.bgpServer()
+	if srv == nil {
+		return bgp.ErrSessionNotStarted
+	}
+	path, key, err := encodeEVPNIPPrefixPath(r)
+	if err != nil {
+		return err
+	}
+	return s.addAndTrack(srv, path, key)
+}
+
+// WithdrawEVPNIPPrefix removes a previously advertised RT5. Withdrawing one
+// never advertised is a no-op.
+func (s *Session) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPNIPPrefixKey) error {
+	rk, err := evpnIPPrefixKey(key.RD, key.EthernetTag, key.Prefix)
+	if err != nil {
+		return err
+	}
+	return s.withdrawAs(ctx, rk, "")
+}
+
+// PushEVPNIPPrefix advertises an EVPN RT5 route on behalf of this producer.
+func (p *ProducerSession) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
+	srv := p.session.bgpServer()
+	if srv == nil {
+		return bgp.ErrSessionNotStarted
+	}
+	path, key, err := encodeEVPNIPPrefixPath(r)
+	if err != nil {
+		return err
+	}
+	return p.session.addAndTrackAs(srv, path, key, p.producer)
+}
+
+// WithdrawEVPNIPPrefix withdraws an EVPN RT5 route owned by this producer,
+// leaving a route originated by another producer untouched.
+func (p *ProducerSession) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPNIPPrefixKey) error {
+	rk, err := evpnIPPrefixKey(key.RD, key.EthernetTag, key.Prefix)
+	if err != nil {
+		return err
+	}
+	return p.session.withdrawAs(ctx, rk, p.producer)
+}
+
+// evpnProducerSession implements bgp.EVPNController while tagging EVPN RT5
+// advertisements and withdrawals with a producer identity so automated VRF
+// export and operator RPCs cannot overwrite or withdraw each other's routes.
+type evpnProducerSession struct {
+	session *Session
+	rt5     *ProducerSession
+}
+
+var _ bgp.EVPNController = (*evpnProducerSession)(nil)
+
+// AsEVPNProducer returns an EVPNController view of this session that names
+// producer on EVPN RT5 advertisements and withdrawals.
+func (s *Session) AsEVPNProducer(producer string) bgp.EVPNController {
+	return &evpnProducerSession{session: s, rt5: s.AsProducer(producer)}
+}
+
+func (e *evpnProducerSession) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNMac(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNMac(ctx context.Context, key bgp.EVPNMACKey) error {
+	return e.session.WithdrawEVPNMac(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNInclusiveMulticast(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNInclusiveMulticast(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNInclusiveMulticast(ctx context.Context, key bgp.EVPNMcastKey) error {
+	return e.session.WithdrawEVPNInclusiveMulticast(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNEthernetSegment(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNEthernetSegment(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNEthernetSegment(ctx context.Context, key bgp.EVPNESKey) error {
+	return e.session.WithdrawEVPNEthernetSegment(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNEthernetAD(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNEthernetAD(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNEthernetAD(ctx context.Context, key bgp.EVPNADKey) error {
+	return e.session.WithdrawEVPNEthernetAD(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNIPPrefix(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.rt5.PushEVPNIPPrefix(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPNIPPrefixKey) error {
+	return e.rt5.WithdrawEVPNIPPrefix(ctx, key)
+}
+
+func (e *evpnProducerSession) CanonicalRD(rd string) (string, error) {
+	return e.session.CanonicalRD(rd)
+}
+
+func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey, error) {
+	rd, err := gobgppkt.ParseRouteDistinguisher(rdStr)
+	if err != nil {
+		return bgp.RouteKey{}, fmt.Errorf("parse RD %q: %w", rdStr, err)
+	}
+	pfx, err := netip.ParsePrefix(prefixStr)
+	if err != nil {
+		return bgp.RouteKey{}, fmt.Errorf("parse prefix %q: %w", prefixStr, err)
+	}
+	pfx = pfx.Masked()
+	return bgp.RouteKey{
+		Family: bgp.FamilyEVPN,
+		RD:     rd.String(),
+		Prefix: fmt.Sprintf("evpn-rt5:%d:%s", etag, pfx.String()),
+	}, nil
+}
+
+func parseEVPNIPPrefixGW(gwStr string, is4 bool) (netip.Addr, error) {
+	if gwStr == "" {
+		if is4 {
+			return netip.IPv4Unspecified(), nil
+		}
+		return netip.IPv6Unspecified(), nil
+	}
+	gw, err := netip.ParseAddr(gwStr)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("parse EVPN RT5 gw_ip_addr %q: %w", gwStr, err)
+	}
+	gw = gw.Unmap()
+	if gw.Is4() != is4 {
+		return netip.Addr{}, fmt.Errorf("EVPN RT5 gw_ip_addr %q address family does not match prefix", gwStr)
+	}
+	return gw, nil
+}
+
+func evpnIPPrefixBehavior(override uint16, is4 bool) gobgppkt.SRBehavior {
+	if override != 0 {
+		return gobgppkt.SRBehavior(override)
+	}
+	if is4 {
+		return gobgppkt.END_DT4
+	}
+	return gobgppkt.END_DT6
+}
+
+func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error) {
+	if err := evpn.ValidateESI(r.ESI); err != nil {
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5: %w", err)
+	}
+	rd, err := gobgppkt.ParseRouteDistinguisher(r.RD)
+	if err != nil {
+		return nil, bgp.RouteKey{}, fmt.Errorf("parse RD %q: %w", r.RD, err)
+	}
+	pfx, err := netip.ParsePrefix(r.Prefix)
+	if err != nil {
+		return nil, bgp.RouteKey{}, fmt.Errorf("parse prefix %q: %w", r.Prefix, err)
+	}
+	pfx = pfx.Masked()
+	nh, err := netip.ParseAddr(r.NextHop)
+	if err != nil || !nh.Is6() || nh.Is4In6() || nh.IsUnspecified() {
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 next hop must be IPv6: %q", r.NextHop)
+	}
+	gw, err := parseEVPNIPPrefixGW(r.GWIPAddr, pfx.Addr().Is4())
+	if err != nil {
+		return nil, bgp.RouteKey{}, err
+	}
+	if r.L3SRv6SID == "" && (!gw.IsValid() || gw.IsUnspecified()) {
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 requires either L3 SRv6 SID or non-unspecified GW IP address")
+	}
+
+	nlri, err := gobgppkt.NewEVPNIPPrefixRoute(
+		rd, arrayToESI(r.ESI), r.EthernetTag, uint8(pfx.Bits()), pfx.Addr(), gw, 0,
+	)
+	if err != nil {
+		return nil, bgp.RouteKey{}, fmt.Errorf("build EVPN RT5 NLRI: %w", err)
+	}
+
+	attrs, err := buildEVPNIPPrefixAttrs(r, nlri, nh, pfx.Addr().Is4())
+	if err != nil {
+		return nil, bgp.RouteKey{}, err
+	}
+	rk := bgp.RouteKey{
+		Family: bgp.FamilyEVPN,
+		RD:     rd.String(),
+		Prefix: fmt.Sprintf("evpn-rt5:%d:%s", r.EthernetTag, pfx.String()),
+	}
+	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, rk, nil
+}
+
+func buildEVPNIPPrefixAttrs(r bgp.EVPNRoute, nlri *gobgppkt.EVPNNLRI, nh netip.Addr, is4 bool) ([]gobgppkt.PathAttributeInterface, error) {
+	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0)}
+	ecs, err := parseRouteTargets(r.RTs)
+	if err != nil {
+		return nil, err
+	}
+	if r.Color != 0 {
+		ecs = append(ecs, gobgppkt.NewColorExtended(r.Color))
+	}
+	if r.RouterMAC != "" {
+		hw, err := net.ParseMAC(r.RouterMAC)
+		if err != nil || len(hw) != 6 {
+			return nil, fmt.Errorf("EVPN RT5 router_mac must be 48-bit MAC: %q", r.RouterMAC)
+		}
+		rm := gobgppkt.NewRoutersMacExtended(hw.String())
+		if rm == nil {
+			return nil, fmt.Errorf("EVPN RT5 router_mac invalid: %q", r.RouterMAC)
+		}
+		ecs = append(ecs, rm)
+	}
+	if len(ecs) > 0 {
+		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
+	}
+	if r.L3SRv6SID != "" {
+		sid, err := netip.ParseAddr(r.L3SRv6SID)
+		if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() ||
+			sid.IsLoopback() || sid.IsLinkLocalUnicast() || sid.IsMulticast() {
+			return nil, fmt.Errorf("EVPN RT5 SID must be a usable IPv6 SID: %q", r.L3SRv6SID)
+		}
+		psid, err := buildSRv6ServicePrefixSID(
+			gobgppkt.TLVTypeSRv6L3Service, sid.String(), evpnIPPrefixBehavior(r.L3EndpointBehavior, is4), r.L3SIDStructure, nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+		attrs = append(attrs, psid)
+	}
+	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
+		gobgppkt.RF_EVPN, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)
+	if err != nil {
+		return nil, fmt.Errorf("build MP_REACH_NLRI: %w", err)
+	}
+	return append(attrs, mpReach), nil
+}
+
 // arrayToESI is the inverse of esiToArray: it splits the RFC 7432 10-byte
 // identifier back into gobgp's {Type, 9-byte Value} form.
 func arrayToESI(esi [10]byte) gobgppkt.EthernetSegmentIdentifier {

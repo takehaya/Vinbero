@@ -184,7 +184,7 @@ static __always_inline int process_end_m_gtp6_d(
     __u8 inner_nexthdr;
     if (detect_inner_proto((void *)udp_ptr + sizeof(struct udphdr) + gtp_info.hdr_total_len,
                            data_end, &inner_nexthdr) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     __u16 gtp_strip = sizeof(struct udphdr) + gtp_info.hdr_total_len;
     __u16 outer_headers = l3_offset + sizeof(struct ipv6hdr) + srh_total_len;
@@ -192,16 +192,16 @@ static __always_inline int process_end_m_gtp6_d(
     // Compute next segment BEFORE any mutation (for fallback safety)
     __u8 new_sl = srh->segments_left - 1;
     if (!srh_has_segment(srh, new_sl))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     void *seg_base = (void *)srh + 8;
     void *next_seg = seg_base + ((__u32)new_sl * 16);
     if (next_seg + 16 > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Validate payload_len adjustment
     __u16 old_payload = bpf_ntohs(ip6h->payload_len);
     if (gtp_strip > old_payload)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Check scratch feasibility BEFORE mutating any headers.
     // If we can't do mid-packet stripping, return XDP_PASS with the packet untouched.
@@ -223,7 +223,7 @@ static __always_inline int process_end_m_gtp6_d(
     __u16 new_payload = bpf_htons(old_payload - gtp_strip);
     if (gtp6d_mutate_scratch(scratch, new_sl, inner_nexthdr, new_payload, next_seg,
                              aux, gtp_info.teid, gtp_info.qfi, gtp_info.rqi) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Step 3: Strip ETH + IPv6 + SRH + UDP + GTP-U
     int total_strip = (int)(outer_headers + gtp_strip);
@@ -366,7 +366,7 @@ static __always_inline int gtp6e_build_and_redirect(
 
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     __u16 inner_len = (__u16)(data_end - (void *)(eth + 1));
 
@@ -374,13 +374,13 @@ static __always_inline int gtp6e_build_and_redirect(
     int encap_len = (int)(sizeof(struct ipv6hdr) + sizeof(struct udphdr) + gtpu_hdr_len);
 
     if (bpf_xdp_adjust_head(ctx, -encap_len))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
 
     if (data + sizeof(struct ethhdr) + GTP6E_OVERHEAD_MAX > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     struct ethhdr *new_eth = data;
     struct ipv6hdr *outer_ip6h = (struct ipv6hdr *)(new_eth + 1);
@@ -409,7 +409,7 @@ static __always_inline int gtp6e_build_and_redirect(
     udph->check = 0;
 
     if (gtpu_build_headers(gtpu_start, data_end, args->teid, args->qfi, args->rqi, inner_len) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_and_update(ctx, outer_ip6h, new_eth, &ifindex, ctx->ingress_ifindex);
@@ -425,7 +425,7 @@ static __always_inline int process_end_m_gtp6_e(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    if (!aux) return XDP_DROP;
+    if (!aux) return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // SL must be 0 (we are the last segment).
     if (srh->segments_left != 0)
@@ -433,15 +433,15 @@ static __always_inline int process_end_m_gtp6_e(
 
     struct gtp6e_args args;
     if (gtp6e_parse_args(ctx, ip6h, aux, &args) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Accept either IPIP or IPv6 inner.
     __u8 inner_nexthdr = srh->nexthdr;
     if (inner_nexthdr != IPPROTO_IPIP && inner_nexthdr != IPPROTO_IPV6)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     if (srv6_decap(ctx, srh, inner_nexthdr, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     return gtp6e_build_and_redirect(ctx, &args);
 }
@@ -461,22 +461,22 @@ static __always_inline int process_end_m_gtp6_e_nosrh(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    if (!aux) return XDP_DROP;
+    if (!aux) return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     if (inner_nexthdr != IPPROTO_IPIP && inner_nexthdr != IPPROTO_IPV6)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     struct gtp6e_args args;
     if (gtp6e_parse_args(ctx, ip6h, aux, &args) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Two-step strip so the head ends at [Eth][Inner IP], matching what
     // gtp6e_build_and_redirect() expects (eth = data).
     int strip_len = (int)l3_offset + (int)sizeof(struct ipv6hdr);
     if (bpf_xdp_adjust_head(ctx, strip_len))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
     if (bpf_xdp_adjust_head(ctx, -(int)ETH_HLEN))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     return gtp6e_build_and_redirect(ctx, &args);
 }
