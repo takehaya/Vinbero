@@ -1,25 +1,23 @@
 # plugin-custom-sh
 
-EVPN multi-homing reference: TX-side custom Split-Horizon filter. Headend L2 plugin
-(`headend_l2` slot, Vinbero SDK v3+) が src AC の ESI と dst peer の ESI を比較し、
-両方が同じ非ゼロ ESI のとき frame を drop する。Built-in の RFC 7432 §8.3 SH
-(`NON_DF_DROP` 経路、RX 側) に加えて TX 側で stricter rule を適用するのが用途。
+This EVPN multi-homing reference implements a custom Split-Horizon filter on the TX side.
+A headend L2 plugin (`headend_l2` slot, Vinbero SDK v3+) compares the ESI of the source AC with the ESI of the destination peer, and drops the frame when both carry the same non-zero ESI.
+It applies a stricter rule on the TX side, on top of the built-in RFC 7432 §8.3 split-horizon, which runs on the RX side in the `NON_DF_DROP` path.
 
-## SDK helper の使い方
+## Using the SDK helpers
 
-`vinbero/headend_l2_helpers.h` の helper を 2 段引きで使用:
+The plugin uses the helpers in `vinbero/headend_l2_helpers.h` for a two-stage lookup.
 
 ```c
 __u8 src_esi[ESI_LEN], dst_esi[ESI_LEN];
-vinbero_l2_lookup_esi(ifindex, vlan_id, src_esi);   // local AC の ESI
-vinbero_l2_dst_peer_esi(ctx, bd_id, dst_esi);       // dst peer の ESI (FDB → bd_peer_l2_ext_map)
+vinbero_l2_lookup_esi(ifindex, vlan_id, src_esi);   // ESI of the local AC
+vinbero_l2_dst_peer_esi(ctx, bd_id, dst_esi);       // ESI of the dst peer (FDB → bd_peer_l2_ext_map)
 ```
 
-両方が non-zero でかつ一致 → drop。それ以外は
-`bpf_tail_call(ctx, &headend_l2_progs, SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)`
-で built-in encap に戻す。
+If both are non-zero and equal, the plugin drops the frame.
+Otherwise it returns to the built-in encap with `bpf_tail_call(ctx, &headend_l2_progs, SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)`.
 
-## ビルド + 登録
+## Build and register
 
 ```bash
 make
@@ -27,29 +25,28 @@ vinbero plugin register --type headend_l2 --index 17 \
     --prog plugin.o --program plugin_custom_sh
 ```
 
-## 観測
+## Observability
 
-Plugin-owned map は bpffs に pin されないので、`bpftool map show` で ID を
-取得して dump する:
+Plugin-owned maps are not pinned in bpffs, so get the map ID with `bpftool map show` and dump the map by ID.
 
 ```bash
-# Plugin が drop した frame の per-BD カウント (PERCPU_HASH)
+# Per-BD count of frames the plugin dropped (PERCPU_HASH)
 MAP_ID=$(sudo bpftool map show \
     | awk '/name plugin_custom_sh_drops/ { sub(":","",$1); print $1; exit }')
 sudo bpftool map dump id "$MAP_ID"
 
-# Vinbero の組込み NON_DF_DROP カウンタとの比較
+# Compare with Vinbero's built-in NON_DF_DROP counter
 vinbero stats show
 ```
 
-## 制約
+## Limitations
 
-- HOOK BETA (post-BD-forwarding) のみ。`dst==LOCAL` / BUM 経路には呼ばれない (HOOK ALPHA = Phase 3+ 待ち)。
-- `vinbero_l2_dst_peer_esi` は inner Eth + FDB の存在を前提とする。FDB miss
-  ケース (= 学習前のフロー) では dst_esi が all-zero で返り、フィルタは pass する。
-- DF election ロジックを上書きしたい場合は本サンプル対象外 (Phase 3 HOOK ALPHA + control plane plugin が必要)。
+- The plugin runs only at HOOK BETA (post-BD-forwarding). It is not called on the `dst==LOCAL` or BUM paths, which wait for HOOK ALPHA in Phase 3+.
+- `vinbero_l2_dst_peer_esi` assumes that the inner Ethernet header and an FDB entry exist.
+  On an FDB miss, that is, for a flow not yet learned, dst_esi comes back all zero and the filter passes the frame.
+- Overriding the DF election logic is out of scope for this sample; that needs Phase 3 HOOK ALPHA and a control plane plugin.
 
-## 関連設計
+## Related design
 
 - `docs/plan/plugin-sdk-l2-headend.md` §5.7 Multihoming-aware plugin patterns
-- `sdk/c/include/vinbero/headend_l2_helpers.h` (5 つの SDK helper)
+- The five SDK helpers in `sdk/c/include/vinbero/headend_l2_helpers.h`

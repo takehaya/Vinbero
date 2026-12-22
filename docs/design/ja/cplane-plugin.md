@@ -9,7 +9,7 @@ eBPF 側は operator が review した semi-trusted な artifact が前提で、
 同じ Go controller を daemon に静的リンクし、native backend から使うこともできます。
 CLI は `--wasm` を省略すると native を選びますが、新しい native の実装を追加するには daemon の再ビルドが必要です。
 WASM と native の共通化は処理本体を二重に保守しないための構造であり、WASM を動的に追加できる性質は維持します。
-最初のロード手順は [SDK の observer walkthrough](../../../sdk/README.md#load-a-wasm-observer)、backend の指定は本書の運用の節にあります。
+最初のロード手順は [SDK の observer walkthrough](../../../sdk/README.ja.md#wasm-の-observer-をロードする)、backend の指定は本書の運用の節にあります。
 
 ## 何のためにあるか
 
@@ -1832,7 +1832,7 @@ vinbero plugin cplane unregister --name custom-behavior
 `0x8001` の経路のうち headend scope の `10.7.0.0/16` に収まるものを受信します。
 SID の確保と広告には、広告する prefix と next hop を JSON の設定で渡します。
 locator、VRF、slot は登録内容から決まります
-([独自 behavior の例](../../../sdk/examples/cplane-custom-behavior/README.md#configuration))。
+([独自 behavior の例](../../../sdk/examples/cplane-custom-behavior/README.ja.md#設定))。
 
 旧 API client が backend を省略して module を送った場合は、従来どおり WASM として扱います。
 旧保存形式で backend が空の登録も WASM として復元し、壊れた module や読み込めない module を native に切り替えません。
@@ -1892,7 +1892,7 @@ native の実装 ID はそれぞれ `custom-behavior` と `bgp-observer`、versi
 JSON で設定する専用例は `custom-cdplane-behavior`（version `1`）です。
 同じ共有 adapter が Native と WASM の両方で設定を解釈します。
 設定の意味と Dplane への aux の符号化をプラグイン側に置き、host は設定 bytes をそのまま渡します。
-操作手順は [Cplane と Dplane の専用例](../../../examples/custom-cdplane-behavior/README.md)を参照してください。
+操作手順は [Cplane と Dplane の専用例](../../../examples/custom-cdplane-behavior/README.ja.md)を参照してください。
 独自 behavior は `custom-cdplane-behavior` と同じ JSON の `routing` object を読み、key が無い値だけを登録内容 (grants) から決めます。
 key があれば `"slot": 0` のような値もそのまま検証します。
 headend scope が IPv6 prefix だけなら IPv4 の経路を一切受け付けず、その旨を log に 1 行出して起動します。
@@ -1920,7 +1920,7 @@ JSON の厳密な decode は SDK の `jsonconfig` が共通に提供し、両 ba
 
 ## plugin を書く
 
-Go 向けの [cplane SDK](../../../sdk/go/cplane/README.md) は、WASM の入口と
+Go 向けの [cplane SDK](../../../sdk/go/cplane/README.ja.md) は、WASM の入口と
 protobuf の受け渡し、型付きの headend / advertise / local SID 宣言を提供します。
 `RouteView` は BGP の prefix 経路を family / RD / masked prefix / peer / Path ID
 で保持し、replay 中は batch と tick を跨いで宣言を保留します。input policy 付きの
@@ -1974,7 +1974,7 @@ daemon の `settings.cplane_plugins.limits.max_memory_pages` で上限を上げ�
 小さい artifact が必要な場合は `make cplane-example-tinygo` で TinyGo 0.43.0 版の
 `plugin.tinygo.wasm` を作れます。既定の Go artifact は置き換えません。
 `wasm-unknown` target には `-gc=conservative` を指定し、回収しない既定の collector を
-避けます。詳細な flag と callback の契約は [SDK README](../../../sdk/go/cplane/README.md)
+避けます。詳細な flag と callback の契約は [SDK README](../../../sdk/go/cplane/README.ja.md)
 に記載しています。両 compiler とも ABI 1 を使います。
 
 ## local SID と daemon 再起動

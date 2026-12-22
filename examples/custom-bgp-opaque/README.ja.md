@@ -1,0 +1,26 @@
+# 双方向の独自 BGP opaque family と argument 付き SID の例
+
+2 台の Vinbero PE (`PE1` と `PE2`) が、同じ WASM の control plane plugin ([cplane-opaque-session](../../sdk/examples/cplane-opaque-session)) を使って、独自の MP-BGP `(AFI=1, SAFI=220)` opaque family (`slice_session`) を交換します。そして、交渉で決めた 32 bit の SRv6 SID の argument (`LOC:FUNC:ARG::`) を XDP ([plugin-opaque-session](../../sdk/examples/plugin-opaque-session)) で検証してから、`vrf-cust` へ decap します。
+
+```text
+host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.10)
+                     WASM + XDP slot 32                 WASM + XDP slot 32
+                     LOC1:FUNC:ARG::                    LOC2:FUNC:ARG::
+```
+
+## このデモの内容
+
+1. 独自の BGP family による双方向の協調的な交渉 (L4 + L1) を示します。各 PE は、自分の local prefix、対応する policy の version の範囲 `[min_ver, max_ver]`、32 bit の `session_arg` を、5 byte の prefix を主キーとする固定長 12 byte の opaque NLRI に入れて広告します。両方の peer が、1 回の BGP の交換で `agreed_ver = min(local.max_ver, peer.max_ver)` をそれぞれ独立に計算し、振動は起きません。
+2. data plane での強制を示します。各 PE は、peer の `session_arg` を peer の argument 付き `/64` SID に埋め込み (`cplane.WithSIDArgument`)、自分の local SID の `AuxRaw` に `{agreed_ver, expected_arg}` を書き込みます。XDP の endpoint plugin は、`End.DT4` へ tail call する前に、外側 IPv6 の destination の argument を検査します。
+3. 稼働中の再交渉と、不一致のときの fail-closed を示します。稼働中に `session_arg` を更新すると、相手側の headend と自分の XDP の `AuxRaw` が更新されます。互換性のない version の範囲を広告すると、両側の headend が withdraw され、元に戻すまでトラフィックは遮断されます。
+
+## ビルドと実行
+
+```sh
+make build cplane-opaque-session
+make -C sdk/examples/plugin-opaque-session BPF_CLANG=clang-18
+cd examples/custom-bgp-opaque
+sudo ./setup.sh
+sudo ./test.sh
+sudo ./teardown.sh
+```
