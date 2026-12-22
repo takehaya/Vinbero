@@ -259,9 +259,8 @@ int tailcall_service_return_am(struct xdp_md *ctx)
     struct ethhdr *eth;
     struct ipv6hdr *ip6h;
     struct ipv6_sr_hdr *srh;
-    TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
-    if (ip6h->nexthdr != IPPROTO_ROUTING || srh->type != IPV6_SRCRT_TYPE_4)
-        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
+    TAILCALL_PARSE_SRH_OR(ctx, l3_off, eth, ip6h, srh,
+                          xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     __u8 sl = srh->segments_left;
     if (!srh_has_segment(srh, sl) || sl > 9)

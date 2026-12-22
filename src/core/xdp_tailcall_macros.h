@@ -13,23 +13,26 @@
 // upper-layer header read as Segments Left and a segment list. A target the
 // no-SRH dispatcher (DISPATCH_NOSRH) can reach must branch on the dispatch
 // type before it parses.
-#define TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh) do {                \
+#define TAILCALL_PARSE_SRH_OR(ctx, l3_off, eth, ip6h, srh, drop_expr) do {   \
     void *_data = (void *)(long)(ctx)->data;                                  \
     void *_data_end = (void *)(long)(ctx)->data_end;                          \
     (eth) = (struct ethhdr *)_data;                                           \
     if ((void *)((eth) + 1) > _data_end)                                      \
-        TAILCALL_RETURN(ctx,XDP_DROP);                              \
+        TAILCALL_RETURN(ctx, (drop_expr));                                    \
     (ip6h) = (struct ipv6hdr *)(_data + (l3_off));                            \
     if ((void *)((ip6h) + 1) > _data_end)                                     \
-        TAILCALL_RETURN(ctx,XDP_DROP);                              \
-    void *_srh_ptr = (void *)((ip6h) + 1);                                   \
+        TAILCALL_RETURN(ctx, (drop_expr));                                    \
+    void *_srh_ptr = (void *)((ip6h) + 1);                                    \
     if (_srh_ptr + 8 > _data_end)                                             \
-        TAILCALL_RETURN(ctx,XDP_DROP);                              \
+        TAILCALL_RETURN(ctx, (drop_expr));                                    \
     (srh) = (struct ipv6_sr_hdr *)_srh_ptr;                                   \
     if ((ip6h)->nexthdr != IPPROTO_ROUTING ||                                 \
         ((struct ipv6_sr_hdr *)_srh_ptr)->type != IPV6_SRCRT_TYPE_4)          \
-        TAILCALL_RETURN(ctx,XDP_DROP);                              \
+        TAILCALL_RETURN(ctx, (drop_expr));                                    \
 } while (0)
+
+#define TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh)                       \
+    TAILCALL_PARSE_SRH_OR(ctx, l3_off, eth, ip6h, srh, XDP_DROP)
 
 // Bound l3_offset from per-CPU map context. Max valid: Eth(14) + QinQ(8) = 22.
 #define TAILCALL_BOUND_L3OFF(tctx, l3_off)                                    \
