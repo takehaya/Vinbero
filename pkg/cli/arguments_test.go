@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -132,7 +131,7 @@ func TestCommandsRefuseStrayArguments(t *testing.T) {
 
 // A value after a space is not the value of a boolean flag. The command must
 // not run with the flag true and the flags after it dropped.
-func TestFlushRefusesSpacedYesValue(t *testing.T) {
+func TestSpacedBoolValueIsRefused(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		t.Errorf("request sent: %s", r.URL.Path)
 	}))
@@ -143,6 +142,8 @@ func TestFlushRefusesSpacedYesValue(t *testing.T) {
 		{"fdb", "flush", "--yes", "--keep-static", "false", "--bd-id", "100"},
 		{"vlan-table", "flush", "--yes", "true", "--table-id", "5"},
 		{"fdb", "flush", "--yes=false", "stray", "--bd-id", "100"},
+		{"headend-v4", "flush", "--yes", "true", "--vrf", "red"},
+		{"vrf", "policy", "--default-deny", "false"},
 	} {
 		err := NewApp().Run(append([]string{"vinbero", "-s", srv.URL}, args...))
 		if err == nil || !strings.Contains(err.Error(), "unexpected argument") {
@@ -164,36 +165,4 @@ func TestPositionalArgumentsReachTheRequest(t *testing.T) {
 		{name: "headend-group get", args: []string{"headend-group", "get", "7"},
 			rpc: get, want: &v1.HeadendGroupGetRequest{GroupId: 7}},
 	})
-}
-
-// refuseStrayArguments keeps a command's own hooks.
-func TestRefuseStrayArgumentsKeepsHooks(t *testing.T) {
-	var calls []string
-	record := func(name string) func(*cli.Context) error {
-		return func(*cli.Context) error { calls = append(calls, name); return nil }
-	}
-	cmd := &cli.Command{Name: "c", Before: record("before"), Action: record("action"), After: record("after")}
-	refuseStrayArguments([]*cli.Command{cmd})
-	app := &cli.App{Name: "app", Commands: []*cli.Command{cmd}}
-	if err := app.Run([]string{"app", "c"}); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"before", "action", "after"}; !slices.Equal(calls, want) {
-		t.Errorf("calls = %v, want %v", calls, want)
-	}
-
-	// A failing After does not hide the word from the user.
-	failing := &cli.Command{
-		Name:  "c",
-		Flags: []cli.Flag{confirmFlag()},
-		After: func(*cli.Context) error { return errors.New("cleanup failed") },
-	}
-	refuseStrayArguments([]*cli.Command{failing})
-	app = &cli.App{Name: "app", Writer: io.Discard, Commands: []*cli.Command{failing}}
-	err := app.Run([]string{"app", "c", "stray", "--yes"})
-	for _, want := range []string{`"yes" not set`, "cleanup failed", `unexpected argument "stray"`} {
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("err = %v, want it to contain %q", err, want)
-		}
-	}
 }

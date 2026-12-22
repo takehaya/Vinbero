@@ -49,7 +49,7 @@ int tailcall_service_return_as(struct xdp_md *ctx)
 
     struct headend_entry *entry = &tctx->headend;
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     if (tctx->l3_offset == 0) {
         // Ethernet circuit: wrap the whole frame (H.Encaps.L2 shape).
@@ -65,7 +65,7 @@ int tailcall_service_return_as(struct xdp_md *ctx)
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(saved_eth));
@@ -74,7 +74,7 @@ int tailcall_service_return_as(struct xdp_md *ctx)
     // type mask; the IP version nibble picks the concrete family here.
     void *l3 = data + l3_off;
     if (l3 + 1 > data_end)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     __u8 ver = (*(__u8 *)l3) >> 4;
 
     // The inner length that becomes the outer IPv6 payload_len must come
@@ -98,32 +98,27 @@ int tailcall_service_return_as(struct xdp_md *ctx)
     if (ver == 4) {
         struct iphdr *iph = (struct iphdr *)l3;
         if ((void *)(iph + 1) > data_end)
-            TAILCALL_RETURN(ctx, XDP_DROP);
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
         __u16 claimed = bpf_ntohs(iph->tot_len);
         if (claimed < sizeof(struct iphdr) || claimed > wire_len)
-            TAILCALL_RETURN(ctx, XDP_DROP);
-        action = CALL_WITH_CONST_L3(l3_off, do_h_encaps_core, ctx,
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
+        action = CALL_WITH_CONST_L3(l3_off, do_h_encaps_strict_core, ctx,
                                     &saved_eth, entry, IPPROTO_IPIP, claimed, tctx->vrf_id);
     } else if (ver == 6) {
         struct ipv6hdr *inner_ip6h = (struct ipv6hdr *)l3;
         if ((void *)(inner_ip6h + 1) > data_end)
-            TAILCALL_RETURN(ctx, XDP_DROP);
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
         __u16 claimed = bpf_ntohs(inner_ip6h->payload_len) +
                         (__u16)sizeof(struct ipv6hdr);
         if (claimed < sizeof(struct ipv6hdr) || claimed > wire_len)
-            TAILCALL_RETURN(ctx, XDP_DROP);
-        action = CALL_WITH_CONST_L3(l3_off, do_h_encaps_core, ctx,
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
+        action = CALL_WITH_CONST_L3(l3_off, do_h_encaps_strict_core, ctx,
                                     &saved_eth, entry, IPPROTO_IPV6, claimed, tctx->vrf_id);
     } else {
-        action = XDP_DROP;
+        action = xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
     }
-    // do_h_encaps_core returns XDP_PASS on a FIB miss (the headend
-    // convention: the kernel can still route the outer packet). On a
-    // dedicated proxy circuit the only destination is the chain's next
-    // segment, so leaking an SR-encapsulated packet to the host stack is
-    // never intended — fail closed, matching the AD Ethernet path.
     if (action == XDP_PASS)
-        action = XDP_DROP;
+        action = xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
     TAILCALL_RETURN(ctx, action);
 }
 
@@ -136,7 +131,7 @@ SEC("xdp")
 int tailcall_service_return_ad(struct xdp_md *ctx)
 {
     struct tailcall_ctx *tctx = tailcall_ctx_read();
-    if (!tctx) TAILCALL_RETURN(ctx, XDP_DROP);
+    if (!tctx) TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     struct service_ingress_key key = {
         .ifindex = ctx->ingress_ifindex,
@@ -144,26 +139,26 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
     };
     struct ad_cache_val *val = bpf_map_lookup_elem(&ad_cache_map, &key);
     if (!val || !val->valid)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     // Seqlock read: snapshot seq before the copy; an odd value means a
     // writer is mid-update. After the copy we re-check it (see below).
     __u64 seq0 = val->seq;
     if (seq0 & 1)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     asm volatile("" ::: "memory");
     __u32 hdr_len = val->hdr_len;
     if (hdr_len < sizeof(struct ipv6hdr) + 8 || hdr_len > AD_CACHE_HDR_MAX)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     __u16 l3_off = tctx->l3_offset; // 0 = Ethernet circuit (whole frame is payload)
     if (l3_off > 22)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     __u16 frame_len = (__u16)(data_end - data);
     if (l3_off >= frame_len)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     __u16 payload_total = frame_len - l3_off; // Ethernet circuit: the whole frame
 
     // Re-derive the outer flow label from the inner flow before the header is
@@ -178,7 +173,7 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
     if (l3_off != 0) {
         struct ethhdr *eth = data;
         if ((void *)(eth + 1) > data_end)
-            TAILCALL_RETURN(ctx, XDP_DROP);
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
         __builtin_memcpy(&saved_eth, eth, sizeof(saved_eth));
     }
     saved_eth.h_proto = bpf_htons(ETH_P_IPV6);
@@ -187,13 +182,13 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
     // bytes (l3_off; zero on an Ethernet circuit where the frame itself
     // is the payload).
     if (bpf_xdp_adjust_head(ctx, -(int)(ETH_HLEN + hdr_len - l3_off)))
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
     struct ethhdr *new_eth = data;
     if ((void *)(new_eth + 1) > data_end)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     __builtin_memcpy(new_eth, &saved_eth, sizeof(saved_eth));
 
     // Constant-size store per possible header length (see the matching
@@ -202,7 +197,7 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
 #define AD_REPLAY_CASE(n)                                            \
     case (n):                                                        \
         if (bpf_xdp_store_bytes(ctx, ETH_HLEN, val->hdr, (n)))       \
-            TAILCALL_RETURN(ctx, XDP_DROP);                          \
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP)); \
         break;
     AD_REPLAY_CASE(48)  AD_REPLAY_CASE(64)  AD_REPLAY_CASE(80)
     AD_REPLAY_CASE(96)  AD_REPLAY_CASE(112) AD_REPLAY_CASE(128)
@@ -210,7 +205,7 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
     AD_REPLAY_CASE(192) AD_REPLAY_CASE(208)
 #undef AD_REPLAY_CASE
     default:
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     }
 
     // Seqlock re-check: if a writer touched the row while we copied it, the
@@ -220,7 +215,7 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
     // covers the whole read.
     asm volatile("" ::: "memory");
     if (val->seq != seq0)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     // The cached payload_len is from the seeding packet; recompute for
     // this one: SRH (hdr_len - 40) + the payload behind it.
@@ -228,7 +223,7 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
     data_end = (void *)(long)ctx->data_end;
     struct ipv6hdr *outer = (struct ipv6hdr *)(data + ETH_HLEN);
     if ((void *)(outer + 1) > data_end)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     outer->payload_len = bpf_htons((__u16)(hdr_len - sizeof(struct ipv6hdr)) + payload_total);
     // ipv6_set_flow_label also zeroes the low nibble of the Traffic Class
     // (see the note on it in srv6_headend_utils.h). That is safe here only
@@ -240,15 +235,10 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
 
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        TAILCALL_RETURN(ctx, XDP_DROP);
-    int action = srv6_fib_redirect_encap(ctx, outer, eth, tctx->vrf_id);
-    // Fail closed on a FIB miss. A proxy IFACE-IN is a dedicated circuit
-    // whose only destination is the chain's next segment, so handing a
-    // freshly assembled SR-encapsulated packet to the service-side kernel
-    // stack is never intended — same rationale as the AS return and the
-    // H.Encaps.L2 path, applied uniformly to L3 and Ethernet circuits.
-    if (action == XDP_PASS)
-        action = XDP_DROP;
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
+    __u32 out_ifindex;
+    int fib_result = srv6_fib_lookup_encap(ctx, outer, eth, &out_ifindex, tctx->vrf_id);
+    int action = fib_encap_result_to_xdp_action(ctx, fib_result, out_ifindex, FIB_ENCAP_STRICT_DROP);
     TAILCALL_RETURN(ctx, action);
 }
 
@@ -261,21 +251,20 @@ SEC("xdp")
 int tailcall_service_return_am(struct xdp_md *ctx)
 {
     struct tailcall_ctx *tctx = tailcall_ctx_read();
-    if (!tctx) TAILCALL_RETURN(ctx, XDP_DROP);
+    if (!tctx) TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     TAILCALL_BOUND_L3OFF(tctx, l3_off);
     if (l3_off == 0)
-        TAILCALL_RETURN(ctx, XDP_DROP); // AM circuits are L3-only
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP)); // AM circuits are L3-only
 
     struct ethhdr *eth;
     struct ipv6hdr *ip6h;
     struct ipv6_sr_hdr *srh;
-    TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
-    if (ip6h->nexthdr != IPPROTO_ROUTING || srh->type != IPV6_SRCRT_TYPE_4)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+    TAILCALL_PARSE_SRH_OR(ctx, l3_off, eth, ip6h, srh,
+                          xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     __u8 sl = srh->segments_left;
     if (!srh_has_segment(srh, sl) || sl > 9)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     void *data_end = (void *)(long)ctx->data_end;
     void *seg_base = (void *)srh + 8;
@@ -288,19 +277,20 @@ int tailcall_service_return_am(struct xdp_md *ctx)
     // "set DA = segments[SL], redirect" primitive into the SR domain.
     struct in6_addr expect;
     if (copy_segment_by_index(&expect, seg_base, data_end, 0) != 0)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     if (__builtin_memcmp(&ip6h->daddr, &expect, sizeof(expect)) != 0)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     if (copy_segment_by_index(&ip6h->daddr, seg_base, data_end, sl) != 0)
-        TAILCALL_RETURN(ctx, XDP_DROP);
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
     // The packet still carries the service circuit's VLAN tag (IFACE-IN
     // may be {port, VLAN}); a redirect to the uplink leaves without it,
     // while a packet handed to the kernel keeps it.
     __u32 out_ifindex;
     int fib = srv6_fib_lookup_encap(ctx, ip6h, eth, &out_ifindex, tctx->vrf_id);
-    int action = fib_result_to_xdp_action_l3(ctx, fib, out_ifindex, l3_off);
+    int action = fib_encap_result_to_xdp_action_l3(ctx, fib, out_ifindex,
+                                                   FIB_ENCAP_ALLOW_NO_NEIGH_PASS, l3_off);
     TAILCALL_RETURN(ctx, action);
 }
 
@@ -370,5 +360,5 @@ static __noinline int try_service_return(
     // Unpopulated slot (behavior not implemented yet) or ctx write failure:
     // the circuit is dedicated, so fail closed rather than leaking the raw
     // service frame into the normal pipeline.
-    return XDP_DROP;
+    return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 }

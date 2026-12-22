@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -116,6 +118,146 @@ func PurgeBuiltinEVPN(ops EVPNPurgeOps, localASN uint32, logger *zap.Logger) (in
 	n, ok := a.sweepEVPNState()
 	if !ok {
 		return n, errors.New("the EVPN entries an earlier run's BGP applier wrote could not all be removed (each failure is logged above)")
+	}
+	return n, nil
+}
+
+// PurgeOps is what the purges of a whole applier read and remove: the
+// maps of HeadendPurgeOps and EVPNPurgeOps. *bpf.MapOperations satisfies it.
+type PurgeOps interface {
+	HeadendPurgeOps
+	EVPNPurgeOps
+}
+
+// builtinOwnerASN returns the ASN of a BGP applier's owner tag
+// ("bgp:<version>:asn=<asn>:..."), and false for any other owner.
+func builtinOwnerASN(owner bpf.OwnerTag) (uint32, bool) {
+	rest, ok := strings.CutPrefix(string(owner), "bgp:"+bpf.OwnerTagVersion+":asn=")
+	if !ok {
+		return 0, false
+	}
+	digits, _, ok := strings.Cut(rest, ":")
+	if !ok {
+		return 0, false
+	}
+	asn, err := strconv.ParseUint(digits, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(asn), true
+}
+
+// BuiltinOwnerASNs returns, in ascending order, the ASN of every BGP applier
+// whose owner the owner tables of the headend, MUP uplink, FDB, bridge
+// domain peer and ECMP group maps still record. With pinned maps these
+// include the ASN an earlier run was configured with. It returns every
+// table it could not read.
+func BuiltinOwnerASNs(ops PurgeOps) ([]uint32, error) {
+	found := map[uint32]bool{}
+	var errs []error
+	note := func(owner bpf.OwnerTag) {
+		if asn, ok := builtinOwnerASN(owner); ok {
+			found[asn] = true
+		}
+	}
+	collect := func(name string, list func() ([]bpf.OwnerTag, error)) {
+		owners, err := list()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list %s owners: %w", name, err))
+		}
+		for _, o := range owners {
+			note(o)
+		}
+	}
+	collect("headend_v4", func() ([]bpf.OwnerTag, error) { return ownerValues(ops.ListHeadendV4OwnerIDs()) })
+	collect("headend_v6", func() ([]bpf.OwnerTag, error) { return ownerValues(ops.ListHeadendV6OwnerIDs()) })
+	collect("mup_uplink_v4", func() ([]bpf.OwnerTag, error) { return ownerValues(ops.ListMupUplinkV4Owners()) })
+	collect("mup_uplink_v6", func() ([]bpf.OwnerTag, error) { return ownerValues(ops.ListMupUplinkV6Owners()) })
+	collect("fdb", func() ([]bpf.OwnerTag, error) { return ownerValues(ops.ListFdbOwners()) })
+	collect("bd_peer", func() ([]bpf.OwnerTag, error) { return ownerValues(ops.ListBdPeerOwners()) })
+	collect("ecmp_group", func() ([]bpf.OwnerTag, error) { return ownerValues(ops.ListEcmpGroupOwners()) })
+	asns := make([]uint32, 0, len(found))
+	for asn := range found {
+		asns = append(asns, asn)
+	}
+	slices.Sort(asns)
+	return asns, errors.Join(errs...)
+}
+
+// ownerValues returns the owners of an owner table, and its error.
+func ownerValues[K comparable](owners map[K]bpf.OwnerTag, err error) ([]bpf.OwnerTag, error) {
+	out := make([]bpf.OwnerTag, 0, len(owners))
+	for _, o := range owners {
+		out = append(out, o)
+	}
+	return out, err
+}
+
+// PurgeBuiltinASN removes everything the BGP applier of asn wrote, for an
+// applier this process does not run: the headend entries and MUP uplinks of
+// PurgeBuiltinHeadends, then, once those are gone, its VPN ECMP groups, then
+// the EVPN state of PurgeBuiltinEVPN. An applier sweeps only the entries of
+// its own ASN, so with pinned maps the entries of the ASN an earlier run was
+// configured with would otherwise stay: they keep forwarding, and refuse the
+// writes and removals of the applier now running for the same prefix, MAC
+// or peer (bpf.ErrEntryOwnerMismatch). The MUP gates stay (see
+// IsBuiltinRouteOwner); the shared gate takes over a BGP applier's gate of
+// any ASN when written. It returns how many entries it removed; on any
+// failure it returns an error, and the start stops.
+func PurgeBuiltinASN(ops PurgeOps, asn uint32, logger *zap.Logger) (int, error) {
+	removed, err := PurgeBuiltinHeadends(ops, asn)
+	if err != nil {
+		return removed, fmt.Errorf("remove the headend entries of the BGP applier of AS %d: %w", asn, err)
+	}
+	n, err := purgeVPNGroups(ops, asn)
+	removed += n
+	if err != nil {
+		return removed, fmt.Errorf("remove the VPN ECMP groups of the BGP applier of AS %d: %w", asn, err)
+	}
+	n, err = PurgeBuiltinEVPN(ops, asn, logger)
+	removed += n
+	if err != nil {
+		return removed, fmt.Errorf("remove the EVPN entries of the BGP applier of AS %d: %w", asn, err)
+	}
+	return removed, nil
+}
+
+// purgeVPNGroups removes the ECMP groups the applier of asn holds for VPN
+// prefixes (bpf.OwnerBGPVPNGroup). Call it once the triggers naming them
+// are gone.
+func purgeVPNGroups(ops ecmpOps, asn uint32) (int, error) {
+	owners, err := ops.ListEcmpGroupOwners()
+	if err != nil {
+		return 0, fmt.Errorf("list ecmp group owners: %w", err)
+	}
+	owner := bpf.OwnerBGPVPNGroup(asn)
+	removed := 0
+	var errs []error
+	for id, o := range owners {
+		if o != owner {
+			continue
+		}
+		if err := ops.DeleteEcmpGroup(id, owner); err != nil {
+			errs = append(errs, fmt.Errorf("remove ecmp group %d: %w", id, err))
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
+}
+
+// PurgeDanglingLearnedFDB removes the remote MACs the data plane learned
+// that point at a peer index no peer holds (see sweepDanglingLearnedFDB),
+// for a start with no applier, which PurgeBuiltinEVPN would otherwise run
+// on every start: a purge that removed an earlier run's peers and then
+// failed leaves no owner behind to say that a sweep is still owed. It
+// returns how many it removed; on any failure (each is logged) it returns
+// an error, and the start stops.
+func PurgeDanglingLearnedFDB(ops fdbBdOps, logger *zap.Logger) (int, error) {
+	a := &Applier{fdbBd: ops, logger: logger.Named("bgp.apply")}
+	n, ok := a.sweepDanglingLearnedFDB()
+	if !ok {
+		return n, errors.New("the learned MACs that point at a removed peer could not all be removed (each failure is logged above)")
 	}
 	return n, nil
 }

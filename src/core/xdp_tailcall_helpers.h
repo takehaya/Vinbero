@@ -104,10 +104,34 @@ static __always_inline struct tailcall_ctx *tailcall_ctx_read(void)
 // slot from any context, a headend plugin running for a tenant packet for
 // example, so the endpoint checks the ingress VRF itself: a non-zero vrf_id
 // reads as no context, and every caller drops on that.
+//
+// The same goes for a context no endpoint dispatcher wrote. The union then
+// holds a headend_entry, and its mode (16 to 31 for a plugin) would read as a
+// built-in SID action, for which a decap needs no VRF grant.
 static __always_inline struct tailcall_ctx *tailcall_ctx_read_endpoint(void)
 {
     struct tailcall_ctx *tctx = tailcall_ctx_read();
-    if (tctx && tctx->vrf_id != 0)
+    if (!tctx || tctx->vrf_id != 0)
+        return NULL;
+    if (tctx->dispatch_type != DISPATCH_LOCALSID &&
+        tctx->dispatch_type != DISPATCH_NOSRH)
+        return NULL;
+    return tctx;
+}
+
+// Read context in a built-in headend program (headend_v4/v6/l2_progs). An
+// endpoint dispatch writes only the 4 bytes of sid_entry into the union, so the
+// rest of headend is what the last headend packet on this CPU left there, the
+// segment list of another tenant included. Such a context reads as none, and
+// every caller drops on that.
+static __always_inline struct tailcall_ctx *tailcall_ctx_read_headend(void)
+{
+    struct tailcall_ctx *tctx = tailcall_ctx_read();
+    if (!tctx)
+        return NULL;
+    if (tctx->dispatch_type != DISPATCH_HEADEND_V4 &&
+        tctx->dispatch_type != DISPATCH_HEADEND_V6 &&
+        tctx->dispatch_type != DISPATCH_HEADEND_L2)
         return NULL;
     return tctx;
 }

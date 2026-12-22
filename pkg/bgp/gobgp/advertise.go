@@ -106,9 +106,11 @@ func (s *Session) canonicalRouteKey(key bgp.RouteKey) (bgp.RouteKey, error) {
 		}
 		return key, nil
 	}
-	prefix, err := netip.ParsePrefix(key.Prefix)
+	// Checked before it is masked: ::ffff:10.0.0.1/0 masks to ::/0, which is
+	// another route.
+	prefix, err := parseNLRIPrefix(key.Family, key.Prefix)
 	if err != nil {
-		return key, fmt.Errorf("parse prefix %q: %w", key.Prefix, err)
+		return key, err
 	}
 	key.Prefix = prefix.Masked().String()
 	return key, nil
@@ -290,9 +292,40 @@ func vpnEndpointBehavior(r bgp.VPNRoute) gobgppkt.SRBehavior {
 	return gobgppkt.END_DT4
 }
 
+// parseNLRIPrefix parses the prefix of a VPNv4, VPNv6 or IPv6 unicast route
+// and checks that it is of the family's address family.
+//
+// An NLRI is a length and that many bits, so nothing on the wire says which
+// address family it was written in. A peer reads 10.0.0.0/24 in an IPv6
+// family as a00::/24, and ends the session over an IPv6 prefix longer than 32
+// bits in VPNv4. An IPv4-mapped prefix belongs to neither: it is an IPv4 one
+// in IPv6 spelling.
+func parseNLRIPrefix(f bgp.Family, s string) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("parse prefix %q: %w", s, err)
+	}
+	want := "IPv6"
+	if f == bgp.FamilyVPNv4 {
+		want = "IPv4"
+	}
+	if prefix.Addr().Is4In6() || prefix.Addr().Is4() != (f == bgp.FamilyVPNv4) {
+		return netip.Prefix{}, fmt.Errorf("%s prefix %q is not %s", f, s, want)
+	}
+	return prefix, nil
+}
+
 // encodeVPNPath builds the gobgp Path for a VPNv4 / VPNv6 advertisement.
 // It is the inverse of decodeVPNRoute.
+//
+// Any other family is refused. gobgp files a path under the family it names
+// without looking at the NLRI: a VPN NLRI in the EVPN table panics in gobgp's
+// own goroutine, and in another table it goes out as a route of that family.
 func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
+	if r.Family != bgp.FamilyVPNv4 && r.Family != bgp.FamilyVPNv6 {
+		return nil, fmt.Errorf("unsupported BGP family %q for a VPN route (want %s or %s)",
+			r.Family, bgp.FamilyVPNv4, bgp.FamilyVPNv6)
+	}
 	family, err := vinberoFamilyToAPI(r.Family)
 	if err != nil {
 		return nil, err
@@ -301,9 +334,9 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse RD %q: %w", r.RD, err)
 	}
-	prefix, err := netip.ParsePrefix(r.Prefix)
+	prefix, err := parseNLRIPrefix(r.Family, r.Prefix)
 	if err != nil {
-		return nil, fmt.Errorf("parse prefix %q: %w", r.Prefix, err)
+		return nil, err
 	}
 	nlri, err := gobgppkt.NewLabeledVPNIPAddrPrefix(prefix.Masked(), *gobgppkt.NewMPLSLabelStack(0), rd)
 	if err != nil {
@@ -327,41 +360,21 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 		return nil, fmt.Errorf("Prefix-SID Sub-Sub-TLVs require an SRv6 SID")
 	}
 	if r.SRv6SID != "" {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if err != nil {
-			return nil, fmt.Errorf("parse SRv6 SID %q: %w", r.SRv6SID, err)
-		}
-		var subSubs []gobgppkt.PrefixSIDTLVInterface
-		if st := r.SIDStructure; !st.IsZero() {
-			// Advertising a transposition means the transposed SID bits are
-			// zeroed and carried in the VPN label (RFC 9252 §4). This encoder
-			// does neither, so a non-zero transposition would put the peer's
-			// fold out of sync with the wire -- reject rather than lie.
-			if st.TranspositionLen != 0 || st.TranspositionOffset != 0 {
-				return nil, fmt.Errorf("SID Structure with transposition %d/%d is not supported on advertise",
-					st.TranspositionLen, st.TranspositionOffset)
-			}
-			subSubs = append(subSubs, gobgppkt.NewSRv6SIDStructureSubSubTLV(
-				st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen,
-				st.ArgumentLen, st.TranspositionLen, st.TranspositionOffset))
-		}
-		customSubs, err := buildCustomPrefixSIDSubSubTLVs(r.PrefixSIDSubSubTLVs)
+		psid, err := buildSRv6ServicePrefixSID(
+			gobgppkt.TLVTypeSRv6L3Service, r.SRv6SID, vpnEndpointBehavior(r), r.SIDStructure, r.PrefixSIDSubSubTLVs)
 		if err != nil {
 			return nil, err
 		}
-		subSubs = append(subSubs, customSubs...)
-		infoSubTLV := gobgppkt.NewSRv6InformationSubTLV(sid, vpnEndpointBehavior(r), subSubs...)
-		svcTLV := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, infoSubTLV)
-		attrs = append(attrs, gobgppkt.NewPathAttributePrefixSID(svcTLV))
+		attrs = append(attrs, psid)
 	}
 	if lcAttr, err := buildLargeCommunitiesAttr(r.LargeCommunities); err != nil {
 		return nil, err
 	} else if lcAttr != nil {
 		attrs = append(attrs, lcAttr)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateNextHop(r.NextHop)
 	if err != nil {
-		return nil, fmt.Errorf("parse nexthop %q: %w", r.NextHop, err)
+		return nil, fmt.Errorf("next hop %w", err)
 	}
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(family, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)
 	if err != nil {
@@ -374,17 +387,17 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 // encodeUnicastPath builds the gobgp Path for an IPv6 unicast
 // advertisement.
 func encodeUnicastPath(r bgp.UnicastRoute) (*apiutil.Path, error) {
-	prefix, err := netip.ParsePrefix(r.Prefix)
+	prefix, err := parseNLRIPrefix(bgp.FamilyIPv6Unicast, r.Prefix)
 	if err != nil {
-		return nil, fmt.Errorf("parse prefix %q: %w", r.Prefix, err)
+		return nil, err
 	}
 	nlri, err := gobgppkt.NewIPAddrPrefix(prefix.Masked())
 	if err != nil {
 		return nil, fmt.Errorf("build IPv6 NLRI: %w", err)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateNextHop(r.NextHop)
 	if err != nil {
-		return nil, fmt.Errorf("parse nexthop %q: %w", r.NextHop, err)
+		return nil, fmt.Errorf("next hop %w", err)
 	}
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
 		gobgppkt.RF_IPv6_UC, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)

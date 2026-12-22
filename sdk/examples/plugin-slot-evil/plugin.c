@@ -1,4 +1,6 @@
 // plugin_slot_evil.c — Negative example for the Vinbero plugin SDK.
+// program: plugin_slot_evil
+// expect-reject: plugin ELF declares contents for the shared map "sid_endpoint_progs"
 //
 // The registered program passes the checks of its instructions, but the ELF
 // declares contents for the shared PROG_ARRAY `sid_endpoint_progs`. A loader

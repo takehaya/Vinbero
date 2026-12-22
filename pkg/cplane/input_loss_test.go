@@ -243,7 +243,7 @@ func TestTrackerDrops(t *testing.T) {
 		c := changed(t)
 		tracker.see(c, 4)
 		tracker.dropped(c, 4)
-		tracker.published()
+		tracker.published(nil)
 		if tracker.live([]uint64{h}, "vpn") {
 			t.Fatal("a replay that read the path before the drop cleared the loss")
 		}
@@ -293,7 +293,7 @@ func TestTrackerDrops(t *testing.T) {
 		tracker.see(c, 3)
 		tracker.dropped(c, 3)
 		tracker.beginReplay(5)
-		tracker.published()
+		tracker.published(nil)
 		tracker.mu.Lock()
 		path := tracker.paths[h]
 		tracker.mu.Unlock()
@@ -711,17 +711,16 @@ func TestDroppedEventWithoutIdentityIsStrict(t *testing.T) {
 	p.worker.onDrop(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
 		Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: m.seq.Add(1), Route: &v1.PluginRoute{Family: "vpnv4"},
 	}}})
-	p.ops.mu.Lock()
-	strict := p.ops.inputCleanupStrict
-	p.ops.mu.Unlock()
-	if !strict {
-		t.Fatal("the loss is not strict")
-	}
+	// The drop arms the sweeper, whose cleanup may run before or after
+	// this point and clears the strict flag once it succeeds: judge the
+	// loss by what a cleanup leaves. A sparing one keeps "x", which names
+	// a source.
+	p.input.sweeper.waitIdle()
 	if err := p.ops.cleanupInput(); err != nil {
 		t.Fatal(err)
 	}
 	if got := v4(ops); len(got) != 0 {
-		t.Fatalf("a strict cleanup kept %v", got)
+		t.Fatalf("the loss is not strict: the cleanup kept %v", got)
 	}
 }
 
@@ -729,7 +728,7 @@ func TestDroppedEventWithoutIdentityIsStrict(t *testing.T) {
 // by that cleanup's success.
 func TestStrictLossDuringASparingCleanup(t *testing.T) {
 	_, src, ops, p, r0 := lossSources(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
-	putLocalSID(t, p.ops)
+	putLocalSID(t, p)
 	_, releaseReplay := stallReplay(t, p)
 	defer releaseReplay()
 	entered, gate := make(chan struct{}), make(chan struct{})
@@ -784,7 +783,7 @@ func TestStrictLossDuringASparingCleanup(t *testing.T) {
 // headends first.
 func TestStrictEscalationWhileWaitingForSIDLock(t *testing.T) {
 	_, src, ops, p, r0 := lossSources(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
-	putLocalSID(t, p.ops)
+	putLocalSID(t, p)
 	// Hold LocalSIDSet.opMu so the sparing cleanup blocks at ReleaseOwnerIf
 	// after deleting the sourceless headend.
 	p.ops.localSIDs.opMu.Lock()
@@ -839,10 +838,11 @@ func TestStrictEscalationWhileWaitingForSIDLock(t *testing.T) {
 	})
 }
 
-// putLocalSID gives the plugin one local SID, as its own declaration would.
-func putLocalSID(t *testing.T, p *PluginOps) {
+// putLocalSID gives the plugin one local SID, as its own declaration would,
+// and waits until the worker has handed the plugin the event that answers it.
+func putLocalSID(t *testing.T, p *plugin) {
 	t.Helper()
-	g, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID))
+	g, err := p.ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -850,15 +850,16 @@ func putLocalSID(t *testing.T, p *PluginOps) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = p.ApplyPut(g, chunk); err != nil {
+	if err = p.ops.ApplyPut(g, chunk); err != nil {
 		t.Fatal(err)
 	}
-	if err = p.ApplyCommit(g); err != nil {
+	if err = p.ops.ApplyCommit(g); err != nil {
 		t.Fatal(err)
 	}
-	if n := p.localSIDs.LiveCount(p.owner); n != 1 {
+	if n := p.ops.localSIDs.LiveCount(p.ops.owner); n != 1 {
 		t.Fatalf("local SIDs after the declaration: %d", n)
 	}
+	onWorker(t, p, func() {})
 }
 
 // The sweeper's retry of a dead plugin's cleanup finishes the dead
@@ -1175,8 +1176,10 @@ func TestLateDropFollowsASecondReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := current(m)
+	// C's sweeper acts on what the adoption condemned: nothing.
+	c.input.sweeper.waitIdle()
 	if !installed(ops, "10.1.9.0/24") {
-		t.Fatalf("B's handoff to C was not clean: %v", v4(ops))
+		t.Fatalf("C did not keep the outputs B handed over: %v", v4(ops))
 	}
 	close(hold)
 	<-emitted
@@ -1273,7 +1276,7 @@ func TestInheritedGroupsAreRepaired(t *testing.T) {
 func TestFlushReleasesLocalSIDsLast(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m, src, ops, p)
-	putLocalSID(t, p.ops)
+	putLocalSID(t, p)
 	ops.failDelete("10.1.0.0/24")
 	if err := p.ops.Flush(); err == nil {
 		t.Fatal("the flush did not fail")
@@ -1467,18 +1470,11 @@ func TestFailedTrapSparingCleanupRestartsAndRetries(t *testing.T) {
 // headends are removed.
 func TestPerGroupDeathPastRestartLimitIsStrictAndRecordsFault(t *testing.T) {
 	m, _, ops, p, _ := lossSources(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
-	putLocalSID(t, p.ops)
-	// Put the plugin at the restart limit so the next trap kills it.
-	m.mu.Lock()
-	p.restarts = maxRestarts
-	m.mu.Unlock()
+	putLocalSID(t, p)
 	ops.failDelete("10.1.0.0/24")
-	m.instanceFailed(p, errors.New("final fatal trap"))
-	st, ok := m.StatsFor("custom-behavior")
-	if !ok || !st.Dead {
-		t.Fatalf("plugin did not die past restart limit: %+v", st)
-	}
-	if !strings.Contains(st.InputFault, "final fatal trap") {
+	kill(t, m, p)
+	st, _ := m.StatsFor("custom-behavior")
+	if !strings.Contains(st.InputFault, "injected failure") {
 		t.Fatalf("dead plugin stats lost final InputFault: %+v", st)
 	}
 	if n := p.ops.localSIDs.LiveCount(p.ops.owner); n != 1 {
@@ -1942,7 +1938,7 @@ func TestUnshownWithdrawnEqualDropForgottenAfterReplayPublish(t *testing.T) {
 	tr.see(w, 1)
 	tr.dropped(w, 1)
 	tr.beginReplay(2)
-	if _, ok := tr.published(); !ok {
+	if _, _, ok := tr.published(nil); !ok {
 		t.Fatal("published returned false on open tracker")
 	}
 	tr.mu.Lock()

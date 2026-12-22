@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -51,7 +52,7 @@ func TestVrfBgpBindAndUnbind(t *testing.T) {
 
 	checkRejected(t, bind, []rejectCase{
 		{name: "vrf is required", args: []string{"vrf-bgp", "bind"}, wantErr: `"vrf"`},
-		{name: "rt without a family", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
+		{name: "rt that is only a family", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
 		{name: "rt that is not a pair", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4:65000"}, wantErr: "want ASN:value or IP:value"},
 		{name: "rt direction without an RT", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--rt", "vpnv4:65000:import"}, wantErr: "direction without an RT"},
 		{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "bind", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
@@ -118,10 +119,12 @@ func TestVrfBgpListTable(t *testing.T) {
 	checkJSON(t, run, list.resp.Bindings, "vrf-bgp", "list")
 }
 
-// update is a patch: every flag the caller did not pass keeps the stored
-// value. The RT inputs are one group, so touching any of them replaces the
-// stored families instead of merging with them.
-func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
+// update is a patch: a flag the caller passed wins, an empty or zero value
+// included (--rt has no empty form), and every flag the caller did not pass
+// keeps the stored value. The
+// RT inputs are one group, so touching any of them replaces the stored families
+// and legacy lists instead of merging with them.
+func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 	prior := &v1.VrfBgpBinding{
 		VrfName:             "tenant-a",
 		ImportRts:           []string{"65000:1"},
@@ -134,10 +137,11 @@ func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
 		EndpointBehavior:    0x8001,
 		Families: map[string]*v1.VrfBgpFamily{
 			"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:200", Direction: "import"}}},
+			"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:201"}}},
 		},
 	}
 	list := &rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure,
-		resp: &v1.VrfBgpListResponse{Bindings: []*v1.VrfBgpBinding{prior}}}
+		resp: &v1.VrfBgpListResponse{Bindings: []*v1.VrfBgpBinding{{VrfName: "tenant-z", Rd: "65100:1"}, prior}}}
 	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure,
 		resp: &v1.UpdateBindingResponse{Binding: &v1.VrfBgpBinding{VrfName: "tenant-a"}}}
 
@@ -154,11 +158,40 @@ func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
 			EndpointBehavior:    0x8001,
 			Families: map[string]*v1.VrfBgpFamily{
 				"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:200", Direction: "import"}}},
+				"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:201"}}},
 			},
 		}
 		mutate(binding)
 		return &v1.UpdateBindingRequest{Binding: binding}
 	}
+
+	clearRTs := func(b *v1.VrfBgpBinding) { b.ImportRts, b.ExportRts, b.Families = nil, nil, nil }
+
+	// One flag at a time, so a flag whose guard looks at another one is seen
+	// both when it is passed and when it is not.
+	var single []requestCase
+	for _, tc := range []struct {
+		flag, value string
+		mutate      func(*v1.VrfBgpBinding)
+	}{
+		{"--rd", "65100:999", func(b *v1.VrfBgpBinding) { b.Rd = "65100:999" }},
+		{"--rd", "", func(b *v1.VrfBgpBinding) { b.Rd = "" }},
+		{"--default-locator", "loc2", func(b *v1.VrfBgpBinding) { b.DefaultLocator = "loc2" }},
+		{"--default-locator", "", func(b *v1.VrfBgpBinding) { b.DefaultLocator = "" }},
+		{"--redistribute", "static", func(b *v1.VrfBgpBinding) { b.Redistribute = []string{"static"} }},
+		{"--redistribute", "", func(b *v1.VrfBgpBinding) { b.Redistribute = nil }},
+		{"--max-prefixes", "7", func(b *v1.VrfBgpBinding) { b.MaxPrefixes = 7 }},
+		{"--max-prefixes", "0", func(b *v1.VrfBgpBinding) { b.MaxPrefixes = 0 }},
+		{"--mup-gtp4-source-prefix", "fc00:2::/96", func(b *v1.VrfBgpBinding) { b.MupGtp4SourcePrefix = "fc00:2::/96" }},
+		{"--mup-gtp4-source-prefix", "", func(b *v1.VrfBgpBinding) { b.MupGtp4SourcePrefix = "" }},
+		{"--endpoint-behavior", "0x8002", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0x8002 }},
+		{"--endpoint-behavior", "0", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0 }},
+		{"--endpoint-behavior", "", func(b *v1.VrfBgpBinding) { b.EndpointBehavior = 0 }},
+	} {
+		single = append(single, requestCase{name: tc.flag + "=" + tc.value, rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", tc.flag, tc.value}, want: full(tc.mutate)})
+	}
+	checkRequests(t, []fakeRPC{list, update}, single)
 
 	checkRequests(t, []fakeRPC{list, update}, []requestCase{
 		// --endpoint-behavior 0 is an explicit return to the built-in behavior,
@@ -169,6 +202,25 @@ func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
 				b.Rd = "65100:999"
 				b.EndpointBehavior = 0
 			})},
+		// Each legacy list alone also counts as touching the RT group.
+		{name: "import list replaced", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", "65000:9"},
+			want: full(func(b *v1.VrfBgpBinding) {
+				b.ImportRts = []string{"65000:9"}
+				b.ExportRts = nil
+				b.Families = nil
+			})},
+		{name: "export list replaced", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--export-rts", "65000:8"},
+			want: full(func(b *v1.VrfBgpBinding) {
+				b.ImportRts = nil
+				b.ExportRts = []string{"65000:8"}
+				b.Families = nil
+			})},
+		{name: "route targets cleared through the import list", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", ""}, want: full(clearRTs)},
+		{name: "route targets cleared through the export list", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--export-rts", ""}, want: full(clearRTs)},
 		// Touching --rt replaces the family map and clears the legacy lists,
 		// which the caller did not pass.
 		{name: "families replaced", rpc: update,
@@ -180,6 +232,29 @@ func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
 					"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
 				}
 			})},
+		{name: "another family replaces the stored one", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "evpn:65000:999"},
+			want: full(func(b *v1.VrfBgpBinding) {
+				b.ImportRts = nil
+				b.ExportRts = nil
+				b.Families = map[string]*v1.VrfBgpFamily{
+					"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
+				}
+			})},
+		{name: "every route target flag together", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", "65000:9", "--export-rts", "65000:8",
+				"--rt", "evpn:65000:999", "--rt", "vpnv6:65000:998"},
+			want: full(func(b *v1.VrfBgpBinding) {
+				b.ImportRts = []string{"65000:9"}
+				b.ExportRts = []string{"65000:8"}
+				b.Families = map[string]*v1.VrfBgpFamily{
+					"evpn":  {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
+					"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:998"}}},
+				}
+			})},
+		{name: "no flag keeps everything", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a"},
+			want: full(func(*v1.VrfBgpBinding) {})},
 		// No prior binding: nothing to preserve.
 		{name: "no prior binding", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-b"},
@@ -196,11 +271,16 @@ func TestVrfBgpUpdatePreservesOmittedFields(t *testing.T) {
 // Flags that cannot be parsed stop update before it reads or writes
 // anything.
 func TestVrfBgpUpdateRejectsBadFlags(t *testing.T) {
-	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure}
-	checkRejected(t, update, []rejectCase{
-		{name: "rt without a family", args: []string{"vrf-bgp", "update", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
-		{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "update", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
-	})
+	for _, r := range []fakeRPC{
+		&rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure},
+		&rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure},
+	} {
+		checkRejected(t, r, []rejectCase{
+			{name: "rt that is only a family", args: []string{"vrf-bgp", "update", "--vrf", "v", "--rt", "vpnv4"}, wantErr: "want FAMILY:RT"},
+			{name: "endpoint behavior outside the plugin range", args: []string{"vrf-bgp", "update", "--vrf", "v", "--endpoint-behavior", "0x7FFF"}, wantErr: "--endpoint-behavior"},
+			{name: "max-prefixes past 32 bits", args: []string{"vrf-bgp", "update", "--vrf", "v", "--max-prefixes", "4294967296"}, wantErr: "--max-prefixes"},
+		})
+	}
 }
 
 // A failure to read the stored binding stops the update before it is sent:
@@ -209,8 +289,8 @@ func TestVrfBgpUpdateStopsWhenPriorStateIsUnknown(t *testing.T) {
 	list := &rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure, err: errors.New("list unavailable")}
 	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure}
 	_, _, err := vinberoCLI(t, list, update)("vrf-bgp", "update", "--vrf", "tenant-a", "--rd", "65100:999")
-	if err == nil || err.Error() == "" {
-		t.Fatal("update succeeded without reading the prior binding")
+	if err == nil || !strings.Contains(err.Error(), "fetch prior binding state: ") || !strings.Contains(err.Error(), "list unavailable") {
+		t.Fatalf("err = %v, want the failed read of the prior binding", err)
 	}
 	if update.request() != nil {
 		t.Errorf("update was sent: %v", update.request())
@@ -331,22 +411,24 @@ func TestVrfBgpFamilyCommands(t *testing.T) {
 func TestSplitRTAndDirection(t *testing.T) {
 	for _, tc := range []struct {
 		in, rt, dir string
-		wantErr     bool
+		wantErr     string
 	}{
 		{in: "65000:200", rt: "65000:200"},
 		{in: "65000:200:import", rt: "65000:200", dir: "import"},
 		{in: "65000:200:BOTH", rt: "65000:200", dir: "both"},
 		{in: "10.0.0.1:200", rt: "10.0.0.1:200"},
+		// An empty last part is not a direction; the daemon refuses the RT.
+		{in: "65000:200:", rt: "65000:200:"},
 		{in: "10.0.0.1:200:export", rt: "10.0.0.1:200", dir: "export"},
-		{in: "65000", wantErr: true},
-		{in: "import", wantErr: true},
-		{in: "65000:import", wantErr: true},
+		{in: "65000", wantErr: "want ASN:value or IP:value"},
+		{in: "import", wantErr: "want ASN:value or IP:value"},
+		{in: "65000:import", wantErr: "direction without an RT"},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			rt, dir, err := splitRTAndDirection(tc.in)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("want an error, got rt=%q dir=%q", rt, dir)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got rt=%q dir=%q err=%v, want an error containing %q", rt, dir, err, tc.wantErr)
 				}
 				return
 			}
@@ -361,16 +443,15 @@ func TestSplitRTAndDirection(t *testing.T) {
 }
 
 // The server's answer is the command's result: a failing RPC exits non-zero
-// for every vrf-bgp verb.
+// for every vrf-bgp verb that sends one RPC. update reads before it writes;
+// TestVrfBgpUpdateStopsWhenPriorStateIsUnknown and
+// TestVrfBgpUpdateFailsWhenUpdateRPCFails cover its two failures.
 func TestVrfBgpCommandsFailWhenTheServerDoes(t *testing.T) {
 	err := errors.New("vrf-bgp service unavailable")
-	list := &rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure}
 	rpcs := []fakeRPC{
 		&rpc[v1.VrfBgpBindRequest, v1.VrfBgpBindResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpBindProcedure, err: err},
 		&rpc[v1.VrfBgpUnbindRequest, v1.VrfBgpUnbindResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpUnbindProcedure, err: err},
 		&rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure, err: err},
-		list,
-		&rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure, err: err},
 		&rpc[v1.AddRouteTargetRequest, v1.AddRouteTargetResponse]{procedure: vinberov1connect.VrfBgpServiceAddRouteTargetProcedure, err: err},
 		&rpc[v1.RemoveRouteTargetRequest, v1.RemoveRouteTargetResponse]{procedure: vinberov1connect.VrfBgpServiceRemoveRouteTargetProcedure, err: err},
 		&rpc[v1.ListRouteTargetsRequest, v1.ListRouteTargetsResponse]{procedure: vinberov1connect.VrfBgpServiceListRouteTargetsProcedure, err: err},
@@ -378,13 +459,8 @@ func TestVrfBgpCommandsFailWhenTheServerDoes(t *testing.T) {
 		&rpc[v1.AddFamilyRequest, v1.AddFamilyResponse]{procedure: vinberov1connect.VrfBgpServiceAddFamilyProcedure, err: err},
 		&rpc[v1.RemoveFamilyRequest, v1.RemoveFamilyResponse]{procedure: vinberov1connect.VrfBgpServiceRemoveFamilyProcedure, err: err},
 	}
-	// Two handlers on the same path would conflict; the mux keeps the last,
-	// so the failing VrfBgpList is served and update's prior-state read
-	// stops it before the update RPC. Drop the duplicate healthy handler.
-	rpcs = append(rpcs[:3], rpcs[4:]...)
 	opsFile := writeTemp(t, "ops.yaml", "ops:\n  - kind: add\n    family: vpnv4\n    rt: \"65000:200\"\n")
-	run := vinberoCLI(t, rpcs...)
-	for _, args := range [][]string{
+	checkFails(t, vinberoCLI(t, rpcs...), err, [][]string{
 		{"vrf-bgp", "bind", "--vrf", "tenant-a"},
 		{"vrf-bgp", "unbind", "--vrf", "tenant-a"},
 		{"vrf-bgp", "list"},
@@ -394,19 +470,15 @@ func TestVrfBgpCommandsFailWhenTheServerDoes(t *testing.T) {
 		{"vrf-bgp", "rt", "batch", "--vrf", "tenant-a", "--from-file", opsFile},
 		{"vrf-bgp", "family", "add", "--vrf", "tenant-a", "--family", "vpnv4"},
 		{"vrf-bgp", "family", "remove", "--vrf", "tenant-a", "--family", "vpnv4"},
-	} {
-		if _, _, err := run(args...); err == nil {
-			t.Errorf("%v exited 0 after the RPC failed", args)
-		}
-	}
+	})
 }
 
 // update fails when the update RPC itself does, even though the prior state
 // was read successfully.
 func TestVrfBgpUpdateFailsWhenUpdateRPCFails(t *testing.T) {
 	list := &rpc[v1.VrfBgpListRequest, v1.VrfBgpListResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpListProcedure}
-	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure, err: errors.New("refused")}
-	if _, _, err := vinberoCLI(t, list, update)("vrf-bgp", "update", "--vrf", "tenant-a", "--rd", "65100:999"); err == nil {
-		t.Error("update exited 0 after the RPC failed")
-	}
+	update := &rpc[v1.UpdateBindingRequest, v1.UpdateBindingResponse]{procedure: vinberov1connect.VrfBgpServiceUpdateBindingProcedure, err: errors.New("update refused")}
+	checkFails(t, vinberoCLI(t, list, update), update.err, [][]string{
+		{"vrf-bgp", "update", "--vrf", "tenant-a", "--rd", "65100:999"},
+	})
 }

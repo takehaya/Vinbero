@@ -459,7 +459,6 @@ func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
 		{name: "flow mapping", doc: anchors + "bgp:\n  vrf_bindings: [{vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: 0x8001}]\n", want: 0x8001},
 		{name: "null-tagged binding with a code", doc: anchors + "bgp:\n  vrf_bindings:\n    - !!null {vrf_name: tenant-a, rd: \"65000:100\", endpoint_behavior: 0x8001}\n", want: 0x8001},
 		{name: "null-tagged binding without the key", doc: anchors + "bgp:\n  vrf_bindings:\n    - !!null {vrf_name: tenant-a, rd: \"65000:100\"}\n"},
-		{name: "unknown key with a sequence as a map key", doc: binding("      x-costs: { [edge, core]: 10 }\n")},
 
 		{name: "null", doc: value("null"), wantErr: noValue},
 		{name: "tilde", doc: value("~"), wantErr: noValue},
@@ -493,6 +492,8 @@ func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
 		{name: "opaque", doc: value("0xFFFF"), wantErr: outOfRange},
 		{name: "above 16 bits", doc: value("0x10000"), wantErr: outOfRange},
 
+		{name: "unknown key with a sequence as a map key", doc: binding("      x-costs: { [edge, core]: 10 }\n"), wantErr: "unknown key bgp.vrf_bindings[0].x-costs"},
+
 		{name: "duplicate key", doc: binding("      endpoint_behavior: null\n      endpoint_behavior: 0x8001\n"), wantErr: "already defined"},
 	}
 	for _, tc := range cases {
@@ -514,5 +515,28 @@ func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
 				t.Fatalf("EndpointBehavior = %#x, want %#x", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestValidatePeersAndAuth_DuplicateTrimmedKeychainName(t *testing.T) {
+	cfg := BGPConfig{
+		TcpAoKeychains: []BGPTcpAoKeychainConfig{
+			{
+				Name: "kc-core",
+				Keys: []BGPTcpAoKeyConfig{{SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "env:K1"}},
+			},
+			{
+				Name: " kc-core ",
+				Keys: []BGPTcpAoKeyConfig{{SendID: 2, ReceiveID: 2, Algorithm: "hmac-sha-1-96", MasterKeyRef: "env:K2"}},
+			},
+		},
+	}
+	if err := cfg.ValidatePeersAndAuth(); err == nil || !strings.Contains(err.Error(), "duplicate keychain") {
+		t.Fatalf("ValidatePeersAndAuth = %v, want duplicate keychain error", err)
+	}
+	for _, bad := range []string{"::ffff:0.0.0.0", "::ffff:224.0.0.1"} {
+		if err := (&BGPPeerConfig{Neighbor: bad}).Validate(); err == nil {
+			t.Fatalf("BGPPeerConfig(%s).Validate() = nil, want error", bad)
+		}
 	}
 }

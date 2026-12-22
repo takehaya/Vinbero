@@ -1,0 +1,399 @@
+package bpf
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+// releaseOps returns MapOperations whose clock the test moves, with a decap
+// SID of a control-plane plugin at prefix: aux {1} at the returned index,
+// granted VRF ifindex 7.
+func releaseOps(t *testing.T, prefix string) (*MapOperations, uint32, func(time.Duration)) {
+	t.Helper()
+	m := auxTestOps(t)
+	now := time.Unix(1000, 0)
+	m.sidClock = func() time.Time { return now }
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction(prefix, entry, NewSidAuxPluginRaw([]byte{1}), releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	idx := uint32(entry.AuxIndex)
+	if err := m.PutEndtVRFGrant(idx, 7); err != nil {
+		t.Fatal(err)
+	}
+	return m, idx, func(d time.Duration) { now = now.Add(d) }
+}
+
+var releaseOwner = OwnerPluginBundle("release")
+
+// granted reports whether idx still has the grant releaseOps wrote. A
+// failed read, or a grant for another VRF, fails the test: neither is the
+// grant gone.
+func granted(t *testing.T, m *MapOperations, idx uint32) bool {
+	t.Helper()
+	var g BpfPluginEndtVrf
+	err := m.objs.PluginEndtVrfMap.Lookup(idx, &g)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("read the grant of index %d: %v", idx, err)
+	}
+	if g.VrfIfindex != 7 {
+		t.Fatalf("grant of index %d names VRF ifindex %d, want 7", idx, g.VrfIfindex)
+	}
+	return true
+}
+
+// The index an in-place change switched away from keeps its aux, its owner
+// and its grant for AuxReleaseGrace, for packets that copied the old entry,
+// and is then freed, grant first.
+func TestInPlaceChange_KeepsTheOldIndexForTheGracePeriod(t *testing.T) {
+	const prefix = "fd00:1:a14::1/128"
+	m, idx, advance := releaseOps(t, prefix)
+	if _, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, NewSidAuxPluginRaw([]byte{2}), 7); err != nil {
+		t.Fatal(err)
+	}
+	advance(AuxReleaseGrace - 1)
+	m.ReleaseDueAux()
+	if aux, err := m.GetSidAux(idx); err != nil || !SidAuxPluginRawEqual(aux, []byte{1}) ||
+		m.AuxIndexOwner(idx) != AuxOwnerBuiltin || !granted(t, m, idx) {
+		t.Fatalf("within the grace period: aux %v (%v), owner %q, granted %v; want all unchanged",
+			aux, err, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+	advance(1)
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+		t.Fatalf("after the grace period: released %d, owner %q, granted %v; want the index free without its grant",
+			n, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
+
+// A release whose grant cannot be withdrawn keeps the index, is logged once
+// with the index and the SID, also when each try fails with another error,
+// and is tried again until it succeeds. A lost one would leave a grant that
+// makes VrfDelete refuse until the next start. That holds for the old index
+// of an in-place change and for the index of a held SID alike.
+func TestAuxRelease_RetriesAFailedRelease(t *testing.T) {
+	const prefix = "fd00:1:a14::2/128"
+	for name, change := range map[string]func(*MapOperations) error{
+		"changed in place": func(m *MapOperations) error {
+			_, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, nil, 0)
+			return err
+		},
+		"held": func(m *MapOperations) error { return m.DeleteSidFunction(prefix, releaseOwner) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, idx, advance := releaseOps(t, prefix)
+			if err := m.OpenSidIdentities("", zap.NewNop()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = m.CloseSidIdentities() })
+			m.SetSidHoldTime(time.Hour)
+			core, logs := observer.New(zap.WarnLevel)
+			m.sidLogger = zap.New(core)
+			tries := 0
+			m.grantDeleteFault = func(uint32) error {
+				tries++
+				return fmt.Errorf("injected, try %d", tries)
+			}
+			if err := change(m); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				advance(AuxReleaseGrace)
+				if n := m.ReleaseDueAux(); n != 0 || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+					t.Fatalf("failing release: released %d, owner %q; want the index kept", n, m.AuxIndexOwner(idx))
+				}
+			}
+			var released []observer.LoggedEntry
+			for _, e := range logs.All() {
+				if e.Message == "aux index of a changed or removed SID not released; trying again" {
+					released = append(released, e)
+				}
+			}
+			if len(released) != 1 {
+				t.Fatalf("%d log lines of the failed release, want 1: %v", len(released), logs.All())
+			}
+			if f := released[0].ContextMap(); f["aux_index"] != idx || f["prefix"] != prefix {
+				t.Errorf("logged %v, want index %d and %s", f, idx, prefix)
+			}
+			m.grantDeleteFault = nil
+			if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+				t.Fatalf("retry: released %d, owner %q, granted %v; want the index free without its grant",
+					n, m.AuxIndexOwner(idx), granted(t, m, idx))
+			}
+		})
+	}
+}
+
+// A release that keeps failing logs again when it fails at another step:
+// a log of the first step alone would hide why the grant stays.
+func TestAuxRelease_LogsAFailureAtAnotherStep(t *testing.T) {
+	const prefix = "fd00:1:a14::d/128"
+	m, idx, advance := releaseOps(t, prefix)
+	if _, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.sidLogger = zap.New(core)
+	m.sidReadFault = func() error { return errors.New("injected read") }
+	m.grantDeleteFault = func(uint32) error { return errors.New("injected grant delete") }
+	advance(AuxReleaseGrace)
+	m.ReleaseDueAux()
+	m.sidReadFault = nil
+	for range 3 {
+		if n := m.ReleaseDueAux(); n != 0 || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+			t.Fatalf("failing release: released %d, owner %q; want the index kept", n, m.AuxIndexOwner(idx))
+		}
+	}
+	var got []string
+	for _, e := range logs.FilterMessage("aux index of a changed or removed SID not released; trying again").All() {
+		got = append(got, e.ContextMap()["error"].(string))
+	}
+	if len(got) != 2 || !strings.Contains(got[0], "injected read") || !strings.Contains(got[1], "injected grant delete") {
+		t.Fatalf("logged %q, want the failed read once and then the failed grant delete once", got)
+	}
+}
+
+// H15: an index an entry refers to after all is not released when its
+// time comes; it is left to that entry, aux, owner and grant alike.
+func TestAuxRelease_LeavesAnIndexAnEntryRefersTo(t *testing.T) {
+	const prefix = "fd00:1:a14::3/128"
+	m, idx, advance := releaseOps(t, prefix)
+	if _, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	key, err := buildLpmKeyV6("fd00:1:a14::4/128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.objs.SidFunctionMap.Put(key, &SidFunctionEntry{Action: 33, AuxIndex: uint16(idx)}); err != nil {
+		t.Fatal(err)
+	}
+	advance(AuxReleaseGrace)
+	if n := m.ReleaseDueAux(); n != 0 || m.AuxIndexOwner(idx) != AuxOwnerBuiltin || !granted(t, m, idx) || len(m.auxReleases) != 0 {
+		t.Fatalf("released %d, owner %q, granted %v, %d waiting; want the index left to the entry",
+			n, m.AuxIndexOwner(idx), granted(t, m, idx), len(m.auxReleases))
+	}
+}
+
+// Only the host's indices wait for a retry. A plugin's index that a held SID
+// referred to can be freed by its plugin and go to another SID at once; a
+// retry left queued for it would then free that SID's index under it.
+func TestAuxRelease_QueuesOnlyTheHostsIndices(t *testing.T) {
+	const a, b = "fd00:1:a14::5/128", "fd00:1:a14::6/128"
+	m, _, advance := releaseOps(t, "fd00:1:a14::7/128")
+	if err := m.OpenSidIdentities("", zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.CloseSidIdentities() })
+	m.SetSidHoldTime(time.Hour)
+	tag := AuxOwnerPluginTag(MapTypeEndpoint, EndpointPluginBase)
+	idx := boundPluginAux(t, m, tag, a, 1)
+	m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
+	if err := m.DeleteSidFunction(a, OwnerRPC); err != nil { // held
+		t.Fatal(err)
+	}
+	m.grantDeleteFault = nil
+	if err := m.FreePluginAux(idx, tag); err != nil {
+		t.Fatal(err)
+	}
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction(b, entry, NewSidAuxPluginRaw([]byte{1}), releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	if uint32(entry.AuxIndex) != idx {
+		t.Fatalf("%s got index %d, want the freed %d", b, entry.AuxIndex, idx)
+	}
+	if err := m.PutEndtVRFGrant(idx, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.UpdateSidFunctionInPlace(b, releaseOwner, 33, NewSidAuxPluginRaw([]byte{2}), 7); err != nil {
+		t.Fatal(err)
+	}
+	advance(AuxReleaseGrace / 2)
+	m.ReleaseDueAux()
+	if m.AuxIndexOwner(idx) != AuxOwnerBuiltin || !granted(t, m, idx) {
+		t.Fatalf("index %d within the grace period of %s: owner %q, granted %v; want both kept",
+			idx, b, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
+
+// A failed in-place switch releases the new index and its grant, also when
+// the entry cannot be read right then: the release is tried again.
+func TestAuxRelease_FailedInPlaceSwitchReleasesTheNewIndex(t *testing.T) {
+	const prefix = "fd00:1:a14::8/128"
+	m, old, _ := releaseOps(t, prefix)
+	m.sidPutFault = func(*SidFunctionEntry) error {
+		m.sidReadFault = func() error { return errors.New("injected read") }
+		return errors.New("injected write")
+	}
+	if _, err := m.UpdateSidFunctionInPlace(prefix, releaseOwner, 33, NewSidAuxPluginRaw([]byte{2}), 7); err == nil {
+		t.Fatal("the in-place change succeeded with a failing entry write")
+	}
+	m.sidPutFault, m.sidReadFault = nil, nil
+	var fresh uint32
+	for _, info := range m.ListAuxByOwner("", 0, false) {
+		if info.Index != old {
+			fresh = info.Index
+		}
+	}
+	if fresh == 0 {
+		t.Fatal("the failed change allocated no index, or freed it already")
+	}
+	m.ReleaseDueAux()
+	if m.AuxIndexOwner(fresh) != "" || granted(t, m, fresh) {
+		t.Fatalf("new index %d after the retry: owner %q, granted %v; want it free without its grant",
+			fresh, m.AuxIndexOwner(fresh), granted(t, m, fresh))
+	}
+	if m.AuxIndexOwner(old) != AuxOwnerBuiltin || !granted(t, m, old) {
+		t.Fatalf("the SID's own index %d: owner %q, granted %v; want both kept", old, m.AuxIndexOwner(old), granted(t, m, old))
+	}
+}
+
+// An index a start cannot free, as its grant cannot be withdrawn, is tried
+// again: that start has nothing else that would free it.
+func TestCollectUnreferencedBuiltinAux_RetriesAFailedRelease(t *testing.T) {
+	const prefix = "fd00:1:a14::9/128"
+	m, idx, _ := releaseOps(t, prefix)
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.objs.SidFunctionMap.Delete(key); err != nil { // as a killed run leaves it
+		t.Fatal(err)
+	}
+	m.grantDeleteFault = func(uint32) error { return errors.New("injected") }
+	if n, err := m.CollectUnreferencedBuiltinAux(); n != 0 || err != nil || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+		t.Fatalf("collection with a failing grant delete = %d, %v, owner %q; want the index kept", n, err, m.AuxIndexOwner(idx))
+	}
+	m.grantDeleteFault = nil
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+		t.Fatalf("retry: released %d, owner %q, granted %v; want the index free without its grant", n, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
+
+// A start whose scan of sid_function_map fails frees nothing; ReleaseDueAux
+// makes the scan again, as nothing else would free those indices before the
+// next start.
+func TestReleaseDueAux_CollectsAfterAFailedStartScan(t *testing.T) {
+	const prefix = "fd00:1:a14::a/128"
+	m, idx, _ := releaseOps(t, prefix)
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.objs.SidFunctionMap.Delete(key); err != nil { // as a killed run leaves it
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	m.sidLogger = zap.New(core)
+	m.sidReadFault = func() error { return errors.New("injected") }
+	if _, err := m.CollectUnreferencedBuiltinAux(); err == nil || m.AuxIndexOwner(idx) != AuxOwnerBuiltin {
+		t.Fatalf("collection with a failing scan = %v, owner %q; want an error and the index kept", err, m.AuxIndexOwner(idx))
+	}
+	for range 3 {
+		if n := m.ReleaseDueAux(); n != 0 {
+			t.Fatalf("released %d while the scan fails", n)
+		}
+	}
+	// The start logs the failure it was given; the retries add nothing.
+	if n := logs.FilterMessage("aux indices no SID refers to not collected; trying again").Len(); n != 0 {
+		t.Fatalf("%d warnings from the retries of a start's failed scan, want 0", n)
+	}
+	m.sidReadFault = nil
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+		t.Fatalf("retry: released %d, owner %q, granted %v; want the index free without its grant", n, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
+
+// A create whose aux write fails keeps its new index when it cannot read the
+// entry back (H15). ReleaseDueAux frees it once a read works, and leaves the
+// old index of an in-place change to its grace period.
+func TestReleaseDueAux_CollectsAnIndexAFailedReadKept(t *testing.T) {
+	const changed = "fd00:1:a14::b/128"
+	m, waiting, advance := releaseOps(t, changed)
+	if _, err := m.UpdateSidFunctionInPlace(changed, releaseOwner, 33, NewSidAuxPluginRaw([]byte{2}), 7); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("injected")
+	m.auxPutFault = func(uint32) error {
+		m.sidReadFault = func() error { return injected }
+		return injected
+	}
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction("fd00:1:a14::c/128", entry, NewSidAuxPluginRaw([]byte{3}), releaseOwner); !errors.Is(err, injected) {
+		t.Fatalf("create = %v, want the injected failure", err)
+	}
+	kept := uint32(entry.AuxIndex)
+	if kept == 0 || m.AuxIndexOwner(kept) != AuxOwnerBuiltin {
+		t.Fatalf("index %d owner %q after the failed read, want it kept", kept, m.AuxIndexOwner(kept))
+	}
+	m.auxPutFault = nil
+	core, logs := observer.New(zap.WarnLevel)
+	m.sidLogger = zap.New(core)
+	for range 3 {
+		if n := m.ReleaseDueAux(); n != 0 || m.AuxIndexOwner(kept) != AuxOwnerBuiltin {
+			t.Fatalf("released %d while the scan fails, owner of the kept index %q", n, m.AuxIndexOwner(kept))
+		}
+	}
+	if n := logs.FilterMessage("aux indices no SID refers to not collected; trying again").Len(); n != 1 {
+		t.Fatalf("%d warnings for a scan that keeps failing, want 1", n)
+	}
+	m.sidReadFault = nil
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(kept) != "" {
+		t.Fatalf("released %d, owner of the kept index %q; want it free", n, m.AuxIndexOwner(kept))
+	}
+	if m.AuxIndexOwner(waiting) != AuxOwnerBuiltin || !granted(t, m, waiting) {
+		t.Fatal("the old index of the in-place change was freed within its grace period")
+	}
+	advance(AuxReleaseGrace)
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(waiting) != "" {
+		t.Fatalf("released %d after the grace period, owner %q; want the old index free", n, m.AuxIndexOwner(waiting))
+	}
+}
+
+// A create over a live entry with no owner row writes its entry, cannot
+// write the owner row, and cannot put the old entry back. The new entry
+// stays; ReleaseDueAux frees the old entry's index, which nothing refers to
+// any more.
+func TestReleaseDueAux_FreesTheIndexOfAnEntryNotPutBack(t *testing.T) {
+	const capacity = 32
+	m := holdOps(t, 0, capacity)
+	for i := 1; i <= capacity; i++ { // the owner map is full
+		if err := m.sidFunctionOwners.Put(mustKey(t, fmt.Sprintf("fd00:1:14::%x/128", i)), OwnerBuiltin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldIdx, err := m.auxAlloc.AllocOwner(AuxOwnerBuiltin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const p = "fd00:1:100::a/128"
+	old := SidFunctionEntry{Action: actionEndX, AuxIndex: uint16(oldIdx)}
+	if err := m.objs.SidFunctionMap.Put(mustKey(t, p), &old); err != nil { // no owner row
+		t.Fatal(err)
+	}
+	m.sidPutFault = func(e *SidFunctionEntry) error {
+		if *e == old {
+			return errors.New("injected put-back failure")
+		}
+		return nil
+	}
+	entry := &SidFunctionEntry{Action: actionEndX}
+	if err := m.CreateSidFunctionAs(p, entry, NewSidAuxNexthop(nexthopBytes(t, "fd00:1:1::99")), OwnerRPC, idA); err == nil {
+		t.Fatal("create succeeded, want the owner row to fail")
+	}
+	m.sidPutFault = nil
+	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(oldIdx) != "" || m.AuxIndexOwner(uint32(entry.AuxIndex)) != AuxOwnerBuiltin {
+		t.Fatalf("released %d, owner of the old index %q, of the new %q; want only the old one free",
+			n, m.AuxIndexOwner(oldIdx), m.AuxIndexOwner(uint32(entry.AuxIndex)))
+	}
+}

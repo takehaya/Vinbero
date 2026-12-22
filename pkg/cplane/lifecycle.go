@@ -150,8 +150,13 @@ const (
 // die records the generation's death, once. One taking over is fenced and
 // removes nothing; one the handover runs into is recorded unfenced, without
 // waiting for applyMu, which the handover holds while it writes; a holder
-// is fenced if it has an input policy, and then owes the removal.
-func (p *PluginOps) die() deathOutcome {
+// is fenced if it has an input policy, and then owes the removal. fault,
+// unless empty, is the cause a holder with an input policy shows as its
+// input fault from then on. It is recorded in the same step, so that a loss
+// landing while the death waits for applyMu does not replace it. The input
+// closes before that wait: what waits for applyMu too (a group repair)
+// writes nothing more.
+func (p *PluginOps) die(fault string) deathOutcome {
 	p.mu.Lock()
 	switch p.gen {
 	case genHandingOver:
@@ -159,6 +164,7 @@ func (p *PluginOps) die() deathOutcome {
 		p.mu.Unlock()
 		return deathRecorded
 	case genTakingOver, genHolds:
+		p.inputReady = false
 	default:
 		p.mu.Unlock()
 		return deathNone
@@ -178,21 +184,36 @@ func (p *PluginOps) die() deathOutcome {
 		p.moveLocked(genDiedHandingOver)
 		return deathRecorded
 	case genHolds:
-		p.dieAsHolderLocked()
+		p.dieAsHolderLocked(fault)
 		return deathOfHolder
 	}
 	return deathNone
 }
 
-// dieAsHolderLocked is the holder's death. The caller holds applyMu and
-// p.mu.
-func (p *PluginOps) dieAsHolderLocked() {
+// dieAsHolderLocked is the holder's death, of fault unless empty. The
+// caller holds applyMu and p.mu.
+func (p *PluginOps) dieAsHolderLocked(fault string) {
 	if !p.strictInputs {
 		p.moveLocked(genDeadKept)
 		return
 	}
 	p.fenceLocked()
-	p.moveLocked(genDeadRemoving)
+	if fault != "" {
+		p.inputFault = fault
+	}
+	p.oweRemovalLocked()
+}
+
+// oweRemovalLocked moves the generation to genDeadRemoving, where the
+// removal of the owner's state is owed. It shows as cleanup pending from
+// then on, which also keeps the sweeper from releasing a restored local SID
+// ahead of the headends. The caller holds applyMu and p.mu.
+func (p *PluginOps) oweRemovalLocked() bool {
+	if !p.moveLocked(genDeadRemoving) {
+		return false
+	}
+	p.inputCleanupPending = true
+	return true
 }
 
 // beginHandover starts the registration's handover into these ops, unless
@@ -215,7 +236,7 @@ func (p *PluginOps) endHandover() deathOutcome {
 	case genHandingOver:
 		p.moveLocked(genHolds)
 	case genDiedHandingOver:
-		p.dieAsHolderLocked()
+		p.dieAsHolderLocked("")
 		return deathOfHolder
 	}
 	return deathNone
@@ -266,7 +287,7 @@ func (p *PluginOps) owesRemoval() bool {
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.moveLocked(genDeadRemoving)
+	return p.oweRemovalLocked()
 }
 
 // handOver takes the owner over into p once its predecessor is retired:
@@ -336,6 +357,8 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 // on the worker's timer. Without one, the predecessor's last outputs stay
 // installed, as a dead plugin's do, and the operator is told.
 func (m *Manager) finishDiedTakingOver(p *plugin) {
+	// It adopts no groups: what the source handoff kept for that goes.
+	p.ops.groups.sources.adopt(nil)
 	if p.ops.generation() != genDiedTakingOver {
 		return
 	}
