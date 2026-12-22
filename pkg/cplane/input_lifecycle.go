@@ -16,6 +16,10 @@ func (p *PluginOps) holdInputReplay() {
 		p.inputReplaying = true
 	}
 }
+
+// beginInputReplay starts a replay's input afresh. The worker of a dead
+// plugin still reaches a replay queued before the death: it changes
+// nothing (see failedAfterStopLocked).
 func (p *PluginOps) beginInputReplay() {
 	if !p.strictInputs {
 		return
@@ -24,6 +28,9 @@ func (p *PluginOps) beginInputReplay() {
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.gen.dead() {
+		return
+	}
 	p.inputEpoch++
 	p.inputReady = false
 	p.inputReplaying = true
@@ -73,9 +80,25 @@ func (p *PluginOps) noteInputLoss() { p.markInputLost(false) }
 // group is removed.
 func (p *PluginOps) noteStrictInputLoss() { p.markInputLost(true) }
 
+// failedAfterStopLocked reports whether an input loss or failure reached a
+// dead or retired generation, whose input state is final: the fault stays
+// what it died of, and no cleanup becomes owed, since nothing would pay one
+// any more (a death has its own, a retired owner is its successor's). It
+// only makes a takeover unclean, so that the successor, or a registration
+// over state a failed unregistration left, flushes. A caller's own look at
+// the state (isDead) may be out of date by now; this one is not, as every
+// move takes p.mu too. The caller holds p.mu.
+func (p *PluginOps) failedAfterStopLocked() bool {
+	if !p.gen.dead() && !p.gen.fenced() {
+		return false
+	}
+	p.handoffUnclean = true
+	return true
+}
+
 func (p *PluginOps) markInputLost(strict bool) {
 	p.mu.Lock()
-	if !p.strictInputs {
+	if !p.strictInputs || p.failedAfterStopLocked() {
 		p.mu.Unlock()
 		return
 	}
@@ -98,20 +121,6 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.groups.sources.armCleanupNow()
 }
 
-// recordInputFault records the final failure cause on a plugin about to
-// die past its restart limit without running a sparing cleanup first.
-func (p *PluginOps) recordInputFault(reason string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.strictInputs {
-		return
-	}
-	p.inputReady = false
-	p.inputReplaying = false
-	p.latestComposition = nil
-	p.inputFault = reason
-}
-
 // failInput fails the input for a fault that means the host cannot present
 // a correct input (malformed input, INPUT_INCOMPLETE): every output is
 // removed.
@@ -131,12 +140,19 @@ func (p *PluginOps) failInputSparing(reason string) error {
 	return p.failInputAs(reason, false)
 }
 
+// failInputAs also runs on a dead plugin, whose worker still prepares and
+// delivers what was queued before the death.
 func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	if !p.strictInputs {
 		return nil
 	}
 	p.applyMu.Lock()
 	p.mu.Lock()
+	if p.failedAfterStopLocked() {
+		p.mu.Unlock()
+		p.applyMu.Unlock()
+		return nil
+	}
 	p.inputCleanupStrict = p.inputCleanupStrict || strict
 	p.inputReady = false
 	p.inputReplaying = false
@@ -158,9 +174,14 @@ func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	return p.cleanupInput()
 }
 
+// cleanupInput runs the owed input cleanup. A plugin that died since the
+// caller saw it running owes the removal of everything instead.
 func (p *PluginOps) cleanupInput() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	if p.generation() == genDeadRemoving {
+		return p.cleanupDeadLocked()
+	}
 	return p.cleanupInputLocked()
 }
 
@@ -168,14 +189,14 @@ func (p *PluginOps) cleanupInput() error {
 // succeeded on another goroutine since is not run again, as its replay may
 // be applying by now.
 func (p *PluginOps) retryInputCleanup() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
 	if p.generation() == genDeadRemoving {
 		// The dead plugin's cleanup, which ends the dead generation once
 		// it succeeded.
-		_ = p.cleanupDead()
+		_ = p.cleanupDeadLocked()
 		return
 	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
 	cleanupToken := p.groups.sources.cleanupToken()
 	p.mu.Lock()
 	owed := p.inputCleanupPending
