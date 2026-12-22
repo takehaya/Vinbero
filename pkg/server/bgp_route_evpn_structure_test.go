@@ -143,3 +143,85 @@ func TestBgpRouteServer_RestoreAndRT5_SIDStructureFromLocator(t *testing.T) {
 		t.Errorf("restored RT5 = %+v, want structure %+v", fe.prefixPushed, wantA)
 	}
 }
+
+func TestBgpAdvertiseEvpn_USIDFormats(t *testing.T) {
+	cases := []struct {
+		name string
+		loc  locator.Locator
+		fn   uint32
+		want bgp.SIDStructure
+	}{
+		{
+			name: "F3216",
+			loc: locator.Locator{
+				Name: "LOCU", Prefix: netip.MustParsePrefix("fd00:aaaa:b001::/48"),
+				BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 0,
+				Behavior: locator.BehaviorUSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+			},
+			fn:   0x00d2,
+			want: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16},
+		},
+		{
+			name: "F4816",
+			loc: locator.Locator{
+				Name: "LOCU", Prefix: netip.MustParsePrefix("fd00:aaaa:bbbb:c001::/64"),
+				BlockLen: 48, NodeLen: 16, FunctionLen: 16, ArgumentLen: 0,
+				Behavior: locator.BehaviorUSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+			},
+			fn:   0x00d2,
+			want: bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16},
+		},
+		{
+			name: "F3232",
+			loc: locator.Locator{
+				Name: "LOCU", Prefix: netip.MustParsePrefix("fd00:aaaa:b001:c001::/64"),
+				BlockLen: 32, NodeLen: 32, FunctionLen: 32, ArgumentLen: 0,
+				Behavior: locator.BehaviorUSID, FunctionAutoStart: 0x10000, FunctionAutoEnd: 0x1ffff,
+			},
+			fn:   0x000100d2,
+			want: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 32, FunctionLen: 32},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			locs := locator.NewManager()
+			locCopy := tc.loc
+			if err := locs.Add(&locCopy); err != nil {
+				t.Fatalf("add locator: %v", err)
+			}
+			fn := tc.fn
+			sid, _, err := locs.AllocateSID(tc.loc.Name, &fn)
+			if err != nil {
+				t.Fatalf("AllocateSID: %v", err)
+			}
+			fe := &fakeEvpnAdv{}
+			s := NewBgpRouteServer(nil, nil, fe, nil, nil, locs)
+			ctx := context.Background()
+			if _, err := s.BgpAdvertiseEvpnMac(ctx, connect.NewRequest(&v1.BgpAdvertiseEvpnMacRequest{Macs: []*v1.BgpEvpnMac{{
+				Rd: "65000:100", Mac: "02:aa:bb:cc:dd:01", Sid: sid.String(), NextHop: "2001:db8::1",
+			}}})); err != nil {
+				t.Fatalf("BgpAdvertiseEvpnMac: %v", err)
+			}
+			if _, err := s.BgpAdvertiseEvpnImet(ctx, connect.NewRequest(&v1.BgpAdvertiseEvpnImetRequest{Imets: []*v1.BgpEvpnImet{{
+				Rd: "65000:100", Sid: sid.String(), NextHop: "2001:db8::1",
+			}}})); err != nil {
+				t.Fatalf("BgpAdvertiseEvpnImet: %v", err)
+			}
+			if _, err := s.BgpAdvertiseEvpnAd(ctx, connect.NewRequest(&v1.BgpAdvertiseEvpnAdRequest{Routes: []*v1.BgpEvpnAd{{
+				Rd: "65000:100", Esi: "00:11:22:33:44:55:66:77:88:99", Sid: sid.String(), NextHop: "2001:db8::1",
+			}}})); err != nil {
+				t.Fatalf("BgpAdvertiseEvpnAd: %v", err)
+			}
+			if len(fe.pushed) != 1 || fe.pushed[0].SIDStructure != tc.want {
+				t.Errorf("RT2 = %+v, want structure %+v", fe.pushed, tc.want)
+			}
+			if len(fe.mcastPushed) != 1 || fe.mcastPushed[0].SIDStructure != tc.want {
+				t.Errorf("RT3 = %+v, want structure %+v", fe.mcastPushed, tc.want)
+			}
+			if len(fe.adPushed) != 1 || fe.adPushed[0].SIDStructure != tc.want {
+				t.Errorf("RT1 = %+v, want structure %+v", fe.adPushed, tc.want)
+			}
+		})
+	}
+}
