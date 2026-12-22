@@ -118,6 +118,17 @@ classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱い
 | `ADJ_META_FAIL` | adjacency の neighbour が未解決だが、driver が metadata を書かせず drop した |
 | `ADJ_TC_NEIGH` | tc が adjacency の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |
 
+## VLAN の tag が付いた入口
+
+入口のリンクが VLAN の tag (802.1Q、QinQ) を付けたフレームを受け取っても、Vinbero は tag の内側の IPv6 や IPv4 のヘッダを処理します。tag は入口のリンクのものなので、XDP で出口へ redirect するフレームからは tag を取り除きます。出口のリンクに合わせて tag を付けることはしません。
+
+- decap する behavior (End.DT4/DT6/DT46、End.DX4/DX6、USD flavor) は、外側のヘッダと一緒に tag を取り除き、Ethernet ヘッダの EtherType を内側のパケットのもの (IPv4 なら 0x0800、IPv6 なら 0x86DD) にします。tc へ渡すフレームも同じです。
+- パケットを書き換えて送る behavior (End、End.T、End.AN、End.X、uN と uA の shift、REPLACE-CSID) は、出口へ redirect する前に tag を取り除きます。uA と End.X(REP) が adjacency の neighbour を解決できずに tc へ渡すフレーム、H.Insert と End.B6 の SRH の挿入、End.AM の service への転送と service からの戻りも同じです。
+- パケットを書き換えて送る behavior が、経路が無いなどの理由で FIB の lookup の後に kernel へ渡すフレームは、tag を付けたまま渡します。kernel は入口の VLAN の device でフレームを受け取ります。decap した後のフレームと、tc へ渡すフレームには tag がありません。
+- service からの戻りの L3 の回線は、tag が 1 つまでのフレームを処理します。QinQ のフレームが届くと、payload の型が合わないフレームとして kernel に渡します。
+- GTP-U を外す behavior (End.M.GTP6.D、H.M.GTP4.D、H.M.GTP6.D) は tag の付いたフレームに対応していません。
+- フレーム全体を運ぶ L2 の headend と Ethernet 型の service の戻りの回線は対象外で、tag もフレームの一部として運びます。
+
 ## default と explicit という共通パターン
 
 どのスコープ軸にも、設定不要の default fallback と、明示的に tenant を切る explicit 形があります。default は設定が無いときの挙動で、instance 化や VRF 化をする前と同じ動きになります。

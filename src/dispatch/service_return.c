@@ -284,7 +284,13 @@ int tailcall_service_return_am(struct xdp_md *ctx)
     if (copy_segment_by_index(&ip6h->daddr, seg_base, data_end, sl) != 0)
         TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
 
-    int action = srv6_fib_redirect_encap(ctx, ip6h, eth, tctx->vrf_id);
+    // The packet still carries the service circuit's VLAN tag (IFACE-IN
+    // may be {port, VLAN}); a redirect to the uplink leaves without it,
+    // while a packet handed to the kernel keeps it.
+    __u32 out_ifindex;
+    int fib = srv6_fib_lookup_encap(ctx, ip6h, eth, &out_ifindex, tctx->vrf_id);
+    int action = fib_encap_result_to_xdp_action_l3(ctx, fib, out_ifindex,
+                                                   FIB_ENCAP_ALLOW_NO_NEIGH_PASS, l3_off);
     TAILCALL_RETURN(ctx, action);
 }
 

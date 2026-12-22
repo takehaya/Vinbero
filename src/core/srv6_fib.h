@@ -338,6 +338,21 @@ static __always_inline int fib_encap_result_to_xdp_action(
     }
 }
 
+// fib_encap_result_to_xdp_action for a packet forwarded with the Ethernet
+// header it arrived with, its L3 header at l3_off: a redirect pops the
+// ingress VLAN tags first (xdp_redirect_dev_l3), while XDP_PASS keeps them.
+static __always_inline int fib_encap_result_to_xdp_action_l3(
+    struct xdp_md *ctx,
+    int fib_result,
+    __u32 ifindex,
+    int allow_pass,
+    __u16 l3_off)
+{
+    if (fib_result == FIB_RESULT_REDIRECT)
+        return xdp_redirect_dev_l3(ctx, ifindex, l3_off);
+    return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, allow_pass);
+}
+
 // srv6_fib_redirect for a headend's outer header.
 static __always_inline int srv6_fib_redirect_encap(
     struct xdp_md *ctx,

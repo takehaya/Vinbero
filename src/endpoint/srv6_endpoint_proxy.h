@@ -370,7 +370,9 @@ static __always_inline int process_end_am(
         return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
     __builtin_memcpy(eth->h_dest, aux->service.dmac, ETH_ALEN);
     __builtin_memcpy(eth->h_source, aux->service.smac, ETH_ALEN);
-    return xdp_redirect_dev(aux->service.iface_out);
+    // The service circuit is untagged (the forward direction has no
+    // VLAN of its own): the underlay's tag stays behind.
+    return xdp_redirect_dev_l3(ctx, aux->service.iface_out, l3_offset);
 }
 
 #endif // SRV6_ENDPOINT_PROXY_H

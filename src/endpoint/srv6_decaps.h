@@ -5,6 +5,7 @@
 #include <linux/if_ether.h>
 #include <linux/ipv6.h>
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
 
 #include "core/srv6.h"
 
@@ -17,13 +18,27 @@ static __always_inline int calc_decap_strip_len(struct ipv6_sr_hdr *srh, __u16 l
     return l3_offset + sizeof(struct ipv6hdr) + 8 + (srh->hdrlen * 8);
 }
 
+// The EtherType of the exposed inner packet. The restored Ethernet header
+// is the outer frame's, whose EtherType is IPv6 or, on a VLAN-tagged
+// underlay, the tag's (0x8100 / 0x88a8): the tag is gone, so the header
+// must name the inner packet before it is forwarded or handed to tc or
+// the kernel. Other payload types are left to the caller.
+static __always_inline void srv6_decap_set_ethertype(struct ethhdr *eth, __u8 inner_proto)
+{
+    if (inner_proto == IPPROTO_IPIP)
+        eth->h_proto = bpf_htons(ETH_P_IP);
+    else if (inner_proto == IPPROTO_IPV6)
+        eth->h_proto = bpf_htons(ETH_P_IPV6);
+}
+
 // Strip outer L2+IPv6+SRH headers, expose inner packet while preserving Ethernet header
 // This is the inverse operation of H.Encaps
 //
 // The decapsulation process (VLAN-tagged example):
 // Before: [Ethernet][VLAN?][Outer IPv6][SRH][Inner IP][Payload]
 // After:  [Ethernet][Inner IP][Payload]
-// Note: VLAN tag is part of the outer tunnel and is discarded.
+// Note: VLAN tag is part of the outer tunnel and is discarded, and the
+// Ethernet header's EtherType becomes the inner packet's.
 //
 // Parameters:
 //   ctx: XDP context
@@ -70,6 +85,7 @@ static __always_inline int srv6_decap(
         return -1;
 
     __builtin_memcpy(eth, &saved_eth, sizeof(struct ethhdr));
+    srv6_decap_set_ethertype(eth, expected_inner_proto);
     return 0;
 }
 
@@ -113,6 +129,7 @@ static __always_inline int srv6_decap_nosrh(
         return -1;
 
     __builtin_memcpy(eth, &saved_eth, sizeof(struct ethhdr));
+    srv6_decap_set_ethertype(eth, expected_inner_proto);
     return 0;
 }
 
