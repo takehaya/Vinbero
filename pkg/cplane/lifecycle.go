@@ -336,6 +336,8 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 // on the worker's timer. Without one, the predecessor's last outputs stay
 // installed, as a dead plugin's do, and the operator is told.
 func (m *Manager) finishDiedTakingOver(p *plugin) {
+	// It adopts no groups: what the source handoff kept for that goes.
+	p.ops.groups.sources.adopt(nil)
 	if p.ops.generation() != genDiedTakingOver {
 		return
 	}

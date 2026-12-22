@@ -574,6 +574,29 @@ owner の出力を全部消します。registry が新しい instance に切り�
 後に、その source を context から外した event があれば、引き継いだ時点でその
 group を消します。
 
+前の instance の replay が途中か、失敗したままで公開されていないときも、group を
+引き継ぎます。この間は、渡した記録に path が無くても取り下げられたとは限りません。
+そこで、instance が替わらないときと同じく、記録に無いことを理由には group を
+消さず、新しい instance の replay を公開するときに消します。公開までに消すのは、
+demux が受けた event が source を context から外した group と、入力の喪失や trap の
+影響を受けた group です。
+
+この間に、registry の切り替えから group を引き継ぐまでに新しい instance が受けた
+event と入力の喪失は、引き継いだときに instance が替わらないときと同じ扱いで
+効きます。event は、届け終えたか落としたときに group を消します。落とした event
+より新しい event をすでに受けていれば、その落とした event では消しません。
+喪失は、REMOVE ならすぐに、KEEP なら T_stale で消します。引き継がずに終わった
+instance は、これらの記録を捨てます。
+
+前の instance は、切り替えの前に取り出した event を切り替えの後に渡し終えたり、
+replay を始めたりすることがあります。これが新しい instance の記録より前か後かは、
+sequence からは決められません（replay の間、live event は後回しにされます）。
+そこで新しい instance は記録をそのままにし、自分の replay を始めるまでは、path
+の最新の event を落とせば、渡した値と同じでも入力の喪失として扱います。それまで
+に同じ値として落とした event も喪失にします。この扱いが続くのは、前の instance
+が止まり、新しい instance が自分の replay を始めるまでの間です。この間は、
+instance が替わらないときより多く消すことがあります。
+
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
@@ -601,7 +624,8 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
   すぐに消します。`stale_seconds` に 0 より大きい値を指定すると登録を拒否します。
 
 `KEEP` と `REMOVE` では、渡した内容と同じ event や、より新しい event に
-追い越された event では何も変わりません。影響を受けた path は、その path について
+追い越された event では何も変わりません（登録の更新の直後に、前の instance が
+遅れて渡した event があるときを除きます）。影響を受けた path は、その path について
 受けた最新の live event か、event を捨てた後に始まった replay の写しを plugin に
 渡すまで有効でなく、それを挙げる宣言は適用しません。それより前に始まった replay
 の写しは、捨てた event より古いことがあるためです。

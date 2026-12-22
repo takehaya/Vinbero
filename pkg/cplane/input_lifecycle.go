@@ -149,7 +149,11 @@ func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	p.pending = nil
 	p.staged = nil
 	p.startGroupEpochLocked()
+	strict = p.inputCleanupStrict
 	p.mu.Unlock()
+	if strict {
+		p.groups.sources.inputFailedStrictly()
+	}
 	p.applyMu.Unlock()
 	return p.cleanupInput()
 }

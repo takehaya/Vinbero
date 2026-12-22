@@ -1113,6 +1113,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 // worker: its final in-flight call may have discovered an input/output
 // fault.
 func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	// What the source handoff kept for the adoption of the groups goes
+	// whether they were taken over or not.
+	defer p.ops.groups.sources.adopt(nil)
 	if m.isFlushPending(reg.Name) {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
@@ -1720,6 +1723,8 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 			// what these ops installed.
 			p.ops.markUnclean()
 		}
+		// No late hand can follow it to a successor any more.
+		p.input.tracker().detach()
 	}
 	if p.input != nil && p.input.sweeper != nil {
 		// No delivery will return any more: every condemned group goes
