@@ -56,9 +56,7 @@ func decodeEVPNEthernetAD(p *apiutil.Path, rt *gobgppkt.EVPNEthernetAutoDiscover
 		RTs:         decodeRouteTargets(p.Attrs),
 		NextHop:     decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	_, singleActive, haveESILabel := decodeESILabel(p.Attrs)
 	if r.IsPerES() && !haveESILabel {
 		// RFC 7432 §8.2.1 makes the ESI Label extended community mandatory on
@@ -107,9 +105,7 @@ func decodeEVPNEthernetSegment(p *apiutil.Path, rt *gobgppkt.EVPNEthernetSegment
 		ESImportRT: decodeESImportRT(p.Attrs),
 		NextHop:    decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	return r
 }
 
@@ -125,9 +121,7 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 		RTs:         decodeRouteTargets(p.Attrs),
 		NextHop:     decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	if len(rt.MacAddress) == 6 {
 		r.MAC = rt.MacAddress.String()
 	}
@@ -165,9 +159,7 @@ func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagR
 		RTs:         decodeRouteTargets(p.Attrs),
 		NextHop:     decodeNextHop(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	decodeEVPNServiceSID(p, r)
 	return r
 }
@@ -258,9 +250,7 @@ func decodeEVPNIPPrefix(p *apiutil.Path, rt *gobgppkt.EVPNIPPrefixRoute) *bgp.EV
 		Color:       decodeColor(p.Attrs),
 		RouterMAC:   decodeRouterMAC(p.Attrs),
 	}
-	if rt.RD != nil {
-		r.RD = rt.RD.String()
-	}
+	r.RD = rdString(rt.RD)
 	if rt.IPPrefix.IsValid() {
 		addr := rt.IPPrefix.Unmap()
 		if int(rt.IPPrefixLength) <= addr.BitLen() {

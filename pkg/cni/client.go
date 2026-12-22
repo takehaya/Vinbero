@@ -14,6 +14,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 // Binding is the BGP binding the plugin creates for a VRF that has none.
@@ -205,6 +206,16 @@ func (d *rpcDaemon) DeleteVRF(ctx context.Context, name string) error {
 }
 
 func (d *rpcDaemon) BindingReady(ctx context.Context, b Binding) (bool, error) {
+	// Checked here too, because a binding that exists is only compared: one an
+	// earlier version saved may hold the same value that cannot be advertised.
+	if _, err := vpnid.Parse(b.RD); err != nil {
+		return false, fmt.Errorf("rd %w", err)
+	}
+	for _, rt := range b.RTs {
+		if _, err := vpnid.Parse(rt.RT); err != nil {
+			return false, fmt.Errorf("route target %w", err)
+		}
+	}
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
 	list, err := d.vrfBgp.VrfBgpList(ctx, connect.NewRequest(&v1.VrfBgpListRequest{}))
@@ -259,7 +270,9 @@ func (d *rpcDaemon) EnsureBinding(ctx context.Context, b Binding) error {
 // prefix limit, or no redistribution of static routes. The plugin never rewrites a binding: it
 // may come from the vinberod config or another network.
 func checkBinding(cur *v1.VrfBgpBinding, want Binding) error {
-	if cur.GetRd() != want.RD {
+	// vinberod reports the canonical form, whatever spelling the binding was
+	// made with.
+	if vpnid.Canonical(cur.GetRd()) != vpnid.Canonical(want.RD) {
 		return fmt.Errorf("vrf %s is already bound with rd %q, the network configuration says %q", want.VRF, cur.GetRd(), want.RD)
 	}
 	if cur.GetDefaultLocator() != want.Locator {
@@ -301,12 +314,12 @@ func checkRouteTargets(cur *v1.VrfBgpBinding, want Binding) error {
 		if wanted[rt.Family] == nil {
 			wanted[rt.Family] = make(map[string]int)
 		}
-		wanted[rt.Family][rt.RT] |= rtDirection(rt.Direction)
+		wanted[rt.Family][vpnid.CanonicalRouteTarget(rt.RT)] |= rtDirection(rt.Direction)
 	}
 	for family, rts := range wanted {
 		have := make(map[string]int)
 		for _, rt := range cur.GetFamilies()[family].GetRouteTargets() {
-			have[rt.GetRt()] |= rtDirection(rt.GetDirection())
+			have[vpnid.CanonicalRouteTarget(rt.GetRt())] |= rtDirection(rt.GetDirection())
 		}
 		if !maps.Equal(have, rts) {
 			return fmt.Errorf("vrf %s is already bound with other %s route targets than the network configuration says", want.VRF, family)

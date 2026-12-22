@@ -31,6 +31,24 @@ func entry(n *bgp.MUPNLRI, attrs ...bgp.PathAttributeInterface) routes.Entry {
 	}
 	return routes.Entry{Family: family, Path: &gobgppath.Path{NLRI: n, Attributes: attrs}}
 }
+
+// Every projection renders a 4-octet AS RD as the host does in Route.RD.
+func TestSelectorsRenderFourOctetASRD(t *testing.T) {
+	as4 := bgp.NewRouteDistinguisherFourOctetAS(70000, 7)
+	source := addr("192.0.2.7")
+	ext := bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 0, 1)})
+	for name, got := range map[string]string{
+		"ST1": ST1Selector().Project(entry(bgp.NewMUPType1SessionTransformedRoute(as4, prefix("10.0.0.1/32"), teid(256), 9, addr("172.16.0.1"), &source))).Value.RD,
+		"ISD": ISDSelector().Project(entry(bgp.NewMUPInterworkSegmentDiscoveryRoute(as4, prefix("172.16.0.0/24")), sidAttribute(bgp.ENDM_GTP4E))).Value.RD,
+		"ST2": ST2Selector().Project(entry(bgp.NewMUPType2SessionTransformedRoute(as4, 56, addr("192.0.2.9"), teid(0xabcdef12)), ext)).Value.RD,
+		"DSD": DSDSelector().Project(entry(bgp.NewMUPDirectSegmentDiscoveryRoute(as4, addr("192.0.2.10")), ext, sidAttribute(bgp.END_DT4))).Value.RD,
+	} {
+		if got != "70000:7" {
+			t.Errorf("%s RD = %q, want 70000:7", name, got)
+		}
+	}
+}
+
 func TestSelectorsAndGTP4Builders(t *testing.T) {
 	source := addr("192.0.2.7")
 	a := ST1Selector().Project(entry(bgp.NewMUPType1SessionTransformedRoute(rd(), prefix("10.0.0.1/32"), teid(256), 9, addr("172.16.0.1"), &source)))

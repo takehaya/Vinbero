@@ -103,14 +103,6 @@ func decodeMUPServiceSID(attrs []gobgppkt.PathAttributeInterface, label serviceL
 	return addr.String(), st, behavior
 }
 
-// rdString renders a route distinguisher, tolerating a nil interface value.
-func rdString(rd gobgppkt.RouteDistinguisherInterface) string {
-	if rd == nil {
-		return ""
-	}
-	return rd.String()
-}
-
 // teidToUint32 extracts the 32-bit TEID value from gobgp's netip.Addr
 // representation (a 4-byte IPv4-shaped address, MSB-first). A non-4-byte addr
 // (never produced by the gobgp MUP decoder) yields 0.

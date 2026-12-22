@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
-	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
@@ -525,16 +525,13 @@ func (g *Guard) stampOpaqueVRFRD(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (
 		return r, fmt.Errorf("advertise: %s opaque NLRI must leave RD bytes [%d:%d) zeroed; RD is derived from VRF %q",
 			r.Family, spec.RDOffset, spec.RDOffset+8, r.VRF)
 	}
-	rdObj, err := gp.ParseRouteDistinguisher(b.RD)
+	rd, err := vpnid.Parse(b.RD)
 	if err != nil {
-		return r, fmt.Errorf("advertise: %s parse VRF %q RD %q: %w", r.Family, r.VRF, b.RD, err)
+		return r, fmt.Errorf("advertise: %s VRF %q RD: %w", r.Family, r.VRF, err)
 	}
-	rdBytes, err := rdObj.Serialize()
-	if err != nil {
-		return r, fmt.Errorf("advertise: %s serialize VRF %q RD %q: %w", r.Family, r.VRF, b.RD, err)
-	}
+	rdBytes := rd.RouteDistinguisher()
 	stamped := append([]byte(nil), r.OpaqueNLRI...)
-	copy(stamped[spec.RDOffset:spec.RDOffset+8], rdBytes)
+	copy(stamped[spec.RDOffset:spec.RDOffset+8], rdBytes[:])
 	key, err := bgp.FrameOpaqueBytes(spec, stamped)
 	if err != nil {
 		return r, fmt.Errorf("advertise: %s frame stamped NLRI: %w", r.Family, err)

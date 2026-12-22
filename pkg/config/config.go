@@ -10,6 +10,8 @@ import (
 
 	"github.com/mcuadros/go-defaults"
 	"gopkg.in/yaml.v3"
+
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 // recognizedFamilyNames / recognizedDirections list the operator-facing
@@ -31,7 +33,10 @@ const (
 )
 
 // Validate rejects a typoed family or direction in vinbero.yml so it fails
-// fast at Load time rather than silently dropping route targets. It also
+// fast at Load time rather than silently dropping route targets, and an RD or
+// route target the API would refuse: a binding with a route target no route
+// can carry still ends default-allow for its family, and so drops every route
+// of it. It also
 // rejects mixing the legacy ImportRTs / ExportRTs lists with the new
 // Families map -- runtime Normalize treats Families as the source of truth
 // when both are set, so a YAML that carries both forms would silently
@@ -63,21 +68,46 @@ func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 		return fmt.Errorf("vrf binding %q: endpoint_behavior %#x must be 0 (built-in End.DT4/End.DT6) or a plugin's codepoint in %#x-%#x",
 			b.VRFName, b.EndpointBehavior, minClaimedEndpointBehavior, maxClaimedEndpointBehavior)
 	}
-	if b.EVPNRT5 != nil {
-		if b.EndpointBehavior != 0 && b.EVPNRT5.Enabled {
-			return fmt.Errorf("vrf binding %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
-		}
-		if b.EVPNRT5.RouterMAC != "" {
-			if hw, err := net.ParseMAC(b.EVPNRT5.RouterMAC); err != nil || len(hw) != 6 {
-				return fmt.Errorf("vrf binding %q: evpn_rt5.router_mac %q must be a 48-bit MAC address", b.VRFName, b.EVPNRT5.RouterMAC)
-			}
+	if b.RD != "" {
+		if _, err := vpnid.Parse(b.RD); err != nil {
+			return fmt.Errorf("vrf binding %q: rd %w", b.VRFName, err)
 		}
 	}
+	for _, rt := range slices.Concat(b.ImportRTs, b.ExportRTs) {
+		if err := vpnid.ValidateRouteTarget(rt); err != nil {
+			return fmt.Errorf("vrf binding %q: import_rts/export_rts: route target %w", b.VRFName, err)
+		}
+	}
+	if err := b.validateEVPNRT5(); err != nil {
+		return err
+	}
+	return b.validateFamilies(opaqueNames)
+}
+
+func (b *VrfBindingConfig) validateEVPNRT5() error {
+	if b.EVPNRT5 == nil {
+		return nil
+	}
+	if b.EndpointBehavior != 0 && b.EVPNRT5.Enabled {
+		return fmt.Errorf("vrf binding %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
+	}
+	if b.EVPNRT5.RouterMAC != "" {
+		if hw, err := net.ParseMAC(b.EVPNRT5.RouterMAC); err != nil || len(hw) != 6 {
+			return fmt.Errorf("vrf binding %q: evpn_rt5.router_mac %q must be a 48-bit MAC address", b.VRFName, b.EVPNRT5.RouterMAC)
+		}
+	}
+	return nil
+}
+
+func (b *VrfBindingConfig) validateFamilies(opaqueNames []string) error {
 	for fam, fc := range b.Families {
 		if !slices.Contains(recognizedFamilyNames, fam) && !slices.Contains(opaqueNames, fam) {
 			return fmt.Errorf("vrf binding %q: unknown family %q (want one of: %s)", b.VRFName, fam, strings.Join(recognizedFamilyNames, ", "))
 		}
 		for _, rt := range fc.RouteTargets {
+			if err := vpnid.ValidateRouteTarget(rt.RT); err != nil {
+				return fmt.Errorf("vrf binding %q family %q: rt %w", b.VRFName, fam, err)
+			}
 			if !slices.Contains(recognizedDirections, strings.ToLower(rt.Direction)) {
 				return fmt.Errorf("vrf binding %q family %q rt %q: unknown direction %q (want import/export/both, or empty for both)", b.VRFName, fam, rt.RT, rt.Direction)
 			}

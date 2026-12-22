@@ -105,7 +105,7 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 ]
 ```
 
-保存するのはメモリ上の binding そのものです。`families` の RT は登録した順で、方向は `import` / `export` / `both` のいずれかです。`import_rts` / `export_rts` は `families` から導かれる一覧ですが、順序も含めて同じに戻すために保存します。RT を持たない family も残します。起動時はこれを正規化し直さずに戻すので、`vbctl vrf-bgp list` の結果は再起動の前後で同じです。`max_prefixes`、`mup_gtp4_source_prefix`、`endpoint_behavior` も、設定していれば保存します。`endpoint_behavior` が 0 でも 0x8000 から 0xFFFE でもない記録は、ほかの壊れた記録と同じく起動を止めます。
+保存するのはメモリ上の binding そのものです。`families` の RT は登録した順で、方向は `import` / `export` / `both` のいずれかです。`import_rts` / `export_rts` は `families` から導かれる一覧ですが、順序も含めて同じに戻すために保存します。RT を持たない family も残します。起動時はこれを正規化し直さずに戻すので、`vbctl vrf-bgp list` の結果は再起動の前後で同じです。以前の版が RD や RT を点で区切った AS 番号などの別の書き方で保存していれば、戻すときに[10 進の形](srv6_bgp.md#rd-と-rt-の書き方)にそろえます。いまは受け付けない書き方の RT (`65000:01` など) は、保存したまま戻します。起動は止めませんが、どの経路にも一致しません。`max_prefixes`、`mup_gtp4_source_prefix`、`endpoint_behavior` も、設定していれば保存します。`endpoint_behavior` が 0 でも 0x8000 から 0xFFFE でもない記録は、ほかの壊れた記録と同じく起動を止めます。
 
 起動時の扱いは次のとおりです。
 
@@ -122,6 +122,7 @@ binding の RPC は、state.json への書き込みが成功したときだけ�
 - `runtime_vrf_bindings` が無い state.json は、保存した binding が無いものとして読みます
 - この版が知らない field を binding の record に持つ state.json は、起動を拒否します。新しい版が書いた import の制限を黙って捨てると、別の tenant の経路を取り込むおそれがあるためです。field を消すか、書いた版で起動してください
 - `runtime_vrf_bindings` を知らない版の vinberod は、この field を読まずに起動し、次に state.json を書くときに消します。その版に戻す前に state.json を控えておき、binding は config で宣言するか、起動後に bind し直してください
+- 65535 を超える AS 番号を 10 進で読めない前の版の vinberod は、この版が保存した `70000:100` を `65535:100` として広報します。点で区切った `1.4464:100` で作った binding も、次の保存で 10 進に変わります。その版に戻すときは、控えておいた state.json を使うか、点で区切った形で bind し直してください
 
 ### L2 headend の回線
 

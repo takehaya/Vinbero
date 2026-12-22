@@ -54,15 +54,16 @@ func (m *Manager) Restored(vrfName string) bool {
 }
 
 // Restore puts the saved bindings back, as they were saved: they are not
-// normalized again, so the legacy route-target lists keep their order. It
-// runs at boot, before the bindings are shared. A record that could not have
-// been saved (no name, a name twice or already bound, an unknown family or
-// direction, legacy lists that disagree with the families, an endpoint
-// behavior outside the range a binding may name) is refused rather
-// than repaired, like the rest of the state file. Route-target strings are
-// not checked: the API stores some unchecked, and refusing them would stop
-// a start the previous run accepted. Each binding's VRF is Ensured, as Bind
-// does.
+// normalized again, so the legacy route-target lists keep their order. Only
+// their RD and route targets are put in canonical form, since an earlier
+// version saved them as they were typed. It runs at boot, before the bindings
+// are shared. A record that could not have been saved (no name, a name twice
+// or already bound, an unknown family or direction, legacy lists that
+// disagree with the families, an endpoint behavior outside the range a
+// binding may name) is refused rather than repaired, like the rest of the
+// state file. RD and route-target strings are not checked: an earlier version
+// stored some unchecked, and refusing them would stop a start the previous
+// run accepted. Each binding's VRF is Ensured, as Bind does.
 func (m *Manager) Restore(bindings []Binding) error {
 	seen := make(map[string]struct{}, len(bindings))
 	out := make([]Binding, 0, len(bindings))
@@ -125,6 +126,9 @@ func restorable(b Binding) (Binding, error) {
 			}
 		}
 	}
+	// After the directions are checked: merging two spellings of one route
+	// target would hide an invalid one.
+	b = b.canonical()
 	n := b.Normalize()
 	if b.Families == nil {
 		// Families derived from the legacy lists, as for any Bind of them.

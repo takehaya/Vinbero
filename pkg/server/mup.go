@@ -12,6 +12,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
@@ -528,10 +529,14 @@ func parseManagedMUPRoute(rec netresource.ManagedMupRoute) (bgp.MUPRoute, error)
 	if err := validateMUPRange(rec.TEIDLen, rec.QFI, rec.RQI, rec.SegmentID2); err != nil {
 		return bgp.MUPRoute{}, err
 	}
+	rts := slices.Clone(rec.RouteTargets)
+	for i := range rts {
+		rts[i] = vpnid.Canonical(rts[i])
+	}
 	mr := bgp.MUPRoute{
 		Type:       typ,
-		RD:         rec.RD,
-		RTs:        slices.Clone(rec.RouteTargets),
+		RD:         vpnid.Canonical(rec.RD),
+		RTs:        rts,
 		Prefix:     rec.Prefix,
 		Address:    rec.Address,
 		TEID:       rec.TEID,

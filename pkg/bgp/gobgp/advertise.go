@@ -13,6 +13,7 @@ import (
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 // Advertise injects a VPNv4 / VPNv6 route carrying an SRv6 service SID
@@ -66,19 +67,18 @@ func (s *Session) ValidateUnicastRoute(r bgp.UnicastRoute) error {
 // CanonicalRD renders a route distinguisher the one way the wire has it.
 //
 // 65000:1 and 065000:0001 are the same RD on the wire and different
-// strings, so a caller keying anything on the string it was handed -- a
+// strings, and so are 70000:1 and 1.4464:1, so a caller keying anything on the string it was handed -- a
 // lease, a diff -- has to canonicalize first or it will treat one route as
 // two.
 func (s *Session) CanonicalRD(rd string) (string, error) {
-	parsed, err := gobgppkt.ParseRouteDistinguisher(rd)
+	id, err := vpnid.Parse(rd)
 	if err != nil {
 		return "", err
 	}
-	return parsed.String(), nil
+	return id.String(), nil
 }
 
-// canonicalRouteKey gives VPN/unicast advertisements and withdrawals the
-// same identity as their wire NLRI, regardless of the caller's spelling.
+// canonicalRouteKey gives advertisements and withdrawals the same identity as their wire NLRI, regardless of the caller's spelling.
 func (s *Session) canonicalRouteKey(key bgp.RouteKey) (bgp.RouteKey, error) {
 	switch key.Family {
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
@@ -103,6 +103,15 @@ func (s *Session) canonicalRouteKey(key bgp.RouteKey) (bgp.RouteKey, error) {
 				key.RD = rd
 			}
 			return key, nil
+		}
+		// EVPN, MUP and SR Policy keys pack the rest of their tuple into
+		// Prefix as the caller wrote it; only the RD is put in one form here.
+		if key.RD != "" {
+			rd, err := s.CanonicalRD(key.RD)
+			if err != nil {
+				return key, fmt.Errorf("parse RD %q: %w", key.RD, err)
+			}
+			key.RD = rd
 		}
 		return key, nil
 	}
@@ -261,12 +270,29 @@ func vinberoFamilyToAPI(f bgp.Family) (gobgppkt.Family, error) {
 	}
 }
 
+// parseRD parses a route distinguisher for the path encoders. It does not use
+// gobgp's parser, which takes 70000:1 for a 2-octet AS and cuts it to 65535:1.
+func parseRD(s string) (gobgppkt.RouteDistinguisherInterface, error) {
+	id, err := vpnid.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("parse RD: %w", err)
+	}
+	b := id.RouteDistinguisher()
+	return gobgppkt.GetRouteDistinguisher(b[:]), nil
+}
+
 // parseRouteTargets parses route-target strings into extended communities.
-// Shared by the VPN / EVPN / MUP path encoders.
+// Shared by the VPN / EVPN / MUP path encoders. Like parseRD it does not use
+// gobgp's parser.
 func parseRouteTargets(rts []string) ([]gobgppkt.ExtendedCommunityInterface, error) {
 	ecs := make([]gobgppkt.ExtendedCommunityInterface, 0, len(rts))
 	for _, rt := range rts {
-		ec, err := gobgppkt.ParseRouteTarget(rt)
+		id, err := vpnid.Parse(rt)
+		if err != nil {
+			return nil, fmt.Errorf("parse RT: %w", err)
+		}
+		b := id.RouteTarget()
+		ec, err := gobgppkt.ParseExtended(b[:])
 		if err != nil {
 			return nil, fmt.Errorf("parse RT %q: %w", rt, err)
 		}
@@ -330,9 +356,9 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, err
 	}
-	rd, err := gobgppkt.ParseRouteDistinguisher(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
-		return nil, fmt.Errorf("parse RD %q: %w", r.RD, err)
+		return nil, err
 	}
 	prefix, err := parseNLRIPrefix(r.Family, r.Prefix)
 	if err != nil {

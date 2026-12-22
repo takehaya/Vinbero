@@ -50,7 +50,7 @@ func RT2Selector() resolve.Selector[RT2] {
 		if err != nil {
 			return resolve.Bad[RT2](err.Error())
 		}
-		out := RT2{RD: r.RD.String(), EthernetTag: r.ETag, IP: r.IPAddress, Remote: remote, Service: sid}
+		out := RT2{RD: gobgppath.RDString(r.RD), EthernetTag: r.ETag, IP: r.IPAddress, Remote: remote, Service: sid}
 		out.ESI[0] = byte(r.ESI.Type)
 		copy(out.ESI[1:], r.ESI.Value)
 		copy(out.MAC[:], r.MacAddress)
@@ -74,7 +74,7 @@ func RT3Selector() resolve.Selector[RT3] {
 		if err != nil {
 			return resolve.Bad[RT3](err.Error())
 		}
-		return resolve.Known(RT3{r.RD.String(), r.ETag, r.IPAddress, remote, sid})
+		return resolve.Known(RT3{gobgppath.RDString(r.RD), r.ETag, r.IPAddress, remote, sid})
 	}}
 }
 

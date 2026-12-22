@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
@@ -28,8 +29,9 @@ func canonicalizeRD(target any, rd string) string {
 		if canon, err := c.CanonicalRD(rd); err == nil {
 			return canon
 		}
+		return rd
 	}
-	return rd
+	return vpnid.Canonical(rd)
 }
 
 type bgpRoutePersistence struct {

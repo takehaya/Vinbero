@@ -38,7 +38,10 @@ func (s *Session) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	rk := evpnAdvKey(key.RD, key.EthernetTag, key.MAC)
+	rk, err := s.canonicalRouteKey(evpnAdvKey(key.RD, key.EthernetTag, key.MAC))
+	if err != nil {
+		return err
+	}
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
 	id, ok := s.advertised[rk]
@@ -92,7 +95,10 @@ func (s *Session) WithdrawEVPNInclusiveMulticast(_ context.Context, key bgp.EVPN
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	rk := evpnImetKey(key.RD, key.EthernetTag)
+	rk, err := s.canonicalRouteKey(evpnImetKey(key.RD, key.EthernetTag))
+	if err != nil {
+		return err
+	}
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
 	id, ok := s.advertised[rk]
@@ -133,9 +139,9 @@ func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if err != nil || !nh.Is6() || nh.Is4In6() || nh.IsUnspecified() {
 		return nil, fmt.Errorf("EVPN RT3 next hop must be IPv6: %q", r.NextHop)
 	}
-	rd, err := gobgppkt.ParseRouteDistinguisher(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
-		return nil, fmt.Errorf("parse RD %q: %w", r.RD, err)
+		return nil, err
 	}
 
 	nlri := gobgppkt.NewEVPNNLRI(
@@ -202,9 +208,9 @@ func encodeEVPNMacPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if err != nil || !nh.Is6() || nh.Is4In6() || nh.IsUnspecified() {
 		return nil, fmt.Errorf("EVPN RT2 next hop must be IPv6: %q", r.NextHop)
 	}
-	rd, err := gobgppkt.ParseRouteDistinguisher(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
-		return nil, fmt.Errorf("parse RD %q: %w", r.RD, err)
+		return nil, err
 	}
 
 	nlri := gobgppkt.NewEVPNNLRI(
@@ -264,7 +270,10 @@ func (s *Session) WithdrawEVPNEthernetSegment(_ context.Context, key bgp.EVPNESK
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	rk := evpnEsKey(key.RD, key.ESI)
+	rk, err := s.canonicalRouteKey(evpnEsKey(key.RD, key.ESI))
+	if err != nil {
+		return err
+	}
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
 	id, ok := s.advertised[rk]
@@ -305,9 +314,9 @@ func encodeEVPNEthernetSegmentPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if err != nil || !nh.Is6() || nh.Is4In6() || nh.IsUnspecified() {
 		return nil, fmt.Errorf("EVPN RT4 next hop must be IPv6: %q", r.NextHop)
 	}
-	rd, err := gobgppkt.ParseRouteDistinguisher(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
-		return nil, fmt.Errorf("parse RD %q: %w", r.RD, err)
+		return nil, err
 	}
 	if r.ESImportRT == "" {
 		return nil, fmt.Errorf("EVPN RT4 requires an ES-Import route target")
@@ -362,7 +371,10 @@ func (s *Session) WithdrawEVPNEthernetAD(_ context.Context, key bgp.EVPNADKey) e
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	rk := evpnAdKey(key.RD, key.ESI, key.EthernetTag)
+	rk, err := s.canonicalRouteKey(evpnAdKey(key.RD, key.ESI, key.EthernetTag))
+	if err != nil {
+		return err
+	}
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
 	id, ok := s.advertised[rk]
@@ -410,9 +422,9 @@ func encodeEVPNEthernetADPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if err != nil || !nh.Is6() || nh.Is4In6() || nh.IsUnspecified() {
 		return nil, fmt.Errorf("EVPN RT1 next hop must be IPv6: %q", r.NextHop)
 	}
-	rd, err := gobgppkt.ParseRouteDistinguisher(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
-		return nil, fmt.Errorf("parse RD %q: %w", r.RD, err)
+		return nil, err
 	}
 
 	nlri := gobgppkt.NewEVPNEthernetAutoDiscoveryRoute(rd, arrayToESI(r.ESI), r.EthernetTag, 0)
@@ -568,9 +580,9 @@ func (e *evpnProducerSession) CanonicalRD(rd string) (string, error) {
 }
 
 func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey, error) {
-	rd, err := gobgppkt.ParseRouteDistinguisher(rdStr)
+	rd, err := parseRD(rdStr)
 	if err != nil {
-		return bgp.RouteKey{}, fmt.Errorf("parse RD %q: %w", rdStr, err)
+		return bgp.RouteKey{}, err
 	}
 	pfx, err := netip.ParsePrefix(prefixStr)
 	if err != nil {
@@ -579,7 +591,7 @@ func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey,
 	pfx = pfx.Masked()
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
-		RD:     rd.String(),
+		RD:     rdString(rd),
 		Prefix: fmt.Sprintf("evpn-rt5:%d:%s", etag, pfx.String()),
 	}, nil
 }
@@ -616,9 +628,9 @@ func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error
 	if err := evpn.ValidateESI(r.ESI); err != nil {
 		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5: %w", err)
 	}
-	rd, err := gobgppkt.ParseRouteDistinguisher(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
-		return nil, bgp.RouteKey{}, fmt.Errorf("parse RD %q: %w", r.RD, err)
+		return nil, bgp.RouteKey{}, err
 	}
 	pfx, err := netip.ParsePrefix(r.Prefix)
 	if err != nil {
@@ -650,7 +662,7 @@ func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error
 	}
 	rk := bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
-		RD:     rd.String(),
+		RD:     rdString(rd),
 		Prefix: fmt.Sprintf("evpn-rt5:%d:%s", r.EthernetTag, pfx.String()),
 	}
 	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, rk, nil
