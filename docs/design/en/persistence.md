@@ -40,7 +40,7 @@ Control-plane plugin modules and their registrations are saved in a separate [cp
 With the store enabled, `local-sids/state.json` also holds local SID names and addresses,
 locator definitions and dispatch declarations, and `local-sids.version` records that this has been set up.
 The allocations are reserved at startup, with or without `pin_maps`. When a plugin declares the same SID
-again, the entry is kept if the pinned entry matches the declaration, and only the decap grant
+again and the pinned entry matches the declaration, the entry is kept and only the decap grant
 is written (the grant map is not pinned). If it does not match, the entry for the same SID is recreated.
 The aux index is read from the pinned entry, and the VRF ifindex is computed again at that point. If the inventory
 is missing or corrupt, startup is refused. With the store disabled, SID names live only in memory.
@@ -121,7 +121,7 @@ Binding RPCs return success only when the write to state.json succeeds. An RPC w
 
 - A state.json without `runtime_vrf_bindings` is read as having no saved bindings
 - A state.json whose binding records have fields this version does not know refuses startup, because silently dropping import restrictions written by a newer version could import another tenant's routes. Remove the field, or start the version that wrote it
-- A vinberod version that does not know `runtime_vrf_bindings` starts without reading this field and deletes it the next time it writes state.json. Before going back to such a version, keep a copy of state.json, and declare the bindings in the config or bind them again after startup
+- A vinberod version that does not know `runtime_vrf_bindings` starts without reading this field and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and declare the bindings in the config or bind them again after startup
 - An earlier vinberod version that cannot read AS numbers above 65535 in decimal advertises the `70000:100` saved by this version as `65535:100`. A binding created in the dotted form `1.4464:100` also changes to decimal at the next save. When going back to such a version, use the copy of state.json you kept, or bind again in the dotted form
 
 ### L2 headend circuits
@@ -166,7 +166,7 @@ If the daemon is killed between a create's map write and its save, an entry with
 
 - A state.json without `runtime_l2_circuits` is read as having no saved circuits
 - Records with fields this version does not know, a state.json with two records for the same ifindex and VLAN, and records whose mode or ESI cannot be interpreted refuse startup
-- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Before going back to such a version, keep a copy of state.json, and create the circuits again
+- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and create the circuits again
 
 ### Locator
 
@@ -207,7 +207,7 @@ RPCs return success only when the write to state.json succeeds. Create saves aft
 
 - A state.json without `runtime_locators` is read as having no saved locators
 - Records with fields this version does not know; records with an empty name, a prefix or behavior that cannot be interpreted, or bit lengths that do not add up; and a state.json with two records of the same name or the same prefix refuse startup. Records whose layout does not match the cplane plugins' SID reservations also refuse startup (these are values that creation through the API would refuse)
-- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Before going back to such a version, keep a copy of state.json, and declare the locators in the config or register them again
+- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and declare the locators in the config or register them again
 
 ### Ethernet Segment
 
@@ -245,7 +245,7 @@ RPCs return success only when both `esi_map` and state.json were written.
 
 - A state.json without `runtime_ethernet_segments` is read as having no saved Ethernet Segments
 - Records with fields this version does not know; records whose ESI (including all zeros), address or `redundancy_mode` cannot be interpreted; and a state.json with two records for the same ESI refuse startup
-- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Before going back to such a version, keep a copy of state.json, and create the Ethernet Segments again
+- A vinberod version that does not know this field starts without reading it and deletes it the next time it writes state.json. Keep a copy of state.json before going back to such a version, and create the Ethernet Segments again
 
 ### VRF ingress policy
 
