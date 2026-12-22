@@ -126,11 +126,10 @@ func (a *Applier) removeEarlierRunUnicast() {
 		if routes, err = a.fib.List(); err != nil {
 			continue
 		}
-		n := a.removeListedUnicast(routes, &failed)
-		removed += n
-		if n == 0 {
+		if len(routes) == 0 {
 			break
 		}
+		removed += a.removeListedUnicast(routes, &failed)
 	}
 	if err != nil {
 		a.logger.Error("list the kernel routes an earlier run installed; those not listed are not removed", zap.Error(err))
@@ -148,6 +147,9 @@ func (a *Applier) removeListedUnicast(routes []fib.Route, failed *bool) int {
 	defer a.unicast.mu.Unlock()
 	removed := 0
 	for _, r := range routes {
+		if _, alreadyPending := a.unicast.pending[r.Prefix]; alreadyPending {
+			continue
+		}
 		if err := a.removeUnicastLocked(r.Prefix); err != nil {
 			*failed = true
 			a.logger.Error("remove a unicast route an earlier run installed",

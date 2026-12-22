@@ -98,3 +98,34 @@ func TestEarlierRunUnicastAtBootListsAgain(t *testing.T) {
 		}
 	}
 }
+
+// When an incomplete listing misses one route and deleting the returned route
+// fails, boot cleanup still lists again so the missed route is discovered and
+// removed while the failed route stays pending for tracked retry.
+func TestEarlierRunUnicastAtBootMissAndDeleteFailure(t *testing.T) {
+	p1, p2 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48")
+	kf := newKernelFib(p1, p2)
+	kf.failDeletes = 1
+	f := &partialFib{kernelFib: kf, plan: []string{"miss one"}}
+	a := newUnicastApplier(t, f, false, zap.NewNop())
+
+	// partialFib drops routes[0] on the first listing (returning only p2 or p1
+	// depending on map/order); whichever single route was returned failed to
+	// delete and must be pending, while the missed route must now be gone.
+	present := 0
+	for _, p := range []netip.Prefix{p1, p2} {
+		if kf.has(p) {
+			present++
+			if pending, _ := unicastState(a, p); !pending {
+				t.Errorf("remaining route %s is not marked pending", p)
+			}
+		}
+	}
+	if present != 1 {
+		t.Fatalf("routes still present after boot = %d, want 1 (failed delete pending, missed route removed)", present)
+	}
+	a.retryPendingUnicast()
+	if kf.has(p1) || kf.has(p2) {
+		t.Fatalf("after tracked retry: p1=%v p2=%v, want both removed", kf.has(p1), kf.has(p2))
+	}
+}
