@@ -94,37 +94,39 @@ type UnderlayConfig struct {
 }
 
 // vrfState is the per-VRF export bookkeeping: the binding, the resolved table,
-// the two Endpoint SIDs minted from the binding's locator, and the set of
-// prefixes currently advertised (so DisableVRF can withdraw them all and a
-// per-prefix withdraw can drop exactly one).
+// the two Endpoint SIDs minted from the binding's locator, and the prefixes
+// the table holds and the routes advertised for them (so DisableVRF can
+// withdraw them all, a per-prefix withdraw can drop exactly one, and a
+// prefix not advertised yet can be later).
 type vrfState struct {
-	binding           vrfbgp.Binding
-	table             uint32
-	ifindex           uint32 // the VRF l3mdev device, for the re-bind idempotency check
-	v4SID             netip.Addr
-	v6SID             netip.Addr
-	dt46SID           netip.Addr
-	advertised        map[bgp.RouteKey]struct{}
+	binding vrfbgp.Binding
+	table   uint32
+	ifindex uint32 // the VRF l3mdev device, for the re-bind idempotency check
+	v4SID   netip.Addr
+	v6SID   netip.Addr
+	dt46SID netip.Addr
+	prefixExport
 	evpnRT5Advertised map[bgp.EVPNIPPrefixKey]struct{}
 	// prefixRefs counts active advertisements per normalized prefix across
 	// both L3VPN and EVPN RT5 so MaxPrefixes admission is O(1).
 	prefixRefs map[string]int
-	// atLimit is set once the VRF crosses into the MaxPrefixes-capped state, so
-	// the cap-reached warning logs once per crossing instead of once per dropped
-	// prefix. A withdraw that frees headroom clears it.
-	atLimit bool
 	// claimed is set for a binding whose EndpointBehavior names a plugin's
 	// codepoint. Such a VRF has no v4SID / v6SID: its routes name the
 	// plugin's SID. Nil for the built-in End.DT4 / End.DT6.
 	claimed *claimedState
 }
 
-// underlayState tracks the IPv6 unicast underlay prefixes advertised from the
-// main routing table.
+// underlayState tracks the IPv6 unicast underlay prefixes the main routing
+// table holds and those advertised from it.
 type underlayState struct {
-	advertised map[bgp.RouteKey]struct{}
-	// atLimit mirrors vrfState.atLimit for the underlay MaxPrefixes cap.
-	atLimit bool
+	prefixExport
+	// dirty is set while an advertise or withdraw failed, for the retry
+	// timer.
+	dirty bool
+}
+
+func newUnderlayState() *underlayState {
+	return &underlayState{prefixExport: newPrefixExport()}
 }
 
 // Exporter advertises VRF-local prefixes as VPNv4 / VPNv6 routes and main-table
@@ -140,9 +142,8 @@ type Exporter struct {
 	// (server.VrfBgpServer serializes that). mu guards the in-memory maps for the
 	// brief windows EnableVRF / OnRoute hold it; opMu spans a whole runtime mutate.
 	opMu sync.Mutex
-	// stopped is set under opMu when Stop begins, so AddVRF stops launching replay
-	// dumps. Without it a VrfBgpBind racing shutdown could dumpWG.Go (Add from a
-	// zero counter) after Stop's dumpWG.Wait -- a sync.WaitGroup misuse.
+	// stopped is set under opMu when Stop begins, so AddVRF refuses to enable
+	// a VRF (install its SIDs) that Close would no longer see.
 	stopped     bool
 	advertiser  bgp.RouteAdvertiser
 	evpnRT5     EVPNPrefixAdvertiser
@@ -163,11 +164,6 @@ type Exporter struct {
 	vrfs        map[string]*vrfState
 	byTable     map[uint32]*vrfState
 	underlay    *underlayState // non-nil once Start enables underlay advertise
-	// dumpWG tracks in-flight asynchronous replay dumps: AddVRF kicks DumpTable
-	// on a goroutine so the RPC handler does not block on a large table walk, and
-	// Stop waits on this before withdrawing so a late dump cannot re-advertise
-	// after Close.
-	dumpWG sync.WaitGroup
 	// retained holds the service SIDs an earlier run installed, under a
 	// graceful restart (SetRetainedSIDs); nil otherwise. With it, EnableVRF
 	// takes a VRF's earlier SIDs back, and a failed start leaves what it
@@ -187,18 +183,19 @@ type Exporter struct {
 	// stay advertised on purpose and are not withdrawn.
 	stopping bool
 	detached bool
-	// dirtyClaimed holds the claimed-behavior VRFs whose last reconcile had
-	// a failed advertise or withdraw, or could not check the plugin's SID.
-	// pendingWithdraw holds the routes of claimed-behavior VRFs whose
-	// withdrawal failed in DisableVRF or Close, keyed by wire identity. The
-	// retry timer works through both; retrying is set while it runs.
-	// Guarded by mu.
-	dirtyClaimed    map[string]struct{}
-	pendingWithdraw map[bgp.RouteKey]pendingClaimedWithdraw
-	retryTimer      *time.Timer
-	retryGen        uint64
-	retryBackoff    time.Duration
-	retrying        bool
+	// dirtyVRFs holds the VRFs whose last advertise or withdraw failed, and
+	// the claimed-behavior VRFs that could not check the plugin's SID; the
+	// underlay keeps the same mark (underlayState.dirty). pendingWithdraw
+	// holds the VPN routes whose withdrawal failed in DisableVRF or Close,
+	// keyed by wire identity. The retry timer works
+	// through them; retrying is set while it runs. Guarded by mu.
+	dirtyVRFs              map[string]struct{}
+	pendingWithdraw        map[bgp.RouteKey]pendingWithdrawal
+	pendingEVPNRT5Withdraw map[bgp.EVPNIPPrefixKey]pendingEVPNRT5Withdrawal
+	retryTimer             *time.Timer
+	retryGen               uint64
+	retryBackoff           time.Duration
+	retrying               bool
 }
 
 // SetRetainedSIDs makes the exporter take back the service SIDs an earlier
@@ -235,12 +232,13 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 		logger:      logger.Named("bgp.export"),
 		vrfs:        make(map[string]*vrfState),
 		byTable:     make(map[uint32]*vrfState),
-		// For VRFs bound to a claimed endpoint behavior (claimed.go).
-		dirtyClaimed:    make(map[string]struct{}),
-		pendingWithdraw: make(map[bgp.RouteKey]pendingClaimedWithdraw),
+		// Worked through by the retry timer (claimed.go runRetryTimer).
+		dirtyVRFs:              make(map[string]struct{}),
+		pendingWithdraw:        make(map[bgp.RouteKey]pendingWithdrawal),
+		pendingEVPNRT5Withdraw: make(map[bgp.EVPNIPPrefixKey]pendingEVPNRT5Withdrawal),
 	}
 	// Nest the watcher's logger under bgp.export so its lines are attributable.
-	e.watcher = netlinkwatch.NewRouteWatcher(e, e.logger)
+	e.watcher = netlinkwatch.NewRouteWatcher(watcherSink{e}, e.logger)
 	return e
 }
 
@@ -262,7 +260,7 @@ func (e *Exporter) Start(ctx context.Context) error {
 	}
 	if len(e.underlayCfg.Redistribute) > 0 {
 		e.mu.Lock()
-		e.underlay = &underlayState{advertised: make(map[bgp.RouteKey]struct{})}
+		e.underlay = newUnderlayState()
 		e.mu.Unlock()
 		if err := e.watcher.RegisterTable(unix.RT_TABLE_MAIN, e.underlayCfg.Redistribute); err != nil {
 			e.unwind(enabled)
@@ -369,17 +367,15 @@ func (e *Exporter) Detach() {
 	e.halt(true)
 }
 
-// halt stops the route watcher and waits for the replay dumps in flight, so
-// nothing advertises after it returns. detached is true for Detach.
+// halt stops the route watcher, which lists the tables AddVRF registers,
+// so nothing advertises after it returns. detached is true for Detach.
 func (e *Exporter) halt(detached bool) {
-	// Flip stopped under opMu first so no AddVRF can launch a new replay dump
-	// after this point: every dumpWG.Go runs while opMu is held, and AddVRF
-	// rechecks stopped under the same opMu, so dumpWG.Wait below cannot race a
-	// dumpWG.Go.
+	// Flip stopped under opMu first so no AddVRF enables a VRF after this
+	// point: AddVRF checks stopped under the same opMu.
 	e.opMu.Lock()
 	e.stopped = true
 	e.opMu.Unlock()
-	// Claimed-behavior VRFs stop originating now, and their retries stop.
+	// Claimed-behavior VRFs stop originating now, and the retries stop.
 	// Built-in VRFs and the underlay keep processing the route events still
 	// in flight until the watcher has stopped.
 	e.mu.Lock()
@@ -387,10 +383,10 @@ func (e *Exporter) halt(detached bool) {
 	e.detached = detached
 	e.stopRetryTimerLocked()
 	e.mu.Unlock()
+	// The watcher's goroutine also lists the tables registered at runtime
+	// (SyncTable), so once it has stopped no listing re-advertises a prefix
+	// after Close drains it.
 	e.watcher.Stop()
-	// Wait for any in-flight runtime replay dumps to finish before withdrawing,
-	// so a late DumpTable cannot re-advertise a prefix after Close drains it.
-	e.dumpWG.Wait()
 }
 
 // EnableVRF makes b's local prefixes eligible for auto advertise and
@@ -449,11 +445,11 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	}
 
 	st := &vrfState{
-		binding:    b,
-		table:      table,
-		ifindex:    ifindex,
-		advertised: make(map[bgp.RouteKey]struct{}),
-		prefixRefs: make(map[string]int),
+		binding:      b,
+		table:        table,
+		ifindex:      ifindex,
+		prefixExport: newPrefixExport(),
+		prefixRefs:   make(map[string]int),
 	}
 	if claimed {
 		e.enableClaimedLocked(st)
@@ -516,8 +512,8 @@ func (e *Exporter) enableClaimedLocked(st *vrfState) {
 // Endpoint SIDs back to the locator pool. It returns the routing table the VRF
 // used (so a caller can unregister it) and ok=false for an unknown VRF. A VRF
 // bound to a plugin's endpoint behavior has no SID of the exporter's to
-// release, and a withdrawal that fails for it is kept and retried
-// (pendingWithdraw): its route names a SID that may be about to go.
+// release. A withdrawal that fails is kept and retried (pendingWithdraw): its
+// route names a SID that goes, or may be about to.
 func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 	return e.disableVRF(vrfName, dropPersistedRecords)
 }
@@ -529,14 +525,12 @@ func (e *Exporter) disableVRF(vrfName string, policy recordPolicy) (uint32, bool
 	if !ok {
 		return 0, false
 	}
-	e.setClaimedDirtyLocked(vrfName, false)
+	e.setDirtyLocked(vrfName, false)
 	for key := range st.advertised {
 		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
 			e.logger.Warn("withdraw on disable",
 				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
-			if st.claimed != nil {
-				e.addPendingWithdrawLocked(key, pendingClaimedWithdraw{vrf: vrfName, behavior: st.binding.EndpointBehavior})
-			}
+			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
 			continue
 		}
 		e.deletePendingWithdrawLocked(key)
@@ -587,7 +581,7 @@ func (e *Exporter) forgetVRF(vrfName string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if st, ok := e.vrfs[vrfName]; ok {
-		e.setClaimedDirtyLocked(vrfName, false)
+		e.setDirtyLocked(vrfName, false)
 		delete(e.byTable, st.table)
 		delete(e.vrfs, vrfName)
 	}
@@ -609,6 +603,7 @@ func (e *Exporter) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	_ = e.retryPendingWithdrawsLocked("", nil)
+	e.retryPendingEVPNRT5WithdrawsLocked()
 	if e.underlay != nil {
 		for key := range e.underlay.advertised {
 			if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
@@ -631,7 +626,7 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 	if e.stopped {
-		// Stop has begun; refuse new enablement so no dumpWG.Go races dumpWG.Wait.
+		// Stop has begun; refuse new enablement, which Close would not undo.
 		return fmt.Errorf("exporter is shutting down")
 	}
 	// Idempotent re-bind: if the VRF is already enabled and nothing that affects its
@@ -709,37 +704,30 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 
 // enableAndWatch enables one VRF binding and registers its table with the
 // watcher, disabling the VRF on a RegisterTable failure so no SID leaks. With
-// replay=true it also dumps the table's existing routes -- needed for a runtime
-// add, where the watcher's replay of the existing routes (which only runs at
-// Start) did not cover a table registered now. The boot path (Start) passes
+// replay=true it also has the watcher list the table's existing routes --
+// needed for a runtime add, where the watcher's listing at Start did not
+// cover a table registered now. The boot path (Start) passes
 // replay=false: that replay already covers every table registered before Start.
 func (e *Exporter) enableAndWatch(b vrfbgp.Binding, replay bool) error {
 	table, err := e.EnableVRF(b)
 	if err != nil {
 		return err
 	}
-	if err := e.watcher.RegisterTable(table, b.Redistribute); err != nil {
+	err = e.watcher.RegisterTable(table, b.Redistribute)
+	if err == nil && replay {
+		// Have the watcher list the table's existing routes. It does so on
+		// its own goroutine, so a VrfBgpBind RPC returns without waiting for
+		// a full table walk, between two route events, under this
+		// registration: a listing that a re-bind overtakes delivers nothing.
+		// A listing that fails is retried.
+		err = e.watcher.SyncTable(table)
+		if err != nil {
+			e.watcher.UnregisterTable(table)
+		}
+	}
+	if err != nil {
 		e.disableVRF(b.VRFName, keepPersistedRecords)
 		return err
-	}
-	if replay {
-		// Replay the table's existing routes on a goroutine so a VrfBgpBind
-		// RPC returns without blocking on a full table walk. The live watch
-		// covers anything that changes after RegisterTable, so the dump only
-		// backfills pre-existing routes. A dump failure is non-fatal; Stop
-		// waits on dumpWG so a late dump cannot outlive Close.
-		//
-		// Narrow remaining window: a route in the snapshot but deleted before
-		// the dump delivers it can be re-advertised stale if the live
-		// RTM_DELROUTE processed before the replay add. OnRoute's dedup stops
-		// the obvious double-advertise; closing the rare stale case fully
-		// would need per-route generation tracking.
-		e.dumpWG.Go(func() {
-			if err := e.watcher.DumpTable(table); err != nil {
-				e.logger.Warn("dump existing routes for runtime VRF",
-					zap.String("vrf", b.VRFName), zap.Uint32("table", table), zap.Error(err))
-			}
-		})
 	}
 	return nil
 }
@@ -759,14 +747,39 @@ func (e *Exporter) removeVRFLocked(vrfName string, policy recordPolicy) {
 	}
 }
 
+// watcherSink is the exporter as its watcher's RouteSink.
+type watcherSink struct{ e *Exporter }
+
+// OnRoute is Exporter.OnRoute for a change that is still current. The watcher
+// calls it without its lock, so a re-bind can replace the table's
+// registration, and the VRF behind it, between the watcher's check and this
+// call; the new registration may not redistribute the route's protocol, and
+// would then never report its removal. A re-bind drops the registration
+// between disabling the old VRF and enabling the new one, both under e.mu, so
+// a route the watcher does not hold any more belongs to neither. A removal
+// overtaken the same way passes, and finds nothing to remove.
+func (s watcherSink) OnRoute(table uint32, prefix netip.Prefix, added bool) {
+	s.e.mu.Lock()
+	defer s.e.mu.Unlock()
+	if s.e.watcher.Holds(table, prefix) != added {
+		return
+	}
+	s.e.onRouteLocked(table, prefix, added)
+}
+
 // OnRoute reacts to a prefix appearing (added=true) or being removed
-// (added=false) in a routing table. It is the RouteWatcher (RouteSink)
-// callback. A main-table prefix is advertised as IPv6 unicast underlay; a
+// (added=false) in a routing table. The RouteWatcher calls it through
+// watcherSink. A main-table prefix is advertised as IPv6 unicast underlay; a
 // prefix in a VRF table is advertised as a VPN route; a prefix in any other
 // table is ignored.
 func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.onRouteLocked(table, prefix, added)
+}
+
+// onRouteLocked is OnRoute. The caller holds e.mu.
+func (e *Exporter) onRouteLocked(table uint32, prefix netip.Prefix, added bool) {
 	if e.underlay != nil && table == unix.RT_TABLE_MAIN {
 		e.applyUnderlay(prefix, added)
 		return
@@ -781,69 +794,26 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		}
 		return
 	}
-	evpnRT5Advertised := e.applyEVPNRT5RouteLocked(st, prefix, added)
-	vr := e.buildVPNRoute(st, prefix)
-	key := vr.Key()
-	if added && len(vr.RTs) == 0 {
-		if !evpnRT5Advertised {
-			e.logger.Warn("VRF prefix has no export RTs for its family; skip auto-advertise",
-				zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
-				zap.String("family", vr.Family.String()))
+	e.onBuiltinRoute(st, prefix, added)
+}
+
+// onBuiltinRoute is OnRoute for a VRF with the built-in End.DT4 / End.DT6
+// (and optional EVPN RT5 / End.DT46) SIDs. The caller holds e.mu.
+func (e *Exporter) onBuiltinRoute(st *vrfState, prefix netip.Prefix, added bool) {
+	prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits())
+	if !added {
+		if e.builtinRemoveLocked(st, prefix) {
+			e.setDirtyLocked(st.binding.VRFName, true)
 		}
 		return
 	}
-	if added {
-		if _, dup := st.advertised[key]; dup {
-			// Already advertised (a replay of the existing routes or a duplicate
-			// RTM_NEWROUTE); the gobgp path is unchanged, so skip the redundant
-			// AddPath and log.
-			return
-		}
-		if st.prefixCapReached(vr.Prefix) {
-			// Per-VRF prefix cap reached: do not originate more, bounding the
-			// blast radius of a flood of VRF-local routes. max_prefixes is a
-			// nondeterministic admission cap, not a deterministic selection: which
-			// prefixes land under the cap follows dump/event order. Log once per
-			// crossing into the capped state so a flood does not also flood the
-			// log; atLimit clears when a withdraw frees headroom.
-			if !st.atLimit {
-				e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
-					zap.String("vrf", st.binding.VRFName),
-					zap.Uint32("max", st.binding.MaxPrefixes))
-				st.atLimit = true
-			}
-			return
-		}
-		if err := e.advertiser.Advertise(context.Background(), vr); err != nil {
-			e.logger.Error("advertise VRF-local prefix",
-				zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix), zap.Error(err))
-			return
-		}
-		// A claimed-behavior binding this VRF had before may have left the
-		// same route's withdrawal pending; this advertisement supersedes it.
-		e.deletePendingWithdrawLocked(key)
-		st.advertised[key] = struct{}{}
-		st.incPrefixRef(vr.Prefix)
-		e.logger.Info("auto-advertised VRF-local prefix",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
-			zap.String("sid", vr.SRv6SID))
-		return
+	// max_prefixes is a nondeterministic admission cap, not a deterministic
+	// selection: which prefixes land under it follows dump/event order. One
+	// held back is advertised when a withdraw frees a place, and one the
+	// advertiser refused by the retry timer.
+	if e.builtinAddLocked(st, prefix) {
+		e.setDirtyLocked(st.binding.VRFName, true)
 	}
-	if _, ok := st.advertised[key]; !ok {
-		// We never advertised this prefix (skipped by max-prefix, or a failed
-		// initial Advertise): do not withdraw -- the same NLRI could belong to
-		// another owner in the gobgp tracking map.
-		return
-	}
-	if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
-		e.logger.Error("withdraw VRF-local prefix",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix), zap.Error(err))
-		return
-	}
-	delete(st.advertised, key)
-	st.decPrefixRef(key.Prefix)
-	// Headroom freed: allow the cap-reached warning to fire again if it refills.
-	st.atLimit = false
 }
 
 // applyUnderlay advertises or withdraws a main-table prefix as an IPv6 unicast
@@ -859,44 +829,16 @@ func (e *Exporter) applyUnderlay(prefix netip.Prefix, added bool) {
 	if addr.IsLinkLocalUnicast() || addr.IsUnspecified() || prefix.Bits() == 0 {
 		return
 	}
-	ur := bgp.UnicastRoute{Prefix: prefix.String(), NextHop: e.nextHop}
-	key := bgp.RouteKey{Family: bgp.FamilyIPv6Unicast, Prefix: ur.Prefix}
+	t := e.underlayTarget()
+	var failed bool
 	if added {
-		if _, dup := e.underlay.advertised[key]; dup {
-			return
-		}
-		if e.underlayCfg.MaxPrefixes > 0 && uint32(len(e.underlay.advertised)) >= e.underlayCfg.MaxPrefixes {
-			// Same nondeterministic admission cap as the VRF path; log once per
-			// crossing so an underlay route flood does not flood the log.
-			if !e.underlay.atLimit {
-				e.logger.Warn("underlay prefix limit reached; capping auto-advertise",
-					zap.String("prefix", ur.Prefix), zap.Uint32("max", e.underlayCfg.MaxPrefixes))
-				e.underlay.atLimit = true
-			}
-			return
-		}
-		if err := e.advertiser.AdvertiseUnicast(context.Background(), ur); err != nil {
-			e.logger.Error("advertise underlay prefix",
-				zap.String("prefix", ur.Prefix), zap.Error(err))
-			return
-		}
-		e.underlay.advertised[key] = struct{}{}
-		e.logger.Info("auto-advertised underlay prefix", zap.String("prefix", ur.Prefix))
-		return
+		failed = e.exportAddLocked(t, prefix)
+	} else {
+		failed = e.exportRemoveLocked(t, prefix)
 	}
-	if _, ok := e.underlay.advertised[key]; !ok {
-		// Never advertised (filtered, or a failed AdvertiseUnicast); skip the
-		// withdraw so we don't touch another owner's same-NLRI path.
-		return
+	if failed {
+		e.setUnderlayDirtyLocked(true)
 	}
-	if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
-		e.logger.Error("withdraw underlay prefix",
-			zap.String("prefix", ur.Prefix), zap.Error(err))
-		return
-	}
-	delete(e.underlay.advertised, key)
-	// Headroom freed: allow the cap-reached warning to fire again if it refills.
-	e.underlay.atLimit = false
 }
 
 // buildVPNRoute composes the VPNv4 / VPNv6 advertisement for a VRF-local

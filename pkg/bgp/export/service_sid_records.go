@@ -302,7 +302,16 @@ func allocatePreferredOrNew(
 	locatorName string,
 	id sidhold.Identity,
 ) (netip.Addr, error) {
-	usable := usableFor(sidOps, bpf.OwnerBuiltin, id)
+	return allocatePreferredOrNewUsable(locators, records, key, locatorName, usableFor(sidOps, bpf.OwnerBuiltin, id))
+}
+
+func allocatePreferredOrNewUsable(
+	locators *locator.Manager,
+	records *ServiceSIDRecords,
+	key serviceSIDKey,
+	locatorName string,
+	usable func(netip.Prefix) error,
+) (netip.Addr, error) {
 	if sid, ok := records.takeReserved(key, locatorName); ok {
 		if reservedUsable(locators, locatorName, sid, usable) {
 			return sid, nil

@@ -2,6 +2,7 @@ package export
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -13,16 +14,24 @@ import (
 )
 
 type fakeEVPNPrefixAdv struct {
-	pushed    []bgp.EVPNRoute
-	withdrawn []bgp.EVPNIPPrefixKey
+	pushed      []bgp.EVPNRoute
+	withdrawn   []bgp.EVPNIPPrefixKey
+	pushErr     error
+	withdrawErr error
 }
 
 func (f *fakeEVPNPrefixAdv) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
+	if f.pushErr != nil {
+		return f.pushErr
+	}
 	f.pushed = append(f.pushed, r)
 	return nil
 }
 
 func (f *fakeEVPNPrefixAdv) WithdrawEVPNIPPrefix(_ context.Context, key bgp.EVPNIPPrefixKey) error {
+	if f.withdrawErr != nil {
+		return f.withdrawErr
+	}
 	f.withdrawn = append(f.withdrawn, key)
 	return nil
 }
@@ -170,5 +179,77 @@ func TestExporter_EVPNRT5_RejectsClaimedEndpointBehavior(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected EnableVRF to reject EndpointBehavior != 0 with EVPNRT5.Enabled")
+	}
+}
+
+func TestExporter_EVPNRT5_RetryAndPendingWithdraw(t *testing.T) {
+	arms := captureClaimedRetryTimer(t)
+	locs := locator.NewManager()
+	addClassicLocator(t, locs, "LOC1", "fd00:1:1::/48")
+	rt5Adv := &fakeEVPNPrefixAdv{}
+	res := &multiVRFResolver{vrfs: map[string]resolvedVRF{
+		"vrf-rt5": {ifindex: 10, table: 100},
+	}}
+	exp := New(&fakeAdvertiser{}, &fakeSidOps{}, locs, vrfbgp.NewManager(), res, "2001:db8::1", UnderlayConfig{}, zap.NewNop())
+	exp.SetEVPNPrefixAdvertiser(rt5Adv)
+
+	b := vrfbgp.Binding{
+		VRFName:        "vrf-rt5",
+		VRFID:          1,
+		VRFSaved:       true,
+		RD:             "65000:10",
+		DefaultLocator: "LOC1",
+		Redistribute:   []string{"connected"},
+		MaxPrefixes:    1,
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionExport}}},
+		},
+		EVPNRT5: vrfbgp.EVPNRT5Config{Enabled: true},
+	}
+	if _, err := exp.EnableVRF(b); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+
+	// Failed RT5 push retries via timer.
+	rt5Adv.pushErr = errors.New("session down")
+	exp.OnRoute(100, netip.MustParsePrefix("10.1.0.0/24"), true)
+	if len(rt5Adv.pushed) != 0 {
+		t.Fatalf("pushed = %d during error, want 0", len(rt5Adv.pushed))
+	}
+	rt5Adv.pushErr = nil
+	arms.fire(t)
+	if len(rt5Adv.pushed) != 1 || rt5Adv.pushed[0].Prefix != "10.1.0.0/24" {
+		t.Fatalf("pushed after retry = %+v, want 10.1.0.0/24", rt5Adv.pushed)
+	}
+
+	// Second prefix waits under MaxPrefixes=1; failed RT5 withdraw retries and refills it.
+	exp.OnRoute(100, netip.MustParsePrefix("10.2.0.0/24"), true)
+	if len(rt5Adv.pushed) != 1 {
+		t.Fatalf("pushed = %d under MaxPrefixes=1, want 1", len(rt5Adv.pushed))
+	}
+	rt5Adv.withdrawErr = errors.New("session down")
+	exp.OnRoute(100, netip.MustParsePrefix("10.1.0.0/24"), false)
+	if len(rt5Adv.withdrawn) != 0 || len(rt5Adv.pushed) != 1 {
+		t.Fatalf("during failed withdraw: withdrawn=%d pushed=%d, want 0/1", len(rt5Adv.withdrawn), len(rt5Adv.pushed))
+	}
+	rt5Adv.withdrawErr = nil
+	arms.fire(t)
+	if len(rt5Adv.withdrawn) != 1 || rt5Adv.withdrawn[0].Prefix != "10.1.0.0/24" {
+		t.Fatalf("withdrawn after retry = %+v, want 10.1.0.0/24", rt5Adv.withdrawn)
+	}
+	if len(rt5Adv.pushed) != 2 || rt5Adv.pushed[1].Prefix != "10.2.0.0/24" {
+		t.Fatalf("pushed after withdraw retry refill = %+v, want 10.2.0.0/24", rt5Adv.pushed)
+	}
+
+	// Failed RT5 withdraw on DisableVRF queues pending withdraw and retries.
+	rt5Adv.withdrawErr = errors.New("session down")
+	exp.DisableVRF("vrf-rt5")
+	if len(rt5Adv.withdrawn) != 1 {
+		t.Fatalf("withdrawn = %d during DisableVRF error, want 1", len(rt5Adv.withdrawn))
+	}
+	rt5Adv.withdrawErr = nil
+	arms.fire(t)
+	if len(rt5Adv.withdrawn) != 2 || rt5Adv.withdrawn[1].Prefix != "10.2.0.0/24" {
+		t.Fatalf("withdrawn after DisableVRF retry = %+v, want 10.2.0.0/24", rt5Adv.withdrawn)
 	}
 }

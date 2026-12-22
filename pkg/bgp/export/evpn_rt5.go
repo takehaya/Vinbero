@@ -1,8 +1,12 @@
 package export
 
 import (
+	"cmp"
 	"context"
+	"maps"
 	"net/netip"
+	"slices"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -20,6 +24,13 @@ const (
 type EVPNPrefixAdvertiser interface {
 	PushEVPNIPPrefix(ctx context.Context, r bgp.EVPNRoute) error
 	WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPNIPPrefixKey) error
+}
+
+// pendingEVPNRT5Withdrawal records an EVPN RT5 route whose withdrawal failed
+// during DisableVRF or Close, so the retry timer retries it.
+type pendingEVPNRT5Withdrawal struct {
+	vrf string
+	key bgp.EVPNIPPrefixKey
 }
 
 // SetEVPNPrefixAdvertiser wires the EVPN RT5 advertiser used for VRFs with
@@ -64,22 +75,19 @@ func (e *Exporter) buildEVPNRT5Route(st *vrfState, prefix netip.Prefix) (bgp.EVP
 	return r, key
 }
 
-func (e *Exporter) applyEVPNRT5RouteLocked(st *vrfState, prefix netip.Prefix, added bool) (advertised bool) {
+// checkEVPNRT5ExportRTs reports whether EVPN RT5 is enabled and has export RTs
+// for prefix, logging once if EVPN RT5 is enabled without EVPN export RTs.
+func (e *Exporter) checkEVPNRT5ExportRTs(st *vrfState, prefix netip.Prefix) bool {
 	if !st.binding.EVPNRT5.Enabled || e.evpnRT5 == nil {
 		return false
 	}
-	r, key := e.buildEVPNRT5Route(st, prefix)
-	if added && len(r.RTs) == 0 {
+	r, _ := e.buildEVPNRT5Route(st, prefix)
+	if len(r.RTs) == 0 {
 		e.logger.Warn("VRF prefix has no EVPN export RTs; skip EVPN RT5 auto-advertise",
 			zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix))
 		return false
 	}
-	if added {
-		e.advertiseEVPNRT5Locked(st, r, key)
-		return true
-	}
-	e.withdrawOneEVPNRT5Locked(st, key)
-	return false
+	return true
 }
 
 func canonicalPrefixKey(raw string) string {
@@ -119,43 +127,83 @@ func (st *vrfState) prefixCapReached(normPrefix string) bool {
 	return uint32(len(st.prefixRefs)) >= st.binding.MaxPrefixes
 }
 
-func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, r bgp.EVPNRoute, key bgp.EVPNIPPrefixKey) {
+func (st *vrfState) hasPrefixRoom() bool {
+	return st.binding.MaxPrefixes == 0 || uint32(len(st.prefixRefs)) < st.binding.MaxPrefixes
+}
+
+func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, p netip.Prefix) (failed bool) {
+	if !st.binding.EVPNRT5.Enabled || e.evpnRT5 == nil {
+		return false
+	}
+	r, key := e.buildEVPNRT5Route(st, p)
+	if len(r.RTs) == 0 {
+		return false
+	}
 	if _, dup := st.evpnRT5Advertised[key]; dup {
-		return
+		return false
 	}
 	if st.prefixCapReached(r.Prefix) {
+		st.waiting[p] = struct{}{}
 		if !st.atLimit {
 			e.logger.Warn("VRF prefix limit reached; capping EVPN RT5 auto-advertise",
 				zap.String("vrf", st.binding.VRFName),
 				zap.Uint32("max", st.binding.MaxPrefixes))
 			st.atLimit = true
 		}
-		return
+		return false
 	}
 	if err := e.evpnRT5.PushEVPNIPPrefix(context.Background(), r); err != nil {
 		e.logger.Error("advertise VRF-local prefix as EVPN RT5",
 			zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix), zap.Error(err))
-		return
+		return true
 	}
+	e.deletePendingEVPNRT5WithdrawLocked(key)
 	st.evpnRT5Advertised[key] = struct{}{}
 	st.incPrefixRef(r.Prefix)
+	delete(st.waiting, p)
 	e.logger.Info("auto-advertised VRF-local prefix as EVPN RT5",
 		zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix),
 		zap.String("sid", r.L3SRv6SID))
+	return false
 }
 
-func (e *Exporter) withdrawOneEVPNRT5Locked(st *vrfState, key bgp.EVPNIPPrefixKey) {
+func (e *Exporter) withdrawOneEVPNRT5Locked(st *vrfState, key bgp.EVPNIPPrefixKey) error {
 	if _, ok := st.evpnRT5Advertised[key]; !ok {
-		return
+		return nil
 	}
 	if err := e.evpnRT5.WithdrawEVPNIPPrefix(context.Background(), key); err != nil {
 		e.logger.Error("withdraw VRF-local EVPN RT5 prefix",
 			zap.String("vrf", st.binding.VRFName), zap.String("prefix", key.Prefix), zap.Error(err))
-		return
+		return err
 	}
 	delete(st.evpnRT5Advertised, key)
 	st.decPrefixRef(key.Prefix)
-	st.atLimit = false
+	e.deletePendingEVPNRT5WithdrawLocked(key)
+	if st.hasPrefixRoom() {
+		st.atLimit = false
+	}
+	return nil
+}
+
+func (e *Exporter) withdrawUnwantedEVPNRT5Locked(st *vrfState) (failed bool) {
+	if !st.binding.EVPNRT5.Enabled || e.evpnRT5 == nil || len(st.evpnRT5Advertised) == 0 {
+		return false
+	}
+	wanted := make(map[bgp.EVPNIPPrefixKey]struct{}, len(st.local))
+	for p := range st.local {
+		if r, key := e.buildEVPNRT5Route(st, p); len(r.RTs) > 0 {
+			wanted[key] = struct{}{}
+		}
+	}
+	for _, key := range slices.SortedFunc(maps.Keys(st.evpnRT5Advertised), compareEVPNIPPrefixKeys) {
+		if _, keep := wanted[key]; keep {
+			continue
+		}
+		if err := e.withdrawOneEVPNRT5Locked(st, key); err != nil {
+			failed = true
+		}
+	}
+	return failed
 }
 
 func (e *Exporter) withdrawAllEVPNRT5Locked(st *vrfState) {
@@ -166,6 +214,60 @@ func (e *Exporter) withdrawAllEVPNRT5Locked(st *vrfState) {
 		if err := e.evpnRT5.WithdrawEVPNIPPrefix(context.Background(), key); err != nil {
 			e.logger.Warn("withdraw EVPN RT5 on disable",
 				zap.String("vrf", st.binding.VRFName), zap.String("prefix", key.Prefix), zap.Error(err))
+			e.addPendingEVPNRT5WithdrawLocked(key, st.binding.VRFName)
+			continue
 		}
+		e.deletePendingEVPNRT5WithdrawLocked(key)
 	}
+}
+
+func (e *Exporter) canonicalEVPNIPPrefixKey(key bgp.EVPNIPPrefixKey) bgp.EVPNIPPrefixKey {
+	key.RD = e.canonicalRD(key.RD)
+	key.Prefix = canonicalPrefixKey(key.Prefix)
+	return key
+}
+
+func (e *Exporter) addPendingEVPNRT5WithdrawLocked(key bgp.EVPNIPPrefixKey, vrfName string) {
+	e.pendingEVPNRT5Withdraw[e.canonicalEVPNIPPrefixKey(key)] = pendingEVPNRT5Withdrawal{
+		vrf: vrfName,
+		key: key,
+	}
+	e.scheduleRetryLocked()
+}
+
+func (e *Exporter) deletePendingEVPNRT5WithdrawLocked(key bgp.EVPNIPPrefixKey) {
+	if len(e.pendingEVPNRT5Withdraw) == 0 {
+		return
+	}
+	wire := e.canonicalEVPNIPPrefixKey(key)
+	if _, ok := e.pendingEVPNRT5Withdraw[wire]; !ok {
+		return
+	}
+	delete(e.pendingEVPNRT5Withdraw, wire)
+	e.scheduleRetryLocked()
+}
+
+func (e *Exporter) retryPendingEVPNRT5WithdrawsLocked() {
+	if e.evpnRT5 == nil || len(e.pendingEVPNRT5Withdraw) == 0 {
+		return
+	}
+	for _, wire := range slices.SortedFunc(maps.Keys(e.pendingEVPNRT5Withdraw), compareEVPNIPPrefixKeys) {
+		meta := e.pendingEVPNRT5Withdraw[wire]
+		if err := e.evpnRT5.WithdrawEVPNIPPrefix(context.Background(), meta.key); err != nil {
+			e.logger.Error("retry pending EVPN RT5 withdraw",
+				zap.String("vrf", meta.vrf), zap.String("prefix", meta.key.Prefix),
+				zap.String("rd", meta.key.RD), zap.Error(err))
+			continue
+		}
+		delete(e.pendingEVPNRT5Withdraw, wire)
+	}
+	e.scheduleRetryLocked()
+}
+
+func compareEVPNIPPrefixKeys(a, b bgp.EVPNIPPrefixKey) int {
+	return cmp.Or(
+		strings.Compare(a.RD, b.RD),
+		cmp.Compare(a.EthernetTag, b.EthernetTag),
+		strings.Compare(a.Prefix, b.Prefix),
+	)
 }

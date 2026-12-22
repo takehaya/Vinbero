@@ -365,7 +365,7 @@ func mergeLegacyRTs(importRTs, exportRTs []string) []RouteTarget {
 // is the runtime-mutation entry point for idempotent OR-direction adds; this
 // helper applies the same invariant at the wire / config boundary so two RT
 // "65000:1" entries with directions "import" and "export" do not survive as
-// separate items only to mislead `sameRouteTargets` len comparison or to
+// separate items only to mislead a comparison of two lists or to
 // double-emit the same extended community on the wire.
 func DedupeRouteTargets(in []RouteTarget) []RouteTarget {
 	if len(in) <= 1 {
