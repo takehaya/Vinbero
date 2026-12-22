@@ -236,7 +236,7 @@ func TestBgpPeerCLICommands(t *testing.T) {
 			want: &v1.BfdStatusRequest{},
 		},
 		{
-			name: "peer add unnumbered with peer group",
+			name: "peer add unnumbered with peer group omits unset timers for inheritance",
 			args: []string{
 				"bgp", "peer", "add",
 				"--interface", "eth1", "--peer-group", "leaves",
@@ -247,11 +247,26 @@ func TestBgpPeerCLICommands(t *testing.T) {
 				Peer: &v1.BgpPeerConfig{
 					NeighborInterface: "eth1",
 					PeerGroup:         "leaves",
-					HoldTimeSec:       90,
-					KeepaliveSec:      30,
-					ConnectRetrySec:   5,
 					Families:          []string{"ipv4_unicast", "ipv6_unicast"},
 					Auth:              &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+				},
+			},
+		},
+		{
+			name: "peer add with peer group and explicit hold-time sends override only",
+			args: []string{
+				"bgp", "peer", "add",
+				"--neighbor", "2001:db8::2", "--peer-group", "leaves",
+				"--hold-time", "15",
+			},
+			rpc: peerAdd,
+			want: &v1.PeerAddRequest{
+				Peer: &v1.BgpPeerConfig{
+					Neighbor:     "2001:db8::2",
+					PeerGroup:    "leaves",
+					HoldTimeSec:  15,
+					KeepaliveSec: 5,
+					Auth:         &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
 				},
 			},
 		},

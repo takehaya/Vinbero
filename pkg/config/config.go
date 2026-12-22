@@ -555,6 +555,14 @@ func (p *BGPPeerConfig) setTimers() error {
 	if label == "" {
 		label = p.NeighborInterface
 	}
+	if strings.TrimSpace(p.PeerGroup) != "" {
+		if p.HoldTimeSec == 0 {
+			if p.KeepaliveSec > 0 {
+				return fmt.Errorf("neighbor %s: keepalive_sec %d requires hold_time_sec to be set when peer_group is used", label, p.KeepaliveSec)
+			}
+			return nil
+		}
+	}
 	if p.HoldTimeSec < MinHoldTimeSec || p.HoldTimeSec > MaxHoldTimeSec {
 		return fmt.Errorf("neighbor %s: hold_time_sec %d out of range (%d..%d)", label, p.HoldTimeSec, MinHoldTimeSec, MaxHoldTimeSec)
 	}
@@ -814,7 +822,9 @@ func Load(s string) (*Config, error) {
 	// the whole config and clobber values a user set to zero
 	// deliberately (e.g. settings.fdb_aging_seconds: 0 means "disabled").
 	for i := range cfg.BGP.Peers {
-		defaults.SetDefaults(&cfg.BGP.Peers[i])
+		if strings.TrimSpace(cfg.BGP.Peers[i].PeerGroup) == "" {
+			defaults.SetDefaults(&cfg.BGP.Peers[i])
+		}
 		if err := cfg.BGP.Peers[i].setTimers(); err != nil {
 			return nil, fmt.Errorf("bgp.peers[%d]: %w", i, err)
 		}

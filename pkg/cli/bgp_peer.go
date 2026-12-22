@@ -115,18 +115,8 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	holdTime, err := uint32Flag(c, "hold-time")
-	if err != nil {
-		return nil, err
-	}
-	keepalive, err := uint32Flag(c, "keepalive")
-	if err != nil {
-		return nil, err
-	}
-	if c.IsSet("hold-time") && !c.IsSet("keepalive") {
-		keepalive = holdTime / 3
-	}
-	connectRetry, err := uint32Flag(c, "connect-retry")
+	peerGroup := strings.TrimSpace(c.String("peer-group"))
+	holdTime, keepalive, connectRetry, err := bgpPeerTimersFromFlags(c, peerGroup != "")
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +135,7 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 	return &v1.BgpPeerConfig{
 		Neighbor:          neighbor,
 		NeighborInterface: iface,
-		PeerGroup:         strings.TrimSpace(c.String("peer-group")),
+		PeerGroup:         peerGroup,
 		PeerAsn:           peerASN,
 		Description:       c.String("description"),
 		LocalAddress:      c.String("local-address"),
@@ -161,6 +151,31 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 		Auth:              authCfg,
 		Bfd:               bfdCfg,
 	}, nil
+}
+
+func bgpPeerTimersFromFlags(c *cli.Context, hasPeerGroup bool) (hold, keepalive, connectRetry uint32, err error) {
+	if !hasPeerGroup || c.IsSet("hold-time") {
+		hold, err = uint32Flag(c, "hold-time")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	if !hasPeerGroup || c.IsSet("keepalive") {
+		keepalive, err = uint32Flag(c, "keepalive")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	if c.IsSet("hold-time") && !c.IsSet("keepalive") {
+		keepalive = hold / 3
+	}
+	if !hasPeerGroup || c.IsSet("connect-retry") {
+		connectRetry, err = uint32Flag(c, "connect-retry")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	return hold, keepalive, connectRetry, nil
 }
 
 func bgpPeerAuthFromFlags(c *cli.Context) (*v1.BgpPeerAuth, error) {

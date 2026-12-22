@@ -861,9 +861,9 @@ func peerConfigFromProto(in *v1.BgpPeerConfig) (bgp.PeerConfig, error) {
 	if err != nil {
 		return bgp.PeerConfig{}, fmt.Errorf("bfd: %w", err)
 	}
-	hold, keepalive, connectRetry := normalizePeerTimers(in.GetHoldTimeSec(), in.GetKeepaliveSec(), in.GetConnectRetrySec())
-	if hold != 0 && (hold < 3 || hold > math.MaxUint16) {
-		return bgp.PeerConfig{}, fmt.Errorf("hold_time_sec %d out of range (must be 0 or 3..65535)", hold)
+	hold, keepalive, connectRetry, err := validatePeerTimers(in.GetHoldTimeSec(), in.GetKeepaliveSec(), in.GetConnectRetrySec(), pgName != "")
+	if err != nil {
+		return bgp.PeerConfig{}, err
 	}
 	return bgp.PeerConfig{
 		Neighbor:          neighbor,
@@ -884,6 +884,24 @@ func peerConfigFromProto(in *v1.BgpPeerConfig) (bgp.PeerConfig, error) {
 		Auth:              peerAuth,
 		Bfd:               bfdCfg,
 	}, nil
+}
+
+func validatePeerTimers(hold, keepalive, connectRetry uint32, hasPeerGroup bool) (uint32, uint32, uint32, error) {
+	if !hasPeerGroup {
+		hold, keepalive, connectRetry = normalizePeerTimers(hold, keepalive, connectRetry)
+	} else if hold > 0 && keepalive == 0 {
+		keepalive = hold / 3
+	}
+	if hold != 0 && (hold < 3 || hold > math.MaxUint16) {
+		return 0, 0, 0, fmt.Errorf("hold_time_sec %d out of range (must be 0 or 3..65535)", hold)
+	}
+	if hold == 0 && keepalive > 0 {
+		return 0, 0, 0, errors.New("keepalive_sec requires hold_time_sec to be set")
+	}
+	if hold > 0 && keepalive >= hold {
+		return 0, 0, 0, fmt.Errorf("keepalive_sec %d must be less than hold_time_sec %d", keepalive, hold)
+	}
+	return hold, keepalive, connectRetry, nil
 }
 
 func normalizePeerTimers(hold, keepalive, connectRetry uint32) (uint32, uint32, uint32) {

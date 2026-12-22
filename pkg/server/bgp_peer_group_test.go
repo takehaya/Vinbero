@@ -266,6 +266,9 @@ func TestBgpPeerGroupPersistRollbackAndUnnumberedValidation(t *testing.T) {
 	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{
 		PeerGroup: &v1.BgpPeerGroupConfig{
 			Name:                "pg-ok",
+			HoldTimeSec:         9,
+			KeepaliveSec:        3,
+			ConnectRetrySec:     2,
 			DefaultImportAction: "reject",
 		},
 	})); err != nil {
@@ -322,15 +325,22 @@ func TestBgpPeerGroupPersistRollbackAndUnnumberedValidation(t *testing.T) {
 	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("PeerAdd unknown peer group = %v, want FailedPrecondition", err)
 	}
-	// Static peer referencing valid peer group succeeds and blocks peer group delete.
-	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+	// Static peer referencing valid peer group inherits the group's timers when omitted
+	// and blocks peer group delete.
+	addPGPeer, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
 		Peer: &v1.BgpPeerConfig{
 			Neighbor:  "198.51.100.5",
 			PeerAsn:   65005,
 			PeerGroup: "pg-ok",
 		},
-	})); err != nil {
+	}))
+	if err != nil {
 		t.Fatalf("PeerAdd with valid peer_group: %v", err)
+	}
+	gotPeer := addPGPeer.Msg.GetPeer()
+	if gotPeer.GetHoldTimeSec() != 9 || gotPeer.GetKeepaliveSec() != 3 || gotPeer.GetConnectRetrySec() != 2 {
+		t.Fatalf("peer group member timers = (%d, %d, %d), want inherited (9, 3, 2)",
+			gotPeer.GetHoldTimeSec(), gotPeer.GetKeepaliveSec(), gotPeer.GetConnectRetrySec())
 	}
 	if _, err := srv.PeerGroupDelete(ctx, connect.NewRequest(&v1.PeerGroupDeleteRequest{Name: "pg-ok"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("PeerGroupDelete while peer references it = %v, want FailedPrecondition", err)

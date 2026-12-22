@@ -15,6 +15,8 @@ bgp:
   peer_groups:
     - name: leaf-dyn
       peer_asn: 65100
+      hold_time_sec: 9
+      connect_retry_sec: 2
       families: [ipv4_unicast, ipv6_unicast]
       default_import_action: reject
       auth:
@@ -32,11 +34,16 @@ bgp:
 	if err != nil {
 		t.Fatalf("Load valid config: %v", err)
 	}
-	if len(cfg.BGP.PeerGroups) != 1 || cfg.BGP.PeerGroups[0].HoldTimeSec != 90 || cfg.BGP.PeerGroups[0].KeepaliveSec != 30 {
-		t.Fatalf("unexpected peer_groups defaults: %+v", cfg.BGP.PeerGroups)
+	if len(cfg.BGP.PeerGroups) != 1 || cfg.BGP.PeerGroups[0].HoldTimeSec != 9 || cfg.BGP.PeerGroups[0].KeepaliveSec != 3 || cfg.BGP.PeerGroups[0].ConnectRetrySec != 2 {
+		t.Fatalf("unexpected peer_groups timers: %+v", cfg.BGP.PeerGroups)
 	}
 	if len(cfg.BGP.Peers) != 1 || cfg.BGP.Peers[0].NeighborInterface != "veth0" || cfg.BGP.Peers[0].PeerGroup != "leaf-dyn" {
 		t.Fatalf("unexpected peers: %+v", cfg.BGP.Peers)
+	}
+	// Peer with peer_group and omitted timers leaves timers 0 so GoBGP inherits the peer group's timers.
+	if cfg.BGP.Peers[0].HoldTimeSec != 0 || cfg.BGP.Peers[0].KeepaliveSec != 0 || cfg.BGP.Peers[0].ConnectRetrySec != 0 {
+		t.Fatalf("peer with peer_group should leave omitted timers 0 for inheritance, got hold=%d keepalive=%d connect_retry=%d",
+			cfg.BGP.Peers[0].HoldTimeSec, cfg.BGP.Peers[0].KeepaliveSec, cfg.BGP.Peers[0].ConnectRetrySec)
 	}
 	if len(cfg.BGP.DynamicNeighbors) != 1 || cfg.BGP.DynamicNeighbors[0].MaxDynamicPeers != 32 {
 		t.Fatalf("unexpected dynamic_neighbors: %+v", cfg.BGP.DynamicNeighbors)

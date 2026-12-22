@@ -283,6 +283,38 @@ func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
 		t.Fatalf("PutPeerGroup removing protection = %v, want ErrDynamicNeighborOpenImport", err)
 	}
 
+	// PeerGroup timer inheritance: static member with 0 timers inherits group hold/keepalive/connect-retry.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:            "pg-fast-timers",
+		PeerASN:         65200,
+		HoldTimeSec:     9,
+		KeepaliveSec:    3,
+		ConnectRetrySec: 2,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+	}); err != nil {
+		t.Fatalf("PutPeerGroup pg-fast-timers: %v", err)
+	}
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:  "192.0.2.55",
+		PeerGroup: "pg-fast-timers",
+	}); err != nil {
+		t.Fatalf("AddPeer member inheriting timers: %v", err)
+	}
+	st, err := s.GetPeer(ctx, "192.0.2.55")
+	if err != nil {
+		t.Fatalf("GetPeer(192.0.2.55): %v", err)
+	}
+	if st.HoldTimeSec != 9 || st.KeepaliveSec != 3 || st.ConnectRetrySec != 2 || st.PeerASN != 65200 {
+		t.Fatalf("inherited peer status = (hold=%d keepalive=%d retry=%d asn=%d), want (9, 3, 2, 65200)",
+			st.HoldTimeSec, st.KeepaliveSec, st.ConnectRetrySec, st.PeerASN)
+	}
+	if err := s.DeletePeer(ctx, "192.0.2.55"); err != nil {
+		t.Fatalf("DeletePeer(192.0.2.55): %v", err)
+	}
+	if err := s.DeletePeerGroup(ctx, "pg-fast-timers"); err != nil {
+		t.Fatalf("DeletePeerGroup(pg-fast-timers): %v", err)
+	}
+
 	// Clean teardown works once dynamic neighbors are deleted first.
 	if err := s.DeleteDynamicNeighbor(ctx, "198.51.100.0/24", "pg-safe"); err != nil {
 		t.Fatalf("DeleteDynamicNeighbor: %v", err)
