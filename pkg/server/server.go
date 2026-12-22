@@ -94,11 +94,13 @@ type Server struct {
 	l3ExportSrc   metrics.L3ExportSource
 	evpnExportSrc metrics.EVPNExportSource
 
-	bgpRouteSrv *BgpRouteServer
-	bgpPeerSrv  *BgpPeerServer
-	srPolicySrv *SrPolicyServer
-	mupSrv      *MupServer
-	peerMgr     bgp.PeerManager
+	bgpRouteSrv  *BgpRouteServer
+	bgpPeerSrv   *BgpPeerServer
+	bgpPolicySrv *BgpPolicyServer
+	srPolicySrv  *SrPolicyServer
+	mupSrv       *MupServer
+	peerMgr      bgp.PeerManager
+	policyCtrl   bgp.PolicyController
 }
 
 // SetOnClaimedSID registers a callback invoked when LocatorCreate binds a
@@ -165,11 +167,14 @@ func (s *Server) initBGPRuntimeServers() {
 		maxMupRoutes = s.cfg.BGP.Global.MupMaxRoutes
 	}
 	var peerStore BgpPeerStore
+	var policyStore BgpPolicyStore
 	if s.resMgr != nil {
 		peerStore = s.resMgr
+		policyStore = s.resMgr
 	}
 	s.bgpRouteSrv = NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
 	s.bgpPeerSrv = NewBgpPeerServer(s.peerMgr, peerStore, s.logger)
+	s.bgpPolicySrv = NewBgpPolicyServer(s.policyCtrl, policyStore, s.logger)
 	s.srPolicySrv = NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, nextHop, maxPolicies)
 	s.mupSrv = NewMupServer(s.mupAdv, nextHop, maxMupRoutes, s.vrfBgpMgr, s.locatorMgr)
 	if s.mapOps != nil && s.logger != nil {
@@ -248,6 +253,21 @@ func (s *Server) SetPeerManager(mgr bgp.PeerManager) {
 
 func (s *Server) BgpPeerServer() *BgpPeerServer {
 	return s.bgpPeerSrv
+}
+
+// SetPolicyController wires the BGP route policy controller for BgpPolicyService.
+// Call before Setup.
+func (s *Server) SetPolicyController(ctrl bgp.PolicyController) {
+	s.policyCtrl = ctrl
+	var policyStore BgpPolicyStore
+	if s.resMgr != nil {
+		policyStore = s.resMgr
+	}
+	s.bgpPolicySrv = NewBgpPolicyServer(ctrl, policyStore, s.logger)
+}
+
+func (s *Server) BgpPolicyServer() *BgpPolicyServer {
+	return s.bgpPolicySrv
 }
 
 // pluginService returns the plugin server: the one the start built and set
@@ -348,6 +368,10 @@ func (s *Server) Setup() {
 	bgpPeerPath, bgpPeerHandler := vinberov1connect.NewBgpPeerServiceHandler(s.bgpPeerSrv)
 	s.mux.Handle(bgpPeerPath, bgpPeerHandler)
 	s.logger.Info("Registered BgpPeerService", zap.String("path", bgpPeerPath))
+
+	bgpPolicyPath, bgpPolicyHandler := vinberov1connect.NewBgpPolicyServiceHandler(s.bgpPolicySrv)
+	s.mux.Handle(bgpPolicyPath, bgpPolicyHandler)
+	s.logger.Info("Registered BgpPolicyService", zap.String("path", bgpPolicyPath))
 
 	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(s.srPolicySrv)
 	s.mux.Handle(srPolicyPath, srPolicyHandler)

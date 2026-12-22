@@ -1,6 +1,7 @@
 package netresource
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -124,12 +125,25 @@ func (m *ResourceManager) writeSnapshot() (uint64, error) {
 	return gen, err
 }
 
+const statePrettyLimitBytes = 64 * 1024
+
 // marshalLocked encodes the state and returns the number of its snapshot.
+// Small state files stay indented for operator inspection; large snapshots
+// (e.g. hundreds of BGP policy statements) stay compact to avoid doubling file
+// size and parse latency with indentation whitespace.
 // The caller holds mu.
 func (m *ResourceManager) marshalLocked() ([]byte, uint64, error) {
 	gen := m.staged.Load()
-	data, err := json.MarshalIndent(m.state, "", "  ")
-	return data, gen, err
+	compact, err := json.Marshal(m.state)
+	if err != nil || len(compact) > statePrettyLimitBytes {
+		return compact, gen, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(compact) * 2)
+	if err := json.Indent(&buf, compact, "", "  "); err != nil {
+		return nil, gen, err
+	}
+	return buf.Bytes(), gen, nil
 }
 
 // noted records a durable snapshot written outside the group commit (a

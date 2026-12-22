@@ -1,0 +1,218 @@
+syntax = "proto3";
+
+package vinbero.v1;
+
+option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
+
+// BgpPolicyService manages declarative BGP route policies, defined sets, and
+// global or per-neighbor import/export policy assignments on the in-process
+// BGP speaker.
+service BgpPolicyService {
+  rpc BgpDefinedSetPut(BgpDefinedSetPutRequest) returns (BgpDefinedSetPutResponse);
+  rpc BgpDefinedSetDelete(BgpDefinedSetDeleteRequest) returns (BgpDefinedSetDeleteResponse);
+  rpc BgpDefinedSetList(BgpDefinedSetListRequest) returns (BgpDefinedSetListResponse);
+  rpc BgpPolicyPut(BgpPolicyPutRequest) returns (BgpPolicyPutResponse);
+  rpc BgpPolicyDelete(BgpPolicyDeleteRequest) returns (BgpPolicyDeleteResponse);
+  rpc BgpPolicyList(BgpPolicyListRequest) returns (BgpPolicyListResponse);
+  rpc BgpPolicyAssignmentSet(BgpPolicyAssignmentSetRequest) returns (BgpPolicyAssignmentSetResponse);
+  rpc BgpPolicyAssignmentDelete(BgpPolicyAssignmentDeleteRequest) returns (BgpPolicyAssignmentDeleteResponse);
+  rpc BgpPolicyAssignmentList(BgpPolicyAssignmentListRequest) returns (BgpPolicyAssignmentListResponse);
+}
+
+enum BgpDefinedSetType {
+  BGP_DEFINED_SET_TYPE_UNSPECIFIED = 0;
+  BGP_DEFINED_SET_TYPE_PREFIX = 1;
+  BGP_DEFINED_SET_TYPE_NEIGHBOR = 2;
+  BGP_DEFINED_SET_TYPE_AS_PATH = 3;
+  BGP_DEFINED_SET_TYPE_COMMUNITY = 4;
+  BGP_DEFINED_SET_TYPE_EXT_COMMUNITY = 5;
+  BGP_DEFINED_SET_TYPE_LARGE_COMMUNITY = 6;
+}
+
+enum BgpMatchSetOption {
+  BGP_MATCH_SET_OPTION_UNSPECIFIED = 0;
+  BGP_MATCH_SET_OPTION_ANY = 1;
+  BGP_MATCH_SET_OPTION_ALL = 2;
+  BGP_MATCH_SET_OPTION_INVERT = 3;
+}
+
+enum BgpAsPathLengthOp {
+  BGP_AS_PATH_LENGTH_OP_UNSPECIFIED = 0;
+  BGP_AS_PATH_LENGTH_OP_EQ = 1;
+  BGP_AS_PATH_LENGTH_OP_GE = 2;
+  BGP_AS_PATH_LENGTH_OP_LE = 3;
+}
+
+enum BgpRouteDisposition {
+  BGP_ROUTE_DISPOSITION_UNSPECIFIED = 0;
+  BGP_ROUTE_DISPOSITION_ACCEPT = 1;
+  BGP_ROUTE_DISPOSITION_REJECT = 2;
+}
+
+enum BgpCommunityModOp {
+  BGP_COMMUNITY_MOD_OP_UNSPECIFIED = 0;
+  BGP_COMMUNITY_MOD_OP_ADD = 1;
+  BGP_COMMUNITY_MOD_OP_REMOVE = 2;
+  BGP_COMMUNITY_MOD_OP_REPLACE = 3;
+}
+
+enum BgpMedModOp {
+  BGP_MED_MOD_OP_UNSPECIFIED = 0;
+  BGP_MED_MOD_OP_SET = 1;
+  BGP_MED_MOD_OP_ADD = 2;
+}
+
+enum BgpPolicyDirection {
+  BGP_POLICY_DIRECTION_UNSPECIFIED = 0;
+  BGP_POLICY_DIRECTION_IMPORT = 1;
+  BGP_POLICY_DIRECTION_EXPORT = 2;
+}
+
+message BgpPrefixMatch {
+  string cidr = 1;
+  uint32 mask_length_min = 2;
+  uint32 mask_length_max = 3;
+}
+
+message BgpDefinedSet {
+  BgpDefinedSetType type = 1;
+  string name = 2;
+  repeated string list = 3;
+  repeated BgpPrefixMatch prefixes = 4;
+  bool config_owned = 5;
+}
+
+message BgpMatchSetRef {
+  string name = 1;
+  BgpMatchSetOption option = 2;
+}
+
+message BgpAsPathLengthMatch {
+  BgpAsPathLengthOp op = 1;
+  uint32 value = 2;
+}
+
+message BgpPolicyConditions {
+  BgpMatchSetRef prefix_set = 1;
+  BgpMatchSetRef neighbor_set = 2;
+  BgpMatchSetRef as_path_set = 3;
+  BgpMatchSetRef community_set = 4;
+  BgpMatchSetRef ext_community_set = 5;
+  BgpMatchSetRef large_community_set = 6;
+  BgpAsPathLengthMatch as_path_length = 7;
+  repeated string families = 8;
+}
+
+message BgpCommunityModAction {
+  BgpCommunityModOp op = 1;
+  repeated string values = 2;
+}
+
+message BgpMedModAction {
+  BgpMedModOp op = 1;
+  int64 value = 2;
+}
+
+message BgpAsPrependAction {
+  // 0 prepends the leftmost ASN already in AS_PATH (GoBGP use_left_most).
+  uint32 asn = 1;
+  uint32 repeat = 2;
+}
+
+message BgpPolicyActions {
+  BgpRouteDisposition disposition = 1;
+  optional uint32 local_pref = 2;
+  BgpMedModAction med = 3;
+  BgpAsPrependAction as_prepend = 4;
+  BgpCommunityModAction community = 5;
+  BgpCommunityModAction ext_community = 6;
+  BgpCommunityModAction large_community = 7;
+  string next_hop = 8;
+}
+
+message BgpPolicyStatement {
+  string name = 1;
+  BgpPolicyConditions conditions = 2;
+  BgpPolicyActions actions = 3;
+}
+
+message BgpRoutePolicy {
+  string name = 1;
+  repeated BgpPolicyStatement statements = 2;
+  bool config_owned = 3;
+}
+
+message BgpPolicyAssignment {
+  // "global" or a canonical neighbor IP address.
+  string target = 1;
+  BgpPolicyDirection direction = 2;
+  repeated string policies = 3;
+  BgpRouteDisposition default_action = 4;
+  bool config_owned = 5;
+}
+
+message BgpDefinedSetPutRequest {
+  BgpDefinedSet defined_set = 1;
+}
+
+message BgpDefinedSetPutResponse {
+  BgpDefinedSet defined_set = 1;
+}
+
+message BgpDefinedSetDeleteRequest {
+  BgpDefinedSetType type = 1;
+  string name = 2;
+}
+
+message BgpDefinedSetDeleteResponse {}
+
+message BgpDefinedSetListRequest {
+  BgpDefinedSetType type = 1;
+}
+
+message BgpDefinedSetListResponse {
+  repeated BgpDefinedSet defined_sets = 1;
+}
+
+message BgpPolicyPutRequest {
+  BgpRoutePolicy policy = 1;
+}
+
+message BgpPolicyPutResponse {
+  BgpRoutePolicy policy = 1;
+}
+
+message BgpPolicyDeleteRequest {
+  string name = 1;
+}
+
+message BgpPolicyDeleteResponse {}
+
+message BgpPolicyListRequest {}
+
+message BgpPolicyListResponse {
+  repeated BgpRoutePolicy policies = 1;
+}
+
+message BgpPolicyAssignmentSetRequest {
+  BgpPolicyAssignment assignment = 1;
+  bool soft_reset = 2;
+}
+
+message BgpPolicyAssignmentSetResponse {
+  BgpPolicyAssignment assignment = 1;
+}
+
+message BgpPolicyAssignmentDeleteRequest {
+  string target = 1;
+  BgpPolicyDirection direction = 2;
+  bool soft_reset = 3;
+}
+
+message BgpPolicyAssignmentDeleteResponse {}
+
+message BgpPolicyAssignmentListRequest {}
+
+message BgpPolicyAssignmentListResponse {
+  repeated BgpPolicyAssignment assignments = 1;
+}

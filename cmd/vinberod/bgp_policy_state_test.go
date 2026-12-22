@@ -1,0 +1,213 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/auth"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
+	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/server"
+)
+
+type recordingPolicyBootSession struct {
+	events []string
+}
+
+func (r *recordingPolicyBootSession) PutDefinedSet(_ context.Context, set bgp.DefinedSet) error {
+	r.events = append(r.events, "defined_set:"+string(set.Type)+"/"+set.Name)
+	return nil
+}
+
+func (r *recordingPolicyBootSession) PutPolicy(_ context.Context, p bgp.RoutePolicy) error {
+	r.events = append(r.events, "policy:"+p.Name)
+	return nil
+}
+
+func (r *recordingPolicyBootSession) SetPolicyAssignment(_ context.Context, a bgp.PolicyAssignment, _ bool) error {
+	r.events = append(r.events, "assign:"+a.Target+"/"+string(a.Direction))
+	return nil
+}
+
+func (r *recordingPolicyBootSession) PutTcpAoKeychain(_ context.Context, kc auth.TcpAoKeychainSpec) error {
+	r.events = append(r.events, "keychain:"+kc.Name)
+	return nil
+}
+
+func (r *recordingPolicyBootSession) AddPeer(_ context.Context, p bgp.PeerConfig) error {
+	r.events = append(r.events, "peer:"+p.Neighbor)
+	return nil
+}
+
+func (r *recordingPolicyBootSession) StartListening(_ context.Context) error {
+	r.events = append(r.events, "listen")
+	return nil
+}
+
+func TestPrepareBootBGPPolicies_FailClosedOnBrokenDAG(t *testing.T) {
+	dir := t.TempDir()
+	resMgr, err := netresource.NewResourceManager(filepath.Join(dir, "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	// Runtime policy references a defined set that was removed from config.
+	if err := resMgr.SaveRuntimeBgpPolicies([]netresource.ManagedBgpRoutePolicy{{
+		Name: "rt-pol",
+		Statements: []netresource.ManagedBgpPolicyStatement{{
+			Name:       "10",
+			Conditions: netresource.ManagedBgpPolicyConditions{PrefixSet: netresource.ManagedBgpMatchSetRef{Name: "gone-set"}},
+			Actions:    netresource.ManagedBgpPolicyActions{Disposition: "accept"},
+		}},
+	}}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPolicies: %v", err)
+	}
+	if _, err := prepareBootBGPPolicies(&config.Config{}, resMgr, zap.NewNop()); err == nil {
+		t.Fatal("expected fail-closed error when runtime policy references missing defined set")
+	}
+
+	// Runtime assignment references a missing policy.
+	if err := resMgr.SaveRuntimeBgpPolicies(nil); err != nil {
+		t.Fatalf("clear policies: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPolicyAssignments([]netresource.ManagedBgpPolicyAssignment{{
+		Target: "global", Direction: "import", Policies: []string{"gone-pol"}, DefaultAction: "reject",
+	}}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPolicyAssignments: %v", err)
+	}
+	if _, err := prepareBootBGPPolicies(&config.Config{}, resMgr, zap.NewNop()); err == nil {
+		t.Fatal("expected fail-closed error when runtime assignment references missing policy")
+	}
+}
+
+func TestBootBGPPolicies_MergePruneAndStartupOrderBeforeListen(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	resMgr, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+
+	// Seed runtime state with both pure-runtime items and items promoted to config.
+	if err := resMgr.SaveRuntimeBgpDefinedSets([]netresource.ManagedBgpDefinedSet{
+		{Type: "prefix", Name: "cfg-pfx", Prefixes: []netresource.ManagedBgpPrefixMatch{{CIDR: "198.51.100.0/24"}}},
+		{Type: "community", Name: "rt-comm", List: []string{"65001:200"}},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpDefinedSets: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPolicies([]netresource.ManagedBgpRoutePolicy{
+		{Name: "cfg-pol", Statements: []netresource.ManagedBgpPolicyStatement{{Name: "10", Actions: netresource.ManagedBgpPolicyActions{Disposition: "reject"}}}},
+		{Name: "rt-pol", Statements: []netresource.ManagedBgpPolicyStatement{{
+			Name: "10",
+			Conditions: netresource.ManagedBgpPolicyConditions{
+				PrefixSet:    netresource.ManagedBgpMatchSetRef{Name: "cfg-pfx"},
+				CommunitySet: netresource.ManagedBgpMatchSetRef{Name: "rt-comm"},
+			},
+			Actions: netresource.ManagedBgpPolicyActions{Disposition: "accept"},
+		}}},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPolicies: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPolicyAssignments([]netresource.ManagedBgpPolicyAssignment{
+		{Target: "::ffff:192.0.2.2", Direction: "import", Policies: []string{"rt-pol"}, DefaultAction: "reject"},
+		{Target: "global", Direction: "export", Policies: []string{"cfg-pol"}, DefaultAction: "accept"},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPolicyAssignments: %v", err)
+	}
+
+	cfg := &config.Config{
+		BGP: config.BGPConfig{
+			DefinedSets: []config.BGPDefinedSetConfig{{
+				Type: "prefix", Name: "cfg-pfx",
+				Prefixes: []config.BGPPrefixMatchConfig{{CIDR: "10.0.0.0/8", MaskLengthMin: 16, MaskLengthMax: 24}},
+			}},
+			Policies: []config.BGPRoutePolicyConfig{{
+				Name: "cfg-pol",
+				Statements: []config.BGPPolicyStatementConfig{{
+					Name:       "10",
+					Conditions: config.BGPPolicyConditionsConfig{PrefixSet: &config.BGPMatchSetRefConfig{Name: "cfg-pfx"}},
+					Actions:    config.BGPPolicyActionsConfig{Disposition: "accept"},
+				}},
+			}},
+			PolicyAssignments: []config.BGPPolicyAssignmentConfig{{
+				Target: "global", Direction: "export", Policies: []string{"cfg-pol"}, DefaultAction: "reject",
+			}},
+			Peers: []config.BGPPeerConfig{{
+				Neighbor: "192.0.2.2", PeerASN: 65002, Families: []string{"ipv4_unicast"},
+			}},
+		},
+	}
+
+	policyPlan, err := prepareBootBGPPolicies(cfg, resMgr, zap.NewNop())
+	if err != nil {
+		t.Fatalf("prepareBootBGPPolicies: %v", err)
+	}
+	peerPlan, err := prepareBootBGPPeers(cfg, false, resMgr, fakeBootProber{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("prepareBootBGPPeers: %v", err)
+	}
+
+	// Verify exact boot order: DefinedSets -> Policies -> Assignments -> Peers -> StartListening -> SeedBootState.
+	sess := &recordingPolicyBootSession{}
+	ctx := context.Background()
+	if err := applyBootBGPPolicies(ctx, sess, policyPlan); err != nil {
+		t.Fatalf("applyBootBGPPolicies: %v", err)
+	}
+	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
+	if err := applyBootBGPPeersThenListen(ctx, sess, peerPlan, peerSrv, nil); err != nil {
+		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
+	}
+	policySrv := server.NewBgpPolicyServer(gobgp.NewSession(zap.NewNop()), resMgr, zap.NewNop())
+	seedBootBGPPolicyServer(policySrv, policyPlan)
+
+	wantOrder := []string{
+		"defined_set:prefix/cfg-pfx",
+		"defined_set:community/rt-comm",
+		"policy:cfg-pol",
+		"policy:rt-pol",
+		"assign:global/export",
+		"assign:192.0.2.2/import",
+		"peer:192.0.2.2",
+		"listen",
+	}
+	if !slices.Equal(sess.events, wantOrder) {
+		t.Fatalf("boot order = %v\nwant         %v", sess.events, wantOrder)
+	}
+
+	// Verify promoted items were pruned from state.json so removing them from config later does NOT resurrect stale entries.
+	reloaded, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload ResourceManager: %v", err)
+	}
+	if sets := reloaded.RuntimeBgpDefinedSets(); len(sets) != 1 || sets[0].Name != "rt-comm" {
+		t.Fatalf("reloaded RuntimeBgpDefinedSets = %+v, want only rt-comm", sets)
+	}
+	if pols := reloaded.RuntimeBgpPolicies(); len(pols) != 1 || pols[0].Name != "rt-pol" {
+		t.Fatalf("reloaded RuntimeBgpPolicies = %+v, want only rt-pol", pols)
+	}
+	if assigns := reloaded.RuntimeBgpPolicyAssignments(); len(assigns) != 1 || assigns[0].Target != "192.0.2.2" {
+		t.Fatalf("reloaded RuntimeBgpPolicyAssignments = %+v, want only 192.0.2.2/import", assigns)
+	}
+
+	// Verify policySrv ownership seeding matches config vs runtime.
+	listResp, err := policySrv.BgpPolicyAssignmentList(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentListRequest{}))
+	if err != nil {
+		t.Fatalf("BgpPolicyAssignmentList: %v", err)
+	}
+	if len(listResp.Msg.Assignments) != 2 {
+		t.Fatalf("seeded assignments len = %d, want 2", len(listResp.Msg.Assignments))
+	}
+	if listResp.Msg.Assignments[0].GetTarget() != "192.0.2.2" || listResp.Msg.Assignments[0].GetConfigOwned() {
+		t.Fatalf("assignment[0] = %+v, want runtime 192.0.2.2", listResp.Msg.Assignments[0])
+	}
+	if listResp.Msg.Assignments[1].GetTarget() != "global" || !listResp.Msg.Assignments[1].GetConfigOwned() {
+		t.Fatalf("assignment[1] = %+v, want config-owned global", listResp.Msg.Assignments[1])
+	}
+}

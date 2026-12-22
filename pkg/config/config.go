@@ -255,10 +255,13 @@ type VRFACConfig struct {
 // speaker runs only when vinberod is started with --bgp-enabled, but Load
 // checks the section's keys, peer timers and vrf_bindings either way.
 type BGPConfig struct {
-	Global         BGPGlobalConfig          `yaml:"global,omitempty"`
-	Peers          []BGPPeerConfig          `yaml:"peers,omitempty"`
-	TcpAoKeychains []BGPTcpAoKeychainConfig `yaml:"tcp_ao_keychains,omitempty"`
-	VrfBindings    []VrfBindingConfig       `yaml:"vrf_bindings,omitempty"`
+	Global            BGPGlobalConfig             `yaml:"global,omitempty"`
+	Peers             []BGPPeerConfig             `yaml:"peers,omitempty"`
+	TcpAoKeychains    []BGPTcpAoKeychainConfig    `yaml:"tcp_ao_keychains,omitempty"`
+	DefinedSets       []BGPDefinedSetConfig       `yaml:"defined_sets,omitempty"`
+	Policies          []BGPRoutePolicyConfig      `yaml:"policies,omitempty"`
+	PolicyAssignments []BGPPolicyAssignmentConfig `yaml:"policy_assignments,omitempty"`
+	VrfBindings       []VrfBindingConfig          `yaml:"vrf_bindings,omitempty"`
 	// Locators are SRv6 locator pools registered at startup, before the BGP
 	// session settles. Auto-advertise needs each VRF binding's default_locator
 	// to exist when the exporter enables it, which runs before any RPC. The
@@ -802,32 +805,46 @@ func Load(s string) (*Config, error) {
 	for i := range cfg.BGP.Locators {
 		defaults.SetDefaults(&cfg.BGP.Locators[i])
 	}
-	opaqueNames := make([]string, 0, len(cfg.BGP.Global.OpaqueFamilies))
-	for _, f := range cfg.BGP.Global.OpaqueFamilies {
-		if f.Name != "" && f.HasRD {
-			opaqueNames = append(opaqueNames, f.Name)
-		}
-	}
-	if err := validateVrfBindings(cfg.BGP.VrfBindings, opaqueNames); err != nil {
-		return nil, err
-	}
-	if err := cfg.BGP.ValidatePeersAndAuth(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Setting.L2.Validate(cfg.InternalConfig.BpfOptions.DeviceMode); err != nil {
-		return nil, err
-	}
-	if err := cfg.Setting.GracefulRestart.Validate(cfg.Setting.PinMaps); err != nil {
-		return nil, err
-	}
-	if cfg.Setting.SidHoldTimeSec > MaxSidHoldTimeSec {
-		return nil, fmt.Errorf("settings.sid_hold_time_sec %d out of range (0..%d)", cfg.Setting.SidHoldTimeSec, MaxSidHoldTimeSec)
-	}
-	if err := cfg.Setting.CplanePlugins.Limits.Validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	cfg.Original = s
 	return &cfg, nil
+}
+
+// Validate checks cross-field invariants on a loaded or programmatically
+// constructed Config without touching external secret files or kernel state.
+func (c *Config) Validate() error {
+	rdOpaqueNames := make([]string, 0, len(c.BGP.Global.OpaqueFamilies))
+	allOpaqueNames := make([]string, 0, len(c.BGP.Global.OpaqueFamilies))
+	for _, f := range c.BGP.Global.OpaqueFamilies {
+		if f.Name == "" {
+			continue
+		}
+		allOpaqueNames = append(allOpaqueNames, f.Name)
+		if f.HasRD {
+			rdOpaqueNames = append(rdOpaqueNames, f.Name)
+		}
+	}
+	if err := validateVrfBindings(c.BGP.VrfBindings, rdOpaqueNames); err != nil {
+		return err
+	}
+	if err := c.BGP.ValidatePeersAndAuth(); err != nil {
+		return err
+	}
+	if err := c.BGP.ValidatePolicies(allOpaqueNames); err != nil {
+		return err
+	}
+	if err := c.Setting.L2.Validate(c.InternalConfig.BpfOptions.DeviceMode); err != nil {
+		return err
+	}
+	if err := c.Setting.GracefulRestart.Validate(c.Setting.PinMaps); err != nil {
+		return err
+	}
+	if c.Setting.SidHoldTimeSec > MaxSidHoldTimeSec {
+		return fmt.Errorf("settings.sid_hold_time_sec %d out of range (0..%d)", c.Setting.SidHoldTimeSec, MaxSidHoldTimeSec)
+	}
+	return c.Setting.CplanePlugins.Limits.Validate()
 }
 func FileExists(filename string) bool {
 	_, err := os.Stat(filename)

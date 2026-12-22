@@ -57,6 +57,15 @@ type ManagedState struct {
 	// RuntimeTcpAoKeychains are dynamic TCP-AO keychains configured via
 	// BgpPeerService (ordered by Name). Only MasterKeyRef URIs are persisted.
 	RuntimeTcpAoKeychains []ManagedTcpAoKeychain `json:"runtime_tcp_ao_keychains,omitempty"`
+	// RuntimeBgpDefinedSets are runtime BGP policy defined sets configured via
+	// BgpPolicyService (ordered by Type, Name).
+	RuntimeBgpDefinedSets []ManagedBgpDefinedSet `json:"runtime_bgp_defined_sets,omitempty"`
+	// RuntimeBgpPolicies are runtime BGP route policies configured via
+	// BgpPolicyService (ordered by Name).
+	RuntimeBgpPolicies []ManagedBgpRoutePolicy `json:"runtime_bgp_policies,omitempty"`
+	// RuntimeBgpPolicyAssignments are runtime BGP policy assignments configured
+	// via BgpPolicyService (ordered by Target, Direction).
+	RuntimeBgpPolicyAssignments []ManagedBgpPolicyAssignment `json:"runtime_bgp_policy_assignments,omitempty"`
 }
 
 // ManagedVrfBinding is one VRF's BGP binding as it was in memory. The legacy
