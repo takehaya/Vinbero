@@ -184,6 +184,112 @@ func TestResolveLocatorRef_FeedsProtoToEntry(t *testing.T) {
 	}
 }
 
+func TestResolveLocatorRef_F4816AndF3232EndToEnd(t *testing.T) {
+	mgr := locator.NewManager()
+	if err := mgr.Add(&locator.Locator{
+		Name: "f4816", Prefix: netip.MustParsePrefix("fc00:0001:0002:0100::/64"),
+		BlockLen: 48, NodeLen: 16, FunctionLen: 16, ArgumentLen: 0,
+		Behavior: locator.BehaviorNextCSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatalf("add f4816: %v", err)
+	}
+	if err := mgr.Add(&locator.Locator{
+		Name: "f3232", Prefix: netip.MustParsePrefix("fc00:0000:0001:0001::/64"),
+		BlockLen: 32, NodeLen: 32, FunctionLen: 32, ArgumentLen: 0,
+		Behavior: locator.BehaviorNextCSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff_fffe,
+	}); err != nil {
+		t.Fatalf("add f3232: %v", err)
+	}
+	s := lrefServer(t, mgr)
+
+	cases := []struct {
+		name        string
+		sf          *v1.SidFunction
+		wantTrigger string
+		wantBlock   uint8
+		wantCsid    uint8
+	}{
+		{
+			name:        "F4816 uN",
+			sf:          lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, "f4816", nil),
+			wantTrigger: "fc00:1:2:100::/64",
+			wantBlock:   6, wantCsid: 2,
+		},
+		{
+			name: "F4816 uA",
+			sf: func() *v1.SidFunction {
+				fn := uint32(0x0200)
+				sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "f4816", &fn)
+				sf.Nexthop = "fe80::1"
+				return sf
+			}(),
+			wantTrigger: "fc00:1:2:100:200::/80",
+			wantBlock:   6, wantCsid: 2,
+		},
+		{
+			name:        "F3232 uN",
+			sf:          lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, "f3232", nil),
+			wantTrigger: "fc00:0:1:1::/64",
+			wantBlock:   4, wantCsid: 4,
+		},
+		{
+			name: "F3232 uA",
+			sf: func() *v1.SidFunction {
+				fn := uint32(0x0002_0003)
+				sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "f3232", &fn)
+				sf.Nexthop = "fe80::1"
+				return sf
+			}(),
+			wantTrigger: "fc00:0:1:1:2:3::/96",
+			wantBlock:   4, wantCsid: 4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release, err := s.resolveLocatorRef(tc.sf)
+			if err != nil {
+				t.Fatalf("resolveLocatorRef: %v", err)
+			}
+			defer release()
+			if tc.sf.TriggerPrefix != tc.wantTrigger {
+				t.Errorf("trigger = %q, want %q", tc.sf.TriggerPrefix, tc.wantTrigger)
+			}
+			_, aux, err := s.protoToEntry(tc.sf)
+			if err != nil {
+				t.Fatalf("protoToEntry: %v", err)
+			}
+			_, bl, cl := bpf.SidAuxUsidData(aux)
+			if bl != tc.wantBlock || cl != tc.wantCsid {
+				t.Errorf("aux geometry = (%d, %d), want (%d, %d)", bl, cl, tc.wantBlock, tc.wantCsid)
+			}
+		})
+	}
+
+	t.Run("F3232 END_REPLACE rejected before allocation", func(t *testing.T) {
+		freshMgr := locator.NewManager()
+		if err := freshMgr.Add(&locator.Locator{
+			Name: "f3232-rep", Prefix: netip.MustParsePrefix("fc00:0000:0001:0001::/64"),
+			BlockLen: 32, NodeLen: 32, FunctionLen: 32, ArgumentLen: 0,
+			Behavior: locator.BehaviorNextCSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff_fffe,
+		}); err != nil {
+			t.Fatalf("add f3232-rep: %v", err)
+		}
+		freshSrv := lrefServer(t, freshMgr)
+		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, "f3232-rep", nil)
+		if _, err := freshSrv.resolveLocatorRef(sf); err == nil {
+			t.Fatal("expected F3232 END_REPLACE to fail shape validation before allocating")
+		}
+		_, b, err := freshMgr.AllocateSID("f3232-rep", nil)
+		if err != nil {
+			t.Fatalf("AllocateSID(f3232-rep): %v", err)
+		}
+		if b.Function != 1 {
+			t.Errorf("first auto-allocated F3232 fn = %d, want 1 (rejected END_REPLACE must not advance cursor)", b.Function)
+		}
+	})
+}
+
 // End-to-end lifecycle with the real maps: a locator_ref uA creates a /64
 // whose function stays claimed across an upsert (the pinned re-create
 // resolves to the same prefix without double-allocating) and returns to

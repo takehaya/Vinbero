@@ -954,9 +954,9 @@ func NewSidAuxGtp6e(argsOffset uint8, srcAddr, dstAddr [IPv6AddrLen]uint8) *SidA
 	return entry
 }
 
-// NewSidAuxUsid creates an aux entry for uN / uA (NEXT-C-SID, RFC 9800).
-// C layout: nexthop[16] at union offset 0 (uA only; all-zero for uN),
-// block_len_bytes (u8) at offset 16.
+// NewSidAuxUsid creates a legacy F3216 aux entry for uN / uA (NEXT-C-SID,
+// RFC 9800) with csid_len_bytes left at 0 (interpreted as 2 by the data plane
+// and SidAuxUsidData for pinned F3216 compatibility).
 func NewSidAuxUsid(nexthop [IPv6AddrLen]uint8, blockLenBytes uint8) *SidAuxEntry {
 	entry := &SidAuxEntry{}
 	entry.Nexthop.Nexthop = nexthop
@@ -965,11 +965,26 @@ func NewSidAuxUsid(nexthop [IPv6AddrLen]uint8, blockLenBytes uint8) *SidAuxEntry
 	return entry
 }
 
-// SidAuxUsidData reads the usid variant back out of an aux entry.
-func SidAuxUsidData(entry *SidAuxEntry) (nexthop [IPv6AddrLen]uint8, blockLenBytes uint8) {
+// NewSidAuxUsidWithCSID creates an aux entry for uN / uA (NEXT-C-SID,
+// RFC 9800) carrying both block_len_bytes (offset 16) and csid_len_bytes
+// (offset 17) for F3216 (4,2), F4816 (6,2), and F3232 (4,4).
+func NewSidAuxUsidWithCSID(nexthop [IPv6AddrLen]uint8, blockLenBytes, csidLenBytes uint8) *SidAuxEntry {
+	entry := NewSidAuxUsid(nexthop, blockLenBytes)
+	raw := (*[20]byte)(unsafe.Pointer(entry))
+	raw[17] = csidLenBytes
+	return entry
+}
+
+// SidAuxUsidData reads the usid variant back out of an aux entry. Legacy
+// pinned F3216 entries store csid_len_bytes == 0, which defaults to 2.
+func SidAuxUsidData(entry *SidAuxEntry) (nexthop [IPv6AddrLen]uint8, blockLenBytes, csidLenBytes uint8) {
 	nexthop = entry.Nexthop.Nexthop
 	raw := (*[20]byte)(unsafe.Pointer(entry))
-	return nexthop, raw[16]
+	csid := raw[17]
+	if csid == 0 {
+		csid = 2
+	}
+	return nexthop, raw[16], csid
 }
 
 // NewSidAuxL3Vrf creates an aux entry for End.T/DT4/DT6/DT46 carrying the
@@ -980,13 +995,23 @@ func NewSidAuxL3Vrf(vrfIfindex uint32) *SidAuxEntry {
 	return entry
 }
 
-// NewSidAuxUsidVrf creates an aux entry for uT: the VRF ifindex in the
-// leading bytes (the l3vrf view) plus the uSID block length at offset 16
-// (the usid view). Read it back with SidAuxL3VrfData + SidAuxUsidData.
+// NewSidAuxUsidVrf creates a legacy F3216 aux entry for uT: the VRF ifindex
+// in the leading bytes (the l3vrf view) plus the uSID block length at offset
+// 16 (leaving csid_len_bytes == 0 for F3216 compat). Read it back with
+// SidAuxL3VrfData + SidAuxUsidData.
 func NewSidAuxUsidVrf(vrfIfindex uint32, blockLenBytes uint8) *SidAuxEntry {
 	entry := NewSidAuxL3Vrf(vrfIfindex)
 	raw := (*[20]byte)(unsafe.Pointer(entry))
 	raw[16] = blockLenBytes
+	return entry
+}
+
+// NewSidAuxUsidVrfWithCSID creates an aux entry for uT carrying the VRF
+// ifindex plus both block_len_bytes (offset 16) and csid_len_bytes (offset 17).
+func NewSidAuxUsidVrfWithCSID(vrfIfindex uint32, blockLenBytes, csidLenBytes uint8) *SidAuxEntry {
+	entry := NewSidAuxUsidVrf(vrfIfindex, blockLenBytes)
+	raw := (*[20]byte)(unsafe.Pointer(entry))
+	raw[17] = csidLenBytes
 	return entry
 }
 

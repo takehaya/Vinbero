@@ -423,8 +423,12 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 ) (func(), error) {
 	noop := func() {}
 	name := sidFunc.GetLocatorRef().GetName()
-	if action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA &&
-		action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA ||
+		action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
+		if err := applyUsidLocatorShape(sidFunc, loc, name); err != nil {
+			return noop, err
+		}
+	} else {
 		if err := applyReplaceCsidShape(sidFunc, loc, name); err != nil {
 			return noop, err
 		}
@@ -450,13 +454,29 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 	return func() { s.locatorMgr.ReleaseSID(sid) }, nil
 }
 
-// applyReplaceCsidShape checks the C-SID shape of a REPLACE-CSID entry
-// minted from the uSID locator loc (named name) and defaults its
-// usid_block_len to the locator's block length.
+func applyUsidLocatorShape(sidFunc *v1.SidFunction, loc locator.Locator, name string) error {
+	if sidFunc.UsidBlockLen != nil && *sidFunc.UsidBlockLen != uint32(loc.BlockLen) {
+		return fmt.Errorf("usid_block_len %d contradicts locator %q (block %d)", *sidFunc.UsidBlockLen, name, loc.BlockLen)
+	}
+	if sidFunc.CsidLen != nil && *sidFunc.CsidLen != uint32(loc.NodeLen) {
+		return fmt.Errorf("csid_len %d contradicts locator %q (csid %d)", *sidFunc.CsidLen, name, loc.NodeLen)
+	}
+	if sidFunc.UsidBlockLen == nil {
+		bl := uint32(loc.BlockLen)
+		sidFunc.UsidBlockLen = &bl
+	}
+	if sidFunc.CsidLen == nil {
+		cl := uint32(loc.NodeLen)
+		sidFunc.CsidLen = &cl
+	}
+	return nil
+}
+
 func applyReplaceCsidShape(sidFunc *v1.SidFunction, loc locator.Locator, name string) error {
-	// An F3216 locator can only mint a 32-bit C-SID (node +
-	// function = bits [32..64)); a 16-bit C-SID at block 32 is the
-	// node field, which the locator prefix already fixes.
+	if uint16(loc.NodeLen)+uint16(loc.FunctionLen) != 32 {
+		return fmt.Errorf("locator %q (node_len=%d, function_len=%d) cannot mint a 32-bit REPLACE-CSID (requires node_len + function_len == 32)",
+			name, loc.NodeLen, loc.FunctionLen)
+	}
 	if sidFunc.CsidLen != nil && *sidFunc.CsidLen != 32 {
 		return fmt.Errorf("locator_ref REPLACE-CSID mints csid_len 32 only (got %d)", *sidFunc.CsidLen)
 	}
@@ -553,7 +573,9 @@ func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, usable
 		if requested != nil {
 			return noop, fmt.Errorf("uN/uT/End.LBS carry no function CSID; locator_ref.function is not applicable")
 		}
-		// Validate guarantees /48 shape and a non-zero node CSID.
+		if err := applyUsidLocatorShape(sidFunc, loc, ref.GetName()); err != nil {
+			return noop, err
+		}
 		sidFunc.TriggerPrefix = loc.Prefix.String()
 		return noop, nil
 
@@ -643,13 +665,17 @@ func parseTargetBlock(raw string, base v1.Srv6LocalAction, sidFunc *v1.SidFuncti
 	var limit uint8
 	switch base {
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN:
-		// arg_off: the Argument needs bytes [m..16). The constants track
-		// the F3216-only NEXT-C-SID geometry (block 32 is enforced
-		// upstream); a variable structure would derive these from
-		// usid_block_len instead.
-		limit = 6
+		format, err := resolveUsidGeometry(sidFunc)
+		if err != nil {
+			return tgt, 0, err
+		}
+		limit = format.BlockLenBytes() + format.CSIDLenBytes()
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA:
-		limit = 8
+		format, err := resolveUsidGeometry(sidFunc)
+		if err != nil {
+			return tgt, 0, err
+		}
+		limit = format.BlockLenBytes() + 2*format.CSIDLenBytes()
 	default: // REPLACE shapes: C-SID after the block, index in byte 15
 		csid := uint8(4)
 		if sidFunc.CsidLen != nil {
@@ -1069,11 +1095,14 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	}
 	if sidFunc.CsidLen != nil {
 		switch action {
-		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("csid_len is only valid for END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
+			return fmt.Errorf("csid_len is only valid for END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
 		}
 	}
 	switch sidFunc.Flavor {
@@ -1101,54 +1130,118 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	return nil
 }
 
-func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, error) {
+func bytesAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveUsidGeometry(sidFunc *v1.SidFunction) (locator.CSIDFormat, error) {
 	blockLen := uint32(32)
 	if sidFunc.UsidBlockLen != nil {
 		blockLen = *sidFunc.UsidBlockLen
 	}
-	if blockLen != 32 {
-		return nil, fmt.Errorf("usid_block_len %d is not supported (F3216 only: 32)", blockLen)
+	csidLen := uint32(16)
+	if sidFunc.CsidLen != nil {
+		csidLen = *sidFunc.CsidLen
 	}
-	p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
+	if blockLen <= 255 && csidLen <= 255 {
+		if format, ok := locator.LookupNextCSIDFormatByGeometry(uint8(blockLen), uint8(csidLen)); ok {
+			return format, nil
+		}
+	}
+	return locator.CSIDFormat{}, fmt.Errorf(
+		"uSID geometry block_len=%d csid_len=%d is not supported (supported: F3216 32/16, F4816 48/16, F3232 32/32)",
+		blockLen, csidLen,
+	)
+}
+
+func validateUsidTriggerPrefix(action v1.Srv6LocalAction, triggerPrefix string, format locator.CSIDFormat) error {
+	p, err := netip.ParsePrefix(triggerPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("trigger_prefix: %w", err)
+		return fmt.Errorf("trigger_prefix: %w", err)
+	}
+	if !p.Addr().Is6() || p.Addr().Is4In6() {
+		return fmt.Errorf("trigger_prefix must be an IPv6 prefix, got %q", triggerPrefix)
+	}
+	isUA := action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA
+	if err := checkUsidPrefixBits(isUA, p.Bits(), format); err != nil {
+		return err
 	}
 	p16 := p.Masked().Addr().As16()
-	if p16[4] == 0 && p16[5] == 0 {
-		return nil, fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
+	blockBytes := int(format.BlockLenBytes())
+	csidBytes := int(format.CSIDLenBytes())
+	if bytesAllZero(p16[blockBytes : blockBytes+csidBytes]) {
+		return fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
 	}
-	var nexthop [16]uint8
+	if isUA && bytesAllZero(p16[blockBytes+csidBytes:blockBytes+2*csidBytes]) {
+		return fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
+	}
+	return nil
+}
+
+func checkUsidPrefixBits(isUA bool, gotBits int, format locator.CSIDFormat) error {
+	if isUA {
+		wantBits := int(format.FunctionPrefixBits())
+		if gotBits != wantBits {
+			return fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", wantBits, gotBits)
+		}
+		return nil
+	}
+	wantBits := int(format.PrefixBits())
+	if gotBits != wantBits {
+		return fmt.Errorf("uN/uT trigger_prefix must be /%d (block + node), got /%d", wantBits, gotBits)
+	}
+	return nil
+}
+
+func resolveUsidNexthop(action v1.Srv6LocalAction, raw string) ([16]uint8, error) {
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
-		if p.Bits() != int(blockLen)+32 {
-			return nil, fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", blockLen+32, p.Bits())
+		return parseIPv6Nexthop("uA", raw)
+	}
+	if raw != "" {
+		return [16]uint8{}, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
+	}
+	return [16]uint8{}, nil
+}
+
+func validateUsidVrfScope(action v1.Srv6LocalAction, vrfName string) error {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
+		if vrfName == "" {
+			return fmt.Errorf("uT requires a vrf_name")
 		}
-		if p16[6] == 0 && p16[7] == 0 {
-			return nil, fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
-		}
-		if nexthop, err = parseIPv6Nexthop("uA", sidFunc.Nexthop); err != nil {
-			return nil, err
-		}
-	} else {
-		if p.Bits() != int(blockLen)+16 {
-			return nil, fmt.Errorf("uN/uT trigger_prefix must be /%d (block + node), got /%d", blockLen+16, p.Bits())
-		}
-		if sidFunc.Nexthop != "" {
-			return nil, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
-		}
+		return requireVrfDevice(vrfName)
+	}
+	if vrfName != "" {
+		return fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
+	}
+	return nil
+}
+
+func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, error) {
+	format, err := resolveUsidGeometry(sidFunc)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateUsidTriggerPrefix(action, sidFunc.TriggerPrefix, format); err != nil {
+		return nil, err
+	}
+	nexthop, err := resolveUsidNexthop(action, sidFunc.Nexthop)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateUsidVrfScope(action, sidFunc.VrfName); err != nil {
+		return nil, err
 	}
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
-		if sidFunc.VrfName == "" {
-			return nil, fmt.Errorf("uT requires a vrf_name")
-		}
-		if err := requireVrfDevice(sidFunc.VrfName); err != nil {
-			return nil, err
-		}
-		return bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8))), nil
+		return bpf.SidAuxMarkVrfDevice(
+			bpf.NewSidAuxUsidVrfWithCSID(vrfIfindex, format.BlockLenBytes(), format.CSIDLenBytes()),
+		), nil
 	}
-	if sidFunc.VrfName != "" {
-		return nil, fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
-	}
-	return bpf.NewSidAuxUsid(nexthop, uint8(blockLen/8)), nil
+	return bpf.NewSidAuxUsidWithCSID(nexthop, format.BlockLenBytes(), format.CSIDLenBytes()), nil
 }
 
 func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, uint8, error) {
@@ -1760,9 +1853,11 @@ func (s *SidFunctionServer) encodePluginAuxJSON(sidFunc *v1.SidFunction) ([]byte
 }
 
 func populateUsidProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
-	nexthop, blockLenBytes := bpf.SidAuxUsidData(aux)
+	nexthop, blockLenBytes, csidLenBytes := bpf.SidAuxUsidData(aux)
 	blockLen := uint32(blockLenBytes) * 8
+	csidLen := uint32(csidLenBytes) * 8
 	sf.UsidBlockLen = &blockLen
+	sf.CsidLen = &csidLen
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
 		sf.Nexthop = bpf.FormatIPv6(nexthop)
 	}

@@ -482,11 +482,6 @@ int tailcall_endpoint_end_am(struct xdp_md *ctx)
     TAILCALL_RETURN(ctx,action);
 }
 
-// uN / uA (NEXT-C-SID): handwritten dual-path bodies. The shift path is
-// SRH-independent, so both DISPATCH_LOCALSID and DISPATCH_NOSRH land in the
-// same core; only the Argument==0 fall-through cares which path we came in
-// on. The aux carries block_len_bytes (and the uA nexthop); F3216 is the
-// only supported structure today.
 SEC("xdp")
 int tailcall_endpoint_end_un(struct xdp_md *ctx)
 {
@@ -495,11 +490,12 @@ int tailcall_endpoint_end_un(struct xdp_md *ctx)
     TAILCALL_BOUND_L3OFF(tctx, l3_off);
 
     TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);
-    if (!aux || aux->usid.block_len_bytes != USID_F3216_BLOCK_BYTES)
+    int fmt = aux ? usid_resolve_format(aux) : USID_FMT_INVALID;
+    if (fmt == USID_FMT_INVALID)
         TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_USID_DROP));
 
     int action = CALL_WITH_CONST_L3(l3_off, process_end_un_core, ctx,
-                                    &tctx->sid_entry, aux, 0,
+                                    &tctx->sid_entry, aux, 0, fmt,
                                     tctx->dispatch_type, tctx->inner_proto);
     // USD on a no-SRH container that ends here: same decap shape as
     // End.DT46's nosrh branch. The uN aux has no VRF, so nosrh_fib_*
@@ -520,11 +516,12 @@ int tailcall_endpoint_end_ut(struct xdp_md *ctx)
     TAILCALL_BOUND_L3OFF(tctx, l3_off);
 
     TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);
-    if (!aux || aux->usid.block_len_bytes != USID_F3216_BLOCK_BYTES)
+    int fmt = aux ? usid_resolve_format(aux) : USID_FMT_INVALID;
+    if (fmt == USID_FMT_INVALID)
         TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_USID_DROP));
 
     int action = CALL_WITH_CONST_L3(l3_off, process_end_un_core, ctx,
-                                    &tctx->sid_entry, aux, 1,
+                                    &tctx->sid_entry, aux, 1, fmt,
                                     tctx->dispatch_type, tctx->inner_proto);
     // USD decap in the VRF: the aux carries the ifindex in its leading
     // bytes, which is exactly what nosrh_decap_and_fib consumes.
@@ -591,12 +588,13 @@ int tailcall_endpoint_end_ua(struct xdp_md *ctx)
     TAILCALL_BOUND_L3OFF(tctx, l3_off);
 
     TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);
-    if (!aux || aux->usid.block_len_bytes != USID_F3216_BLOCK_BYTES)
+    int fmt = aux ? usid_resolve_format(aux) : USID_FMT_INVALID;
+    if (fmt == USID_FMT_INVALID)
         TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_USID_DROP));
 
     int action = CALL_WITH_CONST_L3(l3_off, process_end_ua_core, ctx,
-                                    &tctx->sid_entry, aux, tctx->dispatch_type,
-                                    tctx->inner_proto);
+                                    &tctx->sid_entry, aux, fmt,
+                                    tctx->dispatch_type, tctx->inner_proto);
     // USD on a bare uA SID with no SRH: decap and forward the exposed
     // packet over the adjacency.
     if (action == USID_RET_USD_NOSRH)
