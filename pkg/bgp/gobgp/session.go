@@ -545,6 +545,12 @@ func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 	if ps := p.GetState(); ps != nil {
 		st.SessionState = sessionStateString(ps.GetSessionState())
 		st.AdminState = adminStateString(ps.GetAdminState())
+		switch ps.GetAdminState() {
+		case gobgpapi.PeerState_ADMIN_STATE_DOWN, gobgpapi.PeerState_ADMIN_STATE_PFX_CT:
+			st.AdminDown = true
+		case gobgpapi.PeerState_ADMIN_STATE_UP:
+			st.AdminDown = false
+		}
 		st.RouterID = ps.GetRouterId()
 		st.Flops = ps.GetFlops()
 		if st.LocalASN == 0 {
@@ -554,7 +560,9 @@ func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 			st.AuthMode = auth.AuthModeMD5
 			st.AuthConfigured = true
 		}
-		st.BfdState = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
+		if st.BfdEnabled {
+			st.BfdState = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
+		}
 	}
 	if ts := p.GetTimers().GetState(); ts != nil {
 		if u := ts.GetUptime(); u != nil && u.IsValid() && u.GetSeconds() > 0 {

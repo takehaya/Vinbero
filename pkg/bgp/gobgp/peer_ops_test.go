@@ -78,6 +78,12 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 	if before.Description != "initial-desc" || before.Flops != 0 {
 		t.Fatalf("before = %+v", before)
 	}
+	if before.BfdEnabled || before.BfdState != nil {
+		t.Fatalf("non-BFD peer should have BfdEnabled=false and BfdState=nil, got enabled=%v state=%+v", before.BfdEnabled, before.BfdState)
+	}
+	if before.AdminDown || before.AdminState != "up" {
+		t.Fatalf("expected active peer AdminDown=false AdminState=up, got down=%v state=%q", before.AdminDown, before.AdminState)
+	}
 
 	// Description-only UpdatePeer must be hitless (NeedsSoftResetIn=false, no flop).
 	p1.Description = "updated-desc"
@@ -108,10 +114,54 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 		t.Fatalf("DisablePeer: %v", err)
 	}
 	waitPeerState(t, s1, "127.0.0.1", "idle", 5*time.Second)
+	disabledSt, err := s1.GetPeer(ctx, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("GetPeer while disabled: %v", err)
+	}
+	if !disabledSt.AdminDown || disabledSt.AdminState != "down" {
+		t.Fatalf("disabled peer expected AdminDown=true AdminState=down, got down=%v state=%q", disabledSt.AdminDown, disabledSt.AdminState)
+	}
 	if err := s1.EnablePeer(ctx, "127.0.0.1"); err != nil {
 		t.Fatalf("EnablePeer: %v", err)
 	}
 	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
+	enabledSt, err := s1.GetPeer(ctx, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("GetPeer after enable: %v", err)
+	}
+	if enabledSt.AdminDown || enabledSt.AdminState != "up" {
+		t.Fatalf("re-enabled peer expected AdminDown=false AdminState=up, got down=%v state=%q", enabledSt.AdminDown, enabledSt.AdminState)
+	}
+
+	// Peer added with AdminDown=true transitions to AdminDown=false once enabled.
+	if err := s1.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:  "198.51.100.250",
+		PeerASN:   65199,
+		AdminDown: true,
+		Families:  []bgp.Family{bgp.FamilyIPv6Unicast},
+	}); err != nil {
+		t.Fatalf("AddPeer admin-down: %v", err)
+	}
+	stDown, err := s1.GetPeer(ctx, "198.51.100.250")
+	if err != nil {
+		t.Fatalf("GetPeer admin-down: %v", err)
+	}
+	if !stDown.AdminDown || stDown.AdminState != "down" {
+		t.Fatalf("initially admin-down peer got down=%v state=%q", stDown.AdminDown, stDown.AdminState)
+	}
+	if err := s1.EnablePeer(ctx, "198.51.100.250"); err != nil {
+		t.Fatalf("EnablePeer admin-down: %v", err)
+	}
+	stUp, err := s1.GetPeer(ctx, "198.51.100.250")
+	if err != nil {
+		t.Fatalf("GetPeer after enabling admin-down peer: %v", err)
+	}
+	if stUp.AdminDown || stUp.AdminState != "up" {
+		t.Fatalf("enabled initially-down peer expected AdminDown=false AdminState=up, got down=%v state=%q", stUp.AdminDown, stUp.AdminState)
+	}
+	if err := s1.DeletePeer(ctx, "198.51.100.250"); err != nil {
+		t.Fatalf("DeletePeer admin-down: %v", err)
+	}
 
 	// PeerStatuses returns full slice without error.
 	all, err := s1.PeerStatuses(ctx)

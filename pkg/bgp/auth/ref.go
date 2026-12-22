@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -404,33 +406,22 @@ func resolveEnv(name string) (*Secret, error) {
 
 func resolveFile(path string) (*Secret, error) {
 	cleanPath := filepath.Clean(path)
-	dir := filepath.Dir(cleanPath)
-	realDir, err := filepath.EvalSymlinks(dir)
+	fd, err := unix.Openat2(unix.AT_FDCWD, cleanPath, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("auth ref file:%s: %w", path, err)
-	}
-	if realDir != dir {
-		return nil, fmt.Errorf("auth ref file:%s: parent directory contains symlink", path)
-	}
-	lfi, err := os.Lstat(cleanPath)
-	if err != nil {
-		return nil, fmt.Errorf("auth ref file:%s: %w", path, err)
-	}
-	if err := checkSecretFileInfo(path, lfi); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(cleanPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("auth ref file:%s: symlinks are not allowed: %w", path, err)
+		}
 		return nil, fmt.Errorf("auth ref file:%s: open: %w", path, err)
 	}
+	f := os.NewFile(uintptr(fd), cleanPath)
 	defer func() { _ = f.Close() }()
 
 	ffi, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("auth ref file:%s: fstat: %w", path, err)
-	}
-	if !os.SameFile(lfi, ffi) {
-		return nil, fmt.Errorf("auth ref file:%s: file changed during open", path)
 	}
 	if err := checkSecretFileInfo(path, ffi); err != nil {
 		return nil, err
