@@ -95,6 +95,7 @@ type Applier struct {
 	vpnQuiet       bool
 	vpnQuietDenied int
 	vpnGroups      *vpnGroupTable
+	rt5GW          *rt5GWState
 	// mupDefaultAllow forces every MUP session route through the historical
 	// default-allow path even when some VRF binding has declared a mup_ipv*
 	// family. It is the escape hatch for the asymmetric-expansion case where
@@ -124,6 +125,11 @@ type Applier struct {
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]struct{}
 	mupRecovery  *mupStartupRecovery
+	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
+	// whole across both L2 (evpnMu) and L3/RT5 (vpnMu) phases without nesting
+	// evpnMu and vpnMu inside each other. Always acquired strictly outside
+	// evpnMu and vpnMu.
+	evpnSerialMu sync.Mutex
 	// evpnMu serializes the EVPN receive state (evpnTable.peers/fdb/mcast)
 	// between the GoBGP RouteHandler goroutine (applyEVPN) and the RPC-driven
 	// ReplayEVPN (VrfBridgeAttach / commitBinding re-pull the loc-rib after
@@ -174,6 +180,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		srPolicy:     newSRPolicyTable(dp, logger),
 		prober:       prober.Noop{},
 		vpnGroups:    newVPNGroupTable(dp, localASN, logger),
+		rt5GW:        newRT5GWState(),
 		evpn:         newEVPNTable(),
 		mupT1ST:      make(map[mupT1STKey]*mupSessionState),
 		mupT2ST:      make(map[mupT2STKey]*mupSessionState),
@@ -508,6 +515,17 @@ func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, 
 // implicit replace: the VRFs that no longer import the route lose its path
 // first, then every VRF that does takes the new one. Callers hold vpnMu.
 func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
+	perVRF := make(map[uint32]*vpnPath, len(vrfs))
+	for _, v := range vrfs {
+		p := *path
+		perVRF[v] = &p
+	}
+	a.placeVPNRoutePerVRF(rk, vrfs, perVRF)
+}
+
+// placeVPNRoutePerVRF places a per-VRF resolved path for rk into each VRF in
+// vrfs, removing rk from any VRF no longer present. Callers hold vpnMu.
+func (a *Applier) placeVPNRoutePerVRF(rk vpnRouteKey, vrfs []uint32, paths map[uint32]*vpnPath) {
 	var placed []uint32
 	for _, v := range a.removeVPNRoute(rk, vrfs) {
 		if !slices.Contains(vrfs, v) {
@@ -515,9 +533,7 @@ func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
 		}
 	}
 	for _, v := range vrfs {
-		// Each VRF's destination holds a path of its own: the policy
-		// reference is taken and released per VRF.
-		p := *path
+		p := *paths[v]
 		if a.upsertVPNPath(rk.dest(v), rk.path, &p) {
 			placed = append(placed, v)
 		}

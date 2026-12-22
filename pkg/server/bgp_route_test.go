@@ -71,15 +71,17 @@ func (f *fakeSRPolicyAdv) WithdrawPolicy(_ context.Context, k bgp.SRPolicyKey) e
 
 // fakeEvpnAdv records EVPNController calls instead of touching gobgp.
 type fakeEvpnAdv struct {
-	pushed         []bgp.EVPNRoute
-	withdrawn      []bgp.EVPNMACKey
-	mcastPushed    []bgp.EVPNRoute
-	mcastWithdrawn []bgp.EVPNMcastKey
-	esPushed       []bgp.EVPNRoute
-	esWithdrawn    []bgp.EVPNESKey
-	adPushed       []bgp.EVPNRoute
-	adWithdrawn    []bgp.EVPNADKey
-	err            error
+	pushed          []bgp.EVPNRoute
+	withdrawn       []bgp.EVPNMACKey
+	mcastPushed     []bgp.EVPNRoute
+	mcastWithdrawn  []bgp.EVPNMcastKey
+	esPushed        []bgp.EVPNRoute
+	esWithdrawn     []bgp.EVPNESKey
+	adPushed        []bgp.EVPNRoute
+	adWithdrawn     []bgp.EVPNADKey
+	prefixPushed    []bgp.EVPNRoute
+	prefixWithdrawn []bgp.EVPNIPPrefixKey
+	err             error
 }
 
 var _ bgp.EVPNController = (*fakeEvpnAdv)(nil)
@@ -145,6 +147,22 @@ func (f *fakeEvpnAdv) WithdrawEVPNEthernetAD(_ context.Context, k bgp.EVPNADKey)
 		return f.err
 	}
 	f.adWithdrawn = append(f.adWithdrawn, k)
+	return nil
+}
+
+func (f *fakeEvpnAdv) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.prefixPushed = append(f.prefixPushed, r)
+	return nil
+}
+
+func (f *fakeEvpnAdv) WithdrawEVPNIPPrefix(_ context.Context, k bgp.EVPNIPPrefixKey) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.prefixWithdrawn = append(f.prefixWithdrawn, k)
 	return nil
 }
 
@@ -703,5 +721,43 @@ func TestBgpRoute_AdvertiseMup_OutOfRangeIsPerItemError(t *testing.T) {
 	}
 	if len(fm.t2st) != 0 {
 		t.Errorf("a rejected route must not reach the controller: %+v", fm.t2st)
+	}
+}
+
+func TestBgpRoute_AdvertiseAndWithdrawEvpnPrefix(t *testing.T) {
+	fe := &fakeEvpnAdv{}
+	s := NewBgpRouteServer(&fakeAdvertiser{}, nil, fe, nil, nil, nil)
+
+	advResp, err := s.BgpAdvertiseEvpnPrefix(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnPrefixRequest{
+		Prefixes: []*v1.BgpEvpnPrefix{{
+			Rd: "65000:100", RouteTargets: []string{"65000:200"}, EthernetTag: 5,
+			Prefix: "10.50.0.7/24", Sid: "fd00:1:1:40::", NextHop: "2001:db8::1",
+			Color: 100, RouterMac: "02:AA:BB:CC:DD:EE", EndpointBehavior: 20,
+		}},
+	}))
+	if err != nil {
+		t.Fatalf("BgpAdvertiseEvpnPrefix: %v", err)
+	}
+	if len(advResp.Msg.Errors) != 0 || len(advResp.Msg.Advertised) != 1 || len(fe.prefixPushed) != 1 {
+		t.Fatalf("advertised=%d errors=%v pushed=%d", len(advResp.Msg.Advertised), advResp.Msg.Errors, len(fe.prefixPushed))
+	}
+	got := fe.prefixPushed[0]
+	if got.Type != bgp.EVPNRouteTypeIPPrefix || got.Prefix != "10.50.0.0/24" ||
+		got.L3SRv6SID != "fd00:1:1:40::" || got.Color != 100 ||
+		got.RouterMAC != "02:aa:bb:cc:dd:ee" || got.L3EndpointBehavior != 20 {
+		t.Errorf("pushed EVPN RT5 = %+v", got)
+	}
+
+	wdResp, err := s.BgpWithdrawEvpnPrefix(context.Background(), connect.NewRequest(&v1.BgpWithdrawEvpnPrefixRequest{
+		Keys: []*v1.BgpEvpnPrefixKey{{Rd: "65000:100", EthernetTag: 5, Prefix: "10.50.0.99/24"}},
+	}))
+	if err != nil {
+		t.Fatalf("BgpWithdrawEvpnPrefix: %v", err)
+	}
+	if len(wdResp.Msg.Errors) != 0 || len(wdResp.Msg.Withdrawn) != 1 || len(fe.prefixWithdrawn) != 1 {
+		t.Fatalf("withdrawn=%d errors=%v fake=%d", len(wdResp.Msg.Withdrawn), wdResp.Msg.Errors, len(fe.prefixWithdrawn))
+	}
+	if fe.prefixWithdrawn[0] != (bgp.EVPNIPPrefixKey{RD: "65000:100", EthernetTag: 5, Prefix: "10.50.0.0/24"}) {
+		t.Errorf("withdrawn key = %+v", fe.prefixWithdrawn[0])
 	}
 }

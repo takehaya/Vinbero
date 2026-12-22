@@ -516,3 +516,26 @@ func TestLoad_VrfBindingEndpointBehaviorForms(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatePeersAndAuth_DuplicateTrimmedKeychainName(t *testing.T) {
+	cfg := BGPConfig{
+		TcpAoKeychains: []BGPTcpAoKeychainConfig{
+			{
+				Name: "kc-core",
+				Keys: []BGPTcpAoKeyConfig{{SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "env:K1"}},
+			},
+			{
+				Name: " kc-core ",
+				Keys: []BGPTcpAoKeyConfig{{SendID: 2, ReceiveID: 2, Algorithm: "hmac-sha-1-96", MasterKeyRef: "env:K2"}},
+			},
+		},
+	}
+	if err := cfg.ValidatePeersAndAuth(); err == nil || !strings.Contains(err.Error(), "duplicate keychain") {
+		t.Fatalf("ValidatePeersAndAuth = %v, want duplicate keychain error", err)
+	}
+	for _, bad := range []string{"::ffff:0.0.0.0", "::ffff:224.0.0.1"} {
+		if err := (&BGPPeerConfig{Neighbor: bad}).Validate(); err == nil {
+			t.Fatalf("BGPPeerConfig(%s).Validate() = nil, want error", bad)
+		}
+	}
+}

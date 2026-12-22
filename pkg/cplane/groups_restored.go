@@ -231,10 +231,15 @@ func (p *PluginOps) expireRestored() time.Duration {
 	keys := p.groups.restored()
 	unadoptedSIDs := p.hasUnadoptedSIDs()
 	p.mu.Lock()
-	st := p.restoredState
+	st, removes := p.restoredState, p.gen.removesOwnerState()
 	p.mu.Unlock()
 	if (len(keys) == 0 && !unadoptedSIDs) || !st.decided {
 		return 0
+	}
+	if !removes {
+		// It does not hold the owner yet: the predecessor's headends may
+		// still lead to the SIDs.
+		return restoredRetryEvery
 	}
 	if wait := st.at.Add(p.restoredHold()).Sub(now); wait > 0 {
 		return wait

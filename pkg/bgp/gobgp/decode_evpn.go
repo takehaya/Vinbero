@@ -1,16 +1,14 @@
 package gobgp
 
 import (
+	"net/netip"
+
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
-// decodeEVPNRoute builds Vinbero's EVPNRoute view of a received EVPN NLRI
-// (AFI 25 / SAFI 70). RT1 (Ethernet A-D), RT2 (MAC/IP), RT3 (Inclusive
-// Multicast) and RT4 (Ethernet Segment) are decoded; RT5 (IP Prefix) is not,
-// and returns nil, which the Applier treats as a no-op.
 func decodeEVPNRoute(p *apiutil.Path) *bgp.EVPNRoute {
 	nlri, ok := p.Nlri.(*gobgppkt.EVPNNLRI)
 	if !ok {
@@ -25,6 +23,8 @@ func decodeEVPNRoute(p *apiutil.Path) *bgp.EVPNRoute {
 		return decodeEVPNEthernetAD(p, rt)
 	case *gobgppkt.EVPNEthernetSegmentRoute:
 		return decodeEVPNEthernetSegment(p, rt)
+	case *gobgppkt.EVPNIPPrefixRoute:
+		return decodeEVPNIPPrefix(p, rt)
 	default:
 		return nil
 	}
@@ -145,12 +145,23 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 	if rt.IPAddress.IsValid() && !rt.IPAddress.IsUnspecified() {
 		r.IPAddr = rt.IPAddress.String()
 	}
-	var label uint32
+	var l2Label, l3Label uint32
 	if len(rt.Labels) > 0 {
-		label = rt.Labels[0]
+		l2Label = rt.Labels[0]
+		l3Label = rt.Labels[0]
 	}
-	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)
+	if len(rt.Labels) > 1 {
+		l3Label = rt.Labels[1]
+	}
+	r.SRv6SID = decodeSRv6SID(p.Attrs, l2Label, gobgppkt.TLVTypeSRv6L2Service)
+	r.RemoteSrc = decodeRemoteSrc(p.Attrs, l2Label, defaultLocatorPrefixLen)
+	if sid, st, beh, ok := srv6ServiceSID(p.Attrs, l3Label, gobgppkt.TLVTypeSRv6L3Service); ok {
+		if addr, ok := netip.AddrFromSlice(sid); ok {
+			r.L3SRv6SID = addr.String()
+			r.L3SIDStructure = st
+			r.L3EndpointBehavior = beh
+		}
+	}
 	return r
 }
 
@@ -191,6 +202,56 @@ func pmsiLabel(attrs []gobgppkt.PathAttributeInterface) uint32 {
 		}
 	}
 	return 0
+}
+
+// decodeEVPNIPPrefix decodes an RT5 IP Prefix route (RFC 9136 / RFC 9252 §6.5).
+// The End.DT4 / End.DT6 / End.DT46 service SID rides in the BGP Prefix-SID
+// attribute's SRv6 L3 Service TLV, folding in any transposed bits from rt.Label.
+func decodeEVPNIPPrefix(p *apiutil.Path, rt *gobgppkt.EVPNIPPrefixRoute) *bgp.EVPNRoute {
+	r := &bgp.EVPNRoute{
+		Type:        bgp.EVPNRouteTypeIPPrefix,
+		ESI:         esiToArray(rt.ESI),
+		EthernetTag: rt.ETag,
+		RTs:         decodeRouteTargets(p.Attrs),
+		NextHop:     decodeNextHop(p.Attrs),
+		Color:       decodeColor(p.Attrs),
+		RouterMAC:   decodeRouterMAC(p.Attrs),
+	}
+	if rt.RD != nil {
+		r.RD = rt.RD.String()
+	}
+	if rt.IPPrefix.IsValid() {
+		addr := rt.IPPrefix.Unmap()
+		if int(rt.IPPrefixLength) <= addr.BitLen() {
+			r.Prefix = netip.PrefixFrom(addr, int(rt.IPPrefixLength)).Masked().String()
+		}
+	}
+	if rt.GWIPAddress.IsValid() && !rt.GWIPAddress.IsUnspecified() {
+		r.GWIPAddr = rt.GWIPAddress.Unmap().String()
+	}
+	if sid, st, beh, ok := srv6ServiceSID(p.Attrs, rt.Label, gobgppkt.TLVTypeSRv6L3Service); ok {
+		if addr, ok := netip.AddrFromSlice(sid); ok {
+			r.L3SRv6SID = addr.String()
+			r.L3SIDStructure = st
+			r.L3EndpointBehavior = beh
+		}
+	}
+	return r
+}
+
+func decodeRouterMAC(attrs []gobgppkt.PathAttributeInterface) string {
+	for _, a := range attrs {
+		ec, ok := a.(*gobgppkt.PathAttributeExtendedCommunities)
+		if !ok {
+			continue
+		}
+		for _, c := range ec.Value {
+			if rm, ok := c.(*gobgppkt.RouterMacExtended); ok && len(rm.Mac) == 6 {
+				return rm.Mac.String()
+			}
+		}
+	}
+	return ""
 }
 
 // esiToArray renders a gobgp ESI as the RFC 7432 10-byte identifier:

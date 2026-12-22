@@ -1,4 +1,5 @@
 // plugin_counter_evil.c — Negative example for the Vinbero plugin SDK.
+// expect-reject: store into read-only map "sid_function_map"
 //
 // This plugin intentionally violates the RO-write contract: it looks
 // up an entry in `sid_function_map` (a vinbero shared READ-ONLY map)

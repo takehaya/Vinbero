@@ -460,6 +460,9 @@ func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntr
 		}
 		if err := m.sidFunctionOwners.Put(p.key, p.owner); err != nil {
 			if rerr := m.putSidEntry(p.key, &p.old); rerr != nil {
+				// The old entry's builtin aux index, if any, is no longer
+				// referred to; ReleaseDueAux frees it.
+				m.auxCollectPending = true
 				m.sidLog().Error("SID entry not put back after a failed owner row; the new entry stays, without an owner row",
 					zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(rerr))
 				err = fmt.Errorf("%w (the new entry stays without an owner row: put-back failed: %v)", err, rerr)
@@ -478,7 +481,8 @@ func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntr
 	return nil
 }
 
-// putSidEntry writes an install's entry (sidPutFault lets tests fail it).
+// putSidEntry writes the entry of an install or an in-place change
+// (sidPutFault lets tests fail it).
 func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 	if m.sidPutFault != nil {
 		if err := m.sidPutFault(e); err != nil {
@@ -490,11 +494,15 @@ func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 
 // auxReferencedAt reads the entry now at key and reports whether it refers
 // to aux index idx. A failed read counts as yes (H15): the index stays
-// allocated, and CollectUnreferencedBuiltinAux frees it at a start where
-// no entry refers to it.
+// allocated, and ReleaseDueAux frees it once a scan finds no entry that
+// refers to it. The caller holds sidLifecycle.
 func (m *MapOperations) auxReferencedAt(key *LpmKeyV6, idx uint32) bool {
 	cur, exists, err := m.exactSidFunctionEntry(key)
-	return err != nil || (exists && uint32(cur.AuxIndex) == idx)
+	if err != nil {
+		m.auxCollectPending = true
+		return true
+	}
+	return exists && uint32(cur.AuxIndex) == idx
 }
 
 // sidWriteError is a failed write; writeSidInstall turns it into a
@@ -508,23 +516,17 @@ func (e sidWriteError) Error() string { return e.what + ": " + e.err.Error() }
 
 // holdSidLocked replaces the live entry cur at key by the held marker and
 // starts its hold; the identity row stays. Steps after the marker that fail
-// are logged: the aux index of a grant not withdrawn stays allocated.
+// are logged; an aux index whose grant is not withdrawn stays allocated and
+// is tried again by ReleaseDueAux.
 func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error {
 	if err := m.objs.SidFunctionMap.Put(key, &heldSidEntry); err != nil {
 		return fmt.Errorf("hold SID function entry: %w", err)
 	}
 	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
-	errs := []error{m.sidFunctionOwners.Delete(key)}
-	if cur.AuxIndex != 0 {
-		if err := m.DeleteEndtVRFGrant(uint32(cur.AuxIndex)); err != nil {
-			errs = append(errs, err)
-		} else {
-			// H15: under the SID lock, the marker write that just succeeded
-			// is the read of the entry; it no longer refers to this index.
-			m.freeBuiltinAux(uint32(cur.AuxIndex))
-		}
-	}
-	if err := errors.Join(errs...); err != nil {
+	// H15: under the SID lock, the marker write that just succeeded is the
+	// read of the entry; it no longer refers to this index.
+	m.releaseAux(key, uint32(cur.AuxIndex))
+	if err := m.sidFunctionOwners.Delete(key); err != nil {
 		m.sidLog().Warn("SID held; cleanup incomplete", zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
 	}
 	return nil

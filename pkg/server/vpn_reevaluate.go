@@ -12,8 +12,8 @@ import (
 
 // vpnFamilies are the families the loc-rib replay re-evaluates when the
 // import filter changes: the routes placed in the VRFs that import them,
-// L3VPN and MUP.
-var vpnFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6}
+// L3VPN, MUP, and EVPN (RT5 IP Prefix routes).
+var vpnFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN}
 
 // vpnImportFilterHook turns the binding manager's import filter changes into
 // VPN loc-rib replay requests. The import-RT filter decides a route once,

@@ -5,12 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
+	"github.com/takehaya/vinbero/pkg/netresource"
 )
+
+// SrPolicyStore persists operator-defined local SR Policies across restarts.
+type SrPolicyStore interface {
+	SaveRuntimeSrPolicies([]netresource.ManagedSrPolicy) error
+}
+
+type srPolicyLocalKey struct {
+	color    uint32
+	endpoint netip.Addr
+}
 
 // srPolicyController is the subset of the BGP applier the SR Policy
 // service drives: install/withdraw operator-defined policies and read the
@@ -30,23 +42,98 @@ type srPolicyController interface {
 // read-only (visible in List, rejected by Update/Delete). A local policy whose
 // advertise flag is set is also originated into BGP (SAFI 73) via advertiser.
 type SrPolicyServer struct {
-	ctrl srPolicyController
-	// advertiser originates a local SR Policy into BGP (SAFI 73) when its
-	// advertise flag is set. It is wired non-nil alongside ctrl when the
-	// in-process BGP speaker is up; if it is nil, an advertise=true request is a
-	// per-item error rather than a silent no-op.
-	advertiser bgp.SRPolicyController
-	// nextHop is the BGP next hop stamped on an advertised SR Policy: this PE's
-	// reachable IPv6 address (bgp.global.next_hop), validated per advertise.
-	nextHop string
-	// maxPolicies caps how many local SR Policies may exist (0 = unlimited),
-	// bounding the unauthenticated CRUD surface; a new policy beyond the cap is a
-	// per-item error.
-	maxPolicies uint32
+	opMu          *sync.Mutex
+	mu            sync.Mutex
+	ctrl          srPolicyController
+	advertiser    bgp.SRPolicyController
+	nextHop       string
+	maxPolicies   uint32
+	store         SrPolicyStore
+	saved         map[srPolicyLocalKey]netresource.ManagedSrPolicy
+	unrestored    []netresource.ManagedSrPolicy
+	conflictCheck func(bgp.SRPolicyKey) bool
 }
 
 func NewSrPolicyServer(ctrl srPolicyController, advertiser bgp.SRPolicyController, nextHop string, maxPolicies uint32) *SrPolicyServer {
-	return &SrPolicyServer{ctrl: ctrl, advertiser: advertiser, nextHop: nextHop, maxPolicies: maxPolicies}
+	return &SrPolicyServer{
+		opMu:        &sync.Mutex{},
+		ctrl:        ctrl,
+		advertiser:  advertiser,
+		nextHop:     nextHop,
+		maxPolicies: maxPolicies,
+		saved:       make(map[srPolicyLocalKey]netresource.ManagedSrPolicy),
+	}
+}
+
+func (s *SrPolicyServer) SetOpMutex(mu *sync.Mutex) {
+	if mu != nil {
+		s.opMu = mu
+	}
+}
+
+func (s *SrPolicyServer) SetStore(store SrPolicyStore) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.store = store
+}
+
+func (s *SrPolicyServer) SetConflictCheck(fn func(bgp.SRPolicyKey) bool) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.conflictCheck = fn
+}
+
+func (s *SrPolicyServer) HasAdvertisedPolicy(color uint32, endpoint netip.Addr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := srPolicyLocalKey{color: color, endpoint: endpoint}
+	if rec, ok := s.saved[key]; ok && rec.Advertise {
+		return true
+	}
+	for _, rec := range s.unrestored {
+		if ep, err := netip.ParseAddr(rec.Endpoint); err == nil && rec.Color == color && ep == endpoint && rec.Advertise {
+			return true
+		}
+	}
+	return false
+}
+
+// Restore re-installs saved local SR Policies (and re-originates advertised
+// ones into BGP) at daemon startup without re-writing the state file.
+func (s *SrPolicyServer) Restore(ctx context.Context, policies []netresource.ManagedSrPolicy) error {
+	if s.ctrl == nil || len(policies) == 0 {
+		return nil
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	var errs []error
+	for _, rec := range policies {
+		p, err := localSRPolicyFromRecord(rec)
+		if err != nil {
+			s.appendUnrestored(rec)
+			errs = append(errs, fmt.Errorf("restore sr-policy %s: %w", srPolicyTrigger(rec.Color, rec.Endpoint), err))
+			continue
+		}
+		if err := s.ctrl.ApplyLocalSRPolicyCapped(p, s.maxPolicies); err != nil {
+			s.appendUnrestored(rec)
+			errs = append(errs, fmt.Errorf("restore sr-policy %s: %w", srPolicyTrigger(rec.Color, rec.Endpoint), err))
+			continue
+		}
+		if err := s.syncAdvertise(ctx, rec.Advertise, p); err != nil {
+			errs = append(errs, fmt.Errorf("restore sr-policy %s advertise: %w", srPolicyTrigger(rec.Color, rec.Endpoint), err))
+		}
+		key := srPolicyLocalKey{color: p.Color, endpoint: p.Endpoint}
+		s.mu.Lock()
+		s.saved[key] = managedSrPolicyFromPolicy(p, rec.Preference, rec.Advertise)
+		s.mu.Unlock()
+	}
+	return errors.Join(errs...)
+}
+
+func (s *SrPolicyServer) appendUnrestored(rec netresource.ManagedSrPolicy) {
+	s.mu.Lock()
+	s.unrestored = append(s.unrestored, rec)
+	s.mu.Unlock()
 }
 
 func (s *SrPolicyServer) disabledErr() error {
@@ -59,33 +146,123 @@ func (s *SrPolicyServer) disabledErr() error {
 func (s *SrPolicyServer) upsert(ctx context.Context, defs []*v1.SrPolicyDef) []*v1.OperationError {
 	errs := make([]*v1.OperationError, 0)
 	for _, def := range defs {
-		p, err := protoToLocalSRPolicy(def)
-		if err != nil {
+		if err := s.upsertOne(ctx, def); err != nil {
 			errs = append(errs, &v1.OperationError{
 				TriggerPrefix: srPolicyTrigger(def.GetColor(), def.GetEndpoint()),
 				Reason:        err.Error(),
 			})
-			continue
-		}
-		// Install under the origination cap: a NEW local policy beyond the limit is
-		// rejected atomically (an update of an existing {color, endpoint} is always
-		// allowed). maxPolicies 0 means unlimited.
-		if err := s.ctrl.ApplyLocalSRPolicyCapped(p, s.maxPolicies); err != nil {
-			errs = append(errs, &v1.OperationError{
-				TriggerPrefix: srPolicyTrigger(def.GetColor(), def.GetEndpoint()),
-				Reason:        fmt.Sprintf("SR Policy limit reached (sr_policy_max_policies=%d)", s.maxPolicies),
-			})
-			continue
-		}
-		if err := s.syncAdvertise(ctx, def, p); err != nil {
-			errs = append(errs, &v1.OperationError{
-				TriggerPrefix: srPolicyTrigger(def.GetColor(), def.GetEndpoint()),
-				Reason:        err.Error(),
-			})
-			continue
 		}
 	}
 	return errs
+}
+
+func (s *SrPolicyServer) upsertOne(ctx context.Context, def *v1.SrPolicyDef) error {
+	p, err := protoToLocalSRPolicy(def)
+	if err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	key := srPolicyLocalKey{color: p.Color, endpoint: p.Endpoint}
+	if def.GetAdvertise() && s.conflictCheck != nil && s.conflictCheck(srPolicyAdvertiseKey(p)) {
+		return fmt.Errorf("SR Policy %s (dist=0) is already advertised by BgpRouteService", srPolicyTrigger(p.Color, p.Endpoint.String()))
+	}
+
+	if err := s.ctrl.ApplyLocalSRPolicyCapped(p, s.maxPolicies); err != nil {
+		return fmt.Errorf("SR Policy limit reached (sr_policy_max_policies=%d)", s.maxPolicies)
+	}
+	s.mu.Lock()
+	prev, hadPrev := s.saved[key]
+	s.mu.Unlock()
+
+	rec := managedSrPolicyFromPolicy(p, def.GetPreference(), def.GetAdvertise())
+	advErr := s.syncAdvertise(ctx, def.GetAdvertise(), p)
+	if advErr != nil {
+		rec.Advertise = hadPrev && prev.Advertise
+	}
+	s.mu.Lock()
+	prevUnrestored := s.unrestored
+	s.unrestored = dropUnrestoredSrPolicy(s.unrestored, key)
+	s.saved[key] = rec
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+
+	if err := s.saveSnapshot(snap); err != nil {
+		s.mu.Lock()
+		s.unrestored = prevUnrestored
+		if hadPrev {
+			s.saved[key] = prev
+		} else {
+			delete(s.saved, key)
+		}
+		s.mu.Unlock()
+		if rbErr := s.rollbackLocalSRPolicyLocked(ctx, p, def.GetAdvertise() && advErr == nil, prev, hadPrev); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+		return err
+	}
+	return advErr
+}
+
+func (s *SrPolicyServer) rollbackLocalSRPolicyLocked(ctx context.Context, applied bgp.SRPolicy, advertised bool, prev netresource.ManagedSrPolicy, hadPrev bool) error {
+	if !hadPrev {
+		s.ctrl.ApplyLocalSRPolicy(applied, true)
+		if advertised && s.advertiser != nil {
+			if err := s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(applied)); err != nil {
+				return fmt.Errorf("rollback SR Policy withdraw: %w", err)
+			}
+		}
+		return nil
+	}
+	prevPolicy, err := localSRPolicyFromRecord(prev)
+	if err != nil {
+		return fmt.Errorf("rollback SR Policy restore previous: %w", err)
+	}
+	s.ctrl.ApplyLocalSRPolicy(prevPolicy, false)
+	if err := s.syncAdvertise(ctx, prev.Advertise, prevPolicy); err != nil {
+		return fmt.Errorf("rollback SR Policy advertise: %w", err)
+	}
+	return nil
+}
+
+func (s *SrPolicyServer) snapshotLocked() []netresource.ManagedSrPolicy {
+	out := make([]netresource.ManagedSrPolicy, 0, len(s.saved)+len(s.unrestored))
+	for _, rec := range s.saved {
+		out = append(out, rec)
+	}
+	out = append(out, s.unrestored...)
+	return out
+}
+
+func (s *SrPolicyServer) saveSnapshot(snap []netresource.ManagedSrPolicy) error {
+	if s.store == nil {
+		return nil
+	}
+	return s.store.SaveRuntimeSrPolicies(snap)
+}
+
+func hasUnrestoredSrPolicy(in []netresource.ManagedSrPolicy, key srPolicyLocalKey) bool {
+	for _, rec := range in {
+		if ep, err := netip.ParseAddr(rec.Endpoint); err == nil && rec.Color == key.color && ep == key.endpoint {
+			return true
+		}
+	}
+	return false
+}
+
+func dropUnrestoredSrPolicy(in []netresource.ManagedSrPolicy, key srPolicyLocalKey) []netresource.ManagedSrPolicy {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]netresource.ManagedSrPolicy, 0, len(in))
+	for _, rec := range in {
+		if ep, err := netip.ParseAddr(rec.Endpoint); err == nil && rec.Color == key.color && ep == key.endpoint {
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out
 }
 
 // srPolicyAdvertiseKey is the BGP SR Policy NLRI key for advertising or
@@ -103,17 +280,17 @@ func srPolicyAdvertiseKey(p bgp.SRPolicy) bgp.SRPolicyKey {
 // syncAdvertise reconciles a local policy's BGP advertisement with its advertise
 // flag: push it into SAFI 73 (origin local) when set, or withdraw any prior
 // advertisement when not, so toggling the flag off on an Update stops advertising.
-// The advertised NLRI reuses the local candidate's distinguisher, so the withdraw
-// key is deterministic. WithdrawPolicy is a no-op for a policy that was never
-// advertised, so the not-advertised branch is safe to run on every upsert.
-func (s *SrPolicyServer) syncAdvertise(ctx context.Context, def *v1.SrPolicyDef, p bgp.SRPolicy) error {
+func (s *SrPolicyServer) syncAdvertise(ctx context.Context, advertise bool, p bgp.SRPolicy) error {
 	if s.advertiser == nil {
-		if def.GetAdvertise() {
+		if advertise {
 			return errors.New("advertise requires the in-process BGP speaker (--bgp-enabled)")
 		}
 		return nil
 	}
-	if !def.GetAdvertise() {
+	if !advertise {
+		if s.conflictCheck != nil && s.conflictCheck(srPolicyAdvertiseKey(p)) {
+			return nil
+		}
 		return s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(p))
 	}
 	nh, err := bgp.ValidateIPv6NextHop(s.nextHop)
@@ -158,44 +335,76 @@ func (s *SrPolicyServer) SrPolicyDelete(
 	}
 	errs := make([]*v1.OperationError, 0)
 	for _, key := range req.Msg.GetKeys() {
-		endpoint, err := netip.ParseAddr(key.GetEndpoint())
-		if err != nil {
+		if err := s.deleteOne(ctx, key); err != nil {
 			errs = append(errs, &v1.OperationError{
 				TriggerPrefix: srPolicyTrigger(key.GetColor(), key.GetEndpoint()),
-				Reason:        fmt.Sprintf("invalid endpoint: %v", err),
+				Reason:        err.Error(),
 			})
-			continue
-		}
-		if !endpoint.Is6() {
-			errs = append(errs, &v1.OperationError{
-				TriggerPrefix: srPolicyTrigger(key.GetColor(), key.GetEndpoint()),
-				Reason:        "endpoint must be IPv6",
-			})
-			continue
-		}
-		if !s.ctrl.HasLocalSRPolicy(key.GetColor(), endpoint) {
-			errs = append(errs, &v1.OperationError{
-				TriggerPrefix: srPolicyTrigger(key.GetColor(), key.GetEndpoint()),
-				Reason:        "no local SR Policy for this color/endpoint (BGP-learned policies are read-only)",
-			})
-			continue
-		}
-		lp := apply.LocalSRPolicy(key.GetColor(), endpoint, nil, 0)
-		s.ctrl.ApplyLocalSRPolicy(lp, true)
-		// Withdraw any BGP advertisement this policy had (a no-op if it was never
-		// advertised). The key reuses the local candidate's distinguisher so it
-		// matches what syncAdvertise pushed.
-		if s.advertiser != nil {
-			if err := s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(lp)); err != nil {
-				errs = append(errs, &v1.OperationError{
-					TriggerPrefix: srPolicyTrigger(key.GetColor(), key.GetEndpoint()),
-					Reason:        err.Error(),
-				})
-				continue
-			}
 		}
 	}
 	return connect.NewResponse(&v1.SrPolicyDeleteResponse{Errors: errs}), nil
+}
+
+func (s *SrPolicyServer) deleteOne(ctx context.Context, key *v1.SrPolicyKey) error {
+	endpoint, err := netip.ParseAddr(key.GetEndpoint())
+	if err != nil {
+		return fmt.Errorf("invalid endpoint: %v", err)
+	}
+	if !endpoint.Is6() {
+		return errors.New("endpoint must be IPv6")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	k := srPolicyLocalKey{color: key.GetColor(), endpoint: endpoint}
+	inCtrl := s.ctrl.HasLocalSRPolicy(key.GetColor(), endpoint)
+	s.mu.Lock()
+	inUnrestored := hasUnrestoredSrPolicy(s.unrestored, k)
+	prev, hadPrev := s.saved[k]
+	prevUnrestored := s.unrestored
+	if !inCtrl && !inUnrestored {
+		s.mu.Unlock()
+		return errors.New("no local SR Policy for this color/endpoint (BGP-learned policies are read-only)")
+	}
+	s.unrestored = dropUnrestoredSrPolicy(s.unrestored, k)
+	delete(s.saved, k)
+	var snap []netresource.ManagedSrPolicy
+	if hadPrev || inUnrestored {
+		snap = s.snapshotLocked()
+	}
+	s.mu.Unlock()
+
+	if hadPrev || inUnrestored {
+		if err := s.saveSnapshot(snap); err != nil {
+			s.restoreState(k, prev, hadPrev, prevUnrestored)
+			return err
+		}
+	}
+	if !inCtrl {
+		return nil
+	}
+	lp := apply.LocalSRPolicy(key.GetColor(), endpoint, nil, 0)
+	advKey := srPolicyAdvertiseKey(lp)
+	if s.advertiser != nil && (s.conflictCheck == nil || !s.conflictCheck(advKey)) {
+		if err := s.advertiser.WithdrawPolicy(ctx, advKey); err != nil {
+			rbSnap := s.restoreState(k, prev, hadPrev, prevUnrestored)
+			if rbErr := s.saveSnapshot(rbSnap); rbErr != nil {
+				return errors.Join(err, fmt.Errorf("re-persist SR Policy after withdraw failure: %w", rbErr))
+			}
+			return err
+		}
+	}
+	s.ctrl.ApplyLocalSRPolicy(lp, true)
+	return nil
+}
+
+func (s *SrPolicyServer) restoreState(k srPolicyLocalKey, prev netresource.ManagedSrPolicy, hadPrev bool, prevUnrestored []netresource.ManagedSrPolicy) []netresource.ManagedSrPolicy {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unrestored = prevUnrestored
+	if hadPrev {
+		s.saved[k] = prev
+	}
+	return s.snapshotLocked()
 }
 
 func (s *SrPolicyServer) SrPolicyList(
@@ -213,6 +422,28 @@ func (s *SrPolicyServer) SrPolicyList(
 	return connect.NewResponse(&v1.SrPolicyListResponse{Entries: entries}), nil
 }
 
+func managedSrPolicyFromPolicy(p bgp.SRPolicy, preference uint32, advertise bool) netresource.ManagedSrPolicy {
+	segs := make([]string, len(p.Candidates[0].SegmentList))
+	for i, sid := range p.Candidates[0].SegmentList {
+		segs[i] = sid.String()
+	}
+	return netresource.ManagedSrPolicy{
+		Color:      p.Color,
+		Endpoint:   p.Endpoint.String(),
+		Preference: preference,
+		Segments:   segs,
+		Advertise:  advertise,
+	}
+}
+
+func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, error) {
+	endpoint, segments, err := parseSRPolicyEndpointSegments(rec.Endpoint, rec.Segments)
+	if err != nil {
+		return bgp.SRPolicy{}, err
+	}
+	return apply.LocalSRPolicy(rec.Color, endpoint, segments, rec.Preference), nil
+}
+
 func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
 	endpoint, segments, err := parseSRPolicyEndpointSegments(def.GetEndpoint(), def.GetSegments())
 	if err != nil {
@@ -221,12 +452,6 @@ func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
 	return apply.LocalSRPolicy(def.GetColor(), endpoint, segments, def.GetPreference()), nil
 }
 
-// parseSRPolicyEndpointSegments validates and parses an SR Policy endpoint
-// and its transport segment list, shared by the local-CRUD and advertise
-// converters. The endpoint must be IPv6: it is matched against the VPN
-// route's IPv6 next hop (RFC 9252 SRv6 over IPv6), so an IPv4 endpoint could
-// never steer. A policy needs at least one transport segment to compose
-// ahead of the service SID.
 func parseSRPolicyEndpointSegments(endpoint string, segs []string) (netip.Addr, []netip.Addr, error) {
 	ep, err := netip.ParseAddr(endpoint)
 	if err != nil {
@@ -244,9 +469,6 @@ func parseSRPolicyEndpointSegments(endpoint string, segs []string) (netip.Addr, 
 		if err != nil {
 			return netip.Addr{}, nil, fmt.Errorf("invalid segment %q: %w", s, err)
 		}
-		// Transport segments are SRv6 SIDs, so they must be IPv6. Rejecting
-		// here returns a per-item RPC error instead of a silent create that
-		// the data-plane write (UpsertSRPolicy) would later refuse.
 		if !sid.Is6() {
 			return netip.Addr{}, nil, fmt.Errorf("transport segment must be IPv6: %s", sid)
 		}
@@ -255,15 +477,10 @@ func parseSRPolicyEndpointSegments(endpoint string, segs []string) (netip.Addr, 
 	return ep, out, nil
 }
 
-// srPolicyTrigger formats the SR Policy identity for an OperationError so a
-// per-item failure names the offending {color, endpoint} rather than just
-// the endpoint -- multiple colors can share one endpoint.
 func srPolicyTrigger(color uint32, endpoint string) string {
 	return fmt.Sprintf("color=%d endpoint=%s", color, endpoint)
 }
 
-// srPolicyKeyTrigger is srPolicyTrigger plus the distinguisher, for the BGP
-// advertise/withdraw paths whose NLRI key is {color, endpoint, distinguisher}.
 func srPolicyKeyTrigger(color uint32, endpoint string, distinguisher uint32) string {
 	return fmt.Sprintf("color=%d endpoint=%s dist=%d", color, endpoint, distinguisher)
 }

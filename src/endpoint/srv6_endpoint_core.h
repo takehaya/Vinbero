@@ -269,14 +269,14 @@ static __always_inline int endpoint_handle_usd(
     if (inner_proto == IPPROTO_IPIP) {
         DEBUG_PRINT("USD: Decapsulating inner IPv4\n");
         if (srv6_decap(ctx, srh, IPPROTO_IPIP, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
         struct ethhdr *eth = data;
-        if ((void *)(eth + 1) > data_end) return XDP_DROP;
+        if ((void *)(eth + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         struct iphdr *iph = (void *)(eth + 1);
-        if ((void *)(iph + 1) > data_end) return XDP_DROP;
+        if ((void *)(iph + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         eth->h_proto = bpf_htons(ETH_P_IP);
         return decap_fib_forward_v4(ctx, eth, iph, fib_ifindex);
     }
@@ -284,19 +284,19 @@ static __always_inline int endpoint_handle_usd(
     if (inner_proto == IPPROTO_IPV6) {
         DEBUG_PRINT("USD: Decapsulating inner IPv6\n");
         if (srv6_decap(ctx, srh, IPPROTO_IPV6, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
         struct ethhdr *eth = data;
-        if ((void *)(eth + 1) > data_end) return XDP_DROP;
+        if ((void *)(eth + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         struct ipv6hdr *inner_ip6h = (void *)(eth + 1);
-        if ((void *)(inner_ip6h + 1) > data_end) return XDP_DROP;
+        if ((void *)(inner_ip6h + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         return decap_fib_forward_v6(ctx, eth, inner_ip6h, fib_ifindex);
     }
 
     DEBUG_PRINT("USD: Unsupported inner protocol %d\n", inner_proto);
-    return XDP_DROP;
+    return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
 }
 
 // Spend one hop of the exposed inner packet's lifetime before it is
@@ -391,13 +391,13 @@ static __always_inline int endpoint_handle_usd_nexthop(
 {
     __u8 inner_proto = srh->nexthdr;
     if (inner_proto != IPPROTO_IPIP && inner_proto != IPPROTO_IPV6)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     // The inner offset below comes from hdrlen alone, so a malformed SRH
     // whose Last Entry exceeds the declared length must be refused here
     // (endpoint_init does not cross-check them at SL=0), or segment list
     // bytes would be exposed as the inner packet.
     if (srh->hdrlen < 2 * (srh->first_segment + 1))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -425,10 +425,10 @@ static __always_inline int endpoint_handle_usd_nexthop(
         return XDP_DROP;
 
     if (endpoint_spend_inner_hop(inner, inner_proto) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     if (srv6_decap(ctx, srh, inner_proto, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
@@ -453,7 +453,7 @@ static __always_inline int endpoint_handle_usp(
 {
     if (endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0) {
         DEBUG_PRINT("USP: Failed to strip SRH\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
 
     DEBUG_PRINT("USP: Stripped SRH, FIB lookup on DA\n");
@@ -505,7 +505,7 @@ static __always_inline int endpoint_common_processing(
         return XDP_PASS;
     }
     if (ret == -2)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     // RFC 8986 S05 and S12: the segment list is advancing, so this node is
     // a hop on the path and spends a hop limit. The behaviors that reach
@@ -525,15 +525,15 @@ static __always_inline int endpoint_common_processing(
     // rather than out of an interface, because the kernel's own forwarding
     // spends one. See endpoint_settle_hop_limit.
     if (ip6h->hop_limit <= 1)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
     ip6h->hop_limit--;
 
     if (endpoint_update_da(ectx) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (ectx->new_sl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP)
         if (endpoint_strip_srh(ectx) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     return -1;
 }

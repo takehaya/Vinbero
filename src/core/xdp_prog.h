@@ -466,10 +466,10 @@ struct sid_aux_entry {
         // same aliasing the other way: it has no nexthop, so the control
         // plane writes the VRF ifindex into the leading 4 bytes and the
         // data plane reads it through the l3vrf view (uN leaves them zero,
-        // which is l3vrf's ingress fallback). block_len_bytes is the
-        // locator block length in bytes (LBL/8; F3216 => 4).
-        // csid_len_bytes is the REPLACE-CSID LNFL in bytes (4 mandatory,
-        // 2 optional; zero for the NEXT-C-SID behaviors, which fix it).
+        // block_len_bytes is the locator block length in bytes (LBL/8; F3216 => 4,
+        // F4816 => 6). csid_len_bytes is the C-SID length in bytes (2 or 4 for
+        // NEXT-C-SID F3216/F4816/F3232 and REPLACE-C-SID; 0 with block=4 stays
+        // F3216 for legacy pinned maps).
         // target_block/target_block_len_bytes express End.LBS/End.XLBS
         // (RFC 9800 Sec.7): when target_block_len_bytes is non-zero the
         // advance composes the new DA on that block instead of in place.
