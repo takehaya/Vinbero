@@ -40,8 +40,8 @@ Control-plane plugin modules and their registrations are saved in a separate [cp
 With the store enabled, `local-sids/state.json` also holds local SID names and addresses,
 locator definitions and dispatch declarations, and `local-sids.version` records that this has been set up.
 The allocations are reserved at startup, with or without `pin_maps`. When a plugin declares the same SID
-again and the pinned entry matches the declaration, the entry is kept and only the decap grant
-is written (the grant map is not pinned). Otherwise the entry for the same SID is recreated.
+again, the entry is kept if the pinned entry matches the declaration, and only the decap grant
+is written (the grant map is not pinned). If it does not match, the entry for the same SID is recreated.
 The aux index is read from the pinned entry, and the VRF ifindex is computed again at that point. If the inventory
 is missing or corrupt, startup is refused. With the store disabled, SID names live only in memory.
 For details, see [Local SIDs and daemon restart](cplane-plugin.md#local-sids-and-daemon-restart).
@@ -287,7 +287,7 @@ At startup:
 - When vinberod starts from a state.json without `service_sids`, or the daemon stopped before it could write the record, the SID has no record. With `graceful_restart: true`, no VRF takes over a SID without a record; a new SID is created and advertised, and the previous SID is removed by the cleanup. The log gets one line per SID: `graceful restart: no record names the VRF of a service SID of the earlier run`
 - Even if writing the record fails, SID creation and deletion go ahead. A warning is printed, and the record change stays in memory and is written the next time state.json is written
 - Records with fields this version does not know refuse startup. Records whose SID, VRF / `bd_id` or behavior cannot be interpreted are skipped with a warning
-- An old vinberod version that does not know `service_sids` at all starts without reading this field and deletes it the next time it writes state.json. When downgrading to a version that reads `service_sids` but does not know `bd_id`, EVPN records (those with `bd_id`) are refused at startup as unknown fields, so before the downgrade, remove the EVPN records from `service_sids` or keep a copy of state.json
+- An old vinberod version that does not know `service_sids` at all starts without reading this field and deletes it the next time it writes state.json. When downgrading to a version that reads `service_sids` but does not know `bd_id`, a state.json that contains EVPN records (those with `bd_id`) is refused at startup because of the unknown field, so before the downgrade, remove the EVPN records from `service_sids` or keep a copy of state.json
 
 With `graceful_restart: true`, while pinned entries and links remain and the daemon is stopped, the previous program keeps forwarding with the previous entries. If another VRF is created with the same ifindex in the meantime, packets to that SID are decapsulated into that VRF until vinberod starts and deletes the SID.
 
@@ -416,7 +416,7 @@ Pins written with the layout in which flood slots and RT2 peers share 0–7 and 
 the pinned bridge-domain maps hold Ethernet Segment peers in the flood [0, 32) range (1 in all): peer {bd 300, index 10} with ECMP group 81 (no owner). ...
 ```
 
-When startup is refused because of ownerless peers, either start with BGP enabled (rule 1 deletes them), or stop the daemon, delete the pin dir and put the state back. Operator peers (`vbctl peer create`) and plugin flood peers keep being used as flood slots, whichever slot they are in.
+When startup is refused, either start with BGP enabled, which works for ownerless peers (rule 1 deletes them), or stop the daemon, delete the pin dir and put the state back. Operator peers (`vbctl peer create`) and plugin flood peers keep being used as flood slots, whichever slot they are in.
 
 The maps that hold the sets of flood slots (`bd_flood_slots_map`, `bum_slots_map`) are not pinned. They are rebuilt at startup from `bd_peer_map` and the devmap construction.
 
