@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -82,7 +84,8 @@ type SidFunctionServer struct {
 	afterCircuitRead func(prefix string)
 	// vrfPorts lists the VRF member ports whose packets local SIDs take
 	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
-	vrfPorts func() ([]vrf.SIDPort, error)
+	vrfPorts     func() ([]vrf.SIDPort, error)
+	onClaimedSID func(netip.Addr)
 }
 
 // SetVRFPortCheck installs the lister SidFunctionCreate uses to name the
@@ -420,8 +423,12 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 ) (func(), error) {
 	noop := func() {}
 	name := sidFunc.GetLocatorRef().GetName()
-	if action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA &&
-		action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA ||
+		action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
+		if err := applyUsidLocatorShape(sidFunc, loc, name); err != nil {
+			return noop, err
+		}
+	} else {
 		if err := applyReplaceCsidShape(sidFunc, loc, name); err != nil {
 			return noop, err
 		}
@@ -447,13 +454,29 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 	return func() { s.locatorMgr.ReleaseSID(sid) }, nil
 }
 
-// applyReplaceCsidShape checks the C-SID shape of a REPLACE-CSID entry
-// minted from the uSID locator loc (named name) and defaults its
-// usid_block_len to the locator's block length.
+func applyUsidLocatorShape(sidFunc *v1.SidFunction, loc locator.Locator, name string) error {
+	if sidFunc.UsidBlockLen != nil && *sidFunc.UsidBlockLen != uint32(loc.BlockLen) {
+		return fmt.Errorf("usid_block_len %d contradicts locator %q (block %d)", *sidFunc.UsidBlockLen, name, loc.BlockLen)
+	}
+	if sidFunc.CsidLen != nil && *sidFunc.CsidLen != uint32(loc.NodeLen) {
+		return fmt.Errorf("csid_len %d contradicts locator %q (csid %d)", *sidFunc.CsidLen, name, loc.NodeLen)
+	}
+	if sidFunc.UsidBlockLen == nil {
+		bl := uint32(loc.BlockLen)
+		sidFunc.UsidBlockLen = &bl
+	}
+	if sidFunc.CsidLen == nil {
+		cl := uint32(loc.NodeLen)
+		sidFunc.CsidLen = &cl
+	}
+	return nil
+}
+
 func applyReplaceCsidShape(sidFunc *v1.SidFunction, loc locator.Locator, name string) error {
-	// An F3216 locator can only mint a 32-bit C-SID (node +
-	// function = bits [32..64)); a 16-bit C-SID at block 32 is the
-	// node field, which the locator prefix already fixes.
+	if uint16(loc.NodeLen)+uint16(loc.FunctionLen) != 32 {
+		return fmt.Errorf("locator %q (node_len=%d, function_len=%d) cannot mint a 32-bit REPLACE-CSID (requires node_len + function_len == 32)",
+			name, loc.NodeLen, loc.FunctionLen)
+	}
 	if sidFunc.CsidLen != nil && *sidFunc.CsidLen != 32 {
 		return fmt.Errorf("locator_ref REPLACE-CSID mints csid_len 32 only (got %d)", *sidFunc.CsidLen)
 	}
@@ -550,7 +573,9 @@ func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, usable
 		if requested != nil {
 			return noop, fmt.Errorf("uN/uT/End.LBS carry no function CSID; locator_ref.function is not applicable")
 		}
-		// Validate guarantees /48 shape and a non-zero node CSID.
+		if err := applyUsidLocatorShape(sidFunc, loc, ref.GetName()); err != nil {
+			return noop, err
+		}
 		sidFunc.TriggerPrefix = loc.Prefix.String()
 		return noop, nil
 
@@ -640,13 +665,17 @@ func parseTargetBlock(raw string, base v1.Srv6LocalAction, sidFunc *v1.SidFuncti
 	var limit uint8
 	switch base {
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN:
-		// arg_off: the Argument needs bytes [m..16). The constants track
-		// the F3216-only NEXT-C-SID geometry (block 32 is enforced
-		// upstream); a variable structure would derive these from
-		// usid_block_len instead.
-		limit = 6
+		format, err := resolveUsidGeometry(sidFunc)
+		if err != nil {
+			return tgt, 0, err
+		}
+		limit = format.BlockLenBytes() + format.CSIDLenBytes()
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA:
-		limit = 8
+		format, err := resolveUsidGeometry(sidFunc)
+		if err != nil {
+			return tgt, 0, err
+		}
+		limit = format.BlockLenBytes() + 2*format.CSIDLenBytes()
 	default: // REPLACE shapes: C-SID after the block, index in byte 15
 		csid := uint8(4)
 		if sidFunc.CsidLen != nil {
@@ -1066,11 +1095,14 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	}
 	if sidFunc.CsidLen != nil {
 		switch action {
-		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("csid_len is only valid for END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
+			return fmt.Errorf("csid_len is only valid for END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
 		}
 	}
 	switch sidFunc.Flavor {
@@ -1098,54 +1130,118 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	return nil
 }
 
-func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, error) {
+func bytesAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveUsidGeometry(sidFunc *v1.SidFunction) (locator.CSIDFormat, error) {
 	blockLen := uint32(32)
 	if sidFunc.UsidBlockLen != nil {
 		blockLen = *sidFunc.UsidBlockLen
 	}
-	if blockLen != 32 {
-		return nil, fmt.Errorf("usid_block_len %d is not supported (F3216 only: 32)", blockLen)
+	csidLen := uint32(16)
+	if sidFunc.CsidLen != nil {
+		csidLen = *sidFunc.CsidLen
 	}
-	p, err := netip.ParsePrefix(sidFunc.TriggerPrefix)
+	if blockLen <= 255 && csidLen <= 255 {
+		if format, ok := locator.LookupNextCSIDFormatByGeometry(uint8(blockLen), uint8(csidLen)); ok {
+			return format, nil
+		}
+	}
+	return locator.CSIDFormat{}, fmt.Errorf(
+		"uSID geometry block_len=%d csid_len=%d is not supported (supported: F3216 32/16, F4816 48/16, F3232 32/32)",
+		blockLen, csidLen,
+	)
+}
+
+func validateUsidTriggerPrefix(action v1.Srv6LocalAction, triggerPrefix string, format locator.CSIDFormat) error {
+	p, err := netip.ParsePrefix(triggerPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("trigger_prefix: %w", err)
+		return fmt.Errorf("trigger_prefix: %w", err)
+	}
+	if !p.Addr().Is6() || p.Addr().Is4In6() {
+		return fmt.Errorf("trigger_prefix must be an IPv6 prefix, got %q", triggerPrefix)
+	}
+	isUA := action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA
+	if err := checkUsidPrefixBits(isUA, p.Bits(), format); err != nil {
+		return err
 	}
 	p16 := p.Masked().Addr().As16()
-	if p16[4] == 0 && p16[5] == 0 {
-		return nil, fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
+	blockBytes := int(format.BlockLenBytes())
+	csidBytes := int(format.CSIDLenBytes())
+	if bytesAllZero(p16[blockBytes : blockBytes+csidBytes]) {
+		return fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
 	}
-	var nexthop [16]uint8
+	if isUA && bytesAllZero(p16[blockBytes+csidBytes:blockBytes+2*csidBytes]) {
+		return fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
+	}
+	return nil
+}
+
+func checkUsidPrefixBits(isUA bool, gotBits int, format locator.CSIDFormat) error {
+	if isUA {
+		wantBits := int(format.FunctionPrefixBits())
+		if gotBits != wantBits {
+			return fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", wantBits, gotBits)
+		}
+		return nil
+	}
+	wantBits := int(format.PrefixBits())
+	if gotBits != wantBits {
+		return fmt.Errorf("uN/uT trigger_prefix must be /%d (block + node), got /%d", wantBits, gotBits)
+	}
+	return nil
+}
+
+func resolveUsidNexthop(action v1.Srv6LocalAction, raw string) ([16]uint8, error) {
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
-		if p.Bits() != int(blockLen)+32 {
-			return nil, fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", blockLen+32, p.Bits())
+		return parseIPv6Nexthop("uA", raw)
+	}
+	if raw != "" {
+		return [16]uint8{}, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
+	}
+	return [16]uint8{}, nil
+}
+
+func validateUsidVrfScope(action v1.Srv6LocalAction, vrfName string) error {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
+		if vrfName == "" {
+			return fmt.Errorf("uT requires a vrf_name")
 		}
-		if p16[6] == 0 && p16[7] == 0 {
-			return nil, fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
-		}
-		if nexthop, err = parseIPv6Nexthop("uA", sidFunc.Nexthop); err != nil {
-			return nil, err
-		}
-	} else {
-		if p.Bits() != int(blockLen)+16 {
-			return nil, fmt.Errorf("uN/uT trigger_prefix must be /%d (block + node), got /%d", blockLen+16, p.Bits())
-		}
-		if sidFunc.Nexthop != "" {
-			return nil, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
-		}
+		return requireVrfDevice(vrfName)
+	}
+	if vrfName != "" {
+		return fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
+	}
+	return nil
+}
+
+func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, error) {
+	format, err := resolveUsidGeometry(sidFunc)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateUsidTriggerPrefix(action, sidFunc.TriggerPrefix, format); err != nil {
+		return nil, err
+	}
+	nexthop, err := resolveUsidNexthop(action, sidFunc.Nexthop)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateUsidVrfScope(action, sidFunc.VrfName); err != nil {
+		return nil, err
 	}
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
-		if sidFunc.VrfName == "" {
-			return nil, fmt.Errorf("uT requires a vrf_name")
-		}
-		if err := requireVrfDevice(sidFunc.VrfName); err != nil {
-			return nil, err
-		}
-		return bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxUsidVrf(vrfIfindex, uint8(blockLen/8))), nil
+		return bpf.SidAuxMarkVrfDevice(
+			bpf.NewSidAuxUsidVrfWithCSID(vrfIfindex, format.BlockLenBytes(), format.CSIDLenBytes()),
+		), nil
 	}
-	if sidFunc.VrfName != "" {
-		return nil, fmt.Errorf("uN/uA do not take a vrf_name (use uT)")
-	}
-	return bpf.NewSidAuxUsid(nexthop, uint8(blockLen/8)), nil
+	return bpf.NewSidAuxUsidWithCSID(nexthop, format.BlockLenBytes(), format.CSIDLenBytes()), nil
 }
 
 func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, uint8, error) {
@@ -1368,6 +1464,12 @@ func (s *SidFunctionServer) buildActionAux(
 }
 
 func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	// Range-check before the uint16 cast: a wrapped bd_id (65636 -> 100)
+	// would forward and learn in another bridge domain, and 65536 -> 0
+	// would turn remote MAC learning and split horizon off.
+	if sidFunc.BdId > maxBdID {
+		return nil, fmt.Errorf("bd_id %d out of range (max %d)", sidFunc.BdId, maxBdID)
+	}
 	bridgeIfindex := uint32(0)
 	if sidFunc.BridgeName != "" {
 		idx, err := resolveIfindex(sidFunc.BridgeName)
@@ -1757,9 +1859,11 @@ func (s *SidFunctionServer) encodePluginAuxJSON(sidFunc *v1.SidFunction) ([]byte
 }
 
 func populateUsidProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bpf.SidAuxEntry) {
-	nexthop, blockLenBytes := bpf.SidAuxUsidData(aux)
+	nexthop, blockLenBytes, csidLenBytes := bpf.SidAuxUsidData(aux)
 	blockLen := uint32(blockLenBytes) * 8
+	csidLen := uint32(csidLenBytes) * 8
 	sf.UsidBlockLen = &blockLen
+	sf.CsidLen = &csidLen
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
 		sf.Nexthop = bpf.FormatIPv6(nexthop)
 	}
@@ -1975,19 +2079,26 @@ func (s *SidFunctionServer) DeleteLocatorGuarded(name string, force bool) error 
 	return s.locatorMgr.DeleteAndCommit(name, force, commit)
 }
 
+// SetOnClaimedSID registers a hook called for each pre-existing SID bound by
+// AddLocatorAndClaim after the locator is committed.
+func (s *SidFunctionServer) SetOnClaimedSID(fn func(netip.Addr)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onClaimedSID = fn
+}
+
 // AddLocatorAndClaim registers loc and, in the same critical section,
-// claims the function CSID of every claiming entry (uA, and /64-shaped
-// REPLACE-CSID entries) already installed inside it.
+// claims the function of every installed SID inside it: uA and /64-shaped
+// REPLACE-CSID entries for uSID locators, plus any canonical SID whose
+// address matches loc.BuildSID(fn) for both Classic and uSID locators.
 //
-// Registration order is not fixed: uN and uA are registered by explicit
-// trigger_prefix and may well exist before the locator covering their block
-// does. Without this pass those CSIDs stay free and the new locator can
-// hand one to a service SID whose /128 then shadows the uA /64. Doing the
-// add and the claim under s.mu also closes the window where a concurrent
-// SidFunctionCreate would take the CSID between the two steps.
+// Registration order is not fixed: explicit SIDs (uA, REPLACE, or pinned
+// /128 service SIDs) may exist before the locator covering their prefix is
+// registered. Without this pass those functions stay free and the new locator
+// can reissue an address already present in sid_function_map.
 //
 // A failed claim rolls the locator back, so LocatorCreate either publishes
-// a locator whose uA CSIDs are all reserved or reports an error.
+// a locator whose pre-existing SIDs are all reserved or reports an error.
 func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 	if s.locatorMgr == nil {
 		return errors.New("locator manager is not wired up")
@@ -1998,7 +2109,7 @@ func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 	if err := s.locatorMgr.Add(loc); err != nil {
 		return err
 	}
-	claimed, err := s.reconcileUsidClaimsLocked(*loc)
+	claimed, err := s.reconcileInstalledClaimsLocked(*loc)
 	// The locator is saved last, still under s.mu: a failed write rolls it
 	// back the way a failed claim does, so LocatorCreate succeeds only for a
 	// locator that is in the state file too.
@@ -2017,44 +2128,141 @@ func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 		_ = s.locatorMgr.Delete(loc.Name, true)
 		return err
 	}
+	if s.onClaimedSID != nil {
+		for _, sid := range claimed {
+			s.onClaimedSID(sid)
+		}
+	}
 	return nil
 }
 
-// reconcileUsidClaimsLocked claims the CSIDs of the uA entries inside loc
-// and returns the SIDs it claimed, so a failure can be unwound. Caller
-// holds s.mu.
-func (s *SidFunctionServer) reconcileUsidClaimsLocked(loc locator.Locator) ([]netip.Addr, error) {
-	var claimed []netip.Addr
-	if s.mapOps == nil || loc.Behavior != locator.BehaviorUSID {
-		return claimed, nil
+// reconcileInstalledClaimsLocked reserves functions in loc for pre-existing
+// entries in sid_function_map and returns the bound SIDs for rollback.
+// Caller holds s.mu.
+func (s *SidFunctionServer) reconcileInstalledClaimsLocked(loc locator.Locator) ([]netip.Addr, error) {
+	if s.mapOps == nil {
+		return nil, nil
 	}
 	entries, err := s.mapOps.ListSidFunctions()
 	if err != nil {
-		return claimed, fmt.Errorf("list SID functions: %w", err)
+		return nil, fmt.Errorf("list SID functions: %w", err)
 	}
-	for prefix, entry := range entries {
-		if !usidClaimAction(v1.Srv6LocalAction(entry.Action)) {
-			continue
-		}
-		p, err := netip.ParsePrefix(prefix)
+	prefixes := sortedPrefixesLongestFirst(entries)
+	var claimed []netip.Addr
+	claimedFns := make(map[uint32]struct{})
+	for _, prefix := range prefixes {
+		sid, ok, err := s.claimInstalledEntryLocked(loc, prefix, entries[prefix], claimedFns)
 		if err != nil {
-			continue
+			return claimed, err
 		}
-		sid := p.Masked().Addr()
-		// Only the most specific uSID locator owns the claim, so a nested
-		// one does not steal it from its parent.
-		if owner, ok := s.longestUsidLocator(sid); !ok || owner.Name != loc.Name {
-			continue
+		if ok {
+			claimed = append(claimed, sid)
 		}
-		fn, ok, err := loc.ParseSID(sid)
+	}
+	return claimed, nil
+}
+
+func sortedPrefixesLongestFirst(entries map[string]*bpf.SidFunctionEntry) []string {
+	prefixes := make([]string, 0, len(entries))
+	bits := make(map[string]int, len(entries))
+	for prefix := range entries {
+		prefixes = append(prefixes, prefix)
+		if p, err := netip.ParsePrefix(prefix); err == nil {
+			bits[prefix] = p.Bits()
+		}
+	}
+	slices.SortFunc(prefixes, func(a, b string) int {
+		if bits[a] != bits[b] {
+			return cmp.Compare(bits[b], bits[a])
+		}
+		return cmp.Compare(a, b)
+	})
+	return prefixes
+}
+
+func (s *SidFunctionServer) claimInstalledEntryLocked(
+	loc locator.Locator,
+	prefix string,
+	entry *bpf.SidFunctionEntry,
+	claimedFns map[uint32]struct{},
+) (netip.Addr, bool, error) {
+	p, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return netip.Addr{}, false, nil
+	}
+	fn, bindOwner, matched := s.matchInstalledClaim(loc, p, entry)
+	if !matched {
+		return netip.Addr{}, false, nil
+	}
+	if _, already := claimedFns[fn]; already {
+		return netip.Addr{}, false, nil
+	}
+	if !bindOwner {
+		if err := s.locatorMgr.Occupy(loc.Name, fn); err != nil && !errors.Is(err, locator.ErrFunctionInUse) {
+			return netip.Addr{}, false, fmt.Errorf("%s holds function 0x%x in locator %q: %w",
+				prefix, fn, loc.Name, err)
+		}
+		claimedFns[fn] = struct{}{}
+		return netip.Addr{}, false, nil
+	}
+	allocSID, _, err := s.locatorMgr.AllocateSID(loc.Name, &fn)
+	if err != nil {
+		return netip.Addr{}, false, fmt.Errorf("%s holds function 0x%x in locator %q: %w",
+			prefix, fn, loc.Name, err)
+	}
+	claimedFns[fn] = struct{}{}
+	return allocSID, true, nil
+}
+
+func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Prefix, entry *bpf.SidFunctionEntry) (uint32, bool, bool) {
+	sid := p.Masked().Addr()
+	fn, ok, err := loc.ParseSID(sid)
+	if err != nil || !ok {
+		return 0, false, false
+	}
+	if loc.Behavior == locator.BehaviorUSID && entry != nil && usidClaimAction(v1.Srv6LocalAction(entry.Action)) {
+		owner, found := s.longestUsidLocator(sid)
+		if !found || owner.Name != loc.Name {
+			return 0, false, false
+		}
+		built, err := loc.BuildSID(fn)
+		if err != nil {
+			return 0, false, false
+		}
+		_, hasBinding := s.locatorMgr.BindingOf(built)
+		return fn, !hasBinding, true
+	}
+	built, err := loc.BuildSID(fn)
+	if err != nil || built != sid {
+		return 0, false, false
+	}
+	// Only /128 entries release their locator binding on SidFunctionDelete;
+	// shorter non-uA prefixes must occupy without creating an unreleased binding.
+	if p.Bits() != 128 {
+		return fn, false, true
+	}
+	_, hasBinding := s.locatorMgr.BindingOf(sid)
+	owner, found := s.longestCanonicalLocator(sid)
+	bindOwner := !hasBinding && (!found || owner.Name == loc.Name)
+	return fn, bindOwner, true
+}
+
+func (s *SidFunctionServer) longestCanonicalLocator(sid netip.Addr) (locator.Locator, bool) {
+	var best locator.Locator
+	found := false
+	for _, cand := range s.locatorMgr.List() {
+		fn, ok, err := cand.ParseSID(sid)
 		if err != nil || !ok {
 			continue
 		}
-		if _, _, err := s.locatorMgr.AllocateSID(loc.Name, &fn); err != nil {
-			return claimed, fmt.Errorf("%s holds function CSID 0x%04x in locator %q: %w",
-				prefix, fn, loc.Name, err)
+		built, err := cand.BuildSID(fn)
+		if err != nil || built != sid {
+			continue
 		}
-		claimed = append(claimed, sid)
+		if !found || cand.Prefix.Bits() > best.Prefix.Bits() {
+			best = cand
+			found = true
+		}
 	}
-	return claimed, nil
+	return best, found
 }

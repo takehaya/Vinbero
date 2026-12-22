@@ -80,7 +80,8 @@ type PluginServer struct {
 	records *pluginRecords
 	// slotMu serializes what changes a slot's program together with its
 	// record (register, unregister, the start's reload), so two RPCs on one
-	// slot cannot leave a record that disagrees with the slot.
+	// slot cannot leave a record that disagrees with the slot. PluginAuxPurge
+	// takes it too, so it never sees a slot filled but not yet registered.
 	slotMu sync.Mutex
 	// loadFn is load; tests replace it to fail or to stand in for the kernel.
 	loadFn func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error
@@ -567,8 +568,8 @@ func (s *PluginServer) PluginUnregister(
 
 	// Surface orphan aux indices owned by this slot. PluginUnregister does
 	// not free them — callers are expected to PluginAuxFree per index before
-	// retiring the slot, otherwise the indices leak in the in-memory
-	// allocator until daemon restart. Log only; do not fail the RPC because
+	// retiring the slot, or to PluginAuxPurge it; with pinned maps the
+	// indices outlive a restart too. Log only; do not fail the RPC because
 	// the registry / PROG_ARRAY removal already succeeded.
 	ownerTag := bpf.AuxOwnerPluginTag(msg.MapType, msg.Index)
 	if remaining := s.mapOps.CountAuxByOwner(ownerTag); remaining > 0 {

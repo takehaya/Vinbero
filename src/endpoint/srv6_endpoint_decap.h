@@ -59,14 +59,14 @@ static __always_inline int decap_and_fib_v4(
         return XDP_PASS;
 
     if (srv6_decap(ctx, srh, IPPROTO_IPIP, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end) return XDP_DROP;
+    if ((void *)(eth + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     struct iphdr *iph = (void *)(eth + 1);
-    if ((void *)(iph + 1) > data_end) return XDP_DROP;
+    if ((void *)(iph + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     eth->h_proto = bpf_htons(ETH_P_IP);
 
@@ -84,14 +84,14 @@ static __always_inline int decap_and_fib_v6(
         return XDP_PASS;
 
     if (srv6_decap(ctx, srh, IPPROTO_IPV6, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end) return XDP_DROP;
+    if ((void *)(eth + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     struct ipv6hdr *inner_ip6h = (void *)(eth + 1);
-    if ((void *)(inner_ip6h + 1) > data_end) return XDP_DROP;
+    if ((void *)(inner_ip6h + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
 
     return decap_fib_forward_v6(ctx, eth, inner_ip6h, fib_ifindex);
@@ -152,7 +152,7 @@ static __always_inline int process_end_dx2(
 
     if (srh->nexthdr != IPPROTO_ETHERNET) {
         DEBUG_PRINT("End.DX2: nexthdr is not Ethernet (%d)\n", srh->nexthdr);
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     }
 
     __u32 oif;
@@ -232,7 +232,7 @@ static __always_inline int process_end_dt46(
     }
 
     DEBUG_PRINT("End.DT46: Unsupported inner protocol %d\n", inner_proto);
-    return XDP_DROP;
+    return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
 }
 
 #endif // SRV6_ENDPOINT_DECAP_H
