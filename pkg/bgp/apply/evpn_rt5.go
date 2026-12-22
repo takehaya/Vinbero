@@ -125,6 +125,16 @@ func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
 	}
 }
 
+func rt5GWTargetBetter(a, b rt5GWTarget) bool {
+	if a.sid != b.sid {
+		return a.sid < b.sid
+	}
+	if a.nextHop != b.nextHop {
+		return a.nextHop < b.nextHop
+	}
+	return a.reduced && !b.reduced
+}
+
 func (a *Applier) resolveGWByVRFLocked(gwIP string) map[uint32]rt5GWTarget {
 	cands := a.rt5GW.rt2ByIP[gwIP]
 	if len(cands) == 0 {
@@ -133,7 +143,7 @@ func (a *Applier) resolveGWByVRFLocked(gwIP string) map[uint32]rt5GWTarget {
 	bestByVRF := make(map[uint32]rt5GWTarget)
 	for _, cand := range cands {
 		for _, t := range a.vrfBindings.ImportTargetsForEVPNL3(cand.rts) {
-			if prev, exists := bestByVRF[t.ID]; !exists || cand.sid < prev.sid {
+			if prev, exists := bestByVRF[t.ID]; !exists || rt5GWTargetBetter(cand, prev) {
 				bestByVRF[t.ID] = cand
 			}
 		}

@@ -527,6 +527,20 @@ func TestApplier_EVPNRT5_GWIPDisjointRTsSameVRF(t *testing.T) {
 	if fh.v4created[fmt.Sprintf("vrf %d 10.91.0.0/24", vrfID)] != nil {
 		t.Fatal("RT5 with non-zero GW IP and L3SRv6SID must not install directly without resolving GW IP via RT2")
 	}
+
+	// Deterministic tie-breaking across same-SID RT2 candidates with different nextHop/reduced.
+	if !rt5GWTargetBetter(
+		rt5GWTarget{sid: "fd00:1::1", nextHop: "fd00::1", reduced: false},
+		rt5GWTarget{sid: "fd00:1::1", nextHop: "fd00::2", reduced: true},
+	) {
+		t.Fatal("expected lower nextHop to win when SID is equal")
+	}
+	if !rt5GWTargetBetter(
+		rt5GWTarget{sid: "fd00:1::1", nextHop: "fd00::1", reduced: true},
+		rt5GWTarget{sid: "fd00:1::1", nextHop: "fd00::1", reduced: false},
+	) {
+		t.Fatal("expected reduced=true to win deterministically when SID and nextHop are equal")
+	}
 }
 
 func TestApplier_EVPNRT5_GWIPPendingBoundedAt4096(t *testing.T) {
