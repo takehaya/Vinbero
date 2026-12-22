@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"connectrpc.com/connect"
@@ -104,7 +103,13 @@ func (s *Headendv4Server) Headendv4Delete(
 	}
 
 	for _, prefix := range req.Msg.TriggerPrefixes {
-		if err := s.mapOps.DeleteHeadendV4In(vrfID, prefix, bpf.OwnerRPC); err != nil {
+		// A prefix without an entry of its own is reported, not counted as
+		// deleted: a broader prefix that covers it stays and still matches.
+		existed, err := s.mapOps.DeleteHeadendV4Existed(vrfID, prefix, bpf.OwnerRPC)
+		if err == nil && !existed {
+			err = fmt.Errorf("%s: no headend v4 entry for %s", v1.ReasonNotFound, prefix)
+		}
+		if err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: prefix,
 				Reason:        err.Error(),
@@ -181,12 +186,11 @@ func (s *Headendv4Server) Headendv4Get(
 	if err != nil {
 		return nil, headendVRFError(err)
 	}
-	entry, err := s.mapOps.GetHeadendV4In(vrfID, req.Msg.TriggerPrefix)
+	// Exactly the prefix asked for: the LPM lookup would answer with an
+	// entry of a broader prefix covering it.
+	entry, err := s.mapOps.GetHeadendV4Exact(vrfID, req.Msg.TriggerPrefix)
 	if err != nil {
-		if errors.Is(err, bpf.ErrInvalidHeadendPrefix) {
-			return nil, connect.NewError(connect.CodeInvalidArgument, err)
-		}
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		return nil, headendGetError(err)
 	}
 
 	resp := &v1.Headendv4GetResponse{
@@ -196,23 +200,9 @@ func (s *Headendv4Server) Headendv4Get(
 	return connect.NewResponse(resp), nil
 }
 
-// protoToEntry converts a protobuf Headendv4 to a BPF map entry
+// protoToEntry converts a protobuf Headendv4 to a BPF map entry. The
+// mode must have a program in headend_v4_progs (buildL3HeadendEntry).
 func (s *Headendv4Server) protoToEntry(headend *v1.Headendv4) (*bpf.HeadendEntry, error) {
-	srcAddr, err := bpf.ParseIPv6(headend.SrcAddr)
-	if err != nil {
-		return nil, err
-	}
-
-	dstAddr, err := bpf.ParseIPv6(headend.DstAddr)
-	if err != nil {
-		return nil, err
-	}
-
-	segments, numSegments, err := bpf.ParseSegments(headend.Segments)
-	if err != nil {
-		return nil, err
-	}
-
 	// H.M.GTP4.D writes the 9-byte Args.Mob.Session at args_offset, so
 	// offset+9 must fit the 16-byte SID: max 7. The BPF drops anything
 	// larger, so reject it here for a create-time error instead. No other
@@ -227,14 +217,12 @@ func (s *Headendv4Server) protoToEntry(headend *v1.Headendv4) (*bpf.HeadendEntry
 		return nil, fmt.Errorf("args_offset must be 0-15, got %d", headend.ArgsOffset)
 	}
 
-	return &bpf.HeadendEntry{
-		Mode:        uint8(headend.Mode),
-		NumSegments: numSegments,
-		SrcAddr:     srcAddr,
-		DstAddr:     dstAddr,
-		Segments:    segments,
-		ArgsOffset:  uint8(headend.ArgsOffset),
-	}, nil
+	entry, err := buildL3HeadendEntry(bpf.MapTypeHeadendV4, headend.Mode, headend.SrcAddr, headend.DstAddr, headend.Segments)
+	if err != nil {
+		return nil, err
+	}
+	entry.ArgsOffset = uint8(headend.ArgsOffset)
+	return entry, nil
 }
 
 // entryToProto converts a BPF map entry to a protobuf Headendv4

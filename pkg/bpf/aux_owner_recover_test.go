@@ -147,29 +147,81 @@ func TestRecoverAuxIndices_RefusesUnparsableTag(t *testing.T) {
 	}
 }
 
-// A plugin-range SID whose plugin aux was freed (PluginAuxFree, or the purge
-// after PluginUnregister) while the SID stayed is a state the running daemon
-// accepts; a restart accepts it too, with the index free as before.
-func TestRecoverAuxIndices_StartsWithFreedPluginAuxStillBound(t *testing.T) {
-	h := newXDPTestHelper(t)
-	owner := AuxOwnerPluginTag("endpoint", EndpointPluginBase)
-	idx, err := h.mapOps.AllocPluginAux(owner)
+// A pin dir of a version that freed plugin aux under its SIDs can hold
+// plugin-range entries on an untagged index, or on a builtin one that a
+// control-plane SID got afterwards. The start accepts them but reserves the
+// index: whoever got it would lose its aux when the old SID is removed, and
+// a control-plane SID adopted on it would hand its decap grant to the other
+// SID. No removal frees it; the first start after the last SID referring to
+// it has gone does.
+func TestRecoverAuxIndices_ReservesAnIndexNoSIDOwnsAlone(t *testing.T) {
+	const a, b, c = "fc00:9::1/128", "fc00:9::2/128", "fc00:9::3/128"
+	for name, pin := range map[string]func(*testing.T, *xdpTestHelper) uint32{
+		"untagged, one SID": func(t *testing.T, h *xdpTestHelper) uint32 {
+			putPluginRangeEntry(t, h, a, 1)
+			return 1
+		},
+		"untagged, two SIDs": func(t *testing.T, h *xdpTestHelper) uint32 {
+			putPluginRangeEntry(t, h, a, 1)
+			putPluginRangeEntry(t, h, b, 1)
+			return 1
+		},
+		"builtin, a control-plane SID and another": func(t *testing.T, h *xdpTestHelper) uint32 {
+			entry := &SidFunctionEntry{Action: uint8(EndpointPluginBase)}
+			if err := h.mapOps.CreateSidFunction(b, entry, NewSidAuxPluginRaw(nil), OwnerPluginBundle("decap")); err != nil {
+				t.Fatal(err)
+			}
+			putPluginRangeEntry(t, h, a, entry.AuxIndex)
+			return uint32(entry.AuxIndex)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			idx := pin(t, h)
+			fresh := NewMapOperations(h.objs)
+			if err := fresh.RecoverAuxIndices(); err != nil {
+				t.Fatalf("RecoverAuxIndices = %v, want nil", err)
+			}
+			if got := fresh.AuxIndexOwner(idx); got != AuxOwnerReserved {
+				t.Fatalf("owner of index %d = %q, want %q", idx, got, AuxOwnerReserved)
+			}
+			if err := fresh.CreateSidFunction(c, &SidFunctionEntry{Action: actionEndX},
+				NewSidAuxNexthop(nexthopBytes(t, "fe80::9")), OwnerRPC); err != nil {
+				t.Fatal(err)
+			}
+			if got := auxIndexOf(t, fresh, c); uint32(got) == idx {
+				t.Fatalf("index %d went to a new SID while a SID refers to it", idx)
+			}
+			if _, err := fresh.ForceFlushSidFunctions(); err != nil {
+				t.Fatal(err)
+			}
+			if got := fresh.AuxIndexOwner(idx); got != AuxOwnerReserved {
+				t.Fatalf("owner of index %d after the SIDs went = %q, want %q until the next start", idx, got, AuxOwnerReserved)
+			}
+			next := NewMapOperations(h.objs)
+			if err := next.RecoverAuxIndices(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := next.CollectUnreferencedBuiltinAux(); err != nil {
+				t.Fatal(err)
+			}
+			if got := next.AuxIndexOwner(idx); got != "" {
+				t.Fatalf("owner of index %d at the next start = %q, want it free", idx, got)
+			}
+		})
+	}
+}
+
+// putPluginRangeEntry writes, as an older version could leave it, an entry
+// with a plugin's action at prefix that refers to aux index idx.
+func putPluginRangeEntry(t *testing.T, h *xdpTestHelper, prefix string, idx uint16) {
+	t.Helper()
+	key, err := buildLpmKeyV6(prefix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.mapOps.CreateSidFunction("fc00:9::1/128",
-		&SidFunctionEntry{Action: uint8(EndpointPluginBase), AuxIndex: uint16(idx)}, nil, OwnerRPC); err != nil {
+	if err := h.objs.SidFunctionMap.Put(key, &SidFunctionEntry{Action: uint8(EndpointPluginBase), AuxIndex: idx}); err != nil {
 		t.Fatal(err)
-	}
-	if err := h.mapOps.FreePluginAux(idx, owner); err != nil {
-		t.Fatal(err)
-	}
-	fresh := NewMapOperations(h.objs)
-	if err := fresh.RecoverAuxIndices(); err != nil {
-		t.Fatalf("RecoverAuxIndices = %v, want nil", err)
-	}
-	if got := fresh.AuxIndexOwner(idx); got != "" {
-		t.Errorf("owner of freed %d = %q, want free", idx, got)
 	}
 }
 

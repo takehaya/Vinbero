@@ -46,12 +46,18 @@ func (rk vpnRouteKey) dest(vrfID uint32) vpnDestKey {
 	return vpnDestKey{vrf: vrfID, family: rk.family, prefix: rk.prefix}
 }
 
-// vpnPathKey identifies one contributing path. RD distinguishes the PEs and
-// PathSource distinguishes paths within a peer, so two PEs advertising one
-// prefix, or one peer sending several paths under ADD-PATH, both land on
-// distinct keys.
+type vpnPathOrigin uint8
+
+const (
+	vpnOriginL3VPN      vpnPathOrigin = 0
+	vpnOriginEVPNRT5    vpnPathOrigin = 1
+	vpnOriginEVPNRT2IRB vpnPathOrigin = 2
+)
+
 type vpnPathKey struct {
+	origin vpnPathOrigin
 	rd     string
+	etag   uint32
 	source bgp.PathSource
 }
 

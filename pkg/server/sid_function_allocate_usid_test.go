@@ -38,13 +38,15 @@ func TestAllocateUsidFunctionPrefix(t *testing.T) {
 	}
 	cases := []tc{
 		{name: "uA auto", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
-			trigger: "fd00:aaaa:b002:1::/64", claimed: u32(1)},
+			trigger: "fd00:aaaa:b002:1::/64", blockOut: u32(32), claimed: u32(1)},
 		{name: "uA pinned", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, requested: u32(0xd004),
-			trigger: "fd00:aaaa:b002:d004::/64", claimed: u32(0xd004)},
-		{name: "uA ignores csid and block", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, requested: u32(7),
-			csidLen: u32(16), blockLen: u32(48), trigger: "fd00:aaaa:b002:7::/64", blockOut: u32(48), samePtr: true, claimed: u32(7)},
-		{name: "XLBS ignores csid", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS, requested: u32(8),
-			csidLen: u32(16), trigger: "fd00:aaaa:b002:8::/64", claimed: u32(8)},
+			trigger: "fd00:aaaa:b002:d004::/64", blockOut: u32(32), claimed: u32(0xd004)},
+		{name: "uA rejects contradicting block", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, requested: u32(7),
+			csidLen: u32(16), blockLen: u32(48), err: `usid_block_len 48 contradicts locator "loc1" (block 32)`, blockOut: u32(48), samePtr: true},
+		{name: "uA rejects contradicting csid", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, requested: u32(7),
+			csidLen: u32(32), err: `csid_len 32 contradicts locator "loc1" (csid 16)`},
+		{name: "XLBS propagates block and csid", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS, requested: u32(8),
+			csidLen: u32(16), trigger: "fd00:aaaa:b002:8::/64", blockOut: u32(32), claimed: u32(8)},
 		{name: "REPLACE csid 16", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, csidLen: u32(16),
 			err: "locator_ref REPLACE-CSID mints csid_len 32 only (got 16)"},
 		{name: "REPLACE csid 16 before block", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, csidLen: u32(16), blockLen: u32(48),
@@ -58,10 +60,10 @@ func TestAllocateUsidFunctionPrefix(t *testing.T) {
 		{name: "REPLACE block derived, allocation fails", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE,
 			requested: u32(11), preClaim: u32(11), errIs: locator.ErrFunctionInUse, blockOut: u32(32), claimed: u32(11)},
 		{name: "pinned in use, not ours", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, requested: u32(12), preClaim: u32(12),
-			errIs: locator.ErrFunctionInUse, claimed: u32(12)},
+			errIs: locator.ErrFunctionInUse, blockOut: u32(32), claimed: u32(12)},
 		{name: "pinned in use, prefix unbuildable", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, requested: u32(0x1234), preClaim: u32(0x1234),
-			mangleLoc: true, errIs: locator.ErrFunctionInUse, claimed: u32(0x1234)},
-		{name: "unknown locator", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, locName: "nope", errIs: locator.ErrLocatorNotFound},
+			mangleLoc: true, errIs: locator.ErrFunctionInUse, blockOut: u32(32), claimed: u32(0x1234)},
+		{name: "unknown locator", action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, locName: "nope", errIs: locator.ErrLocatorNotFound, blockOut: u32(32)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

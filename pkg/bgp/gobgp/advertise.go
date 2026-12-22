@@ -327,32 +327,12 @@ func encodeVPNPath(r bgp.VPNRoute) (*apiutil.Path, error) {
 		return nil, fmt.Errorf("Prefix-SID Sub-Sub-TLVs require an SRv6 SID")
 	}
 	if r.SRv6SID != "" {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if err != nil {
-			return nil, fmt.Errorf("parse SRv6 SID %q: %w", r.SRv6SID, err)
-		}
-		var subSubs []gobgppkt.PrefixSIDTLVInterface
-		if st := r.SIDStructure; !st.IsZero() {
-			// Advertising a transposition means the transposed SID bits are
-			// zeroed and carried in the VPN label (RFC 9252 §4). This encoder
-			// does neither, so a non-zero transposition would put the peer's
-			// fold out of sync with the wire -- reject rather than lie.
-			if st.TranspositionLen != 0 || st.TranspositionOffset != 0 {
-				return nil, fmt.Errorf("SID Structure with transposition %d/%d is not supported on advertise",
-					st.TranspositionLen, st.TranspositionOffset)
-			}
-			subSubs = append(subSubs, gobgppkt.NewSRv6SIDStructureSubSubTLV(
-				st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen,
-				st.ArgumentLen, st.TranspositionLen, st.TranspositionOffset))
-		}
-		customSubs, err := buildCustomPrefixSIDSubSubTLVs(r.PrefixSIDSubSubTLVs)
+		psid, err := buildSRv6ServicePrefixSID(
+			gobgppkt.TLVTypeSRv6L3Service, r.SRv6SID, vpnEndpointBehavior(r), r.SIDStructure, r.PrefixSIDSubSubTLVs)
 		if err != nil {
 			return nil, err
 		}
-		subSubs = append(subSubs, customSubs...)
-		infoSubTLV := gobgppkt.NewSRv6InformationSubTLV(sid, vpnEndpointBehavior(r), subSubs...)
-		svcTLV := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, infoSubTLV)
-		attrs = append(attrs, gobgppkt.NewPathAttributePrefixSID(svcTLV))
+		attrs = append(attrs, psid)
 	}
 	if lcAttr, err := buildLargeCommunitiesAttr(r.LargeCommunities); err != nil {
 		return nil, err

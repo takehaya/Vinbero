@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -61,6 +62,16 @@ func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 	if b.EndpointBehavior != 0 && (b.EndpointBehavior < minClaimedEndpointBehavior || b.EndpointBehavior > maxClaimedEndpointBehavior) {
 		return fmt.Errorf("vrf binding %q: endpoint_behavior %#x must be 0 (built-in End.DT4/End.DT6) or a plugin's codepoint in %#x-%#x",
 			b.VRFName, b.EndpointBehavior, minClaimedEndpointBehavior, maxClaimedEndpointBehavior)
+	}
+	if b.EVPNRT5 != nil {
+		if b.EndpointBehavior != 0 && b.EVPNRT5.Enabled {
+			return fmt.Errorf("vrf binding %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
+		}
+		if b.EVPNRT5.RouterMAC != "" {
+			if hw, err := net.ParseMAC(b.EVPNRT5.RouterMAC); err != nil || len(hw) != 6 {
+				return fmt.Errorf("vrf binding %q: evpn_rt5.router_mac %q must be a 48-bit MAC address", b.VRFName, b.EVPNRT5.RouterMAC)
+			}
+		}
 	}
 	for fam, fc := range b.Families {
 		if !slices.Contains(recognizedFamilyNames, fam) && !slices.Contains(opaqueNames, fam) {
@@ -214,9 +225,10 @@ type VRFACConfig struct {
 // speaker runs only when vinberod is started with --bgp-enabled, but Load
 // checks the section's keys, peer timers and vrf_bindings either way.
 type BGPConfig struct {
-	Global      BGPGlobalConfig    `yaml:"global,omitempty"`
-	Peers       []BGPPeerConfig    `yaml:"peers,omitempty"`
-	VrfBindings []VrfBindingConfig `yaml:"vrf_bindings,omitempty"`
+	Global         BGPGlobalConfig          `yaml:"global,omitempty"`
+	Peers          []BGPPeerConfig          `yaml:"peers,omitempty"`
+	TcpAoKeychains []BGPTcpAoKeychainConfig `yaml:"tcp_ao_keychains,omitempty"`
+	VrfBindings    []VrfBindingConfig       `yaml:"vrf_bindings,omitempty"`
 	// Locators are SRv6 locator pools registered at startup, before the BGP
 	// session settles. Auto-advertise needs each VRF binding's default_locator
 	// to exist when the exporter enables it, which runs before any RPC. The
@@ -307,6 +319,17 @@ type VrfBindingConfig struct {
 	// explicit key wins) and keeping aliases, so a key that is present
 	// cannot reach validation as absent.
 	EndpointBehaviorYAML yaml.Node `yaml:"endpoint_behavior,omitempty"`
+	// EVPNRT5 controls EVPN Route Type 5 (IP Prefix) auto-advertisement for
+	// this VRF's local prefixes.
+	EVPNRT5 *EVPNRT5Config `yaml:"evpn_rt5,omitempty"`
+}
+
+// EVPNRT5Config configures EVPN Route Type 5 (IP Prefix) auto-advertisement
+// for a VRF binding in vinbero.yml.
+type EVPNRT5Config struct {
+	Enabled   bool   `yaml:"enabled,omitempty"`
+	UseDT46   bool   `yaml:"use_dt46,omitempty"`
+	RouterMAC string `yaml:"router_mac,omitempty"`
 }
 
 // EndpointBehaviorCode is a binding's endpoint_behavior.
@@ -428,8 +451,11 @@ type BGPOpaqueFamilyConfig struct {
 
 // BGPPeerConfig describes one BGP neighbor.
 type BGPPeerConfig struct {
-	Neighbor string `yaml:"neighbor,omitempty"`
-	PeerASN  uint32 `yaml:"peer_asn,omitempty"`
+	Neighbor     string `yaml:"neighbor,omitempty"`
+	PeerASN      uint32 `yaml:"peer_asn,omitempty"`
+	Description  string `yaml:"description,omitempty"`
+	LocalAddress string `yaml:"local_address,omitempty"`
+	RemotePort   uint32 `yaml:"remote_port,omitempty"`
 	// HoldTimeSec is the Hold Time this end offers in its OPEN, 3..65535
 	// (RFC 4271 Section 4.2); 0 or left out is 90.
 	HoldTimeSec uint32 `yaml:"hold_time_sec,omitempty" default:"90"`
@@ -457,7 +483,11 @@ type BGPPeerConfig struct {
 	// route reflector session: a reflector sends only its best path per
 	// prefix by default, which hides the other PEs' paths from ECMP. An
 	// iBGP full mesh does not need it, since every PE sends its own path.
-	AddPathsReceive bool `yaml:"add_paths_receive,omitempty"`
+	AddPathsReceive bool               `yaml:"add_paths_receive,omitempty"`
+	EbgpMultihop    uint32             `yaml:"ebgp_multihop,omitempty"`
+	AdminDown       bool               `yaml:"admin_down,omitempty"`
+	Auth            *BGPPeerAuthConfig `yaml:"auth,omitempty"`
+	Bfd             *BGPPeerBfdConfig  `yaml:"bfd,omitempty"`
 }
 
 // The range of bgp.peers[].hold_time_sec. An OPEN carries a Hold Time of 0
@@ -749,6 +779,9 @@ func Load(s string) (*Config, error) {
 		}
 	}
 	if err := validateVrfBindings(cfg.BGP.VrfBindings, opaqueNames); err != nil {
+		return nil, err
+	}
+	if err := cfg.BGP.ValidatePeersAndAuth(); err != nil {
 		return nil, err
 	}
 	if err := cfg.Setting.L2.Validate(cfg.InternalConfig.BpfOptions.DeviceMode); err != nil {

@@ -31,6 +31,12 @@ const (
 	// defaultMTUL2 leaves room, on top of the L3 headroom, for the inner
 	// Ethernet header (14 bytes) that H.Encaps.L2 carries.
 	defaultMTUL2 = defaultMTU - 14
+	// minMTU is IPV6_MIN_MTU: the kernel keeps no IPv6 state on an
+	// interface below it, so the lookup of the outer IPv6 header with the
+	// host veth as its input fails and nothing the pod sends is
+	// encapsulated. A bridge takes the smallest MTU of its ports and loses
+	// the IPv6 settings ADD hardens it with.
+	minMTU = 1280
 )
 
 // RouteTarget is one route target of the VRF's BGP binding.
@@ -88,12 +94,84 @@ type NetConf struct {
 }
 
 // ParseConf decodes and validates a network configuration and fills in the
-// defaults.
+// defaults: what ADD and CHECK run with.
 func ParseConf(data []byte) (*NetConf, error) {
+	c, err := decodeConf(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// teardownFields are the fields of a network configuration that undoing an
+// attachment reads.
+type teardownFields struct {
+	Name    string `json:"name"`
+	Server  string `json:"server"`
+	Mode    string `json:"mode"`
+	VRF     string `json:"vrf"`
+	TableID uint32 `json:"tableId"`
+	Bridge  string `json:"bridge"`
+	BdID    uint32 `json:"bdId"`
+	DataDir string `json:"dataDir"`
+	OpLog   string `json:"opLog"`
+	IPAM    struct {
+		Type string `json:"type"`
+	} `json:"ipam"`
+}
+
+// ParseTeardownConf decodes a network configuration for undoing an
+// attachment (DEL, the sweep) and fills in the defaults, without ADD's
+// validation: a configuration ADD refused, or one that became invalid after
+// ADD (edited, or checked by a stricter plugin), must still let the pod's
+// attachment be undone. Only the fields undoing reads (teardownFields) are
+// decoded, and one of the wrong type (a "tableId" string) is left out with
+// a warning, except dataDir: the record says what ADD ran with. What they hold is checked
+// where it is read; an opLog that is not an absolute path is dropped with a
+// warning.
+func ParseTeardownConf(data []byte) (*NetConf, error) {
+	// Without the directory of the records DEL would undo a pod it knows
+	// nothing of, and leave its record.
+	var where struct {
+		DataDir string `json:"dataDir"`
+	}
+	if err := json.Unmarshal(data, &where); err != nil {
+		return nil, fmt.Errorf("parse network configuration: %w", err)
+	}
+	// On a value of the wrong type Unmarshal still decodes the other fields.
+	var f teardownFields
+	if err := json.Unmarshal(data, &f); err != nil {
+		warnf("network configuration: %v; undoing without it", err)
+	}
+	c := &NetConf{
+		Server: f.Server, Mode: f.Mode, VRF: f.VRF, TableID: f.TableID,
+		Bridge: f.Bridge, BdID: f.BdID, DataDir: f.DataDir, OpLog: f.OpLog,
+	}
+	c.Name = f.Name
+	c.IPAM.Type = f.IPAM.Type
+	c.fillDefaults()
+	if c.OpLog != "" && !filepath.IsAbs(c.OpLog) {
+		warnf("opLog %q is not an absolute path; not writing the op log", c.OpLog)
+		c.OpLog = ""
+	}
+	return c, nil
+}
+
+// decodeConf decodes a network configuration and fills in the defaults.
+func decodeConf(data []byte) (*NetConf, error) {
 	c := &NetConf{}
 	if err := json.Unmarshal(data, c); err != nil {
 		return nil, fmt.Errorf("parse network configuration: %w", err)
 	}
+	c.fillDefaults()
+	return c, nil
+}
+
+// fillDefaults fills in the fields the configuration leaves out.
+func (c *NetConf) fillDefaults() {
 	if c.Server == "" {
 		c.Server = defaultServer
 	}
@@ -116,10 +194,6 @@ func ParseConf(data []byte) (*NetConf, error) {
 	if c.DataDir == "" {
 		c.DataDir = defaultDataDir
 	}
-	if err := c.validate(); err != nil {
-		return nil, err
-	}
-	return c, nil
 }
 
 func (c *NetConf) validate() error {
@@ -145,8 +219,8 @@ func (c *NetConf) validate() error {
 	default:
 		return fmt.Errorf("deviceMode %q: want \"generic\" or \"driver\"", c.DeviceMode)
 	}
-	if c.MTU < 68 || c.MTU > 65535 {
-		return fmt.Errorf("mtu %d out of range (68..65535)", c.MTU)
+	if c.MTU < minMTU || c.MTU > 65535 {
+		return fmt.Errorf("mtu %d out of range (%d..65535)", c.MTU, minMTU)
 	}
 	if c.OpLog != "" && !filepath.IsAbs(c.OpLog) {
 		return fmt.Errorf("opLog %q: want an absolute path", c.OpLog)
@@ -223,6 +297,20 @@ func (c *NetConf) validateBinding() error {
 // WantsBinding reports whether the configuration carries a BGP binding.
 func (c *NetConf) WantsBinding() bool {
 	return c.RD != "" || len(c.RTs) > 0 || c.Locator != ""
+}
+
+// binding is the BGP binding the configuration carries, or nil. Pod /32s of
+// L3 mode are advertised by redistributing static routes; L2 mode has no
+// route table to redistribute.
+func (c *NetConf) binding() *Binding {
+	if !c.WantsBinding() {
+		return nil
+	}
+	b := &Binding{VRF: c.VRF, RD: c.RD, RTs: c.RTs, Locator: c.Locator, MaxPrefixes: c.MaxPrefixes}
+	if c.Mode != ModeL2 {
+		b.Redistribute = []string{"static"}
+	}
+	return b
 }
 
 // validIfname applies the kernel's interface name rules.

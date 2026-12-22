@@ -574,6 +574,29 @@ owner の出力を全部消します。registry が新しい instance に切り�
 後に、その source を context から外した event があれば、引き継いだ時点でその
 group を消します。
 
+前の instance の replay が途中か、失敗したままで公開されていないときも、group を
+引き継ぎます。この間は、渡した記録に path が無くても取り下げられたとは限りません。
+そこで、instance が替わらないときと同じく、記録に無いことを理由には group を
+消さず、新しい instance の replay を公開するときに消します。公開までに消すのは、
+demux が受けた event が source を context から外した group と、入力の喪失や trap の
+影響を受けた group です。
+
+この間に、registry の切り替えから group を引き継ぐまでに新しい instance が受けた
+event と入力の喪失は、引き継いだときに instance が替わらないときと同じ扱いで
+効きます。event は、届け終えたか落としたときに group を消します。落とした event
+より新しい event をすでに受けていれば、その落とした event では消しません。
+喪失は、REMOVE ならすぐに、KEEP なら T_stale で消します。引き継がずに終わった
+instance は、これらの記録を捨てます。
+
+前の instance は、切り替えの前に取り出した event を切り替えの後に渡し終えたり、
+replay を始めたりすることがあります。これが新しい instance の記録より前か後かは、
+sequence からは決められません（replay の間、live event は後回しにされます）。
+そこで新しい instance は記録をそのままにし、自分の replay を始めるまでは、path
+の最新の event を落とせば、渡した値と同じでも入力の喪失として扱います。それまで
+に同じ値として落とした event も喪失にします。この扱いが続くのは、前の instance
+が止まり、新しい instance が自分の replay を始めるまでの間です。この間は、
+instance が替わらないときより多く消すことがあります。
+
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
 `max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
@@ -601,7 +624,8 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
   すぐに消します。`stale_seconds` に 0 より大きい値を指定すると登録を拒否します。
 
 `KEEP` と `REMOVE` では、渡した内容と同じ event や、より新しい event に
-追い越された event では何も変わりません。影響を受けた path は、その path について
+追い越された event では何も変わりません（登録の更新の直後に、前の instance が
+遅れて渡した event があるときを除きます）。影響を受けた path は、その path について
 受けた最新の live event か、event を捨てた後に始まった replay の写しを plugin に
 渡すまで有効でなく、それを挙げる宣言は適用しません。それより前に始まった replay
 の写しは、捨てた event より古いことがあるためです。
@@ -638,8 +662,8 @@ replay が届く前の group は trap の時点から影響を受けたものと
 失敗し続けても、`KEEP` なら T_stale で、`REMOVE` ならすぐに消えます。source を
 挙げない出力の削除が一時的に失敗しても、instance は再起動し、公開の前に削除を
 再試行します。再起動回数が上限を超えて plugin が停止するときは、厳格な喪失として
-すべての出力を消し、入力障害を記録します。`STRICT` では、最初の trap から
-すべての出力を消します。
+すべての出力を消し、停止の原因になった失敗を入力障害として記録します。`STRICT`
+では、最初の trap からすべての出力を消します。
 
 登録の更新では、`KEEP`、`REMOVE`、`STRICT` のいずれも、引き継ぎの判定時点で
 入力の喪失も未処理の配送も復元した group も無ければ、前の instance の出力を
@@ -648,6 +672,10 @@ event、trap、受け付けたまま渡していない配送を引き継ぎの�
 いないときは、引き継ぎを不完全とみなし、新しい instance は出力を全部消します。
 判定の後で前の instance に届いた drop や trap や未実行の配送は、その時点で
 稼働している世代の厳格な入力喪失として扱い、同じく出力を全部消します。
+ただし、喪失を扱い始めた時点で、前の instance が置き換えられてから owner の
+状態を全部消す flush (登録の解除や、別の設定での登録など) が成功していれば、
+前の instance の出力は残っていないので、この喪失はどの世代にも及びません。
+flush より前に扱い始めた喪失は、flush の後に稼働している世代にも及ぶことがあります。
 
 host が正しい入力を示せない障害では、すべての group を厳格に扱い、これまでどおり
 owner の出力を全部消します。対象は、不正な入力、path の識別子が無い event、
@@ -1081,8 +1109,13 @@ key の entry を新しい slot と aux index に書き換えます。LPM trie �
 読む側から見て一度に起きるので、packet は古い組か新しい組のどちらかで処理され、SID が
 見つからない瞬間はありません。address も変わらないので、その SID を使う経路は withdraw
 しません。古い aux index は、entry を読み終えた packet がまだ使っているかもしれないので
-1 秒待ち、grant を消してから解放します。SID そのものを外すときは、これまでどおりすぐに
-解放します。
+1 秒待ち、grant を消してから解放します。解放に失敗すると、その index と SID の prefix を
+log に出し、解放できるまで約 0.1 秒ごとに試します。それまで grant が残るので、その VRF の
+削除は拒否されます。address を hold するときに grant を消せなかった index と、entry の
+書き換えに失敗したときの新しい index も、同じように試し直します。SID そのものを
+外すときは、これまでどおりすぐに解放します。vinberod が止まるときは、待っている index を
+解放せずに残し、次の起動で解放します。graceful restart では、止まった後も program が
+packet を処理し続けるためです。
 
 inventory の記録は entry より先に新しい宣言で書きます。途中で失敗したら、書いた新しい
 index を戻し、記録を古い宣言に書き戻して、古い組のまま宣言を失敗させます。書き戻しにも
@@ -1090,8 +1123,10 @@ index を戻し、記録を古い宣言に書き戻して、古い組のまま�
 作り直します。停止や戻せなかった失敗で、どの entry も指さない built-in の aux index が
 残ったら、次の起動で grant と一緒に解放します。
 
-置き換えの間は、1 つの SID が aux index を 2 つ (decap SID なら grant も 2 つ) 使います。
-空きの半分を超える数の SID を一度に変えると、足りない分の宣言は失敗し、古い組のまま
+aux の bytes か decap の VRF を持つ宣言への置き換えは、そのたびに新しい aux index を 1 つ
+(decap SID なら grant も 1 つ) 使い、古い index は 1 秒後に空きに戻ります。1 つの SID を 1 秒の
+間に 2 回変えると、index を 3 つ使います。1 秒の間のこのような置き換えの数が空きの index の数を
+超えると、足りない分の宣言は失敗し、古い組のまま
 残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
 locator か argument の長さを変える宣言は、これまでどおり entry を消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
@@ -1446,7 +1481,8 @@ capability が何であれ観測と log だけをする plugin として起動�
   広告、service entry、headend (group を含む)、local SID を消し、lease も返します。
   この plugin の出力は入力から導いたもので、入力を読む plugin が居なくなると古くなる一方だからです。
   止めた時点で host は plugin の宣言を受け付けなくなるので、止めた instance の宣言は、その前に始めた transaction も含めて適用しません。
-  削除が失敗したら、成功するまで worker の 15 秒の timer で再試行し、その間は stats の `cleanup_pending` が true です。
+  削除が失敗したら、成功するまで worker の 15 秒の timer で再試行します。stats の `cleanup_pending` は、止めた時点から削除が成功するまで true です。登録が前の状態の引継ぎを終える前に止まったときは、削除が要るのは引継ぎが終わった時点からなので、そこから true になります。それより前に入力の失敗で cleanup が残っていれば、その時点から true です。
+  止めた後に届いた入力の喪失、不正な入力、queue に残っていた replay は、記録した入力障害 (`input_fault`) を変えず、新しい cleanup も発生させません。
   local SID は、ほかの削除がすべて成功してから解放します。入力を失ったときと同じ順序です。
   消し終えると、出力の状態に残っていた group の状態の表示も消えます。
   同じ名前の登録と登録の解除は、先に owner の状態を flush し、flush が失敗したら登録も解除も失敗します。
