@@ -11,7 +11,15 @@ const (
 	EVPNRouteTypeMACIP              EVPNRouteType = 2
 	EVPNRouteTypeInclusiveMulticast EVPNRouteType = 3
 	EVPNRouteTypeEthernetSegment    EVPNRouteType = 4
+	EVPNRouteTypeIPPrefix           EVPNRouteType = 5
 )
+
+// EVPNIPPrefixKey identifies a previously-advertised RT5 for withdrawal.
+type EVPNIPPrefixKey struct {
+	RD          string
+	EthernetTag uint32
+	Prefix      string
+}
 
 // EVPNMACKey identifies a previously-advertised RT2 for withdrawal.
 type EVPNMACKey struct {
@@ -49,22 +57,31 @@ type EVPNController interface {
 	WithdrawEVPNEthernetSegment(ctx context.Context, key EVPNESKey) error
 	PushEVPNEthernetAD(ctx context.Context, r EVPNRoute) error
 	WithdrawEVPNEthernetAD(ctx context.Context, key EVPNADKey) error
+	PushEVPNIPPrefix(ctx context.Context, r EVPNRoute) error
+	WithdrawEVPNIPPrefix(ctx context.Context, key EVPNIPPrefixKey) error
 }
 
 // EVPNRoute is a decoded BGP EVPN NLRI (AFI 25 / SAFI 70).
 type EVPNRoute struct {
-	Type         EVPNRouteType
-	RD           string
-	RTs          []string
-	ESI          [10]byte
-	EthernetTag  uint32
-	MAC          string
-	IPAddr       string
-	SRv6SID      string
-	NextHop      string
-	ESImportRT   string
-	SingleActive bool
-	RemoteSrc    string
+	Type               EVPNRouteType
+	RD                 string
+	RTs                []string
+	ESI                [10]byte
+	EthernetTag        uint32
+	MAC                string
+	IPAddr             string
+	SRv6SID            string
+	NextHop            string
+	ESImportRT         string
+	SingleActive       bool
+	RemoteSrc          string
+	Prefix             string
+	GWIPAddr           string
+	L3SRv6SID          string
+	L3SIDStructure     SIDStructure
+	L3EndpointBehavior uint16
+	Color              uint32
+	RouterMAC          string
 }
 
 // EVPNMaxEthernetTag is the reserved Ethernet Tag (MAX-ET) that marks a

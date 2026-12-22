@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -60,6 +61,16 @@ func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 	if b.EndpointBehavior != 0 && (b.EndpointBehavior < minClaimedEndpointBehavior || b.EndpointBehavior > maxClaimedEndpointBehavior) {
 		return fmt.Errorf("vrf binding %q: endpoint_behavior %#x must be 0 (built-in End.DT4/End.DT6) or a plugin's codepoint in %#x-%#x",
 			b.VRFName, b.EndpointBehavior, minClaimedEndpointBehavior, maxClaimedEndpointBehavior)
+	}
+	if b.EVPNRT5 != nil {
+		if b.EndpointBehavior != 0 && b.EVPNRT5.Enabled {
+			return fmt.Errorf("vrf binding %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
+		}
+		if b.EVPNRT5.RouterMAC != "" {
+			if hw, err := net.ParseMAC(b.EVPNRT5.RouterMAC); err != nil || len(hw) != 6 {
+				return fmt.Errorf("vrf binding %q: evpn_rt5.router_mac %q must be a 48-bit MAC address", b.VRFName, b.EVPNRT5.RouterMAC)
+			}
+		}
 	}
 	for fam, fc := range b.Families {
 		if !slices.Contains(recognizedFamilyNames, fam) && !slices.Contains(opaqueNames, fam) {
@@ -278,6 +289,17 @@ type VrfBindingConfig struct {
 	// explicit key wins) and keeping aliases, so a key that is present
 	// cannot reach validation as absent.
 	EndpointBehaviorYAML yaml.Node `yaml:"endpoint_behavior,omitempty"`
+	// EVPNRT5 controls EVPN Route Type 5 (IP Prefix) auto-advertisement for
+	// this VRF's local prefixes.
+	EVPNRT5 *EVPNRT5Config `yaml:"evpn_rt5,omitempty"`
+}
+
+// EVPNRT5Config configures EVPN Route Type 5 (IP Prefix) auto-advertisement
+// for a VRF binding in vinbero.yml.
+type EVPNRT5Config struct {
+	Enabled   bool   `yaml:"enabled,omitempty"`
+	UseDT46   bool   `yaml:"use_dt46,omitempty"`
+	RouterMAC string `yaml:"router_mac,omitempty"`
 }
 
 // EndpointBehaviorCode is a binding's endpoint_behavior.

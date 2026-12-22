@@ -98,12 +98,17 @@ type UnderlayConfig struct {
 // prefixes currently advertised (so DisableVRF can withdraw them all and a
 // per-prefix withdraw can drop exactly one).
 type vrfState struct {
-	binding    vrfbgp.Binding
-	table      uint32
-	ifindex    uint32 // the VRF l3mdev device, for the re-bind idempotency check
-	v4SID      netip.Addr
-	v6SID      netip.Addr
-	advertised map[bgp.RouteKey]struct{}
+	binding           vrfbgp.Binding
+	table             uint32
+	ifindex           uint32 // the VRF l3mdev device, for the re-bind idempotency check
+	v4SID             netip.Addr
+	v6SID             netip.Addr
+	dt46SID           netip.Addr
+	advertised        map[bgp.RouteKey]struct{}
+	evpnRT5Advertised map[bgp.EVPNIPPrefixKey]struct{}
+	// prefixRefs counts active advertisements per normalized prefix across
+	// both L3VPN and EVPN RT5 so MaxPrefixes admission is O(1).
+	prefixRefs map[string]int
 	// atLimit is set once the VRF crosses into the MaxPrefixes-capped state, so
 	// the cap-reached warning logs once per crossing instead of once per dropped
 	// prefix. A withdraw that frees headroom clears it.
@@ -140,6 +145,7 @@ type Exporter struct {
 	// zero counter) after Stop's dumpWG.Wait -- a sync.WaitGroup misuse.
 	stopped     bool
 	advertiser  bgp.RouteAdvertiser
+	evpnRT5     EVPNPrefixAdvertiser
 	sidOps      SidOps
 	locators    *locator.Manager
 	vrfBindings *vrfbgp.Manager
@@ -408,6 +414,9 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return 0, fmt.Errorf("vrf %q: rd is required for auto advertise", b.VRFName)
 	}
 	claimed := b.EndpointBehavior != 0
+	if claimed && b.EVPNRT5.Enabled {
+		return 0, fmt.Errorf("vrf %q: evpn_rt5 is not supported with claimed endpoint_behavior %d", b.VRFName, b.EndpointBehavior)
+	}
 	if b.DefaultLocator == "" && !claimed {
 		return 0, fmt.Errorf("vrf %q: default_locator is required for auto advertise", b.VRFName)
 	}
@@ -444,6 +453,7 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		table:      table,
 		ifindex:    ifindex,
 		advertised: make(map[bgp.RouteKey]struct{}),
+		prefixRefs: make(map[string]int),
 	}
 	if claimed {
 		e.enableClaimedLocked(st)
@@ -463,6 +473,18 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	}
 
 	st.v4SID, st.v6SID = v4SID, v6SID
+	if b.EVPNRT5.Enabled {
+		st.evpnRT5Advertised = make(map[bgp.EVPNIPPrefixKey]struct{})
+		if b.EVPNRT5.UseDT46 {
+			dt46SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT46)
+			if err != nil {
+				e.removeEndpointSID(v6SID, keepPersistedRecords)
+				e.removeEndpointSID(v4SID, keepPersistedRecords)
+				return 0, fmt.Errorf("vrf %q: install End.DT46 SID: %w", b.VRFName, err)
+			}
+			st.dt46SID = dt46SID
+		}
+	}
 	e.vrfs[b.VRFName] = st
 	e.byTable[table] = st
 	e.logger.Info("VRF enabled for auto advertise",
@@ -519,9 +541,13 @@ func (e *Exporter) disableVRF(vrfName string, policy recordPolicy) (uint32, bool
 		}
 		e.deletePendingWithdrawLocked(key)
 	}
+	e.withdrawAllEVPNRT5Locked(st)
 	if st.claimed == nil {
 		e.removeEndpointSID(st.v4SID, policy)
 		e.removeEndpointSID(st.v6SID, policy)
+		if st.dt46SID.IsValid() {
+			e.removeEndpointSID(st.dt46SID, policy)
+		}
 	}
 	delete(e.byTable, st.table)
 	delete(e.vrfs, vrfName)
@@ -547,6 +573,9 @@ func (e *Exporter) ActiveServiceSIDs() []netip.Addr {
 		}
 		if st.v6SID.IsValid() {
 			out = append(out, st.v6SID)
+		}
+		if st.dt46SID.IsValid() {
+			out = append(out, st.dt46SID)
 		}
 	}
 	return out
@@ -664,8 +693,10 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 		(b.EndpointBehavior == 0 && st.binding.DefaultLocator != b.DefaultLocator) ||
 		st.binding.MaxPrefixes != b.MaxPrefixes ||
 		st.binding.EndpointBehavior != b.EndpointBehavior ||
+		st.binding.EVPNRT5 != b.EVPNRT5 ||
 		!sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyVPNv4), b.ExportRTsForFamily(bgp.FamilyVPNv4)) ||
 		!sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyVPNv6), b.ExportRTsForFamily(bgp.FamilyVPNv6)) ||
+		(b.EVPNRT5.Enabled && !sameStringSet(st.binding.ExportRTsForFamily(bgp.FamilyEVPN), b.ExportRTsForFamily(bgp.FamilyEVPN))) ||
 		!sameStringSet(st.binding.Redistribute, b.Redistribute) {
 		return false
 	}
@@ -750,16 +781,15 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		}
 		return
 	}
+	evpnRT5Advertised := e.applyEVPNRT5RouteLocked(st, prefix, added)
 	vr := e.buildVPNRoute(st, prefix)
 	key := vr.Key()
 	if added && len(vr.RTs) == 0 {
-		// Binding declares no export RTs for vr.Family (e.g. a vpnv4-only
-		// binding handling a v6 prefix in the same VRF table). Originating a
-		// VPN NLRI with no RT extended-communities is unimportable on every
-		// peer, so skip it rather than push wire-unusable advertisement.
-		e.logger.Warn("VRF prefix has no export RTs for its family; skip auto-advertise",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
-			zap.String("family", vr.Family.String()))
+		if !evpnRT5Advertised {
+			e.logger.Warn("VRF prefix has no export RTs for its family; skip auto-advertise",
+				zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
+				zap.String("family", vr.Family.String()))
+		}
 		return
 	}
 	if added {
@@ -769,7 +799,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 			// AddPath and log.
 			return
 		}
-		if st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {
+		if st.prefixCapReached(vr.Prefix) {
 			// Per-VRF prefix cap reached: do not originate more, bounding the
 			// blast radius of a flood of VRF-local routes. max_prefixes is a
 			// nondeterministic admission cap, not a deterministic selection: which
@@ -793,6 +823,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		// same route's withdrawal pending; this advertisement supersedes it.
 		e.deletePendingWithdrawLocked(key)
 		st.advertised[key] = struct{}{}
+		st.incPrefixRef(vr.Prefix)
 		e.logger.Info("auto-advertised VRF-local prefix",
 			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
 			zap.String("sid", vr.SRv6SID))
@@ -810,6 +841,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		return
 	}
 	delete(st.advertised, key)
+	st.decPrefixRef(key.Prefix)
 	// Headroom freed: allow the cap-reached warning to fire again if it refills.
 	st.atLimit = false
 }

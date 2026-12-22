@@ -58,14 +58,15 @@ func (r *ManagedMupRoute) UnmarshalJSON(data []byte) error {
 // ManagedBgpRoutes groups explicit operator BGP advertisements
 // (BgpRouteService) by route type.
 type ManagedBgpRoutes struct {
-	VPN      []ManagedBgpVpnRoute     `json:"vpn,omitempty"`
-	Unicast  []ManagedBgpUnicastRoute `json:"unicast,omitempty"`
-	SrPolicy []ManagedBgpSrPolicy     `json:"sr_policy,omitempty"`
-	EvpnMac  []ManagedBgpEvpnMac      `json:"evpn_mac,omitempty"`
-	EvpnImet []ManagedBgpEvpnImet     `json:"evpn_imet,omitempty"`
-	EvpnEs   []ManagedBgpEvpnEs       `json:"evpn_es,omitempty"`
-	EvpnAd   []ManagedBgpEvpnAd       `json:"evpn_ad,omitempty"`
-	Mup      []ManagedMupRoute        `json:"mup,omitempty"`
+	VPN        []ManagedBgpVpnRoute     `json:"vpn,omitempty"`
+	Unicast    []ManagedBgpUnicastRoute `json:"unicast,omitempty"`
+	SrPolicy   []ManagedBgpSrPolicy     `json:"sr_policy,omitempty"`
+	EvpnMac    []ManagedBgpEvpnMac      `json:"evpn_mac,omitempty"`
+	EvpnImet   []ManagedBgpEvpnImet     `json:"evpn_imet,omitempty"`
+	EvpnEs     []ManagedBgpEvpnEs       `json:"evpn_es,omitempty"`
+	EvpnAd     []ManagedBgpEvpnAd       `json:"evpn_ad,omitempty"`
+	EvpnPrefix []ManagedBgpEvpnPrefix   `json:"evpn_prefix,omitempty"`
+	Mup        []ManagedMupRoute        `json:"mup,omitempty"`
 }
 
 func (r *ManagedBgpRoutes) UnmarshalJSON(data []byte) error {
@@ -85,7 +86,7 @@ func (r *ManagedBgpRoutes) Empty() bool {
 	}
 	return len(r.VPN) == 0 && len(r.Unicast) == 0 && len(r.SrPolicy) == 0 &&
 		len(r.EvpnMac) == 0 && len(r.EvpnImet) == 0 && len(r.EvpnEs) == 0 &&
-		len(r.EvpnAd) == 0 && len(r.Mup) == 0
+		len(r.EvpnAd) == 0 && len(r.EvpnPrefix) == 0 && len(r.Mup) == 0
 }
 
 type ManagedBgpVpnRoute struct {
@@ -217,6 +218,30 @@ func (r *ManagedBgpEvpnAd) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type ManagedBgpEvpnPrefix struct {
+	RD               string   `json:"rd"`
+	RouteTargets     []string `json:"route_targets,omitempty"`
+	ESI              string   `json:"esi,omitempty"`
+	EthernetTag      uint32   `json:"ethernet_tag,omitempty"`
+	Prefix           string   `json:"prefix"`
+	GWIPAddr         string   `json:"gw_ip_addr,omitempty"`
+	SID              string   `json:"sid,omitempty"`
+	NextHop          string   `json:"next_hop"`
+	Color            uint32   `json:"color,omitempty"`
+	RouterMAC        string   `json:"router_mac,omitempty"`
+	EndpointBehavior uint16   `json:"endpoint_behavior,omitempty"`
+}
+
+func (r *ManagedBgpEvpnPrefix) UnmarshalJSON(data []byte) error {
+	type plain ManagedBgpEvpnPrefix
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("runtime_bgp_routes.evpn_prefix: %w (a newer vinberod may have written it)", err)
+	}
+	*r = ManagedBgpEvpnPrefix(v)
+	return nil
+}
+
 // RuntimeSrPolicies returns a deep copy of saved local SR Policies.
 func (m *ResourceManager) RuntimeSrPolicies() []ManagedSrPolicy {
 	m.mu.RLock()
@@ -336,6 +361,13 @@ func cloneBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 			out.EvpnAd[i] = r
 		}
 	}
+	if len(in.EvpnPrefix) > 0 {
+		out.EvpnPrefix = make([]ManagedBgpEvpnPrefix, len(in.EvpnPrefix))
+		for i, r := range in.EvpnPrefix {
+			r.RouteTargets = slices.Clone(r.RouteTargets)
+			out.EvpnPrefix[i] = r
+		}
+	}
 	return out
 }
 
@@ -364,6 +396,9 @@ func normalizeBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 	})
 	slices.SortFunc(c.EvpnAd, func(a, b ManagedBgpEvpnAd) int {
 		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.ESI, b.ESI), cmp.Compare(a.EthernetTag, b.EthernetTag))
+	})
+	slices.SortFunc(c.EvpnPrefix, func(a, b ManagedBgpEvpnPrefix) int {
+		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.EthernetTag, b.EthernetTag), cmp.Compare(a.Prefix, b.Prefix))
 	})
 	slices.SortFunc(c.Mup, compareMupRoute)
 	return c

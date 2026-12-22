@@ -110,7 +110,7 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 	}
 	dropped := make(map[netip.Addr]struct{})
 	for prefix, entry := range entries {
-		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 {
+		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 && entry.Action != endpointActionDT46 {
 			continue
 		}
 		r.retain(inv, prefix, entry, dropped)
@@ -209,7 +209,7 @@ func (r *RetainedSIDs) serviceSIDs() (map[netip.Addr]retainedSID, error) {
 	}
 	out := make(map[netip.Addr]retainedSID)
 	for prefix, entry := range entries {
-		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 {
+		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 && entry.Action != endpointActionDT46 {
 			continue
 		}
 		owner, found, err := r.inv.GetSidFunctionOwner(prefix)

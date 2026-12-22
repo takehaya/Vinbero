@@ -266,7 +266,7 @@ func initBGPControlPlane(
 	// nothing for a name to separate them from.
 	bc.advertiser = bc.session.AsProducer(gobgp.ProducerOperator)
 	bc.srPolicyAdv = bc.session
-	bc.evpnAdv = bc.session
+	bc.evpnAdv = bc.session.AsEVPNProducer(gobgp.ProducerOperator)
 	bc.mupAdv = bc.session
 	// applier holds the SR Policy table SrPolicyService also drives, so it is
 	// shared via NewServer below: BGP-received and operator-defined policies
@@ -316,6 +316,7 @@ func initBGPControlPlane(
 			bc.exporter.SetRetainedSIDs(bc.retainedSIDs)
 		}
 		bc.exporter.SetServiceSIDRecords(bc.serviceSIDRecords)
+		bc.exporter.SetEVPNPrefixAdvertiser(bc.session.AsProducer(gobgp.ProducerExport))
 		// Assign server.VrfExporter only when exporter is non-nil so no typed
 		// nil leaks into the interface and VrfBgpServer's nil check holds.
 		bc.vrfExp = bc.exporter
@@ -456,6 +457,16 @@ func buildDaemonCplaneManager(
 		RetryForwardingCleanup: bc.applier.RetryMUPOwnedCleanup,
 		ResolveInputTarget: func(ev bgp.RouteEvent) (string, uint16, bool) {
 			if ev.EVPN != nil {
+				if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
+					targets := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs)
+					if len(targets) == 0 {
+						return "", 0, false
+					}
+					if targets[0].ID == vrf.GlobalVRFID && vrfBgpMgr.EmptyForFamily(ev.Family) {
+						return "", 0, true
+					}
+					return targets[0].Name, 0, true
+				}
 				return vrfBgpMgr.MatchImportForFamily(ev.EVPN.RTs, ev.Family)
 			}
 			if ev.MUP != nil {
@@ -979,6 +990,7 @@ func startBGPRuntime(
 	// that import it; another tenant's route for the same prefix is still the
 	// applier's.
 	routeDemux.SetVPNImportResolver(bc.applier.ImportVRFs)
+	routeDemux.SetEVPNL3ImportResolver(bc.applier.ImportVRFsForEVPNL3)
 	if _, err := routeDemux.RegisterBuiltin("applier", nil, bc.applier.Apply); err != nil {
 		return nil, fmt.Errorf("register BGP applier: %w", err)
 	}
@@ -1886,6 +1898,17 @@ func configToBinding(b config.VrfBindingConfig) (vrfbgp.Binding, error) {
 	if err != nil {
 		return vrfbgp.Binding{}, err
 	}
+	var evpnRT5 vrfbgp.EVPNRT5Config
+	if b.EVPNRT5 != nil {
+		evpnRT5, err = vrfbgp.ParseEVPNRT5Config(vrfbgp.EVPNRT5Config{
+			Enabled:   b.EVPNRT5.Enabled,
+			UseDT46:   b.EVPNRT5.UseDT46,
+			RouterMAC: b.EVPNRT5.RouterMAC,
+		})
+		if err != nil {
+			return vrfbgp.Binding{}, err
+		}
+	}
 	return vrfbgp.Binding{
 		VRFName:             b.VRFName,
 		RD:                  b.RD,
@@ -1897,6 +1920,7 @@ func configToBinding(b config.VrfBindingConfig) (vrfbgp.Binding, error) {
 		Families:            fams,
 		MupGTP4SourcePrefix: mupSrc,
 		EndpointBehavior:    behavior,
+		EVPNRT5:             evpnRT5,
 	}, nil
 }
 

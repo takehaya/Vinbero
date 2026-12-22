@@ -72,6 +72,12 @@ const (
 	// BgpRouteServiceBgpWithdrawEvpnAdProcedure is the fully-qualified name of the BgpRouteService's
 	// BgpWithdrawEvpnAd RPC.
 	BgpRouteServiceBgpWithdrawEvpnAdProcedure = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnAd"
+	// BgpRouteServiceBgpAdvertiseEvpnPrefixProcedure is the fully-qualified name of the
+	// BgpRouteService's BgpAdvertiseEvpnPrefix RPC.
+	BgpRouteServiceBgpAdvertiseEvpnPrefixProcedure = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnPrefix"
+	// BgpRouteServiceBgpWithdrawEvpnPrefixProcedure is the fully-qualified name of the
+	// BgpRouteService's BgpWithdrawEvpnPrefix RPC.
+	BgpRouteServiceBgpWithdrawEvpnPrefixProcedure = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnPrefix"
 	// BgpRouteServiceBgpAdvertiseMupProcedure is the fully-qualified name of the BgpRouteService's
 	// BgpAdvertiseMup RPC.
 	BgpRouteServiceBgpAdvertiseMupProcedure = "/vinbero.v1.BgpRouteService/BgpAdvertiseMup"
@@ -82,22 +88,24 @@ const (
 
 // These variables are the protoreflect.Descriptor objects for the RPCs defined in this package.
 var (
-	bgpRouteServiceServiceDescriptor                    = v1.File_vinbero_v1_bgp_route_proto.Services().ByName("BgpRouteService")
-	bgpRouteServiceBgpAdvertiseVpnMethodDescriptor      = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseVpn")
-	bgpRouteServiceBgpAdvertiseUnicastMethodDescriptor  = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseUnicast")
-	bgpRouteServiceBgpWithdrawMethodDescriptor          = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdraw")
-	bgpRouteServiceBgpAdvertiseSrPolicyMethodDescriptor = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseSrPolicy")
-	bgpRouteServiceBgpWithdrawSrPolicyMethodDescriptor  = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawSrPolicy")
-	bgpRouteServiceBgpAdvertiseEvpnMacMethodDescriptor  = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnMac")
-	bgpRouteServiceBgpWithdrawEvpnMacMethodDescriptor   = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnMac")
-	bgpRouteServiceBgpAdvertiseEvpnImetMethodDescriptor = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnImet")
-	bgpRouteServiceBgpWithdrawEvpnImetMethodDescriptor  = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnImet")
-	bgpRouteServiceBgpAdvertiseEvpnEsMethodDescriptor   = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnEs")
-	bgpRouteServiceBgpWithdrawEvpnEsMethodDescriptor    = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnEs")
-	bgpRouteServiceBgpAdvertiseEvpnAdMethodDescriptor   = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnAd")
-	bgpRouteServiceBgpWithdrawEvpnAdMethodDescriptor    = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnAd")
-	bgpRouteServiceBgpAdvertiseMupMethodDescriptor      = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseMup")
-	bgpRouteServiceBgpWithdrawMupMethodDescriptor       = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawMup")
+	bgpRouteServiceServiceDescriptor                      = v1.File_vinbero_v1_bgp_route_proto.Services().ByName("BgpRouteService")
+	bgpRouteServiceBgpAdvertiseVpnMethodDescriptor        = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseVpn")
+	bgpRouteServiceBgpAdvertiseUnicastMethodDescriptor    = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseUnicast")
+	bgpRouteServiceBgpWithdrawMethodDescriptor            = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdraw")
+	bgpRouteServiceBgpAdvertiseSrPolicyMethodDescriptor   = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseSrPolicy")
+	bgpRouteServiceBgpWithdrawSrPolicyMethodDescriptor    = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawSrPolicy")
+	bgpRouteServiceBgpAdvertiseEvpnMacMethodDescriptor    = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnMac")
+	bgpRouteServiceBgpWithdrawEvpnMacMethodDescriptor     = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnMac")
+	bgpRouteServiceBgpAdvertiseEvpnImetMethodDescriptor   = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnImet")
+	bgpRouteServiceBgpWithdrawEvpnImetMethodDescriptor    = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnImet")
+	bgpRouteServiceBgpAdvertiseEvpnEsMethodDescriptor     = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnEs")
+	bgpRouteServiceBgpWithdrawEvpnEsMethodDescriptor      = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnEs")
+	bgpRouteServiceBgpAdvertiseEvpnAdMethodDescriptor     = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnAd")
+	bgpRouteServiceBgpWithdrawEvpnAdMethodDescriptor      = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnAd")
+	bgpRouteServiceBgpAdvertiseEvpnPrefixMethodDescriptor = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseEvpnPrefix")
+	bgpRouteServiceBgpWithdrawEvpnPrefixMethodDescriptor  = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawEvpnPrefix")
+	bgpRouteServiceBgpAdvertiseMupMethodDescriptor        = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpAdvertiseMup")
+	bgpRouteServiceBgpWithdrawMupMethodDescriptor         = bgpRouteServiceServiceDescriptor.Methods().ByName("BgpWithdrawMup")
 )
 
 // BgpRouteServiceClient is a client for the vinbero.v1.BgpRouteService service.
@@ -115,6 +123,8 @@ type BgpRouteServiceClient interface {
 	BgpWithdrawEvpnEs(context.Context, *connect.Request[v1.BgpWithdrawEvpnEsRequest]) (*connect.Response[v1.BgpWithdrawEvpnEsResponse], error)
 	BgpAdvertiseEvpnAd(context.Context, *connect.Request[v1.BgpAdvertiseEvpnAdRequest]) (*connect.Response[v1.BgpAdvertiseEvpnAdResponse], error)
 	BgpWithdrawEvpnAd(context.Context, *connect.Request[v1.BgpWithdrawEvpnAdRequest]) (*connect.Response[v1.BgpWithdrawEvpnAdResponse], error)
+	BgpAdvertiseEvpnPrefix(context.Context, *connect.Request[v1.BgpAdvertiseEvpnPrefixRequest]) (*connect.Response[v1.BgpAdvertiseEvpnPrefixResponse], error)
+	BgpWithdrawEvpnPrefix(context.Context, *connect.Request[v1.BgpWithdrawEvpnPrefixRequest]) (*connect.Response[v1.BgpWithdrawEvpnPrefixResponse], error)
 	BgpAdvertiseMup(context.Context, *connect.Request[v1.BgpAdvertiseMupRequest]) (*connect.Response[v1.BgpAdvertiseMupResponse], error)
 	BgpWithdrawMup(context.Context, *connect.Request[v1.BgpWithdrawMupRequest]) (*connect.Response[v1.BgpWithdrawMupResponse], error)
 }
@@ -207,6 +217,18 @@ func NewBgpRouteServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(bgpRouteServiceBgpWithdrawEvpnAdMethodDescriptor),
 			connect.WithClientOptions(opts...),
 		),
+		bgpAdvertiseEvpnPrefix: connect.NewClient[v1.BgpAdvertiseEvpnPrefixRequest, v1.BgpAdvertiseEvpnPrefixResponse](
+			httpClient,
+			baseURL+BgpRouteServiceBgpAdvertiseEvpnPrefixProcedure,
+			connect.WithSchema(bgpRouteServiceBgpAdvertiseEvpnPrefixMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		bgpWithdrawEvpnPrefix: connect.NewClient[v1.BgpWithdrawEvpnPrefixRequest, v1.BgpWithdrawEvpnPrefixResponse](
+			httpClient,
+			baseURL+BgpRouteServiceBgpWithdrawEvpnPrefixProcedure,
+			connect.WithSchema(bgpRouteServiceBgpWithdrawEvpnPrefixMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
 		bgpAdvertiseMup: connect.NewClient[v1.BgpAdvertiseMupRequest, v1.BgpAdvertiseMupResponse](
 			httpClient,
 			baseURL+BgpRouteServiceBgpAdvertiseMupProcedure,
@@ -224,21 +246,23 @@ func NewBgpRouteServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 
 // bgpRouteServiceClient implements BgpRouteServiceClient.
 type bgpRouteServiceClient struct {
-	bgpAdvertiseVpn      *connect.Client[v1.BgpAdvertiseVpnRequest, v1.BgpAdvertiseVpnResponse]
-	bgpAdvertiseUnicast  *connect.Client[v1.BgpAdvertiseUnicastRequest, v1.BgpAdvertiseUnicastResponse]
-	bgpWithdraw          *connect.Client[v1.BgpWithdrawRequest, v1.BgpWithdrawResponse]
-	bgpAdvertiseSrPolicy *connect.Client[v1.BgpAdvertiseSrPolicyRequest, v1.BgpAdvertiseSrPolicyResponse]
-	bgpWithdrawSrPolicy  *connect.Client[v1.BgpWithdrawSrPolicyRequest, v1.BgpWithdrawSrPolicyResponse]
-	bgpAdvertiseEvpnMac  *connect.Client[v1.BgpAdvertiseEvpnMacRequest, v1.BgpAdvertiseEvpnMacResponse]
-	bgpWithdrawEvpnMac   *connect.Client[v1.BgpWithdrawEvpnMacRequest, v1.BgpWithdrawEvpnMacResponse]
-	bgpAdvertiseEvpnImet *connect.Client[v1.BgpAdvertiseEvpnImetRequest, v1.BgpAdvertiseEvpnImetResponse]
-	bgpWithdrawEvpnImet  *connect.Client[v1.BgpWithdrawEvpnImetRequest, v1.BgpWithdrawEvpnImetResponse]
-	bgpAdvertiseEvpnEs   *connect.Client[v1.BgpAdvertiseEvpnEsRequest, v1.BgpAdvertiseEvpnEsResponse]
-	bgpWithdrawEvpnEs    *connect.Client[v1.BgpWithdrawEvpnEsRequest, v1.BgpWithdrawEvpnEsResponse]
-	bgpAdvertiseEvpnAd   *connect.Client[v1.BgpAdvertiseEvpnAdRequest, v1.BgpAdvertiseEvpnAdResponse]
-	bgpWithdrawEvpnAd    *connect.Client[v1.BgpWithdrawEvpnAdRequest, v1.BgpWithdrawEvpnAdResponse]
-	bgpAdvertiseMup      *connect.Client[v1.BgpAdvertiseMupRequest, v1.BgpAdvertiseMupResponse]
-	bgpWithdrawMup       *connect.Client[v1.BgpWithdrawMupRequest, v1.BgpWithdrawMupResponse]
+	bgpAdvertiseVpn        *connect.Client[v1.BgpAdvertiseVpnRequest, v1.BgpAdvertiseVpnResponse]
+	bgpAdvertiseUnicast    *connect.Client[v1.BgpAdvertiseUnicastRequest, v1.BgpAdvertiseUnicastResponse]
+	bgpWithdraw            *connect.Client[v1.BgpWithdrawRequest, v1.BgpWithdrawResponse]
+	bgpAdvertiseSrPolicy   *connect.Client[v1.BgpAdvertiseSrPolicyRequest, v1.BgpAdvertiseSrPolicyResponse]
+	bgpWithdrawSrPolicy    *connect.Client[v1.BgpWithdrawSrPolicyRequest, v1.BgpWithdrawSrPolicyResponse]
+	bgpAdvertiseEvpnMac    *connect.Client[v1.BgpAdvertiseEvpnMacRequest, v1.BgpAdvertiseEvpnMacResponse]
+	bgpWithdrawEvpnMac     *connect.Client[v1.BgpWithdrawEvpnMacRequest, v1.BgpWithdrawEvpnMacResponse]
+	bgpAdvertiseEvpnImet   *connect.Client[v1.BgpAdvertiseEvpnImetRequest, v1.BgpAdvertiseEvpnImetResponse]
+	bgpWithdrawEvpnImet    *connect.Client[v1.BgpWithdrawEvpnImetRequest, v1.BgpWithdrawEvpnImetResponse]
+	bgpAdvertiseEvpnEs     *connect.Client[v1.BgpAdvertiseEvpnEsRequest, v1.BgpAdvertiseEvpnEsResponse]
+	bgpWithdrawEvpnEs      *connect.Client[v1.BgpWithdrawEvpnEsRequest, v1.BgpWithdrawEvpnEsResponse]
+	bgpAdvertiseEvpnAd     *connect.Client[v1.BgpAdvertiseEvpnAdRequest, v1.BgpAdvertiseEvpnAdResponse]
+	bgpWithdrawEvpnAd      *connect.Client[v1.BgpWithdrawEvpnAdRequest, v1.BgpWithdrawEvpnAdResponse]
+	bgpAdvertiseEvpnPrefix *connect.Client[v1.BgpAdvertiseEvpnPrefixRequest, v1.BgpAdvertiseEvpnPrefixResponse]
+	bgpWithdrawEvpnPrefix  *connect.Client[v1.BgpWithdrawEvpnPrefixRequest, v1.BgpWithdrawEvpnPrefixResponse]
+	bgpAdvertiseMup        *connect.Client[v1.BgpAdvertiseMupRequest, v1.BgpAdvertiseMupResponse]
+	bgpWithdrawMup         *connect.Client[v1.BgpWithdrawMupRequest, v1.BgpWithdrawMupResponse]
 }
 
 // BgpAdvertiseVpn calls vinbero.v1.BgpRouteService.BgpAdvertiseVpn.
@@ -306,6 +330,16 @@ func (c *bgpRouteServiceClient) BgpWithdrawEvpnAd(ctx context.Context, req *conn
 	return c.bgpWithdrawEvpnAd.CallUnary(ctx, req)
 }
 
+// BgpAdvertiseEvpnPrefix calls vinbero.v1.BgpRouteService.BgpAdvertiseEvpnPrefix.
+func (c *bgpRouteServiceClient) BgpAdvertiseEvpnPrefix(ctx context.Context, req *connect.Request[v1.BgpAdvertiseEvpnPrefixRequest]) (*connect.Response[v1.BgpAdvertiseEvpnPrefixResponse], error) {
+	return c.bgpAdvertiseEvpnPrefix.CallUnary(ctx, req)
+}
+
+// BgpWithdrawEvpnPrefix calls vinbero.v1.BgpRouteService.BgpWithdrawEvpnPrefix.
+func (c *bgpRouteServiceClient) BgpWithdrawEvpnPrefix(ctx context.Context, req *connect.Request[v1.BgpWithdrawEvpnPrefixRequest]) (*connect.Response[v1.BgpWithdrawEvpnPrefixResponse], error) {
+	return c.bgpWithdrawEvpnPrefix.CallUnary(ctx, req)
+}
+
 // BgpAdvertiseMup calls vinbero.v1.BgpRouteService.BgpAdvertiseMup.
 func (c *bgpRouteServiceClient) BgpAdvertiseMup(ctx context.Context, req *connect.Request[v1.BgpAdvertiseMupRequest]) (*connect.Response[v1.BgpAdvertiseMupResponse], error) {
 	return c.bgpAdvertiseMup.CallUnary(ctx, req)
@@ -331,6 +365,8 @@ type BgpRouteServiceHandler interface {
 	BgpWithdrawEvpnEs(context.Context, *connect.Request[v1.BgpWithdrawEvpnEsRequest]) (*connect.Response[v1.BgpWithdrawEvpnEsResponse], error)
 	BgpAdvertiseEvpnAd(context.Context, *connect.Request[v1.BgpAdvertiseEvpnAdRequest]) (*connect.Response[v1.BgpAdvertiseEvpnAdResponse], error)
 	BgpWithdrawEvpnAd(context.Context, *connect.Request[v1.BgpWithdrawEvpnAdRequest]) (*connect.Response[v1.BgpWithdrawEvpnAdResponse], error)
+	BgpAdvertiseEvpnPrefix(context.Context, *connect.Request[v1.BgpAdvertiseEvpnPrefixRequest]) (*connect.Response[v1.BgpAdvertiseEvpnPrefixResponse], error)
+	BgpWithdrawEvpnPrefix(context.Context, *connect.Request[v1.BgpWithdrawEvpnPrefixRequest]) (*connect.Response[v1.BgpWithdrawEvpnPrefixResponse], error)
 	BgpAdvertiseMup(context.Context, *connect.Request[v1.BgpAdvertiseMupRequest]) (*connect.Response[v1.BgpAdvertiseMupResponse], error)
 	BgpWithdrawMup(context.Context, *connect.Request[v1.BgpWithdrawMupRequest]) (*connect.Response[v1.BgpWithdrawMupResponse], error)
 }
@@ -419,6 +455,18 @@ func NewBgpRouteServiceHandler(svc BgpRouteServiceHandler, opts ...connect.Handl
 		connect.WithSchema(bgpRouteServiceBgpWithdrawEvpnAdMethodDescriptor),
 		connect.WithHandlerOptions(opts...),
 	)
+	bgpRouteServiceBgpAdvertiseEvpnPrefixHandler := connect.NewUnaryHandler(
+		BgpRouteServiceBgpAdvertiseEvpnPrefixProcedure,
+		svc.BgpAdvertiseEvpnPrefix,
+		connect.WithSchema(bgpRouteServiceBgpAdvertiseEvpnPrefixMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	bgpRouteServiceBgpWithdrawEvpnPrefixHandler := connect.NewUnaryHandler(
+		BgpRouteServiceBgpWithdrawEvpnPrefixProcedure,
+		svc.BgpWithdrawEvpnPrefix,
+		connect.WithSchema(bgpRouteServiceBgpWithdrawEvpnPrefixMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
 	bgpRouteServiceBgpAdvertiseMupHandler := connect.NewUnaryHandler(
 		BgpRouteServiceBgpAdvertiseMupProcedure,
 		svc.BgpAdvertiseMup,
@@ -459,6 +507,10 @@ func NewBgpRouteServiceHandler(svc BgpRouteServiceHandler, opts ...connect.Handl
 			bgpRouteServiceBgpAdvertiseEvpnAdHandler.ServeHTTP(w, r)
 		case BgpRouteServiceBgpWithdrawEvpnAdProcedure:
 			bgpRouteServiceBgpWithdrawEvpnAdHandler.ServeHTTP(w, r)
+		case BgpRouteServiceBgpAdvertiseEvpnPrefixProcedure:
+			bgpRouteServiceBgpAdvertiseEvpnPrefixHandler.ServeHTTP(w, r)
+		case BgpRouteServiceBgpWithdrawEvpnPrefixProcedure:
+			bgpRouteServiceBgpWithdrawEvpnPrefixHandler.ServeHTTP(w, r)
 		case BgpRouteServiceBgpAdvertiseMupProcedure:
 			bgpRouteServiceBgpAdvertiseMupHandler.ServeHTTP(w, r)
 		case BgpRouteServiceBgpWithdrawMupProcedure:
@@ -522,6 +574,14 @@ func (UnimplementedBgpRouteServiceHandler) BgpAdvertiseEvpnAd(context.Context, *
 
 func (UnimplementedBgpRouteServiceHandler) BgpWithdrawEvpnAd(context.Context, *connect.Request[v1.BgpWithdrawEvpnAdRequest]) (*connect.Response[v1.BgpWithdrawEvpnAdResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpRouteService.BgpWithdrawEvpnAd is not implemented"))
+}
+
+func (UnimplementedBgpRouteServiceHandler) BgpAdvertiseEvpnPrefix(context.Context, *connect.Request[v1.BgpAdvertiseEvpnPrefixRequest]) (*connect.Response[v1.BgpAdvertiseEvpnPrefixResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpRouteService.BgpAdvertiseEvpnPrefix is not implemented"))
+}
+
+func (UnimplementedBgpRouteServiceHandler) BgpWithdrawEvpnPrefix(context.Context, *connect.Request[v1.BgpWithdrawEvpnPrefixRequest]) (*connect.Response[v1.BgpWithdrawEvpnPrefixResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpRouteService.BgpWithdrawEvpnPrefix is not implemented"))
 }
 
 func (UnimplementedBgpRouteServiceHandler) BgpAdvertiseMup(context.Context, *connect.Request[v1.BgpAdvertiseMupRequest]) (*connect.Response[v1.BgpAdvertiseMupResponse], error) {

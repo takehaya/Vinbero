@@ -23,6 +23,7 @@ func TestServiceSIDStateStore(t *testing.T) {
 	want := []export.ServiceSIDRecord{
 		{SID: netip.MustParseAddr("fd00:1:1:10::"), VRF: "vrf-a", Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)},
 		{SID: netip.MustParseAddr("fd00:1:1:11::"), VRF: "vrf-a", Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6)},
+		{SID: netip.MustParseAddr("fd00:1:1:14::"), VRF: "vrf-a", Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46)},
 		{SID: netip.MustParseAddr("fd00:1:1:12::"), VRF: "evi100", BdID: 100, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2)},
 		{SID: netip.MustParseAddr("fd00:1:1:13::"), VRF: "evi100", BdID: 100, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M)},
 	}
@@ -40,7 +41,7 @@ func TestServiceSIDStateStore(t *testing.T) {
 	}
 	if err := res.SaveServiceSIDs([]netresource.ManagedServiceSID{
 		{SID: "not-a-sid", VRF: "vrf-a", Behavior: behaviorEndDT4},
-		{SID: "fd00:1:1:12::", VRF: "vrf-a", Behavior: "End.DT46"},
+		{SID: "fd00:1:1:12::", VRF: "vrf-a", Behavior: "End.Unknown"},
 		{SID: "fd00:1:1:13::", VRF: "", Behavior: behaviorEndDT6},
 		{SID: "fd00:1:1:15::", VRF: "evi100", BdID: 0, Behavior: behaviorEndDT2},
 		{SID: "fd00:1:1:14::", VRF: "vrf-b", Behavior: behaviorEndDT6},
