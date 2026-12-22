@@ -1,12 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf/btf"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // parseJSON decodes s as JSON into a map, using json.Number so integer
@@ -325,6 +329,42 @@ func TestEncode_IPv4Typedef(t *testing.T) {
 	}
 }
 
+// A plugin may reach the SDK's byte arrays through more typedefs and
+// qualifiers. Registration accepts them, and the encoder takes the same
+// strings for them as for the SDK's own types.
+func TestEncode_SDKTypesThroughTypedefs(t *testing.T) {
+	octet := &btf.Typedef{Name: "octet", Type: &btf.Const{Type: &btf.Typedef{Name: "__u8", Type: u8Type()}}}
+	chain := func(name string, n uint32) *btf.Typedef {
+		return &btf.Typedef{Name: name, Type: &btf.Typedef{Name: "raw", Type: &btf.Array{Type: octet, Nelems: n}}}
+	}
+	prefix := &btf.Struct{Name: "vinbero_ipv4_prefix_t", Size: 8, Members: []btf.Member{
+		{Name: "prefix_len", Type: octet},
+		{Name: "addr", Type: chain("vinbero_ipv4_t", 4), Offset: 32},
+	}}
+	s := &btf.Struct{Name: "aux", Size: 24, Members: []btf.Member{
+		{Name: "src", Type: chain("vinbero_ipv4_t", 4)},
+		{Name: "mac", Type: chain("vinbero_mac_t", 6), Offset: 32},
+		{Name: "net", Type: prefix, Offset: 96},
+		{Name: "key", Type: &btf.Array{Type: octet, Nelems: 2}, Offset: 160},
+	}}
+	if err := bpf.ValidatePluginAuxLayout(s); err != nil {
+		t.Fatalf("registration refuses the layout: %v", err)
+	}
+	want := []byte{10, 0, 0, 1, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0, 0, 24, 0, 0, 0, 10, 1, 2, 0, 0xbe, 0xef, 0, 0}
+	for _, js := range []string{
+		`{"src":"10.0.0.1","mac":"aa:bb:cc:dd:ee:ff","net":"10.1.2.0/24","key":"beef"}`,
+		`{"src":[10,0,0,1],"mac":"aabbccddeeff","net":{"prefix_len":24,"addr":"10.1.2.0"},"key":[190,239]}`,
+	} {
+		buf, err := EncodePluginAux(s, parseJSON(t, js))
+		if err != nil {
+			t.Fatalf("%s: %v", js, err)
+		}
+		if !slices.Equal(buf, want) {
+			t.Errorf("%s: got %x, want %x", js, buf, want)
+		}
+	}
+}
+
 func TestEncode_IPv6Typedef(t *testing.T) {
 	s := &btf.Struct{
 		Name:    "aux",
@@ -423,5 +463,123 @@ func TestEncode_PrefixInvalid(t *testing.T) {
 	_, err := EncodePluginAux(s, parseJSON(t, `{"net":"10.0.0.0/40"}`))
 	if err == nil {
 		t.Fatal("expected prefix-length error")
+	}
+}
+
+// A type that refers to itself is refused. Walking it would overflow the
+// stack, which ends the process and not only the request.
+func TestEncode_SelfReferringType(t *testing.T) {
+	self := &btf.Typedef{Name: "self"}
+	self.Type = self
+	s := &btf.Struct{Name: "p_aux", Size: 4, Members: []btf.Member{{Name: "f", Type: self}}}
+	if _, err := EncodePluginAux(s, parseJSON(t, `{"f": 1}`)); err == nil {
+		t.Error("accepted a typedef of itself")
+	}
+}
+
+// A struct named like the SDK's prefix but with a shorter addr is refused. The
+// encoder writes a whole address, which would run over the next field.
+func TestEncode_PrefixStructOfAnotherShape(t *testing.T) {
+	short := &btf.Struct{Name: "vinbero_ipv6_prefix_t", Size: 16, Members: []btf.Member{
+		{Name: "prefix_len", Type: u8Type()},
+		{Name: "addr", Type: &btf.Array{Type: u8Type(), Nelems: 8}, Offset: 64},
+	}}
+	s := &btf.Struct{Name: "p_aux", Size: 24, Members: []btf.Member{
+		{Name: "net", Type: short},
+		{Name: "limit", Type: u64Type(), Offset: 128},
+	}}
+	if buf, err := EncodePluginAux(s, parseJSON(t, `{"net": "fc00::1/128"}`)); err == nil {
+		t.Errorf("encoded %x; the address runs over limit", buf)
+	}
+}
+
+// A prefix member that starts inside a byte is refused. Written from the
+// byte before it, addr at bit 4 overwrote prefix_len.
+func TestEncode_PrefixMemberInsideAByte(t *testing.T) {
+	for _, js := range []string{`{"net": "10.1.2.3/24"}`, `{"net": {"prefix_len": 24, "addr": "0a010203"}}`} {
+		for name, members := range map[string][]btf.Member{
+			"addr": {{Name: "prefix_len", Type: u8Type()},
+				{Name: "addr", Type: &btf.Array{Type: u8Type(), Nelems: 4}, Offset: 4}},
+			"prefix_len": {{Name: "prefix_len", Type: u8Type(), Offset: 4},
+				{Name: "addr", Type: &btf.Array{Type: u8Type(), Nelems: 4}, Offset: 32}},
+		} {
+			prefix := &btf.Struct{Name: "vinbero_ipv4_prefix_t", Size: 8, Members: members}
+			s := &btf.Struct{Name: "p_aux", Size: 8, Members: []btf.Member{{Name: "net", Type: prefix}}}
+			payload := parseJSON(t, js)
+			if buf, err := EncodePluginAux(s, payload); err == nil {
+				t.Errorf("%s inside a byte, %s: encoded %x", name, js, buf)
+			}
+			// The encoder refuses it as well, without the registration check.
+			buf := make([]byte, 8)
+			if err := encodeType(buf, 0, prefix, payload["net"]); err == nil {
+				t.Errorf("%s inside a byte, %s: encodeType wrote %x", name, js, buf)
+			}
+		}
+	}
+}
+
+// Every kind of field reports a member past the end of the buffer instead of
+// panicking.
+func TestEncodeTypePastTheEnd(t *testing.T) {
+	for name, c := range map[string]struct {
+		t   btf.Type
+		val any
+	}{
+		"int":         {u32Type(), json.Number("1")},
+		"u8 array":    {&btf.Array{Type: u8Type(), Nelems: 4}, "01020304"},
+		"mac":         {macTypedef(), "aa:bb:cc:dd:ee:ff"},
+		"mac hex":     {macTypedef(), "aabbccddeeff"},
+		"ipv4":        {ipv4Typedef(), "10.0.0.1"},
+		"ipv6":        {ipv6Typedef(), "fc00::1"},
+		"ipv4 prefix": {ipv4PrefixStruct(), "10.0.0.0/8"},
+		"ipv6 prefix": {ipv6PrefixStruct(), "fc00::/7"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, off := range []uint32{30, 1 << 20} {
+				if err := encodeType(make([]byte, 32), off, c.t, c.val); err == nil {
+					t.Errorf("offset %d: no error", off)
+				}
+			}
+		})
+	}
+}
+
+// The object form of a prefix needs what the string form always has: both
+// fields, and a length within the address. A length of 129 matches nothing and
+// a missing one matches everything, so either turns a filter into something
+// else than what was written. Its addr is checked as a field of the address
+// type is, which takes an IPv4-mapped IPv6 address the string form refuses.
+func TestEncode_PrefixObject(t *testing.T) {
+	for _, c := range []struct {
+		prefix *btf.Struct
+		js     string
+		same   string // the string form that encodes alike; empty if refused
+	}{
+		{ipv6PrefixStruct(), `{"prefix_len": 32, "addr": "fc00:12::"}`, "fc00:12::/32"},
+		{ipv6PrefixStruct(), `{"prefix_len": 128, "addr": "fc00::1"}`, "fc00::1/128"},
+		{ipv6PrefixStruct(), `{"prefix_len": 0, "addr": "::"}`, "::/0"},
+		{ipv6PrefixStruct(), `{"prefix_len": "0x40", "addr": "fc00::"}`, "fc00::/64"},
+		{ipv4PrefixStruct(), `{"prefix_len": 32, "addr": "10.0.0.1"}`, "10.0.0.1/32"},
+		{ipv6PrefixStruct(), `{"prefix_len": 129, "addr": "fc00:12::"}`, ""},
+		{ipv6PrefixStruct(), `{"prefix_len": -1, "addr": "fc00:12::"}`, ""},
+		{ipv4PrefixStruct(), `{"prefix_len": 33, "addr": "10.0.0.1"}`, ""},
+		{ipv4PrefixStruct(), `{"prefix_len": "33", "addr": "10.0.0.1"}`, ""},
+		{ipv6PrefixStruct(), `{"addr": "fc00:12::"}`, ""},
+		{ipv6PrefixStruct(), `{"prefix_len": 32}`, ""},
+		{ipv6PrefixStruct(), `{"prefix_len": null, "addr": "fc00:12::"}`, ""},
+		{ipv6PrefixStruct(), `{}`, ""},
+	} {
+		s := &btf.Struct{Name: "p_aux", Size: c.prefix.Size, Members: []btf.Member{{Name: "net", Type: c.prefix}}}
+		got, err := EncodePluginAux(s, parseJSON(t, `{"net": `+c.js+`}`))
+		if c.same == "" {
+			if err == nil {
+				t.Errorf("%s %s: encoded as %x", c.prefix.Name, c.js, got)
+			}
+			continue
+		}
+		want, wantErr := EncodePluginAux(s, parseJSON(t, `{"net": "`+c.same+`"}`))
+		if err != nil || wantErr != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: got %x, %v; %s gives %x, %v", c.js, got, err, c.same, want, wantErr)
+		}
 	}
 }

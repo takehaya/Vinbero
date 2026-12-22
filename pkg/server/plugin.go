@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -86,6 +85,11 @@ type PluginServer struct {
 	// slotWritten is set by load just before it changes the slot, for
 	// registerRecorded, which clears it. Guarded by slotMu.
 	slotWritten bool
+	// registerMu keeps PluginRegister to one ELF at a time, from parsing to
+	// loading, so that the memory it may take (LoadPluginCollectionSpec) is
+	// not multiplied by concurrent requests. It is taken before slotMu, which
+	// is not held while the ELF is parsed.
+	registerMu sync.Mutex
 	// loadFn is load; tests replace it to fail or to stand in for the kernel.
 	loadFn func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error
 
@@ -360,6 +364,8 @@ func (s *PluginServer) PluginRegister(
 	if err := bpf.ValidatePluginSlot(msg.MapType, msg.Index); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
 	}
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
 	spec, err := s.prepare(msg)
 	if err != nil {
 		return nil, err
@@ -456,7 +462,7 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(msg.BpfElf))
+	spec, err := bpf.LoadPluginCollectionSpec(msg.BpfElf)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to parse BPF ELF: %w", err))
 	}

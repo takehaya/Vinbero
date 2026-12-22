@@ -141,6 +141,33 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 # exit 0 = OK, 1 = 契約違反, 2 = ファイル/パースエラー、または --type の値が不正
 ```
 
+サーバーと `plugin validate` は、ELF を parser に渡す前に大きさを調べます (`pkg/bpf/plugin_elf.go::LoadPluginCollectionSpec`)。parser は section header や BTF が宣言する大きさのとおりにメモリを確保するので、数 KB の ELF でも daemon を out of memory で終了させられるためです。次の上限を超える ELF は拒否します。
+
+| 対象 | 上限 |
+|---|---|
+| ELF ファイル | 4 MiB |
+| 全 section の宣言サイズの合計 (`.bss` を含む)、`.kconfig` の変数の合計 | 16 MiB |
+| `.BTF` | 512 KiB |
+| `.maps` | 1 MiB |
+| section の数 | 512 |
+| `.kconfig` の変数の数 | 1024 |
+| `.kconfig` の変数の名前 (1 個あたり、kernel の symbol 名と同じ) | 512 byte |
+| parser が参照のたびに複製するものの合計 (展開後の大きさ) | 128 MiB |
+| parser が名前で引く symbol と `.kconfig` の変数名の合計 ((relocation と命令の数) × 最も長い symbol 名、relocation の数 × `.kconfig` の変数名の合計) | 4 GiB |
+
+複製されるのは、section・symbol・型の名前、`.BTF.ext` の見出しごとの section 名、CO-RE の access string、program ごとのコード、グローバル変数ごとの型です。parser が変数にしない `static` や hidden の変数は数えません。section と symbol の名前は最も長いもの、型の名前、`.BTF.ext` の section 名と CO-RE の access string は参照する文字列の長さ、コードは実行可能な section の大きさの合計、型は `.BTF` を展開したときの大きさ (型、member、引数の数から求めます) で見積もります。line info のソース行は 1 回しか複製されないので数えません。parser は relocation ごとと、section の中の関数呼び出し (relocation を持たずに呼び出し先の名前を引きます) ごとに symbol の名前で表を引き、未定義の symbol を読む命令ではその名前を `.kconfig` のすべての変数の名前と比べます。長い名前と多くの relocation を組み合わせた ELF は parser を数十秒から数分止めるので、その積を制限し、`.kconfig` の変数の名前の長さも制限します。relocation の数は `SHT_REL` の section の大きさを 16 byte で、命令の数は実行可能な section の大きさを 8 byte で割って数えます。このため、BTF の大きい ELF ほど置けるグローバル変数は減ります (`.BTF` が 18 KB なら 1 個あたり 60 KB 前後)。
+
+次の ELF も拒否します。
+
+- map の定義が `.maps` に収まらない、または実際より多い line info を宣言している。
+- `.values` を持つ map があるのに、`.maps` の alignment が 0 である (parser は `.values` の長さをこの値で割ります)。
+- データの section (`.data`、`.rodata`、`.bss` など) にある symbol が、global か local かを問わず section の外を指している。
+- debug 情報以外の section を圧縮している。
+- `.BTF`、`.BTF.ext`、`.maps` のどれかが 2 つ以上ある。
+- 64 bit の ELF でない。
+
+付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限の範囲で最も重くなるように作った ELF は、深い型の連鎖でも 16 MiB の relocation でも、それぞれ parse に 250 MB 前後のメモリを使いました。これに上限 128 MiB の複製が加わります。これらを 1 つにまとめた ELF は測っていません。サーバーは登録を 1 件ずつ処理します。
+
 ### 利用可能な共有マップ
 
 プラグインが同名で宣言するとロード時に vinbero の実マップに差し替えられます。マップは **アクセス意図** で 2 カテゴリに分かれ、`vbctl plugin list -v` に分類が表示されます:
@@ -307,8 +334,18 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 | `vinbero_ipv6_t` | `"fc00::1"` | `[16]u8` (network order) |
 | `struct vinbero_ipv4_prefix_t` | `"10.0.0.0/24"` | `{prefix_len u8, _pad[3], addr [4]u8}` |
 | `struct vinbero_ipv6_prefix_t` | `"fc00::/48"` | `{prefix_len u8, _pad[7], addr [16]u8}` |
-| プレーン整数 | `42` または `"0x2a"` | native endian |
-| `__u8[N]` 配列 | `"aabbccdd..."` (hex 短縮) or `[0xaa, 0xbb, ...]` | そのままバイト列 |
+| プレーン整数 | `42` または `"42"` / `"0x2a"` (JSON の数は `1.5e3` や `2.0` のように小数や指数で書いてもよいが、整数をちょうど表すものに限る。field の範囲を超える値は拒否。`__u64` の負の値だけは 2 の補数のまま入る) | native endian |
+| `__u8[N]` 配列 | `"aabbccdd..."` (hex 短縮) or `[170, 187, ...]` / `["0xaa", "0xbb", ...]` | そのままバイト列 |
+
+SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。`addr` は field の型のとおりに書くので、`vinbero_ipv4_t` / `vinbero_ipv6_t` でなく `__u8` の配列で宣言した `addr` には hex で書きます (`"0a000000"`)。
+
+JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。
+
+登録時の検証は `<program>_aux` の型もたどり、次の ELF を拒否します (`pkg/bpf/plugin_aux_layout.go`)。`plugin validate` でも確かめられます。
+
+- 型の入れ子が 32 段を超えるか、型が自分自身を含む。struct、配列、typedef、`const` / `volatile` をそれぞれ 1 段と数えます。
+- member が、それを含む構造体の範囲に収まらない。
+- 上の表の well-known 型と同じ名前の型を、SDK と違う形で定義している。MAC とアドレスの型は同じ長さの `__u8` の配列、prefix の型は `__u8` の `prefix_len` と、アドレスの長さの `__u8` の配列 `addr` が必要です (どちらも bitfield でなく、byte の境界から始まる必要があります。`addr` の位置と padding は問いません)。encoder は名前で型を判別し、アドレス全体を書き込みます。
 
 BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使えます。`plugin_aux_raw` / `plugin_aux_json` / `plugin_aux_index` は 3-way mutually exclusive で、どれも plugin の slot (32..63) の action でだけ受け付けます。
 

@@ -318,7 +318,8 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 //  3. validatePluginMapContents — no `.values` for a shared map, and none
 //     that refer to an unregistered program or a shared map
 //  4. validatePluginMapTypes — BTF map types match shared-map declarations
-//  5. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
+//  5. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax and
+//     its layout is sound
 //  6. checkMapReferences     — maps are loaded by name, from the ELF's own
 //     declarations
 //  7. validatePluginProgram  — epilogue/tail-call, forbidden helpers, exit
@@ -392,7 +393,8 @@ func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, r
 }
 
 // validatePluginAuxType rejects plugin aux structs that would not fit in the
-// plugin_raw variant of sid_aux_entry. The anchor is VINBERO_PLUGIN_AUX_TYPE,
+// plugin_raw variant of sid_aux_entry, or that the JSON encoder could not walk
+// safely (ValidatePluginAuxLayout). The anchor is VINBERO_PLUGIN_AUX_TYPE,
 // which emits a `<program>_aux` BTF struct; plugins without the anchor pass
 // through untouched (they are limited to the plugin_aux_raw hex path, where
 // the 256-byte cap is enforced at the RPC layer instead).
@@ -422,6 +424,9 @@ func validatePluginAuxType(spec *ebpf.CollectionSpec, program string) error {
 				"reduce struct size or split state across multiple SID entries",
 			program, size, SidAuxPluginRawMax,
 		)
+	}
+	if err := ValidatePluginAuxLayout(t); err != nil {
+		return fmt.Errorf("plugin aux type %s_aux: %w", program, err)
 	}
 	return nil
 }

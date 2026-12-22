@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -2025,11 +2024,9 @@ func (s *SidFunctionServer) encodePluginAuxJSON(sidFunc *v1.SidFunction) ([]byte
 		return nil, fmt.Errorf("plugin aux struct is %d bytes, exceeds maximum %d",
 			auxType.Size, bpf.SidAuxPluginRawMax)
 	}
-	dec := json.NewDecoder(strings.NewReader(sidFunc.PluginAuxJson))
-	dec.UseNumber()
-	var payload map[string]any
-	if err := dec.Decode(&payload); err != nil {
-		return nil, fmt.Errorf("plugin_aux_json is not a valid JSON object: %w", err)
+	payload, err := decodePluginAuxJSON(sidFunc.PluginAuxJson)
+	if err != nil {
+		return nil, fmt.Errorf("plugin_aux_json: %w", err)
 	}
 	return EncodePluginAux(auxType, payload)
 }
