@@ -100,6 +100,9 @@ func compareVPNPaths(ka vpnPathKey, a *vpnPath, kb vpnPathKey, b *vpnPath) int {
 	if c := cmp.Compare(ka.etag, kb.etag); c != 0 {
 		return c
 	}
+	if c := cmp.Compare(ka.mac, kb.mac); c != 0 {
+		return c
+	}
 	if c := cmp.Compare(ka.source.Peer.String(), kb.source.Peer.String()); c != 0 {
 		return c
 	}

@@ -120,13 +120,17 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 		ESI:         esiToArray(rt.ESI),
 		RTs:         decodeRouteTargets(p.Attrs),
 		NextHop:     decodeNextHop(p.Attrs),
+		RouterMAC:   decodeRouterMAC(p.Attrs),
+		Color:       decodeColor(p.Attrs),
 	}
 	r.RD = rdString(rt.RD)
 	if len(rt.MacAddress) == 6 {
 		r.MAC = rt.MacAddress.String()
 	}
-	if rt.IPAddress.IsValid() && !rt.IPAddress.IsUnspecified() {
-		r.IPAddr = rt.IPAddress.String()
+	if rt.IPAddress.IsValid() {
+		if ip := rt.IPAddress.Unmap(); !ip.IsUnspecified() {
+			r.IPAddr = ip.String()
+		}
 	}
 	decodeEVPNServiceSID(p, r)
 	// Per RFC 9252 §6.2, MPLS Label2 (when present) carries the transposed

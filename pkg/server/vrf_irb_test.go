@@ -3,12 +3,19 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/vrf"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 type fakeIRBOps struct {
@@ -173,5 +180,262 @@ func TestVrfServer_IRBAttachRollbackOnReconcileError(t *testing.T) {
 	}
 	if v, _ := mgr.Get("evi-100"); v.IRB == nil || !prog.irbEnabled || len(prog.irbGateways) != 1 {
 		t.Errorf("detach teardown rollback failed: v.IRB=%+v enabled=%v gws=%+v", v.IRB, prog.irbEnabled, prog.irbGateways)
+	}
+}
+
+type fakeNeighReg struct {
+	registered   map[int]uint16
+	unregistered []int
+	dumped       []int
+	lastIgnoreIP []netip.Addr
+	lastIgnoreM  net.HardwareAddr
+}
+
+func (f *fakeNeighReg) RegisterSVI(sviIfindex int, bdID uint16, ignoreIPs []netip.Addr, ignoreMAC net.HardwareAddr) {
+	if f.registered == nil {
+		f.registered = make(map[int]uint16)
+	}
+	f.registered[sviIfindex] = bdID
+	f.lastIgnoreIP = ignoreIPs
+	f.lastIgnoreM = ignoreMAC
+}
+
+func (f *fakeNeighReg) UnregisterSVI(sviIfindex int) {
+	delete(f.registered, sviIfindex)
+	f.unregistered = append(f.unregistered, sviIfindex)
+}
+
+func (f *fakeNeighReg) DumpSVI(sviIfindex int) error {
+	f.dumped = append(f.dumped, sviIfindex)
+	return nil
+}
+
+type fakeL3Provider struct {
+	infoByVRF map[string]export.L3IRBExportInfo
+	ensured   []string
+	fallbacks []string
+	released  []string
+}
+
+func (f *fakeL3Provider) EnsureIRBL3SIDs(l3VRFName, fallbackLocator string) (export.L3IRBExportInfo, error) {
+	f.ensured = append(f.ensured, l3VRFName)
+	f.fallbacks = append(f.fallbacks, fallbackLocator)
+	return f.infoByVRF[l3VRFName], nil
+}
+
+func (f *fakeL3Provider) ReleaseIRBL3SIDs(l3VRFName string) {
+	f.released = append(f.released, l3VRFName)
+}
+
+type fakeEvpnIRBExporter struct {
+	setCalls   map[uint16]*export.BDIRBExportConfig
+	clearCalls []uint16
+}
+
+func (f *fakeEvpnIRBExporter) CheckBD(vrfbgp.Binding, uint16) error                 { return nil }
+func (f *fakeEvpnIRBExporter) ApplyBD(vrfbgp.Binding, uint16, uint32) (bool, error) { return true, nil }
+func (f *fakeEvpnIRBExporter) DisableBD(uint16)                                     {}
+func (f *fakeEvpnIRBExporter) SIDsForBD(uint16) []string                            { return nil }
+func (f *fakeEvpnIRBExporter) SetBDIRB(bdID uint16, cfg *export.BDIRBExportConfig) {
+	if f.setCalls == nil {
+		f.setCalls = make(map[uint16]*export.BDIRBExportConfig)
+	}
+	f.setCalls[bdID] = cfg
+}
+func (f *fakeEvpnIRBExporter) ClearBDIRB(bdID uint16) {
+	f.clearCalls = append(f.clearCalls, bdID)
+}
+
+func TestVrfServer_IRBCoordinatorAndNeighWatcherSync(t *testing.T) {
+	vrfBgpMgr := vrfbgp.NewManager()
+	mgr := vrfBgpMgr.VRF()
+	prog := &fakeProgrammer{}
+	irbs := &fakeIRBOps{}
+	var events []string
+	bridges := &fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events}
+	neigh := &fakeNeighReg{}
+	l3Prov := &fakeL3Provider{
+		infoByVRF: map[string]export.L3IRBExportInfo{
+			"tenant-a": {
+				V4SID:       netip.MustParseAddr("fd00:1:1:100::"),
+				V6SID:       netip.MustParseAddr("fd00:1:1:101::"),
+				L3ExportRTs: []string{"65000:200"},
+				Ready:       true,
+			},
+		},
+	}
+	evpnExp := &fakeEvpnIRBExporter{}
+	coord := NewEvpnCoordinator(evpnExp, func(name string) (vrf.Bridge, bool) {
+		v, ok := mgr.Get(name)
+		if !ok || v.Bridge == nil {
+			return vrf.Bridge{}, false
+		}
+		return *v.Bridge, true
+	}, func(int) error { return nil }, zap.NewNop())
+	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, neigh)
+
+	vrfSrv := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, nil, nil, nil)
+	vrfSrv.SetIRBOps(irbs)
+	vrfSrv.SetNeighWatcher(neigh)
+	bgpSrv := NewVrfBgpServer(vrfBgpMgr, nil, coord, nil, nil, nil)
+	ctx := context.Background()
+
+	if _, err := vrfSrv.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}},
+	})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	if _, err := vrfSrv.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb: &v1.VrfIrb{
+			L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00",
+			AnycastIpv4: "10.10.0.1/24", AnycastIpv6: "2001:db8:10::1/64",
+		},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach: %v", err)
+	}
+
+	if neigh.registered[60] != 100 {
+		t.Errorf("NeighWatcher SVI not registered: %+v", neigh.registered)
+	}
+	if len(neigh.lastIgnoreIP) != 2 || neigh.lastIgnoreM.String() != "02:00:00:00:01:00" {
+		t.Errorf("unexpected ignore params: ips=%v mac=%v", neigh.lastIgnoreIP, neigh.lastIgnoreM)
+	}
+	if len(neigh.dumped) != 1 || neigh.dumped[0] != 60 {
+		t.Errorf("expected DumpSVI(60) once Ready=true, got %v", neigh.dumped)
+	}
+	if cfg := evpnExp.setCalls[100]; cfg == nil || !cfg.L3Info.Ready || cfg.RouterMAC != "02:00:00:00:01:00" {
+		t.Errorf("SetBDIRB(100) mismatch: %+v", cfg)
+	}
+
+	// Updating tenant-a's BGP binding triggers SyncIRBForL3VRF -> refreshes evi-100.
+	prevEnsured := len(l3Prov.ensured)
+	if _, err := bgpSrv.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{
+		Bindings: []*v1.VrfBgpBinding{{
+			VrfName: "tenant-a", Rd: "65000:200",
+			Families: map[string]*v1.VrfBgpFamily{
+				string(bgp.FamilyEVPN): {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:200", Direction: "both"}}},
+			},
+		}},
+	})); err != nil {
+		t.Fatalf("VrfBgpBind(tenant-a): %v", err)
+	}
+	if len(l3Prov.ensured) <= prevEnsured {
+		t.Errorf("VrfBgpBind on L3 VRF did not refresh referencing IRB EVI")
+	}
+
+	// Detaching IRB unregisters SVI, clears BDIRB, and releases unused IRB-only L3 SIDs.
+	if _, err := vrfSrv.VrfIrbDetach(ctx, connect.NewRequest(&v1.VrfIrbDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfIrbDetach: %v", err)
+	}
+	if _, still := neigh.registered[60]; still || len(neigh.unregistered) != 1 {
+		t.Errorf("SVI not unregistered on detach: reg=%+v unreg=%v", neigh.registered, neigh.unregistered)
+	}
+	if len(evpnExp.clearCalls) != 1 || evpnExp.clearCalls[0] != 100 {
+		t.Errorf("ClearBDIRB(100) not called: %v", evpnExp.clearCalls)
+	}
+	if len(l3Prov.released) != 1 || l3Prov.released[0] != "tenant-a" {
+		t.Errorf("ReleaseIRBL3SIDs(tenant-a) not called: %v", l3Prov.released)
+	}
+}
+
+func TestVrfBgpBind_FirstEVIBindPassesFallbackLocatorToIRB(t *testing.T) {
+	vrfBgpMgr := vrfbgp.NewManager()
+	mgr := vrfBgpMgr.VRF()
+	prog := &fakeProgrammer{}
+	irbs := &fakeIRBOps{}
+	var events []string
+	bridges := &fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events}
+	neigh := &fakeNeighReg{}
+	l3Prov := &fakeL3Provider{
+		infoByVRF: map[string]export.L3IRBExportInfo{
+			"tenant-a": {
+				V4SID:       netip.MustParseAddr("fd00:1:1:100::"),
+				L3ExportRTs: []string{"65000:200"},
+				Ready:       true,
+			},
+		},
+	}
+	evpnExp := &fakeEvpnIRBExporter{}
+	coord := NewEvpnCoordinator(evpnExp, func(name string) (vrf.Bridge, bool) {
+		v, ok := mgr.Get(name)
+		if !ok || v.Bridge == nil {
+			return vrf.Bridge{}, false
+		}
+		return *v.Bridge, true
+	}, func(int) error { return nil }, zap.NewNop())
+	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, neigh)
+
+	vrfSrv := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, nil, nil, nil)
+	vrfSrv.SetIRBOps(irbs)
+	vrfSrv.SetNeighWatcher(neigh)
+	bgpSrv := NewVrfBgpServer(vrfBgpMgr, nil, coord, nil, nil, nil)
+	ctx := context.Background()
+
+	// Create tenant-a + evi-100 + attach IRB BEFORE evi-100 is bound to BGP.
+	if _, err := vrfSrv.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}},
+	})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	if _, err := vrfSrv.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24"},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach: %v", err)
+	}
+
+	// First-time BGP bind on evi-100 carries DefaultLocator="LOC1"; Enable(b)
+	// runs before Bind(b) and MUST forward "LOC1" as the IRB fallback locator.
+	l3Prov.ensured = nil
+	l3Prov.fallbacks = nil
+	if _, err := bgpSrv.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{
+		Bindings: []*v1.VrfBgpBinding{{
+			VrfName:        "evi-100",
+			Rd:             "65000:100",
+			DefaultLocator: "LOC1",
+			Families: map[string]*v1.VrfBgpFamily{
+				string(bgp.FamilyEVPN): {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:100", Direction: "both"}}},
+			},
+		}},
+	})); err != nil {
+		t.Fatalf("VrfBgpBind(evi-100): %v", err)
+	}
+	if len(l3Prov.fallbacks) == 0 || l3Prov.fallbacks[len(l3Prov.fallbacks)-1] != "LOC1" {
+		t.Fatalf("first EVI bind did not pass DefaultLocator=LOC1 to EnsureIRBL3SIDs: fallbacks=%v", l3Prov.fallbacks)
+	}
+
+	// A refused re-bind of the referenced L3 VRF (e.g. exporter AddVRF fails)
+	// must still run SyncIRBForL3VRF on the error path so IRB L3 SIDs stay in
+	// sync with the restored binding.
+	failingExp := &fakeVrfExporter{addErr: errors.New("exporter rejected re-bind")}
+	bgpSrvFail := NewVrfBgpServer(vrfBgpMgr, failingExp, coord, nil, nil, nil)
+	l3Prov.ensured = nil
+	resp, err := bgpSrvFail.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{
+		Bindings: []*v1.VrfBgpBinding{{
+			VrfName:        "tenant-a",
+			Rd:             "65000:200",
+			DefaultLocator: "LOC1",
+			Redistribute:   []string{"connected"},
+			Families: map[string]*v1.VrfBgpFamily{
+				string(bgp.FamilyEVPN): {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:200", Direction: "both"}}},
+			},
+		}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("expected refused L3 re-bind per-item error, got err=%v errs=%+v", err, resp.Msg.GetErrors())
+	}
+	if len(l3Prov.ensured) == 0 || l3Prov.ensured[len(l3Prov.ensured)-1] != "tenant-a" {
+		t.Fatalf("refused L3 re-bind did not resync referencing IRB EVIs: ensured=%v", l3Prov.ensured)
 	}
 }

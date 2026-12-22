@@ -114,6 +114,10 @@ type vrfState struct {
 	// codepoint. Such a VRF has no v4SID / v6SID: its routes name the
 	// plugin's SID. Nil for the built-in End.DT4 / End.DT6.
 	claimed *claimedState
+	// irbOnly marks an L3 VRF whose End.DT4 / End.DT6 SIDs were minted solely
+	// for Symmetric EVPN IRB Dual-TLV RT2 origination (empty Redistribute,
+	// not registered with RouteWatcher, not indexed in byTable).
+	irbOnly bool
 }
 
 // underlayState tracks the IPv6 unicast underlay prefixes the main routing
@@ -519,12 +523,18 @@ func (e *Exporter) DisableVRF(vrfName string) (uint32, bool) {
 }
 
 func (e *Exporter) disableVRF(vrfName string, policy recordPolicy) (uint32, bool) {
+	table, _, ok := e.disableVRFWithWatch(vrfName, policy)
+	return table, ok
+}
+
+func (e *Exporter) disableVRFWithWatch(vrfName string, policy recordPolicy) (uint32, bool, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st, ok := e.vrfs[vrfName]
 	if !ok {
-		return 0, false
+		return 0, false, false
 	}
+	watched := !st.irbOnly
 	e.setDirtyLocked(vrfName, false)
 	for key := range st.advertised {
 		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
@@ -543,10 +553,12 @@ func (e *Exporter) disableVRF(vrfName string, policy recordPolicy) (uint32, bool
 			e.removeEndpointSID(st.dt46SID, policy)
 		}
 	}
-	delete(e.byTable, st.table)
+	if watched {
+		delete(e.byTable, st.table)
+	}
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
-	return st.table, true
+	return st.table, watched, true
 }
 
 // ActiveServiceSIDs returns the End.DT4 and End.DT6 SIDs currently active for
@@ -582,7 +594,9 @@ func (e *Exporter) forgetVRF(vrfName string) {
 	defer e.mu.Unlock()
 	if st, ok := e.vrfs[vrfName]; ok {
 		e.setDirtyLocked(vrfName, false)
-		delete(e.byTable, st.table)
+		if !st.irbOnly {
+			delete(e.byTable, st.table)
+		}
 		delete(e.vrfs, vrfName)
 	}
 }
@@ -654,7 +668,15 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	// Holding opMu across the remove-then-enable makes this atomic against a
 	// concurrent AddVRF / RemoveVRF for the same VRF.
 	if len(b.Redistribute) == 0 {
+		if e.keepIRBOnlyOnEmptyRedistribute(b) {
+			return nil
+		}
 		e.removeVRFLocked(b.VRFName, dropPersistedRecords)
+		return nil
+	}
+	if promoted, err := e.tryPromoteIRBOnly(b); err != nil {
+		return err
+	} else if promoted {
 		return nil
 	}
 	e.removeVRFLocked(b.VRFName, keepPersistedRecords)
@@ -679,7 +701,7 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 	e.mu.Lock()
 	st, ok := e.vrfs[b.VRFName]
 	e.mu.Unlock()
-	if !ok {
+	if !ok || st.irbOnly {
 		return false
 	}
 	// The SIDs name the VRF object (VRFID). VRFSaved is not compared: a SID
@@ -742,7 +764,7 @@ func (e *Exporter) RemoveVRF(vrfName string) {
 }
 
 func (e *Exporter) removeVRFLocked(vrfName string, policy recordPolicy) {
-	if table, ok := e.disableVRF(vrfName, policy); ok {
+	if table, watched, ok := e.disableVRFWithWatch(vrfName, policy); ok && watched {
 		e.watcher.UnregisterTable(table)
 	}
 }

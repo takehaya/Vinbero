@@ -36,6 +36,9 @@ func (e *Exporter) ExportStats() ([]VRFExportSnapshot, UnderlayExportSnapshot) {
 
 	vrfs := make([]VRFExportSnapshot, 0, len(e.vrfs))
 	for name, st := range e.vrfs {
+		if st.irbOnly {
+			continue
+		}
 		vrfs = append(vrfs, VRFExportSnapshot{
 			VRFName:  name,
 			Prefixes: len(st.advertised) + len(st.evpnRT5Advertised),

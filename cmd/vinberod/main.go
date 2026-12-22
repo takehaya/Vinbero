@@ -146,6 +146,12 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 	}); err != nil {
 		return fmt.Errorf("start FDB watcher: %w", err)
 	}
+	// Every IRB SVI facet is registered before the neighbor watcher starts.
+	if err := vin.StartNeighWatcher(ctx, func(w *netlinkwatch.NeighWatcher) error {
+		return watchIRBFacets(vrfBgpMgr.VRF(), w)
+	}); err != nil {
+		return fmt.Errorf("start Neigh watcher: %w", err)
+	}
 	if err := vin.StartBumRouteWatch(ctx); err != nil {
 		return fmt.Errorf("start xdp BUM route watch: %w", err)
 	}
@@ -350,6 +356,15 @@ func initBGPControlPlane(
 			vin.GetFDBWatcher().DumpBridge,
 			lg,
 		)
+		var l3Provider server.IRBL3SIDProvider
+		if bc.exporter != nil {
+			l3Provider = bc.exporter
+		}
+		var neighReg server.NeighRegistrar
+		if nw := vin.GetNeighWatcher(); nw != nil {
+			neighReg = nw
+		}
+		bc.evpnCoord.SetIRB(vrfBgpMgr.VRF(), vrfBgpMgr, l3Provider, neighReg)
 		bc.evpnES = bc.evpnExporter
 	}
 	reserveSavedServiceSIDs(cfg, vrfBgpMgr, locatorMgr, bc.serviceSIDRecords)
@@ -465,16 +480,15 @@ func buildDaemonCplaneManager(
 		ResolveInputTarget: func(ev bgp.RouteEvent) (string, uint16, bool) {
 			if ev.EVPN != nil {
 				if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
-					targets := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs)
-					if len(targets) == 0 {
-						return "", 0, false
-					}
-					if targets[0].ID == vrf.GlobalVRFID && vrfBgpMgr.EmptyForFamily(ev.Family) {
-						return "", 0, true
-					}
-					return targets[0].Name, 0, true
+					return resolveEVPNL3InputTarget(vrfBgpMgr, ev)
 				}
-				return vrfBgpMgr.MatchImportForFamily(ev.EVPN.RTs, ev.Family)
+				if name, bdID, ok := vrfBgpMgr.MatchImportForFamily(ev.EVPN.RTs, ev.Family); ok {
+					return name, bdID, true
+				}
+				if ev.EVPN.Type == bgp.EVPNRouteTypeMACIP && ev.EVPN.IPAddr != "" && ev.EVPN.L3SRv6SID != "" {
+					return resolveEVPNL3InputTarget(vrfBgpMgr, ev)
+				}
+				return "", 0, false
 			}
 			if ev.MUP != nil {
 				name, _, ok := vrfBgpMgr.MatchImportForFamily(ev.MUP.RTs, ev.Family)
@@ -785,6 +799,7 @@ func run(cliCtx *cli.Context) error {
 	}
 
 	srv := server.NewServer(cfg, vin.GetMapOperations(), vin.GetResourceManager(), vin.GetFDBWatcher(), locatorMgr, vrfBgpMgr, bc.advertiser, bc.srPolicyAdv, bc.evpnAdv, bc.mupAdv, bc.applier, bc.vrfExp, bc.evpnCoord, bc.evpnES, evpnReplay, vpnReplay, lg)
+	srv.SetNeighWatcher(vin.GetNeighWatcher())
 	srv.SetDeviceAttacher(vin)
 	srv.SetL2Circuits(vin.L2Circuits())
 	srv.SetRuntimeStores(locatorStateStore{res: vin.GetResourceManager(), configNames: configLocators},
@@ -1214,14 +1229,21 @@ func startBGPExporters(
 	// the boot loop below replay a bridge's existing FDB via the coordinator.
 	if bc.evpnExporter != nil {
 		vin.GetFDBWatcher().SetMACSink(bc.evpnExporter)
-		// Teardown ordering: detach the sink BEFORE Close so an in-flight FDB
-		// event cannot re-advertise a MAC after Close has withdrawn it. Close
-		// also empties the BD table, so any OnLocalMAC that still races in is
-		// a no-op (unknown BD); the detach makes that the common case rather
-		// than relying on it. Close (withdraw RT2s/RT3 + release SIDs) runs
-		// before the BGP session drops, like exporter.Stop above (LIFO).
+		if nw := vin.GetNeighWatcher(); nw != nil {
+			nw.SetNeighSink(bc.evpnExporter)
+		}
+		// Teardown ordering: detach both sinks BEFORE Close so an in-flight FDB
+		// or neighbor event cannot re-advertise a MAC/host after Close has
+		// withdrawn it. Close also empties the BD table, so any callback that
+		// still races in is a no-op (unknown BD); the detach makes that the
+		// common case rather than relying on it. Close (withdraw RT2s/RT3 +
+		// release SIDs) runs before the BGP session drops, like exporter.Stop
+		// above (LIFO).
 		cleanups = append(cleanups, func() {
 			vin.GetFDBWatcher().SetMACSink(nil)
+			if nw := vin.GetNeighWatcher(); nw != nil {
+				nw.SetNeighSink(nil)
+			}
 			bc.evpnExporter.Close()
 		})
 		// EVPN auto-advertise for boot-provisioned bridge domains: the runtime
@@ -1847,6 +1869,46 @@ func watchBridgeFacets(mgr *vrf.Manager, fdb bridgeRegistrar) error {
 		}
 	}
 	return nil
+}
+
+type neighSVIRegistrar interface {
+	RegisterSVI(sviIfindex int, bdID uint16, ignoreIPs []netip.Addr, ignoreMAC net.HardwareAddr)
+}
+
+func watchIRBFacets(mgr *vrf.Manager, nw neighSVIRegistrar) error {
+	if !mgr.RestoreDone() {
+		return errors.New("vrf: the Neigh watcher registration ran before the VRF objects were restored")
+	}
+	for _, v := range mgr.List() {
+		if v.Bridge == nil || v.IRB == nil {
+			continue
+		}
+		var ignoreIPs []netip.Addr
+		if v.IRB.AnycastIPv4 != "" {
+			if p, err := netip.ParsePrefix(v.IRB.AnycastIPv4); err == nil {
+				ignoreIPs = append(ignoreIPs, p.Addr().Unmap())
+			}
+		}
+		if v.IRB.AnycastIPv6 != "" {
+			if p, err := netip.ParsePrefix(v.IRB.AnycastIPv6); err == nil {
+				ignoreIPs = append(ignoreIPs, p.Addr().Unmap())
+			}
+		}
+		ignoreMAC, _ := net.ParseMAC(v.IRB.AnycastMAC)
+		nw.RegisterSVI(int(v.Bridge.Ifindex), v.Bridge.BdID, ignoreIPs, ignoreMAC)
+	}
+	return nil
+}
+
+func resolveEVPNL3InputTarget(vrfBgpMgr *vrfbgp.Manager, ev bgp.RouteEvent) (string, uint16, bool) {
+	targets := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs)
+	if len(targets) == 0 {
+		return "", 0, false
+	}
+	if targets[0].ID == vrf.GlobalVRFID && vrfBgpMgr.EmptyForFamily(ev.Family) {
+		return "", 0, true
+	}
+	return targets[0].Name, 0, true
 }
 
 func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, lg *zap.Logger) error {

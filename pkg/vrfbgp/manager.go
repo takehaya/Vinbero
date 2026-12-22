@@ -759,11 +759,7 @@ func familyImportsAny(fp FamilyPolicy, rts []string) bool {
 }
 
 func (m *Manager) resolveEVPNBridgeLocked(vrfName string) (uint16, bool) {
-	v, exists := m.vrf.Get(vrfName)
-	if !exists || v.Bridge == nil {
-		return 0, false
-	}
-	return v.Bridge.BdID, true
+	return m.vrf.BridgeBdID(vrfName)
 }
 
 // ExportRTsForFamily returns the export-direction route targets declared

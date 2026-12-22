@@ -119,8 +119,10 @@ message BgpWithdrawSrPolicyResponse {
 }
 
 // BgpEvpnMac is a local EVPN RT2 (MAC/IP) to advertise. The {rd,
-// ethernet_tag, mac} tuple is the NLRI key; the SID is the local End.DT2U
-// service SID and route_targets are the EVI's export RTs.
+// ethernet_tag, mac[, ip_addr]} tuple is the NLRI key; sid is the local
+// End.DT2U service SID and route_targets are the EVI's export RTs. When
+// ip_addr and l3_sid are also set, a Dual-TLV RT2 carrying both SRv6 L2 and L3
+// Service TLVs (RFC 9252 §6.2) is originated for Symmetric EVPN IRB.
 message BgpEvpnMac {
   string rd = 1;
   repeated string route_targets = 2;
@@ -129,6 +131,11 @@ message BgpEvpnMac {
   string sid = 5; // local End.DT2U SID (IPv6)
   string next_hop = 6; // IPv6 BGP next hop
   string esi = 7; // optional, "00:00:..." 10-octet form; empty = single-homed
+  string ip_addr = 8; // optional host IPv4 or IPv6 address (empty = MAC-only RT2)
+  string l3_sid = 9; // optional local End.DT4/End.DT6/End.DT46 SID (IPv6; requires ip_addr)
+  repeated string l3_route_targets = 10; // optional L3 VRF export RTs merged on Dual-TLV RT2
+  string router_mac = 11; // optional Router's MAC extended community ("aa:bb:cc:dd:ee:ff")
+  uint32 l3_endpoint_behavior = 12; // optional SRv6 L3 Endpoint Behavior override (0 = End.DT4/DT6)
 }
 
 // BgpEvpnMacKey identifies a previously advertised RT2 for withdrawal.
@@ -136,6 +143,7 @@ message BgpEvpnMacKey {
   string rd = 1;
   uint32 ethernet_tag = 2;
   string mac = 3;
+  string ip_addr = 4; // optional host IPv4 or IPv6 address (empty = MAC-only RT2)
 }
 
 message BgpAdvertiseEvpnMacRequest {

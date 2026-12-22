@@ -47,10 +47,10 @@ func TestAdvertisementConcurrentWithdrawAndReadvertise(t *testing.T) {
 			withdraw: func(s *Session) error { return s.withdrawAs(ctx, unicastKey, "plugin:test") },
 		},
 		{
-			name: "EVPN_RT2", key: evpnAdvKey(r.RD, r.EthernetTag, r.MAC),
+			name: "EVPN_RT2", key: evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr),
 			encode: func() (*apiutil.Path, error) { return encodeEVPNMacPath(r) },
 			withdraw: func(s *Session) error {
-				return s.WithdrawEVPNMac(ctx, bgp.EVPNMACKey{RD: r.RD, EthernetTag: r.EthernetTag, MAC: r.MAC})
+				return s.WithdrawEVPNMac(ctx, bgp.EVPNMACKey{RD: r.RD, EthernetTag: r.EthernetTag, MAC: r.MAC, IPAddr: r.IPAddr})
 			},
 		},
 		{

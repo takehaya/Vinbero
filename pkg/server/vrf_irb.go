@@ -73,7 +73,21 @@ func (s *VrfServer) VrfIrbAttach(
 	if cur, ok := s.mgr.Get(vrfName); ok {
 		attached = cur
 	}
+	s.syncIRBAfterAttachLocked(vrfName, attached, prevIRB)
 	return connect.NewResponse(&v1.VrfIrbAttachResponse{Vrf: vrfToProto(attached)}), nil
+}
+
+func (s *VrfServer) syncIRBAfterAttachLocked(vrfName string, attached vrf.VRF, prevIRB *vrf.IRB) {
+	if s.neigh != nil && attached.Bridge != nil && attached.IRB != nil {
+		ignoreIPs, ignoreMAC := irbIgnoreParams(*attached.IRB)
+		s.neigh.RegisterSVI(int(attached.Bridge.Ifindex), attached.Bridge.BdID, ignoreIPs, ignoreMAC)
+	}
+	if s.evpn != nil {
+		s.evpn.SyncIRBForVRF(vrfName)
+		if prevIRB != nil && attached.IRB != nil && prevIRB.L3VRF != attached.IRB.L3VRF {
+			s.evpn.ReleaseUnusedIRBL3(prevIRB.L3VRF)
+		}
+	}
 }
 
 // VrfIrbDetach removes Symmetric EVPN IRB from a VRF's bridge facet:
@@ -118,6 +132,11 @@ func (s *VrfServer) VrfIrbDetach(
 			_ = s.reconcile()
 		}
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("teardown IRB on bridge %s: %w", bridgeName, err))
+	}
+	if s.evpn != nil {
+		s.evpn.ClearIRBForVRF(v.Bridge.BdID, int(v.Bridge.Ifindex), prevIRB.L3VRF)
+	} else if s.neigh != nil {
+		s.neigh.UnregisterSVI(int(v.Bridge.Ifindex))
 	}
 	return connect.NewResponse(&v1.VrfIrbDetachResponse{}), nil
 }
