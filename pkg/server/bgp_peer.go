@@ -238,6 +238,7 @@ func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	neighbor = s.resolvePeerStoreKeyLocked(ctx, neighbor)
 	if _, isCfg := s.configPeers[neighbor]; isCfg {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("peer %s is declared in config; remove it from vinbero.yml instead", neighbor))
@@ -336,6 +337,7 @@ func (s *BgpPeerServer) PeerEnable(ctx context.Context, req *connect.Request[v1.
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	neighbor = s.resolvePeerStoreKeyLocked(ctx, neighbor)
 	p, isRuntime := s.runtimePeers[neighbor]
 	changedAdmin := isRuntime && p.AdminDown
 	if changedAdmin {
@@ -368,6 +370,7 @@ func (s *BgpPeerServer) PeerDisable(ctx context.Context, req *connect.Request[v1
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	neighbor = s.resolvePeerStoreKeyLocked(ctx, neighbor)
 	p, isRuntime := s.runtimePeers[neighbor]
 	changedAdmin := isRuntime && !p.AdminDown
 	if changedAdmin {
@@ -763,6 +766,19 @@ func preflightKeychainSecrets(spec auth.TcpAoKeychainSpec) error {
 		sec.Zero()
 	}
 	return nil
+}
+
+func (s *BgpPeerServer) resolvePeerStoreKeyLocked(ctx context.Context, key string) string {
+	if _, ok := s.configPeers[key]; ok {
+		return key
+	}
+	if _, ok := s.runtimePeers[key]; ok {
+		return key
+	}
+	if st, err := s.mgr.GetPeer(ctx, key); err == nil && st.NeighborInterface != "" {
+		return st.NeighborInterface
+	}
+	return key
 }
 
 func canonicalPeerKey(raw string) string {

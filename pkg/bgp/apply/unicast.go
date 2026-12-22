@@ -196,8 +196,8 @@ func (a *Applier) buildUnicastRoute(p netip.Prefix, nextHop netip.Addr) (fib.Rou
 			return fib.Route{}, fmt.Errorf("resolve interface %q: %w", zone, err)
 		}
 		nh.Ifindex = ifi
-	} else if nh.Gw.IsLinkLocalUnicast() {
-		return fib.Route{}, fmt.Errorf("link-local next hop %s requires an interface zone", nextHop)
+	} else if nh.Gw.Is6() && nh.Gw.IsLinkLocalUnicast() {
+		return fib.Route{}, fmt.Errorf("link-local IPv6 next hop %s requires an interface zone", nextHop)
 	}
 	r.NextHops = []fib.NextHop{nh}
 	return r, nil

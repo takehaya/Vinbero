@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/auth"
 	"github.com/takehaya/vinbero/pkg/fib"
 )
 
@@ -281,6 +282,28 @@ func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
 		Name: "pg-safe",
 	}); !errors.Is(err, bgp.ErrDynamicNeighborOpenImport) {
 		t.Fatalf("PutPeerGroup removing protection = %v, want ErrDynamicNeighborOpenImport", err)
+	}
+	// Updating pg-safe auth while a dynamic neighbor range is attached fails with ErrPeerGroupInUse
+	// (GoBGP only installs per-prefix listener MD5 keys in AddDynamicNeighbor).
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-safe",
+		ImportPolicies:      []string{"imp-safe"},
+		DefaultImportAction: bgp.RouteDispositionReject,
+		Auth: auth.PeerAuth{
+			Mode:           auth.AuthModeMD5,
+			MD5PasswordRef: auth.AuthRef("file:/etc/vinbero/pg-md5.key"),
+		},
+	}); !errors.Is(err, bgp.ErrPeerGroupInUse) {
+		t.Fatalf("PutPeerGroup changing auth while dynamic attached = %v, want ErrPeerGroupInUse", err)
+	}
+	// Updating non-auth fields (e.g. description) with unchanged auth still succeeds.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-safe",
+		Description:         "updated-desc",
+		ImportPolicies:      []string{"imp-safe"},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("PutPeerGroup non-auth update with dynamic attached = %v, want nil", err)
 	}
 
 	// PeerGroup timer inheritance: static member with 0 timers inherits group hold/keepalive/connect-retry.

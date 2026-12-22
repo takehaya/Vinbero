@@ -491,7 +491,7 @@ func decodeUnicastNextHop(p *apiutil.Path) string {
 	if !nh.IsValid() {
 		return ""
 	}
-	if nh.IsLinkLocalUnicast() && nh.Zone() == "" && p.PeerAddress.Zone() != "" {
+	if nh.Is6() && nh.IsLinkLocalUnicast() && nh.Zone() == "" && p.PeerAddress.Zone() != "" {
 		nh = nh.WithZone(p.PeerAddress.Zone())
 	}
 	return nh.String()

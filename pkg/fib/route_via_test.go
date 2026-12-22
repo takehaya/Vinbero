@@ -140,6 +140,20 @@ func TestToNetlinkRoute_RTAViaAndLinkLocal(t *testing.T) {
 		}
 	})
 
+	t.Run("IPv4 169.254.0.0/16 link-local gateway installs without interface or zone", func(t *testing.T) {
+		r := Route{
+			Prefix:   netip.MustParsePrefix("10.60.0.0/24"),
+			NextHops: []NextHop{{Gw: netip.MustParseAddr("169.254.10.1")}},
+		}
+		nl, err := toNetlinkRouteWithResolver(r, stubResolve)
+		if err != nil {
+			t.Fatalf("toNetlinkRouteWithResolver(169.254.10.1): %v", err)
+		}
+		if nl.Via != nil || !nl.Gw.Equal(net.ParseIP("169.254.10.1")) {
+			t.Fatalf("nl.Gw=%v nl.Via=%v, want Gw=169.254.10.1 Via=nil", nl.Gw, nl.Via)
+		}
+	})
+
 	t.Run("unknown zone interface returns error", func(t *testing.T) {
 		r := Route{
 			Prefix:   netip.MustParsePrefix("10.50.0.0/24"),

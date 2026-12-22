@@ -346,3 +346,99 @@ func TestBgpPeerGroupPersistRollbackAndUnnumberedValidation(t *testing.T) {
 		t.Fatalf("PeerGroupDelete while peer references it = %v, want FailedPrecondition", err)
 	}
 }
+
+type fakeUnnumberedPeerManager struct {
+	bgp.PeerManager
+	resolvedAddr string
+	iface        string
+	adminDown    bool
+	deleted      []string
+}
+
+func (f *fakeUnnumberedPeerManager) AddPeer(_ context.Context, _ bgp.PeerConfig) error { return nil }
+func (f *fakeUnnumberedPeerManager) GetPeer(_ context.Context, neighbor string) (bgp.PeerStatus, error) {
+	if neighbor == f.iface || neighbor == f.resolvedAddr {
+		return bgp.PeerStatus{
+			Neighbor:          f.resolvedAddr,
+			NeighborInterface: f.iface,
+			AdminDown:         f.adminDown,
+		}, nil
+	}
+	return bgp.PeerStatus{}, bgp.ErrPeerNotFound
+}
+func (f *fakeUnnumberedPeerManager) DisablePeer(_ context.Context, neighbor, _ string) error {
+	if neighbor != f.iface && neighbor != f.resolvedAddr {
+		return bgp.ErrPeerNotFound
+	}
+	f.adminDown = true
+	return nil
+}
+func (f *fakeUnnumberedPeerManager) EnablePeer(_ context.Context, neighbor string) error {
+	if neighbor != f.iface && neighbor != f.resolvedAddr {
+		return bgp.ErrPeerNotFound
+	}
+	f.adminDown = false
+	return nil
+}
+func (f *fakeUnnumberedPeerManager) DeletePeer(_ context.Context, neighbor string) error {
+	f.deleted = append(f.deleted, neighbor)
+	return nil
+}
+
+func TestBgpPeerServer_UnnumberedEnableDisableDeleteByLinkLocal(t *testing.T) {
+	ctx := context.Background()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	resMgr, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	mgr := &fakeUnnumberedPeerManager{
+		iface:        "eth0",
+		resolvedAddr: "fe80::1%eth0",
+	}
+	srv := NewBgpPeerServer(mgr, resMgr, zap.NewNop())
+
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+		Peer: &v1.BgpPeerConfig{NeighborInterface: "eth0", PeerAsn: 65010},
+	})); err != nil {
+		t.Fatalf("PeerAdd(eth0): %v", err)
+	}
+
+	// Disable via resolved link-local address must persist AdminDown=true on eth0.
+	if _, err := srv.PeerDisable(ctx, connect.NewRequest(&v1.PeerDisableRequest{
+		Neighbor: "fe80::1%eth0",
+	})); err != nil {
+		t.Fatalf("PeerDisable(fe80::1%%eth0): %v", err)
+	}
+	reloaded, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload after disable: %v", err)
+	}
+	if peers := reloaded.RuntimeBgpPeers(); len(peers) != 1 || peers[0].NeighborInterface != "eth0" || !peers[0].AdminDown {
+		t.Fatalf("persisted peers after disable by link-local = %+v, want eth0 AdminDown=true", peers)
+	}
+
+	// Enable via resolved link-local address must persist AdminDown=false on eth0.
+	if _, err := srv.PeerEnable(ctx, connect.NewRequest(&v1.PeerEnableRequest{
+		Neighbor: "fe80::1%eth0",
+	})); err != nil {
+		t.Fatalf("PeerEnable(fe80::1%%eth0): %v", err)
+	}
+	reloaded2, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload after enable: %v", err)
+	}
+	if peers := reloaded2.RuntimeBgpPeers(); len(peers) != 1 || peers[0].AdminDown {
+		t.Fatalf("persisted peers after enable by link-local = %+v, want eth0 AdminDown=false", peers)
+	}
+
+	// Delete via resolved link-local address must remove eth0 from state.json.
+	if _, err := srv.PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{
+		Neighbor: "fe80::1%eth0",
+	})); err != nil {
+		t.Fatalf("PeerDelete(fe80::1%%eth0): %v", err)
+	}
+	if peers := resMgr.RuntimeBgpPeers(); len(peers) != 0 {
+		t.Fatalf("runtime peers after delete by link-local = %+v, want empty", peers)
+	}
+}

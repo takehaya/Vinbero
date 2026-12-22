@@ -54,9 +54,9 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	if err := s.validatePeerGroupPoliciesLocked(norm); err != nil {
 		return err
 	}
-	_, exists := s.peerGroups[norm.Name]
+	existing, exists := s.peerGroups[norm.Name]
 	if exists {
-		if err := s.validatePeerGroupUpdateAgainstDynamicLocked(norm); err != nil {
+		if err := s.validatePeerGroupUpdateAgainstDynamicLocked(existing, norm); err != nil {
 			return err
 		}
 	}
@@ -275,20 +275,31 @@ func (s *Session) validatePeerGroupPoliciesLocked(pg bgp.PeerGroupConfig) error 
 	return nil
 }
 
-func (s *Session) validatePeerGroupUpdateAgainstDynamicLocked(pg bgp.PeerGroupConfig) error {
+func (s *Session) validatePeerGroupUpdateAgainstDynamicLocked(prev, next bgp.PeerGroupConfig) error {
 	for rk, entry := range s.dynamicRanges {
-		if rk.peerGroup != pg.Name {
+		if rk.peerGroup != next.Name {
 			continue
 		}
-		if pg.Auth.Mode.Normalized() == auth.AuthModeTCPAO {
-			return fmt.Errorf("peer group %q: TCP-AO cannot be enabled while dynamic neighbor %s is attached", pg.Name, rk.prefix)
+		if next.Auth.Mode.Normalized() == auth.AuthModeTCPAO {
+			return fmt.Errorf("peer group %q: TCP-AO cannot be enabled while dynamic neighbor %s is attached", next.Name, rk.prefix)
 		}
-		if !entry.cfg.AllowOpenImport && !pg.HasImportProtection() {
+		if !peerAuthEqual(prev.Auth, next.Auth) {
+			return fmt.Errorf("%w: peer group %q auth cannot be changed while dynamic neighbor %s is attached; remove dynamic neighbor range(s) first",
+				bgp.ErrPeerGroupInUse, next.Name, rk.prefix)
+		}
+		if !entry.cfg.AllowOpenImport && !next.HasImportProtection() {
 			return fmt.Errorf("%w: peer group %q has dynamic neighbor %s without allow_open_import",
-				bgp.ErrDynamicNeighborOpenImport, pg.Name, rk.prefix)
+				bgp.ErrDynamicNeighborOpenImport, next.Name, rk.prefix)
 		}
 	}
 	return nil
+}
+
+func peerAuthEqual(a, b auth.PeerAuth) bool {
+	return a.Mode.Normalized() == b.Mode.Normalized() &&
+		a.MD5PasswordRef == b.MD5PasswordRef &&
+		a.TcpAoKeychain == b.TcpAoKeychain &&
+		a.TcpAoSendID == b.TcpAoSendID
 }
 
 // policyReferencedByPeerGroup reports the first PeerGroup referencing

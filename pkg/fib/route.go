@@ -79,8 +79,8 @@ func resolveNextHop(nh NextHop, i int, resolveIface func(string) (int, error)) (
 		}
 		ifindex = idx
 	}
-	if gw.IsLinkLocalUnicast() && ifindex == 0 {
-		return netip.Addr{}, 0, fmt.Errorf("fib: next hop %d link-local gateway %s requires an interface or zone", i, nh.Gw)
+	if gw.Is6() && gw.IsLinkLocalUnicast() && ifindex == 0 {
+		return netip.Addr{}, 0, fmt.Errorf("fib: next hop %d link-local IPv6 gateway %s requires an interface or zone", i, nh.Gw)
 	}
 	return gw, ifindex, nil
 }

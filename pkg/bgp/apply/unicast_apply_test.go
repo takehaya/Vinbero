@@ -217,4 +217,18 @@ func TestApplyUnicast_IPv4AndZonedLinkLocal(t *testing.T) {
 	if !slices.Equal(ff.deleted, []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}) {
 		t.Fatalf("fib.Delete calls = %v, want [10.99.0.0/24]", ff.deleted)
 	}
+
+	// IPv4 169.254.0.0/16 next hop (e.g. cloud VPN BGP) must install without a zone.
+	a.Apply(bgp.RouteEvent{
+		Family:  bgp.FamilyIPv4Unicast,
+		Source:  bgp.PathSource{Peer: netip.MustParseAddr("169.254.10.1")},
+		Unicast: &bgp.UnicastRoute{Prefix: "10.100.0.0/24", NextHop: "169.254.10.1"},
+	})
+	if len(ff.added) != 2 {
+		t.Fatalf("fib.Add calls = %d, want 2 (169.254.10.1 installed immediately)", len(ff.added))
+	}
+	v4ll := ff.added[1]
+	if v4ll.Prefix != netip.MustParsePrefix("10.100.0.0/24") || len(v4ll.NextHops) != 1 || v4ll.NextHops[0].Gw != netip.MustParseAddr("169.254.10.1") {
+		t.Fatalf("169.254.10.1 route = %+v", v4ll)
+	}
 }
