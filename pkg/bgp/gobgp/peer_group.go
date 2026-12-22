@@ -328,7 +328,10 @@ func withAPIPeerGroup(pg bgp.PeerGroupConfig, fn func(*gobgpapi.PeerGroup) error
 		Conf: &gobgpapi.PeerGroupConf{
 			PeerGroupName: pg.Name,
 			PeerAsn:       pg.PeerASN,
-			Description:   pg.Description,
+			// Intentionally omit Description: GoBGP copies PeerGroup.Conf.Description
+			// into static member NeighborConfig.Description, and NeighborConfig.Equal
+			// includes Description, so passing it would cause description-only
+			// PeerGroupPut updates to Cease/reset every member session.
 		},
 		Timers: &gobgpapi.Timers{
 			Config: &gobgpapi.TimersConfig{

@@ -363,23 +363,60 @@ func (s *Session) clearAssignmentInGoBGPLocked(ctx context.Context, srv *gobgpsr
 		}
 		return false, nil
 	}
-	existing, err := s.lookupAPIPeer(ctx, srv, target)
+	existing, resolved, err := s.resolveLivePeer(ctx, srv, target, false)
 	if err != nil {
 		return false, fmt.Errorf("lookup peer %s: %w", target, err)
 	}
 	if existing == nil {
 		return false, nil
 	}
+	if resolved == "" {
+		resolved = target
+	}
+	if pgAssignment := s.peerGroupFallbackAssignmentLocked(existing, dir, resolved); pgAssignment != nil {
+		if err := srv.SetPolicyAssignment(ctx, &gobgpapi.SetPolicyAssignmentRequest{
+			Assignment: pgAssignment,
+		}); err != nil {
+			return false, fmt.Errorf("restore peer group %s policy for peer %s: %w", dir, resolved, err)
+		}
+		return true, nil
+	}
 	if err := srv.DeletePolicyAssignment(ctx, &gobgpapi.DeletePolicyAssignmentRequest{
 		Assignment: &gobgpapi.PolicyAssignment{
-			Name:      target,
+			Name:      resolved,
 			Direction: policyDirectionToAPI(dir),
 		},
 		All: true,
 	}); err != nil {
-		return false, fmt.Errorf("delete peer %s %s policy assignment: %w", target, dir, err)
+		return false, fmt.Errorf("delete peer %s %s policy assignment: %w", resolved, dir, err)
 	}
 	return true, nil
+}
+
+func (s *Session) peerGroupFallbackAssignmentLocked(existing *gobgpapi.Peer, dir bgp.PolicyDirection, peerAddr string) *gobgpapi.PolicyAssignment {
+	pgName := existing.GetConf().GetPeerGroup()
+	if pgName == "" {
+		pgName = existing.GetState().GetPeerGroup()
+	}
+	if pgName == "" {
+		return nil
+	}
+	s.dynMu.Lock()
+	pg, ok := s.peerGroups[pgName]
+	s.dynMu.Unlock()
+	if !ok {
+		return nil
+	}
+	names, def := pg.ImportPolicies, pg.DefaultImportAction
+	if dir == bgp.PolicyDirectionExport {
+		names, def = pg.ExportPolicies, pg.DefaultExportAction
+	}
+	if len(names) == 0 && def == "" {
+		return nil
+	}
+	pa := peerGroupPolicyAssignment(dir, names, def)
+	pa.Name = peerAddr
+	return pa
 }
 
 func (s *Session) softResetPolicyDirection(ctx context.Context, srv *gobgpsrv.BgpServer, addr string, dir bgp.PolicyDirection) error {

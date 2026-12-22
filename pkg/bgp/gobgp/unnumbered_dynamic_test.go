@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -352,6 +353,146 @@ func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
 	// DeletePeer on unknown peer/interface never panics and returns ErrPeerNotFound.
 	if err := s.DeletePeer(ctx, "veth-nonexistent"); !errors.Is(err, bgp.ErrPeerNotFound) {
 		t.Fatalf("DeletePeer unknown interface = %v, want ErrPeerNotFound", err)
+	}
+}
+
+func freeLocalTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {
+	ctx := context.Background()
+	port1 := freeLocalTCPPort(t)
+	port2 := freeLocalTCPPort(t)
+
+	s1 := NewSession(zap.NewNop())
+	s2 := NewSession(zap.NewNop())
+	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65401, RouterID: "198.51.100.1", ListenPort: int32(port1), DeferListen: true}); err != nil {
+		t.Fatalf("s1.Start: %v", err)
+	}
+	defer func() { _ = s1.Stop(ctx) }()
+	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65402, RouterID: "198.51.100.2", ListenPort: int32(port2), DeferListen: true}); err != nil {
+		t.Fatalf("s2.Start: %v", err)
+	}
+	defer func() { _ = s2.Stop(ctx) }()
+
+	// s1 configures a peer group with default_import_action=reject and description v1.
+	if err := s1.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-guard",
+		PeerASN:             65402,
+		Description:         "v1",
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("s1.PutPeerGroup: %v", err)
+	}
+	if err := s1.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:  "127.0.0.1",
+		PeerGroup: "pg-guard",
+		Passive:   true,
+	}); err != nil {
+		t.Fatalf("s1.AddPeer: %v", err)
+	}
+	if err := s1.StartListening(ctx); err != nil {
+		t.Fatalf("s1.StartListening: %v", err)
+	}
+
+	if err := s2.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "127.0.0.1",
+		PeerASN:         65401,
+		RemotePort:      uint16(port1),
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 1,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+	}); err != nil {
+		t.Fatalf("s2.AddPeer: %v", err)
+	}
+	if err := s2.StartListening(ctx); err != nil {
+		t.Fatalf("s2.StartListening: %v", err)
+	}
+
+	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
+
+	// 1. Description-only PeerGroupPut must be hitless (0 flops, stays established).
+	if err := s1.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-guard",
+		PeerASN:             65402,
+		Description:         "v2-hitless",
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("s1.PutPeerGroup v2: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	stAfterDesc, err := s1.GetPeer(ctx, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("s1.GetPeer: %v", err)
+	}
+	if stAfterDesc.SessionState != "established" || stAfterDesc.Flops != 0 {
+		t.Fatalf("description-only PeerGroupPut flapped member: state=%s flops=%d", stAfterDesc.SessionState, stAfterDesc.Flops)
+	}
+	pgs, err := s1.ListPeerGroups(ctx)
+	if err != nil || len(pgs) != 1 || pgs[0].Description != "v2-hitless" {
+		t.Fatalf("ListPeerGroups = (%+v, %v), want description v2-hitless", pgs, err)
+	}
+
+	// 2. PeerGroup default_import_action=reject blocks 10.88.0.0/24; per-peer override
+	// allows it; DeletePolicyAssignment must restore PeerGroup reject (NOT global accept).
+	if err := advertiseHelperIPv4Unicast(s2, "10.88.0.0/24", "127.0.0.1"); err != nil {
+		t.Fatalf("advertise 10.88.0.0/24: %v", err)
+	}
+	hasPrefix := func(pfx string) bool {
+		found := false
+		_ = s1.ListRoutes(bgp.FamilyIPv4Unicast, func(ev bgp.RouteEvent) {
+			if !ev.IsWithdraw && ev.Unicast != nil && ev.Unicast.Prefix == pfx {
+				found = true
+			}
+		})
+		return found
+	}
+	time.Sleep(200 * time.Millisecond)
+	if hasPrefix("10.88.0.0/24") {
+		t.Fatal("10.88.0.0/24 accepted despite PeerGroup default_import_action=reject")
+	}
+
+	if err := s1.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target:        "127.0.0.1",
+		Direction:     bgp.PolicyDirectionImport,
+		DefaultAction: bgp.RouteDispositionAccept,
+	}, true); err != nil {
+		t.Fatalf("SetPolicyAssignment accept: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !hasPrefix("10.88.0.0/24") {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !hasPrefix("10.88.0.0/24") {
+		t.Fatal("10.88.0.0/24 not accepted after per-peer accept assignment")
+	}
+
+	if err := s1.DeletePolicyAssignment(ctx, "127.0.0.1", bgp.PolicyDirectionImport, true); err != nil {
+		t.Fatalf("DeletePolicyAssignment: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && hasPrefix("10.88.0.0/24") {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if hasPrefix("10.88.0.0/24") {
+		t.Fatal("10.88.0.0/24 still accepted after DeletePolicyAssignment; PeerGroup default_import_action=reject was not restored")
 	}
 }
 
