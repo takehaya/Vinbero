@@ -514,6 +514,19 @@ func TestApplier_EVPNRT5_GWIPDisjointRTsSameVRF(t *testing.T) {
 	if fh.v4created[key] == nil {
 		t.Fatal("RT5 GW route did not resolve when RT5 and RT2 had disjoint RTs imported into the same VRF")
 	}
+
+	// RFC 9136 §3.2/§4.4: non-zero GW IP takes precedence over RT5 L3SRv6SID
+	// and must wait for recursive RT2 resolution instead of installing RT5 SID.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:10", RTs: []string{"65000:10"},
+			Prefix: "10.91.0.0/24", GWIPAddr: "10.0.0.91", L3SRv6SID: "fd00:1:1:91::", NextHop: "fd00::1",
+		},
+	})
+	if fh.v4created[fmt.Sprintf("vrf %d 10.91.0.0/24", vrfID)] != nil {
+		t.Fatal("RT5 with non-zero GW IP and L3SRv6SID must not install directly without resolving GW IP via RT2")
+	}
 }
 
 func TestApplier_EVPNRT5_GWIPPendingBoundedAt4096(t *testing.T) {

@@ -226,7 +226,7 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 	}
 
 	vrfs, importAllowed := a.evpnL3ImportVRFs(r.RTs, excluded)
-	if r.L3SRv6SID == "" && r.GWIPAddr != "" {
+	if r.GWIPAddr != "" {
 		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed)
 		return
 	}
