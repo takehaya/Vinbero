@@ -159,3 +159,16 @@ func TestExporter_EVPNRT5_SharedMaxPrefixesAcrossVPNAndRT5(t *testing.T) {
 		t.Fatalf("after slot freed: rt5=%d vpn=%d, want 2/1", len(rt5Adv.pushed), len(vpnAdv.advertised))
 	}
 }
+
+func TestExporter_EVPNRT5_RejectsClaimedEndpointBehavior(t *testing.T) {
+	exp := New(&fakeAdvertiser{}, &fakeSidOps{}, locator.NewManager(), vrfbgp.NewManager(), &multiVRFResolver{}, "2001:db8::1", UnderlayConfig{}, zap.NewNop())
+	_, err := exp.EnableVRF(vrfbgp.Binding{
+		VRFName:          "vrf-claimed",
+		RD:               "65000:300",
+		EndpointBehavior: 0x8001,
+		EVPNRT5:          vrfbgp.EVPNRT5Config{Enabled: true},
+	})
+	if err == nil {
+		t.Fatal("expected EnableVRF to reject EndpointBehavior != 0 with EVPNRT5.Enabled")
+	}
+}

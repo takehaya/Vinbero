@@ -99,11 +99,17 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	}
 	t.Cleanup(routeDemux.Stop)
 
-	vrfBgpSrv := server.NewVrfBgpServer(vrfMgr, nil, nil, nil, func() {
-		if err := routeDemux.ReplayBuiltin("applier", []bgp.Family{bgp.FamilyEVPN}); err != nil {
-			t.Errorf("ReplayBuiltin EVPN: %v", err)
+	vrfMgr.SetImportFilterHook(func(changes []vrfbgp.ImportFilterChange) {
+		for _, c := range changes {
+			if c.Family == bgp.FamilyEVPN {
+				if err := routeDemux.ReplayBuiltin("applier", []bgp.Family{bgp.FamilyEVPN}); err != nil {
+					t.Errorf("ReplayBuiltin EVPN: %v", err)
+				}
+				return
+			}
 		}
-	}, nil)
+	})
+	vrfBgpSrv := server.NewVrfBgpServer(vrfMgr, nil, nil, nil, nil, nil)
 
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.3", PeerASN: asn, Passive: true,
@@ -143,7 +149,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	waitPeerEstablished(t, pe1)
 	waitPeerEstablished(t, pe2)
 
-	routeSrv1 := server.NewBgpRouteServer(pe1.AsProducer(gobgp.ProducerOperator), pe1, pe1, pe1, nil, nil)
+	routeSrv1 := server.NewBgpRouteServer(pe1.AsProducer(gobgp.ProducerOperator), pe1, pe1.AsEVPNProducer(gobgp.ProducerOperator), pe1, nil, nil)
 	routeSrv1.SetStore(resMgr1)
 
 	// 1. PE1 advertises IPv4 /24 (Color 100 + RouterMAC) and IPv6 /48 EVPN RT5.
@@ -275,7 +281,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 		t.Fatalf("restarted PE1 Start: %v", err)
 	}
 	t.Cleanup(func() { _ = pe1Restarted.Stop(ctx) })
-	routeSrv2 := server.NewBgpRouteServer(pe1Restarted.AsProducer(gobgp.ProducerOperator), pe1Restarted, pe1Restarted, pe1Restarted, nil, nil)
+	routeSrv2 := server.NewBgpRouteServer(pe1Restarted.AsProducer(gobgp.ProducerOperator), pe1Restarted, pe1Restarted.AsEVPNProducer(gobgp.ProducerOperator), pe1Restarted, nil, nil)
 	routeSrv2.SetStore(resMgr2)
 	if err := routeSrv2.Restore(ctx, saved); err != nil {
 		t.Fatalf("BgpRouteServer.Restore: %v", err)

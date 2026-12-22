@@ -255,7 +255,9 @@ func (s *VrfBgpServer) notifyEVPNBindingCommit(prev, updated vrfbgp.Binding, exi
 		}
 	}
 	if s.evpnReplay != nil && hasNewImportRT(prev, updated, bgp.FamilyEVPN) {
-		s.evpnReplay()
+		if v, ok := s.mgr.VRF().Get(updated.VRFName); ok && v.Bridge != nil {
+			s.evpnReplay()
+		}
 	}
 }
 

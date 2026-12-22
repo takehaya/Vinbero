@@ -82,21 +82,41 @@ func (e *Exporter) applyEVPNRT5RouteLocked(st *vrfState, prefix netip.Prefix, ad
 	return false
 }
 
+func canonicalPrefixKey(raw string) string {
+	if pfx, err := netip.ParsePrefix(raw); err == nil {
+		return netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked().String()
+	}
+	return raw
+}
+
+func (st *vrfState) incPrefixRef(normPrefix string) {
+	key := canonicalPrefixKey(normPrefix)
+	if st.prefixRefs == nil {
+		st.prefixRefs = make(map[string]int)
+	}
+	st.prefixRefs[key]++
+}
+
+func (st *vrfState) decPrefixRef(normPrefix string) {
+	if st.prefixRefs == nil {
+		return
+	}
+	key := canonicalPrefixKey(normPrefix)
+	if n := st.prefixRefs[key]; n <= 1 {
+		delete(st.prefixRefs, key)
+	} else {
+		st.prefixRefs[key] = n - 1
+	}
+}
+
 func (st *vrfState) prefixCapReached(normPrefix string) bool {
 	if st.binding.MaxPrefixes == 0 {
 		return false
 	}
-	seen := make(map[string]struct{}, len(st.advertised)+len(st.evpnRT5Advertised))
-	for k := range st.advertised {
-		seen[k.Prefix] = struct{}{}
-	}
-	for k := range st.evpnRT5Advertised {
-		seen[k.Prefix] = struct{}{}
-	}
-	if _, already := seen[normPrefix]; already {
+	if st.prefixRefs[canonicalPrefixKey(normPrefix)] > 0 {
 		return false
 	}
-	return uint32(len(seen)) >= st.binding.MaxPrefixes
+	return uint32(len(st.prefixRefs)) >= st.binding.MaxPrefixes
 }
 
 func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, r bgp.EVPNRoute, key bgp.EVPNIPPrefixKey) {
@@ -118,6 +138,7 @@ func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, r bgp.EVPNRoute, key bgp
 		return
 	}
 	st.evpnRT5Advertised[key] = struct{}{}
+	st.incPrefixRef(r.Prefix)
 	e.logger.Info("auto-advertised VRF-local prefix as EVPN RT5",
 		zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix),
 		zap.String("sid", r.L3SRv6SID))
@@ -133,6 +154,7 @@ func (e *Exporter) withdrawOneEVPNRT5Locked(st *vrfState, key bgp.EVPNIPPrefixKe
 		return
 	}
 	delete(st.evpnRT5Advertised, key)
+	st.decPrefixRef(key.Prefix)
 	st.atLimit = false
 }
 

@@ -1,11 +1,13 @@
 package gobgp
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
@@ -228,5 +230,57 @@ func TestDecodeEVPNMacIP_DecodesL3ServiceTLVWithLabel2(t *testing.T) {
 	}
 	if r.L3EndpointBehavior != uint16(gobgppkt.END_DT4) {
 		t.Errorf("L3EndpointBehavior = %d, want %d", r.L3EndpointBehavior, gobgppkt.END_DT4)
+	}
+}
+
+func TestEVPNIPPrefix_ProducerOwnershipIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := NewSession(zap.NewNop())
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "192.0.2.1", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Stop(ctx) }()
+
+	exp := s.AsProducer(ProducerExport)
+	op := s.AsEVPNProducer(ProducerOperator)
+
+	route := bgp.EVPNRoute{
+		Type:      bgp.EVPNRouteTypeIPPrefix,
+		RD:        "65000:100",
+		RTs:       []string{"65000:100"},
+		Prefix:    "10.50.0.0/24",
+		L3SRv6SID: "fd00:1:1:10::",
+		NextHop:   "2001:db8::1",
+	}
+	key := bgp.EVPNIPPrefixKey{RD: route.RD, EthernetTag: route.EthernetTag, Prefix: route.Prefix}
+
+	if err := exp.PushEVPNIPPrefix(ctx, route); err != nil {
+		t.Fatalf("exporter PushEVPNIPPrefix: %v", err)
+	}
+	// Operator cannot overwrite exporter's RT5 route.
+	if err := op.PushEVPNIPPrefix(ctx, route); err == nil {
+		t.Fatal("expected producer ownership conflict when operator pushes exporter's RT5 route")
+	}
+	// Operator withdraw leaves exporter's RT5 route intact.
+	if err := op.WithdrawEVPNIPPrefix(ctx, key); err != nil {
+		t.Fatalf("operator WithdrawEVPNIPPrefix: %v", err)
+	}
+	rk, err := evpnIPPrefixKey(key.RD, key.EthernetTag, key.Prefix)
+	if err != nil {
+		t.Fatalf("evpnIPPrefixKey: %v", err)
+	}
+	s.advMu.Lock()
+	holder := s.producers[rk]
+	_, stillAdv := s.advertised[rk]
+	s.advMu.Unlock()
+	if !stillAdv || holder != ProducerExport {
+		t.Fatalf("after operator withdraw: advertised=%v holder=%q, want true/%q", stillAdv, holder, ProducerExport)
+	}
+	// Exporter withdraw succeeds and frees ownership for operator.
+	if err := exp.WithdrawEVPNIPPrefix(ctx, key); err != nil {
+		t.Fatalf("exporter WithdrawEVPNIPPrefix: %v", err)
+	}
+	if err := op.PushEVPNIPPrefix(ctx, route); err != nil {
+		t.Fatalf("operator PushEVPNIPPrefix after exporter withdraw: %v", err)
 	}
 }

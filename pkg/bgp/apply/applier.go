@@ -525,6 +525,17 @@ func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, 
 // implicit replace: the VRFs that no longer import the route lose its path
 // first, then every VRF that does takes the new one. Callers hold vpnMu.
 func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
+	perVRF := make(map[uint32]*vpnPath, len(vrfs))
+	for _, v := range vrfs {
+		p := *path
+		perVRF[v] = &p
+	}
+	a.placeVPNRoutePerVRF(rk, vrfs, perVRF)
+}
+
+// placeVPNRoutePerVRF places a per-VRF resolved path for rk into each VRF in
+// vrfs, removing rk from any VRF no longer present. Callers hold vpnMu.
+func (a *Applier) placeVPNRoutePerVRF(rk vpnRouteKey, vrfs []uint32, paths map[uint32]*vpnPath) {
 	var placed []uint32
 	for _, v := range a.removeVPNRoute(rk, vrfs) {
 		if !slices.Contains(vrfs, v) {
@@ -532,9 +543,7 @@ func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
 		}
 	}
 	for _, v := range vrfs {
-		// Each VRF's destination holds a path of its own: the policy
-		// reference is taken and released per VRF.
-		p := *path
+		p := *paths[v]
 		if a.upsertVPNPath(rk.dest(v), rk.path, &p) {
 			placed = append(placed, v)
 		}

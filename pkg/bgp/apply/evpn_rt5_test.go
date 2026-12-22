@@ -300,6 +300,97 @@ func TestApplier_EVPNRT5_DistinctEthernetTagsAndDualStackMultiPeerRT2(t *testing
 	}
 }
 
+func TestApplier_EVPNRT5_GWIPPerVRFIsolationAndTargetNextHop(t *testing.T) {
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "blue",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:10", Direction: vrfbgp.DirectionImport}}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind blue: %v", err)
+	}
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "red",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:20", Direction: vrfbgp.DirectionImport}}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind red: %v", err)
+	}
+	blueID, _ := vm.VRF().IDForName("blue")
+	redID, _ := vm.VRF().IDForName("red")
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+
+	// RT5 carries both RTs (blue + red) with GW IP 10.0.0.1 and color 100.
+	// Its own NextHop is fd00::1, while the resolving RT2 comes from fd00::2.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:100",
+			RTs: []string{"65000:10", "65000:20"}, Prefix: "10.60.0.0/24",
+			GWIPAddr: "10.0.0.1", NextHop: "fd00::1", Color: 100,
+		},
+	})
+	// Only red's RT2 (65000:20) arrives first with a lexically lower SID.
+	// blue must NOT resolve using red's RT2 SID.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.2")},
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:20", RTs: []string{"65000:20"},
+			MAC: "02:00:00:00:00:20", IPAddr: "10.0.0.1",
+			L3SRv6SID: "fd00:1:1:10::", NextHop: "fd00::2",
+		},
+	})
+	if fh.v4created[fmt.Sprintf("vrf %d 10.60.0.0/24", blueID)] != nil {
+		t.Fatal("blue VRF resolved RT5 GW using red's RT2 SID")
+	}
+	redKey := fmt.Sprintf("vrf %d 10.60.0.0/24", redID)
+	if fh.v4created[redKey] == nil {
+		t.Fatal("red VRF should have resolved RT5 GW using red's RT2")
+	}
+	// Verify resolved path's nextHop and SR Policy steering endpoint point to
+	// target.nextHop (fd00::2), not the RT5 originator (fd00::1).
+	a.vpnMu.Lock()
+	redDest := a.vpnGroups.dests[vpnDestKey{vrf: redID, family: bgp.FamilyVPNv4, prefix: "10.60.0.0/24"}]
+	if redDest == nil || len(redDest.paths) != 1 {
+		a.vpnMu.Unlock()
+		t.Fatalf("unexpected redDest: %+v", redDest)
+	}
+	for _, p := range redDest.paths {
+		if p.nh != "fd00::2" {
+			a.vpnMu.Unlock()
+			t.Fatalf("resolved path nh = %q, want fd00::2 (RT2 nextHop)", p.nh)
+		}
+		if p.steer == nil || p.steer.endpoint != netip.MustParseAddr("fd00::2") || p.steer.color != 100 {
+			a.vpnMu.Unlock()
+			t.Fatalf("resolved path steer = %+v, want color=100 endpoint=fd00::2", p.steer)
+		}
+	}
+	a.vpnMu.Unlock()
+
+	// Now blue's RT2 arrives with its own SID -> blue resolves to its own SID.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.3")},
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:10", RTs: []string{"65000:10"},
+			MAC: "02:00:00:00:00:10", IPAddr: "10.0.0.1",
+			L3SRv6SID: "fd00:1:1:90::", NextHop: "fd00::3",
+		},
+	})
+	blueKey := fmt.Sprintf("vrf %d 10.60.0.0/24", blueID)
+	if fh.v4created[blueKey] == nil {
+		t.Fatal("blue VRF should resolve once blue's RT2 arrives")
+	}
+	if got := fh.v4created[blueKey].Segments[0]; got != netip.MustParseAddr("fd00:1:1:90::").As16() {
+		t.Fatalf("blue VRF got wrong SID %v, want fd00:1:1:90::", netip.AddrFrom16(got))
+	}
+}
+
 func TestApplier_EVPNRT5_GWIPPendingBoundedAt4096(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())

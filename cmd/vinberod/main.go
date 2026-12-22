@@ -266,7 +266,7 @@ func initBGPControlPlane(
 	// nothing for a name to separate them from.
 	bc.advertiser = bc.session.AsProducer(gobgp.ProducerOperator)
 	bc.srPolicyAdv = bc.session
-	bc.evpnAdv = bc.session
+	bc.evpnAdv = bc.session.AsEVPNProducer(gobgp.ProducerOperator)
 	bc.mupAdv = bc.session
 	// applier holds the SR Policy table SrPolicyService also drives, so it is
 	// shared via NewServer below: BGP-received and operator-defined policies
@@ -316,7 +316,7 @@ func initBGPControlPlane(
 			bc.exporter.SetRetainedSIDs(bc.retainedSIDs)
 		}
 		bc.exporter.SetServiceSIDRecords(bc.serviceSIDRecords)
-		bc.exporter.SetEVPNPrefixAdvertiser(bc.session)
+		bc.exporter.SetEVPNPrefixAdvertiser(bc.session.AsProducer(gobgp.ProducerExport))
 		// Assign server.VrfExporter only when exporter is non-nil so no typed
 		// nil leaks into the interface and VrfBgpServer's nil check holds.
 		bc.vrfExp = bc.exporter
@@ -990,6 +990,7 @@ func startBGPRuntime(
 	// that import it; another tenant's route for the same prefix is still the
 	// applier's.
 	routeDemux.SetVPNImportResolver(bc.applier.ImportVRFs)
+	routeDemux.SetEVPNL3ImportResolver(bc.applier.ImportVRFsForEVPNL3)
 	if _, err := routeDemux.RegisterBuiltin("applier", nil, bc.applier.Apply); err != nil {
 		return nil, fmt.Errorf("register BGP applier: %w", err)
 	}

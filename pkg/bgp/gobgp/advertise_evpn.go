@@ -460,28 +460,91 @@ func (s *Session) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
 
 // WithdrawEVPNIPPrefix removes a previously advertised RT5. Withdrawing one
 // never advertised is a no-op.
-func (s *Session) WithdrawEVPNIPPrefix(_ context.Context, key bgp.EVPNIPPrefixKey) error {
-	srv := s.bgpServer()
-	if srv == nil {
-		return bgp.ErrSessionNotStarted
-	}
+func (s *Session) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPNIPPrefixKey) error {
 	rk, err := evpnIPPrefixKey(key.RD, key.EthernetTag, key.Prefix)
 	if err != nil {
 		return err
 	}
-	s.advMu.Lock()
-	defer s.advMu.Unlock()
-	id, ok := s.advertised[rk]
-	if !ok {
-		return nil
+	return s.withdrawAs(ctx, rk, "")
+}
+
+// PushEVPNIPPrefix advertises an EVPN RT5 route on behalf of this producer.
+func (p *ProducerSession) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
+	srv := p.session.bgpServer()
+	if srv == nil {
+		return bgp.ErrSessionNotStarted
 	}
-	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
-		return fmt.Errorf("withdraw EVPN RT5 {rd=%s, etag=%d, prefix=%s}: %w",
-			key.RD, key.EthernetTag, key.Prefix, err)
+	path, key, err := encodeEVPNIPPrefixPath(r)
+	if err != nil {
+		return err
 	}
-	delete(s.advertised, rk)
-	delete(s.producers, rk)
-	return nil
+	return p.session.addAndTrackAs(srv, path, key, p.producer)
+}
+
+// WithdrawEVPNIPPrefix withdraws an EVPN RT5 route owned by this producer,
+// leaving a route originated by another producer untouched.
+func (p *ProducerSession) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPNIPPrefixKey) error {
+	rk, err := evpnIPPrefixKey(key.RD, key.EthernetTag, key.Prefix)
+	if err != nil {
+		return err
+	}
+	return p.session.withdrawAs(ctx, rk, p.producer)
+}
+
+// evpnProducerSession implements bgp.EVPNController while tagging EVPN RT5
+// advertisements and withdrawals with a producer identity so automated VRF
+// export and operator RPCs cannot overwrite or withdraw each other's routes.
+type evpnProducerSession struct {
+	session *Session
+	rt5     *ProducerSession
+}
+
+var _ bgp.EVPNController = (*evpnProducerSession)(nil)
+
+// AsEVPNProducer returns an EVPNController view of this session that names
+// producer on EVPN RT5 advertisements and withdrawals.
+func (s *Session) AsEVPNProducer(producer string) bgp.EVPNController {
+	return &evpnProducerSession{session: s, rt5: s.AsProducer(producer)}
+}
+
+func (e *evpnProducerSession) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNMac(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNMac(ctx context.Context, key bgp.EVPNMACKey) error {
+	return e.session.WithdrawEVPNMac(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNInclusiveMulticast(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNInclusiveMulticast(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNInclusiveMulticast(ctx context.Context, key bgp.EVPNMcastKey) error {
+	return e.session.WithdrawEVPNInclusiveMulticast(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNEthernetSegment(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNEthernetSegment(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNEthernetSegment(ctx context.Context, key bgp.EVPNESKey) error {
+	return e.session.WithdrawEVPNEthernetSegment(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNEthernetAD(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.session.PushEVPNEthernetAD(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNEthernetAD(ctx context.Context, key bgp.EVPNADKey) error {
+	return e.session.WithdrawEVPNEthernetAD(ctx, key)
+}
+
+func (e *evpnProducerSession) PushEVPNIPPrefix(ctx context.Context, r bgp.EVPNRoute) error {
+	return e.rt5.PushEVPNIPPrefix(ctx, r)
+}
+
+func (e *evpnProducerSession) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPNIPPrefixKey) error {
+	return e.rt5.WithdrawEVPNIPPrefix(ctx, key)
 }
 
 func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey, error) {

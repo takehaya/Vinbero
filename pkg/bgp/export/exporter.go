@@ -106,6 +106,9 @@ type vrfState struct {
 	dt46SID           netip.Addr
 	advertised        map[bgp.RouteKey]struct{}
 	evpnRT5Advertised map[bgp.EVPNIPPrefixKey]struct{}
+	// prefixRefs counts active advertisements per normalized prefix across
+	// both L3VPN and EVPN RT5 so MaxPrefixes admission is O(1).
+	prefixRefs map[string]int
 	// atLimit is set once the VRF crosses into the MaxPrefixes-capped state, so
 	// the cap-reached warning logs once per crossing instead of once per dropped
 	// prefix. A withdraw that frees headroom clears it.
@@ -411,6 +414,9 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return 0, fmt.Errorf("vrf %q: rd is required for auto advertise", b.VRFName)
 	}
 	claimed := b.EndpointBehavior != 0
+	if claimed && b.EVPNRT5.Enabled {
+		return 0, fmt.Errorf("vrf %q: evpn_rt5 is not supported with claimed endpoint_behavior %d", b.VRFName, b.EndpointBehavior)
+	}
 	if b.DefaultLocator == "" && !claimed {
 		return 0, fmt.Errorf("vrf %q: default_locator is required for auto advertise", b.VRFName)
 	}
@@ -447,6 +453,7 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		table:      table,
 		ifindex:    ifindex,
 		advertised: make(map[bgp.RouteKey]struct{}),
+		prefixRefs: make(map[string]int),
 	}
 	if claimed {
 		e.enableClaimedLocked(st)
@@ -816,6 +823,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		// same route's withdrawal pending; this advertisement supersedes it.
 		e.deletePendingWithdrawLocked(key)
 		st.advertised[key] = struct{}{}
+		st.incPrefixRef(vr.Prefix)
 		e.logger.Info("auto-advertised VRF-local prefix",
 			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
 			zap.String("sid", vr.SRv6SID))
@@ -833,6 +841,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 		return
 	}
 	delete(st.advertised, key)
+	st.decPrefixRef(key.Prefix)
 	// Headroom freed: allow the cap-reached warning to fire again if it refills.
 	st.atLimit = false
 }

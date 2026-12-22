@@ -1487,10 +1487,11 @@ func TestVrfBgpBind_FiresEvpnReplayOnImportSurface(t *testing.T) {
 		t.Errorf("export-only bind: replays = %d, want 0", *replays)
 	}
 
+	// Facet-less VRF: the replayed routes would drop again; no replay.
 	s, replays = newServer(nil)
 	bind(t, s, evpnImport)
-	if *replays != 1 {
-		t.Errorf("bind without a facet (pure-L3 EVPN RT5): replays = %d, want 1", *replays)
+	if *replays != 0 {
+		t.Errorf("bind without a facet: replays = %d, want 0", *replays)
 	}
 }
 

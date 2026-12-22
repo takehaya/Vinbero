@@ -140,7 +140,7 @@ func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
 	}
 }
 
-func (s *rt5GWState) resolve(gwIP string, rt5RTs []string) (rt5GWTarget, bool) {
+func (s *rt5GWState) resolveForVRF(gwIP string, rt5RTs []string, vrfImports func([]string) bool) (rt5GWTarget, bool) {
 	cands := s.rt2ByIP[gwIP]
 	if len(cands) == 0 {
 		return rt5GWTarget{}, false
@@ -149,6 +149,9 @@ func (s *rt5GWState) resolve(gwIP string, rt5RTs []string) (rt5GWTarget, bool) {
 	found := false
 	for _, cand := range cands {
 		if !gwRTsCompatible(cand.rts, rt5RTs) {
+			continue
+		}
+		if vrfImports != nil && !vrfImports(cand.rts) {
 			continue
 		}
 		if !found || cand.sid < best.sid {
@@ -197,6 +200,26 @@ func (a *Applier) evpnL3ImportVRFs(rts []string, excluded []uint32) ([]uint32, b
 		}
 	}
 	return vrfs, true
+}
+
+// ImportVRFsForEVPNL3 returns the VRFs the built-in applier places an EVPN RT5
+// route in. The demux uses it to scope plugin-claimed prefix takeovers to the
+// overlapping VRFs only.
+func (a *Applier) ImportVRFsForEVPNL3(r *bgp.EVPNRoute) []uint32 {
+	if r == nil || r.Type != bgp.EVPNRouteTypeIPPrefix {
+		return nil
+	}
+	vrfs, _ := a.evpnL3ImportVRFs(r.RTs, nil)
+	return vrfs
+}
+
+func (a *Applier) vrfImportsEVPNL3(vrfID uint32, rts []string) bool {
+	for _, t := range a.vrfBindings.ImportTargetsForEVPNL3(rts) {
+		if t.ID == vrfID {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Applier) logRT5Diagnostic(r *bgp.EVPNRoute, prefix string, diag vpnDiagnostic) {
@@ -306,22 +329,33 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 }
 
 func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry) {
-	target, ok := a.rt5GW.resolve(p.gwIP, p.rts)
-	if !ok {
+	var resolvedVRFs []uint32
+	perVRF := make(map[uint32]*vpnPath, len(p.vrfs))
+	for _, vrfID := range p.vrfs {
+		target, ok := a.rt5GW.resolveForVRF(p.gwIP, p.rts, func(candRTs []string) bool {
+			return a.vrfImportsEVPNL3(vrfID, candRTs)
+		})
+		if !ok {
+			continue
+		}
+		nh := target.nextHop
+		if nh == "" {
+			nh = p.nextHop
+		}
+		path := &vpnPath{sid: target.sid, reduced: target.reduced, nh: nh}
+		if p.color != 0 {
+			if ep, err := netip.ParseAddr(nh); err == nil && ep.Is6() {
+				path.steer = &policyKey{color: p.color, endpoint: ep}
+			}
+		}
+		resolvedVRFs = append(resolvedVRFs, vrfID)
+		perVRF[vrfID] = path
+	}
+	if len(resolvedVRFs) == 0 {
 		a.removeVPNRoute(rk, nil)
 		return
 	}
-	nh := p.nextHop
-	if nh == "" {
-		nh = target.nextHop
-	}
-	path := &vpnPath{sid: target.sid, reduced: target.reduced, nh: nh}
-	if p.color != 0 {
-		if ep, err := netip.ParseAddr(nh); err == nil && ep.Is6() {
-			path.steer = &policyKey{color: p.color, endpoint: ep}
-		}
-	}
-	a.placeVPNRoute(rk, path, p.vrfs)
+	a.placeVPNRoutePerVRF(rk, resolvedVRFs, perVRF)
 }
 
 func (a *Applier) reconcilePendingForGWLocked(gwIP string) {
