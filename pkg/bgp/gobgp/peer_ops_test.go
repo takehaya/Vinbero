@@ -431,6 +431,8 @@ func handleLiveHelperCmd(sess *Session, cmd liveHelperCmd) liveHelperResp {
 		return liveHelperResp{NeedsSoftResetIn: res.NeedsSoftResetIn}
 	case "delete_peer":
 		return helperErrResp(sess.DeletePeer(ctx, cmd.Neighbor))
+	case "reset_peer":
+		return helperErrResp(sess.ResetPeer(ctx, cmd.Neighbor, bgp.ResetSoftOut, ""))
 	case "start_listening":
 		return helperErrResp(sess.StartListening(ctx))
 	case "get_peer":
@@ -862,13 +864,13 @@ func TestLivePeerAuthAndBFD(t *testing.T) {
 
 		peer1 := bgp.PeerConfig{
 			Neighbor: "10.200.1.2", PeerASN: 65202, LocalAddress: "10.200.1.1",
-			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+			HoldTimeSec: 6, KeepaliveSec: 1, ConnectRetrySec: 1,
 			Families: []bgp.Family{bgp.FamilyIPv4Unicast},
 			Auth:     auth.PeerAuth{Mode: auth.AuthModeTCPAO, TcpAoKeychain: "kc-live", TcpAoSendID: 1},
 		}
 		peer2 := bgp.PeerConfig{
 			Neighbor: "10.200.1.1", PeerASN: 65201, LocalAddress: "10.200.1.2", Passive: true,
-			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+			HoldTimeSec: 6, KeepaliveSec: 1, ConnectRetrySec: 1,
 			Families: []bgp.Family{bgp.FamilyIPv4Unicast},
 			Auth:     auth.PeerAuth{Mode: auth.AuthModeTCPAO, TcpAoKeychain: "kc-live", TcpAoSendID: 1},
 		}
@@ -878,8 +880,11 @@ func TestLivePeerAuthAndBFD(t *testing.T) {
 		sp1.mustCall(t, liveHelperCmd{Op: "start_listening"})
 
 		est := waitHelperPeerState(t, sp1, "10.200.1.2", "established", 10*time.Second)
+		est2 := waitHelperPeerState(t, sp2, "10.200.1.1", "established", 5*time.Second)
 
-		// Hitless rotation: add key 2 to both speakers, switch send_id to 2, verify zero session flaps.
+		// Hitless rotation: add key 2 to both speakers, switch send_id to 2,
+		// remove key 1 completely so only key 2 remains in kernel TCP-AO state,
+		// and exchange live bidirectional BGP traffic + keepalives with zero flaps.
 		kcBoth := &auth.TcpAoKeychainSpec{
 			Name: "kc-live",
 			Keys: []auth.TcpAoKeySpec{
@@ -895,13 +900,111 @@ func TestLivePeerAuthAndBFD(t *testing.T) {
 		sp1.mustCall(t, liveHelperCmd{Op: "update_peer", Peer: &peer1})
 		sp2.mustCall(t, liveHelperCmd{Op: "update_peer", Peer: &peer2})
 
-		time.Sleep(500 * time.Millisecond)
-		afterRot := sp1.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: "10.200.1.2"}).PeerStatus
-		if afterRot.SessionState != "established" || afterRot.Flops != est.Flops || afterRot.TcpAoSendID != 2 {
-			t.Fatalf("TCP-AO rotation disturbed session: before=%+v after=%+v", est, afterRot)
+		// Retire key 1 from both speakers so any traffic still signed by key 1 would fail TCP-AO verification.
+		kcOnly2 := &auth.TcpAoKeychainSpec{
+			Name: "kc-live",
+			Keys: []auth.TcpAoKeySpec{
+				{SendID: 2, ReceiveID: 2, Algorithm: auth.TcpAoAlgorithmHMACSHA1, MasterKeyRef: auth.AuthRef("file:" + aoKey2)},
+			},
 		}
-		t.Logf("TCP-AO hitless key rotation succeeded (send_id 1 -> 2, flops=%d)", afterRot.Flops)
+		sp1.mustCall(t, liveHelperCmd{Op: "put_keychain", Keychain: kcOnly2})
+		sp2.mustCall(t, liveHelperCmd{Op: "put_keychain", Keychain: kcOnly2})
+
+		// Force immediate bidirectional BGP messages and survive >2 keepalive intervals with key 1 gone.
+		sp1.mustCall(t, liveHelperCmd{Op: "reset_peer", Neighbor: "10.200.1.2"})
+		sp2.mustCall(t, liveHelperCmd{Op: "reset_peer", Neighbor: "10.200.1.1"})
+		time.Sleep(2500 * time.Millisecond)
+
+		afterRot := sp1.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: "10.200.1.2"}).PeerStatus
+		afterRot2 := sp2.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: "10.200.1.1"}).PeerStatus
+		if afterRot.SessionState != "established" || afterRot.Flops != est.Flops || afterRot.TcpAoSendID != 2 {
+			t.Fatalf("TCP-AO rotation disturbed sp1 session: before=%+v after=%+v", est, afterRot)
+		}
+		if afterRot2.SessionState != "established" || afterRot2.Flops != est2.Flops || afterRot2.TcpAoSendID != 2 {
+			t.Fatalf("TCP-AO rotation disturbed sp2 session: before=%+v after=%+v", est2, afterRot2)
+		}
+		t.Logf("TCP-AO hitless key rotation verified with key 1 retired (send_id 1 -> 2, sp1 flops=%d, sp2 flops=%d)", afterRot.Flops, afterRot2.Flops)
 		sp1.close()
 		sp2.close()
 	})
+}
+
+func TestPeerOps_GracefulRestartDefaultedFamily(t *testing.T) {
+	ctx := context.Background()
+	s := NewSession(zap.NewNop())
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65110, RouterID: "198.51.100.110", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Stop(context.Background()) }()
+
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "2001:db8::2",
+		PeerASN:         65111,
+		AddPathsReceive: true,
+		GracefulRestart: &bgp.GracefulRestart{
+			RestartTimeSec: 120,
+			Families:       []bgp.Family{bgp.FamilyIPv6Unicast},
+		},
+	}); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	peer, err := s.lookupAPIPeer(ctx, s.bgpServer(), "2001:db8::2")
+	if err != nil {
+		t.Fatalf("lookupAPIPeer: %v", err)
+	}
+	if peer == nil || len(peer.GetAfiSafis()) != 1 {
+		t.Fatalf("unexpected afiSafis: %+v", peer.GetAfiSafis())
+	}
+	if !peer.GetAfiSafis()[0].GetMpGracefulRestart().GetConfig().GetEnabled() {
+		t.Fatalf("expected MpGracefulRestart enabled on defaulted ipv6_unicast family, got %+v", peer.GetAfiSafis()[0])
+	}
+}
+
+func TestPeerOps_AdminStateRapidTransition(t *testing.T) {
+	ctx := context.Background()
+	s := NewSession(zap.NewNop())
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65112, RouterID: "198.51.100.112", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Stop(context.Background()) }()
+
+	pc := bgp.PeerConfig{
+		Neighbor: "::ffff:198.51.100.200",
+		PeerASN:  65113,
+		Families: []bgp.Family{bgp.FamilyIPv4Unicast},
+	}
+	if err := s.AddPeer(ctx, pc); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	for i := range 5 {
+		if err := s.DisablePeer(ctx, "198.51.100.200", "rapid"); err != nil {
+			t.Fatalf("iter %d DisablePeer: %v", i, err)
+		}
+		pc.AdminDown = false
+		if _, err := s.UpdatePeer(ctx, pc, false); err != nil {
+			t.Fatalf("iter %d UpdatePeer(AdminDown=false): %v", i, err)
+		}
+		st, err := s.GetPeer(ctx, "198.51.100.200")
+		if err != nil {
+			t.Fatalf("iter %d GetPeer after enable: %v", i, err)
+		}
+		if st.AdminDown || st.AdminState != "up" {
+			t.Fatalf("iter %d after Disable->Update(AdminDown=false): got AdminDown=%v AdminState=%q", i, st.AdminDown, st.AdminState)
+		}
+
+		if err := s.EnablePeer(ctx, "::ffff:198.51.100.200"); err != nil {
+			t.Fatalf("iter %d EnablePeer: %v", i, err)
+		}
+		pc.AdminDown = true
+		if _, err := s.UpdatePeer(ctx, pc, false); err != nil {
+			t.Fatalf("iter %d UpdatePeer(AdminDown=true): %v", i, err)
+		}
+		st, err = s.GetPeer(ctx, "198.51.100.200")
+		if err != nil {
+			t.Fatalf("iter %d GetPeer after disable: %v", i, err)
+		}
+		if !st.AdminDown || st.AdminState != "down" {
+			t.Fatalf("iter %d after Enable->Update(AdminDown=true): got AdminDown=%v AdminState=%q", i, st.AdminDown, st.AdminState)
+		}
+	}
 }

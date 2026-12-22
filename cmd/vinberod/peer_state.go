@@ -265,6 +265,7 @@ func mergeRuntimePeers(saved []netresource.ManagedBgpPeer, cfgPeers []bgp.PeerCo
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("runtime_bgp_peers[%d] (%q): %w", i, rec.Neighbor, err)
 		}
+		rec.Neighbor = pc.Neighbor
 		out = append(out, pc)
 		kept = append(kept, rec)
 	}
@@ -301,6 +302,10 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 	addr, err := netip.ParseAddr(strings.TrimSpace(rec.Neighbor))
 	if err != nil {
 		return bgp.PeerConfig{}, fmt.Errorf("invalid neighbor: %w", err)
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsMulticast() {
+		return bgp.PeerConfig{}, fmt.Errorf("invalid neighbor %q: must be a unicast IP", rec.Neighbor)
 	}
 	families := make([]bgp.Family, 0, len(rec.Families))
 	for _, f := range rec.Families {
@@ -391,7 +396,7 @@ func configPeerBfd(in *config.BGPPeerBfdConfig) *bgp.BfdPeerConfig {
 
 func canonicalBootAddr(raw string) string {
 	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
-		return addr.String()
+		return addr.Unmap().String()
 	}
 	return strings.TrimSpace(raw)
 }

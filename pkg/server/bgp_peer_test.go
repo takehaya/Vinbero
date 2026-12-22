@@ -542,4 +542,44 @@ func TestBgpPeerServer_InterrogateRegressions(t *testing.T) {
 			t.Fatalf("PeerAdd(hold_time_sec=%d): %v", okCase.hold, err)
 		}
 	}
+
+	// 6. IPv4-mapped seeded config & runtime peers canonicalize consistently across ownership checks, Update, and Delete.
+	cfgMapped := bgp.PeerConfig{Neighbor: "::ffff:192.0.2.81", PeerASN: 65081, Families: []bgp.Family{bgp.FamilyIPv4Unicast}}
+	rtMapped := bgp.PeerConfig{Neighbor: "::ffff:192.0.2.82", PeerASN: 65082, Families: []bgp.Family{bgp.FamilyIPv4Unicast}}
+	if err := sess.AddPeer(ctx, cfgMapped); err != nil {
+		t.Fatalf("sess.AddPeer cfgMapped: %v", err)
+	}
+	if err := sess.AddPeer(ctx, rtMapped); err != nil {
+		t.Fatalf("sess.AddPeer rtMapped: %v", err)
+	}
+	httpSrv.BgpPeerServer().SeedBootState([]bgp.PeerConfig{cfgMapped}, []bgp.PeerConfig{rtMapped}, nil, nil)
+
+	cfgGet, err := httpSrv.BgpPeerServer().PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: "192.0.2.81"}))
+	if err != nil {
+		t.Fatalf("PeerGet(192.0.2.81): %v", err)
+	}
+	if !cfgGet.Msg.GetPeer().GetConfigOwned() || cfgGet.Msg.GetPeer().GetNeighbor() != "192.0.2.81" {
+		t.Fatalf("config-owned mapped peer mismatch: %+v", cfgGet.Msg.GetPeer())
+	}
+	if _, err := httpSrv.BgpPeerServer().PeerUpdate(ctx, connect.NewRequest(&v1.PeerUpdateRequest{
+		Peer: &v1.BgpPeerConfig{Neighbor: "192.0.2.81", PeerAsn: 65081, Description: "blocked"},
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerUpdate(config-owned mapped) = %v, want FailedPrecondition", err)
+	}
+	if _, err := httpSrv.BgpPeerServer().PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: "192.0.2.81"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerDelete(config-owned mapped) = %v, want FailedPrecondition", err)
+	}
+
+	updRt, err := httpSrv.BgpPeerServer().PeerUpdate(ctx, connect.NewRequest(&v1.PeerUpdateRequest{
+		Peer: &v1.BgpPeerConfig{Neighbor: "192.0.2.82", PeerAsn: 65082, Description: "updated-mapped"},
+	}))
+	if err != nil {
+		t.Fatalf("PeerUpdate(restored mapped runtime peer): %v", err)
+	}
+	if updRt.Msg.GetPeer().GetNeighbor() != "192.0.2.82" || updRt.Msg.GetPeer().GetDescription() != "updated-mapped" {
+		t.Fatalf("updated mapped runtime peer mismatch: %+v", updRt.Msg.GetPeer())
+	}
+	if _, err := httpSrv.BgpPeerServer().PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: "192.0.2.82"})); err != nil {
+		t.Fatalf("PeerDelete(restored mapped runtime peer): %v", err)
+	}
 }

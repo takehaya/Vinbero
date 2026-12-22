@@ -239,5 +239,30 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 	if _, err := prepareBootBGPPeers(&config.Config{}, false, reloaded2, fakeBootProber{}, zap.NewNop()); err != nil {
 		t.Fatalf("prepareBootBGPPeers after removing promoted keychain from config: %v", err)
 	}
+
+	// Verify IPv4-mapped IPv6 addresses canonicalize consistently between config and state.json.
+	if err := reloaded2.SaveRuntimeBgpPeers([]netresource.ManagedBgpPeer{
+		{Neighbor: "192.0.2.21", PeerASN: 65021, Families: []string{"ipv4_unicast"}},
+		{Neighbor: "::ffff:192.0.2.22", PeerASN: 65022, Families: []string{"ipv4_unicast"}},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPeers mapped: %v", err)
+	}
+	cfgMapped := &config.Config{BGP: config.BGPConfig{
+		Peers: []config.BGPPeerConfig{{
+			Neighbor: "::ffff:192.0.2.21",
+			PeerASN:  65021,
+			Families: []string{"ipv4_unicast"},
+		}},
+	}}
+	planMapped, err := prepareBootBGPPeers(cfgMapped, false, reloaded2, fakeBootProber{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("prepareBootBGPPeers mapped: %v", err)
+	}
+	if len(planMapped.configPeers) != 1 || planMapped.configPeers[0].Neighbor != "192.0.2.21" {
+		t.Fatalf("configPeers mapped = %+v, want [192.0.2.21]", planMapped.configPeers)
+	}
+	if len(planMapped.runtimePeers) != 1 || planMapped.runtimePeers[0].Neighbor != "192.0.2.22" {
+		t.Fatalf("runtimePeers mapped = %+v, want [192.0.2.22]", planMapped.runtimePeers)
+	}
 	_ = errors.New("")
 }

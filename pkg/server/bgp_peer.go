@@ -89,10 +89,16 @@ func (s *BgpPeerServer) SeedBootState(
 	clear(s.configKeychains)
 	clear(s.runtimeKeychains)
 	for _, p := range configPeers {
-		s.configPeers[canonicalAddr(p.Neighbor)] = clonePeerConfig(p)
+		key := canonicalPeerKey(p.Neighbor)
+		cp := clonePeerConfig(p)
+		cp.Neighbor = key
+		s.configPeers[key] = cp
 	}
 	for _, p := range runtimePeers {
-		s.runtimePeers[canonicalAddr(p.Neighbor)] = clonePeerConfig(p)
+		key := canonicalPeerKey(p.Neighbor)
+		cp := clonePeerConfig(p)
+		cp.Neighbor = key
+		s.runtimePeers[key] = cp
 	}
 	for _, kc := range configKeychains {
 		s.configKeychains[kc.Name] = cloneKeychainSpec(kc)
@@ -556,7 +562,8 @@ func (s *BgpPeerServer) peerStatusProtoLocked(ctx context.Context, neighbor stri
 }
 
 func (s *BgpPeerServer) enrichPeerStatusLocked(st bgp.PeerStatus) *v1.BgpPeerStatus {
-	key := canonicalAddr(st.Neighbor)
+	key := canonicalPeerKey(st.Neighbor)
+	st.Neighbor = key
 	var (
 		configOwned bool
 		authRef     string
@@ -600,7 +607,7 @@ func PeerConfigToManaged(p bgp.PeerConfig) netresource.ManagedBgpPeer {
 		fams[i] = string(f)
 	}
 	rec := netresource.ManagedBgpPeer{
-		Neighbor:        canonicalAddr(p.Neighbor),
+		Neighbor:        canonicalPeerKey(p.Neighbor),
 		PeerASN:         p.PeerASN,
 		Description:     p.Description,
 		LocalAddress:    p.LocalAddress,
@@ -687,6 +694,13 @@ func preflightKeychainSecrets(spec auth.TcpAoKeychainSpec) error {
 		sec.Zero()
 	}
 	return nil
+}
+
+func canonicalPeerKey(raw string) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.TrimSpace(raw)
 }
 
 func parseNeighborIP(raw string) (string, error) {

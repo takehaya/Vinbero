@@ -1383,7 +1383,7 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 			return nil, fmt.Errorf("peer %s auth: %w", p.Neighbor, err)
 		}
 		peers = append(peers, bgp.PeerConfig{
-			Neighbor:        p.Neighbor,
+			Neighbor:        canonicalBootAddr(p.Neighbor),
 			PeerASN:         p.PeerASN,
 			Description:     p.Description,
 			LocalAddress:    p.LocalAddress,
