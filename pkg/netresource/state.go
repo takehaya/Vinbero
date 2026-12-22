@@ -13,6 +13,7 @@ import (
 type ManagedState struct {
 	VRFs    []ManagedVrf    `json:"vrfs"`
 	Bridges []ManagedBridge `json:"bridges"`
+	IRBs    []ManagedIRB    `json:"irbs,omitempty"`
 	// Devices are the interfaces attached to the data plane at runtime
 	// (DeviceAttach). internal.devices entries are not recorded here.
 	Devices []ManagedDevice `json:"devices,omitempty"`
@@ -288,6 +289,17 @@ type ManagedBridge struct {
 	// a runtime member that is gone at boot is dropped instead of failing
 	// the reconcile.
 	RuntimeMembers []string `json:"runtime_members,omitempty"`
+}
+
+// ManagedIRB persists a Symmetric EVPN IRB configuration applied to a bridge SVI.
+type ManagedIRB struct {
+	BridgeName  string `json:"bridge_name"`
+	OwnerVRF    string `json:"owner_vrf"`
+	L3VRF       string `json:"l3_vrf"`
+	AnycastMAC  string `json:"anycast_mac"`
+	AnycastIPv4 string `json:"anycast_ipv4,omitempty"`
+	AnycastIPv6 string `json:"anycast_ipv6,omitempty"`
+	OriginalMAC string `json:"original_mac,omitempty"`
 }
 
 func loadState(path string) (*ManagedState, error) {

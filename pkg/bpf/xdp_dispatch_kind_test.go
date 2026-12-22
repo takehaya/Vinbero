@@ -26,7 +26,7 @@ func (h *xdpTestHelper) setTailcallContext(t *testing.T, dispatch uint8, union a
 	var buf bytes.Buffer
 	header := BpfTailcallCtx{L3Offset: ethHeaderLen, DispatchType: dispatch}
 	for _, field := range []any{
-		header.L3Offset, header.DispatchType, header.InnerProto, header.Slot, header.Pad,
+		header.L3Offset, header.DispatchType, header.InnerProto, header.Slot, header.IrbRouted,
 		header.SvcVlanId, header.VrfId, header.FlowHash, union,
 	} {
 		if err := binary.Write(&buf, binary.NativeEndian, field); err != nil {

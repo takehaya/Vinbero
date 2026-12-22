@@ -233,6 +233,15 @@ type VRFConfig struct {
 	EnableL3mdevRule     *bool            `yaml:"enable_l3mdev_rule,omitempty"`
 	NoUnreachableDefault bool             `yaml:"no_unreachable_default,omitempty"`
 	Bridge               *VRFBridgeConfig `yaml:"bridge,omitempty"`
+	IRB                  *VRFIRBConfig    `yaml:"irb,omitempty"`
+}
+
+// VRFIRBConfig configures Symmetric EVPN IRB on a VRF's bridge facet.
+type VRFIRBConfig struct {
+	L3VRF       string `yaml:"l3_vrf,omitempty"`
+	AnycastMAC  string `yaml:"anycast_mac,omitempty"`
+	AnycastIPv4 string `yaml:"anycast_ipv4,omitempty"`
+	AnycastIPv6 string `yaml:"anycast_ipv6,omitempty"`
 }
 
 // VRFBridgeConfig is a VRF's L2 bridge-domain facet: the Linux bridge device
@@ -844,7 +853,10 @@ func (c *Config) Validate() error {
 	if c.Setting.SidHoldTimeSec > MaxSidHoldTimeSec {
 		return fmt.Errorf("settings.sid_hold_time_sec %d out of range (0..%d)", c.Setting.SidHoldTimeSec, MaxSidHoldTimeSec)
 	}
-	return c.Setting.CplanePlugins.Limits.Validate()
+	if err := c.Setting.CplanePlugins.Limits.Validate(); err != nil {
+		return err
+	}
+	return c.VRFs.Validate()
 }
 func FileExists(filename string) bool {
 	_, err := os.Stat(filename)

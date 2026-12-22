@@ -18,9 +18,13 @@ type fakeProg struct {
 	enabled     bool
 	defaultDeny bool
 	denyAction  uint8
-	// err fails SetIngressVrf, policyErr SetIngressPolicy.
-	err       error
-	policyErr error
+	irbGateways map[bpf.BdIrbGwKey]bpf.BdIrbGwVal
+	irbEnabled  bool
+	// err fails SetIngressVrf, policyErr SetIngressPolicy, irbErr SetIrbGateways, irbPolicyErr SetIrbPolicy.
+	err          error
+	policyErr    error
+	irbErr       error
+	irbPolicyErr error
 }
 
 func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
@@ -35,6 +39,20 @@ func (f *fakeProg) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8)
 		return f.policyErr
 	}
 	f.enabled, f.defaultDeny, f.denyAction = enabled, defaultDeny, denyAction
+	return nil
+}
+func (f *fakeProg) SetIrbGateways(gws map[bpf.BdIrbGwKey]bpf.BdIrbGwVal) error {
+	if f.irbErr != nil {
+		return f.irbErr
+	}
+	f.irbGateways = gws
+	return nil
+}
+func (f *fakeProg) SetIrbPolicy(enabled bool) error {
+	if f.irbPolicyErr != nil {
+		return f.irbPolicyErr
+	}
+	f.irbEnabled = enabled
 	return nil
 }
 

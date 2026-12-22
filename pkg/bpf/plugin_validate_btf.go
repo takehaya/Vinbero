@@ -31,6 +31,8 @@ var expectedMapValueTypes = map[string]string{
 	"tailcall_ctx_map":    "tailcall_ctx",
 	"ecmp_group_map":      "ecmp_group_info",
 	"ecmp_path_map":       "headend_entry",
+	"irb_policy_map":      "irb_policy",
+	"bd_irb_gw_map":       "bd_irb_gw_val",
 }
 
 // expectedMapKeyTypes pins BTF key-type names the same way, for the shared
@@ -40,6 +42,7 @@ var expectedMapValueTypes = map[string]string{
 var expectedMapKeyTypes = map[string]string{
 	"headend_v4_map": "headend_v4_key",
 	"headend_v6_map": "headend_v6_key",
+	"bd_irb_gw_map":  "bd_irb_gw_key",
 }
 
 // validatePluginMapTypes checks that every shared map declared by the plugin

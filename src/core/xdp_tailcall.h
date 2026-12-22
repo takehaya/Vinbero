@@ -53,7 +53,7 @@ struct tailcall_ctx {
                             // and masked on read in tailcall_epilogue. Denormalized
                             // from sid_entry.action / headend.mode so the epilogue
                             // doesn't need to switch on dispatch_type for union access.
-    __u8  _pad;             // Keep 4-byte alignment for vrf_id / union below
+    __u8  irb_routed;       // 0 = normal, 1 = Symmetric IRB routed handoff; preserves 4-byte alignment for vrf_id
     __u16 svc_vlan_id;      // DISPATCH_SERVICE_RETURN only: the circuit VLAN the
                             // front door matched (needed by the End.AD return
                             // target to key ad_cache_map; the Ethernet-circuit
@@ -78,5 +78,9 @@ struct tailcall_ctx {
         struct headend_entry headend;
     };
 } __attribute__((packed));
+
+// Keep struct tailcall_ctx pinned to the SDK v6 ABI size.
+_Static_assert(sizeof(struct tailcall_ctx) == 224,
+               "tailcall_ctx size must stay 224 bytes");
 
 #endif // XDP_TAILCALL_H

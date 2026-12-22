@@ -76,6 +76,7 @@ type EVPNRoute struct {
 	// PE's locator length from it (see RemoteSrc), so a route originated
 	// from a locator that is not /48 must carry it.
 	SIDStructure       SIDStructure
+	EndpointBehavior   uint16
 	NextHop            string
 	ESImportRT         string
 	SingleActive       bool

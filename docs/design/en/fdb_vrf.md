@@ -1,0 +1,119 @@
+# L2VPN / L3VPN data plane design
+
+## Overview
+
+This document describes the data plane design for L2VPN/L3VPN over SRv6.
+Packets are forwarded on the XDP hot path, and the kernel bridge serves as the slow path and for learning.
+
+## L3VPN (End.DT4/DT6/DT46)
+
+### How it works
+
+Vinbero uses `bpf_fib_lookup(params.ifindex=VRF)` on a Linux VRF.
+VRF devices are created with the `VrfService/VrfCreate` API. The device is created as the kernel facet of a first-class VRF object (a vrf_id is assigned at the same time), and the ifindex is resolved from `vrf_name` when the SID is registered. For the VRF object as a whole, see [vrf.md](vrf.md).
+
+```
+VrfCreate API → netlink: create VRF + unreachable default in the table (+ assign vrf_id)
+SidFunctionCreate API → vrf_name → resolve ifindex → write BPF map
+
+Packet processing:
+  SRv6 packet → SID match → sid_aux_entry.l3vrf.vrf_ifindex
+    → decapsulate → bpf_fib_lookup(ifindex=VRF) → redirect
+      (a destination missing from the VRF table hits the unreachable default and is dropped)
+```
+
+## L2VPN (End.DT2 + H.Encaps.L2)
+
+### Bridge Domain (BD)
+
+The FDB is scoped by Bridge Domain ID. Namespacing the FDB by BD ID instead of by VLAN avoids collisions when VLANs overlap.
+
+For a detailed explanation of BDs themselves, see [bridge_domain.md](bridge_domain.md).
+
+### Data flow
+
+```
+H.Encaps.L2 sender (customer port)
+
+  XDP:
+    ① headend_l2_map[(ifindex, vlan_id)] → headend_entry (includes bd_id)
+    ② src MAC learning: fdb_map[(bd_id, src_MAC)] = {oif=ingress_ifindex}
+       read-before-write skips the write if the existing entry is the same
+       a remote entry (is_remote=1) is not overwritten
+    ③ dst MAC check
+       ├─ broadcast/multicast → BUM meta + XDP_PASS → TC clone-to-self flood
+       ├─ fdb_map hit, local → XDP_PASS → bridge forwarding
+       ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
+       └─ fdb_map miss → BUM meta + XDP_PASS → TC clone-to-self flood
+
+  When bd_id == 0:
+    No MAC learning. Every frame is SRv6-encapsulated directly with H.Encaps.L2 (for P2P)
+
+End.DT2 receiver
+
+  XDP:
+    ① SID match → sid_function_entry.bd_id, bridge_ifindex
+    ② decapsulate → inner L2 frame
+    ③ learn the inner src MAC as a remote entry
+       bd_peer_reverse_map resolves outer src → peer_index in O(1)
+       an entry that points at an Ethernet Segment peer (index 32 to 63) is not rewritten
+    ④ fdb_map[(bd_id, dst_MAC)] lookup
+       ├─ hit, local → bpf_redirect(oif) (fast path)
+       ├─ hit, remote → XDP_PASS (prevents a routing loop)
+       └─ miss → bpf_redirect(bridge_ifindex) → bridge flood
+
+FDB watcher (auxiliary)
+  registered dynamically with FDBWatcher when the VrfBridgeAttach API is called
+  Netlink RTM_NEWNEIGH → identify the bridge by MasterIndex → sync to fdb_map tagged with bd_id
+```
+
+### BUM forwarding
+
+XDP can return only one action per packet, so it cannot clone packets.
+BUM traffic is forwarded to the remote PEs with the clone-to-self pattern in TC BPF.
+
+Processing goes like this.
+1. XDP detects a BUM frame, writes vlan_id into the metadata with `bpf_xdp_adjust_meta`, and returns XDP_PASS
+2. TC Mode 1 reads the metadata and, for each PE in bd_peer_map, re-injects the packet into itself with clone_redirect
+3. TC Mode 2 adds the SRv6 header to each clone, restores the VLAN tag into the inner frame, and redirects it
+
+The VLAN has to be materialized because generic XDP moves the VLAN tag from the packet data into `skb->vlan_tci` when it converts the xdp_buff into an skb.
+
+### Port VLAN
+
+The key of `headend_l2_map` is `(ifindex, vlan_id)`.
+The same VLAN can be bound to a different BD on each port. Untagged traffic is expressed as `vlan_id=0`.
+
+| Case | Key | Meaning |
+|--------|------|------|
+| tagged | `(eth1, VLAN=100)` | Make VLAN 100 on eth1 an L2VPN |
+| untagged | `(eth1, VLAN=0)` | Make untagged traffic on eth1 an L2VPN |
+| Same VLAN, different BDs | `(eth1, 100)` and `(eth2, 100)` | Bound to different BDs |
+
+### XDP MAC learning
+
+XDP sees frames before the bridge does, so during H.Encaps.L2 processing XDP writes the src MAC into `fdb_map` itself. The FDB can be built by XDP alone, without relying on the bridge. The FDB watcher helps by learning from the frames that XDP handed to the kernel with XDP_PASS.
+
+Local learning does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering remote MACs learned by End.DT2.
+
+### BPF maps
+
+| Map | Key | Value | Purpose |
+|--------|------|-----|------|
+| `sid_function_map` | IPv6 prefix (LPM) | action, vrf_ifindex, bd_id, bridge_ifindex | SID → endpoint function |
+| `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap settings |
+| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index, bd_id | MAC in a BD → where to send it |
+| `bd_peer_map` | (bd_id, index) | headend_entry | Remote PEs in a BD. Index 0 to 31 are flood slots, 32 to 63 are Ethernet Segment peers, and 64 to 127 are unicast-only peers such as those from RT2 |
+| `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | Reverse lookup from outer src to peer_index |
+
+For the index ranges of `bd_peer_map` and the number of nodes that fit in one BD (32 remote PEs, 33 nodes in total), see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd). MAC learning rewrites an FDB entry in the same way whether the peer it learned from is in a flood slot or in the unicast range. The only entries it does not rewrite are those the control plane pointed at an Ethernet Segment peer.
+
+## Resource management
+
+Both VRF devices and bridges are managed through the `VrfService` API as facets of a first-class VRF object (see [vrf.md](vrf.md)). Vinbero creates the resources over netlink and persists them in a JSON state file. On restart, Reconcile restores the state, and at boot the resources are seeded into the VRF objects as facets.
+
+Calling VrfBridgeAttach also registers the bridge with FDBWatcher. At registration, the FDB entries the bridge already has go into `fdb_map` as well. At daemon startup, all bridges and bridge facets in the state are registered before FDBWatcher starts, so the MACs the bridge learned before the restart also return to `fdb_map`. FDBWatcher subscribes to neighbour events first and then reads the existing FDB with a separate request. When the subscription ends (for example because the receive buffer overflowed), it subscribes again with the same backoff and logging as the keeper of the encap next hops ([vrf.md](vrf.md#neighbours-of-encap-next-hops)) and reads the existing FDB again. MACs learned or moved in the meantime enter `fdb_map` on that reread. MACs the bridge removed in the meantime stay in `fdb_map` until an ageing pass removes them. When reading the existing FDB fails (including when the kernel interrupts the dump), it reads again with the same backoff as the resubscription, and logs a warning (`netlink listing incomplete; retrying`) only when the error changes.
+
+Circuits created with `HeadendL2Create` (`headend_l2_map` and the ESI) are also saved in the state file and restored on restart. Ethernet Segments created with `EsCreate` (`esi_map`, including the DF and the RT4 RD chosen by the operator) are saved in the state file too and restored before the circuits, with or without `pin_maps` ([persistence.md](persistence.md#ethernet-segment)). The ESI of a BD peer created by hand survives only with `pin_maps`; peers and ES members created from BGP RT2 / RT3 / RT4 come back as the routes are received. The EVPN FDB entries and peers written by the previous BGP applier are removed before XDP is attached, with or without BGP, and if BGP is enabled they are written again as the routes are received. For details on both, see [persistence.md](persistence.md#l2-headend-circuits) and [vrf.md](vrf.md#persistence-and-boot). On delete or detach, both check that no SID refers to them and return an error if one does (deleting a VRF is also refused while an ingress AC, a vrf-bgp binding, or an attached bridge remains).
+
+For the dependencies between API calls and the order in which to use them, see [api_sequence.md](api_sequence.md).

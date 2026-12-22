@@ -284,8 +284,12 @@ func (s *BumDevmapSync) SyncBD(bdID uint16) error {
 	if err != nil {
 		return err
 	}
+	irbBDs, err := s.scanIRBBDs()
+	if err != nil {
+		return err
+	}
 	seen := map[string]struct{}{}
-	b, err := s.buildBDLocked(bdID, acs[bdID], seen)
+	b, err := s.buildBDLocked(bdID, acs[bdID], irbBDs[bdID], seen)
 	if err != nil || b == nil {
 		return err
 	}
@@ -335,10 +339,18 @@ func (s *BumDevmapSync) ingressVrf(ifindex uint32, vlan uint16) (uint32, bool, e
 const splitACsReason = "its ACs resolve a peer differently (an iif ip rule, a VRF, or an AC with no usable route), " +
 	"and its devmap holds one uplink per peer"
 
+// irbGatewayReason is why a BD with an active IRB gateway runs in tc mode
+// (unservable): xdp mode broadcasts BUM directly into the BD devmap and skips
+// the kernel bridge/SVI, so hosts could never resolve the anycast gateway via ARP/ND.
+const irbGatewayReason = "it has an IRB gateway configured, and xdp mode BUM does not deliver ARP/ND to the kernel bridge"
+
 // unservable returns why xdp mode cannot serve a BD with these ACs and
 // flood slots, or "". Such a BD gets no devmap, so its BUM takes the tc
 // path and the bridge (BUM_XDP_FALLBACK).
-func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot) string {
+func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot, hasIRB bool) string {
+	if hasIRB {
+		return irbGatewayReason
+	}
 	// xdp mode forwards a frame with its VLAN tag unchanged, local copies
 	// and known unicast alike. That is what the bridge does too as long as
 	// every AC of the BD uses the same VLAN ID, whether its members are the
@@ -575,7 +587,7 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 
 // buildBDLocked builds the devmaps of one BD. A BD that gets no devmap is
 // cleared right away, and the build is nil.
-func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]struct{}) (*bdBuild, error) {
+func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, hasIRB bool, seen map[string]struct{}) (*bdBuild, error) {
 	if s.modeOf(bdID) != BumModeXDP || len(acs) == 0 {
 		return nil, s.clearBDLocked(bdID, "")
 	}
@@ -595,7 +607,7 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, seen map[string]
 	if err != nil {
 		return nil, err
 	}
-	reason := unservable(acs, ifindexes, slots)
+	reason := unservable(acs, ifindexes, slots, hasIRB)
 	if reason == "" && split {
 		reason = splitACsReason
 	}
@@ -885,6 +897,37 @@ func (s *BumDevmapSync) scanACs() (map[uint16][]bumAC, error) {
 	return out, nil
 }
 
+// scanIRBBDs returns the set of bridge domains that have an active IRB
+// gateway (irb_policy_map[0].enabled != 0 and an entry in bd_irb_gw_map
+// with l3_vrf_id != 0).
+func (s *BumDevmapSync) scanIRBBDs() (map[uint16]bool, error) {
+	if s.objs.IrbPolicyMap == nil || s.objs.BdIrbGwMap == nil {
+		return nil, nil
+	}
+	var pol IrbPolicy
+	if err := s.objs.IrbPolicyMap.Lookup(uint32(0), &pol); err != nil {
+		return nil, fmt.Errorf("read irb_policy: %w", err)
+	}
+	if pol.Enabled == 0 {
+		return nil, nil
+	}
+	out := map[uint16]bool{}
+	var (
+		key BdIrbGwKey
+		val BdIrbGwVal
+	)
+	it := s.objs.BdIrbGwMap.Iterate()
+	for it.Next(&key, &val) {
+		if key.BdId != 0 && val.L3VrfId != 0 {
+			out[key.BdId] = true
+		}
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("scan bd_irb_gw: %w", err)
+	}
+	return out, nil
+}
+
 // SyncAll rebuilds every BD the maps know about and drops devmaps of BDs
 // that no longer exist.
 func (s *BumDevmapSync) SyncAll() error {
@@ -892,6 +935,10 @@ func (s *BumDevmapSync) SyncAll() error {
 	defer s.mu.Unlock()
 
 	acs, err := s.scanACs()
+	if err != nil {
+		return err
+	}
+	irbBDs, err := s.scanIRBBDs()
 	if err != nil {
 		return err
 	}
@@ -917,7 +964,7 @@ func (s *BumDevmapSync) SyncAll() error {
 		seen   = map[string]struct{}{}
 	)
 	for bd := range bds {
-		b, err := s.buildBDLocked(bd, acs[bd], seen)
+		b, err := s.buildBDLocked(bd, acs[bd], irbBDs[bd], seen)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -1201,9 +1248,9 @@ func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 	}
 }
 
-// resyncBumAll rebuilds every BD's devmaps: after a change to the front
-// door's classification (ingress_vrf_map, ingress_policy_map), which sets
-// the VRF the copies and the probe look an AC's peers up with.
+// resyncBumAll rebuilds every BD's devmaps after a global classification or
+// IRB gateway change (ingress_vrf_map, ingress_policy_map, bd_irb_gw_map,
+// irb_policy_map).
 func (m *MapOperations) resyncBumAll() {
 	m.bumMu.Lock()
 	s := m.bum

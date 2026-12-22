@@ -1,0 +1,240 @@
+# Bridge Domain (BD)
+
+## What a BD is
+
+A BD is a group ID that decides which MAC address table (FDB) to use.
+
+Think of an L2 switch that keeps a separate MAC address table for each BD. Only ports with the same BD ID can talk to each other at L2.
+
+## Why the VLAN ID is not enough
+
+```
+router1 eth0 ──── VLAN 100 ──── customer A host1
+router1 eth1 ──── VLAN 100 ──── customer B host3
+```
+
+Different ports of the same router can use VLAN 100 for different customers. If the FDB key were `(VLAN, MAC)`, the MACs of customer A and customer B would end up in the same table.
+
+With a BD ID, they can be separated like this.
+
+```
+eth0/VLAN 100 → BD 100 (customer A)
+eth1/VLAN 100 → BD 200 (customer B)
+```
+
+The FDB is keyed by `(bd_id, MAC)`, so the tables of customers A and B are fully separate.
+
+In a simple setup, VLAN ID = BD ID is fine, for example VLAN 100 → BD 100.
+
+## bd_id=0 versus bd_id>0
+
+```
+bd_id=0:   SRv6-encapsulate every frame as is (for P2P)
+bd_id>0:   learn MACs and forward efficiently (for P2MP)
+```
+
+### With bd_id=0, every frame is encapsulated
+
+```
+host1 → [every frame] → SRv6 encap → remote PE → decap → host2
+```
+
+Use this for one-to-one connections. Every incoming frame is wrapped in SRv6 and sent. There is no MAC learning and no BUM flooding.
+
+### With bd_id>0, MACs are learned to pick the destination
+
+```
+① First exchange (ARP broadcast)
+   host1 → router1: MAC unknown → flood to every PE → reaches host2
+
+② Unicast after learning
+   host1 → router1: host2's MAC is known to be behind PE3 → encap to PE3 only → host2
+```
+
+Thanks to MAC learning, unicast traffic from the second packet on is not sent to PEs that do not need it.
+
+## How the three APIs use it
+
+### ① HeadendL2Create puts a port into a BD
+
+```json
+{
+  "vlan_id": 100,
+  "interface_name": "eth0",
+  "src_addr": "fc00:1::1",
+  "segments": ["fc00:2::1", "fc00:3::3"],
+  "bd_id": 100
+}
+```
+
+Frames that arrive on VLAN 100 of eth0 are handled as BD 100. A port of a VRF that Vinbero manages and closes with an unreachable default cannot be used as the port, and `HeadendL2Create` returns an error (the outer header of the encap and of the BUM copies would be looked up in the VRF table through that interface and stop there; see [vrf.md](vrf.md#outer-route-of-an-encap)).
+
+- With `bd_id: 100`, MAC learning and FDB lookups are enabled. Encapsulation uses the `src_addr` and segments of the BD's peers, so the circuit's `segments` can be left out, and the circuit's `src_addr` and `segments` are not used for encap.
+- If `bd_id` is left out it is 0, and every frame is encapsulated directly with the circuit's `segments`. In this case at least one entry in `segments` is required, and `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes (not loopback, link-local, multicast or IPv4-mapped).
+- `bd_id` is 0-65535 and `vlan_id` is 0-4095. Values out of range are rejected rather than truncated into another BD or VLAN. Circuits that an earlier version saved with a `vlan_id` above 4095 can be removed with `hl2 delete`.
+- `mode` is H.Encaps.L2 (the default) or H.Encaps.L2.Red. The dispatcher treats a circuit in any other mode as no circuit at all, so other modes and plugin slots are rejected.
+
+### ② SidFunctionCreate names the BD to use after decap
+
+```json
+{
+  "trigger_prefix": "fc00:3::3/128",
+  "action": "SRV6_LOCAL_ACTION_END_DT2",
+  "bd_id": 100,
+  "bridge_name": "br100"
+}
+```
+
+After the SRv6 packet is decapsulated, the destination is looked up in the FDB of BD 100.
+
+- `bd_id` selects the FDB table in which the dst MAC of the inner frame is looked up. It is 0-65535; values out of range are rejected.
+- `bridge_name` is the Linux bridge device to flood the frame on when its destination MAC is not in the FDB.
+
+### ③ BdPeerCreate registers remote PEs in a BD
+
+```json
+{
+  "peers": [{
+    "bd_id": 100,
+    "src_addr": "fc00:1::1",
+    "segments": ["fc00:2::1", "fc00:3::3"]
+  }]
+}
+```
+
+This adds a remote PE to BD 100. When BUM traffic occurs, a copy is sent to every PE registered here.
+
+- `bd_id` is 1-65535. BD 0 is for circuits that use no BD and does not look up peers, so it is rejected.
+- `segments` is one or more IPv6 addresses. BUM copies are encapsulated with these segments. `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes.
+- `mode` is H.Encaps.L2 (the default), H.Encaps.L2.Red, or a headend_l2 plugin slot (16-31). With a slot, unicast to this peer goes through the plugin. There is no check that a plugin is registered in the slot, so until one is, unicast to this peer is discarded. BUM copies are encapsulated with H.Encaps.L2.
+
+The `oif` of a static entry created with `FdbCreate` must be the ifindex of an interface on this host. Static entries are not replaced by learning, so if you write an ifindex that does not exist, frames to that MAC received by End.DT2 are redirected to that ifindex and discarded until the entry is deleted. Unicast frames that come in from a local port are discarded in the same way in an xdp-mode BD that has a devmap. In a tc-mode BD, and in a BD without a devmap, they are passed to the bridge and follow the bridge's forwarding from there. A static entry in BD 0 can be created, because End.DT2 with `bd_id` 0 looks it up.
+
+## Relationship with the Linux bridge
+
+A BD itself is an ID for scoping the FDB and conceptually needs no Linux bridge. In practice, though, End.DT2 (the decap side) needs a Linux bridge.
+
+### Why the decap side needs a bridge
+
+On an FDB miss, there has to be a way to deliver the decapsulated frame to the local customer ports. Decapsulated frames are received on the uplink (the SRv6 transit interface), so passing them up with XDP_PASS does not get them to the customer ports. With a bridge, they can be flooded to the customer ports that are bridge members.
+
+```
+without bridge: decap → XDP_PASS → uplink kernel stack → never reaches the customer port
+with bridge:    decap → bpf_redirect(bridge_ifindex) → bridge floods → reaches the customer port
+```
+
+### The headend side works without a bridge
+
+On the headend (H.Encaps.L2) side, XDP processes frames directly on the customer port, so it works without a bridge. The original packet of a BUM flood goes to the kernel stack with TC_ACT_OK, but with only one customer port there is no need for local flooding.
+
+If the same BD has several customer ports and you also want L2 forwarding between them locally, the headend side needs a bridge too.
+
+### Summary
+
+| Location | Bridge | Reason |
+|------|--------|------|
+| End.DT2 (decap side) | Required | To flood decapsulated frames to the customer ports on an FDB miss |
+| H.Encaps.L2 (headend side) | Not needed with one customer port | Needed for local L2 forwarding between several ports |
+
+In a BD with `settings.l2.bum_mode: xdp`, local flooding and known unicast are also done in XDP, and the bridge is not on the path. In exchange, bridge features such as STP and IGMP snooping do not take effect. For details, see [bum_mode.md](bum_mode.md).
+
+### How to create the bridge
+
+The bridge is created with the `VrfService/VrfBridgeAttach` API as the L2 facet of a VRF object (see [vrf.md](vrf.md)). The API creates the bridge over netlink, enslaves the member interfaces, records the bridge as a facet of the owning VRF, and registers it with FDBWatcher automatically. Each bd_id belongs to exactly one VRF.
+
+### The bridge's L3 role and the host stack
+
+The bridge of a bridge domain is L2 only. Do not give it an IP address or a gateway. A bridge device has an IP input path into the host, so when a device on a bridge port (such as a CNI L2 pod) sends a frame to the bridge's MAC, the frame reaches the host stack. With forwarding enabled, frames addressed to a SID of another PE or to an address of the node go out to the underlay or are delivered locally, and tenant isolation breaks. This is one case of "an AC that is not enslaved to a VRF device" ([vrf.md](vrf.md#local-sids-and-acs)). In a setup where the bridge is not enslaved to the tenant's VRF device, block IP input on the bridge device for both families (`disable_ipv6`, `ipv4.*.forwarding=0`, `rp_filter=1`, `arp_ignore=8`, and so on). Sysctls alone still let through broadcasts with source 0.0.0.0 and frames to the reserved group addresses (`01:80:c2:00:00:0X`). Dropping everything in the bridge's tc ingress and setting the ports' `group_fwd_mask` to 0xfffd stops both. CNI L2 mode sets this up automatically when it attaches a pod and verifies it on CHECK. For the list of settings and the reasons for them, see [cni.md](cni.md#keeping-l3-off-the-bridge-host-stack-isolation).
+
+## How MAC learning works
+
+### Local learning records the MACs on customer ports
+
+```
+host1 → eth0 → XDP:
+  record that src MAC = AA:BB:CC:DD:EE:FF is on this port (eth0)
+  → fdb_map[(BD100, AA:BB:CC:DD:EE:FF)] = { oif=eth0, local }
+```
+
+### Remote learning records the MACs behind SRv6
+
+```
+SRv6 packet → End.DT2 decap → inner frame:
+  record that src MAC = 11:22:33:44:55:66 is behind PE3 (peer_index=0)
+  → fdb_map[(BD100, 11:22:33:44:55:66)] = { remote, peer_index=0 }
+```
+
+The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to PE3 instead of being flooded as BUM.
+
+### Protecting what was learned
+
+Local learning does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3").
+
+### Local entries of the bridge and ageing
+
+In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto-advertisement turns it into RT2 routes.
+
+- The MACs of the bridge's ports and the bridge's own MAC are copied into `fdb_map` but are not advertised as RT2. Decapsulated frames are redirected to the bridge's transmit path, so they never reach the host. A MAC that the operator placed on a port, as with `bridge fdb add MAC dev tap0 master`, is advertised as RT2
+- The kernel decides how long the MACs held by the bridge live. Ageing by `settings.fdb_aging_seconds` does not remove local MACs that the bridge holds. When a MAC is removed by `ageing_time`, the notification triggers a withdraw. Static entries also stay until the bridge removes them
+- A MAC that XDP has seen within the last 30 seconds stays in `fdb_map` and in RT2 even if the bridge ages it out, because a host that talks only to remote hosts is invisible to the bridge. Once XDP stops seeing it too, it is removed by ageing
+- For a MAC that has been quiet for longer than that, bridge ageing withdraws the RT2. When XDP learns it again, it goes back into RT2 at the next ageing cycle
+
+## Configuration examples
+
+### Minimal P2P setup without a BD
+
+```bash
+# router1: SRv6-encapsulate all VLAN 100 traffic (bd_id left out, so it is 0)
+curl -X POST .../HeadendL2Create -d '{
+  "headend_l2s": [{"vlan_id":100, "interface_name":"eth0",
+    "src_addr":"fc00:1::1", "segments":["fc00:3::3"]}]
+}'
+
+# router3: decapsulate and output directly (Linux native)
+ip -6 route add fc00:3::3/128 encap seg6local action End.DX2 oif eth0 dev lo
+```
+
+### P2MP setup with a BD
+
+```bash
+# === router1 (headend side) ===
+
+# bind eth0/VLAN100 to BD100
+curl -X POST .../HeadendL2Create -d '{
+  "headend_l2s": [{"vlan_id":100, "interface_name":"eth0",
+    "src_addr":"fc00:1::1", "segments":["fc00:2::1","fc00:3::3"],
+    "bd_id":100}]
+}'
+
+# register the remote PE (router3) in BD100
+curl -X POST .../BdPeerCreate -d '{
+  "peers": [{"bd_id":100, "src_addr":"fc00:1::1",
+    "segments":["fc00:2::1","fc00:3::3"]}]
+}'
+
+# === router3 (decap side) ===
+
+# attach the bridge as the VRF's L2 facet (also registered with FDBWatcher automatically)
+curl -X POST .../VrfService/VrfBridgeAttach -d '{
+  "vrf_name": "evi-100",
+  "bridge": {"name":"br100", "bd_id":100, "members":["eth1"]}
+}'
+
+# decap with End.DT2 and forward with the FDB of BD100; on a miss, flood to br100
+curl -X POST .../SidFunctionCreate -d '{
+  "sid_functions": [{"trigger_prefix":"fc00:3::3/128",
+    "action":"SRV6_LOCAL_ACTION_END_DT2",
+    "bd_id":100, "bridge_name":"br100"}]
+}'
+
+# configure the return path from router3 to router1
+curl -X POST .../HeadendL2Create -d '{
+  "headend_l2s": [{"vlan_id":100, "interface_name":"eth1",
+    "src_addr":"fc00:3::3", "segments":["fc00:2::2","fc00:1::2"],
+    "bd_id":100}]
+}'
+curl -X POST .../BdPeerCreate -d '{
+  "peers": [{"bd_id":100, "src_addr":"fc00:3::3",
+    "segments":["fc00:2::2","fc00:1::2"]}]
+}'
+```

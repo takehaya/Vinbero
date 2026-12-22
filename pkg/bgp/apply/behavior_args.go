@@ -72,9 +72,13 @@ func (a *Applier) ignoreArgumentSIDOfUnknownBehavior(ev bgp.RouteEvent) bgp.Rout
 func (a *Applier) ignoreEVPNArgumentSIDOfUnknownBehavior(ev bgp.RouteEvent) bgp.RouteEvent {
 	r := *ev.EVPN
 	changed := false
-	if r.SIDStructure.ArgumentLen != 0 && !a.recognizesBehavior(ev.EndpointBehavior) {
-		a.logIgnoredArgumentSID(ev, r.SRv6SID, ev.EndpointBehavior, r.SIDStructure)
-		r.SRv6SID, r.SIDStructure, r.RemoteSrc = "", bgp.SIDStructure{}, ""
+	l2Behavior := r.EndpointBehavior
+	if l2Behavior == 0 && r.Type != bgp.EVPNRouteTypeIPPrefix {
+		l2Behavior = ev.EndpointBehavior
+	}
+	if r.SIDStructure.ArgumentLen != 0 && !a.recognizesBehavior(l2Behavior) {
+		a.logIgnoredArgumentSID(ev, r.SRv6SID, l2Behavior, r.SIDStructure)
+		r.SRv6SID, r.SIDStructure, r.EndpointBehavior, r.RemoteSrc = "", bgp.SIDStructure{}, 0, ""
 		changed = true
 	}
 	l3Behavior := r.L3EndpointBehavior

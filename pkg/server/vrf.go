@@ -73,6 +73,7 @@ type VrfServer struct {
 	sids     SidLister
 	bindings BindingGetter
 	bridges  vrf.BridgeOps
+	irbs     vrf.IRBOps
 	fdb      FdbRegistrar
 	evpn     *EvpnCoordinator // nil unless EVPN auto-advertise is on
 	// evpnReplay re-applies the EVPN loc-rib through the applier; nil when
@@ -152,8 +153,17 @@ func NewVrfServer(mgr *vrf.Manager, prog vrf.Programmer, dev vrf.DeviceOps, sids
 	if mu == nil {
 		mu = &sync.Mutex{}
 	}
-	return &VrfServer{mgr: mgr, prog: prog, resolve: vrf.ResolveByName, dev: dev, sids: sids, bindings: bindings, bridges: bridges, fdb: fdb, evpn: evpn, evpnReplay: evpnReplay, mu: mu, grantLease: grantLease,
+	var irbs vrf.IRBOps
+	if ops, ok := bridges.(vrf.IRBOps); ok {
+		irbs = ops
+	}
+	return &VrfServer{mgr: mgr, prog: prog, resolve: vrf.ResolveByName, dev: dev, sids: sids, bindings: bindings, bridges: bridges, irbs: irbs, fdb: fdb, evpn: evpn, evpnReplay: evpnReplay, mu: mu, grantLease: grantLease,
 		links: vrf.SnapshotLinks, members: vrf.SnapshotMembers, linkByName: vrf.SnapshotLink, linkByIndex: vrf.SnapshotLinkByIndex, logger: zap.NewNop()}
+}
+
+// SetIRBOps installs the kernel mechanics surface for Symmetric EVPN IRB.
+func (s *VrfServer) SetIRBOps(ops vrf.IRBOps) {
+	s.irbs = ops
 }
 
 // SetDeviceAttached installs the in-memory data-plane attachment check
@@ -284,6 +294,9 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 	}
 	if in.GetBridge() != nil {
 		return fail("the bridge facet is managed via VrfBridgeAttach, not VrfCreate")
+	}
+	if in.GetIrb() != nil {
+		return fail("the irb facet is managed via VrfIrbAttach, not VrfCreate")
 	}
 	if in.GetVrfId() != 0 || in.GetIfindex() != 0 {
 		return fail("vrf_id and ifindex are server-assigned and must be unset")
@@ -481,6 +494,12 @@ func (s *VrfServer) deleteRefusalLocked(name string, v vrf.VRF) string {
 	}
 	if v.Bridge != nil {
 		return fmt.Sprintf("bridge %q is attached; detach it first (vrf bridge-detach)", v.Bridge.Name)
+	}
+	if v.IRB != nil {
+		return "an IRB facet is attached; detach it first (vrf irb-detach)"
+	}
+	if refs := s.mgr.IRBReferencingL3VRF(name); len(refs) > 0 {
+		return fmt.Sprintf("IRB facet(s) on VRF(s) %s reference this L3 VRF; detach them first (vrf irb-detach)", strings.Join(refs, ", "))
 	}
 	return ""
 }
@@ -680,6 +699,10 @@ func (s *VrfServer) VrfBridgeDetach(
 	}
 	if v.Bridge == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("vrf %q carries no bridge facet", vrfName))
+	}
+	if v.IRB != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("vrf %q has an IRB facet attached; detach it first (vrf irb-detach)", vrfName))
 	}
 	// The exporter's own End.DT2U/DT2M lifecycle SIDs are released by the
 	// Disable below, so they must not block the detach.
@@ -1311,6 +1334,14 @@ func vrfToProto(v vrf.VRF) *v1.Vrf {
 			BdId:    uint32(v.Bridge.BdID),
 			Members: v.Bridge.Members,
 			Ifindex: v.Bridge.Ifindex,
+		}
+	}
+	if v.IRB != nil {
+		out.Irb = &v1.VrfIrb{
+			L3Vrf:       v.IRB.L3VRF,
+			AnycastMac:  v.IRB.AnycastMAC,
+			AnycastIpv4: v.IRB.AnycastIPv4,
+			AnycastIpv6: v.IRB.AnycastIPv6,
 		}
 	}
 	return out

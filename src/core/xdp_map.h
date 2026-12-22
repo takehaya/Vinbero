@@ -439,6 +439,39 @@ struct {
     __uint(map_flags, BPF_F_RDONLY_PROG);
 } bd_local_esi_map SEC(".maps");
 
+// Symmetric EVPN IRB: global enable gate + {bd_id, dmac} -> {l3_vrf_id, svi_ifindex}.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, struct irb_policy);
+    __uint(max_entries, 1);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
+} irb_policy_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct bd_irb_gw_key);
+    __type(value, struct bd_irb_gw_val);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
+} bd_irb_gw_map SEC(".maps");
+
+static __always_inline const struct bd_irb_gw_val *irb_gw_lookup(
+    __u16 bd_id, const __u8 *dmac)
+{
+    __u32 pkey = 0;
+    struct irb_policy *pol = bpf_map_lookup_elem(&irb_policy_map, &pkey);
+    if (!pol || !pol->enabled)
+        return NULL;
+
+    struct bd_irb_gw_key key = { .bd_id = bd_id };
+    __builtin_memcpy(key.mac, dmac, ETH_ALEN);
+    struct bd_irb_gw_val *gw = bpf_map_lookup_elem(&bd_irb_gw_map, &key);
+    if (!gw || gw->l3_vrf_id == 0)
+        return NULL;
+    return gw;
+}
+
 // ========== Service programming (proxy return path) ==========
 //
 // {IFACE-IN ifindex, vlan} -> proxy return config. Written only by the

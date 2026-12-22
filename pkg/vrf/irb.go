@@ -1,0 +1,301 @@
+package vrf
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sort"
+	"strings"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
+)
+
+// IRB is the Symmetric EVPN IRB facet attached to a VRF's bridge domain (SVI).
+type IRB struct {
+	L3VRF       string
+	AnycastMAC  string
+	AnycastIPv4 string
+	AnycastIPv6 string
+}
+
+// IRBOps is the kernel mechanics + persistence surface for Symmetric EVPN IRB.
+// *netresource.ResourceManager satisfies it; tests use a fake.
+type IRBOps interface {
+	ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF string) error
+	TeardownIRB(bridgeName string) error
+}
+
+var (
+	ErrIRBNoBridge      = errors.New("vrf carries no bridge facet")
+	ErrIRBL3VRFNotFound = errors.New("target l3_vrf not found")
+	ErrIRBL3VRFNoDevice = errors.New("target l3_vrf has no kernel VRF device")
+	ErrIRBConflict      = errors.New("conflicting {bd_id, anycast_mac} IRB gateway")
+	ErrIRBNotAttached   = errors.New("vrf carries no IRB facet")
+	ErrIRBConfigure     = errors.New("configure IRB")
+)
+
+// ValidateIRBParams validates and canonicalizes IRB MAC and IPv4/IPv6 host CIDRs.
+func ValidateIRBParams(anycastMAC, anycastIPv4, anycastIPv6 string) (canonMAC, canonIPv4, canonIPv6 string, err error) {
+	canonMAC, err = validateAnycastMAC(anycastMAC)
+	if err != nil {
+		return "", "", "", err
+	}
+	if anycastIPv4 == "" && anycastIPv6 == "" {
+		return "", "", "", errors.New("at least one of anycast_ipv4 or anycast_ipv6 is required")
+	}
+	if anycastIPv4 != "" {
+		canonIPv4, err = validateAnycastIPv4(anycastIPv4)
+		if err != nil {
+			return "", "", "", err
+		}
+	}
+	if anycastIPv6 != "" {
+		canonIPv6, err = validateAnycastIPv6(anycastIPv6)
+		if err != nil {
+			return "", "", "", err
+		}
+	}
+	return canonMAC, canonIPv4, canonIPv6, nil
+}
+
+func validateAnycastMAC(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("anycast_mac is required")
+	}
+	hw, err := net.ParseMAC(raw)
+	if err != nil || len(hw) != 6 {
+		return "", fmt.Errorf("anycast_mac %q must be a 48-bit MAC address", raw)
+	}
+	if hw[0]&0x01 != 0 {
+		return "", fmt.Errorf("anycast_mac %q must be a unicast MAC address", raw)
+	}
+	allZero := true
+	for _, b := range hw {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return "", errors.New("anycast_mac must be non-zero")
+	}
+	return hw.String(), nil
+}
+
+func validateAnycastIPv4(raw string) (string, error) {
+	p, err := netip.ParsePrefix(raw)
+	if err != nil || !p.Addr().Is4() {
+		return "", fmt.Errorf("anycast_ipv4 %q must be a valid IPv4 CIDR (e.g. 10.10.0.1/24)", raw)
+	}
+	if p.Bits() < 1 || p.Bits() > 32 {
+		return "", fmt.Errorf("anycast_ipv4 %q prefix length must be 1..32", raw)
+	}
+	addr := p.Addr()
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsLoopback() || addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return "", fmt.Errorf("anycast_ipv4 %q must be a routable unicast host address", raw)
+	}
+	if p.Bits() <= 30 {
+		if addr == p.Masked().Addr() || addr == ipv4PrefixBroadcast(p) {
+			return "", fmt.Errorf("anycast_ipv4 %q must be a host address, not the network or broadcast address", raw)
+		}
+	}
+	return p.String(), nil
+}
+
+func ipv4PrefixBroadcast(p netip.Prefix) netip.Addr {
+	a := p.Masked().Addr().As4()
+	hostMask := ^uint32(0) >> uint(p.Bits())
+	val := binary.BigEndian.Uint32(a[:]) | hostMask
+	var out [4]byte
+	binary.BigEndian.PutUint32(out[:], val)
+	return netip.AddrFrom4(out)
+}
+
+func validateAnycastIPv6(raw string) (string, error) {
+	p, err := netip.ParsePrefix(raw)
+	if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() {
+		return "", fmt.Errorf("anycast_ipv6 %q must be a valid IPv6 CIDR (e.g. 2001:db8:10::1/64)", raw)
+	}
+	if p.Bits() < 1 || p.Bits() > 128 {
+		return "", fmt.Errorf("anycast_ipv6 %q prefix length must be 1..128", raw)
+	}
+	addr := p.Addr()
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsLoopback() {
+		return "", fmt.Errorf("anycast_ipv6 %q must be a routable unicast host address", raw)
+	}
+	return p.String(), nil
+}
+
+func (m *Manager) validateIRBLocked(vrfName string, in IRB) (IRB, string, error) {
+	if vrfName == "" {
+		return IRB{}, "", errors.New("vrf: name is required")
+	}
+	if vrfName == GlobalVRFName {
+		return IRB{}, "", errors.New("vrf: the reserved global VRF cannot carry an IRB facet")
+	}
+	v, ok := m.byName[vrfName]
+	if !ok {
+		return IRB{}, "", fmt.Errorf("%w %q", ErrUnknownVRF, vrfName)
+	}
+	if v.Bridge == nil {
+		return IRB{}, "", fmt.Errorf("vrf %q: %w", vrfName, ErrIRBNoBridge)
+	}
+	l3Name := in.L3VRF
+	if l3Name == "" {
+		l3Name = vrfName
+	}
+	if l3Name == GlobalVRFName {
+		return IRB{}, "", fmt.Errorf("vrf %q: irb l3_vrf cannot be the reserved %q VRF", vrfName, GlobalVRFName)
+	}
+	l3, ok := m.byName[l3Name]
+	if !ok {
+		return IRB{}, "", fmt.Errorf("vrf %q: %w %q", vrfName, ErrIRBL3VRFNotFound, l3Name)
+	}
+	if l3.Device == nil || l3.Device.TableID == 0 {
+		return IRB{}, "", fmt.Errorf("vrf %q: %w %q", vrfName, ErrIRBL3VRFNoDevice, l3Name)
+	}
+	mac, v4, v6, err := ValidateIRBParams(in.AnycastMAC, in.AnycastIPv4, in.AnycastIPv6)
+	if err != nil {
+		return IRB{}, "", fmt.Errorf("vrf %q: %w", vrfName, err)
+	}
+	for _, other := range m.byName {
+		if other.Name == vrfName || other.Bridge == nil || other.IRB == nil {
+			continue
+		}
+		if other.Bridge.BdID == v.Bridge.BdID && strings.EqualFold(other.IRB.AnycastMAC, mac) {
+			return IRB{}, "", fmt.Errorf("vrf %q: %w (bd_id=%d mac=%s already used by vrf %q)",
+				vrfName, ErrIRBConflict, v.Bridge.BdID, mac, other.Name)
+		}
+	}
+	return IRB{
+		L3VRF:       l3Name,
+		AnycastMAC:  mac,
+		AnycastIPv4: v4,
+		AnycastIPv6: v6,
+	}, v.Bridge.Name, nil
+}
+
+// SetIRB records the IRB facet on vrfName without calling netlink.
+// Used by boot seeding and after AttachIRB netlink configuration succeeds.
+func (m *Manager) SetIRB(vrfName string, irb IRB) (VRF, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	norm, _, err := m.validateIRBLocked(vrfName, irb)
+	if err != nil {
+		return VRF{}, err
+	}
+	v := m.byName[vrfName]
+	v.IRB = &norm
+	return v.clone(), nil
+}
+
+// AttachIRB validates the IRB facet, configures the bridge SVI via ops outside
+// m.mu, and records the facet on vrfName.
+func (m *Manager) AttachIRB(vrfName string, irb IRB, ops IRBOps) (VRF, error) {
+	m.mu.RLock()
+	norm, bridgeName, err := m.validateIRBLocked(vrfName, irb)
+	m.mu.RUnlock()
+	if err != nil {
+		return VRF{}, err
+	}
+	if err := ops.ConfigureIRB(bridgeName, norm.L3VRF, norm.AnycastMAC, norm.AnycastIPv4, norm.AnycastIPv6, vrfName); err != nil {
+		return VRF{}, fmt.Errorf("vrf %q: %w on bridge %s: %w", vrfName, ErrIRBConfigure, bridgeName, err)
+	}
+	return m.SetIRB(vrfName, norm)
+}
+
+// DetachIRB tears down the bridge SVI via ops outside m.mu and clears the IRB facet.
+func (m *Manager) DetachIRB(vrfName string, ops IRBOps) error {
+	m.mu.RLock()
+	v, ok := m.byName[vrfName]
+	if !ok {
+		m.mu.RUnlock()
+		return fmt.Errorf("%w %q", ErrUnknownVRF, vrfName)
+	}
+	if v.IRB == nil {
+		m.mu.RUnlock()
+		return fmt.Errorf("vrf %q: %w", vrfName, ErrIRBNotAttached)
+	}
+	if v.Bridge == nil {
+		m.mu.RUnlock()
+		return fmt.Errorf("vrf %q: %w", vrfName, ErrIRBNoBridge)
+	}
+	bridgeName := v.Bridge.Name
+	m.mu.RUnlock()
+
+	if err := ops.TeardownIRB(bridgeName); err != nil {
+		return fmt.Errorf("vrf %q: teardown IRB on bridge %s: %w", vrfName, bridgeName, err)
+	}
+	m.RemoveIRB(vrfName)
+	return nil
+}
+
+// RemoveIRB clears the IRB facet in memory without invoking netlink.
+func (m *Manager) RemoveIRB(vrfName string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.byName[vrfName]
+	if !ok || v.IRB == nil {
+		return false
+	}
+	v.IRB = nil
+	return true
+}
+
+// IRBReferencingL3VRF returns the sorted names of VRFs whose IRB facet targets l3VRFName.
+func (m *Manager) IRBReferencingL3VRF(l3VRFName string) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.irbReferencingL3VRFLocked(l3VRFName)
+}
+
+func (m *Manager) irbReferencingL3VRFLocked(l3VRFName string) []string {
+	var refs []string
+	for _, v := range m.byName {
+		if v.IRB != nil && v.IRB.L3VRF == l3VRFName {
+			refs = append(refs, v.Name)
+		}
+	}
+	sort.Strings(refs)
+	return refs
+}
+
+func (m *Manager) irbGatewaysSnapshot() (map[bpf.BdIrbGwKey]bpf.BdIrbGwVal, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	names := make([]string, 0, len(m.byName))
+	for name := range m.byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	gws := make(map[bpf.BdIrbGwKey]bpf.BdIrbGwVal)
+	for _, name := range names {
+		v := m.byName[name]
+		if v.IRB == nil || v.Bridge == nil {
+			continue
+		}
+		l3, ok := m.byName[v.IRB.L3VRF]
+		if !ok || l3.ID == GlobalVRFID {
+			return nil, fmt.Errorf("vrf %q: irb target l3_vrf %q has no valid vrf_id", v.Name, v.IRB.L3VRF)
+		}
+		hw, err := net.ParseMAC(v.IRB.AnycastMAC)
+		if err != nil || len(hw) != 6 {
+			return nil, fmt.Errorf("vrf %q: invalid irb anycast_mac %q", v.Name, v.IRB.AnycastMAC)
+		}
+		var key bpf.BdIrbGwKey
+		key.BdId = v.Bridge.BdID
+		copy(key.Mac[:], hw)
+		if _, dup := gws[key]; dup {
+			return nil, fmt.Errorf("vrf %q: duplicate irb gateway {bd_id=%d, mac=%s}", v.Name, key.BdId, hw)
+		}
+		gws[key] = bpf.BdIrbGwVal{
+			L3VrfId:    l3.ID,
+			SviIfindex: v.Bridge.Ifindex,
+		}
+	}
+	return gws, nil
+}

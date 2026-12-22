@@ -324,11 +324,11 @@ func rt3(sid string) *bgp.EVPNRoute {
 // floodSlot is the index of the flood bd_peer behind the RT3 of rd (Ethernet
 // Tag 0, no originating router IP).
 func floodSlot(a *Applier, rd string) (uint16, bool) {
-	pk, ok := a.evpn.mcast[evpnMcastKey{rd: rd}]
+	st, ok := a.evpn.mcast[evpnMcastKey{rd: rd}]
 	if !ok {
 		return 0, false
 	}
-	return a.evpn.floods[pk].index, true
+	return a.evpn.floods[st.peer].index, true
 }
 
 // An RT3 installs a BUM flood bd_peer (End.DT2M) without touching the FDB.

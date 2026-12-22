@@ -368,8 +368,8 @@ func (a *Applier) removeEVPNRoute(k evpnRouteKey) esOutcome {
 		if st, ok := a.evpn.fdb[k.fdb()]; ok && !a.withdrawEVPNMac(k.fdb(), st) {
 			return esFailed
 		}
-	} else if pk, ok := a.evpn.mcast[k.mcast()]; ok {
-		a.withdrawEVPNMcast(k.mcast(), pk)
+	} else if st, ok := a.evpn.mcast[k.mcast()]; ok {
+		a.withdrawEVPNMcast(k.mcast(), st.peer)
 	}
 	return esDone
 }
