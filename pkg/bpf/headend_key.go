@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // headendKeyVRFBits is the length of the vrf_id field at the front of the
@@ -145,20 +147,194 @@ type headendKey[K any] interface {
 }
 
 // deleteHeadendKey removes one headend entry and its owner record by key,
-// after checking that requester owns it unless force is set.
-func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester OwnerTag, force bool, family string) error {
+// after checking that requester owns it unless force is set, and reports
+// whether the entry was there. The delete is exact on the LPM trie, so an
+// entry of a broader prefix that covers key is neither removed nor
+// counted. The caller holds headendLifecycle.
+func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester OwnerTag, force bool, family string) (bool, error) {
 	if !force {
 		if _, err := checkEntryOwner(owners, key, requester); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if err := deleteMapKey(main, key); err != nil {
-		return fmt.Errorf("failed to delete headend %s entry: %w", family, err)
+	existed, err := deleteMapKeyExisted(main, key)
+	if err != nil {
+		return false, fmt.Errorf("failed to delete headend %s entry: %w", family, err)
 	}
 	if err := owners.Delete(key); err != nil {
-		return fmt.Errorf("failed to delete headend %s owner: %w", family, err)
+		return existed, fmt.Errorf("failed to delete headend %s owner: %w", family, err)
 	}
-	return nil
+	return existed, nil
+}
+
+// deleteHeadendExact is deleteHeadendKey for a caller that tells a missing
+// entry from a deleted one. An owner record of another producer without an
+// entry (what an interrupted delete leaves) is a missing entry too, not an
+// ownership conflict; the record stays for its owner. The caller holds
+// headendLifecycle.
+func deleteHeadendExact[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, requester OwnerTag, family string) (bool, error) {
+	existed, err := deleteHeadendKey(main, owners, key, requester, false, family)
+	if !errors.Is(err, ErrEntryOwnerMismatch) {
+		return existed, err
+	}
+	_, lookupErr := lookupHeadendExact(main, key, family)
+	switch {
+	case lookupErr == nil:
+		return false, err
+	case errors.Is(lookupErr, ebpf.ErrKeyNotExist):
+		return false, nil
+	}
+	return false, lookupErr
+}
+
+// lookupHeadendExact reads the entry stored under key itself. A lookup in
+// the LPM trie answers with the longest prefix that covers the key, which
+// may be a broader one, so a hit is checked with headendKeyPresent. A key
+// without an entry of its own is ebpf.ErrKeyNotExist. The caller holds
+// headendLifecycle: the reads must see the same entries.
+func lookupHeadendExact[K comparable](main *ebpf.Map, key *K, family string) (*HeadendEntry, error) {
+	var entry HeadendEntry
+	if err := main.Lookup(key, &entry); err != nil {
+		return nil, fmt.Errorf("failed to lookup headend %s entry: %w", family, err)
+	}
+	present, err := headendKeyPresent(main, key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read headend %s keys: %w", family, err)
+	}
+	if !present {
+		return nil, fmt.Errorf("no headend %s entry for exactly this prefix: %w", family, ebpf.ErrKeyNotExist)
+	}
+	return &entry, nil
+}
+
+// headendKeyPresent reports whether key itself is stored in the LPM trie
+// main, in a few lookups whatever the size of the trie. Unlike a lookup,
+// NextKey matches the key exactly: from a stored key it returns the key
+// after it in the trie's order, or ErrKeyNotExist after the last one, and
+// from any other key it returns the first key, which follows no key. A
+// kernel whose NextKey is not exact (lpmNextKeyExact) may take a key that
+// is not stored for a stored one, but never the reverse, so there a key
+// it finds is confirmed by a walk of the keys and a key it does not find
+// is absent and costs no walk. An owner record without an entry costs a
+// walk only where NextKey takes its key for a stored one.
+func headendKeyPresent[K comparable](main *ebpf.Map, key *K) (bool, error) {
+	present, err := headendKeyNext(main, key)
+	if err != nil || !present || lpmNextKeyExact() {
+		return present, err
+	}
+	return headendKeyListed(main, key)
+}
+
+// headendKeyNext is headendKeyPresent by NextKey alone, exact on a kernel
+// whose NextKey is exact.
+func headendKeyNext[K comparable](main *ebpf.Map, key *K) (bool, error) {
+	var next, first K
+	nextErr := main.NextKey(key, &next)
+	if nextErr != nil && !errors.Is(nextErr, ebpf.ErrKeyNotExist) {
+		return false, nextErr
+	}
+	if err := main.NextKey(nil, &first); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil // an empty trie
+		}
+		return false, err
+	}
+	if nextErr != nil {
+		return true, nil // the last key
+	}
+	return next != first, nil
+}
+
+// headendKeyListed is headendKeyPresent by a walk over every key: one
+// lookup per stored key.
+func headendKeyListed[K comparable](main *ebpf.Map, key *K) (bool, error) {
+	found := false
+	err := eachKey(main, func(k *K) bool {
+		found = *k == *key
+		return !found
+	})
+	return found, err
+}
+
+// lpmNextKeyExact reports whether NextKey on an LPM trie of this kernel
+// matches its key exactly. Before the fix "bpf: Fix exact match conditions
+// in trie_get_next_key()" (Linux 6.13, 6.12.5, 6.6.66) it took a stored key
+// of the same length that shares only the first bits for the key itself:
+// beside a stored 10.1.0.0/16 it answered the key after 10.1.0.0/16 for
+// 10.2.0.0/16, not the first key. The answer is probed once on a trie of
+// one key; a failed probe counts as not exact.
+var lpmNextKeyExact = sync.OnceValue(probeLPMNextKeyExact)
+
+func probeLPMNextKeyExact() bool {
+	type probeKey struct {
+		PrefixLen uint32
+		Addr      [4]byte
+	}
+	m, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type:       ebpf.LPMTrie,
+		KeySize:    8,
+		ValueSize:  1,
+		MaxEntries: 1,
+		Flags:      unix.BPF_F_NO_PREALLOC,
+	})
+	if err != nil {
+		return false
+	}
+	defer func() { _ = m.Close() }()
+	stored := probeKey{PrefixLen: 16, Addr: [4]byte{10, 1}}
+	if err := m.Put(&stored, uint8(0)); err != nil {
+		return false
+	}
+	var next probeKey
+	err = m.NextKey(&probeKey{PrefixLen: 16, Addr: [4]byte{10, 2}}, &next)
+	return err == nil && next == stored
+}
+
+// GetHeadendV4Exact returns the entry of exactly triggerPrefix in VRF
+// vrfID, not one of a broader prefix that covers it (GetHeadendV4In).
+func (m *MapOperations) GetHeadendV4Exact(vrfID uint32, triggerPrefix string) (*HeadendEntry, error) {
+	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return lookupHeadendExact(m.objs.HeadendV4Map, key, "v4")
+}
+
+// GetHeadendV6Exact is the IPv6 counterpart of GetHeadendV4Exact.
+func (m *MapOperations) GetHeadendV6Exact(vrfID uint32, triggerPrefix string) (*HeadendEntry, error) {
+	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return lookupHeadendExact(m.objs.HeadendV6Map, key, "v6")
+}
+
+// DeleteHeadendV4Existed is DeleteHeadendV4In that also reports whether
+// triggerPrefix had an entry in VRF vrfID. DeleteHeadendV4In treats a
+// missing entry as deleted, as a repeated withdraw needs.
+func (m *MapOperations) DeleteHeadendV4Existed(vrfID uint32, triggerPrefix string, requester OwnerTag) (bool, error) {
+	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
+	if err != nil {
+		return false, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return deleteHeadendExact(m.objs.HeadendV4Map, m.headendV4Owners, key, requester, "v4")
+}
+
+// DeleteHeadendV6Existed is the IPv6 counterpart of DeleteHeadendV4Existed.
+func (m *MapOperations) DeleteHeadendV6Existed(vrfID uint32, triggerPrefix string, requester OwnerTag) (bool, error) {
+	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
+	if err != nil {
+		return false, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return deleteHeadendExact(m.objs.HeadendV6Map, m.headendV6Owners, key, requester, "v6")
 }
 
 // flushHeadend empties one headend map of every VRF, or of *vrfID alone
@@ -166,7 +342,7 @@ func deleteHeadendKey(main *ebpf.Map, owners *entryOwnerMap, key any, requester 
 // recorded), or every entry when force is set, and the owner records of
 // scope (every one when force is set) whose entry is already gone. Each
 // removed entry or record counts once. A malformed key is left in place
-// and reported after the rest is done.
+// and reported after the rest is done. The caller holds headendLifecycle.
 func flushHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryOwnerMap, vrfID *uint32, scope OwnerTag, force bool, family string) (uint32, error) {
 	var (
 		keys      []K
@@ -205,7 +381,7 @@ func flushHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryO
 	}
 	var count uint32
 	for i := range keys {
-		err := deleteHeadendKey(main, owners, &keys[i], scope, force, family)
+		_, err := deleteHeadendKey(main, owners, &keys[i], scope, force, family)
 		if errors.Is(err, ErrEntryOwnerMismatch) {
 			continue
 		}
@@ -247,8 +423,11 @@ func eachKey[K any](m *ebpf.Map, fn func(*K) bool) error {
 // pruneUnlistedHeadend removes what owner holds under the keys no listing
 // can name, a malformed prefix length: the entry and its owner record, or
 // an owner record left without its entry. Every well-formed key of any VRF
-// is in ListHeadendV4OwnerIDs and is the inventory's to prune.
-func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryOwnerMap, owner OwnerTag, family string) (int, error) {
+// is in ListHeadendV4OwnerIDs and is the inventory's to prune. The owner
+// map is scanned without lifecycle, so a full reconcile does not hold up
+// the writers of other producers; each removal takes it and checks the
+// owner again.
+func pruneUnlistedHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *ebpf.Map, owners *entryOwnerMap, owner OwnerTag, family string) (int, error) {
 	if owner == "" {
 		return 0, ErrEmptyOwner
 	}
@@ -264,7 +443,10 @@ func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners
 		if _, ok := PK(&key).prefix(); ok {
 			continue
 		}
-		if err := deleteHeadendKey(main, owners, &key, owner, false, family); err != nil {
+		lifecycle.Lock()
+		_, err := deleteHeadendKey(main, owners, &key, owner, false, family)
+		lifecycle.Unlock()
+		if err != nil {
 			return pruned, fmt.Errorf("prune headend_%s owner %q: vrf %d: %w", family, owner, PK(&key).vrf(), err)
 		}
 		pruned++
@@ -277,17 +459,80 @@ func pruneUnlistedHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners
 // cleanup (headend.PruneOwner) runs it after removing the owner's listed
 // entries, so an owner leaves nothing behind.
 func (m *MapOperations) PruneUnlistedHeadendV4(owner OwnerTag) (int, error) {
-	return pruneUnlistedHeadend[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, owner, "v4")
+	return pruneUnlistedHeadend[HeadendV4Key](&m.headendLifecycle, m.objs.HeadendV4Map, m.headendV4Owners, owner, "v4")
 }
 
 // PruneUnlistedHeadendV6 is the IPv6 counterpart of PruneUnlistedHeadendV4.
 func (m *MapOperations) PruneUnlistedHeadendV6(owner OwnerTag) (int, error) {
-	return pruneUnlistedHeadend[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, owner, "v6")
+	return pruneUnlistedHeadend[HeadendV6Key](&m.headendLifecycle, m.objs.HeadendV6Map, m.headendV6Owners, owner, "v6")
 }
 
 // listHeadend reads one headend map, every VRF. A malformed key is skipped;
-// the flushes report it.
-func listHeadend[K any, PK headendKey[K]](main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
+// the flushes report it. The keys are collected without lifecycle, so a
+// listing does not hold up the writers of other producers for its walk.
+// Each entry is then read under lifecycle with lookupHeadendExact, so a
+// key withdrawn meanwhile is left out rather than listed with the entry
+// of a broader prefix that covers it. On a kernel whose NextKey is not
+// exact (lpmNextKeyExact) an exact read walks the keys, so the listing
+// instead holds lifecycle for one walk (listHeadendLocked) rather than
+// walking once per entry.
+func listHeadend[K comparable, PK headendKey[K]](lifecycle *sync.Mutex, main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
+	if !lpmNextKeyExact() {
+		lifecycle.Lock()
+		defer lifecycle.Unlock()
+		return listHeadendLocked[K, PK](main, family)
+	}
+	var (
+		keys    []K
+		key     K
+		ignored HeadendEntry
+	)
+	// The iterator bounds its restarts when a key is deleted under it.
+	iter := main.Iterate()
+	for iter.Next(&key, &ignored) {
+		headendListStepHook()
+		if _, ok := PK(&key).prefix(); ok {
+			keys = append(keys, key)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate headend %s map: %w", family, err)
+	}
+	result := make(map[HeadendID]*HeadendEntry, len(keys))
+	for i := range keys {
+		key := &keys[i]
+		headendListStepHook()
+		lifecycle.Lock()
+		entry, err := lookupHeadendExact(main, key, family)
+		lifecycle.Unlock()
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		prefix, _ := PK(key).prefix()
+		result[HeadendID{VRF: PK(key).vrf(), Prefix: prefix}] = entry
+	}
+	return result, nil
+}
+
+// headendListStep, set only by tests, runs after each key of a listing's
+// walk and before each entry's read, where the listing does not hold
+// headendLifecycle.
+var headendListStep func()
+
+func headendListStepHook() {
+	if headendListStep != nil {
+		headendListStep()
+	}
+}
+
+// listHeadendLocked reads one headend map, every VRF, in one walk. The
+// caller holds lifecycle, so no key is deleted during the walk and the
+// entry read for each key the walk returns is that key's own. A malformed
+// key is skipped.
+func listHeadendLocked[K comparable, PK headendKey[K]](main *ebpf.Map, family string) (map[HeadendID]*HeadendEntry, error) {
 	result := make(map[HeadendID]*HeadendEntry)
 	var (
 		key   K
@@ -295,12 +540,10 @@ func listHeadend[K any, PK headendKey[K]](main *ebpf.Map, family string) (map[He
 	)
 	iter := main.Iterate()
 	for iter.Next(&key, &entry) {
-		prefix, ok := PK(&key).prefix()
-		if !ok {
-			continue
+		if prefix, ok := PK(&key).prefix(); ok {
+			e := entry
+			result[HeadendID{VRF: PK(&key).vrf(), Prefix: prefix}] = &e
 		}
-		entryCopy := entry
-		result[HeadendID{VRF: PK(&key).vrf(), Prefix: prefix}] = &entryCopy
 	}
 	if err := iter.Err(); err != nil {
 		return nil, fmt.Errorf("failed to iterate headend %s map: %w", family, err)

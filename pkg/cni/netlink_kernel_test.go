@@ -86,7 +86,7 @@ func TestKernelNetopsLifecycle(t *testing.T) {
 	if err := k.CheckHost(hc); err == nil {
 		t.Error("CheckHost before setup succeeded")
 	}
-	if err := k.EnslaveHost(host, "tenant-a"); err != nil {
+	if err := k.EnslaveHost(host, "tenant-a", 100); err != nil {
 		t.Fatalf("EnslaveHost: %v", err)
 	}
 	for range 2 {
@@ -195,15 +195,15 @@ func TestKernelNetopsL2Lifecycle(t *testing.T) {
 	}
 
 	k := kernelNetops{}
-	if err := k.CheckBridgeHardening("br-l2"); err == nil {
+	if err := k.CheckBridgeHardening("br-l2", 0); err == nil {
 		t.Error("CheckBridgeHardening before HardenBridge succeeded")
 	}
 	for range 2 {
-		if err := k.HardenBridge("br-l2"); err != nil {
+		if err := k.HardenBridge("br-l2", 0); err != nil {
 			t.Fatalf("HardenBridge: %v", err)
 		}
 	}
-	if err := k.CheckBridgeHardening("br-l2"); err != nil {
+	if err := k.CheckBridgeHardening("br-l2", 0); err != nil {
 		t.Errorf("CheckBridgeHardening: %v", err)
 	}
 
@@ -224,6 +224,12 @@ func TestKernelNetopsL2Lifecycle(t *testing.T) {
 	}
 	if err := k.LinkUp(host); err != nil {
 		t.Fatalf("LinkUp: %v", err)
+	}
+	if err := k.CheckL2Host(host, "br-l2"); err == nil {
+		t.Error("CheckL2Host passed before ForwardReservedGroups")
+	}
+	if err := k.ForwardReservedGroups(host); err != nil {
+		t.Fatalf("ForwardReservedGroups: %v", err)
 	}
 	if err := k.CheckL2Host(host, "br-l2"); err != nil {
 		t.Errorf("CheckL2Host: %v", err)
@@ -391,7 +397,7 @@ func TestCreateVethHostMACSurvivesUdevPolicy(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ConfigurePod: %v", err)
 	}
-	if err := k.EnslaveHost(hostIf, "tenant-a"); err != nil {
+	if err := k.EnslaveHost(hostIf, "tenant-a", 100); err != nil {
 		t.Fatalf("EnslaveHost: %v", err)
 	}
 	if err := k.AddHostRoute(HostConfig{
