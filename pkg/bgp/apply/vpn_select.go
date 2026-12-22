@@ -68,29 +68,7 @@ func selectVPNMembers(paths map[vpnPathKey]*vpnPath) []*vpnPath {
 	for k, p := range paths {
 		all = append(all, keyed{k, p})
 	}
-	// SID orders the members, but SortFunc is not stable and two paths can
-	// share a SID, so the key breaks the tie. Without it the survivor of the
-	// dedupe below would depend on map iteration order -- and since the paths
-	// sharing a SID can carry different colors, the programmed policy id
-	// would flip between reconciles and defeat the unchanged-set skip.
-	slices.SortFunc(all, func(a, b keyed) int {
-		if c := cmp.Compare(a.p.sid, b.p.sid); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.key.origin, b.key.origin); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.key.rd, b.key.rd); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.key.etag, b.key.etag); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.key.source.Peer.String(), b.key.source.Peer.String()); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.key.source.PathID, b.key.source.PathID)
-	})
+	slices.SortFunc(all, func(a, b keyed) int { return compareVPNPaths(a.key, a.p, b.key, b.p) })
 	out := make([]*vpnPath, 0, len(all))
 	for _, k := range all {
 		out = append(out, k.p)
@@ -100,6 +78,32 @@ func selectVPNMembers(paths map[vpnPathKey]*vpnPath) []*vpnPath {
 		out = out[:bpf.EcmpMaxPaths]
 	}
 	return out
+}
+
+// compareVPNPaths is the order the members are picked in (selectVPNMembers)
+// and the order in which a destination keeps its paths at maxPathsPerDest. SID
+// orders the paths, but SortFunc is not stable and two paths can share a SID,
+// so the key breaks the tie. Without it the survivor of the dedupe would
+// depend on map iteration order -- and since the paths sharing a SID can carry
+// different colors, the programmed policy id would flip between reconciles
+// and defeat the unchanged-set skip.
+func compareVPNPaths(ka vpnPathKey, a *vpnPath, kb vpnPathKey, b *vpnPath) int {
+	if c := cmp.Compare(a.sid, b.sid); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(ka.origin, kb.origin); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(ka.rd, kb.rd); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(ka.etag, kb.etag); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(ka.source.Peer.String(), kb.source.Peer.String()); c != 0 {
+		return c
+	}
+	return cmp.Compare(ka.source.PathID, kb.source.PathID)
 }
 
 // memberFingerprint renders the programmed member set so an unchanged

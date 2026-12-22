@@ -47,6 +47,7 @@ type fakeHeadend struct {
 	ecmpOwners  map[uint32]bpf.OwnerTag
 	ecmpDeletes []uint32
 	putEcmpErr  error
+	delEcmpErr  error // DeleteEcmpGroup fails with it when set
 	// putEcmpFailures fails that many more PutEcmpGroup calls. Atomic, so
 	// a test can arm it while another goroutine applies routes.
 	putEcmpFailures atomic.Int32
@@ -271,6 +272,9 @@ func (f *fakeHeadend) PutEcmpGroup(groupID uint32, paths []bpf.EcmpPath, owner b
 }
 
 func (f *fakeHeadend) DeleteEcmpGroup(groupID uint32, requester bpf.OwnerTag) error {
+	if f.delEcmpErr != nil {
+		return f.delEcmpErr
+	}
 	if cur, ok := f.ecmpOwners[groupID]; ok && cur != requester {
 		return bpf.ErrEntryOwnerMismatch
 	}

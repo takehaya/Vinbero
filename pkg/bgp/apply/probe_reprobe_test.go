@@ -43,8 +43,8 @@ func newReprobeApplier(t *testing.T) (*Applier, *recordingProber, *observer.Obse
 	return a, p, logs
 }
 
-// addReprobeGroup tracks a probed group holding paths. installed is the
-// group's fingerprint under the current source locator unless drifted.
+// addReprobeGroup tracks a probed group holding paths. Its group layout is
+// the group's fingerprint under the current source locator unless drifted.
 func addReprobeGroup(t *testing.T, a *Applier, id uint32, probed, drifted bool, paths ...*vpnPath) *vpnDest {
 	t.Helper()
 	d := &vpnDest{groupID: id, paths: map[vpnPathKey]*vpnPath{}, probed: probed}
@@ -53,10 +53,10 @@ func addReprobeGroup(t *testing.T, a *Applier, id uint32, probed, drifted bool, 
 	}
 	src, err := a.encapSource()
 	if err == nil {
-		d.installed = groupFingerprint(d.members(), src)
+		d.groupLayout = groupFingerprint(d.members(), src)
 	}
 	if drifted {
-		d.installed = append(slices.Clone(d.installed), "drifted")
+		d.groupLayout = append(slices.Clone(d.groupLayout), "drifted")
 	}
 	a.vpnGroups.dests[vpnDestKey{vrf: id, family: bgp.FamilyVPNv4, prefix: fmt.Sprintf("10.0.%d.0/24", id)}] = d
 	return d

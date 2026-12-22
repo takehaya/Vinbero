@@ -54,6 +54,13 @@ type trackedRetrySetter interface {
 	SetTrackedRetry(func())
 }
 
+// capacityRetrySetter is the part of *apply.Applier that reports room freed
+// while a failed write or a refused route waits for it, so the replayer runs
+// the tracked pass, or replays the refused routes' families, at once.
+type capacityRetrySetter interface {
+	SetCapacityRetry(func([]bgp.Family))
+}
+
 // unicastRetrier is the part of *apply.Applier that writes the kernel routes
 // of unicast prefixes again after a failure, and reports such failures.
 type unicastRetrier interface {
@@ -79,10 +86,14 @@ func (s *Server) buildReplayers() {
 }
 
 // wireRetries has the applier ask the replayers for a pass when a write fails
-// outside one.
+// outside one, or when freed room may let a waiting write or refused route
+// succeed.
 func (s *Server) wireRetries() {
 	if r, ok := s.tracked.(trackedRetrySetter); ok && s.replayer != nil {
 		r.SetTrackedRetry(s.replayer.requestTrackedAfterFailure)
+	}
+	if r, ok := s.tracked.(capacityRetrySetter); ok && s.replayer != nil {
+		r.SetCapacityRetry(s.replayer.requestAfterFree)
 	}
 	if u, ok := s.tracked.(unicastRetrier); ok && s.unicastReplayer != nil {
 		u.SetUnicastRetry(s.unicastReplayer.requestTrackedAfterFailure)

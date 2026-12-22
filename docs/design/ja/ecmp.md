@@ -97,9 +97,11 @@ path の識別は `{rd, PathSource}` です。RD が PE を、`PathSource` が p
 
 program する member は SID で dedupe して SID 順に並べ、8 本で打ち切ります。並び順を固定するのは見た目のためではありません。data plane は member 数の剰余で path を選ぶので、Go の map 反復順に依存すると同じ path 集合でも reconcile のたびに flow の分散先が変わってしまいます。同じ SID に解決する path は転送結果が同じなので dedupe します。両方 program すると、その PE の取り分だけが黙って倍になります。
 
+追跡するのは、宛先 (`{VRF, family, prefix}`) がノード全体で 4096 個まで、1 つの宛先の path が 32 本までです。どちらも、path を大量に送る peer への上限です。path の上限では、member を選ぶのと同じ順 (SID、同じ SID なら由来 (L3VPN / EVPN RT5)、RD、Ethernet Tag、peer、ADD-PATH の識別子の順) で先頭の 32 本を残し、それより後になる path を捨てます。どの path を残すかは到着順に依存しません。宛先の上限を超えた prefix は捨てます。捨てた経路は記録しないので、withdraw で枠が空いたときに、捨てた経路の family (L3VPN なら `vpnv4` / `vpnv6`、EVPN RT5 なら `evpn`) の loc-rib を受け取り直して ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行)) 改めて取り込みます。
+
 trigger エントリには group_id に加えて先頭 member の segments も入れます。data plane は group を解決できないとき trigger 自身の segments に fallback するので、reconcile の途中の窓で drop でなく単一 path 転送に degrade します。前回の起動の trigger は、pin した map に残っていても起動時に消します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。
 
-group id は再起動を跨げません。owner tag は 64 バイトに収まる必要があり、prefix を入れると IPv6 で溢れるため、どの group がどの prefix のものだったかを記録できないからです。そこで起動時に自分が owner の group を sweep して世代ごとの orphan が積み上がるのを防ぎ、他の owner が持つ group と衝突しないよう、残っている id の上から採番を再開します。
+group id は再起動を跨げません。owner tag は 64 バイトに収まる必要があり、prefix を入れると IPv6 で溢れるため、どの group がどの prefix のものだったかを記録できないからです。そこで起動時に自分が owner の group を sweep して世代ごとの orphan が積み上がるのを防ぎ、他の owner が持つ group と衝突しないよう、残っている id の上から採番を再開します。map に残っている trigger が指す id も、誰の trigger でも避けて、その上からにします。EVPN の segment group の範囲 (`0x80000000` 以上) の id なら、segment group の採番をその上からにします。graceful restart の掃除などで group が先に消え、trigger だけが残っていることがあり、その id を別の prefix に割り当てると、trigger の通信がその prefix の SID に送られるためです。
 
 ## kernel FIB の multipath
 
