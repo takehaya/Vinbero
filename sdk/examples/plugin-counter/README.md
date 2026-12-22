@@ -10,7 +10,7 @@ This example:
 3. Sets the action of a SID entry to plugin slot 32.
 4. Verifies that packets addressed to that SID are dispatched to the plugin.
 
-See the [Plugin SDK documentation (Japanese)](../../../docs/design/ja/plugin-sdk.md) for how to use the SDK headers and for the contract details, including the `VINBERO_PLUGIN` macro.
+See the [Plugin SDK documentation](../../../docs/design/en/plugin-sdk.md) for how to use the SDK headers and for the contract details, including the `VINBERO_PLUGIN` macro.
 
 ## Topology
 
@@ -118,7 +118,7 @@ sudo ip netns exec plgcnt-router2 bpftool map dump id "$MAP_ID"
 
 ## Plugin development
 
-See the [Plugin SDK documentation (Japanese)](../../../docs/design/ja/plugin-sdk.md) for how to develop your own plugin.
+See the [Plugin SDK documentation](../../../docs/design/en/plugin-sdk.md) for how to develop your own plugin.
 
 ### Plugin slot ranges
 

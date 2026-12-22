@@ -23,7 +23,7 @@ The FDB map layout remains 32 bytes, so existing pinned maps do not need migrati
 `headend_v4_map` and `headend_v6_map` are keyed by `struct headend_v4_key` and `struct headend_v6_key`: `{prefixlen, instance, addr}`, where `instance` is the vrf_id in big-endian and `prefixlen` counts its 32 bits ahead of the address prefix.
 The data plane looks a packet up in its ingress VRF (`tailcall_ctx.vrf_id`, 0 for a port with no access circuit) and never again in another VRF, so a lookup on a packet's destination uses `prefixlen` 64 (IPv4) or 160 (IPv6) with `instance` set to that vrf_id.
 `<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 6): registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map` and `tailcall_ctx_map` (see the plugin SDK design notes).
-See [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) for a lookup example and the raw key layout.
+See [plugin-sdk.md](../docs/design/en/plugin-sdk.md#headend-map-keys) for a lookup example and the raw key layout.
 
 ## Slot ranges
 
@@ -56,7 +56,7 @@ calls in the entry function itself: an entry that hands the packet on through a
 unless another path's epilogue call or tail call happens to lie within those 64
 instructions (the check goes by distance in the object file, not by path). Make
 such a function `__always_inline`, or keep the `bpf_tail_call` in the
-entry (`docs/design/ja/plugin-sdk.md`).
+entry (`docs/design/en/plugin-sdk.md`).
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns
@@ -298,7 +298,7 @@ vinbero plugin cplane unregister --name route-audit
 
 For writing plugins, replacement and cleanup depend on their input authority, configuration, and owned outputs.
 Same-name replacement can retain compatible forwarding state, but it is not an unconditional loss-free handoff guarantee.
-The [lifecycle reference](../docs/design/ja/cplane-plugin.md#lifecycle) specifies those conditions.
+The [lifecycle reference](../docs/design/en/cplane-plugin.md#lifecycle) specifies those conditions.
 
 ### Selecting a backend
 
@@ -362,7 +362,7 @@ fail but functions it cannot import. The apply functions are shared across
 the kinds of declaration, so which kind a plugin may declare is checked
 where it opens the transaction instead: one granted `advertise` alone is
 refused when it opens a headend transaction.
-The [Japanese design reference](../docs/design/ja/cplane-plugin.md) documents the ABI, event delivery, authorization, and lifecycle in full.
+The [design reference](../docs/design/en/cplane-plugin.md) documents the ABI, event delivery, authorization, and lifecycle in full.
 
 ### Writing one
 
