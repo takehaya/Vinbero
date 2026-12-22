@@ -12,7 +12,10 @@
  *       compile-time constant. Required when fn dereferences packet data.
  *
  *   - TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh)
- *       Parse Ethernet + IPv6 + SRH with per-step bounds checks.
+ *       Parse Ethernet + IPv6 + SRH with per-step bounds checks. Drops a
+ *       packet whose IPv6 Next Header is not a Routing header of type 4
+ *       (an SRH), e.g. one the no-SRH dispatcher delivered (dispatch_type
+ *       DISPATCH_NOSRH): branch on the dispatch type first to handle those.
  *
  *   - TAILCALL_AUX_LOOKUP(tctx, aux)
  *       Fetch sid_aux_map entry when sid_entry.aux_index != 0 (0 is the

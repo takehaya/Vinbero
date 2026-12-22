@@ -44,7 +44,7 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringFlag{Name: "native-version", Usage: "Exact native implementation version (defaults to the daemon's catalog version)"},
 					&cli.StringFlag{Name: "input-policy", Usage: "JSON input context grants and explicit delegation (input API v1)"},
 					&cli.StringFlag{Name: "config", Usage: "Path to the operator config blob handed to the module (optional)"},
-					&cli.StringSliceFlag{Name: "family", Usage: "BGP family to deliver (repeatable); omit for every family"},
+					&cli.StringSliceFlag{Name: "family", Usage: "BGP family to deliver (repeatable); omit for every family. ipv4_unicast is negotiated with peers only and is refused"},
 					&cli.StringSliceFlag{
 						Name: "capability",
 						Usage: "What the plugin may do (repeatable): headend (declare headend encap entries), " +
@@ -218,9 +218,9 @@ func cplaneSubcommand() *cli.Command {
 				Name:      "forget",
 				Usage:     "Drop a plugin that could not be restored",
 				ArgsUsage: "--name <plugin>",
-				Description: "Releases the endpoint behaviors still claimed on its behalf and\n" +
-					"removes it from the store, so a plugin that will not start stops\n" +
-					"withholding routes from everything else.\n\n" +
+				Description: "Removes it from the store and releases the endpoint behaviors and\n" +
+					"the MUP and EVPN routes still held on its behalf, so a plugin that\n" +
+					"will not start stops withholding routes from everything else.\n\n" +
 					"The state it left in the maps is not touched: nothing here knows\n" +
 					"what that state was for. Register a working version of the plugin if\n" +
 					"you want it reconciled, or remove the entries by hand.",

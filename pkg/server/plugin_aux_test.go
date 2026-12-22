@@ -236,3 +236,35 @@ func TestPluginAuxList_FilterValidation(t *testing.T) {
 		}
 	})
 }
+
+// Both ways a JSON payload comes in take exactly one object. null decodes to
+// no fields, so it would zero a running plugin's aux, and a second object
+// would be dropped.
+func TestAuxJSONTakesOneObject(t *testing.T) {
+	plugins := &PluginServer{registry: map[pluginSlotKey]*pluginEntry{
+		{MapType: bpf.MapTypeEndpoint, Slot: 32}: {program: "p", auxType: &btf.Struct{
+			Name: "p_aux", Size: 2, Members: []btf.Member{{Name: "w", Type: u8Type()}, {Name: "v", Type: u8Type(), Offset: 8}},
+		}},
+	}}
+	sids := &SidFunctionServer{pluginAux: plugins}
+	callers := map[string]func(string) ([]byte, error){
+		"plugin aux": func(js string) ([]byte, error) {
+			return plugins.encodePluginAuxPayload(bpf.MapTypeEndpoint, 32, nil, js)
+		},
+		"sid": func(js string) ([]byte, error) {
+			return sids.encodePluginAuxJSON(&v1.SidFunction{Action: 32, PluginAuxJson: js})
+		},
+	}
+	for name, encode := range callers {
+		for _, js := range []string{`null`, ` null `, `{"w":7}{"v":9}`, `{"w":7} null`, `{"w":7}}`, `{"w":7},`, `[]`, `7`, `{"w":null}`, `{"w":7`} {
+			if got, err := encode(js); err == nil {
+				t.Errorf("%s: %s encoded as %x", name, js, got)
+			}
+		}
+		for js, want := range map[string]string{`{"w":7}`: "\x07\x00", " {\"w\":7,\"v\":9}\r\n": "\x07\x09", `{}`: "\x00\x00"} {
+			if got, err := encode(js); err != nil || string(got) != want {
+				t.Errorf("%s: %s encoded as %x, %v; want %x", name, js, got, err, want)
+			}
+		}
+	}
+}

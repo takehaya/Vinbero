@@ -46,6 +46,9 @@ func vrfBgpBindFlags(requireVRF bool) []cli.Flag {
 		&cli.UintFlag{Name: "max-prefixes", Usage: "Cap on auto-advertised prefixes for this VRF (0 = unlimited)"},
 		&cli.StringFlag{Name: "mup-gtp4-source-prefix", Usage: "RFC 9433 6.6 GTP4 downlink source-embed prefix for this VRF's RD (IPv6, /96 or shorter; empty = off, requires --rd)"},
 		&cli.StringFlag{Name: "endpoint-behavior", Usage: "SRv6 endpoint behavior auto-advertise signals for this VRF, decimal or 0x-prefixed: 0 = built-in End.DT4/End.DT6, 0x8000-0xFFFE = a codepoint a control-plane plugin claims (advertised with that plugin's decap SID for this VRF)"},
+		&cli.BoolFlag{Name: "evpn-rt5", Usage: "Auto-advertise VRF-local prefixes as EVPN RT5 (IP Prefix)"},
+		&cli.BoolFlag{Name: "evpn-rt5-dt46", Usage: "Use a single End.DT46 SID for EVPN RT5 IPv4+IPv6 prefixes"},
+		&cli.StringFlag{Name: "evpn-rt5-router-mac", Usage: "Optional Router's MAC extended community for EVPN RT5 advertisements (aa:bb:cc:dd:ee:ff)"},
 	}
 }
 
@@ -71,6 +74,14 @@ func buildBindingFromFlags(c *cli.Context) (*v1.VrfBgpBinding, error) {
 	if err != nil {
 		return nil, err
 	}
+	var evpnRT5 *v1.EvpnRt5Config
+	if c.Bool("evpn-rt5") || c.Bool("evpn-rt5-dt46") || c.String("evpn-rt5-router-mac") != "" {
+		evpnRT5 = &v1.EvpnRt5Config{
+			Enabled:   c.Bool("evpn-rt5"),
+			UseDt46:   c.Bool("evpn-rt5-dt46"),
+			RouterMac: c.String("evpn-rt5-router-mac"),
+		}
+	}
 	return &v1.VrfBgpBinding{
 		VrfName:             c.String("vrf"),
 		ImportRts:           csvFlag(c.String("import-rts")),
@@ -82,6 +93,7 @@ func buildBindingFromFlags(c *cli.Context) (*v1.VrfBgpBinding, error) {
 		Families:            families,
 		MupGtp4SourcePrefix: c.String("mup-gtp4-source-prefix"),
 		EndpointBehavior:    behavior,
+		EvpnRt5:             evpnRT5,
 	}, nil
 }
 
@@ -270,7 +282,31 @@ func preservePriorBindingFields(c *cli.Context, b *v1.VrfBgpBinding, clients *Cl
 		// --endpoint-behavior 0 is IsSet.
 		b.EndpointBehavior = prev.GetEndpointBehavior()
 	}
+	preservePriorEvpnRt5(c, b, prev)
 	return patchRouteTargets(c, b, prev)
+}
+
+func preservePriorEvpnRt5(c *cli.Context, b, prev *v1.VrfBgpBinding) {
+	if !c.IsSet("evpn-rt5") && !c.IsSet("evpn-rt5-dt46") && !c.IsSet("evpn-rt5-router-mac") {
+		b.EvpnRt5 = prev.GetEvpnRt5()
+		return
+	}
+	prevRT5 := prev.GetEvpnRt5()
+	if prevRT5 == nil {
+		return
+	}
+	if b.EvpnRt5 == nil {
+		b.EvpnRt5 = &v1.EvpnRt5Config{}
+	}
+	if !c.IsSet("evpn-rt5") {
+		b.EvpnRt5.Enabled = prevRT5.GetEnabled()
+	}
+	if !c.IsSet("evpn-rt5-dt46") {
+		b.EvpnRt5.UseDt46 = prevRT5.GetUseDt46()
+	}
+	if !c.IsSet("evpn-rt5-router-mac") {
+		b.EvpnRt5.RouterMac = prevRT5.GetRouterMac()
+	}
 }
 
 // patchRouteTargets puts prev's route targets into b, except those of the

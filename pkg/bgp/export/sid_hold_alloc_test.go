@@ -91,7 +91,7 @@ func TestSidHold_EVPNSkipsAHeldAddress(t *testing.T) {
 	ops := holdOpsForExport(t)
 	holdFor(t, ops, first, endpointActionDT2U, sidhold.EVPN(refA, 100, endpointActionDT2U))
 	e := NewEVPNExporter(&fakeEVPNAdv{}, ops, loc1(t), "2001:db8:ff::1", zap.NewNop())
-	sid, err := e.installL2SID(refB, "LOC1", 200, 10, endpointActionDT2U)
+	sid, err := e.installL2SID(refB, nil, "LOC1", 200, 10, endpointActionDT2U)
 	if err != nil || sid == first {
 		t.Fatalf("got %v %v, want an address other than the held %v", sid, err, first)
 	}

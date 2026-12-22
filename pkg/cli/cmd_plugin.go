@@ -4,16 +4,36 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
 	"connectrpc.com/connect"
-	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/urfave/cli/v2"
 )
+
+// readPluginELF reads a plugin ELF, stopping one byte past the size the
+// daemon accepts, so that a device or a pipe given as the file is not read
+// without end.
+func readPluginELF(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read BPF ELF file %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, bpf.MaxPluginELFSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read BPF ELF file %s: %w", path, err)
+	}
+	if len(raw) > bpf.MaxPluginELFSize {
+		return nil, fmt.Errorf("BPF ELF file %s is larger than the limit of %d bytes", path, bpf.MaxPluginELFSize)
+	}
+	return raw, nil
+}
 
 // pluginMapTypesCSV joins bpf.PluginRegistrableMapTypes with ", " so --type
 // help strings stay in sync with the set of PROG_ARRAYs a plugin may
@@ -32,17 +52,25 @@ func pluginCommand() *cli.Command {
 			{
 				Name:  "validate",
 				Usage: "Validate a plugin ELF locally (no server contact)",
-				Description: "Exit codes: 0=OK, 1=validation failure, 2=file/parse error.\n" +
+				Description: "Exit codes: 0=OK, 1=validation failure, 2=file/parse error or an unknown --type.\n" +
 					"Use in CI to catch contract violations before upload.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "prog", Required: true, Usage: "Path to compiled BPF ELF object file"},
 					&cli.StringFlag{Name: "program", Required: true, Usage: "BPF program function name in the ELF"},
+					&cli.StringFlag{Name: "type", Usage: "Slot type the plugin is for, to check its tail calls against: " + pluginMapTypesCSV()},
 				},
 				Action: func(c *cli.Context) error {
 					elfPath := c.String("prog")
 					programName := c.String("program")
+					if t := c.String("type"); t != "" && !slices.Contains(bpf.PluginRegistrableMapTypes, t) {
+						return cli.Exit(fmt.Errorf("unknown --type %q (expected one of %s)", t, pluginMapTypesCSV()), 2)
+					}
 
-					spec, err := ebpf.LoadCollectionSpec(elfPath)
+					elfBytes, err := readPluginELF(elfPath)
+					if err != nil {
+						return cli.Exit(err, 2)
+					}
+					spec, err := bpf.LoadPluginCollectionSpec(elfBytes)
 					if err != nil {
 						return cli.Exit(fmt.Errorf("failed to parse BPF ELF %s: %w", elfPath, err), 2)
 					}
@@ -51,7 +79,7 @@ func pluginCommand() *cli.Command {
 					// from the server with `validate.ro_enforce: enforce`. The
 					// daemon may still default to warn-only during the staged
 					// rollout (see config.ValidateConfig).
-					if _, err := bpf.ValidatePluginCollection(spec, programName, bpf.SharedReadOnlyMapNamesSet()); err != nil {
+					if _, err := bpf.ValidatePluginForSlot(spec, programName, c.String("type"), bpf.SharedReadOnlyMapNamesSet()); err != nil {
 						return cli.Exit(err, 1)
 					}
 					fmt.Printf("OK: %s (program=%s) passes plugin contract\n", elfPath, programName)
@@ -71,9 +99,9 @@ func pluginCommand() *cli.Command {
 					clients := clientsFromContext(c)
 
 					elfPath := c.String("prog")
-					elfBytes, err := os.ReadFile(elfPath)
+					elfBytes, err := readPluginELF(elfPath)
 					if err != nil {
-						return fmt.Errorf("failed to read BPF ELF file %s: %w", elfPath, err)
+						return err
 					}
 
 					index, err := uint32Flag(c, "index")
@@ -355,7 +383,7 @@ func pluginAuxCommand() *cli.Command {
 			},
 			{
 				Name:  "purge",
-				Usage: "Free every aux index owned by (map-type, slot). Run after `plugin unregister` to clean up leftover indices.",
+				Usage: "Free the aux indices owned by (map-type, slot) that no SID uses. Run after `plugin unregister` to clean up leftover indices.",
 				Flags: []cli.Flag{typeFlag, slotFlag},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
@@ -373,6 +401,10 @@ func pluginAuxCommand() *cli.Command {
 					}
 					fmt.Printf("Purged %d plugin_aux entries from %s/%d\n",
 						resp.Msg.PurgedCount, req.MapType, req.Slot)
+					if kept := resp.Msg.InUseIndices; len(kept) > 0 {
+						fmt.Printf("Kept %d plugin_aux entries that SIDs still use: %v; delete those SIDs and purge again\n",
+							len(kept), kept)
+					}
 					return nil
 				},
 			},

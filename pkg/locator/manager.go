@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 )
 
@@ -45,6 +46,13 @@ type Manager struct {
 	bindings     BindingTable
 	reservations map[string]SIDReservation
 	reservedSIDs map[netip.Addr]string
+	// checking holds the SIDs that AllocateUsableSID and
+	// AllocateUsableReservedSID have bound but not yet kept or freed, each
+	// with the token of the allocation that bound it. LocatorOfSID does not
+	// take a locator from them. An entry goes with its binding, whoever
+	// removes that.
+	checking  map[netip.Addr]uint64
+	nextCheck uint64
 }
 
 // NewManager returns a manager backed by an in-memory binding table.
@@ -54,6 +62,7 @@ func NewManager() *Manager {
 		bindings:     NewBindingTable(),
 		reservations: make(map[string]SIDReservation),
 		reservedSIDs: make(map[netip.Addr]string),
+		checking:     make(map[netip.Addr]uint64),
 	}
 }
 
@@ -87,7 +96,7 @@ func (m *Manager) Add(loc *Locator) error {
 	if err := m.checkReservationLocatorLocked(copyLoc); err != nil {
 		return err
 	}
-	e := &managerEntry{loc: &copyLoc, alloc: NewBitmapAllocator(&copyLoc)}
+	e := &managerEntry{loc: &copyLoc, alloc: NewFunctionAllocator(&copyLoc)}
 	for _, r := range m.reservations {
 		if r.Locator.Name == loc.Name {
 			if _, err := e.alloc.Allocate(&r.Function); err != nil {
@@ -121,7 +130,7 @@ func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) 
 	}
 	used := m.bindings.ListByLocator(name)
 	if !force && len(used) > 0 {
-		return fmt.Errorf("%w: %q has %d active bindings", ErrLocatorInUse, name, len(used))
+		return fmt.Errorf("%w: %q has %s", ErrLocatorInUse, name, describeBindings(used))
 	}
 	if commit != nil {
 		if err := commit(); err != nil {
@@ -136,6 +145,7 @@ func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) 
 	for _, sid := range used {
 		if _, reserved := m.reservedSIDs[sid]; !reserved {
 			m.bindings.Forget(sid)
+			delete(m.checking, sid)
 		}
 	}
 	delete(m.entries, name)
@@ -154,16 +164,18 @@ func (m *Manager) Get(name string) (Locator, bool) {
 }
 
 // FindByContaining returns the registered locator whose Prefix covers addr,
-// or ok=false when no locator owns it. Used at BGP advertise time to derive
-// the SRv6 SID Structure Sub-Sub-TLV (RFC 9252 §3.2.1.1) for a SID that
-// originated locally. When nested locator prefixes cover addr the longest
-// prefix wins, so the derived structure does not flap with map iteration
-// order across advertises; longest-match alone is deterministic because two
+// or ok=false when no locator owns it. When nested locator prefixes cover
+// addr the longest prefix wins, so the result does not flap with map
+// iteration order; longest-match alone is deterministic because two
 // same-length prefixes containing the same addr would be the same prefix,
 // which Add rejects.
 func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.findByContainingLocked(addr)
+}
+
+func (m *Manager) findByContainingLocked(addr netip.Addr) (Locator, bool) {
 	var best *Locator
 	for _, e := range m.entries {
 		if !e.loc.Prefix.Contains(addr) {
@@ -179,10 +191,34 @@ func (m *Manager) FindByContaining(addr netip.Addr) (Locator, bool) {
 	return *best, true
 }
 
+// LocatorOfSID returns the locator sid was allocated from, or the longest one
+// that contains it when no allocation is recorded. Nested locators may both
+// contain a SID, and only the record tells which one it belongs to: ok is
+// false when it names a locator that is not registered (a restored SID
+// reservation may precede its locator), not another locator's layout. A
+// function that an allocation is still checking is not yet allocated, and
+// one it refuses never is: its binding is passed over.
+func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, pending := m.checking[sid]; pending {
+		return m.findByContainingLocked(sid)
+	}
+	if b, ok := m.bindings.Lookup(sid); ok {
+		e, ok := m.entries[b.LocatorName]
+		if !ok {
+			return Locator{}, false
+		}
+		return *e.loc, true
+	}
+	return m.findByContainingLocked(sid)
+}
+
 // Occupy marks function in use in the locator named name without recording a
-// binding, so nothing but a restart releases it. It is for a function that
-// an installed SID uses through a nested locator (export.MarkInstalledSIDs):
-// the binding goes to one locator, the others only keep it from allocation.
+// binding, so nothing but a restart or ReleaseOccupied releases it. It is for
+// a function that an installed SID uses through a nested locator
+// (export.MarkInstalledSIDs): the binding goes to one locator, the others only
+// keep it from allocation.
 func (m *Manager) Occupy(name string, function uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -192,6 +228,28 @@ func (m *Manager) Occupy(name string, function uint32) error {
 	}
 	_, err := e.alloc.Allocate(&function)
 	return err
+}
+
+// ReleaseOccupied frees a function previously taken with Occupy in name, as
+// long as no active binding in name or durable reservation holds that SID.
+func (m *Manager) ReleaseOccupied(name string, function uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[name]
+	if !ok {
+		return
+	}
+	sid, err := e.loc.BuildSID(function)
+	if err != nil {
+		return
+	}
+	if _, reserved := m.reservedSIDs[sid]; reserved {
+		return
+	}
+	if b, bound := m.bindings.Lookup(sid); bound && b.LocatorName == name && b.Function == function {
+		return
+	}
+	e.alloc.Release(function)
 }
 
 // List returns a snapshot of every registered locator.
@@ -220,7 +278,14 @@ func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32) (neti
 	if !ok {
 		return netip.Addr{}, Binding{}, fmt.Errorf("%w: %q", ErrLocatorNotFound, locatorName)
 	}
-	fn, err := e.alloc.Allocate(requested)
+	if requested != nil {
+		return m.allocateExplicitLocked(e, locatorName, *requested)
+	}
+	return m.allocateAutoLocked(e, locatorName)
+}
+
+func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, requested uint32) (netip.Addr, Binding, error) {
+	fn, err := e.alloc.Allocate(&requested)
 	if err != nil {
 		return netip.Addr{}, Binding{}, err
 	}
@@ -230,14 +295,46 @@ func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32) (neti
 		return netip.Addr{}, Binding{}, err
 	}
 	b := Binding{LocatorName: locatorName, Function: fn}
-	// Record cannot fail today (in-memory BindingTable). Phase 2 swaps in
-	// a BPF-backed implementation whose write can fail, so the rollback
-	// path is wired up now.
 	if err := m.bindings.Record(sid, b); err != nil {
 		e.alloc.Release(fn)
 		return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
 	}
 	return sid, b, nil
+}
+
+// allocateAutoLocked allocates the next free function whose built SID is not
+// already bound (for example by a nested locator covering the same address).
+// Colliding functions are held temporarily so the allocator advances past
+// them, and released when the call returns so they remain available once the
+// other locator frees that address.
+func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip.Addr, Binding, error) {
+	var skipped []uint32
+	defer func() {
+		for _, fn := range skipped {
+			e.alloc.Release(fn)
+		}
+	}()
+	for {
+		fn, err := e.alloc.Allocate(nil)
+		if err != nil {
+			return netip.Addr{}, Binding{}, err
+		}
+		sid, err := e.loc.BuildSID(fn)
+		if err != nil {
+			e.alloc.Release(fn)
+			return netip.Addr{}, Binding{}, err
+		}
+		b := Binding{LocatorName: locatorName, Function: fn}
+		if err := m.bindings.Record(sid, b); err != nil {
+			if errors.Is(err, ErrBindingExists) {
+				skipped = append(skipped, fn)
+				continue
+			}
+			e.alloc.Release(fn)
+			return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
+		}
+		return sid, b, nil
+	}
 }
 
 // ReleaseSID returns the function value behind sid (if known) to the
@@ -258,6 +355,7 @@ func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	if !ok {
 		return
 	}
+	delete(m.checking, sid)
 	e := m.entries[b.LocatorName]
 	if e != nil {
 		e.alloc.Release(b.Function)
@@ -270,4 +368,39 @@ func (m *Manager) BindingOf(sid netip.Addr) (Binding, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.bindings.Lookup(sid)
+}
+
+// DescribeBindings says how many SIDs are bound to the named locator and
+// lists the first few; "" when there is none.
+func (m *Manager) DescribeBindings(name string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	used := m.bindings.ListByLocator(name)
+	if len(used) == 0 {
+		return ""
+	}
+	return describeBindings(used)
+}
+
+func describeBindings(sids []netip.Addr) string {
+	return fmt.Sprintf("%d active bindings: %s", len(sids), listSIDs(sids))
+}
+
+// listSIDs names the first few of sids in address order, and how many more
+// there are, so a refusal says what to remove first.
+func listSIDs(sids []netip.Addr) string {
+	const shown = 5
+	sorted := slices.Clone(sids)
+	slices.SortFunc(sorted, netip.Addr.Compare)
+	out := ""
+	for i, sid := range sorted[:min(len(sorted), shown)] {
+		if i > 0 {
+			out += ", "
+		}
+		out += sid.String()
+	}
+	if len(sorted) > shown {
+		out += fmt.Sprintf(" and %d more", len(sorted)-shown)
+	}
+	return out
 }

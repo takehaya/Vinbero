@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"bytes"
+	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/urfave/cli/v2"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -132,6 +137,11 @@ func TestPluginAuxCommands(t *testing.T) {
 		{aux("free", "--index", "7"), "Freed plugin_aux_index=7\n"},
 		{aux("purge"), "Purged 3 plugin_aux entries from endpoint/32\n"},
 	})
+	purge.resp.InUseIndices = []uint32{7, 9}
+	checkOutputs(t, vinberoCLI(t, purge), []outputCase{
+		{aux("purge"), "Purged 3 plugin_aux entries from endpoint/32\n" +
+			"Kept 2 plugin_aux entries that SIDs still use: [7 9]; delete those SIDs and purge again\n"},
+	})
 	out, _, err := run("plugin", "aux", "list")
 	if err != nil {
 		t.Fatal(err)
@@ -140,21 +150,28 @@ func TestPluginAuxCommands(t *testing.T) {
 }
 
 // validate runs locally and documents its exit codes: 1 for a contract
-// failure, 2 for a file or parse error.
+// failure, 2 for a file or parse error or a slot type that does not exist.
 func TestPluginValidateExitCodes(t *testing.T) {
+	// The server refuses an ELF of this size too.
+	object := emptyELF(t)
+	empty := writeTemp(t, "empty.o", object)
+	oversized := object + strings.Repeat("\x00", bpf.MaxPluginELFSize)
 	for _, tc := range []struct {
 		name, prog, program string
 		code                int
+		args                []string
 	}{
+		{name: "unknown slot type", prog: empty, program: "no_such_program", code: 2, args: []string{"--type", "headend"}},
 		{name: "missing file", prog: filepath.Join(t.TempDir(), "missing.o"), program: "plugin_counter", code: 2},
 		{name: "not an ELF", prog: writeTemp(t, "junk.o", "not an ELF"), program: "plugin_counter", code: 2},
-		{name: "program not in the ELF", prog: filepath.Join("..", "bpf", "bpf_bpfel.o"), program: "no_such_program", code: 1},
+		{name: "larger than the server accepts", prog: writeTemp(t, "big.o", oversized), program: "no_such_program", code: 2},
+		{name: "program not in the ELF", prog: empty, program: "no_such_program", code: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewApp()
 			app.ExitErrHandler = func(*cli.Context, error) {} // keep the test process alive
 			out, err := captureStdout(t, func() error {
-				return app.Run([]string{"vinbero", "plugin", "validate", "--prog", tc.prog, "--program", tc.program})
+				return app.Run(append([]string{"vinbero", "plugin", "validate", "--prog", tc.prog, "--program", tc.program}, tc.args...))
 			})
 			var exit cli.ExitCoder
 			if !errors.As(err, &exit) || exit.ExitCode() != tc.code {
@@ -165,6 +182,66 @@ func TestPluginValidateExitCodes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// validate stops reading a file past the size the daemon accepts, so a pipe
+// or a device given as --prog is not read without end.
+func TestPluginValidateStopsReadingPastTheLimit(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "plugin.o")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	const offered = 16 * bpf.MaxPluginELFSize
+	written := make(chan int, 1)
+	go func() {
+		w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+		if err != nil {
+			written <- -1
+			return
+		}
+		defer func() { _ = w.Close() }()
+		chunk := make([]byte, 64<<10)
+		n := 0
+		for n < offered {
+			m, err := w.Write(chunk)
+			n += m
+			if err != nil {
+				break
+			}
+		}
+		written <- n
+	}()
+	app := NewApp()
+	app.ExitErrHandler = func(*cli.Context, error) {}
+	err := app.Run([]string{"vinbero", "plugin", "validate", "--prog", fifo, "--program", "p"})
+	var exit cli.ExitCoder
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(err.Error(), "larger than the limit") {
+		t.Errorf("err = %v, want exit code 2 for a file past the limit", err)
+	}
+	// What the pipe holds besides what was read is at most its buffer.
+	if n := <-written; n < 0 || n >= offered {
+		t.Errorf("validate read %d bytes of the %d offered", n, offered)
+	}
+}
+
+// emptyELF returns a BPF object that parses and holds no program.
+func emptyELF(t *testing.T) string {
+	t.Helper()
+	const names = "\x00.symtab\x00.strtab\x00"
+	hdr := elf.Header64{Type: uint16(elf.ET_REL), Machine: uint16(elf.EM_BPF), Version: 1,
+		Shoff: 64, Shentsize: 64, Shnum: 3, Shstrndx: 2}
+	copy(hdr.Ident[:], "\x7fELF\x02\x01\x01")
+	const data = 64 + 3*64
+	var out bytes.Buffer
+	for _, v := range []any{hdr, elf.Section64{},
+		elf.Section64{Name: 1, Type: uint32(elf.SHT_SYMTAB), Link: 2, Off: data, Size: 2 * elf.Sym64Size, Entsize: elf.Sym64Size},
+		elf.Section64{Name: 9, Type: uint32(elf.SHT_STRTAB), Off: data + 2*elf.Sym64Size, Size: uint64(len(names))},
+		[2]elf.Sym64{}, []byte(names)} {
+		if err := binary.Write(&out, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out.String()
 }
 
 func writeTemp(t *testing.T, name, content string) string {

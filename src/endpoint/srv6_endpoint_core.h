@@ -40,6 +40,15 @@ struct endpoint_ctx {
     __u16 l3_offset;  // distance from packet start to IPv6 header (14/18/22)
 };
 
+// Whether an SRH (a Routing header of type 4) directly follows ip6h, which
+// must be bounds-checked for a struct ipv6hdr.
+static __always_inline int ipv6_srh_follows(const struct ipv6hdr *ip6h, const void *data_end)
+{
+    const struct ipv6_sr_hdr *srh = (const struct ipv6_sr_hdr *)(ip6h + 1);
+    return ip6h->nexthdr == IPPROTO_ROUTING && (const void *)(srh + 1) <= data_end &&
+           srh->type == IPV6_SRCRT_TYPE_4;
+}
+
 // Initialize endpoint context and perform common SL checks
 // Returns:
 //   0: Success, context initialized
@@ -70,7 +79,7 @@ static __always_inline int endpoint_init(
     ectx->new_sl = ectx->segments_left - 1;
 
     // Verify bounds
-    if (ectx->new_sl > srh->first_segment || ectx->new_sl > 9) {
+    if (!srh_has_segment(srh, ectx->new_sl) || ectx->new_sl > 9) {
         return -2;
     }
 
@@ -156,11 +165,12 @@ static __always_inline int endpoint_fib_redirect_nexthop(struct endpoint_ctx *ec
 // ========================================================================
 
 // Strip SRH from packet, preserving Ethernet + IPv6 headers
-// Uses the same adjust_head pattern as srv6_decap():
 //   1. Save Eth + IPv6 header to stack
-//   2. Strip all (Eth + IPv6 + SRH) via adjust_head(+)
-//   3. Re-expand Eth + IPv6 via adjust_head(-)
-//   4. Restore saved headers with updated nexthdr/payload_len
+//   2. Shorten the frame by the SRH's length via adjust_head(+)
+//   3. Write the saved headers back, with updated nexthdr/payload_len
+// The frame is never shortened by more than the SRH: bpf_xdp_adjust_head
+// refuses to leave less than an Ethernet header, which a short upper-layer
+// payload (an 8-byte UDP header) alone would be.
 //
 // Before: [Eth(14)][IPv6(40)][SRH][Upper Layer]
 // After:  [Eth(14)][IPv6(40)][Upper Layer]
@@ -197,13 +207,9 @@ static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
     __u8 inner_nexthdr = ectx->srh->nexthdr;
     int srh_len = 8 + (ectx->srh->hdrlen * 8);
 
-    // Strip L2 + IPv6 + SRH (includes VLAN tag if present)
-    int total_strip = l3_off + sizeof(struct ipv6hdr) + srh_len;
-    if (bpf_xdp_adjust_head(ectx->ctx, total_strip))
-        return -1;
-
-    // Re-expand for L2 + IPv6 header (VLAN preserved)
-    if (bpf_xdp_adjust_head(ectx->ctx, -(int)(l3_off + sizeof(struct ipv6hdr))))
+    if (bpf_ntohs(saved_ip6h.payload_len) < srh_len)
+        return -1; // the packet ends inside the SRH
+    if (bpf_xdp_adjust_head(ectx->ctx, srh_len))
         return -1;
 
     // Re-fetch pointers
@@ -269,14 +275,14 @@ static __always_inline int endpoint_handle_usd(
     if (inner_proto == IPPROTO_IPIP) {
         DEBUG_PRINT("USD: Decapsulating inner IPv4\n");
         if (srv6_decap(ctx, srh, IPPROTO_IPIP, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
         struct ethhdr *eth = data;
-        if ((void *)(eth + 1) > data_end) return XDP_DROP;
+        if ((void *)(eth + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         struct iphdr *iph = (void *)(eth + 1);
-        if ((void *)(iph + 1) > data_end) return XDP_DROP;
+        if ((void *)(iph + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         eth->h_proto = bpf_htons(ETH_P_IP);
         return decap_fib_forward_v4(ctx, eth, iph, fib_ifindex);
     }
@@ -284,19 +290,19 @@ static __always_inline int endpoint_handle_usd(
     if (inner_proto == IPPROTO_IPV6) {
         DEBUG_PRINT("USD: Decapsulating inner IPv6\n");
         if (srv6_decap(ctx, srh, IPPROTO_IPV6, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
         struct ethhdr *eth = data;
-        if ((void *)(eth + 1) > data_end) return XDP_DROP;
+        if ((void *)(eth + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         struct ipv6hdr *inner_ip6h = (void *)(eth + 1);
-        if ((void *)(inner_ip6h + 1) > data_end) return XDP_DROP;
+        if ((void *)(inner_ip6h + 1) > data_end) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         return decap_fib_forward_v6(ctx, eth, inner_ip6h, fib_ifindex);
     }
 
     DEBUG_PRINT("USD: Unsupported inner protocol %d\n", inner_proto);
-    return XDP_DROP;
+    return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
 }
 
 // Spend one hop of the exposed inner packet's lifetime before it is
@@ -391,13 +397,13 @@ static __always_inline int endpoint_handle_usd_nexthop(
 {
     __u8 inner_proto = srh->nexthdr;
     if (inner_proto != IPPROTO_IPIP && inner_proto != IPPROTO_IPV6)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     // The inner offset below comes from hdrlen alone, so a malformed SRH
     // whose Last Entry exceeds the declared length must be refused here
     // (endpoint_init does not cross-check them at SL=0), or segment list
     // bytes would be exposed as the inner packet.
     if (srh->hdrlen < 2 * (srh->first_segment + 1))
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -425,10 +431,10 @@ static __always_inline int endpoint_handle_usd_nexthop(
         return XDP_DROP;
 
     if (endpoint_spend_inner_hop(inner, inner_proto) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     if (srv6_decap(ctx, srh, inner_proto, l3_offset) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
@@ -441,30 +447,101 @@ static __always_inline int endpoint_handle_usd_nexthop(
     return endpoint_adj_hand_over(ctx, &adj);
 }
 
-// Handle USP flavor: strip SRH at SL=0 and perform FIB lookup
-// Called when SL=0 and USP flavor is set
+// Handle USP flavor: strip the SRH at SL=0 and hand the packet to the
+// kernel, which processes the next header (RFC 8986 Sec.4.16.2 S03.4) when
+// the SID is one of the node's addresses, and routes the packet otherwise.
+// The DA is still this node's SID, so a FIB lookup on it would at best
+// answer "local" and at worst forward the packet out of the node or drop
+// it for want of a route in End.T's VRF.
 static __always_inline int endpoint_handle_usp(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
     struct sid_function_entry *entry,
-    __u32 fib_ifindex,
     __u16 l3_offset)
 {
     if (endpoint_strip_srh_at(ctx, ip6h, srh, entry, l3_offset) != 0) {
         DEBUG_PRINT("USP: Failed to strip SRH\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
+    return XDP_PASS;
+}
 
-    DEBUG_PRINT("USP: Stripped SRH, FIB lookup on DA\n");
-    struct endpoint_ctx ectx;
-    ectx.ctx = ctx;
-    ectx.ip6h = ip6h;
-    ectx.srh = srh;
-    ectx.entry = entry;
-    ectx.data_end = (void *)(long)ctx->data_end;
-    ectx.l3_offset = l3_offset;
-    return endpoint_fib_redirect(&ectx, fib_ifindex);
+// Hand the packet to the slot of another local SID, next. Does not return
+// when the tail call succeeds; returns on failure (empty slot, tail-call
+// limit, no context), and the caller drops the packet.
+//
+// The tail call skips the running slot's epilogue, which counts the slot's
+// invocation, and the context it reads describes next from here on: count
+// the running slot first. After a failure the epilogue does run and records
+// the final action, but next's slot did not run and is not counted.
+static __always_inline void endpoint_handoff(
+    struct xdp_md *ctx, struct sid_function_entry *next, __u16 l3_offset,
+    __u8 dispatch_type, __u8 inner_proto)
+{
+    struct tailcall_ctx *tctx = tailcall_ctx_read();
+    if (!tctx)
+        return;
+    tailcall_count_slot(tctx, (void *)(long)ctx->data_end - (void *)(long)ctx->data);
+    __u8 slot = next->action;
+    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot) == 0)
+        bpf_tail_call(ctx, &sid_endpoint_progs, slot);
+    tctx->dispatch_type = DISPATCH_HANDOFF_FAILED;
+}
+
+// The DA an advance produced (End, End.T, End.AN, REPLACE-CSID) can be a
+// local SID of this node: the segment list names two SIDs of the same node
+// in a row, e.g. [End, End.DT4]. XDP cannot reach it by forwarding to
+// itself, and the kernel would route the packet by the DA without running
+// the SID's behavior, so re-dispatch it to its own tail-call slot with its
+// own entry/aux context, like uN's shift loop does. The hop limit the
+// advance spent stands: the SID re-dispatched to is a further segment of
+// the path.
+//
+// The caller applies its own PSP first, so the dispatch shape follows the
+// packet: DISPATCH_LOCALSID while an SRH follows the IPv6 header (this one,
+// or after a pop another one that an End.B6.Insert upstream had put behind
+// it), DISPATCH_NOSRH with the packet's nexthdr otherwise, under the front
+// door's rule for such packets (nosrh_dispatchable). Pointers are
+// re-derived here because a pop moves the packet.
+//
+// Each re-dispatch costs one tail call, so a chain of local SIDs longer
+// than the kernel's tail-call limit (33) fails closed partway. That is far
+// outside any real segment list or container plan.
+//
+// Returns 0 when no local SID matched (the caller forwards by FIB), 1 when
+// the packet is finished here with *out_action: XDP_PASS when the kernel
+// has to process its upper-layer header, XDP_DROP for a held SID address
+// or on failure. Does not return when the tail call succeeds.
+static __always_inline int endpoint_local_redispatch(
+    struct xdp_md *ctx, __u16 l3_offset, int *out_action)
+{
+    *out_action = XDP_DROP;
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
+    if ((void *)(ip6h + 1) > data_end)
+        return 1;
+    struct lpm_key_v6 key = { .prefixlen = 128 };
+    __builtin_memcpy(key.addr, &ip6h->daddr, IPV6_ADDR_LEN);
+    struct sid_function_entry *next =
+        bpf_map_lookup_elem(&sid_function_map, &key);
+    if (!next)
+        return 0;
+    if (sid_entry_is_held(next))
+        return 1;
+    __u8 dispatch = DISPATCH_LOCALSID;
+    __u8 inner = 0;
+    if (!ipv6_srh_follows(ip6h, data_end)) {
+        dispatch = DISPATCH_NOSRH;
+        inner = ip6h->nexthdr;
+        if (!nosrh_dispatchable(next->action, inner)) {
+            *out_action = XDP_PASS;
+            return 1;
+        }
+    }
+    endpoint_handoff(ctx, next, l3_offset, dispatch, inner);
+    return 1; // the hand-off failed: fail closed
 }
 
 // ========================================================================
@@ -475,9 +552,11 @@ static __always_inline int endpoint_handle_usp(
 //   init → SL=0 flavor handling (USD/USP) → DA update → PSP strip
 //
 // Returns >= 0: final XDP action (packet handled by SL=0 flavor or error).
-// Returns -1:   caller should perform variant-specific FIB redirect.
+// Returns -1:   the segment list advanced; the caller re-dispatches to a
+//               local next SID (End, End.T) and otherwise performs its
+//               variant-specific FIB redirect.
 //
-// sl0_fib_ifindex: FIB ifindex for the SL=0 flavors USD and USP
+// sl0_fib_ifindex: FIB ifindex for the USD flavor at SL=0
 // (End/End.X: ingress, End.T/uT: the bound VRF).
 // usd_nexthop: non-NULL for the End.X family, whose USD forwards the
 // exposed packet via the adjacency instead of by a FIB lookup.
@@ -501,11 +580,11 @@ static __always_inline int endpoint_common_processing(
             return endpoint_handle_usd(ctx, ip6h, srh, entry, sl0_fib_ifindex, l3_offset);
         }
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USP)
-            return endpoint_handle_usp(ctx, ip6h, srh, entry, sl0_fib_ifindex, l3_offset);
+            return endpoint_handle_usp(ctx, ip6h, srh, entry, l3_offset);
         return XDP_PASS;
     }
     if (ret == -2)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     // RFC 8986 S05 and S12: the segment list is advancing, so this node is
     // a hop on the path and spends a hop limit. The behaviors that reach
@@ -521,19 +600,20 @@ static __always_inline int endpoint_common_processing(
     // endpoint_init, so a packet that is both malformed and out of hop
     // limit is dropped for the former; both outcomes are a drop either way.
     //
-    // The decrement is undone when the packet ends up going to the kernel
-    // rather than out of an interface, because the kernel's own forwarding
-    // spends one. See endpoint_settle_hop_limit.
+    // The decrement is undone when the FIB redirect hands the packet to the
+    // kernel, because the kernel's own forwarding spends one. See
+    // endpoint_settle_hop_limit. It stands when the next segment is a local
+    // SID (endpoint_local_redispatch).
     if (ip6h->hop_limit <= 1)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
     ip6h->hop_limit--;
 
     if (endpoint_update_da(ectx) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (ectx->new_sl == 0 && entry->flavor == SRV6_LOCAL_FLAVOR_PSP)
         if (endpoint_strip_srh(ectx) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     return -1;
 }

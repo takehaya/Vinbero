@@ -81,6 +81,9 @@ func (f *fakeVrfDeviceOps) CreateVrf(name string, tableID uint32, members []stri
 	return 99 + f.next, nil
 }
 
+// RecordedMembers reports no record, so the facets list the requested members.
+func (f *fakeVrfDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) { return nil, nil }
+
 func (f *fakeVrfDeviceOps) DeleteVrf(name string) error {
 	if f.deleteHook != nil {
 		f.deleteHook()
@@ -210,22 +213,55 @@ func (f *fakeBindings) Get(name string) (vrfbgp.Binding, bool) {
 // fakeServerBridgeOps records bridge create/delete calls into the shared
 // event log so ordering against the FDB registrar is assertable.
 type fakeServerBridgeOps struct {
-	ifindexes map[string]uint32
-	deleteErr error
-	memberErr error
-	events    *[]string
+	ifindexes         map[string]uint32
+	deleteErr         error
+	deleteDropsRecord bool // DeleteBridge removes the in-memory record before returning deleteErr
+	memberErr         error
+	events            *[]string
+	members           map[string][]string // the record, by bridge
+	// runtime and runtimeErr answer EnslavedRuntimeMembers.
+	runtime    map[string][]string
+	runtimeErr error
+}
+
+func (f *fakeServerBridgeOps) EnslavedRuntimeMembers(bridge string) ([]string, error) {
+	return f.runtime[bridge], f.runtimeErr
+}
+
+func (f *fakeServerBridgeOps) record(bridge string, members ...string) {
+	if f.members == nil {
+		f.members = map[string][]string{}
+	}
+	for _, mb := range members {
+		if !slices.Contains(f.members[bridge], mb) {
+			f.members[bridge] = append(f.members[bridge], mb)
+		}
+	}
 }
 
 func (f *fakeServerBridgeOps) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {
 	*f.events = append(*f.events, "create:"+name)
+	f.record(name, members...)
 	return f.ifindexes[name], nil
+}
+
+func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	bridges = map[string][]string{}
+	for name, members := range f.members {
+		bridges[name] = slices.Clone(members)
+	}
+	return nil, bridges
 }
 
 func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
 	if f.deleteErr != nil {
+		if f.deleteDropsRecord {
+			delete(f.members, name)
+		}
 		return f.deleteErr
 	}
 	*f.events = append(*f.events, "delete:"+name)
+	delete(f.members, name)
 	return nil
 }
 
@@ -234,11 +270,15 @@ func (f *fakeServerBridgeOps) AddBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	*f.events = append(*f.events, "member-add:"+bridge+":"+member)
+	f.record(bridge, member)
 	return nil
 }
 
 func (f *fakeServerBridgeOps) RemoveBridgeMember(bridge, member string) error {
 	*f.events = append(*f.events, "member-remove:"+bridge+":"+member)
+	if members, ok := f.members[bridge]; ok {
+		f.members[bridge] = slices.DeleteFunc(members, func(n string) bool { return n == member })
+	}
 	return nil
 }
 
@@ -488,6 +528,123 @@ func TestVrfServer_VanishedRuntimeACDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
+// The interface of an AC the config declares vanishing while vinberod runs
+// must not fail the AC and policy operations of other VRFs, nor the removal of
+// that AC; a removal that fails puts it back as it was.
+func TestVrfServer_VanishedConfigACDoesNotBlockOthers(t *testing.T) {
+	s, prog := newTestVrfServer()
+	// Indexes no interface of the host has: the server asks the kernel
+	// whether the vanished one is still there under another name.
+	const base = 1 << 30
+	present := map[string]uint32{"eth1.100": base + 1, "veth-a": base + 2, "veth-b": base + 3}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	// As the boot does: the config's AC, without a runtime mark.
+	cfg := vrf.AC{Interface: "eth1.100"}
+	if _, err := s.mgr.AddAC("tenant-cfg", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mgr.Reconcile(s.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	add := func(name string) error {
+		_, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+			Name: "tenant-a", Ac: &v1.VrfAc{InterfaceName: name, RemoveWithInterface: true},
+		}))
+		return err
+	}
+	remove := func(vrfName, name string) error {
+		_, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{
+			Name: vrfName, Ac: &v1.VrfAc{InterfaceName: name},
+		}))
+		return err
+	}
+	if err := add("veth-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	delete(present, "eth1.100")
+	if err := add("veth-b"); err != nil {
+		t.Errorf("add with a vanished config AC present: %v", err)
+	}
+	if err := remove("tenant-a", "veth-a"); err != nil {
+		t.Errorf("remove with a vanished config AC present: %v", err)
+	}
+	if _, err := s.VrfSetPolicy(ctx, connect.NewRequest(&v1.VrfSetPolicyRequest{
+		Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true)},
+	})); err != nil {
+		t.Errorf("policy change with a vanished config AC present: %v", err)
+	}
+	if len(prog.mapping) != 1 || prog.mapping[bpf.IngressACKey{Ifindex: base + 3}] == 0 {
+		t.Errorf("mapping = %v, want only veth-b", prog.mapping)
+	}
+	if err := add("does-not-exist"); connect.CodeOf(err) != connect.CodeInternal {
+		t.Errorf("fresh add of a missing interface: %v, want Internal", err)
+	}
+	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{
+		Name: "tenant-cfg", Ac: &v1.VrfAc{InterfaceName: cfg.Interface},
+	})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Errorf("add of the vanished config AC: %v, want Internal", err)
+	}
+
+	resolve := s.resolve
+	s.resolve = func(string) (uint32, error) { return 0, errors.New("netlink busy") }
+	if err := remove("tenant-cfg", cfg.Interface); err == nil {
+		t.Error("remove succeeded without a reconcile")
+	}
+	s.resolve = resolve
+	if v, _ := s.mgr.Get("tenant-cfg"); !slices.Equal(v.ACs, []vrf.AC{cfg}) {
+		t.Errorf("ACs after the failed remove = %v, want the config AC back", v.ACs)
+	}
+	if err := add("veth-b"); err != nil {
+		t.Errorf("add after the failed remove: %v", err)
+	}
+	if err := remove("tenant-cfg", cfg.Interface); err != nil {
+		t.Errorf("remove of the vanished config AC: %v", err)
+	}
+}
+
+// The refused add of a vanished config AC still saves the removal of an AC
+// gone with its interface that its reconcile made.
+func TestVrfServer_RefusedConfigACAddSavesGoneACs(t *testing.T) {
+	s, prog := newTestVrfServer()
+	store := &lazyVrfStore{}
+	s.mgr.SetStore(store)
+	const base = 1 << 30
+	present := map[string]uint32{"eth1.100": base + 1, "vb-a": base + 2}
+	s.resolve = func(n string) (uint32, error) {
+		if i, ok := present[n]; ok {
+			return i, nil
+		}
+		return 0, fmt.Errorf("%w: %s", vrf.ErrInterfaceGone, n)
+	}
+	if _, err := s.mgr.AddAC("tenant-a", vrf.AC{Interface: "eth1.100"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mgr.Reconcile(s.resolve, prog); err != nil {
+		t.Fatal(err)
+	}
+	add := func(ac *v1.VrfAc) error {
+		_, err := s.VrfAcAdd(context.Background(), connect.NewRequest(&v1.VrfAcAddRequest{Name: "tenant-a", Ac: ac}))
+		return err
+	}
+	if err := add(&v1.VrfAc{InterfaceName: "vb-a", RemoveWithInterface: true}); err != nil {
+		t.Fatal(err)
+	}
+	clear(present)
+	if err := add(&v1.VrfAc{InterfaceName: "eth1.100"}); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("add of the vanished config AC: %v, want Internal", err)
+	}
+	if last := store.saved[len(store.saved)-1].VRFs[0]; len(last.RuntimeACs) != 0 {
+		t.Errorf("saved %v, want vb-a removed", last.RuntimeACs)
+	}
+}
+
 // An unresolvable AC interface fails the reconcile (Internal); the failed add
 // is rolled back so the bad AC does not linger and poison every later
 // reconcile, and a subsequent valid add still succeeds.
@@ -598,6 +755,83 @@ func TestVrfServer_Create(t *testing.T) {
 	}
 	if len(dev.created) != 1 {
 		t.Errorf("rejected creates still hit DeviceOps: %v", dev.created)
+	}
+}
+
+// portMovingDeviceOps records members as pkg/netresource does: a port a create
+// names leaves the record of every other device.
+type portMovingDeviceOps struct {
+	*fakeVrfDeviceOps
+	members map[string][]string
+	// unsaved names a VRF whose create moves its ports and then fails to
+	// persist, returning its ifindex with the error.
+	unsaved string
+}
+
+func (o *portMovingDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
+	for dev := range o.members {
+		o.members[dev] = slices.DeleteFunc(o.members[dev], func(n string) bool { return slices.Contains(members, n) })
+	}
+	o.members[name] = append(o.members[name], members...)
+	ifindex, err := o.fakeVrfDeviceOps.CreateVrf(name, tableID, members, l3mdev, noUnreachable)
+	if err == nil && name == o.unsaved {
+		return ifindex, errors.New("persist state after creating VRF " + name + ": no space left on device")
+	}
+	return ifindex, err
+}
+
+func (o *portMovingDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	vrfs = map[string][]string{}
+	for name, members := range o.members {
+		vrfs[name] = slices.Clone(members)
+	}
+	return vrfs, nil
+}
+
+// The answer is the state after the whole request: a port a later item takes
+// from the VRF of an earlier one is listed once.
+func TestVrfServer_CreateListsAMovedPortOnce(t *testing.T) {
+	s, _, dev := newTestVrfServerFull()
+	s.dev = &portMovingDeviceOps{fakeVrfDeviceOps: dev, members: map[string][]string{"vrf-a": {"eth1", "eth2"}}}
+	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-a", TableId: 100}, {Name: "vrf-b", TableId: 200, Members: []string{"eth1"}}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 || len(resp.Msg.Created) != 2 {
+		t.Fatalf("VrfCreate = %+v, %v, want two VRFs", resp, err)
+	}
+	for i, want := range [][]string{{"eth2"}, {"eth1"}} {
+		if got := resp.Msg.Created[i]; !slices.Equal(got.GetMembers(), want) {
+			t.Errorf("%s members = %v, want %v", got.GetName(), got.GetMembers(), want)
+		}
+	}
+}
+
+// A VRF whose device took a port but whose record was not saved is in the
+// answer, with the port, and in its errors. Its id is recorded with the
+// store, so the next write that succeeds has it.
+func TestVrfServer_CreateListsAnUnsavedVRF(t *testing.T) {
+	s, _, dev := newTestVrfServerFull()
+	store := &fakeVrfStore{}
+	s.mgr.SetStore(store)
+	s.dev = &portMovingDeviceOps{fakeVrfDeviceOps: dev, members: map[string][]string{}, unsaved: "vrf-b"}
+	resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+		Vrfs: []*v1.Vrf{{Name: "vrf-a", TableId: 100, Members: []string{"eth1"}}, {Name: "vrf-b", TableId: 200, Members: []string{"eth1"}}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := resp.Msg.Errors; len(errs) != 1 || errs[0].GetTriggerPrefix() != "vrf-b" || !strings.Contains(errs[0].GetReason(), "not written") {
+		t.Errorf("errors = %+v, want vrf-b not saved", errs)
+	}
+	created := resp.Msg.Created
+	if len(created) != 2 || created[0].GetName() != "vrf-a" || len(created[0].GetMembers()) != 0 ||
+		created[1].GetName() != "vrf-b" || !slices.Equal(created[1].GetMembers(), []string{"eth1"}) {
+		t.Errorf("created = %v, want vrf-a without members and vrf-b with [eth1]", created)
+	}
+	if len(created) == 2 && (len(store.saved) == 0 || !slices.ContainsFunc(store.saved[len(store.saved)-1].VRFs, func(v vrf.PersistedVRF) bool {
+		return v.Name == "vrf-b" && v.ID != 0 && v.ID == created[1].GetVrfId()
+	})) {
+		t.Errorf("recorded with the store: %+v, want vrf-b with vrf_id %d", store.saved, created[1].GetVrfId())
 	}
 }
 
@@ -1012,6 +1246,48 @@ func TestVrfServer_BridgeDetach(t *testing.T) {
 	}
 	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "ghost"})); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Errorf("unknown vrf: code = %v, want NotFound", connect.CodeOf(err))
+	}
+}
+
+// If DeleteBridge drops the device and in-memory record but fails to persist,
+// VrfBridgeDetach leaves the bridge facet on the server. A subsequent
+// VrfBridgeMemberRemove succeeds and must update both its response and VrfShow.
+func TestVrfServer_BridgeMemberRemoveAfterUnsavedDetach(t *testing.T) {
+	s, bridges, _, _, _ := newTestVrfServerBridge(nil)
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100",
+		Bridge:  &v1.Bridge{Name: "br100", BdId: 100, Members: []string{"eth1", "eth2"}},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	bridges.deleteErr = errors.New("persist state after deleting bridge br100: no space left on device")
+	bridges.deleteDropsRecord = true
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("VrfBridgeDetach persist failure: code = %v, want Internal", connect.CodeOf(err))
+	}
+
+	rmResp, err := s.VrfBridgeMemberRemove(context.Background(), connect.NewRequest(&v1.VrfBridgeMemberRemoveRequest{
+		VrfName: "evi-100", InterfaceName: "eth1",
+	}))
+	if err != nil {
+		t.Fatalf("VrfBridgeMemberRemove: %v", err)
+	}
+	if got := rmResp.Msg.GetVrf().GetBridge().GetMembers(); !slices.Equal(got, []string{"eth2"}) {
+		t.Errorf("VrfBridgeMemberRemove members = %v, want [eth2]", got)
+	}
+
+	showResp, err := s.VrfShow(context.Background(), connect.NewRequest(&v1.VrfShowRequest{}))
+	if err != nil {
+		t.Fatalf("VrfShow: %v", err)
+	}
+	var gotShow []string
+	for _, v := range showResp.Msg.GetVrfs() {
+		if v.GetName() == "evi-100" {
+			gotShow = v.GetBridge().GetMembers()
+		}
+	}
+	if !slices.Equal(gotShow, []string{"eth2"}) {
+		t.Errorf("VrfShow members = %v, want [eth2]", gotShow)
 	}
 }
 

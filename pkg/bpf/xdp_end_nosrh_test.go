@@ -1,0 +1,282 @@
+package bpf
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"testing"
+
+	"github.com/cilium/ebpf"
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
+)
+
+// The no-SRH dispatcher hands a tunnel payload (IPv4 or IPv6 behind the
+// outer IPv6 header, no SRH) to whatever behavior the SID has. End, End.AN,
+// End.T, End.B6 and the other Pattern A targets used to parse the inner
+// header as an SRH. End, End.AN and End.T now decapsulate for the USD
+// flavor; every other packet goes to the kernel.
+func TestXDPProgEndNoSRH(t *testing.T) {
+	outerSrc := net.ParseIP("fd00:1::1")
+	in4s, in4d := net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2")
+	in6s, in6d := net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2")
+
+	build := func(t *testing.T, sid string, inner innerPacketType) []byte {
+		t.Helper()
+		s, d := in4s, in4d
+		if inner == innerTypeIPv6 {
+			s, d = in6s, in6d
+		}
+		pkt, err := buildEncapsulatedPacketNoSRH(outerSrc, net.ParseIP(sid), s, d, inner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pkt
+	}
+	expectUntouchedPass := func(t *testing.T, h *xdpTestHelper, pkt []byte) {
+		t.Helper()
+		ret, out := h.run(pkt)
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS, got %d", ret)
+		}
+		if !bytes.Equal(out[:len(pkt)], pkt) {
+			t.Fatalf("the packet was modified: DA %v", outPktDA(t, out))
+		}
+	}
+
+	t.Run("End USD decapsulates an IPv4 payload", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionWithFlavor("fc00:e::1/128", actionEnd, flavorUSD)
+		ret, out := h.run(build(t, "fc00:e::1", innerTypeIPv4))
+		if ret != XDP_PASS && ret != XDP_REDIRECT {
+			t.Fatalf("expected XDP_PASS or XDP_REDIRECT (lookup on the ingress device), got %d", ret)
+		}
+		verifyDecapsulated(t, out, in4s, in4d, true)
+	})
+
+	t.Run("End USD decapsulates an IPv6 payload", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionWithFlavor("fc00:e::1/128", actionEnd, flavorUSD)
+		ret, out := h.run(build(t, "fc00:e::1", innerTypeIPv6))
+		if ret != XDP_PASS && ret != XDP_REDIRECT {
+			t.Fatalf("expected XDP_PASS or XDP_REDIRECT (lookup on the ingress device), got %d", ret)
+		}
+		verifyDecapsulated(t, out, in6s, in6d, false)
+	})
+
+	t.Run("End.AN USD decapsulates an IPv4 payload", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionWithFlavor("fc00:e::a/128", uint8(vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN), flavorUSD)
+		ret, out := h.run(build(t, "fc00:e::a", innerTypeIPv4))
+		if ret != XDP_PASS && ret != XDP_REDIRECT {
+			t.Fatalf("expected XDP_PASS or XDP_REDIRECT (lookup on the ingress device), got %d", ret)
+		}
+		verifyDecapsulated(t, out, in4s, in4d, true)
+	})
+
+	t.Run("End without USD passes an IPv4 payload to the kernel", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunction("fc00:e::1/128", actionEnd)
+		// The inner 45 00 00 xx was read as an SRH with Segments Left xx.
+		expectUntouchedPass(t, h, build(t, "fc00:e::1", innerTypeIPv4))
+	})
+
+	t.Run("End without USD does not take a segment from an IPv6 payload", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunction("fc00:e::1/128", actionEnd)
+		pkt := build(t, "fc00:e::1", innerTypeIPv6)
+		// Inner IPv6 header 60 00 00 04 03 00 ..: read as an SRH, that is
+		// Segments Left 4 and Last Entry 3, which took bytes 56-71 of the
+		// inner packet as the next segment.
+		inner := ethHeaderLen + ipv6HeaderLen
+		pkt[inner+3] = 0x04
+		pkt[inner+4] = 0x03
+		expectUntouchedPass(t, h, pkt)
+	})
+
+	t.Run("End.T without USD passes to the kernel", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionWithVRF("fc00:e::7/128", actionEndT, 0)
+		expectUntouchedPass(t, h, build(t, "fc00:e::7", innerTypeIPv4))
+	})
+
+	t.Run("End.B6.Encaps passes to the kernel", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		src, _ := ParseIPv6("fc00::1")
+		segs, n, _ := ParseSegments([]string{"fc00:9::1"})
+		h.createSidFunctionB6("fc00:e::b6/128", actionEndB6Encaps, modeHEncaps, src, segs, n)
+		// An IPv4 payload: read as an SRH, 45 00 00 xx is Segments Left xx.
+		expectUntouchedPass(t, h, build(t, "fc00:e::b6", innerTypeIPv4))
+	})
+}
+
+// A REPLACE-CSID SID whose PSP removed the SRH re-dispatches the bare packet
+// to the local SID its new DA names. A classic End SID there must treat the
+// ICMPv6 behind the IPv6 header as the upper-layer header it is.
+func TestXDPProgEndReplacePSPThenClassicEnd(t *testing.T) {
+	h := newXDPTestHelper(t)
+	h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, flavorPSP, [16]byte{}, 4)
+	h.createSidFunction(replDA(0x33334444, 0).String()+"/128", actionEnd)
+
+	segs := []net.IP{mkContainer32(0x33334444, 0, 0, 0)}
+	pkt, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), replDA(0x11112222, 1), segs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make the ICMPv6 header, read as an SRH, claim Segments Left 1 and
+	// Last Entry 0, which the old End followed to a segment of payload.
+	icmp := ethHeaderLen + ipv6HeaderLen + srhBaseLen + len(segs)*ipv6AddrLen
+	pkt[icmp+3] = 0x01
+	pkt[icmp+4] = 0x00
+	ret, out := h.run(pkt)
+	if ret != XDP_PASS {
+		t.Fatalf("expected XDP_PASS (End without an SRH delivers locally), got %d", ret)
+	}
+	if got, want := outPktDA(t, out), replDA(0x33334444, 0); !got.Equal(want) {
+		t.Errorf("DA = %v, want %v", got, want)
+	}
+	if nh := out[ethHeaderLen+6]; nh != 58 {
+		t.Errorf("next header = %d, want 58 (ICMPv6 after the pop)", nh)
+	}
+}
+
+// nestRoutingHeader returns a packet to the REPLACE-CSID SID 0x11112222
+// whose SRH names nextDA as the last segment, with the Routing header rh
+// (its Next Header ICMPv6) between that SRH and the ICMPv6 message: what a
+// PSP pop exposes.
+func nestRoutingHeader(t *testing.T, next uint32, rh []byte) []byte {
+	t.Helper()
+	segs := []net.IP{mkContainer32(next, 0, 0, 0)}
+	outer, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), replDA(0x11112222, 1), segs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srh := ethHeaderLen + ipv6HeaderLen
+	end := srh + srhBaseLen + len(segs)*ipv6AddrLen
+	pkt := append([]byte{}, outer[:end]...)
+	pkt = append(pkt, rh...)
+	pkt = append(pkt, outer[end:]...)
+	pkt[srh] = 43 // the SRH is followed by rh
+	plen := binary.BigEndian.Uint16(pkt[ethHeaderLen+4:])
+	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], plen+uint16(len(rh)))
+	return pkt
+}
+
+// End.B6.Insert can put a second SRH in front of the one a packet carries.
+// When a REPLACE-CSID PSP later pops the outer SRH, the packet it
+// re-dispatches to the next local SID still has an SRH, and that SID must
+// process it as one. A Routing header of another type is not an SRH.
+func TestXDPProgEndReplacePSPExposesRoutingHeader(t *testing.T) {
+	const next = 0x33334444
+	last := net.ParseIP("fd00:1:200::9")
+	nextDA := replDA(next, 0)
+	setup := func(t *testing.T) *xdpTestHelper {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, flavorPSP, [16]byte{}, 4)
+		return h
+	}
+	t.Run("SRH", func(t *testing.T) {
+		h := setup(t)
+		h.createSidFunction(nextDA.String()+"/128", actionEnd)
+		// [last, nextDA], Segments Left 1.
+		rh := append([]byte{58, 4, 4, 1, 1, 0, 0, 0}, last.To16()...)
+		rh = append(rh, nextDA.To16()...)
+		ret, out := h.run(nestRoutingHeader(t, next, rh))
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS (no route to the last segment on lo), got %d", ret)
+		}
+		if got := outPktDA(t, out); !got.Equal(last) {
+			t.Fatalf("DA = %v, want %v (End advanced the inner SRH)", got, last)
+		}
+		if nh := out[ethHeaderLen+6]; nh != 43 {
+			t.Fatalf("next header = %d, want 43 (the inner SRH)", nh)
+		}
+		if sl := out[ethHeaderLen+ipv6HeaderLen+3]; sl != 0 {
+			t.Errorf("inner SRH segments left = %d, want 0", sl)
+		}
+	})
+	t.Run("type 2 Routing header to another REPLACE SID", func(t *testing.T) {
+		h := setup(t)
+		h.createSidFunctionReplace("fd00:aabb:ccdd:3333:4444::/80", actionEndReplace, 0, [16]byte{}, 4)
+		// RFC 6275: one home address. Read as an SRH it names a segment.
+		rh := append([]byte{58, 2, 2, 1, 0, 0, 0, 0}, net.ParseIP("2001:db8::5555:6666").To16()...)
+		ret, out := h.run(nestRoutingHeader(t, next, rh))
+		if ret != XDP_PASS {
+			t.Fatalf("expected XDP_PASS, got %d", ret)
+		}
+		if got := outPktDA(t, out); !got.Equal(nextDA) {
+			t.Fatalf("DA = %v, want %v (no segment taken from a type 2 header)", got, nextDA)
+		}
+	})
+}
+
+// An SRH whose Last Entry declares more segments than Hdr Ext Len holds is
+// dropped: the missing segments would be read from the payload.
+func TestXDPProgEndRefusesSegmentsPastSRH(t *testing.T) {
+	src, sid, inPayload := net.ParseIP("fd00:1:1::1"), net.ParseIP("fc00:e::1"), net.ParseIP("fd00:1:200::9")
+	one, two := []net.IP{inPayload}, []net.IP{inPayload, sid}
+	for _, c := range []struct {
+		name   string
+		segs   []net.IP
+		hdrlen uint8
+		want   uint32
+	}{
+		{"list inside the SRH", one, 2, XDP_PASS},
+		{"next segment past the SRH", one, 0, XDP_DROP},
+		{"next segment inside, the last one past the SRH", two, 2, XDP_DROP},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			h.createSidFunction(sid.String()+"/128", actionEnd)
+			pkt, err := buildSRv6Packet(src, sid, c.segs, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pkt[ethHeaderLen+ipv6HeaderLen+1] = c.hdrlen
+			if ret, _ := h.run(pkt); ret != c.want {
+				t.Fatalf("ret = %d, want %d", ret, c.want)
+			}
+		})
+	}
+}
+
+// A plugin SID that hands a packet without an SRH to the built-in End.T
+// with the USD flavor decapsulates into the VRF of its grant, never into
+// the VRF its raw aux bytes name nor the ingress context; without a grant
+// the packet drops.
+func TestXDPProgPluginEndTNoSRHUSD(t *testing.T) {
+	const pluginSlot = uint32(32) // an endpoint plugin slot (>= ENDPOINT_PLUGIN_BASE)
+	h := newXDPTestHelper(t)
+	e := newVrfSelectEnv(t)
+	if err := h.objs.SidEndpointProgs.Update(pluginSlot, h.objs.TailcallEndpointEndT, ebpf.UpdateAny); err != nil {
+		t.Fatalf("load End.T into the plugin slot: %v", err)
+	}
+	t.Cleanup(func() { _ = h.objs.SidEndpointProgs.Delete(pluginSlot) })
+	install := func(t *testing.T, n int, grant uint32) net.IP {
+		t.Helper()
+		sid := vrfSelSID(n)
+		entry := &SidFunctionEntry{Action: uint8(pluginSlot), Flavor: flavorUSD}
+		if err := h.mapOps.CreateSidFunction(sid.String()+"/128", entry, NewSidAuxL3Vrf(e.vrfB), OwnerRPC); err != nil {
+			t.Fatalf("create plugin SID: %v", err)
+		}
+		if grant != 0 {
+			h.grantPluginEndtVrf(uint32(entry.AuxIndex), grant)
+		}
+		return sid
+	}
+	t.Run("granted VRF A", func(t *testing.T) {
+		for i, inner4 := range []bool{true, false} {
+			pkt, innerSrc, innerDst := decapPacket(t, install(t, 1+i, e.vrfA), inner4, true)
+			ret, out := h.run(pkt)
+			if got := e.table(ret, out); got != "VRF A" {
+				t.Errorf("inner IPv4 %v: ret %d, next hop from %s, want XDP_REDIRECT to the VRF A next hop", inner4, ret, got)
+			}
+			verifyDecapsulated(t, out, innerSrc, innerDst, inner4)
+		}
+	})
+	t.Run("no grant", func(t *testing.T) {
+		pkt, _, _ := decapPacket(t, install(t, 3, 0), true, true)
+		if ret, _ := h.run(pkt); ret != XDP_DROP {
+			t.Errorf("ret %d, want XDP_DROP", ret)
+		}
+	})
+}

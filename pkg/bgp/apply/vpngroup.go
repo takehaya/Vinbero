@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -16,6 +17,11 @@ import (
 // runners-up means a withdraw promotes one instead of leaving the prefix a
 // path short until the next advertisement. Both are caps against a peer
 // that floods paths, in the same spirit as maxTrackedESIs.
+//
+// A destination at maxPathsPerDest keeps the paths that come first in the
+// member order (compareVPNPaths), whatever order they arrived in. A path a
+// bound left out is not recorded; once a removal makes room the applier asks
+// for a replay of its family (vpnGroupTable.replay), which delivers it again.
 const (
 	maxTrackedVPNDests = 4096
 	maxPathsPerDest    = 32
@@ -46,13 +52,29 @@ func (rk vpnRouteKey) dest(vrfID uint32) vpnDestKey {
 	return vpnDestKey{vrf: vrfID, family: rk.family, prefix: rk.prefix}
 }
 
-// vpnPathKey identifies one contributing path. RD distinguishes the PEs and
-// PathSource distinguishes paths within a peer, so two PEs advertising one
-// prefix, or one peer sending several paths under ADD-PATH, both land on
-// distinct keys.
+type vpnPathOrigin uint8
+
+const (
+	vpnOriginL3VPN      vpnPathOrigin = 0
+	vpnOriginEVPNRT5    vpnPathOrigin = 1
+	vpnOriginEVPNRT2IRB vpnPathOrigin = 2
+)
+
 type vpnPathKey struct {
+	origin vpnPathOrigin
 	rd     string
+	etag   uint32
 	source bgp.PathSource
+}
+
+// replayFamily returns the BGP loc-rib family whose replay re-delivers a path
+// of this key when a bound refused or evicted it: EVPN for EVPN-originated
+// paths (such as RT5), and destFamily (vpnv4/vpnv6) for L3VPN paths.
+func (pk vpnPathKey) replayFamily(destFamily bgp.Family) bgp.Family {
+	if pk.origin != vpnOriginL3VPN {
+		return bgp.FamilyEVPN
+	}
+	return destFamily
 }
 
 // vpnPath is one path's contribution: the service SID to encapsulate to,
@@ -70,14 +92,37 @@ type vpnPath struct {
 	// nh is the advertising PE's BGP next hop, the destination the
 	// liveness prober terminates this path's probe at.
 	nh string
+	// stamped records that the data plane may hold this path, and so name
+	// the policy of steer: it is a member of the group as last written, or of
+	// a replace that failed and may have written some of its members, or the
+	// trigger as last written mirrors its route (vpnDest.triggerKey). A new
+	// version of a stamped path is stamped too, and so is a path whose route
+	// waits for the removal from the destination of a version the data plane
+	// may hold (vpnGroupTable.stuck): that version may still be written.
+	stamped bool
+	// grouped records the part of stamped that is the group's: the path is a
+	// member of the group as last written, or of a replace that failed, or a
+	// new version of such a path, or of one whose removal the group may still
+	// owe (holdsGroup). A path stamped but not grouped is held by the trigger
+	// alone.
+	grouped bool
 }
 
 type vpnDest struct {
 	groupID uint32
 	paths   map[vpnPathKey]*vpnPath
-	// installed is the member SID list last written, used to skip
-	// reconciles that would rewrite an unchanged group.
-	installed []string // groupFingerprint of the last write
+	// installed is the groupFingerprint of the last reconcile that wrote
+	// both the group and the trigger, used to skip reconciles that would
+	// rewrite an unchanged group. It is nil from the moment a write starts
+	// until one completes, so a group that holds members the trigger write
+	// did not follow is never taken for unchanged.
+	installed []string
+	// groupLayout is the groupFingerprint the group was last written with:
+	// set when a group write succeeds, whether or not the trigger write after
+	// it does, and nil from the moment a group write starts or a retirement
+	// begins. reprobeVPNGroupLocked rebuilds the probe targets only while the
+	// desired members still match it.
+	groupLayout []string
 	// src is the encapsulation source the group's members carry, set when
 	// the group is written (hasSrc) and kept while the group may still be
 	// in the data plane, including after a failed trigger write or a failed
@@ -98,6 +143,44 @@ type vpnDest struct {
 	// `installed` alone only says a write once succeeded, and re-imposing
 	// a bitmap over a group whose last write failed would break fail-open.
 	probed bool
+	// refused records the BGP families of paths left out at maxPathsPerDest
+	// (refused or evicted) since the destination last had room. A single
+	// destination can hold both L3VPN (vpnv4/vpnv6) and EVPN RT5 (evpn)
+	// paths, so each refused family is tracked separately for replay.
+	refused map[bgp.Family]struct{}
+	// writeFailed records that the last reconcile failed to write the group
+	// or the trigger: the destination waits for a retry, which room freed in
+	// the data plane may let succeed (vpnGroupTable.freed).
+	writeFailed bool
+	// groupWritten and triggerWritten record that a write of the group or
+	// the trigger succeeded and the entry has not been removed since, so
+	// removing it frees room in the data plane.
+	groupWritten, triggerWritten bool
+	// groupDeleteAsked and triggerDeleteAsked record that a failed delete of
+	// the group or the trigger as last written already counted as room that
+	// may be freed (vpnGroupTable.deleteFailed). Another failed attempt at the
+	// same entry does not count again: it may free what the first did not
+	// (the first can fail before it removes anything), but asking at every
+	// attempt of a delete that keeps failing would run pass after pass, and a
+	// write still waiting is retried with the failure's own series anyway. A
+	// write of the entry clears them.
+	groupDeleteAsked, triggerDeleteAsked bool
+	// triggerKey is the path the trigger as last written mirrors, and
+	// triggerSteer the SR Policy that path steered onto (nil while
+	// !triggerWritten): until the trigger is written again it names them,
+	// whatever the group holds.
+	triggerKey   vpnPathKey
+	triggerSteer *policyKey
+	// groupWrites counts the successful writes of the group, so a caller can
+	// tell that the group was written without a path that just left it
+	// (writtenWithout).
+	groupWrites uint64
+	// heldPolicies are SR Policies that paths no longer in paths steered
+	// onto, each with one reference of those paths. The group or the trigger
+	// may name their ids until a write (or the retirement) completes, so an
+	// id is not released for another policy before that
+	// (Applier.releaseHeldPolicies).
+	heldPolicies map[policyKey]struct{}
 }
 
 // ecmpOps is the subset of bpf.MapOperations the VPN group path needs.
@@ -126,10 +209,11 @@ type vpnGroupTable struct {
 	dests map[vpnDestKey]*vpnDest
 	// placed is, for each received path, the VRFs whose destination holds
 	// it, in ascending order. stuck indexes the records kept only because
-	// the path's removal from that destination failed: when the tracked
-	// pass retires the destination, they are dropped with it.
+	// the path's removal from that destination failed: once the destination
+	// is written without the path, or retired, they are dropped (settled).
+	// Its value is what in the data plane may hold the path.
 	placed map[vpnRouteKey][]uint32
-	stuck  map[vpnDestKey]map[vpnRouteKey]struct{}
+	stuck  map[vpnDestKey]map[vpnRouteKey]stuckHold
 	ecmp   ecmpOps
 	logger *zap.Logger
 
@@ -141,13 +225,77 @@ type vpnGroupTable struct {
 	// Applier.SweepRetained.
 	retain      bool
 	retainedIDs []uint32
+	// freed records that a group or trigger was removed since the holder of
+	// vpnMu last looked (Applier.flushVPNFreedLocked): a destination whose
+	// write failed for want of room may now be written.
+	freed bool
+	// tracking is set while ReconcileTracked runs (see deleteFailed).
+	tracking bool
+	// refused are the families of the routes a new destination was refused
+	// for (maxTrackedVPNDests, or no group id left) since a destination was
+	// last retired. replay are the families whose refused routes have room
+	// now: a replay of their loc-rib delivers those routes again.
+	refused map[bgp.Family]struct{}
+	replay  map[bgp.Family]struct{}
+}
+
+// stuckHold is what in the data plane may hold a path whose removal from a
+// destination is still to be retried, each value covering less than the next.
+type stuckHold uint8
+
+const (
+	// holdsNothing: the path was never written; the record is kept only to
+	// retry a failed retirement.
+	holdsNothing stuckHold = iota
+	// holdsTrigger: the group was written without the path, but the trigger
+	// in place mirrors it. Removing the trigger leaves nothing of the path.
+	holdsTrigger
+	// holdsGroup: the group, or a replace of it that failed, may hold it.
+	holdsGroup
+)
+
+// vpnEvicted is a path upsert pushed out of a destination at maxPathsPerDest
+// to make room for one that comes before it.
+type vpnEvicted struct {
+	key  vpnPathKey
+	path *vpnPath
+}
+
+// deleteFailed records that a delete of an entry written to the data plane
+// failed with err. The delete may have removed the entry before it failed (its
+// owner record goes after it, and a group's path slots too), so it may have
+// freed room. Within the tracked pass the failure is left to the pass's retry,
+// which writes the waiting destinations again anyway: asking for a pass there
+// would run pass after pass while the delete keeps failing. A delete refused
+// for another owner removed nothing. It reports whether it recorded the room.
+func (t *vpnGroupTable) deleteFailed(err error) bool {
+	if t.tracking || errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+		return false
+	}
+	t.freed = true
+	return true
+}
+
+// writeWaiting reports whether some destination waits for a write that
+// failed.
+func (t *vpnGroupTable) writeWaiting() bool {
+	for _, d := range t.dests {
+		// One whose last path went away waits for its retirement, which
+		// the tracked pass retries anyway, not for room.
+		if d.writeFailed && len(d.paths) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func newVPNGroupTable(ecmp ecmpOps, localASN uint32, logger *zap.Logger) *vpnGroupTable {
 	return &vpnGroupTable{
 		dests:    make(map[vpnDestKey]*vpnDest),
 		placed:   make(map[vpnRouteKey][]uint32),
-		stuck:    make(map[vpnDestKey]map[vpnRouteKey]struct{}),
+		stuck:    make(map[vpnDestKey]map[vpnRouteKey]stuckHold),
+		refused:  make(map[bgp.Family]struct{}),
+		replay:   make(map[bgp.Family]struct{}),
 		ecmp:     ecmp,
 		logger:   logger.Named("vpngroup"),
 		localASN: localASN,
@@ -163,12 +311,51 @@ func (t *vpnGroupTable) setPlaced(rk vpnRouteKey, vrfs []uint32) {
 	t.placed[rk] = slices.Sorted(slices.Values(vrfs))
 }
 
-// stick records that rk stays placed in dk only to retry its removal.
-func (t *vpnGroupTable) stick(dk vpnDestKey, rk vpnRouteKey) {
+// isStuck reports whether rk stays placed in dk only to retry its removal.
+func (t *vpnGroupTable) isStuck(dk vpnDestKey, rk vpnRouteKey) bool {
+	_, ok := t.stuck[dk][rk]
+	return ok
+}
+
+// stuckHeld reports whether rk stays placed in dk to retry the removal of a
+// path the data plane may hold.
+func (t *vpnGroupTable) stuckHeld(dk vpnDestKey, rk vpnRouteKey) bool {
+	return t.stuck[dk][rk] != holdsNothing
+}
+
+// stick records that rk stays placed in dk only to retry its removal, and
+// what may hold the path (hold), which an earlier record that says more keeps.
+func (t *vpnGroupTable) stick(dk vpnDestKey, rk vpnRouteKey, hold stuckHold) {
 	if t.stuck[dk] == nil {
-		t.stuck[dk] = map[vpnRouteKey]struct{}{}
+		t.stuck[dk] = map[vpnRouteKey]stuckHold{}
 	}
-	t.stuck[dk][rk] = struct{}{}
+	t.stuck[dk][rk] = max(t.stuck[dk][rk], hold)
+}
+
+// drop forgets the record of rk in dk and its placement there.
+func (t *vpnGroupTable) drop(dk vpnDestKey, rk vpnRouteKey) {
+	t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
+	t.unstick(dk, rk)
+}
+
+// dropUnheld drops the records of dk kept only to retry its retirement, those
+// of paths the data plane cannot hold, now that dk has a path again.
+func (t *vpnGroupTable) dropUnheld(dk vpnDestKey) {
+	for rk, hold := range t.stuck[dk] {
+		if hold == holdsNothing {
+			t.drop(dk, rk)
+		}
+	}
+}
+
+// triggerRemoved drops the records of dk that only the trigger held, now that
+// the trigger is gone.
+func (t *vpnGroupTable) triggerRemoved(dk vpnDestKey) {
+	for rk, hold := range t.stuck[dk] {
+		if hold == holdsTrigger {
+			t.drop(dk, rk)
+		}
+	}
 }
 
 // unstick forgets that: rk's removal from dk succeeded, or rk was placed
@@ -180,13 +367,18 @@ func (t *vpnGroupTable) unstick(dk vpnDestKey, rk vpnRouteKey) {
 	}
 }
 
-// retired drops the records kept to retry a removal from dk, now that dk is
-// gone.
-func (t *vpnGroupTable) retired(dk vpnDestKey) {
-	for rk := range t.stuck[dk] {
-		t.setPlaced(rk, slices.DeleteFunc(slices.Clone(t.placed[rk]), func(v uint32) bool { return v == dk.vrf }))
+// settled drops the records kept to retry a removal from dk, now that the
+// data plane holds dk without those paths, or not at all. The record of a path
+// keep reports, one the trigger in place still mirrors, stays as held by the
+// trigger alone: the group was just written without it.
+func (t *vpnGroupTable) settled(dk vpnDestKey, keep func(vpnPathKey) bool) {
+	for rk, hold := range t.stuck[dk] {
+		if keep != nil && keep(rk.path) {
+			t.stuck[dk][rk] = min(hold, holdsTrigger)
+			continue
+		}
+		t.drop(dk, rk)
 	}
-	delete(t.stuck, dk)
 }
 
 // groupOwner is the owner every group this table writes carries. It is
@@ -264,6 +456,15 @@ func (t *vpnGroupTable) reset() {
 	}
 }
 
+// reserveID keeps allocID off id, which a trigger left in place names. The
+// group itself may be gone (the restart sweep removes the earlier groups while
+// a prefix delivered again still waits for its write): given to another prefix,
+// the id would send the trigger's traffic there. Like reset it runs before any
+// id is allocated. id is below esGroupIDBase.
+func (t *vpnGroupTable) reserveID(id uint32) {
+	t.nextID = max(t.nextID, id)
+}
+
 func (t *vpnGroupTable) allocID() (uint32, error) {
 	if n := len(t.freeIDs); n > 0 {
 		id := t.freeIDs[n-1]
@@ -280,50 +481,186 @@ func (t *vpnGroupTable) allocID() (uint32, error) {
 }
 
 // upsert records one path for a prefix and returns the destination to
-// reconcile. ok is false when the path was refused by a bound.
-func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDest, bool) {
+// reconcile, and the path it evicted to make room, if any. ok is false when
+// the path was refused by a bound.
+func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDest, *vpnEvicted, bool) {
 	d, ok := t.dests[dk]
 	if !ok {
-		if len(t.dests) >= maxTrackedVPNDests {
-			t.logger.Warn("VPN destination table full; dropping prefix",
-				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
-				zap.Int("limit", maxTrackedVPNDests))
-			return nil, false
+		if d = t.newDest(dk); d == nil {
+			t.refused[pk.replayFamily(dk.family)] = struct{}{}
+			return nil, nil, false
 		}
-		id, err := t.allocID()
-		if err != nil {
-			t.logger.Error("allocate ecmp group id",
-				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
-			return nil, false
-		}
-		d = &vpnDest{groupID: id, paths: make(map[vpnPathKey]*vpnPath)}
-		t.dests[dk] = d
 	}
+	var evicted *vpnEvicted
 	if _, exists := d.paths[pk]; !exists && len(d.paths) >= maxPathsPerDest {
-		t.logger.Warn("path table full for prefix; dropping path",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", pk.source.String()),
-			zap.Int("limit", maxPathsPerDest))
-		return nil, false
+		lastKey, last := d.lastPath()
+		if compareVPNPaths(pk, p, lastKey, last) > 0 {
+			d.markRefused(pk.replayFamily(dk.family))
+			t.logger.Warn("path table full for prefix; dropping path",
+				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", pk.source.String()),
+				zap.String("sid", p.sid), zap.Int("limit", maxPathsPerDest))
+			return nil, nil, false
+		}
+		d.markRefused(lastKey.replayFamily(dk.family))
+		t.logger.Warn("path table full for prefix; dropping the path that comes last",
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", lastKey.source.String()),
+			zap.String("sid", last.sid), zap.Int("limit", maxPathsPerDest))
+		delete(d.paths, lastKey)
+		evicted = &vpnEvicted{key: lastKey, path: last}
 	}
 	d.paths[pk] = p
-	return d, true
+	return d, evicted, true
+}
+
+// markRefused records that a path of BGP family fam was refused or evicted on d.
+func (d *vpnDest) markRefused(fam bgp.Family) {
+	if d.refused == nil {
+		d.refused = make(map[bgp.Family]struct{})
+	}
+	d.refused[fam] = struct{}{}
+}
+
+// newDest starts tracking dk, or returns nil when a bound refuses it.
+func (t *vpnGroupTable) newDest(dk vpnDestKey) *vpnDest {
+	if len(t.dests) >= maxTrackedVPNDests {
+		t.logger.Warn("VPN destination table full; dropping prefix",
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
+			zap.Int("limit", maxTrackedVPNDests))
+		return nil
+	}
+	id, err := t.allocID()
+	if err != nil {
+		t.logger.Error("allocate ecmp group id",
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		return nil
+	}
+	d := &vpnDest{groupID: id, paths: make(map[vpnPathKey]*vpnPath)}
+	t.dests[dk] = d
+	return d
+}
+
+// lastPath is the path of d that comes last in the member order.
+func (d *vpnDest) lastPath() (vpnPathKey, *vpnPath) {
+	var lastKey vpnPathKey
+	var last *vpnPath
+	for k, p := range d.paths {
+		if last == nil || compareVPNPaths(k, p, lastKey, last) > 0 {
+			lastKey, last = k, p
+		}
+	}
+	return lastKey, last
+}
+
+// roomAfterRemoval records, after a path was removed from dk, the families to
+// replay when paths were left out of dk and dk has room now. Callers hold
+// vpnMu.
+func (t *vpnGroupTable) roomAfterRemoval(dk vpnDestKey) {
+	d := t.dests[dk]
+	if d == nil || len(d.refused) == 0 || len(d.paths) >= maxPathsPerDest {
+		return
+	}
+	for f := range d.refused {
+		t.replay[f] = struct{}{}
+	}
+	clear(d.refused)
+}
+
+// roomAfterMove records, after a path of dk was replaced by one that comes
+// later in the member order, the families to replay when paths were left out
+// of dk: one left out may come before the new one and must push it out.
+// Callers hold vpnMu.
+func (t *vpnGroupTable) roomAfterMove(dk vpnDestKey) {
+	d := t.dests[dk]
+	if d == nil || len(d.refused) == 0 {
+		return
+	}
+	for f := range d.refused {
+		t.replay[f] = struct{}{}
+	}
+	clear(d.refused)
+}
+
+// roomAfterRetire records, after a destination was retired, the families
+// whose routes were refused a destination: there is a free slot and id now.
+func (t *vpnGroupTable) roomAfterRetire() {
+	for f := range t.refused {
+		t.replay[f] = struct{}{}
+	}
+	clear(t.refused)
 }
 
 // remove drops one path. It returns the destination when one still exists,
-// along with the steering reference the removed path held so the caller can
-// release it.
-func (t *vpnGroupTable) remove(dk vpnDestKey, pk vpnPathKey) (*vpnDest, *policyKey) {
+// along with the path removed, if any, so the caller can release the steering
+// reference it held.
+func (t *vpnGroupTable) remove(dk vpnDestKey, pk vpnPathKey) (*vpnDest, *vpnPath) {
 	d, ok := t.dests[dk]
 	if !ok {
 		return nil, nil
 	}
 	old := d.paths[pk]
 	delete(d.paths, pk)
-	var released *policyKey
-	if old != nil {
-		released = old.steer
+	return d, old
+}
+
+// stampOnly records that the group and the trigger are written with ms and no
+// other path.
+func (d *vpnDest) stampOnly(ms []*vpnPath) {
+	for _, p := range d.paths {
+		p.stamped, p.grouped = false, false
 	}
-	return d, released
+	for _, m := range ms {
+		m.stamped, m.grouped = true, true
+	}
+}
+
+// stampGroup records, after a successful write of the group with ms, that the
+// data plane holds ms, and of the other paths only the one the trigger mirrors.
+func (d *vpnDest) stampGroup(ms []*vpnPath) {
+	for k, p := range d.paths {
+		p.stamped, p.grouped = d.triggerNames(k), false
+	}
+	for _, m := range ms {
+		m.stamped, m.grouped = true, true
+	}
+}
+
+// triggerNames reports whether the trigger in place mirrors the path of k.
+func (d *vpnDest) triggerNames(k vpnPathKey) bool {
+	return d.triggerWritten && d.triggerKey == k
+}
+
+// setTrigger records that the trigger is written mirroring m.
+func (d *vpnDest) setTrigger(m *vpnPath) {
+	for k, p := range d.paths {
+		if p == m {
+			d.triggerKey = k
+			break
+		}
+	}
+	d.triggerSteer = m.steer
+	d.triggerWritten = true
+	d.triggerDeleteAsked = false
+}
+
+// writtenWithout reports whether the group was written since the count gen
+// was taken and the trigger does not mirror k: the data plane holds nothing of
+// k's path, which left d before that write.
+func (d *vpnDest) writtenWithout(gen uint64, k vpnPathKey) bool {
+	return d.groupWrites != gen && !d.triggerNames(k)
+}
+
+// holdAfter is what may hold p, a path that left d (nil when there was none),
+// after a reconcile that started at the group write count gen and did not
+// complete: a group written since holds nothing of it, so only the trigger can.
+func (d *vpnDest) holdAfter(gen uint64, p *vpnPath) stuckHold {
+	switch {
+	case p == nil || !p.stamped:
+		return holdsNothing
+	case p.grouped && d.groupWrites == gen:
+		return holdsGroup
+	default:
+		return holdsTrigger
+	}
 }
 
 func (d *vpnDest) members() []*vpnPath {
@@ -348,6 +685,10 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if len(ms) == 0 {
 		return a.retireVPNGroup(dk, d)
 	}
+	// Only a write this reconcile makes and fails waits for room: one that
+	// waits for the source locator, or whose entries cannot be built, waits
+	// for something freed room does not bring.
+	d.writeFailed = false
 	// One source for the whole write, so the fingerprint records the
 	// source the entries actually carry.
 	src, err := a.encapSource()
@@ -376,6 +717,11 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// write or an SR Policy change it could not follow unregisters it, and
 	// only a rewrite registers it again.
 	if slices.Equal(fingerprint, d.installed) && d.probed {
+		// The members may be new records of paths advertised again unchanged,
+		// and the trigger mirrors the first as it was written.
+		d.setTrigger(ms[0])
+		d.stampOnly(ms)
+		a.releaseHeldPolicies(d, nil)
 		return true
 	}
 
@@ -399,6 +745,17 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		paths = append(paths, bpf.EcmpPath{Entry: entry, Weight: 1})
 	}
 	owner := a.vpnGroups.groupOwner()
+	// From here the data plane no longer matches the last full write: the
+	// group may hold the new members while the trigger write below fails.
+	// Only a reconcile whose group and trigger writes both succeed records a
+	// fingerprint again, so a later reconcile back to the old member set
+	// rewrites the group instead of taking it for unchanged.
+	d.installed, d.groupLayout = nil, nil
+	if d.groupWritten {
+		for _, m := range ms {
+			m.stamped, m.grouped = true, true // a failed replace may leave it written
+		}
+	}
 	if err := a.vpnGroups.ecmp.PutEcmpGroup(d.groupID, paths, owner); err != nil {
 		a.logger.Error("install ECMP group",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID), zap.Error(err))
@@ -409,6 +766,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		// and returns the group to fail-open until a retry rebuilds it.
 		a.prober.Unregister(d.groupID)
 		d.probed = false
+		d.writeFailed = true
 		return a.vpnFailed()
 	}
 	// Registered immediately after the group write: PutEcmpGroup resets the
@@ -422,6 +780,15 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	}
 	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
 	d.probed = true
+	d.groupLayout = fingerprint
+	d.groupWritten = true
+	d.groupDeleteAsked = false
+	d.groupWrites++
+	// The group holds ms alone now; until the trigger is written below, it
+	// still names the path and policy it mirrored.
+	d.stampGroup(ms)
+	a.releaseHeldPolicies(d, d.triggerSteer)
+	a.vpnGroups.settled(dk, d.triggerNames)
 	d.src, d.hasSrc = src, true
 
 	// The trigger mirrors the first member so the fallback forwards the same
@@ -439,9 +806,16 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if err := a.createTrigger(dk.vrf, dk.family, dk.prefix, trigger); err != nil {
 		a.logger.Error("install ECMP trigger",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		d.writeFailed = true
 		return a.vpnFailed()
 	}
 	d.installed = fingerprint
+	d.writeFailed = false
+	d.setTrigger(ms[0])
+	d.stampOnly(ms)
+	a.releaseHeldPolicies(d, nil)
+	a.vpnGroups.settled(dk, nil)
+	a.dropRetainedTriggerLocked(dk)
 	a.logger.Info("VPN prefix programmed",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Int("paths", len(ms)),
 		zap.Uint32("group_id", d.groupID))
@@ -462,10 +836,11 @@ func groupFingerprint(ms []*vpnPath, src [16]byte) []string {
 // alone. A route received while the source locator was missing is tracked
 // but not written, and nothing else would deliver it again; one written
 // earlier takes the locator's new prefix if it changed, and so do the EVPN
-// peers and aliasing groups (an EVPN route that could not be written is not
-// tracked, so the caller replays the EVPN loc-rib for those); a write or
-// removal that failed is retried, including the kernel routes of pending
-// unicast prefixes (unicastHeld). Without the source locator the work that
+// peers and aliasing groups (an EVPN route that waited for the locator is not
+// retried here, so the caller replays the EVPN loc-rib for those); a write or
+// removal that failed is retried, including the earlier run's VPN triggers
+// and groups the graceful restart sweep could not remove, except those of
+// kernel routes (ReconcileUnicast). Without the source locator the work that
 // needs no source still runs: removals, dissolves, GTP4-embed downlinks and
 // membership changes of entries already written (with the source they
 // carry). It returns a *TrackedWriteError when some write still failed, so
@@ -474,13 +849,18 @@ func (a *Applier) ReconcileTracked() error {
 	var vpnFailed, mupFailed, evpnFailed int
 	a.vpnMu.Lock()
 	release := a.vrfBindings.VRF().HoldIDs()
+	a.vpnGroups.tracking = true
 	for dk, d := range a.vpnGroups.dests {
 		if !a.reconcileVPNGroup(dk, d) {
 			vpnFailed++
 		}
 	}
-	// Reported by the return value; nothing for flushTrackedFailure.
+	vpnFailed += a.retrySweepRetainedLocked()
+	a.vpnGroups.tracking = false
+	// Reported by the return value; nothing for flushTrackedFailure. A
+	// destination visited before this pass freed room asks for another.
 	a.vpnWriteFailed = false
+	a.flushVPNFreedLocked()
 	release()
 	a.vpnMu.Unlock()
 
@@ -503,12 +883,12 @@ func (a *Applier) ReconcileTracked() error {
 
 	a.evpnMu.Lock()
 	evpnFailed = a.reconcileEVPNSource()
+	evpnFailed += a.retryEVPNRoutes()
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 
-	unicastFailed := a.retryPendingUnicast()
-	if vpnFailed+mupFailed+evpnFailed+unicastFailed > 0 {
-		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed, Unicast: unicastFailed}
+	if vpnFailed+mupFailed+evpnFailed > 0 {
+		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed}
 	}
 	return nil
 }
@@ -520,15 +900,23 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// A failed retirement can remove the trigger or part of the group. An
 	// unchanged re-advertisement must rebuild both instead of taking the
 	// installed-fingerprint shortcut over that partially removed state.
-	d.installed = nil
+	d.installed, d.groupLayout = nil, nil
 	if err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix); err != nil {
 		a.logger.Error("withdraw VPN trigger",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
 		// The old trigger still may reference this ID. Keep the group and
 		// its tracking until a later withdrawal or replacement can retry;
 		// reusing its ID for another prefix would redirect the old traffic.
+		if (d.triggerWritten || a.retainedTriggerUnaskedLocked(dk)) && !d.triggerDeleteAsked {
+			d.triggerDeleteAsked = a.vpnGroups.deleteFailed(err)
+		}
 		return a.vpnFailed()
 	}
+	if earlier := a.dropRetainedTriggerLocked(dk); d.triggerWritten || earlier {
+		d.triggerWritten, d.triggerSteer = false, nil
+		a.vpnGroups.freed = true
+	}
+	a.vpnGroups.triggerRemoved(dk)
 	// The trigger goes first: while the group still exists a stale trigger
 	// forwards correctly, whereas deleting the group first would leave the
 	// trigger resolving to its fallback segments for no reason. The prober
@@ -537,15 +925,59 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if err := a.vpnGroups.ecmp.DeleteEcmpGroup(d.groupID, owner); err != nil {
 		a.logger.Error("delete ECMP group",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID), zap.Error(err))
+		if d.groupWritten && !d.groupDeleteAsked {
+			d.groupDeleteAsked = a.vpnGroups.deleteFailed(err)
+		}
 		return a.vpnFailed()
 	}
 	a.prober.Unregister(d.groupID)
+	a.releaseHeldPolicies(d, nil)
 	delete(a.vpnGroups.dests, dk)
-	a.vpnGroups.retired(dk)
+	a.vpnGroups.settled(dk, nil)
 	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
+	if d.groupWritten {
+		a.vpnGroups.freed = true
+	}
+	a.vpnGroups.roomAfterRetire()
 	a.logger.Info("VPN prefix withdrawn",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID))
 	return true
+}
+
+// holdPolicy takes over the reference p, a path that left d, had on the policy
+// it steered onto, until the data plane names that policy no more. It releases
+// the reference at once when the data plane cannot name the policy. Callers hold
+// vpnMu and reconcile d next.
+func (a *Applier) holdPolicy(d *vpnDest, p *vpnPath) {
+	if p.steer == nil {
+		return
+	}
+	k := *p.steer
+	// A path the group may hold can name its policy there; one only the
+	// trigger mirrors names only the policy the trigger was written with.
+	named := p.grouped || (p.stamped && d.triggerSteer != nil && *d.triggerSteer == k)
+	if _, held := d.heldPolicies[k]; held || !named {
+		a.srPolicy.unref(k.color, k.endpoint) // one held reference is enough
+		return
+	}
+	if d.heldPolicies == nil {
+		d.heldPolicies = make(map[policyKey]struct{})
+	}
+	d.heldPolicies[k] = struct{}{}
+}
+
+// releaseHeldPolicies gives up the references holdPolicy kept, now that d's
+// group and trigger are written without the paths that had them, or are gone,
+// except the one of keep, a policy the trigger in place still names. Callers
+// hold vpnMu.
+func (a *Applier) releaseHeldPolicies(d *vpnDest, keep *policyKey) {
+	for k := range d.heldPolicies {
+		if keep != nil && k == *keep {
+			continue
+		}
+		a.srPolicy.unref(k.color, k.endpoint)
+		delete(d.heldPolicies, k)
+	}
 }
 
 // createTrigger writes the trigger entry of vrfID.

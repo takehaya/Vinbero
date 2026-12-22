@@ -18,29 +18,33 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// The hook requests a replay of the L3VPN families an import filter change
-// touched, and warns when a family went back to default-allow.
+// The hook requests a replay of the L3VPN, MUP, and EVPN families an import
+// filter change touched, and warns when a family went back to default-allow.
 func TestVPNImportFilterHook(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	var got [][]bgp.Family
 	hook := vpnImportFilterHook(func(f []bgp.Family) { got = append(got, slices.Clone(f)) }, zap.New(core))
 
 	hook([]vrfbgp.ImportFilterChange{
+		{Family: bgp.FamilyIPv6Unicast, Before: "import:65000:1", After: "import:"},
 		{Family: bgp.FamilyEVPN, Before: "import:65000:1", After: "import:"},
 		{Family: bgp.FamilyVPNv6, Before: vrfbgp.ImportFilterDefaultAllow, After: "import:65000:1"},
 	})
-	hook([]vrfbgp.ImportFilterChange{{Family: bgp.FamilyEVPN, Before: "import:", After: vrfbgp.ImportFilterDefaultAllow}})
-	if want := [][]bgp.Family{{bgp.FamilyVPNv6}}; !slices.EqualFunc(got, want, slices.Equal[[]bgp.Family]) {
+	hook([]vrfbgp.ImportFilterChange{{Family: bgp.FamilyIPv6Unicast, Before: "import:", After: vrfbgp.ImportFilterDefaultAllow}})
+	if want := [][]bgp.Family{{bgp.FamilyEVPN, bgp.FamilyVPNv6}}; !slices.EqualFunc(got, want, slices.Equal[[]bgp.Family]) {
 		t.Errorf("requests = %v, want %v", got, want)
 	}
 	if n := logs.Len(); n != 0 {
-		t.Errorf("logged %d warnings for changes that do not restore VPN default-allow", n)
+		t.Errorf("logged %d warnings for changes that do not restore default-allow", n)
 	}
 
-	hook([]vrfbgp.ImportFilterChange{{Family: bgp.FamilyVPNv4, Before: "import:65000:1", After: vrfbgp.ImportFilterDefaultAllow}})
+	hook([]vrfbgp.ImportFilterChange{
+		{Family: bgp.FamilyVPNv4, Before: "import:65000:1", After: vrfbgp.ImportFilterDefaultAllow},
+		{Family: bgp.FamilyEVPN, Before: "import:", After: vrfbgp.ImportFilterDefaultAllow},
+	})
 	warns := logs.All()
-	if len(warns) != 1 || warns[0].ContextMap()["family"] != string(bgp.FamilyVPNv4) {
-		t.Errorf("warnings = %+v, want one for vpnv4", warns)
+	if len(warns) != 2 || warns[0].ContextMap()["family"] != string(bgp.FamilyVPNv4) || warns[1].ContextMap()["family"] != string(bgp.FamilyEVPN) {
+		t.Errorf("warnings = %+v, want vpnv4 and evpn", warns)
 	}
 }
 

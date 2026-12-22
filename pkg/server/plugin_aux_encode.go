@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -12,6 +14,8 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf/btf"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // EncodePluginAux serialises a JSON payload against a plugin's aux struct
@@ -44,11 +48,35 @@ func EncodePluginAux(t *btf.Struct, payload map[string]any) ([]byte, error) {
 	if t == nil {
 		return nil, fmt.Errorf("plugin aux type is nil")
 	}
+	// Registration checks this too; the functions below rely on it to end, and
+	// to write no more bytes than the field has.
+	if err := bpf.ValidatePluginAuxLayout(t); err != nil {
+		return nil, fmt.Errorf("plugin aux type %s: %w", t.Name, err)
+	}
 	buf := make([]byte, t.Size)
 	if err := encodeStruct(buf, 0, t, payload); err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// decodePluginAuxJSON decodes the one JSON object an aux payload consists of.
+// null is refused because it decodes to no fields at all, which would zero the
+// aux, and so is anything after the object, which would be ignored.
+func decodePluginAuxJSON(js string) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(js))
+	dec.UseNumber()
+	var payload map[string]any
+	if err := dec.Decode(&payload); err != nil {
+		return nil, fmt.Errorf("not a valid JSON object: %w", err)
+	}
+	if payload == nil {
+		return nil, fmt.Errorf("not a JSON object: null")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("more data after the JSON object")
+	}
+	return payload, nil
 }
 
 // encodeStruct writes a JSON object into the struct's byte layout.
@@ -77,23 +105,33 @@ func encodeStruct(buf []byte, base uint32, s *btf.Struct, payload map[string]any
 	}
 
 	for _, m := range s.Members {
-		if m.BitfieldSize != 0 {
-			return fmt.Errorf("field %q: bitfields are not supported", m.Name)
+		off, err := memberOffset(base, m)
+		if err != nil {
+			return err
 		}
-		if m.Offset%8 != 0 {
-			return fmt.Errorf("field %q: non-byte-aligned offset", m.Name)
-		}
-		fieldOff := base + uint32(m.Offset/8)
 		val, present := payload[m.Name]
 		if !present {
 			// Leave zero — matches C {0} initialisation.
 			continue
 		}
-		if err := encodeType(buf, fieldOff, m.Type, val); err != nil {
+		if err := encodeType(buf, off, m.Type, val); err != nil {
 			return fmt.Errorf("field %q: %w", m.Name, err)
 		}
 	}
 	return nil
+}
+
+// memberOffset returns the byte at which m starts in a struct at base. Every
+// write to a member goes from there, so a bitfield or a member that starts
+// inside a byte is refused rather than written from the byte before it.
+func memberOffset(base uint32, m btf.Member) (uint32, error) {
+	if m.BitfieldSize != 0 {
+		return 0, fmt.Errorf("field %q: bitfields are not supported", m.Name)
+	}
+	if m.Offset%8 != 0 {
+		return 0, fmt.Errorf("field %q: non-byte-aligned offset", m.Name)
+	}
+	return base + uint32(m.Offset/8), nil
 }
 
 // encodeType dispatches on the BTF type kind.
@@ -151,44 +189,43 @@ func encodeType(buf []byte, off uint32, t btf.Type, val any) error {
 	return fmt.Errorf("unsupported BTF type %T", t)
 }
 
-func encodeInt(buf []byte, off uint32, t *btf.Int, val any) error {
-	if off+t.Size > uint32(len(buf)) {
-		return fmt.Errorf("int write past buffer end")
+// putField copies a field's bytes into the aux buffer. Every write goes
+// through it.
+func putField(buf []byte, off uint32, data []byte) error {
+	if uint64(off)+uint64(len(data)) > uint64(len(buf)) {
+		return fmt.Errorf("%d bytes at offset %d do not fit in the %d-byte aux struct", len(data), off, len(buf))
 	}
+	copy(buf[off:], data)
+	return nil
+}
+
+func encodeInt(buf []byte, off uint32, t *btf.Int, val any) error {
+	signed := t.Encoding == btf.Signed
 	if t.Size == 8 {
-		bits, err := int64FieldBits(val, t.Encoding == btf.Signed)
+		bits, err := int64FieldBits(val, signed)
 		if err != nil {
 			return err
 		}
-		binary.NativeEndian.PutUint64(buf[off:off+8], bits)
-		return nil
+		return putField(buf, off, binary.NativeEndian.AppendUint64(nil, bits))
 	}
 	u, _, err := toInt64(val)
 	if err != nil {
 		return err
 	}
-	dst := buf[off : off+t.Size]
-	signed := t.Encoding == btf.Signed
-	switch t.Size {
-	case 1:
-		if err := checkIntRange(u, 8, signed); err != nil {
-			return err
-		}
-		dst[0] = byte(u)
-	case 2:
-		if err := checkIntRange(u, 16, signed); err != nil {
-			return err
-		}
-		binary.NativeEndian.PutUint16(dst, uint16(u))
-	case 4:
-		if err := checkIntRange(u, 32, signed); err != nil {
-			return err
-		}
-		binary.NativeEndian.PutUint32(dst, uint32(u))
-	default:
+	if t.Size != 1 && t.Size != 2 && t.Size != 4 {
 		return fmt.Errorf("unsupported int size %d", t.Size)
 	}
-	return nil
+	if err := checkIntRange(u, uint(t.Size)*8, signed); err != nil {
+		return err
+	}
+	switch t.Size {
+	case 1:
+		return putField(buf, off, []byte{byte(u)})
+	case 2:
+		return putField(buf, off, binary.NativeEndian.AppendUint16(nil, uint16(u)))
+	default:
+		return putField(buf, off, binary.NativeEndian.AppendUint32(nil, uint32(u)))
+	}
 }
 
 // checkIntRange returns an error when u is outside the range of a bits-wide
@@ -208,57 +245,98 @@ func checkIntRange(u int64, bits uint, signed bool) error {
 	return nil
 }
 
-// int64FieldBits converts val for a 64-bit field. A JSON number that
-// json.Number.Int64 cannot parse is handled by wideJSONNumberBits; every
-// other value goes through toInt64, and its bits are written as they are
-// (a negative value in an unsigned field keeps its two's complement form).
+// int64FieldBits converts val for a 64-bit field. A JSON number is converted
+// by jsonNumberBits, and an unsigned field takes a numeric string up to
+// 2^64-1; every other value goes through toInt64, and its bits are written as
+// they are (a negative value in an unsigned field keeps its two's complement
+// form).
 func int64FieldBits(val any, signed bool) (uint64, error) {
-	if n, ok := val.(json.Number); ok {
-		if _, err := n.Int64(); err != nil {
-			return wideJSONNumberBits(n, signed)
+	switch v := val.(type) {
+	case json.Number:
+		return jsonNumberBits(v, signed)
+	case string:
+		if u, err := parseUintString(v); err == nil && !signed {
+			return u, nil
 		}
 	}
 	u, _, err := toInt64(val)
 	return uint64(u), err
 }
 
-// wideJSONNumberBits converts a JSON number that json.Number.Int64 cannot
-// parse (outside the int64 range, or written with a fraction or an
-// exponent) for a 64-bit field. An unsigned field takes plain decimal digits
-// up to 2^64-1 exactly. Whole numbers that fit an int64 keep the float64
-// conversion toInt64 applies, and fractional or unparsable numbers keep
-// toInt64's errors. A plain integer outside the field's range is rejected
-// as not fitting. A fraction or exponent form whose float64 value lies in
-// [2^63, 2^64] is rejected without claiming it does not fit: float64 cannot
-// tell those values apart exactly, so the caller is asked for plain digits.
-func wideJSONNumberBits(n json.Number, signed bool) (uint64, error) {
-	if !signed {
-		if u, err := strconv.ParseUint(string(n), 10, 64); err == nil {
-			return u, nil
-		}
+// jsonNumberBits converts a JSON number for a 64-bit field: an int64 in two's
+// complement, or, for an unsigned field, up to 2^64-1.
+func jsonNumberBits(n json.Number, signed bool) (uint64, error) {
+	digits, err := jsonIntegerDigits(n)
+	if errors.Is(err, errIntegerTooLong) {
+		return 0, wideNotFit(n, signed)
 	}
-	f, err := n.Float64()
-	if err != nil || math.IsInf(f, 0) || f != math.Trunc(f) {
-		u, _, err := toInt64(n)
-		return uint64(u), err
+	if err != nil {
+		return 0, err
 	}
-	if f >= math.MinInt64 && f < -math.MinInt64 {
-		return uint64(int64(f)), nil
+	if i, err := strconv.ParseInt(digits, 10, 64); err == nil {
+		return uint64(i), nil
 	}
-	if !isPlainInteger(n) && f > 0 && f <= 1<<64 {
-		return 0, fmt.Errorf("value %s is too large to convert exactly from a fraction or exponent; write it as plain decimal digits", n)
+	if u, err := strconv.ParseUint(digits, 10, 64); err == nil && !signed {
+		return u, nil
 	}
-	if signed {
-		return 0, fmt.Errorf("value %s does not fit in int64", n)
-	}
-	return 0, fmt.Errorf("value %s does not fit in uint64", n)
+	return 0, wideNotFit(n, signed)
 }
 
-// isPlainInteger reports whether n is written as decimal digits with an
-// optional leading minus sign.
-func isPlainInteger(n json.Number) bool {
-	digits := strings.TrimPrefix(string(n), "-")
-	return digits != "" && strings.Trim(digits, "0123456789") == ""
+var errIntegerTooLong = errors.New("more than 20 digits")
+
+// jsonIntegerDigits writes the JSON number n as the decimal digits of the
+// integer it stands for, with a leading minus sign when it is negative:
+// "1.5e3" becomes "1500". It is exact, where float64 would round
+// "9007199254740993.0" to 2^53 and drop a fraction below its precision. A
+// fraction that is left over is refused, and an integer of more than 20
+// digits, beyond any 64-bit field, is reported as errIntegerTooLong.
+func jsonIntegerDigits(n json.Number) (string, error) {
+	text, negative := strings.CutPrefix(string(n), "-")
+	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(text), "e")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := whole + fraction
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return "", fmt.Errorf("invalid number %q", n)
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return "0", nil
+	}
+	shift := -len(fraction)
+	if hasExponent {
+		e, err := strconv.Atoi(exponent)
+		switch {
+		case errors.Is(err, strconv.ErrRange) && strings.HasPrefix(exponent, "-"):
+			return "", fmt.Errorf("expected integer, got fractional %v", n)
+		// The digits stand for at least 10^(e-len(fraction)), so this
+		// refuses only values past 20 digits and keeps shift from wrapping.
+		case errors.Is(err, strconv.ErrRange) || err == nil && e > 20+len(fraction):
+			return "", errIntegerTooLong
+		case err != nil:
+			return "", fmt.Errorf("invalid number %q", n)
+		}
+		shift += max(e, -len(text))
+	}
+	significant := strings.TrimRight(digits, "0")
+	shift += len(digits) - len(significant)
+	if shift < 0 {
+		return "", fmt.Errorf("expected integer, got fractional %v", n)
+	}
+	if len(significant)+shift > 20 {
+		return "", errIntegerTooLong
+	}
+	digits = significant + strings.Repeat("0", shift)
+	if negative {
+		digits = "-" + digits
+	}
+	return digits, nil
+}
+
+func wideNotFit(n json.Number, signed bool) error {
+	if signed {
+		return fmt.Errorf("value %s does not fit in int64", n)
+	}
+	return fmt.Errorf("value %s does not fit in uint64", n)
 }
 
 func encodeArray(buf []byte, off uint32, a *btf.Array, val any) error {
@@ -298,8 +376,7 @@ func encodeU8ArrayFromString(buf []byte, off, nelems uint32, s string) error {
 	if uint32(len(raw)) != nelems {
 		return fmt.Errorf("hex string decodes to %d bytes, want %d", len(raw), nelems)
 	}
-	copy(buf[off:off+nelems], raw)
-	return nil
+	return putField(buf, off, raw)
 }
 
 // encodeMAC writes 6 bytes from a MAC string like "aa:bb:cc:dd:ee:ff".
@@ -324,8 +401,7 @@ func encodeMAC(buf []byte, off uint32, underlying btf.Type, val any) error {
 	if len(hw) != 6 {
 		return fmt.Errorf("MAC %q has %d bytes, expected 6", s, len(hw))
 	}
-	copy(buf[off:off+6], hw)
-	return nil
+	return putField(buf, off, hw)
 }
 
 func encodeIPv4(buf []byte, off uint32, underlying btf.Type, val any) error {
@@ -344,8 +420,7 @@ func encodeIPv4(buf []byte, off uint32, underlying btf.Type, val any) error {
 	if v4 == nil {
 		return fmt.Errorf("not an IPv4 address: %q", s)
 	}
-	copy(buf[off:off+4], v4)
-	return nil
+	return putField(buf, off, v4)
 }
 
 func encodeIPv6(buf []byte, off uint32, underlying btf.Type, val any) error {
@@ -370,8 +445,7 @@ func encodeIPv6(buf []byte, off uint32, underlying btf.Type, val any) error {
 	if ip.To4() != nil && !strings.Contains(s, ":") {
 		return fmt.Errorf("address %q is IPv4, not IPv6", s)
 	}
-	copy(buf[off:off+16], v6)
-	return nil
+	return putField(buf, off, v6)
 }
 
 // encodeIPv4PrefixString / encodeIPv6PrefixString parse a CIDR string
@@ -418,42 +492,66 @@ func writePrefixFields(buf []byte, base uint32, s *btf.Struct, prefixLen uint8, 
 	var plenOff, addrOff uint32
 	var haveLen, haveAddr bool
 	for _, m := range s.Members {
+		var err error
 		switch m.Name {
 		case "prefix_len":
-			plenOff = base + uint32(m.Offset/8)
+			plenOff, err = memberOffset(base, m)
 			haveLen = true
 		case "addr":
-			addrOff = base + uint32(m.Offset/8)
+			addrOff, err = memberOffset(base, m)
 			haveAddr = true
+		}
+		if err != nil {
+			return err
 		}
 	}
 	if !haveLen || !haveAddr {
 		return fmt.Errorf("struct %q missing prefix_len or addr member", s.Name)
 	}
-	buf[plenOff] = prefixLen
-	copy(buf[addrOff:addrOff+uint32(len(addr))], addr)
-	return nil
+	if err := putField(buf, plenOff, []byte{prefixLen}); err != nil {
+		return err
+	}
+	return putField(buf, addrOff, addr)
 }
 
 // encodePrefixStructObject handles the object form {"prefix_len": ..,
-// "addr": "1.2.3.4"} for users that opt out of the string shorthand.
+// "addr": "1.2.3.4"} for users that opt out of the string shorthand. It
+// needs what the string form always has: both fields, and a length within the
+// address. Left at 0, prefix_len would match every address, and past the
+// address's length a plugin matches none.
 // It reuses the generic struct walker by re-dispatching each field.
 func encodePrefixStructObject(buf []byte, base uint32, s *btf.Struct, payload map[string]any) error {
-	// Only prefix_len and addr are accepted.
 	for k := range payload {
 		if k != "prefix_len" && k != "addr" {
 			return fmt.Errorf("unknown field %q in %s", k, s.Name)
 		}
 	}
-	for _, m := range s.Members {
-		if m.Name != "prefix_len" && m.Name != "addr" {
-			continue
+	for _, k := range []string{"prefix_len", "addr"} {
+		if _, ok := payload[k]; !ok {
+			return fmt.Errorf("%s needs field %q", s.Name, k)
 		}
+	}
+	maxLen := int64(128)
+	if s.Name == "vinbero_ipv4_prefix_t" {
+		maxLen = 32
+	}
+	prefixLen, _, err := toInt64(payload["prefix_len"])
+	if err != nil {
+		return fmt.Errorf("field %q: %w", "prefix_len", err)
+	}
+	if prefixLen < 0 || prefixLen > maxLen {
+		return fmt.Errorf("field %q: %d is out of range 0 to %d", "prefix_len", prefixLen, maxLen)
+	}
+	for _, m := range s.Members {
 		val, ok := payload[m.Name]
 		if !ok {
-			continue
+			continue // padding
 		}
-		if err := encodeType(buf, base+uint32(m.Offset/8), m.Type, val); err != nil {
+		off, err := memberOffset(base, m)
+		if err != nil {
+			return err
+		}
+		if err := encodeType(buf, off, m.Type, val); err != nil {
 			return fmt.Errorf("field %q: %w", m.Name, err)
 		}
 	}
@@ -462,28 +560,22 @@ func encodePrefixStructObject(buf []byte, base uint32, s *btf.Struct, payload ma
 
 // ---- helpers ---------------------------------------------------------
 
-// isU8 reports whether t is an unsigned 1-byte integer.
+// isU8 reports whether t is an unsigned 1-byte integer. Like the check at
+// registration (bpf.ValidatePluginAuxLayout), these helpers see through every
+// typedef and qualifier, so that a type it accepts is also encoded.
 func isU8(t btf.Type) bool {
-	if td, ok := t.(*btf.Typedef); ok {
-		t = td.Type
-	}
-	i, ok := t.(*btf.Int)
+	i, ok := btf.UnderlyingType(t).(*btf.Int)
 	return ok && i.Size == 1 && i.Encoding != btf.Signed
 }
 
 func isByteArrayOfLen(t btf.Type, n uint32) bool {
-	a, ok := t.(*btf.Array)
-	if !ok {
-		return false
-	}
-	return a.Nelems == n && isU8(a.Type)
+	a := mustArray(t)
+	return a != nil && a.Nelems == n && isU8(a.Type)
 }
 
 func mustArray(t btf.Type) *btf.Array {
-	if a, ok := t.(*btf.Array); ok {
-		return a
-	}
-	return nil
+	a, _ := btf.UnderlyingType(t).(*btf.Array)
+	return a
 }
 
 func sizeOf(t btf.Type) (uint32, error) {
@@ -508,25 +600,22 @@ func sizeOf(t btf.Type) (uint32, error) {
 	return 0, fmt.Errorf("cannot compute size of %T", t)
 }
 
-// toInt64 accepts JSON numbers (float64 after decoding) and numeric
-// strings ("42", "0x2a", "-1"). Returns value + whether the source was
-// negative so callers can bounds-check signed vs unsigned.
+// toInt64 accepts JSON numbers (json.Number, as decodePluginAuxJSON decodes
+// them; a float64 or Go integer is also taken) and numeric strings ("42",
+// "0x2a", "-1") within the int64 range. Returns value + whether the source
+// was negative so callers can bounds-check signed vs unsigned.
 func toInt64(val any) (int64, bool, error) {
 	switch v := val.(type) {
 	case json.Number:
-		if i, err := v.Int64(); err == nil {
-			return i, i < 0, nil
+		digits, err := jsonIntegerDigits(v)
+		if err != nil && !errors.Is(err, errIntegerTooLong) {
+			return 0, false, err
 		}
-		// Int64 failed: either the value is fractional or it overflows
-		// int64. Accept only values that fit an int64 and are whole.
-		f, err := v.Float64()
+		i, err := strconv.ParseInt(digits, 10, 64)
 		if err != nil {
-			return 0, false, fmt.Errorf("invalid number %q: %w", v, err)
+			return 0, false, fmt.Errorf("value %s does not fit in int64", v)
 		}
-		if f != float64(int64(f)) {
-			return 0, false, fmt.Errorf("expected integer, got fractional %v", v)
-		}
-		return int64(f), f < 0, nil
+		return i, i < 0, nil
 	case float64:
 		if v != float64(int64(v)) {
 			return 0, false, fmt.Errorf("expected integer, got fractional %v", v)
@@ -537,26 +626,37 @@ func toInt64(val any) (int64, bool, error) {
 	case int64:
 		return v, v < 0, nil
 	case string:
-		s := strings.TrimSpace(v)
-		if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-			u, err := strconv.ParseUint(s[2:], 16, 64)
-			if err != nil {
-				return 0, false, fmt.Errorf("invalid hex integer %q: %w", v, err)
-			}
-			return int64(u), false, nil
-		}
-		i, err := strconv.ParseInt(s, 10, 64)
+		i, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 		if err == nil {
 			return i, i < 0, nil
 		}
-		// Accept unsigned 64-bit values that overflow int64.
-		u, err2 := strconv.ParseUint(s, 10, 64)
-		if err2 == nil {
-			return int64(u), false, nil
+		u, err := parseUintString(v)
+		if err != nil {
+			return 0, false, err
 		}
-		return 0, false, fmt.Errorf("invalid integer %q", v)
+		if u > math.MaxInt64 {
+			return 0, false, fmt.Errorf("value %s does not fit in int64", strings.TrimSpace(v))
+		}
+		return int64(u), false, nil
 	}
 	return 0, false, fmt.Errorf("expected number or numeric string, got %T", val)
+}
+
+// parseUintString parses "42" or "0x2a", up to 2^64-1.
+func parseUintString(v string) (uint64, error) {
+	s := strings.TrimSpace(v)
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		u, err := strconv.ParseUint(s[2:], 16, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid hex integer %q: %w", v, err)
+		}
+		return u, nil
+	}
+	u, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer %q", v)
+	}
+	return u, nil
 }
 
 func fieldNameList(s *btf.Struct) string {

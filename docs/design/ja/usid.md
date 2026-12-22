@@ -41,14 +41,14 @@ CSID 0x0000 は container の終端を示す予約値です。node CSID にも f
 uN / uA / uT は SRH の有無に関係なく動きます。shift 処理は SRH を読まないので、両方の入口から同じ core 関数へ入ります。
 
 - SRH ありのパケットは `process_srv6_localsid` が `sid_function_map` を引き、`DISPATCH_LOCALSID` として endpoint slot へ tail call します
-- SRH なしのパケットは `process_srv6_decap_nosrh` が入口です。この経路には従来、inner protocol が IPIP / IPv6 / Ethernet のときだけ decap するという gate がありました。uSID は任意の upper-layer protocol を運ぶため、lookup を先に行い、hit した entry が uN / uA / uT なら gate を通す形に変えています。他の action の到達性は変わりません
+- SRH なしのパケットは `process_srv6_decap_nosrh` が入口です。この経路には従来、inner protocol が IPIP / IPv6 / Ethernet のときだけ decap するという gate がありました。uSID は任意の upper-layer protocol を運ぶため、lookup を先に行い、hit した entry が uN / uA / uT / REPLACE-C-SID なら gate を通す形に変えています。他の action の到達性は変わりません
 - どちらの入口も、ingress front door が vrf_id 0 に分類したパケットだけが通ります。tenant VRF の AC から来たパケットは SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md) の「local SID と AC」)。built-in の endpoint program も、tail call で受けた context の vrf_id が 0 でなければ drop します (plugin からの tail call に備えたものです)
 
 `sid_function_map` は LPM trie なので、/48 や /64 の locator prefix エントリと、container 終端の /128 service SID エントリが同居できます。終端 DA では /128 が longest match で勝つため、uDT4 のような terminal behavior は従来の実装のまま動きます。
 
 どこで table を引き、その結果がどの分岐を決めるかを図にすると次のようになります。丸括弧付きの箱が BPF map です。
 
-tail call の飛び先は uN / uA / uT 固定ではなく、hit した entry の action の slot です。SRH なし経路の 2 つの判定は、どの slot へ飛ぶかではなく、そもそも tail call するかどうかを決めています。uN / uA / uT は upper-layer protocol を問わず通し、それ以外の action は従来どおり tunnel payload のときだけ通します。uN / uA / uT 以外の slot に入ったパケットはこの図の対象外で、既存の behavior がそのまま処理します。
+tail call の飛び先は uN / uA / uT 固定ではなく、hit した entry の action の slot です。SRH なし経路の 2 つの判定は、どの slot へ飛ぶかではなく、そもそも tail call するかどうかを決めています。uN / uA / uT / REPLACE-C-SID は upper-layer protocol を問わず通し、それ以外の action は従来どおり tunnel payload のときだけ通します。uN / uA / uT 以外の slot に入ったパケットはこの図の対象外で、既存の behavior がそのまま処理します。
 
 ```mermaid
 flowchart TD
@@ -58,7 +58,7 @@ flowchart TD
     L1 -->|miss| PASS0["XDP_PASS"]
     L2 -->|miss| PASS0
     L1 -->|hit| TC
-    L2 -->|hit| G{"action は uN / uA / uT か"}
+    L2 -->|hit| G{"action は uN / uA / uT /<br/>REPLACE-C-SID か"}
     G -->|yes| TC
     G -->|no| GATE{"inner proto が<br/>IPIP / IPv6 / Ethernet か"}
     GATE -->|yes| TC
@@ -118,7 +118,7 @@ container に自ノードの uSID が連続して並ぶことがあります。�
 
 - 同じ entry に再ヒットした場合は loop 内で続けて shift します。上限は 5 回で、F3216 の container が最大 6 uSID を持つことから導かれます
 - 別の local entry にヒットした場合は、その entry の action と aux で tailcall context を書き直し、対応する slot へ tail call します。別の uN でも、terminal behavior でも同じ扱いです。slot が空か context の書き込みに失敗した場合は fail-closed で drop します
-- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。多くの endpoint slot は IPv6 ヘッダの直後を無条件に SRH として parse するので、そこへ SRH の無いパケットを渡すと upper-layer ヘッダを Routing header として読んでしまうためです。これは no-SRH dispatcher が uN / uA / uT 以外の entry に課しているゲートと同じ条件です
+- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT / REPLACE-C-SID のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher と同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot にも SRH の無いパケットが届くので、plugin が dispatch type (`DISPATCH_NOSRH`) で見分けるか、Next Header と Routing Type の両方を調べる必要があります。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
 - 自ノードのどの SID でもない場合は転送します
 
 uA はこの loop を持ちません。uA は adjacency へ転送する behavior なので、RFC 9800 Sec.4.1.2 のとおり、同じ uA が container に 2 回現れるなら adjacency も 2 回通るのが正しい挙動です。
@@ -147,7 +147,7 @@ uT (RFC 9800 Sec.4.1.3) は uN と同じ /48・同じ 16 bit shift・同じ loop
 
 aux に新しい variant は増やしていません。uT は nexthop を持たないので、usid variant の先頭 4 byte (uA なら nexthop の先頭) に VRF ifindex を書き、data plane は l3vrf view で読みます。uN は先頭が全ゼロなので `aux_vrf_or_ingress_ifindex` の ingress fallback と両立します。uA が nexthop variant と layout を揃えているのと同じ view aliasing です。
 
-Argument がゼロになったときの fall-through は `process_end_t` で、classic End.T として VRF table を引きます。
+Argument がゼロになったときの fall-through は `process_end_t` です。SRH の Segments Left が残っていれば、classic End.T として次の segment へ進み、VRF table を引きます。次の segment が自ノードの local SID なら、classic End.T と同じく table を引かずにその SID の behavior へ渡します。
 
 RFC 9800 Sec.4.1.3 は shift 後の lookup を table T で行うと定めていますが、shift 後の DA が自ノードの local SID に一致した場合だけは、uN と同じく loop 内で直接消費または re-dispatch し、table T を引きません。これは意図した設計です。XDP は自分宛の FIB 転送で自プログラムに再入できないため、loop 内消費が動作する唯一の形であることに加え、宛先が自ノードの local SID なら送信者は uT を経由せず /128 に直接パケットを当てられるので、この短絡が VRF 分離の迂回になることはありません。
 
@@ -330,5 +330,5 @@ end-ua の router2 は terminal SID への経路を持たないので、uA が�
 - NEXT-C-SID は 32 bit uSID と F3216 以外の SID 構造に対応していません。shift の offset がコンパイル時定数なので、`usid_block_len` を緩めるだけでは足りず `src/endpoint/srv6_endpoint_usid.h` の定数も同時に変える必要があります (REPLACE-C-SID は block 可変・C-SID 32/16 に対応済みです)
 - SR Policy の transport list を container へ自動 packing する処理はありません
 - flavor は単一値のみで、PSP+USP のような組合せは classic と同じく未対応です
-- End.X 系の USP は classic 実装と同じく pop 後を DA ベースの FIB で転送します。RFC の厳密な読みでは adjacency 転送であり、ここは既知の差分です
+- USP は End.X 系も classic 実装も、SRH を pop した後のパケットを kernel に渡し、次のヘッダの処理を任せます (RFC 8986 Sec.4.16.2 S03.4)。DA はまだこのノードの SID なので、XDP では FIB を引きません。kernel が次のヘッダを処理するのは、SID がノードのアドレスとして登録されているときです。登録されていなければ、kernel は経路に従って転送するか drop します
 - SRH なし終端の USD は nexthdr が直接 IPIP / IPv6 の場合だけ decap します。Hop-by-Hop や Destination Options を挟むパケットは既存 dispatcher 全体の方針どおり extension header 非対応で、kernel への local delivery に fall through します (DA は自ノードの SID なので情報漏洩にはなりません)

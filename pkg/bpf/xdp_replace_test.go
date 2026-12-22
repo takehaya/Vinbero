@@ -489,7 +489,7 @@ func TestXDPProgEndReplaceUSPTerminal(t *testing.T) {
 	}
 	ret, out := h.run(pkt)
 	if ret != XDP_PASS {
-		t.Errorf("expected XDP_PASS (post-strip FIB miss on lo), got %d", ret)
+		t.Errorf("expected XDP_PASS (the kernel processes the next header), got %d", ret)
 	}
 	if nh := out[ethHeaderLen+6]; nh == 43 {
 		t.Errorf("SRH still present after USP (nexthdr=%d)", nh)

@@ -29,6 +29,8 @@ service BgpRouteService {
   rpc BgpWithdrawEvpnEs(BgpWithdrawEvpnEsRequest) returns (BgpWithdrawEvpnEsResponse);
   rpc BgpAdvertiseEvpnAd(BgpAdvertiseEvpnAdRequest) returns (BgpAdvertiseEvpnAdResponse);
   rpc BgpWithdrawEvpnAd(BgpWithdrawEvpnAdRequest) returns (BgpWithdrawEvpnAdResponse);
+  rpc BgpAdvertiseEvpnPrefix(BgpAdvertiseEvpnPrefixRequest) returns (BgpAdvertiseEvpnPrefixResponse);
+  rpc BgpWithdrawEvpnPrefix(BgpWithdrawEvpnPrefixRequest) returns (BgpWithdrawEvpnPrefixResponse);
   rpc BgpAdvertiseMup(BgpAdvertiseMupRequest) returns (BgpAdvertiseMupResponse);
   rpc BgpWithdrawMup(BgpWithdrawMupRequest) returns (BgpWithdrawMupResponse);
 }
@@ -253,6 +255,45 @@ message BgpWithdrawEvpnAdRequest {
 }
 message BgpWithdrawEvpnAdResponse {
   repeated BgpEvpnAdKey withdrawn = 1;
+  repeated OperationError errors = 2;
+}
+
+// BgpEvpnPrefix is a local EVPN RT5 (IP Prefix, RFC 9136 / RFC 9252 §6.5) to
+// advertise. The {rd, ethernet_tag, prefix} tuple is the NLRI key.
+message BgpEvpnPrefix {
+  string rd = 1;
+  repeated string route_targets = 2;
+  uint32 ethernet_tag = 3;
+  string prefix = 4; // IPv4 or IPv6 CIDR, e.g. "10.0.0.0/24"
+  string gw_ip_addr = 5; // optional RFC 9136 §4.4 gateway IP overlay index
+  string sid = 6; // local End.DT4 / End.DT6 / End.DT46 SID (IPv6)
+  string next_hop = 7; // IPv6 BGP next hop
+  uint32 color = 8; // optional Color Extended Community (0 = none)
+  string router_mac = 9; // optional Router's MAC Extended Community ("aa:bb:cc:dd:ee:ff")
+  uint32 endpoint_behavior = 10; // optional SRv6 Endpoint Behavior override (0 = End.DT4/DT6)
+  string esi = 11; // optional 10-octet ESI, "00:00:..." form; empty = all-zero
+}
+
+// BgpEvpnPrefixKey identifies a previously advertised RT5 for withdrawal.
+message BgpEvpnPrefixKey {
+  string rd = 1;
+  uint32 ethernet_tag = 2;
+  string prefix = 3;
+}
+
+message BgpAdvertiseEvpnPrefixRequest {
+  repeated BgpEvpnPrefix prefixes = 1;
+}
+message BgpAdvertiseEvpnPrefixResponse {
+  repeated BgpEvpnPrefix advertised = 1;
+  repeated OperationError errors = 2;
+}
+
+message BgpWithdrawEvpnPrefixRequest {
+  repeated BgpEvpnPrefixKey keys = 1;
+}
+message BgpWithdrawEvpnPrefixResponse {
+  repeated BgpEvpnPrefixKey withdrawn = 1;
   repeated OperationError errors = 2;
 }
 

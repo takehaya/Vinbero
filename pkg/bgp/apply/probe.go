@@ -122,7 +122,7 @@ func (a *Applier) reprobeVPNGroupLocked(dk vpnDestKey, d *vpnDest, ms []*vpnPath
 		a.unprobeVPNGroupLocked(d)
 		return
 	}
-	if !slices.Equal(groupFingerprint(ms, src), d.installed) {
+	if !slices.Equal(groupFingerprint(ms, src), d.groupLayout) {
 		// The desired members have drifted from what the data plane
 		// holds (a reconcile retry is owed, e.g. an earlier reconcile
 		// bailed before writing). The standing registration matches the

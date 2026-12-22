@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -44,16 +45,23 @@ const (
 // The binding is already committed when a replay is requested, and the routes
 // it rescues are never re-delivered, so the RPC cannot usefully report a
 // failure. What a failure needs decides the retry (see
-// apply.Applier.ReplayAndReconcile): a failed write of tracked state is
-// retried with the tracked pass alone, a route a replay could not write and
-// does not track by another replay of its family, and a replay that could
-// not read the rib by the whole replay. Retries back off and are bounded: a
+// apply.Applier.ReplayAndReconcile): a failed write is retried with the
+// tracked pass alone, and a replay that could not read the rib by the whole
+// replay. Retries back off and are bounded: a
 // series that still fails after vpnReplayMaxRetries retries is logged once
 // and dropped, except that the tracked pass is tried again when the cool-down
-// (vpnReplayFailureCooldown) ends. A new request runs at once, ends any
+// (vpnReplayFailureCooldown) ends, and so is the replay of a family with
+// refused routes (owed). A new request runs at once, ends any
 // backoff wait, and starts a fresh series; a request caused by a failed write
-// does not (see requestTrackedAfterFailure). Requests made while a pass runs
+// does not (see requestTrackedAfterFailure), and one caused by room freed for
+// a failed write or a refused route runs without waiting out the backoff or
+// the cool-down (see requestAfterFree). Requests made while a pass runs
 // are merged into the next one.
+//
+// Everything one replayer retries shares its series and its cool-down, so
+// failures that can last go to a replayer of their own: the server has one for
+// the kernel routes of unicast prefixes, whose tracked pass is
+// apply.Applier.ReconcileUnicast, and which is asked for no replay.
 type vpnReplayer struct {
 	replay func([]bgp.Family) error // runs the tracked pass after the replay
 	// tracked runs the tracked pass alone; nil turns tracked-only retries
@@ -73,6 +81,12 @@ type vpnReplayer struct {
 	dirtyTracked bool
 	retry        map[bgp.Family]struct{}
 	retryTracked bool
+	// owed are the families requestAfterFree asked to replay whose replay has
+	// not succeeded yet. The applier recorded only that it refused routes of
+	// them, and forgot that when it asked, so a series that gives up does not
+	// drop them: they run again when the cool-down ends. The value is whether
+	// a replay taken since the family was asked for covers it.
+	owed map[bgp.Family]bool
 	// attempts counts the failed attempts of the current series, and series
 	// changes with every request, so the worker restarts its delay.
 	attempts int
@@ -83,8 +97,8 @@ type vpnReplayer struct {
 	// is not failure-caused); see vpnReplayFailureCooldown.
 	gaveUpAt time.Time
 	now      func() time.Time
-	// cooldownEnd runs the tracked pass when the cool-down ends; nil when
-	// no tracked state waits for that.
+	// cooldownEnd runs the tracked pass, and the owed replays, when the
+	// cool-down ends; nil when nothing waits for that.
 	cooldownEnd *time.Timer
 	stopped     bool // see stop
 }
@@ -104,6 +118,7 @@ func newVPNReplayer(replay func([]bgp.Family) error, tracked func() error, logge
 		now:        time.Now,
 		dirty:      make(map[bgp.Family]struct{}),
 		retry:      make(map[bgp.Family]struct{}),
+		owed:       make(map[bgp.Family]bool),
 		wake:       make(chan struct{}, 1),
 	}
 }
@@ -145,12 +160,15 @@ func (r *vpnReplayer) requestTrackedLocked() {
 	if r.stopped {
 		return
 	}
-	if r.running {
-		r.retryTracked = true
+	// Checked first: the worker can run within the cool-down, for work
+	// requestAfterFree asked for, and that must not lift it.
+	if r.coolingLocked() {
+		r.resumeAfterCooldownLocked()
 		return
 	}
-	if !r.gaveUpAt.IsZero() && r.now().Sub(r.gaveUpAt) < r.cooldown {
-		r.resumeAfterCooldownLocked()
+	if r.running {
+		r.cooldownOverLocked()
+		r.retryTracked = true
 		return
 	}
 	r.gaveUpAt = time.Time{}
@@ -158,8 +176,82 @@ func (r *vpnReplayer) requestTrackedLocked() {
 	r.startLocked()
 }
 
-// resumeAfterCooldownLocked asks for the tracked pass again when the
-// cool-down ends, unless that is already arranged.
+// cooldownOverLocked is called with a worker running and the cool-down not
+// running (any more). If the cool-down ended while the one attempt allowed
+// within it runs, what follows is a new series with its own budget, which a
+// failure of that attempt does not spend (recordFailure hands it to the new
+// series).
+func (r *vpnReplayer) cooldownOverLocked() {
+	if r.gaveUpAt.IsZero() {
+		return
+	}
+	r.gaveUpAt = time.Time{}
+	r.attempts = 0
+	r.series++
+}
+
+// coolingLocked reports whether the last series gave up less than the
+// cool-down ago.
+func (r *vpnReplayer) coolingLocked() bool {
+	return !r.gaveUpAt.IsZero() && r.now().Sub(r.gaveUpAt) < r.cooldown
+}
+
+// requestAfterFree asks for a replay of families, or the tracked pass alone
+// when there are none, because the applier freed room that something waits
+// for: a write of tracked state that failed (an ECMP group, a VPN trigger), or
+// routes of families a bound refused (the applier calls it; it must not
+// block). The work may succeed now, so unlike a failure-caused request it does
+// not wait out the cool-down. The tracked pass alone does not restart a series
+// that runs: it joins it, with the series' budget, but without waiting out the
+// backoff.
+// A replay instead starts a series of its own, as request does, since the
+// routes it delivers again are delivered by nothing else. The tracked pass
+// alone starts one when none runs, except within the cool-down, where it is
+// one attempt whose failure starts the cool-down again; asked for after the
+// cool-down ended, while that attempt still runs, it starts a series.
+func (r *vpnReplayer) requestAfterFree(families []bgp.Family) {
+	if len(families) == 0 && r.tracked == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return
+	}
+	if len(families) > 0 {
+		for _, fam := range families {
+			r.dirty[fam] = struct{}{}
+			r.owed[fam] = false
+		}
+		r.gaveUpAt = time.Time{}
+		r.startLocked()
+		return
+	}
+	r.dirtyTracked = true
+	if r.running {
+		if !r.coolingLocked() {
+			r.cooldownOverLocked()
+		}
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+		return
+	}
+	once := r.coolingLocked()
+	if !once {
+		// The cool-down is over, though its end may not have run yet: this
+		// is a series like any other, which a failure joins.
+		r.gaveUpAt = time.Time{}
+	}
+	r.startLocked()
+	if once {
+		r.attempts = r.maxRetries
+	}
+}
+
+// resumeAfterCooldownLocked asks for the tracked pass and the owed replays
+// again when the cool-down ends, unless that is already arranged.
 func (r *vpnReplayer) resumeAfterCooldownLocked() {
 	if r.cooldownEnd != nil {
 		return
@@ -170,6 +262,9 @@ func (r *vpnReplayer) resumeAfterCooldownLocked() {
 		defer r.mu.Unlock()
 		if r.cooldownEnd == t {
 			r.cooldownEnd = nil
+			// Waits again if a later attempt started the cool-down again,
+			// joins a running series, or starts one, which runs the owed
+			// replays too.
 			r.requestTrackedLocked()
 		}
 	})
@@ -198,9 +293,10 @@ func (r *vpnReplayer) stop() {
 }
 
 // startLocked starts a fresh series, which also does what waited for the end
-// of a cool-down (every pass includes the tracked one): what was waiting for a
-// retry runs now with the new request, the delay and the attempt count
-// restart, and a worker waiting out a backoff is woken.
+// of a cool-down (the owed replays, and the tracked pass, which every pass
+// includes): what was waiting for a retry runs now with the new request, the
+// delay and the attempt count restart, and a worker waiting out a backoff is
+// woken.
 func (r *vpnReplayer) startLocked() {
 	for fam := range r.retry {
 		r.dirty[fam] = struct{}{}
@@ -212,6 +308,8 @@ func (r *vpnReplayer) startLocked() {
 	r.series++
 	r.cancelCooldownEndLocked()
 	if !r.running {
+		// With a worker running they are in its hands already.
+		r.owedDueLocked()
 		r.running = true
 		go r.run()
 		return
@@ -219,6 +317,26 @@ func (r *vpnReplayer) startLocked() {
 	select {
 	case r.wake <- struct{}{}:
 	default:
+	}
+}
+
+// owedDueLocked makes the owed replays due now.
+func (r *vpnReplayer) owedDueLocked() {
+	for fam := range r.owed {
+		r.dirty[fam] = struct{}{}
+	}
+}
+
+// replayed records that the replay of families did not leave those in again
+// to be replayed, so they are owed no more. One asked for since the replay
+// started stays owed.
+func (r *vpnReplayer) replayed(families, again []bgp.Family) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, fam := range families {
+		if r.owed[fam] && !slices.Contains(again, fam) {
+			delete(r.owed, fam)
+		}
 	}
 }
 
@@ -248,18 +366,30 @@ func (r *vpnReplayer) recordFailure(
 	if r.attempts > r.maxRetries {
 		r.attempts = 0
 		r.gaveUpAt = r.now()
-		resume := againTracked || r.retryTracked
+		// Work requested during the last attempt without starting a series
+		// (requestAfterFree) still runs, once: its failure gives up at once.
+		// Every such attempt runs the tracked pass and takes the owed replays
+		// along, so nothing else waits for the end of the cool-down unless it
+		// fails.
+		pending := len(r.dirty) > 0 || r.dirtyTracked
+		resume := !pending && (againTracked || r.retryTracked || len(r.owed) > 0)
 		if resume {
 			r.resumeAfterCooldownLocked()
 		}
 		r.retryTracked = false
-		r.running = false
+		clear(r.retry)
+		if pending {
+			r.owedDueLocked()
+			r.attempts = r.maxRetries
+		} else {
+			r.running = false
+		}
 		r.mu.Unlock()
 		r.logger.Error("giving up this series of retries of failed writes",
 			zap.Int("retries", r.maxRetries), zap.Int("still_failing", failing),
 			zap.Any("families", again), zap.Bool("tracked", againTracked),
 			zap.Bool("retry_after_cooldown", resume), zap.Duration("cooldown", r.cooldown), zap.Error(err))
-		return true
+		return !pending
 	}
 	for _, fam := range again {
 		r.retry[fam] = struct{}{}
@@ -272,63 +402,106 @@ func (r *vpnReplayer) recordFailure(
 	return false
 }
 
+type replayBatch struct {
+	families []bgp.Family
+	tracked  bool
+	wait     bool
+	done     bool
+}
+
+func (r *vpnReplayer) takeReplayBatch(series *uint64, delay *time.Duration) replayBatch {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		r.running = false
+		return replayBatch{done: true}
+	}
+	if r.series != *series {
+		*series, *delay = r.series, r.retryMin
+	}
+	if len(r.dirty) == 0 && !r.dirtyTracked {
+		if len(r.retry) == 0 && !r.retryTracked {
+			r.running = false
+			return replayBatch{done: true}
+		}
+		return replayBatch{wait: true}
+	}
+	families, tracked := r.takeDirtyLocked()
+	select {
+	case <-r.wake:
+	default:
+	}
+	return replayBatch{families: families, tracked: tracked}
+}
+
+func (r *vpnReplayer) executeReplayBatch(batch replayBatch, series uint64, delay time.Duration) bool {
+	start := time.Now()
+	var err error
+	switch {
+	case len(batch.families) > 0:
+		err = r.replay(batch.families)
+	case batch.tracked:
+		err = r.tracked()
+	}
+	again, againTracked, failing := classifyReplayError(err, batch.families)
+	r.replayed(batch.families, again)
+	if len(again) == 0 && !againTracked {
+		if len(batch.families) > 0 {
+			r.logger.Info("replayed loc-rib",
+				zap.Any("families", batch.families), zap.Duration("took", time.Since(start)))
+		}
+		return false
+	}
+	return r.recordFailure(series, again, againTracked, failing, delay, err)
+}
+
 func (r *vpnReplayer) run() {
 	delay := r.retryMin
 	var series uint64
 	for {
-		r.mu.Lock()
-		if r.stopped {
-			r.running = false
-			r.mu.Unlock()
+		batch := r.takeReplayBatch(&series, &delay)
+		if batch.done {
 			return
 		}
-		if r.series != series {
-			series, delay = r.series, r.retryMin
-		}
-		if len(r.dirty) == 0 && !r.dirtyTracked {
-			if len(r.retry) == 0 && !r.retryTracked {
-				r.running = false
-				r.mu.Unlock()
-				return
-			}
-			r.mu.Unlock()
+		if batch.wait {
 			r.backoff(delay)
 			delay = min(delay*2, r.retryMax)
 			continue
 		}
-		families := make([]bgp.Family, 0, len(r.dirty))
-		for fam := range r.dirty {
-			families = append(families, fam)
-		}
-		clear(r.dirty)
-		tracked := r.dirtyTracked
-		r.dirtyTracked = false
-		select {
-		case <-r.wake:
-		default:
-		}
-		r.mu.Unlock()
-
-		start := time.Now()
-		var err error
-		switch {
-		case len(families) > 0:
-			err = r.replay(families)
-		case tracked:
-			err = r.tracked()
-		}
-		again, againTracked, failing := classifyReplayError(err, families)
-		if len(again) == 0 && !againTracked {
-			if len(families) > 0 {
-				r.logger.Info("replayed loc-rib",
-					zap.Any("families", families), zap.Duration("took", time.Since(start)))
-			}
-			continue
-		}
-		if r.recordFailure(series, again, againTracked, failing, delay, err) {
+		if r.executeReplayBatch(batch, series, delay) {
 			return
 		}
 	}
+}
+
+// takeDirtyLocked takes the work to do now: the families to replay and
+// whether to run the tracked pass. What it takes, a retry waiting for its
+// backoff need not do again (a replay runs the tracked pass after it), so
+// that retry is dropped. The caller holds r.mu.
+func (r *vpnReplayer) takeDirtyLocked() ([]bgp.Family, bool) {
+	if r.dirtyTracked {
+		// The pass runs now; families waiting for a retry ride along as a
+		// replay, which runs the pass after it, instead of waiting for it
+		// to spend the budget they were retried with.
+		for fam := range r.retry {
+			r.dirty[fam] = struct{}{}
+		}
+	}
+	families := make([]bgp.Family, 0, len(r.dirty))
+	for fam := range r.dirty {
+		families = append(families, fam)
+		if _, owed := r.owed[fam]; owed {
+			r.owed[fam] = true
+		}
+		delete(r.retry, fam)
+	}
+	clear(r.dirty)
+	tracked := r.dirtyTracked
+	r.dirtyTracked = false
+	if tracked || len(families) > 0 {
+		r.retryTracked = false
+	}
+	return families, tracked
 }
 
 // backoff waits delay, or less when a request wakes it, and then makes the
@@ -377,15 +550,11 @@ func classifyReplayError(err error, families []bgp.Family) (again []bgp.Family, 
 			return
 		}
 		var tw *apply.TrackedWriteError
-		var uw *apply.UnwrittenRoutesError
 		switch {
 		case errors.Is(e, bgp.ErrSessionNotStarted):
 		case errors.As(e, &tw):
 			tracked = true
 			failing += tw.Failed()
-		case errors.As(e, &uw):
-			add(uw.Family)
-			failing += uw.Routes
 		case len(families) == 0:
 			// The tracked pass alone failed in a way it did not count.
 			tracked = true

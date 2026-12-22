@@ -16,6 +16,8 @@ Where it differs from the built-in End:
 - No redirect. A plugin cannot call `bpf_redirect`, so when the FIB resolves
   the next segment the packet goes to the kernel, which forwards it. The
   built-in redirects it from XDP.
+- No re-dispatch. The built-in runs the next segment's behavior when that
+  segment is another SID of the node; the plugin looks it up in the FIB.
 - The packet is rewritten in a subprogram (`plugin_end_process`). The plugin
   validator refuses a store in the entry body whose target it cannot resolve
   to a map, and a store into the packet is one. The built-in End is inlined

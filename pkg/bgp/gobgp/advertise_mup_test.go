@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -14,6 +15,39 @@ import (
 func sidEqual(t *testing.T, got, want string) bool {
 	t.Helper()
 	return netip.MustParseAddr(got) == netip.MustParseAddr(want)
+}
+
+// All four route types finish in one place, which checks the next hop as the
+// VPN and unicast encoders do.
+func TestEncodeMUPRefusesUnusableNextHop(t *testing.T) {
+	encoders := map[string]struct {
+		encode func(bgp.MUPRoute) (*apiutil.Path, error)
+		route  bgp.MUPRoute
+	}{
+		"ISD":  {encodeMUPISDPath, bgp.MUPRoute{Prefix: "192.0.2.0/24"}},
+		"DSD":  {encodeMUPDSDPath, bgp.MUPRoute{Address: "192.0.2.1"}},
+		"T1ST": {encodeMUPT1STPath, bgp.MUPRoute{Prefix: "10.0.0.2/32", Endpoint: "192.0.2.1"}},
+		"T2ST": {encodeMUPT2STPath, bgp.MUPRoute{Endpoint: "192.0.2.1", TEIDLen: 32}},
+	}
+	for name, tc := range encoders {
+		t.Run(name, func(t *testing.T) {
+			tc.route.RD = "65000:100"
+			for nh, wantErr := range map[string]string{
+				"fd00:1::1": "",
+				"":          "next hop is required",
+				"10.1.1.1":  "",
+				"fe80::1":   "",
+				"::":        "",
+				"0.0.0.0":   "",
+				"::%eth0":   "is not a next hop a peer accepts",
+				"224.0.0.1": "is not a next hop a peer accepts",
+			} {
+				tc.route.NextHop = nh
+				_, err := tc.encode(tc.route)
+				checkValidateError(t, "encode with next hop "+nh, err, wantErr)
+			}
+		})
+	}
 }
 
 // Each encoder is the inverse of decodeMUPRoute: encode a MUPRoute, decode the
@@ -40,7 +74,7 @@ func TestEncodeDecodeMUP_RoundTrip(t *testing.T) {
 		if !sidEqual(t, got.SRv6SID, in.SRv6SID) {
 			t.Errorf("sid = %q, want %q", got.SRv6SID, in.SRv6SID)
 		}
-		if _, gotSt, ok := srv6ServiceSIDBytes(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service); !ok || gotSt != st {
+		if _, gotSt, ok := srv6ServiceSIDBytes(p.Attrs, serviceLabel{}, gobgppkt.TLVTypeSRv6L3Service); !ok || gotSt != st {
 			t.Errorf("SID Structure = %+v (ok=%v), want %+v", gotSt, ok, st)
 		}
 	})
@@ -265,4 +299,17 @@ func TestEncodeMUPDSD_NoStructureSubSubTLV(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A MUP route takes the service SIDs the other SRv6 routes take.
+func TestEncodeMUPRefusesUnusableSID(t *testing.T) {
+	route := bgp.MUPRoute{RD: "65000:100", Address: "192.0.2.1", NextHop: "fd00:1::1"}
+	for _, sid := range []string{"10.1.1.1", "::ffff:10.1.1.1", "::", "::%eth0", "::1", "fe80::1", "ff02::1"} {
+		route.SRv6SID = sid
+		_, err := encodeMUPDSDPath(route)
+		checkValidateError(t, "encodeMUPDSDPath with SID "+sid, err, "not a usable IPv6 address")
+	}
+	route.SRv6SID = "fd00:2::1%eth0"
+	_, err := encodeMUPDSDPath(route)
+	checkValidateError(t, "encodeMUPDSDPath with a zoned SID", err, "")
 }

@@ -53,6 +53,9 @@ func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.For
 	if !d.Prefix.IsValid() || !d.Prefix.Contains(s.Endpoint) {
 		return out, fmt.Errorf("ST1 endpoint is outside selected ISD")
 	}
+	if s.TEID == 0 {
+		return out, fmt.Errorf("invalid ST1 TEID 0")
+	}
 	if s.QFI > 63 || ctx.RQI > 1 {
 		return out, fmt.Errorf("QFI or RQI out of range")
 	}

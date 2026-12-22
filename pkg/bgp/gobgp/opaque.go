@@ -145,9 +145,9 @@ func encodeOpaqueAttrs(family gobgppkt.Family, nlri gobgppkt.NLRI, r bgp.OpaqueR
 }
 
 func buildOpaquePrefixSIDAttr(r bgp.OpaqueRoute) (*gobgppkt.PathAttributePrefixSID, error) {
-	sid, err := netip.ParseAddr(r.SRv6SID)
+	sid, err := bgp.ValidateSRv6SID(r.SRv6SID)
 	if err != nil {
-		return nil, fmt.Errorf("parse SRv6 SID %q: %w", r.SRv6SID, err)
+		return nil, err
 	}
 	var subSubs []gobgppkt.PrefixSIDTLVInterface
 	if st := r.SIDStructure; !st.IsZero() {
@@ -178,14 +178,16 @@ func decodeOpaqueRoute(p *apiutil.Path, fam bgp.Family) *bgp.OpaqueRoute {
 			or.RD = gobgppkt.GetRouteDistinguisher(or.NLRI[spec.RDOffset : spec.RDOffset+8]).String()
 		}
 	}
-	if sid, st, ok := srv6ServiceSIDBytes(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service); ok {
+	// An opaque NLRI has no label field to carry a transposition.
+	label := serviceLabel{}
+	if sid, st, ok := srv6ServiceSIDBytes(p.Attrs, label, gobgppkt.TLVTypeSRv6L3Service); ok {
 		if addr, ok := netip.AddrFromSlice(sid); ok {
 			or.SRv6SID = addr.String()
 			or.SIDStructure = st
 		}
 	}
-	or.EndpointBehavior = decodeEndpointBehavior(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
-	or.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, 0, gobgppkt.TLVTypeSRv6L3Service)
+	or.EndpointBehavior = decodeEndpointBehavior(p.Attrs, label, gobgppkt.TLVTypeSRv6L3Service)
+	or.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, label, gobgppkt.TLVTypeSRv6L3Service)
 	or.RTs = decodeRouteTargets(p.Attrs)
 	or.NextHop = decodeNextHop(p.Attrs)
 	or.Color = decodeColor(p.Attrs)

@@ -113,6 +113,17 @@ message VrfBgpBinding {
   // VRF, and nothing is advertised while no such SID exists.
   // default_locator is not needed then.
   uint32 endpoint_behavior = 12;
+
+  // EVPN Route Type 5 (IP Prefix) auto-advertisement settings for this VRF.
+  EvpnRt5Config evpn_rt5 = 13;
+}
+
+// EvpnRt5Config controls EVPN Route Type 5 (IP Prefix) auto-advertisement
+// for a VRF binding.
+message EvpnRt5Config {
+  bool enabled = 1;
+  bool use_dt46 = 2; // advertise a single End.DT46 SID for IPv4+IPv6 instead of End.DT4/End.DT6
+  string router_mac = 3; // optional Router's MAC Extended Community ("aa:bb:cc:dd:ee:ff")
 }
 
 // VrfBgpFamily is one AF's policy under a binding. route_targets is

@@ -176,32 +176,35 @@ func TestXDPProgEndTReplaceVrfChangesOutcome(t *testing.T) {
 		}
 	})
 
-	// USP at the S02 terminal strips the SRH and FIB-forwards the exposed
-	// DA: like classic End.T, the lookup context is the bound VRF.
+	// USP at the S02 terminal strips the SRH and hands the packet to the
+	// kernel (RFC 8986 Sec.4.16.2 S03.4): the DA is still this node's SID,
+	// so there is no lookup to make, in the VRF or anywhere else.
 	uspSegs := []net.IP{mkContainer32(0, 0, 0, 0)}
-	t.Run("plain End(REP) USP forwards in the ingress context", func(t *testing.T) {
+	t.Run("plain End(REP) USP passes to the kernel", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, flavorUSP, [16]byte{}, 4)
 		pkt, err := buildSRv6Packet(src, replDA(0x11112222, 0), uspSegs, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ret, _ := h.run(pkt)
+		ret, out := h.run(pkt)
 		if ret != XDP_PASS {
-			t.Errorf("expected XDP_PASS (NO_NEIGH handed to the kernel), got %d", ret)
+			t.Errorf("expected XDP_PASS, got %d", ret)
 		}
+		verifySRHAbsent(t, out)
 	})
-	t.Run("End.T(REP) USP forwards in the VRF context", func(t *testing.T) {
+	t.Run("End.T(REP) USP passes to the kernel", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.createSidFunctionTReplace("fd00:aabb:ccdd:1111:2222::/80", flavorUSP, 4093, 4)
 		pkt, err := buildSRv6Packet(src, replDA(0x11112222, 0), uspSegs, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ret, _ := h.run(pkt)
-		if ret != XDP_DROP {
-			t.Errorf("expected fail-closed XDP_DROP (VRF-scoped USP lookup), got %d", ret)
+		ret, out := h.run(pkt)
+		if ret != XDP_PASS {
+			t.Errorf("expected XDP_PASS, not a lookup of the SID in the VRF, got %d", ret)
 		}
+		verifySRHAbsent(t, out)
 	})
 
 	// USD at the S02 terminal decaps the tunnelled payload and FIB-forwards

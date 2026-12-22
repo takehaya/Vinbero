@@ -1,9 +1,7 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -35,11 +33,9 @@ func (s *PluginServer) encodePluginAuxPayload(mapType string, slot uint32, rawIn
 		return nil, fmt.Errorf("plugin at %s/%d has no <program>_aux BTF type; use raw payload",
 			mapType, slot)
 	}
-	dec := json.NewDecoder(bytes.NewReader([]byte(jsonIn)))
-	dec.UseNumber()
-	var payload map[string]any
-	if err := dec.Decode(&payload); err != nil {
-		return nil, fmt.Errorf("payload is not a valid JSON object: %w", err)
+	payload, err := decodePluginAuxJSON(jsonIn)
+	if err != nil {
+		return nil, fmt.Errorf("json payload: %w", err)
 	}
 	return EncodePluginAux(auxType, payload)
 }
@@ -60,13 +56,16 @@ func ownerFor(mapType string, slot, idx uint32, requireIdx bool) (string, error)
 // toRPCError maps a MapOperations error to a connect code. Owner-mismatch
 // surfaces as PermissionDenied so clients can distinguish it from transport
 // or verification failures; payload-too-large is the caller's mistake and
-// surfaces as InvalidArgument; everything else is Internal.
+// surfaces as InvalidArgument; an index a SID still refers to surfaces as
+// FailedPrecondition; everything else is Internal.
 func toRPCError(err error) error {
 	switch {
 	case errors.Is(err, bpf.ErrOwnerMismatch):
 		return connect.NewError(connect.CodePermissionDenied, err)
 	case errors.Is(err, bpf.ErrAuxPayloadTooLarge):
 		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, bpf.ErrAuxInUse):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}
@@ -87,16 +86,21 @@ func (s *PluginServer) PluginAuxAlloc(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	// A purge between the two steps would free the index, and another
+	// allocation could get it before this one writes its payload.
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
 	idx, err := s.mapOps.AllocPluginAux(owner)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	if err := s.mapOps.PutPluginAux(idx, raw, owner); err != nil {
 		// Roll back the alloc so a Put failure doesn't leak the index.
-		// FreePluginAux should always succeed here because we just
-		// minted idx with the same owner tag, but log unexpected
-		// failures so a leaked allocator slot stays observable rather
-		// than disappearing into _ assignment.
+		// Besides a map error, FreePluginAux refuses when a SID was bound
+		// to idx in the meantime (SidFunctionCreate does not take
+		// slotMu): the index then stays the slot's, to be freed once
+		// that SID is deleted. Log the failure so the kept index stays
+		// observable.
 		if freeErr := s.mapOps.FreePluginAux(idx, owner); freeErr != nil {
 			s.logger.Warn("PluginAuxAlloc rollback failed",
 				zap.Uint32("index", idx),
@@ -153,7 +157,8 @@ func (s *PluginServer) PluginAuxGet(
 }
 
 // PluginAuxFree zeroes the entry at idx and releases the index back to
-// the allocator. Cross-tenant frees surface as PermissionDenied.
+// the allocator. Cross-tenant frees surface as PermissionDenied, and an
+// index a SID still refers to as FailedPrecondition: delete the SID first.
 func (s *PluginServer) PluginAuxFree(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxFreeRequest],
@@ -169,11 +174,16 @@ func (s *PluginServer) PluginAuxFree(
 	return connect.NewResponse(&v1.PluginAuxFreeResponse{}), nil
 }
 
-// PluginAuxPurge releases every aux index owned by (map_type, slot). The
-// typical operator flow is PluginUnregister -> PluginAuxList (to confirm
-// what leaks) -> PluginAuxPurge. We deliberately keep this separate from
-// PluginUnregister so a re-register does not surprise the new tenant
-// with the previous tenant's residual state -- callers must opt in.
+// PluginAuxPurge releases every aux index owned by (map_type, slot) that
+// no SID refers to. The typical operator flow is PluginUnregister ->
+// PluginAuxList (to confirm what leaks) -> PluginAuxPurge. It is separate
+// from PluginUnregister so that the operator decides what happens to the
+// unregistered plugin's aux: until a purge, a plugin registered again on
+// the slot inherits it.
+// An index a SID still refers to is kept and reported in in_use_indices;
+// purge again once those SIDs are deleted. A kept index stays the slot's,
+// so a plugin registered again on that slot inherits it, and the SIDs that
+// dispatch to that slot run the new plugin with it.
 func (s *PluginServer) PluginAuxPurge(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxPurgeRequest],
@@ -187,17 +197,17 @@ func (s *PluginServer) PluginAuxPurge(
 	// against an active slot would nuke the running plugin's working
 	// state with no audit trail.
 	//
-	// RLock is held through FreeAllByOwner — not just across the
-	// registry probe — to close the TOCTOU window between the live
-	// check and the actual zero-write. A concurrent PluginRegister
-	// takes s.mu.Lock() and so blocks until purge completes, keeping
-	// "registry says slot X is empty" and "purge runs on slot X"
-	// indistinguishable from atomic for the duration. Purge is not a
-	// hot-path RPC; stalling Register/Unregister during a multi-ms BPF
-	// map walk is acceptable.
+	// slotMu is held from the check through FreeAllByOwner. A register puts
+	// the program into its slot before it adds it to the registry, so s.mu
+	// alone would let a purge run in between and zero the aux of a plugin
+	// that is already in its slot. Purge is not a hot-path RPC: it may wait
+	// for a register, and a register for it.
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if _, live := s.registry[pluginSlotKey{MapType: msg.MapType, Slot: msg.Slot}]; live {
+	_, live := s.registry[pluginSlotKey{MapType: msg.MapType, Slot: msg.Slot}]
+	s.mu.RUnlock()
+	if live {
 		return nil, connect.NewError(
 			connect.CodeFailedPrecondition,
 			fmt.Errorf("plugin slot %s/%d is still registered; "+
@@ -206,8 +216,18 @@ func (s *PluginServer) PluginAuxPurge(
 		)
 	}
 	ownerTag := bpf.AuxOwnerPluginTag(msg.MapType, msg.Slot)
-	n := s.mapOps.FreeAllByOwner(ownerTag)
-	return connect.NewResponse(&v1.PluginAuxPurgeResponse{PurgedCount: uint32(n)}), nil
+	n, inUse, err := s.mapOps.FreeAllByOwner(ownerTag)
+	if err != nil {
+		// The error carries no response: name the kept indices here, so that
+		// they can be told apart from those whose cleanup failed.
+		kept := ""
+		if len(inUse) > 0 {
+			kept = fmt.Sprintf("; kept %v as SIDs refer to them", inUse)
+		}
+		return nil, connect.NewError(connect.CodeInternal,
+			fmt.Errorf("purged %d aux indices of %s/%d, not all%s: %w", n, msg.MapType, msg.Slot, kept, err))
+	}
+	return connect.NewResponse(&v1.PluginAuxPurgeResponse{PurgedCount: uint32(n), InUseIndices: inUse}), nil
 }
 
 // PluginAuxList enumerates live aux indices for an operator-friendly
@@ -215,7 +235,8 @@ func (s *PluginServer) PluginAuxPurge(
 // map_type narrows to plugin-owned indices for that map type, and
 // match_slot narrows further to one slot. The owner string carries the
 // version-stamped persisted form so external diff tools see a stable
-// representation independent of in-memory canonicalization.
+// representation independent of in-memory canonicalization, or
+// bpf.AuxOwnerReserved, which is never persisted.
 func (s *PluginServer) PluginAuxList(
 	ctx context.Context,
 	req *connect.Request[v1.PluginAuxListRequest],

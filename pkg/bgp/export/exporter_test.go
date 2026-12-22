@@ -28,6 +28,13 @@ type fakeAdvertiser struct {
 	unicast    []bgp.UnicastRoute
 	withdrawn  []bgp.RouteKey
 	advErr     error
+	attempts   int // Advertise calls, refused ones included
+}
+
+func (f *fakeAdvertiser) attempted() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts
 }
 
 func (f *fakeAdvertiser) setAdvErr(err error) {
@@ -51,6 +58,7 @@ func (f *fakeAdvertiser) withdrawnKeys() []bgp.RouteKey {
 func (f *fakeAdvertiser) Advertise(_ context.Context, r bgp.VPNRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.attempts++
 	if f.advErr != nil {
 		return f.advErr
 	}
@@ -61,6 +69,9 @@ func (f *fakeAdvertiser) Advertise(_ context.Context, r bgp.VPNRoute) error {
 func (f *fakeAdvertiser) AdvertiseUnicast(_ context.Context, r bgp.UnicastRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.advErr != nil {
+		return f.advErr
+	}
 	f.unicast = append(f.unicast, r)
 	return nil
 }
@@ -382,7 +393,7 @@ func TestOnRouteRespectsMaxPrefixes(t *testing.T) {
 }
 
 // A flood of over-cap prefixes logs the cap-reached warning once, not once per
-// dropped prefix, and a withdraw that frees headroom re-arms the warning.
+// prefix held back, and a withdraw that frees headroom re-arms the warning.
 func TestOnRouteMaxPrefixesLogsOncePerCrossing(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	e, _, _ := newTestExporterLogger(t, zap.New(core))
@@ -398,13 +409,16 @@ func TestOnRouteMaxPrefixesLogsOncePerCrossing(t *testing.T) {
 	if n := logs.FilterMessage(msg).Len(); n != 1 {
 		t.Fatalf("a flood of over-cap prefixes must log once, got %d", n)
 	}
-	// Withdraw the advertised prefix to free headroom, then overflow again: the
-	// warning re-arms, so a second crossing logs once more.
+	// Withdrawing the advertised prefix re-arms the warning. A held-back
+	// prefix takes the place at once and another still waits, which is the
+	// second crossing; a further prefix logs nothing.
 	e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), false)
-	e.OnRoute(testTable, netip.MustParsePrefix("10.0.3.0/24"), true) // fills the freed slot
-	e.OnRoute(testTable, netip.MustParsePrefix("10.0.4.0/24"), true) // capped again, logs once more
 	if n := logs.FilterMessage(msg).Len(); n != 2 {
 		t.Errorf("a fresh crossing after freeing headroom must log again, got %d total", n)
+	}
+	e.OnRoute(testTable, netip.MustParsePrefix("10.0.3.0/24"), true)
+	if n := logs.FilterMessage(msg).Len(); n != 2 {
+		t.Errorf("a prefix held back while capped must not log again, got %d total", n)
 	}
 }
 
@@ -422,7 +436,7 @@ func TestCloseDisablesEveryVRF(t *testing.T) {
 
 func TestOnRouteUnderlayAdvertisesIPv6Unicast(t *testing.T) {
 	e, adv, _ := newTestExporter(t)
-	e.underlay = &underlayState{advertised: make(map[bgp.RouteKey]struct{})}
+	e.underlay = newUnderlayState()
 	e.OnRoute(unix.RT_TABLE_MAIN, netip.MustParsePrefix("2001:db8:ff::1/128"), true)
 	if len(adv.unicast) != 1 {
 		t.Fatalf("want 1 IPv6 unicast advertised, got %d", len(adv.unicast))
@@ -473,7 +487,7 @@ func TestOnRouteUnderlayRespectsMaxPrefixes(t *testing.T) {
 	e := New(adv, &fakeSidOps{}, locator.NewManager(), vrfbgp.NewManager(),
 		fakeResolver{ifindex: 10, table: testTable}, "2001:db8:ff::1",
 		UnderlayConfig{Redistribute: []string{"connected"}, MaxPrefixes: 1}, zap.NewNop())
-	e.underlay = &underlayState{advertised: make(map[bgp.RouteKey]struct{})}
+	e.underlay = newUnderlayState()
 	e.OnRoute(unix.RT_TABLE_MAIN, netip.MustParsePrefix("2001:db8:1::/64"), true)
 	e.OnRoute(unix.RT_TABLE_MAIN, netip.MustParsePrefix("2001:db8:2::/64"), true)
 	if len(adv.unicast) != 1 {
@@ -676,9 +690,8 @@ func TestRemoveVRFWithdrawsAndUnregisters(t *testing.T) {
 	if len(sid.deleted) != 2 {
 		t.Errorf("RemoveVRF must release both Endpoint SIDs, got %d", len(sid.deleted))
 	}
-	// The table must be unregistered: DumpTable now reports it as not registered,
-	// a pure check that returns before touching netlink.
-	if err := e.watcher.DumpTable(testTable); err == nil {
+	// The table must be unregistered: SyncTable now reports it as not registered.
+	if err := e.watcher.SyncTable(testTable); err == nil {
 		t.Error("RemoveVRF must unregister the table from the watcher")
 	}
 }
