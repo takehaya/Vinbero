@@ -485,7 +485,7 @@ func TestValidatePluginROWrites_RWAllowed(t *testing.T) {
 func TestValidatePluginROWrites_DynamicReject(t *testing.T) {
 	// Sequence simulates: `R1 = bpf_map_lookup_elem(...); *(R1 + 0) = 1;`
 	// The R1 source is the helper return (R0 → R1 mov), not a LoadMapPtr,
-	// so findStaticMapPtrSource returns "" and the violation falls into
+	// and the lookup's map is not known, so the violation falls into
 	// the "could not be resolved" branch.
 	lead := asm.Instructions{
 		asm.FnMapLookupElem.Call(),  // R0 = lookup result
@@ -739,8 +739,8 @@ func subprogramStoreSpec(name, mapName string, nested bool) *ebpf.ProgramSpec {
 
 func subprogramMapHelperSpec(name, mapName string) *ebpf.ProgramSpec {
 	main := asm.Instructions{
-		asm.StoreImm(asm.RFP, -8, 0, asm.DWord),
-		asm.StoreImm(asm.RFP, -16, 1, asm.DWord),
+		clearSlot(-8),
+		clearSlot(-16),
 		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
 		asm.Mov.Reg(asm.R2, asm.RFP),
 		asm.Add.Imm(asm.R2, -8),
@@ -800,7 +800,7 @@ func TestValidatePluginROWrites_WritableArgumentsAllowed(t *testing.T) {
 	}
 }
 
-func TestValidatePluginROWrites_DifferentCallSiteMapsRemainUnresolved(t *testing.T) {
+func TestValidatePluginROWrites_DifferentWritableCallSiteMapsAllowed(t *testing.T) {
 	main := lookupAndCall("plugin_counter_map", "store_value", "first_lookup_done")
 	main = append(main, lookupAndCall("plugin_other_map", "store_value", "second_lookup_done")...)
 	main = append(main, callToSymbol(SymTailcallEpilogue), asm.Return())
@@ -811,7 +811,7 @@ func TestValidatePluginROWrites_DifferentCallSiteMapsRemainUnresolved(t *testing
 	prog := buildSpec("different_call_sites", ebpf.XDP, append(main, sub...))
 
 	if err := ValidatePluginProgram(prog, roSet()); err != nil {
-		t.Fatalf("different writable maps at call sites must remain unresolved and skipped: %v", err)
+		t.Fatalf("writable maps at every call site must be accepted: %v", err)
 	}
 }
 
@@ -867,7 +867,7 @@ func branchJoinCaller(callee, prefix string) asm.Instructions {
 		asm.Add.Imm(asm.R2, -4),
 		asm.FnMapLookupElem.Call(),
 		asm.JEq.Imm(asm.R0, 0, done),
-		asm.Mov.Reg(asm.R6, asm.R0), // the RO arm only reads this value
+		asm.Mov.Reg(asm.R6, asm.R0), // and goes on to the same call
 		asm.Mov.Reg(asm.R1, asm.R6).WithSymbol(join),
 		callToSymbol(callee),
 		asm.Mov.Imm(asm.R0, 0).WithSymbol(done),
@@ -909,7 +909,9 @@ func callerShapeSpec(name string, caller asm.Instructions, nested bool) *ebpf.Pr
 	return buildSpec(name, ebpf.XDP, append(main, sub...))
 }
 
-func TestValidatePluginROWrites_BranchJoinDoesNotSeedStaleArgument(t *testing.T) {
+// One branch brings the plugin's own map to the call and the other a read-only
+// one, so the callee's store is a write to the read-only map on that branch.
+func TestValidatePluginROWrites_BranchJoinArgumentRejected(t *testing.T) {
 	for _, nested := range []bool{false, true} {
 		name := "main"
 		if nested {
@@ -918,8 +920,9 @@ func TestValidatePluginROWrites_BranchJoinDoesNotSeedStaleArgument(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			caller := branchJoinCaller("store_value", "branch_"+name)
 			prog := callerShapeSpec("branch_join_"+name, caller, nested)
-			if err := ValidatePluginProgram(prog, roSet()); err != nil {
-				t.Fatalf("stale RO identity at a branch join must not seed the store: %v", err)
+			err := ValidatePluginProgram(prog, roSet())
+			if err == nil || !strings.Contains(err.Error(), "sid_function_map") {
+				t.Fatalf("an RO argument from one branch must be rejected and named, got: %v", err)
 			}
 		})
 	}
@@ -942,43 +945,34 @@ func TestValidatePluginROWrites_StraightLineArgumentRejected(t *testing.T) {
 	}
 }
 
+// A jump offset counts raw instructions, and a 64-bit immediate load is two of
+// them. The branch below skips the arm that loads the read-only map and lands
+// on the store; counted in slice entries it would land on the exit.
 func TestValidatePluginROWrites_JumpTargetsUseRawOffsets(t *testing.T) {
 	done := "raw_offset_done"
 	branch := asm.JEq.Imm(asm.R7, 0, "")
-	branch.Offset = 7 // the arm is seven raw instructions, but six slice entries
-	main := asm.Instructions{
-		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
-		asm.LoadMapPtr(asm.R1, 0).WithReference("plugin_counter_map"),
-		asm.Mov.Reg(asm.R2, asm.RFP),
-		asm.Add.Imm(asm.R2, -4),
-		asm.FnMapLookupElem.Call(),
-		asm.JEq.Imm(asm.R0, 0, done),
-		asm.Mov.Reg(asm.R6, asm.R0),
-		branch,
-		asm.LoadMapPtr(asm.R1, 0).WithReference("sid_function_map"),
-		asm.Mov.Reg(asm.R2, asm.RFP),
-		asm.Add.Imm(asm.R2, -4),
-		asm.FnMapLookupElem.Call(),
-		asm.JEq.Imm(asm.R0, 0, done),
-		asm.Mov.Reg(asm.R6, asm.R0),
-		asm.Mov.Reg(asm.R1, asm.R6),
-		callToSymbol("store_value"),
-		asm.Mov.Imm(asm.R0, 0).WithSymbol(done),
-		callToSymbol(SymTailcallEpilogue),
-		asm.Return(),
+	branch.Offset = 4 // the arm is four raw instructions, but three slice entries
+	spec := func(storeVia asm.Register) *ebpf.ProgramSpec {
+		return roSpec("raw_jump_offset", asm.Instructions{
+			asm.LoadMapPtr(asm.R6, 0).WithReference("plugin_counter_map"),
+			asm.LoadMapPtr(asm.R8, 0).WithReference("sid_function_map"),
+			branch,
+			asm.LoadMapPtr(asm.R6, 0).WithReference("sid_function_map"),
+			asm.Mov.Imm(asm.R8, 0),
+			asm.Ja.Label(done),
+			asm.StoreImm(storeVia, 0, 1, asm.Word),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol(done),
+		})
 	}
-	sub := asm.Instructions{
-		asm.StoreImm(asm.R1, 0, 1, asm.Word).WithSymbol("store_value"),
-		asm.Return(),
+	if err := ValidatePluginProgram(spec(asm.R6), roSet()); err != nil {
+		t.Fatalf("only the plugin's own map reaches the store, got: %v", err)
 	}
-	prog := buildSpec("raw_jump_offset", ebpf.XDP, append(main, sub...))
-	if err := ValidatePluginProgram(prog, roSet()); err != nil {
-		t.Fatalf("raw-offset branch target must clear the stale identity: %v", err)
+	if err := ValidatePluginProgram(spec(asm.R8), roSet()); err == nil || !strings.Contains(err.Error(), "sid_function_map") {
+		t.Fatalf("the read-only map reaches the store, got: %v", err)
 	}
 }
 
-func TestValidatePluginROWrites_DeepSubprogramChainIsBounded(t *testing.T) {
-	const functions = 4000
+func deepChain(functions int) *ebpf.ProgramSpec {
 	main := lookupAndCall("sid_function_map", "forward_0000", "deep_lookup_done")
 	main = append(main, callToSymbol(SymTailcallEpilogue), asm.Return())
 	ins := append(asm.Instructions{}, main...)
@@ -991,10 +985,18 @@ func TestValidatePluginROWrites_DeepSubprogramChainIsBounded(t *testing.T) {
 		body = append(body, asm.Return())
 		ins = append(ins, body...)
 	}
+	return buildSpec("deep_chain", ebpf.XDP, ins)
+}
 
+func TestValidatePluginROWrites_DeepSubprogramChainIsBounded(t *testing.T) {
 	start := time.Now()
-	if err := ValidatePluginProgram(buildSpec("deep_chain", ebpf.XDP, ins), roSet()); err != nil {
-		t.Fatalf("deep malformed chain should remain validation-safe: %v", err)
+	if err := ValidatePluginProgram(deepChain(maxFlowFunctions-1), roSet()); err != nil {
+		t.Fatalf("a deep chain that writes nothing was rejected: %v", err)
+	}
+	// More functions than the kernel loads are refused without following them.
+	err := ValidatePluginProgram(deepChain(50_000), roSet())
+	if err == nil || !strings.Contains(err.Error(), "more than 256 functions") {
+		t.Fatalf("got: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("validation took %v; the propagation rounds are not bounded", elapsed)
@@ -1104,7 +1106,7 @@ func TestValidatePluginROWrites_StackStoreIgnored(t *testing.T) {
 	lead := asm.Instructions{
 		// `*(R10 - 8) = 0;` — clang's typical stack-zero before key
 		// construction. Should be silently ignored.
-		asm.StoreImm(asm.RFP, -8, 0, asm.DWord),
+		clearSlot(-8),
 		// And a register store to the stack as well, to cover both
 		// StClass (immediate) and StXClass (register) opcodes.
 		asm.Mov.Imm(asm.R1, 42),
@@ -1159,7 +1161,6 @@ func TestParseROEnforceMode(t *testing.T) {
 	}
 }
 
-// BTF absent (stripped ELF): validation falls back to asm-level checks and
 // Pins the check-ordering invariant inside ValidatePluginCollection:
 // when a plugin trips BOTH an always-fatal validator (here, oversize
 // aux struct) AND the warn-eligible RO-write check, the returned error
@@ -1168,16 +1169,22 @@ func TestParseROEnforceMode(t *testing.T) {
 // implicitly skip the aux-size check, loading an unsafe plugin.
 func TestValidatePluginCollection_RWWriteDoesNotMaskFatalErrors(t *testing.T) {
 	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{
-		asm.LoadMapPtr(asm.R1, 0).WithReference("sid_function_map"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("headend_l2_map"),
 		asm.StoreImm(asm.R1, 0, 99, asm.Word), // RO write violation
 		asm.Mov.Imm(asm.R0, 2),
 		callToSymbol(SymTailcallEpilogue),
 		asm.Return(),
 	})
 	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{"headend_l2_map": {Name: "headend_l2_map"}},
 		Programs: map[string]*ebpf.ProgramSpec{"xdp_entry": prog},
-		Types:    buildBTFSpec(t, []btf.Type{auxStruct("xdp_entry_aux", 300)}),
 	}
+	// Alone, the write is one that warn lets through.
+	if _, err := ValidatePluginCollection(spec, "xdp_entry", roSet()); !errors.Is(err, ErrPluginROWrite) ||
+		errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Fatalf("want the write warn-eligible on its own, got: %v", err)
+	}
+	spec.Types = buildBTFSpec(t, []btf.Type{auxStruct("xdp_entry_aux", 300)})
 	_, err := ValidatePluginCollection(spec, "xdp_entry", roSet())
 	if err == nil {
 		t.Fatal("expected oversize aux to be rejected")
@@ -1196,21 +1203,22 @@ func TestValidatePluginCollection_RWWriteDoesNotMaskFatalErrors(t *testing.T) {
 // caller can recognize it and downgrade to a log.
 func TestValidatePluginCollection_PureROWriteIsWarnEligible(t *testing.T) {
 	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{
-		asm.LoadMapPtr(asm.R1, 0).WithReference("sid_function_map"),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("headend_l2_map"),
 		asm.StoreImm(asm.R1, 0, 99, asm.Word),
 		asm.Mov.Imm(asm.R0, 2),
 		callToSymbol(SymTailcallEpilogue),
 		asm.Return(),
 	})
 	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{"headend_l2_map": {Name: "headend_l2_map"}},
 		Programs: map[string]*ebpf.ProgramSpec{"xdp_entry": prog},
 	}
 	target, err := ValidatePluginCollection(spec, "xdp_entry", roSet())
 	if err == nil {
 		t.Fatal("expected RO write to be flagged")
 	}
-	if !errors.Is(err, ErrPluginROWrite) {
-		t.Errorf("expected ErrPluginROWrite (warn-eligible), got: %v", err)
+	if !errors.Is(err, ErrPluginROWrite) || errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("expected ErrPluginROWrite (warn-eligible) alone, got: %v", err)
 	}
 	if target == nil {
 		t.Errorf("ValidatePluginCollection must return a non-nil target on " +
@@ -1218,6 +1226,7 @@ func TestValidatePluginCollection_PureROWriteIsWarnEligible(t *testing.T) {
 	}
 }
 
+// BTF absent (stripped ELF): validation falls back to asm-level checks and
 // must succeed if those pass.
 func TestValidatePluginCollection_BTF_MissingOK(t *testing.T) {
 	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{
@@ -1447,14 +1456,9 @@ func TestCheckROWrites_EmptyROSetIsNoOp(t *testing.T) {
 	}
 }
 
-// A map identity seeded from a subprogram call site must not survive to a
-// branch target inside that subprogram. Without clearing the seed at the
-// join, a store through the still-seeded argument would be attributed to
-// the caller's map; the validator deliberately drops seed-derived
-// identities at branch targets, so the store stays unresolved and is
-// skipped inside a subprogram (only the entry body fails closed on an
-// unresolved store).
-func TestValidatePluginROWrites_BranchTargetClearsSeededSubprogramArg(t *testing.T) {
+// A pointer a subprogram was given stays what it is after a branch target
+// inside that subprogram.
+func TestValidatePluginROWrites_SubprogramArgumentSurvivesBranchTarget(t *testing.T) {
 	main := lookupAndCall("sid_function_map", "store_value", "branch_seed_lookup_done")
 	main = append(main, callToSymbol(SymTailcallEpilogue), asm.Return())
 	sub := asm.Instructions{
@@ -1464,9 +1468,10 @@ func TestValidatePluginROWrites_BranchTargetClearsSeededSubprogramArg(t *testing
 		asm.StoreImm(asm.R1, 0, 1, asm.Word).WithSymbol("store_value_join"),
 		asm.Return(),
 	}
-	prog := buildSpec("branch_target_clears_seed", ebpf.XDP, append(main, sub...))
+	prog := buildSpec("branch_target_in_subprogram", ebpf.XDP, append(main, sub...))
 
-	if err := ValidatePluginProgram(prog, roSet()); err != nil {
-		t.Fatalf("a call-site seed must be cleared at a branch target inside the subprogram, got: %v", err)
+	err := ValidatePluginProgram(prog, roSet())
+	if err == nil || !strings.Contains(err.Error(), "sid_function_map") {
+		t.Fatalf("an RO argument must be followed past a branch target, got: %v", err)
 	}
 }

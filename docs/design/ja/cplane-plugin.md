@@ -1091,18 +1091,18 @@ body だけでなく到達する subprogram も走査し、map pointer への定
 map identity を保つので、offset や noinline helper で書き込みを隠せません。map を書くのは
 store 命令だけではないので、helper の呼び出しも、helper が書き込む引数 (`bpf_map_update_elem`
 の map、`bpf_xdp_load_bytes` の出力先など) の map provenance で検査します。entry body で書き込み先を
-解決できない store と、map を解決できない map 変更 helper は、integrity map でないと証明できない
-ため fail-closed で fatal にします。
+解決できない store と helper の出力先は、integrity map でないと証明できないため fail-closed で
+fatal にします。
 
 ここで plugin ELF の trust model を明示します。plugin ELF は operator が install し
 review する semi-trusted な artifact として扱い、`checkROWrites` は accidental な誤用の
-検出であって、敵対的 ELF に対する sandbox ではありません。map pointer を register の
-call 引数として直接渡す形は callee の straight-line code 内だけを追跡し、分岐先で追跡を
-止めます。direct call site のいずれかが RO shared map の pointer を渡す場合は、その map の
-由来を優先します。一方、stack へ spill して reload した pointer、subprogram が返す pointer、
-callback の引数は追跡しません。これらを完全に塞ぐには CFG / stack-slot / callback を含む
-provenance 追跡が要り、
-既知の限界として別途扱います。
+検出であって、敵対的 ELF に対する sandbox ではありません。検査は制御フローグラフ上の
+data flow 解析 (`pkg/bpf/plugin_dataflow.go`) で、register と stack slot ごとに指し得る
+map の集合を求め、分岐の合流点では和集合を取ります。BPF 関数の引数と戻り値、stack への
+退避と復帰、`bpf_for_each_map_elem`、`bpf_loop`、timer の callback が受け取る引数も追います。
+一方、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数は解決できません。
+解決できない書き込みは entry body では拒否しますが、subprogram の中ではパケットの書き換えと
+区別できないので通します。これは既知の限界として別途扱います。
 つまり scope 認可のうち、WASM の desired set 側は host が強制しますが、ELF data plane 側は
 semi-trusted 前提の best-effort です。第三者や tenant 提供の ELF を許す運用に広げる場合は、
 integrity map を plugin から参照させない host-owned な grant map など構造的な隔離が要ります。

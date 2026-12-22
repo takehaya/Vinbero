@@ -184,7 +184,10 @@ func TestValidatePluginCollection_KfuncArgumentsByPrototype(t *testing.T) {
 		{"not_in_btf", asm.R5, false},
 	} {
 		spec := &ebpf.CollectionSpec{
-			Maps:     map[string]*ebpf.MapSpec{"tailcall_ctx_map": {Name: "tailcall_ctx_map"}},
+			Maps: map[string]*ebpf.MapSpec{
+				"tailcall_ctx_map":   {Name: "tailcall_ctx_map"},
+				"plugin_counter_map": {Name: "plugin_counter_map"},
+			},
 			Programs: map[string]*ebpf.ProgramSpec{"p": helperArgSpec("tailcall_ctx_map", kfuncCall(tc.kfunc), tc.arg)},
 			Types:    types,
 		}
@@ -232,10 +235,9 @@ var alsoListedHelpers = []asm.BuiltinFunc{
 
 // helperOutputs are the arguments that the helpers write through, by what each
 // helper does in the kernel's source, not by the argument type its prototype
-// declares. A helper that is not here writes through none. The callback of
-// bpf_for_each_map_elem may write each value of the map in R1.
+// declares. A helper that is not here writes through none. What the callback
+// of bpf_for_each_map_elem writes is checked in the callback.
 var helperOutputs = map[asm.BuiltinFunc][]asm.Register{
-	asm.FnForEachMapElem:       {asm.R1},
 	asm.FnMapUpdateElem:        {asm.R1},
 	asm.FnMapDeleteElem:        {asm.R1},
 	asm.FnMapPushElem:          {asm.R1},
@@ -515,21 +517,30 @@ func loadMapInto(r asm.Register, name string) asm.Instructions {
 	return asm.Instructions{asm.LoadMapPtr(r, 0).WithReference(name)}
 }
 
-// What two paths bring into one block is joined: a value the scan cannot
-// resolve on one of them, here the packet, stays unresolved beside a map of the
-// other, and of two read-only maps the integrity map decides how bad the write
-// is.
+// What two paths bring into one block is joined: a value the analysis cannot
+// resolve on one of them, here what a kfunc returns or the packet, stays
+// unresolved beside a map or the stack of the other, and of two read-only maps
+// the integrity map decides how bad the write is.
 func TestValidatePluginROWrites_JoinKeepsTheWorst(t *testing.T) {
 	store := asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word)}
+	kfunc := asm.Instructions{kfuncCall("some_kfunc"), asm.Mov.Reg(asm.R3, asm.R0)}
 	packet := asm.Instructions{asm.LoadMem(asm.R3, asm.R9, 0, asm.Word)}
-	for _, viaJump := range []bool{true, false} {
-		err := ValidatePluginProgram(joinAt(loadMapInto(asm.R3, "plugin_counter_map"), packet, viaJump, store), roSet())
-		if !errors.Is(err, ErrPluginIntegrityMapWrite) {
-			t.Errorf("jump %v: a store through a pointer the scan could not resolve on one path: %v", viaJump, err)
-		}
-		err = ValidatePluginProgram(joinAt(packet, loadMapInto(asm.R3, "plugin_counter_map"), viaJump, store), roSet())
-		if !errors.Is(err, ErrPluginIntegrityMapWrite) {
-			t.Errorf("jump %v, the other order: %v", viaJump, err)
+	stack := asm.Instructions{asm.Mov.Reg(asm.R3, asm.RFP), asm.Add.Imm(asm.R3, -8)}
+	for _, other := range []struct {
+		name string
+		ins  asm.Instructions
+	}{{"kfunc", kfunc}, {"packet", packet}} {
+		for _, known := range []asm.Instructions{loadMapInto(asm.R3, "plugin_counter_map"), stack} {
+			for _, viaJump := range []bool{true, false} {
+				err := ValidatePluginProgram(joinAt(known, other.ins, viaJump, store), roSet())
+				if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
+					t.Errorf("%v or %s, jump %v: want the store refused as unresolved, got %v", known[0], other.name, viaJump, err)
+				}
+				err = ValidatePluginProgram(joinAt(other.ins, known, viaJump, store), roSet())
+				if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "could not be resolved") {
+					t.Errorf("%s or %v, jump %v: want the store refused as unresolved, got %v", other.name, known[0], viaJump, err)
+				}
+			}
 		}
 	}
 
@@ -589,37 +600,30 @@ func TestValidatePluginCollection_PeekOnJoinedMaps(t *testing.T) {
 	}
 }
 
-// The callback of bpf_for_each_map_elem gets a writable pointer to each value,
-// which the scan does not follow.
+// The callback of bpf_for_each_map_elem gets a writable pointer to each value:
+// a callback that reads it is accepted, one that writes it is refused.
 func TestValidatePluginROWrites_ForEachOverReadOnlyMap(t *testing.T) {
-	prog := roSpec("each", asm.Instructions{
-		asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
-		loadFuncPtr(asm.R2, "cb"),
-		asm.Mov.Imm(asm.R3, 0),
-		asm.Mov.Imm(asm.R4, 0),
-		asm.FnForEachMapElem.Call(),
-		asm.Ja.Label("out"),
-		asm.Mov.Imm(asm.R0, 0).WithSymbol("cb"),
-		asm.Return(),
-		asm.Mov.Imm(asm.R0, 0).WithSymbol("out"),
-	})
-	err := ValidatePluginProgram(prog, roSet())
-	if !errors.Is(err, ErrPluginIntegrityMapWrite) || !strings.Contains(err.Error(), "bpf_map_lookup_elem instead") {
-		t.Errorf("want bpf_for_each_map_elem over tailcall_ctx_map refused with advice, got: %v", err)
+	prog := func(callback asm.Instructions) *ebpf.ProgramSpec {
+		return roSpec("each", joinedIns(asm.Instructions{
+			asm.LoadMapPtr(asm.R1, 0).WithReference("tailcall_ctx_map"),
+			loadFuncPtr(asm.R2, "cb"),
+			asm.Mov.Imm(asm.R3, 0),
+			asm.Mov.Imm(asm.R4, 0),
+			asm.FnForEachMapElem.Call(),
+			asm.Ja.Label("out"),
+		}, callback, asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("out"),
+		}))
 	}
-}
-
-// The jumps of every built-in program, which clang emitted, are followed in
-// fewer passes than the scan allows.
-func TestCheckROWrites_BuiltinJumpsSettle(t *testing.T) {
-	spec, err := LoadBpf()
-	if err != nil {
-		t.Fatal(err)
+	read := asm.Instructions{asm.LoadMem(asm.R4, asm.R3, 0, asm.Word).WithSymbol("cb")}
+	if err := ValidatePluginProgram(prog(read), roSet()); err != nil {
+		t.Errorf("a callback that reads each value: %v", err)
 	}
-	for name, prog := range spec.Programs {
-		if err := checkROWrites(prog, spec, roSet()); errors.Is(err, errROPassLimit) {
-			t.Errorf("%s: %v", name, err)
-		}
+	write := asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word).WithSymbol("cb")}
+	if err := ValidatePluginProgram(prog(write), roSet()); !errors.Is(err, ErrPluginIntegrityMapWrite) {
+		t.Errorf("want a callback that writes each value of tailcall_ctx_map refused, got: %v", err)
 	}
 }
 

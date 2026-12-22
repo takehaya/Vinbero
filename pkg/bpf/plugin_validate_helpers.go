@@ -4,6 +4,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"slices"
 )
 
 // helperArgs is a set of helper argument positions; bit n-1 is argument Rn.
@@ -19,6 +20,109 @@ const (
 	argsNone helperArgs = 0
 	argsAll             = argR1 | argR2 | argR3 | argR4 | argR5
 )
+
+// helperSizedArgs lists the written arguments of helperWrittenArgs that are
+// memory whose length the helper takes in the next argument, an
+// ARG_CONST_SIZE or ARG_CONST_SIZE_OR_ZERO that the verifier checks the memory
+// against: the helper writes no further. bpf_fib_lookup writes the struct of
+// its params, and refuses a length shorter than that.
+var helperSizedArgs = map[asm.BuiltinFunc]helperArgs{
+	asm.FnXdpLoadBytes:        argR3,
+	asm.FnFibLookup:           argR2,
+	asm.FnGetCurrentComm:      argR1,
+	asm.FnGetNsCurrentPidTgid: argR3,
+	asm.FnGetTaskStack:        argR2,
+	asm.FnGetBranchSnapshot:   argR1,
+	asm.FnSnprintf:            argR1,
+	asm.FnSnprintfBtf:         argR1,
+	asm.FnProbeReadKernel:     argR1,
+	asm.FnProbeReadKernelStr:  argR1,
+	asm.FnProbeReadUser:       argR1,
+	asm.FnProbeReadUserStr:    argR1,
+	asm.FnPerfEventReadValue:  argR3,
+	asm.FnDynptrFromMem:       argR1,
+	asm.FnDynptrRead:          argR1,
+}
+
+// helperFixedOutputs gives the size of the written arguments of
+// helperWrittenArgs that are always of one size: the u32 of bpf_check_mtu,
+// the long of bpf_strtol and bpf_strtoul, and a struct bpf_dynptr.
+var helperFixedOutputs = map[helperOutput]int64{
+	{asm.FnCheckMtu, asm.R3}:             4,
+	{asm.FnStrtol, asm.R4}:               8,
+	{asm.FnStrtoul, asm.R4}:              8,
+	{asm.FnRingbufReserveDynptr, asm.R4}: 16,
+	{asm.FnDynptrFromMem, asm.R4}:        16,
+	{asm.FnRingbufSubmitDynptr, asm.R1}:  16,
+	{asm.FnRingbufDiscardDynptr, asm.R1}: 16,
+}
+
+// helperOutput is one argument of one helper.
+type helperOutput struct {
+	fn  asm.BuiltinFunc
+	arg asm.Register
+}
+
+// outputSize is helperOutputSize, and for the value that bpf_map_peek_elem or
+// bpf_map_pop_elem writes, the value size of the queue or stack map.
+func (f *pluginFlow) outputSize(in *asm.Instruction, r asm.Register, st *flowState) int64 {
+	size := helperOutputSize(in, r, st)
+	if size >= 0 || r != asm.R2 || !in.IsBuiltinCall() {
+		return size
+	}
+	switch asm.BuiltinFunc(in.Constant) {
+	case asm.FnMapPeekElem, asm.FnMapPopElem:
+		return f.queueValueSize(st.regs[asm.R1])
+	}
+	return size
+}
+
+// queueValueSize returns the largest value size of the queue and stack maps
+// that the map argument m may be, or -1 when that is not known. A pointer with
+// the bit of a map-in-map is one of its inner maps. The kernel refuses a peek
+// or pop on any other type, and a Bloom filter's peek only reads.
+func (f *pluginFlow) queueValueSize(m origin) int64 {
+	if m.unknown() || m.maps == 0 || f.coll == nil {
+		return -1
+	}
+	size := int64(-1)
+	for _, name := range f.mapNames(m) {
+		spec := f.coll.Maps[name]
+		if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+			spec = spec.InnerMap
+		}
+		if spec == nil {
+			return -1
+		}
+		if spec.Type != ebpf.Queue && spec.Type != ebpf.Stack {
+			continue
+		}
+		if spec.ValueSize == 0 {
+			return -1 // not given, and no map the kernel creates
+		}
+		size = max(size, int64(spec.ValueSize))
+	}
+	return size
+}
+
+// helperOutputSize returns how many bytes the helper call in writes through
+// argument r, or -1 when that is not known: its length argument is not a
+// constant, or the helper has none.
+func helperOutputSize(in *asm.Instruction, r asm.Register, st *flowState) int64 {
+	if !in.IsBuiltinCall() {
+		return -1
+	}
+	if size, fixed := helperFixedOutputs[helperOutput{asm.BuiltinFunc(in.Constant), r}]; fixed {
+		return size
+	}
+	if !helperSizedArgs[asm.BuiltinFunc(in.Constant)].has(r) {
+		return -1
+	}
+	if size := st.regs[r+1]; size.isNumber() && size.num >= 0 {
+		return size.num
+	}
+	return -1
+}
 
 // has reports whether the set contains argument register r (R1..R5).
 func (a helperArgs) has(r asm.Register) bool {
@@ -42,7 +146,7 @@ func (a helperArgs) has(r asm.Register) bool {
 // create the entry), and the ring and perf buffers.
 //
 // bpf_map_peek_elem only reads its value argument when the map is a Bloom
-// filter (queriesBloomFilter).
+// filter (onlyQueries).
 //
 // A helper that is not listed counts as writing through all five
 // (writtenArgs), so a helper added to the kernel stays refused with a pointer
@@ -56,8 +160,8 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 	asm.FnMapPopElem:          argR1 | argR2,
 	asm.FnMapPeekElem:         argR2,
 	// The callback gets a pointer to each value of the map in R1, and the
-	// scan does not follow what the callback does with it.
-	asm.FnForEachMapElem: argR1,
+	// analysis checks what it writes through it (callbackCall).
+	asm.FnForEachMapElem: argsNone,
 	asm.FnTailCall:       argsNone,
 
 	asm.FnXdpAdjustHead:  argsNone,
@@ -163,26 +267,46 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 
 // writtenArgs returns the arguments through which the call in may write.
 // A call to another BPF function writes nothing by itself: its body is
-// scanned. A kfunc can write through any argument it has (kfuncArgs). coll is
+// scanned. A kfunc can write through any argument it has (kfuncArgs). listed is
+// false for a kfunc and for a helper that is not in helperWrittenArgs. coll is
 // the ELF the program is from, or nil.
-func writtenArgs(in asm.Instruction, coll *ebpf.CollectionSpec) helperArgs {
+func writtenArgs(in asm.Instruction, coll *ebpf.CollectionSpec) (args helperArgs, listed bool) {
 	if in.IsFunctionCall() {
-		return argsNone
+		return argsNone, true
 	}
 	if in.IsKfuncCall() {
-		return kfuncArgs(in.Reference(), coll)
+		return kfuncArgs(in.Reference(), coll), false
 	}
-	if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok && in.IsBuiltinCall() {
-		return args
+	if in.IsBuiltinCall() {
+		if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok {
+			return args, true
+		}
 	}
-	return argsAll
+	return argsAll, false
 }
 
-// queriesBloomFilter reports whether the call in is a bpf_map_peek_elem on a
-// map that is a Bloom filter on every path (r1), which reads its value
-// argument instead of writing it.
-func queriesBloomFilter(in asm.Instruction, r1 roRegisterIdentity) bool {
-	return r1.bloom && in.IsBuiltinCall() && asm.BuiltinFunc(in.Constant) == asm.FnMapPeekElem
+// onlyQueries reports whether the call in is a bpf_map_peek_elem on a Bloom
+// filter, which reads the value it is given and looks for it. mapNames are the
+// maps that R1 may be.
+func onlyQueries(in asm.Instruction, coll *ebpf.CollectionSpec, mapNames []string) bool {
+	if coll == nil || !in.IsBuiltinCall() || asm.BuiltinFunc(in.Constant) != asm.FnMapPeekElem {
+		return false
+	}
+	for _, name := range mapNames {
+		if !isBloomFilter(coll.Maps[name]) {
+			return false
+		}
+	}
+	return len(mapNames) > 0
+}
+
+// peeksSomeBloomFilter reports whether the call in is a bpf_map_peek_elem whose
+// map, one of mapNames, may be a Bloom filter.
+func peeksSomeBloomFilter(in asm.Instruction, coll *ebpf.CollectionSpec, mapNames []string) bool {
+	if coll == nil || !in.IsBuiltinCall() || asm.BuiltinFunc(in.Constant) != asm.FnMapPeekElem {
+		return false
+	}
+	return slices.ContainsFunc(mapNames, func(name string) bool { return isBloomFilter(coll.Maps[name]) })
 }
 
 // isBloomFilter reports whether spec is a Bloom filter or a map of them, whose
@@ -195,21 +319,41 @@ func isBloomFilter(spec *ebpf.MapSpec) bool {
 	return spec != nil && spec.Type == ebpf.BloomFilter
 }
 
-// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
-// the prototype in the plugin's BTF, which the loader compares with the
-// kernel's. The others hold whatever the program last had there: clang leaves
-// a function's own arguments in place until it needs the registers. Without a
-// prototype all five count.
-func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
+// kfuncPrototype returns the prototype of the kfunc name in the plugin's BTF,
+// which the loader compares with the kernel's, or nil when there is none.
+func kfuncPrototype(name string, coll *ebpf.CollectionSpec) *btf.FuncProto {
 	if coll == nil || coll.Types == nil || name == "" {
-		return argsAll
+		return nil
 	}
 	var fn *btf.Func
 	if err := coll.Types.TypeByName(name, &fn); err != nil {
-		return argsAll
+		return nil
 	}
-	proto, ok := fn.Type.(*btf.FuncProto)
-	if !ok {
+	proto, _ := fn.Type.(*btf.FuncProto)
+	return proto
+}
+
+// kfuncReturnsNumber reports whether the kfunc name returns a number or
+// nothing, and not a pointer.
+func kfuncReturnsNumber(name string, coll *ebpf.CollectionSpec) bool {
+	proto := kfuncPrototype(name, coll)
+	if proto == nil {
+		return false
+	}
+	switch btf.UnderlyingType(proto.Return).(type) {
+	case *btf.Int, *btf.Enum, *btf.Void:
+		return true
+	}
+	return false
+}
+
+// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
+// its prototype. The others hold whatever the program last had there: clang
+// leaves a function's own arguments in place until it needs the registers.
+// Without a prototype all five count.
+func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
+	proto := kfuncPrototype(name, coll)
+	if proto == nil {
 		return argsAll
 	}
 	args, next := argsNone, asm.R1
@@ -222,4 +366,19 @@ func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
 		next++
 	}
 	return args
+}
+
+// helperReturnsPointer lists the helpers whose prototype returns a pointer
+// (RET_PTR_TO_*). Every other helper up to bpf_cgrp_storage_delete, the last
+// one the kernel added, returns a number or nothing.
+var helperReturnsPointer = map[asm.BuiltinFunc]bool{
+	asm.FnMapLookupElem: true, asm.FnMapLookupPercpuElem: true, asm.FnGetLocalStorage: true,
+	asm.FnRingbufReserve: true, asm.FnDynptrData: true, asm.FnKptrXchg: true,
+	asm.FnSkLookupTcp: true, asm.FnSkLookupUdp: true, asm.FnSkcLookupTcp: true,
+	asm.FnSkFullsock: true, asm.FnTcpSock: true, asm.FnGetListenerSock: true, asm.FnSockFromFile: true,
+	asm.FnSkcToTcp6Sock: true, asm.FnSkcToTcpSock: true, asm.FnSkcToTcpTimewaitSock: true,
+	asm.FnSkcToTcpRequestSock: true, asm.FnSkcToUdp6Sock: true, asm.FnSkcToUnixSock: true,
+	asm.FnSkcToMptcpSock: true,
+	asm.FnSkStorageGet:   true, asm.FnTaskStorageGet: true, asm.FnInodeStorageGet: true, asm.FnCgrpStorageGet: true,
+	asm.FnPerCpuPtr: true, asm.FnThisCpuPtr: true, asm.FnGetCurrentTaskBtf: true, asm.FnTaskPtRegs: true,
 }
