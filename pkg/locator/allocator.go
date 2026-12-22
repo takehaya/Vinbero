@@ -81,7 +81,7 @@ func NewBitmapAllocator(loc *Locator) FunctionAllocator {
 		autoStart:   loc.FunctionAutoStart,
 		autoEnd:     loc.FunctionAutoEnd,
 		autoNext:    loc.FunctionAutoStart,
-		reserveZero: loc.Behavior == BehaviorUSID,
+		reserveZero: loc.reservesZeroFunction(),
 	}
 }
 
@@ -91,7 +91,7 @@ func (a *bitmapAllocator) Allocate(requested *uint32) (uint32, error) {
 	if requested != nil {
 		f := *requested
 		if a.reserveZero && f == 0 {
-			return 0, fmt.Errorf("%w: uSID CSID 0 is the container terminator", ErrFunctionReserved)
+			return 0, fmt.Errorf("%w: C-SID 0 is the container terminator", ErrFunctionReserved)
 		}
 		if f > a.max {
 			return 0, fmt.Errorf("%w: %d > %d", ErrFunctionOutsideAutoRange, f, a.max)
@@ -227,7 +227,7 @@ func NewSparseAllocator(loc *Locator) FunctionAllocator {
 		autoStart:   loc.FunctionAutoStart,
 		autoEnd:     loc.FunctionAutoEnd,
 		autoNext:    loc.FunctionAutoStart,
-		reserveZero: loc.Behavior == BehaviorNextCSID,
+		reserveZero: loc.reservesZeroFunction(),
 	}
 }
 
@@ -254,7 +254,7 @@ func (a *sparseAllocator) Allocate(requested *uint32) (uint32, error) {
 
 func (a *sparseAllocator) allocateExplicitLocked(f uint32) (uint32, error) {
 	if a.reserveZero && f == 0 {
-		return 0, fmt.Errorf("%w: uSID CSID 0 is the container terminator", ErrFunctionReserved)
+		return 0, fmt.Errorf("%w: C-SID 0 is the container terminator", ErrFunctionReserved)
 	}
 	if f > a.max {
 		return 0, fmt.Errorf("%w: %d > %d", ErrFunctionOutsideAutoRange, f, a.max)

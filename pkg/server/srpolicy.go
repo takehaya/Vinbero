@@ -428,11 +428,12 @@ func managedSrPolicyFromPolicy(p bgp.SRPolicy, preference uint32, advertise bool
 		segs[i] = sid.String()
 	}
 	return netresource.ManagedSrPolicy{
-		Color:      p.Color,
-		Endpoint:   p.Endpoint.String(),
-		Preference: preference,
-		Segments:   segs,
-		Advertise:  advertise,
+		Color:       p.Color,
+		Endpoint:    p.Endpoint.String(),
+		Preference:  preference,
+		Segments:    segs,
+		SegmentMeta: segmentMetaToManaged(p.Candidates[0].SegmentMeta),
+		Advertise:   advertise,
 	}
 }
 
@@ -441,7 +442,11 @@ func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, err
 	if err != nil {
 		return bgp.SRPolicy{}, err
 	}
-	return apply.LocalSRPolicy(rec.Color, endpoint, segments, rec.Preference), nil
+	meta, err := managedToSegmentMeta(rec.SegmentMeta, len(segments))
+	if err != nil {
+		return bgp.SRPolicy{}, err
+	}
+	return apply.LocalSRPolicyWithMeta(rec.Color, endpoint, segments, meta, rec.Preference), nil
 }
 
 func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
@@ -449,7 +454,127 @@ func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
 	if err != nil {
 		return bgp.SRPolicy{}, err
 	}
-	return apply.LocalSRPolicy(def.GetColor(), endpoint, segments, def.GetPreference()), nil
+	meta, err := protoToSegmentMeta(def.GetSegmentMeta(), len(segments))
+	if err != nil {
+		return bgp.SRPolicy{}, err
+	}
+	return apply.LocalSRPolicyWithMeta(def.GetColor(), endpoint, segments, meta, def.GetPreference()), nil
+}
+
+func protoToSegmentMeta(in []*v1.SrPolicySegmentMeta, segCount int) ([]bgp.SRPolicySegmentMeta, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) != segCount {
+		return nil, fmt.Errorf("segment_meta length %d does not match segments length %d", len(in), segCount)
+	}
+	out := make([]bgp.SRPolicySegmentMeta, len(in))
+	hasNonZero := false
+	for i, m := range in {
+		if m == nil {
+			continue
+		}
+		if m.GetEndpointBehavior() > 0xFFFF {
+			return nil, fmt.Errorf("segment_meta[%d]: endpoint_behavior %d exceeds uint16 range", i, m.GetEndpointBehavior())
+		}
+		if err := validateSegmentMetaLengths(i, m.GetBlockLen(), m.GetNodeLen(), m.GetFuncLen(), m.GetArgLen()); err != nil {
+			return nil, err
+		}
+		out[i] = bgp.SRPolicySegmentMeta{
+			EndpointBehavior: uint16(m.GetEndpointBehavior()),
+			Structure: bgp.SIDStructure{
+				LocatorBlockLen: uint8(m.GetBlockLen()),
+				LocatorNodeLen:  uint8(m.GetNodeLen()),
+				FunctionLen:     uint8(m.GetFuncLen()),
+				ArgumentLen:     uint8(m.GetArgLen()),
+			},
+		}
+		if !out[i].IsZero() {
+			hasNonZero = true
+		}
+	}
+	if !hasNonZero {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func validateSegmentMetaLengths(idx int, blockLen, nodeLen, funcLen, argLen uint32) error {
+	if blockLen > 255 || nodeLen > 255 || funcLen > 255 || argLen > 255 {
+		return fmt.Errorf("segment_meta[%d]: SID structure field exceeds uint8 range", idx)
+	}
+	if blockLen+nodeLen+funcLen+argLen > 128 {
+		return fmt.Errorf("segment_meta[%d]: SID structure %d/%d/%d/%d exceeds 128 bits",
+			idx, blockLen, nodeLen, funcLen, argLen)
+	}
+	return nil
+}
+
+func managedToSegmentMeta(in []netresource.ManagedSrPolicySegmentMeta, segCount int) ([]bgp.SRPolicySegmentMeta, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) != segCount {
+		return nil, fmt.Errorf("segment_meta length %d does not match segments length %d", len(in), segCount)
+	}
+	out := make([]bgp.SRPolicySegmentMeta, len(in))
+	hasNonZero := false
+	for i, m := range in {
+		if int(m.BlockLen)+int(m.NodeLen)+int(m.FuncLen)+int(m.ArgLen) > 128 {
+			return nil, fmt.Errorf("segment_meta[%d]: SID structure %d/%d/%d/%d exceeds 128 bits",
+				i, m.BlockLen, m.NodeLen, m.FuncLen, m.ArgLen)
+		}
+		out[i] = bgp.SRPolicySegmentMeta{
+			EndpointBehavior: m.EndpointBehavior,
+			Structure: bgp.SIDStructure{
+				LocatorBlockLen: m.BlockLen,
+				LocatorNodeLen:  m.NodeLen,
+				FunctionLen:     m.FuncLen,
+				ArgumentLen:     m.ArgLen,
+			},
+		}
+		if !out[i].IsZero() {
+			hasNonZero = true
+		}
+	}
+	if !hasNonZero {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func segmentMetaToManaged(in []bgp.SRPolicySegmentMeta) []netresource.ManagedSrPolicySegmentMeta {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]netresource.ManagedSrPolicySegmentMeta, len(in))
+	for i, m := range in {
+		out[i] = netresource.ManagedSrPolicySegmentMeta{
+			EndpointBehavior: m.EndpointBehavior,
+			BlockLen:         m.Structure.LocatorBlockLen,
+			NodeLen:          m.Structure.LocatorNodeLen,
+			FuncLen:          m.Structure.FunctionLen,
+			ArgLen:           m.Structure.ArgumentLen,
+		}
+	}
+	return out
+}
+
+func segmentMetaToProto(in []bgp.SRPolicySegmentMeta) []*v1.SrPolicySegmentMeta {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]*v1.SrPolicySegmentMeta, len(in))
+	for i, m := range in {
+		out[i] = &v1.SrPolicySegmentMeta{
+			EndpointBehavior: uint32(m.EndpointBehavior),
+			BlockLen:         uint32(m.Structure.LocatorBlockLen),
+			NodeLen:          uint32(m.Structure.LocatorNodeLen),
+			FuncLen:          uint32(m.Structure.FunctionLen),
+			ArgLen:           uint32(m.Structure.ArgumentLen),
+		}
+	}
+	return out
 }
 
 func parseSRPolicyEndpointSegments(endpoint string, segs []string) (netip.Addr, []netip.Addr, error) {
@@ -498,6 +623,7 @@ func snapshotToProto(snap *apply.SRPolicySnapshot) *v1.SrPolicyEntry {
 			Distinguisher: c.Distinguisher,
 			Preference:    c.Preference,
 			Segments:      segs,
+			SegmentMeta:   segmentMetaToProto(c.SegmentMeta),
 			Active:        c.Active,
 		})
 	}

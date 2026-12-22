@@ -34,6 +34,16 @@ enum SrPolicyOrigin {
   SR_POLICY_ORIGIN_BGP = 2;
 }
 
+// SrPolicySegmentMeta carries optional RFC 9830 SRv6 Endpoint Behavior and
+// SID Structure metadata for a segment in an SR Policy Segment List.
+message SrPolicySegmentMeta {
+  uint32 endpoint_behavior = 1; // SRv6 Endpoint Behavior codepoint (0 = unspecified)
+  uint32 block_len = 2; // Locator-Block length in bits
+  uint32 node_len = 3; // Locator-Node length in bits
+  uint32 func_len = 4; // Function length in bits
+  uint32 arg_len = 5; // Argument length in bits
+}
+
 // SrPolicyDef is an operator-defined SR Policy candidate path, keyed by
 // {color, endpoint}. Create and Update both upsert it.
 message SrPolicyDef {
@@ -42,6 +52,7 @@ message SrPolicyDef {
   repeated string segments = 3; // Transport SRv6 SIDs (the route's service SID is appended in the data plane).
   uint32 preference = 4; // Candidate path preference; 0 means the RFC default of 100.
   bool advertise = 5; // When true, also advertise this policy into BGP (SAFI 73, origin local) using bgp.global.next_hop; default false = local steering only.
+  repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata (empty or 1:1 with segments).
 }
 
 // SrPolicyKey identifies a policy for deletion / lookup.
@@ -57,6 +68,7 @@ message SrPolicyCandidate {
   uint32 preference = 3;
   repeated string segments = 4;
   bool active = 5; // True for the currently selected best path.
+  repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata.
 }
 
 // SrPolicyEntry is the full state of one {color, endpoint} policy.

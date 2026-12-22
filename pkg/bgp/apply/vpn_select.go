@@ -34,7 +34,11 @@ func selectVPNPath(vr *bgp.VPNRoute, importAllowed bool) (*vpnPath, vpnDiagnosti
 	if vr.SRv6SID == "" {
 		return nil, vpnSIDMissing
 	}
-	path := &vpnPath{sid: vr.SRv6SID, reduced: vr.SIDStructure.IsUSID(), nh: vr.NextHop}
+	path := &vpnPath{
+		sid:     vr.SRv6SID,
+		reduced: vr.SIDStructure.Classification(vr.EndpointBehavior) == bgp.SIDClassNextCSID,
+		nh:      vr.NextHop,
+	}
 	if vr.Color == 0 {
 		return path, vpnPathOK
 	}

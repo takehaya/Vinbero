@@ -2116,14 +2116,12 @@ func configToLocator(lc config.LocatorConfig) (*locator.Locator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid prefix %q: %w", lc.Prefix, err)
 	}
-	var behavior locator.Behavior
-	switch lc.Behavior {
-	case "", "classic":
-		behavior = locator.BehaviorClassic
-	case "usid":
-		behavior = locator.BehaviorUSID
-	default:
-		return nil, fmt.Errorf("unknown behavior %q (want classic|usid)", lc.Behavior)
+	behavior := locator.BehaviorClassic
+	if lc.Behavior != "" {
+		behavior, err = locator.ParseBehavior(lc.Behavior)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &locator.Locator{
 		Name:              lc.Name,

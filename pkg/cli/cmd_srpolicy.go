@@ -3,12 +3,62 @@ package cli
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/urfave/cli/v2"
 )
+
+func parseSegmentMetaFlag(raw string) ([]*v1.SrPolicySegmentMeta, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]*v1.SrPolicySegmentMeta, len(parts))
+	for i, part := range parts {
+		meta, err := parseSingleSegmentMeta(strings.TrimSpace(part))
+		if err != nil {
+			return nil, fmt.Errorf("segment-meta[%d] (%q): %w", i, part, err)
+		}
+		out[i] = meta
+	}
+	return out, nil
+}
+
+func parseSingleSegmentMeta(entry string) (*v1.SrPolicySegmentMeta, error) {
+	if entry == "" {
+		return &v1.SrPolicySegmentMeta{}, nil
+	}
+	behStr, structStr, ok := strings.Cut(entry, ":")
+	if !ok {
+		return nil, fmt.Errorf("want behavior:block/node/func/arg")
+	}
+	beh, err := strconv.ParseUint(strings.TrimSpace(behStr), 0, 16)
+	if err != nil {
+		return nil, fmt.Errorf("endpoint_behavior: %w", err)
+	}
+	lens := strings.Split(strings.TrimSpace(structStr), "/")
+	if len(lens) != 4 {
+		return nil, fmt.Errorf("SID structure must have 4 fields block/node/func/arg")
+	}
+	var vals [4]uint32
+	for i, s := range lens {
+		v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 8)
+		if err != nil {
+			return nil, fmt.Errorf("structure field %d: %w", i, err)
+		}
+		vals[i] = uint32(v)
+	}
+	return &v1.SrPolicySegmentMeta{
+		EndpointBehavior: uint32(beh),
+		BlockLen:         vals[0],
+		NodeLen:          vals[1],
+		FuncLen:          vals[2],
+		ArgLen:           vals[3],
+	}, nil
+}
 
 func srPolicyDefFromFlags(c *cli.Context) (*v1.SrPolicyDef, error) {
 	color, err := uint32Flag(c, "color")
@@ -19,12 +69,17 @@ func srPolicyDefFromFlags(c *cli.Context) (*v1.SrPolicyDef, error) {
 	if err != nil {
 		return nil, err
 	}
+	meta, err := parseSegmentMetaFlag(c.String("segment-meta"))
+	if err != nil {
+		return nil, err
+	}
 	return &v1.SrPolicyDef{
-		Color:      color,
-		Endpoint:   c.String("endpoint"),
-		Segments:   csvFlag(c.String("segments")),
-		Preference: preference,
-		Advertise:  c.Bool("advertise"),
+		Color:       color,
+		Endpoint:    c.String("endpoint"),
+		Segments:    csvFlag(c.String("segments")),
+		SegmentMeta: meta,
+		Preference:  preference,
+		Advertise:   c.Bool("advertise"),
 	}, nil
 }
 
@@ -33,6 +88,7 @@ func srPolicyCommand() *cli.Command {
 		&cli.UintFlag{Name: "color", Required: true, Usage: "SR Policy color (matched by the Color Extended Community)"},
 		&cli.StringFlag{Name: "endpoint", Required: true, Usage: "Endpoint IPv6 (= egress PE BGP next hop)"},
 		&cli.StringFlag{Name: "segments", Required: true, Usage: "Comma-separated transport SRv6 SIDs, e.g. fd00:2::1,fd00:2::2"},
+		&cli.StringFlag{Name: "segment-meta", Usage: "Optional comma-separated per-segment behavior:block/node/func/arg metadata, e.g. 0x0065:48/16/16/0,0x0065:48/16/16/0"},
 		&cli.UintFlag{Name: "preference", Value: 0, Usage: "Candidate path preference (0 = RFC default 100)"},
 		&cli.BoolFlag{Name: "advertise", Usage: "Also advertise this policy into BGP (SAFI 73) using bgp.global.next_hop. update is a full replace: omitting --advertise withdraws a previously advertised policy, so pass it again to keep advertising"},
 	}

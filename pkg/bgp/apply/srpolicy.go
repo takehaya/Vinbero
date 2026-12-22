@@ -3,6 +3,7 @@ package apply
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/headend"
 )
 
 // localDistinguisher is the distinguisher for operator-defined (local)
@@ -22,6 +24,18 @@ const localDistinguisher = 0
 // {color, endpoint} with the given transport segments and preference
 // (0 -> the RFC default). Pass it to Applier.ApplyLocalSRPolicy.
 func LocalSRPolicy(color uint32, endpoint netip.Addr, segments []netip.Addr, preference uint32) bgp.SRPolicy {
+	return LocalSRPolicyWithMeta(color, endpoint, segments, nil, preference)
+}
+
+// LocalSRPolicyWithMeta is LocalSRPolicy with optional per-segment SRv6
+// endpoint behavior and SID structure metadata.
+func LocalSRPolicyWithMeta(
+	color uint32,
+	endpoint netip.Addr,
+	segments []netip.Addr,
+	meta []bgp.SRPolicySegmentMeta,
+	preference uint32,
+) bgp.SRPolicy {
 	if preference == 0 {
 		preference = bgp.SRPolicyDefaultPreference
 	}
@@ -33,6 +47,7 @@ func LocalSRPolicy(color uint32, endpoint netip.Addr, segments []netip.Addr, pre
 			Distinguisher: localDistinguisher,
 			Preference:    preference,
 			SegmentList:   segments,
+			SegmentMeta:   meta,
 		}},
 	}
 }
@@ -116,9 +131,14 @@ type policyState struct {
 	// candidates are the candidate paths known for this {color, endpoint}.
 	// One without a path is not in it.
 	candidates map[candidateID]candidatePaths
-	// installed is the transport SID list last written to sr_policy_map,
+	// installed is the packed transport SID list last written to sr_policy_map,
 	// or nil when no map entry exists. Used to skip redundant writes.
 	installed []netip.Addr
+	// probeTransport is the packed transport prefix for liveness probes
+	// (built from the active candidate's uncompressed segments[:len-1] so
+	// REPLACE-C-SID containers are never sliced mid-container). nil when no
+	// intermediate transport segments need to be traversed by the probe.
+	probeTransport []netip.Addr
 }
 
 // setPath records src's path for candidate cid, in place of the one src sent
@@ -292,7 +312,7 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 
 // notifyTransportChange fires the transport-change hook. Must be called
 // without t.mu held: the hook rebuilds probe registrations, which reads the
-// table back (idOf / transportOf).
+// table back (idOf / probeTransportOf).
 func (t *srPolicyTable) notifyTransportChange(changed bool, key policyKey) {
 	if changed && t.onTransportChange != nil {
 		t.onTransportChange(key)
@@ -384,6 +404,7 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 			return
 		}
 		st.installed = nil
+		st.probeTransport = nil
 	}
 	delete(t.byKey, key)
 	if st.id != 0 {
@@ -392,9 +413,10 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 }
 
 // reconcile recomputes the active candidate and writes it to the data
-// plane only when the installed transport list changed, reporting whether it
-// did. Caller holds t.mu and owes a notifyTransportChange after releasing it
-// when the result is true.
+// plane only when the installed transport list changed, reporting whether
+// either the installed transport or the probe transport changed. Caller holds
+// t.mu and owes a notifyTransportChange after releasing it when the result is
+// true.
 func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 	best, ok := bestCandidate(st.candidates)
 	if !ok {
@@ -407,32 +429,53 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 				return false
 			}
 			st.installed = nil
+			st.probeTransport = nil
+			return true
+		}
+		if st.probeTransport != nil {
+			st.probeTransport = nil
 			return true
 		}
 		return false
 	}
-	if slices.Equal(st.installed, best.SegmentList) {
-		return false // active path unchanged; skip a redundant write
-	}
-	if err := t.mapOps.UpsertSRPolicy(st.id, best.SegmentList); err != nil {
-		t.logger.Error("upsert sr_policy_map entry",
+	packed, err := packCandidateTransport(best)
+	if err != nil {
+		t.logger.Error("pack SR Policy transport segments",
 			zap.Uint32("policy_id", st.id), zap.Error(err))
 		return false
 	}
-	// Clone so `installed` does not alias the candidate's slice: the
-	// diff-skip above must compare against a stable snapshot.
-	st.installed = slices.Clone(best.SegmentList)
-	t.logger.Info("SR Policy active path installed",
-		zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
-		zap.Uint32("policy_id", st.id), zap.Int("segments", len(best.SegmentList)))
+	probeTr, perr := packCandidateProbeTransport(best)
+	if perr != nil {
+		t.logger.Warn("pack SR Policy probe transport segments; probing endpoint directly",
+			zap.Uint32("policy_id", st.id), zap.Error(perr))
+		probeTr = nil
+	}
+	installedChanged := !slices.Equal(st.installed, packed)
+	probeChanged := !slices.Equal(st.probeTransport, probeTr)
+	if !installedChanged && !probeChanged {
+		return false // active path and probe transport unchanged; skip redundant work
+	}
+	if installedChanged {
+		if err := t.mapOps.UpsertSRPolicy(st.id, packed); err != nil {
+			t.logger.Error("upsert sr_policy_map entry",
+				zap.Uint32("policy_id", st.id), zap.Error(err))
+			return false
+		}
+		// Clone so `installed` does not alias the packed slice: the
+		// diff-skip above must compare against a stable snapshot.
+		st.installed = slices.Clone(packed)
+		t.logger.Info("SR Policy active path installed",
+			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
+			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed)))
+	}
+	st.probeTransport = slices.Clone(probeTr)
 	return true
 }
 
-// transportOf returns (a copy of) the transport list currently installed for
-// policyID, or nil when the id is unknown or nothing is installed. The prober
-// path uses it to embed a steered member's real forwarding journey into its
-// probe.
-func (t *srPolicyTable) transportOf(policyID uint32) []netip.Addr {
+// probeTransportOf returns (a copy of) the packed transport prefix to embed in
+// liveness probes for policyID, or nil when probes should target the endpoint
+// directly.
+func (t *srPolicyTable) probeTransportOf(policyID uint32) []netip.Addr {
 	if policyID == 0 {
 		return nil
 	}
@@ -440,10 +483,66 @@ func (t *srPolicyTable) transportOf(policyID uint32) []netip.Addr {
 	defer t.mu.Unlock()
 	for _, st := range t.byKey {
 		if st.id == policyID {
-			return slices.Clone(st.installed)
+			return slices.Clone(st.probeTransport)
 		}
 	}
 	return nil
+}
+
+func candidateSegmentSpecs(segs []netip.Addr, meta []bgp.SRPolicySegmentMeta) ([]headend.SegmentSpec, error) {
+	if len(meta) > 0 && len(meta) != len(segs) {
+		return nil, fmt.Errorf("segment_meta length %d does not match segment_list length %d", len(meta), len(segs))
+	}
+	specs := make([]headend.SegmentSpec, len(segs))
+	for i, sid := range segs {
+		specs[i] = headend.SegmentSpec{SID: sid}
+		if i < len(meta) {
+			specs[i].Structure = meta[i].Structure
+			specs[i].Behavior = meta[i].EndpointBehavior
+		}
+	}
+	return specs, nil
+}
+
+func packCandidateTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
+	specs, err := candidateSegmentSpecs(c.SegmentList, c.SegmentMeta)
+	if err != nil {
+		return nil, err
+	}
+	packed, err := headend.PackSegments(specs, headend.PackOptions{
+		ForSRPolicyTransport: true,
+		MaxSegments:          bpf.MaxSegments - 1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return packed.Segments, nil
+}
+
+func packCandidateProbeTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
+	if len(c.SegmentList) <= 1 {
+		return nil, nil
+	}
+	var meta []bgp.SRPolicySegmentMeta
+	if len(c.SegmentMeta) > 0 {
+		if len(c.SegmentMeta) != len(c.SegmentList) {
+			return nil, fmt.Errorf("segment_meta length %d does not match segment_list length %d",
+				len(c.SegmentMeta), len(c.SegmentList))
+		}
+		meta = c.SegmentMeta[:len(c.SegmentList)-1]
+	}
+	specs, err := candidateSegmentSpecs(c.SegmentList[:len(c.SegmentList)-1], meta)
+	if err != nil {
+		return nil, err
+	}
+	packed, err := headend.PackSegments(specs, headend.PackOptions{
+		ForSRPolicyTransport: true,
+		MaxSegments:          bpf.MaxSegments - 1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return packed.Segments, nil
 }
 
 // bestCandidate selects the active candidate path (RFC 9256 §2.9 subset).
@@ -465,13 +564,14 @@ func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, boo
 	return best, found
 }
 
-// installable reports whether c's transport list can be programmed: a
-// non-empty list (an empty one would blackhole) that still leaves room for
-// the route's service SID composed onto the tail. UpsertSRPolicy rejects a
-// transport of MaxSegments or longer, so such a path could win the selection
-// yet never install, silently leaving the policy down.
+// installable reports whether c's transport list packs cleanly into 1..MaxSegments-1
+// 128-bit entries (leaving room for the route's service SID composed onto the
+// tail). Invalid or overflowing candidates are treated as non-installable so a
+// valid lower-preference candidate can win or traffic falls back to the bare
+// service SID.
 func installable(c bgp.CandidatePath) bool {
-	return len(c.SegmentList) > 0 && len(c.SegmentList) < bpf.MaxSegments
+	packed, err := packCandidateTransport(c)
+	return err == nil && len(packed) > 0 && len(packed) < bpf.MaxSegments
 }
 
 // betterCandidate reports whether a should win over b: higher Preference,
@@ -510,6 +610,7 @@ type CandidateSnapshot struct {
 	Distinguisher uint32
 	Preference    uint32
 	SegmentList   []netip.Addr
+	SegmentMeta   []bgp.SRPolicySegmentMeta
 	Active        bool
 }
 
@@ -528,7 +629,8 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 				Origin:        cp.Origin,
 				Distinguisher: cp.Distinguisher,
 				Preference:    cp.Preference,
-				SegmentList:   cp.SegmentList,
+				SegmentList:   slices.Clone(cp.SegmentList),
+				SegmentMeta:   slices.Clone(cp.SegmentMeta),
 				Active:        hasBest && cid.origin == best.Origin && cid.distinguisher == best.Distinguisher,
 			})
 		}

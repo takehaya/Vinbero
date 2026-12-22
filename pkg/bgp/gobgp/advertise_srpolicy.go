@@ -92,15 +92,20 @@ func encodeSRPolicyPath(p bgp.SRPolicy) (*apiutil.Path, error) {
 		return nil, fmt.Errorf("build SR Policy NLRI: %w", err)
 	}
 
+	if len(cp.SegmentMeta) > 0 && len(cp.SegmentMeta) != len(cp.SegmentList) {
+		return nil, fmt.Errorf("SR Policy segment_meta length %d does not match segment_list length %d",
+			len(cp.SegmentMeta), len(cp.SegmentList))
+	}
 	segments := make([]gobgppkt.TunnelEncapSubTLVInterface, 0, len(cp.SegmentList))
-	for _, sid := range cp.SegmentList {
+	for i, sid := range cp.SegmentList {
 		if !sid.Is6() {
 			return nil, fmt.Errorf("SR Policy transport SID must be IPv6: %s", sid)
 		}
-		segments = append(segments, &gobgppkt.SegmentTypeB{
-			TunnelEncapSubTLV: gobgppkt.TunnelEncapSubTLV{Type: gobgppkt.EncapSubTLVType(gobgppkt.TypeB)},
-			SID:               sid.AsSlice(),
-		})
+		seg, err := encodeSegmentTypeB(i, sid, cp.SegmentMeta)
+		if err != nil {
+			return nil, err
+		}
+		segments = append(segments, seg)
 	}
 	subTLVs := []gobgppkt.TunnelEncapSubTLVInterface{
 		gobgppkt.NewTunnelEncapSubTLVSRPreference(0, cp.Preference),
@@ -125,4 +130,33 @@ func encodeSRPolicyPath(p bgp.SRPolicy) (*apiutil.Path, error) {
 		mpReach,
 	}
 	return &apiutil.Path{Family: gobgppkt.RF_SR_POLICY_IPv6, Nlri: nlri, Attrs: attrs}, nil
+}
+
+// segmentTypeBBFlag is the RFC 9830 Section 2.4.4.2.13 B-Flag indicating that
+// an SRv6 Endpoint Behavior and SID Structure (8 bytes) follows the Type B SID.
+const segmentTypeBBFlag uint8 = 0x10
+
+func encodeSegmentTypeB(idx int, sid netip.Addr, metas []bgp.SRPolicySegmentMeta) (*gobgppkt.SegmentTypeB, error) {
+	seg := &gobgppkt.SegmentTypeB{
+		TunnelEncapSubTLV: gobgppkt.TunnelEncapSubTLV{Type: gobgppkt.EncapSubTLVType(gobgppkt.TypeB)},
+		SID:               sid.AsSlice(),
+	}
+	if idx >= len(metas) || metas[idx].IsZero() {
+		return seg, nil
+	}
+	m := metas[idx]
+	st := m.Structure
+	if int(st.LocatorBlockLen)+int(st.LocatorNodeLen)+int(st.FunctionLen)+int(st.ArgumentLen) > 128 {
+		return nil, fmt.Errorf("SR Policy segment[%d] SID Structure %d/%d/%d/%d exceeds 128 bits",
+			idx, st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen)
+	}
+	seg.Flags = segmentTypeBBFlag
+	seg.SRv6EBS = &gobgppkt.SRv6EndpointBehaviorStructure{
+		Behavior: gobgppkt.SRBehavior(m.EndpointBehavior),
+		BlockLen: st.LocatorBlockLen,
+		NodeLen:  st.LocatorNodeLen,
+		FuncLen:  st.FunctionLen,
+		ArgLen:   st.ArgumentLen,
+	}
+	return seg, nil
 }

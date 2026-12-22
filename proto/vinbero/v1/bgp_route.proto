@@ -3,6 +3,7 @@ syntax = "proto3";
 package vinbero.v1;
 
 import "vinbero/v1/enums.proto";
+import "vinbero/v1/sr_policy.proto";
 
 option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
@@ -93,6 +94,7 @@ message BgpSrPolicy {
   uint32 preference = 4; // 0 -> RFC 9256 default
   uint32 distinguisher = 5;
   string next_hop = 6; // IPv6 BGP next hop
+  repeated SrPolicySegmentMeta segment_meta = 8; // optional per-segment SRv6 behavior & structure metadata
 }
 
 // BgpSrPolicyKey identifies a previously advertised SR Policy for withdrawal.

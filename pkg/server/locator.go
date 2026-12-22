@@ -179,6 +179,8 @@ func protoToBehavior(b v1.LocatorBehaviorMode) locator.Behavior {
 		return locator.BehaviorClassic
 	case v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID:
 		return locator.BehaviorUSID
+	case v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_REPLACE_CSID:
+		return locator.BehaviorReplaceCSID
 	default:
 		return locator.BehaviorUnspecified
 	}
@@ -190,6 +192,8 @@ func behaviorToProto(b locator.Behavior) v1.LocatorBehaviorMode {
 		return v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC
 	case locator.BehaviorUSID:
 		return v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID
+	case locator.BehaviorReplaceCSID:
+		return v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_REPLACE_CSID
 	default:
 		return v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_UNSPECIFIED
 	}

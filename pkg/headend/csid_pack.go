@@ -1,0 +1,292 @@
+package headend
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/netip"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
+)
+
+// SegmentSpec is one uncompressed SRv6 segment together with the RFC 9252 /
+// RFC 9830 SID Structure and endpoint behavior codepoint that govern whether
+// and how it compresses into a 128-bit container.
+type SegmentSpec struct {
+	SID       netip.Addr
+	Structure bgp.SIDStructure
+	Behavior  uint16
+}
+
+// PackOptions configures PackSegments.
+type PackOptions struct {
+	// ForSRPolicyTransport indicates that a 128-bit service SID will be
+	// composed after the packed output in the XDP headend. A trailing
+	// REPLACE-C-SID run ending at idx == 0 (R == 1 or (R-1)%K == 0) then gets
+	// an explicit all-zero terminator container (::) so the final REPLACE
+	// endpoint reloads the following 128-bit service SID, and a zero
+	// MaxSegments defaults to bpf.MaxSegments - 1.
+	ForSRPolicyTransport bool
+	// MaxSegments caps the packed segment count. Values <= 0 default to
+	// bpf.MaxSegments (or bpf.MaxSegments - 1 when ForSRPolicyTransport is set).
+	MaxSegments int
+}
+
+// PackedSegments holds the 128-bit SRH segment list produced by PackSegments.
+// Reduced is true when at least one compressed run emitted fewer 128-bit
+// entries than its uncompressed input.
+type PackedSegments struct {
+	Segments []netip.Addr
+	Reduced  bool
+}
+
+// PackSegments encodes segs into 128-bit SRH segment entries according to
+// RFC 9800 Section 6.2:
+//   - Classic SIDs emit verbatim.
+//   - Consecutive NEXT-C-SID SIDs sharing (block, LBL, LNL) pack into uSID
+//     containers zero-padded at the tail.
+//   - Consecutive REPLACE-C-SID SIDs sharing (block, LBL, LNL+FL) emit the
+//     first SID verbatim and pack subsequent C-SIDs from position K-1 downward
+//     to position 0; when another 128-bit SID follows and the run ends at
+//     idx == 0 (R == 1 or (R-1)%K == 0), an explicit all-zero terminator
+//     container (::) is appended.
+func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) {
+	if len(segs) == 0 {
+		return PackedSegments{}, errors.New("segment list must not be empty")
+	}
+	maxSegs := effectiveMaxSegments(opts)
+	out := make([]netip.Addr, 0, min(len(segs), maxSegs))
+	reduced := false
+
+	for i := 0; i < len(segs); {
+		if err := validatePackSID(i, segs[i].SID); err != nil {
+			return PackedSegments{}, err
+		}
+		switch segs[i].Structure.Classification(segs[i].Behavior) {
+		case bgp.SIDClassClassic:
+			out = append(out, segs[i].SID)
+			i++
+		case bgp.SIDClassNextCSID:
+			next, compressed, err := packNextCSIDRun(segs, i, &out)
+			if err != nil {
+				return PackedSegments{}, err
+			}
+			reduced = reduced || compressed
+			i = next
+		case bgp.SIDClassReplaceCSID:
+			next, compressed, err := packReplaceCSIDRun(segs, i, opts.ForSRPolicyTransport, &out)
+			if err != nil {
+				return PackedSegments{}, err
+			}
+			reduced = reduced || compressed
+			i = next
+		}
+		if len(out) > maxSegs {
+			return PackedSegments{}, fmt.Errorf("packed segment list has %d entries, exceeds max %d", len(out), maxSegs)
+		}
+	}
+	return PackedSegments{Segments: out, Reduced: reduced}, nil
+}
+
+func effectiveMaxSegments(opts PackOptions) int {
+	if opts.MaxSegments > 0 {
+		return opts.MaxSegments
+	}
+	if opts.ForSRPolicyTransport {
+		return bpf.MaxSegments - 1
+	}
+	return bpf.MaxSegments
+}
+
+func validatePackSID(idx int, sid netip.Addr) error {
+	if !sid.IsValid() || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
+		return fmt.Errorf("segment[%d]: SID %q must be a usable IPv6 address", idx, sid)
+	}
+	return nil
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func nextCSIDSpecBytes(idx int, spec SegmentSpec) (blockBytes, csidBytes int, hasFunc bool, raw [16]byte, err error) {
+	if err = validatePackSID(idx, spec.SID); err != nil {
+		return 0, 0, false, raw, err
+	}
+	blockBytes = int(spec.Structure.LocatorBlockLen) / 8
+	csidBytes = int(spec.Structure.LocatorNodeLen) / 8
+	hasFunc = spec.Structure.FunctionLen != 0
+	raw = spec.SID.As16()
+	if allZeroBytes(raw[blockBytes : blockBytes+csidBytes]) {
+		return 0, 0, false, raw, fmt.Errorf("segment[%d]: NEXT-C-SID node uSID must be non-zero", idx)
+	}
+	tailStart := blockBytes + csidBytes
+	if hasFunc {
+		if allZeroBytes(raw[blockBytes+csidBytes : blockBytes+2*csidBytes]) {
+			return 0, 0, false, raw, fmt.Errorf("segment[%d]: NEXT-C-SID function uSID must be non-zero", idx)
+		}
+		tailStart += csidBytes
+	}
+	if !allZeroBytes(raw[tailStart:]) {
+		return 0, 0, false, raw, fmt.Errorf("segment[%d]: NEXT-C-SID has non-zero trailing bits beyond function", idx)
+	}
+	return blockBytes, csidBytes, hasFunc, raw, nil
+}
+
+func sameNextCSIDRun(spec SegmentSpec, blockBytes, csidBytes int, block []byte) bool {
+	if spec.Structure.Classification(spec.Behavior) != bgp.SIDClassNextCSID {
+		return false
+	}
+	if int(spec.Structure.LocatorBlockLen)/8 != blockBytes || int(spec.Structure.LocatorNodeLen)/8 != csidBytes {
+		return false
+	}
+	if !spec.SID.IsValid() || !spec.SID.Is6() || spec.SID.Is4In6() || spec.SID.IsUnspecified() {
+		return false
+	}
+	raw := spec.SID.As16()
+	return bytes.Equal(raw[:blockBytes], block)
+}
+
+func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, bool, error) {
+	blockBytes, csidBytes, firstHasFunc, firstRaw, err := nextCSIDSpecBytes(start, segs[start])
+	if err != nil {
+		return start, false, err
+	}
+	slotsPerContainer := (16 - blockBytes) / csidBytes
+	var container [16]byte
+	copy(container[:blockBytes], firstRaw[:blockBytes])
+	usedSlots := 0
+	startOut := len(*out)
+
+	appendSegment := func(raw [16]byte, hasFunc bool) {
+		need := 1
+		if hasFunc {
+			need = 2
+		}
+		if usedSlots+need > slotsPerContainer {
+			*out = append(*out, netip.AddrFrom16(container))
+			container = [16]byte{}
+			copy(container[:blockBytes], firstRaw[:blockBytes])
+			usedSlots = 0
+		}
+		off := blockBytes + usedSlots*csidBytes
+		copy(container[off:off+csidBytes], raw[blockBytes:blockBytes+csidBytes])
+		usedSlots++
+		if hasFunc {
+			off = blockBytes + usedSlots*csidBytes
+			copy(container[off:off+csidBytes], raw[blockBytes+csidBytes:blockBytes+2*csidBytes])
+			usedSlots++
+		}
+	}
+
+	appendSegment(firstRaw, firstHasFunc)
+	end := start + 1
+	for end < len(segs) && sameNextCSIDRun(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes]) {
+		_, _, hasFunc, raw, err := nextCSIDSpecBytes(end, segs[end])
+		if err != nil {
+			return end, false, err
+		}
+		appendSegment(raw, hasFunc)
+		end++
+	}
+	if usedSlots > 0 {
+		*out = append(*out, netip.AddrFrom16(container))
+	}
+	emitted := len(*out) - startOut
+	return end, emitted < (end - start), nil
+}
+
+func validateReplaceCSIDSpec(idx int, spec SegmentSpec) (blockBytes, csidBytes int, raw [16]byte, err error) {
+	if err = validatePackSID(idx, spec.SID); err != nil {
+		return 0, 0, raw, err
+	}
+	st := spec.Structure
+	if st.LocatorBlockLen < 8 || st.LocatorBlockLen%8 != 0 {
+		return 0, 0, raw, fmt.Errorf("segment[%d]: REPLACE-C-SID block_len %d must be byte-aligned and >= 8",
+			idx, st.LocatorBlockLen)
+	}
+	csidBits := uint16(st.LocatorNodeLen) + uint16(st.FunctionLen)
+	if csidBits != 16 && csidBits != 32 {
+		return 0, 0, raw, fmt.Errorf("segment[%d]: REPLACE-C-SID csid_len %d (node %d + func %d) must be 16 or 32",
+			idx, csidBits, st.LocatorNodeLen, st.FunctionLen)
+	}
+	if uint16(st.LocatorBlockLen)+csidBits > 120 {
+		return 0, 0, raw, fmt.Errorf("segment[%d]: REPLACE-C-SID block_len + csid_len (%d) exceeds 120",
+			idx, uint16(st.LocatorBlockLen)+csidBits)
+	}
+	if uint16(st.LocatorBlockLen)+csidBits+uint16(st.ArgumentLen) > 128 {
+		return 0, 0, raw, fmt.Errorf("segment[%d]: REPLACE-C-SID SID structure sum exceeds 128 bits", idx)
+	}
+	blockBytes = int(st.LocatorBlockLen) / 8
+	csidBytes = int(csidBits) / 8
+	raw = spec.SID.As16()
+	if allZeroBytes(raw[blockBytes : blockBytes+csidBytes]) {
+		return 0, 0, raw, fmt.Errorf("segment[%d]: REPLACE-C-SID value must be non-zero", idx)
+	}
+	idxMask := byte((16 / csidBytes) - 1)
+	if raw[15]&idxMask != 0 {
+		return 0, 0, raw, fmt.Errorf("segment[%d]: REPLACE-C-SID low index bits (byte 15 & 0x%x) must be zero", idx, idxMask)
+	}
+	return blockBytes, csidBytes, raw, nil
+}
+
+func sameReplaceCSIDRun(spec SegmentSpec, blockBytes, csidBytes int, block []byte) bool {
+	if spec.Structure.Classification(spec.Behavior) != bgp.SIDClassReplaceCSID {
+		return false
+	}
+	if int(spec.Structure.LocatorBlockLen) != blockBytes*8 {
+		return false
+	}
+	if int(spec.Structure.LocatorNodeLen)+int(spec.Structure.FunctionLen) != csidBytes*8 {
+		return false
+	}
+	if !spec.SID.IsValid() || !spec.SID.Is6() || spec.SID.Is4In6() || spec.SID.IsUnspecified() {
+		return false
+	}
+	raw := spec.SID.As16()
+	return bytes.Equal(raw[:blockBytes], block)
+}
+
+func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, out *[]netip.Addr) (int, bool, error) {
+	blockBytes, csidBytes, firstRaw, err := validateReplaceCSIDSpec(start, segs[start])
+	if err != nil {
+		return start, false, err
+	}
+	k := 16 / csidBytes
+	startOut := len(*out)
+	*out = append(*out, segs[start].SID)
+
+	var container [16]byte
+	pos := k - 1
+	end := start + 1
+	for end < len(segs) && sameReplaceCSIDRun(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes]) {
+		_, _, raw, err := validateReplaceCSIDSpec(end, segs[end])
+		if err != nil {
+			return end, false, err
+		}
+		copy(container[pos*csidBytes:(pos+1)*csidBytes], raw[blockBytes:blockBytes+csidBytes])
+		pos--
+		if pos < 0 {
+			*out = append(*out, netip.AddrFrom16(container))
+			container = [16]byte{}
+			pos = k - 1
+		}
+		end++
+	}
+	if pos < k-1 {
+		*out = append(*out, netip.AddrFrom16(container))
+	}
+	runLen := end - start
+	hasFollowingSID := end < len(segs) || forSRPolicyTransport
+	if hasFollowingSID && (runLen == 1 || (runLen-1)%k == 0) {
+		*out = append(*out, netip.IPv6Unspecified())
+	}
+	emitted := len(*out) - startOut
+	return end, emitted < runLen, nil
+}
