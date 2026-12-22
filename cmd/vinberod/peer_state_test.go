@@ -136,7 +136,8 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 	if err := os.WriteFile(keyPath, []byte("ao-secret-012345\n"), 0o600); err != nil {
 		t.Fatalf("write key: %v", err)
 	}
-	resMgr, err := netresource.NewResourceManager(filepath.Join(dir, "state.json"), zap.NewNop())
+	statePath := filepath.Join(dir, "state.json")
+	resMgr, err := netresource.NewResourceManager(statePath, zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewResourceManager: %v", err)
 	}
@@ -193,6 +194,50 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 		if sess.events[i] != want[i] {
 			t.Fatalf("event[%d] = %q, want %q (all=%v)", i, sess.events[i], want[i], sess.events)
 		}
+	}
+
+	// Verify config-owned peer 192.0.2.2 was pruned from state.json so removing
+	// it from config on a subsequent restart does NOT resurrect the stale entry.
+	reloaded, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload ResourceManager: %v", err)
+	}
+	if got := reloaded.RuntimeBgpPeers(); len(got) != 1 || got[0].Neighbor != "192.0.2.10" {
+		t.Fatalf("reloaded RuntimeBgpPeers = %+v, want only 192.0.2.10 (192.0.2.2 pruned)", got)
+	}
+
+	// Verify the same pruning applies to a runtime TCP-AO keychain promoted to config.
+	if err := reloaded.SaveRuntimeTcpAoKeychains([]netresource.ManagedTcpAoKeychain{
+		{
+			Name: "kc-rt",
+			Keys: []netresource.ManagedTcpAoKey{{SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "file:" + keyPath}},
+		},
+		{
+			Name: "kc-promoted",
+			Keys: []netresource.ManagedTcpAoKey{{SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "file:/nonexistent/deleted.key"}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeTcpAoKeychains: %v", err)
+	}
+	cfgPromoteKC := &config.Config{BGP: config.BGPConfig{
+		TcpAoKeychains: []config.BGPTcpAoKeychainConfig{{
+			Name: "kc-promoted",
+			Keys: []config.BGPTcpAoKeyConfig{{SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "file:" + keyPath}},
+		}},
+	}}
+	if _, err := prepareBootBGPPeers(cfgPromoteKC, false, reloaded, fakeBootProber{}, zap.NewNop()); err != nil {
+		t.Fatalf("prepareBootBGPPeers promoted keychain: %v", err)
+	}
+	reloaded2, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload2 ResourceManager: %v", err)
+	}
+	if got := reloaded2.RuntimeTcpAoKeychains(); len(got) != 1 || got[0].Name != "kc-rt" {
+		t.Fatalf("reloaded2 RuntimeTcpAoKeychains = %+v, want only kc-rt (kc-promoted pruned)", got)
+	}
+	// Removing kc-promoted from config on next boot must not resurrect its stale deleted.key ref.
+	if _, err := prepareBootBGPPeers(&config.Config{}, false, reloaded2, fakeBootProber{}, zap.NewNop()); err != nil {
+		t.Fatalf("prepareBootBGPPeers after removing promoted keychain from config: %v", err)
 	}
 	_ = errors.New("")
 }

@@ -70,11 +70,11 @@ func prepareBootBGPPeers(
 		savedPeers = resMgr.RuntimeBgpPeers()
 	}
 
-	rtKCs, err := mergeRuntimeKeychains(savedKCs, cfgKCs, lg)
+	rtKCs, keptRawKCs, prunedKCs, err := mergeRuntimeKeychains(savedKCs, cfgKCs, lg)
 	if err != nil {
 		return nil, err
 	}
-	rtPeers, err := mergeRuntimePeers(savedPeers, cfgPeers, gr, lg)
+	rtPeers, keptRawPeers, prunedPeers, err := mergeRuntimePeers(savedPeers, cfgPeers, gr, lg)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +89,16 @@ func prepareBootBGPPeers(
 	}
 	if err := preflightBootPeerAuth(plan, prober); err != nil {
 		return nil, err
+	}
+	if resMgr != nil && prunedKCs {
+		if err := resMgr.SaveRuntimeTcpAoKeychains(keptRawKCs); err != nil {
+			return nil, fmt.Errorf("prune config-owned runtime TCP-AO keychains: %w", err)
+		}
+	}
+	if resMgr != nil && prunedPeers {
+		if err := resMgr.SaveRuntimeBgpPeers(keptRawPeers); err != nil {
+			return nil, fmt.Errorf("prune config-owned runtime BGP peers: %w", err)
+		}
 	}
 	return plan, nil
 }
@@ -212,45 +222,53 @@ func configKeychainSpecs(in []config.BGPTcpAoKeychainConfig) ([]auth.TcpAoKeycha
 	return out, nil
 }
 
-func mergeRuntimeKeychains(saved []netresource.ManagedTcpAoKeychain, cfgKCs []auth.TcpAoKeychainSpec, lg *zap.Logger) ([]auth.TcpAoKeychainSpec, error) {
+func mergeRuntimeKeychains(saved []netresource.ManagedTcpAoKeychain, cfgKCs []auth.TcpAoKeychainSpec, lg *zap.Logger) ([]auth.TcpAoKeychainSpec, []netresource.ManagedTcpAoKeychain, bool, error) {
 	cfgNames := make(map[string]struct{}, len(cfgKCs))
 	for _, kc := range cfgKCs {
 		cfgNames[kc.Name] = struct{}{}
 	}
 	out := make([]auth.TcpAoKeychainSpec, 0, len(saved))
+	kept := make([]netresource.ManagedTcpAoKeychain, 0, len(saved))
+	pruned := false
 	for i, rec := range saved {
 		if _, owned := cfgNames[rec.Name]; owned {
-			lg.Warn("TCP-AO keychain is declared in config; skipping saved runtime entry", zap.String("keychain", rec.Name))
+			lg.Warn("TCP-AO keychain is declared in config; pruning saved runtime entry", zap.String("keychain", rec.Name))
+			pruned = true
 			continue
 		}
 		spec, err := managedToKeychainSpec(rec)
 		if err != nil {
-			return nil, fmt.Errorf("runtime_tcp_ao_keychains[%d] (%q): %w", i, rec.Name, err)
+			return nil, nil, false, fmt.Errorf("runtime_tcp_ao_keychains[%d] (%q): %w", i, rec.Name, err)
 		}
 		out = append(out, spec)
+		kept = append(kept, rec)
 	}
-	return out, nil
+	return out, kept, pruned, nil
 }
 
-func mergeRuntimePeers(saved []netresource.ManagedBgpPeer, cfgPeers []bgp.PeerConfig, gr *bgp.GracefulRestart, lg *zap.Logger) ([]bgp.PeerConfig, error) {
+func mergeRuntimePeers(saved []netresource.ManagedBgpPeer, cfgPeers []bgp.PeerConfig, gr *bgp.GracefulRestart, lg *zap.Logger) ([]bgp.PeerConfig, []netresource.ManagedBgpPeer, bool, error) {
 	cfgNeighbors := make(map[string]struct{}, len(cfgPeers))
 	for _, p := range cfgPeers {
 		cfgNeighbors[canonicalBootAddr(p.Neighbor)] = struct{}{}
 	}
 	out := make([]bgp.PeerConfig, 0, len(saved))
+	kept := make([]netresource.ManagedBgpPeer, 0, len(saved))
+	pruned := false
 	for i, rec := range saved {
 		key := canonicalBootAddr(rec.Neighbor)
 		if _, owned := cfgNeighbors[key]; owned {
-			lg.Warn("BGP peer is declared in config; skipping saved runtime entry", zap.String("neighbor", key))
+			lg.Warn("BGP peer is declared in config; pruning saved runtime entry", zap.String("neighbor", key))
+			pruned = true
 			continue
 		}
 		pc, err := managedToPeerConfig(rec, gr)
 		if err != nil {
-			return nil, fmt.Errorf("runtime_bgp_peers[%d] (%q): %w", i, rec.Neighbor, err)
+			return nil, nil, false, fmt.Errorf("runtime_bgp_peers[%d] (%q): %w", i, rec.Neighbor, err)
 		}
 		out = append(out, pc)
+		kept = append(kept, rec)
 	}
-	return out, nil
+	return out, kept, pruned, nil
 }
 
 func managedToKeychainSpec(rec netresource.ManagedTcpAoKeychain) (auth.TcpAoKeychainSpec, error) {
