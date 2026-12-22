@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type fakeProg struct {
@@ -15,8 +18,9 @@ type fakeProg struct {
 	enabled     bool
 	defaultDeny bool
 	denyAction  uint8
-	// err fails SetIngressVrf.
-	err error
+	// err fails SetIngressVrf, policyErr SetIngressPolicy.
+	err       error
+	policyErr error
 }
 
 func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
@@ -27,6 +31,9 @@ func (f *fakeProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
 	return nil
 }
 func (f *fakeProg) SetIngressPolicy(enabled, defaultDeny bool, denyAction uint8) error {
+	if f.policyErr != nil {
+		return f.policyErr
+	}
 	f.enabled, f.defaultDeny, f.denyAction = enabled, defaultDeny, denyAction
 	return nil
 }
@@ -181,6 +188,33 @@ type fakeDeviceOps struct {
 	deleted   []string
 	// noUnreachable is the noUnreachableDefault each create passed, by name.
 	noUnreachable map[string]bool
+	// members is the record RecordedMembers reports, by device.
+	members map[string][]string
+}
+
+func (f *fakeDeviceOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return cloneMembers(f.members), nil
+}
+
+// recordMembers adds members to a fake's record of device, as the mechanics
+// layer merges a request into it.
+func recordMembers(rec *map[string][]string, device string, members ...string) {
+	if *rec == nil {
+		*rec = map[string][]string{}
+	}
+	for _, mb := range members {
+		if !slices.Contains((*rec)[device], mb) {
+			(*rec)[device] = append((*rec)[device], mb)
+		}
+	}
+}
+
+func cloneMembers(rec map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(rec))
+	for device, members := range rec {
+		out[device] = slices.Clone(members)
+	}
+	return out
 }
 
 func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string, l3mdev *bool, noUnreachable bool) (uint32, error) {
@@ -192,6 +226,7 @@ func (f *fakeDeviceOps) CreateVrf(name string, tableID uint32, members []string,
 		f.noUnreachable = map[string]bool{}
 	}
 	f.noUnreachable[name] = noUnreachable
+	recordMembers(&f.members, name, members...)
 	if f.unsaved {
 		return f.ifindexes[name], errors.New("persist state: no space left on device")
 	}
@@ -237,6 +272,106 @@ func TestManager_CreateDevice(t *testing.T) {
 	}
 }
 
+// The facets list what the mechanics layer recorded: a create or attach
+// without members keeps those the device already had, and a member the record
+// lost is gone from the facet too.
+func TestManager_FacetsListRecordedMembers(t *testing.T) {
+	m := NewManager()
+	dev := &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}, members: map[string][]string{"vrf-a": {"eth1"}}}
+	v, err := m.CreateDevice("vrf-a", Device{TableID: 100, Members: []string{"eth2"}}, dev)
+	if err != nil {
+		t.Fatalf("CreateDevice: %v", err)
+	}
+	if got := v.Device.Members; !slices.Equal(got, []string{"eth1", "eth2"}) {
+		t.Errorf("device members = %v, want the record's [eth1 eth2]", got)
+	}
+
+	br := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}, members: map[string][]string{"br100": {"eth3", "eth4"}}}
+	if v, err = m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, br); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if got := v.Bridge.Members; !slices.Equal(got, []string{"eth3", "eth4"}) {
+		t.Errorf("bridge members = %v, want the record's [eth3 eth4]", got)
+	}
+	br.members["br100"] = []string{"eth4"}
+	if v, err = m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, br); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if got := v.Bridge.Members; !slices.Equal(got, []string{"eth4"}) {
+		t.Errorf("bridge members = %v, want [eth4]: the record lost eth3", got)
+	}
+}
+
+// movingOps is a mechanics layer for both facets whose calls change the
+// record to what after holds, as a port moving between devices does.
+type movingOps struct {
+	*fakeDeviceOps
+	*fakeBridgeOps
+	vrfs, bridges map[string][]string
+}
+
+func (o *movingOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return cloneMembers(o.vrfs), cloneMembers(o.bridges)
+}
+
+// A port that moves into one device leaves the facet of the one it was in,
+// for every call that can move it, and also when the call could not save its
+// record.
+func TestManager_MovedPortLeavesOldFacet(t *testing.T) {
+	m := NewManager()
+	ops := &movingOps{
+		fakeDeviceOps: &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}},
+		fakeBridgeOps: &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}},
+	}
+	check := func(when string, device, bridge []string) {
+		t.Helper()
+		if v, _ := m.Get("vrf-a"); !slices.Equal(v.Device.Members, device) {
+			t.Errorf("%s: device members = %v, want %v", when, v.Device.Members, device)
+		}
+		if v, _ := m.Get("evi-100"); v.Bridge != nil && !slices.Equal(v.Bridge.Members, bridge) {
+			t.Errorf("%s: bridge members = %v, want %v", when, v.Bridge.Members, bridge)
+		}
+	}
+	create := func() error {
+		_, err := m.CreateDevice("vrf-a", Device{TableID: 100}, ops)
+		return err
+	}
+	attach := func() error {
+		_, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100}, ops)
+		return err
+	}
+	set := func(device, bridge []string) {
+		ops.vrfs, ops.bridges = map[string][]string{"vrf-a": device}, map[string][]string{"br100": bridge}
+	}
+
+	set([]string{"eth1", "eth2"}, nil)
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	set([]string{"eth2"}, []string{"eth1"})
+	if err := attach(); err != nil {
+		t.Fatal(err)
+	}
+	check("attach", []string{"eth2"}, []string{"eth1"})
+	set([]string{"eth2", "eth1"}, nil)
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	check("create", []string{"eth2", "eth1"}, nil)
+	set([]string{"eth1"}, []string{"eth2"})
+	if _, err := m.AddBridgeMember("evi-100", "eth2", ops); err != nil {
+		t.Fatal(err)
+	}
+	check("member add", []string{"eth1"}, []string{"eth2"})
+
+	set(nil, []string{"eth2", "eth1"})
+	ops.fakeBridgeOps.createErr = errors.New("persist state: no space left on device")
+	if err := attach(); err == nil {
+		t.Fatal("a failing attach: want an error")
+	}
+	check("unsaved attach", nil, []string{"eth2", "eth1"})
+}
+
 // The unreachable-default opt-out reaches the mechanics layer and stays on
 // the facet; leaving it unset asks for the routes.
 func TestManager_CreateDevice_NoUnreachableDefault(t *testing.T) {
@@ -266,6 +401,20 @@ func TestManager_CreateDevice_OpsErrorLeavesNoIdentity(t *testing.T) {
 	}
 	if _, ok := m.IDForName("vrf-a"); ok {
 		t.Error("failed CreateDevice allocated an identity")
+	}
+}
+
+// A create whose device is in place but whose record was not saved returns
+// the VRF with its facet together with the error.
+func TestManager_CreateDevice_UnsavedReturnsTheVRF(t *testing.T) {
+	m := NewManager()
+	ops := &fakeDeviceOps{ifindexes: map[string]uint32{"vrf-a": 42}, unsaved: true}
+	v, err := m.CreateDevice("vrf-a", Device{TableID: 100, Members: []string{"eth1"}}, ops)
+	if err == nil {
+		t.Fatal("want the persist error")
+	}
+	if v.Name != "vrf-a" || v.ID == 0 || v.Device == nil || v.Device.Ifindex != 42 || !slices.Equal(v.Device.Members, []string{"eth1"}) {
+		t.Errorf("CreateDevice = %+v, want vrf-a with its facet (ifindex 42, [eth1])", v)
 	}
 }
 
@@ -400,8 +549,8 @@ func TestManager_Reconcile(t *testing.T) {
 }
 
 // A runtime AC whose interface is gone is skipped so it cannot block other
-// ACs; an AC that was never marked runtime (config-declared) stays fatal, as
-// does a resolve failure that says nothing about the interface.
+// ACs; a config-declared AC that has never resolved stays fatal, as does a
+// resolve failure that says nothing about the interface.
 func TestManager_Reconcile_SkipsVanishedRuntimeAC(t *testing.T) {
 	gone := func(names map[string]uint32) func(string) (uint32, error) {
 		return func(n string) (uint32, error) {
@@ -429,12 +578,700 @@ func TestManager_Reconcile_SkipsVanishedRuntimeAC(t *testing.T) {
 
 	_, _ = m.AddAC("a", AC{"cfg0", 0})
 	if err := m.Reconcile(gone(map[string]uint32{"vb0": 20, "vb1": 21}), &fakeProg{}); err == nil {
-		t.Error("an unmarked (config-declared) AC with a missing interface must stay fatal")
+		t.Error("a config-declared AC that never resolved must stay fatal")
 	}
 
 	m.RemoveAC("a", AC{"vb0", 0})
 	if m.IsRuntimeAC("a", AC{"vb0", 0}) {
 		t.Error("RemoveAC kept the runtime mark")
+	}
+}
+
+// A config-declared AC whose interface is deleted after a reconcile programmed
+// it is skipped, with one warning, so it does not fail the changes of the
+// other ACs; it takes effect again once the interface is back.
+func TestManager_Reconcile_SkipsVanishedConfigAC(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1.100": 31, "eth2": 32}}
+	core, logs := observer.New(zap.WarnLevel)
+	m := NewManager()
+	m.SetLogger(zap.New(core))
+	m.ifindexExists = k.exists
+	cfg, other := AC{"eth1.100", 0}, AC{"eth2", 0}
+	for name, ac := range map[string]AC{"a": cfg, "b": other} {
+		if _, err := m.AddAC(name, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idA, _ := m.IDForName("a")
+	idB, _ := m.IDForName("b")
+	reconcile := func(when string, want map[bpf.IngressACKey]uint32) {
+		t.Helper()
+		fp := &fakeProg{}
+		if err := m.Reconcile(k.resolve, fp); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if !maps.Equal(fp.mapping, want) || !fp.enabled {
+			t.Errorf("%s: mapping = %v, enabled %t, want %v, true", when, fp.mapping, fp.enabled, want)
+		}
+	}
+	both := map[bpf.IngressACKey]uint32{{Ifindex: 31}: idA, {Ifindex: 32}: idB}
+	reconcile("start", both)
+
+	delete(k.links, "eth1.100")
+	reconcile("deleted", map[bpf.IngressACKey]uint32{{Ifindex: 32}: idB})
+	// The kernel may give the old ifindex to another interface: the AC's is
+	// gone all the same.
+	k.links["eth9"] = 31
+	reconcile("still deleted", map[bpf.IngressACKey]uint32{{Ifindex: 32}: idB})
+	if n := logs.FilterMessageSnippet("Skipping AC of the config").Len(); n != 1 {
+		t.Errorf("%d warnings for one disappearance, want 1: %v", n, logs.All())
+	}
+	if v, _ := m.Get("a"); !slices.Equal(v.ACs, []AC{cfg}) || m.IsRuntimeAC("a", cfg) {
+		t.Errorf("ACs = %v, runtime %t, want the config AC kept as one of the config", v.ACs, m.IsRuntimeAC("a", cfg))
+	}
+
+	k.links["eth1.100"] = 33
+	reconcile("back", map[bpf.IngressACKey]uint32{{Ifindex: 33}: idA, {Ifindex: 32}: idB})
+
+	// Once removed, the AC has no past: adding it again needs the interface.
+	delete(k.links, "eth1.100")
+	m.RemoveAC("a", cfg)
+	reconcile("removed", map[bpf.IngressACKey]uint32{{Ifindex: 32}: idB})
+	if _, err := m.AddAC("a", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("re-added without its interface: %v, want ErrInterfaceGone", err)
+	}
+}
+
+// A config-declared AC whose interface still exists under another name, or
+// may, is not skipped: the port keeps receiving packets, which without its
+// entry would be classified into the global VRF.
+func TestManager_Reconcile_RenamedConfigACIsFatal(t *testing.T) {
+	busy := errors.New("EMFILE")
+	for name, tc := range map[string]struct {
+		exists func(uint32) (bool, error)
+		want   string
+	}{
+		"renamed": {func(idx uint32) (bool, error) { return idx == 31, nil }, "ifindex 31, which it had, still exists under another name"},
+		"unknown": {func(uint32) (bool, error) { return false, busy }, busy.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+			m := NewManager()
+			m.ifindexExists = tc.exists
+			if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+				t.Fatal(err)
+			}
+			k.links = map[string]uint32{"lan1": 31}
+			fp := &fakeProg{}
+			if err := m.Reconcile(k.resolve, fp); !errors.Is(err, ErrInterfaceGone) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Reconcile = %v, want ErrInterfaceGone with %q", err, tc.want)
+			}
+			if fp.mapping != nil {
+				t.Errorf("the data plane was rewritten to %v", fp.mapping)
+			}
+		})
+	}
+}
+
+// A removal that fails after the map was written is rolled back by adding the
+// AC again: it is still one whose interface was there once, so it is skipped
+// and does not fail every reconcile from then on.
+func TestManager_Reconcile_FailedPolicyWriteKeepsVanishedConfigAC(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31, "eth2": 32}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	cfg := AC{"eth1", 0}
+	for name, ac := range map[string]AC{"a": cfg, "b": {"eth2", 0}} {
+		if _, err := m.AddAC(name, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile := func(when string) {
+		t.Helper()
+		if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+			t.Errorf("%s: %v", when, err)
+		}
+	}
+	reconcile("start")
+	delete(k.links, "eth1")
+	reconcile("deleted")
+
+	failing := &fakeProg{policyErr: errors.New("map write")}
+	m.RemoveAC("a", cfg)
+	if err := m.Reconcile(k.resolve, failing); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	if _, err := m.AddAC("a", cfg); err != nil {
+		t.Fatal(err)
+	}
+	reconcile("rolled back")
+
+	// The other way round: an AC that such a reconcile added is not taken
+	// for an earlier one when it is added again.
+	k.links["eth3"] = 33
+	fresh := AC{"eth3", 0}
+	if _, err := m.AddAC("b", fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, failing); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	delete(k.links, "eth3")
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("Reconcile with a new AC without an interface = %v, want ErrInterfaceGone", err)
+	}
+}
+
+// A reconcile that moves an AC to its recreated interface and then fails on
+// the policy has changed the map: the AC's interface is the new one, so its
+// rename is seen as one.
+func TestManager_Reconcile_FailedPolicyWriteKeepsTheNewIfindex(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	k.links = map[string]uint32{"eth1": 32}
+	if err := m.Reconcile(k.resolve, &fakeProg{policyErr: errors.New("map write")}); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	k.links = map[string]uint32{"lan1": 32}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err == nil || !strings.Contains(err.Error(), "ifindex 32, which it had, still exists") {
+		t.Errorf("Reconcile after the rename = %v, want ifindex 32 found under another name", err)
+	}
+}
+
+// A deleted VRF takes the record of its ACs along: the AC of a new VRF of the
+// same name needs its interface.
+func TestManager_DeleteForgetsProgrammedACs(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	add := func() {
+		t.Helper()
+		if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add()
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, "eth1")
+	m.RemoveAC("a", AC{"eth1", 0})
+	m.Delete("a")
+	add()
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("Reconcile with the new VRF's AC = %v, want ErrInterfaceGone", err)
+	}
+}
+
+// Ports renamed while a reconcile runs: an ifindex found for one AC is not
+// taken for the next AC of the same name without asking again, so the
+// reconcile fails as it would have with the new names from the start.
+func TestManager_Reconcile_RenamedMidway(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"p": 31, "q": 32}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.CacheResolved(k.confirm)
+	for name, ac := range map[string]AC{"a": {"p", 100}, "b": {"q", 0}, "c": {"p", 200}} {
+		if _, err := m.AddAC(name, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	m.CacheResolved(func(idx uint32, n string) bool {
+		if n == "q" {
+			k.links = map[string]uint32{"q": 31, "r": 32}
+		}
+		return k.confirm(idx, n)
+	})
+	fp := &fakeProg{}
+	if err := m.Reconcile(k.resolve, fp); err == nil {
+		t.Errorf("Reconcile programmed %v over ports renamed meanwhile", fp.mapping)
+	}
+}
+
+// An interface that comes or goes between the lookups of two of its VLAN ACs
+// of the config is programmed as it is in the end for both, whether they were
+// programmed or skipped before, and nothing is warned about that is not newly
+// skipped; one that keeps changing fails the reconcile.
+func TestManager_Reconcile_InterfaceChangedMidway(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// answers are the ifindexes of the lookups in turn, 0 for none; the
+		// last one stays, or with wantErr they start over.
+		answers []uint32
+		// want is the ifindex both ACs get, 0 for none.
+		want    uint32
+		wantErr bool
+	}{
+		"came":     {answers: []uint32{0, 41}, want: 41},
+		"went":     {answers: []uint32{41, 0}},
+		"replaced": {answers: []uint32{0, 0, 41, 42}, want: 42},
+		"settles":  {answers: []uint32{41, 0, 0, 41, 0, 0}},
+		"unstable": {answers: []uint32{41, 0, 0, 41}, wantErr: true},
+	} {
+		for before, skipped := range map[string]bool{"programmed": false, "skipped": true} {
+			t.Run(name+"/"+before, func(t *testing.T) {
+				core, logs := observer.New(zap.WarnLevel)
+				m := NewManager()
+				m.SetLogger(zap.New(core))
+				m.ifindexExists = func(uint32) (bool, error) { return false, nil }
+				for vrfName, ac := range map[string]AC{"a": {"p", 100}, "c": {"p", 200}} {
+					if _, err := m.AddAC(vrfName, ac); err != nil {
+						t.Fatal(err)
+					}
+				}
+				k := &kernelNames{links: map[string]uint32{"p": 31}}
+				if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+					t.Fatal(err)
+				}
+				if skipped {
+					delete(k.links, "p")
+					if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+						t.Fatal(err)
+					}
+					logs.TakeAll()
+				}
+				answers := tc.answers
+				fp := &fakeProg{}
+				err := m.Reconcile(func(n string) (uint32, error) {
+					idx := answers[0]
+					if tc.wantErr {
+						answers = append(answers[1:len(answers):len(answers)], idx)
+					} else if len(answers) > 1 {
+						answers = answers[1:]
+					}
+					if idx == 0 {
+						return 0, fmt.Errorf("%w: %s", ErrInterfaceGone, n)
+					}
+					return idx, nil
+				}, fp)
+				if tc.wantErr {
+					if err == nil || !strings.Contains(err.Error(), "keep changing") || fp.mapping != nil || logs.Len() != 0 {
+						t.Errorf("Reconcile = %v, programmed %v, warned %v, want an error only", err, fp.mapping, logs.All())
+					}
+					return
+				}
+				want, warnings := map[bpf.IngressACKey]uint32{}, 2
+				if tc.want != 0 {
+					idA, _ := m.IDForName("a")
+					idC, _ := m.IDForName("c")
+					want[bpf.IngressACKey{Ifindex: tc.want, VlanId: 100}] = idA
+					want[bpf.IngressACKey{Ifindex: tc.want, VlanId: 200}] = idC
+					warnings = 0
+				}
+				if skipped {
+					warnings = 0
+				}
+				if err != nil || fp.mapping == nil || !maps.Equal(fp.mapping, want) {
+					t.Errorf("Reconcile = %v, programmed %v, want %v", err, fp.mapping, want)
+				}
+				if logs.Len() != warnings {
+					t.Errorf("warnings = %v, want %d", logs.All(), warnings)
+				}
+			})
+		}
+	}
+}
+
+// Runtime ACs whose interfaces go one after another while a reconcile runs
+// do not fail it. While an AC of the config is skipped, it waits for two runs
+// without one.
+func TestManager_Reconcile_RuntimeACsGoOneByOne(t *testing.T) {
+	t.Run("alone", func(t *testing.T) { testRuntimeACsGo(t, false) })
+	t.Run("with a skipped config AC", func(t *testing.T) { testRuntimeACsGo(t, true) })
+}
+
+func testRuntimeACsGo(t *testing.T, configSkipped bool) {
+	k := &kernelNames{links: map[string]uint32{"cfg0": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	if configSkipped {
+		if _, err := m.AddAC("cfg", AC{"cfg0", 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	goes := 20
+	if configSkipped {
+		goes = 9 // a tenth run gives what the ninth gave
+	}
+	var names []string
+	for i := range goes {
+		name := fmt.Sprintf("vb%d", i)
+		names = append(names, name)
+		k.links[name] = uint32(100 + i)
+		if _, err := m.AddAC("a", AC{name, 0}); err != nil {
+			t.Fatal(err)
+		}
+		m.MarkRuntimeAC("a", AC{name, 0}, true)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, "cfg0")
+	delete(k.links, names[0])
+	gone := 0
+	if err := m.Reconcile(func(n string) (uint32, error) {
+		if n == names[0] && gone+1 < len(names) {
+			gone++
+			defer delete(k.links, names[gone])
+		}
+		return k.resolve(n)
+	}, &fakeProg{}); err != nil {
+		t.Errorf("Reconcile while pods go: %v", err)
+	}
+	if v, _ := m.Get("a"); configSkipped && len(v.ACs) != 0 {
+		t.Errorf("ACs = %v, want none: the runs that count saw every pod gone", v.ACs)
+	}
+}
+
+// A runtime port that goes, or goes and comes back, during the second run of
+// a reconcile that skips an AC of the config has all of its ACs in the map or
+// none, and an AC the API adds on it needs it to be there in the end.
+func TestManager_Reconcile_RuntimePortChangesInTheSecondRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// answers are the ifindexes of p's lookups in turn, 0 for none; the
+		// last one stays.
+		answers []uint32
+		fresh   bool
+		want    int
+	}{
+		"recreated":       {answers: []uint32{3, 3, 0, 3}, want: 2},
+		"gone":            {answers: []uint32{3, 3, 3, 0}, want: 0},
+		"gone, new on it": {answers: []uint32{3, 3, 3, 0}, fresh: true, want: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"cfg0": 31, "p": 3}}
+			m := NewManager()
+			m.ifindexExists = k.exists
+			old, other := AC{"p", 100}, AC{"p", 0}
+			for _, e := range []struct {
+				vrf string
+				ac  AC
+			}{{"cfg", AC{"cfg0", 0}}, {"z", old}} {
+				if _, err := m.AddAC(e.vrf, e.ac); err != nil {
+					t.Fatal(err)
+				}
+			}
+			add := func() {
+				t.Helper()
+				if _, err := m.AddAC("a", other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.fresh {
+				add()
+			}
+			if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+				t.Fatal(err)
+			}
+			m.MarkRuntimeAC("z", old, false)
+			if tc.fresh {
+				add()
+			} else {
+				m.MarkRuntimeAC("a", other, false)
+			}
+			delete(k.links, "cfg0")
+			answers := tc.answers
+			fp := &fakeProg{}
+			err := m.Reconcile(func(n string) (uint32, error) {
+				if n == "p" {
+					delete(k.links, "p")
+					if answers[0] != 0 {
+						k.links["p"] = answers[0]
+					}
+					if len(answers) > 1 {
+						answers = answers[1:]
+					}
+				}
+				return k.resolve(n)
+			}, fp)
+			if tc.want < 0 {
+				if !errors.Is(err, ErrInterfaceGone) || !strings.Contains(err.Error(), `resolve "p"`) {
+					t.Errorf("Reconcile = %v, programmed %v, want ErrInterfaceGone for p", err, fp.mapping)
+				}
+				return
+			}
+			if err != nil || len(fp.mapping) != tc.want {
+				t.Errorf("Reconcile = %v, programmed %v, want %d ACs", err, fp.mapping, tc.want)
+			}
+		})
+	}
+}
+
+// A name that moves to a live port after it was found gone is not skipped:
+// the port it moved to is in the map, or the two names of one port fail the
+// reconcile.
+func TestManager_Reconcile_NameMovesAfterItWasGone(t *testing.T) {
+	t.Run("programmed", func(t *testing.T) { testNameMoves(t, false) })
+	t.Run("skipped", func(t *testing.T) { testNameMoves(t, true) })
+}
+
+// testNameMoves starts from p programmed, or already skipped.
+func testNameMoves(t *testing.T, skipped bool) {
+	for name, tc := range map[string]struct {
+		vrfOfQ string
+		// moved are the names once p was looked up.
+		moved map[string]uint32
+		want  []uint32
+	}{
+		"q renamed to p, another to q": {vrfOfQ: "a", moved: map[string]uint32{"p": 32, "q": 33}, want: []uint32{32, 33}},
+		"q gets the altname p":         {vrfOfQ: "b", moved: map[string]uint32{"p": 32, "q": 32}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"p": 31, "q": 32}}
+			m := NewManager()
+			m.ifindexExists = k.exists
+			for _, e := range []struct {
+				vrf string
+				ac  AC
+			}{{"a", AC{"p", 0}}, {tc.vrfOfQ, AC{"q", 0}}} {
+				if _, err := m.AddAC(e.vrf, e.ac); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+				t.Fatal(err)
+			}
+			delete(k.links, "p")
+			if skipped {
+				if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fp := &fakeProg{}
+			err := m.Reconcile(func(n string) (uint32, error) {
+				idx, err := k.resolve(n)
+				if n == "p" {
+					k.links = tc.moved
+				}
+				return idx, err
+			}, fp)
+			if tc.want == nil {
+				if err == nil || !strings.Contains(err.Error(), "already claimed") {
+					t.Errorf("Reconcile = %v, programmed %v, want one port in two VRFs refused", err, fp.mapping)
+				}
+				return
+			}
+			if err != nil || len(fp.mapping) != len(tc.want) {
+				t.Fatalf("Reconcile = %v, programmed %v, want ifindexes %v", err, fp.mapping, tc.want)
+			}
+			for _, idx := range tc.want {
+				if _, ok := fp.mapping[bpf.IngressACKey{Ifindex: idx}]; !ok {
+					t.Errorf("programmed %v, want ifindexes %v", fp.mapping, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// The port checks follow the map, not the names: a port renamed to the name
+// of another VRF's skipped AC is covered by its own AC, and one whose AC a
+// removal took out of the map is not, also when that removal was rolled back
+// in memory.
+func TestPortChecksFollowTheMap(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"p": 31, "q": 32}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.SetTablesClosed(true)
+	for name, ac := range map[string]AC{"b": {"p", 0}, "a": {"q", 0}} {
+		if _, err := m.AddAC(name, ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, "p")
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	k.links = map[string]uint32{"p": 32}
+	links := Links{
+		5:  {Name: "a", IsVrf: true, VrfTable: 100},
+		32: {Name: "p", Master: 5, XDP: true},
+	}
+	if got := m.MembersWithoutAC(links, ""); len(got) != 0 {
+		t.Errorf("members = %v, want none: ifindex 32 is in the map", got)
+	}
+
+	m.RemoveAC("a", AC{"q", 0})
+	m.RemoveAC("b", AC{"p", 0})
+	if err := m.Reconcile(k.resolve, &fakeProg{policyErr: errors.New("map write")}); err == nil {
+		t.Fatal("Reconcile succeeded without the policy write")
+	}
+	if _, err := m.AddAC("a", AC{"q", 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Fatalf("Reconcile with q renamed = %v, want ErrInterfaceGone", err)
+	}
+	links[32] = LinkInfo{Name: "q", Master: 5, XDP: true} // renamed back since
+	if got := m.SIDPortsWithoutAC(links); len(got) != 1 {
+		t.Errorf("ports = %v, want the one no longer in the map", got)
+	}
+	if got := m.MembersWithoutAC(links, ""); len(got) != 1 {
+		t.Errorf("members = %v, want the one no longer in the map", got)
+	}
+}
+
+// A reconcile that fails to write the map leaves the AC on the port it had:
+// the one recreated under its name is not covered.
+func TestSIDPortsWithoutAC_AfterAFailedMapWrite(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.CacheResolved(k.confirm)
+	if _, err := m.AddAC("a", AC{"eth1", 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(k.links, "eth1")
+	failed := errors.New("map write")
+	if err := m.Reconcile(k.resolve, &fakeProg{err: failed}); !errors.Is(err, failed) {
+		t.Fatalf("Reconcile = %v, want the failed map write", err)
+	}
+	if _, kept := m.ingressMapping()[bpf.IngressACKey{Ifindex: 31}]; !kept {
+		t.Error("the mapping of before the failed write was dropped")
+	}
+	got := m.SIDPortsWithoutAC(Links{
+		5:  {Name: "a", IsVrf: true, VrfTable: 100},
+		32: {Name: "eth1", Master: 5, XDP: true},
+	})
+	if len(got) != 1 || got[0].Interface != "eth1" {
+		t.Errorf("ports = %v, want eth1", got)
+	}
+}
+
+// A VLAN member recreated under its trunk's name is reported until a
+// reconcile programs its skipped AC.
+func TestMembersWithoutAC_SkippedACDoesNotCover(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"trunk": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	m.SetTablesClosed(true)
+	want := AC{"trunk", 100}
+	if _, err := m.AddAC("a", want); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile := func() {
+		t.Helper()
+		if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	delete(k.links, "trunk")
+	reconcile()
+	k.links["trunk"] = 32
+	links := Links{
+		5:  {Name: "a", IsVrf: true, VrfTable: 100},
+		32: {Name: "trunk", XDP: true},
+		33: {Name: "trunk.100", Master: 5, VLANOf: 32, VLANID: 100},
+	}
+	if got := m.MembersWithoutAC(links, ""); len(got) != 1 || got[0].AC != want {
+		t.Errorf("members before the reconcile = %v, want %v", got, want)
+	}
+	reconcile()
+	if got := m.MembersWithoutAC(links, ""); len(got) != 0 {
+		t.Errorf("members after the reconcile = %v, want none", got)
+	}
+}
+
+// A port recreated under the name of a skipped AC is reported as one without
+// an AC until a reconcile programs it, for an AC of the config and of the API.
+func TestSIDPortsWithoutAC_SkippedACDoesNotCover(t *testing.T) {
+	for name, runtime := range map[string]bool{"config": false, "runtime": true} {
+		t.Run(name, func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+			m := NewManager()
+			m.ifindexExists = k.exists
+			m.CacheResolved(k.confirm)
+			ac := AC{"eth1", 0}
+			if _, err := m.AddAC("a", ac); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.SetDevice("a", Device{TableID: 100}); err != nil {
+				t.Fatal(err)
+			}
+			reconcile := func() {
+				t.Helper()
+				if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reconcile()
+			if runtime {
+				m.MarkRuntimeAC("a", ac, false)
+			}
+			delete(k.links, "eth1")
+			reconcile()
+			k.links["eth1"] = 32
+			links := Links{
+				5:  {Name: "a", IsVrf: true, VrfTable: 100},
+				32: {Name: "eth1", Master: 5, XDP: true},
+			}
+			if got := m.SIDPortsWithoutAC(links); len(got) != 1 || got[0].Interface != "eth1" {
+				t.Errorf("ports before the reconcile = %v, want eth1", got)
+			}
+			reconcile()
+			if got := m.SIDPortsWithoutAC(links); len(got) != 0 {
+				t.Errorf("ports after the reconcile = %v, want none", got)
+			}
+		})
+	}
+}
+
+// An AC that went with its interface is a new one when it is added again: it
+// needs its interface.
+func TestManager_Reconcile_ACGoneWithInterfaceIsForgotten(t *testing.T) {
+	k := &kernelNames{links: map[string]uint32{"vb0": 31}}
+	m := NewManager()
+	m.ifindexExists = k.exists
+	ac := AC{"vb0", 0}
+	if _, err := m.AddAC("a", ac); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	m.MarkRuntimeAC("a", ac, true)
+	delete(k.links, "vb0")
+	if err := m.Reconcile(k.resolve, &fakeProg{}); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := m.Get("a"); len(v.ACs) != 0 {
+		t.Fatalf("ACs = %v, want none", v.ACs)
+	}
+	if _, err := m.AddAC("a", ac); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reconcile(k.resolve, &fakeProg{}); !errors.Is(err, ErrInterfaceGone) {
+		t.Errorf("added again without its interface: %v, want ErrInterfaceGone", err)
 	}
 }
 
@@ -477,6 +1314,12 @@ type fakeBridgeOps struct {
 	deleted   []string
 	memberErr error
 	memberOps []string
+	// members is the record RecordedMembers reports, by bridge.
+	members map[string][]string
+}
+
+func (f *fakeBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) {
+	return nil, cloneMembers(f.members)
 }
 
 func (f *fakeBridgeOps) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {
@@ -488,6 +1331,7 @@ func (f *fakeBridgeOps) CreateBridge(name string, bdID uint16, members []string,
 		f.owners = map[string]string{}
 	}
 	f.owners[name] = ownerVRF
+	recordMembers(&f.members, name, members...)
 	return f.ifindexes[name], nil
 }
 
@@ -501,6 +1345,7 @@ func (f *fakeBridgeOps) AddBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	f.memberOps = append(f.memberOps, "add:"+bridge+":"+member)
+	recordMembers(&f.members, bridge, member)
 	return nil
 }
 
@@ -509,6 +1354,9 @@ func (f *fakeBridgeOps) RemoveBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	f.memberOps = append(f.memberOps, "remove:"+bridge+":"+member)
+	if members, ok := f.members[bridge]; ok {
+		f.members[bridge] = slices.DeleteFunc(members, func(n string) bool { return n == member })
+	}
 	return nil
 }
 
@@ -569,6 +1417,41 @@ func TestManager_BridgeMembers(t *testing.T) {
 	mustEnsure(t, m, "no-bridge")
 	if _, err := m.AddBridgeMember("no-bridge", "veth3", ops); err == nil {
 		t.Error("VRF without a bridge facet: want error")
+	}
+}
+
+// When DeleteBridge removes the mechanics record in memory before its state
+// save fails, the VRF still carries the bridge facet. A subsequent member
+// remove succeeds with no record for syncMembers to read, and must still drop
+// the member from the facet so callers and VrfShow see the removal.
+func TestManager_RemoveBridgeMemberWithoutRecord(t *testing.T) {
+	m := NewManager()
+	ops := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}}
+	if _, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100, Members: []string{"eth1", "eth2"}}, ops); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	delete(ops.members, "br100")
+
+	v, err := m.RemoveBridgeMember("evi-100", "eth1", ops)
+	if err != nil {
+		t.Fatalf("RemoveBridgeMember(eth1): %v", err)
+	}
+	if !slices.Equal(v.Bridge.Members, []string{"eth2"}) {
+		t.Errorf("response members = %v, want [eth2]", v.Bridge.Members)
+	}
+	if got, _ := m.Get("evi-100"); !slices.Equal(got.Bridge.Members, []string{"eth2"}) {
+		t.Errorf("stored members = %v, want [eth2]", got.Bridge.Members)
+	}
+
+	v, err = m.RemoveBridgeMember("evi-100", "eth2", ops)
+	if err != nil {
+		t.Fatalf("RemoveBridgeMember(eth2): %v", err)
+	}
+	if len(v.Bridge.Members) != 0 {
+		t.Errorf("response members after removing last = %v, want empty", v.Bridge.Members)
+	}
+	if got, _ := m.Get("evi-100"); len(got.Bridge.Members) != 0 {
+		t.Errorf("stored members after removing last = %v, want empty", got.Bridge.Members)
 	}
 }
 

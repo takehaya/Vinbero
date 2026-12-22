@@ -21,6 +21,7 @@ type fakeAllocator struct {
 	next     int
 	released []netip.Addr
 	failOn   string // locator whose allocation fails
+	base     string // address the SIDs are numbered from, instead of fd00:<n>::
 }
 
 func (f *fakeAllocator) AllocateSID(locatorName string, _ *uint32) (netip.Addr, locator.Binding, error) {
@@ -33,6 +34,9 @@ func (f *fakeAllocator) AllocateSID(locatorName string, _ *uint32) (netip.Addr, 
 	// One address space per locator name, so a move between locators is a
 	// visibly different address.
 	sid := netip.MustParseAddr(fmt.Sprintf("fd00:%s::%d", locatorSuffix(locatorName), f.next))
+	if f.base != "" {
+		sid = netip.MustParseAddr(fmt.Sprintf("%s%d", f.base, f.next))
+	}
 	return sid, locator.Binding{LocatorName: locatorName}, nil
 }
 

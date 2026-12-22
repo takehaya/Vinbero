@@ -87,7 +87,7 @@
 // hdr_type: struct iphdr or struct ipv6hdr.
 // Per-branch bounds checks with constant l3_off for BPF verifier.
 #define HEADEND_BODY(fn_name, hdr_type)                                       \
-    struct tailcall_ctx *tctx = tailcall_ctx_read();                          \
+    struct tailcall_ctx *tctx = tailcall_ctx_read_headend();                  \
     if (!tctx) TAILCALL_RETURN(ctx,XDP_DROP);                                \
     TAILCALL_BOUND_L3OFF(tctx, l3_off);                                      \
     void *data = (void *)(long)ctx->data;                                    \

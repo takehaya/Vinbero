@@ -71,9 +71,9 @@ func (r *groupRefusal) state() (reason string, stopped bool) {
 	return r.reason, r.stopped
 }
 
-// dropRefusal forgets name's record after a successful unregister,
-// running or unrestored: the name's outputs are gone, so is what it
-// showed about them.
+// dropRefusal forgets name's record once the plugin has left
+// (releaseReservations): nothing shows it any more, and it would keep the
+// last instance in memory.
 func (m *Manager) dropRefusal(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

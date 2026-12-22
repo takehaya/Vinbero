@@ -83,11 +83,13 @@ func (p *ManagedVrfPolicy) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ManagedServiceSID is one auto-advertise service SID and the VRF it was
-// minted for. Behavior is "End.DT4" or "End.DT6".
+// ManagedServiceSID is one auto-advertise service SID and the VRF or bridge
+// domain it was minted for. Behavior is "End.DT4", "End.DT6", "End.DT2", or
+// "End.DT2M". L3 records set VRF; EVPN records set BdID (and VRF when known).
 type ManagedServiceSID struct {
 	SID      string `json:"sid"`
-	VRF      string `json:"vrf"`
+	VRF      string `json:"vrf,omitempty"`
+	BdID     uint16 `json:"bd_id,omitempty"`
 	Behavior string `json:"behavior"`
 }
 

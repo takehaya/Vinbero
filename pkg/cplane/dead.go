@@ -21,10 +21,20 @@ import "go.uber.org/zap"
 // owed. A failure is logged once and shown as cleanup pending until a
 // retry succeeds.
 func (p *PluginOps) cleanupDead() error {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	return p.cleanupDeadLocked()
+}
+
+// cleanupDeadLocked is cleanupDead for a caller that holds applyMu. The
+// worker and the sweeper both retry, so the state is read and the success
+// recorded under one hold of it: a second removal after one that succeeded
+// could fail and leave cleanup pending on a plugin whose removal is over.
+func (p *PluginOps) cleanupDeadLocked() error {
 	if p.generation() != genDeadRemoving {
 		return nil
 	}
-	if err := p.cleanupInput(); err != nil {
+	if err := p.cleanupInputLocked(); err != nil {
 		p.mu.Lock()
 		said := p.deadCleanupFailed
 		p.deadCleanupFailed = true
@@ -35,22 +45,18 @@ func (p *PluginOps) cleanupDead() error {
 		}
 		return err
 	}
-	p.finishDeadCleanup()
+	p.finishDeadCleanupLocked()
 	return nil
 }
 
-// finishDeadCleanup runs once the removal fully succeeded, as Flush ends
+// finishDeadCleanupLocked runs once the removal fully succeeded, as Flush ends
 // the groups states only when it succeeded. What the output state said
 // about the stopped instance's groups no longer applies, and the owner's
-// leases go with its state, as in Flush.
-func (p *PluginOps) finishDeadCleanup() {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
+// leases go with its state, as in Flush. The caller holds applyMu and read
+// the state under it, so the plugin was not taken over meanwhile.
+func (p *PluginOps) finishDeadCleanupLocked() {
 	p.mu.Lock()
-	if !p.moveLocked(genDeadRemoved) {
-		p.mu.Unlock()
-		return // taken over meanwhile; the new owner flushes
-	}
+	p.moveLocked(genDeadRemoved)
 	p.clearGroupsLocked()
 	p.endGroupStateLocked()
 	p.outputFailure = ""

@@ -7,7 +7,8 @@ import (
 // SidHeldForInstall tells, before an install of id by owner at prefix, what
 // the holds there decide, as planSidInstall will: true when prefix itself is
 // held and its row names this install (the install takes it back), the
-// SIDHeldError of a hold of another identity at prefix or covering it, and
+// SIDHeldError of a hold of another identity at prefix or covering it, or of
+// a held entry an earlier version left under the IPv4 bytes of prefix, and
 // false when no hold decides. Live entries are the caller's to check.
 func (m *MapOperations) SidHeldForInstall(prefix string, owner OwnerTag, id sidhold.Identity) (bool, error) {
 	key, err := buildLpmKeyV6(prefix)
@@ -33,6 +34,9 @@ func (m *MapOperations) SidHeldForInstall(prefix string, owner OwnerTag, id sidh
 		if !hasRow || !p.named || !row.names(p.row) {
 			return false, m.heldError(key, row, hasRow)
 		}
+	}
+	if err := m.refuseHeldSidAlias(key); err != nil {
+		return false, err
 	}
 	if err := m.coveringHold(key, p); err != nil {
 		return false, err

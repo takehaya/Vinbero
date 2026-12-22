@@ -17,7 +17,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
-	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
@@ -85,7 +84,7 @@ func TestE2E_EVPNRT2ToFdbAndBdPeer(t *testing.T) {
 		t.Fatalf("vrf bind: %v", err)
 	}
 	applier := apply.NewApplier(mapOps, locMgr, vm,
-		fib.NewKernelInjector(), "LOC1", 65002, zap.NewNop())
+		noFIB{}, "LOC1", 65002, zap.NewNop())
 
 	// Vinbero PE (PE2): the code under test.
 	pe2 := gobgp.NewSession(zap.NewNop())
@@ -238,7 +237,7 @@ func TestE2E_EVPNRT3ToBdPeer(t *testing.T) {
 		t.Fatalf("vrf bind: %v", err)
 	}
 	applier := apply.NewApplier(mapOps, locMgr, vm,
-		fib.NewKernelInjector(), "LOC1", 65002, zap.NewNop())
+		noFIB{}, "LOC1", 65002, zap.NewNop())
 
 	pe2 := gobgp.NewSession(zap.NewNop())
 	if err := pe2.Start(ctx, bgp.GlobalConfig{
@@ -375,7 +374,7 @@ func TestE2E_EVPNReplayRescuesEarlyRoute(t *testing.T) {
 		t.Fatalf("vrf bind: %v", err)
 	}
 	applier := apply.NewApplier(mapOps, locMgr, vm,
-		fib.NewKernelInjector(), "LOC1", 65002, zap.NewNop())
+		noFIB{}, "LOC1", 65002, zap.NewNop())
 
 	pe2 := gobgp.NewSession(zap.NewNop())
 	if err := pe2.Start(ctx, bgp.GlobalConfig{

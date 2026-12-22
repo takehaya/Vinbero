@@ -12,7 +12,7 @@ import (
 // the plugin's worker, which may be inside a long call.
 type sweeper struct {
 	kick      chan struct{}
-	fence     chan chan struct{}
+	fence     chan chan bool
 	stop      chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
@@ -23,7 +23,7 @@ type sweeper struct {
 func startSweeper(sweep func() time.Duration) *sweeper {
 	s := &sweeper{
 		kick:  make(chan struct{}, 1),
-		fence: make(chan chan struct{}),
+		fence: make(chan chan bool),
 		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
@@ -40,8 +40,8 @@ func (s *sweeper) run(sweep func() time.Duration) {
 		select {
 		case <-s.stop:
 			return
-		case done := <-s.fence:
-			close(done)
+		case idle := <-s.fence:
+			idle <- len(s.kick) == 0
 			continue
 		case <-s.kick:
 		case <-timer.C:
@@ -54,17 +54,17 @@ func (s *sweeper) run(sweep func() time.Duration) {
 }
 
 // waitIdle blocks until any queued wake and in-flight sweep have finished
-// and the sweeper is parked at its select loop.
+// and the sweeper is parked at its select loop, which answers the fence
+// between sweeps and says whether a wake is queued.
 func (s *sweeper) waitIdle() {
 	for {
-		done := make(chan struct{})
+		idle := make(chan bool, 1)
 		select {
-		case s.fence <- done:
-			<-done
+		case s.fence <- idle:
+			if <-idle {
+				return
+			}
 		case <-s.done:
-			return
-		}
-		if len(s.kick) == 0 {
 			return
 		}
 	}
@@ -149,14 +149,12 @@ func (p *PluginOps) removeUnshownSources() {
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	gen, open := t.published()
+	unshown, gen, open := t.published(p.groups.groups)
 	if !open {
 		return
 	}
-	for key, g := range p.groups.groups {
-		if len(g.sources) > 0 && !t.live(g.sources, g.context) {
-			p.groups.condemn(key, gen)
-		}
+	for _, key := range unshown {
+		p.groups.condemn(key, gen)
 	}
 	err := p.removeCondemnedLocked()
 	t.noteRemoval(time.Now(), len(p.groups.condemned), err)

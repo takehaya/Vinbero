@@ -70,14 +70,32 @@ func deadSetup(t *testing.T, backend string) (*Manager, *fakeSource, *fakeHeaden
 	return m, src, ops, sids, p
 }
 
+// onWorker runs f on the plugin's worker and waits for it. A failed guest
+// call is handled there (worker.run), so nothing the worker does -- a
+// batch, its retry timer -- can land in the middle of it.
+func onWorker(t *testing.T, p *plugin, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	if !p.worker.submitBarrier(func() {
+		defer close(done)
+		f()
+	}) {
+		t.Fatal("the worker is stopped")
+	}
+	<-done
+}
+
 // kill makes the host give up restarting the plugin, as its last failed
-// call does.
+// call does. The limit is set in the same step as the failure: a batch
+// handled in between would reset the count.
 func kill(t *testing.T, m *Manager, p *plugin) {
 	t.Helper()
-	m.mu.Lock()
-	p.restarts = maxRestarts
-	m.mu.Unlock()
-	m.instanceFailed(p, errors.New("injected failure"))
+	onWorker(t, p, func() {
+		m.mu.Lock()
+		p.restarts = maxRestarts
+		m.mu.Unlock()
+		p.worker.onFail(errors.New("injected failure"))
+	})
 	if st, _ := m.StatsFor(p.name); !st.Dead {
 		t.Fatal("the plugin was not stopped")
 	}
@@ -127,7 +145,7 @@ func TestDeadPluginLeavesNothing(t *testing.T) {
 					m.mu.Lock()
 					p.reg.Module, p.reg.NativeVersion = []byte("not a module"), "invalid"
 					m.mu.Unlock()
-					m.instanceFailed(p, errors.New("injected failure"))
+					onWorker(t, p, func() { p.worker.onFail(errors.New("injected failure")) })
 				} else {
 					kill(t, m, p)
 				}
@@ -234,7 +252,7 @@ func TestDeadPluginCannotApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.die()
+	p.die("")
 	if err := p.cleanupDead(); err != nil {
 		t.Fatal(err)
 	}
