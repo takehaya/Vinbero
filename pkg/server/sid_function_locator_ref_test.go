@@ -352,10 +352,17 @@ func TestDeleteLocatorGuarded_UsidPrefixTrigger(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.deleteOneSidFunction("fd00:aaaa:b002::/48") })
 
-	if err := s.DeleteLocatorGuarded("loc1", false); err == nil ||
-		!strings.Contains(err.Error(), "is the trigger of SID entry") {
-		t.Fatalf("unforced delete: err = %v, want trigger-reference refusal", err)
+	// The refusal names the bindings too: they block the delete as well.
+	bound, _, err := mgr.AllocateSID("loc1", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := s.DeleteLocatorGuarded("loc1", false); err == nil ||
+		!strings.Contains(err.Error(), "is the trigger of SID entry") ||
+		!strings.Contains(err.Error(), "1 active bindings: "+bound.String()) {
+		t.Fatalf("unforced delete: err = %v, want trigger-reference refusal that lists %s", err, bound)
+	}
+	mgr.ReleaseSID(bound)
 	if err := s.deleteOneSidFunction("fd00:aaaa:b002::/48"); err != nil {
 		t.Fatalf("delete the entry: %v", err)
 	}

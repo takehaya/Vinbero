@@ -203,6 +203,33 @@ func TestLocalSIDArgumentPersistenceAndCorruptReject(t *testing.T) {
 	}
 }
 
+// A record whose locator is IPv4-mapped, which an earlier version accepted,
+// still loads: the daemon would otherwise not start, even without BGP.
+func TestSIDInventoryLoadsAnIPv4MappedLocator(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc := locator.Locator{
+		Name: "mapped", Prefix: netip.MustParsePrefix("::ffff:10.0.0.0/112"),
+		BlockLen: 96, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorClassic,
+		FunctionAutoStart: 1, FunctionAutoEnd: 9,
+	}
+	payload, err := json.Marshal(sidInventory{
+		Version: sidInventoryVersion,
+		Records: []sidRecord{{Plugin: "old", Name: "s", SID: netip.MustParseAddr("::ffff:10.0.0.5"), Locator: loc, Function: 5, Slot: 33}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.sids.path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReserveStoredLocalSIDs(store, locator.NewManager()); err != nil {
+		t.Errorf("stored SID of an IPv4-mapped locator: %v", err)
+	}
+}
+
 func TestLocalSIDArgumentAdvertisementCoBinding(t *testing.T) {
 	locMgr := argumentTestLocators(t)
 	sidOps := newFakeSIDOps()

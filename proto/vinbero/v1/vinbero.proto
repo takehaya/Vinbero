@@ -33,12 +33,17 @@ service SidFunctionService {
 //   - uT (END_UT): trigger_prefix (/48) + vrf_name (required; shift-and-forward in the VRF table)
 //   - End.T(REP) (END_T_REPLACE): trigger_prefix (block + C-SID) + usid_block_len + vrf_name (required; REPLACE walk in the VRF table)
 //   - End.DT2: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
-//   - End.DX2: oif (direct L2 output to specific interface)
+//   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
-//   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding)
-//   - End/End.X/End.T: basic SRv6 transit, no extra fields needed
+//   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
+//     1 to 9 segments and H_INSERT or H_INSERT_RED, End.B6.Encaps 1 to 10 segments and
+//     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS; End.B6.Encaps
+//     requires src_addr, the IPv6 source of the outer header, which End.B6 does not use)
+//   - End.X: nexthop (required, an IPv6 address)
+//   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
+//   - End/End.T: basic SRv6 transit, no extra fields needed
 message SidFunction {
-  Srv6LocalAction action = 1; // Endpoint function type
+  Srv6LocalAction action = 1; // Endpoint function type: a behavior with a data-plane program (not UNSPECIFIED, END_BM, END_S or END_BPF) or a plugin slot (32..63)
   string trigger_prefix = 2; // IPv6 CIDR that activates this SID (e.g., "fc00:1::1/128")
   string src_addr = 3; // Source address for encapsulation
   string dst_addr = 4; // Destination address override
@@ -46,18 +51,18 @@ message SidFunction {
   Srv6LocalFlavor flavor = 6; // SRv6 flavor: PSP, USP, USD
   uint32 arg_src_offset = 7; // Bit offset for source in SID Args
   uint32 arg_dst_offset = 8; // Bit offset for destination in SID Args
-  uint32 oif = 9; // Output interface index (End.DX2: direct L2 output)
+  uint32 oif = 9; // Output interface index (End.DX2: direct L2 output, required)
   string vrf_name = 10; // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
   uint32 bd_id = 11; // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
   string bridge_name = 12; // Bridge device name (End.DT2: redirect target on FDB miss)
-  repeated string segments = 13; // Policy segment list (End.B6/End.B6.Encaps)
-  Srv6HeadendBehavior headend_mode = 14; // Policy mode: H_INSERT, H_ENCAPS, etc. (End.B6)
+  repeated string segments = 13; // Policy segment list (End.B6/End.B6.Encaps), IPv6 addresses other than ::
+  Srv6HeadendBehavior headend_mode = 14; // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
   uint32 args_offset = 15; // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
   string gtp_v4_src_addr = 16; // GTP4 outer IPv4 source address (End.M.GTP4.E)
   uint32 table_id = 17; // VLAN table ID (End.DX2V: VLAN cross-connect scope)
-  bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST)
-  string plugin_aux_json = 19; // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw.
-  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase.
+  bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
+  string plugin_aux_json = 19; // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw. Requires a plugin action, like plugin_aux_raw.
+  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase. Get / List report it only for an index the SID's plugin slot owns (see aux_index).
 
   // Allocate the SID from a registered locator pool. Mutually exclusive
   // with trigger_prefix: requests that set both fields are rejected with
@@ -130,6 +135,17 @@ message SidFunction {
   // block must leave room for the Argument (NEXT) or C-SID and index
   // (REPLACE). Rejected on every other action.
   optional string target_block = 31;
+
+  // Output only (Get / List): the sid_aux_map index of this SID's aux,
+  // whoever owns it, 0 when it has none. plugin_aux_index is reported
+  // only for an index the SID's plugin slot owns (one PluginAuxAlloc
+  // returned); an index the daemon allocated (plugin_aux_raw /
+  // plugin_aux_json, a built-in aux, a control-plane plugin's aux) shows
+  // here alone, and a plugin SID's bytes in plugin_aux_raw. So a Get
+  // result of a SID made over this API can be created again; at a held
+  // address it counts as another request than the original when that gave
+  // the aux as JSON or with trailing zero bytes. Ignored on create.
+  uint32 aux_index = 32;
 }
 
 message SidFunctionCreateRequest {
@@ -154,6 +170,8 @@ message SidFunctionListResponse {
 }
 
 message SidFunctionGetRequest {
+  // The SID installed at exactly this prefix; a SID that only covers it,
+  // or a held address, is NotFound.
   string trigger_prefix = 1;
 }
 message SidFunctionGetResponse {
@@ -162,7 +180,9 @@ message SidFunctionGetResponse {
 
 message SidFunctionFlushRequest {
   // release_holds also ends the hold of every address an operator SID left
-  // (the flushed ones and any removed before), as SidHoldRelease does.
+  // (the flushed ones and any removed before), as SidHoldRelease does. It
+  // does so even when a SID cannot be removed; the error then gives how many
+  // holds were released.
   bool release_holds = 1;
 }
 message SidFunctionFlushResponse {

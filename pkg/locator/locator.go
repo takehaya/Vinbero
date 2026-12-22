@@ -81,10 +81,35 @@ const (
 	maxFunctionLenBits       = 32
 )
 
-// Validate checks structural invariants before the locator is registered.
+// Validate checks a locator before it is registered: its structure, and that
+// no SID it mints is IPv4-mapped. The SID API refuses to install such a SID
+// (bpf.ValidateSIDPrefix), and the data plane never sees it as a destination.
 // It does not check uniqueness or runtime conflicts -- the manager handles
 // those.
 func (l *Locator) Validate() error {
+	if err := l.ValidateStored(); err != nil {
+		return err
+	}
+	if l.mintsIPv4Mapped() {
+		return fmt.Errorf("%w: prefix %s would give IPv4-mapped SIDs", ErrInvalidLocator, l.Prefix)
+	}
+	return nil
+}
+
+// mintsIPv4Mapped reports whether some function value gives a SID in
+// ::ffff:0:0/96: any does when the prefix is inside it, and the value with
+// the bits of ::ffff:0:0 may when the prefix covers it.
+func (l *Locator) mintsIPv4Mapped() bool {
+	mapped := netip.AddrFrom4([4]byte{}).As16()
+	fn := readBits(mapped[:], uint(l.Prefix.Bits()), uint(l.FunctionLen))
+	sid, err := l.BuildSID(uint32(fn))
+	return err == nil && sid.Is4In6()
+}
+
+// ValidateStored checks the structural invariants alone, for a locator read
+// back from a state file: an earlier version registered locators that mint
+// IPv4-mapped SIDs, and one of those must not stop the daemon from starting.
+func (l *Locator) ValidateStored() error {
 	if err := l.validateNameAndPrefix(); err != nil {
 		return err
 	}

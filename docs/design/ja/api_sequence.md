@@ -421,10 +421,12 @@ sequenceDiagram
     V-->>Op: Created
 
     Note over Op,V: パケットフロー
-    Note right of V: 受信SRv6パケットのSIDがEnd.B6.Encapsにマッチ<br/>→ decap + 新しい外部ヘッダ付与<br/>→ バインドされたポリシーのsegment listで転送
+    Note right of V: 受信SRv6パケットのSIDがEnd.B6.Encapsにマッチ<br/>→ SRHを次のsegmentへ進めて宛先を更新し、パケット全体を新しい外部ヘッダで包む<br/>→ バインドされたポリシーのsegment listで転送
 ```
 
 **ユースケース:** ドメイン境界でのSRv6ポリシーの切り替え（inter-domain SRv6）
+
+作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。
 
 ---
 

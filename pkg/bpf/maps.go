@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1214,6 +1215,18 @@ func NewSidAuxPluginRaw(raw []byte) *SidAuxEntry {
 	return entry
 }
 
+// SidAuxPluginRawData returns the plugin payload of entry without its
+// trailing zero bytes (at least one byte is kept): NewSidAuxPluginRaw of the
+// result is entry again. How long the payload was written is not recorded.
+func SidAuxPluginRawData(entry *SidAuxEntry) []byte {
+	raw := (*[SidAuxPluginRawMax]byte)(unsafe.Pointer(entry))[:]
+	n := len(raw)
+	for n > 1 && raw[n-1] == 0 {
+		n--
+	}
+	return bytes.Clone(raw[:n])
+}
+
 // SidAuxPluginRawEqual reports whether entry holds exactly what
 // NewSidAuxPluginRaw(raw) writes: raw, then zeros to the end of the union.
 // The struct's == skips its blank padding, which is where most of a plugin
@@ -1506,7 +1519,7 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 	if aux == nil && *entry == heldSidEntry {
 		return ErrHeldMarkerEntry
 	}
-	key, err := buildLpmKeyV6(triggerPrefix)
+	key, err := buildInstallLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
@@ -1584,6 +1597,60 @@ func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, 
 	return SidFunctionEntry{}, false, nil
 }
 
+// refuseSidAlias refuses an install at key while the trie holds the same
+// prefix under other address bytes, which only an entry an earlier version
+// installed from an IPv4 prefix has (0.0.0.0/0 under ::/0). The write would
+// replace that entry and strand its aux and its rows, which are kept under
+// the bytes it was installed with. Caller holds sidLifecycle.
+func (m *MapOperations) refuseSidAlias(key *LpmKeyV6) error {
+	k, e, found, err := m.sidAlias(key)
+	if err != nil || !found {
+		return err
+	}
+	if e == heldSidEntry { // deleted already: the hold has to end
+		return m.heldSidAliasError(&k)
+	}
+	return fmt.Errorf("the SID installed as %s occupies %s: delete it first", lpmKeyV6ToString(&k), lpmKeyV6ToString(key))
+}
+
+// refuseHeldSidAlias is refuseSidAlias for a held entry only.
+func (m *MapOperations) refuseHeldSidAlias(key *LpmKeyV6) error {
+	k, e, found, err := m.sidAlias(key)
+	if err != nil || !found || e != heldSidEntry {
+		return err
+	}
+	return m.heldSidAliasError(&k)
+}
+
+// heldSidAliasError is the SIDHeldError of the held alias at k.
+func (m *MapOperations) heldSidAliasError(k *LpmKeyV6) error {
+	row, hasRow, err := m.sidIdentRow(k)
+	if err != nil {
+		return err
+	}
+	return m.heldError(k, row, hasRow)
+}
+
+// sidAlias finds the entry the trie holds for key's prefix under other
+// address bytes. Caller holds sidLifecycle.
+func (m *MapOperations) sidAlias(key *LpmKeyV6) (LpmKeyV6, SidFunctionEntry, bool, error) {
+	var k LpmKeyV6
+	var e SidFunctionEntry
+	if key.Prefixlen > 8*IPv4AddrLen {
+		return k, e, false, nil // an IPv4 prefix is never longer
+	}
+	iter := m.objs.SidFunctionMap.Iterate()
+	for iter.Next(&k, &e) {
+		if k.Prefixlen == key.Prefixlen && k != *key && lpmKeyCovers(&k, key) {
+			return k, e, true, nil
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return k, e, false, fmt.Errorf("scan SID function map: %w", err)
+	}
+	return k, e, false, nil
+}
+
 // releaseSupersededBuiltinAux frees the aux index an upsert left behind.
 // Plugin-owned indices are left alone: the owner check inside
 // WithOwnerLocked fails for them, and their lifecycle belongs to the
@@ -1634,7 +1701,7 @@ func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entr
 	if expectedAuxOwner == "" {
 		return fmt.Errorf("expectedAuxOwner must be non-empty")
 	}
-	key, err := buildLpmKeyV6(triggerPrefix)
+	key, err := buildInstallLpmKeyV6(triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
@@ -1848,9 +1915,13 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		}
 	}
 
-	existed, err := deleteMapKeyExisted(m.objs.SidFunctionMap, key)
-	if err != nil {
-		return false, fmt.Errorf("failed to delete SID function entry: %w", err)
+	// The trie compares only the first Prefixlen bits, so a delete of an
+	// absent key could remove another SID: 0.0.0.0/0 has the bits of ::/0.
+	existed := false
+	if exists {
+		if existed, err = deleteMapKeyExisted(m.objs.SidFunctionMap, key); err != nil {
+			return false, fmt.Errorf("failed to delete SID function entry: %w", err)
+		}
 	}
 
 	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree
@@ -2016,6 +2087,66 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 		return nil, fmt.Errorf("failed to iterate SID function map: %w", err)
 	}
 	return result, nil
+}
+
+// SidSnapshot is a SID with the aux its entry refers to, read together.
+type SidSnapshot struct {
+	Entry    SidFunctionEntry
+	Aux      *SidAuxEntry // nil when the entry has none
+	AuxOwner string       // who owns Entry.AuxIndex, see AuxIndexOwner
+}
+
+// GetSidSnapshot returns the SID installed at exactly triggerPrefix with its
+// aux; false when there is none or the address is held. Reading the aux after
+// GetSidFunctionExact could meet an index that has gone to another SID in
+// between.
+func (m *MapOperations) GetSidSnapshot(triggerPrefix string) (SidSnapshot, bool, error) {
+	key, err := buildLpmKeyV6(triggerPrefix)
+	if err != nil {
+		return SidSnapshot{}, false, err
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	entry, exists, err := m.exactSidFunctionEntry(key)
+	if err != nil || !exists || entry == heldSidEntry {
+		return SidSnapshot{}, false, err
+	}
+	return m.sidSnapshotLocked(triggerPrefix, entry), true, nil
+}
+
+// ListSidSnapshots is ListSidFunctions with each SID's aux, all read while
+// no SID changes.
+func (m *MapOperations) ListSidSnapshots() (map[string]SidSnapshot, error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	entries, err := m.ListSidFunctions()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]SidSnapshot, len(entries))
+	for prefix, entry := range entries {
+		out[prefix] = m.sidSnapshotLocked(prefix, *entry)
+	}
+	return out, nil
+}
+
+// sidSnapshotLocked reads the aux of entry. An aux that cannot be read (an
+// entry written outside the API with an index past sid_aux_map) leaves Aux
+// nil, so the SID is still reported, without its aux, and one such entry
+// does not fail a whole List.
+func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry) SidSnapshot {
+	snap := SidSnapshot{Entry: entry}
+	if entry.AuxIndex == 0 {
+		return snap
+	}
+	aux, err := m.GetSidAux(uint32(entry.AuxIndex))
+	if err != nil {
+		m.sidLog().Warn("SID reported without its aux", zap.String("prefix", prefix),
+			zap.Uint16("aux_index", entry.AuxIndex), zap.Error(err))
+		return snap
+	}
+	snap.Aux, snap.AuxOwner = aux, m.AuxIndexOwner(uint32(entry.AuxIndex))
+	return snap
 }
 
 // ===== Stats Map Operations =====
@@ -4218,9 +4349,47 @@ func buildLpmKeyV6(cidr string) (*LpmKeyV6, error) {
 	return key, nil
 }
 
+// lpmKeyV6ToString renders key in a form buildLpmKeyV6 reads back to the
+// same key. An IPv4-mapped address is written as IPv4 when the key came
+// from an IPv4 prefix (at most 32 bits) and as ::ffff:a.b.c.d otherwise,
+// since an IPv4 prefix longer than /32 does not parse.
 func lpmKeyV6ToString(key *LpmKeyV6) string {
-	ip := net.IP(key.Addr[:])
-	return fmt.Sprintf("%s/%d", ip.String(), key.Prefixlen)
+	addr := netip.AddrFrom16(key.Addr)
+	if addr.Is4In6() && key.Prefixlen <= 32 {
+		return fmt.Sprintf("%s/%d", addr.Unmap(), key.Prefixlen)
+	}
+	return fmt.Sprintf("%s/%d", addr, key.Prefixlen)
+}
+
+// ValidateSIDPrefix checks that a SID's trigger prefix is written as an
+// IPv6 prefix (or a bare IPv6 address, taken as /128). An IPv4 prefix or an
+// IPv4-mapped one is refused: its LPM key would cover IPv6 space the text
+// does not name (0.0.0.0/0 becomes ::/0, 10.0.0.0/24 and 10.1.0.0/24 both
+// become ::/24), and the data plane never sees IPv4-mapped destinations.
+func ValidateSIDPrefix(prefix string) error {
+	var addr netip.Addr
+	if p, err := netip.ParsePrefix(prefix); err == nil {
+		addr = p.Addr()
+	} else if a, aerr := netip.ParseAddr(prefix); aerr == nil {
+		addr = a
+	} else {
+		return fmt.Errorf("trigger_prefix %q is not an IPv6 prefix: %w", prefix, err)
+	}
+	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		return fmt.Errorf("trigger_prefix %q must be an IPv6 prefix that is not IPv4-mapped", prefix)
+	}
+	return nil
+}
+
+// buildInstallLpmKeyV6 is buildLpmKeyV6 for a SID being installed: the
+// prefix must pass ValidateSIDPrefix. Removal and lookup keep the lenient
+// buildLpmKeyV6 so an entry an earlier version installed from an IPv4
+// prefix can still be named and removed.
+func buildInstallLpmKeyV6(cidr string) (*LpmKeyV6, error) {
+	if err := ValidateSIDPrefix(cidr); err != nil {
+		return nil, err
+	}
+	return buildLpmKeyV6(cidr)
 }
 
 func buildHeadendL2Key(ifindex uint32, vlanID uint16) *HeadendL2Key {
@@ -4245,6 +4414,13 @@ func ParseSegments(segments []string) ([MaxSegments][IPv6AddrLen]uint8, uint8, e
 	}
 
 	for i, seg := range segments {
+		// ParseIPv6 reads "" as the zero address, which an optional field
+		// wants; an empty element of a list ("fc00::1," or "") is a mistake.
+		// "::" itself stays readable: a stored record writes the zero
+		// address that way.
+		if seg == "" {
+			return result, 0, fmt.Errorf("invalid segment %d: empty", i)
+		}
 		addr, err := ParseIPv6(seg)
 		if err != nil {
 			return result, 0, fmt.Errorf("invalid segment %d: %w", i, err)
@@ -4290,9 +4466,12 @@ func FormatIPv4Optional(addr [IPv4AddrLen]uint8) string {
 }
 
 // FormatSegments formats the segments array as a string slice
+// numSegments comes from map data, which a writer outside the API can set
+// beyond MaxSegments; only the segments the array holds are listed.
 func FormatSegments(segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) []string {
-	result := make([]string, 0, numSegments)
-	for i := uint8(0); i < numSegments; i++ {
+	n := min(int(numSegments), MaxSegments)
+	result := make([]string, 0, n)
+	for i := range n {
 		result = append(result, FormatIPv6(segments[i]))
 	}
 	return result
