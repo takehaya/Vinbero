@@ -21,7 +21,6 @@ type rt5GWTarget struct {
 
 type rt5PendingEntry struct {
 	gwIP    string
-	rts     []string
 	vrfs    []uint32
 	color   uint32
 	nextHop string
@@ -126,38 +125,20 @@ func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
 	}
 }
 
-func (s *rt5GWState) resolveForVRF(gwIP string, rt5RTs []string, vrfImports func([]string) bool) (rt5GWTarget, bool) {
-	cands := s.rt2ByIP[gwIP]
+func (a *Applier) resolveGWByVRFLocked(gwIP string) map[uint32]rt5GWTarget {
+	cands := a.rt5GW.rt2ByIP[gwIP]
 	if len(cands) == 0 {
-		return rt5GWTarget{}, false
+		return nil
 	}
-	var best rt5GWTarget
-	found := false
+	bestByVRF := make(map[uint32]rt5GWTarget)
 	for _, cand := range cands {
-		if !gwRTsCompatible(cand.rts, rt5RTs) {
-			continue
-		}
-		if vrfImports != nil && !vrfImports(cand.rts) {
-			continue
-		}
-		if !found || cand.sid < best.sid {
-			best = cand
-			found = true
+		for _, t := range a.vrfBindings.ImportTargetsForEVPNL3(cand.rts) {
+			if prev, exists := bestByVRF[t.ID]; !exists || cand.sid < prev.sid {
+				bestByVRF[t.ID] = cand
+			}
 		}
 	}
-	return best, found
-}
-
-func gwRTsCompatible(rt2RTs, rt5RTs []string) bool {
-	if len(rt5RTs) == 0 || len(rt2RTs) == 0 {
-		return len(rt5RTs) == 0 && len(rt2RTs) == 0
-	}
-	for _, rt := range rt5RTs {
-		if slices.Contains(rt2RTs, rt) {
-			return true
-		}
-	}
-	return false
+	return bestByVRF
 }
 
 func parseEVPNRT5Prefix(raw string) (bgp.Family, string, bool) {
@@ -197,15 +178,6 @@ func (a *Applier) ImportVRFsForEVPNL3(r *bgp.EVPNRoute) []uint32 {
 	}
 	vrfs, _ := a.evpnL3ImportVRFs(r.RTs, nil)
 	return vrfs
-}
-
-func (a *Applier) vrfImportsEVPNL3(vrfID uint32, rts []string) bool {
-	for _, t := range a.vrfBindings.ImportTargetsForEVPNL3(rts) {
-		if t.ID == vrfID {
-			return true
-		}
-	}
-	return false
 }
 
 func (a *Applier) logRT5Diagnostic(r *bgp.EVPNRoute, prefix string, diag vpnDiagnostic) {
@@ -300,7 +272,6 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 	gwStr := gw.Unmap().String()
 	pending := rt5PendingEntry{
 		gwIP:    gwStr,
-		rts:     slices.Clone(r.RTs),
 		vrfs:    slices.Clone(vrfs),
 		color:   r.Color,
 		nextHop: r.NextHop,
@@ -311,16 +282,18 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 			zap.String("prefix", prefix), zap.String("gw_ip", gwStr), zap.Int("limit", maxRT5PendingGW))
 		return
 	}
-	a.reconcilePendingRT5Locked(rk, &pending)
+	a.reconcilePendingRT5Locked(rk, &pending, a.resolveGWByVRFLocked(gwStr))
 }
 
-func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry) {
+func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry, bestByVRF map[uint32]rt5GWTarget) {
+	if len(bestByVRF) == 0 {
+		a.removeVPNRoute(rk, nil)
+		return
+	}
 	var resolvedVRFs []uint32
 	perVRF := make(map[uint32]*vpnPath, len(p.vrfs))
 	for _, vrfID := range p.vrfs {
-		target, ok := a.rt5GW.resolveForVRF(p.gwIP, p.rts, func(candRTs []string) bool {
-			return a.vrfImportsEVPNL3(vrfID, candRTs)
-		})
+		target, ok := bestByVRF[vrfID]
 		if !ok {
 			continue
 		}
@@ -352,9 +325,13 @@ func (a *Applier) reconcilePendingForGWLocked(gwIP string) {
 	for rk := range a.rt5GW.pendingByGW[gwIP] {
 		rks = append(rks, rk)
 	}
+	if len(rks) == 0 {
+		return
+	}
+	bestByVRF := a.resolveGWByVRFLocked(gwIP)
 	for _, rk := range rks {
 		if p, ok := a.rt5GW.pending[rk]; ok {
-			a.reconcilePendingRT5Locked(rk, p)
+			a.reconcilePendingRT5Locked(rk, p, bestByVRF)
 		}
 	}
 }

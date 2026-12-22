@@ -477,6 +477,45 @@ func TestApplier_EVPNRT5_ReplaySerializedAgainstConcurrentWithdraw(t *testing.T)
 	}
 }
 
+func TestApplier_EVPNRT5_GWIPDisjointRTsSameVRF(t *testing.T) {
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "multi-rt",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{
+				{RT: "65000:10", Direction: vrfbgp.DirectionImport},
+				{RT: "65000:20", Direction: vrfbgp.DirectionImport},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	vrfID, _ := vm.VRF().IDForName("multi-rt")
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	src := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
+
+	// RT5 carries 65000:10, RT2 carries 65000:20; both are imported by multi-rt.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:10", RTs: []string{"65000:10"},
+			Prefix: "10.90.0.0/24", GWIPAddr: "10.0.0.90", NextHop: "fd00::1",
+		},
+	})
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:20", RTs: []string{"65000:20"},
+			MAC: "02:00:00:00:00:90", IPAddr: "10.0.0.90", L3SRv6SID: "fd00:1:1:90::", NextHop: "fd00::2",
+		},
+	})
+	key := fmt.Sprintf("vrf %d 10.90.0.0/24", vrfID)
+	if fh.v4created[key] == nil {
+		t.Fatal("RT5 GW route did not resolve when RT5 and RT2 had disjoint RTs imported into the same VRF")
+	}
+}
+
 func TestApplier_EVPNRT5_GWIPPendingBoundedAt4096(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
