@@ -113,7 +113,7 @@ vinberod に接続できない、または時間内に応答が無い (停止中
 
 停止は `dataDir` ごとに数えます。L3 mode の記録の片付け (DEL、ADD の巻き戻しや前の attachment の片付け、掃除。L2 mode の command の掃除も含みます) が vinberod に届かないまま上の順で進むと、`dataDir` の `.daemon-unreachable` に停止の始まりと、最後に届かなかった時刻を書きます。成功した ADD と、vinberod から応答を得た L3 mode の片付けと L3 mode の CHECK はこの file を消します。ただし、応答を得た呼び出しを始めた後に、別の command が vinberod に届かなかったと書いていれば、そちらが新しいので消しません。CHECK は書かず、L2 mode の片付けと CHECK は書きも消しもしません。最後に届かなかった時刻から 2 秒以内に attachment の lock ([lock](#lock)) を取った command は同じ停止の中にあります。2 秒より後に lock を取った command が vinberod に届かなければ、新しい停止を数えます。同じ停止の中の command は、ADD の配線 (netlink の手順を含みます。L2 mode も同じです。bind を拒否された後の VRF の削除だけは、RPC の timeout まで待ちます) と、L3 mode の片付けの最初の試みを締切で切ります。締切まで 1 秒も無いときは 1 秒で切ります。L2 mode の片付けと、どちらの mode の CHECK も RPC を切りません。
 
-このため、止まっている (接続を拒む) vinberod では、同時に動く L3 mode の DEL も続けて来る DEL も同じ締切まで待ち、1 つずつ 10 秒待つことはありません。待つ間も、別の pod の command は進みます。同じ停止の中で締切の後に lock を取った DEL は待ちません。DEL の間が 2 秒より空けば、次の DEL は新しい停止としてまた 10 秒まで待ちます。vinberod が一度戻ってまた止まった場合は、その間に command が来なくても別の停止になります (1 つの command の実行中に戻ってまた止まった場合は同じ停止です)。lock を取ってから vinberod に届かないと分かるまでの時間 (遅い IPAM ADD など) では停止は区切れません。接続はできるのに応答しない vinberod では、各 RPC が timeout (10 秒) まで待ちます。停止の最初の L3 mode の DEL は `DeviceDetach` と `VrfAcRemove` で 20 秒かかり、その後に並んだ L3 mode の DEL は締切か 1 秒で切ります。L2 mode の DEL は 4 つの RPC で 40 秒かかります。L2 mode の片付けと CHECK は停止を書かないので、それらが 2 秒より長く待った後の command は、新しい停止として数えます。L2 mode の network だけが使う `dataDir` では停止を数えないので、どの command も RPC ごとの timeout まで待ちます。
+このため、止まっている (接続を拒む) vinberod では、同時に動く L3 mode の DEL も続けて来る DEL も同じ締切まで待ち、1 つずつ 10 秒待つことはありません。待つ間も、別の pod の command は進みます。同じ停止の中で締切の後に lock を取った DEL は待ちません。DEL の間が 2 秒より空けば、次の DEL は新しい停止としてまた 10 秒まで待ちます。vinberod が一度戻ってまた止まった場合は、その間に command が来なくても別の停止になります (1 つの command の実行中に戻ってまた止まった場合は同じ停止です)。lock を取ってから vinberod に届かないと分かるまでの時間 (遅い IPAM ADD など) では停止は区切れません。接続はできるのに応答しない vinberod では、各 RPC が timeout (10 秒) まで待ちます。停止の最初の L3 mode の DEL は `DeviceDetach` と `VrfAcRemove` で 20 秒かかり、その後に並んだ L3 mode の DEL は締切か 1 秒で切ります。L2 mode の DEL は 3 つの RPC で 30 秒かかります (`VrfAcRemove` が届かなければ、bridge member の削除は頼みません)。L2 mode の片付けと CHECK は停止を書かないので、それらが 2 秒より長く待った後の command は、新しい停止として数えます。L2 mode の network だけが使う `dataDir` では停止を数えないので、どの command も RPC ごとの timeout まで待ちます。
 
 vinberod に残る AC と attach は vinberod が自分で消します。AC は `remove_with_interface` 付きなので、vinberod は veth の消えた AC を、起動時の reconcile か、次の AC の RPC (同じ node の次の ADD や DEL) の reconcile で外します ([vrf.md](vrf.md#ingress-facet))。veth を、待つ前に消すのは、待つ間に vinberod が起動しても、起動時の reconcile が AC を外せるようにするためです。attach は、vinberod が link の削除を見て忘れ、再起動時にも interface の無い記録を捨てます ([device_attach.md](device_attach.md#消えた-interface-の後始末))。停止中に消した /32 は、vinberod が起動時に VRF table を読み直すので広告されません。
 
@@ -370,37 +370,42 @@ pod が net1 に送ったフレームは host veth の XDP で処理します。
 
 ### bridge に L3 の役割を持たせない (host stack の分離)
 
-bridge domain の bridge は L2 専用です。IP アドレスも gateway も持ちません。ただし bridge device には host の IP 入力経路があり、pod が bridge の MAC 宛にフレームを送ると host stack に届きます。forwarding は underlay のために有効なので、それを塞がないと、pod が別 PE の SID 宛に送ったフレームが underlay へ出て別 tenant に decap されたり、IPv4/GTP-U が node のサービスや別 PE の headend に届いたりします。plugin は、pod の port を bridge に入れる前に (pod 側を down に保ったまま) bridge device でこの経路を両 family とも塞ぎ、CHECK で検証します。
+bridge domain の bridge は L2 専用です。IP アドレスも gateway も持ちません。ただし bridge device には host の IP 入力経路があり、pod が bridge の MAC 宛にフレームを送ると host stack に届きます。forwarding は underlay のために有効なので、それを塞がないと、pod が別 PE の SID 宛に送ったフレームが underlay へ出て別 tenant に decap されたり、IPv4/GTP-U が node のサービスや別 PE の headend に届いたりします。plugin は、pod の port を bridge に入れる前に (pod 側を down に保ったまま) bridge device でこの経路を両 family とも塞ぎ、port を up にする前に port の設定も入れ、CHECK でどちらも検証します。
 
 | 設定 | 値 | 塞ぐもの |
 |---|---|---|
+| bridge の tc ingress の filter `vinbero_cni_drop` | すべて drop | bridge が host stack に渡すフレームすべて (IPv4、IPv6、ARP、VLAN tag 付きを含みます)。下の sysctl で止まらない、送信元 0.0.0.0 の broadcast と link-local multicast もここで止まります |
+| pod の port の `group_fwd_mask` | 0xfffd | 予約 group address (`01:80:c2:00:00:0X`) 宛のフレーム。既定では bridge が転送せず、port の上で host stack に渡すので、bridge の設定が効きません。この設定で bridge はほかの multicast と同じく転送し、host stack に渡す分は上の filter で止まります |
 | `net.ipv6.conf.<bridge>.disable_ipv6` | 1 | bridge の IPv6 stack 全体 (link-local、ND 応答、IPv6 forwarding)。別 BD の SID 宛の SRv6 もここで止まります |
 | `net.ipv4.conf.<bridge>.forwarding` | 0 | bridge で受けた IPv4 の forwarding |
-| `net.ipv4.conf.<bridge>.rp_filter` | 1 | strict RPF。bridge は pod source への戻り経路を持たないので、local delivery・forwarding・broadcast が source 検証で落ちます |
+| `net.ipv4.conf.<bridge>.rp_filter` | 1 | strict RPF。bridge は pod source への戻り経路を持たないので、pod のアドレスを送信元にしたパケットは source 検証で落ちます。kernel は送信元 0.0.0.0 から 255.255.255.255 や link-local multicast (224.0.0.0/24) 宛のパケットを検証しません。また、実効値は `conf/all` との大きい方なので、`net.ipv4.conf.all.rp_filter=2` の node では loose になり、pod のアドレスからのパケットも通ることがあります。どちらも上の filter で止まります |
 | `net.ipv4.conf.<bridge>.arp_ignore` | 8 | local address 宛の ARP 応答 |
 | `net.ipv4.conf.<bridge>.{accept_local,route_localnet,proxy_arp}` | 0 | local source の受信、127/8 の route、proxy ARP |
 | `net.mpls.conf.<bridge>.input` | 0 | MPLS (kernel が対応する場合) |
 
-これらはどれも L2 の転送を壊しません。host veth の XDP は host stack より前に動き、decap の bridge への redirect は L2 送信 (IP 入力ではない) で、FDB 学習も L2 だからです。これらは bridge device の属性で、daemon の再起動では消えません (node の再起動では消えるので、bridge を宣言した node の準備に含めます)。**operator は bridge に IP アドレスや gateway を付けないでください。** 付けると分離が崩れます。
+これらはどれも L2 の転送を壊しません。host veth の XDP は host stack より前に動き、decap の bridge への redirect は L2 送信 (bridge の ingress を通らない) で、FDB 学習も L2 だからです。bridge の filter と sysctl は bridge device の属性で、daemon の再起動では消えません (bridge を作り直すか node を再起動すると消え、次の ADD が入れ直します)。`group_fwd_mask` は port が bridge にいる間だけ残ります。この設定を入れない版の plugin で作った pod の port と、bridge が消えて vinberod が作り直したときに残っていた pod の port には、pod を作り直すまで入りません。CHECK はその pod を失敗として報告します。filter は cls_bpf と clsact qdisc を使い、priority 1、handle 1 に入ります。kernel がこれらを持たないときと、別の filter がすでに同じ場所にあるとき、ADD は失敗します。bridge の ingress のほかの tc filter は、priority が 2 以上ならこの filter が先にすべて drop するので動きません。priority 1 はこの filter 専用にしてください。同じ priority に後から足した filter は、この filter より先に動き、判定を返すとこの filter は動きません。bridge device に TCX の ingress program は付けないでください。TCX は tc filter より先に動き、判定を返すと、この filter は動きません。`br_netfilter` を有効にした node では、bridge を通る IP パケットはこの filter より前に netfilter の規則を通ります。
 
-vinberod を通さず operator が `headend-l2` などで bridge domain を組む場合も、bridge を VRF device に enslave しない限り同じ露出があります。これは「VRF device に enslave されていない AC」の一例です ([vrf.md](vrf.md#local-sid-と-ac))。bridge に同じ sysctl を設定してください。
+filter を port でなく bridge に置くのは、vinberod が host veth の ingress に TCX の program を載せていて、その判定が後ろの tc filter を飛ばすからです。予約 group address 宛のフレーム (LLDP、LACP、802.1X など) は、同じ bridge domain のほかの pod にも届くようになります。別 node には、これまでも BUM として届いていました。bridge の STP を有効にしても、pod の port から来た BPDU は bridge が処理せずに転送します。bridge の上に VLAN interface を作っても、pod からのフレームは届きません。**operator は bridge に IP アドレスや gateway を付けないでください。** 付けると分離が崩れます。
+
+vinberod を通さず operator が `headend-l2` などで bridge domain を組む場合も、bridge を VRF device に enslave しない限り同じ露出があります。これは「VRF device に enslave されていない AC」の一例です ([vrf.md](vrf.md#local-sid-と-ac))。bridge に同じ sysctl と、ingress をすべて drop する tc filter を、各 port に同じ `group_fwd_mask` を設定してください。
 
 ### ADD / DEL / CHECK
 
 ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後まで down に保ちます。
 
 1. attachment をアドレス無しで記録してから IPAM ADD で IPv4 アドレスを得て、記録に書き足します (L3 mode と同じです)
-2. config の bridge facet (と、binding を書いていれば binding) を確認します
-3. bridge を hardening します
-4. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)
-5. host veth を bridge の member にし、up にします
-6. `VrfAcAdd`、`HeadendL2Create` (`bd_id`)、`DeviceAttach` で front door を用意します
-7. tc BUM では pod MAC を bridge の static FDB に登録します
-8. 最後に pod 側に on-link アドレスを付けて up にします
+2. config の bridge facet を確認します
+3. bridge を hardening します。vinberod は bridge の有無を自分の記録で答えるので、その名前の device が bridge でないとき、および Vinbero の外で作り直された bridge で ifindex が vinberod の記録と違うときは、何も変えずに (binding も作らずに) ADD を失敗させます。vinberod の FDB の監視と End.DT2U/DT2M の SID は古い bridge を指したままなので、tc BUM では pod の MAC が広告されず、ほかの node からのフレームも pod に届かないことがあるためです。直すには vinberod を再起動します。再起動した vinberod は新しい bridge を引き取ります。CHECK も同じことを確かめます
+4. binding を書いていれば、binding を確認し、無ければ作ります
+5. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)
+6. host veth を bridge の member にし、予約 group address のフレームを bridge が転送するように port を設定してから (`group_fwd_mask`)、up にします
+7. `VrfAcAdd`、`HeadendL2Create` (`bd_id`)、`DeviceAttach` で front door を用意します
+8. tc BUM では pod MAC を bridge の static FDB に登録します
+9. 最後に pod 側に on-link アドレスを付けて up にします
 
-DEL は記録の mode に従い逆順に、static FDB、`HeadendL2Delete`、`DeviceDetach`、`VrfAcRemove`、bridge member の削除、veth の削除、IPAM DEL を行います。転送を先に止めてから AC と member を外し、AC と member が消えるまで veth と lease を解放しません。`not_found` はその対象の成功として扱います。bridge の port になる前に ADD が失敗した host veth では、static FDB の削除に kernel が `EOPNOTSUPP` を返しますが、消す entry が無いので成功として扱います。netns 消失、veth 消失 (DEL の途中で消えた場合を含みます)、DEL の再実行に対応します。bridge domain と binding は最後の pod が消えても残します。host veth が無く、記録が無いか veth の MAC を持たない DEL は、L3 mode と同じく lease を解放して成功を返します ([ADD / DEL / CHECK](#add--del--check))。それ以外は、vinberod に届かない間も、L3 mode と違ってこの順を保ち ([vinberod に届かないとき](#vinberod-に届かないとき) の順は取りません)、記録を残してエラーを返します。pod の netns が消えて veth が無くなった後は、掃除 ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) が vinberod に届いたときに残りを片付けます。
+DEL は記録の mode に従い、最初に host veth を down にしてから、逆順に static FDB、`HeadendL2Delete`、`DeviceDetach`、`VrfAcRemove`、bridge member の削除、veth の削除、IPAM DEL を行います。down にするのは、pod を動かしたまま net1 だけを外すときに、XDP と bridge から外れた host veth を通って pod が node の IP stack に届くのを防ぐためです。転送を先に止めてから AC と member を外し、AC と member が消えるまで veth と lease を解放しません。host veth を down にできないときは、何も外さずにエラーを返します。`VrfAcRemove` が失敗したときは、bridge からも外しません。`not_found` はその対象の成功として扱います。bridge の port になる前に ADD が失敗した host veth では、static FDB の削除に kernel が `EOPNOTSUPP` を返しますが、消す entry が無いので成功として扱います。netns 消失、veth 消失 (DEL の途中で消えた場合を含みます)、DEL の再実行に対応します。bridge domain と binding は最後の pod が消えても残します。host veth が無く、記録が無いか veth の MAC を持たない DEL は、L3 mode と同じく lease を解放して成功を返します ([ADD / DEL / CHECK](#add--del--check))。それ以外は、vinberod に届かない間も、L3 mode と違ってこの順を保ち ([vinberod に届かないとき](#vinberod-に届かないとき) の順は取りません)、記録を残してエラーを返します。pod の netns が消えて veth が無くなった後は、掃除 ([pod が DEL なしに消えたとき](#pod-が-del-なしに消えたとき)) が vinberod に届いたときに残りを片付けます。
 
-CHECK は記録、IPAM CHECK、pod の on-link アドレス (`txChecksumOffload` が `false` なら pod 側の TX checksum offload が off であることも)、bridge の hardening、host veth の member 所属、`bd_id` の回線、device attach を確かめます。`mode` の無い旧記録は L3 として読むので、古い plugin が作った attachment の DEL と CHECK はそのまま動きます。
+CHECK は記録、IPAM CHECK、pod の on-link アドレス (`txChecksumOffload` が `false` なら pod 側の TX checksum offload が off であることも)、bridge の hardening、host veth の member 所属と up、`bd_id` の回線、device attach を確かめます。`mode` の無い旧記録は L3 として読むので、古い plugin が作った attachment の DEL と CHECK はそのまま動きます。
 
 ### restart と上限
 

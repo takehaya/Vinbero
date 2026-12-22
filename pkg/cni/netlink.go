@@ -79,15 +79,23 @@ type Netops interface {
 	// --- L2 mode ---
 	// LinkUp brings a host interface up; a missing one is an error.
 	LinkUp(ifname string) error
+	// LinkDown takes a host veth down; a missing one succeeds.
+	LinkDown(ifname string) error
+	// ForwardReservedGroups makes the bridge of a pod port forward its
+	// frames to reserved group addresses instead of handing them to the
+	// node's stack on the port.
+	ForwardReservedGroups(hostIf string) error
 	// ConfigurePodL2 puts the pod address on the pod interface on-link (the
 	// whole prefix, no /32, no gateway) and brings it up. IPv6 and ARP ride
 	// the bridge domain, so no neighbour entry is written.
 	ConfigurePodL2(p PodL2Config) error
 	// HardenBridge closes every path from a pod port into the host stack
 	// through the bridge-domain bridge (see bridgeHardening). Idempotent.
-	HardenBridge(bridge string) error
+	// ifindex is the bridge vinberod has (0: not known); a bridge of the
+	// name with another ifindex is refused.
+	HardenBridge(bridge string, ifindex uint32) error
 	// CheckBridgeHardening verifies HardenBridge is in effect.
-	CheckBridgeHardening(bridge string) error
+	CheckBridgeHardening(bridge string, ifindex uint32) error
 	// AddStaticFDB adds a static (non-aging, forwarding) FDB entry for the pod MAC on the
 	// host veth, so the pod's MAC is advertised as an EVPN RT2 even before
 	// the pod sends a frame. Idempotent.
@@ -96,7 +104,7 @@ type Netops interface {
 	DelStaticFDB(hostIf string, mac net.HardwareAddr) error
 	CheckPodL2(p PodL2Config) error
 	// CheckL2Host verifies the host veth is a member of the bridge domain's
-	// bridge.
+	// bridge, up, and ForwardReservedGroups is in effect.
 	CheckL2Host(hostIf, bridge string) error
 }
 

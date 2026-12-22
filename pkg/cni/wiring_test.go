@@ -176,12 +176,29 @@ func (f fakeNet) CheckPod(p PodConfig) error {
 }
 func (f fakeNet) CheckHost(h HostConfig) error { return f.r.do("check-host %s %s", h.Veth, h.PodIP) }
 
-func (f fakeNet) LinkUp(ifname string) error { return f.r.do("link-up %s", ifname) }
+func (f fakeNet) LinkUp(ifname string) error   { return f.r.do("link-up %s", ifname) }
+func (f fakeNet) LinkDown(ifname string) error { return f.r.do("link-down %s", ifname) }
+func (f fakeNet) ForwardReservedGroups(hostIf string) error {
+	return f.r.do("fwd-groups %s", hostIf)
+}
 func (f fakeNet) ConfigurePodL2(p PodL2Config) error {
 	return f.r.do("pod-l2 %s %s", p.IfName, p.Address)
 }
-func (f fakeNet) HardenBridge(bridge string) error         { return f.r.do("harden %s", bridge) }
-func (f fakeNet) CheckBridgeHardening(bridge string) error { return f.r.do("check-harden %s", bridge) }
+func (f fakeNet) HardenBridge(bridge string, ifindex uint32) error {
+	return f.r.do("harden %s%s", bridge, bridgeIndex(ifindex))
+}
+func (f fakeNet) CheckBridgeHardening(bridge string, ifindex uint32) error {
+	return f.r.do("check-harden %s%s", bridge, bridgeIndex(ifindex))
+}
+
+// bridgeIndex is how the fakes record the ifindex of the bridge vinberod
+// has: nothing for 0.
+func bridgeIndex(ifindex uint32) string {
+	if ifindex == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" ifindex %d", ifindex)
+}
 func (f fakeNet) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	return f.r.do("fdb-add %s %s", hostIf, mac)
 }
@@ -255,6 +272,8 @@ type fakeDaemon struct {
 	ifindexOf func(vrf string) uint32
 	// bindErr, when set, is EnsureBinding's answer.
 	bindErr error
+	// bridgeIfindex is the ifindex EnsureBridgeDomain answers with.
+	bridgeIfindex uint32
 }
 
 // VRFReady and BindingReady find nothing, unless ready is set, so ADDs go on
@@ -337,11 +356,11 @@ func (f *fakeDaemon) DeviceAttached(_ context.Context, ifname string) (bool, err
 	f.r.locked(func() { attached = f.attached[ifname] })
 	return attached, err
 }
-func (f *fakeDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
+func (f *fakeDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) (uint32, error) {
 	if err := f.r.hang(ctx, "bd-verify"); err != nil {
-		return err
+		return 0, err
 	}
-	return f.r.do("rpc bd-verify %s %s %d", vrf, bridge, bdID)
+	return f.bridgeIfindex, f.r.do("rpc bd-verify %s %s %d", vrf, bridge, bdID)
 }
 func (f *fakeDaemon) AddBridgeMember(_ context.Context, vrf, ifname string) error {
 	return f.r.do("rpc bridge-member-add %s %s", vrf, ifname)

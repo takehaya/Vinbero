@@ -330,7 +330,7 @@ func TestEnsureBridgeDomain(t *testing.T) {
 		showErr error
 		wantErr string
 	}{
-		{"matching", []*v1.Vrf{{Name: "tenant-l2", Bridge: &v1.Bridge{Name: "br-l2", BdId: 100}}}, nil, ""},
+		{"matching", []*v1.Vrf{{Name: "tenant-l2", Bridge: &v1.Bridge{Name: "br-l2", BdId: 100, Ifindex: 9}}}, nil, ""},
 		{"another vrf", []*v1.Vrf{{Name: "tenant-b", Bridge: &v1.Bridge{Name: "br-l2", BdId: 100}}}, nil, "does not exist"},
 		{"no bridge", []*v1.Vrf{{Name: "tenant-l2"}}, nil, "no bridge domain"},
 		{"another bridge", []*v1.Vrf{{Name: "tenant-l2", Bridge: &v1.Bridge{Name: "br-x", BdId: 100}}}, nil, "has bridge"},
@@ -339,10 +339,10 @@ func TestEnsureBridgeDomain(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := &rpcDaemon{vrf: &fakeVrfShow{vrfs: tc.vrfs, showErr: tc.showErr}, timeout: time.Second}
-			err := d.EnsureBridgeDomain(context.Background(), "tenant-l2", "br-l2", 100)
+			ifindex, err := d.EnsureBridgeDomain(context.Background(), "tenant-l2", "br-l2", 100)
 			if tc.wantErr == "" {
-				if err != nil {
-					t.Fatalf("EnsureBridgeDomain: %v", err)
+				if err != nil || ifindex != 9 {
+					t.Fatalf("EnsureBridgeDomain = %d, %v; want vinberod's ifindex 9", ifindex, err)
 				}
 				return
 			}

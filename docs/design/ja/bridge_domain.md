@@ -144,7 +144,7 @@ bridgeは `VrfService/VrfBridgeAttach` APIで、VRF オブジェクトの L2 fac
 
 ### bridge の L3 role と host stack
 
-bridge domain の bridge は L2 専用です。IP アドレスも gateway も持たせないでください。bridge device には host の IP 入力経路があり、bridge の port に入った機器 (CNI L2 の pod など) が bridge の MAC 宛にフレームを送ると host stack に届きます。forwarding が有効だと、別 PE の SID 宛や node のアドレス宛のフレームが underlay へ出たり local 配送されたりして、tenant の分離が崩れます。これは「VRF device に enslave されていない AC」の一例です ([vrf.md](vrf.md#local-sid-と-ac))。bridge を tenant の VRF device に enslave しない構成では、bridge device の IP 入力を両 family とも塞いでください (`disable_ipv6`、`ipv4.*.forwarding=0`、`rp_filter=1`、`arp_ignore=8` など)。CNI L2 mode はこれを pod の attach 時に自動で設定し、CHECK で検証します。設定の一覧と理由は [cni.md](cni.md#bridge-に-l3-の役割を持たせない-host-stack-の分離) を参照してください。
+bridge domain の bridge は L2 専用です。IP アドレスも gateway も持たせないでください。bridge device には host の IP 入力経路があり、bridge の port に入った機器 (CNI L2 の pod など) が bridge の MAC 宛にフレームを送ると host stack に届きます。forwarding が有効だと、別 PE の SID 宛や node のアドレス宛のフレームが underlay へ出たり local 配送されたりして、tenant の分離が崩れます。これは「VRF device に enslave されていない AC」の一例です ([vrf.md](vrf.md#local-sid-と-ac))。bridge を tenant の VRF device に enslave しない構成では、bridge device の IP 入力を両 family とも塞いでください (`disable_ipv6`、`ipv4.*.forwarding=0`、`rp_filter=1`、`arp_ignore=8` など)。sysctl だけでは、送信元 0.0.0.0 の broadcast と、予約 group address (`01:80:c2:00:00:0X`) 宛のフレームが残ります。bridge の tc ingress ですべて drop し、port の `group_fwd_mask` を 0xfffd にすると、どちらも止まります。CNI L2 mode はこれを pod の attach 時に自動で設定し、CHECK で検証します。設定の一覧と理由は [cni.md](cni.md#bridge-に-l3-の役割を持たせない-host-stack-の分離) を参照してください。
 
 ## MAC学習の仕組み
 

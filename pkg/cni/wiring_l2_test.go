@@ -34,12 +34,13 @@ func TestAddL2WiresInOrder(t *testing.T) {
 	want := []string{
 		"ipam-add host-local",
 		"rpc bd-verify tenant-l2 br-l2 100",
+		"harden br-l2",
 		"rpc vrf-bgp-list tenant-l2",
 		"rpc vrf-bgp-bind tenant-l2 65100:1 LOC1",
-		"harden br-l2",
 		"veth /var/run/netns/c1 net1 " + host + " mtu=1422",
 		"pod-txcsum-off /var/run/netns/c1 net1",
 		"rpc bridge-member-add tenant-l2 " + host,
+		"fwd-groups " + host,
 		"link-up " + host,
 		"rpc ac-add tenant-l2 " + host,
 		"rpc hl2-create " + host + " bd=100",
@@ -78,6 +79,35 @@ func TestAddL2WiresInOrder(t *testing.T) {
 	}
 }
 
+// ADD and CHECK harden and check the bridge vinberod has, by its ifindex,
+// not whatever device has its name now.
+func TestL2HardensTheBridgeVinberodHas(t *testing.T) {
+	p, r, _ := newTestPlugin(t, "10.200.1.5/24")
+	p.Daemon(defaultServer).(*fakeDaemon).bridgeIfindex = 9
+	args := testArgsL2("c1", "")
+	if _, err := p.Add(args); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Check(args); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	for _, c := range []string{"harden br-l2 ifindex 9", "check-harden br-l2 ifindex 9"} {
+		if !slices.Contains(r.calls, c) {
+			t.Errorf("no %q: %v", c, r.calls)
+		}
+	}
+
+	// A bridge HardenBridge refuses gets no binding either: vinberod would
+	// advertise it with the old bridge.
+	r.calls, r.fail = nil, "harden br-l2"
+	if _, err := p.Add(testArgsL2("c2", `,"rd":"65100:1","rts":[{"family":"evpn","rt":"65000:100"}],"locator":"LOC1"`)); err == nil {
+		t.Fatal("ADD over a refused bridge succeeded")
+	}
+	if callIndex(r.calls, "rpc vrf-bgp-bind") >= 0 {
+		t.Errorf("bound the VRF of a refused bridge: %v", r.calls)
+	}
+}
+
 func TestAddL2Minimal(t *testing.T) {
 	// No binding: the bridge domain and its binding come from the daemon config.
 	p, r, _ := newTestPlugin(t, "10.200.1.5/24")
@@ -98,6 +128,8 @@ func TestAddL2RollbackEachStep(t *testing.T) {
 		"pod-txcsum-off ",
 		"harden br-l2",
 		"rpc bridge-member-add",
+		"fwd-groups",
+		"link-up",
 		"rpc ac-add",
 		"rpc hl2-create",
 		"rpc device-attach",
@@ -141,6 +173,7 @@ func TestDelL2Idempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
+		"link-down " + host,
 		"fdb-del " + host + " " + podMAC.String(),
 		"rpc hl2-delete " + host,
 		"rpc device-detach " + host,
@@ -167,24 +200,37 @@ func TestDelL2Idempotent(t *testing.T) {
 	}
 }
 
-// DEL keeps the record and the veth and lease when the AC cannot be removed.
+// DEL keeps the record, the veth and the lease when the AC cannot be
+// removed or the port cannot be taken down, and leaves the port in its
+// bridge: the bridge's settings keep the pod out of the node's stack.
 func TestDelL2KeepsRecordOnError(t *testing.T) {
-	p, r, dir := newTestPlugin(t, "10.200.1.5/24")
-	args := testArgsL2("c1", "")
-	if _, err := p.Add(args); err != nil {
-		t.Fatal(err)
-	}
-	r.fail = "rpc ac-remove"
-	if err := p.Del(args); err == nil {
-		t.Fatal("DEL with an unreachable daemon succeeded")
-	}
-	for _, c := range r.calls {
-		if strings.HasPrefix(c, "veth-del") || strings.HasPrefix(c, "ipam-del") {
-			t.Errorf("%q ran although the AC could not be removed: %v", c, r.calls)
-		}
-	}
-	if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
-		t.Error("record dropped although DEL failed")
+	for _, step := range []string{"rpc ac-remove", "link-down"} {
+		t.Run(step, func(t *testing.T) {
+			p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+			args := testArgsL2("c1", "")
+			if _, err := p.Add(args); err != nil {
+				t.Fatal(err)
+			}
+			r.fail, r.calls = step, nil
+			if err := p.Del(args); err == nil {
+				t.Fatalf("DEL with %q failing succeeded", step)
+			}
+			for _, c := range r.calls {
+				if step == "link-down" && !strings.HasPrefix(c, step) && slices.Index(r.calls, c) > callIndex(r.calls, step) {
+					t.Errorf("%q ran for a port that is still up: %v", c, r.calls)
+				}
+				if strings.HasPrefix(c, "veth-del") || strings.HasPrefix(c, "ipam-del") || strings.HasPrefix(c, "rpc bridge-member-remove") {
+					t.Errorf("%q ran although %q failed: %v", c, step, r.calls)
+				}
+			}
+			if _, ok, _ := (&Store{Dir: dir}).Get("c1", "net1"); !ok {
+				t.Error("record dropped although DEL failed")
+			}
+			r.fail = ""
+			if err := p.Del(args); err != nil {
+				t.Fatalf("retried DEL: %v", err)
+			}
+		})
 	}
 }
 

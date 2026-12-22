@@ -63,8 +63,9 @@ type Daemon interface {
 	// EnsureBridgeDomain verifies that the VRF carries the pre-declared
 	// bridge facet with the given bd_id. The plugin never creates or
 	// destroys a bridge domain, so a missing or mismatched facet is an
-	// error the operator fixes in the node's vinberod config.
-	EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error
+	// error the operator fixes in the node's vinberod config. It returns
+	// the ifindex vinberod has for the bridge (0 when it reports none).
+	EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) (ifindex uint32, err error)
 	AddBridgeMember(ctx context.Context, vrf, ifname string) error
 	// RemoveBridgeMember succeeds when the port is not a member.
 	RemoveBridgeMember(ctx context.Context, vrf, ifname string) error
@@ -374,13 +375,14 @@ func (d *rpcDaemon) DeviceAttached(ctx context.Context, ifname string) (bool, er
 
 // EnsureBridgeDomain verifies the pre-declared bridge facet is on the VRF
 // with the configured bd_id. The plugin does not create bridge domains, so a
-// missing or mismatched facet is a node-configuration error.
-func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
+// missing or mismatched facet is a node-configuration error. The ifindex it
+// returns is the bridge vinberod watches and redirects to.
+func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) (uint32, error) {
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
 	show, err := d.vrf.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
 	if err != nil {
-		return fmt.Errorf("VrfShow: %w", err)
+		return 0, fmt.Errorf("VrfShow: %w", err)
 	}
 	for _, v := range show.Msg.GetVrfs() {
 		if v.GetName() != vrf {
@@ -388,17 +390,17 @@ func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, 
 		}
 		br := v.GetBridge()
 		if br == nil {
-			return fmt.Errorf("vrf %s has no bridge domain; declare it in the vinberod config (vrfs.entries[].bridge)", vrf)
+			return 0, fmt.Errorf("vrf %s has no bridge domain; declare it in the vinberod config (vrfs.entries[].bridge)", vrf)
 		}
 		if br.GetName() != bridge {
-			return fmt.Errorf("vrf %s has bridge %q, the network configuration says %q", vrf, br.GetName(), bridge)
+			return 0, fmt.Errorf("vrf %s has bridge %q, the network configuration says %q", vrf, br.GetName(), bridge)
 		}
 		if br.GetBdId() != bdID {
-			return fmt.Errorf("vrf %s bridge %s has bd_id %d, the network configuration says %d", vrf, bridge, br.GetBdId(), bdID)
+			return 0, fmt.Errorf("vrf %s bridge %s has bd_id %d, the network configuration says %d", vrf, bridge, br.GetBdId(), bdID)
 		}
-		return nil
+		return br.GetIfindex(), nil
 	}
-	return fmt.Errorf("vrf %s does not exist; declare it and its bridge domain in the vinberod config", vrf)
+	return 0, fmt.Errorf("vrf %s does not exist; declare it and its bridge domain in the vinberod config", vrf)
 }
 
 func (d *rpcDaemon) AddBridgeMember(ctx context.Context, vrf, ifname string) error {

@@ -28,6 +28,10 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 	if err := daemon.AddBridgeMember(ctx, conf.VRF, a.HostVeth); err != nil {
 		return nil, err
 	}
+	// Before the port comes up: no frame of the pod reaches the node's stack.
+	if err := p.Net.ForwardReservedGroups(a.HostVeth); err != nil {
+		return nil, err
+	}
 	if err := p.Net.LinkUp(a.HostVeth); err != nil {
 		return nil, err
 	}
@@ -67,14 +71,22 @@ func (p *Plugin) setupL2(ctx context.Context, daemon Daemon, store *Store, conf 
 	}, nil
 }
 
-// provisionBridgeDomain makes sure of the bridge domain, its binding and
-// the bridge's hardening, which every pod of the bridge domain shares. Only
-// making the binding takes the node lock (see provisionVRF): the rest is a
-// check, and fixed settings that ADDs at once write alike.
+// provisionBridgeDomain makes sure of the bridge domain, the bridge's
+// hardening and the binding, which every pod of the bridge domain shares.
+// Only making the binding takes the node lock (see provisionVRF): the rest is
+// a check, and fixed settings that ADDs at once write alike.
 func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
 	// The bridge domain is declared in the node's vinberod config. Fail the
 	// ADD if the facet is not there: the plugin never creates one.
-	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
+	ifindex, err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID)
+	if err != nil {
+		return err
+	}
+	// Close the bridge's path into the host stack before any pod port joins
+	// it (idempotent; the bridge may already carry other pods). It refuses
+	// a device that is not the bridge vinberod has, before the binding is
+	// made for it.
+	if err := p.Net.HardenBridge(conf.Bridge, ifindex); err != nil {
 		return err
 	}
 	if b := conf.binding(); b != nil {
@@ -83,23 +95,25 @@ func (p *Plugin) provisionBridgeDomain(ctx context.Context, daemon Daemon, store
 			return err
 		}
 		if !ready {
-			if err := store.withNodeLock(ctx, func() error { return daemon.EnsureBinding(ctx, *b) }); err != nil {
-				return err
-			}
+			return store.withNodeLock(ctx, func() error { return daemon.EnsureBinding(ctx, *b) })
 		}
 	}
-	// Close the bridge's path into the host stack before any pod port joins
-	// it (idempotent; the bridge may already carry other pods).
-	return p.Net.HardenBridge(conf.Bridge)
+	return nil
 }
 
-// teardownL2 undoes an L2 attachment in reverse. Forwarding is stopped before
-// the port is released: the static FDB, the circuit and the device go first,
+// teardownL2 undoes an L2 attachment in reverse. The host veth goes down
+// first: from the moment vinberod detaches the data plane and releases the
+// port, a pod that still runs (its interface is detached alone) would
+// otherwise reach the node's IP stack through a plain interface. Forwarding
+// is stopped before the port is released: the static FDB, the circuit and the device go first,
 // then the AC and the bridge membership. The veth and the lease are freed only
 // once the AC and the membership are gone, so a retried DEL finishes them;
 // that holds while vinberod does not answer too, and once the pod's network
 // namespace is gone the sweep (sweepOrphans) retries.
 func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) error {
+	if err := p.Net.LinkDown(a.HostVeth); err != nil {
+		return err // undo nothing of a port that still carries frames
+	}
 	var errs []error
 	if a.PodMAC != "" {
 		if mac, err := net.ParseMAC(a.PodMAC); err == nil {
@@ -112,10 +126,13 @@ func (p *Plugin) teardownL2(ctx context.Context, daemon Daemon, store *Store, a 
 	errs = append(errs, daemon.DetachDevice(dctx, a.HostVeth))
 	acErr := daemon.RemoveAC(dctx, a.VRF, a.HostVeth)
 	errs = append(errs, acErr)
-	memErr := daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth)
-	errs = append(errs, memErr)
-	if acErr == nil && memErr == nil {
-		errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
+	// The port stays in the bridge with its AC.
+	if acErr == nil {
+		memErr := daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth)
+		errs = append(errs, memErr)
+		if memErr == nil {
+			errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
+		}
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
@@ -129,7 +146,8 @@ func (p *Plugin) checkL2(ctx context.Context, daemon Daemon, conf *NetConf, args
 		return fmt.Errorf("attachment is in vrf %s bridge %s bd %d, the network configuration says vrf %s bridge %s bd %d",
 			a.VRF, a.Bridge, a.BdID, conf.VRF, conf.Bridge, conf.BdID)
 	}
-	if err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID); err != nil {
+	ifindex, err := daemon.EnsureBridgeDomain(ctx, conf.VRF, conf.Bridge, conf.BdID)
+	if err != nil {
 		return err
 	}
 	if err := p.IPAM.Check(ctx, conf.IPAM.Type, args.StdinData); err != nil && !checkNotImplemented(err) {
@@ -140,7 +158,7 @@ func (p *Plugin) checkL2(ctx context.Context, daemon Daemon, conf *NetConf, args
 	}); err != nil {
 		return err
 	}
-	if err := p.Net.CheckBridgeHardening(conf.Bridge); err != nil {
+	if err := p.Net.CheckBridgeHardening(conf.Bridge, ifindex); err != nil {
 		return err
 	}
 	if err := p.Net.CheckL2Host(a.HostVeth, conf.Bridge); err != nil {
