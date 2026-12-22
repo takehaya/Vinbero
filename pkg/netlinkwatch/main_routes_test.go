@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 )
 
@@ -36,16 +37,18 @@ func TestMainRouteChange(t *testing.T) {
 		u    netlink.RouteUpdate
 		want string
 	}{
-		"BGP route removed":       {route(unix.RTM_DELROUTE, unix.RTPROT_BGP, func(r *netlink.Route) { r.Gw = gw }), gone},
-		"other route removed":     {route(unix.RTM_DELROUTE, unix.RTPROT_STATIC, nil), ""},
-		"connected route added":   {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, nil), connected},
-		"of any protocol":         {route(unix.RTM_NEWROUTE, 99, nil), connected},
-		"added over a gateway":    {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.Gw = gw }), ""},
-		"multipath over gateways": {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.MultiPath = []*netlink.NexthopInfo{{Gw: gw}, {Gw: gw}} }), ""},
-		"one next hop on link":    {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.MultiPath = []*netlink.NexthopInfo{{Gw: gw}, {}} }), connected},
-		"blackhole added":         {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.Type = unix.RTN_BLACKHOLE }), ""},
-		"another table":           {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Table = 100 }), ""},
-		"IPv4":                    {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Family = unix.AF_INET }), ""},
+		"BGP route removed":              {route(unix.RTM_DELROUTE, unix.RTPROT_BGP, func(r *netlink.Route) { r.Gw = gw; r.Priority = fib.RouteMetric }), gone},
+		"other daemon BGP route removed": {route(unix.RTM_DELROUTE, unix.RTPROT_BGP, func(r *netlink.Route) { r.Gw = gw; r.Priority = 20 }), ""},
+		"default-metric BGP removed":     {route(unix.RTM_DELROUTE, unix.RTPROT_BGP, func(r *netlink.Route) { r.Gw = gw }), ""},
+		"other route removed":            {route(unix.RTM_DELROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.Priority = fib.RouteMetric }), ""},
+		"connected route added":          {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, nil), connected},
+		"of any protocol":                {route(unix.RTM_NEWROUTE, 99, nil), connected},
+		"added over a gateway":           {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.Gw = gw }), ""},
+		"multipath over gateways":        {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.MultiPath = []*netlink.NexthopInfo{{Gw: gw}, {Gw: gw}} }), ""},
+		"one next hop on link":           {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.MultiPath = []*netlink.NexthopInfo{{Gw: gw}, {}} }), connected},
+		"blackhole added":                {route(unix.RTM_NEWROUTE, unix.RTPROT_STATIC, func(r *netlink.Route) { r.Type = unix.RTN_BLACKHOLE }), ""},
+		"another table":                  {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Table = 100 }), ""},
+		"IPv4":                           {route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Family = unix.AF_INET }), ""},
 	} {
 		var want MainRouteChanges
 		switch tc.want {
@@ -108,20 +111,27 @@ func TestWatchMainRoutesHandles(t *testing.T) {
 		addConnected(s)
 		want = append(want, netip.MustParsePrefix(s))
 	}
-	bgp := &netlink.Route{LinkIndex: dev.Index, Dst: mustIPNet(t, "fd00:8::/64"), Protocol: unix.RTPROT_BGP}
+	bgp := &netlink.Route{LinkIndex: dev.Index, Dst: mustIPNet(t, "fd00:8::/64"), Protocol: unix.RTPROT_BGP, Priority: fib.RouteMetric}
 	if err := netlink.RouteAdd(bgp); err != nil {
 		t.Fatal(err)
 	}
 	if err := netlink.RouteDel(bgp); err != nil {
 		t.Fatal(err)
 	}
-	want = append(want, netip.MustParsePrefix("fd00:8::/64"))
+	otherBGP := &netlink.Route{LinkIndex: dev.Index, Dst: mustIPNet(t, "fd00:9::/64"), Protocol: unix.RTPROT_BGP, Priority: 20}
+	if err := netlink.RouteAdd(otherBGP); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.RouteDel(otherBGP); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, netip.MustParsePrefix("fd00:8::/64"), netip.MustParsePrefix("fd00:9::/64"))
 	time.Sleep(200 * time.Millisecond) // the events are read meanwhile
 	release <- nil
 	c := next()
 	slices.SortFunc(c.Connected, byAddr)
-	if !slices.Equal(c.Connected, want) || len(c.Gone) != 1 || c.Missed {
-		t.Errorf("changes during the first call = %+v, want %v connected and one gone", c, want)
+	if !slices.Equal(c.Connected, want) || !slices.Equal(c.Gone, []netip.Prefix{netip.MustParsePrefix("fd00:8::/64")}) || c.Missed {
+		t.Errorf("changes during the first call = %+v, want %v connected and [fd00:8::/64] gone", c, want)
 	}
 
 	// A change that arrives after a failed call does not bring forward the call

@@ -2,6 +2,7 @@ package demux
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 
@@ -115,8 +116,16 @@ func nlriKey(ev bgp.RouteEvent) string {
 		return join("unicast", string(ev.Family), ev.Unicast.Prefix)
 	case ev.EVPN != nil:
 		e := ev.EVPN
+		if e.Type == bgp.EVPNRouteTypeIPPrefix {
+			pfx := e.Prefix
+			if parsed, err := netip.ParsePrefix(e.Prefix); err == nil {
+				pfx = netip.PrefixFrom(parsed.Addr().Unmap(), parsed.Bits()).Masked().String()
+			}
+			return join("evpn", string(ev.Family), fmt.Sprint(int(e.Type)), e.RD,
+				fmt.Sprint(e.EthernetTag), pfx)
+		}
 		return join("evpn", string(ev.Family), fmt.Sprint(int(e.Type)), e.RD,
-			fmt.Sprintf("%x", e.ESI), fmt.Sprint(e.EthernetTag), e.MAC, e.IPAddr)
+			fmt.Sprintf("%x", e.ESI), fmt.Sprint(e.EthernetTag), e.MAC, e.IPAddr, e.Prefix)
 	case ev.MUP != nil:
 		m := ev.MUP
 		return join("mup", string(ev.Family), fmt.Sprint(int(m.Type)), m.RD, m.Prefix,

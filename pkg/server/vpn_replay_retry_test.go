@@ -131,24 +131,6 @@ func TestVPNReplayerRetriesTrackedOnly(t *testing.T) {
 	}
 }
 
-// Routes a replay could not write and does not track are replayed again,
-// and only their family.
-func TestVPNReplayerReplaysUnwrittenFamilyOnly(t *testing.T) {
-	f := &fakeVPNReplay{
-		errs: []error{errors.Join(&apply.UnwrittenRoutesError{Family: bgp.FamilyEVPN, Routes: 1})},
-		seen: make(chan struct{}, 8),
-	}
-	r := newRetryTestReplayer(f, newScriptedTracked(), nil)
-	r.request([]bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN})
-	waitReplay(t, f)
-	waitReplay(t, f)
-	waitReplayerIdle(t, r)
-	calls := f.snapshot()
-	if len(calls) != 2 || !slices.Equal(calls[1], []bgp.Family{bgp.FamilyEVPN}) {
-		t.Errorf("calls = %v, want the retry to replay evpn only", calls)
-	}
-}
-
 // A tracked-only request runs the tracked pass, retried within the same
 // bound when it keeps failing.
 func TestVPNReplayerTrackedRequestBounded(t *testing.T) {

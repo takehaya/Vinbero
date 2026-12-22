@@ -231,3 +231,122 @@ func TestAllocator_ReleasedAheadOfTheCursorIsPassed(t *testing.T) {
 		t.Fatalf("after releasing %#x taken explicitly: got %#x err=%v", fn, got, err)
 	}
 }
+
+func TestNewFunctionAllocator_SelectsSparseForWideFunction(t *testing.T) {
+	f3216 := makeUSID48(t)
+	if _, ok := NewFunctionAllocator(&f3216).(*bitmapAllocator); !ok {
+		t.Errorf("F3216 (16-bit) should select bitmapAllocator")
+	}
+	f3232 := makeUSIDF3232(t)
+	if _, ok := NewFunctionAllocator(&f3232).(*sparseAllocator); !ok {
+		t.Errorf("F3232 (32-bit) should select sparseAllocator")
+	}
+}
+
+func TestSparseAllocator_LifecycleAndBounds(t *testing.T) {
+	loc := makeUSIDF3232(t)
+	loc.FunctionAutoStart = 0
+	loc.FunctionAutoEnd = 3
+	a := NewSparseAllocator(&loc)
+
+	// CSID 0 is reserved for NEXT-C-SID.
+	zero := uint32(0)
+	if _, err := a.Allocate(&zero); !errors.Is(err, ErrFunctionReserved) {
+		t.Fatalf("manual zero: got %v, want ErrFunctionReserved", err)
+	}
+	for _, want := range []uint32{1, 2, 3} {
+		got, err := a.Allocate(nil)
+		if err != nil || got != want {
+			t.Fatalf("auto: got (%d, %v), want (%d, nil)", got, err, want)
+		}
+	}
+	if _, err := a.Allocate(nil); !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("exhausted: got %v, want ErrPoolExhausted", err)
+	}
+
+	// Release does not rewind until wrap; high 32-bit manual pin works.
+	a.Release(2)
+	if a.InUse(2) {
+		t.Fatal("InUse(2) should be false after Release")
+	}
+	if got, err := a.Allocate(nil); err != nil || got != 2 {
+		t.Fatalf("wrap reuse: got (%d, %v), want (2, nil)", got, err)
+	}
+	high := uint32(0xFFFF_FFFF)
+	if got, err := a.Allocate(&high); err != nil || got != high {
+		t.Fatalf("high manual pin: got (%#x, %v), want (%#x, nil)", got, err, high)
+	}
+	if _, err := a.Allocate(&high); !errors.Is(err, ErrFunctionInUse) {
+		t.Fatalf("duplicate manual pin: got %v, want ErrFunctionInUse", err)
+	}
+	a.Release(high)
+	if a.InUse(high) {
+		t.Fatal("InUse(high) should be false after Release")
+	}
+}
+
+func TestSparseAllocator_MaxUint32AutoEndNoOverflow(t *testing.T) {
+	loc := makeUSIDF3232(t)
+	loc.FunctionAutoStart = 0xFFFF_FFFE
+	loc.FunctionAutoEnd = 0xFFFF_FFFF
+	a := NewSparseAllocator(&loc)
+
+	for _, want := range []uint32{0xFFFF_FFFE, 0xFFFF_FFFF} {
+		got, err := a.Allocate(nil)
+		if err != nil || got != want {
+			t.Fatalf("auto at uint32 ceiling: got (%#x, %v), want (%#x, nil)", got, err, want)
+		}
+	}
+	if _, err := a.Allocate(nil); !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("exhausted at uint32 ceiling: got %v, want ErrPoolExhausted", err)
+	}
+}
+
+func TestSparseAllocator_ReleaseDoesNotRewind(t *testing.T) {
+	loc := makeUSIDF3232(t)
+	loc.FunctionAutoStart = 0x100
+	loc.FunctionAutoEnd = 0x103
+	a := NewSparseAllocator(&loc)
+	first, _ := a.Allocate(nil)
+	second, _ := a.Allocate(nil)
+	a.Release(first)
+	got, err := a.Allocate(nil)
+	if err != nil || got != second+1 {
+		t.Fatalf("after releasing %#x: got %#x err=%v, want %#x", first, got, err, second+1)
+	}
+}
+
+func TestManager_F3232UsesSparseAllocator(t *testing.T) {
+	mgr := NewManager()
+	loc := makeUSIDF3232(t)
+	if err := mgr.Add(&loc); err != nil {
+		t.Fatalf("Add F3232: %v", err)
+	}
+	sid, b, err := mgr.AllocateSID(loc.Name, nil)
+	if err != nil {
+		t.Fatalf("AllocateSID: %v", err)
+	}
+	if b.Function != 1 || sid.String() != "fc00:0:1:1:0:1::" {
+		t.Fatalf("got sid=%s fn=%d, want fc00:0:1:1:0:1:: fn=1", sid, b.Function)
+	}
+	mgr.ReleaseSID(sid)
+}
+
+func BenchmarkSparseAllocator10k(b *testing.B) {
+	loc := Locator{
+		Name:     "BENCH_F3232",
+		BlockLen: 32, NodeLen: 32, FunctionLen: 32, ArgumentLen: 0,
+		Behavior:          BehaviorNextCSID,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xFFFF_FFFE,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		a := NewSparseAllocator(&loc)
+		for range 10_000 {
+			if _, err := a.Allocate(nil); err != nil {
+				b.Fatalf("Allocate: %v", err)
+			}
+		}
+	}
+}

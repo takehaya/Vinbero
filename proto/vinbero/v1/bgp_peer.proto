@@ -1,0 +1,240 @@
+syntax = "proto3";
+
+package vinbero.v1;
+
+option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
+
+// BgpPeerService manages BGP neighbors, TCP-AO keychains, and BFD status on
+// the in-process BGP speaker.
+//
+// Secret hygiene: authentication credentials are supplied strictly by
+// reference ("file:/abs/path" or "env:VAR_NAME") and never persisted or
+// returned in raw form.
+service BgpPeerService {
+  rpc PeerAdd(PeerAddRequest) returns (PeerAddResponse);
+  rpc PeerUpdate(PeerUpdateRequest) returns (PeerUpdateResponse);
+  rpc PeerDelete(PeerDeleteRequest) returns (PeerDeleteResponse);
+  rpc PeerGet(PeerGetRequest) returns (PeerGetResponse);
+  rpc PeerList(PeerListRequest) returns (PeerListResponse);
+  rpc PeerReset(PeerResetRequest) returns (PeerResetResponse);
+  rpc PeerEnable(PeerEnableRequest) returns (PeerEnableResponse);
+  rpc PeerDisable(PeerDisableRequest) returns (PeerDisableResponse);
+  rpc TcpAoKeychainPut(TcpAoKeychainPutRequest) returns (TcpAoKeychainPutResponse);
+  rpc TcpAoKeychainDelete(TcpAoKeychainDeleteRequest) returns (TcpAoKeychainDeleteResponse);
+  rpc TcpAoKeychainList(TcpAoKeychainListRequest) returns (TcpAoKeychainListResponse);
+  rpc BfdStatus(BfdStatusRequest) returns (BfdStatusResponse);
+}
+
+enum BgpPeerAuthMode {
+  BGP_PEER_AUTH_MODE_UNSPECIFIED = 0;
+  BGP_PEER_AUTH_MODE_NONE = 1;
+  BGP_PEER_AUTH_MODE_MD5 = 2;
+  BGP_PEER_AUTH_MODE_TCP_AO = 3;
+}
+
+enum BgpPeerResetDirection {
+  BGP_PEER_RESET_DIRECTION_UNSPECIFIED = 0;
+  BGP_PEER_RESET_DIRECTION_HARD = 1;
+  BGP_PEER_RESET_DIRECTION_SOFT_IN = 2;
+  BGP_PEER_RESET_DIRECTION_SOFT_OUT = 3;
+  BGP_PEER_RESET_DIRECTION_SOFT_BOTH = 4;
+}
+
+enum BgpTcpAoAlgorithm {
+  BGP_TCP_AO_ALGORITHM_UNSPECIFIED = 0;
+  BGP_TCP_AO_ALGORITHM_HMAC_SHA1_96 = 1;
+  BGP_TCP_AO_ALGORITHM_AES_128_CMAC_96 = 2;
+  BGP_TCP_AO_ALGORITHM_HMAC_SHA256_96 = 3;
+  BGP_TCP_AO_ALGORITHM_HMAC_SHA256_128 = 4;
+}
+
+message BgpPeerAuth {
+  BgpPeerAuthMode mode = 1;
+  // Reference URI ("file:/abs/path" or "env:VAR_NAME"). Raw secrets are rejected.
+  string md5_password_ref = 2;
+  string tcp_ao_keychain = 3;
+  uint32 tcp_ao_send_id = 4;
+}
+
+message BgpPeerBfdConfig {
+  bool enabled = 1;
+  uint32 min_tx_ms = 2;
+  uint32 min_rx_ms = 3;
+  uint32 multiplier = 4;
+  bool multihop = 5;
+}
+
+message BgpPeerConfig {
+  string neighbor = 1;
+  uint32 peer_asn = 2;
+  string description = 3;
+  string local_address = 4;
+  uint32 remote_port = 5;
+  uint32 hold_time_sec = 6;
+  uint32 keepalive_sec = 7;
+  uint32 connect_retry_sec = 8;
+  repeated string families = 9;
+  bool passive = 10;
+  bool add_paths_receive = 11;
+  uint32 ebgp_multihop = 12;
+  bool admin_down = 13;
+  BgpPeerAuth auth = 14;
+  BgpPeerBfdConfig bfd = 15;
+}
+
+message BgpPeerFamilyCount {
+  string family = 1;
+  uint64 received = 2;
+  uint64 accepted = 3;
+  uint64 advertised = 4;
+}
+
+message BgpBfdPeerState {
+  string neighbor = 1;
+  string session_state = 2;
+  string remote_session_state = 3;
+  string local_diagnostic = 4;
+  string remote_diagnostic = 5;
+  uint32 local_discriminator = 6;
+  uint32 remote_discriminator = 7;
+  uint64 failure_transitions = 8;
+  uint64 last_failure_time = 9;
+  uint32 remote_min_rx_usec = 10;
+}
+
+// BgpPeerAuthStatus reports authentication metadata only; raw keys are never included.
+message BgpPeerAuthStatus {
+  BgpPeerAuthMode mode = 1;
+  bool configured = 2;
+  string auth_ref = 3;
+  string tcp_ao_keychain = 4;
+  uint32 tcp_ao_send_id = 5;
+}
+
+message BgpPeerStatus {
+  string neighbor = 1;
+  uint32 peer_asn = 2;
+  uint32 local_asn = 3;
+  string description = 4;
+  string local_address = 5;
+  uint32 remote_port = 6;
+  bool passive = 7;
+  bool admin_down = 8;
+  uint32 ebgp_multihop = 9;
+  uint32 hold_time_sec = 10;
+  uint32 keepalive_sec = 11;
+  uint32 connect_retry_sec = 12;
+  bool add_paths_receive = 13;
+  repeated string families = 14;
+  string session_state = 15;
+  string admin_state = 16;
+  string router_id = 17;
+  int64 uptime_unix_sec = 18;
+  int64 downtime_unix_sec = 19;
+  uint32 flops = 20;
+  repeated BgpPeerFamilyCount family_counts = 21;
+  BgpPeerAuthStatus auth = 22;
+  BgpPeerBfdConfig bfd = 23;
+  BgpBfdPeerState bfd_state = 24;
+  bool config_owned = 25;
+}
+
+message BgpTcpAoKey {
+  uint32 send_id = 1;
+  uint32 receive_id = 2;
+  BgpTcpAoAlgorithm algorithm = 3;
+  // Reference URI ("file:/abs/path" or "env:VAR_NAME"). Raw secrets are rejected.
+  string master_key_ref = 4;
+  bool exclude_tcp_options = 5;
+}
+
+message BgpTcpAoKeychain {
+  string name = 1;
+  repeated BgpTcpAoKey keys = 2;
+  bool config_owned = 3;
+}
+
+message PeerAddRequest {
+  BgpPeerConfig peer = 1;
+}
+
+message PeerAddResponse {
+  BgpPeerStatus peer = 1;
+}
+
+message PeerUpdateRequest {
+  BgpPeerConfig peer = 1;
+  bool do_soft_reset_in = 2;
+}
+
+message PeerUpdateResponse {
+  BgpPeerStatus peer = 1;
+  bool needs_soft_reset_in = 2;
+}
+
+message PeerDeleteRequest {
+  string neighbor = 1;
+}
+
+message PeerDeleteResponse {}
+
+message PeerGetRequest {
+  string neighbor = 1;
+}
+
+message PeerGetResponse {
+  BgpPeerStatus peer = 1;
+}
+
+message PeerListRequest {}
+
+message PeerListResponse {
+  repeated BgpPeerStatus peers = 1;
+}
+
+message PeerResetRequest {
+  string neighbor = 1;
+  BgpPeerResetDirection direction = 2;
+  string communication = 3;
+}
+
+message PeerResetResponse {}
+
+message PeerEnableRequest {
+  string neighbor = 1;
+}
+
+message PeerEnableResponse {}
+
+message PeerDisableRequest {
+  string neighbor = 1;
+  string communication = 2;
+}
+
+message PeerDisableResponse {}
+
+message TcpAoKeychainPutRequest {
+  BgpTcpAoKeychain keychain = 1;
+}
+
+message TcpAoKeychainPutResponse {
+  BgpTcpAoKeychain keychain = 1;
+}
+
+message TcpAoKeychainDeleteRequest {
+  string name = 1;
+}
+
+message TcpAoKeychainDeleteResponse {}
+
+message TcpAoKeychainListRequest {}
+
+message TcpAoKeychainListResponse {
+  repeated BgpTcpAoKeychain keychains = 1;
+}
+
+message BfdStatusRequest {}
+
+message BfdStatusResponse {
+  repeated BgpBfdPeerState peers = 1;
+}

@@ -21,8 +21,8 @@ import (
 // MainRouteChanges are changes of the IPv6 routes in the kernel's main table,
 // each prefix once.
 type MainRouteChanges struct {
-	// Gone are the prefixes a BGP route (RTPROT_BGP) was removed for, by the
-	// kernel or by any program, this daemon included.
+	// Gone are the prefixes a Vinbero BGP route (RTPROT_BGP, fib.RouteMetric)
+	// was removed for, by the kernel or by any program, this daemon included.
 	Gone []netip.Prefix
 	// Connected are the destinations of added routes without a gateway: an
 	// address in one is directly connected, which the kernel asks of the
@@ -154,7 +154,7 @@ func mainRouteChange(u netlink.RouteUpdate) MainRouteChanges {
 	p, ok := fib.IPNetToPrefix(u.Dst)
 	switch {
 	case !ok:
-	case u.Type == unix.RTM_DELROUTE && u.Protocol == unix.RTPROT_BGP:
+	case u.Type == unix.RTM_DELROUTE && u.Protocol == unix.RTPROT_BGP && u.Priority == fib.RouteMetric:
 		return MainRouteChanges{Gone: []netip.Prefix{p}}
 	case u.Type == unix.RTM_NEWROUTE && onLink(&u.Route):
 		return MainRouteChanges{Connected: []netip.Prefix{p}}

@@ -122,7 +122,9 @@ static __always_inline struct headend_entry *try_bd_peer_lookup(
         // port directly. A MAC learned on the ingress port itself is
         // dropped, as the bridge would (no hairpin). A BD without a
         // devmap is left to the bridge, like its BUM.
-        *out_action = dst.oif == ctx->ingress_ifindex ? XDP_DROP : xdp_redirect_dev(dst.oif);
+        *out_action = dst.oif == ctx->ingress_ifindex
+            ? xdp_drop_ctx(ctx, STATS_L2_HAIRPIN_DROP)
+            : xdp_redirect_dev(dst.oif);
         return NULL;
     }
     *out_action = XDP_PASS;
@@ -157,9 +159,9 @@ static __noinline int try_l2_headend(
     __u32 flow_hash = ecmp_flow_hash_l2(ctx);
     encap = ecmp_resolve_headend(encap, flow_hash);
     if (!encap)
-        return XDP_DROP;
+        return xdp_drop_stat(STATS_ECMP_DEAD_DROP, pkt_len);
 
     if (tailcall_ctx_write_headend(encap, 0, DISPATCH_HEADEND_L2, encap->mode, flow_hash) == 0)
         bpf_tail_call(ctx, &headend_l2_progs, encap->mode);
-    return XDP_DROP;
+    return xdp_drop_stat(STATS_PKT_PARSE_DROP, pkt_len);
 }

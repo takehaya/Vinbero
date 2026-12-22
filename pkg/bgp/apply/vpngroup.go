@@ -46,12 +46,18 @@ func (rk vpnRouteKey) dest(vrfID uint32) vpnDestKey {
 	return vpnDestKey{vrf: vrfID, family: rk.family, prefix: rk.prefix}
 }
 
-// vpnPathKey identifies one contributing path. RD distinguishes the PEs and
-// PathSource distinguishes paths within a peer, so two PEs advertising one
-// prefix, or one peer sending several paths under ADD-PATH, both land on
-// distinct keys.
+type vpnPathOrigin uint8
+
+const (
+	vpnOriginL3VPN      vpnPathOrigin = 0
+	vpnOriginEVPNRT5    vpnPathOrigin = 1
+	vpnOriginEVPNRT2IRB vpnPathOrigin = 2
+)
+
 type vpnPathKey struct {
+	origin vpnPathOrigin
 	rd     string
+	etag   uint32
 	source bgp.PathSource
 }
 
@@ -462,8 +468,8 @@ func groupFingerprint(ms []*vpnPath, src [16]byte) []string {
 // alone. A route received while the source locator was missing is tracked
 // but not written, and nothing else would deliver it again; one written
 // earlier takes the locator's new prefix if it changed, and so do the EVPN
-// peers and aliasing groups (an EVPN route that could not be written is not
-// tracked, so the caller replays the EVPN loc-rib for those); a write or
+// peers and aliasing groups (an EVPN route that waited for the locator is not
+// retried here, so the caller replays the EVPN loc-rib for those); a write or
 // removal that failed is retried, except those of kernel routes
 // (ReconcileUnicast). Without the source locator the work that
 // needs no source still runs: removals, dissolves, GTP4-embed downlinks and
@@ -503,6 +509,7 @@ func (a *Applier) ReconcileTracked() error {
 
 	a.evpnMu.Lock()
 	evpnFailed = a.reconcileEVPNSource()
+	evpnFailed += a.retryEVPNRoutes()
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 

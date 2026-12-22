@@ -220,8 +220,8 @@ func TestApplier_EVPNRT2BdFull(t *testing.T) {
 		t.Error("BD-full must not write an FDB entry for the rejected MAC")
 	}
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:d3::")})
-	if st, ok := a.evpn.mcast[evpnMcastKey{rd: "65000:100"}]; !ok || !bpf.FloodPeerRange.Contains(st.index) {
-		t.Errorf("RT3 with the unicast range full: ledger %+v installed=%v, want a flood slot", st, ok)
+	if idx, ok := floodSlot(a, "65000:100"); !ok || !bpf.FloodPeerRange.Contains(idx) {
+		t.Errorf("RT3 with the unicast range full: index %d installed=%v, want a flood slot", idx, ok)
 	}
 }
 
@@ -321,6 +321,16 @@ func rt3(sid string) *bgp.EVPNRoute {
 	}
 }
 
+// floodSlot is the index of the flood bd_peer behind the RT3 of rd (Ethernet
+// Tag 0, no originating router IP).
+func floodSlot(a *Applier, rd string) (uint16, bool) {
+	pk, ok := a.evpn.mcast[evpnMcastKey{rd: rd}]
+	if !ok {
+		return 0, false
+	}
+	return a.evpn.floods[pk].index, true
+}
+
 // An RT3 installs a BUM flood bd_peer (End.DT2M) without touching the FDB.
 func TestApplier_EVPNRT3Install(t *testing.T) {
 	a, fh := evpnApplier(t)
@@ -397,22 +407,28 @@ func TestApplier_EVPNRT3InvalidSIDOrNoBindingSkipped(t *testing.T) {
 	}
 }
 
-// A DeleteBdPeer failure on RT3 withdraw must keep the reverse index so a retry
-// can still remove the flood peer (mirrors the RT2 withdraw error path).
-func TestApplier_EVPNRT3WithdrawDeleteErrorKeepsLedger(t *testing.T) {
+// A DeleteBdPeer failure on RT3 withdraw must keep the peer's record and ask
+// for a retry: BGP sends nothing more, and the peer would replicate BUM frames
+// to a PE that left for good.
+func TestApplier_EVPNRT3WithdrawDeleteErrorIsRetried(t *testing.T) {
 	a, fh := evpnApplier(t)
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt3("fd00:2:2:24::")})
+	requests := 0
+	a.SetTrackedRetry(func() { requests++ })
 
 	fh.bdPeerDelErr = errors.New("boom")
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt3("fd00:2:2:24::")})
-	if len(a.evpn.mcast) != 1 || len(fh.bdPeers) != 1 {
-		t.Fatalf("failed DeleteBdPeer must keep ledger and peer; mcast=%d peers=%v", len(a.evpn.mcast), fh.bdPeers)
+	if len(a.evpn.floods) != 1 || len(fh.bdPeers) != 1 || requests != 1 {
+		t.Fatalf("after a failed DeleteBdPeer: records=%d peers=%v retry requests=%d, want 1 each", len(a.evpn.floods), fh.bdPeers, requests)
+	}
+	if err := a.ReconcileTracked(); err == nil {
+		t.Error("the tracked pass reported success with the peer still installed")
 	}
 
 	fh.bdPeerDelErr = nil
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt3("fd00:2:2:24::")})
-	if len(a.evpn.mcast) != 0 || len(fh.bdPeers) != 0 {
-		t.Errorf("retry withdraw must clear all state; mcast=%d peers=%v", len(a.evpn.mcast), fh.bdPeers)
+	reconcileTracked(t, a)
+	if len(a.evpn.floods) != 0 || len(fh.bdPeers) != 0 {
+		t.Errorf("the retry must clear all state; records=%d peers=%v", len(a.evpn.floods), fh.bdPeers)
 	}
 }
 
@@ -771,4 +787,30 @@ func TestApplier_EVPNMassWithdraw(t *testing.T) {
 			t.Errorf("an advertisement disturbed the FDB: %d MACs remain", len(fh.fdb))
 		}
 	})
+}
+
+// evpnTwoBDApplier is evpnApplier with a second bridge domain, bd 200 under RT
+// "65000:200", and the manager that holds the bindings.
+func evpnTwoBDApplier(t *testing.T, locs *locator.Manager) (*Applier, *fakeHeadend, *vrfbgp.Manager) {
+	t.Helper()
+	fh, vm := newFakeHeadend(), vrfbgp.NewManager()
+	for i, bd := range []uint16{100, 200} {
+		name := fmt.Sprintf("evi-%d", bd)
+		if _, err := vm.VRF().SetBridge(name, vrf.Bridge{Name: fmt.Sprintf("br%d", bd), BdID: bd, Ifindex: uint32(5 + i)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.Bind(evpnBinding(name, fmt.Sprintf("65000:%d", bd))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return NewApplier(fh, locs, vm, &fakeFib{}, "LOC1", 65000, zap.NewNop()), fh, vm
+}
+
+// evpnBinding imports rts into VRF name under the evpn family.
+func evpnBinding(name string, rts ...string) vrfbgp.Binding {
+	var targets []vrfbgp.RouteTarget
+	for _, rt := range rts {
+		targets = append(targets, vrfbgp.RouteTarget{RT: rt, Direction: vrfbgp.DirectionImport})
+	}
+	return vrfbgp.Binding{VRFName: name, Families: map[bgp.Family]vrfbgp.FamilyPolicy{bgp.FamilyEVPN: {RouteTargets: targets}}}
 }
