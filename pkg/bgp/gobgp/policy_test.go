@@ -175,6 +175,108 @@ func TestPolicy_StatementNameIsolationAndDAGGuards(t *testing.T) {
 	}
 }
 
+func TestPolicy_DeleteDefinedSetCrossTypeNameCollision(t *testing.T) {
+	ctx := context.Background()
+	s := startPolicyTestSession(t, 65100, "192.0.2.1", policyFreePort(t), false)
+
+	// Two sets of different types sharing the same name "cust".
+	if err := s.PutDefinedSet(ctx, bgp.DefinedSet{
+		Type:     bgp.DefinedSetPrefix,
+		Name:     "cust",
+		Prefixes: []bgp.PrefixMatch{{CIDR: "10.0.0.0/8"}},
+	}); err != nil {
+		t.Fatalf("PutDefinedSet(prefix/cust): %v", err)
+	}
+	if err := s.PutDefinedSet(ctx, bgp.DefinedSet{
+		Type: bgp.DefinedSetCommunity,
+		Name: "cust",
+		List: []string{"65001:100"},
+	}); err != nil {
+		t.Fatalf("PutDefinedSet(community/cust): %v", err)
+	}
+	if err := s.PutPolicy(ctx, bgp.RoutePolicy{
+		Name: "match-comm",
+		Statements: []bgp.PolicyStatement{{
+			Name:       "10",
+			Conditions: bgp.PolicyConditions{CommunitySet: &bgp.MatchSetRef{Name: "cust"}},
+			Actions:    bgp.PolicyActions{Disposition: bgp.RouteDispositionAccept},
+		}},
+	}); err != nil {
+		t.Fatalf("PutPolicy: %v", err)
+	}
+	if err := s.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target:        bgp.PolicyTargetGlobal,
+		Direction:     bgp.PolicyDirectionImport,
+		Policies:      []string{"match-comm"},
+		DefaultAction: bgp.RouteDispositionReject,
+	}, false); err != nil {
+		t.Fatalf("SetPolicyAssignment: %v", err)
+	}
+
+	// Deleting the unreferenced prefix/cust must succeed even though community/cust is in use.
+	if err := s.DeleteDefinedSet(ctx, bgp.DefinedSetPrefix, "cust"); err != nil {
+		t.Fatalf("DeleteDefinedSet(prefix/cust) failed despite being unreferenced: %v", err)
+	}
+
+	// community/cust must still exist and remain undeletable while referenced.
+	sets, err := s.ListDefinedSets(ctx, "")
+	if err != nil {
+		t.Fatalf("ListDefinedSets: %v", err)
+	}
+	if len(sets) != 1 || sets[0].Type != bgp.DefinedSetCommunity || sets[0].Name != "cust" {
+		t.Fatalf("ListDefinedSets = %+v, want only community/cust", sets)
+	}
+	if err := s.DeleteDefinedSet(ctx, bgp.DefinedSetCommunity, "cust"); !errors.Is(err, bgp.ErrDefinedSetInUse) {
+		t.Fatalf("DeleteDefinedSet(community/cust): err = %v, want ErrDefinedSetInUse", err)
+	}
+
+	// Verify GoBGP's own definedSetMap removed prefix/cust while keeping community/cust and the global assignment.
+	var gobgpPrefixes, gobgpCommunities int
+	if err := s.bgpServer().ListDefinedSet(ctx, &gobgpapi.ListDefinedSetRequest{
+		DefinedType: gobgpapi.DefinedType_DEFINED_TYPE_PREFIX,
+	}, func(ds *gobgpapi.DefinedSet) {
+		gobgpPrefixes++
+	}); err != nil {
+		t.Fatalf("gobgp ListDefinedSet(prefix): %v", err)
+	}
+	if err := s.bgpServer().ListDefinedSet(ctx, &gobgpapi.ListDefinedSetRequest{
+		DefinedType: gobgpapi.DefinedType_DEFINED_TYPE_COMMUNITY,
+	}, func(ds *gobgpapi.DefinedSet) {
+		gobgpCommunities++
+	}); err != nil {
+		t.Fatalf("gobgp ListDefinedSet(community): %v", err)
+	}
+	if gobgpPrefixes != 0 || gobgpCommunities != 1 {
+		t.Fatalf("gobgp defined sets after delete: prefixes=%d communities=%d, want 0 and 1", gobgpPrefixes, gobgpCommunities)
+	}
+	var gotAssigns int
+	if err := s.bgpServer().ListPolicyAssignment(ctx, &gobgpapi.ListPolicyAssignmentRequest{
+		Name:      bgp.PolicyTargetGlobal,
+		Direction: gobgpapi.PolicyDirection_POLICY_DIRECTION_IMPORT,
+	}, func(a *gobgpapi.PolicyAssignment) {
+		if len(a.GetPolicies()) == 1 && a.GetPolicies()[0].GetName() == "match-comm" {
+			gotAssigns++
+		}
+	}); err != nil {
+		t.Fatalf("gobgp ListPolicyAssignment: %v", err)
+	}
+	if gotAssigns != 1 {
+		t.Fatalf("gobgp global import assignment lost after SetPolicies delete: gotAssigns=%d", gotAssigns)
+	}
+
+	// Re-putting + deleting prefix/cust works cleanly.
+	if err := s.PutDefinedSet(ctx, bgp.DefinedSet{
+		Type:     bgp.DefinedSetPrefix,
+		Name:     "cust",
+		Prefixes: []bgp.PrefixMatch{{CIDR: "10.1.0.0/16"}},
+	}); err != nil {
+		t.Fatalf("re-PutDefinedSet(prefix/cust): %v", err)
+	}
+	if err := s.DeleteDefinedSet(ctx, bgp.DefinedSetPrefix, "cust"); err != nil {
+		t.Fatalf("second DeleteDefinedSet(prefix/cust): %v", err)
+	}
+}
+
 func TestPolicy_GoBGPExtAndLargeCommunityParity(t *testing.T) {
 	ctx := context.Background()
 	s := startPolicyTestSession(t, 65001, "192.0.2.1", -1, false)

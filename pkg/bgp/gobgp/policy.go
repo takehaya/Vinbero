@@ -84,14 +84,26 @@ func (s *Session) DeleteDefinedSet(ctx context.Context, typ bgp.DefinedSetType, 
 	if refPol := s.definedSetReferencedByLocked(key); refPol != "" {
 		return fmt.Errorf("%w: %s/%s referenced by policy %q", bgp.ErrDefinedSetInUse, normType, name, refPol)
 	}
-	if err := srv.DeleteDefinedSet(ctx, &gobgpapi.DeleteDefinedSetRequest{
-		DefinedSet: &gobgpapi.DefinedSet{
-			DefinedType: definedSetTypeToAPI(normType),
-			Name:        name,
-		},
-		All: true,
-	}); err != nil {
-		return fmt.Errorf("delete defined set %s/%s: %w", normType, name, err)
+	if s.definedSetNameReferencedLocked(name) {
+		// GoBGP's RoutingPolicy.inUse compares set names without type, so
+		// DeleteDefinedSet(all=true) refuses deleting an unused set when a
+		// policy references a different-type set with the same name.
+		// SetPolicies rebuilds the typed maps atomically without dropping sessions.
+		nextSets := maps.Clone(s.definedSets)
+		delete(nextSets, key)
+		if err := s.syncAllPoliciesLocked(ctx, srv, nextSets, s.policies); err != nil {
+			return fmt.Errorf("delete defined set %s/%s: %w", normType, name, err)
+		}
+	} else {
+		if err := srv.DeleteDefinedSet(ctx, &gobgpapi.DeleteDefinedSetRequest{
+			DefinedSet: &gobgpapi.DefinedSet{
+				DefinedType: definedSetTypeToAPI(normType),
+				Name:        name,
+			},
+			All: true,
+		}); err != nil {
+			return fmt.Errorf("delete defined set %s/%s: %w", normType, name, err)
+		}
 	}
 	delete(s.definedSets, key)
 	return nil
@@ -449,6 +461,17 @@ func (s *Session) definedSetReferencedByLocked(key bgp.DefinedSetKey) string {
 		}
 	}
 	return ""
+}
+
+func (s *Session) definedSetNameReferencedLocked(name string) bool {
+	for _, p := range s.policies {
+		for _, ref := range p.ReferencedDefinedSets() {
+			if ref.Name == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Session) policyReferencedByLocked(name string) (string, bgp.PolicyDirection, bool) {
