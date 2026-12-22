@@ -214,7 +214,7 @@ sequenceDiagram
 
 If the SR Policy has not arrived yet or has been withdrawn, the sr_policy_map lookup misses and the route falls back to the bare service SID. A policy_id keeps a reference count of the steering routes, and is reclaimed for reuse once neither references nor candidates are left.
 
-> Note: FRR 10.2, the peer that receives the advertisement here, does not accept SR Policy (SAFI 73). Interop for `BgpAdvertiseSrPolicy` works when the peer is an implementation that can receive SR Policy (Cisco IOS XR / Nokia SR OS / GoBGP / Vinbero).
+> Note: FRR 10.2, the peer the advertisement is sent to here, does not receive SR Policy (SAFI 73). Interop for `BgpAdvertiseSrPolicy` works when the peer is an implementation that can receive SR Policy (Cisco IOS XR / Nokia SR OS / GoBGP / Vinbero).
 
 ---
 
@@ -629,7 +629,7 @@ sequenceDiagram
     V-->>Op: [{name: "RX_PACKETS", packets: 10000, bytes: 1500000},<br/>{name: "PASS", packets: 8450, bytes: 1267500},<br/>{name: "DROP", packets: 50, bytes: 7500},<br/>{name: "REDIRECT", packets: 1500, bytes: 225000},<br/>{name: "ABORTED", packets: 0, bytes: 0}]
 
     Op->>V: StatsReset
-    V->>BPF: zero every CPU and every key
+    V->>BPF: zero all keys on all CPUs
     V-->>Op: Reset OK
 ```
 
