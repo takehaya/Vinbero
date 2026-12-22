@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -32,15 +33,19 @@ func pluginCommand() *cli.Command {
 			{
 				Name:  "validate",
 				Usage: "Validate a plugin ELF locally (no server contact)",
-				Description: "Exit codes: 0=OK, 1=validation failure, 2=file/parse error.\n" +
+				Description: "Exit codes: 0=OK, 1=validation failure, 2=file/parse error or an unknown --type.\n" +
 					"Use in CI to catch contract violations before upload.",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "prog", Required: true, Usage: "Path to compiled BPF ELF object file"},
 					&cli.StringFlag{Name: "program", Required: true, Usage: "BPF program function name in the ELF"},
+					&cli.StringFlag{Name: "type", Usage: "Slot type the plugin is for, to check its tail calls against: " + pluginMapTypesCSV()},
 				},
 				Action: func(c *cli.Context) error {
 					elfPath := c.String("prog")
 					programName := c.String("program")
+					if t := c.String("type"); t != "" && !slices.Contains(bpf.PluginRegistrableMapTypes, t) {
+						return cli.Exit(fmt.Errorf("unknown --type %q (expected one of %s)", t, pluginMapTypesCSV()), 2)
+					}
 
 					spec, err := ebpf.LoadCollectionSpec(elfPath)
 					if err != nil {
@@ -51,7 +56,7 @@ func pluginCommand() *cli.Command {
 					// from the server with `validate.ro_enforce: enforce`. The
 					// daemon may still default to warn-only during the staged
 					// rollout (see config.ValidateConfig).
-					if _, err := bpf.ValidatePluginCollection(spec, programName, bpf.SharedReadOnlyMapNamesSet()); err != nil {
+					if _, err := bpf.ValidatePluginForSlot(spec, programName, c.String("type"), bpf.SharedReadOnlyMapNamesSet()); err != nil {
 						return cli.Exit(err, 1)
 					}
 					fmt.Printf("OK: %s (program=%s) passes plugin contract\n", elfPath, programName)
@@ -355,7 +360,7 @@ func pluginAuxCommand() *cli.Command {
 			},
 			{
 				Name:  "purge",
-				Usage: "Free every aux index owned by (map-type, slot). Run after `plugin unregister` to clean up leftover indices.",
+				Usage: "Free the aux indices owned by (map-type, slot) that no SID uses. Run after `plugin unregister` to clean up leftover indices.",
 				Flags: []cli.Flag{typeFlag, slotFlag},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
@@ -373,6 +378,10 @@ func pluginAuxCommand() *cli.Command {
 					}
 					fmt.Printf("Purged %d plugin_aux entries from %s/%d\n",
 						resp.Msg.PurgedCount, req.MapType, req.Slot)
+					if kept := resp.Msg.InUseIndices; len(kept) > 0 {
+						fmt.Printf("Kept %d plugin_aux entries that SIDs still use: %v; delete those SIDs and purge again\n",
+							len(kept), kept)
+					}
 					return nil
 				},
 			},

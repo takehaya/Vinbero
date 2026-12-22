@@ -12,8 +12,8 @@ import (
 
 // vpnFamilies are the families the loc-rib replay re-evaluates when the
 // import filter changes: the routes placed in the VRFs that import them,
-// L3VPN and MUP.
-var vpnFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6}
+// L3VPN, MUP, and EVPN (RT5 IP Prefix routes).
+var vpnFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN}
 
 // vpnImportFilterHook turns the binding manager's import filter changes into
 // VPN loc-rib replay requests. The import-RT filter decides a route once,
@@ -61,6 +61,45 @@ type capacityRetrySetter interface {
 	SetCapacityRetry(func([]bgp.Family))
 }
 
+// unicastRetrier is the part of *apply.Applier that writes the kernel routes
+// of unicast prefixes again after a failure, and reports such failures.
+type unicastRetrier interface {
+	ReconcileUnicast() error
+	SetUnicastRetry(func())
+}
+
+// buildReplayers builds the replayer of the loc-rib and the tracked state, and
+// the one of the kernel routes, when BGP is on.
+func (s *Server) buildReplayers() {
+	if s.vpnReplay == nil {
+		return
+	}
+	var tracked func() error
+	if s.tracked != nil {
+		tracked = s.tracked.ReconcileTracked
+	}
+	s.replayer = newVPNReplayer(s.vpnReplay, tracked, s.logger)
+	if u, ok := s.tracked.(unicastRetrier); ok {
+		// It is never asked for a replay, only for its tracked pass.
+		s.unicastReplayer = newVPNReplayer(nil, u.ReconcileUnicast, s.logger.Named("unicast"))
+	}
+}
+
+// wireRetries has the applier ask the replayers for a pass when a write fails
+// outside one, or when freed room may let a waiting write or refused route
+// succeed.
+func (s *Server) wireRetries() {
+	if r, ok := s.tracked.(trackedRetrySetter); ok && s.replayer != nil {
+		r.SetTrackedRetry(s.replayer.requestTrackedAfterFailure)
+	}
+	if r, ok := s.tracked.(capacityRetrySetter); ok && s.replayer != nil {
+		r.SetCapacityRetry(s.replayer.requestAfterFree)
+	}
+	if u, ok := s.tracked.(unicastRetrier); ok && s.unicastReplayer != nil {
+		u.SetUnicastRetry(s.unicastReplayer.requestTrackedAfterFailure)
+	}
+}
+
 // sourceLocatorHooks wraps the locator add and delete with what the BGP
 // source locator (bgp.global.source_locator) needs. Every headend entry the
 // applier writes takes its encapsulation source from that locator, and the
@@ -70,8 +109,8 @@ type capacityRetrySetter interface {
 //   - Registering it writes the routes the applier tracks within the RPC:
 //     those received while it was missing, and those already written whose
 //     source moved with the locator's prefix. It then requests a replay of
-//     the EVPN loc-rib, since an EVPN route that could not be written is not
-//     tracked. That replay runs the tracked pass again, and the replayer
+//     the EVPN loc-rib, since the tracked pass does not install EVPN routes
+//     that waited for the locator. That replay runs the tracked pass again, and the replayer
 //     retries what still fails (see vpnReplayer), so a write that fails
 //     here converges. The locator stays registered and the RPC succeeds
 //     either way.

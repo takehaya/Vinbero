@@ -14,12 +14,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// DumpTable replays a registered table's existing routes through the same
+// syncTable runs a listing SyncTable asked for on the test's goroutine, as
+// the watcher's does, and returns its error.
+func syncTable(w *RouteWatcher, table uint32) error {
+	if err := w.SyncTable(table); err != nil {
+		return err
+	}
+	return w.syncRequested()
+}
+
+// SyncTable replays a registered table's existing routes through the same
 // protocol allowlist as the live path: a route of a protocol outside the
 // registered keywords is dropped (RTPROT_BGP is never redistributed, so a
 // received route cannot be advertised back out), a route with no destination
 // carries no prefix, and both address families are delivered.
-func TestDumpTableReplaysFilteredRoutes(t *testing.T) {
+func TestSyncTableReplaysFilteredRoutes(t *testing.T) {
 	tests := []struct {
 		name      string
 		protocols []string
@@ -70,8 +79,8 @@ func TestDumpTableReplaysFilteredRoutes(t *testing.T) {
 			w.routeList = func(uint32) ([]netlink.Route, error) {
 				return []netlink.Route{tt.route}, nil
 			}
-			if err := w.DumpTable(100); err != nil {
-				t.Fatalf("DumpTable: %v", err)
+			if err := syncTable(w, 100); err != nil {
+				t.Fatalf("SyncTable: %v", err)
 			}
 			if !slices.Equal(sink.calls, tt.want) {
 				t.Errorf("delivered %+v, want %+v", sink.calls, tt.want)
@@ -80,9 +89,9 @@ func TestDumpTableReplaysFilteredRoutes(t *testing.T) {
 	}
 }
 
-// A listing failure is returned to the caller instead of being reported as an
+// A listing failure is returned for a retry instead of being taken as an
 // empty table, and no route reaches the sink.
-func TestDumpTableReturnsListError(t *testing.T) {
+func TestSyncTableReturnsListError(t *testing.T) {
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
@@ -91,8 +100,8 @@ func TestDumpTableReturnsListError(t *testing.T) {
 	w.routeList = func(uint32) ([]netlink.Route, error) {
 		return nil, errors.New("results may be incomplete or inconsistent")
 	}
-	if err := w.DumpTable(100); err == nil {
-		t.Fatal("DumpTable should return the listing failure")
+	if err := syncTable(w, 100); err == nil {
+		t.Fatal("the listing should return the listing failure")
 	}
 	if len(sink.calls) != 0 {
 		t.Errorf("a failed listing delivered %+v", sink.calls)

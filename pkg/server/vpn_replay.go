@@ -45,10 +45,9 @@ const (
 // The binding is already committed when a replay is requested, and the routes
 // it rescues are never re-delivered, so the RPC cannot usefully report a
 // failure. What a failure needs decides the retry (see
-// apply.Applier.ReplayAndReconcile): a failed write of tracked state is
-// retried with the tracked pass alone, a route a replay could not write and
-// does not track by another replay of its family, and a replay that could
-// not read the rib by the whole replay. Retries back off and are bounded: a
+// apply.Applier.ReplayAndReconcile): a failed write is retried with the
+// tracked pass alone, and a replay that could not read the rib by the whole
+// replay. Retries back off and are bounded: a
 // series that still fails after vpnReplayMaxRetries retries is logged once
 // and dropped, except that the tracked pass is tried again when the cool-down
 // (vpnReplayFailureCooldown) ends, and so is the replay of a family with
@@ -58,6 +57,11 @@ const (
 // a failed write or a refused route runs without waiting out the backoff or
 // the cool-down (see requestAfterFree). Requests made while a pass runs
 // are merged into the next one.
+//
+// Everything one replayer retries shares its series and its cool-down, so
+// failures that can last go to a replayer of their own: the server has one for
+// the kernel routes of unicast prefixes, whose tracked pass is
+// apply.Applier.ReconcileUnicast, and which is asked for no replay.
 type vpnReplayer struct {
 	replay func([]bgp.Family) error // runs the tracked pass after the replay
 	// tracked runs the tracked pass alone; nil turns tracked-only retries
@@ -398,55 +402,73 @@ func (r *vpnReplayer) recordFailure(
 	return false
 }
 
+type replayBatch struct {
+	families []bgp.Family
+	tracked  bool
+	wait     bool
+	done     bool
+}
+
+func (r *vpnReplayer) takeReplayBatch(series *uint64, delay *time.Duration) replayBatch {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		r.running = false
+		return replayBatch{done: true}
+	}
+	if r.series != *series {
+		*series, *delay = r.series, r.retryMin
+	}
+	if len(r.dirty) == 0 && !r.dirtyTracked {
+		if len(r.retry) == 0 && !r.retryTracked {
+			r.running = false
+			return replayBatch{done: true}
+		}
+		return replayBatch{wait: true}
+	}
+	families, tracked := r.takeDirtyLocked()
+	select {
+	case <-r.wake:
+	default:
+	}
+	return replayBatch{families: families, tracked: tracked}
+}
+
+func (r *vpnReplayer) executeReplayBatch(batch replayBatch, series uint64, delay time.Duration) bool {
+	start := time.Now()
+	var err error
+	switch {
+	case len(batch.families) > 0:
+		err = r.replay(batch.families)
+	case batch.tracked:
+		err = r.tracked()
+	}
+	again, againTracked, failing := classifyReplayError(err, batch.families)
+	r.replayed(batch.families, again)
+	if len(again) == 0 && !againTracked {
+		if len(batch.families) > 0 {
+			r.logger.Info("replayed loc-rib",
+				zap.Any("families", batch.families), zap.Duration("took", time.Since(start)))
+		}
+		return false
+	}
+	return r.recordFailure(series, again, againTracked, failing, delay, err)
+}
+
 func (r *vpnReplayer) run() {
 	delay := r.retryMin
 	var series uint64
 	for {
-		r.mu.Lock()
-		if r.stopped {
-			r.running = false
-			r.mu.Unlock()
+		batch := r.takeReplayBatch(&series, &delay)
+		if batch.done {
 			return
 		}
-		if r.series != series {
-			series, delay = r.series, r.retryMin
-		}
-		if len(r.dirty) == 0 && !r.dirtyTracked {
-			if len(r.retry) == 0 && !r.retryTracked {
-				r.running = false
-				r.mu.Unlock()
-				return
-			}
-			r.mu.Unlock()
+		if batch.wait {
 			r.backoff(delay)
 			delay = min(delay*2, r.retryMax)
 			continue
 		}
-		families, tracked := r.takeDirtyLocked()
-		select {
-		case <-r.wake:
-		default:
-		}
-		r.mu.Unlock()
-
-		start := time.Now()
-		var err error
-		switch {
-		case len(families) > 0:
-			err = r.replay(families)
-		case tracked:
-			err = r.tracked()
-		}
-		again, againTracked, failing := classifyReplayError(err, families)
-		r.replayed(families, again)
-		if len(again) == 0 && !againTracked {
-			if len(families) > 0 {
-				r.logger.Info("replayed loc-rib",
-					zap.Any("families", families), zap.Duration("took", time.Since(start)))
-			}
-			continue
-		}
-		if r.recordFailure(series, again, againTracked, failing, delay, err) {
+		if r.executeReplayBatch(batch, series, delay) {
 			return
 		}
 	}
@@ -528,15 +550,11 @@ func classifyReplayError(err error, families []bgp.Family) (again []bgp.Family, 
 			return
 		}
 		var tw *apply.TrackedWriteError
-		var uw *apply.UnwrittenRoutesError
 		switch {
 		case errors.Is(e, bgp.ErrSessionNotStarted):
 		case errors.As(e, &tw):
 			tracked = true
 			failing += tw.Failed()
-		case errors.As(e, &uw):
-			add(uw.Family)
-			failing += uw.Routes
 		case len(families) == 0:
 			// The tracked pass alone failed in a way it did not count.
 			tracked = true

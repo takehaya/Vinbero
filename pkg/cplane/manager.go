@@ -212,6 +212,11 @@ type Manager struct {
 	// m.plugins). A retry with old == nil must finish Flush before entering
 	// any SID preservation path. Guarded by mu.
 	flushPending map[string]bool
+	// ownerFlushes counts the successful flushes of each name's owner
+	// state. A loss a replaced generation reports late escalates only while
+	// none ran since it was replaced: a flush removed all it handed on
+	// (replacedUnhandled). Guarded by mu.
+	ownerFlushes map[string]uint64
 	// routelessFrom is when a drain may first advance without routes:
 	// ManagerConfig.PeerRoutesHeldUntil.
 	routelessFrom time.Time
@@ -294,6 +299,9 @@ type plugin struct {
 	resyncTimer   *time.Timer
 	resyncStopped bool
 	resyncWholeAt time.Time
+	// flushesAtReplace is Manager.ownerFlushes for the name when a
+	// registration replaced this generation. Guarded by Manager.mu.
+	flushesAtReplace uint64
 }
 
 // ManagerConfig builds a Manager.
@@ -462,6 +470,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		plugins:          make(map[string]*plugin),
 		ran:              make(map[string]bool),
 		flushPending:     make(map[string]bool),
+		ownerFlushes:     make(map[string]uint64),
 		routelessFrom:    cfg.PeerRoutesHeldUntil,
 		unrestored:       make(map[string]UnrestoredPlugin),
 	}
@@ -665,7 +674,8 @@ var ErrPluginNotRegistered = errors.New("plugin is not registered")
 
 // ErrGrantHeld is a data-plane slot or a locator another plugin already
 // holds. Like a behavior claim, it is the caller's to resolve, so the RPC
-// boundary maps it to a failed-precondition code.
+// boundary maps it to a failed-precondition code. A delegation another plugin
+// holds is one too.
 var ErrGrantHeld = errors.New("scope grant is held by another plugin")
 
 // checkGrantsExclusive refuses reg's slots and locators if another
@@ -820,37 +830,71 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 		reflect.DeepEqual(old.reg.Scope, reg.Scope) && old.reg.Limits == reg.Limits
 }
 
+// InvalidRegistrationError is a registration refused for what it asks, as
+// opposed to a daemon failure or to something another plugin holds. It is
+// refused until the request, or the daemon configuration it relies on, is
+// changed, so the RPC boundary reports it as an invalid argument.
+type InvalidRegistrationError struct{ Err error }
+
+func (e *InvalidRegistrationError) Error() string { return e.Err.Error() }
+func (e *InvalidRegistrationError) Unwrap() error { return e.Err }
+
+// prepareRegistration checks a registration on its own, before anything another
+// plugin holds is looked at. What it asks for comes first and the backend that
+// would run it last: a mistake in the families, the input policy or the scope
+// is reported as that mistake also on a daemon that runs no native controllers.
 func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	if err := bpf.ValidatePluginBundleName(reg.Name); err != nil {
-		return nil, err
+		return nil, &InvalidRegistrationError{err}
 	}
+	policy, err := m.validateRegistration(reg)
+	if err != nil {
+		return nil, &InvalidRegistrationError{err}
+	}
+	// Its errors carry their own meaning: ErrNativeDisabled is the daemon's
+	// policy, the rest are wasm.ErrAdmission.
 	if err := m.validateBackend(reg); err != nil {
 		return nil, err
+	}
+	if policy != nil && m.snapshots == nil {
+		return nil, fmt.Errorf("context input API requires a snapshot source")
+	}
+	return policy, nil
+}
+
+// validateRegistration checks what a registration asks against the rules that
+// hold whatever else is registered. Every error is the caller's to fix.
+func (m *Manager) validateRegistration(reg *Registration) (*inputPolicy, error) {
+	// The demux refuses a subscription to such a family too, but only when
+	// the plugin subscribes: by then its claims are taken, it is built, and the exports
+	// of the behaviors an upgrade drops are withdrawn.
+	if err := checkDeliveredFamilies(reg); err != nil {
+		return nil, err
+	}
+	reg.Families = uniqueFamilies(reg.Families)
+	policy, err := parseInputPolicy(reg.Input, reg.Families)
+	if err != nil {
+		return nil, err
+	}
+	if policy != nil {
+		if allowed := staleAllowed(m.sidHoldTime); policy.stale > allowed {
+			return nil, fmt.Errorf("input: stale_seconds %d exceeds the %d s that settings.sid_hold_time_sec (%d s) covers: "+
+				"T_stale may be at most the hold minus %d s, and is always allowed up to %d s",
+				int(policy.stale.Seconds()), int(allowed.Seconds()), int(m.sidHoldTime.Seconds()),
+				int(sidHoldPropagation.Seconds()), int(defaultStale.Seconds()))
+		}
+		for _, c := range policy.contexts {
+			if err := checkContextDelegation(*reg, c); err != nil {
+				return nil, fmt.Errorf("input %q: %w", c.spec.Name, err)
+			}
+		}
+		reg.Input = policy.spec
 	}
 	// A capability with nothing in the scope to exercise it on is an inert
 	// registration: it runs, declares, and has every declaration refused,
 	// which reads as a broken plugin. Refused here rather than at the RPC
 	// so the restore path is held to it too -- a stored registration gone
 	// incoherent is refused instead of restored into that state.
-	if err := checkDeliveredFamilies(reg.Families...); err != nil {
-		return nil, err
-	}
-	policy, err := parseInputPolicy(reg.Input, reg.Families)
-	if err != nil {
-		return nil, err
-	}
-	if allowed := staleAllowed(m.sidHoldTime); policy != nil && policy.stale > allowed {
-		return nil, fmt.Errorf("input: stale_seconds %d exceeds the %d s that settings.sid_hold_time_sec (%d s) covers: "+
-			"T_stale may be at most the hold minus %d s, and is always allowed up to %d s",
-			int(policy.stale.Seconds()), int(allowed.Seconds()), int(m.sidHoldTime.Seconds()),
-			int(sidHoldPropagation.Seconds()), int(defaultStale.Seconds()))
-	}
-	if policy != nil {
-		reg.Input = policy.spec
-		if m.snapshots == nil {
-			return nil, fmt.Errorf("context input API requires a snapshot source")
-		}
-	}
 	if err := ScopeCoversCapabilities(reg.Capabilities, reg.Scope); err != nil {
 		return nil, err
 	}
@@ -941,6 +985,9 @@ func (m *Manager) installPluginGeneration(
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
+	if existed {
+		old.flushesAtReplace = m.ownerFlushes[reg.Name]
+	}
 	p.firstStart = !m.ran[reg.Name]
 	m.ran[reg.Name] = true
 	p.cancel = cancel
@@ -1113,6 +1160,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 // worker: its final in-flight call may have discovered an input/output
 // fault.
 func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	// What the source handoff kept for the adoption of the groups goes
+	// whether they were taken over or not.
+	defer p.ops.groups.sources.adopt(nil)
 	if m.isFlushPending(reg.Name) {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
@@ -1148,6 +1198,9 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
 	}
+	if p.ops.pruneFlushesOwner() {
+		m.ownerFlushed(reg.Name)
+	}
 	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
@@ -1175,6 +1228,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 	if err := p.ops.Flush(); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
+	m.ownerFlushed(reg.Name)
 	m.setFlushPending(reg.Name, false)
 	return nil
 }
@@ -1242,15 +1296,14 @@ func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, re
 // with it. Claiming first closes that window, because the claim is what
 // the demux consults, not the plugin's existence.
 //
-// A plugin that then fails to restore has its reservation released, in
-// Restore.
+// A plugin that then fails to restore keeps its reservation (see Restore),
+// until it is registered again, unregistered or forgotten.
 func (m *Manager) ReserveClaims() error {
 	return ReserveStoredClaims(m.store, m.claims, m.logger)
 }
 
 // ReserveStoredClaims is ReserveClaims for a daemon that has not built its
-// manager yet, which is the ordering that matters: the reservation has to
-// happen before the demux starts, and the manager is built after it.
+// manager yet. The reservation has to happen before the demux starts.
 func ReserveStoredClaims(store *Store, claims BehaviorClaims, logger *zap.Logger) error {
 	if store == nil || claims == nil {
 		return nil
@@ -1289,10 +1342,15 @@ func (m *Manager) Restore(ctx context.Context) error {
 	// reconcile.
 	regs, listErr := m.store.List()
 	for _, reg := range regs {
-		m.reserveInputDelegation(reg)
+		delegates := m.reserveInputDelegation(reg)
 		if err := m.Register(ctx, reg); err != nil {
 			m.logger.Error("could not restore a plugin from the store",
 				zap.String("plugin", reg.Name), zap.Error(err))
+			// One that is running and only could not be saved applies
+			// its routes itself.
+			if delegates && !m.isPluginLive(reg.Name) {
+				m.warnDelegationKept(reg.Name)
+			}
 			// Its behaviors are re-reserved. Register rolls its own claim
 			// back when it fails -- which is right for an operator's
 			// registration, where nothing was reserved before it -- but a
@@ -1334,10 +1392,27 @@ func (m *Manager) Restore(ctx context.Context) error {
 	for _, u := range m.store.Unloadable() {
 		m.logger.Warn("a stored plugin could not be restored; its state is left in place",
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
-		m.recordUnrestored(Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}, u.Reason)
+		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
+		// The record supplies the policy that was read when the manager was
+		// built, if the manifest can no longer be read.
+		reg = m.recordUnrestored(reg, u.Reason)
+		// Reserved when the manager was built, unless the manifest could
+		// not be read then. A plugin restored above, whose files went
+		// missing since, holds its own.
+		if !m.isPluginLive(u.Name) && m.reserveInputDelegation(reg) {
+			m.warnDelegationKept(u.Name)
+		}
 	}
 	m.logWaitingDrains()
 	return listErr
+}
+
+// warnDelegationKept logs that the routes delegated to a plugin that could not
+// be restored are still withheld from the built-in appliers.
+func (m *Manager) warnDelegationKept(name string) {
+	m.logger.Warn("keeping the MUP and EVPN routes delegated to a plugin that could not be restored away from the built-in appliers; "+
+		"they are not updated until it is restored or unregistered",
+		zap.String("plugin", name))
 }
 
 // UnrestoredPlugin is a plugin the store held that would not start.
@@ -1360,7 +1435,9 @@ type UnrestoredPlugin struct {
 	scope Scope
 }
 
-func (m *Manager) recordUnrestored(reg Registration, cause error) {
+// recordUnrestored records reg as not restored and returns it with the scope
+// and the input policy of the name's previous record where it has none.
+func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
 	if old, ok := m.unrestored[reg.Name]; ok {
@@ -1379,6 +1456,7 @@ func (m *Manager) recordUnrestored(reg Registration, cause error) {
 		Since:     time.Now(),
 		scope:     reg.Scope,
 	}
+	return reg
 }
 
 func (m *Manager) clearUnrestored(name string) {
@@ -1409,8 +1487,9 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 	return out
 }
 
-// Forget removes a plugin that would not start: it releases the claim it
-// was holding, drops it from the store, and stops reporting it.
+// Forget removes a plugin that would not start: it drops it from the store,
+// releases the claim and the delegation it was holding, and stops reporting it.
+// When the store cannot drop it, everything stays held and Forget can be retried.
 //
 // It is the counterpart of Unregister for something that never ran. The
 // state it left in the maps is not touched. Plugins with tracked local SIDs
@@ -1421,7 +1500,7 @@ func (m *Manager) Forget(name string) error {
 	defer m.registerMu.Unlock()
 
 	m.unrestoredMu.Lock()
-	_, held := m.unrestored[name]
+	record, held := m.unrestored[name]
 	m.unrestoredMu.Unlock()
 	if !held {
 		return fmt.Errorf("cplane: %w: %q is not one that failed to restore",
@@ -1449,14 +1528,12 @@ func (m *Manager) Forget(name string) error {
 	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
 		return fmt.Errorf("cplane: plugin %q still holds local SID inventory; Unregister it to clean up its state", name)
 	}
-	if m.claims != nil {
-		m.claims.Release(name)
-	}
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
-	m.setFlushPending(name, false)
-	m.clearUnrestored(name)
+	// A refresh sends routes that did not change again too, so there is none
+	// for a plugin that kept no route away from the built-in appliers.
+	m.releaseReservations(name, slices.ContainsFunc(record.input.GetContexts(), contextDelegates))
 	// Belt and suspenders: a plugin recorded as unrestored should not also be
 	// in the running registry (the guard above refuses that), and failPrune
 	// removes the dead entry before recording. This delete covers any residual
@@ -1633,11 +1710,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	delete(m.plugins, name)
 	m.mu.Unlock()
 	if !ok {
-		if err := m.unregisterUnrestored(name); err != nil {
-			return err
-		}
-		m.dropRefusal(name)
-		return nil
+		return m.unregisterUnrestored(name)
 	}
 
 	// Order matters. Delivery stops first so nothing new is declared, then
@@ -1669,6 +1742,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: flush plugin %q: %w", name, err)
 	}
+	m.ownerFlushed(name)
 
 	if err := m.store.Remove(name); err != nil {
 		// Keep a stopped registration and its claims until the durable
@@ -1680,12 +1754,24 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: remove plugin %q from store: %w", name, err)
 	}
-	m.dropRefusal(name)
+	m.releaseReservations(name, true)
+	m.logger.Info("control-plane plugin unregistered", zap.String("plugin", name))
+	return nil
+}
 
+// releaseReservations gives up what is held for a plugin that is gone: its
+// delegation, its behavior claims, what is remembered of its refused outputs
+// and of a flush it still owed, and the record of a failed restore, which
+// reserves its grants and input policy. A running plugin still has that record
+// when the registration that started it could not be saved. Every way a plugin
+// leaves ends here, once the store has dropped it, so a restart reserves
+// nothing either. With refresh, the built-in appliers get back what the
+// delegation kept from them.
+func (m *Manager) releaseReservations(name string, refresh bool) {
 	if ds, ok := m.source.(delegationSource); ok {
 		ds.SetDelegation(name, nil)
-		if refresh, ok := m.source.(BuiltinClaimRefresher); ok {
-			refresh.RefreshBuiltinClaims()
+		if source, ok := m.source.(BuiltinClaimRefresher); ok && refresh {
+			source.RefreshBuiltinClaims()
 		}
 	}
 	if m.claims != nil {
@@ -1695,8 +1781,9 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		// delegation; they may deliver those paths with built-in semantics.
 		m.claims.Release(name)
 	}
-	m.logger.Info("control-plane plugin unregistered", zap.String("plugin", name))
-	return nil
+	m.dropRefusal(name)
+	m.setFlushPending(name, false)
+	m.clearUnrestored(name)
 }
 
 // teardown stops delivery and closes an instance without touching the
@@ -1720,6 +1807,8 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 			// what these ops installed.
 			p.ops.markUnclean()
 		}
+		// No late hand can follow it to a successor any more.
+		p.input.tracker().detach()
 	}
 	if p.input != nil && p.input.sweeper != nil {
 		// No delivery will return any more: every condemned group goes
@@ -1904,10 +1993,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 // continue restarting the instance.
 func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 	if restarts > maxRestarts {
-		if p.reg.Input != nil {
-			p.ops.recordInputFault(cause.Error())
-		}
-		m.markPluginDead(p)
+		m.markPluginDeadOf(p, cause.Error())
 		m.logger.Error("control-plane plugin stopped after repeated failures; "+deadStateFate(p.reg),
 			zap.String("plugin", p.name),
 			zap.Int("restarts", restarts-1),
@@ -1919,7 +2005,7 @@ func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 	}
 	if err := p.ops.failInputSparing(cause.Error()); err != nil {
 		if !p.ops.perGroup() {
-			m.markPluginDead(p)
+			m.markPluginDeadOf(p, cause.Error())
 			return false
 		}
 		m.logger.Warn("sparing input cleanup after a failed call could not finish; retrying",
@@ -2378,9 +2464,8 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 		m.replacedUnhandled(p)
 		return
 	}
-	if p.isDead() {
-		return
-	}
+	// A dead plugin's input state does not change, but the loss still makes
+	// a takeover unclean (failedAfterStopLocked).
 	switch {
 	case p.reg.Input == nil:
 	case unidentified:
@@ -2405,20 +2490,31 @@ func (m *Manager) replaced(p *plugin) bool {
 	return m.plugins[p.name] != p
 }
 
+// ownerFlushed records a successful flush of the name's owner state.
+func (m *Manager) ownerFlushed(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ownerFlushes[name]++
+}
+
 // replacedUnhandled handles an event, drop, trap or accepted delivery that
 // a replaced generation did not process: before the handoff decision it
 // makes the handoff unclean so the successor flushes; after a clean
 // decision it marks the current generation strictly lost and follows any
-// further replacement.
+// further replacement. A flush of the owner state since p was replaced
+// (an unregistration, say) removed what p handed on, so nothing is marked:
+// a registration after it inherits nothing of p. The count is read once,
+// so a flush counted after the read does not stop this mark.
 func (m *Manager) replacedUnhandled(p *plugin) {
 	if p.reg.Input == nil || !p.ops.markUnclean() {
 		return
 	}
 	m.mu.Lock()
 	current := m.plugins[p.name]
+	flushed := m.ownerFlushes[p.name] != p.flushesAtReplace
 	hook := m.beforeLateLoss
 	m.mu.Unlock()
-	if current == nil || current == p || current.reg.Input == nil || current.isDead() {
+	if flushed || current == nil || current == p || current.reg.Input == nil {
 		return
 	}
 	if hook != nil {

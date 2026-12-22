@@ -134,14 +134,14 @@ func TestSweepDueRecordsWithoutWarning(t *testing.T) {
 	}
 }
 
-// A sweep another command recorded while this command waited for the node
+// A sweep another command recorded while this command waited for the marker
 // lock is not repeated.
 func TestSweepDueDoesNotRepeatASweepRecordedWhileWaiting(t *testing.T) {
 	s := &Store{Dir: t.TempDir()}
 	t0 := time.Now()
 	locked, release, holding := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
-		_ = s.withNodeLock(func() error {
+		_ = s.withMarkerLock(func() error {
 			close(locked)
 			<-release
 			return nil
@@ -151,7 +151,7 @@ func TestSweepDueDoesNotRepeatASweepRecordedWhileWaiting(t *testing.T) {
 	<-locked
 	done := make(chan bool, 1)
 	go func() { done <- s.sweepDue(t0, time.Hour) }()
-	// The command holding the node lock records its sweep.
+	// The command holding the marker lock records its sweep.
 	marker := filepath.Join(s.Dir, sweptMarker)
 	if err := os.WriteFile(marker, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -178,7 +178,7 @@ func TestUnreachableSinceWarnsOnlyOnFailure(t *testing.T) {
 		t.Errorf("a recorded outage warned: %q", out)
 	}
 
-	// A regular file as the store directory: the node lock cannot be taken.
+	// A regular file as the store directory: the marker lock cannot be taken.
 	file := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)

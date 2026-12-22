@@ -52,13 +52,29 @@ func (rk vpnRouteKey) dest(vrfID uint32) vpnDestKey {
 	return vpnDestKey{vrf: vrfID, family: rk.family, prefix: rk.prefix}
 }
 
-// vpnPathKey identifies one contributing path. RD distinguishes the PEs and
-// PathSource distinguishes paths within a peer, so two PEs advertising one
-// prefix, or one peer sending several paths under ADD-PATH, both land on
-// distinct keys.
+type vpnPathOrigin uint8
+
+const (
+	vpnOriginL3VPN      vpnPathOrigin = 0
+	vpnOriginEVPNRT5    vpnPathOrigin = 1
+	vpnOriginEVPNRT2IRB vpnPathOrigin = 2
+)
+
 type vpnPathKey struct {
+	origin vpnPathOrigin
 	rd     string
+	etag   uint32
 	source bgp.PathSource
+}
+
+// replayFamily returns the BGP loc-rib family whose replay re-delivers a path
+// of this key when a bound refused or evicted it: EVPN for EVPN-originated
+// paths (such as RT5), and destFamily (vpnv4/vpnv6) for L3VPN paths.
+func (pk vpnPathKey) replayFamily(destFamily bgp.Family) bgp.Family {
+	if pk.origin != vpnOriginL3VPN {
+		return bgp.FamilyEVPN
+	}
+	return destFamily
 }
 
 // vpnPath is one path's contribution: the service SID to encapsulate to,
@@ -127,9 +143,11 @@ type vpnDest struct {
 	// `installed` alone only says a write once succeeded, and re-imposing
 	// a bitmap over a group whose last write failed would break fail-open.
 	probed bool
-	// refused records that a path was left out at maxPathsPerDest (refused
-	// or evicted) since the destination last had room.
-	refused bool
+	// refused records the BGP families of paths left out at maxPathsPerDest
+	// (refused or evicted) since the destination last had room. A single
+	// destination can hold both L3VPN (vpnv4/vpnv6) and EVPN RT5 (evpn)
+	// paths, so each refused family is tracked separately for replay.
+	refused map[bgp.Family]struct{}
 	// writeFailed records that the last reconcile failed to write the group
 	// or the trigger: the destination waits for a retry, which room freed in
 	// the data plane may let succeed (vpnGroupTable.freed).
@@ -469,20 +487,21 @@ func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDe
 	d, ok := t.dests[dk]
 	if !ok {
 		if d = t.newDest(dk); d == nil {
-			t.refused[dk.family] = struct{}{}
+			t.refused[pk.replayFamily(dk.family)] = struct{}{}
 			return nil, nil, false
 		}
 	}
 	var evicted *vpnEvicted
 	if _, exists := d.paths[pk]; !exists && len(d.paths) >= maxPathsPerDest {
-		d.refused = true
 		lastKey, last := d.lastPath()
 		if compareVPNPaths(pk, p, lastKey, last) > 0 {
+			d.markRefused(pk.replayFamily(dk.family))
 			t.logger.Warn("path table full for prefix; dropping path",
 				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", pk.source.String()),
 				zap.String("sid", p.sid), zap.Int("limit", maxPathsPerDest))
 			return nil, nil, false
 		}
+		d.markRefused(lastKey.replayFamily(dk.family))
 		t.logger.Warn("path table full for prefix; dropping the path that comes last",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("source", lastKey.source.String()),
 			zap.String("sid", last.sid), zap.Int("limit", maxPathsPerDest))
@@ -491,6 +510,14 @@ func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDe
 	}
 	d.paths[pk] = p
 	return d, evicted, true
+}
+
+// markRefused records that a path of BGP family fam was refused or evicted on d.
+func (d *vpnDest) markRefused(fam bgp.Family) {
+	if d.refused == nil {
+		d.refused = make(map[bgp.Family]struct{})
+	}
+	d.refused[fam] = struct{}{}
 }
 
 // newDest starts tracking dk, or returns nil when a bound refuses it.
@@ -524,29 +551,33 @@ func (d *vpnDest) lastPath() (vpnPathKey, *vpnPath) {
 	return lastKey, last
 }
 
-// roomAfterRemoval records, after a path was removed from dk, the family to
-// replay when a path was left out of dk and dk has room now. Callers hold
+// roomAfterRemoval records, after a path was removed from dk, the families to
+// replay when paths were left out of dk and dk has room now. Callers hold
 // vpnMu.
 func (t *vpnGroupTable) roomAfterRemoval(dk vpnDestKey) {
 	d := t.dests[dk]
-	if d == nil || !d.refused || len(d.paths) >= maxPathsPerDest {
+	if d == nil || len(d.refused) == 0 || len(d.paths) >= maxPathsPerDest {
 		return
 	}
-	d.refused = false
-	t.replay[dk.family] = struct{}{}
+	for f := range d.refused {
+		t.replay[f] = struct{}{}
+	}
+	clear(d.refused)
 }
 
 // roomAfterMove records, after a path of dk was replaced by one that comes
-// later in the member order, the family to replay when a path was left out
-// of dk: the one left out may come before the new one and must push it out.
+// later in the member order, the families to replay when paths were left out
+// of dk: one left out may come before the new one and must push it out.
 // Callers hold vpnMu.
 func (t *vpnGroupTable) roomAfterMove(dk vpnDestKey) {
 	d := t.dests[dk]
-	if d == nil || !d.refused {
+	if d == nil || len(d.refused) == 0 {
 		return
 	}
-	d.refused = false
-	t.replay[dk.family] = struct{}{}
+	for f := range d.refused {
+		t.replay[f] = struct{}{}
+	}
+	clear(d.refused)
 }
 
 // roomAfterRetire records, after a destination was retired, the families
@@ -805,11 +836,11 @@ func groupFingerprint(ms []*vpnPath, src [16]byte) []string {
 // alone. A route received while the source locator was missing is tracked
 // but not written, and nothing else would deliver it again; one written
 // earlier takes the locator's new prefix if it changed, and so do the EVPN
-// peers and aliasing groups (an EVPN route that could not be written is not
-// tracked, so the caller replays the EVPN loc-rib for those); a write or
-// removal that failed is retried, including the kernel routes of pending
-// unicast prefixes (unicastHeld) and the earlier run's VPN triggers and
-// groups the graceful restart sweep could not remove. Without the source locator the work that
+// peers and aliasing groups (an EVPN route that waited for the locator is not
+// retried here, so the caller replays the EVPN loc-rib for those); a write or
+// removal that failed is retried, including the earlier run's VPN triggers
+// and groups the graceful restart sweep could not remove, except those of
+// kernel routes (ReconcileUnicast). Without the source locator the work that
 // needs no source still runs: removals, dissolves, GTP4-embed downlinks and
 // membership changes of entries already written (with the source they
 // carry). It returns a *TrackedWriteError when some write still failed, so
@@ -852,12 +883,12 @@ func (a *Applier) ReconcileTracked() error {
 
 	a.evpnMu.Lock()
 	evpnFailed = a.reconcileEVPNSource()
+	evpnFailed += a.retryEVPNRoutes()
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 
-	unicastFailed := a.retryPendingUnicast()
-	if vpnFailed+mupFailed+evpnFailed+unicastFailed > 0 {
-		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed, Unicast: unicastFailed}
+	if vpnFailed+mupFailed+evpnFailed > 0 {
+		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed}
 	}
 	return nil
 }

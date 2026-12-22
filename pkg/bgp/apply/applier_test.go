@@ -68,6 +68,7 @@ type fakeHeadend struct {
 	bdPeerErr                        error
 	fdbErr                           error
 	fdbDelErr                        error
+	fdbDeletes                       int // DeleteFdb calls
 	bdPeerDelErr                     error
 	esis                             map[[bpf.ESILen]byte]*bpf.EsiEntry
 	esPeers                          map[esPeerKey]struct{}
@@ -106,6 +107,7 @@ func (f *fakeHeadend) CreateFdb(bdID uint16, mac net.HardwareAddr, e *bpf.FdbEnt
 }
 
 func (f *fakeHeadend) DeleteFdb(bdID uint16, mac net.HardwareAddr) error {
+	f.fdbDeletes++
 	if f.fdbDelErr != nil {
 		return f.fdbDelErr
 	}

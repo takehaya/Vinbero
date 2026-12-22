@@ -189,7 +189,7 @@ grant_map=$("$BPFTOOL_BIN" -j map show | jq -er --argjson ids "$host_maps" \
     '[.[] | select(.name | startswith("plugin_endt_vrf")) | .id | select(. as $id | $ids | index($id))] |
      if length == 1 then .[0] else error("ambiguous VRF grant map") end')
 aux_index=$(ctl "$PE2" --json sid list | jq -er --arg sid "$sid/128" \
-    '.[] | select(.trigger_prefix == $sid) | .plugin_aux_index')
+    '.[] | select(.trigger_prefix == $sid) | .aux_index')
 # The lab runs on little-endian Linux (amd64/arm64); bpftool takes raw keys.
 aux_key=()
 for shift in 0 8 16 24; do

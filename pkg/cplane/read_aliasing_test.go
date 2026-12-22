@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"slices"
 	"strings"
@@ -222,8 +223,8 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 			other := reg
 			other.Input = proto.Clone(reg.Input).(*v1.CplaneInputPolicy)
 			other.Input.Contexts[0].Grants[0].Peers = []string{"192.0.2.9"}
-			if err := m.Register(context.Background(), other); err == nil || !strings.Contains(err.Error(), "immutable") {
-				t.Errorf("registering another input policy: %v, want it refused as immutable", err)
+			if err := m.Register(context.Background(), other); !errors.Is(err, ErrInputPolicyHeld) {
+				t.Errorf("registering another input policy: %v, want ErrInputPolicyHeld", err)
 			}
 			if err := m.Register(context.Background(), reg); err != nil {
 				t.Errorf("registering the same input policy again: %v", err)
