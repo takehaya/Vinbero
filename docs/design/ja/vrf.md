@@ -241,9 +241,23 @@ VRF BGP binding has no access circuits; imported L3 routes are installed in this
 
 ### 起動時の BGP の entry の削除
 
-BGP を有効にして起動すると、vinberod は data plane を attach する前に、前回の起動でこの node の BGP applier が書いた headend の entry (VPN の trigger と MUP の downlink) と MUP uplink の F-TEID entry を、すべての VRF から消します。EVPN の状態も同じく attach の前に消します。消すのは applier の owner (`OwnerBGPEVPN`) を持つ FDB entry と bridge domain の peer、Ethernet Segment の peer 番号範囲 (applier だけが使います) の peer とそこを指す FDB entry、segment の ECMP group です。FDB entry を先に、peer を後に消し、group は両方が消えてから消します。operator、plugin、別の ASN の entry は owner で見分けて残します。pin した map では entry が再起動を越えて残り、binding が停止中に変わった場合などに、経路がもう import されない VRF に残るためです。残ると、その VRF のパケットが別の tenant の PE へ encap されます。経路は BGP から受信し直して書き直します。そのため `pin_maps` を有効にした再起動でも、BGP 由来の転送は経路を受信し直すまで止まります。operator、plugin、MUP gate の entry は消しません (uplink の無い gate は何も転送しません)。消せない entry があれば起動を止めます。
+vinberod は data plane を attach する前に、前回の起動でこの node の BGP applier が書いた headend の entry (VPN の trigger と MUP の downlink) と MUP uplink の F-TEID entry を、すべての VRF から消します。EVPN の状態も同じく attach の前に消します。消すのは applier の owner (`OwnerBGPEVPN`) を持つ FDB entry と bridge domain の peer、Ethernet Segment の peer 番号範囲 (applier だけが使います) の peer とそこを指す FDB entry、segment の ECMP group です。FDB entry を先に、peer を後に消し、group は両方が消えてから消します。operator と plugin の entry は owner で見分けて残します。pin した map では entry が再起動を越えて残り、binding が停止中に変わった場合などに、経路がもう import されない VRF に残るためです。残ると、その VRF のパケットが別の tenant の PE へ encap されます。経路は BGP から受信し直して書き直します。そのため `pin_maps` を有効にした再起動でも、BGP 由来の転送は経路を受信し直すまで止まります。operator、plugin、MUP gate の entry は消しません (uplink の無い gate は何も転送しません)。消せない entry があれば起動を止めます。
 
-`settings.graceful_restart.enabled` のときは、VPN の trigger と ECMP group は消さずに残し、経路を受け直すまでそのまま転送します。受け直さなかった分は、全 neighbor の End-of-RIB の後 (か `restart_time_sec` の後) に消します。binding が停止中に変わった場合、そこまでは前の binding のまま転送します。MUP と EVPN の entry は上のとおり消します ([srv6_bgp.md](srv6_bgp.md#graceful-restart))。
+`bgp.global.local_asn` を変えて起動した場合は、前回の ASN の applier が書いた entry も同じく消します。headend の entry と MUP uplink、VPN の ECMP group、EVPN の FDB と peer と segment の ECMP group で、どの ASN の applier のものかは owner に入った ASN で見分けます。applier は自分の ASN の entry しか書き換えず消さないので、残すと同じ prefix や MAC の経路を受け直しても書き込みが owner の不一致で失敗し、取り消されても消えず、前回の entry で転送し続けます。消した ASN ごとに次の 1 行を log に出します。
+
+```text
+removed the entries an earlier run's BGP applier wrote under another ASN; BGP installs them again as routes arrive
+  earlier_asn=65000 local_asn=65001 entries=12
+```
+
+`--bgp-enabled` を付けずに起動した場合も、前回の applier が書いた entry を、ASN に関係なく同じく消します (applier の ECMP group は、VPN のものも消します)。残すと、取り消しを受け取る session が無いまま前回の PE へ encap し続けます。`headend-v4 delete` や `flush` は operator の entry だけを対象にするので、操作でも消せません。BGP を有効にした起動と同じく、学習した remote の MAC のうち、もう無い peer を指すものも毎回消します。前回の起動が applier の peer を消したところで失敗していると、それを示す owner がもう残っていないためです。消した ASN ごとに次の 1 行を log に出します。
+
+```text
+removed the entries an earlier run's BGP applier wrote: BGP is disabled, so nothing would update or withdraw them
+  earlier_asn=65000 entries=12
+```
+
+`--bgp-enabled` の起動で `settings.graceful_restart.enabled` のときは、VPN の trigger と ECMP group は消さずに残し、経路を受け直すまでそのまま転送します。受け直さなかった分は、全 neighbor の End-of-RIB の後 (か `restart_time_sec` の後) に消します。binding が停止中に変わった場合、そこまでは前の binding のまま転送します。MUP と EVPN の entry は上のとおり消します ([srv6_bgp.md](srv6_bgp.md#graceful-restart))。前回の ASN の VPN の trigger と ECMP group は、後で消すものが無いので、graceful restart でも起動時に消します。
 
 ## kernel device facet
 
@@ -343,7 +357,7 @@ kernel device facet、vrf_id の割り当て、実行時に足した AC、`vbctl
 6. `seedVrfDevices` / `seedVrfBridges` が state を VRF オブジェクトに mirror します (restart 後も facet 付きの一級 VRF として見える)。facet 化以前の bridge record は owning VRF を持たないので、bridge 名を仮の VRF 名として seed します (state file の `vrf` フィールドを書いて再起動すれば本来の VRF に移せます。仮の VRF は何も持たなくなるので、次の項目の規則で戻りません)
 7. `loadVRFs` が config の `vrfs:` を適用します (device / bridge は adopt 冪等、AC、policy)。config が `vrfs.default_deny` も `vrfs.deny_action` も書いていなければ、続けて state に保存した ingress policy (`vbctl vrf policy` で決めたもの) を戻します。次の 9 で data plane に書く前なので、attach の後の最初のパケットから効きます ([persistence.md](persistence.md#vrf-の-ingress-policy))
 8. `Manager.FinishRestore` が、起動時の読み込みで作られた VRF (`config` 付き) のうち、config がもう宣言しておらず、AC も device も bridge も保存した binding も持たないものを外します。その id は再利用しません。API で作った VRF は `vbctl vrf delete` まで残ります。続けて、どの VRF も持たない vrf_id の headend entry と owner の記録を、owner に関係なく消し、id ごとに件数を log に出します。ここで外した VRF の entry と、state file が記録していなかった id の entry がこれにあたります。存在しない VRF は entry を持てないからで、起動時には拒否する相手がいないので、config に書かれた operator の意図に従います。BGP の applier と plugin の restore はこの後に動きます
-9. state を保存し、`ingress_vrf_map` と policy を書きます。この reconcile で、interface の消えた `remove_with_interface` の AC を外し、もう一度保存します。`--bgp-enabled` のときは続けて、前回の BGP applier が書いた entry を消します ([起動時の BGP の entry の削除](#起動時の-bgp-の-entry-の削除))
+9. state を保存し、`ingress_vrf_map` と policy を書きます。この reconcile で、interface の消えた `remove_with_interface` の AC を外し、もう一度保存します。続けて、前回の BGP applier が書いた entry を消します。`--bgp-enabled` を付けない起動でも消します ([起動時の BGP の entry の削除](#起動時の-bgp-の-entry-の削除))
 10. `internal.devices` と、state に記録された実行時 attach の device に XDP / TC を attach します
 11. state に保存した binding を戻します。config が同じ VRF を bind していれば config を使います ([persistence.md](persistence.md#vrf-の-bgp-binding))。BGP の applier、exporter、plugin はこの後に作られ、session もこの後に起動します
 12. state の bridge とすべての bridge facet を FDB watcher に登録してから、watcher を起動します。起動時に 1 回だけ届く既存の FDB の dump を、登録済みの bridge で処理するためです。起動後に登録した bridge は、登録の時点で既存の FDB を `fdb_map` に入れます。VRF オブジェクトの復元前に登録しようとすると起動を失敗させるので、順序を入れ替えても bridge が黙って監視から漏れることはありません

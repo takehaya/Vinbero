@@ -14,3 +14,6 @@ settings:
   entries:
     sid_function:
       capacity: 1024
+  # Each vinberod of this example keeps its own state file: a second
+  # vinberod on the same state file refuses to start.
+  state_path: /tmp/vinbero_gtp6_encap_router1_state.json

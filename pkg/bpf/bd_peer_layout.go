@@ -18,8 +18,8 @@ func IsFloodRangeEsPeer(index uint16, entry *HeadendEntry) bool {
 // CheckBdPeerLayout refuses bd_peer state the index layout gives no meaning
 // to: a peer in the flood range that carries an ECMP group. Nothing of this
 // version writes one, so it is an Ethernet Segment peer of the earlier
-// layout (IsFloodRangeEsPeer) that the EVPN startup sweep did not remove
-// because another owner wrote it. Left in place it would hold a flood slot,
+// layout (IsFloodRangeEsPeer) that the start did not remove: one whose owner
+// is no BGP applier, or one with no owner on a start with BGP disabled. Left in place it would hold a flood slot,
 // and the FDB entries pointing at it would be rewritten by MAC learning as
 // if it were a remote PE, so the start stops here and names each one rather
 // than guessing what it is. It reads the maps only.
@@ -54,7 +54,7 @@ func (m *MapOperations) CheckBdPeerLayout() error {
 	}
 	return fmt.Errorf("the pinned bridge-domain maps hold Ethernet Segment peers in the %s range (%d in all): %s. "+
 		"They were written under the layout in which flood slots and RT2 peers share [0, 8) and Ethernet Segment peers take [8, 40). "+
-		"Start vinberod with BGP enabled under the ASN that owns them, which removes the EVPN entries its applier wrote, "+
+		"Start vinberod with BGP enabled, which removes the ones with no owner, "+
 		"or stop vinberod, remove the pin directory and configure the bridge domains again",
 		FloodPeerRange, len(found), list)
 }
