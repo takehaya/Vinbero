@@ -1,18 +1,18 @@
-# Plugin Example: Packet Counter
+# Packet counter plugin example
 
-Vinberoのプラグイン拡張機能のデモです。カスタムBPFプログラムをコンパイルし、CLIからtail callスロットに登録して動的に機能を追加します。
+This demo of Vinbero's plugin extension compiles a custom BPF program and registers it in a tail call slot from the CLI, adding functionality dynamically.
 
-## 概要
+## Overview
 
-このexampleでは:
-1. パケットカウンタプラグイン (`plugin.c`) を SDK ヘッダ (`<vinbero/plugin.h>`) でコンパイル
-2. `vinbero plugin register` CLIでVinberoに動的登録
-3. SIDエントリのactionをプラグインスロット(32)に設定
-4. そのSID宛のパケットがプラグインにディスパッチされることを検証
+This example:
+1. Compiles the packet counter plugin (`plugin.c`) against the SDK header (`<vinbero/plugin.h>`).
+2. Registers it with Vinbero dynamically through the `vinbero plugin register` CLI.
+3. Sets the action of a SID entry to plugin slot 32.
+4. Verifies that packets addressed to that SID are dispatched to the plugin.
 
-SDK ヘッダの使い方や `VINBERO_PLUGIN` マクロを含む契約の詳細は [Plugin SDK ドキュメント](../../../docs/design/ja/plugin-sdk.md) を参照。
+See the [Plugin SDK documentation (Japanese)](../../../docs/design/ja/plugin-sdk.md) for how to use the SDK headers and for the contract details, including the `VINBERO_PLUGIN` macro.
 
-## トポロジー
+## Topology
 
 ```mermaid
 graph LR
@@ -22,17 +22,17 @@ graph LR
     router3 -->|IPv4| host2[host2<br/>172.0.2.1]
 ```
 
-**パケットの流れ:**
-1. host1がpingを送信
-2. router1がLinux native H.Encapsでカプセル化 (Segment List: [fc00:2::32, fc00:3::3])
-3. **router2 (Vinbero XDP)** がfc00:2::32でプラグインにtail call:
-   - `plugin_counter`: パケットをカウントしてXDP_PASS
-4. カーネルスタックが残りのSRv6処理を継続
+Packets flow in this order:
+1. host1 sends a ping.
+2. router1 encapsulates it with Linux's native H.Encaps, using the Segment List [fc00:2::32, fc00:3::3].
+3. router2 (Vinbero XDP) tail-calls into the plugin at fc00:2::32.
+   - `plugin_counter` counts the packet and returns XDP_PASS.
+4. The kernel stack carries out the rest of the SRv6 processing.
 
-## プラグインの実装
+## Plugin implementation
 
 ```c
-// plugin.c (抜粋)
+// plugin.c (excerpt)
 #include <vinbero/plugin.h>
 #include <vinbero/maps.h>
 
@@ -50,53 +50,56 @@ VINBERO_PLUGIN(plugin_counter)
 }
 ```
 
-`VINBERO_PLUGIN` マクロが `SEC("xdp")` ラッパーを生成し、全ての `return` が `tailcall_epilogue` を通る構造を強制します。本体は普通の int を返すだけで統計記録が保証されます。
+The `VINBERO_PLUGIN` macro generates the `SEC("xdp")` wrapper and forces every `return` through `tailcall_epilogue`.
+The body only has to return a plain int, and statistics recording is guaranteed.
 
-## クイックスタート
+## Quick start
 
 ```bash
-sudo ./setup.sh    # 環境構築
-sudo ./test.sh     # プラグインコンパイル → 登録 → テスト
-sudo ./teardown.sh # クリーンアップ
+sudo ./setup.sh    # set up the environment
+sudo ./test.sh     # compile the plugin → register → test
+sudo ./teardown.sh # clean up
 ```
 
-`test.sh` は `plugin_counter_map` を bpftool で読むので、実行中のカーネルで動く bpftool が必要です。Ubuntu では `linux-tools-generic` を入れます。Ubuntu の `/usr/sbin/bpftool` は実行中のカーネルに合う tools パッケージしか探さないため、見つからないときは `/usr/lib/linux-tools/*/bpftool` を使います。別の場所にある場合は `BPFTOOL_BIN` にパスを指定します。
+`test.sh` reads `plugin_counter_map` with bpftool, so it needs a bpftool that runs on the current kernel.
+On Ubuntu, install `linux-tools-generic`.
+Ubuntu's `/usr/sbin/bpftool` looks only for the tools package that matches the running kernel, so when it finds none, the test uses `/usr/lib/linux-tools/*/bpftool`.
+If bpftool is somewhere else, set its path in `BPFTOOL_BIN`.
 
-## 手動実行
+## Manual run
 
-### 1. プラグインのコンパイル
+### 1. Compile the plugin
 
 ```bash
-make                        # plugin.o 生成
+make                        # builds plugin.o
 ```
 
-内部では `sdk/c/Makefile.plugin` を include し、SDK ヘッダのインクルードパスを `../../c/include`、コアヘッダを `../../../src` に向けて clang を叩きます。
+Internally, the Makefile includes `sdk/c/Makefile.plugin` and runs clang with the SDK header include path set to `../../c/include` and the core header path set to `../../../src`.
 
-### 2. Vinbero起動とプラグイン登録
+### 2. Start Vinbero and register the plugin
 
 ```bash
-# Vinbero起動
+# Start Vinbero
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinberod -c vinbero_config.yaml &
 
-# プラグインをスロット32に登録
+# Register the plugin in slot 32
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   plugin register --type endpoint --index 32 --prog plugin.o --program plugin_counter
 
-# SIDをプラグインに向ける
+# Point the SID at the plugin
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   sid create --trigger-prefix fc00:2::32/128 --action 32
 ```
 
-### 3. テスト
+### 3. Test
 
 ```bash
 sudo ip netns exec plgcnt-host1 ping6 -c 3 fc00:3::3
 ```
 
-### 4. plugin が呼ばれた回数を確認
+### 4. Check how many times the plugin was invoked
 
-`vinbero stats slot show` で per-slot の invocation counter が見えます
-(`enable_stats: true` が設定されている前提):
+With `enable_stats: true` set, `vinbero stats slot show` shows the per-slot invocation counters.
 
 ```bash
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
@@ -105,8 +108,7 @@ sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8
 # endpoint  32    plugin:plugin_counter  3        594
 ```
 
-plugin ELF 内で独自 map (`plugin_counter_map`) を持っている場合は
-bpftool で直読することも可能:
+When the plugin ELF has its own map, here `plugin_counter_map`, you can also read that map directly with bpftool.
 
 ```bash
 MAP_ID=$(sudo ip netns exec plgcnt-router2 bpftool map show \
@@ -114,14 +116,14 @@ MAP_ID=$(sudo ip netns exec plgcnt-router2 bpftool map show \
 sudo ip netns exec plgcnt-router2 bpftool map dump id "$MAP_ID"
 ```
 
-## プラグイン開発について
+## Plugin development
 
-独自プラグインの開発方法は [Plugin SDK ドキュメント](../../../docs/design/ja/plugin-sdk.md) を参照してください。
+See the [Plugin SDK documentation (Japanese)](../../../docs/design/ja/plugin-sdk.md) for how to develop your own plugin.
 
-### プラグインスロット範囲
+### Plugin slot ranges
 
-| PROG_ARRAY | 組み込み | プラグイン |
+| PROG_ARRAY | Built-in | Plugin |
 |---|---|---|
-| `sid_endpoint_progs` | 0-21 | **32-63** |
-| `headend_v4_progs` | 0-7 | **16-31** |
-| `headend_v6_progs` | 0-7 | **16-31** |
+| `sid_endpoint_progs` | 0-21 | 32-63 |
+| `headend_v4_progs` | 0-7 | 16-31 |
+| `headend_v6_progs` | 0-7 | 16-31 |

@@ -1,28 +1,25 @@
-# Plugin Example (Negative): Contents for a Shared Map
+# Negative plugin example for shared map contents
 
-共有マップに中身を宣言した ELF を、validator が拒否することを確認するための
-**負の例 (negative example)** です。実プラグインのひな型には
-`sdk/examples/plugin-counter/` を使ってください。
+This **negative example** is an ELF that declares contents for a shared map; it exists to confirm that the validator rejects such an ELF.
+Use `sdk/examples/plugin-counter/` as the template for a real plugin.
 
-## 何が違反か
+## The violation
 
-`plugin.c` は共有の PROG_ARRAY `sid_endpoint_progs` を `.values` 付きで宣言し、
-slot 1 (組み込みの End) に別の program `unchecked` を置こうとします。登録する
-program `plugin_slot_evil` 自体は命令の検査を通ります。`.values` を書き込むのは
-program ではなく loader なので、命令の検査では見つかりません。
+`plugin.c` declares the shared PROG_ARRAY `sid_endpoint_progs` with `.values` and tries to put another program, `unchecked`, into slot 1, which holds the built-in End.
+The registered program `plugin_slot_evil` itself passes the instruction check.
+The loader writes `.values`, not the program, so the instruction check cannot catch it.
 
-`pkg/bpf/plugin_validate_contents.go` がこの宣言を `ro_enforce` の設定に関係なく
-拒否します。
+`pkg/bpf/plugin_validate_contents.go` rejects this declaration regardless of the `ro_enforce` setting.
 
-## ビルドと検証
+## Build and validate
 
 ```bash
 make -C sdk/examples/plugin-slot-evil
 ./out/bin/vinbero plugin validate \
     --prog sdk/examples/plugin-slot-evil/plugin.o \
     --program plugin_slot_evil
-# expected: exit code 1, stderr に
+# expected: exit code 1, with this on stderr
 #   plugin ELF declares contents for the shared map "sid_endpoint_progs"; ...
 ```
 
-CI では `make sdk-test-negative` がこの拒否を確認します。
+In CI, `make sdk-test-negative` checks this rejection.
