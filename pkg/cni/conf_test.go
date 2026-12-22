@@ -76,7 +76,8 @@ func TestParseConfRejects(t *testing.T) {
 		{"main table", map[string]string{"tableId": `254`}, "reserved kernel table"},
 		{"no ipam", map[string]string{"ipam": `{}`}, "ipam.type"},
 		{"offload", map[string]string{"deviceMode": `"offload"`}, "deviceMode"},
-		{"tiny mtu", map[string]string{"mtu": `60`}, "mtu"},
+		{"mtu below IPv6's minimum", map[string]string{"mtu": `1279`}, "1280..65535"},
+		{"l2 mtu below IPv6's minimum", map[string]string{"mode": `"l2"`, "tableId": `0`, "bridge": `"br0"`, "bdId": `100`, "mtu": `1216`}, "1280..65535"},
 		{"rd only", map[string]string{"rd": `"65000:1"`}, "together"},
 		{"no locator", map[string]string{"rd": `"65000:1"`, "rts": `[{"family":"vpnv4","rt":"65000:1"}]`}, "together"},
 		{"evpn rt", map[string]string{"rd": `"65000:1"`, "locator": `"L"`, "rts": `[{"family":"evpn","rt":"65000:1"}]`}, "family"},
@@ -110,5 +111,20 @@ func TestParseConfRejects(t *testing.T) {
 				t.Errorf("ParseConf(%s) = %v, want error containing %q", data, err, tc.want)
 			}
 		})
+	}
+}
+
+// ParseTeardownConf decodes and fills in the defaults without ADD's
+// validation; a relative opLog is dropped rather than failing the undo.
+func TestParseTeardownConf(t *testing.T) {
+	c, err := ParseTeardownConf([]byte(`{"name":"n","mtu":40,"tableId":254,"deviceMode":"x","opLog":"rel.jsonl","ipam":{"type":"host-local"}}`))
+	if err != nil {
+		t.Fatalf("ParseTeardownConf: %v", err)
+	}
+	if c.OpLog != "" || c.TableID != 254 || c.Mode != ModeL3 || c.DataDir != defaultDataDir || c.Server != defaultServer || c.IPAM.Type != "host-local" {
+		t.Errorf("conf = %+v", c)
+	}
+	if _, err := ParseTeardownConf([]byte(`{not json`)); err == nil {
+		t.Error("ParseTeardownConf accepted a configuration that does not decode")
 	}
 }

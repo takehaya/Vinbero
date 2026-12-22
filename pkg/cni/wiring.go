@@ -1,6 +1,7 @@
 package cni
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,54 +81,20 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	}
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
-	ctx := context.Background()
+	ctx := withHeldLock(context.Background(), lock)
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	daemon := p.Daemon(conf.Server)
-	u := undoFor(conf, args, false)
+	u := undoFor(Attachment{}, conf, args, false)
 
-	// ADD without DEL: start from scratch, releasing the old address.
-	if old, ok, err := store.Get(args.ContainerID, args.IfName); err != nil {
-		return nil, err
-	} else if ok {
-		if _, err := p.teardown(ctx, daemon, store, old, u); err != nil {
-			return nil, fmt.Errorf("clean up the previous attachment: %w", err)
-		}
+	if err := p.undoPrevious(ctx, daemon, store, conf, args); err != nil {
+		return nil, fmt.Errorf("clean up the previous attachment: %w", err)
 	}
 
-	ipamRes, err := p.IPAM.Add(ctx, conf.IPAM.Type, args.StdinData)
+	a, routes, ipamRes, err := p.lease(ctx, store, conf, args, u)
 	if err != nil {
-		return nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
-	}
-	hostIf, tmpIf := vethNames(args.ContainerID, args.IfName)
-	a := Attachment{
-		ContainerID: args.ContainerID,
-		IfName:      args.IfName,
-		Network:     conf.Name,
-		Mode:        conf.Mode,
-		VRF:         conf.VRF,
-		TableID:     conf.TableID,
-		Bridge:      conf.Bridge,
-		BdID:        conf.BdID,
-		HostVeth:    hostIf,
-		Conf:        args.StdinData,
-		CNIArgs:     args.Args,
-	}
-	var routes []netip.Prefix
-	if conf.Mode == ModeL2 {
-		a.Address, err = podAddressL2(ipamRes)
-	} else {
-		a.Address, routes, err = podAddress(ipamRes)
-	}
-	if err != nil {
-		_ = p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData, u.owner)
 		return nil, err
 	}
-	// Record before touching anything, so a DEL after a failed ADD finds
-	// what to undo.
-	if err := store.Put(a); err != nil {
-		_ = p.IPAM.Del(ctx, conf.IPAM.Type, args.StdinData, u.owner)
-		return nil, fmt.Errorf("record attachment: %w", err)
-	}
+	_, tmpIf := vethNames(args.ContainerID, args.IfName)
 	// In an outage the wiring's RPCs get its deadline, as a teardown's do.
 	wiring := time.Now()
 	sctx, cancel := store.outageContext(ctx, wiring)
@@ -159,6 +127,116 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	}
 	store.reachable(wiring)
 	return res, nil
+}
+
+// lease records the attachment, gets its address from IPAM and records the
+// address, and returns the record, the routes the pod sends through the
+// host (L3 mode) and IPAM's result. The first record, before IPAM ADD,
+// holds the network configuration and CNI_ARGS without an address: a crash
+// or a kill between IPAM ADD and the second record leaves what DEL and the
+// sweep release the lease with. A runtime that never sends DEL for a
+// sandbox without a stored result (containerd) leaves it to the sweep.
+func (p *Plugin) lease(ctx context.Context, store *Store, conf *NetConf, args *skel.CmdArgs, u undo) (Attachment, []netip.Prefix, *current.Result, error) {
+	hostIf, _ := vethNames(args.ContainerID, args.IfName)
+	a := Attachment{
+		ContainerID: args.ContainerID,
+		IfName:      args.IfName,
+		Network:     conf.Name,
+		Mode:        conf.Mode,
+		VRF:         conf.VRF,
+		TableID:     conf.TableID,
+		Bridge:      conf.Bridge,
+		BdID:        conf.BdID,
+		HostVeth:    hostIf,
+		Conf:        args.StdinData,
+		CNIArgs:     args.Args,
+	}
+	if err := store.Put(a); err != nil {
+		// The record may be there all the same: Put also fails when only
+		// the rename did not reach the disk.
+		p.dropLease(ctx, store, a, u, false)
+		return Attachment{}, nil, nil, fmt.Errorf("record attachment: %w", err)
+	}
+	ipamRes, err := p.IPAM.Add(ctx, conf.IPAM.Type, args.StdinData)
+	if err != nil {
+		p.undoFailedIPAM(ctx, store, a, u, err)
+		return Attachment{}, nil, nil, fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
+	}
+	var routes []netip.Prefix
+	if conf.Mode == ModeL2 {
+		a.Address, err = podAddressL2(ipamRes)
+	} else {
+		a.Address, routes, err = podAddress(ipamRes)
+	}
+	if err != nil {
+		p.dropLease(ctx, store, a, u, true)
+		return Attachment{}, nil, nil, err
+	}
+	// Record the address before touching anything, so a DEL after a failed
+	// ADD finds what to undo.
+	if err := store.Put(a); err != nil {
+		p.dropLease(ctx, store, a, u, true)
+		return Attachment{}, nil, nil, fmt.Errorf("record attachment: %w", err)
+	}
+	return a, routes, ipamRes, nil
+}
+
+// undoFailedIPAM undoes lease after IPAM ADD failed with addErr. The plugin
+// may have written a lease before it failed, or have succeeded with a result
+// that does not decode, so IPAM DEL runs unless the plugin never ran. The
+// record stays, for DEL and the sweep, when the lease may still be there: the
+// plugin was killed (it may hang again, so IPAM DEL is left to them too), or
+// IPAM DEL failed as well. When the plugin itself answered both with an
+// error, and does not call the second transient, the record goes: a
+// configuration it refuses would fail every later IPAM DEL alike, and each
+// retry of the pod would leave one more record.
+func (p *Plugin) undoFailedIPAM(ctx context.Context, store *Store, a Attachment, u undo, addErr error) {
+	switch {
+	case errors.Is(addErr, errIPAMKilled):
+		return
+	case errors.Is(addErr, errIPAMNotRun):
+	default:
+		err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner)
+		if err != nil {
+			warnf("release the address of container %s interface %s after the failed IPAM ADD: %v", a.ContainerID, a.IfName, err)
+		}
+		if err != nil && (!ipamAnswered(addErr) || !ipamAnswered(err) || ipamSaysRetry(err)) {
+			return
+		}
+	}
+	p.dropLease(ctx, store, a, u, false)
+}
+
+// dropLease undoes lease after a failure: it releases the address if
+// IPAM ADD got one (release), then removes the record. A failure is only
+// warned about: what is left is a record without a veth, which DEL and the
+// sweep undo.
+func (p *Plugin) dropLease(ctx context.Context, store *Store, a Attachment, u undo, release bool) {
+	if release {
+		if err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner); err != nil {
+			warnf("release the address of container %s interface %s: %v", a.ContainerID, a.IfName, err)
+			return
+		}
+	}
+	if err := store.Delete(a.ContainerID, a.IfName); err != nil {
+		warnf("remove the record of container %s interface %s: %v", a.ContainerID, a.IfName, err)
+	}
+}
+
+// undoPrevious starts an ADD without a DEL before it from scratch, releasing
+// the old address. A record that does not decode, or that a failed DEL
+// derived, is undone as one without a record.
+func (p *Plugin) undoPrevious(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, args *skel.CmdArgs) error {
+	old, ok, leftover, err := readRecord(store, args, conf)
+	if err != nil || (!ok && !leftover) {
+		return err
+	}
+	undoOld := p.teardown
+	if !ok {
+		undoOld = p.teardownUnrecorded
+	}
+	_, err = undoOld(ctx, daemon, store, old, undoFor(old, conf, args, false))
+	return err
 }
 
 // releaseUnusedAttachment releases the IPAM lease and removes the store record
@@ -203,10 +281,10 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 		return nil, err
 	}
 
-	if err := store.withNodeLock(func() error { return provisionVRF(ctx, daemon, conf) }); err != nil {
+	if err := p.provisionVRF(ctx, daemon, store, conf); err != nil {
 		return nil, err
 	}
-	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF); err != nil {
+	if err := p.Net.EnslaveHost(a.HostVeth, conf.VRF, conf.TableID); err != nil {
 		return nil, err
 	}
 	removedWithVeth, err := daemon.AddAC(ctx, conf.VRF, a.HostVeth)
@@ -251,21 +329,74 @@ func (p *Plugin) setup(ctx context.Context, daemon Daemon, store *Store, conf *N
 }
 
 // provisionVRF makes sure of the VRF and, when the network configuration
-// carries one, its BGP binding. Both are a check, then a create or a bind,
-// shared by every pod of the VRF: run it under the node lock, so a second
-// first pod checks the binding the first one made instead of binding again
-// (VrfBgpBind replaces an existing binding).
-func provisionVRF(ctx context.Context, daemon Daemon, conf *NetConf) error {
-	if err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID); err != nil {
+// carries one, its BGP binding. Every pod of the VRF shares them, and all
+// but the first find them in place: that is checked without a lock, so ADDs
+// that find vinberod hung wait for it at once, not one after the other.
+// What is missing is checked again and made under the node lock (makeVRF),
+// so a second first pod checks the binding the first one made instead of
+// binding again (VrfBgpBind replaces an existing binding). vinberod answers
+// from its records, so the device is checked before anything is bound to it:
+// a binding advertises the routes of whatever table the device has.
+func (p *Plugin) provisionVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf) error {
+	b := conf.binding()
+	ifindex, err := daemon.VRFReady(ctx, conf.VRF, conf.TableID)
+	if err != nil {
 		return err
 	}
-	if !conf.WantsBinding() {
-		return nil
+	if ifindex != 0 {
+		if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
+			return err
+		}
+		if bound, err := daemon.BindingReady(ctx, *b); err != nil || bound {
+			return err
+		}
 	}
-	return daemon.EnsureBinding(ctx, Binding{
-		VRF: conf.VRF, RD: conf.RD, RTs: conf.RTs, Locator: conf.Locator,
-		MaxPrefixes: conf.MaxPrefixes, Redistribute: []string{"static"},
-	})
+	return store.withNodeLock(ctx, func() error { return p.makeVRF(ctx, daemon, conf, b) })
+}
+
+// makeVRF creates the VRF and binds it (b may be nil), as far as they are
+// missing. A VRF made here whose binding vinberod refuses is deleted again:
+// it would keep the tableId of a configuration that never worked, and refuse
+// the corrected one.
+func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, conf *NetConf, b *Binding) error {
+	// VrfCreate adopts a kernel VRF of the name: that one is not ours to
+	// delete.
+	hadDevice, err := p.Net.HasHostLink(conf.VRF)
+	if err != nil {
+		return err
+	}
+	ifindex, created, err := daemon.EnsureVRF(ctx, conf.VRF, conf.TableID)
+	if err != nil {
+		return err
+	}
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
+		return err
+	}
+	err = daemon.EnsureBinding(ctx, *b)
+	if err != nil && created && !hadDevice && !daemonUnreachable(err) {
+		// vinberod just answered: what is left of ctx does not matter.
+		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf, ifindex); derr != nil {
+			warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
+		}
+	}
+	return err
+}
+
+// deleteUnusedVRF deletes the VRF made with ifindex if it has no ports. An
+// ADD of another pod whose network has no binding may have put its veth
+// there meanwhile; vinberod does not know the port before its AC.
+func (p *Plugin) deleteUnusedVRF(ctx context.Context, daemon Daemon, conf *NetConf, ifindex uint32) error {
+	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil {
+		return err
+	}
+	used, err := p.Net.HasPorts(conf.VRF)
+	if err != nil {
+		return err
+	}
+	if used {
+		return fmt.Errorf("it has ports")
+	}
+	return daemon.DeleteVRF(ctx, conf.VRF)
 }
 
 // podAddress picks the IPv4 address from the IPAM result and the routes
@@ -321,7 +452,7 @@ func (p *Plugin) Del(args *skel.CmdArgs) error {
 }
 
 func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
-	conf, err := ParseConf(args.StdinData)
+	conf, err := ParseTeardownConf(args.StdinData)
 	if err != nil {
 		return err
 	}
@@ -333,30 +464,55 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
-	ctx := context.Background()
+	ctx := withHeldLock(context.Background(), lock)
 	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
-	a, ok, err := store.Get(args.ContainerID, args.IfName)
+	a, ok, _, err := readRecord(store, args, conf)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		// No record: ADD never got far, the record was lost, or this DEL
-		// repeats one that finished. The veth name is derived, so the
-		// data-plane state can still be undone; the kernel drops the route
-		// with the veth. An AC this plugin added goes with the veth, so the
-		// veth may go first here too.
-		host, _ := vethNames(args.ContainerID, args.IfName)
-		a = Attachment{
-			ContainerID: args.ContainerID, IfName: args.IfName,
-			Mode: conf.Mode, VRF: conf.VRF, TableID: conf.TableID,
-			Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host, Conf: args.StdinData,
-		}
+	u := undoFor(a, conf, args, true)
+	if err := u.check(); err != nil {
+		return err
 	}
-	withoutDaemon, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, undoFor(conf, args, true))
+	undoIt := p.teardown
+	if !ok {
+		undoIt = p.teardownUnrecorded
+	}
+	withoutDaemon, err := undoIt(ctx, p.Daemon(conf.Server), store, a, u)
 	if withoutDaemon {
 		op.withoutDaemon()
 	}
 	return err
+}
+
+// readRecord returns the record of the command's attachment (ok). Without
+// one, or when the file says nothing ADD recorded (leftover: it does not
+// decode, reported with a warning, or a failed DEL derived it), it returns
+// what can be derived without it: ADD never got far, the record was
+// lost or a crash left it empty, or this DEL repeats one that finished. The
+// veth name is derived, so the data-plane state can still be undone; the
+// kernel drops the route with the veth. An AC this plugin added goes with
+// the veth, so the veth may go first here too. Undoing the derived
+// attachment removes a leftover file with it.
+func readRecord(store *Store, args *skel.CmdArgs, conf *NetConf) (a Attachment, ok, leftover bool, err error) {
+	a, ok, err = store.Get(args.ContainerID, args.IfName)
+	switch {
+	case errors.Is(err, errCorruptRecord):
+		warnf("%v; undoing container %s interface %s as an attachment without a record", err, args.ContainerID, args.IfName)
+		leftover = true
+	case err != nil:
+		return Attachment{}, false, false, err
+	case ok && !a.Derived:
+		return a, true, false, nil
+	case ok:
+		leftover = true
+	}
+	host, _ := vethNames(args.ContainerID, args.IfName)
+	return Attachment{
+		ContainerID: args.ContainerID, IfName: args.IfName,
+		Mode: conf.Mode, VRF: conf.VRF, TableID: conf.TableID,
+		Bridge: conf.Bridge, BdID: conf.BdID, HostVeth: host, Conf: args.StdinData, CNIArgs: args.Args,
+	}, false, leftover, nil
 }
 
 // undo is how teardown releases an attachment's address, and whether it
@@ -369,16 +525,59 @@ type undo struct {
 	// wait: DEL waits for vinberod (teardownWithoutDaemon); ADD and the
 	// sweep do not.
 	wait bool
+	// ask bounds the vinberod calls of the sweep's teardowns together: zero
+	// leaves each its own timeout, a negative one asks nothing and takes
+	// vinberod as unreachable.
+	ask time.Duration
 }
 
-// undoFor is the undo of the command's own attachment.
-func undoFor(conf *NetConf, args *skel.CmdArgs, wait bool) undo {
-	return undo{
+// asks reports whether vinberod is asked at all. Without that, its silence
+// says nothing about an outage.
+func (u undo) asks() bool { return u.ask >= 0 }
+
+// askContext bounds ctx by u.ask.
+func (u undo) askContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if u.ask == 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, u.ask)
+}
+
+// check refuses an undo that could not release the address, before
+// anything is undone: its IPAM DEL needs the IPAM plugin's name.
+func (u undo) check() error {
+	if u.ipamType == "" {
+		return fmt.Errorf("ipam.type is required to release the address")
+	}
+	return nil
+}
+
+// undoFor is the undo of the command's own attachment a. Its IPAM DEL
+// releases the address with the network configuration and CNI_ARGS ADD
+// recorded: the IPAM plugin, pool and store the lease is in, whatever the
+// command's configuration says now. A record without them (an older
+// plugin's, or none) uses the command's.
+func undoFor(a Attachment, conf *NetConf, args *skel.CmdArgs, wait bool) undo {
+	u := undo{
 		ipamType: conf.IPAM.Type,
 		conf:     args.StdinData,
 		owner:    Owner{ContainerID: args.ContainerID, IfName: args.IfName, Netns: args.Netns, Args: args.Args},
 		wait:     wait,
 	}
+	if len(a.Conf) == 0 {
+		return u
+	}
+	u.owner.Args = a.CNIArgs
+	if bytes.Equal(a.Conf, args.StdinData) {
+		return u
+	}
+	rec, err := ParseTeardownConf(a.Conf)
+	if err != nil || rec.IPAM.Type == "" {
+		warnf("container %s interface %s: the recorded network configuration names no IPAM plugin; releasing the address with the command's", args.ContainerID, args.IfName)
+		return u
+	}
+	u.ipamType, u.conf = rec.IPAM.Type, a.Conf
+	return u
 }
 
 // teardown undoes an attachment in the reverse order of setup and drops the
@@ -387,8 +586,13 @@ func undoFor(conf *NetConf, args *skel.CmdArgs, wait bool) undo {
 // newer plugin, and of an L3 one made by an older plugin with no mode field,
 // both undo the right wiring. When vinberod does not answer and the veth may
 // go first, an L3 teardown finishes without vinberod (teardownWithoutDaemon)
-// and reports so; an L2 one keeps its order (teardownL2).
+// and reports so; an L2 one keeps its order (teardownL2). An attachment that
+// was never wired and has no veth only has its lease released
+// (releaseUnwired).
 func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) (bool, error) {
+	if handled, unreachable, err := p.releaseUnwired(ctx, daemon, store, a, u); handled {
+		return unreachable, err
+	}
 	if a.isL2() {
 		return false, p.teardownL2(ctx, daemon, store, a, u)
 	}
@@ -399,9 +603,15 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a At
 		}))
 	}
 	started := time.Now()
-	dctx, cancel := store.outageContext(ctx, started)
+	actx, cancelAsk := u.askContext(ctx)
+	dctx, cancel := store.outageContext(actx, started)
 	detachErr, acErr := releaseDaemon(dctx, daemon, a)
 	cancel()
+	cancelAsk()
+	if ctx.Err() != nil {
+		// The sweep's time ran out, not vinberod's: no outage.
+		return false, fmt.Errorf("the sweep ran out of time: %w", errors.Join(detachErr, acErr))
+	}
 	unreachable := daemonUnreachable(detachErr) || daemonUnreachable(acErr)
 	if unreachable && a.vethMayGoFirst() {
 		return p.teardownWithoutDaemon(ctx, daemon, store, a, u, started, errors.Join(detachErr, acErr), errs)
@@ -420,6 +630,110 @@ func (p *Plugin) teardown(ctx context.Context, daemon Daemon, store *Store, a At
 		return false, err
 	}
 	return false, store.Delete(a.ContainerID, a.IfName)
+}
+
+// teardownUnrecorded undoes an attachment readRecord derived without a
+// record (teardown; without its veth, releaseUnwired). When that fails, it
+// records the derived attachment, so the sweep finishes it once the veth is
+// gone even if the runtime never retries the DEL. The record is marked
+// Derived: what it says is the command's, so the next command's
+// configuration replaces it.
+func (p *Plugin) teardownUnrecorded(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) (bool, error) {
+	unreachable, err := p.teardown(ctx, daemon, store, a, u)
+	if err != nil {
+		a.Derived = true
+		if perr := store.Put(a); perr != nil {
+			warnf("record container %s interface %s for the sweep: %v", a.ContainerID, a.IfName, perr)
+		}
+	}
+	return unreachable, err
+}
+
+// neverWired reports whether the record has no veth MACs: ADD stopped (or
+// failed) before it created the veth, so nothing of the attachment but,
+// perhaps, its lease was made on the node, unless the veth is there after
+// all (ADD killed between creating it and recording its MACs). Older plugins
+// recorded the MACs at the same point. An attachment readRecord derived
+// without a record has none either.
+func (a Attachment) neverWired() bool { return a.HostMAC == "" && a.PodMAC == "" }
+
+// releaseUnwired undoes an attachment that was never wired (neverWired)
+// and whose host veth is not there: the ADD stopped before it created the
+// veth or undid it itself, or the pod's network namespace went with it. It
+// releases the address, asks vinberod once to forget the veth (forgetVeth),
+// and succeeds whatever vinberod answers: nothing would be left to retry
+// from. It reports whether it applied (handled) and whether vinberod did
+// not answer.
+func (p *Plugin) releaseUnwired(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) (handled, unreachable bool, err error) {
+	if !a.neverWired() {
+		return false, false, nil
+	}
+	if there, err := p.Net.HasHostLink(a.HostVeth); err != nil || there {
+		return false, false, nil
+	}
+	if err := p.IPAM.Del(ctx, u.ipamType, u.conf, u.owner); err != nil {
+		return true, false, err
+	}
+	unreachable = forgetVeth(ctx, daemon, store, a, u)
+	return true, unreachable, store.Delete(a.ContainerID, a.IfName)
+}
+
+// forgetVeth asks vinberod once, within one RPC timeout (or the outage's
+// deadline), to forget a host veth that is gone, in teardownL2's order, and
+// stops at the first call vinberod does not answer. vinberod forgets it by
+// itself anyway: it removes the AC of a veth that is gone
+// (remove_with_interface), drops the attachment and the circuit of a
+// deleted link, and a bridge port goes with its veth. A failure is only
+// warned about. Like an L3 teardown, an L3 attachment's try records or ends
+// the outage (unreachableSince, reachable). It reports whether vinberod did
+// not answer.
+func forgetVeth(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo) bool {
+	started := time.Now()
+	actx, cancelAsk := u.askContext(ctx)
+	defer cancelAsk()
+	dctx, cancel := store.outageContext(actx, started)
+	defer cancel()
+	if _, bounded := dctx.Deadline(); !bounded {
+		var cancelTry context.CancelFunc
+		dctx, cancelTry = context.WithTimeout(dctx, rpcTimeout)
+		defer cancelTry()
+	}
+	steps := []func() error{
+		func() error { return daemon.DetachDevice(dctx, a.HostVeth) },
+		func() error { return daemon.RemoveAC(dctx, a.VRF, a.HostVeth) },
+	}
+	if a.isL2() {
+		steps = []func() error{
+			func() error { return daemon.DeleteL2Circuit(dctx, a.HostVeth) },
+			steps[0], steps[1],
+			func() error { return daemon.RemoveBridgeMember(dctx, a.VRF, a.HostVeth) },
+		}
+	}
+	var errs []error
+	for _, step := range steps {
+		err := step()
+		errs = append(errs, err)
+		if daemonUnreachable(err) {
+			break
+		}
+	}
+	err := errors.Join(errs...)
+	if err != nil {
+		warnf("container %s interface %s was never wired and has no veth %s; its address is released, and vinberod forgets the veth by itself: %v",
+			a.ContainerID, a.IfName, a.HostVeth, err)
+	}
+	if ctx.Err() != nil {
+		return false // the sweep's time ran out, not vinberod's: no outage
+	}
+	unreachable := slices.ContainsFunc(errs, daemonUnreachable)
+	switch {
+	case a.isL2(), !u.asks():
+	case unreachable:
+		store.unreachableSince(started, time.Now())
+	default:
+		store.reachable(started)
+	}
+	return unreachable
 }
 
 // checkNotImplemented recognizes an IPAM plugin without CHECK support:
@@ -450,21 +764,21 @@ func (p *Plugin) check(args *skel.CmdArgs, op *opRecorder) error {
 	}
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
+	ctx := withHeldLock(context.Background(), lock)
 	a, ok, err := store.Get(args.ContainerID, args.IfName)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !ok || a.Derived {
 		return fmt.Errorf("no attachment recorded for container %s interface %s", args.ContainerID, args.IfName)
 	}
 	if a.isL2() {
-		return p.checkL2(context.Background(), p.Daemon(conf.Server), conf, args, a)
+		return p.checkL2(ctx, p.Daemon(conf.Server), conf, args, a)
 	}
 	if a.VRF != conf.VRF || a.TableID != conf.TableID {
 		return fmt.Errorf("attachment is in vrf %s table %d, the network configuration says vrf %s table %d",
 			a.VRF, a.TableID, conf.VRF, conf.TableID)
 	}
-	ctx := context.Background()
 	if err := p.IPAM.Check(ctx, conf.IPAM.Type, args.StdinData); err != nil && !checkNotImplemented(err) {
 		return fmt.Errorf("ipam %s: %w", conf.IPAM.Type, err)
 	}
