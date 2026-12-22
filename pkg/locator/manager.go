@@ -87,7 +87,7 @@ func (m *Manager) Add(loc *Locator) error {
 	if err := m.checkReservationLocatorLocked(copyLoc); err != nil {
 		return err
 	}
-	e := &managerEntry{loc: &copyLoc, alloc: NewBitmapAllocator(&copyLoc)}
+	e := &managerEntry{loc: &copyLoc, alloc: NewFunctionAllocator(&copyLoc)}
 	for _, r := range m.reservations {
 		if r.Locator.Name == loc.Name {
 			if _, err := e.alloc.Allocate(&r.Function); err != nil {
