@@ -28,9 +28,11 @@ type ServiceSID struct {
 	HasStructure bool
 }
 
-// ReadServiceSID accepts exactly one service SID and optional SID Structure.
-// This profile has no MPLS-label input: transposition is explicitly unsupported.
-// Unknown TLVs are retained by Path, but are not interpreted by this helper.
+// ReadServiceSID accepts exactly one service SID and optional SID Structure,
+// from the first SRv6 Service TLV of serviceType: RFC 9252 Sec. 7 says every
+// later one MUST be ignored. This profile has no MPLS-label input:
+// transposition is explicitly unsupported. Unknown TLVs are retained by
+// Path, but are not interpreted by this helper.
 func ReadServiceSID(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) (ServiceSID, error) {
 	var scan serviceSIDScan
 	for _, a := range attrs {
@@ -55,15 +57,16 @@ func ReadServiceSID(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType)
 }
 
 // serviceSIDScan keeps the first Information Sub-TLV result while counting
-// every Information Sub-TLV of the requested service type seen on the path.
+// every Information Sub-TLV in the first Service TLV of the requested type.
 type serviceSIDScan struct {
-	result   ServiceSID
-	firstErr error
-	count    int
+	result      ServiceSID
+	firstErr    error
+	count       int
+	seenService bool // the first Service TLV of the type has been read
 }
 
-// readServiceSIDInTLVs walks the Prefix-SID TLVs, considering only Service
-// TLVs of serviceType.
+// readServiceSIDInTLVs walks the Prefix-SID TLVs, considering only the first
+// Service TLV of serviceType.
 func (s *serviceSIDScan) readServiceSIDInTLVs(tlvs []bgp.PrefixSIDTLVInterface, serviceType bgp.TLVType) error {
 	for _, t := range tlvs {
 		svc, ok := t.(*bgp.SRv6ServiceTLV)
@@ -73,9 +76,10 @@ func (s *serviceSIDScan) readServiceSIDInTLVs(tlvs []bgp.PrefixSIDTLVInterface, 
 		if svc == nil {
 			return ErrInvalidSID
 		}
-		if svc.Type != serviceType {
+		if svc.Type != serviceType || s.seenService {
 			continue
 		}
+		s.seenService = true
 		s.readServiceSIDInSubTLVs(svc.SubTLVs)
 	}
 	return nil

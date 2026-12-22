@@ -133,6 +133,7 @@ func TestDownlinkRejectsUnsafeProfile(t *testing.T) {
 		"missing-source":    func(_ *resolve.Pair[ST1, ISD], c *DownlinkContext) { c.Source = netip.Addr{} },
 		"offset":            func(_ *resolve.Pair[ST1, ISD], c *DownlinkContext) { c.ArgsOffset = 8 },
 		"rqi":               func(_ *resolve.Pair[ST1, ISD], c *DownlinkContext) { c.RQI = 2 },
+		"teid-zero":         func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Left.TEID = 0 },
 		"qfi":               func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Left.QFI = 64 },
 		"gtp6":              func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Left.Endpoint = addr("2001:db8::1") },
 		"function-overlap":  func(p *resolve.Pair[ST1, ISD], _ *DownlinkContext) { p.Right.Service.Value.Structure.Function = 16 },
@@ -286,5 +287,24 @@ func TestDirectRuleUsesTypedSegmentAndUniqueDestination(t *testing.T) {
 	e.Update([]cplane.Event{missing})
 	if len(plan.Results()) != 0 {
 		t.Fatal("missing Direct was treated as zero")
+	}
+}
+
+// The MUP draft makes a T1ST with TEID 0 malformed, to be treated as
+// withdrawn: it must not pair with an ISD, nor leave the pair of the
+// advertisement it replaces.
+func TestST1ZeroTEIDIsTreatedAsWithdraw(t *testing.T) {
+	e, p := engine(t)
+	st1 := func(v uint32) cplane.Event {
+		return event(t, bgp.NewMUPType1SessionTransformedRoute(rd(), prefix("10.0.0.1/32"), teid(v), 9, addr("172.16.0.1"), nil), "192.0.2.1")
+	}
+	isd := event(t, bgp.NewMUPInterworkSegmentDiscoveryRoute(rd(), prefix("172.16.0.0/24")), "192.0.2.2", sidAttribute(bgp.ENDM_GTP4E))
+	e.Update([]cplane.Event{{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource}, st1(256), isd, {Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource}})
+	if n := len(p.Results()); n != 1 {
+		t.Fatalf("%d pairs for TEID 256, want 1", n)
+	}
+	e.Update([]cplane.Event{st1(0)})
+	if got := p.Results(); len(got) != 0 {
+		t.Errorf("pairs after TEID 0 = %v, want none", got)
 	}
 }

@@ -302,15 +302,15 @@ func TestDeleteVrfRemovesUnreachableDefault(t *testing.T) {
 	wantUnreachable(t, 700, 1)
 }
 
-// A create that fails after the routes went in (a member that does not
-// exist) leaves no device, no route and no record behind.
+// A create that fails, on a member that does not exist or, after the routes
+// went in, on one the kernel refuses, leaves no device, no route and no
+// record behind.
 func TestCreateVrfFailureRollsBack(t *testing.T) {
 	withTestNetns(t)
 	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-ok", 900, false)
 	if _, err := m.CreateVrf("vrf-bad", 100, []string{"nosuchif0"}, nil, false); err == nil {
 		t.Fatal("CreateVrf with a missing member: want an error")
-	} else if errors.Is(err, unix.EOPNOTSUPP) {
-		t.Skipf("kernel lacks the vrf module: %v", err)
 	}
 	if _, err := netlink.LinkByName("vrf-bad"); err == nil {
 		t.Error("the device of the failed create is still there")
@@ -327,6 +327,20 @@ func TestCreateVrfFailureRollsBack(t *testing.T) {
 	}
 	if _, err := m.CreateVrf("vrf-op", 200, []string{"nosuchif0"}, nil, false); err == nil {
 		t.Fatal("adopt with a missing member: want an error")
+	}
+	wantUnreachable(t, 200, 0)
+
+	// The same when the kernel refuses a member that exists: lo cannot be a
+	// VRF port, and is refused after the routes went in.
+	if _, err := m.CreateVrf("vrf-lo", 300, []string{"lo"}, nil, false); err == nil {
+		t.Fatal("CreateVrf with lo as a member: want an error")
+	}
+	if _, err := netlink.LinkByName("vrf-lo"); err == nil {
+		t.Error("the device of the refused create is still there")
+	}
+	wantUnreachable(t, 300, 0)
+	if _, err := m.CreateVrf("vrf-op", 200, []string{"lo"}, nil, false); err == nil {
+		t.Fatal("adopt with lo as a member: want an error")
 	}
 	wantUnreachable(t, 200, 0)
 }

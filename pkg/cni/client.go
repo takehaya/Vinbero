@@ -34,12 +34,21 @@ type Binding struct {
 // Daemon is the part of the vinberod API the plugin drives. Every call is
 // idempotent, so a retried ADD or DEL converges.
 type Daemon interface {
-	// EnsureVRF creates the kernel VRF unless vinberod already has it on
-	// the same table; another table is an error.
-	EnsureVRF(ctx context.Context, name string, tableID uint32) error
-	// EnsureBinding binds the VRF when it has no binding yet. An existing
-	// binding is kept; it must use the same RD and the binding's
-	// redistribution list.
+	// VRFReady returns the ifindex vinberod has for the VRF's device on the
+	// table, so EnsureVRF would change nothing, or 0 without one. Another table is an error, and so is
+	// another VRF on the table: both VRFs' pods would share its routes.
+	VRFReady(ctx context.Context, name string, tableID uint32) (ifindex uint32, err error)
+	// EnsureVRF creates the kernel VRF unless vinberod already has it
+	// (VRFReady). It returns the ifindex vinberod has for the device, and
+	// whether vinberod had no VRF of the name before (created).
+	EnsureVRF(ctx context.Context, name string, tableID uint32) (ifindex uint32, created bool, err error)
+	// DeleteVRF deletes a VRF nothing references.
+	DeleteVRF(ctx context.Context, name string) error
+	// BindingReady reports whether the VRF is bound already, so
+	// EnsureBinding would change nothing. An existing binding is kept; it
+	// must agree with b (checkBinding).
+	BindingReady(ctx context.Context, b Binding) (bool, error)
+	// EnsureBinding binds the VRF when it has no binding yet (BindingReady).
 	EnsureBinding(ctx context.Context, b Binding) error
 	// AddAC adds the veth as an AC of the VRF that vinberod removes once
 	// the veth is gone, and reports whether vinberod said it will (a
@@ -55,8 +64,9 @@ type Daemon interface {
 	// EnsureBridgeDomain verifies that the VRF carries the pre-declared
 	// bridge facet with the given bd_id. The plugin never creates or
 	// destroys a bridge domain, so a missing or mismatched facet is an
-	// error the operator fixes in the node's vinberod config.
-	EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error
+	// error the operator fixes in the node's vinberod config. It returns
+	// the ifindex vinberod has for the bridge (0 when it reports none).
+	EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) (ifindex uint32, err error)
 	AddBridgeMember(ctx context.Context, vrf, ifname string) error
 	// RemoveBridgeMember succeeds when the port is not a member.
 	RemoveBridgeMember(ctx context.Context, vrf, ifname string) error
@@ -99,10 +109,13 @@ func NewDaemon(serverURL string) Daemon {
 
 // daemonUnreachable reports an error that says vinberod did not answer: no
 // connection (it is stopped or restarting) or no reply in time. Any other
-// error is vinberod's answer.
+// error is vinberod's answer. Of joined errors, one is enough.
 func daemonUnreachable(err error) bool {
 	if err == nil {
 		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		return slices.ContainsFunc(joined.Unwrap(), daemonUnreachable)
 	}
 	switch connect.CodeOf(err) {
 	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
@@ -122,23 +135,45 @@ func opErrors(errs []*v1.OperationError) error {
 	return fmt.Errorf("%s", strings.Join(reasons, "; "))
 }
 
-func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) error {
-	showCtx, cancelShow := d.bound(ctx)
-	defer cancelShow()
-	show, err := d.vrf.VrfShow(showCtx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
+func (d *rpcDaemon) VRFReady(ctx context.Context, name string, tableID uint32) (uint32, error) {
+	ifindex, _, err := d.findVRF(ctx, name, tableID)
+	return ifindex, err
+}
+
+// findVRF returns the ifindex vinberod has for the VRF's device on the table
+// (0: none), and whether it has the VRF at all (known: a bridge domain or ACs
+// without a device).
+func (d *rpcDaemon) findVRF(ctx context.Context, name string, tableID uint32) (ifindex uint32, known bool, err error) {
+	ctx, cancel := d.bound(ctx)
+	defer cancel()
+	show, err := d.vrf.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
 	if err != nil {
-		return fmt.Errorf("VrfShow: %w", err)
+		return 0, false, fmt.Errorf("VrfShow: %w", err)
 	}
+	for _, v := range show.Msg.GetVrfs() {
+		hasDevice := v.GetIfindex() != 0
+		switch {
+		case v.GetName() != name:
+			if hasDevice && v.GetTableId() == tableID {
+				return 0, false, fmt.Errorf("table %d is already the table of vrf %s; give vrf %s a tableId of its own", tableID, v.GetName(), name)
+			}
+		case !hasDevice:
+			known = true
+		case v.GetTableId() != tableID:
+			return 0, true, fmt.Errorf("vrf %s exists with table %d, the network configuration says %d", name, v.GetTableId(), tableID)
+		default:
+			ifindex, known = v.GetIfindex(), true
+		}
+	}
+	return ifindex, known, nil
+}
+
+func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) (uint32, bool, error) {
 	// VrfCreate on an existing VRF replaces its device facet with the
 	// request's and writes the state file, so it only runs when needed.
-	for _, v := range show.Msg.GetVrfs() {
-		if v.GetName() != name || v.GetIfindex() == 0 {
-			continue
-		}
-		if v.GetTableId() != tableID {
-			return fmt.Errorf("vrf %s exists with table %d, the network configuration says %d", name, v.GetTableId(), tableID)
-		}
-		return nil
+	ifindex, known, err := d.findVRF(ctx, name, tableID)
+	if err != nil || ifindex != 0 {
+		return ifindex, false, err
 	}
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
@@ -146,35 +181,59 @@ func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) 
 		Vrfs: []*v1.Vrf{{Name: name, TableId: tableID}},
 	}))
 	if err != nil {
-		return fmt.Errorf("VrfCreate %s: %w", name, err)
+		return 0, false, fmt.Errorf("VrfCreate %s: %w", name, err)
 	}
 	if err := opErrors(resp.Msg.GetErrors()); err != nil {
-		return fmt.Errorf("VrfCreate %s (table %d): %w", name, tableID, err)
+		return 0, false, fmt.Errorf("VrfCreate %s (table %d): %w", name, tableID, err)
+	}
+	for _, v := range resp.Msg.GetCreated() {
+		ifindex = v.GetIfindex()
+	}
+	return ifindex, !known, nil
+}
+
+func (d *rpcDaemon) DeleteVRF(ctx context.Context, name string) error {
+	ctx, cancel := d.bound(ctx)
+	defer cancel()
+	resp, err := d.vrf.VrfDelete(ctx, connect.NewRequest(&v1.VrfDeleteRequest{Names: []string{name}}))
+	if err != nil {
+		return fmt.Errorf("VrfDelete %s: %w", name, err)
+	}
+	if err := opErrors(resp.Msg.GetErrors()); err != nil {
+		return fmt.Errorf("VrfDelete %s: %w", name, err)
 	}
 	return nil
 }
 
-func (d *rpcDaemon) EnsureBinding(ctx context.Context, b Binding) error {
+func (d *rpcDaemon) BindingReady(ctx context.Context, b Binding) (bool, error) {
 	// Checked here too, because a binding that exists is only compared: one an
 	// earlier version saved may hold the same value that cannot be advertised.
 	if _, err := vpnid.Parse(b.RD); err != nil {
-		return fmt.Errorf("rd %w", err)
+		return false, fmt.Errorf("rd %w", err)
 	}
 	for _, rt := range b.RTs {
 		if _, err := vpnid.Parse(rt.RT); err != nil {
-			return fmt.Errorf("route target %w", err)
+			return false, fmt.Errorf("route target %w", err)
 		}
 	}
-	listCtx, cancel := d.bound(ctx)
+	ctx, cancel := d.bound(ctx)
 	defer cancel()
-	list, err := d.vrfBgp.VrfBgpList(listCtx, connect.NewRequest(&v1.VrfBgpListRequest{}))
+	list, err := d.vrfBgp.VrfBgpList(ctx, connect.NewRequest(&v1.VrfBgpListRequest{}))
 	if err != nil {
-		return fmt.Errorf("VrfBgpList: %w", err)
+		return false, fmt.Errorf("VrfBgpList: %w", err)
 	}
 	for _, cur := range list.Msg.GetBindings() {
 		if cur.GetVrfName() == b.VRF {
-			return checkBinding(cur, b)
+			err := checkBinding(cur, b)
+			return err == nil, err
 		}
+	}
+	return false, nil
+}
+
+func (d *rpcDaemon) EnsureBinding(ctx context.Context, b Binding) error {
+	if ready, err := d.BindingReady(ctx, b); err != nil || ready {
+		return err
 	}
 	families := make(map[string]*v1.VrfBgpFamily)
 	for _, rt := range b.RTs {
@@ -329,13 +388,14 @@ func (d *rpcDaemon) DeviceAttached(ctx context.Context, ifname string) (bool, er
 
 // EnsureBridgeDomain verifies the pre-declared bridge facet is on the VRF
 // with the configured bd_id. The plugin does not create bridge domains, so a
-// missing or mismatched facet is a node-configuration error.
-func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) error {
+// missing or mismatched facet is a node-configuration error. The ifindex it
+// returns is the bridge vinberod watches and redirects to.
+func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) (uint32, error) {
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
 	show, err := d.vrf.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
 	if err != nil {
-		return fmt.Errorf("VrfShow: %w", err)
+		return 0, fmt.Errorf("VrfShow: %w", err)
 	}
 	for _, v := range show.Msg.GetVrfs() {
 		if v.GetName() != vrf {
@@ -343,17 +403,17 @@ func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, 
 		}
 		br := v.GetBridge()
 		if br == nil {
-			return fmt.Errorf("vrf %s has no bridge domain; declare it in the vinberod config (vrfs.entries[].bridge)", vrf)
+			return 0, fmt.Errorf("vrf %s has no bridge domain; declare it in the vinberod config (vrfs.entries[].bridge)", vrf)
 		}
 		if br.GetName() != bridge {
-			return fmt.Errorf("vrf %s has bridge %q, the network configuration says %q", vrf, br.GetName(), bridge)
+			return 0, fmt.Errorf("vrf %s has bridge %q, the network configuration says %q", vrf, br.GetName(), bridge)
 		}
 		if br.GetBdId() != bdID {
-			return fmt.Errorf("vrf %s bridge %s has bd_id %d, the network configuration says %d", vrf, bridge, br.GetBdId(), bdID)
+			return 0, fmt.Errorf("vrf %s bridge %s has bd_id %d, the network configuration says %d", vrf, bridge, br.GetBdId(), bdID)
 		}
-		return nil
+		return br.GetIfindex(), nil
 	}
-	return fmt.Errorf("vrf %s does not exist; declare it and its bridge domain in the vinberod config", vrf)
+	return 0, fmt.Errorf("vrf %s does not exist; declare it and its bridge domain in the vinberod config", vrf)
 }
 
 func (d *rpcDaemon) AddBridgeMember(ctx context.Context, vrf, ifname string) error {

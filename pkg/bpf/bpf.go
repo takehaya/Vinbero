@@ -316,12 +316,10 @@ func incompatiblePinError(spec *ebpf.CollectionSpec, pinPath string, err error) 
 		pinPath, strings.Join(names, ", "), err)
 }
 
-// populateProgArrays registers all tail call target programs into their
-// respective PROG_ARRAY maps. Each index corresponds to the srv6_local_action
-// or srv6_headend_behavior enum value.
-func populateProgArrays(objs *BpfObjects) error {
-	// Endpoint PROG_ARRAY (indexed by srv6_local_action enum)
-	endpointProgs := map[uint32]*ebpf.Program{
+// endpointBuiltinProgs maps each built-in srv6_local_action to the program
+// sid_endpoint_progs holds for it (indexed by the enum value).
+func endpointBuiltinProgs(objs *BpfObjects) map[uint32]*ebpf.Program {
+	return map[uint32]*ebpf.Program{
 		1:  objs.TailcallEndpointEnd,
 		2:  objs.TailcallEndpointEndX,
 		3:  objs.TailcallEndpointEndT,
@@ -350,51 +348,42 @@ func populateProgArrays(objs *BpfObjects) error {
 		29: objs.TailcallEndpointEndReplace,
 		30: objs.TailcallEndpointEndX_replace,
 	}
-	for idx, prog := range endpointProgs {
+}
+
+// HasEndpointBuiltinProgram reports whether a built-in action has a program
+// in sid_endpoint_progs. A SID of any other built-in value tail-calls an
+// empty slot, and its packets go to the kernel unprocessed.
+func HasEndpointBuiltinProgram(action uint32) bool {
+	_, ok := endpointBuiltinProgs(&BpfObjects{})[action]
+	return ok
+}
+
+// populateProgArrays registers all tail call target programs into their
+// respective PROG_ARRAY maps. Each index corresponds to the srv6_local_action
+// or srv6_headend_behavior enum value.
+func populateProgArrays(objs *BpfObjects) error {
+	for idx, prog := range endpointBuiltinProgs(objs) {
 		if err := objs.SidEndpointProgs.Update(idx, prog, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("sid_endpoint_progs[%d]: %w", idx, err)
 		}
 	}
 
-	// Headend v4 PROG_ARRAY (indexed by srv6_headend_behavior enum)
-	headendV4Progs := map[uint32]*ebpf.Program{
-		2: objs.TailcallHeadendV4H_encaps,
-		4: objs.TailcallHeadendV4H_mGtp4D,
-		5: objs.TailcallHeadendV4H_encapsRed,
-		8: objs.TailcallHeadendV4H_mGtp4D_teid,
-	}
-	for idx, prog := range headendV4Progs {
-		if err := objs.HeadendV4Progs.Update(idx, prog, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("headend_v4_progs[%d]: %w", idx, err)
-		}
-	}
-
-	// Headend v6 PROG_ARRAY (indexed by srv6_headend_behavior enum)
-	headendV6Progs := map[uint32]*ebpf.Program{
-		1:  objs.TailcallHeadendV6H_insert,
-		2:  objs.TailcallHeadendV6H_encaps,
-		5:  objs.TailcallHeadendV6H_encapsRed,
-		7:  objs.TailcallHeadendV6H_insertRed,
-		9:  objs.TailcallHeadendV6H_mGtp6D,
-		10: objs.TailcallHeadendV6H_mGtp6D_teid,
-	}
-	for idx, prog := range headendV6Progs {
-		if err := objs.HeadendV6Progs.Update(idx, prog, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("headend_v6_progs[%d]: %w", idx, err)
-		}
-	}
-
-	// Headend L2 PROG_ARRAY (indexed by srv6_headend_behavior enum). Only
-	// the L2 behaviors (H_ENCAPS_L2=3, H_ENCAPS_L2_RED=6) are populated;
-	// other slots remain empty and the dispatcher in l2_headend.c drops if
-	// it ever sees a mode that isn't installed here.
-	headendL2Progs := map[uint32]*ebpf.Program{
-		3: objs.TailcallHeadendL2H_encaps,
-		6: objs.TailcallHeadendL2H_encapsRed,
-	}
-	for idx, prog := range headendL2Progs {
-		if err := objs.HeadendL2Progs.Update(idx, prog, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("headend_l2_progs[%d]: %w", idx, err)
+	// Headend PROG_ARRAYs (indexed by srv6_headend_behavior enum). The
+	// table is headend_mode.go's, which the API checks modes against.
+	targets := headendBuiltinTargets(objs)
+	for _, pa := range []struct {
+		mapType string
+		name    string
+		m       *ebpf.Map
+	}{
+		{MapTypeHeadendV4, MapNameHeadendV4Progs, objs.HeadendV4Progs},
+		{MapTypeHeadendV6, MapNameHeadendV6Progs, objs.HeadendV6Progs},
+		{MapTypeHeadendL2, MapNameHeadendL2Progs, objs.HeadendL2Progs},
+	} {
+		for idx, prog := range targets[pa.mapType] {
+			if err := pa.m.Update(idx, prog, ebpf.UpdateAny); err != nil {
+				return fmt.Errorf("%s[%d]: %w", pa.name, idx, err)
+			}
 		}
 	}
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +27,11 @@ type fakeEVPNAdv struct {
 	pushedES       []bgp.EVPNRoute
 	withdrawnES    []bgp.EVPNESKey
 	pushErr        error
+	mcastErr       error  // fails the RT3 pushes only
+	withdrawErr    error  // fails the next RT2 withdrawal
+	stuckMAC       string // its RT2 withdrawals fail
+	// failedWithdraws are the RT2 withdrawals that failed.
+	failedWithdraws []bgp.EVPNMACKey
 }
 
 func (f *fakeEVPNAdv) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
@@ -37,6 +43,15 @@ func (f *fakeEVPNAdv) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
 }
 
 func (f *fakeEVPNAdv) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) error {
+	if key.MAC == f.stuckMAC {
+		f.failedWithdraws = append(f.failedWithdraws, key)
+		return errors.New("withdraw failed")
+	}
+	if err := f.withdrawErr; err != nil {
+		f.withdrawErr = nil
+		f.failedWithdraws = append(f.failedWithdraws, key)
+		return err
+	}
 	f.withdrawn = append(f.withdrawn, key)
 	return nil
 }
@@ -44,6 +59,9 @@ func (f *fakeEVPNAdv) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) err
 func (f *fakeEVPNAdv) PushEVPNInclusiveMulticast(_ context.Context, r bgp.EVPNRoute) error {
 	if f.pushErr != nil {
 		return f.pushErr
+	}
+	if f.mcastErr != nil {
+		return f.mcastErr
 	}
 	f.pushedMcast = append(f.pushedMcast, r)
 	return nil
@@ -166,8 +184,8 @@ func TestEnableBDRollbackFailureSurfacesStrandedSID(t *testing.T) {
 	if err == nil {
 		t.Fatal("EnableBD should fail when both the DT2M install and the DT2U rollback fail")
 	}
-	if !strings.Contains(err.Error(), "stranded") {
-		t.Errorf("error should surface the stranded DT2U SID, got: %v", err)
+	if !strings.Contains(err.Error(), "stranded") || !strings.Contains(err.Error(), sid.created[0].prefix) {
+		t.Errorf("error should name the stranded DT2U SID %s, got: %v", sid.created[0].prefix, err)
 	}
 }
 
@@ -623,7 +641,7 @@ func TestRDForESI(t *testing.T) {
 }
 
 // MaxPrefixes bounds how many local MACs a bridge domain originates as RT2; a
-// withdraw frees headroom for a later MAC.
+// withdraw frees a place for a MAC that waits.
 func TestOnLocalMACMaxPrefixesCap(t *testing.T) {
 	e, adv, _ := newTestEVPNExporter(t)
 	b := evpnTestBinding()
@@ -640,10 +658,10 @@ func TestOnLocalMACMaxPrefixesCap(t *testing.T) {
 	if len(adv.pushed) != 2 {
 		t.Fatalf("MaxPrefixes=2 must cap RT2 at 2, got %d", len(adv.pushed))
 	}
-	// Withdraw one (frees headroom), then a new MAC advertises again.
+	// Withdrawing one lets the waiting MAC in; a new MAC then waits.
 	e.OnLocalMAC(100, macs[0], false)
 	e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 4}, true)
-	if len(adv.pushed) != 3 {
-		t.Errorf("freeing headroom must let a new MAC advertise; total pushed=%d, want 3", len(adv.pushed))
+	if got, want := pushedMACs(adv.pushed[2:]), []string{macs[2].String()}; !slices.Equal(got, want) {
+		t.Errorf("RT2 pushed %v after a withdraw, want the waiting %v", got, want)
 	}
 }

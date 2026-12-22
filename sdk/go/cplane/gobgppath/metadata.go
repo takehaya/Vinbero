@@ -61,34 +61,45 @@ func ReadCustomSubSubTLVs(attrs []bgp.PathAttributeInterface, serviceType bgp.TL
 	return out, nil
 }
 
+// singleSRv6InfoSubTLV returns the one Information Sub-TLV of the first SRv6
+// Service TLV of serviceType; RFC 9252 Sec. 7 says every later Service TLV of
+// the type MUST be ignored.
 func singleSRv6InfoSubTLV(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) (*bgp.SRv6InformationSubTLV, error) {
+	svc := firstServiceTLV(attrs, serviceType)
+	if svc == nil {
+		return nil, ErrMissingSID
+	}
 	var found *bgp.SRv6InformationSubTLV
+	for _, sub := range svc.SubTLVs {
+		info, ok := sub.(*bgp.SRv6InformationSubTLV)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return nil, ErrAmbiguousSID
+		}
+		found = info
+	}
+	if found == nil {
+		return nil, ErrMissingSID
+	}
+	return found, nil
+}
+
+// firstServiceTLV returns the first SRv6 Service TLV of serviceType, or nil.
+func firstServiceTLV(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) *bgp.SRv6ServiceTLV {
 	for _, a := range attrs {
 		ps, ok := a.(*bgp.PathAttributePrefixSID)
 		if !ok || ps == nil {
 			continue
 		}
 		for _, t := range ps.TLVs {
-			svc, ok := t.(*bgp.SRv6ServiceTLV)
-			if !ok || svc == nil || svc.Type != serviceType {
-				continue
-			}
-			for _, sub := range svc.SubTLVs {
-				info, ok := sub.(*bgp.SRv6InformationSubTLV)
-				if !ok {
-					continue
-				}
-				if found != nil {
-					return nil, ErrAmbiguousSID
-				}
-				found = info
+			if svc, ok := t.(*bgp.SRv6ServiceTLV); ok && svc != nil && svc.Type == serviceType {
+				return svc
 			}
 		}
 	}
-	if found == nil {
-		return nil, ErrMissingSID
-	}
-	return found, nil
+	return nil
 }
 
 // ReadLargeCommunities returns RFC 8092 BGP Large Communities from attrs.

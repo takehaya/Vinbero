@@ -98,6 +98,13 @@ func TestEncodePaths_FourOctetAS(t *testing.T) {
 		{"evpn ethernet A-D", func() (*apiutil.Path, error) {
 			return encodeEVPNEthernetADPath(bgp.EVPNRoute{RD: id, RTs: rts, ESI: esi, SRv6SID: sid, NextHop: nh})
 		}, evpn},
+		{"evpn ip prefix", func() (*apiutil.Path, error) {
+			p, _, err := encodeEVPNIPPrefixPath(bgp.EVPNRoute{
+				Type: bgp.EVPNRouteTypeIPPrefix, RD: id, RTs: rts,
+				Prefix: "10.0.0.0/24", L3SRv6SID: sid, NextHop: nh,
+			})
+			return p, err
+		}, evpn},
 		{"mup isd", func() (*apiutil.Path, error) {
 			return encodeMUPISDPath(bgp.MUPRoute{RD: id, RTs: rts, Prefix: "10.0.0.0/24", SRv6SID: sid, NextHop: nh})
 		}, mup},
@@ -214,6 +221,16 @@ func TestWithdraw_RDSpellings(t *testing.T) {
 			},
 			func(s *Session, rd string) error {
 				return s.WithdrawEVPNEthernetSegment(ctx, bgp.EVPNESKey{RD: rd, ESI: esi})
+			},
+		},
+		"evpn ip prefix": {
+			func(s *Session, rd string) error {
+				return s.PushEVPNIPPrefix(ctx, bgp.EVPNRoute{
+					Type: bgp.EVPNRouteTypeIPPrefix, RD: rd, Prefix: "10.0.0.0/24", L3SRv6SID: sid, NextHop: nh,
+				})
+			},
+			func(s *Session, rd string) error {
+				return s.WithdrawEVPNIPPrefix(ctx, bgp.EVPNIPPrefixKey{RD: rd, Prefix: "10.0.0.0/24"})
 			},
 		},
 		"mup isd": {

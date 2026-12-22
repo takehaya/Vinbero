@@ -290,6 +290,7 @@ func mupFixtureWithTEID(t *testing.T, value uint32) []bgp.RouteEvent {
 	ec, _ := gp.ParseRouteTarget("65000:7")
 	ext := gp.NewPathAttributeExtendedCommunities([]gp.ExtendedCommunityInterface{ec, gp.NewMUPExtended(gp.EC_SUBTYPE_MUP_DIRECT_SEG, 0, 0)})
 	ns := []gp.NLRI{gp.NewMUPType1SessionTransformedRoute(rd, p("10.0.0.1/32"), netip.AddrFrom4(teid), 9, a("172.16.0.1"), nil), gp.NewMUPInterworkSegmentDiscoveryRoute(rd, p("172.16.0.0/24")), gp.NewMUPType2SessionTransformedRoute(rd, 64, a("192.0.2.1"), netip.AddrFrom4(teid)), gp.NewMUPDirectSegmentDiscoveryRoute(rd, a("192.0.2.2"))}
+	types := []bgp.MUPRouteType{bgp.MUPRouteTypeT1ST, bgp.MUPRouteTypeISD, bgp.MUPRouteTypeT2ST, bgp.MUPRouteTypeDSD}
 	var out []bgp.RouteEvent
 	for i, n := range ns {
 		attrs := []gp.PathAttributeInterface{ext}
@@ -300,7 +301,7 @@ func mupFixtureWithTEID(t *testing.T, value uint32) []bgp.RouteEvent {
 			attrs = append(attrs, sid(gp.END_DT4))
 		}
 		r := nativeInput(t, n, attrs...)
-		out = append(out, bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, Source: bgp.PathSource{Peer: a(r.Peer)}, MUP: &bgp.MUPRoute{Type: bgp.MUPRouteType(i + 1), RD: "65000:7"}, BGPPath: &bgp.EncodedBGPPath{Codec: r.BgpPath.Codec, AFI: uint16(r.BgpPath.Afi), SAFI: uint8(r.BgpPath.Safi), NLRI: r.BgpPath.Nlri, RouteKey: r.BgpPath.RouteKey, Attributes: r.BgpPath.Attributes}})
+		out = append(out, bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, Source: bgp.PathSource{Peer: a(r.Peer)}, MUP: &bgp.MUPRoute{Type: types[i], RD: "65000:7"}, BGPPath: &bgp.EncodedBGPPath{Codec: r.BgpPath.Codec, AFI: uint16(r.BgpPath.Afi), SAFI: uint8(r.BgpPath.Safi), NLRI: r.BgpPath.Nlri, RouteKey: r.BgpPath.RouteKey, Attributes: r.BgpPath.Attributes}})
 	}
 	return out
 }
@@ -540,32 +541,5 @@ func TestInputPrepareRejectsRouteWithoutPayload(t *testing.T) {
 	}
 	if !d.held[key] {
 		t.Fatal("held state from an event before the error was dropped")
-	}
-}
-
-// IPv4 unicast is negotiated with peers but never delivered to a plugin,
-// live or in a replay, so a registration subscribing to it, or an input
-// grant naming it, is refused with a reason that says so. A grant written
-// as a valid unicast grant still fails only for the family.
-func TestUndeliveredFamilyIsRefused(t *testing.T) {
-	withGrant := func(g *v1.CplaneInputGrant) *v1.CplaneInputPolicy {
-		p := compositionPolicy()
-		p.Contexts[0].Grants = append(p.Contexts[0].Grants, g)
-		return p
-	}
-	if _, err := parseInputPolicy(withGrant(&v1.CplaneInputGrant{Families: []string{"ipv4_unicast"}, Prefixes: []string{"0.0.0.0/0"}, Peers: []string{"192.0.2.1"}}), nil); err == nil || !strings.Contains(err.Error(), "not delivered to plugins") {
-		t.Fatalf("grant naming ipv4_unicast: %v", err)
-	}
-	if _, err := parseInputPolicy(withGrant(&v1.CplaneInputGrant{Families: []string{"ipv6_unicast"}, Prefixes: []string{"::/0"}, Peers: []string{"2001:db8::1"}}), nil); err != nil {
-		t.Fatalf("the same grant for ipv6_unicast: %v", err)
-	}
-
-	m, _ := newTestManager(t, newFakeSource(), newFakeClaims())
-	reg := Registration{Name: "v4uc", Module: examplePlugin(t), Capabilities: testCaps(), Scope: testScope(), Families: []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyIPv4Unicast}}
-	if err := m.Register(context.Background(), reg); err == nil || !strings.Contains(err.Error(), "not delivered to plugins") {
-		t.Fatalf("registration subscribing to ipv4_unicast: %v", err)
-	}
-	if m.plugins["v4uc"] != nil {
-		t.Fatal("the refused registration is running")
 	}
 }

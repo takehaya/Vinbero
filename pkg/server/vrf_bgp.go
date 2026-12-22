@@ -122,6 +122,17 @@ func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
 	if err != nil {
 		return vrfbgp.Binding{}, err
 	}
+	var evpnRT5 vrfbgp.EVPNRT5Config
+	if rt5 := b.GetEvpnRt5(); rt5 != nil {
+		evpnRT5, err = vrfbgp.ParseEVPNRT5Config(vrfbgp.EVPNRT5Config{
+			Enabled:   rt5.GetEnabled(),
+			UseDT46:   rt5.GetUseDt46(),
+			RouterMAC: rt5.GetRouterMac(),
+		})
+		if err != nil {
+			return vrfbgp.Binding{}, err
+		}
+	}
 	return vrfbgp.Binding{
 		VRFName:             b.GetVrfName(),
 		RD:                  b.GetRd(),
@@ -133,6 +144,7 @@ func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
 		Families:            families,
 		MupGTP4SourcePrefix: mupSrc,
 		EndpointBehavior:    behavior,
+		EVPNRT5:             evpnRT5,
 	}, nil
 }
 
@@ -154,6 +166,13 @@ func bindingToProto(b vrfbgp.Binding) *v1.VrfBgpBinding {
 	// put on the wire.
 	if b.MupGTP4SourcePrefix.IsValid() {
 		out.MupGtp4SourcePrefix = b.MupGTP4SourcePrefix.String()
+	}
+	if b.EVPNRT5 != (vrfbgp.EVPNRT5Config{}) {
+		out.EvpnRt5 = &v1.EvpnRt5Config{
+			Enabled:   b.EVPNRT5.Enabled,
+			UseDt46:   b.EVPNRT5.UseDT46,
+			RouterMac: b.EVPNRT5.RouterMAC,
+		}
 	}
 	return out
 }
@@ -224,6 +243,14 @@ func (s *VrfBgpServer) applyExporterBinding(updated, prev vrfbgp.Binding, existe
 }
 
 func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
+	s.notifyEVPNBindingCommit(prev, updated, existed)
+	s.notifyMUPBindingCommit(prev, updated, existed)
+	if s.cplane != nil {
+		s.cplane.ReconcileAdvertised(context.Background())
+	}
+}
+
+func (s *VrfBgpServer) notifyEVPNBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
 	if s.evpn != nil {
 		hadEvpn := len(prev.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
 		hasEvpn := len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
@@ -233,16 +260,19 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 				s.evpn.Disable(v.Bridge.BdID)
 			}
 		}
-		if hasEvpn && !evpnRemoved && evpnFieldsChanged(existed, prev, updated) {
-			s.evpn.Enable(updated)
-		}
 	}
 	if s.evpnReplay != nil && hasNewImportRT(prev, updated, bgp.FamilyEVPN) {
 		if v, ok := s.mgr.VRF().Get(updated.VRFName); ok && v.Bridge != nil {
 			s.evpnReplay()
 		}
 	}
-	if s.mupSrc != nil && mupGTP4SrcFieldsChanged(existed, prev, updated) {
+}
+
+func (s *VrfBgpServer) notifyMUPBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
+	if s.mupSrc == nil {
+		return
+	}
+	if mupGTP4SrcFieldsChanged(existed, prev, updated) {
 		if updated.RD != "" {
 			s.mupSrc.ReconcileMUPGTP4SrcForRD(updated.RD)
 		}
@@ -250,11 +280,8 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 			s.mupSrc.ReconcileMUPGTP4SrcForRD(prev.RD)
 		}
 	}
-	if s.mupSrc != nil && mupUplinkFieldsChanged(prev, updated) {
+	if mupUplinkFieldsChanged(prev, updated) {
 		s.mupSrc.ReconcileMUPUplinkInstances()
-	}
-	if s.cplane != nil {
-		s.cplane.ReconcileAdvertised(context.Background())
 	}
 }
 
@@ -265,8 +292,10 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // A binding the config file does not declare is saved to the state file
 // before the manager holds it. A success means the binding is applied and
 // saved; an error means the bindings in the manager and in the state file
-// are unchanged, and so is the exporter unless the error says restoring it
-// failed.
+// are unchanged, and so is the exporter, unless the error says restoring one
+// of them failed. The EVPN auto-advertise of the VRF's bridge domain stays as
+// the previous binding had it; when only the last step (Bind) fails and the
+// previous binding cannot be enabled again, it is disabled and that is logged.
 //
 // The VRF object is ensured and saved first, so the exporter installs the
 // binding's SIDs for that object (Binding.VRFID) with its vrf_id on disk. A
@@ -329,9 +358,26 @@ func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
 	mgr.TrySave()
 }
 
-// applyBinding hands updated to the exporter, saves it and binds it,
-// undoing the exporter when the save or the bind fails.
+// applyBinding hands updated to the exporter, saves it, hands it to the EVPN
+// coordinator and binds it, undoing the earlier steps when a later one fails.
+// What EVPN auto-advertise would refuse is checked first, so it does not
+// cost the VRF the routes it advertises now. EVPN comes after the save: its
+// failures leave the bridge domain as it was, so neither a state file that
+// cannot be written nor a refused enable touches the RT2s and RT3.
+//
+// A binding with EVPN export RTs reaches the coordinator on every bind,
+// changed or not: the exporter compares it with what it advertises, so
+// binding the same binding again enables one whose enable failed (a locator
+// registered afterwards) and pushes again an RT3 or RT2 whose push failed. A
+// binding without them is left to notifyBindingCommit, which disables the
+// bridge domain once the binding is committed.
 func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) error {
+	evpn := s.evpn != nil && len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
+	if evpn {
+		if err := s.evpn.Check(updated); err != nil {
+			return fmt.Errorf("EVPN auto advertise: %w", err)
+		}
+	}
 	undoExporter, err := s.applyExporterBinding(updated, prev, existed)
 	if err != nil {
 		return err
@@ -339,13 +385,39 @@ func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) 
 	if err := s.mgr.SaveWith(updated); err != nil {
 		return undoExporter(fmt.Errorf("binding of vrf %q not changed: %w: %v", updated.VRFName, errBindingNotSaved, err))
 	}
-	if err := s.mgr.Bind(updated); err != nil {
+	undoSave := func(err error) error {
+		if s.mgr.ConfigDeclared(updated.VRFName) {
+			// SaveWith wrote nothing.
+			return undoExporter(err)
+		}
 		if serr := s.mgr.Save(); serr != nil {
 			err = fmt.Errorf("%w; the state file still holds the rejected binding: %v", err, serr)
 		}
 		return undoExporter(err)
 	}
+	if evpn {
+		if err := s.evpn.Enable(updated); err != nil {
+			return undoSave(fmt.Errorf("EVPN auto advertise: %w", err))
+		}
+	}
+	if err := s.mgr.Bind(updated); err != nil {
+		if evpn {
+			s.restoreEvpnBinding(updated, prev, existed)
+		}
+		return undoSave(err)
+	}
 	return nil
+}
+
+// restoreEvpnBinding puts the bridge domain back as prev had it, after
+// updated was enabled and then refused: prev's EVPN auto-advertise again, or
+// none.
+func (s *VrfBgpServer) restoreEvpnBinding(updated, prev vrfbgp.Binding, existed bool) {
+	if existed && len(prev.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
+		s.evpn.Restore(prev)
+		return
+	}
+	s.evpn.DisableVRF(updated.VRFName)
 }
 
 // errBindingNotSaved marks a binding change refused because the state file
@@ -416,9 +488,8 @@ func mupUplinkFieldsChanged(prev, updated vrfbgp.Binding) bool {
 
 // mupGTP4SrcFieldsChanged reports whether a binding mutation affects the MUP
 // GTP4 downlink source embed, so an unrelated edit (a vpnv4 RT add, a
-// max_prefixes change) does not walk the T1ST table. Unlike
-// evpnFieldsChanged this guards noise, not a replay storm: the walk is local
-// no-op-compare reconciliation with no BGP origination. A binding whose RD
+// max_prefixes change) does not walk the T1ST table. This guards noise: the
+// walk is local no-op-compare reconciliation with no BGP origination. A binding whose RD
 // duplicates another's can still flip the embed off without tripping this
 // predicate (BindingByRD turns ambiguous); that corner self-heals on the
 // next MUP route event and RD duplication is already documented misuse.
@@ -431,61 +502,6 @@ func mupGTP4SrcFieldsChanged(existed bool, prev, updated vrfbgp.Binding) bool {
 	}
 	// An RD move carries the prefix to a different session set.
 	return updated.MupGTP4SourcePrefix.IsValid() && prev.RD != updated.RD
-}
-
-// evpnFieldsChanged reports whether any EVPN-origination field differs
-// between prev and updated, so an unrelated mutation (e.g. AddRouteTarget
-// on vpnv4) does not re-drive Enable and trigger an FDB replay.
-// MaxPrefixes is excluded: it caps RT2 origination per-event but does not
-// alter the BD's RT3 or the SIDs, so a cap-only update would only flap
-// O(N MACs) for no advertisement change. A first-bind (existed=false)
-// always counts as changed.
-func evpnFieldsChanged(existed bool, prev, updated vrfbgp.Binding) bool {
-	if !existed {
-		return true
-	}
-	if prev.RD != updated.RD ||
-		prev.DefaultLocator != updated.DefaultLocator {
-		return true
-	}
-	return !sameRouteTargets(prev.Families[bgp.FamilyEVPN].RouteTargets, updated.Families[bgp.FamilyEVPN].RouteTargets)
-}
-
-// sameRouteTargets compares two RT lists as sets (RT + Direction). Each list
-// is first DedupeRouteTargets'd so a duplicate RT with split direction bits
-// (e.g. one wire payload carrying "65000:1 import" + "65000:1 export") does
-// not show as a length mismatch against a canonical "65000:1 both"; then the
-// canonical lists are sorted so proto map iteration reorders do not trip
-// EVPN re-enable (replayFDB → RT2 storm).
-func sameRouteTargets(a, b []vrfbgp.RouteTarget) bool {
-	ac := vrfbgp.DedupeRouteTargets(append([]vrfbgp.RouteTarget(nil), a...))
-	bc := vrfbgp.DedupeRouteTargets(append([]vrfbgp.RouteTarget(nil), b...))
-	if len(ac) != len(bc) {
-		return false
-	}
-	less := func(x, y vrfbgp.RouteTarget) int {
-		if x.RT != y.RT {
-			if x.RT < y.RT {
-				return -1
-			}
-			return 1
-		}
-		if x.Direction != y.Direction {
-			if x.Direction < y.Direction {
-				return -1
-			}
-			return 1
-		}
-		return 0
-	}
-	slices.SortFunc(ac, less)
-	slices.SortFunc(bc, less)
-	for i := range ac {
-		if ac[i] != bc[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *VrfBgpServer) VrfBgpBind(
@@ -599,8 +615,8 @@ func (s *VrfBgpServer) VrfBgpList(
 
 // UpdateBinding atomically replaces the named binding with the supplied one.
 // It is the recommended primitive for multi-field edits because the
-// exporter / EVPN reconciler runs once after the replacement, instead of
-// once per field as with the route-target-level RPCs.
+// exporters take the new binding once, instead of once per field as with the
+// route-target-level RPCs.
 func (s *VrfBgpServer) UpdateBinding(
 	_ context.Context,
 	req *connect.Request[v1.UpdateBindingRequest],

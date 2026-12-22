@@ -14,6 +14,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 func decapResolver(name string) (uint32, error) {
@@ -83,6 +84,100 @@ func TestDecapSID(t *testing.T) {
 			}
 			if _, _, other := set.DecapSID(bpf.OwnerTag("plugin:other"), tc.vrf); other {
 				t.Fatal("another owner was answered with this owner's SID")
+			}
+		})
+	}
+}
+
+// A SID that no peer can send to is never the answer: the route encoder
+// refuses it on every attempt, so the exporter would fail and retry instead
+// of waiting for the plugin's SID to change. It does not make a usable SID
+// of the same VRF ambiguous either.
+func TestDecapSIDRefusesASIDNoPeerCanUse(t *testing.T) {
+	owner := bpf.OwnerTag("plugin:demo")
+	for _, base := range []string{"fe80:1:1::", "ff0e:1:1::", "::"} {
+		t.Run(base, func(t *testing.T) {
+			sids, grants := newFakeSIDOps(), newFakeGrantOps()
+			sids.grants = grants
+			set := NewLocalSIDSet(&fakeAllocator{base: base}, sids, grants, byIfindex(decapResolver))
+			out, _, err := set.Apply(owner, []LocalSID{{Name: "a", Locator: "main", Slot: 32, DecapVRF: "tenant-a"}}, unlimited)
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if sid, _, ok, err := set.DecapSIDChecked(owner, "tenant-a"); ok || err != nil {
+				t.Fatalf("DecapSIDChecked = %s, %v, %v; allocated as %s, want a clean no", sid, ok, err, out[0].SID)
+			}
+		})
+	}
+
+	sids, grants := newFakeSIDOps(), newFakeGrantOps()
+	sids.grants = grants
+	alloc := &fakeAllocator{base: "fe80:1:1::"}
+	set := NewLocalSIDSet(alloc, sids, grants, byIfindex(decapResolver))
+	if _, _, err := set.Apply(owner, []LocalSID{{Name: "a", Locator: "main", Slot: 32, DecapVRF: "tenant-a"}}, unlimited); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	alloc.mu.Lock()
+	alloc.base = ""
+	alloc.mu.Unlock()
+	out, _, err := set.Apply(owner, []LocalSID{
+		{Name: "a", Locator: "main", Slot: 32, DecapVRF: "tenant-a"},
+		{Name: "b", Locator: "main", Slot: 33, DecapVRF: "tenant-a"},
+	}, unlimited)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	var want netip.Addr
+	for _, got := range out {
+		if got.Name == "b" {
+			want = got.SID
+		}
+	}
+	if sid, _, ok, err := set.DecapSIDChecked(owner, "tenant-a"); !ok || err != nil || sid != want {
+		t.Fatalf("DecapSIDChecked = %s, %v, %v; want the usable SID %s", sid, ok, err, want)
+	}
+}
+
+// A held drain of a SID no peer can send to does not answer either, and does
+// not make a usable SID of the same VRF ambiguous.
+func TestDecapSIDRefusesAHeldSIDNoPeerCanUse(t *testing.T) {
+	usable := LocalSID{Name: "usable", Locator: "main", Slot: 34, DecapVRF: "tenant-a"}
+	for _, tc := range []struct {
+		name   string
+		others []LocalSID
+	}{
+		{name: "alone"},
+		{name: "next to a usable SID", others: []LocalSID{usable}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoverFixture(t)
+			linkLocal := locator.Locator{Name: "link-local", Prefix: netip.MustParsePrefix("fe80:1:3::/48"),
+				BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, Behavior: locator.BehaviorClassic,
+				FunctionAutoStart: 1, FunctionAutoEnd: 16,
+			}
+			if err := f.allocator().Add(&linkLocal); err != nil {
+				t.Fatal(err)
+			}
+			var held AllocatedSID
+			for _, got := range f.apply(append([]LocalSID{decapSelf("link-local", 33)}, tc.others...)) {
+				if got.Name == "self" {
+					held = got
+				}
+			}
+			f.store.sids.write = scriptedInventoryWrites("fail")
+			if _, err := f.tryApply(append([]LocalSID{decapSelf("main", 33)}, tc.others...)...); err == nil {
+				t.Fatal("write failure hidden")
+			}
+			f.store.sids.write = writeFileAtomic
+			if d := f.set.drainsOf(ownerA); len(d) != 1 || d[0].SID != held.SID || !d[0].drain.phase.answers() {
+				t.Fatalf("drains %+v, want %s held", d, held.SID)
+			}
+			f.set.mu.Lock()
+			want, live := f.set.live[ownerA][usable.Name]
+			f.set.mu.Unlock()
+			sid, _, ok, err := f.set.DecapSIDChecked(ownerA, "tenant-a")
+			if err != nil || ok != live || (live && sid != want.SID) {
+				t.Fatalf("DecapSIDChecked = %s, %v, %v next to the held %s; usable SID %s (%v)", sid, ok, err, held.SID, want.SID, live)
 			}
 		})
 	}

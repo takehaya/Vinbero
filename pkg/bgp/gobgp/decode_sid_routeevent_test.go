@@ -47,9 +47,10 @@ func TestRouteEventWithoutUsableSID(t *testing.T) {
 	}
 }
 
-// A Service TLV with no usable Information Sub-TLV falls through to the next
-// one, so a later valid SID is still decoded.
-func TestRouteEventFallsThroughToTheNextServiceTLV(t *testing.T) {
+// RFC 9252 Sec. 7: every SRv6 L3 Service TLV but the first is ignored. A
+// first TLV with no usable Information Sub-TLV leaves the route without a
+// SID; a later valid one is not used.
+func TestRouteEventIgnoresServiceTLVsAfterTheFirst(t *testing.T) {
 	unusable := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service,
 		&gobgppkt.SRv6InformationSubTLV{SID: make([]byte, 15)})
 	usable := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service,
@@ -59,10 +60,26 @@ func TestRouteEventFallsThroughToTheNextServiceTLV(t *testing.T) {
 	if !ok || ev.VPN == nil {
 		t.Fatal("path not delivered as a VPN route")
 	}
-	if got := ev.VPN.SRv6SID; got != "fd00::1" {
-		t.Errorf("SRv6SID = %q, want fd00::1 from the second Service TLV", got)
+	if got := ev.VPN.SRv6SID; got != "" {
+		t.Errorf("SRv6SID = %q, want none: the second Service TLV must be ignored", got)
 	}
-	if ev.EndpointBehavior != uint16(gobgppkt.END_DT4) {
-		t.Errorf("EndpointBehavior = %#x, want %#x", ev.EndpointBehavior, uint16(gobgppkt.END_DT4))
+	if ev.EndpointBehavior != 0 {
+		t.Errorf("EndpointBehavior = %#x, want 0", ev.EndpointBehavior)
+	}
+}
+
+// An empty first Service TLV is well formed on the wire; the route then has
+// no service SID, even when a later Service TLV carries one.
+func TestRouteEventEmptyFirstServiceTLVHidesTheSecond(t *testing.T) {
+	empty := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service)
+	usable := gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service,
+		gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00::1"), gobgppkt.END_DT4))
+
+	ev, ok := pathToRouteEvent(vpnPathWithPrefixSID(t, empty, usable))
+	if !ok || ev.VPN == nil {
+		t.Fatal("path not delivered as a VPN route")
+	}
+	if ev.VPN.SRv6SID != "" || ev.EndpointBehavior != 0 {
+		t.Errorf("SRv6SID/EndpointBehavior = %q/%#x, want none", ev.VPN.SRv6SID, ev.EndpointBehavior)
 	}
 }

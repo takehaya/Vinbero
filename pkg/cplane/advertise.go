@@ -535,9 +535,9 @@ func normalizeAdvertisedVPN(r *AdvertisedRoute) error {
 			r.Family, r.Prefix, len(r.RouteTargets), maxRouteTargets)
 	}
 	if r.SRv6SID != "" {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if err != nil || !sid.Is6() {
-			return fmt.Errorf("advertise: %s %s SRv6 SID %q is not an IPv6 address", r.Family, r.Prefix, r.SRv6SID)
+		sid, err := bgp.ValidateSRv6SID(r.SRv6SID)
+		if err != nil {
+			return fmt.Errorf("advertise: %s %s: %w", r.Family, r.Prefix, err)
 		}
 		r.SRv6SID = sid.String()
 	}
@@ -657,9 +657,9 @@ func normalizeAdvertisedOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (Ad
 
 func normalizeAdvertisedOpaqueSID(r *AdvertisedRoute) error {
 	if r.SRv6SID != "" {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if err != nil || !sid.Is6() {
-			return fmt.Errorf("advertise: %s SRv6 SID %q is not an IPv6 address", r.Family, r.SRv6SID)
+		sid, err := bgp.ValidateSRv6SID(r.SRv6SID)
+		if err != nil {
+			return fmt.Errorf("advertise: %s: %w", r.Family, err)
 		}
 		r.SRv6SID = sid.String()
 	}
@@ -693,21 +693,21 @@ func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	switch r.Family {
 	case bgp.FamilyVPNv4:
 		if !pfx.Addr().Is4() {
-			return r, fmt.Errorf("advertise: %s prefix %s is not IPv4", r.Family, r.Prefix)
+			return r, fmt.Errorf("advertise: %s prefix %s is not IPv4", r.Family, pfx)
 		}
 		if err := normalizeAdvertisedVPN(&r); err != nil {
 			return r, err
 		}
 	case bgp.FamilyVPNv6:
-		if pfx.Addr().Is4() {
-			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, r.Prefix)
+		if pfx.Addr().Is4() || pfx.Addr().Is4In6() {
+			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, pfx)
 		}
 		if err := normalizeAdvertisedVPN(&r); err != nil {
 			return r, err
 		}
 	case bgp.FamilyIPv6Unicast:
-		if pfx.Addr().Is4() {
-			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, r.Prefix)
+		if pfx.Addr().Is4() || pfx.Addr().Is4In6() {
+			return r, fmt.Errorf("advertise: %s prefix %s is not IPv6", r.Family, pfx)
 		}
 		if err := normalizeAdvertisedIPv6Unicast(r); err != nil {
 			return r, err
@@ -718,9 +718,9 @@ func normalizeAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
 	if r.NextHop == "" {
 		return r, fmt.Errorf("advertise: %s %s has no next hop", r.Family, r.Prefix)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateNextHop(r.NextHop)
 	if err != nil {
-		return r, fmt.Errorf("advertise: %s %s next hop %q: %w", r.Family, r.Prefix, r.NextHop, err)
+		return r, fmt.Errorf("advertise: %s %s next hop %w", r.Family, r.Prefix, err)
 	}
 	r.NextHop = nh.String()
 	return r, nil

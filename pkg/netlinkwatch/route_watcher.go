@@ -58,6 +58,10 @@ type RouteWatcher struct {
 	// Guarded by mu.
 	regGen  map[uint32]uint64
 	nextGen uint64
+	// syncPending holds the tables SyncTable asked follow to list; syncKick
+	// wakes follow for them. Guarded by mu.
+	syncPending map[uint32]struct{}
+	syncKick    chan struct{}
 	// subscribe opens the route event stream; routeList / routeListFamily
 	// list a table (tests replace them).
 	subscribe       func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, options netlink.RouteSubscribeOptions) error
@@ -105,6 +109,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		watched:   make(map[uint32]map[int]struct{}),
 		added:     make(map[uint32]map[netip.Prefix]map[int]struct{}),
 		regGen:    make(map[uint32]uint64),
+		syncKick:  make(chan struct{}, 1),
 		subscribe: netlink.RouteSubscribeWithOptions,
 		done:      make(chan struct{}),
 
@@ -384,6 +389,14 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			return
 		case <-again:
 			again = w.resyncOnce(listing)
+		case <-w.syncKick:
+			// A failed listing is retried as a resync, which lists every
+			// table with its adds. One already waiting covers this table
+			// too: it keeps its time, so failures that keep coming do not
+			// put it off.
+			if err := w.syncRequested(); err != nil && again == nil {
+				again = listing.Result(err)
+			}
 		case <-w.linkGone:
 			// Drain already-queued route updates first so an explicit
 			// RTM_DELROUTE that preceded RTM_DELLINK removes the link's
@@ -401,8 +414,8 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 				continue
 			}
 			// A failed listing is retried as a resync, whose removals
-			// cover the prune.
-			if err := w.pruneGone(); err != nil {
+			// cover the prune, as one already waiting does.
+			if err := w.pruneGone(); err != nil && again == nil {
 				again = listing.Result(err)
 			}
 		case update, ok := <-updates:
@@ -656,23 +669,25 @@ func (w *RouteWatcher) handleRouteUpdate(u netlink.RouteUpdate) {
 	table := uint32(u.Table)
 	w.mu.RLock()
 	protos, watched := w.watched[table]
+	gen := w.regGen[table]
 	w.mu.RUnlock()
 	if !watched {
 		return
 	}
 	switch u.Type {
 	case unix.RTM_NEWROUTE:
-		w.deliverRoute(table, protos, &u.Route, true)
+		w.deliverRoute(table, gen, protos, &u.Route, true)
 	case unix.RTM_DELROUTE:
-		w.deliverRoute(table, protos, &u.Route, false)
+		w.deliverRoute(table, gen, protos, &u.Route, false)
 	}
 }
 
-// deliverRoute applies the redistribute protocol allowlist to one route and
-// forwards it to every registered sink, recording its outgoing interface
-// indices on adds. Shared by the live update path (handleRouteUpdate) and
-// the replay path (DumpTable).
-func (w *RouteWatcher) deliverRoute(table uint32, protos map[int]struct{}, r *netlink.Route, added bool) {
+// deliverRoute applies the redistribute protocol allowlist of the table's
+// registration gen to one route and forwards it to every registered sink,
+// recording its outgoing interface indices on adds. A route checked against
+// a registration that was replaced meanwhile is dropped: the new one may not
+// redistribute its protocol, and would then drop its removal.
+func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route, added bool) {
 	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
 	if !ok {
 		return
@@ -681,7 +696,7 @@ func (w *RouteWatcher) deliverRoute(table uint32, protos map[int]struct{}, r *ne
 	if added {
 		oifs = routeOifs(r)
 	}
-	w.sendRouteAs(table, 0, prefix, added, oifs)
+	w.sendRouteAs(table, gen, prefix, added, oifs)
 }
 
 // redistributed returns the prefix of a route the protocol allowlist
@@ -712,7 +727,7 @@ func (w *RouteWatcher) sendAs(table uint32, gen uint64, prefix netip.Prefix, add
 
 func (w *RouteWatcher) sendRouteAs(table uint32, gen uint64, prefix netip.Prefix, added bool, oifs []int) {
 	// Copy the sink list so delivery runs without holding w.mu: a sink may
-	// call back into the watcher (RegisterTable / DumpTable).
+	// call back into the watcher (RegisterTable / Holds).
 	w.mu.Lock()
 	cur, watched := w.regGen[table]
 	if !watched || (gen != 0 && cur != gen) {
@@ -746,6 +761,21 @@ func (w *RouteWatcher) sendRouteAs(table uint32, gen uint64, prefix netip.Prefix
 	}
 }
 
+// Holds reports whether prefix was delivered as added and not removed since.
+// UnregisterTable forgets what a table held; RegisterTable alone does not,
+// so a table registered again without it still holds what the earlier
+// registration delivered. A change is recorded under the watcher's lock and
+// handed to the sinks after it is released, so a sink can receive one whose
+// registration was replaced on the way. A sink that replaces registrations with
+// UnregisterTable and then RegisterTable, under a lock of its own, asks this
+// under that lock: the change is current when Holds equals its added.
+func (w *RouteWatcher) Holds(table uint32, prefix netip.Prefix) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	_, ok := w.added[table][prefix]
+	return ok
+}
+
 // Stop ends the watch and waits for the drain goroutine to exit.
 func (w *RouteWatcher) Stop() {
 	select {
@@ -756,26 +786,55 @@ func (w *RouteWatcher) Stop() {
 	w.wg.Wait()
 }
 
-// DumpTable replays a registered table's existing routes through the sink as
-// adds. The replay of the existing routes in Start only covers tables registered
-// before Start; a table registered later (e.g. a VRF bound at runtime over RPC)
-// needs this to pick up routes already present. Routes are filtered by the same
-// protocol allowlist RegisterTable recorded for the table.
-func (w *RouteWatcher) DumpTable(table uint32) error {
-	w.mu.RLock()
-	protos, watched := w.watched[table]
-	w.mu.RUnlock()
-	if !watched {
+// SyncTable has a table registered after Start listed the way a resync
+// lists it: its redistributed routes are delivered as adds, and a prefix
+// delivered before whose route is gone as removed. The resync Start runs
+// only covers the tables registered before it; a table registered later
+// (e.g. a VRF bound at runtime over RPC) needs this to pick up the routes
+// already present. It returns at once. The routine that follows the
+// subscription lists the table, between two route events, under the
+// registration current then: a table registered again meanwhile is listed
+// with its new protocols, and nothing read under the earlier registration
+// is delivered. A listing that fails is retried as a resync, after the
+// resync's waits. Before Start the request waits for it. A table that is not
+// registered is an error.
+func (w *RouteWatcher) SyncTable(table uint32) error {
+	w.mu.Lock()
+	if _, watched := w.watched[table]; !watched {
+		w.mu.Unlock()
 		return fmt.Errorf("table %d is not registered", table)
 	}
-	routes, err := w.listTableRoutes(unix.AF_UNSPEC, table)
-	if err != nil {
-		return fmt.Errorf("list routes in table %d: %w", table, err)
+	if w.syncPending == nil {
+		w.syncPending = make(map[uint32]struct{})
 	}
-	for i := range routes {
-		w.deliverRoute(table, protos, &routes[i], true)
+	w.syncPending[table] = struct{}{}
+	w.mu.Unlock()
+	select {
+	case w.syncKick <- struct{}{}:
+	default:
 	}
 	return nil
+}
+
+// syncRequested lists the tables SyncTable asked for that are still
+// registered, and returns the errors of those whose listing failed.
+func (w *RouteWatcher) syncRequested() error {
+	w.mu.Lock()
+	tables := make(map[uint32]tableReg, len(w.syncPending))
+	for t := range w.syncPending {
+		if protos, ok := w.watched[t]; ok {
+			tables[t] = tableReg{protos: protos, gen: w.regGen[t], family: unix.AF_UNSPEC}
+		}
+	}
+	w.syncPending = nil
+	w.mu.Unlock()
+	var errs []error
+	for table, r := range tables {
+		if err := w.syncOneTable(table, r, true); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // listTableFamily lists the routes of one table and address family. Under

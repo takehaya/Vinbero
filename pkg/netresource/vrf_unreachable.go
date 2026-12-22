@@ -387,7 +387,7 @@ func (m *ResourceManager) tablesToOpen() map[uint32]L2CircuitOnTable {
 
 // removeAddedUnreachableLocked removes, one family at a time, the
 // unreachable defaults each record on table added. A record keeps the
-// families whose removal failed; the last such failure is returned.
+// families whose removal failed; the failures are returned joined.
 // Callers hold m.mu.
 func (m *ResourceManager) removeAddedUnreachableLocked(table uint32) error {
 	var failed error
@@ -399,13 +399,53 @@ func (m *ResourceManager) removeAddedUnreachableLocked(table uint32) error {
 		var kept []string // the families whose removal failed
 		for _, family := range v.UnreachableDefaultAdded {
 			if err := m.removeUnreachableFamilies(table, []string{family}); err != nil {
-				failed = err
+				failed = errors.Join(failed, err)
 				kept = append(kept, family)
 			}
 		}
 		v.UnreachableDefaultAdded = kept
 	}
 	return failed
+}
+
+// refuseReservedTables returns an error naming every recorded VRF on a table
+// the kernel reserves (checkVrfTable): an earlier version accepted them. The
+// unreachable defaults those records added are removed first, so lookups that
+// ended on them go on to the host's routes again though the boot fails. The
+// records without them are saved, so the next start does not remove a route
+// the operator has put there since; a route that could not be removed stays
+// recorded and is named in the error.
+func (m *ResourceManager) refuseReservedTables() error {
+	var errs []error
+	changed := false
+	cleared := map[uint32]error{} // the removal's outcome, once per table
+	m.mu.Lock()
+	for i := range m.state.VRFs {
+		v := &m.state.VRFs[i]
+		err := checkVrfTable(v.TableID)
+		if err == nil {
+			continue
+		}
+		if _, done := cleared[v.TableID]; !done {
+			// The removal covers every record on the table, also a later one.
+			changed = changed || slices.ContainsFunc(m.state.VRFs, func(o ManagedVrf) bool {
+				return o.TableID == v.TableID && len(o.UnreachableDefaultAdded) > 0
+			})
+			cleared[v.TableID] = m.removeAddedUnreachableLocked(v.TableID)
+		}
+		if rerr := cleared[v.TableID]; rerr != nil {
+			err = fmt.Errorf("%w; a route Vinbero added to it is still there, remove it by hand: %w", err, rerr)
+		}
+		errs = append(errs, fmt.Errorf("reconcile vrf %s from state %s: %w (note the VRF device's ports and delete the device; then either give the entry another table_id, list the noted ports in its members and take them out of every other entry and config members list, and drop its unreachable_default_added, or remove the entry; change or remove the VRF in the config the same way; then restart. The steps in docs/design/ja/vrf.md also check the routes and the pinned SIDs)",
+			v.Name, m.statePath, err))
+	}
+	m.mu.Unlock()
+	if changed {
+		if err := m.persist(); err != nil {
+			errs = append(errs, fmt.Errorf("persist state after removing unreachable defaults: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // recordTableOpened records table as held open with circuit c when failed

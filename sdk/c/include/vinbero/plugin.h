@@ -17,8 +17,12 @@
  *     TAILCALL_PARSE_SRH, TAILCALL_AUX_LOOKUP)
  *
  * Return contract: write `return tailcall_epilogue(ctx, action);` at every
- * exit of the plugin program. The server-side validator checks for at
- * least one BPF_CALL to tailcall_epilogue and rejects plugins without it.
+ * exit of the plugin program. The server-side validator only checks this
+ * roughly: the program must call tailcall_epilogue or bpf_tail_call, and each
+ * exit must come within 64 instructions after such a call in the object file.
+ * A direct `return XDP_DROP;` near another path's call passes, and the packets
+ * that take it are missing from the stats. VINBERO_PLUGIN(name) below is the
+ * way to have every packet counted.
  */
 
 /* xdp_map.h must come before xdp_tailcall_helpers.h: the helpers call
@@ -76,6 +80,17 @@
  *       they fail PluginRegister with "write into map forbidden". Plugin
  *       ELFs built against v5 headers that do not write them still load:
  *       the loader gives their shared-map declarations the live flags.
+ *       PluginRegister also refuses, whatever headers the ELF was built
+ *       against (BREAKING for plugins that do one of these):
+ *       bpf_xdp_adjust_meta; a helper output into a read-only
+ *       map; a write or tail call that reaches a map plugins may not use
+ *       on any path; a map loaded by file descriptor; a tail call from an
+ *       endpoint slot into headend_*_progs or the other way round; a
+ *       program of another type than XDP (a section name that says
+ *       nothing about the type is loaded as XDP, but cilium/ebpf matches
+ *       names by prefix, so SEC("tc_acl") is a tc program: use
+ *       SEC("xdp")); and map types an XDP program cannot use, except
+ *       BPF_MAP_TYPE_STACK_TRACE, which the loader only creates.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
  * Plugins compiled against an older SDK remain valid across additive
@@ -107,14 +122,18 @@
  *     call, so path coverage is structural, not validator-dependent.
  *
  * Plugins that need to bpf_tail_call into a vinbero PROG_ARRAY can do
- * so from inside the body: on success the tail call does not return, so
+ * so from inside the body, into the kind of array they are registered in:
+ * sid_endpoint_progs from an endpoint slot, headend_*_progs from a headend
+ * slot. On success the tail call does not return, so
  * the wrapper's epilogue is unreachable; on failure the body falls
  * through to `return XDP_DROP;` and the wrapper records that.
  *
  * Authors that need direct control over the wrapper (e.g. advanced SRH
  * parsing macros that expand to TAILCALL_RETURN internally) can write a
  * raw `SEC("xdp") int name(struct xdp_md *ctx)` and call
- * tailcall_epilogue manually.
+ * tailcall_epilogue manually, in that function: the check looks for the
+ * call within the 64 instructions before each exit of the entry function,
+ * and does not look into a __noinline function that calls it.
  */
 #define VINBERO_PLUGIN(name)                                                   \
     static __always_inline int __vinbero_body_##name(                          \

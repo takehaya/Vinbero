@@ -164,6 +164,11 @@ func projectST1(e routes.Entry) resolve.Value[ST1] {
 		return resolve.Bad[ST1]("source length without source")
 	}
 	teid := r.TEID.As4()
+	if teid == [4]byte{} {
+		// The MUP draft makes TEID 0 malformed and asks to treat the route
+		// as withdrawn.
+		return resolve.Bad[ST1]("invalid ST1 TEID 0")
+	}
 	return resolve.Known(ST1{gobgppath.RDString(r.RD), r.Prefix.Masked(), r.EndpointAddress, source, binary.BigEndian.Uint32(teid[:]), r.QFI, service(e)})
 }
 func projectISD(e routes.Entry) resolve.Value[ISD] {

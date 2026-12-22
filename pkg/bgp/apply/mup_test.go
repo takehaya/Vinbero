@@ -1302,3 +1302,152 @@ func TestApplyMUP_T1ST_OwnSIDArgsOffset(t *testing.T) {
 		s.assertNoDownlink(t, fh)
 	})
 }
+
+// draft-mpmz-bess-mup-safi: a T1ST whose TEID is 0 is malformed and handled
+// as treat-as-withdraw. It installs no session, and an advertisement of the
+// UE prefix in that form removes the session an earlier one installed.
+func TestApplyMUP_T1ST_ZeroTEIDIsTreatedAsWithdraw(t *testing.T) {
+	const (
+		rd   = "65100:1"
+		ue   = "10.1.0.1/32"
+		ue2  = "10.1.0.2/32"
+		gnb  = "172.16.0.1"
+		isdP = "172.16.0.0/24"
+		isid = "fd00:a:0:1::"
+	)
+	fh := newFakeHeadend()
+	a := newMUPApplier(t, fh)
+	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
+
+	a.Apply(mupT1ST(rd, ue2, gnb, 0, 9, ""))
+	if _, ok := fh.v4created[ue2]; ok {
+		t.Error("a T1ST with TEID 0 installed a downlink")
+	}
+
+	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, ""))
+	if _, ok := fh.v4created[ue]; !ok {
+		t.Fatal("downlink not installed")
+	}
+	a.Apply(mupT1ST(rd, ue, gnb, 0, 9, ""))
+	if len(fh.v4deleted) != 1 || fh.v4deleted[0] != ue {
+		t.Errorf("a TEID 0 re-advertisement left the session; deleted=%v", fh.v4deleted)
+	}
+	if n := len(a.mupT1ST); n != 0 {
+		t.Errorf("%d sessions tracked, want none", n)
+	}
+}
+
+// A TEID 0 re-advertisement whose RT no binding imports still removes the
+// session: the import filter would otherwise turn it into a withdraw for
+// TEID 0, which the superseded-withdraw check ignores.
+func TestApplyMUP_T1ST_ZeroTEIDWithUnimportedRTRemovesSession(t *testing.T) {
+	const (
+		rd   = "65100:1"
+		ue   = "10.1.0.1/32"
+		gnb  = "172.16.0.1"
+		isdP = "172.16.0.0/24"
+		isid = "fd00:a:0:1::"
+	)
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "vrf-mup",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyMUPIPv4: {RouteTargets: []vrfbgp.RouteTarget{
+				{RT: testRTInterwork, Direction: vrfbgp.DirectionImport},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
+	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, ""))
+	if len(a.mupT1ST) != 1 {
+		t.Fatalf("session not tracked: %v", a.mupT1ST)
+	}
+	zero := mupT1ST(rd, ue, gnb, 0, 9, "")
+	zero.MUP.RTs = []string{testRTDirect}
+	a.Apply(zero)
+	if n := len(a.mupT1ST); n != 0 {
+		t.Errorf("%d sessions tracked after a TEID 0 re-advertisement, want none", n)
+	}
+}
+
+// An ISD refused for its transposition keeps blocking a shorter ISD: the
+// sessions of its prefix must not move to the shorter one's gateway.
+func TestApplyMUP_TransposedISDBlocksShorterISD(t *testing.T) {
+	const (
+		rd  = "65100:1"
+		ue  = "10.1.0.1/32"
+		gnb = "172.16.0.1"
+	)
+	fh := newFakeHeadend()
+	a := newMUPApplier(t, fh)
+	a.Apply(mupISD(rd, "172.16.0.0/16", "fd00:b:0:1::", bgp.SIDStructure{}))
+	transposed := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72, TranspositionLen: 8, TranspositionOffset: 48}
+	a.Apply(mupISD(rd, "172.16.0.0/24", "fd00:a::", transposed))
+	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, ""))
+	if h, ok := fh.v4created[ue]; ok {
+		t.Errorf("downlink installed toward the shorter ISD: %+v", h)
+	}
+}
+
+// A T1ST's NLRI key is {RD, prefix}, so an advertisement the applier does not
+// install (no VRF imports it, or its TEID is 0) replaces what the same path
+// advertised before, whatever TEID that had. Another path (a different peer or
+// path ID) removes the session only when the TEIDs match.
+func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T) {
+	const (
+		rd  = "65100:1"
+		ue  = "10.1.0.1/32"
+		gnb = "172.16.0.1"
+	)
+	peer1 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::1")}
+	peer2 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::2")}
+	peer1Path2 := bgp.PathSource{Peer: peer1.Peer, PathID: 2}
+	for _, tc := range []struct {
+		name string
+		teid uint32
+		rt   string
+		from bgp.PathSource
+		want int
+	}{
+		{"unimported with a new TEID, same path", 0x200, testRTDirect, peer1, 0},
+		{"unimported with a new TEID, other peer", 0x200, testRTDirect, peer2, 1},
+		{"unimported with a new TEID, other path ID", 0x200, testRTDirect, peer1Path2, 1},
+		{"unimported with the same TEID, other peer", 0x100, testRTDirect, peer2, 0},
+		{"TEID 0, same path", 0, testRTInterwork, peer1, 0},
+		{"TEID 0, other peer", 0, testRTInterwork, peer2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			vm := vrfbgp.NewManager()
+			if err := vm.Bind(vrfbgp.Binding{
+				VRFName: "vrf-mup",
+				Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+					bgp.FamilyMUPIPv4: {RouteTargets: []vrfbgp.RouteTarget{
+						{RT: testRTInterwork, Direction: vrfbgp.DirectionImport},
+					}},
+				},
+			}); err != nil {
+				t.Fatalf("Bind: %v", err)
+			}
+			a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			a.Apply(mupISD(rd, "172.16.0.0/24", "fd00:a:0:1::", bgp.SIDStructure{}))
+			first := mupT1ST(rd, ue, gnb, 0x100, 9, "")
+			first.Source = peer1
+			a.Apply(first)
+			if len(a.mupT1ST) != 1 {
+				t.Fatalf("session not tracked: %v", a.mupT1ST)
+			}
+			next := mupT1ST(rd, ue, gnb, tc.teid, 9, "")
+			next.Source = tc.from
+			next.MUP.RTs = []string{tc.rt}
+			a.Apply(next)
+			if n := len(a.mupT1ST); n != tc.want {
+				t.Errorf("%d sessions tracked, want %d", n, tc.want)
+			}
+		})
+	}
+}

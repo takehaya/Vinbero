@@ -20,21 +20,23 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
-	BgpRouteService_BgpAdvertiseVpn_FullMethodName      = "/vinbero.v1.BgpRouteService/BgpAdvertiseVpn"
-	BgpRouteService_BgpAdvertiseUnicast_FullMethodName  = "/vinbero.v1.BgpRouteService/BgpAdvertiseUnicast"
-	BgpRouteService_BgpWithdraw_FullMethodName          = "/vinbero.v1.BgpRouteService/BgpWithdraw"
-	BgpRouteService_BgpAdvertiseSrPolicy_FullMethodName = "/vinbero.v1.BgpRouteService/BgpAdvertiseSrPolicy"
-	BgpRouteService_BgpWithdrawSrPolicy_FullMethodName  = "/vinbero.v1.BgpRouteService/BgpWithdrawSrPolicy"
-	BgpRouteService_BgpAdvertiseEvpnMac_FullMethodName  = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnMac"
-	BgpRouteService_BgpWithdrawEvpnMac_FullMethodName   = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnMac"
-	BgpRouteService_BgpAdvertiseEvpnImet_FullMethodName = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnImet"
-	BgpRouteService_BgpWithdrawEvpnImet_FullMethodName  = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnImet"
-	BgpRouteService_BgpAdvertiseEvpnEs_FullMethodName   = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnEs"
-	BgpRouteService_BgpWithdrawEvpnEs_FullMethodName    = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnEs"
-	BgpRouteService_BgpAdvertiseEvpnAd_FullMethodName   = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnAd"
-	BgpRouteService_BgpWithdrawEvpnAd_FullMethodName    = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnAd"
-	BgpRouteService_BgpAdvertiseMup_FullMethodName      = "/vinbero.v1.BgpRouteService/BgpAdvertiseMup"
-	BgpRouteService_BgpWithdrawMup_FullMethodName       = "/vinbero.v1.BgpRouteService/BgpWithdrawMup"
+	BgpRouteService_BgpAdvertiseVpn_FullMethodName        = "/vinbero.v1.BgpRouteService/BgpAdvertiseVpn"
+	BgpRouteService_BgpAdvertiseUnicast_FullMethodName    = "/vinbero.v1.BgpRouteService/BgpAdvertiseUnicast"
+	BgpRouteService_BgpWithdraw_FullMethodName            = "/vinbero.v1.BgpRouteService/BgpWithdraw"
+	BgpRouteService_BgpAdvertiseSrPolicy_FullMethodName   = "/vinbero.v1.BgpRouteService/BgpAdvertiseSrPolicy"
+	BgpRouteService_BgpWithdrawSrPolicy_FullMethodName    = "/vinbero.v1.BgpRouteService/BgpWithdrawSrPolicy"
+	BgpRouteService_BgpAdvertiseEvpnMac_FullMethodName    = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnMac"
+	BgpRouteService_BgpWithdrawEvpnMac_FullMethodName     = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnMac"
+	BgpRouteService_BgpAdvertiseEvpnImet_FullMethodName   = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnImet"
+	BgpRouteService_BgpWithdrawEvpnImet_FullMethodName    = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnImet"
+	BgpRouteService_BgpAdvertiseEvpnEs_FullMethodName     = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnEs"
+	BgpRouteService_BgpWithdrawEvpnEs_FullMethodName      = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnEs"
+	BgpRouteService_BgpAdvertiseEvpnAd_FullMethodName     = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnAd"
+	BgpRouteService_BgpWithdrawEvpnAd_FullMethodName      = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnAd"
+	BgpRouteService_BgpAdvertiseEvpnPrefix_FullMethodName = "/vinbero.v1.BgpRouteService/BgpAdvertiseEvpnPrefix"
+	BgpRouteService_BgpWithdrawEvpnPrefix_FullMethodName  = "/vinbero.v1.BgpRouteService/BgpWithdrawEvpnPrefix"
+	BgpRouteService_BgpAdvertiseMup_FullMethodName        = "/vinbero.v1.BgpRouteService/BgpAdvertiseMup"
+	BgpRouteService_BgpWithdrawMup_FullMethodName         = "/vinbero.v1.BgpRouteService/BgpWithdrawMup"
 )
 
 // BgpRouteServiceClient is the client API for BgpRouteService service.
@@ -54,6 +56,8 @@ type BgpRouteServiceClient interface {
 	BgpWithdrawEvpnEs(ctx context.Context, in *BgpWithdrawEvpnEsRequest, opts ...grpc.CallOption) (*BgpWithdrawEvpnEsResponse, error)
 	BgpAdvertiseEvpnAd(ctx context.Context, in *BgpAdvertiseEvpnAdRequest, opts ...grpc.CallOption) (*BgpAdvertiseEvpnAdResponse, error)
 	BgpWithdrawEvpnAd(ctx context.Context, in *BgpWithdrawEvpnAdRequest, opts ...grpc.CallOption) (*BgpWithdrawEvpnAdResponse, error)
+	BgpAdvertiseEvpnPrefix(ctx context.Context, in *BgpAdvertiseEvpnPrefixRequest, opts ...grpc.CallOption) (*BgpAdvertiseEvpnPrefixResponse, error)
+	BgpWithdrawEvpnPrefix(ctx context.Context, in *BgpWithdrawEvpnPrefixRequest, opts ...grpc.CallOption) (*BgpWithdrawEvpnPrefixResponse, error)
 	BgpAdvertiseMup(ctx context.Context, in *BgpAdvertiseMupRequest, opts ...grpc.CallOption) (*BgpAdvertiseMupResponse, error)
 	BgpWithdrawMup(ctx context.Context, in *BgpWithdrawMupRequest, opts ...grpc.CallOption) (*BgpWithdrawMupResponse, error)
 }
@@ -183,6 +187,24 @@ func (c *bgpRouteServiceClient) BgpWithdrawEvpnAd(ctx context.Context, in *BgpWi
 	return out, nil
 }
 
+func (c *bgpRouteServiceClient) BgpAdvertiseEvpnPrefix(ctx context.Context, in *BgpAdvertiseEvpnPrefixRequest, opts ...grpc.CallOption) (*BgpAdvertiseEvpnPrefixResponse, error) {
+	out := new(BgpAdvertiseEvpnPrefixResponse)
+	err := c.cc.Invoke(ctx, BgpRouteService_BgpAdvertiseEvpnPrefix_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *bgpRouteServiceClient) BgpWithdrawEvpnPrefix(ctx context.Context, in *BgpWithdrawEvpnPrefixRequest, opts ...grpc.CallOption) (*BgpWithdrawEvpnPrefixResponse, error) {
+	out := new(BgpWithdrawEvpnPrefixResponse)
+	err := c.cc.Invoke(ctx, BgpRouteService_BgpWithdrawEvpnPrefix_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *bgpRouteServiceClient) BgpAdvertiseMup(ctx context.Context, in *BgpAdvertiseMupRequest, opts ...grpc.CallOption) (*BgpAdvertiseMupResponse, error) {
 	out := new(BgpAdvertiseMupResponse)
 	err := c.cc.Invoke(ctx, BgpRouteService_BgpAdvertiseMup_FullMethodName, in, out, opts...)
@@ -218,6 +240,8 @@ type BgpRouteServiceServer interface {
 	BgpWithdrawEvpnEs(context.Context, *BgpWithdrawEvpnEsRequest) (*BgpWithdrawEvpnEsResponse, error)
 	BgpAdvertiseEvpnAd(context.Context, *BgpAdvertiseEvpnAdRequest) (*BgpAdvertiseEvpnAdResponse, error)
 	BgpWithdrawEvpnAd(context.Context, *BgpWithdrawEvpnAdRequest) (*BgpWithdrawEvpnAdResponse, error)
+	BgpAdvertiseEvpnPrefix(context.Context, *BgpAdvertiseEvpnPrefixRequest) (*BgpAdvertiseEvpnPrefixResponse, error)
+	BgpWithdrawEvpnPrefix(context.Context, *BgpWithdrawEvpnPrefixRequest) (*BgpWithdrawEvpnPrefixResponse, error)
 	BgpAdvertiseMup(context.Context, *BgpAdvertiseMupRequest) (*BgpAdvertiseMupResponse, error)
 	BgpWithdrawMup(context.Context, *BgpWithdrawMupRequest) (*BgpWithdrawMupResponse, error)
 }
@@ -264,6 +288,12 @@ func (UnimplementedBgpRouteServiceServer) BgpAdvertiseEvpnAd(context.Context, *B
 }
 func (UnimplementedBgpRouteServiceServer) BgpWithdrawEvpnAd(context.Context, *BgpWithdrawEvpnAdRequest) (*BgpWithdrawEvpnAdResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method BgpWithdrawEvpnAd not implemented")
+}
+func (UnimplementedBgpRouteServiceServer) BgpAdvertiseEvpnPrefix(context.Context, *BgpAdvertiseEvpnPrefixRequest) (*BgpAdvertiseEvpnPrefixResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method BgpAdvertiseEvpnPrefix not implemented")
+}
+func (UnimplementedBgpRouteServiceServer) BgpWithdrawEvpnPrefix(context.Context, *BgpWithdrawEvpnPrefixRequest) (*BgpWithdrawEvpnPrefixResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method BgpWithdrawEvpnPrefix not implemented")
 }
 func (UnimplementedBgpRouteServiceServer) BgpAdvertiseMup(context.Context, *BgpAdvertiseMupRequest) (*BgpAdvertiseMupResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method BgpAdvertiseMup not implemented")
@@ -517,6 +547,42 @@ func _BgpRouteService_BgpWithdrawEvpnAd_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BgpRouteService_BgpAdvertiseEvpnPrefix_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BgpAdvertiseEvpnPrefixRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpRouteServiceServer).BgpAdvertiseEvpnPrefix(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpRouteService_BgpAdvertiseEvpnPrefix_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpRouteServiceServer).BgpAdvertiseEvpnPrefix(ctx, req.(*BgpAdvertiseEvpnPrefixRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BgpRouteService_BgpWithdrawEvpnPrefix_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BgpWithdrawEvpnPrefixRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpRouteServiceServer).BgpWithdrawEvpnPrefix(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpRouteService_BgpWithdrawEvpnPrefix_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpRouteServiceServer).BgpWithdrawEvpnPrefix(ctx, req.(*BgpWithdrawEvpnPrefixRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BgpRouteService_BgpAdvertiseMup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(BgpAdvertiseMupRequest)
 	if err := dec(in); err != nil {
@@ -611,6 +677,14 @@ var BgpRouteService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BgpWithdrawEvpnAd",
 			Handler:    _BgpRouteService_BgpWithdrawEvpnAd_Handler,
+		},
+		{
+			MethodName: "BgpAdvertiseEvpnPrefix",
+			Handler:    _BgpRouteService_BgpAdvertiseEvpnPrefix_Handler,
+		},
+		{
+			MethodName: "BgpWithdrawEvpnPrefix",
+			Handler:    _BgpRouteService_BgpWithdrawEvpnPrefix_Handler,
 		},
 		{
 			MethodName: "BgpAdvertiseMup",

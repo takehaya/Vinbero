@@ -11,8 +11,8 @@
  * read-only; writing corrupts the data plane or stats observed by user
  * space. scratch_map is per-CPU and safe for transient buffering.
  *
- * For custom counters, declare a plugin-private PERCPU_ARRAY in the
- * plugin ELF; vinbero creates it fresh at registration.
+ * For custom counters and any other state, declare a plugin-private map
+ * (such as a PERCPU_ARRAY) in the plugin ELF; vinbero creates it fresh at registration.
  */
 
 #include "core/xdp_map.h"

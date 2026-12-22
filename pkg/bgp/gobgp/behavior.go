@@ -2,19 +2,31 @@ package gobgp
 
 import (
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
+
+// IsReplaceCSIDBehavior reports whether code is in the RFC 9800 Section 12.1
+// Table 1 REPLACE-C-SID endpoint behavior subset (0x0065..0x0070,
+// 0x0072..0x007C, 0x007F..0x008D). NEXT-C-SID codepoints and non-RFC-9800
+// assignments return false.
+func IsReplaceCSIDBehavior(code uint16) bool {
+	return bgp.IsReplaceCSIDBehavior(code)
+}
 
 // BuiltinEndpointBehaviors are the SRv6 endpoint behavior codepoints a
 // plugin may not claim.
 //
 // It is every behavior with a standardized codepoint, not just the ones
-// Vinbero advertises. The receive path is behavior-agnostic: applyVPN and
-// its siblings install a headend entry from whatever service SID the route
-// carries, without consulting the codepoint at all. So a peer advertising
-// End.DT46 or End.DX4 is handled correctly today even though Vinbero never
-// originates one, and letting a plugin claim those codepoints would divert
-// real L3VPN routes away from the built-in applier -- which is exactly the
-// thing this list exists to prevent.
+// Vinbero advertises. The receive path is mostly behavior-agnostic: applyVPN
+// and its siblings install a headend entry from whatever service SID the
+// route carries, and consult the codepoint only when the SID has argument
+// bits, where a behavior outside this list, other than 0 (not signalled)
+// and 0xFFFF (opaque), makes the applier ignore the SID (RFC 9252 Sec.
+// 3.2.1). Only the MUP downlink checks the behavior itself. So a peer
+// advertising End.DT46 or End.DX4 is handled correctly today even though
+// Vinbero never originates one, and letting a plugin claim those codepoints
+// would divert real L3VPN routes away from the built-in applier -- which is
+// exactly the thing this list exists to prevent.
 //
 // The rule an operator sees is simple: standardized behaviors belong to
 // Vinbero, and a plugin's own behavior uses a codepoint outside the

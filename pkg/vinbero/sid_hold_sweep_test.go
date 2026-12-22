@@ -21,13 +21,13 @@ func TestSidHoldSweepInterval(t *testing.T) {
 	}
 }
 
-// Close stops the sweep before it closes the maps: stop waits for a sweep
+// Close stops a sweep before it closes the maps: stop waits for a sweep
 // in progress, and none runs after it returns.
-func TestSidHoldSweepStopWaitsForASweep(t *testing.T) {
+func TestSweepStopWaitsForASweep(t *testing.T) {
 	var calls atomic.Int32
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	stop := runSidHoldSweep(context.Background(), time.Millisecond, func() {
+	stop := runSweep(context.Background(), time.Millisecond, func() {
 		if calls.Add(1) == 1 {
 			entered <- struct{}{}
 			<-release

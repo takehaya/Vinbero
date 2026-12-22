@@ -111,6 +111,11 @@ func restorable(b Binding) (Binding, error) {
 	if _, err := ParseEndpointBehavior(uint32(b.EndpointBehavior)); err != nil {
 		return Binding{}, err
 	}
+	evpnRT5, err := ParseEVPNRT5Config(b.EVPNRT5)
+	if err != nil {
+		return Binding{}, err
+	}
+	b.EVPNRT5 = evpnRT5
 	for fam, fp := range b.Families {
 		if err := ValidateFamily(string(fam)); err != nil {
 			return Binding{}, err
