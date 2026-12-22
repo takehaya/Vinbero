@@ -112,9 +112,37 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 		}
 	})
 
-	// A headend plugin can tail-call the built-in End. The hand-off then
-	// counts the headend slot that ran, not the endpoint slot of that number.
-	t.Run("End run from a headend slot counts the headend slot", func(t *testing.T) {
+	// An endpoint plugin can tail-call the built-in End. The hand-off then
+	// counts the plugin slot that ran, not the built-in End slot.
+	t.Run("End run from an endpoint plugin slot counts the plugin slot", func(t *testing.T) {
+		const slot = uint32(40) // an endpoint plugin slot (>= ENDPOINT_PLUGIN_BASE)
+		h := newXDPTestHelperWithStats(t)
+		if err := h.objs.SidEndpointProgs.Update(slot, h.objs.TailcallEndpointEnd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.objs.SidEndpointProgs.Delete(slot) })
+		h.createSidFunction(first.String()+"/128", uint8(slot))
+		h.createSidFunctionWithVRF(second.String()+"/128", actionEndDT6, 0)
+		pkt, err := buildEncapsulatedPacket(src, first, []net.IP{second, first}, 1,
+			net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), innerTypeIPv6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.mapOps.ResetSlotStats(MapTypeEndpoint); err != nil {
+			t.Fatal(err)
+		}
+		_, out := h.run(pkt)
+		verifyDecapsulated(t, out, net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), false)
+		got := slotCounts(t, h, MapTypeEndpoint)
+		if len(got) != 2 || got[slot] != 1 || got[uint32(actionEndDT6)] != 1 {
+			t.Errorf("endpoint slot counts = %v, want 1 for plugin slot %d and 1 for End.DT6 (%d)",
+				got, slot, actionEndDT6)
+		}
+	})
+
+	// Built-in endpoint programs refuse a headend dispatch context (#453):
+	// End installed in a headend slot drops without handing off to End.DT6.
+	t.Run("End run from a headend slot drops without handing off", func(t *testing.T) {
 		const slot = uint32(25) // a headend plugin slot; as an endpoint slot, End.AN
 		h := newXDPTestHelperWithStats(t)
 		if err := h.objs.HeadendV6Progs.Update(slot, h.objs.TailcallEndpointEnd, ebpf.UpdateAny); err != nil {
@@ -135,14 +163,15 @@ func TestXDPProgEndNextSegmentIsLocalSID(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		// A frame with an SRH that is no local SID goes to the headend.
-		_, out := h.run(pkt)
-		verifyDecapsulated(t, out, net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"), false)
+		ret, out := h.run(pkt)
+		if ret != XDP_DROP || !bytes.Equal(out, pkt) {
+			t.Fatalf("ret = %d (%d bytes -> %d bytes), want untouched XDP_DROP", ret, len(pkt), len(out))
+		}
 		if got := slotCounts(t, h, MapTypeHeadendV6); len(got) != 1 || got[slot] != 1 {
 			t.Errorf("headend slot counts = %v, want 1 for slot %d only", got, slot)
 		}
-		if got := slotCounts(t, h, MapTypeEndpoint); len(got) != 1 || got[uint32(actionEndDT6)] != 1 {
-			t.Errorf("endpoint slot counts = %v, want 1 for End.DT6 (%d) only", got, actionEndDT6)
+		if got := slotCounts(t, h, MapTypeEndpoint); len(got) != 0 {
+			t.Errorf("endpoint slot counts = %v, want empty", got)
 		}
 	})
 
