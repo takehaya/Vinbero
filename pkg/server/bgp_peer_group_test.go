@@ -1,0 +1,338 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
+	"github.com/takehaya/vinbero/pkg/netresource"
+)
+
+func TestBgpPeerGroupAndDynamicNeighborRPC(t *testing.T) {
+	ctx := context.Background()
+	core, logs := observer.New(zap.DebugLevel)
+	obsLogger := zap.New(core)
+
+	sess := gobgp.NewSession(obsLogger)
+	if err := sess.Start(ctx, bgp.GlobalConfig{
+		LocalASN:   65001,
+		RouterID:   "192.0.2.1",
+		ListenPort: -1,
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Stop(ctx) }()
+
+	// Seed a config-owned peer group and dynamic neighbor plus a route policy.
+	cfgPG, err := (bgp.PeerGroupConfig{
+		Name:                "cfg-spines",
+		PeerASN:             65010,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}).Normalize()
+	if err != nil {
+		t.Fatalf("cfgPG.Normalize: %v", err)
+	}
+	if err := sess.PutPeerGroup(ctx, cfgPG); err != nil {
+		t.Fatalf("sess.PutPeerGroup cfg: %v", err)
+	}
+	cfgDN, err := (bgp.DynamicNeighborConfig{
+		Prefix:          "198.51.100.0/24",
+		PeerGroup:       "cfg-spines",
+		MaxDynamicPeers: 16,
+	}).Normalize()
+	if err != nil {
+		t.Fatalf("cfgDN.Normalize: %v", err)
+	}
+	if err := sess.AddDynamicNeighbor(ctx, cfgDN); err != nil {
+		t.Fatalf("sess.AddDynamicNeighbor cfg: %v", err)
+	}
+
+	dir := t.TempDir()
+	keyPath := writeTestKeyFile(t, dir, "pg-md5.key", testSentinelSecret+"\n", 0o600)
+	statePath := filepath.Join(dir, "state.json")
+	resMgr, err := netresource.NewResourceManager(statePath, obsLogger)
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	srv := NewBgpPeerServer(sess, resMgr, obsLogger)
+	srv.SeedPeerGroupBootState([]bgp.PeerGroupConfig{cfgPG}, nil, []bgp.DynamicNeighborConfig{cfgDN}, nil)
+
+	// 1. Config-owned peer group and dynamic neighbor reject mutation/delete.
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{
+		PeerGroup: &v1.BgpPeerGroupConfig{Name: "cfg-spines", PeerAsn: 65010},
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerGroupPut config-owned = %v, want FailedPrecondition", err)
+	}
+	if _, err := srv.PeerGroupDelete(ctx, connect.NewRequest(&v1.PeerGroupDeleteRequest{Name: "cfg-spines"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerGroupDelete config-owned = %v, want FailedPrecondition", err)
+	}
+	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{Prefix: "198.51.100.0/24"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("DynamicNeighborDelete config-owned = %v, want FailedPrecondition", err)
+	}
+
+	// 2. Runtime peer group CRUD + secret hygiene (MD5 auth ref, never raw secret).
+	var pgAuth *v1.BgpPeerAuth
+	if gobgp.ProbeTCPMD5() == nil {
+		pgAuth = &v1.BgpPeerAuth{
+			Mode:           v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5,
+			Md5PasswordRef: "file:" + keyPath,
+		}
+	}
+	putResp, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{
+		PeerGroup: &v1.BgpPeerGroupConfig{
+			Name:        "rt-leaves",
+			PeerAsn:     0,
+			Description: "dynamic leaves",
+			Families:    []string{"ipv4_unicast", "ipv6_unicast"},
+			Auth:        pgAuth,
+		},
+	}))
+	if err != nil {
+		t.Fatalf("PeerGroupPut(rt-leaves): %v", err)
+	}
+	if putResp.Msg.GetPeerGroup().GetConfigOwned() {
+		t.Fatal("runtime peer group marked config_owned")
+	}
+
+	// 3. DynamicNeighborAdd rejects open import when peer group has no import policy or default reject.
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+		DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+			Prefix:          "203.0.113.0/24",
+			PeerGroup:       "rt-leaves",
+			MaxDynamicPeers: 8,
+		},
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("DynamicNeighborAdd open import without flag = %v, want InvalidArgument", err)
+	}
+
+	// Reject unknown peer group.
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+		DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+			Prefix:          "203.0.113.0/24",
+			PeerGroup:       "no-such-group",
+			AllowOpenImport: true,
+		},
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("DynamicNeighborAdd unknown group = %v, want FailedPrecondition", err)
+	}
+
+	// Succeeds with explicit allow_open_import=true and canonicalizes host bits.
+	dnAddResp, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+		DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+			Prefix:          "203.0.113.55/24",
+			PeerGroup:       "rt-leaves",
+			MaxDynamicPeers: 8,
+			AllowOpenImport: true,
+		},
+	}))
+	if err != nil {
+		t.Fatalf("DynamicNeighborAdd(rt-leaves): %v", err)
+	}
+	if dnAddResp.Msg.GetDynamicNeighbor().GetPrefix() != "203.0.113.0/24" {
+		t.Fatalf("prefix = %q, want 203.0.113.0/24", dnAddResp.Msg.GetDynamicNeighbor().GetPrefix())
+	}
+
+	// Duplicate dynamic neighbor prefix rejected.
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+		DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+			Prefix:          "203.0.113.0/24",
+			PeerGroup:       "rt-leaves",
+			AllowOpenImport: true,
+		},
+	})); connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("duplicate DynamicNeighborAdd = %v, want AlreadyExists", err)
+	}
+
+	// PeerGroupDelete blocked while dynamic neighbor references it.
+	if _, err := srv.PeerGroupDelete(ctx, connect.NewRequest(&v1.PeerGroupDeleteRequest{Name: "rt-leaves"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerGroupDelete while referenced = %v, want FailedPrecondition", err)
+	}
+
+	// Verify list responses + secret hygiene across state.json, protojson, and logs.
+	pgList, err := srv.PeerGroupList(ctx, connect.NewRequest(&v1.PeerGroupListRequest{}))
+	if err != nil {
+		t.Fatalf("PeerGroupList: %v", err)
+	}
+	if len(pgList.Msg.GetPeerGroups()) != 2 {
+		t.Fatalf("PeerGroupList len = %d, want 2", len(pgList.Msg.GetPeerGroups()))
+	}
+	dnList, err := srv.DynamicNeighborList(ctx, connect.NewRequest(&v1.DynamicNeighborListRequest{}))
+	if err != nil {
+		t.Fatalf("DynamicNeighborList: %v", err)
+	}
+	if len(dnList.Msg.GetDynamicNeighbors()) != 2 {
+		t.Fatalf("DynamicNeighborList len = %d, want 2", len(dnList.Msg.GetDynamicNeighbors()))
+	}
+
+	diskState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state.json: %v", err)
+	}
+	if strings.Contains(string(diskState), testSentinelSecret) {
+		t.Fatal("SECURITY VIOLATION: sentinel secret leaked into state.json")
+	}
+	if strings.Contains(string(mustProtoJSON(t, pgList.Msg)), testSentinelSecret) {
+		t.Fatal("SECURITY VIOLATION: sentinel secret leaked into PeerGroupList response")
+	}
+	memBytes, err := json.Marshal(netresource.ManagedState{
+		RuntimeBgpPeerGroups:       resMgr.RuntimeBgpPeerGroups(),
+		RuntimeBgpDynamicNeighbors: resMgr.RuntimeBgpDynamicNeighbors(),
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(memBytes), testSentinelSecret) {
+		t.Fatal("SECURITY VIOLATION: sentinel secret leaked into ManagedState JSON")
+	}
+	for _, entry := range logs.All() {
+		if strings.Contains(entry.Message, testSentinelSecret) {
+			t.Fatalf("SECURITY VIOLATION: sentinel secret in log message: %s", entry.Message)
+		}
+		for _, f := range entry.Context {
+			if strings.Contains(f.String, testSentinelSecret) {
+				t.Fatalf("SECURITY VIOLATION: sentinel secret in log field %s", f.Key)
+			}
+		}
+	}
+
+	// Delete dynamic neighbor (mismatch peer group fails first, then clean delete succeeds).
+	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{
+		Prefix:    "203.0.113.0/24",
+		PeerGroup: "cfg-spines",
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("DynamicNeighborDelete wrong peer group = %v, want InvalidArgument", err)
+	}
+	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{
+		Prefix:    "203.0.113.0/24",
+		PeerGroup: "rt-leaves",
+	})); err != nil {
+		t.Fatalf("DynamicNeighborDelete: %v", err)
+	}
+	if _, err := srv.PeerGroupDelete(ctx, connect.NewRequest(&v1.PeerGroupDeleteRequest{Name: "rt-leaves"})); err != nil {
+		t.Fatalf("PeerGroupDelete after unreferencing: %v", err)
+	}
+	if len(resMgr.RuntimeBgpPeerGroups()) != 0 || len(resMgr.RuntimeBgpDynamicNeighbors()) != 0 {
+		t.Fatalf("runtime state not cleared: pgs=%+v dns=%+v", resMgr.RuntimeBgpPeerGroups(), resMgr.RuntimeBgpDynamicNeighbors())
+	}
+}
+
+func TestBgpPeerGroupPersistRollbackAndUnnumberedValidation(t *testing.T) {
+	ctx := context.Background()
+	sess := gobgp.NewSession(zap.NewNop())
+	if err := sess.Start(ctx, bgp.GlobalConfig{
+		LocalASN:   65001,
+		RouterID:   "192.0.2.1",
+		ListenPort: -1,
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Stop(ctx) }()
+
+	store := &failingPeerStore{}
+	srv := NewBgpPeerServer(sess, store, zap.NewNop())
+
+	// Persist error on PeerGroupPut never mutates GoBGP.
+	store.failPeerGroups = errors.New("ENOSPC")
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{
+		PeerGroup: &v1.BgpPeerGroupConfig{
+			Name:                "pg-enospc",
+			DefaultImportAction: "reject",
+		},
+	})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("PeerGroupPut ENOSPC = %v, want Internal", err)
+	}
+	pgs, err := sess.ListPeerGroups(ctx)
+	if err != nil {
+		t.Fatalf("sess.ListPeerGroups: %v", err)
+	}
+	if len(pgs) != 0 {
+		t.Fatalf("GoBGP peer groups mutated despite persist failure: %+v", pgs)
+	}
+
+	// Succeeds after ENOSPC clears, then persist error on DynamicNeighborAdd rolls back GoBGP.
+	store.failPeerGroups = nil
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{
+		PeerGroup: &v1.BgpPeerGroupConfig{
+			Name:                "pg-ok",
+			DefaultImportAction: "reject",
+		},
+	})); err != nil {
+		t.Fatalf("PeerGroupPut(pg-ok): %v", err)
+	}
+	store.failDynamic = errors.New("ENOSPC")
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+		DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+			Prefix:    "203.0.113.0/24",
+			PeerGroup: "pg-ok",
+		},
+	})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("DynamicNeighborAdd ENOSPC = %v, want Internal", err)
+	}
+	dns, err := sess.ListDynamicNeighbors(ctx)
+	if err != nil {
+		t.Fatalf("sess.ListDynamicNeighbors: %v", err)
+	}
+	if len(dns) != 0 {
+		t.Fatalf("GoBGP dynamic neighbor leaked after persist rollback: %+v", dns)
+	}
+
+	// Unnumbered peer validation: mutually exclusive neighbor & neighbor_interface.
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+		Peer: &v1.BgpPeerConfig{
+			Neighbor:          "198.51.100.5",
+			NeighborInterface: "eth0",
+			PeerAsn:           65005,
+		},
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("PeerAdd both neighbor and interface = %v, want InvalidArgument", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+		Peer: &v1.BgpPeerConfig{
+			PeerAsn: 65005,
+		},
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("PeerAdd neither neighbor nor interface = %v, want InvalidArgument", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+		Peer: &v1.BgpPeerConfig{
+			NeighborInterface: "too-long-iface-name-123",
+			PeerAsn:           65005,
+		},
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("PeerAdd overlong interface = %v, want InvalidArgument", err)
+	}
+	// Static peer referencing unknown peer group is rejected.
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+		Peer: &v1.BgpPeerConfig{
+			Neighbor:  "198.51.100.5",
+			PeerGroup: "missing-pg",
+		},
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerAdd unknown peer group = %v, want FailedPrecondition", err)
+	}
+	// Static peer referencing valid peer group succeeds and blocks peer group delete.
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+		Peer: &v1.BgpPeerConfig{
+			Neighbor:  "198.51.100.5",
+			PeerAsn:   65005,
+			PeerGroup: "pg-ok",
+		},
+	})); err != nil {
+		t.Fatalf("PeerAdd with valid peer_group: %v", err)
+	}
+	if _, err := srv.PeerGroupDelete(ctx, connect.NewRequest(&v1.PeerGroupDeleteRequest{Name: "pg-ok"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerGroupDelete while peer references it = %v, want FailedPrecondition", err)
+	}
+}

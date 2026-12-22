@@ -362,24 +362,34 @@ func waitPeerState(t *testing.T, s *Session, neighbor, want string, timeout time
 // --- Privileged Linux netns Live Test (TCP-MD5, TCP-AO, Soft Update, BFD, State Restore) ---
 
 type liveHelperCmd struct {
-	Op            string                  `json:"op"`
-	ASN           uint32                  `json:"asn,omitempty"`
-	RouterID      string                  `json:"router_id,omitempty"`
-	ListenPort    int32                   `json:"listen_port,omitempty"`
-	DeferListen   bool                    `json:"defer_listen,omitempty"`
-	Peer          *bgp.PeerConfig         `json:"peer,omitempty"`
-	DoSoftResetIn bool                    `json:"do_soft_reset_in,omitempty"`
-	Neighbor      string                  `json:"neighbor,omitempty"`
-	Keychain      *auth.TcpAoKeychainSpec `json:"keychain,omitempty"`
-	StatePath     string                  `json:"state_path,omitempty"`
+	Op              string                     `json:"op"`
+	ASN             uint32                     `json:"asn,omitempty"`
+	RouterID        string                     `json:"router_id,omitempty"`
+	ListenPort      int32                      `json:"listen_port,omitempty"`
+	DeferListen     bool                       `json:"defer_listen,omitempty"`
+	Peer            *bgp.PeerConfig            `json:"peer,omitempty"`
+	PeerGroup       *bgp.PeerGroupConfig       `json:"peer_group,omitempty"`
+	DynamicNeighbor *bgp.DynamicNeighborConfig `json:"dynamic_neighbor,omitempty"`
+	Policy          *bgp.RoutePolicy           `json:"policy,omitempty"`
+	DoSoftResetIn   bool                       `json:"do_soft_reset_in,omitempty"`
+	Neighbor        string                     `json:"neighbor,omitempty"`
+	Keychain        *auth.TcpAoKeychainSpec    `json:"keychain,omitempty"`
+	StatePath       string                     `json:"state_path,omitempty"`
+	Family          bgp.Family                 `json:"family,omitempty"`
+	Prefix          string                     `json:"prefix,omitempty"`
+	NextHop         string                     `json:"next_hop,omitempty"`
+	VPN             *bgp.VPNRoute              `json:"vpn,omitempty"`
 }
 
 type liveHelperResp struct {
 	Err              string             `json:"err,omitempty"`
 	PeerStatus       *bgp.PeerStatus    `json:"peer_status,omitempty"`
+	PeerStatuses     []bgp.PeerStatus   `json:"peer_statuses,omitempty"`
 	NeedsSoftResetIn bool               `json:"needs_soft_reset_in,omitempty"`
 	BfdPeers         []bgp.BfdPeerState `json:"bfd_peers,omitempty"`
 	RestoredCount    int                `json:"restored_count,omitempty"`
+	UnicastRoutes    []bgp.UnicastRoute `json:"unicast_routes,omitempty"`
+	VPNRoutes        []bgp.VPNRoute     `json:"vpn_routes,omitempty"`
 }
 
 // TestLivePeerHelperProcess runs inside an isolated Linux netns spawned by
@@ -464,7 +474,7 @@ func handleLiveHelperCmd(sess *Session, cmd liveHelperCmd) liveHelperResp {
 		_ = sess.Stop(ctx)
 		return liveHelperResp{}
 	default:
-		return liveHelperResp{Err: fmt.Sprintf("unknown op %q", cmd.Op)}
+		return handleExtendedLiveHelperCmd(ctx, sess, cmd)
 	}
 }
 

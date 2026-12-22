@@ -164,3 +164,57 @@ func TestApplyUnicast_Withdraw(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyUnicast_IPv4AndZonedLinkLocal(t *testing.T) {
+	ifaceUp := false
+	resolve := func(name string) (int, error) {
+		if name == "veth0" && ifaceUp {
+			return 42, nil
+		}
+		return 0, errors.New("interface not present")
+	}
+	ff := &unicastFib{}
+	retryAsked := 0
+	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), ff, "LOC1", 65000, zap.NewNop(),
+		WithInterfaceResolver(resolve))
+	a.SetUnicastRetry(func() { retryAsked++ })
+
+	src := bgp.PathSource{Peer: netip.MustParseAddr("fe80::2%veth0")}
+	ev := bgp.RouteEvent{
+		Family:  bgp.FamilyIPv4Unicast,
+		Source:  src,
+		Unicast: &bgp.UnicastRoute{Prefix: "10.99.0.0/24", NextHop: "fe80::2%veth0"},
+	}
+
+	// Interface does not exist yet: route is marked pending for retry.
+	a.Apply(ev)
+	if len(ff.added) != 0 {
+		t.Fatalf("expected 0 fib.Add calls while interface missing, got %+v", ff.added)
+	}
+	if retryAsked != 1 {
+		t.Fatalf("retryAsked = %d, want 1", retryAsked)
+	}
+
+	// Interface appears: ReconcileUnicast installs the IPv4 route with zone-stripped Gw and Ifindex=42.
+	ifaceUp = true
+	if err := a.ReconcileUnicast(); err != nil {
+		t.Fatalf("ReconcileUnicast after iface up: %v", err)
+	}
+	if len(ff.added) != 1 {
+		t.Fatalf("fib.Add calls = %d, want 1", len(ff.added))
+	}
+	got := ff.added[0]
+	if got.Prefix != netip.MustParsePrefix("10.99.0.0/24") || len(got.NextHops) != 1 {
+		t.Fatalf("installed route = %+v", got)
+	}
+	if got.NextHops[0].Gw != netip.MustParseAddr("fe80::2") || got.NextHops[0].Ifindex != 42 {
+		t.Fatalf("installed hop = %+v, want fe80::2 ifindex=42", got.NextHops[0])
+	}
+
+	// Withdraw removes the IPv4 prefix.
+	ev.IsWithdraw = true
+	a.Apply(ev)
+	if !slices.Equal(ff.deleted, []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}) {
+		t.Fatalf("fib.Delete calls = %v, want [10.99.0.0/24]", ff.deleted)
+	}
+}

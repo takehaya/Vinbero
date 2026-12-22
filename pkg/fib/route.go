@@ -59,14 +59,68 @@ type NextHop struct {
 	Weight  int        // <= 1 = an equal share
 }
 
-// validate rejects a next hop the kernel could not resolve. Catching it here
-// turns a caller's mistake into an error naming the hop, rather than an
-// opaque netlink failure or, worse, a route that installs and blackholes.
-func (nh NextHop) validate(i int) error {
+// resolveNextHop validates nh, resolves any interface zone on a gateway when
+// Ifindex is unset, enforces that link-local gateways carry an egress
+// interface, and strips any zone so AsSlice() produces a wire-ready IP.
+func resolveNextHop(nh NextHop, i int, resolveIface func(string) (int, error)) (netip.Addr, int, error) {
 	if !nh.Gw.IsValid() && nh.Ifindex == 0 {
-		return fmt.Errorf("fib: next hop %d has neither a gateway nor an interface", i)
+		return netip.Addr{}, 0, fmt.Errorf("fib: next hop %d has neither a gateway nor an interface", i)
 	}
-	return nil
+	ifindex := nh.Ifindex
+	if !nh.Gw.IsValid() {
+		return netip.Addr{}, ifindex, nil
+	}
+	zone := nh.Gw.Zone()
+	gw := nh.Gw.WithZone("").Unmap()
+	if ifindex == 0 && zone != "" {
+		idx, err := resolveIface(zone)
+		if err != nil {
+			return netip.Addr{}, 0, fmt.Errorf("fib: next hop %d resolve interface %q: %w", i, zone, err)
+		}
+		ifindex = idx
+	}
+	if gw.IsLinkLocalUnicast() && ifindex == 0 {
+		return netip.Addr{}, 0, fmt.Errorf("fib: next hop %d link-local gateway %s requires an interface or zone", i, nh.Gw)
+	}
+	return gw, ifindex, nil
+}
+
+func defaultResolveIface(name string) (int, error) {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		return 0, err
+	}
+	return ifi.Index, nil
+}
+
+// encodeNextHopDest maps a validated, zone-free gateway onto either a plain
+// RTA_GATEWAY (same family) or RFC 8950 RTA_VIA (IPv4 prefix over IPv6 next
+// hop, which Linux rejects with EINVAL if placed in RTA_GATEWAY).
+func encodeNextHopDest(prefix netip.Prefix, gw netip.Addr) (net.IP, netlink.Destination) {
+	if !gw.IsValid() {
+		return nil, nil
+	}
+	if prefix.Addr().Is4() && gw.Is6() {
+		return nil, &netlink.Via{
+			AddrFamily: unix.AF_INET6,
+			Addr:       net.IP(gw.AsSlice()),
+		}
+	}
+	return net.IP(gw.AsSlice()), nil
+}
+
+func decodeNextHopDest(gw net.IP, via netlink.Destination) netip.Addr {
+	if len(gw) > 0 {
+		if a, ok := netip.AddrFromSlice(gw); ok {
+			return a.Unmap()
+		}
+	}
+	if v, ok := via.(*netlink.Via); ok && v != nil && len(v.Addr) > 0 {
+		if a, ok := netip.AddrFromSlice(v.Addr); ok {
+			return a.Unmap()
+		}
+	}
+	return netip.Addr{}
 }
 
 // Route is a kernel FIB entry Vinbero manages for a BGP-learned prefix. Its
@@ -193,6 +247,10 @@ func ownedRoute(dst *net.IPNet) *netlink.Route {
 }
 
 func toNetlinkRoute(r Route) (*netlink.Route, error) {
+	return toNetlinkRouteWithResolver(r, defaultResolveIface)
+}
+
+func toNetlinkRouteWithResolver(r Route, resolveIface func(string) (int, error)) (*netlink.Route, error) {
 	dst, err := prefixToIPNet(r.Prefix)
 	if err != nil {
 		return nil, err
@@ -201,28 +259,26 @@ func toNetlinkRoute(r Route) (*netlink.Route, error) {
 	switch len(r.NextHops) {
 	case 0:
 	case 1:
-		nh := r.NextHops[0]
-		if err := nh.validate(0); err != nil {
+		gw, ifindex, err := resolveNextHop(r.NextHops[0], 0, resolveIface)
+		if err != nil {
 			return nil, err
 		}
-		if nh.Gw.IsValid() {
-			nl.Gw = net.IP(nh.Gw.AsSlice())
-		}
-		nl.LinkIndex = nh.Ifindex
+		nl.Gw, nl.Via = encodeNextHopDest(r.Prefix, gw)
+		nl.LinkIndex = ifindex
 	default:
 		nl.MultiPath = make([]*netlink.NexthopInfo, 0, len(r.NextHops))
 		for i, nh := range r.NextHops {
-			if err := nh.validate(i); err != nil {
+			gw, ifindex, err := resolveNextHop(nh, i, resolveIface)
+			if err != nil {
 				return nil, err
 			}
-			info := &netlink.NexthopInfo{
-				LinkIndex: nh.Ifindex,
+			nlGw, nlVia := encodeNextHopDest(r.Prefix, gw)
+			nl.MultiPath = append(nl.MultiPath, &netlink.NexthopInfo{
+				LinkIndex: ifindex,
 				Hops:      weightToHops(nh.Weight),
-			}
-			if nh.Gw.IsValid() {
-				info.Gw = net.IP(nh.Gw.AsSlice())
-			}
-			nl.MultiPath = append(nl.MultiPath, info)
+				Gw:        nlGw,
+				Via:       nlVia,
+			})
 		}
 	}
 	return nl, nil
@@ -241,20 +297,20 @@ func fromNetlinkRoute(nl *netlink.Route) (Route, bool) {
 	r := Route{Prefix: prefix}
 	if len(nl.MultiPath) > 0 {
 		for _, info := range nl.MultiPath {
-			nh := NextHop{Ifindex: info.LinkIndex, Weight: info.Hops + 1}
-			if gw, ok := netip.AddrFromSlice(info.Gw); ok && len(info.Gw) > 0 {
-				nh.Gw = gw.Unmap()
-			}
-			r.NextHops = append(r.NextHops, nh)
+			r.NextHops = append(r.NextHops, NextHop{
+				Gw:      decodeNextHopDest(info.Gw, info.Via),
+				Ifindex: info.LinkIndex,
+				Weight:  info.Hops + 1,
+			})
 		}
 		return r, true
 	}
-	if len(nl.Gw) > 0 || nl.LinkIndex > 0 {
-		nh := NextHop{Ifindex: nl.LinkIndex, Weight: 1}
-		if gw, ok := netip.AddrFromSlice(nl.Gw); ok && len(nl.Gw) > 0 {
-			nh.Gw = gw.Unmap()
-		}
-		r.NextHops = []NextHop{nh}
+	if len(nl.Gw) > 0 || nl.Via != nil || nl.LinkIndex > 0 {
+		r.NextHops = []NextHop{{
+			Gw:      decodeNextHopDest(nl.Gw, nl.Via),
+			Ifindex: nl.LinkIndex,
+			Weight:  1,
+		}}
 	}
 	return r, true
 }

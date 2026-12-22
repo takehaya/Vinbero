@@ -53,8 +53,12 @@ type ManagedState struct {
 	// (BgpRouteService), grouped by route family/type.
 	RuntimeBgpRoutes *ManagedBgpRoutes `json:"runtime_bgp_routes,omitempty"`
 	// RuntimeBgpPeers are dynamic BGP neighbors configured via BgpPeerService
-	// (ordered by Neighbor). Only AuthRef URIs are persisted, never raw secrets.
+	// (ordered by Neighbor/NeighborInterface). Only AuthRef URIs are persisted, never raw secrets.
 	RuntimeBgpPeers []ManagedBgpPeer `json:"runtime_bgp_peers,omitempty"`
+	// RuntimeBgpPeerGroups are runtime BGP peer groups configured via BgpPeerService.
+	RuntimeBgpPeerGroups []ManagedBgpPeerGroup `json:"runtime_bgp_peer_groups,omitempty"`
+	// RuntimeBgpDynamicNeighbors are runtime BGP dynamic neighbor CIDR ranges configured via BgpPeerService.
+	RuntimeBgpDynamicNeighbors []ManagedBgpDynamicNeighbor `json:"runtime_bgp_dynamic_neighbors,omitempty"`
 	// RuntimeTcpAoKeychains are dynamic TCP-AO keychains configured via
 	// BgpPeerService (ordered by Name). Only MasterKeyRef URIs are persisted.
 	RuntimeTcpAoKeychains []ManagedTcpAoKeychain `json:"runtime_tcp_ao_keychains,omitempty"`

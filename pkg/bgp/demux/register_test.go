@@ -3,6 +3,7 @@ package demux
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -129,13 +130,11 @@ func registerOpaque(t *testing.T, spec bgp.OpaqueFamilySpec) {
 	t.Cleanup(func() { bgp.UnregisterOpaqueFamily(spec.Name) })
 }
 
-// ipv4_unicast can be negotiated with a peer, but none of its routes reaches
-// a consumer, and the session cannot list it for a snapshot. A consumer that
-// lists it is refused by every entry point, before and after Start, with an
-// error that names the family; nothing of it is kept, no replay is read for
-// it, and the consumer registered before it is untouched.
+// ipv4_unicast is a built-in underlay family: plugin entry points (Register,
+// RegisterQuiet) refuse it with ErrFamilyNotDelivered, before and after Start,
+// leaving nothing behind and reading nothing from the loc-rib.
 func TestRegisterRefusesUndeliverableFamily(t *testing.T) {
-	for _, ep := range registerEntryPoints {
+	for _, ep := range registerEntryPoints[:2] {
 		for _, started := range []bool{false, true} {
 			for _, families := range [][]bgp.Family{
 				{bgp.FamilyIPv4Unicast},
@@ -271,6 +270,9 @@ func TestRegisterAcceptsDeliverableFamilies(t *testing.T) {
 				}
 				defer cancel()
 				want := tc.replayed
+				if ep.name == "RegisterBuiltin" && len(tc.families) == 0 {
+					want = append(slices.Clone(all), bgp.FamilyIPv4Unicast)
+				}
 				if !ep.replays {
 					want = nil
 				}
@@ -353,5 +355,90 @@ func TestFullSnapshotListsTheDeliverableFamilies(t *testing.T) {
 	registerOpaque(t, spec)
 	if got, want := listed(), append(builtin, spec.Name); !slices.Equal(got, want) {
 		t.Fatalf("full snapshot listed %v, want %v", got, want)
+	}
+}
+
+// TestIPv4UnicastBuiltinOnlyDelivery proves that ipv4_unicast reaches built-in
+// consumers (both live and replayed) while plugin consumers with families==nil
+// never receive ipv4_unicast events.
+func TestIPv4UnicastBuiltinOnlyDelivery(t *testing.T) {
+	v4Ev := bgp.RouteEvent{
+		Family:  bgp.FamilyIPv4Unicast,
+		Source:  bgp.PathSource{Peer: netip.MustParseAddr("fe80::2%veth0")},
+		Unicast: &bgp.UnicastRoute{Prefix: "10.10.0.0/24", NextHop: "fe80::2%veth0"},
+	}
+	v6Ev := bgp.RouteEvent{
+		Family:  bgp.FamilyIPv6Unicast,
+		Source:  bgp.PathSource{Peer: netip.MustParseAddr("fe80::2%veth0")},
+		Unicast: &bgp.UnicastRoute{Prefix: "2001:db8:10::/64", NextHop: "fe80::2%veth0"},
+	}
+	src := &fakeSource{rib: map[bgp.Family][]bgp.RouteEvent{
+		bgp.FamilyIPv4Unicast: {v4Ev},
+		bgp.FamilyIPv6Unicast: {v6Ev},
+	}}
+	d := New(src, src, nil)
+
+	var pluginAll, builtinAll, builtinExplicit collector
+	if _, err := d.Register("plugin-all", nil, pluginAll.handle); err != nil {
+		t.Fatalf("Register plugin-all: %v", err)
+	}
+	if _, err := d.RegisterBuiltin("builtin-all", nil, builtinAll.handle); err != nil {
+		t.Fatalf("RegisterBuiltin builtin-all: %v", err)
+	}
+	if _, err := d.RegisterBuiltin("builtin-v4", []bgp.Family{bgp.FamilyIPv4Unicast}, builtinExplicit.handle); err != nil {
+		t.Fatalf("RegisterBuiltin builtin-v4: %v", err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer d.Stop()
+
+	// Live events: plugin must see v6 only, never v4; builtins see v4.
+	src.emit(v4Ev)
+	src.emit(v6Ev)
+
+	for _, ev := range pluginAll.got {
+		if ev.Family == bgp.FamilyIPv4Unicast {
+			t.Fatalf("plugin consumer received ipv4_unicast live event: %+v", ev)
+		}
+	}
+	if got := pluginAll.len(); got != 1 {
+		t.Fatalf("plugin-all got %d live events, want 1 (ipv6_unicast only)", got)
+	}
+	if got := builtinAll.len(); got != 2 {
+		t.Fatalf("builtin-all got %d live events, want 2", got)
+	}
+	if got := builtinExplicit.len(); got != 1 || builtinExplicit.got[0].Family != bgp.FamilyIPv4Unicast {
+		t.Fatalf("builtin-v4 got %+v, want 1 ipv4_unicast", builtinExplicit.got)
+	}
+
+	// Late registration replay after Start: plugin replays DeliverableFamilies only;
+	// builtin replays DeliverableFamilies + ipv4_unicast.
+	var latePlugin, lateBuiltin collector
+	if _, err := d.Register("late-plugin", nil, latePlugin.handle); err != nil {
+		t.Fatalf("Register late-plugin: %v", err)
+	}
+	if _, err := d.RegisterBuiltin("late-builtin", nil, lateBuiltin.handle); err != nil {
+		t.Fatalf("RegisterBuiltin late-builtin: %v", err)
+	}
+	for _, ev := range latePlugin.got {
+		if ev.Family == bgp.FamilyIPv4Unicast {
+			t.Fatalf("late plugin consumer received replayed ipv4_unicast: %+v", ev)
+		}
+	}
+	if latePlugin.len() != 1 {
+		t.Fatalf("late-plugin replayed %d events, want 1 (ipv6_unicast)", latePlugin.len())
+	}
+	if lateBuiltin.len() != 2 {
+		t.Fatalf("late-builtin replayed %d events, want 2 (ipv6_unicast + ipv4_unicast)", lateBuiltin.len())
+	}
+
+	// ReplayBuiltinScoped with nil families includes ipv4_unicast.
+	before := builtinAll.len()
+	if err := d.ReplayBuiltinScoped("builtin-all", nil, nil); err != nil {
+		t.Fatalf("ReplayBuiltinScoped: %v", err)
+	}
+	if got := builtinAll.len() - before; got != 2 {
+		t.Fatalf("ReplayBuiltinScoped delivered %d events, want 2", got)
 	}
 }

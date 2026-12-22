@@ -121,6 +121,14 @@ func TestRuntimeBgpPeersRejectUnknownFields(t *testing.T) {
 			name: "unknown keychain key field",
 			body: `{"vrfs":[],"bridges":[],"runtime_tcp_ao_keychains":[{"name":"kc1","keys":[{"send_id":1,"receive_id":1,"algorithm":"hmac-sha-1-96","master_key_ref":"env:K","master_key":"LEAK"}]}]}`,
 		},
+		{
+			name: "unknown peer group field",
+			body: `{"vrfs":[],"bridges":[],"runtime_bgp_peer_groups":[{"name":"pg1","auth_password":"LEAK"}]}`,
+		},
+		{
+			name: "unknown dynamic neighbor field",
+			body: `{"vrfs":[],"bridges":[],"runtime_bgp_dynamic_neighbors":[{"prefix":"192.0.2.0/24","peer_group":"pg1","extra":1}]}`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -130,6 +138,61 @@ func TestRuntimeBgpPeersRejectUnknownFields(t *testing.T) {
 				t.Fatalf("expected strict unmarshal error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestRuntimeBgpPeerGroupsAndDynamicNeighborsSaveRestore(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	mgr, err := NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	pgs := []ManagedBgpPeerGroup{
+		{
+			Name:                "z-group",
+			PeerASN:             65100,
+			ImportPolicies:      []string{"imp-safe"},
+			DefaultImportAction: "reject",
+			Auth:                &ManagedBgpPeerAuth{Mode: "md5", MD5PasswordRef: "file:/etc/vinbero/pg-z.key"},
+		},
+		{
+			Name:                "a-group",
+			DefaultImportAction: "reject",
+			Families:            []string{"ipv4_unicast", "ipv6_unicast"},
+		},
+	}
+	if err := mgr.SaveRuntimeBgpPeerGroups(pgs); err != nil {
+		t.Fatalf("SaveRuntimeBgpPeerGroups: %v", err)
+	}
+	dns := []ManagedBgpDynamicNeighbor{
+		{Prefix: "198.51.100.0/24", PeerGroup: "z-group", MaxDynamicPeers: 16},
+		{Prefix: "192.0.2.0/24", PeerGroup: "a-group", MaxDynamicPeers: 8, AllowOpenImport: false},
+	}
+	if err := mgr.SaveRuntimeBgpDynamicNeighbors(dns); err != nil {
+		t.Fatalf("SaveRuntimeBgpDynamicNeighbors: %v", err)
+	}
+	if err := mgr.SaveRuntimeBgpPeers([]ManagedBgpPeer{
+		{NeighborInterface: "veth1", PeerGroup: "a-group"},
+		{Neighbor: "192.0.2.2", PeerASN: 65002},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPeers: %v", err)
+	}
+
+	reloaded, err := NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	gotPGs := reloaded.RuntimeBgpPeerGroups()
+	if len(gotPGs) != 2 || gotPGs[0].Name != "a-group" || gotPGs[1].Name != "z-group" {
+		t.Fatalf("reloaded peer groups = %+v", gotPGs)
+	}
+	gotDNs := reloaded.RuntimeBgpDynamicNeighbors()
+	if len(gotDNs) != 2 || gotDNs[0].Prefix != "192.0.2.0/24" || gotDNs[1].Prefix != "198.51.100.0/24" {
+		t.Fatalf("reloaded dynamic neighbors = %+v", gotDNs)
+	}
+	gotPeers := reloaded.RuntimeBgpPeers()
+	if len(gotPeers) != 2 || gotPeers[0].Neighbor != "192.0.2.2" || gotPeers[1].NeighborInterface != "veth1" || gotPeers[1].PeerGroup != "a-group" {
+		t.Fatalf("reloaded peers = %+v", gotPeers)
 	}
 }
 

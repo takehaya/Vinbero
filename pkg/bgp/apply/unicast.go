@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -13,6 +14,14 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/fib"
 )
+
+func defaultResolveIface(name string) (int, error) {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		return 0, err
+	}
+	return ifi.Index, nil
+}
 
 // unicastHeld is what the applier records of the unicast prefixes it receives
 // and of the kernel routes it writes for them. NewApplier sets it before it
@@ -139,7 +148,12 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 	var refused []error
 	for _, nh := range a.unicast.nextHops(p) {
-		if err := a.fib.Add(unicastRoute(p, nh)); err != nil {
+		r, err := a.buildUnicastRoute(p, nh)
+		if err != nil {
+			refused = append(refused, fmt.Errorf("next hop %s: %w", nh, err))
+			continue
+		}
+		if err := a.fib.Add(r); err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", nh, err))
 			continue
 		}
@@ -162,14 +176,31 @@ func (a *Applier) unicastInstalledLocked(p netip.Prefix, nh netip.Addr, refused 
 	a.unicast.installed[p] = nh
 }
 
-// unicastRoute is the kernel route for p over nextHop, or a connected route
-// when nextHop is the zero Addr.
-func unicastRoute(p netip.Prefix, nextHop netip.Addr) fib.Route {
+// buildUnicastRoute builds the kernel FIB route for p over nextHop, resolving
+// any interface zone (e.g. "fe80::1%veth0") to its ifindex and stripping the
+// zone before handing the route to fib.Injector. If a zoned interface does not
+// exist yet, an error is returned so the caller marks the prefix pending retry.
+func (a *Applier) buildUnicastRoute(p netip.Prefix, nextHop netip.Addr) (fib.Route, error) {
 	r := fib.Route{Prefix: p}
-	if nextHop.IsValid() {
-		r.NextHops = []fib.NextHop{{Gw: nextHop}}
+	if !nextHop.IsValid() {
+		return r, nil
 	}
-	return r
+	nh := fib.NextHop{Gw: nextHop.WithZone("")}
+	if zone := nextHop.Zone(); zone != "" {
+		resolve := a.resolveIface
+		if resolve == nil {
+			resolve = defaultResolveIface
+		}
+		ifi, err := resolve(zone)
+		if err != nil {
+			return fib.Route{}, fmt.Errorf("resolve interface %q: %w", zone, err)
+		}
+		nh.Ifindex = ifi
+	} else if nh.Gw.IsLinkLocalUnicast() {
+		return fib.Route{}, fmt.Errorf("link-local next hop %s requires an interface zone", nextHop)
+	}
+	r.NextHops = []fib.NextHop{nh}
+	return r, nil
 }
 
 // ReconcileUnicast is the unicast pass: it writes the kernel routes of the

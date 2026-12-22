@@ -1,0 +1,638 @@
+package gobgp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
+	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/fib"
+)
+
+func handleExtendedLiveHelperCmd(ctx context.Context, sess *Session, cmd liveHelperCmd) liveHelperResp {
+	switch cmd.Op {
+	case "put_policy":
+		return helperErrResp(sess.PutPolicy(ctx, *cmd.Policy))
+	case "put_peer_group":
+		return helperErrResp(sess.PutPeerGroup(ctx, *cmd.PeerGroup))
+	case "add_dynamic_neighbor":
+		return helperErrResp(sess.AddDynamicNeighbor(ctx, *cmd.DynamicNeighbor))
+	case "peer_statuses":
+		sts, err := sess.PeerStatuses(ctx)
+		if err != nil {
+			return liveHelperResp{Err: err.Error()}
+		}
+		return liveHelperResp{PeerStatuses: sts}
+	case "advertise_vpn":
+		return helperErrResp(sess.Advertise(ctx, *cmd.VPN))
+	case "advertise_ipv4_uc":
+		return helperErrResp(advertiseHelperIPv4Unicast(sess, cmd.Prefix, cmd.NextHop))
+	case "list_routes":
+		var uRoutes []bgp.UnicastRoute
+		var vRoutes []bgp.VPNRoute
+		err := sess.ListRoutes(cmd.Family, func(ev bgp.RouteEvent) {
+			if ev.Unicast != nil {
+				uRoutes = append(uRoutes, *ev.Unicast)
+			}
+			if ev.VPN != nil {
+				vRoutes = append(vRoutes, *ev.VPN)
+			}
+		})
+		if err != nil {
+			return liveHelperResp{Err: err.Error()}
+		}
+		return liveHelperResp{UnicastRoutes: uRoutes, VPNRoutes: vRoutes}
+	case "fib_roundtrip":
+		return helperErrResp(fibRoundTripInNetns(cmd.Prefix, cmd.NextHop))
+	default:
+		return liveHelperResp{Err: fmt.Sprintf("unknown op %q", cmd.Op)}
+	}
+}
+
+func advertiseHelperIPv4Unicast(sess *Session, prefixStr, nextHopStr string) error {
+	srv := sess.bgpServer()
+	if srv == nil {
+		return bgp.ErrSessionNotStarted
+	}
+	pfx, err := netip.ParsePrefix(prefixStr)
+	if err != nil {
+		return err
+	}
+	nlri, err := gobgppkt.NewIPAddrPrefix(pfx.Masked())
+	if err != nil {
+		return err
+	}
+	nh, err := netip.ParseAddr(nextHopStr)
+	if err != nil {
+		return err
+	}
+	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0)}
+	if nh.Is6() {
+		mp, err := gobgppkt.NewPathAttributeMpReachNLRI(gobgppkt.RF_IPv4_UC, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)
+		if err != nil {
+			return err
+		}
+		attrs = append(attrs, mp)
+	} else {
+		nhAttr, err := gobgppkt.NewPathAttributeNextHop(nh)
+		if err != nil {
+			return err
+		}
+		attrs = append(attrs, nhAttr)
+	}
+	resps, err := srv.AddPath(apiutil.AddPathRequest{
+		Paths: []*apiutil.Path{{Family: gobgppkt.RF_IPv4_UC, Nlri: nlri, Attrs: attrs}},
+	})
+	if err != nil {
+		return err
+	}
+	if len(resps) > 0 && resps[0].Error != nil {
+		return resps[0].Error
+	}
+	return nil
+}
+
+func fibRoundTripInNetns(prefixStr, nextHopStr string) error {
+	pfx, err := netip.ParsePrefix(prefixStr)
+	if err != nil {
+		return err
+	}
+	nh, err := netip.ParseAddr(nextHopStr)
+	if err != nil {
+		return err
+	}
+	inj := fib.NewKernelInjector()
+	if err := inj.Add(fib.Route{
+		Prefix:   pfx.Masked(),
+		NextHops: []fib.NextHop{{Gw: nh}},
+	}); err != nil {
+		return err
+	}
+	routes, err := inj.List()
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, r := range routes {
+		if r.Prefix == pfx.Masked() && len(r.NextHops) == 1 && r.NextHops[0].Gw == nh.WithZone("") && r.NextHops[0].Ifindex > 0 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("RTA_VIA route %s via %s not found in fib.List(): %+v", pfx, nh, routes)
+	}
+	if err := inj.Delete(pfx.Masked()); err != nil {
+		return err
+	}
+	after, err := inj.List()
+	if err != nil {
+		return err
+	}
+	for _, r := range after {
+		if r.Prefix == pfx.Masked() {
+			return fmt.Errorf("route %s still present after Delete", pfx)
+		}
+	}
+	return nil
+}
+
+func TestDecodeUnicastNextHop(t *testing.T) {
+	nlriV4, _ := gobgppkt.NewIPAddrPrefix(netip.MustParsePrefix("10.1.0.0/24"))
+	nlriV6, _ := gobgppkt.NewIPAddrPrefix(netip.MustParsePrefix("2001:db8:1::/64"))
+
+	t.Run("RFC 8950 link-local IPv6 next hop inherits PeerAddress zone", func(t *testing.T) {
+		mp, err := gobgppkt.NewPathAttributeMpReachNLRI(gobgppkt.RF_IPv4_UC, []gobgppkt.PathNLRI{{NLRI: nlriV4}}, netip.MustParseAddr("fe80::2"))
+		if err != nil {
+			t.Fatalf("NewPathAttributeMpReachNLRI: %v", err)
+		}
+		p := &apiutil.Path{
+			Family:      gobgppkt.RF_IPv4_UC,
+			Nlri:        nlriV4,
+			PeerAddress: netip.MustParseAddr("fe80::2%veth0"),
+			Attrs:       []gobgppkt.PathAttributeInterface{mp},
+		}
+		ev, ok := pathToRouteEvent(p)
+		if !ok || ev.Family != bgp.FamilyIPv4Unicast || ev.Unicast == nil {
+			t.Fatalf("pathToRouteEvent = (%+v, %v), want ipv4_unicast", ev, ok)
+		}
+		if ev.Unicast.NextHop != "fe80::2%veth0" {
+			t.Fatalf("NextHop = %q, want fe80::2%%veth0", ev.Unicast.NextHop)
+		}
+	})
+
+	t.Run("RFC 2545 unspecified global + link-local next hop falls back to LinkLocalNexthop with zone", func(t *testing.T) {
+		mp, err := gobgppkt.NewPathAttributeMpReachNLRI(gobgppkt.RF_IPv6_UC, []gobgppkt.PathNLRI{{NLRI: nlriV6}}, netip.MustParseAddr("::"))
+		if err != nil {
+			t.Fatalf("NewPathAttributeMpReachNLRI: %v", err)
+		}
+		mp.LinkLocalNexthop = netip.MustParseAddr("fe80::5")
+		p := &apiutil.Path{
+			Family:      gobgppkt.RF_IPv6_UC,
+			Nlri:        nlriV6,
+			PeerAddress: netip.MustParseAddr("fe80::5%eth1"),
+			Attrs:       []gobgppkt.PathAttributeInterface{mp},
+		}
+		if got := decodeUnicastNextHop(p); got != "fe80::5%eth1" {
+			t.Fatalf("decodeUnicastNextHop = %q, want fe80::5%%eth1", got)
+		}
+	})
+
+	t.Run("legacy IPv4 NEXT_HOP", func(t *testing.T) {
+		nh, _ := gobgppkt.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.2"))
+		p := &apiutil.Path{
+			Family:      gobgppkt.RF_IPv4_UC,
+			Nlri:        nlriV4,
+			PeerAddress: netip.MustParseAddr("192.0.2.2"),
+			Attrs:       []gobgppkt.PathAttributeInterface{nh},
+		}
+		if got := decodeUnicastNextHop(p); got != "192.0.2.2" {
+			t.Fatalf("decodeUnicastNextHop = %q, want 192.0.2.2", got)
+		}
+	})
+}
+
+func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+
+	// Nonexistent import policy on PeerGroup is rejected.
+	err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:           "pg-missing-pol",
+		ImportPolicies: []string{"does-not-exist"},
+	})
+	if !errors.Is(err, bgp.ErrPolicyNotFound) {
+		t.Fatalf("PutPeerGroup with missing policy = %v, want ErrPolicyNotFound", err)
+	}
+
+	// Open PeerGroup (no import policy, default action unspecified) blocks DynamicNeighbor without allow_open_import.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:     "pg-open",
+		Families: []bgp.Family{bgp.FamilyIPv4Unicast},
+	}); err != nil {
+		t.Fatalf("PutPeerGroup pg-open: %v", err)
+	}
+	err = s.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix:    "192.0.2.0/24",
+		PeerGroup: "pg-open",
+	})
+	if !errors.Is(err, bgp.ErrDynamicNeighborOpenImport) {
+		t.Fatalf("AddDynamicNeighbor open without flag = %v, want ErrDynamicNeighborOpenImport", err)
+	}
+
+	// Explicit allow_open_import=true succeeds and applies DefaultMaxDynamicPeers=64.
+	if err := s.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix:          "192.0.2.0/24",
+		PeerGroup:       "pg-open",
+		AllowOpenImport: true,
+	}); err != nil {
+		t.Fatalf("AddDynamicNeighbor allow_open_import: %v", err)
+	}
+	dns, err := s.ListDynamicNeighbors(ctx)
+	if err != nil || len(dns) != 1 || dns[0].MaxDynamicPeers != bgp.DefaultMaxDynamicPeers {
+		t.Fatalf("ListDynamicNeighbors = (%+v, %v), want 1 entry with default max=%d", dns, err, bgp.DefaultMaxDynamicPeers)
+	}
+
+	// Deleting PeerGroup while referenced by DynamicNeighbor fails with ErrPeerGroupInUse.
+	if err := s.DeletePeerGroup(ctx, "pg-open"); !errors.Is(err, bgp.ErrPeerGroupInUse) {
+		t.Fatalf("DeletePeerGroup in use = %v, want ErrPeerGroupInUse", err)
+	}
+
+	// Policy-protected PeerGroup allows DynamicNeighbor without allow_open_import; DeletePolicy is blocked while referenced.
+	if err := s.PutPolicy(ctx, bgp.RoutePolicy{
+		Name: "imp-safe",
+		Statements: []bgp.PolicyStatement{{
+			Name:    "accept-all",
+			Actions: bgp.PolicyActions{Disposition: bgp.RouteDispositionAccept},
+		}},
+	}); err != nil {
+		t.Fatalf("PutPolicy: %v", err)
+	}
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-safe",
+		ImportPolicies:      []string{"imp-safe"},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("PutPeerGroup pg-safe: %v", err)
+	}
+	if err := s.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix:          "198.51.100.0/24",
+		PeerGroup:       "pg-safe",
+		MaxDynamicPeers: 4,
+	}); err != nil {
+		t.Fatalf("AddDynamicNeighbor pg-safe: %v", err)
+	}
+	if err := s.DeletePolicy(ctx, "imp-safe"); !errors.Is(err, bgp.ErrPolicyInUse) {
+		t.Fatalf("DeletePolicy referenced by PeerGroup = %v, want ErrPolicyInUse", err)
+	}
+	// Updating pg-safe to strip import protection while dynamic neighbor requires it fails.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name: "pg-safe",
+	}); !errors.Is(err, bgp.ErrDynamicNeighborOpenImport) {
+		t.Fatalf("PutPeerGroup removing protection = %v, want ErrDynamicNeighborOpenImport", err)
+	}
+
+	// Clean teardown works once dynamic neighbors are deleted first.
+	if err := s.DeleteDynamicNeighbor(ctx, "198.51.100.0/24", "pg-safe"); err != nil {
+		t.Fatalf("DeleteDynamicNeighbor: %v", err)
+	}
+	if err := s.DeletePeerGroup(ctx, "pg-safe"); err != nil {
+		t.Fatalf("DeletePeerGroup pg-safe: %v", err)
+	}
+	if err := s.DeletePolicy(ctx, "imp-safe"); err != nil {
+		t.Fatalf("DeletePolicy imp-safe after pg delete: %v", err)
+	}
+
+	// DeletePeer on unknown peer/interface never panics and returns ErrPeerNotFound.
+	if err := s.DeletePeer(ctx, "veth-nonexistent"); !errors.Is(err, bgp.ErrPeerNotFound) {
+		t.Fatalf("DeletePeer unknown interface = %v, want ErrPeerNotFound", err)
+	}
+}
+
+func BenchmarkDynamicNeighborAdmission64Peers(b *testing.B) {
+	s := NewSession(zap.NewNop())
+	pfx := netip.MustParsePrefix("10.240.0.0/24")
+	rk := dynamicRangeKey{prefix: pfx.String(), peerGroup: "bench-pg"}
+	s.dynamicRanges[rk] = dynamicRangeEntry{
+		cfg: bgp.DynamicNeighborConfig{
+			Prefix:          pfx.String(),
+			PeerGroup:       "bench-pg",
+			MaxDynamicPeers: 64,
+			AllowOpenImport: true,
+		},
+		parsed: pfx,
+	}
+
+	upEvents := make([]*apiutil.WatchEventMessage_PeerEvent, 65)
+	downEvents := make([]*apiutil.WatchEventMessage_PeerEvent, 64)
+	for i := range 65 {
+		addr := netip.AddrFrom4([4]byte{10, 240, 0, byte(i + 1)})
+		upEvents[i] = &apiutil.WatchEventMessage_PeerEvent{
+			Type: apiutil.PEER_EVENT_STATE,
+			Peer: apiutil.Peer{
+				Conf: apiutil.PeerConf{PeerGroup: "bench-pg"},
+				State: apiutil.PeerState{
+					NeighborAddress: addr,
+					PeerGroup:       "bench-pg",
+					SessionState:    gobgppkt.BGP_FSM_ESTABLISHED,
+				},
+			},
+		}
+		if i < 64 {
+			downEvents[i] = &apiutil.WatchEventMessage_PeerEvent{
+				Type: apiutil.PEER_EVENT_STATE,
+				Peer: apiutil.Peer{
+					Conf: apiutil.PeerConf{PeerGroup: "bench-pg"},
+					State: apiutil.PeerState{
+						NeighborAddress: addr,
+						PeerGroup:       "bench-pg",
+						SessionState:    gobgppkt.BGP_FSM_IDLE,
+					},
+				},
+			}
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for i := range 64 {
+			if evict := s.evaluateDynamicPeerEvent(upEvents[i]); evict != "" {
+				b.Fatalf("peer %d unexpectedly evicted: %s", i, evict)
+			}
+		}
+		if evict := s.evaluateDynamicPeerEvent(upEvents[64]); evict != "10.240.0.65" {
+			b.Fatalf("65th peer evict = %q, want 10.240.0.65", evict)
+		}
+		for i := range 64 {
+			s.evaluateDynamicPeerEvent(downEvents[i])
+		}
+	}
+}
+
+func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root / CAP_NET_ADMIN for Linux netns live test")
+	}
+
+	pid := os.Getpid() % 100000
+	ns1 := fmt.Sprintf("vb-b2-ns1-%d", pid)
+	ns2 := fmt.Sprintf("vb-b2-ns2-%d", pid)
+	veth1 := fmt.Sprintf("vb2a%d", pid)
+	veth2 := fmt.Sprintf("vb2b%d", pid)
+
+	runIP(t, "netns", "add", ns1)
+	t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns1).Run() })
+	runIP(t, "netns", "add", ns2)
+	t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns2).Run() })
+
+	runIP(t, "link", "add", veth1, "type", "veth", "peer", "name", veth2)
+	runIP(t, "link", "set", veth1, "netns", ns1)
+	runIP(t, "link", "set", veth2, "netns", ns2)
+	runIP(t, "-n", ns1, "link", "set", "lo", "up")
+	runIP(t, "-n", ns2, "link", "set", "lo", "up")
+
+	// Disable IPv6 DAD on both veths so link-local addresses become non-tentative
+	// immediately while leaving the IPv6 neighbor cache completely empty to exercise
+	// ND priming in AddPeer.
+	runNetnsCmd(t, ns1, "sysctl", "-q", "-w", "net.ipv6.conf."+veth1+".accept_dad=0")
+	runNetnsCmd(t, ns2, "sysctl", "-q", "-w", "net.ipv6.conf."+veth2+".accept_dad=0")
+	runIP(t, "-n", ns1, "link", "set", veth1, "up")
+	runIP(t, "-n", ns2, "link", "set", veth2, "up")
+	// Flush neighbor tables explicitly so ND priming MUST discover the peer.
+	runIP(t, "-n", ns1, "-6", "neigh", "flush", "dev", veth1)
+	runIP(t, "-n", ns2, "-6", "neigh", "flush", "dev", veth2)
+
+	t.Run("Unnumbered_NDPrime_RTAVia_And_SafeDeleteLinkDown", func(t *testing.T) {
+		sp1 := startNetnsSpeaker(t, ns1)
+		sp2 := startNetnsSpeaker(t, ns2)
+		sp1.mustCall(t, liveHelperCmd{Op: "start", ASN: 65301, RouterID: "198.51.100.1", ListenPort: 179, DeferListen: true})
+		sp2.mustCall(t, liveHelperCmd{Op: "start", ASN: 65302, RouterID: "198.51.100.2", ListenPort: 179, DeferListen: true})
+
+		// Add unnumbered peers on fresh veth with empty neighbor cache; ND priming discovers link-local.
+		sp2.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: veth2, PeerASN: 65301, Passive: true,
+			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+		}})
+		sp2.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		sp1.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: veth1, PeerASN: 65302,
+			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+		}})
+		sp1.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		st2 := waitHelperPeerState(t, sp2, veth2, "established", 15*time.Second)
+		if st2.NeighborInterface != veth2 || !strings.HasPrefix(st2.Neighbor, "fe80::") || !strings.HasSuffix(st2.Neighbor, "%"+veth2) {
+			t.Fatalf("unexpected unnumbered peer status: %+v", st2)
+		}
+		if st2.Dynamic {
+			t.Fatalf("static unnumbered peer marked dynamic: %+v", st2)
+		}
+
+		// Advertise IPv4 prefix 10.77.0.0/24 over RFC 8950 unnumbered IPv6 link-local session.
+		sp1.mustCall(t, liveHelperCmd{Op: "advertise_ipv4_uc", Prefix: "10.77.0.0/24", NextHop: "::"})
+
+		var learned bgp.UnicastRoute
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			resp := sp2.mustCall(t, liveHelperCmd{Op: "list_routes", Family: bgp.FamilyIPv4Unicast})
+			for _, ur := range resp.UnicastRoutes {
+				if ur.Prefix == "10.77.0.0/24" {
+					learned = ur
+					break
+				}
+			}
+			if learned.Prefix != "" {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if learned.Prefix != "10.77.0.0/24" {
+			t.Fatalf("speaker 2 did not learn 10.77.0.0/24 over unnumbered session")
+		}
+		if !strings.HasPrefix(learned.NextHop, "fe80::") || !strings.HasSuffix(learned.NextHop, "%"+veth2) {
+			t.Fatalf("learned RFC 8950 next hop = %q, want zoned fe80::...%%%s", learned.NextHop, veth2)
+		}
+		if _, err := bgp.ValidateUnderlayNextHop(learned.NextHop); err != nil {
+			t.Fatalf("ValidateUnderlayNextHop(%q) failed: %v", learned.NextHop, err)
+		}
+
+		// Install learned IPv4-over-IPv6-LL route into ns2 kernel FIB via RTA_VIA, verify List & Delete.
+		sp2.mustCall(t, liveHelperCmd{Op: "fib_roundtrip", Prefix: learned.Prefix, NextHop: learned.NextHop})
+
+		// Bring link down and verify DeletePeer on unnumbered peer succeeds without panic or link-local lookup error.
+		runIP(t, "-n", ns2, "link", "set", veth2, "down")
+		sp2.mustCall(t, liveHelperCmd{Op: "delete_peer", Neighbor: veth2})
+		sp1.close()
+		sp2.close()
+		runIP(t, "-n", ns2, "link", "set", veth2, "up")
+	})
+
+	// Configure IPv4 addresses on veth1/veth2 for IPv4-transport SRv6 overlay + dynamic neighbor tests.
+	runIP(t, "-n", ns1, "addr", "add", "10.201.1.1/24", "dev", veth1)
+	runIP(t, "-n", ns2, "addr", "add", "10.201.1.2/24", "dev", veth2)
+	runIP(t, "-n", ns2, "addr", "add", "10.201.1.11/24", "dev", veth2)
+	runIP(t, "-n", ns2, "addr", "add", "10.201.1.12/24", "dev", veth2)
+	runIP(t, "-n", ns2, "addr", "add", "10.201.1.13/24", "dev", veth2)
+
+	t.Run("IPv4Transport_SRv6VPNv4Overlay_And_StrictNextHopCheck", func(t *testing.T) {
+		// ValidateIPv6NextHop MUST keep rejecting link-local for SRv6 overlays.
+		if _, err := bgp.ValidateIPv6NextHop("fe80::1"); err == nil {
+			t.Fatal("ValidateIPv6NextHop(\"fe80::1\") unexpectedly succeeded")
+		}
+		if _, err := bgp.ValidateIPv6NextHop("fe80::1%eth0"); err == nil {
+			t.Fatalf("ValidateIPv6NextHop(%q) unexpectedly succeeded", "fe80::1%eth0")
+		}
+
+		sp1 := startNetnsSpeaker(t, ns1)
+		sp2 := startNetnsSpeaker(t, ns2)
+		sp1.mustCall(t, liveHelperCmd{Op: "start", ASN: 65311, RouterID: "10.201.1.1", ListenPort: 179, DeferListen: true})
+		sp2.mustCall(t, liveHelperCmd{Op: "start", ASN: 65312, RouterID: "10.201.1.2", ListenPort: 179, DeferListen: true})
+
+		sp2.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			Neighbor: "10.201.1.1", PeerASN: 65311, LocalAddress: "10.201.1.2", Passive: true,
+			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+			Families: []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyIPv4Unicast},
+		}})
+		sp2.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		sp1.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			Neighbor: "10.201.1.2", PeerASN: 65312, LocalAddress: "10.201.1.1",
+			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+			Families: []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyIPv4Unicast},
+		}})
+		sp1.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		waitHelperPeerState(t, sp2, "10.201.1.1", "established", 10*time.Second)
+
+		sp1.mustCall(t, liveHelperCmd{Op: "advertise_vpn", VPN: &bgp.VPNRoute{
+			Family:  bgp.FamilyVPNv4,
+			Prefix:  "10.88.0.0/24",
+			RD:      "65311:100",
+			RTs:     []string{"65311:100"},
+			SRv6SID: "fd00:88:1::1",
+			NextHop: "fd00:88::1",
+		}})
+
+		var gotVPN bgp.VPNRoute
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			resp := sp2.mustCall(t, liveHelperCmd{Op: "list_routes", Family: bgp.FamilyVPNv4})
+			for _, vr := range resp.VPNRoutes {
+				if vr.Prefix == "10.88.0.0/24" {
+					gotVPN = vr
+					break
+				}
+			}
+			if gotVPN.Prefix != "" {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if gotVPN.Prefix != "10.88.0.0/24" || gotVPN.SRv6SID != "fd00:88:1::1" || gotVPN.NextHop != "fd00:88::1" {
+			t.Fatalf("received VPNv4 over IPv4 transport = %+v, want prefix=10.88.0.0/24 sid=fd00:88:1::1 nh=fd00:88::1", gotVPN)
+		}
+		sp1.close()
+		sp2.close()
+	})
+
+	t.Run("DynamicNeighbor_MaxDynamicPeers2_WatchPeerEviction_And_ImportGuard", func(t *testing.T) {
+		hub := startNetnsSpeaker(t, ns1)
+		hub.mustCall(t, liveHelperCmd{Op: "start", ASN: 65400, RouterID: "10.201.1.1", ListenPort: 179, DeferListen: true})
+
+		// Open peer group without import policy or allow_open_import MUST be rejected.
+		hub.mustCall(t, liveHelperCmd{Op: "put_peer_group", PeerGroup: &bgp.PeerGroupConfig{
+			Name:     "unsafe-pg",
+			Families: []bgp.Family{bgp.FamilyIPv4Unicast},
+		}})
+		guardResp := hub.call(t, liveHelperCmd{Op: "add_dynamic_neighbor", DynamicNeighbor: &bgp.DynamicNeighborConfig{
+			Prefix:          "10.201.1.0/24",
+			PeerGroup:       "unsafe-pg",
+			MaxDynamicPeers: 2,
+		}})
+		if guardResp.Err == "" || !strings.Contains(guardResp.Err, "allow_open_import") {
+			t.Fatalf("expected open-import guard error, got %+v", guardResp)
+		}
+
+		// Policy-protected peer group with max_dynamic_peers=2.
+		hub.mustCall(t, liveHelperCmd{Op: "put_policy", Policy: &bgp.RoutePolicy{
+			Name: "dyn-imp",
+			Statements: []bgp.PolicyStatement{{
+				Name:    "accept",
+				Actions: bgp.PolicyActions{Disposition: bgp.RouteDispositionAccept},
+			}},
+		}})
+		hub.mustCall(t, liveHelperCmd{Op: "put_peer_group", PeerGroup: &bgp.PeerGroupConfig{
+			Name:                "dyn-pg",
+			Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+			HoldTimeSec:         30,
+			KeepaliveSec:        10,
+			ImportPolicies:      []string{"dyn-imp"},
+			DefaultImportAction: bgp.RouteDispositionReject,
+		}})
+		hub.mustCall(t, liveHelperCmd{Op: "add_dynamic_neighbor", DynamicNeighbor: &bgp.DynamicNeighborConfig{
+			Prefix:          "10.201.1.0/24",
+			PeerGroup:       "dyn-pg",
+			MaxDynamicPeers: 2,
+		}})
+		hub.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		startClient := func(asn uint32, ip string) *netnsSpeaker {
+			c := startNetnsSpeaker(t, ns2)
+			c.mustCall(t, liveHelperCmd{Op: "start", ASN: asn, RouterID: ip, ListenPort: -1})
+			c.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+				Neighbor: "10.201.1.1", PeerASN: 65400, LocalAddress: ip,
+				HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+				Families: []bgp.Family{bgp.FamilyIPv4Unicast},
+			}})
+			return c
+		}
+
+		c1 := startClient(65411, "10.201.1.11")
+		c2 := startClient(65412, "10.201.1.12")
+		st1 := waitHelperPeerState(t, hub, "10.201.1.11", "established", 10*time.Second)
+		st2 := waitHelperPeerState(t, hub, "10.201.1.12", "established", 10*time.Second)
+		if !st1.Dynamic || st1.PeerGroup != "dyn-pg" || !st2.Dynamic || st2.PeerGroup != "dyn-pg" {
+			t.Fatalf("expected dynamic peers in dyn-pg: st1=%+v st2=%+v", st1, st2)
+		}
+
+		// 3rd client connects: WatchPeer eviction worker must disconnect it so hub stays <= 2.
+		c3 := startClient(65413, "10.201.1.13")
+		deadline := time.Now().Add(5 * time.Second)
+		evictedSeen := false
+		for time.Now().Before(deadline) {
+			resp := hub.mustCall(t, liveHelperCmd{Op: "peer_statuses"})
+			hasC3 := false
+			establishedDyn := 0
+			for _, st := range resp.PeerStatuses {
+				if st.Neighbor == "10.201.1.13" {
+					hasC3 = true
+				}
+				if st.Dynamic && st.SessionState == "established" {
+					establishedDyn++
+				}
+			}
+			// Wait a short moment for c3 to attempt TCP connect, then verify it is absent/evicted and cap holds.
+			c3State := c3.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: "10.201.1.1"}).PeerStatus
+			if !hasC3 && establishedDyn == 2 && c3State.Flops > 0 {
+				evictedSeen = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !evictedSeen {
+			hubSts := hub.mustCall(t, liveHelperCmd{Op: "peer_statuses"}).PeerStatuses
+			c3St := c3.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: "10.201.1.1"}).PeerStatus
+			t.Fatalf("expected 3rd dynamic client to be evicted (cap=2); hub=%+v c3=%+v", hubSts, c3St)
+		}
+
+		// Close c1: slot frees up -> c3 is now admitted and reaches ESTABLISHED!
+		c1.close()
+		waitHelperPeerState(t, hub, "10.201.1.13", "established", 15*time.Second)
+
+		c2.close()
+		c3.close()
+		hub.close()
+	})
+}
+
+func runNetnsCmd(t *testing.T, ns string, name string, args ...string) {
+	t.Helper()
+	full := append([]string{"netns", "exec", ns, name}, args...)
+	out, err := exec.Command("ip", full...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ip %v failed: %v (%s)", full, err, string(out))
+	}
+}

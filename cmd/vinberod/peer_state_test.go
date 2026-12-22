@@ -33,8 +33,18 @@ func (r *recordingBootSession) PutTcpAoKeychain(_ context.Context, kc auth.TcpAo
 	return nil
 }
 
+func (r *recordingBootSession) PutPeerGroup(_ context.Context, pg bgp.PeerGroupConfig) error {
+	r.events = append(r.events, "peer_group:"+pg.Name)
+	return nil
+}
+
 func (r *recordingBootSession) AddPeer(_ context.Context, p bgp.PeerConfig) error {
-	r.events = append(r.events, "peer:"+p.Neighbor)
+	r.events = append(r.events, "peer:"+p.Key())
+	return nil
+}
+
+func (r *recordingBootSession) AddDynamicNeighbor(_ context.Context, dn bgp.DynamicNeighborConfig) error {
+	r.events = append(r.events, "dynamic:"+dn.Prefix+"@"+dn.PeerGroup)
 	return nil
 }
 
@@ -265,4 +275,136 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 		t.Fatalf("runtimePeers mapped = %+v, want [192.0.2.22]", planMapped.runtimePeers)
 	}
 	_ = errors.New("")
+}
+
+func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "md5.key")
+	if err := os.WriteFile(keyPath, []byte("peer-group-secret-123\n"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	resMgr, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPeerGroups([]netresource.ManagedBgpPeerGroup{
+		{
+			Name:                "pg-cfg",
+			PeerASN:             65999,
+			DefaultImportAction: "reject",
+		},
+		{
+			Name:                "pg-rt",
+			PeerASN:             0,
+			Families:            []string{"ipv4_unicast", "ipv6_unicast"},
+			DefaultImportAction: "reject",
+			Auth:                &netresource.ManagedBgpPeerAuth{Mode: "md5", MD5PasswordRef: "file:" + keyPath},
+		},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPeerGroups: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPeers([]netresource.ManagedBgpPeer{
+		{
+			NeighborInterface: "eth1",
+			PeerGroup:         "pg-rt",
+			Families:          []string{"ipv4_unicast", "ipv6_unicast"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPeers: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpDynamicNeighbors([]netresource.ManagedBgpDynamicNeighbor{
+		{
+			Prefix:          "198.51.100.0/24",
+			PeerGroup:       "pg-cfg",
+			MaxDynamicPeers: 99,
+		},
+		{
+			Prefix:          "203.0.113.0/24",
+			PeerGroup:       "pg-rt",
+			MaxDynamicPeers: 16,
+		},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpDynamicNeighbors: %v", err)
+	}
+
+	cfg := &config.Config{BGP: config.BGPConfig{
+		PeerGroups: []config.BGPPeerGroupConfig{{
+			Name:                "pg-cfg",
+			PeerASN:             65010,
+			Families:            []string{"ipv4_unicast"},
+			DefaultImportAction: "reject",
+		}},
+		Peers: []config.BGPPeerConfig{{
+			NeighborInterface: "eth0",
+			PeerGroup:         "pg-cfg",
+		}},
+		DynamicNeighbors: []config.BGPDynamicNeighborConfig{{
+			Prefix:          "198.51.100.0/24",
+			PeerGroup:       "pg-cfg",
+			MaxDynamicPeers: 8,
+		}},
+	}}
+
+	plan, err := prepareBootBGPPeers(cfg, false, resMgr, fakeBootProber{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("prepareBootBGPPeers: %v", err)
+	}
+	if len(plan.configPeerGroups) != 1 || len(plan.runtimePeerGroups) != 1 {
+		t.Fatalf("peer groups: cfg=%d rt=%d, want 1/1", len(plan.configPeerGroups), len(plan.runtimePeerGroups))
+	}
+	if len(plan.configDynamicNeighbors) != 1 || len(plan.runtimeDynamicNeighbors) != 1 {
+		t.Fatalf("dynamic neighbors: cfg=%d rt=%d, want 1/1", len(plan.configDynamicNeighbors), len(plan.runtimeDynamicNeighbors))
+	}
+
+	sess := &recordingBootSession{}
+	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil); err != nil {
+		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
+	}
+
+	want := []string{
+		"peer_group:pg-cfg",
+		"peer_group:pg-rt",
+		"peer:eth0",
+		"peer:eth1",
+		"dynamic:198.51.100.0/24@pg-cfg",
+		"dynamic:203.0.113.0/24@pg-rt",
+		"listen",
+	}
+	if len(sess.events) != len(want) {
+		t.Fatalf("events = %v, want %v", sess.events, want)
+	}
+	for i := range want {
+		if sess.events[i] != want[i] {
+			t.Fatalf("event[%d] = %q, want %q (all=%v)", i, sess.events[i], want[i], sess.events)
+		}
+	}
+
+	// Verify config-owned peer group and dynamic neighbor were pruned from state.json.
+	reloaded, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload ResourceManager: %v", err)
+	}
+	if got := reloaded.RuntimeBgpPeerGroups(); len(got) != 1 || got[0].Name != "pg-rt" {
+		t.Fatalf("reloaded RuntimeBgpPeerGroups = %+v, want only pg-rt", got)
+	}
+	if got := reloaded.RuntimeBgpDynamicNeighbors(); len(got) != 1 || got[0].Prefix != "203.0.113.0/24" {
+		t.Fatalf("reloaded RuntimeBgpDynamicNeighbors = %+v, want only 203.0.113.0/24", got)
+	}
+
+	// Verify open-import dynamic neighbor fails closed during boot preflight.
+	badCfg := &config.Config{BGP: config.BGPConfig{
+		PeerGroups: []config.BGPPeerGroupConfig{{
+			Name:     "pg-open",
+			Families: []string{"ipv4_unicast"},
+		}},
+		DynamicNeighbors: []config.BGPDynamicNeighborConfig{{
+			Prefix:    "203.0.113.0/24",
+			PeerGroup: "pg-open",
+		}},
+	}}
+	if _, err := prepareBootBGPPeers(badCfg, false, nil, fakeBootProber{}, zap.NewNop()); err == nil {
+		t.Fatal("expected fail-closed preflight error for open-import dynamic neighbor")
+	}
 }

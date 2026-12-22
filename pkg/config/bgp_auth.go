@@ -63,12 +63,20 @@ func (c *BGPConfig) ValidatePeersAndAuth() error {
 }
 
 func (p *BGPPeerConfig) Validate() error {
+	if p.Neighbor != "" && p.NeighborInterface != "" {
+		return errors.New("neighbor and neighbor_interface are mutually exclusive")
+	}
 	if p.Neighbor != "" {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(p.Neighbor)); err == nil {
 			addr = addr.Unmap()
 			if addr.IsUnspecified() || addr.IsMulticast() {
 				return fmt.Errorf("neighbor %q must be a unicast IP", p.Neighbor)
 			}
+		}
+	}
+	if p.NeighborInterface != "" {
+		if err := validateConfigInterfaceName(p.NeighborInterface); err != nil {
+			return err
 		}
 	}
 	if p.RemotePort > math.MaxUint16 {

@@ -197,6 +197,9 @@ func (s *Session) DeletePolicy(ctx context.Context, name string) error {
 	if target, dir, used := s.policyReferencedByLocked(name); used {
 		return fmt.Errorf("%w: %q referenced by %s/%s", bgp.ErrPolicyInUse, name, target, dir)
 	}
+	if pg := s.policyReferencedByPeerGroup(name); pg != "" {
+		return fmt.Errorf("%w: %q referenced by peer group %q", bgp.ErrPolicyInUse, name, pg)
+	}
 	if err := srv.DeletePolicy(ctx, &gobgpapi.DeletePolicyRequest{
 		Policy:             &gobgpapi.Policy{Name: name},
 		All:                true,

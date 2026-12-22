@@ -20,9 +20,10 @@ func TestApiFamilyToVinbero(t *testing.T) {
 	}{
 		{"vpnv4", gobgppkt.RF_IPv4_VPN, bgp.FamilyVPNv4, true},
 		{"vpnv6", gobgppkt.RF_IPv6_VPN, bgp.FamilyVPNv6, true},
+		{"ipv4-uc", gobgppkt.RF_IPv4_UC, bgp.FamilyIPv4Unicast, true},
 		{"ipv6-uc", gobgppkt.RF_IPv6_UC, bgp.FamilyIPv6Unicast, true},
 		{"sr-policy-v6", gobgppkt.RF_SR_POLICY_IPv6, bgp.FamilySRPolicyIPv6, true},
-		{"ipv4-uc-unconsumed", gobgppkt.RF_IPv4_UC, "", false},
+		{"rtc-unconsumed", gobgppkt.RF_RTC_UC, "", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,8 +69,24 @@ func TestPathToRouteEvent(t *testing.T) {
 		}
 	})
 
+	t.Run("ipv4-unicast", func(t *testing.T) {
+		ev, ok := pathToRouteEvent(&apiutil.Path{Family: gobgppkt.RF_IPv4_UC})
+		if !ok {
+			t.Fatal("pathToRouteEvent returned ok=false for IPv4 unicast")
+		}
+		if ev.Family != bgp.FamilyIPv4Unicast {
+			t.Errorf("family = %q, want ipv4_unicast", ev.Family)
+		}
+		if ev.Unicast == nil {
+			t.Error("Unicast sub-struct must be populated")
+		}
+		if ev.VPN != nil {
+			t.Error("VPN must be nil for a unicast family")
+		}
+	})
+
 	t.Run("unconsumed-family-skipped", func(t *testing.T) {
-		if _, ok := pathToRouteEvent(&apiutil.Path{Family: gobgppkt.RF_IPv4_UC}); ok {
+		if _, ok := pathToRouteEvent(&apiutil.Path{Family: gobgppkt.RF_RTC_UC}); ok {
 			t.Error("pathToRouteEvent should skip families Vinbero does not consume")
 		}
 	})

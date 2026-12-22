@@ -17,12 +17,18 @@ import (
 )
 
 type bootBGPPeerPlan struct {
-	configPeers      []bgp.PeerConfig
-	runtimePeers     []bgp.PeerConfig
-	allPeers         []bgp.PeerConfig
-	configKeychains  []auth.TcpAoKeychainSpec
-	runtimeKeychains []auth.TcpAoKeychainSpec
-	allKeychains     []auth.TcpAoKeychainSpec
+	configPeers             []bgp.PeerConfig
+	runtimePeers            []bgp.PeerConfig
+	allPeers                []bgp.PeerConfig
+	configPeerGroups        []bgp.PeerGroupConfig
+	runtimePeerGroups       []bgp.PeerGroupConfig
+	allPeerGroups           []bgp.PeerGroupConfig
+	configDynamicNeighbors  []bgp.DynamicNeighborConfig
+	runtimeDynamicNeighbors []bgp.DynamicNeighborConfig
+	allDynamicNeighbors     []bgp.DynamicNeighborConfig
+	configKeychains         []auth.TcpAoKeychainSpec
+	runtimeKeychains        []auth.TcpAoKeychainSpec
+	allKeychains            []auth.TcpAoKeychainSpec
 }
 
 type bootAuthProber interface {
@@ -38,6 +44,8 @@ func (defaultBootAuthProber) ProbeTCPAO() error  { return gobgp.ProbeTCPAO() }
 type bootPeerSession interface {
 	peerListener
 	PutTcpAoKeychain(ctx context.Context, kc auth.TcpAoKeychainSpec) error
+	PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) error
+	AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighborConfig) error
 }
 
 func prepareBootBGPPeers(
@@ -58,19 +66,35 @@ func prepareBootBGPPeers(
 	if err != nil {
 		return nil, err
 	}
+	cfgPGs, err := configPeerGroupSpecs(cfg.BGP.PeerGroups)
+	if err != nil {
+		return nil, err
+	}
 	cfgPeers, err := bgpPeerConfigs(cfg, restarted)
+	if err != nil {
+		return nil, err
+	}
+	cfgDNs, err := configDynamicNeighborSpecs(cfg.BGP.DynamicNeighbors)
 	if err != nil {
 		return nil, err
 	}
 
 	var savedKCs []netresource.ManagedTcpAoKeychain
+	var savedPGs []netresource.ManagedBgpPeerGroup
 	var savedPeers []netresource.ManagedBgpPeer
+	var savedDNs []netresource.ManagedBgpDynamicNeighbor
 	if resMgr != nil {
 		savedKCs = resMgr.RuntimeTcpAoKeychains()
+		savedPGs = resMgr.RuntimeBgpPeerGroups()
 		savedPeers = resMgr.RuntimeBgpPeers()
+		savedDNs = resMgr.RuntimeBgpDynamicNeighbors()
 	}
 
 	rtKCs, keptRawKCs, prunedKCs, err := mergeRuntimeKeychains(savedKCs, cfgKCs, lg)
+	if err != nil {
+		return nil, err
+	}
+	rtPGs, keptRawPGs, prunedPGs, err := mergeRuntimePeerGroups(savedPGs, cfgPGs, lg)
 	if err != nil {
 		return nil, err
 	}
@@ -78,73 +102,108 @@ func prepareBootBGPPeers(
 	if err != nil {
 		return nil, err
 	}
+	rtDNs, keptRawDNs, prunedDNs, err := mergeRuntimeDynamicNeighbors(savedDNs, cfgDNs, lg)
+	if err != nil {
+		return nil, err
+	}
 
 	plan := &bootBGPPeerPlan{
-		configPeers:      cfgPeers,
-		runtimePeers:     rtPeers,
-		allPeers:         append(append([]bgp.PeerConfig(nil), cfgPeers...), rtPeers...),
-		configKeychains:  cfgKCs,
-		runtimeKeychains: rtKCs,
-		allKeychains:     append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
+		configPeers:             cfgPeers,
+		runtimePeers:            rtPeers,
+		allPeers:                append(append([]bgp.PeerConfig(nil), cfgPeers...), rtPeers...),
+		configPeerGroups:        cfgPGs,
+		runtimePeerGroups:       rtPGs,
+		allPeerGroups:           append(append([]bgp.PeerGroupConfig(nil), cfgPGs...), rtPGs...),
+		configDynamicNeighbors:  cfgDNs,
+		runtimeDynamicNeighbors: rtDNs,
+		allDynamicNeighbors:     append(append([]bgp.DynamicNeighborConfig(nil), cfgDNs...), rtDNs...),
+		configKeychains:         cfgKCs,
+		runtimeKeychains:        rtKCs,
+		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
 	}
 	if err := preflightBootPeerAuth(plan, prober); err != nil {
 		return nil, err
 	}
-	if resMgr != nil && prunedKCs {
-		if err := resMgr.SaveRuntimeTcpAoKeychains(keptRawKCs); err != nil {
-			return nil, fmt.Errorf("prune config-owned runtime TCP-AO keychains: %w", err)
-		}
-	}
-	if resMgr != nil && prunedPeers {
-		if err := resMgr.SaveRuntimeBgpPeers(keptRawPeers); err != nil {
-			return nil, fmt.Errorf("prune config-owned runtime BGP peers: %w", err)
-		}
+	if err := prunePromotedRuntimePeerState(resMgr, keptRawKCs, prunedKCs, keptRawPGs, prunedPGs, keptRawPeers, prunedPeers, keptRawDNs, prunedDNs); err != nil {
+		return nil, err
 	}
 	return plan, nil
 }
 
+func prunePromotedRuntimePeerState(
+	resMgr *netresource.ResourceManager,
+	keptRawKCs []netresource.ManagedTcpAoKeychain, prunedKCs bool,
+	keptRawPGs []netresource.ManagedBgpPeerGroup, prunedPGs bool,
+	keptRawPeers []netresource.ManagedBgpPeer, prunedPeers bool,
+	keptRawDNs []netresource.ManagedBgpDynamicNeighbor, prunedDNs bool,
+) error {
+	if resMgr == nil {
+		return nil
+	}
+	if prunedKCs {
+		if err := resMgr.SaveRuntimeTcpAoKeychains(keptRawKCs); err != nil {
+			return fmt.Errorf("prune config-owned runtime TCP-AO keychains: %w", err)
+		}
+	}
+	if prunedPGs {
+		if err := resMgr.SaveRuntimeBgpPeerGroups(keptRawPGs); err != nil {
+			return fmt.Errorf("prune config-owned runtime BGP peer groups: %w", err)
+		}
+	}
+	if prunedPeers {
+		if err := resMgr.SaveRuntimeBgpPeers(keptRawPeers); err != nil {
+			return fmt.Errorf("prune config-owned runtime BGP peers: %w", err)
+		}
+	}
+	if prunedDNs {
+		if err := resMgr.SaveRuntimeBgpDynamicNeighbors(keptRawDNs); err != nil {
+			return fmt.Errorf("prune config-owned runtime BGP dynamic neighbors: %w", err)
+		}
+	}
+	return nil
+}
+
 func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
-	kcIndex := make(map[string]auth.TcpAoKeychainSpec, len(plan.allKeychains))
-	needTCPAO := len(plan.allKeychains) > 0
-	for _, kc := range plan.allKeychains {
-		if err := kc.Validate(); err != nil {
-			return fmt.Errorf("boot auth preflight: %w", err)
-		}
-		for _, k := range kc.Keys {
-			sec, err := auth.ResolveTcpAoKey(k.MasterKeyRef)
-			if err != nil {
-				return fmt.Errorf("boot auth preflight keychain %q send_id=%d: %w", kc.Name, k.SendID, err)
-			}
-			sec.Zero()
-		}
-		kcIndex[kc.Name] = kc
+	kcIndex, needTCPAO, err := preflightBootKeychains(plan.allKeychains)
+	if err != nil {
+		return err
 	}
-
+	pgIndex := make(map[string]bgp.PeerGroupConfig, len(plan.allPeerGroups))
 	needMD5 := false
-	for _, p := range plan.allPeers {
-		if err := p.Auth.Validate(); err != nil {
-			return fmt.Errorf("boot auth preflight peer %s: %w", p.Neighbor, err)
+	for _, pg := range plan.allPeerGroups {
+		md5Used, aoUsed, err := preflightOnePeerAuth("peer_group "+pg.Name, pg.Auth, kcIndex)
+		if err != nil {
+			return err
 		}
-		switch p.Auth.Mode.Normalized() {
-		case auth.AuthModeMD5:
-			needMD5 = true
-			sec, err := auth.ResolveMD5(p.Auth.MD5PasswordRef)
-			if err != nil {
-				return fmt.Errorf("boot auth preflight peer %s: %w", p.Neighbor, err)
+		needMD5 = needMD5 || md5Used
+		needTCPAO = needTCPAO || aoUsed
+		pgIndex[pg.Name] = pg
+	}
+	for _, p := range plan.allPeers {
+		if p.PeerGroup != "" {
+			if _, ok := pgIndex[p.PeerGroup]; !ok {
+				return fmt.Errorf("boot auth preflight peer %s: peer_group %q not found", p.Key(), p.PeerGroup)
 			}
-			sec.Zero()
-		case auth.AuthModeTCPAO:
-			needTCPAO = true
-			kc, ok := kcIndex[p.Auth.TcpAoKeychain]
-			if !ok {
-				return fmt.Errorf("boot auth preflight peer %s: tcp-ao keychain %q not found", p.Neighbor, p.Auth.TcpAoKeychain)
-			}
-			if !kc.HasSendID(p.Auth.TcpAoSendID) {
-				return fmt.Errorf("boot auth preflight peer %s: tcp-ao keychain %q has no key with send_id %d", p.Neighbor, kc.Name, p.Auth.TcpAoSendID)
-			}
+		}
+		md5Used, aoUsed, err := preflightOnePeerAuth("peer "+p.Key(), p.Auth, kcIndex)
+		if err != nil {
+			return err
+		}
+		needMD5 = needMD5 || md5Used
+		needTCPAO = needTCPAO || aoUsed
+	}
+	for _, dn := range plan.allDynamicNeighbors {
+		pg, ok := pgIndex[dn.PeerGroup]
+		if !ok {
+			return fmt.Errorf("boot preflight dynamic neighbor %s: peer_group %q not found", dn.Prefix, dn.PeerGroup)
+		}
+		if pg.Auth.Mode.Normalized() == auth.AuthModeTCPAO {
+			return fmt.Errorf("boot preflight dynamic neighbor %s: TCP-AO peer_group %q is not supported", dn.Prefix, dn.PeerGroup)
+		}
+		if !dn.AllowOpenImport && !pg.HasImportProtection() {
+			return fmt.Errorf("boot preflight dynamic neighbor %s: %w (peer_group %q)", dn.Prefix, bgp.ErrDynamicNeighborOpenImport, dn.PeerGroup)
 		}
 	}
-
 	if needMD5 {
 		if err := prober.ProbeTCPMD5(); err != nil {
 			return fmt.Errorf("boot auth preflight: %w", err)
@@ -156,6 +215,49 @@ func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
 		}
 	}
 	return nil
+}
+
+func preflightBootKeychains(keychains []auth.TcpAoKeychainSpec) (map[string]auth.TcpAoKeychainSpec, bool, error) {
+	kcIndex := make(map[string]auth.TcpAoKeychainSpec, len(keychains))
+	for _, kc := range keychains {
+		if err := kc.Validate(); err != nil {
+			return nil, false, fmt.Errorf("boot auth preflight: %w", err)
+		}
+		for _, k := range kc.Keys {
+			sec, err := auth.ResolveTcpAoKey(k.MasterKeyRef)
+			if err != nil {
+				return nil, false, fmt.Errorf("boot auth preflight keychain %q send_id=%d: %w", kc.Name, k.SendID, err)
+			}
+			sec.Zero()
+		}
+		kcIndex[kc.Name] = kc
+	}
+	return kcIndex, len(keychains) > 0, nil
+}
+
+func preflightOnePeerAuth(label string, a auth.PeerAuth, kcIndex map[string]auth.TcpAoKeychainSpec) (needMD5, needTCPAO bool, err error) {
+	if err := a.Validate(); err != nil {
+		return false, false, fmt.Errorf("boot auth preflight %s: %w", label, err)
+	}
+	switch a.Mode.Normalized() {
+	case auth.AuthModeMD5:
+		sec, err := auth.ResolveMD5(a.MD5PasswordRef)
+		if err != nil {
+			return false, false, fmt.Errorf("boot auth preflight %s: %w", label, err)
+		}
+		sec.Zero()
+		return true, false, nil
+	case auth.AuthModeTCPAO:
+		kc, ok := kcIndex[a.TcpAoKeychain]
+		if !ok {
+			return false, false, fmt.Errorf("boot auth preflight %s: tcp-ao keychain %q not found", label, a.TcpAoKeychain)
+		}
+		if !kc.HasSendID(a.TcpAoSendID) {
+			return false, false, fmt.Errorf("boot auth preflight %s: tcp-ao keychain %q has no key with send_id %d", label, kc.Name, a.TcpAoSendID)
+		}
+		return false, true, nil
+	}
+	return false, false, nil
 }
 
 func applyBootBGPPeersThenListen(
@@ -170,12 +272,28 @@ func applyBootBGPPeersThenListen(
 			return err
 		}
 	}
-	if err := addBGPPeersThenListen(ctx, session, plan.allPeers); err != nil {
+	for _, pg := range plan.allPeerGroups {
+		if err := session.PutPeerGroup(ctx, pg); err != nil {
+			return err
+		}
+	}
+	for _, p := range plan.allPeers {
+		if err := session.AddPeer(ctx, p); err != nil {
+			return err
+		}
+	}
+	for _, dn := range plan.allDynamicNeighbors {
+		if err := session.AddDynamicNeighbor(ctx, dn); err != nil {
+			return err
+		}
+	}
+	if err := session.StartListening(ctx); err != nil {
 		return err
 	}
 	if peerSrv != nil {
 		peerSrv.SetGracefulRestart(gr)
 		peerSrv.SeedBootState(plan.configPeers, plan.runtimePeers, plan.configKeychains, plan.runtimeKeychains)
+		peerSrv.SeedPeerGroupBootState(plan.configPeerGroups, plan.runtimePeerGroups, plan.configDynamicNeighbors, plan.runtimeDynamicNeighbors)
 	}
 	return nil
 }
@@ -247,29 +365,222 @@ func mergeRuntimeKeychains(saved []netresource.ManagedTcpAoKeychain, cfgKCs []au
 }
 
 func mergeRuntimePeers(saved []netresource.ManagedBgpPeer, cfgPeers []bgp.PeerConfig, gr *bgp.GracefulRestart, lg *zap.Logger) ([]bgp.PeerConfig, []netresource.ManagedBgpPeer, bool, error) {
-	cfgNeighbors := make(map[string]struct{}, len(cfgPeers))
+	cfgKeys := make(map[string]struct{}, len(cfgPeers))
 	for _, p := range cfgPeers {
-		cfgNeighbors[canonicalBootAddr(p.Neighbor)] = struct{}{}
+		cfgKeys[p.Key()] = struct{}{}
 	}
 	out := make([]bgp.PeerConfig, 0, len(saved))
 	kept := make([]netresource.ManagedBgpPeer, 0, len(saved))
 	pruned := false
 	for i, rec := range saved {
-		key := canonicalBootAddr(rec.Neighbor)
-		if _, owned := cfgNeighbors[key]; owned {
+		key := managedPeerKey(rec)
+		if _, owned := cfgKeys[key]; owned {
 			lg.Warn("BGP peer is declared in config; pruning saved runtime entry", zap.String("neighbor", key))
 			pruned = true
 			continue
 		}
 		pc, err := managedToPeerConfig(rec, gr)
 		if err != nil {
-			return nil, nil, false, fmt.Errorf("runtime_bgp_peers[%d] (%q): %w", i, rec.Neighbor, err)
+			return nil, nil, false, fmt.Errorf("runtime_bgp_peers[%d] (%q): %w", i, key, err)
 		}
-		rec.Neighbor = pc.Neighbor
+		if pc.NeighborInterface == "" {
+			rec.Neighbor = pc.Neighbor
+		} else {
+			rec.Neighbor = ""
+			rec.NeighborInterface = pc.NeighborInterface
+		}
 		out = append(out, pc)
 		kept = append(kept, rec)
 	}
 	return out, kept, pruned, nil
+}
+
+func managedPeerKey(rec netresource.ManagedBgpPeer) string {
+	if iface := strings.TrimSpace(rec.NeighborInterface); iface != "" {
+		return iface
+	}
+	return canonicalBootAddr(rec.Neighbor)
+}
+
+func configPeerGroupSpecs(in []config.BGPPeerGroupConfig) ([]bgp.PeerGroupConfig, error) {
+	out := make([]bgp.PeerGroupConfig, 0, len(in))
+	for i, pg := range in {
+		families, err := parseBootFamilies(pg.Families)
+		if err != nil {
+			return nil, fmt.Errorf("bgp.peer_groups[%d] (%s): %w", i, pg.Name, err)
+		}
+		peerAuth, err := configPeerAuth(pg.Auth)
+		if err != nil {
+			return nil, fmt.Errorf("bgp.peer_groups[%d] (%s) auth: %w", i, pg.Name, err)
+		}
+		norm, err := (bgp.PeerGroupConfig{
+			Name:                pg.Name,
+			PeerASN:             pg.PeerASN,
+			Description:         pg.Description,
+			LocalAddress:        pg.LocalAddress,
+			HoldTimeSec:         pg.HoldTimeSec,
+			KeepaliveSec:        pg.KeepaliveSec,
+			ConnectRetrySec:     pg.ConnectRetrySec,
+			Families:            families,
+			EbgpMultihop:        uint8(pg.EbgpMultihop),
+			AddPathsReceive:     pg.AddPathsReceive,
+			Passive:             pg.Passive,
+			Auth:                peerAuth,
+			Bfd:                 configPeerBfd(pg.Bfd),
+			ImportPolicies:      pg.ImportPolicies,
+			ExportPolicies:      pg.ExportPolicies,
+			DefaultImportAction: bgp.RouteDisposition(pg.DefaultImportAction),
+			DefaultExportAction: bgp.RouteDisposition(pg.DefaultExportAction),
+		}).Normalize()
+		if err != nil {
+			return nil, fmt.Errorf("bgp.peer_groups[%d]: %w", i, err)
+		}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+func configDynamicNeighborSpecs(in []config.BGPDynamicNeighborConfig) ([]bgp.DynamicNeighborConfig, error) {
+	out := make([]bgp.DynamicNeighborConfig, 0, len(in))
+	for i, dn := range in {
+		norm, err := (bgp.DynamicNeighborConfig{
+			Prefix:          dn.Prefix,
+			PeerGroup:       dn.PeerGroup,
+			MaxDynamicPeers: dn.MaxDynamicPeers,
+			AllowOpenImport: dn.AllowOpenImport,
+		}).Normalize()
+		if err != nil {
+			return nil, fmt.Errorf("bgp.dynamic_neighbors[%d]: %w", i, err)
+		}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+func mergeRuntimePeerGroups(saved []netresource.ManagedBgpPeerGroup, cfgPGs []bgp.PeerGroupConfig, lg *zap.Logger) ([]bgp.PeerGroupConfig, []netresource.ManagedBgpPeerGroup, bool, error) {
+	cfgNames := make(map[string]struct{}, len(cfgPGs))
+	for _, pg := range cfgPGs {
+		cfgNames[pg.Name] = struct{}{}
+	}
+	out := make([]bgp.PeerGroupConfig, 0, len(saved))
+	kept := make([]netresource.ManagedBgpPeerGroup, 0, len(saved))
+	pruned := false
+	for i, rec := range saved {
+		if _, owned := cfgNames[rec.Name]; owned {
+			lg.Warn("BGP peer group is declared in config; pruning saved runtime entry", zap.String("peer_group", rec.Name))
+			pruned = true
+			continue
+		}
+		pg, err := managedToPeerGroupConfig(rec)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("runtime_bgp_peer_groups[%d] (%q): %w", i, rec.Name, err)
+		}
+		out = append(out, pg)
+		kept = append(kept, rec)
+	}
+	return out, kept, pruned, nil
+}
+
+func mergeRuntimeDynamicNeighbors(saved []netresource.ManagedBgpDynamicNeighbor, cfgDNs []bgp.DynamicNeighborConfig, lg *zap.Logger) ([]bgp.DynamicNeighborConfig, []netresource.ManagedBgpDynamicNeighbor, bool, error) {
+	cfgPrefixes := make(map[string]struct{}, len(cfgDNs))
+	for _, dn := range cfgDNs {
+		cfgPrefixes[dn.Prefix] = struct{}{}
+	}
+	out := make([]bgp.DynamicNeighborConfig, 0, len(saved))
+	kept := make([]netresource.ManagedBgpDynamicNeighbor, 0, len(saved))
+	pruned := false
+	for i, rec := range saved {
+		norm, err := (bgp.DynamicNeighborConfig{
+			Prefix:          rec.Prefix,
+			PeerGroup:       rec.PeerGroup,
+			MaxDynamicPeers: rec.MaxDynamicPeers,
+			AllowOpenImport: rec.AllowOpenImport,
+		}).Normalize()
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("runtime_bgp_dynamic_neighbors[%d] (%q): %w", i, rec.Prefix, err)
+		}
+		if _, owned := cfgPrefixes[norm.Prefix]; owned {
+			lg.Warn("BGP dynamic neighbor is declared in config; pruning saved runtime entry", zap.String("prefix", norm.Prefix))
+			pruned = true
+			continue
+		}
+		rec.Prefix = norm.Prefix
+		out = append(out, norm)
+		kept = append(kept, rec)
+	}
+	return out, kept, pruned, nil
+}
+
+func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup) (bgp.PeerGroupConfig, error) {
+	families, err := parseBootFamilies(rec.Families)
+	if err != nil {
+		return bgp.PeerGroupConfig{}, err
+	}
+	peerAuth, err := managedPeerAuthToSpec(rec.Auth)
+	if err != nil {
+		return bgp.PeerGroupConfig{}, err
+	}
+	var bfdCfg *bgp.BfdPeerConfig
+	if rec.Bfd != nil && rec.Bfd.Enabled {
+		bfdCfg = &bgp.BfdPeerConfig{
+			Enabled:    true,
+			MinTxMs:    rec.Bfd.MinTxMs,
+			MinRxMs:    rec.Bfd.MinRxMs,
+			Multiplier: rec.Bfd.Multiplier,
+			Multihop:   rec.Bfd.Multihop,
+		}
+	}
+	return (bgp.PeerGroupConfig{
+		Name:                rec.Name,
+		PeerASN:             rec.PeerASN,
+		Description:         rec.Description,
+		LocalAddress:        rec.LocalAddress,
+		HoldTimeSec:         rec.HoldTimeSec,
+		KeepaliveSec:        rec.KeepaliveSec,
+		ConnectRetrySec:     rec.ConnectRetrySec,
+		Families:            families,
+		EbgpMultihop:        rec.EbgpMultihop,
+		AddPathsReceive:     rec.AddPathsReceive,
+		Passive:             rec.Passive,
+		Auth:                peerAuth,
+		Bfd:                 bfdCfg,
+		ImportPolicies:      rec.ImportPolicies,
+		ExportPolicies:      rec.ExportPolicies,
+		DefaultImportAction: bgp.RouteDisposition(rec.DefaultImportAction),
+		DefaultExportAction: bgp.RouteDisposition(rec.DefaultExportAction),
+	}).Normalize()
+}
+
+func parseBootFamilies(in []string) ([]bgp.Family, error) {
+	out := make([]bgp.Family, 0, len(in))
+	for _, f := range in {
+		fam, err := bgp.ParseFamily(f)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fam)
+	}
+	return out, nil
+}
+
+func managedPeerAuthToSpec(in *netresource.ManagedBgpPeerAuth) (auth.PeerAuth, error) {
+	if in == nil {
+		return auth.PeerAuth{Mode: auth.AuthModeNone}, nil
+	}
+	mode, err := auth.ParseAuthMode(in.Mode)
+	if err != nil {
+		return auth.PeerAuth{}, err
+	}
+	pa := auth.PeerAuth{
+		Mode:           mode,
+		MD5PasswordRef: auth.AuthRef(in.MD5PasswordRef),
+		TcpAoKeychain:  in.TcpAoKeychain,
+		TcpAoSendID:    in.TcpAoSendID,
+	}
+	if err := pa.Validate(); err != nil {
+		return auth.PeerAuth{}, err
+	}
+	return pa, nil
 }
 
 func managedToKeychainSpec(rec netresource.ManagedTcpAoKeychain) (auth.TcpAoKeychainSpec, error) {
@@ -299,37 +610,32 @@ func managedToKeychainSpec(rec netresource.ManagedTcpAoKeychain) (auth.TcpAoKeyc
 }
 
 func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart) (bgp.PeerConfig, error) {
-	addr, err := netip.ParseAddr(strings.TrimSpace(rec.Neighbor))
+	rawNeighbor := strings.TrimSpace(rec.Neighbor)
+	iface := strings.TrimSpace(rec.NeighborInterface)
+	if (rawNeighbor == "") == (iface == "") {
+		return bgp.PeerConfig{}, fmt.Errorf("exactly one of neighbor or neighbor_interface must be set")
+	}
+	var neighbor string
+	if rawNeighbor != "" {
+		addr, err := netip.ParseAddr(rawNeighbor)
+		if err != nil {
+			return bgp.PeerConfig{}, fmt.Errorf("invalid neighbor: %w", err)
+		}
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsMulticast() {
+			return bgp.PeerConfig{}, fmt.Errorf("invalid neighbor %q: must be a unicast IP", rec.Neighbor)
+		}
+		neighbor = addr.String()
+	} else if err := bgp.ValidateInterfaceName(iface); err != nil {
+		return bgp.PeerConfig{}, err
+	}
+	families, err := parseBootFamilies(rec.Families)
 	if err != nil {
-		return bgp.PeerConfig{}, fmt.Errorf("invalid neighbor: %w", err)
+		return bgp.PeerConfig{}, err
 	}
-	addr = addr.Unmap()
-	if addr.IsUnspecified() || addr.IsMulticast() {
-		return bgp.PeerConfig{}, fmt.Errorf("invalid neighbor %q: must be a unicast IP", rec.Neighbor)
-	}
-	families := make([]bgp.Family, 0, len(rec.Families))
-	for _, f := range rec.Families {
-		fam, err := bgp.ParseFamily(f)
-		if err != nil {
-			return bgp.PeerConfig{}, err
-		}
-		families = append(families, fam)
-	}
-	peerAuth := auth.PeerAuth{Mode: auth.AuthModeNone}
-	if rec.Auth != nil {
-		mode, err := auth.ParseAuthMode(rec.Auth.Mode)
-		if err != nil {
-			return bgp.PeerConfig{}, err
-		}
-		peerAuth = auth.PeerAuth{
-			Mode:           mode,
-			MD5PasswordRef: auth.AuthRef(rec.Auth.MD5PasswordRef),
-			TcpAoKeychain:  rec.Auth.TcpAoKeychain,
-			TcpAoSendID:    rec.Auth.TcpAoSendID,
-		}
-		if err := peerAuth.Validate(); err != nil {
-			return bgp.PeerConfig{}, err
-		}
+	peerAuth, err := managedPeerAuthToSpec(rec.Auth)
+	if err != nil {
+		return bgp.PeerConfig{}, err
 	}
 	var bfdCfg *bgp.BfdPeerConfig
 	if rec.Bfd != nil && rec.Bfd.Enabled {
@@ -342,22 +648,24 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 		}
 	}
 	return bgp.PeerConfig{
-		Neighbor:        addr.String(),
-		PeerASN:         rec.PeerASN,
-		Description:     rec.Description,
-		LocalAddress:    rec.LocalAddress,
-		RemotePort:      rec.RemotePort,
-		HoldTimeSec:     rec.HoldTimeSec,
-		KeepaliveSec:    rec.KeepaliveSec,
-		ConnectRetrySec: rec.ConnectRetrySec,
-		Families:        families,
-		Passive:         rec.Passive,
-		AddPathsReceive: rec.AddPathsReceive,
-		EbgpMultihop:    rec.EbgpMultihop,
-		AdminDown:       rec.AdminDown,
-		GracefulRestart: gr,
-		Auth:            peerAuth,
-		Bfd:             bfdCfg,
+		Neighbor:          neighbor,
+		NeighborInterface: iface,
+		PeerGroup:         strings.TrimSpace(rec.PeerGroup),
+		PeerASN:           rec.PeerASN,
+		Description:       rec.Description,
+		LocalAddress:      rec.LocalAddress,
+		RemotePort:        rec.RemotePort,
+		HoldTimeSec:       rec.HoldTimeSec,
+		KeepaliveSec:      rec.KeepaliveSec,
+		ConnectRetrySec:   rec.ConnectRetrySec,
+		Families:          families,
+		Passive:           rec.Passive,
+		AddPathsReceive:   rec.AddPathsReceive,
+		EbgpMultihop:      rec.EbgpMultihop,
+		AdminDown:         rec.AdminDown,
+		GracefulRestart:   gr,
+		Auth:              peerAuth,
+		Bfd:               bfdCfg,
 	}, nil
 }
 

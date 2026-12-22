@@ -56,10 +56,35 @@ func TestBgpPeerCLICommands(t *testing.T) {
 		procedure: vinberov1connect.BgpPeerServiceBfdStatusProcedure,
 		resp:      &v1.BfdStatusResponse{},
 	}
+	pgPut := &rpc[v1.PeerGroupPutRequest, v1.PeerGroupPutResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerGroupPutProcedure,
+		resp:      &v1.PeerGroupPutResponse{PeerGroup: &v1.BgpPeerGroupConfig{Name: "leaves"}},
+	}
+	pgDelete := &rpc[v1.PeerGroupDeleteRequest, v1.PeerGroupDeleteResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerGroupDeleteProcedure,
+		resp:      &v1.PeerGroupDeleteResponse{},
+	}
+	pgList := &rpc[v1.PeerGroupListRequest, v1.PeerGroupListResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerGroupListProcedure,
+		resp:      &v1.PeerGroupListResponse{},
+	}
+	dnAdd := &rpc[v1.DynamicNeighborAddRequest, v1.DynamicNeighborAddResponse]{
+		procedure: vinberov1connect.BgpPeerServiceDynamicNeighborAddProcedure,
+		resp:      &v1.DynamicNeighborAddResponse{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{Prefix: "10.0.0.0/24", PeerGroup: "leaves", MaxDynamicPeers: 32}},
+	}
+	dnDelete := &rpc[v1.DynamicNeighborDeleteRequest, v1.DynamicNeighborDeleteResponse]{
+		procedure: vinberov1connect.BgpPeerServiceDynamicNeighborDeleteProcedure,
+		resp:      &v1.DynamicNeighborDeleteResponse{},
+	}
+	dnList := &rpc[v1.DynamicNeighborListRequest, v1.DynamicNeighborListResponse]{
+		procedure: vinberov1connect.BgpPeerServiceDynamicNeighborListProcedure,
+		resp:      &v1.DynamicNeighborListResponse{},
+	}
 
 	checkRequests(t, []fakeRPC{
 		peerAdd, peerUpdate, peerDelete, peerGet, peerList, peerReset, peerEnable, peerDisable,
 		aoPut, aoDelete, aoList, bfdStatus,
+		pgPut, pgDelete, pgList, dnAdd, dnDelete, dnList,
 	}, []requestCase{
 		{
 			name: "peer add md5 + bfd",
@@ -209,6 +234,96 @@ func TestBgpPeerCLICommands(t *testing.T) {
 			args: []string{"bgp", "bfd", "status"},
 			rpc:  bfdStatus,
 			want: &v1.BfdStatusRequest{},
+		},
+		{
+			name: "peer add unnumbered with peer group",
+			args: []string{
+				"bgp", "peer", "add",
+				"--interface", "eth1", "--peer-group", "leaves",
+				"--families", "ipv4_unicast,ipv6_unicast",
+			},
+			rpc: peerAdd,
+			want: &v1.PeerAddRequest{
+				Peer: &v1.BgpPeerConfig{
+					NeighborInterface: "eth1",
+					PeerGroup:         "leaves",
+					HoldTimeSec:       90,
+					KeepaliveSec:      30,
+					ConnectRetrySec:   5,
+					Families:          []string{"ipv4_unicast", "ipv6_unicast"},
+					Auth:              &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+				},
+			},
+		},
+		{
+			name: "peer delete via --interface alias",
+			args: []string{"bgp", "peer", "delete", "--interface", "eth1"},
+			rpc:  peerDelete,
+			want: &v1.PeerDeleteRequest{Neighbor: "eth1"},
+		},
+		{
+			name: "peer-group put",
+			args: []string{
+				"bgp", "peer-group", "put",
+				"--name", "leaves", "--peer-asn", "65100",
+				"--families", "ipv4_unicast,ipv6_unicast",
+				"--import-policies", "allow-leaf", "--default-import-action", "reject",
+			},
+			rpc: pgPut,
+			want: &v1.PeerGroupPutRequest{
+				PeerGroup: &v1.BgpPeerGroupConfig{
+					Name:                "leaves",
+					PeerAsn:             65100,
+					HoldTimeSec:         90,
+					KeepaliveSec:        30,
+					ConnectRetrySec:     5,
+					Families:            []string{"ipv4_unicast", "ipv6_unicast"},
+					Auth:                &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+					ImportPolicies:      []string{"allow-leaf"},
+					DefaultImportAction: "reject",
+				},
+			},
+		},
+		{
+			name: "peer-group delete",
+			args: []string{"bgp", "peer-group", "delete", "--name", "leaves"},
+			rpc:  pgDelete,
+			want: &v1.PeerGroupDeleteRequest{Name: "leaves"},
+		},
+		{
+			name: "peer-group list",
+			args: []string{"bgp", "peer-group", "list"},
+			rpc:  pgList,
+			want: &v1.PeerGroupListRequest{},
+		},
+		{
+			name: "dynamic-neighbor add",
+			args: []string{
+				"bgp", "dynamic-neighbor", "add",
+				"--prefix", "10.0.0.0/24", "--peer-group", "leaves",
+				"--max-dynamic-peers", "32", "--allow-open-import",
+			},
+			rpc: dnAdd,
+			want: &v1.DynamicNeighborAddRequest{
+				DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+					Prefix:          "10.0.0.0/24",
+					PeerGroup:       "leaves",
+					MaxDynamicPeers: 32,
+					AllowOpenImport: true,
+				},
+			},
+		},
+		{
+			name: "dynamic-neighbor delete",
+			args: []string{"bgp", "dynamic-neighbor", "delete", "--prefix", "10.0.0.0/24", "--peer-group", "leaves"},
+			rpc:  dnDelete,
+			want: &v1.DynamicNeighborDeleteRequest{Prefix: "10.0.0.0/24", PeerGroup: "leaves"},
+		},
+		{
+			name: "dynamic-neighbor list",
+			args: []string{"bgp", "dynamic-neighbor", "list"},
+			rpc:  dnList,
+			want: &v1.DynamicNeighborListRequest{},
 		},
 	})
 }

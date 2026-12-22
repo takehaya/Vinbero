@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -1403,35 +1404,51 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 	gr := buildBootGR(cfg, restarted)
 	peers := make([]bgp.PeerConfig, 0, len(cfg.BGP.Peers))
 	for _, p := range cfg.BGP.Peers {
+		label := p.Neighbor
+		if label == "" {
+			label = p.NeighborInterface
+		}
+		if (strings.TrimSpace(p.Neighbor) == "") == (strings.TrimSpace(p.NeighborInterface) == "") {
+			return nil, fmt.Errorf("peer %q: exactly one of neighbor or neighbor_interface must be set", label)
+		}
 		families := make([]bgp.Family, 0, len(p.Families))
 		for _, f := range p.Families {
 			fam, err := bgp.ParseFamily(f)
 			if err != nil {
-				return nil, fmt.Errorf("peer %s: %w", p.Neighbor, err)
+				return nil, fmt.Errorf("peer %s: %w", label, err)
 			}
 			families = append(families, fam)
 		}
 		peerAuth, err := configPeerAuth(p.Auth)
 		if err != nil {
-			return nil, fmt.Errorf("peer %s auth: %w", p.Neighbor, err)
+			return nil, fmt.Errorf("peer %s auth: %w", label, err)
+		}
+		neighbor := ""
+		iface := strings.TrimSpace(p.NeighborInterface)
+		if iface == "" {
+			neighbor = canonicalBootAddr(p.Neighbor)
+		} else if err := bgp.ValidateInterfaceName(iface); err != nil {
+			return nil, fmt.Errorf("peer %s: %w", label, err)
 		}
 		peers = append(peers, bgp.PeerConfig{
-			Neighbor:        canonicalBootAddr(p.Neighbor),
-			PeerASN:         p.PeerASN,
-			Description:     p.Description,
-			LocalAddress:    p.LocalAddress,
-			RemotePort:      uint16(p.RemotePort),
-			HoldTimeSec:     p.HoldTimeSec,
-			KeepaliveSec:    p.KeepaliveSec,
-			Families:        families,
-			Passive:         p.Passive,
-			ConnectRetrySec: p.ConnectRetrySec,
-			AddPathsReceive: p.AddPathsReceive,
-			EbgpMultihop:    uint8(p.EbgpMultihop),
-			AdminDown:       p.AdminDown,
-			GracefulRestart: gr,
-			Auth:            peerAuth,
-			Bfd:             configPeerBfd(p.Bfd),
+			Neighbor:          neighbor,
+			NeighborInterface: iface,
+			PeerGroup:         strings.TrimSpace(p.PeerGroup),
+			PeerASN:           p.PeerASN,
+			Description:       p.Description,
+			LocalAddress:      p.LocalAddress,
+			RemotePort:        uint16(p.RemotePort),
+			HoldTimeSec:       p.HoldTimeSec,
+			KeepaliveSec:      p.KeepaliveSec,
+			Families:          families,
+			Passive:           p.Passive,
+			ConnectRetrySec:   p.ConnectRetrySec,
+			AddPathsReceive:   p.AddPathsReceive,
+			EbgpMultihop:      uint8(p.EbgpMultihop),
+			AdminDown:         p.AdminDown,
+			GracefulRestart:   gr,
+			Auth:              peerAuth,
+			Bfd:               configPeerBfd(p.Bfd),
 		})
 	}
 	return peers, nil
@@ -1462,7 +1479,7 @@ func warnPassiveGracefulRestart(peers []bgp.PeerConfig, lg *zap.Logger) {
 		lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+
 			"and some helpers do not connect while they wait for a restarting peer, so the session can stay down "+
 			"until the Restart Time is over",
-			zap.String("neighbor", p.Neighbor),
+			zap.String("neighbor", p.Key()),
 			zap.Uint32("restart_time_sec", p.GracefulRestart.RestartTimeSec))
 	}
 }
