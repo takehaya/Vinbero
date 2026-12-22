@@ -399,6 +399,9 @@ func (p *policyErrorProg) SetIngressVrf(m map[bpf.IngressACKey]uint32) error {
 
 func (p *policyErrorProg) SetIngressPolicy(bool, bool, uint8) error { return p.err }
 
+func (p *policyErrorProg) SetIrbGateways(map[bpf.BdIrbGwKey]bpf.BdIrbGwVal) error { return nil }
+func (p *policyErrorProg) SetIrbPolicy(bool) error                                { return nil }
+
 // A failed policy write fails the reconcile after the AC map was written.
 func TestManager_ReconcilePolicyWriteFailure(t *testing.T) {
 	m := NewManager()

@@ -73,14 +73,18 @@ static __always_inline int fdb_flood_from_ac(
 // bpf_tail_call instruction in try_l2_headend below restores delivery.
 // Root cause is not yet pinned down — verifier register-state merge / JIT
 // dispatch / per-CPU bpf_redirect_info aliasing are all suspects.
+#define L2_RESULT_NO_CIRCUIT (-1)
+#define L2_RESULT_IRB_ROUTE  (-2)
+
 static __always_inline struct headend_entry *try_bd_peer_lookup(
     struct xdp_md *ctx,
     struct headend_entry *l2_entry,
     __u16 vlan_id,
-    int *out_action)
+    int *out_action,
+    __u32 *out_irb_vrf_id)
 {
     if (l2_entry->bd_id == 0) {
-        *out_action = -1;
+        *out_action = L2_RESULT_NO_CIRCUIT;
         return NULL;
     }
 
@@ -100,6 +104,16 @@ static __always_inline struct headend_entry *try_bd_peer_lookup(
 
     if (eth->h_dest[0] & 0x01) {
         *out_action = fdb_flood_from_ac(ctx, bd_id, bum_mode, vlan_id);
+        return NULL;
+    }
+
+    // Symmetric IRB: unicast frame to the BD's Anycast GW MAC transitions into
+    // the L3 headend pipeline under gw->l3_vrf_id (after source MAC learning
+    // and broadcast/multicast flooding so ARP/ND still flood normally).
+    const struct bd_irb_gw_val *gw = irb_gw_lookup(bd_id, eth->h_dest);
+    if (gw) {
+        *out_irb_vrf_id = gw->l3_vrf_id;
+        *out_action = L2_RESULT_IRB_ROUTE;
         return NULL;
     }
 
@@ -135,20 +149,22 @@ static __noinline int try_l2_headend(
     struct xdp_md *ctx,
     __u32 ifindex,
     __u16 vlan_id,
-    __u64 pkt_len)
+    __u64 pkt_len,
+    __u32 *out_irb_vrf_id)
 {
     struct headend_l2_key l2_key = { .ifindex = ifindex, .vlan_id = vlan_id };
     struct headend_entry *l2_entry = bpf_map_lookup_elem(&headend_l2_map, &l2_key);
     if (!headend_should_encaps_l2_any(l2_entry))
-        return -1;
+        return L2_RESULT_NO_CIRCUIT;
 
     int bd_action = XDP_PASS;
-    struct headend_entry *encap = try_bd_peer_lookup(ctx, l2_entry, vlan_id, &bd_action);
+    struct headend_entry *encap = try_bd_peer_lookup(
+        ctx, l2_entry, vlan_id, &bd_action, out_irb_vrf_id);
     if (!encap) {
-        if (bd_action == -1)
+        if (bd_action == L2_RESULT_NO_CIRCUIT)
             encap = l2_entry; // no-BD path: encap with the local L2 entry
         else
-            return bd_action; // BUM / pass / etc. handled by the lookup helper
+            return bd_action; // IRB handoff / BUM / pass / drop
     }
 
     // EVPN aliasing: a bd_peer that fronts a multi-homed segment carries an

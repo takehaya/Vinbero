@@ -136,6 +136,9 @@ type (
 	MupUplinkV6Key   = BpfMupUplinkV6Key
 	IngressACKey     = BpfIngressAcKey
 	IngressPolicy    = BpfIngressPolicy
+	IrbPolicy        = BpfIrbPolicy
+	BdIrbGwKey       = BpfBdIrbGwKey
+	BdIrbGwVal       = BpfBdIrbGwVal
 	EcmpGroupInfo    = BpfEcmpGroupInfo
 	EcmpPathKey      = BpfEcmpPathKey
 
@@ -2572,6 +2575,73 @@ func (m *MapOperations) SetIngressPolicy(enabled, defaultDeny bool, denyAction u
 	return nil
 }
 
+// ===== Symmetric EVPN IRB =====
+
+// SetIrbGateways replaces bd_irb_gw_map ({bd_id, mac} -> {l3_vrf_id, svi_ifindex})
+// all-or-nothing using snapshot-and-rollback so partial failures keep the prior state.
+func (m *MapOperations) SetIrbGateways(gateways map[BdIrbGwKey]BdIrbGwVal) error {
+	old := make(map[BdIrbGwKey]BdIrbGwVal)
+	var key BdIrbGwKey
+	var val BdIrbGwVal
+	iter := m.objs.BdIrbGwMap.Iterate()
+	for iter.Next(&key, &val) {
+		old[key] = val
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("failed to iterate bd irb gw map: %w", err)
+	}
+
+	var touched []BdIrbGwKey
+	rollback := func() {
+		for _, k := range touched {
+			k := k
+			if v, had := old[k]; had {
+				v := v
+				_ = m.objs.BdIrbGwMap.Put(&k, &v)
+			} else {
+				_ = deleteMapKey(m.objs.BdIrbGwMap, &k)
+			}
+		}
+	}
+
+	for k, v := range gateways {
+		k, v := k, v
+		if prev, had := old[k]; had && prev == v {
+			continue
+		}
+		if err := m.objs.BdIrbGwMap.Put(&k, &v); err != nil {
+			rollback()
+			return fmt.Errorf("failed to put bd irb gw entry: %w", err)
+		}
+		touched = append(touched, k)
+	}
+	for k := range old {
+		if _, keep := gateways[k]; keep {
+			continue
+		}
+		k := k
+		if err := deleteMapKey(m.objs.BdIrbGwMap, &k); err != nil {
+			rollback()
+			return fmt.Errorf("failed to delete bd irb gw entry: %w", err)
+		}
+		touched = append(touched, k)
+	}
+	return nil
+}
+
+// SetIrbPolicy writes the global IRB gate (index 0).
+func (m *MapOperations) SetIrbPolicy(enabled bool) error {
+	var key uint32
+	var pol IrbPolicy
+	if enabled {
+		pol.Enabled = 1
+	}
+	if err := m.objs.IrbPolicyMap.Put(&key, &pol); err != nil {
+		return fmt.Errorf("failed to put irb policy: %w", err)
+	}
+	return nil
+}
+
 // ===== Headend V6 Map Operations =====
 
 // CreateHeadendV6 adds a headend v6 entry in the global VRF. owner is
@@ -4504,6 +4574,8 @@ func (m *MapOperations) GetSharedReadOnlyMaps() map[string]*ebpf.Map {
 		"tailcall_ctx_map":    m.objs.TailcallCtxMap,
 		"ingress_vrf_map":     m.objs.IngressVrfMap,
 		"ingress_policy_map":  m.objs.IngressPolicyMap,
+		"irb_policy_map":      m.objs.IrbPolicyMap,
+		"bd_irb_gw_map":       m.objs.BdIrbGwMap,
 		"ecmp_group_map":      m.objs.EcmpGroupMap,
 		"ecmp_path_map":       m.objs.EcmpPathMap,
 		// Written by the userspace prober only; the data plane and plugins
@@ -4575,6 +4647,8 @@ func SharedReadOnlyMapNames() []string {
 		"tailcall_ctx_map",
 		"ingress_vrf_map",
 		"ingress_policy_map",
+		"irb_policy_map",
+		"bd_irb_gw_map",
 		"ecmp_group_map",
 		"ecmp_path_map",
 		"ecmp_live_map",

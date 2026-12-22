@@ -34,6 +34,18 @@ type BpfBdConfig struct {
 	Pad     [3]uint8
 }
 
+type BpfBdIrbGwKey struct {
+	_    structs.HostLayout
+	BdId uint16
+	Mac  [6]uint8
+}
+
+type BpfBdIrbGwVal struct {
+	_          structs.HostLayout
+	L3VrfId    uint32
+	SviIfindex uint32
+}
+
 type BpfBdLocalEsiVal struct {
 	_   structs.HostLayout
 	Esi [10]uint8
@@ -246,6 +258,12 @@ type BpfIngressPolicy struct {
 	Pad         uint8
 }
 
+type BpfIrbPolicy struct {
+	_       structs.HostLayout
+	Enabled uint8
+	Pad     [3]uint8
+}
+
 type BpfLpmKeyV6 struct {
 	_         structs.HostLayout
 	Prefixlen uint32
@@ -329,7 +347,7 @@ type BpfTailcallCtx struct {
 	DispatchType uint8
 	InnerProto   uint8
 	Slot         uint8
-	Pad          uint8
+	IrbRouted    uint8
 	SvcVlanId    uint16
 	VrfId        uint32
 	FlowHash     uint32
@@ -436,6 +454,7 @@ type BpfMapSpecs struct {
 	AuxOwnerMap            *ebpf.MapSpec `ebpf:"aux_owner_map"`
 	BdConfigMap            *ebpf.MapSpec `ebpf:"bd_config_map"`
 	BdFloodSlotsMap        *ebpf.MapSpec `ebpf:"bd_flood_slots_map"`
+	BdIrbGwMap             *ebpf.MapSpec `ebpf:"bd_irb_gw_map"`
 	BdLocalEsiMap          *ebpf.MapSpec `ebpf:"bd_local_esi_map"`
 	BdPeerL2ExtMap         *ebpf.MapSpec `ebpf:"bd_peer_l2_ext_map"`
 	BdPeerMap              *ebpf.MapSpec `ebpf:"bd_peer_map"`
@@ -473,6 +492,7 @@ type BpfMapSpecs struct {
 	HeadendV6Progs         *ebpf.MapSpec `ebpf:"headend_v6_progs"`
 	IngressPolicyMap       *ebpf.MapSpec `ebpf:"ingress_policy_map"`
 	IngressVrfMap          *ebpf.MapSpec `ebpf:"ingress_vrf_map"`
+	IrbPolicyMap           *ebpf.MapSpec `ebpf:"irb_policy_map"`
 	MupUplinkV4Map         *ebpf.MapSpec `ebpf:"mup_uplink_v4_map"`
 	MupUplinkV4OwnerMap    *ebpf.MapSpec `ebpf:"mup_uplink_v4_owner_map"`
 	MupUplinkV6Map         *ebpf.MapSpec `ebpf:"mup_uplink_v6_map"`
@@ -531,6 +551,7 @@ type BpfMaps struct {
 	AuxOwnerMap            *ebpf.Map `ebpf:"aux_owner_map"`
 	BdConfigMap            *ebpf.Map `ebpf:"bd_config_map"`
 	BdFloodSlotsMap        *ebpf.Map `ebpf:"bd_flood_slots_map"`
+	BdIrbGwMap             *ebpf.Map `ebpf:"bd_irb_gw_map"`
 	BdLocalEsiMap          *ebpf.Map `ebpf:"bd_local_esi_map"`
 	BdPeerL2ExtMap         *ebpf.Map `ebpf:"bd_peer_l2_ext_map"`
 	BdPeerMap              *ebpf.Map `ebpf:"bd_peer_map"`
@@ -568,6 +589,7 @@ type BpfMaps struct {
 	HeadendV6Progs         *ebpf.Map `ebpf:"headend_v6_progs"`
 	IngressPolicyMap       *ebpf.Map `ebpf:"ingress_policy_map"`
 	IngressVrfMap          *ebpf.Map `ebpf:"ingress_vrf_map"`
+	IrbPolicyMap           *ebpf.Map `ebpf:"irb_policy_map"`
 	MupUplinkV4Map         *ebpf.Map `ebpf:"mup_uplink_v4_map"`
 	MupUplinkV4OwnerMap    *ebpf.Map `ebpf:"mup_uplink_v4_owner_map"`
 	MupUplinkV6Map         *ebpf.Map `ebpf:"mup_uplink_v6_map"`
@@ -596,6 +618,7 @@ func (m *BpfMaps) Close() error {
 		m.AuxOwnerMap,
 		m.BdConfigMap,
 		m.BdFloodSlotsMap,
+		m.BdIrbGwMap,
 		m.BdLocalEsiMap,
 		m.BdPeerL2ExtMap,
 		m.BdPeerMap,
@@ -633,6 +656,7 @@ func (m *BpfMaps) Close() error {
 		m.HeadendV6Progs,
 		m.IngressPolicyMap,
 		m.IngressVrfMap,
+		m.IrbPolicyMap,
 		m.MupUplinkV4Map,
 		m.MupUplinkV4OwnerMap,
 		m.MupUplinkV6Map,

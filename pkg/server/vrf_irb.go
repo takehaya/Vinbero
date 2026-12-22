@@ -1,0 +1,167 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"connectrpc.com/connect"
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/vrf"
+)
+
+// VrfIrbAttach attaches Symmetric EVPN IRB to a VRF's bridge facet (SVI),
+// configures the bridge via IRBOps, and reconciles bd_irb_gw_map + irb_policy_map.
+func (s *VrfServer) VrfIrbAttach(
+	_ context.Context,
+	req *connect.Request[v1.VrfIrbAttachRequest],
+) (*connect.Response[v1.VrfIrbAttachResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vrfName := req.Msg.GetVrfName()
+	in := req.Msg.GetIrb()
+	if vrfName == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("vrf_name is required"))
+	}
+	if in == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("irb is required"))
+	}
+	if s.irbs == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("IRB operations are not configured"))
+	}
+
+	var prevIRB *vrf.IRB
+	var bridgeName string
+	if cur, ok := s.mgr.Get(vrfName); ok {
+		if cur.IRB != nil {
+			cp := *cur.IRB
+			prevIRB = &cp
+		}
+		if cur.Bridge != nil {
+			bridgeName = cur.Bridge.Name
+		}
+	}
+
+	attached, err := s.mgr.AttachIRB(vrfName, vrf.IRB{
+		L3VRF:       in.GetL3Vrf(),
+		AnycastMAC:  in.GetAnycastMac(),
+		AnycastIPv4: in.GetAnycastIpv4(),
+		AnycastIPv6: in.GetAnycastIpv6(),
+	}, s.irbs)
+	if err != nil {
+		return nil, mapIRBAttachError(err)
+	}
+	if bridgeName == "" && attached.Bridge != nil {
+		bridgeName = attached.Bridge.Name
+	}
+
+	undo := func() error {
+		if prevIRB == nil {
+			s.mgr.RemoveIRB(vrfName)
+			return s.irbs.TeardownIRB(bridgeName)
+		}
+		if err := s.irbs.ConfigureIRB(bridgeName, prevIRB.L3VRF, prevIRB.AnycastMAC, prevIRB.AnycastIPv4, prevIRB.AnycastIPv6, vrfName); err != nil {
+			return err
+		}
+		_, err := s.mgr.SetIRB(vrfName, *prevIRB)
+		return err
+	}
+	if err := s.reconcileOrRollback(undo); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	if cur, ok := s.mgr.Get(vrfName); ok {
+		attached = cur
+	}
+	return connect.NewResponse(&v1.VrfIrbAttachResponse{Vrf: vrfToProto(attached)}), nil
+}
+
+// VrfIrbDetach removes Symmetric EVPN IRB from a VRF's bridge facet:
+// removes the XDP gateway entry first, then tears down the bridge SVI.
+func (s *VrfServer) VrfIrbDetach(
+	_ context.Context,
+	req *connect.Request[v1.VrfIrbDetachRequest],
+) (*connect.Response[v1.VrfIrbDetachResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vrfName := req.Msg.GetVrfName()
+	if vrfName == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("vrf_name is required"))
+	}
+	if s.irbs == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("IRB operations are not configured"))
+	}
+	v, ok := s.mgr.Get(vrfName)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("unknown VRF %q", vrfName))
+	}
+	if v.IRB == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("vrf %q carries no IRB facet", vrfName))
+	}
+	if v.Bridge == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("vrf %q carries no bridge facet", vrfName))
+	}
+
+	prevIRB := *v.IRB
+	bridgeName := v.Bridge.Name
+	s.mgr.RemoveIRB(vrfName)
+	undo := func() error {
+		_, err := s.mgr.SetIRB(vrfName, prevIRB)
+		return err
+	}
+	if err := s.reconcileOrRollback(undo); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	if err := s.irbs.TeardownIRB(bridgeName); err != nil {
+		if _, rerr := s.mgr.SetIRB(vrfName, prevIRB); rerr == nil {
+			_ = s.reconcile()
+		}
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("teardown IRB on bridge %s: %w", bridgeName, err))
+	}
+	return connect.NewResponse(&v1.VrfIrbDetachResponse{}), nil
+}
+
+// VrfIrbList returns all attached Symmetric EVPN IRB facets sorted by VRF name.
+func (s *VrfServer) VrfIrbList(
+	_ context.Context,
+	_ *connect.Request[v1.VrfIrbListRequest],
+) (*connect.Response[v1.VrfIrbListResponse], error) {
+	vrfs := s.mgr.List()
+	entries := make([]*v1.VrfIrbEntry, 0)
+	for _, v := range vrfs {
+		if v.IRB == nil || v.Bridge == nil {
+			continue
+		}
+		l3ID, _ := s.mgr.IDForName(v.IRB.L3VRF)
+		entries = append(entries, &v1.VrfIrbEntry{
+			VrfName:    v.Name,
+			BridgeName: v.Bridge.Name,
+			BdId:       uint32(v.Bridge.BdID),
+			SviIfindex: v.Bridge.Ifindex,
+			L3VrfId:    l3ID,
+			Irb: &v1.VrfIrb{
+				L3Vrf:       v.IRB.L3VRF,
+				AnycastMac:  v.IRB.AnycastMAC,
+				AnycastIpv4: v.IRB.AnycastIPv4,
+				AnycastIpv6: v.IRB.AnycastIPv6,
+			},
+		})
+	}
+	return connect.NewResponse(&v1.VrfIrbListResponse{Irbs: entries}), nil
+}
+
+func mapIRBAttachError(err error) error {
+	switch {
+	case errors.Is(err, vrf.ErrUnknownVRF), errors.Is(err, vrf.ErrIRBL3VRFNotFound):
+		return connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, vrf.ErrIRBNoBridge), errors.Is(err, vrf.ErrIRBL3VRFNoDevice):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, vrf.ErrIRBConflict):
+		return connect.NewError(connect.CodeAlreadyExists, err)
+	case errors.Is(err, vrf.ErrIRBConfigure):
+		return connect.NewError(connect.CodeInternal, err)
+	default:
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
+}

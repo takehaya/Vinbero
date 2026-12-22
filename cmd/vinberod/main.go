@@ -1586,7 +1586,10 @@ func seedAndLoadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, resMgr *netresourc
 	if err := seedVrfBridges(resMgr, mgr, cfg, lg); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
-	if err := loadVRFs(cfg, mgr, resMgr, resMgr, lg); err != nil {
+	if err := seedVrfIRBs(resMgr, mgr); err != nil {
+		return fmt.Errorf("vrf: %w", err)
+	}
+	if err := loadVRFs(cfg, mgr, resMgr, resMgr, resMgr, lg); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
 	return restoreVRFPolicy(cfg, mgr, resMgr, lg)
@@ -1882,7 +1885,7 @@ func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vr
 // access circuits. restoreVRFs programs the data-plane maps afterwards, where
 // a config-declared interface that does not resolve is fatal (surfaced at
 // startup, not silently dropped).
-func loadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, lg *zap.Logger) error {
+func loadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, irbOps vrf.IRBOps, lg *zap.Logger) error {
 	var action uint8
 	switch cfg.DenyAction {
 	case "", "drop":
@@ -1895,6 +1898,21 @@ func loadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf
 	mgr.SetPolicy(vrf.Policy{DefaultDeny: cfg.DefaultDeny, DenyAction: action})
 	for _, v := range cfg.Entries {
 		if err := loadVRFEntry(v, mgr, dev, br, lg); err != nil {
+			return err
+		}
+	}
+	// Attach config IRB facets in a second pass after all VRF devices and bridges
+	// exist so YAML entry ordering (e.g. EVI before its L3 VRF) does not matter.
+	for _, v := range cfg.Entries {
+		if v.IRB == nil {
+			continue
+		}
+		if _, err := mgr.AttachIRB(v.Name, vrf.IRB{
+			L3VRF:       v.IRB.L3VRF,
+			AnycastMAC:  v.IRB.AnycastMAC,
+			AnycastIPv4: v.IRB.AnycastIPv4,
+			AnycastIPv6: v.IRB.AnycastIPv6,
+		}, irbOps); err != nil {
 			return err
 		}
 	}
@@ -1975,6 +1993,35 @@ func seedVrfBridges(resMgr *netresource.ResourceManager, mgr *vrf.Manager, cfgVR
 			Ifindex: mb.Ifindex,
 		}); err != nil {
 			return fmt.Errorf("seed bridge %q from state: %w (fix the entry in the netresource state file, settings.state_path, and restart)", mb.Name, err)
+		}
+	}
+	return nil
+}
+
+// seedVrfIRBs mirrors persisted ManagedIRB records into the VRF manager after
+// both VRF devices and bridges have been seeded.
+func seedVrfIRBs(resMgr *netresource.ResourceManager, mgr *vrf.Manager) error {
+	if resMgr == nil {
+		return nil
+	}
+	bridgeOwner := make(map[string]string)
+	for _, v := range mgr.List() {
+		if v.Bridge != nil {
+			bridgeOwner[v.Bridge.Name] = v.Name
+		}
+	}
+	for _, mirb := range resMgr.ListIRBs() {
+		owner := mirb.OwnerVRF
+		if owner == "" {
+			owner = bridgeOwner[mirb.BridgeName]
+		}
+		if _, err := mgr.SetIRB(owner, vrf.IRB{
+			L3VRF:       mirb.L3VRF,
+			AnycastMAC:  mirb.AnycastMAC,
+			AnycastIPv4: mirb.AnycastIPv4,
+			AnycastIPv6: mirb.AnycastIPv6,
+		}); err != nil {
+			return fmt.Errorf("seed irb for bridge %q from state: %w (fix the entry in the netresource state file, settings.state_path, and restart)", mirb.BridgeName, err)
 		}
 	}
 	return nil

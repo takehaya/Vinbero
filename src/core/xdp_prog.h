@@ -635,4 +635,29 @@ struct bd_local_esi_val {
     __u8 _pad[6];
 } __attribute__((packed));
 
+// Global IRB policy (single entry, index 0). enabled gates the IRB gateway
+// lookup so bridge domains without IRB bypass the hash lookup.
+struct irb_policy {
+    __u8 enabled;
+    __u8 _pad[3];
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct irb_policy) == 4, "irb_policy must be 4 bytes");
+
+// Key for bd_irb_gw_map: Bridge Domain ID + Anycast Gateway MAC.
+struct bd_irb_gw_key {
+    __u16 bd_id;
+    __u8 mac[ETH_ALEN];
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct bd_irb_gw_key) == 8, "bd_irb_gw_key must be 8 bytes");
+
+// Value for bd_irb_gw_map: target L3 VRF ID and SVI (bridge) ifindex.
+struct bd_irb_gw_val {
+    __u32 l3_vrf_id;
+    __u32 svi_ifindex;
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct bd_irb_gw_val) == 8, "bd_irb_gw_val must be 8 bytes");
+
 #endif // XDP_PROG_H

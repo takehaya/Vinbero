@@ -472,6 +472,7 @@ func (s *Server) Setup() {
 	}
 	s.vrfBgpMgr.VRF().SetLogger(s.logger)
 	vrfServer := NewVrfServer(s.vrfBgpMgr.VRF(), s.mapOps, s.resMgr, s.mapOps, s.vrfBgpMgr, s.resMgr, s.fdbWatcher, s.evpnCoord, s.evpnReplay, vrfMu, grantLease)
+	vrfServer.SetIRBOps(s.resMgr)
 	vrfServer.SetLogger(s.logger)
 	vrfServer.SetL2CircuitPorts(s.mapOps.HeadendL2Ports)
 	if checker, ok := s.devices.(interface{ AttachedIfindex(string) (uint32, bool) }); ok {
