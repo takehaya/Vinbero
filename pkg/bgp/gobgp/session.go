@@ -332,6 +332,16 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	return nil
 }
 
+func (s *Session) lookupAPIPeer(ctx context.Context, srv *gobgpsrv.BgpServer, canonAddr string) *gobgpapi.Peer {
+	var found *gobgpapi.Peer
+	_ = srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{Address: canonAddr}, func(p *gobgpapi.Peer) {
+		if found == nil {
+			found = p
+		}
+	})
+	return found
+}
+
 // UpdatePeer updates an existing neighbor's configuration. Non-disruptive
 // fields (description, timers, BFD, TCP-AO preferred send key) apply in place
 // without dropping the TCP session.
@@ -340,8 +350,20 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	if srv == nil {
 		return bgp.UpdatePeerResult{}, bgp.ErrSessionNotStarted
 	}
+	canon := canonicalPeerAddr(p.Neighbor)
+	existing := s.lookupAPIPeer(ctx, srv, canon)
+
 	var resp *gobgpapi.UpdatePeerResponse
 	if err := withAPIPeer(p, func(peer *gobgpapi.Peer) error {
+		// GoBGP's EnablePeer/DisablePeer mutate FSM admin state without
+		// updating Conf.AdminDown, so passing the desired AdminDown into
+		// UpdatePeer can trigger a false-positive session teardown when
+		// Conf.AdminDown differs from live FSM state. Keep Conf.AdminDown
+		// equal to GoBGP's stored config during UpdatePeer and reconcile any
+		// live admin-state delta via EnablePeer/DisablePeer below.
+		if existing != nil && existing.GetConf() != nil {
+			peer.Conf.AdminDown = existing.GetConf().GetAdminDown()
+		}
 		var uerr error
 		resp, uerr = srv.UpdatePeer(ctx, &gobgpapi.UpdatePeerRequest{
 			Peer:          peer,
@@ -351,6 +373,9 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	}); err != nil {
 		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", p.Neighbor, err)
 	}
+	if err := reconcilePeerAdminState(ctx, srv, canon, s.lookupAPIPeer(ctx, srv, canon), p.AdminDown); err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s admin state: %w", p.Neighbor, err)
+	}
 	s.setPeerDescription(p.Neighbor, p.Description)
 	s.logger.Info("BGP peer updated",
 		zap.String("neighbor", p.Neighbor),
@@ -358,6 +383,21 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		zap.Bool("needs_soft_reset_in", resp.GetNeedsSoftResetIn()),
 	)
 	return bgp.UpdatePeerResult{NeedsSoftResetIn: resp.GetNeedsSoftResetIn()}, nil
+}
+
+func reconcilePeerAdminState(ctx context.Context, srv *gobgpsrv.BgpServer, canon string, existing *gobgpapi.Peer, wantDown bool) error {
+	if existing == nil || existing.GetState() == nil {
+		return nil
+	}
+	adminState := existing.GetState().GetAdminState()
+	liveDown := adminState == gobgpapi.PeerState_ADMIN_STATE_DOWN || adminState == gobgpapi.PeerState_ADMIN_STATE_PFX_CT
+	if wantDown && !liveDown {
+		return srv.DisablePeer(ctx, &gobgpapi.DisablePeerRequest{Address: canon})
+	}
+	if !wantDown && liveDown {
+		return srv.EnablePeer(ctx, &gobgpapi.EnablePeerRequest{Address: canon})
+	}
+	return nil
 }
 
 func (s *Session) ResetPeer(ctx context.Context, neighbor string, dir bgp.ResetDirection, communication string) error {

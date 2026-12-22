@@ -48,10 +48,11 @@ func (c *BGPConfig) ValidatePeersAndAuth() error {
 		if err := kc.Validate(); err != nil {
 			return fmt.Errorf("bgp.tcp_ao_keychains[%d]: %w", i, err)
 		}
-		if _, dup := keychains[kc.Name]; dup {
-			return fmt.Errorf("bgp.tcp_ao_keychains[%d]: duplicate keychain %q", i, kc.Name)
+		name := strings.TrimSpace(kc.Name)
+		if _, dup := keychains[name]; dup {
+			return fmt.Errorf("bgp.tcp_ao_keychains[%d]: duplicate keychain %q", i, name)
 		}
-		keychains[kc.Name] = kc
+		keychains[name] = kc
 	}
 	for i, p := range c.Peers {
 		if err := p.Validate(); err != nil {

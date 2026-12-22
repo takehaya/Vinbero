@@ -186,6 +186,25 @@ func TestBgpPeerCLICommands(t *testing.T) {
 			want: &v1.TcpAoKeychainListRequest{},
 		},
 		{
+			name: "peer add derives keepalive from hold-time when keepalive omitted",
+			args: []string{
+				"bgp", "peer", "add",
+				"--neighbor", "2001:db8::9", "--peer-asn", "65009",
+				"--hold-time", "3",
+			},
+			rpc: peerAdd,
+			want: &v1.PeerAddRequest{
+				Peer: &v1.BgpPeerConfig{
+					Neighbor:        "2001:db8::9",
+					PeerAsn:         65009,
+					HoldTimeSec:     3,
+					KeepaliveSec:    1,
+					ConnectRetrySec: 5,
+					Auth:            &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+				},
+			},
+		},
+		{
 			name: "bfd status",
 			args: []string{"bgp", "bfd", "status"},
 			rpc:  bfdStatus,

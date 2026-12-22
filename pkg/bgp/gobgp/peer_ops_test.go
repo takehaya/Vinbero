@@ -201,6 +201,40 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 	if _, err := s1.GetPeer(ctx, "127.0.0.1"); !errors.Is(err, bgp.ErrPeerNotFound) {
 		t.Fatalf("GetPeer after delete: err=%v, want ErrPeerNotFound", err)
 	}
+
+	// Peer added with AdminDown=true, enabled via EnablePeer, then updated
+	// (description-only, AdminDown=false) must stay established with zero flops.
+	p1Down := p1
+	p1Down.AdminDown = true
+	p1Down.Description = "started-down"
+	if err := s1.AddPeer(ctx, p1Down); err != nil {
+		t.Fatalf("s1.AddPeer(AdminDown=true): %v", err)
+	}
+	if err := s1.EnablePeer(ctx, "127.0.0.1"); err != nil {
+		t.Fatalf("s1.EnablePeer: %v", err)
+	}
+	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
+	preUpd, err := s1.GetPeer(ctx, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("GetPeer before hitless update: %v", err)
+	}
+	p1Up := p1Down
+	p1Up.AdminDown = false
+	p1Up.Description = "enabled-updated-desc"
+	if _, err := s1.UpdatePeer(ctx, p1Up, false); err != nil {
+		t.Fatalf("UpdatePeer after EnablePeer: %v", err)
+	}
+	postUpd, err := s1.GetPeer(ctx, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("GetPeer after hitless update: %v", err)
+	}
+	if postUpd.SessionState != "established" || postUpd.Flops != preUpd.Flops || postUpd.AdminDown {
+		t.Fatalf("description-only UpdatePeer after EnablePeer bounced session: state=%s flops=%d (before=%d) adminDown=%v",
+			postUpd.SessionState, postUpd.Flops, preUpd.Flops, postUpd.AdminDown)
+	}
+	if err := s1.DeletePeer(ctx, "127.0.0.1"); err != nil {
+		t.Fatalf("DeletePeer final: %v", err)
+	}
 }
 
 func TestAuth_ProbeTCPMD5AndTCPAO(t *testing.T) {

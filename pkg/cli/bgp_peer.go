@@ -116,6 +116,9 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.IsSet("hold-time") && !c.IsSet("keepalive") {
+		keepalive = holdTime / 3
+	}
 	connectRetry, err := uint32Flag(c, "connect-retry")
 	if err != nil {
 		return nil, err

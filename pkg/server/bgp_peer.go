@@ -763,6 +763,8 @@ func normalizePeerTimers(hold, keepalive, connectRetry uint32) (uint32, uint32, 
 	if hold == 0 && keepalive == 0 {
 		hold = 90
 		keepalive = 30
+	} else if hold > 0 && keepalive == 0 {
+		keepalive = hold / 3
 	}
 	if connectRetry == 0 {
 		connectRetry = 5
