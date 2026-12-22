@@ -248,6 +248,12 @@ func TestRoutePolicyNormalize_ConditionsAndActions(t *testing.T) {
 		{"ext_community add ipv6 ending with ::", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:2001:db8:::100"}}},
 		}}}},
+		{"ext_community add expanded ipv6 canonicalizing to trailing ::", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:2001:db8:0:0:0:0:0:0:100"}}},
+		}}}},
+		{"ext_community add expanded ipv6 canonicalizing to leading ::", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:0:0:0:0:0:0:0:1:100"}}},
+		}}}},
 		{"large_community add non-numeric", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{LargeCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"65001:.*:1"}}},
 		}}}},

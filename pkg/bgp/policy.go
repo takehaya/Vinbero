@@ -982,8 +982,12 @@ func validateExtCommunityAdminLocal(full, val string) error {
 	}
 	admin, local := val[:idx], val[idx+1:]
 	if addr, err := netip.ParseAddr(admin); err == nil && addr.Zone() == "" && !addr.Is4In6() {
-		if addr.Is6() && (!isHexASCII(admin[0]) || !isHexASCII(admin[len(admin)-1])) {
-			return fmt.Errorf("invalid ext_community %q: IPv6 address must start and end with a hex digit", full)
+		if addr.Is6() {
+			canon := addr.String()
+			if !isHexASCII(admin[0]) || !isHexASCII(admin[len(admin)-1]) ||
+				!isHexASCII(canon[0]) || !isHexASCII(canon[len(canon)-1]) {
+				return fmt.Errorf("invalid ext_community %q: IPv6 address must start and end with a hex digit", full)
+			}
 		}
 		if _, err := strconv.ParseUint(local, 10, 16); err != nil {
 			return fmt.Errorf("invalid ext_community %q: local admin must fit uint16", full)
