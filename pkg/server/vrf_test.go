@@ -213,11 +213,12 @@ func (f *fakeBindings) Get(name string) (vrfbgp.Binding, bool) {
 // fakeServerBridgeOps records bridge create/delete calls into the shared
 // event log so ordering against the FDB registrar is assertable.
 type fakeServerBridgeOps struct {
-	ifindexes map[string]uint32
-	deleteErr error
-	memberErr error
-	events    *[]string
-	members   map[string][]string // the record, by bridge
+	ifindexes         map[string]uint32
+	deleteErr         error
+	deleteDropsRecord bool // DeleteBridge removes the in-memory record before returning deleteErr
+	memberErr         error
+	events            *[]string
+	members           map[string][]string // the record, by bridge
 	// runtime and runtimeErr answer EnslavedRuntimeMembers.
 	runtime    map[string][]string
 	runtimeErr error
@@ -254,6 +255,9 @@ func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]stri
 
 func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
 	if f.deleteErr != nil {
+		if f.deleteDropsRecord {
+			delete(f.members, name)
+		}
 		return f.deleteErr
 	}
 	*f.events = append(*f.events, "delete:"+name)
@@ -272,7 +276,9 @@ func (f *fakeServerBridgeOps) AddBridgeMember(bridge, member string) error {
 
 func (f *fakeServerBridgeOps) RemoveBridgeMember(bridge, member string) error {
 	*f.events = append(*f.events, "member-remove:"+bridge+":"+member)
-	f.members[bridge] = slices.DeleteFunc(f.members[bridge], func(n string) bool { return n == member })
+	if members, ok := f.members[bridge]; ok {
+		f.members[bridge] = slices.DeleteFunc(members, func(n string) bool { return n == member })
+	}
 	return nil
 }
 
@@ -1240,6 +1246,48 @@ func TestVrfServer_BridgeDetach(t *testing.T) {
 	}
 	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "ghost"})); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Errorf("unknown vrf: code = %v, want NotFound", connect.CodeOf(err))
+	}
+}
+
+// If DeleteBridge drops the device and in-memory record but fails to persist,
+// VrfBridgeDetach leaves the bridge facet on the server. A subsequent
+// VrfBridgeMemberRemove succeeds and must update both its response and VrfShow.
+func TestVrfServer_BridgeMemberRemoveAfterUnsavedDetach(t *testing.T) {
+	s, bridges, _, _, _ := newTestVrfServerBridge(nil)
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100",
+		Bridge:  &v1.Bridge{Name: "br100", BdId: 100, Members: []string{"eth1", "eth2"}},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	bridges.deleteErr = errors.New("persist state after deleting bridge br100: no space left on device")
+	bridges.deleteDropsRecord = true
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("VrfBridgeDetach persist failure: code = %v, want Internal", connect.CodeOf(err))
+	}
+
+	rmResp, err := s.VrfBridgeMemberRemove(context.Background(), connect.NewRequest(&v1.VrfBridgeMemberRemoveRequest{
+		VrfName: "evi-100", InterfaceName: "eth1",
+	}))
+	if err != nil {
+		t.Fatalf("VrfBridgeMemberRemove: %v", err)
+	}
+	if got := rmResp.Msg.GetVrf().GetBridge().GetMembers(); !slices.Equal(got, []string{"eth2"}) {
+		t.Errorf("VrfBridgeMemberRemove members = %v, want [eth2]", got)
+	}
+
+	showResp, err := s.VrfShow(context.Background(), connect.NewRequest(&v1.VrfShowRequest{}))
+	if err != nil {
+		t.Fatalf("VrfShow: %v", err)
+	}
+	var gotShow []string
+	for _, v := range showResp.Msg.GetVrfs() {
+		if v.GetName() == "evi-100" {
+			gotShow = v.GetBridge().GetMembers()
+		}
+	}
+	if !slices.Equal(gotShow, []string{"eth2"}) {
+		t.Errorf("VrfShow members = %v, want [eth2]", gotShow)
 	}
 }
 

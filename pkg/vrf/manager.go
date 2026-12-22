@@ -1004,6 +1004,10 @@ func (m *Manager) syncMembers(rec MemberRecorder) {
 	vrfs, bridges := rec.RecordedMembers()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.applyRecordedMembersLocked(vrfs, bridges)
+}
+
+func (m *Manager) applyRecordedMembersLocked(vrfs, bridges map[string][]string) {
 	for _, v := range m.byName {
 		if v.Device != nil {
 			if members, ok := vrfs[v.Name]; ok {
@@ -1089,9 +1093,15 @@ func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error
 
 // synced is syncMembers followed by a copy of the VRF.
 func (m *Manager) synced(name string, rec MemberRecorder) VRF {
-	m.syncMembers(rec)
-	v, _ := m.Get(name)
-	return v
+	vrfs, bridges := rec.RecordedMembers()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.applyRecordedMembersLocked(vrfs, bridges)
+	v, ok := m.byName[name]
+	if !ok {
+		return VRF{}
+	}
+	return v.clone()
 }
 
 // BridgeOps is the kernel mechanics + persistence surface the bridge facet is
@@ -1282,10 +1292,27 @@ func (m *Manager) changeBridgeMember(name, member string, add bool, ops BridgeOp
 		m.syncMembers(ops)
 		return VRF{}, fmt.Errorf("vrf %q: remove bridge member: %w", name, err)
 	}
-	if v = m.synced(name, ops); v.Bridge == nil {
+	vrfs, bridges := ops.RecordedMembers()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.applyRecordedMembersLocked(vrfs, bridges)
+	cur, ok := m.byName[name]
+	if !ok || cur.Bridge == nil {
 		return VRF{}, fmt.Errorf("vrf %q lost its bridge facet during the member change", name)
 	}
-	return v, nil
+	if _, recorded := bridges[cur.Bridge.Name]; !recorded && cur.Bridge.Name == v.Bridge.Name {
+		// DeleteBridge removes the bridge record in memory before persisting;
+		// if that save fails, the facet remains and a later member remove
+		// succeeds without a record for syncMembers to read. Apply the
+		// change directly so the response and VrfShow reflect it.
+		switch has := slices.Contains(cur.Bridge.Members, member); {
+		case add && !has:
+			cur.Bridge.Members = append(slices.Clone(cur.Bridge.Members), member)
+		case !add && has:
+			cur.Bridge.Members = slices.DeleteFunc(slices.Clone(cur.Bridge.Members), func(n string) bool { return n == member })
+		}
+	}
+	return cur.clone(), nil
 }
 
 // RemoveBridge clears the L2 facet and reports whether one was attached

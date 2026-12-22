@@ -17,10 +17,13 @@ var (
 
 // sharedPort is a port with the member lists that name it.
 type sharedPort struct {
-	name  string
-	link  netlink.Link // nil when the port is not on the host
-	err   error        // the lookup failed
-	lists []memberList
+	name        string
+	link        netlink.Link // nil when the port is not on the host
+	err         error        // the first lookup error among this port's names
+	errName     string       // the name whose lookup returned err
+	errDevice   string       // the device that recorded errName
+	declaredErr bool         // a declared member's lookup failed
+	lists       []memberList
 }
 
 // settleSharedMembersLocked leaves every port in the records of one device. A
@@ -34,15 +37,17 @@ type sharedPort struct {
 // member. Either way a warning names both devices. A failed lookup of a
 // shared port or its master is an error, not a port or master that is gone:
 // the choice is for good. So is one of any declared member, which may be
-// another record's port under an altname. A runtime member's is not: it must
-// not block the boot, and is never taken from another master. Called by
-// Reconcile with m.mu held.
+// another record's port under an altname. A runtime member's failed lookup
+// does not block the boot when it is the only device recording that port,
+// since it is never taken from another master; when another record's
+// successful lookup identifies it via linkNames as the same port, it is
+// grouped as a shared port and stops the boot. Called by Reconcile with m.mu
+// held.
 func (m *ResourceManager) settleSharedMembersLocked() error {
 	for _, p := range m.recordedPortsLocked() {
 		shared := slices.ContainsFunc(p.lists, func(l memberList) bool { return l.device != p.lists[0].device })
-		declared := slices.ContainsFunc(p.lists, func(l memberList) bool { return !l.runtime })
-		if p.err != nil && (shared || declared) {
-			return fmt.Errorf("member %s of %s lookup: %w", p.name, p.lists[0].device, p.err)
+		if p.err != nil && (shared || p.declaredErr) {
+			return fmt.Errorf("member %s of %s lookup: %w", p.errName, p.errDevice, p.err)
 		}
 		if !shared {
 			continue
@@ -72,41 +77,90 @@ func (m *ResourceManager) settleSharedMembersLocked() error {
 	return nil
 }
 
+type memberLookup struct {
+	link netlink.Link
+	err  error
+}
+
+// lookupRecordedPorts looks up every distinct member name in lists once and
+// indexes every resolved link by all of its names (primary and altnames).
+func lookupRecordedPorts(lists []memberList) (map[string]memberLookup, map[string]netlink.Link) {
+	res := map[string]memberLookup{}
+	byAlias := map[string]netlink.Link{}
+	for _, l := range lists {
+		for _, name := range *l.names {
+			if _, seen := res[name]; seen {
+				continue
+			}
+			link, err := linkByName(name)
+			switch {
+			case err == nil:
+				res[name] = memberLookup{link: link}
+				if _, ok := byAlias[name]; !ok {
+					byAlias[name] = link
+				}
+				for _, alias := range linkNames(link) {
+					if _, ok := byAlias[alias]; !ok {
+						byAlias[alias] = link
+					}
+				}
+			case errors.As(err, &netlink.LinkNotFoundError{}):
+				res[name] = memberLookup{}
+			default:
+				res[name] = memberLookup{err: err}
+			}
+		}
+	}
+	return res, byAlias
+}
+
 // recordedPortsLocked groups the member lists by port, in the order the
-// records name them. Two names of one port (an altname) are one port. Each
-// name is looked up once, so one whose lookup fails is still one port. The
-// caller holds m.mu.
+// records name them. Two names of one port (an altname) are one port,
+// including when one name's lookup failed and another name's lookup returned
+// it in linkNames. Each name is looked up once, so one whose lookup fails is
+// still one port. The caller holds m.mu.
 func (m *ResourceManager) recordedPortsLocked() []*sharedPort {
+	lists := m.memberListsLocked()
+	res, byAlias := lookupRecordedPorts(lists)
 	var out []*sharedPort
 	byIndex := map[int]*sharedPort{}
 	byName := map[string]*sharedPort{}
-	for _, l := range m.memberListsLocked() {
+	for _, l := range lists {
 		for _, name := range *l.names {
-			p := byName[name]
+			r := res[name]
+			link := r.link
+			if link == nil {
+				link = byAlias[name]
+			}
+			p := lookupPortGroup(link, name, byIndex, byName)
 			if p == nil {
-				p = &sharedPort{name: name}
-				link, err := linkByName(name)
-				switch {
-				case err == nil:
-					p.link = link
-					if same := byIndex[link.Attrs().Index]; same != nil {
-						p = same
-					} else {
-						byIndex[link.Attrs().Index] = p
-						out = append(out, p)
-					}
-				case errors.As(err, &netlink.LinkNotFoundError{}):
-					out = append(out, p)
-				default:
-					p.err = err
-					out = append(out, p)
+				p = &sharedPort{name: name, link: link}
+				if link != nil {
+					byIndex[link.Attrs().Index] = p
+				} else {
+					byName[name] = p
 				}
-				byName[name] = p
+				out = append(out, p)
+			}
+			if r.err != nil {
+				if p.err == nil {
+					p.err, p.errName, p.errDevice = r.err, name, l.device
+				}
+				if !l.runtime {
+					p.declaredErr = true
+				}
 			}
 			p.lists = append(p.lists, l)
 		}
 	}
 	return out
+}
+
+func lookupPortGroup(link netlink.Link, name string, byIndex map[int]*sharedPort, byName map[string]*sharedPort) *sharedPort {
+	if link != nil {
+		return byIndex[link.Attrs().Index]
+	}
+	return byName[name]
 }
 
 // holder returns the device that keeps the port, and whether it has it now.

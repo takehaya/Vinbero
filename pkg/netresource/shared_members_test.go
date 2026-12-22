@@ -387,6 +387,128 @@ func TestReconcileSharedMemberAltnameLookupFails(t *testing.T) {
 	}
 }
 
+// A runtime member whose altname lookup fails is still matched with another
+// record that names the same port through the successful lookup's linkNames:
+// the boot stops instead of moving the port to the other device.
+func TestReconcileSharedRuntimeAltnameLookupFails(t *testing.T) {
+	t.Run("runtime altname fails and VRF declared primary succeeds", func(t *testing.T) {
+		withTestNetns(t)
+		m := newTestManager(t)
+		port := addDummy(t, "ra-0")
+		if err := netlink.LinkAddAltName(port, "ra-alternative-name"); err != nil {
+			t.Skipf("altnames: %v", err)
+		}
+		if _, err := m.CreateBridge("br-a", 100, nil, "evi-a"); err != nil {
+			t.Fatalf("CreateBridge: %v", err)
+		}
+		if err := m.AddBridgeMember("br-a", "ra-alternative-name"); err != nil {
+			t.Fatalf("AddBridgeMember: %v", err)
+		}
+		if _, err := m.CreateVrf("vrf-b", 200, nil, nil, false); errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skipf("kernel lacks the vrf module: %v", err)
+		} else if err != nil {
+			t.Fatalf("CreateVrf: %v", err)
+		}
+		m.state.VRFs[0].Members = []string{"ra-0"}
+
+		br, err := netlink.LinkByName("br-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		byName := linkByName
+		t.Cleanup(func() { linkByName = byName })
+		linkByName = func(name string) (netlink.Link, error) {
+			if name == "ra-alternative-name" {
+				return nil, unix.ENOBUFS
+			}
+			return byName(name)
+		}
+		if err := m.Reconcile(); !errors.Is(err, unix.ENOBUFS) {
+			t.Errorf("Reconcile = %v, want ENOBUFS", err)
+		}
+		if got := masterOf(t, "ra-0"); got != br.Attrs().Index {
+			t.Errorf("ra-0 master = %d, want br-a (%d)", got, br.Attrs().Index)
+		}
+		if got, _ := m.GetBridgeByName("br-a"); !slices.Equal(got.RuntimeMembers, []string{"ra-alternative-name"}) {
+			t.Errorf("br-a runtime members = %v, want [ra-alternative-name]", got.RuntimeMembers)
+		}
+		if got, _ := m.GetVrfByName("vrf-b"); !slices.Equal(got.Members, []string{"ra-0"}) {
+			t.Errorf("vrf-b members = %v, want [ra-0]", got.Members)
+		}
+
+		// With the lookup back, br-a keeps the port and vrf-b drops it.
+		linkByName = byName
+		if err := m.Reconcile(); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if got := masterOf(t, "ra-0"); got != br.Attrs().Index {
+			t.Errorf("ra-0 master = %d, want br-a (%d)", got, br.Attrs().Index)
+		}
+		if got, _ := m.GetBridgeByName("br-a"); !slices.Equal(got.RuntimeMembers, []string{"ra-alternative-name"}) {
+			t.Errorf("br-a runtime members = %v, want [ra-alternative-name]", got.RuntimeMembers)
+		}
+		if got, _ := m.GetVrfByName("vrf-b"); len(got.Members) != 0 {
+			t.Errorf("vrf-b still records %v", got.Members)
+		}
+	})
+
+	t.Run("runtime primary succeeds and second runtime altname fails", func(t *testing.T) {
+		withTestNetns(t)
+		m := newTestManager(t)
+		port := addDummy(t, "rb-0")
+		if err := netlink.LinkAddAltName(port, "rb-alternative-name"); err != nil {
+			t.Skipf("altnames: %v", err)
+		}
+		if _, err := m.CreateBridge("br-a", 100, nil, "evi-a"); err != nil {
+			t.Fatalf("CreateBridge: %v", err)
+		}
+		if err := m.AddBridgeMember("br-a", "rb-0"); err != nil {
+			t.Fatalf("AddBridgeMember: %v", err)
+		}
+		if _, err := m.CreateBridge("br-b", 200, nil, "evi-b"); err != nil {
+			t.Fatalf("CreateBridge: %v", err)
+		}
+		m.state.Bridges[1].RuntimeMembers = []string{"rb-alternative-name"}
+
+		byName := linkByName
+		t.Cleanup(func() { linkByName = byName })
+		linkByName = func(name string) (netlink.Link, error) {
+			if name == "rb-alternative-name" {
+				return nil, unix.ENOBUFS
+			}
+			return byName(name)
+		}
+		if err := m.Reconcile(); !errors.Is(err, unix.ENOBUFS) {
+			t.Errorf("Reconcile = %v, want ENOBUFS", err)
+		}
+	})
+
+	t.Run("same device declared primary succeeds and runtime altname fails", func(t *testing.T) {
+		withTestNetns(t)
+		m := newTestManager(t)
+		port := addDummy(t, "rc-0")
+		if err := netlink.LinkAddAltName(port, "rc-alternative-name"); err != nil {
+			t.Skipf("altnames: %v", err)
+		}
+		if _, err := m.CreateBridge("br-a", 100, []string{"rc-0"}, "evi-a"); err != nil {
+			t.Fatalf("CreateBridge: %v", err)
+		}
+		m.state.Bridges[0].RuntimeMembers = []string{"rc-alternative-name"}
+
+		byName := linkByName
+		t.Cleanup(func() { linkByName = byName })
+		linkByName = func(name string) (netlink.Link, error) {
+			if name == "rc-alternative-name" {
+				return nil, unix.ENOBUFS
+			}
+			return byName(name)
+		}
+		if err := m.Reconcile(); err != nil {
+			t.Errorf("Reconcile on unshared device with failed runtime altname = %v, want nil", err)
+		}
+	})
+}
+
 // A device two records name, one by its altname, keeps the port in the
 // record under its own name.
 func TestSharedMemberKeptUnderPrimaryName(t *testing.T) {

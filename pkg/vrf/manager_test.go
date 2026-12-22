@@ -1354,7 +1354,9 @@ func (f *fakeBridgeOps) RemoveBridgeMember(bridge, member string) error {
 		return f.memberErr
 	}
 	f.memberOps = append(f.memberOps, "remove:"+bridge+":"+member)
-	f.members[bridge] = slices.DeleteFunc(f.members[bridge], func(n string) bool { return n == member })
+	if members, ok := f.members[bridge]; ok {
+		f.members[bridge] = slices.DeleteFunc(members, func(n string) bool { return n == member })
+	}
 	return nil
 }
 
@@ -1415,6 +1417,41 @@ func TestManager_BridgeMembers(t *testing.T) {
 	mustEnsure(t, m, "no-bridge")
 	if _, err := m.AddBridgeMember("no-bridge", "veth3", ops); err == nil {
 		t.Error("VRF without a bridge facet: want error")
+	}
+}
+
+// When DeleteBridge removes the mechanics record in memory before its state
+// save fails, the VRF still carries the bridge facet. A subsequent member
+// remove succeeds with no record for syncMembers to read, and must still drop
+// the member from the facet so callers and VrfShow see the removal.
+func TestManager_RemoveBridgeMemberWithoutRecord(t *testing.T) {
+	m := NewManager()
+	ops := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}}
+	if _, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100, Members: []string{"eth1", "eth2"}}, ops); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	delete(ops.members, "br100")
+
+	v, err := m.RemoveBridgeMember("evi-100", "eth1", ops)
+	if err != nil {
+		t.Fatalf("RemoveBridgeMember(eth1): %v", err)
+	}
+	if !slices.Equal(v.Bridge.Members, []string{"eth2"}) {
+		t.Errorf("response members = %v, want [eth2]", v.Bridge.Members)
+	}
+	if got, _ := m.Get("evi-100"); !slices.Equal(got.Bridge.Members, []string{"eth2"}) {
+		t.Errorf("stored members = %v, want [eth2]", got.Bridge.Members)
+	}
+
+	v, err = m.RemoveBridgeMember("evi-100", "eth2", ops)
+	if err != nil {
+		t.Fatalf("RemoveBridgeMember(eth2): %v", err)
+	}
+	if len(v.Bridge.Members) != 0 {
+		t.Errorf("response members after removing last = %v, want empty", v.Bridge.Members)
+	}
+	if got, _ := m.Get("evi-100"); len(got.Bridge.Members) != 0 {
+		t.Errorf("stored members after removing last = %v, want empty", got.Bridge.Members)
 	}
 }
 
