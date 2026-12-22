@@ -144,7 +144,7 @@ check "default-deny" vbctl vrf policy --default-deny
 check_not "End.DT4 dropped while the uplink has no AC" ping_h2
 check "AC for the uplink" vbctl vrf ac-add --vrf global --interface "$uplink"
 check "End.DT4 reachable with both ACs" ping_h2
-check "default-deny off" vbctl vrf policy
+check "default-deny off" vbctl vrf policy --default-deny=false
 
 check "device detach $uplink" vbctl device detach --name "$uplink"
 check_not "End.DT4 unreachable after detach" ping_h2

@@ -313,8 +313,11 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 	if updated.VRFName == "" {
 		return vrfbgp.ErrEmptyVRFName
 	}
-	updated = updated.Normalize()
 	prev, existed := s.mgr.Get(updated.VRFName)
+	if err := updated.CheckLegacyRTs(prev); err != nil {
+		return err
+	}
+	updated = updated.Normalize()
 	v, created, err := s.mgr.VRF().EnsureNew(updated.VRFName)
 	if err != nil {
 		return err

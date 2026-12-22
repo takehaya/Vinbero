@@ -386,8 +386,10 @@ RPC は `VrfService` に集約されています。
 | bridge member の追加 / 削除 | `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` | `vbctl vrf bridge-member-add\|bridge-member-remove --vrf X --interface I` |
 | AC 追加 (VRF の遅延作成込み) | `VrfAcAdd` | `vbctl vrf ac-add --vrf X --interface I [--vlan V] [--remove-with-interface]` |
 | AC 削除 | `VrfAcRemove` | `vbctl vrf ac-remove --vrf X --interface I [--vlan V]` |
-| default-deny policy | `VrfSetPolicy` | `vbctl vrf policy --default-deny [--deny-action drop\|pass]` |
+| default-deny policy | `VrfSetPolicy` | `vbctl vrf policy [--default-deny[=false]] [--deny-action drop\|pass]` (どちらか 1 つは必要) |
 | 一覧 (全 facet) | `VrfShow` | `vbctl vrf show` |
+
+`vrf policy` で `--default-deny` を省くと、default-deny は今の設定のままです。無効にするには `--default-deny=false` と書きます。フラグを 1 つも付けない `vrf policy` は拒否します。`--deny-action` を省くと `drop` になります。`VrfSetPolicy` は policy 全体を置き換えるので、`policy` か `default_deny` の無い要求を `invalid_argument` で拒否します。省略を無効の指定として扱い、分類されない AC のパケットを通してしまわないためです。`default_deny` の省略と false を区別しない古い `vbctl` は、default-deny を無効にする要求もここで拒否されるので、daemon と同じ版を使ってください。
 
 `vrf show` は 1 つの表で全 facet を出します。持たない facet の列は `-` になります。
 

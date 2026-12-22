@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -239,17 +240,21 @@ func vrfCommand() *cli.Command {
 			},
 			{
 				Name:  "policy",
-				Usage: "Set the global ingress policy (default-deny)",
+				Usage: "Set the global ingress policy (default-deny); without --default-deny, default-deny stays as it is",
 				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "default-deny", Usage: "Drop unmapped ACs instead of falling into the global VRF (vrf 0)"},
+					&cli.BoolFlag{Name: "default-deny", DefaultText: "the current setting", Usage: "Apply --deny-action to unmapped ACs instead of letting them fall into the global VRF (vrf 0); --default-deny=false turns it off"},
 					&cli.StringFlag{Name: "deny-action", Value: "drop", Usage: "Action for unmapped ACs under default-deny: drop | pass"},
 				},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
+					defaultDeny, err := defaultDenyFlag(c, clients)
+					if err != nil {
+						return err
+					}
 					resp, err := clients.Vrf.VrfSetPolicy(context.Background(),
 						connect.NewRequest(&v1.VrfSetPolicyRequest{
 							Policy: &v1.VrfPolicy{
-								DefaultDeny: c.Bool("default-deny"),
+								DefaultDeny: &defaultDeny,
 								DenyAction:  c.String("deny-action"),
 							},
 						}))
@@ -318,6 +323,27 @@ func vrfCommand() *cli.Command {
 			},
 		},
 	}
+}
+
+// defaultDenyFlag is --default-deny when it is given and the daemon's current
+// setting when it is not: VrfSetPolicy replaces the whole policy, so a flag
+// left out must not be sent as false. With no flag at all there is nothing to
+// set, and the command is refused.
+func defaultDenyFlag(c *cli.Context, clients *Clients) (bool, error) {
+	if c.IsSet("default-deny") {
+		return c.Bool("default-deny"), nil
+	}
+	if !c.IsSet("deny-action") {
+		return false, errors.New("nothing to set: give --default-deny, --default-deny=false or --deny-action")
+	}
+	resp, err := clients.Vrf.VrfShow(c.Context, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
+	if err != nil {
+		return false, fmt.Errorf("read the current policy: %w", err)
+	}
+	if resp.Msg.GetPolicy() == nil {
+		return false, errors.New("the daemon did not report its current policy: give --default-deny or --default-deny=false")
+	}
+	return resp.Msg.GetPolicy().GetDefaultDeny(), nil
 }
 
 // l3mdevRuleFlag is --enable-l3mdev-rule when it is given, and nil (the

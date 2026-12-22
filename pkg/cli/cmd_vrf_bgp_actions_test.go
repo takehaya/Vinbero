@@ -17,17 +17,14 @@ func TestVrfBgpBindAndUnbind(t *testing.T) {
 		resp: &v1.VrfBgpUnbindResponse{UnboundVrfNames: []string{"tenant-a"}}}
 
 	checkRequests(t, []fakeRPC{bind, unbind}, []requestCase{
-		{name: "bind with legacy lists and families", rpc: bind,
+		{name: "bind with families", rpc: bind,
 			args: []string{"vrf-bgp", "bind", "--vrf", "tenant-a",
-				"--import-rts", "65000:1, 65000:2", "--export-rts", "65000:3",
 				"--rt", "vpnv4:65000:200:import", "--rt", "mup_ipv4:100:6000:export",
 				"--default-locator", "loc1", "--rd", "65100:200",
 				"--redistribute", "connected, static", "--max-prefixes", "1000",
 				"--mup-gtp4-source-prefix", "fc00:1::/96", "--endpoint-behavior", "0x8001"},
 			want: &v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
 				VrfName:        "tenant-a",
-				ImportRts:      []string{"65000:1", "65000:2"},
-				ExportRts:      []string{"65000:3"},
 				DefaultLocator: "loc1",
 				Rd:             "65100:200",
 				Redistribute:   []string{"connected", "static"},
@@ -38,6 +35,11 @@ func TestVrfBgpBindAndUnbind(t *testing.T) {
 				},
 				MupGtp4SourcePrefix: "fc00:1::/96",
 				EndpointBehavior:    0x8001,
+			}}}},
+		{name: "bind with legacy lists", rpc: bind,
+			args: []string{"vrf-bgp", "bind", "--vrf", "tenant-a", "--import-rts", "65000:1, 65000:2", "--export-rts", "65000:3"},
+			want: &v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{
+				VrfName: "tenant-a", ImportRts: []string{"65000:1", "65000:2"}, ExportRts: []string{"65000:3"},
 			}}}},
 		{name: "bind without RTs", rpc: bind, args: []string{"vrf-bgp", "bind", "--vrf", "tenant-b"},
 			want: &v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{{VrfName: "tenant-b"}}}},
@@ -121,9 +123,8 @@ func TestVrfBgpListTable(t *testing.T) {
 
 // update is a patch: a flag the caller passed wins, an empty or zero value
 // included (--rt has no empty form), and every flag the caller did not pass
-// keeps the stored value. The
-// RT inputs are one group, so touching any of them replaces the stored families
-// and legacy lists instead of merging with them.
+// keeps the stored value. An RT flag wins only for the families and directions
+// it names; TestVrfBgpUpdateKeepsUnnamedRouteTargets has more of those cases.
 func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 	prior := &v1.VrfBgpBinding{
 		VrfName:             "tenant-a",
@@ -165,7 +166,10 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 		return &v1.UpdateBindingRequest{Binding: binding}
 	}
 
-	clearRTs := func(b *v1.VrfBgpBinding) { b.ImportRts, b.ExportRts, b.Families = nil, nil, nil }
+	// Patched route targets go out as families, without the legacy lists.
+	families := func(fams map[string]*v1.VrfBgpFamily) *v1.UpdateBindingRequest {
+		return full(func(b *v1.VrfBgpBinding) { b.ImportRts, b.ExportRts, b.Families = nil, nil, fams })
+	}
 
 	// One flag at a time, so a flag whose guard looks at another one is seen
 	// both when it is passed and when it is not.
@@ -202,55 +206,42 @@ func TestVrfBgpUpdatePatchesOnlyPassedFlags(t *testing.T) {
 				b.Rd = "65100:999"
 				b.EndpointBehavior = 0
 			})},
-		// Each legacy list alone also counts as touching the RT group.
 		{name: "import list replaced", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", "65000:9"},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.ImportRts = []string{"65000:9"}
-				b.ExportRts = nil
-				b.Families = nil
+			want: families(map[string]*v1.VrfBgpFamily{
+				"vpnv4": rtFamily("65000:9", "import"),
+				"vpnv6": rtFamily("65000:201", "export", "65000:9", "import"),
 			})},
 		{name: "export list replaced", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--export-rts", "65000:8"},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.ImportRts = nil
-				b.ExportRts = []string{"65000:8"}
-				b.Families = nil
+			want: families(map[string]*v1.VrfBgpFamily{
+				"vpnv4": rtFamily("65000:200", "import", "65000:8", "export"),
+				"vpnv6": rtFamily("65000:201", "import", "65000:8", "export"),
 			})},
-		{name: "route targets cleared through the import list", rpc: update,
-			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", ""}, want: full(clearRTs)},
-		{name: "route targets cleared through the export list", rpc: update,
-			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--export-rts", ""}, want: full(clearRTs)},
-		// Touching --rt replaces the family map and clears the legacy lists,
-		// which the caller did not pass.
-		{name: "families replaced", rpc: update,
+		{name: "import direction cleared", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", ""},
+			want: families(map[string]*v1.VrfBgpFamily{
+				"vpnv4": {},
+				"vpnv6": rtFamily("65000:201", "export"),
+			})},
+		{name: "export direction cleared", rpc: update,
+			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--export-rts", ""},
+			want: families(map[string]*v1.VrfBgpFamily{
+				"vpnv4": rtFamily("65000:200", "import"),
+				"vpnv6": rtFamily("65000:201", "import"),
+			})},
+		{name: "one family replaced", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "vpnv4:65000:999"},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.ImportRts = nil
-				b.ExportRts = nil
-				b.Families = map[string]*v1.VrfBgpFamily{
-					"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
-				}
+			want: families(map[string]*v1.VrfBgpFamily{
+				"vpnv4": rtFamily("65000:999", ""),
+				"vpnv6": rtFamily("65000:201", "both"),
 			})},
-		{name: "another family replaces the stored one", rpc: update,
+		{name: "another family added", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--rt", "evpn:65000:999"},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.ImportRts = nil
-				b.ExportRts = nil
-				b.Families = map[string]*v1.VrfBgpFamily{
-					"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
-				}
-			})},
-		{name: "every route target flag together", rpc: update,
-			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a", "--import-rts", "65000:9", "--export-rts", "65000:8",
-				"--rt", "evpn:65000:999", "--rt", "vpnv6:65000:998"},
-			want: full(func(b *v1.VrfBgpBinding) {
-				b.ImportRts = []string{"65000:9"}
-				b.ExportRts = []string{"65000:8"}
-				b.Families = map[string]*v1.VrfBgpFamily{
-					"evpn":  {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:999"}}},
-					"vpnv6": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:998"}}},
-				}
+			want: families(map[string]*v1.VrfBgpFamily{
+				"vpnv4": rtFamily("65000:200", "import"),
+				"vpnv6": rtFamily("65000:201", "both"),
+				"evpn":  rtFamily("65000:999", ""),
 			})},
 		{name: "no flag keeps everything", rpc: update,
 			args: []string{"vrf-bgp", "update", "--vrf", "tenant-a"},

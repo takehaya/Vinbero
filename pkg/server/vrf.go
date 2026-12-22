@@ -1196,12 +1196,16 @@ func (s *VrfServer) VrfSetPolicy(
 	_ context.Context,
 	req *connect.Request[v1.VrfSetPolicyRequest],
 ) (*connect.Response[v1.VrfSetPolicyResponse], error) {
+	p := req.Msg.GetPolicy()
+	if p == nil || p.DefaultDeny == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument,
+			errors.New("policy.default_deny is required: the request replaces the whole policy, so say true or false"))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// The policy saver writes nothing for a policy the config owns: write a
 	// removal of ACs gone with their interface the reconcile made.
 	defer s.mgr.TrySave()
-	p := req.Msg.GetPolicy()
 	action, err := parseDenyAction(p.GetDenyAction())
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -1226,8 +1230,12 @@ func (s *VrfServer) VrfSetPolicy(
 		}
 	}
 	return connect.NewResponse(&v1.VrfSetPolicyResponse{
-		Policy: &v1.VrfPolicy{DefaultDeny: p.GetDefaultDeny(), DenyAction: denyActionString(action)},
+		Policy: policyToProto(next),
 	}), nil
+}
+
+func policyToProto(p vrf.Policy) *v1.VrfPolicy {
+	return &v1.VrfPolicy{DefaultDeny: &p.DefaultDeny, DenyAction: denyActionString(p.DenyAction)}
 }
 
 func (s *VrfServer) VrfShow(
@@ -1248,11 +1256,13 @@ func (s *VrfServer) VrfShow(
 		}
 		out = append(out, pv)
 	}
-	pol := s.mgr.Policy()
-	return connect.NewResponse(&v1.VrfShowResponse{
-		Vrfs:   out,
-		Policy: &v1.VrfPolicy{DefaultDeny: pol.DefaultDeny, DenyAction: denyActionString(pol.DenyAction)},
-	}), nil
+	// Under s.mu, VrfSetPolicy is not halfway: a policy it has set but not
+	// saved yet may be rolled back, and a caller that writes back what it read
+	// here (vrf policy without --default-deny) would make it permanent.
+	s.mu.Lock()
+	policy := policyToProto(s.mgr.Policy())
+	s.mu.Unlock()
+	return connect.NewResponse(&v1.VrfShowResponse{Vrfs: out, Policy: policy}), nil
 }
 
 // membersWithoutAC lists, by VRF, the member ports no AC covers: those of a

@@ -266,9 +266,7 @@ if not d.get('enabled'):
 paths = [p for p in d.get('paths') or [] if p.get('dst') == '$FRR_LOOPBACK']
 if len(paths) != 1:
     sys.exit(1)
-# A false 'up' is omitted from the JSON entirely (proto3 zero-value), so
-# fold the absent key and false together before comparing.
-sys.exit(0 if bool(paths[0].get('up')) == ('$1' == 'up') else 1)"
+sys.exit(0 if paths[0]['up'] == ('$1' == 'up') else 1)"
 }
 if retry steered_path_state up; then
     ok "prober reports the steered path up (probe rides the transport chain)"

@@ -422,7 +422,7 @@ func TestVrfServer_AcRemoveDisablesWhenEmpty(t *testing.T) {
 func TestVrfServer_SetPolicy(t *testing.T) {
 	s, prog := newTestVrfServer()
 	resp, err := s.VrfSetPolicy(context.Background(), connect.NewRequest(&v1.VrfSetPolicyRequest{
-		Policy: &v1.VrfPolicy{DefaultDeny: true, DenyAction: "pass"},
+		Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true), DenyAction: "pass"},
 	}))
 	if err != nil {
 		t.Fatalf("VrfSetPolicy: %v", err)
@@ -473,7 +473,7 @@ func TestVrfServer_InvalidInput(t *testing.T) {
 	}
 
 	_, err = s.VrfSetPolicy(context.Background(), connect.NewRequest(&v1.VrfSetPolicyRequest{
-		Policy: &v1.VrfPolicy{DefaultDeny: true, DenyAction: "bogus"},
+		Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true), DenyAction: "bogus"},
 	}))
 	if connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Errorf("deny_action bogus: code = %v, want InvalidArgument", connect.CodeOf(err))
@@ -576,7 +576,7 @@ func TestVrfServer_VanishedConfigACDoesNotBlockOthers(t *testing.T) {
 		t.Errorf("remove with a vanished config AC present: %v", err)
 	}
 	if _, err := s.VrfSetPolicy(ctx, connect.NewRequest(&v1.VrfSetPolicyRequest{
-		Policy: &v1.VrfPolicy{DefaultDeny: true},
+		Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true)},
 	})); err != nil {
 		t.Errorf("policy change with a vanished config AC present: %v", err)
 	}
@@ -2572,7 +2572,7 @@ func TestVrfServer_GoneACRemovalWrittenWithoutASaveOfItsOwn(t *testing.T) {
 	ctx := context.Background()
 	for name, call := range map[string]func(s *VrfServer) error{
 		"policy": func(s *VrfServer) error {
-			_, err := s.VrfSetPolicy(ctx, connect.NewRequest(&v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{}}))
+			_, err := s.VrfSetPolicy(ctx, connect.NewRequest(&v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(false)}}))
 			return err
 		},
 		"rollback": func(s *VrfServer) error {

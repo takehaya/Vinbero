@@ -82,7 +82,12 @@ type VrfBgpBinding struct {
 	// backward compatibility with existing YAML configs and clients that
 	// were written against the L3VPN-only RT model. Server-side Normalize
 	// expands these into the L3VPN families (vpnv4 + vpnv6) when families
-	// is empty; an EVPN policy must be declared under families.
+	// is empty; an EVPN policy must be declared under families. With families
+	// set, lists that disagree with them are refused; those of a binding read
+	// from the server may stay as they were read, as long as the server still
+	// has them: to repeat a request that changed families, read the binding
+	// again. Emptying both lists avoids that, and is needed when every family
+	// is removed, or they are expanded.
 	// TODO: drop in P2 and add `reserved 2, 3;` to prevent reuse.
 	ImportRts      []string `protobuf:"bytes,2,rep,name=import_rts,json=importRts,proto3" json:"import_rts,omitempty"`
 	ExportRts      []string `protobuf:"bytes,3,rep,name=export_rts,json=exportRts,proto3" json:"export_rts,omitempty"`

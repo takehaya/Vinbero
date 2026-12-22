@@ -229,6 +229,8 @@ JSON で取りたいときは `--json` を足します (スクリプト向き):
 vinbero --json sid list | jq '.[] | {prefix: .trigger_prefix, action}'
 ```
 
+値が `false`、`0`、空文字列の項目も省かずに出し、空の一覧は `[]` になります。たとえば落ちている path は `vinbero --json prober status | jq '.paths[] | select(.up == false)'` で選べます。項目名は `.proto` の field 名で、enum と 64 ビット整数は数値です。出力に無い項目は、daemon が値を設定していない message か `optional` の field です (エージングしない FDB エントリの `age_ns` など)。
+
 ## 一括削除 (flush)
 
 `flush` サブコマンドは、次の 7 つのコマンドにだけあり、エントリをまとめて削除します。`vrf` など、ほかのコマンドにはありません。`hl2` と `vt` 以外の flush は、BGP や plugin が書いたエントリを残します (`hl2` と `vt` のエントリには owner の記録がありません)。誤操作防止のため **`--yes` 必須**。`--yes=false` を渡した場合は何も削除せず、エラーで終了します。
@@ -242,6 +244,8 @@ vinbero peer flush --yes [--bd-id N] # BD peer (BD 単位も可)
 vinbero fdb flush --yes [--bd-id N] [--keep-static]
 vinbero vt flush --yes [--table-id N]
 ```
+
+`--bd-id 0` と `--table-id 0` は拒否します。要求の上で 0 は「全部」を表し、ID 0 だけを選べないためです。全部を消すときはフラグを省き、ID 0 のエントリは `delete` で消します。
 
 フラグ以外の余分な語があると、flush は何も削除せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま実行すると `peer flush --yes false --bd-id 100` が全 BD の peer を消してしまうからです。真偽値のフラグの値は `--yes=false` のように `=` でつなぎます。位置引数を取る `headend-group get <group-id>` と `sid hold release PREFIX...` を除き、ほかのコマンドも同じように拒否します (`help`、`--help`、`--version` は表示だけで終わり、コマンドを実行しません)。
 

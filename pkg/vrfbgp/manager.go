@@ -334,6 +334,46 @@ func canonicalRTs(rts []string) []string {
 	return out
 }
 
+// LegacyFamilies returns the families the flat ImportRTs / ExportRTs lists
+// stand for.
+func LegacyFamilies() []bgp.Family {
+	return []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6}
+}
+
+// CheckLegacyRTs refuses a binding whose flat ImportRTs / ExportRTs say
+// something Families does not: Normalize lets Families win, so those route
+// targets would be dropped without a word. A binding read from the server
+// carries both forms, so the lists are accepted when they match its Families,
+// and when they are still those of stored, the binding being replaced, whose
+// Families the caller edited.
+func (b Binding) CheckLegacyRTs(stored Binding) error {
+	if b.Families == nil || (len(b.ImportRTs) == 0 && len(b.ExportRTs) == 0) {
+		return nil
+	}
+	importRTs, exportRTs := familiesToLegacy(b.Families)
+	if sameRTSet(b.ImportRTs, importRTs) && sameRTSet(b.ExportRTs, exportRTs) {
+		return nil
+	}
+	if sameRTSet(b.ImportRTs, stored.ImportRTs) && sameRTSet(b.ExportRTs, stored.ExportRTs) {
+		return nil
+	}
+	return fmt.Errorf("vrf binding %q: families and import_rts/export_rts disagree; declare every route target under families and leave import_rts/export_rts empty", b.VRFName)
+}
+
+// sameRTSet reports whether a and b name the same route targets, in any order
+// and spelling (e.g. 1.4464:100 and 70000:100).
+func sameRTSet(a, b []string) bool {
+	canon := func(in []string) []string {
+		out := make([]string, len(in))
+		for i, rt := range in {
+			out[i] = vpnid.CanonicalRouteTarget(rt)
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	return slices.Equal(canon(a), canon(b))
+}
+
 // legacyToFamilies expands the flat ImportRTs / ExportRTs into a Families
 // map covering the L3VPN families (vpnv4 + vpnv6). EVPN has no legacy form:
 // it needs a bridge domain, which only the VRF's bridge facet provides, so
@@ -345,7 +385,7 @@ func legacyToFamilies(importRTs, exportRTs []string) map[bgp.Family]FamilyPolicy
 	if len(importRTs) == 0 && len(exportRTs) == 0 {
 		return nil
 	}
-	families := []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6}
+	families := LegacyFamilies()
 	out := make(map[bgp.Family]FamilyPolicy, len(families))
 	for _, fam := range families {
 		out[fam] = FamilyPolicy{RouteTargets: mergeLegacyRTs(importRTs, exportRTs)}

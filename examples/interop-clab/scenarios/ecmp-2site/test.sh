@@ -108,7 +108,7 @@ groups = json.load(sys.stdin) or []
 for g in groups:
     if '$OSAKA_PREFIX' in (g.get('prefixes') or []):
         for m in g.get('members') or []:
-            print(m.get('segments', [''])[0])
+            print((m.get('segments') or [''])[0])
 "
 }
 sids=$(group_member_sids)

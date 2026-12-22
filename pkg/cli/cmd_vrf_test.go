@@ -83,10 +83,7 @@ func TestVrfRequests(t *testing.T) {
 			want: &v1.VrfAcRemoveRequest{Name: "vrf100", Ac: &v1.VrfAc{InterfaceName: "eth0", Vlan: 100}}},
 		{name: "policy defaults to drop", rpc: r.policy,
 			args: []string{"vrf", "policy", "--default-deny"},
-			want: &v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{DefaultDeny: true, DenyAction: "drop"}}},
-		{name: "policy pass", rpc: r.policy,
-			args: []string{"vrf", "policy", "--deny-action", "pass"},
-			want: &v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{DenyAction: "pass"}}},
+			want: &v1.VrfSetPolicyRequest{Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true), DenyAction: "drop"}}},
 	})
 	checkRejected(t, r.create, []rejectCase{
 		{name: "table id is required", args: []string{"vrf", "create", "--name", "vrf100"}, wantErr: `"table-id"`},
@@ -103,7 +100,7 @@ func TestVrfOutput(t *testing.T) {
 	r.memberAdd.resp = &v1.VrfBridgeMemberAddResponse{Vrf: &v1.Vrf{Name: "evi-100", Bridge: bridge}}
 	r.memberRemove.resp = &v1.VrfBridgeMemberRemoveResponse{Vrf: &v1.Vrf{Name: "evi-100", Bridge: bridge}}
 	r.acAdd.resp = &v1.VrfAcAddResponse{Vrf: &v1.Vrf{Name: "vrf100", VrfId: 3, Acs: []*v1.VrfAc{{InterfaceName: "eth0"}, {InterfaceName: "eth0", Vlan: 100}}}}
-	r.policy.resp = &v1.VrfSetPolicyResponse{Policy: &v1.VrfPolicy{DefaultDeny: true, DenyAction: "pass"}}
+	r.policy.resp = &v1.VrfSetPolicyResponse{Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true), DenyAction: "pass"}}
 	checkOutputs(t, vinberoCLI(t, r.all()...), []outputCase{
 		// The created line replaces the "VRF created: N" count line.
 		{[]string{"vrf", "create", "--name", "vrf100", "--table-id", "100"}, "vrf vrf100 created (vrf_id=3 table_id=100 ifindex=12)\n"},
@@ -136,7 +133,7 @@ func TestVrfDeleteResult(t *testing.T) {
 func TestVrfShow(t *testing.T) {
 	r := newVrfRPCs()
 	r.show.resp = &v1.VrfShowResponse{
-		Policy: &v1.VrfPolicy{DefaultDeny: true, DenyAction: "drop"},
+		Policy: &v1.VrfPolicy{DefaultDeny: proto.Bool(true), DenyAction: "drop"},
 		Vrfs: []*v1.Vrf{
 			{Name: "vrf100", VrfId: 3, TableId: 100, Ifindex: 12, Acs: []*v1.VrfAc{{InterfaceName: "eth0"}, {InterfaceName: "eth0", Vlan: 100}}, MembersWithoutAc: []string{"eth2", "eth3"}},
 			{Name: "evi-100", VrfId: 4, TableId: 7, Bridge: &v1.Bridge{Name: "br100", BdId: 100}},

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -31,12 +32,13 @@ func vrfBgpCommand() *cli.Command {
 }
 
 // vrfBgpBindFlags is the flag set bind and update share: they take the same
-// inputs because update is the atomic full-replace form of bind.
+// inputs. A bind replaces the whole binding; update changes what its flags
+// name (preservePriorBindingFields, patchRouteTargets).
 func vrfBgpBindFlags(requireVRF bool) []cli.Flag {
 	return []cli.Flag{
 		&cli.StringFlag{Name: "vrf", Required: requireVRF, Usage: "VRF device name"},
-		&cli.StringFlag{Name: "import-rts", Usage: "Import route targets (comma-separated, legacy L3VPN shorthand)"},
-		&cli.StringFlag{Name: "export-rts", Usage: "Export route targets (comma-separated, legacy L3VPN shorthand)"},
+		&cli.StringFlag{Name: "import-rts", Usage: "Import route targets of vpnv4 and vpnv6 (comma-separated, legacy L3VPN shorthand; not with --rt)"},
+		&cli.StringFlag{Name: "export-rts", Usage: "Export route targets of vpnv4 and vpnv6 (comma-separated, legacy L3VPN shorthand; not with --rt)"},
 		&cli.StringSliceFlag{Name: "rt", Usage: "Repeatable: FAMILY:RT[:DIRECTION] (e.g. vpnv4:65000:200:both, mup_ipv4:100:6000:import)"},
 		&cli.StringFlag{Name: "default-locator", Usage: "Locator name for this VRF's local SIDs"},
 		&cli.StringFlag{Name: "rd", Usage: "Route distinguisher for auto-advertised local prefixes (e.g. 65100:200)"},
@@ -53,8 +55,13 @@ func vrfBgpBindFlags(requireVRF bool) []cli.Flag {
 // buildBindingFromFlags assembles a VrfBgpBinding from the bind/update flags
 // shared via vrfBgpBindFlags. --rt entries are merged into families; legacy
 // --import-rts / --export-rts are passed through unchanged so the server's
-// Normalize step expands them.
+// Normalize step expands them. The two forms are refused together, as in the
+// config file: the families would win and the legacy lists would be lost.
 func buildBindingFromFlags(c *cli.Context) (*v1.VrfBgpBinding, error) {
+	if c.IsSet("rt") && (c.IsSet("import-rts") || c.IsSet("export-rts")) {
+		return nil, errors.New("--rt and --import-rts / --export-rts cannot be used together: " +
+			"write the vpnv4 and vpnv6 route targets as --rt vpnv4:RT:import, --rt vpnv6:RT:export and so on")
+	}
 	maxPfx, err := uint32Flag(c, "max-prefixes")
 	if err != nil {
 		return nil, err
@@ -112,7 +119,7 @@ func endpointBehaviorFlag(value string) (uint32, error) {
 func vrfBgpBindCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "bind",
-		Usage:       "Bind a VRF to its BGP route-target policy",
+		Usage:       "Bind a VRF to its BGP route-target policy (replaces the VRF's binding; use update to change part of it)",
 		Description: vpnImportRemovalNote,
 		Flags:       vrfBgpBindFlags(true),
 		Action: func(c *cli.Context) error {
@@ -201,7 +208,7 @@ func vrfBgpListCommand() *cli.Command {
 func vrfBgpUpdateCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "update",
-		Usage:       "Atomically replace a VRF binding (omitted flags preserve prior values)",
+		Usage:       "Change a VRF binding (omitted flags preserve prior values; a route-target flag replaces only the families and directions it names)",
 		Description: vpnImportRemovalNote,
 		Flags:       vrfBgpBindFlags(true),
 		Action: func(c *cli.Context) error {
@@ -235,11 +242,8 @@ func vrfBgpUpdateCommand() *cli.Command {
 // preservePriorBindingFields reads the binding currently stored under
 // b.VrfName and copies, for every flag the caller did NOT pass, the prior
 // value into b. The list of "patchable" fields matches vrfBgpBindFlags so
-// every scalar zero a user did not type is restored. RT inputs (--rt,
-// --import-rts, --export-rts) are treated as a single group: if the caller
-// touched any of them, the new wire value (including an explicit clear) is
-// kept verbatim; if none was touched, prev's Families and legacy lists are
-// restored so a `vrf-bgp update --rd X` does not wipe every RT.
+// every scalar zero a user did not type is restored. Route targets are
+// restored per family and direction, see patchRouteTargets.
 func preservePriorBindingFields(c *cli.Context, b *v1.VrfBgpBinding, clients *Clients) error {
 	listResp, err := clients.VrfBgp.VrfBgpList(c.Context, connect.NewRequest(&v1.VrfBgpListRequest{}))
 	if err != nil {
@@ -278,28 +282,111 @@ func preservePriorBindingFields(c *cli.Context, b *v1.VrfBgpBinding, clients *Cl
 		// --endpoint-behavior 0 is IsSet.
 		b.EndpointBehavior = prev.GetEndpointBehavior()
 	}
+	preservePriorEvpnRt5(c, b, prev)
+	return patchRouteTargets(c, b, prev)
+}
+
+func preservePriorEvpnRt5(c *cli.Context, b, prev *v1.VrfBgpBinding) {
+	if !c.IsSet("evpn-rt5") && !c.IsSet("evpn-rt5-dt46") && !c.IsSet("evpn-rt5-router-mac") {
+		b.EvpnRt5 = prev.GetEvpnRt5()
+		return
+	}
+	prevRT5 := prev.GetEvpnRt5()
+	if prevRT5 == nil {
+		return
+	}
+	if b.EvpnRt5 == nil {
+		b.EvpnRt5 = &v1.EvpnRt5Config{}
+	}
+	if !c.IsSet("evpn-rt5") {
+		b.EvpnRt5.Enabled = prevRT5.GetEnabled()
+	}
+	if !c.IsSet("evpn-rt5-dt46") {
+		b.EvpnRt5.UseDt46 = prevRT5.GetUseDt46()
+	}
+	if !c.IsSet("evpn-rt5-router-mac") {
+		b.EvpnRt5.RouterMac = prevRT5.GetRouterMac()
+	}
+}
+
+// patchRouteTargets puts prev's route targets into b, except those of the
+// families and directions the caller's flags name: --import-rts is the import
+// direction of the families its shorthand stands for, --export-rts the export
+// direction, and an --rt entry its own family and direction (both without
+// one). An empty --import-rts or --export-rts clears what it names. The
+// result goes out as families only, so the server has no legacy lists to
+// reconcile with them.
+func patchRouteTargets(c *cli.Context, b, prev *v1.VrfBgpBinding) error {
 	if !c.IsSet("rt") && !c.IsSet("import-rts") && !c.IsSet("export-rts") {
 		b.Families = prev.GetFamilies()
 		b.ImportRts = prev.GetImportRts()
 		b.ExportRts = prev.GetExportRts()
+		return nil
 	}
-	if !c.IsSet("evpn-rt5") && !c.IsSet("evpn-rt5-dt46") && !c.IsSet("evpn-rt5-router-mac") {
-		b.EvpnRt5 = prev.GetEvpnRt5()
-	} else if prevRT5 := prev.GetEvpnRt5(); prevRT5 != nil {
-		if b.EvpnRt5 == nil {
-			b.EvpnRt5 = &v1.EvpnRt5Config{}
-		}
-		if !c.IsSet("evpn-rt5") {
-			b.EvpnRt5.Enabled = prevRT5.GetEnabled()
-		}
-		if !c.IsSet("evpn-rt5-dt46") {
-			b.EvpnRt5.UseDt46 = prevRT5.GetUseDt46()
-		}
-		if !c.IsSet("evpn-rt5-router-mac") {
-			b.EvpnRt5.RouterMac = prevRT5.GetRouterMac()
+	named := map[string]vrfbgp.Direction{}
+	given := map[string][]*v1.VrfBgpRouteTarget{}
+	for fam, policy := range b.GetFamilies() {
+		for _, rt := range policy.GetRouteTargets() {
+			dir, err := vrfbgp.ParseDirection(rt.GetDirection())
+			if err != nil {
+				return err
+			}
+			named[fam] |= dir
+			given[fam] = append(given[fam], rt)
 		}
 	}
+	for _, legacy := range []struct {
+		flag string
+		dir  vrfbgp.Direction
+		rts  []string
+	}{
+		{"import-rts", vrfbgp.DirectionImport, b.GetImportRts()},
+		{"export-rts", vrfbgp.DirectionExport, b.GetExportRts()},
+	} {
+		if !c.IsSet(legacy.flag) {
+			continue
+		}
+		for _, family := range vrfbgp.LegacyFamilies() {
+			fam := string(family)
+			named[fam] |= legacy.dir
+			for _, rt := range legacy.rts {
+				given[fam] = append(given[fam], &v1.VrfBgpRouteTarget{Rt: rt, Direction: legacy.dir.String()})
+			}
+		}
+	}
+
+	families := make(map[string]*v1.VrfBgpFamily, len(prev.GetFamilies())+len(given))
+	for fam, policy := range prev.GetFamilies() {
+		kept, err := routeTargetsWithout(policy.GetRouteTargets(), named[fam])
+		if err != nil {
+			return fmt.Errorf("stored family %q: %w", fam, err)
+		}
+		families[fam] = &v1.VrfBgpFamily{RouteTargets: kept}
+	}
+	for fam, rts := range given {
+		if families[fam] == nil {
+			families[fam] = &v1.VrfBgpFamily{}
+		}
+		families[fam].RouteTargets = append(families[fam].RouteTargets, rts...)
+	}
+	b.Families, b.ImportRts, b.ExportRts = families, nil, nil
 	return nil
+}
+
+// routeTargetsWithout returns rts with the direction bits in dir taken away,
+// leaving out those with no direction left.
+func routeTargetsWithout(rts []*v1.VrfBgpRouteTarget, dir vrfbgp.Direction) ([]*v1.VrfBgpRouteTarget, error) {
+	var kept []*v1.VrfBgpRouteTarget
+	for _, rt := range rts {
+		has, err := vrfbgp.ParseDirection(rt.GetDirection())
+		if err != nil {
+			return nil, err
+		}
+		if left := has &^ dir; left != 0 {
+			kept = append(kept, &v1.VrfBgpRouteTarget{Rt: rt.GetRt(), Direction: left.String()})
+		}
+	}
+	return kept, nil
 }
 
 func vrfBgpRTCommand() *cli.Command {

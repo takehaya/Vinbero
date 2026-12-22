@@ -23,6 +23,22 @@ func uint32Flag(c *cli.Context, name string) (uint32, error) {
 	return uint32(v), nil
 }
 
+// flushScopeFlag reads the flag that limits a flush to one BD or one table.
+//
+// The request says "every one" with 0, so a 0 the user typed cannot be sent
+// as an ID: a flush meant for table 0 would delete the entries of every
+// table. Leaving the flag out is the way to flush everything.
+func flushScopeFlag(c *cli.Context, name string) (uint32, error) {
+	id, err := uint32Flag(c, name)
+	if err != nil {
+		return 0, err
+	}
+	if id == 0 && c.IsSet(name) {
+		return 0, fmt.Errorf("--%s 0 does not select ID 0, nothing was deleted: leave --%s out to flush everything, or remove the entries of ID 0 with the delete command", name, name)
+	}
+	return id, nil
+}
+
 // confirmFlag is the --yes flag of a destructive command.
 //
 // Required only checks that the flag is present, so --yes=false would pass it
