@@ -69,6 +69,25 @@ type ManagedVrfBinding struct {
 	DefaultLocator      string                         `json:"default_locator,omitempty"`
 	MupGTP4SourcePrefix string                         `json:"mup_gtp4_source_prefix,omitempty"`
 	EndpointBehavior    uint16                         `json:"endpoint_behavior,omitempty"`
+	EVPNRT5             *ManagedEVPNRT5Config          `json:"evpn_rt5,omitempty"`
+}
+
+// ManagedEVPNRT5Config persists a binding's EVPN RT5 auto-advertisement
+// settings across restarts.
+type ManagedEVPNRT5Config struct {
+	Enabled   bool   `json:"enabled,omitempty"`
+	UseDT46   bool   `json:"use_dt46,omitempty"`
+	RouterMAC string `json:"router_mac,omitempty"`
+}
+
+func (c *ManagedEVPNRT5Config) UnmarshalJSON(data []byte) error {
+	type plain ManagedEVPNRT5Config
+	var p plain
+	if err := decodeStrict(data, &p); err != nil {
+		return fmt.Errorf("runtime_vrf_bindings.evpn_rt5: %w (a newer vinberod may have written it)", err)
+	}
+	*c = ManagedEVPNRT5Config(p)
+	return nil
 }
 
 // ManagedFamilyPolicy is one family's route targets, in registration order.
@@ -113,6 +132,10 @@ func cloneVrfBindings(in []ManagedVrfBinding) []ManagedVrfBinding {
 				fams[fam] = ManagedFamilyPolicy{RouteTargets: slices.Clone(fp.RouteTargets)}
 			}
 			b.Families = fams
+		}
+		if b.EVPNRT5 != nil {
+			cp := *b.EVPNRT5
+			b.EVPNRT5 = &cp
 		}
 		out[i] = b
 	}

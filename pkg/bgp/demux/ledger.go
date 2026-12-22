@@ -116,7 +116,7 @@ func nlriKey(ev bgp.RouteEvent) string {
 	case ev.EVPN != nil:
 		e := ev.EVPN
 		return join("evpn", string(ev.Family), fmt.Sprint(int(e.Type)), e.RD,
-			fmt.Sprintf("%x", e.ESI), fmt.Sprint(e.EthernetTag), e.MAC, e.IPAddr)
+			fmt.Sprintf("%x", e.ESI), fmt.Sprint(e.EthernetTag), e.MAC, e.IPAddr, e.Prefix)
 	case ev.MUP != nil:
 		m := ev.MUP
 		return join("mup", string(ev.Family), fmt.Sprint(int(m.Type)), m.RD, m.Prefix,

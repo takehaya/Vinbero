@@ -23,6 +23,15 @@ func (f *fakeHeadend) HeadendV4(vrfID uint32, prefix string) (*bpf.HeadendEntry,
 	return e, ok
 }
 
+func (f *fakeHeadend) HeadendV6(vrfID uint32, prefix string) (*bpf.HeadendEntry, bool) {
+	e, ok := f.v6created[fakeHeadendKey(vrfID, prefix)]
+	return e, ok
+}
+
+func (f *fakeHeadend) HeadendV4Count() int { return len(f.v4created) }
+
+func (f *fakeHeadend) HeadendV6Count() int { return len(f.v6created) }
+
 // HeadendV4Anywhere reports whether prefix has a trigger in any VRF.
 func (f *fakeHeadend) HeadendV4Anywhere(prefix string) bool {
 	for k := range f.v4created {

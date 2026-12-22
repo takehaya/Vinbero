@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -232,6 +233,30 @@ type Binding struct {
 	// decapsulation into this VRF, and only while it holds one. Parse
 	// operator input through ParseEndpointBehavior before storing.
 	EndpointBehavior uint16
+	// EVPNRT5 controls EVPN Route Type 5 (IP Prefix) auto-advertisement for
+	// this VRF's local prefixes.
+	EVPNRT5 EVPNRT5Config
+}
+
+// EVPNRT5Config controls EVPN Route Type 5 (IP Prefix) auto-advertisement
+// for a VRF binding.
+type EVPNRT5Config struct {
+	Enabled   bool
+	UseDT46   bool
+	RouterMAC string
+}
+
+// ParseEVPNRT5Config validates and normalizes an EVPN RT5 configuration.
+func ParseEVPNRT5Config(cfg EVPNRT5Config) (EVPNRT5Config, error) {
+	if cfg.RouterMAC == "" {
+		return cfg, nil
+	}
+	hw, err := net.ParseMAC(cfg.RouterMAC)
+	if err != nil || len(hw) != 6 {
+		return EVPNRT5Config{}, fmt.Errorf("evpn_rt5.router_mac %q: must be a 48-bit MAC address", cfg.RouterMAC)
+	}
+	cfg.RouterMAC = hw.String()
+	return cfg, nil
 }
 
 // A binding's non-zero endpoint_behavior lies in
@@ -470,6 +495,11 @@ func (m *Manager) Bind(b Binding) error {
 	if _, err := ParseEndpointBehavior(uint32(b.EndpointBehavior)); err != nil {
 		return err
 	}
+	evpnRT5, err := ParseEVPNRT5Config(b.EVPNRT5)
+	if err != nil {
+		return err
+	}
+	b.EVPNRT5 = evpnRT5
 	// VRF identity is independent of the binding's lifetime.
 	v, err := m.vrf.Ensure(b.VRFName)
 	if err != nil {
@@ -639,29 +669,37 @@ func (m *Manager) MatchImportForFamily(rts []string, fam bgp.Family) (vrfName st
 		if ok && b.VRFName >= vrfName {
 			continue
 		}
-		fp, has := b.Families[fam]
-		if !has {
+		if !familyImportsAny(b.Families[fam], rts) {
 			continue
 		}
-		for _, rt := range fp.RouteTargets {
-			if rt.imports() && slices.Contains(rts, rt.RT) {
-				var facetBD uint16
-				if fam == bgp.FamilyEVPN {
-					v, exists := m.vrf.Get(b.VRFName)
-					if !exists || v.Bridge == nil {
-						// Skip the facet-less candidate entirely (fail-closed):
-						// it must not win the name selection and shadow a
-						// facet-backed binding importing the same RT.
-						break
-					}
-					facetBD = v.Bridge.BdID
-				}
-				vrfName, bdID, ok = b.VRFName, facetBD, true
-				break
+		var facetBD uint16
+		if fam == bgp.FamilyEVPN {
+			var hasBridge bool
+			facetBD, hasBridge = m.resolveEVPNBridgeLocked(b.VRFName)
+			if !hasBridge {
+				continue
 			}
 		}
+		vrfName, bdID, ok = b.VRFName, facetBD, true
 	}
 	return vrfName, bdID, ok
+}
+
+func familyImportsAny(fp FamilyPolicy, rts []string) bool {
+	for _, rt := range fp.RouteTargets {
+		if rt.imports() && slices.Contains(rts, rt.RT) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) resolveEVPNBridgeLocked(vrfName string) (uint16, bool) {
+	v, exists := m.vrf.Get(vrfName)
+	if !exists || v.Bridge == nil {
+		return 0, false
+	}
+	return v.Bridge.BdID, true
 }
 
 // ExportRTsForFamily returns the export-direction route targets declared
@@ -793,6 +831,18 @@ func (m *Manager) ImportTargetsForFamily(rts []string, fam bgp.Family) (targets 
 	}
 	slices.SortFunc(targets, func(a, b ImportTarget) int { return strings.Compare(a.Name, b.Name) })
 	return targets, false
+}
+
+// ImportTargetsForEVPNL3 returns every VRF that imports EVPN L3 routes
+// (RT5 IP Prefix) matching rts, without requiring a bridge facet. When no
+// binding declares FamilyEVPN with any RT, default-allow routes to the global
+// VRF.
+func (m *Manager) ImportTargetsForEVPNL3(rts []string) []ImportTarget {
+	targets, defaultAllow := m.ImportTargetsForFamily(rts, bgp.FamilyEVPN)
+	if defaultAllow {
+		return []ImportTarget{{Name: vrf.GlobalVRFName, ID: vrf.GlobalVRFID}}
+	}
+	return targets
 }
 
 // imports reports whether rt applies in the import direction.

@@ -403,6 +403,84 @@ func bgpCommand() *cli.Command {
 				},
 			},
 			{
+				Name:  "advertise-evpn-prefix",
+				Usage: "Advertise a local EVPN RT5 (IP Prefix, RFC 9136 / RFC 9252 §6.5)",
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "rd", Required: true, Usage: "Route distinguisher, e.g. 65000:100"},
+					&cli.StringFlag{Name: "route-targets", Required: true, Usage: "Export route targets (comma-separated)"},
+					&cli.UintFlag{Name: "ethernet-tag", Usage: "EVPN Ethernet Tag ID"},
+					&cli.StringFlag{Name: "prefix", Required: true, Usage: "IPv4 or IPv6 prefix CIDR"},
+					&cli.StringFlag{Name: "gw-ip", Usage: "Optional RFC 9136 §4.4 gateway IP overlay index"},
+					&cli.StringFlag{Name: "sid", Usage: "Local End.DT4/End.DT6/End.DT46 SID (IPv6)"},
+					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
+					&cli.UintFlag{Name: "color", Usage: "Color Extended Community for SR Policy steering (0 = none)"},
+					&cli.StringFlag{Name: "router-mac", Usage: "Optional Router's MAC extended community (aa:bb:cc:dd:ee:ff)"},
+					&cli.UintFlag{Name: "endpoint-behavior", Usage: "Optional SRv6 Endpoint Behavior codepoint override (0 = End.DT4/End.DT6)"},
+					&cli.StringFlag{Name: "esi", Usage: esiUsage + " Optional; empty is all-zero."},
+				},
+				Action: func(c *cli.Context) error {
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
+					color, err := uint32Flag(c, "color")
+					if err != nil {
+						return err
+					}
+					beh, err := uint32Flag(c, "endpoint-behavior")
+					if err != nil {
+						return err
+					}
+					p := &v1.BgpEvpnPrefix{
+						Rd:               c.String("rd"),
+						RouteTargets:     csvFlag(c.String("route-targets")),
+						EthernetTag:      etag,
+						Prefix:           c.String("prefix"),
+						GwIpAddr:         c.String("gw-ip"),
+						Sid:              c.String("sid"),
+						NextHop:          c.String("next-hop"),
+						Color:            color,
+						RouterMac:        c.String("router-mac"),
+						EndpointBehavior: beh,
+						Esi:              c.String("esi"),
+					}
+					clients := clientsFromContext(c)
+					resp, err := clients.BgpRoute.BgpAdvertiseEvpnPrefix(context.Background(),
+						connect.NewRequest(&v1.BgpAdvertiseEvpnPrefixRequest{Prefixes: []*v1.BgpEvpnPrefix{p}}))
+					if err != nil {
+						return err
+					}
+					return printOperationResult(resp.Msg.Advertised, resp.Msg.Errors, "BgpEvpnPrefix", "advertised")
+				},
+			},
+			{
+				Name:  "withdraw-evpn-prefix",
+				Usage: "Withdraw a previously advertised EVPN RT5 (IP Prefix)",
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "rd", Required: true, Usage: "Route distinguisher"},
+					&cli.UintFlag{Name: "ethernet-tag", Usage: "EVPN Ethernet Tag ID"},
+					&cli.StringFlag{Name: "prefix", Required: true, Usage: "IPv4 or IPv6 prefix CIDR"},
+				},
+				Action: func(c *cli.Context) error {
+					etag, err := uint32Flag(c, "ethernet-tag")
+					if err != nil {
+						return err
+					}
+					k := &v1.BgpEvpnPrefixKey{
+						Rd:          c.String("rd"),
+						EthernetTag: etag,
+						Prefix:      c.String("prefix"),
+					}
+					clients := clientsFromContext(c)
+					resp, err := clients.BgpRoute.BgpWithdrawEvpnPrefix(context.Background(),
+						connect.NewRequest(&v1.BgpWithdrawEvpnPrefixRequest{Keys: []*v1.BgpEvpnPrefixKey{k}}))
+					if err != nil {
+						return err
+					}
+					return printOperationResult(resp.Msg.Withdrawn, resp.Msg.Errors, "BgpEvpnPrefixKey", "withdrawn")
+				},
+			},
+			{
 				Name:  "advertise-mup",
 				Usage: "Advertise a BGP MUP route (SAFI 85; --route-type isd|dsd|t1st|t2st)",
 				Flags: mupRouteFlags(true),

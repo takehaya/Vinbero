@@ -33,14 +33,15 @@ func TestRuntimeBgpStateRoundTripAndPreservation(t *testing.T) {
 	}
 
 	bgpRoutes := &ManagedBgpRoutes{
-		VPN:      []ManagedBgpVpnRoute{{Family: "vpnv4", Prefix: "10.1.0.0/24", RD: "65000:1", RouteTargets: []string{"65000:1"}, SRv6SID: "fd00:1:1:20::", NextHop: "2001:db8::1", Color: 100}},
-		Unicast:  []ManagedBgpUnicastRoute{{Prefix: "2001:db8:1::/48", NextHop: "2001:db8::1"}},
-		SrPolicy: []ManagedBgpSrPolicy{{Color: 300, Endpoint: "fd00:3::1", Distinguisher: 1, Preference: 100, Segments: []string{"fd00:30::1"}, NextHop: "2001:db8::1"}},
-		EvpnMac:  []ManagedBgpEvpnMac{{RD: "65000:10", RouteTargets: []string{"65000:10"}, MAC: "aa:bb:cc:dd:ee:ff", SID: "fd00:1:1:30::", NextHop: "2001:db8::1"}},
-		EvpnImet: []ManagedBgpEvpnImet{{RD: "65000:10", RouteTargets: []string{"65000:10"}, SID: "fd00:1:1:31::", NextHop: "2001:db8::1"}},
-		EvpnEs:   []ManagedBgpEvpnEs{{RD: "65000:10", ESI: "00:11:22:33:44:55:66:77:88:99", EsImportRT: "11:22:33:44:55:66", NextHop: "2001:db8::1"}},
-		EvpnAd:   []ManagedBgpEvpnAd{{RD: "65000:10", RouteTargets: []string{"65000:10"}, ESI: "00:11:22:33:44:55:66:77:88:99", SID: "fd00:1:1:32::", NextHop: "2001:db8::1", SingleActive: true}},
-		Mup:      []ManagedMupRoute{{RouteType: "isd", RD: "65000:1", Prefix: "10.2.0.0/16", SRv6SID: "fd00:1:1:40::", NextHop: "2001:db8::1"}},
+		VPN:        []ManagedBgpVpnRoute{{Family: "vpnv4", Prefix: "10.1.0.0/24", RD: "65000:1", RouteTargets: []string{"65000:1"}, SRv6SID: "fd00:1:1:20::", NextHop: "2001:db8::1", Color: 100}},
+		Unicast:    []ManagedBgpUnicastRoute{{Prefix: "2001:db8:1::/48", NextHop: "2001:db8::1"}},
+		SrPolicy:   []ManagedBgpSrPolicy{{Color: 300, Endpoint: "fd00:3::1", Distinguisher: 1, Preference: 100, Segments: []string{"fd00:30::1"}, NextHop: "2001:db8::1"}},
+		EvpnMac:    []ManagedBgpEvpnMac{{RD: "65000:10", RouteTargets: []string{"65000:10"}, MAC: "aa:bb:cc:dd:ee:ff", SID: "fd00:1:1:30::", NextHop: "2001:db8::1"}},
+		EvpnImet:   []ManagedBgpEvpnImet{{RD: "65000:10", RouteTargets: []string{"65000:10"}, SID: "fd00:1:1:31::", NextHop: "2001:db8::1"}},
+		EvpnEs:     []ManagedBgpEvpnEs{{RD: "65000:10", ESI: "00:11:22:33:44:55:66:77:88:99", EsImportRT: "11:22:33:44:55:66", NextHop: "2001:db8::1"}},
+		EvpnAd:     []ManagedBgpEvpnAd{{RD: "65000:10", RouteTargets: []string{"65000:10"}, ESI: "00:11:22:33:44:55:66:77:88:99", SID: "fd00:1:1:32::", NextHop: "2001:db8::1", SingleActive: true}},
+		EvpnPrefix: []ManagedBgpEvpnPrefix{{RD: "65000:10", RouteTargets: []string{"65000:200"}, EthernetTag: 0, Prefix: "10.50.0.0/24", SID: "fd00:1:1:33::", NextHop: "2001:db8::1", Color: 100, RouterMAC: "02:aa:bb:cc:dd:ee"}},
+		Mup:        []ManagedMupRoute{{RouteType: "isd", RD: "65000:1", Prefix: "10.2.0.0/16", SRv6SID: "fd00:1:1:40::", NextHop: "2001:db8::1"}},
 	}
 	if err := m.SaveRuntimeBgpRoutes(bgpRoutes); err != nil {
 		t.Fatalf("SaveRuntimeBgpRoutes: %v", err)
@@ -93,6 +94,8 @@ func TestRuntimeBgpRecordsRejectUnknownFields(t *testing.T) {
 		{"bgp_evpn_imet", `{"runtime_bgp_routes":{"evpn_imet":[{"rd":"1:1","future":1}]}}`},
 		{"bgp_evpn_es", `{"runtime_bgp_routes":{"evpn_es":[{"rd":"1:1","future":1}]}}`},
 		{"bgp_evpn_ad", `{"runtime_bgp_routes":{"evpn_ad":[{"rd":"1:1","future":1}]}}`},
+		{"bgp_evpn_prefix", `{"runtime_bgp_routes":{"evpn_prefix":[{"rd":"1:1","prefix":"10.0.0.0/24","future":1}]}}`},
+		{"vrf_binding_evpn_rt5", `{"runtime_vrf_bindings":[{"vrf_name":"v1","evpn_rt5":{"enabled":true,"future":1}}]}`},
 		{"bgp_mup", `{"runtime_bgp_routes":{"mup":[{"route_type":"isd","future":1}]}}`},
 	}
 	for _, tc := range cases {

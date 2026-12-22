@@ -38,7 +38,7 @@ func (e *Exporter) ExportStats() ([]VRFExportSnapshot, UnderlayExportSnapshot) {
 	for name, st := range e.vrfs {
 		vrfs = append(vrfs, VRFExportSnapshot{
 			VRFName:  name,
-			Prefixes: len(st.advertised),
+			Prefixes: len(st.advertised) + len(st.evpnRT5Advertised),
 			AtLimit:  st.atLimit,
 		})
 	}

@@ -17,6 +17,7 @@ import (
 const (
 	behaviorEndDT4  = "End.DT4"
 	behaviorEndDT6  = "End.DT6"
+	behaviorEndDT46 = "End.DT46"
 	behaviorEndDT2  = "End.DT2"
 	behaviorEndDT2M = "End.DT2M"
 )
@@ -90,6 +91,8 @@ func behaviorAction(b string) (uint8, bool, bool) {
 		return uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4), false, true
 	case behaviorEndDT6:
 		return uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6), false, true
+	case behaviorEndDT46:
+		return uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46), false, true
 	case behaviorEndDT2:
 		return uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2), true, true
 	case behaviorEndDT2M:
@@ -104,6 +107,8 @@ func actionBehavior(a uint8) (string, bool) {
 		return behaviorEndDT4, true
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6:
 		return behaviorEndDT6, true
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46:
+		return behaviorEndDT46, true
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2:
 		return behaviorEndDT2, true
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M:
@@ -131,6 +136,11 @@ func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager) []e
 				export.ServiceSIDTarget{VRF: b.VRFName, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4), LocatorName: b.DefaultLocator},
 				export.ServiceSIDTarget{VRF: b.VRFName, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6), LocatorName: b.DefaultLocator},
 			)
+			if b.EVPNRT5.Enabled && b.EVPNRT5.UseDT46 {
+				targets = append(targets, export.ServiceSIDTarget{
+					VRF: b.VRFName, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46), LocatorName: b.DefaultLocator,
+				})
+			}
 		}
 		if cfg.BGP.Global.EVPNAutoAdvertise && len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
 			if v, ok := vrfBgpMgr.VRF().Get(b.VRFName); ok && v.Bridge != nil && v.Bridge.BdID != 0 {

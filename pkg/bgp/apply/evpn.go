@@ -275,14 +275,20 @@ func isUsableSRv6SID(sid string) bool {
 }
 
 func (a *Applier) applyEVPN(ev bgp.RouteEvent) {
+	if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
+		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
+		return
+	}
 	a.evpnMu.Lock()
-	defer a.evpnMu.Unlock()
-	defer a.flushTrackedFailure(&a.evpn.writeFailed)
-	a.applyEVPNLocked(ev)
+	a.applyEVPNL2Locked(ev)
+	a.flushTrackedFailure(&a.evpn.writeFailed)
+	a.evpnMu.Unlock()
+	if ev.EVPN.Type == bgp.EVPNRouteTypeMACIP {
+		a.reconcileRT5GWFromRT2(ev.EVPN, ev.IsWithdraw)
+	}
 }
 
-// applyEVPNLocked dispatches one EVPN route. Caller holds evpnMu.
-func (a *Applier) applyEVPNLocked(ev bgp.RouteEvent) {
+func (a *Applier) applyEVPNL2Locked(ev bgp.RouteEvent) {
 	r, withdraw := ev.EVPN, ev.IsWithdraw
 	switch r.Type {
 	case bgp.EVPNRouteTypeMACIP:
@@ -293,8 +299,6 @@ func (a *Applier) applyEVPNLocked(ev bgp.RouteEvent) {
 		a.applyEVPNEthernetSegment(ev)
 	case bgp.EVPNRouteTypeEthernetAD:
 		a.applyEVPNEthernetAD(r, withdraw)
-	default:
-		// RT5 IP Prefix is not decoded, so it never reaches here.
 	}
 }
 
@@ -334,9 +338,9 @@ func (a *Applier) applyEVPNEthernetAD(r *bgp.EVPNRoute, withdraw bool) {
 // retains every NLRI/PathSource reference, so withdrawing one reflected path
 // does not remove another path's RX membership or DF candidacy.
 func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
+	var rt5Events []bgp.RouteEvent
+	var rt2GWEvents []bgp.RouteEvent
 	a.evpnMu.Lock()
-	defer a.evpnMu.Unlock()
-	defer a.flushTrackedFailure(&a.evpn.writeFailed)
 	n := 0
 	err := snapshot(func(ev bgp.RouteEvent) {
 		// Rib-resident paths always carry IsWithdraw=false; the guard keeps a
@@ -344,13 +348,29 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 		if ev.Family != bgp.FamilyEVPN || ev.EVPN == nil || ev.IsWithdraw {
 			return
 		}
-		a.applyEVPNLocked(ev)
 		n++
+		if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
+			rt5Events = append(rt5Events, ev)
+			return
+		}
+		a.applyEVPNL2Locked(ev)
+		if ev.EVPN.Type == bgp.EVPNRouteTypeMACIP && ev.EVPN.IPAddr != "" {
+			rt2GWEvents = append(rt2GWEvents, ev)
+		}
 	})
 	// An empty replay still retries a failed final membership deletion.
 	a.evpn.esMu.Lock()
 	a.syncESPeers()
 	a.evpn.esMu.Unlock()
+	a.flushTrackedFailure(&a.evpn.writeFailed)
+	a.evpnMu.Unlock()
+
+	for _, ev := range rt2GWEvents {
+		a.reconcileRT5GWFromRT2(ev.EVPN, false)
+	}
+	for _, ev := range rt5Events {
+		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, false, ev.ExcludedVRFs)
+	}
 	if err != nil {
 		return fmt.Errorf("replay EVPN rib: %w", err)
 	}

@@ -112,6 +112,17 @@ func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
 	if err != nil {
 		return vrfbgp.Binding{}, err
 	}
+	var evpnRT5 vrfbgp.EVPNRT5Config
+	if rt5 := b.GetEvpnRt5(); rt5 != nil {
+		evpnRT5, err = vrfbgp.ParseEVPNRT5Config(vrfbgp.EVPNRT5Config{
+			Enabled:   rt5.GetEnabled(),
+			UseDT46:   rt5.GetUseDt46(),
+			RouterMAC: rt5.GetRouterMac(),
+		})
+		if err != nil {
+			return vrfbgp.Binding{}, err
+		}
+	}
 	return vrfbgp.Binding{
 		VRFName:             b.GetVrfName(),
 		RD:                  b.GetRd(),
@@ -123,6 +134,7 @@ func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
 		Families:            families,
 		MupGTP4SourcePrefix: mupSrc,
 		EndpointBehavior:    behavior,
+		EVPNRT5:             evpnRT5,
 	}, nil
 }
 
@@ -144,6 +156,13 @@ func bindingToProto(b vrfbgp.Binding) *v1.VrfBgpBinding {
 	// put on the wire.
 	if b.MupGTP4SourcePrefix.IsValid() {
 		out.MupGtp4SourcePrefix = b.MupGTP4SourcePrefix.String()
+	}
+	if b.EVPNRT5 != (vrfbgp.EVPNRT5Config{}) {
+		out.EvpnRt5 = &v1.EvpnRt5Config{
+			Enabled:   b.EVPNRT5.Enabled,
+			UseDt46:   b.EVPNRT5.UseDT46,
+			RouterMac: b.EVPNRT5.RouterMAC,
+		}
 	}
 	return out
 }
@@ -236,9 +255,7 @@ func (s *VrfBgpServer) notifyEVPNBindingCommit(prev, updated vrfbgp.Binding, exi
 		}
 	}
 	if s.evpnReplay != nil && hasNewImportRT(prev, updated, bgp.FamilyEVPN) {
-		if v, ok := s.mgr.VRF().Get(updated.VRFName); ok && v.Bridge != nil {
-			s.evpnReplay()
-		}
+		s.evpnReplay()
 	}
 }
 

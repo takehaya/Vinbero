@@ -785,6 +785,126 @@ func evpnAdTrigger(rd, esi string, etag uint32) string {
 	return fmt.Sprintf("rd=%s esi=%s etag=%d", rd, esi, etag)
 }
 
+func (s *BgpRouteServer) BgpAdvertiseEvpnPrefix(
+	ctx context.Context,
+	req *connect.Request[v1.BgpAdvertiseEvpnPrefixRequest],
+) (*connect.Response[v1.BgpAdvertiseEvpnPrefixResponse], error) {
+	if s.evpn == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errBGPDisabled)
+	}
+	resp := &v1.BgpAdvertiseEvpnPrefixResponse{
+		Advertised: make([]*v1.BgpEvpnPrefix, 0),
+		Errors:     make([]*v1.OperationError, 0),
+	}
+	for _, p := range req.Msg.Prefixes {
+		if err := s.advertiseOneEvpnPrefix(ctx, p); err != nil {
+			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnPrefixTrigger(p.GetRd(), p.GetEthernetTag(), p.GetPrefix()), Reason: err.Error()})
+			continue
+		}
+		resp.Advertised = append(resp.Advertised, p)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (s *BgpRouteServer) advertiseOneEvpnPrefix(ctx context.Context, p *v1.BgpEvpnPrefix) error {
+	if p.GetEndpointBehavior() > 0xFFFF {
+		return fmt.Errorf("endpoint_behavior %d out of uint16 range", p.GetEndpointBehavior())
+	}
+	route, err := s.buildEvpnPrefixRoute(
+		p.GetRd(), p.GetRouteTargets(), p.GetEsi(), p.GetEthernetTag(),
+		p.GetPrefix(), p.GetGwIpAddr(), p.GetSid(), p.GetNextHop(),
+		p.GetColor(), p.GetRouterMac(), uint16(p.GetEndpointBehavior()),
+	)
+	if err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	route.RD = canonicalizeRD(s.evpn, route.RD)
+	if err := s.evpn.PushEVPNIPPrefix(ctx, route); err != nil {
+		return err
+	}
+	key := bgp.EVPNIPPrefixKey{RD: route.RD, EthernetTag: route.EthernetTag, Prefix: route.Prefix}
+	rec := netresource.ManagedBgpEvpnPrefix{
+		RD:               route.RD,
+		RouteTargets:     slices.Clone(p.GetRouteTargets()),
+		ESI:              p.GetEsi(),
+		EthernetTag:      route.EthernetTag,
+		Prefix:           route.Prefix,
+		GWIPAddr:         route.GWIPAddr,
+		SID:              route.L3SRv6SID,
+		NextHop:          route.NextHop,
+		Color:            route.Color,
+		RouterMAC:        route.RouterMAC,
+		EndpointBehavior: route.L3EndpointBehavior,
+	}
+	matchPrefix := func(ep netresource.ManagedBgpEvpnPrefix) bool {
+		return canonicalizeRD(s.evpn, ep.RD) == key.RD && ep.EthernetTag == key.EthernetTag && canonicalPrefix(ep.Prefix) == key.Prefix
+	}
+	if prev, hadPrev, err := persistBgpUpsert(s.persist, s.persist.evpnPrefix, key, rec, &s.persist.unrestored.EvpnPrefix, matchPrefix); err != nil {
+		if rbErr := s.rollbackEvpnPrefix(ctx, key, prev, hadPrev); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *BgpRouteServer) BgpWithdrawEvpnPrefix(
+	ctx context.Context,
+	req *connect.Request[v1.BgpWithdrawEvpnPrefixRequest],
+) (*connect.Response[v1.BgpWithdrawEvpnPrefixResponse], error) {
+	if s.evpn == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errBGPDisabled)
+	}
+	resp := &v1.BgpWithdrawEvpnPrefixResponse{
+		Withdrawn: make([]*v1.BgpEvpnPrefixKey, 0),
+		Errors:    make([]*v1.OperationError, 0),
+	}
+	for _, k := range req.Msg.Keys {
+		if err := s.withdrawOneEvpnPrefix(ctx, k); err != nil {
+			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnPrefixTrigger(k.GetRd(), k.GetEthernetTag(), k.GetPrefix()), Reason: err.Error()})
+			continue
+		}
+		resp.Withdrawn = append(resp.Withdrawn, k)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (s *BgpRouteServer) withdrawOneEvpnPrefix(ctx context.Context, k *v1.BgpEvpnPrefixKey) error {
+	pfx, err := netip.ParsePrefix(k.GetPrefix())
+	if err != nil {
+		return fmt.Errorf("invalid prefix %q: %w", k.GetPrefix(), err)
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	key := bgp.EVPNIPPrefixKey{
+		RD:          canonicalizeRD(s.evpn, k.GetRd()),
+		EthernetTag: k.GetEthernetTag(),
+		Prefix:      pfx.Masked().String(),
+	}
+	matchPrefix := func(ep netresource.ManagedBgpEvpnPrefix) bool {
+		return canonicalizeRD(s.evpn, ep.RD) == key.RD && ep.EthernetTag == key.EthernetTag && canonicalPrefix(ep.Prefix) == key.Prefix
+	}
+	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.evpnPrefix, key, &s.persist.unrestored.EvpnPrefix, matchPrefix)
+	if err != nil {
+		return err
+	}
+	if err := s.evpn.WithdrawEVPNIPPrefix(ctx, key); err != nil {
+		if hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnPrefix) {
+			if rbErr := persistBgpReinsert(s.persist, s.persist.evpnPrefix, key, prev, hadPrev, &s.persist.unrestored.EvpnPrefix, prevUn); rbErr != nil {
+				return errors.Join(err, rbErr)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func evpnPrefixTrigger(rd string, etag uint32, prefix string) string {
+	return fmt.Sprintf("rd=%s etag=%d prefix=%s", rd, etag, prefix)
+}
+
 func protoToAdvertiseEvpnMac(m *v1.BgpEvpnMac) (bgp.EVPNRoute, error) {
 	return advertiseEvpnMacFromFields(m.GetRd(), m.GetRouteTargets(), m.GetEsi(), m.GetEthernetTag(), m.GetMac(), m.GetSid(), m.GetNextHop())
 }

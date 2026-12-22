@@ -77,6 +77,9 @@ func selectVPNMembers(paths map[vpnPathKey]*vpnPath) []*vpnPath {
 		if c := cmp.Compare(a.p.sid, b.p.sid); c != 0 {
 			return c
 		}
+		if c := cmp.Compare(a.key.origin, b.key.origin); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(a.key.rd, b.key.rd); c != 0 {
 			return c
 		}

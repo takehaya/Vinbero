@@ -95,6 +95,7 @@ type Applier struct {
 	vpnQuiet       bool
 	vpnQuietDenied int
 	vpnGroups      *vpnGroupTable
+	rt5GW          *rt5GWState
 	// mupDefaultAllow forces every MUP session route through the historical
 	// default-allow path even when some VRF binding has declared a mup_ipv*
 	// family. It is the escape hatch for the asymmetric-expansion case where
@@ -174,6 +175,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		srPolicy:     newSRPolicyTable(dp, logger),
 		prober:       prober.Noop{},
 		vpnGroups:    newVPNGroupTable(dp, localASN, logger),
+		rt5GW:        newRT5GWState(),
 		evpn:         newEVPNTable(),
 		mupT1ST:      make(map[mupT1STKey]*mupSessionState),
 		mupT2ST:      make(map[mupT2STKey]*mupSessionState),
