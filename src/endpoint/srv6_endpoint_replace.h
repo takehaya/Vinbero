@@ -17,10 +17,12 @@
 // least significant ceil(log2(K)) bits, and the endpoint replaces only
 // the C-SID part of the DA (bits [LBL..LBL+LNFL-1]) while walking a
 // container. Crossing to the next container replaces the C-SID and
-// resets the index to K-1; the full 128-bit DA reload happens only when
-// a container ends early on a zero C-SID (R06-R10), because the next
-// segment list entry is then a fully formed SID rather than a packed
-// container.
+// resets the index to K-1; the full 128-bit DA reload happens when a
+// container ends early on a zero C-SID (R06-R10), or when crossing at
+// idx == 0 hits an explicit all-zero 128-bit terminator container (::)
+// followed by another segment (for 1-SID or (1 + m*K) full-container
+// transport sequences), because the next segment list entry is then a
+// fully formed SID rather than a packed container.
 //
 // One execution on the DA for LNFL=32 (K=4), LBL=48:
 //
@@ -264,9 +266,102 @@ static __always_inline int replace_exhaust_container(
                         STATS_REPLACE_CSID_DROP);
 }
 
+enum replace_step_result {
+    REPLACE_STEP_COMMITTED = 0,
+    REPLACE_STEP_EXHAUST   = 1,
+    REPLACE_STEP_DROP      = 2,
+};
+
 // R01-R11 & R19-R21: walk within the current container (idx != 0).
-// Returns 1 if finished/dropped (*out_action holds the XDP action), or 0 to continue to R20.
 static __always_inline int replace_advance_in_container(
+    struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh,
+    void *data_end,
+    __u8 *da,
+    struct sid_aux_entry *aux,
+    int csid_bytes,
+    __u8 idx,
+    __u8 idx_mask,
+    __u8 sl,
+    __u8 last,
+    __u8 *exhaust_sl)
+{
+    if (sl > last)
+        return REPLACE_STEP_DROP;
+    idx--;
+    __u32 c;
+    if (replace_read_csid(srh, data_end, sl, idx, csid_bytes, &c) != 0)
+        return REPLACE_STEP_DROP;
+    if (c == 0) {
+        *exhaust_sl = sl;
+        return REPLACE_STEP_EXHAUST;
+    }
+    // R19-R21: replace the C-SID part of the DA in place (or, for
+    // End.LBS/End.XLBS, compose it on the target block).
+    ip6h->hop_limit--;
+    if (replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask) != 0)
+        return REPLACE_STEP_DROP;
+    return REPLACE_STEP_COMMITTED;
+}
+
+// Return 1 when Segment List entry `sl` is all-zero (::), 0 otherwise.
+static __always_inline int replace_is_zero_container(
+    struct ipv6_sr_hdr *srh, void *data_end, __u8 sl)
+{
+    if (sl >= MAX_SEGMENTS)
+        return 0;
+    void *p = (void *)srh + 8 + (sl * 16);
+    if (p + 16 > data_end)
+        return 0;
+    __u64 a, b;
+    __builtin_memcpy(&a, p, sizeof(a));
+    __builtin_memcpy(&b, p + sizeof(a), sizeof(b));
+    return (a | b) == 0;
+}
+
+// R12-R18: cross into the next packed container (idx == 0).
+static __always_inline int replace_cross_container(
+    struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh,
+    void *data_end,
+    __u8 *da,
+    struct sid_aux_entry *aux,
+    int csid_bytes,
+    __u8 idx_mask,
+    __u8 sl,
+    __u8 last,
+    __u8 *exhaust_sl)
+{
+    if (sl > last + 1 || sl == 0)
+        return REPLACE_STEP_DROP;
+    __u8 nsl = sl - 1;
+    __u8 idx = idx_mask; // K-1
+    __u32 c;
+    if (replace_read_csid(srh, data_end, nsl, idx, csid_bytes, &c) != 0)
+        return REPLACE_STEP_DROP;
+    if (c == 0) {
+        // An all-zero 128-bit container (::) followed by another segment is
+        // the explicit terminator for a 1-SID or (1 + m*K) full-container
+        // sequence transitioning to a 128-bit uncompressed SID at SegList[nsl - 1].
+        // Any other zero in position K-1 (nsl == 0 or non-zero upper bytes)
+        // is malformed and drops unmutated.
+        if (nsl > 0 && replace_is_zero_container(srh, data_end, nsl)) {
+            *exhaust_sl = nsl;
+            return REPLACE_STEP_EXHAUST;
+        }
+        return REPLACE_STEP_DROP;
+    }
+    srh->segments_left = nsl;
+    ip6h->hop_limit--;
+    if (replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask) != 0)
+        return REPLACE_STEP_DROP;
+    return REPLACE_STEP_COMMITTED;
+}
+
+// Execute one REPLACE-C-SID advance or container cross, sharing a single
+// replace_exhaust_container site across both paths. Returns 1 if finished or
+// dropped (*out_action holds the XDP action), or 0 to continue to R20.
+static __always_inline int replace_step_container(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
@@ -283,60 +378,24 @@ static __always_inline int replace_advance_in_container(
     __u16 l3_offset,
     int *out_action)
 {
-    if (sl > last) {
-        *out_action = xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
-        return 1;
-    }
-    idx--;
-    __u32 c;
-    if (replace_read_csid(srh, data_end, sl, idx, csid_bytes, &c) != 0) {
-        *out_action = xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
-        return 1;
-    }
-    if (c == 0) {
+    __u8 exhaust_sl = 0;
+    int step;
+    if (idx != 0)
+        step = replace_advance_in_container(ip6h, srh, data_end, da, aux,
+                                            csid_bytes, idx, idx_mask, sl, last,
+                                            &exhaust_sl);
+    else
+        step = replace_cross_container(ip6h, srh, data_end, da, aux,
+                                       csid_bytes, idx_mask, sl, last,
+                                       &exhaust_sl);
+    if (step == REPLACE_STEP_COMMITTED)
+        return 0;
+    if (step == REPLACE_STEP_EXHAUST)
         *out_action = replace_exhaust_container(ctx, ip6h, srh, data_end, da, entry,
-                                                aux, is_endx, sl, l3_offset);
-        return 1;
-    }
-    // R19-R21: replace the C-SID part of the DA in place (or, for
-    // End.LBS/End.XLBS, compose it on the target block).
-    ip6h->hop_limit--;
-    if (replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask) != 0) {
+                                                aux, is_endx, exhaust_sl, l3_offset);
+    else
         *out_action = xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
-        return 1;
-    }
-    return 0;
-}
-
-// R12-R18: cross into the next packed container (idx == 0).
-// Returns 0 on success, or -1 on drop.
-static __always_inline int replace_cross_container(
-    struct ipv6hdr *ip6h,
-    struct ipv6_sr_hdr *srh,
-    void *data_end,
-    __u8 *da,
-    struct sid_aux_entry *aux,
-    int csid_bytes,
-    __u8 idx_mask,
-    __u8 sl,
-    __u8 last)
-{
-    if (sl > last + 1 || sl == 0)
-        return -1;
-    __u8 nsl = sl - 1;
-    __u8 idx = idx_mask; // K-1
-    __u32 c;
-    if (replace_read_csid(srh, data_end, nsl, idx, csid_bytes, &c) != 0)
-        return -1;
-    // Position K-1 of a packed container is its first C-SID, which a
-    // well-formed sequence never leaves zero (the reserved
-    // terminator); forwarding on it would write an unroutable C-SID
-    // into the DA, so treat it as malformed.
-    if (c == 0)
-        return -1;
-    srh->segments_left = nsl;
-    ip6h->hop_limit--;
-    return replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask);
+    return 1;
 }
 
 // End / End.X with REPLACE-CSID, shared core. is_endx and csid_bytes are
@@ -407,17 +466,11 @@ static __always_inline int process_end_replace_core(
     if (ip6h->hop_limit <= 1)
         return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
-    if (idx != 0) {
-        int adv_action = XDP_DROP;
-        if (replace_advance_in_container(ctx, ip6h, srh, data_end, da, entry,
-                                         aux, is_endx, csid_bytes, idx,
-                                         idx_mask, sl, last, l3_offset,
-                                         &adv_action))
-            return adv_action;
-    } else if (replace_cross_container(ip6h, srh, data_end, da, aux,
-                                       csid_bytes, idx_mask, sl, last) != 0) {
-        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
-    }
+    int step_action = XDP_DROP;
+    if (replace_step_container(ctx, ip6h, srh, data_end, da, entry, aux,
+                               is_endx, csid_bytes, idx, idx_mask, sl, last,
+                               l3_offset, &step_action))
+        return step_action;
 
     // PSP (the R20 insertion point) runs before the local re-dispatch for
     // the same reason as in the R09 branch above: the pop is this entry's
