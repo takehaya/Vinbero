@@ -79,8 +79,8 @@ binding の扱いは次のとおりです。
 
 ADD は次の順に進みます。
 
-1. IPAM ADD で IPv4 アドレスを得ます
-2. attachment を `dataDir` に記録します。以降で失敗したときは DEL と同じ手順で巻き戻します
+1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD が失敗したときは、lease を書いた後に失敗したのかもしれないので、IPAM DEL を行い、記録を消してエラーを返します (IPAM plugin が無く、起動できなかったときは IPAM DEL を行いません)。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal)、結果を読めず IPAM DEL も失敗したとき、IPAM DEL が「後でやり直せ」(CNI の error code 11) を返したときは、lease が残っているかもしれないので記録を残し、DEL か掃除が lease を解放します。ADD と IPAM DEL の両方がそれ以外のエラーを返したときは、記録を残しません。IPAM plugin が拒否する設定では後の IPAM DEL も失敗し続け、pod の再試行のたびに記録が増えるためです
+2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
 4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます
 5. host veth を VRF に enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
@@ -88,7 +88,7 @@ ADD は次の順に進みます。
 
 DEL は記録を読み、逆順に /32 と neighbour の削除 (withdraw)、`DeviceDetach`、`VrfAcRemove`、veth の削除、IPAM DEL を行います。どの手順も「既に無い」を成功として扱います。pod の netns を消すと、kernel は veth の対を少し遅れて消します。そのため、DEL が見つけた host veth が、その直後に消えることもあります。この場合も、veth と一緒に消える /32 と neighbour、veth 自身は消えたものとして扱います。記録が無い場合 (ADD が途中で止まった、DEL の再実行) も、veth の名前は導出できるので data plane 側は片付きます。途中の手順が失敗すると記録を残してエラーを返します。`VrfAcRemove` が失敗した場合は veth の削除と IPAM DEL を行いません。veth を消せなかった場合は IPAM DEL を行いません (pod がまだそのアドレスを使えるためです。L2 mode と、vinberod に届かないときも同じです)。vinberod に届かない場合は [vinberod に届かないとき](#vinberod-に届かないとき) のとおりです。
 
-記録も導出した名前の host veth も無い場合 (IPAM ADD の後、記録の前に ADD が kill された、ADD が自分で片付けた、DEL の再実行) と、veth を作る前に止まった ADD の記録 (veth の MAC を持たない記録) で host veth が無い場合は、node に残るものは lease だけです。この場合は IPAM DEL を行い、veth の attach と AC を外すよう vinberod に 1 度だけ頼み (RPC の timeout 1 回分か、停止の締切まで)、応答が無くても、エラーが返っても、成功を返します。vinberod は消えた veth の AC、attach、L2 回線を自分で外すからです。L2 mode でも同じです。IPAM DEL が失敗した場合はエラーを返し、runtime の再実行を待ちます。記録の無い DEL (記録が decode できない場合を含みます) が失敗したときは、導出した内容と command の network configuration、`CNI_ARGS` を、DEL が書いた印を付けて記録します。runtime が DEL を再実行しなくても、veth が消えた後に掃除がその記録を片付けます。次の DEL か ADD は、この記録でなく自分の network configuration を使います。1 回目の DEL の設定が誤っていても、直した設定でやり直せば lease を解放できます。
+記録も導出した名前の host veth も無い場合 (ADD が自分で片付けた、DEL の再実行) と、veth を作る前に止まった ADD の記録 (veth の MAC を持たない記録) で host veth が無い場合は、node に残るものは lease だけです。この場合は IPAM DEL を行い、veth の attach と AC を外すよう vinberod に 1 度だけ頼み (RPC の timeout 1 回分か、停止の締切まで)、応答が無くても、エラーが返っても、成功を返します。vinberod は消えた veth の AC、attach、L2 回線を自分で外すからです。L2 mode でも同じです。IPAM DEL が失敗した場合はエラーを返し、runtime の再実行を待ちます。記録の無い DEL (記録が decode できない場合を含みます) が失敗したときは、導出した内容と command の network configuration、`CNI_ARGS` を、DEL が書いた印を付けて記録します。runtime が DEL を再実行しなくても、veth が消えた後に掃除がその記録を片付けます。次の DEL か ADD は、この記録でなく自分の network configuration を使います。1 回目の DEL の設定が誤っていても、直した設定でやり直せば lease を解放できます。
 
 IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で行います。lease は ADD の `ipam` の節が指す pool と保存先にあるので、その後に `ipam` の節を書き換えた設定で DEL が来ても、元の lease を解放します。ADD が前の attachment を片付けるときも同じです。記録が無い場合と、記録に network configuration が無い場合 (前の版の plugin の記録) は、command の network configuration と `CNI_ARGS` を使います。
 
@@ -125,6 +125,8 @@ L3 mode の ADD の途中で vinberod に届かなかった場合も、veth、IP
 
 runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ頼みます。L3 mode の記録は、届かなくても lease と記録を片付けます (AC は上と同じく vinberod が外します)。L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録は、DEL と同じく vinberod に届くまで lease と記録を残し、次の掃除でやり直します。veth の MAC を持たない記録 (veth を作る前に止まった ADD の記録) は、mode によらず lease を解放して記録を消します ([ADD / DEL / CHECK](#add--del--check))。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
 
+掃除は 1 回につき 5 秒で打ち切り、残りは次の掃除に回します。掃除は command の結果を返す前に走るので、node の再起動後に記録が多く残っていても、pod の ADD が runtime の期限を超えないようにするためです。期限は IPAM DEL と vinberod の RPC にも効き、期限が来ると IPAM plugin の process も止めて記録を残します。vinberod には記録 1 つにつき 2 秒まで頼みます。応答が無ければ、その回の掃除では以後 vinberod に頼まず、応答の要る記録 (L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録) を次の掃除に回し、応答の要らない記録だけを片付けます。片付ける順は毎回変えるので、いつも期限まで終わらない記録があっても、ほかの記録の片付けは進みます。
+
 pod の netns と一緒に kernel が消した /32 は、vinberod が link の削除を見て VRF table を読み直し、広告を取り下げます ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。DEL が netns より後に来た場合も同じです。
 
 掃除は、片付ける attachment の lock を待たずに取れたときだけ、記録がまだあり host veth がまだ無いことを確かめ直してから片付けます。その attachment の command が動いている間 (記録を書いてから veth を作るまでの ADD を含みます) は飛ばし、次の掃除でやり直します。network configuration を持たない記録 (前の版の plugin の記録) は対象外です。読めない file、decode できない file、名前と中身の合わない file も対象外で、掃除はその path を stderr の warning に出します。
@@ -135,15 +137,16 @@ CNI 1.1 の GC (`cni.dev/valid-attachments`) には対応しません。containe
 
 ### lock
 
-ADD / DEL / CHECK は、その attachment (container ID と interface 名) の lock を、始めから終わりまで持ちます。lock は `dataDir/locks/` の attachment ごとの file の flock で、同じ attachment の command は 1 つずつ進み、記録、veth、アドレス、vinberod の状態が混ざりません。別の attachment の command は、IPAM と vinberod の RPC を含めて並行に進みます。IPAM plugin はもともと並行する command に耐え (runtime は別の pod の CNI を同時に呼びます)、vinberod は RPC を自分で 1 つずつ処理します。
+ADD / DEL / CHECK は、その attachment (container ID と interface 名) の lock を、始めから終わりまで持ちます。lock は `dataDir/locks/` の attachment ごとの file の flock で、同じ attachment の command は 1 つずつ進み、記録、veth、アドレス、vinberod の状態が混ざりません。IPAM plugin の process もこの lock を引き継ぎます。runtime が期限切れで plugin だけを kill すると、kernel が IPAM の process も止め (`PR_SET_PDEATHSIG`)、lock はその process が終わった後に外れます。そのため、次の DEL が終わった後に、残った IPAM の process が lease を書くことはありません。別の attachment の command は、IPAM と vinberod の RPC を含めて並行に進みます。IPAM plugin はもともと並行する command に耐え (runtime は別の pod の CNI を同時に呼びます)、vinberod は RPC を自分で 1 つずつ処理します。
 
-複数の attachment が共有するものだけは、`dataDir` の lock (`dataDir/.node.lock`) を短く持って 1 つずつ行います。
+複数の attachment が共有するものは、`dataDir` の 2 つの lock で守ります。
 
-- VRF と binding の確認と作成 (`VrfShow` と `VrfCreate`、`VrfBgpList` と `VrfBgpBind`)。`VrfShow` には `skip_member_check` を付け、vinberod に host の interface をすべて読ませません ([vrf.md](vrf.md))。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)
-- L2 mode の bridge domain の確認、binding、bridge の hardening
-- 停止の印 (`.daemon-unreachable`) と掃除の印 (`.swept`) の読み書き
+- `.node.lock` は、VRF と binding の作成 (`VrfCreate` と `VrfBgpBind`) を 1 つずつ行うための lock です。ADD は先に lock を取らずに `VrfShow` と `VrfBgpList` で確かめ、足りないものがあるときだけ lock を取り、確かめ直してから作ります。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)。確認は lock の外なので、応答しない vinberod に同時に来た ADD は、それぞれの timeout だけ待ち、1 つずつ順に待つことはありません。`VrfShow` には `skip_member_check` を付け、vinberod に host の interface をすべて読ませません ([vrf.md](vrf.md))
+- `.marker.lock` は、停止の印 (`.daemon-unreachable`) と掃除の印 (`.swept`) を読み書きするための lock です。持つのは file を読み書きする間だけで、RPC をまたぎません。そのため、attachment を片付ける command が、別の command の RPC を待つことはありません
 
-attachment の lock を持ったまま `dataDir` の lock を取ることはありますが、逆はありません。掃除は別の attachment の lock を待たずに取るので、lock どうしが待ち合うことはありません。attachment の記録が無くなった command は、lock を離す前に lock の file を消します。同じ file で待っていた command は、lock を取った後に file が消えていれば開き直すので、1 つの attachment の lock を 2 つの command が同時に持つことはありません。
+L2 mode の bridge domain の確認と bridge の hardening は lock を取りません。hardening は決まった値を書くだけなので、同時に行っても結果は同じです。
+
+attachment の lock を持ったまま `dataDir` の lock を取ることはありますが、逆はありません。`dataDir` の 2 つの lock を同時に持つこともありません。掃除は別の attachment の lock を待たずに取るので、lock どうしが待ち合うことはありません。lock を待つ時間には上限があります。attachment の lock と `.node.lock` は 1 分までで (ADD の `VrfCreate` の前の `.node.lock` は、停止中なら配線の締切まで)、取れなければ、command は待った lock の path を含むエラーで失敗します。`.marker.lock` は 1 秒までで、取れなければ warning を出し、印を読み書きせずに進みます。attachment の記録が無くなった command は、lock を離す前に lock の file を消します。同じ file で待っていた command は、lock を取った後に file が消えていれば開き直すので、1 つの attachment の lock を 2 つの command が同時に持つことはありません。
 
 前の版の plugin は、command の全体で `dataDir/.lock` を排他で持ちます。この版の command は `.lock` を共有で全体に持つので、この版どうしは並行に進み、upgrade の途中で前の版の command と同時に動くことはありません。
 
@@ -386,7 +389,7 @@ vinberod を通さず operator が `headend-l2` などで bridge domain を組�
 
 ADD は次の順です。VRF 0 への露出を避けるため、pod 側は最後まで down に保ちます。
 
-1. IPAM ADD で IPv4 アドレスを得て、attachment を記録します
+1. attachment をアドレス無しで記録してから IPAM ADD で IPv4 アドレスを得て、記録に書き足します (L3 mode と同じです)
 2. config の bridge facet (と、binding を書いていれば binding) を確認します
 3. bridge を hardening します
 4. veth を作り、pod 側の TX checksum offload を切ります (pod 側は down。`txChecksumOffload: true` なら切りません)

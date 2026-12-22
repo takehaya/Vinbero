@@ -33,12 +33,17 @@ type Binding struct {
 // Daemon is the part of the vinberod API the plugin drives. Every call is
 // idempotent, so a retried ADD or DEL converges.
 type Daemon interface {
-	// EnsureVRF creates the kernel VRF unless vinberod already has it on
-	// the same table; another table is an error.
+	// VRFReady reports whether vinberod has the VRF on the table, so
+	// EnsureVRF would change nothing; another table is an error.
+	VRFReady(ctx context.Context, name string, tableID uint32) (bool, error)
+	// EnsureVRF creates the kernel VRF unless vinberod already has it
+	// (VRFReady).
 	EnsureVRF(ctx context.Context, name string, tableID uint32) error
-	// EnsureBinding binds the VRF when it has no binding yet. An existing
-	// binding is kept; it must use the same RD and the binding's
-	// redistribution list.
+	// BindingReady reports whether the VRF is bound already, so
+	// EnsureBinding would change nothing. An existing binding is kept; it
+	// must agree with b (checkBinding).
+	BindingReady(ctx context.Context, b Binding) (bool, error)
+	// EnsureBinding binds the VRF when it has no binding yet (BindingReady).
 	EnsureBinding(ctx context.Context, b Binding) error
 	// AddAC adds the veth as an AC of the VRF that vinberod removes once
 	// the veth is gone, and reports whether vinberod said it will (a
@@ -98,10 +103,13 @@ func NewDaemon(serverURL string) Daemon {
 
 // daemonUnreachable reports an error that says vinberod did not answer: no
 // connection (it is stopped or restarting) or no reply in time. Any other
-// error is vinberod's answer.
+// error is vinberod's answer. Of joined errors, one is enough.
 func daemonUnreachable(err error) bool {
 	if err == nil {
 		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		return slices.ContainsFunc(joined.Unwrap(), daemonUnreachable)
 	}
 	switch connect.CodeOf(err) {
 	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
@@ -121,23 +129,30 @@ func opErrors(errs []*v1.OperationError) error {
 	return fmt.Errorf("%s", strings.Join(reasons, "; "))
 }
 
-func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) error {
-	showCtx, cancelShow := d.bound(ctx)
-	defer cancelShow()
-	show, err := d.vrf.VrfShow(showCtx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
+func (d *rpcDaemon) VRFReady(ctx context.Context, name string, tableID uint32) (bool, error) {
+	ctx, cancel := d.bound(ctx)
+	defer cancel()
+	show, err := d.vrf.VrfShow(ctx, connect.NewRequest(&v1.VrfShowRequest{SkipMemberCheck: true}))
 	if err != nil {
-		return fmt.Errorf("VrfShow: %w", err)
+		return false, fmt.Errorf("VrfShow: %w", err)
 	}
-	// VrfCreate on an existing VRF replaces its device facet with the
-	// request's and writes the state file, so it only runs when needed.
 	for _, v := range show.Msg.GetVrfs() {
 		if v.GetName() != name || v.GetIfindex() == 0 {
 			continue
 		}
 		if v.GetTableId() != tableID {
-			return fmt.Errorf("vrf %s exists with table %d, the network configuration says %d", name, v.GetTableId(), tableID)
+			return false, fmt.Errorf("vrf %s exists with table %d, the network configuration says %d", name, v.GetTableId(), tableID)
 		}
-		return nil
+		return true, nil
+	}
+	return false, nil
+}
+
+func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) error {
+	// VrfCreate on an existing VRF replaces its device facet with the
+	// request's and writes the state file, so it only runs when needed.
+	if ready, err := d.VRFReady(ctx, name, tableID); err != nil || ready {
+		return err
 	}
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
@@ -153,17 +168,25 @@ func (d *rpcDaemon) EnsureVRF(ctx context.Context, name string, tableID uint32) 
 	return nil
 }
 
-func (d *rpcDaemon) EnsureBinding(ctx context.Context, b Binding) error {
-	listCtx, cancel := d.bound(ctx)
+func (d *rpcDaemon) BindingReady(ctx context.Context, b Binding) (bool, error) {
+	ctx, cancel := d.bound(ctx)
 	defer cancel()
-	list, err := d.vrfBgp.VrfBgpList(listCtx, connect.NewRequest(&v1.VrfBgpListRequest{}))
+	list, err := d.vrfBgp.VrfBgpList(ctx, connect.NewRequest(&v1.VrfBgpListRequest{}))
 	if err != nil {
-		return fmt.Errorf("VrfBgpList: %w", err)
+		return false, fmt.Errorf("VrfBgpList: %w", err)
 	}
 	for _, cur := range list.Msg.GetBindings() {
 		if cur.GetVrfName() == b.VRF {
-			return checkBinding(cur, b)
+			err := checkBinding(cur, b)
+			return err == nil, err
 		}
+	}
+	return false, nil
+}
+
+func (d *rpcDaemon) EnsureBinding(ctx context.Context, b Binding) error {
+	if ready, err := d.BindingReady(ctx, b); err != nil || ready {
+		return err
 	}
 	families := make(map[string]*v1.VrfBgpFamily)
 	for _, rt := range b.RTs {

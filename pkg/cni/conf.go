@@ -293,6 +293,20 @@ func (c *NetConf) WantsBinding() bool {
 	return c.RD != "" || len(c.RTs) > 0 || c.Locator != ""
 }
 
+// binding is the BGP binding the configuration carries, or nil. Pod /32s of
+// L3 mode are advertised by redistributing static routes; L2 mode has no
+// route table to redistribute.
+func (c *NetConf) binding() *Binding {
+	if !c.WantsBinding() {
+		return nil
+	}
+	b := &Binding{VRF: c.VRF, RD: c.RD, RTs: c.RTs, Locator: c.Locator, MaxPrefixes: c.MaxPrefixes}
+	if c.Mode != ModeL2 {
+		b.Redistribute = []string{"static"}
+	}
+	return b
+}
+
 // validIfname applies the kernel's interface name rules.
 func validIfname(name string) error {
 	switch {

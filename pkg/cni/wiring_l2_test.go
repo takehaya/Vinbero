@@ -34,6 +34,7 @@ func TestAddL2WiresInOrder(t *testing.T) {
 	want := []string{
 		"ipam-add host-local",
 		"rpc bd-verify tenant-l2 br-l2 100",
+		"rpc vrf-bgp-list tenant-l2",
 		"rpc vrf-bgp-bind tenant-l2 65100:1 LOC1",
 		"harden br-l2",
 		"veth /var/run/netns/c1 net1 " + host + " mtu=1422",
