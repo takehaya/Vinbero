@@ -169,7 +169,7 @@ func projectST1(e routes.Entry) resolve.Value[ST1] {
 		// as withdrawn.
 		return resolve.Bad[ST1]("invalid ST1 TEID 0")
 	}
-	return resolve.Known(ST1{r.RD.String(), r.Prefix.Masked(), r.EndpointAddress, source, binary.BigEndian.Uint32(teid[:]), r.QFI, service(e)})
+	return resolve.Known(ST1{gobgppath.RDString(r.RD), r.Prefix.Masked(), r.EndpointAddress, source, binary.BigEndian.Uint32(teid[:]), r.QFI, service(e)})
 }
 func projectISD(e routes.Entry) resolve.Value[ISD] {
 	n, state, reason := route(e, bgp.MUP_ROUTE_TYPE_INTERWORK_SEGMENT_DISCOVERY)
@@ -182,7 +182,7 @@ func projectISD(e routes.Entry) resolve.Value[ISD] {
 	}
 	// Missing or unusable service information remains on the candidate. A
 	// builder failure must not cause selection of a less-specific ISD.
-	return resolve.Known(ISD{r.RD.String(), r.Prefix.Masked(), service(e)})
+	return resolve.Known(ISD{gobgppath.RDString(r.RD), r.Prefix.Masked(), service(e)})
 }
 func projectST2(e routes.Entry) resolve.Value[ST2] {
 	n, state, reason := route(e, bgp.MUP_ROUTE_TYPE_TYPE_2_SESSION_TRANSFORMED)
@@ -202,7 +202,7 @@ func projectST2(e routes.Entry) resolve.Value[ST2] {
 	}
 	teid := r.TEID.As4()
 	value := binary.BigEndian.Uint32(teid[:]) & (^uint32(0) << uint(32-bits))
-	return resolve.Known(ST2{r.RD.String(), r.EndpointAddress, value, uint8(bits), direct(e), service(e)})
+	return resolve.Known(ST2{gobgppath.RDString(r.RD), r.EndpointAddress, value, uint8(bits), direct(e), service(e)})
 }
 func projectDSD(e routes.Entry) resolve.Value[DSD] {
 	n, state, reason := route(e, bgp.MUP_ROUTE_TYPE_DIRECT_SEGMENT_DISCOVERY)
@@ -213,5 +213,5 @@ func projectDSD(e routes.Entry) resolve.Value[DSD] {
 	if !ok || r == nil || r.RD == nil || !usableIP(r.Address) || (n.Afi == bgp.AFI_IP) != r.Address.Is4() {
 		return resolve.Bad[DSD]("invalid DSD fields")
 	}
-	return resolve.Known(DSD{r.RD.String(), r.Address, direct(e), service(e)})
+	return resolve.Known(DSD{gobgppath.RDString(r.RD), r.Address, direct(e), service(e)})
 }

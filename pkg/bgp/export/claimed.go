@@ -8,13 +8,13 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -150,22 +150,11 @@ func (e *Exporter) canonicalPendingKey(key bgp.RouteKey) bgp.RouteKey {
 }
 
 func canonicalizeRDNumeric(rd string) (string, bool) {
-	left, right, ok := strings.Cut(rd, ":")
-	if !ok {
+	id, err := vpnid.Parse(rd)
+	if err != nil {
 		return rd, false
 	}
-	if a, errA := strconv.ParseUint(left, 10, 32); errA == nil {
-		if b, errB := strconv.ParseUint(right, 10, 32); errB == nil {
-			return fmt.Sprintf("%d:%d", a, b), true
-		}
-		return rd, false
-	}
-	if addr, errA := netip.ParseAddr(left); errA == nil && addr.Is4() {
-		if b, errB := strconv.ParseUint(right, 10, 16); errB == nil {
-			return fmt.Sprintf("%s:%d", addr.String(), b), true
-		}
-	}
-	return rd, false
+	return id.String(), true
 }
 
 func (e *Exporter) addPendingWithdrawLocked(key bgp.RouteKey, meta pendingWithdrawal) {

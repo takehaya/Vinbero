@@ -7,6 +7,7 @@ import (
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 // decodeVPNRoute builds the Vinbero VPNRoute view of a received VPNv4 /
@@ -20,9 +21,7 @@ func decodeVPNRoute(p *apiutil.Path, fam bgp.Family) *bgp.VPNRoute {
 	label := pathServiceLabel(p)
 	if vpn, ok := p.Nlri.(*gobgppkt.LabeledVPNIPAddrPrefix); ok {
 		vr.Prefix = vpn.Prefix.String()
-		if vpn.RD != nil {
-			vr.RD = vpn.RD.String()
-		}
+		vr.RD = rdString(vpn.RD)
 	} else if p.Nlri != nil {
 		// Unexpected NLRI shape: keep the generic rendering rather than
 		// dropping the route silently so the anomaly is still visible.
@@ -385,12 +384,50 @@ func foldTransposedLabel(sid []byte, label serviceLabel, length, offset uint8) b
 	return true
 }
 
+// rdString renders a route distinguisher in the canonical form of vpnid.ID,
+// tolerating a nil interface value. gobgp prints a 4-octet AS dotted
+// (1.4464:1), which would not match a binding that says 70000:1.
+func rdString(rd gobgppkt.RouteDistinguisherInterface) string {
+	if rd == nil {
+		return ""
+	}
+	if as4, ok := rd.(*gobgppkt.RouteDistinguisherFourOctetAS); ok {
+		return vpnid.FormatFourOctetAS(as4.Admin, as4.Assigned)
+	}
+	return rd.String()
+}
+
+// routeTargetString is rdString for a route target.
+func routeTargetString(rt gobgppkt.ExtendedCommunityInterface) string {
+	if as4, ok := rt.(*gobgppkt.FourOctetAsSpecificExtended); ok {
+		return vpnid.FormatFourOctetAS(as4.AS, as4.LocalAdmin)
+	}
+	return rt.String()
+}
+
+// isRouteTarget reports whether c is a route target: sub-type 2 of the
+// transitive AS and IPv4 address types (RFC 4360 §4, RFC 5668 §3). Under other
+// types sub-type 2 is something else that can print like a route target, such
+// as the non-transitive types and the Direct Segment identifier of the BGP MUP
+// Extended Community, and would be matched against import route targets.
+func isRouteTarget(c gobgppkt.ExtendedCommunityInterface) bool {
+	typ, sub := c.GetTypes()
+	if sub != gobgppkt.EC_SUBTYPE_ROUTE_TARGET {
+		return false
+	}
+	switch typ {
+	case gobgppkt.EC_TYPE_TRANSITIVE_TWO_OCTET_AS_SPECIFIC,
+		gobgppkt.EC_TYPE_TRANSITIVE_IP4_SPECIFIC,
+		gobgppkt.EC_TYPE_TRANSITIVE_FOUR_OCTET_AS_SPECIFIC:
+		return true
+	}
+	return false
+}
+
 // decodeRouteTargets returns every route-target extended community on
-// the path, each rendered "as:admin" (e.g. "65000:100"). Non-RT
-// communities (Site-of-Origin etc.) share the same wire types and are
-// distinguished by sub-type. The BGP MUP Extended Community uses sub-type 2
-// for a Direct Segment identifier with a 4-octet AS, which prints like a
-// 4-octet AS route target, so its type is excluded.
+// the path, each in the canonical form of vpnid.ID, which is the one bindings
+// hold (e.g. "65000:100", "70000:100"). Non-RT
+// communities (Site-of-Origin etc.) are left out, see isRouteTarget.
 func decodeRouteTargets(attrs []gobgppkt.PathAttributeInterface) []string {
 	var rts []string
 	for _, a := range attrs {
@@ -399,8 +436,8 @@ func decodeRouteTargets(attrs []gobgppkt.PathAttributeInterface) []string {
 			continue
 		}
 		for _, c := range ec.Value {
-			if typ, sub := c.GetTypes(); sub == gobgppkt.EC_SUBTYPE_ROUTE_TARGET && typ != gobgppkt.EC_TYPE_MUP {
-				rts = append(rts, c.String())
+			if isRouteTarget(c) {
+				rts = append(rts, routeTargetString(c))
 			}
 		}
 	}

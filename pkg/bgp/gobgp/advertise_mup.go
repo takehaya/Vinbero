@@ -146,15 +146,6 @@ func mupExtComms(r bgp.MUPRoute, withSegmentID bool) (gobgppkt.PathAttributeInte
 	return gobgppkt.NewPathAttributeExtendedCommunities(ecs), nil
 }
 
-// mupParseRD parses the route distinguisher shared by all four MUP encoders.
-func mupParseRD(rd string) (gobgppkt.RouteDistinguisherInterface, error) {
-	parsed, err := gobgppkt.ParseRouteDistinguisher(rd)
-	if err != nil {
-		return nil, fmt.Errorf("parse RD %q: %w", rd, err)
-	}
-	return parsed, nil
-}
-
 // mupFinishPath builds the attribute set common to all four MUP encoders: the
 // Origin, the optional ext-communities, the Prefix-SID (with the route-type's
 // endpoint behavior), and the MP_REACH_NLRI.
@@ -193,7 +184,7 @@ func mupFinishPath(nlri *gobgppkt.MUPNLRI, r bgp.MUPRoute, withSegmentID bool, s
 }
 
 func encodeMUPISDPath(r bgp.MUPRoute) (*apiutil.Path, error) {
-	rd, err := mupParseRD(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +203,7 @@ func encodeMUPISDPath(r bgp.MUPRoute) (*apiutil.Path, error) {
 }
 
 func encodeMUPDSDPath(r bgp.MUPRoute) (*apiutil.Path, error) {
-	rd, err := mupParseRD(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +222,7 @@ func encodeMUPDSDPath(r bgp.MUPRoute) (*apiutil.Path, error) {
 }
 
 func encodeMUPT1STPath(r bgp.MUPRoute) (*apiutil.Path, error) {
-	rd, err := mupParseRD(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +259,7 @@ func encodeMUPT1STPath(r bgp.MUPRoute) (*apiutil.Path, error) {
 }
 
 func encodeMUPT2STPath(r bgp.MUPRoute) (*apiutil.Path, error) {
-	rd, err := mupParseRD(r.RD)
+	rd, err := parseRD(r.RD)
 	if err != nil {
 		return nil, err
 	}

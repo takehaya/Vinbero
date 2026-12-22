@@ -15,6 +15,7 @@ import (
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
@@ -127,15 +128,15 @@ func inputPrefixes(raws []string, peer bool) ([]netip.Prefix, error) {
 func inputRouteTargets(raws []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for _, raw := range raws {
-		rt, err := gp.ParseRouteTarget(raw)
+		// Every form Parse accepts has an 8-byte encoding. The 20-byte IPv6
+		// Address Specific one (RFC 5701) travels in another attribute, which
+		// pathRouteTargets does not read: granted, it would match no route.
+		rt, err := vpnid.Parse(raw)
 		if err != nil {
-			return nil, fmt.Errorf("route target %q: %w", raw, err)
+			return nil, fmt.Errorf("route target %w", err)
 		}
-		data, err := rt.Serialize()
-		if err != nil {
-			return nil, fmt.Errorf("route target %q: %w", raw, err)
-		}
-		out[string(data)] = true
+		data := rt.RouteTarget()
+		out[string(data[:])] = true
 	}
 	return out, nil
 }

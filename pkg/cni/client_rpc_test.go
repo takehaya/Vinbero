@@ -579,3 +579,23 @@ func TestL2CircuitPresent(t *testing.T) {
 		})
 	}
 }
+
+// An RD or route target that cannot be advertised fails the ADD even when the
+// VRF is bound with the same one.
+func TestEnsureBindingRefusesUnencodableValues(t *testing.T) {
+	for _, bad := range []string{"rd", "rt"} {
+		want := Binding{VRF: "v", RD: "65000:1", Locator: "LOC1", RTs: []RouteTarget{{Family: "vpnv4", RT: "65000:100"}}}
+		if bad == "rd" {
+			want.RD = "70000:65536"
+		} else {
+			want.RTs[0].RT = "192.0.2.1:65536"
+		}
+		cur := bindingProto(want.RD, want.Locator, "static")
+		cur.VrfName = want.VRF
+		cur.Families = map[string]*v1.VrfBgpFamily{"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: want.RTs[0].RT, Direction: "both"}}}}
+		d := &rpcDaemon{vrfBgp: &fakeVrfBgp{bindings: []*v1.VrfBgpBinding{cur}}, timeout: time.Second}
+		if err := d.EnsureBinding(context.Background(), want); err == nil || !strings.Contains(err.Error(), ":65536") {
+			t.Errorf("%s: EnsureBinding = %v, want an error that names the value", bad, err)
+		}
+	}
+}

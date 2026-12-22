@@ -205,7 +205,8 @@ func TestCanonicalRD(t *testing.T) {
 		{"two-octet AS", "65000:1", "65000:1"},
 		{"leading zeros", "065000:0001", "65000:1"},
 		{"IP address", "10.0.0.1:100", "10.0.0.1:100"},
-		{"four-octet AS", "65000.100:1", "65000.100:1"},
+		{"four-octet AS", "70000:1", "70000:1"},
+		{"dotted four-octet AS", "1.4464:1", "70000:1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

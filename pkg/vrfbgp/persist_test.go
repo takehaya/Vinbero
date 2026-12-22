@@ -162,6 +162,9 @@ func TestRestore_RefusesWhatCouldNotHaveBeenSaved(t *testing.T) {
 		"twice":         {ok, ok},
 		"bad family":    {{VRFName: "a", Families: map[bgp.Family]FamilyPolicy{"ipv6_unicast": {}}}},
 		"bad direction": {{VRFName: "a", Families: map[bgp.Family]FamilyPolicy{bgp.FamilyVPNv4: {RouteTargets: []RouteTarget{{RT: "65000:1"}}}}}},
+		"bad direction beside another spelling": {{VRFName: "a", ImportRTs: []string{"70000:1"}, Families: map[bgp.Family]FamilyPolicy{
+			bgp.FamilyVPNv4: {RouteTargets: []RouteTarget{{RT: "1.4464:1"}, {RT: "70000:1", Direction: DirectionImport}}},
+		}}},
 		"legacy disagrees": {func() Binding {
 			b := ok
 			b.ExportRTs = []string{"65000:9"}

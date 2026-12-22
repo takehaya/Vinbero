@@ -35,8 +35,11 @@ func rtAttribute(rt string) gp.PathAttributeInterface {
 	}
 	return gp.NewPathAttributeExtendedCommunities([]gp.ExtendedCommunityInterface{ec})
 }
+func testISD() gp.NLRI {
+	return gp.NewMUPInterworkSegmentDiscoveryRoute(gp.NewRouteDistinguisherTwoOctetAS(65000, 7), netip.MustParsePrefix("172.16.0.0/24"))
+}
 func inputRoute(t *testing.T, rt string) *v1.PluginRoute {
-	return nativeInput(t, gp.NewMUPInterworkSegmentDiscoveryRoute(gp.NewRouteDistinguisherTwoOctetAS(65000, 7), netip.MustParsePrefix("172.16.0.0/24")), rtAttribute(rt))
+	return nativeInput(t, testISD(), rtAttribute(rt))
 }
 func inputBatch(r *v1.PluginRoute) *v1.PluginEventBatch {
 	return &v1.PluginEventBatch{Events: []*v1.PluginEvent{{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: 1, Route: r}}}

@@ -785,6 +785,13 @@ func TestCheckBinding(t *testing.T) {
 	if err := checkBinding(withRTs("import"), wantRT); err == nil || !strings.Contains(err.Error(), "route targets") {
 		t.Errorf("another direction: %v", err)
 	}
+	// vinberod answers 1.4464:1 as 70000:1.
+	dotted := Binding{VRF: "v", RD: "1.4464:1", Locator: "LOC1", RTs: []RouteTarget{{Family: "vpnv4", RT: "1.4464:100"}}}
+	decimal := bindingProto("70000:1", "LOC1", "static")
+	decimal.Families = map[string]*v1.VrfBgpFamily{"vpnv4": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "70000:100", Direction: "both"}}}}
+	if err := checkBinding(decimal, dotted); err != nil {
+		t.Errorf("the same binding with a dotted 4-octet AS: %v", err)
+	}
 	other := wantRT
 	other.RTs = []RouteTarget{{Family: "vpnv4", RT: "65000:200"}}
 	if err := checkBinding(withRTs("both"), other); err == nil || !strings.Contains(err.Error(), "route targets") {

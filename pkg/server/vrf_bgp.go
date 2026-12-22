@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -97,9 +98,18 @@ func (s *VrfBgpServer) SetCplaneManager(m CplaneManager) { s.cplane = m }
 
 // protoToBinding converts a wire VrfBgpBinding into the runtime Binding.
 // Families on the wire are translated to the typed runtime form; an unknown
-// family name or direction string yields an error so an InvalidArgument is
+// family name or direction string, or an RD or route target that cannot be
+// encoded, yields an error so an InvalidArgument is
 // returned at the RPC boundary rather than a silent drop.
 func protoToBinding(b *v1.VrfBgpBinding) (vrfbgp.Binding, error) {
+	if err := vrfbgp.ValidateRD(b.GetRd()); err != nil {
+		return vrfbgp.Binding{}, err
+	}
+	for _, rt := range slices.Concat(b.GetImportRts(), b.GetExportRts()) {
+		if err := vrfbgp.ValidateRouteTarget(rt); err != nil {
+			return vrfbgp.Binding{}, err
+		}
+	}
 	families, err := protoFamiliesToBinding(b.GetFamilies())
 	if err != nil {
 		return vrfbgp.Binding{}, err
@@ -868,14 +878,15 @@ func addRouteTarget(b *vrfbgp.Binding, fam string, rt *v1.VrfBgpRouteTarget) err
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("family %q not declared on binding (call AddFamily first)", fam))
 	}
 	// Existing RT: OR the direction (idempotent on identical (rt, direction)).
+	value := vpnid.CanonicalRouteTarget(rt.GetRt())
 	for i, existing := range fp.RouteTargets {
-		if existing.RT == rt.GetRt() {
+		if existing.RT == value {
 			fp.RouteTargets[i].Direction |= dir
 			b.Families[famKey] = fp
 			return nil
 		}
 	}
-	fp.RouteTargets = append(fp.RouteTargets, vrfbgp.RouteTarget{RT: rt.GetRt(), Direction: dir})
+	fp.RouteTargets = append(fp.RouteTargets, vrfbgp.RouteTarget{RT: value, Direction: dir})
 	b.Families[famKey] = fp
 	return nil
 }
@@ -883,7 +894,7 @@ func addRouteTarget(b *vrfbgp.Binding, fam string, rt *v1.VrfBgpRouteTarget) err
 // removeRouteTarget implements RemoveRouteTarget on a binding scratch.
 // Empty direction strips the entire RT; a specific direction clears only
 // that bit and removes the RT when the bitmask becomes 0. A missing entry
-// is idempotent success.
+// is idempotent success, unless rt could not be one.
 func removeRouteTarget(b *vrfbgp.Binding, fam, rt, direction string) error {
 	if rt == "" {
 		return fmt.Errorf("rt is required")
@@ -898,8 +909,9 @@ func removeRouteTarget(b *vrfbgp.Binding, fam, rt, direction string) error {
 	famKey := bgp.Family(fam)
 	fp, exists := b.Families[famKey]
 	if !exists {
-		return nil
+		return vrfbgp.ValidateRouteTarget(rt)
 	}
+	rt = vpnid.CanonicalRouteTarget(rt)
 	for i, existing := range fp.RouteTargets {
 		if existing.RT != rt {
 			continue
@@ -917,7 +929,9 @@ func removeRouteTarget(b *vrfbgp.Binding, fam, rt, direction string) error {
 		b.Families[famKey] = fp
 		return nil
 	}
-	return nil
+	// A malformed entry an earlier version saved is removed above by its exact
+	// spelling. Any other malformed value is a typo, not a missing entry.
+	return vrfbgp.ValidateRouteTarget(rt)
 }
 
 // addFamily implements AddFamily on a binding scratch. AlreadyExists is
