@@ -1,6 +1,9 @@
 package bpf
 
 import (
+	"bytes"
+	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +12,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 // lookupInto looks mapName up and moves the value pointer into dst; a miss
@@ -953,4 +957,476 @@ func TestValidatePluginCollection_MapReferences(t *testing.T) {
 			}
 		})
 	}
+}
+
+// attachCORERelocation assigns a real CO-RE relocation record (via .BTF and
+// .BTF.ext parsed by cilium/ebpf/btf) to ins[targetIdx].
+func attachCORERelocation(t *testing.T, ins asm.Instructions, targetIdx int) {
+	t.Helper()
+	var rawOff asm.RawInstructionOffset
+	iter := ins.Iterate()
+	found := false
+	for iter.Next() {
+		if iter.Index == targetIdx {
+			rawOff = iter.Offset
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("instruction index %d out of range (%d)", targetIdx, len(ins))
+	}
+
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	st := &btf.Struct{Name: "xdp", Size: 4, Members: []btf.Member{{Name: "0", Type: u32}}}
+	builder, err := btf.NewBuilder([]btf.Type{st})
+	if err != nil {
+		t.Fatalf("btf.NewBuilder: %v", err)
+	}
+	rawBTF, err := builder.Marshal(nil, &btf.MarshalOptions{Order: binary.LittleEndian})
+	if err != nil {
+		t.Fatalf("btf.Marshal: %v", err)
+	}
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(rawBTF))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	var stType *btf.Struct
+	if err := spec.TypeByName("xdp", &stType); err != nil {
+		t.Fatalf("lookup struct xdp: %v", err)
+	}
+	typeID, err := spec.TypeID(stType)
+	if err != nil {
+		t.Fatalf("TypeID: %v", err)
+	}
+
+	hdrLen := binary.LittleEndian.Uint32(rawBTF[4:8])
+	strOff := binary.LittleEndian.Uint32(rawBTF[16:20])
+	stringsSec := rawBTF[hdrLen+strOff:]
+	findStr := func(name string) uint32 {
+		needle := append([]byte{0}, append([]byte(name), 0)...)
+		pos := bytes.Index(stringsSec, needle)
+		if pos < 0 {
+			t.Fatalf("string %q not found in BTF string table", name)
+		}
+		return uint32(pos + 1)
+	}
+	secNameOff := findStr("xdp")
+	accessStrOff := findStr("0")
+
+	// Build .BTF.ext with empty func_info/line_info and one CO-RE relo record.
+	var extBuf bytes.Buffer
+	writeLE := func(v any) {
+		if err := binary.Write(&extBuf, binary.LittleEndian, v); err != nil {
+			t.Fatalf("write .BTF.ext: %v", err)
+		}
+	}
+	// btfExtHeader (24 bytes) + btfExtCOREHeader (8 bytes) = 32 bytes.
+	writeLE(uint16(0xeb9f)) // Magic
+	writeLE(uint8(1))       // Version
+	writeLE(uint8(0))       // Flags
+	writeLE(uint32(32))     // HdrLen
+	writeLE(uint32(0))      // FuncInfoOff
+	writeLE(uint32(4))      // FuncInfoLen
+	writeLE(uint32(4))      // LineInfoOff
+	writeLE(uint32(4))      // LineInfoLen
+	writeLE(uint32(8))      // COREReloOff
+	writeLE(uint32(28))     // COREReloLen (4 + 8 + 16)
+	writeLE(uint32(8))      // func_info record size
+	writeLE(uint32(16))     // line_info record size
+	writeLE(uint32(16))     // core_relo record size
+	writeLE(secNameOff)     // btf_ext_info_sec.sec_name_off
+	writeLE(uint32(1))      // btf_ext_info_sec.num_info
+	writeLE(uint32(rawOff * asm.InstructionSize))
+	writeLE(uint32(typeID))
+	writeLE(accessStrOff)
+	writeLE(uint32(0)) // BPF_CORE_FIELD_BYTE_OFFSET
+	rawExt := extBuf.Bytes()
+
+	// Wrap .shstrtab, .strtab, .symtab, .BTF, .BTF.ext in a minimal 64-bit ELF.
+	shstrtab := []byte("\x00.shstrtab\x00.strtab\x00.symtab\x00.BTF\x00.BTF.ext\x00")
+	strtab := []byte{0}
+	symtab := make([]byte, elf.Sym64Size) // single null symbol
+	const (
+		elfHdrSize = 64
+		shEntSize  = 64
+	)
+	offShstr := uint64(elfHdrSize)
+	offStrtab := offShstr + uint64(len(shstrtab))
+	offSymtab := offStrtab + uint64(len(strtab))
+	offBTF := offSymtab + uint64(len(symtab))
+	offExt := offBTF + uint64(len(rawBTF))
+	offSH := offExt + uint64(len(rawExt))
+
+	var elfBuf bytes.Buffer
+	writeELF := func(v any) {
+		if err := binary.Write(&elfBuf, binary.LittleEndian, v); err != nil {
+			t.Fatalf("write ELF: %v", err)
+		}
+	}
+	ehdr := elf.Header64{
+		Ident:     [elf.EI_NIDENT]byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT)},
+		Type:      uint16(elf.ET_REL),
+		Machine:   uint16(elf.EM_BPF),
+		Version:   uint32(elf.EV_CURRENT),
+		Shoff:     offSH,
+		Ehsize:    elfHdrSize,
+		Shentsize: shEntSize,
+		Shnum:     6,
+		Shstrndx:  1,
+	}
+	writeELF(ehdr)
+	elfBuf.Write(shstrtab)
+	elfBuf.Write(strtab)
+	elfBuf.Write(symtab)
+	elfBuf.Write(rawBTF)
+	elfBuf.Write(rawExt)
+	writeELF(elf.Section64{}) // 0: SHT_NULL
+	writeELF(elf.Section64{Name: 1, Type: uint32(elf.SHT_STRTAB), Off: offShstr, Size: uint64(len(shstrtab))})
+	writeELF(elf.Section64{Name: 11, Type: uint32(elf.SHT_STRTAB), Off: offStrtab, Size: uint64(len(strtab))})
+	writeELF(elf.Section64{Name: 19, Type: uint32(elf.SHT_SYMTAB), Link: 2, Off: offSymtab, Size: uint64(len(symtab)), Entsize: elf.Sym64Size})
+	writeELF(elf.Section64{Name: 27, Type: uint32(elf.SHT_PROGBITS), Off: offBTF, Size: uint64(len(rawBTF))})
+	writeELF(elf.Section64{Name: 32, Type: uint32(elf.SHT_PROGBITS), Off: offExt, Size: uint64(len(rawExt))})
+
+	_, extInfos, err := btf.LoadSpecAndExtInfosFromReader(bytes.NewReader(elfBuf.Bytes()))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecAndExtInfosFromReader: %v", err)
+	}
+	extInfos.Assign(ins, "xdp")
+	if btf.CORERelocationMetadata(&ins[targetIdx]) == nil {
+		t.Fatalf("CO-RE relocation metadata was not attached to instruction #%d", targetIdx)
+	}
+}
+
+// A byte-order instruction carrying a CO-RE relocation must not be folded to a
+// pre-relocation constant, or branch pruning can drop a reachable RO write.
+func TestPluginFlow_RelocatedSwapIsNotFolded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		swap asm.Instruction
+	}{
+		{"bswap32", asm.BSwap(asm.R6, asm.Word)},
+		{"be32", asm.HostTo(asm.BE, asm.R6, asm.Word)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build := func(withRelo bool) *ebpf.ProgramSpec {
+				ins := concat(
+					lookupInto(asm.R7, "tailcall_ctx_map", "out"),
+					asm.Instructions{
+						asm.Mov.Imm(asm.R6, 1),
+						tc.swap,
+						asm.JEq.Imm(asm.R6, 0x01000000, "out"),
+						asm.StoreImm(asm.R7, 0, 1, asm.Word),
+					},
+				)
+				prog := plugin(ins)
+				if withRelo {
+					swapIdx := -1
+					for i, in := range prog.Instructions {
+						if in.OpCode.ALUOp() == asm.Swap {
+							swapIdx = i
+							break
+						}
+					}
+					if swapIdx < 0 {
+						t.Fatal("swap instruction not found")
+					}
+					attachCORERelocation(t, prog.Instructions, swapIdx)
+					if got := swapNumber(&prog.Instructions[swapIdx], number(1)); got != scalarValue {
+						t.Fatalf("relocated swapNumber returned %+v, want scalarValue", got)
+					}
+				}
+				return prog
+			}
+			// Without relocation, swap(1) folds to 0x01000000 on little-endian
+			// (or to 1 for HostTo(BE) on big-endian; BSwap always reverses).
+			if tc.swap.OpCode.Class() == asm.ALU64Class || hostLittleEndian {
+				wantAccepted(t, build(false))
+			}
+			wantRefused(t, build(true), ErrPluginIntegrityMapWrite, "tailcall_ctx_map")
+		})
+	}
+}
+
+// Repeated 8-byte loads from a map with a large value struct cache the kptr
+// walk per map and per BTF type, and count the initial walk against
+// maxFlowSteps.
+func TestPluginFlow_MapValueKptrWalkIsCachedAndBounded(t *testing.T) {
+	u64 := &btf.Int{Name: "u64", Size: 8}
+	const memberCount = 50_000
+	members := make([]btf.Member, memberCount)
+	for i := range members {
+		members[i] = btf.Member{Name: "f", Type: u64, Offset: btf.Bits(i * 64)}
+	}
+	big := &btf.Struct{Name: "big_val", Size: memberCount * 8, Members: members}
+	wrapA := &btf.Struct{Name: "wrap_a", Size: big.Size, Members: []btf.Member{{Name: "b", Type: big}}}
+	wrapB := &btf.Struct{Name: "wrap_b", Size: big.Size, Members: []btf.Member{{Name: "b", Type: big}}}
+
+	t.Run("cached_across_loads_and_maps", func(t *testing.T) {
+		const loadsPerMap = 10_000
+		entry := concat(
+			lookupKeyAt(asm.R6, "big_a", "out", -8),
+			lookupKeyAt(asm.R7, "big_b", "out", -8),
+		)
+		for range loadsPerMap {
+			entry = append(entry,
+				asm.LoadMem(asm.R8, asm.R6, 0, asm.DWord),
+				asm.LoadMem(asm.R9, asm.R7, 0, asm.DWord),
+			)
+		}
+		prog := plugin(entry)
+		coll := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{
+				"big_a": {Name: "big_a", Type: ebpf.Array, Value: wrapA},
+				"big_b": {Name: "big_b", Type: ebpf.Array, Value: wrapB},
+			},
+			Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+		}
+		start := time.Now()
+		flow, err := analyzePluginFlow(prog.Instructions, coll)
+		if err != nil {
+			t.Fatalf("analyzePluginFlow failed: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("analysis took %v; kptr walk may not be cached", elapsed)
+		}
+		// Initial walk of big_val counts ~50,000 steps; cached loads and the
+		// second map sharing big_val must not re-walk it.
+		if flow.steps < memberCount {
+			t.Errorf("flow.steps = %d, want >= %d (initial BTF walk must be counted)", flow.steps, memberCount)
+		}
+		if flow.steps > memberCount+loadsPerMap*4 {
+			t.Errorf("flow.steps = %d, want <= %d (walk must be cached across loads and shared types)",
+				flow.steps, memberCount+loadsPerMap*4)
+		}
+	})
+
+	t.Run("exceeding_step_budget_is_refused", func(t *testing.T) {
+		prog := plugin(concat(
+			lookupKeyAt(asm.R6, "big_a", "out", -8),
+			asm.Instructions{asm.LoadMem(asm.R8, asm.R6, 0, asm.DWord)},
+		))
+		coll := &ebpf.CollectionSpec{
+			Maps:     map[string]*ebpf.MapSpec{"big_a": {Name: "big_a", Type: ebpf.Array, Value: wrapA}},
+			Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+		}
+		f := &pluginFlow{
+			ins:       prog.Instructions,
+			coll:      coll,
+			offsets:   make([]asm.RawInstructionOffset, len(prog.Instructions)),
+			byRaw:     make(map[asm.RawInstructionOffset]int, len(prog.Instructions)),
+			symbols:   make(map[string]int),
+			bits:      make(map[string]int),
+			leader:    make([]bool, len(prog.Instructions)),
+			in:        make([]*flowState, len(prog.Instructions)),
+			owner:     make([]int, len(prog.Instructions)),
+			queued:    make([]bool, len(prog.Instructions)),
+			funcs:     make(map[int]*flowFunc),
+			dead:      make([]bool, len(prog.Instructions)),
+			codeBits:  make(map[int]uint64),
+			taken:     make(map[int]bool),
+			stacks:    newStackSets(),
+			kptrTypes: make(map[btf.Type]bool),
+			steps:     maxFlowSteps - 200,
+		}
+		if err := f.index(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.markLeaders(); err != nil {
+			t.Fatal(err)
+		}
+		args := flowState{}
+		args.regs[asm.R1] = otherValue
+		f.enterFunction(0, args)
+		err := f.settle()
+		if err == nil || !strings.Contains(err.Error(), "too complex to analyse") {
+			t.Fatalf("want step-budget refusal during BTF walk, got: %v", err)
+		}
+		if f.steps > maxFlowSteps+16 {
+			t.Errorf("walk did not abort promptly at maxFlowSteps: steps=%d", f.steps)
+		}
+	})
+
+	t.Run("cyclic_btf_with_kptr_is_sound", func(t *testing.T) {
+		task := &btf.Struct{Name: "task_struct"}
+		kptr := &btf.Pointer{Target: &btf.TypeTag{Value: "kptr", Type: task}}
+		cycA := &btf.Struct{Name: "cyc_a", Size: 16}
+		cycB := &btf.Struct{Name: "cyc_b", Size: 8}
+		cycB.Members = []btf.Member{{Name: "a", Type: cycA}}
+		// Place cycB before kptr so walking cycA visits cycB while cycA is in seen.
+		cycA.Members = []btf.Member{{Name: "b", Type: cycB}, {Name: "k", Type: kptr}}
+
+		cleanA := &btf.Struct{Name: "clean_a", Size: 8}
+		cleanB := &btf.Struct{Name: "clean_b", Size: 8}
+		cleanA.Members = []btf.Member{{Name: "b", Type: cleanB}}
+		cleanB.Members = []btf.Member{{Name: "a", Type: cleanA}}
+
+		// Read cyc_a first (visiting cyc_b on a cycle), then store a load from
+		// cyc_b at an unknown stack place: cyc_b must NOT have been cached false.
+		prog := storedAtUnknownPlace(concat(
+			lookupKeyAt(asm.R8, "cyc_a", "out", -24),
+			asm.Instructions{asm.LoadMem(asm.R0, asm.R8, 0, asm.DWord)},
+			lookupKeyAt(asm.R9, "cyc_b", "out", -24),
+			asm.Instructions{asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord)},
+		))
+		coll := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{
+				"plugin_counter_map": {Name: "plugin_counter_map"},
+				"cyc_a":              {Name: "cyc_a", Type: ebpf.Array, Value: cycA},
+				"cyc_b":              {Name: "cyc_b", Type: ebpf.Array, Value: cycB},
+				"clean_a":            {Name: "clean_a", Type: ebpf.Array, Value: cleanA},
+			},
+			Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
+		}
+		if _, err := ValidatePluginCollection(coll, "flow", roSet()); err == nil {
+			t.Fatalf("load from cyclic type reaching kptr must not be treated as scalar")
+		}
+
+		cleanProg := storedAtUnknownPlace(concat(
+			lookupKeyAt(asm.R9, "clean_a", "out", -24),
+			asm.Instructions{asm.LoadMem(asm.R9, asm.R9, 0, asm.DWord)},
+		))
+		coll.Programs["flow"] = cleanProg
+		if _, err := ValidatePluginCollection(coll, "flow", roSet()); err != nil {
+			t.Fatalf("load from kptr-free cyclic type should be accepted, got: %v", err)
+		}
+	})
+}
+
+// Joining a non-integrity RO map (headend_l2_map) with an unresolved kfunc
+// return in the entry body must still raise the fatal unresolved-address
+// violation alongside the RO-map violation so ro_enforce=warn cannot load it.
+func TestPluginFlow_NonIntegrityROJoinedWithUnresolvedIsFatal(t *testing.T) {
+	joinPtr := func(dst asm.Register, mapName string, unresolved bool) asm.Instructions {
+		branch := asm.Instructions{
+			kfuncCall("some_kfunc"),
+			asm.Mov.Reg(dst, asm.R0),
+			asm.JEq.Imm(asm.R9, 0, "joined"),
+		}
+		if !unresolved {
+			branch = concat(
+				lookupInto(dst, "plugin_counter_map", "out"),
+				asm.Instructions{asm.JEq.Imm(asm.R9, 0, "joined")},
+			)
+		}
+		second := lookupInto(dst, mapName, "out")
+		return concat(branch, second)
+	}
+
+	t.Run("entry_store", func(t *testing.T) {
+		prog := plugin(concat(
+			joinPtr(asm.R3, "headend_l2_map", true),
+			asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word).WithSymbol("joined")},
+		))
+		err := ValidatePluginProgram(prog, roSet())
+		if !errors.Is(err, ErrPluginROWrite) || !errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Fatalf("want fatal ErrPluginIntegrityMapWrite + ErrPluginROWrite, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "headend_l2_map") || !strings.Contains(err.Error(), "could not be resolved") {
+			t.Errorf("want both headend_l2_map and unresolved diagnostic, got: %v", err)
+		}
+
+		// Control: join with plugin-owned map stays warn-downgradable.
+		downgradable := plugin(concat(
+			joinPtr(asm.R3, "headend_l2_map", false),
+			asm.Instructions{asm.StoreImm(asm.R3, 0, 1, asm.Word).WithSymbol("joined")},
+		))
+		err = ValidatePluginProgram(downgradable, roSet())
+		if !errors.Is(err, ErrPluginROWrite) || errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Fatalf("join with plugin-owned map must remain warn-downgradable, got: %v", err)
+		}
+	})
+
+	t.Run("entry_listed_helper_output", func(t *testing.T) {
+		prog := plugin(concat(
+			joinPtr(asm.R3, "headend_l2_map", true),
+			asm.Instructions{
+				asm.Mov.Imm(asm.R2, 0).WithSymbol("joined"),
+				asm.Mov.Imm(asm.R4, 4),
+				asm.FnXdpLoadBytes.Call(),
+			},
+		))
+		err := ValidatePluginProgram(prog, roSet())
+		if !errors.Is(err, ErrPluginROWrite) || !errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Fatalf("want fatal ErrPluginIntegrityMapWrite + ErrPluginROWrite, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "headend_l2_map") || !strings.Contains(err.Error(), "could not be resolved") {
+			t.Errorf("want both headend_l2_map and unresolved diagnostic, got: %v", err)
+		}
+
+		// Control: join with plugin-owned map stays warn-downgradable.
+		downgradable := plugin(concat(
+			joinPtr(asm.R3, "headend_l2_map", false),
+			asm.Instructions{
+				asm.Mov.Imm(asm.R2, 0).WithSymbol("joined"),
+				asm.Mov.Imm(asm.R4, 4),
+				asm.FnXdpLoadBytes.Call(),
+			},
+		))
+		err = ValidatePluginProgram(downgradable, roSet())
+		if !errors.Is(err, ErrPluginROWrite) || errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Fatalf("join with plugin-owned map must remain warn-downgradable, got: %v", err)
+		}
+	})
+
+	t.Run("entry_map_mutate_helper", func(t *testing.T) {
+		prog := plugin(asm.Instructions{
+			kfuncCall("some_kfunc"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			asm.JEq.Imm(asm.R9, 0, "joined"),
+			asm.LoadMapPtr(asm.R6, 0).WithReference("headend_l2_map"),
+			asm.Mov.Reg(asm.R1, asm.R6).WithSymbol("joined"),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -8),
+			asm.Mov.Reg(asm.R3, asm.RFP),
+			asm.Add.Imm(asm.R3, -16),
+			asm.Mov.Imm(asm.R4, 0),
+			asm.FnMapUpdateElem.Call(),
+		})
+		err := ValidatePluginProgram(prog, roSet())
+		if !errors.Is(err, ErrPluginROWrite) || !errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Fatalf("want fatal ErrPluginIntegrityMapWrite + ErrPluginROWrite, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "headend_l2_map") || !strings.Contains(err.Error(), "could not be resolved") {
+			t.Errorf("want both headend_l2_map and unresolved diagnostic, got: %v", err)
+		}
+	})
+
+	t.Run("subprogram_and_unlisted_preserve_existing_rules", func(t *testing.T) {
+		// Inside a subprogram, unresolved addresses remain non-fatal.
+		subStore := plugin(
+			asm.Instructions{callToSymbol("sub_write")},
+			concat(
+				asm.Instructions{
+					kfuncCall("some_kfunc").WithSymbol("sub_write"),
+					asm.Mov.Reg(asm.R6, asm.R0),
+					asm.JEq.Imm(asm.R9, 0, "sub_joined"),
+				},
+				lookupInto(asm.R6, "headend_l2_map", "sub_out"),
+				asm.Instructions{
+					asm.StoreImm(asm.R6, 0, 1, asm.Word).WithSymbol("sub_joined"),
+					asm.Mov.Imm(asm.R0, 0).WithSymbol("sub_out"),
+					asm.Return(),
+				},
+			),
+		)
+		err := ValidatePluginProgram(subStore, roSet())
+		if !errors.Is(err, ErrPluginROWrite) || errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Fatalf("subprogram non-integrity RO + unresolved must stay warn-downgradable, got: %v", err)
+		}
+
+		// An unlisted helper in the entry body keeps its existing !listed rule.
+		unlisted := plugin(concat(
+			joinPtr(asm.R2, "headend_l2_map", true),
+			asm.Instructions{
+				asm.Mov.Imm(asm.R3, 4).WithSymbol("joined"),
+				asm.Mov.Imm(asm.R4, 0),
+				asm.FnGetStack.Call(),
+			},
+		))
+		err = ValidatePluginProgram(unlisted, roSet())
+		if !errors.Is(err, ErrPluginROWrite) || errors.Is(err, ErrPluginIntegrityMapWrite) {
+			t.Fatalf("unlisted helper with non-integrity RO + unresolved must stay warn-downgradable, got: %v", err)
+		}
+	})
 }

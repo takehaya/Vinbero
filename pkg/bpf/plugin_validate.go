@@ -533,10 +533,8 @@ func (c *roCheck) checkStore(idx int, in asm.Instruction, st *flowState, entryBo
 		return
 	}
 	target := st.reg(in.Dst)
-	if c.addROMaps(roViolation{insIdx: idx}, target) || !entryBody {
-		return
-	}
-	if !target.resolved() {
+	c.addROMaps(roViolation{insIdx: idx}, target)
+	if entryBody && !target.resolved() {
 		c.add(roViolation{insIdx: idx, fatal: true})
 	}
 }
@@ -565,7 +563,8 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 		target := st.regs[r]
 		at := roViolation{insIdx: idx, arg: r, call: callName(in), changesMap: mutates && r == asm.R1,
 			someBloom: someBloom && r == asm.R2}
-		if c.addROMaps(at, target) || !entryBody || !listed {
+		c.addROMaps(at, target)
+		if !entryBody || !listed {
 			continue
 		}
 		if target.unknown() || at.changesMap && target.maps == 0 {
@@ -575,10 +574,8 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 	}
 }
 
-// addROMaps adds the violation at for every read-only map target may point
-// into, and reports whether there is one.
-func (c *roCheck) addROMaps(at roViolation, target origin) bool {
-	found := false
+// addROMaps adds the violation at for every read-only map target may point into.
+func (c *roCheck) addROMaps(at roViolation, target origin) {
 	names := c.flow.mapNames(target)
 	at.mixed = len(names) > 1 || target.stack != noStack || target.flags&originOther != 0
 	for _, name := range names {
@@ -588,9 +585,7 @@ func (c *roCheck) addROMaps(at roViolation, target origin) bool {
 		at.mapName = name
 		_, at.fatal = integrityMapNames[name]
 		c.add(at)
-		found = true
 	}
-	return found
 }
 
 // callName names the callee of a helper or kfunc call for an error message.
