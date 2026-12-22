@@ -92,18 +92,99 @@ func TestBGPPeerConfigsRejectsUnknownFamily(t *testing.T) {
 // The restart waits only for the families whose state it keeps: a peer with
 // none of them is not waited for, so it cannot hold the sweep back.
 func TestRestartWaits(t *testing.T) {
-	if newRestartSync(grConfig(false), nil, nil, nil, nil) != nil {
+	if newRestartSync(grConfig(false), nil, nil, nil) != nil {
 		t.Fatal("restart sync built without graceful restart")
 	}
 	peers, err := bgpPeerConfigs(grConfig(true), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	waits := restartWaits(peers, zap.NewNop())
+	waits, hold := restartWaits(peers, nil, nil, zap.NewNop())
+	if hold {
+		t.Fatal("holdUntilTimeout = true for resolved numbered peers, want false")
+	}
 	if len(waits) != 1 || waits[0].Peer != netip.MustParseAddr("2001:db8::1") ||
 		!slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4}) {
 		t.Fatalf("waits = %+v, want 2001:db8::1 for vpnv4 only", waits)
 	}
+}
+
+func TestRestartWaits_UnnumberedAndPeerGroupInheritance(t *testing.T) {
+	gr := &bgp.GracefulRestart{RestartTimeSec: 90, Families: apply.GracefulRestartFamilies, Restarting: true}
+	pgs := []bgp.PeerGroupConfig{
+		{Name: "pg-vpn", Families: []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN}},
+		{Name: "pg-evpn-only", Families: []bgp.Family{bgp.FamilyEVPN}},
+	}
+
+	t.Run("resolved unnumbered peer uses zoned link-local address and default families", func(t *testing.T) {
+		waits, hold := restartWaits(
+			[]bgp.PeerConfig{{NeighborInterface: "veth0", GracefulRestart: gr}},
+			pgs,
+			func(iface string) string {
+				if iface == "veth0" {
+					return "fe80::2%veth0"
+				}
+				return ""
+			},
+			zap.NewNop(),
+		)
+		if hold {
+			t.Fatal("holdUntilTimeout = true, want false")
+		}
+		wantPeer := netip.MustParseAddr("fe80::2%veth0")
+		wantFams := []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+		if len(waits) != 1 || waits[0].Peer != wantPeer || !slices.Equal(waits[0].Families, wantFams) {
+			t.Fatalf("waits = %+v, want %v %v", waits, wantPeer, wantFams)
+		}
+	})
+
+	t.Run("unresolved unnumbered peer holds until restart timeout even alongside numbered peer", func(t *testing.T) {
+		waits, hold := restartWaits(
+			[]bgp.PeerConfig{
+				{Neighbor: "2001:db8::1", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr},
+				{NeighborInterface: "veth-down", GracefulRestart: gr},
+			},
+			pgs,
+			func(string) string { return "" },
+			zap.NewNop(),
+		)
+		if !hold {
+			t.Fatal("holdUntilTimeout = false, want true so retained state is not swept early")
+		}
+		if len(waits) != 1 || waits[0].Peer != netip.MustParseAddr("2001:db8::1") {
+			t.Fatalf("waits = %+v, want numbered peer wait alongside holdUntilTimeout", waits)
+		}
+	})
+
+	t.Run("peer group members inherit families for graceful restart waits", func(t *testing.T) {
+		waits, hold := restartWaits(
+			[]bgp.PeerConfig{
+				{Neighbor: "2001:db8::10", PeerGroup: "pg-vpn", GracefulRestart: gr},
+				{Neighbor: "2001:db8::11", PeerGroup: "pg-evpn-only", GracefulRestart: gr},
+				{NeighborInterface: "veth1", PeerGroup: "pg-vpn", GracefulRestart: gr},
+			},
+			pgs,
+			func(iface string) string {
+				if iface == "veth1" {
+					return "fe80::9%veth1"
+				}
+				return ""
+			},
+			zap.NewNop(),
+		)
+		if hold {
+			t.Fatal("holdUntilTimeout = true, want false")
+		}
+		if len(waits) != 2 {
+			t.Fatalf("waits = %+v, want 2 peers (evpn-only excluded)", waits)
+		}
+		if waits[0].Peer != netip.MustParseAddr("2001:db8::10") || !slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4}) {
+			t.Fatalf("waits[0] = %+v, want 2001:db8::10 [vpnv4]", waits[0])
+		}
+		if waits[1].Peer != netip.MustParseAddr("fe80::9%veth1") || !slices.Equal(waits[1].Families, []bgp.Family{bgp.FamilyVPNv4}) {
+			t.Fatalf("waits[1] = %+v, want fe80::9%%veth1 [vpnv4]", waits[1])
+		}
+	})
 }
 
 // recordingRestorer is a plugin restorer that writes into the exporter's

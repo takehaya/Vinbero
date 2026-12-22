@@ -3,17 +3,24 @@ package gobgp
 import (
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
 const (
-	unnumberedAddMaxWait = 2 * time.Second
-	noLinkLocalNeighMsg  = "no ipv6 link-local neighbor found"
+	unnumberedAddMaxWait           = 500 * time.Millisecond
+	defaultUnnumberedRetryInterval = 500 * time.Millisecond
+	unnumberedPrimeSettleDelay     = 25 * time.Millisecond
+	noLinkLocalNeighMsg            = "no ipv6 link-local neighbor found"
+	noSuchInterfaceMsg             = "no such network interface"
 )
 
 var unnumberedAddBackoffs = [...]time.Duration{
@@ -51,11 +58,23 @@ func primeIPv6ND(ifname string) {
 	_ = unix.Sendto(fd, pkt[:], 0, dst)
 }
 
-func isNoLinkLocalNeighborErr(err error) bool {
-	return err != nil && strings.Contains(err.Error(), noLinkLocalNeighMsg)
+func isUnnumberedPendingErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, noLinkLocalNeighMsg) || strings.Contains(msg, noSuchInterfaceMsg)
+}
+
+func isInterfaceUp(ifname string) bool {
+	ifi, err := net.InterfaceByName(ifname)
+	return err == nil && ifi.Flags&net.FlagUp != 0
 }
 
 func addUnnumberedPeerWithPrime(ctx context.Context, srv *gobgpsrv.BgpServer, peer *gobgpapi.Peer, ifname string) error {
+	if !isInterfaceUp(ifname) {
+		return srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer})
+	}
 	deadline := time.Now().Add(unnumberedAddMaxWait)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
@@ -63,7 +82,7 @@ func addUnnumberedPeerWithPrime(ctx context.Context, srv *gobgpsrv.BgpServer, pe
 	for attempt := 0; ; attempt++ {
 		primeIPv6ND(ifname)
 		err := srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer})
-		if err == nil || !isNoLinkLocalNeighborErr(err) {
+		if err == nil || !isUnnumberedPendingErr(err) {
 			return err
 		}
 		remaining := time.Until(deadline)
@@ -82,6 +101,198 @@ func addUnnumberedPeerWithPrime(ctx context.Context, srv *gobgpsrv.BgpServer, pe
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Session) wakePendingUnnumbered() {
+	s.watchMu.Lock()
+	ch := s.pendingWake
+	s.watchMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) pendingUnnumberedSnapshot() []bgp.PeerConfig {
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	if len(s.pendingUnnumbered) == 0 {
+		return nil
+	}
+	out := make([]bgp.PeerConfig, 0, len(s.pendingUnnumbered))
+	for _, p := range s.pendingUnnumbered {
+		out = append(out, clonePeerConfig(p))
+	}
+	return out
+}
+
+func (s *Session) runPendingUnnumberedWorker(ctx context.Context, srv *gobgpsrv.BgpServer, wake <-chan struct{}) {
+	interval := s.unnumberedRetryInterval
+	if interval <= 0 {
+		interval = defaultUnnumberedRetryInterval
+	}
+	var ticker *time.Ticker
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+		}
+	}
+	defer stopTicker()
+
+	for {
+		pending := s.pendingUnnumberedSnapshot()
+		if len(pending) == 0 {
+			stopTicker()
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+				continue
+			}
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(interval)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		case <-ticker.C:
+		}
+		s.reconcilePendingUnnumbered(ctx, srv)
+	}
+}
+
+func (s *Session) reconcilePendingUnnumbered(ctx context.Context, srv *gobgpsrv.BgpServer) {
+	pending := s.pendingUnnumberedSnapshot()
+	for _, p := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		if !isInterfaceUp(p.NeighborInterface) {
+			continue
+		}
+		primeIPv6ND(p.NeighborInterface)
+		timer := time.NewTimer(unnumberedPrimeSettleDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		s.tryPromotePendingUnnumbered(ctx, srv, p.NeighborInterface)
+	}
+}
+
+func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv.BgpServer, ifname string) {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	if s.bgpServer() != srv {
+		return
+	}
+	s.dynMu.Lock()
+	p, ok := s.pendingUnnumbered[ifname]
+	var pgPtr *bgp.PeerGroupConfig
+	if ok && p.PeerGroup != "" {
+		if pg, pgOK := s.peerGroups[p.PeerGroup]; pgOK {
+			pgCopy := pg.Clone()
+			pgPtr = &pgCopy
+		}
+	}
+	s.dynMu.Unlock()
+	if !ok {
+		return
+	}
+	addCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err := withAPIPeer(p, pgPtr, func(peer *gobgpapi.Peer) error {
+		return srv.AddPeer(addCtx, &gobgpapi.AddPeerRequest{Peer: peer})
+	})
+	if err != nil {
+		if !isUnnumberedPendingErr(err) {
+			s.logger.Warn("pending unnumbered BGP peer failed to resolve",
+				zap.String("neighbor_interface", ifname), zap.Error(err))
+		}
+		return
+	}
+	resolved := ifname
+	if _, r, lerr := s.resolveLivePeer(addCtx, srv, ifname, false); lerr == nil && r != "" {
+		resolved = canonicalPeerAddr(r)
+	}
+	s.dynMu.Lock()
+	delete(s.pendingUnnumbered, ifname)
+	s.unnumberedAddrs[ifname] = resolved
+	if resolved != "" {
+		s.staticPeers[resolved] = struct{}{}
+	}
+	s.dynMu.Unlock()
+	if p.AdminDown {
+		if aerr := s.waitPeerAdminState(addCtx, srv, resolved, true); aerr != nil {
+			s.logger.Warn("pending unnumbered BGP peer admin_down wait failed",
+				zap.String("neighbor_interface", ifname), zap.Error(aerr))
+		}
+	}
+	s.setPeerDescription(ifname, p.Description)
+	s.logger.Info("BGP pending unnumbered peer resolved and added",
+		zap.String("neighbor", resolved),
+		zap.String("neighbor_interface", ifname),
+		zap.String("peer_group", p.PeerGroup),
+	)
+}
+
+func clonePeerConfig(p bgp.PeerConfig) bgp.PeerConfig {
+	cp := p
+	cp.Families = slices.Clone(p.Families)
+	if p.Bfd != nil {
+		b := *p.Bfd
+		cp.Bfd = &b
+	}
+	if p.GracefulRestart != nil {
+		gr := *p.GracefulRestart
+		gr.Families = slices.Clone(p.GracefulRestart.Families)
+		cp.GracefulRestart = &gr
+	}
+	return cp
+}
+
+func (s *Session) pendingPeerStatus(p bgp.PeerConfig) bgp.PeerStatus {
+	st := bgp.PeerStatus{
+		NeighborInterface: p.NeighborInterface,
+		PeerGroup:         p.PeerGroup,
+		PeerASN:           p.PeerASN,
+		Description:       p.Description,
+		LocalAddress:      p.LocalAddress,
+		RemotePort:        p.RemotePort,
+		HoldTimeSec:       p.HoldTimeSec,
+		KeepaliveSec:      p.KeepaliveSec,
+		ConnectRetrySec:   p.ConnectRetrySec,
+		Families:          slices.Clone(p.Families),
+		Passive:           p.Passive,
+		AddPathsReceive:   p.AddPathsReceive,
+		EbgpMultihop:      p.EbgpMultihop,
+		AdminDown:         p.AdminDown,
+		AdminState:        "up",
+		SessionState:      "active",
+		AuthMode:          p.Auth.Mode.Normalized(),
+		AuthConfigured:    p.Auth.IsConfigured(),
+		TcpAoKeychain:     p.Auth.TcpAoKeychain,
+		TcpAoSendID:       p.Auth.TcpAoSendID,
+	}
+	if st.AdminDown {
+		st.AdminState = "down"
+		st.SessionState = "idle"
+	}
+	if p.Bfd != nil && p.Bfd.Enabled {
+		b := *p.Bfd
+		st.BfdEnabled = true
+		st.Bfd = &b
+	}
+	s.applyPeerDescription(&st)
+	return st
 }
 
 // resolveLivePeer finds a live GoBGP peer by either its unnumbered interface

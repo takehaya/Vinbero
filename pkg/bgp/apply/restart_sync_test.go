@@ -193,3 +193,48 @@ func TestRestartSyncTimerStartsAtArm(t *testing.T) {
 		t.Errorf("reason = %q", s.reasons[0])
 	}
 }
+
+func TestDeferredRestartSync_EarlyEORAndZonedLinkLocal(t *testing.T) {
+	s := newSweepLog()
+	llPeer := netip.MustParseAddr("fe80::2%veth0")
+	r := NewDeferredRestartSync(time.Hour, s.sweep, zap.NewNop())
+	defer r.Stop()
+
+	// Marker arrives between AddPeer and Configure.
+	r.EndOfRIB(llPeer, bgp.FamilyIPv6Unicast)
+	r.Configure([]RestartPeer{{
+		Peer:     llPeer,
+		Families: []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast},
+	}}, false)
+	r.Arm()
+	if s.count() != 0 {
+		t.Fatalf("swept before ipv4_unicast marker arrived: %v", s.reasons)
+	}
+	r.EndOfRIB(llPeer, bgp.FamilyIPv4Unicast)
+	if s.count() != 1 || s.reasons[0] != "End-of-RIB from every peer" {
+		t.Fatalf("sweeps = %v, want End-of-RIB from every peer", s.reasons)
+	}
+}
+
+func TestDeferredRestartSync_HoldUntilTimeoutPreventsEarlySweep(t *testing.T) {
+	s := newSweepLog()
+	r := NewDeferredRestartSync(30*time.Millisecond, s.sweep, zap.NewNop())
+	defer r.Stop()
+
+	// Mixed case: numbered peerA sends EoR, but an unresolved unnumbered peer
+	// sets holdUntilTimeout=true so retained state stays until timer expires.
+	r.Configure([]RestartPeer{{Peer: peerA, Families: []bgp.Family{bgp.FamilyVPNv4}}}, true)
+	r.Arm()
+	r.EndOfRIB(peerA, bgp.FamilyVPNv4)
+	if s.count() != 0 {
+		t.Fatalf("swept early on numbered peer EoR despite unresolved peer: %v", s.reasons)
+	}
+	select {
+	case <-s.ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restart timer did not fire")
+	}
+	if s.reasons[0] != "restart time expired" {
+		t.Fatalf("reason = %q, want restart time expired", s.reasons[0])
+	}
+}

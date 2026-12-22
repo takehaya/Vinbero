@@ -1046,8 +1046,11 @@ func startBGPRuntime(
 	cleanups = append(cleanups, func() { unwireClaimedExport(vin.GetMapOperations()) })
 	// Under graceful restart the End-of-RIB markers decide when the earlier
 	// run's forwarding state goes; the demux hands them over in stream order,
-	// after the routes they end. Nil otherwise.
-	restartSync := newRestartSync(cfg, peers, bc, cplaneMgr.RestartDecided, lg)
+	// after the routes they end. The exact wait set is configured right after
+	// AddPeer resolves unnumbered link-local addresses, while any early
+	// End-of-RIB markers arriving in between are buffered by RestartSync.
+	// Nil without graceful restart.
+	restartSync := newRestartSync(cfg, bc, cplaneMgr.RestartDecided, lg)
 	if restartSync != nil {
 		routeDemux.SetEndOfRIBHandler(restartSync.EndOfRIB)
 	}
@@ -1104,6 +1107,8 @@ func startBGPRuntime(
 	cleanups = append(cleanups, expCleanups...)
 	finishBootServiceSIDs(bc, locatorMgr)
 	if restartSync != nil {
+		waits, holdUntilTimeout := resolveRestartWaits(ctx, peerPlan.allPeers, peerPlan.allPeerGroups, bc.session, lg)
+		restartSync.Configure(waits, holdUntilTimeout)
 		// Stopped first on shutdown, so no sweep runs while the daemon
 		// tears down: what is left is the next run's to sweep. Armed only
 		// now that the exporter has taken back the SIDs it keeps, since the
@@ -1136,7 +1141,7 @@ func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, gracef
 // start is complete (Arm). It then calls decided, for the control-plane
 // plugins' restored headends.
 // Nil without graceful restart.
-func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponents, decided func(), lg *zap.Logger) *apply.RestartSync {
+func newRestartSync(cfg *config.Config, bc *bgpComponents, decided func(), lg *zap.Logger) *apply.RestartSync {
 	gr := cfg.Setting.GracefulRestart
 	if !gr.Enabled {
 		return nil
@@ -1158,7 +1163,7 @@ func newRestartSync(cfg *config.Config, peers []bgp.PeerConfig, bc *bgpComponent
 		// or 5 s from now.
 		decided()
 	}
-	return apply.NewRestartSync(restartWaits(peers, lg), time.Duration(gr.RestartTimeSec)*time.Second, sweep, lg)
+	return apply.NewDeferredRestartSync(time.Duration(gr.RestartTimeSec)*time.Second, sweep, lg)
 }
 
 // sweepEarlierSIDs removes the earlier run's service SIDs nothing took back,
@@ -1168,33 +1173,123 @@ func sweepEarlierSIDs(bc *bgpComponents) (removed, pending int) {
 	return removed, bc.retainedSIDs.Pending() + bc.installedSIDs.Pending()
 }
 
-// restartWaits is, for each neighbor, the graceful restart families it is
-// configured with: the End-of-RIB markers a restart waits for. A neighbor
-// with none of them is not waited for, so it cannot hold the sweep back.
-func restartWaits(peers []bgp.PeerConfig, lg *zap.Logger) []apply.RestartPeer {
-	var waits []apply.RestartPeer
-	for _, p := range peers {
-		addr, err := netip.ParseAddr(p.Neighbor)
+type peerStatusLister interface {
+	PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error)
+}
+
+func resolveRestartWaits(
+	ctx context.Context,
+	peers []bgp.PeerConfig,
+	peerGroups []bgp.PeerGroupConfig,
+	lister peerStatusLister,
+	lg *zap.Logger,
+) ([]apply.RestartPeer, bool) {
+	resolvedByIface := make(map[string]string)
+	if lister != nil && hasUnnumberedPeerConfig(peers) {
+		statuses, err := lister.PeerStatuses(ctx)
 		if err != nil {
-			lg.Warn("graceful restart: neighbor address does not parse; its End-of-RIB is not waited for",
-				zap.String("neighbor", p.Neighbor), zap.Error(err))
-			continue
-		}
-		grFams := apply.GracefulRestartFamilies
-		if p.GracefulRestart != nil && len(p.GracefulRestart.Families) > 0 {
-			grFams = p.GracefulRestart.Families
-		}
-		var fams []bgp.Family
-		for _, f := range p.Families {
-			if slices.Contains(grFams, f) {
-				fams = append(fams, f)
+			lg.Warn("graceful restart: list resolved unnumbered peers failed; holding retained state until restart timer expires",
+				zap.Error(err))
+		} else {
+			for _, st := range statuses {
+				if st.NeighborInterface != "" && st.Neighbor != "" {
+					resolvedByIface[st.NeighborInterface] = st.Neighbor
+				}
 			}
 		}
-		if len(fams) > 0 {
-			waits = append(waits, apply.RestartPeer{Peer: addr, Families: fams})
+	}
+	return restartWaits(peers, peerGroups, func(iface string) string {
+		return resolvedByIface[iface]
+	}, lg)
+}
+
+func hasUnnumberedPeerConfig(peers []bgp.PeerConfig) bool {
+	for _, p := range peers {
+		if p.NeighborInterface != "" {
+			return true
 		}
 	}
-	return waits
+	return false
+}
+
+// restartWaits returns, for each neighbor, the graceful restart families it is
+// configured with (inheriting PeerGroup families or transport defaults when
+// omitted), plus holdUntilTimeout when any GR-capable peer could not be
+// resolved to a concrete peer address yet (e.g. a pending unnumbered peer
+// whose link is down at boot). A neighbor with no GR families is skipped so it
+// cannot hold the sweep back.
+func restartWaits(
+	peers []bgp.PeerConfig,
+	peerGroups []bgp.PeerGroupConfig,
+	resolveUnnumbered func(iface string) string,
+	lg *zap.Logger,
+) ([]apply.RestartPeer, bool) {
+	pgIndex := make(map[string]bgp.PeerGroupConfig, len(peerGroups))
+	for _, pg := range peerGroups {
+		pgIndex[pg.Name] = pg
+	}
+	var waits []apply.RestartPeer
+	holdUntilTimeout := false
+	for _, p := range peers {
+		fams := effectiveRestartFamilies(p, pgIndex)
+		if len(fams) == 0 {
+			continue
+		}
+		rawAddr := p.Neighbor
+		if p.NeighborInterface != "" {
+			if resolveUnnumbered != nil {
+				rawAddr = resolveUnnumbered(p.NeighborInterface)
+			}
+			if rawAddr == "" {
+				lg.Info("graceful restart: unnumbered peer neighbor not resolved yet; holding retained state until restart timer expires",
+					zap.String("neighbor_interface", p.NeighborInterface))
+				holdUntilTimeout = true
+				continue
+			}
+		}
+		addr, err := netip.ParseAddr(rawAddr)
+		if err != nil {
+			lg.Warn("graceful restart: neighbor address does not parse; holding retained state until restart timer expires",
+				zap.String("neighbor", rawAddr), zap.String("neighbor_interface", p.NeighborInterface), zap.Error(err))
+			holdUntilTimeout = true
+			continue
+		}
+		waits = append(waits, apply.RestartPeer{Peer: addr, Families: fams})
+	}
+	return waits, holdUntilTimeout
+}
+
+func effectiveRestartFamilies(p bgp.PeerConfig, pgIndex map[string]bgp.PeerGroupConfig) []bgp.Family {
+	grFams := apply.GracefulRestartFamilies
+	if p.GracefulRestart != nil && len(p.GracefulRestart.Families) > 0 {
+		grFams = p.GracefulRestart.Families
+	}
+	peerFams := effectivePeerConfigFamilies(p, pgIndex)
+	var fams []bgp.Family
+	for _, f := range peerFams {
+		if slices.Contains(grFams, f) && !slices.Contains(fams, f) {
+			fams = append(fams, f)
+		}
+	}
+	return fams
+}
+
+func effectivePeerConfigFamilies(p bgp.PeerConfig, pgIndex map[string]bgp.PeerGroupConfig) []bgp.Family {
+	if len(p.Families) > 0 {
+		return p.Families
+	}
+	if p.PeerGroup != "" {
+		if pg, ok := pgIndex[p.PeerGroup]; ok && len(pg.Families) > 0 {
+			return pg.Families
+		}
+	}
+	if p.NeighborInterface != "" {
+		return []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+	}
+	if addr, err := netip.ParseAddr(p.Neighbor); err == nil && addr.Unmap().Is4() {
+		return []bgp.Family{bgp.FamilyIPv4Unicast}
+	}
+	return []bgp.Family{bgp.FamilyIPv6Unicast}
 }
 
 func startBGPExporters(

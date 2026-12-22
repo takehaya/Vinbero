@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
@@ -100,6 +101,12 @@ func (s *Session) DeletePeerGroup(ctx context.Context, name string) error {
 		if rk.peerGroup == trimmed {
 			return fmt.Errorf("%w: peer group %q is referenced by dynamic neighbor %s",
 				bgp.ErrPeerGroupInUse, trimmed, rk.prefix)
+		}
+	}
+	for iface, pending := range s.pendingUnnumbered {
+		if pending.PeerGroup == trimmed {
+			return fmt.Errorf("%w: peer group %q is referenced by pending unnumbered peer %s",
+				bgp.ErrPeerGroupInUse, trimmed, iface)
 		}
 	}
 	if err := srv.DeletePeerGroup(ctx, &gobgpapi.DeletePeerGroupRequest{Name: trimmed}); err != nil {
@@ -407,6 +414,7 @@ func peerGroupPolicyAssignment(dir bgp.PolicyDirection, names []string, def bgp.
 func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 	watchCtx, cancel := context.WithCancel(context.Background())
 	evictCh := make(chan string, dynamicEvictQueueSize)
+	pendingWake := make(chan struct{}, 1)
 	done := make(chan struct{})
 
 	cbs := gobgpsrv.WatchEventMessageCallbacks{
@@ -427,12 +435,26 @@ func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 		cancel()
 		return fmt.Errorf("watch peer events: %w", err)
 	}
-	go s.runDynamicEvictionWorker(watchCtx, srv, evictCh, done)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		s.runDynamicEvictionWorker(watchCtx, srv, evictCh)
+	}()
+	go func() {
+		defer wg.Done()
+		s.runPendingUnnumberedWorker(watchCtx, srv, pendingWake)
+	}()
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
 
 	s.watchMu.Lock()
 	s.watchCancel = cancel
 	s.watchDone = done
 	s.evictCh = evictCh
+	s.pendingWake = pendingWake
 	s.watchMu.Unlock()
 	return nil
 }
@@ -444,6 +466,7 @@ func (s *Session) stopDynamicPeerWatcher() <-chan struct{} {
 	s.watchCancel = nil
 	s.watchDone = nil
 	s.evictCh = nil
+	s.pendingWake = nil
 	s.watchMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -451,8 +474,7 @@ func (s *Session) stopDynamicPeerWatcher() <-chan struct{} {
 	return done
 }
 
-func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.BgpServer, evictCh <-chan string, done chan<- struct{}) {
-	defer close(done)
+func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.BgpServer, evictCh <-chan string) {
 	for {
 		select {
 		case <-ctx.Done():

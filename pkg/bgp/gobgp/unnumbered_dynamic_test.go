@@ -460,6 +460,57 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 		runIP(t, "-n", ns2, "link", "set", veth2, "up")
 	})
 
+	t.Run("Unnumbered_LinkDownAtBoot_PendingAndAutoPromote", func(t *testing.T) {
+		// Link is down at boot: AddPeer must NOT fail or stall; it queues as
+		// pending, remains visible via GetPeer/ListPeers, and auto-promotes to
+		// ESTABLISHED once the link comes up.
+		runIP(t, "-n", ns2, "link", "set", veth2, "down")
+		sp1 := startNetnsSpeaker(t, ns1)
+		sp2 := startNetnsSpeaker(t, ns2)
+		sp1.mustCall(t, liveHelperCmd{Op: "start", ASN: 65301, RouterID: "10.200.0.1", ListenPort: 179, DeferListen: true})
+		sp2.mustCall(t, liveHelperCmd{Op: "start", ASN: 65302, RouterID: "10.200.0.2", ListenPort: 179, DeferListen: true})
+
+		addStart := time.Now()
+		sp2.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: veth2, PeerASN: 65301, Passive: true,
+			Description: "pending-unnumbered",
+			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+		}})
+		if elapsed := time.Since(addStart); elapsed > 1*time.Second {
+			t.Fatalf("AddPeer on down unnumbered link took %v, want fast pending queue", elapsed)
+		}
+		sp2.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		// Pending peer is queryable via GetPeer and shows NeighborInterface with empty resolved Neighbor.
+		stPending := sp2.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: veth2}).PeerStatus
+		if stPending == nil || stPending.NeighborInterface != veth2 || stPending.Neighbor != "" || stPending.Description != "pending-unnumbered" {
+			t.Fatalf("pending GetPeer = %+v, want interface=%s neighbor='' desc='pending-unnumbered'", stPending, veth2)
+		}
+
+		// Also verify deleting a second pending peer while link is missing succeeds cleanly.
+		sp2.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: "veth-absent", PeerASN: 65399,
+		}})
+		sp2.mustCall(t, liveHelperCmd{Op: "delete_peer", Neighbor: "veth-absent"})
+
+		// Bring veth2 up and add speaker 1; speaker 2's background worker must
+		// discover the link-local neighbor, promote the peer into GoBGP, and reach ESTABLISHED.
+		runIP(t, "-n", ns2, "link", "set", veth2, "up")
+		sp1.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: veth1, PeerASN: 65302,
+			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+		}})
+		sp1.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		waitHelperPeerState(t, sp2, veth2, "established", 15*time.Second)
+		stPromoted := sp2.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: veth2}).PeerStatus
+		if stPromoted == nil || !strings.HasPrefix(stPromoted.Neighbor, "fe80::") || !strings.HasSuffix(stPromoted.Neighbor, "%"+veth2) {
+			t.Fatalf("promoted unnumbered peer = %+v, want resolved fe80::...%%%s", stPromoted, veth2)
+		}
+		sp1.close()
+		sp2.close()
+	})
+
 	// Configure IPv4 addresses on veth1/veth2 for IPv4-transport SRv6 overlay + dynamic neighbor tests.
 	runIP(t, "-n", ns1, "addr", "add", "10.201.1.1/24", "dev", veth1)
 	runIP(t, "-n", ns2, "addr", "add", "10.201.1.2/24", "dev", veth2)
