@@ -45,6 +45,11 @@ type recorder struct {
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
+	// vrfErr is what checking the VRF's device finds after vrfErrAfter
+	// checks, and vrfPorts whether the VRF has ports.
+	vrfErr                 error
+	vrfErrAfter, vrfChecks int
+	vrfPorts               bool
 	// ipamDels are the owners IPAM DEL released, in order, and
 	// ipamDelConfs the network configurations it read.
 	ipamDels     []Owner
@@ -117,7 +122,27 @@ func (f fakeNet) DisablePodTxChecksum(ns, podIf string) error {
 func (f fakeNet) ConfigurePod(p PodConfig) error {
 	return f.r.do("pod %s %s routes=%v gw=%s", p.IfName, p.Address, p.Routes, p.GwMAC)
 }
-func (f fakeNet) EnslaveHost(hostIf, vrf string) error { return f.r.do("enslave %s %s", hostIf, vrf) }
+func (f fakeNet) EnslaveHost(hostIf, vrf string, _ uint32) error {
+	return f.r.do("enslave %s %s", hostIf, vrf)
+}
+
+// CheckVRF and HasPorts are not logged: most tests do not care.
+func (f fakeNet) CheckVRF(_ string, _, ifindex uint32) (err error) {
+	f.r.locked(func() {
+		f.r.vrfChecks++
+		if f.r.vrfErr != nil && f.r.vrfChecks > f.r.vrfErrAfter {
+			err = f.r.vrfErr
+		}
+	})
+	if ifindex != 7 {
+		return fmt.Errorf("the VRF's device checked with ifindex %d, not the one vinberod has", ifindex)
+	}
+	return err
+}
+func (f fakeNet) HasPorts(string) (used bool, err error) {
+	f.r.locked(func() { used = f.r.vrfPorts })
+	return used, nil
+}
 func (f fakeNet) AddHostRoute(h HostConfig) error {
 	return f.r.do("route-add %s table=%d %s lladdr=%s", h.Veth, h.TableID, h.PodIP, h.PodMAC)
 }
@@ -222,28 +247,48 @@ type fakeDaemon struct {
 	circuits map[string]uint32
 	// keepsAC answers VrfAcAdd as a vinberod without remove_with_interface.
 	keepsAC bool
-	// ready: the VRF and its binding are there.
-	ready bool
+	// ready: the VRF and its binding are there; known: the VRF is, without
+	// a device.
+	ready, known bool
+	// ifindexOf, when set, finds the device EnsureVRF answers with, for tests
+	// with a VRF in the kernel.
+	ifindexOf func(vrf string) uint32
+	// bindErr, when set, is EnsureBinding's answer.
+	bindErr error
 }
 
 // VRFReady and BindingReady find nothing, unless ready is set, so ADDs go on
 // to EnsureVRF and EnsureBinding.
-func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (bool, error) {
+func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (uint32, error) {
 	if err := f.r.hang(ctx, "vrf-show"); err != nil {
-		return false, err
+		return 0, err
 	}
-	return f.ready, f.r.do("rpc vrf-show %s", name)
+	var ifindex uint32
+	if f.ready {
+		ifindex = 7
+	}
+	return ifindex, f.r.do("rpc vrf-show %s", name)
 }
 func (f *fakeDaemon) BindingReady(_ context.Context, b Binding) (bool, error) {
 	return f.ready, f.r.do("rpc vrf-bgp-list %s", b.VRF)
 }
-func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) error {
+func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) (uint32, bool, error) {
 	if err := f.r.hang(ctx, "vrf-create"); err != nil {
-		return err
+		return 0, false, err
 	}
-	return f.r.do("rpc vrf-create %s %d", name, table)
+	ifindex := uint32(7)
+	if f.ifindexOf != nil {
+		ifindex = f.ifindexOf(name)
+	}
+	return ifindex, !f.known, f.r.do("rpc vrf-create %s %d", name, table)
+}
+func (f *fakeDaemon) DeleteVRF(_ context.Context, name string) error {
+	return f.r.do("rpc vrf-delete %s", name)
 }
 func (f *fakeDaemon) EnsureBinding(_ context.Context, b Binding) error {
+	if f.bindErr != nil {
+		return f.bindErr
+	}
 	return f.r.do("rpc vrf-bgp-bind %s %s %s", b.VRF, b.RD, b.Locator)
 }
 func (f *fakeDaemon) AddAC(_ context.Context, vrf, ifname string) (bool, error) {

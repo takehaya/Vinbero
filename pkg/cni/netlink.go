@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -51,7 +52,12 @@ type Netops interface {
 	DisablePodTxChecksum(netnsPath, podIf string) error
 	ConfigurePod(p PodConfig) error
 	// EnslaveHost puts the host veth into the VRF and brings it up.
-	EnslaveHost(hostIf, vrf string) error
+	EnslaveHost(hostIf, vrf string, tableID uint32) error
+	// CheckVRF verifies the VRF's device is a VRF on the table, with the
+	// ifindex vinberod has for it (0: not compared).
+	CheckVRF(vrf string, tableID, ifindex uint32) error
+	// HasPorts reports whether an interface is enslaved to the device.
+	HasPorts(dev string) (bool, error)
 	// AddHostRoute installs the pod's /32 into the VRF table as a static
 	// route (what vinberod advertises) and its permanent neighbour entry.
 	AddHostRoute(h HostConfig) error
@@ -411,14 +417,57 @@ func (kernelNetops) ConfigurePod(p PodConfig) error {
 	return nil
 }
 
-func (kernelNetops) EnslaveHost(hostIf, vrf string) error {
+// vrfDevice returns the device of a VRF vinberod has on the table. vinberod
+// answers for the VRF from its records, so a device deleted, or made again
+// on another table, behind its back is found here.
+func vrfDevice(vrf string, tableID uint32) (netlink.Link, error) {
+	dev, err := netlink.LinkByName(vrf)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return nil, fmt.Errorf("vrf %s: vinberod has it, but its device is gone (deleted outside Vinbero); restart vinberod to make it again: %w", vrf, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("vrf %s: %w", vrf, err)
+	}
+	switch v, ok := dev.(*netlink.Vrf); {
+	case !ok:
+		return nil, fmt.Errorf("vrf %s: the device of that name is a %s (made outside Vinbero); delete it and restart vinberod", vrf, dev.Type())
+	case v.Table != tableID:
+		return nil, fmt.Errorf("vrf %s: its device is on table %d, not %d (made again outside Vinbero); delete it and restart vinberod", vrf, v.Table, tableID)
+	}
+	return dev, nil
+}
+
+func (kernelNetops) CheckVRF(vrf string, tableID, ifindex uint32) error {
+	dev, err := vrfDevice(vrf, tableID)
+	if err != nil {
+		return err
+	}
+	if ifindex != 0 && uint32(dev.Attrs().Index) != ifindex {
+		return fmt.Errorf("vrf %s: its device was made again outside Vinbero (ifindex %d, vinberod has %d); restart vinberod, whose SIDs still point to the old one", vrf, dev.Attrs().Index, ifindex)
+	}
+	return nil
+}
+
+func (k kernelNetops) HasPorts(dev string) (bool, error) {
+	l, err := netlink.LinkByName(dev)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", dev, err)
+	}
+	links, err := k.dumpLinks()
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(links, func(p netlink.Link) bool { return p.Attrs().MasterIndex == l.Attrs().Index }), nil
+}
+
+func (kernelNetops) EnslaveHost(hostIf, vrf string, tableID uint32) error {
 	host, err := netlink.LinkByName(hostIf)
 	if err != nil {
 		return err
 	}
-	dev, err := netlink.LinkByName(vrf)
+	dev, err := vrfDevice(vrf, tableID)
 	if err != nil {
-		return fmt.Errorf("vrf %s: %w", vrf, err)
+		return err
 	}
 	if host.Attrs().MasterIndex != dev.Attrs().Index {
 		if err := netlink.LinkSetMaster(host, dev); err != nil {
@@ -557,7 +606,7 @@ func (kernelNetops) CheckHost(h HostConfig) error {
 	return nil
 }
 
-// linkDumpAttempts is how many times HostLinks dumps the links while the
+// linkDumpAttempts is how many times dumpLinks dumps the links while the
 // kernel interrupts the dump (a link changed while it ran, as when pods
 // come and go).
 const linkDumpAttempts = 5
@@ -570,7 +619,9 @@ func (k kernelNetops) HasHostLink(name string) (bool, error) {
 	return err == nil, err
 }
 
-func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
+// dumpLinks lists the interfaces, again while the kernel interrupts the
+// dump (linkDumpAttempts).
+func (k kernelNetops) dumpLinks() ([]netlink.Link, error) {
 	list := netlink.LinkList
 	if k.linkList != nil {
 		list = k.linkList
@@ -584,6 +635,14 @@ func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	return links, nil
+}
+
+func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
+	links, err := k.dumpLinks()
+	if err != nil {
+		return nil, err
 	}
 	out := make(map[string]struct{}, len(links))
 	for _, l := range links {

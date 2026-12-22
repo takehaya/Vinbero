@@ -31,6 +31,12 @@ const (
 	// defaultMTUL2 leaves room, on top of the L3 headroom, for the inner
 	// Ethernet header (14 bytes) that H.Encaps.L2 carries.
 	defaultMTUL2 = defaultMTU - 14
+	// minMTU is IPV6_MIN_MTU: the kernel keeps no IPv6 state on an
+	// interface below it, so the lookup of the outer IPv6 header with the
+	// host veth as its input fails and nothing the pod sends is
+	// encapsulated. A bridge takes the smallest MTU of its ports and loses
+	// the IPv6 settings ADD hardens it with.
+	minMTU = 1280
 )
 
 // RouteTarget is one route target of the VRF's BGP binding.
@@ -213,8 +219,8 @@ func (c *NetConf) validate() error {
 	default:
 		return fmt.Errorf("deviceMode %q: want \"generic\" or \"driver\"", c.DeviceMode)
 	}
-	if c.MTU < 68 || c.MTU > 65535 {
-		return fmt.Errorf("mtu %d out of range (68..65535)", c.MTU)
+	if c.MTU < minMTU || c.MTU > 65535 {
+		return fmt.Errorf("mtu %d out of range (%d..65535)", c.MTU, minMTU)
 	}
 	if c.OpLog != "" && !filepath.IsAbs(c.OpLog) {
 		return fmt.Errorf("opLog %q: want an absolute path", c.OpLog)
