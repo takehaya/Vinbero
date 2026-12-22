@@ -1,0 +1,166 @@
+# A mental model of the forwarding tables
+
+## Overview
+
+This document sets out a mental model of how Vinbero forwards a packet: which tables it looks up, in what order, and what divides each table. It focuses on how the tables relate to each other and on their scope, not on the implementation details of individual maps. For how SRv6 services are carried in BGP, see [srv6_bgp.md](./srv6_bgp.md); for the L2VPN/L3VPN data plane, see [fdb_vrf.md](./fdb_vrf.md); for spreading a headend over several paths, see [ecmp.md](./ecmp.md).
+
+Two things are worth grasping first. The tables are split into two layers, the control plane and the data plane. And the forwarding tables have two owners, the kernel and eBPF.
+
+The control plane (Go, in memory) decides what to install, and the data plane (eBPF maps and the kernel FIB) carries it out fast. The control plane tables take BGP routes and RPCs, hold the resulting policy, and write the outcome into the data plane tables.
+
+The forwarding tables have two owners. The kernel owns the per-VRF L3 FIB, and eBPF owns the SRv6 service tables (local SID, headend, F-TEID) and the L2 tables (FDB, bridge domain). The per-VRF tables on the eBPF side are the headend and F-TEID tables, which decide which SID to encapsulate toward. The L3 lookup that delivers to a destination inside the VRF (after End.DT4/DT6/DT46 hands the packet to the kernel VRF, and for packets that matched no headend) is left to the kernel. IPv6 unicast routes learned over BGP are also injected into the kernel FIB (`pkg/fib`).
+
+## The forwarding lookup chain
+
+A received packet is classified in XDP by its outer header and walks through the tables in order until its destination is decided.
+
+```mermaid
+flowchart TD
+    PKT["Received packet (XDP)"]
+    FD["ingress front door<br/>ingress_vrf_map {ifindex, vlan} → vrf_id<br/>(kept in tailcall_ctx.vrf_id)"]
+    Q{"Classify by outer header"}
+    PKT --> FD
+    FD --> Q
+    Q -->|"IPv6 DA = local SID<br/>(vrf_id 0 ingress only)"| SIDT["sid_function_map (LPM)<br/>SID prefix → behavior + aux_index"]
+    Q -->|"IP to encapsulate"| HE["headend_v4/v6_map (LPM)<br/>{ingress vrf_id, prefix} → H.Encaps entry / gate"]
+    Q -->|"L2 frame"| L2["headend_l2_map / fdb_map"]
+
+    SIDT --> AUX["sid_aux_map (aux_index)<br/>per-behavior parameters"]
+    AUX --> BHV{"behavior"}
+    BHV -->|"End.DT4/6/46"| KVRF["kernel VRF (vrf_ifindex)<br/>per-VRF FIB lookup"]
+    BHV -->|"End.DT2 / DT2M"| BD["fdb_map {bd, MAC} / flood"]
+    BHV -->|"End / End.X / GTP*.E"| GLOB["global next hop / GTP re-encap"]
+
+    HE --> HEK{"entry mode"}
+    HEK -->|"H.Encaps (with color)"| SRP["sr_policy_map (policy_id)<br/>compose transport SIDs"]
+    HEK -->|"MUP gate"| FTE["mup_uplink_v4/v6_map<br/>{vrf_id, endpoint, TEID} → direct SID"]
+```
+
+A packet first passes through the ingress front door. The front door looks up `ingress_vrf_map` by {ifindex, vlan} to decide the vrf_id, puts it in `tailcall_ctx.vrf_id`, and carries it to the handlers that follow. If the front door is disabled, every packet belongs to the global VRF (vrf_id 0, the underlay). With default-deny enabled, access circuits that are not classified into any VRF can be dropped.
+
+Only packets with vrf_id 0 look up `sid_function_map`. An IPv6 packet from an access circuit of a tenant VRF goes on to the headend lookup without consulting the SID table, even if its destination is a local SID of this node. What this gate protects, and the rest that the kernel's VRF table takes care of, is described in "Local SIDs and ACs" in [vrf.md](vrf.md). A packet to a local SID gets its behavior from `sid_function_map`, and the per-behavior parameters in `sid_aux_map` decide where it goes. The decap behaviors (End.DT4/DT6/DT46) hand the packet to the kernel VRF that the vrf_ifindex in the aux points at, and from there the kernel's per-VRF FIB forwards it. How each lookup result is handled is described in "[Forwarding after decap](#forwarding-after-decap)". End.DT2/DT2M go to a bridge domain, and End, End.X and the GTP behaviors go to a global next hop. The uSID uN and uA are in the same `sid_function_map`, but as entries for locator prefixes (/48 and /64) rather than /128, and they forward while rewriting the DA. For details see [usid.md](usid.md).
+
+When the DA after advancing the segment is a local SID of this node, End, End.T and End.AN tail-call that SID's behavior without a FIB lookup. This is the case for a segment list such as `[End of this node, End.DT4 of this node]`. Looking up a DA that belongs to this node in the FIB would either hand the packet to the kernel or send it out of the node along a route, and the next SID's behavior would not run. If this node's PSP removes the SRH and no other SRH follows, the packet goes to the next SID as a packet without an SRH. If its payload is not IPv4, IPv6 or Ethernet, and the next SID is neither a uSID nor a REPLACE-C-SID, the packet is handed to the kernel without running a behavior. The conditions for running the behavior are the same as for a packet without an SRH that arrives from outside, but unlike such a packet, the headend tables are not looked up. The shift of uN and the advance of REPLACE-CSID look up again in the same way ([usid.md](usid.md)). End.X is a behavior that sends to an adjacency, so it does not look up again even if the next segment is a SID of this node.
+
+A packet to encapsulate looks up `headend_v4/v6_map` by {vrf_id, prefix}. The vrf_id is the ingress VRF decided by the front door. A packet in a tenant VRF matches only the entries of that VRF, and if it matches none it does not retry with the global VRF's entries. A packet that comes in on an ingress with no AC looks up the entries of the global VRF (vrf_id 0). The BGP applier writes received VPN routes into each VRF that imports them, and RPCs and plugins write into the VRF they name (the global VRF when none is given) ([vrf.md](vrf.md#vrfs-of-headend-entries)). The same prefix can therefore have a different destination in each VRF. If the entry is H.Encaps, the packet is encapsulated toward the service SID, and if a color is attached, `sr_policy_map` is looked up by policy_id and the transport SIDs are prepended. If the entry is an MUP gate, `mup_uplink_v4/v6_map` is looked up by {vrf_id, endpoint, TEID} with the vrf_id decided at the front door, which yields the direct SID. Even if several VRFs share the same N3 endpoint and TEID space, the vrf_id is part of the key, so they do not collide. The next hop of the encapsulating outer IPv6 header is looked up in the main table. A packet with vrf_id 0 is looked up on its ingress interface (through the ip rules), and a packet in a tenant VRF is looked up directly in the main table without going through the ip rules (on kernels that accept `BPF_FIB_LOOKUP_TBID`; on kernels that do not, every lookup goes through the ingress and the VRF table is not closed). vinberod makes the next hop's neighbour a managed entry and keeps it resolved. If a link flap makes the kernel delete the neighbour, vinberod recreates it, and resolves it again as soon as carrier returns. For details see "Outer route of an encap" and "Neighbours of encap next hops" in [vrf.md](vrf.md). How the history of ip rules affects the cost of FIB lookups, and how `internal.bpf.fib_lookup_global: "auto"` looks up vrf_id 0 without the ip rules for as long as that gives the same answer, are described in "ip rule and the cost of FIB lookups" in [vrf.md](vrf.md). A packet that matched no headend is handed to the kernel (XDP_PASS), and if its ingress is enslaved to a VRF device, the kernel's VRF table looks it up. The tables of VRFs that Vinbero manages end in an unreachable default, so a destination missing from the table does not fall through to the main table.
+
+Before the headend tables are looked up, packets that this node's kernel should receive are handed to the kernel (XDP_PASS). For IPv6, these are packets whose destination is multicast (ff00::/8) or link-local (fe80::/10), and Neighbor Discovery messages (ICMPv6 types 133 to 137) whatever their destination. Neighbor Discovery messages with up to two Hop-by-Hop or Destination Options headers before the ICMPv6 header are handed over too. For IPv4, these are packets whose destination is multicast (224.0.0.0/4) or limited broadcast (255.255.255.255). None of these are meant to be carried over a headend route. Link-local and Neighbor Discovery packets are handled within the link. Multicast, including global-scope multicast, is not carried by the headend; it is left to the kernel's multicast routing if there is any. As a result, even if a VRF has a `::/0` or `0.0.0.0/0` entry, a CE's Neighbor Solicitations and OSPF hellos sent by multicast are not encapsulated toward a remote PE. The L3 return circuits of the service proxy use the same check for IPv6 ([service_programming.md](service_programming.md)). Packets to this node's own unicast addresses and to IPv4 subnet directed broadcast addresses are not singled out. If a headend entry covers them, they are processed by that entry like any other unicast.
+
+## Scope axes
+
+The forwarding tables are divided along the following axes. The axis a table belongs to decides what goes into its key and who separates the tenants.
+
+- global: one per node. It has no tenant dimension. `sid_function_map` and `sr_policy_map` are of this kind. The local SID space is shared across the node. Local SIDs can be used only by packets that come in on a vrf_id 0 ingress.
+- VRF (vrf_id): the identity of a routing/forwarding instance. In the control plane, a first-class object in `pkg/vrf` holds the name, the numeric vrf_id (0 = global/underlay) and the ingress membership ({interface, VLAN}). In the data plane, the front door classifies each ingress access circuit to a vrf_id, and the headend lookup (`headend_v4/v6_map`) and the MUP F-TEID lookup (`mup_uplink_v4/v6_map`) include that vrf_id in their keys, so several VRFs can use the same destination prefix, or the same N3 endpoint and TEID space, without colliding. BGP RT policy (`vrfbgp`), MUP and EVPN are facets bound to a VRF by name. For the design of the object as a whole, see [vrf.md](vrf.md).
+- kernel VRF: the L3 facet of a VRF. End.DT4/DT6/DT46 hand the packet to the kernel VRF given by the vrf_ifindex in the aux, and the kernel owns the per-VRF L3 FIB. The eBPF side only decides which VRF to hand the packet to. This kernel device is a facet of the VRF object whose lifecycle `vrf.Manager` owns, and one VRF holds the vrf_id, the table_id and the ifindex together. It is created and deleted with `vbctl vrf create` / `vbctl vrf delete` or through `vrfs.entries[].table_id` in the config, and `pkg/netresource` carries out the netlink operations and the persistence to the JSON state as the mechanism layer. Deletion is refused while any ingress AC, vrf-bgp binding, bridge facet, headend entry with that vrf_id, or SID reference remains ([vrf.md](vrf.md#deletion)). Removing an entry from the config does not delete the device (the config is additive, and deletion is an explicit `vbctl vrf delete`). The data plane lookup key is the ifindex (a kernel requirement). Vinbero adds an unreachable default to the table of each device it creates or adopts, so the per-VRF lookup does not fall through to the main table for a destination missing from the table. A packet decapsulated by End.DT4/DT6/DT46 is also dropped if its destination is not in the VRF table.
+- bridge domain (bd): the L2 tenant. `fdb_map` is looked up by {bd, MAC}, and BUM is flooded per bd.
+
+## Forwarding after decap
+
+After decap, Vinbero looks up the destination of the inner packet with `bpf_fib_lookup`. If the aux has a VRF, the lookup is done on the VRF device (in the VRF's table); otherwise it is done on the ingress interface. Every behavior that decapsulates and then looks up the FIB, such as End.DT4/DT6/DT46, End.DX4/DX6 and the USD flavor, handles the result as in the table below. Only the FIB mode of the service proxy is handled differently, as described later.
+
+| Lookup result | Looked up on the ingress interface | Looked up on the VRF device |
+|---|---|---|
+| Success | Redirect to the egress in XDP | Same |
+| blackhole, unreachable or prohibit route (including the VRF's unreachable default) | Drop | Same |
+| Neighbour unresolved | Hand to the kernel | Hand to tc with the lookup answer attached |
+| Destination not forwarded (local address, no route, broadcast and so on), IP forwarding disabled, LWT route | Hand to the kernel | Drop |
+| Lookup error (no VRF device and so on) | Drop | Same |
+
+A lookup on the ingress interface is the same lookup the kernel would do on receiving the packet. Results that XDP does not handle are therefore handed to the kernel with XDP_PASS, and the kernel looks up the route again and resolves the neighbour or returns ICMP.
+
+The kernel cannot redo a lookup made on the VRF device. The ingress interface does not belong to the VRF, so the kernel would look up the main table. When the neighbour is unresolved, XDP writes the egress device and next hop from the lookup answer into the XDP metadata and returns XDP_PASS, and `vinbero_tc_ingress` on TCX ingress reads them and sends the packet to the egress with `bpf_redirect_neigh`. Until the kernel resolves the neighbour, the packet waits in the neighbour queue. Packets after resolution are sent by the XDP redirect. GRO merges only packets with the same metadata, so a merged skb can also be sent to the egress as is.
+
+`vinbero_main` clears the metadata of every packet before processing it. Even if a frame redirected from another XDP program carries metadata, tc never mistakes it for an answer Vinbero wrote. Plugins that run after that cannot write metadata either (a plugin that calls `bpf_xdp_adjust_meta` is refused at registration). However, a frame that another tc program redirected to ingress with `BPF_F_INGRESS` does not pass through `vinbero_main`, so any metadata it carries remains. Only a privileged BPF program can send such frames, and such a program can call `bpf_redirect_neigh` itself.
+
+The FIB mode of the service proxy (End.AS/End.AD) sends the payload only toward the service. If the neighbour is unresolved, it hands the packet to the kernel to resolve it, and drops on every other result. Handing those to the kernel could deliver them to a local socket or send them along another route.
+
+Packets are dropped in the following cases.
+
+- A packet looked up on the VRF device whose result is a destination not forwarded, IP forwarding disabled, or an LWT route. The kernel would receive or forward such a packet inside the VRF. Handing it to the kernel would need a way to redirect the packet into the ingress of the VRF device, and a per-VRF MAC map for rewriting the destination MAC to the VRF device's MAC
+- A packet looked up on the VRF device with an unresolved neighbour, on a driver whose native XDP has no metadata area. Writing metadata has been confirmed with native XDP on veth. It has not been confirmed on mlx5
+
+The lookup after decap is not given the packet length, so neither the XDP redirect nor `bpf_redirect_neigh` from tc checks the egress MTU. For an inner packet larger than the egress MTU, Vinbero neither fragments it nor returns ICMP (fragmentation needed, Packet Too Big) the way kernel forwarding does. For packets handed to the kernel, the kernel checks the MTU as usual.
+
+`vbctl stats show` (with `enable_stats: true`) gains the following counters.
+
+| Counter | Meaning |
+|---|---|
+| `DECAP_REDIRECT` | Redirected to the egress in XDP after decap |
+| `DECAP_FIB_DROP` | Dropped because the route was blackhole, unreachable or prohibit |
+| `DECAP_KERNEL` | Handed to the kernel (including packets looked up on the VRF device and handed to tc) |
+| `DECAP_NOT_HANDED` | Dropped on a result that can be handed to neither the kernel nor tc |
+| `DECAP_META_FAIL` | Dropped because the driver did not allow writing metadata |
+| `DECAP_TC_NEIGH` | tc read the lookup answer and handed the packet to `bpf_redirect_neigh` (an skb merged by GRO counts as one) |
+
+## Forwarding to an adjacency
+
+uA, End.X(REP) and the End.X-family USD (the USD flavor of End.X, uA and End.X(REP)) send packets to the nexthop (adjacency) set in the SID's aux. Vinbero looks up the nexthop address on the ingress interface with `bpf_fib_lookup` and handles the result as follows.
+
+| Lookup result | Handling |
+|---|---|
+| Success | Redirect to the egress in XDP |
+| Neighbour unresolved | Hand to tc with the lookup answer attached |
+| Anything else (no route, an address of the node itself, blackhole, unreachable, prohibit, IP forwarding disabled, LWT route) | Drop |
+
+Handing a packet with an unresolved neighbour to the kernel with XDP_PASS would not get it to the adjacency. The kernel looks up the route by the packet's destination, so it would send uA and End.X(REP) packets along the route of the rewritten DA, and USD packets along the route of the decapsulated inner packet's destination. Vinbero therefore uses the same mechanism as for forwarding after decap. XDP writes the egress device and next hop from the lookup answer (the adjacency, or the gateway of the route to the adjacency) into the XDP metadata and returns XDP_PASS, and `vinbero_tc_ingress` sends the packet to the egress with `bpf_redirect_neigh`. Until the kernel resolves the neighbour, the packet waits in the neighbour queue. Packets after resolution are sent by the XDP redirect. The handling of metadata, GRO and the egress MTU is the same as in [Forwarding after decap](#forwarding-after-decap).
+
+A packet handed to tc has had the same processing as a redirected one. uA and End.X(REP) advance the DA and decrement the hop limit by 1, and USD decapsulates and decrements the hop limit of the inner packet (the TTL for IPv4) by 1. `bpf_redirect_neigh` does not go through the kernel's forwarding path, so the hop limit is not decremented further.
+
+Classic End.X (End.X that advances the SRH segment and sends to the adjacency) is handled differently. A packet whose nexthop cannot be looked up, including when the neighbour is unresolved, gets its hop limit restored and is handed to the kernel. Only blackhole, unreachable and prohibit routes are dropped. The kernel looks up the route by the DA (the next segment), so if the DA has a route the packet arrives along the DA's route instead of through the adjacency, and if not, an ICMPv6 unreachable is returned. The adjacency's neighbour is not resolved. Linux seg6local End.X either sends to the adjacency or drops, so this is a known limitation where Vinbero differs from Linux. The behavior is kept so as not to break traffic that arrives along the DA's route.
+
+`vbctl stats show` (with `enable_stats: true`) gains the following counters. Packets of classic End.X are not counted.
+
+| Counter | Meaning |
+|---|---|
+| `ADJ_HANDED` | The adjacency's neighbour was unresolved; handed to tc with the lookup answer attached |
+| `ADJ_DROP` | The adjacency could not be looked up for a reason other than an unresolved neighbour; dropped |
+| `ADJ_META_FAIL` | The adjacency's neighbour was unresolved, but the driver did not allow writing metadata; dropped |
+| `ADJ_TC_NEIGH` | tc read the adjacency answer and handed the packet to `bpf_redirect_neigh` (an skb merged by GRO counts as one) |
+
+## VLAN-tagged ingress
+
+When the ingress link receives frames with a VLAN tag (802.1Q, QinQ), Vinbero still processes the IPv6 or IPv4 header inside the tag. The tag belongs to the ingress link, so it is removed from frames that XDP redirects to the egress. Vinbero does not add a tag to suit the egress link.
+
+- Behaviors that decapsulate (End.DT4/DT6/DT46, End.DX4/DX6, the USD flavor) remove the tag together with the outer header, and set the EtherType of the Ethernet header to that of the inner packet (0x0800 for IPv4, 0x86DD for IPv6). The same goes for frames handed to tc.
+- Behaviors that rewrite and send the packet (End, End.T, End.AN, End.X, the shift of uN and uA, REPLACE-CSID) remove the tag before redirecting to the egress. The same goes for frames that uA and End.X(REP) hand to tc because they could not resolve the adjacency's neighbour, for SRH insertion by H.Insert and End.B6, and for End.AM's forwarding to the service and the traffic returning from the service.
+- Frames that a rewrite-and-send behavior hands to the kernel after the FIB lookup, for example because there is no route, are handed over with the tag still on. The kernel receives the frame on the ingress VLAN device. Frames after decap and frames handed to tc have no tag.
+- The L3 return circuits from a service process frames with at most one tag. A QinQ frame is handed to the kernel as a frame whose payload type does not match.
+- Behaviors that remove GTP-U (End.M.GTP6.D, H.M.GTP4.D, H.M.GTP6.D) do not support tagged frames.
+- The L2 headend, which carries whole frames, and Ethernet-type service return circuits are out of scope; they carry the tag as part of the frame.
+
+## The common default / explicit pattern
+
+Every scope axis has a default fallback that needs no configuration and an explicit form that separates tenants explicitly. The default is the behavior when nothing is configured, and it acts the same as before instances or VRFs were introduced.
+
+- kernel routing: the main table is the default; a named VRF is explicit.
+- VRF classification: the global VRF (vrf_id 0) is the default; a named VRF whose access circuits were declared with `vbctl vrf ac-add` is explicit. An access circuit not classified into any VRF falls into vrf_id 0, and is dropped when default-deny is enabled. To let underlay or control interfaces through under default-deny, add ACs to the VRF with the reserved name `global` and classify them explicitly into vrf_id 0. `global` is a reserved name: it cannot be used for a tenant VRF, and its id is always 0.
+- SR Policy steering: color 0 is the default and goes straight to the service SID; with a color, traffic is steered into an SR Policy.
+- RT import: a family with no binding gets the default behavior (default-allow for L3VPN and MUP; drop for EVPN, which needs a bd), and declaring a binding narrows the import explicitly. For L3VPN and MUP, when a binding change changes what is imported, the routes already received are re-evaluated, so routes that went into the global VRF under default-allow also move to the importing VRF with the first binding.
+
+With this pattern in mind, adding a new service comes down to two decisions: how to define its default, and what to classify its explicit tenants by.
+
+## Table quick reference
+
+These are the main tables that decide where packets go. owner says whether the kernel or eBPF owns the table, and writer says who in the control plane writes it.
+
+| Table | Key | Value | Scope | owner | writer |
+|------|------|------|------|------|------|
+| sid_function_map | IPv6 SID prefix (LPM) | behavior + aux_index | global | eBPF | SidFunctionService |
+| sid_aux_map | aux_index | behavior parameters (vrf_ifindex / bd / GTP args and others) | global | eBPF | SidFunctionService |
+| headend_v4/v6_map | {vrf_id, IP prefix} (LPM, exact match on vrf_id) | H.Encaps entry / gate / policy_id / group_id | VRF | eBPF | Headend*Service / BGP applier / plugin |
+| ecmp_group_map / ecmp_path_map | group_id / {group_id, path_index} | weighted path set (headend_entry) | global | eBPF | control plane (ECMP group) |
+| ecmp_live_map | group_id | liveness bitmap | global | eBPF | prober |
+| sr_policy_map | policy_id | transport SID list | global | eBPF | SrPolicyService / BGP applier |
+| ingress_vrf_map | {ifindex, vlan} | vrf_id | VRF (vrf_id) | eBPF | VrfService / config (`vrf.Manager`) |
+| mup_uplink_v4/v6_map | {vrf_id, endpoint, TEID prefix} (LPM) | direct SID | VRF (vrf_id) | eBPF | BGP applier (MUP T2ST) |
+| headend_l2_map | {ifindex, vlan} | H.Encaps.L2 entry (bd, segments for direct encap) | port | eBPF | HeadendL2Service (saved in the state file and restored on restart) |
+| fdb_map | {bd, MAC} | bd_peer | bridge domain | eBPF | FdbService / BGP applier (EVPN RT2) |
+| bd_peer_map and others | bd / peer | End.DT2U/DT2M peer, flood, DF | bridge domain | eBPF | BdPeerService / BGP applier (EVPN) |
+| kernel VRF FIB | inner dst | next hop | kernel VRF | kernel | kernel (after decap) + `pkg/fib` (BGP IPv6 unicast) |
+
+The in-memory tables on the control plane side populate the data plane tables above. The identity of a VRF (name, vrf_id, ingress membership, global default-deny policy) is held by `vrf.Manager`, which is the only writer of `ingress_vrf_map`. VRF↔RT bindings are held by `vrfbgp.Manager` (a facet that holds the per-family RT policy and RD and the MUP source prefix, and Ensures the VRF object; the EVPN bridge domain is derived from the VRF's bridge facet). SR Policies are held in a table keyed by {color, endpoint}, locator pools by `locator.Manager`, and MUP segment discovery and sessions by tables inside the applier.
+
+## Auxiliary tables that do not decide forwarding
+
+The following maps do not decide where packets go. They are listed separately to avoid confusion. The owner_map family (`sid_function_owner_map`, `headend_v4/v6_owner_map`, `aux_owner_map` and others) records the owner of each entry and is used to withdraw exactly the routes of one owner. `*_progs` (PROG_ARRAY) are for tail-call dispatch, `scratch_map` and `tailcall_ctx_map` are per-CPU work areas and the hand-off between tail calls, and `stats_map` and `slot_stats_*` are counters.

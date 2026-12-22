@@ -1,0 +1,97 @@
+# Troubleshooting and statistics counters
+
+This document shows how to use the statistics counters to find out why Vinbero's XDP / TC data plane dropped a packet or handed it back to the kernel.
+
+## 1. Enabling and reading the statistics counters
+
+Set `settings.enable_stats: true` in `vinbero.yml` and start `vinberod`. `enable_stats` is defined as a `const volatile` variable in `.rodata`. With the default value (`false`), the kernel's BPF verifier removes the counter update paths as dead code when the BPF programs are loaded, so the counters cost nothing on the hot path and all of them read 0.
+
+```yaml
+settings:
+  enable_stats: true
+```
+
+After startup, check the global counters and the per-slot counters.
+
+```bash
+# Global statistics (packets and bytes)
+vinbero stats show
+
+# Runs per tail-call slot (endpoint / headend_v4 / headend_v6 / headend_l2 / service_return)
+vinbero stats slot show
+
+# Reset the counters (to compare before and after reproducing a problem)
+vinbero stats reset
+vinbero stats slot reset
+```
+
+If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters below to find which path fired. The HTTP server also exposes the global and per-slot counters in Prometheus format at `GET /metrics` ([configuration.md](configuration.md)), as `vinbero_xdp_packets_total{counter}`, `vinbero_xdp_bytes_total{counter}` and `vinbero_xdp_slot_packets_total{map_type,slot,name}`.
+
+## 2. Statistics counters and what to do about them
+
+### Overall actions
+
+| Counter | Meaning |
+|---|---|
+| `RX_PACKETS` | All packets received by the XDP entry point (`vinbero_main`) |
+| `PASS` | Packets passed to the kernel stack with `XDP_PASS` |
+| `DROP` | Packets discarded with `XDP_DROP` |
+| `REDIRECT` | Packets forwarded to an output interface with `XDP_REDIRECT` |
+| `ABORTED` | Number of times `XDP_ABORTED` occurred (abnormal BPF execution) |
+
+### Ingress VRF / parsing / SRH / Hop Limit
+
+| Counter | Cause | What to check or do |
+|---|---|---|
+| `VRF_DENY_DROP` | With `vrfs.default_deny: true`, a packet arrived on a port/VLAN that belongs to no VRF's AC and was discarded | Check the AC configuration with `vinbero vrf show`. Register underlay ports as ACs of the `global` VRF |
+| `VLAN_UNMAPPED_DROP` | An unregistered VLAN tag arrived on a port that belongs to a tenant VRF, or for End.DX2V the inner frame was untagged or its VLAN was not in the VLAN table | Register the VLANs you need with `vinbero vrf ac-add`, `vinbero hl2 create` or `vinbero vt create` |
+| `PKT_PARSE_DROP` | Discarded because the packet was too short, a required aux was missing, `bpf_xdp_adjust_head` failed, or the segment count was invalid | Check the MTU and VLAN tag length of the incoming frames, and the aux settings of the SID / headend entry involved |
+| `SRH_INVALID_DROP` | The SRH had `segments_left > first_segment + 1` (out of range, including for a reduced SRH) or too small an `hdrlen`, or removing the SRH for PSP/USP failed | Check `Hdr Ext Len`, `Last Entry` and `Segments Left` in the SRH built by the sending node |
+| `HOP_LIMIT_DROP` | At a transit SID (End / End.X / End.T / uN / uA / uT / REPLACE), or for the inner packet of End.X USD, the Hop Limit / TTL was 1 or less | Look for a routing loop and check the initial Hop Limit / TTL at the sender |
+
+### Headend outer encapsulation / ECMP
+
+| Counter | Cause | What to check or do |
+|---|---|---|
+| `ENCAP_FIB_DROP` | `bpf_fib_lookup` for the headend's outer IPv6 returned `blackhole` / `unreachable` / `prohibit` (for the L2 headend and the End.AS / End.AD return path, an unresolved neighbour counts here too) | Check the underlay route with `ip -6 route get <SID>` |
+| `ENCAP_NO_NEIGH_PASS` | For an L3 headend or the End.AM return path, the outer IPv6 route exists but the neighbour (NDP) is unresolved, so the packet went to the kernel with `XDP_PASS` to trigger NDP resolution | Check the next hop state with `ip -6 neigh show`. If the counter keeps rising, check L2 reachability |
+| `ECMP_DEAD_DROP` | An entry that refers to an ECMP group had no live paths | Check `vinbero prober status` and whether the BGP routes are being received |
+
+### Decap / adjacency / per-feature drops
+
+| Counter | Cause | What to check or do |
+|---|---|---|
+| `DECAP_REDIRECT` | FIB forwarding after decap succeeded for End.DT4/DT6/DT46 or End.DX4/DX6 | Normal |
+| `DECAP_FIB_DROP` | The inner FIB lookup after decap hit `blackhole` / `unreachable` / `prohibit` and the packet was discarded | Check the routes in the VRF with `ip route show table <vrf_table>` |
+| `DECAP_KERNEL` | The packet was passed to the kernel after decap (same port, or `NO_NEIGH` via TC) | Rises briefly during ARP/NDP resolution. If it keeps rising, check neighbour reachability |
+| `DECAP_NOT_HANDED` | The lookup in the VRF table after decap could not forward (`NOT_FWDED` and so on) or returned an error, and the packet was discarded | Check the `forwarding` sysctl of the VRF device and the route type |
+| `DECAP_META_FAIL` | On `NO_NEIGH` inside a VRF, the XDP metadata area could not be reserved and the packet was discarded | Check whether the NIC driver supports XDP headroom / metadata |
+| `DECAP_TC_NEIGH` | A decapsulated packet handed to TC was sent with `bpf_redirect_neigh` | Normal fallback for neighbour resolution |
+| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2, End.DT2, End.DX2V) received an unsupported inner protocol (`nexthdr`) | Check that the encap mode of the sending headend matches the receiver's SID action |
+| `ADJ_HANDED` / `ADJ_TC_NEIGH` | For uA / End.X(REP) / End.X USD, an unresolved adjacency neighbour was handed to `bpf_redirect_neigh` in TC | Rises briefly during NDP resolution |
+| `ADJ_DROP` / `ADJ_META_FAIL` | The route to the configured adjacency could not be resolved, or the XDP metadata could not be reserved, and the packet was discarded | Check the route to the `nexthop` set on the SID and the NIC's metadata support |
+| `USID_DROP` | For uN / uA / uT, the block length in the aux was invalid, the LBS translation failed, the destination was a held SID, the FIB for uT was unresolved, or the local re-dispatch failed | Check the uSID prefix, block length and VRF binding with `vinbero sid get --trigger-prefix <SID>` or `vinbero --json sid list` |
+| `REPLACE_CSID_DROP` | For REPLACE-CSID, the aux settings were invalid, the container boundary was exceeded, the FIB was unresolved, or the local re-dispatch failed | Check the C-SID length (16/32 bit) and the SRH container layout |
+| `GTP_DROP` | For H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E / End.M.GTP6.E, the GTP-U length was invalid, `args_offset` was out of range, or the inner protocol was malformed, and the packet was discarded | Check the GTP-U packet format and the `args_offset` of the SID/headend |
+| `SERVICE_PROXY_DROP` | On the forward or return path (`service_return`) of End.AS / End.AD / End.AM, the cache was not yet learned, the protocol did not match, or the aux was invalid (outer FIB failures on the return path count as `ENCAP_FIB_DROP` / `ENCAP_NO_NEIGH_PASS`) | Check `IFACE_IN` / `OIF` / `INNER` in `vinbero sid list` and the configuration of the service-side interface |
+| `L2_HAIRPIN_DROP` | In an XDP-mode BD, the learned output port equaled the input port, so the frame was discarded to prevent hairpinning | Check which interface each MAC was learned on with `vinbero fdb list` |
+
+### L2VPN BUM / multi-homing
+
+| Counter | Meaning |
+|---|---|
+| `SPLIT_HORIZON_TX` / `SPLIT_HORIZON_RX` | Number of copies skipped, or received frames discarded, by multi-homing split horizon |
+| `NON_DF_DROP` | Number of DT2M BUM frames discarded on a non-DF (Designated Forwarder) PE |
+| `BUM_XDP_FLOOD` / `BUM_XDP_LOCAL_FLOOD` / `BUM_XDP_FALLBACK` | Number of XDP-mode BUM floods, and of fallbacks to the TC path |
+| `BUM_EGRESS_TX` / `BUM_EGRESS_DROP` / `BUM_EGRESS_NO_NEIGH` | Number of copies to remote PEs at devmap egress that succeeded, failed, or had an unresolved neighbour |
+| `BUM_UPLINK_MISMATCH` / `BUM_PLAN_STALE` / `BUM_PLAN_SURPLUS` / `BUM_SHARED_BUFFER` / `BUM_XDP_META_FAIL` | Mismatches in the XDP-mode BUM replication plan, detected shared buffers, and failures to reserve metadata |
+
+## 3. Use `bpf-ninja` to trace individual packets live
+
+To keep hot-path latency and instruction counts as low as possible, Vinbero's data plane has no built-in per-packet tracing through ring buffers or perf events.
+
+The statistics counters narrow the problem down to the drop reason that is going up. To follow the actual packet headers and the return value of each XDP / TC program and kernel function (`XDP_DROP` / `XDP_PASS` / `XDP_REDIRECT`) in real time, run [bpf-ninja](https://github.com/takehaya/bpf-ninja), a dedicated eBPF packet tracer, alongside them.
+
+1. Use `vinbero stats show` and `vinbero stats slot show` to find which drop reason counter is rising and which slot ran.
+2. Run `bpf-ninja` on the node and watch live the headers of the packets passing through the interface or the XDP / TC programs in question (`vinbero_main`, `tailcall_endpoint_*`, `tailcall_headend_*`, `vinbero_tc_ingress`), along with the verdict of each hook.
+3. If needed, run `vinbero stats reset`, send a minimal packet that reproduces the problem, and match the counter increments against the `bpf-ninja` trace.
