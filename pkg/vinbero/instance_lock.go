@@ -100,7 +100,8 @@ func LockInstance(cfg *config.Config, logger *zap.Logger) (*InstanceLock, error)
 // its lock file. One that exists but cannot be written is still locked.
 func lockStateFile(statePath string) (*os.File, error) {
 	const what, setting = "state file", "settings.state_path"
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+	dir, _ := splitStatePath(statePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create the state directory: %w", err)
 	}
 	path := stateLockPath(statePath)
@@ -130,20 +131,25 @@ func isUnwritable(err error) bool {
 		errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)
 }
 
+// splitStatePath separates statePath into its directory and file name
+// without cleaning the path, as the kernel resolves it: a ".." after a
+// symbolic link leaves the link's target, not the link (filepath.Dir would
+// clean it away first).
+func splitStatePath(statePath string) (dir, file string) {
+	dir, file = filepath.Split(statePath)
+	if dir == "" {
+		dir = "."
+	}
+	return dir, file
+}
+
 // stateLockPath is the lock file of the state file statePath: beside it in
 // its directory, with that directory's symbolic links resolved. The state
 // file itself is not resolved: every save renames a new file onto that
 // directory entry (replacing a symbolic link there), so the entry, not what
 // it may point at before the first save, is the file the daemon keeps.
-//
-// The directory is split off without cleaning the path, as the kernel
-// resolves it: a ".." after a symbolic link leaves the link's target, not
-// the link (filepath.Dir would clean it away first).
 func stateLockPath(statePath string) string {
-	dir, file := filepath.Split(statePath)
-	if dir == "" {
-		dir = "."
-	}
+	dir, file := splitStatePath(statePath)
 	if real, err := filepath.EvalSymlinks(dir); err == nil {
 		return filepath.Join(real, file) + ".lock"
 	}
