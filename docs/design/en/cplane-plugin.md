@@ -127,7 +127,7 @@ the current family's VRF bindings and passes the result to those functions. An U
 with a mismatched RT or an empty SID removes the earlier path. Paths that are not
 accepted do not stay in the applier's candidate table. When a binding change alters the
 import decision, the applier receives the loc-rib routes again and re-evaluates them
-([srv6_bgp.md](srv6_bgp.md#re-evaluation-on-binding-and-locator-changes)).
+([srv6_bgp.md](srv6_bgp.md#re-evaluation-when-bindings-or-locators-change)).
 
 Candidates are kept separately by RD, peer and ADD-PATH ID, and ECMP picks by SID, RD,
 peer, then numeric path ID. Identical SIDs are merged into one, and up to 8 paths are
@@ -244,7 +244,7 @@ codepoint are not delivered to the built-in applier.
   service SID without looking at the codepoint, so End.DT46 and End.DX4, which
   Vinbero does not originate, are handled correctly today. Making them claimable
   would divert real L3VPN routes away from the built-in applier. The operating rule
-  is "standard codepoints belong to Vinbero; plugins use unassigned codepoints".
+  is "standard codepoints belong to Vinbero; plugins use codepoints not assigned to standard behaviors".
 - Pick plugin codepoints from the IANA Private Use range (0x8000–0x87FF). This
   document and the example use 0x8001. 0x8800–0xFFFE is IANA Reserved and 0xFFFF
   is Opaque; neither is a private range. The claim check is a deny list that rejects
@@ -267,7 +267,7 @@ binding change, and the prune at registration all go through the same check, so
 re-registering without a claim withdraws the routes that carry that codepoint. The
 granularity of this match is described in the known limitations section.
 
-The owner also switches when an UPDATE changes the behavior. When a path delivered to
+The handling side also switches when an UPDATE changes the behavior. When a path delivered to
 the built-in applier turns claimed, the earlier delivery is passed as a withdraw first,
 and then the new UPDATE is delivered to the plugin.
 
@@ -600,8 +600,8 @@ checked the group, the group is deleted at takeover.
 
 Groups are also taken over while the previous instance's replay is in progress, or has failed
 and is still unpublished. During this time, a path missing from the passed record has not
-necessarily been withdrawn. So, as when the instance does not change, a group is not deleted
-for being absent from the record, and is deleted when the new instance's replay is published.
+necessarily been withdrawn. So, as when the instance does not change, a path missing from the record is not a reason to
+delete a group; that deletion happens when the new instance's replay is published.
 Before publication, the groups deleted are those whose source an event the demux received
 removed from the context, and those affected by input loss or a trap.
 
@@ -617,8 +617,8 @@ the switch, or may start a replay. Whether this comes before or after the new in
 cannot be decided from the sequence (live events are deferred during a replay). So the new
 instance leaves its records as they are, and until it starts its own replay, dropping a path's
 latest event is treated as input loss even when the value equals what was passed. Events
-dropped earlier as the same value are also treated as loss. This treatment lasts from the
-point the previous instance stops until the new instance starts its own replay. During this
+dropped earlier as the same value are also treated as loss. This treatment lasts until the
+previous instance has stopped and the new instance starts its own replay. During this
 period, more may be deleted than when the instance does not change.
 
 When two paths map to the same source handle, the handle is not treated as valid, the groups
@@ -740,7 +740,7 @@ When restoring a plugin with an input policy, the host used to delete all of the
 outputs before the replay. For a plugin that declared groups with keys in the previous run,
 the host now takes over the headend without deleting it.
 
-- This applies to a plugin with an input policy that has a record (a mark per store name)
+- This applies to a plugin with an input policy that has a record (a mark per plugin name in the store)
   that it declared groups with keys in the previous run. It is limited to registrations where
   no plugin of the same name is running in this daemon: the restore at daemon startup, and an
   operator registering again a plugin that could not be restored. When there is no mark (an
@@ -862,7 +862,7 @@ is a per-object property, so it cannot express this pattern.
 | ipv6_unicast advertise | Under the permitted locators | What a plugin may legitimately advertise here is its own SIDs |
 | `headend` | List of trigger prefixes. For VRFs other than the global VRF, a set of VRF names (the same set as advertise) | A prefix has no name to bind to. A VRF is named in the declaration |
 
-In addition, the plugin declares the PROG_ARRAY slots it owns. For the headend, the v4 and
+In addition, the registration declares the PROG_ARRAY slots the plugin owns. For the headend, the v4 and
 v6 maps are separate PROG_ARRAYs that share slot numbers, so their grants are separate too.
 Granting v4 slot 16 does not grant v6 slot 16. The endpoint has one. If plugin A
 pointed an entry at plugin B's slot, B's program would read A's aux bytes as its own layout.
@@ -931,7 +931,7 @@ multicast and a zoned `::`. Together with the prefix and SID conditions, these a
 rules as operator RPCs ([srv6_bgp.md](srv6_bgp.md#advertisement-and-withdrawal)).
 
 For the same reason, the content of the segment list a plugin builds under the locators it was
-granted is also free within the grant. Every segment belongs to its own locator and has no exit
+granted is also free within the grant. Every segment belongs to the plugin's own locators and has no exit
 into someone else's VRF or locator, so individual segments are not matched against scope. A
 segment list crossing the layout of built-in state and triggering another VRF's decap is a
 matter for the data plane half, held down not by scope but by the shared map's partition and
@@ -949,7 +949,7 @@ out-of-range set as a whole, but this re-derivation withdraws what exceeds the l
 when the operator lowers the limit would leave all the routes in place, the opposite of what was
 asked.
 
-### Headend VRF and prefix
+### Headend VRFs and prefixes
 
 The key of `headend_v4_map` is `{vrf_id, prefix}`. A plugin can declare a VRF by name per entry
 (`PluginHeadendEntry.vrf`, `HeadendEntry.VRF` in the SDK); omitting it or writing `global` means
@@ -963,7 +963,7 @@ From name resolution until the map write, VRF deletion is not allowed to start, 
 left at a deleted VRF's id. In composition too, no BGP or service processing is interleaved in
 this window. Declaring the same prefix in the global VRF and in another VRF gives two entries. The data plane looks packets up in the VRF of the ingress AC, so an entry that
 encapsulates packets arriving from a tenant port is declared in that VRF
-([vrf.md](vrf.md#the-vrf-of-a-headend-entry)).
+([vrf.md](vrf.md#vrfs-of-headend-entries)).
 The gate of a MUP composition uplink is also placed in the VRF of the uplink's instance.
 
 The host shows that it supports headend VRF with a bit in `input_features`
@@ -1022,7 +1022,7 @@ the known limitations section.
 
 The manifest format version is 2. Scope is authorization information, so restoring a version 1
 manifest without scope (written by a build before scope was introduced) with an empty scope
-would delete the forwarding state that plugin wrote at boot. So version 1 is refused at restore,
+would delete at boot the forwarding state that plugin wrote. So version 1 is refused at restore,
 the state is left pinned, and the plugin drops to unrestored.
 This mechanism is unreleased, so no migration is provided, and an upgrade assumes starting with a
 clean plugin store. Behavior claims are reserved regardless of version, so routes with that
@@ -1111,15 +1111,15 @@ What this lock closes is a window within one daemon run. The grant map is not pi
 grant map a new run loads is empty, and grants pointing at old ifindexes are not carried over.
 In a graceful restart, the previous program keeps using the previous run's grant map until the
 switchover. After switching to the newly loaded program, decap for SIDs restored from the
-inventory drops, because there is no grant, until the plugin declares the SID again and writes
-the grant. Until the plugin declares again and writes the grant, VrfDelete's grant check does
+inventory drops, because there is no grant, until the plugin declares the SID again and the grant
+is written. Until the plugin declares again and the grant is written, VrfDelete's grant check does
 not see that SID, so the VRF the SID decaps into can also be deleted. If it is deleted, the
 plugin's re-declaration fails at VRF resolution, and the SID keeps dropping.
 
 This discrimination reads `sid_entry.action` from `tailcall_ctx_map`, so a plugin that can write
 that map can forge the action and fool the discrimination. `sid_function_map` and `sid_aux_map`
 carry `BPF_F_RDONLY_PROG`, so the kernel refuses plugin writes
-([plugin-sdk.md](plugin-sdk.md#ro-maps-the-kernel-rejects)), but `tailcall_ctx_map` is written per
+([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel)), but `tailcall_ctx_map` is written per
 packet by vinbero itself, so it cannot be `BPF_F_RDONLY_PROG`. Only the ELF's static check
 (`checkROWrites`) stops plugin writes to this map. Writes to the maps the discrimination and
 scope trust (`tailcall_ctx_map`, `sid_aux_map`, `sid_function_map` and the dispatch PROG_ARRAY),
@@ -1225,7 +1225,7 @@ A plugin registered with contexts can read grants through the same function, so 
 format need not change.
 
 A context grant's `route_targets` are written in the
-[same form](srv6_bgp.md#writing-rds-and-rts) as a binding's RTs. The host compares them with the
+[same form](srv6_bgp.md#writing-rd-and-rt) as a binding's RTs. The host compares them with the
 8-byte values in a route's extended communities attribute. A route target with an IPv6 address as
 the administrator (RFC 5701) is carried in a different attribute and matches no route. Like
 numbers that do not fit their range, it is refused at registration.
@@ -1243,7 +1243,7 @@ quotas, and composition uses the sum of the headend and advertisement quotas. Th
 4096 and the upper bound 131072; even with an unlimited quota, one declaration is capped there.
 A local SID declaration can also hold up to the number of SIDs the plugin holds, so that the held
 set can be declared again after the quota is lowered.
-A declaration's size is up to 512 bytes (wire size) per allowed entry, and never below 16 MiB.
+A declaration's size limit is 512 bytes (wire size) per allowed entry, and the limit is never below 16 MiB.
 With an old host that does not send the envelope's `max_paths`, or a guest built with an old SDK
 that does not know the field, the default stays at 4096 paths, so holding more routes than that
 needs both host and guest at this version. If the memory limit is too small for the number of
@@ -1470,7 +1470,7 @@ Where each surface is tracked, and where it is visible to prunes and flushes:
 | behavior claim | The demux's claim registry. Withdraw decisions also use the per-path ledger | Not subject to prune. Reserved at startup from the manifest before the demux starts | Not subject to prune. An upgrade takes the union with the old set before instantiate and replaces it with the new set before subscribing | Not subject to flush. Released after a successful flush |
 | lease | In-memory lease table. The per-entry owner map is the final enforcement | Visible from the headend owner scan; the local SID and advertisement parts are not | Visible together with owner state, and shrinks with the prune | Removed together with owner state. Leases of entries that could not be deleted remain |
 
-A plugin with a local SID inventory can delete the owner's state with `unregister` even if its
+For a plugin with a local SID inventory, `unregister` can delete the owner's state even if its
 WASM cannot be loaded. `forget` is refused while the inventory remains.
 Collisions with another owner's entries and map operation failures remain as errors, and the
 claims and reservations are kept. Confirm the correct owner of the colliding entry, resolve it,
@@ -1531,7 +1531,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | code | reason for the refusal |
 |---|---|
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
-| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registering or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. |
+| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
 | `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module that could not finish initialization or configure. |
 
@@ -1630,12 +1630,12 @@ Refresh, for example from another plugin's `unregister`.
   Local SIDs are released after every other deletion has succeeded, in the same order as on input loss.
   Once the deletion finishes, the group status indications left in the output status are cleared too.
   A registration under the same name and an unregistration first flush the owner's state; if the flush fails, the registration or unregistration fails too.
-  The input policy cannot be changed during registration, so a registration under the same name always performs this flush.
+  The input policy cannot be changed while the plugin is registered, so a registration under the same name always performs this flush.
   The retry state is kept only in memory and is not persisted.
   If the daemon stops in the middle of the deletion, the next startup restores the registration, and that registration flushes the owner before the replay.
   However, a plugin that declared groups in the previous run takes over the remaining headend as restored groups.
   See [Daemon restart and restored groups](#daemon-restart-and-restored-groups) for details.
-- On a registration update, the new instance becomes current before the old instance.
+- On a registration update, the new instance becomes current first, before the old instance is stopped.
   The new instance can write or delete the owner's state only after the old instance has stopped and the state takeover (or the removal of what is out of permission) has finished.
   If the new instance stops before the takeover, the host immediately stops accepting its declarations, with or without an input policy.
   While the old instance can still write, nothing is deleted.
@@ -1809,7 +1809,7 @@ stateDiagram-v2
 
     Unrestored --> Running: re-registration or the next restore succeeds and clears unrestored
     Unrestored --> Forgotten: forget succeeds without inventory. Deleted from the store, claim, delegation and scope reservations released
-    Unrestored --> Unrestored: forget store deletion fails. All reservations remain and can be retried
+    Unrestored --> Unrestored: forget store deletion fails. All reservations remain, and forget can be retried
 
     RunningUnrestored --> Running: registration retry succeeds and clears unrestored
     RunningUnrestored --> RunningUnrestored: forget refused because running
@@ -2011,8 +2011,8 @@ GOTOOLCHAIN=go1.25.5 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimp
 wazero initializes the Go runtime and packages through `_initialize` before calling SDK callbacks.
 The standard Go GC and the standard library available on WASI can be used. `time.Now` is the real
 clock; the SDK's `NowMonotonic` and tick are the plugin clock the host passes. The guest runs only
-while the host is calling it, and periodic work uses tick. Goroutines that use a callback's data are
-completed within the callback. The call timeout applies during sleep too.
+while the host is calling it, and periodic work uses tick. Goroutines that use a callback's data must
+finish within the callback. The call timeout applies during sleep too.
 Other goroutines run only when the goroutine handling the call blocks or yields.
 So the adapter yields to the scheduler once before `configure`, `handle_events` and `on_tick` return.
 Even for a plugin whose callbacks never block, this lets the GC's background mark workers and sweeper
@@ -2073,8 +2073,8 @@ Meanwhile, that plugin's SIDs are down, and routes using the SIDs are not advert
 whose restore failed before registration keeps its state without deleting it and does not advertise
 routes.
 
-The daemon restores plugins before adding BGP neighbors and waits up to 5 seconds for each plugin to
-apply its first declaration. This gets the VRF routes advertised with plugin SIDs into BGP before this
+The daemon restores plugins before adding BGP neighbors and waits at most 5 seconds until every plugin
+has applied its first declaration. This gets the VRF routes advertised with plugin SIDs into BGP before this
 node's End-of-RIB. A plugin that fails to restore is logged and skipped, and startup continues even if
 the wait runs out. If a locator or VRF is not registered, the declaration errors and the reservation is
 kept.
