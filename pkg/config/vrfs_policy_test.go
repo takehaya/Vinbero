@@ -17,9 +17,9 @@ func TestVRFsPolicyDeclared(t *testing.T) {
 		{"vrfs:\n  default_deny: ~\n", true},
 		{"vrfs:\n  default_deny:\n", true},
 		{"vrfs:\n  deny_action: null\n", true},
-		{"base: &b\n  default_deny: false\nvrfs:\n  <<: *b\n", true},
-		{"base: &b\n  default_deny: false\nvrfs: *b\n", true},
-		{"base: &b\n  default_deny: false\nvrfs:\n  <<: [*b]\n", true},
+		{"x-base: &b\n  default_deny: false\nvrfs:\n  <<: *b\n", true},
+		{"x-base: &b\n  default_deny: false\nvrfs: *b\n", true},
+		{"x-base: &b\n  default_deny: false\nvrfs:\n  <<: [*b]\n", true},
 	} {
 		cfg, err := Load(tc.yaml)
 		if err != nil {

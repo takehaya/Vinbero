@@ -62,13 +62,10 @@ func TestDecodeEVPN_RT2(t *testing.T) {
 	}
 }
 
-// A route type Vinbero does not decode must come back nil so the applier is
-// never handed a half-populated route. RT5 IP Prefix is the remaining one;
-// RT1 used to sit here too and now decodes.
 func TestDecodeEVPN_UndecodedTypeIsNil(t *testing.T) {
 	nlri := &gobgppkt.EVPNNLRI{
-		RouteType:     gobgppkt.EVPN_IP_PREFIX,
-		RouteTypeData: &gobgppkt.EVPNIPPrefixRoute{},
+		RouteType:     0xFF,
+		RouteTypeData: nil,
 	}
 	if r := decodeEVPNRoute(&apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri}); r != nil {
 		t.Errorf("undecoded EVPN route decoded to %+v, want nil", r)

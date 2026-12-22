@@ -93,7 +93,8 @@ func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager,
 // enable/replay machinery, and the SID-reference delete guards all key on,
 // so they would silently operate on a dead (or kernel-reused) index.
 // A VRF recorded on a table the kernel reserves fails the boot before any
-// device or route is added.
+// device or route is added. A port two records list is settled on one of
+// them next (settleSharedMembersLocked).
 // Called once at startup before any API requests.
 func (m *ResourceManager) Reconcile() error {
 	fix := func(name string, err error) error {
@@ -111,27 +112,15 @@ func (m *ResourceManager) Reconcile() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		empty = len(m.state.Bridges) == 0 && len(m.state.VRFs) == 0
+		if err := m.settleSharedMembersLocked(); err != nil {
+			return fmt.Errorf("reconcile the members recorded in state %s: %w", m.statePath, err)
+		}
 
 		for i := range m.state.Bridges {
 			b := &m.state.Bridges[i]
-			link, err := netlink.LinkByName(b.Name)
-			if err != nil {
-				m.logger.Info("Reconcile: recreating bridge",
-					zap.String("name", b.Name), zap.Uint16("bd_id", b.BdID))
-				ifindex, err := createBridgeNetlink(b.Name, b.Members)
-				if err != nil {
-					return fix("bridge "+b.Name, err)
-				}
-				b.Ifindex = ifindex
-				b.RuntimeMembers = m.enslaveRuntimeMembers(b.Name, ifindex, b.RuntimeMembers)
-				continue
-			}
-			ifindex, err := adoptBridgeDevice(link, b.Name, b.Members)
-			if err != nil {
+			if err := m.reconcileBridgeLocked(b); err != nil {
 				return fix("bridge "+b.Name, err)
 			}
-			b.Ifindex = ifindex
-			b.RuntimeMembers = m.enslaveRuntimeMembers(b.Name, ifindex, b.RuntimeMembers)
 		}
 
 		// Every record's unreachable-default setting is settled first (the
@@ -162,24 +151,9 @@ func (m *ResourceManager) Reconcile() error {
 		// VRF reconcile adds it once the setting is known (KeepL3mdevRule).
 		for i := range m.state.VRFs {
 			v := &m.state.VRFs[i]
-			link, err := netlink.LinkByName(v.Name)
-			if err != nil {
-				m.logger.Info("Reconcile: recreating VRF",
-					zap.String("name", v.Name), zap.Uint32("table_id", v.TableID))
-				ifindex, added, err := m.createVrfNetlink(m.state.VRFs, v.Name, v.TableID, v.Members, false, v.OptedOut())
-				if err != nil {
-					return fix("vrf "+v.Name, err)
-				}
-				v.Ifindex = ifindex
-				v.addUnreachableFamilies(added)
-				continue
-			}
-			ifindex, added, err := m.adoptVrfDevice(m.state.VRFs, link, v.Name, v.TableID, v.Members, false, v.OptedOut())
-			if err != nil {
+			if err := m.reconcileVrfLocked(v); err != nil {
 				return fix("vrf "+v.Name, err)
 			}
-			v.Ifindex = ifindex
-			v.addUnreachableFamilies(added)
 		}
 		m.openHeldTablesLocked()
 		return nil
@@ -196,6 +170,53 @@ func (m *ResourceManager) Reconcile() error {
 		return nil
 	}
 	return m.persist()
+}
+
+// reconcileBridgeLocked recreates or adopts the device of one bridge record,
+// with its members. Callers hold m.mu.
+func (m *ResourceManager) reconcileBridgeLocked(b *ManagedBridge) error {
+	plan, err := planMembers(b.Members)
+	if err != nil {
+		return err
+	}
+	var ifindex uint32
+	if link, lerr := netlink.LinkByName(b.Name); lerr == nil {
+		ifindex, err = m.adoptBridgeDevice(link, b.Name, &plan)
+	} else {
+		m.logger.Info("Reconcile: recreating bridge",
+			zap.String("name", b.Name), zap.Uint16("bd_id", b.BdID))
+		ifindex, err = m.createBridgeNetlink(b.Name, &plan)
+	}
+	if err != nil {
+		return err
+	}
+	b.Ifindex = ifindex
+	b.RuntimeMembers = m.enslaveRuntimeMembers(b.Name, ifindex, b.RuntimeMembers)
+	return nil
+}
+
+// reconcileVrfLocked is reconcileBridgeLocked for a VRF record. It leaves the
+// l3mdev rule alone (see Reconcile). Callers hold m.mu.
+func (m *ResourceManager) reconcileVrfLocked(v *ManagedVrf) error {
+	plan, err := planMembers(v.Members)
+	if err != nil {
+		return err
+	}
+	var ifindex uint32
+	var added []string
+	if link, lerr := netlink.LinkByName(v.Name); lerr == nil {
+		ifindex, added, err = m.adoptVrfDevice(m.state.VRFs, link, v.Name, v.TableID, &plan, false, v.OptedOut())
+	} else {
+		m.logger.Info("Reconcile: recreating VRF",
+			zap.String("name", v.Name), zap.Uint32("table_id", v.TableID))
+		ifindex, added, err = m.createVrfNetlink(m.state.VRFs, v.Name, v.TableID, &plan, false, v.OptedOut())
+	}
+	if err != nil {
+		return err
+	}
+	v.Ifindex = ifindex
+	v.addUnreachableFamilies(added)
+	return nil
 }
 
 // GetBridgeByName returns the managed bridge info by name. Members is a copy

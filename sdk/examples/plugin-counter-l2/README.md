@@ -2,7 +2,7 @@
 
 L2 headend plugin の最小例 (Vinbero SDK v3+)。`headend_l2_progs` のプラグインスロット
 (16-31 の範囲、慣例的に 16) に register され、BD forwarding が「remote peer に encap
-する」と決定した直後 / no-BD entry の encap 経路の直前に呼ばれる。
+する」と決定した直後、その peer の mode がこのスロットであるときに呼ばれる。
 
 ## 何をするか
 
@@ -21,23 +21,30 @@ vinbero plugin register --type headend_l2 --index 16 \
     --prog plugin.o --program plugin_counter_l2
 ```
 
-### Plugin slot を HL2 entry に紐付ける
+### Plugin slot を BD peer に紐付ける
 
-L2 headend dispatcher は `headend_entry.mode` の値を `headend_l2_progs` の
-tail-call index として使う (`src/dispatch/l2_headend.c`)。Plugin を呼ぶには
-対象 HL2 entry の `mode` をプラグインスロット値 (= 上で指定した index、
-ここでは 16) に書き換える必要がある。
-
-Phase 2 時点では `HeadendL2Create` の `mode` フィールドは `Srv6HeadendBehavior`
-enum (組込み 0..15) なので、plugin slot 値 (16..31) を gRPC 経由で直接渡せる
-control-plane API はまだない (Phase 3 で追加予定: per-HL2-entry plugin slot
-selection)。デモ用には map を直接書き換える:
+L2 headend dispatcher は、encap 先に選んだ entry の `mode` を `headend_l2_progs` の
+tail-call index として使う (`src/dispatch/l2_headend.c`)。plugin を呼ぶのは、
+BD forwarding が unicast の宛先に選んだ BD peer の mode である。peer を作るときに
+mode にスロット値 (上で指定した index、ここでは 16) を渡す:
 
 ```bash
-# 既存の HL2 entry (mode=3 = H_ENCAPS_L2) を slot 16 に向ける
-bpftool map update pinned /sys/fs/bpf/headend_l2_map \
-    key <ifindex+vlan_le> value <headend_entry with mode=16>
+vinbero bd-peer create --bd-id 100 --src-addr fc00:1::1 \
+    --segments fc00:3::3 --mode 16
 ```
+
+plugin を通るのは、宛先 MAC の FDB entry がこの peer を指すフレームだけである。その entry は、
+End.DT2 で受けたフレームの外側の送信元が peer の `--src-addr` と一致したときに学習される。
+一致しない間は unknown unicast として BUM の複製になり、plugin は呼ばれない。同じ BD に
+`--src-addr` が同じ peer を複数作ると、その後に学習する entry は最後に作った peer を指し、
+それまでに学習した entry は前の peer を指したままになる。plugin を通す peer の `--src-addr` は
+BD の中で重ねない。
+
+HL2 回線 (`hl2 create`) の mode は `H_ENCAPS_L2` か `H_ENCAPS_L2_RED` だけを受け付け、
+スロット値は拒否する。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱い、
+そのフレームをこの回線では encap せずに L3 の処理へ渡し (回線だけが使う VLAN では捨て)、
+BUM の複製もしないためである。`bd_id` が 0 の回線
+(BD を使わない encap) では plugin は呼ばれない。
 
 ### 観測
 
@@ -65,7 +72,8 @@ sudo bpftool map dump id "$MAP_ID"
 ## 仕様メモ
 
 - plugin は **post-BD-forwarding (HOOK BETA)** に位置する。BUM / dst==LOCAL
-  経路には呼ばれない。
+  経路には呼ばれない。mode がスロットの peer への BUM の複製は、vinbero が
+  H.Encaps.L2 で encap する。
 - aux (PluginAux) は Phase 2 では未対応。per-instance config を持ちたければ
   plugin-owned map を使う (このサンプルが counter を持っているのと同じ要領)。
 - `tctx->headend` は L3 plugin と同じ union variant。`tctx->l3_offset` は L2

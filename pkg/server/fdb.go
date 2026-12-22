@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -9,14 +10,53 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/vishvananda/netlink"
 )
 
 type FdbServer struct {
 	mapOps *bpf.MapOperations
+	// linkExists checks the oif of a static entry; tests replace it.
+	linkExists func(ifindex uint32) error
 }
 
 func NewFdbServer(mapOps *bpf.MapOperations) *FdbServer {
-	return &FdbServer{mapOps: mapOps}
+	return &FdbServer{mapOps: mapOps, linkExists: interfaceExists}
+}
+
+// interfaceExists reports an ifindex no interface of this host has, as
+// errLinkNotFound, or a lookup that failed.
+func interfaceExists(ifindex uint32) error {
+	_, err := netlink.LinkByIndex(int(ifindex))
+	var nf netlink.LinkNotFoundError
+	if errors.As(err, &nf) {
+		return fmt.Errorf("oif %d: %w", ifindex, errLinkNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("look up oif %d: %w", ifindex, err)
+	}
+	return nil
+}
+
+// checkStaticOif refuses the oif of a static entry that names no
+// interface. Learning never replaces a static entry, so until it is
+// deleted the frames to its MAC that End.DT2 decapsulates, and the unicast
+// frames from a local port of a BD that xdp mode serves with a devmap,
+// would be redirected to that ifindex and dropped.
+func (s *FdbServer) checkStaticOif(oif uint32) error {
+	if oif == 0 {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("oif is required: the ifindex of the port the MAC is behind"))
+	}
+	if oif > math.MaxInt32 { // the kernel's ifindex is a signed int
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("oif %d: %w", oif, errLinkNotFound))
+	}
+	err := s.linkExists(oif)
+	if errors.Is(err, errLinkNotFound) {
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, err)
+	}
+	return nil
 }
 
 func (s *FdbServer) FdbList(
@@ -88,6 +128,9 @@ func (s *FdbServer) FdbCreate(
 	mac, err := net.ParseMAC(req.Msg.Mac)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid MAC: %w", err))
+	}
+	if err := s.checkStaticOif(req.Msg.Oif); err != nil {
+		return nil, err
 	}
 	entry := &bpf.FdbEntry{
 		Oif:      req.Msg.Oif,

@@ -20,24 +20,59 @@ import (
 
 // fakeEvpnBridge records the EVPN coordinator's exporter calls so the
 // binding-axis tests can assert which bridge domains were enabled / disabled.
+// Like the exporter, it (re-)enables a bridge domain only when the binding
+// changes what is advertised (RD, default locator, EVPN export RTs).
 type fakeEvpnBridge struct {
-	enabled    map[uint16]bool // bd_ids currently enabled
-	disabled   []uint16        // each DisableBD's bd_id, in order
-	enableCnt  int             // total EnableBD calls (for replay-storm tests)
-	disableCnt int             // total DisableBD calls
+	enabled    map[uint16]bool            // bd_ids currently enabled
+	bindings   map[uint16]vrfbgp.Binding  // the binding each bd_id last got
+	disabled   []uint16                   // each DisableBD's bd_id, in order
+	enableCnt  int                        // ApplyBD calls that (re-)enabled, so the FDB is replayed
+	applyCnt   int                        // every ApplyBD call
+	disableCnt int                        // total DisableBD calls
+	refuse     func(vrfbgp.Binding) error // when set, a binding it refuses fails CheckBD and ApplyBD and changes nothing
+	applyErr   error                      // when set, ApplyBD fails with it and changes nothing (a SID that cannot be installed)
 }
 
-func (f *fakeEvpnBridge) EnableBD(_ vrfbgp.Binding, bdID uint16, _ uint32) error {
+func (f *fakeEvpnBridge) CheckBD(b vrfbgp.Binding, _ uint16) error {
+	if f.refuse != nil {
+		return f.refuse(b)
+	}
+	return nil
+}
+
+func (f *fakeEvpnBridge) ApplyBD(b vrfbgp.Binding, bdID uint16, _ uint32) (bool, error) {
+	f.applyCnt++
+	if err := f.CheckBD(b, bdID); err != nil {
+		return false, err
+	}
+	if f.applyErr != nil {
+		return false, f.applyErr
+	}
 	if f.enabled == nil {
 		f.enabled = make(map[uint16]bool)
+		f.bindings = make(map[uint16]vrfbgp.Binding)
+	}
+	prev, had := f.bindings[bdID]
+	f.bindings[bdID] = b
+	if had && f.enabled[bdID] && prev.RD == b.RD && prev.DefaultLocator == b.DefaultLocator &&
+		sameSet(prev.ExportRTsForFamily(bgp.FamilyEVPN), b.ExportRTsForFamily(bgp.FamilyEVPN)) {
+		return false, nil
 	}
 	f.enabled[bdID] = true
 	f.enableCnt++
-	return nil
+	return true, nil
+}
+
+func sameSet(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 func (f *fakeEvpnBridge) DisableBD(bdID uint16) {
 	delete(f.enabled, bdID)
+	delete(f.bindings, bdID)
 	f.disabled = append(f.disabled, bdID)
 	f.disableCnt++
 }
@@ -1104,15 +1139,16 @@ func TestRemoveFamily_EVPNDisablesBridgeDomain(t *testing.T) {
 }
 
 // A per-RT mutation on a non-EVPN family (vpnv4 RT add) on a BDID-bound
-// binding must NOT re-fire EnableBD. Without the EVPN-fields change check
-// the coordinator would re-run replayFDB on every unrelated edit and emit
-// an O(N-MACs) RT2 storm.
+// binding must NOT re-enable the bridge domain: the exporter gets every bind
+// and finds nothing changed, so the FDB is not replayed on an unrelated edit
+// (an O(N-MACs) RT2 storm).
 func TestAddRouteTarget_OnVPNv4FamilyDoesNotReFireEVPN(t *testing.T) {
 	hook := &fakeEvpnBridge{}
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
 		"evi-mixed": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
-	coord := newEvpnCoordForTest(hook, mgr)
+	replays := 0
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
@@ -1125,15 +1161,18 @@ func TestAddRouteTarget_OnVPNv4FamilyDoesNotReFireEVPN(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("VrfBgpBind: %v", err)
 	}
-	priorEnable := hook.enableCnt
+	priorEnable, priorApply := hook.enableCnt, hook.applyCnt
 	if _, err := s.AddRouteTarget(context.Background(), connect.NewRequest(&v1.AddRouteTargetRequest{
 		VrfName: "evi-mixed", Family: "vpnv4",
 		RouteTarget: &v1.VrfBgpRouteTarget{Rt: "65000:999", Direction: "export"},
 	})); err != nil {
 		t.Fatalf("AddRouteTarget: %v", err)
 	}
-	if hook.enableCnt != priorEnable {
-		t.Errorf("vpnv4 RT add must NOT re-drive EnableBD on a BDID-bound binding (would replay FDB); enableCnt %d -> %d", priorEnable, hook.enableCnt)
+	if hook.applyCnt != priorApply+1 {
+		t.Errorf("the edit reached the exporter %d times, want once: it pushes again what failed", hook.applyCnt-priorApply)
+	}
+	if hook.enableCnt != priorEnable || replays != 1 {
+		t.Errorf("vpnv4 RT add must NOT re-enable the bridge domain or replay its FDB; enableCnt %d -> %d, %d replays, want 1", priorEnable, hook.enableCnt, replays)
 	}
 }
 
@@ -1190,21 +1229,22 @@ func TestVrfBgpBind_FacetWithoutEvpnFamilySkipsEnable(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("VrfBgpBind: %v", err)
 	}
-	if hook.enableCnt != 0 || hook.enabled[100] {
-		t.Errorf("bind on a facet-carrying VRF without FamilyEVPN must NOT call EnableBD (would push empty-RT RT3); enableCnt=%d enabled=%v", hook.enableCnt, hook.enabled)
+	if hook.applyCnt != 0 || hook.enabled[100] {
+		t.Errorf("bind on a facet-carrying VRF without FamilyEVPN must NOT call ApplyBD (would push empty-RT RT3); applyCnt=%d enabled=%v", hook.applyCnt, hook.enabled)
 	}
 }
 
-// V7 regression: MaxPrefixes is an L3VPN-axis cap; an update that only
-// changes --max-prefixes on an EVPN binding must NOT re-drive EnableBD (and
-// therefore replayFDB), so a benign cap tweak does not trigger an O(N MACs)
-// RT2 origination storm.
+// V7 regression: an update that only changes --max-prefixes on an EVPN
+// binding reaches the exporter, which applies the new RT2 cap in place, but
+// must NOT re-enable the bridge domain (and therefore replayFDB), so a cap
+// tweak does not trigger an O(N MACs) RT2 origination storm.
 func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 	hook := &fakeEvpnBridge{}
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
-	coord := newEvpnCoordForTest(hook, mgr)
+	replays := 0
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
@@ -1215,6 +1255,9 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 		}},
 	})); err != nil {
 		t.Fatalf("VrfBgpBind: %v", err)
+	}
+	if replays != 1 {
+		t.Fatalf("FDB replayed %d times by the first bind, want 1", replays)
 	}
 	priorEnable := hook.enableCnt
 	if _, err := s.UpdateBinding(context.Background(), connect.NewRequest(&v1.UpdateBindingRequest{
@@ -1228,38 +1271,13 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 		t.Fatalf("UpdateBinding: %v", err)
 	}
 	if hook.enableCnt != priorEnable {
-		t.Errorf("update changing only MaxPrefixes must NOT re-fire EnableBD; enableCnt %d -> %d", priorEnable, hook.enableCnt)
+		t.Errorf("update changing only MaxPrefixes must NOT re-enable the BD; enableCnt %d -> %d", priorEnable, hook.enableCnt)
 	}
-}
-
-// V8 regression: sameRouteTargets compares RouteTargets as a set so a
-// reorder (proto map iteration is unspecified across reconcile cycles) does
-// not trip evpnFieldsChanged and trigger replayFDB on every reconcile.
-func TestSameRouteTargets_OrderInsensitive(t *testing.T) {
-	a := []vrfbgp.RouteTarget{
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-		{RT: "65000:200", Direction: vrfbgp.DirectionExport},
+	if replays != 1 {
+		t.Errorf("update changing only MaxPrefixes replayed the FDB (%d replays, want 1)", replays)
 	}
-	b := []vrfbgp.RouteTarget{
-		{RT: "65000:200", Direction: vrfbgp.DirectionExport},
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-	}
-	if !sameRouteTargets(a, b) {
-		t.Error("sameRouteTargets must treat a reorder of the same RT set as equal")
-	}
-	c := []vrfbgp.RouteTarget{
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-		{RT: "65000:201", Direction: vrfbgp.DirectionExport}, // different RT
-	}
-	if sameRouteTargets(a, c) {
-		t.Error("sameRouteTargets must distinguish different RT sets")
-	}
-	d := []vrfbgp.RouteTarget{
-		{RT: "65000:100", Direction: vrfbgp.DirectionImport},
-		{RT: "65000:200", Direction: vrfbgp.DirectionImport}, // different direction
-	}
-	if sameRouteTargets(a, d) {
-		t.Error("sameRouteTargets must distinguish RTs with different directions")
+	if got := hook.bindings[100].MaxPrefixes; got != 5000 {
+		t.Errorf("the exporter holds max_prefixes %d, want the updated 5000", got)
 	}
 }
 

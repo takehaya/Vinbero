@@ -959,6 +959,15 @@ func sortACs(acs []AC) {
 	})
 }
 
+// MemberRecorder tells which ports the mechanics layer has recorded for each
+// kernel VRF device and each bridge, by device name. The record is what a
+// restart enslaves again, and only the mechanics layer knows what a create
+// made of it: the members a tracked device already had join the requested
+// ones, and one that now has another master leaves.
+type MemberRecorder interface {
+	RecordedMembers() (vrfs, bridges map[string][]string)
+}
+
 // DeviceOps is the kernel mechanics + persistence surface the device facet is
 // driven through (netlink device create/delete plus the JSON state file that
 // recreates devices across restarts). *netresource.ResourceManager satisfies
@@ -970,6 +979,7 @@ type DeviceOps interface {
 	// record could not be saved.
 	CreateVrf(name string, tableID uint32, members []string, l3mdevRule *bool, noUnreachableDefault bool) (uint32, error)
 	DeleteVrf(name string) error
+	MemberRecorder
 }
 
 // validateDeviceName rejects the names a kernel-device facet may never carry:
@@ -983,6 +993,33 @@ func validateDeviceName(name string) error {
 		return fmt.Errorf("vrf: the reserved global VRF is the main table and cannot carry a kernel device")
 	}
 	return nil
+}
+
+// syncMembers makes every device and bridge facet list the members rec has
+// for it. All of them, because a port that moves into one device leaves the
+// record of another; and after a failed call too, because one whose record
+// could not be saved has moved its ports all the same. A device without a
+// record keeps its facet's list.
+func (m *Manager) syncMembers(rec MemberRecorder) {
+	vrfs, bridges := rec.RecordedMembers()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.applyRecordedMembersLocked(vrfs, bridges)
+}
+
+func (m *Manager) applyRecordedMembersLocked(vrfs, bridges map[string][]string) {
+	for _, v := range m.byName {
+		if v.Device != nil {
+			if members, ok := vrfs[v.Name]; ok {
+				v.Device.Members = members
+			}
+		}
+		if v.Bridge != nil {
+			if members, ok := bridges[v.Bridge.Name]; ok {
+				v.Bridge.Members = members
+			}
+		}
+	}
 }
 
 // SetDevice attaches (or replaces) the kernel-device facet on a VRF, creating
@@ -1008,10 +1045,13 @@ func (m *Manager) SetDevice(name string, d Device) (VRF, error) {
 // CreateDevice creates (or adopts) the kernel VRF device through ops and
 // attaches the facet with the resulting ifindex. The netlink call runs before
 // any identity is allocated and outside m.mu (the same rule as Reconcile's
-// resolve: netlink can block and must not stall other mutations), so an ops
-// failure leaves the manager untouched. Callers serialize concurrent device
-// mutations (VrfServer.mu); the manager lock alone does not order two
-// CreateDevice calls' netlink phases.
+// resolve: netlink can block and must not stall other mutations), so a failed
+// create allocates no identity; one that only could not save its record
+// attaches the facet all the same and returns the VRF together with the
+// error, so a caller can report it as created. The facet lists the members
+// the device's record has (MemberRecorder), not only the requested ones.
+// Callers serialize concurrent device mutations (VrfServer.mu); the manager
+// lock alone does not order two CreateDevice calls' netlink phases.
 func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error) {
 	if err := validateDeviceName(name); err != nil {
 		return VRF{}, err
@@ -1037,12 +1077,31 @@ func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error
 			// is attached all the same, so the table it closes counts as
 			// closed and its members are checked.
 			d.Ifindex = ifindex
-			_, _ = m.SetDevice(name, d)
+			if _, serr := m.SetDevice(name, d); serr == nil {
+				return m.synced(name, ops), fmt.Errorf("vrf %q: create device: %w", name, err)
+			}
 		}
+		m.syncMembers(ops)
 		return VRF{}, fmt.Errorf("vrf %q: create device: %w", name, err)
 	}
 	d.Ifindex = ifindex
-	return m.SetDevice(name, d)
+	if _, err := m.SetDevice(name, d); err != nil {
+		return VRF{}, err
+	}
+	return m.synced(name, ops), nil
+}
+
+// synced is syncMembers followed by a copy of the VRF.
+func (m *Manager) synced(name string, rec MemberRecorder) VRF {
+	vrfs, bridges := rec.RecordedMembers()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.applyRecordedMembersLocked(vrfs, bridges)
+	v, ok := m.byName[name]
+	if !ok {
+		return VRF{}
+	}
+	return v.clone()
 }
 
 // BridgeOps is the kernel mechanics + persistence surface the bridge facet is
@@ -1057,6 +1116,7 @@ type BridgeOps interface {
 	// an existing bridge; both are idempotent.
 	AddBridgeMember(bridge, member string) error
 	RemoveBridgeMember(bridge, member string) error
+	MemberRecorder
 }
 
 // validateBridgeFacet rejects what an L2 facet may never carry: the reserved
@@ -1143,7 +1203,8 @@ func (m *Manager) SetBridge(name string, b Bridge) (VRF, error) {
 // device; ops runs outside m.mu (CreateDevice's rule). The uniqueness
 // re-check inside SetBridge cannot fail in practice because VrfServer.mu
 // serializes all facet mutations; if it ever did, CreateBridge's
-// adopt-idempotency makes the attach retryable.
+// adopt-idempotency makes the attach retryable. The facet lists the members
+// the bridge's record has (MemberRecorder), not only the requested ones.
 func (m *Manager) AttachBridge(name string, b Bridge, ops BridgeOps) (VRF, error) {
 	if err := validateBridgeFacet(name, b); err != nil {
 		return VRF{}, err
@@ -1159,23 +1220,18 @@ func (m *Manager) AttachBridge(name string, b Bridge, ops BridgeOps) (VRF, error
 	}
 	ifindex, err := ops.CreateBridge(b.Name, b.BdID, b.Members, name)
 	if err != nil {
+		m.syncMembers(ops)
 		return VRF{}, fmt.Errorf("vrf %q: create bridge: %w", name, err)
 	}
 	b.Ifindex = ifindex
-	// A re-attach keeps the members the bridge already has (the kernel
-	// bridge keeps them too, and its state record is the union).
-	// It keeps the config's claim on its members too.
+	// A re-attach keeps the config's claim on the bridge's members.
 	if cur, ok := m.Get(name); ok && cur.Bridge != nil && cur.Bridge.Name == b.Name {
-		members := cur.Bridge.Members
-		for _, mb := range b.Members {
-			if !slices.Contains(members, mb) {
-				members = append(members, mb)
-			}
-		}
-		b.Members = members
 		b.ConfigMembers = cur.Bridge.ConfigMembers
 	}
-	return m.SetBridge(name, b)
+	if _, err := m.SetBridge(name, b); err != nil {
+		return VRF{}, err
+	}
+	return m.synced(name, ops), nil
 }
 
 // SetConfigBridgeMembers records the members the config file declares for
@@ -1208,7 +1264,7 @@ func (m *Manager) RemoveBridgeMember(name, member string, ops BridgeOps) (VRF, e
 
 // changeBridgeMember runs ops outside m.mu, like AttachBridge; VrfServer.mu
 // serializes facet mutations, so the facet read before the call is still
-// the one updated after it.
+// the one synced with the record after it.
 func (m *Manager) changeBridgeMember(name, member string, add bool, ops BridgeOps) (VRF, error) {
 	if member == "" {
 		return VRF{}, fmt.Errorf("vrf %q: member interface name is required", name)
@@ -1229,22 +1285,32 @@ func (m *Manager) changeBridgeMember(name, member string, add bool, ops BridgeOp
 	}
 	if add {
 		if err := ops.AddBridgeMember(v.Bridge.Name, member); err != nil {
+			m.syncMembers(ops)
 			return VRF{}, fmt.Errorf("vrf %q: add bridge member: %w", name, err)
 		}
 	} else if err := ops.RemoveBridgeMember(v.Bridge.Name, member); err != nil {
+		m.syncMembers(ops)
 		return VRF{}, fmt.Errorf("vrf %q: remove bridge member: %w", name, err)
 	}
+	vrfs, bridges := ops.RecordedMembers()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.applyRecordedMembersLocked(vrfs, bridges)
 	cur, ok := m.byName[name]
 	if !ok || cur.Bridge == nil {
 		return VRF{}, fmt.Errorf("vrf %q lost its bridge facet during the member change", name)
 	}
-	switch has := slices.Contains(cur.Bridge.Members, member); {
-	case add && !has:
-		cur.Bridge.Members = append(slices.Clone(cur.Bridge.Members), member)
-	case !add && has:
-		cur.Bridge.Members = slices.DeleteFunc(slices.Clone(cur.Bridge.Members), func(n string) bool { return n == member })
+	if _, recorded := bridges[cur.Bridge.Name]; !recorded && cur.Bridge.Name == v.Bridge.Name {
+		// DeleteBridge removes the bridge record in memory before persisting;
+		// if that save fails, the facet remains and a later member remove
+		// succeeds without a record for syncMembers to read. Apply the
+		// change directly so the response and VrfShow reflect it.
+		switch has := slices.Contains(cur.Bridge.Members, member); {
+		case add && !has:
+			cur.Bridge.Members = append(slices.Clone(cur.Bridge.Members), member)
+		case !add && has:
+			cur.Bridge.Members = slices.DeleteFunc(slices.Clone(cur.Bridge.Members), func(n string) bool { return n == member })
+		}
 	}
 	return cur.clone(), nil
 }

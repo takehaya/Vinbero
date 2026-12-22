@@ -171,3 +171,40 @@ func TestSidFunctionFlushCountsWithoutHolds(t *testing.T) {
 		t.Errorf("holds %+v, want none", holds)
 	}
 }
+
+// A flush asked to release the operator's holds releases them even when one
+// SID cannot be removed, and the error says how many it released. Before, the
+// failure returned first, so no retry could release a hold while that SID
+// kept failing.
+func TestSidFunctionFlushReleasesHoldsPastAFailure(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	ops := bpf.NewMapOperations(objs)
+	if err := ops.OpenSidIdentities("", zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ops.CloseSidIdentities() })
+	ops.SetSidHoldTime(time.Minute)
+	s := NewSidFunctionServer(ops, nil, nil, zap.NewNop())
+	ctx := context.Background()
+
+	const held, other = "fd00:1:21::1/128", "fd00:1:21::2/128"
+	for _, p := range []string{held, other} {
+		createSid(t, s, &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: p})
+	}
+	if _, err := s.SidFunctionDelete(ctx, connect.NewRequest(&v1.SidFunctionDeleteRequest{TriggerPrefixes: []string{held}})); err != nil {
+		t.Fatal(err)
+	}
+	// A prefix that does not parse stands for a SID whose removal fails.
+	entries := map[string]*bpf.SidFunctionEntry{other: nil, "stuck": nil}
+	if _, err := s.flushAndReleaseLocked(entries, true); err == nil ||
+		!strings.Contains(err.Error(), "stuck: ") || !strings.Contains(err.Error(), "released 2 holds") {
+		t.Fatalf("flush with release_holds: %v, want the failed SID and the two holds released", err)
+	}
+	if left, err := ops.ListSidHolds(); err != nil || len(left) != 0 {
+		t.Errorf("holds after the flush: %+v (%v), want none", left, err)
+	}
+}

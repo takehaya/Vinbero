@@ -2,7 +2,16 @@ package gobgp
 
 import (
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
+
+// IsReplaceCSIDBehavior reports whether code is in the RFC 9800 Section 12.1
+// Table 1 REPLACE-C-SID endpoint behavior subset (0x0065..0x0070,
+// 0x0072..0x007C, 0x007F..0x008D). NEXT-C-SID codepoints and non-RFC-9800
+// assignments return false.
+func IsReplaceCSIDBehavior(code uint16) bool {
+	return bgp.IsReplaceCSIDBehavior(code)
+}
 
 // BuiltinEndpointBehaviors are the SRv6 endpoint behavior codepoints a
 // plugin may not claim.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -111,12 +112,18 @@ var ValidTailCallMaps = []string{
 // ForbiddenHelpers names BPF helpers whose direct use from a plugin would
 // bypass vinbero's dispatch/stats/ownership invariants. Packet-level redirect
 // decisions must flow through the epilogue or a vinbero PROG_ARRAY.
+// bpf_xdp_adjust_meta belongs here because XDP metadata is a redirect decision
+// too: the tc ingress program of the port sends a packet where its metadata
+// says (src/core/decap_meta.h, src/l2vpn/bum_meta.h), and the front door clears
+// what a frame arrives with before a plugin runs, so a plugin that could make
+// room for metadata could write that decision itself.
 var ForbiddenHelpers = map[asm.BuiltinFunc]string{
 	asm.FnRedirect:      "bpf_redirect (go through tailcall_epilogue)",
 	asm.FnRedirectMap:   "bpf_redirect_map (plugins cannot own redirect maps)",
 	asm.FnRedirectNeigh: "bpf_redirect_neigh",
 	asm.FnRedirectPeer:  "bpf_redirect_peer",
 	asm.FnXdpOutput:     "bpf_xdp_output",
+	asm.FnXdpAdjustMeta: "bpf_xdp_adjust_meta (the tc ingress program redirects by XDP metadata)",
 }
 
 // ExitProximityWindow is how many instructions validator will scan backwards
@@ -144,7 +151,18 @@ const ExitProximityWindow = 64
 //  6. Stores into vinbero shared read-only maps are rejected (the
 //     RO-enforce). roMaps == nil disables the check; production callers
 //     pass SharedReadOnlyMapNamesSet().
+//
+// Without the collection it cannot tell a Bloom filter or how many arguments
+// a kfunc has, so it refuses a bpf_map_peek_elem whose value is in a read-only
+// map, and a kfunc call while any of R1-R5 points into one, an argument or
+// not. ValidatePluginCollection knows both.
 func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
+	return validatePluginProgram(spec, nil, roMaps)
+}
+
+// validatePluginProgram is ValidatePluginProgram for a program of the ELF coll,
+// which can be nil.
+func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
 	if spec == nil {
 		return fmt.Errorf("plugin ProgramSpec is nil")
 	}
@@ -157,32 +175,14 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 
 	hasEpilogue := slices.Contains(spec.Instructions.FunctionReferences(), SymTailcallEpilogue)
 
-	var (
-		foreignTailCalls []string
-		forbiddenHits    []string
-		hasValidTailCall bool
-	)
-	for i, ins := range spec.Instructions {
+	var forbiddenHits []string
+	for _, ins := range spec.Instructions {
 		if ins.IsBuiltinCall() {
 			if name, bad := ForbiddenHelpers[asm.BuiltinFunc(ins.Constant)]; bad {
 				forbiddenHits = append(forbiddenHits, name)
 			}
 		}
-		if !isBpfTailCall(ins) {
-			continue
-		}
-		mapName := findTailCallMapName(spec.Instructions[:i])
-		if mapName == "" {
-			foreignTailCalls = append(foreignTailCalls, "(dynamic)")
-			continue
-		}
-		if slices.Contains(ValidTailCallMaps, mapName) {
-			hasValidTailCall = true
-		} else {
-			foreignTailCalls = append(foreignTailCalls, mapName)
-		}
 	}
-
 	if len(forbiddenHits) > 0 {
 		return fmt.Errorf(
 			"plugin program %q calls forbidden helper(s) %v; redirect decisions "+
@@ -191,13 +191,18 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 		)
 	}
 
+	flow, err := analyzePluginFlow(spec.Instructions, coll)
+	if err != nil {
+		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
+	}
+	foreignTailCalls, hasValidTailCall := checkTailCalls(flow)
 	if len(foreignTailCalls) > 0 {
 		return fmt.Errorf(
 			"plugin program %q calls bpf_tail_call with unauthorized map(s) %v "+
 				"(plugins may only tail-call into vinbero PROG_ARRAYs: %s); "+
 				"use a static `&sid_endpoint_progs` / `&headend_v4_progs` / "+
 				"`&headend_v6_progs` reference, or return via tailcall_epilogue. "+
-				"\"(dynamic)\" means R2 was not a compile-time map pointer",
+				"\"(dynamic)\" means R2 is not a known map on every path to the call",
 			spec.Name, foreignTailCalls, strings.Join(ValidTailCallMaps, ", "),
 		)
 	}
@@ -223,12 +228,43 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 	// (notably tests under pkg/bpf that exercise the asm-level enforcer
 	// without going through ValidatePluginCollection).
 	if roMaps != nil {
-		if err := checkROWrites(spec, roMaps); err != nil {
+		if err := checkROWrites(spec, coll, roMaps); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// checkTailCalls resolves the map (R2) of every bpf_tail_call in the program,
+// its subprograms included. A call is valid when every path brings a map of
+// ValidTailCallMaps to it. Otherwise foreign names the maps that are not, or
+// "(dynamic)" when R2 may be something that is not a known map.
+func checkTailCalls(flow *pluginFlow) (foreign []string, valid bool) {
+	flow.visit(func(_ int, in asm.Instruction, st *flowState, _ bool) {
+		if !isBpfTailCall(in) {
+			return
+		}
+		target := st.regs[asm.R2]
+		var refused []string
+		for _, name := range flow.mapNames(target) {
+			if !slices.Contains(ValidTailCallMaps, name) {
+				refused = append(refused, name)
+			}
+		}
+		if target.maps == 0 || target.stack != noStack || target.unknown() {
+			refused = append(refused, "(dynamic)")
+		}
+		if len(refused) == 0 {
+			valid = true
+		}
+		for _, name := range refused {
+			if !slices.Contains(foreign, name) {
+				foreign = append(foreign, name)
+			}
+		}
+	})
+	return foreign, valid
 }
 
 // ValidatePluginCollection locates the named program in spec, forces its
@@ -240,18 +276,24 @@ func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) e
 //     that refer to an unregistered program or a shared map
 //  2. validatePluginMapTypes — BTF map types match shared-map declarations
 //  3. validatePluginAuxType  — <program>_aux fits SidAuxPluginRawMax
-//  4. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
+//  4. checkMapReferences     — maps are loaded by name, from the ELF's own
+//     declarations
+//  5. ValidatePluginProgram  — XDP class, epilogue/tail-call, forbidden
 //     helpers, exit proximity (called with roMaps==nil so RO-write runs
 //     separately below)
-//  5. checkROWrites          — only step that may be warn-downgraded
+//  6. checkROWrites          — only step that may be warn-downgraded
 //
-// Steps 1-4 always fatal. Step 5 returns ErrPluginROWrite, which a caller
+// Steps 1-5 always fatal. Step 6 returns ErrPluginROWrite, which a caller
 // running under ro_enforce=warn may choose to log instead of reject, unless
 // the error is an ErrPluginIntegrityMapWrite as well; the
 // returned ProgramSpec is non-nil in that case so the caller can proceed
-// with the same target the strict path would have produced.
+// with the same target the strict path would have produced. Step 5 can also
+// fail with an error that wraps neither, for a program the analysis cannot
+// follow (an indirect jump, a function re-entered with a pointer into its own
+// frame, a program over the kernel's limits or the analysis's work bound);
+// that error is fatal too.
 //
-// roMaps == nil skips step 5 entirely (used by tests / callers that have
+// roMaps == nil skips step 6 entirely (used by tests / callers that have
 // no shared-map context). Production callers pass SharedReadOnlyMapNamesSet().
 func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
 	if spec == nil {
@@ -282,7 +324,10 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	if err := validatePluginAuxType(spec, program); err != nil {
 		return nil, err
 	}
-	if err := ValidatePluginProgram(target, nil); err != nil {
+	if err := checkMapReferences(spec, target); err != nil {
+		return nil, err
+	}
+	if err := validatePluginProgram(target, spec, nil); err != nil {
 		return nil, err
 	}
 
@@ -292,7 +337,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 	// alongside the error lets warn-mode callers proceed with the same
 	// program ref the strict path would have produced.
 	if roMaps != nil {
-		if err := checkROWrites(target, roMaps); err != nil {
+		if err := checkROWrites(target, spec, roMaps); err != nil {
 			return target, err
 		}
 	}
@@ -337,36 +382,6 @@ func validatePluginAuxType(spec *ebpf.CollectionSpec, program string) error {
 // isBpfTailCall reports whether ins is a BPF_CALL to the tail_call helper.
 func isBpfTailCall(ins asm.Instruction) bool {
 	return ins.IsBuiltinCall() && ins.Constant == int64(asm.FnTailCall)
-}
-
-// findStaticMapPtrSource walks back to the most recent instruction that
-// wrote dstReg and returns the map name when that origin is a static
-// LoadMapPtr. Anything else (BPF_CALL return value, register copy from
-// another register, stack reload) yields "" so the caller can reject
-// the access conservatively.
-//
-// Assumes clang's canonical `LoadMapPtr Rx, &m; ...; <use Rx>` emission
-// pattern. Optimised paths that move the map pointer through the stack
-// or another register fall through to the conservative empty result.
-func findStaticMapPtrSource(prev asm.Instructions, dstReg asm.Register) string {
-	for i := len(prev) - 1; i >= 0; i-- {
-		ins := prev[i]
-		if ins.Dst != dstReg {
-			continue
-		}
-		if ins.IsLoadFromMap() {
-			return ins.Reference()
-		}
-		return "" // overwritten by something we can't trace statically
-	}
-	return ""
-}
-
-// findTailCallMapName resolves the map argument (R2) of a bpf_tail_call.
-// Thin specialization of findStaticMapPtrSource fixed to R2; "(dynamic)"
-// pointers are reported as "" and rejected upstream.
-func findTailCallMapName(prev asm.Instructions) string {
-	return findStaticMapPtrSource(prev, asm.R2)
 }
 
 // loadAcqAtomicOp is the AtomicOp value encoded by BPF_LOAD_ACQ. cilium's
@@ -439,11 +454,23 @@ func knownSubprogNames(ins asm.Instructions) map[string]struct{} {
 
 // roViolation describes one disallowed map write detected during static
 // analysis. Aggregated across the program so a single error message can
-// list every offender; mapName == "" means the store target could not be
-// resolved to a static map reference.
+// list every offender; mapName == "" means the target, of a store or of a
+// helper's argument, could not be resolved to a static map reference.
 type roViolation struct {
 	insIdx  int
 	mapName string
+	// arg is the argument register a call writes the map through, and call
+	// names what is called. arg is R0 for a store instruction.
+	arg  asm.Register
+	call string
+	// changesMap marks the map argument of a helper such as
+	// bpf_map_update_elem.
+	changesMap bool
+	// mixed marks a target that may also be memory other than the map.
+	mixed bool
+	// someBloom marks the value of a bpf_map_peek_elem whose map may be a
+	// Bloom filter on one path and another map on another.
+	someBloom bool
 	// fatal marks a violation that must never be warn-downgraded: an
 	// integrity-map write, or a main-body store whose target could not be
 	// resolved (fail-closed, since a lost provenance cannot be proven to
@@ -451,419 +478,220 @@ type roViolation struct {
 	fatal bool
 }
 
-const roRegisterCount = 11 // R0..R10
-
-type roRegisterIdentity struct {
-	mapName string
-	seeded  bool
-}
-
-type roStepResult struct {
-	mutatesMap bool
-	mapName    string
-}
-
-func stepROStore(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) roStepResult {
-	cls := in.OpCode.Class()
-	isLoadAcquire := cls == asm.StXClass && in.OpCode.Mode() == asm.AtomicMode &&
-		in.OpCode.AtomicOp() == loadAcqAtomicOp
-	if isLoadAcquire {
-		dst := int(in.Dst)
-		if dst >= 0 && dst < len(regs) {
-			regs[dst] = roRegisterIdentity{}
-		}
-	}
-	return roStepResult{}
-}
-
-func stepROCall(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) roStepResult {
-	r1 := regs[1]
-	result := roStepResult{mapName: r1.mapName}
-	if in.IsBuiltinCall() {
-		fn := asm.BuiltinFunc(in.Constant)
-		result.mutatesMap = isMapMutateHelper(fn)
-		if fn == asm.FnMapLookupElem || fn == asm.FnMapLookupPercpuElem {
-			regs[0] = r1
-		} else {
-			regs[0] = roRegisterIdentity{}
-		}
-	} else {
-		regs[0] = roRegisterIdentity{}
-	}
-	for r := 1; r <= 5; r++ {
-		regs[r] = roRegisterIdentity{}
-	}
-	return result
-}
-
-// stepRORegisters applies one instruction's register transfer rules.
-func stepRORegisters(in asm.Instruction, regs *[roRegisterCount]roRegisterIdentity) roStepResult {
-	cls := in.OpCode.Class()
-	if cls == asm.StClass || cls == asm.StXClass {
-		return stepROStore(in, regs)
-	}
-	if in.OpCode.JumpOp() == asm.Call {
-		return stepROCall(in, regs)
-	}
-	op := in.OpCode
-	if (cls == asm.ALU64Class || cls == asm.ALUClass) &&
-		op.ALUOp() == asm.Mov && op.Source() == asm.RegSource {
-		src, dst := int(in.Src), int(in.Dst)
-		if dst >= 0 && dst < len(regs) && src >= 0 && src < len(regs) {
-			regs[dst] = regs[src]
-			return roStepResult{}
-		}
-	}
-	if cls != asm.LdClass && cls != asm.LdXClass && cls != asm.ALUClass && cls != asm.ALU64Class {
-		return roStepResult{}
-	}
-	dst := int(in.Dst)
-	if dst < 0 || dst >= len(regs) {
-		return roStepResult{}
-	}
-	if in.IsLoadFromMap() {
-		regs[dst] = roRegisterIdentity{mapName: in.Reference()}
-	} else if (cls != asm.ALUClass && cls != asm.ALU64Class) ||
-		(in.OpCode.ALUOp() != asm.Add && in.OpCode.ALUOp() != asm.Sub) {
-		regs[dst] = roRegisterIdentity{}
-	}
-	return roStepResult{}
-}
-
-// jumpTargetOffsets returns branch targets in raw BPF instruction units.
-func jumpTargetOffsets(ins asm.Instructions) map[asm.RawInstructionOffset]struct{} {
-	symbols := make(map[string]asm.RawInstructionOffset)
-	iter := ins.Iterate()
-	for iter.Next() {
-		if sym := iter.Ins.Symbol(); sym != "" {
-			symbols[sym] = iter.Offset
-		}
-	}
-
-	targets := make(map[asm.RawInstructionOffset]struct{})
-	iter = ins.Iterate()
-	for iter.Next() {
-		in := iter.Ins
-		cls := in.OpCode.Class()
-		op := in.OpCode.JumpOp()
-		if !cls.IsJump() || op == asm.Call || op == asm.Exit {
-			continue
-		}
-		if target, ok := symbols[in.Reference()]; ok && in.Reference() != "" {
-			targets[target] = struct{}{}
-			continue
-		}
-		delta := int64(in.Offset)
-		if cls == asm.Jump32Class && op == asm.Ja {
-			delta = in.Constant
-		}
-		width := asm.RawInstructionOffset(in.Size() / asm.InstructionSize)
-		target := int64(iter.Offset) + int64(width) + delta
-		if target >= 0 {
-			targets[asm.RawInstructionOffset(target)] = struct{}{}
-		}
-	}
-	return targets
-}
-
-type subprogRegisterEntry struct {
-	writableMap string
-	readOnlyMap string
-}
-
-func (e subprogRegisterEntry) identity() roRegisterIdentity {
-	name := e.writableMap
-	if e.readOnlyMap != "" {
-		name = e.readOnlyMap
-	}
-	return roRegisterIdentity{mapName: name, seeded: name != ""}
-}
-
-func collectSubprogCallSites(
-	ins asm.Instructions,
-	subprogs map[string]struct{},
-	targets map[asm.RawInstructionOffset]struct{},
-	facts map[string][roRegisterCount]subprogRegisterEntry,
-) map[string][][roRegisterCount]roRegisterIdentity {
-	var regs [roRegisterCount]roRegisterIdentity
-	callSites := make(map[string][][roRegisterCount]roRegisterIdentity)
-	iter := ins.Iterate()
-	for iter.Next() {
-		in := *iter.Ins
-		if iter.Index > 0 {
-			if _, ok := subprogs[in.Symbol()]; ok {
-				regs = [roRegisterCount]roRegisterIdentity{}
-				for r, entry := range facts[in.Symbol()] {
-					regs[r] = entry.identity()
-				}
-			}
-		}
-		if _, ok := targets[iter.Offset]; ok {
-			regs = [roRegisterCount]roRegisterIdentity{}
-		}
-		if in.IsLoadOfFunctionPointer() {
-			callSites[in.Reference()] = append(callSites[in.Reference()], [roRegisterCount]roRegisterIdentity{})
-		}
-		if in.IsFunctionCall() {
-			callSites[in.Reference()] = append(callSites[in.Reference()], regs)
-		}
-		stepRORegisters(in, &regs)
-	}
-	return callSites
-}
-
-func mergeCallSiteFacts(
-	entry [roRegisterCount]subprogRegisterEntry,
-	sites [][roRegisterCount]roRegisterIdentity,
-	roMaps map[string]struct{},
-) ([roRegisterCount]subprogRegisterEntry, bool) {
-	added := false
-	for r := 1; r <= 5; r++ {
-		if entry[r].readOnlyMap == "" {
-			for _, site := range sites {
-				if _, ro := roMaps[site[r].mapName]; ro {
-					entry[r].readOnlyMap = site[r].mapName
-					added = true
-					break
-				}
-			}
-		}
-		if entry[r].writableMap == "" {
-			agreed := sites[0][r].mapName
-			for _, site := range sites[1:] {
-				if site[r].mapName != agreed {
-					agreed = ""
-					break
-				}
-			}
-			if agreed != "" {
-				entry[r].writableMap = agreed
-				added = true
-			}
-		}
-	}
-	return entry, added
-}
-
-// subprogMapEntries propagates direct call-site identities for at most the
-// kernel's eight call frames. Entry facts only grow and an RO identity wins
-// permanently, so stopping early can miss a detection but cannot add one.
-func subprogMapEntries(
-	ins asm.Instructions,
-	subprogs map[string]struct{},
-	roMaps map[string]struct{},
-) map[string][roRegisterCount]roRegisterIdentity {
-	const maxCallFrames = 8
-	targets := jumpTargetOffsets(ins)
-	facts := make(map[string][roRegisterCount]subprogRegisterEntry)
-
-	for range maxCallFrames {
-		callSites := collectSubprogCallSites(ins, subprogs, targets, facts)
-		added := false
-		for name, sites := range callSites {
-			updated, changed := mergeCallSiteFacts(facts[name], sites, roMaps)
-			facts[name] = updated
-			added = added || changed
-		}
-		if !added {
-			break
-		}
-	}
-
-	entries := make(map[string][roRegisterCount]roRegisterIdentity, len(facts))
-	for name, fact := range facts {
-		var regs [roRegisterCount]roRegisterIdentity
-		for r, entry := range fact {
-			regs[r] = entry.identity()
-		}
-		entries[name] = regs
-	}
-	return entries
-}
-
-func checkStoreInstruction(
-	in asm.Instruction,
-	idx int,
-	regs *[roRegisterCount]roRegisterIdentity,
-	mainBody bool,
-	roMaps map[string]struct{},
-) (roViolation, bool) {
+// checkStore reports the read-only maps a store instruction may write, and in
+// the entry body a store whose target may be something else than a known map or
+// the stack.
+func (c *roCheck) checkStore(idx int, in asm.Instruction, st *flowState, entryBody bool) {
 	if !isMapWrite(in) || isStackStore(in) {
-		return roViolation{}, false
+		return
 	}
-	dst := int(in.Dst)
-	var mapName string
-	if dst >= 0 && dst < len(regs) {
-		mapName = regs[dst].mapName
+	target := st.reg(in.Dst)
+	c.addROMaps(roViolation{insIdx: idx}, target)
+	if entryBody && !target.resolved() {
+		c.add(roViolation{insIdx: idx, fatal: true})
 	}
-	if mapName == "" {
-		if mainBody {
-			return roViolation{insIdx: idx, fatal: true}, true
-		}
-		return roViolation{}, false
-	}
-	if _, ro := roMaps[mapName]; ro {
-		_, integrity := integrityMapNames[mapName]
-		return roViolation{insIdx: idx, mapName: mapName, fatal: integrity}, true
-	}
-	return roViolation{}, false
 }
 
-func checkCallMutation(step roStepResult, idx int, mainBody bool, roMaps map[string]struct{}) (roViolation, bool) {
-	if !step.mutatesMap {
-		return roViolation{}, false
+// checkCall reports the maps a call writes through its arguments
+// (writtenArgs): any read-only map, and in the entry body one that cannot be
+// resolved. A map helper must resolve to a map. Another helper's argument may
+// also be the stack, or a pointer that is known not to be into a map. What an
+// unlisted helper or a kfunc does with an unresolved argument is not known, so
+// only a read-only map counts there.
+func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBody bool) {
+	if in.OpCode.JumpOp() != asm.Call {
+		return
 	}
-	if step.mapName == "" {
-		if mainBody {
-			return roViolation{insIdx: idx, fatal: true}, true
+	r1 := st.regs[asm.R1]
+	if !r1.unknown() && onlyQueries(in, c.coll, c.flow.mapNames(r1)) {
+		return
+	}
+	someBloom := peeksSomeBloomFilter(in, c.coll, c.flow.mapNames(r1))
+	written, listed := writtenArgs(in, c.coll)
+	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
+	for r := asm.R1; r <= asm.R5; r++ {
+		if !written.has(r) {
+			continue
 		}
-		return roViolation{}, false
+		target := st.regs[r]
+		at := roViolation{insIdx: idx, arg: r, call: callName(in), changesMap: mutates && r == asm.R1,
+			someBloom: someBloom && r == asm.R2}
+		c.addROMaps(at, target)
+		if !entryBody || !listed {
+			continue
+		}
+		if target.unknown() || at.changesMap && target.maps == 0 {
+			at.fatal = true
+			c.add(at)
+		}
 	}
-	if _, ro := roMaps[step.mapName]; ro {
-		_, integrity := integrityMapNames[step.mapName]
-		return roViolation{insIdx: idx, mapName: step.mapName, fatal: integrity}, true
-	}
-	return roViolation{}, false
 }
 
-func formatROViolations(specName string, violations []roViolation) error {
-	details := make([]string, 0, len(violations))
-	integrity := false
-	for _, v := range violations {
-		if v.fatal {
-			integrity = true
+// addROMaps adds the violation at for every read-only map target may point into.
+func (c *roCheck) addROMaps(at roViolation, target origin) {
+	names := c.flow.mapNames(target)
+	at.mixed = len(names) > 1 || target.stack != noStack || target.flags&originOther != 0
+	for _, name := range names {
+		if _, ro := c.roMaps[name]; !ro {
+			continue
 		}
-		if v.mapName == "" {
-			details = append(details, fmt.Sprintf(
-				"instruction #%d: store target could not be resolved to a "+
-					"known map; a plugin-owned RW map write resolves to its "+
-					"map, so an unresolved store in the entry body is refused "+
-					"fail-closed rather than assumed safe", v.insIdx))
-		} else {
-			details = append(details, fmt.Sprintf(
-				"instruction #%d: store into read-only map %q",
-				v.insIdx, v.mapName))
-		}
+		at.mapName = name
+		_, at.fatal = integrityMapNames[name]
+		c.add(at)
 	}
-	if integrity {
+}
+
+// callName names the callee of a helper or kfunc call for an error message.
+func callName(in asm.Instruction) string {
+	if in.IsBuiltinCall() {
+		return helperCName(asm.BuiltinFunc(in.Constant))
+	}
+	if ref := in.Reference(); ref != "" {
+		return "kfunc " + ref
+	}
+	return "a kfunc"
+}
+
+// mixedHint is what the error says about a pointer that may point into a
+// read-only map or into other memory.
+const mixedHint = "; the pointer may point there on one path or from one caller and elsewhere on another, " +
+	"which the check does not tell apart: keep pointers into read-only maps in variables and " +
+	"__noinline functions of their own (plugin-sdk.md)"
+
+// someBloomHint is what the error says about the value of a bpf_map_peek_elem
+// whose map may be a Bloom filter or another map.
+const someBloomHint = "; its map may be a Bloom filter on one path and a map whose peek writes the value on another, " +
+	"and the check does not pair the map with the value of each path: call bpf_map_peek_elem on each path " +
+	"with its own map (plugin-sdk.md)"
+
+// String describes the violation for the error the plugin author reads.
+func (v roViolation) String() string {
+	s := v.describe()
+	if v.mixed {
+		s += mixedHint
+	}
+	if v.someBloom {
+		s += someBloomHint
+	}
+	return s
+}
+
+func (v roViolation) describe() string {
+	switch {
+	case v.mapName == "" && v.arg == asm.R0:
+		return fmt.Sprintf(
+			"instruction #%d: store target could not be resolved to a "+
+				"known map; a plugin-owned RW map write resolves to its "+
+				"map, so an unresolved store in the entry body is refused "+
+				"fail-closed rather than assumed safe", v.insIdx)
+	case v.mapName == "":
+		return fmt.Sprintf(
+			"instruction #%d: what %s writes through argument %s could not be "+
+				"resolved, which in the entry body is refused fail-closed "+
+				"rather than assumed safe", v.insIdx, v.call, v.arg)
+	case v.arg == asm.R0:
+		return fmt.Sprintf("instruction #%d: store into read-only map %q", v.insIdx, v.mapName)
+	case v.changesMap:
+		return fmt.Sprintf("instruction #%d: %s changes read-only map %q (argument %s)",
+			v.insIdx, v.call, v.mapName, v.arg)
+	default:
+		return fmt.Sprintf(
+			"instruction #%d: %s may write through argument %s, which points into read-only map %q; "+
+				"give it memory of your own and copy what you need",
+			v.insIdx, v.call, v.arg, v.mapName)
+	}
+}
+
+// err describes the violations of the program specName.
+func (c *roCheck) err(specName string) error {
+	details := make([]string, 0, len(c.violations)+1)
+	for _, v := range c.violations {
+		details = append(details, v.String())
+	}
+	if more := c.count - len(c.violations); more > 0 {
+		details = append(details, fmt.Sprintf("and %d more", more))
+	}
+	if c.fatal {
 		return fmt.Errorf(
 			"%w: %w: plugin program %q has %d disallowed map write(s); at least one targets a "+
 				"dispatch/aux integrity map or an unresolved entry-body address, which no plugin may "+
 				"write under any ro_enforce setting. Violations:\n  - %s",
-			ErrPluginIntegrityMapWrite, ErrPluginROWrite, specName, len(violations), strings.Join(details, "\n  - "),
+			ErrPluginIntegrityMapWrite, ErrPluginROWrite, specName, c.count, strings.Join(details, "\n  - "),
 		)
 	}
 	return fmt.Errorf(
 		"%w: plugin program %q has %d disallowed map write(s); shared RO "+
 			"maps are read-only from plugins (use scratch_map / stats_map "+
 			"or plugin-owned maps for state). Violations:\n  - %s",
-		ErrPluginROWrite, specName, len(violations), strings.Join(details, "\n  - "),
+		ErrPluginROWrite, specName, c.count, strings.Join(details, "\n  - "),
 	)
 }
 
+// maxListedViolations is how many violations an error describes. A program can
+// have one for every instruction and map, and the error is logged and sent to
+// the client.
+const maxListedViolations = 32
+
+// roCheck collects the violations of one program.
+type roCheck struct {
+	flow   *pluginFlow
+	coll   *ebpf.CollectionSpec // the ELF, or nil
+	roMaps map[string]struct{}
+
+	violations []roViolation // the first maxListedViolations
+	count      int           // all of them
+	fatal      bool          // whether any of them is fatal
+}
+
+func (c *roCheck) add(v roViolation) {
+	c.count++
+	c.fatal = c.fatal || v.fatal
+	if len(c.violations) < maxListedViolations {
+		c.violations = append(c.violations, v)
+	}
+}
+
 // checkROWrites scans the program -- the entry body and every subprogram --
-// for stores whose target is a vinbero shared RO map, or whose target cannot
+// for writes whose target is a vinbero shared RO map, or whose target cannot
 // be statically resolved. The check is a no-op when roMaps is empty, for
 // back-compat with callers that don't yet supply the set (notably tests).
 //
-// Provenance is tracked per register: a store is attributed to the map its
-// destination pointer was loaded from, following LoadMapPtr, register MOVs,
-// map-lookup returns, and constant/register pointer arithmetic (p += off
-// still points into the same map's value, so laundering a write through an
-// offset does not erase the map identity). At each subprogram boundary,
-// R1..R5 start with direct call-site map names; an RO map wins disagreements.
-// Seed-derived identities stop at branch targets, and nested calls propagate
-// for at most the kernel's eight call frames.
+// A write is a store instruction or a call that writes through one of its
+// arguments (writtenArgs): bpf_map_update_elem on the map itself, and as well
+// bpf_xdp_load_bytes or bpf_fib_lookup with a pointer into a map's value.
 //
-// A resolved write to an RO map is flagged anywhere it occurs, so an
-// integrity-map write hidden in a noinline helper is caught, not only one in
-// the entry body. An unresolved store is flagged fail-closed in the entry
-// body (it cannot be proven to miss an integrity map) but not inside a
-// subprogram when its argument remains unresolved. The only added rejection
-// is an RO shared-map write through a directly passed, resolved pointer;
-// everything else accepted by this check remains accepted.
+// Where a pointer may point comes from the dataflow analysis (pluginFlow),
+// which follows moves, pointer arithmetic, map lookups, spills to the stack,
+// BPF-to-BPF calls and their return values along every path. A write is
+// flagged when any path can bring an RO map to it, wherever in the program it
+// is. It may be a path the program never takes: a plugin must not let one
+// pointer variable hold its own map on one branch and an RO map on the other
+// and then write through it.
 //
-// Historically this scanned only the entry body: the epilogue body appended
-// after it stores to slot_stats_* through a map pointer passed as an argument,
-// which the tracker cannot resolve and would have flagged. That false positive
-// is now avoided by not flagging unresolved stores inside a subprogram, rather
-// than by stopping at the first one -- so a resolved integrity-map write in a
-// helper is no longer invisible.
-func checkROWrites(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
+// A target that cannot be resolved is flagged fail-closed in the entry body
+// (it cannot be proven to miss an integrity map) but not inside a subprogram:
+// a packet is rewritten there, and a pointer a kfunc returned or a callback
+// was given is not known to the analysis.
+//
+// coll is the ELF the program is from, or nil. It tells the prototype of a
+// kfunc and which maps are Bloom filters.
+func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
 	if len(roMaps) == 0 {
 		return nil
 	}
-	var regs [roRegisterCount]roRegisterIdentity
-	var violations []roViolation
-	ins := spec.Instructions
-	subprogs := knownSubprogNames(ins)
-	targets := jumpTargetOffsets(ins)
-	entries := subprogMapEntries(ins, subprogs, roMaps)
-	mainBody := true
-	iter := ins.Iterate()
-	for iter.Next() {
-		i := iter.Index
-		in := *iter.Ins
-		mainBody = roEnterSubprogram(i, in, subprogs, entries, &regs, mainBody)
-		if !mainBody {
-			roClearSeededAtTarget(iter.Offset, targets, &regs)
-		}
-		if v, bad := checkStoreInstruction(in, i, &regs, mainBody, roMaps); bad {
-			violations = append(violations, v)
-		}
-		step := stepRORegisters(in, &regs)
-		if v, bad := checkCallMutation(step, i, mainBody, roMaps); bad {
-			violations = append(violations, v)
-		}
+	flow, err := analyzePluginFlow(spec.Instructions, coll)
+	if err != nil {
+		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
-	if len(violations) == 0 {
+	check := &roCheck{flow: flow, coll: coll, roMaps: roMaps}
+	flow.visit(func(i int, in asm.Instruction, st *flowState, entryBody bool) {
+		check.checkStore(i, in, st, entryBody)
+		check.checkCall(i, in, st, entryBody)
+	})
+	if check.count == 0 {
 		return nil
 	}
-	return formatROViolations(spec.Name, violations)
-}
-
-// roEnterSubprogram applies a subprogram boundary to the scan state. The
-// first instruction is never a boundary, and only symbols that something
-// actually calls count (see knownSubprogNames), so a forged ELF symbol
-// mid-main cannot end the entry-body scan. Returns the updated mainBody.
-func roEnterSubprogram(
-	idx int,
-	in asm.Instruction,
-	subprogs map[string]struct{},
-	entries map[string][roRegisterCount]roRegisterIdentity,
-	regs *[roRegisterCount]roRegisterIdentity,
-	mainBody bool,
-) bool {
-	if idx == 0 {
-		return mainBody
-	}
-	sym := in.Symbol()
-	if sym == "" {
-		return mainBody
-	}
-	if _, ok := subprogs[sym]; !ok {
-		return mainBody
-	}
-	*regs = entries[sym]
-	return false
-}
-
-// roClearSeededAtTarget drops call-site-seeded identities once control
-// reaches a branch target inside a subprogram: a seed describes one
-// straight-line path into the subprogram, not the join of several paths.
-func roClearSeededAtTarget(
-	offset asm.RawInstructionOffset,
-	targets map[asm.RawInstructionOffset]struct{},
-	regs *[roRegisterCount]roRegisterIdentity,
-) {
-	if _, ok := targets[offset]; !ok {
-		return
-	}
-	for r := range regs {
-		if regs[r].seeded {
-			regs[r] = roRegisterIdentity{}
-		}
-	}
+	return check.err(spec.Name)
 }
 
 // checkExitProximity verifies every exit instruction in the main program
@@ -919,4 +747,24 @@ func checkExitProximity(spec *ebpf.ProgramSpec) error {
 		}
 	}
 	return nil
+}
+
+// helperCName returns the name a C program calls the helper fn by, such as
+// bpf_xdp_load_bytes for asm.FnXdpLoadBytes.
+func helperCName(fn asm.BuiltinFunc) string {
+	name, ok := strings.CutPrefix(fn.String(), "Fn")
+	if !ok {
+		return fn.String()
+	}
+	var b strings.Builder
+	b.WriteString("bpf")
+	prev := '_'
+	for _, c := range name {
+		if unicode.IsUpper(c) && (unicode.IsLower(prev) || unicode.IsDigit(prev) || prev == '_') {
+			b.WriteByte('_')
+		}
+		b.WriteRune(unicode.ToLower(c))
+		prev = c
+	}
+	return b.String()
 }

@@ -213,6 +213,10 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 	if err := validateHeadendMode(declared, af); err != nil {
 		return "", nil, fmt.Errorf("headend entry for %q: %w", in.GetTriggerPrefix(), err)
 	}
+	if limit := bpf.MaxHeadendSegments(declared); len(segments) > limit {
+		return "", nil, fmt.Errorf("headend entry for %q declares %d segments, limit %d for mode %d",
+			in.GetTriggerPrefix(), len(segments), limit, declared)
+	}
 	mode := uint8(declared)
 	entry := &bpf.HeadendEntry{
 		Mode:        mode,
@@ -223,8 +227,8 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 		if err != nil {
 			return "", nil, fmt.Errorf("segment %d of %q: %w", i, in.GetTriggerPrefix(), err)
 		}
-		if !addr.Is6() {
-			return "", nil, fmt.Errorf("segment %d of %q is not IPv6", i, in.GetTriggerPrefix())
+		if !bpf.IsSRv6NodeAddr(addr) {
+			return "", nil, fmt.Errorf("segment %d of %q (%s) is not an IPv6 node address", i, in.GetTriggerPrefix(), s)
 		}
 		entry.Segments[i] = addr.As16()
 	}
@@ -248,8 +252,14 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 		return "", nil, fmt.Errorf("headend entry for %q has no source address and the daemon has no encap source to lend it",
 			in.GetTriggerPrefix())
 	}
+	// Only a mode that writes the source into the packet needs it to name
+	// a node; H.Insert keeps the packet's own and F-TEID takes the
+	// session's, so a placeholder there passes as it always did.
 	if !src.Is6() {
 		return "", nil, fmt.Errorf("source address of %q is not IPv6", in.GetTriggerPrefix())
+	}
+	if bpf.HeadendModeReadsSrc(declared) && !bpf.IsSRv6NodeAddr(src) {
+		return "", nil, fmt.Errorf("source address of %q is not an IPv6 node address", in.GetTriggerPrefix())
 	}
 	entry.SrcAddr = src.As16()
 	return trigger, entry, nil
@@ -257,24 +267,22 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 
 // validateHeadendMode refuses a mode the data plane has nothing behind.
 //
-// The mode indexes the headend PROG_ARRAY, so a number outside what is
-// there is an entry that looks installed and tail-calls into an empty
-// slot: the packet is dropped and nothing says why. A plugin may name one
-// of vinbero's own behaviors -- ordinary encapsulation is the common case
-// -- or one of the slots reserved for plugins, where its own data-plane
-// half lives. Anything else is a mistake worth refusing at the boundary.
+// The mode indexes the headend PROG_ARRAY of the family, so a number
+// outside what is there is an entry that looks installed and tail-calls
+// into an empty slot: the packet goes on unencapsulated and nothing says
+// why. A plugin may name one of vinbero's own behaviors of that family --
+// ordinary encapsulation is the common case -- or one of the slots
+// reserved for plugins, where its own data-plane half lives. Anything
+// else, H.Insert on IPv4 or an L2 mode among them, is a mistake worth
+// refusing at the boundary.
 func validateHeadendMode(mode uint32, af AddressFamily) error {
-	if _, known := v1.Srv6HeadendBehavior_name[int32(mode)]; known &&
-		mode != uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_UNSPECIFIED) {
-		return nil
-	}
 	mapType := bpf.MapTypeHeadendV4
 	if af == AFv6 {
 		mapType = bpf.MapTypeHeadendV6
 	}
-	if err := bpf.ValidatePluginSlot(mapType, mode); err != nil {
-		return fmt.Errorf("mode %d is neither a behavior vinbero implements nor a headend plugin slot: %w",
-			mode, err)
+	if err := bpf.ValidateHeadendMode(mapType, mode); err != nil {
+		return fmt.Errorf("mode %d is neither a behavior vinbero implements for %s nor a headend plugin slot: %w",
+			mode, mapType, err)
 	}
 	return nil
 }

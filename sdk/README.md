@@ -36,8 +36,10 @@ See [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) for a l
 ## Return contract
 
 Plugins either return through `tailcall_epilogue(ctx, action)` (leaf) or
-`bpf_tail_call` into one of the vinbero PROG_ARRAYs (handoff). The
-server validator rejects ELFs that satisfy neither.
+`bpf_tail_call` into one of the vinbero PROG_ARRAYs `sid_endpoint_progs`,
+`headend_v4_progs`, `headend_v6_progs` and `headend_l2_progs` (handoff;
+`service_return_progs` is not one of them). The server validator rejects ELFs
+that satisfy neither.
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns

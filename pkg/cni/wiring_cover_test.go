@@ -148,8 +148,7 @@ func TestAddRollbackEachStep(t *testing.T) {
 			if !slices.Contains(r.calls, "ipam-del host-local") {
 				t.Errorf("address not released: %v", r.calls)
 			}
-			if slices.ContainsFunc(r.calls, func(c string) bool { return strings.HasPrefix(c, "veth ") }) &&
-				!slices.Contains(r.calls, "veth-del "+host) {
+			if r.links[host] {
 				t.Errorf("veth created but not deleted: %v", r.calls)
 			}
 			if slices.Contains(r.calls, "rpc ac-add tenant-a "+host) &&
@@ -192,7 +191,7 @@ func resultWithIPs(cidrs ...string) *current.Result {
 }
 
 // An IPAM result the plugin cannot use fails the ADD and releases the lease
-// IPAM just handed out.
+// IPAM just handed out. A failed IPAM ADD may have written one too.
 func TestAddReleasesTheLeaseOnABadIPAMResult(t *testing.T) {
 	_, defaultRoute, _ := net.ParseCIDR("0.0.0.0/0")
 	badResult := resultWithIPs("10.1.2.3/16")
@@ -208,7 +207,8 @@ func TestAddReleasesTheLeaseOnABadIPAMResult(t *testing.T) {
 		{"IPv6 only", resultWithIPs("fd00::1/64"), nil, "only IPv4", true},
 		{"two addresses", resultWithIPs("10.0.0.1/24", "10.0.0.2/24"), nil, "more than one IPv4", true},
 		{"default route", badResult, nil, "default route", true},
-		{"IPAM ADD fails", nil, errors.New("pool exhausted"), "ipam host-local: pool exhausted", false},
+		{"IPAM ADD fails", nil, errors.New("pool exhausted"), "ipam host-local: pool exhausted", true},
+		{"IPAM is not installed", nil, errIPAMNotRun, "did not run", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, r, dir := newTestPlugin(t, "10.100.1.5/24")

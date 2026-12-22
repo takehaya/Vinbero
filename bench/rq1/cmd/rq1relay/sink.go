@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"connectrpc.com/connect"
@@ -69,8 +70,12 @@ func rpcApply(client vinberov1connect.Headendv4ServiceClient, source string, sta
 			if err != nil {
 				return fmt.Errorf("withdraw %v: %w", deletes, err)
 			}
-			if len(resp.Msg.Errors) != 0 {
-				return fmt.Errorf("withdraw %v: %v", deletes, resp.Msg.Errors)
+			// A prefix advertised and withdrawn within one batch was never
+			// installed, so its withdrawal finds no entry.
+			for _, e := range resp.Msg.Errors {
+				if !strings.HasPrefix(e.Reason, v1.ReasonNotFound) {
+					return fmt.Errorf("withdraw %v: %v", deletes, resp.Msg.Errors)
+				}
 			}
 		}
 		if len(creates) == 0 {

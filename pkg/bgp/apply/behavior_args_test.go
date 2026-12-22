@@ -142,3 +142,78 @@ func TestReplayEVPN_IgnoresArgumentSIDOfUnknownBehavior(t *testing.T) {
 		t.Error("the replay installed the MAC")
 	}
 }
+
+// EVPN RT5 and IRB RT2 L3 Service SIDs are also subject to the RFC 9252
+// Sec. 3.2.1 unknown-behavior-with-argument rule, independently of any L2
+// Service SID on the same RT2 route.
+func TestApplier_EVPNRT5AndIRBL3_IgnoresArgumentSIDOfUnknownBehavior(t *testing.T) {
+	st := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 16}
+
+	t.Run("IRB RT2 with known L2 and unknown L3 clears only L3 SID", func(t *testing.T) {
+		a := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+			WithBuiltinEndpointBehaviors([]uint16{testEndDT4}))
+		got := a.ignoreArgumentSIDOfUnknownBehavior(bgp.RouteEvent{
+			Family:           bgp.FamilyEVPN,
+			EndpointBehavior: testEndDT4,
+			EVPN: &bgp.EVPNRoute{
+				Type:               bgp.EVPNRouteTypeMACIP,
+				SRv6SID:            testVPNArgSID,
+				SIDStructure:       st,
+				RemoteSrc:          "fd00:1:1::",
+				L3SRv6SID:          testVPNArgSIDNext,
+				L3SIDStructure:     st,
+				L3EndpointBehavior: testUnknownBehav,
+			},
+		})
+		if got.EVPN.SRv6SID != testVPNArgSID {
+			t.Errorf("known L2 SID cleared: got %q, want %q", got.EVPN.SRv6SID, testVPNArgSID)
+		}
+		if got.EVPN.L3SRv6SID != "" || got.EVPN.L3EndpointBehavior != 0 {
+			t.Errorf("unknown L3 SID kept: %+v", got.EVPN)
+		}
+	})
+
+	t.Run("RT5 unknown behavior with argument is ignored on Apply and ReplayEVPN", func(t *testing.T) {
+		fh := newFakeHeadend()
+		bindings := vrfbgp.NewManager()
+		if err := bindings.Bind(vrfbgp.Binding{
+			VRFName: "vrf100",
+			Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+				bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionImport}}},
+			},
+		}); err != nil {
+			t.Fatalf("bind: %v", err)
+		}
+		a := NewApplier(fh, testLocatorManager(t), bindings, &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+			WithBuiltinEndpointBehaviors([]uint16{testEndDT4}))
+		rt5 := evpnRT5Event(testVPNPrefix, "65000:100", testVPNArgSID, "2001:db8::1", []string{"65000:100"}, false)
+		rt5.EndpointBehavior = testUnknownBehav
+		rt5.EVPN.L3SIDStructure = st
+		rt5.EVPN.L3EndpointBehavior = testUnknownBehav
+		a.Apply(rt5)
+		if len(fh.v4created) != 0 {
+			t.Fatalf("Apply installed RT5 with unknown behavior+arg: %v", fh.v4created)
+		}
+		if err := a.ReplayEVPN(func(h bgp.RouteHandler) error { h(rt5); return nil }); err != nil {
+			t.Fatalf("ReplayEVPN: %v", err)
+		}
+		if len(fh.v4created) != 0 {
+			t.Fatalf("ReplayEVPN installed RT5 with unknown behavior+arg: %v", fh.v4created)
+		}
+
+		// Known behavior installs, and re-advertising the same route with an
+		// unknown behavior + argument removes it.
+		known := evpnRT5Event(testVPNPrefix, "65000:100", testVPNArgSID, "2001:db8::1", []string{"65000:100"}, false)
+		known.EndpointBehavior = testEndDT4
+		known.EVPN.L3SIDStructure = st
+		known.EVPN.L3EndpointBehavior = testEndDT4
+		a.Apply(known)
+		if len(fh.v4created) != 1 {
+			t.Fatalf("known RT5 installed %v, want 1 entry", fh.v4created)
+		}
+		a.Apply(rt5)
+		if len(fh.v4deleted) != 1 {
+			t.Fatalf("re-advertised RT5 deleted %v, want earlier entry removed", fh.v4deleted)
+		}
+	})
+}

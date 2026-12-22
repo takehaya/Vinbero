@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,15 @@ var outageProbe = time.Second
 // gone without a DEL (sweepOrphans). Tests change it.
 var sweepInterval = 10 * time.Second
 
+// sweepBudget bounds one sweep, its IPAM DELs and vinberod calls included:
+// the command that sweeps has done its own work, and its runtime still waits
+// for the result. What is left waits for the next sweep. Tests shorten it.
+var sweepBudget = 5 * time.Second
+
+// sweepAsk bounds the vinberod calls of one record in a sweep. Tests shorten
+// it.
+var sweepAsk = 2 * time.Second
+
 const (
 	// unreachableMarker holds when the current vinberod outage began and
 	// when vinberod was last found unreachable, as two Unix times in
@@ -62,7 +72,7 @@ func warnf(format string, args ...any) {
 // ADD, an RPC that hung) must not end the outage.
 func (s *Store) unreachableSince(tried, now time.Time) time.Time {
 	start := tried
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if ongoing, ok := s.ongoingOutage(now); ok {
 			start = ongoing
 		}
@@ -108,7 +118,7 @@ func (s *Store) outageContext(ctx context.Context, t time.Time) (context.Context
 // stillUnreachable records that vinberod was unreachable at t, in the
 // outage unreachableSince began.
 func (s *Store) stillUnreachable(t time.Time) {
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if start, _, ok := s.readOutage(); ok && !start.After(t) {
 			s.writeOutage(start, t)
 		}
@@ -132,8 +142,8 @@ func (s *Store) readOutage() (start, last time.Time, ok bool) {
 }
 
 // writeOutage replaces the marker in one rename, so a command reading it
-// without the node lock (ongoingOutage) sees the old or the new content.
-// Callers hold the node lock.
+// without the marker lock (ongoingOutage) sees the old or the new content.
+// Callers hold the marker lock.
 func (s *Store) writeOutage(start, last time.Time) {
 	p := filepath.Join(s.Dir, unreachableMarker)
 	tmp := p + ".tmp"
@@ -155,7 +165,7 @@ func (s *Store) reachable(since time.Time) {
 	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if _, last, ok := s.readOutage(); ok && last.After(since) {
 			return nil
 		}
@@ -171,7 +181,7 @@ func (s *Store) reachable(since time.Time) {
 
 // sweepDue reports whether the last sweep is interval or more before t (or
 // after t: the clock was set back), and if so records t as this sweep's
-// time. Concurrent commands agree under the node lock, so one of them
+// time. Concurrent commands agree under the marker lock, so one of them
 // sweeps. Without a due sweep (the common case) it takes no lock.
 func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
 	p := filepath.Join(s.Dir, sweptMarker)
@@ -183,7 +193,7 @@ func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
 		return false
 	}
 	due := false
-	err := s.withNodeLock(func() error {
+	err := s.withMarkerLock(func() error {
 		if recent() {
 			return nil
 		}
@@ -200,8 +210,11 @@ func (s *Store) sweepDue(t time.Time, interval time.Duration) bool {
 	return due
 }
 
-// List returns the records in the directory. A file that does not decode,
-// or is not named after the attachment it records, is skipped.
+// List returns the records in the directory. A file that cannot be read,
+// does not decode, or is not named after the attachment it records, is
+// skipped with a warning: the sweep cannot undo it. Its pod's DEL undoes an
+// attachment whose file does not decode, or records another one, as one
+// without a record, and fails on a file it cannot read.
 func (s *Store) List() ([]Attachment, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
@@ -213,18 +226,37 @@ func (s *Store) List() ([]Attachment, error) {
 		if !e.Type().IsRegular() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.Dir, name))
+		a, err := s.readListed(name)
 		if err != nil {
-			continue
-		}
-		var a Attachment
-		if json.Unmarshal(data, &a) != nil || checkKey(a.ContainerID, a.IfName) != nil ||
-			s.path(a.ContainerID, a.IfName) != filepath.Join(s.Dir, name) {
+			warnf("sweep skips %s: %v", filepath.Join(s.Dir, name), err)
 			continue
 		}
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// readListed reads the record file name of the directory, which must be
+// named after the attachment it records.
+func (s *Store) readListed(name string) (Attachment, error) {
+	data, err := os.ReadFile(filepath.Join(s.Dir, name))
+	if err != nil {
+		return Attachment{}, err
+	}
+	var a Attachment
+	if err := json.Unmarshal(data, &a); err != nil {
+		return Attachment{}, fmt.Errorf("%w: %v", errCorruptRecord, err)
+	}
+	if err := checkKey(a.ContainerID, a.IfName); err != nil {
+		return Attachment{}, err
+	}
+	if s.path(a.ContainerID, a.IfName) != filepath.Join(s.Dir, name) {
+		return Attachment{}, fmt.Errorf("records container %s interface %s, not the attachment the file is named after", a.ContainerID, a.IfName)
+	}
+	if err := a.checkNames(a.ContainerID, a.IfName); err != nil {
+		return Attachment{}, err
+	}
+	return a, nil
 }
 
 // vethMayGoFirst reports whether the veth and the address may go before
@@ -234,6 +266,12 @@ func (s *Store) List() ([]Attachment, error) {
 // record of an older plugin (no Conf) keeps the veth until the AC is gone.
 func (a Attachment) vethMayGoFirst() bool {
 	return len(a.Conf) > 0 && !a.DaemonKeepsAC
+}
+
+// needsDaemon reports whether undoing the attachment, whose veth is gone,
+// needs vinberod's answer.
+func (a Attachment) needsDaemon() bool {
+	return !a.neverWired() && (a.isL2() || !a.vethMayGoFirst())
 }
 
 // releaseVethAndAddress deletes the veth and then releases the address. A
@@ -265,13 +303,18 @@ func releaseDaemon(ctx context.Context, daemon Daemon, a Attachment) (detachErr,
 // record stays for a retry, as for any failed step. errs are the errors of
 // the steps before. It reports whether vinberod never answered.
 func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store *Store, a Attachment, u undo, started time.Time, daemonErr error, errs []error) (bool, error) {
-	since := store.unreachableSince(started, time.Now())
+	since := started
+	if u.asks() {
+		since = store.unreachableSince(started, time.Now())
+	}
 	errs = append(errs, p.releaseVethAndAddress(ctx, a, u))
 	if err := errors.Join(errs...); err != nil {
 		// The outage goes on for the commands after this one, however
 		// long the deletions took.
-		store.stillUnreachable(time.Now())
-		return false, err
+		if u.asks() {
+			store.stillUnreachable(time.Now())
+		}
+		return false, errors.Join(err, daemonErr)
 	}
 	err, tried := daemonErr, started
 	if u.wait {
@@ -284,7 +327,9 @@ func (p *Plugin) teardownWithoutDaemon(ctx context.Context, daemon Daemon, store
 		store.reachable(tried) // vinberod answered: the outage is over
 		return false, err
 	default:
-		store.stillUnreachable(time.Now())
+		if u.asks() {
+			store.stillUnreachable(time.Now())
+		}
 		warnf("vinberod did not answer; container %s interface %s is undone without it, and vinberod removes the AC of %s once it finds the veth gone: %v",
 			a.ContainerID, a.IfName, a.HostVeth, err)
 	}
@@ -319,9 +364,17 @@ func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline ti
 // writing its record and creating its veth among them, is left to that
 // command. The command's own attachment (selfID, selfIf) is the command's
 // to undo, and a record of an older plugin has no network configuration to
-// release its address with; both are left alone. It returns how many it
-// undid.
+// release its address with; both are left alone.
+//
+// A sweep ends after sweepBudget. Each record gives vinberod sweepAsk to
+// answer; once it did not, the rest of the sweep does not ask it again
+// (undo.ask) and leaves the records that need its answer to the next
+// one. The sweep starts at a random record, so one that uses up the budget
+// every time does not keep the others from being undone. It returns how
+// many it undid.
 func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf string) int {
+	ctx, cancel := context.WithTimeout(ctx, sweepBudget)
+	defer cancel()
 	if !store.sweepDue(time.Now(), sweepInterval) {
 		return 0
 	}
@@ -335,15 +388,26 @@ func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf 
 		warnf("sweep %s: %v", store.Dir, err)
 		return 0
 	}
-	n := 0
+	rand.Shuffle(len(recs), func(i, j int) { recs[i], recs[j] = recs[j], recs[i] })
+	n, ask := 0, sweepAsk
 	for _, a := range recs {
+		if ctx.Err() != nil {
+			warnf("sweep %s: out of time, the rest is left to the next sweep", store.Dir)
+			break
+		}
 		if (a.ContainerID == selfID && a.IfName == selfIf) || len(a.Conf) == 0 || a.HostVeth == "" {
 			continue
 		}
 		if _, ok := links[a.HostVeth]; ok {
 			continue
 		}
-		undone, err := p.sweepOne(ctx, store, a.ContainerID, a.IfName)
+		if ask < 0 && a.needsDaemon() {
+			continue
+		}
+		undone, unreachable, err := p.sweepOne(ctx, store, a.ContainerID, a.IfName, ask)
+		if unreachable {
+			ask = -1
+		}
 		if err != nil {
 			warnf("undo container %s interface %s, whose veth %s is gone: %v", a.ContainerID, a.IfName, a.HostVeth, err)
 			continue
@@ -358,42 +422,48 @@ func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf 
 // sweepOne undoes one candidate of the sweep under its attachment lock, if
 // no command holds that lock, and if the record is still there and its
 // host veth still gone once the lock is held. It reports whether it undid
-// it.
-func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName string) (bool, error) {
+// it, and whether vinberod did not answer (ask: undo.ask).
+func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName string, ask time.Duration) (undone, unreachable bool, err error) {
 	lock, err := store.tryLockAttachment(containerID, ifName)
 	if errors.Is(err, errLockBusy) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer store.releaseAttachment(lock, containerID, ifName)
 	a, ok, err := store.Get(containerID, ifName)
 	if err != nil || !ok || len(a.Conf) == 0 {
-		return false, err
+		return false, false, err
 	}
 	links, err := p.Net.HostLinks()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if _, ok := links[a.HostVeth]; ok {
-		return false, nil
+		return false, false, nil
 	}
-	return true, p.undoOrphan(ctx, store, a)
+	unreachable, err = p.undoOrphan(withHeldLock(ctx, lock), store, a, ask)
+	return true, unreachable, err
 }
 
 // undoOrphan undoes an attachment with the network configuration and
 // CNI_ARGS its ADD recorded, as its DEL would have, without waiting for an
-// unreachable vinberod.
-func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment) error {
-	conf, err := ParseConf(a.Conf)
+// unreachable vinberod, and reports whether it was.
+func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment, ask time.Duration) (bool, error) {
+	conf, err := ParseTeardownConf(a.Conf)
 	if err != nil {
-		return fmt.Errorf("recorded network configuration: %w", err)
+		return false, fmt.Errorf("recorded network configuration: %w", err)
 	}
-	_, err = p.teardown(ctx, p.Daemon(conf.Server), store, a, undo{
+	u := undo{
 		ipamType: conf.IPAM.Type,
 		conf:     a.Conf,
+		ask:      ask,
 		owner:    Owner{ContainerID: a.ContainerID, IfName: a.IfName, Args: a.CNIArgs},
-	})
-	return err
+	}
+	if err := u.check(); err != nil {
+		return false, fmt.Errorf("recorded network configuration: %w", err)
+	}
+	unreachable, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, u)
+	return unreachable || daemonUnreachable(err), err
 }

@@ -112,9 +112,9 @@ func teidToAddr(teid uint32) netip.Addr {
 // their BGP next-hop tracking, which makes a receiving MUP-GW drop the DSD as
 // NEXT_HOP_UNREACHABLE.
 func mupPrefixSID(sidStr string, behavior gobgppkt.SRBehavior, st bgp.SIDStructure) (gobgppkt.PathAttributeInterface, error) {
-	sid, err := netip.ParseAddr(sidStr)
-	if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
-		return nil, fmt.Errorf("MUP SID must be a usable IPv6 SID: %q", sidStr)
+	sid, err := bgp.ValidateSRv6SID(sidStr)
+	if err != nil {
+		return nil, fmt.Errorf("MUP route: %w", err)
 	}
 	var subSubs []gobgppkt.PrefixSIDTLVInterface
 	if !st.IsZero() {
@@ -174,9 +174,9 @@ func mupFinishPath(nlri *gobgppkt.MUPNLRI, r bgp.MUPRoute, withSegmentID bool, s
 		}
 		attrs = append(attrs, psid)
 	}
-	nh, err := netip.ParseAddr(r.NextHop)
+	nh, err := bgp.ValidateNextHop(r.NextHop)
 	if err != nil {
-		return nil, fmt.Errorf("parse nexthop %q: %w", r.NextHop, err)
+		return nil, fmt.Errorf("next hop %w", err)
 	}
 	// The NLRI constructor set the AFI from the route's address family; the
 	// MP_REACH family and the Path family must match it (RF_MUP_IPv4 vs IPv6).

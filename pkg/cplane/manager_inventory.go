@@ -54,19 +54,10 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if err := ops.Flush(); err != nil {
 		return fmt.Errorf("cplane: flush unrestored plugin %q: %w", name, err)
 	}
+	m.ownerFlushed(name)
 	if err := m.store.Remove(name); err != nil {
 		return err
 	}
-	if ds, ok := m.source.(delegationSource); ok {
-		ds.SetDelegation(name, nil)
-		if r, ok := m.source.(BuiltinClaimRefresher); ok {
-			r.RefreshBuiltinClaims()
-		}
-	}
-	// Refresh while the plugin's behaviors are still claimed, as for running plugins.
-	if m.claims != nil {
-		m.claims.Release(name)
-	}
-	m.clearUnrestored(name)
+	m.releaseReservations(name, true)
 	return nil
 }

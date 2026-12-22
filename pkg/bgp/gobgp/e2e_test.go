@@ -21,7 +21,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
-	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -140,7 +139,7 @@ func setupVPNv4Receive(t *testing.T) e2eReceive {
 		t.Fatalf("locator Add: %v", err)
 	}
 	applier := apply.NewApplier(mapOps, locMgr, vrfbgp.NewManager(),
-		fib.NewKernelInjector(), "LOC1", 65002, zap.NewNop())
+		noFIB{}, "LOC1", 65002, zap.NewNop())
 
 	// --- Vinbero PE (PE2): gobgp.Session, the code under test ---
 	pe2 := gobgp.NewSession(zap.NewNop())

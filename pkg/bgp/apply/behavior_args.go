@@ -41,37 +41,66 @@ func (a *Applier) recognizesBehavior(b uint16) bool {
 // earlier path the route installed is removed). The route is copied: the
 // event's route is shared with other consumers.
 func (a *Applier) ignoreArgumentSIDOfUnknownBehavior(ev bgp.RouteEvent) bgp.RouteEvent {
-	if ev.IsWithdraw || a.recognizesBehavior(ev.EndpointBehavior) {
+	if ev.IsWithdraw {
+		return ev
+	}
+	if ev.EVPN != nil {
+		return a.ignoreEVPNArgumentSIDOfUnknownBehavior(ev)
+	}
+	if a.recognizesBehavior(ev.EndpointBehavior) {
 		return ev
 	}
 	switch {
 	case ev.VPN != nil && ev.VPN.SIDStructure.ArgumentLen != 0:
 		vr := *ev.VPN
-		a.logIgnoredArgumentSID(ev, vr.SRv6SID, vr.SIDStructure)
+		a.logIgnoredArgumentSID(ev, vr.SRv6SID, ev.EndpointBehavior, vr.SIDStructure)
 		vr.SRv6SID, vr.SIDStructure = "", bgp.SIDStructure{}
 		ev.VPN = &vr
-	case ev.EVPN != nil && ev.EVPN.SIDStructure.ArgumentLen != 0:
-		r := *ev.EVPN
-		a.logIgnoredArgumentSID(ev, r.SRv6SID, r.SIDStructure)
-		r.SRv6SID, r.SIDStructure, r.RemoteSrc = "", bgp.SIDStructure{}, ""
-		ev.EVPN = &r
 	case ev.MUP != nil && ev.MUP.SIDStructure.ArgumentLen != 0 && !mupDownlinkSID(ev.MUP):
 		r := *ev.MUP
-		a.logIgnoredArgumentSID(ev, r.SRv6SID, r.SIDStructure)
+		a.logIgnoredArgumentSID(ev, r.SRv6SID, ev.EndpointBehavior, r.SIDStructure)
 		r.SRv6SID, r.SIDStructure, r.EndpointBehavior = "", bgp.SIDStructure{}, 0
 		ev.MUP = &r
 	}
 	return ev
 }
 
-func (a *Applier) logIgnoredArgumentSID(ev bgp.RouteEvent, sid string, st bgp.SIDStructure) {
+// ignoreEVPNArgumentSIDOfUnknownBehavior applies the unknown-behavior-with-
+// argument rule independently to an EVPN route's L2 Service SID (RT1/RT2/RT3)
+// and L3 Service SID (RT5 and IRB RT2): an IRB RT2 can carry both TLVs with
+// different behaviors, so recognizing one must not bypass checking the other.
+func (a *Applier) ignoreEVPNArgumentSIDOfUnknownBehavior(ev bgp.RouteEvent) bgp.RouteEvent {
+	r := *ev.EVPN
+	changed := false
+	if r.SIDStructure.ArgumentLen != 0 && !a.recognizesBehavior(ev.EndpointBehavior) {
+		a.logIgnoredArgumentSID(ev, r.SRv6SID, ev.EndpointBehavior, r.SIDStructure)
+		r.SRv6SID, r.SIDStructure, r.RemoteSrc = "", bgp.SIDStructure{}, ""
+		changed = true
+	}
+	l3Behavior := r.L3EndpointBehavior
+	if l3Behavior == 0 && r.Type == bgp.EVPNRouteTypeIPPrefix {
+		l3Behavior = ev.EndpointBehavior
+	}
+	if r.L3SIDStructure.ArgumentLen != 0 && !a.recognizesBehavior(l3Behavior) {
+		a.logIgnoredArgumentSID(ev, r.L3SRv6SID, l3Behavior, r.L3SIDStructure)
+		r.L3SRv6SID, r.L3SIDStructure, r.L3EndpointBehavior = "", bgp.SIDStructure{}, 0
+		changed = true
+	}
+	if !changed {
+		return ev
+	}
+	ev.EVPN = &r
+	return ev
+}
+
+func (a *Applier) logIgnoredArgumentSID(ev bgp.RouteEvent, sid string, behavior uint16, st bgp.SIDStructure) {
 	log := a.logger.Warn
 	if a.replaying.Load() {
 		log = a.logger.Debug
 	}
 	log("ignoring an SRv6 SID with an argument and an unrecognized endpoint behavior",
 		zap.String("family", string(ev.Family)), zap.String("sid", sid),
-		zap.Uint16("endpoint_behavior", ev.EndpointBehavior), zap.Uint8("argument_len", st.ArgumentLen))
+		zap.Uint16("endpoint_behavior", behavior), zap.Uint8("argument_len", st.ArgumentLen))
 }
 
 // mupDownlinkSID reports whether r's SID is a downlink one: an ISD's, or a

@@ -24,14 +24,14 @@ static __always_inline int svc_fwd_l3_out(
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     eth->h_proto = (inner_type == SVC_INNER_IPV4) ? bpf_htons(ETH_P_IP)
                                                   : bpf_htons(ETH_P_IPV6);
 
     if (aux->service.flags & SVC_AUX_F_STATIC_MAC) {
         if (aux->service.iface_out == 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         __builtin_memcpy(eth->h_dest, aux->service.dmac, ETH_ALEN);
         __builtin_memcpy(eth->h_source, aux->service.smac, ETH_ALEN);
         return xdp_redirect_dev(aux->service.iface_out);
@@ -44,12 +44,12 @@ static __always_inline int svc_fwd_l3_out(
     if (inner_type == SVC_INNER_IPV4) {
         struct iphdr *iph = (void *)(eth + 1);
         if ((void *)(iph + 1) > data_end)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         return decap_fib_forward_neigh_only_v4(ctx, eth, iph, ctx->ingress_ifindex);
     }
     struct ipv6hdr *inner_ip6h = (void *)(eth + 1);
     if ((void *)(inner_ip6h + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
     return decap_fib_forward_neigh_only_v6(ctx, eth, inner_ip6h, ctx->ingress_ifindex);
 }
 
@@ -65,21 +65,21 @@ static __always_inline int process_end_as(
     __u16 l3_offset)
 {
     if (!aux)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     if (aux->service.inner_type == SVC_INNER_ETHERNET) {
         if (srh->nexthdr != IPPROTO_ETHERNET)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         if (aux->service.iface_out == 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         int strip_len = calc_decap_strip_len(srh, l3_offset);
         if (bpf_xdp_adjust_head(ctx, strip_len))
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
         struct ethhdr *inner_eth = data;
         if ((void *)(inner_eth + 1) > data_end)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         return xdp_redirect_dev(aux->service.iface_out);
     }
 
@@ -88,15 +88,15 @@ static __always_inline int process_end_as(
     // decap chain (each branch inlines its own fully-constant copy).
     if (aux->service.inner_type == SVC_INNER_IPV4) {
         if (srv6_decap(ctx, srh, IPPROTO_IPIP, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         return svc_fwd_l3_out(ctx, aux, SVC_INNER_IPV4);
     }
     if (aux->service.inner_type == SVC_INNER_IPV6) {
         if (srv6_decap(ctx, srh, IPPROTO_IPV6, l3_offset) != 0)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         return svc_fwd_l3_out(ctx, aux, SVC_INNER_IPV6);
     }
-    return XDP_DROP;
+    return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 }
 
 // The reduced-encap (no SRH) forward path lives directly in the
@@ -305,30 +305,22 @@ static __always_inline int process_end_ad(
     __u16 l3_offset)
 {
     if (!aux)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     struct endpoint_ctx ectx;
     int ret = endpoint_init(&ectx, ctx, ip6h, srh, entry, l3_offset);
     if (ret != 0)
-        return XDP_DROP; // SL == 0 (-1) or malformed SL (-2)
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
-    // The dynamic cache stores the outer IPv6 + SRH verbatim and replays it,
-    // so End.AD only supports a segments-only SRH. hdrlen counts 8-byte
-    // units; a segments-only header is exactly (first_segment + 1) segments
-    // of 16 bytes = (first_segment + 1) * 2 units. Any other value means a
-    // TLV or padding is present (a 16-byte-aligned TLV would otherwise slip
-    // past the length guard in svc_ad_cache_seed) — reject it here, before
-    // endpoint_update_da mutates the header, so such chains drop cleanly
-    // instead of being cached as an unreplayable shape.
     if (srh->hdrlen != (__u16)(srh->first_segment + 1) * 2)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     if (endpoint_update_da(&ectx) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     __u16 srh_len = 8 + ((__u16)srh->hdrlen * 8);
     if (svc_ad_cache_seed(ctx, aux, l3_offset, srh_len) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     // Delivery to the service is identical to End.AS from here on.
     return process_end_as(ctx, ip6h, srh, entry, aux, l3_offset);
@@ -353,29 +345,29 @@ static __always_inline int process_end_am(
     __u16 l3_offset)
 {
     if (!aux)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
     if (!(aux->service.flags & SVC_AUX_F_STATIC_MAC) ||
         aux->service.iface_out == 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
     if (srh->nexthdr == IPPROTO_ETHERNET)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     struct endpoint_ctx ectx;
     int ret = endpoint_init(&ectx, ctx, ip6h, srh, entry, l3_offset);
     if (ret != 0)
-        return XDP_DROP; // SL == 0 (the draft drops) or malformed SL
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     // Masquerade: SL consumed, DA = Segment List[0] (the final segment).
     srh->segments_left = ectx.new_sl;
     void *seg_base = (void *)srh + 8;
     if (copy_segment_by_index(&ip6h->daddr, seg_base, ectx.data_end, 0) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
     __builtin_memcpy(eth->h_dest, aux->service.dmac, ETH_ALEN);
     __builtin_memcpy(eth->h_source, aux->service.smac, ETH_ALEN);
     return xdp_redirect_dev(aux->service.iface_out);

@@ -132,16 +132,29 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 			ev.Opaque = decodeOpaqueRoute(p, fam)
 		}
 	}
-	tlvType := gobgppkt.TLVTypeSRv6L3Service
-	if fam == bgp.FamilyEVPN {
-		tlvType = gobgppkt.TLVTypeSRv6L2Service
-	}
-	label := pathServiceLabel(p)
+	label, tlvType := prefixSIDDecodeParams(p, fam)
 	ev.EndpointBehavior = decodeEndpointBehavior(p.Attrs, label, tlvType)
 	ev.UnknownAttrs = decodeUnknownAttrs(p.Attrs)
 	ev.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, label, tlvType)
 	ev.LargeCommunities = decodeLargeCommunities(p.Attrs)
 	return ev, true
+}
+
+// prefixSIDDecodeParams chooses the SRv6 Service TLV type and transposition
+// label for p. EVPN RT5 (IP Prefix) carries an SRv6 L3 Service TLV with
+// transposition in rt5.Label (RFC 9252 §6.5); all other EVPN route types use
+// SRv6 L2 Service TLVs with their route-type-specific 24-bit label field.
+func prefixSIDDecodeParams(p *apiutil.Path, fam bgp.Family) (serviceLabel, gobgppkt.TLVType) {
+	label := pathServiceLabel(p)
+	if fam != bgp.FamilyEVPN {
+		return label, gobgppkt.TLVTypeSRv6L3Service
+	}
+	if nlri, ok := p.Nlri.(*gobgppkt.EVPNNLRI); ok {
+		if _, ok := nlri.RouteTypeData.(*gobgppkt.EVPNIPPrefixRoute); ok {
+			return label, gobgppkt.TLVTypeSRv6L3Service
+		}
+	}
+	return label, gobgppkt.TLVTypeSRv6L2Service
 }
 
 // decodeEndpointBehavior returns the SRv6 Endpoint Behavior codepoint of

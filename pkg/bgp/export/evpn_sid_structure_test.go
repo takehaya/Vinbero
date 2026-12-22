@@ -56,7 +56,7 @@ func TestEnableBDWarnsWhenTheSourceLocatorDiffers(t *testing.T) {
 
 	e.SetSourceLocator("SRC")
 	b := evpnTestBinding()
-	b.MaxPrefixes = 7 // force a re-enable
+	b.RD = "65000:101" // force a re-enable
 	if err := e.EnableBD(b, 100, 10); err != nil {
 		t.Fatalf("EnableBD: %v", err)
 	}

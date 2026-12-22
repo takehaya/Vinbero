@@ -127,11 +127,18 @@ jobs:
           VINBERO_CPLANE_PARITY=1 go test -race -run '^TestCDplaneMalformedConfigPreservesRunningInstance$' ./pkg/cplane
 
       # pkg/bpf's TestPluginSlotEquivalence compares these plugins with the
-      # built-in programs, and skips when their objects are missing.
+      # built-in programs, and TestPluginFlow_SameVerdictForOneELF parses a
+      # negative plugin many times. Both skip when their objects are missing.
       - name: Build the plugin slot fixtures
         run: |
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
+          make -C sdk/examples/plugin-counter-evil BPF_CLANG=clang-18
+
+      # pkg/completion presses TAB in bash, with and without this package, and in
+      # zsh, on a pseudo-terminal. It skips what is missing.
+      - name: Install the shells for the completion tests
+        run: sudo apt-get install -y --no-install-recommends bash-completion zsh
 
       # The tests below run under sudo, and some build Go code themselves
       # (WASM guests) with the go on PATH. sudo resets PATH to its
