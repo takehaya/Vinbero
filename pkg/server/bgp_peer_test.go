@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -491,6 +492,54 @@ func TestBgpPeerServer_InterrogateRegressions(t *testing.T) {
 			},
 		})); err != nil {
 			t.Fatalf("TcpAoKeychainPut rotate valid key: %v", err)
+		}
+	}
+
+	// 4. Omitted families + add_paths_receive=true defaults to neighbor AF and activates ADD-PATH receive.
+	for _, tc := range []struct {
+		neighbor string
+		wantFam  string
+	}{
+		{"198.51.100.71", "ipv4_unicast"},
+		{"2001:db8::71", "ipv6_unicast"},
+	} {
+		addResp, err := httpSrv.BgpPeerServer().PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+			Peer: &v1.BgpPeerConfig{
+				Neighbor:        tc.neighbor,
+				PeerAsn:         65071,
+				AddPathsReceive: true,
+			},
+		}))
+		if err != nil {
+			t.Fatalf("PeerAdd(%s) omitted families: %v", tc.neighbor, err)
+		}
+		if !addResp.Msg.GetPeer().GetAddPathsReceive() {
+			t.Fatalf("PeerAdd(%s) AddPathsReceive = false, want true", tc.neighbor)
+		}
+		if !slices.Contains(addResp.Msg.GetPeer().GetFamilies(), tc.wantFam) {
+			t.Fatalf("PeerAdd(%s) families = %v, want %s", tc.neighbor, addResp.Msg.GetPeer().GetFamilies(), tc.wantFam)
+		}
+	}
+
+	// 5. hold_time_sec validation rejects 1, 2, >65535 and accepts 3 and 65535.
+	for _, badHold := range []uint32{1, 2, 65536, 65537} {
+		if _, err := httpSrv.BgpPeerServer().PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+			Peer: &v1.BgpPeerConfig{Neighbor: "198.51.100.72", PeerAsn: 65072, HoldTimeSec: badHold},
+		})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("PeerAdd(hold_time_sec=%d) code = %v, want InvalidArgument", badHold, connect.CodeOf(err))
+		}
+	}
+	for _, okCase := range []struct {
+		neighbor string
+		hold     uint32
+	}{
+		{"198.51.100.73", 3},
+		{"198.51.100.74", 65535},
+	} {
+		if _, err := httpSrv.BgpPeerServer().PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+			Peer: &v1.BgpPeerConfig{Neighbor: okCase.neighbor, PeerAsn: 65073, HoldTimeSec: okCase.hold},
+		})); err != nil {
+			t.Fatalf("PeerAdd(hold_time_sec=%d): %v", okCase.hold, err)
 		}
 	}
 }

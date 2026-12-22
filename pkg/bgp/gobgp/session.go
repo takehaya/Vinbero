@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"slices"
@@ -250,7 +251,19 @@ func (s *Session) Stop(ctx context.Context) error {
 }
 
 func withAPIPeer(p bgp.PeerConfig, fn func(*gobgpapi.Peer) error) error {
-	afiSafis, err := familiesToAfiSafis(p.Families, p.AddPathsReceive)
+	p.Neighbor = canonicalPeerAddr(p.Neighbor)
+	if p.HoldTimeSec != 0 && (p.HoldTimeSec < 3 || p.HoldTimeSec > math.MaxUint16) {
+		return fmt.Errorf("hold_time_sec %d out of range (must be 0 or 3..65535)", p.HoldTimeSec)
+	}
+	families := p.Families
+	if len(families) == 0 && p.AddPathsReceive {
+		if addr, err := netip.ParseAddr(p.Neighbor); err == nil && addr.Unmap().Is4() {
+			families = []bgp.Family{bgp.FamilyIPv4Unicast}
+		} else {
+			families = []bgp.Family{bgp.FamilyIPv6Unicast}
+		}
+	}
+	afiSafis, err := familiesToAfiSafis(families, p.AddPathsReceive)
 	if err != nil {
 		return err
 	}
@@ -352,6 +365,7 @@ func (s *Session) ResetPeer(ctx context.Context, neighbor string, dir bgp.ResetD
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
+	neighbor = canonicalPeerAddr(neighbor)
 	req := &gobgpapi.ResetPeerRequest{
 		Address:       neighbor,
 		Communication: communication,
@@ -383,6 +397,7 @@ func (s *Session) EnablePeer(ctx context.Context, neighbor string) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
+	neighbor = canonicalPeerAddr(neighbor)
 	if err := srv.EnablePeer(ctx, &gobgpapi.EnablePeerRequest{Address: neighbor}); err != nil {
 		return fmt.Errorf("enable peer %s: %w", neighbor, err)
 	}
@@ -397,6 +412,7 @@ func (s *Session) DisablePeer(ctx context.Context, neighbor, communication strin
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
+	neighbor = canonicalPeerAddr(neighbor)
 	if err := srv.DisablePeer(ctx, &gobgpapi.DisablePeerRequest{
 		Address:       neighbor,
 		Communication: communication,
@@ -413,6 +429,7 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
+	neighbor = canonicalPeerAddr(neighbor)
 	if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: neighbor}); err != nil {
 		return fmt.Errorf("delete peer %s: %w", neighbor, err)
 	}
@@ -452,6 +469,7 @@ func (s *Session) GetPeer(ctx context.Context, neighbor string) (bgp.PeerStatus,
 	if srv == nil {
 		return bgp.PeerStatus{}, bgp.ErrSessionNotStarted
 	}
+	neighbor = canonicalPeerAddr(neighbor)
 	var (
 		found  bool
 		status bgp.PeerStatus

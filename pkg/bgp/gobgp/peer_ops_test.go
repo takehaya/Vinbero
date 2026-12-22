@@ -163,6 +163,31 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 		t.Fatalf("DeletePeer admin-down: %v", err)
 	}
 
+	// Non-canonical IPv6 lookup/lifecycle + omitted Families with AddPathsReceive=true.
+	if err := s1.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "2001:0db8::0002",
+		PeerASN:         65198,
+		AddPathsReceive: true,
+	}); err != nil {
+		t.Fatalf("AddPeer noncanonical IPv6: %v", err)
+	}
+	stV6, err := s1.GetPeer(ctx, "2001:0db8::0002")
+	if err != nil {
+		t.Fatalf("GetPeer noncanonical IPv6: %v", err)
+	}
+	if !stV6.AddPathsReceive {
+		t.Fatalf("omitted Families with AddPathsReceive=true got AddPathsReceive=false (families=%v)", stV6.Families)
+	}
+	if err := s1.DisablePeer(ctx, "2001:0db8::0002", ""); err != nil {
+		t.Fatalf("DisablePeer noncanonical IPv6: %v", err)
+	}
+	if err := s1.EnablePeer(ctx, "2001:0db8::0002"); err != nil {
+		t.Fatalf("EnablePeer noncanonical IPv6: %v", err)
+	}
+	if err := s1.DeletePeer(ctx, "2001:0db8::0002"); err != nil {
+		t.Fatalf("DeletePeer noncanonical IPv6: %v", err)
+	}
+
 	// PeerStatuses returns full slice without error.
 	all, err := s1.PeerStatuses(ctx)
 	if err != nil || len(all) != 1 {

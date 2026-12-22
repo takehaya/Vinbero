@@ -725,6 +725,9 @@ func peerConfigFromProto(in *v1.BgpPeerConfig) (bgp.PeerConfig, error) {
 	if err != nil {
 		return bgp.PeerConfig{}, err
 	}
+	if len(families) == 0 {
+		families = defaultFamiliesForNeighbor(neighbor)
+	}
 	peerAuth, err := peerAuthFromProto(in.GetAuth())
 	if err != nil {
 		return bgp.PeerConfig{}, fmt.Errorf("auth: %w", err)
@@ -734,6 +737,9 @@ func peerConfigFromProto(in *v1.BgpPeerConfig) (bgp.PeerConfig, error) {
 		return bgp.PeerConfig{}, fmt.Errorf("bfd: %w", err)
 	}
 	hold, keepalive, connectRetry := normalizePeerTimers(in.GetHoldTimeSec(), in.GetKeepaliveSec(), in.GetConnectRetrySec())
+	if hold != 0 && (hold < 3 || hold > math.MaxUint16) {
+		return bgp.PeerConfig{}, fmt.Errorf("hold_time_sec %d out of range (must be 0 or 3..65535)", hold)
+	}
 	return bgp.PeerConfig{
 		Neighbor:        neighbor,
 		PeerASN:         in.GetPeerAsn(),
@@ -774,6 +780,13 @@ func parseOptionalAddr(raw string) (string, error) {
 		return "", err
 	}
 	return addr.String(), nil
+}
+
+func defaultFamiliesForNeighbor(neighbor string) []bgp.Family {
+	if addr, err := netip.ParseAddr(neighbor); err == nil && addr.Unmap().Is4() {
+		return []bgp.Family{bgp.FamilyIPv4Unicast}
+	}
+	return []bgp.Family{bgp.FamilyIPv6Unicast}
 }
 
 func parseProtoFamilies(names []string) ([]bgp.Family, error) {
