@@ -132,6 +132,11 @@ func TestPluginAuxCommands(t *testing.T) {
 		{aux("free", "--index", "7"), "Freed plugin_aux_index=7\n"},
 		{aux("purge"), "Purged 3 plugin_aux entries from endpoint/32\n"},
 	})
+	purge.resp.InUseIndices = []uint32{7, 9}
+	checkOutputs(t, vinberoCLI(t, purge), []outputCase{
+		{aux("purge"), "Purged 3 plugin_aux entries from endpoint/32\n" +
+			"Kept 2 plugin_aux entries that SIDs still use: [7 9]; delete those SIDs and purge again\n"},
+	})
 	out, _, err := run("plugin", "aux", "list")
 	if err != nil {
 		t.Fatal(err)

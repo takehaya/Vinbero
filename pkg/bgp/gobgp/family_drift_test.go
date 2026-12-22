@@ -30,7 +30,9 @@ func gobgpFamiliesToProbe(extra ...gobgppkt.Family) []gobgppkt.Family {
 // apiFamilyToVinbero for live routes and vinberoFamilyToAPI for snapshots.
 // They must agree: a family delivered live but missing from the list is
 // never replayed, and a listed family the session cannot list makes every
-// full snapshot fail. ipv4_unicast is negotiated with peers only, so it is
+// full snapshot fail. A listed family must also be configurable on a peer
+// (familyToAPI), or a consumer could subscribe to routes no peer can send.
+// ipv4_unicast is negotiated with peers only, so it is
 // on neither side.
 func TestFamilyConversionMatchesDeliverableFamilies(t *testing.T) {
 	opaque := bgp.Family("test_opaque_deliverable")
@@ -45,6 +47,9 @@ func TestFamilyConversionMatchesDeliverableFamilies(t *testing.T) {
 		if err != nil {
 			t.Errorf("deliverable family %q cannot be listed: %v", f, err)
 			continue
+		}
+		if negotiated, err := familyToAPI(f); err != nil || uint16(negotiated.Afi) != api.Afi() || uint8(negotiated.Safi) != api.Safi() {
+			t.Errorf("deliverable family %q lists as %v but is negotiated with a peer as (%v, %v)", f, api, negotiated, err)
 		}
 		if back, ok := apiFamilyToVinbero(api); !ok || back != f {
 			t.Errorf("deliverable family %q lists as %v, which converts back to (%q, %v)", f, api, back, ok)

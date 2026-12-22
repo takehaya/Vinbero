@@ -23,11 +23,13 @@ service PluginService {
   // Read the on-wire bytes stored at an index. Caller decodes via its own
   // BTF / Go struct layout; the server returns raw bytes + the owner tag.
   rpc PluginAuxGet(PluginAuxGetRequest) returns (PluginAuxGetResponse);
-  // Zero the entry and release the index back to the allocator.
+  // Zero the entry and release the index back to the allocator. Refused
+  // with FailedPrecondition while a SID refers to the index.
   rpc PluginAuxFree(PluginAuxFreeRequest) returns (PluginAuxFreeResponse);
   // Free every aux index owned by (map_type, slot). Use after
   // PluginUnregister to release indices that were not freed by
-  // PluginAuxFree before the slot was retired.
+  // PluginAuxFree before the slot was retired. An index a SID still refers
+  // to is kept and reported.
   rpc PluginAuxPurge(PluginAuxPurgeRequest) returns (PluginAuxPurgeResponse);
   // Enumerate aux indices currently owned by the given filter. Empty
   // filter returns all live indices.
@@ -56,9 +58,9 @@ service PluginService {
   // the same from outside. These counters are what tell them apart.
   rpc CplanePluginStats(CplanePluginStatsRequest) returns (CplanePluginStatsResponse);
   // CplanePluginForget drops a plugin the store held that would not start:
-  // it releases the behaviors still claimed on its behalf and removes it
-  // from the store. The state it left in the maps is not touched, because
-  // nothing here knows what that state was for.
+  // it removes it from the store and releases the behaviors and the
+  // delegated routes still held on its behalf. The state it left in the maps
+  // is not touched, because nothing here knows what that state was for.
   rpc CplanePluginForget(CplanePluginForgetRequest) returns (CplanePluginForgetResponse);
 }
 
@@ -147,6 +149,9 @@ message PluginAuxPurgeRequest {
 }
 message PluginAuxPurgeResponse {
   uint32 purged_count = 1;
+  // Indices kept because a SID refers to them. Delete those SIDs and purge
+  // again.
+  repeated uint32 in_use_indices = 2;
 }
 
 message PluginAuxListRequest {
@@ -169,7 +174,10 @@ message PluginAuxListRequest {
 
 message AuxIndexInfo {
   uint32 index = 1;
-  string owner = 2; // Persisted owner tag (e.g. "plugin:v1:endpoint:32").
+  // Persisted owner tag (e.g. "plugin:v1:endpoint:32"), or "reserved" for
+  // an index that SID entries refer to but that no one owns, which a start
+  // recovers from pinned maps of an older version and never persists.
+  string owner = 2;
 }
 
 message PluginAuxListResponse {
@@ -189,6 +197,8 @@ message CplanePluginRegisterRequest {
   bytes config = 3;
   // Families restricts which BGP families the plugin is delivered, by the
   // operator-facing name ("vpnv4", "evpn", ...). Empty means every family.
+  // "ipv4_unicast" is refused with INVALID_ARGUMENT, here and in an input
+  // grant: it is negotiated with peers, but no plugin receives its routes.
   repeated string families = 4;
   // EndpointBehaviors are the SRv6 endpoint behavior codepoints this
   // plugin claims. Routes naming one are withheld from vinbero's own
@@ -478,6 +488,8 @@ message CplaneInputContext {
 }
 
 message CplaneInputGrant {
+  // Families must be among the ones the plugin subscribes to.
+  // "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
   repeated string families = 1;
   repeated string route_targets = 2;
   repeated string prefixes = 3;

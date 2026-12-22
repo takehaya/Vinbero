@@ -5,6 +5,7 @@ import (
 	"os"
 
 	vinberocli "github.com/takehaya/vinbero/pkg/cli"
+	"github.com/takehaya/vinbero/pkg/completion"
 )
 
 // goreleaser injects these via the default ldflags
@@ -20,8 +21,7 @@ var (
 
 func main() {
 	vinberocli.SetVersion(fmt.Sprintf("%s, %s, %s, %s", version, commit, date, builtBy))
-	app := vinberocli.NewApp()
-	if err := app.Run(os.Args); err != nil {
+	if err := completion.Run(vinberocli.NewApp()); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}

@@ -127,9 +127,9 @@ type VrfServer struct {
 	// be written for an ifindex a delete is freeing: the delete either sees the
 	// grant and refuses, or the install's resolve fails because the device is
 	// gone. It is the cplane manager's lock, shared here; nil when control-
-	// plane plugins are disabled -- pinned grants from an earlier run can
-	// still exist then, but no install can race the delete, and the reference
-	// check below still refuses while one is live. It is a leaf lock, always
+	// plane plugins are disabled -- no install can race the delete then, and
+	// the reference check below still refuses while a grant in this run's map
+	// is live (the grant map is not pinned). It is a leaf lock, always
 	// taken under s.mu and releasing nothing else, so it cannot deadlock with
 	// applyMu (which the delete never takes).
 	grantLease *sync.Mutex
@@ -438,8 +438,8 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 	// unresolvable: the install either wrote the grant before this check (which
 	// then refuses) or resolves after the device is gone (and fails). It is a
 	// leaf held only here; nil when control-plane plugins are off, where no
-	// install exists to race (the reference check below still guards pinned
-	// grants a previous run left behind).
+	// install exists to race (the reference check below still guards any
+	// grant in the map).
 	if s.grantLease != nil {
 		s.grantLease.Lock()
 		defer s.grantLease.Unlock()
@@ -510,7 +510,8 @@ func (s *VrfServer) sidReferenceRefusalLocked(ifindex uint32) string {
 		return fmt.Sprintf("failed to check plugin decap-VRF grants: %v", err)
 	}
 	if granted {
-		return fmt.Sprintf("VRF is referenced by a plugin decap-VRF grant (aux index %d)", auxIdx)
+		return fmt.Sprintf("VRF is referenced by a plugin decap-VRF grant (aux index %d); "+
+			"the grant of a SID that was just changed in place is withdrawn about a second later, and retried if that fails, so retry if no SID uses this VRF", auxIdx)
 	}
 	return ""
 }
@@ -622,7 +623,7 @@ func (s *VrfServer) VrfBridgeAttach(
 	// just-attached facet by VRF name, so the facet IS this bridge.
 	if s.evpn != nil {
 		if b, bound := s.bindings.Get(vrfName); bound && len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
-			s.evpn.Enable(b)
+			s.evpn.EnableOrWarn(b)
 		}
 	}
 	// Receive side: the attach completed the import surface (binding with
@@ -642,7 +643,8 @@ func (s *VrfServer) VrfBridgeAttach(
 }
 
 // VrfBridgeDetach removes the L2 facet: it deletes the kernel bridge (refusing
-// while a SID other than the exporter's own lifecycle SIDs references it),
+// while a SID other than the exporter's own lifecycle SIDs references it, or
+// while a port added at runtime is still enslaved to it),
 // unregisters the FDB watcher, disables EVPN auto-advertise for the bd, and
 // clears the facet. Ordering keeps a failed device delete fully retryable —
 // the watcher stays registered and EVPN stays enabled until the delete
@@ -678,6 +680,9 @@ func (s *VrfServer) VrfBridgeDetach(
 	if ref != "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("bridge is referenced by SID %s", ref))
 	}
+	if err := s.refuseRuntimeMembers(v.Bridge.Name); err != nil {
+		return nil, err
+	}
 	if err := s.bridges.DeleteBridge(v.Bridge.Name); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("delete bridge: %w", err))
 	}
@@ -687,6 +692,35 @@ func (s *VrfServer) VrfBridgeDetach(
 	}
 	s.mgr.RemoveBridge(vrfName)
 	return connect.NewResponse(&v1.VrfBridgeDetachResponse{}), nil
+}
+
+// runtimeMemberLister reports the ports added to a bridge at runtime
+// (VrfBridgeMemberAdd) that are still its ports. The resource manager
+// implements it.
+type runtimeMemberLister interface {
+	EnslavedRuntimeMembers(bridge string) ([]string, error)
+}
+
+var _ runtimeMemberLister = (*netresource.ResourceManager)(nil)
+
+// refuseRuntimeMembers refuses the detach of a bridge that still has ports
+// added at runtime, a pod's veth among them: deleting the bridge would cut
+// the pod off its bridge domain while its CNI attachment stays.
+func (s *VrfServer) refuseRuntimeMembers(bridge string) error {
+	lister, ok := s.bridges.(runtimeMemberLister)
+	if !ok {
+		return nil
+	}
+	members, err := lister.EnslavedRuntimeMembers(bridge)
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("failed to check the bridge's members: %w", err))
+	}
+	if len(members) > 0 {
+		return connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("bridge %s still has ports added at runtime (%s); remove them first (the CNI DEL of their pods, or vrf bridge-member-remove)",
+				bridge, strings.Join(members, ", ")))
+	}
+	return nil
 }
 
 // VrfBridgeMemberAdd enslaves one port to the VRF's attached bridge and
@@ -707,8 +741,11 @@ func (s *VrfServer) VrfBridgeMemberAdd(
 }
 
 // VrfBridgeMemberRemove releases one port from the VRF's attached bridge
-// and forgets it. A port that is already gone succeeds. A port the config
-// file declares is refused: the config would enslave it again on restart.
+// and forgets it. A port that is already gone succeeds, and so does one of
+// a VRF without a bridge facet: no port is a member of a bridge that is not
+// there, and a CNI DEL after a bridge detach or a failed ADD must finish. A
+// port the config file declares is refused: the config would enslave it
+// again on restart.
 func (s *VrfServer) VrfBridgeMemberRemove(
 	_ context.Context,
 	req *connect.Request[v1.VrfBridgeMemberRemoveRequest],
@@ -736,6 +773,9 @@ func (s *VrfServer) changeBridgeMember(vrfName, member string, add bool) (vrf.VR
 		return vrf.VRF{}, connect.NewError(connect.CodeNotFound, fmt.Errorf("unknown VRF %q", vrfName))
 	}
 	if v.Bridge == nil {
+		if !add {
+			return v, nil
+		}
 		return vrf.VRF{}, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("vrf %q carries no bridge facet", vrfName))
 	}
 	var err error

@@ -269,15 +269,16 @@ func (s *PluginServer) CplanePluginForget(
 	return connect.NewResponse(&v1.CplanePluginForgetResponse{}), nil
 }
 
-// parseFamilies validates the operator-facing family names.
+// parseFamilies validates the operator-facing family names. It accepts the
+// families a plugin can be delivered, not every one a peer can negotiate.
 func parseFamilies(names []string) ([]bgp.Family, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
 	out := make([]bgp.Family, 0, len(names))
 	for _, n := range names {
-		f, err := bgp.ParseFamily(n)
-		if err != nil {
+		f := bgp.Family(n)
+		if err := bgp.CheckDeliverableFamily(f); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -311,11 +312,13 @@ func cplaneRPCError(err error) error {
 		return connect.NewError(connect.CodePermissionDenied, err)
 	case errors.Is(err, wasm.ErrAdmission),
 		errors.Is(err, demux.ErrUnclaimable),
+		errors.Is(err, bgp.ErrFamilyNotDelivered),
 		errors.Is(err, cplane.ErrScopeDoesNotCoverCapabilities),
 		errors.Is(err, bpf.ErrBundleNameInvalid),
 		errors.Is(err, bpf.ErrBundleNameTooLong):
-		// The module, the codepoint, the name or the scope/capability
-		// combination is wrong, and the caller is holding all of them.
+		// The module, the codepoint, the family, the name or the
+		// scope/capability combination is wrong, and the caller is holding
+		// all of them.
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, cplane.ErrLeaseHeld),
 		errors.Is(err, cplane.ErrGrantHeld),

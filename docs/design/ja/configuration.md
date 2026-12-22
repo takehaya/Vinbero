@@ -11,12 +11,32 @@ internal:    # daemon 内部 (デバイス, BPF, server bind, logger)
   ...
 settings:    # 挙動フラグと map capacity
   ...
-bgp:         # in-process BGP (--bgp-enabled で起動したときだけ読む)
+bgp:         # in-process BGP (speaker は --bgp-enabled で起動したときだけ動く。キー、peer の timer、vrf_bindings の検査は常に行う)
   ...
 vrfs:        # boot 時に宣言する VRF
   ...
 prober:      # ECMP path group の liveness prober
   ...
+```
+
+この一覧にないキーがあると、vinberod は起動せずエラーで終了します。エラーはファイル名と、キーの名前と行を示します (`vinbero.yml: invalid config: line 2: unknown key vrfs.default_denny` など)。この検査で見つかった問題が 20 を超えるときは、最初の 20 を示し、残りは数だけを `and 5 more` のように示します。値の型が合わないもの (`hold_time_sec: 9s` など) は、この検査を通ったあとの読み込みで以前と同じエラーになり、こちらは数を絞りません。以前の版は知らないキーを黙って読み飛ばしていたため、`default_denny` や `graceful_restart.enable` のような綴りの誤りがあると、その設定は既定値のまま起動していました。この版からは、そうしたキーが残っていると daemon が起動しなくなります。エラーに出たキーを直すか、消してください。
+
+次の書き方も、以前の版では警告なしに値が落ちていたため、エラーで止めます。
+
+- 値のないリストの要素 (`-` だけの行や `null`)。要素ごと落ち、後ろの要素の番号がずれていました。
+- 整数のキーに書いた小数 (`hold_time_sec: 0.5` など)。小数点以下が切り捨てられ、この例では既定値の 90 になっていました。小数として読まれる数のうち、float64 で丸められるもの (`9007199254740993.0` や、int64 の範囲を外れる `-9223372036854775809`) も同じ扱いです。キーの型の範囲を外れる小数のうち、`int` や `int64` のキーに書いた `9223372036854775808.0` は、以前の版では警告なしに負の最小値へ変わっていました。それより狭い型のキーに書いたもの (符号なしのキーの `-9.0` や `block_len: 256.0` など) は以前の版でもエラーでしたが、行だけを示してキーを示さなかったので、ほかの値と同じ形でキーも示すようにしました。
+- 同じキーを alias でもう一度書いたもの。`families` のように名前が自由なキーでは、先に書いた値が置き換わっていました。
+- `families` のように名前が自由なキーを数字のまま書き (`220:` など)、同じ名前のキーに null 以外の値を merge (`<<`) でも渡したもの。merge で渡した値が置き換えていました。キーをタグなしの引用符で囲むと (`"220":`)、書いた値が残ります。
+- `---` で区切った 2 つ目以降の YAML document (中身のないものは除く)。読まれるのは最初の document だけでした。
+
+トップレベルの `x-` で始まるキーだけは読み飛ばします。YAML の anchor を置いておき、下で参照するために使えます。
+
+```yaml
+x-uplink: &uplink {interface: eth1}
+vrfs:
+  entries:
+    - name: vrf-a
+      acs: [*uplink]
 ```
 
 ## 全フィールド一覧
@@ -69,6 +89,16 @@ internal:
 
 `bind` で listen できない場合 (port が使用中、address が interface に無いなど)、vinberod は `start server: listen tcp ...` の error で終了します。`Vinbero started successfully` の log は、listen を始めた後に出ます。起動後に API の待受が止まった場合は error を log に残し、転送と BGP は続けます。API への新しい接続は vinberod を再起動するまで受け付けません。
 
+同じ HTTP サーバに以下の運用エンドポイントを公開します。
+
+- `GET /health`: 生存確認 (`200 OK`)
+- `GET /metrics`: Prometheus exposition format のメトリクス (スクレイプ時にオンデマンド収集)
+  - データプレーン: `vinbero_xdp_stats_enabled`、`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`、`vinbero_xdp_slot_bytes_total{map_type,slot,name}`
+  - BPF マップ使用量: `vinbero_bpf_map_entries{map}`、`vinbero_bpf_map_max_entries{map}`
+  - BGP / Exporter: `vinbero_bgp_enabled`、`vinbero_bgp_peer_established{neighbor,peer_asn}`、`vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`、`vinbero_bgp_export_prefixes{vrf}`、`vinbero_bgp_export_limit_reached{vrf}`、`vinbero_bgp_underlay_export_prefixes`、`vinbero_bgp_underlay_export_limit_reached`、`vinbero_bgp_evpn_export_macs{bd_id,vrf}`、`vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`、`vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`、`vinbero_bgp_evpn_export_ethernet_segments`
+  - Prober / Control-plane plugin / スクレイプ状態: `vinbero_prober_enabled`、`vinbero_prober_path_up{group_id,path_index,dst}`、`vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`、`vinbero_prober_path_transitions_total{group_id,path_index,dst}`、`vinbero_prober_path_miss_streak{group_id,path_index,dst}`、`vinbero_cplane_plugin_*`、`vinbero_scrape_success{subsystem}`
+  - Go / Process ランタイム: `go_*`、`process_open_fds`、`process_resident_memory_bytes` 等 (`prometheus/client_golang` 標準 Collector)
+
 ### `internal.logger.*`
 
 | キー | 型 | デフォルト | 説明 |
@@ -96,7 +126,7 @@ settings:
   enable_stats: true
 ```
 
-有効化しないと `vinbero stats show` / `stats slot show` は全ゼロを返します。
+有効化しないと `vinbero stats show` / `stats slot show` は全ゼロを返します。各カウンタの意味と切り分け手順、`bpf-ninja` を使ったパケット単位の追跡については [troubleshooting.md](troubleshooting.md) を参照してください。
 
 ### `settings.pin_maps.*`
 
@@ -271,6 +301,19 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 | 16,384 | 64 MiB を超える | 64 MiB を超える |
 
 既定の 64 MiB はこの controller の 8,192 session 分の memory に当たります。それだけの session を持つには、input policy の `max_paths` (既定 4096) を session の数に ISD などの経路を足した数以上に、`quotas.max_headend_entries` (既定 4096) を下りの entry と上りの entry の合計以上に上げます (共有される MUP の gate は数えません)。16,384 session では replay の終わりの評価が `call_timeout_ms` の既定 (2 秒) を超えることがあるので、memory と合わせて call timeout も見直します。controller や build の toolchain で値は変わるので、実際の値は harness の `MemoryStats` と `MEM_PAGES` で確かめ、余裕を足して決めます。
+
+### `bgp.peers[]` の timer
+
+| キー | 型 | デフォルト | 説明 |
+|---|---|---|---|
+| `hold_time_sec` | uint32 | `90` | OPEN で申し出る Hold Time。3 から 65535 まで。0 は省略と同じ |
+| `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 (秒未満は切り捨て) | session の Hold Time が `hold_time_sec` のときの KEEPALIVE の間隔。`hold_time_sec` より小さくする。0 は省略と同じ |
+
+Hold Time は、両端が OPEN で申し出た値の小さいほうになります。相手が 0 を申し出た session では、KEEPALIVE を定期的に送りません。相手が短い Hold Time を申し出たときは、`keepalive_sec` によらずその 3 分の 1 の間隔で KEEPALIVE を送ります。`hold_time_sec` だけを短くした場合も、省略した `keepalive_sec` はその 3 分の 1 (秒未満は切り捨て、`hold_time_sec: 5` なら 1 秒) になります。以前の版は省略された `keepalive_sec` を 30 秒とし、範囲を検査しませんでした。そのため、`hold_time_sec: 9` だけを書き、相手がそれより長い Hold Time を申し出た session は、UPDATE が 9 秒途切れると相手に切られ、65535 を超える `hold_time_sec` は OPEN で切り詰められていました。範囲を外れる値と、`hold_time_sec` 以上の `keepalive_sec` は、この版から読み込みで止まります。
+
+### `bgp.vrf_bindings[]`
+
+VRF と route target の binding を、BGP session が経路を受け取り始める前に作ります。1 つの VRF の binding は 1 つです。vpnv4 と evpn のように複数の family を使う VRF は、1 つの entry の `families` にまとめて書きます。`vrf_name` が空の entry と、同じ `vrf_name` の entry が 2 つある設定は、BGP を有効にしていなくても読み込みで止まります。同じ VRF の 2 つ目の entry は 1 つ目を置き換えてしまい、1 つ目の route target が警告なしに失われるからです。
 
 ### `vrfs.*`
 

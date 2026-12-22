@@ -116,7 +116,7 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 }
 
 // TestRouteWatcherPrunesRoutesLearnedOnlyFromDump verifies that routes learned
-// solely from a Start resync dump or from DumpTable (never RTM_NEWROUTE) still
+// solely from a Start resync dump or from SyncTable (never RTM_NEWROUTE) still
 // record their oif and are pruned when that link is deleted.
 func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 	shortResubscribe(t)
@@ -185,9 +185,11 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		if err := w.RegisterTable(200, []string{"static"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.DumpTable(200); err != nil {
+		if err := w.SyncTable(200); err != nil {
 			t.Fatal(err)
 		}
+		wantAdd := sinkCall{table: 200, prefix: netip.MustParsePrefix("10.2.0.2/32"), added: true}
+		eventually(t, "the listing SyncTable asked for", func() bool { return slices.Contains(sink.get(), wantAdd) })
 		mu.Lock()
 		table = nil
 		base := len(calls)
@@ -195,7 +197,7 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		lch, _ := lsubs.last()
 		lch <- linkDelEvent(21)
 		wantDel := sinkCall{table: 200, prefix: netip.MustParsePrefix("10.2.0.2/32"), added: false}
-		eventually(t, "prune of DumpTable-learned route", func() bool { return slices.Contains(sink.get(), wantDel) })
+		eventually(t, "prune of a route SyncTable listed", func() bool { return slices.Contains(sink.get(), wantDel) })
 		mu.Lock()
 		after := slices.Clone(calls[base:])
 		mu.Unlock()

@@ -139,6 +139,11 @@ jobs:
           make -C sdk/examples/plugin-counter BPF_CLANG=clang-18
           make -C sdk/examples/plugin-counter-evil BPF_CLANG=clang-18
 
+      # pkg/completion presses TAB in bash, with and without this package, and in
+      # zsh, on a pseudo-terminal. It skips what is missing.
+      - name: Install the shells for the completion tests
+        run: sudo apt-get install -y --no-install-recommends bash-completion zsh
+
       # The tests below run under sudo, and some build Go code themselves
       # (WASM guests) with the go on PATH. sudo resets PATH to its
       # secure_path, which finds the runner's own Go instead of the one

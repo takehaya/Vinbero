@@ -1,7 +1,6 @@
 package apply
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -76,9 +75,7 @@ func (u *unicastHeld) dropPath(p netip.Prefix, src bgp.PathSource) {
 // at: a received unicast route does not carry it.
 func (u *unicastHeld) nextHops(p netip.Prefix) []netip.Addr {
 	paths := u.paths[p]
-	sources := slices.SortedFunc(maps.Keys(paths), func(a, b bgp.PathSource) int {
-		return cmp.Or(a.Peer.Compare(b.Peer), cmp.Compare(a.PathID, b.PathID))
-	})
+	sources := slices.SortedFunc(maps.Keys(paths), comparePathSources)
 	var hops []netip.Addr
 	for _, src := range sources {
 		if nh := paths[src]; !slices.Contains(hops, nh) {
