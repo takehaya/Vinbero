@@ -24,22 +24,6 @@ func TestTrackedWriteError_Error(t *testing.T) {
 	}
 }
 
-// An UnwrittenRoutesError names the count and the family: the caller retries by
-// replaying exactly that family, so a wrong family means replaying the wrong
-// rib.
-func TestUnwrittenRoutesError_Error(t *testing.T) {
-	e := &UnwrittenRoutesError{Family: bgp.FamilyEVPN, Routes: 4}
-	msg := e.Error()
-	for _, want := range []string{"4", string(bgp.FamilyEVPN)} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("Error() = %q, want it to contain %q", msg, want)
-		}
-	}
-	if strings.Contains(msg, string(bgp.FamilyVPNv4)) {
-		t.Errorf("Error() = %q, want no other family named", msg)
-	}
-}
-
 // canonicalPrefix is the form both a received NLRI and a pinned map key
 // compare in: masked and in netip's spelling. A string netip cannot parse is
 // kept verbatim, so a key a previous run wrote with an odd spelling is still

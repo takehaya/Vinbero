@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/sdk/go/cplane/opaquecontroller"
 )
 
 // fakeAdvertiser records what was originated and withdrawn.
@@ -392,6 +394,71 @@ func TestPrefixIsNormalizedBeforeLeasing(t *testing.T) {
 	var le *LeaseError
 	if !errors.As(err, &le) {
 		t.Fatalf("error = %v, want a lease conflict", err)
+	}
+}
+
+// The tracker withdraws before it advertises, and the conformance harness has
+// no encoder to ask, so what the encoder refuses is refused here too.
+func TestNormalizeRefusesWhatTheEncoderRefuses(t *testing.T) {
+	vpnv6 := vpnRoute("2001:db8:1::/48", "fd00:2::1")
+	vpnv6.Family = bgp.FamilyVPNv6
+	unicast := AdvertisedRoute{Family: bgp.FamilyIPv6Unicast, Prefix: "2001:db8:1::/48", NextHop: "2001:db8::1"}
+
+	tests := []struct {
+		name    string
+		route   AdvertisedRoute
+		mutate  func(*AdvertisedRoute)
+		wantErr string
+	}{
+		{"VPNv4", vpnRoute("10.0.1.0/24", "fd00:2::1"), func(*AdvertisedRoute) {}, ""},
+		{"VPNv6", vpnv6, func(*AdvertisedRoute) {}, ""},
+		{"IPv6 unicast", unicast, func(*AdvertisedRoute) {}, ""},
+		{"IPv4-mapped VPNv6 prefix", vpnv6, func(r *AdvertisedRoute) { r.Prefix = "::ffff:10.0.0.0/120" }, "is not IPv6"},
+		{"IPv4-mapped unicast prefix", unicast, func(r *AdvertisedRoute) { r.Prefix = "::ffff:10.0.0.0/24" }, "prefix ::ffff:10.0.0.0/24 is not IPv6"},
+		{"IPv4 VPN next hop", vpnv6, func(r *AdvertisedRoute) { r.NextHop = "10.1.1.1" }, ""},
+		{"link-local unicast next hop", unicast, func(r *AdvertisedRoute) { r.NextHop = "fe80::1" }, ""},
+		{"session address as unicast next hop", unicast, func(r *AdvertisedRoute) { r.NextHop = "::" }, ""},
+		{"unspecified unicast next hop with a zone", unicast, func(r *AdvertisedRoute) { r.NextHop = "::%eth0" }, "is not a next hop a peer accepts"},
+		{"multicast VPN next hop", vpnv6, func(r *AdvertisedRoute) { r.NextHop = "ff02::1" }, "is not a next hop a peer accepts"},
+		{"zoned SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "fd00:2::1%eth0" }, ""},
+		{"IPv4 SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "10.1.1.1" }, "not a usable IPv6 address"},
+		{"IPv4-mapped SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "::ffff:10.1.1.1" }, "not a usable IPv6 address"},
+		{"unspecified SID", vpnv6, func(r *AdvertisedRoute) { r.SRv6SID = "::" }, "not a usable IPv6 address"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.mutate(&tc.route)
+			_, err := normalizeAdvertised(tc.route)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("normalizeAdvertised: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// An opaque family chooses its NLRI and its next hop, not what a SID is.
+func TestNormalizeRefusesUnusableOpaqueSID(t *testing.T) {
+	spec := registerTestSliceSessionFamily(t)
+	nlri, err := opaquecontroller.EncodeSliceSessionNLRI(opaquecontroller.SliceSessionNLRI{
+		Prefix: netip.MustParsePrefix("10.200.1.0/24"), QFI: 5, SessionArg: 0x11112222,
+	})
+	if err != nil {
+		t.Fatalf("EncodeSliceSessionNLRI: %v", err)
+	}
+	route := AdvertisedRoute{Family: spec.Name, VRF: "vpn-a", NextHop: "fd00:1::1", OpaqueNLRI: nlri}
+	for _, sid := range []string{"10.1.1.1", "::ffff:10.1.1.1", "::", "::%eth0", "::1", "fe80::1", "ff02::1"} {
+		route.SRv6SID = sid
+		_, err := normalizeAdvertised(route)
+		if err == nil || !strings.Contains(err.Error(), "not a usable IPv6 address") {
+			t.Errorf("SID %s: error = %v, want it refused as unusable", sid, err)
+		}
+	}
+	route.SRv6SID = "fd00:1:1:1::"
+	if _, err := normalizeAdvertised(route); err != nil {
+		t.Errorf("usable SID: %v", err)
 	}
 }
 

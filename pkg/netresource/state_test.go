@@ -143,7 +143,7 @@ func TestReconcile_EmptyStateSkipsPersist(t *testing.T) {
 	// land). The entry uses a device-less seed so no netns/netlink is needed:
 	// the lookup fails, the recreation fails on the missing member, and the
 	// error surfaces before persist -- so drive the persist path directly.
-	m.ensureBridgeInState("br-x", 1, nil, 9, "")
+	m.ensureBridgeInState("br-x", 1, memberPlan{}, 9, "")
 	if err := m.persist(); err == nil {
 		t.Fatal("persist into an unwritable state dir must fail")
 	}

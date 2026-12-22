@@ -137,6 +137,11 @@ func TestPluginAuxCommands(t *testing.T) {
 		{aux("free", "--index", "7"), "Freed plugin_aux_index=7\n"},
 		{aux("purge"), "Purged 3 plugin_aux entries from endpoint/32\n"},
 	})
+	purge.resp.InUseIndices = []uint32{7, 9}
+	checkOutputs(t, vinberoCLI(t, purge), []outputCase{
+		{aux("purge"), "Purged 3 plugin_aux entries from endpoint/32\n" +
+			"Kept 2 plugin_aux entries that SIDs still use: [7 9]; delete those SIDs and purge again\n"},
+	})
 	out, _, err := run("plugin", "aux", "list")
 	if err != nil {
 		t.Fatal(err)
@@ -145,25 +150,28 @@ func TestPluginAuxCommands(t *testing.T) {
 }
 
 // validate runs locally and documents its exit codes: 1 for a contract
-// failure, 2 for a file or parse error.
+// failure, 2 for a file or parse error or a slot type that does not exist.
 func TestPluginValidateExitCodes(t *testing.T) {
 	// The server refuses an ELF of this size too.
 	object := emptyELF(t)
+	empty := writeTemp(t, "empty.o", object)
 	oversized := object + strings.Repeat("\x00", bpf.MaxPluginELFSize)
 	for _, tc := range []struct {
 		name, prog, program string
 		code                int
+		args                []string
 	}{
+		{name: "unknown slot type", prog: empty, program: "no_such_program", code: 2, args: []string{"--type", "headend"}},
 		{name: "missing file", prog: filepath.Join(t.TempDir(), "missing.o"), program: "plugin_counter", code: 2},
 		{name: "not an ELF", prog: writeTemp(t, "junk.o", "not an ELF"), program: "plugin_counter", code: 2},
 		{name: "larger than the server accepts", prog: writeTemp(t, "big.o", oversized), program: "no_such_program", code: 2},
-		{name: "program not in the ELF", prog: writeTemp(t, "empty.o", object), program: "no_such_program", code: 1},
+		{name: "program not in the ELF", prog: empty, program: "no_such_program", code: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewApp()
 			app.ExitErrHandler = func(*cli.Context, error) {} // keep the test process alive
 			out, err := captureStdout(t, func() error {
-				return app.Run([]string{"vinbero", "plugin", "validate", "--prog", tc.prog, "--program", tc.program})
+				return app.Run(append([]string{"vinbero", "plugin", "validate", "--prog", tc.prog, "--program", tc.program}, tc.args...))
 			})
 			var exit cli.ExitCoder
 			if !errors.As(err, &exit) || exit.ExitCode() != tc.code {

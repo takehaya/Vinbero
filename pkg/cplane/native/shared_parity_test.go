@@ -362,8 +362,8 @@ func TestNewControllersAdmissionBeforeWrites(t *testing.T) {
 			if err == nil {
 				t.Fatalf("%s accepted a forbidden or malformed configuration", backend)
 			}
-			if backend == "native" && !errors.Is(err, wasm.ErrAdmission) {
-				t.Fatalf("native configuration error lost admission classification: %v", err)
+			if !errors.Is(err, wasm.ErrAdmission) {
+				t.Fatalf("%s configuration error lost admission classification: %v", backend, err)
 			}
 			if len(config.Ops.(*sharedOps).Calls) != 0 {
 				t.Fatal("rejected configure wrote declarations")

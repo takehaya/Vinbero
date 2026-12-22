@@ -1,0 +1,1082 @@
+package server
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/auth"
+	"github.com/takehaya/vinbero/pkg/netresource"
+)
+
+// BgpPeerStore persists runtime BGP peers and TCP-AO keychains (AuthRef URIs
+// only, never raw secrets). *netresource.ResourceManager satisfies it.
+type BgpPeerStore interface {
+	RuntimeBgpPeers() []netresource.ManagedBgpPeer
+	SaveRuntimeBgpPeers(peers []netresource.ManagedBgpPeer) error
+	RuntimeTcpAoKeychains() []netresource.ManagedTcpAoKeychain
+	SaveRuntimeTcpAoKeychains(keychains []netresource.ManagedTcpAoKeychain) error
+}
+
+type BgpPeerServer struct {
+	peerMu           sync.Mutex
+	mgr              bgp.PeerManager
+	store            BgpPeerStore
+	gr               *bgp.GracefulRestart
+	configPeers      map[string]bgp.PeerConfig
+	runtimePeers     map[string]bgp.PeerConfig
+	configKeychains  map[string]auth.TcpAoKeychainSpec
+	runtimeKeychains map[string]auth.TcpAoKeychainSpec
+	logger           *zap.Logger
+}
+
+var _ vinberov1connect.BgpPeerServiceHandler = (*BgpPeerServer)(nil)
+
+// NewBgpPeerServer constructs a BgpPeerServer. mgr may be nil when BGP is
+// disabled, in which case all RPCs return FailedPrecondition.
+func NewBgpPeerServer(mgr bgp.PeerManager, store BgpPeerStore, logger *zap.Logger) *BgpPeerServer {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	return &BgpPeerServer{
+		mgr:              mgr,
+		store:            store,
+		configPeers:      make(map[string]bgp.PeerConfig),
+		runtimePeers:     make(map[string]bgp.PeerConfig),
+		configKeychains:  make(map[string]auth.TcpAoKeychainSpec),
+		runtimeKeychains: make(map[string]auth.TcpAoKeychainSpec),
+		logger:           logger.Named("bgp_peer"),
+	}
+}
+
+// SetGracefulRestart sets the daemon-wide GracefulRestart config inherited by
+// peers created or updated over RPC.
+func (s *BgpPeerServer) SetGracefulRestart(gr *bgp.GracefulRestart) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if gr == nil {
+		s.gr = nil
+		return
+	}
+	cp := *gr
+	cp.Families = slices.Clone(gr.Families)
+	cp.Restarting = false
+	s.gr = &cp
+}
+
+// SeedBootState records config-owned and restored runtime peers/keychains so
+// RPC handlers enforce config ownership and report AuthRef metadata.
+func (s *BgpPeerServer) SeedBootState(
+	configPeers, runtimePeers []bgp.PeerConfig,
+	configKeychains, runtimeKeychains []auth.TcpAoKeychainSpec,
+) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	clear(s.configPeers)
+	clear(s.runtimePeers)
+	clear(s.configKeychains)
+	clear(s.runtimeKeychains)
+	for _, p := range configPeers {
+		key := canonicalPeerKey(p.Neighbor)
+		cp := clonePeerConfig(p)
+		cp.Neighbor = key
+		s.configPeers[key] = cp
+	}
+	for _, p := range runtimePeers {
+		key := canonicalPeerKey(p.Neighbor)
+		cp := clonePeerConfig(p)
+		cp.Neighbor = key
+		s.runtimePeers[key] = cp
+	}
+	for _, kc := range configKeychains {
+		s.configKeychains[kc.Name] = cloneKeychainSpec(kc)
+	}
+	for _, kc := range runtimeKeychains {
+		s.runtimeKeychains[kc.Name] = cloneKeychainSpec(kc)
+	}
+}
+
+func (s *BgpPeerServer) requireMgr() error {
+	if s.mgr == nil {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("BGP speaker is not enabled (start vinberod with --bgp-enabled)"))
+	}
+	return nil
+}
+
+func (s *BgpPeerServer) PeerAdd(ctx context.Context, req *connect.Request[v1.PeerAddRequest]) (*connect.Response[v1.PeerAddResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	pc, err := peerConfigFromProto(req.Msg.GetPeer())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err := s.checkNewPeerLocked(pc); err != nil {
+		return nil, err
+	}
+	pc.GracefulRestart = s.cloneGRLocked()
+	if err := s.mgr.AddPeer(ctx, pc); err != nil {
+		return nil, classifyPeerError(err)
+	}
+	s.runtimePeers[pc.Neighbor] = clonePeerConfig(pc)
+	if err := s.persistPeersLocked(); err != nil {
+		if rerr := s.mgr.DeletePeer(context.WithoutCancel(ctx), pc.Neighbor); rerr != nil {
+			s.logger.Error("rollback failed after peer add persist error",
+				zap.String("neighbor", pc.Neighbor), zap.Error(rerr))
+		} else {
+			delete(s.runtimePeers, pc.Neighbor)
+		}
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist runtime peer %s: %w", pc.Neighbor, err))
+	}
+	status, err := s.peerStatusProtoLocked(ctx, pc.Neighbor)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.PeerAddResponse{Peer: status}), nil
+}
+
+func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.PeerUpdateRequest]) (*connect.Response[v1.PeerUpdateResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	pc, err := peerConfigFromProto(req.Msg.GetPeer())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	prev, err := s.checkUpdatablePeerLocked(pc)
+	if err != nil {
+		return nil, err
+	}
+	if err := preflightPeerAuth(pc); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	pc.GracefulRestart = s.cloneGRLocked()
+	s.runtimePeers[pc.Neighbor] = clonePeerConfig(pc)
+	if err := s.persistPeersLocked(); err != nil {
+		s.runtimePeers[pc.Neighbor] = prev
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist updated peer %s: %w", pc.Neighbor, err))
+	}
+	res, err := s.mgr.UpdatePeer(context.WithoutCancel(ctx), pc, req.Msg.GetDoSoftResetIn())
+	if err != nil {
+		s.recoverFailedPeerUpdateLocked(context.WithoutCancel(ctx), prev)
+		return nil, classifyPeerError(err)
+	}
+	status, err := s.peerStatusProtoLocked(ctx, pc.Neighbor)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.PeerUpdateResponse{
+		Peer:             status,
+		NeedsSoftResetIn: res.NeedsSoftResetIn,
+	}), nil
+}
+
+func (s *BgpPeerServer) recoverFailedPeerUpdateLocked(ctx context.Context, prev bgp.PeerConfig) {
+	if _, getErr := s.mgr.GetPeer(ctx, prev.Neighbor); errors.Is(getErr, bgp.ErrPeerNotFound) {
+		if addErr := s.mgr.AddPeer(ctx, prev); addErr != nil {
+			s.logger.Error("peer disappeared after failed update and restore failed",
+				zap.String("neighbor", prev.Neighbor), zap.Error(addErr))
+			delete(s.runtimePeers, prev.Neighbor)
+			_ = s.persistPeersLocked()
+			return
+		}
+	}
+	s.runtimePeers[prev.Neighbor] = prev
+	if perr := s.persistPeersLocked(); perr != nil {
+		s.logger.Error("failed to revert persisted peer after update failure",
+			zap.String("neighbor", prev.Neighbor), zap.Error(perr))
+	}
+}
+
+func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.PeerDeleteRequest]) (*connect.Response[v1.PeerDeleteResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	neighbor, err := parseNeighborIP(req.Msg.GetNeighbor())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if _, isCfg := s.configPeers[neighbor]; isCfg {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("peer %s is declared in config; remove it from vinbero.yml instead", neighbor))
+	}
+	prev, ok := s.runtimePeers[neighbor]
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("peer %s not found", neighbor))
+	}
+	delete(s.runtimePeers, neighbor)
+	if err := s.persistPeersLocked(); err != nil {
+		s.runtimePeers[neighbor] = prev
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer delete %s: %w", neighbor, err))
+	}
+	delCtx := context.WithoutCancel(ctx)
+	if err := s.mgr.DeletePeer(delCtx, neighbor); err != nil {
+		if _, getErr := s.mgr.GetPeer(delCtx, neighbor); errors.Is(getErr, bgp.ErrPeerNotFound) {
+			return connect.NewResponse(&v1.PeerDeleteResponse{}), nil
+		}
+		s.runtimePeers[neighbor] = prev
+		if perr := s.persistPeersLocked(); perr != nil {
+			s.logger.Error("failed to revert persisted peer after delete failure",
+				zap.String("neighbor", neighbor), zap.Error(perr))
+		}
+		return nil, classifyPeerError(err)
+	}
+	return connect.NewResponse(&v1.PeerDeleteResponse{}), nil
+}
+
+func (s *BgpPeerServer) PeerGet(ctx context.Context, req *connect.Request[v1.PeerGetRequest]) (*connect.Response[v1.PeerGetResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	neighbor, err := parseNeighborIP(req.Msg.GetNeighbor())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	status, err := s.peerStatusProtoLocked(ctx, neighbor)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.PeerGetResponse{Peer: status}), nil
+}
+
+func (s *BgpPeerServer) PeerList(ctx context.Context, _ *connect.Request[v1.PeerListRequest]) (*connect.Response[v1.PeerListResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	statuses, err := s.mgr.PeerStatuses(ctx)
+	if err != nil {
+		return nil, classifyPeerError(err)
+	}
+	out := make([]*v1.BgpPeerStatus, 0, len(statuses))
+	for _, st := range statuses {
+		out = append(out, s.enrichPeerStatusLocked(st))
+	}
+	slices.SortFunc(out, func(a, b *v1.BgpPeerStatus) int {
+		return cmp.Compare(a.GetNeighbor(), b.GetNeighbor())
+	})
+	return connect.NewResponse(&v1.PeerListResponse{Peers: out}), nil
+}
+
+func (s *BgpPeerServer) PeerReset(ctx context.Context, req *connect.Request[v1.PeerResetRequest]) (*connect.Response[v1.PeerResetResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	neighbor, err := parseNeighborIP(req.Msg.GetNeighbor())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	dir, err := resetDirectionFromProto(req.Msg.GetDirection())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err := s.mgr.ResetPeer(ctx, neighbor, dir, req.Msg.GetCommunication()); err != nil {
+		return nil, classifyPeerError(err)
+	}
+	return connect.NewResponse(&v1.PeerResetResponse{}), nil
+}
+
+func (s *BgpPeerServer) PeerEnable(ctx context.Context, req *connect.Request[v1.PeerEnableRequest]) (*connect.Response[v1.PeerEnableResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	neighbor, err := parseNeighborIP(req.Msg.GetNeighbor())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	p, isRuntime := s.runtimePeers[neighbor]
+	changedAdmin := isRuntime && p.AdminDown
+	if changedAdmin {
+		p.AdminDown = false
+		s.runtimePeers[neighbor] = p
+		if err := s.persistPeersLocked(); err != nil {
+			p.AdminDown = true
+			s.runtimePeers[neighbor] = p
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer enable %s: %w", neighbor, err))
+		}
+	}
+	if err := s.mgr.EnablePeer(context.WithoutCancel(ctx), neighbor); err != nil {
+		if changedAdmin {
+			p.AdminDown = true
+			s.runtimePeers[neighbor] = p
+			_ = s.persistPeersLocked()
+		}
+		return nil, classifyPeerError(err)
+	}
+	return connect.NewResponse(&v1.PeerEnableResponse{}), nil
+}
+
+func (s *BgpPeerServer) PeerDisable(ctx context.Context, req *connect.Request[v1.PeerDisableRequest]) (*connect.Response[v1.PeerDisableResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	neighbor, err := parseNeighborIP(req.Msg.GetNeighbor())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	p, isRuntime := s.runtimePeers[neighbor]
+	changedAdmin := isRuntime && !p.AdminDown
+	if changedAdmin {
+		p.AdminDown = true
+		s.runtimePeers[neighbor] = p
+		if err := s.persistPeersLocked(); err != nil {
+			p.AdminDown = false
+			s.runtimePeers[neighbor] = p
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer disable %s: %w", neighbor, err))
+		}
+	}
+	if err := s.mgr.DisablePeer(context.WithoutCancel(ctx), neighbor, req.Msg.GetCommunication()); err != nil {
+		if changedAdmin {
+			p.AdminDown = false
+			s.runtimePeers[neighbor] = p
+			_ = s.persistPeersLocked()
+		}
+		return nil, classifyPeerError(err)
+	}
+	return connect.NewResponse(&v1.PeerDisableResponse{}), nil
+}
+
+func (s *BgpPeerServer) TcpAoKeychainPut(ctx context.Context, req *connect.Request[v1.TcpAoKeychainPutRequest]) (*connect.Response[v1.TcpAoKeychainPutResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	spec, err := keychainSpecFromProto(req.Msg.GetKeychain())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if _, isCfg := s.configKeychains[spec.Name]; isCfg {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("tcp-ao keychain %q is declared in config; update vinbero.yml instead", spec.Name))
+	}
+	if err := preflightKeychainSecrets(spec); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	prev, hadPrev := s.runtimeKeychains[spec.Name]
+	s.runtimeKeychains[spec.Name] = cloneKeychainSpec(spec)
+	if err := s.persistKeychainsLocked(); err != nil {
+		s.restoreRuntimeKeychainLocked(spec.Name, prev, hadPrev)
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist tcp-ao keychain %q: %w", spec.Name, err))
+	}
+	if err := s.mgr.PutTcpAoKeychain(ctx, spec); err != nil {
+		s.restoreRuntimeKeychainLocked(spec.Name, prev, hadPrev)
+		if perr := s.persistKeychainsLocked(); perr != nil {
+			s.logger.Error("failed to revert persisted tcp-ao keychain after put failure",
+				zap.String("keychain", spec.Name), zap.Error(perr))
+		}
+		return nil, classifyPeerError(err)
+	}
+	return connect.NewResponse(&v1.TcpAoKeychainPutResponse{
+		Keychain: keychainSpecToProto(spec, false),
+	}), nil
+}
+
+func (s *BgpPeerServer) restoreRuntimeKeychainLocked(name string, prev auth.TcpAoKeychainSpec, hadPrev bool) {
+	if hadPrev {
+		s.runtimeKeychains[name] = prev
+		return
+	}
+	delete(s.runtimeKeychains, name)
+}
+
+func (s *BgpPeerServer) TcpAoKeychainDelete(ctx context.Context, req *connect.Request[v1.TcpAoKeychainDeleteRequest]) (*connect.Response[v1.TcpAoKeychainDeleteResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(req.Msg.GetName())
+	if name == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("keychain name is required"))
+	}
+	if _, isCfg := s.configKeychains[name]; isCfg {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("tcp-ao keychain %q is declared in config; remove it from vinbero.yml instead", name))
+	}
+	prev, ok := s.runtimeKeychains[name]
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("tcp-ao keychain %q not found", name))
+	}
+	if owner := s.keychainReferencedByLocked(name); owner != "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("tcp-ao keychain %q is referenced by peer %s", name, owner))
+	}
+	delete(s.runtimeKeychains, name)
+	if err := s.persistKeychainsLocked(); err != nil {
+		s.runtimeKeychains[name] = prev
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist tcp-ao keychain delete %q: %w", name, err))
+	}
+	if err := s.mgr.DeleteTcpAoKeychain(context.WithoutCancel(ctx), name); err != nil {
+		s.runtimeKeychains[name] = prev
+		if perr := s.persistKeychainsLocked(); perr != nil {
+			s.logger.Error("failed to revert persisted tcp-ao keychain after delete failure",
+				zap.String("keychain", name), zap.Error(perr))
+		}
+		return nil, classifyPeerError(err)
+	}
+	return connect.NewResponse(&v1.TcpAoKeychainDeleteResponse{}), nil
+}
+
+func (s *BgpPeerServer) TcpAoKeychainList(_ context.Context, _ *connect.Request[v1.TcpAoKeychainListRequest]) (*connect.Response[v1.TcpAoKeychainListResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	out := make([]*v1.BgpTcpAoKeychain, 0, len(s.configKeychains)+len(s.runtimeKeychains))
+	for _, kc := range s.configKeychains {
+		out = append(out, keychainSpecToProto(kc, true))
+	}
+	for _, kc := range s.runtimeKeychains {
+		out = append(out, keychainSpecToProto(kc, false))
+	}
+	slices.SortFunc(out, func(a, b *v1.BgpTcpAoKeychain) int {
+		return cmp.Compare(a.GetName(), b.GetName())
+	})
+	return connect.NewResponse(&v1.TcpAoKeychainListResponse{Keychains: out}), nil
+}
+
+func (s *BgpPeerServer) BfdStatus(ctx context.Context, _ *connect.Request[v1.BfdStatusRequest]) (*connect.Response[v1.BfdStatusResponse], error) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if err := s.requireMgr(); err != nil {
+		return nil, err
+	}
+	peers, err := s.mgr.ListBfdPeers(ctx)
+	if err != nil {
+		return nil, classifyPeerError(err)
+	}
+	out := make([]*v1.BgpBfdPeerState, 0, len(peers))
+	for _, p := range peers {
+		out = append(out, bfdPeerStateToProto(&p))
+	}
+	return connect.NewResponse(&v1.BfdStatusResponse{Peers: out}), nil
+}
+
+func (s *BgpPeerServer) checkNewPeerLocked(pc bgp.PeerConfig) error {
+	if _, exists := s.configPeers[pc.Neighbor]; exists {
+		return connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("peer %s already exists (config-owned)", pc.Neighbor))
+	}
+	if _, exists := s.runtimePeers[pc.Neighbor]; exists {
+		return connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("peer %s already exists", pc.Neighbor))
+	}
+	return s.checkPeerAuthRefsLocked(pc)
+}
+
+func (s *BgpPeerServer) checkUpdatablePeerLocked(pc bgp.PeerConfig) (bgp.PeerConfig, error) {
+	if _, isCfg := s.configPeers[pc.Neighbor]; isCfg {
+		return bgp.PeerConfig{}, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("peer %s is declared in config; update vinbero.yml instead", pc.Neighbor))
+	}
+	prev, ok := s.runtimePeers[pc.Neighbor]
+	if !ok {
+		return bgp.PeerConfig{}, connect.NewError(connect.CodeNotFound, fmt.Errorf("peer %s not found", pc.Neighbor))
+	}
+	if err := s.checkPeerAuthRefsLocked(pc); err != nil {
+		return bgp.PeerConfig{}, err
+	}
+	return prev, nil
+}
+
+func (s *BgpPeerServer) checkPeerAuthRefsLocked(pc bgp.PeerConfig) error {
+	if pc.Auth.Mode.Normalized() != auth.AuthModeTCPAO {
+		return nil
+	}
+	kc, ok := s.lookupKeychainLocked(pc.Auth.TcpAoKeychain)
+	if !ok {
+		return connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("tcp-ao keychain %q does not exist", pc.Auth.TcpAoKeychain))
+	}
+	if !kc.HasSendID(pc.Auth.TcpAoSendID) {
+		return connect.NewError(connect.CodeInvalidArgument,
+			fmt.Errorf("tcp-ao keychain %q does not contain send_id %d", kc.Name, pc.Auth.TcpAoSendID))
+	}
+	return nil
+}
+
+func (s *BgpPeerServer) lookupKeychainLocked(name string) (auth.TcpAoKeychainSpec, bool) {
+	if kc, ok := s.configKeychains[name]; ok {
+		return kc, true
+	}
+	kc, ok := s.runtimeKeychains[name]
+	return kc, ok
+}
+
+func (s *BgpPeerServer) keychainReferencedByLocked(name string) string {
+	for neighbor, p := range s.configPeers {
+		if p.Auth.Mode.Normalized() == auth.AuthModeTCPAO && p.Auth.TcpAoKeychain == name {
+			return neighbor
+		}
+	}
+	for neighbor, p := range s.runtimePeers {
+		if p.Auth.Mode.Normalized() == auth.AuthModeTCPAO && p.Auth.TcpAoKeychain == name {
+			return neighbor
+		}
+	}
+	return ""
+}
+
+func (s *BgpPeerServer) cloneGRLocked() *bgp.GracefulRestart {
+	if s.gr == nil {
+		return nil
+	}
+	cp := *s.gr
+	cp.Families = slices.Clone(s.gr.Families)
+	return &cp
+}
+
+func (s *BgpPeerServer) peerStatusProtoLocked(ctx context.Context, neighbor string) (*v1.BgpPeerStatus, error) {
+	st, err := s.mgr.GetPeer(ctx, neighbor)
+	if err != nil {
+		return nil, classifyPeerError(err)
+	}
+	return s.enrichPeerStatusLocked(st), nil
+}
+
+func (s *BgpPeerServer) enrichPeerStatusLocked(st bgp.PeerStatus) *v1.BgpPeerStatus {
+	key := canonicalPeerKey(st.Neighbor)
+	st.Neighbor = key
+	var (
+		configOwned bool
+		authRef     string
+	)
+	if p, ok := s.configPeers[key]; ok {
+		configOwned = true
+		authRef = p.Auth.MD5PasswordRef.String()
+	} else if p, ok := s.runtimePeers[key]; ok {
+		authRef = p.Auth.MD5PasswordRef.String()
+	}
+	return peerStatusToProto(st, configOwned, authRef)
+}
+
+func (s *BgpPeerServer) persistPeersLocked() error {
+	if s.store == nil {
+		return nil
+	}
+	records := make([]netresource.ManagedBgpPeer, 0, len(s.runtimePeers))
+	for _, p := range s.runtimePeers {
+		records = append(records, PeerConfigToManaged(p))
+	}
+	return s.store.SaveRuntimeBgpPeers(records)
+}
+
+func (s *BgpPeerServer) persistKeychainsLocked() error {
+	if s.store == nil {
+		return nil
+	}
+	records := make([]netresource.ManagedTcpAoKeychain, 0, len(s.runtimeKeychains))
+	for _, kc := range s.runtimeKeychains {
+		records = append(records, KeychainSpecToManaged(kc))
+	}
+	return s.store.SaveRuntimeTcpAoKeychains(records)
+}
+
+// PeerConfigToManaged converts a bgp.PeerConfig into a secret-free persisted
+// ManagedBgpPeer record (storing only AuthRef URIs, never raw secrets).
+func PeerConfigToManaged(p bgp.PeerConfig) netresource.ManagedBgpPeer {
+	fams := make([]string, len(p.Families))
+	for i, f := range p.Families {
+		fams[i] = string(f)
+	}
+	rec := netresource.ManagedBgpPeer{
+		Neighbor:        canonicalPeerKey(p.Neighbor),
+		PeerASN:         p.PeerASN,
+		Description:     p.Description,
+		LocalAddress:    p.LocalAddress,
+		RemotePort:      p.RemotePort,
+		HoldTimeSec:     p.HoldTimeSec,
+		KeepaliveSec:    p.KeepaliveSec,
+		ConnectRetrySec: p.ConnectRetrySec,
+		Families:        fams,
+		Passive:         p.Passive,
+		AddPathsReceive: p.AddPathsReceive,
+		EbgpMultihop:    p.EbgpMultihop,
+		AdminDown:       p.AdminDown,
+	}
+	if p.Auth.IsConfigured() {
+		rec.Auth = &netresource.ManagedBgpPeerAuth{
+			Mode:           string(p.Auth.Mode.Normalized()),
+			MD5PasswordRef: p.Auth.MD5PasswordRef.String(),
+			TcpAoKeychain:  p.Auth.TcpAoKeychain,
+			TcpAoSendID:    p.Auth.TcpAoSendID,
+		}
+	}
+	if p.Bfd != nil && p.Bfd.Enabled {
+		rec.Bfd = &netresource.ManagedBgpPeerBfd{
+			Enabled:    true,
+			MinTxMs:    p.Bfd.MinTxMs,
+			MinRxMs:    p.Bfd.MinRxMs,
+			Multiplier: p.Bfd.Multiplier,
+			Multihop:   p.Bfd.Multihop,
+		}
+	}
+	return rec
+}
+
+// KeychainSpecToManaged converts an auth.TcpAoKeychainSpec into a secret-free
+// ManagedTcpAoKeychain record.
+func KeychainSpecToManaged(kc auth.TcpAoKeychainSpec) netresource.ManagedTcpAoKeychain {
+	keys := make([]netresource.ManagedTcpAoKey, len(kc.Keys))
+	for i, k := range kc.Keys {
+		keys[i] = netresource.ManagedTcpAoKey{
+			SendID:            k.SendID,
+			ReceiveID:         k.ReceiveID,
+			Algorithm:         string(k.Algorithm),
+			MasterKeyRef:      k.MasterKeyRef.String(),
+			ExcludeTCPOptions: k.ExcludeTCPOptions,
+		}
+	}
+	return netresource.ManagedTcpAoKeychain{
+		Name: kc.Name,
+		Keys: keys,
+	}
+}
+
+func classifyPeerError(err error) error {
+	switch {
+	case errors.Is(err, bgp.ErrSessionNotStarted),
+		errors.Is(err, bgp.ErrTCPMD5Unsupported),
+		errors.Is(err, bgp.ErrTCPAOUnsupported):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, bgp.ErrPeerNotFound):
+		return connect.NewError(connect.CodeNotFound, err)
+	default:
+		return connect.NewError(connect.CodeInternal, err)
+	}
+}
+
+func preflightPeerAuth(pc bgp.PeerConfig) error {
+	if pc.Auth.Mode.Normalized() != auth.AuthModeMD5 {
+		return nil
+	}
+	sec, err := auth.ResolveMD5(pc.Auth.MD5PasswordRef)
+	if err != nil {
+		return err
+	}
+	sec.Zero()
+	return nil
+}
+
+func preflightKeychainSecrets(spec auth.TcpAoKeychainSpec) error {
+	for _, k := range spec.Keys {
+		sec, err := auth.ResolveTcpAoKey(k.MasterKeyRef)
+		if err != nil {
+			return fmt.Errorf("tcp-ao keychain %q send_id=%d: %w", spec.Name, k.SendID, err)
+		}
+		sec.Zero()
+	}
+	return nil
+}
+
+func canonicalPeerKey(raw string) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.TrimSpace(raw)
+}
+
+func parseNeighborIP(raw string) (string, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return "", fmt.Errorf("invalid neighbor address %q: %w", raw, err)
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsMulticast() {
+		return "", fmt.Errorf("invalid neighbor address %q: must be a unicast IP", raw)
+	}
+	return addr.String(), nil
+}
+
+func peerConfigFromProto(in *v1.BgpPeerConfig) (bgp.PeerConfig, error) {
+	if in == nil {
+		return bgp.PeerConfig{}, errors.New("peer configuration is required")
+	}
+	neighbor, err := parseNeighborIP(in.GetNeighbor())
+	if err != nil {
+		return bgp.PeerConfig{}, err
+	}
+	if in.GetPeerAsn() == 0 {
+		return bgp.PeerConfig{}, errors.New("peer_asn must be non-zero")
+	}
+	if in.GetRemotePort() > math.MaxUint16 {
+		return bgp.PeerConfig{}, fmt.Errorf("remote_port %d out of range (0..65535)", in.GetRemotePort())
+	}
+	if in.GetEbgpMultihop() > math.MaxUint8 {
+		return bgp.PeerConfig{}, fmt.Errorf("ebgp_multihop %d out of range (0..255)", in.GetEbgpMultihop())
+	}
+	localAddr, err := parseOptionalAddr(in.GetLocalAddress())
+	if err != nil {
+		return bgp.PeerConfig{}, fmt.Errorf("local_address: %w", err)
+	}
+	families, err := parseProtoFamilies(in.GetFamilies())
+	if err != nil {
+		return bgp.PeerConfig{}, err
+	}
+	if len(families) == 0 {
+		families = defaultFamiliesForNeighbor(neighbor)
+	}
+	peerAuth, err := peerAuthFromProto(in.GetAuth())
+	if err != nil {
+		return bgp.PeerConfig{}, fmt.Errorf("auth: %w", err)
+	}
+	bfdCfg, err := bfdConfigFromProto(in.GetBfd())
+	if err != nil {
+		return bgp.PeerConfig{}, fmt.Errorf("bfd: %w", err)
+	}
+	hold, keepalive, connectRetry := normalizePeerTimers(in.GetHoldTimeSec(), in.GetKeepaliveSec(), in.GetConnectRetrySec())
+	if hold != 0 && (hold < 3 || hold > math.MaxUint16) {
+		return bgp.PeerConfig{}, fmt.Errorf("hold_time_sec %d out of range (must be 0 or 3..65535)", hold)
+	}
+	return bgp.PeerConfig{
+		Neighbor:        neighbor,
+		PeerASN:         in.GetPeerAsn(),
+		Description:     in.GetDescription(),
+		LocalAddress:    localAddr,
+		RemotePort:      uint16(in.GetRemotePort()),
+		HoldTimeSec:     hold,
+		KeepaliveSec:    keepalive,
+		ConnectRetrySec: connectRetry,
+		Families:        families,
+		Passive:         in.GetPassive(),
+		AddPathsReceive: in.GetAddPathsReceive(),
+		EbgpMultihop:    uint8(in.GetEbgpMultihop()),
+		AdminDown:       in.GetAdminDown(),
+		Auth:            peerAuth,
+		Bfd:             bfdCfg,
+	}, nil
+}
+
+func normalizePeerTimers(hold, keepalive, connectRetry uint32) (uint32, uint32, uint32) {
+	if hold == 0 && keepalive == 0 {
+		hold = 90
+		keepalive = 30
+	} else if hold > 0 && keepalive == 0 {
+		keepalive = hold / 3
+	}
+	if connectRetry == 0 {
+		connectRetry = 5
+	}
+	return hold, keepalive, connectRetry
+}
+
+func parseOptionalAddr(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return "", err
+	}
+	return addr.String(), nil
+}
+
+func defaultFamiliesForNeighbor(neighbor string) []bgp.Family {
+	if addr, err := netip.ParseAddr(neighbor); err == nil && addr.Unmap().Is4() {
+		return []bgp.Family{bgp.FamilyIPv4Unicast}
+	}
+	return []bgp.Family{bgp.FamilyIPv6Unicast}
+}
+
+func parseProtoFamilies(names []string) ([]bgp.Family, error) {
+	out := make([]bgp.Family, 0, len(names))
+	for _, n := range names {
+		f, err := bgp.ParseFamily(n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+func peerAuthFromProto(in *v1.BgpPeerAuth) (auth.PeerAuth, error) {
+	if in == nil {
+		return auth.PeerAuth{Mode: auth.AuthModeNone}, nil
+	}
+	mode, err := authModeFromProto(in.GetMode())
+	if err != nil {
+		return auth.PeerAuth{}, err
+	}
+	if in.GetTcpAoSendId() > math.MaxUint8 {
+		return auth.PeerAuth{}, fmt.Errorf("tcp_ao_send_id %d out of range (0..255)", in.GetTcpAoSendId())
+	}
+	pa := auth.PeerAuth{
+		Mode:           mode,
+		MD5PasswordRef: auth.AuthRef(in.GetMd5PasswordRef()),
+		TcpAoKeychain:  strings.TrimSpace(in.GetTcpAoKeychain()),
+		TcpAoSendID:    uint8(in.GetTcpAoSendId()),
+	}
+	if err := pa.Validate(); err != nil {
+		return auth.PeerAuth{}, err
+	}
+	return pa, nil
+}
+
+func bfdConfigFromProto(in *v1.BgpPeerBfdConfig) (*bgp.BfdPeerConfig, error) {
+	if in == nil || !in.GetEnabled() {
+		return nil, nil
+	}
+	if in.GetMultiplier() > math.MaxUint8 {
+		return nil, fmt.Errorf("multiplier %d out of range (0..255)", in.GetMultiplier())
+	}
+	const maxMs = math.MaxUint32 / 1000
+	if in.GetMinTxMs() > maxMs || in.GetMinRxMs() > maxMs {
+		return nil, fmt.Errorf("bfd interval exceeds maximum %d ms", maxMs)
+	}
+	return &bgp.BfdPeerConfig{
+		Enabled:    true,
+		MinTxMs:    in.GetMinTxMs(),
+		MinRxMs:    in.GetMinRxMs(),
+		Multiplier: uint8(in.GetMultiplier()),
+		Multihop:   in.GetMultihop(),
+	}, nil
+}
+
+func keychainSpecFromProto(in *v1.BgpTcpAoKeychain) (auth.TcpAoKeychainSpec, error) {
+	if in == nil {
+		return auth.TcpAoKeychainSpec{}, errors.New("tcp-ao keychain is required")
+	}
+	keys := make([]auth.TcpAoKeySpec, 0, len(in.GetKeys()))
+	for i, k := range in.GetKeys() {
+		if k.GetSendId() > math.MaxUint8 || k.GetReceiveId() > math.MaxUint8 {
+			return auth.TcpAoKeychainSpec{}, fmt.Errorf("key[%d]: send_id/receive_id out of range (0..255)", i)
+		}
+		algo, err := tcpAoAlgorithmFromProto(k.GetAlgorithm())
+		if err != nil {
+			return auth.TcpAoKeychainSpec{}, fmt.Errorf("key[%d]: %w", i, err)
+		}
+		ref, err := auth.ParseAuthRef(k.GetMasterKeyRef())
+		if err != nil {
+			return auth.TcpAoKeychainSpec{}, fmt.Errorf("key[%d]: %w", i, err)
+		}
+		keys = append(keys, auth.TcpAoKeySpec{
+			SendID:            uint8(k.GetSendId()),
+			ReceiveID:         uint8(k.GetReceiveId()),
+			Algorithm:         algo,
+			MasterKeyRef:      ref,
+			ExcludeTCPOptions: k.GetExcludeTcpOptions(),
+		})
+	}
+	spec := auth.TcpAoKeychainSpec{
+		Name: strings.TrimSpace(in.GetName()),
+		Keys: keys,
+	}
+	if err := spec.Validate(); err != nil {
+		return auth.TcpAoKeychainSpec{}, err
+	}
+	return spec, nil
+}
+
+func keychainSpecToProto(kc auth.TcpAoKeychainSpec, configOwned bool) *v1.BgpTcpAoKeychain {
+	keys := make([]*v1.BgpTcpAoKey, len(kc.Keys))
+	for i, k := range kc.Keys {
+		keys[i] = &v1.BgpTcpAoKey{
+			SendId:            uint32(k.SendID),
+			ReceiveId:         uint32(k.ReceiveID),
+			Algorithm:         tcpAoAlgorithmToProto(k.Algorithm),
+			MasterKeyRef:      k.MasterKeyRef.String(),
+			ExcludeTcpOptions: k.ExcludeTCPOptions,
+		}
+	}
+	return &v1.BgpTcpAoKeychain{
+		Name:        kc.Name,
+		Keys:        keys,
+		ConfigOwned: configOwned,
+	}
+}
+
+func peerStatusToProto(st bgp.PeerStatus, configOwned bool, authRef string) *v1.BgpPeerStatus {
+	fams := make([]string, len(st.Families))
+	for i, f := range st.Families {
+		fams[i] = string(f)
+	}
+	counts := make([]*v1.BgpPeerFamilyCount, len(st.FamilyCounts))
+	for i, fc := range st.FamilyCounts {
+		counts[i] = &v1.BgpPeerFamilyCount{
+			Family:     string(fc.Family),
+			Received:   fc.Received,
+			Accepted:   fc.Accepted,
+			Advertised: fc.Advertised,
+		}
+	}
+	out := &v1.BgpPeerStatus{
+		Neighbor:        st.Neighbor,
+		PeerAsn:         st.PeerASN,
+		LocalAsn:        st.LocalASN,
+		Description:     st.Description,
+		LocalAddress:    st.LocalAddress,
+		RemotePort:      uint32(st.RemotePort),
+		Passive:         st.Passive,
+		AdminDown:       st.AdminDown,
+		EbgpMultihop:    uint32(st.EbgpMultihop),
+		HoldTimeSec:     st.HoldTimeSec,
+		KeepaliveSec:    st.KeepaliveSec,
+		ConnectRetrySec: st.ConnectRetrySec,
+		AddPathsReceive: st.AddPathsReceive,
+		Families:        fams,
+		SessionState:    st.SessionState,
+		AdminState:      st.AdminState,
+		RouterId:        st.RouterID,
+		UptimeUnixSec:   st.UptimeUnixSec,
+		DowntimeUnixSec: st.DowntimeUnixSec,
+		Flops:           st.Flops,
+		FamilyCounts:    counts,
+		Auth: &v1.BgpPeerAuthStatus{
+			Mode:          authModeToProto(st.AuthMode),
+			Configured:    st.AuthConfigured,
+			AuthRef:       authRef,
+			TcpAoKeychain: st.TcpAoKeychain,
+			TcpAoSendId:   uint32(st.TcpAoSendID),
+		},
+		ConfigOwned: configOwned,
+	}
+	if st.Bfd != nil && st.Bfd.Enabled {
+		out.Bfd = &v1.BgpPeerBfdConfig{
+			Enabled:    true,
+			MinTxMs:    st.Bfd.MinTxMs,
+			MinRxMs:    st.Bfd.MinRxMs,
+			Multiplier: uint32(st.Bfd.Multiplier),
+			Multihop:   st.Bfd.Multihop,
+		}
+	}
+	if st.BfdState != nil {
+		out.BfdState = bfdPeerStateToProto(st.BfdState)
+	}
+	return out
+}
+
+func bfdPeerStateToProto(st *bgp.BfdPeerState) *v1.BgpBfdPeerState {
+	if st == nil {
+		return nil
+	}
+	return &v1.BgpBfdPeerState{
+		Neighbor:            st.Neighbor,
+		SessionState:        st.SessionState,
+		RemoteSessionState:  st.RemoteSessionState,
+		LocalDiagnostic:     st.LocalDiagnostic,
+		RemoteDiagnostic:    st.RemoteDiagnostic,
+		LocalDiscriminator:  st.LocalDiscriminator,
+		RemoteDiscriminator: st.RemoteDiscriminator,
+		FailureTransitions:  st.FailureTransitions,
+		LastFailureTime:     st.LastFailureTime,
+		RemoteMinRxUsec:     st.RemoteMinRxUsec,
+	}
+}
+
+func authModeFromProto(m v1.BgpPeerAuthMode) (auth.AuthMode, error) {
+	switch m {
+	case v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_UNSPECIFIED, v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE:
+		return auth.AuthModeNone, nil
+	case v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5:
+		return auth.AuthModeMD5, nil
+	case v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO:
+		return auth.AuthModeTCPAO, nil
+	default:
+		return "", fmt.Errorf("unknown auth mode %v", m)
+	}
+}
+
+func authModeToProto(m auth.AuthMode) v1.BgpPeerAuthMode {
+	switch m.Normalized() {
+	case auth.AuthModeMD5:
+		return v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5
+	case auth.AuthModeTCPAO:
+		return v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO
+	default:
+		return v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE
+	}
+}
+
+func resetDirectionFromProto(d v1.BgpPeerResetDirection) (bgp.ResetDirection, error) {
+	switch d {
+	case v1.BgpPeerResetDirection_BGP_PEER_RESET_DIRECTION_UNSPECIFIED, v1.BgpPeerResetDirection_BGP_PEER_RESET_DIRECTION_HARD:
+		return bgp.ResetHard, nil
+	case v1.BgpPeerResetDirection_BGP_PEER_RESET_DIRECTION_SOFT_IN:
+		return bgp.ResetSoftIn, nil
+	case v1.BgpPeerResetDirection_BGP_PEER_RESET_DIRECTION_SOFT_OUT:
+		return bgp.ResetSoftOut, nil
+	case v1.BgpPeerResetDirection_BGP_PEER_RESET_DIRECTION_SOFT_BOTH:
+		return bgp.ResetSoftBoth, nil
+	default:
+		return 0, fmt.Errorf("unknown reset direction %v", d)
+	}
+}
+
+func tcpAoAlgorithmFromProto(a v1.BgpTcpAoAlgorithm) (auth.TcpAoAlgorithm, error) {
+	switch a {
+	case v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA1_96:
+		return auth.TcpAoAlgorithmHMACSHA1, nil
+	case v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_AES_128_CMAC_96:
+		return auth.TcpAoAlgorithmAES128CMAC, nil
+	case v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA256_96:
+		return auth.TcpAoAlgorithmHMACSHA256_96, nil
+	case v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA256_128:
+		return auth.TcpAoAlgorithmHMACSHA256128, nil
+	default:
+		return "", fmt.Errorf("unsupported tcp-ao algorithm %v", a)
+	}
+}
+
+func tcpAoAlgorithmToProto(a auth.TcpAoAlgorithm) v1.BgpTcpAoAlgorithm {
+	parsed, _ := auth.ParseTcpAoAlgorithm(string(a))
+	switch parsed {
+	case auth.TcpAoAlgorithmHMACSHA1:
+		return v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA1_96
+	case auth.TcpAoAlgorithmAES128CMAC:
+		return v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_AES_128_CMAC_96
+	case auth.TcpAoAlgorithmHMACSHA256_96:
+		return v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA256_96
+	case auth.TcpAoAlgorithmHMACSHA256128:
+		return v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA256_128
+	default:
+		return v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_UNSPECIFIED
+	}
+}
+
+func clonePeerConfig(p bgp.PeerConfig) bgp.PeerConfig {
+	p.Families = slices.Clone(p.Families)
+	if p.GracefulRestart != nil {
+		gr := *p.GracefulRestart
+		gr.Families = slices.Clone(gr.Families)
+		p.GracefulRestart = &gr
+	}
+	if p.Bfd != nil {
+		b := *p.Bfd
+		p.Bfd = &b
+	}
+	return p
+}
+
+func cloneKeychainSpec(kc auth.TcpAoKeychainSpec) auth.TcpAoKeychainSpec {
+	kc.Keys = slices.Clone(kc.Keys)
+	return kc
+}

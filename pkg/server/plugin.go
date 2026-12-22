@@ -79,8 +79,12 @@ type PluginServer struct {
 	records *pluginRecords
 	// slotMu serializes what changes a slot's program together with its
 	// record (register, unregister, the start's reload), so two RPCs on one
-	// slot cannot leave a record that disagrees with the slot.
+	// slot cannot leave a record that disagrees with the slot. PluginAuxPurge
+	// takes it too, so it never sees a slot filled but not yet registered.
 	slotMu sync.Mutex
+	// slotWritten is set by load just before it changes the slot, for
+	// registerRecorded, which clears it. Guarded by slotMu.
+	slotWritten bool
 	// registerMu keeps PluginRegister to one ELF at a time, from parsing to
 	// loading, so that the memory it may take (LoadPluginCollectionSpec) is
 	// not multiplied by concurrent requests. It is taken before slotMu, which
@@ -379,28 +383,50 @@ func (s *PluginServer) PluginRegister(
 // returns, or loads nothing into the slot and says so (RestoreRecorded
 // skips an incomplete record). The record is written incomplete before the
 // slot changes and completed after; a failure in between writes the slot's
-// previous record back. The caller holds slotMu.
+// previous record back, and so does a panic of the loader, which net/http
+// recovers from while the daemon goes on. After a panic from the change of the
+// slot on, the slot may hold either program: the record stays incomplete and
+// the slot's entry in the registry is dropped.
+// The caller holds slotMu.
 func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
 	previous, err := s.records.peek(msg.MapType, msg.Index)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("read the slot's record: %w", err))
 	}
-	rollback := func() {
+	s.slotWritten = false
+	panicked, loaded := true, false
+	defer func() {
+		if loaded {
+			return
+		}
+		if panicked && s.slotWritten {
+			// Neither the old entry nor the new one is known to describe the
+			// slot: list nothing for it and encode its aux as raw bytes.
+			s.mu.Lock()
+			delete(s.registry, pluginSlotKey{MapType: msg.MapType, Slot: msg.Index})
+			s.mu.Unlock()
+			s.logger.Error("registering a plugin panicked while it changed the slot; "+
+				"the slot is not listed until it is registered again, and the next start leaves it empty",
+				zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index))
+			return
+		}
 		if rerr := s.records.restore(msg.MapType, msg.Index, previous); rerr != nil {
 			s.logger.Error("could not put back the record of a slot whose registration failed; "+
 				"the next start leaves the slot empty",
 				zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(rerr))
 		}
-	}
+	}()
 	if err := s.records.save(msg, false); err != nil {
-		rollback()
+		panicked = false
 		return connect.NewError(connect.CodeInternal, fmt.Errorf(
 			"record the plugin, so that a restart loads it again: %w", err))
 	}
-	if err := s.loadFn(msg, spec); err != nil {
-		rollback()
+	err = s.loadFn(msg, spec)
+	panicked = false
+	if err != nil {
 		return err
 	}
+	loaded = true
 	if err := s.records.save(msg, true); err != nil {
 		// The completed record may or may not be on disk (the rename can
 		// succeed and its directory sync fail): the next start loads this
@@ -442,7 +468,7 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 	}
 
 	roSet := bpf.SharedReadOnlyMapNamesSet()
-	if _, err := bpf.ValidatePluginCollection(spec, msg.Program, roSet); err != nil {
+	if _, err := bpf.ValidatePluginForSlot(spec, msg.Program, msg.MapType, roSet); err != nil {
 		if s.roEnforce == bpf.ROEnforceWarn && errors.Is(err, bpf.ErrPluginROWrite) &&
 			!errors.Is(err, bpf.ErrPluginIntegrityMapWrite) {
 			s.logger.Warn("plugin RO write violation (warn-only)",
@@ -456,18 +482,31 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 		}
 	}
 
-	for name, value := range s.bpfConstants {
+	if err := setConstants(spec, s.bpfConstants); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	return spec, nil
+}
+
+// setConstants gives the variables of spec that the daemon has constants for
+// their values, in name order, so that the error names the same variable each
+// time.
+func setConstants(spec *ebpf.CollectionSpec, constants map[string]any) error {
+	names := make([]string, 0, len(constants))
+	for name := range constants {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		varSpec, ok := spec.Variables[name]
 		if !ok {
 			continue
 		}
-		if err := varSpec.Set(value); err != nil {
-			return nil, connect.NewError(connect.CodeInternal,
-				fmt.Errorf("failed to rewrite BPF constant %s: %w", name, err))
+		if err := varSpec.Set(constants[name]); err != nil {
+			return fmt.Errorf("failed to rewrite BPF constant %s: %w", name, err)
 		}
 	}
-
-	return spec, nil
+	return nil
 }
 
 // load links spec to the shared maps, loads it and puts the program into
@@ -499,6 +538,7 @@ func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.Collection
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("program %q disappeared after load", msg.Program))
 	}
 
+	s.slotWritten = true
 	if err := s.mapOps.RegisterPlugin(msg.MapType, msg.Index, prog.FD()); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
 	}
@@ -573,8 +613,8 @@ func (s *PluginServer) PluginUnregister(
 
 	// Surface orphan aux indices owned by this slot. PluginUnregister does
 	// not free them — callers are expected to PluginAuxFree per index before
-	// retiring the slot, otherwise the indices leak in the in-memory
-	// allocator until daemon restart. Log only; do not fail the RPC because
+	// retiring the slot, or to PluginAuxPurge it; with pinned maps the
+	// indices outlive a restart too. Log only; do not fail the RPC because
 	// the registry / PROG_ARRAY removal already succeeded.
 	ownerTag := bpf.AuxOwnerPluginTag(msg.MapType, msg.Index)
 	if remaining := s.mapOps.CountAuxByOwner(ownerTag); remaining > 0 {
