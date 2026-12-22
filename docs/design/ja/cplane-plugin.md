@@ -162,7 +162,9 @@ demux が引き受ける規則は 2 つです。
 - local-origin path を live stream と snapshot replay の両方で落とします。
   plugin が広告を始めると自ノードの経路が post-policy stream に還流し、
   consumer が self-pointing な状態を作ってしまうためです。
-- consumer が宣言した family だけを配ります。
+- consumer が宣言した family だけを配ります。宣言できるのは受信経路が consumer に
+  届く family だけです。`ipv4_unicast` は peer と negotiate できますが経路はどの
+  consumer にも届かないので、宣言した登録を拒否します。
 
 配送は plugin ごとの worker goroutine で行います。demux の handler は BGP
 watch goroutine で走り、そこは block してはいけない契約です。call budget
@@ -280,7 +282,11 @@ plugin が headend を書く VRF は plugin の設定で決まり、claimed path
 同じ prefix の entry を持っていれば owner が違うので plugin の宣言が失敗します。
 plugin が停止・復元失敗していても claim を保持している間は built-in に切り替えません。
 
-unregister の Refresh では behavior claim を保持し、その claim に該当する保持経路の再広告を防ぎます。
+unregister と forget の Refresh では behavior claim を保持し、その claim に該当する保持経路の再広告を防ぎます。
+Refresh は扱いの変わらない path も渡し直すので、forget は委譲を持っていた plugin のときだけ Refresh します。
+Refresh は NLRI ごと (VPN では prefix ごと) にまとめた path を NLRI、source の順に並べ、先頭の path を配送済みでも渡し直し、配送を始める path もこの順に渡します。
+VPN では prefix が同じでも RD が違えば NLRI が違うので、先頭は source ではなく NLRI で決まります。
+宛先ごとに最後の広告だけを残す applier (MUP) には、最後に届いた広告と違う path が残ることがあります。
 claim の解放そのものでは replay しません。
 解放後の live 更新、Refresh、RIB replay は現在の claim と delegation に従うため、保持中の独自 behavior の path も built-in に再配送され得ます。
 独自 path 自身の再広告は必要ありません。
@@ -1239,9 +1245,10 @@ service SID として自分の owner で install します。plugin が同じ pr
   並べ、それぞれが自分で終わる最も早い時刻を添えます (`held` の drain と、
   この起動後に一度動いた plugin の drain には時刻がなく、plugin が動くか
   unregister されるまで残ります)。起動時にも同じ一覧を Info で 1 行出します。
-  戻ってこないと判断したら `vinbero plugin cplane forget` で claim と store の
-  登録を落とせます。map に残った state には触れません。それが何のための
-  ものかを daemon は知らないためです。
+  戻ってこないと判断したら `vinbero plugin cplane forget` で claim、委譲、store の
+  登録を落とせます。local SID や転送 state の inventory が残る plugin の forget は
+  拒否するので、その場合は unregister を使います。forget は map に残った state には
+  触れません。それが何のためのものかを daemon は知らないためです。
 
 - claim を取った時点で、rib の中にその behavior を持つ経路があれば、
   built-in applier に withdraw として配り直します。claim は本来これから
@@ -1264,7 +1271,7 @@ service SID として自分の owner で install します。plugin が同じ pr
 | 起動時は store にある behavior claim を demux の start より前に予約する。restore に失敗しても claim を保持し、実装するものが無い codepoint の経路を built-in に渡さず withhold する。 | restore 失敗そのものではこの保証は破れない。 | warning と stats の unrestored 枠を確認する。復旧させないなら unregister で状態を撤去する。SID inventory の無い plugin を forget する場合は残存 state を operator が引き受ける。 |
 | claim 取得後の retract は plugin の build と subscribe が済んでから行い、rib にある対象 behavior の経路を built-in から withdraw して最初の宣言より前に prefix を空ける。 | admission など publish 前に失敗した module では retract を行わない。元に戻せない副作用だけが残ることを防ぐ。 | 不要。 |
 | unregister は owner state の flush が成功してから claim を解放する。flush が失敗した場合は claim と store を保持し、plugin を registry に dead として戻す。 | flush は面ごとに進み部分削除を rollback しない。また built-in は自身の ECMP / steering / encap 規則で適用し、plugin が宣言していた mode や segment list や source は再現されない。 | flush 失敗は unregister を retry する。unregister 後の churn で転送の形が変わり得ることは運用条件として扱う。 |
-| upgrade は behavior claim を新しい集合へ 1 回で置換し、途中で別の plugin に codepoint を取られて巻き戻せなくなる形を避ける。publish 前の失敗は前の集合へ戻す。 | behavior を減らす upgrade では、外した codepoint の claim が旧 state の reconcile より先に返り、その間に届いた経路は built-in に渡る。 | 窓を避けたい場合は unregister で flush してから新しい集合で登録し直す。address は取り直しになる。 |
+| upgrade は build の前に behavior claim を旧集合と新集合の和集合に広げ、購読の前に新集合へ絞る。途中で別の plugin に codepoint を取られて巻き戻せなくなる形を避ける。publish 前の失敗は前の集合へ戻す。 | behavior を減らす upgrade では、外した codepoint の claim が旧 state の reconcile より先に返り、その間に届いた経路は built-in に渡る。 | 窓を避けたい場合は unregister で flush してから新しい集合で登録し直す。address は取り直しになる。 |
 | store 有効時は、再起動後の再宣言前でも SID inventory から owner state を撤去できる。 | inventory 導入前の SID 名は復元できない。owner 記録も失われた旧 entry は sweep できない。 | inventory を持つ plugin は WASM が読めなくても unregister する。旧 entry の残存を確認した場合は slot と locator を再利用しない。 |
 | manifest と state が揃っていれば、再起動時にも claim を予約して pinned state と built-in の対応を保つ。 | 新規登録や behavior を足す upgrade が manifest の rename 前に persist で失敗すると、その run は instance と claim と state を持って動くが、再起動時は manifest が無いので claim が予約されず、pinned state の codepoint が built-in へ流れる。 | persist 失敗の error を受けたら、登録を retry して manifest を揃えるか、unregister で state ごと flush する。 |
 | claim の寿命は plugin の状態の寿命に合わせる、が全体の不変条件である。 | local SID inventory の無い plugin の forget は、残存 state を残したまま claim と scope の予約を返す。 | 残存 state を確認し、force-delete の経路が入るまでは返された slot と locator を再利用しない。以後の残存 state は operator が引き受ける (既知の限界の節)。 |
@@ -1395,10 +1402,10 @@ SID は名前を復元できず、記録された owner から判定できる en
 
 | surface | 追跡場所 | restore 直後の prune | 再登録の prune | unregister の flush |
 |---|---|---|---|---|
-| headend | BPF map。reconciler が owner ごとに前回の apply の集合を記録し、全量 apply で全走査する | owner 記録がある entry は見える | 見える | 見える。広告と local SID の後に消し、失敗した entry と lease は残る |
+| headend | BPF map。reconciler が owner ごとに前回の apply の集合を記録し、全量 apply で全走査する | owner 記録がある entry は見える | 見える | 見える。広告の後、local SID の前に消し、失敗した entry と lease は残る |
 | local SID | cplane store の inventory と、それを復元した live 集合 | store 有効時は見える。削除対象だけを撤去する | 見える | 再宣言前でも inventory から削除できる。予約は map 撤去と inventory 更新の完了後に解放する |
 | 広告 | in-memory の live 集合。wire の所有は gobgp session の producer が追跡する | 見えない。再起動直後は空で、wire 側も session ごと消えている | 見える | 見える。最初に withdraw する |
-| behavior claim | demux の claim registry。withdraw の判定は path 単位の ledger も使う | prune の対象外。起動時に manifest から demux start より先に予約する | prune の対象外。upgrade は instantiate より前に新集合へ置換する | flush の対象外。flush 成功後に解放する |
+| behavior claim | demux の claim registry。withdraw の判定は path 単位の ledger も使う | prune の対象外。起動時に manifest から demux start より先に予約する | prune の対象外。upgrade は instantiate より前に旧集合との和集合を取り、購読の前に新集合へ置換する | flush の対象外。flush 成功後に解放する |
 | lease | in-memory の lease table。per-entry の owner map が最終 enforcement | headend の owner 走査からは見え、local SID と広告の分は見えない | owner state と一緒に見え、prune に伴って減る | owner state と一緒に消える。消せなかった entry の lease は残す |
 
 local SID の inventory を持つ plugin は、WASM が読み込めなくても `unregister` で
@@ -1406,7 +1413,7 @@ owner の状態を削除できます。inventory が残る間の `forget` は拒
 別 owner の entry との衝突や map 操作の失敗はエラーとして残し、claim と予約を保持します。
 衝突先の正しい owner を確認して解消してから `unregister` を再試行してください。
 
-inventory を持たない unrestored plugin の `forget` は、従来どおり claim と登録と
+inventory を持たない unrestored plugin の `forget` は、claim、委譲、登録と
 slot / locator の scope 予約を返し、map の状態を残します。名前を復元できない旧 SID や
 headend の残存 state はこの操作では削除できません。残存 entry が参照する slot を
 別の program に渡すと旧 aux bytes を新しい layout として読むため、その slot と
@@ -1446,6 +1453,43 @@ plugin のように見えるので、operator の手元で断ります。scope �
 しない登録は食い違いではありません。空の scope は意図的な deny-all で、
 capability が何であれ観測と log だけをする plugin として起動します
 (scope の節)。弾くのは中途半端な scope だけです。
+
+購読する family と input policy の grant に `ipv4_unicast` を書いた登録も拒否します。
+受け付けると、plugin は届かない経路を待ち続けます。購読に書いた場合は snapshot も
+毎回失敗します。
+RPC は `INVALID_ARGUMENT` を返します。検査は claim の取得と plugin の build より前に
+行うので、拒否された upgrade は稼働中の版、claim、広告、store のどれも変えません。
+購読する family は demux も登録時に検査します。grant を検査するのはここだけです。
+
+登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に
+見て、その後でほかの plugin との衝突を見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。
+`PERMISSION_DENIED` になるのは、内容の検査を通った native の登録だけです。
+
+以前の daemon が `ipv4_unicast` を含めて保存した manifest は、daemon を更新すると
+restore に失敗します。plugin は起動せず、`stats` の unrestored 枠に理由が出ます。
+behavior の claim、built-in からの委譲、pinned state、manifest は残るので、該当する
+経路が built-in に渡ることはありませんが、plugin を戻すまで更新もされません。
+戻し方は、family を書いた場所で違います。
+
+- 購読の family だけに書いていた場合は、`--family ipv4_unicast` を外して同じ名前で
+  登録し直します。それが唯一の `--family` だった場合は、代わりに必要な family を
+  指定します。`--family` を 1 つも付けない登録は全 family の購読になります。
+- input policy の grant に書いていた場合は、先に `unregister` します。残っている
+  input policy と違う policy での登録は拒否するためです。`unregister` は plugin の
+  転送状態と広告を撤去し、claim と委譲を解放します。grant を直して登録し直すまで、
+  委譲していた経路は built-in が自身の規則で適用します。claim していた behavior の
+  経路は `unregister` の中では built-in に渡しませんが、その後は保証しません。経路の
+  更新のほか、別の plugin の `unregister` や RIB replay でも渡ります。
+  購読の family にも書いていた場合は、登録し直すときにそちらも外します。
+
+戻さないと決めた plugin は `unregister` か `forget` で除きます。どちらも store から
+削除できた後に claim と委譲を解放し、委譲していた経路を built-in に渡します。daemon を
+再起動しても予約は戻りません。
+ただし、委譲していた経路と同じ NLRI に claim していた behavior の path も残っていると、
+Refresh はその NLRI の path をまとめて渡さず、claim の解放では渡し直しません。その経路は
+次の更新、RIB replay、または別の plugin の `unregister` などによる次の Refresh まで
+built-in に届きません。
+`forget` は map の状態を残すので、転送状態の inventory を持つ plugin では拒否します。
 
 ## lifecycle
 
@@ -1575,8 +1619,8 @@ section は spec 上 instantiate 中に実行されるので、これも guest �
 | restore 成功 | 起動時の予約のまま | 保持 | 追加 | local SID は inventory から予約し、再宣言で同じ address の entry を引き継ぐか作り直す。広告も宣言で作り直す |
 | restore 失敗 | 保持 (withhold 継続) | 保持 | publish 前の失敗は載せず unrestored に記録。publish 後の persist 失敗は動いたまま unrestored にも載る (下記) | prune 前の失敗は触らない。prune まで進んだ失敗は削除できた分だけ減る。slot と locator の予約は manifest の scope と SID inventory から残る |
 | upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input API の健全な状態は同じ入力権限・制限と byte 単位で同じ設定の場合だけ保持し、新 module の宣言が差分を吸収。設定変更は replay 前に旧状態を撤去 |
-| unregister | flush 成功後に解放 | flush 成功後に削除を試みる。running plugin の削除失敗は warning。unrestored plugin の削除失敗は error として再試行できる | 削除。flush 失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
-| forget (未走行かつ local SID inventory 無し) | 解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
+| unregister | flush 成功後に解放 | flush 成功後に削除する。削除の失敗は error として再試行できる | 削除。flush か store 削除の失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
+| forget (未走行かつ local SID と転送状態の inventory 無し) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
 
 input API を使う同名置換では、opaque な設定 bytes の変更も旧 forwarding set を保持しない条件です。
 host は `observe_only` 等の plugin 固有設定を解釈しません。
@@ -1604,21 +1648,23 @@ module の変更だけで同じ設定の意味が変わる場合まで、観測�
 - restore と再登録の prune は面ごと・entry ごとに進み、途中の失敗を
   rollback しません。prune で失敗した restore の map は「触らない」では
   なく、削除できた分だけ減った状態で残ります。
-- unregister の flush は広告の withdraw、local SID、headend の順に進みます。
-  withdraw が失敗した場合は SID と headend の削除へ進みません。それ以降の削除は
-  失敗した面を保持して残りも試み、削除済みの entry は rollback しません。
+- unregister の flush は広告の withdraw、MUP と EVPN の転送状態、headend、local SID の
+  順に進みます。headend の IPv4 と IPv6 は片方が失敗しても両方を試み、それ以外は
+  失敗した段階で止まって後の段階へ進みません。削除済みの entry は rollback しません。
   running plugin は dead として戻り、unrestored plugin はそのまま残るので retry
-  できます。running plugin の flush 成功後の store 削除失敗は warning に留めます。
-  unrestored plugin では store 削除の失敗も error とし、claim と管理情報を保持します。
+  できます。flush 成功後の store 削除の失敗も同じ扱いで、error を返し、claim、委譲、
+  管理情報を保持します。
   削除は manifest、module、directory の sync の順に進むので、どの段階で
   失敗したかで結果が分かれます。manifest の unlink 前なら restart が
-  plugin を持ち帰り (状態は flush 済みなので空から再開するだけです)、
-  unlink 後なら restart には既に見えません。
-- forget は claim を解放してから store を消すので、store 削除が失敗すると
-  error を返しつつ claim だけが先に失われます。unrestored の記録と slot /
-  locator の予約と map の状態は残ります。store 側は失敗の段階次第で、
-  manifest の unlink 前なら丸ごと残り、unlink 後なら restart が読む
-  manifest は既にありません。
+  manifest を読み直して restore をやり直します。状態は flush 済みなので plugin は
+  空の状態から始まります。ただし `ipv4_unicast` を挙げる manifest や、保存に
+  失敗した再登録より前の manifest のように restore できないものは再び
+  unrestored になり、claim と委譲をまた予約します。unlink 後なら restart には
+  既に見えません。
+- forget は store を消してから claim と委譲を解放します。store 削除が失敗すると
+  error を返し、claim、委譲、unrestored の記録、slot / locator の予約、map の状態は
+  すべて残るので、retry できます。store 側は失敗の段階次第で、manifest の
+  unlink 前なら丸ごと残り、unlink 後なら restart が読む manifest は既にありません。
 
 ### 状態遷移図
 
@@ -1636,7 +1682,6 @@ stateDiagram-v2
     state "稼働中かつ unrestored 表示" as RunningUnrestored
     state "flush 済み manifest 残存" as FlushedStored
     state "forget 後の残存 state" as Forgotten
-    state "forget 部分失敗" as ForgetPartial
     state "claim 予約なしの pinned state" as Orphaned
 
     [*] --> Absent
@@ -1666,13 +1711,16 @@ stateDiagram-v2
     Stored --> RunningUnrestored: restore の publish 後 persist 失敗
 
     Unrestored --> Running: 再登録または次回 restore の成功で unrestored を消す
-    Unrestored --> Forgotten: SID inventory 無しで forget 成功。claim と store と scope の予約を解放
-    Unrestored --> ForgetPartial: forget の途中失敗。claim だけ先に失う
+    Unrestored --> Forgotten: inventory 無しで forget 成功。store から削除し、claim と委譲と scope の予約を解放
+    Unrestored --> Unrestored: forget の store 削除失敗。予約はすべて残り retry できる
 
     RunningUnrestored --> Running: 登録の retry 成功で unrestored を消す
     RunningUnrestored --> RunningUnrestored: forget は running のため拒否
+    RunningUnrestored --> Absent: unregister。unrestored の記録も消す
 
     FlushedStored --> Running: 次回起動の restore。空の state から再開
+    FlushedStored --> Unrestored: 次回起動の restore が manifest を拒否。claim と委譲を再び予約
+    FlushedStored --> Absent: unregister の retry 成功
 
     VolatileRunning --> Running: 登録の retry で manifest を揃える
     VolatileRunning --> Stored: daemon restart で残った版の manifest を読む
@@ -1690,11 +1738,11 @@ stateDiagram-v2
   結末です。pinned state だけが残り、claim が予約されないのでその codepoint の
   経路は built-in へ流れます。不変条件の表の persist 失敗の行が対処です。
 - flush 済み manifest 残存は、unregister の flush が成功した後に store 削除
-  だけ失敗し、かつ manifest の unlink 前だった状態です。restart は空の
-  state で plugin を持ち帰ります。unlink 後の失敗なら manifest は無いので
-  未登録と同じです。
-- forget 部分失敗は claim だけ先に失われた状態で、unrestored の記録と slot /
-  locator の予約と map の状態は残ります。
+  だけ失敗し、かつ manifest の unlink 前だった状態です。running だった plugin は
+  dead として registry に残り、unrestored だった plugin は unrestored のまま
+  残ります。どちらも unregister を retry できます。restart は残った manifest で
+  restore をやり直し、その結果は上の unregister の flush の項と同じです。
+  unlink 後の失敗なら manifest は無いので未登録と同じです。
 
 restore 中に publish 後の persist 失敗が起きたときの二重表示は、instance が
 動いたまま restore 側が一律に失敗を記録するためです。実害は表示の混乱に
@@ -1753,6 +1801,7 @@ capability と scope はどちらも省略できますが、片方でも欠け�
 plugin には両方を与えます。`stats` は動いている plugin と、restore に失敗して
 claim だけ残っている plugin の両方を出し、scope は本体の表とは別の block に
 出します。後者は `vinbero plugin cplane forget --name <plugin>` で落とせます。
+local SID や転送 state の inventory が残る plugin は forget を拒否するので、`unregister` を使います。
 
 `stats` の `MEM_PAGES` は WASM の plugin の linear memory を `現在/最大/上限` の
 64 KiB page 数で表示し、RPC では `memory_pages`、`memory_peak_pages`、`memory_max_pages` です。
@@ -1765,7 +1814,8 @@ instance の値が残ります。同じ名前で登録し直すと 0 から数�
 native の plugin は上限を持たないので `-` です。
 
 `stats` の `FAMILIES` は登録した購読 family を表示し、省略時は `all` です。
-RPC の `families` はこの場合に空配列になります。`DELIVERY_IDLE` と RPC の
+RPC の `families` は省略時に空配列になります。同じ family を重ねて指定した登録は
+1 回の指定として扱います。`DELIVERY_IDLE` と RPC の
 `delivery_idle` は、受け付けた event と replay の完了 barrier の処理が終わり、
 snapshot の作成と再実行待ち、保留中の配送、snapshot debt が無い時点で true になります。
 dead な plugin は false です。これは取得時点の配送状態で、後続 event、実行中の

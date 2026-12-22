@@ -222,6 +222,12 @@ var (
 
 // RegisterOpaqueFamily registers spec in Vinbero's process-wide family table.
 // Re-registering an identical spec is idempotent; conflicting specs fail closed.
+//
+// This table alone does not make a BGP session carry the family: GoBGP also
+// needs it before the session starts, which gobgp.RegisterOpaqueFamily or
+// GlobalConfig.OpaqueFamilies does together with this registration. A family
+// registered here only, or after the session started, is listed as
+// deliverable and fails every full snapshot (see DeliverableFamilies).
 func RegisterOpaqueFamily(spec OpaqueFamilySpec) error {
 	if err := ValidateOpaqueFamilySpec(spec); err != nil {
 		return err
@@ -246,6 +252,8 @@ func RegisterOpaqueFamily(spec OpaqueFamilySpec) error {
 }
 
 // UnregisterOpaqueFamily removes a previously registered opaque family spec.
+// A family must stay registered while a BGP session runs or a consumer names
+// it; snapshots for that consumer fail afterwards.
 func UnregisterOpaqueFamily(name Family) {
 	opaqueSpecMu.Lock()
 	defer opaqueSpecMu.Unlock()

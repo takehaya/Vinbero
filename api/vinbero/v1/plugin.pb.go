@@ -1318,6 +1318,8 @@ type CplanePluginRegisterRequest struct {
 	Config []byte `protobuf:"bytes,3,opt,name=config,proto3" json:"config,omitempty"`
 	// Families restricts which BGP families the plugin is delivered, by the
 	// operator-facing name ("vpnv4", "evpn", ...). Empty means every family.
+	// "ipv4_unicast" is refused with INVALID_ARGUMENT, here and in an input
+	// grant: it is negotiated with peers, but no plugin receives its routes.
 	Families []string `protobuf:"bytes,4,rep,name=families,proto3" json:"families,omitempty"`
 	// EndpointBehaviors are the SRv6 endpoint behavior codepoints this
 	// plugin claims. Routes naming one are withheld from vinbero's own
@@ -2795,6 +2797,8 @@ type CplaneInputGrant struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
+	// Families must be among the ones the plugin subscribes to.
+	// "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
 	Families     []string `protobuf:"bytes,1,rep,name=families,proto3" json:"families,omitempty"`
 	RouteTargets []string `protobuf:"bytes,2,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
 	Prefixes     []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`
