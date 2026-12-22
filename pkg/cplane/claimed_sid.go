@@ -142,8 +142,12 @@ func (m *Manager) notifyPluginClaimsOffline(name string) {
 // The death is the generation's (lifecycle.go), recorded once: a second
 // mark moves nothing. A generation that does not hold the owner yet
 // removes nothing here.
-func (m *Manager) markPluginDead(p *plugin) {
-	if p.ops.die() == deathOfHolder {
+func (m *Manager) markPluginDead(p *plugin) { m.markPluginDeadOf(p, "") }
+
+// markPluginDeadOf is markPluginDead with the cause the plugin shows as its
+// input fault (PluginOps.die).
+func (m *Manager) markPluginDeadOf(p *plugin, fault string) {
+	if p.ops.die(fault) == deathOfHolder {
 		m.afterHolderDeath(p)
 	}
 }

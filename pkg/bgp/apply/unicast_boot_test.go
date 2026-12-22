@@ -1,0 +1,131 @@
+package apply
+
+import (
+	"errors"
+	"net/netip"
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/takehaya/vinbero/pkg/fib"
+)
+
+// Without graceful restart the applier removes the kernel routes an earlier
+// run left before it takes any route; with it they stay for the sweep.
+func TestEarlierRunUnicastAtBoot(t *testing.T) {
+	p1, p2 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48")
+	for _, m := range []struct {
+		name string
+		gr   bool
+	}{{"without graceful restart", false}, {"with graceful restart", true}} {
+		t.Run(m.name, func(t *testing.T) {
+			kf := newKernelFib(p1, p2)
+			newUnicastApplier(t, kf, m.gr, zap.NewNop())
+			for _, p := range []netip.Prefix{p1, p2} {
+				if kf.has(p) != m.gr {
+					t.Errorf("route %s present after boot = %v, want %v", p, kf.has(p), m.gr)
+				}
+			}
+		})
+	}
+}
+
+// A route the boot cannot remove is pending: the applier asks for a tracked
+// pass once the retry is wired, and the pass removes the route.
+func TestEarlierRunUnicastAtBootRetried(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:1::/48")
+	kf := newKernelFib(p)
+	kf.failDeletes = 1
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	if pending, _ := unicastState(a, p); !pending || !kf.has(p) {
+		t.Fatalf("after the failed delete: pending %v, route present %v; want both", pending, kf.has(p))
+	}
+	asked := 0
+	a.SetTrackedRetry(func() { asked++ })
+	if asked != 1 {
+		t.Errorf("tracked passes asked for = %d, want 1", asked)
+	}
+	a.retryPendingUnicast()
+	if pending, _ := unicastState(a, p); pending || kf.has(p) {
+		t.Errorf("after the retry: pending %v, route present %v; want neither", pending, kf.has(p))
+	}
+}
+
+// A boot that cannot list the routes logs that and removes none.
+func TestEarlierRunUnicastAtBootListFails(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:1::/48")
+	f := &cleanupFib{inventory: []fib.Route{{Prefix: p}}, listErr: errors.New("dump interrupted")}
+	core, logs := observer.New(zap.ErrorLevel)
+	newUnicastApplier(t, f, false, zap.New(core))
+	if len(f.deleted) != 0 {
+		t.Errorf("deleted %v without a listing", f.deleted)
+	}
+	if logs.Len() != 1 {
+		t.Errorf("errors logged = %v, want one", logs.All())
+	}
+}
+
+// partialFib is a kernelFib whose listings fail or miss a route, in the order
+// of plan; once it is used up they are complete.
+type partialFib struct {
+	*kernelFib
+	plan []string
+}
+
+func (f *partialFib) List() ([]fib.Route, error) {
+	routes, err := f.kernelFib.List()
+	if len(f.plan) == 0 || err != nil {
+		return routes, err
+	}
+	step := f.plan[0]
+	f.plan = f.plan[1:]
+	if step == "fail" {
+		return nil, errors.New("try again")
+	}
+	return routes[1:], nil
+}
+
+// A listing that fails, or misses a route without saying so, is followed by
+// another one, so no route stays.
+func TestEarlierRunUnicastAtBootListsAgain(t *testing.T) {
+	p1, p2 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48")
+	for _, plan := range [][]string{{"fail"}, {"miss one"}, {"fail", "miss one"}} {
+		f := &partialFib{kernelFib: newKernelFib(p1, p2), plan: plan}
+		newUnicastApplier(t, f, false, zap.NewNop())
+		if f.has(p1) || f.has(p2) {
+			t.Errorf("listings %v: route %s present %v, route %s present %v; want neither", plan, p1, f.has(p1), p2, f.has(p2))
+		}
+	}
+}
+
+// When an incomplete listing misses one route and deleting the returned route
+// fails, boot cleanup still lists again so the missed route is discovered and
+// removed while the failed route stays pending for tracked retry.
+func TestEarlierRunUnicastAtBootMissAndDeleteFailure(t *testing.T) {
+	p1, p2 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48")
+	kf := newKernelFib(p1, p2)
+	kf.failDeletes = 1
+	f := &partialFib{kernelFib: kf, plan: []string{"miss one"}}
+	a := newUnicastApplier(t, f, false, zap.NewNop())
+
+	// partialFib drops routes[0] on the first listing (returning only p2 or p1
+	// depending on map/order); whichever single route was returned failed to
+	// delete and must be pending, while the missed route must now be gone.
+	present := 0
+	for _, p := range []netip.Prefix{p1, p2} {
+		if kf.has(p) {
+			present++
+			if pending, _ := unicastState(a, p); !pending {
+				t.Errorf("remaining route %s is not marked pending", p)
+			}
+		}
+	}
+	if present != 1 {
+		t.Fatalf("routes still present after boot = %d, want 1 (failed delete pending, missed route removed)", present)
+	}
+	a.retryPendingUnicast()
+	if kf.has(p1) || kf.has(p2) {
+		t.Fatalf("after tracked retry: p1=%v p2=%v, want both removed", kf.has(p1), kf.has(p2))
+	}
+}

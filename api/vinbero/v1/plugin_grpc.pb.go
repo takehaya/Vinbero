@@ -52,11 +52,13 @@ type PluginServiceClient interface {
 	// Read the on-wire bytes stored at an index. Caller decodes via its own
 	// BTF / Go struct layout; the server returns raw bytes + the owner tag.
 	PluginAuxGet(ctx context.Context, in *PluginAuxGetRequest, opts ...grpc.CallOption) (*PluginAuxGetResponse, error)
-	// Zero the entry and release the index back to the allocator.
+	// Zero the entry and release the index back to the allocator. Refused
+	// with FailedPrecondition while a SID refers to the index.
 	PluginAuxFree(ctx context.Context, in *PluginAuxFreeRequest, opts ...grpc.CallOption) (*PluginAuxFreeResponse, error)
 	// Free every aux index owned by (map_type, slot). Use after
 	// PluginUnregister to release indices that were not freed by
-	// PluginAuxFree before the slot was retired.
+	// PluginAuxFree before the slot was retired. An index a SID still refers
+	// to is kept and reported.
 	PluginAuxPurge(ctx context.Context, in *PluginAuxPurgeRequest, opts ...grpc.CallOption) (*PluginAuxPurgeResponse, error)
 	// Enumerate aux indices currently owned by the given filter. Empty
 	// filter returns all live indices.
@@ -84,9 +86,9 @@ type PluginServiceClient interface {
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(ctx context.Context, in *CplanePluginStatsRequest, opts ...grpc.CallOption) (*CplanePluginStatsResponse, error)
 	// CplanePluginForget drops a plugin the store held that would not start:
-	// it releases the behaviors still claimed on its behalf and removes it
-	// from the store. The state it left in the maps is not touched, because
-	// nothing here knows what that state was for.
+	// it removes it from the store and releases the behaviors and the
+	// delegated routes still held on its behalf. The state it left in the maps
+	// is not touched, because nothing here knows what that state was for.
 	CplanePluginForget(ctx context.Context, in *CplanePluginForgetRequest, opts ...grpc.CallOption) (*CplanePluginForgetResponse, error)
 }
 
@@ -240,11 +242,13 @@ type PluginServiceServer interface {
 	// Read the on-wire bytes stored at an index. Caller decodes via its own
 	// BTF / Go struct layout; the server returns raw bytes + the owner tag.
 	PluginAuxGet(context.Context, *PluginAuxGetRequest) (*PluginAuxGetResponse, error)
-	// Zero the entry and release the index back to the allocator.
+	// Zero the entry and release the index back to the allocator. Refused
+	// with FailedPrecondition while a SID refers to the index.
 	PluginAuxFree(context.Context, *PluginAuxFreeRequest) (*PluginAuxFreeResponse, error)
 	// Free every aux index owned by (map_type, slot). Use after
 	// PluginUnregister to release indices that were not freed by
-	// PluginAuxFree before the slot was retired.
+	// PluginAuxFree before the slot was retired. An index a SID still refers
+	// to is kept and reported.
 	PluginAuxPurge(context.Context, *PluginAuxPurgeRequest) (*PluginAuxPurgeResponse, error)
 	// Enumerate aux indices currently owned by the given filter. Empty
 	// filter returns all live indices.
@@ -272,9 +276,9 @@ type PluginServiceServer interface {
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(context.Context, *CplanePluginStatsRequest) (*CplanePluginStatsResponse, error)
 	// CplanePluginForget drops a plugin the store held that would not start:
-	// it releases the behaviors still claimed on its behalf and removes it
-	// from the store. The state it left in the maps is not touched, because
-	// nothing here knows what that state was for.
+	// it removes it from the store and releases the behaviors and the
+	// delegated routes still held on its behalf. The state it left in the maps
+	// is not touched, because nothing here knows what that state was for.
 	CplanePluginForget(context.Context, *CplanePluginForgetRequest) (*CplanePluginForgetResponse, error)
 }
 

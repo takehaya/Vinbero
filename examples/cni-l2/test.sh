@@ -160,6 +160,11 @@ reaches_only() {
     ping_from "$from" "$ip" || return 1
     (($(in_echos "$pod") > p0 && $(in_echos "$other") == o0))
 }
+# drops_input <node>: br-l2 drops what it would hand to the node's stack.
+drops_input() { ip netns exec "cnil2-pe$1" tc filter show dev br-l2 ingress | grep -q vinbero_cni_drop; }
+# forwards_groups <node> <ifname>: the bridge forwards the port's frames to
+# reserved group addresses (LLDP, LACP) instead of handing them to the stack.
+forwards_groups() { ip -n "cnil2-pe$1" -d link show "$2" | grep -qE 'group_fwd_mask (0xfffd|65533)'; }
 # sysctl value of the bridge on a PE.
 br_sysctl() { ip netns exec "cnil2-pe$1" cat "/proc/sys/$2" 2>/dev/null; }
 
@@ -194,6 +199,8 @@ check "disable_ipv6=1 on br-l2" test "$(br_sysctl 1 net/ipv6/conf/br-l2/disable_
 check "ipv4 forwarding=0 on br-l2" test "$(br_sysctl 1 net/ipv4/conf/br-l2/forwarding)" = 0
 check "rp_filter=1 on br-l2" test "$(br_sysctl 1 net/ipv4/conf/br-l2/rp_filter)" = 1
 check "arp_ignore=8 on br-l2" test "$(br_sysctl 1 net/ipv4/conf/br-l2/arp_ignore)" = 8
+check "br-l2 drops its input to the host stack" drops_input 1
+check "pod1's port forwards the reserved groups" forwards_groups 1 "$veth1"
 check "br-l2 has no IPv6 address" test -z "$(ip -n "$PE1" -o -6 addr show dev br-l2 2>/dev/null)"
 
 eventually "PE2 learned pod1's MAC as remote" remote_mac 2 "$mac1" 100
@@ -245,9 +252,10 @@ check "pod2x -> $ip1x reaches tenant-l2b's pod1x only, not pod1" reaches_only "$
 
 echo "--- the bridge gives a pod no path into the host stack ---"
 brmac1=$(ip -n "$PE1" -o link show br-l2 | awk -F'link/ether ' '{print $2}' | awk '{print $1}')
-# A pod that discovers the bridge MAC and routes a node address through it:
-# rp_filter and forwarding must still drop it. Demonstrate with a UDP probe to
-# a node address, first hardened (no delivery), then with rp_filter off.
+# A pod that discovers the bridge MAC and routes a node address through it
+# must not reach the node. Demonstrate with a UDP probe to a node address,
+# first hardened (no delivery), then with the drop filter off (rp_filter
+# still drops it), then with rp_filter off too.
 ip -n "$POD1" neigh replace 10.255.0.1 lladdr "$brmac1" dev net1 nud permanent
 ip -n "$POD1" route replace 10.255.0.1/32 dev net1
 udp_probe() { # <listens-received?>
@@ -265,9 +273,48 @@ PY
     for _ in 1 2 3; do ip netns exec "$POD1" python3 -c 'import socket;socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(b"x",("10.255.0.1",9999))'; sleep 0.2; done
     wait "$lpid" 2>/dev/null || true
 }
-rm -f "$work/udp-hardened"
+# raw_probe <file> <dst mac>: pod1 broadcasts a UDP packet from 0.0.0.0, which
+# the kernel exempts from rp_filter, in a frame to <dst mac>.
+raw_probe() {
+    ip netns exec "$PE1" timeout 3 python3 - "$1" <<'PY' &
+import socket,sys
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+s.bind(("",9998)); s.settimeout(2.5)
+try:
+    s.recvfrom(64); open(sys.argv[1],"w").write("got")
+except Exception: pass
+PY
+    local lpid=$!
+    sleep 0.3
+    ip netns exec "$POD1" python3 - "$2" <<'PY'
+import socket,struct,sys,time
+mac=lambda m: bytes(int(x,16) for x in m.split(":"))
+udp=struct.pack("!HHHH",9998,9998,9,0)+b"x"
+ip=struct.pack("!BBHHHBBH4s4s",0x45,0,20+len(udp),0,0,64,17,0,b"\0"*4,b"\xff"*4)
+c=sum(struct.unpack("!10H",ip)); c=(c&0xffff)+(c>>16); c=~((c&0xffff)+(c>>16))&0xffff
+frame=mac(sys.argv[1])+mac("02:00:00:00:be:ef")+b"\x08\x00"+ip[:10]+struct.pack("!H",c)+ip[12:]+udp
+s=socket.socket(socket.AF_PACKET,socket.SOCK_RAW); s.bind(("net1",0))
+for _ in range(3): s.send(frame.ljust(60,b"\0")); time.sleep(0.2)
+PY
+    wait "$lpid" 2>/dev/null || true
+}
+bcast=ff:ff:ff:ff:ff:ff lldp=01:80:c2:00:00:0e
+rm -f "$work"/udp-* "$work"/raw-*
 udp_probe "$work/udp-hardened"
-check_not "UDP from a pod to a node address is dropped (rp_filter)" test -e "$work/udp-hardened"
+check_not "UDP from a pod to a node address is dropped" test -e "$work/udp-hardened"
+raw_probe "$work/raw-bcast" "$bcast"
+check_not "UDP broadcast from 0.0.0.0 does not reach the node" test -e "$work/raw-bcast"
+raw_probe "$work/raw-lldp" "$lldp"
+check_not "UDP in a frame to the LLDP group does not reach the node" test -e "$work/raw-lldp"
+# Negative controls: without the drop filter the two raw probes are delivered;
+# the sysctls alone still drop the one from the pod's address.
+ip netns exec "$PE1" tc filter del dev br-l2 ingress
+raw_probe "$work/raw-bcast-open" "$bcast"
+check "negative control: without the drop filter the broadcast is delivered" test -e "$work/raw-bcast-open"
+raw_probe "$work/raw-lldp-open" "$lldp"
+check "negative control: without the drop filter the LLDP group frame is delivered" test -e "$work/raw-lldp-open"
+udp_probe "$work/udp-sysctl"
+check_not "rp_filter alone drops UDP from a pod to a node address" test -e "$work/udp-sysctl"
 # Negative control: with rp_filter off the same probe is delivered, proving
 # the setting is what closes it.
 ip netns exec "$PE1" sysctl -qw net.ipv4.conf.br-l2.rp_filter=0
@@ -306,6 +353,7 @@ check "DEL pod1b" cni 1 DEL "$POD1B"
 check_not "pod1b's veth is gone" ip -n "$PE1" link show "$(host_veth "$POD1B")"
 check "re-ADD pod1b" cni_add 1 "$POD1B"
 ip1b=$(pod_ip "$POD1B")
+check "the ADD put the drop filter back" drops_input 1
 check "pod1 -> re-added pod1b" ping_from "$POD1" "$ip1b"
 
 echo "--- netns gone before DEL ---"
@@ -329,6 +377,8 @@ start_pe 1
 check "host veth re-attached after kill (PE1)" device_attached 1 "$veth1"
 check "PE1 kept pod1's bd circuit after kill" has_circuit 1 "$veth1" 100
 check "br-l2 still hardened after the daemon restart" test "$(br_sysctl 1 net/ipv4/conf/br-l2/rp_filter)" = 1
+check "br-l2 still drops its input after the daemon restart" drops_input 1
+check "pod1's port still forwards the reserved groups" forwards_groups 1 "$veth1"
 eventually "pod2 -> pod1 after the PE1 kill-restart" ping_from "$POD2" "$ip1"
 
 echo "--- DEL everything ---"

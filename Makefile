@@ -155,27 +155,12 @@ sdk-test: sdk-build build-targets ## Validate every built sample plugin via the 
 		./out/bin/vinbero plugin validate --prog "$$obj" --program "$$name" || exit 1; \
 	done
 
-# RO-write enforcement regression check: every plugin under
-# SDK_NEGATIVE_DIRS is expected to fail `vbctl plugin validate` with exit
-# code 1, not 2 (an ELF it cannot parse), and for a program it found. The
-# refusal is printed so the log shows its reason. If one of them ever passes, the validator silently
-# regressed — fail loudly.
+# Contract enforcement regression check: every plugin source under
+# SDK_NEGATIVE_DIRS must be refused, for the reason its expect-reject: line
+# names. See scripts/sdk_test_negative.sh.
 sdk-test-negative: build-targets ## Confirm validator rejects intentionally-bad sample plugins
-	@for d in $(SDK_NEGATIVE_DIRS); do \
-		echo "[sdk-test-negative] build $$d"; \
-		$(MAKE) -C $$d || exit 1; \
-		obj="$$d/plugin.o"; \
-		name=$$(basename $$d | tr '-' '_'); \
-		echo "[sdk-test-negative] expect-reject $$obj"; \
-		rc=0; out=$$(./out/bin/vinbero plugin validate --prog "$$obj" --program "$$name" 2>&1) || rc=$$?; \
-		echo "$$out"; \
-		if [ $$rc -ne 1 ] || echo "$$out" | grep -q 'not found in ELF'; then \
-			echo "FAIL: validate exited $$rc for $$obj, want 1 and a contract violation"; \
-			exit 1; \
-		else \
-			echo "OK: $$obj correctly rejected"; \
-		fi; \
-	done
+	@for d in $(SDK_NEGATIVE_DIRS); do $(MAKE) -C $$d || exit 1; done
+	./scripts/sdk_test_negative.sh ./out/bin/vinbero $(SDK_NEGATIVE_DIRS)
 
 sdk-clean: ## Clean every sample plugin under sdk/examples/ (positive + negative)
 	@for d in $(SDK_ALL_DIRS); do \
