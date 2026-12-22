@@ -1,0 +1,207 @@
+# ECMP path groups and fast reroute
+
+## Overview
+
+This document describes the data plane design of ECMP path groups, which spread a headend's traffic over several paths. An entry in a headend map can hold only one segment list. When several PEs advertise the same VPN prefix, the entry points to an ECMP path group, and traffic is spread over a weighted set of up to 8 paths. The design also lets a userspace prober reflect the liveness of each path with a single one-word write.
+
+This document covers the data plane (the eBPF maps, the selection logic in XDP and the `pkg/bpf` API), and what sits on top of it: path aggregation from BGP, EVPN aliasing, and the prober that detects the liveness of each path.
+
+## Maps
+
+A group is defined across three maps. Giving each writer its own map makes each update an atomic replacement of a value.
+
+| Map | Key | Value | Writer |
+|------|------|------|------|
+| ecmp_group_map | group_id (u32) | num_paths + weight[8] | control plane |
+| ecmp_path_map | {group_id, path_index} | headend_entry (the complete encap definition of one path) | control plane |
+| ecmp_live_map | group_id (u32) | u64 liveness bitmap (bit i = path i up) | prober |
+| ecmp_group_owner_map | group_id (u32) | owner tag | control plane (userspace only) |
+
+`headend_entry` has gained a `group_id` field. 0 is the sentinel, and such an entry works as a single-path entry, as before. If it is non-zero, the dispatcher resolves the group and sends the `headend_entry` of the chosen path into the usual tail call. Entries on the path side have `group_id` forced to 0 when written, so a group never refers to another group.
+
+Since a path holds a full `headend_entry` as its value, each path can have its own mode, src_addr and policy_id. SR Policy composition for colored routes (`resolve_sr_policy`) also works per path, unchanged.
+
+## Selection logic
+
+The dispatcher (`process_headend_v4/v6`) hashes the inner flow of a packet that hit the headend map with jhash. The input is the 5-tuple; for fragments, unknown protocols and IPv6 with extension headers it falls back to the 3-tuple {src, dst, proto}. For TCP, UDP, UDP-Lite, SCTP and DCCP, the first 4 bytes are {sport, dport}, so they are all read the same way.
+
+A path is chosen by hash % total over the cumulative weights, masked by the live bitmap. Changing the weights gives UCMP. A lookup miss in `ecmp_live_map` means there is no prober, and fails open to all paths live. When the bitmap is all down (the total live weight is 0), it also fails open to all paths. As long as BGP still holds that path set, spreading traffic over paths that may be degraded is judged better than dropping it. For cases where failing open is not allowed, such as single-active EVPN multihoming, bit 0 of `ecmp_group_info.flags` is reserved for fail-closed.
+
+Group resolution is centralized in `ecmp_resolve_headend`. When a group cannot be resolved (there is a group_id but no `ecmp_group_map` entry, or a path slot is missing), it falls back to the parent entry's own segment list. If the parent has no segments and is a pure group reference, it returns NULL and the caller drops the packet. Because the resolver owns this contract, later callers (such as EVPN aliasing) cannot forget to write the drop check.
+
+## Outer flow label entropy
+
+For encapsulated traffic between the same pair of PEs, the outer {src, dst} is identical for every flow, so ECMP at intermediate nodes in the underlay sticks to one path. To avoid this, the dispatcher writes the inner flow hash it computed into the outer IPv6 flow label (20 bits), following RFC 6437. Linux's IPv6 multipath hash includes the flow label by default, so intermediate nodes spread the traffic without any configuration.
+
+The flow hash is computed for every packet that goes through a headend, whether or not a group is involved, and the H.Encaps-family and GTP-family headends put it into the flow label through `headend_ctx_flow_label`. The GTP family also mixes in the TEID, because when the GTP-U ports are fixed, the outer 5-tuple is a single constant per eNB and UPF pair and the per-session entropy is lost. The L2 headend (H.Encaps.L2) and BUM replication in TC do not compute a hash, so their label stays 0. The hash is folded so that a non-zero hash always gives a non-zero label, so intermediate nodes never confuse labeled and unlabeled flows.
+
+The service programming return path carries a label for the same reason. On the return paths of End.AS and End.AD, the outer {src, dst} of the proxy circuit is fixed, so the hash is re-derived from the inner flow with `ecmp_flow_hash_l3` and put in the label. The End.AM return path forwards the packet's own outer header as is, so it does not re-derive. For Ethernet circuits, the inner packet is an L2 frame and no hash is computed, so the label stays 0. For details see [service programming](service_programming.md).
+
+This is a change in on-the-wire behavior on upgrade. The outer flow label used to be always 0, but from this version on, L3 and GTP encapsulation and the End.AS and End.AD return paths carry a non-zero label. External checks or tests that assume the label bytes match exactly need to be updated.
+
+## Atomicity of updates
+
+No double buffering is used; a convention on the order of writes absorbs inconsistencies during an update.
+
+- Replacing one path is a single Put into `ecmp_path_map`, and replacing a value in a HASH map is atomic under RCU (`SetEcmpPath`).
+- To grow a group, the paths are written first and `ecmp_group_info` is updated afterwards, so that a reader that sees the new num_paths never misses a path.
+- To shrink a group, `ecmp_group_info` is updated first, and the surplus path slots are deleted afterwards.
+- Even if a path lookup misses in the gap of an update, the dispatcher falls back to the parent entry, so only a few packets take the fallback path.
+- Reflecting liveness is the replacement of a single 8-byte value in `ecmp_live_map`. The prober and the control plane never write the same element.
+- When a group is redefined with `PutEcmpGroup`, the liveness bitmap is deleted and the group returns to the fail-open default. The bit positions in the bitmap refer to the old path set, and keeping them would starve the new paths until the prober's next write. The prober registers again after a group change.
+- Before a group is deleted, the headend entries that refer to it are deleted first or rewritten to have no group. A pure group reference with no fallback segments drops traffic by design once the group is gone, and this layer does not track reverse references.
+
+## Persistence and restart
+
+`ecmp_group_map`, `ecmp_path_map` and `ecmp_group_owner_map` are pinned. Entries in the pinned headend maps keep referring to a group_id, so the group definitions have to survive with them. `ecmp_live_map` is deliberately not pinned. Until the prober registers again, a miss counts as fail open, so that stale liveness verdicts from before the restart cannot blackhole paths.
+
+## pkg/bpf API
+
+- `PutEcmpGroup(groupID, paths []EcmpPath, owner)` installs and updates a whole group. `EcmpPath` bundles a path's encap definition and its weight in one struct, so the indexes of parallel slices cannot drift apart. group_id 0 is rejected, and so is a path with weight 0 (0 marks an unused slot).
+- `SetEcmpPath(groupID, pathIndex, entry, owner)` atomically replaces one path of an existing group. An index outside num_paths is rejected.
+- `SetEcmpLive(groupID, bitmap)` / `GetEcmpLive` / `DeleteEcmpLive` are for the prober's fast reroute and are outside owner management.
+- `DeleteEcmpGroup` checks the owner and deletes the group info, paths, liveness and owner in that order. `ForceDeleteEcmpGroup` ignores the owner.
+- `GetEcmpGroup` / `ListEcmpGroups` are for introspection.
+
+The owner tag uses the same mechanism as the other headend maps and is recorded per group_id.
+
+## Capacity settings
+
+`settings.entries.ecmp_group.capacity` in the config sets the capacity of `ecmp_group_map`, `ecmp_group_owner_map` and `ecmp_live_map`, and `ecmp_path_map` gets 8 times that (one per path slot). The defaults are 1024 and 8192 respectively.
+
+## Sharing with plugins
+
+In the plugin shared map partition, all three of `ecmp_group_map`, `ecmp_path_map` and `ecmp_live_map` are classified as read-only. Liveness is control-plane-owned state that only the userspace prober writes; letting plugins write it would let them force reroutes the prober never asked for. If an implementation that clears liveness bits on the BPF side (for example, triggered by TX errors) is added in the future, `ecmp_live_map` will be reclassified as read-write at that point.
+
+The sizes of `headend_entry` and `tailcall_ctx` change, so this change breaks the plugin ABI. The plugin SDK is bumped to v4, and plugin ELFs compiled with an older SDK are rejected by the MapReplacements compatibility check in `PluginRegister`, so recompile them with the v4 headers.
+
+## BGP path identity
+
+Even if the data plane can hold several paths, the receiver cannot build a group unless it can tell the paths apart. gobgp delivers each PE's path for the same NLRI separately, but Vinbero's conversion threw the source away, so the advertisement from a second PE could not be told apart from an update of the first.
+
+So `RouteEvent` now carries `PathSource{Peer, PathID}`. `Peer` is the neighbor the path was learned from, and is the zero value for paths originated by this node. `PathID` is the RFC 7911 ADD-PATH identifier, and is 0 if ADD-PATH was not negotiated. It is unique only within a peer, so paths are always identified by the pair, never by `PathID` alone.
+
+The conversion is centralized in one place, `pathToRouteEvent`, and both the live subscription and the loc-rib snapshot go through it. Path identity therefore shows up in watch, `ListRoutes` and replay all at once.
+
+`add_paths_receive` in the peer settings negotiates ADD-PATH receive. It is needed behind a route reflector. By default a reflector reflects only the best path per prefix, so without it the paths of the other PEs never arrive at all, and nothing the receiver does can recover them. In an iBGP full mesh each PE sends its own path directly, so it is not needed. The send direction is not enabled: Vinbero does not advertise multiple paths for its own NLRI, so it does not negotiate a capability it does not use.
+
+## L3VPN path aggregation
+
+Received VPN routes are aggregated into one ECMP group per `{VRF, family, prefix}`. The RD is not part of the key. Each PE advertising the same prefix uses its own RD, so with the RD in the key the second PE's route would become a separate entry and overwrite the first.
+
+The trigger's owner does not depend on the RD either (`OwnerBGPVPN` with an empty RD). A path from any PE can update the same trigger, and when one PE withdraws, the group keeps forwarding over the remaining PEs' paths.
+
+There is one group per {VRF, family, prefix}. If several VRFs import the received route, each VRF has its own group and trigger, and they do not share them even for the same path set. Paths of PEs that go into different VRFs never mix in one group. Group ids are unique across the node and are not numbered again per VRF. The limit on tracked destinations (4096) is also the total over all VRFs.
+
+A path is identified by `{rd, PathSource}`. The RD distinguishes PEs and `PathSource` distinguishes paths within a peer, so advertisements from two PEs, and several paths from one peer over ADD-PATH, are all kept as separate paths.
+
+The members to program are deduplicated by SID, sorted by SID, and cut off at 8. The fixed order is not for appearance. The data plane chooses a path by the remainder modulo the member count, so if the order depended on Go's map iteration order, the flows would be spread differently on every reconcile even for the same path set. Paths that resolve to the same SID forward identically, so they are deduplicated. Programming both would silently double that PE's share.
+
+Tracking is limited to 4096 destinations (`{VRF, family, prefix}`) across the node and 32 paths per destination. Both are limits against a peer that sends a flood of paths. At the path limit, the first 32 paths are kept, in the same order used to choose members (by SID, then for the same SID by origin (L3VPN / EVPN RT5), RD, Ethernet Tag, peer and ADD-PATH identifier), and paths that sort after them are discarded. Which paths are kept does not depend on arrival order. Prefixes beyond the destination limit are discarded. Discarded routes are not recorded, so when a withdraw frees a slot, Vinbero receives the loc-rib of the discarded route's family again (`vpnv4` / `vpnv6` for L3VPN, `evpn` for EVPN RT5) ([Retrying failed writes](srv6_bgp.md#retrying-failed-writes)) and takes the routes in anew.
+
+Besides the group_id, the trigger entry also holds the segments of the first member. When the data plane cannot resolve the group it falls back to the trigger's own segments, so in the window during a reconcile, forwarding degrades to a single path instead of dropping. Triggers from the previous run are deleted at startup even if they remain in a pinned map ([vrf.md](vrf.md#deleting-bgp-entries-at-startup)).
+
+Group ids cannot survive a restart. The owner tag must fit in 64 bytes, and with the prefix in it an IPv6 tag would overflow, so there is no record of which group belonged to which prefix. Instead, at startup Vinbero sweeps the groups it owns, which keeps orphans from piling up generation after generation, and resumes numbering above the ids that remain, so as not to collide with groups held by other owners. It also avoids the ids that triggers remaining in the map point to, whoever owns the trigger, and numbers above them. If such an id is in the range of the EVPN segment groups (`0x80000000` and above), segment group numbering resumes above it. A group can be gone while its trigger remains, for example after a graceful restart cleanup, and if that id were assigned to another prefix, the trigger's traffic would be sent to that prefix's SID.
+
+## Multipath in the kernel FIB
+
+IPv6 unicast routes learned over BGP are injected into the kernel FIB from `pkg/fib`. A `Route` can now hold several next hops, and when it has two or more they are passed to netlink as `MultiPath`. Even if several peers advertise the same prefix, the BGP applier writes only one route ([srv6_bgp.md](srv6_bgp.md#when-ipv6-unicast-routes-arrive-from-several-peers)).
+
+With a single next hop, the route is written as an ordinary gateway route rather than a multipath route. The kernel normalizes a one-element multipath into an ordinary route when it returns it, so a route written as multipath would no longer match itself after a round trip.
+
+Weights are handled as natural values starting at 1 and converted at the netlink boundary. On the wire, `rtnh_hops` is one less than the weight, so passing the weight through unchanged would give every next hop one share too many. Because the boundary absorbs this, higher-level code does not need to be aware of the difference. A weight of 0 is read as 1, since no caller means a next hop with a zero share.
+
+## Removing a VPN group
+
+When the last path of a built-in VPN is removed, the group is deleted only after the trigger has been deleted successfully, and the group ID is reused only after both deletions have succeeded. If deleting the trigger fails, the group and its bookkeeping are kept, so that a stale trigger cannot point to a group belonging to another prefix. If deleting the group fails, the ID also stays reserved.
+A failed deletion can be retried by a later withdraw of the same prefix. If the same route is advertised again, the group and trigger are rebuilt rather than skipped on the strength of the earlier record of a successful write.
+
+## Observation API
+
+Groups can be read through `HeadendGroupService`. `vbctl headend-group list` lists the groups, and `vbctl headend-group get <group-id>` returns each member's segment list, weight, policy and liveness. There is no write API: groups are written by received BGP routes as they arrive, and are not something an operator creates.
+
+The prefix is not recorded on the group side, so it is found by scanning the headend maps for trigger entries whose `group_id` matches. This does not depend on the applier's in-memory state, so the answer is the same no matter who wrote the group, and it can still be found after a restart wipes the applier's state. Conversely, for a group whose trigger has not been written yet, the prefix can be empty. The scan covers every VRF. Triggers in the global VRF are shown as just the prefix, and triggers in other VRFs with the VRF name added, as in `10.2.0.0/24 vrf tenant-a` (a vrf_id with no existing VRF is shown as `vrf_id=N`).
+
+Liveness distinguishes "the prober has not reported yet" from "all paths really are alive". The data plane uses all paths in both cases, so the behavior is the same, but the meaning differs when you are investigating why traffic moved.
+
+## Weighted segment lists in SR Policy
+
+A candidate path can hold several Segment Lists, which together form a weighted ECMP set (RFC 9256 2.2). The receiver decodes all of them and puts them, each with its weight, into `CandidatePath.SegmentLists`. Previously only the first one was kept and the rest were discarded.
+
+When there is no Weight sub-TLV, the lists are treated as equal shares, because RFC 9256 sets the default value to 1.
+
+When there is a Weight sub-TLV with the value 0, that list is dropped. Leaving the weight out and an explicit 0 are different things, and treating them as the same would override the advertiser's intent. RFC 9256 defines a segment list with weight 0 as invalid, and an explicit 0 is the sender saying that it takes the list out of the ECMP set. Reading it as the default would bring back a list the sender disabled, and if that list came first it would become the list that actually gets programmed.
+
+A broken list causes only that list to be dropped. Under the assumption that there was only one list, making the whole candidate ineligible when it was broken was the right call: steering to a route built from a list that could not be read is more dangerous than steering to a lower-preference alternative. When there are several lists, the others are independent descriptions toward the same endpoint, so dropping all of them over one broken list would throw away a policy that is still usable. A candidate with no usable list becomes ineligible, as before.
+
+A list that points to no segment at all is also dropped as unusable. Treating an empty list as valid would install a policy that encapsulates toward nowhere.
+
+For now, only the first list is programmed. Weighted selection on the data plane side is a later change.
+
+## Decoding EVPN RT1
+
+RT1 Ethernet A-D routes are decoded. Previously there was no decoding at all, and they were discarded in the applier's default branch.
+
+One NLRI type carries two different claims, distinguished by the Ethernet Tag. Per-ES (tag = MAX-ET) is a claim about the whole segment, and its withdraw is the signal for a mass withdraw. Traffic can converge away from the failed link without waiting for MACs to be withdrawn one by one (RFC 7432 8.2). Per-EVI (any other tag) is a claim about one broadcast domain, and its SRv6 SID makes aliasing possible: it is where traffic goes for MACs learned only from other PEs.
+
+The Single-Active bit is read from the ESI Label extended community of the per-ES route. When it is set, aliasing is forbidden. In single-active mode only the DF forwards, so spreading traffic over the PEs advertising the ES would black-hole the share that reaches a non-DF.
+
+The two forms also take the transposition from different places. Per-EVI takes it from the MPLS label of the NLRI, like RT2, but per-ES sets that label to 0 and carries the Argument in the 24-bit label of the ESI Label extended community (RFC 9252). Reading the NLRI label for per-ES would lose the transposed bits and build a SID that points somewhere else entirely. gobgp decodes both as 3-byte raw values, so the units match.
+
+### Advertising
+
+On the sending side, `PushEVPNEthernetAD` / `WithdrawEVPNEthernetAD` in `EVPNController` follow the same operator-explicit style as RT2/RT3/RT4 (`BgpAdvertiseEvpnAd` in `BgpRouteService`, `vbctl bgp advertise-evpn-ad`). The Ethernet Tag selects the form. With MAX-ET the route is per-ES and carries the ESI Label extended community (with the Single-Active bit set by `--single-active`); with any other tag it is per-EVI and carries this PE's End.DT2U SID in the SRv6 L2 Service TLV. To build aliasing, the receiver needs both forms from the same PE, so an all-active PE advertises the two as a pair. No transposition is used; the route goes out with label 0 and the full 128-bit SID (the same decision as for RT2/RT3). The SID Structure of the locator that allocated the SID (or, if there is no record, of the longest registered locator that contains the SID) is attached. If the allocating locator is not registered yet, none is attached. Automatic advertisement from the local ES state is left for later, because per-EVI needs a mapping of which bd this ESI belongs to; it is not in the exporter yet.
+
+### Aliasing
+
+Using the SIDs carried by per-EVI A-D routes, forwarding to a multi-homed segment becomes an ECMP group over the PEs (RFC 7432 8.4).
+
+The group is placed by reusing the existing bd_peer mechanism. One synthetic ES peer is created per `{bridge domain, ESI}`, and its `headend_entry` holds the group_id. The FDB entries of the MACs learned on the segment point to this ES peer instead of the bd_peer of the advertising PE. The FDB hit side in `l2_headend.c` only goes through `ecmp_resolve_headend` before the tail_call, so there are no side tables and no new maps. The ES peer is placed outside the flood slots (`0..MAX_BUM_NEXTHOPS-1`), in the range for Ethernet Segment peers (index 32 to 63, [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd)), and is also marked flood-exclude, so BUM replication structurally cannot see it. MAC learning does not rewrite FDB entries that point into this range either.
+
+The group members are the per-EVI SIDs of the PEs that advertise per-EVI A-D and declare all-active in their per-ES A-D. When the same per-EVI route is received from several neighbors, every PE they point to is a candidate. The member set is derived from the route state (the `eviAD` / `esAD` ledgers) on every reconcile, sorted deterministically by SID, deduplicated for identical SIDs (anycast), and capped at the data plane limit of 8. This is the same decision as for `vpngroup` in L3VPN. group_ids from `0x80000000` up are set aside for EVPN so they do not collide with the L3VPN allocator. The owner is `OwnerBGPEVPNGroup`; on restart, the groups of the previous generation are swept and then rebuilt by the rib replay.
+
+Having the FDB point to a segment rather than a particular PE also fixes the withdraw defect for the same MAC on multiple PEs. In all-active mode, several PEs advertise the same MAC, each with its own RD, but the data plane has only one key `{bd, MAC}`. Previously, the withdraw from the first PE removed the shared entry altogether. Now contributions are counted per `{bd, MAC}`, and the FDB entry is deleted only when the last contribution goes away. When several PEs advertised the same MAC without aliasing (ESI zero, or no A-D), and the contribution that wrote the FDB entry goes away, the FDB entry is reinstalled from the surviving contribution whose advertisement arrived last.
+
+L2 routes did not compute a flow hash before, so `ecmp_flow_hash_l2` was added to `try_l2_headend`. If the payload is IP, it hashes the inner 5-tuple (stripping up to two VLAN tags to find the L3 offset); for non-IP frames such as ARP it falls back to the MAC pair + ethertype. This hash is used both for path selection and for the outer flow label, so H.Encaps.L2 encapsulation now stamps an outer flow label as well, and underlay ECMP can spread traffic between a pair of PEs.
+
+### Mass withdraw
+
+A withdraw of a per-ES A-D route is a claim that the whole segment has been lost from that PE (RFC 7432 8.2). If Vinbero waited for per-MAC withdraws, a segment carrying thousands of MACs would stay black-holed until all of them were withdrawn, and that is why this signal exists.
+
+On a segment where aliasing is in effect, the withdraw first removes that PE's member from the group. Convergence takes a single rewrite of the group, and the MACs' FDB entries keep pointing to the ES peer, because the surviving PEs can still forward. However, if the RT2 for the same NLRI has also been received from another neighbor as a route pointing to a different PE, the MAC switches to that route. That PE's RT2 ledger is drained contribution by contribution as the later RT2 withdraws arrive. If the group is torn down later, the MACs of that PE that remain are removed at that point. When no group remains (aliasing was never built, or this was the last PE), the MACs that PE taught are removed together using the `{ESI, PE}` reverse index, as before.
+
+The PE that a withdraw names is looked up from the per-ES routes received from that neighbor. A real BGP withdraw carries only the NLRI (`{RD, ESI}`) in MP_UNREACH and has no next hop attribute. The first implementation relied on the event's next hop: it passed with the synthetic events of the unit tests (which include a next hop) but silently dropped real withdraws from the wire, a defect found by the evpn-multihoming interop test. A withdraw of a route that was never received is a no-op when it has no next hop.
+
+Whether a PE is attached to a segment is decided by the number of per-ES routes pointing to `{ESI, PE}` (`esAD`). With two route reflectors, or when a PE advertises several per-ES routes with a per-VRF RD, mass withdraw does not take effect until the last of them is withdrawn. If the Single-Active bit is set on even one of them, aliasing is not done.
+
+Single-homed MACs (ESI all zero) are not indexed. They belong to no segment, so a per-ES withdraw can never be a claim about such a MAC. A per-EVI withdraw is not treated as a mass withdraw; it only removes one member from the group. When the members run out, the group and the ES peer are torn down and the FDB entries go back to the bd_peer of the advertising PE.
+
+Even after a mass withdraw, the RT2 routes stay in BGP and arrive again in a loc-rib replay. To keep them from coming back, the withdrawn `{ESI, PE}` is marked (`esWithdrawn`), and while the mark is there, RT2 routes pointing to that PE and segment are not used (except for MACs covered by an aliasing group). When the per-ES route is advertised again, the mark is cleared and the MACs are restored from the remembered RT2 routes. gobgp does not resend an unchanged RT2, so Vinbero does not wait for the RT2 to be advertised again. The mark stays until the PE comes back, even if the RT2 routes disappear in the meantime, because the same route can arrive once more, for example when a plugin releases an RT2 it had claimed. The number of marks has the same limit as the per-ES routes; when it would be exceeded, marks with no RT2 routes are removed first.
+
+## Prober
+
+`pkg/prober` detects the liveness of each group member and writes an 8-byte bitmap into `ecmp_live_map`. The prober is the fast mask and the BGP withdraw is the slow truth. With the defaults (interval 100ms, multiplier 3), detection takes about 300ms, so degraded paths can be removed two orders of magnitude faster than the BGP hold time.
+
+The probe is an SRv6 self-probe. It sends an ICMPv6 echo request with the transport part of the member's segment list in the SRH, with the routable address of the advertising PE (the BGP next hop) as the final destination. The remote side needs only the kernel's ICMPv6 reply; no peer implementation such as BFD is required. The member's terminal segment is the remote service SID, so it is not part of the probe's path. A service SID is not End, so a packet with an SRH whose segments left is non-zero is dropped there and the probe cannot work. A member whose next hop cannot be determined is unprobeable and is pinned up. Taking a path down because it cannot be probed would turn a mere lack of information into a reroute.
+
+On the send side, the prober builds IPv6 + SRH + ICMPv6 itself on an IPPROTO_RAW socket (the checksum is computed for the final destination, following RFC 8200). On the receive side, a kernel filter on the ICMPv6 raw socket lets only echo replies through. A reply is matched by its source address and by a random cookie per probe (the echo payload), so pings from unrelated processes and spoofed replies cannot keep a dead path up. The verdict folds in whether the previous round got a reply at send time, and also counts a late reply to the previous round's probe as alive, so paths with an RTT of up to 2 intervals can be handled. It has hysteresis: multiplier consecutive misses take a path down, and the same number of consecutive replies bring it back up.
+
+For the probe source, `bgp.global.next_hop` (the PE's loopback) is preferred. Echo replies come back over plain IPv6, not SRv6, so the source has to be an address the kernel really owns and delivers locally. The locator base (the encap source) is normally not assigned to any interface, so it is only a fallback. The probe source is decided once at startup, so if the prober is using the locator base as a fallback and the source locator is registered again with a different prefix, the probe source does not change. A link-local next hop cannot carry a zone, so it is treated as unprobeable and pinned up.
+
+Each time the applier writes a group, it replaces the member set with `Register(groupID, targets)`, and calls `Unregister` when it tears the group down. A replacement carries over the state of identical targets (paths whose destination and transport segments match), so membership churn cannot revive a dead path. New paths are registered as up, and from then on the bitmap is rewritten only when a state changes. The L3VPN side puts the next hop in `vpnPath` and takes it from the member, and the EVPN side uses the PE that advertised the per-EVI A-D. Changes of next hop are part of the fingerprint, so a target is registered again even if its SID stays the same.
+
+The settings are `prober: {enable, interval_ms, multiplier}`, and they require the BGP applier and an encap source. The state can be viewed with `ProberService` / `vbctl prober status`, which shows the up/down state, miss streak and RTT of each path.
+
+For a steered path (SR Policy composition), the probe embeds the installed transport of the policy the member refers to at the head of its journey. The probe follows the same sequence of waypoints that XDP prepends before the service SID, so if a waypoint's End dies, the path goes down even when the PE itself is still reachable. When the policy's transport changes (a candidate switch, a withdraw, a local CRUD), the transport-change hook of `srPolicyTable` registers the probe targets of the affected groups again. The data plane entries refer to the policy by id and need no rewrite, but the probe registration contains the transport itself, so if left alone the prober would keep probing an old path that carries no traffic.
+
+The transport's own terminal segment is not part of the journey. The last segment of an SR Policy is the one that lands on the endpoint, and End on a Linux endpoint refuses to forward to an address the node itself owns, as loop prevention (the route lookup after End excludes local routes, and the packet falls into the discard dst. Real traffic goes on after End to a route, the service SID, so it never hits this). If the terminal End were left in the journey, probes whose next hop is the same node's loopback (Dst) would be dropped permanently, and healthy paths would be falsely marked down. Ending the journey at Dst puts the same liveness question to the same node. The cost is that a terminal transport segment placed on a node other than the endpoint is not probed.
+
+Interop testing is done by the failure injection of sr-policy-2site (down when the waypoint End SID is deleted, up when it is restored).
+
+The probe destination is the PE's loopback, not the service SID (under the locator) itself. The member entries of L3VPN and EVPN have a single service SID, so the probe degenerates into a plain echo. As a result, a failure in which the underlay still has a route to the loopback but has lost only the route to the locator prefix cannot be detected. This shared-fate assumption (the loopback and the locator follow the same underlay path) holds for common PE designs, but in networks that separate them on purpose the prober's guarantee is weaker. An extension that probes a routable address under the locator is left for later.
+
+## Limitations and future work
+
+- The values of `mup_uplink_v4/v6_map` are also `headend_entry`, but they are looked up inside the behavior program and do not go through group resolution. `CreateMupUplinkV4/V6` forces `group_id` to 0 when writing.
+- For weighted segment lists in SR Policy, decoding on the receive side is done (see above). The data plane side will be extended by adding a group_id to `sr_policy_value` and selecting with `tailcall_ctx.flow_hash`. This is why flow_hash was put into tailcall_ctx ahead of time.
+- The hash seed is fixed. Path selection only needs to be stable per flow within a node, and a fixed seed makes BPF_PROG_TEST_RUN tests reproducible.
