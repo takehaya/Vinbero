@@ -321,19 +321,21 @@ static __noinline int try_service_return(
         // return program at an L3 header it would strip.
         l3_offset = 0;
     } else {
-        // L3 circuit: ND / multicast / broadcast is link maintenance too
-        // (an IPv6 ethertype match includes NS/NA), and must reach the
-        // kernel instead of being encapsulated into the chain.
+        // L3 circuit: ND, multicast and link-local traffic is link
+        // maintenance too (an IPv6 ethertype match includes NS/NA, unicast
+        // ones to the gateway's global address as well), and must reach
+        // the kernel instead of being encapsulated into the chain. IPv6
+        // uses the headend lookup's test (l3_for_kernel_v6); IPv4 passes
+        // every destination from 224.0.0.0 up, a superset of
+        // l3_for_kernel_v4 that also takes in the reserved 240.0.0.0/4.
         void *data = (void *)(long)ctx->data;
         void *data_end = (void *)(long)ctx->data_end;
         if (eth_proto == bpf_htons(ETH_P_IPV6)) {
             struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
             if ((void *)(ip6h + 1) > data_end)
                 return XDP_PASS;
-            __u8 d0 = ip6h->daddr.s6_addr[0];
-            __u8 d1 = ip6h->daddr.s6_addr[1];
-            if (d0 == 0xff || (d0 == 0xfe && (d1 & 0xc0) == 0x80))
-                return XDP_PASS; // multicast / link-local destination
+            if (l3_for_kernel_v6(ip6h, data_end))
+                return XDP_PASS;
         } else {
             struct iphdr *iph = (struct iphdr *)(data + l3_offset);
             if ((void *)(iph + 1) > data_end)

@@ -1,6 +1,72 @@
 // SRv6 dispatchers — tail call entry points from the main pipeline.
 // Included from xdp_prog.c — not compiled standalone.
 
+#define ICMPV6_ND_FIRST 133 // Router Solicitation
+#define ICMPV6_ND_LAST  137 // Redirect
+// Hop-by-Hop and Destination Options headers skipped in front of an ICMPv6
+// header when looking for a Neighbor Discovery message.
+#define ND_MAX_EXT_HDRS 2
+
+// Whether the ICMPv6 message behind ip6h, after at most ND_MAX_EXT_HDRS
+// Hop-by-Hop or Destination Options headers, is a Neighbor Discovery
+// message. The type byte must lie inside both the frame and the IPv6
+// payload length. ip6h must be bounds-checked for a struct ipv6hdr.
+static __always_inline int ipv6_is_nd(struct ipv6hdr *ip6h, void *data_end)
+{
+    __u8 nh = ip6h->nexthdr;
+    __u8 *p = (__u8 *)(ip6h + 1);
+    __u32 off = 0; // bytes into the IPv6 payload
+#pragma unroll
+    for (int i = 0; i < ND_MAX_EXT_HDRS; i++) {
+        if (nh != IPPROTO_HOPOPTS && nh != IPPROTO_DSTOPTS)
+            break;
+        struct ipv6_opt_hdr *ext = (struct ipv6_opt_hdr *)p;
+        if ((void *)(ext + 1) > data_end)
+            return 0;
+        nh = ext->nexthdr;
+        __u32 len = ((__u32)ext->hdrlen + 1) * 8;
+        p += len;
+        off += len;
+    }
+    if (nh != IPPROTO_ICMPV6)
+        return 0;
+    if ((void *)(p + 1) > data_end || bpf_ntohs(ip6h->payload_len) <= off)
+        return 0;
+    return *p >= ICMPV6_ND_FIRST && *p <= ICMPV6_ND_LAST;
+}
+
+// Packets a covering headend entry (a VRF's ::/0 or 0.0.0.0/0 above all)
+// must not encapsulate, whatever table covers their destination: they are
+// for this node's kernel, which no unicast route forwards them through.
+// Link-scoped traffic needs the local kernel: IPv6 packets to a link-local
+// destination (fe80::/10) and every Neighbor Discovery message (ICMPv6
+// types 133 to 137, which a neighbour also sends to a unicast global
+// address). Multicast (ff00::/8, 224.0.0.0/4) and the IPv4 limited
+// broadcast are left to the kernel too, global-scope multicast included:
+// Vinbero does not carry multicast over a headend entry, and the kernel's
+// multicast routing, if any, handles it. The node's own unicast addresses
+// and an IPv4 subnet's directed broadcast are not recognized here.
+//
+// The headend lookup (process_headend_v4/v6) and the service-proxy return
+// front door (try_service_return) both hand these packets to the kernel.
+// ip6h must be bounds-checked for a struct ipv6hdr.
+static __always_inline int l3_for_kernel_v6(struct ipv6hdr *ip6h, void *data_end)
+{
+    __u8 d0 = ip6h->daddr.s6_addr[0];
+    if (d0 == 0xff)
+        return 1;
+    if (d0 == 0xfe && (ip6h->daddr.s6_addr[1] & 0xc0) == 0x80)
+        return 1;
+    return ipv6_is_nd(ip6h, data_end);
+}
+
+// iph must be bounds-checked for a struct iphdr.
+static __always_inline int l3_for_kernel_v4(struct iphdr *iph)
+{
+    __u8 d0 = ((__u8 *)&iph->daddr)[0];
+    return (d0 & 0xf0) == 0xe0 || iph->daddr == 0xffffffff;
+}
+
 // vrf_id selects the VRF whose headend entries the packet is matched against.
 static __always_inline int process_headend_v4(
     struct xdp_md *ctx,
@@ -9,6 +75,9 @@ static __always_inline int process_headend_v4(
     __u16 l3_offset,
     __u32 vrf_id)
 {
+    if (l3_for_kernel_v4(iph))
+        return XDP_PASS;
+
     struct headend_v4_key key = { .prefixlen = HEADEND_KEY_VRF_BITS + 32 };
     __be32 instance = bpf_htonl(vrf_id);
     __builtin_memcpy(key.instance, &instance, sizeof(key.instance));
@@ -39,6 +108,9 @@ static __always_inline int process_headend_v6(
     __u16 l3_offset,
     __u32 vrf_id)
 {
+    if (l3_for_kernel_v6(ip6h, (void *)(long)ctx->data_end))
+        return XDP_PASS;
+
     struct headend_v6_key key = { .prefixlen = HEADEND_KEY_VRF_BITS + 128 };
     __be32 instance = bpf_htonl(vrf_id);
     __builtin_memcpy(key.instance, &instance, sizeof(key.instance));
