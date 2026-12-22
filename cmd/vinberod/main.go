@@ -780,6 +780,9 @@ func run(cliCtx *cli.Context) error {
 		srv.SetProber(liveProber, proberIntervalMs, proberMultiplier)
 	}
 	srv.SetPluginServer(xdpPlugins)
+	if bc.session != nil {
+		srv.SetPeerManager(bc.session)
+	}
 	wireBGPMetrics(srv, bc)
 
 	if bc.session != nil {
@@ -937,13 +940,11 @@ func startBGPRuntime(
 	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies); err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
-	// The neighbors are read before anything starts, so a config error fails
-	// the start here; they are added further down, once the demux has
-	// subscribed.
-	peers, err := bgpPeerConfigs(cfg, restarted)
+	peerPlan, err := prepareBootBGPPeers(cfg, restarted, vin.GetResourceManager(), defaultBootAuthProber{}, lg)
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
+	peers := peerPlan.allPeers
 	warnPassiveGracefulRestart(peers, lg)
 	// Registered before the Start attempt so a partial failure (global up,
 	// peers half-added) still gets torn down. Under graceful restart the
@@ -1054,7 +1055,7 @@ func startBGPRuntime(
 			if rerr := srv.RestoreBGPRuntimeState(ctx); rerr != nil {
 				lg.Warn("restoring persisted operator BGP routes / MUP routes / SR policies", zap.Error(rerr))
 			}
-			return addBGPPeersThenListen(ctx, bc.session, peers)
+			return applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted))
 		}, lg)
 	if stopAutoAdvertise != nil {
 		cleanups = append(cleanups, stopAutoAdvertise)
@@ -1366,14 +1367,7 @@ func gracefulRestartFamilies(cfg *config.Config) []bgp.Family {
 // bits: the pinned maps an earlier run left were found, so the forwarding
 // state survived.
 func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error) {
-	var gr *bgp.GracefulRestart
-	if g := cfg.Setting.GracefulRestart; g.Enabled {
-		gr = &bgp.GracefulRestart{
-			RestartTimeSec: g.RestartTimeSec,
-			Families:       gracefulRestartFamilies(cfg),
-			Restarting:     restarted,
-		}
-	}
+	gr := buildBootGR(cfg, restarted)
 	peers := make([]bgp.PeerConfig, 0, len(cfg.BGP.Peers))
 	for _, p := range cfg.BGP.Peers {
 		families := make([]bgp.Family, 0, len(p.Families))
@@ -1384,16 +1378,27 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 			}
 			families = append(families, fam)
 		}
+		peerAuth, err := configPeerAuth(p.Auth)
+		if err != nil {
+			return nil, fmt.Errorf("peer %s auth: %w", p.Neighbor, err)
+		}
 		peers = append(peers, bgp.PeerConfig{
-			Neighbor:        p.Neighbor,
+			Neighbor:        canonicalBootAddr(p.Neighbor),
 			PeerASN:         p.PeerASN,
+			Description:     p.Description,
+			LocalAddress:    p.LocalAddress,
+			RemotePort:      uint16(p.RemotePort),
 			HoldTimeSec:     p.HoldTimeSec,
 			KeepaliveSec:    p.KeepaliveSec,
 			Families:        families,
 			Passive:         p.Passive,
 			ConnectRetrySec: p.ConnectRetrySec,
 			AddPathsReceive: p.AddPathsReceive,
+			EbgpMultihop:    uint8(p.EbgpMultihop),
+			AdminDown:       p.AdminDown,
 			GracefulRestart: gr,
+			Auth:            peerAuth,
+			Bfd:             configPeerBfd(p.Bfd),
 		})
 	}
 	return peers, nil

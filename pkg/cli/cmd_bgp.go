@@ -15,8 +15,11 @@ const evpnMaxEthernetTag uint32 = 0xFFFFFFFF
 func bgpCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "bgp",
-		Usage: "Advertise and withdraw BGP routes",
+		Usage: "Manage BGP peers, authentication, BFD, and routes",
 		Subcommands: []*cli.Command{
+			bgpPeerCommand(),
+			bgpTcpAoCommand(),
+			bgpBfdCommand(),
 			{
 				Name:  "advertise-vpn",
 				Usage: "Advertise a VPNv4/VPNv6 route with an SRv6 service SID",

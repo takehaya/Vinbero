@@ -196,9 +196,10 @@ type VRFACConfig struct {
 // only consulted when vinberod is started with --bgp-enabled; an empty
 // section leaves BGP off.
 type BGPConfig struct {
-	Global      BGPGlobalConfig    `yaml:"global,omitempty"`
-	Peers       []BGPPeerConfig    `yaml:"peers,omitempty"`
-	VrfBindings []VrfBindingConfig `yaml:"vrf_bindings,omitempty"`
+	Global         BGPGlobalConfig          `yaml:"global,omitempty"`
+	Peers          []BGPPeerConfig          `yaml:"peers,omitempty"`
+	TcpAoKeychains []BGPTcpAoKeychainConfig `yaml:"tcp_ao_keychains,omitempty"`
+	VrfBindings    []VrfBindingConfig       `yaml:"vrf_bindings,omitempty"`
 	// Locators are SRv6 locator pools registered at startup, before the BGP
 	// session settles. Auto-advertise needs each VRF binding's default_locator
 	// to exist when the exporter enables it, which runs before any RPC. The
@@ -423,6 +424,9 @@ type BGPOpaqueFamilyConfig struct {
 type BGPPeerConfig struct {
 	Neighbor     string   `yaml:"neighbor,omitempty"`
 	PeerASN      uint32   `yaml:"peer_asn,omitempty"`
+	Description  string   `yaml:"description,omitempty"`
+	LocalAddress string   `yaml:"local_address,omitempty"`
+	RemotePort   uint32   `yaml:"remote_port,omitempty"`
 	HoldTimeSec  uint32   `yaml:"hold_time_sec,omitempty" default:"90"`
 	KeepaliveSec uint32   `yaml:"keepalive_sec,omitempty" default:"30"`
 	Families     []string `yaml:"families,omitempty"` // vpnv4 / vpnv6 / ipv6_unicast / sr_policy_ipv6 / evpn / mup_ipv4
@@ -444,7 +448,11 @@ type BGPPeerConfig struct {
 	// route reflector session: a reflector sends only its best path per
 	// prefix by default, which hides the other PEs' paths from ECMP. An
 	// iBGP full mesh does not need it, since every PE sends its own path.
-	AddPathsReceive bool `yaml:"add_paths_receive,omitempty"`
+	AddPathsReceive bool               `yaml:"add_paths_receive,omitempty"`
+	EbgpMultihop    uint32             `yaml:"ebgp_multihop,omitempty"`
+	AdminDown       bool               `yaml:"admin_down,omitempty"`
+	Auth            *BGPPeerAuthConfig `yaml:"auth,omitempty"`
+	Bfd             *BGPPeerBfdConfig  `yaml:"bfd,omitempty"`
 }
 
 // BpfConstants returns the set of read-only constants rewritten into every
@@ -704,6 +712,9 @@ func Load(s string) (*Config, error) {
 		if err := cfg.BGP.VrfBindings[i].ValidateWithOpaque(opaqueNames); err != nil {
 			return nil, err
 		}
+	}
+	if err := cfg.BGP.ValidatePeersAndAuth(); err != nil {
+		return nil, err
 	}
 	if err := cfg.Setting.L2.Validate(cfg.InternalConfig.BpfOptions.DeviceMode); err != nil {
 		return nil, err
