@@ -214,6 +214,14 @@ func (s *VrfBgpServer) applyExporterBinding(updated, prev vrfbgp.Binding, existe
 }
 
 func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
+	s.notifyEVPNBindingCommit(prev, updated, existed)
+	s.notifyMUPBindingCommit(prev, updated, existed)
+	if s.cplane != nil {
+		s.cplane.ReconcileAdvertised(context.Background())
+	}
+}
+
+func (s *VrfBgpServer) notifyEVPNBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
 	if s.evpn != nil {
 		hadEvpn := len(prev.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
 		hasEvpn := len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
@@ -232,7 +240,13 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 			s.evpnReplay()
 		}
 	}
-	if s.mupSrc != nil && mupGTP4SrcFieldsChanged(existed, prev, updated) {
+}
+
+func (s *VrfBgpServer) notifyMUPBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
+	if s.mupSrc == nil {
+		return
+	}
+	if mupGTP4SrcFieldsChanged(existed, prev, updated) {
 		if updated.RD != "" {
 			s.mupSrc.ReconcileMUPGTP4SrcForRD(updated.RD)
 		}
@@ -240,11 +254,8 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 			s.mupSrc.ReconcileMUPGTP4SrcForRD(prev.RD)
 		}
 	}
-	if s.mupSrc != nil && mupUplinkFieldsChanged(prev, updated) {
+	if mupUplinkFieldsChanged(prev, updated) {
 		s.mupSrc.ReconcileMUPUplinkInstances()
-	}
-	if s.cplane != nil {
-		s.cplane.ReconcileAdvertised(context.Background())
 	}
 }
 

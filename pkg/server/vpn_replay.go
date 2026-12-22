@@ -272,60 +272,78 @@ func (r *vpnReplayer) recordFailure(
 	return false
 }
 
+type replayBatch struct {
+	families []bgp.Family
+	tracked  bool
+	wait     bool
+	done     bool
+}
+
+func (r *vpnReplayer) takeReplayBatch(series *uint64, delay *time.Duration) replayBatch {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		r.running = false
+		return replayBatch{done: true}
+	}
+	if r.series != *series {
+		*series, *delay = r.series, r.retryMin
+	}
+	if len(r.dirty) == 0 && !r.dirtyTracked {
+		if len(r.retry) == 0 && !r.retryTracked {
+			r.running = false
+			return replayBatch{done: true}
+		}
+		return replayBatch{wait: true}
+	}
+	families := make([]bgp.Family, 0, len(r.dirty))
+	for fam := range r.dirty {
+		families = append(families, fam)
+	}
+	clear(r.dirty)
+	tracked := r.dirtyTracked
+	r.dirtyTracked = false
+	select {
+	case <-r.wake:
+	default:
+	}
+	return replayBatch{families: families, tracked: tracked}
+}
+
+func (r *vpnReplayer) executeReplayBatch(batch replayBatch, series uint64, delay time.Duration) bool {
+	start := time.Now()
+	var err error
+	switch {
+	case len(batch.families) > 0:
+		err = r.replay(batch.families)
+	case batch.tracked:
+		err = r.tracked()
+	}
+	again, againTracked, failing := classifyReplayError(err, batch.families)
+	if len(again) == 0 && !againTracked {
+		if len(batch.families) > 0 {
+			r.logger.Info("replayed loc-rib",
+				zap.Any("families", batch.families), zap.Duration("took", time.Since(start)))
+		}
+		return false
+	}
+	return r.recordFailure(series, again, againTracked, failing, delay, err)
+}
+
 func (r *vpnReplayer) run() {
 	delay := r.retryMin
 	var series uint64
 	for {
-		r.mu.Lock()
-		if r.stopped {
-			r.running = false
-			r.mu.Unlock()
+		batch := r.takeReplayBatch(&series, &delay)
+		if batch.done {
 			return
 		}
-		if r.series != series {
-			series, delay = r.series, r.retryMin
-		}
-		if len(r.dirty) == 0 && !r.dirtyTracked {
-			if len(r.retry) == 0 && !r.retryTracked {
-				r.running = false
-				r.mu.Unlock()
-				return
-			}
-			r.mu.Unlock()
+		if batch.wait {
 			r.backoff(delay)
 			delay = min(delay*2, r.retryMax)
 			continue
 		}
-		families := make([]bgp.Family, 0, len(r.dirty))
-		for fam := range r.dirty {
-			families = append(families, fam)
-		}
-		clear(r.dirty)
-		tracked := r.dirtyTracked
-		r.dirtyTracked = false
-		select {
-		case <-r.wake:
-		default:
-		}
-		r.mu.Unlock()
-
-		start := time.Now()
-		var err error
-		switch {
-		case len(families) > 0:
-			err = r.replay(families)
-		case tracked:
-			err = r.tracked()
-		}
-		again, againTracked, failing := classifyReplayError(err, families)
-		if len(again) == 0 && !againTracked {
-			if len(families) > 0 {
-				r.logger.Info("replayed loc-rib",
-					zap.Any("families", families), zap.Duration("took", time.Since(start)))
-			}
-			continue
-		}
-		if r.recordFailure(series, again, againTracked, failing, delay, err) {
+		if r.executeReplayBatch(batch, series, delay) {
 			return
 		}
 	}

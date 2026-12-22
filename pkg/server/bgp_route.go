@@ -180,32 +180,41 @@ func (s *BgpRouteServer) withdrawOneRoute(ctx context.Context, k *v1.BgpRouteKey
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	normPrefix := canonicalPrefix(k.GetPrefix())
 	if fam == bgp.FamilyIPv4Unicast || fam == bgp.FamilyIPv6Unicast {
-		p, perr := netip.ParsePrefix(k.GetPrefix())
-		if perr != nil {
-			return fmt.Errorf("invalid prefix %q: %w", k.GetPrefix(), perr)
-		}
-		if (fam == bgp.FamilyIPv4Unicast && !p.Addr().Is4()) || (fam == bgp.FamilyIPv6Unicast && !p.Addr().Is6()) {
-			return fmt.Errorf("prefix %s does not match family %s", k.GetPrefix(), fam)
-		}
-		matchUni := func(u netresource.ManagedBgpUnicastRoute) bool {
-			return canonicalPrefix(u.Prefix) == normPrefix
-		}
-		prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.unicast, normPrefix, &s.persist.unrestored.Unicast, matchUni)
-		if err != nil {
-			return err
-		}
-		if err := s.advertiser.Withdraw(ctx, bgp.RouteKey{Family: fam, Prefix: normPrefix, RD: k.GetRd()}); err != nil {
-			if hadPrev || len(prevUn) != len(s.persist.unrestored.Unicast) {
-				if rbErr := persistBgpReinsert(s.persist, s.persist.unicast, normPrefix, prev, hadPrev, &s.persist.unrestored.Unicast, prevUn); rbErr != nil {
-					return errors.Join(err, rbErr)
-				}
-			}
-			return err
-		}
-		return nil
+		return s.withdrawUnicastRouteLocked(ctx, fam, k)
 	}
+	return s.withdrawVPNRouteLocked(ctx, fam, k)
+}
+
+func (s *BgpRouteServer) withdrawUnicastRouteLocked(ctx context.Context, fam bgp.Family, k *v1.BgpRouteKey) error {
+	p, err := netip.ParsePrefix(k.GetPrefix())
+	if err != nil {
+		return fmt.Errorf("invalid prefix %q: %w", k.GetPrefix(), err)
+	}
+	if (fam == bgp.FamilyIPv4Unicast && !p.Addr().Is4()) || (fam == bgp.FamilyIPv6Unicast && !p.Addr().Is6()) {
+		return fmt.Errorf("prefix %s does not match family %s", k.GetPrefix(), fam)
+	}
+	normPrefix := canonicalPrefix(k.GetPrefix())
+	matchUni := func(u netresource.ManagedBgpUnicastRoute) bool {
+		return canonicalPrefix(u.Prefix) == normPrefix
+	}
+	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.unicast, normPrefix, &s.persist.unrestored.Unicast, matchUni)
+	if err != nil {
+		return err
+	}
+	if err := s.advertiser.Withdraw(ctx, bgp.RouteKey{Family: fam, Prefix: normPrefix, RD: k.GetRd()}); err != nil {
+		if hadPrev || len(prevUn) != len(s.persist.unrestored.Unicast) {
+			if rbErr := persistBgpReinsert(s.persist, s.persist.unicast, normPrefix, prev, hadPrev, &s.persist.unrestored.Unicast, prevUn); rbErr != nil {
+				return errors.Join(err, rbErr)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *BgpRouteServer) withdrawVPNRouteLocked(ctx context.Context, fam bgp.Family, k *v1.BgpRouteKey) error {
+	normPrefix := canonicalPrefix(k.GetPrefix())
 	rd := canonicalizeRD(s.advertiser, k.GetRd())
 	key := bgp.RouteKey{Family: fam, Prefix: normPrefix, RD: rd}
 	matchVPN := func(v netresource.ManagedBgpVpnRoute) bool {
