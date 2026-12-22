@@ -174,6 +174,8 @@ func TestEncodeEVPNIPPrefix_RejectsInvalidInputs(t *testing.T) {
 		mutate func(*bgp.EVPNRoute)
 	}{
 		{"neither SID nor GW", func(r *bgp.EVPNRoute) { r.L3SRv6SID = ""; r.GWIPAddr = "" }},
+		{"unspecified IPv4 GW without SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = ""; r.GWIPAddr = "0.0.0.0" }},
+		{"unspecified IPv6 GW without SID", func(r *bgp.EVPNRoute) { r.Prefix = "2001:db8:1::/48"; r.L3SRv6SID = ""; r.GWIPAddr = "::" }},
 		{"GW IP family mismatch", func(r *bgp.EVPNRoute) { r.GWIPAddr = "2001:db8::1" }},
 		{"bad RouterMAC", func(r *bgp.EVPNRoute) { r.RouterMAC = "not-a-mac" }},
 		{"bad prefix", func(r *bgp.EVPNRoute) { r.Prefix = "not-a-cidr" }},
@@ -187,5 +189,44 @@ func TestEncodeEVPNIPPrefix_RejectsInvalidInputs(t *testing.T) {
 				t.Errorf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestDecodeEVPNMacIP_DecodesL3ServiceTLVWithLabel2(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	nlri := &gobgppkt.EVPNNLRI{
+		RouteType: gobgppkt.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT,
+		RouteTypeData: &gobgppkt.EVPNMacIPAdvertisementRoute{
+			RD:               rd,
+			MacAddressLength: 48,
+			MacAddress:       []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+			IPAddressLength:  32,
+			IPAddress:        netip.MustParseAddr("10.0.0.1"),
+			Labels:           []uint32{uint32(0x00d2) << 4, uint32(0x00d4) << 4},
+		},
+	}
+	sub := gobgppkt.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 0, 16, 48)
+	l2Info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::"), gobgppkt.END_DT2U, sub)
+	l3Info := gobgppkt.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:1:1::"), gobgppkt.END_DT4, sub)
+	psid := gobgppkt.NewPathAttributePrefixSID(
+		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L2Service, l2Info),
+		gobgppkt.NewSRv6ServiceTLV(gobgppkt.TLVTypeSRv6L3Service, l3Info),
+	)
+	r := decodeEVPNRoute(&apiutil.Path{
+		Family: gobgppkt.RF_EVPN,
+		Nlri:   nlri,
+		Attrs:  []gobgppkt.PathAttributeInterface{psid},
+	})
+	if r == nil {
+		t.Fatal("decodeEVPNRoute returned nil")
+	}
+	if r.SRv6SID != "fd00:1:1:d2::" {
+		t.Errorf("SRv6SID = %q, want fd00:1:1:d2::", r.SRv6SID)
+	}
+	if r.L3SRv6SID != "fd00:1:1:d4::" {
+		t.Errorf("L3SRv6SID = %q, want fd00:1:1:d4:: (transposed from Labels[1])", r.L3SRv6SID)
+	}
+	if r.L3EndpointBehavior != uint16(gobgppkt.END_DT4) {
+		t.Errorf("L3EndpointBehavior = %d, want %d", r.L3EndpointBehavior, gobgppkt.END_DT4)
 	}
 }

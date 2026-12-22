@@ -284,7 +284,7 @@ func (a *Applier) applyEVPN(ev bgp.RouteEvent) {
 	a.flushTrackedFailure(&a.evpn.writeFailed)
 	a.evpnMu.Unlock()
 	if ev.EVPN.Type == bgp.EVPNRouteTypeMACIP {
-		a.reconcileRT5GWFromRT2(ev.EVPN, ev.IsWithdraw)
+		a.reconcileRT5GWFromRT2(ev.EVPN, ev.Source, ev.IsWithdraw)
 	}
 }
 
@@ -366,7 +366,7 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	a.evpnMu.Unlock()
 
 	for _, ev := range rt2GWEvents {
-		a.reconcileRT5GWFromRT2(ev.EVPN, false)
+		a.reconcileRT5GWFromRT2(ev.EVPN, ev.Source, false)
 	}
 	for _, ev := range rt5Events {
 		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, false, ev.ExcludedVRFs)

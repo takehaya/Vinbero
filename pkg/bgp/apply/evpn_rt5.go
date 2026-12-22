@@ -27,19 +27,27 @@ type rt5PendingEntry struct {
 	nextHop string
 }
 
+type rt5RT2Key struct {
+	rd     string
+	etag   uint32
+	mac    string
+	ip     string
+	source bgp.PathSource
+}
+
 type rt5GWState struct {
 	pending     map[vpnRouteKey]*rt5PendingEntry
 	pendingByGW map[string]map[vpnRouteKey]struct{}
-	rt2ByKey    map[evpnFdbKey]rt5GWTarget
-	rt2ByIP     map[string]map[evpnFdbKey]rt5GWTarget
+	rt2ByKey    map[rt5RT2Key]rt5GWTarget
+	rt2ByIP     map[string]map[rt5RT2Key]rt5GWTarget
 }
 
 func newRT5GWState() *rt5GWState {
 	return &rt5GWState{
 		pending:     make(map[vpnRouteKey]*rt5PendingEntry),
 		pendingByGW: make(map[string]map[vpnRouteKey]struct{}),
-		rt2ByKey:    make(map[evpnFdbKey]rt5GWTarget),
-		rt2ByIP:     make(map[string]map[evpnFdbKey]rt5GWTarget),
+		rt2ByKey:    make(map[rt5RT2Key]rt5GWTarget),
+		rt2ByIP:     make(map[string]map[rt5RT2Key]rt5GWTarget),
 	}
 }
 
@@ -80,39 +88,53 @@ func (s *rt5GWState) unlinkPendingGW(gwIP string, rk vpnRouteKey) {
 	}
 }
 
-func (s *rt5GWState) upsertRT2(fk evpnFdbKey, target rt5GWTarget) (oldIP string, ok bool) {
-	if prev, exists := s.rt2ByKey[fk]; exists {
+func (s *rt5GWState) upsertRT2(k rt5RT2Key, target rt5GWTarget) (oldIP string, ok bool) {
+	if prev, exists := s.rt2ByKey[k]; exists {
 		oldIP = prev.ip
 		if prev.ip != target.ip {
-			s.unlinkRT2IP(prev.ip, fk)
+			s.unlinkRT2IP(prev.ip, k)
 		}
 	} else if len(s.rt2ByKey) >= maxRT5PendingGW {
 		return "", false
 	}
-	s.rt2ByKey[fk] = target
+	s.rt2ByKey[k] = target
 	if s.rt2ByIP[target.ip] == nil {
-		s.rt2ByIP[target.ip] = make(map[evpnFdbKey]rt5GWTarget)
+		s.rt2ByIP[target.ip] = make(map[rt5RT2Key]rt5GWTarget)
 	}
-	s.rt2ByIP[target.ip][fk] = target
+	s.rt2ByIP[target.ip][k] = target
 	return oldIP, true
 }
 
-func (s *rt5GWState) deleteRT2(fk evpnFdbKey) (string, bool) {
-	prev, ok := s.rt2ByKey[fk]
+func (s *rt5GWState) deleteRT2(k rt5RT2Key) (string, bool) {
+	prev, ok := s.rt2ByKey[k]
 	if !ok {
 		return "", false
 	}
-	s.unlinkRT2IP(prev.ip, fk)
-	delete(s.rt2ByKey, fk)
+	s.unlinkRT2IP(prev.ip, k)
+	delete(s.rt2ByKey, k)
 	return prev.ip, true
 }
 
-func (s *rt5GWState) unlinkRT2IP(ip string, fk evpnFdbKey) {
+func (s *rt5GWState) deleteRT2BySourceMAC(rd string, etag uint32, mac string, src bgp.PathSource) []string {
+	var ips []string
+	for k, prev := range s.rt2ByKey {
+		if k.rd == rd && k.etag == etag && k.mac == mac && k.source == src {
+			s.unlinkRT2IP(prev.ip, k)
+			delete(s.rt2ByKey, k)
+			if !slices.Contains(ips, prev.ip) {
+				ips = append(ips, prev.ip)
+			}
+		}
+	}
+	return ips
+}
+
+func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
 	set := s.rt2ByIP[ip]
 	if set == nil {
 		return
 	}
-	delete(set, fk)
+	delete(set, k)
 	if len(set) == 0 {
 		delete(s.rt2ByIP, ip)
 	}
@@ -214,7 +236,7 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 	rk := vpnRouteKey{
 		family: fam,
 		prefix: prefix,
-		path:   vpnPathKey{origin: vpnOriginEVPNRT5, rd: r.RD, source: src},
+		path:   vpnPathKey{origin: vpnOriginEVPNRT5, rd: r.RD, etag: r.EthernetTag, source: src},
 	}
 	if withdraw {
 		a.rt5GW.deletePending(rk)
@@ -321,24 +343,30 @@ func rt2OverlaySID(r *bgp.EVPNRoute) (sid string, reduced bool, ok bool) {
 	if r.L3SRv6SID != "" && isUsableSRv6SID(r.L3SRv6SID) {
 		return r.L3SRv6SID, r.L3SIDStructure.IsUSID(), true
 	}
-	if r.SRv6SID != "" && isUsableSRv6SID(r.SRv6SID) {
-		return r.SRv6SID, false, true
-	}
 	return "", false, false
 }
 
-func (a *Applier) reconcileRT5GWFromRT2(r *bgp.EVPNRoute, withdraw bool) {
+func (a *Applier) reconcileRT5GWFromRT2(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool) {
 	if r.MAC == "" || (!withdraw && r.IPAddr == "") {
 		return
 	}
-	fk := evpnFdbKey{rd: r.RD, etag: r.EthernetTag, mac: r.MAC}
 	if withdraw {
 		a.vpnMu.Lock()
 		defer a.vpnMu.Unlock()
 		defer a.flushTrackedFailure(&a.vpnWriteFailed)
 		release := a.vrfBindings.VRF().HoldIDs()
 		defer release()
-		if oldIP, existed := a.rt5GW.deleteRT2(fk); existed {
+		if r.IPAddr != "" {
+			if ip, err := netip.ParseAddr(r.IPAddr); err == nil && ip.IsValid() && !ip.IsUnspecified() {
+				ipStr := ip.Unmap().String()
+				k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
+				if oldIP, existed := a.rt5GW.deleteRT2(k); existed {
+					a.reconcilePendingForGWLocked(oldIP)
+				}
+				return
+			}
+		}
+		for _, oldIP := range a.rt5GW.deleteRT2BySourceMAC(r.RD, r.EthernetTag, r.MAC, src) {
 			a.reconcilePendingForGWLocked(oldIP)
 		}
 		return
@@ -348,6 +376,7 @@ func (a *Applier) reconcileRT5GWFromRT2(r *bgp.EVPNRoute, withdraw bool) {
 		return
 	}
 	ipStr := ip.Unmap().String()
+	k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
 	sid, reduced, usable := rt2OverlaySID(r)
 
 	a.vpnMu.Lock()
@@ -357,12 +386,12 @@ func (a *Applier) reconcileRT5GWFromRT2(r *bgp.EVPNRoute, withdraw bool) {
 	defer release()
 
 	if !usable {
-		if oldIP, existed := a.rt5GW.deleteRT2(fk); existed {
+		if oldIP, existed := a.rt5GW.deleteRT2(k); existed {
 			a.reconcilePendingForGWLocked(oldIP)
 		}
 		return
 	}
-	oldIP, ok := a.rt5GW.upsertRT2(fk, rt5GWTarget{
+	oldIP, ok := a.rt5GW.upsertRT2(k, rt5GWTarget{
 		ip:      ipStr,
 		sid:     sid,
 		reduced: reduced,

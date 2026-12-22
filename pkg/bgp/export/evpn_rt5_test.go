@@ -110,3 +110,52 @@ func TestExporter_EVPNRT5_AutoAdvertiseAndDT46(t *testing.T) {
 		t.Fatalf("withdrawn after DisableVRF = %d, want 3", len(rt5Adv.withdrawn))
 	}
 }
+
+func TestExporter_EVPNRT5_SharedMaxPrefixesAcrossVPNAndRT5(t *testing.T) {
+	locs := locator.NewManager()
+	addClassicLocator(t, locs, "LOC1", "fd00:1:1::/48")
+	sidOps := &fakeSidOps{}
+	vpnAdv := &fakeAdvertiser{}
+	rt5Adv := &fakeEVPNPrefixAdv{}
+	res := &multiVRFResolver{vrfs: map[string]resolvedVRF{
+		"vrf-cap": {ifindex: 12, table: 102},
+	}}
+
+	exp := New(vpnAdv, sidOps, locs, vrfbgp.NewManager(), res, "2001:db8::1", UnderlayConfig{}, zap.NewNop())
+	exp.SetEVPNPrefixAdvertiser(rt5Adv)
+
+	b := vrfbgp.Binding{
+		VRFName:        "vrf-cap",
+		VRFID:          3,
+		VRFSaved:       true,
+		RD:             "65000:30",
+		DefaultLocator: "LOC1",
+		Redistribute:   []string{"connected"},
+		MaxPrefixes:    1,
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN:  {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:300", Direction: vrfbgp.DirectionExport}}},
+			bgp.FamilyVPNv4: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:300", Direction: vrfbgp.DirectionExport}}},
+		},
+		EVPNRT5: vrfbgp.EVPNRT5Config{Enabled: true},
+	}
+	if _, err := exp.EnableVRF(b); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+
+	// First prefix (IPv6) exports via RT5 and consumes the sole VRF prefix slot.
+	exp.OnRoute(102, netip.MustParsePrefix("2001:db8:9::/48"), true)
+	if len(rt5Adv.pushed) != 1 || len(vpnAdv.advertised) != 0 {
+		t.Fatalf("after 1st prefix: rt5=%d vpn=%d, want 1/0", len(rt5Adv.pushed), len(vpnAdv.advertised))
+	}
+	// Second distinct prefix (IPv4) must be capped across BOTH RT5 and VPNv4.
+	exp.OnRoute(102, netip.MustParsePrefix("10.99.0.0/24"), true)
+	if len(rt5Adv.pushed) != 1 || len(vpnAdv.advertised) != 0 {
+		t.Fatalf("after 2nd prefix under MaxPrefixes=1: rt5=%d vpn=%d, want 1/0", len(rt5Adv.pushed), len(vpnAdv.advertised))
+	}
+	// Withdraw first prefix -> frees the VRF slot so IPv4 exports via BOTH RT5 and VPNv4 (still 1 unique prefix).
+	exp.OnRoute(102, netip.MustParsePrefix("2001:db8:9::/48"), false)
+	exp.OnRoute(102, netip.MustParsePrefix("10.99.0.0/24"), true)
+	if len(rt5Adv.pushed) != 2 || len(vpnAdv.advertised) != 1 {
+		t.Fatalf("after slot freed: rt5=%d vpn=%d, want 2/1", len(rt5Adv.pushed), len(vpnAdv.advertised))
+	}
+}

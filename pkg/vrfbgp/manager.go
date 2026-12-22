@@ -499,6 +499,9 @@ func (m *Manager) Bind(b Binding) error {
 	if err != nil {
 		return err
 	}
+	if b.EndpointBehavior != 0 && evpnRT5.Enabled {
+		return fmt.Errorf("vrfbgp: vrf %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
+	}
 	b.EVPNRT5 = evpnRT5
 	// VRF identity is independent of the binding's lifetime.
 	v, err := m.vrf.Ensure(b.VRFName)

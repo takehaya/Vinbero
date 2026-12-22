@@ -57,6 +57,7 @@ const (
 type vpnPathKey struct {
 	origin vpnPathOrigin
 	rd     string
+	etag   uint32
 	source bgp.PathSource
 }
 

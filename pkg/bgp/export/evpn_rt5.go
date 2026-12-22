@@ -82,11 +82,28 @@ func (e *Exporter) applyEVPNRT5RouteLocked(st *vrfState, prefix netip.Prefix, ad
 	return false
 }
 
+func (st *vrfState) prefixCapReached(normPrefix string) bool {
+	if st.binding.MaxPrefixes == 0 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(st.advertised)+len(st.evpnRT5Advertised))
+	for k := range st.advertised {
+		seen[k.Prefix] = struct{}{}
+	}
+	for k := range st.evpnRT5Advertised {
+		seen[k.Prefix] = struct{}{}
+	}
+	if _, already := seen[normPrefix]; already {
+		return false
+	}
+	return uint32(len(seen)) >= st.binding.MaxPrefixes
+}
+
 func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, r bgp.EVPNRoute, key bgp.EVPNIPPrefixKey) {
 	if _, dup := st.evpnRT5Advertised[key]; dup {
 		return
 	}
-	if st.binding.MaxPrefixes > 0 && uint32(len(st.evpnRT5Advertised)) >= st.binding.MaxPrefixes {
+	if st.prefixCapReached(r.Prefix) {
 		if !st.atLimit {
 			e.logger.Warn("VRF prefix limit reached; capping EVPN RT5 auto-advertise",
 				zap.String("vrf", st.binding.VRFName),

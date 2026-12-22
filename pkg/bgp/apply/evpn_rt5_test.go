@@ -198,6 +198,106 @@ func TestApplier_EVPNRT5_GWIPOverlayIndexResolution(t *testing.T) {
 	if len(a.rt5GW.pending) != 0 {
 		t.Fatalf("pending count = %d after RT5 withdraw, want 0", len(a.rt5GW.pending))
 	}
+
+	// L2-only RT2 (no L3SRv6SID) must NOT resolve an L3 RT5 GW-IP route.
+	a.Apply(rt5)
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: rt5.Source,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100", RTs: []string{"65000:100"},
+			MAC: "02:00:00:00:00:02", IPAddr: "10.0.0.1", SRv6SID: "fd00:1:1:d2::", NextHop: "fd00::1",
+		},
+	})
+	if fh.v4created[key] != nil {
+		t.Fatal("L2-only RT2 (SRv6SID without L3SRv6SID) must not resolve L3 RT5 GW-IP")
+	}
+	a.Apply(rt5Wd)
+}
+
+func TestApplier_EVPNRT5_DistinctEthernetTagsAndDualStackMultiPeerRT2(t *testing.T) {
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "vrf-tag",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:300", Direction: vrfbgp.DirectionImport}}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	vrfID, _ := vm.VRF().IDForName("vrf-tag")
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+
+	// Two RT5 routes with same peer, RD, prefix, distinct EthernetTag -> distinct ECMP paths.
+	r1 := evpnRT5Event("10.30.0.0/24", "65000:300", "fd00:1:1:31::", "fd00::1", []string{"65000:300"}, false)
+	r1.EVPN.EthernetTag = 10
+	r2 := evpnRT5Event("10.30.0.0/24", "65000:300", "fd00:1:1:32::", "fd00::2", []string{"65000:300"}, false)
+	r2.EVPN.EthernetTag = 20
+	a.Apply(r1)
+	a.Apply(r2)
+	k := fmt.Sprintf("vrf %d 10.30.0.0/24", vrfID)
+	tr := fh.v4created[k]
+	if tr == nil || len(fh.ecmpGroups[tr.GroupId]) != 2 {
+		t.Fatalf("distinct EthernetTag RT5 paths = %+v, want 2-path ECMP", fh.ecmpGroups[tr.GroupId])
+	}
+	r1Wd := r1
+	r1Wd.IsWithdraw = true
+	a.Apply(r1Wd)
+	tr = fh.v4created[k]
+	if tr == nil || len(fh.ecmpGroups[tr.GroupId]) != 1 || netip.AddrFrom16(fh.ecmpGroups[tr.GroupId][0].Entry.DstAddr) != netip.MustParseAddr("fd00:1:1:32::") {
+		t.Fatalf("after withdrawing etag=10, etag=20 must survive: %+v", tr)
+	}
+
+	// Dual-stack IPv4 + IPv6 RT2 for same MAC and multi-peer partial withdraw.
+	peer1 := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
+	peer2 := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.2")}
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: peer1,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:300", RTs: []string{"65000:300"},
+			Prefix: "10.31.0.0/24", GWIPAddr: "10.0.0.10", NextHop: "fd00::1",
+		},
+	})
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: peer1,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:300", RTs: []string{"65000:300"},
+			Prefix: "2001:db8:31::/48", GWIPAddr: "2001:db8::10", NextHop: "fd00::1",
+		},
+	})
+	rt2v4p1 := bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: peer1,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:300", RTs: []string{"65000:300"},
+			MAC: "02:00:00:00:00:10", IPAddr: "10.0.0.10", L3SRv6SID: "fd00:1:1:40::", NextHop: "fd00::1",
+		},
+	}
+	rt2v4p2 := rt2v4p1
+	rt2v4p2.Source = peer2
+	rt2v6p1 := bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: peer1,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:300", RTs: []string{"65000:300"},
+			MAC: "02:00:00:00:00:10", IPAddr: "2001:db8::10", L3SRv6SID: "fd00:1:1:60::", NextHop: "fd00::1",
+		},
+	}
+	a.Apply(rt2v4p1)
+	a.Apply(rt2v4p2)
+	a.Apply(rt2v6p1)
+	if fh.v4created[fmt.Sprintf("vrf %d 10.31.0.0/24", vrfID)] == nil {
+		t.Fatal("IPv4 RT5 lost after IPv6 RT2 with same MAC arrived")
+	}
+	if fh.v6created[fmt.Sprintf("vrf %d 2001:db8:31::/48", vrfID)] == nil {
+		t.Fatal("IPv6 RT5 not resolved via IPv6 RT2")
+	}
+	// Withdrawing peer1's IPv4 RT2 leaves peer2's IPv4 RT2 active.
+	rt2v4p1Wd := rt2v4p1
+	rt2v4p1Wd.IsWithdraw = true
+	a.Apply(rt2v4p1Wd)
+	if fh.v4created[fmt.Sprintf("vrf %d 10.31.0.0/24", vrfID)] == nil {
+		t.Fatal("IPv4 RT5 lost while peer2's RT2 still advertises GW IP")
+	}
 }
 
 func TestApplier_EVPNRT5_GWIPPendingBoundedAt4096(t *testing.T) {

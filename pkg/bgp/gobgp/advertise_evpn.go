@@ -550,8 +550,8 @@ func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error
 	if err != nil {
 		return nil, bgp.RouteKey{}, err
 	}
-	if r.L3SRv6SID == "" && r.GWIPAddr == "" {
-		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 requires either L3 SRv6 SID or GW IP address")
+	if r.L3SRv6SID == "" && (!gw.IsValid() || gw.IsUnspecified()) {
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 requires either L3 SRv6 SID or non-unspecified GW IP address")
 	}
 
 	nlri, err := gobgppkt.NewEVPNIPPrefixRoute(

@@ -792,7 +792,7 @@ func (e *Exporter) OnRoute(table uint32, prefix netip.Prefix, added bool) {
 			// AddPath and log.
 			return
 		}
-		if st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {
+		if st.prefixCapReached(vr.Prefix) {
 			// Per-VRF prefix cap reached: do not originate more, bounding the
 			// blast radius of a flood of VRF-local routes. max_prefixes is a
 			// nondeterministic admission cap, not a deterministic selection: which

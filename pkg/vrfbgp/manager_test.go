@@ -813,4 +813,11 @@ func TestManager_ImportTargetsForEVPNL3(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected Bind to reject invalid evpn_rt5.router_mac")
 	}
+	if err := m.Bind(Binding{
+		VRFName:          "vrf-claimed-rt5",
+		EndpointBehavior: 0x8001,
+		EVPNRT5:          EVPNRT5Config{Enabled: true},
+	}); err == nil {
+		t.Fatal("expected Bind to reject evpn_rt5.enabled combined with endpoint_behavior")
+	}
 }

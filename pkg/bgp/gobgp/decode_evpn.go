@@ -145,12 +145,23 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 	if rt.IPAddress.IsValid() && !rt.IPAddress.IsUnspecified() {
 		r.IPAddr = rt.IPAddress.String()
 	}
-	var label uint32
+	var l2Label, l3Label uint32
 	if len(rt.Labels) > 0 {
-		label = rt.Labels[0]
+		l2Label = rt.Labels[0]
+		l3Label = rt.Labels[0]
 	}
-	r.SRv6SID = decodeSRv6SID(p.Attrs, label, gobgppkt.TLVTypeSRv6L2Service)
-	r.RemoteSrc = decodeRemoteSrc(p.Attrs, label, defaultLocatorPrefixLen)
+	if len(rt.Labels) > 1 {
+		l3Label = rt.Labels[1]
+	}
+	r.SRv6SID = decodeSRv6SID(p.Attrs, l2Label, gobgppkt.TLVTypeSRv6L2Service)
+	r.RemoteSrc = decodeRemoteSrc(p.Attrs, l2Label, defaultLocatorPrefixLen)
+	if sid, st, beh, ok := srv6ServiceSID(p.Attrs, l3Label, gobgppkt.TLVTypeSRv6L3Service); ok {
+		if addr, ok := netip.AddrFromSlice(sid); ok {
+			r.L3SRv6SID = addr.String()
+			r.L3SIDStructure = st
+			r.L3EndpointBehavior = beh
+		}
+	}
 	return r
 }
 

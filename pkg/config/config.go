@@ -62,9 +62,14 @@ func (b *VrfBindingConfig) ValidateWithOpaque(opaqueNames []string) error {
 		return fmt.Errorf("vrf binding %q: endpoint_behavior %#x must be 0 (built-in End.DT4/End.DT6) or a plugin's codepoint in %#x-%#x",
 			b.VRFName, b.EndpointBehavior, minClaimedEndpointBehavior, maxClaimedEndpointBehavior)
 	}
-	if b.EVPNRT5 != nil && b.EVPNRT5.RouterMAC != "" {
-		if hw, err := net.ParseMAC(b.EVPNRT5.RouterMAC); err != nil || len(hw) != 6 {
-			return fmt.Errorf("vrf binding %q: evpn_rt5.router_mac %q must be a 48-bit MAC address", b.VRFName, b.EVPNRT5.RouterMAC)
+	if b.EVPNRT5 != nil {
+		if b.EndpointBehavior != 0 && b.EVPNRT5.Enabled {
+			return fmt.Errorf("vrf binding %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
+		}
+		if b.EVPNRT5.RouterMAC != "" {
+			if hw, err := net.ParseMAC(b.EVPNRT5.RouterMAC); err != nil || len(hw) != 6 {
+				return fmt.Errorf("vrf binding %q: evpn_rt5.router_mac %q must be a 48-bit MAC address", b.VRFName, b.EVPNRT5.RouterMAC)
+			}
 		}
 	}
 	for fam, fc := range b.Families {
