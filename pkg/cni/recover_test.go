@@ -690,19 +690,22 @@ func TestL2WithoutDaemonKeepsItsOrderAndIsSwept(t *testing.T) {
 	}
 }
 
-// A DEL without a record of an L2 network undoes the L2 wiring: the circuit
-// and the membership, and without vinberod it keeps the L2 order.
+// A DEL without a record of an L2 network whose derived veth is there
+// undoes the L2 wiring: the circuit and the membership, and without
+// vinberod it keeps the L2 order.
 func TestDelL2WithoutRecord(t *testing.T) {
 	shortWait(t, 5*time.Second)
 	p, r, _ := newTestPlugin(t, "10.200.1.5/24")
 	args := testArgsL2("c1", "")
 	host, _ := vethNames("c1", "net1")
+	r.links = map[string]bool{host: true}
 	if err := p.Del(args); err != nil {
 		t.Fatal(err)
 	}
 	if callIndex(r.calls, "rpc hl2-delete "+host) < 0 || callIndex(r.calls, "rpc bridge-member-remove tenant-l2 "+host) < 0 {
 		t.Errorf("calls %v, want the L2 teardown", r.calls)
 	}
+	r.links = map[string]bool{host: true}
 	r.calls, r.down = nil, true
 	start := time.Now()
 	if err := p.Del(args); err == nil {

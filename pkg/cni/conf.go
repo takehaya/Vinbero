@@ -88,12 +88,84 @@ type NetConf struct {
 }
 
 // ParseConf decodes and validates a network configuration and fills in the
-// defaults.
+// defaults: what ADD and CHECK run with.
 func ParseConf(data []byte) (*NetConf, error) {
+	c, err := decodeConf(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// teardownFields are the fields of a network configuration that undoing an
+// attachment reads.
+type teardownFields struct {
+	Name    string `json:"name"`
+	Server  string `json:"server"`
+	Mode    string `json:"mode"`
+	VRF     string `json:"vrf"`
+	TableID uint32 `json:"tableId"`
+	Bridge  string `json:"bridge"`
+	BdID    uint32 `json:"bdId"`
+	DataDir string `json:"dataDir"`
+	OpLog   string `json:"opLog"`
+	IPAM    struct {
+		Type string `json:"type"`
+	} `json:"ipam"`
+}
+
+// ParseTeardownConf decodes a network configuration for undoing an
+// attachment (DEL, the sweep) and fills in the defaults, without ADD's
+// validation: a configuration ADD refused, or one that became invalid after
+// ADD (edited, or checked by a stricter plugin), must still let the pod's
+// attachment be undone. Only the fields undoing reads (teardownFields) are
+// decoded, and one of the wrong type (a "tableId" string) is left out with
+// a warning, except dataDir: the record says what ADD ran with. What they hold is checked
+// where it is read; an opLog that is not an absolute path is dropped with a
+// warning.
+func ParseTeardownConf(data []byte) (*NetConf, error) {
+	// Without the directory of the records DEL would undo a pod it knows
+	// nothing of, and leave its record.
+	var where struct {
+		DataDir string `json:"dataDir"`
+	}
+	if err := json.Unmarshal(data, &where); err != nil {
+		return nil, fmt.Errorf("parse network configuration: %w", err)
+	}
+	// On a value of the wrong type Unmarshal still decodes the other fields.
+	var f teardownFields
+	if err := json.Unmarshal(data, &f); err != nil {
+		warnf("network configuration: %v; undoing without it", err)
+	}
+	c := &NetConf{
+		Server: f.Server, Mode: f.Mode, VRF: f.VRF, TableID: f.TableID,
+		Bridge: f.Bridge, BdID: f.BdID, DataDir: f.DataDir, OpLog: f.OpLog,
+	}
+	c.Name = f.Name
+	c.IPAM.Type = f.IPAM.Type
+	c.fillDefaults()
+	if c.OpLog != "" && !filepath.IsAbs(c.OpLog) {
+		warnf("opLog %q is not an absolute path; not writing the op log", c.OpLog)
+		c.OpLog = ""
+	}
+	return c, nil
+}
+
+// decodeConf decodes a network configuration and fills in the defaults.
+func decodeConf(data []byte) (*NetConf, error) {
 	c := &NetConf{}
 	if err := json.Unmarshal(data, c); err != nil {
 		return nil, fmt.Errorf("parse network configuration: %w", err)
 	}
+	c.fillDefaults()
+	return c, nil
+}
+
+// fillDefaults fills in the fields the configuration leaves out.
+func (c *NetConf) fillDefaults() {
 	if c.Server == "" {
 		c.Server = defaultServer
 	}
@@ -116,10 +188,6 @@ func ParseConf(data []byte) (*NetConf, error) {
 	if c.DataDir == "" {
 		c.DataDir = defaultDataDir
 	}
-	if err := c.validate(); err != nil {
-		return nil, err
-	}
-	return c, nil
 }
 
 func (c *NetConf) validate() error {

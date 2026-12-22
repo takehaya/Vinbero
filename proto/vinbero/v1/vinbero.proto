@@ -674,6 +674,8 @@ message VrfBridgeDetachRequest {
   // the bridge; the End.DT2U/DT2M SIDs the EVPN auto-advertise exporter
   // installed for this bd are excluded from that check — the detach itself
   // tears them down (route withdraw + SID removal) after the bridge delete.
+  // Fails with FAILED_PRECONDITION while a port added at runtime
+  // (VrfBridgeMemberAdd, e.g. a pod's veth) is still enslaved to the bridge.
   string vrf_name = 1;
 }
 message VrfBridgeDetachResponse {}
@@ -692,9 +694,10 @@ message VrfBridgeMemberAddResponse {
 }
 
 // VrfBridgeMemberRemoveRequest releases a port from the VRF's attached
-// bridge and forgets it. A port that is gone, or not a member, succeeds. A
-// port declared in the config file (vrfs.entries[].bridge.members) is
-// refused with FAILED_PRECONDITION: the config enslaves it again on start.
+// bridge and forgets it. A port that is gone, or not a member, succeeds,
+// and so does a port of a VRF without a bridge facet. A port declared in the
+// config file (vrfs.entries[].bridge.members) is refused with
+// FAILED_PRECONDITION: the config enslaves it again on start.
 message VrfBridgeMemberRemoveRequest {
   string vrf_name = 1;
   string interface_name = 2;
@@ -879,7 +882,7 @@ service VrfService {
   rpc VrfCreate(VrfCreateRequest) returns (VrfCreateResponse); // create (or adopt) the kernel VRF device
   rpc VrfDelete(VrfDeleteRequest) returns (VrfDeleteResponse); // delete the whole VRF; refuses while referenced
   rpc VrfBridgeAttach(VrfBridgeAttachRequest) returns (VrfBridgeAttachResponse); // create (or adopt) the bridge, attach the L2 facet
-  rpc VrfBridgeDetach(VrfBridgeDetachRequest) returns (VrfBridgeDetachResponse); // delete the bridge; refuses while a SID references it (EVPN exporter-owned SIDs excluded)
+  rpc VrfBridgeDetach(VrfBridgeDetachRequest) returns (VrfBridgeDetachResponse); // delete the bridge; refuses while a SID references it (EVPN exporter-owned SIDs excluded) or a runtime port is enslaved
   rpc VrfBridgeMemberAdd(VrfBridgeMemberAddRequest) returns (VrfBridgeMemberAddResponse); // enslave one port to the attached bridge
   rpc VrfBridgeMemberRemove(VrfBridgeMemberRemoveRequest) returns (VrfBridgeMemberRemoveResponse); // release one port from the attached bridge
   rpc VrfAcAdd(VrfAcAddRequest) returns (VrfAcAddResponse); // add an AC (creates the VRF)

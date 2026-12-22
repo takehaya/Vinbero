@@ -42,8 +42,10 @@ type recorder struct {
 	// links are the host veths the fake netlink has (CreateVeth adds,
 	// DeleteVeth removes).
 	links map[string]bool
-	// ipamDels are the owners IPAM DEL released, in order.
-	ipamDels []Owner
+	// ipamDels are the owners IPAM DEL released, in order, and
+	// ipamDelConfs the network configurations it read.
+	ipamDels     []Owner
+	ipamDelConfs []string
 	// slow delays the calls whose log line starts with a key, outside mu,
 	// so commands that run at once overlap there.
 	slow map[string]time.Duration
@@ -137,6 +139,10 @@ func (f fakeNet) HostLinks() (map[string]struct{}, error) {
 	})
 	return out, nil
 }
+func (f fakeNet) HasHostLink(name string) (there bool, err error) {
+	f.r.locked(func() { there = f.r.links[name] })
+	return there, nil
+}
 func (f fakeNet) CheckPod(p PodConfig) error {
 	return f.r.do("check-pod %s %s txcsum-off=%v", p.IfName, p.Address, p.TxChecksumOff)
 }
@@ -179,12 +185,15 @@ func (f fakeIPAM) Add(_ context.Context, typ string, _ []byte) (*current.Result,
 	ipn.IP, _, _ = net.ParseCIDR(f.ip)
 	return &current.Result{IPs: []*current.IPConfig{{Address: *ipn}}}, nil
 }
-func (f fakeIPAM) Del(_ context.Context, typ string, _ []byte, owner Owner) error {
+func (f fakeIPAM) Del(_ context.Context, typ string, conf []byte, owner Owner) error {
 	time.Sleep(f.delDelay)
 	if err := f.r.do("ipam-del %s", typ); err != nil {
 		return err
 	}
-	f.r.locked(func() { f.r.ipamDels = append(f.r.ipamDels, owner) })
+	f.r.locked(func() {
+		f.r.ipamDels = append(f.r.ipamDels, owner)
+		f.r.ipamDelConfs = append(f.r.ipamDelConfs, string(conf))
+	})
 	return nil
 }
 func (f fakeIPAM) Check(_ context.Context, typ string, _ []byte) error {
@@ -474,18 +483,18 @@ func TestDelIsIdempotent(t *testing.T) {
 		t.Error("record left after DEL")
 	}
 
-	// A second DEL (and a DEL without netns) has no record: it still
-	// undoes the derived veth and the IPAM lease, without a route.
+	// A second DEL (and a DEL without netns) has no record and finds no
+	// veth: it releases the IPAM lease and asks vinberod once to forget
+	// the veth.
 	r.calls = nil
 	args.Netns = ""
 	if err := p.Del(args); err != nil {
 		t.Fatal(err)
 	}
 	want = []string{
+		"ipam-del host-local",
 		"rpc device-detach " + host,
 		"rpc ac-remove tenant-a " + host,
-		"veth-del " + host,
-		"ipam-del host-local",
 	}
 	if !slices.Equal(r.calls, want) {
 		t.Errorf("repeated DEL calls = %v, want %v", r.calls, want)

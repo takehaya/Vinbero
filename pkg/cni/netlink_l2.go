@@ -207,6 +207,11 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	if err != nil {
 		return err
 	}
+	// Sticky: a frame another port sends with the pod's MAC as its source
+	// does not move the entry to that port. A moved entry would stay, and
+	// stay advertised, after DEL removed the pod's port, which finds no
+	// entry on it to remove.
+	n.Flags |= netlink.NTF_STICKY
 	// Replace, not append: a retried ADD must not leave two FDB entries for
 	// the same MAC. A static entry on a bridge port (not the port's own
 	// MAC) is synced to fdb_map and advertised as RT2 by the FDB watcher.
@@ -218,7 +223,9 @@ func (kernelNetops) AddStaticFDB(hostIf string, mac net.HardwareAddr) error {
 
 // DelStaticFDB removes the pod's static FDB entry. It goes with the port,
 // so a host veth that is gone, before or during the call, leaves nothing to
-// remove (linkGone).
+// remove (linkGone). A host veth that is not a bridge port (an ADD that
+// failed before it joined the bridge) has no entry either: the kernel
+// answers EOPNOTSUPP there.
 func (k kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	n, _, err := fdbNeigh(k.hostLink, hostIf, mac)
 	if linkGone(err) {
@@ -227,7 +234,7 @@ func (k kernelNetops) DelStaticFDB(hostIf string, mac net.HardwareAddr) error {
 	if err != nil {
 		return err
 	}
-	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) && !linkGone(err) {
+	if err := netlink.NeighDel(n); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EOPNOTSUPP) && !linkGone(err) {
 		return fmt.Errorf("delete static fdb %s dev %s: %w", mac, hostIf, err)
 	}
 	return nil

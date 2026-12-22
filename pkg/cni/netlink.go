@@ -66,6 +66,9 @@ type Netops interface {
 	// HostLinks lists the names of the interfaces in the host network
 	// namespace, in one dump.
 	HostLinks() (map[string]struct{}, error)
+	// HasHostLink reports whether the host network namespace has an
+	// interface of the name, without a dump.
+	HasHostLink(name string) (bool, error)
 
 	// --- L2 mode ---
 	// LinkUp brings a host interface up; a missing one is an error.
@@ -109,6 +112,8 @@ type kernelNetops struct {
 	// the lookup.
 	linkByName  func(name string) (netlink.Link, error)
 	linkByIndex func(ifindex int) (netlink.Link, error)
+	// linkList dumps the host links; nil is netlink.LinkList.
+	linkList func() ([]netlink.Link, error)
 }
 
 // hostLink looks up the host link name.
@@ -552,8 +557,31 @@ func (kernelNetops) CheckHost(h HostConfig) error {
 	return nil
 }
 
-func (kernelNetops) HostLinks() (map[string]struct{}, error) {
-	links, err := netlink.LinkList()
+// linkDumpAttempts is how many times HostLinks dumps the links while the
+// kernel interrupts the dump (a link changed while it ran, as when pods
+// come and go).
+const linkDumpAttempts = 5
+
+func (k kernelNetops) HasHostLink(name string) (bool, error) {
+	_, err := k.hostLink(name)
+	if linkGone(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (k kernelNetops) HostLinks() (map[string]struct{}, error) {
+	list := netlink.LinkList
+	if k.linkList != nil {
+		list = k.linkList
+	}
+	var links []netlink.Link
+	var err error
+	for range linkDumpAttempts {
+		if links, err = list(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list interfaces: %w", err)
 	}
