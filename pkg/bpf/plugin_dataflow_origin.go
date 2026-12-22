@@ -329,10 +329,11 @@ var hostLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
 // swapNumber returns what the byte-order instruction in (asm.Swap, in.Constant
 // bits wide) makes of the value o. A conversion to the host's byte order only
 // cuts the number to the width; one to the other order, and the unconditional
-// swap of an ALU64 instruction, also reverse its bytes. Whatever o was, the
-// result is a number.
+// swap of an ALU64 instruction, also reverse its bytes. An instruction with a
+// CO-RE relocation is not folded, because the loader may rewrite or poison it.
+// Whatever o was, the result is a number.
 func swapNumber(in *asm.Instruction, o origin) origin {
-	if !o.isNumber() {
+	if !o.isNumber() || relocated(in) {
 		return scalarValue
 	}
 	x := uint64(o.num)

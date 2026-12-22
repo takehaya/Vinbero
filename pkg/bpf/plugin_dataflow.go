@@ -215,6 +215,12 @@ type pluginFlow struct {
 	anyCalled bool
 	// unseenReturns counts the functions that returnFromAll let return.
 	unseenReturns int
+	// mapChecked and mapNoKptr cache, by map bit, whether each map's values
+	// are free of kptr fields (valuesHoldNumbers). kptrTypes caches walked
+	// BTF types across maps so shared nested types are scanned at most once.
+	mapChecked uint64
+	mapNoKptr  uint64
+	kptrTypes  map[btf.Type]bool
 }
 
 // analyzePluginFlow runs the analysis to its fixed point. An error means that
@@ -225,21 +231,22 @@ func analyzePluginFlow(ins asm.Instructions, coll *ebpf.CollectionSpec) (*plugin
 		return nil, fmt.Errorf("it has more than %d instructions, which the kernel does not load", maxFlowInstructions)
 	}
 	f := &pluginFlow{
-		ins:      ins,
-		coll:     coll,
-		offsets:  make([]asm.RawInstructionOffset, len(ins)),
-		byRaw:    make(map[asm.RawInstructionOffset]int, len(ins)),
-		symbols:  make(map[string]int),
-		bits:     make(map[string]int),
-		leader:   make([]bool, len(ins)),
-		in:       make([]*flowState, len(ins)),
-		owner:    make([]int, len(ins)),
-		queued:   make([]bool, len(ins)),
-		funcs:    make(map[int]*flowFunc),
-		dead:     make([]bool, len(ins)),
-		codeBits: make(map[int]uint64),
-		taken:    make(map[int]bool),
-		stacks:   newStackSets(),
+		ins:       ins,
+		coll:      coll,
+		offsets:   make([]asm.RawInstructionOffset, len(ins)),
+		byRaw:     make(map[asm.RawInstructionOffset]int, len(ins)),
+		symbols:   make(map[string]int),
+		bits:      make(map[string]int),
+		leader:    make([]bool, len(ins)),
+		in:        make([]*flowState, len(ins)),
+		owner:     make([]int, len(ins)),
+		queued:    make([]bool, len(ins)),
+		funcs:     make(map[int]*flowFunc),
+		dead:      make([]bool, len(ins)),
+		codeBits:  make(map[int]uint64),
+		taken:     make(map[int]bool),
+		stacks:    newStackSets(),
+		kptrTypes: make(map[btf.Type]bool),
 	}
 	if len(ins) == 0 {
 		return f, nil
@@ -640,7 +647,7 @@ func (f *pluginFlow) runBlock(block int) error {
 		if f.refuse != nil {
 			return f.refuse
 		}
-		if f.steps++; f.steps+f.stacks.work > maxFlowSteps {
+		if f.steps++; f.overStepLimit() {
 			return fmt.Errorf("its control flow is too complex to analyse (more than %d steps)", maxFlowSteps)
 		}
 		if f.owner[i] >= 0 && f.owner[i] != fn {
@@ -1282,6 +1289,14 @@ func (f *pluginFlow) load(st *flowState, fn int, base asm.Register, in *asm.Inst
 	return out
 }
 
+func (f *pluginFlow) overStepLimit() bool {
+	work := f.steps
+	if f.stacks != nil {
+		work += f.stacks.work
+	}
+	return work > maxFlowSteps
+}
+
 // valuesHoldNumbers reports whether 8 bytes read from a value of any map that o
 // may point into are a number to the kernel: none of the values has a kptr,
 // the one kind of field the kernel lets a program read a pointer from.
@@ -1289,59 +1304,159 @@ func (f *pluginFlow) valuesHoldNumbers(o origin) bool {
 	if o.maps == 0 {
 		return false
 	}
-	for _, name := range f.mapNames(o) {
-		if name == kconfigMap {
-			continue // integers, booleans and strings of the kernel config
-		}
-		if f.coll == nil {
-			return false
-		}
-		spec := f.coll.Maps[name]
-		if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
-			spec = spec.InnerMap
-		}
-		if spec == nil || holdsKptr(spec.Value, nil) {
-			return false
-		}
+	if o.maps&^f.mapChecked == 0 {
+		return o.maps&^f.mapNoKptr == 0
 	}
-	return true
-}
-
-// holdsKptr reports whether a value of type t has a kptr field.
-func holdsKptr(t btf.Type, seen map[btf.Type]bool) bool {
-	if t == nil || seen[t] {
+	if o.maps&f.mapChecked&^f.mapNoKptr != 0 {
 		return false
 	}
-	if seen == nil {
-		seen = map[btf.Type]bool{}
+	for bit, name := range f.names {
+		b := uint64(1) << bit
+		if o.maps&b == 0 || f.mapChecked&b != 0 {
+			continue
+		}
+		if !f.checkMapNoKptr(bit, name) {
+			return false
+		}
+	}
+	return o.maps&^f.mapNoKptr == 0
+}
+
+// checkMapNoKptr checks whether the values of the map at bit hold no kptr
+// fields and caches the result in mapChecked and mapNoKptr.
+func (f *pluginFlow) checkMapNoKptr(bit int, name string) bool {
+	b := uint64(1) << bit
+	if name == kconfigMap {
+		f.mapNoKptr |= b
+		f.mapChecked |= b
+		return true
+	}
+	if f.coll == nil {
+		f.mapChecked |= b
+		return false
+	}
+	spec := f.coll.Maps[name]
+	if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+		spec = spec.InnerMap
+	}
+	if spec == nil {
+		f.mapChecked |= b
+		return false
+	}
+	noKptr := !f.typeHoldsKptr(spec.Value)
+	if f.refuse != nil {
+		return false
+	}
+	if noKptr {
+		f.mapNoKptr |= b
+	}
+	f.mapChecked |= b
+	return noKptr
+}
+
+// typeHoldsKptr reports whether a value of type t has a kptr field, caching
+// walked types in kptrTypes and counting every visited type and member towards
+// maxFlowSteps.
+func (f *pluginFlow) typeHoldsKptr(t btf.Type) bool {
+	if t == nil {
+		return false
+	}
+	if res, ok := f.kptrTypes[t]; ok {
+		return res
+	}
+	if f.kptrTypes == nil {
+		f.kptrTypes = make(map[btf.Type]bool)
+	}
+	found, _, exceeded := f.walkKptr(t, map[btf.Type]bool{})
+	if exceeded {
+		return true
+	}
+	f.kptrTypes[t] = found
+	return found
+}
+
+func (f *pluginFlow) walkKptr(t btf.Type, seen map[btf.Type]bool) (found, cyclic, exceeded bool) {
+	if f.steps++; f.overStepLimit() {
+		if f.refuse == nil {
+			f.refuse = fmt.Errorf("its control flow is too complex to analyse (more than %d steps)", maxFlowSteps)
+		}
+		return true, false, true
+	}
+	if t == nil {
+		return false, false, false
+	}
+	if res, ok := f.kptrTypes[t]; ok {
+		return res, false, false
+	}
+	if seen[t] {
+		return false, true, false
 	}
 	seen[t] = true
+	found, cyclic, exceeded = f.walkKptrChildren(t, seen)
+	if !exceeded && (found || !cyclic) {
+		f.kptrTypes[t] = found
+	}
+	return found, cyclic, exceeded
+}
+
+func (f *pluginFlow) walkKptrChildren(t btf.Type, seen map[btf.Type]bool) (found, cyclic, exceeded bool) {
 	switch v := t.(type) {
 	case *btf.Pointer:
 		tag, ok := v.Target.(*btf.TypeTag)
-		return ok && strings.Contains(tag.Value, "kptr")
+		return ok && strings.Contains(tag.Value, "kptr"), false, false
 	case *btf.Struct:
-		return slices.ContainsFunc(v.Members, func(m btf.Member) bool { return holdsKptr(m.Type, seen) })
+		return f.walkKptrMembers(v.Members, seen)
 	case *btf.Union:
-		return slices.ContainsFunc(v.Members, func(m btf.Member) bool { return holdsKptr(m.Type, seen) })
+		return f.walkKptrMembers(v.Members, seen)
 	case *btf.Datasec:
-		return slices.ContainsFunc(v.Vars, func(m btf.VarSecinfo) bool { return holdsKptr(m.Type, seen) })
-	case *btf.Array:
-		return holdsKptr(v.Type, seen)
-	case *btf.Var:
-		return holdsKptr(v.Type, seen)
-	case *btf.Typedef:
-		return holdsKptr(v.Type, seen)
-	case *btf.Const:
-		return holdsKptr(v.Type, seen)
-	case *btf.Volatile:
-		return holdsKptr(v.Type, seen)
-	case *btf.Restrict:
-		return holdsKptr(v.Type, seen)
-	case *btf.TypeTag:
-		return holdsKptr(v.Type, seen)
+		return f.walkKptrVars(v.Vars, seen)
 	}
-	return false
+	if inner := kptrWrappedType(t); inner != nil {
+		return f.walkKptr(inner, seen)
+	}
+	return false, false, false
+}
+
+func (f *pluginFlow) walkKptrMembers(members []btf.Member, seen map[btf.Type]bool) (found, cyclic, exceeded bool) {
+	for _, m := range members {
+		hit, c, over := f.walkKptr(m.Type, seen)
+		if hit || over {
+			return hit, c, over
+		}
+		cyclic = cyclic || c
+	}
+	return false, cyclic, false
+}
+
+func (f *pluginFlow) walkKptrVars(vars []btf.VarSecinfo, seen map[btf.Type]bool) (found, cyclic, exceeded bool) {
+	for _, v := range vars {
+		hit, c, over := f.walkKptr(v.Type, seen)
+		if hit || over {
+			return hit, c, over
+		}
+		cyclic = cyclic || c
+	}
+	return false, cyclic, false
+}
+
+func kptrWrappedType(t btf.Type) btf.Type {
+	switch v := t.(type) {
+	case *btf.Array:
+		return v.Type
+	case *btf.Var:
+		return v.Type
+	case *btf.Typedef:
+		return v.Type
+	case *btf.Const:
+		return v.Type
+	case *btf.Volatile:
+		return v.Type
+	case *btf.Restrict:
+		return v.Type
+	case *btf.TypeTag:
+		return v.Type
+	}
+	return nil
 }
 
 func (f *pluginFlow) stepStore(in *asm.Instruction, fn int, st *flowState) {
