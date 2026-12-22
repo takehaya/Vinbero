@@ -698,6 +698,83 @@ func TestBgpRoute_IPv4MappedPrefixDoesNotMaskToDefault(t *testing.T) {
 	}
 }
 
+// Legacy state files written by an earlier daemon may contain VPN or unicast
+// routes whose family/prefix combination is now refused at Restore and parked
+// in persist.unrestored. BgpWithdraw must let the operator clear those
+// unrestored records while still rejecting mismatched keys that match nothing
+// and never letting ipv4_unicast remove a valid unrestored IPv6 unicast record.
+func TestBgpRoute_WithdrawClearsUnrestoredLegacyPrefixMismatch(t *testing.T) {
+	ctx := context.Background()
+	session := gobgp.NewSession(zap.NewNop())
+	if err := session.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.1", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Stop(ctx) })
+
+	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	legacy := &netresource.ManagedBgpRoutes{
+		VPN: []netresource.ManagedBgpVpnRoute{
+			{Family: "vpnv6", Prefix: "10.0.0.0/24", RD: "065000:0001", SRv6SID: "fd00::1", NextHop: "2001:db8::1"},
+			{Family: "vpnv4", Prefix: "::ffff:10.0.0.0/120", RD: "65000:2", SRv6SID: "fd00::1", NextHop: "2001:db8::1"},
+			{Family: "vpnv6", Prefix: "::ffff:10.0.0.0/120", RD: "65000:3", SRv6SID: "fd00::1", NextHop: "2001:db8::1"},
+			{Family: "ipv6_unicast", Prefix: "10.0.0.0/24", RD: "65000:4", SRv6SID: "fd00::1", NextHop: "2001:db8::1"},
+		},
+		Unicast: []netresource.ManagedBgpUnicastRoute{
+			{Prefix: "::ffff:10.0.0.0/120", NextHop: "2001:db8::1"},
+			{Prefix: "10.1.0.0/24", NextHop: "2001:db8::1"},
+			// Valid IPv6 prefix that fails Restore due to multicast next hop.
+			{Prefix: "2001:db8:99::/48", NextHop: "ff02::1"},
+		},
+	}
+	if err := res.SaveRuntimeBgpRoutes(legacy); err != nil {
+		t.Fatalf("SaveRuntimeBgpRoutes: %v", err)
+	}
+
+	s := NewBgpRouteServer(session.AsProducer(gobgp.ProducerOperator), nil, nil, nil, nil, nil)
+	s.SetStore(res)
+	if err := s.Restore(ctx, res.RuntimeBgpRoutes()); err == nil {
+		t.Fatal("Restore unexpectedly succeeded for legacy invalid routes")
+	}
+
+	// ipv4_unicast must NOT remove a valid unrestored IPv6 unicast record.
+	if r, err := s.BgpWithdraw(ctx, connect.NewRequest(&v1.BgpWithdrawRequest{
+		Keys: []*v1.BgpRouteKey{{Family: "ipv4_unicast", Prefix: "2001:db8:99::/48"}},
+	})); err != nil || len(r.Msg.Errors) != 1 || len(r.Msg.Withdrawn) != 0 {
+		t.Fatalf("ipv4_unicast withdraw of unrestored IPv6 route: err=%v wd=%v errs=%v, want 1 error", err, r.Msg.Withdrawn, r.Msg.Errors)
+	}
+
+	// Each legacy unrestored record can be cleared by BgpWithdraw.
+	clearKeys := []*v1.BgpRouteKey{
+		{Family: "vpnv6", Prefix: "10.0.0.0/24", Rd: "65000:1"},
+		{Family: "vpnv4", Prefix: "::ffff:10.0.0.1/120", Rd: "65000:2"},
+		{Family: "vpnv6", Prefix: "::ffff:10.0.0.0/120", Rd: "65000:3"},
+		{Family: "ipv6_unicast", Prefix: "10.0.0.0/24", Rd: "65000:4"},
+		{Family: "ipv6_unicast", Prefix: "::ffff:10.0.0.1/120"},
+		{Family: "ipv6_unicast", Prefix: "10.1.0.0/24"},
+	}
+	if r, err := s.BgpWithdraw(ctx, connect.NewRequest(&v1.BgpWithdrawRequest{Keys: clearKeys})); err != nil || len(r.Msg.Errors) != 0 || len(r.Msg.Withdrawn) != len(clearKeys) {
+		t.Fatalf("clearing unrestored legacy routes: err=%v wd=%d errs=%v", err, len(r.Msg.Withdrawn), r.Msg.Errors)
+	}
+
+	saved := res.RuntimeBgpRoutes()
+	if saved == nil || len(saved.VPN) != 0 || len(saved.Unicast) != 1 || saved.Unicast[0].Prefix != "2001:db8:99::/48" {
+		t.Fatalf("saved routes after clearing legacy records = %+v, want only 2001:db8:99::/48", saved)
+	}
+
+	// Repeating the same mismatched withdraws once cleared must return errors again.
+	if r, err := s.BgpWithdraw(ctx, connect.NewRequest(&v1.BgpWithdrawRequest{
+		Keys: []*v1.BgpRouteKey{
+			{Family: "vpnv6", Prefix: "10.0.0.0/24", Rd: "65000:1"},
+			{Family: "ipv6_unicast", Prefix: "::ffff:10.0.0.0/120"},
+		},
+	})); err != nil || len(r.Msg.Errors) != 2 || len(r.Msg.Withdrawn) != 0 {
+		t.Fatalf("second withdraw after clearing: err=%v wd=%v errs=%v, want 2 errors", err, r.Msg.Withdrawn, r.Msg.Errors)
+	}
+}
+
 func TestBgpRoute_AdvertiseUnicast(t *testing.T) {
 	fa := &fakeAdvertiser{}
 	s := NewBgpRouteServer(fa, nil, nil, nil, nil, nil)
