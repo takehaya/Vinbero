@@ -51,6 +51,12 @@ type ManagedState struct {
 	// RuntimeBgpRoutes are explicit operator BGP advertisements
 	// (BgpRouteService), grouped by route family/type.
 	RuntimeBgpRoutes *ManagedBgpRoutes `json:"runtime_bgp_routes,omitempty"`
+	// RuntimeBgpPeers are dynamic BGP neighbors configured via BgpPeerService
+	// (ordered by Neighbor). Only AuthRef URIs are persisted, never raw secrets.
+	RuntimeBgpPeers []ManagedBgpPeer `json:"runtime_bgp_peers,omitempty"`
+	// RuntimeTcpAoKeychains are dynamic TCP-AO keychains configured via
+	// BgpPeerService (ordered by Name). Only MasterKeyRef URIs are persisted.
+	RuntimeTcpAoKeychains []ManagedTcpAoKeychain `json:"runtime_tcp_ao_keychains,omitempty"`
 }
 
 // ManagedVrfBinding is one VRF's BGP binding as it was in memory. The legacy

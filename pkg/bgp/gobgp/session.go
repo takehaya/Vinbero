@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/auth"
 )
 
 // Session is the GoBGP-backed bgp.Session. A zero Session is not
@@ -53,23 +55,18 @@ type Session struct {
 
 	advMu      sync.Mutex
 	advertised map[bgp.RouteKey]uuid.UUID
-	// producers records who advertised each key, for the keys advertised
-	// by someone that named itself.
-	//
-	// gobgp keeps one local path per NLRI, so the session keeps one UUID
-	// per key -- and everything that originates through this session
-	// shares it. Without knowing who put a key there, one producer's
-	// withdraw deletes another's live route and the producer that lost it
-	// still believes it is advertising.
-	//
-	// The empty producer is vinbero's own machinery: the auto-advertise
-	// exporter and the operator's RPC both hold the bare session, so they
-	// are one producer here and can still take each other's keys. That is
-	// the behavior they have always had, and separating them is a change
-	// to their contract rather than to this one. What the naming settles
-	// is the boundary that is new: a plugin cannot touch what vinbero
-	// itself advertises, or the reverse.
-	producers map[bgp.RouteKey]string
+	producers  map[bgp.RouteKey]string
+
+	// descMu guards per-peer operator descriptions. GoBGP's
+	// NeighborConfig.Equal includes Description, so passing Description into
+	// GoBGP causes UpdatePeer to send Cease/6 and tear down an ESTABLISHED
+	// session on a description-only edit. Description never goes on the BGP
+	// wire, so Session keeps it out-of-band to guarantee hitless updates.
+	descMu       sync.RWMutex
+	descriptions map[string]string
+
+	keyHashMu sync.Mutex
+	keyHashes map[string]map[tcpAoKeyID][32]byte
 }
 
 // bgpServer returns the running BgpServer, or nil when the session is
@@ -84,15 +81,18 @@ func (s *Session) bgpServer() *gobgpsrv.BgpServer {
 // compile-time assertions for the interfaces *Session satisfies.
 var (
 	_ bgp.Session         = (*Session)(nil)
+	_ bgp.PeerManager     = (*Session)(nil)
 	_ bgp.RouteAdvertiser = (*Session)(nil)
 )
 
 // NewSession returns an unstarted Session.
 func NewSession(logger *zap.Logger) *Session {
 	return &Session{
-		logger:     logger.Named("bgp.gobgp"),
-		advertised: make(map[bgp.RouteKey]uuid.UUID),
-		producers:  make(map[bgp.RouteKey]string),
+		logger:       logger.Named("bgp.gobgp"),
+		advertised:   make(map[bgp.RouteKey]uuid.UUID),
+		producers:    make(map[bgp.RouteKey]string),
+		descriptions: make(map[string]string),
+		keyHashes:    make(map[string]map[tcpAoKeyID][32]byte),
 	}
 }
 
@@ -206,6 +206,9 @@ func (s *Session) Stop(ctx context.Context) error {
 	s.server = nil
 	s.serveDone = nil
 	s.srvMu.Unlock()
+	s.keyHashMu.Lock()
+	clear(s.keyHashes)
+	s.keyHashMu.Unlock()
 	if srv == nil {
 		return nil
 	}
@@ -246,6 +249,54 @@ func (s *Session) Stop(ctx context.Context) error {
 	}
 }
 
+func withAPIPeer(p bgp.PeerConfig, fn func(*gobgpapi.Peer) error) error {
+	afiSafis, err := familiesToAfiSafis(p.Families, p.AddPathsReceive)
+	if err != nil {
+		return err
+	}
+	bfdCfg, err := bfdConfigToAPI(p.Bfd)
+	if err != nil {
+		return err
+	}
+	peer := &gobgpapi.Peer{
+		Conf: &gobgpapi.PeerConf{
+			NeighborAddress: p.Neighbor,
+			PeerAsn:         p.PeerASN,
+			AdminDown:       p.AdminDown,
+		},
+		Timers: &gobgpapi.Timers{
+			Config: &gobgpapi.TimersConfig{
+				HoldTime:          uint64(p.HoldTimeSec),
+				KeepaliveInterval: uint64(p.KeepaliveSec),
+				ConnectRetry:      uint64(p.ConnectRetrySec),
+			},
+		},
+		Transport: &gobgpapi.Transport{
+			LocalAddress: p.LocalAddress,
+			PassiveMode:  p.Passive,
+			RemotePort:   uint32(p.RemotePort),
+		},
+		AfiSafis: afiSafis,
+		Bfd:      bfdCfg,
+	}
+	if p.EbgpMultihop > 0 {
+		peer.EbgpMultihop = &gobgpapi.EbgpMultihop{
+			Enabled:     true,
+			MultihopTtl: uint32(p.EbgpMultihop),
+		}
+	}
+	if gr := p.GracefulRestart; gr != nil {
+		peer.GracefulRestart = gracefulRestartToAPI(gr)
+		enableGracefulRestartFamilies(afiSafis, p.Families, gr.Families)
+	}
+	sec, err := applyPeerAuth(peer, p)
+	if err != nil {
+		return err
+	}
+	defer sec.Zero()
+	return fn(peer)
+}
+
 // AddPeer configures a neighbor. The peer starts the FSM immediately;
 // reaching ESTABLISHED is asynchronous and observed via Peers.
 func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
@@ -253,46 +304,106 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	afiSafis, err := familiesToAfiSafis(p.Families, p.AddPathsReceive)
-	if err != nil {
+	if err := withAPIPeer(p, func(peer *gobgpapi.Peer) error {
+		return srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer})
+	}); err != nil {
 		return fmt.Errorf("add peer %s: %w", p.Neighbor, err)
 	}
-	peer := &gobgpapi.Peer{
-		Conf: &gobgpapi.PeerConf{
-			NeighborAddress: p.Neighbor,
-			PeerAsn:         p.PeerASN,
-		},
-		Timers: &gobgpapi.Timers{
-			Config: &gobgpapi.TimersConfig{
-				HoldTime:          uint64(p.HoldTimeSec),
-				KeepaliveInterval: uint64(p.KeepaliveSec),
-				// gobgp defaults ConnectRetry to 120s; the daemon passes a few
-				// seconds (see config) so a neighbor unreachable at startup --
-				// e.g. the underlay next-hop not yet up -- reconnects quickly
-				// instead of stalling for two minutes after the first failed dial.
-				ConnectRetry: uint64(p.ConnectRetrySec),
-			},
-		},
-		// Transport carries only PassiveMode. In an iBGP full mesh both ends of
-		// a pair would otherwise dial at once and the connection collision
-		// can flap or stall the session, so one end is marked passive
-		// (accept-only). gobgp fills the rest of Transport -- local address
-		// from the neighbor family and remote port 179 -- in
-		// SetDefaultNeighborConfigValues on the AddPeer path, so nothing else
-		// is set here.
-		Transport: &gobgpapi.Transport{
-			PassiveMode: p.Passive,
-		},
-		AfiSafis: afiSafis,
+	s.setPeerDescription(p.Neighbor, p.Description)
+	s.logger.Info("BGP peer added",
+		zap.String("neighbor", p.Neighbor),
+		zap.Uint32("peer_asn", p.PeerASN),
+		zap.String("auth_mode", string(p.Auth.Mode.Normalized())),
+		zap.Bool("bfd_enabled", p.Bfd != nil && p.Bfd.Enabled),
+	)
+	return nil
+}
+
+// UpdatePeer updates an existing neighbor's configuration. Non-disruptive
+// fields (description, timers, BFD, TCP-AO preferred send key) apply in place
+// without dropping the TCP session.
+func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetIn bool) (bgp.UpdatePeerResult, error) {
+	srv := s.bgpServer()
+	if srv == nil {
+		return bgp.UpdatePeerResult{}, bgp.ErrSessionNotStarted
 	}
-	if gr := p.GracefulRestart; gr != nil {
-		peer.GracefulRestart = gracefulRestartToAPI(gr)
-		enableGracefulRestartFamilies(afiSafis, p.Families, gr.Families)
+	var resp *gobgpapi.UpdatePeerResponse
+	if err := withAPIPeer(p, func(peer *gobgpapi.Peer) error {
+		var uerr error
+		resp, uerr = srv.UpdatePeer(ctx, &gobgpapi.UpdatePeerRequest{
+			Peer:          peer,
+			DoSoftResetIn: doSoftResetIn,
+		})
+		return uerr
+	}); err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", p.Neighbor, err)
 	}
-	if err := srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer}); err != nil {
-		return fmt.Errorf("add peer %s: %w", p.Neighbor, err)
+	s.setPeerDescription(p.Neighbor, p.Description)
+	s.logger.Info("BGP peer updated",
+		zap.String("neighbor", p.Neighbor),
+		zap.Uint32("peer_asn", p.PeerASN),
+		zap.Bool("needs_soft_reset_in", resp.GetNeedsSoftResetIn()),
+	)
+	return bgp.UpdatePeerResult{NeedsSoftResetIn: resp.GetNeedsSoftResetIn()}, nil
+}
+
+func (s *Session) ResetPeer(ctx context.Context, neighbor string, dir bgp.ResetDirection, communication string) error {
+	srv := s.bgpServer()
+	if srv == nil {
+		return bgp.ErrSessionNotStarted
 	}
-	s.logger.Info("BGP peer added", zap.String("neighbor", p.Neighbor), zap.Uint32("peer_asn", p.PeerASN))
+	req := &gobgpapi.ResetPeerRequest{
+		Address:       neighbor,
+		Communication: communication,
+	}
+	switch dir {
+	case bgp.ResetHard:
+		req.Soft = false
+	case bgp.ResetSoftIn:
+		req.Soft = true
+		req.Direction = gobgpapi.ResetPeerRequest_DIRECTION_IN
+	case bgp.ResetSoftOut:
+		req.Soft = true
+		req.Direction = gobgpapi.ResetPeerRequest_DIRECTION_OUT
+	case bgp.ResetSoftBoth:
+		req.Soft = true
+		req.Direction = gobgpapi.ResetPeerRequest_DIRECTION_BOTH
+	default:
+		return fmt.Errorf("reset peer %s: unknown reset direction %d", neighbor, dir)
+	}
+	if err := srv.ResetPeer(ctx, req); err != nil {
+		return fmt.Errorf("reset peer %s: %w", neighbor, err)
+	}
+	s.logger.Info("BGP peer reset", zap.String("neighbor", neighbor), zap.Bool("soft", req.Soft))
+	return nil
+}
+
+func (s *Session) EnablePeer(ctx context.Context, neighbor string) error {
+	srv := s.bgpServer()
+	if srv == nil {
+		return bgp.ErrSessionNotStarted
+	}
+	if err := srv.EnablePeer(ctx, &gobgpapi.EnablePeerRequest{Address: neighbor}); err != nil {
+		return fmt.Errorf("enable peer %s: %w", neighbor, err)
+	}
+	s.logger.Info("BGP peer enabled", zap.String("neighbor", neighbor))
+	return nil
+}
+
+// DisablePeer administratively disables a neighbor with an optional shutdown
+// communication message (RFC 8203).
+func (s *Session) DisablePeer(ctx context.Context, neighbor, communication string) error {
+	srv := s.bgpServer()
+	if srv == nil {
+		return bgp.ErrSessionNotStarted
+	}
+	if err := srv.DisablePeer(ctx, &gobgpapi.DisablePeerRequest{
+		Address:       neighbor,
+		Communication: communication,
+	}); err != nil {
+		return fmt.Errorf("disable peer %s: %w", neighbor, err)
+	}
+	s.logger.Info("BGP peer disabled", zap.String("neighbor", neighbor))
 	return nil
 }
 
@@ -305,6 +416,7 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: neighbor}); err != nil {
 		return fmt.Errorf("delete peer %s: %w", neighbor, err)
 	}
+	s.deletePeerDescription(neighbor)
 	s.logger.Info("BGP peer deleted", zap.String("neighbor", neighbor))
 	return nil
 }
@@ -333,6 +445,242 @@ func (s *Session) Peers(ctx context.Context) ([]bgp.PeerState, error) {
 		return nil, fmt.Errorf("list peers: %w", err)
 	}
 	return out, nil
+}
+
+func (s *Session) GetPeer(ctx context.Context, neighbor string) (bgp.PeerStatus, error) {
+	srv := s.bgpServer()
+	if srv == nil {
+		return bgp.PeerStatus{}, bgp.ErrSessionNotStarted
+	}
+	var (
+		found  bool
+		status bgp.PeerStatus
+	)
+	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{
+		Address:          neighbor,
+		EnableAdvertised: true,
+	}, func(p *gobgpapi.Peer) {
+		if !found {
+			status = peerStatusFromAPI(p)
+			if desc, ok := s.getPeerDescription(status.Neighbor); ok {
+				status.Description = desc
+			}
+			found = true
+		}
+	})
+	if err != nil {
+		return bgp.PeerStatus{}, fmt.Errorf("get peer %s: %w", neighbor, err)
+	}
+	if !found {
+		return bgp.PeerStatus{}, fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, neighbor)
+	}
+	return status, nil
+}
+
+func (s *Session) PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error) {
+	srv := s.bgpServer()
+	if srv == nil {
+		return nil, bgp.ErrSessionNotStarted
+	}
+	out := make([]bgp.PeerStatus, 0, 16)
+	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{EnableAdvertised: true}, func(p *gobgpapi.Peer) {
+		st := peerStatusFromAPI(p)
+		if desc, ok := s.getPeerDescription(st.Neighbor); ok {
+			st.Description = desc
+		}
+		out = append(out, st)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list peer statuses: %w", err)
+	}
+	return out, nil
+}
+
+func peerStatusFromAPI(p *gobgpapi.Peer) bgp.PeerStatus {
+	st := bgp.PeerStatus{AuthMode: auth.AuthModeNone}
+	populatePeerConfStatus(&st, p)
+	populatePeerStateStatus(&st, p)
+	populatePeerFamilyCounts(&st, p.GetAfiSafis())
+	return st
+}
+
+func populatePeerConfStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
+	if c := p.GetConf(); c != nil {
+		st.Neighbor = c.GetNeighborAddress()
+		st.PeerASN = c.GetPeerAsn()
+		st.LocalASN = c.GetLocalAsn()
+		st.Description = c.GetDescription()
+		st.AdminDown = c.GetAdminDown()
+		if c.GetAuthPassword() != "" {
+			st.AuthMode = auth.AuthModeMD5
+			st.AuthConfigured = true
+		}
+	}
+	if ao := p.GetTcpAo(); ao != nil && ao.GetKeychain() != "" {
+		st.AuthMode = auth.AuthModeTCPAO
+		st.AuthConfigured = true
+		st.TcpAoKeychain = ao.GetKeychain()
+		st.TcpAoSendID = uint8(ao.GetSendId())
+	}
+	if tr := p.GetTransport(); tr != nil {
+		st.LocalAddress = tr.GetLocalAddress()
+		st.Passive = tr.GetPassiveMode()
+		st.RemotePort = uint16(tr.GetRemotePort())
+	}
+	if mh := p.GetEbgpMultihop(); mh != nil && mh.GetEnabled() {
+		st.EbgpMultihop = uint8(mh.GetMultihopTtl())
+	}
+	if tm := p.GetTimers().GetConfig(); tm != nil {
+		st.HoldTimeSec = uint32(tm.GetHoldTime())
+		st.KeepaliveSec = uint32(tm.GetKeepaliveInterval())
+		st.ConnectRetrySec = uint32(tm.GetConnectRetry())
+	}
+	if bfd := bfdConfigFromAPI(p.GetBfd()); bfd != nil {
+		st.BfdEnabled = true
+		st.Bfd = bfd
+	}
+}
+
+func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
+	if ps := p.GetState(); ps != nil {
+		st.SessionState = sessionStateString(ps.GetSessionState())
+		st.AdminState = adminStateString(ps.GetAdminState())
+		st.RouterID = ps.GetRouterId()
+		st.Flops = ps.GetFlops()
+		if st.LocalASN == 0 {
+			st.LocalASN = ps.GetLocalAsn()
+		}
+		if ps.GetAuthPassword() != "" && st.AuthMode == auth.AuthModeNone {
+			st.AuthMode = auth.AuthModeMD5
+			st.AuthConfigured = true
+		}
+		st.BfdState = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
+	}
+	if ts := p.GetTimers().GetState(); ts != nil {
+		if u := ts.GetUptime(); u != nil && u.IsValid() && u.GetSeconds() > 0 {
+			st.UptimeUnixSec = u.GetSeconds()
+		}
+		if d := ts.GetDowntime(); d != nil && d.IsValid() && d.GetSeconds() > 0 {
+			st.DowntimeUnixSec = d.GetSeconds()
+		}
+	}
+}
+
+func populatePeerFamilyCounts(st *bgp.PeerStatus, afiSafis []*gobgpapi.AfiSafi) {
+	for _, as := range afiSafis {
+		apiFam := as.GetConfig().GetFamily()
+		if apiFam == nil {
+			apiFam = as.GetState().GetFamily()
+		}
+		if as.GetAddPaths().GetConfig().GetReceive() {
+			st.AddPathsReceive = true
+		}
+		fam, ok := familyFromAPI(apiFam)
+		if !ok {
+			continue
+		}
+		st.Families = append(st.Families, fam)
+		if asState := as.GetState(); asState != nil {
+			st.FamilyCounts = append(st.FamilyCounts, bgp.PeerFamilyCount{
+				Family:     fam,
+				Received:   asState.GetReceived(),
+				Accepted:   asState.GetAccepted(),
+				Advertised: asState.GetAdvertised(),
+			})
+		}
+	}
+}
+
+func familyFromAPI(f *gobgpapi.Family) (bgp.Family, bool) {
+	if f == nil {
+		return "", false
+	}
+	switch {
+	case f.GetAfi() == gobgpapi.Family_AFI_IP && f.GetSafi() == gobgpapi.Family_SAFI_MPLS_VPN:
+		return bgp.FamilyVPNv4, true
+	case f.GetAfi() == gobgpapi.Family_AFI_IP6 && f.GetSafi() == gobgpapi.Family_SAFI_MPLS_VPN:
+		return bgp.FamilyVPNv6, true
+	case f.GetAfi() == gobgpapi.Family_AFI_IP && f.GetSafi() == gobgpapi.Family_SAFI_UNICAST:
+		return bgp.FamilyIPv4Unicast, true
+	case f.GetAfi() == gobgpapi.Family_AFI_IP6 && f.GetSafi() == gobgpapi.Family_SAFI_UNICAST:
+		return bgp.FamilyIPv6Unicast, true
+	case f.GetAfi() == gobgpapi.Family_AFI_IP6 && f.GetSafi() == gobgpapi.Family_SAFI_SR_POLICY:
+		return bgp.FamilySRPolicyIPv6, true
+	case f.GetAfi() == gobgpapi.Family_AFI_L2VPN && f.GetSafi() == gobgpapi.Family_SAFI_EVPN:
+		return bgp.FamilyEVPN, true
+	case f.GetAfi() == gobgpapi.Family_AFI_IP && f.GetSafi() == gobgpapi.Family_SAFI_MUP:
+		return bgp.FamilyMUPIPv4, true
+	case f.GetAfi() == gobgpapi.Family_AFI_IP6 && f.GetSafi() == gobgpapi.Family_SAFI_MUP:
+		return bgp.FamilyMUPIPv6, true
+	default:
+		if spec, ok := bgp.LookupOpaqueFamilyCode(uint16(f.GetAfi()), uint8(f.GetSafi())); ok {
+			return spec.Name, true
+		}
+		return "", false
+	}
+}
+
+func adminStateString(a gobgpapi.PeerState_AdminState) string {
+	return strings.ToLower(strings.TrimPrefix(a.String(), "ADMIN_STATE_"))
+}
+
+func (s *Session) setPeerDescription(neighbor, desc string) {
+	key := canonicalPeerAddr(neighbor)
+	s.descMu.Lock()
+	s.descriptions[key] = desc
+	s.descMu.Unlock()
+}
+
+func (s *Session) getPeerDescription(neighbor string) (string, bool) {
+	key := canonicalPeerAddr(neighbor)
+	s.descMu.RLock()
+	desc, ok := s.descriptions[key]
+	s.descMu.RUnlock()
+	return desc, ok
+}
+
+func (s *Session) deletePeerDescription(neighbor string) {
+	key := canonicalPeerAddr(neighbor)
+	s.descMu.Lock()
+	delete(s.descriptions, key)
+	s.descMu.Unlock()
+}
+
+func (s *Session) setKeychainHashes(name string, hashes map[tcpAoKeyID][32]byte) {
+	cp := make(map[tcpAoKeyID][32]byte, len(hashes))
+	for k, v := range hashes {
+		cp[k] = v
+	}
+	s.keyHashMu.Lock()
+	s.keyHashes[name] = cp
+	s.keyHashMu.Unlock()
+}
+
+func (s *Session) getKeychainHashes(name string) map[tcpAoKeyID][32]byte {
+	s.keyHashMu.Lock()
+	defer s.keyHashMu.Unlock()
+	src := s.keyHashes[name]
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[tcpAoKeyID][32]byte, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (s *Session) deleteKeychainHashes(name string) {
+	s.keyHashMu.Lock()
+	delete(s.keyHashes, name)
+	s.keyHashMu.Unlock()
+}
+
+func canonicalPeerAddr(raw string) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		return addr.String()
+	}
+	return strings.TrimSpace(raw)
 }
 
 // familyToAPI maps a Vinbero Family to a gobgp AFI/SAFI pair.

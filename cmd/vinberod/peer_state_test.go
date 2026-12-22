@@ -1,0 +1,198 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/auth"
+	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/server"
+)
+
+type fakeBootProber struct {
+	md5Err error
+	aoErr  error
+}
+
+func (f fakeBootProber) ProbeTCPMD5() error { return f.md5Err }
+func (f fakeBootProber) ProbeTCPAO() error  { return f.aoErr }
+
+type recordingBootSession struct {
+	events []string
+}
+
+func (r *recordingBootSession) PutTcpAoKeychain(_ context.Context, kc auth.TcpAoKeychainSpec) error {
+	r.events = append(r.events, "keychain:"+kc.Name)
+	return nil
+}
+
+func (r *recordingBootSession) AddPeer(_ context.Context, p bgp.PeerConfig) error {
+	r.events = append(r.events, "peer:"+p.Neighbor)
+	return nil
+}
+
+func (r *recordingBootSession) StartListening(_ context.Context) error {
+	r.events = append(r.events, "listen")
+	return nil
+}
+
+func TestPrepareBootBGPPeers_FailClosedBeforeStartListening(t *testing.T) {
+	dir := t.TempDir()
+	goodKey := filepath.Join(dir, "good.key")
+	if err := os.WriteFile(goodKey, []byte("SUPER_SECRET_MD5_KEY_999\n"), 0o600); err != nil {
+		t.Fatalf("write good key: %v", err)
+	}
+	badPermKey := filepath.Join(dir, "badperm.key")
+	if err := os.WriteFile(badPermKey, []byte("SUPER_SECRET_MD5_KEY_999\n"), 0o600); err != nil {
+		t.Fatalf("write badperm key: %v", err)
+	}
+	if err := os.Chmod(badPermKey, 0o644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	symKey := filepath.Join(dir, "sym.key")
+	if err := os.Symlink(goodKey, symKey); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		cfg    *config.Config
+		prober bootAuthProber
+	}{
+		{
+			name: "missing MD5 secret file",
+			cfg: &config.Config{BGP: config.BGPConfig{Peers: []config.BGPPeerConfig{{
+				Neighbor: "192.0.2.2", PeerASN: 65002,
+				Auth: &config.BGPPeerAuthConfig{Mode: "md5", MD5PasswordRef: "file:" + filepath.Join(dir, "missing.key")},
+			}}}},
+			prober: fakeBootProber{},
+		},
+		{
+			name: "0644 MD5 secret file",
+			cfg: &config.Config{BGP: config.BGPConfig{Peers: []config.BGPPeerConfig{{
+				Neighbor: "192.0.2.2", PeerASN: 65002,
+				Auth: &config.BGPPeerAuthConfig{Mode: "md5", MD5PasswordRef: "file:" + badPermKey},
+			}}}},
+			prober: fakeBootProber{},
+		},
+		{
+			name: "symlink MD5 secret file",
+			cfg: &config.Config{BGP: config.BGPConfig{Peers: []config.BGPPeerConfig{{
+				Neighbor: "192.0.2.2", PeerASN: 65002,
+				Auth: &config.BGPPeerAuthConfig{Mode: "md5", MD5PasswordRef: "file:" + symKey},
+			}}}},
+			prober: fakeBootProber{},
+		},
+		{
+			name: "kernel lacks TCP_MD5SIG_EXT",
+			cfg: &config.Config{BGP: config.BGPConfig{Peers: []config.BGPPeerConfig{{
+				Neighbor: "192.0.2.2", PeerASN: 65002,
+				Auth: &config.BGPPeerAuthConfig{Mode: "md5", MD5PasswordRef: "file:" + goodKey},
+			}}}},
+			prober: fakeBootProber{md5Err: bgp.ErrTCPMD5Unsupported},
+		},
+		{
+			name: "kernel lacks CONFIG_TCP_AO",
+			cfg: &config.Config{BGP: config.BGPConfig{
+				TcpAoKeychains: []config.BGPTcpAoKeychainConfig{{
+					Name: "kc1",
+					Keys: []config.BGPTcpAoKeyConfig{{SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "file:" + goodKey}},
+				}},
+				Peers: []config.BGPPeerConfig{{
+					Neighbor: "192.0.2.3", PeerASN: 65003,
+					Auth: &config.BGPPeerAuthConfig{Mode: "tcp_ao", TcpAoKeychain: "kc1", TcpAoSendID: 1},
+				}},
+			}},
+			prober: fakeBootProber{aoErr: bgp.ErrTCPAOUnsupported},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := &recordingBootSession{}
+			plan, err := prepareBootBGPPeers(tc.cfg, false, nil, tc.prober, zap.NewNop())
+			if err == nil {
+				_ = applyBootBGPPeersThenListen(context.Background(), sess, plan, nil, nil)
+				t.Fatalf("expected fail-closed boot error for %s, got nil", tc.name)
+			}
+			// Because prepareBootBGPPeers failed, StartListening was never reached.
+			if len(sess.events) != 0 {
+				t.Fatalf("StartListening/AddPeer invoked despite preflight error: %v", sess.events)
+			}
+		})
+	}
+}
+
+func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "ao.key")
+	if err := os.WriteFile(keyPath, []byte("ao-secret-012345\n"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	resMgr, err := netresource.NewResourceManager(filepath.Join(dir, "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	if err := resMgr.SaveRuntimeTcpAoKeychains([]netresource.ManagedTcpAoKeychain{{
+		Name: "kc-rt",
+		Keys: []netresource.ManagedTcpAoKey{{
+			SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "file:" + keyPath,
+		}},
+	}}); err != nil {
+		t.Fatalf("SaveRuntimeTcpAoKeychains: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPeers([]netresource.ManagedBgpPeer{
+		{
+			Neighbor: "192.0.2.10",
+			PeerASN:  65010,
+			Families: []string{"vpnv4"},
+			Auth:     &netresource.ManagedBgpPeerAuth{Mode: "tcp_ao", TcpAoKeychain: "kc-rt", TcpAoSendID: 1},
+		},
+		// Duplicate of config peer: config must win.
+		{
+			Neighbor: "192.0.2.2",
+			PeerASN:  65999,
+			Families: []string{"vpnv4"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPeers: %v", err)
+	}
+
+	cfg := &config.Config{BGP: config.BGPConfig{
+		Peers: []config.BGPPeerConfig{{
+			Neighbor: "192.0.2.2",
+			PeerASN:  65002,
+			Families: []string{"ipv6_unicast"},
+		}},
+	}}
+	plan, err := prepareBootBGPPeers(cfg, false, resMgr, fakeBootProber{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("prepareBootBGPPeers: %v", err)
+	}
+	if len(plan.configPeers) != 1 || len(plan.runtimePeers) != 1 || len(plan.allKeychains) != 1 {
+		t.Fatalf("unexpected plan counts: cfg=%d rt=%d kc=%d", len(plan.configPeers), len(plan.runtimePeers), len(plan.allKeychains))
+	}
+
+	sess := &recordingBootSession{}
+	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil); err != nil {
+		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
+	}
+	want := []string{"keychain:kc-rt", "peer:192.0.2.2", "peer:192.0.2.10", "listen"}
+	if len(sess.events) != len(want) {
+		t.Fatalf("events = %v, want %v", sess.events, want)
+	}
+	for i := range want {
+		if sess.events[i] != want[i] {
+			t.Fatalf("event[%d] = %q, want %q (all=%v)", i, sess.events[i], want[i], sess.events)
+		}
+	}
+	_ = errors.New("")
+}
