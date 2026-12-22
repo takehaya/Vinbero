@@ -214,7 +214,7 @@ vinbero stats slot show --type endpoint       # per slot, builtin + plugin
 vinbero stats slot show --plugin-only --top 10 # busiest plugin slots
 ```
 
-Without `--vrf`, every `hv4` / `hv6` subcommand works on the global VRF. With `--all-vrfs`, `list` and `flush` cover every VRF. The second column of the list is the VRF (`global` for the global VRF). To create a headend entry in a VRF other than the global VRF, name an existing VRF with `--vrf`; a VRF that does not exist is rejected. The data plane looks a packet up in the entries of the VRF of the AC it came in on. A packet that comes in on a port with no AC uses the entries of the global VRF ([vrf.md](vrf.md#vrf-of-a-headend-entry)).
+Without `--vrf`, every `hv4` / `hv6` subcommand works on the global VRF. With `--all-vrfs`, `list` and `flush` cover every VRF. The second column of the list is the VRF (`global` for the global VRF). To create a headend entry in a VRF other than the global VRF, name an existing VRF with `--vrf`; a VRF that does not exist is rejected. The data plane looks a packet up in the entries of the VRF of the AC it came in on. A packet that comes in on a port with no AC uses the entries of the global VRF ([vrf.md](vrf.md#vrfs-of-headend-entries)).
 
 ```bash
 vinbero hv4 create --trigger-prefix 10.0.0.0/24 --src-addr fc00::1 --segments fc00::100 --vrf tenant-a

@@ -82,7 +82,7 @@ If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters belo
 |---|---|
 | `SPLIT_HORIZON_TX` / `SPLIT_HORIZON_RX` | Number of copies skipped, or received frames discarded, by multi-homing split horizon |
 | `NON_DF_DROP` | Number of DT2M BUM frames discarded on a non-DF (Designated Forwarder) PE |
-| `BUM_XDP_FLOOD` / `BUM_XDP_LOCAL_FLOOD` / `BUM_XDP_FALLBACK` | Number of XDP-mode BUM copies, and of fallbacks to the TC path |
+| `BUM_XDP_FLOOD` / `BUM_XDP_LOCAL_FLOOD` / `BUM_XDP_FALLBACK` | Number of XDP-mode BUM floods, and of fallbacks to the TC path |
 | `BUM_EGRESS_TX` / `BUM_EGRESS_DROP` / `BUM_EGRESS_NO_NEIGH` | Number of copies to remote PEs at devmap egress that succeeded, failed, or had an unresolved neighbour |
 | `BUM_UPLINK_MISMATCH` / `BUM_PLAN_STALE` / `BUM_PLAN_SURPLUS` / `BUM_SHARED_BUFFER` / `BUM_XDP_META_FAIL` | Mismatches in the XDP-mode BUM replication plan, detected shared buffers, and failures to reserve metadata |
 
