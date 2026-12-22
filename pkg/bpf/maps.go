@@ -2626,18 +2626,27 @@ func (m *MapOperations) SetIrbGateways(gateways map[BdIrbGwKey]BdIrbGwVal) error
 		}
 		touched = append(touched, k)
 	}
+	if len(touched) > 0 {
+		m.resyncBumAll()
+	}
 	return nil
 }
 
-// SetIrbPolicy writes the global IRB gate (index 0).
+// SetIrbPolicy writes the global IRB gate (index 0). A change rebuilds the
+// xdp BUM devmaps, as SetIrbGateways does.
 func (m *MapOperations) SetIrbPolicy(enabled bool) error {
 	var key uint32
+	var prev IrbPolicy
+	_ = m.objs.IrbPolicyMap.Lookup(&key, &prev)
 	var pol IrbPolicy
 	if enabled {
 		pol.Enabled = 1
 	}
 	if err := m.objs.IrbPolicyMap.Put(&key, &pol); err != nil {
 		return fmt.Errorf("failed to put irb policy: %w", err)
+	}
+	if pol != prev {
+		m.resyncBumAll()
 	}
 	return nil
 }

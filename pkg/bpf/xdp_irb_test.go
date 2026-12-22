@@ -525,6 +525,110 @@ func TestSetIrbGatewaysAndReadMapUsage(t *testing.T) {
 	}
 }
 
+// TestXDPProgIRB_BumXDPFallback verifies that an xdp-mode bridge domain with an
+// active IRB gateway drops its BUM devmap and falls back to the tc/bridge path
+// so ARP/ND reaches the kernel SVI, while unrelated xdp-mode BDs keep their
+// devmaps, and detaching IRB restores xdp BUM mode.
+func TestXDPProgIRB_BumXDPFallback(t *testing.T) {
+	h := newXDPBumHelper(t)
+	sync := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: 1}, nil
+	}, nil)
+	h.mapOps.SetBumDevmapSync(sync)
+	t.Cleanup(func() { h.mapOps.SetBumDevmapSync(nil) })
+
+	const (
+		bdIRB   = uint16(100)
+		bdOther = uint16(200)
+	)
+	srcAddr, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	addAC := func(vlan, bd uint16) {
+		t.Helper()
+		if err := h.mapOps.CreateHeadendL2(1, vlan, &HeadendEntry{
+			Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n,
+			SrcAddr: srcAddr, Segments: segs, BdId: bd,
+		}, [ESILen]byte{}); err != nil {
+			t.Fatalf("CreateHeadendL2(vlan=%d, bd=%d): %v", vlan, bd, err)
+		}
+	}
+	addAC(100, bdIRB)
+	addAC(200, bdOther)
+
+	// Before IRB: both BDs are served in XDP BUM mode; broadcast ARP on bdIRB
+	// is redirected through the devmap (bypassing the kernel bridge).
+	if devmapEntries(t, h.objs.BumFloodMap, bdIRB) == nil {
+		t.Fatal("bdIRB missing flood devmap before IRB attach")
+	}
+	if devmapEntries(t, h.objs.BumFloodMap, bdOther) == nil {
+		t.Fatal("bdOther missing flood devmap before IRB attach")
+	}
+	hostMAC := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x09}
+	arpReq := buildIRBArp(t, hostMAC, bcast, 100)
+	if ret, _ := h.runOnIfindex(arpReq, 1); ret != XDP_REDIRECT {
+		t.Fatalf("broadcast ARP before IRB: ret=%d, want XDP_REDIRECT (xdp BUM)", ret)
+	}
+
+	// Attach IRB gateway on bdIRB (vrf_id=7) + install remote L3 route.
+	gwMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x00}
+	var gwKey BdIrbGwKey
+	gwKey.BdId = bdIRB
+	copy(gwKey.Mac[:], gwMAC)
+	if err := h.mapOps.SetIrbGateways(map[BdIrbGwKey]BdIrbGwVal{
+		gwKey: {L3VrfId: 7, SviIfindex: 42},
+	}); err != nil {
+		t.Fatalf("SetIrbGateways: %v", err)
+	}
+	if err := h.mapOps.SetIrbPolicy(true); err != nil {
+		t.Fatalf("SetIrbPolicy(true): %v", err)
+	}
+	if err := h.mapOps.CreateHeadendV4In(7, "10.20.0.0/24", &HeadendEntry{
+		Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS), NumSegments: n,
+		SrcAddr: srcAddr, Segments: segs,
+	}, OwnerRPC); err != nil {
+		t.Fatalf("CreateHeadendV4In: %v", err)
+	}
+
+	// bdIRB must lose its devmap (unservable -> tc fallback), while bdOther keeps its devmap.
+	if devmapEntries(t, h.objs.BumFloodMap, bdIRB) != nil || devmapEntries(t, h.objs.BumLocalMap, bdIRB) != nil {
+		t.Fatal("bdIRB kept a BUM devmap after IRB attach")
+	}
+	if reason, ok := sync.unserved[bdIRB]; !ok || reason != irbGatewayReason {
+		t.Errorf("bdIRB unserved = (%q, %v), want (%q, true)", reason, ok, irbGatewayReason)
+	}
+	if devmapEntries(t, h.objs.BumFloodMap, bdOther) == nil {
+		t.Fatal("unrelated bdOther lost its BUM devmap when bdIRB attached IRB")
+	}
+
+	// Broadcast ARP on bdIRB now passes to TC/kernel bridge (with VNBU meta) so SVI sees it.
+	ret, out := h.runOnIfindex(arpReq, 1)
+	verifyBUMPass(t, "broadcast ARP with IRB on xdp-mode BD", arpReq, ret, out, 100)
+
+	// Unicast routed traffic to gwMAC still takes the XDP Symmetric IRB fast path.
+	routedPkt := buildIRBEthIPv4(t, hostMAC, gwMAC, 100,
+		net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.20"), 64, 1)
+	if _, routedOut := h.runOnIfindex(routedPkt, 1); len(routedOut) <= len(routedPkt) {
+		t.Fatalf("IRB unicast packet was not encapsulated (out len %d, in len %d)", len(routedOut), len(routedPkt))
+	}
+
+	// Detaching IRB restores bdIRB's xdp BUM devmap.
+	if err := h.mapOps.SetIrbGateways(nil); err != nil {
+		t.Fatalf("SetIrbGateways(nil): %v", err)
+	}
+	if err := h.mapOps.SetIrbPolicy(false); err != nil {
+		t.Fatalf("SetIrbPolicy(false): %v", err)
+	}
+	if devmapEntries(t, h.objs.BumFloodMap, bdIRB) == nil || devmapEntries(t, h.objs.BumLocalMap, bdIRB) == nil {
+		t.Fatal("bdIRB did not restore its BUM devmaps after IRB detach")
+	}
+	if _, ok := sync.unserved[bdIRB]; ok {
+		t.Error("bdIRB still marked unserved after IRB detach")
+	}
+	if ret, _ := h.runOnIfindex(arpReq, 1); ret != XDP_REDIRECT {
+		t.Fatalf("broadcast ARP after IRB detach: ret=%d, want XDP_REDIRECT", ret)
+	}
+}
+
 func BenchmarkXDPIRB_L2Paths(b *testing.B) {
 	gwMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x00}
 	hostMAC := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x10}
