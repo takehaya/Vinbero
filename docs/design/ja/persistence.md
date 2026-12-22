@@ -504,7 +504,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 - 記録が読めない、sha256 が合わない、load に失敗した (kernel の更新で verifier が拒否した、など) 場合は、log に warning を出し、その slot は空のままにします。記録は残すので次の起動でもう一度試します。要らなくなった記録は `plugin unregister` で消せます (slot が空なのでエラーを返しますが、記録は消えます)
 - 次の起動が slot に load するのは、登録の RPC が返った時点でその slot にある program か、何も load しないかのどちらかで、slot に無い program を load することはありません。そのために、記録は 2 段階で書きます。program を slot に入れる前に、未完了の印を付けた記録を書き、入れた後で完了に書き換えます。起動時は完了した記録だけを load し直し、未完了の記録は log に error を出して、その slot を空のままにします (記録は残すので、`plugin unregister` で消せます)
 - 記録を書く前に、kernel を使わずにできる検査 (要求の内容、slot の範囲、ELF の読み込み、plugin の検査、定数) を済ませます。ELF が壊れている登録は、記録に触れずに invalid argument で断ります
-- 未完了の記録を書いた後で失敗した場合 (記録の fsync、program の load、slot の更新) は、slot の前の記録を書き戻します。書き戻しにも失敗した場合は未完了の記録が残り、次の起動ではその slot を空のままにします。完了への書き換えに失敗した場合は、program は slot に入ったまま RPC はエラーを返し、次の起動ではその slot を空のままにします
+- 未完了の記録を書いた後で失敗した場合 (記録の fsync、program の load、slot の更新) は、slot の前の記録を書き戻します。loader が panic した場合も、slot を更新する前なら書き戻します。更新を始めた後の panic では、slot がどちらの program を持つか分からないので、未完了の記録を残します。書き戻しにも失敗した場合は未完了の記録が残り、次の起動ではその slot を空のままにします。完了への書き換えに失敗した場合は、program は slot に入ったまま RPC はエラーを返します。書き換え (rename) 自体が失敗した場合、次の起動ではその slot を空のままにします。rename の後の directory の fsync だけが失敗した場合は、完了した記録が disk に残っていれば次の起動はこの program を load し、残っていなければ slot を空のままにします。どちらも、登録の RPC が返った時点で slot にある program です
 - cplane plugin が戻らなくても、記録した XDP plugin は load し直します。cplane plugin が宣言し直さない SID は未確認のままなので、その SID を使う VRF の経路は広報しません。decap の grant も書かないので、DecapVRF の SID では plugin から End.DT への受け渡しが落ちます
 - plugin が自分で持つ map (counter など) は、load し直すと空から始まります。独立 aux の扱いは [plugin-sdk.md](plugin-sdk.md) を参照してください
 
@@ -592,7 +592,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
    - `pin_maps: false`: **外部コントローラから全部再投入**
    - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP の applier が書いたエントリは起動時に消え (BGP を無効にした起動でも消えます)、経路を受信し直すと戻ります。`graceful_restart` を有効にして BGP を有効にした起動では、前回と同じ ASN の VPNv4 / VPNv6 / IPv6 unicast のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
    - L2 headend の回線、locator、Ethernet Segment、auto-advertise の service SID、および `--bgp-enabled` 時の local SR Policy・local MUP 経路・operator の BGP 広告は、どちらの場合も `state.json` から戻るので再投入は不要です
-6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します
+6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します。新しい版の検査に反する plugin は load されず、slot が空のままになるので、log の warning を確かめてください ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))
 7. トラフィック監視 (`vinbero stats show`, `stats slot show`) で正常性確認
 
 schema を変更したときは手順 3 の後に `rm -rf /sys/fs/bpf/vinbero/` を挟んでから再起動。

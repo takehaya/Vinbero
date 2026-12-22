@@ -9,7 +9,7 @@
 // so bd_id and SRH are already accessible from the target.
 
 #define HEADEND_L2_BODY(fn_name)                                              \
-    struct tailcall_ctx *tctx = tailcall_ctx_read();                          \
+    struct tailcall_ctx *tctx = tailcall_ctx_read_headend();                  \
     if (!tctx) TAILCALL_RETURN(ctx, XDP_DROP);                                \
     void *data = (void *)(long)ctx->data;                                     \
     void *data_end = (void *)(long)ctx->data_end;                             \

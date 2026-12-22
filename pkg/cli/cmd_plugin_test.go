@@ -145,12 +145,15 @@ func TestPluginAuxCommands(t *testing.T) {
 }
 
 // validate runs locally and documents its exit codes: 1 for a contract
-// failure, 2 for a file or parse error.
+// failure, 2 for a file or parse error or a slot type that does not exist.
 func TestPluginValidateExitCodes(t *testing.T) {
+	builtins := filepath.Join("..", "bpf", "bpf_bpfel.o")
 	for _, tc := range []struct {
 		name, prog, program string
 		code                int
+		args                []string
 	}{
+		{name: "unknown slot type", prog: builtins, program: "vinbero_main", code: 2, args: []string{"--type", "headend"}},
 		{name: "missing file", prog: filepath.Join(t.TempDir(), "missing.o"), program: "plugin_counter", code: 2},
 		{name: "not an ELF", prog: writeTemp(t, "junk.o", "not an ELF"), program: "plugin_counter", code: 2},
 		{name: "program not in the ELF", prog: filepath.Join("..", "bpf", "bpf_bpfel.o"), program: "no_such_program", code: 1},
@@ -159,7 +162,7 @@ func TestPluginValidateExitCodes(t *testing.T) {
 			app := NewApp()
 			app.ExitErrHandler = func(*cli.Context, error) {} // keep the test process alive
 			out, err := captureStdout(t, func() error {
-				return app.Run([]string{"vinbero", "plugin", "validate", "--prog", tc.prog, "--program", tc.program})
+				return app.Run(append([]string{"vinbero", "plugin", "validate", "--prog", tc.prog, "--program", tc.program}, tc.args...))
 			})
 			var exit cli.ExitCoder
 			if !errors.As(err, &exit) || exit.ExitCode() != tc.code {

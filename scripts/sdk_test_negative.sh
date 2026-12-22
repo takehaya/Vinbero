@@ -8,7 +8,8 @@
 # text the error of `vinbero plugin validate` must contain. The program is the
 # VINBERO_PLUGIN(name) of the file, or the one its "// program:" line names. A
 # plugin that passes, or fails for another reason, means the validator
-# regressed.
+# regressed. An optional "// slot-type:" line names the slot type to validate it
+# for.
 set -eu
 
 vinbero=$1
@@ -23,9 +24,10 @@ check_source() {
 		echo "FAIL: $src needs one program (VINBERO_PLUGIN or program:) and an expect-reject: line"
 		return 1
 	fi
+	slot_type=$(sed -n 's,^// slot-type: ,,p' "$src")
 	# 1 is a contract violation, 2 a file that cannot be read.
 	rc=0
-	out=$("$vinbero" plugin validate --prog "$obj" --program "$name" 2>&1) || rc=$?
+	out=$("$vinbero" plugin validate --prog "$obj" --program "$name" --type "$slot_type" 2>&1) || rc=$?
 	if [ "$rc" -ne 1 ]; then
 		echo "FAIL: validate exited $rc for $obj, want 1: $out"
 		return 1
