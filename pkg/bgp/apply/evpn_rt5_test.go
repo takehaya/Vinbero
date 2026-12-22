@@ -391,6 +391,92 @@ func TestApplier_EVPNRT5_GWIPPerVRFIsolationAndTargetNextHop(t *testing.T) {
 	}
 }
 
+func TestApplier_EVPNRT5_MACOnlyRT2WithdrawPreservesMACIPGW(t *testing.T) {
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "tenant-macip",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:400", Direction: vrfbgp.DirectionImport}}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	vrfID, _ := vm.VRF().IDForName("tenant-macip")
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	src := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
+
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:400", RTs: []string{"65000:400"},
+			Prefix: "10.70.0.0/24", GWIPAddr: "10.0.0.70", NextHop: "fd00::1",
+		},
+	})
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:400", RTs: []string{"65000:400"},
+			MAC: "02:00:00:00:00:70", IPAddr: "10.0.0.70", L3SRv6SID: "fd00:1:1:70::", NextHop: "fd00::1",
+		},
+	})
+	key := fmt.Sprintf("vrf %d 10.70.0.0/24", vrfID)
+	if fh.v4created[key] == nil {
+		t.Fatal("RT5 GW route was not installed")
+	}
+	// Withdraw a MAC-only RT2 (IPAddr == "") with the same RD/ETag/MAC/Source.
+	// Per RFC 7432 §7.2 this is a distinct NLRI and must NOT drop the MAC+IP GW.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src, IsWithdraw: true,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:400",
+			MAC: "02:00:00:00:00:70", IPAddr: "",
+		},
+	})
+	if fh.v4created[key] == nil {
+		t.Fatal("MAC-only RT2 withdraw erroneously removed active MAC+IP GW-resolved RT5")
+	}
+}
+
+func TestApplier_EVPNRT5_ReplaySerializedAgainstConcurrentWithdraw(t *testing.T) {
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "tenant-replay",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:500", Direction: vrfbgp.DirectionImport}}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	vrfID, _ := vm.VRF().IDForName("tenant-replay")
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+
+	adv := evpnRT5Event("10.80.0.0/24", "65000:500", "fd00:1:1:80::", "fd00::1", []string{"65000:500"}, false)
+	wd := evpnRT5Event("10.80.0.0/24", "65000:500", "", "", nil, true)
+
+	inSnapshot := make(chan struct{})
+	wdDone := make(chan struct{})
+	go func() {
+		<-inSnapshot
+		a.Apply(wd)
+		close(wdDone)
+	}()
+
+	if err := a.ReplayEVPN(func(h bgp.RouteHandler) error {
+		h(adv)
+		close(inSnapshot)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayEVPN: %v", err)
+	}
+	<-wdDone
+
+	if fh.v4created[fmt.Sprintf("vrf %d 10.80.0.0/24", vrfID)] != nil {
+		t.Fatal("stale RT5 snapshot survived concurrent live withdraw")
+	}
+}
+
 func TestApplier_EVPNRT5_GWIPPendingBoundedAt4096(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())

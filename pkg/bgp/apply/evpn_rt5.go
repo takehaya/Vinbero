@@ -115,20 +115,6 @@ func (s *rt5GWState) deleteRT2(k rt5RT2Key) (string, bool) {
 	return prev.ip, true
 }
 
-func (s *rt5GWState) deleteRT2BySourceMAC(rd string, etag uint32, mac string, src bgp.PathSource) []string {
-	var ips []string
-	for k, prev := range s.rt2ByKey {
-		if k.rd == rd && k.etag == etag && k.mac == mac && k.source == src {
-			s.unlinkRT2IP(prev.ip, k)
-			delete(s.rt2ByKey, k)
-			if !slices.Contains(ips, prev.ip) {
-				ips = append(ips, prev.ip)
-			}
-		}
-	}
-	return ips
-}
-
 func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
 	set := s.rt2ByIP[ip]
 	if set == nil {
@@ -381,28 +367,10 @@ func rt2OverlaySID(r *bgp.EVPNRoute) (sid string, reduced bool, ok bool) {
 }
 
 func (a *Applier) reconcileRT5GWFromRT2(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool) {
-	if r.MAC == "" || (!withdraw && r.IPAddr == "") {
-		return
-	}
-	if withdraw {
-		a.vpnMu.Lock()
-		defer a.vpnMu.Unlock()
-		defer a.flushTrackedFailure(&a.vpnWriteFailed)
-		release := a.vrfBindings.VRF().HoldIDs()
-		defer release()
-		if r.IPAddr != "" {
-			if ip, err := netip.ParseAddr(r.IPAddr); err == nil && ip.IsValid() && !ip.IsUnspecified() {
-				ipStr := ip.Unmap().String()
-				k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
-				if oldIP, existed := a.rt5GW.deleteRT2(k); existed {
-					a.reconcilePendingForGWLocked(oldIP)
-				}
-				return
-			}
-		}
-		for _, oldIP := range a.rt5GW.deleteRT2BySourceMAC(r.RD, r.EthernetTag, r.MAC, src) {
-			a.reconcilePendingForGWLocked(oldIP)
-		}
+	// Per RFC 7432 §7.2, MAC-only RT2 and MAC+IP RT2 are distinct NLRIs (even
+	// on withdrawal, MP_UNREACH_NLRI carries the IP address field). Ignore
+	// MAC-only RT2 routes so their withdrawal never evicts an active MAC+IP GW.
+	if r.MAC == "" || r.IPAddr == "" {
 		return
 	}
 	ip, err := netip.ParseAddr(r.IPAddr)
@@ -411,7 +379,6 @@ func (a *Applier) reconcileRT5GWFromRT2(r *bgp.EVPNRoute, src bgp.PathSource, wi
 	}
 	ipStr := ip.Unmap().String()
 	k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
-	sid, reduced, usable := rt2OverlaySID(r)
 
 	a.vpnMu.Lock()
 	defer a.vpnMu.Unlock()
@@ -419,6 +386,13 @@ func (a *Applier) reconcileRT5GWFromRT2(r *bgp.EVPNRoute, src bgp.PathSource, wi
 	release := a.vrfBindings.VRF().HoldIDs()
 	defer release()
 
+	if withdraw {
+		if oldIP, existed := a.rt5GW.deleteRT2(k); existed {
+			a.reconcilePendingForGWLocked(oldIP)
+		}
+		return
+	}
+	sid, reduced, usable := rt2OverlaySID(r)
 	if !usable {
 		if oldIP, existed := a.rt5GW.deleteRT2(k); existed {
 			a.reconcilePendingForGWLocked(oldIP)

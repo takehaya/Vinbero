@@ -125,6 +125,11 @@ type Applier struct {
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]struct{}
 	mupRecovery  *mupStartupRecovery
+	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
+	// whole across both L2 (evpnMu) and L3/RT5 (vpnMu) phases without nesting
+	// evpnMu and vpnMu inside each other. Always acquired strictly outside
+	// evpnMu and vpnMu.
+	evpnSerialMu sync.Mutex
 	// evpnMu serializes the EVPN receive state (evpnTable.peers/fdb/mcast)
 	// between the GoBGP RouteHandler goroutine (applyEVPN) and the RPC-driven
 	// ReplayEVPN (VrfBridgeAttach / commitBinding re-pull the loc-rib after

@@ -244,6 +244,14 @@ func TestEVPNIPPrefix_ProducerOwnershipIsolation(t *testing.T) {
 	exp := s.AsProducer(ProducerExport)
 	op := s.AsEVPNProducer(ProducerOperator)
 
+	canon, ok := op.(interface{ CanonicalRD(string) (string, error) })
+	if !ok {
+		t.Fatal("AsEVPNProducer must expose CanonicalRD for BgpRouteServer persistence normalization")
+	}
+	if got, err := canon.CanonicalRD("065000:0001"); err != nil || got != "65000:1" {
+		t.Fatalf("CanonicalRD(065000:0001) = (%q, %v), want (\"65000:1\", nil)", got, err)
+	}
+
 	route := bgp.EVPNRoute{
 		Type:      bgp.EVPNRouteTypeIPPrefix,
 		RD:        "65000:100",

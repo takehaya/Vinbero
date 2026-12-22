@@ -275,6 +275,8 @@ func isUsableSRv6SID(sid string) bool {
 }
 
 func (a *Applier) applyEVPN(ev bgp.RouteEvent) {
+	a.evpnSerialMu.Lock()
+	defer a.evpnSerialMu.Unlock()
 	if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
 		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
 		return
@@ -338,6 +340,8 @@ func (a *Applier) applyEVPNEthernetAD(r *bgp.EVPNRoute, withdraw bool) {
 // retains every NLRI/PathSource reference, so withdrawing one reflected path
 // does not remove another path's RX membership or DF candidacy.
 func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
+	a.evpnSerialMu.Lock()
+	defer a.evpnSerialMu.Unlock()
 	var rt5Events []bgp.RouteEvent
 	var rt2GWEvents []bgp.RouteEvent
 	a.evpnMu.Lock()
@@ -365,14 +369,14 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	a.flushTrackedFailure(&a.evpn.writeFailed)
 	a.evpnMu.Unlock()
 
+	if err != nil {
+		return fmt.Errorf("replay EVPN rib: %w", err)
+	}
 	for _, ev := range rt2GWEvents {
 		a.reconcileRT5GWFromRT2(ev.EVPN, ev.Source, false)
 	}
 	for _, ev := range rt5Events {
 		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, false, ev.ExcludedVRFs)
-	}
-	if err != nil {
-		return fmt.Errorf("replay EVPN rib: %w", err)
 	}
 	a.logger.Debug("replayed EVPN loc-rib", zap.Int("routes", n))
 	return nil

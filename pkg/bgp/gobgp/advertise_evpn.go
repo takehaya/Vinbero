@@ -547,6 +547,10 @@ func (e *evpnProducerSession) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.
 	return e.rt5.WithdrawEVPNIPPrefix(ctx, key)
 }
 
+func (e *evpnProducerSession) CanonicalRD(rd string) (string, error) {
+	return e.session.CanonicalRD(rd)
+}
+
 func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey, error) {
 	rd, err := gobgppkt.ParseRouteDistinguisher(rdStr)
 	if err != nil {
