@@ -41,7 +41,7 @@ static __noinline int end_b6_insert_core(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    if (!aux) return XDP_DROP;
+    if (!aux) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     struct headend_entry *policy = &aux->b6_policy;
 
     // --- Phase 1: Endpoint processing ---
@@ -57,12 +57,12 @@ static __noinline int end_b6_insert_core(
     }
     if (ret == -2) {
         DEBUG_PRINT("End.B6.Insert: Invalid SL\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
 
     if (endpoint_update_da(&ectx) != 0) {
         DEBUG_PRINT("End.B6.Insert: Failed to update DA\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
 
     // --- Phase 2: H.Insert on the updated packet ---
@@ -71,16 +71,16 @@ static __noinline int end_b6_insert_core(
 
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     struct ipv6hdr *cur_ip6h = (struct ipv6hdr *)((void *)eth + l3_offset);
     if ((void *)(cur_ip6h + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // Validate policy segments
     if (policy->num_segments < 1 || policy->num_segments > MAX_SEGMENTS - 1) {
         DEBUG_PRINT("End.B6.Insert: Invalid policy segment count %d\n", policy->num_segments);
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     // Save headers before bpf_xdp_adjust_head
@@ -132,7 +132,7 @@ static __noinline int end_b6_encaps_core(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    if (!aux) return XDP_DROP;
+    if (!aux) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     struct headend_entry *policy = &aux->b6_policy;
 
     // --- Phase 1: Endpoint processing ---
@@ -145,12 +145,12 @@ static __noinline int end_b6_encaps_core(
     }
     if (ret == -2) {
         DEBUG_PRINT("End.B6.Encaps: Invalid SL\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
 
     if (endpoint_update_da(&ectx) != 0) {
         DEBUG_PRINT("End.B6.Encaps: Failed to update DA\n");
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
 
     // --- Phase 2: H.Encaps on the updated packet ---
@@ -159,16 +159,16 @@ static __noinline int end_b6_encaps_core(
 
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     struct ipv6hdr *cur_ip6h = (struct ipv6hdr *)((void *)eth + l3_offset);
     if ((void *)(cur_ip6h + 1) > data_end)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
     // Validate policy segments
     if (policy->num_segments < 1 || policy->num_segments > MAX_SEGMENTS) {
         DEBUG_PRINT("End.B6.Encaps: Invalid policy segment count %d\n", policy->num_segments);
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
 
     // Save Ethernet header before bpf_xdp_adjust_head

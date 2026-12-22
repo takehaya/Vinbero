@@ -211,7 +211,7 @@ func (e *Exporter) setUnderlayDirtyLocked(dirty bool) {
 }
 
 func (e *Exporter) hasRetryWorkLocked() bool {
-	return len(e.dirtyVRFs) > 0 || len(e.pendingWithdraw) > 0 ||
+	return len(e.dirtyVRFs) > 0 || len(e.pendingWithdraw) > 0 || len(e.pendingEVPNRT5Withdraw) > 0 ||
 		(e.underlay != nil && e.underlay.dirty)
 }
 
@@ -261,6 +261,7 @@ func (e *Exporter) runRetryTimer(gen uint64) {
 	e.retryTimer = nil
 	e.retrying = true
 	_ = e.retryPendingWithdrawsLocked("", nil)
+	e.retryPendingEVPNRT5WithdrawsLocked()
 	for _, name := range slices.Sorted(maps.Keys(e.dirtyVRFs)) {
 		st, ok := e.vrfs[name]
 		switch {
@@ -269,7 +270,7 @@ func (e *Exporter) runRetryTimer(gen uint64) {
 		case st.claimed != nil:
 			_ = e.syncClaimedLocked(st)
 		default:
-			e.setDirtyLocked(name, e.exportReconcileLocked(e.builtinTarget(st)))
+			e.setDirtyLocked(name, e.builtinReconcileLocked(st))
 		}
 	}
 	if e.underlay != nil && e.underlay.dirty {

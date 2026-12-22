@@ -827,7 +827,7 @@ func TestProtoToEntry_Replace(t *testing.T) {
 		{"End.X(REP) missing nexthop", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48)}, "requires an IPv6 nexthop"},
 		{"csid_len on wrong action", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: "fd00:1::1/128", CsidLen: u32(32)}, "only valid for END_REPLACE"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: "fd00:1::1/128", CsidLen: u32(32)}, "only valid for END_UN"},
 		{"rejects vrf_name", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), VrfName: "lo"}, "do not take a vrf_name"},
 		{"End.T(REP) requires vrf_name", &v1.SidFunction{
@@ -1101,7 +1101,7 @@ func TestProtoToEntry_Lbs(t *testing.T) {
 			base := v1.Srv6LocalAction(entry.Action)
 			switch base {
 			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA:
-				nexthop, _ := bpf.SidAuxUsidData(aux)
+				nexthop, _, _ := bpf.SidAuxUsidData(aux)
 				got.Nexthop = bpf.FormatIPv6(nexthop)
 			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE:
 				nexthop, _, _ := bpf.SidAuxReplaceData(aux)
@@ -1162,50 +1162,70 @@ func TestProtoToEntry_USID(t *testing.T) {
 	u32 := func(v uint32) *uint32 { return &v }
 
 	tests := []struct {
-		name    string
-		sf      *v1.SidFunction
-		wantErr string // empty = success
+		name      string
+		sf        *v1.SidFunction
+		wantErr   string // empty = success
+		wantBlock uint8
+		wantCsid  uint8
 	}{
 		{"uN /48 default block", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48"}, ""},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48"}, "", 4, 2},
 		{"uN explicit block 32", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", UsidBlockLen: u32(32)}, ""},
-		{"uN non-32 block rejected", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", UsidBlockLen: u32(48)}, "not supported"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", UsidBlockLen: u32(32)}, "", 4, 2},
+		{"uN F4816 /64", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0001:0002:0100::/64", UsidBlockLen: u32(48)}, "", 6, 2},
+		{"uN F3232 /64", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0000:0001:0001::/64", UsidBlockLen: u32(32), CsidLen: u32(32)}, "", 4, 4},
+		{"uN unsupported block 64 rejected", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", UsidBlockLen: u32(64)}, "not supported", 0, 0},
+		{"uN unsupported 48/32 rejected", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0001:0002:0001:0001::/80", UsidBlockLen: u32(48), CsidLen: u32(32)}, "not supported", 0, 0},
 		{"uN wrong prefix width", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/64"}, "must be /48"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/64"}, "must be /48", 0, 0},
+		{"uN F4816 wrong prefix width", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0001:0002:0100::/48", UsidBlockLen: u32(48)}, "must be /64", 0, 0},
 		{"uN rejects nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fe80::1"}, "do not take a nexthop"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fe80::1"}, "do not take a nexthop", 0, 0},
 		{"uA /64 with nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fe80::1"}, ""},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fe80::1"}, "", 4, 2},
+		{"uA F4816 /80 with nexthop", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0001:0002:0100:a001::/80", UsidBlockLen: u32(48), Nexthop: "fe80::1"}, "", 6, 2},
+		{"uA F3232 /96 with nexthop", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0000:0001:0001:0002:0002::/96", UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1"}, "", 4, 4},
 		{"uA wrong prefix width", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fe80::1"}, "must be /64"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fe80::1"}, "must be /64", 0, 0},
 		{"uA missing nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64"}, "requires an IPv6 nexthop"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64"}, "requires an IPv6 nexthop", 0, 0},
 		{"uN rejects zero node CSID", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:0000::/48"}, "node CSID must be non-zero"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:0000::/48"}, "node CSID must be non-zero", 0, 0},
+		{"uN F4816 rejects zero node CSID", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0001:0002:0000::/64", UsidBlockLen: u32(48)}, "node CSID must be non-zero", 0, 0},
+		{"uN F3232 rejects zero node CSID", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0000:0000:0000::/64", UsidBlockLen: u32(32), CsidLen: u32(32)}, "node CSID must be non-zero", 0, 0},
 		{"uA rejects zero node CSID", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:0000:c001::/64", Nexthop: "fe80::1"}, "node CSID must be non-zero"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:0000:c001::/64", Nexthop: "fe80::1"}, "node CSID must be non-zero", 0, 0},
 		{"uA rejects zero function CSID", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/64", Nexthop: "fe80::1"}, "function CSID must be non-zero"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/64", Nexthop: "fe80::1"}, "function CSID must be non-zero", 0, 0},
+		{"uA F3232 rejects zero function CSID", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0000:0001:0001::/96", UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1"}, "function CSID must be non-zero", 0, 0},
 		{"uA rejects unspecified nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "::"}, "requires an IPv6 nexthop"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "::"}, "requires an IPv6 nexthop", 0, 0},
 		{"uA rejects IPv4 nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "192.0.2.1"}, "requires an IPv6 nexthop"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "192.0.2.1"}, "requires an IPv6 nexthop", 0, 0},
 		{"usid_block_len on wrong action", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: "fd00:1::1/128", UsidBlockLen: u32(32)}, "only valid for END_UN / END_UA"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: "fd00:1::1/128", UsidBlockLen: u32(32)}, "only valid for END_UN / END_UA", 0, 0},
 		{"uT without VRF rejected", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48"}, "requires a vrf_name"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48"}, "requires a vrf_name", 0, 0},
 		{"uN rejects vrf_name", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", VrfName: "lo"}, "do not take a vrf_name"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", VrfName: "lo"}, "do not take a vrf_name", 0, 0},
 		{"uT wrong prefix width", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/64"}, "must be /48"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/64"}, "must be /48", 0, 0},
 		{"uT rejects nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48", Nexthop: "fe80::1"}, "do not take a nexthop"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48", Nexthop: "fe80::1"}, "do not take a nexthop", 0, 0},
 		{"uT rejects zero node CSID", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:0000::/48"}, "node CSID must be non-zero"},
-		{"uT non-32 block rejected", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48", VrfName: "lo", UsidBlockLen: u32(48)}, "not supported"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:0000::/48"}, "node CSID must be non-zero", 0, 0},
+		{"uT unsupported block 64 rejected", &v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48", VrfName: "lo", UsidBlockLen: u32(64)}, "not supported", 0, 0},
 	}
 
 	for _, tt := range tests {
@@ -1226,9 +1246,18 @@ func TestProtoToEntry_USID(t *testing.T) {
 			if aux == nil {
 				t.Fatalf("uN/uA must carry a usid aux entry")
 			}
-			nexthop, blockLenBytes := bpf.SidAuxUsidData(aux)
-			if blockLenBytes != 4 {
-				t.Errorf("block_len_bytes = %d, want 4", blockLenBytes)
+			nexthop, blockLenBytes, csidLenBytes := bpf.SidAuxUsidData(aux)
+			if blockLenBytes != tt.wantBlock || csidLenBytes != tt.wantCsid {
+				t.Errorf("geometry = (%d, %d), want (%d, %d)", blockLenBytes, csidLenBytes, tt.wantBlock, tt.wantCsid)
+			}
+			// Round-trip populateUsidProto preserves both UsidBlockLen and CsidLen.
+			gotProto := &v1.SidFunction{Action: tt.sf.Action}
+			populateUsidProto(gotProto, tt.sf.Action, aux)
+			if gotProto.UsidBlockLen == nil || *gotProto.UsidBlockLen != uint32(tt.wantBlock)*8 {
+				t.Errorf("populateUsidProto UsidBlockLen = %v, want %d", gotProto.UsidBlockLen, uint32(tt.wantBlock)*8)
+			}
+			if gotProto.CsidLen == nil || *gotProto.CsidLen != uint32(tt.wantCsid)*8 {
+				t.Errorf("populateUsidProto CsidLen = %v, want %d", gotProto.CsidLen, uint32(tt.wantCsid)*8)
 			}
 			// The data plane forwards uA over this address; nothing else in
 			// the test suite observes it, so assert the round trip here.
@@ -1241,6 +1270,50 @@ func TestProtoToEntry_USID(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("End.LBS and End.XLBS target_block limits for F4816 and F3232", func(t *testing.T) {
+		str := func(v string) *string { return &v }
+		// F4816 uN arg_off = 8 (/64 max), uA arg_off = 10 (/80 max).
+		if _, _, err := s.protoToEntry(&v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS, TriggerPrefix: "fc00:0001:0002:0100::/64",
+			UsidBlockLen: u32(48), TargetBlock: str("fd77:7777:7777:7777::/64"),
+		}); err != nil {
+			t.Errorf("F4816 End.LBS /64 target should pass: %v", err)
+		}
+		if _, _, err := s.protoToEntry(&v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS, TriggerPrefix: "fc00:0001:0002:0100::/64",
+			UsidBlockLen: u32(48), TargetBlock: str("fd77:7777:7777:7777:7777::/80"),
+		}); err == nil || !strings.Contains(err.Error(), "max /64") {
+			t.Errorf("F4816 End.LBS /80 target: err = %v, want max /64", err)
+		}
+		// F3232 uA arg_off = 12 (/96 max).
+		if _, _, err := s.protoToEntry(&v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS, TriggerPrefix: "fc00:0000:0001:0001:0002:0002::/96",
+			UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1",
+			TargetBlock: str("fd77:7777:7777:7777:7777:7777::/96"),
+		}); err != nil {
+			t.Errorf("F3232 End.XLBS /96 target should pass: %v", err)
+		}
+		if _, _, err := s.protoToEntry(&v1.SidFunction{
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS, TriggerPrefix: "fc00:0000:0001:0001:0002:0002::/96",
+			UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1",
+			TargetBlock: str("fd77:7777:7777:7777:7777:7777:7777::/112"),
+		}); err == nil || !strings.Contains(err.Error(), "max /96") {
+			t.Errorf("F3232 End.XLBS /112 target: err = %v, want max /96", err)
+		}
+	})
+
+	t.Run("populateUsidProto defaults legacy csid_len_bytes 0 to 16 bits", func(t *testing.T) {
+		legacyAux := bpf.NewSidAuxUsid([16]uint8{}, 4)
+		sf := &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN}
+		populateUsidProto(sf, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, legacyAux)
+		if sf.UsidBlockLen == nil || *sf.UsidBlockLen != 32 {
+			t.Errorf("UsidBlockLen = %v, want 32", sf.UsidBlockLen)
+		}
+		if sf.CsidLen == nil || *sf.CsidLen != 16 {
+			t.Errorf("CsidLen = %v, want 16", sf.CsidLen)
+		}
+	})
 
 	t.Run("End.T and End.DT4/DT6/DT46 do not mark a non-VRF device", func(t *testing.T) {
 		// "lo" is not a VRF: the SID is accepted and keeps the lookup
@@ -1293,8 +1366,8 @@ func TestProtoToEntry_USID(t *testing.T) {
 		if got := bpf.SidAuxL3VrfData(aux); got != uint32(vrfDev.Attrs().Index) {
 			t.Errorf("vrf ifindex = %d, want %d", got, vrfDev.Attrs().Index)
 		}
-		if _, blockLenBytes := bpf.SidAuxUsidData(aux); blockLenBytes != 4 {
-			t.Errorf("block_len_bytes = %d, want 4", blockLenBytes)
+		if _, blockLenBytes, csidLenBytes := bpf.SidAuxUsidData(aux); blockLenBytes != 4 || csidLenBytes != 2 {
+			t.Errorf("geometry = (%d, %d), want (4, 2)", blockLenBytes, csidLenBytes)
 		}
 		if !bpf.SidAuxVrfDevice(aux) {
 			t.Error("uT aux not marked as bound to a VRF device")
@@ -1817,5 +1890,238 @@ func TestAddLocatorAndClaim_ClaimsDoNotOutliveTheLocator(t *testing.T) {
 	// Re-adding must not trip over bindings left by the first pass.
 	if err := s.AddLocatorAndClaim(loc); err != nil {
 		t.Fatalf("re-add after the locator was deleted: %v", err)
+	}
+}
+
+func TestAddLocatorAndClaim_ClaimsPreexistingCanonicalSIDs(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(bpf.NewMapOperations(objs), nil, mgr, nil)
+
+	const (
+		classicSID = "fd00:1:1:10::/128"
+		argSID     = "fd00:1:1:11::1/128"
+		usidSID    = "fd00:aaaa:b002:c010::/128"
+	)
+	for _, prefix := range []string{classicSID, argSID, usidSID} {
+		if err := s.createOneSidFunction(&v1.SidFunction{
+			Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+			TriggerPrefix: prefix,
+		}); err != nil {
+			t.Fatalf("create %s: %v", prefix, err)
+		}
+		defer func(p string) { _ = s.deleteOneSidFunction(p) }(prefix)
+	}
+
+	classicLoc := &locator.Locator{
+		Name:              "classic1",
+		Prefix:            netip.MustParsePrefix("fd00:1:1::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 0x10,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(classicLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(classic): %v", err)
+	}
+	fn10 := uint32(0x10)
+	if _, _, err := mgr.AllocateSID("classic1", &fn10); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical classic SID 0x10 not claimed: err = %v", err)
+	}
+	fn11 := uint32(0x11)
+	if _, _, err := mgr.AllocateSID("classic1", &fn11); err != nil {
+		t.Fatalf("non-canonical argument SID 0x11::1 should not be claimed: err = %v", err)
+	}
+
+	usidLoc := &locator.Locator{
+		Name:              "usid1",
+		Prefix:            netip.MustParsePrefix("fd00:aaaa:b002::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		Behavior:          locator.BehaviorUSID,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xffff,
+	}
+	if err := s.AddLocatorAndClaim(usidLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(usid): %v", err)
+	}
+	fnC010 := uint32(0xc010)
+	if _, _, err := mgr.AllocateSID("usid1", &fnC010); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical uSID /128 0xc010 not claimed: err = %v", err)
+	}
+
+	// A non-/128 non-uA canonical entry must occupy the function without
+	// creating a binding that DeleteLocatorGuarded(..., false) cannot release.
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: "fd00:2:2:20::/64",
+	}); err != nil {
+		t.Fatalf("create /64 END: %v", err)
+	}
+	shortLoc := &locator.Locator{
+		Name:              "short1",
+		Prefix:            netip.MustParsePrefix("fd00:2:2::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 0x10,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(shortLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(short1): %v", err)
+	}
+	fn20 := uint32(0x20)
+	if _, _, err := mgr.AllocateSID("short1", &fn20); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("canonical /64 END function 0x20 not occupied: err = %v", err)
+	}
+	if err := s.deleteOneSidFunction("fd00:2:2:20::/64"); err != nil {
+		t.Fatalf("delete /64 END: %v", err)
+	}
+	if err := s.DeleteLocatorGuarded("short1", false); err != nil {
+		t.Fatalf("DeleteLocatorGuarded(short1, false) wedged by /64 END claim: %v", err)
+	}
+}
+
+func TestAddLocatorAndClaim_NestedNonCanonicalDoesNotStealCanonicalOwner(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(bpf.NewMapOperations(objs), nil, mgr, nil)
+
+	// More-specific /56 locator (function_len=8, bits 56..63) cannot canonically
+	// reproduce fd00:3:3:1:200::/128 (non-zero bits 64..71 in its argument space).
+	subLoc := &locator.Locator{
+		Name:              "sub56",
+		Prefix:            netip.MustParsePrefix("fd00:3:3:0100::/56"),
+		BlockLen:          40,
+		NodeLen:           16,
+		FunctionLen:       8,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfe,
+	}
+	if err := s.AddLocatorAndClaim(subLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(sub56): %v", err)
+	}
+
+	const sidPrefix = "fd00:3:3:0100:0200::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: sidPrefix,
+	}); err != nil {
+		t.Fatalf("create %s: %v", sidPrefix, err)
+	}
+
+	// Enclosing /48 locator (function_len=24, bits 48..71) CAN canonically
+	// reproduce sidPrefix (fn = 0x010002), so it must bind (not merely Occupy) it.
+	parentLoc := &locator.Locator{
+		Name:              "parent48",
+		Prefix:            netip.MustParsePrefix("fd00:3:3::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       24,
+		ArgumentLen:       56,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffffe,
+	}
+	if err := s.AddLocatorAndClaim(parentLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(parent48): %v", err)
+	}
+	fn := uint32(0x010002)
+	if _, _, err := mgr.AllocateSID("parent48", &fn); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("expected parent48 fn 0x%x in use before delete, got %v", fn, err)
+	}
+	if err := s.deleteOneSidFunction(sidPrefix); err != nil {
+		t.Fatalf("delete %s: %v", sidPrefix, err)
+	}
+	if _, _, err := mgr.AllocateSID("parent48", &fn); err != nil {
+		t.Fatalf("parent48 fn 0x%x not released after deleting SID: %v", fn, err)
+	}
+}
+
+func TestAddLocatorAndClaim_InvokesOnClaimedSID(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+
+	mapOps := bpf.NewMapOperations(objs)
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(mapOps, nil, mgr, nil)
+
+	const sidPrefix = "fd00:4:4:10::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
+		TriggerPrefix: sidPrefix,
+	}); err != nil {
+		t.Fatalf("create %s: %v", sidPrefix, err)
+	}
+
+	var claimed []netip.Addr
+	s.SetOnClaimedSID(func(sid netip.Addr) {
+		claimed = append(claimed, sid)
+	})
+	loc := &locator.Locator{
+		Name:              "claim48",
+		Prefix:            netip.MustParsePrefix("fd00:4:4::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		ArgumentLen:       64,
+		Behavior:          locator.BehaviorClassic,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(loc); err != nil {
+		t.Fatalf("AddLocatorAndClaim: %v", err)
+	}
+	want := netip.MustParseAddr("fd00:4:4:10::")
+	if len(claimed) != 1 || claimed[0] != want {
+		t.Fatalf("onClaimedSID got %v, want [%s]", claimed, want)
+	}
+
+	// uSID uA (/64) must report the canonical bound SID (BuildSID(fn)) so
+	// rollback and ClaimOrphan match BindingTable.
+	if err := s.createOneSidFunction(&v1.SidFunction{
+		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+		TriggerPrefix: "fd00:5:5:e010::/64",
+		Nexthop:       "fe80::1",
+		Oif:           1,
+	}); err != nil {
+		t.Fatalf("create uA SID: %v", err)
+	}
+	claimed = nil
+	usidLoc := &locator.Locator{
+		Name:              "usidClaim",
+		Prefix:            netip.MustParsePrefix("fd00:5:5::/48"),
+		BlockLen:          32,
+		NodeLen:           16,
+		FunctionLen:       16,
+		Behavior:          locator.BehaviorUSID,
+		FunctionAutoStart: 1,
+		FunctionAutoEnd:   0xfffe,
+	}
+	if err := s.AddLocatorAndClaim(usidLoc); err != nil {
+		t.Fatalf("AddLocatorAndClaim(usidClaim): %v", err)
+	}
+	wantUSID := netip.MustParseAddr("fd00:5:5:e010::")
+	if len(claimed) != 1 || claimed[0] != wantUSID {
+		t.Fatalf("uSID onClaimedSID got %v, want [%s]", claimed, wantUSID)
 	}
 }

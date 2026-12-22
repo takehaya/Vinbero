@@ -46,10 +46,11 @@ type exportRoute struct {
 	fields    []zap.Field
 }
 
-// exportTarget is how the prefixes of one table become routes: a VRF with
-// the built-in End.DT4 / End.DT6 SIDs (VPN routes), or the underlay (IPv6
-// unicast routes). A VRF bound to a claimed endpoint behavior has its own
-// path (claimed.go), as its routes also follow the plugin's SID.
+// exportTarget is how the prefixes of a single-route table become routes
+// (currently the main-table IPv6 unicast underlay). Built-in VRFs share
+// prefixExport and refillWaiting through builtin*Locked so L3VPN and EVPN RT5
+// share one MaxPrefixes cap; a VRF bound to a claimed endpoint behavior has
+// its own path (claimed.go), as its routes also follow the plugin's SID.
 type exportTarget struct {
 	set *prefixExport
 	max uint32
@@ -237,27 +238,156 @@ func (e *Exporter) exportWithdrawLocked(t exportTarget, key bgp.RouteKey) error 
 	return nil
 }
 
-// builtinTarget is the export target of st, a VRF with the built-in
-// End.DT4 / End.DT6 SIDs. The caller holds e.mu while using it.
-func (e *Exporter) builtinTarget(st *vrfState) exportTarget {
-	vrf := zap.String("vrf", st.binding.VRFName)
-	return exportTarget{
-		set:  &st.prefixExport,
-		max:  st.binding.MaxPrefixes,
-		kind: "VRF-local",
-		route: func(p netip.Prefix) (exportRoute, bool) {
-			vr := e.buildVPNRoute(st, p)
-			return exportRoute{
-				key:       vr.Key(),
-				advertise: func() error { return e.advertiser.Advertise(context.Background(), vr) },
-				fields:    []zap.Field{vrf, zap.String("sid", vr.SRv6SID)},
-			}, len(vr.RTs) > 0
-		},
-		capped: func() {
-			e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
-				vrf, zap.Uint32("max", st.binding.MaxPrefixes))
-		},
+// builtinAddLocked records p as held by st's VRF table and advertises it
+// across EVPN RT5 (if enabled) and L3VPN while the shared MaxPrefixes cap
+// leaves room. It reports whether any advertise failed. The caller holds e.mu.
+func (e *Exporter) builtinAddLocked(st *vrfState, p netip.Prefix) (failed bool) {
+	st.local[p] = struct{}{}
+	rt5Eligible := e.checkEVPNRT5ExportRTs(st, p)
+	vr := e.buildVPNRoute(st, p)
+	if len(vr.RTs) == 0 && !rt5Eligible {
+		// Binding declares no export RTs for the prefix's family (e.g. a
+		// vpnv4-only binding handling a v6 prefix in the same VRF table). A
+		// VPN NLRI with no RT extended-communities is unimportable on every
+		// peer, so it is not advertised.
+		e.logger.Warn("VRF prefix has no export RTs for its family; skip auto-advertise",
+			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),
+			zap.String("family", vr.Family.String()))
 	}
+	return e.builtinAdvertiseLocked(st, p)
+}
+
+// builtinRemoveLocked forgets p, withdraws its EVPN RT5 and L3VPN routes if
+// advertised, and refills waiting prefixes while the shared cap leaves room.
+// It reports whether any withdraw or refill advertise failed. The caller holds
+// e.mu.
+func (e *Exporter) builtinRemoveLocked(st *vrfState, p netip.Prefix) (failed bool) {
+	delete(st.local, p)
+	delete(st.waiting, p)
+	if st.binding.EVPNRT5.Enabled && e.evpnRT5 != nil {
+		_, rt5Key := e.buildEVPNRT5Route(st, p)
+		if err := e.withdrawOneEVPNRT5Locked(st, rt5Key); err != nil {
+			failed = true
+		}
+	}
+	vpnKey := e.buildVPNRoute(st, p).Key()
+	if err := e.builtinWithdrawVPNLocked(st, vpnKey); err != nil {
+		failed = true
+	}
+	if !st.hasPrefixRoom() {
+		return failed
+	}
+	if e.builtinRefillLocked(st) {
+		failed = true
+	}
+	return failed
+}
+
+// builtinRefillLocked advertises prefixes held back by MaxPrefixes, smallest
+// first, while the shared VRF prefix cap leaves room. The caller holds e.mu.
+func (e *Exporter) builtinRefillLocked(st *vrfState) (failed bool) {
+	advertise := func(p netip.Prefix) bool { return e.builtinAdvertiseLocked(st, p) }
+	if refillWaiting(st.waiting, comparePrefixes, st.hasPrefixRoom, advertise) {
+		return true
+	}
+	if len(st.waiting) > 0 && !st.atLimit {
+		e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
+			zap.String("vrf", st.binding.VRFName),
+			zap.Uint32("max", st.binding.MaxPrefixes))
+		st.atLimit = true
+	}
+	return false
+}
+
+// builtinReconcileLocked makes what is advertised from st match st.local across
+// EVPN RT5 and L3VPN: it withdraws prefixes that left st first (freeing cap
+// slots), then advertises held prefixes in prefix order. The caller holds e.mu.
+func (e *Exporter) builtinReconcileLocked(st *vrfState) (failed bool) {
+	if e.withdrawUnwantedEVPNRT5Locked(st) {
+		failed = true
+	}
+	wanted := make(map[bgp.RouteKey]struct{}, len(st.local))
+	for p := range st.local {
+		if vr := e.buildVPNRoute(st, p); len(vr.RTs) > 0 {
+			wanted[vr.Key()] = struct{}{}
+		}
+	}
+	for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareRouteKeys) {
+		if _, keep := wanted[key]; keep {
+			continue
+		}
+		if err := e.builtinWithdrawVPNLocked(st, key); err != nil {
+			failed = true
+		}
+	}
+	for _, p := range slices.SortedFunc(maps.Keys(st.local), comparePrefixes) {
+		if e.builtinAdvertiseLocked(st, p) {
+			failed = true
+		}
+	}
+	return failed
+}
+
+// builtinAdvertiseLocked advertises p for a built-in VRF across EVPN RT5 (if
+// enabled) and L3VPN, sharing MaxPrefixes admission through st.prefixRefs.
+// The caller holds e.mu.
+func (e *Exporter) builtinAdvertiseLocked(st *vrfState, p netip.Prefix) (failed bool) {
+	rt5Failed := e.advertiseEVPNRT5Locked(st, p)
+	vpnFailed := e.builtinAdvertiseVPNLocked(st, p)
+	return rt5Failed || vpnFailed
+}
+
+func (e *Exporter) builtinAdvertiseVPNLocked(st *vrfState, p netip.Prefix) (failed bool) {
+	vr := e.buildVPNRoute(st, p)
+	if len(vr.RTs) == 0 {
+		return false
+	}
+	key := vr.Key()
+	if _, dup := st.advertised[key]; dup {
+		return false
+	}
+	if st.prefixCapReached(vr.Prefix) {
+		st.waiting[p] = struct{}{}
+		if !st.atLimit {
+			e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
+				zap.String("vrf", st.binding.VRFName),
+				zap.Uint32("max", st.binding.MaxPrefixes))
+			st.atLimit = true
+		}
+		return false
+	}
+	if err := e.advertiser.Advertise(context.Background(), vr); err != nil {
+		e.logger.Error("advertise VRF-local prefix",
+			zap.String("vrf", st.binding.VRFName), zap.String("sid", vr.SRv6SID),
+			zap.String("prefix", vr.Prefix), zap.Error(err))
+		return true
+	}
+	e.deletePendingWithdrawLocked(key)
+	st.advertised[key] = struct{}{}
+	st.incPrefixRef(vr.Prefix)
+	delete(st.waiting, p)
+	e.logger.Info("auto-advertised VRF-local prefix",
+		zap.String("vrf", st.binding.VRFName), zap.String("sid", vr.SRv6SID),
+		zap.String("prefix", vr.Prefix))
+	return false
+}
+
+func (e *Exporter) builtinWithdrawVPNLocked(st *vrfState, key bgp.RouteKey) error {
+	if _, ok := st.advertised[key]; !ok {
+		return nil
+	}
+	if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
+		e.logger.Error("withdraw VRF-local prefix",
+			zap.String("vrf", st.binding.VRFName), zap.String("prefix", key.Prefix), zap.Error(err))
+		return err
+	}
+	delete(st.advertised, key)
+	st.decPrefixRef(key.Prefix)
+	e.deletePendingWithdrawLocked(key)
+	if st.hasPrefixRoom() {
+		st.atLimit = false
+	}
+	return nil
 }
 
 // underlayTarget is the export target of the main table's IPv6 unicast

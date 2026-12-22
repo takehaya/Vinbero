@@ -28,7 +28,7 @@ func bdPeerCommand() *cli.Command {
 					&cli.UintFlag{Name: "bd-id", Required: true, Usage: "Bridge Domain ID"},
 					&cli.StringFlag{Name: "src-addr", Required: true, Usage: "Outer IPv6 source address"},
 					&cli.StringFlag{Name: "segments", Required: true, Usage: "Segment list (comma-separated)"},
-					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS_L2", Usage: "Headend mode (H_ENCAPS_L2, H_ENCAPS_L2_RED)"},
+					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS_L2", Usage: "Headend mode (H_ENCAPS_L2, H_ENCAPS_L2_RED, or a headend_l2 plugin slot 16-31 that unicast to this peer runs through)"},
 					&cli.StringFlag{Name: "esi", Usage: esiUsage},
 				},
 				Action: func(c *cli.Context) error {

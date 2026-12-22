@@ -30,3 +30,21 @@ func TestWatchersCancelledBeforeMapsClose(t *testing.T) {
 		t.Error("run does not defer endWatchers() between the deferred vin.Close() and the watchers' start")
 	}
 }
+
+// The daemon runs the aux index release: without it the old aux index of
+// an in-place change, and a release that failed, would wait for the next
+// start, and a VrfDelete would be refused until then.
+func TestDaemonWatchersStartTheAuxRelease(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, watchers, ok := strings.Cut(string(body), "\nfunc startDaemonWatchers(")
+	if !ok {
+		t.Fatal("startDaemonWatchers not found in main.go")
+	}
+	watchers, _, _ = strings.Cut(watchers, "\n}\n")
+	if !strings.Contains(watchers, "\n\tvin.StartAuxRelease(ctx)\n") {
+		t.Error("startDaemonWatchers does not call vin.StartAuxRelease(ctx)")
+	}
+}

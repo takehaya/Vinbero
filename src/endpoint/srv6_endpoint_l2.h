@@ -170,7 +170,7 @@ static __always_inline int process_end_dt2(
     // 2. nexthdr must be IPPROTO_ETHERNET
     if (srh->nexthdr != IPPROTO_ETHERNET) {
         DEBUG_PRINT("End.DT2: nexthdr is not Ethernet (%d)\n", srh->nexthdr);
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     }
 
     __u16 bd_id = aux->l2.bd_id;

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
@@ -218,16 +220,21 @@ func TestOnLocalMACFillsThePlaceAWithdrawFrees(t *testing.T) {
 }
 
 // A re-enable whose SIDs cannot be installed leaves the prior enablement
-// working: its SIDs, its RT3 and its RT2s.
+// working: its SIDs, its persisted service SID records, its RT3, and its RT2s.
 func TestApplyBDKeepsThePriorEnablementWhenASIDFails(t *testing.T) {
 	for _, call := range []int{3, 4} { // the End.DT2U, then the End.DT2M of the re-enable
 		e, adv, sid := newTestEVPNExporter(t)
+		store := &memSIDStore{}
+		e.SetServiceSIDRecords(NewServiceSIDRecords(store, zap.NewNop()))
+		addClassicLocator(t, e.locators, "LOC2", "fd00:2:2::/48")
 		b := evpnTestBinding()
 		if err := e.EnableBD(b, 100, 10); err != nil {
 			t.Fatalf("EnableBD: %v", err)
 		}
 		e.OnLocalMAC(100, net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, true)
 		before := e.SIDsForBD(100)
+		savedBefore := slices.Clone(store.recs)
+		b.DefaultLocator = "LOC2"
 		b.RD = "65000:101"
 		sid.failOnCall = call
 		if enabled, err := e.ApplyBD(b, 100, 10); err == nil || enabled {
@@ -238,6 +245,9 @@ func TestApplyBDKeepsThePriorEnablementWhenASIDFails(t *testing.T) {
 		}
 		if got := e.SIDsForBD(100); !slices.Equal(got, before) {
 			t.Errorf("call %d: SIDs %v, want the prior %v", call, got, before)
+		}
+		if !slices.Equal(store.recs, savedBefore) {
+			t.Errorf("call %d: persisted records %+v changed after failed re-enable, want %+v", call, store.recs, savedBefore)
 		}
 		for _, p := range before {
 			if slices.Contains(sid.deleted, p) {

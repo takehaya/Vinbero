@@ -355,7 +355,7 @@ func pluginAuxCommand() *cli.Command {
 			},
 			{
 				Name:  "purge",
-				Usage: "Free every aux index owned by (map-type, slot). Run after `plugin unregister` to clean up leftover indices.",
+				Usage: "Free the aux indices owned by (map-type, slot) that no SID uses. Run after `plugin unregister` to clean up leftover indices.",
 				Flags: []cli.Flag{typeFlag, slotFlag},
 				Action: func(c *cli.Context) error {
 					clients := clientsFromContext(c)
@@ -373,6 +373,10 @@ func pluginAuxCommand() *cli.Command {
 					}
 					fmt.Printf("Purged %d plugin_aux entries from %s/%d\n",
 						resp.Msg.PurgedCount, req.MapType, req.Slot)
+					if kept := resp.Msg.InUseIndices; len(kept) > 0 {
+						fmt.Printf("Kept %d plugin_aux entries that SIDs still use: %v; delete those SIDs and purge again\n",
+							len(kept), kept)
+					}
 					return nil
 				},
 			},
