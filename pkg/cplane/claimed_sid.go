@@ -214,9 +214,11 @@ func (m *Manager) exposeCommittedClaims(previousClaims, nextClaims []uint16, was
 // endpoint slot holds a program. Everything else is no: an unclaimed
 // behavior, a plugin that has not declared its SID yet or whose SID is being
 // replaced or removed, a SID with an argument (its bare address names no
-// complete SID), and two serving candidate SIDs -- nothing ties a SID to one
+// complete SID), a SID no peer can send to (link-local, loopback,
+// multicast), and two serving candidate SIDs -- nothing ties a SID to one
 // of a plugin's behaviors, so choosing between them would be a guess. A
-// candidate that is not serving does not count towards that ambiguity. The
+// candidate that is not serving, or that no peer can send to, does not count
+// towards that ambiguity. The
 // caller advertises nothing on no, which keeps a VRF-local prefix from being
 // originated towards a SID that would not deliver it.
 //
@@ -245,7 +247,7 @@ func (m *Manager) ResolveClaimedVRFSIDChecked(vrfName string, behavior uint16) (
 }
 
 // DecapSID returns the one serving SID owner holds that decapsulates into
-// vrfName and takes no argument. A SID is serving when its install has
+// vrfName, takes no argument and is a global-scope IPv6 unicast address. A SID is serving when its install has
 // completed and is not being undone, its dispatch entry is present in
 // sid_function_map, and its endpoint PROG_ARRAY slot holds a loaded XDP
 // program. ok is false when owner holds no such SID or several.
@@ -265,14 +267,14 @@ func (l *LocalSIDSet) DecapSIDChecked(owner bpf.OwnerTag, vrfName string) (netip
 	l.mu.Lock()
 	var candidates []AllocatedSID
 	for _, got := range l.live[owner] {
-		if got.stranded || got.decapVRF != vrfName || got.argumentLen != 0 {
+		if got.stranded || !decapCandidate(got, vrfName) {
 			continue
 		}
 		candidates = append(candidates, got)
 	}
 	// A held drain still serves its name: the name has no installed SID.
 	for _, got := range l.draining[owner] {
-		if got.drain.phase.answers() && !got.stranded && got.decapVRF == vrfName && got.argumentLen == 0 {
+		if got.drain.phase.answers() && !got.stranded && decapCandidate(got, vrfName) {
 			candidates = append(candidates, got)
 		}
 	}
@@ -310,6 +312,19 @@ func (l *LocalSIDSet) DecapSIDChecked(owner bpf.OwnerTag, vrfName string) (netip
 		return netip.Addr{}, bgp.SIDStructure{}, false, nil
 	}
 	return found.SID, found.Structure, true, nil
+}
+
+// decapCandidate reports whether got can be the service SID of vrfName's
+// routes: it decapsulates into vrfName, takes no argument, and is an address
+// a peer can send to. A SID minted from a locator such as fe80:1:1::/48 is
+// not: the route encoder refuses it (bgp.ValidateSRv6SID) on every attempt,
+// so answering with it would only make the exporter fail and retry.
+func decapCandidate(got AllocatedSID, vrfName string) bool {
+	if got.decapVRF != vrfName || got.argumentLen != 0 {
+		return false
+	}
+	_, err := bgp.ValidateSRv6SID(got.SID.String())
+	return err == nil
 }
 
 // decapSIDServing reports whether got's endpoint slot holds a program and its

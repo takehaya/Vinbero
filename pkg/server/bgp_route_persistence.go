@@ -182,6 +182,29 @@ func persistBgpDelete[K comparable, V any](p *bgpRoutePersistence, m map[K]V, ke
 	return prev, hadPrev, prevUnrestored, nil
 }
 
+func persistBgpDeleteUnrestored[V any](p *bgpRoutePersistence, unrestored *[]V, match func(V) bool) (bool, error) {
+	p.mu.Lock()
+	prevUnrestored := *unrestored
+	nextUnrestored := filterOut(prevUnrestored, match)
+	if len(nextUnrestored) == len(prevUnrestored) {
+		p.mu.Unlock()
+		return false, nil
+	}
+	*unrestored = nextUnrestored
+	snap := p.snapshot()
+	store := p.store
+	p.mu.Unlock()
+	if store != nil {
+		if err := store.SaveRuntimeBgpRoutes(snap); err != nil {
+			p.mu.Lock()
+			*unrestored = prevUnrestored
+			p.mu.Unlock()
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func persistBgpReinsert[K comparable, V any](p *bgpRoutePersistence, m map[K]V, key K, prev V, hadPrev bool, unrestored *[]V, prevUnrestored []V) error {
 	p.mu.Lock()
 	if hadPrev {
@@ -200,8 +223,13 @@ func persistBgpReinsert[K comparable, V any](p *bgpRoutePersistence, m map[K]V, 
 }
 
 func canonicalPrefix(s string) string {
+	// Do not mask a prefix if masking drops IPv4-mapped form (e.g.
+	// ::ffff:10.0.0.1/0 -> ::/0), which would hide the address-family mismatch
+	// from validation and collide with a real ::/0 route on withdraw.
 	if p, err := netip.ParsePrefix(s); err == nil {
-		return p.Masked().String()
+		if m := p.Masked(); m.Addr().Is4In6() == p.Addr().Is4In6() {
+			return m.String()
+		}
 	}
 	return s
 }

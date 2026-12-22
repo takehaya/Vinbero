@@ -2,7 +2,6 @@ package gobgp
 
 import (
 	"fmt"
-	"net/netip"
 
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
@@ -16,9 +15,9 @@ func buildSRv6ServiceTLV(
 	st bgp.SIDStructure,
 	customSubs []bgp.PrefixSIDSubSubTLV,
 ) (*gobgppkt.SRv6ServiceTLV, error) {
-	sid, err := netip.ParseAddr(sidStr)
+	sid, err := bgp.ValidateSRv6SID(sidStr)
 	if err != nil {
-		return nil, fmt.Errorf("parse SRv6 SID %q: %w", sidStr, err)
+		return nil, err
 	}
 	var subSubs []gobgppkt.PrefixSIDTLVInterface
 	if !st.IsZero() {

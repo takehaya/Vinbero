@@ -902,6 +902,11 @@ BGP transport とは限らず、daemon に妥当な推測がありません。ne
 locator に閉じ込めたのは、SID が別 VRF の decap の裏へ逃げて scope の VRF grant を
 跨げるからで、next hop にはその跨ぎがありません。
 
+自由なのはどの address を指すかで、受信側が受け取らない値は宣言の時点で拒否します。
+VPN 経路と IPv6 unicast 経路の next hop では、multicast や zone 付きの `::` などです。
+prefix と SID の条件も含めて、operator の RPC と同じ規則です
+([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。
+
 同じ理由で、plugin が渡された locator の配下に組む segment list の中身も grant 内の
 自由です。segment はすべて自分の locator に属し、他人の VRF や locator へ抜ける
 出口が無いので、個々の segment を scope で照合しません。segment list が built-in
@@ -1322,6 +1327,8 @@ exporter が使う SID は、次をすべて満たすものです。
 - `decap_vrf` が binding の VRF である
 - argument を持たない (`argument_len` が 0)。argument 付きの SID は、headend が
   argument を埋めてから使う形なので、そのまま service SID にはしません
+- global scope の IPv6 unicast address である。locator から link-local、loopback、
+  multicast の SID ができても、peer はそこへ送れず、経路の encoder が拒否するので使いません
 - data plane への install が済んでいる。再起動の直後で plugin がまだ宣言し直して
   いない SID ([local SID と daemon 再起動](#local-sid-と-daemon-再起動)) は使いません
 - SID の dispatch 先の endpoint slot に、plugin の XDP program が入っている

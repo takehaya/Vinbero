@@ -173,6 +173,21 @@ func (s *BgpRouteServer) BgpWithdraw(
 	return connect.NewResponse(resp), nil
 }
 
+func prefixMismatch(fam bgp.Family, prefix string) bool {
+	p, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return true
+	}
+	switch fam {
+	case bgp.FamilyVPNv4, bgp.FamilyIPv4Unicast:
+		return !p.Addr().Is4()
+	case bgp.FamilyVPNv6, bgp.FamilyIPv6Unicast:
+		return !p.Addr().Is6() || p.Addr().Is4In6()
+	default:
+		return false
+	}
+}
+
 func (s *BgpRouteServer) withdrawOneRoute(ctx context.Context, k *v1.BgpRouteKey) error {
 	fam, err := bgp.ParseFamily(k.GetFamily())
 	if err != nil {
@@ -181,6 +196,18 @@ func (s *BgpRouteServer) withdrawOneRoute(ctx context.Context, k *v1.BgpRouteKey
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if fam == bgp.FamilyIPv4Unicast || fam == bgp.FamilyIPv6Unicast {
+		if k.GetRd() != "" {
+			normPrefix := canonicalPrefix(k.GetPrefix())
+			rd := canonicalizeRD(s.advertiser, k.GetRd())
+			matchVPN := func(v netresource.ManagedBgpVpnRoute) bool {
+				return v.Family == fam.String() && canonicalPrefix(v.Prefix) == normPrefix && canonicalizeRD(s.advertiser, v.RD) == rd
+			}
+			if removed, err := persistBgpDeleteUnrestored(s.persist, &s.persist.unrestored.VPN, matchVPN); err != nil {
+				return err
+			} else if removed {
+				return nil
+			}
+		}
 		return s.withdrawUnicastRouteLocked(ctx, fam, k)
 	}
 	return s.withdrawVPNRouteLocked(ctx, fam, k)
@@ -191,12 +218,23 @@ func (s *BgpRouteServer) withdrawUnicastRouteLocked(ctx context.Context, fam bgp
 	if err != nil {
 		return fmt.Errorf("invalid prefix %q: %w", k.GetPrefix(), err)
 	}
-	if (fam == bgp.FamilyIPv4Unicast && !p.Addr().Is4()) || (fam == bgp.FamilyIPv6Unicast && !p.Addr().Is6()) {
-		return fmt.Errorf("prefix %s does not match family %s", k.GetPrefix(), fam)
-	}
 	normPrefix := canonicalPrefix(k.GetPrefix())
 	matchUni := func(u netresource.ManagedBgpUnicastRoute) bool {
 		return canonicalPrefix(u.Prefix) == normPrefix
+	}
+	if prefixMismatch(fam, k.GetPrefix()) {
+		// Allow clearing an unrestored legacy unicast record whose prefix now
+		// fails the family check (e.g. ::ffff:10.0.0.0/120 or an IPv4 prefix
+		// persisted under ipv6_unicast), without touching live routes or
+		// letting ipv4_unicast remove an unrestored valid IPv6 unicast record.
+		if fam == bgp.FamilyIPv6Unicast || p.Addr().Is4In6() {
+			if removed, err := persistBgpDeleteUnrestored(s.persist, &s.persist.unrestored.Unicast, matchUni); err != nil {
+				return err
+			} else if removed {
+				return nil
+			}
+		}
+		return fmt.Errorf("prefix %s does not match family %s", k.GetPrefix(), fam)
 	}
 	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.unicast, normPrefix, &s.persist.unrestored.Unicast, matchUni)
 	if err != nil {
@@ -224,8 +262,15 @@ func (s *BgpRouteServer) withdrawVPNRouteLocked(ctx context.Context, fam bgp.Fam
 	if err != nil {
 		return err
 	}
+	removedUnrestored := len(prevUn) != len(s.persist.unrestored.VPN)
 	if err := s.advertiser.Withdraw(ctx, key); err != nil {
-		if hadPrev || len(prevUn) != len(s.persist.unrestored.VPN) {
+		// A key whose prefix fails the family check cannot be in the RIB; if
+		// we just removed a legacy unrestored record (with no live route),
+		// keep the deletion so the operator can clear it via BgpWithdraw.
+		if !hadPrev && removedUnrestored && prefixMismatch(fam, normPrefix) && !errors.Is(err, bgp.ErrSessionNotStarted) {
+			return nil
+		}
+		if hadPrev || removedUnrestored {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.vpn, key, prev, hadPrev, &s.persist.unrestored.VPN, prevUn); rbErr != nil {
 				return errors.Join(err, rbErr)
 			}
