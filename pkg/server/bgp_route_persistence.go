@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
@@ -769,7 +770,7 @@ func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher
 	if preference == 0 {
 		preference = bgp.SRPolicyDefaultPreference
 	}
-	return bgp.SRPolicy{
+	pol := bgp.SRPolicy{
 		Color:            color,
 		Endpoint:         endpoint,
 		AdvertiseNextHop: nh,
@@ -780,5 +781,11 @@ func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher
 			SegmentList:   segAddrs,
 			SegmentMeta:   segmentMeta,
 		}},
-	}, nil
+	}
+	if len(segmentMeta) > 0 {
+		if err := apply.ValidateSRPolicyCandidate(pol.Candidates[0]); err != nil {
+			return bgp.SRPolicy{}, err
+		}
+	}
+	return pol, nil
 }

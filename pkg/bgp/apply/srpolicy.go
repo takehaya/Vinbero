@@ -298,6 +298,12 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 		if withdraw {
 			st.dropPath(cid, src)
 		} else {
+			if err := ValidateSRPolicyCandidate(cp); err != nil {
+				t.logger.Warn("SR Policy candidate path is not installable",
+					zap.Uint32("color", p.Color), zap.Stringer("endpoint", p.Endpoint),
+					zap.Uint32("distinguisher", cp.Distinguisher), zap.Stringer("origin", cp.Origin),
+					zap.Error(err))
+			}
 			st.setPath(cid, src, cp)
 		}
 	}
@@ -418,7 +424,7 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 // t.mu and owes a notifyTransportChange after releasing it when the result is
 // true.
 func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
-	best, ok := bestCandidate(st.candidates)
+	best, packed, ok := bestCandidate(st.candidates)
 	if !ok {
 		// No usable candidate: drop the map entry so referencing routes
 		// fall back to their bare service SID (lookup-miss).
@@ -436,12 +442,6 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 			st.probeTransport = nil
 			return true
 		}
-		return false
-	}
-	packed, err := packCandidateTransport(best)
-	if err != nil {
-		t.logger.Error("pack SR Policy transport segments",
-			zap.Uint32("policy_id", st.id), zap.Error(err))
 		return false
 	}
 	probeTr, perr := packCandidateProbeTransport(best)
@@ -545,23 +545,40 @@ func packCandidateProbeTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
 	return packed.Segments, nil
 }
 
-// bestCandidate selects the active candidate path (RFC 9256 §2.9 subset).
-// Each candidate is the path its sources select for it; it is eligible only
-// if that path is installable. Among eligible candidates the winner is the
+// ValidateSRPolicyCandidate reports whether c's segment list and optional
+// metadata pack cleanly into 1..MaxSegments-1 128-bit entries (leaving room
+// for the route's service SID composed onto the tail).
+func ValidateSRPolicyCandidate(c bgp.CandidatePath) error {
+	packed, err := packCandidateTransport(c)
+	if err != nil {
+		return err
+	}
+	if len(packed) == 0 || len(packed) >= bpf.MaxSegments {
+		return fmt.Errorf("packed segment count %d out of range 1..%d", len(packed), bpf.MaxSegments-1)
+	}
+	return nil
+}
+
+// bestCandidate selects the active candidate path (RFC 9256 §2.9 subset) and
+// returns it together with its packed transport list. Each candidate is the
+// path its sources select for it; it is eligible only if that path packs into
+// an installable transport list. Among eligible candidates the winner is the
 // strict order in betterCandidate. ok is false when none is eligible.
-func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, bool) {
+func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, []netip.Addr, bool) {
 	var best bgp.CandidatePath
+	var bestPacked []netip.Addr
 	found := false
 	for _, paths := range cands {
 		c := paths.selected()
-		if !installable(c) {
+		packed, err := packCandidateTransport(c)
+		if err != nil || len(packed) == 0 || len(packed) >= bpf.MaxSegments {
 			continue
 		}
 		if !found || betterCandidate(c, best) {
-			best, found = c, true
+			best, bestPacked, found = c, packed, true
 		}
 	}
-	return best, found
+	return best, bestPacked, found
 }
 
 // installable reports whether c's transport list packs cleanly into 1..MaxSegments-1
@@ -570,8 +587,7 @@ func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, boo
 // valid lower-preference candidate can win or traffic falls back to the bare
 // service SID.
 func installable(c bgp.CandidatePath) bool {
-	packed, err := packCandidateTransport(c)
-	return err == nil && len(packed) > 0 && len(packed) < bpf.MaxSegments
+	return ValidateSRPolicyCandidate(c) == nil
 }
 
 // betterCandidate reports whether a should win over b: higher Preference,
@@ -621,7 +637,7 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 	defer t.mu.Unlock()
 	out := make([]SRPolicySnapshot, 0, len(t.byKey))
 	for key, st := range t.byKey {
-		best, hasBest := bestCandidate(st.candidates)
+		best, _, hasBest := bestCandidate(st.candidates)
 		snap := SRPolicySnapshot{Color: key.color, Endpoint: key.endpoint, PolicyID: st.id}
 		for cid, paths := range st.candidates {
 			cp := paths.selected()

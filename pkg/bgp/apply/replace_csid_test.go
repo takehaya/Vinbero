@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -252,4 +254,24 @@ func TestVPNAndEVPNRT5ReplaceCSID_NotFalselyReduced(t *testing.T) {
 			t.Errorf("ecmp member mode = %+v, want H.Encaps", g)
 		}
 	})
+}
+
+func TestSRPolicyReplaceCSID_LogsUninstallableOnce(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	fm := newFakePolicyMap()
+	tbl := newSRPolicyTable(fm, zap.New(core))
+
+	bad := makeReplaceCandidate(1, 200, 0x0) // zero C-SID fails PackSegments
+	tbl.apply(policy(100, "2001:db8::2", bad), testSource, false)
+
+	warns := logs.FilterMessage("SR Policy candidate path is not installable").All()
+	if len(warns) != 1 {
+		t.Fatalf("expected 1 warn log on arrival, got %d: %+v", len(warns), warns)
+	}
+	// Repeated read-only list() must not re-log.
+	_ = tbl.list()
+	_ = tbl.list()
+	if got := logs.FilterMessage("SR Policy candidate path is not installable").Len(); got != 1 {
+		t.Fatalf("list() should not re-log rejected candidate: got %d warns", got)
+	}
 }

@@ -187,3 +187,128 @@ func TestBgpRouteServer_ReplaceCSIDBehaviorsAndSrPolicyMeta(t *testing.T) {
 		t.Fatalf("pushed policy = %+v", srAdv.pushed)
 	}
 }
+
+func TestSrPolicyServer_RejectsUnpackableSegmentMeta(t *testing.T) {
+	ctrl := &fakeSRPolicyCtrl{}
+	store := &fakeSrPolicyStore{}
+	s := NewSrPolicyServer(ctrl, nil, "", 0)
+	s.SetStore(store)
+
+	validMeta := []*v1.SrPolicySegmentMeta{{
+		EndpointBehavior: uint32(bgp.BehaviorEndReplaceCSID),
+		BlockLen:         48, NodeLen: 16, FuncLen: 16, ArgLen: 48,
+	}}
+	resp, err := s.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{
+		Policies: []*v1.SrPolicyDef{{
+			Color:       100,
+			Endpoint:    "2001:db8::2",
+			Segments:    []string{"fd00:aabb:ccdd:1111:2222::"},
+			SegmentMeta: validMeta,
+			Preference:  200,
+		}},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("seed SrPolicyCreate failed: err=%v errors=%v", err, resp.Msg.GetErrors())
+	}
+	ctrl.hasLocal = map[srPolicyTestKey]bool{{100, "2001:db8::2"}: true}
+
+	// Build an overflowing 10-segment Classic list and 34-hop 32-bit REPLACE list (1 + 9 containers = 10 > 9).
+	overflowSegs := make([]string, 34)
+	overflowMeta := make([]*v1.SrPolicySegmentMeta, 34)
+	for i := range overflowSegs {
+		overflowSegs[i] = netip.AddrFrom16([16]byte{0xfd, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x11, 0x00, byte(i + 1)}).String()
+		overflowMeta[i] = &v1.SrPolicySegmentMeta{
+			EndpointBehavior: uint32(bgp.BehaviorEndReplaceCSID),
+			BlockLen:         48, NodeLen: 16, FuncLen: 16, ArgLen: 48,
+		}
+	}
+
+	cases := []struct {
+		name     string
+		segments []string
+		meta     []*v1.SrPolicySegmentMeta
+	}{
+		{
+			name:     "non-zero byte-15 index bits",
+			segments: []string{"fd00:aabb:ccdd:1111:2222::1"},
+			meta:     validMeta,
+		},
+		{
+			name:     "all-zero C-SID",
+			segments: []string{"fd00:aabb:ccdd::"},
+			meta:     validMeta,
+		},
+		{
+			name:     "non-byte-aligned block_len",
+			segments: []string{"fd00:aabb:ccdd:1111:2222::"},
+			meta: []*v1.SrPolicySegmentMeta{{
+				EndpointBehavior: uint32(bgp.BehaviorEndReplaceCSID),
+				BlockLen:         44, NodeLen: 16, FuncLen: 16, ArgLen: 52,
+			}},
+		},
+		{
+			name:     "unsupported csid_len 24",
+			segments: []string{"fd00:aabb:ccdd:1111:2222::"},
+			meta: []*v1.SrPolicySegmentMeta{{
+				EndpointBehavior: uint32(bgp.BehaviorEndReplaceCSID),
+				BlockLen:         48, NodeLen: 16, FuncLen: 8, ArgLen: 56,
+			}},
+		},
+		{
+			name:     "packed entries exceed MaxSegments-1",
+			segments: overflowSegs,
+			meta:     overflowMeta,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeApplied := len(ctrl.applied)
+			updResp, err := s.SrPolicyUpdate(context.Background(), connect.NewRequest(&v1.SrPolicyUpdateRequest{
+				Policies: []*v1.SrPolicyDef{{
+					Color:       100,
+					Endpoint:    "2001:db8::2",
+					Segments:    tc.segments,
+					SegmentMeta: tc.meta,
+					Preference:  200,
+				}},
+			}))
+			if err != nil {
+				t.Fatalf("SrPolicyUpdate RPC error: %v", err)
+			}
+			if len(updResp.Msg.Errors) != 1 {
+				t.Fatalf("expected 1 per-item error, got %v", updResp.Msg.Errors)
+			}
+			if len(ctrl.applied) != beforeApplied {
+				t.Fatalf("controller should not be invoked for unpackable update: applied %d -> %d", beforeApplied, len(ctrl.applied))
+			}
+			if len(store.saved) != 1 || store.saved[0].Segments[0] != "fd00:aabb:ccdd:1111:2222::" {
+				t.Fatalf("persisted policy was corrupted: %+v", store.saved)
+			}
+		})
+	}
+}
+
+func TestBgpRouteServer_RejectsMalformedSrPolicySegmentMeta(t *testing.T) {
+	srAdv := &fakeSRPolicyAdv{}
+	s := NewBgpRouteServer(nil, srAdv, nil, nil, nil, nil)
+	resp, err := s.BgpAdvertiseSrPolicy(context.Background(), connect.NewRequest(&v1.BgpAdvertiseSrPolicyRequest{
+		Policies: []*v1.BgpSrPolicy{{
+			Color:         200,
+			Endpoint:      "2001:db8::2",
+			Segments:      []string{"fd00:aabb:ccdd:1111:2222::3"},
+			Distinguisher: 1,
+			NextHop:       "2001:db8::1",
+			SegmentMeta: []*v1.SrPolicySegmentMeta{{
+				EndpointBehavior: uint32(bgp.BehaviorEndReplaceCSID),
+				BlockLen:         48, NodeLen: 16, FuncLen: 16, ArgLen: 48,
+			}},
+		}},
+	}))
+	if err != nil {
+		t.Fatalf("BgpAdvertiseSrPolicy RPC error: %v", err)
+	}
+	if len(resp.Msg.Errors) != 1 || len(srAdv.pushed) != 0 {
+		t.Fatalf("expected 1 per-item error and 0 pushed policies, got errors=%v pushed=%d", resp.Msg.Errors, len(srAdv.pushed))
+	}
+}

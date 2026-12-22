@@ -446,7 +446,11 @@ func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, err
 	if err != nil {
 		return bgp.SRPolicy{}, err
 	}
-	return apply.LocalSRPolicyWithMeta(rec.Color, endpoint, segments, meta, rec.Preference), nil
+	p := apply.LocalSRPolicyWithMeta(rec.Color, endpoint, segments, meta, rec.Preference)
+	if err := apply.ValidateSRPolicyCandidate(p.Candidates[0]); err != nil {
+		return bgp.SRPolicy{}, err
+	}
+	return p, nil
 }
 
 func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
@@ -458,7 +462,11 @@ func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
 	if err != nil {
 		return bgp.SRPolicy{}, err
 	}
-	return apply.LocalSRPolicyWithMeta(def.GetColor(), endpoint, segments, meta, def.GetPreference()), nil
+	p := apply.LocalSRPolicyWithMeta(def.GetColor(), endpoint, segments, meta, def.GetPreference())
+	if err := apply.ValidateSRPolicyCandidate(p.Candidates[0]); err != nil {
+		return bgp.SRPolicy{}, err
+	}
+	return p, nil
 }
 
 func protoToSegmentMeta(in []*v1.SrPolicySegmentMeta, segCount int) ([]bgp.SRPolicySegmentMeta, error) {
