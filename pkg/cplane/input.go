@@ -609,10 +609,16 @@ type delegationSource interface {
 	SetDelegation(string, func(bgp.RouteEvent) bool)
 }
 
+// contextDelegates reports whether a context keeps routes away from the built-in
+// appliers.
+func contextDelegates(c *v1.CplaneInputContext) bool {
+	return len(c.GetDelegateMupTypes()) > 0 || c.GetDelegateEvpn()
+}
+
 func (p *inputPolicy) hasDelegation() bool {
 	if p != nil {
 		for _, c := range p.contexts {
-			if len(c.spec.DelegateMupTypes) > 0 || c.spec.DelegateEvpn {
+			if contextDelegates(c.spec) {
 				return true
 			}
 		}

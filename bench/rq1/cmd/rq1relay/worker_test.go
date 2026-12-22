@@ -213,6 +213,7 @@ type recordingWrites struct {
 	creates [][]string
 	deletes [][]string
 	reject  bool
+	absent  bool // every delete finds no entry
 }
 
 func (r *recordingWrites) Headendv4Create(_ context.Context, req *connect.Request[v1.Headendv4CreateRequest]) (*connect.Response[v1.Headendv4CreateResponse], error) {
@@ -238,6 +239,9 @@ func (r *recordingWrites) Headendv4Delete(_ context.Context, req *connect.Reques
 	r.deletes = append(r.deletes, req.Msg.TriggerPrefixes)
 	if r.reject {
 		return connect.NewResponse(&v1.Headendv4DeleteResponse{Errors: []*v1.OperationError{{Reason: "delete refused"}}}), nil
+	}
+	if r.absent {
+		return connect.NewResponse(&v1.Headendv4DeleteResponse{Errors: []*v1.OperationError{{Reason: v1.ReasonNotFound + ": no entry"}}}), nil
 	}
 	return connect.NewResponse(&v1.Headendv4DeleteResponse{}), nil
 }
@@ -267,5 +271,23 @@ func TestRPCSinkWritesOneCallPerKind(t *testing.T) {
 		if err := apply(context.Background(), []bgp.RouteEvent{ev}); err == nil {
 			t.Fatalf("withdraw=%v: ignored operation error", ev.IsWithdraw)
 		}
+	}
+}
+
+// A route advertised and withdrawn within one batch was never installed.
+// Its withdrawal finds no entry, and the rest of the batch still goes out.
+func TestRPCSinkWithdrawOfAbsentPrefix(t *testing.T) {
+	writes := &recordingWrites{absent: true}
+	_, handler := vinberov1connect.NewHeadendv4ServiceHandler(writes)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	apply := rpcApply(vinberov1connect.NewHeadendv4ServiceClient(srv.Client(), srv.URL), "fd00:100::", &sinkStats{})
+	withdrawn := event("10.1.0.3/32")
+	withdrawn.IsWithdraw = true
+	if err := apply(context.Background(), []bgp.RouteEvent{event("10.1.0.3/32"), withdrawn, event("10.1.0.1/32")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes.deletes) != 1 || len(writes.creates) != 1 || !slices.Equal(writes.creates[0], []string{"10.1.0.1/32"}) {
+		t.Errorf("creates=%v deletes=%v", writes.creates, writes.deletes)
 	}
 }

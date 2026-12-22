@@ -52,7 +52,11 @@ func (r *fakeRIB) deliver(ev bgp.RouteEvent) {
 	case ev.VPN != nil:
 		key = ev.VPN.Prefix + "|" + ev.VPN.RD
 	case ev.EVPN != nil:
-		key = ev.EVPN.MAC + "|" + ev.EVPN.RD
+		if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
+			key = fmt.Sprintf("rt5:%d:%s|%s", ev.EVPN.EthernetTag, ev.EVPN.Prefix, ev.EVPN.RD)
+		} else {
+			key = ev.EVPN.MAC + "|" + ev.EVPN.RD
+		}
 	}
 	if ev.IsWithdraw {
 		delete(r.routes, key)
@@ -510,6 +514,7 @@ func TestEVPNRouteBeforeSourceLocator(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("Bind: %v", err)
 	}
+	l.replayed()
 	l.rib.deliver(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{
 		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100", RTs: []string{"65000:100"},
 		MAC: "aa:bb:cc:00:00:01", SRv6SID: "fd00:100:0:d2::",
@@ -544,9 +549,9 @@ func TestVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	}
 }
 
-// An EVPN route is not tracked until it is written, so a write that fails
-// during the replay the locator registration requests is seen only by that
-// replay. The replay must report it, so the replayer retries.
+// The same for an EVPN route, whose write fails in the replay that the locator
+// registration runs. Its path is recorded, so the tracked pass writes it and
+// the loc-rib is not read again.
 func TestEVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	l := newVPNLab(t)
 	if _, err := l.bindings.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 5}); err != nil {
@@ -557,6 +562,7 @@ func TestEVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("Bind: %v", err)
 	}
+	l.replayed()
 	l.rib.deliver(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{
 		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100", RTs: []string{"65000:100"},
 		MAC: "aa:bb:cc:00:00:01", SRv6SID: "fd00:100:0:d2::",
@@ -564,9 +570,58 @@ func TestEVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	// The replay's bd_peer write fails once.
 	l.dp.FailBdPeerWrites(1)
 	l.createLocator("fd00:200::/48")
-	// Without a retry no further replay runs, and this times out.
+	l.eventually("RT2 written after the retry", func() bool { return l.dp.HasFdb(100, "aa:bb:cc:00:00:01") })
+	select {
+	case <-l.rib.done:
+		t.Error("a failed EVPN write replayed the loc-rib")
+	default:
+	}
+}
+
+func TestEVPNRT5ReevaluatedOnImportRTShrink(t *testing.T) {
+	l := newVPNLab(t)
+	l.createLocator("fd00:200::/48")
+	for _, b := range []*v1.VrfBgpBinding{
+		{
+			VrfName: "vrf-a", Rd: "65100:10",
+			Families: map[string]*v1.VrfBgpFamily{
+				"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:100", Direction: "import"}}},
+			},
+		},
+		{
+			VrfName: "vrf-b", Rd: "65100:20",
+			Families: map[string]*v1.VrfBgpFamily{
+				"evpn": {RouteTargets: []*v1.VrfBgpRouteTarget{{Rt: "65000:200", Direction: "import"}}},
+			},
+		},
+	} {
+		if _, err := l.vrfBgp.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
+			Bindings: []*v1.VrfBgpBinding{b},
+		})); err != nil {
+			t.Fatalf("VrfBgpBind(%s): %v", b.VrfName, err)
+		}
+		l.replayed()
+	}
+	vrfAID, _ := l.bindings.VRF().IDForName("vrf-a")
+	l.rib.deliver(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65100:10", RTs: []string{"65000:100"},
+			Prefix: "10.55.0.0/24", L3SRv6SID: "fd00:1:1:55::", NextHop: "fd00::1",
+		},
+	})
+	if _, ok := l.dp.HeadendV4(vrfAID, "10.55.0.0/24"); !ok {
+		t.Fatal("RT5 route not installed in vrf-a before import RT removal")
+	}
+	// Remove vrf-a's import RT (vrf-b still holds EVPN binding so default-allow stays off).
+	if _, err := l.vrfBgp.RemoveRouteTarget(context.Background(), connect.NewRequest(&v1.RemoveRouteTargetRequest{
+		VrfName: "vrf-a", Family: "evpn", Rt: "65000:100",
+	})); err != nil {
+		t.Fatalf("RemoveRouteTarget: %v", err)
+	}
 	l.replayed()
-	if !l.dp.HasFdb(100, "aa:bb:cc:00:00:01") {
-		t.Fatal("RT2 not written after the retry")
+	if _, ok := l.dp.HeadendV4(vrfAID, "10.55.0.0/24"); ok {
+		t.Fatal("RT5 route remained installed in vrf-a after its EVPN import RT was removed")
 	}
 }

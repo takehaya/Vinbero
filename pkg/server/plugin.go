@@ -80,7 +80,8 @@ type PluginServer struct {
 	records *pluginRecords
 	// slotMu serializes what changes a slot's program together with its
 	// record (register, unregister, the start's reload), so two RPCs on one
-	// slot cannot leave a record that disagrees with the slot.
+	// slot cannot leave a record that disagrees with the slot. PluginAuxPurge
+	// takes it too, so it never sees a slot filled but not yet registered.
 	slotMu sync.Mutex
 	// loadFn is load; tests replace it to fail or to stand in for the kernel.
 	loadFn func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error
@@ -232,7 +233,9 @@ func validatePluginRegisterRequest(msg *v1.PluginRegisterRequest) error {
 // from before a map gained BPF_F_RDONLY_PROG still links to it (and the
 // kernel then refuses any store the plugin makes into it). Devmaps are left
 // as declared: the kernel adds BPF_F_RDONLY_PROG to every devmap, and the
-// loader already accepts that difference.
+// loader already accepts that difference. Declared contents are dropped: the
+// loader would write those of a PROG_ARRAY into the live map.
+// ValidatePluginCollection refuses such an ELF before it gets here.
 func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
 	if info, err := m.Info(); err == nil {
 		ms.MaxEntries = info.MaxEntries
@@ -240,6 +243,7 @@ func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
 	if ms.Type != ebpf.DevMap && ms.Type != ebpf.DevMapHash {
 		ms.Flags = m.Flags()
 	}
+	ms.Contents = nil
 }
 
 func (s *PluginServer) buildPluginMapReplacements(
@@ -462,8 +466,14 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 }
 
 // load links spec to the shared maps, loads it and puts the program into
-// its slot. It is the only step that changes the slot.
+// its slot. It is the only step that changes the slot. Of the ELF's programs
+// it loads msg.Program alone: the validator checked no other.
 func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
+	for name := range spec.Programs {
+		if name != msg.Program {
+			delete(spec.Programs, name)
+		}
+	}
 	replacements, usedRO, usedRW, ownedMaps := s.buildPluginMapReplacements(spec, msg)
 
 	// Load the collection with shared map references from vinbero.
@@ -558,8 +568,8 @@ func (s *PluginServer) PluginUnregister(
 
 	// Surface orphan aux indices owned by this slot. PluginUnregister does
 	// not free them — callers are expected to PluginAuxFree per index before
-	// retiring the slot, otherwise the indices leak in the in-memory
-	// allocator until daemon restart. Log only; do not fail the RPC because
+	// retiring the slot, or to PluginAuxPurge it; with pinned maps the
+	// indices outlive a restart too. Log only; do not fail the RPC because
 	// the registry / PROG_ARRAY removal already succeeded.
 	ownerTag := bpf.AuxOwnerPluginTag(msg.MapType, msg.Index)
 	if remaining := s.mapOps.CountAuxByOwner(ownerTag); remaining > 0 {

@@ -774,3 +774,50 @@ func TestManager_GlobalBindingIsSaved(t *testing.T) {
 		t.Errorf("after a restart: %+v", again)
 	}
 }
+
+func TestManager_ImportTargetsForEVPNL3(t *testing.T) {
+	m := NewManager()
+	targets := m.ImportTargetsForEVPNL3([]string{"65000:200"})
+	if len(targets) != 1 || targets[0].Name != vrf.GlobalVRFName || targets[0].ID != vrf.GlobalVRFID {
+		t.Fatalf("empty EVPN targets = %+v, want global default-allow", targets)
+	}
+
+	if err := m.Bind(Binding{
+		VRFName: "vrf-l3",
+		Families: map[bgp.Family]FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []RouteTarget{{RT: "65000:200", Direction: DirectionImport}}},
+		},
+		EVPNRT5: EVPNRT5Config{Enabled: true, RouterMAC: "02:AA:BB:CC:DD:EE"},
+	}); err != nil {
+		t.Fatalf("Bind(vrf-l3): %v", err)
+	}
+	b, _ := m.Get("vrf-l3")
+	if b.EVPNRT5.RouterMAC != "02:aa:bb:cc:dd:ee" {
+		t.Errorf("RouterMAC not normalized: got %q", b.EVPNRT5.RouterMAC)
+	}
+
+	if _, _, ok := m.MatchImportForFamily([]string{"65000:200"}, bgp.FamilyEVPN); ok {
+		t.Fatal("MatchImportForFamily(FamilyEVPN) must still require Bridge != nil for L2")
+	}
+
+	targets = m.ImportTargetsForEVPNL3([]string{"65000:200"})
+	if len(targets) != 1 || targets[0].Name != "vrf-l3" || targets[0].ID == 0 {
+		t.Fatalf("ImportTargetsForEVPNL3(65000:200) = %+v, want vrf-l3 (ID != 0)", targets)
+	}
+	if got := m.ImportTargetsForEVPNL3([]string{"65000:999"}); len(got) != 0 {
+		t.Fatalf("ImportTargetsForEVPNL3(65000:999) = %+v, want empty", got)
+	}
+	if err := m.Bind(Binding{
+		VRFName: "vrf-bad",
+		EVPNRT5: EVPNRT5Config{Enabled: true, RouterMAC: "not-a-mac"},
+	}); err == nil {
+		t.Fatal("expected Bind to reject invalid evpn_rt5.router_mac")
+	}
+	if err := m.Bind(Binding{
+		VRFName:          "vrf-claimed-rt5",
+		EndpointBehavior: 0x8001,
+		EVPNRT5:          EVPNRT5Config{Enabled: true},
+	}); err == nil {
+		t.Fatal("expected Bind to reject evpn_rt5.enabled combined with endpoint_behavior")
+	}
+}

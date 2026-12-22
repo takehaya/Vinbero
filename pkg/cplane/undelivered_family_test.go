@@ -284,6 +284,7 @@ type delegationDaemon struct {
 	feed      *rollbackRouteFeed
 	claims    *demux.ClaimRegistry
 	installed int // advertisements the built-in applier received
+	private   int // of those, advertisements with the behavior delegatingRegistration claims
 }
 
 func startDelegationDaemon(t *testing.T, store *Store) *delegationDaemon {
@@ -295,6 +296,9 @@ func startDelegationDaemon(t *testing.T, store *Store) *delegationDaemon {
 	if _, err := d.RegisterBuiltin("builtin", []bgp.Family{bgp.FamilyMUPIPv4}, func(ev bgp.RouteEvent) {
 		if !ev.IsWithdraw {
 			r.installed++
+			if ev.EndpointBehavior == privateBehavior {
+				r.private++
+			}
 		}
 	}); err != nil {
 		t.Fatal(err)
@@ -319,6 +323,9 @@ func startDelegationDaemon(t *testing.T, store *Store) *delegationDaemon {
 	return r
 }
 
+// privateBehavior is the endpoint behavior delegatingRegistration claims.
+const privateBehavior = 0x8001
+
 // delegatingRegistration is a plugin whose policy delegates MUP routes to it.
 func delegatingRegistration(t *testing.T) Registration {
 	t.Helper()
@@ -338,7 +345,7 @@ func delegatingRegistration(t *testing.T) Registration {
 		Name: "mobile", Backend: BackendNative, NativeID: native.MUPComposition,
 		NativeVersion: impl.Version, NativeIdentity: impl.Identity,
 		Config:    []byte(`{"context":"mobile","source":"fd00:feed::1","args_offset":7,"observe_only":false}`),
-		Behaviors: []uint16{0x8001}, Capabilities: caps, Scope: scope, Input: compositionPolicy(),
+		Behaviors: []uint16{privateBehavior}, Capabilities: caps, Scope: scope, Input: compositionPolicy(),
 	}
 }
 
@@ -393,7 +400,12 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 			if delegated.MUP.Type != bgp.MUPRouteTypeT2ST {
 				t.Fatalf("the fixture is a %s route, want t2st", delegated.MUP.Type)
 			}
+			// A route of a type the policy does not delegate, kept from the
+			// built-in only by the plugin's behavior claim.
+			claimed := mupFixture(t)[3]
+			claimed.EndpointBehavior = privateBehavior
 			r := startDelegationDaemon(t, store)
+			r.feed.emit(claimed)
 			withheld := func(when string) {
 				t.Helper()
 				r.feed.emit(delegated)
@@ -429,8 +441,9 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 
 			// A refused output and a flush it still owes are remembered by name.
 			r.m.setFlushPending(reg.Name, true)
+			seeded := &groupRefusal{reason: "refused before the plugin left"}
 			r.m.mu.Lock()
-			r.m.refusals = map[string]*groupRefusal{reg.Name: {}}
+			r.m.refusals = map[string]*groupRefusal{reg.Name: seeded}
 			r.m.mu.Unlock()
 
 			unblock := blockManifestRemoval(t, store, reg.Name)
@@ -438,13 +451,22 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 				t.Fatal("the plugin left although the store still holds it")
 			}
 			withheld("after a removal the store refused")
+			r.m.mu.Lock()
+			refusal := r.m.refusals[reg.Name]
+			r.m.mu.Unlock()
+			if refusal != seeded || !r.m.isFlushPending(reg.Name) {
+				t.Fatalf("after a removal the store refused: refusal kept %v, flush pending %v", refusal == seeded, r.m.isFlushPending(reg.Name))
+			}
 			unblock()
 
 			if err := tc.leave(r.m, reg.Name); err != nil {
 				t.Fatal(err)
 			}
-			if r.installed != 1 {
-				t.Fatalf("the built-in received the retained delegated route %d times, want 1", r.installed)
+			// The claims are given up after the refresh, so it cannot hand the
+			// built-in the retained route of the claimed behavior.
+			if r.installed != 1 || r.private != 0 {
+				t.Fatalf("the built-in received the retained routes %d times, %d of them the claimed one; want only the delegated one, once",
+					r.installed, r.private)
 			}
 			r.feed.emit(delegated)
 			if r.installed != 2 {
@@ -454,7 +476,7 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 				t.Fatalf("still held: unrestored %+v, claims %#x", un, held)
 			}
 			r.m.mu.Lock()
-			refusal := r.m.refusals[reg.Name]
+			refusal = r.m.refusals[reg.Name]
 			r.m.mu.Unlock()
 			if refusal != nil || r.m.isFlushPending(reg.Name) {
 				t.Fatalf("still remembered: refusal %v, flush pending %v", refusal, r.m.isFlushPending(reg.Name))
@@ -469,6 +491,37 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 				t.Fatalf("after a restart the built-in received the route %d times, unrestored %+v", next.installed, next.m.Unrestored())
 			}
 		})
+	}
+}
+
+// Forgetting a stored plugin that kept no route away from the built-in appliers
+// sends them nothing: a refresh would also repeat routes that did not change.
+// The plugin has an input policy; it only delegates nothing.
+func TestForgetWithoutDelegationLeavesTheBuiltinsAlone(t *testing.T) {
+	store := newTestStore(t)
+	reg := delegatingRegistration(t)
+	reg.Families = []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyEVPN, bgp.FamilyIPv4Unicast}
+	reg.Input.Contexts[0].DelegateMupTypes, reg.Input.Contexts[0].DelegateEvpn = nil, false
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	r := startDelegationDaemon(t, store)
+	if err := r.m.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if un := r.m.Unrestored(); len(un) != 1 || !strings.Contains(un[0].Reason, `"ipv4_unicast" is not delivered`) {
+		t.Fatalf("unrestored = %+v", un)
+	}
+	r.feed.emit(mupFixture(t)[2])
+	if r.installed != 1 {
+		t.Fatalf("setup: the built-in received the route %d times, want 1", r.installed)
+	}
+	if err := r.m.Forget(reg.Name); err != nil {
+		t.Fatal(err)
+	}
+	if r.installed != 1 || len(r.m.Unrestored()) != 0 || len(r.claims.Claims(reg.Name)) != 0 {
+		t.Fatalf("after forget: the built-in received the route %d times, unrestored %+v, claims %#x",
+			r.installed, r.m.Unrestored(), r.claims.Claims(reg.Name))
 	}
 }
 

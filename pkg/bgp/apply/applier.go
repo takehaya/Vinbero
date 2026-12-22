@@ -95,6 +95,7 @@ type Applier struct {
 	vpnQuiet       bool
 	vpnQuietDenied int
 	vpnGroups      *vpnGroupTable
+	rt5GW          *rt5GWState
 	// mupDefaultAllow forces every MUP session route through the historical
 	// default-allow path even when some VRF binding has declared a mup_ipv*
 	// family. It is the escape hatch for the asymmetric-expansion case where
@@ -124,6 +125,11 @@ type Applier struct {
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]struct{}
 	mupRecovery  *mupStartupRecovery
+	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
+	// whole across both L2 (evpnMu) and L3/RT5 (vpnMu) phases without nesting
+	// evpnMu and vpnMu inside each other. Always acquired strictly outside
+	// evpnMu and vpnMu.
+	evpnSerialMu sync.Mutex
 	// evpnMu serializes the EVPN receive state (evpnTable.peers/fdb/mcast)
 	// between the GoBGP RouteHandler goroutine (applyEVPN) and the RPC-driven
 	// ReplayEVPN (VrfBridgeAttach / commitBinding re-pull the loc-rib after
@@ -148,9 +154,9 @@ type Applier struct {
 	mupWriteFailed bool
 	// retained is the earlier run's forwarding state, kept under graceful
 	// restart until SweepRetained (guarded by vpnMu once routes arrive);
-	// nil otherwise. unicast tracks the unicast prefixes whose kernel
-	// route is still to be removed or installed after a failed removal and,
-	// under graceful restart, those this run installed.
+	// nil otherwise. unicast tracks the paths received for each unicast
+	// prefix, the kernel routes this run installed, and those still to be
+	// written again after a failure.
 	retained *retainedState
 	unicast  *unicastHeld
 	logger   *zap.Logger
@@ -174,6 +180,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		srPolicy:     newSRPolicyTable(dp, logger),
 		prober:       prober.Noop{},
 		vpnGroups:    newVPNGroupTable(dp, localASN, logger),
+		rt5GW:        newRT5GWState(),
 		evpn:         newEVPNTable(),
 		mupT1ST:      make(map[mupT1STKey]*mupSessionState),
 		mupT2ST:      make(map[mupT2STKey]*mupSessionState),
@@ -199,6 +206,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	a.vpnGroups.reset()
 	if a.retained != nil {
 		a.retainEarlierRun(dp)
+	} else {
+		a.removeEarlierRunUnicast()
 	}
 	return a
 }
@@ -210,12 +219,15 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 
 // CleanupFIB removes every kernel FIB route Vinbero installed for
 // BGP-learned prefixes. It is meant for graceful shutdown so those
-// routes do not outlive the process. Nothing stays pending, so a tracked
-// pass still running does not install a route again after it. Headend map
+// routes do not outlive the process. Nothing stays recorded, so neither a
+// tracked pass still running nor a late withdraw installs a route again after
+// it. Headend map
 // entries are owner-tagged and reconciled separately.
 func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
 	defer a.unicast.mu.Unlock()
+	clear(a.unicast.paths)
+	clear(a.unicast.installed)
 	clear(a.unicast.pending)
 	routes, err := a.fib.List()
 	if err != nil {
@@ -234,11 +246,11 @@ func (a *Applier) CleanupFIB() error {
 func (a *Applier) Apply(ev bgp.RouteEvent) {
 	switch {
 	case ev.SRPolicy != nil:
-		a.srPolicy.apply(*ev.SRPolicy, ev.IsWithdraw)
+		a.srPolicy.apply(*ev.SRPolicy, ev.Source, ev.IsWithdraw)
 	case ev.VPN != nil:
 		a.applyVPN(ev.VPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
 	case ev.Unicast != nil:
-		a.applyUnicast(ev.Unicast, ev.IsWithdraw)
+		a.applyUnicast(ev.Unicast, ev.Source, ev.IsWithdraw)
 	case ev.EVPN != nil:
 		a.applyEVPN(ev)
 	case ev.MUP != nil:
@@ -250,7 +262,7 @@ func (a *Applier) Apply(ev bgp.RouteEvent) {
 // local) SR Policy through the same state machine as BGP-received ones.
 // It is the entry point for the SRPolicyService CRUD handlers.
 func (a *Applier) ApplyLocalSRPolicy(p bgp.SRPolicy, withdraw bool) {
-	a.srPolicy.apply(p, withdraw)
+	a.srPolicy.apply(p, bgp.PathSource{}, withdraw)
 }
 
 // ListSRPolicies returns a snapshot of every known SR Policy (local and
@@ -303,32 +315,17 @@ type ReplayScope func(deliver func() error) error
 // then ReconcileTracked writes what is still not in the data plane.
 //
 // The error says what a retry needs. A *TrackedWriteError (from
-// ReconcileTracked) needs only another tracked pass. An
-// *UnwrittenRoutesError needs another replay of its family: an EVPN route
-// is tracked only once it is written, so one whose first write failed in
-// this replay is delivered again by nothing else. Any other error is the
+// ReconcileTracked) needs only another tracked pass. Any other error is the
 // replay's own (reading the loc-rib failed) and needs the whole replay.
 func (a *Applier) ReplayAndReconcile(replay func(scope ReplayScope) error) error {
-	unwritten := 0
 	scope := func(deliver func() error) error {
-		a.evpnMu.Lock()
-		a.evpn.replayUnwritten = &unwritten
-		a.evpnMu.Unlock()
 		a.replaying.Store(true)
-		defer func() {
-			a.replaying.Store(false)
-			a.evpnMu.Lock()
-			a.evpn.replayUnwritten = nil
-			a.evpnMu.Unlock()
-		}()
+		defer a.replaying.Store(false)
 		return deliver()
 	}
 	var errs []error
 	if err := a.QuietVPNDenials(func() error { return replay(scope) }); err != nil {
 		errs = append(errs, err)
-	}
-	if unwritten > 0 {
-		errs = append(errs, &UnwrittenRoutesError{Family: bgp.FamilyEVPN, Routes: unwritten})
 	}
 	if err := a.ReconcileTracked(); err != nil {
 		errs = append(errs, err)
@@ -520,6 +517,17 @@ func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, 
 // implicit replace: the VRFs that no longer import the route lose its path
 // first, then every VRF that does takes the new one. Callers hold vpnMu.
 func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
+	perVRF := make(map[uint32]*vpnPath, len(vrfs))
+	for _, v := range vrfs {
+		p := *path
+		perVRF[v] = &p
+	}
+	a.placeVPNRoutePerVRF(rk, vrfs, perVRF)
+}
+
+// placeVPNRoutePerVRF places a per-VRF resolved path for rk into each VRF in
+// vrfs, removing rk from any VRF no longer present. Callers hold vpnMu.
+func (a *Applier) placeVPNRoutePerVRF(rk vpnRouteKey, vrfs []uint32, paths map[uint32]*vpnPath) {
 	var placed []uint32
 	for _, v := range a.removeVPNRoute(rk, vrfs) {
 		if !slices.Contains(vrfs, v) {
@@ -527,9 +535,7 @@ func (a *Applier) placeVPNRoute(rk vpnRouteKey, path *vpnPath, vrfs []uint32) {
 		}
 	}
 	for _, v := range vrfs {
-		// Each VRF's destination holds a path of its own: the policy
-		// reference is taken and released per VRF.
-		p := *path
+		p := *paths[v]
 		if a.upsertVPNPath(rk.dest(v), rk.path, &p) {
 			placed = append(placed, v)
 		}
@@ -572,48 +578,58 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 	return true
 }
 
-// applyUnicast installs or removes the kernel route of a unicast prefix. It
-// keeps one route per prefix and does not look at which peer sent the event:
-// the last announce wins, and a withdraw removes the route even when another
-// peer still announces the prefix.
-func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, withdraw bool) {
+// applyUnicast records or forgets the path src sent for a unicast prefix and
+// brings the prefix's kernel route in line: one route, over a path some peer
+// still announces (unicastHeld.nextHops has the order), removed with the last
+// path. A withdraw that leaves the preferred path in use writes nothing, unless
+// the prefix is pending. A withdraw of a prefix no path is recorded for still removes its route, which
+// an earlier run may have left.
+func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdraw bool) {
 	prefix, err := netip.ParsePrefix(ur.Prefix)
 	if err != nil {
 		a.logger.Error("parse unicast prefix",
 			zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	a.unicast.mu.Lock()
-	defer a.unicast.mu.Unlock()
-	if withdraw {
-		// A failed removal stays pending for the tracked pass.
-		if err := a.removeUnicastLocked(prefix); err != nil {
-			failed := true
-			a.flushTrackedFailure(&failed)
-			a.logger.Error("withdraw unicast route",
-				zap.String("prefix", ur.Prefix), zap.Error(err))
-		}
-		return
-	}
-	r := fib.Route{Prefix: prefix}
-	if ur.NextHop != "" {
-		nh, err := netip.ParseAddr(ur.NextHop)
-		if err != nil {
+	prefix = prefix.Masked() // as the kernel keys it
+	u := a.unicast
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var nextHop netip.Addr
+	if !withdraw && ur.NextHop != "" {
+		if nextHop, err = netip.ParseAddr(ur.NextHop); err != nil {
 			a.logger.Error("parse unicast nexthop",
 				zap.String("nexthop", ur.NextHop), zap.Error(err))
+			if _, ok := u.paths[prefix][src]; !ok {
+				return
+			}
+			// The UPDATE replaced the path src sent before.
+			withdraw = true
+		}
+	}
+	if withdraw {
+		u.dropPath(prefix, src)
+		if u.routed(prefix) {
 			return
 		}
-		r.NextHops = []fib.NextHop{{Gw: nh}}
+	} else {
+		u.setPath(prefix, src, nextHop)
 	}
-	if err := a.installUnicastLocked(r); err != nil {
-		// Only a prefix whose removal had failed is pending here.
-		_, failed := a.unicast.pending[prefix]
+	if err := a.writeUnicastLocked(prefix); err != nil {
+		// A pending prefix is for the tracked pass.
+		_, failed := u.pending[prefix]
 		a.flushTrackedFailure(&failed)
-		a.logger.Error("install unicast route",
-			zap.String("prefix", ur.Prefix), zap.Error(err))
+		msg := "install unicast route"
+		if len(u.paths[prefix]) == 0 {
+			msg = "withdraw unicast route"
+		}
+		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	a.logger.Info("unicast route installed", zap.String("prefix", ur.Prefix))
+	if nh, ok := u.installed[prefix]; ok {
+		a.logger.Info("unicast route installed",
+			zap.String("prefix", ur.Prefix), zap.Stringer("nexthop", nh))
+	}
 }
 
 // buildHeadendEntryFrom assembles the headend entry that encapsulates

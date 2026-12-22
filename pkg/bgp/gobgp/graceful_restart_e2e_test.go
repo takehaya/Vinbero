@@ -12,7 +12,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
 	"github.com/takehaya/vinbero/pkg/bpf"
-	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -56,7 +55,7 @@ func TestE2E_GracefulRestartSweepsAfterEndOfRIB(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("locator Add: %v", err)
 	}
-	applier := apply.NewApplier(m, locs, vrfbgp.NewManager(), fib.NewKernelInjector(), "LOC1", asn, zap.NewNop(), apply.WithGracefulRestart())
+	applier := apply.NewApplier(m, locs, vrfbgp.NewManager(), noFIB{}, "LOC1", asn, zap.NewNop(), apply.WithGracefulRestart())
 	if _, err := m.GetHeadendV4("10.9.2.0/24"); err != nil {
 		t.Fatalf("the restarted applier removed an earlier trigger at construction: %v", err)
 	}

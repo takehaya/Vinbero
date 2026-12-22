@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 
 	"go.uber.org/zap"
@@ -14,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/metrics"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vinbero"
@@ -49,11 +52,17 @@ type Server struct {
 	vpnReplay    func([]bgp.Family) error   // loc-rib replay (VPN import filter changed, EVPN after the source locator); nil when BGP is off
 	logger       *zap.Logger
 	mux          *http.ServeMux
-	server       *http.Server
+
+	// lifecycleMu makes starting to listen and Shutdown exclude each other:
+	// it guards the three fields below.
+	lifecycleMu sync.Mutex
+	server      *http.Server // nil until the server listens
+	listener    net.Listener
+	stopped     bool // Shutdown was called; the server must not listen any more
 
 	// replayer runs vpnReplay and the retries; nil when BGP is off.
-	// NewServer makes it, so a Shutdown that comes before Setup (which runs
-	// on its own goroutine under StartAsync) stops it too.
+	// NewServer makes it, so a Shutdown that comes before or during Setup
+	// stops it too.
 	replayer *vpnReplayer
 
 	// Prober status surface (nil when the prober is disabled) and its
@@ -74,6 +83,24 @@ type Server struct {
 	// set over the API; nil saves nothing.
 	locatorStore   LocatorStore
 	vrfPolicyStore func(vrf.Policy) error
+	onClaimedSID   func(netip.Addr)
+
+	// Optional read-only observability sources exposed on /metrics.
+	bgpPeersSrc   metrics.BGPPeerSource
+	l3ExportSrc   metrics.L3ExportSource
+	evpnExportSrc metrics.EVPNExportSource
+
+	bgpRouteSrv *BgpRouteServer
+	bgpPeerSrv  *BgpPeerServer
+	srPolicySrv *SrPolicyServer
+	mupSrv      *MupServer
+	peerMgr     bgp.PeerManager
+}
+
+// SetOnClaimedSID registers a callback invoked when LocatorCreate binds a
+// pre-existing SID entry in sid_function_map. Call before Setup.
+func (s *Server) SetOnClaimedSID(fn func(netip.Addr)) {
+	s.onClaimedSID = fn
 }
 
 // SetRuntimeStores hands the server what saves the locators, the Ethernet
@@ -127,7 +154,43 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		}
 		s.replayer = newVPNReplayer(s.vpnReplay, tracked, s.logger)
 	}
+	s.initBGPRuntimeServers()
 	return s
+}
+
+func (s *Server) initBGPRuntimeServers() {
+	var nextHop string
+	var maxPolicies, maxMupRoutes uint32
+	if s.cfg != nil {
+		nextHop = s.cfg.BGP.Global.NextHop
+		maxPolicies = s.cfg.BGP.Global.SrPolicyMaxPolicies
+		maxMupRoutes = s.cfg.BGP.Global.MupMaxRoutes
+	}
+	var peerStore BgpPeerStore
+	if s.resMgr != nil {
+		peerStore = s.resMgr
+	}
+	s.bgpRouteSrv = NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
+	s.bgpPeerSrv = NewBgpPeerServer(s.peerMgr, peerStore, s.logger)
+	s.srPolicySrv = NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, nextHop, maxPolicies)
+	s.mupSrv = NewMupServer(s.mupAdv, nextHop, maxMupRoutes, s.vrfBgpMgr, s.locatorMgr)
+	if s.mapOps != nil && s.logger != nil {
+		s.bgpRouteSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
+		s.mupSrv.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
+	}
+	if s.resMgr != nil {
+		s.bgpRouteSrv.SetStore(s.resMgr)
+		s.srPolicySrv.SetStore(s.resMgr)
+		s.mupSrv.SetStore(s.resMgr)
+	}
+	routeMu := &sync.Mutex{}
+	s.bgpRouteSrv.SetOpMutex(routeMu)
+	s.srPolicySrv.SetOpMutex(routeMu)
+	s.mupSrv.SetOpMutex(routeMu)
+	s.mupSrv.SetConflictCheck(s.bgpRouteSrv.HasMupRoute)
+	s.bgpRouteSrv.SetMupConflictCheck(s.mupSrv.HasRoute)
+	s.srPolicySrv.SetConflictCheck(s.bgpRouteSrv.HasSrPolicy)
+	s.bgpRouteSrv.SetSrPolicyConflictCheck(s.srPolicySrv.HasAdvertisedPolicy)
 }
 
 // VrfManager returns the first-class VRF manager (ingress facet) so the daemon
@@ -166,6 +229,29 @@ func (s *Server) SetCplaneManager(m CplaneManager) {
 	s.cplaneMgr = m
 }
 
+// SetBGPMetricsSources hands the server optional read-only BGP and exporter
+// sources exposed on the Prometheus /metrics endpoint. Call before Setup.
+func (s *Server) SetBGPMetricsSources(peers metrics.BGPPeerSource, l3 metrics.L3ExportSource, evpn metrics.EVPNExportSource) {
+	s.bgpPeersSrc = peers
+	s.l3ExportSrc = l3
+	s.evpnExportSrc = evpn
+}
+
+// SetPeerManager wires the dynamic BGP peer manager for BgpPeerService.
+// Call before Setup.
+func (s *Server) SetPeerManager(mgr bgp.PeerManager) {
+	s.peerMgr = mgr
+	var peerStore BgpPeerStore
+	if s.resMgr != nil {
+		peerStore = s.resMgr
+	}
+	s.bgpPeerSrv = NewBgpPeerServer(mgr, peerStore, s.logger)
+}
+
+func (s *Server) BgpPeerServer() *BgpPeerServer {
+	return s.bgpPeerSrv
+}
+
 // pluginService returns the plugin server: the one the start built and set
 // (SetPluginServer), or one built now from the config.
 func (s *Server) pluginService() *PluginServer {
@@ -173,6 +259,20 @@ func (s *Server) pluginService() *PluginServer {
 		s.plugins = NewPluginServerFromConfig(s.cfg, s.mapOps, s.logger)
 	}
 	return s.plugins
+}
+
+// RestoreBGPRuntimeState re-installs saved local SR Policies, local MUP
+// routes, and operator BGP advertisements from the resource manager before BGP
+// neighbors connect. A no-op when no resource manager is wired.
+func (s *Server) RestoreBGPRuntimeState(ctx context.Context) error {
+	if s.resMgr == nil {
+		return nil
+	}
+	return errors.Join(
+		s.srPolicySrv.Restore(ctx, s.resMgr.RuntimeSrPolicies()),
+		s.mupSrv.Restore(ctx, s.resMgr.RuntimeMupRoutes()),
+		s.bgpRouteSrv.Restore(ctx, s.resMgr.RuntimeBgpRoutes()),
+	)
 }
 
 // SetPluginServer makes the server serve p, which the start built early to
@@ -245,36 +345,19 @@ func (s *Server) Setup() {
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))
 
-	// BgpRoute service (operator-explicit BGP advertise / withdraw). The
-	// VRF binding registry lets BgpAdvertiseMup auto-fill an empty RTs
-	// list from the binding whose RD matches the route, mirroring MupCreate.
-	bgpRouteServer := NewBgpRouteServer(s.advertiser, s.srPolicyAdv, s.evpnAdv, s.mupAdv, s.vrfBgpMgr, s.locatorMgr)
-	// BgpAdvertiseMup (and MupCreate/Update below) derive an ISD's SID
-	// Structure from the interwork SID function in the maps.
-	if s.mapOps != nil {
-		bgpRouteServer.SetSidFunctionReader(s.mapOps, s.logger.Named("bgp_route"))
-	}
-	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(bgpRouteServer)
+	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(s.bgpRouteSrv)
 	s.mux.Handle(bgpRoutePath, bgpRouteHandler)
 	s.logger.Info("Registered BgpRouteService", zap.String("path", bgpRoutePath))
 
-	// SrPolicy service (color-based steering; local CRUD + read-only view
-	// of BGP-learned policies). srPolicyCtrl is nil when BGP is disabled,
-	// in which case the RPCs return FailedPrecondition. srPolicyAdv +
-	// next_hop let a local policy with advertise=true originate into SAFI 73.
-	srPolicyServer := NewSrPolicyServer(s.srPolicyCtrl, s.srPolicyAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.SrPolicyMaxPolicies)
-	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(srPolicyServer)
+	bgpPeerPath, bgpPeerHandler := vinberov1connect.NewBgpPeerServiceHandler(s.bgpPeerSrv)
+	s.mux.Handle(bgpPeerPath, bgpPeerHandler)
+	s.logger.Info("Registered BgpPeerService", zap.String("path", bgpPeerPath))
+
+	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(s.srPolicySrv)
 	s.mux.Handle(srPolicyPath, srPolicyHandler)
 	s.logger.Info("Registered SrPolicyService", zap.String("path", srPolicyPath))
 
-	// Mup service (local BGP MUP route origination, SAFI 85). Nil mupAdv
-	// makes the RPCs return FailedPrecondition. The VRF binding registry
-	// lets MupCreate/Update auto-fill an empty RTs list from the binding
-	// whose RD matches.
-	mupServer := NewMupServer(s.mupAdv, s.cfg.BGP.Global.NextHop, s.cfg.BGP.Global.MupMaxRoutes, s.vrfBgpMgr, s.locatorMgr)
-	if s.mapOps != nil {
-		mupServer.SetSidFunctionReader(s.mapOps, s.logger.Named("mup"))
-	}
+	mupServer := s.mupSrv
 	proberServer := NewProberServer(s.proberSrc, s.proberIntervalMs, s.proberMultiplier)
 	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer)
 	s.mux.Handle(proberPath, proberHandler)
@@ -292,6 +375,9 @@ func (s *Server) Setup() {
 	sidFunctionServer := NewSidFunctionServer(s.mapOps, pluginServer, s.locatorMgr, s.logger.Named("sid_function"))
 	if s.locatorStore != nil {
 		sidFunctionServer.SetLocatorStore(s.locatorStore)
+	}
+	if s.onClaimedSID != nil {
+		sidFunctionServer.SetOnClaimedSID(s.onClaimedSID)
 	}
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()
@@ -380,10 +466,10 @@ func (s *Server) Setup() {
 	// auto-advertise is on) the EVPN coordinator.
 	// The grant lease is the cplane manager's: VrfDelete and a plugin's decap-
 	// grant install take the same lock so a grant can never outlive its VRF.
-	// Nil when control-plane plugins are disabled: pinned grants from an
-	// earlier run can still exist then, but no install can race the delete,
-	// and the grant-reference check (which runs regardless of the lease) still
-	// refuses a delete while one is live.
+	// Nil when control-plane plugins are disabled: no install can race the
+	// delete then, and the grant-reference check (which runs regardless of the
+	// lease) still refuses a delete while a grant in this run's map is live
+	// (the grant map is not pinned).
 	var grantLease *sync.Mutex
 	if s.cplaneMgr != nil {
 		grantLease = s.cplaneMgr.EndtVRFGrantLease()
@@ -427,15 +513,85 @@ func (s *Server) Setup() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 	})
+
+	metricsHandler, _ := metrics.NewHandler(s.metricsSources(pluginServer))
+	s.mux.Handle("/metrics", metricsHandler)
+	s.logger.Info("Registered Prometheus metrics endpoint", zap.String("path", "/metrics"))
 }
 
-// Start starts the HTTP server
-func (s *Server) Start() error {
-	addr := s.cfg.InternalConfig.Server.BindAddress
-	s.server = newHTTPServer(addr, s.mux)
+func (s *Server) metricsSources(pluginServer *PluginServer) metrics.Sources {
+	src := metrics.Sources{
+		StatsEnabled: s.cfg != nil && s.cfg.Setting.EnableStats,
+		BGPPeers:     s.bgpPeersSrc,
+		L3Export:     s.l3ExportSrc,
+		EVPNExport:   s.evpnExportSrc,
+		Prober:       s.proberSrc,
+		Cplane:       s.cplaneMgr,
+	}
+	if pluginServer != nil {
+		src.Plugins = pluginServer
+	}
+	if s.mapOps != nil {
+		src.Dataplane = s.mapOps
+	}
+	return src
+}
 
-	s.logger.Info("Starting Connect RPC server", zap.String("address", addr))
-	return s.server.ListenAndServe()
+// Start listens and serves until Shutdown, after a Setup by the caller. Like http.Server.ListenAndServe it
+// always returns an error, http.ErrServerClosed after Shutdown. After any other
+// error Shutdown still has to end the retries Setup wired.
+func (s *Server) Start() error {
+	srv, ln, err := s.listen()
+	if err != nil {
+		return err
+	}
+	return srv.Serve(ln)
+}
+
+// listen opens the listener, unless Shutdown came first
+// (http.ErrServerClosed) or the server was started before.
+func (s *Server) listen() (*http.Server, net.Listener, error) {
+	srv, ln, err := s.openListener()
+	if err != nil {
+		return nil, nil, err
+	}
+	s.logger.Info("Connect RPC server is listening", zap.Stringer("address", ln.Addr()))
+	return srv, ln, nil
+}
+
+func (s *Server) openListener() (*http.Server, net.Listener, error) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.stopped {
+		return nil, nil, http.ErrServerClosed
+	}
+	if s.server != nil {
+		return nil, nil, errors.New("the RPC server was already started")
+	}
+	addr := s.cfg.InternalConfig.Server.BindAddress
+	if addr == "" {
+		addr = ":http" // as http.Server does; net.Listen would pick a port
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.server, s.listener = newHTTPServer(addr, s.mux), &onceCloseListener{Listener: ln}
+	return s.server, s.listener, nil
+}
+
+// onceCloseListener makes every Close wait until the socket is closed. A
+// second Close of a net.Listener returns at once, also while the first is
+// still closing it.
+type onceCloseListener struct {
+	net.Listener
+	once sync.Once
+	err  error
+}
+
+func (l *onceCloseListener) Close() error {
+	l.once.Do(func() { l.err = l.Listener.Close() })
+	return l.err
 }
 
 // newHTTPServer serves HTTP/1.1 and HTTP/2 without TLS. gRPC clients use
@@ -448,22 +604,41 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 }
 
 // Shutdown gracefully shuts down the server, and ends the retries of failed
-// writes.
+// writes. Once it returns, also with an error, the server does not listen, and
+// a start that has not reached its listen yet fails with http.ErrServerClosed.
+// Connections still open when ctx ends are closed, so no new call arrives on
+// them; a call already running is not waited for.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.replayer != nil {
 		s.replayer.stop()
 	}
-	if s.server == nil {
+	s.lifecycleMu.Lock()
+	s.stopped = true
+	srv, ln := s.server, s.listener
+	s.lifecycleMu.Unlock()
+	if srv == nil {
 		return nil
 	}
 	s.logger.Info("Shutting down Connect RPC server")
-	return s.server.Shutdown(ctx)
+	err := srv.Shutdown(ctx)
+	// srv closes only a listener that Serve has taken over. Serve refuses
+	// one it gets from now on, but until then it would stay open.
+	_ = ln.Close()
+	if err != nil {
+		_ = srv.Close()
+	}
+	return err
 }
 
-// ListenAndServe is a convenience method that sets up and starts the server
+// ListenAndServe listens, sets the server up and serves until Shutdown. Its
+// error is that of Start.
 func (s *Server) ListenAndServe() error {
+	srv, ln, err := s.listen()
+	if err != nil {
+		return err
+	}
 	s.Setup()
-	return s.Start()
+	return srv.Serve(ln)
 }
 
 // Mux returns the underlying http.ServeMux for custom handler registration
@@ -471,24 +646,23 @@ func (s *Server) Mux() *http.ServeMux {
 	return s.mux
 }
 
-// StartAsync starts the server in a goroutine and returns any startup errors via channel
+// StartAsync listens, sets the server up, and serves in the background. It
+// listens first, so when it returns an error (the address cannot be listened
+// on, or http.ErrServerClosed after Shutdown) Setup has wired nothing that
+// would have to be undone. Connections that arrive during Setup wait for it. A
+// server that stops serving later for any reason but Shutdown logs the error.
 func (s *Server) StartAsync() error {
-	errCh := make(chan error, 1)
-	go func() {
-		s.Setup()
-		if err := s.Start(); err != nil && err != http.ErrServerClosed {
-			errCh <- fmt.Errorf("server error: %w", err)
-		}
-		close(errCh)
-	}()
-
-	// Give the server a moment to start and check for immediate errors
-	select {
-	case err := <-errCh:
+	srv, ln, err := s.listen()
+	if err != nil {
 		return err
-	default:
-		return nil
 	}
+	s.Setup()
+	go func() {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error("Connect RPC server stopped serving; it accepts no new connection until the daemon restarts", zap.Error(err))
+		}
+	}()
+	return nil
 }
 
 // vrfPortCheck returns the check a SID add runs: one read of the links,

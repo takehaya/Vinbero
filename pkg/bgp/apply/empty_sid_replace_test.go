@@ -196,30 +196,29 @@ func TestApplier_EVPNRT3UnusableUpdateReplaces(t *testing.T) {
 	}
 }
 
-// An unusable claim from a DIFFERENT PE (next hop) must not clear the
-// entry the original PE's route still backs -- teardown is confined to
-// the PE that taught us the state.
-func TestApplier_EVPNRT2UnusableFromOtherPEKeepsEntry(t *testing.T) {
+// An unusable claim from a DIFFERENT neighbor must not clear the entry the
+// original neighbor's route still backs -- teardown is confined to the path
+// the claim replaces.
+func TestApplier_EVPNRT2UnusableFromOtherNeighborKeepsEntry(t *testing.T) {
 	const mac = "aa:bb:cc:00:00:01"
 	a, fh := evpnApplier(t)
 	installed := rt2(mac, "fd00:2:2:d2::")
 	installed.NextHop = "2001:db8::a"
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: installed})
+	a.Apply(evpnFrom(evpnPeerA, installed))
 	if _, ok := fh.fdb[fdbKey{100, mac}]; !ok {
 		t.Fatal("RT2 was not installed")
 	}
 
 	other := rt2(mac, "")
 	other.NextHop = "2001:db8::b"
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: other})
+	a.Apply(evpnFrom(evpnPeerB, other))
 	if _, ok := fh.fdb[fdbKey{100, mac}]; !ok {
-		t.Error("unusable claim from another PE cleared the tracked entry")
+		t.Error("unusable claim from another neighbor cleared the tracked entry")
 	}
 }
 
-// A next-hop move with an unchanged SID refreshes the RT3 ledger's PE, so
-// a later unusable UPDATE from the current PE still tears the flood peer
-// down.
+// After a next-hop move with an unchanged SID, a later unusable UPDATE still
+// tears the flood peer down.
 func TestApplier_EVPNRT3NextHopMoveThenUnusableReplaces(t *testing.T) {
 	a, fh := evpnApplier(t)
 	first := rt3("fd00:2:2:24::")
@@ -319,21 +318,21 @@ func TestApplyMUP_SessionUnusableOwnSIDUpdateReplaces(t *testing.T) {
 	})
 }
 
-// The RT3 counterpart of the other-PE guard: an unusable claim from a
-// different PE must not clear the flood peer the original PE still backs.
-func TestApplier_EVPNRT3UnusableFromOtherPEKeepsPeer(t *testing.T) {
+// The RT3 counterpart: an unusable claim from a different neighbor must not
+// clear the flood peer the original neighbor's route still backs.
+func TestApplier_EVPNRT3UnusableFromOtherNeighborKeepsPeer(t *testing.T) {
 	a, fh := evpnApplier(t)
 	installed := rt3("fd00:2:2:24::")
 	installed.NextHop = "2001:db8::a"
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: installed})
+	a.Apply(evpnFrom(evpnPeerA, installed))
 	if len(fh.bdPeers) != 1 {
 		t.Fatal("RT3 was not installed")
 	}
 
 	other := rt3("")
 	other.NextHop = "2001:db8::b"
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: other})
+	a.Apply(evpnFrom(evpnPeerB, other))
 	if len(fh.bdPeers) != 1 {
-		t.Error("unusable claim from another PE cleared the flood peer")
+		t.Error("unusable claim from another neighbor cleared the flood peer")
 	}
 }

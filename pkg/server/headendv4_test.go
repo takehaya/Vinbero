@@ -15,7 +15,7 @@ import (
 func TestHeadendv4ArgsOffsetByMode(t *testing.T) {
 	const (
 		encaps    = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS
-		insert    = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT
+		encapsRed = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED
 		gtp4d     = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D
 		gtp4dTEID = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID
 	)
@@ -30,7 +30,7 @@ func TestHeadendv4ArgsOffsetByMode(t *testing.T) {
 		{"H_ENCAPS 15", encaps, 15, ""},
 		{"H_ENCAPS 16", encaps, 16, "args_offset must be 0-15"},
 		{"H_ENCAPS 263", encaps, 263, "args_offset must be 0-15"},
-		{"H_INSERT 8", insert, 8, ""},
+		{"H_ENCAPS_RED 8", encapsRed, 8, ""},
 		{"H_M_GTP4_D_TEID 12", gtp4dTEID, 12, ""},
 		{"H_M_GTP4_D 7", gtp4d, 7, ""},
 		{"H_M_GTP4_D 8", gtp4d, 8, "args_offset must be 0-7"},
