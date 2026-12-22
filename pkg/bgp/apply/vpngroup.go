@@ -468,8 +468,8 @@ func groupFingerprint(ms []*vpnPath, src [16]byte) []string {
 // alone. A route received while the source locator was missing is tracked
 // but not written, and nothing else would deliver it again; one written
 // earlier takes the locator's new prefix if it changed, and so do the EVPN
-// peers and aliasing groups (an EVPN route that could not be written is not
-// tracked, so the caller replays the EVPN loc-rib for those); a write or
+// peers and aliasing groups (an EVPN route that waited for the locator is not
+// retried here, so the caller replays the EVPN loc-rib for those); a write or
 // removal that failed is retried, including the kernel routes of pending
 // unicast prefixes (unicastHeld). Without the source locator the work that
 // needs no source still runs: removals, dissolves, GTP4-embed downlinks and
@@ -509,6 +509,7 @@ func (a *Applier) ReconcileTracked() error {
 
 	a.evpnMu.Lock()
 	evpnFailed = a.reconcileEVPNSource()
+	evpnFailed += a.retryEVPNRoutes()
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 

@@ -315,32 +315,17 @@ type ReplayScope func(deliver func() error) error
 // then ReconcileTracked writes what is still not in the data plane.
 //
 // The error says what a retry needs. A *TrackedWriteError (from
-// ReconcileTracked) needs only another tracked pass. An
-// *UnwrittenRoutesError needs another replay of its family: an EVPN route
-// is tracked only once it is written, so one whose first write failed in
-// this replay is delivered again by nothing else. Any other error is the
+// ReconcileTracked) needs only another tracked pass. Any other error is the
 // replay's own (reading the loc-rib failed) and needs the whole replay.
 func (a *Applier) ReplayAndReconcile(replay func(scope ReplayScope) error) error {
-	unwritten := 0
 	scope := func(deliver func() error) error {
-		a.evpnMu.Lock()
-		a.evpn.replayUnwritten = &unwritten
-		a.evpnMu.Unlock()
 		a.replaying.Store(true)
-		defer func() {
-			a.replaying.Store(false)
-			a.evpnMu.Lock()
-			a.evpn.replayUnwritten = nil
-			a.evpnMu.Unlock()
-		}()
+		defer a.replaying.Store(false)
 		return deliver()
 	}
 	var errs []error
 	if err := a.QuietVPNDenials(func() error { return replay(scope) }); err != nil {
 		errs = append(errs, err)
-	}
-	if unwritten > 0 {
-		errs = append(errs, &UnwrittenRoutesError{Family: bgp.FamilyEVPN, Routes: unwritten})
 	}
 	if err := a.ReconcileTracked(); err != nil {
 		errs = append(errs, err)

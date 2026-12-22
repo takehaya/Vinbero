@@ -59,7 +59,7 @@ flowchart LR
 - encap entry の生成: 一致した経路を H.Encaps の headend エントリ (segments = [service SID]) に変換し、{vrf_id, prefix} を鍵にした eBPF の LPM trie (headend map) へ、import RT が一致したすべての VRF の vrf_id で書きます。1 つの経路を複数の VRF が import すれば、それぞれの VRF に入ります。宛先は {VRF, family, prefix} ごとに 1 つの ECMP group を持ち、同じ VRF に入る別の PE (RD) の path だけが同じ group にまとまります。VRF の決定は RT だけで行い、RD は path を区別するためだけに使います。その family を RT 付きで宣言する binding が無い間は default-allow で、vrf_id 0 (global VRF) に書きます。書き込みには owner tag を付け、後で同じ owner の経路だけを正確に withdraw できるようにします。withdraw は RT を運ばないので、applier は path ごとに入れた VRF を記録しておき、記録したすべての VRF から外します。data plane は入口の AC が分類した VRF の entry だけを引くので、tenant の CE の口はその VRF の access circuit にします ([vrf.md](vrf.md#access-circuit-の無い-binding))。
 - encap source: outer の送信元 IPv6 は、設定したローカル locator の prefix から取ります。`vbctl locator create` で登録した locator も state file に保存し、再起動では binding の適用と BGP session の起動より前に戻すので、`bgp.global.source_locator` と binding の `default_locator` は最初に届いた経路と最初の auto-advertise から解決できます ([persistence.md](persistence.md#locator))。auto-advertise の service SID (End.DT4 / DT6 / DT2 / DT2M) は state file の `service_sids` に保存し、再起動でも同じ VRF / bridge domain と locator で再利用します ([persistence.md](persistence.md#auto-advertise-の-service-sid))。
 
-BGP の UPDATE は属性全体の暗黙の置換なので、applier は追跡済み NLRI の再広告が使えない内容になったときも withdraw と同じ撤去を行います。service SID が使えなくなった再広告 (空のほか、全ゼロの `::` のような routable でない値。decode 時の検証で不正と判定された場合を含む) は、L3VPN の headend エントリ、EVPN RT2 の FDB / bd_peer、RT3 の flood bd_peer、per-EVI A-D の aliasing 寄与、MUP ISD/DSD の discovery とその解決先のセッションを撤去してから読み飛ばします。EVPN RT2/RT3 の撤去は、その状態を教えた PE (next hop) からの再広告に限定します (per-EVI A-D は NLRI 単位で撤去します)。RT がどの import filter にも一致しなくなった再広告の撤去は、filter を持つ経路種別、つまり L3VPN、EVPN RT2/RT3 と per-EVI A-D (bridge-domain binding 不一致)、MUP の session route (T1ST/T2ST) に適用します。MUP の discovery route (ISD/DSD) は cross-VRF 解決のため import-RT filter を意図的に迂回するので、RT 不一致による撤去はありません。
+BGP の UPDATE は属性全体の暗黙の置換なので、applier は追跡済み NLRI の再広告が使えない内容になったときも withdraw と同じ撤去を行います。service SID が使えなくなった再広告 (空のほか、全ゼロの `::` のような routable でない値。decode 時の検証で不正と判定された場合を含む) は、L3VPN の headend エントリ、EVPN RT2 の FDB / bd_peer、RT3 の flood bd_peer、per-EVI A-D の aliasing 寄与、MUP ISD/DSD の discovery とその解決先のセッションを撤去してから読み飛ばします。EVPN の RT1/RT2/RT3 では、再広告が置き換えるのは同じ neighbor から受けた前の経路だけです。next hop が前と違っていても置き換え、ほかの neighbor から受けた経路があればそれに切り替えます (後述の「EVPN の経路を複数の neighbor から受けた場合」)。RT がどの import filter にも一致しなくなった再広告の撤去は、filter を持つ経路種別、つまり L3VPN、EVPN RT2/RT3 と per-EVI A-D (bridge-domain binding 不一致)、MUP の session route (T1ST/T2ST) に適用します。MUP の discovery route (ISD/DSD) は cross-VRF 解決のため import-RT filter を意図的に迂回するので、RT 不一致による撤去はありません。
 
 ```mermaid
 flowchart LR
@@ -109,7 +109,7 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
   - graceful restart で、前回の起動が経路を残した prefix を受け直したものの、掃除の時点までに書き込めていなかった場合。
 
   書き直し待ちは、書き込みか撤去が成功するまで続きます。再試行の log に出す失敗の数には、書き直し待ちの prefix も入ります。書き直し待ちでない prefix で、kernel に経路が無いときの書き込みや、kernel に書き込み済みの経路と next hop が同じ経路の書き込みに失敗しても、再試行しません。次にその prefix の経路が届いたときに書き込みます。
-- EVPN の経路は書き込めるまで追跡しないので、受け取り直しの中で最初の書き込みに失敗した EVPN の経路は、EVPN の loc-rib の受け取り直しをもう一度行います。数えるのは、その受け取り直しが配った経路の失敗だけです。受け取り直しの間は受信経路の配送を止めているので、受信経路の失敗や別の処理の失敗は混ざらず、VPN だけの受け取り直しが EVPN の失敗で繰り返されることもありません。受け取り直しの外で最初の書き込みに失敗した EVPN の経路は、再試行しません。
+- EVPN の RT2 と RT3 は、設置、切り替え、撤去のどれに失敗しても、追跡している状態を書き直す処理の中でやり直します。gobgp は次の更新を送らないためです。撤去できていない bd_peer は index を確保したままにし、同じ SID の経路がまた届けば書き直して使います。
 - loc-rib を読めなかった場合は、その受け取り直し全体をもう一度行います。
 
 再試行の間隔は 1 秒から倍々に延ばし、最大 30 秒です。再試行は 1 回の失敗につき 6 回まで (1、2、4、8、16、30 秒後で、合わせて約 1 分) で、受信経路の処理で失敗した書き込みや撤去は、その前に待たずに 1 回やり直します。それでも失敗する場合は、まだ失敗している書き込みの数を error で 1 行だけ log に出して、いったん止めます。flood の list が上限に達した bridge domain、別の owner が持つエントリ、満杯の map のように、待っても直らない失敗で loc-rib を読み続けないためです。新しい要求 (binding の変更、locator の登録) は、再試行の待ち時間を待たずにすぐ実行し、待っていた再試行もそこに含め、回数と間隔を最初から数え直します。受信経路の処理で書き込みに失敗したことによる要求は、数え直しません。再試行が続いている間はその次の再試行に含め、待ち時間と回数はそのまま数えます。再試行が止まった後は 5 分間、失敗による要求をすぐには実行しません。失敗し続ける書き込みが、受信経路の更新のたびに再試行をやり直すことがないようにするためです。追跡している状態の失敗が残っているか、この 5 分の間に新しく失敗したときは、5 分たった時点で、追跡している状態を書き直す処理を再試行します。withdraw された経路のように、次の更新が届かないものも、ここで撤去し直します。binding の変更や locator の登録があれば、5 分を待たずに再試行します。
@@ -278,6 +278,10 @@ flowchart LR
 2. RT で取り込み先の VRF を決め、その VRF の bridge facet から bd を得る。経路の RT が binding の import RT に一致し、かつ binding の VRF に bridge facet が付いているときだけ取り込みます (facet の無い binding は fail-closed で match しません)。
 3. service SID へ向ける install にする。RT2 なら相手の End.DT2U SID を segment に持つ bd_peer を作り、`fdb_map[bd, MAC]` をその peer へ向けます。以後その MAC 宛ての L2 フレームは XDP headend が SID へ H.Encaps.L2 します。RT3 なら相手の End.DT2M SID への flood 用 bd_peer を作り、BUM をそこへ複製します。
 
+RT2 の台帳の鍵は NLRI の鍵と同じ `{RD, Ethernet Tag, MAC, IP}` です。MAC だけの RT2 と、同じ MAC に host の IP を付けた RT2 は別の経路として数え、片方が withdraw されても、もう片方があれば `fdb_map[bd, MAC]` を残します。`fdb_map[bd, MAC]` は、その MAC の行き先を変える広告が最後に届いた経路のものです。別の経路が withdraw されても、エントリは書き換えません。その経路が withdraw されたときは、残りの経路のうち、広告が最後に届いたもので書き直します。
+
+RT3 の台帳の鍵は `{RD, Ethernet Tag, originating router の IP}` です。複数の PE が同じ RD を使っていても、flood 用 bd_peer は PE ごとに持ちます。同じ bd で同じ End.DT2M SID を指す RT3 が複数あるときは、1 つの flood 用 bd_peer を共有し、最後の RT3 が消えたときに撤去します。PE が originating router の IP を変えて広告し直し、前の経路が残っていても、BUM は 1 部だけ複製します。
+
 RT と VRF の対応は config か RPC で事前に登録し、bd はその VRF の bridge facet (vrf bridge-attach) が唯一の出所です。import 面がそろう前に届いて drop された route は、VrfBridgeAttach / vrf-bgp bind が面を広げた時点で gobgp loc-rib の snapshot から再適用されます (自 node が広告した route は local-origin として skip)。広報方向も同じ data model で、ローカルの顧客 MAC を End.DT2U SID 付きで RT2、flood 宛先を End.DT2M SID 付きで RT3 として出します。
 
 ```mermaid
@@ -300,6 +304,16 @@ flowchart LR
     FDB --> DP
     MC --> DP
 ```
+
+### EVPN の経路を複数の neighbor から受けた場合
+
+route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。RT2 と RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。RT1 は選ばずに、すべての経路を数えます。per-ES の経路がどれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱い、per-EVI の経路が指す PE のうち接続しているものを aliasing の member にします。RT4 も neighbor ごとに数えます。
+
+- 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
+- 選んだ経路が withdraw されると、残りの経路へ切り替えます。切り替えでは、新しい bd_peer を用意し、RT2 なら FDB エントリを書き換えてから、古い bd_peer を外します。bd_peer の index が満杯のときなど、選んだ経路の bd_peer を用意できない間は、次の順の経路を使います。どの経路も用意できなければ、古い bd_peer を外して index を空けてからもう一度試します。ただし、RT2 の経路が古い bd_peer と同じ SID を指していて、その bd_peer の書き直しに失敗したときは、古い状態を残し、追跡している状態を書き直す処理でやり直します。古い bd_peer を外すと、作り直しに source locator が要り、locator が無い間は MAC を失うためです。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。
+- 使えない内容 (RT がどの binding にも一致しない、SID が使えないなど) の経路は覚えません。その neighbor から受けた前の経路も捨てます。import 面が広がったときは、loc-rib の snapshot からすべての経路を受け直します。
+- 同じ MAC の RT2 が複数の NLRI にあるときの順番は、広告が届いた順で決まり、書き込めた順や、失敗してやり直した順では変わりません。import の変更で bridge domain が変わっても、順番は引き継ぎます。最後の広告が別の bridge domain 向けだった経路は、別の path で残った bridge domain では、ほかのどの経路よりも後ろに並びます。その経路が FDB エントリを持っている間も、その bridge domain 向けに広告された経路が書き込まれれば、エントリはそれらのうち順番が最後の経路へ移ります。MAC Mobility の sequence number は見ません。選び直しただけのときや、同じ内容の経路が別の neighbor から届いただけのときは、別の NLRI の経路が書いた `fdb_map[bd, MAC]` を書き換えません。選ばれていない neighbor の経路は、RT が変わって別の bridge domain を指しても、順番も bridge domain も変えません。host が別の PE へ移った後に、移動元の PE の経路が neighbor の間で切り替わっても、MAC は移動先を指したままです。
+- per-ES A-D の mass withdraw は、その PE と segment を指す per-ES の経路が、RD と neighbor を問わず 1 本も無くなったときに働きます。PE が戻るまで、その PE と segment を指す RT2 の経路は、選ばれていなかったものも含めて使いません。詳細は [ecmp.md](./ecmp.md) の mass withdraw の節を参照してください。
 
 ### multi-homing (RT4 / DF election / split-horizon)
 

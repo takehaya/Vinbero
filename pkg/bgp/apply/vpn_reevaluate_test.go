@@ -549,9 +549,9 @@ func TestVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	}
 }
 
-// An EVPN route is not tracked until it is written, so a write that fails
-// during the replay the locator registration requests is seen only by that
-// replay. The replay must report it, so the replayer retries.
+// The same for an EVPN route, whose write fails in the replay that the locator
+// registration runs. Its path is recorded, so the tracked pass writes it and
+// the loc-rib is not read again.
 func TestEVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	l := newVPNLab(t)
 	if _, err := l.bindings.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 5}); err != nil {
@@ -570,10 +570,11 @@ func TestEVPNSourceLocatorWriteFailureConverges(t *testing.T) {
 	// The replay's bd_peer write fails once.
 	l.dp.FailBdPeerWrites(1)
 	l.createLocator("fd00:200::/48")
-	// Without a retry no further replay runs, and this times out.
-	l.replayed()
-	if !l.dp.HasFdb(100, "aa:bb:cc:00:00:01") {
-		t.Fatal("RT2 not written after the retry")
+	l.eventually("RT2 written after the retry", func() bool { return l.dp.HasFdb(100, "aa:bb:cc:00:00:01") })
+	select {
+	case <-l.rib.done:
+		t.Error("a failed EVPN write replayed the loc-rib")
+	default:
 	}
 }
 

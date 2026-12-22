@@ -168,8 +168,8 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 // decodeEVPNMulticast decodes an RT3 Inclusive Multicast Ethernet Tag route
 // (RFC 7432 §7.3). The End.DT2M flood SID rides in the Prefix-SID L2 Service
 // TLV (RFC 9252 §6.3); any transposition offset is carried in the PMSI Tunnel
-// label rather than an NLRI label. RD / Ethernet Tag identify the flood peer;
-// the originating router IP arrives as the next hop.
+// label rather than an NLRI label. RD, Ethernet Tag and originating router IP
+// (IPAddr) identify the route.
 func decodeEVPNMulticast(p *apiutil.Path, rt *gobgppkt.EVPNMulticastEthernetTagRoute) *bgp.EVPNRoute {
 	r := &bgp.EVPNRoute{
 		Type:        bgp.EVPNRouteTypeInclusiveMulticast,
