@@ -310,7 +310,9 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 | プレーン整数 | `42` または `"0x2a"` | native endian |
 | `__u8[N]` 配列 | `"aabbccdd..."` (hex 短縮) or `[0xaa, 0xbb, ...]` | そのままバイト列 |
 
-BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使えます。`plugin_aux_raw` / `plugin_aux_json` / `plugin_aux_index` は 3-way mutually exclusive。
+BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使えます。`plugin_aux_raw` / `plugin_aux_json` / `plugin_aux_index` は 3-way mutually exclusive で、どれも plugin の slot (32..63) の action でだけ受け付けます。
+
+`SidFunctionGet` と `SidFunctionList` は、SID の aux の index を誰の所有かによらず出力専用の `aux_index` で返します。`plugin_aux_index` を返すのは、その SID の plugin の slot が所有する index (`PluginAuxAlloc` が返したもの) のときだけです。`plugin_aux_raw` / `plugin_aux_json` から daemon が割り当てた aux は、index を作成に渡しても所有者の検査で失敗するので、中身を `plugin_aux_raw` で返します (JSON で渡したものも bytes で返ります。渡した長さは記録していないので末尾の 0 の byte は省き、少なくとも 1 byte は返します)。どちらの場合も、この API で作った SID なら Get の結果をそのまま作成に渡せます (control-plane plugin が所有する SID は、これまでどおり所有者の検査で拒否します)。保留中の address では、元の作成が JSON か末尾に 0 の byte を持つ bytes だったとき、Get の結果は別の要求として扱います。
 
 ### 独立 aux のライフサイクル (`vbctl plugin aux`)
 

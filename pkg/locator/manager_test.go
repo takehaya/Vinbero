@@ -3,6 +3,8 @@ package locator
 import (
 	"errors"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -229,6 +231,37 @@ func TestAddMasksHostBits(t *testing.T) {
 		Behavior: BehaviorUSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
 	}); !errors.Is(err, ErrLocatorPrefixInUse) {
 		t.Errorf("Add with same masked prefix: err = %v, want ErrLocatorPrefixInUse", err)
+	}
+}
+
+// A refused delete names the SIDs still bound to the locator (the first
+// five in address order) and how many more there are.
+func TestManager_DeleteRefusalListsTheBindings(t *testing.T) {
+	m := NewManager()
+	loc := makeClassic48(t)
+	if err := m.Add(&loc); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	var sids []netip.Addr
+	for range 7 {
+		sid, _, err := m.AllocateSID("LOC1", nil)
+		if err != nil {
+			t.Fatalf("alloc: %v", err)
+		}
+		sids = append(sids, sid)
+	}
+	slices.SortFunc(sids, netip.Addr.Compare)
+	err := m.Delete("LOC1", false)
+	if !errors.Is(err, ErrLocatorInUse) {
+		t.Fatalf("Delete in-use: got %v, want ErrLocatorInUse", err)
+	}
+	for _, sid := range sids[:5] {
+		if !strings.Contains(err.Error(), sid.String()) {
+			t.Errorf("refusal %q does not name %s", err, sid)
+		}
+	}
+	if strings.Contains(err.Error(), sids[5].String()) || !strings.Contains(err.Error(), "and 2 more") {
+		t.Errorf("refusal %q, want five SIDs and \"and 2 more\"", err)
 	}
 }
 

@@ -103,6 +103,16 @@ func TestValidate_EdgeCaseErrors(t *testing.T) {
 		{"ipv4-prefix", makeClassic48, func(l *Locator) {
 			l.Prefix = netip.MustParsePrefix("10.0.0.0/8")
 		}, "locator: invalid definition: prefix must be a valid IPv6 prefix"},
+		{"ipv4-mapped-prefix", makeClassic48, func(l *Locator) {
+			l.Prefix = netip.MustParsePrefix("::ffff:10.0.0.0/120")
+			l.BlockLen, l.NodeLen = 104, 16
+			l.FunctionLen, l.ArgumentLen = 8, 0
+			l.FunctionAutoStart, l.FunctionAutoEnd = 1, 9
+		}, "locator: invalid definition: prefix ::ffff:10.0.0.0/120 would give IPv4-mapped SIDs"},
+		{"prefix-covering-ipv4-mapped", makeClassic48, func(l *Locator) {
+			l.Prefix = netip.MustParsePrefix("::/80")
+			l.BlockLen, l.NodeLen, l.ArgumentLen = 64, 16, 32
+		}, "locator: invalid definition: prefix ::/80 would give IPv4-mapped SIDs"},
 		{"classic-zero-function-len", makeClassic48, func(l *Locator) {
 			l.FunctionLen = 0
 			l.ArgumentLen = 80

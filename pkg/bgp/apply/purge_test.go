@@ -121,3 +121,33 @@ func TestPurgeBuiltinHeadends(t *testing.T) {
 		t.Fatal("a failed removal must be reported")
 	}
 }
+
+// The ASN of every owner a BGP applier writes is read back from the tag, so
+// the boot can find the entries of an ASN it is no longer configured with.
+// No other owner names an ASN.
+func TestBuiltinOwnerASN(t *testing.T) {
+	for _, c := range []struct {
+		owner bpf.OwnerTag
+		asn   uint32
+		ok    bool
+	}{
+		{bpf.OwnerBGPVPN(65000, ""), 65000, true},
+		{bpf.OwnerBGPMUP(4200000000, "65000:7"), 4200000000, true},
+		{bpf.OwnerBGPMUPGate(1), 1, true},
+		{bpf.OwnerBGPEVPN(65001), 65001, true},
+		{bpf.OwnerBGPVPNGroup(65002), 65002, true},
+		{bpf.OwnerBGPEVPNGroup(65003), 65003, true},
+		{bpf.OwnerRPC, 0, false},
+		{bpf.OwnerBuiltin, 0, false},
+		{"builtin:v1:mup-gate", 0, false},
+		{bpf.OwnerPluginBundle("asn=65000"), 0, false},
+		{"bgp:v1:asn=65000", 0, false},
+		{"bgp:v1:asn=4294967296:evpn", 0, false},
+		{"bgp:v0:asn=65000:evpn", 0, false},
+	} {
+		asn, ok := builtinOwnerASN(c.owner)
+		if asn != c.asn || ok != c.ok {
+			t.Errorf("builtinOwnerASN(%q) = %d, %v; want %d, %v", c.owner, asn, ok, c.asn, c.ok)
+		}
+	}
+}
