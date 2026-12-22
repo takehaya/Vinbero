@@ -149,15 +149,7 @@ static __always_inline int process_srv6_decap_nosrh(
     if (sid_entry_is_held(entry))
         return XDP_DROP;
 
-    // uN/uA/uT process any upper-layer protocol without an SRH (RFC 9800
-    // Sec.4.1: NEXT-C-SID applies to SRH-less packets too). Everything
-    // else keeps the reduced-encap gate: only tunnel payloads decap here.
-    if (entry->action != SRV6_LOCAL_ACTION_END_UN &&
-        entry->action != SRV6_LOCAL_ACTION_END_UA &&
-        entry->action != SRV6_LOCAL_ACTION_END_UT &&
-        entry->action != SRV6_LOCAL_ACTION_END_REPLACE &&
-        entry->action != SRV6_LOCAL_ACTION_END_X_REPLACE &&
-        nh != IPPROTO_IPIP && nh != IPPROTO_IPV6 && nh != IPPROTO_ETHERNET)
+    if (!nosrh_dispatchable(entry->action, nh))
         return XDP_PASS;
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_NOSRH, nh, entry->action) == 0)

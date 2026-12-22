@@ -174,23 +174,6 @@ static __always_inline int usid_apply_shift(struct xdp_md *ctx, __u8 *da,
     return 0;
 }
 
-static __always_inline int usid_nosrh_needs_kernel(__u8 dispatch_type,
-                                                   __u8 next_action,
-                                                   __u8 inner_proto)
-{
-    if (dispatch_type != DISPATCH_NOSRH)
-        return 0;
-    if (next_action == SRV6_LOCAL_ACTION_END_UN ||
-        next_action == SRV6_LOCAL_ACTION_END_UA ||
-        next_action == SRV6_LOCAL_ACTION_END_UT)
-        return 0;
-    if (inner_proto == IPPROTO_IPIP ||
-        inner_proto == IPPROTO_IPV6 ||
-        inner_proto == IPPROTO_ETHERNET)
-        return 0;
-    return 1;
-}
-
 static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
     struct xdp_md *ctx,
     const __u8 *da,
@@ -211,11 +194,13 @@ static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
     }
     if (next->action == entry->action && next->aux_index == entry->aux_index)
         return USID_LOOP_CONTINUE;
-    if (usid_nosrh_needs_kernel(dispatch_type, next->action, inner_proto))
+    // The no-SRH dispatcher's eligibility rule: a packet without an SRH
+    // whose payload is not a tunnel's is the kernel's to deliver, unless
+    // the SID processes any upper-layer protocol.
+    if (dispatch_type == DISPATCH_NOSRH &&
+        !nosrh_dispatchable(next->action, inner_proto))
         return USID_LOOP_PASS_KERNEL;
-    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type,
-                               inner_proto, next->action) == 0)
-        bpf_tail_call(ctx, &sid_endpoint_progs, next->action);
+    endpoint_handoff(ctx, next, l3_offset, dispatch_type, inner_proto);
     STATS_INC(STATS_USID_DROP, ctx->data_end - ctx->data);
     return USID_LOOP_DROP;
 }
@@ -340,8 +325,11 @@ static __always_inline int process_end_un_core(
                             is_ut ? aux_vrf_or_ingress_ifindex(aux, ctx)
                                   : ctx->ingress_ifindex,
                             STATS_USID_DROP);
-    if (r == USID_LOOP_PASS_KERNEL)
+    if (r == USID_LOOP_PASS_KERNEL) {
+        // The shifted DA is a local SID with nothing to do for this
+        // packet's upper-layer header (nosrh_dispatchable): the kernel's.
         return XDP_PASS;
+    }
 
     if (dispatch_type == DISPATCH_NOSRH) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&

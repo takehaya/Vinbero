@@ -35,6 +35,9 @@
                                   // l3_offset contract: L3-typed circuits carry the
                                   // real L3 offset; Ethernet-typed circuits carry 0
                                   // (the whole frame is the payload to re-encapsulate)
+// Not a dispatch: endpoint_handoff sets it when its tail call failed, so that
+// the epilogue counts no slot for the SID that did not run.
+#define DISPATCH_HANDOFF_FAILED 0xff
 
 // ========== Tail Call Context ==========
 
