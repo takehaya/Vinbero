@@ -674,7 +674,8 @@ var ErrPluginNotRegistered = errors.New("plugin is not registered")
 
 // ErrGrantHeld is a data-plane slot or a locator another plugin already
 // holds. Like a behavior claim, it is the caller's to resolve, so the RPC
-// boundary maps it to a failed-precondition code.
+// boundary maps it to a failed-precondition code. A delegation another plugin
+// holds is one too.
 var ErrGrantHeld = errors.New("scope grant is held by another plugin")
 
 // checkGrantsExclusive refuses reg's slots and locators if another
@@ -829,14 +830,41 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 		reflect.DeepEqual(old.reg.Scope, reg.Scope) && old.reg.Limits == reg.Limits
 }
 
+// InvalidRegistrationError is a registration refused for what it asks, as
+// opposed to a daemon failure or to something another plugin holds. It is
+// refused until the request, or the daemon configuration it relies on, is
+// changed, so the RPC boundary reports it as an invalid argument.
+type InvalidRegistrationError struct{ Err error }
+
+func (e *InvalidRegistrationError) Error() string { return e.Err.Error() }
+func (e *InvalidRegistrationError) Unwrap() error { return e.Err }
+
 // prepareRegistration checks a registration on its own, before anything another
 // plugin holds is looked at. What it asks for comes first and the backend that
 // would run it last: a mistake in the families, the input policy or the scope
 // is reported as that mistake also on a daemon that runs no native controllers.
 func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	if err := bpf.ValidatePluginBundleName(reg.Name); err != nil {
+		return nil, &InvalidRegistrationError{err}
+	}
+	policy, err := m.validateRegistration(reg)
+	if err != nil {
+		return nil, &InvalidRegistrationError{err}
+	}
+	// Its errors carry their own meaning: ErrNativeDisabled is the daemon's
+	// policy, the rest are wasm.ErrAdmission.
+	if err := m.validateBackend(reg); err != nil {
 		return nil, err
 	}
+	if policy != nil && m.snapshots == nil {
+		return nil, fmt.Errorf("context input API requires a snapshot source")
+	}
+	return policy, nil
+}
+
+// validateRegistration checks what a registration asks against the rules that
+// hold whatever else is registered. Every error is the caller's to fix.
+func (m *Manager) validateRegistration(reg *Registration) (*inputPolicy, error) {
 	// The demux refuses a subscription to such a family too, but only when
 	// the plugin subscribes: by then its claims are taken, it is built, and the exports
 	// of the behaviors an upgrade drops are withdrawn.
@@ -848,13 +876,13 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	if err != nil {
 		return nil, err
 	}
-	if allowed := staleAllowed(m.sidHoldTime); policy != nil && policy.stale > allowed {
-		return nil, fmt.Errorf("input: stale_seconds %d exceeds the %d s that settings.sid_hold_time_sec (%d s) covers: "+
-			"T_stale may be at most the hold minus %d s, and is always allowed up to %d s",
-			int(policy.stale.Seconds()), int(allowed.Seconds()), int(m.sidHoldTime.Seconds()),
-			int(sidHoldPropagation.Seconds()), int(defaultStale.Seconds()))
-	}
 	if policy != nil {
+		if allowed := staleAllowed(m.sidHoldTime); policy.stale > allowed {
+			return nil, fmt.Errorf("input: stale_seconds %d exceeds the %d s that settings.sid_hold_time_sec (%d s) covers: "+
+				"T_stale may be at most the hold minus %d s, and is always allowed up to %d s",
+				int(policy.stale.Seconds()), int(allowed.Seconds()), int(m.sidHoldTime.Seconds()),
+				int(sidHoldPropagation.Seconds()), int(defaultStale.Seconds()))
+		}
 		for _, c := range policy.contexts {
 			if err := checkContextDelegation(*reg, c); err != nil {
 				return nil, fmt.Errorf("input %q: %w", c.spec.Name, err)
@@ -869,12 +897,6 @@ func (m *Manager) prepareRegistration(reg *Registration) (*inputPolicy, error) {
 	// incoherent is refused instead of restored into that state.
 	if err := ScopeCoversCapabilities(reg.Capabilities, reg.Scope); err != nil {
 		return nil, err
-	}
-	if err := m.validateBackend(reg); err != nil {
-		return nil, err
-	}
-	if policy != nil && m.snapshots == nil {
-		return nil, fmt.Errorf("context input API requires a snapshot source")
 	}
 	return policy, nil
 }
@@ -1320,10 +1342,15 @@ func (m *Manager) Restore(ctx context.Context) error {
 	// reconcile.
 	regs, listErr := m.store.List()
 	for _, reg := range regs {
-		m.reserveInputDelegation(reg)
+		delegates := m.reserveInputDelegation(reg)
 		if err := m.Register(ctx, reg); err != nil {
 			m.logger.Error("could not restore a plugin from the store",
 				zap.String("plugin", reg.Name), zap.Error(err))
+			// One that is running and only could not be saved applies
+			// its routes itself.
+			if delegates && !m.isPluginLive(reg.Name) {
+				m.warnDelegationKept(reg.Name)
+			}
 			// Its behaviors are re-reserved. Register rolls its own claim
 			// back when it fails -- which is right for an operator's
 			// registration, where nothing was reserved before it -- but a
@@ -1365,10 +1392,27 @@ func (m *Manager) Restore(ctx context.Context) error {
 	for _, u := range m.store.Unloadable() {
 		m.logger.Warn("a stored plugin could not be restored; its state is left in place",
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
-		m.recordUnrestored(Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}, u.Reason)
+		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
+		// The record supplies the policy that was read when the manager was
+		// built, if the manifest can no longer be read.
+		reg = m.recordUnrestored(reg, u.Reason)
+		// Reserved when the manager was built, unless the manifest could
+		// not be read then. A plugin restored above, whose files went
+		// missing since, holds its own.
+		if !m.isPluginLive(u.Name) && m.reserveInputDelegation(reg) {
+			m.warnDelegationKept(u.Name)
+		}
 	}
 	m.logWaitingDrains()
 	return listErr
+}
+
+// warnDelegationKept logs that the routes delegated to a plugin that could not
+// be restored are still withheld from the built-in appliers.
+func (m *Manager) warnDelegationKept(name string) {
+	m.logger.Warn("keeping the MUP and EVPN routes delegated to a plugin that could not be restored away from the built-in appliers; "+
+		"they are not updated until it is restored or unregistered",
+		zap.String("plugin", name))
 }
 
 // UnrestoredPlugin is a plugin the store held that would not start.
@@ -1391,7 +1435,9 @@ type UnrestoredPlugin struct {
 	scope Scope
 }
 
-func (m *Manager) recordUnrestored(reg Registration, cause error) {
+// recordUnrestored records reg as not restored and returns it with the scope
+// and the input policy of the name's previous record where it has none.
+func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
 	if old, ok := m.unrestored[reg.Name]; ok {
@@ -1410,6 +1456,7 @@ func (m *Manager) recordUnrestored(reg Registration, cause error) {
 		Since:     time.Now(),
 		scope:     reg.Scope,
 	}
+	return reg
 }
 
 func (m *Manager) clearUnrestored(name string) {

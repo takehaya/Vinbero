@@ -1464,19 +1464,48 @@ capability が何であれ観測と log だけをする plugin として起動�
 購読する family と input policy の grant に `ipv4_unicast` を書いた登録も拒否します。
 受け付けると、plugin は届かない経路を待ち続けます。購読に書いた場合は snapshot も
 毎回失敗します。
-RPC は `INVALID_ARGUMENT` を返します。検査は claim の取得と plugin の build より前に
-行うので、拒否された upgrade は稼働中の版、claim、広告、store のどれも変えません。
+検査は claim の取得と plugin の build より前に行うので、拒否された upgrade は稼働中の
+版、claim、広告、store のどれも変えません。
 購読する family は demux も登録時に検査します。grant を検査するのはここだけです。
+
+登録を拒否した RPC の code は、誰が何を直せばよいかで分かれます。
+
+| code | 拒否の理由 |
+|---|---|
+| `INVALID_ARGUMENT` | 登録の内容の誤り。名前、family、module、plugin が受け付けない config、input policy (route target の無い grant、未知の family、範囲外の値など)、委譲に要る capability や scope の不足が当たる。内容か、それが前提とする daemon の設定を直さない限り通らない。 |
+| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録中または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。 |
+| `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
+| `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure を最後まで実行できなかった場合も含む。 |
 
 登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に
 見て、その後でほかの plugin との衝突を見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。
 `PERMISSION_DENIED` になるのは、内容の検査を通った native の登録だけです。
 
-以前の daemon が `ipv4_unicast` を含めて保存した manifest は、daemon を更新すると
-restore に失敗します。plugin は起動せず、`stats` の unrestored 枠に理由が出ます。
+### 保存した登録が今の検査を通らないとき
+
+restore も同じ検査を通します。そのため、保存した後に daemon や設定が変わると、以前は
+受け付けた登録が通らなくなることがあります。以前の daemon が `ipv4_unicast` を含めて
+保存した manifest や、設定から外した opaque family を grant に書いた manifest がそうです。
+その plugin は起動しません。`stats` の unrestored 枠と log に理由が出ます。
 behavior の claim、built-in からの委譲、pinned state、manifest は残るので、該当する
 経路が built-in に渡ることはありませんが、plugin を戻すまで更新もされません。
-戻し方は、family を書いた場所で違います。
+
+委譲は、input policy 全体を解釈できなくても保ちます。host は、どの経路を委譲したかを
+決める項目だけを読み、今の設定に無い family など、委譲に関わらない誤りを無視します。
+route target、prefix、peer の list に読めない値が 1 つでもあれば、その list では経路を
+絞り込みません。grant が無い場合や、grant に family が書かれていない場合は、委譲できる
+どの family の grant でもあり得たとみなします。
+このとき、委譲していなかった経路まで委譲とみなすことがありますが、対象は context の
+bridge domain、または VRF と MUP の経路種別に当たる経路に限ります。
+委譲とみなした経路と同じ NLRI の別の path も、VPN 以外の family の規則どおり built-in から
+外れます。
+委譲を保っている plugin は、restore の失敗時に warning で log に出します。
+manifest そのものを読めないとき (JSON の構文の誤りや、型の合わない値がある場合) は委譲の
+内容も分からないので、保てません。
+
+戻し方は、誤りの場所で違います。設定から外した opaque family が原因なら、設定に戻して
+daemon を再起動すれば、保存した登録のまま restore されます。`ipv4_unicast` が原因のときは
+次のようにします。
 
 - 購読の family だけに書いていた場合は、`--family ipv4_unicast` を外して同じ名前で
   登録し直します。それが唯一の `--family` だった場合は、代わりに必要な family を
@@ -1488,6 +1517,7 @@ behavior の claim、built-in からの委譲、pinned state、manifest は残�
   経路は `unregister` の中では built-in に渡しませんが、その後は保証しません。経路の
   更新のほか、別の plugin の `unregister` や RIB replay でも渡ります。
   購読の family にも書いていた場合は、登録し直すときにそちらも外します。
+  input policy のほかの誤りも同じ手順で直します。
 
 戻さないと決めた plugin は `unregister` か `forget` で除きます。どちらも store から
 削除できた後に claim と委譲を解放し、委譲していた経路を built-in に渡します。daemon を
