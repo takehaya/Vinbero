@@ -1,0 +1,334 @@
+# uSID uN / uA / uT and REPLACE-C-SID
+
+## Overview
+
+This document describes the data plane and control plane design of uSID with the NEXT-C-SID flavor of RFC 9800. uSID is a compression scheme that packs several SIDs into one 128-bit IPv6 address. It can shorten or omit the SRH, which reduces the MTU overhead of encapsulation.
+
+Vinbero implements three shift behaviors: uN, uA and uT. uN is the NEXT-C-SID version of End, uA that of End.X, and uT that of End.T. The SID structure is fixed to F3216. Terminal behaviors such as uDT4 have no implementation of their own: an existing End.* registered at a zero-padded /128 becomes the last uSID of a container (described later).
+
+| behavior | Corresponding classic behavior | Trigger prefix | Width consumed per execution | Forwarded to |
+|---|---|---|---|---|
+| uN | End | /48 (block + node) | 16 bits (node) | The DA after the shift, resolved in the FIB |
+| uA | End.X | /64 (block + node + function) | 32 bits (node + function) | The configured adjacency |
+| uT | End.T | /48 (block + node) | 16 bits (node) | The DA after the shift, resolved in the VRF table bound to the SID |
+
+## SID structure and terminology
+
+In RFC 9800 terms, a SID is divided into LBL (locator block), LNL (locator node), FL (function) and AL (argument). F3216 means a 32-bit LBL and 16-bit uSIDs, and Vinbero's implementation accepts only this structure.
+
+```
+             0        32       48       64                          128
+             +--------+--------+--------+---------------------------+
+uN SID       |  LBL   |  LNL   |            Argument                |
+             |fd00:aaaa| b002  |  next uSID list (rest of container)|
+             +--------+--------+--------+---------------------------+
+             |<-- trigger prefix /48 -->|
+
+             0        32       48       64                          128
+             +--------+--------+--------+---------------------------+
+uA SID       |  LBL   |  LNL   |   FL   |          Argument         |
+             |fd00:aaaa| b002  |  a003  | next uSID list            |
+             +--------+--------+--------+---------------------------+
+             |<------ trigger prefix /64 -------->|
+```
+
+A container is a list of SIDs laid out in one address, and the Argument holds the rest of the uSID list that has not been consumed yet. If the Argument is all zeros, the container ends at this node.
+
+CSID 0x0000 is a reserved value that marks the end of a container, so neither a node CSID nor a function CSID may be 0. The reservation also matters for forwarding. The uN shift zero-fills the last 2 bytes, so if function CSID 0 were allowed, the result of a shift could happen to match the /128 entry of an existing service SID. Because the allocator never hands out 0, this alias is closed by construction.
+
+## Dispatch paths
+
+uN / uA / uT work whether or not the packet has an SRH. The shift does not read the SRH, so both entry points lead into the same core function.
+
+- A packet with an SRH goes through `process_srv6_localsid`, which looks up `sid_function_map` and tail-calls the endpoint slot as `DISPATCH_LOCALSID`
+- A packet without an SRH enters at `process_srv6_decap_nosrh`. This path used to have a gate that decapsulated only when the inner protocol was IPIP / IPv6 / Ethernet. uSID carries any upper-layer protocol, so the lookup now comes first, and the gate lets the packet through when the hit entry is uN / uA / uT / REPLACE-C-SID. Reachability of the other actions does not change
+- Either entry point admits only packets that the ingress front door classified into vrf_id 0. A packet from an AC of a tenant VRF goes on to the headend lookup without looking up the SID table ("Local SIDs and ACs" in [vrf.md](vrf.md)). The built-in endpoint programs also drop a packet when the context they receive by tail call has a vrf_id other than 0, as a guard against tail calls from plugins
+
+`sid_function_map` is an LPM trie, so /48 and /64 locator prefix entries can live alongside /128 service SID entries for the ends of containers. At the terminal DA, the /128 wins by longest match, so terminal behaviors such as uDT4 work with their existing implementation.
+
+The figure below shows where tables are looked up and which branch each result decides. Boxes with round brackets are BPF maps.
+
+The tail call target is not fixed to uN / uA / uT; it is the slot of the hit entry's action. The two checks on the no-SRH path decide whether to tail-call at all, not which slot to jump to. uN / uA / uT / REPLACE-C-SID go through whatever the upper-layer protocol is, and other actions go through only for tunnel payloads, as before. Packets that enter a slot other than uN / uA / uT are outside this figure, and the existing behaviors handle them unchanged.
+
+```mermaid
+flowchart TD
+    RX["ingress packet (XDP)"] --> S1{"nexthdr = 43 and<br/>SRH type = 4?"}
+    S1 -->|yes| L1[("sid_function_map (LPM)<br/>key = DA /128")]
+    S1 -->|no| L2[("sid_function_map (LPM)<br/>key = DA /128")]
+    L1 -->|miss| PASS0["XDP_PASS"]
+    L2 -->|miss| PASS0
+    L1 -->|hit| TC
+    L2 -->|hit| G{"action is uN / uA / uT /<br/>REPLACE-C-SID?"}
+    G -->|yes| TC
+    G -->|no| GATE{"inner proto is<br/>IPIP / IPv6 / Ethernet?"}
+    GATE -->|yes| TC
+    GATE -->|no| PASS0
+    TC["tail call sid_endpoint_progs[entry->action]<br/>XDP_PASS if the slot is empty"] -->|"slot 26 / 27"| AUX[("sid_aux_map[aux_index]<br/>usid variant")]
+    TC -->|"other slots"| OTHER["existing End-family behaviors<br/>(outside this figure)"]
+    AUX -->|"block_len_bytes ≠ 4"| DROP["XDP_DROP"]
+    AUX --> ARG{"Argument = 0?"}
+    ARG -->|yes| TERM["fall through to classic End / End.X<br/>XDP_PASS if there is no SRH"]
+    ARG -->|no| HL{"hop limit ≤ 1?"}
+    HL -->|yes| DROP
+    HL -->|no| SHIFT["decrement hop limit by 1<br/>shift Argument to just after LBL"]
+    SHIFT -->|uN| RE[("sid_function_map lookup again<br/>key = DA after the shift")]
+    SHIFT -->|uA| FWD
+    RE -->|same entry| ARG
+    RE -->|another local entry| RD["re-dispatch by tail call to that slot<br/>XDP_PASS if not eligible without an SRH"]
+    RE -->|not local| FWD["bpf_fib_lookup<br/>uN: DA / uA: nexthop in aux"]
+    FWD -->|REDIRECT| OUT["bpf_redirect"]
+    FWD -->|NO_NEIGH| NN["uN: restore hop limit, XDP_PASS<br/>uA: hand to tc with the lookup result"]
+    FWD -->|blackhole / unreachable / prohibit| DROP
+```
+
+## The shift algorithm
+
+`src/endpoint/srv6_endpoint_usid.h` implements it. The steps are:
+
+1. Check whether the whole Argument is zero. uN looks at 10 bytes from byte 6, and uA at 8 bytes from byte 8.
+   1. An implementation that looks only at the next 16 bits is wrong: it takes the container for ended even when uSIDs remain after those bits
+2. If the Argument is non-zero, check the hop limit and drop the packet if it is 1 or less. N03 of RFC 9800 asks for an ICMPv6 Time Exceeded to be sent before the discard, but Vinbero does not generate ICMPv6. This difference is deliberate and matches the existing End behaviors
+3. Decrement the hop limit by 1. Following the pseudocode N02-N08 in RFC 9800 Sec.4.1.1, it is decremented once per logical hop
+4. Move the Argument left to byte 4, right after the locator block, and zero-fill the freed tail: 2 bytes for uN, 4 bytes for uA
+5. Forward with the updated DA. uN uses the DA itself as the FIB lookup key, and uA uses the nexthop in the aux
+
+All offsets are compile-time constants. `aux->usid.block_len_bytes` is not used to compute the shift width. It is a guard that turns away, at the start of the tail call, any entry registered with a structure other than F3216.
+
+### Why uN and uA shift by different widths
+
+uN shifts by 16 bits and uA by 32 bits. These are not two special cases; both follow from one rule. N05 and N06 of RFC 9800 Sec.4.1.1 say:
+
+```
+N05.   Copy DA.Argument into the bits [LBL..(LBL+AL-1)] of the
+          Destination Address.
+N06.   Set the bits [(LBL+AL)..127] of the Destination Address to
+          zero.
+```
+
+DA.Argument is bits [LBL+LNFL..127], and the Terminology section defines LNFL as the sum of the LNL and the FL of the SID. Sec.4.1.2 only replaces N08 with forwarding to the adjacency and leaves N05 and N06 as they are. The shift width is therefore the SID's LNL + FL.
+
+- uN has no Function, so it consumes LNL = 16 bits
+- uA has a Function that identifies the adjacency, so it consumes LNL + FL = 32 bits
+
+If uA shifted by 16 bits, it would forward without consuming the Function, and its own Function would be read again as the next CSID of the container. Linux kernel seg6local also consumes 32 bits with `End.X flavors next-csid lblen 32 nflen 32`, which agrees with this derivation.
+
+### Consecutive uSIDs of the same node
+
+A container may list several uSIDs of this node in a row. The DA after the shift then matches this node's prefix again, but handing the packet to the FIB does not bring it back into XDP, because it is addressed to the node itself, and it falls to the kernel. So after the shift the code looks up `sid_function_map` again and takes one of three courses.
+
+- If the lookup hits the same entry again, it keeps shifting in a loop. The limit is 5 iterations, which follows from an F3216 container holding at most 6 uSIDs
+- If it hits another local entry, it rewrites the tailcall context with that entry's action and aux and tail-calls the corresponding slot. Another uN and a terminal behavior are handled alike. If the slot is empty or writing the context fails, the packet is dropped (fail-closed)
+- Packets without an SRH are an exception. If the hit entry is none of uN / uA / uT / REPLACE-C-SID and the inner protocol is none of IPIP / IPv6 / Ethernet, the packet goes to the kernel instead of being tail-called. This is the same condition the no-SRH dispatcher uses. The built-in slots reached by the tail call also never read the upper-layer header of a packet without an SRH as an SRH. End, End.AN and End.T decapsulate with the USD flavor when the inner is IPIP / IPv6, and hand anything else to the kernel. The other built-in slots either branch on whether there is an SRH, or drop the packet unless the IPv6 Next Header is a type 4 Routing header (SRH). Packets without an SRH reach plugin slots too, so a plugin has to tell them apart by the dispatch type (`DISPATCH_NOSRH`) or check both the Next Header and the Routing Type. The SDK's `TAILCALL_PARSE_SRH` drops anything that is not an SRH
+- If the DA is none of this node's SIDs, the packet is forwarded
+
+uA has no such loop. uA forwards to an adjacency, so, as RFC 9800 Sec.4.1.2 says, when the same uA appears twice in a container, passing through the adjacency twice is the correct behavior.
+
+### Handling FIB results
+
+By this point the DA has been rewritten, so if a packet that could not be forwarded went to the kernel, a half-processed container would leak out. Blackhole, unreachable and prohibit are therefore dropped (fail-closed).
+
+Only `BPF_FIB_LKUP_RET_NO_NEIGH`, which means the neighbor is not resolved, is handled differently. In that state the route exists, and NDP has not resolved the neighbor yet. XDP cannot send a Neighbor Solicitation, so dropping here would leave the traffic down until some other traffic happened to resolve the neighbor.
+
+- uN hands the packet to the kernel. uN's FIB lookup key is the shifted DA itself, so the kernel makes the same forwarding decision again, as for classic End. Just before handing the packet over, uN adds back the 1 it took off the hop limit in this run, because `ip6_forward` decrements it again; otherwise a packet with hop limit 2 would get Time Exceeded after one logical hop. The net consumption stays at 1 per logical hop
+- uA hands the packet to tc. uA forwards to a configured adjacency, so handing the packet to the kernel would forward it along the route for the DA instead. uA writes the egress device and next hop from the lookup into the metadata and returns XDP_PASS, and `vinbero_tc_ingress` sends the packet to the adjacency with `bpf_redirect_neigh`. The kernel resolves the adjacency's neighbor, and later packets go out through the XDP redirect. The hop limit uA decremented is not restored, because a packet sent from tc does not go through the kernel forwarding path and its hop limit is not decremented again. Details are in [Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency). A packet whose lookup fails for a reason other than an unresolved neighbor, such as no route to the adjacency, is dropped
+- uT drops as well. For a packet that arrived on an interface that is not in a VRF, the kernel looks up the route according to the ingress interface's VRF membership, so it cannot reproduce a lookup in the table bound to the SID. The uT path needs NDP resolved in advance. This rule covers the fall-through at SRH termination as well as the shift path: `endpoint_fib_redirect_core` drops an unresolved lookup whose fib ifindex differs from the ingress instead of passing it to the kernel, and the inner lookup after USD decap at SL=0 also uses the bound VRF table. Classic End.T goes through the same path, so behavior with a VRF binding is the same in both
+
+### When the container ends at this node
+
+When the Argument becomes zero, processing falls through to the classic behavior. With an SRH, it calls `process_end` or `process_end_x`. Without an SRH, it is a classic End with no segment list, so per RFC 8986 Sec.4.1 the packet goes to the upper layer, that is, the kernel.
+
+This path comes in two forms. In one, no shift happened at all and the DA is the uN SID itself. In the other, the container held only this node's uSIDs, and the DA has been shifted down to the uN SID. Either way the DA the kernel sees is this node's SID, so this is the only place where a rewritten packet may be handed over. This assumes the uN SID is configured as a local address of the node. Without that, the kernel tries to route the packet by the route for the locator prefix.
+
+The USD flavor is the exception. At a container end without an SRH, if the entry's flavor is USD and the inner is an IPIP / IPv6 tunnel payload, the outer IPv6 header is stripped and the inner packet is forwarded through the FIB instead of going to the kernel. H.Encaps.Red emits no SRH for a single container, and the existing USD handling (`endpoint_handle_usd`) assumes an SRH with SL=0, so it cannot handle this form; this is the only addition. The decap helper lives on the tailcall side (`tailcall_endpoint.c`), so the core returns a sentinel (`USID_RET_USD_NOSRH`) that passes on the decision alone. For uT, the FIB lookup after decap uses the VRF table too. PSP and USP do nothing on this path, because there is no SRH to pop; at a termination with an SRH, the fall-through to classic End applies all three flavors as before. uA's USD decapsulates and forwards to the adjacency. In RFC 8986 Sec.4.16.3, USD for the End.X family forwards to adjacency J, not through a FIB lookup of the inner packet. So uA looks up the nexthop while the outer packet is still there, writes the MAC into eth (it survives the save and restore of eth around decap), and redirects after decap. If the adjacency's neighbor is unresolved, the decapsulated inner packet goes to tc along with the lookup result. If the adjacency cannot be looked up for any other reason, the packet is dropped without decap.
+
+## uT
+
+uT (RFC 9800 Sec.4.1.3) uses the same /48, the same 16-bit shift and the same loop as uN. The only difference is that the FIB lookup after the shift uses the VRF table bound to the SID. The implementation shares `process_end_un_core` with an `is_ut` literal argument, and the calling tailcall body (`tailcall_endpoint_end_ut`, slot 28) passes 1. Constant folding in `__always_inline` removes the dead branch, so no End.T code ends up in the uN slot.
+
+No new aux variant was added. uT has no nexthop, so the VRF ifindex is written into the first 4 bytes of the usid variant (the start of the nexthop for uA), and the data plane reads them through the l3vrf view. For uN those bytes are all zero, which fits the ingress fallback of `aux_vrf_or_ingress_ifindex`. This is the same kind of view aliasing as uA sharing its layout with the nexthop variant.
+
+When the Argument becomes zero, uT falls through to `process_end_t`. If the SRH still has Segments Left, it moves on to the next segment as classic End.T and looks up the VRF table. If the next segment is a local SID of this node, it hands the packet to that SID's behavior without looking up the table, as classic End.T does.
+
+RFC 9800 Sec.4.1.3 says the lookup after the shift is done in table T. Only when the shifted DA matches a local SID of this node does uT, like uN, consume it or re-dispatch it within the loop without looking up table T. This is intended. XDP cannot re-enter its own program by forwarding to itself through the FIB, so consuming within the loop is the only form that works. Besides, when the destination is a local SID of this node, the sender could hit that /128 directly without going through uT, so this shortcut is no way around VRF separation.
+
+## Terminal uSIDs (uDT4 / uDT6 / uDT46 / uDX4 / uDX6)
+
+Every `sid_function_map` lookup uses prefixlen 128, so an existing End.DT4 or similar registered at /128 for a zero-padded terminal uSID wins over the /48 of uN / uT by longest match. When the shift loop lands on another entry of this node, it hands the packet by tail call to the slot of that entry's action, so a container such as `[uN, this node's uDT4]` also completes within one node. No dedicated action or code is needed, and `examples/end-udt4/` demonstrates this by comparison with a Linux oracle. Linux seg6local cannot forward a shifted DA to a local SID of its own node (that becomes a self-forward through the FIB), so this handover within one node is verified on the Vinbero side only.
+
+## Maps and entries
+
+No new maps were added. uN / uA / uT use the existing `sid_function_map` and `sid_aux_map`.
+
+The aux is a union, and a variant for uSID was added to it.
+
+```c
+struct {
+    __u8 nexthop[16];      // uA adjacency (unused for uN)
+    __u8 block_len_bytes;  // 4 for F3216
+    __u8 _pad[3];
+} usid;
+```
+
+The nexthop sits at offset 0, so uA's fall-through can pass the aux to `process_end_x` unchanged. The variant has the same view as the existing nexthop variant, so no conversion code or extra branch is needed.
+
+`sid_aux_entry` is fixed at 256 bytes as part of the plugin ABI. Adding a variant to the union moves neither the sizeof nor the offset of any existing member, but this kind of constraint breaks silently, so `_Static_assert(sizeof(struct sid_aux_entry) == SID_AUX_PLUGIN_RAW_MAX)` pins it at compile time.
+
+## Control plane
+
+The figure shows who writes what into the tables the data plane looks up. Solid lines are writes and dashed lines are reads. Of the boxes in the figure, only `locator.Manager` is an in-memory userspace structure instead of a BPF map. It holds the allocator that prevents duplicate CSIDs, and the binding ledger.
+
+```mermaid
+flowchart LR
+    OP["operator (vinbero CLI)"] --> RPC1["SidFunctionService<br/>SidFunctionCreate"]
+    OP --> RPCD["SidFunctionService<br/>SidFunctionDelete"]
+    OP --> RPC2["LocatorService<br/>LocatorCreate"]
+
+    RPC1 --> VAL["protoToEntry<br/>validates prefix length / node CSID / function CSID<br/>nexthop / usid_block_len"]
+    VAL --> CLAIM["claimUsidFunction<br/>reserves uA's function CSID"]
+    VAL --> PUT["MapOperations.CreateSidFunction"]
+
+    RPCD --> DEL["deleteOneSidFunction<br/>checks the claim's owner, then releases it"]
+    DEL --> MGR
+    DEL --> DPUT["MapOperations.DeleteSidFunction"]
+    DPUT --> SFM
+    DEL -.->|"check the claim's owner"| SFM
+
+    RPC2 --> ADD["AddLocatorAndClaim<br/>Add and reconcile in one critical section"]
+
+    CLAIM --> MGR["locator.Manager<br/>allocator + binding ledger<br/>(in-memory)"]
+    ADD --> MGR
+    ADD -.->|"scan existing uA"| SFM
+    CLAIM -.->|"check the claim's owner"| SFM
+
+    PUT --> SFM[("sid_function_map (LPM)<br/>prefix → action + aux_index")]
+    PUT --> SAM[("sid_aux_map<br/>usid variant: nexthop + block_len_bytes")]
+    PUT --> OWN[("sid_function_owner_map<br/>aux_owner_map")]
+
+    SFM -.->|"lookup"| DP["data plane (XDP)"]
+    SAM -.->|"lookup"| DP
+```
+
+Routes from BGP go into the headend maps through the applier in `pkg/bgp/apply`. See the "BGP integration" section for details.
+
+### Locators
+
+`BehaviorUSID` in `pkg/locator` represents a uSID locator. `Validate` checks the four F3216 conditions (block 32, node 16, function 16, argument 0) and that the node CSID of the prefix is non-zero. It does not impose the condition used for classic locators that the bit lengths add up to 128. The four conditions describe the structure of the service SIDs the locator allocates, and those service SIDs do not use the Argument. The uN / uA SIDs in transit do have an Argument in the RFC 9800 sense, 128 - LBL - LNFL bits long: 80 bits for uN and 64 bits for uA.
+
+`BuildSID` and `ParseSID` handle the service uSID form, in which block + node + function come first and the rest is zero. CSID 0 is rejected on every path: `BuildSID`, `ParseSID`, and both manual and automatic allocation in the allocator.
+
+The SID Structure sub-sub-TLV passed to BGP is LBL/LNL/FL/AL = 32/16/16/0. This is the structure of the service SIDs the locator allocates, not that of uN / uA themselves. AL in RFC 9252 is the argument width the behavior actually uses, and the total does not need to be 128.
+
+### Registering SID functions
+
+uN / uA / uT, the LBS family and the REPLACE family can be registered from a `locator_ref` as well as with an explicit `trigger_prefix`. How the SID is materialized depends on the action. uN / uT / End.LBS take the uSID locator's prefix itself (/48; no function is allocated, and `locator_ref.function` is rejected). uA / End.XLBS and the REPLACE family with 32-bit C-SIDs (including the LBS aliases) mint a function CSID and make a /64 of block + node + function. An auto mint that leaves out the function digs out a different CSID on every run, so it is not idempotent; pin the function when you want an upsert. In addition, a uSID locator cannot be deleted without force while an entry whose trigger is the locator's prefix remains. That form has no allocation binding, so a guard on the SID side closes the gap. This allocation doubles as the uSID claim, so claimUsidFunction does not run for a locator_ref registration, which would allocate twice. A classic locator cannot be the locator_ref of a uSID action, because it can mint only /128 service SIDs. For the REPLACE family, `usid_block_len` is derived from the locator's block length, and a conflicting explicit value or a 16-bit `csid_len` is rejected. On delete, the existing claim-release path returns the function to the pool unchanged.
+
+Registration checks the following.
+
+- `usid_block_len` accepts only 32. It is rejected on any other action, so that the field cannot vanish silently in a round trip from Get to Create
+- The prefix length is /48 for uN and /64 for uA
+- A prefix whose node CSID is 0 is rejected. For uA, function CSID 0 is rejected too
+- A uN with a nexthop is rejected
+- uA's nexthop must be an IPv6 address. It is parsed with `netip.ParseAddr`, and IPv4 literals, IPv4-mapped notation and the unspecified address are rejected
+
+uA consumes a 16-bit function CSID, so if a uSID locator contains its prefix, the CSID is reserved in that locator's allocator. Without the reservation, the same CSID could also be allocated to a service SID, and the /128 would win over the /64 in the LPM and replace uA's terminal behavior. Such a collision raises no error at registration and shows up only as misforwarding in the data plane, which makes it hard to track down. The reservation is released when the SID is deleted and when a create is rolled back. A uA registered outside every uSID locator has nothing to collide with, so it is not reserved.
+
+### CLI
+
+```bash
+# uN
+vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN
+
+# uA
+vinbero sid create --trigger-prefix fd00:aaaa:b002:a003::/64 --action END_UA --nexthop fc00:23::1
+
+# uT (vrf_name is required and is checked to be an existing VRF device)
+vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UT --vrf-name vrf100
+
+# terminal uDT4 (zero-padded /128, no dedicated action)
+vinbero sid create --trigger-prefix fd00:aaaa:b002:d004::/128 --action END_DT4 --vrf-name vrf100
+
+# uN + USD flavor
+vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN --flavor USD
+```
+
+Use `--usid-block-len` to state the SID structure explicitly. For the NEXT-C-SID family (uN/uA/uT) the default is 32, and no other value is accepted. For the REPLACE-C-SID family (END_REPLACE / END_X_REPLACE / END_T_REPLACE) it is required and takes any byte-aligned length (`--csid-len` is 32 by default, or 16).
+
+## REPLACE-C-SID (End / End.X / End.T)
+
+The REPLACE-CSID flavor of RFC 9800 Sec.4.2 is implemented as `SRV6_LOCAL_ACTION_END_REPLACE` (29) and `END_X_REPLACE` (30). Where NEXT-C-SID shifts within the DA, REPLACE puts packed containers in the SRH segment list, and the low bits of the DA's Argument (2 bits for LNFL=32, 3 bits for 16) carry the index within the container. While walking a container, and also when crossing into the next one, the endpoint rewrites only the C-SID part of the DA (bits [LBL..LBL+LNFL-1]); crossing only resets the index to K-1. It loads the whole next 128-bit SID only when a container ends early with a zero C-SID (R06-R10), and then the next entry in the segment list is a full SID, not a packed container (R01-R21 in the RFC).
+
+- The SID structure is variable. The locator block may be any byte-aligned length. The C-SID length is 32 bits (required by the RFC) or 16 bits (optional), implemented as two compile-time constant variants and selected by `csid_len_bytes` in the aux. The block length is in the aux as well (`block_len_bytes`), and block + C-SID is at most 120 bits, to keep byte 15, the index, outside the prefix
+- The trigger prefix is block + C-SID. C-SID 0 is the reserved value for a container end, so it is rejected at registration
+- The terminal condition (S02) is "SL==0 and (Index==0 or SegList[0][Index-1]==0)", and SL==0 alone does not end processing. The last C-SID of the list may be any behavior. Because the DA's argument bits vary, that SID is registered and matched with a block + C-SID prefix rather than a /128
+- The flavor is taken from entry.Flavor as is. PSP has the two insertion points of RFC 9800 Sec.4.2.8 (a plain SL==0 after R09, and the compound condition of R20.1 after R20), and USP/USD call the existing SL=0 handlers at the S02 terminal. A bare SID without an SRH (reduced encap) is also decapsulated with USD: End(REP) forwards the inner packet through the FIB, and End.X(REP) forwards it to the adjacency as uA does
+- Forwarding uses `usid_forward`, as uN does. End(REP) uses the FIB for the replaced DA (NO_NEIGH goes to the kernel), and End.X(REP) uses the aux nexthop (as with uA, NO_NEIGH goes to tc and other failures are dropped)
+- USD for the End.X family (End.X / uA / End.X(REP)) forwards to adjacency J whether or not there is an SRH (RFC 8986 Sec.4.16.3). `endpoint_handle_usd_nexthop` handles the SRH case and `nosrh_decap_and_adj` the case without one, and both look up the adjacency while the outer packet is still there. If the neighbor is unresolved, the packet is decapsulated and then handed to tc; if the lookup fails for another reason, such as no route, the packet is dropped without decap. The Hop Limit / TTL of the exposed inner packet is decremented by 1 here, before the redirect, because the redirect does not go through the kernel forwarding path. The existing FIB-based decap paths (End.DT4 and so on) keep their existing behavior of not consuming the inner packet's lifetime, which is a separate issue
+- REPLACE has nothing like uN's in-loop consumption of consecutive C-SIDs of the same node. It moves to the next C-SID by FIB forwarding instead of a shift, so consecutive C-SIDs are assumed to be on different nodes, as the RFC expects
+- End.T(REP) is the virtual API action `END_T_REPLACE` (104). The VRF binding covers this entry's own advance and the lookup at USD decap. It is not carried over when the advance lands on another local SID of this node and the packet is re-dispatched; the behavior of the entry it lands on is decided by that entry's own registration (to keep going through the VRF, register the next C-SID as END_T_REPLACE as well). This is the same intended design as uT's in-loop re-dispatch: an attacker can hit that local SID directly at /128, so it is no way around the VRF. As with uT, the VRF binding is in practice a bpf_fib_lookup with the VRF device as the ifindex, and `BPF_FIB_LOOKUP_DIRECT` makes it look up only that VRF's table without following ip rules ([vrf.md](vrf.md#ip-rule-and-the-cost-of-fib-lookups)). It uses the same property approach as uT and LBS: it is stored as END_REPLACE with the VRF ifindex aliased into the first 4 bytes of the aux, and takes no new tail-call slot. The data plane only replaces the FIB context at the two forwarding points of End(REP) and at USD decap with `aux_vrf_or_ingress_ifindex`. A plain End(REP) has a zero first word, so it falls back to the ingress; the first 16 bytes of End.X(REP) are a real nexthop, so End.X(REP) is not subject to this aliasing. vrf_name is required and is checked to be an existing VRF device, and List maps an END_REPLACE entry whose first word is non-zero back to END_T_REPLACE with the VRF name. `examples/end-t-replace/` proves the VRF lookup structurally with a blackhole in the main table
+
+Not generating ICMPv6 (R03/R14 drop silently) and capping the segment list at `MAX_SEGMENTS` instead of max_LE follow the policy of the whole codebase.
+
+Two lessons from the verifier are built into the helpers. When clang rewrites a range check into subtract-and-mask form, the original register is not narrowed, so the block length is masked right before use and then compared. And a packet pointer at a variable offset does not inherit a data_end check made at a fixed offset, so the derived pointer itself is compared with data_end.
+
+## End.LBS / End.XLBS (Locator-Block Swap)
+
+The Locator-Block Swap of RFC 9800 Sec.7 is implemented for both the NEXT-C-SID (Sec.7.1.1 / 7.2.1) and the REPLACE-CSID (Sec.7.1.2 / 7.2.2) flavors. At a routing domain boundary, this behavior moves the remaining C-SID list onto the target block B2/m.
+
+- No new tail call slot is used. The target block is a local property added to the aux usid variant (`target_block[16]` plus its length in bytes). When it is non-zero, the advance of uN / uA / End(REP) / End.X(REP) builds the new DA on the target block instead of in place. The 4 API actions (`END_LBS` / `END_XLBS` / `END_LBS_REPLACE` / `END_XLBS_REPLACE`, with enum values in the 100s to stay clear of the plugin action range) are mapped to their base actions at registration, and List maps them back from the aux
+- The NEXT family replaces N05-N06. With A = B2, it copies the DA's Argument into bits [m..m+AL-1] of A and makes the result the DA. A terminal (zero Argument) is left unchanged, and after a swap the DA does not match the same entry again, so a local SID on the new block is picked up by the existing re-dispatch
+- The REPLACE family replaces R20. With A = B2, it writes the C-SID into [m..m+LNFL-1] and the index into the low bits, and does not carry the old Argument over. The DA is built on the stack and written with one 16-byte copy at a fixed offset, so there is no packet write at a variable offset
+- m is byte-aligned. Registration checks that m <= the block+node(+function) width of the base SID for NEXT, and that m + LNFL/8 <= 15, which leaves room for the index byte, for REPLACE. It also checks that the target's bits after m are zero
+
+## Headend side
+
+The headend is unchanged. H.Encaps.Red emits an encap without an SRH when there is a single segment, so passing a pre-packed container as the segment list produces a uSID packet as it is. Packing an SR Policy's transport list into containers automatically is not implemented.
+
+## BGP integration
+
+On the advertising side of L3VPN, the SID Structure Sub-Sub-TLV of RFC 9252 is attached to VPNv4 / VPNv6 routes. The structure comes from the locator that allocated the SID, so routes from a uSID locator carry 32/16/16/0. Auto-advertise (`pkg/bgp/export`) takes the structure from the binding's default locator, and the operator-explicit `BgpAdvertiseVpn` gets it by finding the locator that contains the SID. Routes without a structure go out without the Sub-Sub-TLV as before, so wire compatibility is kept.
+
+The receiving side decodes the peer's SID Structure into the route, and the applier installs uSID-shaped routes as H.Encaps.Red at its one mode selection point (`buildHeadendEntry`). The uSID-shape check, `SIDStructure.IsUSID`, has three conditions: non-zero, no Argument, and block + node + function no longer than half the container (64 bits). The flag is part of the ECMP member fingerprint too, so a change of flavor makes the group reconcile.
+
+The check does not exclude transposition. FRR transposes the function uSID into the VPN label even with `format usid-f3216`, so transposition cannot serve as a mark of uSID. The decoder folds the label back before the applier runs, so the installed SID is always the full micro-SID. With this relaxation, classic transposed 32/16/16/0 routes (FRR's classic locators have the same shape) also become H.Encaps.Red. RFC 8986, however, allows omitting the SRH for a single segment whatever the SID's origin, and the interop lab has confirmed that FRR's End.DT4 decapsulates an encap without an SRH.
+
+Interop with a third-party implementation is verified in `examples/interop-clab/scenarios/usid-l3vpn-2site/`. An FRR 10.2.1 usid-f3216 locator and a Vinbero uSID locator peer over iBGP, and the scenario checks label folding, the installation of H.Encaps.Red, ping in both directions, and, with tcpdump, that the wire carries no SRH in the Vinbero → FRR direction.
+
+## Operational constraints
+
+- Dedicate trigger prefixes to uSID. The /48 of uN and the /64 of uA are wildcards, so every address within the prefix except the SID itself is treated as a container, and is shifted and forwarded whatever its upper-layer protocol. If you number the node's loopback out of the locator, a common setup in classic SRv6, BGP and SSH traffic to that address gets rewritten in the data path and never arrives
+- Configure the uN / uA / uT SIDs themselves as local addresses of the node
+- uA's nexthop must be reachable by a route from the ingress interface. Packets are dropped when the nexthop has no route, is the node's own address, and so on. The neighbor does not need to be resolved in advance
+- Only a single flavor value is supported. Specifying several flavors at once, such as PSP with USP, is not supported, as in the existing classic implementation
+- NEXT-C-SID processing across IPv6 extension headers is not supported. The dispatcher recognizes only an SRH directly after the IPv6 header, so a packet with Hop-by-Hop or Destination Options in between takes the no-SRH path. uN / uA / uT shift and forward it as a container and do not process the Hop-by-Hop options. RFC 9800 asks for NEXT-C-SID processing after the SRH, Hop-by-Hop and Destination Options have been walked as well, so this is a deviation from the specification
+- The shift path does not validate the SRH, so it relays packets with a broken routing header unchanged. The RFC 9800 pseudocode does not look at the SRH when the Argument is non-zero, so this matches the specification. Before this change, the kernel took such packets and dropped them
+- For upper-layer checksums, RFC 9800 Sec.6.5 says to use the final destination as the DA of the pseudo-header. Packets from a sender that ignores this and computes the checksum with the address of an intermediate container fail the check at the final destination. This applies to ICMPv6 as well as to TCP and UDP. uSID in real deployments is encap traffic through H.Encaps, so this does not cause problems
+
+## Verification
+
+The data plane unit tests are `pkg/bpf/xdp_usid_test.go` (NEXT-C-SID), `pkg/bpf/xdp_replace_test.go` (REPLACE-C-SID) and `pkg/bpf/xdp_lbs_test.go` (End.LBS / End.XLBS). In a bare `BPF_PROG_TEST_RUN` environment the FIB lookup returns no forwarding target, so the return value alone cannot distinguish a correct shift from a drop by a guard. The tests therefore assert the DA and hop limit of the output packet directly. Only the test that actually observes decap with adjacency forwarding creates a veth pair and a permanent neighbor entry so that the lookup succeeds, and it asserts the redirect and the destination MAC as well. For the handoff to tc when the adjacency's neighbor is unresolved, `pkg/bpf/adjacency_handoff_test.go` checks the metadata, and `pkg/bpf/adjacency_handoff_kernel_test.go` checks that packets sent through veth and a netns arrive.
+
+There are 7 E2E netns examples. end-un / end-ua / end-udt4 run in 2 phases with Linux kernel seg6local as the oracle. end-ut, end-un-usd, end-replace and end-lbs verify on the Vinbero side alone, because the kernel has no matching native implementation (uT: the next-csid flavor exists only for End / End.X. USD: seg6local End rejects `flavors usd`. REPLACE-CSID: seg6local does not implement it).
+
+| example | Target | Linux side setup | Kernel requirement |
+|---|---|---|---|
+| `examples/end-un/` | uN | `action End flavors next-csid lblen 32 nflen 16` | 6.1 or later |
+| `examples/end-ua/` | uA | `action End.X flavors next-csid lblen 32 nflen 32` | 6.6 or later |
+| `examples/end-udt4/` | terminal uDT4 | `action End.DT4 vrftable 100` (/128) + next-csid uN | 6.1 or later |
+| `examples/end-ut/` | uT | No oracle (a blackhole in the main table proves the VRF lookup) | VRF support |
+| `examples/end-un-usd/` | uN + USD | No oracle (arrival itself proves the decap) | - |
+| `examples/end-replace/` | End(REP) | No oracle (a walk of 4 hops back and forth between 2 Vinbero nodes) | - |
+| `examples/end-lbs/` | End.LBS | No oracle (blackholing block A proves the swap structurally) | - |
+
+In Linux seg6local, the width one execution consumes is `nflen`. `lblen` is the length of the locator block that stays in place without shifting, and the SID's prefix length is `lblen + nflen`. uA consumes the node and the function together, so `nflen 32`, which gives a /64 prefix, is correct; `nflen 16` would be the uN form, which leaves the function CSID in the DA.
+
+In end-ua, router2 has no route to the terminal SID, so if uA ignored the configured nexthop and looked up the shifted DA in the FIB, the packet could not be forwarded. Connectivity in phase 2 is itself the check of adjacency forwarding. Phase 2 of end-un flushes the neighbor table before sending traffic, so it fails if the implementation goes back to dropping NO_NEIGH.
+
+## Not supported
+
+- BGP integration covers L3VPN only. uSID service SIDs for EVPN are not supported; `decodeRemoteSrc` assumes a locator base, and that needs work
+- REPLACE-C-SID is not applied to End.B6.Encaps. The classic B6 aux puts a 208-byte headend_entry at the start of the union, so giving it REPLACE parameters would need a new aux union layout or a dedicated slot, which is deferred until there is concrete interop demand. End.BM is the binding SID of SR-MPLS, and Vinbero has no MPLS data plane at all, so it is out of scope (classic End.BM is not implemented either)
+- NEXT-C-SID does not support 32-bit uSIDs or any SID structure other than F3216. The shift offsets are compile-time constants, so relaxing `usid_block_len` alone is not enough; the constants in `src/endpoint/srv6_endpoint_usid.h` would have to change too (REPLACE-C-SID already supports a variable block and 32/16-bit C-SIDs)
+- There is no automatic packing of an SR Policy's transport list into containers
+- Only a single flavor value is supported, and combinations such as PSP+USP are not supported, as in classic
+- For USP, both the End.X family and the classic implementation hand the packet to the kernel after popping the SRH and leave the next header to it (RFC 8986 Sec.4.16.2 S03.4). The DA is still this node's SID, so XDP does not look up the FIB. The kernel processes the next header when the SID is configured as an address of the node. If it is not, the kernel forwards the packet along its route or drops it
+- USD at a termination without an SRH decapsulates only when nexthdr is IPIP / IPv6 directly. Packets with Hop-by-Hop or Destination Options in between fall through to local delivery to the kernel, following the dispatcher-wide policy of not supporting extension headers. The DA is this node's SID, so nothing leaks
