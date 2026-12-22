@@ -228,6 +228,18 @@ type MapOperations struct {
 	// SID removal after its entry is deleted.
 	ownerDeleteFault func() error
 
+	// headendLifecycle serializes the steps that span a headend_v4 or
+	// headend_v6 entry and its owner record (the owner check, the entry
+	// write or delete, the record write or delete), and the exact read of
+	// an entry, which takes a few lookups. The listing and the prune walk
+	// the map without it and take it per entry, so a writer waits for one
+	// entry, not a walk; only the flushes and the VRF purge hold it for a
+	// whole map. On a kernel whose LPM NextKey is not exact
+	// (lpmNextKeyExact) the exact read walks the keys and the listing
+	// holds it for one walk. The operator RPCs and the BGP and plugin
+	// reconcilers share no lock above this layer.
+	headendLifecycle sync.Mutex
+
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
 	headendL2Lifecycle sync.Mutex
@@ -2021,6 +2033,8 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	alreadyOwned, err := checkEntryOwner(m.headendV4Owners, key, owner)
 	if err != nil {
 		return err
@@ -2052,7 +2066,10 @@ func (m *MapOperations) deleteHeadendV4Internal(vrfID uint32, triggerPrefix stri
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
-	return deleteHeadendKey(m.objs.HeadendV4Map, m.headendV4Owners, key, requester, force, "v4")
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	_, err = deleteHeadendKey(m.objs.HeadendV4Map, m.headendV4Owners, key, requester, force, "v4")
+	return err
 }
 
 // GetHeadendV4 retrieves a headend v4 entry of the global VRF.
@@ -2087,7 +2104,7 @@ func (m *MapOperations) ListHeadendV4() (map[string]*HeadendEntry, error) {
 
 // ListHeadendV4IDs returns the headend v4 entries of every VRF.
 func (m *MapOperations) ListHeadendV4IDs() (map[HeadendID]*HeadendEntry, error) {
-	return listHeadend[HeadendV4Key](m.objs.HeadendV4Map, "v4")
+	return listHeadend[HeadendV4Key](&m.headendLifecycle, m.objs.HeadendV4Map, "v4")
 }
 
 // ===== MUP Uplink V4 Map Operations (BGP MUP T2ST / F-TEID) =====
@@ -2288,6 +2305,8 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	alreadyOwned, err := checkEntryOwner(m.headendV6Owners, key, owner)
 	if err != nil {
 		return err
@@ -2319,7 +2338,10 @@ func (m *MapOperations) deleteHeadendV6Internal(vrfID uint32, triggerPrefix stri
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
 	}
-	return deleteHeadendKey(m.objs.HeadendV6Map, m.headendV6Owners, key, requester, force, "v6")
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	_, err = deleteHeadendKey(m.objs.HeadendV6Map, m.headendV6Owners, key, requester, force, "v6")
+	return err
 }
 
 // GetHeadendV6 retrieves a headend v6 entry of the global VRF.
@@ -2354,7 +2376,7 @@ func (m *MapOperations) ListHeadendV6() (map[string]*HeadendEntry, error) {
 
 // ListHeadendV6IDs returns the headend v6 entries of every VRF.
 func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) {
-	return listHeadend[HeadendV6Key](m.objs.HeadendV6Map, "v6")
+	return listHeadend[HeadendV6Key](&m.headendLifecycle, m.objs.HeadendV6Map, "v6")
 }
 
 // ===== SR Policy Map Operations =====
@@ -3845,6 +3867,8 @@ func (m *MapOperations) FlushHeadendV4AllVRFs(scope OwnerTag) (uint32, error) {
 	if scope == "" {
 		return 0, fmt.Errorf("FlushHeadendV4AllVRFs: scope must be non-empty; use ForceFlushHeadendV4 for unconditional flush")
 	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return flushHeadend[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, nil, scope, false, "v4")
 }
 
@@ -3853,12 +3877,16 @@ func (m *MapOperations) FlushHeadendV4In(vrfID uint32, scope OwnerTag) (uint32, 
 	if scope == "" {
 		return 0, fmt.Errorf("FlushHeadendV4In: scope must be non-empty")
 	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return flushHeadend[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, &vrfID, scope, false, "v4")
 }
 
 // ForceFlushHeadendV4 removes every headend_v4 entry and owner record of
 // every VRF, regardless of owner.
 func (m *MapOperations) ForceFlushHeadendV4() (uint32, error) {
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return flushHeadend[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, nil, "", true, "v4")
 }
 
@@ -3870,6 +3898,8 @@ func (m *MapOperations) FlushHeadendV6AllVRFs(scope OwnerTag) (uint32, error) {
 	if scope == "" {
 		return 0, fmt.Errorf("FlushHeadendV6AllVRFs: scope must be non-empty; use ForceFlushHeadendV6 for unconditional flush")
 	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return flushHeadend[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, nil, scope, false, "v6")
 }
 
@@ -3878,12 +3908,16 @@ func (m *MapOperations) FlushHeadendV6In(vrfID uint32, scope OwnerTag) (uint32, 
 	if scope == "" {
 		return 0, fmt.Errorf("FlushHeadendV6In: scope must be non-empty")
 	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return flushHeadend[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, &vrfID, scope, false, "v6")
 }
 
 // ForceFlushHeadendV6 removes every headend_v6 entry and owner record of
 // every VRF, regardless of owner.
 func (m *MapOperations) ForceFlushHeadendV6() (uint32, error) {
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
 	return flushHeadend[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, nil, "", true, "v6")
 }
 

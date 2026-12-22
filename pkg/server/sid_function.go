@@ -1464,6 +1464,12 @@ func (s *SidFunctionServer) buildActionAux(
 }
 
 func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	// Range-check before the uint16 cast: a wrapped bd_id (65636 -> 100)
+	// would forward and learn in another bridge domain, and 65536 -> 0
+	// would turn remote MAC learning and split horizon off.
+	if sidFunc.BdId > maxBdID {
+		return nil, fmt.Errorf("bd_id %d out of range (max %d)", sidFunc.BdId, maxBdID)
+	}
 	bridgeIfindex := uint32(0)
 	if sidFunc.BridgeName != "" {
 		idx, err := resolveIfindex(sidFunc.BridgeName)
