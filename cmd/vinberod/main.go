@@ -798,6 +798,7 @@ func run(cliCtx *cli.Context) error {
 	srv.SetPluginServer(xdpPlugins)
 	if bc.session != nil {
 		srv.SetPeerManager(bc.session)
+		srv.SetPolicyController(bc.session)
 	}
 	wireBGPMetrics(srv, bc)
 
@@ -951,6 +952,10 @@ func startBGPRuntime(
 	if err := registerConfigOpaqueFamilies(cfg.BGP.Global.OpaqueFamilies); err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
+	policyPlan, err := prepareBootBGPPolicies(cfg, vin.GetResourceManager(), lg)
+	if err != nil {
+		return nil, fmt.Errorf("start BGP: %w", err)
+	}
 	peerPlan, err := prepareBootBGPPeers(cfg, restarted, vin.GetResourceManager(), defaultBootAuthProber{}, lg)
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
@@ -967,6 +972,9 @@ func startBGPRuntime(
 		}
 	})
 	if err := startBGPSpeaker(ctx, bc.session, cfg.BGP); err != nil {
+		return nil, fmt.Errorf("start BGP: %w", err)
+	}
+	if err := applyBootBGPPolicies(ctx, bc.session, policyPlan); err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
 	// Drop BGP-learned kernel FIB routes on shutdown so they do not outlive
@@ -1076,7 +1084,11 @@ func startBGPRuntime(
 			if rerr := srv.RestoreBGPRuntimeState(ctx); rerr != nil {
 				lg.Warn("restoring persisted operator BGP routes / MUP routes / SR policies", zap.Error(rerr))
 			}
-			return applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted))
+			if err := applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted)); err != nil {
+				return err
+			}
+			seedBootBGPPolicyServer(srv.BgpPolicyServer(), policyPlan)
+			return nil
 		}, lg)
 	if stopAutoAdvertise != nil {
 		cleanups = append(cleanups, stopAutoAdvertise)

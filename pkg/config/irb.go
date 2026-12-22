@@ -8,11 +8,6 @@ import (
 	"net/netip"
 )
 
-// Validate checks cross-field constraints on Config (currently VRF IRB settings).
-func (c *Config) Validate() error {
-	return c.VRFs.Validate()
-}
-
 // Validate checks VRF IRB declarations in vrfs.entries.
 func (c *VRFsConfig) Validate() error {
 	type gwKey struct {

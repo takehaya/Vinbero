@@ -72,7 +72,13 @@ type Session struct {
 	// adminMu serializes peer lifecycle and admin-state transitions so an
 	// async GoBGP FSM adminStateCh operation converges before a subsequent
 	// UpdatePeer/EnablePeer/DisablePeer observes or overrides it.
+	// Lock order when multiple mutexes are held: adminMu -> policyMu -> srvMu.
 	adminMu sync.Mutex
+
+	policyMu    sync.Mutex
+	definedSets map[bgp.DefinedSetKey]bgp.DefinedSet
+	policies    map[string]bgp.RoutePolicy
+	assignments map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
 }
 
 // bgpServer returns the running BgpServer, or nil when the session is
@@ -86,9 +92,10 @@ func (s *Session) bgpServer() *gobgpsrv.BgpServer {
 
 // compile-time assertions for the interfaces *Session satisfies.
 var (
-	_ bgp.Session         = (*Session)(nil)
-	_ bgp.PeerManager     = (*Session)(nil)
-	_ bgp.RouteAdvertiser = (*Session)(nil)
+	_ bgp.Session          = (*Session)(nil)
+	_ bgp.PeerManager      = (*Session)(nil)
+	_ bgp.PolicyController = (*Session)(nil)
+	_ bgp.RouteAdvertiser  = (*Session)(nil)
 )
 
 // NewSession returns an unstarted Session.
@@ -99,6 +106,9 @@ func NewSession(logger *zap.Logger) *Session {
 		producers:    make(map[bgp.RouteKey]string),
 		descriptions: make(map[string]string),
 		keyHashes:    make(map[string]map[tcpAoKeyID][32]byte),
+		definedSets:  make(map[bgp.DefinedSetKey]bgp.DefinedSet),
+		policies:     make(map[string]bgp.RoutePolicy),
+		assignments:  make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
 	}
 }
 
@@ -215,6 +225,11 @@ func (s *Session) Stop(ctx context.Context) error {
 	s.keyHashMu.Lock()
 	clear(s.keyHashes)
 	s.keyHashMu.Unlock()
+	s.policyMu.Lock()
+	clear(s.definedSets)
+	clear(s.policies)
+	clear(s.assignments)
+	s.policyMu.Unlock()
 	if srv == nil {
 		return nil
 	}
@@ -326,6 +341,7 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	}
 	canon := canonicalPeerAddr(p.Neighbor)
 	if err := withAPIPeer(p, func(peer *gobgpapi.Peer) error {
+		peer.ApplyPolicy = s.buildPeerApplyPolicy(canon)
 		return srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer})
 	}); err != nil {
 		return fmt.Errorf("add peer %s: %w", canon, err)
@@ -384,6 +400,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		if existing != nil && existing.GetConf() != nil {
 			peer.Conf.AdminDown = existing.GetConf().GetAdminDown()
 		}
+		peer.ApplyPolicy = s.buildPeerApplyPolicy(canon)
 		var uerr error
 		resp, uerr = srv.UpdatePeer(ctx, &gobgpapi.UpdatePeerRequest{
 			Peer:          peer,
