@@ -450,3 +450,22 @@ func TestUsidFormatsKernel(t *testing.T) {
 		}
 	})
 }
+
+func TestSidAuxUsidData_LegacyFallbackF3216Only(t *testing.T) {
+	_, bl, cl := SidAuxUsidData(NewSidAuxUsid([16]byte{}, 4))
+	if bl != 4 || cl != 2 {
+		t.Fatalf("legacy (4,0): got (%d,%d), want (4,2)", bl, cl)
+	}
+	_, bl, cl = SidAuxUsidData(NewSidAuxUsid([16]byte{}, 6))
+	if bl != 6 || cl != 0 {
+		t.Fatalf("non-F3216 (6,0): got (%d,%d), want (6,0) without fallback", bl, cl)
+	}
+	_, bl, cl = SidAuxUsidData(NewSidAuxUsidWithCSID([16]byte{}, 6, 2))
+	if bl != 6 || cl != 2 {
+		t.Fatalf("explicit F4816 (6,2): got (%d,%d), want (6,2)", bl, cl)
+	}
+	_, bl, cl = SidAuxUsidData(NewSidAuxUsidWithCSID([16]byte{}, 4, 4))
+	if bl != 4 || cl != 4 {
+		t.Fatalf("explicit F3232 (4,4): got (%d,%d), want (4,4)", bl, cl)
+	}
+}

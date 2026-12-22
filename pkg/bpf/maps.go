@@ -976,15 +976,17 @@ func NewSidAuxUsidWithCSID(nexthop [IPv6AddrLen]uint8, blockLenBytes, csidLenByt
 }
 
 // SidAuxUsidData reads the usid variant back out of an aux entry. Legacy
-// pinned F3216 entries store csid_len_bytes == 0, which defaults to 2.
+// pinned F3216 entries (block_len_bytes == 4) store csid_len_bytes == 0, which
+// defaults to 2 to match usid_resolve_format in the data plane.
 func SidAuxUsidData(entry *SidAuxEntry) (nexthop [IPv6AddrLen]uint8, blockLenBytes, csidLenBytes uint8) {
 	nexthop = entry.Nexthop.Nexthop
 	raw := (*[20]byte)(unsafe.Pointer(entry))
+	block := raw[16]
 	csid := raw[17]
-	if csid == 0 {
+	if block == 4 && csid == 0 {
 		csid = 2
 	}
-	return nexthop, raw[16], csid
+	return nexthop, block, csid
 }
 
 // NewSidAuxL3Vrf creates an aux entry for End.T/DT4/DT6/DT46 carrying the
