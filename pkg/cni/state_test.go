@@ -2,9 +2,11 @@ package cni
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -79,8 +81,12 @@ func TestStoreGetUnreadableRecord(t *testing.T) {
 		t.Skip("root reads a mode 0000 file")
 	}
 	s := &Store{Dir: t.TempDir()}
-	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1"}); err != nil {
+	host, _ := vethNames("c1", "net1")
+	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1", HostVeth: host}); err != nil {
 		t.Fatal(err)
+	}
+	if _, ok, err := s.Get("c1", "net1"); err != nil || !ok {
+		t.Fatalf("Get of the readable record = %v, %v", ok, err)
 	}
 	if err := os.Chmod(s.path("c1", "net1"), 0); err != nil {
 		t.Fatal(err)
@@ -96,11 +102,13 @@ func TestStoreGetUnreadableRecord(t *testing.T) {
 func TestStoreListSkipsForeignEntries(t *testing.T) {
 	dir := t.TempDir()
 	s := &Store{Dir: dir}
-	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1", VRF: "tenant-a"}); err != nil {
+	host, _ := vethNames("c1", "net1")
+	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1", VRF: "tenant-a", HostVeth: host}); err != nil {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"c2_net1.json":   `{"containerId":"other","ifName":"net1"}`, // name and record disagree
+		"c5_net1.json":   `{"containerId":"c5","ifName":"net1","hostVeth":"` + host + `"}`, // another attachment's veth
+		"c2_net1.json":   `{"containerId":"other","ifName":"net1"}`,                        // name and record disagree
 		"bad.json":       `{not json`,
 		".hidden.json":   `{"containerId":"h","ifName":"net1"}`,
 		"notes.txt":      `x`,
@@ -116,12 +124,26 @@ func TestStoreListSkipsForeignEntries(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "sub.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.List()
+	var got []Attachment
+	var err error
+	out := captureStderr(t, func() { got, err = s.List() })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[0].ContainerID != "c1" || got[0].IfName != "net1" {
 		t.Errorf("List = %+v, want only c1/net1", got)
+	}
+	// A record file the sweep cannot undo is named, so it does not keep
+	// its lease without a trace.
+	for _, name := range []string{"c2_net1.json", "bad.json", "a_b_net1.json", "c3_net1.json"} {
+		if !strings.Contains(out, filepath.Join(dir, name)) {
+			t.Errorf("List did not warn about %s; stderr:\n%s", name, out)
+		}
+	}
+	for _, name := range []string{".hidden.json", "notes.txt", "c4_net1.json.t", "sub.json"} {
+		if strings.Contains(out, name) {
+			t.Errorf("List warned about %s, which is no record file; stderr:\n%s", name, out)
+		}
 	}
 }
 
@@ -146,5 +168,35 @@ func TestReadOutageMalformed(t *testing.T) {
 	gotStart, gotLast, ok := s.readOutage()
 	if !ok || !gotStart.Equal(start) || !gotLast.Equal(start) {
 		t.Errorf("readOutage = %v, %v, %v", gotStart, gotLast, ok)
+	}
+}
+
+// Put syncs the new file before it takes the record's name, and the
+// directory after, so a crash finds the old record or the new one.
+func TestPutSyncsFileThenDirectory(t *testing.T) {
+	old := syncFile
+	t.Cleanup(func() { syncFile = old })
+	s := &Store{Dir: t.TempDir()}
+	record := s.path("c1", "net1")
+	var synced []string
+	syncFile = func(f *os.File) error {
+		_, err := os.Stat(record)
+		synced = append(synced, fmt.Sprintf("%s named=%v", filepath.Base(f.Name()), err == nil))
+		return nil
+	}
+	if err := s.Put(Attachment{ContainerID: "c1", IfName: "net1"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Base(record) + ".tmp named=false", filepath.Base(s.Dir) + " named=true"}
+	if !slices.Equal(synced, want) {
+		t.Errorf("synced %q, want %q", synced, want)
+	}
+
+	syncFile = func(*os.File) error { return errors.New("disk full") }
+	if err := s.Put(Attachment{ContainerID: "c2", IfName: "net1"}); err == nil {
+		t.Error("Put succeeded although the file could not be synced")
+	}
+	if _, err := os.Stat(s.path("c2", "net1")); !os.IsNotExist(err) {
+		t.Errorf("a record that was not synced took its name: %v", err)
 	}
 }

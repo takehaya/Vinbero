@@ -212,6 +212,11 @@ type Manager struct {
 	// m.plugins). A retry with old == nil must finish Flush before entering
 	// any SID preservation path. Guarded by mu.
 	flushPending map[string]bool
+	// ownerFlushes counts the successful flushes of each name's owner
+	// state. A loss a replaced generation reports late escalates only while
+	// none ran since it was replaced: a flush removed all it handed on
+	// (replacedUnhandled). Guarded by mu.
+	ownerFlushes map[string]uint64
 	// routelessFrom is when a drain may first advance without routes:
 	// ManagerConfig.PeerRoutesHeldUntil.
 	routelessFrom time.Time
@@ -294,6 +299,9 @@ type plugin struct {
 	resyncTimer   *time.Timer
 	resyncStopped bool
 	resyncWholeAt time.Time
+	// flushesAtReplace is Manager.ownerFlushes for the name when a
+	// registration replaced this generation. Guarded by Manager.mu.
+	flushesAtReplace uint64
 }
 
 // ManagerConfig builds a Manager.
@@ -462,6 +470,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		plugins:          make(map[string]*plugin),
 		ran:              make(map[string]bool),
 		flushPending:     make(map[string]bool),
+		ownerFlushes:     make(map[string]uint64),
 		routelessFrom:    cfg.PeerRoutesHeldUntil,
 		unrestored:       make(map[string]UnrestoredPlugin),
 	}
@@ -954,6 +963,9 @@ func (m *Manager) installPluginGeneration(
 	// stats sees this generation without a refusal its predecessor shows.
 	m.shareRefusalLocked(reg.Name, p.ops)
 	m.plugins[reg.Name] = p
+	if existed {
+		old.flushesAtReplace = m.ownerFlushes[reg.Name]
+	}
 	p.firstStart = !m.ran[reg.Name]
 	m.ran[reg.Name] = true
 	p.cancel = cancel
@@ -1126,6 +1138,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 // worker: its final in-flight call may have discovered an input/output
 // fault.
 func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	// What the source handoff kept for the adoption of the groups goes
+	// whether they were taken over or not.
+	defer p.ops.groups.sources.adopt(nil)
 	if m.isFlushPending(reg.Name) {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
@@ -1161,6 +1176,9 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
 	}
+	if p.ops.pruneFlushesOwner() {
+		m.ownerFlushed(reg.Name)
+	}
 	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
@@ -1188,6 +1206,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 	if err := p.ops.Flush(); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
+	m.ownerFlushed(reg.Name)
 	m.setFlushPending(reg.Name, false)
 	return nil
 }
@@ -1676,6 +1695,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		m.notifyPluginClaimsOffline(name)
 		return fmt.Errorf("cplane: flush plugin %q: %w", name, err)
 	}
+	m.ownerFlushed(name)
 
 	if err := m.store.Remove(name); err != nil {
 		// Keep a stopped registration and its claims until the durable
@@ -1740,6 +1760,8 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 			// what these ops installed.
 			p.ops.markUnclean()
 		}
+		// No late hand can follow it to a successor any more.
+		p.input.tracker().detach()
 	}
 	if p.input != nil && p.input.sweeper != nil {
 		// No delivery will return any more: every condemned group goes
@@ -1924,10 +1946,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 // continue restarting the instance.
 func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 	if restarts > maxRestarts {
-		if p.reg.Input != nil {
-			p.ops.recordInputFault(cause.Error())
-		}
-		m.markPluginDead(p)
+		m.markPluginDeadOf(p, cause.Error())
 		m.logger.Error("control-plane plugin stopped after repeated failures; "+deadStateFate(p.reg),
 			zap.String("plugin", p.name),
 			zap.Int("restarts", restarts-1),
@@ -1939,7 +1958,7 @@ func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 	}
 	if err := p.ops.failInputSparing(cause.Error()); err != nil {
 		if !p.ops.perGroup() {
-			m.markPluginDead(p)
+			m.markPluginDeadOf(p, cause.Error())
 			return false
 		}
 		m.logger.Warn("sparing input cleanup after a failed call could not finish; retrying",
@@ -2398,9 +2417,8 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 		m.replacedUnhandled(p)
 		return
 	}
-	if p.isDead() {
-		return
-	}
+	// A dead plugin's input state does not change, but the loss still makes
+	// a takeover unclean (failedAfterStopLocked).
 	switch {
 	case p.reg.Input == nil:
 	case unidentified:
@@ -2425,20 +2443,31 @@ func (m *Manager) replaced(p *plugin) bool {
 	return m.plugins[p.name] != p
 }
 
+// ownerFlushed records a successful flush of the name's owner state.
+func (m *Manager) ownerFlushed(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ownerFlushes[name]++
+}
+
 // replacedUnhandled handles an event, drop, trap or accepted delivery that
 // a replaced generation did not process: before the handoff decision it
 // makes the handoff unclean so the successor flushes; after a clean
 // decision it marks the current generation strictly lost and follows any
-// further replacement.
+// further replacement. A flush of the owner state since p was replaced
+// (an unregistration, say) removed what p handed on, so nothing is marked:
+// a registration after it inherits nothing of p. The count is read once,
+// so a flush counted after the read does not stop this mark.
 func (m *Manager) replacedUnhandled(p *plugin) {
 	if p.reg.Input == nil || !p.ops.markUnclean() {
 		return
 	}
 	m.mu.Lock()
 	current := m.plugins[p.name]
+	flushed := m.ownerFlushes[p.name] != p.flushesAtReplace
 	hook := m.beforeLateLoss
 	m.mu.Unlock()
-	if current == nil || current == p || current.reg.Input == nil || current.isDead() {
+	if flushed || current == nil || current == p || current.reg.Input == nil {
 		return
 	}
 	if hook != nil {

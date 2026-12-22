@@ -494,6 +494,13 @@ func newKernelTestPlugin(t *testing.T, ip string) (*Plugin, *recorder, string) {
 	t.Helper()
 	p, r, dir := newTestPlugin(t, ip)
 	p.Net = kernelNetops{}
+	p.Daemon("").(*fakeDaemon).ifindexOf = func(vrf string) uint32 {
+		l, err := netlink.LinkByName(vrf)
+		if err != nil {
+			return 0
+		}
+		return uint32(l.Attrs().Index)
+	}
 	return p, r, dir
 }
 

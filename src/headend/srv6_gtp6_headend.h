@@ -45,7 +45,7 @@ static __always_inline int gtp6_d_build_srv6(
     void *data_end = (void *)(long)ctx->data_end;
 
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));
@@ -55,13 +55,13 @@ static __always_inline int gtp6_d_build_srv6(
     __u16 old_payload = bpf_ntohs(ip6h->payload_len);
     __u16 strip_after_ip6 = sizeof(struct udphdr) + gtp_info->hdr_total_len;
     if (strip_after_ip6 >= old_payload)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
     __u16 inner_total_len = old_payload - strip_after_ip6;
     __u16 strip_len = sizeof(struct ipv6hdr) + strip_after_ip6;
 
     __u8 inner_proto;
     if (detect_inner_proto((void *)ip6h + strip_len, data_end, &inner_proto) != 0)
-        return XDP_DROP;
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     int srh_len = 8 + (16 * entry->num_segments);
     int add_len = (int)sizeof(struct ipv6hdr) + srh_len;
@@ -124,7 +124,7 @@ static __always_inline int gtp6_d_build_srv6(
     // 16). Skipped for the F-TEID uplink toward a plain direct (End.DT6) SID.
     if (patch_args) {
         if (args_offset > 11)
-            return XDP_DROP;
+            return xdp_drop_ctx(ctx, STATS_GTP_DROP);
         __be32 teid_be = bpf_htonl(teid);
         __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
 

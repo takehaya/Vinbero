@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -63,7 +64,6 @@ func TestVrfServer_BridgeMembers(t *testing.T) {
 		{"evi-100", "a-name-past-15-bytes", connect.CodeInvalidArgument},
 		{"evi-100", "../x", connect.CodeInvalidArgument},
 		{"missing", "veth1", connect.CodeNotFound},
-		{"no-bridge", "veth1", connect.CodeFailedPrecondition},
 		{"evi-100", "br100", connect.CodeFailedPrecondition}, // the bridge itself
 	} {
 		_, err := s.VrfBridgeMemberAdd(context.Background(), connect.NewRequest(&v1.VrfBridgeMemberAddRequest{
@@ -78,6 +78,19 @@ func TestVrfServer_BridgeMembers(t *testing.T) {
 		if connect.CodeOf(err) != tc.code {
 			t.Errorf("VrfBridgeMemberRemove(%q, %q) = %v, want %v", tc.vrf, tc.member, err, tc.code)
 		}
+	}
+	// A VRF without a bridge facet refuses an add, but has no member to
+	// remove: the remove succeeds, so a CNI DEL after a bridge detach, or
+	// after an ADD that found no bridge, finishes.
+	if _, err := s.VrfBridgeMemberAdd(context.Background(), connect.NewRequest(&v1.VrfBridgeMemberAddRequest{
+		VrfName: "no-bridge", InterfaceName: "veth1",
+	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("VrfBridgeMemberAdd on a VRF without a bridge = %v, want FailedPrecondition", err)
+	}
+	if _, err := s.VrfBridgeMemberRemove(context.Background(), connect.NewRequest(&v1.VrfBridgeMemberRemoveRequest{
+		VrfName: "no-bridge", InterfaceName: "veth1",
+	})); err != nil {
+		t.Errorf("VrfBridgeMemberRemove on a VRF without a bridge: %v", err)
 	}
 	if len(*events) != 2 {
 		t.Errorf("rejected requests reached the bridge ops: %v", *events)
@@ -158,5 +171,45 @@ func TestVrfServer_BridgeMemberRemoveRefusesConfigMember(t *testing.T) {
 	}
 	if err := s.mgr.SetConfigBridgeMembers("evi-100", "br100", []string{"eth1"}); err == nil {
 		t.Error("config members recorded for a bridge the VRF does not carry")
+	}
+}
+
+// A bridge whose runtime ports (a pod's veth) are still enslaved is not
+// detached: its pods would lose their bridge domain while their CNI
+// attachments stay. Once the ports are gone the detach goes ahead, and the
+// pods' DELs still finish against the VRF without a bridge.
+func TestVrfServer_BridgeDetachRefusesRuntimeMembers(t *testing.T) {
+	s, bridges, _, _, events := newTestVrfServerBridge(&fakeEvpnBridge{})
+	ctx := context.Background()
+	if _, err := s.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	detach := func() error {
+		_, err := s.VrfBridgeDetach(ctx, connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"}))
+		return err
+	}
+	bridges.runtime = map[string][]string{"br100": {"vb0123456789a"}}
+	err := detach()
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "vb0123456789a") {
+		t.Fatalf("detach with a runtime port = %v, want FailedPrecondition naming the port", err)
+	}
+	if v, _ := s.mgr.Get("evi-100"); v.Bridge == nil || slices.Contains(*events, "delete:br100") {
+		t.Fatal("a refused detach deleted the bridge or cleared the facet")
+	}
+	bridges.runtimeErr = errors.New("netlink boom")
+	if err := detach(); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("detach with an unreadable member list = %v, want Internal", err)
+	}
+	bridges.runtimeErr = nil
+	bridges.runtime = nil
+	if err := detach(); err != nil {
+		t.Fatalf("detach without runtime ports: %v", err)
+	}
+	if _, err := s.VrfBridgeMemberRemove(ctx, connect.NewRequest(&v1.VrfBridgeMemberRemoveRequest{
+		VrfName: "evi-100", InterfaceName: "vb0123456789a",
+	})); err != nil {
+		t.Errorf("VrfBridgeMemberRemove after the detach: %v", err)
 	}
 }

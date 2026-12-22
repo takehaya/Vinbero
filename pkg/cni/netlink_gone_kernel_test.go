@@ -42,7 +42,7 @@ func hostWithRoute(t *testing.T) HostConfig {
 	if err != nil {
 		t.Fatalf("CreateVeth: %v", err)
 	}
-	if err := (kernelNetops{}).EnslaveHost(host, "tenant-a"); err != nil {
+	if err := (kernelNetops{}).EnslaveHost(host, "tenant-a", 100); err != nil {
 		t.Fatalf("EnslaveHost: %v", err)
 	}
 	h := HostConfig{Veth: host, VRF: "tenant-a", TableID: 100, PodIP: netip.MustParseAddr("10.100.1.8"), PodMAC: veth.PodMAC}

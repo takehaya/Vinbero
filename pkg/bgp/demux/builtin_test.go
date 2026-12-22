@@ -1,6 +1,8 @@
 package demux
 
 import (
+	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -315,5 +317,71 @@ func TestRetractionScanCannotOverwriteLiveChanges(t *testing.T) {
 				t.Fatal("stale snapshot path suppressed the ordinary route")
 			}
 		})
+	}
+}
+
+func TestEVPNRT5_ClaimExcludesOverlappingVRFAndNLRIKeyIgnoresESI(t *testing.T) {
+	// RFC 9136 §3.1: RT5 route key excludes ESI.
+	rt5A := bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:1", EthernetTag: 7,
+			ESI: [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, Prefix: "10.0.0.0/24",
+		},
+	}
+	rt5B := rt5A
+	evCopy := *rt5A.EVPN
+	evCopy.ESI = [10]byte{}
+	rt5B.EVPN = &evCopy
+	if nlriKey(rt5A) != nlriKey(rt5B) {
+		t.Fatalf("RT5 nlriKey differed across ESI: %q vs %q", nlriKey(rt5A), nlriKey(rt5B))
+	}
+
+	// Claimed VPN route in VRF 10 excludes an EVPN RT5 for the same prefix from
+	// VRF 10 while keeping VRF 20 installed.
+	src := &fakeSource{}
+	d := claimedDemux(t, src)
+	d.SetVPNImportResolver(func(vr *bgp.VPNRoute) []uint32 {
+		if vr.RD == "65000:10" {
+			return []uint32{10}
+		}
+		return nil
+	})
+	d.SetEVPNL3ImportResolver(func(r *bgp.EVPNRoute) []uint32 {
+		if r.RD == "65000:99" {
+			return []uint32{10, 20}
+		}
+		return nil
+	})
+	var lastRT5 bgp.RouteEvent
+	if _, err := d.RegisterBuiltin("applier", nil, func(ev bgp.RouteEvent) {
+		if ev.EVPN != nil && ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
+			lastRT5 = ev
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+
+	rt5Ord := bgp.RouteEvent{
+		Family:           bgp.FamilyEVPN,
+		Source:           bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.2")},
+		EndpointBehavior: 0x0013,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:99", Prefix: "10.0.0.0/24",
+		},
+	}
+	src.emit(rt5Ord)
+	if lastRT5.IsWithdraw || len(lastRT5.ExcludedVRFs) != 0 {
+		t.Fatalf("before claim: got withdraw=%v excluded=%v, want false/[]", lastRT5.IsWithdraw, lastRT5.ExcludedVRFs)
+	}
+	// Claimed VPN route for VRF 10 arrives on the same forwarding prefix.
+	src.emit(vpnEvent("65000:10", "10.0.0.0/24", 0x8001))
+	if lastRT5.IsWithdraw || !slices.Equal(lastRT5.ExcludedVRFs, []uint32{10}) {
+		t.Fatalf("after claim on VRF 10: got withdraw=%v excluded=%v, want false/[10]", lastRT5.IsWithdraw, lastRT5.ExcludedVRFs)
 	}
 }

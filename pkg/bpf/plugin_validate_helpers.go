@@ -1,0 +1,225 @@
+package bpf
+
+import (
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
+)
+
+// helperArgs is a set of helper argument positions; bit n-1 is argument Rn.
+type helperArgs uint8
+
+const (
+	argR1 helperArgs = 1 << iota
+	argR2
+	argR3
+	argR4
+	argR5
+
+	argsNone helperArgs = 0
+	argsAll             = argR1 | argR2 | argR3 | argR4 | argR5
+)
+
+// has reports whether the set contains argument register r (R1..R5).
+func (a helperArgs) has(r asm.Register) bool {
+	return r >= asm.R1 && r <= asm.R5 && a&(1<<(r-asm.R1)) != 0
+}
+
+// helperWrittenArgs lists, for the helpers an XDP program can call, the
+// arguments through which the helper writes: an output buffer, an object it
+// changes in place (a timer, a lock), or the map a map helper mutates. The
+// other positions are scalars, the context, callbacks, and memory the helper
+// only reads, so a pointer into a read-only map may stand there.
+//
+// The positions come from what the helper does, not from the argument type the
+// verifier checks. Up to Linux 6.18 bpf_fib_lookup, bpf_snprintf and
+// bpf_snprintf_btf declare the memory they write as memory they read, and so do
+// bpf_check_mtu, bpf_strtol and bpf_strtoul on 6.6, so the kernel does not
+// refuse a value of a BPF_F_RDONLY_PROG map there.
+//
+// A map argument counts as written where the helper adds, takes or deletes
+// what the map holds: the map helpers, the local storage helpers (a get may
+// create the entry), and the ring and perf buffers.
+//
+// bpf_map_peek_elem only reads its value argument when the map is a Bloom
+// filter (queriesBloomFilter).
+//
+// A helper that is not listed counts as writing through all five
+// (writtenArgs), so a helper added to the kernel stays refused with a pointer
+// into a read-only map until it is listed here.
+var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
+	asm.FnMapLookupElem:       argsNone,
+	asm.FnMapLookupPercpuElem: argsNone,
+	asm.FnMapUpdateElem:       argR1,
+	asm.FnMapDeleteElem:       argR1,
+	asm.FnMapPushElem:         argR1,
+	asm.FnMapPopElem:          argR1 | argR2,
+	asm.FnMapPeekElem:         argR2,
+	// The callback gets a pointer to each value of the map in R1, and the
+	// scan does not follow what the callback does with it.
+	asm.FnForEachMapElem: argR1,
+	asm.FnTailCall:       argsNone,
+
+	asm.FnXdpAdjustHead:  argsNone,
+	asm.FnXdpAdjustTail:  argsNone,
+	asm.FnXdpGetBuffLen:  argsNone,
+	asm.FnXdpLoadBytes:   argR3,
+	asm.FnXdpStoreBytes:  argsNone,
+	asm.FnFibLookup:      argR2,
+	asm.FnCheckMtu:       argR3,
+	asm.FnCsumDiff:       argsNone,
+	asm.FnGetNetnsCookie: argsNone,
+
+	asm.FnSkLookupTcp:              argsNone,
+	asm.FnSkLookupUdp:              argsNone,
+	asm.FnSkcLookupTcp:             argsNone,
+	asm.FnSkRelease:                argsNone,
+	asm.FnSkcToTcp6Sock:            argsNone,
+	asm.FnSkcToTcpSock:             argsNone,
+	asm.FnSkcToTcpTimewaitSock:     argsNone,
+	asm.FnSkcToTcpRequestSock:      argsNone,
+	asm.FnSkcToUdp6Sock:            argsNone,
+	asm.FnSkcToUnixSock:            argsNone,
+	asm.FnSkcToMptcpSock:           argsNone,
+	asm.FnTcpCheckSyncookie:        argsNone,
+	asm.FnTcpGenSyncookie:          argsNone,
+	asm.FnTcpRawGenSyncookieIpv4:   argsNone,
+	asm.FnTcpRawGenSyncookieIpv6:   argsNone,
+	asm.FnTcpRawCheckSyncookieIpv4: argsNone,
+	asm.FnTcpRawCheckSyncookieIpv6: argsNone,
+
+	asm.FnKtimeGetNs:                 argsNone,
+	asm.FnKtimeGetBootNs:             argsNone,
+	asm.FnKtimeGetCoarseNs:           argsNone,
+	asm.FnKtimeGetTaiNs:              argsNone,
+	asm.FnJiffies64:                  argsNone,
+	asm.FnGetPrandomU32:              argsNone,
+	asm.FnGetSmpProcessorId:          argsNone,
+	asm.FnGetNumaNodeId:              argsNone,
+	asm.FnGetCurrentPidTgid:          argsNone,
+	asm.FnGetCurrentUidGid:           argsNone,
+	asm.FnGetCurrentCgroupId:         argsNone,
+	asm.FnGetCurrentAncestorCgroupId: argsNone,
+	asm.FnGetCurrentTask:             argsNone,
+	asm.FnGetCurrentTaskBtf:          argsNone,
+	asm.FnGetCurrentComm:             argR1,
+	asm.FnGetNsCurrentPidTgid:        argR3,
+	asm.FnGetCgroupClassid:           argsNone,
+	asm.FnCurrentTaskUnderCgroup:     argsNone,
+	asm.FnGetTaskStack:               argR2,
+	asm.FnGetBranchSnapshot:          argR1,
+	asm.FnFindVma:                    argsNone,
+	asm.FnSendSignal:                 argsNone,
+	asm.FnSendSignalThread:           argsNone,
+	asm.FnTaskPtRegs:                 argsNone,
+	asm.FnTaskStorageGet:             argR1,
+	asm.FnTaskStorageDelete:          argR1,
+	asm.FnCgrpStorageGet:             argR1,
+	asm.FnCgrpStorageDelete:          argR1,
+	asm.FnPerCpuPtr:                  argsNone,
+	asm.FnThisCpuPtr:                 argsNone,
+	asm.FnLoop:                       argsNone,
+
+	asm.FnTracePrintk:        argsNone,
+	asm.FnTraceVprintk:       argsNone,
+	asm.FnSnprintf:           argR1,
+	asm.FnSnprintfBtf:        argR1,
+	asm.FnStrncmp:            argsNone,
+	asm.FnStrtol:             argR4,
+	asm.FnStrtoul:            argR4,
+	asm.FnProbeReadKernel:    argR1,
+	asm.FnProbeReadKernelStr: argR1,
+	asm.FnProbeReadUser:      argR1,
+	asm.FnProbeReadUserStr:   argR1,
+
+	asm.FnPerfEventOutput:      argR2,
+	asm.FnPerfEventRead:        argsNone,
+	asm.FnPerfEventReadValue:   argR3,
+	asm.FnRingbufOutput:        argR1,
+	asm.FnRingbufReserve:       argR1,
+	asm.FnRingbufSubmit:        argsNone,
+	asm.FnRingbufDiscard:       argsNone,
+	asm.FnRingbufQuery:         argsNone,
+	asm.FnRingbufReserveDynptr: argR1 | argR4,
+	asm.FnRingbufSubmitDynptr:  argR1,
+	asm.FnRingbufDiscardDynptr: argR1,
+	asm.FnUserRingbufDrain:     argR1,
+
+	// A dynptr over a map value is a second way to write that value, so the
+	// memory behind it counts as written.
+	asm.FnDynptrFromMem: argR1 | argR4,
+	asm.FnDynptrRead:    argR1,
+	asm.FnDynptrWrite:   argsNone,
+	asm.FnDynptrData:    argsNone,
+
+	asm.FnTimerInit:        argR1,
+	asm.FnTimerSetCallback: argR1,
+	asm.FnTimerStart:       argR1,
+	asm.FnTimerCancel:      argR1,
+	asm.FnSpinLock:         argR1,
+	asm.FnSpinUnlock:       argR1,
+	asm.FnKptrXchg:         argR1,
+}
+
+// writtenArgs returns the arguments through which the call in may write.
+// A call to another BPF function writes nothing by itself: its body is
+// scanned. A kfunc can write through any argument it has (kfuncArgs). coll is
+// the ELF the program is from, or nil.
+func writtenArgs(in asm.Instruction, coll *ebpf.CollectionSpec) helperArgs {
+	if in.IsFunctionCall() {
+		return argsNone
+	}
+	if in.IsKfuncCall() {
+		return kfuncArgs(in.Reference(), coll)
+	}
+	if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok && in.IsBuiltinCall() {
+		return args
+	}
+	return argsAll
+}
+
+// queriesBloomFilter reports whether the call in is a bpf_map_peek_elem on a
+// map that is a Bloom filter on every path (r1), which reads its value
+// argument instead of writing it.
+func queriesBloomFilter(in asm.Instruction, r1 roRegisterIdentity) bool {
+	return r1.bloom && in.IsBuiltinCall() && asm.BuiltinFunc(in.Constant) == asm.FnMapPeekElem
+}
+
+// isBloomFilter reports whether spec is a Bloom filter or a map of them, whose
+// lookup returns one under the outer map's name. The kernel refuses a peek on
+// the outer map itself.
+func isBloomFilter(spec *ebpf.MapSpec) bool {
+	if spec != nil && (spec.Type == ebpf.ArrayOfMaps || spec.Type == ebpf.HashOfMaps) {
+		spec = spec.InnerMap
+	}
+	return spec != nil && spec.Type == ebpf.BloomFilter
+}
+
+// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
+// the prototype in the plugin's BTF, which the loader compares with the
+// kernel's. The others hold whatever the program last had there: clang leaves
+// a function's own arguments in place until it needs the registers. Without a
+// prototype all five count.
+func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
+	if coll == nil || coll.Types == nil || name == "" {
+		return argsAll
+	}
+	var fn *btf.Func
+	if err := coll.Types.TypeByName(name, &fn); err != nil {
+		return argsAll
+	}
+	proto, ok := fn.Type.(*btf.FuncProto)
+	if !ok {
+		return argsAll
+	}
+	args, next := argsNone, asm.R1
+	for _, param := range proto.Params {
+		size, err := btf.Sizeof(param.Type)
+		if err != nil || size > 8 || next > asm.R5 {
+			return argsAll
+		}
+		args |= 1 << (next - asm.R1)
+		next++
+	}
+	return args
+}

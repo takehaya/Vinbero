@@ -84,6 +84,9 @@ type Demux struct {
 	// importVRFs names the VRFs the built-in applier places a VPN path in.
 	// Nil until SetVPNImportResolver is called; see builtinDeliveryState.
 	importVRFs func(*bgp.VPNRoute) []uint32
+	// evpnL3ImportVRFs names the VRFs the built-in applier places an EVPN RT5
+	// path in. Nil until SetEVPNL3ImportResolver is called.
+	evpnL3ImportVRFs func(*bgp.EVPNRoute) []uint32
 	// endOfRIB receives the End-of-RIB markers. Nil until
 	// SetEndOfRIBHandler is called; the markers are dropped then.
 	endOfRIB func(peer netip.Addr, family bgp.Family)
@@ -126,6 +129,14 @@ func (d *Demux) SetVPNImportResolver(resolve func(*bgp.VPNRoute) []uint32) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.importVRFs = resolve
+}
+
+// SetEVPNL3ImportResolver installs the function that names the VRFs the
+// built-in applier places an EVPN RT5 path in. Call before Start.
+func (d *Demux) SetEVPNL3ImportResolver(resolve func(*bgp.EVPNRoute) []uint32) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.evpnL3ImportVRFs = resolve
 }
 
 // SetEndOfRIBHandler installs the function that receives each End-of-RIB
