@@ -394,6 +394,12 @@ func TestXDPProgEndpointVRFSelection(t *testing.T) {
 			sid := endT(t, n, flavorUSD, vrf)
 			return encap(sid, []net.IP{sid}, false)
 		}},
+		{"End.T USD no SRH IPv4 inner", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
+			return encap(endT(t, n, flavorUSD, vrf), nil, true)
+		}},
+		{"End.T USD no SRH IPv6 inner", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
+			return encap(endT(t, n, flavorUSD, vrf), nil, false)
+		}},
 		{"End.T USP", func(t *testing.T, n int, vrf uint32) ([]byte, error) {
 			sid := endT(t, n, flavorUSP, vrf)
 			return buildSRv6Packet(src, sid, []net.IP{sid}, 0)

@@ -49,26 +49,57 @@ static __always_inline int nosrh_fib_v6(
 }
 
 // Shared no-SRH tunnel decap: strip the outer IPv6 (no SRH on the wire)
-// and forward the inner packet by FIB. aux selects the VRF through its
-// leading bytes (the l3vrf view), falling back to the ingress interface.
+// and forward the inner packet by FIB on fib_ifindex (srv6_fib_dev).
 // Callers must not derive ip6h before this runs (see the End.AS note:
 // clang would elide the decap helper's own eth bounds check and the
 // verifier rejects it).
-static __always_inline int nosrh_decap_and_fib(struct xdp_md *ctx,
-                                               struct sid_aux_entry *aux,
-                                               __u8 nh, __u16 l3_off)
+static __always_inline int nosrh_decap_and_fib_on(struct xdp_md *ctx,
+                                                  __u32 fib_ifindex,
+                                                  __u8 nh, __u16 l3_off)
 {
     if (nh == IPPROTO_IPIP) {
         if (CALL_WITH_CONST_L3(l3_off, srv6_decap_nosrh, ctx, IPPROTO_IPIP, nh) != 0)
             return XDP_DROP;
-        return nosrh_fib_v4(ctx, aux_vrf_or_ingress_ifindex(aux, ctx));
+        return nosrh_fib_v4(ctx, fib_ifindex);
     }
     if (nh == IPPROTO_IPV6) {
         if (CALL_WITH_CONST_L3(l3_off, srv6_decap_nosrh, ctx, IPPROTO_IPV6, nh) != 0)
             return XDP_DROP;
-        return nosrh_fib_v6(ctx, aux_vrf_or_ingress_ifindex(aux, ctx));
+        return nosrh_fib_v6(ctx, fib_ifindex);
     }
     return XDP_DROP;
+}
+
+// nosrh_decap_and_fib_on with the VRF that aux selects through its leading
+// bytes (the l3vrf view), falling back to the ingress interface.
+static __always_inline int nosrh_decap_and_fib(struct xdp_md *ctx,
+                                               struct sid_aux_entry *aux,
+                                               __u8 nh, __u16 l3_off)
+{
+    return nosrh_decap_and_fib_on(ctx, aux_vrf_or_ingress_ifindex(aux, ctx), nh, l3_off);
+}
+
+// End, End.AN and End.T reached without an SRH
+// (DEFINE_ENDPOINT_LOCALSID_OR): RFC 8986 Sec.4.16.3 decapsulates an IPv4
+// or IPv6 payload for a USD SID, and every other packet is the SID's
+// upper-layer header, which the kernel processes or refuses (Sec.4.1.1),
+// as for classic End.X and uA without an SRH. The exposed packet is looked
+// up in End.T's VRF, or on the ingress interface; a plugin SID that handed
+// its packet to the built-in needs a VRF grant (resolve_decap_vrf).
+static __always_inline int endpoint_nosrh_usd(struct xdp_md *ctx,
+                                              struct tailcall_ctx *tctx,
+                                              struct sid_aux_entry *aux,
+                                              __u16 l3_off)
+{
+    __u8 nh = tctx->inner_proto;
+    if (tctx->sid_entry.flavor != SRV6_LOCAL_FLAVOR_USD)
+        return XDP_PASS;
+    if (nh != IPPROTO_IPIP && nh != IPPROTO_IPV6)
+        return XDP_PASS;
+    __u32 fib_ifindex;
+    if (resolve_decap_vrf(&tctx->sid_entry, aux, ctx, &fib_ifindex) != 0)
+        return XDP_DROP;
+    return nosrh_decap_and_fib_on(ctx, fib_ifindex, nh, l3_off);
 }
 
 // No-SRH USD decap towards an adjacency (End.X family): look the nexthop
@@ -138,21 +169,24 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
 
 // ========== Pattern A: localsid-only actions ==========
 
-DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end, process_end)
+DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end, process_end,
+                            endpoint_nosrh_usd(ctx, tctx, NULL, l3_off))
 DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di)
 // End.AN (service programming, SR-aware service): the packet processing
 // is exactly End — the co-located service understands the SRH itself.
 // The dedicated slot exists for per-SID accounting and as the anchor for
 // future service-liveness wiring; the aux carries catalog metadata the
 // data plane never reads.
-DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_an, process_end)
+DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end_an, process_end,
+                            endpoint_nosrh_usd(ctx, tctx, NULL, l3_off))
 
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_t, process_end_t)
+DEFINE_ENDPOINT_LOCALSID_AUX_OR(tailcall_endpoint_end_t, process_end_t,
+                                endpoint_nosrh_usd(ctx, tctx, aux, l3_off))
 // End.X: handwritten dual body. The no-SRH dispatcher forwards tunnel
-// payloads to any slot, and the LOCALSID_AUX macro would parse the inner
-// header as an SRH; classic End.X with reduced encap and the USD flavor
-// instead decaps towards the adjacency, everything else goes to the
-// kernel for local delivery (bare End.X SID, same as uA).
+// payloads to any slot; classic End.X with reduced encap and the USD
+// flavor decaps towards the adjacency rather than by a FIB lookup, and
+// everything else goes to the kernel for local delivery (bare End.X SID,
+// same as uA).
 SEC("xdp")
 int tailcall_endpoint_end_x(struct xdp_md *ctx)
 {

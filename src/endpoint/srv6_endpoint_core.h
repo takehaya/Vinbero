@@ -40,6 +40,15 @@ struct endpoint_ctx {
     __u16 l3_offset;  // distance from packet start to IPv6 header (14/18/22)
 };
 
+// Whether an SRH (a Routing header of type 4) directly follows ip6h, which
+// must be bounds-checked for a struct ipv6hdr.
+static __always_inline int ipv6_srh_follows(const struct ipv6hdr *ip6h, const void *data_end)
+{
+    const struct ipv6_sr_hdr *srh = (const struct ipv6_sr_hdr *)(ip6h + 1);
+    return ip6h->nexthdr == IPPROTO_ROUTING && (const void *)(srh + 1) <= data_end &&
+           srh->type == IPV6_SRCRT_TYPE_4;
+}
+
 // Initialize endpoint context and perform common SL checks
 // Returns:
 //   0: Success, context initialized
@@ -70,7 +79,7 @@ static __always_inline int endpoint_init(
     ectx->new_sl = ectx->segments_left - 1;
 
     // Verify bounds
-    if (ectx->new_sl > srh->first_segment || ectx->new_sl > 9) {
+    if (!srh_has_segment(srh, ectx->new_sl) || ectx->new_sl > 9) {
         return -2;
     }
 

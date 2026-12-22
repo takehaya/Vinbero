@@ -129,11 +129,19 @@ func TestXDPProgEndpointRefusesHeadendContext(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Both endpoint dispatches are processed; End finds the SRH in
-		// the packet either way.
-		if dispatch == dispatchLocalSID || dispatch == dispatchNoSRH {
+		// Both endpoint dispatches are accepted by tailcall_ctx_read_endpoint:
+		// DISPATCH_LOCALSID advances the SRH, while DISPATCH_NOSRH hands a
+		// non-USD End packet to the kernel untouched instead of parsing an SRH
+		// or dropping as a refused context.
+		if dispatch == dispatchLocalSID {
 			if got := outerDA(out, ethHeaderLen); !got.Equal(net.ParseIP(nextSeg)) {
 				t.Errorf("endpoint dispatch %d must be processed: ret = %d, DA = %s, want %s", dispatch, ret, got, nextSeg)
+			}
+			continue
+		}
+		if dispatch == dispatchNoSRH {
+			if ret != XDP_PASS || !bytes.Equal(out, pkt) {
+				t.Errorf("endpoint dispatch %d: ret = %d (DA %s), want an untouched XDP_PASS", dispatch, ret, outerDA(out, ethHeaderLen))
 			}
 			continue
 		}

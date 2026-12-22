@@ -347,6 +347,12 @@ func vrfTableOnlyBehaviors(h *xdpTestHelper, dst4, dst6 string) []vrfTableOnlyBe
 		{"End.T USD IPv6 inner", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
 			return encap(t, endT(t, n, flavorUSD, vrf), true, false), true
 		}},
+		{"End.T USD no SRH IPv4 inner", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
+			return encap(t, endT(t, n, flavorUSD, vrf), false, true), true
+		}},
+		{"End.T USD no SRH IPv6 inner", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
+			return encap(t, endT(t, n, flavorUSD, vrf), false, false), true
+		}},
 		{"uT shift", func(t *testing.T, n int, vrf uint32) ([]byte, bool) {
 			if dst6 != vrfSelDst6 {
 				return nil, false // the shifted DA is fixed: a routed one

@@ -99,6 +99,17 @@ struct ipv6_sr_hdr {
     struct in6_addr segments[0]; // Segment list (variable length)
 } __attribute__((packed));
 
+// Whether Segment List[idx] lies inside the SRH: idx is at most Last Entry,
+// and the segment list that Last Entry declares fits in Hdr Ext Len (8-octet
+// units, 16 bytes per segment). Without this, bytes of the payload behind a
+// short SRH would be read as a segment (RFC 8986 Sec.4.1 S08-S09 and RFC
+// 8754 Sec.4.3.1.1 refuse such a packet too).
+static __always_inline int srh_has_segment(const struct ipv6_sr_hdr *srh, __u8 idx)
+{
+    return idx <= srh->first_segment &&
+           srh->hdrlen >= 2 * (srh->first_segment + 1);
+}
+
 // SRH Flags (RFC 8754)
 #define SR6_FLAG1_PROTECTED (1 << 6)
 #define SR6_FLAG1_OAM       (1 << 5)
