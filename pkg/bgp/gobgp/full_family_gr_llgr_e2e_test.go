@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -16,7 +17,10 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -122,18 +126,19 @@ func (s *liveSIDRecordStore) SaveServiceSIDRecords(recs []export.ServiceSIDRecor
 	return nil
 }
 
-func newLiveGRVRFManager(t *testing.T) (*vrfbgp.Manager, uint32) {
+func newLiveGRVRFManager(t *testing.T, vrfIfindex, sviIfindex uint32) (*vrfbgp.Manager, uint32) {
 	t.Helper()
 	vm := vrfbgp.NewManager()
-	if _, err := vm.VRF().SetDevice("tenant-a", vrf.Device{TableID: 100, Ifindex: 11}); err != nil {
+	if _, err := vm.VRF().SetDevice("tenant-a", vrf.Device{TableID: 100, Ifindex: vrfIfindex}); err != nil {
 		t.Fatalf("SetDevice: %v", err)
 	}
-	if _, err := vm.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 50}); err != nil {
+	if _, err := vm.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: sviIfindex}); err != nil {
 		t.Fatalf("SetBridge: %v", err)
 	}
 	if _, err := vm.VRF().SetIRB("evi-100", vrf.IRB{
 		L3VRF: "tenant-a", AnycastMAC: "02:00:00:00:01:00",
 		AnycastIPv4: "10.10.0.1/24", AnycastIPv6: "2001:db8:10::1/64",
+		ArpNdSuppression: true,
 	}); err != nil {
 		t.Fatalf("SetIRB: %v", err)
 	}
@@ -295,11 +300,18 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 		_ = objs1.Close()
 		t.Fatalf("NewResourceManager: %v", err)
 	}
+	// Create a real VRF + bridge SVI in an isolated netns (without moving the
+	// GoBGP TCP speakers out of the host netns) plus an operator manual
+	// NUD_PERMANENT entry (without NTF_EXT_LEARNED) to verify real kernel SVI
+	// neighbor retention, in-place adoption, and post-EoR sweep across GR.
+	sviNS, vrfIfindex, sviIfindex := createIsolatedGRSVI(t, "10.10.0.250", "02:fe:fe:fe:fe:fa")
+	sviNeighOps := &nsIRBNeighOps{target: sviNS, inner: apply.NewNetlinkIRBNeighOps()}
+
 	sidStore := &liveSIDRecordStore{}
 	resolver := liveGRResolver{
-		vrfIfindex:    map[string]uint32{"tenant-a": 11},
+		vrfIfindex:    map[string]uint32{"tenant-a": vrfIfindex},
 		vrfTable:      map[string]uint32{"tenant-a": 100},
-		bridgeIfindex: map[uint16]uint32{100: 50},
+		bridgeIfindex: map[uint16]uint32{100: sviIfindex},
 	}
 	sharedFIB := newMemFIB()
 
@@ -447,7 +459,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	}
 
 	// Boot 1: start Vinbero speaker, applier, L3 + EVPN exporters.
-	vm1, l3VRFID := newLiveGRVRFManager(t)
+	vm1, l3VRFID := newLiveGRVRFManager(t, vrfIfindex, sviIfindex)
 	locs1 := newLiveGRLocatorManager(t)
 	sp1 := gobgp.NewSession(zap.NewNop())
 	if err := sp1.Start(ctx, bgp.GlobalConfig{LocalASN: localASN, RouterID: "10.0.1.2", ListenPort: liveGRSpeakerPort}); err != nil {
@@ -460,7 +472,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 		}
 	})
 	applier1 := apply.NewApplier(m1, locs1, vm1, sharedFIB, "LOC1", localASN, zap.NewNop(),
-		apply.WithGracefulRestart(), apply.WithSRPolicyIDStore(resMgr1))
+		apply.WithGracefulRestart(), apply.WithSRPolicyIDStore(resMgr1), apply.WithIRBNeighOps(sviNeighOps))
 	recs1 := export.NewServiceSIDRecords(sidStore, zap.NewNop())
 	l3Exp1 := export.New(sp1.AsProducer(gobgp.ProducerExport), m1, locs1, vm1, resolver, "2001:db8::2", export.UnderlayConfig{}, zap.NewNop())
 	l3Exp1.SetServiceSIDRecords(recs1)
@@ -469,7 +481,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	}
 	evpnExp1 := export.NewEVPNExporter(sp1, m1, locs1, "2001:db8::2", zap.NewNop())
 	evpnExp1.SetServiceSIDRecords(recs1)
-	if err := evpnExp1.EnableBD(mustGetBinding(t, vm1, "evi-100"), 100, 50); err != nil {
+	if err := evpnExp1.EnableBD(mustGetBinding(t, vm1, "evi-100"), 100, sviIfindex); err != nil {
 		t.Fatalf("evpnExp1 EnableBD: %v", err)
 	}
 
@@ -505,10 +517,13 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 		_, errT2 := m1.GetHeadendV4In(0, "10.70.0.2/32")
 		uplinks, _ := m1.ListMupUplinkV4Owners()
 		polIDs, _ := m1.ListSRPolicyIDs()
+		sviNeighs, _ := sviNeighOps.ListPermanentLearnedNeigh(int(sviIfindex))
 		return f1 && f2 && es1 && es2 && u1 && u2 &&
 			err1 == nil && hVPN1.PolicyId != 0 && err2 == nil && hVPN2.PolicyId != 0 &&
 			errIRB1 == nil && errRT5 == nil && errT1 == nil && errT2 == nil &&
 			len(uplinks) == 2 && len(polIDs) == 2 &&
+			sviNeighs[netip.MustParseAddr("10.10.0.30")].String() == "02:00:00:00:00:30" &&
+			sviNeighs[netip.MustParseAddr("10.10.0.31")].String() == "02:00:00:00:00:31" &&
 			sharedFIB.has("198.51.100.1/32") && sharedFIB.has("198.51.100.2/32") &&
 			sharedFIB.has("2001:db8:71::/64") && sharedFIB.has("2001:db8:72::/64")
 	})
@@ -569,7 +584,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("boot 2 NewResourceManager: %v", err)
 	}
-	vm2, _ := newLiveGRVRFManager(t)
+	vm2, _ := newLiveGRVRFManager(t, vrfIfindex, sviIfindex)
 	locs2 := newLiveGRLocatorManager(t)
 	recs2 := export.NewServiceSIDRecords(sidStore, zap.NewNop())
 	retainedSIDs := export.RetainSIDsWithBridges(m2, locs2, recs2, resolver, resolver, zap.NewNop())
@@ -581,8 +596,15 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	t.Cleanup(func() { _ = sp2.Stop(ctx) })
 
 	applier2 := apply.NewApplier(m2, locs2, vm2, sharedFIB, "LOC1", localASN, zap.NewNop(),
-		apply.WithGracefulRestart(), apply.WithSRPolicyIDStore(resMgr2))
+		apply.WithGracefulRestart(), apply.WithSRPolicyIDStore(resMgr2), apply.WithIRBNeighOps(sviNeighOps))
 	t.Cleanup(applier2.Close)
+
+	// Verify kernel SVI NUD_PERMANENT | NTF_EXT_LEARNED neighbors survived graceful
+	// shutdown and Boot 2 startup before peers reconnect.
+	preSweepSVI, err := sviNeighOps.ListPermanentLearnedNeigh(int(sviIfindex))
+	if err != nil || len(preSweepSVI) != 2 {
+		t.Fatalf("pre-sweep SVI permanent learned neighbors = (%v, %v), want 2 retained entries", preSweepSVI, err)
+	}
 
 	// Re-enable L3 + EVPN exporters BEFORE adding BGP peers so retained SIDs are adopted!
 	l3Exp2 := export.New(sp2.AsProducer(gobgp.ProducerExport), m2, locs2, vm2, resolver, "2001:db8::2", export.UnderlayConfig{}, zap.NewNop())
@@ -594,7 +616,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	evpnExp2 := export.NewEVPNExporter(sp2, m2, locs2, "2001:db8::2", zap.NewNop())
 	evpnExp2.SetRetainedSIDs(retainedSIDs)
 	evpnExp2.SetServiceSIDRecords(recs2)
-	if err := evpnExp2.EnableBD(mustGetBinding(t, vm2, "evi-100"), 100, 50); err != nil {
+	if err := evpnExp2.EnableBD(mustGetBinding(t, vm2, "evi-100"), 100, sviIfindex); err != nil {
 		t.Fatalf("evpnExp2 EnableBD: %v", err)
 	}
 
@@ -652,9 +674,26 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 		if res.Failed != 0 {
 			t.Fatalf("SweepRetained had failures: %+v", res)
 		}
+		if res.SVINeighbors != 1 {
+			t.Fatalf("SweepRetained SVINeighbors = %d, want 1 (withdrawn 10.10.0.31)", res.SVINeighbors)
+		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for full-family EoR sweep after restart")
 	}
+
+	// Verify kernel SVI neighbors after EVPN EoR sweep: kept 10.10.0.30 intact,
+	// withdrawn 10.10.0.31 swept, operator manual NUD_PERMANENT 10.10.0.250 untouched!
+	postSweepSVI, err := sviNeighOps.ListPermanentLearnedNeigh(int(sviIfindex))
+	if err != nil {
+		t.Fatalf("post-sweep ListPermanentLearnedNeigh: %v", err)
+	}
+	if postSweepSVI[netip.MustParseAddr("10.10.0.30")].String() != "02:00:00:00:00:30" {
+		t.Fatalf("adopted SVI neighbor 10.10.0.30 = %v, want 02:00:00:00:00:30", postSweepSVI)
+	}
+	if _, exists := postSweepSVI[netip.MustParseAddr("10.10.0.31")]; exists {
+		t.Fatalf("withdrawn SVI neighbor 10.10.0.31 survived EoR sweep: %v", postSweepSVI)
+	}
+	assertManualPermanentNeighPresent(t, sviNeighOps, int(sviIfindex), "10.10.0.250")
 
 	// Verify 3-range bd_peer indices are UNCHANGED across restart and withdrawn peers swept!
 	floodIdxAfter, ok := findBdPeerIndexBySID(t, m2, 100, bpf.FloodPeerRange, "fd00:9:9:10::")
@@ -1026,4 +1065,130 @@ func testLivePart2LLGR(t *testing.T) {
 		h3, err3 := m.GetHeadendV4("10.90.3.0/24")
 		return err2 != nil && err3 == nil && slices.Equal(ecmpMemberSIDs(t, m, h3.GroupId), []string{"fd00:b:b:3::"})
 	})
+}
+
+func createIsolatedGRSVI(t *testing.T, manualIPStr, manualMACStr string) (netns.NsHandle, uint32, uint32) {
+	t.Helper()
+	type result struct {
+		ns     netns.NsHandle
+		vrfIdx uint32
+		sviIdx uint32
+		err    error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		origNS, err := netns.Get()
+		if err != nil {
+			ch <- result{err: fmt.Errorf("netns.Get: %w", err)}
+			return
+		}
+		defer func() {
+			_ = netns.Set(origNS)
+			_ = origNS.Close()
+		}()
+		testNS, err := netns.New()
+		if err != nil {
+			ch <- result{err: fmt.Errorf("netns.New: %w", err)}
+			return
+		}
+		v := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "tenant-a"}, Table: 100}
+		if err := netlink.LinkAdd(v); err != nil {
+			_ = testNS.Close()
+			ch <- result{err: fmt.Errorf("LinkAdd tenant-a: %w", err)}
+			return
+		}
+		if err := netlink.LinkSetUp(v); err != nil {
+			_ = testNS.Close()
+			ch <- result{err: fmt.Errorf("LinkSetUp tenant-a: %w", err)}
+			return
+		}
+		br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br100"}}
+		if err := netlink.LinkAdd(br); err != nil {
+			_ = testNS.Close()
+			ch <- result{err: fmt.Errorf("LinkAdd br100: %w", err)}
+			return
+		}
+		if err := netlink.LinkSetMaster(br, v); err != nil {
+			_ = testNS.Close()
+			ch <- result{err: fmt.Errorf("LinkSetMaster br100: %w", err)}
+			return
+		}
+		if err := netlink.LinkSetHardwareAddr(br, net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x00}); err != nil {
+			_ = testNS.Close()
+			ch <- result{err: fmt.Errorf("LinkSetHardwareAddr br100: %w", err)}
+			return
+		}
+		if err := netlink.LinkSetUp(br); err != nil {
+			_ = testNS.Close()
+			ch <- result{err: fmt.Errorf("LinkSetUp br100: %w", err)}
+			return
+		}
+		for _, cidr := range []string{"10.10.0.1/24", "2001:db8:10::1/64"} {
+			a, err := netlink.ParseAddr(cidr)
+			if err != nil {
+				_ = testNS.Close()
+				ch <- result{err: fmt.Errorf("ParseAddr(%s): %w", cidr, err)}
+				return
+			}
+			if a.IP.To4() == nil {
+				a.Flags = unix.IFA_F_NODAD
+			}
+			if err := netlink.AddrAdd(br, a); err != nil {
+				_ = testNS.Close()
+				ch <- result{err: fmt.Errorf("AddrAdd(%s): %w", cidr, err)}
+				return
+			}
+		}
+		vl, _ := netlink.LinkByName("tenant-a")
+		bl, _ := netlink.LinkByName("br100")
+		manualMAC, _ := net.ParseMAC(manualMACStr)
+		if err := netlink.NeighAdd(&netlink.Neigh{
+			LinkIndex:    bl.Attrs().Index,
+			Family:       unix.AF_INET,
+			State:        netlink.NUD_PERMANENT,
+			IP:           net.ParseIP(manualIPStr).To4(),
+			HardwareAddr: manualMAC,
+		}); err != nil {
+			_ = testNS.Close()
+			ch <- result{err: fmt.Errorf("NeighAdd manual permanent: %w", err)}
+			return
+		}
+		ch <- result{
+			ns:     testNS,
+			vrfIdx: uint32(vl.Attrs().Index),
+			sviIdx: uint32(bl.Attrs().Index),
+		}
+	}()
+	r := <-ch
+	if r.err != nil {
+		t.Fatalf("createIsolatedGRSVI: %v", r.err)
+	}
+	t.Cleanup(func() { _ = r.ns.Close() })
+	return r.ns, r.vrfIdx, r.sviIdx
+}
+
+func assertManualPermanentNeighPresent(t *testing.T, ops *nsIRBNeighOps, sviIfindex int, ipStr string) {
+	t.Helper()
+	wantIP := net.ParseIP(ipStr).To4()
+	found := false
+	err := ops.runInNS(func() error {
+		neighs, err := netlink.NeighList(sviIfindex, netlink.FAMILY_V4)
+		if err != nil {
+			return err
+		}
+		for _, n := range neighs {
+			if n.IP.Equal(wantIP) && (n.State&netlink.NUD_PERMANENT) != 0 && (n.Flags&netlink.NTF_EXT_LEARNED) == 0 {
+				found = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NeighList manual permanent check: %v", err)
+	}
+	if !found {
+		t.Fatalf("operator manual NUD_PERMANENT neighbor %s (without NTF_EXT_LEARNED) was removed", ipStr)
+	}
 }

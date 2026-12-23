@@ -21,9 +21,19 @@ type retainedESPeer struct {
 	groupID uint32
 }
 
+// retainedIRBNeighKey identifies one earlier-run kernel SVI
+// NUD_PERMANENT | NTF_EXT_LEARNED neighbor entry.
+type retainedIRBNeighKey struct {
+	sviIfindex int
+	ip         netip.Addr
+}
+
 // retainedEVPNState is the earlier run's EVPN forwarding state kept across
 // graceful restart until SweepRetained (guarded by evpnMu after NewApplier).
 type retainedEVPNState struct {
+	// irbNeigh holds earlier-run kernel SVI NUD_PERMANENT | NTF_EXT_LEARNED
+	// neighbors on active IRB bridges.
+	irbNeigh map[retainedIRBNeighKey]struct{}
 	// fdb maps earlier-run OwnerBGPEVPN FDB keys to their recorded peer_index.
 	fdb map[bpf.FdbKey]uint16
 	// floodPeers maps {bdID, canonicalSID} -> index for [0..31] OwnerBGPEVPN peers.
@@ -46,6 +56,7 @@ type retainedEVPNState struct {
 
 func newRetainedEVPNState() *retainedEVPNState {
 	return &retainedEVPNState{
+		irbNeigh:     make(map[retainedIRBNeighKey]struct{}),
 		fdb:          make(map[bpf.FdbKey]uint16),
 		floodPeers:   make(map[evpnPeerKey]uint16),
 		esPeers:      make(map[esDestKey]retainedESPeer),
@@ -56,7 +67,7 @@ func newRetainedEVPNState() *retainedEVPNState {
 }
 
 func (re *retainedEVPNState) empty() bool {
-	return len(re.fdb) == 0 && len(re.floodPeers) == 0 && len(re.esPeers) == 0 &&
+	return len(re.irbNeigh) == 0 && len(re.fdb) == 0 && len(re.floodPeers) == 0 && len(re.esPeers) == 0 &&
 		len(re.unicastPeers) == 0 && len(re.extraPeers) == 0 && len(re.groups) == 0 &&
 		!re.danglingLearnedPending
 }
@@ -79,13 +90,14 @@ func canonicalEVPNPeerKey(pk evpnPeerKey) evpnPeerKey {
 	return pk
 }
 
-// retainEarlierEVPN inventories the EVPN FDB entries, 3-range bd_peer entries
-// ([0..31] flood, [32..63] ES aliasing via ListBdPeerL2Ext, [64..127] unicast),
-// and EVPN ECMP groups left by the earlier run of localASN. Runs in NewApplier
-// before any route arrives.
+// retainEarlierEVPN inventories the EVPN SVI permanent learned neighbors, FDB
+// entries, 3-range bd_peer entries ([0..31] flood, [32..63] ES aliasing via
+// ListBdPeerL2Ext, [64..127] unicast), and EVPN ECMP groups left by the
+// earlier run of localASN. Runs in NewApplier before any route arrives.
 func (a *Applier) retainEarlierEVPN() {
 	re := newRetainedEVPNState()
 	owner := bpf.OwnerBGPEVPN(a.localASN)
+	a.inventoryRetainedIRBNeighbors(re)
 	a.inventoryRetainedEVPNFDB(re, owner)
 	a.inventoryRetainedEVPNPeers(re, owner)
 	a.inventoryRetainedEVPNGroups(re)
@@ -93,12 +105,67 @@ func (a *Applier) retainEarlierEVPN() {
 		a.evpn.retained = re
 	}
 	a.logger.Info("graceful restart: inventoried EVPN forwarding state of the earlier run",
+		zap.Int("evpn_svi_neighbors", len(re.irbNeigh)),
 		zap.Int("evpn_fdb", len(re.fdb)),
 		zap.Int("evpn_flood_peers", len(re.floodPeers)),
 		zap.Int("evpn_es_peers", len(re.esPeers)),
 		zap.Int("evpn_unicast_peers", len(re.unicastPeers)),
 		zap.Int("evpn_extra_peers", len(re.extraPeers)),
 		zap.Int("evpn_groups", len(re.groups)))
+}
+
+func (a *Applier) activeIRBSVIIfindexes() []int {
+	if a.vrfBindings == nil {
+		return nil
+	}
+	seen := make(map[int]struct{})
+	var out []int
+	for _, v := range a.vrfBindings.VRF().List() {
+		if v.Bridge == nil || v.IRB == nil || v.Bridge.Ifindex == 0 {
+			continue
+		}
+		idx := int(v.Bridge.Ifindex)
+		if _, dup := seen[idx]; dup {
+			continue
+		}
+		seen[idx] = struct{}{}
+		out = append(out, idx)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (a *Applier) inventoryRetainedIRBNeighbors(re *retainedEVPNState) {
+	if a.irbNeigh == nil {
+		return
+	}
+	for _, sviIdx := range a.activeIRBSVIIfindexes() {
+		learned, err := a.irbNeigh.ListPermanentLearnedNeigh(sviIdx)
+		if err != nil {
+			a.logger.Warn("graceful restart: list SVI permanent learned neighbors; those not listed are not swept",
+				zap.Int("svi_ifindex", sviIdx), zap.Error(err))
+			continue
+		}
+		for ip := range learned {
+			re.irbNeigh[retainedIRBNeighKey{sviIfindex: sviIdx, ip: ip.Unmap()}] = struct{}{}
+		}
+	}
+}
+
+// removeEarlierRunIRBNeighbors sweeps NUD_PERMANENT | NTF_EXT_LEARNED SVI
+// neighbors left by an earlier killed or graceful-restart run when starting
+// without graceful restart. Operator manual NUD_PERMANENT entries (without
+// NTF_EXT_LEARNED) are never listed or removed.
+func (a *Applier) removeEarlierRunIRBNeighbors() {
+	if a.irbNeigh == nil {
+		return
+	}
+	for _, sviIdx := range a.activeIRBSVIIfindexes() {
+		if err := a.sweepPermanentLearnedNeighLocked(sviIdx); err != nil {
+			a.logger.Warn("remove earlier-run SVI permanent learned neighbors",
+				zap.Int("svi_ifindex", sviIdx), zap.Error(err))
+		}
+	}
 }
 
 func (a *Applier) inventoryRetainedEVPNFDB(re *retainedEVPNState, owner bpf.OwnerTag) {
@@ -210,6 +277,26 @@ func (a *Applier) inventoryRetainedEVPNGroups(re *retainedEVPNState) {
 
 // Adoption helpers: all called while holding evpnMu.
 
+func (a *Applier) adoptRetainedIRBNeighLocked(sviIfindex int, ip netip.Addr) {
+	re := a.evpn.retained
+	if re == nil || sviIfindex <= 0 || !ip.IsValid() {
+		return
+	}
+	delete(re.irbNeigh, retainedIRBNeighKey{sviIfindex: sviIfindex, ip: ip.Unmap()})
+}
+
+func (a *Applier) clearRetainedIRBNeighForSVILocked(sviIfindex int) {
+	re := a.evpn.retained
+	if re == nil || sviIfindex <= 0 {
+		return
+	}
+	for k := range re.irbNeigh {
+		if k.sviIfindex == sviIfindex {
+			delete(re.irbNeigh, k)
+		}
+	}
+}
+
 func (a *Applier) adoptRetainedFDBLocked(bdID uint16, mac net.HardwareAddr) {
 	re := a.evpn.retained
 	if re == nil || len(mac) != 6 {
@@ -277,11 +364,13 @@ func (a *Applier) commitRetainedESPeerLocked(dk esDestKey) {
 
 // sweepRetainedEVPNLocked deletes un-adopted earlier-run EVPN forwarding state
 // in strict dependency order:
-//  1. Un-adopted OwnerBGPEVPN FDB entries (failures mark (bdID, peer_index) stuck).
-//  2. Un-adopted & non-stuck OwnerBGPEVPN bd_peer entries across [0..31],
+//  1. Un-adopted kernel SVI NUD_PERMANENT | NTF_EXT_LEARNED neighbors (leaving
+//     operator manual NUD_PERMANENT entries without NTF_EXT_LEARNED untouched).
+//  2. Un-adopted OwnerBGPEVPN FDB entries (failures mark (bdID, peer_index) stuck).
+//  3. Un-adopted & non-stuck OwnerBGPEVPN bd_peer entries across [0..31],
 //     [32..63], [64..127] (failures on ES peers mark GroupId stuck) +
 //     sweepDanglingLearnedFDB.
-//  3. Un-adopted & non-stuck OwnerBGPEVPNGroup ECMP groups.
+//  4. Un-adopted & non-stuck OwnerBGPEVPNGroup ECMP groups.
 //
 // Caller holds evpnMu.
 func (a *Applier) sweepRetainedEVPNLocked(out *RetainedSweep, errs *[]error) {
@@ -294,6 +383,7 @@ func (a *Applier) sweepRetainedEVPNLocked(out *RetainedSweep, errs *[]error) {
 	stuckPeers := make(map[bpf.BdPeerKey]struct{})
 	stuckGroups := make(map[uint32]struct{})
 
+	a.sweepRetainedIRBNeighLocked(re, out, errs)
 	a.sweepRetainedEVPNFDBLocked(re, owner, stuckPeers, out, errs)
 	a.sweepRetainedEVPNPeersLocked(re, owner, stuckPeers, stuckGroups, out, errs)
 	a.sweepRetainedEVPNGroupsLocked(re, stuckGroups, out, errs)
@@ -301,6 +391,96 @@ func (a *Applier) sweepRetainedEVPNLocked(out *RetainedSweep, errs *[]error) {
 	if re.empty() {
 		a.evpn.retained = nil
 	}
+}
+
+func sortedRetainedIRBNeighKeys(m map[retainedIRBNeighKey]struct{}) []retainedIRBNeighKey {
+	return slices.SortedFunc(maps.Keys(m), func(a, b retainedIRBNeighKey) int {
+		return cmp.Or(cmp.Compare(a.sviIfindex, b.sviIfindex), a.ip.Compare(b.ip))
+	})
+}
+
+func (a *Applier) activeIRBNeighKeysLocked() (installed, pending map[retainedIRBNeighKey]struct{}) {
+	installed = make(map[retainedIRBNeighKey]struct{}, len(a.evpn.irbNeigh))
+	for nk, inst := range a.evpn.irbNeigh {
+		installed[retainedIRBNeighKey{sviIfindex: inst.sviIfindex, ip: nk.ip.Unmap()}] = struct{}{}
+	}
+	pending = make(map[retainedIRBNeighKey]struct{}, len(a.evpn.irbNeighPending))
+	for nk := range a.evpn.irbNeighPending {
+		if want, wantIf, _ := a.desiredIRBNeighLocked(nk); want {
+			pending[retainedIRBNeighKey{sviIfindex: wantIf, ip: nk.ip.Unmap()}] = struct{}{}
+		}
+	}
+	return installed, pending
+}
+
+func (a *Applier) sweepRetainedIRBNeighLocked(
+	re *retainedEVPNState,
+	out *RetainedSweep,
+	errs *[]error,
+) {
+	if len(re.irbNeigh) == 0 || a.irbNeigh == nil {
+		clear(re.irbNeigh)
+		return
+	}
+	installed, pending := a.activeIRBNeighKeysLocked()
+	// Re-check ListPermanentLearnedNeigh per SVI so an entry replaced with an
+	// operator manual NUD_PERMANENT (without NTF_EXT_LEARNED) during the GR
+	// window is never deleted.
+	currentBySVI := make(map[int]map[netip.Addr]net.HardwareAddr)
+	failedSVI := make(map[int]bool)
+	for _, k := range sortedRetainedIRBNeighKeys(re.irbNeigh) {
+		if _, ok := installed[k]; ok {
+			delete(re.irbNeigh, k)
+			continue
+		}
+		if _, wait := pending[k]; wait {
+			// Keep the earlier run's working neighbor in re.irbNeigh while
+			// this run's SetPermanentNeigh retries: if the route withdraws
+			// before install succeeds, retrySweepRetainedEVPNLocked sweeps it.
+			continue
+		}
+		learned, listed := a.cachedPermanentLearnedNeighLocked(k.sviIfindex, currentBySVI, failedSVI, out, errs)
+		if !listed {
+			continue
+		}
+		if _, stillLearned := learned[k.ip]; !stillLearned {
+			delete(re.irbNeigh, k)
+			continue
+		}
+		if err := a.irbNeigh.DelPermanentNeigh(k.sviIfindex, k.ip); err != nil {
+			a.logger.Error("graceful restart: sweep SVI permanent learned neighbor",
+				zap.Int("svi_ifindex", k.sviIfindex), zap.Stringer("ip", k.ip), zap.Error(err))
+			out.Failed++
+			*errs = append(*errs, fmt.Errorf("EVPN SVI neighbor ifindex %d %s: %w", k.sviIfindex, k.ip, err))
+			continue
+		}
+		delete(re.irbNeigh, k)
+		out.SVINeighbors++
+	}
+}
+
+func (a *Applier) cachedPermanentLearnedNeighLocked(
+	sviIfindex int,
+	cache map[int]map[netip.Addr]net.HardwareAddr,
+	failed map[int]bool,
+	out *RetainedSweep,
+	errs *[]error,
+) (map[netip.Addr]net.HardwareAddr, bool) {
+	if failed[sviIfindex] {
+		return nil, false
+	}
+	if learned, ok := cache[sviIfindex]; ok {
+		return learned, true
+	}
+	learned, err := a.irbNeigh.ListPermanentLearnedNeigh(sviIfindex)
+	if err != nil {
+		failed[sviIfindex] = true
+		out.Failed++
+		*errs = append(*errs, fmt.Errorf("list SVI %d permanent learned neighbors: %w", sviIfindex, err))
+		return nil, false
+	}
+	cache[sviIfindex] = learned
+	return learned, true
 }
 
 func (a *Applier) sweepRetainedEVPNFDBLocked(
@@ -463,8 +643,9 @@ func (a *Applier) retrySweepRetainedEVPNLocked() int {
 	var out RetainedSweep
 	var errs []error
 	a.sweepRetainedEVPNLocked(&out, &errs)
-	if out.EVPNFDB+out.EVPNPeers+out.EVPNGroups > 0 {
+	if out.SVINeighbors+out.EVPNFDB+out.EVPNPeers+out.EVPNGroups > 0 {
 		a.logger.Info("graceful restart: removed EVPN state of the earlier run that the sweep could not",
+			zap.Int("evpn_svi_neighbors", out.SVINeighbors),
 			zap.Int("evpn_fdb", out.EVPNFDB), zap.Int("evpn_peers", out.EVPNPeers),
 			zap.Int("evpn_groups", out.EVPNGroups), zap.Int("failed", out.Failed))
 	}

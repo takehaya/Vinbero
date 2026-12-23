@@ -192,13 +192,12 @@ type Applier struct {
 	// nil otherwise. unicast tracks the paths received for each unicast
 	// prefix, the kernel routes this run installed, and those still to be
 	// written again after a failure.
-	retained       *retainedState
-	srPolicyStore  SRPolicyIDStore
-	sviNeighGRHook atomic.Pointer[func() (int, error)]
-	unicast        *unicastHeld
-	irbNeigh       IRBNeighOps
-	resolveIface   func(string) (int, error)
-	logger         *zap.Logger
+	retained      *retainedState
+	srPolicyStore SRPolicyIDStore
+	unicast       *unicastHeld
+	irbNeigh      IRBNeighOps
+	resolveIface  func(string) (int, error)
+	logger        *zap.Logger
 }
 
 // NewApplier wires an Applier. srcLocator names the locator whose prefix
@@ -256,6 +255,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		a.vpnGroups.reset()
 		a.reserveTriggerGroups(dp)
 		a.removeEarlierRunUnicast()
+		a.removeEarlierRunIRBNeighbors()
 	}
 	return a
 }
@@ -268,16 +268,6 @@ func (a *Applier) Close() {
 		return
 	}
 	a.srPolicy.close()
-}
-
-// SetSVINeighborGRHook installs an optional graceful-restart sweep hook for
-// EVPN IRB SVI neighbor entries, invoked during SweepRetained.
-func (a *Applier) SetSVINeighborGRHook(fn func() (int, error)) {
-	if fn == nil {
-		a.sviNeighGRHook.Store(nil)
-		return
-	}
-	a.sviNeighGRHook.Store(&fn)
 }
 
 // SetMUPDefaultAllow toggles the MUP receive-side default-allow escape hatch.

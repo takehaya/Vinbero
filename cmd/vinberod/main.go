@@ -1028,12 +1028,12 @@ func startBGPRuntime(
 	if err := applyBootBGPPolicies(ctx, bc.session, policyPlan); err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
-	// Drop BGP-learned kernel FIB routes on shutdown so they do not outlive
-	// the process. Runs after routeDemux.Stop (appended below, so executed
-	// earlier in LIFO order) has drained subscription callbacks, so they
-	// cannot re-install routes. Under graceful restart they stay: the
-	// restarted daemon keeps them until BGP delivers them again
-	// (apply.Applier.SweepRetained).
+	// Drop BGP-learned kernel FIB routes and EVPN IRB SVI permanent learned
+	// neighbors on shutdown so they do not outlive the process. Runs after
+	// routeDemux.Stop (appended below, so executed earlier in LIFO order) has
+	// drained subscription callbacks, so they cannot re-install entries. Under
+	// graceful restart they stay: the restarted daemon keeps them until BGP
+	// delivers their routes again (apply.Applier.SweepRetained).
 	if !cfg.Setting.GracefulRestart.Enabled {
 		cleanups = append(cleanups, func() {
 			if err := bc.applier.CleanupFIB(); err != nil {

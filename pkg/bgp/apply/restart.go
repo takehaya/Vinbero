@@ -232,10 +232,10 @@ type RetainedSweep struct {
 //  1. VPN triggers, then VPN ECMP groups.
 //  2. Unreferenced SR Policies (held back if any retained VPN trigger or group
 //     could not yet be removed).
-//  3. EVPN FDB -> 3-range bd_peer + dangling learned FDB -> EVPN ECMP groups.
+//  3. EVPN SVI permanent learned neighbors -> FDB -> 3-range bd_peer +
+//     dangling learned FDB -> EVPN ECMP groups.
 //  4. MUP T1ST downlinks -> MUP T2ST uplinks -> unused retained MUP gates.
 //  5. Kernel unicast FIB routes.
-//  6. Optional SVI neighbor graceful-restart hook.
 //
 // Call it once the peers have delivered their routes again (their End-of-RIB
 // markers) or the restart time ran out. It runs once; later calls, and calls
@@ -289,15 +289,6 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	a.sweepRetainedUnicast(r, &out, &errs)
 	// What failed of these is pending in the unicast state now.
 	r.unicast = nil
-
-	if hook := a.sviNeighGRHook.Load(); hook != nil && *hook != nil {
-		n, err := (*hook)()
-		out.SVINeighbors += n
-		if err != nil {
-			out.Failed++
-			errs = append(errs, fmt.Errorf("SVI neighbor sweep: %w", err))
-		}
-	}
 	return out, errors.Join(errs...)
 }
 

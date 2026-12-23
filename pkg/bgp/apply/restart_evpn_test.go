@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"go.uber.org/zap"
@@ -420,6 +421,266 @@ func TestEVPN_LLGRStaleFDBAndAliasingDePreference(t *testing.T) {
 	}})
 	if len(dp.ecmpGroups[d.groupID]) != 2 {
 		t.Fatalf("aliasing paths when all PEs stale = %d, want 2", len(dp.ecmpGroups[d.groupID]))
+	}
+}
+
+type grFakeIRBNeighEntry struct {
+	mac     net.HardwareAddr
+	learned bool // true = NUD_PERMANENT | NTF_EXT_LEARNED; false = operator manual NUD_PERMANENT
+}
+
+type grFakeIRBNeighOps struct {
+	entries  map[int]map[netip.Addr]grFakeIRBNeighEntry
+	setErr   map[netip.Addr]error
+	delErr   map[netip.Addr]error
+	onDelete func(ip netip.Addr)
+}
+
+func newGRFakeIRBNeighOps() *grFakeIRBNeighOps {
+	return &grFakeIRBNeighOps{
+		entries: make(map[int]map[netip.Addr]grFakeIRBNeighEntry),
+		setErr:  make(map[netip.Addr]error),
+		delErr:  make(map[netip.Addr]error),
+	}
+}
+
+func (f *grFakeIRBNeighOps) seed(svi int, ipStr, macStr string, learned bool) {
+	if f.entries[svi] == nil {
+		f.entries[svi] = make(map[netip.Addr]grFakeIRBNeighEntry)
+	}
+	mac, _ := net.ParseMAC(macStr)
+	f.entries[svi][netip.MustParseAddr(ipStr).Unmap()] = grFakeIRBNeighEntry{mac: mac, learned: learned}
+}
+
+func (f *grFakeIRBNeighOps) SetPermanentNeigh(sviIfindex int, ip netip.Addr, mac net.HardwareAddr) error {
+	ip = ip.Unmap()
+	if err := f.setErr[ip]; err != nil {
+		return err
+	}
+	if f.entries[sviIfindex] == nil {
+		f.entries[sviIfindex] = make(map[netip.Addr]grFakeIRBNeighEntry)
+	}
+	f.entries[sviIfindex][ip] = grFakeIRBNeighEntry{mac: append(net.HardwareAddr(nil), mac...), learned: true}
+	return nil
+}
+
+func (f *grFakeIRBNeighOps) DelPermanentNeigh(sviIfindex int, ip netip.Addr) error {
+	ip = ip.Unmap()
+	if err := f.delErr[ip]; err != nil {
+		return err
+	}
+	if f.onDelete != nil {
+		f.onDelete(ip)
+	}
+	delete(f.entries[sviIfindex], ip)
+	return nil
+}
+
+func (f *grFakeIRBNeighOps) ListPermanentLearnedNeigh(sviIfindex int) (map[netip.Addr]net.HardwareAddr, error) {
+	out := make(map[netip.Addr]net.HardwareAddr)
+	for ip, e := range f.entries[sviIfindex] {
+		if !e.learned {
+			continue
+		}
+		out[ip] = append(net.HardwareAddr(nil), e.mac...)
+	}
+	return out, nil
+}
+
+type orderRecordingEVPNGRFake struct {
+	*evpnGRFake
+	log *[]string
+}
+
+func (o *orderRecordingEVPNGRFake) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner bpf.OwnerTag) error {
+	*o.log = append(*o.log, "del_fdb:"+mac.String())
+	return o.evpnGRFake.DeleteFdbOwned(bdID, mac, owner)
+}
+
+func (o *orderRecordingEVPNGRFake) DeleteBdPeerOwned(bdID, index uint16, owner bpf.OwnerTag) (bool, error) {
+	*o.log = append(*o.log, fmt.Sprintf("del_peer:%d", index))
+	return o.evpnGRFake.DeleteBdPeerOwned(bdID, index, owner)
+}
+
+func setupEVPNIRBGRManager(t testing.TB) (*vrfbgp.Manager, *locator.Manager) {
+	t.Helper()
+	vm, locs := setupEVPNGRManager(t)
+	if _, err := vm.VRF().SetDevice("l3-vrf", vrf.Device{TableID: 100, Ifindex: 11}); err != nil {
+		t.Fatalf("SetDevice: %v", err)
+	}
+	if _, err := vm.VRF().SetIRB("evi-100", vrf.IRB{
+		L3VRF:       "l3-vrf",
+		AnycastMAC:  "02:00:00:00:01:00",
+		AnycastIPv4: "10.10.0.1/24",
+		Mode:        vrf.IRBModeAsymmetric,
+	}); err != nil {
+		t.Fatalf("SetIRB: %v", err)
+	}
+	return vm, locs
+}
+
+func TestEVPNGR_SVINeighborRetainAdoptSweepAndManualProtection(t *testing.T) {
+	const (
+		asn    = 65000
+		sviIdx = 50
+	)
+	var opLog []string
+	dp := &orderRecordingEVPNGRFake{evpnGRFake: newEVPNGRFake(), log: &opLog}
+	vm, locs := setupEVPNIRBGRManager(t)
+	owner := bpf.OwnerBGPEVPN(asn)
+	src := netip.MustParseAddr("fd00:1:1::").As16()
+
+	// Seed earlier-run unicast bd_peer + FDB for withdrawn host 10.10.0.11.
+	uniGone, _ := buildL2HeadendEntryFrom(src, "fd00:2:2:31::", 100, true, false)
+	_ = dp.CreateBdPeerOwned(100, 71, uniGone, [bpf.ESILen]byte{}, src, true, owner)
+	macGone := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x11}
+	_ = dp.CreateFdbOwned(100, macGone, &bpf.FdbEntry{IsRemote: 1, PeerIndex: 71, BdId: 100}, owner)
+
+	neighOps := newGRFakeIRBNeighOps()
+	neighOps.onDelete = func(ip netip.Addr) {
+		opLog = append(opLog, "del_svi:"+ip.String())
+	}
+	// 10.10.0.10: learned, re-advertised during GR -> adopted in place.
+	neighOps.seed(sviIdx, "10.10.0.10", "02:00:00:00:00:10", true)
+	// 10.10.0.11: learned, withdrawn during restart -> swept BEFORE FDB/bd_peer!
+	neighOps.seed(sviIdx, "10.10.0.11", "02:00:00:00:00:11", true)
+	// 10.10.0.12: learned at boot, replaced with operator manual NUD_PERMANENT mid-GR -> NEVER swept!
+	neighOps.seed(sviIdx, "10.10.0.12", "02:00:00:00:00:12", true)
+	// 10.10.0.13: learned, SetPermanentNeigh fails transiently during GR, then withdraws -> swept on retry!
+	neighOps.seed(sviIdx, "10.10.0.13", "02:00:00:00:00:13", true)
+	neighOps.setErr[netip.MustParseAddr("10.10.0.13")] = errors.New("transient set error")
+	// 10.10.0.14: learned, withdrawn, transient DelPermanentNeigh failure -> retried by ReconcileTracked!
+	neighOps.seed(sviIdx, "10.10.0.14", "02:00:00:00:00:14", true)
+	neighOps.delErr[netip.MustParseAddr("10.10.0.14")] = errors.New("transient del error")
+	// 10.10.0.250: pre-existing operator manual NUD_PERMANENT (no NTF_EXT_LEARNED) -> untouched!
+	neighOps.seed(sviIdx, "10.10.0.250", "02:fe:fe:fe:fe:01", false)
+
+	a := NewApplier(dp, locs, vm, &fakeFib{}, "LOC1", asn, zap.NewNop(),
+		WithGracefulRestart(), WithIRBNeighOps(neighOps))
+
+	// All seeded entries must survive boot before SweepRetained.
+	if len(neighOps.entries[sviIdx]) != 6 {
+		t.Fatalf("boot under GR modified SVI neighbors: got %d, want 6", len(neighOps.entries[sviIdx]))
+	}
+
+	// Operator replaces 10.10.0.12 with a manual NUD_PERMANENT (clearing NTF_EXT_LEARNED) mid-GR.
+	neighOps.seed(sviIdx, "10.10.0.12", "02:aa:aa:aa:aa:12", false)
+
+	peerSrc := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
+	// Re-advertise 10.10.0.10 (succeeds and adopts) and 10.10.0.13 (SetPermanentNeigh fails -> pending).
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: peerSrc, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:10", MAC: "02:00:00:00:00:10", IPAddr: "10.10.0.10",
+		RTs: []string{"65000:100"}, SRv6SID: "fd00:2:2:30::", NextHop: "2001:db8::1",
+	}})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: peerSrc, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:13", MAC: "02:00:00:00:00:13", IPAddr: "10.10.0.13",
+		RTs: []string{"65000:100"}, SRv6SID: "fd00:2:2:30::", NextHop: "2001:db8::1",
+	}})
+
+	res, err := a.SweepRetained()
+	if err == nil {
+		t.Fatalf("SweepRetained succeeded despite injected delErr on 10.10.0.14: %+v", res)
+	}
+	if res.SVINeighbors != 1 || res.EVPNFDB != 1 || res.EVPNPeers != 1 || res.Failed != 1 {
+		t.Fatalf("SweepRetained = %+v, want SVINeighbors=1 EVPNFDB=1 EVPNPeers=1 Failed=1", res)
+	}
+
+	// Verify strict delete ordering: SVI neighbor -> FDB -> bd_peer!
+	wantOrder := []string{"del_svi:10.10.0.11", "del_fdb:02:00:00:00:00:11", "del_peer:71"}
+	if !slices.Equal(opLog, wantOrder) {
+		t.Fatalf("sweep delete order = %v, want %v", opLog, wantOrder)
+	}
+
+	// Verify kept/protected/pending entries after sweep.
+	for _, wantPresent := range []string{"10.10.0.10", "10.10.0.12", "10.10.0.13", "10.10.0.14", "10.10.0.250"} {
+		if _, ok := neighOps.entries[sviIdx][netip.MustParseAddr(wantPresent)]; !ok {
+			t.Errorf("SVI neighbor %s unexpectedly deleted by sweep", wantPresent)
+		}
+	}
+	if _, ok := neighOps.entries[sviIdx][netip.MustParseAddr("10.10.0.11")]; ok {
+		t.Error("withdrawn SVI neighbor 10.10.0.11 survived sweep")
+	}
+
+	// Withdraw 10.10.0.13 BEFORE SetPermanentNeigh succeeds, clear delErr on 10.10.0.14 -> ReconcileTracked sweeps BOTH!
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: peerSrc, IsWithdraw: true, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:13", MAC: "02:00:00:00:00:13", IPAddr: "10.10.0.13",
+	}})
+	delete(neighOps.delErr, netip.MustParseAddr("10.10.0.14"))
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	for _, wantGone := range []string{"10.10.0.13", "10.10.0.14"} {
+		if _, ok := neighOps.entries[sviIdx][netip.MustParseAddr(wantGone)]; ok {
+			t.Errorf("SVI neighbor %s survived ReconcileTracked retry", wantGone)
+		}
+	}
+	if a.evpn.retained != nil {
+		t.Fatalf("a.evpn.retained not cleared after all SVI neighbors swept: %+v", a.evpn.retained)
+	}
+
+	// Non-GR boot removes leftover learned SVI neighbors while preserving manual NUD_PERMANENT entries!
+	_ = NewApplier(newEVPNGRFake(), locs, vm, &fakeFib{}, "LOC1", asn, zap.NewNop(), WithIRBNeighOps(neighOps))
+	if _, ok := neighOps.entries[sviIdx][netip.MustParseAddr("10.10.0.10")]; ok {
+		t.Error("non-GR boot did not sweep leftover learned SVI neighbor 10.10.0.10")
+	}
+	for _, manual := range []string{"10.10.0.12", "10.10.0.250"} {
+		if _, ok := neighOps.entries[sviIdx][netip.MustParseAddr(manual)]; !ok {
+			t.Errorf("non-GR boot deleted operator manual NUD_PERMANENT neighbor %s", manual)
+		}
+	}
+}
+
+func TestEVPN_LLGRStaleIRBNeighborDePreference(t *testing.T) {
+	const (
+		asn    = 65000
+		sviIdx = 50
+	)
+	dp := newEVPNGRFake()
+	vm, locs := setupEVPNIRBGRManager(t)
+	neighOps := newGRFakeIRBNeighOps()
+	a := NewApplier(dp, locs, vm, &fakeFib{}, "LOC1", asn, zap.NewNop(), WithIRBNeighOps(neighOps))
+
+	srcA := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
+	srcB := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.2")}
+	ip := netip.MustParseAddr("10.10.0.20")
+
+	// PE-A advertises MAC-A, then PE-B advertises MAC-B for the same host IP (higher seq -> PE-B wins).
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: srcA, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:1", MAC: "02:00:00:00:00:aa", IPAddr: ip.String(),
+		RTs: []string{"65000:100"}, SRv6SID: "fd00:2:2:1::", NextHop: "2001:db8::1",
+	}})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: srcB, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:2", MAC: "02:00:00:00:00:bb", IPAddr: ip.String(),
+		RTs: []string{"65000:100"}, SRv6SID: "fd00:2:2:2::", NextHop: "2001:db8::2",
+	}})
+	if got := neighOps.entries[sviIdx][ip].mac.String(); got != "02:00:00:00:00:bb" {
+		t.Fatalf("SVI neighbor MAC = %s, want PE-B 02:00:00:00:00:bb", got)
+	}
+
+	// PE-B turns LLGR_STALE -> fresh PE-A (MAC-A) MUST take over immediately!
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: srcB, LLGRStale: true, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:2", MAC: "02:00:00:00:00:bb", IPAddr: ip.String(),
+		RTs: []string{"65000:100"}, SRv6SID: "fd00:2:2:2::", NextHop: "2001:db8::2",
+	}})
+	if got := neighOps.entries[sviIdx][ip].mac.String(); got != "02:00:00:00:00:aa" {
+		t.Fatalf("SVI neighbor MAC after PE-B stale = %s, want fresh PE-A 02:00:00:00:00:aa", got)
+	}
+
+	// PE-A withdraws -> sole stale PE-B (MAC-B) stays active on SVI!
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: srcA, IsWithdraw: true, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:1", MAC: "02:00:00:00:00:aa", IPAddr: ip.String(),
+	}})
+	if got := neighOps.entries[sviIdx][ip].mac.String(); got != "02:00:00:00:00:bb" {
+		t.Fatalf("SVI neighbor MAC with sole stale PE-B = %s, want 02:00:00:00:00:bb", got)
+	}
+
+	// PE-B carries LLGR_STALE + NO_LLGR -> withdrawn immediately from SVI!
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, Source: srcB, LLGRStale: true, NoLLGR: true, EVPN: &bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:2", MAC: "02:00:00:00:00:bb", IPAddr: ip.String(),
+		RTs: []string{"65000:100"}, SRv6SID: "fd00:2:2:2::", NextHop: "2001:db8::2",
+	}})
+	if _, exists := neighOps.entries[sviIdx][ip]; exists {
+		t.Fatal("SVI neighbor survived LLGR_STALE + NO_LLGR withdraw")
 	}
 }
 
