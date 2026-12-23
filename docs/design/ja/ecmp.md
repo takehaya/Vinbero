@@ -122,7 +122,7 @@ group を削除し、両方の削除が成功した後に group ID を再利用�
 
 ## 観測 API
 
-`HeadendGroupService` で group を読めます。`vbctl headend-group list` が group 一覧、`vbctl headend-group get <group-id>` が member の segment list と weight と policy と生死を返します。書き込み API はありません。group は BGP 受信経路が経路の到着に応じて書くので、operator が作るものではないためです。
+`HeadendGroupService` で group を読めます。`vinbero headend-group list` が group 一覧、`vinbero headend-group get <group-id>` が member の segment list と weight と policy と生死を返します。書き込み API はありません。group は BGP 受信経路が経路の到着に応じて書くので、operator が作るものではないためです。
 
 prefix は group 側に記録されていないため、headend map を走査して `group_id` が一致する trigger エントリから引きます。applier の in-memory 状態に依存しないので、group を誰が書いたかに関わらず同じ答えになり、再起動で applier の状態が消えても引けます。逆に trigger がまだ書かれていない group では prefix が空になり得ます。走査はすべての VRF が対象です。global VRF の trigger は prefix だけを、それ以外の VRF の trigger は `10.2.0.0/24 vrf tenant-a` のように VRF 名を付けて表示します (VRF が存在しない vrf_id は `vrf_id=N` と表示します)。
 
@@ -154,7 +154,7 @@ transposition の取り出し元も 2 形式で違います。per-EVI は RT2 �
 
 ### advertise
 
-送出側は `EVPNController` の `PushEVPNEthernetAD` / `WithdrawEVPNEthernetAD` で、RT2/RT3/RT4 と同じ operator-explicit の流儀です (`BgpRouteService` の `BgpAdvertiseEvpnAd`、`vbctl bgp advertise-evpn-ad`)。Ethernet Tag が形式を選び、MAX-ET なら per-ES として ESI Label extended community (Single-Active bit は `--single-active`) を付け、それ以外なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。受信側が aliasing を組むには同一 PE から両形式が要るので、all-active の PE は 2 本を対で広告します。transposition は使わず label 0 + フル 128bit SID で出します (RT2/RT3 と同じ判断)。SID を払い出した locator (記録が無ければ SID を含む最も長い登録済みの locator) の SID Structure を付けます。払い出した locator がまだ登録されていなければ付けません。ローカル ES 状態からの自動送出は per-EVI に「この ESI がどの bd に属するか」の対応が要るため後続で、exporter にはまだ載せていません。
+送出側は `EVPNController` の `PushEVPNEthernetAD` / `WithdrawEVPNEthernetAD` で、RT2/RT3/RT4 と同じ operator-explicit の流儀です (`BgpRouteService` の `BgpAdvertiseEvpnAd`、`vinbero bgp advertise-evpn-ad`)。Ethernet Tag が形式を選び、MAX-ET なら per-ES として ESI Label extended community (Single-Active bit は `--single-active`) を付け、それ以外なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。受信側が aliasing を組むには同一 PE から両形式が要るので、all-active の PE は 2 本を対で広告します。transposition は使わず label 0 + フル 128bit SID で出します (RT2/RT3 と同じ判断)。SID を払い出した locator (記録が無ければ SID を含む最も長い登録済みの locator) の SID Structure を付けます。払い出した locator がまだ登録されていなければ付けません。ローカル ES 状態からの自動送出は per-EVI に「この ESI がどの bd に属するか」の対応が要るため後続で、exporter にはまだ載せていません。
 
 ### aliasing
 
@@ -194,7 +194,7 @@ probe の送信元は `bgp.global.next_hop` (PE の loopback) を優先します
 
 applier は group を書き込むたびに `Register(groupID, targets)` で member 集合を差し替え、group を畳むときに `Unregister` します。差し替えでは同じ target (宛先と transport segments が一致する path) の状態を引き継ぐので、membership の churn が dead path を蘇生させることはありません。新規 path は up で登録し、以後は状態変化のときだけ bitmap を書き換えます。L3VPN 側は next hop を `vpnPath` に載せて member から引き、EVPN 側は per-EVI A-D の広告元 PE を使います。next hop の変化は fingerprint に含めているので、SID が同じままでも再登録されます。
 
-設定は `prober: {enable, interval_ms, multiplier}` で、BGP applier と encap source が前提です。状態は `ProberService` / `vbctl prober status` で per-path の up/down、miss streak、RTT を見られます。
+設定は `prober: {enable, interval_ms, multiplier}` で、BGP applier と encap source が前提です。状態は `ProberService` / `vinbero prober status` で per-path の up/down、miss streak、RTT を見られます。
 
 steered path (SR Policy 合成) の probe は、member が参照する policy の installed transport を journey の先頭に埋め込みます。XDP が service SID の前に prepend するのと同じ waypoint 列を probe も辿るので、waypoint の End が死ぬと、PE 自体への疎通が生きていても path が down になります。policy の transport が入れ替わったとき (candidate の交代、withdraw、local CRUD) は `srPolicyTable` の transport-change hook が該当 group の probe target を再登録します。data plane のエントリは policy を id で参照するので書き換え不要ですが、probe の登録は transport そのものを含むため、放置すると traffic が通らない旧経路を probe し続けるからです。
 

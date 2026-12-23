@@ -6,7 +6,7 @@ Attaches an interface to the data plane while vinberod is running, the way a
 CNI plugin attaches the veths it creates. The topology is the one from
 [`end-dt4/`](../end-dt4/): router3 decapsulates End.DT4 into `vrf100`, but
 only the host-facing interface is in `internal.devices`. The uplink is
-attached with `vbctl device attach`.
+attached with `vinbero device attach`.
 
 The test checks that:
 
@@ -17,7 +17,7 @@ The test checks that:
 - a restart attaches the uplink again from the state file
 - a device whose interface was deleted detaches, is forgotten while the
   daemon runs, and is dropped at the next start instead of failing it
-- a bridge member added with `vbctl vrf bridge-member-add` is enslaved again
+- a bridge member added with `vinbero vrf bridge-member-add` is enslaved again
   after a restart, and one deleted while the daemon was down is dropped
 
 ```bash

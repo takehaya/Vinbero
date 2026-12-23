@@ -170,7 +170,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 
 ### 利用可能な共有マップ
 
-プラグインが同名で宣言するとロード時に vinbero の実マップに差し替えられます。マップは **アクセス意図** で 2 カテゴリに分かれ、`vbctl plugin list -v` に分類が表示されます:
+プラグインが同名で宣言するとロード時に vinbero の実マップに差し替えられます。マップは **アクセス意図** で 2 カテゴリに分かれ、`vinbero plugin list -v` に分類が表示されます:
 
 | カテゴリ | マップ例 | 用途 | プラグインの扱い |
 |---|---|---|---|
@@ -196,7 +196,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 | 初期化していない `p` を `__noinline` の関数に `&p` で渡して pointer を入れさせ、NULL を確かめた後の `p` を、0 と比べる別の関数に渡して helper の長さを決める (書いていなかった位置の値が数値として残り、NULL の確認で消えない) | `p` を先に `NULL` で初期化する |
 | `__noinline` の関数が、呼び出し元の stack にある pointer を読んで書き込み、その後で同じ位置に RO マップの pointer を書く (関数が呼び出し元の stack に書く値は、関数の中のどの読み取りにも届くものとして扱う) | 新しい pointer は戻り値で返すか、関数を `__always_inline` にする |
 
-entry body で書き込み先を解決できない場合 (kfunc が返した pointer など) は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vbctl plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
+entry body で書き込み先を解決できない場合 (kfunc が返した pointer など) は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vinbero plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
 
 helper の呼び出しは、helper が書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go` の一覧)。`bpf_map_update_elem` などが変えるマップだけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような memory 引数に RO マップの値の pointer を渡すと拒否します。読むだけの引数 (lookup の key、`bpf_xdp_store_bytes` の入力など) には渡せます。`bpf_map_peek_elem` の値の引数は、マップが queue や stack なら取り出した値の書き込み先なので拒否し、Bloom filter (Bloom filter を入れた map-in-map から lookup したものを含む) なら探す値の読み取りなので渡せます。一覧に無い helper と kfunc は、どの引数にも書き込むものとして扱います。kfunc の引数の数は、ELF の BTF にある宣言で決めます。`__noinline` の関数の引数は、すべての呼び出しのものを合わせて扱います。1 つの関数を、RO マップの値を読む呼び出しと、自分のバッファに `bpf_xdp_load_bytes` で書き込ませる呼び出しの両方に使い、同じ引数で pointer を渡すと、RO マップへの書き込みとみなして拒否します。関数を用途ごとに分けるか `__always_inline` にしてください。RO マップの値を書き込む引数に使いたいときは、stack の変数か plugin 自身のマップに写してから渡します。`bpf_for_each_map_elem` の callback は、渡したマップの key と値への pointer を引数に受け取ります。検査は callback の中もたどり、RO マップの値を読むだけの callback は通し、その値に書く callback は拒否します。
 
@@ -265,13 +265,13 @@ __builtin_memcpy(key.addr, &iph->daddr, sizeof(key.addr));
 struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 ```
 
-`bpftool map dump` で見える raw key もこの形です。little-endian のホストで vrf_id 0 の `10.1.2.0/24` は `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56)、`2001:db8::/64` は prefixlen 96 です。`vbctl headend-v4 list` などの API は prefix 長をそのまま (`/24`、`/64`) 表示し、VRF は別の列 (`vrf_name` と `vrf_id`) に出します。
+`bpftool map dump` で見える raw key もこの形です。little-endian のホストで vrf_id 0 の `10.1.2.0/24` は `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56)、`2001:db8::/64` は prefixlen 96 です。`vinbero headend-v4 list` などの API は prefix 長をそのまま (`/24`、`/64`) 表示し、VRF は別の列 (`vrf_name` と `vrf_id`) に出します。
 
 この key は `VINBERO_SDK_VERSION` 5 以降の header で定義されています。登録時の検証は、プラグインが宣言した `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。`<vinbero/maps.h>` は共有マップをすべて宣言するので、これを include するプラグインは v5 以降の header でビルドし直してください。
 
 ### プラグイン固有マップ
 
-ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vbctl plugin list -v` で確認できます。
+ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
 
 ### プラグイン aux (SID 単位の設定値)
 
@@ -307,7 +307,7 @@ CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりで *
 |---|---|---|
 | `--plugin-aux-json '<json>'` | サーバが BTF レイアウトに encode して SID の aux index を自動払い出し。SID 削除で aux も解放 | 一番シンプル。SID と aux を 1:1 で扱う場合 |
 | `--plugin-aux-hex <hex>` | 作者自身が encode した 256 バイト以下の byte 列を直接渡す | BTF に `*_aux` 型が無いプラグイン、テスト用途 |
-| `--plugin-aux-index <idx>` | 事前に `vbctl plugin aux alloc` で払い出した index を参照。SID 削除で aux は消えない | 複数の SID で同じ aux を共有する / aux を長寿命にしたい |
+| `--plugin-aux-index <idx>` | 事前に `vinbero plugin aux alloc` で払い出した index を参照。SID 削除で aux は消えない | 複数の SID で同じ aux を共有する / aux を長寿命にしたい |
 
 ```bash
 # パターン A: SID 内包 (旧来)
@@ -351,7 +351,7 @@ BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使え�
 
 `SidFunctionGet` と `SidFunctionList` は、SID の aux の index を誰の所有かによらず出力専用の `aux_index` で返します。`plugin_aux_index` を返すのは、その SID の plugin の slot が所有する index (`PluginAuxAlloc` が返したもの) のときだけです。`plugin_aux_raw` / `plugin_aux_json` から daemon が割り当てた aux は、index を作成に渡しても所有者の検査で失敗するので、中身を `plugin_aux_raw` で返します (JSON で渡したものも bytes で返ります。渡した長さは記録していないので末尾の 0 の byte は省き、少なくとも 1 byte は返します)。どちらの場合も、この API で作った SID なら Get の結果をそのまま作成に渡せます (control-plane plugin が所有する SID は、これまでどおり所有者の検査で拒否します)。保留中の address では、元の作成が JSON か末尾に 0 の byte を持つ bytes だったとき、Get の結果は別の要求として扱います。
 
-### 独立 aux のライフサイクル (`vbctl plugin aux`)
+### 独立 aux のライフサイクル (`vinbero plugin aux`)
 
 `plugin aux alloc/update` は `--json-file PATH` で JSON ファイルを受け取れます。
 `--json-file`、inline の `--json`、`--raw` は同時指定できません。
@@ -376,7 +376,7 @@ vinbero plugin aux get --map-type endpoint --slot 32 --index "$IDX"
 vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 
-独立 aux は、`pin_maps: false` では **daemon 再起動で消失**します。`pin_maps: true` では `aux_owner_map` が pin されるので、`RecoverAuxIndices` が owner と index の使用状況を復元し、独立 aux も再起動を跨いで残ります。不要になった index は `vbctl plugin aux free` か `plugin aux purge` で解放します。詳しくは [`persistence.md`](persistence.md) を参照。
+独立 aux は、`pin_maps: false` では **daemon 再起動で消失**します。`pin_maps: true` では `aux_owner_map` が pin されるので、`RecoverAuxIndices` が owner と index の使用状況を復元し、独立 aux も再起動を跨いで残ります。不要になった index は `vinbero plugin aux free` か `plugin aux purge` で解放します。詳しくは [`persistence.md`](persistence.md) を参照。
 
 ### Go SDK からのタイプ付アクセス (`sdk/go/plugin`)
 
@@ -522,7 +522,7 @@ MAP_ID=$(sudo bpftool map show | awk '/name plugin_counter/ { sub(":","",$1); pr
 sudo bpftool map dump id "$MAP_ID"
 ```
 
-Phase 1c で `PluginList` RPC がプラグイン ELF 内で宣言された owned map 名を返すようになったので、`vbctl plugin list -v` から名前を取って `bpftool map show name <owned>` で直接読めます。Go SDK から owned map の FD を取得する経路 (Map[K,V] generic wrapper 復活) は Phase 2 の課題。
+Phase 1c で `PluginList` RPC がプラグイン ELF 内で宣言された owned map 名を返すようになったので、`vinbero plugin list -v` から名前を取って `bpftool map show name <owned>` で直接読めます。Go SDK から owned map の FD を取得する経路 (Map[K,V] generic wrapper 復活) は Phase 2 の課題。
 
 ## サンプルプラグイン
 

@@ -15,14 +15,14 @@ BD のリモート PE は `bd_peer_map` の `{bd_id, index}` に入ります。i
 
 | index | 役割 | 入るもの |
 |---|---|---|
-| 0〜31 | flood スロット（BUM のコピー先） | EVPN の RT3（End.DT2M）の peer、`vbctl peer create` の peer、plugin の flood peer |
+| 0〜31 | flood スロット（BUM のコピー先） | EVPN の RT3（End.DT2M）の peer、`vinbero peer create` の peer、plugin の flood peer |
 | 32〜63 | Ethernet Segment の peer（EVPN aliasing の合成 peer。[ecmp.md](ecmp.md)） | BGP applier が作る peer |
 | 64〜127 | 既知 unicast だけに使う peer | EVPN の RT2（End.DT2U）の peer、plugin の unicast 専用の peer |
 
 どちらのモードも、BUM の複製では flood スロット（0〜31）だけを見ます。RT2 の peer は flood スロットを使いません。そのため、1 つの BD に入る node 数は flood スロットの数で決まります。
 
 - 1 BD のリモート PE は 32 台まで、ローカルの PE を含めて 33 node までです。リモート PE は RT3 の peer ごとにスロットを 1 つ使います。
-- `vbctl peer create` の peer と plugin の flood peer も同じ 32 スロットを使います。手動の peer を作ると、その数だけ入る PE が減ります。
+- `vinbero peer create` の peer と plugin の flood peer も同じ 32 スロットを使います。手動の peer を作ると、その数だけ入る PE が減ります。
 - RT2 の peer は BD あたり 64 個までです（リモート PE の End.DT2U SID ごとに 1 個）。
 - 空きがないとき、`peer create` はエラーを返します。BGP の経路は書き込まず、警告をログに出します。その BD の同じ範囲で peer が消えて空きができると、vinberod は受信済みの EVPN 経路をすべて入れ直し、入らなかった経路を書き込みます。
 
@@ -172,7 +172,7 @@ kernel の multipath は、送信元、宛先、flowinfo、L4 ポートのハッ
 | STP / RSTP | 使えない | BPDU も devmap で flood され、bridge が受け取らない |
 | IGMP / MLD snooping | 使えない | multicast はすべて BD 全体へ flood する |
 | bridge netfilter（nftables bridge family、ebtables） | 効かない | フレームが bridge を通らない |
-| `bridge fdb show` での可視化 | 見えない | 学習は `fdb_map` だけ（`vbctl fdb list` で確認する） |
+| `bridge fdb show` での可視化 | 見えない | 学習は `fdb_map` だけ（`vinbero fdb list` で確認する） |
 | BD 上のホスト自身の IP（bridge に IP を置く、IRB） | 使えない | 宛先がホストの BUM もホストに渡らない |
 
 これらが必要な BD は `tc` モードのままにしてください。
@@ -196,7 +196,7 @@ settings:
 
 ## 統計カウンタ
 
-`vbctl stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。
+`vinbero stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。
 
 | カウンタ | 意味 |
 |---|---|

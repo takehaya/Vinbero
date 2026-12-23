@@ -106,7 +106,7 @@ SR-aware なサービスは SRH を自分で理解するため、パケット処
 
 ## 復路 slot 統計
 
-復路の behavior 別呼び出し回数は `slot_stats_service_return` PERCPU_ARRAY に記録します。index は復路 slot 番号 (`SVC_RET_AS`=0 / `SVC_RET_AD`=1 / `SVC_RET_AM`=2) で、tail call の epilogue が `DISPATCH_SERVICE_RETURN` を検出したときに 1 加算します。endpoint / headend の per-slot 統計と同じく `enable_stats` で gate し、無効時は verifier が加算コードを削ります。`vbctl stats slot show --type service_return` で behavior 名つきに整形して表示し、`vbctl stats slot reset --type service_return` で clear します。service_return は builtin slot 専用なので plugin の `--type` 候補には出しません。
+復路の behavior 別呼び出し回数は `slot_stats_service_return` PERCPU_ARRAY に記録します。index は復路 slot 番号 (`SVC_RET_AS`=0 / `SVC_RET_AD`=1 / `SVC_RET_AM`=2) で、tail call の epilogue が `DISPATCH_SERVICE_RETURN` を検出したときに 1 加算します。endpoint / headend の per-slot 統計と同じく `enable_stats` で gate し、無効時は verifier が加算コードを削ります。`vinbero stats slot show --type service_return` で behavior 名つきに整形して表示し、`vinbero stats slot reset --type service_return` で clear します。service_return は builtin slot 専用なので plugin の `--type` 候補には出しません。
 
 ## テスト
 

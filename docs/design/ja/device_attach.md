@@ -18,9 +18,9 @@ bpf_link は既定では pin しません。attach は daemon の lifetime に�
 
 | 操作 | RPC | CLI |
 |---|---|---|
-| attach | `DeviceService/DeviceAttach` | `vbctl device attach --name I [--mode generic]` |
-| detach | `DeviceService/DeviceDetach` | `vbctl device detach --name I` |
-| 一覧 | `DeviceService/DeviceList` | `vbctl device list` |
+| attach | `DeviceService/DeviceAttach` | `vinbero device attach --name I [--mode generic]` |
+| detach | `DeviceService/DeviceDetach` | `vinbero device detach --name I` |
+| 一覧 | `DeviceService/DeviceList` | `vinbero device list` |
 
 `device list` の `SOURCE` 列は、`internal.devices` 由来なら `config`、RPC で attach したものなら `api` です。
 
@@ -75,7 +75,7 @@ interface を削除すると kernel は XDP と TCX を外します。daemon の
 
 ## bridge member の実行時追加
 
-L2 で使う veth は bridge に enslave する必要があります。`VrfService` の `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` (CLI は `vbctl vrf bridge-member-add|bridge-member-remove --vrf X --interface I`) は、attach 済みの bridge facet に port を 1 つずつ足し引きします。呼び出し側が直接 `ip link set master` すると state と食い違い、再起動時の Reconcile で member が失われるため、この RPC を通します。
+L2 で使う veth は bridge に enslave する必要があります。`VrfService` の `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` (CLI は `vinbero vrf bridge-member-add|bridge-member-remove --vrf X --interface I`) は、attach 済みの bridge facet に port を 1 つずつ足し引きします。呼び出し側が直接 `ip link set master` すると state と食い違い、再起動時の Reconcile で member が失われるため、この RPC を通します。
 
 - add は port を enslave し、state の bridge record の `runtime_members` に記録します。既に member なら何もせず成功します。別の device に enslave されている port は付け替えずに拒否します。追加した port を別の管理 device の記録がまだ持っていれば (Vinbero の外で外された port)、その記録からは外します
 - remove は port を release し、`members` と `runtime_members` の両方から外します。記録が port を別の名前 (altname) で持っていても外します。port が消えている場合と member でない場合も成功します

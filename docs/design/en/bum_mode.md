@@ -15,14 +15,14 @@ The remote PEs of a BD go into `bd_peer_map` under `{bd_id, index}`. The index r
 
 | index | Role | What goes there |
 |---|---|---|
-| 0-31 | Flood slots (where BUM copies go) | Peers from EVPN RT3 (End.DT2M), peers from `vbctl peer create`, plugin flood peers |
+| 0-31 | Flood slots (where BUM copies go) | Peers from EVPN RT3 (End.DT2M), peers from `vinbero peer create`, plugin flood peers |
 | 32-63 | Ethernet Segment peers (synthetic peers for EVPN aliasing, see [ecmp.md](ecmp.md)) | Peers that the BGP applier creates |
 | 64-127 | Peers used only for known unicast | Peers from EVPN RT2 (End.DT2U), plugin unicast-only peers |
 
 In both modes, BUM replication looks only at the flood slots (0-31). RT2 peers do not use flood slots. The number of nodes a BD can hold is therefore set by the number of flood slots.
 
 - A BD can have up to 32 remote PEs, or 33 nodes including the local PE. Each remote PE uses one slot per RT3 peer.
-- Peers from `vbctl peer create` and plugin flood peers use the same 32 slots. Every manual peer you create leaves room for one PE fewer.
+- Peers from `vinbero peer create` and plugin flood peers use the same 32 slots. Every manual peer you create leaves room for one PE fewer.
 - A BD can have up to 64 RT2 peers, one per End.DT2U SID of a remote PE.
 - When no slot is free, `peer create` returns an error. A BGP route is not written, and a warning goes to the log. When a peer in the same range of that BD goes away and frees a slot, vinberod reinstalls all the EVPN routes it has received and writes the routes that did not fit before.
 
@@ -172,7 +172,7 @@ Copies dropped before a rebuild are lost. Right after a route change, a few fram
 | STP / RSTP | Not available | BPDUs are flooded through the devmap too, and the bridge does not receive them |
 | IGMP / MLD snooping | Not available | All multicast is flooded to the whole BD |
 | Bridge netfilter (nftables bridge family, ebtables) | Has no effect | Frames do not pass through the bridge |
-| Visibility in `bridge fdb show` | Not visible | Learned MACs are only in `fdb_map` (check them with `vbctl fdb list`) |
+| Visibility in `bridge fdb show` | Not visible | Learned MACs are only in `fdb_map` (check them with `vinbero fdb list`) |
 | The host's own IP on the BD (an IP on the bridge, IRB) | Not available | BUM addressed to the host does not reach the host either |
 
 Keep BDs that need these features in `tc` mode.
@@ -196,7 +196,7 @@ The mode is set by the configuration at startup and cannot be changed while vinb
 
 ## Statistics counters
 
-`vbctl stats show` (with `enable_stats: true`) shows the following additional counters.
+`vinbero stats show` (with `enable_stats: true`) shows the following additional counters.
 
 | Counter | Meaning |
 |---|---|

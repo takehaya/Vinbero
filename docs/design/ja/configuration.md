@@ -43,7 +43,7 @@ vrfs:
 
 ### `internal.devices` (必須)
 
-XDP をアタッチするインターフェース名の配列。`make bpf-gen` 済みの BPF オブジェクトが各デバイスの ingress に attach されます。起動後に作られる interface は `vbctl device attach` で追加できます ([device_attach.md](device_attach.md))。
+XDP をアタッチするインターフェース名の配列。`make bpf-gen` 済みの BPF オブジェクトが各デバイスの ingress に attach されます。起動後に作られる interface は `vinbero device attach` で追加できます ([device_attach.md](device_attach.md))。
 
 ```yaml
 internal:
@@ -317,7 +317,7 @@ VRF と route target の binding を、BGP session が経路を受け取り始�
 
 ### `vrfs.*`
 
-VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md) を参照)。runtime の変更は `vbctl vrf` / `VrfService` で行い、この section は加算的です。entry を消しても作成済みの kernel device は消えません (削除は明示的な `vbctl vrf delete`)。
+VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md) を参照)。runtime の変更は `vinbero vrf` / `VrfService` で行い、この section は加算的です。entry を消しても作成済みの kernel device は消えません (削除は明示的な `vinbero vrf delete`)。
 
 | キー | 型 | 説明 |
 |---|---|---|

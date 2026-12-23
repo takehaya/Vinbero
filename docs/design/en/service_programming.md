@@ -106,7 +106,7 @@ An SR-aware service understands the SRH itself, so packet processing is the same
 
 ## Return-path slot statistics
 
-The number of return-path invocations per behavior is recorded in the `slot_stats_service_return` PERCPU_ARRAY. The index is the return-path slot number (`SVC_RET_AS`=0 / `SVC_RET_AD`=1 / `SVC_RET_AM`=2), and the tail-call epilogue adds 1 when it detects `DISPATCH_SERVICE_RETURN`. As with the per-slot statistics of endpoint / headend, this is gated by `enable_stats`, and when stats are off the verifier removes the increment code. `vbctl stats slot show --type service_return` formats them with behavior names, and `vbctl stats slot reset --type service_return` clears them. service_return is for builtin slots only, so it is not offered as a plugin `--type` choice.
+The number of return-path invocations per behavior is recorded in the `slot_stats_service_return` PERCPU_ARRAY. The index is the return-path slot number (`SVC_RET_AS`=0 / `SVC_RET_AD`=1 / `SVC_RET_AM`=2), and the tail-call epilogue adds 1 when it detects `DISPATCH_SERVICE_RETURN`. As with the per-slot statistics of endpoint / headend, this is gated by `enable_stats`, and when stats are off the verifier removes the increment code. `vinbero stats slot show --type service_return` formats them with behavior names, and `vinbero stats slot reset --type service_return` clears them. service_return is for builtin slots only, so it is not offered as a plugin `--type` choice.
 
 ## Tests
 

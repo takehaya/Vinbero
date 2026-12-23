@@ -52,7 +52,7 @@ headend の表を引く前に、このノードの kernel が受け取るべき�
 
 - global: ノード全体で 1 つ。tenant の次元を持ちません。`sid_function_map`、`sr_policy_map` がこれです。local SID 空間はノード共通です。local SID は vrf_id 0 の入口から来たパケットだけが使えます。
 - VRF (vrf_id): routing/forwarding instance の identity です。control plane では `pkg/vrf` の一級オブジェクトが name と数値 vrf_id (0 = global/underlay) と ingress membership ({interface, VLAN}) を持ちます。data plane では front door が ingress access circuit を vrf_id に分類し、headend の lookup (`headend_v4/v6_map`) と MUP F-TEID lookup (`mup_uplink_v4/v6_map`) がその vrf_id をキーに含めるので、同じ宛先 prefix や同じ N3 endpoint と TEID 空間を複数の VRF が使っても衝突しません。BGP の RT policy (`vrfbgp`)、MUP、EVPN は name で VRF に紐付く facet です。オブジェクト全体の設計は [vrf.md](vrf.md) を参照してください。
-- kernel VRF: VRF の L3 facet です。End.DT4/DT6/DT46 が aux の vrf_ifindex で kernel VRF へ渡し、per-VRF の L3 FIB は kernel が持ちます。eBPF 側はどの VRF へ渡すかだけを決めます。この kernel device は VRF object の facet として `vrf.Manager` が lifecycle を持ち、1 つの VRF が vrf_id と table_id と ifindex を併せ持ちます。作成と削除は `vbctl vrf create` / `vbctl vrf delete` または config の `vrfs.entries[].table_id` で、netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担います。削除は ingress AC、vrf-bgp binding、bridge facet、その vrf_id の headend entry、SID 参照のいずれかが残っている間は拒否します ([vrf.md](vrf.md#削除))。config から entry を消しても device は消えません (config は加算的で、削除は明示的な `vbctl vrf delete` です)。data plane の lookup キーは ifindex です (kernel の要求)。Vinbero が作るか adopt した device の table には unreachable default を足すので、per-VRF の lookup は table に無い宛先で main table へ進みません。End.DT4/DT6/DT46 が decap したパケットも、VRF table に無い宛先なら drop します。
+- kernel VRF: VRF の L3 facet です。End.DT4/DT6/DT46 が aux の vrf_ifindex で kernel VRF へ渡し、per-VRF の L3 FIB は kernel が持ちます。eBPF 側はどの VRF へ渡すかだけを決めます。この kernel device は VRF object の facet として `vrf.Manager` が lifecycle を持ち、1 つの VRF が vrf_id と table_id と ifindex を併せ持ちます。作成と削除は `vinbero vrf create` / `vinbero vrf delete` または config の `vrfs.entries[].table_id` で、netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担います。削除は ingress AC、vrf-bgp binding、bridge facet、その vrf_id の headend entry、SID 参照のいずれかが残っている間は拒否します ([vrf.md](vrf.md#削除))。config から entry を消しても device は消えません (config は加算的で、削除は明示的な `vinbero vrf delete` です)。data plane の lookup キーは ifindex です (kernel の要求)。Vinbero が作るか adopt した device の table には unreachable default を足すので、per-VRF の lookup は table に無い宛先で main table へ進みません。End.DT4/DT6/DT46 が decap したパケットも、VRF table に無い宛先なら drop します。
 - bridge domain (bd): L2 の tenant です。`fdb_map` を {bd, MAC} で引き、BUM は bd 単位で flood します。
 
 ## decap 後の転送
@@ -82,7 +82,7 @@ service proxy (End.AS/End.AD) の FIB mode は、payload を service へ向け�
 
 decap 後の lookup にはパケットの長さを渡さないので、XDP の redirect と tc からの `bpf_redirect_neigh` は出口の MTU を確かめません。出口の MTU を超える内側のパケットに対して、kernel の転送のように分割したり ICMP (fragmentation needed、Packet Too Big) を返したりはしません。kernel へ渡したパケットは、kernel がいつもどおり MTU を確かめます。
 
-`vbctl stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。
+`vinbero stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。
 
 | カウンタ | 意味 |
 |---|---|
@@ -109,7 +109,7 @@ tc へ渡すパケットは、redirect するパケットと同じ処理を済�
 
 classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱いが違います。nexthop を引けなかったパケットは、neighbour が未解決の場合も含めて hop limit を戻して kernel へ渡します。drop するのは blackhole、unreachable、prohibit の経路だけです。kernel は DA (次の segment) で経路を引くので、DA に経路があればパケットは adjacency ではなく DA の経路で届き、無ければ ICMPv6 unreachable が返ります。adjacency の neighbour は解決されません。Linux の seg6local の End.X は adjacency へ送るか drop するので、ここは Linux と違う既知の制約です。DA の経路で届いている通信を止めないために、この扱いを残しています。
 
-`vbctl stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。classic End.X のパケットは数えません。
+`vinbero stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。classic End.X のパケットは数えません。
 
 | カウンタ | 意味 |
 |---|---|
@@ -134,7 +134,7 @@ classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱い
 どのスコープ軸にも、設定不要の default fallback と、明示的に tenant を切る explicit 形があります。default は設定が無いときの挙動で、instance 化や VRF 化をする前と同じ動きになります。
 
 - kernel routing: main table が default、named VRF が explicit です。
-- VRF 分類: global VRF (vrf_id 0) が default、`vbctl vrf ac-add` で access circuit を宣言した named VRF が explicit です。どの VRF にも分類されない access circuit は vrf_id 0 に落ち、default-deny を有効にすると drop します。default-deny 下で underlay や control 用の interface を通したいときは、予約名 `global` の VRF に AC を足して明示的に vrf_id 0 へ分類します。`global` は予約名で、tenant VRF には使えず id も常に 0 です。
+- VRF 分類: global VRF (vrf_id 0) が default、`vinbero vrf ac-add` で access circuit を宣言した named VRF が explicit です。どの VRF にも分類されない access circuit は vrf_id 0 に落ち、default-deny を有効にすると drop します。default-deny 下で underlay や control 用の interface を通したいときは、予約名 `global` の VRF に AC を足して明示的に vrf_id 0 へ分類します。`global` は予約名で、tenant VRF には使えず id も常に 0 です。
 - SR Policy steering: color 0 が default で service SID へ直行し、color が付くと SR Policy へ steering します。
 - RT import: binding が無い family は default の挙動 (L3VPN と MUP は default-allow、EVPN は bd が要るので drop)、binding を宣言すると explicit に import を絞ります。L3VPN と MUP では binding の変更で import が変わると受信済みの経路を評価し直すので、default-allow で global VRF に入った経路も最初の binding で import する VRF へ移ります。
 

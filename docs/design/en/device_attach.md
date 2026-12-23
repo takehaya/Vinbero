@@ -18,9 +18,9 @@ By default the bpf_link is not pinned. The attach is tied to the daemon's lifeti
 
 | Operation | RPC | CLI |
 |---|---|---|
-| attach | `DeviceService/DeviceAttach` | `vbctl device attach --name I [--mode generic]` |
-| detach | `DeviceService/DeviceDetach` | `vbctl device detach --name I` |
-| list | `DeviceService/DeviceList` | `vbctl device list` |
+| attach | `DeviceService/DeviceAttach` | `vinbero device attach --name I [--mode generic]` |
+| detach | `DeviceService/DeviceDetach` | `vinbero device detach --name I` |
+| list | `DeviceService/DeviceList` | `vinbero device list` |
 
 The `SOURCE` column of `device list` is `config` for devices from `internal.devices` and `api` for devices attached over RPC.
 
@@ -75,7 +75,7 @@ When an interface is deleted, the kernel removes its XDP and TCX programs. The d
 
 ## Adding bridge members at run time
 
-A veth used for L2 has to be enslaved to a bridge. `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` in `VrfService` (CLI: `vbctl vrf bridge-member-add|bridge-member-remove --vrf X --interface I`) add or remove one port at a time on an attached bridge facet. If a caller ran `ip link set master` directly, the state would disagree with the kernel and Reconcile would lose the member on restart, so these RPCs are used instead.
+A veth used for L2 has to be enslaved to a bridge. `VrfBridgeMemberAdd` / `VrfBridgeMemberRemove` in `VrfService` (CLI: `vinbero vrf bridge-member-add|bridge-member-remove --vrf X --interface I`) add or remove one port at a time on an attached bridge facet. If a caller ran `ip link set master` directly, the state would disagree with the kernel and Reconcile would lose the member on restart, so these RPCs are used instead.
 
 - Add enslaves the port and records it in `runtime_members` of the bridge record in the state. If the port is already a member, it does nothing and succeeds. A port enslaved to another device is refused rather than moved. If the record of another managed device still holds the added port (a port that was released outside Vinbero), the port is removed from that record
 - Remove releases the port and removes it from both `members` and `runtime_members`. This works even if the record holds the port under another name (altname). It also succeeds if the port is gone or is not a member
