@@ -321,7 +321,7 @@ L2 mode (`mode: l2`) は pod を EVPN の bridge domain に接続します。hos
 
 ### bridge domain の所有
 
-bridge domain (bridge device と `bd_id`) は node の vinberod config で事前に宣言します (`vrfs.entries[].bridge`)。plugin は bridge domain を作りも壊しもせず、最後の pod が消えても残します。そのため、1 つの network に参加する node の数は、pod の有無ではなく「その bridge domain を宣言した node の数」で数えます。bridge domain を宣言した各 node は、ほかの node の flood スロットを 1 つずつ使います (1 つの bridge domain に remote PE 32 台、計 33 node。[bum_mode.md](bum_mode.md))。参加しない node では宣言しないでください。
+bridge domain (bridge device と `bd_id`) は node の vinberod config で事前に宣言します (`vrfs.entries[].bridge`)。plugin は bridge domain を作りも壊しもせず、最後の pod が消えても残します。そのため、1 つの network に参加する node の数は、pod の有無ではなく「その bridge domain を宣言した node の数」で数えます。bridge domain を宣言した各 node は、ほかの node の flood slot を 1 つずつ使います (1 つの bridge domain に remote PE 32 台、計 33 node。[bum_mode.md](bum_mode.md))。参加しない node では宣言しないでください。
 
 ### network configuration
 
@@ -454,7 +454,7 @@ veth は TX checksum offload を持ちます。そのため、設定を変えな
 - [srv6_bgp.md](srv6_bgp.md): VPNv4 の auto-advertise
 - [fdb_vrf.md](fdb_vrf.md): End.DT2 / bridge domain のデータプレーン (L2 mode)
 - [bridge_domain.md](bridge_domain.md): bridge domain と MAC 学習
-- [bum_mode.md](bum_mode.md): BUM の複製と flood スロット
+- [bum_mode.md](bum_mode.md): BUM の複製と flood slot
 - [persistence.md](persistence.md): 再起動で残るもの
 - [examples/cni-l3](../../../examples/cni-l3/): L3 mode の 2 PE E2E
 - [examples/cni-l2](../../../examples/cni-l2/): L2 mode の 2 PE E2E

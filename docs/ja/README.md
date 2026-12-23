@@ -6,7 +6,7 @@
 # Vinbero <span>ドキュメント</span>
 
 Vinbero は SRv6 の実装です。パケットはカーネル内の eBPF（XDP と TC）で転送し、GoBGP v4 を組み込んだ `vinberod` が BGP で VPNv4/VPNv6、EVPN、MUP、SR Policy の経路を扱います。
-XDP プラグインと WASM のコントロールプレーンプラグインを使うと、`vinberod` を再ビルドせずに処理を追加できます。
+XDP plugin と WASM の control plane plugin を使うと、`vinberod` を再ビルドせずに処理を追加できます。
 
 [Getting Started](../design/ja/getting_started.md)
 [設定ファイル](../design/ja/configuration.md)
@@ -22,7 +22,7 @@ XDP プラグインと WASM のコントロールプレーンプラグインを�
 - <i class="fa fa-sitemap" aria-hidden="true"></i> [転送の仕組みを知る](../design/ja/forwarding_model.md)\
   パケットがどのテーブルをどの順に引くかを説明します。
 - <i class="fa fa-puzzle-piece" aria-hidden="true"></i> [機能を追加する](../design/ja/plugin-sdk.md)\
-  XDP プラグインとコントロールプレーンプラグインで処理を追加します。
+  XDP plugin と control plane plugin で処理を追加します。
 - <i class="fa fa-flask" aria-hidden="true"></i> [実例を動かす](../../examples/README.ja.md)\
   network namespace と containerlab で各機能を試します。
 
@@ -47,8 +47,8 @@ XDP プラグインと WASM のコントロールプレーンプラグインを�
 ### 拡張
 
 - [Plugin SDK](../../sdk/README.ja.md)
-- [コントロールプレーンプラグイン](../design/ja/cplane-plugin.md)
-- [Go のコントロールプレーンプラグイン SDK](../../sdk/go/cplane/README.ja.md)
+- [control plane plugin](../design/ja/cplane-plugin.md)
+- [Go の control plane plugin SDK](../../sdk/go/cplane/README.ja.md)
 - [Context route API](../../sdk/cplane-route-api.ja.md)
 
 ### Kubernetes と相互接続

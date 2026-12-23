@@ -16,7 +16,7 @@
 - [GTP-U/SRv6 統合 (RFC 9433)](#gtp-usrv6-統合-rfc-9433)
 - [FDB 動的学習フロー](#fdb-動的学習フロー)
 - [FDB 静的エントリ管理](#fdb-静的エントリ管理)
-- [プラグイン拡張](#プラグイン拡張)
+- [plugin 拡張](#plugin-拡張)
 - [統計観測](#統計観測)
 - [エラーハンドリングとBulk操作](#エラーハンドリングとbulk操作)
 - [リソース削除](#リソース削除)
@@ -275,7 +275,7 @@ sequenceDiagram
     V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
 ```
 
-`mode` は、その map の PROG_ARRAY に built-in の program がある値と、plugin のスロットだけを受け付けます。スロットに plugin が登録されているかは検査しないので、登録するまでパケットは encap されずに kernel へ進みます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin のスロット (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` は他の node から届く IPv6 のユニキャストアドレスに限り、IPv4、IPv4-mapped、loopback、link-local、multicast のアドレスと空の segment を拒否します。`src_addr` も、packet の送信元に書く mode では同じ検査をします。H.Insert と H.Insert.Red は packet の送信元を残し、F-TEID の mode は session の送信元を使うので、`src_addr` を packet に書かず、アドレスとして読めることだけを検査します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin のスロットは segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
+`mode` は、その map の PROG_ARRAY に built-in の program がある値と、plugin の slot だけを受け付けます。slot に plugin が登録されているかは検査しないので、登録するまでパケットは encap されずに kernel へ進みます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin の slot (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` は他の node から届く IPv6 のユニキャストアドレスに限り、IPv4、IPv4-mapped、loopback、link-local、multicast のアドレスと空の segment を拒否します。`src_addr` も、packet の送信元に書く mode では同じ検査をします。H.Insert と H.Insert.Red は packet の送信元を残し、F-TEID の mode は session の送信元を使うので、`src_addr` を packet に書かず、アドレスとして読めることだけを検査します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin の slot は segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
 
 headend の entry は `{vrf_id, prefix}` で区別されます。`vrf_name` を省略した要求は、List と Flush を含めて global VRF (vrf_id 0) の entry を扱い、全 VRF は `all_vrfs` で指定します。名前を指定するとその VRF の entry になり、存在しない VRF は拒否します (VRF は作りません)。data plane はパケットを入口の AC の VRF の entry で引きます ([vrf.md](vrf.md#headend-entry-の-vrf))。
 
@@ -549,9 +549,9 @@ sequenceDiagram
 
 ---
 
-## プラグイン拡張
+## plugin 拡張
 
-XDPデータプレーンのtail call dispatchを利用して、ユーザー定義のBPFプラグインを動的に登録する。
+XDPデータプレーンのtail call dispatchを利用して、ユーザー定義のBPF plugin を動的に登録する。
 
 ```mermaid
 sequenceDiagram
@@ -559,7 +559,7 @@ sequenceDiagram
     participant V as Vinbero
     participant PA as PROG_ARRAY (BPF map)
 
-    Note over Op,PA: プラグインの登録
+    Note over Op,PA: plugin の登録
 
     Op->>V: PluginRegister<br/>{map_type: "endpoint", index: 32,<br/>bpf_elf: <compiled_elf_bytes>,<br/>program: "my_counter"}
     V-->>V: ELF パース → プログラム検証
@@ -572,24 +572,24 @@ sequenceDiagram
     Note over Op,PA: パケット処理フロー
     Note right of PA: XDP main → action判定 → tail_call(PROG_ARRAY, 32)<br/>→ my_counter実行 → tailcall_epilogue()
 
-    Note over Op,PA: プラグインの解除
+    Note over Op,PA: plugin の解除
 
     Op->>V: PluginUnregister<br/>{map_type: "endpoint", index: 32}
     V->>PA: PROG_ARRAY[32] を削除
     V-->>Op: Unregistered
 ```
 
-**スロット範囲:**
+**slot 範囲:**
 - endpoint: 32-63（SID の action で選ぶ dispatch 先）
 - headend_v4: 16-31（IPv4 headend の mode で選ぶ dispatch 先）
 - headend_v6: 16-31（IPv6 headend の mode で選ぶ dispatch 先）
 - headend_l2: 16-31（BD peer の mode で選ぶ dispatch 先）
 
-**プラグイン実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録したスロットと同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡すこと（登録時にサーバが検査する契約）
+**plugin 実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録した slot と同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡すこと（登録時にサーバが検査する契約）
 
-### プラグイン aux (SID 単位の設定値)
+### plugin aux (SID 単位の設定値)
 
-プラグイン作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLUGIN_AUX_TYPE` マクロでアンカーすると BTF に型が残る。サーバは SID 作成時に JSON を BTF 経由で bytes に encode し、`sid_aux_entry.plugin_raw` に書き込む。
+plugin 作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLUGIN_AUX_TYPE` マクロでアンカーすると BTF に型が残る。サーバは SID 作成時に JSON を BTF 経由で bytes に encode し、`sid_aux_entry.plugin_raw` に書き込む。
 
 ```mermaid
 sequenceDiagram
@@ -745,7 +745,7 @@ sequenceDiagram
 
 ### 一括削除 (Flush)
 
-各制御リソース service に `*Flush` RPC があり、対象マップを一括でクリアする。サーバ側は List → iterate → 1 件ずつ Delete (BPF map iterator 中の mutation を避けるため 2 フェーズ) で実行、`deleted_count` を返す。
+各制御リソース service に `*Flush` RPC があり、対象 map を一括でクリアする。サーバ側は List → iterate → 1 件ずつ Delete (BPF map iterator 中の mutation を避けるため 2 フェーズ) で実行、`deleted_count` を返す。
 
 ```mermaid
 sequenceDiagram
@@ -768,7 +768,7 @@ partial flush 対応: `FdbFlush` は `bd_id` / `keep_static` で、`BdPeerFlush`
 
 ## 再起動時のReconcile
 
-`state.json` からは Network Resource (Bridge / VRF) を netlink で復元する。`settings.pin_maps.enabled` を有効にしていると、制御 BPF マップ自体も `/sys/fs/bpf/<path>/` から再利用されるので SID / Headend / FDB / BD peer 等のエントリも一緒に引き継がれる。
+`state.json` からは Network Resource (Bridge / VRF) を netlink で復元する。`settings.pin_maps.enabled` を有効にしていると、制御 BPF map 自体も `/sys/fs/bpf/<path>/` から再利用されるので SID / Headend / FDB / BD peer 等のエントリも一緒に引き継がれる。
 
 ```mermaid
 sequenceDiagram

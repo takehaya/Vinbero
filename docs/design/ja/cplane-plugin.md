@@ -1087,7 +1087,7 @@ VrfDelete の grant の確認がその SID を見ないので、SID の decap �
 この判別は `tailcall_ctx_map` の `sid_entry.action` を読むので、plugin がその map を
 書けると action を偽造して判別を欺けます。`sid_function_map` と `sid_aux_map` は
 `BPF_F_RDONLY_PROG` 付きなので kernel が plugin の書き込みを拒否しますが
-([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))、`tailcall_ctx_map` は vinbero
+([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))、`tailcall_ctx_map` は vinbero
 自身が packet ごと書くため `BPF_F_RDONLY_PROG` にできません。よってこの map への plugin の
 書き込みを止めるのは ELF の静的検査 (`checkROWrites`) だけです。判別と scope が信頼する map (`tailcall_ctx_map`
 `sid_aux_map` `sid_function_map` と dispatch PROG_ARRAY) への書き込みは、migration 対象の
@@ -1891,7 +1891,7 @@ native の実装 ID はそれぞれ `custom-behavior` と `bgp-observer`、versi
 
 JSON で設定する専用例は `custom-cdplane-behavior`（version `1`）です。
 同じ共有 adapter が Native と WASM の両方で設定を解釈します。
-設定の意味と Dplane への aux の符号化をプラグイン側に置き、host は設定 bytes をそのまま渡します。
+設定の意味と Dplane への aux の符号化を plugin 側に置き、host は設定 bytes をそのまま渡します。
 操作手順は [Cplane と Dplane の専用例](../../../examples/custom-cdplane-behavior/README.ja.md)を参照してください。
 独自 behavior は `custom-cdplane-behavior` と同じ JSON の `routing` object を読み、key が無い値だけを登録内容 (grants) から決めます。
 key があれば `"slot": 0` のような値もそのまま検証します。

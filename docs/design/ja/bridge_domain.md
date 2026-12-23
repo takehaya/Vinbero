@@ -72,7 +72,7 @@ eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います
 - `bd_id: 100` を指定すると、MAC学習とFDB判定が有効になります。BD の peer の `src_addr` と segment で encap するので、回線の `segments` は省略でき、回線の `src_addr` と `segments` は encap に使われません。
 - `bd_id` を省略すると0となり、全フレームを回線の `segments` で直接encapします。この場合 `segments` は 1 個以上必要で、`segments` と `src_addr` は他の node から届く IPv6 のユニキャストアドレス (loopback、link-local、multicast、IPv4-mapped を除く) に限ります。
 - `bd_id` は 0-65535、`vlan_id` は 0-4095 です。範囲外の値は、切り詰めて別の BD や VLAN にせず拒否します。以前の版が 4095 を超える `vlan_id` で保存した回線は、`hl2 delete` で消せます。
-- `mode` は H.Encaps.L2 (省略時) か H.Encaps.L2.Red です。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱うので、ほかの mode と plugin のスロットは拒否します。
+- `mode` は H.Encaps.L2 (省略時) か H.Encaps.L2.Red です。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱うので、ほかの mode と plugin の slot は拒否します。
 
 ### ② SidFunctionCreate でdecap後のBDを指定する
 
@@ -106,7 +106,7 @@ BD 100にリモートPEを追加します。BUM trafficが発生すると、こ�
 
 - `bd_id` は 1-65535 です。BD 0 は BD を使わない回線のためのもので、peer を引かないので拒否します。
 - `segments` は 1 個以上の IPv6 アドレスです。BUM のコピーはこの segment で encap します。`segments` と `src_addr` は、他の node から届く IPv6 のユニキャストアドレスに限ります。
-- `mode` は H.Encaps.L2 (省略時)、H.Encaps.L2.Red、または headend_l2 の plugin のスロット (16-31) です。スロットを指定すると、この peer への unicast は plugin を通ります。スロットに plugin が登録されているかは検査しないので、登録するまで、この peer への unicast は捨てられます。BUM のコピーは H.Encaps.L2 で encap します。
+- `mode` は H.Encaps.L2 (省略時)、H.Encaps.L2.Red、または headend_l2 の plugin の slot (16-31) です。slot を指定すると、この peer への unicast は plugin を通ります。slot に plugin が登録されているかは検査しないので、登録するまで、この peer への unicast は捨てられます。BUM のコピーは H.Encaps.L2 で encap します。
 
 `FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その entry を削除するまで、End.DT2 で受けたその MAC 宛てのフレームはその ifindex への redirect になって捨てられます。ローカルの port から入るユニキャストフレームも、xdp mode で devmap を持つ BD では同じく捨てられます。tc mode の BD と devmap を持たない BD では bridge に渡し、その先は bridge の転送に従います。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。
 

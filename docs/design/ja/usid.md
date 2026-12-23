@@ -155,9 +155,9 @@ RFC 9800 Sec.4.1.3 は shift 後の lookup を table T で行うと定めてい�
 
 `sid_function_map` の lookup はすべて prefixlen 128 なので、zero-padded な終端 uSID に /128 で既存の End.DT4 などを登録すると、uN / uT の /48 より longest match で勝ちます。shift loop が自ノードの別 entry に着地した場合も、その entry の action の slot へ tail call で引き継ぐため、`[uN, 自ノードの uDT4]` のような container も 1 ノード内で完結します。専用 action・専用コードは不要で、`examples/end-udt4/` が Linux oracle との比較でこれを実証しています。なお Linux の seg6local は shift 後の DA を自ノードの local SID へ転送できない (FIB 経由の self-forward になる) ため、この 1 ノード内引き継ぎは Vinbero 側だけの検証です。
 
-## マップとエントリ
+## map とエントリ
 
-新しいマップは追加していません。uN / uA / uT は既存の `sid_function_map` と `sid_aux_map` を使います。
+新しい map は追加していません。uN / uA / uT は既存の `sid_function_map` と `sid_aux_map` を使います。
 
 aux は union で、uSID 用の variant を追加しました。
 

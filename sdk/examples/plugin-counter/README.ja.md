@@ -58,7 +58,7 @@ VINBERO_PLUGIN(plugin_counter)
 
 ```bash
 sudo ./setup.sh    # 環境構築
-sudo ./test.sh     # プラグインコンパイル → 登録 → テスト
+sudo ./test.sh     # plugin のコンパイル → 登録 → テスト
 sudo ./teardown.sh # クリーンアップ
 ```
 
@@ -83,11 +83,11 @@ make                        # plugin.o 生成
 # Vinbero起動
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinberod -c vinbero_config.yaml &
 
-# プラグインをスロット32に登録
+# plugin を slot 32に登録
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   plugin register --type endpoint --index 32 --prog plugin.o --program plugin_counter
 
-# SIDをプラグインに向ける
+# SIDを plugin に向ける
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   sid create --trigger-prefix fc00:2::32/128 --action 32
 ```

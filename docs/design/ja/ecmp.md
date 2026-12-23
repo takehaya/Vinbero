@@ -4,13 +4,13 @@
 
 このドキュメントは、headend の転送先を複数 path に分散する ECMP path group のデータプレーン設計を説明します。headend map の entry は 1 つの segment list しか持てません。同一 VPN prefix を複数の PE が広告したとき、entry が ECMP path group を指すことで、最大 8 path の weighted な集合に分散します。あわせて userspace の prober が path 単位の生死を 1 word の書き込みで反映できる仕組みを用意します。
 
-この文書が対象にするのはデータプレーン (eBPF マップと XDP の選択ロジック、`pkg/bpf` の API) と、その上に載る BGP からの path 集約、EVPN aliasing、そして path 単位の生死を検知する prober です。
+この文書が対象にするのはデータプレーン (eBPF map と XDP の選択ロジック、`pkg/bpf` の API) と、その上に載る BGP からの path 集約、EVPN aliasing、そして path 単位の生死を検知する prober です。
 
-## マップ構成
+## map 構成
 
-group の定義は 3 つのマップに分かれます。書き手ごとにマップを分けることで、それぞれの更新が atomic な value 差し替えになります。
+group の定義は 3 つの map に分かれます。書き手ごとに map を分けることで、それぞれの更新が atomic な value 差し替えになります。
 
-| マップ | キー | 値 | writer |
+| map | キー | 値 | writer |
 |------|------|------|------|
 | ecmp_group_map | group_id (u32) | num_paths + weight[8] | control plane |
 | ecmp_path_map | {group_id, path_index} | headend_entry (path 1 本の完全な encap 定義) | control plane |
@@ -43,7 +43,7 @@ service programming の復路も同じ理由で label を持ちます。End.AS �
 
 double buffer は使わず、書き込み順序の規約で更新中の不整合を吸収します。
 
-- path 1 本の差し替えは `ecmp_path_map` への 1 回の Put で、HASH マップの value 差し替えは RCU で atomic です (`SetEcmpPath`)。
+- path 1 本の差し替えは `ecmp_path_map` への 1 回の Put で、HASH map の value 差し替えは RCU で atomic です (`SetEcmpPath`)。
 - group の拡張は path を先に書いてから `ecmp_group_info` を更新します。新しい num_paths を見た reader が path を miss しないためです。
 - group の縮小は `ecmp_group_info` を先に更新してから余った path slot を消します。
 - 更新の隙間で path lookup が miss しても、dispatcher は親エントリへ fallback するので数パケットが fallback path を通るだけで済みます。
@@ -160,7 +160,7 @@ transposition の取り出し元も 2 形式で違います。per-EVI は RT2 �
 
 per-EVI A-D が運ぶ SID を使い、multi-homed segment への転送を PE 群への ECMP group にします (RFC 7432 8.4)。
 
-group の置き場所は既存の bd_peer 機構を再利用します。`{bridge domain, ESI}` ごとに合成の ES peer を 1 つ作り、その `headend_entry` に group_id を持たせます。segment 上で学習した MAC の FDB エントリは、広告元 PE の bd_peer ではなくこの ES peer を指します。`l2_headend.c` の FDB hit 側は `ecmp_resolve_headend` を通してから tail_call するだけなので、side table も新規マップも増えません。ES peer は flood スロット (`0..MAX_BUM_NEXTHOPS-1`) の外、Ethernet Segment の peer の範囲 (index 32〜63、[bum_mode.md](bum_mode.md#flood-スロットと-bd-の-node-数)) に置き、あわせて flood-exclude を立てるので、BUM 複製から構造的に見えません。MAC 学習もこの範囲を指す FDB エントリは書き換えません。
+group の置き場所は既存の bd_peer 機構を再利用します。`{bridge domain, ESI}` ごとに合成の ES peer を 1 つ作り、その `headend_entry` に group_id を持たせます。segment 上で学習した MAC の FDB エントリは、広告元 PE の bd_peer ではなくこの ES peer を指します。`l2_headend.c` の FDB hit 側は `ecmp_resolve_headend` を通してから tail_call するだけなので、side table も新規 map も増えません。ES peer は flood slot (`0..MAX_BUM_NEXTHOPS-1`) の外、Ethernet Segment の peer の範囲 (index 32〜63、[bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数)) に置き、あわせて flood-exclude を立てるので、BUM 複製から構造的に見えません。MAC 学習もこの範囲を指す FDB エントリは書き換えません。
 
 group の member は、per-EVI A-D を広告している PE のうち、per-ES A-D で all-active を宣言している PE の per-EVI SID です。同じ per-EVI の経路を複数の neighbor から受けたときは、それぞれが指す PE をすべて候補にします。member 集合は経路 state (`eviAD` / `esAD` の台帳) から reconcile のたびに導出し、SID で決定的に sort、同一 SID (anycast) は dedupe、データプレーンの上限 8 で cap します。L3VPN の `vpngroup` と同じ判断です。group_id は `0x80000000` 以上を EVPN 用に区切り、L3VPN 側の allocator と衝突しないようにします。owner は `OwnerBGPEVPNGroup` で、再起動時に前世代の group を sweep してから rib replay で再構築します。
 

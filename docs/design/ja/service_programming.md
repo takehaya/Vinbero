@@ -29,15 +29,15 @@ proxy SID の trigger_prefix を別 circuit に付け替えたり非 proxy actio
 
 flush は per-prefix の owner-scoped delete で回します。全 owner の SID から circuit を集めて一括 unbind すると、生きている BGP-owned proxy SID の circuit を奪ってしまい、decap 済みの平文が front door の miss で kernel に漏れます。
 
-## マップ構成
+## map 構成
 
-| マップ | キー | 値 | writer |
+| map | キー | 値 | writer |
 |---|---|---|---|
 | service_ingress_map | {ifindex, vlan} | behavior + inner type mask + 所有 SID + End.AS 静的 CACHE | control plane |
 | ad_cache_map | {ifindex, vlan} | End.AD の動的 outer cache (seqlock 付き) | data plane (往路) |
 | service_return_progs | SVC_RET_* | 復路 tail call target | control plane |
 
-`service_ingress_map` は control plane が書き data plane が読むため read-only partition、`ad_cache_map` は往路の BPF が書くため read-write partition に登録します。`service_return_progs` は plugin から tail call させないため `ValidTailCallMaps` には含めません。容量は `settings.entries.service_ingress.capacity` で両マップまとめて設定します。
+`service_ingress_map` は control plane が書き data plane が読むため read-only partition、`ad_cache_map` は往路の BPF が書くため read-write partition に登録します。`service_return_progs` は plugin から tail call させないため `ValidTailCallMaps` には含めません。容量は `settings.entries.service_ingress.capacity` で両 map まとめて設定します。
 
 `service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。
 
