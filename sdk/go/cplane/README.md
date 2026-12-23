@@ -118,7 +118,7 @@ Context registrations can opt into grouping already queued live BGP updates with
 Callbacks must preserve event order and report dispositions using each event's original sequence number.
 The host adds no waiting period to fill a group, and a group shares the existing per-call limits.
 Input preparation and runtime failures affect the whole combined call.
-See [grouping live updates](../../cplane-route-api.md#grouping-live-updates) for the operator setting and recovery semantics.
+See [grouping route updates](../../cplane-route-api.md#grouping-route-updates) for the operator setting and recovery semantics.
 
 ## Building
 

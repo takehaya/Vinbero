@@ -188,6 +188,38 @@ sdk-archive: sdk-stage ## Build SDK tarball into out/
 sdk-archive-verify: sdk-archive build ## Verify tarball end-to-end
 	./scripts/sdk_archive_verify.sh $(SDK_TARBALL)
 
+## Docs:
+# The documentation site has a Japanese book in build/site/ja/ and an English
+# book in build/site/en/, built with mdBook from docs/OUTLINE.md and
+# docs/OUTLINE.en.md. SITE_VERSIONS=1 adds releases and commit permalinks.
+# Both modes inspect HEAD. In Docker this mounts the git directory read-only,
+# at its own path so that a linked worktree also finds it.
+.PHONY: site site-image site-local site-serve
+DOCKER ?= docker
+SITE_IMAGE ?= vinbero-site:bookworm
+SITE_VERSIONS ?=
+SITE_BUILD_FLAGS = $(if $(SITE_VERSIONS),--all-versions)
+SITE_GIT_DIR = $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+SITE_PORT ?= 8000
+
+site-image: ## Build the Docker image for generating the mdBook documentation site
+	"$(DOCKER)" build --platform linux/amd64 -f docs/website/Dockerfile -t "$(SITE_IMAGE)" docs/website
+
+site: site-image ## Build the documentation site into build/site/ in Docker (SITE_VERSIONS=1 adds tags and commit history)
+	@mkdir -p build
+	"$(DOCKER)" run --rm --network none --user "$$(id -u):$$(id -g)" \
+	  -e MDBOOK_SITE_URL \
+	  -v "$(CURDIR):/work:ro" \
+	  -v "$(CURDIR)/build:/work/build" \
+	  $(if $(SITE_GIT_DIR),-v "$(SITE_GIT_DIR):$(SITE_GIT_DIR):ro") \
+	  "$(SITE_IMAGE)" python3 docs/website/build.py $(SITE_BUILD_FLAGS)
+
+site-local: ## Build the documentation site into build/site/ with a local mdbook 0.4.43 (SITE_VERSIONS=1 adds tags and commit history)
+	python3 docs/website/build.py $(SITE_BUILD_FLAGS)
+
+site-serve: ## Serve build/site/ on http://localhost:$(SITE_PORT)/
+	python3 -m http.server -d build/site $(SITE_PORT)
+
 ## Env:
 .PHONY: remove-ebpfmap show-trace_pipe
 remove-ebpfmap: ## remove all ebpf maps

@@ -9,6 +9,7 @@ This file is the single source of truth for AI coding assistants working in Vinb
 - `pkg/bgp/`, `pkg/headend/`, `pkg/cplane/`, `pkg/locator/`, `pkg/vrfbgp/`: in-process GoBGP v4 control plane, LPM/ECMP reconcilers, WASM (`wazero`) and native control-plane plugin runtime
 - `pkg/server/`, `pkg/cli/`, `cmd/`: Connect RPC handlers, `vinbero` CLI, `vinberod`, `vinbero-cni`
 - `sdk/`: C XDP plugin SDK (`sdk/c/`, `sdk/examples/plugin-*`) and Go WASM control-plane SDK (`sdk/go/cplane/`, `sdk/examples/cplane-*`)
+- `docs/`: design documents in Japanese (`docs/design/ja/`) and English (`docs/design/en/`), the site outlines and home pages, and the mdBook site builder (`docs/website/`)
 
 ## Complexity & Cognitive Load Gate (`cccc`) — Mandatory
 
@@ -54,6 +55,16 @@ Regenerate and commit generated outputs locally whenever their inputs change:
   - Fast iteration: `VINBERO_CPLANE_PARITY=1 go test -race -run '<TestPattern>' ./pkg/cplane/...`
   - Full package run (matching CI): `VINBERO_CPLANE_PARITY=1 go test -race -timeout 35m ./pkg/cplane/...` and `go test -race -timeout 35m ./sdk/go/cplaneharness`
 - **CI runs once per change**: `test.yaml`, `lint.yaml`, `bpf_load_test.yaml`, `interop-clab.yaml` and `bench-convergence.yaml` trigger on both `push` and `pull_request`. Their `gate` job (`.github/workflows/ci-gate.yaml`) skips a push run when the pushed branch has an open pull request without a merge conflict, so only the pull request run does the work; pushes to `main`, branches without a pull request and branches whose pull request has a conflict run in full. The gate job is itself skipped on pull request and `main` runs, and a skipped job skips everything downstream that relies on the implicit `success()`. So every job without other `needs` must `needs: gate` with `if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}`, and every job that needs such a job must state its own condition, e.g. `if: ${{ !cancelled() && needs.build.result == 'success' }}`. Each of these workflows keeps the `concurrency` block that cancels superseded pull request and branch runs and never cancels a run on `main`, and lists `ci-gate.yaml` in its path filters. Apply the same to any new workflow that triggers on both events.
+
+## Documentation Site
+
+`docs/website/build.py` builds the documentation site, https://profile.takemio.net/Vinbero/, with mdBook 0.4.43: a Japanese book from `docs/OUTLINE.md` and an English book from `docs/OUTLINE.en.md`. `.github/workflows/pages.yml` tests the builder and builds the site on pull requests, and on pushes to `main` also builds releases and commit permalinks (`--all-versions`) and deploys to GitHub Pages. It runs on push only for `main`, so it needs no `gate` job.
+
+- **Both languages in the same PR**: a change to a page needs the same change to its other-language file. The n-th entry of one outline is the n-th entry of the other; add, move or remove an entry in both. Paths: `docs/design/ja/X.md` and `docs/design/en/X.md`; `D/README.ja.md` and `D/README.md`; `D/name.ja.md` and `D/name.md`. `scripts/tests/test_website_build.py` fails when an outline entry has no file.
+- **Parity** (`docs/website/parity.py`, printed by every build): the same number of headings per level, and fenced code blocks that match line for line except the comment on a line with Japanese text. Mermaid blocks keep the same lines, node IDs, participants and arrows; only label text is translated. No Japanese in an English code block. Parity does not fail the build yet.
+- **Links**: link to the same-language counterpart of another page. Relative links to code and configs become GitHub links. A broken relative link or anchor fails the build; anchors use mdBook's heading slugs.
+- **Mermaid** is drawn in the browser by `docs/website/mermaid-init.js` with the vendored build in `docs/website/vendor/` (update steps in its `README.md`); no CDN.
+- **Verify**: `python3 -m unittest scripts.tests.test_website_build`, then `make site-local` (or `make site` in Docker) and `make site-serve`.
 
 ## Verification & Commit Checklist
 
