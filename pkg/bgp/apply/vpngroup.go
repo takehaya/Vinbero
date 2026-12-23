@@ -64,6 +64,7 @@ type vpnPathKey struct {
 	origin vpnPathOrigin
 	rd     string
 	etag   uint32
+	mac    string
 	source bgp.PathSource
 }
 

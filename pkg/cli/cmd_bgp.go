@@ -180,7 +180,7 @@ func bgpCommand() *cli.Command {
 			},
 			{
 				Name:  "advertise-evpn-mac",
-				Usage: "Advertise a local EVPN RT2 (MAC/IP) with an End.DT2U SID",
+				Usage: "Advertise a local EVPN RT2 (MAC/IP) with an End.DT2U SID (and optional IRB L3 SID)",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "rd", Required: true, Usage: "Route distinguisher, e.g. 65000:100"},
 					&cli.StringFlag{Name: "route-targets", Required: true, Usage: "Export route targets (comma-separated)"},
@@ -189,29 +189,13 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "sid", Required: true, Usage: "Local End.DT2U SID (IPv6)"},
 					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
 					&cli.StringFlag{Name: "esi", Usage: esiUsage + " Optional; empty is single-homed."},
+					&cli.StringFlag{Name: "ip-addr", Usage: "Optional host IPv4 or IPv6 address (empty = MAC-only RT2)"},
+					&cli.StringFlag{Name: "l3-sid", Usage: "Optional local End.DT4/End.DT6/End.DT46 SID (IPv6; requires --ip-addr)"},
+					&cli.StringFlag{Name: "l3-rt", Usage: "Optional L3 VRF export route targets (comma-separated)"},
+					&cli.StringFlag{Name: "router-mac", Usage: "Optional Router's MAC extended community (aa:bb:cc:dd:ee:ff)"},
+					&cli.UintFlag{Name: "l3-endpoint-behavior", Usage: "Optional SRv6 L3 Endpoint Behavior codepoint override (0 = End.DT4/End.DT6)"},
 				},
-				Action: func(c *cli.Context) error {
-					etag, err := uint32Flag(c, "ethernet-tag")
-					if err != nil {
-						return err
-					}
-					m := &v1.BgpEvpnMac{
-						Rd:           c.String("rd"),
-						RouteTargets: csvFlag(c.String("route-targets")),
-						Mac:          c.String("mac"),
-						EthernetTag:  etag,
-						Sid:          c.String("sid"),
-						NextHop:      c.String("next-hop"),
-						Esi:          c.String("esi"),
-					}
-					clients := clientsFromContext(c)
-					resp, err := clients.BgpRoute.BgpAdvertiseEvpnMac(context.Background(),
-						connect.NewRequest(&v1.BgpAdvertiseEvpnMacRequest{Macs: []*v1.BgpEvpnMac{m}}))
-					if err != nil {
-						return err
-					}
-					return printOperationResult(resp.Msg.Advertised, resp.Msg.Errors, "BgpEvpnMac", "advertised")
-				},
+				Action: advertiseEvpnMacAction,
 			},
 			{
 				Name:  "withdraw-evpn-mac",
@@ -220,25 +204,9 @@ func bgpCommand() *cli.Command {
 					&cli.StringFlag{Name: "rd", Required: true, Usage: "Route distinguisher"},
 					&cli.UintFlag{Name: "ethernet-tag", Usage: "EVPN Ethernet Tag ID"},
 					&cli.StringFlag{Name: "mac", Required: true, Usage: "MAC address"},
+					&cli.StringFlag{Name: "ip-addr", Usage: "Optional host IPv4 or IPv6 address (empty = MAC-only RT2)"},
 				},
-				Action: func(c *cli.Context) error {
-					etag, err := uint32Flag(c, "ethernet-tag")
-					if err != nil {
-						return err
-					}
-					k := &v1.BgpEvpnMacKey{
-						Rd:          c.String("rd"),
-						EthernetTag: etag,
-						Mac:         c.String("mac"),
-					}
-					clients := clientsFromContext(c)
-					resp, err := clients.BgpRoute.BgpWithdrawEvpnMac(context.Background(),
-						connect.NewRequest(&v1.BgpWithdrawEvpnMacRequest{Keys: []*v1.BgpEvpnMacKey{k}}))
-					if err != nil {
-						return err
-					}
-					return printOperationResult(resp.Msg.Withdrawn, resp.Msg.Errors, "BgpEvpnMacKey", "withdrawn")
-				},
+				Action: withdrawEvpnMacAction,
 			},
 			{
 				Name:  "advertise-evpn-imet",
@@ -528,6 +496,58 @@ func bgpCommand() *cli.Command {
 			},
 		},
 	}
+}
+
+func advertiseEvpnMacAction(c *cli.Context) error {
+	etag, err := uint32Flag(c, "ethernet-tag")
+	if err != nil {
+		return err
+	}
+	l3Beh, err := uint32Flag(c, "l3-endpoint-behavior")
+	if err != nil {
+		return err
+	}
+	m := &v1.BgpEvpnMac{
+		Rd:                 c.String("rd"),
+		RouteTargets:       csvFlag(c.String("route-targets")),
+		Mac:                c.String("mac"),
+		EthernetTag:        etag,
+		Sid:                c.String("sid"),
+		NextHop:            c.String("next-hop"),
+		Esi:                c.String("esi"),
+		IpAddr:             c.String("ip-addr"),
+		L3Sid:              c.String("l3-sid"),
+		L3RouteTargets:     csvFlag(c.String("l3-rt")),
+		RouterMac:          c.String("router-mac"),
+		L3EndpointBehavior: l3Beh,
+	}
+	clients := clientsFromContext(c)
+	resp, err := clients.BgpRoute.BgpAdvertiseEvpnMac(context.Background(),
+		connect.NewRequest(&v1.BgpAdvertiseEvpnMacRequest{Macs: []*v1.BgpEvpnMac{m}}))
+	if err != nil {
+		return err
+	}
+	return printOperationResult(resp.Msg.Advertised, resp.Msg.Errors, "BgpEvpnMac", "advertised")
+}
+
+func withdrawEvpnMacAction(c *cli.Context) error {
+	etag, err := uint32Flag(c, "ethernet-tag")
+	if err != nil {
+		return err
+	}
+	k := &v1.BgpEvpnMacKey{
+		Rd:          c.String("rd"),
+		EthernetTag: etag,
+		Mac:         c.String("mac"),
+		IpAddr:      c.String("ip-addr"),
+	}
+	clients := clientsFromContext(c)
+	resp, err := clients.BgpRoute.BgpWithdrawEvpnMac(context.Background(),
+		connect.NewRequest(&v1.BgpWithdrawEvpnMacRequest{Keys: []*v1.BgpEvpnMacKey{k}}))
+	if err != nil {
+		return err
+	}
+	return printOperationResult(resp.Msg.Withdrawn, resp.Msg.Errors, "BgpEvpnMacKey", "withdrawn")
 }
 
 // mupRouteFlags returns the full MUP route flag set shared by `bgp advertise-mup`

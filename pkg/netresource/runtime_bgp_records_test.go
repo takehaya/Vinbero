@@ -33,10 +33,13 @@ func TestRuntimeBgpStateRoundTripAndPreservation(t *testing.T) {
 	}
 
 	bgpRoutes := &ManagedBgpRoutes{
-		VPN:        []ManagedBgpVpnRoute{{Family: "vpnv4", Prefix: "10.1.0.0/24", RD: "65000:1", RouteTargets: []string{"65000:1"}, SRv6SID: "fd00:1:1:20::", NextHop: "2001:db8::1", Color: 100}},
-		Unicast:    []ManagedBgpUnicastRoute{{Prefix: "2001:db8:1::/48", NextHop: "2001:db8::1"}},
-		SrPolicy:   []ManagedBgpSrPolicy{{Color: 300, Endpoint: "fd00:3::1", Distinguisher: 1, Preference: 100, Segments: []string{"fd00:30::1"}, NextHop: "2001:db8::1"}},
-		EvpnMac:    []ManagedBgpEvpnMac{{RD: "65000:10", RouteTargets: []string{"65000:10"}, MAC: "aa:bb:cc:dd:ee:ff", SID: "fd00:1:1:30::", NextHop: "2001:db8::1"}},
+		VPN:      []ManagedBgpVpnRoute{{Family: "vpnv4", Prefix: "10.1.0.0/24", RD: "65000:1", RouteTargets: []string{"65000:1"}, SRv6SID: "fd00:1:1:20::", NextHop: "2001:db8::1", Color: 100}},
+		Unicast:  []ManagedBgpUnicastRoute{{Prefix: "2001:db8:1::/48", NextHop: "2001:db8::1"}},
+		SrPolicy: []ManagedBgpSrPolicy{{Color: 300, Endpoint: "fd00:3::1", Distinguisher: 1, Preference: 100, Segments: []string{"fd00:30::1"}, NextHop: "2001:db8::1"}},
+		EvpnMac: []ManagedBgpEvpnMac{
+			{RD: "65000:10", RouteTargets: []string{"65000:10"}, MAC: "aa:bb:cc:dd:ee:ff", SID: "fd00:1:1:30::", NextHop: "2001:db8::1"},
+			{RD: "65000:10", RouteTargets: []string{"65000:10"}, MAC: "aa:bb:cc:dd:ee:ff", IPAddr: "10.10.0.10", SID: "fd00:1:1:30::", L3SID: "fd00:1:1:40::", L3RouteTargets: []string{"65000:200"}, RouterMAC: "02:00:00:00:01:00", L3EndpointBehavior: 19, NextHop: "2001:db8::1"},
+		},
 		EvpnImet:   []ManagedBgpEvpnImet{{RD: "65000:10", RouteTargets: []string{"65000:10"}, SID: "fd00:1:1:31::", NextHop: "2001:db8::1"}},
 		EvpnEs:     []ManagedBgpEvpnEs{{RD: "65000:10", ESI: "00:11:22:33:44:55:66:77:88:99", EsImportRT: "11:22:33:44:55:66", NextHop: "2001:db8::1"}},
 		EvpnAd:     []ManagedBgpEvpnAd{{RD: "65000:10", RouteTargets: []string{"65000:10"}, ESI: "00:11:22:33:44:55:66:77:88:99", SID: "fd00:1:1:32::", NextHop: "2001:db8::1", SingleActive: true}},

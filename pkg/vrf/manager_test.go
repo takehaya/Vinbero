@@ -1734,3 +1734,84 @@ func TestManager_KeepL3mdevRuleAfterADeviceIsAdded(t *testing.T) {
 		t.Errorf("after the device: need %v, tables %v; want [a] and eth1 in 100", k.need, k.tables)
 	}
 }
+
+// An IRB-only tenant L3 VRF (zero direct L3 ACs) counts as live while at least
+// one bridge VRF references it via IRB, keeping the l3mdev ip rule active for
+// default VRFs, flagging opted-out VRFs, and dropping out after IRB detach.
+func TestManager_KeepL3mdevRuleForIRBOnlyL3VRFs(t *testing.T) {
+	m := NewManager()
+	k := &fakeL3mdevKeeper{}
+	m.SetL3mdevRuleKeeper(k)
+
+	for name, dev := range map[string]Device{
+		"tenant-dflt":   {TableID: 100},
+		"tenant-optout": {TableID: 101, L3mdevRuleOptOut: true},
+		"tenant-idle":   {TableID: 102},
+	} {
+		mustEnsure(t, m, name)
+		if _, err := m.SetDevice(name, dev); err != nil {
+			t.Fatalf("SetDevice(%s): %v", name, err)
+		}
+	}
+	for name, br := range map[string]Bridge{
+		"evi-100": {Name: "br100", BdID: 100, Ifindex: 50},
+		"evi-101": {Name: "br101", BdID: 101, Ifindex: 51},
+		"evi-200": {Name: "br200", BdID: 200, Ifindex: 52},
+	} {
+		mustEnsure(t, m, name)
+		if _, err := m.SetBridge(name, br); err != nil {
+			t.Fatalf("SetBridge(%s): %v", name, err)
+		}
+	}
+	if _, err := m.SetIRB("evi-100", IRB{
+		L3VRF: "tenant-dflt", AnycastMAC: "02:00:00:00:01:00", AnycastIPv4: "10.10.0.1/24",
+	}); err != nil {
+		t.Fatalf("SetIRB(evi-100): %v", err)
+	}
+	if _, err := m.SetIRB("evi-101", IRB{
+		L3VRF: "tenant-dflt", AnycastMAC: "02:00:00:00:01:01", AnycastIPv6: "2001:db8:10::1/64",
+	}); err != nil {
+		t.Fatalf("SetIRB(evi-101): %v", err)
+	}
+	if _, err := m.SetIRB("evi-200", IRB{
+		L3VRF: "tenant-optout", AnycastMAC: "02:00:00:00:02:00", AnycastIPv4: "10.20.0.1/24",
+	}); err != nil {
+		t.Fatalf("SetIRB(evi-200): %v", err)
+	}
+
+	if err := m.Reconcile(resolver(map[string]uint32{}), &fakeProg{}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantTables := map[string][]uint32{
+		"tenant-dflt":   {100},
+		"br100":         {100},
+		"br101":         {100},
+		"tenant-optout": {101},
+		"br200":         {101},
+	}
+	if !slices.Equal(k.need, []string{"tenant-dflt"}) ||
+		!slices.Equal(k.optedOut, []string{"tenant-optout"}) ||
+		!maps.EqualFunc(k.tables, wantTables, slices.Equal[[]uint32]) {
+		t.Fatalf("attached IRB: need=%v optedOut=%v tables=%v; want [tenant-dflt], [tenant-optout], %v",
+			k.need, k.optedOut, k.tables, wantTables)
+	}
+
+	// Detach one of tenant-dflt's two EVIs -> tenant-dflt stays live with br101.
+	m.RemoveIRB("evi-100")
+	if err := m.Reconcile(resolver(map[string]uint32{}), &fakeProg{}); err != nil {
+		t.Fatalf("Reconcile after partial detach: %v", err)
+	}
+	if !slices.Equal(k.need, []string{"tenant-dflt"}) || k.tables["br100"] != nil || !slices.Equal(k.tables["br101"], []uint32{100}) {
+		t.Fatalf("partial detach: need=%v tables=%v", k.need, k.tables)
+	}
+
+	// Detach remaining IRBs -> both IRB-only L3 VRFs drop out cleanly.
+	m.RemoveIRB("evi-101")
+	m.RemoveIRB("evi-200")
+	if err := m.Reconcile(resolver(map[string]uint32{}), &fakeProg{}); err != nil {
+		t.Fatalf("Reconcile after full detach: %v", err)
+	}
+	if len(k.need) != 0 || len(k.optedOut) != 0 || len(k.tables) != 0 {
+		t.Fatalf("after full detach: need=%v optedOut=%v tables=%v; want all empty", k.need, k.optedOut, k.tables)
+	}
+}

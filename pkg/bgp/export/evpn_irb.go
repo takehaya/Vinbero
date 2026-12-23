@@ -1,0 +1,288 @@
+package export
+
+import (
+	"context"
+	"maps"
+	"net"
+	"net/netip"
+	"slices"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/netlinkwatch"
+)
+
+var _ netlinkwatch.NeighSink = (*EVPNExporter)(nil)
+
+// BDIRBExportConfig configures Symmetric EVPN IRB Dual-TLV RT2 origination
+// for one bridge domain. L3Info MUST be resolved via Exporter.EnsureIRBL3SIDs
+// outside EVPNExporter.mu so EVPNExporter.mu and Exporter.mu never nest.
+type BDIRBExportConfig struct {
+	L3VRFName string
+	RouterMAC string
+	L3Info    L3IRBExportInfo
+}
+
+func cloneBDIRBConfig(cfg *BDIRBExportConfig) *BDIRBExportConfig {
+	if cfg == nil {
+		return nil
+	}
+	cp := *cfg
+	cp.L3Info.L3ExportRTs = slices.Clone(cfg.L3Info.L3ExportRTs)
+	return &cp
+}
+
+func irbConfigEqual(a, b *BDIRBExportConfig) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.L3VRFName == b.L3VRFName &&
+		a.RouterMAC == b.RouterMAC &&
+		a.L3Info.Ready == b.L3Info.Ready &&
+		a.L3Info.V4SID == b.L3Info.V4SID &&
+		a.L3Info.V6SID == b.L3Info.V6SID &&
+		a.L3Info.DT46SID == b.L3Info.DT46SID &&
+		a.L3Info.Structure == b.L3Info.Structure &&
+		a.L3Info.LocBehavior == b.L3Info.LocBehavior &&
+		sameStringSet(a.L3Info.L3ExportRTs, b.L3Info.L3ExportRTs)
+}
+
+// SetBDIRB sets or updates the Symmetric IRB export configuration for bdID and
+// reconciles Dual-TLV RT2 host advertisements. Passing nil or Ready=false
+// withdraws active Dual-TLV RT2 host routes while retaining localHosts for
+// when the L3 VRF becomes ready.
+func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
+	cloned := cloneBDIRBConfig(cfg)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	prev := e.irbCfg[bdID]
+	changed := !irbConfigEqual(prev, cloned)
+	if cloned == nil {
+		delete(e.irbCfg, bdID)
+	} else {
+		e.irbCfg[bdID] = cloned
+	}
+	st, ok := e.bds[bdID]
+	if !ok {
+		return
+	}
+	if cloned == nil {
+		clear(st.localHosts)
+		e.withdrawAllHostsLocked(bdID, st)
+		e.refillMACsLocked(bdID, st)
+		return
+	}
+	if !cloned.L3Info.Ready {
+		e.withdrawAllHostsLocked(bdID, st)
+		e.refillMACsLocked(bdID, st)
+		return
+	}
+	e.reconcileHostsLocked(bdID, st, changed)
+}
+
+// ClearBDIRB disables Symmetric IRB export for bdID, forgets cached local
+// hosts (the paired SVI is unregistered from NeighWatcher so deletes will not
+// arrive while detached), and withdraws every Dual-TLV RT2 host route
+// originated for it.
+func (e *EVPNExporter) ClearBDIRB(bdID uint16) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.irbCfg, bdID)
+	st, ok := e.bds[bdID]
+	if !ok {
+		return
+	}
+	clear(st.localHosts)
+	e.withdrawAllHostsLocked(bdID, st)
+	e.refillMACsLocked(bdID, st)
+}
+
+// OnLocalNeigh implements netlinkwatch.NeighSink: a local host ARP/ND binding
+// learned (added=true) or removed (added=false) on an IRB SVI bridge.
+func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.Addr, added bool) {
+	ip = ip.Unmap()
+	if len(mac) != 6 || !ip.IsValid() {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.bds[bdID]
+	if !ok {
+		return
+	}
+	key := bgp.EVPNMACKey{
+		RD:          st.binding.RD,
+		EthernetTag: 0,
+		MAC:         mac.String(),
+		IPAddr:      ip.String(),
+	}
+	if added {
+		st.localHosts[key] = struct{}{}
+		_ = e.advertiseHostLocked(bdID, st, key, false)
+		return
+	}
+	delete(st.localHosts, key)
+	delete(st.waitingHosts, key)
+	if _, adv := st.advertisedHosts[key]; !adv {
+		return
+	}
+	if err := e.withdrawHostLocked(bdID, st, key); err != nil {
+		return
+	}
+	e.refillAllRT2Locked(bdID, st)
+}
+
+func (e *EVPNExporter) refillAllRT2Locked(bdID uint16, st *bdState) {
+	e.refillHostsLocked(bdID, st)
+	e.refillMACsLocked(bdID, st)
+}
+
+func (e *EVPNExporter) refillHostsLocked(bdID uint16, st *bdState) {
+	cfg := e.irbCfg[bdID]
+	if cfg == nil || !cfg.L3Info.Ready {
+		return
+	}
+	room := func() bool { return e.bdRT2RoomLocked(st) }
+	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseHostLocked(bdID, st, key, false) != nil }
+	if refillWaiting(st.waitingHosts, compareMACKeys, room, advertise) {
+		return
+	}
+	if len(st.waitingHosts) > 0 {
+		e.warnMACLimitLocked(bdID, st)
+	}
+}
+
+func (e *EVPNExporter) pruneStaleHostsLocked(bdID uint16, st *bdState) []bgp.EVPNMACKey {
+	cfg := e.irbCfg[bdID]
+	var held []bgp.EVPNMACKey
+	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
+		_, stillLocal := st.localHosts[key]
+		if stillLocal && cfg != nil && cfg.L3Info.Ready && hostEligibleForIRB(key.IPAddr, cfg.L3Info) {
+			held = append(held, key)
+			continue
+		}
+		_ = e.withdrawHostLocked(bdID, st, key)
+	}
+	return held
+}
+
+func (e *EVPNExporter) reconcileHostsLocked(bdID uint16, st *bdState, forceReAdvertise bool) {
+	cfg := e.irbCfg[bdID]
+	if cfg == nil || !cfg.L3Info.Ready {
+		e.withdrawAllHostsLocked(bdID, st)
+		return
+	}
+	_ = e.pruneStaleHostsLocked(bdID, st)
+	for _, key := range slices.SortedFunc(maps.Keys(st.localHosts), compareMACKeys) {
+		_ = e.advertiseHostLocked(bdID, st, key, forceReAdvertise)
+	}
+}
+
+func (e *EVPNExporter) withdrawAllHostsLocked(bdID uint16, st *bdState) {
+	clear(st.waitingHosts)
+	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
+		_ = e.withdrawHostLocked(bdID, st, key)
+	}
+}
+
+func selectIRBL3SID(ip netip.Addr, info L3IRBExportInfo) (netip.Addr, uint16, bool) {
+	isReplace := info.LocBehavior == locator.BehaviorReplaceCSID
+	if info.DT46SID.IsValid() {
+		if isReplace {
+			return info.DT46SID, bgp.BehaviorEndDT46ReplaceCSID, true
+		}
+		return info.DT46SID, srv6BehaviorEndDT46, true
+	}
+	if ip.Is4() {
+		if !info.V4SID.IsValid() {
+			return netip.Addr{}, 0, false
+		}
+		if isReplace {
+			return info.V4SID, bgp.BehaviorEndDT4ReplaceCSID, true
+		}
+		return info.V4SID, 0, true
+	}
+	if !info.V6SID.IsValid() {
+		return netip.Addr{}, 0, false
+	}
+	if isReplace {
+		return info.V6SID, bgp.BehaviorEndDT6ReplaceCSID, true
+	}
+	return info.V6SID, 0, true
+}
+
+func hostEligibleForIRB(ipStr string, info L3IRBExportInfo) bool {
+	ip, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return false
+	}
+	_, _, ok := selectIRBL3SID(ip.Unmap(), info)
+	return ok
+}
+
+func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
+	cfg := e.irbCfg[bdID]
+	if cfg == nil || !cfg.L3Info.Ready {
+		return nil
+	}
+	_, alreadyAdv := st.advertisedHosts[key]
+	if alreadyAdv && !force {
+		return nil
+	}
+	ip, err := netip.ParseAddr(key.IPAddr)
+	if err != nil {
+		return nil
+	}
+	ip = ip.Unmap()
+	l3SID, l3Beh, ok := selectIRBL3SID(ip, cfg.L3Info)
+	if !ok {
+		return nil
+	}
+	if !alreadyAdv && !e.bdRT2RoomLocked(st) {
+		st.waitingHosts[key] = struct{}{}
+		e.warnMACLimitLocked(bdID, st)
+		return nil
+	}
+	r := bgp.EVPNRoute{
+		Type:               bgp.EVPNRouteTypeMACIP,
+		RD:                 st.binding.RD,
+		RTs:                st.binding.ExportRTsForFamily(bgp.FamilyEVPN),
+		L3RTs:              slices.Clone(cfg.L3Info.L3ExportRTs),
+		EthernetTag:        0,
+		MAC:                key.MAC,
+		IPAddr:             ip.String(),
+		SRv6SID:            st.sidStr,
+		SIDStructure:       st.structure,
+		EndpointBehavior:   evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
+		L3SRv6SID:          l3SID.String(),
+		L3SIDStructure:     cfg.L3Info.Structure,
+		L3EndpointBehavior: l3Beh,
+		RouterMAC:          cfg.RouterMAC,
+		NextHop:            e.nextHop,
+		RemoteSrc:          st.remoteSrc,
+	}
+	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
+		e.logger.Error("advertise Dual-TLV RT2 for local IRB host",
+			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr), zap.Error(err))
+		return err
+	}
+	st.advertisedHosts[key] = struct{}{}
+	delete(st.waitingHosts, key)
+	e.logger.Info("auto-advertised local IRB host as Dual-TLV EVPN RT2",
+		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr),
+		zap.String("l2_sid", r.SRv6SID), zap.String("l3_sid", r.L3SRv6SID))
+	return nil
+}
+
+func (e *EVPNExporter) withdrawHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) error {
+	if err := e.evpn.WithdrawEVPNMac(context.Background(), key); err != nil {
+		e.logger.Error("withdraw Dual-TLV RT2 for local IRB host",
+			zap.Uint16("bd_id", bdID), zap.String("mac", key.MAC), zap.String("ip", key.IPAddr), zap.Error(err))
+		return err
+	}
+	delete(st.advertisedHosts, key)
+	st.atLimit = false
+	return nil
+}

@@ -148,8 +148,35 @@ func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager) []e
 					export.ServiceSIDTarget{VRF: b.VRFName, BdID: v.Bridge.BdID, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2), LocatorName: b.DefaultLocator},
 					export.ServiceSIDTarget{VRF: b.VRFName, BdID: v.Bridge.BdID, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M), LocatorName: b.DefaultLocator},
 				)
+				if cfg.BGP.Global.AutoAdvertise && v.IRB != nil && v.IRB.L3VRF != "" {
+					targets = appendIRBL3SIDTargets(targets, vrfBgpMgr, v.IRB.L3VRF, b.DefaultLocator)
+				}
 			}
 		}
+	}
+	return targets
+}
+
+func appendIRBL3SIDTargets(targets []export.ServiceSIDTarget, vrfBgpMgr *vrfbgp.Manager, l3VRFName, fallbackLoc string) []export.ServiceSIDTarget {
+	l3b, ok := vrfBgpMgr.Get(l3VRFName)
+	if !ok || l3b.EndpointBehavior != 0 {
+		return targets
+	}
+	locName := l3b.DefaultLocator
+	if locName == "" {
+		locName = fallbackLoc
+	}
+	if locName == "" {
+		return targets
+	}
+	targets = append(targets,
+		export.ServiceSIDTarget{VRF: l3VRFName, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4), LocatorName: locName},
+		export.ServiceSIDTarget{VRF: l3VRFName, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6), LocatorName: locName},
+	)
+	if l3b.EVPNRT5.UseDT46 {
+		targets = append(targets, export.ServiceSIDTarget{
+			VRF: l3VRFName, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46), LocatorName: locName,
+		})
 	}
 	return targets
 }

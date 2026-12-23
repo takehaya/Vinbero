@@ -22,10 +22,12 @@ type EVPNIPPrefixKey struct {
 }
 
 // EVPNMACKey identifies a previously-advertised RT2 for withdrawal.
+// IPAddr is empty for a MAC-only RT2 and non-empty for a MAC+IP RT2.
 type EVPNMACKey struct {
 	RD          string
 	EthernetTag uint32
 	MAC         string
+	IPAddr      string
 }
 
 // EVPNMcastKey identifies a previously-advertised RT3 for withdrawal.
@@ -86,6 +88,7 @@ type EVPNRoute struct {
 	L3SRv6SID          string
 	L3SIDStructure     SIDStructure
 	L3EndpointBehavior uint16
+	L3RTs              []string
 	Color              uint32
 	RouterMAC          string
 }

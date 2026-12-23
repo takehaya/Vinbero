@@ -75,6 +75,7 @@ type VrfServer struct {
 	bridges  vrf.BridgeOps
 	irbs     vrf.IRBOps
 	fdb      FdbRegistrar
+	neigh    NeighRegistrar
 	evpn     *EvpnCoordinator // nil unless EVPN auto-advertise is on
 	// evpnReplay re-applies the EVPN loc-rib through the applier; nil when
 	// BGP is off. VrfBridgeAttach fires it when the VRF's binding imports
@@ -164,6 +165,11 @@ func NewVrfServer(mgr *vrf.Manager, prog vrf.Programmer, dev vrf.DeviceOps, sids
 // SetIRBOps installs the kernel mechanics surface for Symmetric EVPN IRB.
 func (s *VrfServer) SetIRBOps(ops vrf.IRBOps) {
 	s.irbs = ops
+}
+
+// SetNeighWatcher installs the SVI neighbor watcher driven by IRB attach/detach.
+func (s *VrfServer) SetNeighWatcher(n NeighRegistrar) {
+	s.neigh = n
 }
 
 // SetDeviceAttached installs the in-memory data-plane attachment check

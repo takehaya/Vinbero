@@ -1373,19 +1373,46 @@ type Programmer interface {
 }
 
 // L3mdevRuleKeeper keeps the kernel's l3mdev ip rule for the VRFs whose ACs
-// the kernel may route packets from (a packet the data plane passes up).
+// or IRB SVIs the kernel may route packets from (a packet the data plane
+// passes up).
 //
 //   - need are the VRFs with a kernel device that set enable_l3mdev_rule to
-//     true, or leave it unset and have an AC in the ingress map.
-//   - optedOut are the VRFs with a kernel device and an AC that set it to
-//     false.
-//   - tables maps the AC interfaces and the device names of the VRFs with an
-//     AC (in need or optedOut) to their VRFs' tables. An interface with VLAN
-//     ACs in several VRFs has each of their tables.
+//     true, or leave it unset and have an AC in the ingress map or a
+//     referencing IRB bridge SVI.
+//   - optedOut are the VRFs with a kernel device and an AC (or referencing
+//     IRB bridge SVI) that set it to false.
+//   - tables maps the AC interfaces, referencing IRB bridge SVIs, and the
+//     device names of the live VRFs (in need or optedOut) to their VRFs'
+//     tables. An interface with VLAN ACs in several VRFs has each of their
+//     tables.
 //
 // *netresource.ResourceManager satisfies it.
 type L3mdevRuleKeeper interface {
 	KeepL3mdevRule(need, optedOut []string, tables map[string][]uint32)
+}
+
+// IsBridgeOnly reports whether name is a managed VRF carrying a bridge facet
+// with neither a kernel L3 VRF device nor any L3 ingress ACs.
+func (m *Manager) IsBridgeOnly(name string) bool {
+	if name == "" || name == GlobalVRFName {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.byName[name]
+	return ok && v.Bridge != nil && v.Device == nil && len(v.ACs) == 0
+}
+
+// BridgeBdID returns the bridge domain ID of name's bridge facet without
+// cloning the VRF struct.
+func (m *Manager) BridgeBdID(name string) (uint16, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.byName[name]
+	if !ok || v.Bridge == nil {
+		return 0, false
+	}
+	return v.Bridge.BdID, true
 }
 
 // SetL3mdevRuleKeeper sets what Reconcile hands the VRFs with ACs to. Without
@@ -1407,7 +1434,9 @@ func (m *Manager) KeepL3mdevRule() {
 
 // keepL3mdevRule hands the keeper the VRFs with a kernel device, split as
 // L3mdevRuleKeeper says. An AC counts while it is in mapping (one whose
-// interface is gone does not).
+// interface is gone does not), and a tenant L3 VRF referenced by one or more
+// IRB bridge SVIs also counts as live so the kernel routes SVI traffic in its
+// VRF table even when the L3 VRF has zero direct L3 ACs.
 func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKey]uint32) {
 	m.mu.RLock()
 	k := m.l3mdevKeeper
@@ -1419,28 +1448,39 @@ func (m *Manager) keepL3mdevRule(snaps []acSnapshot, mapping map[bpf.IngressACKe
 	for _, id := range mapping {
 		live[id] = true
 	}
+	irbBridges := make(map[string][]string)
+	for _, s := range snaps {
+		if s.bridgeName != "" && s.irbL3VRF != "" {
+			irbBridges[s.irbL3VRF] = append(irbBridges[s.irbL3VRF], s.bridgeName)
+		}
+	}
 	var need, optedOut []string
 	tables := map[string][]uint32{}
 	for _, s := range snaps {
 		if !s.device {
 			continue
 		}
+		svis := irbBridges[s.name]
+		isLive := live[s.id] || len(svis) > 0
 		switch {
 		case s.l3mdevOn:
 			need = append(need, s.name)
-		case !live[s.id]:
+		case !isLive:
 			continue
 		case s.l3mdevOptOut:
 			optedOut = append(optedOut, s.name)
 		default:
 			need = append(need, s.name)
 		}
-		if !live[s.id] {
+		if !isLive {
 			continue
 		}
 		tables[s.name] = addTable(tables[s.name], s.table)
 		for _, ac := range s.acs {
 			tables[ac.Interface] = addTable(tables[ac.Interface], s.table)
+		}
+		for _, brName := range svis {
+			tables[brName] = addTable(tables[brName], s.table)
 		}
 	}
 	k.KeepL3mdevRule(need, optedOut, tables)
@@ -1546,6 +1586,10 @@ type acSnapshot struct {
 	table        uint32
 	l3mdevOn     bool
 	l3mdevOptOut bool
+	// bridgeName and irbL3VRF are set when this VRF carries both a bridge
+	// facet and an IRB facet referencing irbL3VRF.
+	bridgeName string
+	irbL3VRF   string
 }
 
 // reconcileSnapshot copies the VRFs (in name order), their ACs, and the
@@ -1569,6 +1613,9 @@ func (m *Manager) reconcileSnapshot() ([]acSnapshot, Policy) {
 		if v.Device != nil {
 			s.device, s.table = true, v.Device.TableID
 			s.l3mdevOn, s.l3mdevOptOut = v.Device.EnableL3mdevRule, v.Device.L3mdevRuleOptOut
+		}
+		if v.Bridge != nil && v.IRB != nil {
+			s.bridgeName, s.irbL3VRF = v.Bridge.Name, v.IRB.L3VRF
 		}
 		for _, ac := range v.ACs {
 			if _, ok := m.runtimeACs[runtimeACKey{v.Name, ac}]; ok {

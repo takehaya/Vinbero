@@ -70,6 +70,11 @@ type bdState struct {
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
 	waiting map[bgp.EVPNMACKey]struct{}
+	// localHosts, advertisedHosts, waitingHosts track local SVI ARP/ND host
+	// bindings ({RD, ETag, MAC, IP}) for Symmetric EVPN IRB Dual-TLV RT2.
+	localHosts      map[bgp.EVPNMACKey]struct{}
+	advertisedHosts map[bgp.EVPNMACKey]struct{}
+	waitingHosts    map[bgp.EVPNMACKey]struct{}
 	// atLimit is set once the BD crosses into the MaxPrefixes-capped state, so the
 	// cap-reached warning fires once per crossing rather than per flooded MAC.
 	atLimit bool
@@ -98,6 +103,7 @@ type EVPNExporter struct {
 	srcLocator string
 	logger     *zap.Logger
 	bds        map[uint16]*bdState
+	irbCfg     map[uint16]*BDIRBExportConfig
 	// es maps a locally-attached Ethernet Segment ID to the RD its RT4 was
 	// advertised with, so DisableES can build the withdraw key. RT4 carries no
 	// SRv6 SID, so there is no per-ES SID to track.
@@ -126,6 +132,7 @@ func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manag
 		nextHop:  nextHop,
 		logger:   logger.Named("bgp.export.evpn"),
 		bds:      make(map[uint16]*bdState),
+		irbCfg:   make(map[uint16]*BDIRBExportConfig),
 		es:       make(map[[bpf.ESILen]byte]string),
 	}
 }
@@ -439,19 +446,22 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 	remoteSrc := locPrefix.Addr().String()
 	e.warnSourceLocatorMismatchLocked(b, bdID, remoteSrc)
 	st := &bdState{
-		binding:       b,
-		bridgeIfindex: bridgeIfindex,
-		sid:           dt2uSID,
-		sidStr:        dt2uSID.String(),
-		dt2mSID:       dt2mSID,
-		dt2mSIDStr:    dt2mSID.String(),
-		structure:     locatorEVPNStructure(loc),
-		locBehavior:   loc.Behavior,
-		locPrefix:     locPrefix,
-		remoteSrc:     remoteSrc,
-		local:         make(map[bgp.EVPNMACKey]struct{}),
-		advertised:    make(map[bgp.EVPNMACKey]struct{}),
-		waiting:       make(map[bgp.EVPNMACKey]struct{}),
+		binding:         b,
+		bridgeIfindex:   bridgeIfindex,
+		sid:             dt2uSID,
+		sidStr:          dt2uSID.String(),
+		dt2mSID:         dt2mSID,
+		dt2mSIDStr:      dt2mSID.String(),
+		structure:       locatorEVPNStructure(loc),
+		locBehavior:     loc.Behavior,
+		locPrefix:       locPrefix,
+		remoteSrc:       remoteSrc,
+		local:           make(map[bgp.EVPNMACKey]struct{}),
+		advertised:      make(map[bgp.EVPNMACKey]struct{}),
+		waiting:         make(map[bgp.EVPNMACKey]struct{}),
+		localHosts:      make(map[bgp.EVPNMACKey]struct{}),
+		advertisedHosts: make(map[bgp.EVPNMACKey]struct{}),
+		waitingHosts:    make(map[bgp.EVPNMACKey]struct{}),
 	}
 	e.bds[bdID] = st
 	e.pushRT3Locked(bdID, st)
@@ -585,6 +595,7 @@ func (e *EVPNExporter) Close() {
 	for bdID := range e.bds {
 		e.disableBDLocked(bdID, keepPersistedRecords)
 	}
+	clear(e.irbCfg)
 	for esi := range e.es {
 		e.disableESLocked(esi)
 	}
@@ -601,6 +612,12 @@ func (e *EVPNExporter) withdrawBDRoutesLocked(bdID uint16, st *bdState) {
 		if err := e.evpn.WithdrawEVPNMac(context.Background(), key); err != nil {
 			e.logger.Warn("withdraw RT2 on disable",
 				zap.Uint16("bd_id", bdID), zap.String("mac", key.MAC), zap.Error(err))
+		}
+	}
+	for key := range st.advertisedHosts {
+		if err := e.evpn.WithdrawEVPNMac(context.Background(), key); err != nil {
+			e.logger.Warn("withdraw Dual-TLV RT2 on disable",
+				zap.Uint16("bd_id", bdID), zap.String("mac", key.MAC), zap.String("ip", key.IPAddr), zap.Error(err))
 		}
 	}
 }
@@ -645,15 +662,19 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 	if err := e.withdrawMACLocked(bdID, st, key); err != nil {
 		return
 	}
-	e.refillMACsLocked(bdID, st)
+	e.refillAllRT2Locked(bdID, st)
+}
+
+func (e *EVPNExporter) bdRT2RoomLocked(st *bdState) bool {
+	limit := st.binding.MaxPrefixes
+	return limit == 0 || uint32(len(st.advertised)+len(st.advertisedHosts)) < limit
 }
 
 // refillMACsLocked advertises the MACs the cap held back, in MAC order,
 // while there is room. It stops at a failed push: the next reconcile goes
 // through the rest. The caller holds e.mu.
 func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
-	limit := st.binding.MaxPrefixes
-	room := func() bool { return limit == 0 || uint32(len(st.advertised)) < limit }
+	room := func() bool { return e.bdRT2RoomLocked(st) }
 	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseMACLocked(bdID, st, key) != nil }
 	if refillWaiting(st.waiting, compareMACKeys, room, advertise) {
 		return
@@ -716,13 +737,28 @@ func (e *EVPNExporter) reconcileMACsLocked(bdID uint16, st *bdState) {
 		}
 		_ = e.withdrawMACLocked(bdID, st, key)
 	}
-	if limit := st.binding.MaxPrefixes; limit > 0 && uint32(len(held)) > limit {
-		for _, key := range slices.Backward(held[limit:]) {
-			_ = e.withdrawMACLocked(bdID, st, key)
-		}
+	heldHosts := e.pruneStaleHostsLocked(bdID, st)
+	if limit := st.binding.MaxPrefixes; limit > 0 {
+		e.trimBDToLimitLocked(bdID, st, held, heldHosts, limit)
 	}
 	for _, key := range slices.SortedFunc(maps.Keys(st.local), compareMACKeys) {
 		_ = e.advertiseMACLocked(bdID, st, key)
+	}
+	e.reconcileHostsLocked(bdID, st, false)
+}
+
+func (e *EVPNExporter) trimBDToLimitLocked(bdID uint16, st *bdState, heldMACs, heldHosts []bgp.EVPNMACKey, limit uint32) {
+	excess := len(heldMACs) + len(heldHosts) - int(limit)
+	if excess <= 0 {
+		return
+	}
+	for i := len(heldHosts) - 1; i >= 0 && excess > 0; i-- {
+		_ = e.withdrawHostLocked(bdID, st, heldHosts[i])
+		excess--
+	}
+	for i := len(heldMACs) - 1; i >= 0 && excess > 0; i-- {
+		_ = e.withdrawMACLocked(bdID, st, heldMACs[i])
+		excess--
 	}
 }
 
@@ -733,7 +769,7 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 	if _, dup := st.advertised[key]; dup || e.forgetGoneMACLocked(bdID, st, key) {
 		return nil
 	}
-	if st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {
+	if !e.bdRT2RoomLocked(st) {
 		// Per-BD MAC cap reached: stop originating RT2 so a local-MAC flood into
 		// a bound bridge cannot amplify into unbounded off-box advertisements
 		// (the same blast-radius bound the L3VPN path applies). Which MACs land
@@ -785,7 +821,12 @@ func (e *EVPNExporter) withdrawMACLocked(bdID uint16, st *bdState, key bgp.EVPNM
 }
 
 func compareMACKeys(a, b bgp.EVPNMACKey) int {
-	return cmp.Or(strings.Compare(a.RD, b.RD), cmp.Compare(a.EthernetTag, b.EthernetTag), strings.Compare(a.MAC, b.MAC))
+	return cmp.Or(
+		strings.Compare(a.RD, b.RD),
+		cmp.Compare(a.EthernetTag, b.EthernetTag),
+		strings.Compare(a.MAC, b.MAC),
+		strings.Compare(a.IPAddr, b.IPAddr),
+	)
 }
 
 // notIn is the allocation check usable (nil for none) that also refuses a

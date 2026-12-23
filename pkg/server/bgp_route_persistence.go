@@ -15,6 +15,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // BgpRouteStore persists explicit operator BGP advertisements across restarts.
@@ -245,6 +246,31 @@ func canonicalAddr(s string) string {
 	return s
 }
 
+func canonicalUnmappedAddr(s string) string {
+	if s == "" {
+		return ""
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Unmap().String()
+	}
+	return s
+}
+
+func parseOptionalEvpnMacIP(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid ip_addr %q: %w", raw, err)
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() {
+		return "", fmt.Errorf("invalid ip_addr %q: must not be unspecified", raw)
+	}
+	return ip.String(), nil
+}
+
 func (s *BgpRouteServer) SetOpMutex(mu *sync.Mutex) {
 	if mu != nil {
 		s.opMu = mu
@@ -446,19 +472,23 @@ func (s *BgpRouteServer) restoreEVPNMacAndImet(ctx context.Context, saved *netre
 	var errs []error
 	for _, r := range saved.EvpnMac {
 		rd := canonicalizeRD(s.evpn, r.RD)
-		route, err := advertiseEvpnMacFromFields(rd, r.RouteTargets, r.ESI, r.EthernetTag, r.MAC, r.SID, r.NextHop)
+		route, err := advertiseEvpnMacFromFields(
+			rd, r.RouteTargets, r.ESI, r.EthernetTag, r.MAC, r.IPAddr,
+			r.SID, r.L3SID, r.L3RouteTargets, r.RouterMAC, r.L3EndpointBehavior, r.NextHop,
+		)
 		if err == nil {
-			route.SIDStructure, route.EndpointBehavior = s.evpnL2SIDAttrs(route.SRv6SID, bgp.BehaviorEndDT2UReplaceCSID)
+			s.populateEvpnMacSIDAttrs(&route)
 			err = s.evpn.PushEVPNMac(ctx, route)
 		}
 		if err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnMac, r)
-			errs = append(errs, fmt.Errorf("restore bgp evpn-mac %s: %w", evpnMacTrigger(r.RD, r.EthernetTag, r.MAC), err))
+			errs = append(errs, fmt.Errorf("restore bgp evpn-mac %s: %w", evpnMacTrigger(r.RD, r.EthernetTag, r.MAC, r.IPAddr), err))
 			continue
 		}
 		r.RD = rd
 		r.MAC = route.MAC
-		persistRecordRestored(s.persist, s.persist.evpnMac, bgp.EVPNMACKey{RD: rd, EthernetTag: r.EthernetTag, MAC: route.MAC}, r)
+		r.IPAddr = route.IPAddr
+		persistRecordRestored(s.persist, s.persist.evpnMac, bgp.EVPNMACKey{RD: rd, EthernetTag: r.EthernetTag, MAC: route.MAC, IPAddr: route.IPAddr}, r)
 	}
 	for _, r := range saved.EvpnImet {
 		rd := canonicalizeRD(s.evpn, r.RD)
@@ -596,8 +626,11 @@ func (s *BgpRouteServer) rollbackSrPolicy(ctx context.Context, key bgp.SRPolicyK
 
 func (s *BgpRouteServer) rollbackEvpnMac(ctx context.Context, key bgp.EVPNMACKey, prev netresource.ManagedBgpEvpnMac, hadPrev bool) error {
 	if hadPrev {
-		if route, err := advertiseEvpnMacFromFields(prev.RD, prev.RouteTargets, prev.ESI, prev.EthernetTag, prev.MAC, prev.SID, prev.NextHop); err == nil {
-			route.SIDStructure, route.EndpointBehavior = s.evpnL2SIDAttrs(route.SRv6SID, bgp.BehaviorEndDT2UReplaceCSID)
+		if route, err := advertiseEvpnMacFromFields(
+			prev.RD, prev.RouteTargets, prev.ESI, prev.EthernetTag, prev.MAC, prev.IPAddr,
+			prev.SID, prev.L3SID, prev.L3RouteTargets, prev.RouterMAC, prev.L3EndpointBehavior, prev.NextHop,
+		); err == nil {
+			s.populateEvpnMacSIDAttrs(&route)
 			return s.evpn.PushEVPNMac(ctx, route)
 		}
 	}
@@ -730,10 +763,44 @@ func (s *BgpRouteServer) rollbackBgpMup(ctx context.Context, cur bgp.MUPRoute, p
 	return withdrawMUPRoute(ctx, s.mup, cur)
 }
 
-func advertiseEvpnMacFromFields(rd string, rts []string, esiStr string, ethernetTag uint32, macStr, sid, nextHop string) (bgp.EVPNRoute, error) {
+func validateEvpnMacIRBFields(ipAddr, l3SID string, l3RTs []string, routerMAC string, l3EndpointBehavior uint16) (string, error) {
+	if l3SID != "" && ipAddr == "" {
+		return "", errors.New("l3_sid requires ip_addr")
+	}
+	if l3EndpointBehavior != 0 && l3SID == "" {
+		return "", errors.New("l3_endpoint_behavior requires l3_sid")
+	}
+	for _, rt := range l3RTs {
+		if err := vrfbgp.ValidateRouteTarget(rt); err != nil {
+			return "", fmt.Errorf("invalid l3_route_target %q: %w", rt, err)
+		}
+	}
+	if routerMAC == "" {
+		return "", nil
+	}
+	rm, err := net.ParseMAC(routerMAC)
+	if err != nil || len(rm) != 6 || rm[0]&0x01 != 0 || (rm[0]|rm[1]|rm[2]|rm[3]|rm[4]|rm[5]) == 0 {
+		return "", fmt.Errorf("invalid router_mac %q: must be a 48-bit non-zero unicast MAC", routerMAC)
+	}
+	return rm.String(), nil
+}
+
+func advertiseEvpnMacFromFields(
+	rd string, rts []string, esiStr string, ethernetTag uint32,
+	macStr, ipAddrStr, sid, l3SID string, l3RTs []string, routerMAC string,
+	l3EndpointBehavior uint16, nextHop string,
+) (bgp.EVPNRoute, error) {
 	hw, err := net.ParseMAC(macStr)
 	if err != nil {
 		return bgp.EVPNRoute{}, fmt.Errorf("invalid MAC %q: %w", macStr, err)
+	}
+	ipAddr, err := parseOptionalEvpnMacIP(ipAddrStr)
+	if err != nil {
+		return bgp.EVPNRoute{}, err
+	}
+	normRouterMAC, err := validateEvpnMacIRBFields(ipAddr, l3SID, l3RTs, routerMAC, l3EndpointBehavior)
+	if err != nil {
+		return bgp.EVPNRoute{}, err
 	}
 	var esi [bpf.ESILen]byte
 	if esiStr != "" {
@@ -744,14 +811,19 @@ func advertiseEvpnMacFromFields(rd string, rts []string, esiStr string, ethernet
 		esi = parsed
 	}
 	return bgp.EVPNRoute{
-		Type:        bgp.EVPNRouteTypeMACIP,
-		RD:          rd,
-		RTs:         slices.Clone(rts),
-		ESI:         esi,
-		EthernetTag: ethernetTag,
-		MAC:         hw.String(),
-		SRv6SID:     sid,
-		NextHop:     nextHop,
+		Type:               bgp.EVPNRouteTypeMACIP,
+		RD:                 rd,
+		RTs:                slices.Clone(rts),
+		L3RTs:              slices.Clone(l3RTs),
+		ESI:                esi,
+		EthernetTag:        ethernetTag,
+		MAC:                hw.String(),
+		IPAddr:             ipAddr,
+		SRv6SID:            sid,
+		L3SRv6SID:          l3SID,
+		L3EndpointBehavior: l3EndpointBehavior,
+		RouterMAC:          normRouterMAC,
+		NextHop:            nextHop,
 	}, nil
 }
 

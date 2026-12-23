@@ -42,6 +42,7 @@ type Vinbero struct {
 	// last known ifindex, or 0 if unknown). Guarded by devMu.
 	uncertainAttach map[string]uint32
 	fdbWatcher      *netlinkwatch.FDBWatcher
+	neighWatcher    *netlinkwatch.NeighWatcher
 	resMgr          *netresource.ResourceManager
 	l2              *L2Circuits        // set by InitResourceManager
 	es              *EthernetSegments  // set by InitResourceManager
@@ -580,9 +581,30 @@ func (v *Vinbero) GetResourceManager() *netresource.ResourceManager {
 	return v.resMgr
 }
 
+// StartNeighWatcher starts the IRB SVI neighbor watcher. Any IRB facets
+// registered by register are added before Start so the initial dump covers them.
+func (v *Vinbero) StartNeighWatcher(ctx context.Context, register func(*netlinkwatch.NeighWatcher) error) error {
+	v.neighWatcher = netlinkwatch.NewNeighWatcher(v.logger)
+	if register != nil {
+		if err := register(v.neighWatcher); err != nil {
+			return err
+		}
+	}
+	if err := v.neighWatcher.Start(ctx); err != nil {
+		return fmt.Errorf("failed to start Neigh watcher: %w", err)
+	}
+	v.logger.Info("Neigh watcher started")
+	return nil
+}
+
 // GetFDBWatcher returns the FDB watcher instance
 func (v *Vinbero) GetFDBWatcher() *netlinkwatch.FDBWatcher {
 	return v.fdbWatcher
+}
+
+// GetNeighWatcher returns the IRB neighbor watcher instance
+func (v *Vinbero) GetNeighWatcher() *netlinkwatch.NeighWatcher {
+	return v.neighWatcher
 }
 
 // GetMapOperations returns the map operations instance
@@ -631,6 +653,9 @@ func (v *Vinbero) Close() error {
 
 	if v.fdbWatcher != nil {
 		v.fdbWatcher.Stop()
+	}
+	if v.neighWatcher != nil {
+		v.neighWatcher.Stop()
 	}
 	v.devMu.Lock()
 	stop := v.stopWatch
