@@ -80,14 +80,14 @@ type Session struct {
 	policies    map[string]bgp.RoutePolicy
 	assignments map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
 
-	dynMu             sync.Mutex
-	peerGroups        map[string]bgp.PeerGroupConfig
-	dynamicRanges     map[dynamicRangeKey]dynamicRangeEntry
-	staticPeers       map[string]struct{}
-	unnumberedAddrs   map[string]string
-	pendingUnnumbered map[string]bgp.PeerConfig
-	grGroupMembers    map[string]bgp.PeerConfig
-	admittedDynamic   map[dynamicRangeKey]map[string]struct{}
+	dynMu              sync.Mutex
+	peerGroups         map[string]bgp.PeerGroupConfig
+	dynamicRanges      map[dynamicRangeKey]dynamicRangeEntry
+	staticPeers        map[string]struct{}
+	unnumberedAddrs    map[string]string
+	pendingUnnumbered  map[string]bgp.PeerConfig
+	groupFamilyMembers map[string]bgp.PeerConfig
+	admittedDynamic    map[dynamicRangeKey]map[string]struct{}
 
 	watchMu                 sync.Mutex
 	watchCancel             context.CancelFunc
@@ -117,21 +117,21 @@ var (
 // NewSession returns an unstarted Session.
 func NewSession(logger *zap.Logger) *Session {
 	return &Session{
-		logger:            logger.Named("bgp.gobgp"),
-		advertised:        make(map[bgp.RouteKey]uuid.UUID),
-		producers:         make(map[bgp.RouteKey]string),
-		descriptions:      make(map[string]string),
-		keyHashes:         make(map[string]map[tcpAoKeyID][32]byte),
-		definedSets:       make(map[bgp.DefinedSetKey]bgp.DefinedSet),
-		policies:          make(map[string]bgp.RoutePolicy),
-		assignments:       make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
-		peerGroups:        make(map[string]bgp.PeerGroupConfig),
-		dynamicRanges:     make(map[dynamicRangeKey]dynamicRangeEntry),
-		staticPeers:       make(map[string]struct{}),
-		unnumberedAddrs:   make(map[string]string),
-		pendingUnnumbered: make(map[string]bgp.PeerConfig),
-		grGroupMembers:    make(map[string]bgp.PeerConfig),
-		admittedDynamic:   make(map[dynamicRangeKey]map[string]struct{}),
+		logger:             logger.Named("bgp.gobgp"),
+		advertised:         make(map[bgp.RouteKey]uuid.UUID),
+		producers:          make(map[bgp.RouteKey]string),
+		descriptions:       make(map[string]string),
+		keyHashes:          make(map[string]map[tcpAoKeyID][32]byte),
+		definedSets:        make(map[bgp.DefinedSetKey]bgp.DefinedSet),
+		policies:           make(map[string]bgp.RoutePolicy),
+		assignments:        make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
+		peerGroups:         make(map[string]bgp.PeerGroupConfig),
+		dynamicRanges:      make(map[dynamicRangeKey]dynamicRangeEntry),
+		staticPeers:        make(map[string]struct{}),
+		unnumberedAddrs:    make(map[string]string),
+		pendingUnnumbered:  make(map[string]bgp.PeerConfig),
+		groupFamilyMembers: make(map[string]bgp.PeerConfig),
+		admittedDynamic:    make(map[dynamicRangeKey]map[string]struct{}),
 	}
 }
 
@@ -266,7 +266,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.staticPeers)
 	clear(s.unnumberedAddrs)
 	clear(s.pendingUnnumbered)
-	clear(s.grGroupMembers)
+	clear(s.groupFamilyMembers)
 	clear(s.admittedDynamic)
 	s.dynMu.Unlock()
 	if srv == nil {
@@ -386,7 +386,7 @@ func defaultPeerFamilies(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) []bgp.Family
 		return p.Families
 	}
 	if pg != nil {
-		if p.GracefulRestart != nil {
+		if p.GracefulRestart != nil || p.AddPathsReceive || (pg.AddPathsReceive && len(pg.Families) == 0) {
 			if len(pg.Families) > 0 {
 				return pg.Families
 			}
@@ -404,6 +404,16 @@ func defaultPeerFamilies(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) []bgp.Family
 		return fallbackTransportFamilies(p)
 	}
 	return nil
+}
+
+func effectivePeerFamilies(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) []bgp.Family {
+	if fams := defaultPeerFamilies(p, pg); len(fams) > 0 {
+		return fams
+	}
+	if pg != nil && len(pg.Families) > 0 {
+		return pg.Families
+	}
+	return fallbackTransportFamilies(p)
 }
 
 func fallbackTransportFamilies(p bgp.PeerConfig) []bgp.Family {
@@ -476,7 +486,10 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 		return fmt.Errorf("add peer %s: %w", key, err)
 	}
 	resolved := s.recordAddedPeer(ctx, srv, key, numbered)
-	s.trackGRGroupMember(key, p)
+	s.trackGroupFamilyMember(key, p)
+	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, resolved); err != nil {
+		return fmt.Errorf("add peer %s policy: %w", key, err)
+	}
 	if p.AdminDown {
 		if err := s.waitPeerAdminState(ctx, srv, resolved, true); err != nil {
 			return fmt.Errorf("add peer %s admin state: %w", key, err)
@@ -596,7 +609,10 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	if err := s.reconcilePeerAdminState(ctx, srv, afterAddr, after, p.AdminDown); err != nil {
 		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s admin state: %w", key, err)
 	}
-	s.trackGRGroupMember(key, p)
+	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, afterAddr); err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s policy: %w", key, err)
+	}
+	s.trackGroupFamilyMember(key, p)
 	s.setPeerDescription(key, p.Description)
 	s.logger.Info("BGP peer updated",
 		zap.String("neighbor", afterAddr),
@@ -810,10 +826,10 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	iface := found.GetConf().GetNeighborInterface()
 	s.dynMu.Lock()
 	delete(s.staticPeers, canonResolved)
-	delete(s.grGroupMembers, canonResolved)
+	delete(s.groupFamilyMembers, canonResolved)
 	if iface != "" {
 		delete(s.unnumberedAddrs, iface)
-		delete(s.grGroupMembers, iface)
+		delete(s.groupFamilyMembers, iface)
 	}
 	s.forgetDynamicPeerLocked(canonResolved)
 	s.dynMu.Unlock()
@@ -850,14 +866,14 @@ func (s *Session) setPendingUnnumberedAdminDown(key string, down bool) bool {
 	return true
 }
 
-func (s *Session) trackGRGroupMember(key string, p bgp.PeerConfig) {
+func (s *Session) trackGroupFamilyMember(key string, p bgp.PeerConfig) {
 	s.dynMu.Lock()
 	defer s.dynMu.Unlock()
-	if strings.TrimSpace(p.PeerGroup) != "" && p.GracefulRestart != nil && len(p.Families) == 0 {
-		s.grGroupMembers[key] = clonePeerConfig(p)
+	if strings.TrimSpace(p.PeerGroup) != "" && len(p.Families) == 0 {
+		s.groupFamilyMembers[key] = clonePeerConfig(p)
 		return
 	}
-	delete(s.grGroupMembers, key)
+	delete(s.groupFamilyMembers, key)
 }
 
 func (s *Session) deletePendingUnnumbered(key string) bool {
@@ -866,7 +882,7 @@ func (s *Session) deletePendingUnnumbered(key string) bool {
 	_, ok := s.pendingUnnumbered[raw]
 	if ok {
 		delete(s.pendingUnnumbered, raw)
-		delete(s.grGroupMembers, raw)
+		delete(s.groupFamilyMembers, raw)
 	}
 	s.dynMu.Unlock()
 	if ok {

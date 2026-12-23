@@ -70,11 +70,11 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 
 	var (
 		liveAdminDown map[string]bool
-		grRefresh     []bgp.PeerConfig
+		familyRefresh []bgp.PeerConfig
 	)
 	if exists {
 		var serr error
-		liveAdminDown, grRefresh, serr = s.preparePeerGroupUpdateLocked(ctx, srv, norm)
+		liveAdminDown, familyRefresh, serr = s.preparePeerGroupUpdateLocked(ctx, srv, existing, norm)
 		if serr != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, serr)
 		}
@@ -94,7 +94,7 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	s.dynMu.Unlock()
 
 	if exists {
-		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, grRefresh, liveAdminDown); err != nil {
+		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, familyRefresh, liveAdminDown); err != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 		}
 	}
@@ -107,12 +107,14 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 }
 
 // preparePeerGroupUpdateLocked snapshots every live member's admin state and
-// preflights any GR group members whose live families/add-paths differ from
-// next BEFORE UpdatePeerGroup mutates GoBGP. Callers hold adminMu and policyMu.
+// preflights any group members whose explicit AfiSafis (for GR, member
+// AddPathsReceive, unnumbered defaults, or family-less group AddPathsReceive)
+// must be refreshed against next BEFORE UpdatePeerGroup mutates GoBGP.
+// Callers hold adminMu and policyMu.
 func (s *Session) preparePeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
-	next bgp.PeerGroupConfig,
+	prev, next bgp.PeerGroupConfig,
 ) (map[string]bool, []bgp.PeerConfig, error) {
 	liveByKey := make(map[string]*gobgpapi.Peer)
 	liveAdminDown := make(map[string]bool)
@@ -133,28 +135,36 @@ func (s *Session) preparePeerGroupUpdateLocked(
 	}
 
 	s.dynMu.Lock()
-	candidates := s.collectGRGroupMembersLocked(next.Name)
+	candidates := s.collectGroupFamilyMembersLocked(next.Name)
 	s.dynMu.Unlock()
 
-	var grRefresh []bgp.PeerConfig
+	var familyRefresh []bgp.PeerConfig
 	for _, member := range candidates {
-		if !memberNeedsGRRefresh(liveByKey[member.Key()], member, &next) {
+		if !memberNeedsGroupFamilyRefresh(liveByKey[member.Key()], member, &prev, &next) {
 			continue
 		}
 		if err := withAPIPeer(member, &next, func(*gobgpapi.Peer) error { return nil }); err != nil {
-			return nil, nil, fmt.Errorf("preflight GR member %s: %w", member.Key(), err)
+			return nil, nil, fmt.Errorf("preflight member %s: %w", member.Key(), err)
 		}
-		grRefresh = append(grRefresh, member)
+		familyRefresh = append(familyRefresh, member)
 	}
-	return liveAdminDown, grRefresh, nil
+	return liveAdminDown, familyRefresh, nil
 }
 
-func memberNeedsGRRefresh(live *gobgpapi.Peer, member bgp.PeerConfig, pg *bgp.PeerGroupConfig) bool {
+func memberNeedsGroupFamilyRefresh(live *gobgpapi.Peer, member bgp.PeerConfig, prev, next *bgp.PeerGroupConfig) bool {
 	if live == nil {
 		return false
 	}
-	wantFams := defaultPeerFamilies(member, pg)
-	wantAddPaths := member.AddPathsReceive || (pg != nil && pg.AddPathsReceive)
+	prevExplicit := defaultPeerFamilies(member, prev) != nil
+	nextExplicit := defaultPeerFamilies(member, next) != nil
+	if !prevExplicit && !nextExplicit {
+		return false
+	}
+	if prevExplicit != nextExplicit {
+		return true
+	}
+	wantFams := effectivePeerFamilies(member, next)
+	wantAddPaths := member.AddPathsReceive || (next != nil && next.AddPathsReceive)
 	st := peerStatusFromAPI(live)
 	if st.AddPathsReceive != wantAddPaths || len(st.Families) != len(wantFams) {
 		return true
@@ -167,21 +177,22 @@ func memberNeedsGRRefresh(live *gobgpapi.Peer, member bgp.PeerConfig, pg *bgp.Pe
 	return false
 }
 
-// finishPeerGroupUpdateLocked refreshes all mismatched GR members and ALWAYS
-// runs member admin-state + policy reconciliation (collecting errors instead of
-// returning early). On any failure it rolls GoBGP and s.peerGroups back to prev
-// and re-reconciles so daemon state, GoBGP, and server persistence stay aligned.
+// finishPeerGroupUpdateLocked refreshes all mismatched family-tracked members
+// and ALWAYS runs member admin-state + policy reconciliation (collecting errors
+// instead of returning early). On any failure it rolls GoBGP and s.peerGroups
+// back to prev and re-reconciles so daemon state, GoBGP, and server persistence
+// stay aligned.
 func (s *Session) finishPeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev, next bgp.PeerGroupConfig,
-	grRefresh []bgp.PeerConfig,
+	familyRefresh []bgp.PeerConfig,
 	liveAdminDown map[string]bool,
 ) error {
 	var errs []error
-	for _, member := range grRefresh {
-		if err := s.refreshGRGroupMemberLocked(ctx, srv, member, &next); err != nil {
-			errs = append(errs, fmt.Errorf("refresh GR member %s: %w", member.Key(), err))
+	for _, member := range familyRefresh {
+		if err := s.refreshGroupFamilyMemberLocked(ctx, srv, member, &next); err != nil {
+			errs = append(errs, fmt.Errorf("refresh member %s: %w", member.Key(), err))
 		}
 	}
 	if err := s.reconcilePeerGroupMembersLocked(ctx, srv, next, liveAdminDown); err != nil {
@@ -190,7 +201,7 @@ func (s *Session) finishPeerGroupUpdateLocked(
 	if len(errs) == 0 {
 		return nil
 	}
-	s.rollbackPeerGroupUpdateLocked(ctx, srv, prev, grRefresh, liveAdminDown)
+	s.rollbackPeerGroupUpdateLocked(ctx, srv, prev, familyRefresh, liveAdminDown)
 	return errors.Join(errs...)
 }
 
@@ -198,7 +209,7 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev bgp.PeerGroupConfig,
-	grRefresh []bgp.PeerConfig,
+	familyRefresh []bgp.PeerConfig,
 	liveAdminDown map[string]bool,
 ) {
 	rbCtx := context.WithoutCancel(ctx)
@@ -213,9 +224,9 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	s.dynMu.Lock()
 	s.peerGroups[prev.Name] = prev.Clone()
 	s.dynMu.Unlock()
-	for _, member := range grRefresh {
-		if err := s.refreshGRGroupMemberLocked(rbCtx, srv, member, &prev); err != nil {
-			s.logger.Error("failed to roll back GR member after peer group error",
+	for _, member := range familyRefresh {
+		if err := s.refreshGroupFamilyMemberLocked(rbCtx, srv, member, &prev); err != nil {
+			s.logger.Error("failed to roll back group member after peer group error",
 				zap.String("peer", member.Key()), zap.Error(err))
 		}
 	}
@@ -232,9 +243,9 @@ func peerGroupNameOfAPI(p *gobgpapi.Peer) string {
 	return p.GetState().GetPeerGroup()
 }
 
-func (s *Session) collectGRGroupMembersLocked(groupName string) []bgp.PeerConfig {
+func (s *Session) collectGroupFamilyMembersLocked(groupName string) []bgp.PeerConfig {
 	var out []bgp.PeerConfig
-	for key, p := range s.grGroupMembers {
+	for key, p := range s.groupFamilyMembers {
 		if p.PeerGroup != groupName {
 			continue
 		}
@@ -246,7 +257,7 @@ func (s *Session) collectGRGroupMembersLocked(groupName string) []bgp.PeerConfig
 	return out
 }
 
-func (s *Session) refreshGRGroupMemberLocked(ctx context.Context, srv *gobgpsrv.BgpServer, p bgp.PeerConfig, pg *bgp.PeerGroupConfig) error {
+func (s *Session) refreshGroupFamilyMemberLocked(ctx context.Context, srv *gobgpsrv.BgpServer, p bgp.PeerConfig, pg *bgp.PeerGroupConfig) error {
 	key := p.Key()
 	existing, resolved, err := s.resolveLivePeer(ctx, srv, key, false)
 	if err != nil || existing == nil {
@@ -331,6 +342,38 @@ func (s *Session) applyEffectiveMemberPolicyLocked(
 		},
 		All: true,
 	})
+}
+
+// reconcilePeerPolicyOverrides re-applies effective per-direction policies for
+// a PeerGroup member after AddPeer/UpdatePeer whenever a per-peer assignment
+// exists. GoBGP's overwriteConfig treats an empty per-peer policy list as unset
+// and fills in the group's list, which would otherwise re-enable group policies
+// on a quarantined member (e.g. policies: [], default: reject).
+// Callers hold adminMu and must NOT hold policyMu or dynMu.
+func (s *Session) reconcilePeerPolicyOverrides(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	pg *bgp.PeerGroupConfig,
+	resolved string,
+) error {
+	if pg == nil || resolved == "" {
+		return nil
+	}
+	canon := canonicalPeerAddr(resolved)
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	_, hasImp := s.assignments[bgp.PolicyAssignmentKey{Target: canon, Direction: bgp.PolicyDirectionImport}]
+	_, hasExp := s.assignments[bgp.PolicyAssignmentKey{Target: canon, Direction: bgp.PolicyDirectionExport}]
+	if !hasImp && !hasExp {
+		return nil
+	}
+	var errs []error
+	for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
+		if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, *pg, canon, dir); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile %s policy %s: %w", dir, canon, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // DeletePeerGroup removes a PeerGroup if no dynamic neighbor range or active
@@ -444,7 +487,9 @@ func (s *Session) AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighbor
 	return nil
 }
 
-// DeleteDynamicNeighbor removes a configured dynamic neighbor range.
+// DeleteDynamicNeighbor removes a configured dynamic neighbor range and
+// disconnects any live dynamic sessions admitted through it so deleted ranges
+// cut off peers immediately and do not strand sessions blocking PeerGroupDelete.
 func (s *Session) DeleteDynamicNeighbor(ctx context.Context, prefix, peerGroup string) error {
 	p, err := netip.ParsePrefix(strings.TrimSpace(prefix))
 	if err != nil {
@@ -455,14 +500,14 @@ func (s *Session) DeleteDynamicNeighbor(ctx context.Context, prefix, peerGroup s
 
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
-	s.dynMu.Lock()
-	defer s.dynMu.Unlock()
 
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
+	s.dynMu.Lock()
 	rk, found := s.findDynamicRangeLocked(canonPrefix, pg)
+	s.dynMu.Unlock()
 	if !found {
 		return fmt.Errorf("%w: %s (peer_group=%s)", bgp.ErrDynamicNeighborNotFound, canonPrefix, pg)
 	}
@@ -472,13 +517,110 @@ func (s *Session) DeleteDynamicNeighbor(ctx context.Context, prefix, peerGroup s
 	}); err != nil {
 		return fmt.Errorf("delete dynamic neighbor %s (peer_group=%s): %w", rk.prefix, rk.peerGroup, err)
 	}
-	delete(s.dynamicRanges, rk)
-	delete(s.admittedDynamic, rk)
+
+	disconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	toDisconnect := s.detachDynamicRangePeers(disconnectCtx, srv, rk)
+	s.disconnectDynamicPeers(disconnectCtx, srv, rk, toDisconnect)
+
 	s.logger.Info("BGP dynamic neighbor range deleted",
 		zap.String("prefix", rk.prefix),
 		zap.String("peer_group", rk.peerGroup),
+		zap.Int("disconnected_peers", len(toDisconnect)),
 	)
 	return nil
+}
+
+type dynamicPeerCandidate struct {
+	raw   string
+	canon string
+	addr  netip.Addr
+}
+
+func isDynamicAPIPeer(p *gobgpapi.Peer) bool {
+	if p == nil {
+		return false
+	}
+	return p.GetConf().GetNeighborAddress() == "" && p.GetConf().GetNeighborInterface() == ""
+}
+
+func (s *Session) detachDynamicRangePeers(ctx context.Context, srv *gobgpsrv.BgpServer, rk dynamicRangeKey) []string {
+	var candidates []dynamicPeerCandidate
+	listErr := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
+		if !isDynamicAPIPeer(p) || peerGroupNameOfAPI(p) != rk.peerGroup {
+			return
+		}
+		raw := resolvedAPIPeerAddr(p)
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return
+		}
+		candidates = append(candidates, dynamicPeerCandidate{
+			raw:   raw,
+			canon: canonicalPeerAddr(raw),
+			addr:  addr,
+		})
+	})
+	if listErr != nil {
+		s.logger.Warn("list dynamic peers for deleted range failed; falling back to admitted set",
+			zap.String("prefix", rk.prefix), zap.String("peer_group", rk.peerGroup), zap.Error(listErr))
+	}
+
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	toDisconnect := s.selectDynamicPeersForDeletedRangeLocked(rk, candidates, listErr != nil)
+	delete(s.dynamicRanges, rk)
+	delete(s.admittedDynamic, rk)
+	return toDisconnect
+}
+
+func (s *Session) selectDynamicPeersForDeletedRangeLocked(rk dynamicRangeKey, candidates []dynamicPeerCandidate, fallbackAdmitted bool) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	admitted := s.admittedDynamic[rk]
+	for _, c := range candidates {
+		if _, isStatic := s.staticPeers[c.canon]; isStatic {
+			continue
+		}
+		_, admittedHere := admitted[c.canon]
+		bestKey, _, ok := s.matchDynamicRangeLocked(c.addr, rk.peerGroup)
+		if !admittedHere && (!ok || bestKey != rk) {
+			continue
+		}
+		if _, dup := seen[c.canon]; dup {
+			continue
+		}
+		seen[c.canon] = struct{}{}
+		out = append(out, c.raw)
+	}
+	if !fallbackAdmitted {
+		return out
+	}
+	for canon := range admitted {
+		if _, isStatic := s.staticPeers[canon]; isStatic {
+			continue
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	return out
+}
+
+func (s *Session) disconnectDynamicPeers(ctx context.Context, srv *gobgpsrv.BgpServer, rk dynamicRangeKey, addrs []string) {
+	for _, addr := range addrs {
+		if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: addr}); err != nil {
+			if strings.Contains(err.Error(), "can't delete a peer configuration") {
+				s.logger.Debug("dynamic peer already disconnected during range deletion",
+					zap.String("peer", addr), zap.String("prefix", rk.prefix))
+				continue
+			}
+			s.logger.Warn("failed to disconnect dynamic peer during range deletion",
+				zap.String("peer", addr), zap.String("prefix", rk.prefix), zap.Error(err))
+		}
+	}
 }
 
 // ListDynamicNeighbors returns all configured dynamic neighbor ranges sorted

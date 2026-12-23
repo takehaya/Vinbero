@@ -1254,6 +1254,385 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 	})
 }
 
+func TestPeerGroupMemberEmptyPolicyOverrideSurvivesAddAndUpdate(t *testing.T) {
+	ctx := context.Background()
+	port1 := freeLocalTCPPort(t)
+	port2 := freeLocalTCPPort(t)
+
+	s1 := NewSession(zap.NewNop())
+	s2 := NewSession(zap.NewNop())
+	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65461, RouterID: "198.51.100.61", ListenPort: int32(port1), DeferListen: true}); err != nil {
+		t.Fatalf("s1.Start: %v", err)
+	}
+	defer func() { _ = s1.Stop(ctx) }()
+	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65462, RouterID: "198.51.100.62", ListenPort: int32(port2), DeferListen: true}); err != nil {
+		t.Fatalf("s2.Start: %v", err)
+	}
+	defer func() { _ = s2.Stop(ctx) }()
+
+	if err := s1.PutPolicy(ctx, bgp.RoutePolicy{
+		Name: "allow-all",
+		Statements: []bgp.PolicyStatement{{
+			Name:    "accept",
+			Actions: bgp.PolicyActions{Disposition: bgp.RouteDispositionAccept},
+		}},
+	}); err != nil {
+		t.Fatalf("s1.PutPolicy: %v", err)
+	}
+	if err := s1.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-allow",
+		PeerASN:             65462,
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		ImportPolicies:      []string{"allow-all"},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("s1.PutPeerGroup: %v", err)
+	}
+
+	// Pre-stage a quarantine assignment (empty policy list + default reject)
+	// before AddPeer, mirroring daemon restart / boot order.
+	if err := s1.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target:        "127.0.0.1",
+		Direction:     bgp.PolicyDirectionImport,
+		DefaultAction: bgp.RouteDispositionReject,
+	}, false); err != nil {
+		t.Fatalf("s1.SetPolicyAssignment pre-staged quarantine: %v", err)
+	}
+	if err := s1.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:  "127.0.0.1",
+		PeerGroup: "pg-allow",
+		Passive:   true,
+	}); err != nil {
+		t.Fatalf("s1.AddPeer: %v", err)
+	}
+	if err := s1.StartListening(ctx); err != nil {
+		t.Fatalf("s1.StartListening: %v", err)
+	}
+
+	if err := s2.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "127.0.0.1",
+		PeerASN:         65461,
+		RemotePort:      uint16(port1),
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 1,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+	}); err != nil {
+		t.Fatalf("s2.AddPeer: %v", err)
+	}
+	if err := s2.StartListening(ctx); err != nil {
+		t.Fatalf("s2.StartListening: %v", err)
+	}
+
+	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
+
+	if err := advertiseHelperIPv4Unicast(s2, "10.91.0.0/24", "127.0.0.1"); err != nil {
+		t.Fatalf("advertise 10.91.0.0/24: %v", err)
+	}
+	hasPrefix := func(pfx string) bool {
+		found := false
+		_ = s1.ListRoutes(bgp.FamilyIPv4Unicast, func(ev bgp.RouteEvent) {
+			if !ev.IsWithdraw && ev.Unicast != nil && ev.Unicast.Prefix == pfx {
+				found = true
+			}
+		})
+		return found
+	}
+
+	// 1. Pre-staged empty-list reject assignment must override group's [allow-all] on AddPeer.
+	time.Sleep(200 * time.Millisecond)
+	if hasPrefix("10.91.0.0/24") {
+		t.Fatal("10.91.0.0/24 accepted on AddPeer despite pre-staged empty-list reject assignment")
+	}
+
+	// 2. Hitless UpdatePeer on member must preserve the empty-list quarantine override.
+	if _, err := s1.UpdatePeer(ctx, bgp.PeerConfig{
+		Neighbor:    "127.0.0.1",
+		PeerGroup:   "pg-allow",
+		Passive:     true,
+		HoldTimeSec: 24,
+	}, true); err != nil {
+		t.Fatalf("s1.UpdatePeer hitless: %v", err)
+	}
+	if err := s1.ResetPeer(ctx, "127.0.0.1", bgp.ResetSoftIn, ""); err != nil {
+		t.Fatalf("s1.ResetPeer soft-in: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if hasPrefix("10.91.0.0/24") {
+		t.Fatal("10.91.0.0/24 accepted after UpdatePeer; group policy leaked over empty-list assignment")
+	}
+
+	// 3. Deleting the per-peer quarantine restores pg-allow's [allow-all] policy.
+	if err := s1.DeletePolicyAssignment(ctx, "127.0.0.1", bgp.PolicyDirectionImport, true); err != nil {
+		t.Fatalf("s1.DeletePolicyAssignment: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !hasPrefix("10.91.0.0/24") {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !hasPrefix("10.91.0.0/24") {
+		t.Fatal("10.91.0.0/24 not accepted after deleting quarantine assignment")
+	}
+
+	// 4. Re-applying quarantine at runtime and then running a session-recreating UpdatePeer
+	// must keep the empty-list reject assignment intact.
+	if err := s1.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target:        "127.0.0.1",
+		Direction:     bgp.PolicyDirectionImport,
+		DefaultAction: bgp.RouteDispositionReject,
+	}, true); err != nil {
+		t.Fatalf("s1.SetPolicyAssignment runtime quarantine: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && hasPrefix("10.91.0.0/24") {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if hasPrefix("10.91.0.0/24") {
+		t.Fatal("10.91.0.0/24 still present after runtime quarantine")
+	}
+	if _, err := s1.UpdatePeer(ctx, bgp.PeerConfig{
+		Neighbor:        "127.0.0.1",
+		PeerGroup:       "pg-allow",
+		Passive:         true,
+		HoldTimeSec:     24,
+		AddPathsReceive: true,
+	}, true); err != nil {
+		t.Fatalf("s1.UpdatePeer recreate: %v", err)
+	}
+	waitPeerState(t, s1, "127.0.0.1", "established", 10*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	if hasPrefix("10.91.0.0/24") {
+		t.Fatal("10.91.0.0/24 accepted after session-recreating UpdatePeer despite quarantine assignment")
+	}
+}
+
+func TestPeerGroupMemberAddPathsReceiveWithoutGR(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+
+	// Case 1: Group has explicit families and AddPathsReceive=false; member sets AddPathsReceive=true without GR.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:            "pg-rr",
+		PeerASN:         65511,
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 5,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+	}); err != nil {
+		t.Fatalf("PutPeerGroup pg-rr: %v", err)
+	}
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "198.51.100.21",
+		PeerGroup:       "pg-rr",
+		AddPathsReceive: true,
+	}); err != nil {
+		t.Fatalf("AddPeer 198.51.100.21: %v", err)
+	}
+	st, err := s.GetPeer(ctx, "198.51.100.21")
+	if err != nil {
+		t.Fatalf("GetPeer 198.51.100.21: %v", err)
+	}
+	if !st.AddPathsReceive || len(st.Families) != 1 || st.Families[0] != bgp.FamilyIPv4Unicast {
+		t.Fatalf("member 198.51.100.21 status = %+v, want AddPathsReceive=true Families=[ipv4_unicast]", st)
+	}
+
+	// Updating group families must refresh the member while preserving AddPathsReceive=true.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:            "pg-rr",
+		PeerASN:         65511,
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 5,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyVPNv4},
+	}); err != nil {
+		t.Fatalf("PutPeerGroup pg-rr expand families: %v", err)
+	}
+	st, err = s.GetPeer(ctx, "198.51.100.21")
+	if err != nil {
+		t.Fatalf("GetPeer 198.51.100.21 after group update: %v", err)
+	}
+	if !st.AddPathsReceive || len(st.Families) != 2 {
+		t.Fatalf("member 198.51.100.21 after group update = %+v, want AddPathsReceive=true and 2 families", st)
+	}
+
+	// Case 2: Group has no explicit families and AddPathsReceive=false; member sets AddPathsReceive=true without GR.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:            "pg-empty",
+		PeerASN:         65512,
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 5,
+	}); err != nil {
+		t.Fatalf("PutPeerGroup pg-empty: %v", err)
+	}
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "198.51.100.22",
+		PeerGroup:       "pg-empty",
+		AddPathsReceive: true,
+	}); err != nil {
+		t.Fatalf("AddPeer 198.51.100.22: %v", err)
+	}
+	st2, err := s.GetPeer(ctx, "198.51.100.22")
+	if err != nil {
+		t.Fatalf("GetPeer 198.51.100.22: %v", err)
+	}
+	if !st2.AddPathsReceive || len(st2.Families) != 1 || st2.Families[0] != bgp.FamilyIPv4Unicast {
+		t.Fatalf("member 198.51.100.22 status = %+v, want AddPathsReceive=true Families=[ipv4_unicast]", st2)
+	}
+
+	// Case 3: Group has no explicit families and AddPathsReceive=true; member inherits AddPathsReceive=true.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:            "pg-empty-ap",
+		PeerASN:         65513,
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 5,
+		AddPathsReceive: true,
+	}); err != nil {
+		t.Fatalf("PutPeerGroup pg-empty-ap: %v", err)
+	}
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:  "198.51.100.23",
+		PeerGroup: "pg-empty-ap",
+	}); err != nil {
+		t.Fatalf("AddPeer 198.51.100.23: %v", err)
+	}
+	st3, err := s.GetPeer(ctx, "198.51.100.23")
+	if err != nil {
+		t.Fatalf("GetPeer 198.51.100.23: %v", err)
+	}
+	if !st3.AddPathsReceive || len(st3.Families) != 1 || st3.Families[0] != bgp.FamilyIPv4Unicast {
+		t.Fatalf("member 198.51.100.23 status = %+v, want AddPathsReceive=true Families=[ipv4_unicast]", st3)
+	}
+}
+
+func TestDeleteDynamicNeighborDisconnectsAdmittedPeersAndAllowsGroupDelete(t *testing.T) {
+	ctx := context.Background()
+	hubPort := freeLocalTCPPort(t)
+	c1Port := freeLocalTCPPort(t)
+	c2Port := freeLocalTCPPort(t)
+
+	hub := NewSession(zap.NewNop())
+	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65470, RouterID: "198.51.100.70", ListenPort: int32(hubPort)}); err != nil {
+		t.Fatalf("hub.Start: %v", err)
+	}
+	defer func() { _ = hub.Stop(ctx) }()
+
+	if err := hub.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-cut",
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		DefaultImportAction: bgp.RouteDispositionAccept,
+	}); err != nil {
+		t.Fatalf("hub.PutPeerGroup: %v", err)
+	}
+	if err := hub.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix:          "127.0.0.0/24",
+		PeerGroup:       "pg-cut",
+		MaxDynamicPeers: 4,
+		AllowOpenImport: true,
+	}); err != nil {
+		t.Fatalf("hub.AddDynamicNeighbor /24: %v", err)
+	}
+	if err := hub.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix:          "127.0.0.12/32",
+		PeerGroup:       "pg-cut",
+		MaxDynamicPeers: 2,
+		AllowOpenImport: true,
+	}); err != nil {
+		t.Fatalf("hub.AddDynamicNeighbor /32: %v", err)
+	}
+
+	startClient := func(asn uint32, localIP string, port int) *Session {
+		c := NewSession(zap.NewNop())
+		if err := c.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: localIP, ListenPort: int32(port)}); err != nil {
+			t.Fatalf("client %s Start: %v", localIP, err)
+		}
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+		if err := c.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor:        "127.0.0.1",
+			PeerASN:         65470,
+			LocalAddress:    localIP,
+			RemotePort:      uint16(hubPort),
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 1,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+		}); err != nil {
+			t.Fatalf("client %s AddPeer: %v", localIP, err)
+		}
+		return c
+	}
+
+	c1 := startClient(65471, "127.0.0.11", c1Port)
+	c2 := startClient(65472, "127.0.0.12", c2Port)
+	waitPeerState(t, hub, "127.0.0.11", "established", 10*time.Second)
+	waitPeerState(t, hub, "127.0.0.12", "established", 10*time.Second)
+
+	if err := advertiseHelperIPv4Unicast(c1, "10.92.1.0/24", "127.0.0.11"); err != nil {
+		t.Fatalf("c1 advertise: %v", err)
+	}
+	if err := advertiseHelperIPv4Unicast(c2, "10.92.2.0/24", "127.0.0.12"); err != nil {
+		t.Fatalf("c2 advertise: %v", err)
+	}
+	hasPrefix := func(pfx string) bool {
+		found := false
+		_ = hub.ListRoutes(bgp.FamilyIPv4Unicast, func(ev bgp.RouteEvent) {
+			if !ev.IsWithdraw && ev.Unicast != nil && ev.Unicast.Prefix == pfx {
+				found = true
+			}
+		})
+		return found
+	}
+	waitPrefix := func(pfx string, want bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && hasPrefix(pfx) != want {
+			time.Sleep(25 * time.Millisecond)
+		}
+		if hasPrefix(pfx) != want {
+			t.Fatalf("hub hasPrefix(%s) = %v, want %v", pfx, hasPrefix(pfx), want)
+		}
+	}
+	waitPrefix("10.92.1.0/24", true)
+	waitPrefix("10.92.2.0/24", true)
+
+	// Delete the /24 range: 127.0.0.11 MUST be disconnected and its route withdrawn,
+	// while 127.0.0.12 (covered by the narrower /32 range) MUST remain ESTABLISHED.
+	if err := hub.DeleteDynamicNeighbor(ctx, "127.0.0.0/24", "pg-cut"); err != nil {
+		t.Fatalf("hub.DeleteDynamicNeighbor /24: %v", err)
+	}
+	if st, err := hub.GetPeer(ctx, "127.0.0.11"); !errors.Is(err, bgp.ErrPeerNotFound) {
+		t.Fatalf("127.0.0.11 still present after deleting /24 range: status=%+v err=%v", st, err)
+	}
+	waitPrefix("10.92.1.0/24", false)
+	st2, err := hub.GetPeer(ctx, "127.0.0.12")
+	if err != nil || st2.SessionState != "established" {
+		t.Fatalf("127.0.0.12 disturbed by deleting broader /24 range: status=%+v err=%v", st2, err)
+	}
+	if !hasPrefix("10.92.2.0/24") {
+		t.Fatal("10.92.2.0/24 missing after deleting broader /24 range")
+	}
+
+	// Delete the /32 range: 127.0.0.12 MUST be disconnected and DeletePeerGroup MUST succeed immediately.
+	if err := hub.DeleteDynamicNeighbor(ctx, "127.0.0.12/32", "pg-cut"); err != nil {
+		t.Fatalf("hub.DeleteDynamicNeighbor /32: %v", err)
+	}
+	if st, err := hub.GetPeer(ctx, "127.0.0.12"); !errors.Is(err, bgp.ErrPeerNotFound) {
+		t.Fatalf("127.0.0.12 still present after deleting /32 range: status=%+v err=%v", st, err)
+	}
+	waitPrefix("10.92.2.0/24", false)
+	if err := hub.DeletePeerGroup(ctx, "pg-cut"); err != nil {
+		t.Fatalf("hub.DeletePeerGroup after deleting all dynamic ranges failed: %v", err)
+	}
+}
+
 func runNetnsCmd(t *testing.T, ns string, name string, args ...string) {
 	t.Helper()
 	full := append([]string{"netns", "exec", ns, name}, args...)
