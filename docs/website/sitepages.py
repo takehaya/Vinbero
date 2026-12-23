@@ -1,13 +1,27 @@
 """Pages the builder writes itself: the page map, the root page of a
-version, and the chapter pages that both the books and the archive show."""
+version, the chapter pages and the site's 404 page."""
 from __future__ import annotations
 
+import html
 import json
 from pathlib import Path
 
 from outline import Outline
 
+REPO_URL = "https://github.com/takehaya/Vinbero"
 LANG_NAMES = {"ja": "日本語", "en": "English"}
+# Apply mdBook's palette before the first paint of the 404 page, while it
+# fetches the book's 404 page.
+EARLY_STYLES = ("css/variables.css", "css/general.css", "fonts/fonts.css")
+THEME_INIT = """<script>
+window.default_theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'navy' : 'light';
+(() => {
+    let saved;
+    try { saved = localStorage.getItem('mdbook-theme'); } catch {}
+    const themes = ['light', 'rust', 'coal', 'navy', 'ayu'];
+    document.documentElement.classList.add('js', themes.includes(saved) ? saved : window.default_theme);
+})();
+</script>"""
 CHAPTER_STRINGS = {
     "ja": ("この章の構成", "ページ", "概要"),
     "en": ("In this chapter", "Page", "Summary"),
@@ -89,3 +103,36 @@ def chapter_markdown(lang: str, title: str, pages: list[tuple[str, str, str]]) -
     lines = [f"# {title}", "", f"## {contents}", "", f"| {page} | {summary} |", "|---|---|"]
     lines += [f"| [{name}]({link}) | {text} |" for name, link, text in pages]
     return "\n".join(lines) + "\n"
+
+
+def not_found_page(site_url: str, sources: dict[str, dict[str, str]], releases: list[str],
+                   script: str) -> str:
+    """The site's 404.html, which GitHub Pages serves for every path without
+    a file. script (not-found.js) gets the site root, the source file of
+    each page of main's books (sources, by language) and the release tags
+    that are not built as books. Served at any depth, so every URL is
+    absolute."""
+    if "</script" in script.lower():
+        raise ValueError("not-found.js must not contain </script")
+    root = html.escape(site_url, quote=True)
+    data = json.dumps({"root": site_url, "sources": sources, "releases": releases},
+                      ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    styles = "".join(f'<link rel="stylesheet" href="{root}ja/{name}">' for name in EARLY_STYLES)
+    return f"""<!doctype html>
+<html class="sidebar-hidden"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><meta name="color-scheme" content="light dark">
+{THEME_INIT}
+{styles}
+<style>#fallback{{max-width:820px;margin:4em auto;padding:0 20px}}
+#fallback a{{color:inherit;text-decoration:underline}}</style>
+<link rel="icon" href="{root}ja/favicon.png">
+<title>Vinbero</title>
+<script>const siteData = {data};
+{script}</script></head>
+<body><noscript><div id="fallback">
+<p lang="ja">このページは見つかりません。以前の固定URLは、JavaScript が有効なら GitHub の同じページに移動します。</p>
+<p lang="en">Page not found. With JavaScript, an earlier permalink moves to the same page on GitHub.</p>
+<p><a href="{root}ja/" lang="ja">日本語</a> / <a href="{root}en/" lang="en">English</a> /
+<a href="{REPO_URL}">GitHub</a></p></div></noscript></body></html>
+"""

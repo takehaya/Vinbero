@@ -2,14 +2,15 @@
 """Serve the built site the way GitHub Pages does.
 
 A path without a file gets the site's 404.html with status 404, which is how
-commit permalinks and archived releases open; a directory without
-index.html is not listed. python3 -m http.server does neither. The site is
+the permalinks of earlier deployments move to GitHub; a directory without
+index.html is not listed; a name without .html gets that file. python3 -m http.server does neither. The site is
 served under --prefix, which should match MDBOOK_SITE_URL of the build.
 """
 from __future__ import annotations
 
 import argparse
 import functools
+import os
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +27,10 @@ class PagesHandler(SimpleHTTPRequestHandler):
         # Outside the prefix nothing exists.
         if not path.startswith(self.prefix):
             return str(Path(self.directory) / "404.html" / "missing")
-        return super().translate_path("/" + path[len(self.prefix):])
+        local = super().translate_path("/" + path[len(self.prefix):])
+        if not os.path.exists(local) and os.path.isfile(local + ".html"):
+            return local + ".html"
+        return local
 
     def list_directory(self, path):
         self.send_error(HTTPStatus.NOT_FOUND)
