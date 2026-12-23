@@ -39,6 +39,7 @@ Each row links to the scenario's own README.
 | [`evpn-multihoming`](scenarios/evpn-multihoming/README.md) | Vinbero | SRv6 EVPN multi-homing: RT4 (Ethernet Segment) with RFC 8584 DF election + split-horizon for a dual-homed CE. |
 | [`cplane-plugin-2site`](scenarios/cplane-plugin-2site/README.md) | Vinbero | An operator's own SRv6 endpoint behavior, end to end: one node's control-plane plugin advertises a route carrying a codepoint from IANA Private Use, the other's plugin claims it and declares the forwarding state, and traffic rides state that exists only because a plugin put it there. |
 | [`mup-2site`](scenarios/mup-2site/README.md) | Vinbero | SRv6 MUP (SAFI 85, `draft-mpmz-bess-mup-safi` / RFC 9433): a MUP controller signals UE-session state over iBGP, GW/PE nodes program the SRv6 GTP data plane, and emulated gNB/DN endpoints drive real GTP-U ⇄ SRv6 traffic. |
+| [`mup-2site-multivrf`](scenarios/mup-2site-multivrf/README.md) | Vinbero | Per-VRF MUP uplink scoping: two VPNs share one Vinbero MUP-GW and one MUP-PE with the same N3 endpoint, TEID, UE address and DN address, and only the GW access interface a packet arrives on separates their uplink traffic. |
 
 ## Layout
 
@@ -61,11 +62,15 @@ examples/interop-clab/
     │   └── vinbero/{vinbero.yml,start.sh}
     ├── l3vpn-2site-auto/
     ├── l3vpn-2site-gr/
+    ├── usid-l3vpn-2site/
+    ├── ecmp-2site/
     ├── sr-policy-2site/
     ├── sr-policy-bgp-2site/
     ├── evpn-2site/
     ├── evpn-multihoming/
-    └── mup-2site/
+    ├── cplane-plugin-2site/
+    ├── mup-2site/
+    └── mup-2site-multivrf/
 ```
 
 `images/` is per-implementation so a future `images/srlinux/` slots in

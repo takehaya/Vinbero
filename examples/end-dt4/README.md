@@ -33,12 +33,12 @@ several customer networks stay separated per VRF.
 Only packets that enter on the global VRF (vrf_id 0) look up local SIDs.
 `test.sh` checks this in its third phase. host2 encapsulates its traffic
 to host1 straight to the End.DT4 SID `fc00:3::3`, and the test reads
-router3's End.DT4 slot counter (`vbctl stats slot show --type endpoint`,
+router3's End.DT4 slot counter (`vinbero stats slot show --type endpoint`,
 which is why `vinbero_router3.yaml` sets `enable_stats`):
 
 - while router3's host-facing port has no AC, the port is in the global
   VRF and End.DT4 decapsulates host2's packets
-- after `vbctl vrf ac-add --vrf vrf100 --interface dt4-rt3h2` the port is
+- after `vinbero vrf ac-add --vrf vrf100 --interface dt4-rt3h2` the port is
   a tenant AC: the SID is not looked up, End.DT4 does not run, and the
   packets go on to the headend lookup like any tenant packet and are
   passed to the kernel (the XDP_PASS counter rises)
@@ -59,12 +59,12 @@ phase of `test.sh` shows the difference once Vinbero manages the VRF:
   `fc00:1::1`, a remote PE's SID that router3 has only in its main table.
   Before Vinbero manages vrf100, the packets fall through to the main
   table and reach host1
-- `vbctl vrf create --name vrf100 --table-id 100` adopts the device and
+- `vinbero vrf create --name vrf100 --table-id 100` adopts the device and
   adds an IPv4 and an IPv6 `unreachable default` to table 100. The same
   packets now stop in the VRF table
 - the kernel seg6 route in table 100 that carried host2 to host1 needs the
   main table for its outer header too, so Vinbero takes over:
-  `vbctl hv4 create --vrf vrf100` encapsulates the packets from the
+  `vinbero hv4 create --vrf vrf100` encapsulates the packets from the
   vrf100 AC (a packet is looked up in the headend entries of its ingress
   VRF, so the entry is made in vrf100), and their outer header is looked
   up in the main table

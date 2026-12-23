@@ -81,6 +81,6 @@ go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_E
 `PacketLifecycle` uses `BPF_PROG_TEST_RUN` to inspect encapsulation and unchanged Ethernet bytes after withdrawal; known BUM metadata is checked separately.
 `WireLifecycle` attaches generic XDP to an owned veth pair and checks one identified packet per state in a one-second capture window.
 A positive capture must contain the expected IPv6/SRH headers and the complete original Ethernet frame; a negative capture requires no identified encapsulation in that window.
-Routes, neighbors, forwarding settings, and interfaces are confined to the test namespaces.
+Routes, neighbours, forwarding settings, and interfaces are confined to the test namespaces.
 The tests do not send traffic during replacement or establish BGP sessions, and do not verify remote decapsulation, general EVPN interoperability, or loss-free handoff.
 The kernel 6.1 CI job runs the test-run variant separately from the existing BPF load checks.

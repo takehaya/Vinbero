@@ -43,7 +43,7 @@ vrfs:
 
 ### `internal.devices` (必須)
 
-XDP をアタッチするインターフェース名の配列。`make bpf-gen` 済みの BPF オブジェクトが各デバイスの ingress に attach されます。起動後に作られる interface は `vbctl device attach` で追加できます ([device_attach.md](device_attach.md))。
+XDP をアタッチするインターフェース名の配列。`make bpf-gen` 済みの BPF オブジェクトが各デバイスの ingress に attach されます。起動後に作られる interface は `vinbero device attach` で追加できます ([device_attach.md](device_attach.md))。
 
 ```yaml
 internal:
@@ -94,7 +94,7 @@ internal:
 - `GET /health`: 生存確認 (`200 OK`)
 - `GET /metrics`: Prometheus exposition format のメトリクス (スクレイプ時にオンデマンド収集)
   - データプレーン: `vinbero_xdp_stats_enabled`、`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`、`vinbero_xdp_slot_bytes_total{map_type,slot,name}`
-  - BPF マップ使用量: `vinbero_bpf_map_entries{map}`、`vinbero_bpf_map_max_entries{map}`
+  - BPF map 使用量: `vinbero_bpf_map_entries{map}`、`vinbero_bpf_map_max_entries{map}`
   - BGP / Exporter: `vinbero_bgp_enabled`、`vinbero_bgp_peer_established{neighbor,peer_asn}`、`vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`、`vinbero_bgp_export_prefixes{vrf}`、`vinbero_bgp_export_limit_reached{vrf}`、`vinbero_bgp_underlay_export_prefixes`、`vinbero_bgp_underlay_export_limit_reached`、`vinbero_bgp_evpn_export_macs{bd_id,vrf}`、`vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`、`vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`、`vinbero_bgp_evpn_export_ethernet_segments`
   - Prober / Control-plane plugin / スクレイプ状態: `vinbero_prober_enabled`、`vinbero_prober_path_up{group_id,path_index,dst}`、`vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`、`vinbero_prober_path_transitions_total{group_id,path_index,dst}`、`vinbero_prober_path_miss_streak{group_id,path_index,dst}`、`vinbero_cplane_plugin_*`、`vinbero_scrape_success{subsystem}`
   - Go / Process ランタイム: `go_*`、`process_open_fds`、`process_resident_memory_bytes` 等 (`prometheus/client_golang` 標準 Collector)
@@ -130,7 +130,7 @@ settings:
 
 ### `settings.pin_maps.*`
 
-制御状態 BPF マップを `/sys/fs/bpf/` に pin して **daemon 再起動後もデータを残す**オプション。デフォルト無効 (従来通り in-memory)。詳細と運用上の注意は [persistence.md](persistence.md) を参照。
+制御状態 BPF map を `/sys/fs/bpf/` に pin して **daemon 再起動後もデータを残す**オプション。デフォルト無効 (従来通り in-memory)。詳細と運用上の注意は [persistence.md](persistence.md) を参照。
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
@@ -144,7 +144,7 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御マップです。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。stats / slot_stats / PROG_ARRAY / `ecmp_live_map` などは pin しません (`settings.graceful_restart` では、PROG_ARRAY を load ごとの名前で pin します。[persistence.md](persistence.md#xdp-program-の-attach))。既存の pin を使える条件 (key サイズを含む) は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
+pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御 map です。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。stats / slot_stats / PROG_ARRAY / `ecmp_live_map` などは pin しません (`settings.graceful_restart` では、PROG_ARRAY を load ごとの名前で pin します。[persistence.md](persistence.md#xdp-program-の-attach))。既存の pin を使える条件 (key サイズを含む) は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
 
 ### `settings.graceful_restart.*`
 
@@ -198,9 +198,9 @@ settings:
 
 削除した SID のアドレスを、その SID を入れた主体のために保留しておく秒数です。保留中のアドレスに届いたパケットは捨て、そこへ SID を入れ直せるのは同じ主体だけです。保留は `vinbero sid hold list` で確認でき、`vinbero sid hold release` で終えられます。`0` では削除したアドレスをすぐに空け、起動時には前回の実行が残した保留も終えます。
 
-`0` 以外の値を設定したとき、保留中のアドレスを割り当てで避けるのは、BGP、EVPN、`vinbero sid create --locator-ref`、プラグインが locator から SID を割り当てる処理です。これらは、ほかの主体のために保留中のアドレスを使わずに、次の function の値を割り当てます。function の値を指定した要求は、そのアドレスが保留中であることを示して拒否します。
+`0` 以外の値を設定したとき、保留中のアドレスを割り当てで避けるのは、BGP、EVPN、`vinbero sid create --locator-ref`、plugin が locator から SID を割り当てる処理です。これらは、ほかの主体のために保留中のアドレスを使わずに、次の function の値を割り当てます。function の値を指定した要求は、そのアドレスが保留中であることを示して拒否します。
 
-プラグインの SID の主体は、プラグインの名前、SID の名前、decap 先の VRF で決まり、プラグインのモジュールは主体に含みません。そのため、同じ名前で登録し直したプラグインは、モジュールが変わっていても、前のプラグインのために保留中のアドレスを取り戻します。
+plugin の SID の主体は、plugin の名前、SID の名前、decap 先の VRF で決まり、plugin のモジュールは主体に含みません。そのため、同じ名前で登録し直した plugin は、モジュールが変わっていても、前の plugin のために保留中のアドレスを取り戻します。
 
 | 型 | デフォルト | 範囲 |
 |---|---|---|
@@ -232,7 +232,7 @@ settings:
 
 ### `settings.entries.*.capacity`
 
-各 BPF マップの `max_entries`。ELF 上のコンパイル時値は 1024 ですが、このキーで **ロード時に拡張**できます (縮小は kernel 仕様上不可)。
+各 BPF map の `max_entries`。ELF 上のコンパイル時値は 1024 ですが、このキーで **ロード時に拡張**できます (縮小は kernel 仕様上不可)。
 
 | キー | デフォルト | 対応 map |
 |---|---|---|
@@ -317,7 +317,7 @@ VRF と route target の binding を、BGP session が経路を受け取り始�
 
 ### `vrfs.*`
 
-VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md) を参照)。runtime の変更は `vbctl vrf` / `VrfService` で行い、この section は加算的です。entry を消しても作成済みの kernel device は消えません (削除は明示的な `vbctl vrf delete`)。
+VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md) を参照)。runtime の変更は `vinbero vrf` / `VrfService` で行い、この section は加算的です。entry を消しても作成済みの kernel device は消えません (削除は明示的な `vinbero vrf delete`)。
 
 | キー | 型 | 説明 |
 |---|---|---|

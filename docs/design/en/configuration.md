@@ -43,7 +43,7 @@ vrfs:
 
 ### `internal.devices` (required)
 
-An array of the names of the interfaces to attach XDP to. The BPF objects built by `make bpf-gen` are attached to the ingress of each device. Interfaces created after startup can be added with `vbctl device attach` ([device_attach.md](device_attach.md)).
+An array of the names of the interfaces to attach XDP to. The BPF objects built by `make bpf-gen` are attached to the ingress of each device. Interfaces created after startup can be added with `vinbero device attach` ([device_attach.md](device_attach.md)).
 
 ```yaml
 internal:
@@ -317,7 +317,7 @@ Creates the bindings between VRFs and route targets before the BGP sessions star
 
 ### `vrfs.*`
 
-Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime changes go through `vbctl vrf` / `VrfService`, and this section is additive. Removing an entry does not remove a kernel device that was already created; delete it explicitly with `vbctl vrf delete`.
+Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime changes go through `vinbero vrf` / `VrfService`, and this section is additive. Removing an entry does not remove a kernel device that was already created; delete it explicitly with `vinbero vrf delete`.
 
 | Key | Type | Description |
 |---|---|---|

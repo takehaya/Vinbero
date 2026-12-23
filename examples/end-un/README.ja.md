@@ -40,7 +40,7 @@ sudo ./teardown.sh
 1. Linux native の next-csid flavor で host1 と host2 の双方向 ping が通ることを確認します
 2. Linux native の local route を削除し、Vinbero を起動して同じ /48 に END_UN を登録し、双方向 ping が通ることを確認します
 
-Phase 2 は neighbor table を flush してから traffic を流します。uN は FIB が NO_NEIGH を返したパケットを kernel に渡して neighbor を解決させるので、事前の NDP warm up なしで通信が立ち上がります。
+Phase 2 は neighbour table を flush してから traffic を流します。uN は FIB が NO_NEIGH を返したパケットを kernel に渡して neighbour を解決させるので、事前の NDP warm up なしで通信が立ち上がります。
 
 ## uN prefix の設計上の制約
 

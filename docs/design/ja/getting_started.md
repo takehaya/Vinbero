@@ -74,7 +74,7 @@ export VINBERO_SERVER=http://localhost:8080
 | `fdb` | FDB エントリ管理 (L2VPN の MAC テーブル) |
 | `vt` (`vlan-table`) | VLAN cross-connect (End.DX2V) テーブル |
 | `stats` | XDP 統計表示 (global + per-slot) |
-| `plugin` | カスタム BPF プラグインの validate / register / unregister |
+| `plugin` | カスタム BPF plugin の validate / register / unregister |
 
 グローバルフラグ: `--json` で JSON 出力に切替可。
 
@@ -166,9 +166,9 @@ vinbero vrf delete --name vrf100   # → OK (device と identity が消える)
 
 VRF オブジェクトの設計 (facet、lifecycle、default-deny) は [vrf.md](vrf.md) を参照してください。
 
-## プラグイン: カスタム XDP 機能の追加
+## plugin: カスタム XDP 機能の追加
 
-プラグインは `sid_endpoint_progs` の slot 32-63 / `headend_v{4,6}_progs` の slot 16-31 に動的ロードできます。ビルドとコンテキストの詳細は [plugin-sdk.md](plugin-sdk.md) 参照。
+plugin は `sid_endpoint_progs` の slot 32-63 / `headend_v{4,6}_progs` の slot 16-31 に動的ロードできます。ビルドとコンテキストの詳細は [plugin-sdk.md](plugin-sdk.md) 参照。
 
 ```bash
 # ローカル検証 (サーバ不要 / CI 向き)
@@ -179,7 +179,7 @@ vinbero plugin register \
   --type endpoint --index 32 \
   --prog plugin.o --program plugin_counter
 
-# そのスロットに紐付く SID を作成
+# その slot に紐付く SID を作成
 # aux は JSON で (サーバが plugin BTF を使って byte に変換)
 vinbero sid create \
   --trigger-prefix fc00:2::32/128 \
@@ -249,7 +249,7 @@ vinbero vt flush --yes [--table-id N]
 
 フラグ以外の余分な語があると、flush は何も削除せずエラーで終了します。余分な語より後ろのフラグは読まれないため、そのまま実行すると `peer flush --yes false --bd-id 100` が全 BD の peer を消してしまうからです。真偽値のフラグの値は `--yes=false` のように `=` でつなぎます。位置引数を取る `headend-group get <group-id>` と `sid hold release PREFIX...` を除き、ほかのコマンドも同じように拒否します (`help`、`--help`、`--version` は表示だけで終わり、コマンドを実行しません)。
 
-`pin_maps: true` との併用で安全な使い方:
+`settings.pin_maps.enabled: true` との併用で安全な使い方:
 - デモ / test 環境の reset: `sid flush --yes && hv4 flush --yes --all-vrfs && ...` で pin 済 map のエントリを消してから再投入
 - FDB の再学習: `fdb flush --yes --keep-static` で動的学習エントリだけ消す
 - BD 単位のマルテナント撤退: `peer flush --yes --bd-id 100 && fdb flush --yes --bd-id 100`

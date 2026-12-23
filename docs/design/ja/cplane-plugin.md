@@ -1087,7 +1087,7 @@ VrfDelete の grant の確認がその SID を見ないので、SID の decap �
 この判別は `tailcall_ctx_map` の `sid_entry.action` を読むので、plugin がその map を
 書けると action を偽造して判別を欺けます。`sid_function_map` と `sid_aux_map` は
 `BPF_F_RDONLY_PROG` 付きなので kernel が plugin の書き込みを拒否しますが
-([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))、`tailcall_ctx_map` は vinbero
+([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))、`tailcall_ctx_map` は vinbero
 自身が packet ごと書くため `BPF_F_RDONLY_PROG` にできません。よってこの map への plugin の
 書き込みを止めるのは ELF の静的検査 (`checkROWrites`) だけです。判別と scope が信頼する map (`tailcall_ctx_map`
 `sid_aux_map` `sid_function_map` と dispatch PROG_ARRAY) への書き込みは、migration 対象の
@@ -1478,7 +1478,7 @@ capability が何であれ観測と log だけをする plugin として起動�
 | code | 拒否の理由 |
 |---|---|
 | `INVALID_ARGUMENT` | 登録の内容の誤り。名前、family、module、plugin が受け付けない config、input policy (route target の無い grant、未知の family、範囲外の値など)、委譲に要る capability や scope の不足が当たる。内容か、それが前提とする daemon の設定を直さない限り通らない。 |
-| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録中または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。 |
+| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録されている、または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。 |
 | `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
 | `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure を最後まで実行できなかった場合も含む。 |
 
@@ -1554,8 +1554,8 @@ built-in に届きません。
   snapshot を配ってから収束させます。新しい instance は何も覚えていない
   ので、replay しないと最初の宣言が restart 後に届いた event だけの集合に
   なり、それ以外の entry を全部 prune します。連続失敗が上限を超えたら
-  状態を残して止めます。上限は連続失敗の数で、replay を終えた instance への成功配送か
-  成功した tick でリセットします。replay の途中の配送 (開始の印など) は数えないので、replay される
+  状態を残して止めます。上限は連続失敗の数で、instance が replay を終えた後に
+  配送か tick が成功するとリセットします。replay の途中の配送 (開始の印など) は数えないので、replay される
   経路で毎回失敗する plugin も上限で止まります。
   input policy を持たない plugin は、止めた後も状態を残します。
   止めた後の広告と headend は fail-static で、以後の network の変化を映し
@@ -1573,7 +1573,7 @@ built-in に届きません。
   local SID は、ほかの削除がすべて成功してから解放します。入力を失ったときと同じ順序です。
   消し終えると、出力の状態に残っていた group の状態の表示も消えます。
   同じ名前の登録と登録の解除は、先に owner の状態を flush し、flush が失敗したら登録も解除も失敗します。
-  input policy は登録中に変えられないので、同じ名前の登録は必ずこの flush を行います。
+  input policy は登録されている間は変えられないので、同じ名前の登録は必ずこの flush を行います。
   再試行の状態は memory にだけ持ち、保存しません。
   削除の途中で daemon が止まっても、次の起動で登録を restore し、その登録が replay の前に owner を flush します。
   ただし、前回の run で group を宣言した plugin は、残った headend を復元した group として引き取ります。
@@ -1891,7 +1891,7 @@ native の実装 ID はそれぞれ `custom-behavior` と `bgp-observer`、versi
 
 JSON で設定する専用例は `custom-cdplane-behavior`（version `1`）です。
 同じ共有 adapter が Native と WASM の両方で設定を解釈します。
-設定の意味と Dplane への aux の符号化をプラグイン側に置き、host は設定 bytes をそのまま渡します。
+設定の意味と Dplane への aux の符号化を plugin 側に置き、host は設定 bytes をそのまま渡します。
 操作手順は [Cplane と Dplane の専用例](../../../examples/custom-cdplane-behavior/README.ja.md)を参照してください。
 独自 behavior は `custom-cdplane-behavior` と同じ JSON の `routing` object を読み、key が無い値だけを登録内容 (grants) から決めます。
 key があれば `"slot": 0` のような値もそのまま検証します。
@@ -2012,8 +2012,8 @@ plugin は、restore が登録まで進むと、前の generation が無いの�
 その plugin の SID は止まり、SID を使う経路も広報しません。restore が登録の前に失敗した
 plugin は、状態を消さずに持ったまま、経路を広報しません。
 
-daemon は plugin を BGP の neighbor を足す前に restore し、各 plugin が最初の宣言を
-反映するまで最大 5 秒待ちます。plugin の SID で広報する VRF の経路を、この node の
+daemon は plugin を BGP の neighbor を足す前に restore し、すべての plugin が最初の宣言を
+反映するまで、全体で最大 5 秒待ちます。plugin の SID で広報する VRF の経路を、この node の
 End-of-RIB より先に BGP に入れるためです。restore に失敗した plugin は log に出して
 飛ばし、待ちきれなかった場合も起動を続けます。locator や VRF が未登録なら宣言をエラーにし、予約を保持します。
 依存を登録した後は plugin の tick または次の宣言で再試行します。

@@ -42,16 +42,16 @@ sequenceDiagram
 
     Note over Op,R3: Phase 2: register the SID
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128", action: End.DT2,<br/>bd_id: 100, bridge_name: "br100"}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DT2,<br/>bd_id: 100, bridge_name: "br100"}
     R3-->>R3: bridge_name → resolve ifindex → write BPF map
     R3-->>Op: Created
 
     Note over Op,R3: Phase 3: configure Headend L2 (both ends)
 
-    Op->>R1: HeadendL2Create<br/>{vlan: 100, if: "eth0",<br/>segments: ["fc00:2::1","fc00:3::3"], bd_id: 100}
+    Op->>R1: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth0",<br/>segments: ["fc00:2::1","fc00:3::3"], bd_id: 100}
     R1-->>Op: Created
 
-    Op->>R3: HeadendL2Create<br/>{vlan: 100, if: "eth1",<br/>segments: ["fc00:2::2","fc00:1::2"], bd_id: 100}
+    Op->>R3: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth1",<br/>segments: ["fc00:2::2","fc00:1::2"], bd_id: 100}
     R3-->>Op: Created
 
     Note over Op,R3: Phase 4: register the remote PEs (both ends)
@@ -79,21 +79,21 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: register endpoint SIDs (receiving side)
 
-    Op->>R1: SidFunctionCreate<br/>{prefix: "fc00:1::2/128", action: End.DX2,<br/>oif: 5}
+    Op->>R1: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::2/128", action: End.DX2,<br/>oif: 5}
     R1-->>R1: oif(ifindex) → write aux map
     R1-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128", action: End.DX2,<br/>oif: 3}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2,<br/>oif: 3}
     R3-->>R3: oif(ifindex) → write aux map
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: configure Headend L2 (both ends, bd_id=0)
 
-    Op->>R1: HeadendL2Create<br/>{vlan: 0, if: "eth0", bd_id: 0,<br/>segments: ["fc00:2::1","fc00:3::3"]}
+    Op->>R1: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth0", bd_id: 0,<br/>segments: ["fc00:2::1","fc00:3::3"]}
     R1-->>R1: interface_name → resolve ifindex → write BPF map
     R1-->>Op: Created
 
-    Op->>R3: HeadendL2Create<br/>{vlan: 0, if: "eth1", bd_id: 0,<br/>segments: ["fc00:2::2","fc00:1::2"]}
+    Op->>R3: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth1", bd_id: 0,<br/>segments: ["fc00:2::2","fc00:1::2"]}
     R3-->>Op: Created
 
     Note over Op,R3: P2P L2VPN Ready (no MAC learning, no BUM flooding)
@@ -123,7 +123,7 @@ sequenceDiagram
 
     Note over Op,R3: Phase 2: register the SID
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128",<br/>action: End.DT4, vrf_name: "vrf100"}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128",<br/>action: End.DT4, vrf_name: "vrf100"}
     R3-->>R3: vrf_name → resolve ifindex → write BPF map
     R3-->>Op: Created
 
@@ -150,7 +150,7 @@ sequenceDiagram
 
     Op->>VB: LocatorCreate<br/>{name: LOC1, prefix: fd00:100::/48}
     VB-->>Op: Created
-    Op->>VB: SidFunctionCreate<br/>{prefix: fd00:100:0:1::/128,<br/>action: End.DT4, vrf_name: vrf-cust}
+    Op->>VB: SidFunctionCreate<br/>{trigger_prefix: fd00:100:0:1::/128,<br/>action: End.DT4, vrf_name: vrf-cust}
     VB-->>Op: Created
 
     Note over Op,FRR: Phase 2: establish iBGP (VPNv4/VPNv6)
@@ -160,7 +160,7 @@ sequenceDiagram
 
     Note over Op,FRR: Phase 3: advertise a local customer route
 
-    Op->>VB: BgpAdvertiseVpn<br/>{prefix: 10.1.0.0/24, rd, rts,<br/>sid: fd00:100:0:1::, next_hop: lo}
+    Op->>VB: BgpAdvertiseVpn<br/>{family: vpnv4, prefix: 10.1.0.0/24, rd, route_targets,<br/>srv6_sid: fd00:100:0:1::, next_hop}
     VB->>FRR: UPDATE (VPNv4 NLRI + PrefixSID + RT)
 
     Note over Op,FRR: Phase 4: receive a remote route → apply it to the data plane
@@ -264,7 +264,7 @@ sequenceDiagram
     V-->>V: parse prefix → parse segments → write BPF headend_v4_map
     V-->>Op: Created [{trigger_prefix: "10.0.0.0/24"}]
 
-    Note over Op,V: H.Encaps.Red: reduced SRH (the last segment is set as the DA and the SRH is shortened)
+    Note over Op,V: H.Encaps.Red: reduced SRH (the first segment is set as the DA and left out of the SRH)
 
     Op->>V: Headendv4Create<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
     V-->>Op: Created
@@ -272,7 +272,7 @@ sequenceDiagram
     Note over Op,V: Check
 
     Op->>V: Headendv4List
-    V-->>Op: [{mode: H.Encaps, prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, prefix: "10.1.0.0/24"}]
+    V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
 ```
 
 `mode` accepts only the values for which the map's PROG_ARRAY has a built-in program, plus the plugin slots. Whether a plugin is registered in the slot is not checked, so until one is, packets go on to the kernel without encap. Headendv4 accepts H.Encaps, H.Encaps.Red, H.M.GTP4.D, H.M.GTP4.D (F-TEID) and the plugin slots (16-31). Headendv6 adds H.Insert and H.Insert.Red to these, and its GTP modes are H.M.GTP6.D and its F-TEID version. With UNSPECIFIED, H.Insert for IPv4, an L2 mode and so on, the tail call would fail and packets would go to the kernel without encap, so such requests are rejected at create time. `segments` must be IPv6 unicast addresses that other nodes can reach; IPv4, IPv4-mapped, loopback, link-local and multicast addresses and empty segments are rejected. `src_addr` gets the same check in the modes that write it into the packet as its source. H.Insert and H.Insert.Red keep the packet's own source, and the F-TEID modes use the session's source, so these modes do not write `src_addr` into the packet and only check that it parses as an address. Built-in modes need at least one segment, except the F-TEID modes, which use the session's segments. A plugin slot entry can be created without segments (leave out `--segments` on the CLI). H.Insert also puts the original destination into the SRH, so it allows up to 9 segments. Get returns the entry for exactly the given prefix, and returns NotFound when only an entry for a wider prefix that contains it exists. Delete likewise returns an error starting with `not found` when there is no entry for the prefix.
@@ -289,16 +289,16 @@ sequenceDiagram
     V-->>Op: Created [{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
 
     Op->>V: Headendv4Create<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-x", ...}
-    V-->>Op: errors: [{prefix: "10.0.0.0/24", reason: "unknown VRF \"tenant-x\""}]
+    V-->>Op: errors: [{trigger_prefix: "10.0.0.0/24", reason: "unknown VRF \"tenant-x\""}]
 
     Op->>V: Headendv4List {}
-    V-->>Op: [{prefix: "10.0.0.0/24"}] (global VRF)
+    V-->>Op: [{trigger_prefix: "10.0.0.0/24"}] (global VRF)
 
     Op->>V: Headendv4List {all_vrfs: true}
-    V-->>Op: [{prefix: "10.0.0.0/24"},<br/>{prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
+    V-->>Op: [{trigger_prefix: "10.0.0.0/24"},<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
 
     Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24"], vrf_name: "tenant-a"}
-    V-->>Op: {deleted: ["10.0.0.0/24"]} (the global VRF entry remains)
+    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"]} (the global VRF entry remains)
 ```
 
 ---
@@ -326,7 +326,7 @@ sequenceDiagram
     Note over Op,V: Get a specific entry
 
     Op->>V: Headendv6Get<br/>{trigger_prefix: "2001:db8::/32"}
-    V-->>Op: {mode: H.Insert, prefix: "2001:db8::/32",<br/>segments: ["fc00:2::1","fc00:3::3"]}
+    V-->>Op: {mode: H.Insert, trigger_prefix: "2001:db8::/32",<br/>segments: ["fc00:2::1","fc00:3::3"]}
 ```
 
 ---
@@ -343,11 +343,11 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: register endpoint SIDs
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::10/128", action: End.DX4}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
     R3-->>R3: write BPF sid_function_map
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: configure headend rules
@@ -377,13 +377,13 @@ sequenceDiagram
 
     Note over Op,V: Basic End.X
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
     V-->>V: parse nexthop → write aux map (nexthop variant)<br/>→ write sid_function_map (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: End.X with a flavor (PSP: Penultimate Segment Pop)
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
     V-->>V: set the flavor flag → write BPF map
     V-->>Op: Created
 
@@ -411,13 +411,13 @@ sequenceDiagram
 
     Note over Op,V: End.B6.Encaps: encapsulate in a new outer IPv6 + SRH
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:2::b6/128",<br/>action: End.B6.Encaps,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Encaps}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b6/128",<br/>action: End.B6.Encaps,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Encaps}
     V-->>V: build the policy entry (HeadendEntry)<br/>→ write aux map (b6_policy variant)<br/>→ write sid_function_map (aux_index!=0)
     V-->>Op: Created
 
-    Note over Op,V: End.B6 (Insert): insert a new segment list into the existing SRH
+    Note over Op,V: End.B6 (Insert): insert a new SRH in front of the existing SRH
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:2::b7/128",<br/>action: End.B6,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Insert}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b7/128",<br/>action: End.B6,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Insert}
     V-->>Op: Created
 
     Note over Op,V: Packet flow
@@ -447,19 +447,19 @@ sequenceDiagram
 
     Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
     GW-->>GW: write aux map (gtp6d variant)
     GW-->>Op: Created
 
     Note over Op,GW: Downlink: SRv6 → GTP-U/IPv6 (End.M.GTP6.E)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1:6e::/64",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:6e::/64",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
     GW-->>GW: write aux map (gtp6e variant)
     GW-->>Op: Created
 
     Note over Op,GW: Downlink: SRv6 → GTP-U/IPv4 (End.M.GTP4.E)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1:4e::/56",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 7}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:4e::/56",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 7}
     GW-->>GW: write aux map (gtp4e variant)
     GW-->>Op: Created
 
@@ -563,7 +563,7 @@ sequenceDiagram
 
     Op->>V: PluginRegister<br/>{map_type: "endpoint", index: 32,<br/>bpf_elf: <compiled_elf_bytes>,<br/>program: "my_counter"}
     V-->>V: parse ELF → validate the program
-    V-->>V: check for tailcall_epilogue calls
+    V-->>V: check for a tailcall_epilogue call or a bpf_tail_call
     V-->>V: replace shared maps (tailcall_ctx_map, stats_map, etc.)
     V-->>V: load the BPF program
     V->>PA: PROG_ARRAY[32] = loaded_program_fd
@@ -580,11 +580,12 @@ sequenceDiagram
 ```
 
 Slot ranges:
-- endpoint: 32-63 (hook after SID endpoint processing)
-- headend_v4: 16-31 (hook after IPv4 headend processing)
-- headend_v6: 16-31 (hook after IPv6 headend processing)
+- endpoint: 32-63 (dispatch target chosen by a SID's action)
+- headend_v4: 16-31 (dispatch target chosen by an IPv4 headend entry's mode)
+- headend_v6: 16-31 (dispatch target chosen by an IPv6 headend entry's mode)
+- headend_l2: 16-31 (dispatch target chosen by a BD peer's mode)
 
-A plugin must always call `tailcall_epilogue()`. That is the contract that lets the next program be chained from the shared map.
+At every exit, a plugin must either return through `tailcall_epilogue()`, which records the stats, or hand the packet with `bpf_tail_call` to a PROG_ARRAY of the same kind as its slot. The server checks this at registration, but the check is a simple static one and can miss a bare return ([plugin-sdk.md](plugin-sdk.md#return-contract)).
 
 ### Plugin aux (per-SID configuration)
 
@@ -597,11 +598,11 @@ sequenceDiagram
     participant PS as PluginServer (registry)
     participant AM as sid_aux_map
 
-    Op->>V: PluginRegister {bpf_elf, program: "my_plugin"}
+    Op->>V: PluginRegister {map_type: "endpoint", index: 32,<br/>bpf_elf, program: "my_plugin"}
     V-->>PS: store spec.Types.TypeByName("my_plugin_aux")
     V-->>Op: Registered
 
-    Op->>V: SidFunctionCreate<br/>{action: 32, plugin_aux_json: '{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}'}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::100/128", action: 32,<br/>plugin_aux_json: '{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}'}
     V->>PS: AuxType(slot=32) → *btf.Struct
     V-->>V: BTF walk → bytes (at most 256B)
     V->>AM: sid_aux_map[idx] = bytes (plugin_raw variant)
@@ -648,32 +649,32 @@ sequenceDiagram
 
     Note over Op,V: Bulk Create (partial success)
 
-    Op->>V: Headendv4Create<br/>{headendv4s: [<br/>  {prefix: "10.0.0.0/24", ...},<br/>  {prefix: "INVALID", ...},<br/>  {prefix: "10.2.0.0/24", ...}<br/>]}
+    Op->>V: Headendv4Create<br/>{headendv4s: [<br/>  {trigger_prefix: "10.0.0.0/24", ...},<br/>  {trigger_prefix: "INVALID", ...},<br/>  {trigger_prefix: "10.2.0.0/24", ...}<br/>]}
     V-->>V: 10.0.0.0/24 → success
     V-->>V: INVALID → parse error (skip it and continue)
     V-->>V: 10.2.0.0/24 → success
-    V-->>Op: {created: ["10.0.0.0/24","10.2.0.0/24"],<br/>errors: [{prefix: "INVALID", reason: "parse error"}]}
+    V-->>Op: {created: [{trigger_prefix: "10.0.0.0/24", ...},<br/>{trigger_prefix: "10.2.0.0/24", ...}],<br/>errors: [{trigger_prefix: "INVALID", reason: "parse error"}]}
 
     Note over Op,V: Bulk Delete (partial success)
 
     Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24","10.99.0.0/24"]}
     V-->>V: 10.0.0.0/24 → success
     V-->>V: 10.99.0.0/24 → key not found
-    V-->>Op: {deleted: ["10.0.0.0/24"],<br/>errors: [{prefix: "10.99.0.0/24", reason: "not found"}]}
+    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"],<br/>errors: [{trigger_prefix: "10.99.0.0/24", reason: "not found"}]}
 
     Note over Op,V: Resource reference check (deletion blocked)
 
     Op->>V: VrfDelete {names: ["vrf100"]}
     V-->>V: scan the whole SID map: "fc00:3::3/128" refers to vrf100
-    V-->>Op: {errors: [{prefix: "vrf100",<br/>reason: "VRF is referenced by SID fc00:3::3/128"}]}
+    V-->>Op: {errors: [{trigger_prefix: "vrf100",<br/>reason: "VRF is referenced by SID fc00:3::3/128"}]}
 
     Op->>V: VrfDelete {names: ["tenant-a"]}
     V-->>V: scan the headend maps: entries remain under the vrf_id of tenant-a
-    V-->>Op: {errors: [{prefix: "tenant-a",<br/>reason: "headend entries remain in this VRF: 1 of the operator (headend-v4 / headend-v6 delete or flush --vrf tenant-a)"}]}
+    V-->>Op: {errors: [{trigger_prefix: "tenant-a",<br/>reason: "headend entries remain in this VRF: 1 of the operator (headend-v4 / headend-v6 delete or flush --vrf tenant-a)"}]}
 
-    Op->>V: BridgeDelete {names: ["br100"]}
+    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
     V-->>V: scan the SID aux map: "fc00:3::3/128" refers to br100
-    V-->>Op: {errors: [{prefix: "br100",<br/>reason: "bridge is referenced by SID fc00:3::3/128"}]}
+    V-->>Op: FailedPrecondition:<br/>"bridge is referenced by SID fc00:3::3/128"
 ```
 
 Besides SID references, VrfDelete is also rejected while ingress ACs remain or a vrf-bgp binding exists. Remove those first with `VrfAcRemove` / `VrfBgpUnbind`, then delete the VRF (see the lifecycle in [vrf.md](vrf.md)).
@@ -699,17 +700,17 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: create the VLAN table
 
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 100, interface: "eth1"}
-    R3-->>R3: interface → resolve ifindex → write BPF dx2v_map
+    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 100, interface_name: "eth1"}
+    R3-->>R3: interface_name → resolve ifindex → write BPF dx2v_map
     R3-->>Op: Created
 
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 200, interface: "eth2"}
-    R3-->>R3: interface → resolve ifindex → write BPF dx2v_map
+    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 200, interface_name: "eth2"}
+    R3-->>R3: interface_name → resolve ifindex → write BPF dx2v_map
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: register the SID
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128", action: End.DX2V,<br/>table_id: 1}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2V,<br/>table_id: 1}
     R3-->>R3: write BPF sid_function_map + sid_aux_map
     R3-->>Op: Created
 
@@ -730,13 +731,13 @@ sequenceDiagram
     Op->>V: BdPeerDelete {bd_ids: [100]}
     V-->>Op: Deleted
 
-    Op->>V: HeadendL2Delete {interface: "eth0", vlan: 100}
+    Op->>V: HeadendL2Delete {targets: [{interface_name: "eth0", vlan_id: 100}]}
     V-->>Op: Deleted
 
-    Op->>V: SidFunctionDelete {prefix: "fc00:3::3/128"}
+    Op->>V: SidFunctionDelete {trigger_prefixes: ["fc00:3::3/128"]}
     V-->>Op: Deleted
 
-    Op->>V: BridgeDelete {names: ["br100"]}
+    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
     V-->>V: check SID references → none → OK
     V-->>V: unregister FDBWatcher + netlink: delete bridge
     V-->>Op: Deleted
@@ -755,8 +756,8 @@ sequenceDiagram
     Op->>V: SidFunctionFlush {}
     V->>BPF: ListSidFunctions → keys[]
     loop each key
-        V->>BPF: DeleteSidFunction(key)
-        V-->>V: auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+        V->>BPF: RemoveSidFunction(key, OwnerRPC)<br/>(SIDs owned by BGP or a plugin stay)
+        V-->>V: a removed SID with built-in aux only:<br/>auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
     end
     V-->>Op: {deleted_count: N}
 ```
@@ -795,7 +796,7 @@ sequenceDiagram
 
     opt pin_maps.enabled
         V->>P: open-or-create the existing maps (PinByName)
-        P-->>V: 9 control-state maps (SID/Headend/FDB/...)
+        P-->>V: 25 control-state maps (SID/Headend/FDB/...)
         V-->>V: RecoverAuxIndices (restore the allocator state)
     end
 ```

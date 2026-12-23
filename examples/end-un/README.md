@@ -51,7 +51,7 @@ sudo ./teardown.sh
 2. The native local route is removed, Vinbero registers END_UN on the same
    /48, and both directions ping again
 
-Phase 2 flushes the neighbor table before sending traffic. uN hands packets
+Phase 2 flushes the neighbour table before sending traffic. uN hands packets
 whose FIB lookup answers NO_NEIGH to the kernel, which resolves the
 neighbour, so the flow comes up without an NDP warm-up. A regression back to
 dropping NO_NEIGH fails this test.

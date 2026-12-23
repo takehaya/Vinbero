@@ -58,7 +58,7 @@ VINBERO_PLUGIN(plugin_counter)
 
 ```bash
 sudo ./setup.sh    # 環境構築
-sudo ./test.sh     # プラグインコンパイル → 登録 → テスト
+sudo ./test.sh     # plugin のコンパイル → 登録 → テスト
 sudo ./teardown.sh # クリーンアップ
 ```
 
@@ -83,11 +83,11 @@ make                        # plugin.o 生成
 # Vinbero起動
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinberod -c vinbero_config.yaml &
 
-# プラグインをスロット32に登録
+# plugin を slot 32 に登録
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   plugin register --type endpoint --index 32 --prog plugin.o --program plugin_counter
 
-# SIDをプラグインに向ける
+# SID を plugin に向ける
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   sid create --trigger-prefix fc00:2::32/128 --action 32
 ```
@@ -123,8 +123,9 @@ sudo ip netns exec plgcnt-router2 bpftool map dump id "$MAP_ID"
 
 ### plugin の slot の範囲
 
-| PROG_ARRAY | 組み込み | plugin |
+| PROG_ARRAY | 組み込みと予約 | plugin |
 |---|---|---|
-| `sid_endpoint_progs` | 0-21 | 32-63 |
-| `headend_v4_progs` | 0-7 | 16-31 |
-| `headend_v6_progs` | 0-7 | 16-31 |
+| `sid_endpoint_progs` | 0-31 | 32-63 |
+| `headend_v4_progs` | 0-15 | 16-31 |
+| `headend_v6_progs` | 0-15 | 16-31 |
+| `headend_l2_progs` | 0-15 | 16-31 |

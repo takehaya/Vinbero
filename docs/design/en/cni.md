@@ -12,7 +12,7 @@ The following sections take L3 mode as the default, and [L2 mode](#l2-mode) coll
 ## Components
 
 - The binary is `cmd/vinbero-cni` and the implementation is `pkg/cni`. It implements ADD / DEL / CHECK of CNI 1.0 and also accepts 0.3.1 / 0.4.0
-- The binary does the work on the node itself over netlink, and asks the vinberod on the same node over Connect RPC for data plane and BGP operations. The calls take the same path as `vbctl`. There is no resident daemon for CNI
+- The binary does the work on the node itself over netlink, and asks the vinberod on the same node over Connect RPC for data plane and BGP operations. The calls take the same path as `vinbero`. There is no resident daemon for CNI
 - IPAM is delegated to the IPAM plugin named in the `ipam` section of the network configuration, such as host-local or whereabouts
 - One NetworkAttachmentDefinition (NAD below) corresponds to one VRF
 
@@ -207,7 +207,7 @@ bgp:
 
 Start vinberod with `--bgp-enabled`. Without it, BGP does not run even if a `bgp` section is present. With the default `listen_port` of `-1`, vinberod does not listen on TCP, so for iBGP between nodes set `179` as in the example. Set a different `router_id`, `next_hop` and locator `prefix` on each node.
 
-Bindings created from a network configuration are saved in the state file and come back with the same contents after a daemon restart ([persistence.md](persistence.md#vrf-bgp-bindings)). Bindings declared in the config also survive a restart, and in both cases the /32s still in the VRF table are advertised again. The host veth attaches and the ACs the plugin added also come back from the state file; those whose veth disappeared while vinberod was stopped are removed instead of restored. Declare the network configuration's `locator` in the config's `bgp.locators`, or register it with `vbctl locator create`. Locators registered over the API are also saved in the state file and come back before the bindings on restart, so bindings that use them keep being advertised after the restart ([persistence.md](persistence.md#locator)). If you declare the VRF, the binding and the locator in the config, the config alone tells you how the node is set up.
+Bindings created from a network configuration are saved in the state file and come back with the same contents after a daemon restart ([persistence.md](persistence.md#vrf-bgp-bindings)). Bindings declared in the config also survive a restart, and in both cases the /32s still in the VRF table are advertised again. The host veth attaches and the ACs the plugin added also come back from the state file; those whose veth disappeared while vinberod was stopped are removed instead of restored. Declare the network configuration's `locator` in the config's `bgp.locators`, or register it with `vinbero locator create`. Locators registered over the API are also saved in the state file and come back before the bindings on restart, so bindings that use them keep being advertised after the restart ([persistence.md](persistence.md#locator)). If you declare the VRF, the binding and the locator in the config, the config alone tells you how the node is set up.
 
 ```yaml
 vrfs:
@@ -412,7 +412,7 @@ CHECK verifies the record, IPAM CHECK, the pod's on-link address (and, when `txC
 
 After a daemon restart, the bridge facet and its members, the bindings, the VRF's vrf_id, the runtime ACs and the L2 circuits come back from the state file, and RT2/RT3/FDB/peers are received again over BGP. The restarted daemon forwards existing L2 pods without CNI being called again ([persistence.md](persistence.md)).
 
-A successful ADD does not mean that every remote PE has accepted this node. If some node has a bridge domain that reached the flood limit (32 remote PEs), or could not add a remote peer, the peers that overflowed are not reached. The daemon log shows `maximum number of peers`. Operators check the number of participating nodes and the peers with `vbctl bd-peer list --bd-id N` and the daemon log.
+A successful ADD does not mean that every remote PE has accepted this node. If some node has a bridge domain that reached the flood limit (32 remote PEs), or could not add a remote peer, the peers that overflowed are not reached. The daemon log shows `maximum number of peers`. Operators check the number of participating nodes and the peers with `vinbero bd-peer list --bd-id N` and the daemon log.
 
 ## Pod TX checksum offload
 

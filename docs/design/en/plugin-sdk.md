@@ -15,7 +15,7 @@ Vinbero dispatches from the XDP main program to the PROG_ARRAY of each processin
 | `headend_v6_progs`   | `headend_v6` | headend IPv6     | 0-15 | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | headend L2       | 0-15 | **16-31** |
 
-The L2 headend dispatcher currently tail-calls only for an entry whose mode is H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in `src/headend/srv6_headend.h`). A plugin registered in a `headend_l2` slot therefore receives no packets, even if it passes validation.
+The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in `src/headend/srv6_headend.h`). It tail-calls at the mode of the entry it chose as the encap target (`src/dispatch/l2_headend.c`). The dispatcher therefore calls a plugin registered in a `headend_l2` slot only through a BD peer whose mode is that slot number: it runs for a unicast frame whose destination MAC has an FDB entry pointing at that peer. A headend plugin can also hand a packet to it by tail call (see "Return contract").
 
 ## SDK headers
 
@@ -170,7 +170,7 @@ The bundled examples have ELFs under 100 KB, a `.BTF` under 18 KB, and copies to
 
 ### Available shared maps
 
-When a plugin declares a map with the same name, the loader replaces it with vinbero's real map at load time. The maps fall into two categories by access intent, and `vbctl plugin list -v` shows each map's category:
+When a plugin declares a map with the same name, the loader replaces it with vinbero's real map at load time. The maps fall into two categories by access intent, and `vinbero plugin list -v` shows each map's category:
 
 | Category | Example maps | Purpose | How plugins may use them |
 |---|---|---|---|
@@ -189,14 +189,14 @@ The following patterns are rejected because the check cannot tell them apart fro
 | Passing a function a struct on the stack for it to write a pointer into, when clang places that struct at the same position as another struct that holds an RO map pointer (a value a function writes to its caller's stack is treated as added to the previous value) | Return the pointer as the return value, or make the function `__always_inline` |
 | Reading a stack `__u64` array with a variable index, adding the value to an offset into your own map and writing there (the value is treated as possibly any pointer spilled on the stack) | Make arrays with a variable index `__u32`, or keep them in your own map |
 | Passing one `bpf_map_peek_elem` call a Bloom filter and an RO map value on one path, and a queue or stack map and your own buffer on another (map and value pairs are not told apart per path) | On each path, call `bpf_map_peek_elem` with that path's map |
-| Spilling the NULL of a failed lookup to the stack, reading it back and using it as a number. The comparison with 0 does not reach the spilled copy when the spill happens after a lookup result has merged with NULL or another lookup result where paths join, when a lower stack address is passed as a helper's output with a length that reaches the spill slot or is not constant, or when the spill slot is passed to a `__noinline` function that compares it and reads it back inside | Use the constant 0 instead of NULL |
+| Spilling the NULL of a failed lookup to the stack, reading it back and using it as a scalar. The comparison with 0 does not reach the spilled copy when the spill happens after a lookup result has merged with NULL or another lookup result where paths join, when a lower stack address is passed as a helper's output with a length that reaches the spill slot or is not constant, or when the spill slot is passed to a `__noinline` function that compares it and reads it back inside | Use the constant 0 instead of NULL |
 | In a program that writes to a stack array with a variable index, spilling a helper's length to the stack and reading it back, and spilling a pointer just above that helper's output (a store to an unknown position is treated as reaching reads before it, too) | Keep the length a constant, or pass it while it is still in a register |
 | Calling a `__noinline` function that wraps a helper with different constant lengths, and spilling pointers or constants to the stack above the output (a function's arguments are merged over all calls, so the length is no longer constant) | Split the function per length, or make it `__always_inline` |
 | Writing a context field, or a value a helper wrote to the stack, into a stack `__u64` array with a variable index, then reading a spilled pointer back and writing through it | Make that array `__u32` (stores shorter than 8 bytes are scalars), or keep it in your own map |
 | Passing an uninitialized `p` to a `__noinline` function as `&p` to have it store a pointer, then, after checking for NULL, passing `p` to another function that compares it with 0 to decide a helper's length (the value of the unwritten position remains as a scalar and the NULL check does not remove it) | Initialize `p` to `NULL` first |
 | A `__noinline` function reads a pointer from its caller's stack and writes through it, then writes an RO map pointer to the same position (a value a function writes to its caller's stack is treated as reaching every read inside the function) | Return the new pointer as the return value, or make the function `__always_inline` |
 
-When the target of a write cannot be resolved in the entry body (a pointer returned by a kfunc, for example), the check conservatively rejects it, but unresolved writes inside a subprogram are not checked. A write to the packet is also an unresolvable write in the entry body, so put code that rewrites the packet in a `__noinline` subprogram (`plugin_end_process` in `sdk/examples/plugin-end/`). The CLI (`vbctl plugin validate`) always runs in enforce mode. On the server, `settings.validate.ro_enforce` switches between `warn` (audit log only, the default) and `enforce` (reject the RPC) for a staged rollout. Writes to the BPF stack (`R10` = frame pointer) are excluded, since they are for local variables and are not map writes.
+When the target of a write cannot be resolved in the entry body (a pointer returned by a kfunc, for example), the check conservatively rejects it, but unresolved writes inside a subprogram are not checked. A write to the packet is also an unresolvable write in the entry body, so put code that rewrites the packet in a `__noinline` subprogram (`plugin_end_process` in `sdk/examples/plugin-end/`). The CLI (`vinbero plugin validate`) always runs in enforce mode. On the server, `settings.validate.ro_enforce` switches between `warn` (audit log only, the default) and `enforce` (reject the RPC) for a staged rollout. Writes to the BPF stack (`R10` = frame pointer) are excluded, since they are for local variables and are not map writes.
 
 Helper calls are checked for each argument the helper writes to (the list in `pkg/bpf/plugin_validate_helpers.go`). This covers more than the maps that `bpf_map_update_elem` and similar helpers change: passing a pointer to an RO map value as a memory argument such as the output of `bpf_xdp_load_bytes`, `params` of `bpf_fib_lookup` or `mtu_len` of `bpf_check_mtu` is rejected. Such a pointer may be passed to arguments that are only read, such as a lookup key or the input of `bpf_xdp_store_bytes`. The value argument of `bpf_map_peek_elem` is rejected when the map is a queue or a stack, because the value it retrieves is written there, and allowed when the map is a Bloom filter, including one looked up from a map-in-map of Bloom filters, because the argument is the value to search for and is only read. Helpers and kfuncs that are not on the list are treated as writing to every argument. The number of a kfunc's arguments comes from its declaration in the ELF's BTF. The arguments of a `__noinline` function are merged over all calls. If one function is used both for a call that reads an RO map value and for a call that has `bpf_xdp_load_bytes` write into your own buffer, with the pointer in the same argument, it is treated as a write to an RO map and rejected. Split the function by purpose or make it `__always_inline`. To pass an RO map value to an argument that is written to, copy it to a stack variable or to the plugin's own map first. The callback of `bpf_for_each_map_elem` receives pointers to the key and value of the map passed in. The check follows the callback too, and lets through a callback that only reads the RO map value while rejecting one that writes to it.
 
@@ -265,13 +265,13 @@ __builtin_memcpy(key.addr, &iph->daddr, sizeof(key.addr));
 struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 ```
 
-The raw keys that `bpftool map dump` shows have the same form. On a little-endian host, `10.1.2.0/24` in vrf_id 0 is `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56), and `2001:db8::/64` has prefixlen 96. APIs such as `vbctl headend-v4 list` show the prefix length as it is (`/24`, `/64`) and show the VRF in separate columns (`vrf_name` and `vrf_id`).
+The raw keys that `bpftool map dump` shows have the same form. On a little-endian host, `10.1.2.0/24` in vrf_id 0 is `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56), and `2001:db8::/64` has prefixlen 96. APIs such as `vinbero headend-v4 list` show the prefix length as it is (`/24`, `/64`) and show the VRF in separate columns (`vrf_name` and `vrf_id`).
 
-This key is defined in the `VINBERO_SDK_VERSION` 5 headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 headers.
+This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 or later headers.
 
 ### Plugin-owned maps
 
-Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY`, are created fresh at registration. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vbctl plugin list -v` shows how each map was classified at registration (owned / shared RO / shared RW).
+Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY`, are created fresh at registration. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vinbero plugin list -v` shows how each map was classified at registration (owned / shared RO / shared RW).
 
 ### Plugin aux (per-SID configuration)
 
@@ -307,7 +307,7 @@ The CLI has three ways to supply aux, and only one of them can be given per SID.
 |---|---|---|
 | `--plugin-aux-json '<json>'` | The server encodes the JSON into the BTF layout and allocates the SID's aux index automatically. Deleting the SID frees the aux as well | The simplest. When aux and SID are 1:1 |
 | `--plugin-aux-hex <hex>` | Pass a byte string of up to 256 bytes that the author encoded | Plugins without a `*_aux` type in BTF, and testing |
-| `--plugin-aux-index <idx>` | Refer to an index allocated beforehand with `vbctl plugin aux alloc`. Deleting the SID does not delete the aux | Sharing one aux among several SIDs, or keeping the aux long-lived |
+| `--plugin-aux-index <idx>` | Refer to an index allocated beforehand with `vinbero plugin aux alloc`. Deleting the SID does not delete the aux | Sharing one aux among several SIDs, or keeping the aux long-lived |
 
 ```bash
 # Pattern A: aux embedded in the SID (the original way)
@@ -351,7 +351,7 @@ If the BTF has no `<program>_aux` type, only the raw and index paths are availab
 
 `SidFunctionGet` and `SidFunctionList` return the index of a SID's aux in the output-only `aux_index`, whoever owns it. They return `plugin_aux_index` only when the index is owned by the plugin slot of that SID, that is, an index `PluginAuxAlloc` returned. For aux the daemon allocated from `plugin_aux_raw` / `plugin_aux_json`, passing the index to a create would fail the owner check, so they return the contents in `plugin_aux_raw` instead. Aux given as JSON also comes back as bytes, and since the original length is not recorded, trailing zero bytes are left out, with at least 1 byte returned. Either way, for a SID created through this API, the Get result can be passed to a create as it is; SIDs owned by a control-plane plugin are still rejected by the owner check. For a pending address, when the original create used JSON, or bytes ending in zero bytes, the Get result is treated as a different request.
 
-### Standalone aux lifecycle (`vbctl plugin aux`)
+### Standalone aux lifecycle (`vinbero plugin aux`)
 
 `plugin aux alloc/update` accept a JSON file with `--json-file PATH`.
 `--json-file`, inline `--json` and `--raw` cannot be given together.
@@ -376,7 +376,7 @@ vinbero plugin aux get --map-type endpoint --slot 32 --index "$IDX"
 vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 
-With `pin_maps: false`, standalone aux is lost when the daemon restarts. With `pin_maps: true`, `aux_owner_map` is pinned, so `RecoverAuxIndices` restores the owners and which indices are in use, and standalone aux survives the restart. Free indices you no longer need with `vbctl plugin aux free` or `plugin aux purge`. See [`persistence.md`](persistence.md) for details.
+With `pin_maps: false`, standalone aux is lost when the daemon restarts. With `pin_maps: true`, `aux_owner_map` is pinned, so `RecoverAuxIndices` restores the owners and which indices are in use, and standalone aux survives the restart. Free indices you no longer need with `vinbero plugin aux free` or `plugin aux purge`. See [`persistence.md`](persistence.md) for details.
 
 ### Typed access from the Go SDK (`sdk/go/plugin`)
 
@@ -522,7 +522,7 @@ MAP_ID=$(sudo bpftool map show | awk '/name plugin_counter/ { sub(":","",$1); pr
 sudo bpftool map dump id "$MAP_ID"
 ```
 
-Since Phase 1c, the `PluginList` RPC returns the names of the owned maps declared in the plugin ELF, so you can take a name from `vbctl plugin list -v` and read the map directly with `bpftool map show name <owned>`. Getting the FD of an owned map from the Go SDK (bringing back the Map[K,V] generic wrapper) is left for Phase 2.
+Since Phase 1c, the `PluginList` RPC returns the names of the owned maps declared in the plugin ELF, so you can take a name from `vinbero plugin list -v` and read the map directly with `bpftool map show name <owned>`. Getting the FD of an owned map from the Go SDK (bringing back the Map[K,V] generic wrapper) is left for Phase 2.
 
 ## Example plugins
 

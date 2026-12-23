@@ -30,7 +30,7 @@
 
 API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路やポリシーも `state.json` に保存され、`--bgp-enabled` の再起動で自動復旧します (`sid create`、`hv4`/`hv6 create`、`peer`、`vt`、`fdb create` など data plane map に直接登録する entry は `pin_maps: true` が必要)。
 
-デフォルトは **外部コントローラが source of truth** として振る舞う設計 (`pin_maps: false`)。SRv6 制御状態は API クライアント側で保持します。`pin_maps: true` に切り替えれば kernel 側に BPF マップを残せるので、daemon 単体でステートフル運用できます。
+デフォルトは **外部コントローラが source of truth** として振る舞う設計 (`pin_maps: false`)。SRv6 制御状態は API クライアント側で保持します。`pin_maps: true` に切り替えれば kernel 側に BPF map を残せるので、daemon 単体でステートフル運用できます。
 
 ## 永続化層: `state.json`
 
@@ -58,7 +58,7 @@ aux index は pin した entry から読み、VRF ifindex はその時点で求�
 
 これにより、`sudo reboot` した後でも `vinbero vrf show` の BRIDGE / BD_ID 列に以前と同じ Bridge が見えます (daemon が自動で restore する)。
 
-堅牢性は次の 3 点で担保します。
+堅牢性は次の 4 点で担保します。
 
 - 書き込みは atomic です。同一ディレクトリの temp file に書いて fsync してから rename し、directory も fsync するので、書き込み途中の crash や ENOSPC でも直前の state.json が無傷で残ります。
 - 同時に来た変更は、まとめて 1 回の書き込みで保存します (group commit)。書き込み中に来た変更は、次の 1 回の書き込みに相乗りします。書くのは常に state 全体なので、ある変更を含む書き込みは、それより前の変更をすべて含みます。RPC が成功を返すのは、その変更を含む書き込みが fsync を終えた後です。何も変えない RPC (同じ AC の足し直しなど) も、それまでの変更の書き込みが終わるまで待ちます。AC の追加と削除 (`VrfAcAdd` / `VrfAcRemove`) と device の attach と detach は、変更を済ませて VRF や device の lock を離してから書き込みを待つので、pod の作成と削除が続く間も、これらの RPC が 1 回ずつ fsync を待って並ぶことはありません。
@@ -89,7 +89,7 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 
 ### VRF の BGP binding
 
-`vbctl vrf-bgp bind`、`vrf-bgp update`、`vrf-bgp rt add` / `rt remove`、`vrf-bgp family add` / `family remove` (CNI の ADD が作る binding を含む) で作った、または変えた binding は `runtime_vrf_bindings` に保存します。L3 (vpnv4 / vpnv6 / mup_ipv4 / mup_ipv6) と L2 (evpn) を区別せず、binding 全体を保存します。`vrf-bgp unbind` はここから消します。config の `bgp.vrf_bindings` は保存しません。
+`vinbero vrf-bgp bind`、`vrf-bgp update`、`vrf-bgp rt add` / `rt remove`、`vrf-bgp family add` / `family remove` (CNI の ADD が作る binding を含む) で作った、または変えた binding は `runtime_vrf_bindings` に保存します。L3 (vpnv4 / vpnv6 / mup_ipv4 / mup_ipv6) と L2 (evpn) を区別せず、binding 全体を保存します。`vrf-bgp unbind` はここから消します。config の `bgp.vrf_bindings` は保存しません。
 
 ```json
 "runtime_vrf_bindings": [
@@ -105,7 +105,7 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 ]
 ```
 
-保存するのはメモリ上の binding そのものです。`families` の RT は登録した順で、方向は `import` / `export` / `both` のいずれかです。`import_rts` / `export_rts` は `families` から導かれる一覧ですが、順序も含めて同じに戻すために保存します。RT を持たない family も残します。起動時はこれを正規化し直さずに戻すので、`vbctl vrf-bgp list` の結果は再起動の前後で同じです。以前の版が RD や RT を点で区切った AS 番号などの別の書き方で保存していれば、戻すときに[10 進の形](srv6_bgp.md#rd-と-rt-の書き方)にそろえます。いまは受け付けない書き方の RT (`65000:01` など) は、保存したまま戻します。起動は止めませんが、どの経路にも一致しません。`max_prefixes`、`mup_gtp4_source_prefix`、`endpoint_behavior` も、設定していれば保存します。`endpoint_behavior` が 0 でも 0x8000 から 0xFFFE でもない記録は、ほかの壊れた記録と同じく起動を止めます。
+保存するのはメモリ上の binding そのものです。`families` の RT は登録した順で、方向は `import` / `export` / `both` のいずれかです。`import_rts` / `export_rts` は `families` から導かれる一覧ですが、順序も含めて同じに戻すために保存します。RT を持たない family も残します。起動時はこれを正規化し直さずに戻すので、`vinbero vrf-bgp list` の結果は再起動の前後で同じです。以前の版が RD や RT を点で区切った AS 番号などの別の書き方で保存していれば、戻すときに[10 進の形](srv6_bgp.md#rd-と-rt-の書き方)にそろえます。いまは受け付けない書き方の RT (`65000:01` など) は、保存したまま戻します。起動は止めませんが、どの経路にも一致しません。`max_prefixes`、`mup_gtp4_source_prefix`、`endpoint_behavior` も、設定していれば保存します。`endpoint_behavior` が 0 でも 0x8000 から 0xFFFE でもない記録は、ほかの壊れた記録と同じく起動を止めます。
 
 起動時の扱いは次のとおりです。
 
@@ -113,9 +113,9 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 - config が bind している VRF に API で加えた変更 (bind し直し、RT や family の追加と削除、unbind) は、メモリと data plane には反映しますが保存しません。次の起動で config の binding に戻ります
 - 復元は BGP の有無に関係なく行い、BGP session の起動、経路の受信、auto-advertise、plugin の復元より前に終えます。最初に受信した経路から、復元した binding で import 先を決めます
 - binding が名前を挙げる VRF は、config が宣言しなくなっても、その vrf_id のまま残ります
-- binding が `default_locator` に挙げる locator は、API で登録したものも binding より前に戻るので ([locator](#locator))、保存した binding はそのまま auto-advertise を始めます
+- binding が `default_locator` に挙げる locator は、API で登録したものも binding の後、auto-advertise を始める前に戻るので ([locator](#locator))、保存した binding はそのまま auto-advertise を始めます
 - `endpoint_behavior` に plugin の codepoint を持つ binding は、plugin が SID を宣言し直すまで経路を広報しません ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。plugin の復元は binding の復元より後で、BGP の neighbor を足す前です
-- 保存した binding の auto-advertise を有効にできない場合 (挙げる locator が無い: config に負けて捨てた、locator を保存しない版の state.json から起動した、など) は、warning を出して起動を続けます。binding は残り、auto-advertise だけが止まります。locator を登録してから、同じ内容で `vbctl vrf-bgp bind` を実行すると広告を始めます。config の binding では、VPN の経路 (`redistribute`) の auto-advertise を有効にできなければ起動を止めます。EVPN auto-advertise は、どちらの binding でも warning を出して起動を続けます ([vrf.md](vrf.md))
+- 保存した binding の auto-advertise を有効にできない場合 (挙げる locator が無い: config に負けて捨てた、locator を保存しない版の state.json から起動した、など) は、warning を出して起動を続けます。binding は残り、auto-advertise だけが止まります。locator を登録してから、同じ内容で `vinbero vrf-bgp bind` を実行すると広告を始めます。config の binding では、VPN の経路 (`redistribute`) の auto-advertise を有効にできなければ起動を止めます。EVPN auto-advertise は、どちらの binding でも warning を出して起動を続けます ([vrf.md](vrf.md))
 
 binding の RPC は、state.json への書き込みが成功したときだけ成功を返します。書き込みに失敗した RPC は binding を変えません。メモリ、data plane、state.json は直前の状態のままで、エラーには state file を書けなかったことが出ます (`vrf-bgp bind` / `unbind` は VRF ごとの `errors`、それ以外は `internal`)。同じ RPC を繰り返せばやり直せます。bind では、state.json に書いてから経路の import と EVPN の広告に使い始めます。VPN の経路の auto-advertise は書く前に新しい binding で有効にし、書き込みに失敗すれば前の binding に戻します。unbind では、state.json から消してから外します。どちらも、失敗を返した変更が再起動で現れることはありません。書き込んだ後、RPC が結果を返す前に vinberod が止まった場合は、書いた内容で再起動します。失敗した bind が新しく作った VRF は、ほかに使うものが無ければ消します。例外として、state.json に書いた後で EVPN の SID を確保できず、state.json を元に戻す書き込みも失敗した場合は、file に新しい binding が残り、エラーにそのことが出ます。次に binding を変えて書き込みに成功したときに直ります。また、state.json の rename が済んだ後に directory の fsync だけが失敗した場合は、エラーを返しても file が新しい内容を持つことがあります。次に state.json を書いたときに、メモリの内容にそろいます。
 
@@ -126,7 +126,7 @@ binding の RPC は、state.json への書き込みが成功したときだけ�
 
 ### L2 headend の回線
 
-`vbctl hl2 create` (`HeadendL2Create`、CNI を含む) で作った回線は `runtime_l2_circuits` に保存します。`hl2 delete` と `hl2 flush`、interface の削除 (link watcher が回線ごと消します) はここからも消します。
+`vinbero hl2 create` (`HeadendL2Create`、CNI を含む) で作った回線は `runtime_l2_circuits` に保存します。`hl2 delete` と `hl2 flush`、interface の削除 (link watcher が回線ごと消します) はここからも消します。
 
 ```json
 "runtime_l2_circuits": [
@@ -170,7 +170,7 @@ binding と同じく、state.json の rename が済んだ後に directory の fs
 
 ### locator
 
-`vbctl locator create` (`LocatorCreate`) で登録した locator は `runtime_locators` に、登録した順で保存します。`locator delete` (`--force` を含む) はここから消します。config の `bgp.locators` は保存しません。
+`vinbero locator create` (`LocatorCreate`) で登録した locator は `runtime_locators` に、登録した順で保存します。`locator delete` (`--force` を含む) はここから消します。config の `bgp.locators` は保存しません。
 
 ```json
 "runtime_locators": [
@@ -211,7 +211,7 @@ RPC は、state.json への書き込みが成功したときだけ成功を返�
 
 ### Ethernet Segment
 
-`vbctl es create` (`EsCreate`) で作った Ethernet Segment は `runtime_ethernet_segments` に ESI の順で保存します。`es df-set` / `es df-clear` は記録の DF を書き換え、`es delete` はここから消します。
+`vinbero es create` (`EsCreate`) で作った Ethernet Segment は `runtime_ethernet_segments` に ESI の順で保存します。`es df-set` / `es df-clear` は記録の DF を書き換え、`es delete` はここから消します。
 
 ```json
 "runtime_ethernet_segments": [
@@ -233,7 +233,7 @@ RPC は、state.json への書き込みが成功したときだけ成功を返�
 - 復元は state を読んだ直後、L2 headend の回線の復元の前に行います。VRF table の reconcile、EVPN の掃除、XDP attach、BGP より前です。ESI を持つ回線の最初のフレームから split horizon と DF の判定が効き、BGP の DF 選出は最初に受信した RT4 から local attach を見ます
 - Ethernet Segment の記録は interface を持たないので、照合せずにそのまま戻します。ESI を持つ回線は回線の規則 (ifindex、名前、hardware address の一致) で戻るかどうかが決まり、interface が消えた回線は戻りませんが Ethernet Segment は戻ります。稼働中に interface を消したときも、消えるのは回線だけで Ethernet Segment は残ります
 - BGP を有効にした起動では、session の起動の後に、local attach の Ethernet Segment の DF を選び直し、EVPN auto-advertise が有効で `rd` を持つものの RT4 を広告します (`es create` の後と同じです)
-- state.json の Ethernet Segment または L2 headend の回線の ESI が、受け付ける形 ([srv6_bgp.md](srv6_bgp.md) の ESI の type ごとの並び) を満たさないときも起動は止まりません。どちらも data plane に戻しますが、警告に ESI を示します。Ethernet Segment は起動時の DF の選出と RT4 の広告を行いません (ほかの PE の RT4 を受信したときの DF の選出は通常どおり走ります。type 6 以上の ESI は GoBGP の受信側が通すためです)。`vbctl es delete` (回線は `hl2 delete`) で消して、正しい ESI で作り直してください
+- state.json の Ethernet Segment または L2 headend の回線の ESI が、受け付ける形 ([srv6_bgp.md](srv6_bgp.md) の ESI の type ごとの並び) を満たさないときも起動は止まりません。どちらも data plane に戻しますが、警告に ESI を示します。Ethernet Segment は起動時の DF の選出と RT4 の広告を行いません (ほかの PE の RT4 を受信したときの DF の選出は通常どおり走ります。type 6 以上の ESI は GoBGP の受信側が通すためです)。`vinbero es delete` (回線は `hl2 delete`) で消して、正しい ESI で作り直してください
 
 RPC は、`esi_map` と state.json の両方を書けたときだけ成功を返します。
 
@@ -249,7 +249,7 @@ RPC は、`esi_map` と state.json の両方を書けたときだけ成功を返
 
 ### VRF の ingress policy
 
-`vbctl vrf policy` (`VrfSetPolicy`) で決めた ingress policy (default-deny と deny action) は `runtime_vrf_policy` に保存します。policy は daemon 全体で 1 つです。
+`vinbero vrf policy` (`VrfSetPolicy`) で決めた ingress policy (default-deny と deny action) は `runtime_vrf_policy` に保存します。policy は daemon 全体で 1 つです。
 
 ```json
 "runtime_vrf_policy": {"default_deny": true, "deny_action": "drop"}
@@ -322,9 +322,9 @@ state file の directory に書けない (read-only、空きが無い、権限�
 
 BGP の `ipv6_unicast` を受信する vinberod の netns では、BGP を有効にした別の vinberod を動かしません。kernel に書いた経路がどの vinberod のものかは区別できず、一方の起動や停止で他方の経路が消えるためです ([IPv6 unicast の経路](srv6_bgp.md#ipv6-unicast-の経路))。
 
-## BPF マップ: in-memory vs pinned
+## BPF map: in-memory vs pinned
 
-SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `dx2v_map`, `sr_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_group_owner_map`) は daemon が所有する eBPF マップです。`settings.pin_maps.enabled` で挙動が切り替わります。
+SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `dx2v_map`, `sr_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_group_owner_map`) は daemon が所有する eBPF map です。`settings.pin_maps.enabled` で挙動が切り替わります。
 
 ### `pin_maps.enabled: false` (default)
 
@@ -337,7 +337,7 @@ SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`
 
 ### `pin_maps.enabled: true`
 
-cilium/ebpf の `PinByName` で、対象の制御マップ (`pkg/bpf/bpf.go` の `pinnedControlMaps`) を `/sys/fs/bpf/<path>/<map_name>` に pin します (`path` はデフォルト `/sys/fs/bpf/vinbero`)。
+cilium/ebpf の `PinByName` で、対象の制御 map (`pkg/bpf/bpf.go` の `pinnedControlMaps`) を `<path>/<map_name>` に pin します (`path` はデフォルト `/sys/fs/bpf/vinbero` で、設定した値をそのまま使います)。絶対 path なら `/sys/fs/bpf/vinbero/sid_function_map` のようになり、相対 path は vinberod の working directory からの path になります。その場所が bpffs でなければ、pin に失敗して load がエラーになります。
 
 挙動:
 - **daemon 起動時**: pin dir に map が無ければ新規作成して pin、既にあれば [互換条件](#pin-の互換条件) を確かめて既存 map を reuse
@@ -353,17 +353,17 @@ settings:
 
 前提: `/sys/fs/bpf` が bpffs でマウントされていること (`mount -t bpf bpf /sys/fs/bpf/`)。netns 内で動かす場合はその netns の mount namespace でも同様にマウントが必要。
 
-### pin しないマップ
+### pin しない map
 
 以下は永続化対象外です:
-- `stats_map`, `slot_stats_*` (3 本): カウンタは再起動でリセットするのが自然
+- `stats_map`, `slot_stats_*` (5 本): カウンタは再起動でリセットするのが自然
 - `scratch_map`, `tailcall_ctx_map`: per-CPU の ephemeral 一時領域
 - `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `service_return_progs` (PROG_ARRAY): プログラム FD が毎回異なるので、次の process が引き継ぐ形では pin しない。`graceful_restart` では、attach したまま残る program のために、5 つとも load ごとの名前で pin する ([XDP program の attach](#xdp-program-の-attach))
 - `ecmp_live_map`: prober の生死判定は意図的に pin しません。restart 前の古い判定が path を blackhole しないよう、prober が再登録するまでは miss = 全 path live に倒します
 
 ### in-memory の採番と pin された参照
 
-pin されるのはマップだけで、control plane 側の採番状態は再起動で消えます。`sr_policy_map` の policy_id は applier が in-memory に採番しますが、その id を参照する `headend_*_map` のエントリは pin で生き残ります。素朴に 0 から採番し直すと、生き残ったエントリが指す id を新しい policy に割り当ててしまい、その prefix が無関係な policy の transport SID list に steer されます。BGP が再広告してエントリを上書きするまで誤転送が続きます。
+pin されるのは map だけで、control plane 側の採番状態は再起動で消えます。`sr_policy_map` の policy_id は applier が in-memory に採番しますが、その id を参照する `headend_*_map` のエントリは pin で生き残ります。素朴に 0 から採番し直すと、生き残ったエントリが指す id を新しい policy に割り当ててしまい、その prefix が無関係な policy の transport SID list に steer されます。BGP が再広告してエントリを上書きするまで誤転送が続きます。
 
 そこで applier は起動時に `HighestSRPolicyIDInUse` で、pin された状態がまだ参照している最大の policy_id を調べ、その上から採番を再開します。参照元は 2 つあります。`sr_policy_map` の key は install 済み policy を示し、`headend_v4/v6_map` のエントリが持つ policy_id は実際の参照を示します。誤転送を防ぐうえで本質的なのは後者です。policy が withdraw 済みで `sr_policy_map` に entry が無くても、headend 側が id を指したままなら再利用は危険だからです。
 
@@ -379,7 +379,7 @@ pin されるのはマップだけで、control plane 側の採番状態は再�
 - `max_entries`
 - flags
 
-これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、次の節のとおり起動時に作り直します。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
+これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、[`BPF_F_RDONLY_PROG` への移行](#bpf_f_rdonly_prog-への移行) のとおり起動時に作り直します。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
 
 ```
 pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
@@ -391,7 +391,7 @@ key のサイズも互換条件に含まれます。たとえば `headend_v4_map
 
 - `settings.entries.*.capacity` を変えた (`max_entries` が変わる)
 - map の key か value の struct layout が違う Vinbero に入れ替えた。plugin SDK の `VINBERO_SDK_VERSION` が BREAKING として上がる版がこれにあたります
-- マップ名が変わった (古い pin は使われずに残ります)
+- map 名が変わった (古い pin は使われずに残ります)
 
 不一致のときは daemon を止めて pin dir を削除し、起動してから状態を入れ直してください。
 
@@ -401,24 +401,24 @@ sudo rm -rf /sys/fs/bpf/vinbero
 sudo systemctl start vinberod
 ```
 
-pin dir を消すと、SID、headend、owner、SR Policy、ECMP group など、pin されていた制御状態がすべて消えます。RPC や vbctl で入れた entry と plugin の宣言は投入し直し、BGP 由来の entry は session が上がって経路を受け直すと戻ります。
+pin dir を消すと、SID、headend、owner、SR Policy、ECMP group など、pin されていた制御状態がすべて消えます。RPC や vinbero で入れた entry と plugin の宣言は投入し直し、BGP 由来の entry は session が上がって経路を受け直すと戻ります。
 
 ### BD peer の index
 
-`bd_peer_map` の index は範囲ごとに役割が決まっています (0〜31 が flood スロット、32〜63 が Ethernet Segment の peer、64〜127 が RT2 などの unicast だけの peer。[bum_mode.md](bum_mode.md#flood-スロットと-bd-の-node-数))。key と value の形は同じなので、[互換条件](#pin-の互換条件) では違いを検出できません。そこで起動時、XDP の attach の前に次を行います。
+`bd_peer_map` の index は範囲ごとに役割が決まっています (0〜31 が flood slot、32〜63 が Ethernet Segment の peer、64〜127 が RT2 などの unicast だけの peer。[bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数))。key と value の形は同じなので、[互換条件](#pin-の互換条件) では違いを検出できません。そこで起動時、XDP の attach の前に次を行います。
 
-flood スロットと RT2 の peer が 0〜7 を共有し、Ethernet Segment の peer を 8〜39 に置く配置で書かれた pin も、同じ手順で扱います。その配置の Ethernet Segment の peer は ECMP group を持ちます (`flood_exclude` も立っています)。flood スロットに ECMP group を持つ peer を書くものはほかにありません。
+flood slot と RT2 の peer が 0〜7 を共有し、Ethernet Segment の peer を 8〜39 に置く配置で書かれた pin も、同じ手順で扱います。その配置の Ethernet Segment の peer は ECMP group を持ちます (`flood_exclude` も立っています)。flood slot に ECMP group を持つ peer を書くものはほかにありません。
 
-1. BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消します (index に関係なく owner で判断します。前回の起動と `bgp.global.local_asn` が違えば、前回の ASN の applier の分も消します)。BGP を無効にした起動でも、BGP の applier の owner を持つ entry が残っていれば、どの ASN の分も同じく消します。あわせて、Ethernet Segment の peer の範囲 (32〜63) から、owner の無い peer とそれを指す FDB を消します。8〜31 では、ECMP group を持つ peer (その配置の Ethernet Segment の peer) だけを同じ規則で消し、ほかの peer は flood スロットの peer として残します。消した peer を指していた学習済みの MAC (owner が無く static でない remote の FDB) も消します。この MAC は、BGP を無効にした起動でも毎回消します。残すと、同じ index に後から入る別の peer (別の PE の flood peer など) へ既知 unicast が届くためです。
-2. BGP の有無にかかわらず、flood スロット (0〜31) に ECMP group を持つ peer が残っていれば、起動を拒否します。BGP の applier 以外の owner を持つ peer や、BGP を無効にした起動で、BGP の applier の entry がほかに無いときに残った owner の無い peer で、推測では消しません。エラーには BD、index、group、owner が並びます。
+1. BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消します (index に関係なく owner で判断します。前回の起動と `bgp.global.local_asn` が違えば、前回の ASN の applier の分も消します)。BGP を無効にした起動でも、BGP の applier の owner を持つ entry が残っていれば、どの ASN の分も同じく消します。あわせて、Ethernet Segment の peer の範囲 (32〜63) から、owner の無い peer とそれを指す FDB を消します。8〜31 では、ECMP group を持つ peer (その配置の Ethernet Segment の peer) だけを同じ規則で消し、ほかの peer は flood slot の peer として残します。消した peer を指していた学習済みの MAC (owner が無く static でない remote の FDB) も消します。この MAC は、BGP を無効にした起動でも毎回消します。残すと、同じ index に後から入る別の peer (別の PE の flood peer など) へ既知 unicast が届くためです。
+2. BGP の有無にかかわらず、flood slot (0〜31) に ECMP group を持つ peer が残っていれば、起動を拒否します。BGP の applier 以外の owner を持つ peer や、BGP を無効にした起動で、BGP の applier の entry がほかに無いときに残った owner の無い peer で、推測では消しません。エラーには BD、index、group、owner が並びます。
 
 ```
 the pinned bridge-domain maps hold Ethernet Segment peers in the flood [0, 32) range (1 in all): peer {bd 300, index 10} with ECMP group 81 (no owner). ...
 ```
 
-拒否されたときは、owner の無い peer なら BGP を有効にして起動する (1 の規則で消します) か、daemon を止めて pin dir を消し、状態を入れ直してください。operator の peer (`vbctl peer create`) と plugin の flood peer は、どのスロットにあっても flood スロットのまま使われ続けます。
+拒否されたときは、owner の無い peer なら BGP を有効にして起動する (1 の規則で消します) か、daemon を止めて pin dir を消し、状態を入れ直してください。operator の peer (`vinbero peer create`) と plugin の flood peer は、どの slot にあっても flood slot のまま使われ続けます。
 
-flood スロットの集合を持つ map (`bd_flood_slots_map`、`bum_slots_map`) は pin しません。起動時に `bd_peer_map` と devmap の組み立てから作り直します。
+flood slot の集合を持つ map (`bd_flood_slots_map`、`bum_slots_map`) は pin しません。起動時に `bd_peer_map` と devmap の組み立てから作り直します。
 
 ### Aux index の allocator recovery
 
@@ -435,9 +435,9 @@ builtin の action を持つ entry の aux は必ず vinberod が割り当て、
 
 plugin の範囲の action を持つ entry は確かめません。action からは aux の owner が分からないためです。control-plane plugin の local SID は plugin の slot を action に持ちますが、その aux は vinberod が割り当てます。
 
-plugin の範囲の entry が、タグの無い index や、ほかの entry も参照している `builtin` の index を参照していることがあります。SID が参照している plugin の aux を解放できた以前の版が残した状態です。このような index は `reserved` の所有として復元します。空きに戻すと別の SID に渡り、元の SID を削除したときにその SID の aux が消えるためです。また、control-plane plugin の SID をこの index のまま引き継ぐと、その decap の grant をもう一方の SID も使えるので、引き継ぎません。plugin が宣言し直した SID は新しい index で作り直し、drain 中だった SID は grant を持たないまま、peer の経路を保持する期間が過ぎてから外します。`reserved` の index は SID の削除でも `vbctl plugin aux free` や `purge` でも解放せず、`aux_owner_map` にも書きません。起動のたびに entry から決め直すので、参照する SID がすべて無くなった後の最初の起動で空きに戻り、`builtin` のタグを持ち、参照する SID が 1 つになった index は `builtin` に戻ります。`vbctl plugin aux list` では owner が `reserved` と表示されます。`reserved` の index の数だけ空きが減るので、`sid_function` の capacity に余裕が無い node では、起動の途中で SID を作れずに失敗することがあります。この失敗は RPC server の起動より前に起きるので、RPC では SID を削除できません。設定にある SID を減らして (VRF の binding をいったん外すなど) 起動し、`reserved` の index を参照している plugin の範囲の SID を削除してから、設定を戻して vinberod を起動し直してください。設定から外せる SID が無いときは、[pin の互換条件](#pin-の互換条件) と同じく daemon を止めて pin dir を削除し、起動してから設定と plugin の範囲の SID を作り直します。
+plugin の範囲の entry が、タグの無い index や、ほかの entry も参照している `builtin` の index を参照していることがあります。SID が参照している plugin の aux を解放できた以前の版が残した状態です。このような index は `reserved` の所有として復元します。空きに戻すと別の SID に渡り、元の SID を削除したときにその SID の aux が消えるためです。また、control-plane plugin の SID をこの index のまま引き継ぐと、その decap の grant をもう一方の SID も使えるので、引き継ぎません。plugin が宣言し直した SID は新しい index で作り直し、drain 中だった SID は grant を持たないまま、peer の経路を保持する期間が過ぎてから外します。`reserved` の index は SID の削除でも `vinbero plugin aux free` や `purge` でも解放せず、`aux_owner_map` にも書きません。起動のたびに entry から決め直すので、参照する SID がすべて無くなった後の最初の起動で空きに戻り、`builtin` のタグを持ち、参照する SID が 1 つになった index は `builtin` に戻ります。`vinbero plugin aux list` では owner が `reserved` と表示されます。`reserved` の index の数だけ空きが減るので、`sid_function` の capacity に余裕が無い node では、起動の途中で SID を作れずに失敗することがあります。この失敗は RPC server の起動より前に起きるので、RPC では SID を削除できません。設定にある SID を減らして (VRF の binding をいったん外すなど) 起動し、`reserved` の index を参照している plugin の範囲の SID を削除してから、設定を戻して vinberod を起動し直してください。設定から外せる SID が無いときは、[pin の互換条件](#pin-の互換条件) と同じく daemon を止めて pin dir を削除し、起動してから設定と plugin の範囲の SID を作り直します。
 
-以前は `aux_owner_map` が空のとき、action が plugin の範囲なら plugin の owner と推して再構築していました。これでは control-plane plugin の local SID の aux に plugin の owner タグが付き、`vbctl plugin aux free` や `vbctl plugin aux purge` がその SID の aux を 0 で上書きして index を解放します。また、`RecoverAuxIndices` が失敗しても空の allocator で起動していたので、entry が参照している index を別の SID に払い出すことがありました。いまは owner を推さず、`aux_owner_map` を読めないときも起動を止めます。
+以前は `aux_owner_map` が空のとき、action が plugin の範囲なら plugin の owner と推して再構築していました。これでは control-plane plugin の local SID の aux に plugin の owner タグが付き、`vinbero plugin aux free` や `vinbero plugin aux purge` がその SID の aux を 0 で上書きして index を解放します。また、`RecoverAuxIndices` が失敗しても空の allocator で起動していたので、entry が参照している index を別の SID に払い出すことがありました。いまは owner を推さず、`aux_owner_map` を読めないときも起動を止めます。
 
 拒否したときのエラーは次のとおりです。
 
@@ -455,20 +455,20 @@ owner タグ format は `pkg/bpf/maps.go::AuxOwnerVersion` で版数管理して
 
 #### 独立 PluginAux は復元される (Phase 2)
 
-Phase 1d までは `vbctl plugin aux alloc` で払い出した「独立 aux」(SID に未 bind の index) は daemon 再起動で失われていました。Phase 2 で `aux_owner_map` の pin を導入したため、`pin_maps.enabled: true` の構成では独立 aux も含めて owner と index 使用状況が再起動を跨いで保持されます。
+Phase 1d までは `vinbero plugin aux alloc` で払い出した「独立 aux」(SID に未 bind の index) は daemon 再起動で失われていました。Phase 2 で `aux_owner_map` の pin を導入したため、`pin_maps.enabled: true` の構成では独立 aux も含めて owner と index 使用状況が再起動を跨いで保持されます。
 
 実装詳細は `pkg/bpf/maps.go::RecoverAuxIndices` を参照。
 
 #### PluginUnregister は aux を解放しない (PluginAuxPurge で明示解放)
 
-`PluginUnregister` は PROG_ARRAY スロットと server の registry エントリを消すだけで、**そのスロットが所有していた aux index の自動解放は行いません**。解放は operator が `PluginAuxPurge` で明示的に行います。purge するまでは、同じ slot に登録し直した plugin が前回の aux を引き継ぎます。サーバ側ではこの状態を検知すると `plugin slot unregistered with live aux entries` の warn ログを出します。
+`PluginUnregister` は PROG_ARRAY slot と server の registry エントリを消すだけで、**その slot が所有していた aux index の自動解放は行いません**。解放は operator が `PluginAuxPurge` で明示的に行います。purge するまでは、同じ slot に登録し直した plugin が前回の aux を引き継ぎます。サーバ側ではこの状態を検知すると `plugin slot unregistered with live aux entries` の warn ログを出します。
 
 取り残し index を解放するには Phase 2 で導入した RPC を使います:
 
-- `vbctl plugin aux list --map-type <mt> --slot <n> --match-slot`: 取り残し index を列挙
-- `vbctl plugin aux purge --map-type <mt> --slot <n>`: 取り残し index をまとめて解放
+- `vinbero plugin aux list --map-type <mt> --slot <n> --match-slot`: 取り残し index を列挙
+- `vinbero plugin aux purge --map-type <mt> --slot <n>`: 取り残し index をまとめて解放
 
-SID が参照している index は、どちらの経路でも解放できません。`vbctl plugin aux free` は参照している SID の prefix を示して `FailedPrecondition` を返します。`vbctl plugin aux purge` はその index を残し、ほかを解放して、残した index を応答の `in_use_indices` で知らせます。その SID を削除してから、もう一度実行してください。残した index は元の slot の所有のままなので、その slot に plugin を登録し直すと、新しい plugin がその aux を読み書きでき、その slot を action に持つ SID もその aux のまま新しい plugin で動きます。
+SID が参照している index は、どちらの経路でも解放できません。`vinbero plugin aux free` は参照している SID の prefix を示して `FailedPrecondition` を返します。`vinbero plugin aux purge` はその index を残し、ほかを解放して、残した index を応答の `in_use_indices` で知らせます。その SID を削除してから、もう一度実行してください。残した index は元の slot の所有のままなので、その slot に plugin を登録し直すと、新しい plugin がその aux を読み書きでき、その slot を action に持つ SID もその aux のまま新しい plugin で動きます。
 
 `PluginAuxPurge` は `sid_aux_map` の zero-write と allocator slot 解放、`aux_owner_map` のクリアを 1 RPC で行います。Phase 1d までは daemon 再起動まで回収されない問題がありましたが、Phase 2 ではオンライン回収が可能です。
 
@@ -493,11 +493,11 @@ XDP と TC (TCX) の program は bpf_link で attach します。
   - `pin_maps.path` を変えて起動すると、前の path の link は引き継がず、外しもしません。その device の attach は失敗するので、変える前に `graceful_restart` を無効にして一度起動するか、前の path の `links/` を消します
 - 別のプロセスが XDP を attach していると、attach は失敗します。`ip link set dev <iface> xdp off` で外してから起動します
 
-`vbctl device attach` で実行時に attach した device は `state.json` の `devices` に記録され、次の起動で attach し直されます。interface が消えている entry は起動を止めずに捨てます。詳細は [device_attach.md](device_attach.md) を参照してください。
+`vinbero device attach` で実行時に attach した device は `state.json` の `devices` に記録され、次の起動で attach し直されます。interface が消えている entry は起動を止めずに捨てます。詳細は [device_attach.md](device_attach.md) を参照してください。
 
 ## Plugin 登録
 
-`vinbero plugin register` で登録したカスタム BPF プラグインは、PROG_ARRAY (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) の slot に入ります。PROG_ARRAY は load ごとに作り直すので (pin しません)、新しい daemon の slot は空から始まります。
+`vinbero plugin register` で登録したカスタム BPF plugin は、PROG_ARRAY (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) の slot に入ります。PROG_ARRAY は load ごとに作り直すので (次の process が引き継ぐ形では pin しません。`graceful_restart` で load ごとに pin するのは、attach したまま残る前回の program のためです)、新しい daemon の slot は空から始まります。
 
 - 登録が成功すると、daemon は登録の内容 (map の種類、slot、プログラム名、ELF とその sha256) を state file と同じ directory の `xdp-plugins/<map の種類>-<slot>.json` に記録します (`pkg/server/plugin_record.go`)。同じ slot に登録し直すと記録も置き換わり、`plugin unregister` で消えます
 - 起動のたびに、記録した ELF を同じ slot に、RPC の登録と同じ経路 (検証、定数、共有 map との結び付け) で load し直します。device の attach、cplane plugin の restore、`graceful_restart` での program の差し替えのどれよりも前です。`graceful_restart` を有効にしていない起動でも同じです
@@ -533,7 +533,7 @@ Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete`
 
 ### `BPF_F_RDONLY_PROG` への移行
 
-control plane だけが書く map は `BPF_F_RDONLY_PROG` 付きで作ります ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))。この flag が無かった build が pin した map は、flags が違うので本来は引き継げません。vinberod は load の前に、pin dir の制御 map のうち 1 つでも違いがこの flag だけのものがあれば、pin されている制御 map をすべて作り直します。この build の flag で新しい map を作り、古い map の entry を写し、新しい map を古い pin の名前に rename で置き換えます (途中で止まっても、map ごとに古い pin か新しい pin のどちらかが残り、次の起動がもう一度すべてを作り直します)。作り直した map の名前は log に 1 行出ます (`recreated maps an earlier build pinned with BPF_F_RDONLY_PROG`)。容量など、flag 以外にも違いがある pin が 1 つでもあれば何も作り直さず、上の不一致として扱います。
+control plane だけが書く map は `BPF_F_RDONLY_PROG` 付きで作ります ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))。この flag が無かった build が pin した map は、flags が違うので本来は引き継げません。vinberod は load の前に、pin dir の制御 map のうち 1 つでも違いがこの flag だけのものがあれば、pin されている制御 map をすべて作り直します。この build の flag で新しい map を作り、古い map の entry を写し、新しい map を古い pin の名前に rename で置き換えます (途中で止まっても、map ごとに古い pin か新しい pin のどちらかが残り、次の起動がもう一度すべてを作り直します)。作り直した map の名前は log に 1 行出ます (`recreated maps an earlier build pinned with BPF_F_RDONLY_PROG`)。容量など、flag 以外にも違いがある pin が 1 つでもあれば何も作り直さず、上の不一致として扱います。
 
 flag の違う map だけでなくすべてを作り直すのは、`graceful_restart` での upgrade のためです。前回の program は持っている map で転送を続け、起動の最後に自分の program に差し替えた時点から新しい map を使います ([XDP program の attach](#xdp-program-の-attach))。前回の program は peer と owner (`bd_peer_map` と `bd_peer_owner_map`)、学習した FDB entry とそれが指す peer のように、いくつかの map を組で読みます。一部の map だけを作り直すと、この起動が書き換える map と前回のままの map が組になり、前回の program が食い違った状態で転送します。すべてを作り直せば、前回の program は前回の一揃いを、この起動は新しい一揃いを使います。前回の map を書くのは前回の program の FDB の学習だけで、差し替えまでに学習した MAC は差し替えた後にもう一度学習します (それまでは unknown unicast として flood します)。この起動で差し替えまでに書いた変更は、差し替えた時点で転送に効きます。
 
@@ -593,7 +593,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
    - `pin_maps: false`: **外部コントローラから全部再投入**
    - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP の applier が書いたエントリは起動時に消え (BGP を無効にした起動でも消えます)、経路を受信し直すと戻ります。`graceful_restart` を有効にして BGP を有効にした起動では、前回と同じ ASN の VPNv4 / VPNv6 / IPv6 unicast のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
    - L2 headend の回線、locator、Ethernet Segment、auto-advertise の service SID、および `--bgp-enabled` 時の local SR Policy・local MUP 経路・operator の BGP 広告は、どちらの場合も `state.json` から戻るので再投入は不要です
-6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します。新しい版の検査に反する plugin は load されず、slot が空のままになるので、log の warning を確かめてください ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-マップ))
+6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します。新しい版の検査に反する plugin は load されず、slot が空のままになるので、log の warning を確かめてください ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))
 7. トラフィック監視 (`vinbero stats show`, `stats slot show`) で正常性確認
 
 schema を変更したときは手順 3 の後に `rm -rf /sys/fs/bpf/vinbero/` を挟んでから再起動。

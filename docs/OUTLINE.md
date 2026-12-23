@@ -32,29 +32,29 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 
 ## Part 3: 拡張
 
-- [XDP プラグイン](docs/design/ja/plugin-sdk.md) | tail call のスロットにカスタム XDP プログラムを登録する
-- [コントロールプレーンプラグイン](docs/design/ja/cplane-plugin.md) | WASM module で稼働中の control plane を拡張する
-- [Plugin SDK](sdk/README.ja.md) | スロットの範囲、戻り値の規約、plugin aux、インストールとビルド
+- [XDP plugin](docs/design/ja/plugin-sdk.md) | tail call の slot にカスタム XDP プログラムを登録する
+- [control plane plugin](docs/design/ja/cplane-plugin.md) | WASM module で稼働中の control plane を拡張する
+- [Plugin SDK](sdk/README.ja.md) | slot の範囲、戻り値の規約、plugin aux、インストールとビルド
 - [Context route API](sdk/cplane-route-api.ja.md) | WASM plugin が経路を保持し、転送と広告を宣言する API
-- [Go のコントロールプレーンプラグイン SDK](sdk/go/cplane/README.ja.md) | 型付きの event と desired set、guest 用のパッケージ
+- [Go の control plane plugin SDK](sdk/go/cplane/README.ja.md) | 型付きの event と desired set、guest 用のパッケージ
 
-### XDP プラグインのサンプル
+### XDP plugin のサンプル
 
-- [パケットカウンタ](sdk/examples/plugin-counter/README.ja.md) | プラグインをビルドし、CLI から tail call のスロットに登録する
-- [L2 headend のカウンタ](sdk/examples/plugin-counter-l2/README.ja.md) | headend_l2 のスロットに登録する最小のプラグイン
+- [パケットカウンタ](sdk/examples/plugin-counter/README.ja.md) | plugin をビルドし、CLI から tail call の slot に登録する
+- [L2 headend のカウンタ](sdk/examples/plugin-counter-l2/README.ja.md) | headend_l2 の slot に登録する最小の plugin
 - [送信元 prefix の ACL](sdk/examples/plugin-acl-prefix/README.ja.md) | plugin aux で渡した prefix で外側 IPv6 の送信元を判定する
 - [IPv6 送信元の ACL](sdk/examples/simple-acl/README.ja.md) | userspace から入れた拒否リストで外側 IPv6 の送信元を落とす
-- [End をプラグインで書く](sdk/examples/plugin-end/README.ja.md) | 組み込みの End と同じ手順の endpoint プラグイン
-- [H.Encaps をプラグインで書く](sdk/examples/plugin-h-encaps/README.ja.md) | 組み込みの H.Encaps と同じ手順の headend_v4 プラグイン
-- [Split-Horizon フィルタ](sdk/examples/plugin-custom-sh/README.ja.md) | EVPN multi-homing の送信側で ESI を比べる headend L2 プラグイン
+- [End を plugin で書く](sdk/examples/plugin-end/README.ja.md) | 組み込みの End と同じ手順の endpoint plugin
+- [H.Encaps を plugin で書く](sdk/examples/plugin-h-encaps/README.ja.md) | 組み込みの H.Encaps と同じ手順の headend_v4 plugin
+- [Split-Horizon フィルタ](sdk/examples/plugin-custom-sh/README.ja.md) | EVPN multi-homing の送信側で ESI を比べる headend L2 plugin
 - [独自の endpoint behavior](sdk/examples/plugin-custom-behavior/README.ja.md) | custom-behavior の data plane 側
 - [送信元 prefix で受け付ける endpoint](sdk/examples/plugin-custom-cdplane-behavior/README.ja.md) | 許可した外側 IPv6 送信元だけを End.DT4 に渡す
-- [負の例: 読み取り専用 map への書き込み](sdk/examples/plugin-counter-evil/README.ja.md) | SDK が契約違反として拒否するプラグイン
+- [負の例: 読み取り専用 map への書き込み](sdk/examples/plugin-counter-evil/README.ja.md) | SDK が契約違反として拒否する plugin
 - [負の例: 共有 map の中身の宣言](sdk/examples/plugin-slot-evil/README.ja.md) | validator が拒否する ELF
 
-### コントロールプレーンプラグインのサンプル
+### control plane plugin のサンプル
 
-- [BGP observer](sdk/examples/cplane-bgp-observer/README.ja.md) | 受信した経路を GoBGP の型で読み、ログに出す読み取り専用のプラグイン
+- [BGP observer](sdk/examples/cplane-bgp-observer/README.ja.md) | 受信した経路を GoBGP の型で読み、ログに出す読み取り専用の plugin
 - [独自の endpoint behavior（control plane）](sdk/examples/cplane-custom-behavior/README.ja.md) | operator 独自の SRv6 endpoint behavior を control plane から動かす
 - [JSON で設定する Cplane と Dplane の behavior](sdk/examples/cplane-custom-cdplane-behavior/README.ja.md) | service SID の広告と、外側 IPv6 送信元のフィルタ
 - [IMET で条件付ける EVPN static MAC](sdk/examples/cplane-evpn-imet/README.ja.md) | RT3 IMET がある間だけ RT2 の static MAC を許可する
@@ -126,7 +126,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [Device の実行時 attach](examples/device-attach/README.ja.md) | attach と detach、再起動後の再 attach、bridge member の追加
 - [Graceful restart](examples/graceful-restart/README.ja.md) | 通信中に vinberod を再起動し、失われるものを数える
 
-### プラグインによる拡張
+### plugin による拡張
 
 - [独自の Cplane と Dplane の behavior](examples/custom-cdplane-behavior/README.ja.md) | BGP で広告したサービスの endpoint で外側 IPv6 送信元を判定する
 - [独自の BGP opaque family と parameterized SID](examples/custom-bgp-opaque/README.ja.md) | 2 台の PE が独自の MP-BGP family を交換する

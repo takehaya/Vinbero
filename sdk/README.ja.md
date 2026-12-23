@@ -45,9 +45,11 @@ plugin の範囲より下の index には、built-in の behavior (enum の値�
 | `headend_v6_progs`   | `headend_v6` | 0-15                  | 16-31     |
 | `headend_l2_progs`   | `headend_l2` | 0-15                  | 16-31     |
 
-L2 headend の dispatcher は、今のところ mode が H.Encaps.L2 か H.Encaps.L2.Red の entry でしか tail call しません。
+L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2.Red の circuit のフレームだけです。
 この判定は `src/headend/srv6_headend.h` の `headend_should_encaps_l2_any` にあります。
-このため `headend_l2` の slot に登録した plugin は、検証を通りますが、まだパケットは届きません。
+tail call の index には、encap 先に選んだ entry の mode を使います (`src/dispatch/l2_headend.c`)。
+このため dispatcher が `headend_l2` の slot に登録した plugin を呼ぶのは、mode にその slot の番号を指定した BD peer を経由するときだけです。
+宛先 MAC の FDB entry がその peer を指す unicast のフレームで呼ばれます。headend の plugin が tail call で渡すこともできます。
 
 ## 戻りの契約
 
@@ -185,7 +187,7 @@ SDK の well-known な typedef である `vinbero_mac_t`、`vinbero_ipv4_t`、`v
 ### 独立 aux のライフサイクル
 
 `vinbero plugin aux` の subcommand は、SID の作成とは別に aux の entry を管理します。
-各 entry は owner tag (`plugin:<map_type>:<slot>`) を持ち、その entry を確保した slot だけが操作できます。
+各 entry は owner tag (`plugin:v1:<map_type>:<slot>`) を持ち、その entry を確保した slot だけが操作できます。
 
 ```
 vinbero plugin aux alloc  --map-type endpoint --slot 32 --json '{...}'

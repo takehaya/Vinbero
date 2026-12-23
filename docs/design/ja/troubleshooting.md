@@ -11,13 +11,13 @@ settings:
   enable_stats: true
 ```
 
-起動後、グローバルカウンタとスロット別カウンタを確認します。
+起動後、グローバルカウンタと slot 別カウンタを確認します。
 
 ```bash
 # グローバル統計 (パケット数・バイト数)
 vinbero stats show
 
-# tail-call スロット別の実行回数 (endpoint / headend_v4 / headend_v6 / headend_l2 / service_return)
+# tail-call slot 別の実行回数 (endpoint / headend_v4 / headend_v6 / headend_l2 / service_return)
 vinbero stats slot show
 
 # カウンタのリセット (再現前後の差分確認用)
@@ -25,7 +25,7 @@ vinbero stats reset
 vinbero stats slot reset
 ```
 
-`stats show` の `DROP` や `PASS` が増えている場合は、以下の原因別カウンタでどの経路が発火したかを特定します。これらのグローバルカウンタとスロット別カウンタは、HTTP サーバの `GET /metrics` ([configuration.md](configuration.md)) からも Prometheus 形式 (`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`) で取得できます。
+`stats show` の `DROP` や `PASS` が増えている場合は、以下の原因別カウンタでどの経路が発火したかを特定します。これらのグローバルカウンタと slot 別カウンタは、HTTP サーバの `GET /metrics` ([configuration.md](configuration.md)) からも Prometheus 形式 (`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`) で取得できます。
 
 ## 2. 統計カウンタ一覧と対処
 
@@ -55,7 +55,7 @@ vinbero stats slot reset
 |---|---|---|
 | `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend および End.AS / End.AD 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
 | `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した | `ip -6 neigh show` でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
-| `ECMP_DEAD_DROP` | ECMP グループ参照エントリで生存パスが 0 本だった | `vinbero prober status` と BGP 経路の受信状態を確認する |
+| `ECMP_DEAD_DROP` | 自身の segment を持たず ECMP グループだけを参照するエントリで、グループを解決できなかった (`ecmp_group_map` にグループが無いか、path の slot が無い。生存パスが 0 本のときは drop せず全パスへ fail open する) | `vinbero prober status` と BGP 経路の受信状態を確認する |
 
 ### Decap / Adjacency / 機能別ドロップ
 
@@ -92,6 +92,6 @@ Vinbero のデータプレーンはホットパスの遅延と命令数を最小
 
 統計カウンタで「どのドロップ理由が増えているか」を絞り込んだあと、**実際のパケットヘッダや XDP / TC / カーネル関数ごとの返り値 (`XDP_DROP` / `XDP_PASS` / `XDP_REDIRECT`) をリアルタイムに追跡したい場合**は、専用の eBPF パケットトレーサである **[bpf-ninja](https://github.com/takehaya/bpf-ninja)** を併用してください。
 
-1. `vinbero stats show` と `vinbero stats slot show` で、増えているドロップ理由カウンタと実行スロットを特定する。
+1. `vinbero stats show` と `vinbero stats slot show` で、増えているドロップ理由カウンタと実行 slot を特定する。
 2. `bpf-ninja` を対象ノードで実行し、該当インターフェースや XDP / TC プログラム (`vinbero_main`、`tailcall_endpoint_*`、`tailcall_headend_*`、`vinbero_tc_ingress`) を通過するパケットのヘッダ内容と各フックの verdict をライブ観測する。
 3. 必要に応じて `vinbero stats reset` 後に最小限の再現パケットを流し、カウンタ増分と `bpf-ninja` のトレースを突き合わせる。

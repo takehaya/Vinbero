@@ -31,6 +31,7 @@ graph LR
 | [`evpn-multihoming`](scenarios/evpn-multihoming/README.ja.md) | Vinbero | SRv6 EVPN の multi-homing です。dual-homed の CE に対する RT4 (Ethernet Segment) と、RFC 8584 の DF election、split-horizon を確かめます。 |
 | [`cplane-plugin-2site`](scenarios/cplane-plugin-2site/README.ja.md) | Vinbero | operator 独自の SRv6 endpoint behavior を end to end で動かします。一方の node の control plane plugin が IANA の Private Use の codepoint を載せた経路を広告し、もう一方の node の plugin がその codepoint を claim して転送状態を宣言します。トラフィックは、plugin が置いたからこそ存在する転送状態を通ります。 |
 | [`mup-2site`](scenarios/mup-2site/README.ja.md) | Vinbero | SRv6 MUP (SAFI 85、`draft-mpmz-bess-mup-safi` / RFC 9433) です。MUP の controller が UE の session の状態を iBGP で signal し、GW/PE の node が SRv6 GTP の data plane を設定し、模擬した gNB/DN の endpoint が実際の GTP-U ⇄ SRv6 のトラフィックを流します。 |
+| [`mup-2site-multivrf`](scenarios/mup-2site-multivrf/README.ja.md) | Vinbero | MUP uplink の per-VRF スコープです。2 つの VPN が 1 台の Vinbero MUP-GW と 1 台の MUP-PE を共有し、N3 endpoint、TEID、UE と DN のアドレスまで同じにします。uplink のトラフィックを分けるのは、パケットが届いた GW の access interface だけです。 |
 
 ## ディレクトリ構成
 
@@ -53,11 +54,15 @@ examples/interop-clab/
     │   └── vinbero/{vinbero.yml,start.sh}
     ├── l3vpn-2site-auto/
     ├── l3vpn-2site-gr/
+    ├── usid-l3vpn-2site/
+    ├── ecmp-2site/
     ├── sr-policy-2site/
     ├── sr-policy-bgp-2site/
     ├── evpn-2site/
     ├── evpn-multihoming/
-    └── mup-2site/
+    ├── cplane-plugin-2site/
+    ├── mup-2site/
+    └── mup-2site-multivrf/
 ```
 
 `images/` は実装ごとに分けてあるので、将来の `images/srlinux/` もそのまま追加できます。

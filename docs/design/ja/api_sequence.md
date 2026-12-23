@@ -16,7 +16,7 @@
 - [GTP-U/SRv6 統合 (RFC 9433)](#gtp-usrv6-統合-rfc-9433)
 - [FDB 動的学習フロー](#fdb-動的学習フロー)
 - [FDB 静的エントリ管理](#fdb-静的エントリ管理)
-- [プラグイン拡張](#プラグイン拡張)
+- [plugin 拡張](#plugin-拡張)
 - [統計観測](#統計観測)
 - [エラーハンドリングとBulk操作](#エラーハンドリングとbulk操作)
 - [リソース削除](#リソース削除)
@@ -42,16 +42,16 @@ sequenceDiagram
 
     Note over Op,R3: Phase 2: SID登録
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128", action: End.DT2,<br/>bd_id: 100, bridge_name: "br100"}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DT2,<br/>bd_id: 100, bridge_name: "br100"}
     R3-->>R3: bridge_name → ifindex解決 → BPF map書き込み
     R3-->>Op: Created
 
     Note over Op,R3: Phase 3: Headend L2 設定（両端）
 
-    Op->>R1: HeadendL2Create<br/>{vlan: 100, if: "eth0",<br/>segments: ["fc00:2::1","fc00:3::3"], bd_id: 100}
+    Op->>R1: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth0",<br/>segments: ["fc00:2::1","fc00:3::3"], bd_id: 100}
     R1-->>Op: Created
 
-    Op->>R3: HeadendL2Create<br/>{vlan: 100, if: "eth1",<br/>segments: ["fc00:2::2","fc00:1::2"], bd_id: 100}
+    Op->>R3: HeadendL2Create<br/>{vlan_id: 100, interface_name: "eth1",<br/>segments: ["fc00:2::2","fc00:1::2"], bd_id: 100}
     R3-->>Op: Created
 
     Note over Op,R3: Phase 4: リモートPE登録（両端）
@@ -79,21 +79,21 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: Endpoint SID登録（受信側）
 
-    Op->>R1: SidFunctionCreate<br/>{prefix: "fc00:1::2/128", action: End.DX2,<br/>oif: 5}
+    Op->>R1: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::2/128", action: End.DX2,<br/>oif: 5}
     R1-->>R1: oif(ifindex) → aux map書き込み
     R1-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128", action: End.DX2,<br/>oif: 3}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2,<br/>oif: 3}
     R3-->>R3: oif(ifindex) → aux map書き込み
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: Headend L2 設定（両端, bd_id=0）
 
-    Op->>R1: HeadendL2Create<br/>{vlan: 0, if: "eth0", bd_id: 0,<br/>segments: ["fc00:2::1","fc00:3::3"]}
+    Op->>R1: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth0", bd_id: 0,<br/>segments: ["fc00:2::1","fc00:3::3"]}
     R1-->>R1: interface_name → ifindex解決 → BPF map書き込み
     R1-->>Op: Created
 
-    Op->>R3: HeadendL2Create<br/>{vlan: 0, if: "eth1", bd_id: 0,<br/>segments: ["fc00:2::2","fc00:1::2"]}
+    Op->>R3: HeadendL2Create<br/>{vlan_id: 0, interface_name: "eth1", bd_id: 0,<br/>segments: ["fc00:2::2","fc00:1::2"]}
     R3-->>Op: Created
 
     Note over Op,R3: P2P L2VPN Ready（MAC学習なし, BUMフラッディングなし）
@@ -123,7 +123,7 @@ sequenceDiagram
 
     Note over Op,R3: Phase 2: SID登録
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128",<br/>action: End.DT4, vrf_name: "vrf100"}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128",<br/>action: End.DT4, vrf_name: "vrf100"}
     R3-->>R3: vrf_name → ifindex解決 → BPF map書き込み
     R3-->>Op: Created
 
@@ -150,7 +150,7 @@ sequenceDiagram
 
     Op->>VB: LocatorCreate<br/>{name: LOC1, prefix: fd00:100::/48}
     VB-->>Op: Created
-    Op->>VB: SidFunctionCreate<br/>{prefix: fd00:100:0:1::/128,<br/>action: End.DT4, vrf_name: vrf-cust}
+    Op->>VB: SidFunctionCreate<br/>{trigger_prefix: fd00:100:0:1::/128,<br/>action: End.DT4, vrf_name: vrf-cust}
     VB-->>Op: Created
 
     Note over Op,FRR: Phase 2: iBGP 確立 (VPNv4/VPNv6)
@@ -160,7 +160,7 @@ sequenceDiagram
 
     Note over Op,FRR: Phase 3: ローカル顧客経路を広報
 
-    Op->>VB: BgpAdvertiseVpn<br/>{prefix: 10.1.0.0/24, rd, rts,<br/>sid: fd00:100:0:1::, next_hop: lo}
+    Op->>VB: BgpAdvertiseVpn<br/>{family: vpnv4, prefix: 10.1.0.0/24, rd, route_targets,<br/>srv6_sid: fd00:100:0:1::, next_hop}
     VB->>FRR: UPDATE (VPNv4 NLRI + PrefixSID + RT)
 
     Note over Op,FRR: Phase 4: リモート経路を受信 → データプレーン反映
@@ -264,7 +264,7 @@ sequenceDiagram
     V-->>V: prefix パース → segments パース → BPF headend_v4_map 書き込み
     V-->>Op: Created [{trigger_prefix: "10.0.0.0/24"}]
 
-    Note over Op,V: H.Encaps.Red: Reduced SRH（最終セグメントをDAに設定しSRH短縮）
+    Note over Op,V: H.Encaps.Red: Reduced SRH（先頭セグメントを DA に設定し SRH から省略）
 
     Op->>V: Headendv4Create<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
     V-->>Op: Created
@@ -272,10 +272,10 @@ sequenceDiagram
     Note over Op,V: 確認
 
     Op->>V: Headendv4List
-    V-->>Op: [{mode: H.Encaps, prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, prefix: "10.1.0.0/24"}]
+    V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
 ```
 
-`mode` は、その map の PROG_ARRAY に built-in の program がある値と、plugin のスロットだけを受け付けます。スロットに plugin が登録されているかは検査しないので、登録するまでパケットは encap されずに kernel へ進みます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin のスロット (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` は他の node から届く IPv6 のユニキャストアドレスに限り、IPv4、IPv4-mapped、loopback、link-local、multicast のアドレスと空の segment を拒否します。`src_addr` も、packet の送信元に書く mode では同じ検査をします。H.Insert と H.Insert.Red は packet の送信元を残し、F-TEID の mode は session の送信元を使うので、`src_addr` を packet に書かず、アドレスとして読めることだけを検査します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin のスロットは segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
+`mode` は、その map の PROG_ARRAY に built-in の program がある値と、plugin の slot だけを受け付けます。slot に plugin が登録されているかは検査しないので、登録するまでパケットは encap されずに kernel へ進みます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin の slot (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` は他の node から届く IPv6 のユニキャストアドレスに限り、IPv4、IPv4-mapped、loopback、link-local、multicast のアドレスと空の segment を拒否します。`src_addr` も、packet の送信元に書く mode では同じ検査をします。H.Insert と H.Insert.Red は packet の送信元を残し、F-TEID の mode は session の送信元を使うので、`src_addr` を packet に書かず、アドレスとして読めることだけを検査します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin の slot は segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
 
 headend の entry は `{vrf_id, prefix}` で区別されます。`vrf_name` を省略した要求は、List と Flush を含めて global VRF (vrf_id 0) の entry を扱い、全 VRF は `all_vrfs` で指定します。名前を指定するとその VRF の entry になり、存在しない VRF は拒否します (VRF は作りません)。data plane はパケットを入口の AC の VRF の entry で引きます ([vrf.md](vrf.md#headend-entry-の-vrf))。
 
@@ -289,16 +289,16 @@ sequenceDiagram
     V-->>Op: Created [{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
 
     Op->>V: Headendv4Create<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-x", ...}
-    V-->>Op: errors: [{prefix: "10.0.0.0/24", reason: "unknown VRF \"tenant-x\""}]
+    V-->>Op: errors: [{trigger_prefix: "10.0.0.0/24", reason: "unknown VRF \"tenant-x\""}]
 
     Op->>V: Headendv4List {}
-    V-->>Op: [{prefix: "10.0.0.0/24"}] (global VRF)
+    V-->>Op: [{trigger_prefix: "10.0.0.0/24"}] (global VRF)
 
     Op->>V: Headendv4List {all_vrfs: true}
-    V-->>Op: [{prefix: "10.0.0.0/24"},<br/>{prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
+    V-->>Op: [{trigger_prefix: "10.0.0.0/24"},<br/>{trigger_prefix: "10.0.0.0/24", vrf_name: "tenant-a", vrf_id: 3}]
 
     Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24"], vrf_name: "tenant-a"}
-    V-->>Op: {deleted: ["10.0.0.0/24"]} (global VRF の entry は残る)
+    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"]} (global VRF の entry は残る)
 ```
 
 ---
@@ -326,7 +326,7 @@ sequenceDiagram
     Note over Op,V: 特定エントリの取得
 
     Op->>V: Headendv6Get<br/>{trigger_prefix: "2001:db8::/32"}
-    V-->>Op: {mode: H.Insert, prefix: "2001:db8::/32",<br/>segments: ["fc00:2::1","fc00:3::3"]}
+    V-->>Op: {mode: H.Insert, trigger_prefix: "2001:db8::/32",<br/>segments: ["fc00:2::1","fc00:3::3"]}
 ```
 
 ---
@@ -343,11 +343,11 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: Endpoint SID登録
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::10/128", action: End.DX4}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
     R3-->>R3: BPF sid_function_map 書き込み
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: Headend ルール設定
@@ -377,13 +377,13 @@ sequenceDiagram
 
     Note over Op,V: 基本的な End.X
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
     V-->>V: nexthop パース → aux map (nexthop variant) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: Flavor付き End.X（PSP: Penultimate Segment Pop）
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
     V-->>V: flavor フラグ設定 → BPF map書き込み
     V-->>Op: Created
 
@@ -411,13 +411,13 @@ sequenceDiagram
 
     Note over Op,V: End.B6.Encaps: 新しい外部IPv6+SRHでカプセル化
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:2::b6/128",<br/>action: End.B6.Encaps,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Encaps}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b6/128",<br/>action: End.B6.Encaps,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Encaps}
     V-->>V: policy entry (HeadendEntry) 構築<br/>→ aux map (b6_policy variant) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
     V-->>Op: Created
 
-    Note over Op,V: End.B6 (Insert): 既存SRHに新しいセグメントリストを挿入
+    Note over Op,V: End.B6 (Insert): 既存 SRH の前に新しい SRH を挿入
 
-    Op->>V: SidFunctionCreate<br/>{prefix: "fc00:2::b7/128",<br/>action: End.B6,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Insert}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b7/128",<br/>action: End.B6,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Insert}
     V-->>Op: Created
 
     Note over Op,V: パケットフロー
@@ -447,19 +447,19 @@ sequenceDiagram
 
     Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
     GW-->>GW: aux map (gtp6d variant) 書き込み
     GW-->>Op: Created
 
     Note over Op,GW: Downlink: SRv6 → GTP-U/IPv6 (End.M.GTP6.E)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1:6e::/64",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:6e::/64",<br/>action: End.M.GTP6.E,<br/>src_addr: "fc00:1::1",<br/>dst_addr: "fc00:3::1",<br/>args_offset: 8}
     GW-->>GW: aux map (gtp6e variant) 書き込み
     GW-->>Op: Created
 
     Note over Op,GW: Downlink: SRv6 → GTP-U/IPv4 (End.M.GTP4.E)
 
-    Op->>GW: SidFunctionCreate<br/>{prefix: "fc00:1:4e::/56",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 7}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1:4e::/56",<br/>action: End.M.GTP4.E,<br/>gtp_v4_src_addr: "10.0.0.1",<br/>args_offset: 7}
     GW-->>GW: aux map (gtp4e variant) 書き込み
     GW-->>Op: Created
 
@@ -549,9 +549,9 @@ sequenceDiagram
 
 ---
 
-## プラグイン拡張
+## plugin 拡張
 
-XDPデータプレーンのtail call dispatchを利用して、ユーザー定義のBPFプラグインを動的に登録する。
+XDPデータプレーンのtail call dispatchを利用して、ユーザー定義のBPF plugin を動的に登録する。
 
 ```mermaid
 sequenceDiagram
@@ -559,11 +559,11 @@ sequenceDiagram
     participant V as Vinbero
     participant PA as PROG_ARRAY (BPF map)
 
-    Note over Op,PA: プラグインの登録
+    Note over Op,PA: plugin の登録
 
     Op->>V: PluginRegister<br/>{map_type: "endpoint", index: 32,<br/>bpf_elf: <compiled_elf_bytes>,<br/>program: "my_counter"}
     V-->>V: ELF パース → プログラム検証
-    V-->>V: tailcall_epilogue 呼び出し確認
+    V-->>V: tailcall_epilogue 呼び出しか bpf_tail_call を確認
     V-->>V: 共有map置換 (tailcall_ctx_map, stats_map等)
     V-->>V: BPFプログラムロード
     V->>PA: PROG_ARRAY[32] = loaded_program_fd
@@ -572,23 +572,24 @@ sequenceDiagram
     Note over Op,PA: パケット処理フロー
     Note right of PA: XDP main → action判定 → tail_call(PROG_ARRAY, 32)<br/>→ my_counter実行 → tailcall_epilogue()
 
-    Note over Op,PA: プラグインの解除
+    Note over Op,PA: plugin の解除
 
     Op->>V: PluginUnregister<br/>{map_type: "endpoint", index: 32}
     V->>PA: PROG_ARRAY[32] を削除
     V-->>Op: Unregistered
 ```
 
-**スロット範囲:**
-- endpoint: 32-63（SID endpoint処理後のフック）
-- headend_v4: 16-31（IPv4 headend処理後のフック）
-- headend_v6: 16-31（IPv6 headend処理後のフック）
+**slot 範囲:**
+- endpoint: 32-63（SID の action で選ぶ dispatch 先）
+- headend_v4: 16-31（IPv4 headend の mode で選ぶ dispatch 先）
+- headend_v6: 16-31（IPv6 headend の mode で選ぶ dispatch 先）
+- headend_l2: 16-31（BD peer の mode で選ぶ dispatch 先）
 
-**プラグイン実装の制約:** `tailcall_epilogue()` を必ず呼び出すこと（共有mapから次のプログラムへchain可能にする契約）
+**plugin 実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録した slot と同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡すこと（登録時にサーバが検査しますが、簡単な静的検査なので素の return を見逃すことがあります。[plugin-sdk.md](plugin-sdk.md#戻りの契約)）
 
-### プラグイン aux (SID 単位の設定値)
+### plugin aux (SID 単位の設定値)
 
-プラグイン作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLUGIN_AUX_TYPE` マクロでアンカーすると BTF に型が残る。サーバは SID 作成時に JSON を BTF 経由で bytes に encode し、`sid_aux_entry.plugin_raw` に書き込む。
+plugin 作者が C で `struct <program>_aux { ... };` を宣言し `VINBERO_PLUGIN_AUX_TYPE` マクロでアンカーすると BTF に型が残る。サーバは SID 作成時に JSON を BTF 経由で bytes に encode し、`sid_aux_entry.plugin_raw` に書き込む。
 
 ```mermaid
 sequenceDiagram
@@ -597,11 +598,11 @@ sequenceDiagram
     participant PS as PluginServer (registry)
     participant AM as sid_aux_map
 
-    Op->>V: PluginRegister {bpf_elf, program: "my_plugin"}
+    Op->>V: PluginRegister {map_type: "endpoint", index: 32,<br/>bpf_elf, program: "my_plugin"}
     V-->>PS: spec.Types.TypeByName("my_plugin_aux") を保存
     V-->>Op: Registered
 
-    Op->>V: SidFunctionCreate<br/>{action: 32, plugin_aux_json: '{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}'}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::100/128", action: 32,<br/>plugin_aux_json: '{"limit": 100, "src_mac": "aa:bb:cc:dd:ee:ff"}'}
     V->>PS: AuxType(slot=32) → *btf.Struct
     V-->>V: BTF walk → bytes (256B 以内)
     V->>AM: sid_aux_map[idx] = bytes (plugin_raw variant)
@@ -648,32 +649,32 @@ sequenceDiagram
 
     Note over Op,V: Bulk Create（部分成功）
 
-    Op->>V: Headendv4Create<br/>{headendv4s: [<br/>  {prefix: "10.0.0.0/24", ...},<br/>  {prefix: "INVALID", ...},<br/>  {prefix: "10.2.0.0/24", ...}<br/>]}
+    Op->>V: Headendv4Create<br/>{headendv4s: [<br/>  {trigger_prefix: "10.0.0.0/24", ...},<br/>  {trigger_prefix: "INVALID", ...},<br/>  {trigger_prefix: "10.2.0.0/24", ...}<br/>]}
     V-->>V: 10.0.0.0/24 → 成功
     V-->>V: INVALID → パースエラー（スキップして継続）
     V-->>V: 10.2.0.0/24 → 成功
-    V-->>Op: {created: ["10.0.0.0/24","10.2.0.0/24"],<br/>errors: [{prefix: "INVALID", reason: "parse error"}]}
+    V-->>Op: {created: [{trigger_prefix: "10.0.0.0/24", ...},<br/>{trigger_prefix: "10.2.0.0/24", ...}],<br/>errors: [{trigger_prefix: "INVALID", reason: "parse error"}]}
 
     Note over Op,V: Bulk Delete（部分成功）
 
     Op->>V: Headendv4Delete<br/>{trigger_prefixes: ["10.0.0.0/24","10.99.0.0/24"]}
     V-->>V: 10.0.0.0/24 → 成功
     V-->>V: 10.99.0.0/24 → key not found
-    V-->>Op: {deleted: ["10.0.0.0/24"],<br/>errors: [{prefix: "10.99.0.0/24", reason: "not found"}]}
+    V-->>Op: {deleted_trigger_prefixes: ["10.0.0.0/24"],<br/>errors: [{trigger_prefix: "10.99.0.0/24", reason: "not found"}]}
 
     Note over Op,V: リソース参照チェック（削除ブロック）
 
     Op->>V: VrfDelete {names: ["vrf100"]}
     V-->>V: SID map全走査: "fc00:3::3/128" が vrf100 を参照中
-    V-->>Op: {errors: [{prefix: "vrf100",<br/>reason: "VRF is referenced by SID fc00:3::3/128"}]}
+    V-->>Op: {errors: [{trigger_prefix: "vrf100",<br/>reason: "VRF is referenced by SID fc00:3::3/128"}]}
 
     Op->>V: VrfDelete {names: ["tenant-a"]}
     V-->>V: headend map走査: tenant-a の vrf_id に entry が残っている
-    V-->>Op: {errors: [{prefix: "tenant-a",<br/>reason: "headend entries remain in this VRF: 1 of the operator (headend-v4 / headend-v6 delete or flush --vrf tenant-a)"}]}
+    V-->>Op: {errors: [{trigger_prefix: "tenant-a",<br/>reason: "headend entries remain in this VRF: 1 of the operator (headend-v4 / headend-v6 delete or flush --vrf tenant-a)"}]}
 
-    Op->>V: BridgeDelete {names: ["br100"]}
+    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
     V-->>V: SID aux map走査: "fc00:3::3/128" が br100 を参照中
-    V-->>Op: {errors: [{prefix: "br100",<br/>reason: "bridge is referenced by SID fc00:3::3/128"}]}
+    V-->>Op: FailedPrecondition:<br/>"bridge is referenced by SID fc00:3::3/128"
 ```
 
 VrfDelete は SID 参照のほかにも、ingress AC の残存と vrf-bgp binding の存在で拒否します。先に `VrfAcRemove` / `VrfBgpUnbind` で外してから削除します ([vrf.md](vrf.md) の lifecycle を参照)。
@@ -699,17 +700,17 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: VLANテーブル作成
 
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 100, interface: "eth1"}
-    R3-->>R3: interface → ifindex解決 → BPF dx2v_map書き込み
+    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 100, interface_name: "eth1"}
+    R3-->>R3: interface_name → ifindex解決 → BPF dx2v_map書き込み
     R3-->>Op: Created
 
-    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 200, interface: "eth2"}
-    R3-->>R3: interface → ifindex解決 → BPF dx2v_map書き込み
+    Op->>R3: VlanTableCreate<br/>{table_id: 1, vlan_id: 200, interface_name: "eth2"}
+    R3-->>R3: interface_name → ifindex解決 → BPF dx2v_map書き込み
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: SID登録
 
-    Op->>R3: SidFunctionCreate<br/>{prefix: "fc00:3::3/128", action: End.DX2V,<br/>table_id: 1}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::3/128", action: End.DX2V,<br/>table_id: 1}
     R3-->>R3: BPF sid_function_map + sid_aux_map書き込み
     R3-->>Op: Created
 
@@ -730,13 +731,13 @@ sequenceDiagram
     Op->>V: BdPeerDelete {bd_ids: [100]}
     V-->>Op: Deleted
 
-    Op->>V: HeadendL2Delete {interface: "eth0", vlan: 100}
+    Op->>V: HeadendL2Delete {targets: [{interface_name: "eth0", vlan_id: 100}]}
     V-->>Op: Deleted
 
-    Op->>V: SidFunctionDelete {prefix: "fc00:3::3/128"}
+    Op->>V: SidFunctionDelete {trigger_prefixes: ["fc00:3::3/128"]}
     V-->>Op: Deleted
 
-    Op->>V: BridgeDelete {names: ["br100"]}
+    Op->>V: VrfBridgeDetach {vrf_name: "evi-100"}
     V-->>V: SID参照チェック → なし → OK
     V-->>V: FDBWatcher解除 + netlink: bridge削除
     V-->>Op: Deleted
@@ -744,7 +745,7 @@ sequenceDiagram
 
 ### 一括削除 (Flush)
 
-各制御リソース service に `*Flush` RPC があり、対象マップを一括でクリアする。サーバ側は List → iterate → 1 件ずつ Delete (BPF map iterator 中の mutation を避けるため 2 フェーズ) で実行、`deleted_count` を返す。
+各制御リソース service に `*Flush` RPC があり、対象 map を一括でクリアする。サーバ側は List → iterate → 1 件ずつ Delete (BPF map iterator 中の mutation を避けるため 2 フェーズ) で実行、`deleted_count` を返す。
 
 ```mermaid
 sequenceDiagram
@@ -755,8 +756,8 @@ sequenceDiagram
     Op->>V: SidFunctionFlush {}
     V->>BPF: ListSidFunctions → keys[]
     loop 各 key
-        V->>BPF: DeleteSidFunction(key)
-        V-->>V: auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+        V->>BPF: RemoveSidFunction(key, OwnerRPC)<br/>(BGP や plugin が所有する SID は残す)
+        V-->>V: 削除できた SID の built-in aux だけ:<br/>auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
     end
     V-->>Op: {deleted_count: N}
 ```
@@ -767,7 +768,7 @@ partial flush 対応: `FdbFlush` は `bd_id` / `keep_static` で、`BdPeerFlush`
 
 ## 再起動時のReconcile
 
-`state.json` からは Network Resource (Bridge / VRF) を netlink で復元する。`settings.pin_maps.enabled` を有効にしていると、制御 BPF マップ自体も `/sys/fs/bpf/<path>/` から再利用されるので SID / Headend / FDB / BD peer 等のエントリも一緒に引き継がれる。
+`state.json` からは Network Resource (Bridge / VRF) を netlink で復元する。`settings.pin_maps.enabled` を有効にしていると、制御 BPF map 自体も `/sys/fs/bpf/<path>/` から再利用されるので SID / Headend / FDB / BD peer 等のエントリも一緒に引き継がれる。
 
 ```mermaid
 sequenceDiagram
@@ -795,7 +796,7 @@ sequenceDiagram
 
     opt pin_maps.enabled
         V->>P: 既存 map を open-or-create (PinByName)
-        P-->>V: 9 control-state maps (SID/Headend/FDB/...)
+        P-->>V: 25 control-state maps (SID/Headend/FDB/...)
         V-->>V: RecoverAuxIndices (allocator 状態を復元)
     end
 ```

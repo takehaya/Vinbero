@@ -12,7 +12,7 @@ mode が 2 つあります。
 ## 構成
 
 - binary は `cmd/vinbero-cni`、実装は `pkg/cni` です。CNI 1.0 (0.3.1 / 0.4.0 も可) の ADD / DEL / CHECK を実装します
-- node 上の作業は binary 自身が netlink で行い、data plane と BGP の操作は同じ node の vinberod に Connect RPC で頼みます。経路は `vbctl` と同じです。CNI 用の常駐 daemon はありません
+- node 上の作業は binary 自身が netlink で行い、data plane と BGP の操作は同じ node の vinberod に Connect RPC で頼みます。経路は `vinbero` と同じです。CNI 用の常駐 daemon はありません
 - IPAM は network configuration の `ipam` に書いた IPAM plugin (host-local、whereabouts など) に委譲します
 - NetworkAttachmentDefinition (以下 NAD) 1 つが VRF 1 つに対応します
 
@@ -207,7 +207,7 @@ bgp:
 
 vinberod は `--bgp-enabled` を付けて起動します。付けないと `bgp` の設定があっても BGP は動きません。`listen_port` の既定値 `-1` では TCP の listen をしないので、node どうしの iBGP には例のように `179` を指定します。`router_id`、`next_hop`、locator の `prefix` は node ごとに変えます。
 
-network configuration から作った binding は state file に保存され、daemon の再起動後も同じ内容で戻ります ([persistence.md](persistence.md#vrf-の-bgp-binding))。config で宣言した binding も再起動後に残り、どちらでも VRF table に残っている /32 は再び広告されます。host veth の attach と、plugin が足した AC も state file から戻ります。vinberod が止まっている間に veth が消えた分は、戻さずに外します。network configuration の `locator` は config の `bgp.locators` で宣言するか、`vbctl locator create` で登録します。API で登録した locator も state file に保存され、再起動では binding より前に戻るので、それを使う binding は再起動の後もそのまま広告されます ([persistence.md](persistence.md#locator))。VRF と binding と locator を config で宣言しておくと、node の設定が config だけで分かります。
+network configuration から作った binding は state file に保存され、daemon の再起動後も同じ内容で戻ります ([persistence.md](persistence.md#vrf-の-bgp-binding))。config で宣言した binding も再起動後に残り、どちらでも VRF table に残っている /32 は再び広告されます。host veth の attach と、plugin が足した AC も state file から戻ります。vinberod が止まっている間に veth が消えた分は、戻さずに外します。network configuration の `locator` は config の `bgp.locators` で宣言するか、`vinbero locator create` で登録します。API で登録した locator も state file に保存され、再起動では binding より前に戻るので、それを使う binding は再起動の後もそのまま広告されます ([persistence.md](persistence.md#locator))。VRF と binding と locator を config で宣言しておくと、node の設定が config だけで分かります。
 
 ```yaml
 vrfs:
@@ -321,7 +321,7 @@ L2 mode (`mode: l2`) は pod を EVPN の bridge domain に接続します。hos
 
 ### bridge domain の所有
 
-bridge domain (bridge device と `bd_id`) は node の vinberod config で事前に宣言します (`vrfs.entries[].bridge`)。plugin は bridge domain を作りも壊しもせず、最後の pod が消えても残します。そのため、1 つの network に参加する node の数は、pod の有無ではなく「その bridge domain を宣言した node の数」で数えます。bridge domain を宣言した各 node は、ほかの node の flood スロットを 1 つずつ使います (1 つの bridge domain に remote PE 32 台、計 33 node。[bum_mode.md](bum_mode.md))。参加しない node では宣言しないでください。
+bridge domain (bridge device と `bd_id`) は node の vinberod config で事前に宣言します (`vrfs.entries[].bridge`)。plugin は bridge domain を作りも壊しもせず、最後の pod が消えても残します。そのため、1 つの network に参加する node の数は、pod の有無ではなく「その bridge domain を宣言した node の数」で数えます。bridge domain を宣言した各 node は、ほかの node の flood slot を 1 つずつ使います (1 つの bridge domain に remote PE 32 台、計 33 node。[bum_mode.md](bum_mode.md))。参加しない node では宣言しないでください。
 
 ### network configuration
 
@@ -412,7 +412,7 @@ CHECK は記録、IPAM CHECK、pod の on-link アドレス (`txChecksumOffload`
 
 daemon を再起動しても、bridge facet と member、binding、VRF の vrf_id、実行時 AC、L2 回線は state file から戻り、BGP から RT2/RT3/FDB/peer を受け直します。再起動した daemon は、CNI を呼び直さずに既存の L2 pod を転送します ([persistence.md](persistence.md))。
 
-ADD の成功は、全 remote PE がこの node を受け入れたことを意味しません。bridge domain が flood の上限 (remote PE 32 台) に達した node や、remote peer を入れられなかった node があると、あふれた相手には届きません。daemon の log に `maximum number of peers` が出ます。operator は `vbctl bd-peer list --bd-id N` と daemon の log で、参加 node 数と peer を確認します。
+ADD の成功は、全 remote PE がこの node を受け入れたことを意味しません。bridge domain が flood の上限 (remote PE 32 台) に達した node や、remote peer を入れられなかった node があると、あふれた相手には届きません。daemon の log に `maximum number of peers` が出ます。operator は `vinbero bd-peer list --bd-id N` と daemon の log で、参加 node 数と peer を確認します。
 
 ## pod の TX checksum offload
 
@@ -454,7 +454,7 @@ veth は TX checksum offload を持ちます。そのため、設定を変えな
 - [srv6_bgp.md](srv6_bgp.md): VPNv4 の auto-advertise
 - [fdb_vrf.md](fdb_vrf.md): End.DT2 / bridge domain のデータプレーン (L2 mode)
 - [bridge_domain.md](bridge_domain.md): bridge domain と MAC 学習
-- [bum_mode.md](bum_mode.md): BUM の複製と flood スロット
+- [bum_mode.md](bum_mode.md): BUM の複製と flood slot
 - [persistence.md](persistence.md): 再起動で残るもの
 - [examples/cni-l3](../../../examples/cni-l3/): L3 mode の 2 PE E2E
 - [examples/cni-l2](../../../examples/cni-l2/): L2 mode の 2 PE E2E

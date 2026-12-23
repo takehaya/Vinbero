@@ -93,7 +93,7 @@ go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_E
 `WireLifecycle` は自前の veth pair に generic XDP を attach し、各状態で識別できるパケットを 1 つ、1 秒の capture の窓で確認します。
 陽性の capture には、期待する IPv6 と SRH のヘッダと、元の Ethernet frame の全体が含まれていなければなりません。
 陰性の capture では、その窓の中に識別できる encapsulation が 1 つも無いことを求めます。
-経路、neighbor、転送の設定、interface は、テストの namespace の中に閉じています。
+経路、neighbour、転送の設定、interface は、テストの namespace の中に閉じています。
 このテストは置き換えの間にトラフィックを送らず、BGP の session も確立しません。
 リモートでの decapsulation、EVPN 全般の相互運用性、損失の無い切り替えも検証しません。
 kernel 6.1 の CI job は、test-run の版を既存の BPF のロード検査とは別に実行します。

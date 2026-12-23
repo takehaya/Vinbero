@@ -4,13 +4,13 @@
 
 このドキュメントは、headend の転送先を複数 path に分散する ECMP path group のデータプレーン設計を説明します。headend map の entry は 1 つの segment list しか持てません。同一 VPN prefix を複数の PE が広告したとき、entry が ECMP path group を指すことで、最大 8 path の weighted な集合に分散します。あわせて userspace の prober が path 単位の生死を 1 word の書き込みで反映できる仕組みを用意します。
 
-この文書が対象にするのはデータプレーン (eBPF マップと XDP の選択ロジック、`pkg/bpf` の API) と、その上に載る BGP からの path 集約、EVPN aliasing、そして path 単位の生死を検知する prober です。
+この文書が対象にするのはデータプレーン (eBPF map と XDP の選択ロジック、`pkg/bpf` の API) と、その上に載る BGP からの path 集約、EVPN aliasing、そして path 単位の生死を検知する prober です。
 
-## マップ構成
+## map 構成
 
-group の定義は 3 つのマップに分かれます。書き手ごとにマップを分けることで、それぞれの更新が atomic な value 差し替えになります。
+group の定義は 3 つの map に分かれます。書き手ごとに map を分けることで、それぞれの更新が atomic な value 差し替えになります。
 
-| マップ | キー | 値 | writer |
+| map | キー | 値 | writer |
 |------|------|------|------|
 | ecmp_group_map | group_id (u32) | num_paths + weight[8] | control plane |
 | ecmp_path_map | {group_id, path_index} | headend_entry (path 1 本の完全な encap 定義) | control plane |
@@ -33,7 +33,7 @@ group の解決は `ecmp_resolve_headend` に集約しています。group が�
 
 同じ PE ペア間の encap トラフィックは outer の {src, dst} が全フローで同一になるため、underlay の途中ノードの ECMP が 1 本の経路に張り付きます。これを避けるため、dispatcher が計算した inner flow hash を RFC 6437 に従って outer IPv6 の flow label (20 bit) に書き込みます。Linux の IPv6 multipath hash は既定で flow label を含むので、途中ノードは設定なしで分散します。
 
-flow hash は group の有無に関わらず headend を通る全パケットで計算し、H.Encaps 系と GTP 系の headend が `headend_ctx_flow_label` を通して flow label に反映します。GTP 系は TEID も混ぜます。GTP-U の port が固定の運用では outer 5-tuple が eNB と UPF のペアごとに 1 つの定数になり per-session の entropy が消えるためです。L2 headend (H.Encaps.L2) と TC の BUM 複製は hash を計算しないため label 0 のままです。hash が非ゼロなら label も必ず非ゼロになるよう折り畳むので、ラベル付きフローと未ラベルフローを途中ノードが混同することはありません。
+flow hash は group の有無に関わらず headend を通る全パケットで計算し、H.Encaps 系と GTP 系の headend が `headend_ctx_flow_label` を通して flow label に反映します。GTP 系は TEID も混ぜます。GTP-U の port が固定の運用では outer 5-tuple が eNB と UPF のペアごとに 1 つの定数になり per-session の entropy が消えるためです。TC の BUM 複製は hash を計算しないため label 0 のままです。hash が非ゼロなら label も必ず非ゼロになるよう折り畳むので、ラベル付きフローと未ラベルフローを途中ノードが混同することはありません。
 
 service programming の復路も同じ理由で label を持ちます。End.AS と End.AD の復路は proxy circuit の outer が {src, dst} 固定なので、`ecmp_flow_hash_l3` で inner flow から hash を再導出して label に載せます。End.AM の復路はパケット自身の outer header をそのまま転送するため再導出しません。Ethernet circuit は inner が L2 フレームで hash を計算しないため label 0 のままです。詳細は [service programming](service_programming.md) を参照してください。
 
@@ -43,7 +43,7 @@ service programming の復路も同じ理由で label を持ちます。End.AS �
 
 double buffer は使わず、書き込み順序の規約で更新中の不整合を吸収します。
 
-- path 1 本の差し替えは `ecmp_path_map` への 1 回の Put で、HASH マップの value 差し替えは RCU で atomic です (`SetEcmpPath`)。
+- path 1 本の差し替えは `ecmp_path_map` への 1 回の Put で、HASH map の value 差し替えは RCU で atomic です (`SetEcmpPath`)。
 - group の拡張は path を先に書いてから `ecmp_group_info` を更新します。新しい num_paths を見た reader が path を miss しないためです。
 - group の縮小は `ecmp_group_info` を先に更新してから余った path slot を消します。
 - 更新の隙間で path lookup が miss しても、dispatcher は親エントリへ fallback するので数パケットが fallback path を通るだけで済みます。
@@ -73,7 +73,7 @@ config の `settings.entries.ecmp_group.capacity` が `ecmp_group_map`、`ecmp_g
 
 plugin の shared map partition では `ecmp_group_map`、`ecmp_path_map`、`ecmp_live_map` の 3 つとも read-only に分類しています。liveness は userspace の prober だけが書く control plane 所有の状態で、plugin に書かせると prober が指示していない reroute を強制できてしまいます。将来 BPF 側 (たとえば TX エラー起点) で liveness bit を落とす実装が入る時点で `ecmp_live_map` を read-write へ再分類します。
 
-`headend_entry` と `tailcall_ctx` のサイズが変わるため、この変更は plugin ABI break です。plugin SDK は v4 に bump し、旧 SDK でコンパイル済みの plugin ELF は `PluginRegister` の MapReplacements 互換チェックで弾かれるので、v4 ヘッダで再コンパイルしてください。
+`headend_entry` と `tailcall_ctx` のサイズが変わるため、この変更は plugin ABI break です。plugin SDK は v4 に bump し、旧 SDK でコンパイル済みの plugin ELF は `PluginRegister` の MapReplacements 互換チェックで弾かれるので、現在のヘッダ (`VINBERO_SDK_VERSION` 6) で再コンパイルしてください。
 
 ## BGP path identity
 
@@ -122,7 +122,7 @@ group を削除し、両方の削除が成功した後に group ID を再利用�
 
 ## 観測 API
 
-`HeadendGroupService` で group を読めます。`vbctl headend-group list` が group 一覧、`vbctl headend-group get <group-id>` が member の segment list と weight と policy と生死を返します。書き込み API はありません。group は BGP 受信経路が経路の到着に応じて書くので、operator が作るものではないためです。
+`HeadendGroupService` で group を読めます。`vinbero headend-group list` が group 一覧、`vinbero headend-group get <group-id>` が member の segment list と weight と policy と生死を返します。書き込み API はありません。group は BGP 受信経路が経路の到着に応じて書くので、operator が作るものではないためです。
 
 prefix は group 側に記録されていないため、headend map を走査して `group_id` が一致する trigger エントリから引きます。applier の in-memory 状態に依存しないので、group を誰が書いたかに関わらず同じ答えになり、再起動で applier の状態が消えても引けます。逆に trigger がまだ書かれていない group では prefix が空になり得ます。走査はすべての VRF が対象です。global VRF の trigger は prefix だけを、それ以外の VRF の trigger は `10.2.0.0/24 vrf tenant-a` のように VRF 名を付けて表示します (VRF が存在しない vrf_id は `vrf_id=N` と表示します)。
 
@@ -154,13 +154,13 @@ transposition の取り出し元も 2 形式で違います。per-EVI は RT2 �
 
 ### advertise
 
-送出側は `EVPNController` の `PushEVPNEthernetAD` / `WithdrawEVPNEthernetAD` で、RT2/RT3/RT4 と同じ operator-explicit の流儀です (`BgpRouteService` の `BgpAdvertiseEvpnAd`、`vbctl bgp advertise-evpn-ad`)。Ethernet Tag が形式を選び、MAX-ET なら per-ES として ESI Label extended community (Single-Active bit は `--single-active`) を付け、それ以外なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。受信側が aliasing を組むには同一 PE から両形式が要るので、all-active の PE は 2 本を対で広告します。transposition は使わず label 0 + フル 128bit SID で出します (RT2/RT3 と同じ判断)。SID を払い出した locator (記録が無ければ SID を含む最も長い登録済みの locator) の SID Structure を付けます。払い出した locator がまだ登録されていなければ付けません。ローカル ES 状態からの自動送出は per-EVI に「この ESI がどの bd に属するか」の対応が要るため後続で、exporter にはまだ載せていません。
+送出側は `EVPNController` の `PushEVPNEthernetAD` / `WithdrawEVPNEthernetAD` で、RT2/RT3/RT4 と同じ operator-explicit の流儀です (`BgpRouteService` の `BgpAdvertiseEvpnAd`、`vinbero bgp advertise-evpn-ad`)。Ethernet Tag が形式を選び、MAX-ET なら per-ES として ESI Label extended community (Single-Active bit は `--single-active`) を付け、それ以外なら per-EVI として自 PE の End.DT2U SID を SRv6 L2 Service TLV に載せます。受信側が aliasing を組むには同一 PE から両形式が要るので、all-active の PE は 2 本を対で広告します。transposition は使わず label 0 + フル 128bit SID で出します (RT2/RT3 と同じ判断)。SID を払い出した locator (記録が無ければ SID を含む最も長い登録済みの locator) の SID Structure を付けます。払い出した locator がまだ登録されていなければ付けません。ローカル ES 状態からの自動送出は per-EVI に「この ESI がどの bd に属するか」の対応が要るため後続で、exporter にはまだ載せていません。
 
 ### aliasing
 
 per-EVI A-D が運ぶ SID を使い、multi-homed segment への転送を PE 群への ECMP group にします (RFC 7432 8.4)。
 
-group の置き場所は既存の bd_peer 機構を再利用します。`{bridge domain, ESI}` ごとに合成の ES peer を 1 つ作り、その `headend_entry` に group_id を持たせます。segment 上で学習した MAC の FDB エントリは、広告元 PE の bd_peer ではなくこの ES peer を指します。`l2_headend.c` の FDB hit 側は `ecmp_resolve_headend` を通してから tail_call するだけなので、side table も新規マップも増えません。ES peer は flood スロット (`0..MAX_BUM_NEXTHOPS-1`) の外、Ethernet Segment の peer の範囲 (index 32〜63、[bum_mode.md](bum_mode.md#flood-スロットと-bd-の-node-数)) に置き、あわせて flood-exclude を立てるので、BUM 複製から構造的に見えません。MAC 学習もこの範囲を指す FDB エントリは書き換えません。
+group の置き場所は既存の bd_peer 機構を再利用します。`{bridge domain, ESI}` ごとに合成の ES peer を 1 つ作り、その `headend_entry` に group_id を持たせます。segment 上で学習した MAC の FDB エントリは、広告元 PE の bd_peer ではなくこの ES peer を指します。`l2_headend.c` の FDB hit 側は `ecmp_resolve_headend` を通してから tail_call するだけなので、side table も新規 map も増えません。ES peer は flood slot (`0..MAX_BUM_NEXTHOPS-1`) の外、Ethernet Segment の peer の範囲 (index 32〜63、[bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数)) に置き、あわせて flood-exclude を立てるので、BUM 複製から構造的に見えません。MAC 学習もこの範囲を指す FDB エントリは書き換えません。
 
 group の member は、per-EVI A-D を広告している PE のうち、per-ES A-D で all-active を宣言している PE の per-EVI SID です。同じ per-EVI の経路を複数の neighbor から受けたときは、それぞれが指す PE をすべて候補にします。member 集合は経路 state (`eviAD` / `esAD` の台帳) から reconcile のたびに導出し、SID で決定的に sort、同一 SID (anycast) は dedupe、データプレーンの上限 8 で cap します。L3VPN の `vpngroup` と同じ判断です。group_id は `0x80000000` 以上を EVPN 用に区切り、L3VPN 側の allocator と衝突しないようにします。owner は `OwnerBGPEVPNGroup` で、再起動時に前世代の group を sweep してから rib replay で再構築します。
 
@@ -194,7 +194,7 @@ probe の送信元は `bgp.global.next_hop` (PE の loopback) を優先します
 
 applier は group を書き込むたびに `Register(groupID, targets)` で member 集合を差し替え、group を畳むときに `Unregister` します。差し替えでは同じ target (宛先と transport segments が一致する path) の状態を引き継ぐので、membership の churn が dead path を蘇生させることはありません。新規 path は up で登録し、以後は状態変化のときだけ bitmap を書き換えます。L3VPN 側は next hop を `vpnPath` に載せて member から引き、EVPN 側は per-EVI A-D の広告元 PE を使います。next hop の変化は fingerprint に含めているので、SID が同じままでも再登録されます。
 
-設定は `prober: {enable, interval_ms, multiplier}` で、BGP applier と encap source が前提です。状態は `ProberService` / `vbctl prober status` で per-path の up/down、miss streak、RTT を見られます。
+設定は `prober: {enable, interval_ms, multiplier}` で、BGP applier と encap source が前提です。状態は `ProberService` / `vinbero prober status` で per-path の up/down、miss streak、RTT を見られます。
 
 steered path (SR Policy 合成) の probe は、member が参照する policy の installed transport を journey の先頭に埋め込みます。XDP が service SID の前に prepend するのと同じ waypoint 列を probe も辿るので、waypoint の End が死ぬと、PE 自体への疎通が生きていても path が down になります。policy の transport が入れ替わったとき (candidate の交代、withdraw、local CRUD) は `srPolicyTable` の transport-change hook が該当 group の probe target を再登録します。data plane のエントリは policy を id で参照するので書き換え不要ですが、probe の登録は transport そのものを含むため、放置すると traffic が通らない旧経路を probe し続けるからです。
 
