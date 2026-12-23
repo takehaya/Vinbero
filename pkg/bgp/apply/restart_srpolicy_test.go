@@ -331,3 +331,110 @@ func TestSRPolicy_LLGRStaleCandidateDePreference(t *testing.T) {
 		t.Fatalf("active transport with local candidate vs stale BGP = %v, want local %v", dp.policies[id], segLocal)
 	}
 }
+
+func TestSRPolicyGR_AdoptedButNeverInstalledPolicySweepsStaleMapEntry(t *testing.T) {
+	dp := newSRPolicyGRDP()
+	ep1 := netip.MustParseAddr("2001:db8::1")
+	ep2 := netip.MustParseAddr("2001:db8::2")
+	ep3 := netip.MustParseAddr("2001:db8::3")
+	segStale := netip.MustParseAddr("fc00:dead::1")
+
+	// Three earlier-run policies saved in state and present in sr_policy_map:
+	//  - id 7: referenced by a re-advertised colored VPN route, policy withdrawn during restart.
+	//  - id 9: only an unusable SR Policy candidate arrives during restart.
+	//  - id 11: referenced by a colored VPN route whose stale map delete fails during sweep.
+	dp.policies[7] = []netip.Addr{segStale}
+	dp.policies[9] = []netip.Addr{segStale}
+	dp.policies[11] = []netip.Addr{segStale}
+	dp.delErr[11] = errors.New("transient delete error")
+
+	store := &memSRPolicyStore{
+		ids: map[string]uint32{
+			"100/2001:db8::1": 7,
+			"200/2001:db8::2": 9,
+			"300/2001:db8::3": 11,
+		},
+	}
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+		WithGracefulRestart(), WithSRPolicyIDStore(store))
+	t.Cleanup(a.Close)
+
+	// VPN route for color 100 adopts id 7; policy {100, ep1} never arrives.
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyVPNv4, VPN: &bgp.VPNRoute{
+		Family: bgp.FamilyVPNv4, Prefix: "10.1.0.0/24", RD: "65000:1",
+		SRv6SID: "fd00:1:1:a::", Color: 100, NextHop: ep1.String(),
+	}})
+	// Unusable candidate (empty segment list) arrives for {200, ep2}, adopting id 9.
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilySRPolicyIPv6, SRPolicy: &bgp.SRPolicy{
+		Color: 200, Endpoint: ep2,
+		Candidates: []bgp.CandidatePath{{Origin: bgp.OriginBGP, Distinguisher: 1, Preference: 100}},
+	}})
+	// VPN route for color 300 adopts id 11; its delete will fail during sweep.
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyVPNv4, VPN: &bgp.VPNRoute{
+		Family: bgp.FamilyVPNv4, Prefix: "10.3.0.0/24", RD: "65000:3",
+		SRv6SID: "fd00:1:1:c::", Color: 300, NextHop: ep3.String(),
+	}})
+
+	// Before SweepRetained, all three pre-restart map entries stay intact.
+	for _, id := range []uint32{7, 9, 11} {
+		if _, ok := dp.policies[id]; !ok {
+			t.Fatalf("sr_policy_map[%d] removed before SweepRetained", id)
+		}
+	}
+
+	res, err := a.SweepRetained()
+	if err == nil {
+		t.Fatalf("SweepRetained succeeded despite injected delete error on id 11: %+v", res)
+	}
+	if res.SRPolicies != 2 || res.Failed != 1 {
+		t.Fatalf("SweepRetained = %+v, want SRPolicies=2 Failed=1", res)
+	}
+	// Stale map entries 7 and 9 MUST be deleted while their states/ids stay allocated.
+	if _, ok := dp.policies[7]; ok {
+		t.Fatal("stale sr_policy_map[7] survived SweepRetained even though no policy was installed")
+	}
+	if got := a.srPolicy.idOf(100, ep1); got != 7 {
+		t.Fatalf("referenced policy {100, ep1} lost its id: got %d, want 7", got)
+	}
+	if _, ok := dp.policies[9]; ok {
+		t.Fatal("stale sr_policy_map[9] survived SweepRetained with only an unusable candidate")
+	}
+	if got := a.srPolicy.idOf(200, ep2); got != 9 {
+		t.Fatalf("unusable policy {200, ep2} lost its id: got %d, want 9", got)
+	}
+
+	// Withdraw the VPN route for color 300 while DeleteSRPolicy(11) still fails:
+	// gc() must NOT recycle id 11 onto freeIDs while stale sr_policy_map[11] exists!
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyVPNv4, IsWithdraw: true, VPN: &bgp.VPNRoute{
+		Family: bgp.FamilyVPNv4, Prefix: "10.3.0.0/24", RD: "65000:3",
+	}})
+	epNew := netip.MustParseAddr("2001:db8::99")
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyVPNv4, VPN: &bgp.VPNRoute{
+		Family: bgp.FamilyVPNv4, Prefix: "10.9.0.0/24", RD: "65000:9",
+		SRv6SID: "fd00:1:1:9::", Color: 900, NextHop: epNew.String(),
+	}})
+	if got := a.srPolicy.idOf(900, epNew); got == 11 {
+		t.Fatal("gc recycled id 11 while stale sr_policy_map[11] could not be deleted")
+	}
+
+	// Clear the delete error on 11 and run ReconcileTracked -> stale entry 11 sweeps and id 11 is freed!
+	delete(dp.delErr, 11)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked after clearing delete error: %v", err)
+	}
+	if _, ok := dp.policies[11]; ok {
+		t.Fatal("stale sr_policy_map[11] still present after ReconcileTracked")
+	}
+	if got := a.srPolicy.idOf(300, ep3); got != 0 {
+		t.Fatalf("reaped policy {300, ep3} still holds id %d", got)
+	}
+
+	// Withdrawing color 100's VPN route now safely recycles id 7 (with no stale map entry).
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyVPNv4, IsWithdraw: true, VPN: &bgp.VPNRoute{
+		Family: bgp.FamilyVPNv4, Prefix: "10.1.0.0/24", RD: "65000:1",
+	}})
+	if got := a.srPolicy.idOf(100, ep1); got != 0 {
+		t.Fatalf("withdrawn policy {100, ep1} still holds id %d", got)
+	}
+}

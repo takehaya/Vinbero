@@ -234,40 +234,19 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 	}
 	clear(t.retainedIDs)
 
-	// Reap policies that stayed alive only because t.retaining was true.
-	for k, st := range t.byKey {
-		if st.refs > 0 || len(st.candidates) > 0 {
-			continue
-		}
-		if st.installed == nil {
-			if _, inMap := t.retainedMapIDs[st.id]; inMap {
-				if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-					t.logger.Error("graceful restart: delete retained sr_policy_map entry",
-						zap.Uint32("policy_id", st.id), zap.Error(err))
-					failed++
-					errs = append(errs, fmt.Errorf("SR Policy %d: %w", st.id, err))
-					continue
-				}
-				delete(t.retainedMapIDs, st.id)
-				removed++
-			}
-		}
-		t.gc(k, st)
-	}
-
-	inUse := make(map[uint32]struct{}, len(t.byKey))
+	stateByID := make(map[uint32]*policyState, len(t.byKey))
 	for _, st := range t.byKey {
 		if st.id != 0 {
-			inUse[st.id] = struct{}{}
+			stateByID[st.id] = st
 		}
 	}
 	for id := range t.retainedMapIDs {
-		if _, used := inUse[id]; used {
+		if st := stateByID[id]; st != nil && st.installed != nil {
 			delete(t.retainedMapIDs, id)
 			continue
 		}
 		if err := t.mapOps.DeleteSRPolicy(id); err != nil {
-			t.logger.Error("graceful restart: delete unreferenced sr_policy_map entry",
+			t.logger.Error("graceful restart: delete stale sr_policy_map entry",
 				zap.Uint32("policy_id", id), zap.Error(err))
 			failed++
 			errs = append(errs, fmt.Errorf("SR Policy %d: %w", id, err))
@@ -275,6 +254,16 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 		}
 		delete(t.retainedMapIDs, id)
 		removed++
+	}
+
+	// Reap policies that stayed alive only because t.retaining was true,
+	// skipping any whose stale map entry failed to delete above so its id
+	// is never recycled before DeleteSRPolicy succeeds.
+	for k, st := range t.byKey {
+		if _, pending := t.retainedMapIDs[st.id]; pending {
+			continue
+		}
+		t.gc(k, st)
 	}
 	p := t.persister
 	t.mu.Unlock()

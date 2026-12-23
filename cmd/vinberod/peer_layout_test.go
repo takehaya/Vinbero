@@ -148,3 +148,152 @@ func TestBootMigratesAnEarlierPeerLayout(t *testing.T) {
 		t.Errorf("layout check after that ASN's sweep: %v", err)
 	}
 }
+
+// Upgrading from the earlier peer layout (ES peers in [8, 40)) with BGP and
+// graceful restart enabled removes the earlier-layout flood-range ES peers
+// owned by localASN or with no owner (and FDB pointers to them) before
+// CheckBdPeerLayout, while keeping current-layout EVPN/VPN/MUP state for GR
+// adoption and still refusing flood-range ES peers of non-BGP owners. Needs
+// root (it loads the BPF collection).
+func TestBootMigratesEarlierPeerLayoutUnderGracefulRestart(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := bpf.NewMapOperations(objs)
+	t.Cleanup(func() { _, _ = m.ForceFlushHeadendV4(); _, _ = m.ForceFlushHeadendV6() })
+
+	const asn = 65100
+	const foreignASN = 65001
+	segs, n, _ := bpf.ParseSegments([]string{"fd00:2::1"})
+	l2Entry := func(floodExclude uint8, group uint32) *bpf.HeadendEntry {
+		return &bpf.HeadendEntry{
+			Mode:         uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+			NumSegments:  n,
+			Segments:     segs,
+			BdId:         100,
+			FloodExclude: floodExclude,
+			GroupId:      group,
+		}
+	}
+	l3Entry := func() *bpf.HeadendEntry {
+		return &bpf.HeadendEntry{
+			Mode:        uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS),
+			NumSegments: n,
+			Segments:    segs,
+		}
+	}
+	putPeer := func(bd, index uint16, e *bpf.HeadendEntry, owner bpf.OwnerTag) {
+		t.Helper()
+		k := bpf.BdPeerKey{BdId: bd, Index: index}
+		if err := objs.BdPeerMap.Put(&k, e); err != nil {
+			t.Fatal(err)
+		}
+		if owner != "" {
+			var v [64]byte
+			copy(v[:63], owner)
+			if err := objs.BdPeerOwnerMap.Put(&k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{0x02, 0, 0, 0, 0, b} }
+	putFdb := func(bd uint16, b byte, e bpf.FdbEntry) {
+		t.Helper()
+		e.BdId = bd
+		k := bpf.FdbKey{BdId: bd}
+		copy(k.Mac[:], mac(b))
+		if err := objs.FdbMap.Put(&k, &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine, foreign := bpf.OwnerBGPEVPN(asn), bpf.OwnerBGPEVPN(foreignASN)
+
+	// Operator peer and current-layout localASN GR state (must survive).
+	putPeer(100, 0, l2Entry(0, 0), bpf.OwnerRPC)
+	putPeer(100, 1, l2Entry(0, 0), mine)
+	putPeer(100, 32, l2Entry(1, 0x80000001), mine)
+	putPeer(100, 64, l2Entry(1, 0), mine)
+	if err := m.CreateFdbOwned(100, mac(10), &bpf.FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 64, BdId: 100}, mine); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateHeadendV4In(0, "10.2.0.0/24", l3Entry(), bpf.OwnerBGPVPN(asn, "")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateHeadendV4In(0, "10.4.0.1/32", l3Entry(), bpf.OwnerBGPMUP(asn, "65100:1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateMupUplinkV4Owned(0, "192.0.2.1", 0x100, 32, l3Entry(), bpf.OwnerBGPMUP(asn, "65100:1")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Earlier-layout flood-range ES peers: localASN, unowned, and foreign ASN (must be removed).
+	putPeer(100, 8, l2Entry(1, 76), mine)
+	putPeer(100, 12, l2Entry(1, 78), "")
+	putPeer(100, 10, l2Entry(1, 81), foreign)
+	if err := m.CreateFdbOwned(100, mac(1), &bpf.FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 8, BdId: 100}, mine); err != nil {
+		t.Fatal(err)
+	}
+	putFdb(100, 2, bpf.FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 12})
+	putFdb(100, 3, bpf.FdbEntry{IsRemote: 1, PeerIndex: 8, LastSeen: 1})
+	putFdb(100, 4, bpf.FdbEntry{IsRemote: 1, PeerIndex: 0, LastSeen: 1})
+
+	if err := m.CheckBdPeerLayout(); err == nil {
+		t.Fatal("layout check before purge unexpectedly passed")
+	}
+	if err := purgeEarlierBGPState(m, true, asn, true, zap.NewNop()); err != nil {
+		t.Fatalf("purgeEarlierBGPState under GR: %v", err)
+	}
+	if err := m.CheckBdPeerLayout(); err != nil {
+		t.Fatalf("layout check after GR purge: %v", err)
+	}
+
+	peers, err := m.ListBdPeers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantKept := range []uint16{0, 1, 32, 64} {
+		if peers[bpf.BdPeerKey{BdId: 100, Index: wantKept}] == nil {
+			t.Errorf("peer {bd 100, index %d} unexpectedly removed under GR", wantKept)
+		}
+	}
+	for _, wantGone := range []uint16{8, 10, 12} {
+		if peers[bpf.BdPeerKey{BdId: 100, Index: wantGone}] != nil {
+			t.Errorf("legacy/foreign peer {bd 100, index %d} survived GR purge", wantGone)
+		}
+	}
+
+	fdbs, err := m.ListFdb()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		b    byte
+		want bool
+	}{{1, false}, {2, false}, {3, false}, {4, true}, {10, true}} {
+		k := bpf.FdbKey{BdId: 100}
+		copy(k.Mac[:], mac(c.b))
+		if _, got := fdbs[k]; got != c.want {
+			t.Errorf("FDB {bd 100, %s} present = %v, want %v", mac(c.b), got, c.want)
+		}
+	}
+
+	v4, err := m.ListHeadendV4OwnerIDs()
+	if err != nil || len(v4) != 2 {
+		t.Errorf("VPN/MUP headends after GR purge = %v %v, want both kept", v4, err)
+	}
+	if uplinks, err := m.ListMupUplinkV4Owners(); err != nil || len(uplinks) != 1 {
+		t.Errorf("MUP uplinks after GR purge = %v %v, want 1 kept", uplinks, err)
+	}
+
+	// Non-BGP flood-range ES peer is NOT removed and still trips CheckBdPeerLayout.
+	putPeer(200, 9, l2Entry(1, 90), bpf.OwnerRPC)
+	if err := purgeEarlierBGPState(m, true, asn, true, zap.NewNop()); err != nil {
+		t.Fatalf("purgeEarlierBGPState with non-BGP flood-range ES peer: %v", err)
+	}
+	err = m.CheckBdPeerLayout()
+	if err == nil || !strings.Contains(err.Error(), "peer {bd 200, index 9} with ECMP group 90") {
+		t.Fatalf("layout check with OwnerRPC flood-range ES peer = %v, want refusal naming bd 200 index 9", err)
+	}
+}

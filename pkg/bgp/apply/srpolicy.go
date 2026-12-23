@@ -385,6 +385,9 @@ func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	if savedID, ok := t.retainedIDs[key]; ok {
 		delete(t.retainedIDs, key)
 		id = savedID
+		if t.retainedMapIDs != nil {
+			t.retainedMapIDs[savedID] = struct{}{}
+		}
 	} else {
 		id = t.allocID(key)
 	}
@@ -423,17 +426,19 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {
 		return
 	}
-	if st.installed != nil {
+	_, hasRetained := t.retainedMapIDs[st.id]
+	if st.installed != nil || hasRetained {
 		if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
 			t.logger.Error("gc: delete sr_policy_map entry",
 				zap.Uint32("policy_id", st.id), zap.Error(err))
 			// Keep the state (and its id) so the stale map entry is never
-			// orphaned under a reused id. A later candidate withdraw re-runs
-			// reconcile + gc and retries the delete.
+			// orphaned under a reused id. A later candidate withdraw or
+			// ReconcileTracked sweep retries the delete.
 			return
 		}
 		st.installed = nil
 		st.probeTransport = nil
+		delete(t.retainedMapIDs, st.id)
 	}
 	delete(t.byKey, key)
 	if st.id != 0 {
@@ -460,6 +465,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 			}
 			st.installed = nil
 			st.probeTransport = nil
+			delete(t.retainedMapIDs, st.id)
 			return true
 		}
 		if st.probeTransport != nil {
@@ -488,6 +494,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		// Clone so `installed` does not alias the packed slice: the
 		// diff-skip above must compare against a stable snapshot.
 		st.installed = slices.Clone(packed)
+		delete(t.retainedMapIDs, st.id)
 		t.logger.Info("SR Policy active path installed",
 			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
 			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed)))
