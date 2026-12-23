@@ -255,7 +255,7 @@ vinbero sid create --trigger-prefix fd00:aaaa:b002:d004::/128 --action END_DT4 -
 vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN --flavor USD
 ```
 
-Use `--usid-block-len` to state the SID structure explicitly. For the NEXT-C-SID family (uN/uA/uT) the default is 32, and together with `--csid-len` (16 by default) it must form F3216 (32/16), F4816 (48/16) or F3232 (32/32). For the REPLACE-C-SID family (END_REPLACE / END_X_REPLACE / END_T_REPLACE) it is required and takes any non-zero byte-aligned length, with the block and C-SID lengths adding up to at most 120 bits (`--csid-len` is 32 by default, or 16).
+Use `--usid-block-len` to state the SID structure explicitly. For the NEXT-C-SID family (uN/uA/uT) the default is 32, and together with `--csid-len` (16 by default) it must form F3216 (32/16), F4816 (48/16) or F3232 (32/32). For the REPLACE-C-SID family (END_REPLACE / END_X_REPLACE / END_T_REPLACE) it is required and takes any non-zero byte-aligned length, with the block and C-SID lengths adding up to at most 120 bits (`--csid-len` is 32 by default, or 16). With `--locator-ref`, both lengths come from the locator, and an explicit value that contradicts it is rejected.
 
 ## REPLACE-C-SID (End / End.X / End.T)
 

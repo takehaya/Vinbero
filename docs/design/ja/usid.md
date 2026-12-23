@@ -255,7 +255,7 @@ vinbero sid create --trigger-prefix fd00:aaaa:b002:d004::/128 --action END_DT4 -
 vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN --flavor USD
 ```
 
-`--usid-block-len` は SID 構造を明示する場合に使います。NEXT-C-SID 系 (uN/uA/uT) では既定が 32 で、`--csid-len` (既定 16) との組が F3216 (32/16)、F4816 (48/16)、F3232 (32/32) のどれかである必要があります。REPLACE-C-SID 系 (END_REPLACE / END_X_REPLACE / END_T_REPLACE) では必須で、0 でない byte 境界の長さを取り、block と C-SID の長さの和は 120 bit 以下です (`--csid-len` は 32 既定 / 16)。
+`--usid-block-len` は SID 構造を明示する場合に使います。NEXT-C-SID 系 (uN/uA/uT) では既定が 32 で、`--csid-len` (既定 16) との組が F3216 (32/16)、F4816 (48/16)、F3232 (32/32) のどれかである必要があります。REPLACE-C-SID 系 (END_REPLACE / END_X_REPLACE / END_T_REPLACE) では必須で、0 でない byte 境界の長さを取り、block と C-SID の長さの和は 120 bit 以下です (`--csid-len` は 32 既定 / 16)。`--locator-ref` を使うと両方の長さを locator から取り、locator と食い違う値を明示すると拒否します。
 
 ## REPLACE-C-SID (End / End.X / End.T)
 

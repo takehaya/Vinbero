@@ -73,7 +73,7 @@ proxy circuit の outer は {src, dst} が固定です。復路の outer flow la
 
 再導出の目的は underlay での分散であり、往路と復路で同じ経路を通す symmetry ではありません。jhash は src と dst について対称ではないので、同一の通信でも往路と復路は別の値になります。
 
-再導出は L3 circuit だけを対象にします。Ethernet circuit や、hash が inner を読めない場合は 0 のままにし、転送するパケットは unlabeled になります (End.AS は、正しい IPv4 / IPv6 でない inner を drop します)。inner の読み取りは encap で headroom を伸ばす前に行います。AD は復路 target で folding して前置後の outer に書きます。cache した outer header を自分で前置するため、headend の encap 経路を通らないからです。AS は共有の headend encap が読む `tctx->flow_hash` に seed します。End.AM はパケット自身の outer header を label ごとそのまま転送するので再導出しません。
+再導出は L3 circuit だけを対象にします。Ethernet circuit や、hash が inner を読めない場合は 0 のままにし、転送するパケットは unlabeled になります (L3 circuit では、End.AS は正しい IPv4 / IPv6 でない inner を drop します)。inner の読み取りは encap で headroom を伸ばす前に行います。AD は復路 target で folding して前置後の outer に書きます。cache した outer header を自分で前置するため、headend の encap 経路を通らないからです。AS は共有の headend encap が読む `tctx->flow_hash` に seed します。End.AM はパケット自身の outer header を label ごとそのまま転送するので再導出しません。
 
 inner はサービス由来で信頼境界の外側です。この変更前は label が常に 0 だったので、サービスは自分の復路の underlay 経路に影響を与えられませんでした。再導出後は自分の 5-tuple で自分の復路経路を選べます。これは headend 配下の利用者トラフィックと同じ立場であり、影響範囲は自分のトラフィックだけなので許容します。読み取り自体は ECMP entropy の計算だけで、bounds check は hash helper が行います。
 
