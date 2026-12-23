@@ -93,7 +93,7 @@ func (a *Applier) logEVPNIRBDiagnostic(r *bgp.EVPNRoute, prefix string, diag vpn
 //  2. Symmetric IRB /32 or /128 host route programming (applyEVPNIRBHostRouteLocked)
 //
 // MAC-only RT2 events (r.IPAddr == "") return immediately without touching vpnMu.
-func (a *Applier) applyEVPNMACIPL3(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32) {
+func (a *Applier) applyEVPNMACIPL3(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32, llgrStale bool) {
 	if r == nil || r.MAC == "" || r.IPAddr == "" {
 		return
 	}
@@ -114,11 +114,11 @@ func (a *Applier) applyEVPNMACIPL3(r *bgp.EVPNRoute, src bgp.PathSource, withdra
 	release := a.vrfBindings.VRF().HoldIDs()
 	defer release()
 
-	a.reconcileRT5GWFromRT2Locked(r, src, ipStr, withdraw)
-	a.applyEVPNIRBHostRouteLocked(r, src, ip, ipStr, withdraw, excluded)
+	a.reconcileRT5GWFromRT2Locked(r, src, ipStr, withdraw, llgrStale)
+	a.applyEVPNIRBHostRouteLocked(r, src, ip, ipStr, withdraw, excluded, llgrStale)
 }
 
-func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSource, ip netip.Addr, ipStr string, withdraw bool, excluded []uint32) {
+func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSource, ip netip.Addr, ipStr string, withdraw bool, excluded []uint32, llgrStale bool) {
 	fam, hostPrefix, ok := parseEVPNIRBHostIP(ip, ipStr)
 	if !ok {
 		return
@@ -156,5 +156,6 @@ func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSour
 		a.removeVPNRoute(rk, nil)
 		return
 	}
+	path.llgrStale = llgrStale
 	a.placeVPNRoute(rk, path, vrfs)
 }

@@ -54,10 +54,10 @@ type fdbBdOps interface {
 	// real map, so a BGP-allocated peer never collides with an operator-created
 	// or restart-pinned entry.
 	FindFreeBdPeerIndex(bdID uint16) uint16
-	// ListBdPeers / ListFdb back the startup sweep of the ES peers -- and
-	// the FDB entries pointing at them -- that a previous run left in the
-	// pinned maps.
+	// ListBdPeers / ListBdPeerL2Ext / ListFdb back startup and graceful-restart
+	// inventory/sweep of peers, ESIs, and FDB entries in the pinned maps.
 	ListBdPeers() (map[bpf.BdPeerKey]*bpf.HeadendEntry, error)
+	ListBdPeerL2Ext() (map[bpf.BdPeerKey]bpf.BdPeerL2ExtVal, error)
 	ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error)
 	// GetEsi / SetEsiDfPe drive DF election: GetEsi reports whether this PE
 	// locally attaches the segment (and its local source), SetEsiDfPe writes
@@ -113,9 +113,10 @@ type evpnFdbState struct {
 	// this MAC, so a mass withdraw can find every MAC one PE contributed to
 	// a segment. esi is all-zero for a single-homed MAC, which is not
 	// indexed: there is no segment to converge off.
-	esi     [bpf.ESILen]byte
-	pe      string
-	reduced bool
+	esi       [bpf.ESILen]byte
+	pe        string
+	reduced   bool
+	llgrStale bool
 }
 
 type evpnMcastState struct {
@@ -206,11 +207,11 @@ type evpnTable struct {
 
 	// Aliasing state (see evpn_alias.go), guarded by evpnMu like fdb.
 	// esAD records the per-ES Ethernet A-D paths that attach each PE to a
-	// segment (value: the Single-Active bit -- true forbids aliasing), eviAD
-	// each per-EVI A-D contribution, esDests the programmed group per {bd,
-	// ESI}, and macContribs the RT2 ledger entries sharing one data-plane {bd,
-	// MAC} key.
-	esAD map[esMemberKey]map[esADPath]bool
+	// segment (singleActive forbids aliasing; llgrStale marks RFC 9494 stale),
+	// eviAD each per-EVI A-D contribution, esDests the programmed group per
+	// {bd, ESI}, and macContribs the RT2 ledger entries sharing one data-plane
+	// {bd, MAC} key.
+	esAD map[esMemberKey]map[esADPath]esADEntry
 	// perESRoutes and perEVIRoutes count the Ethernet A-D NLRIs in paths.
 	perESRoutes  int
 	perEVIRoutes int
@@ -253,6 +254,9 @@ type evpnTable struct {
 	// Segment group id allocation, in the partition above esGroupIDBase.
 	nextGroupID  uint32
 	freeGroupIDs []uint32
+	// retained is the earlier run's EVPN forwarding state kept across graceful
+	// restart until SweepRetained (guarded by evpnMu); nil without GR.
+	retained *retainedEVPNState
 }
 
 func newEVPNTable() *evpnTable {
@@ -267,7 +271,7 @@ func newEVPNTable() *evpnTable {
 		esPaths:     make(map[esPathKey]esPeerKey),
 		esRefs:      make(map[esPeerKey]int),
 		esApplied:   make(map[esPeerKey]struct{}),
-		esAD:        make(map[esMemberKey]map[esADPath]bool),
+		esAD:        make(map[esMemberKey]map[esADPath]esADEntry),
 		rt2ByES:     make(map[esMemberKey]map[evpnRouteKey]struct{}),
 		eviAD:       make(map[evpnEviADKey]eviADState),
 		esDests:     make(map[esDestKey]*esDest),
@@ -330,7 +334,7 @@ func (a *Applier) applyEVPN(ev bgp.RouteEvent) {
 	a.evpnSerialMu.Lock()
 	defer a.evpnSerialMu.Unlock()
 	if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
-		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
+		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs, ev.LLGRStale)
 		return
 	}
 	a.evpnMu.Lock()
@@ -338,7 +342,7 @@ func (a *Applier) applyEVPN(ev bgp.RouteEvent) {
 	a.flushTrackedFailure(&a.evpn.writeFailed)
 	a.evpnMu.Unlock()
 	if ev.EVPN.Type == bgp.EVPNRouteTypeMACIP {
-		a.applyEVPNMACIPL3(ev.EVPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
+		a.applyEVPNMACIPL3(ev.EVPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs, ev.LLGRStale)
 	}
 }
 
@@ -406,10 +410,10 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 		return fmt.Errorf("replay EVPN rib: %w", err)
 	}
 	for _, ev := range rt2GWEvents {
-		a.applyEVPNMACIPL3(ev.EVPN, ev.Source, false, ev.ExcludedVRFs)
+		a.applyEVPNMACIPL3(ev.EVPN, ev.Source, false, ev.ExcludedVRFs, ev.LLGRStale)
 	}
 	for _, ev := range rt5Events {
-		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, false, ev.ExcludedVRFs)
+		a.applyEVPNIPPrefix(ev.EVPN, ev.Source, false, ev.ExcludedVRFs, ev.LLGRStale)
 	}
 	a.logger.Debug("replayed EVPN loc-rib", zap.Int("routes", n))
 	return nil
@@ -450,6 +454,8 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 		if !a.replaceEVPNMac(fk, st, prev, replaces) {
 			return esFailed
 		}
+	} else if replaces && prev.llgrStale != st.llgrStale {
+		a.evpn.fdb[fk] = st
 	}
 	if a.claimMac(fk, st) == esFailed {
 		return esFailed
@@ -468,7 +474,7 @@ func (a *Applier) acquireFirstMacIP(mac net.HardwareAddr, paths []evpnTarget, pr
 	for _, p := range paths {
 		pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
 		reduced := isNextCSIDL2Route(p.route)
-		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop, reduced: reduced}
+		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop, reduced: reduced, llgrStale: p.llgrStale}
 		needAcquire := !installed || !st.same(prev) || evpnPeerModeMismatch(a.evpn.peers, pk, reduced)
 		got := esDone
 		if needAcquire {
@@ -505,7 +511,7 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 		}
 		replaces = false
 	}
-	if holder, held := a.evpn.fdbFrom[mk]; (held && holder == fk || a.takesMac(fk, mk)) && !a.installEVPNFdb(fk, st) {
+	if holder, held := a.evpn.fdbFrom[mk]; (held && holder == fk || a.takesMac(fk, st.llgrStale, mk)) && !a.installEVPNFdb(fk, st) {
 		a.releaseEVPNPeer(a.evpn.peers, st.peer)
 		return false
 	}
@@ -530,10 +536,10 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 // does: nothing else would move it.
 func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
 	mk := st.dpKey()
-	to, toSt, ok := fk, st, a.takesMac(fk, mk)
+	to, toSt, ok := fk, st, a.takesMac(fk, st.llgrStale, mk)
 	holder, held := a.evpn.fdbFrom[mk]
 	switch {
-	case held && holder == fk && a.evpn.places[fk.route()].bdID != mk.bdID:
+	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale):
 		to, toSt, ok = a.survivingContrib(mk, fk)
 		ok = ok && a.evpn.later(to, fk, mk.bdID)
 	case held && holder != fk && !ok && a.lapsed(holder, fk, mk):
@@ -568,7 +574,7 @@ func (a *Applier) lapsed(holder, fk evpnFdbKey, mk macDPKey) bool {
 // because no other installed RT2 that a path still asks for has a later place.
 // fk is compared with the one the entry is from, unless that one has lapsed:
 // then with the latest of the others.
-func (a *Applier) takesMac(fk evpnFdbKey, mk macDPKey) bool {
+func (a *Applier) takesMac(fk evpnFdbKey, fkStale bool, mk macDPKey) bool {
 	holder, held := a.evpn.fdbFrom[mk]
 	if held && holder == fk {
 		return false
@@ -576,13 +582,21 @@ func (a *Applier) takesMac(fk evpnFdbKey, mk macDPKey) bool {
 	if !held || a.lapsed(holder, fk, mk) {
 		holder, _, held = a.survivingContrib(mk, fk)
 	}
-	return !held || a.evpn.later(fk, holder, mk.bdID)
+	return !held || a.evpn.laterStale(fk, fkStale, holder, a.evpn.fdb[holder].llgrStale, mk.bdID)
 }
 
 // later reports whether x has a later place than y for a MAC of bridge domain
-// bdID. A route whose place is from another bridge domain (its path changed)
+// bdID. Non-stale contributions always beat LLGR_STALE contributions (RFC 9494
+// §4.4). A route whose place is from another bridge domain (its path changed)
 // comes before all others, and the key decides between two of those.
 func (t *evpnTable) later(x, y evpnFdbKey, bdID uint16) bool {
+	return t.laterStale(x, t.fdb[x].llgrStale, y, t.fdb[y].llgrStale, bdID)
+}
+
+func (t *evpnTable) laterStale(x evpnFdbKey, xStale bool, y evpnFdbKey, yStale bool, bdID uint16) bool {
+	if xStale != yStale {
+		return !xStale
+	}
 	seq := func(k evpnFdbKey) uint64 {
 		if p := t.places[k.route()]; p.bdID == bdID {
 			return p.seq
@@ -669,6 +683,16 @@ func (a *Applier) acquireEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 		}
 		st.refs++
 		st.src, st.esi, st.reduced = entry.SrcAddr, r.ESI, reduced
+		return esDone
+	}
+	if idx, adopted := a.takeRetainedUnicastPeerLocked(pk); adopted {
+		if err := a.fdbBd.CreateBdPeerOwned(bdID, idx, entry, r.ESI, rsrc, true, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+			a.restoreRetainedUnicastPeerLocked(pk, idx)
+			a.logger.Error("install retained EVPN bd_peer",
+				zap.Uint16("bd_id", bdID), zap.Uint16("index", idx), zap.Error(err))
+			return esFailed
+		}
+		a.evpn.peers[pk] = &evpnPeerState{index: idx, refs: 1, src: entry.SrcAddr, esi: r.ESI, reduced: reduced}
 		return esDone
 	}
 	// Probe-and-create runs inside one critical section: probing here and
@@ -764,6 +788,7 @@ func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error
 	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		return err
 	}
+	a.adoptRetainedFDBLocked(st.bdID, st.mac)
 	a.evpn.fdbFrom[st.dpKey()] = fk
 	delete(a.evpn.fdbUnknown, st.dpKey())
 	return nil
@@ -818,6 +843,7 @@ func (a *Applier) handOffMac(gone evpnFdbKey, mk macDPKey, mac net.HardwareAddr)
 		return false
 	}
 	delete(a.evpn.fdbUnknown, mk)
+	a.adoptRetainedFDBLocked(mk.bdID, mac)
 	return true
 }
 
@@ -932,6 +958,16 @@ func (a *Applier) acquireEVPNFloodPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutco
 		}
 		st.refs++
 		st.src, st.esi, st.reduced = entry.SrcAddr, r.ESI, reduced
+		return esDone
+	}
+	if idx, adopted := a.takeRetainedFloodPeerLocked(pk); adopted {
+		if err := a.fdbBd.CreateBdPeerOwned(pk.bdID, idx, entry, r.ESI, noRemoteSrc, false, owner); err != nil {
+			a.restoreRetainedFloodPeerLocked(pk, idx)
+			a.logger.Error("install retained EVPN BUM bd_peer",
+				zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", idx), zap.Error(err))
+			return esFailed
+		}
+		a.evpn.floods[pk] = &evpnPeerState{index: idx, refs: 1, src: entry.SrcAddr, esi: r.ESI, reduced: reduced}
 		return esDone
 	}
 	idx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(pk.bdID, entry, r.ESI, noRemoteSrc, false, owner)

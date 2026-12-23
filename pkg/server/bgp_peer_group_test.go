@@ -442,3 +442,80 @@ func TestBgpPeerServer_UnnumberedEnableDisableDeleteByLinkLocal(t *testing.T) {
 		t.Fatalf("runtime peers after delete by link-local = %+v, want empty", peers)
 	}
 }
+
+type captureGRPeerMgr struct {
+	fakeUnnumberedPeerManager
+	addedPeers []bgp.PeerConfig
+	putGroups  []bgp.PeerGroupConfig
+}
+
+func (m *captureGRPeerMgr) AddPeer(_ context.Context, p bgp.PeerConfig) error {
+	m.addedPeers = append(m.addedPeers, p)
+	return nil
+}
+
+func (m *captureGRPeerMgr) GetPeer(_ context.Context, neighbor string) (bgp.PeerStatus, error) {
+	for _, p := range m.addedPeers {
+		if p.Neighbor == neighbor || p.NeighborInterface == neighbor {
+			return bgp.PeerStatus{Neighbor: p.Neighbor, PeerASN: p.PeerASN, Families: p.Families}, nil
+		}
+	}
+	return bgp.PeerStatus{}, bgp.ErrPeerNotFound
+}
+
+func (m *captureGRPeerMgr) PutPeerGroup(_ context.Context, pg bgp.PeerGroupConfig) error {
+	m.putGroups = append(m.putGroups, pg)
+	return nil
+}
+
+func TestBgpPeerServer_RuntimePeerAndGroupInheritActiveGRAndLLGR(t *testing.T) {
+	ctx := context.Background()
+	mgr := &captureGRPeerMgr{}
+	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	srv := NewBgpPeerServer(mgr, resMgr, zap.NewNop())
+	srv.SetGracefulRestart(&bgp.GracefulRestart{
+		RestartTimeSec:          90,
+		Families:                []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN},
+		Restarting:              true, // must be cleared for post-boot RPC adds
+		LongLivedEnabled:        true,
+		LongLivedRestartTimeSec: 3600,
+		LongLivedFamilies:       []bgp.Family{bgp.FamilyEVPN},
+	})
+
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{
+		PeerGroup: &v1.BgpPeerGroupConfig{
+			Name:     "pg-llgr",
+			PeerAsn:  65010,
+			Families: []string{"vpnv4", "evpn"},
+		},
+	})); err != nil {
+		t.Fatalf("PeerGroupPut: %v", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
+		Peer: &v1.BgpPeerConfig{
+			Neighbor: "198.51.100.10",
+			PeerAsn:  65010,
+			Families: []string{"vpnv4", "evpn"},
+		},
+	})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+
+	if len(mgr.putGroups) != 1 || mgr.putGroups[0].GracefulRestart == nil {
+		t.Fatalf("PeerGroupPut did not inherit GR: %+v", mgr.putGroups)
+	}
+	pgGR := mgr.putGroups[0].GracefulRestart
+	if pgGR.Restarting || !pgGR.LongLivedEnabled || pgGR.LongLivedRestartTimeSec != 3600 {
+		t.Fatalf("PeerGroupPut GR = %+v, want Restarting=false LongLivedEnabled=true 3600", pgGR)
+	}
+	if len(mgr.addedPeers) != 1 || mgr.addedPeers[0].GracefulRestart == nil {
+		t.Fatalf("PeerAdd did not inherit GR: %+v", mgr.addedPeers)
+	}
+	pGR := mgr.addedPeers[0].GracefulRestart
+	if pGR.Restarting || !pGR.LongLivedEnabled || pGR.LongLivedRestartTimeSec != 3600 {
+		t.Fatalf("PeerAdd GR = %+v, want Restarting=false LongLivedEnabled=true 3600", pGR)
+	}
+}

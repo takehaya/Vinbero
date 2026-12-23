@@ -15,7 +15,6 @@ import (
 	"math"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -378,7 +377,9 @@ func withAPIPeer(p bgp.PeerConfig, pg *bgp.PeerGroupConfig, fn func(*gobgpapi.Pe
 	}
 	if gr := p.GracefulRestart; gr != nil {
 		peer.GracefulRestart = gracefulRestartToAPI(gr)
-		enableGracefulRestartFamilies(afiSafis, families, gr.Families)
+		applyGracefulRestartAfiSafis(afiSafis, families, gr)
+	} else if pg != nil && pg.GracefulRestart != nil && len(afiSafis) > 0 {
+		applyGracefulRestartAfiSafis(afiSafis, families, pg.GracefulRestart)
 	}
 	sec, err := applyPeerAuth(peer, p)
 	if err != nil {
@@ -1296,31 +1297,6 @@ func familiesToAfiSafis(fs []bgp.Family, addPathsReceive bool) ([]*gobgpapi.AfiS
 		out = append(out, as)
 	}
 	return out, nil
-}
-
-// gracefulRestartToAPI builds the neighbor's graceful restart settings. The
-// selection deferral of a restart is bounded by the Restart Time too: a
-// restarted speaker waits that long at most for its neighbors' End-of-RIB
-// markers before it advertises its own routes.
-func gracefulRestartToAPI(gr *bgp.GracefulRestart) *gobgpapi.GracefulRestart {
-	return &gobgpapi.GracefulRestart{
-		Enabled:         true,
-		RestartTime:     gr.RestartTimeSec,
-		DeferralTime:    gr.RestartTimeSec,
-		LocalRestarting: gr.Restarting,
-	}
-}
-
-// enableGracefulRestartFamilies lists the families whose forwarding state is
-// kept in the capability. afiSafis is in the order of families.
-func enableGracefulRestartFamilies(afiSafis []*gobgpapi.AfiSafi, families, kept []bgp.Family) {
-	for i, f := range families {
-		if slices.Contains(kept, f) {
-			afiSafis[i].MpGracefulRestart = &gobgpapi.MpGracefulRestart{
-				Config: &gobgpapi.MpGracefulRestartConfig{Enabled: true},
-			}
-		}
-	}
 }
 
 // sessionStateString normalizes the gobgp enum (e.g.

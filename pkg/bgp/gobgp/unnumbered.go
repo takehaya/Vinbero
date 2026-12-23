@@ -344,11 +344,7 @@ func clonePeerConfig(p bgp.PeerConfig) bgp.PeerConfig {
 		b := *p.Bfd
 		cp.Bfd = &b
 	}
-	if p.GracefulRestart != nil {
-		gr := *p.GracefulRestart
-		gr.Families = slices.Clone(p.GracefulRestart.Families)
-		cp.GracefulRestart = &gr
-	}
+	cp.GracefulRestart = p.GracefulRestart.Clone()
 	return cp
 }
 

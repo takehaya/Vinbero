@@ -126,6 +126,7 @@ type (
 	FdbKey           = BpfFdbKey
 	FdbEntry         = BpfFdbEntry
 	BdPeerKey        = BpfBdPeerKey
+	BdPeerL2ExtVal   = BpfBdPeerL2ExtVal
 	BdPeerReverseKey = BpfBdPeerReverseKey
 	BdPeerReverseVal = BpfBdPeerReverseVal
 	Dx2vKey          = BpfDx2vKey
@@ -2852,6 +2853,21 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 	return highest, nil
 }
 
+// ListSRPolicyIDs returns every policy_id currently stored in sr_policy_map.
+func (m *MapOperations) ListSRPolicyIDs() ([]uint32, error) {
+	var ids []uint32
+	var policyID uint32
+	var val BpfSrPolicyValue
+	iter := m.objs.SrPolicyMap.Iterate()
+	for iter.Next(&policyID, &val) {
+		ids = append(ids, policyID)
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sr_policy_map: %w", err)
+	}
+	return ids, nil
+}
+
 // GetSRPolicy returns the transport SID list installed for policyID, or
 // nil when no entry exists. Intended for tests and introspection.
 func (m *MapOperations) GetSRPolicy(policyID uint32) ([]net.IP, error) {
@@ -4139,6 +4155,21 @@ func (m *MapOperations) ListBdPeers() (map[BdPeerKey]*HeadendEntry, error) {
 	}
 	if err := iter.Err(); err != nil {
 		return nil, fmt.Errorf("failed to iterate bd peer map: %w", err)
+	}
+	return result, nil
+}
+
+// ListBdPeerL2Ext returns all L2 extension entries (ESI) keyed by (bd_id, index).
+func (m *MapOperations) ListBdPeerL2Ext() (map[BdPeerKey]BdPeerL2ExtVal, error) {
+	result := make(map[BdPeerKey]BdPeerL2ExtVal)
+	var key BpfBdPeerL2ExtKey
+	var val BdPeerL2ExtVal
+	iter := m.objs.BdPeerL2ExtMap.Iterate()
+	for iter.Next(&key, &val) {
+		result[BdPeerKey{BdId: key.BdId, Index: key.Index}] = val
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate bd peer l2 ext map: %w", err)
 	}
 	return result, nil
 }

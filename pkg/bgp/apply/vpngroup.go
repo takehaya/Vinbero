@@ -93,6 +93,9 @@ type vpnPath struct {
 	// nh is the advertising PE's BGP next hop, the destination the
 	// liveness prober terminates this path's probe at.
 	nh string
+	// llgrStale records RFC 9494 LLGR_STALE (65535:6) so selectVPNMembers
+	// excludes stale paths whenever any non-stale path exists.
+	llgrStale bool
 	// stamped records that the data plane may hold this path, and so name
 	// the policy of steer: it is a member of the group as last written, or of
 	// a replace that failed and may have written some of its members, or the
@@ -865,9 +868,12 @@ func (a *Applier) ReconcileTracked() error {
 	release()
 	a.vpnMu.Unlock()
 
+	vpnFailed += a.sweepDeferredSRPolicyIfReady()
+
 	a.mupMu.Lock()
 	release = a.vrfBindings.VRF().HoldIDs()
-	mupFailed += a.retryMUPT1STStale() + a.payMUPGateDebt()
+	a.retryMUPOwnedCleanup()
+	mupFailed += a.retryMUPT1STStale() + a.payMUPGateDebt() + a.retrySweepRetainedMUPLocked()
 	for k := range a.mupT1ST {
 		if !a.reconcileMUPT1ST(k) {
 			mupFailed++
@@ -885,6 +891,7 @@ func (a *Applier) ReconcileTracked() error {
 	a.evpnMu.Lock()
 	evpnFailed = a.reconcileEVPNSource()
 	evpnFailed += a.retryEVPNRoutes()
+	evpnFailed += a.retrySweepRetainedEVPNLocked()
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 

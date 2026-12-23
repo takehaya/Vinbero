@@ -66,7 +66,7 @@ func prepareBootBGPPeers(
 	if err != nil {
 		return nil, err
 	}
-	cfgPGs, err := configPeerGroupSpecs(cfg.BGP.PeerGroups)
+	cfgPGs, err := configPeerGroupSpecs(cfg.BGP.PeerGroups, gr)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +94,7 @@ func prepareBootBGPPeers(
 	if err != nil {
 		return nil, err
 	}
-	rtPGs, keptRawPGs, prunedPGs, err := mergeRuntimePeerGroups(savedPGs, cfgPGs, lg)
+	rtPGs, keptRawPGs, prunedPGs, err := mergeRuntimePeerGroups(savedPGs, cfgPGs, gr, lg)
 	if err != nil {
 		return nil, err
 	}
@@ -322,11 +322,18 @@ func buildBootGR(cfg *config.Config, restarted bool) *bgp.GracefulRestart {
 	if !g.Enabled {
 		return nil
 	}
-	return &bgp.GracefulRestart{
+	fams := gracefulRestartFamilies(cfg)
+	gr := &bgp.GracefulRestart{
 		RestartTimeSec: g.RestartTimeSec,
-		Families:       gracefulRestartFamilies(cfg),
+		Families:       fams,
 		Restarting:     restarted,
 	}
+	if g.LongLived.Enabled {
+		gr.LongLivedEnabled = true
+		gr.LongLivedRestartTimeSec = g.LongLived.RestartTimeSec
+		gr.LongLivedFamilies = longLivedGRFamilies(cfg, fams)
+	}
+	return gr
 }
 
 func configKeychainSpecs(in []config.BGPTcpAoKeychainConfig) ([]auth.TcpAoKeychainSpec, error) {
@@ -421,7 +428,7 @@ func managedPeerKey(rec netresource.ManagedBgpPeer) string {
 	return canonicalBootAddr(rec.Neighbor)
 }
 
-func configPeerGroupSpecs(in []config.BGPPeerGroupConfig) ([]bgp.PeerGroupConfig, error) {
+func configPeerGroupSpecs(in []config.BGPPeerGroupConfig, gr *bgp.GracefulRestart) ([]bgp.PeerGroupConfig, error) {
 	out := make([]bgp.PeerGroupConfig, 0, len(in))
 	for i, pg := range in {
 		families, err := parseBootFamilies(pg.Families)
@@ -444,6 +451,7 @@ func configPeerGroupSpecs(in []config.BGPPeerGroupConfig) ([]bgp.PeerGroupConfig
 			EbgpMultihop:        uint8(pg.EbgpMultihop),
 			AddPathsReceive:     pg.AddPathsReceive,
 			Passive:             pg.Passive,
+			GracefulRestart:     gr.Clone(),
 			Auth:                peerAuth,
 			Bfd:                 configPeerBfd(pg.Bfd),
 			ImportPolicies:      pg.ImportPolicies,
@@ -476,7 +484,7 @@ func configDynamicNeighborSpecs(in []config.BGPDynamicNeighborConfig) ([]bgp.Dyn
 	return out, nil
 }
 
-func mergeRuntimePeerGroups(saved []netresource.ManagedBgpPeerGroup, cfgPGs []bgp.PeerGroupConfig, lg *zap.Logger) ([]bgp.PeerGroupConfig, []netresource.ManagedBgpPeerGroup, bool, error) {
+func mergeRuntimePeerGroups(saved []netresource.ManagedBgpPeerGroup, cfgPGs []bgp.PeerGroupConfig, gr *bgp.GracefulRestart, lg *zap.Logger) ([]bgp.PeerGroupConfig, []netresource.ManagedBgpPeerGroup, bool, error) {
 	cfgNames := make(map[string]struct{}, len(cfgPGs))
 	for _, pg := range cfgPGs {
 		cfgNames[pg.Name] = struct{}{}
@@ -490,7 +498,7 @@ func mergeRuntimePeerGroups(saved []netresource.ManagedBgpPeerGroup, cfgPGs []bg
 			pruned = true
 			continue
 		}
-		pg, err := managedToPeerGroupConfig(rec)
+		pg, err := managedToPeerGroupConfig(rec, gr)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("runtime_bgp_peer_groups[%d] (%q): %w", i, rec.Name, err)
 		}
@@ -530,7 +538,7 @@ func mergeRuntimeDynamicNeighbors(saved []netresource.ManagedBgpDynamicNeighbor,
 	return out, kept, pruned, nil
 }
 
-func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup) (bgp.PeerGroupConfig, error) {
+func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup, gr *bgp.GracefulRestart) (bgp.PeerGroupConfig, error) {
 	families, err := parseBootFamilies(rec.Families)
 	if err != nil {
 		return bgp.PeerGroupConfig{}, err
@@ -561,6 +569,7 @@ func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup) (bgp.PeerGrou
 		EbgpMultihop:        rec.EbgpMultihop,
 		AddPathsReceive:     rec.AddPathsReceive,
 		Passive:             rec.Passive,
+		GracefulRestart:     gr.Clone(),
 		Auth:                peerAuth,
 		Bfd:                 bfdCfg,
 		ImportPolicies:      rec.ImportPolicies,

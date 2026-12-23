@@ -89,12 +89,14 @@ func TestBGPPeerConfigsRejectsUnknownFamily(t *testing.T) {
 	}
 }
 
-// The restart waits only for the families whose state it keeps: a peer with
-// none of them is not waited for, so it cannot hold the sweep back.
+// The restart waits for all configured graceful restart families (by default
+// all built-in families including EVPN), and skips any peer with no overlap
+// when GracefulRestart.Families restricts the set.
 func TestRestartWaits(t *testing.T) {
 	if newRestartSync(grConfig(false), nil, nil, nil) != nil {
 		t.Fatal("restart sync built without graceful restart")
 	}
+	// Default full-family GR waits for both vpnv4 and evpn.
 	peers, err := bgpPeerConfigs(grConfig(true), false)
 	if err != nil {
 		t.Fatal(err)
@@ -103,9 +105,57 @@ func TestRestartWaits(t *testing.T) {
 	if hold {
 		t.Fatal("holdUntilTimeout = true for resolved numbered peers, want false")
 	}
+	if len(waits) != 2 ||
+		waits[0].Peer != netip.MustParseAddr("2001:db8::1") ||
+		!slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN}) ||
+		waits[1].Peer != netip.MustParseAddr("2001:db8::2") ||
+		!slices.Equal(waits[1].Families, []bgp.Family{bgp.FamilyEVPN}) {
+		t.Fatalf("full-family waits = %+v, want both peers including evpn", waits)
+	}
+
+	// Restricting GracefulRestart.Families excludes evpn-only peers.
+	restricted := grConfig(true)
+	restricted.Setting.GracefulRestart.Families = []string{"vpnv4"}
+	peers, err = bgpPeerConfigs(restricted, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits, hold = restartWaits(peers, nil, nil, zap.NewNop())
+	if hold {
+		t.Fatal("holdUntilTimeout = true for resolved numbered peers, want false")
+	}
 	if len(waits) != 1 || waits[0].Peer != netip.MustParseAddr("2001:db8::1") ||
 		!slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4}) {
-		t.Fatalf("waits = %+v, want 2001:db8::1 for vpnv4 only", waits)
+		t.Fatalf("restricted waits = %+v, want 2001:db8::1 for vpnv4 only", waits)
+	}
+}
+
+func TestBuildBootGR_LLGRAndFamilies(t *testing.T) {
+	cfg := grConfig(true)
+	cfg.Setting.GracefulRestart.Families = []string{"vpnv4", "evpn"}
+	cfg.Setting.GracefulRestart.LongLived = config.LongLivedGRConfig{
+		Enabled:        true,
+		RestartTimeSec: 7200,
+		Families:       []string{"evpn"},
+	}
+	gr := buildBootGR(cfg, true)
+	if gr == nil {
+		t.Fatal("buildBootGR returned nil")
+	}
+	if !gr.Restarting || gr.RestartTimeSec != 90 || !slices.Equal(gr.Families, []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN}) {
+		t.Fatalf("unexpected GR fields: %+v", gr)
+	}
+	if !gr.LongLivedEnabled || gr.LongLivedRestartTimeSec != 7200 || !slices.Equal(gr.LongLivedFamilies, []bgp.Family{bgp.FamilyEVPN}) {
+		t.Fatalf("unexpected LLGR fields: %+v", gr)
+	}
+	pgs, err := configPeerGroupSpecs([]config.BGPPeerGroupConfig{
+		{Name: "pg1", PeerASN: 65001, Families: []string{"evpn"}},
+	}, gr)
+	if err != nil {
+		t.Fatalf("configPeerGroupSpecs: %v", err)
+	}
+	if pgs[0].GracefulRestart == nil || !pgs[0].GracefulRestart.LongLivedEnabled || pgs[0].GracefulRestart.LongLivedRestartTimeSec != 7200 {
+		t.Fatalf("peer group did not inherit LLGR config: %+v", pgs[0].GracefulRestart)
 	}
 }
 
@@ -175,14 +225,33 @@ func TestRestartWaits_UnnumberedAndPeerGroupInheritance(t *testing.T) {
 		if hold {
 			t.Fatal("holdUntilTimeout = true, want false")
 		}
-		if len(waits) != 2 {
-			t.Fatalf("waits = %+v, want 2 peers (evpn-only excluded)", waits)
+		if len(waits) != 3 {
+			t.Fatalf("waits = %+v, want 3 peers (full-family GR includes evpn)", waits)
 		}
-		if waits[0].Peer != netip.MustParseAddr("2001:db8::10") || !slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4}) {
-			t.Fatalf("waits[0] = %+v, want 2001:db8::10 [vpnv4]", waits[0])
+		if waits[0].Peer != netip.MustParseAddr("2001:db8::10") || !slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN}) {
+			t.Fatalf("waits[0] = %+v, want 2001:db8::10 [vpnv4 evpn]", waits[0])
 		}
-		if waits[1].Peer != netip.MustParseAddr("fe80::9%veth1") || !slices.Equal(waits[1].Families, []bgp.Family{bgp.FamilyVPNv4}) {
-			t.Fatalf("waits[1] = %+v, want fe80::9%%veth1 [vpnv4]", waits[1])
+		if waits[1].Peer != netip.MustParseAddr("2001:db8::11") || !slices.Equal(waits[1].Families, []bgp.Family{bgp.FamilyEVPN}) {
+			t.Fatalf("waits[1] = %+v, want 2001:db8::11 [evpn]", waits[1])
+		}
+		if waits[2].Peer != netip.MustParseAddr("fe80::9%veth1") || !slices.Equal(waits[2].Families, []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN}) {
+			t.Fatalf("waits[2] = %+v, want fe80::9%%veth1 [vpnv4 evpn]", waits[2])
+		}
+
+		// When GR families are restricted to vpnv4 only, evpn-only group member is skipped.
+		restrictedGR := &bgp.GracefulRestart{RestartTimeSec: 90, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
+		waits, hold = restartWaits(
+			[]bgp.PeerConfig{
+				{Neighbor: "2001:db8::10", PeerGroup: "pg-vpn", GracefulRestart: restrictedGR},
+				{Neighbor: "2001:db8::11", PeerGroup: "pg-evpn-only", GracefulRestart: restrictedGR},
+			},
+			pgs,
+			nil,
+			zap.NewNop(),
+		)
+		if hold || len(waits) != 1 || waits[0].Peer != netip.MustParseAddr("2001:db8::10") ||
+			!slices.Equal(waits[0].Families, []bgp.Family{bgp.FamilyVPNv4}) {
+			t.Fatalf("restricted waits = %+v (hold=%v), want 2001:db8::10 [vpnv4]", waits, hold)
 		}
 	})
 }

@@ -43,6 +43,11 @@ type ManagedState struct {
 	// minted for, ordered by SID. Absent on a file written before they were
 	// recorded: a graceful restart then takes back none of the SIDs.
 	ServiceSIDs []ManagedServiceSID `json:"service_sids,omitempty"`
+	// SRPolicyIDs persists the policy_id assigned to each {color, endpoint}
+	// SR Policy so a graceful restart adopts the same sr_policy_map slot
+	// without churning referencing headend/ECMP entries. Absent on older
+	// state files, which fall back to HighestSRPolicyIDInUse().
+	SRPolicyIDs map[string]uint32 `json:"sr_policy_ids,omitempty"`
 	// RuntimeSrPolicies are operator-defined local SR Policies
 	// (SrPolicyCreate/Update), ordered by Color and Endpoint.
 	RuntimeSrPolicies []ManagedSrPolicy `json:"runtime_sr_policies,omitempty"`

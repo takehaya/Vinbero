@@ -282,6 +282,8 @@ type RouteEvent struct {
 	BGPPath             *EncodedBGPPath
 	ExcludedVRFs        []uint32
 	EndOfRIB            bool
+	LLGRStale           bool
+	NoLLGR              bool
 }
 
 // BGPPathCodec identifies the packet codec, including the MUP framing fork.

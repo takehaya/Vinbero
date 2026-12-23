@@ -128,6 +128,7 @@ type PeerGroupConfig struct {
 	EbgpMultihop        uint8
 	AddPathsReceive     bool
 	Passive             bool
+	GracefulRestart     *GracefulRestart
 	Auth                auth.PeerAuth
 	Bfd                 *BfdPeerConfig
 	ImportPolicies      []string
@@ -151,6 +152,7 @@ func (pg PeerGroupConfig) Clone() PeerGroupConfig {
 		b := *pg.Bfd
 		pg.Bfd = &b
 	}
+	pg.GracefulRestart = pg.GracefulRestart.Clone()
 	return pg
 }
 
@@ -253,11 +255,26 @@ func (dn DynamicNeighborConfig) Normalize() (DynamicNeighborConfig, error) {
 	}, nil
 }
 
-// GracefulRestart is the graceful restart a session negotiates (RFC 4724).
+// GracefulRestart is the graceful restart a session negotiates (RFC 4724)
+// along with optional Long-Lived Graceful Restart settings (RFC 9494).
 type GracefulRestart struct {
-	RestartTimeSec uint32
-	Families       []Family
-	Restarting     bool
+	RestartTimeSec          uint32
+	Families                []Family
+	Restarting              bool
+	LongLivedEnabled        bool
+	LongLivedRestartTimeSec uint32
+	LongLivedFamilies       []Family
+}
+
+// Clone returns a deep copy of g, or nil when g is nil.
+func (g *GracefulRestart) Clone() *GracefulRestart {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	cp.Families = slices.Clone(g.Families)
+	cp.LongLivedFamilies = slices.Clone(g.LongLivedFamilies)
+	return &cp
 }
 
 // PeerState is a read-only snapshot of a neighbor's session.

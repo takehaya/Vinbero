@@ -16,15 +16,18 @@ import (
 // keeps nothing and does not wait), or without graceful restart.
 func TestWarnPassiveGracefulRestart(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		gr   bool
-		want []string
+		name       string
+		gr         bool
+		grFamilies []string
+		want       []string
 	}{
-		{"graceful restart", true, []string{"2001:db8::2", "2001:db8::4"}},
-		{"no graceful restart", false, nil},
+		{"graceful restart full family", true, nil, []string{"2001:db8::2", "2001:db8::3", "2001:db8::4"}},
+		{"graceful restart restricted families", true, []string{"vpnv4", "vpnv6"}, []string{"2001:db8::2", "2001:db8::4"}},
+		{"no graceful restart", false, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := grConfig(tc.gr)
+			cfg.Setting.GracefulRestart.Families = tc.grFamilies
 			cfg.BGP.Peers = []config.BGPPeerConfig{
 				{Neighbor: "2001:db8::1", PeerASN: 65000, Families: []string{"vpnv4"}},
 				{Neighbor: "2001:db8::2", PeerASN: 65000, Families: []string{"vpnv4"}, Passive: true},

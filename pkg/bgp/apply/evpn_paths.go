@@ -57,8 +57,14 @@ func (k evpnFdbKey) route() evpnRouteKey {
 // evpnPath is the route one source (a neighbor, and with ADD-PATH one of its
 // paths) announces for an NLRI.
 type evpnPath struct {
-	source bgp.PathSource
-	route  *bgp.EVPNRoute
+	source    bgp.PathSource
+	route     *bgp.EVPNRoute
+	llgrStale bool
+}
+
+type esADEntry struct {
+	singleActive bool
+	llgrStale    bool
 }
 
 // comparePathSources orders the paths of an NLRI by preference: by peer
@@ -77,7 +83,7 @@ func (t *evpnTable) findPath(k evpnRouteKey, src bgp.PathSource) (int, bool) {
 
 // replacePath records r as the route src announces for k, or that src announces
 // none when r is nil, and returns the one it announced before (nil without one).
-func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRoute) *bgp.EVPNRoute {
+func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNRoute, llgrStale bool) *bgp.EVPNRoute {
 	var old *bgp.EVPNRoute
 	i, known := t.findPath(k, src)
 	if known {
@@ -86,6 +92,7 @@ func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNR
 	switch {
 	case known && r != nil:
 		t.paths[k][i].route = r
+		t.paths[k][i].llgrStale = llgrStale
 	case known:
 		t.paths[k] = slices.Delete(t.paths[k], i, i+1)
 		if len(t.paths[k]) == 0 {
@@ -97,7 +104,7 @@ func (t *evpnTable) replacePath(k evpnRouteKey, src bgp.PathSource, r *bgp.EVPNR
 		if len(t.paths[k]) == 0 {
 			t.countAD(k, 1)
 		}
-		t.paths[k] = slices.Insert(t.paths[k], i, evpnPath{source: src, route: r})
+		t.paths[k] = slices.Insert(t.paths[k], i, evpnPath{source: src, route: r, llgrStale: llgrStale})
 	}
 	t.indexRT2(k, r)
 	t.indexRT2(k, old)
@@ -192,12 +199,12 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 	if k.typ == bgp.EVPNRouteTypeMACIP && r != nil {
 		change = a.placeChange(k, r, bdID)
 	}
-	old := a.evpn.replacePath(k, ev.Source, r)
+	old := a.evpn.replacePath(k, ev.Source, r, ev.LLGRStale)
 	switch {
 	case k.perES():
-		a.syncEVPNPerES(k, ev.Source, old, r, withdrawnPE)
+		a.syncEVPNPerES(k, ev.Source, old, r, withdrawnPE, ev.LLGRStale)
 	case k.typ == bgp.EVPNRouteTypeEthernetAD:
-		a.syncEVPNPerEVI(evpnEviADKey{rd: k.rd, esi: k.esi, etag: k.etag, source: ev.Source}, r, bdID)
+		a.syncEVPNPerEVI(evpnEviADKey{rd: k.rd, esi: k.esi, etag: k.etag, source: ev.Source}, r, bdID, ev.LLGRStale)
 	default:
 		if change != placeKept {
 			a.changePlace(k, r, bdID, change)
@@ -288,47 +295,72 @@ func (a *Applier) resolveEVPNRoute(k evpnRouteKey, r *bgp.EVPNRoute) (uint16, er
 }
 
 // announcedEVPNPath picks the path of k that counts: the first one in order
-// that can be acted on. A recorded path that no binding imports any more is
-// passed over, and an RT2 over an attachment its PE withdrew comes after all
-// others. It looks at routes only, not at what is installed.
+// that can be acted on. Non-stale paths precede LLGR_STALE paths (RFC 9494
+// §4.4). A recorded path that no binding imports any more is passed over, and
+// an RT2 over an attachment its PE withdrew comes after all others. It looks
+// at routes only, not at what is installed.
 func (a *Applier) announcedEVPNPath(k evpnRouteKey) (*bgp.EVPNRoute, uint16) {
-	var departed *bgp.EVPNRoute
-	var departedBD uint16
+	var best *bgp.EVPNRoute
+	var bestBD uint16
+	bestRank := 4
 	for _, p := range a.evpn.paths[k] {
 		bdID, err := a.resolveEVPNRoute(k, p.route)
-		switch {
-		case err != nil:
-		case !a.evpn.departed(p.route):
-			return p.route, bdID
-		case departed == nil:
-			departed, departedBD = p.route, bdID
+		if err != nil {
+			continue
+		}
+		rank := 0
+		if a.evpn.departed(p.route) {
+			rank += 2
+		}
+		if p.llgrStale {
+			rank++
+		}
+		if rank < bestRank {
+			best, bestBD, bestRank = p.route, bdID, rank
+			if rank == 0 {
+				return best, bestBD
+			}
 		}
 	}
-	return departed, departedBD
+	return best, bestBD
 }
 
 // evpnTarget is a path that can be acted on and the bridge domain it is for.
 type evpnTarget struct {
-	route *bgp.EVPNRoute
-	bdID  uint16
+	route     *bgp.EVPNRoute
+	bdID      uint16
+	llgrStale bool
 }
 
 // installableEVPNPaths lists the paths of k to install, the preferred one first
-// (see announcedEVPNPath). One over an attachment its PE withdrew is in it only
-// if the segment's aliasing group still forwards for the MAC, after all others.
+// (see announcedEVPNPath). Non-stale paths precede LLGR_STALE paths within both
+// usable and covered groups. One over an attachment its PE withdrew is in it
+// only if the segment's aliasing group still forwards for the MAC, after all
+// others.
 func (a *Applier) installableEVPNPaths(k evpnRouteKey) []evpnTarget {
-	var usable, covered []evpnTarget
+	var buckets [4][]evpnTarget
 	for _, p := range a.evpn.paths[k] {
 		bdID, err := a.resolveEVPNRoute(k, p.route)
-		switch {
-		case err != nil:
-		case !a.evpn.departed(p.route):
-			usable = append(usable, evpnTarget{p.route, bdID})
-		case a.esGroupCovers(esDestKey{bdID: bdID, esi: p.route.ESI}):
-			covered = append(covered, evpnTarget{p.route, bdID})
+		if err != nil {
+			continue
+		}
+		t := evpnTarget{route: p.route, bdID: bdID, llgrStale: p.llgrStale}
+		staleOff := 0
+		if p.llgrStale {
+			staleOff = 1
+		}
+		if !a.evpn.departed(p.route) {
+			buckets[staleOff] = append(buckets[staleOff], t)
+		} else if a.esGroupCovers(esDestKey{bdID: bdID, esi: p.route.ESI}) {
+			buckets[2+staleOff] = append(buckets[2+staleOff], t)
 		}
 	}
-	return append(usable, covered...)
+	n := len(buckets[0]) + len(buckets[1]) + len(buckets[2]) + len(buckets[3])
+	out := make([]evpnTarget, 0, n)
+	for _, b := range buckets {
+		out = append(out, b...)
+	}
+	return out
 }
 
 // syncEVPNRoute installs the preferred path of the RT2 or RT3 k, or the next one
@@ -399,7 +431,7 @@ func (a *Applier) departing(st evpnFdbState) bool {
 // withdrawnPE is the next hop a synthetic withdrawal carries; it stands in for
 // a path that is not recorded. The wire's withdrawals have none, and then there
 // is no saying whose attachment it was. Caller holds evpnMu.
-func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.EVPNRoute, withdrawnPE string) {
+func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.EVPNRoute, withdrawnPE string, llgrStale bool) {
 	id := esADPath{rd: k.rd, source: src}
 	was := esMemberKey{esi: k.esi, pe: withdrawnPE}
 	if old != nil {
@@ -415,7 +447,7 @@ func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.
 		a.markDeparted(was)
 	}
 	if r != nil {
-		a.attachES(esMemberKey{esi: k.esi, pe: r.NextHop}, id, r.SingleActive)
+		a.attachES(esMemberKey{esi: k.esi, pe: r.NextHop}, id, r.SingleActive, llgrStale)
 	}
 	switch {
 	case leaves:
@@ -426,7 +458,7 @@ func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.
 			delete(a.evpn.esWithdrawn, was)
 		}
 	case old != nil && r == nil:
-		// The Single-Active bit may have gone with the path.
+		// The Single-Active or LLGR_STALE bit may have gone with the path.
 		a.reconcileESDestsForESI(k.esi)
 	}
 }
@@ -448,11 +480,11 @@ func (a *Applier) markDeparted(m esMemberKey) {
 // attachES records path id's statement that m's PE is attached. The MACs its
 // withdrawal had taken away come back with it: BGP does not send their
 // unchanged RT2s again.
-func (a *Applier) attachES(m esMemberKey, id esADPath, singleActive bool) {
+func (a *Applier) attachES(m esMemberKey, id esADPath, singleActive, llgrStale bool) {
 	if a.evpn.esAD[m] == nil {
-		a.evpn.esAD[m] = make(map[esADPath]bool)
+		a.evpn.esAD[m] = make(map[esADPath]esADEntry)
 	}
-	a.evpn.esAD[m][id] = singleActive
+	a.evpn.esAD[m][id] = esADEntry{singleActive: singleActive, llgrStale: llgrStale}
 	_, returned := a.evpn.esWithdrawn[m]
 	delete(a.evpn.esWithdrawn, m)
 	a.reconcileESDestsForESI(m.esi)

@@ -106,11 +106,14 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 	if !ok {
 		return bgp.RouteEvent{}, false
 	}
+	llgrStale, noLLGR := decodeLLGRCommunities(p.Attrs)
 	ev := bgp.RouteEvent{
 		Family:     fam,
 		Source:     pathSource(p),
 		IsWithdraw: p.Withdrawal,
 		BGPPath:    encodeBGPPath(p, bestKnown),
+		LLGRStale:  llgrStale,
+		NoLLGR:     noLLGR,
 	}
 	switch fam {
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:

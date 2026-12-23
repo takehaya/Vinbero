@@ -47,27 +47,32 @@ func defaultResolveIface(name string) (int, error) {
 // unicast pass, the sweep and CleanupFIB, so one that runs off the route
 // goroutine (the retry, the restart timer) cannot write a prefix between
 // another's write and its record.
+type unicastPath struct {
+	nextHop   netip.Addr
+	llgrStale bool
+}
+
 type unicastHeld struct {
 	mu        sync.Mutex
-	paths     map[netip.Prefix]map[bgp.PathSource]netip.Addr
+	paths     map[netip.Prefix]map[bgp.PathSource]unicastPath
 	installed map[netip.Prefix]netip.Addr
 	pending   map[netip.Prefix]struct{}
 }
 
 func newUnicastHeld() *unicastHeld {
 	return &unicastHeld{
-		paths:     make(map[netip.Prefix]map[bgp.PathSource]netip.Addr),
+		paths:     make(map[netip.Prefix]map[bgp.PathSource]unicastPath),
 		installed: make(map[netip.Prefix]netip.Addr),
 		pending:   make(map[netip.Prefix]struct{}),
 	}
 }
 
 // setPath records src's path for p, in place of the one src sent before.
-func (u *unicastHeld) setPath(p netip.Prefix, src bgp.PathSource, nextHop netip.Addr) {
+func (u *unicastHeld) setPath(p netip.Prefix, src bgp.PathSource, nextHop netip.Addr, llgrStale bool) {
 	if u.paths[p] == nil {
-		u.paths[p] = make(map[bgp.PathSource]netip.Addr)
+		u.paths[p] = make(map[bgp.PathSource]unicastPath)
 	}
-	u.paths[p][src] = nextHop
+	u.paths[p][src] = unicastPath{nextHop: nextHop, llgrStale: llgrStale}
 }
 
 // dropPath forgets src's path for p.
@@ -79,17 +84,24 @@ func (u *unicastHeld) dropPath(p netip.Prefix, src bgp.PathSource) {
 }
 
 // nextHops are the next hops of p's paths, each once, in the order they are
-// preferred: by peer address, then by ADD-PATH identifier. The order does not
-// depend on which path arrived last, so nodes and runs with the same paths
+// preferred: non-stale (RFC 9494 !LLGR_STALE) paths first, then LLGR_STALE
+// paths, each ordered by peer address then ADD-PATH identifier. The order does
+// not depend on which path arrived last, so nodes and runs with the same paths
 // choose alike. BGP's own preference (LOCAL_PREF, AS path, MED) is not looked
 // at: a received unicast route does not carry it.
 func (u *unicastHeld) nextHops(p netip.Prefix) []netip.Addr {
 	paths := u.paths[p]
 	sources := slices.SortedFunc(maps.Keys(paths), comparePathSources)
 	var hops []netip.Addr
-	for _, src := range sources {
-		if nh := paths[src]; !slices.Contains(hops, nh) {
-			hops = append(hops, nh)
+	for _, wantStale := range [2]bool{false, true} {
+		for _, src := range sources {
+			up := paths[src]
+			if up.llgrStale != wantStale {
+				continue
+			}
+			if !slices.Contains(hops, up.nextHop) {
+				hops = append(hops, up.nextHop)
+			}
 		}
 	}
 	return hops

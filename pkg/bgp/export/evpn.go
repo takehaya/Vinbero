@@ -107,8 +107,9 @@ type EVPNExporter struct {
 	// es maps a locally-attached Ethernet Segment ID to the RD its RT4 was
 	// advertised with, so DisableES can build the withdraw key. RT4 carries no
 	// SRv6 SID, so there is no per-ES SID to track.
-	es      map[[bpf.ESILen]byte]string
-	records *ServiceSIDRecords
+	es       map[[bpf.ESILen]byte]string
+	records  *ServiceSIDRecords
+	retained *RetainedSIDs
 }
 
 // SetServiceSIDRecords makes the EVPN exporter record each End.DT2 and
@@ -118,6 +119,15 @@ func (e *EVPNExporter) SetServiceSIDRecords(r *ServiceSIDRecords) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.records = r
+}
+
+// SetRetainedSIDs lets EnableBD / ApplyBD adopt End.DT2 and End.DT2M service
+// SIDs that survived in sid_function_map across a graceful restart. Call it
+// before EnableBD.
+func (e *EVPNExporter) SetRetainedSIDs(r *RetainedSIDs) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.retained = r
 }
 
 // NewEVPNExporter wires an EVPN exporter (RT2 + RT3 per bridge domain, RT4 per
@@ -601,6 +611,18 @@ func (e *EVPNExporter) Close() {
 	}
 }
 
+// Detach stops exporting for a graceful restart: it clears in-memory bridge
+// domain, IRB, and ES bookkeeping without withdrawing RT2/RT3/RT4 from GoBGP
+// and without deleting End.DT2U/End.DT2M service SIDs from sid_function_map so
+// peers keep forwarding to them while the daemon restarts.
+func (e *EVPNExporter) Detach() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	clear(e.bds)
+	clear(e.irbCfg)
+	clear(e.es)
+}
+
 func (e *EVPNExporter) withdrawBDRoutesLocked(bdID uint16, st *bdState) {
 	if st.rt3Advertised {
 		if err := e.evpn.WithdrawEVPNInclusiveMulticast(context.Background(),
@@ -853,6 +875,11 @@ func notIn(usable func(netip.Prefix) error, sids ...netip.Addr) func(netip.Prefi
 // are still in sid_function_map, and a locator made again since does not know
 // them. The caller holds e.mu.
 func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, prior *bdState, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
+	if prior == nil {
+		if sid, ok := e.retained.adoptL2(bdID, locatorName, bridgeIfindex, action); ok {
+			return sid, nil
+		}
+	}
 	id := sidhold.EVPN(ref, bdID, action)
 	usable := usableFor(e.sidOps, bpf.OwnerBuiltin, id)
 	if prior != nil {
@@ -879,6 +906,9 @@ func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, prior *bdState, locatorN
 // later AllocateSID hand out the same SID, whose CreateSidFunction would then hit
 // an owner conflict on the stuck entry. Leaking the SID is the safer outcome.
 func (e *EVPNExporter) removeL2SID(sid netip.Addr, policy recordPolicy) error {
+	if e.retained.giveBack(sid) {
+		return nil
+	}
 	prefix := sid.String() + "/128"
 	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
 		if !removedDespiteError(e.sidOps, sid) {

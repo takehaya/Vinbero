@@ -238,3 +238,41 @@ func TestVrfObjects_PartialRecordIsRefused(t *testing.T) {
 		})
 	}
 }
+
+func TestSRPolicyIDs_PersistAndUpgradeFromOldState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	// Simulate an old state.json without sr_policy_ids.
+	if err := os.WriteFile(path, []byte(`{"vrfs":[],"bridges":[]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatalf("load old state.json: %v", err)
+	}
+	if got := m.SRPolicyIDs(); len(got) != 0 {
+		t.Fatalf("old state SRPolicyIDs = %v, want empty", got)
+	}
+
+	want := map[string]uint32{
+		"100/2001:db8::2": 7,
+		"200/2001:db8::3": 42,
+	}
+	if err := m.SaveSRPolicyIDs(want); err != nil {
+		t.Fatalf("SaveSRPolicyIDs: %v", err)
+	}
+	// Mutating the caller's map must not affect internal state.
+	want["100/2001:db8::2"] = 999
+
+	m2, err := NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatalf("reload state.json: %v", err)
+	}
+	got := m2.SRPolicyIDs()
+	expected := map[string]uint32{
+		"100/2001:db8::2": 7,
+		"200/2001:db8::3": 42,
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("reloaded SRPolicyIDs = %v, want %v", got, expected)
+	}
+}

@@ -85,6 +85,12 @@ type esDest struct {
 	// change is written with it.
 	src    [bpf.IPv6AddrLen]byte
 	hasSrc bool
+	// retainedPeer is set when allocESDest adopted an earlier run's [32..63]
+	// ES peer index and CreateBdPeerOwned has not yet overwritten it;
+	// retainedOldGroupID is that earlier ES peer's ECMP group so it is not
+	// swept while the ES peer still points to it.
+	retainedPeer       bool
+	retainedOldGroupID uint32
 }
 
 // esADPath is one path of a per-ES Ethernet A-D route ({RD, ESI}; the Ethernet
@@ -106,11 +112,12 @@ type evpnEviADKey struct {
 
 // eviADState records what one per-EVI A-D advertisement contributed.
 type eviADState struct {
-	bdID    uint16
-	pe      string
-	sid     string
-	reduced bool
-	rts     []string
+	bdID      uint16
+	pe        string
+	sid       string
+	reduced   bool
+	llgrStale bool
+	rts       []string
 }
 
 // macDPKey is the data-plane identity of an FDB entry: {bd, MAC}. Several
@@ -122,9 +129,10 @@ type macDPKey struct {
 
 // esMember is one PE's aliasing contribution after eligibility filtering.
 type esMember struct {
-	pe      string
-	sid     string
-	reduced bool
+	pe        string
+	sid       string
+	reduced   bool
+	llgrStale bool
 }
 
 // allocESGroupID hands out group ids in the EVPN partition. Caller holds
@@ -403,7 +411,7 @@ func (a *Applier) withdrawEVPNPerEVIAD(ak evpnEviADKey) {
 // path is gone. Every path contributes the PE it names, as with the per-ES
 // routes: preferring one would hide the PE of another when only that one is
 // still attached. Caller holds evpnMu.
-func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16) {
+func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16, llgrStale bool) {
 	if r == nil {
 		a.withdrawEVPNPerEVIAD(ak)
 		return
@@ -415,7 +423,7 @@ func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16)
 	if old, known := a.evpn.eviAD[ak]; known && old.bdID != bdID {
 		a.withdrawEVPNPerEVIAD(ak)
 	}
-	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, reduced: isNextCSIDL2Route(r), rts: r.RTs}
+	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, reduced: isNextCSIDL2Route(r), llgrStale: llgrStale, rts: r.RTs}
 	a.reconcileESKey(esDestKey{bdID: bdID, esi: r.ESI})
 }
 
@@ -423,21 +431,40 @@ func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16)
 // so declares the segment all-active. One that says Single-Active forbids
 // aliasing: spreading flows over it would black-hole those that reach a non-DF.
 func (t *evpnTable) aliasable(m esMemberKey) bool {
-	for _, single := range t.esAD[m] {
-		if single {
+	for _, e := range t.esAD[m] {
+		if e.singleActive {
 			return false
 		}
 	}
 	return len(t.esAD[m]) > 0
 }
 
+// esADAllStale reports whether every per-ES A-D route attaching m is marked
+// LLGR_STALE.
+func (t *evpnTable) esADAllStale(m esMemberKey) bool {
+	entries := t.esAD[m]
+	if len(entries) == 0 {
+		return false
+	}
+	for _, e := range entries {
+		if !e.llgrStale {
+			return false
+		}
+	}
+	return true
+}
+
 // collectESMembers derives the aliasing member set for one {bd, ESI} from
 // the route state: every PE with a per-EVI A-D for it whose per-ES A-D
-// declares the segment all-active. Deterministically ordered and deduped by
-// SID (two PEs advertising one anycast SID are one forwarding outcome), then
-// capped at what the data plane programs -- the same reasoning as
-// vpnDest.members.
+// declares the segment all-active. Whenever at least one non-stale member PE is
+// active, LLGR_STALE member PEs are excluded (RFC 9494 §4.4). Deterministically
+// ordered and deduped by SID (two PEs advertising one anycast SID are one
+// forwarding outcome), then capped at what the data plane programs -- the same
+// reasoning as vpnDest.members.
 func esMemberBetter(cand, cur esMember) bool {
+	if cand.llgrStale != cur.llgrStale {
+		return !cand.llgrStale
+	}
 	if cand.sid != cur.sid {
 		return cand.sid < cur.sid
 	}
@@ -462,10 +489,11 @@ func compareESMembers(x, y esMember) int {
 
 func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD and
-	// source); the lowest SID (and reduced before classic on a tie) represents
-	// it deterministically.
+	// source); non-stale beats LLGR_STALE, then the lowest SID (and reduced
+	// before classic on a tie) represents it deterministically.
 	perPE := make(map[string]esMember)
 	aliasable := make(map[string]bool)
+	esStale := make(map[string]bool)
 	for ak, st := range a.evpn.eviAD {
 		if ak.esi != dk.esi || st.bdID != dk.bdID {
 			continue
@@ -473,8 +501,12 @@ func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 		// Once per PE: it can have many routes of both kinds.
 		ok, seen := aliasable[st.pe]
 		if !seen {
-			ok = a.evpn.aliasable(esMemberKey{esi: ak.esi, pe: st.pe})
+			mk := esMemberKey{esi: ak.esi, pe: st.pe}
+			ok = a.evpn.aliasable(mk)
 			aliasable[st.pe] = ok
+			if ok {
+				esStale[st.pe] = a.evpn.esADAllStale(mk)
+			}
 		}
 		if !ok {
 			continue
@@ -482,13 +514,23 @@ func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 		if bdID, imported := a.matchEVPNBD(st.rts); !imported || bdID != dk.bdID {
 			continue // its import was taken back since
 		}
-		cand := esMember{pe: st.pe, sid: st.sid, reduced: st.reduced}
+		cand := esMember{pe: st.pe, sid: st.sid, reduced: st.reduced, llgrStale: st.llgrStale || esStale[st.pe]}
 		if cur, ok := perPE[st.pe]; !ok || esMemberBetter(cand, cur) {
 			perPE[st.pe] = cand
 		}
 	}
+	hasFresh := false
+	for _, m := range perPE {
+		if !m.llgrStale {
+			hasFresh = true
+			break
+		}
+	}
 	out := make([]esMember, 0, len(perPE))
 	for _, m := range perPE {
+		if hasFresh && m.llgrStale {
+			continue
+		}
 		out = append(out, m)
 	}
 	slices.SortFunc(out, compareESMembers)
@@ -626,6 +668,11 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 			zap.Uint16("bd_id", dk.bdID), zap.Uint16("index", d.peerIdx), zap.Error(err))
 		return a.unwindFailedESDest(dk, d)
 	}
+	if d.retainedPeer {
+		a.commitRetainedESPeerLocked(dk)
+		d.retainedPeer = false
+		d.retainedOldGroupID = 0
+	}
 	d.installed = fingerprint
 	if !d.active || d.needRepoint {
 		d.active = true
@@ -703,6 +750,11 @@ func (a *Applier) allocESDest(dk esDestKey) (*esDest, bool) {
 	if err != nil {
 		a.logger.Error("allocate EVPN ecmp group id", zap.Error(err))
 		return nil, false
+	}
+	if rp, ok := a.peekRetainedESPeerLocked(dk); ok {
+		d := &esDest{groupID: id, peerIdx: rp.index, retainedPeer: true, retainedOldGroupID: rp.groupID}
+		a.evpn.esDests[dk] = d
+		return d, true
 	}
 	idx := a.freeESPeerIndex(dk.bdID)
 	if idx >= bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd {
@@ -814,16 +866,18 @@ func (a *Applier) teardownESDest(dk esDestKey, d *esDest) bool {
 		// would cut it over to nothing.
 		return false
 	}
-	// DeleteBdPeer itself reports whether the entry existed, so no
-	// pre-check listing is needed: an already-free slot (a failed
-	// CreateBdPeer rolled its own entry away) is not a teardown failure.
-	if existed, err := a.fdbBd.DeleteBdPeerOwned(dk.bdID, d.peerIdx, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
-		a.logger.Error("delete EVPN ES peer",
-			zap.Uint16("bd_id", dk.bdID), zap.Uint16("index", d.peerIdx), zap.Error(err))
-		return false
-	} else if err != nil {
-		a.logger.Warn("delete EVPN ES peer (slot already free)",
-			zap.Uint16("bd_id", dk.bdID), zap.Uint16("index", d.peerIdx), zap.Error(err))
+	if !d.retainedPeer {
+		// DeleteBdPeer itself reports whether the entry existed, so no
+		// pre-check listing is needed: an already-free slot (a failed
+		// CreateBdPeer rolled its own entry away) is not a teardown failure.
+		if existed, err := a.fdbBd.DeleteBdPeerOwned(dk.bdID, d.peerIdx, bpf.OwnerBGPEVPN(a.localASN)); err != nil && existed {
+			a.logger.Error("delete EVPN ES peer",
+				zap.Uint16("bd_id", dk.bdID), zap.Uint16("index", d.peerIdx), zap.Error(err))
+			return false
+		} else if err != nil {
+			a.logger.Warn("delete EVPN ES peer (slot already free)",
+				zap.Uint16("bd_id", dk.bdID), zap.Uint16("index", d.peerIdx), zap.Error(err))
+		}
 	}
 	if err := a.ecmp.DeleteEcmpGroup(d.groupID, a.esGroupOwner()); err != nil {
 		a.logger.Error("delete EVPN aliasing group",

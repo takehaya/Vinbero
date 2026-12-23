@@ -157,6 +157,7 @@ func (f *fakeHeadend) DeleteBdPeer(bdID, index uint16) (bool, error) {
 		return false, nil
 	}
 	delete(f.bdPeers, bdPeerKey{bdID, index})
+	delete(f.bdPeerESI, bdPeerKey{bdID, index})
 	// Like the real delete: every reverse entry aimed at the slot goes.
 	for k, v := range f.reverse {
 		if k.bdID == bdID && v.index == index {
