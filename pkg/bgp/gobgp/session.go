@@ -617,6 +617,12 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		})
 		return uerr
 	}); err != nil {
+		if p.NeighborInterface != "" && isUnnumberedPendingErr(err) {
+			if derr := s.demoteLiveUnnumberedLocked(ctx, srv, key, resolved, p, err); derr != nil {
+				return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, derr)
+			}
+			return bgp.UpdatePeerResult{}, nil
+		}
 		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)
 	}
 	after, afterAddr, err := s.resolveLivePeer(ctx, srv, key, false)

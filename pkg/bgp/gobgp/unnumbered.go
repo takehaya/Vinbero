@@ -2,12 +2,15 @@ package gobgp
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
 	"time"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
+	gobgpoc "github.com/osrg/gobgp/v4/pkg/config/oc"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -20,6 +23,7 @@ const (
 	defaultUnnumberedRetryInterval = 500 * time.Millisecond
 	unnumberedPrimeSettleDelay     = 25 * time.Millisecond
 	noLinkLocalNeighMsg            = "no ipv6 link-local neighbor found"
+	noLinkLocalAddrMsg             = "no ipv6 link local address"
 	noSuchInterfaceMsg             = "no such network interface"
 )
 
@@ -63,12 +67,93 @@ func isUnnumberedPendingErr(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, noLinkLocalNeighMsg) || strings.Contains(msg, noSuchInterfaceMsg)
+	return strings.Contains(msg, noLinkLocalNeighMsg) ||
+		strings.Contains(msg, noLinkLocalAddrMsg) ||
+		strings.Contains(msg, noSuchInterfaceMsg)
 }
 
 func isInterfaceUp(ifname string) bool {
 	ifi, err := net.InterfaceByName(ifname)
 	return err == nil && ifi.Flags&net.FlagUp != 0
+}
+
+func hasLocalLinkLocalIPv6(ifname string) bool {
+	ifi, err := net.InterfaceByName(ifname)
+	if err != nil {
+		return false
+	}
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		if ipNet.IP.To4() == nil && ipNet.IP.IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	return false
+}
+
+// unnumberedLinkResolvable reports whether GoBGP's SetDefaultNeighborConfigValues
+// can currently resolve the IPv6 link-local peer and local address for ifname.
+// Returns false only for link-down / unresolved-neighbor conditions that should
+// demote the peer to pending; non-pending errors (such as multiple neighbors on
+// a non-p2p link) still return true so GoBGP surfaces them.
+func unnumberedLinkResolvable(ifname string) bool {
+	if !isInterfaceUp(ifname) || !hasLocalLinkLocalIPv6(ifname) {
+		return false
+	}
+	_, err := gobgpoc.GetIPv6LinkLocalNeighborAddress(ifname)
+	return !isUnnumberedPendingErr(err)
+}
+
+var errUnnumberedLinkUnavailable = errors.New("unnumbered interface link or link-local neighbor unavailable")
+
+// demoteLiveUnnumberedLocked removes a live unnumbered peer from GoBGP by its
+// resolved address and moves it back into pendingUnnumbered so it does not
+// block UpdatePeer / UpdatePeerGroup while its link is down and automatically
+// rejoins once the link returns. Callers hold adminMu (and NOT dynMu).
+func (s *Session) demoteLiveUnnumberedLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	iface, resolved string,
+	p bgp.PeerConfig,
+	cause error,
+) error {
+	if resolved != "" {
+		if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{
+			Address:   resolved,
+			Interface: "",
+		}); err != nil && !strings.Contains(err.Error(), "can't delete a peer configuration") {
+			return fmt.Errorf("demote unnumbered peer %s: %w", iface, err)
+		}
+	}
+	canonResolved := canonicalPeerAddr(resolved)
+	cp := clonePeerConfig(p)
+	s.dynMu.Lock()
+	delete(s.unnumberedAddrs, iface)
+	if canonResolved != "" {
+		delete(s.staticPeers, canonResolved)
+	}
+	s.pendingUnnumbered[iface] = cp
+	if strings.TrimSpace(cp.PeerGroup) != "" {
+		s.peerGroupMembers[iface] = clonePeerConfig(cp)
+	} else {
+		delete(s.peerGroupMembers, iface)
+	}
+	s.dynMu.Unlock()
+	s.setPeerDescription(iface, cp.Description)
+	s.wakePendingUnnumbered()
+	s.logger.Warn("BGP live unnumbered peer link unavailable; demoted to pending for retry",
+		zap.String("neighbor_interface", iface),
+		zap.String("peer_group", cp.PeerGroup),
+		zap.Error(cause),
+	)
+	return nil
 }
 
 func addUnnumberedPeerWithPrime(ctx context.Context, srv *gobgpsrv.BgpServer, peer *gobgpapi.Peer, ifname string) error {

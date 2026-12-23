@@ -1086,6 +1086,99 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 		sp2.close()
 	})
 
+	t.Run("Unnumbered_LinkDown_PutPeerGroup_UpdatePeer_And_Rejoin", func(t *testing.T) {
+		// Regression test: a dead fabric link on a live unnumbered member must NOT
+		// block PutPeerGroup or UpdatePeer; the member is demoted to pending and
+		// rejoins with the updated config once the link comes back up.
+		sp1 := startNetnsSpeaker(t, ns1)
+		sp2 := startNetnsSpeaker(t, ns2)
+		sp1.mustCall(t, liveHelperCmd{Op: "start", ASN: 65301, RouterID: "10.200.0.1", ListenPort: 179, DeferListen: true})
+		sp2.mustCall(t, liveHelperCmd{Op: "start", ASN: 65302, RouterID: "10.200.0.2", ListenPort: 179, DeferListen: true})
+
+		sp2.mustCall(t, liveHelperCmd{Op: "put_peer_group", PeerGroup: &bgp.PeerGroupConfig{
+			Name:                "pg-fabric",
+			PeerASN:             65301,
+			Description:         "v1",
+			HoldTimeSec:         30,
+			KeepaliveSec:        10,
+			ConnectRetrySec:     1,
+			Families:            []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast},
+			DefaultImportAction: bgp.RouteDispositionReject,
+		}})
+		sp2.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: veth2,
+			PeerGroup:         "pg-fabric",
+			Passive:           true,
+		}})
+		sp2.mustCall(t, liveHelperCmd{Op: "start_listening"})
+
+		sp1.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: veth1,
+			PeerASN:           65302,
+			HoldTimeSec:       30,
+			KeepaliveSec:      10,
+			ConnectRetrySec:   1,
+		}})
+		sp1.mustCall(t, liveHelperCmd{Op: "start_listening"})
+		waitHelperPeerState(t, sp2, veth2, "established", 15*time.Second)
+
+		// Take veth2 down and flush its neighbor cache so GoBGP cannot resolve
+		// the IPv6 link-local neighbor.
+		runIP(t, "-n", ns2, "link", "set", veth2, "down")
+		runIP(t, "-n", ns2, "-6", "neigh", "flush", "dev", veth2)
+
+		// 1. PutPeerGroup must succeed by demoting the down unnumbered member to pending.
+		sp2.mustCall(t, liveHelperCmd{Op: "put_peer_group", PeerGroup: &bgp.PeerGroupConfig{
+			Name:                "pg-fabric",
+			PeerASN:             65301,
+			Description:         "v2-updated-while-link-down",
+			HoldTimeSec:         24,
+			KeepaliveSec:        8,
+			ConnectRetrySec:     1,
+			Families:            []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast},
+			DefaultImportAction: bgp.RouteDispositionAccept,
+		}})
+		stDemoted := sp2.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: veth2}).PeerStatus
+		if stDemoted == nil || stDemoted.NeighborInterface != veth2 || stDemoted.Neighbor != "" || stDemoted.PeerGroup != "pg-fabric" {
+			t.Fatalf("expected demoted pending peer on down link, got %+v", stDemoted)
+		}
+
+		// Bring veth2 back up: member must auto-promote with the updated group timers (hold=24) and re-establish.
+		runIP(t, "-n", ns2, "link", "set", veth2, "up")
+		stRejoined := waitHelperPeerState(t, sp2, veth2, "established", 15*time.Second)
+		if stRejoined.HoldTimeSec != 24 || stRejoined.KeepaliveSec != 8 {
+			t.Fatalf("rejoined member did not inherit updated group timers: hold=%d keepalive=%d",
+				stRejoined.HoldTimeSec, stRejoined.KeepaliveSec)
+		}
+
+		// 2. Direct UpdatePeer on a live unnumbered peer while its link is down must also
+		// succeed (demoting to pending with the new config) and re-establish once link returns.
+		runIP(t, "-n", ns2, "link", "set", veth2, "down")
+		runIP(t, "-n", ns2, "-6", "neigh", "flush", "dev", veth2)
+		sp2.mustCall(t, liveHelperCmd{Op: "update_peer", Peer: &bgp.PeerConfig{
+			NeighborInterface: veth2,
+			PeerGroup:         "pg-fabric",
+			Passive:           true,
+			Description:       "updated-live-while-down",
+			HoldTimeSec:       18,
+			KeepaliveSec:      6,
+		}})
+		stUpdPending := sp2.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: veth2}).PeerStatus
+		if stUpdPending == nil || stUpdPending.Neighbor != "" || stUpdPending.Description != "updated-live-while-down" {
+			t.Fatalf("UpdatePeer while link down did not demote with new config: %+v", stUpdPending)
+		}
+
+		runIP(t, "-n", ns2, "link", "set", veth2, "up")
+		stAfterUpd := waitHelperPeerState(t, sp2, veth2, "established", 15*time.Second)
+		if stAfterUpd.Description != "updated-live-while-down" || stAfterUpd.HoldTimeSec != 18 {
+			t.Fatalf("rejoined member after UpdatePeer while down = (desc=%q hold=%d), want (updated-live-while-down, 18)",
+				stAfterUpd.Description, stAfterUpd.HoldTimeSec)
+		}
+
+		sp1.close()
+		sp2.close()
+	})
+
 	// Configure IPv4 addresses on veth1/veth2 for IPv4-transport SRv6 overlay + dynamic neighbor tests.
 	runIP(t, "-n", ns1, "addr", "add", "10.201.1.1/24", "dev", veth1)
 	runIP(t, "-n", ns2, "addr", "add", "10.201.1.2/24", "dev", veth2)
@@ -1864,9 +1957,12 @@ func TestPeerGroupAuthConflictPreflightAndRollback(t *testing.T) {
 
 	s.adminMu.Lock()
 	s.policyMu.Lock()
-	s.rollbackPeerGroupUpdateLocked(ctx, srv, prevPG, []bgp.PeerConfig{memberA, memberB}, nil, map[string]bool{
-		memberA.Neighbor: true,
-		memberB.Neighbor: false,
+	s.rollbackPeerGroupUpdateLocked(ctx, srv, prevPG, &peerGroupUpdatePlan{
+		liveMembers: []bgp.PeerConfig{memberA, memberB},
+		liveAdminDown: map[string]bool{
+			memberA.Neighbor: true,
+			memberB.Neighbor: false,
+		},
 	})
 	s.policyMu.Unlock()
 	s.adminMu.Unlock()

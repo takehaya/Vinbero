@@ -71,29 +71,40 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	}
 	s.dynMu.Unlock()
 
-	var (
-		liveAdminDown map[string]bool
-		liveMembers   []bgp.PeerConfig
-		familyRefresh []bgp.PeerConfig
-	)
+	var plan *peerGroupUpdatePlan
 	if exists {
 		var serr error
-		liveAdminDown, liveMembers, familyRefresh, serr = s.preparePeerGroupUpdateLocked(ctx, srv, existing, norm)
+		plan, serr = s.preparePeerGroupUpdateLocked(ctx, srv, existing, norm)
 		if serr != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, serr)
 		}
+		// Preflight group encoding/auth before demoting any down unnumbered
+		// member so an unreadable MD5 secret or bad group config leaves state untouched.
+		if perr := withAPIPeerGroup(norm, func(*gobgpapi.PeerGroup) error { return nil }); perr != nil {
+			return fmt.Errorf("put peer group %q: %w", norm.Name, perr)
+		}
+		if _, derr := s.demoteUnresolvablePlanMembersLocked(ctx, srv, plan); derr != nil {
+			return fmt.Errorf("put peer group %q: %w", norm.Name, derr)
+		}
 	}
 	updateCalled := false
-	if err := withAPIPeerGroup(norm, func(apiPG *gobgpapi.PeerGroup) error {
-		if exists {
-			updateCalled = true
-			_, uerr := srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
-			return uerr
+	err = withAPIPeerGroup(norm, func(apiPG *gobgpapi.PeerGroup) error {
+		if !exists {
+			return srv.AddPeerGroup(ctx, &gobgpapi.AddPeerGroupRequest{PeerGroup: apiPG})
 		}
-		return srv.AddPeerGroup(ctx, &gobgpapi.AddPeerGroupRequest{PeerGroup: apiPG})
-	}); err != nil {
+		updateCalled = true
+		_, uerr := srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
+		if uerr != nil && isUnnumberedPendingErr(uerr) {
+			demoted, derr := s.demoteUnresolvablePlanMembersLocked(ctx, srv, plan)
+			if derr == nil && demoted > 0 {
+				_, uerr = srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
+			}
+		}
+		return uerr
+	})
+	if err != nil {
 		if exists && updateCalled {
-			s.rollbackPeerGroupUpdateLocked(ctx, srv, existing, liveMembers, familyRefresh, liveAdminDown)
+			s.rollbackPeerGroupUpdateLocked(ctx, srv, existing, plan)
 		}
 		return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 	}
@@ -103,7 +114,7 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	s.dynMu.Unlock()
 
 	if exists {
-		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, liveMembers, familyRefresh, liveAdminDown); err != nil {
+		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, plan); err != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 		}
 	}
@@ -113,6 +124,13 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 		zap.Bool("updated", exists),
 	)
 	return nil
+}
+
+type peerGroupUpdatePlan struct {
+	liveByKey     map[string]*gobgpapi.Peer
+	liveAdminDown map[string]bool
+	liveMembers   []bgp.PeerConfig
+	familyRefresh []bgp.PeerConfig
 }
 
 // preparePeerGroupUpdateLocked snapshots every live member's admin state,
@@ -125,7 +143,7 @@ func (s *Session) preparePeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev, next bgp.PeerGroupConfig,
-) (map[string]bool, []bgp.PeerConfig, []bgp.PeerConfig, error) {
+) (*peerGroupUpdatePlan, error) {
 	liveByKey := make(map[string]*gobgpapi.Peer)
 	liveAdminDown := make(map[string]bool)
 	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
@@ -141,7 +159,7 @@ func (s *Session) preparePeerGroupUpdateLocked(
 			liveByKey[iface] = p
 		}
 	}); err != nil {
-		return nil, nil, nil, fmt.Errorf("snapshot members: %w", err)
+		return nil, fmt.Errorf("snapshot members: %w", err)
 	}
 
 	s.dynMu.Lock()
@@ -150,7 +168,7 @@ func (s *Session) preparePeerGroupUpdateLocked(
 
 	for _, member := range pendingMembers {
 		if err := auth.ValidateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
+			return nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
 		}
 	}
 	var (
@@ -159,7 +177,7 @@ func (s *Session) preparePeerGroupUpdateLocked(
 	)
 	for _, member := range allMembers {
 		if err := auth.ValidateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
+			return nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
 		}
 		live := liveByKey[member.Key()]
 		if live == nil {
@@ -170,11 +188,58 @@ func (s *Session) preparePeerGroupUpdateLocked(
 			continue
 		}
 		if err := withAPIPeer(member, &next, func(*gobgpapi.Peer) error { return nil }); err != nil {
-			return nil, nil, nil, fmt.Errorf("preflight member %s: %w", member.Key(), err)
+			return nil, fmt.Errorf("preflight member %s: %w", member.Key(), err)
 		}
 		familyRefresh = append(familyRefresh, member)
 	}
-	return liveAdminDown, liveMembers, familyRefresh, nil
+	return &peerGroupUpdatePlan{
+		liveByKey:     liveByKey,
+		liveAdminDown: liveAdminDown,
+		liveMembers:   liveMembers,
+		familyRefresh: familyRefresh,
+	}, nil
+}
+
+// demoteUnresolvablePlanMembersLocked moves any live unnumbered member in plan
+// whose interface is down or whose IPv6 link-local neighbor is unresolved back
+// into pendingUnnumbered before GoBGP's UpdatePeerGroup re-merges members.
+func (s *Session) demoteUnresolvablePlanMembersLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	plan *peerGroupUpdatePlan,
+) (int, error) {
+	if plan == nil || len(plan.liveMembers) == 0 {
+		return 0, nil
+	}
+	demotedKeys := make(map[string]struct{})
+	keptLive := plan.liveMembers[:0]
+	for _, member := range plan.liveMembers {
+		iface := member.NeighborInterface
+		if iface == "" || unnumberedLinkResolvable(iface) {
+			keptLive = append(keptLive, member)
+			continue
+		}
+		live := plan.liveByKey[iface]
+		resolved := resolvedAPIPeerAddr(live)
+		demoted := clonePeerConfig(member)
+		demoted.AdminDown = isPeerAdminDown(live)
+		if err := s.demoteLiveUnnumberedLocked(ctx, srv, iface, resolved, demoted, errUnnumberedLinkUnavailable); err != nil {
+			return len(demotedKeys), err
+		}
+		demotedKeys[iface] = struct{}{}
+	}
+	plan.liveMembers = keptLive
+	if len(demotedKeys) == 0 {
+		return 0, nil
+	}
+	keptRefresh := plan.familyRefresh[:0]
+	for _, member := range plan.familyRefresh {
+		if _, wasDemoted := demotedKeys[member.Key()]; !wasDemoted {
+			keptRefresh = append(keptRefresh, member)
+		}
+	}
+	plan.familyRefresh = keptRefresh
+	return len(demotedKeys), nil
 }
 
 func (s *Session) validatePeerGroupTcpAoKeychain(ctx context.Context, srv *gobgpsrv.BgpServer, a auth.PeerAuth) error {
@@ -231,22 +296,30 @@ func (s *Session) finishPeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev, next bgp.PeerGroupConfig,
-	liveMembers, familyRefresh []bgp.PeerConfig,
-	liveAdminDown map[string]bool,
+	plan *peerGroupUpdatePlan,
 ) error {
 	var errs []error
-	for _, member := range familyRefresh {
+	for _, member := range plan.familyRefresh {
 		if err := s.refreshGroupFamilyMemberLocked(ctx, srv, member, &next); err != nil {
+			if member.NeighborInterface != "" && isUnnumberedPendingErr(err) {
+				resolved := resolvedAPIPeerAddr(plan.liveByKey[member.NeighborInterface])
+				demoted := clonePeerConfig(member)
+				demoted.AdminDown = isPeerAdminDown(plan.liveByKey[member.NeighborInterface])
+				if derr := s.demoteLiveUnnumberedLocked(ctx, srv, member.NeighborInterface, resolved, demoted, err); derr != nil {
+					errs = append(errs, fmt.Errorf("refresh member %s: %w", member.Key(), derr))
+				}
+				continue
+			}
 			errs = append(errs, fmt.Errorf("refresh member %s: %w", member.Key(), err))
 		}
 	}
-	if err := s.reconcilePeerGroupMembersLocked(ctx, srv, next, liveAdminDown); err != nil {
+	if err := s.reconcilePeerGroupMembersLocked(ctx, srv, next, plan.liveAdminDown); err != nil {
 		errs = append(errs, fmt.Errorf("reconcile members: %w", err))
 	}
 	if len(errs) == 0 {
 		return nil
 	}
-	s.rollbackPeerGroupUpdateLocked(ctx, srv, prev, liveMembers, familyRefresh, liveAdminDown)
+	s.rollbackPeerGroupUpdateLocked(ctx, srv, prev, plan)
 	return errors.Join(errs...)
 }
 
@@ -254,10 +327,13 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev bgp.PeerGroupConfig,
-	liveMembers, familyRefresh []bgp.PeerConfig,
-	liveAdminDown map[string]bool,
+	plan *peerGroupUpdatePlan,
 ) {
 	rbCtx := context.WithoutCancel(ctx)
+	if _, derr := s.demoteUnresolvablePlanMembersLocked(rbCtx, srv, plan); derr != nil {
+		s.logger.Error("failed to demote unresolvable unnumbered members during peer group rollback",
+			zap.String("peer_group", prev.Name), zap.Error(derr))
+	}
 	if err := withAPIPeerGroup(prev, func(apiPG *gobgpapi.PeerGroup) error {
 		_, uerr := srv.UpdatePeerGroup(rbCtx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
 		return uerr
@@ -269,14 +345,14 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	s.dynMu.Lock()
 	s.peerGroups[prev.Name] = prev.Clone()
 	s.dynMu.Unlock()
-	s.restoreMissingPeerGroupMembersLocked(rbCtx, srv, prev, liveMembers, liveAdminDown)
-	for _, member := range familyRefresh {
+	s.restoreMissingPeerGroupMembersLocked(rbCtx, srv, prev, plan.liveMembers, plan.liveAdminDown)
+	for _, member := range plan.familyRefresh {
 		if err := s.refreshGroupFamilyMemberLocked(rbCtx, srv, member, &prev); err != nil {
 			s.logger.Error("failed to roll back group member after peer group error",
 				zap.String("peer", member.Key()), zap.Error(err))
 		}
 	}
-	if err := s.reconcilePeerGroupMembersLocked(rbCtx, srv, prev, liveAdminDown); err != nil {
+	if err := s.reconcilePeerGroupMembersLocked(rbCtx, srv, prev, plan.liveAdminDown); err != nil {
 		s.logger.Error("failed to reconcile members after peer group rollback",
 			zap.String("peer_group", prev.Name), zap.Error(err))
 	}
