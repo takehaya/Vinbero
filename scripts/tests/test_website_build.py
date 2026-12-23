@@ -677,8 +677,10 @@ async function open(href) {
     // The root of a version opens a book, English first.
     assert.deepEqual(await open(site + 'commit/' + sha + '/#top'), ['replace ' + site + 'commit/' + sha + '/en/#top']);
     assert.deepEqual(await open(site + 'commit/' + sha + '/index.html'), ['replace ' + site + 'commit/' + sha + '/en/']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/index'), ['replace ' + site + 'commit/' + sha + '/en/']);
     // A release read from the archive is found through versions.json.
     assert.deepEqual(await open(site + 'v0.1.0/'), ['replace ' + site + 'v0.1.0/ja/']);
+    assert.deepEqual(await open(site + 'v0.1.0/index'), ['replace ' + site + 'v0.1.0/ja/']);
     assert.deepEqual(await open(site + 'v0.2.0/ja/a.html'), ['write ja 404']);
     // A page or language that the revision lacks, and any other path.
     assert.deepEqual(await open(site + 'commit/' + sha + '/ja/missing.html'), ['write ja 404']);
@@ -688,6 +690,7 @@ async function open(href) {
     assert.deepEqual(await open(site + 'commit/' + sha + '/ja/design/en/vrf.html'), ['write ja 404']);
     assert.deepEqual(await open(site + 'v0.1.0/ja/en/missing.html'), ['write ja 404']);
     assert.deepEqual(await open(site + 'v0.1.0/en/missing.html'), ['write en 404']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/en/%XX'), ['write en 404']);
     assert.deepEqual(await open('https://example.org/elsewhere/en/'), ['write ja 404']);
 })().catch(error => { console.log(error); process.exit(1); });
 """], input=script, text=True, check=True)

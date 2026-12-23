@@ -12,12 +12,13 @@
     // Where to read the page if the reader cannot show it.
     let original = github;
     let route = '';
-    try {
-        if (location.pathname.startsWith(site.pathname)) {
-            route = decodeURIComponent(location.pathname.slice(site.pathname.length));
+    if (location.pathname.startsWith(site.pathname)) {
+        route = location.pathname.slice(site.pathname.length);
+        try {
+            route = decodeURIComponent(route);
+        } catch {
+            // Keep a malformed escape: it names no page, but the path still names a book.
         }
-    } catch {
-        // A malformed escape names no archived page.
     }
     const get = async (url, options) => {
         const response = await fetch(url, options);
@@ -59,7 +60,8 @@
     async function open() {
         const [, ref, rest = ''] = route.match(/^(commit\/[0-9a-f]{7,40}|v\d+\.\d+\.\d+)(?:\/(.*))?$/) || [];
         const [, lang, name = ''] = rest.match(/^(ja|en)(?:\/(.*))?$/) || [];
-        if (!ref || (!lang && rest !== '' && rest !== 'index.html')) return notFound();
+        // The root of a version is '', index.html or, as Pages serves files, index.
+        if (!ref || (!lang && !['', 'index.html', 'index'].includes(rest))) return notFound();
         // Fetch the layout of the book while the revision is looked up. It
         // names the scripts of the current books, which change with them.
         const layoutData = lang ? get(new URL('history/' + lang + '.json', site), fresh) : null;
