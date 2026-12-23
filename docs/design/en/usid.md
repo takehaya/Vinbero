@@ -67,7 +67,7 @@ flowchart TD
     TC -->|"other slots"| OTHER["existing End-family behaviors<br/>(outside this figure)"]
     AUX -->|"block_len_bytes / csid_len_bytes<br/>none of F3216 / F4816 / F3232"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0?"}
-    ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>XDP_PASS if there is no SRH"]
+    ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS"]
     ARG -->|no| HL{"hop limit ≤ 1?"}
     HL -->|yes| DROP
     HL -->|no| SHIFT["decrement hop limit by 1<br/>shift Argument to just after LBL"]
@@ -92,7 +92,7 @@ flowchart TD
 4. Move the Argument left to byte 4, right after the locator block, and zero-fill the freed tail: 2 bytes for uN, 4 bytes for uA
 5. Forward with the updated DA. uN uses the DA itself as the FIB lookup key, and uA uses the nexthop in the aux
 
-All offsets are compile-time constants, with one set per SID structure. At the start of the tail call, `usid_resolve_format` picks the structure from `aux->usid.block_len_bytes` and `csid_len_bytes`, and an entry that is none of F3216 / F4816 / F3232 is dropped there.
+All offsets are compile-time constants, with one set per SID structure. At the start of the tail call, `usid_resolve_format` picks the structure from `aux->usid.block_len_bytes` and `csid_len_bytes` (a `csid_len_bytes` of 0, which older F3216 entries hold, counts as 2 bytes), and an entry that is none of F3216 / F4816 / F3232 is dropped there.
 
 ### Why uN and uA shift by different widths
 
@@ -116,7 +116,7 @@ If uA shifted by 16 bits, it would forward without consuming the Function, and i
 
 A container may list several uSIDs of this node in a row. The DA after the shift then matches this node's prefix again, but handing the packet to the FIB does not bring it back into XDP, because it is addressed to the node itself, and it falls to the kernel. So after the shift the code looks up `sid_function_map` again and takes one of three courses.
 
-- If the lookup hits the same entry again, it keeps shifting in a loop. The limit is 5 iterations, which follows from an F3216 container holding at most 6 uSIDs (4 for F4816, 2 for F3232)
+- If the lookup hits the same entry again, it keeps shifting in a loop. The limit is 5 iterations, which follows from an F3216 container holding at most 6 uSIDs (4 iterations for F4816, 2 for F3232)
 - If it hits another local entry, it rewrites the tailcall context with that entry's action and aux and tail-calls the corresponding slot. Another uN and a terminal behavior are handled alike. If the slot is empty or writing the context fails, the packet is dropped (fail-closed)
 - Packets without an SRH are an exception. If the hit entry is none of uN / uA / uT / REPLACE-C-SID and the inner protocol is none of IPIP / IPv6 / Ethernet, the packet goes to the kernel instead of being tail-called. This is the same condition the no-SRH dispatcher uses. The built-in slots reached by the tail call also never read the upper-layer header of a packet without an SRH as an SRH. End, End.AN and End.T decapsulate with the USD flavor when the inner is IPIP / IPv6, and hand anything else to the kernel. The other built-in slots either branch on whether there is an SRH, or drop the packet unless the IPv6 Next Header is a type 4 Routing header (SRH). Packets without an SRH reach plugin slots too, so a plugin has to tell them apart by the dispatch type (`DISPATCH_NOSRH`) or check both the Next Header and the Routing Type. The SDK's `TAILCALL_PARSE_SRH` drops anything that is not an SRH
 - If the DA is none of this node's SIDs, the packet is forwarded
@@ -165,7 +165,7 @@ The aux is a union, and a variant for uSID was added to it.
 struct {
     __u8 nexthop[16];             // uA adjacency (unused for uN)
     __u8 block_len_bytes;         // 4 for F3216 / F3232, 6 for F4816
-    __u8 csid_len_bytes;          // C-SID length in bytes (2 or 4)
+    __u8 csid_len_bytes;          // C-SID length in bytes (2 or 4; 0 in an older F3216 entry means 2)
     __u8 _pad[2];
     __u8 target_block[16];        // End.LBS / End.XLBS target block
     __u8 target_block_len_bytes;  // target block length in bytes (0: no swap)
@@ -228,7 +228,7 @@ uN / uA / uT, the LBS family and the REPLACE family can be registered from a `lo
 
 Registration checks the following.
 
-- The pair of `usid_block_len` and `csid_len` must be 32/16 (F3216, the default), 48/16 (F4816) or 32/32 (F3232). Both are rejected on any other action, so that the fields cannot vanish silently in a round trip from Get to Create
+- For uN / uA / uT, the pair of `usid_block_len` and `csid_len` must be 32/16 (F3216, the default), 48/16 (F4816) or 32/32 (F3232). Both are rejected on actions outside the NEXT-C-SID and REPLACE-C-SID families (the LBS behaviors included), so that the fields cannot vanish silently in a round trip from Get to Create
 - The prefix length is block + node for uN (/48 for F3216) and block + node + function for uA (/64 for F3216)
 - A prefix whose node CSID is 0 is rejected. For uA, function CSID 0 is rejected too
 - A uN with a nexthop is rejected
@@ -255,7 +255,7 @@ vinbero sid create --trigger-prefix fd00:aaaa:b002:d004::/128 --action END_DT4 -
 vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN --flavor USD
 ```
 
-Use `--usid-block-len` to state the SID structure explicitly. For the NEXT-C-SID family (uN/uA/uT) the default is 32, and together with `--csid-len` (16 by default) it must form F3216 (32/16), F4816 (48/16) or F3232 (32/32). For the REPLACE-C-SID family (END_REPLACE / END_X_REPLACE / END_T_REPLACE) it is required and takes any byte-aligned length (`--csid-len` is 32 by default, or 16).
+Use `--usid-block-len` to state the SID structure explicitly. For the NEXT-C-SID family (uN/uA/uT) the default is 32, and together with `--csid-len` (16 by default) it must form F3216 (32/16), F4816 (48/16) or F3232 (32/32). For the REPLACE-C-SID family (END_REPLACE / END_X_REPLACE / END_T_REPLACE) it is required and takes any non-zero byte-aligned length, with the block and C-SID lengths adding up to at most 120 bits (`--csid-len` is 32 by default, or 16).
 
 ## REPLACE-C-SID (End / End.X / End.T)
 
@@ -267,7 +267,7 @@ The REPLACE-CSID flavor of RFC 9800 Sec.4.2 is implemented as `SRV6_LOCAL_ACTION
 - The flavor is taken from entry.Flavor as is. PSP has the two insertion points of RFC 9800 Sec.4.2.8 (a plain SL==0 after R09, and the compound condition of R20.1 after R20), and USP/USD call the existing SL=0 handlers at the S02 terminal. A bare SID without an SRH (reduced encap) is also decapsulated with USD: End(REP) forwards the inner packet through the FIB, and End.X(REP) forwards it to the adjacency as uA does
 - Forwarding uses `usid_forward`, as uN does. End(REP) uses the FIB for the replaced DA (NO_NEIGH goes to the kernel), and End.X(REP) uses the aux nexthop (as with uA, NO_NEIGH goes to tc and other failures are dropped)
 - USD for the End.X family (End.X / uA / End.X(REP)) forwards to adjacency J whether or not there is an SRH (RFC 8986 Sec.4.16.3). `endpoint_handle_usd_nexthop` handles the SRH case and `nosrh_decap_and_adj` the case without one, and both look up the adjacency while the outer packet is still there. If the neighbour is unresolved, the packet is decapsulated and then handed to tc; if the lookup fails for another reason, such as no route, the packet is dropped without decap. The Hop Limit / TTL of the exposed inner packet is decremented by 1 here, before the redirect, because the redirect does not go through the kernel forwarding path. The existing FIB-based decap paths (End.DT4 and so on) keep their existing behavior of not consuming the inner packet's lifetime, which is a separate issue
-- REPLACE has nothing like uN's in-loop consumption of consecutive C-SIDs of the same node. Instead, when the replaced DA matches a local SID of this node, End(REP) and End.T(REP) re-dispatch the packet by tail call to that entry's slot (`endpoint_local_redispatch`). End.X(REP) forwards to the adjacency, so it does not re-dispatch
+- REPLACE has nothing like uN's in-loop consumption of consecutive C-SIDs of the same node. Instead, when the replaced DA matches a local SID of this node, End(REP) and End.T(REP) re-dispatch the packet by tail call to that entry's slot (`endpoint_local_redispatch`). A held SID drops the packet, and a packet without an SRH that the SID's action cannot take goes to the kernel (XDP_PASS). End.X(REP) forwards to the adjacency, so it does not re-dispatch
 - End.T(REP) is the virtual API action `END_T_REPLACE` (104). The VRF binding covers this entry's own advance and the lookup at USD decap. It is not carried over when the advance lands on another local SID of this node and the packet is re-dispatched; the behavior of the entry it lands on is decided by that entry's own registration (to keep going through the VRF, register the next C-SID as END_T_REPLACE as well). This is the same intended design as uT's in-loop re-dispatch: an attacker can hit that local SID directly at /128, so it is no way around the VRF. As with uT, the VRF binding is in practice a bpf_fib_lookup with the VRF device as the ifindex, and `BPF_FIB_LOOKUP_DIRECT` makes it look up only that VRF's table without following ip rules ([vrf.md](vrf.md#ip-rule-and-the-cost-of-fib-lookups)). It uses the same property approach as uT and LBS: it is stored as END_REPLACE with the VRF ifindex aliased into the first 4 bytes of the aux, and takes no new tail-call slot. The data plane only replaces the FIB context at the two forwarding points of End(REP) and at USD decap with `aux_vrf_or_ingress_ifindex`. A plain End(REP) has a zero first word, so it falls back to the ingress; the first 16 bytes of End.X(REP) are a real nexthop, so End.X(REP) is not subject to this aliasing. vrf_name is required and is checked to be an existing VRF device, and List maps an END_REPLACE entry whose first word is non-zero back to END_T_REPLACE with the VRF name. `examples/end-t-replace/` proves the VRF lookup structurally with a blackhole in the main table
 
 Not generating ICMPv6 (R03/R14 drop silently) and capping the segment list at `MAX_SEGMENTS` instead of max_LE follow the policy of the whole codebase.

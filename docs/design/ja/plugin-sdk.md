@@ -15,7 +15,7 @@ Vinbero は XDP メインから各処理ステージの PROG_ARRAY へ `bpf_tail
 | `headend_v6_progs`   | `headend_v6` | headend IPv6     | 0-15 | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | headend L2       | 0-15 | **16-31** |
 
-L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2.Red の circuit のフレームだけです (`src/headend/srv6_headend.h` の `headend_should_encaps_l2_any`)。tail call の index には encap 先に選んだ entry の mode を使います (`src/dispatch/l2_headend.c`)。このため `headend_l2` の slot に登録した plugin に packet が届くのは、mode にその slot の番号を指定した BD peer を経由するときだけで、宛先 MAC の FDB entry がその peer を指す unicast のフレームで呼ばれます。
+L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2.Red の circuit のフレームだけです (`src/headend/srv6_headend.h` の `headend_should_encaps_l2_any`)。tail call の index には encap 先に選んだ entry の mode を使います (`src/dispatch/l2_headend.c`)。このため dispatcher が `headend_l2` の slot に登録した plugin を呼ぶのは、mode にその slot の番号を指定した BD peer を経由するときだけで、宛先 MAC の FDB entry がその peer を指す unicast のフレームで呼ばれます。headend の plugin が tail call で渡すこともできます (「戻りの契約」を参照)。
 
 ## SDK ヘッダ
 
@@ -417,7 +417,7 @@ _    = aux.Free(ctx, idx)
 sudo make install-sdk          # /usr/local/include/vinbero/ にヘッダを配置
 ```
 
-plugin のディレクトリ の Makefile は `sdk/c/Makefile.plugin` をテンプレートとして使えます:
+plugin のディレクトリの Makefile は `sdk/c/Makefile.plugin` をテンプレートとして使えます:
 
 ```makefile
 VINBERO_SDK_ROOT ?= /usr/local/include
@@ -515,7 +515,7 @@ endpoint  32    plugin:plugin_counter  3        594
 
 ### plugin 固有カウンタ
 
-「この plugin 内で deny した回数」「src IP 別の集計」など plugin のロジック 固有の計数は、plugin ELF 内で独自の `BPF_MAP_TYPE_PERCPU_ARRAY` / `HASH` を宣言してそこに書きます。`sdk/examples/plugin-counter/plugin.c` の `plugin_counter_map` が最小例で、bpftool から userspace 経由で読めます:
+「この plugin 内で deny した回数」「src IP 別の集計」など plugin のロジック固有の計数は、plugin ELF 内で独自の `BPF_MAP_TYPE_PERCPU_ARRAY` / `HASH` を宣言してそこに書きます。`sdk/examples/plugin-counter/plugin.c` の `plugin_counter_map` が最小例で、bpftool から userspace 経由で読めます:
 
 ```bash
 MAP_ID=$(sudo bpftool map show | awk '/name plugin_counter/ { sub(":","",$1); print $1; exit }')

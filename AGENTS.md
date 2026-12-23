@@ -68,7 +68,7 @@ Regenerate and commit generated outputs locally whenever their inputs change:
 
 ### Terms in both books
 
-Follow the words the code, CLI and proto use, and RFC 8986 / RFC 9252 / RFC 8402 for SRv6. Japanese pages write technical nouns in Latin script with a half-width space next to Japanese text: plugin, slot and map too (not プラグイン, スロット, マップ). The CLI is `vinbero`; write `vbctl` only for commands run inside the interop-clab image, where it is a symlink. Neighbour: "neighbour" for the Linux neighbour table and its entries (ARP / NDP), "neighbor" for a BGP neighbor; protocol names keep the RFC spelling (Neighbor Discovery, Neighbor Solicitation).
+Follow the words the code, CLI and proto use, and RFC 8986 / RFC 9252 / RFC 8402 for SRv6. Japanese pages write technical nouns in Latin script with a half-width space next to Japanese text: plugin, slot and map too (not プラグイン, スロット, マップ). The CLI is `vinbero`; write `vbctl` only for commands run inside the interop-clab image, where it is a symlink, or where an example defines a `vbctl` shell function. Neighbour: "neighbour" for the Linux neighbour table and its entries (ARP / NDP), "neighbor" for a BGP neighbor; protocol names keep the RFC spelling (Neighbor Discovery, Neighbor Solicitation).
 
 | Japanese | English |
 |---|---|
@@ -91,7 +91,7 @@ Follow the words the code, CLI and proto use, and RFC 8986 / RFC 9252 / RFC 8402
 | 閉じた / 開いた table | closed / open table |
 | 実体化 | materialize |
 | 独立 aux | standalone aux |
-| 隣接解決 | adjacency resolution |
+| 隣接解決 | adjacency resolution; neighbour resolution where it is the kernel's ARP / NDP step (`bpf_redirect_neigh`) |
 | 組み込み | built-in |
 
 ## Verification & Commit Checklist

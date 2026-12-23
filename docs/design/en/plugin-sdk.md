@@ -15,7 +15,7 @@ Vinbero dispatches from the XDP main program to the PROG_ARRAY of each processin
 | `headend_v6_progs`   | `headend_v6` | headend IPv6     | 0-15 | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | headend L2       | 0-15 | **16-31** |
 
-The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in `src/headend/srv6_headend.h`). It tail-calls at the mode of the entry it chose as the encap target (`src/dispatch/l2_headend.c`). A plugin registered in a `headend_l2` slot therefore receives packets only through a BD peer whose mode is that slot number: it runs for a unicast frame whose destination MAC has an FDB entry pointing at that peer.
+The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in `src/headend/srv6_headend.h`). It tail-calls at the mode of the entry it chose as the encap target (`src/dispatch/l2_headend.c`). The dispatcher therefore calls a plugin registered in a `headend_l2` slot only through a BD peer whose mode is that slot number: it runs for a unicast frame whose destination MAC has an FDB entry pointing at that peer. A headend plugin can also hand a packet to it by tail call (see "Return contract").
 
 ## SDK headers
 

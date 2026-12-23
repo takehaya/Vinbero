@@ -48,8 +48,8 @@ plugin の範囲より下の index には、built-in の behavior (enum の値�
 L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2.Red の circuit のフレームだけです。
 この判定は `src/headend/srv6_headend.h` の `headend_should_encaps_l2_any` にあります。
 tail call の index には、encap 先に選んだ entry の mode を使います (`src/dispatch/l2_headend.c`)。
-このため `headend_l2` の slot に登録した plugin にパケットが届くのは、mode にその slot の番号を指定した BD peer を経由するときだけです。
-宛先 MAC の FDB entry がその peer を指す unicast のフレームで呼ばれます。
+このため dispatcher が `headend_l2` の slot に登録した plugin を呼ぶのは、mode にその slot の番号を指定した BD peer を経由するときだけです。
+宛先 MAC の FDB entry がその peer を指す unicast のフレームで呼ばれます。headend の plugin が tail call で渡すこともできます。
 
 ## 戻りの契約
 

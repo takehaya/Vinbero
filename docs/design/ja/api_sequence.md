@@ -264,7 +264,7 @@ sequenceDiagram
     V-->>V: prefix パース → segments パース → BPF headend_v4_map 書き込み
     V-->>Op: Created [{trigger_prefix: "10.0.0.0/24"}]
 
-    Note over Op,V: H.Encaps.Red: Reduced SRH（先頭セグメントをDAに設定しSRHから省略）
+    Note over Op,V: H.Encaps.Red: Reduced SRH（先頭セグメントを DA に設定し SRH から省略）
 
     Op->>V: Headendv4Create<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24",<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"]}
     V-->>Op: Created
@@ -415,7 +415,7 @@ sequenceDiagram
     V-->>V: policy entry (HeadendEntry) 構築<br/>→ aux map (b6_policy variant) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
     V-->>Op: Created
 
-    Note over Op,V: End.B6 (Insert): 既存SRHの前に新しいSRHを挿入
+    Note over Op,V: End.B6 (Insert): 既存 SRH の前に新しい SRH を挿入
 
     Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:2::b7/128",<br/>action: End.B6,<br/>src_addr: "fc00:2::1",<br/>segments: ["fc00:4::1","fc00:5::1"],<br/>headend_mode: H.Insert}
     V-->>Op: Created
@@ -585,7 +585,7 @@ sequenceDiagram
 - headend_v6: 16-31（IPv6 headend の mode で選ぶ dispatch 先）
 - headend_l2: 16-31（BD peer の mode で選ぶ dispatch 先）
 
-**plugin 実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録した slot と同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡すこと（登録時にサーバが検査する契約）
+**plugin 実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録した slot と同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡すこと（登録時にサーバが検査しますが、簡単な静的検査なので素の return を見逃すことがあります。[plugin-sdk.md](plugin-sdk.md#戻りの契約)）
 
 ### plugin aux (SID 単位の設定値)
 
@@ -757,7 +757,7 @@ sequenceDiagram
     V->>BPF: ListSidFunctions → keys[]
     loop 各 key
         V->>BPF: RemoveSidFunction(key, OwnerRPC)<br/>(BGP や plugin が所有する SID は残す)
-        V-->>V: auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+        V-->>V: 削除できた SID の built-in aux だけ:<br/>auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
     end
     V-->>Op: {deleted_count: N}
 ```

@@ -585,7 +585,7 @@ Slot ranges:
 - headend_v6: 16-31 (dispatch target chosen by an IPv6 headend entry's mode)
 - headend_l2: 16-31 (dispatch target chosen by a BD peer's mode)
 
-At every exit, a plugin must either return through `tailcall_epilogue()`, which records the stats, or hand the packet with `bpf_tail_call` to a PROG_ARRAY of the same kind as its slot. The server checks this contract at registration.
+At every exit, a plugin must either return through `tailcall_epilogue()`, which records the stats, or hand the packet with `bpf_tail_call` to a PROG_ARRAY of the same kind as its slot. The server checks this at registration, but the check is a simple static one and can miss a bare return ([plugin-sdk.md](plugin-sdk.md#return-contract)).
 
 ### Plugin aux (per-SID configuration)
 
@@ -757,7 +757,7 @@ sequenceDiagram
     V->>BPF: ListSidFunctions → keys[]
     loop each key
         V->>BPF: RemoveSidFunction(key, OwnerRPC)<br/>(SIDs owned by BGP or a plugin stay)
-        V-->>V: auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
+        V-->>V: a removed SID with built-in aux only:<br/>auxAlloc.FreeOwner(idx, AuxOwnerBuiltin)
     end
     V-->>Op: {deleted_count: N}
 ```

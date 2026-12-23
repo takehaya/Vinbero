@@ -67,7 +67,7 @@ flowchart TD
     TC -->|"それ以外の slot"| OTHER["既存の End 系 behavior<br/>(この図の対象外)"]
     AUX -->|"block_len_bytes / csid_len_bytes が<br/>F3216 / F4816 / F3232 のどれでもない"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0 か"}
-    ARG -->|yes| TERM["classic End / End.X / End.T へ fall through<br/>SRH 無しなら XDP_PASS"]
+    ARG -->|yes| TERM["classic End / End.X / End.T へ fall through<br/>SRH 無しなら、USD で中身が IPv4 / IPv6 のとき decap、<br/>それ以外は XDP_PASS"]
     ARG -->|no| HL{"hop limit ≤ 1 か"}
     HL -->|yes| DROP
     HL -->|no| SHIFT["hop limit を 1 減らし<br/>Argument を LBL 直後へ shift"]
@@ -92,7 +92,7 @@ flowchart TD
 4. Argument を locator block の直後にあたる byte 4 へ左詰めし、空いた末尾をゼロ埋めします。uN は 2 byte、uA は 4 byte です
 5. 更新後の DA で転送します。uN は DA 自身を、uA は aux の nexthop を FIB lookup のキーにします
 
-offset はすべてコンパイル時定数で、SID 構造ごとに別の組を持ちます。tail call の冒頭で `usid_resolve_format` が `aux->usid.block_len_bytes` と `csid_len_bytes` から構造を決め、F3216 / F4816 / F3232 のどれでもない entry はそこで drop します。
+offset はすべてコンパイル時定数で、SID 構造ごとに別の組を持ちます。tail call の冒頭で `usid_resolve_format` が `aux->usid.block_len_bytes` と `csid_len_bytes` から構造を決め (古い F3216 の entry が持つ `csid_len_bytes` 0 は 2 byte とみなします)、F3216 / F4816 / F3232 のどれでもない entry はそこで drop します。
 
 ### shift 幅が uN と uA で違う理由
 
@@ -165,7 +165,7 @@ aux は union で、uSID 用の variant を追加しました。
 struct {
     __u8 nexthop[16];             // uA の adjacency (uN では未使用)
     __u8 block_len_bytes;         // F3216 / F3232 なら 4、F4816 なら 6
-    __u8 csid_len_bytes;          // C-SID の byte 長 (2 か 4)
+    __u8 csid_len_bytes;          // C-SID の byte 長 (2 か 4。古い F3216 の entry の 0 は 2 とみなす)
     __u8 _pad[2];
     __u8 target_block[16];        // End.LBS / End.XLBS の target block
     __u8 target_block_len_bytes;  // target block の byte 長 (0 なら swap しない)
@@ -228,7 +228,7 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 
 登録時の検査は次のとおりです。
 
-- `usid_block_len` と `csid_len` の組は 32/16 (F3216、既定)、48/16 (F4816)、32/32 (F3232) のみを受け付けます。他の action に付けた場合は拒否します。Get から Create への往復でフィールドが黙って消えないようにするためです
+- uN / uA / uT では、`usid_block_len` と `csid_len` の組は 32/16 (F3216、既定)、48/16 (F4816)、32/32 (F3232) のみを受け付けます。NEXT-C-SID 系と REPLACE-C-SID 系 (LBS 系を含む) 以外の action に付けた場合は拒否します。Get から Create への往復でフィールドが黙って消えないようにするためです
 - prefix 長は uN が block + node (F3216 なら /48)、uA が block + node + function (F3216 なら /64) です
 - node CSID が 0 の prefix は拒否します。uA は function CSID 0 も拒否します
 - uN に nexthop を付けた場合は拒否します
@@ -255,7 +255,7 @@ vinbero sid create --trigger-prefix fd00:aaaa:b002:d004::/128 --action END_DT4 -
 vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN --flavor USD
 ```
 
-`--usid-block-len` は SID 構造を明示する場合に使います。NEXT-C-SID 系 (uN/uA/uT) では既定が 32 で、`--csid-len` (既定 16) との組が F3216 (32/16)、F4816 (48/16)、F3232 (32/32) のどれかである必要があります。REPLACE-C-SID 系 (END_REPLACE / END_X_REPLACE / END_T_REPLACE) では必須で、byte 境界の任意長を取ります (`--csid-len` は 32 既定 / 16)。
+`--usid-block-len` は SID 構造を明示する場合に使います。NEXT-C-SID 系 (uN/uA/uT) では既定が 32 で、`--csid-len` (既定 16) との組が F3216 (32/16)、F4816 (48/16)、F3232 (32/32) のどれかである必要があります。REPLACE-C-SID 系 (END_REPLACE / END_X_REPLACE / END_T_REPLACE) では必須で、0 でない byte 境界の長さを取り、block と C-SID の長さの和は 120 bit 以下です (`--csid-len` は 32 既定 / 16)。
 
 ## REPLACE-C-SID (End / End.X / End.T)
 
@@ -267,7 +267,7 @@ RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE` (29
 - flavor は entry.Flavor をそのまま使います。PSP は RFC 9800 Sec.4.2.8 の 2 挿入点 (R09 の後は素の SL==0、R20 の後は R20.1 の複合条件)、USP/USD は S02 terminal で既存の SL=0 handler を呼びます。SRH なし (reduced encap) の bare SID も USD で decap します (End(REP) は inner の FIB 転送、End.X(REP) は uA と同じ adjacency 転送)
 - 転送は uN と同じ `usid_forward` です。End(REP) は置換後 DA の FIB (NO_NEIGH は kernel 渡し)、End.X(REP) は aux nexthop (uA と同じく、NO_NEIGH は tc 渡し、ほかの失敗は drop)
 - End.X 系 (End.X / uA / End.X(REP)) の USD は SRH の有無に関わらず adjacency J へ転送します (RFC 8986 Sec.4.16.3)。SRH ありは `endpoint_handle_usd_nexthop`、SRH なしは `nosrh_decap_and_adj` で、どちらも外側パケットが残っているうちに adjacency を引きます。neighbour が未解決なら decap してから tc へ渡し、経路が無いなどほかの理由で引けなければ decap せずに drop します。露出する inner パケットの Hop Limit / TTL は redirect 前にここで 1 消費します (redirect は kernel の転送経路を通らないため)。FIB ベースの既存 decap 経路 (End.DT4 等) は inner の寿命を消費しない既存挙動のままで、これは別途の課題です
-- REPLACE には uN のような同一ノード連続 C-SID の loop 内消費はありません。代わりに End(REP) と End.T(REP) は、置換後の DA が自ノードの local SID に一致すれば、その entry の slot へ tail call で re-dispatch します (`endpoint_local_redispatch`)。End.X(REP) は adjacency へ転送するので re-dispatch しません
+- REPLACE には uN のような同一ノード連続 C-SID の loop 内消費はありません。代わりに End(REP) と End.T(REP) は、置換後の DA が自ノードの local SID に一致すれば、その entry の slot へ tail call で re-dispatch します (`endpoint_local_redispatch`)。その SID が hold 中なら drop し、SRH の無いパケットをその action が扱えなければ kernel へ渡します (XDP_PASS)。End.X(REP) は adjacency へ転送するので re-dispatch しません
 - End.T(REP) は API の仮想 action `END_T_REPLACE` (104) です。VRF binding が及ぶのはこの entry 自身の advance と USD decap の lookup で、advance 先が自ノードの別 local SID だったときの re-dispatch には引き継ぎません。着地した entry の挙動はその entry 自身の登録が決めます (VRF を通したければ次の C-SID も END_T_REPLACE で登録します)。これは uT の loop 内 re-dispatch と同じ意図設計で、攻撃者はその local SID を /128 で直撃できるため VRF の迂回にはなりません。また VRF 束縛の実体は uT と同じく、VRF device を ifindex にした bpf_fib_lookup で、`BPF_FIB_LOOKUP_DIRECT` によりその VRF の table だけを引きます。ip rule はたどりません ([vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト))。uT や LBS と同じ property 方式で、実体は END_REPLACE + aux 先頭 4 byte への VRF ifindex の aliasing として格納し、新しい tail-call slot を消費しません。data plane は End(REP) の 2 つの転送点と USD decap の FIB context を `aux_vrf_or_ingress_ifindex` に置き換えるだけで、素の End(REP) は先頭 word が零なので ingress に fallback します (End.X(REP) の先頭 16 byte は実 nexthop なので aliasing の対象外)。vrf_name は必須で実在の VRF device を検証し、List は先頭 word 非零の END_REPLACE entry を END_T_REPLACE + VRF 名として逆引きします (`examples/end-t-replace/` が main table blackhole で VRF lookup を構造証明します)
 
 ICMPv6 を生成しない点 (R03/R14 は silent drop) と、segment list の上限を max_LE でなく `MAX_SEGMENTS` とする点は codebase 全体の方針に合わせています。
