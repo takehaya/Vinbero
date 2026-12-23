@@ -43,7 +43,7 @@ For manual BTF encoding, save this as `endpoint.json`:
 }
 ```
 
-With the Dplane program already registered, the independent aux API accepts the file:
+With the Dplane program already registered, the standalone aux API accepts the file:
 
 ```sh
 vinbero plugin aux alloc --map-type endpoint --slot 32 --json-file endpoint.json
@@ -55,9 +55,9 @@ vinbero plugin aux free --map-type endpoint --slot 32 --index 7
 
 `--json-file`, inline `--json` and `--raw` are mutually exclusive.
 Allocation alone does not bind an aux to a SID.
-Manual SIDs can reference independent aux with `sid create --plugin-aux-index`, but this does not create the host VRF grant required by this endpoint.
+Manual SIDs can reference standalone aux with `sid create --plugin-aux-index`, but this does not create the host VRF grant required by this endpoint.
 Use the Cplane workflow for actual VRF decapsulation.
-Independent aux and Cplane-generated aux have separate ownership and lifetimes; these commands cannot overwrite a Cplane-generated policy.
+Standalone aux and Cplane-generated aux have separate ownership and lifetimes; these commands cannot overwrite a Cplane-generated policy.
 
 ## Counters and checks
 
