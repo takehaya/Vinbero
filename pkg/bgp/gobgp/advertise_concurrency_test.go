@@ -55,7 +55,7 @@ func TestAdvertisementConcurrentWithdrawAndReadvertise(t *testing.T) {
 		},
 		{
 			name: "EVPN_RT3", key: evpnImetKey(r.RD, r.EthernetTag),
-			encode: func() (*apiutil.Path, error) { return encodeEVPNMulticastPath(r) },
+			encode: func() (*apiutil.Path, error) { return encodeTestRT3(r) },
 			withdraw: func(s *Session) error {
 				return s.WithdrawEVPNInclusiveMulticast(ctx, bgp.EVPNMcastKey{RD: r.RD, EthernetTag: r.EthernetTag})
 			},

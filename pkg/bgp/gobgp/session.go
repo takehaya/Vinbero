@@ -53,6 +53,9 @@ type Session struct {
 	// deferred it (bgp.GlobalConfig.DeferListen); zero otherwise. Guarded
 	// by srvMu.
 	deferredListenPort int32
+	// routerID is the BGP Identifier the session started with. Guarded by
+	// srvMu. RT3 uses it as the PMSI Ingress Replication tunnel identifier.
+	routerID netip.Addr
 
 	advMu      sync.Mutex
 	advertised map[bgp.RouteKey]uuid.UUID
@@ -188,6 +191,7 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 	}
 	s.server = srv
 	s.serveDone = serveDone
+	s.routerID, _ = netip.ParseAddr(cfg.RouterID)
 	s.deferredListenPort = deferred
 	s.logger.Info("BGP session started",
 		zap.Uint32("local_asn", cfg.LocalASN),
@@ -258,6 +262,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	serveDone := s.serveDone
 	s.server = nil
 	s.serveDone = nil
+	s.routerID = netip.Addr{}
 	s.srvMu.Unlock()
 	s.keyHashMu.Lock()
 	clear(s.keyHashes)

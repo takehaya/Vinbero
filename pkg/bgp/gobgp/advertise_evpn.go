@@ -95,11 +95,13 @@ func evpnAdvKey(rd string, etag uint32, mac, ipAddr string) bgp.RouteKey {
 // into the BGP RIB. The path UUID is tracked under {RD, EthernetTag} so a
 // later WithdrawEVPNInclusiveMulticast removes that exact path.
 func (s *Session) PushEVPNInclusiveMulticast(_ context.Context, r bgp.EVPNRoute) error {
-	srv := s.bgpServer()
+	s.srvMu.RLock()
+	srv, routerID := s.server, s.routerID
+	s.srvMu.RUnlock()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	path, err := encodeEVPNMulticastPath(r)
+	path, err := encodeEVPNMulticastPath(r, routerID)
 	if err != nil {
 		return err
 	}
@@ -145,10 +147,19 @@ func evpnImetKey(rd string, etag uint32) bgp.RouteKey {
 
 // encodeEVPNMulticastPath builds the gobgp Path for an RT3 advertisement: the
 // {RD, ETag, Originating Router IP} NLRI, an End.DT2M SID in the SRv6 L2
-// Service TLV (RFC 9252 §6.3), a PMSI Tunnel (Ingress Replication) attribute
-// whose endpoint is the originating router (RFC 7432 §11.2), the route targets
-// as extended communities, and the next hop in MP_REACH_NLRI.
-func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
+// Service TLV (RFC 9252 §6.3), a PMSI Tunnel (Ingress Replication) attribute,
+// the route targets as extended communities, and the next hop in
+// MP_REACH_NLRI.
+//
+// The PMSI tunnel identifier is the IPv4 BGP Identifier, not the IPv6
+// originating router address: FRR rejects an Ingress Replication PMSI
+// attribute whose length is not 9 (a 4-byte identifier) with an UPDATE
+// attribute length error and resets the session. Over SRv6 the replication
+// target is the End.DT2M SID, so receivers read only the PMSI label.
+func encodeEVPNMulticastPath(r bgp.EVPNRoute, routerID netip.Addr) (*apiutil.Path, error) {
+	if !routerID.Is4() || routerID.IsUnspecified() {
+		return nil, fmt.Errorf("EVPN RT3 PMSI tunnel identifier needs an IPv4 router ID: %q", routerID)
+	}
 	sid, err := netip.ParseAddr(r.SRv6SID)
 	if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
 		return nil, fmt.Errorf("EVPN RT3 SID must be a usable IPv6 SID: %q", r.SRv6SID)
@@ -181,7 +192,7 @@ func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
 	}
 
-	tid, err := gobgppkt.NewIngressReplTunnelID(nh)
+	tid, err := gobgppkt.NewIngressReplTunnelID(routerID)
 	if err != nil {
 		return nil, fmt.Errorf("build PMSI tunnel id: %w", err)
 	}

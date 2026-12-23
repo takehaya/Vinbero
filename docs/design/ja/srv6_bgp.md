@@ -308,7 +308,7 @@ EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が�
 
 - RT1 (Ethernet A-D): multi-homed segment についての集合的な主張を配ります。per-ES 形式 (Ethernet Tag = MAX-ET) は mass withdraw の signal と Single-Active bit を、per-EVI 形式は aliasing の着地先になる End.DT2U SID を運びます。詳細は [ecmp.md](./ecmp.md) の EVPN RT1 の節を参照してください。広報は `vinbero bgp advertise-evpn-ad` で、per-ES と per-EVI を対で出します。
 - RT2 (MAC/IP advertisement): 1 つの顧客 MAC (および任意で host IP) の所在を配ります。L2 では End.DT2U service SID に紐付け、その MAC 宛ての unicast フレームを SID へ encap します。Symmetric IRB を有効にすると、L2 Service TLV (End.DT2U) と L3 Service TLV (End.DT4 / End.DT6) の両方と Router's MAC extended community (`0x06:0x03`) を載せた Dual-TLV RT2 を交換し、host `/32` / `/128` 経路を tenant L3 VRF へも install します (RFC 9135)。
-- RT3 (Inclusive Multicast): BUM (broadcast / unknown-unicast / multicast) の flood 宛先を配ります。End.DT2M SID に紐付け、PMSI 属性で Ingress Replication を示します。
+- RT3 (Inclusive Multicast): BUM (broadcast / unknown-unicast / multicast) の flood 宛先を配ります。End.DT2M SID に紐付け、PMSI 属性で Ingress Replication を示します。PMSI の tunnel identifier には IPv4 の BGP router ID を入れます。FRR が Ingress Replication に 4 byte の identifier しか受け付けないためです。受信側は複製先を End.DT2M SID から取ります。
 - RT4 (Ethernet Segment): multi-homing で、1 つの顧客が複数 PE に接続していることを配ります。service SID は載せず、ES-Import RT で同じ segment に接続する PE 同士を結びます。
 - RT5 (IP Prefix Route): L3 サブネットの IPv4 / IPv6 prefix を EVPN で配ります (RFC 9136)。Interface-less モデル (End.DT4 / End.DT6 / End.DT46 L3 Service TLV を直接運ぶ) と、Gateway IP overlay モデル (GW-IP を RT2 の MAC/IP 経路から解決する) の両方に対応します。
 
