@@ -21,18 +21,20 @@
         const isDark = dark();
         if (isDark === drawnDark) return drawing;
         drawnDark = isDark;
+        // A failure is logged and never rejects the chain, so later
+        // redraws and printing still run.
         drawing = drawing.then(async () => {
-            window.mermaid.initialize({
-                startOnLoad: false,
-                securityLevel: 'strict',
-                theme: isDark ? 'dark' : 'default',
-                fontFamily: getComputedStyle(document.body).fontFamily,
-            });
-            for (const [block, source] of sources) {
-                block.removeAttribute('data-processed');
-                block.textContent = source;
-            }
             try {
+                window.mermaid.initialize({
+                    startOnLoad: false,
+                    securityLevel: 'strict',
+                    theme: isDark ? 'dark' : 'default',
+                    fontFamily: getComputedStyle(document.body).fontFamily,
+                });
+                for (const [block, source] of sources) {
+                    block.removeAttribute('data-processed');
+                    block.textContent = source;
+                }
                 await window.mermaid.run({nodes: blocks, suppressErrors: true});
             } catch (error) {
                 console.error('Cannot draw a Mermaid diagram', error);
@@ -41,15 +43,26 @@
         return drawing;
     }
 
+    // Print once Mermaid has loaded and no drawing is pending, including a
+    // redraw that a change of theme started while waiting.
     let loaded;
     const ready = new Promise(resolve => { loaded = resolve; });
+    async function settled() {
+        await ready;
+        let current;
+        do {
+            current = drawing;
+            await current;
+        } while (current !== drawing);
+    }
     const print = window.print;
-    window.print = () => ready.then(() => print.call(window));
+    window.print = () => settled().then(() => print.call(window));
 
     const loader = document.createElement('script');
     loader.src = new URL(mermaidScript, script.src).href;
     loader.onload = () => {
-        draw().then(loaded);
+        draw();
+        loaded();
         new MutationObserver(draw).observe(document.documentElement, {
             attributes: true,
             attributeFilter: ['class'],

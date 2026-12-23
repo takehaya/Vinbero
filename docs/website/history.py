@@ -27,7 +27,8 @@ REPO_URL = "https://github.com/takehaya/Vinbero"
 # Trees that hold the published pages, and the images those pages show.
 # Never glob them for pages: only the paths in the current outlines are read.
 SOURCE_TREES = ("docs", "examples", "sdk", "design")
-IMAGES = re.compile(r"(?:docs|examples|sdk)/.+\.(?:png|jpe?g|gif|svg)|design/(?:prime|logo|logo-w)\.png")
+IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".gif", ".svg")
+IMAGES = re.compile(r"(?:docs|examples|sdk|design)/.+\.(?:png|jpe?g|gif|svg)")
 
 # Apply mdBook's palette before the first paint, including while the reader
 # fetches the article. book.js expects the selected theme to be the only one
@@ -261,7 +262,9 @@ def build_archive(root: Path, site: Path, work: Path, head: str,
                     continue
                 url = paths[path]
                 oid = files.get(path)
-                if not oid:
+                # The revision's own outline comes first: a page that only an
+                # older outline lists never replaces a page at the same URL.
+                if not oid or url in pages:
                     continue
                 key = (lang, oid)
                 if key not in rendered:
@@ -318,7 +321,7 @@ def build_archive(root: Path, site: Path, work: Path, head: str,
             continue
         diagrams = {}
         for path, oid in files.items():
-            if not path.endswith((".svg", ".png")):
+            if not path.endswith(IMAGE_TYPES):
                 continue
             dest = store / (oid + Path(path).suffix)
             if not dest.exists():

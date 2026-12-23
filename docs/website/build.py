@@ -82,14 +82,19 @@ FIG_DEF_RE = re.compile(
     r'^!\[([^\]]*)\]\(([^)]*figures/svg/([^/)]+\.svg))\)\{([^}]*)\}\s*$'
 )
 FIG_REF_RE = re.compile(r'^(図)?\[-@fig:([\w-]+)\]$')
-MD_LINK_RE = re.compile(r'^(!?)\[((?:[^\]`]|`+[^`]*?`+)*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)$')
+# A link label may hold an image, as in [![Logo](logo.png)](https://...).
+LABEL = r'(?:!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)|[^\]`]|`+[^`]*?`+)*'
+MD_LINK_RE = re.compile(rf'^(!?)\[({LABEL})\]\(([^)\s]+(?:\s+"[^"]*")?)\)$')
+MD_IMAGE_RE = re.compile(r'!\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)')
 INLINE_TOKEN_RE = re.compile(
     r'(`+[^`]*?`+)'
-    r'|(!?\[(?:[^\]`]|`+[^`]*?`+)*\]\([^)\s]+(?:\s+"[^"]*")?\))'
+    rf'|(!?\[{LABEL}\]\([^)\s]+(?:\s+"[^"]*")?\))'
     r'|((?:図)?\[-@fig:[\w-]+\])'
-    # The image of a raw HTML <img>, outside code spans.
-    r'|(\bsrc="[^"]*")'
+    # A raw HTML <img> or <source>, outside code spans.
+    r'|(<(?:img|source)\b[^>]*>)'
 )
+# The image attributes of a raw HTML tag, quoted either way.
+IMAGE_ATTR_RE = re.compile(r'(\s(?:src|srcset)=)(["\'])(.*?)\2', re.S)
 FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})')
 MERMAID_FENCE_RE = re.compile(r'^(\s*)(`{3,}|~{3,})\s*mermaid\s*$')
 
@@ -263,6 +268,7 @@ def stage_image(
     target = raw_target.strip()
     if not target or re.match(r'^(?:[a-z][a-z0-9+.-]*:|//|#)', target, re.I):
         return raw_target
+    target, suffix = re.match(r'^([^?#]*)(.*)$', target).groups()
     resolved = ((src.root / orig_repo_path).parent / unquote(target)).resolve()
     try:
         rel_repo = resolved.relative_to(src.root).as_posix()
@@ -272,7 +278,22 @@ def stage_image(
         raise FileNotFoundError(f"{orig_repo_path}: missing image {raw_target!r} (resolved to {rel_repo})")
     if assets is not None:
         assets.add(rel_repo)
-    return posix_relpath(rel_repo, current_staged)
+    return posix_relpath(rel_repo, current_staged) + suffix
+
+
+def stage_tag_images(tag: str, stage) -> str:
+    """A raw <img> or <source> tag with each src and srcset image staged."""
+    def repl(match: re.Match[str]) -> str:
+        name, quote_mark, value = match.groups()
+        if name.strip().startswith("srcset"):
+            value = ", ".join(
+                " ".join([stage(parts[0]), *parts[1:]])
+                for candidate in value.split(",") if (parts := candidate.split())
+            )
+        else:
+            value = stage(value)
+        return f"{name}{quote_mark}{value}{quote_mark}"
+    return IMAGE_ATTR_RE.sub(repl, tag)
 
 
 def transform_inline_line(
@@ -284,13 +305,18 @@ def transform_inline_line(
     src: Source,
     assets: set[str] | None = None,
 ) -> str:
+    def stage(target: str) -> str:
+        return stage_image(target, orig_repo_path, current_staged, src, assets)
+
+    def md_image(match: re.Match[str]) -> str:
+        return f"![{match.group(1)}]({stage(match.group(2))}{match.group(3) or ''})"
+
     def repl_token(match: re.Match[str]) -> str:
         code_span, md_link, fig_ref = match.group(1), match.group(2), match.group(3)
         if code_span is not None:
             return code_span
         if match.group(4) is not None:
-            image = match.group(4)[len('src="'):-1]
-            return f'src="{stage_image(image, orig_repo_path, current_staged, src, assets)}"'
+            return stage_tag_images(match.group(4), stage)
         if fig_ref is not None:
             m_fig = FIG_REF_RE.match(fig_ref)
             assert m_fig is not None
@@ -309,9 +335,8 @@ def transform_inline_line(
         assert m_link is not None
         bang, label, target = m_link.group(1), m_link.group(2), m_link.group(3)
         if bang == "!":
-            m_title = re.match(r'^(\S+)(\s+"[^"]*")?$', target)
-            image = stage_image(m_title.group(1), orig_repo_path, current_staged, src, assets)
-            return f"![{label}]({image}{m_title.group(2) or ''})"
+            return MD_IMAGE_RE.sub(md_image, md_link)
+        label = MD_IMAGE_RE.sub(md_image, label)
         new_target = rewrite_link_target(
             target, orig_repo_path, current_staged, links, src
         )
@@ -325,7 +350,6 @@ def transform_inline_line(
 # switch instead, so the line is dropped when it stands next to the title.
 LANG_TOGGLE_LINE_RE = re.compile(
     r"^\*\((?:English|日本語)\s*[:：]\s*\[[^\]]*\]\((?:\./)?[^)\s]+\.md\)\)\*$"
-    r"|^\[(?:English[^\]]*|日本語[^\]]*)\]\((?:\./)?[^)\s]+\.md\)\.?$"
 )
 
 
@@ -529,7 +553,7 @@ def normalize_and_verify_built_site(
                 errors.append(f"{lang}: missing copied SVG figures/svg/{svg_name}")
 
     href_re = re.compile(r'href="([^"]+)"')
-    img_re = re.compile(r'<img\b[^>]*?\ssrc="([^"]+)"')
+    img_re = re.compile(r'<(?:img|source)\b[^>]*>')
     for html_path in html_files:
         rel_html = html_path.relative_to(site_dir).as_posix()
         if in_book(rel_html) in ("print.html", "404.html"):
@@ -594,12 +618,16 @@ def normalize_and_verify_built_site(
         new_content = href_re.sub(check_and_fix_href, content)
         if changed:
             html_path.write_text(new_content, encoding="utf-8")
-        for image in img_re.findall(content):
-            if re.match(r'^(?:[a-z][a-z0-9+.-]*:|//)', image, re.I):
-                continue
-            joined = posixpath.normpath(posixpath.join(posixpath.dirname(rel_html), unquote(image)))
-            if not (site_dir / joined).is_file():
-                errors.append(f"{rel_html}: broken image {image!r}")
+        for tag in img_re.findall(content):
+            for name, _, value in IMAGE_ATTR_RE.findall(tag):
+                candidates = value.split(",") if name.strip().startswith("srcset") else [value]
+                for image in (c.split()[0] for c in candidates if c.split()):
+                    if re.match(r'^(?:[a-z][a-z0-9+.-]*:|//|#)', image, re.I):
+                        continue
+                    path = re.match(r'^([^?#]*)', image).group(1)
+                    joined = posixpath.normpath(posixpath.join(posixpath.dirname(rel_html), unquote(path)))
+                    if not (site_dir / joined).is_file():
+                        errors.append(f"{rel_html}: broken image {image!r}")
 
     if errors:
         sys.exit("\n".join([f"{site_dir.relative_to(ROOT)}:"] + errors))

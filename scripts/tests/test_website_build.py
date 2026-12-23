@@ -102,9 +102,7 @@ class TestWebsiteBuild(unittest.TestCase):
                 "# SRv6 End Playground\n\nBody.\n",
             "# evpn-2site\n\n*(日本語: [README.ja.md](./README.ja.md))*\n\nBody.\n":
                 "# evpn-2site\n\nBody.\n",
-            "[English version is available](./README.md).\n\n# kunai\n\nBody.\n":
-                "# kunai\n\nBody.\n",
-            "[日本語](README.ja.md)\n\n# sdk\n\nBody.\n": "# sdk\n\nBody.\n",
+            "*(English: [README.md](./README.md))*\n\n# sdk\n\nBody.\n": "# sdk\n\nBody.\n",
             "# vrf\n\n*(日本語: [vrf.md](../ja/vrf.md))*\n\nBody.\n": "# vrf\n\nBody.\n",
         }
         links = build.Links(lang="ja", own={})
@@ -121,6 +119,8 @@ class TestWebsiteBuild(unittest.TestCase):
             "# Title\n\nEnglish: see [the guide](guide.md) for more.\n",
             "# Intro\n\nEnglish: see [the guide](guide.md).\n",
             "# Intro\n\n*(English: see [the guide](guide.md))*\n",
+            "# Intro\n\n[English API reference](guide.md)\n",
+            "[日本語](README.ja.md)\n\n# sdk\n",
         ):
             with self.subTest(text=text):
                 self.assertEqual(build.strip_language_toggle(text), text)
@@ -184,6 +184,22 @@ class TestWebsiteBuild(unittest.TestCase):
             self.assertIn('```html\n<img src="../../design/example.png">\n```', rendered)
             self.assertIn("![Remote](https://example.org/a.png)", rendered)
             self.assertEqual(assets, {"design/prime.png"})
+            (root / "design/logo-w.png").write_bytes(b"png")
+            text = (
+                "<picture><source srcset='../../design/logo-w.png 2x, ../../design/prime.png' "
+                'media="(prefers-color-scheme: dark)"><img src=\'../../design/prime.png?raw=true\'></picture>\n'
+                "[![Logo](../../design/prime.png#mark)](https://example.org) and "
+                '[![Logo](../../design/logo-w.png)](../../design/prime.png)\n'
+                'The packet has src="2001:db8::1".\n'
+            )
+            assets = set()
+            rendered = build.transform_markdown(text, "docs/en/README.md", "intro.md", {}, links, src, assets)
+            self.assertIn("srcset='design/logo-w.png 2x, design/prime.png'", rendered)
+            self.assertIn("src='design/prime.png?raw=true'", rendered)
+            self.assertIn("[![Logo](design/prime.png#mark)](https://example.org)", rendered)
+            self.assertIn(f"[![Logo](design/logo-w.png)]({build.REPO_URL}/blob/main/design/prime.png)", rendered)
+            self.assertIn('The packet has src="2001:db8::1".', rendered)
+            self.assertEqual(assets, {"design/prime.png", "design/logo-w.png"})
             for missing in ('<img src="../../design/missing.png">', "![x](../../design/missing.png)"):
                 with self.assertRaisesRegex(FileNotFoundError, "missing image"):
                     build.transform_markdown(missing, "docs/en/README.md", "intro.md", {}, links, src)
@@ -197,9 +213,11 @@ class TestWebsiteBuild(unittest.TestCase):
             (site / "ja/design/prime.png").write_bytes(b"png")
             with mock.patch.object(build, "ROOT", Path(tmp)):
                 build.normalize_and_verify_built_site(site, {"ja": ({}, set())})
-                (site / "ja/page.html").write_text('<p><img alt="" src="../design/prime.png"></p>')
-                with self.assertRaisesRegex(SystemExit, "broken image"):
-                    build.normalize_and_verify_built_site(site, {"ja": ({}, set())})
+                for page in ('<p><img alt="" src="../design/prime.png"></p>',
+                             "<picture><source srcset='design/prime.png 1x, design/dark.png 2x'></picture>"):
+                    (site / "ja/page.html").write_text(page)
+                    with self.assertRaisesRegex(SystemExit, "broken image"):
+                        build.normalize_and_verify_built_site(site, {"ja": ({}, set())})
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_printing_waits_for_the_diagrams(self):
@@ -207,34 +225,72 @@ class TestWebsiteBuild(unittest.TestCase):
         subprocess.run(["node", "-e", r"""
 const assert = require('node:assert/strict');
 const script = require('node:fs').readFileSync(0, 'utf8');
-const events = [];
-let loader;
-const block = {textContent: 'graph LR', removeAttribute() {}};
-const window = {
-    print: () => events.push('print'),
-    mermaid: {initialize() {}, run: async () => { events.push('drawn'); }},
-};
-const context = {
-    window, URL, console,
-    getComputedStyle: () => ({fontFamily: 'serif'}),
-    MutationObserver: class { observe() {} },
-    document: {
-        currentScript: {src: 'https://example.org/Vinbero/ja/mermaid-init.js?v=1'},
-        querySelectorAll: () => [block],
-        documentElement: {classList: {contains: () => false}},
-        body: {},
-        head: {append: element => { loader = element; }},
-        createElement: () => ({}),
-    },
-};
-require('node:vm').runInNewContext(script, context);
-assert.equal(loader.src, 'https://example.org/Vinbero/mermaid.min.js');
-window.print();
-setTimeout(() => {
-    assert.deepEqual(events, []);
-    loader.onload();
-    setTimeout(() => assert.deepEqual(events, ['drawn', 'print']), 10);
-}, 10);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+function page(mermaid) {
+    const events = [];
+    let loader, observer;
+    const classes = new Set(['light']);
+    const window = {print: () => events.push('print'), mermaid: mermaid(events)};
+    require('node:vm').runInNewContext(script, {
+        window, URL, console: {error: () => events.push('error')},
+        getComputedStyle: () => ({fontFamily: 'serif'}),
+        MutationObserver: class { constructor(f) { observer = f; } observe() {} },
+        document: {
+            currentScript: {src: 'https://example.org/Vinbero/ja/mermaid-init.js?v=1'},
+            querySelectorAll: () => [{textContent: 'graph LR', removeAttribute() {}}],
+            documentElement: {classList: {contains: name => classes.has(name)}},
+            body: {},
+            head: {append: element => { loader = element; }},
+            createElement: () => ({}),
+        },
+    });
+    const theme = name => { classes.clear(); classes.add(name); observer(); };
+    return {events, window, loader: () => loader, theme};
+}
+const drawing = events => ({
+    initialize() {},
+    run: async () => { await wait(20); events.push('drawn'); },
+});
+(async () => {
+    // Printing starts before Mermaid has loaded and waits for the drawing.
+    let p = page(drawing);
+    assert.equal(p.loader().src, 'https://example.org/Vinbero/mermaid.min.js');
+    p.window.print();
+    await wait(5);
+    assert.deepEqual(p.events, []);
+    p.loader().onload();
+    await wait(60);
+    assert.deepEqual(p.events, ['drawn', 'print']);
+
+    // A change of theme while printing waits is drawn before printing.
+    p = page(drawing);
+    p.loader().onload();
+    p.window.print();
+    await wait(5);
+    p.theme('navy');
+    await wait(80);
+    assert.deepEqual(p.events, ['drawn', 'drawn', 'print']);
+
+    // A failure is logged, and printing and later redraws still happen.
+    let calls = 0;
+    p = page(events => ({
+        initialize() { if (calls++ === 0) throw new Error('bad config'); },
+        run: async () => { events.push('drawn'); },
+    }));
+    p.loader().onload();
+    p.window.print();
+    await wait(20);
+    p.theme('navy');
+    await wait(20);
+    assert.deepEqual(p.events, ['error', 'print', 'drawn']);
+
+    // Without Mermaid, printing still happens.
+    p = page(drawing);
+    p.window.print();
+    p.loader().onerror();
+    await wait(5);
+    assert.deepEqual(p.events, ['error', 'print']);
+})().catch(error => { console.log(error); process.exit(1); });
 """], input=script, text=True, check=True)
 
     def test_vendored_mermaid_is_checked_against_its_checksum(self):
@@ -387,11 +443,13 @@ flowchart LR
         self.assertFalse(parity.same_block(ja, "```yaml\nmultiplier: 30   # down after three misses\n```"))
 
     def test_mermaid_edge_text_and_classes(self):
-        ja = "```mermaid\nflowchart LR\n    leg1(( )):::leg --- pe1\n    pe1 <-. 転送 .-> p\n    A -- 文字 --> B\n```"
-        en = "```mermaid\nflowchart LR\n    leg1(( )):::leg --- pe1\n    pe1 <-. Forwarding .-> p\n    A -- text --> B\n```"
+        ja = ("```mermaid\nflowchart LR\n    leg1(( )):::leg --- pe1\n    pe1 <-. 転送 .-> p\n"
+              "    A -- 文字 --> B\n    C --経路--> D --o E\n```")
+        en = ("```mermaid\nflowchart LR\n    leg1(( )):::leg --- pe1\n    pe1 <-. Forwarding .-> p\n"
+              "    A -- text --> B\n    C --path--> D --o E\n```")
         self.assertTrue(parity.same_block(ja, en))
         for old, new in (("--- pe1", "--> pe2"), ("<-. Forwarding .-> p", "<-. Forwarding .-> q"),
-                         ("A -- text --> B", "A -- text --- B")):
+                         ("A -- text --> B", "A -- text --- B"), ("D --o E", "F --o E")):
             with self.subTest(change=new):
                 self.assertFalse(parity.same_block(ja, en.replace(old, new)))
         chain = "```mermaid\nflowchart LR\n    A --- B --- C\n```"
@@ -555,6 +613,50 @@ class TestVersionHistory(unittest.TestCase):
             pages = build.history.public_pages(root, [head, first])
             self.assertEqual(list(pages["en"]), ["docs/en/README.md", "docs/design/en/vrf.md", "docs/design/en/ecmp.md"])
             self.assertEqual(pages["ja"]["docs/design/ja/ecmp.md"], "ecmp.html")
+
+    def test_archived_outline_page_never_replaces_a_page_at_the_same_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return build.history.git(root, *args)
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "docs@example.org")
+            git("config", "user.name", "Docs test")
+            for lang in ("ja", "en"):
+                (root / f"docs/{lang}").mkdir(parents=True)
+                (root / f"docs/{lang}/README.md").write_text(f"# Old {lang}\n")
+                (root / f"docs/{lang}/home.md").write_text(f"# New {lang}\n")
+                (root / f"docs/{lang}/a.md").write_text(f"# A {lang}\n")
+
+            def outlines(intro):
+                for lang, name in (("ja", "OUTLINE.md"), ("en", "OUTLINE.en.md")):
+                    (root / "docs" / name).write_text(
+                        f"# Outline\n[Home](docs/{lang}/{intro})\n## Part 1: Pages\n- [A](docs/{lang}/a.md)\n")
+
+            outlines("README.md")
+            git("add", "docs")
+            git("commit", "-qm", "intro in README")
+            outlines("home.md")
+            git("commit", "-qam", "intro in home")
+            head = git("rev-parse", "HEAD")
+            (root / "docs/website").mkdir()
+            (root / "docs/website/archive.js").write_text("")
+            site, work = root / "site", root / "work"
+            (site / "en").mkdir(parents=True)
+            (site / "ja").mkdir()
+            seen = {}
+
+            def prepare(text, lang):
+                seen.setdefault(lang, []).append(text)
+                return text
+
+            with mock.patch.object(build.history, "render_articles"), \
+                    mock.patch.object(build.history, "reader_layout", return_value={}):
+                build.history.build_archive(root, site, work, head, {}, {"main"}, True, prepare, lambda raw: [])
+            data = __import__("json").loads((site / f"commit/{head}/archive.json").read_text())
+            self.assertEqual(data["books"]["en"]["intro.html"][1], "docs/en/home.md")
 
     def test_pull_requests_build_head_only(self):
         # "" is false in a GitHub expression: `cond && '' || x` always gives x.

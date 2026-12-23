@@ -35,7 +35,9 @@ MERMAID_TEXT_RE = re.compile(
     r'accTitle|accDescr))\b.*$'
 )
 MERMAID_EDGE_TEXT_RE = re.compile(
-    r'(?<![-.=<])(<?(?:--|-\.|==))(?![-.=>])\s+(?:(?!--|-\.|\.-|==)[^|"])+?\s+'
+    # The text may touch the arrows (A --text--> B); an arrow such as --o or
+    # --x that ends at a node is not the start of a text.
+    r'(?<![-.=<])(<?(?:--|-\.|==))(?![-.=>]|[ox](?:\s|$))\s*(?:(?!--|-\.|\.-|==)[^|"])+?\s*'
     r'(-{2,}[->xo]|\.-+[>xo]?|={2,}[=>xo]|-{3,})'
 )
 MERMAID_ALIAS_RE = re.compile(r'^(\s*(?:participant|actor)\s+\S+\s+as)\b.*$')
