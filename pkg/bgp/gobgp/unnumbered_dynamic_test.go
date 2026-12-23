@@ -1633,6 +1633,165 @@ func TestDeleteDynamicNeighborDisconnectsAdmittedPeersAndAllowsGroupDelete(t *te
 	}
 }
 
+func TestDynamicNeighborPerPeerPolicyAppliedOnBootAndReconnect(t *testing.T) {
+	ctx := context.Background()
+	hubPort := freeLocalTCPPort(t)
+	c1Port := freeLocalTCPPort(t)
+	c2Port := freeLocalTCPPort(t)
+
+	hub := NewSession(zap.NewNop())
+	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: int32(hubPort)}); err != nil {
+		t.Fatalf("hub.Start: %v", err)
+	}
+	defer func() { _ = hub.Stop(ctx) }()
+
+	if err := hub.PutPolicy(ctx, bgp.RoutePolicy{
+		Name: "dyn-allow-all",
+		Statements: []bgp.PolicyStatement{{
+			Name:    "accept",
+			Actions: bgp.PolicyActions{Disposition: bgp.RouteDispositionAccept},
+		}},
+	}); err != nil {
+		t.Fatalf("hub.PutPolicy: %v", err)
+	}
+	if err := hub.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-dyn-pol",
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		ImportPolicies:      []string{"dyn-allow-all"},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("hub.PutPeerGroup: %v", err)
+	}
+	if err := hub.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix:          "127.0.0.0/24",
+		PeerGroup:       "pg-dyn-pol",
+		MaxDynamicPeers: 4,
+	}); err != nil {
+		t.Fatalf("hub.AddDynamicNeighbor: %v", err)
+	}
+
+	// 1. Pre-stage quarantine assignment for 127.0.0.21 BEFORE it ever connects
+	// (mirrors boot-time policy restore before dynamic peers dial in).
+	if err := hub.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target:        "127.0.0.21",
+		Direction:     bgp.PolicyDirectionImport,
+		DefaultAction: bgp.RouteDispositionReject,
+	}, false); err != nil {
+		t.Fatalf("hub.SetPolicyAssignment pre-staged 127.0.0.21: %v", err)
+	}
+
+	startClient := func(asn uint32, localIP string, port int) *Session {
+		c := NewSession(zap.NewNop())
+		if err := c.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: localIP, ListenPort: int32(port)}); err != nil {
+			t.Fatalf("client %s Start: %v", localIP, err)
+		}
+		if err := c.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor:        "127.0.0.1",
+			PeerASN:         65480,
+			LocalAddress:    localIP,
+			RemotePort:      uint16(hubPort),
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 1,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+		}); err != nil {
+			_ = c.Stop(ctx)
+			t.Fatalf("client %s AddPeer: %v", localIP, err)
+		}
+		return c
+	}
+
+	hasPrefix := func(pfx string) bool {
+		found := false
+		_ = hub.ListRoutes(bgp.FamilyIPv4Unicast, func(ev bgp.RouteEvent) {
+			if !ev.IsWithdraw && ev.Unicast != nil && ev.Unicast.Prefix == pfx {
+				found = true
+			}
+		})
+		return found
+	}
+	waitPrefix := func(pfx string, want bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && hasPrefix(pfx) != want {
+			time.Sleep(25 * time.Millisecond)
+		}
+		if hasPrefix(pfx) != want {
+			t.Fatalf("hub hasPrefix(%s) = %v, want %v", pfx, hasPrefix(pfx), want)
+		}
+	}
+
+	c1 := startClient(65481, "127.0.0.21", c1Port)
+	defer func() { _ = c1.Stop(ctx) }()
+	c2 := startClient(65482, "127.0.0.22", c2Port)
+
+	waitPeerState(t, hub, "127.0.0.21", "established", 10*time.Second)
+	waitPeerState(t, hub, "127.0.0.22", "established", 10*time.Second)
+
+	if err := advertiseHelperIPv4Unicast(c1, "10.93.1.0/24", "127.0.0.21"); err != nil {
+		t.Fatalf("c1 advertise: %v", err)
+	}
+	if err := advertiseHelperIPv4Unicast(c2, "10.93.2.0/24", "127.0.0.22"); err != nil {
+		t.Fatalf("c2 advertise: %v", err)
+	}
+
+	// Unquarantined 127.0.0.22 inherits pg-dyn-pol's [dyn-allow-all] and is accepted;
+	// pre-staged quarantined 127.0.0.21 MUST remain rejected.
+	waitPrefix("10.93.2.0/24", true)
+	waitPrefix("10.93.1.0/24", false)
+	time.Sleep(200 * time.Millisecond)
+	if hasPrefix("10.93.1.0/24") {
+		t.Fatal("10.93.1.0/24 accepted from pre-staged quarantined dynamic peer 127.0.0.21")
+	}
+
+	// 2. Quarantine live dynamic peer 127.0.0.22, then tear down and reconnect it
+	// from a brand-new client session so GoBGP runs stopNeighbor + newDynamicPeer.
+	if err := hub.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target:        "127.0.0.22",
+		Direction:     bgp.PolicyDirectionImport,
+		DefaultAction: bgp.RouteDispositionReject,
+	}, true); err != nil {
+		t.Fatalf("hub.SetPolicyAssignment live quarantine 127.0.0.22: %v", err)
+	}
+	waitPrefix("10.93.2.0/24", false)
+
+	// Stop c2 completely and wait until hub purges the dynamic peer entry.
+	_ = c2.Stop(ctx)
+	purgeDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(purgeDeadline) {
+		if _, err := hub.GetPeer(ctx, "127.0.0.22"); errors.Is(err, bgp.ErrPeerNotFound) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if st, err := hub.GetPeer(ctx, "127.0.0.22"); !errors.Is(err, bgp.ErrPeerNotFound) {
+		t.Fatalf("127.0.0.22 still present after disconnect: status=%+v err=%v", st, err)
+	}
+
+	// Reconnect 127.0.0.22 and re-advertise 10.93.2.0/24; quarantine MUST survive reconnect.
+	c2PortReconnect := freeLocalTCPPort(t)
+	c2Reconnect := startClient(65482, "127.0.0.22", c2PortReconnect)
+	defer func() { _ = c2Reconnect.Stop(ctx) }()
+	waitPeerState(t, hub, "127.0.0.22", "established", 10*time.Second)
+	if err := advertiseHelperIPv4Unicast(c2Reconnect, "10.93.2.0/24", "127.0.0.22"); err != nil {
+		t.Fatalf("c2Reconnect advertise: %v", err)
+	}
+	waitPrefix("10.93.2.0/24", false)
+	time.Sleep(250 * time.Millisecond)
+	if hasPrefix("10.93.2.0/24") {
+		t.Fatal("10.93.2.0/24 bypassed quarantine after dynamic peer 127.0.0.22 reconnected")
+	}
+
+	// 3. Removing the quarantine restores pg-dyn-pol's [dyn-allow-all] and accepts 10.93.2.0/24.
+	if err := hub.DeletePolicyAssignment(ctx, "127.0.0.22", bgp.PolicyDirectionImport, true); err != nil {
+		t.Fatalf("hub.DeletePolicyAssignment 127.0.0.22: %v", err)
+	}
+	waitPrefix("10.93.2.0/24", true)
+}
+
 func runNetnsCmd(t *testing.T, ns string, name string, args ...string) {
 	t.Helper()
 	full := append([]string{"netns", "exec", ns, name}, args...)

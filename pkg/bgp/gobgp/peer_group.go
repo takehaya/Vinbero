@@ -825,6 +825,7 @@ func peerGroupPolicyAssignment(dir bgp.PolicyDirection, names []string, def bgp.
 func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 	watchCtx, cancel := context.WithCancel(context.Background())
 	evictCh := make(chan dynamicEvictReq, dynamicEvictQueueSize)
+	policyWake := make(chan struct{}, 1)
 	pendingWake := make(chan struct{}, 1)
 	done := make(chan struct{})
 
@@ -850,7 +851,7 @@ func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		s.runDynamicEvictionWorker(watchCtx, srv, evictCh)
+		s.runDynamicEvictionWorker(watchCtx, srv, evictCh, policyWake)
 	}()
 	go func() {
 		defer wg.Done()
@@ -865,6 +866,7 @@ func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 	s.watchCancel = cancel
 	s.watchDone = done
 	s.evictCh = evictCh
+	s.policyWake = policyWake
 	s.pendingWake = pendingWake
 	s.watchMu.Unlock()
 	return nil
@@ -877,6 +879,7 @@ func (s *Session) stopDynamicPeerWatcher() <-chan struct{} {
 	s.watchCancel = nil
 	s.watchDone = nil
 	s.evictCh = nil
+	s.policyWake = nil
 	s.pendingWake = nil
 	s.watchMu.Unlock()
 	if cancel != nil {
@@ -885,7 +888,20 @@ func (s *Session) stopDynamicPeerWatcher() <-chan struct{} {
 	return done
 }
 
-func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.BgpServer, evictCh <-chan dynamicEvictReq) {
+func (s *Session) wakeDynamicPolicy() {
+	s.watchMu.Lock()
+	ch := s.policyWake
+	s.watchMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.BgpServer, evictCh <-chan dynamicEvictReq, policyWake <-chan struct{}) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -895,7 +911,94 @@ func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.Bg
 				return
 			}
 			s.processDynamicEvict(ctx, srv, req)
+		case <-policyWake:
+			if ctx.Err() != nil {
+				return
+			}
+			s.drainDynamicPolicyReapply(ctx, srv)
 		}
+	}
+}
+
+func (s *Session) drainDynamicPolicyReapply(ctx context.Context, srv *gobgpsrv.BgpServer) {
+	s.dynMu.Lock()
+	if len(s.pendingDynamicPolicy) == 0 {
+		s.dynMu.Unlock()
+		return
+	}
+	peers := make([]string, 0, len(s.pendingDynamicPolicy))
+	for addr := range s.pendingDynamicPolicy {
+		peers = append(peers, addr)
+	}
+	clear(s.pendingDynamicPolicy)
+	s.dynMu.Unlock()
+
+	for _, canon := range peers {
+		if ctx.Err() != nil {
+			return
+		}
+		s.reapplyDynamicPeerPolicy(ctx, srv, canon)
+	}
+}
+
+// reapplyDynamicPeerPolicy restores any per-neighbor policy assignment stored
+// in s.assignments onto a newly admitted dynamic peer (whose GoBGP policy was
+// rebuilt from its PeerGroup on connect/reconnect) and triggers a soft reset
+// so both directions immediately enforce the override.
+func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.BgpServer, canon string) {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+
+	if s.bgpServer() != srv {
+		return
+	}
+	_, hasImp := s.assignments[bgp.PolicyAssignmentKey{Target: canon, Direction: bgp.PolicyDirectionImport}]
+	_, hasExp := s.assignments[bgp.PolicyAssignmentKey{Target: canon, Direction: bgp.PolicyDirectionExport}]
+	if !hasImp && !hasExp {
+		return
+	}
+	live, resolved, err := s.resolveLivePeer(reqCtx, srv, canon, false)
+	if err != nil || live == nil || !isDynamicAPIPeer(live) {
+		return
+	}
+	if resolved == "" {
+		resolved = canon
+	}
+	resolvedCanon := canonicalPeerAddr(resolved)
+	pgName := peerGroupNameOfAPI(live)
+	s.dynMu.Lock()
+	pg, ok := s.peerGroups[pgName]
+	if ok {
+		pg = pg.Clone()
+	}
+	s.dynMu.Unlock()
+	if !ok {
+		return
+	}
+	applied := false
+	for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
+		if err := s.applyEffectiveMemberPolicyLocked(reqCtx, srv, pg, resolvedCanon, dir); err != nil {
+			s.logger.Warn("failed to reapply per-peer policy on dynamic neighbor",
+				zap.String("peer", resolvedCanon), zap.String("direction", string(dir)), zap.Error(err))
+			continue
+		}
+		applied = true
+	}
+	if !applied {
+		return
+	}
+	if err := srv.ResetPeer(reqCtx, &gobgpapi.ResetPeerRequest{
+		Address:   resolved,
+		Soft:      true,
+		Direction: gobgpapi.ResetPeerRequest_DIRECTION_BOTH,
+	}); err != nil {
+		s.logger.Warn("failed to soft-reset dynamic neighbor after policy reapply",
+			zap.String("peer", resolvedCanon), zap.Error(err))
 	}
 }
 
@@ -944,16 +1047,26 @@ func shouldEvictGhostDynamicPeer(live *gobgpapi.Peer) bool {
 // WatchPeer event and returns a dynamicEvictReq when the peer exceeds its
 // range's MaxDynamicPeers cap (checkGhost=false) or drops below OPENSENT so
 // the eviction worker can purge non-GR failed handshakes (checkGhost=true).
+// When per-peer policy assignments exist, newly admitted dynamic peers are
+// also queued for async policy re-application.
 func (s *Session) evaluateDynamicPeerEvent(ev *apiutil.WatchEventMessage_PeerEvent) dynamicEvictReq {
+	req, needPolicyWake := s.evaluateDynamicPeerEventState(ev)
+	if needPolicyWake {
+		s.wakeDynamicPolicy()
+	}
+	return req
+}
+
+func (s *Session) evaluateDynamicPeerEventState(ev *apiutil.WatchEventMessage_PeerEvent) (dynamicEvictReq, bool) {
 	if ev == nil || ev.Type == apiutil.PEER_EVENT_END_OF_INIT {
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	if ev.Peer.Conf.NeighborInterface != "" {
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	addr := ev.Peer.State.NeighborAddress
 	if !addr.IsValid() {
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	canon := canonicalPeerAddr(addr.String())
 	pg := ev.Peer.State.PeerGroup
@@ -965,37 +1078,41 @@ func (s *Session) evaluateDynamicPeerEvent(ev *apiutil.WatchEventMessage_PeerEve
 	defer s.dynMu.Unlock()
 
 	if _, isStatic := s.staticPeers[canon]; isStatic {
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	if ev.Peer.State.SessionState < gobgppkt.BGP_FSM_OPENSENT {
 		s.forgetDynamicPeerLocked(canon)
 		if pg != "" {
 			if _, _, ok := s.matchDynamicRangeLocked(addr, pg); ok {
-				return dynamicEvictReq{addr: canon, checkGhost: true}
+				return dynamicEvictReq{addr: canon, checkGhost: true}, false
 			}
 		}
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	if pg == "" {
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	rk, entry, ok := s.matchDynamicRangeLocked(addr, pg)
 	if !ok {
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	admitted := s.admittedDynamic[rk]
 	if _, already := admitted[canon]; already {
-		return dynamicEvictReq{}
+		return dynamicEvictReq{}, false
 	}
 	if uint32(len(admitted)) >= entry.cfg.MaxDynamicPeers {
-		return dynamicEvictReq{addr: canon}
+		return dynamicEvictReq{addr: canon}, false
 	}
 	if admitted == nil {
 		admitted = make(map[string]struct{})
 		s.admittedDynamic[rk] = admitted
 	}
 	admitted[canon] = struct{}{}
-	return dynamicEvictReq{}
+	if s.peerAssignmentCount.Load() > 0 {
+		s.pendingDynamicPolicy[canon] = struct{}{}
+		return dynamicEvictReq{}, true
+	}
+	return dynamicEvictReq{}, false
 }
 
 func (s *Session) forgetDynamicPeerLocked(canon string) {

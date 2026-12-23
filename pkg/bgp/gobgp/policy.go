@@ -247,11 +247,23 @@ func (s *Session) SetPolicyAssignment(ctx context.Context, assignment bgp.Policy
 			return fmt.Errorf("%w: %s", bgp.ErrPolicyNotFound, pname)
 		}
 	}
+	key := norm.Key()
+	prev, hadPrev := s.assignments[key]
+	// Publish the assignment and non-global count BEFORE probing GoBGP so any
+	// dynamic neighbor admitted concurrently either is found by lookupAPIPeer
+	// below or observes peerAssignmentCount > 0 in evaluateDynamicPeerEvent.
+	s.assignments[key] = norm.Clone()
+	s.syncPeerAssignmentCountLocked()
 	livePeer, err := s.applyAssignmentToGoBGPLocked(ctx, srv, norm)
 	if err != nil {
+		if hadPrev {
+			s.assignments[key] = prev
+		} else {
+			delete(s.assignments, key)
+		}
+		s.syncPeerAssignmentCountLocked()
 		return err
 	}
-	s.assignments[norm.Key()] = norm.Clone()
 	if !softReset {
 		return nil
 	}
@@ -291,6 +303,7 @@ func (s *Session) DeletePolicyAssignment(ctx context.Context, target string, dir
 		return err
 	}
 	delete(s.assignments, key)
+	s.syncPeerAssignmentCountLocked()
 	if !softReset {
 		return nil
 	}
@@ -337,7 +350,9 @@ func (s *Session) applyAssignmentToGoBGPLocked(ctx context.Context, srv *gobgpsr
 		return false, fmt.Errorf("lookup peer %s: %w", a.Target, err)
 	}
 	if existing == nil {
-		// Pre-staged before AddPeer: AddPeer injects ApplyPolicy on peer creation.
+		// Pre-staged before AddPeer or dynamic neighbor connection:
+		// AddPeer injects ApplyPolicy on static peer creation, and the
+		// dynamic peer watcher re-applies s.assignments on dynamic admission.
 		return false, nil
 	}
 	if err := srv.SetPolicyAssignment(ctx, &gobgpapi.SetPolicyAssignmentRequest{
@@ -437,6 +452,16 @@ func (s *Session) softResetPolicyDirection(ctx context.Context, srv *gobgpsrv.Bg
 		zap.String("direction", string(dir)),
 	)
 	return nil
+}
+
+func (s *Session) syncPeerAssignmentCountLocked() {
+	var n int32
+	for k := range s.assignments {
+		if k.Target != bgp.PolicyTargetGlobal {
+			n++
+		}
+	}
+	s.peerAssignmentCount.Store(n)
 }
 
 func (s *Session) buildPeerApplyPolicy(canonNeighbor string) *gobgpapi.ApplyPolicy {

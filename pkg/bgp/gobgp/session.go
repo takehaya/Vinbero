@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -75,24 +76,27 @@ type Session struct {
 	// Lock order when multiple mutexes are held: adminMu -> policyMu -> dynMu -> srvMu.
 	adminMu sync.Mutex
 
-	policyMu    sync.Mutex
-	definedSets map[bgp.DefinedSetKey]bgp.DefinedSet
-	policies    map[string]bgp.RoutePolicy
-	assignments map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
+	policyMu            sync.Mutex
+	definedSets         map[bgp.DefinedSetKey]bgp.DefinedSet
+	policies            map[string]bgp.RoutePolicy
+	assignments         map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
+	peerAssignmentCount atomic.Int32
 
-	dynMu              sync.Mutex
-	peerGroups         map[string]bgp.PeerGroupConfig
-	dynamicRanges      map[dynamicRangeKey]dynamicRangeEntry
-	staticPeers        map[string]struct{}
-	unnumberedAddrs    map[string]string
-	pendingUnnumbered  map[string]bgp.PeerConfig
-	groupFamilyMembers map[string]bgp.PeerConfig
-	admittedDynamic    map[dynamicRangeKey]map[string]struct{}
+	dynMu                sync.Mutex
+	peerGroups           map[string]bgp.PeerGroupConfig
+	dynamicRanges        map[dynamicRangeKey]dynamicRangeEntry
+	staticPeers          map[string]struct{}
+	unnumberedAddrs      map[string]string
+	pendingUnnumbered    map[string]bgp.PeerConfig
+	groupFamilyMembers   map[string]bgp.PeerConfig
+	admittedDynamic      map[dynamicRangeKey]map[string]struct{}
+	pendingDynamicPolicy map[string]struct{}
 
 	watchMu                 sync.Mutex
 	watchCancel             context.CancelFunc
 	watchDone               chan struct{}
 	evictCh                 chan dynamicEvictReq
+	policyWake              chan struct{}
 	pendingWake             chan struct{}
 	unnumberedRetryInterval time.Duration
 }
@@ -117,21 +121,22 @@ var (
 // NewSession returns an unstarted Session.
 func NewSession(logger *zap.Logger) *Session {
 	return &Session{
-		logger:             logger.Named("bgp.gobgp"),
-		advertised:         make(map[bgp.RouteKey]uuid.UUID),
-		producers:          make(map[bgp.RouteKey]string),
-		descriptions:       make(map[string]string),
-		keyHashes:          make(map[string]map[tcpAoKeyID][32]byte),
-		definedSets:        make(map[bgp.DefinedSetKey]bgp.DefinedSet),
-		policies:           make(map[string]bgp.RoutePolicy),
-		assignments:        make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
-		peerGroups:         make(map[string]bgp.PeerGroupConfig),
-		dynamicRanges:      make(map[dynamicRangeKey]dynamicRangeEntry),
-		staticPeers:        make(map[string]struct{}),
-		unnumberedAddrs:    make(map[string]string),
-		pendingUnnumbered:  make(map[string]bgp.PeerConfig),
-		groupFamilyMembers: make(map[string]bgp.PeerConfig),
-		admittedDynamic:    make(map[dynamicRangeKey]map[string]struct{}),
+		logger:               logger.Named("bgp.gobgp"),
+		advertised:           make(map[bgp.RouteKey]uuid.UUID),
+		producers:            make(map[bgp.RouteKey]string),
+		descriptions:         make(map[string]string),
+		keyHashes:            make(map[string]map[tcpAoKeyID][32]byte),
+		definedSets:          make(map[bgp.DefinedSetKey]bgp.DefinedSet),
+		policies:             make(map[string]bgp.RoutePolicy),
+		assignments:          make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
+		peerGroups:           make(map[string]bgp.PeerGroupConfig),
+		dynamicRanges:        make(map[dynamicRangeKey]dynamicRangeEntry),
+		staticPeers:          make(map[string]struct{}),
+		unnumberedAddrs:      make(map[string]string),
+		pendingUnnumbered:    make(map[string]bgp.PeerConfig),
+		groupFamilyMembers:   make(map[string]bgp.PeerConfig),
+		admittedDynamic:      make(map[dynamicRangeKey]map[string]struct{}),
+		pendingDynamicPolicy: make(map[string]struct{}),
 	}
 }
 
@@ -259,6 +264,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.definedSets)
 	clear(s.policies)
 	clear(s.assignments)
+	s.peerAssignmentCount.Store(0)
 	s.policyMu.Unlock()
 	s.dynMu.Lock()
 	clear(s.peerGroups)
@@ -268,6 +274,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.pendingUnnumbered)
 	clear(s.groupFamilyMembers)
 	clear(s.admittedDynamic)
+	clear(s.pendingDynamicPolicy)
 	s.dynMu.Unlock()
 	if srv == nil {
 		return nil
