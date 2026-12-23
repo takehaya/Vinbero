@@ -121,10 +121,18 @@ func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
 		return
 	}
 	var peers metrics.BGPPeerSource
+	var bfd metrics.BFDPeerSource
+	var peerStatuses metrics.BGPPeerStatusSource
+	var applier metrics.BGPApplierMetricsSource
 	var l3 metrics.L3ExportSource
 	var evpn metrics.EVPNExportSource
 	if bc.session != nil {
 		peers = bc.session
+		bfd = bc.session
+		peerStatuses = bc.session
+	}
+	if bc.applier != nil {
+		applier = bc.applier
 	}
 	if bc.exporter != nil {
 		l3 = bc.exporter
@@ -133,6 +141,7 @@ func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
 		evpn = bc.evpnExporter
 	}
 	srv.SetBGPMetricsSources(peers, l3, evpn)
+	srv.SetBGPHAMetricsSources(bfd, peerStatuses, applier)
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
@@ -1106,6 +1115,7 @@ func startBGPRuntime(
 	restartSync := newRestartSync(cfg, bc, cplaneMgr.RestartDecided, lg)
 	if restartSync != nil {
 		routeDemux.SetEndOfRIBHandler(restartSync.EndOfRIB)
+		srv.SetBGPRestartMetricsSource(restartSync)
 	}
 	// Plugins are stopped, not flushed, on shutdown: the daemon going away is
 	// not the operator taking a plugin away, and its entries should still be

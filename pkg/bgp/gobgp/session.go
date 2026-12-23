@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	gobgpapi "github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 	"go.uber.org/zap"
@@ -991,6 +992,9 @@ func (s *Session) GetPeer(ctx context.Context, neighbor string) (bgp.PeerStatus,
 	}
 	status := peerStatusFromAPI(found)
 	s.applyPeerDescription(&status)
+	if s.hasImportPolicy() {
+		adjustPolicyFilteredAccepted(srv, &status)
+	}
 	return status, nil
 }
 
@@ -1001,6 +1005,7 @@ func (s *Session) PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error) {
 	}
 	out := make([]bgp.PeerStatus, 0, 16)
 	seenIfaces := make(map[string]struct{})
+	checkPolicy := s.hasImportPolicy()
 	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{EnableAdvertised: true}, func(p *gobgpapi.Peer) {
 		st := peerStatusFromAPI(p)
 		s.applyPeerDescription(&st)
@@ -1011,6 +1016,11 @@ func (s *Session) PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list peer statuses: %w", err)
+	}
+	if checkPolicy {
+		for i := range out {
+			adjustPolicyFilteredAccepted(srv, &out[i])
+		}
 	}
 	for _, p := range s.pendingUnnumberedSnapshot() {
 		if _, seen := seenIfaces[p.NeighborInterface]; seen {
@@ -1030,6 +1040,64 @@ func (s *Session) applyPeerDescription(st *bgp.PeerStatus) {
 	}
 	if desc, ok := s.getPeerDescription(st.Neighbor); ok {
 		st.Description = desc
+	}
+}
+
+func (s *Session) hasImportPolicy() bool {
+	s.policyMu.Lock()
+	for k := range s.assignments {
+		if k.Direction == bgp.PolicyDirectionImport {
+			s.policyMu.Unlock()
+			return true
+		}
+	}
+	s.policyMu.Unlock()
+
+	s.dynMu.Lock()
+	for _, pg := range s.peerGroups {
+		if pg.HasImportProtection() {
+			s.dynMu.Unlock()
+			return true
+		}
+	}
+	s.dynMu.Unlock()
+	return false
+}
+
+func adjustPolicyFilteredAccepted(srv *gobgpsrv.BgpServer, st *bgp.PeerStatus) {
+	if st.SessionState != "established" || st.Neighbor == "" {
+		return
+	}
+	for i := range st.FamilyCounts {
+		fc := &st.FamilyCounts[i]
+		if fc.Received == 0 || fc.Accepted == 0 {
+			continue
+		}
+		rf, err := vinberoFamilyToAPI(fc.Family)
+		if err != nil {
+			continue
+		}
+		var filtered uint64
+		err = srv.ListPath(apiutil.ListPathRequest{
+			TableType:      gobgpapi.TableType_TABLE_TYPE_ADJ_IN,
+			Name:           st.Neighbor,
+			Family:         rf,
+			EnableFiltered: true,
+		}, func(_ gobgppkt.NLRI, paths []*apiutil.Path) {
+			for _, p := range paths {
+				if p.Filtered {
+					filtered++
+				}
+			}
+		})
+		if err != nil || filtered == 0 {
+			continue
+		}
+		if filtered >= fc.Accepted {
+			fc.Accepted = 0
+		} else {
+			fc.Accepted -= filtered
+		}
 	}
 }
 
@@ -1109,9 +1177,7 @@ func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 			st.AuthMode = auth.AuthModeMD5
 			st.AuthConfigured = true
 		}
-		if st.BfdEnabled {
-			st.BfdState = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
-		}
+		populatePeerBfdState(st, ps)
 	}
 	if ts := p.GetTimers().GetState(); ts != nil {
 		if u := ts.GetUptime(); u != nil && u.IsValid() && u.GetSeconds() > 0 {
@@ -1120,6 +1186,20 @@ func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 		if d := ts.GetDowntime(); d != nil && d.IsValid() && d.GetSeconds() > 0 {
 			st.DowntimeUnixSec = d.GetSeconds()
 		}
+	}
+}
+
+func populatePeerBfdState(st *bgp.PeerStatus, ps *gobgpapi.PeerState) {
+	if !st.BfdEnabled {
+		return
+	}
+	st.BfdState = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
+	if st.BfdState == nil {
+		return
+	}
+	st.BfdState.LocalAddress = st.LocalAddress
+	if st.Bfd != nil {
+		st.BfdState.Multihop = st.Bfd.Multihop
 	}
 }
 

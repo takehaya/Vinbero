@@ -59,14 +59,18 @@ type CplaneStatsSource interface {
 
 // Sources bundles the optional read-only providers collected on each scrape.
 type Sources struct {
-	StatsEnabled bool
-	Dataplane    DataplaneSource
-	Plugins      PluginNameSource
-	BGPPeers     BGPPeerSource
-	L3Export     L3ExportSource
-	EVPNExport   EVPNExportSource
-	Prober       ProberSource
-	Cplane       CplaneStatsSource
+	StatsEnabled    bool
+	Dataplane       DataplaneSource
+	Plugins         PluginNameSource
+	BGPPeers        BGPPeerSource
+	BFDPeers        BFDPeerSource
+	BGPPeerStatuses BGPPeerStatusSource
+	BGPApplier      BGPApplierMetricsSource
+	BGPRestart      BGPRestartMetricsSource
+	L3Export        L3ExportSource
+	EVPNExport      EVPNExportSource
+	Prober          ProberSource
+	Cplane          CplaneStatsSource
 }
 
 // NewHandler builds an isolated Prometheus Registry containing Go runtime,
@@ -120,6 +124,8 @@ type Collector struct {
 	cplaneQuarantined *prometheus.Desc
 	cplaneRestarts    *prometheus.Desc
 	cplaneMemBytes    *prometheus.Desc
+
+	bgpHA bgpHADescs
 
 	scrapeSuccess *prometheus.Desc
 }
@@ -283,6 +289,7 @@ func NewCollector(src Sources) *Collector {
 			"Current linear memory size in bytes for a WASM control-plane plugin.",
 			[]string{"name", "backend"}, nil,
 		),
+		bgpHA: newBGPHADescs(),
 		scrapeSuccess: prometheus.NewDesc(
 			"vinbero_scrape_success",
 			"Whether scraping a Vinbero metrics subsystem succeeded (1 or 0).",
@@ -306,6 +313,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range descs {
 		ch <- d
 	}
+	c.bgpHA.describe(ch)
 }
 
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
@@ -393,6 +401,7 @@ func (c *Collector) collectBGP(ch chan<- prometheus.Metric) {
 		}
 	}
 	c.collectBGPExports(ch)
+	c.collectBGPHA(ch)
 }
 
 func (c *Collector) collectBGPExports(ch chan<- prometheus.Metric) {

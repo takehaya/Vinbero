@@ -110,19 +110,21 @@ type (
 // prefix only covers endpoints of its own family, so the prefix's family is
 // the family of every gNB endpoint the ISD resolves.
 type mupISDEntry struct {
-	prefix netip.Prefix
-	sid    string
-	rts    []string
-	layout mupArgsLayout
+	prefix    netip.Prefix
+	sid       string
+	rts       []string
+	layout    mupArgsLayout
+	llgrStale bool
 }
 
 // mupDSDEntry is a Direct Segment Discovery route: the MUP segment id it carries,
 // the direct SID (locator:function) a T2ST tagged with that segment id resolves
 // to, and the route-targets that scope resolution to the same VPN (rtsIntersect).
 type mupDSDEntry struct {
-	segID uint64
-	sid   string
-	rts   []string
+	segID     uint64
+	sid       string
+	rts       []string
+	llgrStale bool
 }
 
 // mupSessionState holds a session route (T1ST or T2ST) plus the SID currently
@@ -179,7 +181,8 @@ type mupSessionState struct {
 	// replaces its own earlier advertisement removes the session and one from
 	// another path does so only with the same TEID (dropReplacedMUPT1ST). T1ST
 	// only.
-	source bgp.PathSource
+	source    bgp.PathSource
+	llgrStale bool
 }
 
 // mupUpsertSession returns the session state for key, creating it when absent.
@@ -250,7 +253,7 @@ func rtsIntersect(a, b []string) bool {
 // resolution. Withdraws also bypass it so a route accepted earlier is
 // always torn down. A Manager with no MUP-family binding keeps the
 // historical default-allow.
-func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
+func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw, llgrStale bool) {
 	a.mupMu.Lock()
 	defer a.mupMu.Unlock()
 	defer a.flushTrackedFailure(&a.mupWriteFailed)
@@ -289,13 +292,13 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, 
 	}
 	switch r.Type {
 	case bgp.MUPRouteTypeISD:
-		a.applyMUPISD(r, withdraw)
+		a.applyMUPISD(r, withdraw, llgrStale)
 	case bgp.MUPRouteTypeDSD:
-		a.applyMUPDSD(r, withdraw)
+		a.applyMUPDSD(r, withdraw, llgrStale)
 	case bgp.MUPRouteTypeT1ST:
-		a.applyMUPT1ST(fam, r, src, withdraw)
+		a.applyMUPT1ST(fam, r, src, withdraw, llgrStale)
 	case bgp.MUPRouteTypeT2ST:
-		a.applyMUPT2ST(fam, r, withdraw)
+		a.applyMUPT2ST(fam, r, withdraw, llgrStale)
 	default:
 		a.logger.Warn("unknown MUP route type", zap.String("type", r.Type.String()))
 	}
@@ -304,7 +307,7 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, 
 // applyMUPISD records (or removes) an Interwork Segment Discovery route in the
 // resolution table, then re-reconciles every downlink session: an arriving ISD
 // may satisfy a deferred T1ST, a withdrawn one may strand an installed T1ST.
-func (a *Applier) applyMUPISD(r *bgp.MUPRoute, withdraw bool) {
+func (a *Applier) applyMUPISD(r *bgp.MUPRoute, withdraw, llgrStale bool) {
 	prefix, err := netip.ParsePrefix(r.Prefix)
 	if err != nil {
 		a.logger.Error("parse MUP ISD prefix", zap.String("prefix", r.Prefix), zap.Error(err))
@@ -336,7 +339,7 @@ func (a *Applier) applyMUPISD(r *bgp.MUPRoute, withdraw bool) {
 			return
 		}
 		layout := mupDownlinkArgsLayout(prefix.Addr().Is4(), r.SIDStructure, r.EndpointBehavior)
-		a.mupISD[key] = mupISDEntry{prefix: prefix, sid: r.SRv6SID, rts: slices.Clone(r.RTs), layout: layout}
+		a.mupISD[key] = mupISDEntry{prefix: prefix, sid: r.SRv6SID, rts: slices.Clone(r.RTs), layout: layout, llgrStale: llgrStale}
 		a.logMUPISDArgsLayout(r, layout)
 	}
 	a.logger.Info("MUP ISD segment discovery",
@@ -367,7 +370,7 @@ func (a *Applier) logMUPISDArgsLayout(r *bgp.MUPRoute, layout mupArgsLayout) {
 // applyMUPDSD records (or removes) a Direct Segment Discovery route in the
 // resolution table, keyed by its MUP segment id, then re-reconciles every
 // uplink session.
-func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
+func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw, llgrStale bool) {
 	key := mupDSDKey{rd: r.RD, address: r.Address}
 	if withdraw {
 		delete(a.mupDSD, key)
@@ -402,7 +405,7 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 				}
 			}
 		}
-		a.mupDSD[key] = mupDSDEntry{segID: seg, sid: r.SRv6SID, rts: slices.Clone(r.RTs)}
+		a.mupDSD[key] = mupDSDEntry{segID: seg, sid: r.SRv6SID, rts: slices.Clone(r.RTs), llgrStale: llgrStale}
 	}
 	a.logger.Info("MUP DSD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
@@ -474,7 +477,7 @@ func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
 // downlink transform per UE prefix (last advertise wins). The route's TEID
 // rides in the composed SID, so a re-advertise with a different TEID
 // replaces the install.
-func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
+func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw, llgrStale bool) {
 	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
 	if withdraw {
 		st, ok := a.mupT1ST[key]
@@ -525,6 +528,7 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSour
 	st.route = *r
 	st.fam = fam
 	st.source = src
+	st.llgrStale = llgrStale
 	st.ownLayout = a.mupT1STOwnLayout(r, endpoint)
 	a.reconcileMUPT1ST(key)
 }
@@ -917,7 +921,7 @@ func (a *Applier) mupT2STDataPlane(endpoint netip.Addr, endpointStr string) mupT
 // data-plane install against the current DSD table. fam scopes the uplink
 // instance resolution: the session installs under the instance of the binding
 // whose import RTs matched it (0 = default).
-func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
+func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw, llgrStale bool) {
 	key := mupT2STKey{rd: r.RD, endpoint: r.Endpoint, teid: r.TEID, teidLen: r.TEIDLen}
 	if withdraw {
 		st, ok := a.mupT2ST[key]
@@ -970,6 +974,7 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	st.route = *r
 	st.withdrawn = false
 	st.fam = fam
+	st.llgrStale = llgrStale
 	a.reconcileMUPT2ST(key)
 	a.reconcileMUPT1STForGTP4Src(r.RD)
 }

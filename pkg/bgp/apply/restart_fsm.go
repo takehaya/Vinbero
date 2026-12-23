@@ -1,7 +1,9 @@
 package apply
 
 import (
+	"cmp"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -125,6 +127,54 @@ func (r *RestartStateMachine) PendingCount() int {
 	n := r.pendingCount
 	r.mu.Unlock()
 	return n
+}
+
+// RestartPhaseCount aggregates tracked peers in one (family, phase) bucket.
+type RestartPhaseCount struct {
+	Family bgp.Family
+	Phase  SyncPhase
+	Count  int
+}
+
+// RestartStats is a point-in-time read-only snapshot of Graceful Restart / LLGR
+// synchronization state exposed to Prometheus /metrics.
+type RestartStats struct {
+	Active bool
+	Phases []RestartPhaseCount
+}
+
+// RestartMetricsSnapshot returns a lock-safe read-only snapshot of the state
+// machine: Active is true while armed and still waiting for End-of-RIB or the
+// restart timeout, and Phases counts tracked peers per (family, phase) sorted
+// deterministically.
+func (r *RestartStateMachine) RestartMetricsSnapshot() RestartStats {
+	if r == nil {
+		return RestartStats{}
+	}
+	type bucket struct {
+		family bgp.Family
+		phase  SyncPhase
+	}
+	r.mu.Lock()
+	active := r.armed && !r.done
+	counts := make(map[bucket]int)
+	for rw, ph := range r.states {
+		counts[bucket{family: rw.family, phase: ph}]++
+	}
+	r.mu.Unlock()
+
+	phases := make([]RestartPhaseCount, 0, len(counts))
+	for k, n := range counts {
+		phases = append(phases, RestartPhaseCount{
+			Family: k.family,
+			Phase:  k.phase,
+			Count:  n,
+		})
+	}
+	slices.SortFunc(phases, func(a, b RestartPhaseCount) int {
+		return cmp.Or(cmp.Compare(a.Family, b.Family), cmp.Compare(a.Phase, b.Phase))
+	})
+	return RestartStats{Active: active, Phases: phases}
 }
 
 // Configure sets the peer/family End-of-RIB markers to wait for on a deferred
