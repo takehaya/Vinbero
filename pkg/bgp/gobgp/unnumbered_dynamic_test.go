@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	"go.uber.org/zap"
@@ -582,44 +583,63 @@ func TestDynamicNeighborGhostPeerDoesNotLockOutCap(t *testing.T) {
 		}
 	}
 
-	// Ghost peer: OPENSENT -> IDLE (and ACTIVE) must free slot and return eviction target immediately.
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_OPENSENT)); evict != "" {
-		t.Fatalf("OPENSENT evicted = %q, want empty", evict)
+	// Ghost peer: OPENSENT -> IDLE (and ACTIVE) frees slot and requests a ghost check.
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_OPENSENT)); evict.addr != "" {
+		t.Fatalf("OPENSENT evicted = %+v, want empty", evict)
 	}
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_IDLE)); evict != "10.241.0.1" {
-		t.Fatalf("ghost IDLE evicted = %q, want 10.241.0.1", evict)
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_IDLE)); evict != (dynamicEvictReq{addr: "10.241.0.1", checkGhost: true}) {
+		t.Fatalf("ghost IDLE evicted = %+v, want {10.241.0.1, checkGhost=true}", evict)
 	}
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_ACTIVE)); evict != "10.241.0.1" {
-		t.Fatalf("ghost ACTIVE evicted = %q, want 10.241.0.1", evict)
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_ACTIVE)); evict != (dynamicEvictReq{addr: "10.241.0.1", checkGhost: true}) {
+		t.Fatalf("ghost ACTIVE evicted = %+v, want {10.241.0.1, checkGhost=true}", evict)
 	}
 
-	// Legitimate peer now fits in the 1-slot cap, reaches ESTABLISHED, then drops to ACTIVE (GR wait): NOT evicted.
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_OPENSENT)); evict != "" {
-		t.Fatalf("peer 2 OPENSENT evicted = %q, want empty", evict)
+	// Legitimate peer now fits in the 1-slot cap; over-cap peer 3 gets immediate eviction (checkGhost=false).
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_OPENSENT)); evict.addr != "" {
+		t.Fatalf("peer 2 OPENSENT evicted = %+v, want empty", evict)
 	}
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ESTABLISHED)); evict != "" {
-		t.Fatalf("peer 2 ESTABLISHED evicted = %q, want empty", evict)
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ESTABLISHED)); evict.addr != "" {
+		t.Fatalf("peer 2 ESTABLISHED evicted = %+v, want empty", evict)
 	}
-	// Over-cap peer 3 reaching ESTABLISHED must still be evicted and not recorded as established.
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.3", gobgppkt.BGP_FSM_ESTABLISHED)); evict != "10.241.0.3" {
-		t.Fatalf("over-cap peer 3 ESTABLISHED evicted = %q, want 10.241.0.3", evict)
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.3", gobgppkt.BGP_FSM_ESTABLISHED)); evict != (dynamicEvictReq{addr: "10.241.0.3", checkGhost: false}) {
+		t.Fatalf("over-cap peer 3 ESTABLISHED evicted = %+v, want {10.241.0.3, checkGhost=false}", evict)
 	}
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_IDLE)); evict != "" {
-		t.Fatalf("peer 2 IDLE evicted = %q, want empty", evict)
+
+	// Authoritative GR-helper ghost check: PeerRestarting=true is NEVER evicted (even across
+	// failed reconnects back to IDLE/ACTIVE); non-GR IDLE/ACTIVE dynamic peer IS evicted;
+	// OPENSENT/ESTABLISHED or static peer is NEVER evicted.
+	if shouldEvictGhostDynamicPeer(&gobgpapi.Peer{
+		Conf:            &gobgpapi.PeerConf{PeerGroup: "pg-dyn"},
+		State:           &gobgpapi.PeerState{SessionState: gobgpapi.PeerState_SESSION_STATE_IDLE},
+		GracefulRestart: &gobgpapi.GracefulRestart{PeerRestarting: true},
+	}) {
+		t.Fatal("GR-helper restarting dynamic peer in IDLE must NOT be evicted")
 	}
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ACTIVE)); evict != "" {
-		t.Fatalf("previously-established peer 2 ACTIVE evicted = %q, want empty (GR wait)", evict)
+	if shouldEvictGhostDynamicPeer(&gobgpapi.Peer{
+		Conf:            &gobgpapi.PeerConf{PeerGroup: "pg-dyn"},
+		State:           &gobgpapi.PeerState{SessionState: gobgpapi.PeerState_SESSION_STATE_ACTIVE},
+		GracefulRestart: &gobgpapi.GracefulRestart{PeerRestarting: true},
+	}) {
+		t.Fatal("GR-helper restarting dynamic peer in ACTIVE must NOT be evicted")
 	}
-	// A failed reconnect attempt during GR helper wait (OPENSENT -> IDLE -> ACTIVE)
-	// must NOT evict peer 2 or tear down its stale routes before the restart timer ends.
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_OPENSENT)); evict != "" {
-		t.Fatalf("peer 2 GR reconnect OPENSENT evicted = %q, want empty", evict)
+	if !shouldEvictGhostDynamicPeer(&gobgpapi.Peer{
+		Conf:            &gobgpapi.PeerConf{PeerGroup: "pg-dyn"},
+		State:           &gobgpapi.PeerState{SessionState: gobgpapi.PeerState_SESSION_STATE_IDLE},
+		GracefulRestart: &gobgpapi.GracefulRestart{PeerRestarting: false},
+	}) {
+		t.Fatal("non-GR dynamic peer in IDLE MUST be evicted")
 	}
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_IDLE)); evict != "" {
-		t.Fatalf("peer 2 failed GR reconnect IDLE evicted = %q, want empty (GR helper must keep stale routes)", evict)
+	if shouldEvictGhostDynamicPeer(&gobgpapi.Peer{
+		Conf:  &gobgpapi.PeerConf{PeerGroup: "pg-dyn"},
+		State: &gobgpapi.PeerState{SessionState: gobgpapi.PeerState_SESSION_STATE_OPENSENT},
+	}) {
+		t.Fatal("reconnecting dynamic peer in OPENSENT must NOT be evicted")
 	}
-	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ACTIVE)); evict != "" {
-		t.Fatalf("peer 2 failed GR reconnect ACTIVE evicted = %q, want empty (GR helper must keep stale routes)", evict)
+	if shouldEvictGhostDynamicPeer(&gobgpapi.Peer{
+		Conf:  &gobgpapi.PeerConf{NeighborAddress: "10.241.0.9", PeerGroup: "pg-dyn"},
+		State: &gobgpapi.PeerState{SessionState: gobgpapi.PeerState_SESSION_STATE_ACTIVE},
+	}) {
+		t.Fatal("static peer must NOT be evicted by ghost check")
 	}
 
 	// 2. Live GoBGP loopback test: TCP connect-then-close ghost from 127.0.0.2 must not
@@ -755,16 +775,98 @@ func BenchmarkDynamicNeighborAdmission64Peers(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		for i := range 64 {
-			if evict := s.evaluateDynamicPeerEvent(upEvents[i]); evict != "" {
-				b.Fatalf("peer %d unexpectedly evicted: %s", i, evict)
+			if evict := s.evaluateDynamicPeerEvent(upEvents[i]); evict.addr != "" {
+				b.Fatalf("peer %d unexpectedly evicted: %+v", i, evict)
 			}
 		}
-		if evict := s.evaluateDynamicPeerEvent(upEvents[64]); evict != "10.240.0.65" {
-			b.Fatalf("65th peer evict = %q, want 10.240.0.65", evict)
+		if evict := s.evaluateDynamicPeerEvent(upEvents[64]); evict.addr != "10.240.0.65" || evict.checkGhost {
+			b.Fatalf("65th peer evict = %+v, want {10.240.0.65, checkGhost=false}", evict)
 		}
 		for i := range 64 {
 			s.evaluateDynamicPeerEvent(downEvents[i])
 		}
+	}
+}
+
+func TestPeerGroupUpdatePreservesAdminStateAndRefreshesGRFamilies(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+
+	gr := &bgp.GracefulRestart{
+		RestartTimeSec: 90,
+		Families:       []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast},
+	}
+
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:            "pg-admin-gr",
+		PeerASN:         65501,
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 5,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+	}); err != nil {
+		t.Fatalf("PutPeerGroup initial: %v", err)
+	}
+
+	// Member 1: added UP, then administratively disabled via DisablePeer; also has GR + inherited families.
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "198.51.100.11",
+		PeerGroup:       "pg-admin-gr",
+		GracefulRestart: gr,
+	}); err != nil {
+		t.Fatalf("AddPeer member 1: %v", err)
+	}
+	if err := s.DisablePeer(ctx, "198.51.100.11", "maintenance"); err != nil {
+		t.Fatalf("DisablePeer member 1: %v", err)
+	}
+
+	// Member 2: added AdminDown=true, then administratively enabled via EnablePeer.
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "198.51.100.12",
+		PeerGroup:       "pg-admin-gr",
+		AdminDown:       true,
+		GracefulRestart: gr,
+	}); err != nil {
+		t.Fatalf("AddPeer member 2: %v", err)
+	}
+	if err := s.EnablePeer(ctx, "198.51.100.12"); err != nil {
+		t.Fatalf("EnablePeer member 2: %v", err)
+	}
+
+	// Update PeerGroup changing PeerASN (forces GoBGP member re-add), Families, and AddPathsReceive.
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:            "pg-admin-gr",
+		PeerASN:         65502,
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 5,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyVPNv4},
+		AddPathsReceive: true,
+	}); err != nil {
+		t.Fatalf("PutPeerGroup update: %v", err)
+	}
+
+	st1, err := s.GetPeer(ctx, "198.51.100.11")
+	if err != nil {
+		t.Fatalf("GetPeer member 1: %v", err)
+	}
+	if !st1.AdminDown || st1.AdminState != "down" {
+		t.Fatalf("member 1 admin state reverted after PutPeerGroup: down=%v state=%q", st1.AdminDown, st1.AdminState)
+	}
+	if st1.PeerASN != 65502 || !st1.AddPathsReceive || len(st1.Families) != 2 {
+		t.Fatalf("member 1 did not inherit updated group ASN/families/add-paths: %+v", st1)
+	}
+
+	st2, err := s.GetPeer(ctx, "198.51.100.12")
+	if err != nil {
+		t.Fatalf("GetPeer member 2: %v", err)
+	}
+	if st2.AdminDown || st2.AdminState != "up" {
+		t.Fatalf("member 2 admin state reverted after PutPeerGroup: down=%v state=%q", st2.AdminDown, st2.AdminState)
+	}
+	if st2.PeerASN != 65502 || !st2.AddPathsReceive || len(st2.Families) != 2 {
+		t.Fatalf("member 2 did not inherit updated group ASN/families/add-paths: %+v", st2)
 	}
 }
 

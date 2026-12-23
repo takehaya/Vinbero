@@ -229,6 +229,9 @@ func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv
 	if resolved != "" {
 		s.staticPeers[resolved] = struct{}{}
 	}
+	if strings.TrimSpace(p.PeerGroup) != "" && p.GracefulRestart != nil && len(p.Families) == 0 {
+		s.grGroupMembers[ifname] = clonePeerConfig(p)
+	}
 	s.dynMu.Unlock()
 	if p.AdminDown {
 		if aerr := s.waitPeerAdminState(addCtx, srv, resolved, true); aerr != nil {

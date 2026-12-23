@@ -442,7 +442,10 @@ func (s *Session) softResetPolicyDirection(ctx context.Context, srv *gobgpsrv.Bg
 func (s *Session) buildPeerApplyPolicy(canonNeighbor string) *gobgpapi.ApplyPolicy {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	return s.buildPeerApplyPolicyLocked(canonNeighbor)
+}
 
+func (s *Session) buildPeerApplyPolicyLocked(canonNeighbor string) *gobgpapi.ApplyPolicy {
 	imp, hasImp := s.assignments[bgp.PolicyAssignmentKey{Target: canonNeighbor, Direction: bgp.PolicyDirectionImport}]
 	exp, hasExp := s.assignments[bgp.PolicyAssignmentKey{Target: canonNeighbor, Direction: bgp.PolicyDirectionExport}]
 	if !hasImp && !hasExp {
