@@ -80,13 +80,14 @@ type Session struct {
 	policies    map[string]bgp.RoutePolicy
 	assignments map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
 
-	dynMu             sync.Mutex
-	peerGroups        map[string]bgp.PeerGroupConfig
-	dynamicRanges     map[dynamicRangeKey]dynamicRangeEntry
-	staticPeers       map[string]struct{}
-	unnumberedAddrs   map[string]string
-	pendingUnnumbered map[string]bgp.PeerConfig
-	admittedDynamic   map[dynamicRangeKey]map[string]struct{}
+	dynMu              sync.Mutex
+	peerGroups         map[string]bgp.PeerGroupConfig
+	dynamicRanges      map[dynamicRangeKey]dynamicRangeEntry
+	staticPeers        map[string]struct{}
+	unnumberedAddrs    map[string]string
+	pendingUnnumbered  map[string]bgp.PeerConfig
+	admittedDynamic    map[dynamicRangeKey]map[string]struct{}
+	establishedDynamic map[string]struct{}
 
 	watchMu                 sync.Mutex
 	watchCancel             context.CancelFunc
@@ -116,20 +117,21 @@ var (
 // NewSession returns an unstarted Session.
 func NewSession(logger *zap.Logger) *Session {
 	return &Session{
-		logger:            logger.Named("bgp.gobgp"),
-		advertised:        make(map[bgp.RouteKey]uuid.UUID),
-		producers:         make(map[bgp.RouteKey]string),
-		descriptions:      make(map[string]string),
-		keyHashes:         make(map[string]map[tcpAoKeyID][32]byte),
-		definedSets:       make(map[bgp.DefinedSetKey]bgp.DefinedSet),
-		policies:          make(map[string]bgp.RoutePolicy),
-		assignments:       make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
-		peerGroups:        make(map[string]bgp.PeerGroupConfig),
-		dynamicRanges:     make(map[dynamicRangeKey]dynamicRangeEntry),
-		staticPeers:       make(map[string]struct{}),
-		unnumberedAddrs:   make(map[string]string),
-		pendingUnnumbered: make(map[string]bgp.PeerConfig),
-		admittedDynamic:   make(map[dynamicRangeKey]map[string]struct{}),
+		logger:             logger.Named("bgp.gobgp"),
+		advertised:         make(map[bgp.RouteKey]uuid.UUID),
+		producers:          make(map[bgp.RouteKey]string),
+		descriptions:       make(map[string]string),
+		keyHashes:          make(map[string]map[tcpAoKeyID][32]byte),
+		definedSets:        make(map[bgp.DefinedSetKey]bgp.DefinedSet),
+		policies:           make(map[string]bgp.RoutePolicy),
+		assignments:        make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
+		peerGroups:         make(map[string]bgp.PeerGroupConfig),
+		dynamicRanges:      make(map[dynamicRangeKey]dynamicRangeEntry),
+		staticPeers:        make(map[string]struct{}),
+		unnumberedAddrs:    make(map[string]string),
+		pendingUnnumbered:  make(map[string]bgp.PeerConfig),
+		admittedDynamic:    make(map[dynamicRangeKey]map[string]struct{}),
+		establishedDynamic: make(map[string]struct{}),
 	}
 }
 
@@ -265,6 +267,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.unnumberedAddrs)
 	clear(s.pendingUnnumbered)
 	clear(s.admittedDynamic)
+	clear(s.establishedDynamic)
 	s.dynMu.Unlock()
 	if srv == nil {
 		return nil
@@ -809,6 +812,7 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 		delete(s.unnumberedAddrs, iface)
 	}
 	s.forgetDynamicPeerLocked(canonResolved)
+	delete(s.establishedDynamic, canonResolved)
 	s.dynMu.Unlock()
 	s.deletePeerDescription(neighbor)
 	s.deletePeerDescription(canonResolved)

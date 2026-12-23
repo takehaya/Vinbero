@@ -45,18 +45,20 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 	s.dynMu.Lock()
-	defer s.dynMu.Unlock()
 
 	srv := s.bgpServer()
 	if srv == nil {
+		s.dynMu.Unlock()
 		return bgp.ErrSessionNotStarted
 	}
 	if err := s.validatePeerGroupPoliciesLocked(norm); err != nil {
+		s.dynMu.Unlock()
 		return err
 	}
 	existing, exists := s.peerGroups[norm.Name]
 	if exists {
 		if err := s.validatePeerGroupUpdateAgainstDynamicLocked(existing, norm); err != nil {
+			s.dynMu.Unlock()
 			return err
 		}
 	}
@@ -67,15 +69,84 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 		}
 		return srv.AddPeerGroup(ctx, &gobgpapi.AddPeerGroupRequest{PeerGroup: apiPG})
 	}); err != nil {
+		s.dynMu.Unlock()
 		return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 	}
 	s.peerGroups[norm.Name] = norm.Clone()
+	s.dynMu.Unlock()
+
+	if exists {
+		if err := s.reconcilePeerGroupMemberPoliciesLocked(ctx, srv, norm); err != nil {
+			return fmt.Errorf("put peer group %q reconcile member policies: %w", norm.Name, err)
+		}
+	}
 	s.logger.Info("BGP peer group saved",
 		zap.String("peer_group", norm.Name),
 		zap.Uint32("peer_asn", norm.PeerASN),
 		zap.Bool("updated", exists),
 	)
 	return nil
+}
+
+// reconcilePeerGroupMemberPoliciesLocked restores the effective per-direction
+// policy for every live member of pg after UpdatePeerGroup. GoBGP's
+// UpdatePeerGroup re-merges from configuredConf and can overwrite a live
+// per-peer SetPolicyAssignment (or miss a member whose earlier per-peer
+// override was deleted). Callers hold adminMu and policyMu (not dynMu).
+func (s *Session) reconcilePeerGroupMemberPoliciesLocked(ctx context.Context, srv *gobgpsrv.BgpServer, pg bgp.PeerGroupConfig) error {
+	var members []string
+	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
+		group := p.GetConf().GetPeerGroup()
+		if group == "" {
+			group = p.GetState().GetPeerGroup()
+		}
+		if group != pg.Name {
+			return
+		}
+		if addr := canonicalPeerAddr(resolvedAPIPeerAddr(p)); addr != "" {
+			members = append(members, addr)
+		}
+	}); err != nil {
+		return fmt.Errorf("list members: %w", err)
+	}
+	for _, addr := range members {
+		for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
+			if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, addr, dir); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Session) applyEffectiveMemberPolicyLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	pg bgp.PeerGroupConfig,
+	addr string,
+	dir bgp.PolicyDirection,
+) error {
+	if a, ok := s.assignments[bgp.PolicyAssignmentKey{Target: addr, Direction: dir}]; ok {
+		return srv.SetPolicyAssignment(ctx, &gobgpapi.SetPolicyAssignmentRequest{
+			Assignment: assignmentToAPI(a),
+		})
+	}
+	names, def := pg.ImportPolicies, pg.DefaultImportAction
+	if dir == bgp.PolicyDirectionExport {
+		names, def = pg.ExportPolicies, pg.DefaultExportAction
+	}
+	if len(names) > 0 || def != "" {
+		pa := peerGroupPolicyAssignment(dir, names, def)
+		pa.Name = addr
+		return srv.SetPolicyAssignment(ctx, &gobgpapi.SetPolicyAssignmentRequest{Assignment: pa})
+	}
+	return srv.DeletePolicyAssignment(ctx, &gobgpapi.DeletePolicyAssignmentRequest{
+		Assignment: &gobgpapi.PolicyAssignment{
+			Name:      addr,
+			Direction: policyDirectionToAPI(dir),
+		},
+		All: true,
+	})
 }
 
 // DeletePeerGroup removes a PeerGroup if no dynamic neighbor range or active
@@ -216,6 +287,13 @@ func (s *Session) DeleteDynamicNeighbor(ctx context.Context, prefix, peerGroup s
 		PeerGroup: rk.peerGroup,
 	}); err != nil {
 		return fmt.Errorf("delete dynamic neighbor %s (peer_group=%s): %w", rk.prefix, rk.peerGroup, err)
+	}
+	if entry, ok := s.dynamicRanges[rk]; ok {
+		for peerAddr := range s.establishedDynamic {
+			if a, perr := netip.ParseAddr(peerAddr); perr == nil && entry.parsed.Contains(a.WithZone("").Unmap()) {
+				delete(s.establishedDynamic, peerAddr)
+			}
+		}
 	}
 	delete(s.dynamicRanges, rk)
 	delete(s.admittedDynamic, rk)
@@ -512,7 +590,8 @@ func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.Bg
 
 // evaluateDynamicPeerEvent updates dynamic peer admission state for one
 // WatchPeer event and returns the peer address to evict when the peer exceeds
-// its range's MaxDynamicPeers cap (or "" when admitted/ignored/cleaned up).
+// its range's MaxDynamicPeers cap or lingers in ACTIVE after failing before
+// ESTABLISHED (otherwise "" when admitted/ignored/cleaned up).
 func (s *Session) evaluateDynamicPeerEvent(ev *apiutil.WatchEventMessage_PeerEvent) string {
 	if ev == nil || ev.Type == apiutil.PEER_EVENT_END_OF_INIT {
 		return ""
@@ -536,9 +615,12 @@ func (s *Session) evaluateDynamicPeerEvent(ev *apiutil.WatchEventMessage_PeerEve
 	if _, isStatic := s.staticPeers[canon]; isStatic {
 		return ""
 	}
-	if ev.Peer.State.SessionState == gobgppkt.BGP_FSM_IDLE {
-		s.forgetDynamicPeerLocked(canon)
-		return ""
+	state := ev.Peer.State.SessionState
+	if state < gobgppkt.BGP_FSM_OPENSENT {
+		return s.handleDynamicPreOpenLocked(addr, canon, pg)
+	}
+	if state == gobgppkt.BGP_FSM_OPENSENT {
+		delete(s.establishedDynamic, canon)
 	}
 	if pg == "" {
 		return ""
@@ -549,6 +631,9 @@ func (s *Session) evaluateDynamicPeerEvent(ev *apiutil.WatchEventMessage_PeerEve
 	}
 	admitted := s.admittedDynamic[rk]
 	if _, already := admitted[canon]; already {
+		if state == gobgppkt.BGP_FSM_ESTABLISHED {
+			s.establishedDynamic[canon] = struct{}{}
+		}
 		return ""
 	}
 	if uint32(len(admitted)) >= entry.cfg.MaxDynamicPeers {
@@ -559,6 +644,28 @@ func (s *Session) evaluateDynamicPeerEvent(ev *apiutil.WatchEventMessage_PeerEve
 		s.admittedDynamic[rk] = admitted
 	}
 	admitted[canon] = struct{}{}
+	if state == gobgppkt.BGP_FSM_ESTABLISHED {
+		s.establishedDynamic[canon] = struct{}{}
+	}
+	return ""
+}
+
+// handleDynamicPreOpenLocked handles IDLE / CONNECT / ACTIVE transitions for a
+// non-static peer. It releases any cap slot and evicts dynamic peers that never
+// reached ESTABLISHED so failed handshakes cannot linger in GoBGP's neighborMap
+// or lock out MaxDynamicPeers (while preserving previously-established peers
+// waiting in graceful-restart helper mode).
+func (s *Session) handleDynamicPreOpenLocked(addr netip.Addr, canon, pg string) string {
+	s.forgetDynamicPeerLocked(canon)
+	if _, wasEst := s.establishedDynamic[canon]; wasEst {
+		return ""
+	}
+	if pg == "" {
+		return ""
+	}
+	if _, _, ok := s.matchDynamicRangeLocked(addr, pg); ok {
+		return canon
+	}
 	return ""
 }
 

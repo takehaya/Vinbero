@@ -484,6 +484,39 @@ func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {
 		t.Fatal("10.88.0.0/24 not accepted after per-peer accept assignment")
 	}
 
+	// Updating the PeerGroup's own import policy MUST NOT overwrite the live
+	// per-peer accept assignment on 127.0.0.1.
+	if err := s1.PutPolicy(ctx, bgp.RoutePolicy{
+		Name: "pg-reject-all",
+		Statements: []bgp.PolicyStatement{{
+			Name:    "deny",
+			Actions: bgp.PolicyActions{Disposition: bgp.RouteDispositionReject},
+		}},
+	}); err != nil {
+		t.Fatalf("s1.PutPolicy: %v", err)
+	}
+	if err := s1.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-guard",
+		PeerASN:             65402,
+		Description:         "v2-hitless",
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		ImportPolicies:      []string{"pg-reject-all"},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("s1.PutPeerGroup with import policy: %v", err)
+	}
+	if err := s1.ResetPeer(ctx, "127.0.0.1", bgp.ResetSoftIn, ""); err != nil {
+		t.Fatalf("s1.ResetPeer soft-in: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !hasPrefix("10.88.0.0/24") {
+		t.Fatal("PutPeerGroup overwrote live per-peer import assignment on 127.0.0.1")
+	}
+
+	// Deleting the per-peer assignment restores the PeerGroup's reject policy.
 	if err := s1.DeletePolicyAssignment(ctx, "127.0.0.1", bgp.PolicyDirectionImport, true); err != nil {
 		t.Fatalf("DeletePolicyAssignment: %v", err)
 	}
@@ -494,6 +527,161 @@ func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {
 	if hasPrefix("10.88.0.0/24") {
 		t.Fatal("10.88.0.0/24 still accepted after DeletePolicyAssignment; PeerGroup default_import_action=reject was not restored")
 	}
+
+	// Mirror case: after the per-peer assignment is deleted, updating the PeerGroup
+	// to accept MUST propagate to the member so 10.88.0.0/24 is accepted again.
+	if err := s1.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-guard",
+		PeerASN:             65402,
+		Description:         "v3-accept",
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		DefaultImportAction: bgp.RouteDispositionAccept,
+	}); err != nil {
+		t.Fatalf("s1.PutPeerGroup accept: %v", err)
+	}
+	if err := s1.ResetPeer(ctx, "127.0.0.1", bgp.ResetSoftIn, ""); err != nil {
+		t.Fatalf("s1.ResetPeer soft-in after accept: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !hasPrefix("10.88.0.0/24") {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !hasPrefix("10.88.0.0/24") {
+		t.Fatal("10.88.0.0/24 not accepted after PutPeerGroup updated group policy to accept")
+	}
+}
+
+func TestDynamicNeighborGhostPeerDoesNotLockOutCap(t *testing.T) {
+	// 1. State-machine unit checks on evaluateDynamicPeerEvent.
+	s := NewSession(zap.NewNop())
+	pfx := netip.MustParsePrefix("10.241.0.0/24")
+	rk := dynamicRangeKey{prefix: pfx.String(), peerGroup: "pg-dyn"}
+	s.dynamicRanges[rk] = dynamicRangeEntry{
+		cfg: bgp.DynamicNeighborConfig{
+			Prefix:          pfx.String(),
+			PeerGroup:       "pg-dyn",
+			MaxDynamicPeers: 1,
+			AllowOpenImport: true,
+		},
+		parsed: pfx,
+	}
+	mkEv := func(ip string, state gobgppkt.FSMState) *apiutil.WatchEventMessage_PeerEvent {
+		return &apiutil.WatchEventMessage_PeerEvent{
+			Type: apiutil.PEER_EVENT_STATE,
+			Peer: apiutil.Peer{
+				Conf: apiutil.PeerConf{PeerGroup: "pg-dyn"},
+				State: apiutil.PeerState{
+					NeighborAddress: netip.MustParseAddr(ip),
+					PeerGroup:       "pg-dyn",
+					SessionState:    state,
+				},
+			},
+		}
+	}
+
+	// Ghost peer: OPENSENT -> IDLE (and ACTIVE) must free slot and return eviction target immediately.
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_OPENSENT)); evict != "" {
+		t.Fatalf("OPENSENT evicted = %q, want empty", evict)
+	}
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_IDLE)); evict != "10.241.0.1" {
+		t.Fatalf("ghost IDLE evicted = %q, want 10.241.0.1", evict)
+	}
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.1", gobgppkt.BGP_FSM_ACTIVE)); evict != "10.241.0.1" {
+		t.Fatalf("ghost ACTIVE evicted = %q, want 10.241.0.1", evict)
+	}
+
+	// Legitimate peer now fits in the 1-slot cap, reaches ESTABLISHED, then drops to ACTIVE (GR wait): NOT evicted.
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_OPENSENT)); evict != "" {
+		t.Fatalf("peer 2 OPENSENT evicted = %q, want empty", evict)
+	}
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ESTABLISHED)); evict != "" {
+		t.Fatalf("peer 2 ESTABLISHED evicted = %q, want empty", evict)
+	}
+	// Over-cap peer 3 reaching ESTABLISHED must still be evicted and not recorded as established.
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.3", gobgppkt.BGP_FSM_ESTABLISHED)); evict != "10.241.0.3" {
+		t.Fatalf("over-cap peer 3 ESTABLISHED evicted = %q, want 10.241.0.3", evict)
+	}
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_IDLE)); evict != "" {
+		t.Fatalf("peer 2 IDLE evicted = %q, want empty", evict)
+	}
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ACTIVE)); evict != "" {
+		t.Fatalf("previously-established peer 2 ACTIVE evicted = %q, want empty (GR wait)", evict)
+	}
+
+	// 2. Live GoBGP loopback test: TCP connect-then-close ghost from 127.0.0.2 must not
+	// lock out a subsequent legitimate dynamic BGP client from 127.0.0.3 with max_dynamic_peers=1.
+	ctx := context.Background()
+	hubPort := freeLocalTCPPort(t)
+	clientPort := freeLocalTCPPort(t)
+	hub := NewSession(zap.NewNop())
+	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65450, RouterID: "198.51.100.50", ListenPort: int32(hubPort)}); err != nil {
+		t.Fatalf("hub.Start: %v", err)
+	}
+	defer func() { _ = hub.Stop(ctx) }()
+	if err := hub.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name:                "pg-ghost",
+		PeerASN:             0,
+		HoldTimeSec:         30,
+		KeepaliveSec:        10,
+		ConnectRetrySec:     1,
+		Families:            []bgp.Family{bgp.FamilyIPv4Unicast},
+		DefaultImportAction: bgp.RouteDispositionReject,
+	}); err != nil {
+		t.Fatalf("hub.PutPeerGroup: %v", err)
+	}
+	if err := hub.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix:          "127.0.0.0/24",
+		PeerGroup:       "pg-ghost",
+		MaxDynamicPeers: 1,
+	}); err != nil {
+		t.Fatalf("hub.AddDynamicNeighbor: %v", err)
+	}
+
+	// Complete a raw TCP handshake from 127.0.0.2 and close immediately without BGP OPEN.
+	dialer := &net.Dialer{
+		LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")},
+		Timeout:   2 * time.Second,
+	}
+	conn, err := dialer.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", hubPort))
+	if err != nil {
+		t.Fatalf("ghost TCP dial: %v", err)
+	}
+	_ = conn.Close()
+
+	// Verify the ghost dynamic peer 127.0.0.2 is purged from GoBGP promptly.
+	purgeDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(purgeDeadline) {
+		if _, gerr := hub.GetPeer(ctx, "127.0.0.2"); errors.Is(gerr, bgp.ErrPeerNotFound) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if st, gerr := hub.GetPeer(ctx, "127.0.0.2"); !errors.Is(gerr, bgp.ErrPeerNotFound) {
+		t.Fatalf("ghost dynamic peer 127.0.0.2 still present in GoBGP: status=%+v err=%v", st, gerr)
+	}
+
+	// Connect legitimate BGP client from 127.0.0.3; it must reach ESTABLISHED.
+	client := NewSession(zap.NewNop())
+	if err := client.Start(ctx, bgp.GlobalConfig{LocalASN: 65453, RouterID: "198.51.100.53", ListenPort: int32(clientPort)}); err != nil {
+		t.Fatalf("client.Start: %v", err)
+	}
+	defer func() { _ = client.Stop(ctx) }()
+	if err := client.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor:        "127.0.0.1",
+		PeerASN:         65450,
+		LocalAddress:    "127.0.0.3",
+		RemotePort:      uint16(hubPort),
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 1,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+	}); err != nil {
+		t.Fatalf("client.AddPeer: %v", err)
+	}
+	waitPeerState(t, client, "127.0.0.1", "established", 10*time.Second)
 }
 
 func BenchmarkDynamicNeighborAdmission64Peers(b *testing.B) {
