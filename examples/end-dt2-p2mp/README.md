@@ -109,12 +109,12 @@ sudo ip netns exec p2m-router4 ../../out/bin/vinbero -s http://127.0.0.1:8084 \
 ### 4. Test
 
 ```bash
-# BUM P2MP: host1 to host2 (PE2), host3 (PE2 bridge), host4 (PE3)
+# BUM P2MP: host1 → host2 (PE2), host3 (PE2 bridge), host4 (PE3)
 sudo ip netns exec p2m-host1 ping -c 3 -I p2m-h1rt1.100 172.16.100.2
 sudo ip netns exec p2m-host1 ping -c 3 -I p2m-h1rt1.100 172.16.100.3
 sudo ip netns exec p2m-host1 ping -c 3 -I p2m-h1rt1.100 172.16.100.4
 
-# Bridge multi-port: host2 and host3 on the same bridge
+# Bridge multi-port: host2 ↔ host3 (same bridge)
 sudo ip netns exec p2m-host2 ping -c 3 -I p2m-h2rt3.100 172.16.100.3
 ```
 
