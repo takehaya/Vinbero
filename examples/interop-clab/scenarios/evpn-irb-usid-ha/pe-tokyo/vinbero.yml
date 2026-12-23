@@ -1,0 +1,142 @@
+internal:
+  devices:
+    - eth1
+    - eth2
+  bpf:
+    device_mode: "generic"
+  server:
+    bind: "0.0.0.0:8080"
+  logger:
+    level: info
+    format: text
+    no_color: true
+    add_caller: false
+
+settings:
+  enable_stats: true
+  fdb_aging_seconds: 300
+  entries:
+    sid_function:
+      capacity: 1024
+    headendv4:
+      capacity: 1024
+    headendv6:
+      capacity: 1024
+    headend_l2:
+      capacity: 1024
+    fdb:
+      capacity: 8192
+    bd_peer:
+      capacity: 1024
+    sr_policy:
+      capacity: 1024
+  pin_maps:
+    enabled: true
+    path: /sys/fs/bpf/vinbero
+  graceful_restart:
+    enabled: true
+    restart_time_sec: 60
+    long_lived:
+      enabled: true
+      restart_time_sec: 600
+
+vrfs:
+  entries:
+    - name: vrf-tenant
+      table_id: 100
+    - name: evi-100
+      bridge:
+        name: br100
+        bd_id: 100
+        members:
+          - eth2
+      irb:
+        l3_vrf: vrf-tenant
+        anycast_mac: "00:00:5e:00:01:01"
+        anycast_ipv4: "10.10.0.1/24"
+        mode: symmetric
+        arp_nd_suppression: true
+
+bgp:
+  global:
+    local_asn: 65100
+    router_id: "10.255.0.1"
+    listen_port: 179
+    source_locator: "LOC1"
+    auto_advertise: true
+    evpn_auto_advertise: true
+    next_hop: "2001:db8:1::1"
+  locators:
+    - name: LOC1
+      prefix: "fd00:100:1:1::/64"
+      block_len: 48
+      node_len: 16
+      function_len: 16
+      argument_len: 0
+      behavior: usid
+  defined_sets:
+    - type: prefix
+      name: deny_sentinel
+      prefixes:
+        - cidr: "10.254.254.0/24"
+          mask_length_min: 24
+          mask_length_max: 24
+  policies:
+    - name: reject_sentinel_in
+      statements:
+        - name: "10"
+          conditions:
+            prefix_set:
+              name: deny_sentinel
+              option: any
+          actions:
+            disposition: reject
+  policy_assignments:
+    - target: global
+      direction: import
+      policies:
+        - reject_sentinel_in
+      default_action: accept
+  vrf_bindings:
+    - vrf_name: vrf-tenant
+      rd: "65100:1000"
+      default_locator: LOC1
+      redistribute:
+        - static
+      evpn_rt5:
+        enabled: true
+        router_mac: "02:00:00:01:00:01"
+      families:
+        vpnv4:
+          route_targets:
+            - rt: "65000:1000"
+              direction: both
+        vpnv6:
+          route_targets:
+            - rt: "65000:1006"
+              direction: both
+        evpn:
+          route_targets:
+            - rt: "65000:1000"
+              direction: both
+    - vrf_name: evi-100
+      rd: "65100:100"
+      default_locator: LOC1
+      families:
+        evpn:
+          route_targets:
+            - rt: "65000:100"
+              direction: both
+  peers:
+    - neighbor: "2001:db8:1::2"
+      local_address: "2001:db8:1::1"
+      peer_asn: 65100
+      hold_time_sec: 15
+      keepalive_sec: 5
+      auth:
+        mode: md5
+        md5_password_ref: "file:/etc/vinbero/bgp-secret"
+      families:
+        - evpn
+        - vpnv4
+        - vpnv6
