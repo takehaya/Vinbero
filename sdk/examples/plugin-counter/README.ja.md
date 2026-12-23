@@ -123,8 +123,9 @@ sudo ip netns exec plgcnt-router2 bpftool map dump id "$MAP_ID"
 
 ### plugin の slot の範囲
 
-| PROG_ARRAY | 組み込み | plugin |
+| PROG_ARRAY | 組み込みと予約 | plugin |
 |---|---|---|
-| `sid_endpoint_progs` | 0-21 | 32-63 |
-| `headend_v4_progs` | 0-7 | 16-31 |
-| `headend_v6_progs` | 0-7 | 16-31 |
+| `sid_endpoint_progs` | 0-31 | 32-63 |
+| `headend_v4_progs` | 0-15 | 16-31 |
+| `headend_v6_progs` | 0-15 | 16-31 |
+| `headend_l2_progs` | 0-15 | 16-31 |

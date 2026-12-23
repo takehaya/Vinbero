@@ -37,10 +37,13 @@ their enum value) and room for more; plugins cannot be registered there.
 | `headend_v6_progs`   | `headend_v6` | 0-15                  | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | 0-15                  | **16-31** |
 
-The L2 headend dispatcher currently tail-calls only for an entry whose mode is
+The L2 headend dispatcher handles only frames of a circuit whose mode is
 H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in
-`src/headend/srv6_headend.h`), so a plugin registered in a `headend_l2` slot
-passes validation but no packet reaches it yet.
+`src/headend/srv6_headend.h`), and tail-calls at the mode of the entry it chose
+as the encap target (`src/dispatch/l2_headend.c`). A plugin registered in a
+`headend_l2` slot therefore receives packets only through a BD peer whose mode
+is that slot number: it runs for a unicast frame whose destination MAC has an
+FDB entry pointing at that peer.
 
 ## Return contract
 
@@ -188,7 +191,7 @@ accept hex or decimal strings / JSON numbers.
 ### Standalone aux lifecycle
 
 The `vinbero plugin aux` subcommands manage aux entries independently of
-SID creation. Each entry carries an owner tag (`plugin:<map_type>:<slot>`)
+SID creation. Each entry carries an owner tag (`plugin:v1:<map_type>:<slot>`)
 so only the slot that allocated it can touch it:
 
 ```

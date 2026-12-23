@@ -15,7 +15,7 @@ Vinbero dispatches from the XDP main program to the PROG_ARRAY of each processin
 | `headend_v6_progs`   | `headend_v6` | headend IPv6     | 0-15 | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | headend L2       | 0-15 | **16-31** |
 
-The L2 headend dispatcher currently tail-calls only for an entry whose mode is H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in `src/headend/srv6_headend.h`). A plugin registered in a `headend_l2` slot therefore receives no packets, even if it passes validation.
+The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encaps.L2 or H.Encaps.L2.Red (`headend_should_encaps_l2_any` in `src/headend/srv6_headend.h`). It tail-calls at the mode of the entry it chose as the encap target (`src/dispatch/l2_headend.c`). A plugin registered in a `headend_l2` slot therefore receives packets only through a BD peer whose mode is that slot number: it runs for a unicast frame whose destination MAC has an FDB entry pointing at that peer.
 
 ## SDK headers
 
@@ -267,7 +267,7 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 The raw keys that `bpftool map dump` shows have the same form. On a little-endian host, `10.1.2.0/24` in vrf_id 0 is `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56), and `2001:db8::/64` has prefixlen 96. APIs such as `vbctl headend-v4 list` show the prefix length as it is (`/24`, `/64`) and show the VRF in separate columns (`vrf_name` and `vrf_id`).
 
-This key is defined in the `VINBERO_SDK_VERSION` 5 headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 headers.
+This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 or later headers.
 
 ### Plugin-owned maps
 

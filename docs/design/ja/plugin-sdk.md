@@ -15,7 +15,7 @@ Vinbero は XDP メインから各処理ステージの PROG_ARRAY へ `bpf_tail
 | `headend_v6_progs`   | `headend_v6` | headend IPv6     | 0-15 | **16-31** |
 | `headend_l2_progs`   | `headend_l2` | headend L2       | 0-15 | **16-31** |
 
-L2 headend の dispatcher は、今のところ mode が H.Encaps.L2 か H.Encaps.L2.Red の entry でしか tail call しません (`src/headend/srv6_headend.h` の `headend_should_encaps_l2_any`)。このため `headend_l2` の slot に登録した plugin は、検査を通っても packet が届きません。
+L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2.Red の circuit のフレームだけです (`src/headend/srv6_headend.h` の `headend_should_encaps_l2_any`)。tail call の index には encap 先に選んだ entry の mode を使います (`src/dispatch/l2_headend.c`)。このため `headend_l2` の slot に登録した plugin に packet が届くのは、mode にその slot の番号を指定した BD peer を経由するときだけで、宛先 MAC の FDB entry がその peer を指す unicast のフレームで呼ばれます。
 
 ## SDK ヘッダ
 
@@ -267,7 +267,7 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 `bpftool map dump` で見える raw key もこの形です。little-endian のホストで vrf_id 0 の `10.1.2.0/24` は `38 00 00 00 00 00 00 00 0a 01 02 00` (prefixlen 56)、`2001:db8::/64` は prefixlen 96 です。`vbctl headend-v4 list` などの API は prefix 長をそのまま (`/24`、`/64`) 表示し、VRF は別の列 (`vrf_name` と `vrf_id`) に出します。
 
-この key は `VINBERO_SDK_VERSION` 5 の header で定義されています。登録時の検証は、プラグインが宣言した `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。`<vinbero/maps.h>` は共有マップをすべて宣言するので、これを include するプラグインは v5 の header でビルドし直してください。
+この key は `VINBERO_SDK_VERSION` 5 以降の header で定義されています。登録時の検証は、プラグインが宣言した `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。`<vinbero/maps.h>` は共有マップをすべて宣言するので、これを include するプラグインは v5 以降の header でビルドし直してください。
 
 ### プラグイン固有マップ
 
