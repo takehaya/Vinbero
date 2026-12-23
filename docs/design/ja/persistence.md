@@ -21,8 +21,8 @@
 | auto-advertise の service SID (End.DT4 / DT6 / DT2U / DT2M) と広告 | `state.json` + binding / locator | 起動時に `service_sids` に保存された SID を同じ VRF / bridge domain と locator で再利用する (`pin_maps` や `graceful_restart` の有無を問わない) ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
 | SID function / aux (`sid create`)、SID owner | `pin_maps` | 起動時および実行時の `locator create` で、pin 済み / 既存 entry の canonical な SID の function を locator の allocator で使用中に戻す ([locator](#locator)) |
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP の applier が書いた entry は、BGP の有無にかかわらず起動時に全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。BGP を有効にした `graceful_restart` の起動では、同じ ASN の VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
-| BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP の applier が書いた EVPN の FDB と peer は、BGP の有無にかかわらず起動時に消す。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
-| BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では VPNv4 / VPNv6 / IPv6 unicast の転送を受け直すまで続ける |
+| BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP の applier が書いた EVPN の FDB と peer は、BGP の有無にかかわらず起動時に消す。`graceful_restart` を有効にして BGP を有効にした起動では、消さずに掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry))。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
+| BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では、graceful restart の family の転送を受け直すまで続ける |
 | operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | `state.json` | `--bgp-enabled` で起動したとき、BGP neighbor への接続開始前に自動で再登録・再広告する (`pin_maps` の有無を問わない) ([operator の BGP 広告・MUP・local SR Policy](#operator-の-bgp-広告muplocal-sr-policy)) |
 | 登録済み XDP plugin (`PROG_ARRAY`) | 登録の記録 (state file と同じ directory の `xdp-plugins/`) | 起動の初めに、記録した ELF を同じ slot に load し直す ([Plugin 登録](#plugin-登録)) |
 | XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |
@@ -198,7 +198,7 @@ binding と同じく、state.json の rename が済んだ後に directory の fs
 - config が宣言する名前の locator を API で作る (BGP を無効にして起動したときなど)、または消す変更は、メモリには反映しますが保存しません。名前は BGP の有無に関係なく config のものです
 - 戻した locator からの割り当てのうち、binding の auto-advertise が作る End.DT4 / DT6 と EVPN の End.DT2U / DT2M は、`state.json` の `service_sids` に記録された前回の SID を優先して再利用します ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新規の VRF や bridge domain に割り当てる前に既存分の function を予約するため、起動順や追加の VRF によって既存の SID 値がずれることはありません
 - 起動時に、locator を登録して前回の予約 (plugin の inventory、graceful restart で引き継ぐ auto-advertise の SID) を取った後、pin した map に残る entry のうち、登録した locator がその function に作る SID と address が一致するもの (argument の bit などを持つ直接の SID は除きます) の function を、すべて使用中にします。`sid create --locator-ref` で割り当てた SID の entry も `pin_maps` で残るので、再起動の後の自動の割り当て (auto-advertise の SID、別の `sid create --locator-ref` など) が同じ値を取って entry を上書きすることはありません。使用中の印は、その entry を消すとき (/128 の SID か uA の `sid delete`、plugin の残った entry の掃除、下の auto-advertise の SID の掃除) に外します。同じ address に別の entry が残っているとき、entry を消せなかったとき、掃除の前に entry が消えるか置き換わっていたときは外しません (次の起動まで使用中のままです)。/128 より短い prefix の SID (uA を除く) は、消しても次の再起動まで使用中のままです。起動の後に API (`locator create`) で登録した locator でも、その時点で `sid_function_map` に存在する uA / REPLACE-CSID および canonical な SID の function を同じ critical section で使用中に取り込みます
-- 前回の auto-advertise や EVPN の exporter が作った SID で、この起動が引き継がなかったもののうち、EVPN の End.DT2U / DT2M は `graceful_restart` の有無にかかわらず起動時に消し、End.DT4 / DT6 は `graceful_restart: true` では graceful restart の掃除で、`graceful_restart: false` では起動時に消します。entry を消せなかった SID の function は使用中のまま残します
+- 前回の auto-advertise や EVPN の exporter が作った SID で、この起動が引き継がなかったものは、`graceful_restart: true` では graceful restart の掃除で、`graceful_restart: false` では起動時に消します。`graceful_restart: true` でも、End.DT2U / DT2M のうち、entry が指す bridge の device を bridge domain がもう持っていないものは起動時に消します ([auto-advertise の service SID](#auto-advertise-の-service-sid))。entry を消せなかった SID の function は使用中のまま残します
 - locator の自動の割り当ては、空いている function を位置の順に渡します。解放した function は、位置がまだ届いていなければ位置をその先へ進め、届いていれば位置を戻さないので、自動の割り当てが auto の範囲を一周するまで渡しません。function を明示した割り当ては、解放した function もすぐに取れます。位置は保存しないので、daemon の再起動の後は範囲の先頭から始まります
 - auto-advertise の SID を消せなかったときは、その function を解放せずに使用中のまま残します (EVPN の SID と同じです)
 - pin した uA の CSID も、上の起動時の印で使用中になります (uSID locator の作成で行う取り込みは、起動時の復元では行いませんが、同じ結果になります)。uA を別の action で上書きすると、これまでどおりその時点で CSID を解放します。entry の address が、入れ子になった複数の locator に含まれるときは、そのすべてで使用中にします
@@ -282,7 +282,8 @@ auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 と EVPN の E
 起動時の扱いは次のとおりです。
 
 - 通常再起動 (`graceful_restart: false`): 起動時に有効な VRF binding と bridge domain の保存済み SID を、ほかの割り当て (新規 VRF や plugin の復元) より先に locator 上で予約し、exporter がその SID で entry を作り直します。binding の `default_locator` を変えた場合や、別の固定 SID / plugin に function を取られている場合は新しい SID を採番して記録を更新します。起動後に無効になっていた VRF / bridge domain の古い記録は自動で整理します
-- `graceful_restart: true`: End.DT4 / End.DT6 は pin 済みの entry が残っている起動ではそのまま引き継ぎます (host の再起動後など bpffs が空のときは通常再起動と同じく保存済み SID で作り直します)。引き継ぐのは、記録の VRF の名前と behavior が一致し、その VRF の device の ifindex が entry の ifindex と一致するときだけです。EVPN の End.DT2 / End.DT2M は pin 済みの古い entry を起動時に掃除したうえで、保存済み SID を優先して同じ値で再作成します
+- `graceful_restart: true`: End.DT4 / End.DT6 は pin 済みの entry が残っている起動ではそのまま引き継ぎます (host の再起動後など bpffs が空のときは通常再起動と同じく保存済み SID で作り直します)。引き継ぐのは、記録の VRF の名前と behavior が一致し、その VRF の device の ifindex が entry の ifindex と一致するときだけです。EVPN の End.DT2 / End.DT2M も、bridge domain を有効にし直すときにそのまま引き継ぎます。引き継ぐのは、次の条件がそろうときだけです。behavior と locator が一致すること。`service_sids` に保存した記録が、その SID に同じ behavior と `bd_id` を記録していること。entry の `bd_id` と bridge の ifindex が、その bridge domain のものと一致すること。一致する entry が無い bridge domain には、pin 済み entry が無い起動と同じように、保存した SID を優先して割り当てます
+- 前回の End.DT2 / End.DT2M の entry のうち、`bd_id` と bridge の ifindex の組がどの bridge domain のものでもなくなったものは、起動時に消します (`graceful_restart: true` かつ pin 済み entry がある起動)。bridge を作り直した場合などです。消すのは、この起動の bridge domain を有効にする前です。その ifindex の device は無くなったか、別の bridge domain のものなので、相手の stale の経路がその SID に送る packet は、そこに decap されず、drop されます。消した SID ごとに、warning `graceful restart: the bridge domain an L2 service SID of the earlier run was minted for no longer has the bridge device it decaps into; removing the SID now` を log に出します。locator が登録されていない entry と、同じ behavior と `bd_id` の保存した記録が無い entry は、この確認をせずに掃除まで残します。EVPN を export しなくなった bridge domain の entry など、引き継がれなかった残りの End.DT2 / End.DT2M も掃除まで残します
 - 起動時に、記録の VRF が無いか、その VRF の device が entry と別の ifindex になっていれば (`graceful_restart: true` かつ pin 済み entry がある起動)、その SID をすぐに消します。その ifindex の device は、別の VRF のものか、どの VRF のものでもないためです。相手の stale の経路がその SID に送る packet は、別の VRF に decap されずに落ちます。log に `graceful restart: the VRF a service SID of the earlier run was minted for no longer has the device it decaps into; removing the SID now` を SID ごとに 1 行出します。消せなかった SID は掃除まで残しますが、どの VRF も引き継ぎません
 - `service_sids` を持たない state.json から起動したときや、記録を書けないまま daemon が止まったときは、SID に記録がありません。`graceful_restart: true` では記録の無い SID をどの VRF も引き継がず、新しい SID を作って広告し、前回の SID は掃除で消えます。log に `graceful restart: no record names the VRF of a service SID of the earlier run` を SID ごとに 1 行出します
 - 記録の書き込みに失敗しても、SID の作成と削除はそのまま進みます。warning を出し、記録の変更はメモリに残して、次に state.json を書くときに書きます
@@ -409,7 +410,7 @@ pin dir を消すと、SID、headend、owner、SR Policy、ECMP group など、p
 
 flood slot と RT2 の peer が 0〜7 を共有し、Ethernet Segment の peer を 8〜39 に置く配置で書かれた pin も、同じ手順で扱います。その配置の Ethernet Segment の peer は ECMP group を持ちます (`flood_exclude` も立っています)。flood slot に ECMP group を持つ peer を書くものはほかにありません。
 
-1. BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消します (index に関係なく owner で判断します。前回の起動と `bgp.global.local_asn` が違えば、前回の ASN の applier の分も消します)。BGP を無効にした起動でも、BGP の applier の owner を持つ entry が残っていれば、どの ASN の分も同じく消します。あわせて、Ethernet Segment の peer の範囲 (32〜63) から、owner の無い peer とそれを指す FDB を消します。8〜31 では、ECMP group を持つ peer (その配置の Ethernet Segment の peer) だけを同じ規則で消し、ほかの peer は flood slot の peer として残します。消した peer を指していた学習済みの MAC (owner が無く static でない remote の FDB) も消します。この MAC は、BGP を無効にした起動でも毎回消します。残すと、同じ index に後から入る別の peer (別の PE の flood peer など) へ既知 unicast が届くためです。
+1. BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消します (index に関係なく owner で判断します。前回の起動と `bgp.global.local_asn` が違えば、前回の ASN の applier の分も消します)。BGP を無効にした起動でも、BGP の applier の owner を持つ entry が残っていれば、どの ASN の分も同じく消します。あわせて、Ethernet Segment の peer の範囲 (32〜63) から、owner の無い peer とそれを指す FDB を消します。8〜31 では、ECMP group を持つ peer (その配置の Ethernet Segment の peer) だけを同じ規則で消し、ほかの peer は flood slot の peer として残します。消した peer を指していた学習済みの MAC (owner が無く static でない remote の FDB) も消します。この MAC は、BGP を無効にした起動でも毎回消します。残すと、同じ index に後から入る別の peer (別の PE の flood peer など) へ既知 unicast が届くためです。`graceful_restart` を有効にして BGP を有効にした起動では、同じ ASN の applier の entry を掃除まで残します ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry))。8–31 にある Ethernet Segment の peer のうち、同じ ASN の applier のものと owner の無いものは、この起動でも消します。それを指す FDB も消します。残した peer を指す学習済みの MAC は peer とともに残し、存在しない peer を指すものだけを消します。
 2. BGP の有無にかかわらず、flood slot (0〜31) に ECMP group を持つ peer が残っていれば、起動を拒否します。BGP の applier 以外の owner を持つ peer や、BGP を無効にした起動で、BGP の applier の entry がほかに無いときに残った owner の無い peer で、推測では消しません。エラーには BD、index、group、owner が並びます。
 
 ```
@@ -544,9 +545,9 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 `settings.graceful_restart.enabled` (`pin_maps` が必要) を有効にすると、BGP で学んだ経路の転送を再起動の間も続けます。考え方は BGP Graceful Restart (RFC 4724) の restarting speaker と同じです。BGP 側の動きは [srv6_bgp.md](srv6_bgp.md#graceful-restart) にあります。
 
 - **data plane**: XDP / TC の link を pin するので、停止 (crash を含む) の後も program は attach したまま、前回の map で転送を続けます。次の daemon が link を引き継ぎ、起動を終えてから自分の program に差し替えます ([XDP program の attach](#xdp-program-の-attach))。
-- **停止**: auto-advertise の経路を withdraw せず、End.DT4 / DT6 の SID も消しません。BGP の kernel の経路 (`ipv6_unicast`) も消しません。session は NOTIFICATION を送らずに閉じるので、相手は経路を stale として保ちます。crash (SIGKILL) でも TCP が閉じるだけなので、相手は同じように保ちます。
-- **起動**: `--bgp-enabled` の起動では、前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。`bgp.global.local_asn` を前回から変えた起動では、前回の ASN の trigger と ECMP group は残さずに消します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、記録の VRF の名前、device、behavior が同じものを引き継ぎます ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
-- **前回の状態の掃除**: config の全 neighbor から、`vpnv4` / `vpnv6` / `ipv6_unicast` のうちその neighbor に設定した family の End-of-RIB が届くか、起動が終わってから (neighbor を足し、auto-advertise が SID を引き継いだ後から) `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。受け直したのに kernel に書き込めなかった IPv6 unicast の経路は、前回の経路を消さずに残します。この経路の書き込みと、掃除で消せなかった BGP の kernel の経路、VPN の trigger、ECMP group の撤去は、[書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) でやり直します。trigger を消せないうちは、その trigger がどの group を指すか分からないので、前回の group をすべて残し、trigger を消せた後で消します。その間に別の owner (RPC など) のものになった entry には触れず、消し直す対象から外します。経路を受け直した prefix の trigger は、この起動が書き直すまで前回のものです。ただ、その prefix の新しい group が前回の group と並んで入りきらないことがあるので、前回の group を残す理由にはしません。その prefix の経路がすべて withdraw され、trigger をまだ消せないうちは、前回の group を残します。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。
+- **停止**: auto-advertise の経路を withdraw せず、End.DT4 / DT6 の SID も消しません。EVPN auto-advertise も同じで、RT2 / RT3 と Ethernet Segment の経路を withdraw せず、End.DT2 / DT2M の SID も消しません。BGP の kernel の経路 (`ipv6_unicast`) も消しません。session は NOTIFICATION を送らずに閉じるので、相手は経路を stale として保ちます。crash (SIGKILL) でも TCP が閉じるだけなので、相手は同じように保ちます。
+- **起動**: `--bgp-enabled` の起動では、前回の BGP applier が書いた VPN の trigger と ECMP group、BGP の kernel の経路を消さずに残し、「前回の状態」として覚えます。前回の applier が書いた EVPN の FDB entry、bridge domain の peer、segment の ECMP group も同じように残します。`bgp.global.local_asn` を前回から変えた起動では、前回の ASN の entry は残さずに消します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。auto-advertise は、前回の End.DT4 / DT6 の SID のうち、記録の VRF の名前、device、behavior が同じものを引き継ぎます。EVPN auto-advertise は、前回の End.DT2 / DT2M の SID のうち、bridge domain と bridge の device が同じものを引き継ぎます ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新しく割り当てると、相手の stale の経路が指す SID が別の VRF に decap されうるためです。前回の SID の function は、locator の登録の直後に予約するので、plugin などに割り当てられることはありません。locator が無くなった SID は予約できず、引き継ぎもしませんが、掃除で消します。起動が途中で失敗したときは、withdraw も SID の削除もしません (次の起動が引き継ぐか消します)。
+- **前回の状態の掃除**: config の全 neighbor から、graceful restart の family のうちその neighbor に設定したものの End-of-RIB が届くか、起動が終わってから (neighbor を足し、auto-advertise が SID を引き継いだ後から) `restart_time_sec` が過ぎると、前回の状態のうち、この起動で経路を受け直さなかったものを消します。trigger を先に、ECMP group を後に消し、どの VRF も引き継がなかった SID も消します (`auto_advertise` を無効にして再起動した場合も同じです)。受け直したのに kernel に書き込めなかった IPv6 unicast の経路は、前回の経路を消さずに残します。この経路の書き込みと、掃除で消せなかった BGP の kernel の経路、VPN の trigger、ECMP group の撤去は、[書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) でやり直します。trigger を消せないうちは、その trigger がどの group を指すか分からないので、前回の group をすべて残し、trigger を消せた後で消します。その間に別の owner (RPC など) のものになった entry には触れず、消し直す対象から外します。経路を受け直した prefix の trigger は、この起動が書き直すまで前回のものです。ただ、その prefix の新しい group が前回の group と並んで入りきらないことがあるので、前回の group を残す理由にはしません。その prefix の経路がすべて withdraw され、trigger をまだ消せないうちは、前回の group を残します。log に `graceful restart: removed the forwarding state of the earlier run` を 1 行出し、`after` が起動 (BGP の起動) からの時間です。掃除のうち EVPN の部分は [graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry) に書きます。
 - **消せなかった SID**: 掃除で消せなかった前回の SID は、消せるまで残り、前回の device に decap し続けます。その device がもう別の VRF のものでも同じです。掃除の log の `service_sids_pending` がその数です。消し直すたびに `graceful restart: earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying` の warning を出し、`pending` に残りの数、`retry_in` に次に消し直すまでの時間を載せます。消し直しは 1 秒後から間隔を倍にし、1 分ごとまで延ばして続けます。すべて消せると `graceful restart: removed the earlier-run SIDs left by the sweep` を出して終わります。entry が前回のものから替わった SID は、その entry に触れずに消し直しの対象から外します。daemon を止めると消し直しも止まり、残った SID は pin した map に残るので、次の起動が扱います。
 - **前回の状態があったか**: pin dir に前回の map が残っていたときだけ、相手に「転送の状態を保った」と伝えます (Capability の Restart State bit と Forwarding State bit)。host の再起動の後など、pin dir が空のときは伝えません。
 
@@ -556,20 +557,52 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 |---|---|---|
 | data plane の program (XDP / TC) | pin した link。前回の program が前回の map で転送を続ける | 引き継いで、起動の最後に自分の program に差し替える |
 | BGP で受けた経路 (VPNv4 / VPNv6 / IPv6 unicast) | headend の trigger と ECMP group、kernel の経路 | 受け直したものは書き直し、受け直さなかったものは掃除で消す |
-| BGP で受けた経路 (EVPN / MUP / SR Policy) | 残らない (起動時に消す) | 受け直すと戻る |
+| BGP で受けた経路 (EVPN) | FDB entry、bridge domain の peer、segment の ECMP group | 受け直したものは同じ場所に書き直し、peer の index も変えない。受け直さなかったものは掃除で消す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
+| BGP で受けた経路 (MUP / SR Policy) | MUP の downlink と uplink、SR Policy の entry | 掃除まで残し、受け直さなかったものを掃除で消す |
 | auto-advertise | 相手の経路 (stale)、End.DT4 / DT6 の SID | 同じ SID で、VRF table にある prefix を広告し直す。neighbor を足す前に広告し終えるのを待つので、この node の End-of-RIB より先に届く (待つのは最大 5 秒で、それを超えると End-of-RIB が先に届きうる)。table から消えた prefix は、この node の End-of-RIB で相手が消す |
-| EVPN auto-advertise | 残らない (停止で withdraw し、pin 済み SID も起動時に掃除する) | `state.json` の `service_sids` に保存した同じ End.DT2 / DT2M SID で作り直し、起動で広告し直す |
+| EVPN auto-advertise | 相手の経路 (stale)、End.DT2 / DT2M の SID | 起動時に有効にする bridge domain は SID を引き継ぎ、RT3 と、bridge の FDB にある MAC の RT2 を広告し直す。`state.json` から戻した Ethernet Segment も経路を広告し直す。neighbor を足す前に済ませるので、この node の End-of-RIB より先に届く。bridge から消えた MAC は、この node の End-of-RIB で相手が消す |
 | operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
-| operator の BGP 広告 (`bgp advertise-*`)・MUP (`mup create`)・local SR Policy (`sr-policy`) | `state.json`、および VPNv4 / VPNv6 / IPv6 unicast では相手の経路 (stale) | neighbor を足す前に `state.json` から再登録・再広告する。VPNv4 / VPNv6 / IPv6 unicast はこの node の End-of-RIB より前に更新され、EVPN / MUP / SR Policy は session 確立後に再広告される |
-| cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、違えば作り直す。宣言しなかった entry は消す。headend などは、経路が届く前に宣言すると、その間 entry が消える |
+| operator の BGP 広告 (`bgp advertise-*`)・MUP (`mup create`)・local SR Policy (`sr-policy`) | `state.json`、および graceful restart の family では相手の経路 (stale) | neighbor を足す前に `state.json` から再登録・再広告する。graceful restart の family の経路はこの node の End-of-RIB より前に更新され、それ以外は session 確立後に再広告される |
+| cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、違えば作り直す。宣言しなかった entry は消す。headend などは、経路が届く前に宣言すると、その間 entry が消える。input policy が bridge domain を委譲している plugin の EVPN の FDB entry と bridge domain の peer は、掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
 | XDP plugin | 登録の記録 | 起動の初め (device の attach、cplane plugin の restore、差し替えより前) に、記録した ELF を同じ slot に load し直す。plugin が自分で持つ map は空から始まる |
 
 対象外のもの:
 
-- EVPN、MUP、SR Policy の経路は今までどおりです。起動時に消して受け直し、Capability にもこの family を載せないので、相手も session が閉じた時点で消します。
-- cplane plugin が書いた headend などの状態は今までどおりです。restore した plugin は、経路が届く前に宣言し直して前回の entry を消します ([cplane-plugin.md](cplane-plugin.md))。local SID は上の表のとおりです。
+- cplane plugin が書いた headend や MUP の uplink などの状態は、restore した plugin が、経路が届く前に宣言し直して消します ([cplane-plugin.md](cplane-plugin.md))。local SID と EVPN の entry は上の表のとおりです。
 - 停止中に binding を変えた場合、前回の entry は掃除まで前の binding のまま転送します (最大 `restart_time_sec`)。
 - 掃除までは、前回と今回の ECMP group が `ecmp_group_map` に同時に載ります。`settings.entries.ecmp_group.capacity` に両方の余裕が要ります。余裕が無いと、新しい group を書き込めなかった prefix は、掃除まで前回の trigger と group で転送します。掃除で前回の group を消すとすぐに新しい group を書き込みます ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行))。書き込むまでの間は、前回の trigger が持つ 1 本の SID で転送します。
+
+### graceful restart での EVPN の entry
+
+data plane は、remote の MAC 宛ての frame を FDB entry (`fdb_map`) で引きます。FDB entry は bridge domain の peer (`bd_peer_map`) の index を持ち、peer が SID list を持ちます。BUM frame は、その bridge domain の flood 用の peer に送ります。`graceful_restart` を有効にして `--bgp-enabled` で起動すると、これらをすべて残します。vinberod が止まっている間も、経路を受け直している間も、remote の MAC 宛ての frame と BUM frame の転送が続きます。
+
+BGP applier が書いた entry は、次のように扱います。
+
+- applier の owner を持つ FDB entry、bridge domain の peer、segment の ECMP group は、起動時に消しません。前回の状態として覚えます。起動時に FDB entry か peer を読めなかったときは、3 つのどれも覚えず、error を log に出します。この回の掃除は、それらを消しません。次の起動で覚え直します。
+- 受け直した経路は、entry を同じ場所に書き直します。RT2 は前回の FDB entry に上書きします。peer は、End.DT2U の SID が同じ前回の peer を、同じ index のまま書き直します。その index を指す前回のほかの FDB entry は、そのまま転送を続けます。RT3 は、End.DT2M の SID が同じ前回の flood 用の peer を、同じように引き継ぎます。member が複数ある segment は、同じ ESI の前回の peer を、同じ index のまま引き継ぎます。その peer は新しい ECMP group を指すように書き直し、前回の group は掃除で消します。
+- daemon が止まっている間に別の PE へ移った MAC は、その RT2 が届いたときに、新しい PE の peer を指すように書き直します。それまでは前回の PE に転送します。
+- 掃除は、受け直さなかったものを FDB entry、bridge domain の peer、segment の ECMP group の順に消します。peer は、どの経路も引き継がなかったものを消します。消せなかった FDB entry が指している peer は残します。data plane が peer の背後で学習した MAC は、peer と一緒に消します。消すのは、その index を別の peer に渡す前です。この MAC を消せなかった間は、applier は空いている index に unicast 用の peer を書かず、再試行でまず MAC を消します。flood 用の peer と segment の peer は、背後で MAC を学習しないので、通常どおり書きます。graceful restart が無効でも、経路の withdraw で peer を消すときは同じです。消した数は、掃除の log の `evpn_fdb` (学習した MAC の分を含みます)、`evpn_peers`、`evpn_groups` に出ます。
+- 掃除の前に、この起動の経路が引き継いだ peer は、その経路が withdraw されたり置き換わったりしても、まだ受け直していない前回の FDB entry が指している間は残します。残した peer は、経路がもう一度引き継ぐか、掃除がその FDB entry の後で消します。前回の peer を引き継いだ segment が掃除の前に解消したときは、その peer を指す前回の FDB entry を、peer と一緒に消します。
+- IRB を設定した bridge domain では、MAC と IP address を持つ RT2 から vinberod が bridge device に書いた permanent の neighbour entry も、再起動をまたいで残ります。掃除は、経路を受け直さなかったものを、FDB entry より先に消します。消した数は、掃除の log の `svi_neighbors` に出ます。
+- 前回の FDB entry を消した後は、EVPN auto-advertise を有効にした bridge の FDB を読み直します。掃除で消したときも、掃除のやり直しで消したときも同じです。掃除の前に segment の peer とともに前回の entry を消したときと、後述する plugin の前回の entry を消したときも読み直します。peer の背後で学習した MAC を peer と一緒に消したときも読み直します。daemon が止まっている間に local の port へ移り、前回の PE が RT2 を送らなくなった MAC は、このとき local の entry として書き、広告します。bridge の FDB を読めなかったときは、1、2、4、8、16 秒後に読み直します。それでも読めなければ、log に warning を残してやめます。やり直しが始まるのは、読めなかった bridge があるときだけです。やり直しでは、対象の bridge を全部読み直します。`fdb_map` へ書けなかった MAC は debug の log に出るだけで、やり直しは始まりません。
+- 掃除が bridge domain の peer を消した後は、EVPN の経路を replay します。peer の index に空きが無くて書けなかった経路や segment を、このとき書きます。
+- RT2 を受け直したのにまだ書き込めていない FDB entry は、書き込めるまで peer とともに残します ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行))。残すのは、その entry が、経路の指す peer をすでに指している場合です。経路が別の peer を指していて (MAC が移った場合)、その peer を掃除までに書き込めなかったときは、前回の entry を掃除で消します。これで前回の peer の index が空き、再試行が書き込むまで、その MAC の entry はありません。掃除で消せなかった entry も、同じ仕組みで消し直します。その間に別の owner のものになった entry には触れません。
+- 以前の版が 8–31 に書いた Ethernet Segment の peer は、そこを指す FDB entry とともに起動時に消します ([BD peer の index](#bd-peer-の-index))。log に `removed earlier-layout Ethernet Segment peers in the flood range before graceful restart` を出します。
+
+cplane plugin が書いた entry (`PluginEvpnForward`) は、次のように扱います。
+
+- plugin の restore では、input policy がその plugin に委譲している bridge domain の FDB entry と peer を残します。ほかの bridge domain のものは消し、MUP の uplink も消します。
+- 宣言は、宣言にある MAC を同じ場所に書き直します。前回の FDB entry は、この書き込みが成功した時点で、宣言が引き取ったものとして扱います。宣言した peer は、内容が同じ前回の peer の index に書くので、そこを指す前回の FDB entry はそのまま転送を続けます。SID list を変えた peer は、元の peer を指す前回の FDB entry のうち、どの宣言にも無いものがある間は、別の index に書きます。宣言から外れた peer も、そのような entry が指している間は残します。ただし、plugin がこの起動で書いた MAC は、その peer から消します。掃除までは、宣言に無い前回の entry を消しません。
+- 掃除の後、plugin に入力を replay します。その replay の最初の完全な宣言で、どの宣言も引き取らなかった前回の entry を消します。replay がどうなっても、掃除の 5 秒後には消します。宣言にあっても、まだ書き込めていない前回の FDB entry (新しい peer の index に空きが無い場合など) は、このとき一緒に消し、宣言の再試行で書きます。どの宣言も引き取らなかった前回の peer は、それをまだ指している plugin の FDB entry とともに消します。[復元した group](cplane-plugin.md#daemon-の再起動と復元した-group) と同じ規則です。
+
+次の限界があります。
+
+- plugin は、前回の entry が消えるまで、宣言した entry に加えて前回の entry も持ちます。その間は、plugin が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
+- entry を残せるのは、それを書いた owner だけです。daemon が止まっている間に経路が applier から plugin へ、または逆へ移った MAC は、掃除が前回の entry を消した後で、新しい owner が書きます。
+- 受け直した経路が、書き込みの失敗以外の理由 (source locator が未登録など) で掃除の時点でも待っていると、前回の entry は掃除で消え、書き込めるようになったときに戻ります。
+- 掃除は、`bgp.dynamic_neighbors` で受け入れた neighbor を待ちません。その neighbor の経路が掃除より後に届くと、その経路から書いた前回の entry は掃除で消え、経路が届いたときに書き直されます。
+- daemon が止まっている間に local の port へ移った MAC は、前回の PE が RT2 を送り直している間は remote の entry のままです。daemon が動き続けている場合と同じです。
+- EVPN の End-of-RIB を送らない相手がいると、掃除は `restart_time_sec` まで待ちます。EVPN の graceful restart を交換しない相手は、session が閉じた時点でこの node の EVPN の経路を消すので、その相手からの frame は、相手が経路を受け直すまで止まります。
 
 plugin の local SID と、それを使う VRF の経路には、次の限界があります。
 
@@ -591,7 +624,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
 4. `vinberod -c vinbero.yml` 再起動 → Ethernet Segment と L2 headend の回線の復元、Bridge/VRF reconcile、vrf_id と実行時 AC と ingress policy の復元、XDP attach (`graceful_restart` では引き継ぎ)、API で作った binding と locator の復元 が自動で走る
 5. SID / Headend を再投入:
    - `pin_maps: false`: **外部コントローラから全部再投入**
-   - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP の applier が書いたエントリは起動時に消え (BGP を無効にした起動でも消えます)、経路を受信し直すと戻ります。`graceful_restart` を有効にして BGP を有効にした起動では、前回と同じ ASN の VPNv4 / VPNv6 / IPv6 unicast のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
+   - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP の applier が書いたエントリは起動時に消え (BGP を無効にした起動でも消えます)、経路を受信し直すと戻ります。`graceful_restart` を有効にして BGP を有効にした起動では、前回と同じ ASN の、graceful restart の family のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
    - L2 headend の回線、locator、Ethernet Segment、auto-advertise の service SID、および `--bgp-enabled` 時の local SR Policy・local MUP 経路・operator の BGP 広告は、どちらの場合も `state.json` から戻るので再投入は不要です
 6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します。新しい版の検査に反する plugin は load されず、slot が空のままになるので、log の warning を確かめてください ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))
 7. トラフィック監視 (`vinbero stats show`, `stats slot show`) で正常性確認
@@ -600,7 +633,7 @@ schema を変更したときは手順 3 の後に `rm -rf /sys/fs/bpf/vinbero/` 
 
 ## 将来拡張候補
 
-- EVPN、MUP、cplane plugin の状態の graceful restart (EVPN は BD peer の index の引き継ぎ、plugin は End-of-RIB の通知と restore 時に消さないことが要ります)
+- cplane plugin が書く MUP の uplink の graceful restart
 - schema migration ツール (`vinbero admin pin-migrate` 等で capacity 変更を無停止適用)
 
 これらは未実装です。現状は `pin_maps: true` でデータは残せますが、capacity/schema 変更時のリロードが要ります。XDP の attach は、`graceful_restart` が無効なら起動ごとに attach し直します。

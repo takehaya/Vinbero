@@ -751,7 +751,7 @@ the host now takes over the headend without deleting it.
   persistent inventory that are within the new registration's scope are also kept rather than
   deleted, and are taken over in place when the plugin declares them again with the same
   content (`adoptPinned`). Headend and local SIDs outside the scope are deleted at once.
-  Advertisements and service entries are deleted as before.
+  Advertisements and service entries are deleted as before, except the EVPN entries below.
 - When a group the plugin declares names an output of a restored group, it takes that output
   over. If the entry is the same, nothing is written to the map.
 - Restored groups and local SIDs not yet taken over are kept until graceful restart
@@ -759,6 +759,35 @@ the host now takes over the headend without deleting it.
   startup. The first complete declaration of a replay started after it is settled deletes the
   groups that were not taken over. Whatever happens to the replay, the remaining restored groups
   and local SIDs not yet taken over are deleted 5 seconds after it is settled.
+
+With `settings.graceful_restart.enabled`, the EVPN entries of a plugin (`PluginEvpnForward`)
+are kept across the daemon's restart in the same way. This needs no mark, because a composition
+states all of the plugin's EVPN entries each time.
+
+- This applies to the restore at daemon startup, and to an operator registering again a plugin
+  that could not be restored, while graceful restart synchronization is not settled yet. The
+  owner's FDB entries and bridge-domain peers in the bridge domains that the input policy
+  delegates to the plugin are kept. Those in other bridge domains are deleted at once.
+  Without graceful restart they are all deleted before the replay.
+- A composition writes the MACs it declares in place, and a kept FDB entry counts as taken
+  over once that write has succeeded. A peer it declares is written at the
+  index of a kept peer with the same content (bridge domain, SID list, whether it is a flood
+  peer, and remote address), so kept FDB entries that point at that index keep forwarding.
+  A declared peer whose SID list changed is written at an index of its own while kept FDB
+  entries that no composition declared point at the peer it replaces.
+- Until synchronization is settled, a composition does not delete kept entries that it does not
+  declare. A kept peer that a composition took over and then stopped declaring stays while kept
+  FDB entries point at it.
+- The first composition of a replay started after it is settled deletes the kept entries that
+  no composition took over: FDB entries first, then the peers. A kept FDB entry that a
+  composition declares but could not write yet is one of them, and the retry of the
+  composition writes that MAC. A kept peer goes together with the owner's FDB entries that
+  still point at it. Whatever happens to the replay, they are deleted 5 seconds after it is
+  settled. A deletion that fails is tried again every second.
+- Until they are deleted, the kept entries are held beside the declared ones, so for that
+  time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
+- A flush of the owner (unregistration, registering again while running, input cleanup)
+  deletes the kept entries with the rest.
 
 There are three limits an operator sees.
 
@@ -1982,7 +2011,9 @@ replay holds declarations across batches and ticks. A host with an input policy 
 that lost its last context using only the BGP path identifier, with neither prefix nor RD, so
 `RouteView` also remembers that identifier per path to delete it. Completion of an empty replay is
 applied too, and the unapplied state is kept until an apply succeeds. The plugin decides the route
-acceptance conditions and how the SID list is built. EVPN / MUP route retention is out of scope.
+acceptance conditions and how the SID list is built. MUP route retention is out of scope. EVPN
+entries are kept across a daemon restart by the host
+([Daemon restart and restored groups](#daemon-restart-and-restored-groups)).
 
 The example is in `sdk/examples/cplane-custom-behavior`. It builds its headend from the SDK's
 `RouteView`, and without an input policy it retries on tick after a failed apply. The SDK's codec
