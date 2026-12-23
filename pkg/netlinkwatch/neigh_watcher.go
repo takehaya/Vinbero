@@ -2,10 +2,12 @@ package netlinkwatch
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -53,9 +55,9 @@ const (
 // into BGP origination.
 type NeighWatcher struct {
 	logger *zap.Logger
-	// notifyMu serializes neighbor event processing + sink callbacks so live
-	// updates and DumpSVI cannot reorder delete-then-add transitions. Acquired
-	// strictly outside mu; never held by RegisterSVI/UnregisterSVI/SetNeighSink.
+	// notifyMu serializes neighbor event processing and sink callbacks (including
+	// RegisterSVI ignore-set withdrawals, UnregisterSVI, SetNeighSink, and DumpSVI)
+	// so updates cannot reorder delete-then-add transitions. Acquired strictly outside mu.
 	notifyMu  sync.Mutex
 	mu        sync.RWMutex
 	svis      map[int]sviWatchEntry
@@ -103,22 +105,59 @@ func (w *NeighWatcher) RegisterSVI(sviIfindex int, bdID uint16, ignoreIPs []neti
 		entry.hasIgnMAC = true
 	}
 
+	w.notifyMu.Lock()
+	defer w.notifyMu.Unlock()
+
 	w.mu.Lock()
-	if prev, had := w.svis[sviIfindex]; had && prev.bdID != bdID {
-		w.clearLearnedSVILocked(sviIfindex)
-	}
+	prev, hadPrev := w.svis[sviIfindex]
 	w.svis[sviIfindex] = entry
+	toWithdraw := w.pruneLearnedOnRegisterLocked(sviIfindex, prev, hadPrev, entry)
+	sink := w.sink
+	w.mu.Unlock()
+
+	if sink != nil {
+		for _, wd := range toWithdraw {
+			sink.OnLocalNeigh(wd.bdID, wd.mac, wd.ip, false)
+		}
+	}
+	w.logger.Info("Registered SVI for neighbor watching",
+		zap.Int("svi_ifindex", sviIfindex), zap.Uint16("bd_id", bdID))
+}
+
+type neighWithdraw struct {
+	bdID uint16
+	mac  net.HardwareAddr
+	ip   netip.Addr
+}
+
+func (w *NeighWatcher) pruneLearnedOnRegisterLocked(sviIfindex int, prev sviWatchEntry, hadPrev bool, next sviWatchEntry) []neighWithdraw {
+	bdChanged := hadPrev && prev.bdID != next.bdID
+	var out []neighWithdraw
 	for k, rec := range w.learned {
 		if k.sviIfindex != sviIfindex {
 			continue
 		}
-		if _, ignIP := entry.ignoreIPs[k.ip]; ignIP || (entry.hasIgnMAC && len(rec.mac) == 6 && [6]byte(rec.mac) == entry.ignoreMAC) {
-			delete(w.learned, k)
+		if !bdChanged && !next.ignores(k.ip, rec.mac) {
+			continue
 		}
+		delete(w.learned, k)
+		if !rec.delivered || len(rec.mac) != 6 {
+			continue
+		}
+		wdBD := next.bdID
+		if bdChanged {
+			wdBD = prev.bdID
+		}
+		out = append(out, neighWithdraw{
+			bdID: wdBD,
+			mac:  append(net.HardwareAddr(nil), rec.mac...),
+			ip:   k.ip,
+		})
 	}
-	w.mu.Unlock()
-	w.logger.Info("Registered SVI for neighbor watching",
-		zap.Int("svi_ifindex", sviIfindex), zap.Uint16("bd_id", bdID))
+	slices.SortFunc(out, func(a, b neighWithdraw) int {
+		return cmp.Or(cmp.Compare(a.bdID, b.bdID), a.ip.Compare(b.ip))
+	})
+	return out
 }
 
 // UnregisterSVI removes an SVI from the watch list and clears its tracked

@@ -416,3 +416,65 @@ func TestNeighWatcher_ReplayAndDumpPruneMissingNeighbors(t *testing.T) {
 		t.Fatalf("DumpSVI did not prune missing IPv6 host B: %+v", evs)
 	}
 }
+
+func TestNeighWatcher_RegisterSVIWithdrawsNewlyIgnoredAndBDChange(t *testing.T) {
+	const sviIdx = 57
+	macA := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0x30, 0x01}
+	macB := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0x30, 0x02}
+	macC := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0x30, 0x03}
+
+	w := NewNeighWatcher(zap.NewNop())
+	sink := &fakeNeighSink{}
+	w.SetNeighSink(sink)
+	w.RegisterSVI(sviIdx, 100,
+		[]netip.Addr{netip.MustParseAddr("10.10.0.1")},
+		net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x00},
+	)
+
+	// Learn three hosts: one whose IP will collide with the updated GW IP,
+	// one whose MAC will collide with the updated GW MAC, and one unaffected host.
+	for _, n := range []netlink.Neigh{
+		{LinkIndex: sviIdx, Family: unix.AF_INET, State: netlink.NUD_REACHABLE, IP: net.ParseIP("10.10.0.10"), HardwareAddr: macA},
+		{LinkIndex: sviIdx, Family: unix.AF_INET6, State: netlink.NUD_REACHABLE, IP: net.ParseIP("2001:db8:10::20"), HardwareAddr: macB},
+		{LinkIndex: sviIdx, Family: unix.AF_INET, State: netlink.NUD_REACHABLE, IP: net.ParseIP("10.10.0.30"), HardwareAddr: macC},
+	} {
+		w.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_NEWNEIGH, Neigh: n})
+	}
+	if got := len(sink.snapshot()); got != 3 {
+		t.Fatalf("initial adds = %d, want 3", got)
+	}
+
+	// Re-register the SVI with updated ignore IP (10.10.0.10) and ignore MAC (macB).
+	// Both matching learned hosts must be withdrawn from the sink; 10.10.0.30 stays.
+	w.RegisterSVI(sviIdx, 100, []netip.Addr{netip.MustParseAddr("10.10.0.10")}, macB)
+
+	evs := sink.snapshot()
+	wantTail := []neighEvent{
+		{bdID: 100, mac: macA.String(), ip: netip.MustParseAddr("10.10.0.10"), added: false},
+		{bdID: 100, mac: macB.String(), ip: netip.MustParseAddr("2001:db8:10::20"), added: false},
+	}
+	if len(evs) != 5 || !slices.Equal(evs[3:], wantTail) {
+		t.Fatalf("RegisterSVI ignore update events = %+v, want tail %+v", evs, wantTail)
+	}
+
+	// Subsequent RTM_NEWNEIGH for the newly ignored IP/MAC must stay filtered.
+	w.handleNeighUpdate(netlink.NeighUpdate{
+		Type:  unix.RTM_NEWNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: sviIdx, Family: unix.AF_INET, State: netlink.NUD_REACHABLE, IP: net.ParseIP("10.10.0.10"), HardwareAddr: macA},
+	})
+	w.handleNeighUpdate(netlink.NeighUpdate{
+		Type:  unix.RTM_NEWNEIGH,
+		Neigh: netlink.Neigh{LinkIndex: sviIdx, Family: unix.AF_INET6, State: netlink.NUD_REACHABLE, IP: net.ParseIP("2001:db8:10::20"), HardwareAddr: macB},
+	})
+	if len(sink.snapshot()) != 5 {
+		t.Fatalf("newly ignored hosts re-advertised: %+v", sink.snapshot())
+	}
+
+	// Changing bdID withdraws remaining delivered hosts against the old bdID (100).
+	w.RegisterSVI(sviIdx, 200, nil, nil)
+	evs = sink.snapshot()
+	wantBDChangeDel := neighEvent{bdID: 100, mac: macC.String(), ip: netip.MustParseAddr("10.10.0.30"), added: false}
+	if len(evs) != 6 || evs[5] != wantBDChangeDel {
+		t.Fatalf("RegisterSVI bdID change events = %+v, want final %+v", evs, wantBDChangeDel)
+	}
+}
