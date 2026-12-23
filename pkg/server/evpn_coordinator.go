@@ -272,6 +272,28 @@ func (c *EvpnCoordinator) ReleaseUnusedIRBL3(l3VRFName string) {
 	}
 }
 
+// ReplayFDB runs the FDB of vrfName's bridge through the RT2 path again, so
+// a MAC the bridge holds that was refused while fdb_map had another entry
+// for it is installed and advertised once that entry is gone. A no-op for a
+// VRF without a bridge facet; a failure is logged and returned, for the
+// caller to try again.
+func (c *EvpnCoordinator) ReplayFDB(vrfName string) error {
+	if c == nil {
+		return nil
+	}
+	br, ok := c.facet(vrfName)
+	if !ok {
+		return nil
+	}
+	if err := c.replayFDB(int(br.Ifindex)); err != nil {
+		c.logger.Warn("replay bridge FDB for EVPN RT2 auto-advertise",
+			zap.String("vrf", vrfName), zap.Uint16("bd_id", br.BdID),
+			zap.String("bridge", br.Name), zap.Error(err))
+		return err
+	}
+	return nil
+}
+
 // EnableOrWarn is Enable for a caller that has no request to fail: the boot
 // pass and VrfBridgeAttach (the bridge is usable without auto-advertise). A
 // failure is logged.

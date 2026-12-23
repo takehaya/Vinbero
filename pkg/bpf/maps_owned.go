@@ -331,8 +331,12 @@ type bdPeerRangeKey struct {
 // CreateBdPeerAtFreeIndex found full in that bridge domain: the daemon
 // replays the EVPN routes, so a route that did not fit is installed. It runs
 // after the bd_peer lock is released, once per call that freed such an
-// index, and must not block.
-func (m *MapOperations) SetBdPeerFreedHook(f func()) { m.onBdPeerFreed.Store(&f) }
+// index, and must not block. An index freed before the hook was installed
+// is owed: installing the hook runs it.
+func (m *MapOperations) SetBdPeerFreedHook(f func()) {
+	m.onBdPeerFreed.Store(&f)
+	m.notifyBdPeerFreed()
+}
 
 // noteBdPeerFreedLocked records that the index of the BD is free again. The
 // caller holds bdPeerLifecycle.
@@ -352,10 +356,12 @@ func (m *MapOperations) noteBdPeerFreedLocked(bdID, index uint16) {
 // notifyBdPeerFreed runs the freed hook if the call it is deferred in freed
 // an index a full range was waiting for. Called without bdPeerLifecycle.
 func (m *MapOperations) notifyBdPeerFreed() {
-	if !m.bdPeerFreed.Swap(false) {
+	f := m.onBdPeerFreed.Load()
+	if f == nil {
+		// Nothing to tell yet: the freed index stays owed to the hook.
 		return
 	}
-	if f := m.onBdPeerFreed.Load(); f != nil {
+	if m.bdPeerFreed.Swap(false) {
 		(*f)()
 	}
 }

@@ -9,6 +9,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/headend"
 	"go.uber.org/zap"
 )
@@ -122,7 +123,7 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 		p.decideRestoredLocked(time.Now())
 	}
 	p.mu.Unlock()
-	if (len(p.groups.groups) > 0 || p.hasUnadoptedSIDs()) && p.groups.sources != nil {
+	if (len(p.groups.groups) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)) && p.groups.sources != nil {
 		p.groups.sources.wake()
 	}
 	return removed, nil
@@ -163,7 +164,8 @@ func (p *PluginOps) adoptRestoredHeadendsLocked() error {
 
 // removeTransientForRestoreLocked removes advertisements and service entries
 // before replay while leaving in-scope headends and persistent local SIDs in
-// place for adoption. The caller holds applyMu.
+// place for adoption. Under graceful restart the EVPN service entries stay
+// too, as restored (flushServicesLocked). The caller holds applyMu.
 func (p *PluginOps) removeTransientForRestoreLocked(ctx context.Context) error {
 	if p.advertise != nil {
 		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
@@ -171,12 +173,7 @@ func (p *PluginOps) removeTransientForRestoreLocked(ctx context.Context) error {
 		}
 		p.advertisedIndependently = false
 	}
-	if p.services != nil {
-		if err := p.services.flush(p.owner); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.flushServicesLocked()
 }
 
 func (p *PluginOps) hasUnadoptedSIDs() bool {
@@ -187,13 +184,13 @@ func (p *PluginOps) holdsPreservedSIDs() bool {
 	return p.hasUnadoptedSIDs() || (p.localSIDs != nil && p.localSIDs.HoldsDraining(p.owner))
 }
 
-// decideRestored decides the restart for the plugin's restored groups and
-// unadopted local SIDs. It reports whether it holds any, which then need a
-// replay begun after the decision.
+// decideRestored decides the restart for the plugin's restored groups,
+// unadopted local SIDs and restored EVPN entries. It reports whether it
+// holds any, which then need a replay begun after the decision.
 func (p *PluginOps) decideRestored(now time.Time) bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	held := len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs()
+	held := len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.restoredState.decided {
@@ -217,10 +214,10 @@ func (p *PluginOps) restoredSweepDueLocked(epoch uint64) bool {
 	return p.restoredState.decided && epoch > p.restoredState.epoch
 }
 
-// expireRestored removes the restored groups left restoredHoldAfterDecision
-// after the decision, whatever the replays did. It returns how long until it is due,
-// zero when nothing waits. The time is read under applyMu: a wait for
-// another plugin's apply must not move the bound.
+// expireRestored removes the restored groups and restored EVPN entries left
+// restoredHoldAfterDecision after the decision, whatever the replays did. It
+// returns how long until it is due, zero when nothing waits. The time is read
+// under applyMu: a wait for another plugin's apply must not move the bound.
 func (p *PluginOps) expireRestored() time.Duration {
 	if p.groups.sources == nil {
 		return 0
@@ -230,10 +227,11 @@ func (p *PluginOps) expireRestored() time.Duration {
 	now := time.Now()
 	keys := p.groups.restored()
 	unadoptedSIDs := p.hasUnadoptedSIDs()
+	evpn := p.services.holdsRestoredEVPN(p.owner)
 	p.mu.Lock()
 	st, removes := p.restoredState, p.gen.removesOwnerState()
 	p.mu.Unlock()
-	if (len(keys) == 0 && !unadoptedSIDs) || !st.decided {
+	if (len(keys) == 0 && !unadoptedSIDs && !evpn) || !st.decided {
 		return 0
 	}
 	if !removes {
@@ -263,10 +261,72 @@ func (p *PluginOps) expireRestored() time.Duration {
 	if !retry && unadoptedSIDs {
 		retry = p.expireUnadoptedSIDsLocked()
 	}
+	if evpn && p.sweepRestoredEVPNLocked() != nil {
+		retry = true
+	}
 	if retry {
 		return restoredRetryEvery
 	}
 	return 0
+}
+
+// errRestoredEVPNLeft: restored entries could not all be removed.
+var errRestoredEVPNLeft = errors.New("restored EVPN entries are left")
+
+// sweepRestoredEVPNLocked removes the restored EVPN entries no declaration
+// took over (compositionMaps.sweepRestoredEVPN). It returns an error while
+// some are left, for the caller to try again. The caller holds applyMu.
+func (p *PluginOps) sweepRestoredEVPNLocked() error {
+	left, err := p.services.sweepRestoredEVPN(p.owner)
+	if err == nil && left {
+		err = errRestoredEVPNLeft
+	}
+	if err != nil {
+		p.logger.Warn("could not remove the restored EVPN entries no declaration took over; retrying", zap.Error(err))
+	}
+	return err
+}
+
+// flushServicesLocked removes the owner's service entries. During the
+// takeover of a first start under graceful restart (keepRestoredEVPN) the
+// EVPN entries of the bridge domains the input policy delegates stay, as
+// restored. The caller holds applyMu.
+func (p *PluginOps) flushServicesLocked() error {
+	if p.services == nil {
+		return nil
+	}
+	if p.takeoverKeepsEVPN {
+		return p.services.holdRestoredEVPN(p.owner, p.delegatesBridgeDomain)
+	}
+	return p.services.flush(p.owner)
+}
+
+// delegatesBridgeDomain reports whether the plugin may write EVPN entries
+// of bridge domain bd: it has the EVPN capability and a context of its
+// input policy delegates the bridge domain.
+func (p *PluginOps) delegatesBridgeDomain(bd uint16) bool {
+	if p.policy == nil || !p.caps.Has(wasm.CapEVPN) {
+		return false
+	}
+	for i := range p.policy.contexts {
+		if c := p.policy.contexts[i].spec; c.DelegateEvpn && c.BridgeDomain == uint32(bd) {
+			return true
+		}
+	}
+	return false
+}
+
+// keepRestoredEVPN starts (keep) or ends the takeover of a first start
+// under graceful restart, during which the service flushes keep the
+// owner's EVPN entries as restored. At its end the sweeper is woken if any
+// are held, so they go at the bound even if the restart is already decided.
+func (p *PluginOps) keepRestoredEVPN(keep bool) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.takeoverKeepsEVPN = keep
+	if !keep && p.groups.sources != nil && p.services.holdsRestoredEVPN(p.owner) {
+		p.groups.sources.wake()
+	}
 }
 
 func (p *PluginOps) expireUnadoptedSIDsLocked() bool {
@@ -351,9 +411,10 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 }
 
 // RestartDecided is graceful restart's decision: every plugin holding
-// restored groups is owed a replay, whose complete declaration removes
-// those it does not take over, and they go restoredHoldAfterDecision
-// after now at the latest. A plugin in a replay gets another after it.
+// restored groups or restored EVPN entries is owed a replay, whose complete
+// declaration removes those it does not take over, and they go
+// restoredHoldAfterDecision after now at the latest. A plugin in a replay
+// gets another after it.
 func (m *Manager) RestartDecided() {
 	m.mu.Lock()
 	m.restartDecided = true
@@ -379,8 +440,11 @@ func (p *PluginOps) restoredKeys() []string {
 	return p.groups.restored()
 }
 
-// holdsRestored reports whether p holds restored groups or unadopted local SIDs.
-func (p *PluginOps) holdsRestored() bool { return len(p.restoredKeys()) > 0 || p.hasUnadoptedSIDs() }
+// holdsRestored reports whether p holds restored groups, unadopted local
+// SIDs or restored EVPN entries.
+func (p *PluginOps) holdsRestored() bool {
+	return len(p.restoredKeys()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
+}
 
 // restoredHold is restoredHoldAfterDecision, or the test's override.
 func (p *PluginOps) restoredHold() time.Duration {

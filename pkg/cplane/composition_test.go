@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -24,11 +25,16 @@ type serviceFake struct {
 	fdb                         map[bpf.FdbKey]bpf.OwnerTag
 	peers                       map[bpf.BdPeerKey]bpf.OwnerTag
 	peerEntries                 map[bpf.BdPeerKey]*bpf.HeadendEntry
+	fdbEntries                  map[bpf.FdbKey]*bpf.FdbEntry
+	peerRemotes                 map[bpf.BdPeerKey][][bpf.IPv6AddrLen]byte
 	failFTDelete, failFDBDelete bool
+	// fdbDeletes and peerDeletes count the removals that took an entry.
+	fdbDeletes, peerDeletes int
 }
 
 func newServiceFake() *serviceFake {
-	return &serviceFake{fakeHeadendOps: newFakeHeadendOps(), uplinks: map[bpf.MupUplinkV4Key]bpf.OwnerTag{}, entries: map[bpf.MupUplinkV4Key]bpf.HeadendEntry{}, fdb: map[bpf.FdbKey]bpf.OwnerTag{}, peers: map[bpf.BdPeerKey]bpf.OwnerTag{}, peerEntries: map[bpf.BdPeerKey]*bpf.HeadendEntry{}}
+	return &serviceFake{fakeHeadendOps: newFakeHeadendOps(), uplinks: map[bpf.MupUplinkV4Key]bpf.OwnerTag{}, entries: map[bpf.MupUplinkV4Key]bpf.HeadendEntry{}, fdb: map[bpf.FdbKey]bpf.OwnerTag{}, peers: map[bpf.BdPeerKey]bpf.OwnerTag{}, peerEntries: map[bpf.BdPeerKey]*bpf.HeadendEntry{},
+		fdbEntries: map[bpf.FdbKey]*bpf.FdbEntry{}, peerRemotes: map[bpf.BdPeerKey][][bpf.IPv6AddrLen]byte{}}
 }
 func serviceKey(id uint32, ep string, teid uint32, bits uint8) bpf.MupUplinkV4Key {
 	k := bpf.MupUplinkV4Key{Prefixlen: 64 + uint32(bits), Endpoint: netip.MustParseAddr(ep).As4()}
@@ -92,6 +98,12 @@ func (f *serviceFake) ListBdPeerOwners() (map[bpf.BdPeerKey]bpf.OwnerTag, error)
 func (f *serviceFake) ListBdPeers() (map[bpf.BdPeerKey]*bpf.HeadendEntry, error) {
 	return cloneMap(f.peerEntries), nil
 }
+func (f *serviceFake) ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error) {
+	return cloneMap(f.fdbEntries), nil
+}
+func (f *serviceFake) ListBdPeerRemotes() (map[bpf.BdPeerKey][][bpf.IPv6AddrLen]byte, error) {
+	return cloneMap(f.peerRemotes), nil
+}
 func fk(bd uint16, mac net.HardwareAddr) bpf.FdbKey {
 	k := bpf.FdbKey{BdId: bd}
 	copy(k.Mac[:], mac)
@@ -103,6 +115,8 @@ func (f *serviceFake) CreateFdbOwned(bd uint16, mac net.HardwareAddr, e *bpf.Fdb
 		return bpf.ErrEntryOwnerMismatch
 	}
 	f.fdb[k] = o
+	c := *e
+	f.fdbEntries[k] = &c
 	return nil
 }
 func (f *serviceFake) DeleteFdbOwned(bd uint16, mac net.HardwareAddr, o bpf.OwnerTag) error {
@@ -113,10 +127,14 @@ func (f *serviceFake) DeleteFdbOwned(bd uint16, mac net.HardwareAddr, o bpf.Owne
 	if old := f.fdb[k]; old != "" && old != o {
 		return bpf.ErrEntryOwnerMismatch
 	}
+	if _, ok := f.fdb[k]; ok {
+		f.fdbDeletes++
+	}
 	delete(f.fdb, k)
+	delete(f.fdbEntries, k)
 	return nil
 }
-func (f *serviceFake) CreateBdPeerOwned(bd, idx uint16, e *bpf.HeadendEntry, _ [bpf.ESILen]byte, _ [16]byte, _ bool, o bpf.OwnerTag) error {
+func (f *serviceFake) CreateBdPeerOwned(bd, idx uint16, e *bpf.HeadendEntry, _ [bpf.ESILen]byte, remote [16]byte, rev bool, o bpf.OwnerTag) error {
 	k := bpf.BdPeerKey{BdId: bd, Index: idx}
 	if old := f.peers[k]; old != "" && old != o {
 		return bpf.ErrEntryOwnerMismatch
@@ -124,6 +142,9 @@ func (f *serviceFake) CreateBdPeerOwned(bd, idx uint16, e *bpf.HeadendEntry, _ [
 	f.peers[k] = o
 	c := *e
 	f.peerEntries[k] = &c
+	if rev && !slices.Contains(f.peerRemotes[k], remote) {
+		f.peerRemotes[k] = append(f.peerRemotes[k], remote)
+	}
 	return nil
 }
 func (f *serviceFake) CreateBdPeerAtFreeIndexOwned(bd uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte, remote [16]byte, rev bool, o bpf.OwnerTag) (uint16, error) {
@@ -141,8 +162,12 @@ func (f *serviceFake) DeleteBdPeerOwned(bd, idx uint16, o bpf.OwnerTag) (bool, e
 	if old := f.peers[k]; old != "" && old != o {
 		return true, bpf.ErrEntryOwnerMismatch
 	}
+	if _, ok := f.peers[k]; ok {
+		f.peerDeletes++
+	}
 	delete(f.peers, k)
 	delete(f.peerEntries, k)
+	delete(f.peerRemotes, k)
 	return true, nil
 }
 func compositionPolicy() *v1.CplaneInputPolicy {
@@ -151,6 +176,15 @@ func compositionPolicy() *v1.CplaneInputPolicy {
 func compositionOps(t *testing.T) (*PluginOps, *serviceFake) {
 	t.Helper()
 	f := newServiceFake()
+	p := compositionOpsOn(t, f)
+	publishComposition(t, p)
+	return p, f
+}
+
+// compositionOpsOn builds the plugin's ops over the maps f, not published
+// yet: a run of the daemon over maps an earlier run may have written.
+func compositionOpsOn(t *testing.T, f *serviceFake) *PluginOps {
+	t.Helper()
 	r, err := headend.NewReconciler(f, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -172,13 +206,17 @@ func compositionOps(t *testing.T) (*PluginOps, *serviceFake) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = p.finishInputReplay(); err != nil {
+	return p
+}
+
+func publishComposition(t *testing.T, p *PluginOps) {
+	t.Helper()
+	if err := p.finishInputReplay(); err != nil {
 		t.Fatal(err)
 	}
-	if err = p.Publish(); err != nil {
+	if err := p.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	return p, f
 }
 func putComposition(p *PluginOps, m *v1.PluginApplyChunk) error {
 	g, e := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION))

@@ -323,6 +323,12 @@ type ManagerConfig struct {
 	// of the earlier run's plugins stay until RestartDecided. Without it the
 	// restart is decided at the start.
 	AwaitRestartDecision bool
+	// EVPNEntriesRemoved is called after FDB entries a plugin of the
+	// earlier run left were removed because no declaration took them over.
+	// A MAC behind a local bridge port is refused while such an entry
+	// stands, so the daemon runs the bridge FDB through the RT2 path again.
+	// It must not block or call back into the manager. May be nil.
+	EVPNEntriesRemoved func()
 	// Claims records behavior claims. May be nil when there is no demux.
 	Claims BehaviorClaims
 	// VRFs resolves the VRF a headend declaration names. Nil refuses every
@@ -442,6 +448,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("forwarding inventory: %w", err)
 	}
+	services.fdbRemoved = cfg.EVPNEntriesRemoved
 	leases := reconciler.Leases()
 	snapshots, _ := cfg.Source.(SnapshotSource)
 	m := &Manager{
@@ -1166,8 +1173,17 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	if m.isFlushPending(reg.Name) {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
-	if old == nil && p.firstStart && m.adoptRestored(ctx, reg, p) {
-		return nil
+	if old == nil && p.firstStart {
+		// Until graceful restart's decision the EVPN entries the earlier
+		// run left stay, whichever way the rest of the owner's state is
+		// taken over below.
+		if m.awaitsRestartDecision() {
+			p.ops.keepRestoredEVPN(true)
+			defer m.endKeepRestoredEVPN(p)
+		}
+		if m.adoptRestored(ctx, reg, p) {
+			return nil
+		}
 	}
 	// Restored groups are not carried across a running re-registration:
 	// the successor flushes them with the rest.
@@ -1205,6 +1221,24 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		return m.flushPendingOwner(ctx, reg, p)
 	}
 	return nil
+}
+
+// endKeepRestoredEVPN ends what keepRestoredEVPN(true) began. A decision
+// made while the takeover ran found nothing restored to decide for, so it
+// is made for the plugin here.
+func (m *Manager) endKeepRestoredEVPN(p *plugin) {
+	p.ops.keepRestoredEVPN(false)
+	if !m.awaitsRestartDecision() {
+		p.ops.decideRestored(time.Now())
+	}
+}
+
+// awaitsRestartDecision reports whether graceful restart's decision is
+// still to come (RestartDecided).
+func (m *Manager) awaitsRestartDecision() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.restartDecided
 }
 
 func (m *Manager) isFlushPending(name string) bool {

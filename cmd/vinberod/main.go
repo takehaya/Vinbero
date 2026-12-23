@@ -504,10 +504,12 @@ func buildDaemonCplaneManager(
 	vrfBgpMgr *vrfbgp.Manager,
 	cplaneStore *cplane.Store,
 	peerRoutesUntil time.Time,
+	evpnEntriesRemoved func(),
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
 	return cplane.NewManager(cplane.ManagerConfig{
 		AllowNative:            cfg.Setting.CplanePlugins.NativeEnabled,
+		EVPNEntriesRemoved:     evpnEntriesRemoved,
 		PeerRoutesHeldUntil:    peerRoutesUntil,
 		Source:                 routeDemux,
 		SIDHoldTime:            time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second,
@@ -1089,8 +1091,15 @@ func startBGPRuntime(
 			lg.Warn("reserving the behaviors of stored control-plane plugins", zap.Error(err))
 		}
 	}
+	// The applier and the plugins ask for the bridge FDB to be run through
+	// the RT2 path again when they removed remote FDB entries no route
+	// rewrote: entries of the earlier run, and MACs learned behind a removed
+	// peer.
+	bridgeReplay := newBridgeReplayer(evpnBridgeReplay(vrfBgpMgr.List, bc.evpnCoord))
+	cleanups = append(cleanups, bridgeReplay.Stop)
+	bc.applier.SetEarlierFDBRemoved(bridgeReplay.Request)
 	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore,
-		peerRoutesUntil, lg)
+		peerRoutesUntil, bridgeReplay.Request, lg)
 	if err != nil {
 		return nil, fmt.Errorf("build control-plane plugin manager: %w", err)
 	}
@@ -1160,6 +1169,8 @@ func startBGPRuntime(
 		cleanups = append(cleanups, stopAutoAdvertise)
 	}
 	cleanups = append(cleanups, expCleanups...)
+	// Stopped before the exporters: a run under way advertises through them.
+	cleanups = append(cleanups, bridgeReplay.Stop)
 	if err != nil {
 		return nil, err
 	}

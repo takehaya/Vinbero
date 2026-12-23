@@ -256,6 +256,16 @@ type evpnTable struct {
 	// writeFailed records that a write of tracked EVPN state (a segment, a
 	// route in routePending or the removal of a bd_peer) failed while evpnMu was held; see Applier.flushTrackedFailure.
 	writeFailed bool
+	// learnedBehind are the indexes of bd_peers the applier removed whose
+	// learned MACs are still to be removed, and learnedDangling records
+	// that the start could not remove the learned MACs that point at no
+	// peer (removeLearnedBehind).
+	learnedBehind   map[bpf.BdPeerKey]struct{}
+	learnedDangling bool
+	// replayOwed is set when the restart sweep removed a bd_peer of the
+	// earlier run and the replay that follows has not been asked for yet
+	// (handEVPNReplayOwedLocked).
+	replayOwed bool
 	// Segment group id allocation, in the partition above esGroupIDBase.
 	nextGroupID  uint32
 	freeGroupIDs []uint32
@@ -705,6 +715,13 @@ func (a *Applier) acquireEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 		a.evpn.peers[pk] = &evpnPeerState{index: idx, refs: 1, src: entry.SrcAddr, esi: r.ESI, reduced: reduced}
 		return esDone
 	}
+	if !a.removeLearnedBehind() {
+		// The free index may be one that learned MACs of a removed peer
+		// still point at; the tracked pass removes them and writes this.
+		a.logger.Warn("EVPN route not installed yet: learned MACs of a removed peer are still to be removed",
+			zap.Uint16("bd_id", bdID), zap.String("rd", r.RD), zap.String("sid", r.SRv6SID))
+		return esFailed
+	}
 	// Probe-and-create runs inside one critical section: probing here and
 	// creating later would race another writer (a plugin) onto the same free
 	// slot. The entry is FloodExclude, so it takes an index of the unicast
@@ -739,6 +756,11 @@ func (a *Applier) releaseEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnP
 // replicating. An already-free slot is the opposite: the record must go, or it
 // would collide with the next peer the index is handed to.
 func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPeerKey, st *evpnPeerState) bool {
+	if a.returnUnicastPeerToRetainedLocked(pk, st.index) {
+		// FDB entries of the earlier run still forward over it.
+		delete(peers, pk)
+		return true
+	}
 	existed, err := a.fdbBd.DeleteBdPeerOwned(pk.bdID, st.index, bpf.OwnerBGPEVPN(a.localASN))
 	if err != nil {
 		a.logger.Error("delete EVPN bd_peer",
@@ -747,8 +769,104 @@ func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPe
 			return false
 		}
 	}
+	a.noteLearnedBehind(pk.bdID, st.index)
+	a.removeLearnedBehind()
 	delete(peers, pk)
 	return true
+}
+
+// noteLearnedBehind records that the applier removed the bd_peer at index
+// of bdID. The MACs the data plane learned behind it must go before the
+// index is handed out again: one left there is sent to whichever peer
+// holds the index next. Each removal of a peer is followed by
+// removeLearnedBehind, and acquireEVPNPeer takes no free index while a
+// removal is still owed. (Only a peer with a reverse entry has MACs learned
+// behind it, and the applier writes those in acquireEVPNPeer alone.) Caller
+// holds evpnMu.
+func (a *Applier) noteLearnedBehind(bdID, index uint16) {
+	if a.evpn.learnedBehind == nil {
+		a.evpn.learnedBehind = make(map[bpf.BdPeerKey]struct{})
+	}
+	a.evpn.learnedBehind[bpf.BdPeerKey{BdId: bdID, Index: index}] = struct{}{}
+}
+
+// removeLearnedBehind removes the learned FDB entries (remote, no owner,
+// not static) that point at an index noteLearnedBehind recorded, whether
+// or not a peer holds that index by now: one learned behind a new holder
+// is learned again. It also repeats the removal of the entries that point
+// at no peer when the start could not finish it. What it cannot remove
+// stays recorded, and the tracked pass tries again. It reports whether
+// nothing is left to remove. Caller holds evpnMu.
+func (a *Applier) removeLearnedBehind() bool {
+	ok, removed := true, 0
+	if a.evpn.learnedDangling {
+		n, done := a.sweepDanglingLearnedFDB()
+		removed += n
+		if done {
+			a.evpn.learnedDangling = false
+		} else {
+			ok = false
+		}
+	}
+	if len(a.evpn.learnedBehind) > 0 {
+		left, n, listed := a.deleteLearnedAt(a.evpn.learnedBehind)
+		removed += n
+		if listed {
+			a.evpn.learnedBehind = left
+		}
+		ok = ok && listed && len(left) == 0
+	}
+	if !ok {
+		a.evpn.writeFailed = true
+	}
+	if f := a.onEarlierFDBRemoved.Load(); f != nil && removed > 0 {
+		// A remote entry refuses the same MAC seen on a local bridge port.
+		(*f)()
+	}
+	return ok
+}
+
+// deleteLearnedAt deletes the learned FDB entries that point at one of
+// indexes, and returns the indexes an entry could not be deleted at and how
+// many entries it deleted. It reports false when it could not read the FDB.
+func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.BdPeerKey]struct{}, int, bool) {
+	fdbs, err := a.fdbBd.ListFdb()
+	if err != nil {
+		a.logger.Error("list fdb; learned MACs of removed peers may be left behind", zap.Error(err))
+		return nil, 0, false
+	}
+	owners, err := a.fdbBd.ListFdbOwners()
+	if err != nil {
+		a.logger.Error("list fdb owners; learned MACs of removed peers may be left behind", zap.Error(err))
+		return nil, 0, false
+	}
+	var left map[bpf.BdPeerKey]struct{}
+	removed := 0
+	for k, e := range fdbs {
+		pk := bpf.BdPeerKey{BdId: k.BdId, Index: e.PeerIndex}
+		if _, behind := indexes[pk]; !behind || e.IsRemote == 0 || e.IsStatic != 0 {
+			continue
+		}
+		if _, owned := owners[k]; owned {
+			continue
+		}
+		err := a.fdbBd.DeleteFdbOwned(k.BdId, net.HardwareAddr(k.Mac[:]), bpf.OwnerBGPEVPN(a.localASN))
+		if err == nil {
+			removed++
+			continue
+		}
+		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			// An entry an owner took meanwhile is that owner's.
+			continue
+		}
+		a.logger.Error("remove a learned MAC of a removed EVPN peer",
+			zap.Uint16("bd_id", k.BdId), zap.Uint16("index", e.PeerIndex), zap.Error(err))
+		if left == nil {
+			left = make(map[bpf.BdPeerKey]struct{})
+		}
+		left[pk] = struct{}{}
+	}
+	return left, removed, true
 }
 
 // indexMACByES records that one PE taught this MAC on a multi-homed segment,

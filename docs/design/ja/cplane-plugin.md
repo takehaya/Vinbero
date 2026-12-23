@@ -727,7 +727,7 @@ input policy を持つ plugin を restore するとき、host は replay の前�
   inventory に残っている local SID も、新しい登録の scope に入るものは消さずに
   残し、plugin が同じ内容で宣言し直したときにその場で引き継ぎます (`adoptPinned`)。
   scope の外の headend と local SID はすぐに消します。広告と service entry は、
-  これまでどおり消します。
+  次の EVPN の entry を除いて、これまでどおり消します。
 - plugin が宣言した group が復元した group の出力を挙げると、その
   出力を引き取ります。entry が同じなら map には書きません。
 - 復元した group と未引き継ぎの local SID は、graceful restart の同期が決まるまで
@@ -735,6 +735,34 @@ input policy を持つ plugin を restore するとき、host は replay の前�
   決まった後に始まった replay の最初の完全な宣言で、引き取られなかった group を
   消します。replay がどうなっても、決まってから 5 秒たてば残りの復元 group と
   未引き継ぎの local SID を消します。
+
+`settings.graceful_restart.enabled` のときは、plugin の EVPN の entry
+(`PluginEvpnForward`) も、daemon の再起動をまたいで同じように残します。composition は
+plugin の EVPN の entry を毎回すべて述べるので、印は要りません。
+
+- 対象は、daemon の起動時の restore と、restore できなかった plugin を operator が
+  登録し直す場合で、graceful restart の同期がまだ決まっていない間に限ります。owner の
+  FDB entry と bridge domain の peer のうち、input policy がその plugin に委譲している
+  bridge domain のものを残します。ほかの bridge domain のものはすぐに消します。
+  graceful restart が無効なら、replay の前にすべて消します。
+- composition は、宣言した MAC を同じ場所に書き直します。残した FDB entry は、この
+  書き込みが成功した時点で、composition が引き取ったものとして扱います。宣言した peer は、内容
+  (bridge domain、SID list、flood 用かどうか、remote の address) が同じ残した peer の
+  index に書くので、その index を指す残した FDB entry はそのまま転送を続けます。
+  SID list を変えた peer は、元の peer を指す残した FDB entry のうち、どの composition も
+  宣言していないものがある間は、別の index に書きます。
+- 同期が決まるまで、composition は宣言に無い残した entry を消しません。composition が
+  引き取った後で宣言しなくなった peer も、残した FDB entry が指している間は残します。
+- 決まった後に始まった replay の最初の composition で、どの composition も
+  引き取らなかった残した entry を消します。FDB entry を先に消し、peer を後に消します。
+  composition が宣言したのにまだ書き込めていない残した FDB entry も、このとき消し、
+  composition の再試行で書きます。残した peer は、それをまだ指している owner の
+  FDB entry とともに消します。replay がどうなっても、決まってから 5 秒たてば消します。
+  消せなかった分は 1 秒ごとに消し直します。
+- 残した entry は、消えるまで、宣言した entry に加えて owner が持ちます。その間は、
+  owner が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
+- owner の flush (登録解除、動いている間の再登録、入力の cleanup) は、残した entry も
+  ほかの状態と一緒に消します。
 
 operator から見える制限は次の 3 つです。
 
@@ -1927,7 +1955,9 @@ protobuf の受け渡し、型付きの headend / advertise / local SID 宣言�
 host は、最後の context を失った path を prefix も RD も無い BGP path の識別子だけで
 withdraw するので、`RouteView` は path ごとにその識別子も覚えて削除します。空の replay の
 完了も反映対象になり、適用に成功するまで未反映状態を保持します。経路の採用条件と
-SID 列の組み立ては plugin が決めます。EVPN / MUP の経路保持は対象外です。
+SID 列の組み立ては plugin が決めます。MUP の経路保持は対象外です。EVPN の entry は、
+daemon の再起動をまたいで host が残します
+([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。
 
 例は `sdk/examples/cplane-custom-behavior` にあります。SDK の `RouteView` から
 headend を組み立て、input policy が無いときは適用失敗後に tick で再試行します。SDK の codec は reflection を

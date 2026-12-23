@@ -85,6 +85,10 @@ type PluginOps struct {
 	// restoredHoldOverride replaces restoredHoldAfterDecision in tests.
 	// Guarded by applyMu.
 	restoredHoldOverride time.Duration
+	// takeoverKeepsEVPN: the takeover of a first start under graceful
+	// restart is running, and its service flushes keep the owner's EVPN
+	// entries as restored (flushServicesLocked). Guarded by applyMu.
+	takeoverKeepsEVPN bool
 	// groupDecl is the GROUPS declarations not applied yet, by key, and
 	// groupEntries and groupBytes what they hold. groupEpoch is whether a
 	// replay began whose undeclared keyed groups have not been removed yet,
@@ -1790,10 +1794,8 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 
-	if p.services != nil {
-		if err := p.services.flush(p.owner); err != nil {
-			return 0, err
-		}
+	if err := p.flushServicesLocked(); err != nil {
+		return 0, err
 	}
 	removed, firstErr := p.pruneOutOfScopeHeadendsLocked()
 
@@ -1847,10 +1849,8 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 		}
 		p.advertisedIndependently = false
 	}
-	if p.services != nil {
-		if err := p.services.flush(p.owner); err != nil {
-			return 0, err
-		}
+	if err := p.flushServicesLocked(); err != nil {
+		return 0, err
 	}
 	var (
 		removed  int
@@ -1884,7 +1884,12 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 		p.localSIDs.MarkAwaitingRedeclare(p.owner)
 		p.mu.Lock()
 		p.endGroupStateLocked()
-		p.decideRestoredLocked(time.Now())
+		if !p.takeoverKeepsEVPN {
+			// Otherwise graceful restart's decision is still to come
+			// (Manager.RestartDecided), and the kept EVPN entries wait
+			// for it.
+			p.decideRestoredLocked(time.Now())
+		}
 		p.mu.Unlock()
 		if p.hasUnadoptedSIDs() && p.groups.sources != nil {
 			p.groups.sources.wake()
@@ -2122,10 +2127,8 @@ func (p *PluginOps) Flush() error {
 			return err
 		}
 	}
-	if p.services != nil {
-		if err := p.services.flush(p.owner); err != nil {
-			return err
-		}
+	if err := p.flushServicesLocked(); err != nil {
+		return err
 	}
 
 	for _, af := range []AddressFamily{AFv4, AFv6} {
