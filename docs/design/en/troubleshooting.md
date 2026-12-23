@@ -55,7 +55,7 @@ If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters belo
 |---|---|---|
 | `ENCAP_FIB_DROP` | `bpf_fib_lookup` for the headend's outer IPv6 returned `blackhole` / `unreachable` / `prohibit` (for the L2 headend and the End.AS / End.AD return path, an unresolved neighbour counts here too) | Check the underlay route with `ip -6 route get <SID>` |
 | `ENCAP_NO_NEIGH_PASS` | For an L3 headend or the End.AM return path, the outer IPv6 route exists but the neighbour (NDP) is unresolved, so the packet went to the kernel with `XDP_PASS` to trigger NDP resolution | Check the next hop state with `ip -6 neigh show`. If the counter keeps rising, check L2 reachability |
-| `ECMP_DEAD_DROP` | An entry that refers to an ECMP group had no live paths | Check `vinbero prober status` and whether the BGP routes are being received |
+| `ECMP_DEAD_DROP` | An entry that refers only to an ECMP group, with no segments of its own, could not resolve the group (the group is not in `ecmp_group_map`, or its path slot is missing; with no live paths the group fails open across all paths instead of dropping) | Check `vinbero prober status` and whether the BGP routes are being received |
 
 ### Decap / adjacency / per-feature drops
 

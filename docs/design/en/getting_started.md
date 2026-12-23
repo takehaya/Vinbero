@@ -249,7 +249,7 @@ vinbero vt flush --yes [--table-id N]
 
 If the command line holds an extra word that is not a flag, flush deletes nothing and exits with an error. Flags after an extra word are not parsed, so if flush went ahead, `peer flush --yes false --bd-id 100` would delete the peers of every BD. Join a boolean flag to its value with `=`, as in `--yes=false`. The other commands reject extra words in the same way, except `headend-group get <group-id>` and `sid hold release PREFIX...`, which take positional arguments. `help`, `--help` and `--version` only print their output and do not run the command.
 
-Safe ways to use flush together with `pin_maps: true`:
+Safe ways to use flush together with `settings.pin_maps.enabled: true`:
 - Resetting a demo or test environment: clear the entries in the pinned maps with `sid flush --yes && hv4 flush --yes --all-vrfs && ...`, then load them again
 - Relearning the FDB: `fdb flush --yes --keep-static` deletes only the dynamically learned entries
 - Withdrawing one tenant of a multi-tenant node, BD by BD: `peer flush --yes --bd-id 100 && fdb flush --yes --bd-id 100`

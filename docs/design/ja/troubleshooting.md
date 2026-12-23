@@ -55,7 +55,7 @@ vinbero stats slot reset
 |---|---|---|
 | `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend および End.AS / End.AD 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
 | `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した | `ip -6 neigh show` でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
-| `ECMP_DEAD_DROP` | ECMP グループ参照エントリで生存パスが 0 本だった | `vinbero prober status` と BGP 経路の受信状態を確認する |
+| `ECMP_DEAD_DROP` | 自身の segment を持たず ECMP グループだけを参照するエントリで、グループを解決できなかった (`ecmp_group_map` にグループが無いか、path の slot が無い。生存パスが 0 本のときは drop せず全パスへ fail open する) | `vinbero prober status` と BGP 経路の受信状態を確認する |
 
 ### Decap / Adjacency / 機能別ドロップ
 

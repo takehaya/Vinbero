@@ -33,7 +33,7 @@ group の解決は `ecmp_resolve_headend` に集約しています。group が�
 
 同じ PE ペア間の encap トラフィックは outer の {src, dst} が全フローで同一になるため、underlay の途中ノードの ECMP が 1 本の経路に張り付きます。これを避けるため、dispatcher が計算した inner flow hash を RFC 6437 に従って outer IPv6 の flow label (20 bit) に書き込みます。Linux の IPv6 multipath hash は既定で flow label を含むので、途中ノードは設定なしで分散します。
 
-flow hash は group の有無に関わらず headend を通る全パケットで計算し、H.Encaps 系と GTP 系の headend が `headend_ctx_flow_label` を通して flow label に反映します。GTP 系は TEID も混ぜます。GTP-U の port が固定の運用では outer 5-tuple が eNB と UPF のペアごとに 1 つの定数になり per-session の entropy が消えるためです。L2 headend (H.Encaps.L2) と TC の BUM 複製は hash を計算しないため label 0 のままです。hash が非ゼロなら label も必ず非ゼロになるよう折り畳むので、ラベル付きフローと未ラベルフローを途中ノードが混同することはありません。
+flow hash は group の有無に関わらず headend を通る全パケットで計算し、H.Encaps 系と GTP 系の headend が `headend_ctx_flow_label` を通して flow label に反映します。GTP 系は TEID も混ぜます。GTP-U の port が固定の運用では outer 5-tuple が eNB と UPF のペアごとに 1 つの定数になり per-session の entropy が消えるためです。TC の BUM 複製は hash を計算しないため label 0 のままです。hash が非ゼロなら label も必ず非ゼロになるよう折り畳むので、ラベル付きフローと未ラベルフローを途中ノードが混同することはありません。
 
 service programming の復路も同じ理由で label を持ちます。End.AS と End.AD の復路は proxy circuit の outer が {src, dst} 固定なので、`ecmp_flow_hash_l3` で inner flow から hash を再導出して label に載せます。End.AM の復路はパケット自身の outer header をそのまま転送するため再導出しません。Ethernet circuit は inner が L2 フレームで hash を計算しないため label 0 のままです。詳細は [service programming](service_programming.md) を参照してください。
 
@@ -73,7 +73,7 @@ config の `settings.entries.ecmp_group.capacity` が `ecmp_group_map`、`ecmp_g
 
 plugin の shared map partition では `ecmp_group_map`、`ecmp_path_map`、`ecmp_live_map` の 3 つとも read-only に分類しています。liveness は userspace の prober だけが書く control plane 所有の状態で、plugin に書かせると prober が指示していない reroute を強制できてしまいます。将来 BPF 側 (たとえば TX エラー起点) で liveness bit を落とす実装が入る時点で `ecmp_live_map` を read-write へ再分類します。
 
-`headend_entry` と `tailcall_ctx` のサイズが変わるため、この変更は plugin ABI break です。plugin SDK は v4 に bump し、旧 SDK でコンパイル済みの plugin ELF は `PluginRegister` の MapReplacements 互換チェックで弾かれるので、v4 ヘッダで再コンパイルしてください。
+`headend_entry` と `tailcall_ctx` のサイズが変わるため、この変更は plugin ABI break です。plugin SDK は v4 に bump し、旧 SDK でコンパイル済みの plugin ELF は `PluginRegister` の MapReplacements 互換チェックで弾かれるので、現在のヘッダ (`VINBERO_SDK_VERSION` 6) で再コンパイルしてください。
 
 ## BGP path identity
 

@@ -33,7 +33,7 @@ Group resolution is centralized in `ecmp_resolve_headend`. When a group cannot b
 
 For encapsulated traffic between the same pair of PEs, the outer {src, dst} is identical for every flow, so ECMP at intermediate nodes in the underlay sticks to one path. To avoid this, the dispatcher writes the inner flow hash it computed into the outer IPv6 flow label (20 bits), following RFC 6437. Linux's IPv6 multipath hash includes the flow label by default, so intermediate nodes spread the traffic without any configuration.
 
-The flow hash is computed for every packet that goes through a headend, whether or not a group is involved, and the H.Encaps-family and GTP-family headends put it into the flow label through `headend_ctx_flow_label`. The GTP family also mixes in the TEID, because when the GTP-U ports are fixed, the outer 5-tuple is a single constant per eNB and UPF pair and the per-session entropy is lost. The L2 headend (H.Encaps.L2) and BUM replication in TC do not compute a hash, so their label stays 0. The hash is folded so that a non-zero hash always gives a non-zero label, so intermediate nodes never confuse labeled and unlabeled flows.
+The flow hash is computed for every packet that goes through a headend, whether or not a group is involved, and the H.Encaps-family and GTP-family headends put it into the flow label through `headend_ctx_flow_label`. The GTP family also mixes in the TEID, because when the GTP-U ports are fixed, the outer 5-tuple is a single constant per eNB and UPF pair and the per-session entropy is lost. BUM replication in TC does not compute a hash, so its label stays 0. The hash is folded so that a non-zero hash always gives a non-zero label, so intermediate nodes never confuse labeled and unlabeled flows.
 
 The service programming return path carries a label for the same reason. On the return paths of End.AS and End.AD, the outer {src, dst} of the proxy circuit is fixed, so the hash is re-derived from the inner flow with `ecmp_flow_hash_l3` and put in the label. The End.AM return path forwards the packet's own outer header as is, so it does not re-derive. For Ethernet circuits, the inner packet is an L2 frame and no hash is computed, so the label stays 0. For details see [service programming](service_programming.md).
 
@@ -73,7 +73,7 @@ The owner tag uses the same mechanism as the other headend maps and is recorded 
 
 In the plugin shared map partition, all three of `ecmp_group_map`, `ecmp_path_map` and `ecmp_live_map` are classified as read-only. Liveness is control-plane-owned state that only the userspace prober writes; letting plugins write it would let them force reroutes the prober never asked for. If an implementation that clears liveness bits on the BPF side (for example, triggered by TX errors) is added in the future, `ecmp_live_map` will be reclassified as read-write at that point.
 
-The sizes of `headend_entry` and `tailcall_ctx` change, so this change breaks the plugin ABI. The plugin SDK is bumped to v4, and plugin ELFs compiled with an older SDK are rejected by the MapReplacements compatibility check in `PluginRegister`, so recompile them with the v4 headers.
+The sizes of `headend_entry` and `tailcall_ctx` change, so this change breaks the plugin ABI. The plugin SDK is bumped to v4, and plugin ELFs compiled with an older SDK are rejected by the MapReplacements compatibility check in `PluginRegister`, so recompile them against the current headers (`VINBERO_SDK_VERSION` 6).
 
 ## BGP path identity
 

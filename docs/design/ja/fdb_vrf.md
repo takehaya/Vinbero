@@ -52,7 +52,7 @@ H.Encaps.L2 送信側（customer port）
 End.DT2 受信側
 
   XDP:
-    ① SID照合 → sid_function_entry.bd_id, bridge_ifindex
+    ① SID照合 → sid_aux_entry.l2.bd_id, bridge_ifindex
     ② デカプセル → inner L2フレーム
     ③ inner src MACをリモートエントリとして学習する
        bd_peer_reverse_map で outer src → peer_index を O(1) 解決
@@ -100,7 +100,8 @@ XDPがbridgeより先にフレームを処理するため、H.Encaps.L2処理時
 
 | マップ | キー | 値 | 用途 |
 |--------|------|-----|------|
-| `sid_function_map` | IPv6 prefix（LPM） | action, vrf_ifindex, bd_id, bridge_ifindex | SID → Endpoint function |
+| `sid_function_map` | IPv6 prefix（LPM） | action, flavor, aux_index | SID → Endpoint function |
+| `sid_aux_map` | aux_index | vrf_ifindex, bd_id, bridge_ifindex | SID の behavior ごとのパラメータ |
 | `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap設定 |
 | `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index, bd_id | BD内のMAC → 出力先判定 |
 | `bd_peer_map` | (bd_id, index) | headend_entry | BD内のリモートPE。index 0〜31 が flood スロット、32〜63 が Ethernet Segment の peer、64〜127 が RT2 などの unicast だけの peer |

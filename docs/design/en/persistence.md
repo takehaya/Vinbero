@@ -58,7 +58,7 @@ The ResourceManager in `pkg/netresource/manager.go`:
 
 As a result, even after `sudo reboot`, the BRIDGE / BD_ID columns of `vinbero vrf show` show the same Bridge as before (the daemon restores it automatically).
 
-Robustness rests on the following 3 points.
+Robustness rests on the following 4 points.
 
 - Writes are atomic. The state is written to a temp file in the same directory, fsynced, then renamed, and the directory is fsynced as well, so a crash or ENOSPC partway through a write leaves the previous state.json intact.
 - Changes that arrive at the same time are saved together in one write (group commit). Changes that arrive during a write ride along with the next write. The whole state is always written, so a write that includes a change includes every change before it. An RPC returns success only after the write that includes its change has finished its fsync. An RPC that changes nothing (such as adding the same AC again) also waits until the writes of earlier changes finish. AC addition and removal (`VrfAcAdd` / `VrfAcRemove`) and device attach and detach make their change and release the VRF or device lock before waiting for the write, so even while pods keep being created and deleted, these RPCs do not queue up behind one fsync each.
@@ -113,7 +113,7 @@ At startup:
 - Changes made through the API to a VRF that the config binds (binding again, adding and removing RTs or families, unbind) are applied to memory and the data plane but not saved. The next startup goes back to the config's binding
 - The restore happens with or without BGP, and finishes before BGP sessions start, routes are received, auto-advertise runs and plugins are restored. From the first route received, the restored bindings decide where routes are imported
 - A VRF that a binding names stays, with its vrf_id, even if the config no longer declares it
-- The locator that a binding names in `default_locator` is restored before the binding even if it was registered through the API ([Locator](#locator)), so a saved binding starts auto-advertise right away
+- The locator that a binding names in `default_locator` is restored after the binding but before auto-advertise starts, even if it was registered through the API ([Locator](#locator)), so a saved binding starts auto-advertise right away
 - A binding with a plugin codepoint in `endpoint_behavior` does not advertise routes until the plugin declares the SID again ([srv6_bgp.md](srv6_bgp.md#advertisement-and-withdrawal)). Plugins are restored after the bindings and before BGP neighbors are added
 - If auto-advertise cannot be enabled for a saved binding (the locator it names is missing because it lost to the config and was discarded, vinberod started from a state.json of a version that does not save locators, and so on), a warning is printed and startup continues. The binding stays; only auto-advertise stops. Register the locator and then run `vbctl vrf-bgp bind` with the same contents to start advertising. For a config binding, startup stops if auto-advertise of VPN routes (`redistribute`) cannot be enabled. EVPN auto-advertise prints a warning and lets startup continue for either kind of binding ([vrf.md](vrf.md))
 
@@ -337,7 +337,7 @@ For deployments with many SIDs, the "external SoT" model fits: keep the master c
 
 ### `pin_maps.enabled: true`
 
-cilium/ebpf's `PinByName` pins the target control maps (`pinnedControlMaps` in `pkg/bpf/bpf.go`) at `/sys/fs/bpf/<path>/<map_name>` (`path` defaults to `/sys/fs/bpf/vinbero`).
+cilium/ebpf's `PinByName` pins the target control maps (`pinnedControlMaps` in `pkg/bpf/bpf.go`) at `<path>/<map_name>` (`path` defaults to `/sys/fs/bpf/vinbero` and is used as written). An absolute path gives pins such as `/sys/fs/bpf/vinbero/sid_function_map`; a relative path is taken from vinberod's working directory. If that place is not on bpffs, the pin fails and the load returns an error.
 
 Behavior:
 - On daemon startup, if a map is not in the pin dir, it is created and pinned; if it is there, the [compatibility conditions](#pin-compatibility-conditions) are checked and the existing map is reused
@@ -356,7 +356,7 @@ Prerequisite: `/sys/fs/bpf` is mounted as bpffs (`mount -t bpf bpf /sys/fs/bpf/`
 ### Maps that are not pinned
 
 The following are not persisted:
-- `stats_map`, `slot_stats_*` (3 maps): counters are naturally reset on restart
+- `stats_map`, `slot_stats_*` (5 maps): counters are naturally reset on restart
 - `scratch_map`, `tailcall_ctx_map`: per-CPU ephemeral scratch space
 - `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `service_return_progs` (PROG_ARRAY): the program FDs differ every time, so they are not pinned in a form that the next process takes over. With `graceful_restart`, all 5 are pinned under per-load names for the programs that stay attached ([Attaching the XDP program](#attaching-the-xdp-program))
 - `ecmp_live_map`: the prober's liveness decisions are deliberately not pinned. So that stale decisions from before the restart cannot blackhole a path, a miss means every path is live until the prober registers again
@@ -379,7 +379,7 @@ When a map with the same name exists in the pin dir at startup, before using it 
 - `max_entries`
 - flags
 
-None of these can be changed after a BPF map is created, so if even one differs, the load fails and the daemon does not start. Pinned maps are never deleted automatically, and their entries are never converted to another layout. The exception is when the flags differ only in the presence of `BPF_F_RDONLY_PROG`: such maps are recreated at startup as described below. The error shows the names of the mismatched maps, the pin dir, and the difference that cilium/ebpf reports (for example `KeySize: 8 changed to 12`).
+None of these can be changed after a BPF map is created, so if even one differs, the load fails and the daemon does not start. Pinned maps are never deleted automatically, and their entries are never converted to another layout. The exception is when the flags differ only in the presence of `BPF_F_RDONLY_PROG`: such maps are recreated at startup as described in [Moving to `BPF_F_RDONLY_PROG`](#moving-to-bpf_f_rdonly_prog). The error shows the names of the mismatched maps, the pin dir, and the difference that cilium/ebpf reports (for example `KeySize: 8 changed to 12`).
 
 ```
 pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
@@ -497,7 +497,7 @@ Devices attached at runtime with `vbctl device attach` are recorded in `devices`
 
 ## Plugin registration
 
-Custom BPF plugins registered with `vinbero plugin register` go into slots of the PROG_ARRAYs (`sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`). The PROG_ARRAYs are not pinned and are recreated on every load, so a new daemon's slots start empty.
+Custom BPF plugins registered with `vinbero plugin register` go into slots of the PROG_ARRAYs (`sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`). The PROG_ARRAYs are recreated on every load and are not pinned in a form that the next process takes over (the per-load pins under `graceful_restart` are for the earlier programs that stay attached), so a new daemon's slots start empty.
 
 - When a registration succeeds, the daemon records it (the map type, slot, program name, the ELF and its sha256) in `xdp-plugins/<map type>-<slot>.json` in the same directory as the state file (`pkg/server/plugin_record.go`). Registering again in the same slot replaces the record, and `plugin unregister` deletes it
 - At every startup, the recorded ELF is loaded again into the same slot through the same path as an RPC registration (validation, constants, binding to shared maps). This happens before device attach, the cplane plugin restore and the program replacement under `graceful_restart`. It is the same in a start without `graceful_restart`

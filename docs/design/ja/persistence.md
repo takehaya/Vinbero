@@ -58,7 +58,7 @@ aux index は pin した entry から読み、VRF ifindex はその時点で求�
 
 これにより、`sudo reboot` した後でも `vinbero vrf show` の BRIDGE / BD_ID 列に以前と同じ Bridge が見えます (daemon が自動で restore する)。
 
-堅牢性は次の 3 点で担保します。
+堅牢性は次の 4 点で担保します。
 
 - 書き込みは atomic です。同一ディレクトリの temp file に書いて fsync してから rename し、directory も fsync するので、書き込み途中の crash や ENOSPC でも直前の state.json が無傷で残ります。
 - 同時に来た変更は、まとめて 1 回の書き込みで保存します (group commit)。書き込み中に来た変更は、次の 1 回の書き込みに相乗りします。書くのは常に state 全体なので、ある変更を含む書き込みは、それより前の変更をすべて含みます。RPC が成功を返すのは、その変更を含む書き込みが fsync を終えた後です。何も変えない RPC (同じ AC の足し直しなど) も、それまでの変更の書き込みが終わるまで待ちます。AC の追加と削除 (`VrfAcAdd` / `VrfAcRemove`) と device の attach と detach は、変更を済ませて VRF や device の lock を離してから書き込みを待つので、pod の作成と削除が続く間も、これらの RPC が 1 回ずつ fsync を待って並ぶことはありません。
@@ -113,7 +113,7 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 - config が bind している VRF に API で加えた変更 (bind し直し、RT や family の追加と削除、unbind) は、メモリと data plane には反映しますが保存しません。次の起動で config の binding に戻ります
 - 復元は BGP の有無に関係なく行い、BGP session の起動、経路の受信、auto-advertise、plugin の復元より前に終えます。最初に受信した経路から、復元した binding で import 先を決めます
 - binding が名前を挙げる VRF は、config が宣言しなくなっても、その vrf_id のまま残ります
-- binding が `default_locator` に挙げる locator は、API で登録したものも binding より前に戻るので ([locator](#locator))、保存した binding はそのまま auto-advertise を始めます
+- binding が `default_locator` に挙げる locator は、API で登録したものも binding の後、auto-advertise を始める前に戻るので ([locator](#locator))、保存した binding はそのまま auto-advertise を始めます
 - `endpoint_behavior` に plugin の codepoint を持つ binding は、plugin が SID を宣言し直すまで経路を広報しません ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。plugin の復元は binding の復元より後で、BGP の neighbor を足す前です
 - 保存した binding の auto-advertise を有効にできない場合 (挙げる locator が無い: config に負けて捨てた、locator を保存しない版の state.json から起動した、など) は、warning を出して起動を続けます。binding は残り、auto-advertise だけが止まります。locator を登録してから、同じ内容で `vbctl vrf-bgp bind` を実行すると広告を始めます。config の binding では、VPN の経路 (`redistribute`) の auto-advertise を有効にできなければ起動を止めます。EVPN auto-advertise は、どちらの binding でも warning を出して起動を続けます ([vrf.md](vrf.md))
 
@@ -337,7 +337,7 @@ SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`
 
 ### `pin_maps.enabled: true`
 
-cilium/ebpf の `PinByName` で、対象の制御マップ (`pkg/bpf/bpf.go` の `pinnedControlMaps`) を `/sys/fs/bpf/<path>/<map_name>` に pin します (`path` はデフォルト `/sys/fs/bpf/vinbero`)。
+cilium/ebpf の `PinByName` で、対象の制御マップ (`pkg/bpf/bpf.go` の `pinnedControlMaps`) を `<path>/<map_name>` に pin します (`path` はデフォルト `/sys/fs/bpf/vinbero` で、設定した値をそのまま使います)。絶対 path なら `/sys/fs/bpf/vinbero/sid_function_map` のようになり、相対 path は vinberod の working directory からの path になります。その場所が bpffs でなければ、pin に失敗して load がエラーになります。
 
 挙動:
 - **daemon 起動時**: pin dir に map が無ければ新規作成して pin、既にあれば [互換条件](#pin-の互換条件) を確かめて既存 map を reuse
@@ -356,7 +356,7 @@ settings:
 ### pin しないマップ
 
 以下は永続化対象外です:
-- `stats_map`, `slot_stats_*` (3 本): カウンタは再起動でリセットするのが自然
+- `stats_map`, `slot_stats_*` (5 本): カウンタは再起動でリセットするのが自然
 - `scratch_map`, `tailcall_ctx_map`: per-CPU の ephemeral 一時領域
 - `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `service_return_progs` (PROG_ARRAY): プログラム FD が毎回異なるので、次の process が引き継ぐ形では pin しない。`graceful_restart` では、attach したまま残る program のために、5 つとも load ごとの名前で pin する ([XDP program の attach](#xdp-program-の-attach))
 - `ecmp_live_map`: prober の生死判定は意図的に pin しません。restart 前の古い判定が path を blackhole しないよう、prober が再登録するまでは miss = 全 path live に倒します
@@ -379,7 +379,7 @@ pin されるのはマップだけで、control plane 側の採番状態は再�
 - `max_entries`
 - flags
 
-これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、次の節のとおり起動時に作り直します。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
+これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、[`BPF_F_RDONLY_PROG` への移行](#bpf_f_rdonly_prog-への移行) のとおり起動時に作り直します。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
 
 ```
 pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
@@ -497,7 +497,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 ## Plugin 登録
 
-`vinbero plugin register` で登録したカスタム BPF プラグインは、PROG_ARRAY (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) の slot に入ります。PROG_ARRAY は load ごとに作り直すので (pin しません)、新しい daemon の slot は空から始まります。
+`vinbero plugin register` で登録したカスタム BPF プラグインは、PROG_ARRAY (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) の slot に入ります。PROG_ARRAY は load ごとに作り直すので (次の process が引き継ぐ形では pin しません。`graceful_restart` で load ごとに pin するのは、attach したまま残る前回の program のためです)、新しい daemon の slot は空から始まります。
 
 - 登録が成功すると、daemon は登録の内容 (map の種類、slot、プログラム名、ELF とその sha256) を state file と同じ directory の `xdp-plugins/<map の種類>-<slot>.json` に記録します (`pkg/server/plugin_record.go`)。同じ slot に登録し直すと記録も置き換わり、`plugin unregister` で消えます
 - 起動のたびに、記録した ELF を同じ slot に、RPC の登録と同じ経路 (検証、定数、共有 map との結び付け) で load し直します。device の attach、cplane plugin の restore、`graceful_restart` での program の差し替えのどれよりも前です。`graceful_restart` を有効にしていない起動でも同じです

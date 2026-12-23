@@ -52,7 +52,7 @@ H.Encaps.L2 sender (customer port)
 End.DT2 receiver
 
   XDP:
-    ① SID match → sid_function_entry.bd_id, bridge_ifindex
+    ① SID match → sid_aux_entry.l2.bd_id, bridge_ifindex
     ② decapsulate → inner L2 frame
     ③ learn the inner src MAC as a remote entry
        bd_peer_reverse_map resolves outer src → peer_index in O(1)
@@ -100,7 +100,8 @@ Local learning does not overwrite remote entries. This keeps local learning on t
 
 | Map | Key | Value | Purpose |
 |--------|------|-----|------|
-| `sid_function_map` | IPv6 prefix (LPM) | action, vrf_ifindex, bd_id, bridge_ifindex | SID → endpoint function |
+| `sid_function_map` | IPv6 prefix (LPM) | action, flavor, aux_index | SID → endpoint function |
+| `sid_aux_map` | aux_index | vrf_ifindex, bd_id, bridge_ifindex | Per-behavior parameters of a SID |
 | `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap settings |
 | `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index, bd_id | MAC in a BD → where to send it |
 | `bd_peer_map` | (bd_id, index) | headend_entry | Remote PEs in a BD. Index 0 to 31 are flood slots, 32 to 63 are Ethernet Segment peers, and 64 to 127 are unicast-only peers such as those from RT2 |
