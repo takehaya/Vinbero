@@ -192,7 +192,7 @@ func (a *Applier) logEVPNIRBDiagnostic(r *bgp.EVPNRoute, prefix string, diag vpn
 //  2. Symmetric IRB /32 or /128 host route programming (applyEVPNIRBHostRouteLocked)
 //
 // MAC-only RT2 events (r.IPAddr == "") return immediately without touching vpnMu.
-func (a *Applier) applyEVPNMACIPL3(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32) {
+func (a *Applier) applyEVPNMACIPL3(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32, llgrStale bool) {
 	if r == nil || r.MAC == "" || r.IPAddr == "" {
 		return
 	}
@@ -213,11 +213,11 @@ func (a *Applier) applyEVPNMACIPL3(r *bgp.EVPNRoute, src bgp.PathSource, withdra
 	release := a.vrfBindings.VRF().HoldIDs()
 	defer release()
 
-	a.reconcileRT5GWFromRT2Locked(r, src, ipStr, withdraw)
-	a.applyEVPNIRBHostRouteLocked(r, src, ip, ipStr, withdraw, excluded)
+	a.reconcileRT5GWFromRT2Locked(r, src, ipStr, withdraw, llgrStale)
+	a.applyEVPNIRBHostRouteLocked(r, src, ip, ipStr, withdraw, excluded, llgrStale)
 }
 
-func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSource, ip netip.Addr, ipStr string, withdraw bool, excluded []uint32) {
+func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSource, ip netip.Addr, ipStr string, withdraw bool, excluded []uint32, llgrStale bool) {
 	fam, hostPrefix, ok := parseEVPNIRBHostIP(ip, ipStr)
 	if !ok {
 		return
@@ -255,6 +255,7 @@ func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSour
 		a.removeVPNRoute(rk, nil)
 		return
 	}
+	path.llgrStale = llgrStale
 	a.placeVPNRoute(rk, path, vrfs)
 }
 
@@ -302,6 +303,11 @@ func matchesAnycastGW(irb vrf.IRB, ip netip.Addr, mac net.HardwareAddr) bool {
 }
 
 func (t *evpnTable) laterIRBNeigh(x, y evpnFdbKey, bdID uint16) bool {
+	xStale := t.fdb[x].llgrStale
+	yStale := t.fdb[y].llgrStale
+	if xStale != yStale {
+		return !xStale
+	}
 	seq := func(k evpnFdbKey) uint64 {
 		if p := t.places[k.route()]; p.bdID == bdID {
 			return p.seq
@@ -353,7 +359,10 @@ func (a *Applier) survivingIRBNeighContribLocked(nk irbNeighDPKey) (evpnFdbKey, 
 	var best evpnFdbKey
 	found := false
 	for fk := range a.evpn.irbNeighContribs[nk] {
-		if (!found || a.evpn.laterIRBNeigh(fk, best, nk.bdID)) && a.backed(fk) {
+		if !a.backed(fk) {
+			continue
+		}
+		if !found || a.evpn.laterIRBNeigh(fk, best, nk.bdID) {
 			best, found = fk, true
 		}
 	}
@@ -421,12 +430,24 @@ func (a *Applier) reconcileIRBNeighKeyLocked(nk irbNeighDPKey, force bool) bool 
 	}
 	a.evpn.irbNeigh[nk] = irbNeighInstalled{sviIfindex: wantIfindex, mac: wantMAC}
 	delete(a.evpn.irbNeighPending, nk)
+	a.adoptRetainedIRBNeighLocked(wantIfindex, nk.ip)
 	return true
 }
 
 func (a *Applier) deleteIRBNeighLocked(nk irbNeighDPKey, cur irbNeighInstalled, installed bool) bool {
 	if !installed {
 		delete(a.evpn.irbNeighPending, nk)
+		// If SweepRetained already ran and left an earlier-run retained SVI
+		// neighbor for nk.ip in place while this route's install was pending,
+		// schedule the tracked pass so retrySweepRetainedEVPNLocked sweeps it.
+		if re := a.evpn.retained; re != nil && re.swept {
+			for k := range re.irbNeigh {
+				if k.ip == nk.ip.Unmap() {
+					a.evpn.writeFailed = true
+					break
+				}
+			}
+		}
 		return true
 	}
 	if err := a.irbNeigh.DelPermanentNeigh(cur.sviIfindex, nk.ip); err != nil {
@@ -439,6 +460,7 @@ func (a *Applier) deleteIRBNeighLocked(nk irbNeighDPKey, cur irbNeighInstalled, 
 	}
 	delete(a.evpn.irbNeigh, nk)
 	delete(a.evpn.irbNeighPending, nk)
+	a.adoptRetainedIRBNeighLocked(cur.sviIfindex, nk.ip)
 	return true
 }
 
@@ -518,7 +540,9 @@ func (a *Applier) ClearIRBNeighborsForBD(bdID uint16, sviIfindex int) {
 		}
 	}
 	if sviIfindex > 0 {
-		_ = a.sweepPermanentLearnedNeighLocked(sviIfindex)
+		if err := a.sweepPermanentLearnedNeighLocked(sviIfindex); err == nil {
+			a.clearRetainedIRBNeighForSVILocked(sviIfindex)
+		}
 	}
 }
 

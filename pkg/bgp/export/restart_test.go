@@ -46,8 +46,7 @@ func (f *inventorySidOps) add(sid string, action uint8, ifindex uint32, owner bp
 // earlierRunSIDs replaces the exporter's SID ops with an inventory holding
 // what an earlier run left in LOC1 (fd00:1:1::/48, functions from 0x10):
 // the vrf1 (ifindex 10) End.DT4 and End.DT6, the End.DT4 of a VRF that is
-// gone (ifindex 99), an operator's End.DT4 and an End.DT2U of the EVPN
-// exporter.
+// gone (ifindex 99), an operator's End.DT4 and a non-service End SID.
 func earlierRunSIDs(e *Exporter, base *fakeSidOps) *inventorySidOps {
 	inv := &inventorySidOps{fakeSidOps: base, entries: map[string]*bpf.SidFunctionEntry{},
 		owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
@@ -55,7 +54,7 @@ func earlierRunSIDs(e *Exporter, base *fakeSidOps) *inventorySidOps {
 	inv.add("fd00:1:1:11::/128", endpointActionDT6, 10, bpf.OwnerBuiltin)
 	inv.add("fd00:1:1:12::/128", endpointActionDT4, 99, bpf.OwnerBuiltin)
 	inv.add("fd00:1:1:13::/128", endpointActionDT4, 10, bpf.OwnerRPC)
-	inv.add("fd00:1:1:14::/128", 17 /* End.DT2U */, 0, bpf.OwnerBuiltin)
+	inv.add("fd00:1:1:14::/128", 1 /* End */, 0, bpf.OwnerBuiltin)
 	e.sidOps = inv
 	return inv
 }

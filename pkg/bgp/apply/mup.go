@@ -620,6 +620,7 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 			zap.Uint32("vrf_id", vrfID), zap.String("ue_prefix", r.Prefix), zap.Error(err))
 		return a.mupFailed()
 	}
+	a.adoptRetainedMUPT1STLocked(vrfID, r.Prefix, owner)
 	// The entry is this session's again: an earlier failed removal of the
 	// same key must not delete it later.
 	delete(a.mupT1STStale, mupT1STEntry{vrf: vrfID, prefix: r.Prefix, owner: owner})
@@ -819,6 +820,7 @@ func (a *Applier) removeMUPT1STEntry(e mupT1STEntry) bool {
 		return false
 	}
 	delete(a.mupT1STStale, e)
+	a.adoptRetainedMUPT1STLocked(e.vrf, e.prefix, e.owner)
 	return true
 }
 
@@ -1016,6 +1018,7 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 		}
 		return a.mupFailed()
 	}
+	a.adoptRetainedMUPT2STLocked(inst, endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD))
 	if err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
 		a.logger.Error("remove old-instance MUP T2ST uplink entry (retaining for retry)",
 			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID),
@@ -1023,6 +1026,8 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 		// The startup-style cleanup keeps the old instance's gate while the
 		// old entry is still there.
 		a.rememberMUPOwnedCleanup(mupRecoveryKey{st.instance, endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD)})
+	} else {
+		a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD))
 	}
 	// The session has moved; a release still owed is reported as a failed
 	// write so the tracked pass runs again to pay it.
@@ -1266,15 +1271,18 @@ func (a *Applier) syncMUPT2STVRF(st *mupSessionState, dp mupT2STDataPlane, gateO
 
 func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane, gateOwner bpf.OwnerTag, entry *bpf.HeadendEntry) bool {
 	r := &st.route
+	endpoint, _ := netip.ParseAddr(r.Endpoint)
+	owner := bpf.OwnerBGPMUP(a.localASN, r.RD)
 	if st.installedSID != "" {
 		// SID changed (a different DSD now resolves) or the source did (the
 		// source locator moved): re-Put the F-TEID entry. The gate already
 		// exists and its ref-count is unchanged.
-		if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
+		if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, owner); err != nil {
 			a.logger.Error("re-Put MUP T2ST uplink entry",
 				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
 			return a.mupFailed()
 		}
+		a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, owner)
 		return true
 	}
 	// New session. Install the gate first: without it the data plane never
@@ -1289,7 +1297,7 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 		}
 		st.gateHeld, st.gateVRF = true, gateVRF
 	}
-	if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
+	if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, owner); err != nil {
 		a.logger.Error("install MUP T2ST uplink entry",
 			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
 		if a.releaseMUPGate(st.gateVRF, dp.gatePrefix, gateOwner, dp.deleteGate) {
@@ -1297,6 +1305,7 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 		}
 		return a.mupFailed()
 	}
+	a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, owner)
 	return true
 }
 
@@ -1312,6 +1321,7 @@ func (a *Applier) uninstallMUPT2ST(st *mupSessionState) bool {
 				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
 			return a.mupFailed()
 		}
+		a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD))
 		// A gate-only cleanup failure must not make a later reconcile believe
 		// this SID is still programmed and skip recreating the deleted uplink.
 		st.installedSID = ""

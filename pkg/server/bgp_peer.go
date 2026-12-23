@@ -83,10 +83,9 @@ func (s *BgpPeerServer) SetGracefulRestart(gr *bgp.GracefulRestart) {
 		s.gr = nil
 		return
 	}
-	cp := *gr
-	cp.Families = slices.Clone(gr.Families)
+	cp := gr.Clone()
 	cp.Restarting = false
-	s.gr = &cp
+	s.gr = cp
 }
 
 // SeedBootState records config-owned and restored runtime peers/keychains so
@@ -601,12 +600,7 @@ func (s *BgpPeerServer) keychainReferencedByLocked(name string) string {
 }
 
 func (s *BgpPeerServer) cloneGRLocked() *bgp.GracefulRestart {
-	if s.gr == nil {
-		return nil
-	}
-	cp := *s.gr
-	cp.Families = slices.Clone(s.gr.Families)
-	return &cp
+	return s.gr.Clone()
 }
 
 func (s *BgpPeerServer) peerStatusProtoLocked(ctx context.Context, neighbor string) (*v1.BgpPeerStatus, error) {
@@ -1217,11 +1211,7 @@ func tcpAoAlgorithmToProto(a auth.TcpAoAlgorithm) v1.BgpTcpAoAlgorithm {
 
 func clonePeerConfig(p bgp.PeerConfig) bgp.PeerConfig {
 	p.Families = slices.Clone(p.Families)
-	if p.GracefulRestart != nil {
-		gr := *p.GracefulRestart
-		gr.Families = slices.Clone(gr.Families)
-		p.GracefulRestart = &gr
-	}
+	p.GracefulRestart = p.GracefulRestart.Clone()
 	if p.Bfd != nil {
 		b := *p.Bfd
 		p.Bfd = &b

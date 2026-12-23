@@ -182,3 +182,67 @@ func TestPurgeBGPHeadendsKeepsVPNUnderGracefulRestart(t *testing.T) {
 		t.Errorf("MUP uplinks left = %v %v", uplinks, err)
 	}
 }
+
+// Under full-family graceful restart, purgeEarlierBGPState keeps localASN's
+// VPN, MUP, and EVPN state for the restarted applier to retain and sweep after
+// End-of-RIB, while still purging entries belonging to foreign ASNs.
+func TestPurgeEarlierBGPStateUnderGracefulRestartKeepsOwnASNAndPurgesForeign(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := bpf.NewMapOperations(objs)
+	t.Cleanup(func() { _, _ = m.ForceFlushHeadendV4(); _, _ = m.ForceFlushHeadendV6() })
+
+	const localASN = 65100
+	const foreignASN = 65200
+	segs, n, _ := bpf.ParseSegments([]string{"fd00:2::1"})
+	l3Entry := func() *bpf.HeadendEntry {
+		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS), NumSegments: n, Segments: segs}
+	}
+	l2Entry := func() *bpf.HeadendEntry {
+		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n, Segments: segs, BdId: 100, FloodExclude: 1}
+	}
+	if err := m.CreateHeadendV4In(0, "10.2.0.0/24", l3Entry(), bpf.OwnerBGPVPN(localASN, "")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateHeadendV4In(0, "10.4.0.1/32", l3Entry(), bpf.OwnerBGPMUP(localASN, "65100:1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateMupUplinkV4Owned(0, "192.0.2.1", 0x100, 32, l3Entry(), bpf.OwnerBGPMUP(localASN, "65100:1")); err != nil {
+		t.Fatal(err)
+	}
+	var noESI [bpf.ESILen]byte
+	var noSrc [bpf.IPv6AddrLen]byte
+	if err := m.CreateBdPeerOwned(100, 64, l2Entry(), noESI, noSrc, false, bpf.OwnerBGPEVPN(localASN)); err != nil {
+		t.Fatal(err)
+	}
+	// Foreign ASN entries must still be purged.
+	if err := m.CreateHeadendV4In(0, "10.9.0.0/24", l3Entry(), bpf.OwnerBGPVPN(foreignASN, "")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := purgeEarlierBGPState(m, true, localASN, true, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	v4, err := m.ListHeadendV4OwnerIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v4[bpf.HeadendID{VRF: 0, Prefix: "10.2.0.0/24"}] != bpf.OwnerBGPVPN(localASN, "") {
+		t.Errorf("localASN VPN trigger removed: %v", v4)
+	}
+	if v4[bpf.HeadendID{VRF: 0, Prefix: "10.4.0.1/32"}] != bpf.OwnerBGPMUP(localASN, "65100:1") {
+		t.Errorf("localASN MUP downlink removed: %v", v4)
+	}
+	if _, exists := v4[bpf.HeadendID{VRF: 0, Prefix: "10.9.0.0/24"}]; exists {
+		t.Errorf("foreign ASN VPN trigger was NOT purged: %v", v4)
+	}
+	if uplinks, err := m.ListMupUplinkV4Owners(); err != nil || len(uplinks) != 1 {
+		t.Errorf("localASN MUP uplink removed: %v %v", uplinks, err)
+	}
+	if peers, err := m.ListBdPeers(); err != nil || peers[bpf.BdPeerKey{BdId: 100, Index: 64}] == nil {
+		t.Errorf("localASN EVPN bd_peer removed: %v %v", peers, err)
+	}
+}

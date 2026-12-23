@@ -950,6 +950,10 @@ func withAPIPeerGroup(pg bgp.PeerGroupConfig, fn func(*gobgpapi.PeerGroup) error
 			MultihopTtl: uint32(pg.EbgpMultihop),
 		}
 	}
+	if gr := pg.GracefulRestart; gr != nil {
+		apiPG.GracefulRestart = gracefulRestartToAPI(gr)
+		applyGracefulRestartAfiSafis(afiSafis, pg.Families, gr)
+	}
 	sec, err := applyPeerGroupAuth(apiPG, pg.Auth)
 	if err != nil {
 		return err
@@ -1235,6 +1239,11 @@ func shouldEvictGhostDynamicPeer(live *gobgpapi.Peer) bool {
 	}
 	if live.GetGracefulRestart().GetPeerRestarting() {
 		return false
+	}
+	for _, as := range live.GetAfiSafis() {
+		if as.GetLongLivedGracefulRestart().GetState().GetRunning() {
+			return false
+		}
 	}
 	st := live.GetState().GetSessionState()
 	return st == gobgpapi.PeerState_SESSION_STATE_IDLE ||

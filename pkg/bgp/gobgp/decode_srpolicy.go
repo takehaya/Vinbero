@@ -39,12 +39,14 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 		return nil
 	}
 	preference, lists := decodeSRPolicyTunnel(p.Attrs)
+	llgrStale, _ := decodeLLGRCommunities(p.Attrs)
 	cand := bgp.CandidatePath{
 		Origin:        bgp.OriginBGP,
 		Originator:    srPolicyOriginator(p),
 		Distinguisher: nlri.Distinguisher,
 		Preference:    preference,
 		SegmentLists:  lists,
+		LLGRStale:     llgrStale,
 	}
 	// SegmentList is the single-list view every current consumer reads: the
 	// first usable list, which is also what gets programmed until weighted

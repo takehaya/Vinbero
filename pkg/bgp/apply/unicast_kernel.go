@@ -132,7 +132,8 @@ func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefi
 	hops := make(map[netip.Addr]bool) // many prefixes share few next hops
 	var prefixes []netip.Prefix
 	for p, paths := range u.paths {
-		for _, nh := range paths {
+		for _, up := range paths {
+			nh := up.nextHop
 			yes, known := hops[nh]
 			if !known {
 				yes = c.Missed || connected(nh)

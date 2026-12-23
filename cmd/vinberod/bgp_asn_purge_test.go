@@ -144,10 +144,11 @@ func TestPurgeEarlierBGPStateRemovesAnotherASNsEntries(t *testing.T) {
 		if perASN[earlier] != 0 {
 			t.Errorf("graceful restart %v: %d entries of AS %d stay", gr, perASN[earlier], earlier)
 		}
-		// The VPN group of 65001 is its applier's to sweep when it starts
-		// (vpnGroupTable.reset); under graceful restart its three triggers
-		// stay too, until the restart sweep.
-		if want := map[bool]int{false: 1, true: 4}[gr]; perASN[local] != want {
+		// Without graceful restart only the VPN group of 65001 remains for
+		// vpnGroupTable.reset; under full-family graceful restart all 9 entries
+		// of 65001 (VPN triggers/group, MUP downlink/uplink, EVPN FDB/peer/group)
+		// stay until the restart sweep.
+		if want := map[bool]int{false: 1, true: 9}[gr]; perASN[local] != want {
 			t.Errorf("graceful restart %v: %d entries of AS %d stay, want %d", gr, perASN[local], local, want)
 		}
 		if len(others) != 1 || others[0] != bpf.OwnerRPC {

@@ -113,10 +113,14 @@ func (c candidatePaths) selected() bgp.CandidatePath {
 }
 
 // betterSource reports whether path a from aSrc goes before path b from bSrc
-// as the path of the candidate both were received for.
+// as the path of the candidate both were received for. Non-stale paths are
+// preferred over LLGR_STALE paths (RFC 9494 §4.4).
 func betterSource(aSrc bgp.PathSource, a bgp.CandidatePath, bSrc bgp.PathSource, b bgp.CandidatePath) bool {
 	if installable(a) != installable(b) {
 		return installable(a)
+	}
+	if a.LLGRStale != b.LLGRStale {
+		return !a.LLGRStale
 	}
 	return cmp.Or(
 		a.Originator.Compare(b.Originator),
@@ -178,6 +182,13 @@ type srPolicyTable struct {
 	freeIDs []uint32 // ids freed by gc, handed out before nextID grows
 	byKey   map[policyKey]*policyState
 	logger  *zap.Logger
+	// Graceful restart state (see restart_srpolicy.go): while retaining is true,
+	// gc does not delete or recycle retained policy IDs, and ensureState adopts
+	// saved IDs from retainedIDs before allocating fresh ones.
+	retaining      bool
+	retainedIDs    map[policyKey]uint32
+	retainedMapIDs map[uint32]struct{}
+	persister      *srPolicyPersister
 	// onTransportChange, when set, is invoked -- outside the table lock --
 	// after a reconcile changes the transport installed for a key. Steered
 	// data-plane entries reference the policy by id and need no rewrite, but
@@ -363,14 +374,26 @@ func (t *srPolicyTable) hasLocalLocked(color uint32, endpoint netip.Addr) bool {
 	return ok
 }
 
-// ensureState returns the policyState for key, allocating a stable
-// policy_id on first use. Caller holds t.mu.
+// ensureState returns the policyState for key, adopting a persisted
+// graceful-restart policy_id when available or allocating a fresh one.
+// Caller holds t.mu.
 func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	if st := t.byKey[key]; st != nil {
 		return st
 	}
-	st := &policyState{id: t.allocID(key), candidates: make(map[candidateID]candidatePaths)}
+	var id uint32
+	if savedID, ok := t.retainedIDs[key]; ok {
+		delete(t.retainedIDs, key)
+		id = savedID
+		if t.retainedMapIDs != nil {
+			t.retainedMapIDs[savedID] = struct{}{}
+		}
+	} else {
+		id = t.allocID(key)
+	}
+	st := &policyState{id: id, candidates: make(map[candidateID]candidatePaths)}
 	t.byKey[key] = st
+	t.markDirty()
 	return st
 }
 
@@ -395,27 +418,33 @@ func (t *srPolicyTable) allocID(key policyKey) uint32 {
 }
 
 // gc drops a policy that has no steering references and no candidate paths,
-// returning its id to freeIDs for reuse. Caller holds t.mu.
+// returning its id to freeIDs for reuse. While graceful-restart retention is
+// active (t.retaining), gc is deferred until sweepRetained so earlier-run
+// policy IDs are neither deleted nor recycled before VPN triggers are swept.
+// Caller holds t.mu.
 func (t *srPolicyTable) gc(key policyKey, st *policyState) {
-	if st.refs > 0 || len(st.candidates) > 0 {
+	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {
 		return
 	}
-	if st.installed != nil {
+	_, hasRetained := t.retainedMapIDs[st.id]
+	if st.installed != nil || hasRetained {
 		if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
 			t.logger.Error("gc: delete sr_policy_map entry",
 				zap.Uint32("policy_id", st.id), zap.Error(err))
 			// Keep the state (and its id) so the stale map entry is never
-			// orphaned under a reused id. A later candidate withdraw re-runs
-			// reconcile + gc and retries the delete.
+			// orphaned under a reused id. A later candidate withdraw or
+			// ReconcileTracked sweep retries the delete.
 			return
 		}
 		st.installed = nil
 		st.probeTransport = nil
+		delete(t.retainedMapIDs, st.id)
 	}
 	delete(t.byKey, key)
 	if st.id != 0 {
 		t.freeIDs = append(t.freeIDs, st.id)
 	}
+	t.markDirty()
 }
 
 // reconcile recomputes the active candidate and writes it to the data
@@ -436,6 +465,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 			}
 			st.installed = nil
 			st.probeTransport = nil
+			delete(t.retainedMapIDs, st.id)
 			return true
 		}
 		if st.probeTransport != nil {
@@ -464,6 +494,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		// Clone so `installed` does not alias the packed slice: the
 		// diff-skip above must compare against a stable snapshot.
 		st.installed = slices.Clone(packed)
+		delete(t.retainedMapIDs, st.id)
 		t.logger.Info("SR Policy active path installed",
 			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
 			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed)))
@@ -590,13 +621,18 @@ func installable(c bgp.CandidatePath) bool {
 	return ValidateSRPolicyCandidate(c) == nil
 }
 
-// betterCandidate reports whether a should win over b: higher Preference,
-// then higher Origin (local > BGP > PCEP, RFC 9256 §2.3 protocol-origin),
-// then lower Originator, then higher Distinguisher (RFC 9256 §2.9, whose
-// optional rule to keep the installed path is not offered). Candidate identity ({origin, distinguisher})
-// is unique within a policy, so this is a strict total order and the
-// result is independent of map iteration order.
+// betterCandidate reports whether a should win over b: non-stale before
+// LLGR_STALE (RFC 9494 §4.4; local operator candidates are never stale), then
+// higher Preference, then higher Origin (local > BGP > PCEP, RFC 9256 §2.3
+// protocol-origin), then lower Originator, then higher Distinguisher (RFC 9256
+// §2.9, whose optional rule to keep the installed path is not offered).
+// Candidate identity ({origin, distinguisher}) is unique within a policy, so
+// this is a strict total order and the result is independent of map iteration
+// order.
 func betterCandidate(a, b bgp.CandidatePath) bool {
+	if a.LLGRStale != b.LLGRStale {
+		return !a.LLGRStale
+	}
 	if a.Preference != b.Preference {
 		return a.Preference > b.Preference
 	}
@@ -628,6 +664,7 @@ type CandidateSnapshot struct {
 	SegmentList   []netip.Addr
 	SegmentMeta   []bgp.SRPolicySegmentMeta
 	Active        bool
+	LLGRStale     bool
 }
 
 // list returns a snapshot of every known policy, marking the active
@@ -648,6 +685,7 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 				SegmentList:   slices.Clone(cp.SegmentList),
 				SegmentMeta:   slices.Clone(cp.SegmentMeta),
 				Active:        hasBest && cid.origin == best.Origin && cid.distinguisher == best.Distinguisher,
+				LLGRStale:     cp.LLGRStale,
 			})
 		}
 		out = append(out, snap)

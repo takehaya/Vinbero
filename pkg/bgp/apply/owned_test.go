@@ -71,6 +71,13 @@ func (f *fakeHeadend) GetBdPeerOwner(bdID, index uint16) (bpf.OwnerTag, bool, er
 
 func (f *fakeHeadend) ListFdbOwners() (map[bpf.FdbKey]bpf.OwnerTag, error)       { return nil, nil }
 func (f *fakeHeadend) ListBdPeerOwners() (map[bpf.BdPeerKey]bpf.OwnerTag, error) { return nil, nil }
+func (f *fakeHeadend) ListBdPeerL2Ext() (map[bpf.BdPeerKey]bpf.BdPeerL2ExtVal, error) {
+	out := make(map[bpf.BdPeerKey]bpf.BdPeerL2ExtVal, len(f.bdPeerESI))
+	for k, esi := range f.bdPeerESI {
+		out[bpf.BdPeerKey{BdId: k.bdID, Index: k.index}] = bpf.BdPeerL2ExtVal{Esi: esi}
+	}
+	return out, nil
+}
 
 type ownedSweepFake struct {
 	*fakeHeadend

@@ -54,6 +54,12 @@ func WithInterfaceResolver(fn func(string) (int, error)) Option {
 	}
 }
 
+// WithSRPolicyIDStore wires the persistent store used to save and restore
+// SR Policy {color, endpoint} -> policy_id mappings across daemon restarts.
+func WithSRPolicyIDStore(store SRPolicyIDStore) Option {
+	return func(a *Applier) { a.srPolicyStore = store }
+}
+
 // WithIRBNeighOps overrides how remote EVPN RT2 MAC+IP entries program kernel
 // SVI NUD_PERMANENT | NTF_EXT_LEARNED neighbors. Defaults to Linux netlink.
 func WithIRBNeighOps(ops IRBNeighOps) Option {
@@ -150,6 +156,7 @@ type Applier struct {
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]struct{}
 	mupRecovery  *mupStartupRecovery
+	mupRetained  *retainedMUPState
 	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
 	// whole across both L2 (evpnMu) and L3/RT5 (vpnMu) phases without nesting
 	// evpnMu and vpnMu inside each other. Always acquired strictly outside
@@ -185,11 +192,12 @@ type Applier struct {
 	// nil otherwise. unicast tracks the paths received for each unicast
 	// prefix, the kernel routes this run installed, and those still to be
 	// written again after a failure.
-	retained     *retainedState
-	unicast      *unicastHeld
-	irbNeigh     IRBNeighOps
-	resolveIface func(string) (int, error)
-	logger       *zap.Logger
+	retained      *retainedState
+	srPolicyStore SRPolicyIDStore
+	unicast       *unicastHeld
+	irbNeigh      IRBNeighOps
+	resolveIface  func(string) (int, error)
+	logger        *zap.Logger
 }
 
 // NewApplier wires an Applier. srcLocator names the locator whose prefix
@@ -231,18 +239,35 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	// registered for the groups steered onto it; the hook re-registers them.
 	a.srPolicy.onTransportChange = a.reprobeSRPolicy
 	// Runs before the BGP session starts, so it cannot race a route event.
-	// The EVPN sweep goes first: it clears the high-partition group ids so
-	// the VPN table's high-water seed below is not inflated by them.
-	a.resetMUPOwned()
-	a.resetEVPNGroups()
-	a.vpnGroups.reset()
-	a.reserveTriggerGroups(dp)
+	// Under graceful restart, earlier-run forwarding state across all built-in
+	// families is inventoried and retained until SweepRetained; without it,
+	// startup sweeps clear earlier-run entries before routes arrive.
 	if a.retained != nil {
+		a.srPolicy.initGracefulRestart(a.srPolicyStore, true)
+		a.seedEVPNGroupIDs()
+		a.vpnGroups.reset()
+		a.reserveTriggerGroups(dp)
 		a.retainEarlierRun(dp)
 	} else {
+		a.srPolicy.initGracefulRestart(a.srPolicyStore, false)
+		a.resetMUPOwned()
+		a.resetEVPNGroups()
+		a.vpnGroups.reset()
+		a.reserveTriggerGroups(dp)
 		a.removeEarlierRunUnicast()
+		a.removeEarlierRunIRBNeighbors()
 	}
 	return a
+}
+
+// Close stops background workers owned by the applier (such as asynchronous
+// SR Policy ID persistence) and flushes any pending snapshot. Safe to call
+// multiple times.
+func (a *Applier) Close() {
+	if a == nil || a.srPolicy == nil {
+		return
+	}
+	a.srPolicy.close()
 }
 
 // SetMUPDefaultAllow toggles the MUP receive-side default-allow escape hatch.
@@ -282,13 +307,25 @@ func (a *Applier) CleanupFIB() error {
 // Apply is the bgp.RouteHandler entry point.
 func (a *Applier) Apply(ev bgp.RouteEvent) {
 	ev = a.ignoreArgumentSIDOfUnknownBehavior(ev)
+	if ev.LLGRStale && ev.NoLLGR {
+		// RFC 9494 §4.3 defense-in-depth: a route tagged NO_LLGR must not be
+		// retained as stale.
+		ev.IsWithdraw = true
+	}
 	switch {
 	case ev.SRPolicy != nil:
-		a.srPolicy.apply(*ev.SRPolicy, ev.Source, ev.IsWithdraw)
+		p := *ev.SRPolicy
+		if ev.LLGRStale {
+			p.Candidates = slices.Clone(p.Candidates)
+			for i := range p.Candidates {
+				p.Candidates[i].LLGRStale = true
+			}
+		}
+		a.srPolicy.apply(p, ev.Source, ev.IsWithdraw)
 	case ev.VPN != nil:
-		a.applyVPN(ev.VPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs)
+		a.applyVPN(ev.VPN, ev.Source, ev.IsWithdraw, ev.ExcludedVRFs, ev.LLGRStale)
 	case ev.Unicast != nil:
-		a.applyUnicast(ev.Unicast, ev.Source, ev.IsWithdraw)
+		a.applyUnicast(ev.Unicast, ev.Source, ev.IsWithdraw, ev.LLGRStale)
 	case ev.EVPN != nil:
 		a.applyEVPN(ev)
 	case ev.MUP != nil:
@@ -535,7 +572,7 @@ func (a *Applier) ImportVRFs(vr *bgp.VPNRoute) []uint32 {
 
 // applyVPN places or removes one received path. excluded are VRFs that keep
 // out of it although they import it (see bgp.RouteEvent.ExcludedVRFs).
-func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32) {
+func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32, llgrStale bool) {
 	a.vpnMu.Lock()
 	defer a.vpnMu.Unlock()
 	defer a.flushTrackedFailure(&a.vpnWriteFailed)
@@ -592,6 +629,7 @@ func (a *Applier) applyVPN(vr *bgp.VPNRoute, src bgp.PathSource, withdraw bool, 
 		a.removeVPNRoute(rk, nil)
 		return
 	}
+	path.llgrStale = llgrStale
 	a.placeVPNRoute(rk, path, vrfs)
 }
 
@@ -710,7 +748,7 @@ func (a *Applier) evictVPNPath(dk vpnDestKey, pk vpnPathKey, gone bool, hold stu
 // the prefix is pending. A withdraw of a prefix no path is recorded for still
 // removes its route, which an earlier run may have left. A write that fails
 // leaves the prefix pending, for the unicast pass to retry.
-func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdraw bool) {
+func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdraw bool, llgrStale bool) {
 	prefix, err := netip.ParsePrefix(ur.Prefix)
 	if err != nil {
 		a.logger.Error("parse unicast prefix",
@@ -739,7 +777,7 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 			return
 		}
 	} else {
-		u.setPath(prefix, src, nextHop)
+		u.setPath(prefix, src, nextHop, llgrStale)
 	}
 	if err := a.writeUnicastLocked(prefix); err != nil {
 		msg := "install unicast route"

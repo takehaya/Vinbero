@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 )
@@ -122,6 +123,24 @@ func (m *ResourceManager) SaveServiceSIDs(recs []ManagedServiceSID) error {
 		c = nil
 	}
 	return saveKeeping(m, func(s *ManagedState) *[]ManagedServiceSID { return &s.ServiceSIDs }, c, "service SIDs")
+}
+
+// SRPolicyIDs returns a copy of the saved SR Policy {color/endpoint -> policy_id}
+// mapping, or nil when none is saved.
+func (m *ResourceManager) SRPolicyIDs() map[string]uint32 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return maps.Clone(m.state.SRPolicyIDs)
+}
+
+// SaveSRPolicyIDs records the SR Policy ID mapping and writes the state file.
+// A failed write keeps the record in memory for the next write to carry.
+func (m *ResourceManager) SaveSRPolicyIDs(ids map[string]uint32) error {
+	var c map[string]uint32
+	if len(ids) > 0 {
+		c = maps.Clone(ids)
+	}
+	return saveKeeping(m, func(s *ManagedState) *map[string]uint32 { return &s.SRPolicyIDs }, c, "SR Policy IDs")
 }
 
 func decodeStrict(data []byte, v any) error {

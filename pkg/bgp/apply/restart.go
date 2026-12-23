@@ -12,13 +12,18 @@ import (
 	"github.com/takehaya/vinbero/pkg/fib"
 )
 
-// GracefulRestartFamilies are the families whose forwarding state the
-// applier keeps across a restart of the daemon (WithGracefulRestart). The
-// other families are rebuilt from BGP, as they are without graceful restart:
-// their state is removed at boot, and a session lists only these in its
-// Graceful Restart Capability, so the peers remove this node's routes of the
-// others when its session goes down.
-var GracefulRestartFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+// GracefulRestartFamilies are the built-in families whose forwarding state the
+// applier keeps across a restart of the daemon (WithGracefulRestart).
+var GracefulRestartFamilies = []bgp.Family{
+	bgp.FamilyVPNv4,
+	bgp.FamilyVPNv6,
+	bgp.FamilyEVPN,
+	bgp.FamilySRPolicyIPv6,
+	bgp.FamilyMUPIPv4,
+	bgp.FamilyMUPIPv6,
+	bgp.FamilyIPv4Unicast,
+	bgp.FamilyIPv6Unicast,
+}
 
 // retainedState is the forwarding state an earlier run's applier left in the
 // pinned maps and the kernel FIB, kept until SweepRetained.
@@ -36,6 +41,9 @@ type retainedState struct {
 	// tracked pass removes them (retrySweepRetainedLocked). The state is
 	// dropped once nothing is left.
 	swept bool
+	// srPolicyDeferred is true when SweepRetained held back SR Policy sweeping
+	// because retained VPN triggers or groups were still present.
+	srPolicyDeferred bool
 }
 
 // retainedInventory is what the applier reads at boot to find the VPN
@@ -107,15 +115,30 @@ func canonicalPrefix(s string) string {
 	return p.Masked().String()
 }
 
-// retainEarlierRun records the VPN triggers and kernel routes an earlier run
-// left. It runs from NewApplier, before any route arrives. What it cannot
-// list is left in place and logged: the sweep does not remove what it does
-// not know of.
+// retainEarlierRun records the VPN triggers, EVPN state, MUP state, and kernel
+// routes an earlier run left. It runs from NewApplier, before any route
+// arrives. What it cannot list is left in place and logged: the sweep does not
+// remove what it does not know of.
 func (a *Applier) retainEarlierRun(dp dataPlane) {
-	inv, ok := dp.(retainedInventory)
-	if !ok {
-		return
+	if inv, ok := dp.(retainedInventory); ok {
+		a.inventoryRetainedVPNTriggers(inv)
 	}
+	a.retainEarlierEVPN()
+	a.retainEarlierMUP(dp)
+	routes, err := a.fib.List()
+	if err != nil {
+		a.logger.Error("graceful restart: list the kernel routes an earlier run installed; they are not swept", zap.Error(err))
+	}
+	for _, r := range routes {
+		a.retained.unicast = append(a.retained.unicast, r.Prefix)
+	}
+	a.logger.Info("graceful restart: keeping the forwarding state of the earlier run until BGP has delivered its routes again",
+		zap.Int("vpn_triggers", len(a.retained.triggers)),
+		zap.Int("vpn_groups", len(a.vpnGroups.retainedIDs)),
+		zap.Int("unicast_routes", len(a.retained.unicast)))
+}
+
+func (a *Applier) inventoryRetainedVPNTriggers(inv retainedInventory) {
 	owner := bpf.OwnerBGPVPN(a.localASN, "")
 	for _, f := range []struct {
 		family bgp.Family
@@ -136,17 +159,6 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 			}
 		}
 	}
-	routes, err := a.fib.List()
-	if err != nil {
-		a.logger.Error("graceful restart: list the kernel routes an earlier run installed; they are not swept", zap.Error(err))
-	}
-	for _, r := range routes {
-		a.retained.unicast = append(a.retained.unicast, r.Prefix)
-	}
-	a.logger.Info("graceful restart: keeping the forwarding state of the earlier run until BGP has delivered its routes again",
-		zap.Int("vpn_triggers", len(a.retained.triggers)),
-		zap.Int("vpn_groups", len(a.vpnGroups.retainedIDs)),
-		zap.Int("unicast_routes", len(a.retained.unicast)))
 }
 
 // bootListAttempts bounds how often removeEarlierRunUnicast lists the routes.
@@ -207,21 +219,27 @@ func (a *Applier) removeListedUnicast(routes []fib.Route) int {
 // counts kernel routes of the earlier run only; a route only this run wrote
 // and could not remove is the unicast pass's.
 type RetainedSweep struct {
-	Triggers, Groups, Unicast int
-	Failed                    int
+	Triggers, Groups, Unicast      int
+	EVPNFDB, EVPNPeers, EVPNGroups int
+	SRPolicies                     int
+	MUPDownlinks, MUPUplinks       int
+	SVINeighbors                   int
+	Failed                         int
 }
 
 // SweepRetained removes the forwarding state the earlier run left that this
-// run has not written again: the VPN triggers of destinations it does not
-// track, then the earlier run's ECMP groups, then the kernel routes of
-// prefixes no peer has announced to it. The triggers go first: a trigger still
-// in place forwards over its group, and over its own fallback segments once
-// the group is gone. A trigger or group it cannot remove stays recorded, and
-// the tracked pass is asked for and removes them. A kernel route it cannot
-// remove stays pending, for the unicast pass to retry. Call it once the peers
-// have delivered their routes again (their End-of-RIB markers) or the restart
-// time ran out. It runs once; later calls, and calls on an applier without
-// WithGracefulRestart, do nothing.
+// run has not written again, in strict dependency order:
+//  1. VPN triggers, then VPN ECMP groups.
+//  2. Unreferenced SR Policies (held back if any retained VPN trigger or group
+//     could not yet be removed).
+//  3. EVPN SVI permanent learned neighbors -> FDB -> 3-range bd_peer +
+//     dangling learned FDB -> EVPN ECMP groups.
+//  4. MUP T1ST downlinks -> MUP T2ST uplinks -> unused retained MUP gates.
+//  5. Kernel unicast FIB routes.
+//
+// Call it once the peers have delivered their routes again (their End-of-RIB
+// markers) or the restart time ran out. It runs once; later calls, and calls
+// on an applier without WithGracefulRestart, do nothing.
 func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	a.vpnMu.Lock()
 	r := a.retained
@@ -233,16 +251,75 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	var out RetainedSweep
 	var errs []error
 	a.sweepRetainedVPNLocked(r, &out, &errs)
+	vpnClear := len(r.triggers) == 0 && len(a.vpnGroups.retainedIDs) == 0
+	if !vpnClear {
+		r.srPolicyDeferred = true
+		a.logger.Warn("graceful restart: holding SR Policy sweep while retained VPN triggers or groups remain")
+	}
 	left := out.Failed > 0
 	a.flushTrackedFailure(&left)
 	// The earlier run's groups share ecmp_group_map with this run's: a
 	// destination whose group did not fit beside them fits now.
 	a.flushVPNFreedLocked()
 	a.vpnMu.Unlock()
+
+	if vpnClear {
+		srRemoved, srFailed, srErrs := a.srPolicy.sweepRetained()
+		out.SRPolicies += srRemoved
+		out.Failed += srFailed
+		errs = append(errs, srErrs...)
+		if srFailed > 0 {
+			needRetry := true
+			a.flushTrackedFailure(&needRetry)
+		}
+	}
+
+	evpnFailedBefore := out.Failed
+	a.evpnMu.Lock()
+	a.sweepRetainedEVPNLocked(&out, &errs)
+	evpnLeft := out.Failed > evpnFailedBefore
+	a.flushTrackedFailure(&evpnLeft)
+	a.evpnMu.Unlock()
+
+	a.mupMu.Lock()
+	a.sweepRetainedMUPLocked(&out, &errs)
+	a.flushTrackedFailure(&a.mupWriteFailed)
+	a.mupMu.Unlock()
+
 	a.sweepRetainedUnicast(r, &out, &errs)
 	// What failed of these is pending in the unicast state now.
 	r.unicast = nil
 	return out, errors.Join(errs...)
+}
+
+// sweepDeferredSRPolicyIfReady runs the SR Policy retained sweep once all
+// retained VPN triggers and groups are gone, or retries failed SR Policy
+// deletes from an earlier sweep. Must be called without vpnMu held.
+func (a *Applier) sweepDeferredSRPolicyIfReady() int {
+	a.vpnMu.Lock()
+	r := a.retained
+	if r != nil && (!r.swept || len(r.triggers) > 0 || len(a.vpnGroups.retainedIDs) > 0) {
+		a.vpnMu.Unlock()
+		return 0
+	}
+	if r != nil && r.srPolicyDeferred {
+		r.srPolicyDeferred = false
+		a.retained = nil
+	}
+	a.vpnMu.Unlock()
+
+	if !a.srPolicy.hasPendingSweep() {
+		return 0
+	}
+	removed, failed, errs := a.srPolicy.sweepRetained()
+	if removed > 0 {
+		a.logger.Info("graceful restart: removed SR Policy state of the earlier run",
+			zap.Int("sr_policies", removed), zap.Int("failed", failed))
+	}
+	if err := errors.Join(errs...); err != nil {
+		a.logger.Warn("graceful restart: SR Policy state of the earlier run could not be removed", zap.Error(err))
+	}
+	return failed
 }
 
 // retrySweepRetainedLocked removes, from the tracked pass, the earlier run's
@@ -355,7 +432,7 @@ func (a *Applier) sweepRetainedVPNLocked(r *retainedState, out *RetainedSweep, e
 		a.vpnGroups.freed = true
 	}
 	a.vpnGroups.retainedIDs = kept
-	if len(kept) == 0 && len(r.triggers) == 0 {
+	if len(kept) == 0 && len(r.triggers) == 0 && !r.srPolicyDeferred {
 		a.retained = nil
 	}
 }
@@ -458,7 +535,7 @@ func (a *Applier) dropRetainedTriggerLocked(dk vpnDestKey) bool {
 	delete(r.triggers, k)
 	switch {
 	case !r.swept || len(r.triggers) > 0:
-	case len(a.vpnGroups.retainedIDs) == 0:
+	case len(a.vpnGroups.retainedIDs) == 0 && !r.srPolicyDeferred:
 		a.retained = nil
 	default:
 		a.vpnWriteFailed = true

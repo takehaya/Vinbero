@@ -80,6 +80,7 @@ type CandidatePath struct {
 	SegmentList   []netip.Addr
 	SegmentMeta   []SRPolicySegmentMeta
 	SegmentLists  []WeightedSegmentList
+	LLGRStale     bool
 }
 
 // Lists returns the candidate path's Segment Lists as the weighted set to

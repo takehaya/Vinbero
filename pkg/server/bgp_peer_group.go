@@ -68,6 +68,7 @@ func (s *BgpPeerServer) PeerGroupPut(ctx context.Context, req *connect.Request[v
 	if err := s.checkPeerGroupMemberAuthLocked(pg); err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 	}
+	pg.GracefulRestart = s.cloneGRLocked()
 	prev, hadPrev := s.runtimePeerGroups[pg.Name]
 	s.runtimePeerGroups[pg.Name] = pg.Clone()
 	if err := s.persistPeerGroupsLocked(); err != nil {

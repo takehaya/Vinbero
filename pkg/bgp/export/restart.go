@@ -20,19 +20,33 @@ type sidInventory interface {
 	GetSidAux(index uint32) (*bpf.SidAuxEntry, error)
 }
 
+// BridgeResolver resolves a bridge domain ID to its live Linux bridge device
+// ifindex so RetainSIDs can verify retained End.DT2 / End.DT2M service SIDs
+// still decapsulate into the same reconciled bridge device.
+type BridgeResolver interface {
+	ResolveBridge(bdID uint16) (ifindex uint32, ok bool)
+}
+
 // retainedSID is a service SID an earlier run's exporter installed: an
-// End.DT4 or End.DT6 of the VRF device ifindex, minted from locator for the
-// VRF named vrf. vrf is empty when no record names it (a state file written
-// before the records were kept): such a SID is never taken back.
+// End.DT4/End.DT6/End.DT46 of the VRF device ifindex, or an End.DT2/End.DT2M
+// of bridge domain bdID and bridge device ifindex, minted from locator.
+// vrf/bdID are empty/0 when no matching record names it: such a SID is never
+// taken back.
 type retainedSID struct {
 	locator string
 	action  uint8
 	ifindex uint32
 	vrf     string
+	bdID    uint16
 	// auxIndex is the entry's aux index: a later write at the address,
 	// by this run, gets another one, so it tells the earlier run's entry
 	// from one written since.
 	auxIndex uint16
+}
+
+func isRetainableServiceAction(action uint8) bool {
+	return action == endpointActionDT4 || action == endpointActionDT6 || action == endpointActionDT46 ||
+		action == endpointActionDT2U || action == endpointActionDT2M
 }
 
 // RetainedSIDs keeps the End.DT4 and End.DT6 service SIDs an earlier run's
@@ -58,6 +72,7 @@ type RetainedSIDs struct {
 	locators *locator.Manager
 	records  *ServiceSIDRecords
 	resolver VRFResolver
+	bridges  BridgeResolver
 	logger   *zap.Logger
 	// kept are reserved and wait for a VRF; adopted were handed to one in
 	// this run. orphans could not be reserved (their locator is gone, or
@@ -85,11 +100,19 @@ type RetainedSIDs struct {
 // resolver finds the device that VRF has now; RetainSIDs forgets the records
 // of the SIDs it does not keep.
 func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRecords, resolver VRFResolver, logger *zap.Logger) *RetainedSIDs {
+	br, _ := resolver.(BridgeResolver)
+	return RetainSIDsWithBridges(sidOps, locators, records, resolver, br, logger)
+}
+
+// RetainSIDsWithBridges is RetainSIDs with an explicit BridgeResolver for
+// verifying retained EVPN L2 service SIDs (End.DT2 / End.DT2M).
+func RetainSIDsWithBridges(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRecords, resolver VRFResolver, bridges BridgeResolver, logger *zap.Logger) *RetainedSIDs {
 	r := &RetainedSIDs{
 		sidOps:   sidOps,
 		locators: locators,
 		records:  records,
 		resolver: resolver,
+		bridges:  bridges,
 		logger:   logger,
 		kept:     make(map[netip.Addr]retainedSID),
 		adopted:  make(map[netip.Addr]retainedSID),
@@ -110,7 +133,7 @@ func RetainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 	}
 	dropped := make(map[netip.Addr]struct{})
 	for prefix, entry := range entries {
-		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 && entry.Action != endpointActionDT46 {
+		if !isRetainableServiceAction(entry.Action) {
 			continue
 		}
 		r.retain(inv, prefix, entry, dropped)
@@ -137,6 +160,10 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 		dropped[sid] = struct{}{}
 		return
 	}
+	if isL2ServiceAction(rs.action) {
+		r.retainL2(sid, rs, dropped)
+		return
+	}
 	rs.vrf = r.recordedVRF(sid, rs.action)
 	if rs.vrf != "" && !r.vrfHoldsDevice(sid, rs) {
 		if r.removeNow(sid) {
@@ -146,6 +173,42 @@ func (r *RetainedSIDs) retain(inv sidInventory, prefix string, entry *bpf.SidFun
 		rs.vrf = "" // still installed: kept for the sweep, taken back by none
 	}
 	r.kept[sid] = rs
+}
+
+func (r *RetainedSIDs) retainL2(sid netip.Addr, rs retainedSID, dropped map[netip.Addr]struct{}) {
+	rec, ok := r.records.lookup(sid)
+	if !ok || rec.Action != rs.action || rec.BdID == 0 || rec.BdID != rs.bdID {
+		r.logger.Info("graceful restart: no matching record names the bridge domain of an L2 service SID of the earlier run; no BD takes it back, and it is removed at the sweep",
+			zap.String("sid", sid.String()), zap.Uint16("bd_id", rs.bdID))
+		rs.bdID = 0
+		r.kept[sid] = rs
+		return
+	}
+	if !r.bridgeHoldsDevice(sid, rs) {
+		if r.removeNow(sid) {
+			dropped[sid] = struct{}{}
+			return
+		}
+		rs.bdID = 0 // still installed: kept for the sweep, taken back by none
+		r.kept[sid] = rs
+		return
+	}
+	rs.vrf = rec.VRF
+	r.kept[sid] = rs
+}
+
+func (r *RetainedSIDs) bridgeHoldsDevice(sid netip.Addr, rs retainedSID) bool {
+	if r.bridges == nil {
+		return false
+	}
+	ifindex, ok := r.bridges.ResolveBridge(rs.bdID)
+	if ok && ifindex == rs.ifindex {
+		return true
+	}
+	r.logger.Warn("graceful restart: the bridge domain an L2 service SID of the earlier run was minted for no longer has the bridge device it decaps into; removing the SID now",
+		zap.String("sid", sid.String()), zap.Uint16("bd_id", rs.bdID),
+		zap.Uint32("entry_ifindex", rs.ifindex), zap.Uint32("bridge_ifindex", ifindex), zap.Bool("found", ok))
+	return false
 }
 
 // recordedVRF returns the VRF the record of sid names, or "" when there is
@@ -209,7 +272,7 @@ func (r *RetainedSIDs) serviceSIDs() (map[netip.Addr]retainedSID, error) {
 	}
 	out := make(map[netip.Addr]retainedSID)
 	for prefix, entry := range entries {
-		if entry.Action != endpointActionDT4 && entry.Action != endpointActionDT6 && entry.Action != endpointActionDT46 {
+		if !isRetainableServiceAction(entry.Action) {
 			continue
 		}
 		owner, found, err := r.inv.GetSidFunctionOwner(prefix)
@@ -224,7 +287,13 @@ func (r *RetainedSIDs) serviceSIDs() (map[netip.Addr]retainedSID, error) {
 		if err != nil {
 			return nil, fmt.Errorf("aux of %s: %w", prefix, err)
 		}
-		out[p.Addr()] = retainedSID{action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux), auxIndex: entry.AuxIndex}
+		rs := retainedSID{action: entry.Action, auxIndex: entry.AuxIndex}
+		if isL2ServiceAction(entry.Action) {
+			rs.bdID, rs.ifindex = bpf.SidAuxL2Data(aux)
+		} else {
+			rs.ifindex = bpf.SidAuxL3VrfData(aux)
+		}
+		out[p.Addr()] = rs
 	}
 	return out, nil
 }
@@ -249,7 +318,13 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 	if _, _, err := r.locators.AllocateSID(loc.Name, &fn); err != nil {
 		return retainedSID{}, fmt.Errorf("reserve function %d of locator %q: %w", fn, loc.Name, err)
 	}
-	return retainedSID{locator: loc.Name, action: entry.Action, ifindex: bpf.SidAuxL3VrfData(aux), auxIndex: entry.AuxIndex}, nil
+	rs := retainedSID{locator: loc.Name, action: entry.Action, auxIndex: entry.AuxIndex}
+	if isL2ServiceAction(entry.Action) {
+		rs.bdID, rs.ifindex = bpf.SidAuxL2Data(aux)
+	} else {
+		rs.ifindex = bpf.SidAuxL3VrfData(aux)
+	}
+	return rs, nil
 }
 
 // adopt hands a kept SID minted for vrf, that decaps into ifindex with
@@ -268,6 +343,28 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 			r.logger.Info("graceful restart: service SID of the earlier run kept",
 				zap.String("sid", sid.String()), zap.String("vrf", vrf),
 				zap.Uint32("vrf_ifindex", ifindex), zap.Uint8("action", action))
+			return sid, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// adoptL2 hands a kept L2 service SID (End.DT2 or End.DT2M) minted for bdID,
+// that decaps into bridgeIfindex with action, from locatorName, to the EVPN
+// exporter, which owns it from now on like one it minted.
+func (r *RetainedSIDs) adoptL2(bdID uint16, locatorName string, bridgeIfindex uint32, action uint8) (netip.Addr, bool) {
+	if r == nil || bdID == 0 {
+		return netip.Addr{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for sid, k := range r.kept {
+		if k.bdID == bdID && k.locator == locatorName && k.ifindex == bridgeIfindex && k.action == action {
+			delete(r.kept, sid)
+			r.adopted[sid] = k
+			r.logger.Info("graceful restart: L2 service SID of the earlier run kept",
+				zap.String("sid", sid.String()), zap.Uint16("bd_id", bdID),
+				zap.Uint32("bridge_ifindex", bridgeIfindex), zap.Uint8("action", action))
 			return sid, true
 		}
 	}
@@ -509,7 +606,8 @@ func (r *RetainedSIDs) stillEarlierRun(current map[netip.Addr]retainedSID, sid n
 		return true
 	}
 	cur, ok := current[sid]
-	if ok && cur.action == k.action && cur.auxIndex == k.auxIndex && (k.ifindex == 0 || cur.ifindex == k.ifindex) {
+	if ok && cur.action == k.action && cur.auxIndex == k.auxIndex &&
+		(k.ifindex == 0 || cur.ifindex == k.ifindex) && (k.bdID == 0 || cur.bdID == k.bdID) {
 		return true
 	}
 	r.logger.Info("graceful restart: a kept service SID was changed since the boot; the sweep leaves it",

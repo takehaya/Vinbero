@@ -68,8 +68,18 @@ func selectVPNMembers(paths map[vpnPathKey]*vpnPath) []*vpnPath {
 		key vpnPathKey
 		p   *vpnPath
 	}
+	hasFresh := false
+	for _, p := range paths {
+		if !p.llgrStale {
+			hasFresh = true
+			break
+		}
+	}
 	all := make([]keyed, 0, len(paths))
 	for k, p := range paths {
+		if hasFresh && p.llgrStale {
+			continue
+		}
 		all = append(all, keyed{k, p})
 	}
 	slices.SortFunc(all, func(a, b keyed) int { return compareVPNPaths(a.key, a.p, b.key, b.p) })
@@ -92,6 +102,12 @@ func selectVPNMembers(paths map[vpnPathKey]*vpnPath) []*vpnPath {
 // different colors, the programmed policy id would flip between reconciles
 // and defeat the unchanged-set skip.
 func compareVPNPaths(ka vpnPathKey, a *vpnPath, kb vpnPathKey, b *vpnPath) int {
+	if a.llgrStale != b.llgrStale {
+		if !a.llgrStale {
+			return -1
+		}
+		return 1
+	}
 	if c := cmp.Compare(a.sid, b.sid); c != 0 {
 		return c
 	}

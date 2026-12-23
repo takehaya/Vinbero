@@ -84,21 +84,50 @@ type ServiceSIDRecords struct {
 	store    ServiceSIDStore
 	logger   *zap.Logger
 	recs     map[netip.Addr]ServiceSIDRecord
+	byKey    map[serviceSIDKey]map[netip.Addr]struct{}
 	reserved map[serviceSIDKey]reservedServiceSID
 }
 
 // NewServiceSIDRecords loads the records of the earlier run from store.
 func NewServiceSIDRecords(store ServiceSIDStore, logger *zap.Logger) *ServiceSIDRecords {
+	loaded := store.ServiceSIDRecords()
 	r := &ServiceSIDRecords{
 		store:    store,
 		logger:   logger,
-		recs:     make(map[netip.Addr]ServiceSIDRecord),
+		recs:     make(map[netip.Addr]ServiceSIDRecord, len(loaded)),
+		byKey:    make(map[serviceSIDKey]map[netip.Addr]struct{}, len(loaded)),
 		reserved: make(map[serviceSIDKey]reservedServiceSID),
 	}
-	for _, rec := range store.ServiceSIDRecords() {
+	for _, rec := range loaded {
+		if prev, ok := r.recs[rec.SID]; ok {
+			r.unindexRecordLocked(prev)
+		}
 		r.recs[rec.SID] = rec
+		r.indexRecordLocked(rec)
 	}
 	return r
+}
+
+func (r *ServiceSIDRecords) indexRecordLocked(rec ServiceSIDRecord) {
+	key := keyForRecord(rec)
+	set := r.byKey[key]
+	if set == nil {
+		set = make(map[netip.Addr]struct{}, 1)
+		r.byKey[key] = set
+	}
+	set[rec.SID] = struct{}{}
+}
+
+func (r *ServiceSIDRecords) unindexRecordLocked(rec ServiceSIDRecord) {
+	key := keyForRecord(rec)
+	set := r.byKey[key]
+	if set == nil {
+		return
+	}
+	delete(set, rec.SID)
+	if len(set) == 0 {
+		delete(r.byKey, key)
+	}
 }
 
 func (r *ServiceSIDRecords) lookup(sid netip.Addr) (ServiceSIDRecord, bool) {
@@ -127,14 +156,21 @@ func (r *ServiceSIDRecords) putRecord(rec ServiceSIDRecord) {
 	defer r.mu.Unlock()
 	key := keyForRecord(rec)
 	changed := false
-	for existingSID, existing := range r.recs {
-		if existingSID != rec.SID && keyForRecord(existing) == key {
-			delete(r.recs, existingSID)
-			changed = true
+	for existingSID := range r.byKey[key] {
+		if existingSID != rec.SID {
+			if prev, ok := r.recs[existingSID]; ok {
+				r.unindexRecordLocked(prev)
+				delete(r.recs, existingSID)
+				changed = true
+			}
 		}
 	}
 	if cur, ok := r.recs[rec.SID]; !ok || cur != rec {
+		if ok {
+			r.unindexRecordLocked(cur)
+		}
 		r.recs[rec.SID] = rec
+		r.indexRecordLocked(rec)
 		changed = true
 	}
 	if changed {
@@ -149,9 +185,11 @@ func (r *ServiceSIDRecords) drop(sid netip.Addr) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.recs[sid]; !ok {
+	prev, ok := r.recs[sid]
+	if !ok {
 		return
 	}
+	r.unindexRecordLocked(prev)
 	delete(r.recs, sid)
 	r.saveLocked()
 }
@@ -164,7 +202,10 @@ func (r *ServiceSIDRecords) dropAll(sids map[netip.Addr]struct{}) {
 	defer r.mu.Unlock()
 	n := len(r.recs)
 	for sid := range sids {
-		delete(r.recs, sid)
+		if prev, ok := r.recs[sid]; ok {
+			r.unindexRecordLocked(prev)
+			delete(r.recs, sid)
+		}
 	}
 	if len(r.recs) != n {
 		r.saveLocked()
@@ -181,6 +222,7 @@ func (r *ServiceSIDRecords) ForgetEarlierRun() {
 		return
 	}
 	clear(r.recs)
+	clear(r.byKey)
 	r.saveLocked()
 }
 
@@ -246,8 +288,9 @@ func (r *ServiceSIDRecords) PruneInactive(active map[netip.Addr]struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := len(r.recs)
-	for sid := range r.recs {
+	for sid, rec := range r.recs {
 		if _, ok := active[sid]; !ok {
+			r.unindexRecordLocked(rec)
 			delete(r.recs, sid)
 		}
 	}
@@ -282,10 +325,7 @@ func (r *ServiceSIDRecords) lookupPreferred(key serviceSIDKey) (netip.Addr, bool
 func (r *ServiceSIDRecords) lookupPreferredLocked(key serviceSIDKey) (netip.Addr, bool) {
 	var best netip.Addr
 	found := false
-	for sid, rec := range r.recs {
-		if keyForRecord(rec) != key {
-			continue
-		}
+	for sid := range r.byKey[key] {
 		if !found || sid.Less(best) {
 			best = sid
 			found = true

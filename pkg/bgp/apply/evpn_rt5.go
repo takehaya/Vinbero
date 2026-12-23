@@ -12,18 +12,20 @@ import (
 const maxRT5PendingGW = 4096
 
 type rt5GWTarget struct {
-	ip      string
-	sid     string
-	reduced bool
-	nextHop string
-	rts     []string
+	ip        string
+	sid       string
+	reduced   bool
+	llgrStale bool
+	nextHop   string
+	rts       []string
 }
 
 type rt5PendingEntry struct {
-	gwIP    string
-	vrfs    []uint32
-	color   uint32
-	nextHop string
+	gwIP      string
+	vrfs      []uint32
+	color     uint32
+	nextHop   string
+	llgrStale bool
 }
 
 type rt5RT2Key struct {
@@ -147,6 +149,9 @@ func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
 }
 
 func rt5GWTargetBetter(a, b rt5GWTarget) bool {
+	if a.llgrStale != b.llgrStale {
+		return !a.llgrStale
+	}
 	if a.sid != b.sid {
 		return a.sid < b.sid
 	}
@@ -253,7 +258,7 @@ func (a *Applier) deleteRT5PendingLocked(rk vpnRouteKey) {
 	}
 }
 
-func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32) {
+func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32, llgrStale bool) {
 	fam, prefix, ok := parseEVPNRT5Prefix(r.Prefix)
 	if !ok {
 		a.logger.Warn("EVPN RT5 has invalid prefix; skipping", zap.String("prefix", r.Prefix), zap.String("rd", r.RD))
@@ -280,7 +285,7 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 
 	vrfs, importAllowed := a.evpnL3ImportVRFs(r.RTs, excluded)
 	if r.GWIPAddr != "" {
-		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed)
+		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed, llgrStale)
 		return
 	}
 	a.deleteRT5PendingLocked(rk)
@@ -305,10 +310,11 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 		a.removeVPNRoute(rk, nil)
 		return
 	}
+	path.llgrStale = llgrStale
 	a.placeVPNRoute(rk, path, vrfs)
 }
 
-func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fam bgp.Family, prefix string, vrfs []uint32, importAllowed bool) {
+func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fam bgp.Family, prefix string, vrfs []uint32, importAllowed, llgrStale bool) {
 	if !importAllowed {
 		a.deleteRT5PendingLocked(rk)
 		a.removeVPNRoute(rk, nil)
@@ -325,10 +331,11 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 	}
 	gwStr := gw.Unmap().String()
 	pending := rt5PendingEntry{
-		gwIP:    gwStr,
-		vrfs:    slices.Clone(vrfs),
-		color:   r.Color,
-		nextHop: r.NextHop,
+		gwIP:      gwStr,
+		vrfs:      slices.Clone(vrfs),
+		color:     r.Color,
+		nextHop:   r.NextHop,
+		llgrStale: llgrStale,
 	}
 	if !a.rt5GW.upsertPending(rk, pending) {
 		a.removeVPNRoute(rk, nil)
@@ -355,7 +362,7 @@ func (a *Applier) reconcilePendingRT5Locked(rk vpnRouteKey, p *rt5PendingEntry, 
 		if nh == "" {
 			nh = p.nextHop
 		}
-		path := &vpnPath{sid: target.sid, reduced: target.reduced, nh: nh}
+		path := &vpnPath{sid: target.sid, reduced: target.reduced, nh: nh, llgrStale: p.llgrStale || target.llgrStale}
 		if p.color != 0 {
 			if ep, err := netip.ParseAddr(nh); err == nil && ep.Is6() {
 				path.steer = &policyKey{color: p.color, endpoint: ep}
@@ -400,7 +407,7 @@ func rt2OverlaySID(r *bgp.EVPNRoute) (sid string, reduced bool, ok bool) {
 
 // reconcileRT5GWFromRT2Locked updates RT5 GW-IP overlay index resolution from
 // an EVPN RT2 MAC+IP event. Caller holds vpnMu and VRF ID lease.
-func (a *Applier) reconcileRT5GWFromRT2Locked(r *bgp.EVPNRoute, src bgp.PathSource, ipStr string, withdraw bool) {
+func (a *Applier) reconcileRT5GWFromRT2Locked(r *bgp.EVPNRoute, src bgp.PathSource, ipStr string, withdraw, llgrStale bool) {
 	k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
 
 	if withdraw {
@@ -423,11 +430,12 @@ func (a *Applier) reconcileRT5GWFromRT2Locked(r *bgp.EVPNRoute, src bgp.PathSour
 		return
 	}
 	oldIP, ok := a.rt5GW.upsertRT2(k, rt5GWTarget{
-		ip:      ipStr,
-		sid:     sid,
-		reduced: reduced,
-		nextHop: r.NextHop,
-		rts:     slices.Clone(r.RTs),
+		ip:        ipStr,
+		sid:       sid,
+		reduced:   reduced,
+		llgrStale: llgrStale,
+		nextHop:   r.NextHop,
+		rts:       slices.Clone(r.RTs),
 	})
 	if !ok {
 		return
