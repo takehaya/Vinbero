@@ -556,7 +556,7 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
 
 BGP の実運用で必要になる保護・自動化・観測の機能を control plane に組み込んでいます。
 
-- **セッション認証 (TCP-MD5 / TCP-AO)**: neighbor または peer group の `auth` (`mode: md5 | ao`) で有効にします。鍵は設定ファイルへ直書きせず、`file:` (mode `0600` を検証) または `env:` の secret 参照で読み込み、CLI 表示・ログ・`/metrics` へ生値を出力しません。
+- **セッション認証 (TCP-MD5 / TCP-AO)**: neighbor または peer group の `auth` (`mode: md5 | tcp_ao`) で有効にします。鍵は設定ファイルへ直書きせず、`file:` (mode `0600` を検証) または `env:` の secret 参照で読み込み、CLI 表示・ログ・`/metrics` へ生値を出力しません。
 - **組み込み BFD (RFC 5880 / 5883)**: neighbor ごとに single-hop / multi-hop BFD (`bfd.enabled`、`min_tx_ms`、`min_rx_ms`、`multiplier`) を設定できます。BFD が `down` へ遷移すると BGP session を即座に切断し、状態と障害遷移回数は `vinbero bgp bfd` と `/metrics` から確認できます。
 - **Peer group と Dynamic neighbor**: `bgp.peer_groups` で共通の peer 属性 (認証、BFD、timer、family、policy) をまとめ、`bgp.dynamic_neighbors` で指定 prefix からの着信 peer を peer group の設定で自動受け入れできます。
 - **Route policy**: `bgp.defined_sets` (prefix / neighbor / community / ext-community / as-path)、`bgp.policies`、`bgp.policy_assignments` (global または peer 単位の import / export) を設定と RPC の両方から管理できます。import policy で拒否された prefix 数は `PeerStatuses` と `/metrics` に反映されます。

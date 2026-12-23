@@ -556,7 +556,7 @@ If a neighbor does not come up, its End-of-RIB is awaited until `restart_time_se
 
 The BGP control plane includes built-in protection, automation and observability controls for production deployments.
 
-- Session authentication (TCP-MD5 / TCP-AO): enabled per neighbor or peer group through `auth` (`mode: md5 | ao`). Secrets are loaded via `file:` (checking mode `0600`) or `env:` references rather than inline config values, and raw secrets are never printed in CLI output, logs or `/metrics`.
+- Session authentication (TCP-MD5 / TCP-AO): enabled per neighbor or peer group through `auth` (`mode: md5 | tcp_ao`). Secrets are loaded via `file:` (checking mode `0600`) or `env:` references rather than inline config values, and raw secrets are never printed in CLI output, logs or `/metrics`.
 - Built-in BFD (RFC 5880 / 5883): single-hop and multi-hop BFD (`bfd.enabled`, `min_tx_ms`, `min_rx_ms`, `multiplier`) can be enabled per neighbor. A transition to `down` tears down the BGP session immediately, and session state and failure transition counts are visible in `vinbero bgp bfd` and `/metrics`.
 - Peer groups and dynamic neighbors: `bgp.peer_groups` factors shared peer attributes (authentication, BFD, timers, families, policies), and `bgp.dynamic_neighbors` accepts inbound sessions from matching prefixes using a peer group template.
 - Route policies: `bgp.defined_sets` (prefix / neighbor / community / ext-community / as-path), `bgp.policies` and `bgp.policy_assignments` (global or per-peer import / export) can be managed from config and RPC. Prefixes rejected by import policies are reflected in `PeerStatuses` and `/metrics`.
