@@ -9,7 +9,7 @@ peers are locators under `fc00:100::/32`, routed over both uplinks.
 The test creates 8 peers with `peer create`, 8 of the bridge domain's 32
 flood slots: a bridge domain floods to at most 32 remote PEs (33 nodes), and
 the slots are shared with the EVPN RT3 peers BGP installs (see
-[bum_mode.md](../../docs/design/ja/bum_mode.md)).
+[bum_mode.md](../../docs/design/en/bum_mode.md)).
 
 ```mermaid
 graph LR

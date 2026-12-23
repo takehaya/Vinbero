@@ -20,6 +20,8 @@ pre-commit:
       exclude:
         - "*.md"
         - "*.patch"
+        # Vendored files must match their checksums byte for byte.
+        - "docs/website/vendor/**"
       run: |
         for file in {staged_files}; do
           # Skip non-text files
@@ -57,6 +59,8 @@ pre-commit:
 
     mixed-line-ending:
       glob: "**/*"
+      exclude:
+        - "docs/website/vendor/**"
       run: |
         for file in {staged_files}; do
           # Skip non-text files

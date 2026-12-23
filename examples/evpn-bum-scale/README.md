@@ -9,7 +9,7 @@ peer and one RT2 unicast peer. The RT2 peers take no flood slot: the 8 RT3
 peers take 8 of the bridge domain's 32 flood slots. A bridge domain floods to
 at most 32 remote PEs (33 nodes); [evpn-bum-scale-33](../evpn-bum-scale-33/)
 runs the same test at that size. See
-[bum_mode.md](../../docs/design/ja/bum_mode.md) for the peer index ranges.
+[bum_mode.md](../../docs/design/en/bum_mode.md) for the peer index ranges.
 
 ```mermaid
 graph LR

@@ -9,7 +9,7 @@ existing END_DT4 registered at the zero-padded /128
 This example is the end-to-end proof of that property, first against the
 Linux kernel oracle and then with Vinbero XDP.
 
-See [`docs/design/ja/usid.md`](../../docs/design/ja/usid.md) for the design.
+See [`docs/design/en/usid.md`](../../docs/design/en/usid.md) for the design.
 
 ## Topology
 

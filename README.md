@@ -1,6 +1,8 @@
 # Vinbero
 Vinbero is a very fast high-performance SRv6 implementation.
 
+**Documentation:** <https://profile.takemio.net/Vinbero/> (English and Japanese)
+
 <div style="text-align:center;">
 <img src="./design/logo-w.png" width="400">
 </div>

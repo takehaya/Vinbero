@@ -14,7 +14,7 @@ nothing native to compare against. Delivery itself is the proof: without
 USD the still-encapsulated packet is handed to the kernel and never
 reaches the destination.
 
-See [`docs/design/ja/usid.md`](../../docs/design/ja/usid.md) for the design.
+See [`docs/design/en/usid.md`](../../docs/design/en/usid.md) for the design.
 
 ## Topology
 

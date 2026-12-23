@@ -27,5 +27,5 @@ sudo ./test.sh
 sudo ./teardown.sh
 ```
 
-See [docs/design/ja/device_attach.md](../../docs/design/ja/device_attach.md)
+See [docs/design/en/device_attach.md](../../docs/design/en/device_attach.md)
 for the design.

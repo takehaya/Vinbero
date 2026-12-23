@@ -1,0 +1,94 @@
+name: Documentation Pages
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    # The pages live in docs/, examples/ and sdk/, and link to files under
+    # examples/, sdk/ and .github/workflows/test.yaml, so a change there can
+    # break a link.
+    paths:
+      - "docs/**"
+      - "design/**"
+      - "examples/**"
+      - "sdk/**"
+      - ".github/workflows/test.yaml"
+      - ".github/workflows/pages.yml"
+      - "scripts/tests/test_website_build.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to a pull request cancels its older run. Every run on main
+  # gets a group of its own; the deploy job's "pages" group orders them.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build mdBook site
+    runs-on: ubuntu-24.04
+    steps:
+      # Even a code-only push creates a new commit permalink. Production
+      # needs the reachable history and release tags. PRs check HEAD alone.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 1 || 0 }}
+
+      - name: Install pinned mdBook binary
+        run: |
+          version=0.4.43
+          sha256=d20c2f20eb1c117dc5ebeec120e2d2f6455c90fe8b4f21b7466625d8b67b9e60
+          tmp=$(mktemp -d)
+          curl -fsSL --retry 3 \
+            "https://github.com/rust-lang/mdBook/releases/download/v${version}/mdbook-v${version}-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$tmp/mdbook.tar.gz"
+          echo "${sha256}  $tmp/mdbook.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/mdbook.tar.gz" -C "$tmp" mdbook
+          sudo install -m 0755 "$tmp/mdbook" /usr/local/bin/mdbook
+          rm -rf "$tmp"
+          mdbook --version
+
+      - name: Test the documentation builder
+        run: python3 -m unittest scripts.tests.test_website_build
+
+      # Broken links, broken anchors and builder errors fail the build.
+      # The language parity report is printed but does not fail it yet.
+      - name: Build and verify static site
+        env:
+          MDBOOK_SITE_URL: /Vinbero/
+          SITE_BUILD_FLAGS: ${{ github.event_name != 'pull_request' && '--all-versions' || '' }}
+        run: python3 docs/website/build.py $SITE_BUILD_FLAGS
+
+      - name: Setup Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
