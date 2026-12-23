@@ -198,7 +198,7 @@ sdk-archive-verify: sdk-archive build ## Verify tarball end-to-end
 DOCKER ?= docker
 SITE_IMAGE ?= vinbero-site:bookworm
 SITE_VERSIONS ?=
-SITE_BUILD_FLAGS = $(if $(SITE_VERSIONS),--all-versions)
+SITE_BUILD_FLAGS = --strict $(if $(SITE_VERSIONS),--all-versions)
 SITE_GIT_DIR = $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 SITE_PORT ?= 8000
 

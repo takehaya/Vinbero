@@ -56,13 +56,13 @@ jobs:
       - name: Test the documentation builder
         run: python3 -m unittest scripts.tests.test_website_build
 
-      # Broken links, broken anchors and builder errors fail the build.
-      # The language parity report is printed but does not fail it yet.
+      # Broken links, broken anchors, builder errors and any difference in
+      # the language parity report fail the build.
       - name: Build and verify static site
         env:
           MDBOOK_SITE_URL: /Vinbero/
           SITE_BUILD_FLAGS: ${{ github.event_name != 'pull_request' && '--all-versions' || '' }}
-        run: python3 docs/website/build.py $SITE_BUILD_FLAGS
+        run: python3 docs/website/build.py --strict $SITE_BUILD_FLAGS
 
       - name: Setup Pages
         if: github.event_name != 'pull_request'
