@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -405,7 +406,16 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 	if err != nil {
 		return err
 	}
+	// A declaration of a replay begun after the restart was decided is the
+	// last that takes restored EVPN entries over: the rest go once it is
+	// applied.
+	p.mu.Lock()
+	sweepRestored := p.restoredSweepDueLocked(txn.inputEpoch)
+	p.mu.Unlock()
 	if p.compositionValid && hash == p.compositionHash {
+		if sweepRestored && p.services.holdsRestoredEVPN(p.owner) {
+			return p.sweepRestoredEVPNLocked()
+		}
 		return nil
 	}
 	p.compositionValid = false
@@ -425,7 +435,13 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 		return err
 	}
 	if p.services != nil {
-		if err = p.services.apply(p.owner, d.uplinks, d.peers); err != nil {
+		err = p.services.apply(p.owner, d.uplinks, d.peers)
+		if sweepRestored && p.services.holdsRestoredEVPN(p.owner) {
+			// The prune above handed the entries this declaration names to
+			// it, whether or not all of them could be written.
+			err = errors.Join(err, p.sweepRestoredEVPNLocked())
+		}
+		if err != nil {
 			return err
 		}
 	}

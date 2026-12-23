@@ -30,6 +30,8 @@ type ForwardingMapOps interface {
 	DeleteBdPeerOwned(uint16, uint16, bpf.OwnerTag) (bool, error)
 	ListBdPeerOwners() (map[bpf.BdPeerKey]bpf.OwnerTag, error)
 	ListBdPeers() (map[bpf.BdPeerKey]*bpf.HeadendEntry, error)
+	ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error)
+	ListBdPeerRemotes() (map[bpf.BdPeerKey][][bpf.IPv6AddrLen]byte, error)
 	GetHeadendV4Owner(string) (bpf.OwnerTag, bool, error)
 	GetHeadendV6Owner(string) (bpf.OwnerTag, bool, error)
 }
@@ -64,10 +66,22 @@ type compositionMaps struct {
 	// restart. Keyed by owner, then gateKey.
 	gates map[bpf.OwnerTag]map[gateKey]bool
 	peers map[bpf.OwnerTag]map[string]bpf.BdPeerKey
+	// restored is the EVPN entries an earlier run of the daemon left that
+	// no declaration has taken over yet (composition_restored.go).
+	restored map[bpf.OwnerTag]*restoredEVPN
+	// fdbRemoved is called after restored FDB entries were removed without
+	// a declaration that wrote them: by the sweep of restored entries (with
+	// mu held), by a flush, or as out of scope at a restore
+	// (ManagerConfig.EVPNEntriesRemoved). May be nil.
+	fdbRemoved func()
+	// flushOwesReplay holds the owners whose flush took restored FDB
+	// entries along and has not succeeded yet: fdbRemoved is called when it
+	// has.
+	flushOwesReplay map[bpf.OwnerTag]struct{}
 }
 
 func newCompositionMaps(maps ForwardingMapOps, h *headend.Reconciler) (*compositionMaps, error) {
-	s := &compositionMaps{maps: maps, headend: h, gates: map[bpf.OwnerTag]map[gateKey]bool{}, peers: map[bpf.OwnerTag]map[string]bpf.BdPeerKey{}}
+	s := &compositionMaps{maps: maps, headend: h, gates: map[bpf.OwnerTag]map[gateKey]bool{}, peers: map[bpf.OwnerTag]map[string]bpf.BdPeerKey{}, restored: map[bpf.OwnerTag]*restoredEVPN{}}
 	if maps == nil {
 		return s, nil
 	}
@@ -369,18 +383,30 @@ func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.
 	return want, macWant, nil
 }
 
-func (s *compositionMaps) deleteOwnerBDMacs(owner bpf.OwnerTag, bdID uint16, fdbs map[bpf.FdbKey]bpf.OwnerTag) error {
+// deletePeerMacs removes the owner's FDB entries that point at the peer pk,
+// which is about to go: the ones the declaration keeps are written again at
+// their own peer. entries is the FDB as it is now; a MAC that is not in it
+// (an owner record whose entry is gone) is removed too.
+func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, fdbs map[bpf.FdbKey]bpf.OwnerTag, entries map[bpf.FdbKey]*bpf.FdbEntry, rs *restoredEVPN) error {
 	var errs []error
 	for fk, fo := range fdbs {
-		if fo == owner && fk.BdId == bdID {
-			if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
-				errs = append(errs, err)
-			}
+		if fo != owner || fk.BdId != pk.BdId || rs.holdsFdb(fk) {
+			continue
+		}
+		if e := entries[fk]; e != nil && (e.IsRemote == 0 || e.PeerIndex != pk.Index) {
+			continue
+		}
+		if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// pruneStaleEVPN removes the owner's FDB entries the declaration does not
+// name, then its peers the declaration does not keep, each with the FDB
+// entries that point at it. The restored entries no declaration took over
+// (rs) stay.
 func (s *compositionMaps) pruneStaleEVPN(
 	owner bpf.OwnerTag,
 	fdbs map[bpf.FdbKey]bpf.OwnerTag,
@@ -388,10 +414,11 @@ func (s *compositionMaps) pruneStaleEVPN(
 	macWant map[bpf.FdbKey]string,
 	keepPeers map[bpf.BdPeerKey]bool,
 	current map[string]bpf.BdPeerKey,
+	rs *restoredEVPN,
 ) error {
 	var errs []error
 	for fk, o := range fdbs {
-		if o != owner {
+		if o != owner || rs.holdsFdb(fk) {
 			continue
 		}
 		if _, keep := macWant[fk]; !keep {
@@ -403,14 +430,42 @@ func (s *compositionMaps) pruneStaleEVPN(
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
+	var stale []bpf.BdPeerKey
 	for pk, o := range peers {
-		if o != owner || keepPeers[pk] {
-			continue
+		if o == owner && !keepPeers[pk] && !rs.holdsPeer(pk) {
+			stale = append(stale, pk)
 		}
-		if err := s.deleteOwnerBDMacs(owner, pk.BdId, fdbs); err != nil {
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	return s.pruneStalePeers(owner, stale, fdbs, current, rs)
+}
+
+// pruneStalePeers removes the owner's peers the declaration does not keep
+// (stale), each with the FDB entries that point at it.
+func (s *compositionMaps) pruneStalePeers(
+	owner bpf.OwnerTag,
+	stale []bpf.BdPeerKey,
+	fdbs map[bpf.FdbKey]bpf.OwnerTag,
+	current map[string]bpf.BdPeerKey,
+	rs *restoredEVPN,
+) error {
+	entries, err := s.maps.ListFdb()
+	if err != nil {
+		return err
+	}
+	for _, pk := range stale {
+		// The owner's other FDB entries that point at the peer go either
+		// way: the declaration no longer names the peer for them.
+		if err := s.deletePeerMacs(owner, pk, fdbs, entries, rs); err != nil {
 			return err
 		}
-		if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
+		if rs.fdbPointsAt(pk, entries) {
+			// Restored FDB entries no declaration took over still forward
+			// over it: it is restored again, and goes with them.
+			rs.peers[pk] = struct{}{}
+		} else if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
 			return err
 		}
 		for k, v := range current {
@@ -422,48 +477,73 @@ func (s *compositionMaps) pruneStaleEVPN(
 	return nil
 }
 
+// writeDesiredEVPN writes the declared peers and their MACs. An entry that
+// cannot be written (a MAC another owner holds, a full peer range) does not
+// stop the others: each is independent, and the joined error makes the
+// caller retry.
 func (s *compositionMaps) writeDesiredEVPN(
 	owner bpf.OwnerTag,
 	want map[string]peerDesired,
 	current map[string]bpf.BdPeerKey,
 	updates map[string]string,
+	rs *restoredEVPN,
 ) error {
 	keys := make([]string, 0, len(want))
 	for k := range want {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	var errs []error
 	for _, key := range keys {
 		p := want[key]
-		pk, held := current[key]
-		oldKey, updating := updates[key]
-		if updating {
-			pk, held = current[oldKey]
-		}
-		if held {
-			if err := s.maps.CreateBdPeerOwned(pk.BdId, pk.Index, &p.entry, [bpf.ESILen]byte{}, p.remote, len(p.macs) > 0, owner); err != nil {
-				return err
-			}
-			if updating {
-				delete(current, oldKey)
-				current[key] = pk
-			}
-		} else {
-			idx, err := s.maps.CreateBdPeerAtFreeIndexOwned(p.bd, &p.entry, [bpf.ESILen]byte{}, p.remote, len(p.macs) > 0, owner)
-			if err != nil {
-				return err
-			}
-			pk = bpf.BdPeerKey{BdId: p.bd, Index: idx}
-			current[key] = pk
+		pk, err := s.writeDesiredPeer(owner, key, p, current, updates)
+		if err != nil {
+			errs = append(errs, err)
+			continue
 		}
 		for _, mac := range p.macs {
 			entry := &bpf.FdbEntry{BdId: p.bd, PeerIndex: pk.Index, IsRemote: 1, IsStatic: 1}
 			if err := s.maps.CreateFdbOwned(p.bd, mac, entry, owner); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("FDB entry bd %d %s: %w", p.bd, mac, err))
+				continue
 			}
+			rs.handOverFdb(p.bd, mac)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// writeDesiredPeer writes the declared peer p of identity key: at the index
+// it holds, at the index of the peer it updates, or at a free one.
+func (s *compositionMaps) writeDesiredPeer(
+	owner bpf.OwnerTag,
+	key string,
+	p peerDesired,
+	current map[string]bpf.BdPeerKey,
+	updates map[string]string,
+) (bpf.BdPeerKey, error) {
+	pk, held := current[key]
+	oldKey, updating := updates[key]
+	if updating {
+		pk, held = current[oldKey]
+	}
+	if !held {
+		idx, err := s.maps.CreateBdPeerAtFreeIndexOwned(p.bd, &p.entry, [bpf.ESILen]byte{}, p.remote, len(p.macs) > 0, owner)
+		if err != nil {
+			return bpf.BdPeerKey{}, err
+		}
+		pk = bpf.BdPeerKey{BdId: p.bd, Index: idx}
+		current[key] = pk
+		return pk, nil
+	}
+	if err := s.maps.CreateBdPeerOwned(pk.BdId, pk.Index, &p.entry, [bpf.ESILen]byte{}, p.remote, len(p.macs) > 0, owner); err != nil {
+		return bpf.BdPeerKey{}, err
+	}
+	if updating {
+		delete(current, oldKey)
+		current[key] = pk
+	}
+	return pk, nil
 }
 
 func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, write bool) error {
@@ -490,6 +570,12 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 		current = map[string]bpf.BdPeerKey{}
 		s.peers[owner] = current
 	}
+	rs := s.restored[owner]
+	if rs != nil {
+		if err := s.claimRestored(rs, want, current); err != nil {
+			return err
+		}
+	}
 	updates, err := s.evpnSegmentUpdates(owner, current, want, peers)
 	if err != nil {
 		return err
@@ -503,6 +589,9 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 			delete(updates, key)
 		}
 	}
+	if err := s.dropUpdatesUnderRestored(rs, updates, current, macWant); err != nil {
+		return err
+	}
 	keepPeers := map[bpf.BdPeerKey]bool{}
 	for key, pk := range current {
 		if _, ok := want[key]; ok && inRange(key, pk) {
@@ -512,13 +601,13 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 	for _, oldKey := range updates {
 		keepPeers[current[oldKey]] = true
 	}
-	if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current); err != nil {
+	if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current, rs); err != nil {
 		return err
 	}
 	if !write {
 		return nil
 	}
-	return s.writeDesiredEVPN(owner, want, current, updates)
+	return s.writeDesiredEVPN(owner, want, current, updates, rs)
 }
 func (s *compositionMaps) apply(owner bpf.OwnerTag, u []uplinkDesired, e []peerDesired) error {
 	s.mu.Lock()
@@ -528,11 +617,33 @@ func (s *compositionMaps) apply(owner bpf.OwnerTag, u []uplinkDesired, e []peerD
 	}
 	return s.applyEVPN(owner, e, true)
 }
+
+// flush removes everything owner holds, the restored EVPN entries included.
 func (s *compositionMaps) flush(owner bpf.OwnerTag) error {
 	if s == nil {
 		return nil
 	}
-	return s.apply(owner, nil, nil)
+	s.mu.Lock()
+	if rs := s.restored[owner]; rs != nil && len(rs.fdb) > 0 {
+		if s.flushOwesReplay == nil {
+			s.flushOwesReplay = map[bpf.OwnerTag]struct{}{}
+		}
+		s.flushOwesReplay[owner] = struct{}{}
+	}
+	delete(s.restored, owner)
+	s.mu.Unlock()
+	if err := s.apply(owner, nil, nil); err != nil {
+		// The entries may still be there; the flush that removes them asks.
+		return err
+	}
+	s.mu.Lock()
+	_, owed := s.flushOwesReplay[owner]
+	delete(s.flushOwesReplay, owner)
+	s.mu.Unlock()
+	if owed && s.fdbRemoved != nil {
+		s.fdbRemoved()
+	}
+	return nil
 }
 
 func countOwner[K comparable](entries map[K]bpf.OwnerTag, owner bpf.OwnerTag) int {
