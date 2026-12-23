@@ -604,7 +604,7 @@ assert.deepEqual(slugs(['Overview', 'Overview', 'Overview-1', 'Overview']), ['ov
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_the_version_selector_and_copy_permalink_link_to_github(self):
         script = (WEBSITE_DIR / "version-switcher.js").read_text()
-        subprocess.run(["node", "-e", r"""
+        result = subprocess.run(["node", "-e", r"""
 const assert = require('node:assert/strict');
 const script = require('node:fs').readFileSync(0, 'utf8');
 const head = 'c'.repeat(40), release = 'abcdef1' + '2'.repeat(33);
@@ -620,18 +620,26 @@ const book = {
 // The menu bar of a book page at href, with a fake DOM that is just enough
 // for the switcher: the page has three headings and, after the second, an
 // element with the id "figure".
-function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersions = 0, hold = false} = {}) {
+function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersions = 0, hold = '', failPages = false} = {}) {
     const location = new URL(href);
+    // hold names the file whose fetch waits for release().
     let release = () => {}, fetches = 0;
-    const gate = hold ? new Promise(resolve => { release = resolve; }) : null;
+    const gate = new Promise(resolve => { release = resolve; });
     const events = [];
     location.assign = url => events.push('assign ' + url);
     const created = [];
     const element = tag => {
         const children = {};
+        const listeners = [];
         const el = {
             tag, dataset: {}, setAttribute() {}, append() {}, prepend() {}, before() {}, replaceChildren() {},
-            addEventListener() {}, showModal() { el.open = true; }, close() { el.open = false; }, focus() {},
+            addEventListener: (type, listener) => listeners.push([type, listener]),
+            showModal() { el.open = true; events.push('dialog shown'); },
+            close() {
+                el.open = false;
+                for (const [type, listener] of listeners) if (type === 'close') listener();
+            },
+            focus() {},
             select() {}, querySelector: selector => children[selector] ||= element(selector),
             cloneNode: () => element(tag),
         };
@@ -655,8 +663,9 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
     const fetch = async url => {
         const name = String(url).slice(site.length);
         if (name === 'versions.json') fetches++;
-        if (name === 'versions.json' && gate) await gate;
+        if (name === hold || (hold === 'pages.json' && name.endsWith('pages.json'))) await gate;
         if (name === 'versions.json' && failVersions-- > 0) return {ok: false};
+        if (name.endsWith('pages.json') && failPages) return {ok: false};
         const body = name === 'versions.json' ? rows :
             name.endsWith('pages.json') ? {pages: [{en: 'en/examples/end.html', ja: 'ja/examples/end.html'}]} : undefined;
         return {ok: body !== undefined, json: async () => body};
@@ -670,7 +679,8 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
     // Let the first fetch of versions.json settle, as it would before a reader acts.
     const settle = () => new Promise(resolve => setTimeout(resolve, 0));
     return {
-        events, dialog, release, fetches: () => fetches,
+        events, dialog, release, fetches: () => fetches, settle,
+        openSelector: () => find('version-select').onclick(),
         lang: created.find(el => el.hreflang)?.href,
         copy: async () => { await settle(); await find('copy-permalink').onclick(); return events.at(-1); },
         submit: ref => {
@@ -725,20 +735,43 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
         await typing.dialog.querySelector('input').oninput();
     }
     assert.equal(typing.fetches(), 1);
-    // Nothing opens once the reader has closed the selector.
-    const slow = page(end, {pathToRoot: '../', hold: true});
-    const submitted = slow.submit('abcdef0');
-    slow.dialog.open = false;
-    slow.release();
-    await submitted;
-    assert.deepEqual(slow.events, []);
+    // Opening the selector after a failure fetches versions.json again.
+    const reopened = page(end, {pathToRoot: '../', failVersions: 1});
+    await reopened.settle();
+    await reopened.openSelector();
+    assert.equal(reopened.fetches(), 2);
+    // Nothing opens once the reader has closed the selector or typed another
+    // ref while versions.json or pages.json loads, and a failure then does
+    // not reopen the selector.
+    for (const [hold, ref, failPages] of [['versions.json', 'abcdef0'], ['pages.json', 'v0.1.0'],
+                                          ['pages.json', 'v0.1.0', true]]) {
+        for (const act of ['close', 'type']) {
+            const slow = page(end, {pathToRoot: '../', hold, failPages});
+            await slow.settle();
+            const submitted = slow.submit(ref);
+            await slow.settle();
+            let typed;
+            if (act === 'close') slow.dialog.close();
+            else {
+                slow.dialog.querySelector('input').value = ref.slice(0, -1) + '2';
+                typed = slow.dialog.querySelector('input').oninput();
+            }
+            slow.release();
+            await Promise.all([submitted, typed]);
+            await slow.settle();
+            assert.deepEqual(slow.events, [], hold + ' ' + act);
+        }
+    }
     // The language switch finds the page named without .html, and nothing for
     // a name that only an object property has; the 404 page is no article.
     assert.equal(page(end, {pathToRoot: '../'}).lang, site + 'ja/examples/end.html');
     assert.equal(page(site + 'en/%63onstructor').lang, site + 'ja/?missing=page');
     assert.equal(await page(site + 'en/404').open('v0.1.0'), 'assign ' + site + 'v0.1.0/en/');
+    // A promise that never settles would end the process early with status 0.
+    console.log('all cases ran');
 })().catch(error => { console.log(error); process.exit(1); });
-"""], input=script, text=True, check=True)
+"""], input=script, text=True, check=True, capture_output=True)
+        self.assertIn("all cases ran", result.stdout)
 
     def test_local_server_serves_the_404_page_like_pages(self):
         import functools
