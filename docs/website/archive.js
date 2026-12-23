@@ -109,7 +109,14 @@
                     continue;
                 }
                 // An image is found by its file name, without query or fragment.
-                const image = url => diagrams[url.split(/[?#]/)[0].split('/').pop()];
+                const image = url => {
+                    const name = url.split(/[?#]/)[0].split('/').pop();
+                    try {
+                        return diagrams[decodeURIComponent(name)];
+                    } catch {
+                        return diagrams[name];
+                    }
+                };
                 if (name === 'srcset') {
                     const candidates = value.trim().split(/(?<=\d[wx]),\s*|,\s+/).map(candidate => {
                         const [url, ...rest] = candidate.trim().split(/\s+/);

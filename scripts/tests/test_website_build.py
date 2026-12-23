@@ -202,13 +202,13 @@ class TestWebsiteBuild(unittest.TestCase):
             self.assertEqual(assets, {"design/prime.png", "design/logo-w.png"})
             (root / "design/traffic graph.png").write_bytes(b"png")
             text = (
-                '<picture><source media="(width >= 600px)" srcset="../../design/logo-w.png 2x">'
+                '<picture><source media="(width >= 600px)" srcset="../../design/logo-w.png?crop=1,2 2x">'
                 '<img src="https://cdn.example.org/a.jpg?crop=12,24"></picture>\n'
                 '[<img src="../../design/traffic%20graph.png" width="100">](https://example.org)\n'
             )
             assets = set()
             rendered = build.transform_markdown(text, "docs/en/README.md", "intro.md", {}, links, src, assets)
-            self.assertIn('srcset="design/logo-w.png 2x"', rendered)
+            self.assertIn('srcset="design/logo-w.png?crop=1,2 2x"', rendered)
             self.assertIn('[<img src="design/traffic%20graph.png" width="100">](https://example.org)', rendered)
             self.assertEqual(assets, {"design/logo-w.png", "design/traffic graph.png"})
             for missing in ('<img src="../../design/missing.png">', "![x](../../design/missing.png)"):
@@ -225,6 +225,7 @@ class TestWebsiteBuild(unittest.TestCase):
             (site / "ja/design/traffic graph.png").write_bytes(b"png")
             (site / "ja/fine.html").write_text(
                 '<img src="design/prime.png?raw=true#x"><img src="design/traffic%20graph.png">'
+                '<img src="design/traffic graph.png">'
                 '<source media="(width >= 600px)" srcset="design/prime.png 2x, '
                 'https://cdn.example.org/a.jpg?crop=12,24 3x">')
             with mock.patch.object(build, "ROOT", Path(tmp)):
@@ -474,6 +475,9 @@ flowchart LR
         # A--oB is a circle arrow to B, not the start of an edge text.
         compact = "```mermaid\nflowchart LR\n    A--oB-->C\n```"
         self.assertFalse(parity.same_block(compact, compact.replace("--oB", "--xD")))
+        # A dotted text may start with o or x.
+        self.assertTrue(parity.same_block("```mermaid\nflowchart LR\n    A -.送信.-> B\n```",
+                                          "```mermaid\nflowchart LR\n    A -.outbound.-> B\n```"))
 
     def test_report_lists_japanese_left_in_english_mermaid(self):
         with tempfile.TemporaryDirectory() as tmp:

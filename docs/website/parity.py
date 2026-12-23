@@ -36,8 +36,10 @@ MERMAID_TEXT_RE = re.compile(
 )
 MERMAID_EDGE_TEXT_RE = re.compile(
     # The text may touch the arrows (A --text--> B), unless it starts with o
-    # or x: A--oB is a circle arrow to B, and A--xB a cross arrow.
-    r'(?<![-.=<])(<?(?:--|-\.|==))(?:\s+|(?![-.=>ox\s]))(?:(?!--|-\.|\.-|==)[^|"])+?\s*'
+    # or x after -- or ==: A--oB is a circle arrow to B, and A--xB a cross
+    # arrow. A dotted text (A -.out.-> B) may start with any letter.
+    r'(?<![-.=<])(<?(?:--|-\.|==))(?:\s+|(?<=-\.)(?![-.=>\s])|(?<![.])(?![-.=>ox\s]))'
+    r'(?:(?!--|-\.|\.-|==)[^|"])+?\s*'
     r'(-{2,}[->xo]|\.-+[>xo]?|={2,}[=>xo]|-{3,})'
 )
 MERMAID_ALIAS_RE = re.compile(r'^(\s*(?:participant|actor)\s+\S+\s+as)\b.*$')
