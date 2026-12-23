@@ -48,6 +48,7 @@ func (m *MapOperations) ReadMapUsage() ([]MapUsage, error) {
 		{"esi_map", m.objs.EsiMap},
 		{"ingress_vrf_map", m.objs.IngressVrfMap},
 		{"bd_irb_gw_map", m.objs.BdIrbGwMap},
+		{"svi_to_bd_map", m.objs.SviToBdMap},
 	}
 
 	out := make([]MapUsage, 0, len(targets)+1)

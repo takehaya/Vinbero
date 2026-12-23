@@ -48,6 +48,7 @@ type Server struct {
 	evpnES       EvpnEsHook                 // EVPN RT4 auto-advertise ES hook; nil when off
 	esReElectDF  func(esi [bpf.ESILen]byte) // applier DF re-election; nil when BGP is off
 	mupSrc       MupBindingReconciler       // MUP binding-state reconcile hook; nil when BGP is off
+	irbNeigh     IRBNeighborSyncer          // SVI permanent neighbor sync/clear hook; nil when BGP is off
 	evpnReplay   func()                     // EVPN loc-rib replay (import-surface widened); nil when BGP is off
 	tracked      TrackedReconciler          // writes tracked routes after the source locator is registered; nil when BGP is off
 	vpnReplay    func([]bgp.Family) error   // loc-rib replay (VPN import filter changed, EVPN after the source locator); nil when BGP is off
@@ -152,6 +153,7 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		s.srPolicyCtrl = srPolicyApplier
 		s.esReElectDF = srPolicyApplier.ReelectDF
 		s.mupSrc = srPolicyApplier
+		s.irbNeigh = srPolicyApplier
 		s.tracked = srPolicyApplier
 	}
 	s.buildReplayers()
@@ -505,6 +507,9 @@ func (s *Server) Setup() {
 	vrfServer.SetIRBOps(s.resMgr)
 	if s.neighWatcher != nil {
 		vrfServer.SetNeighWatcher(s.neighWatcher)
+	}
+	if s.irbNeigh != nil {
+		vrfServer.SetIRBNeighborSyncer(s.irbNeigh)
 	}
 	vrfServer.SetLogger(s.logger)
 	vrfServer.SetL2CircuitPorts(s.mapOps.HeadendL2Ports)

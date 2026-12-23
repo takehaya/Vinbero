@@ -3,13 +3,18 @@ package bpf
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
+	"os"
 	"runtime"
 	"testing"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 )
 
 func ipv4HeaderChecksum(hdr []byte) uint16 {
@@ -488,8 +493,8 @@ func TestSetIrbGatewaysAndReadMapUsage(t *testing.T) {
 	k1 := BdIrbGwKey{BdId: 100, Mac: [6]uint8{0x02, 0, 0, 0, 1, 0}}
 	k2 := BdIrbGwKey{BdId: 200, Mac: [6]uint8{0x02, 0, 0, 0, 2, 0}}
 	if err := h.mapOps.SetIrbGateways(map[BdIrbGwKey]BdIrbGwVal{
-		k1: {L3VrfId: 1, SviIfindex: 10},
-		k2: {L3VrfId: 1, SviIfindex: 20},
+		k1: {L3VrfId: 1, SviIfindex: 10, L3VrfIfindex: 99, Asymmetric: 1},
+		k2: {L3VrfId: 1, SviIfindex: 20, L3VrfIfindex: 99, Asymmetric: 0},
 	}); err != nil {
 		t.Fatalf("SetIrbGateways initial: %v", err)
 	}
@@ -497,22 +502,35 @@ func TestSetIrbGatewaysAndReadMapUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadMapUsage: %v", err)
 	}
-	found := false
+	foundGw, foundSvi := false, false
 	for _, u := range usages {
-		if u.Name == "bd_irb_gw_map" {
-			found = true
+		switch u.Name {
+		case "bd_irb_gw_map":
+			foundGw = true
 			if u.Entries != 2 {
 				t.Errorf("bd_irb_gw_map entries = %d, want 2", u.Entries)
 			}
+		case "svi_to_bd_map":
+			foundSvi = true
+			if u.Entries != 2 {
+				t.Errorf("svi_to_bd_map entries = %d, want 2", u.Entries)
+			}
 		}
 	}
-	if !found {
-		t.Fatal("bd_irb_gw_map missing from ReadMapUsage")
+	if !foundGw || !foundSvi {
+		t.Fatalf("ReadMapUsage missing IRB maps: bd_irb_gw_map=%v svi_to_bd_map=%v", foundGw, foundSvi)
+	}
+	svis, err := h.mapOps.ListSviToBd()
+	if err != nil {
+		t.Fatalf("ListSviToBd initial: %v", err)
+	}
+	if svis[10].BdId != 100 || svis[20].BdId != 200 {
+		t.Fatalf("svi_to_bd_map initial = %+v, want {10:100, 20:200}", svis)
 	}
 
-	// Replace with only k2 updated; k1 must be removed.
+	// Replace with only k2 updated (new SviIfindex=25); k1 and stale SVI keys 10, 20 must be removed.
 	if err := h.mapOps.SetIrbGateways(map[BdIrbGwKey]BdIrbGwVal{
-		k2: {L3VrfId: 2, SviIfindex: 25},
+		k2: {L3VrfId: 2, SviIfindex: 25, L3VrfIfindex: 101, Asymmetric: 1},
 	}); err != nil {
 		t.Fatalf("SetIrbGateways replace: %v", err)
 	}
@@ -520,8 +538,16 @@ func TestSetIrbGatewaysAndReadMapUsage(t *testing.T) {
 	if err := h.objs.BdIrbGwMap.Lookup(&k1, &val); err == nil {
 		t.Errorf("removed key k1 still present: %+v", val)
 	}
-	if err := h.objs.BdIrbGwMap.Lookup(&k2, &val); err != nil || val.L3VrfId != 2 || val.SviIfindex != 25 {
-		t.Errorf("updated key k2 = %+v (err=%v), want {L3VrfId:2 SviIfindex:25}", val, err)
+	wantK2 := BdIrbGwVal{L3VrfId: 2, SviIfindex: 25, L3VrfIfindex: 101, Asymmetric: 1}
+	if err := h.objs.BdIrbGwMap.Lookup(&k2, &val); err != nil || val != wantK2 {
+		t.Errorf("updated key k2 = %+v (err=%v), want %+v", val, err, wantK2)
+	}
+	svis, err = h.mapOps.ListSviToBd()
+	if err != nil {
+		t.Fatalf("ListSviToBd replace: %v", err)
+	}
+	if len(svis) != 1 || svis[25].BdId != 200 {
+		t.Errorf("svi_to_bd_map after replace = %+v, want {25:200}", svis)
 	}
 }
 
@@ -692,4 +718,466 @@ func BenchmarkXDPIRB_L2Paths(b *testing.B) {
 
 	b.Run("NonIRB_PolicyOff", func(b *testing.B) { runBench(b, false) })
 	b.Run("IRBEnabled_NonGWMAC", func(b *testing.B) { runBench(b, true) })
+}
+
+type asymIRBTestEnv struct {
+	h          *xdpTestHelper
+	vrfIdx     uint32
+	br100Idx   uint32
+	br200Idx   uint32
+	ingressIdx uint32
+	bd100GW    net.HardwareAddr
+	bd200GW    net.HardwareAddr
+	hostAMAC   net.HardwareAddr
+	hostBMAC   net.HardwareAddr
+	hostCMAC   net.HardwareAddr
+	hostDMAC   net.HardwareAddr
+	srcAddr    [16]byte
+	pe2Segs    [10][16]byte
+	rt5Segs    [10][16]byte
+}
+
+func setupAsymmetricIRBEnv(t *testing.T, vlanID uint16, l2Mode vinberov1.Srv6HeadendBehavior) *asymIRBTestEnv {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("needs root for netns and BPF")
+	}
+	runtime.LockOSThread()
+	origNS, err := netns.Get()
+	if err != nil {
+		runtime.UnlockOSThread()
+		t.Fatalf("netns.Get: %v", err)
+	}
+	testNS, err := netns.New()
+	if err != nil {
+		_ = origNS.Close()
+		runtime.UnlockOSThread()
+		t.Fatalf("netns.New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = netns.Set(origNS)
+		_ = origNS.Close()
+		_ = testNS.Close()
+		runtime.UnlockOSThread()
+	})
+
+	enableIPForwarding(t)
+
+	const vrfTable = 1200
+	vrfDev := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-asym"}, Table: vrfTable}
+	if err := netlink.LinkAdd(vrfDev); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skipf("kernel lacks vrf module: %v", err)
+		}
+		t.Fatalf("LinkAdd vrf-asym: %v", err)
+	}
+	if err := netlink.LinkSetUp(vrfDev); err != nil {
+		t.Fatalf("LinkSetUp vrf-asym: %v", err)
+	}
+	vrfLink, err := netlink.LinkByName("vrf-asym")
+	if err != nil {
+		t.Fatalf("LinkByName vrf-asym: %v", err)
+	}
+	// Close the VRF table with unreachable defaults just like netresource does
+	// so off-subnet EVPN RT5 prefixes return BPF_FIB_LKUP_RET_UNREACHABLE.
+	for _, r := range []*netlink.Route{
+		{
+			Table:  vrfTable,
+			Type:   unix.RTN_UNREACHABLE,
+			Family: netlink.FAMILY_V4,
+			Dst:    &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+		},
+		{
+			Table:  vrfTable,
+			Type:   unix.RTN_UNREACHABLE,
+			Family: netlink.FAMILY_V6,
+			Dst:    &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
+		},
+	} {
+		if err := netlink.RouteAdd(r); err != nil {
+			t.Fatalf("RouteAdd unreachable default (family=%d): %v", r.Family, err)
+		}
+	}
+
+	bd100GW := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x00}
+	bd200GW := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x02, 0x00}
+	hostAMAC := net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x10}
+	hostBMAC := net.HardwareAddr{0x02, 0xbb, 0x00, 0x00, 0x00, 0x20}
+	hostCMAC := net.HardwareAddr{0x02, 0xcc, 0x00, 0x00, 0x00, 0x30}
+	hostDMAC := net.HardwareAddr{0x02, 0xdd, 0x00, 0x00, 0x00, 0x40}
+
+	makeSVI := func(name string, mac net.HardwareAddr, v4, v6 string) netlink.Link {
+		t.Helper()
+		br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: name}}
+		if err := netlink.LinkAdd(br); err != nil {
+			t.Fatalf("LinkAdd %s: %v", name, err)
+		}
+		if err := netlink.LinkSetHardwareAddr(br, mac); err != nil {
+			t.Fatalf("LinkSetHardwareAddr %s: %v", name, err)
+		}
+		if err := netlink.LinkSetMaster(br, vrfLink); err != nil {
+			t.Fatalf("LinkSetMaster %s: %v", name, err)
+		}
+		if err := netlink.LinkSetUp(br); err != nil {
+			t.Fatalf("LinkSetUp %s: %v", name, err)
+		}
+		for _, cidr := range []string{v4, v6} {
+			a, err := netlink.ParseAddr(cidr)
+			if err != nil {
+				t.Fatalf("ParseAddr(%s): %v", cidr, err)
+			}
+			if a.IP.To4() == nil {
+				a.Flags = unix.IFA_F_NODAD
+			}
+			if err := netlink.AddrAdd(br, a); err != nil {
+				t.Fatalf("AddrAdd(%s, %s): %v", name, cidr, err)
+			}
+		}
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatalf("LinkByName %s: %v", name, err)
+		}
+		return l
+	}
+	br100 := makeSVI("br100", bd100GW, "10.10.0.1/24", "2001:db8:10::1/64")
+	br200 := makeSVI("br200", bd200GW, "10.20.0.1/24", "2001:db8:20::1/64")
+
+	// Non-SVI L3 WAN interface enslaved to vrf-asym (absent from svi_to_bd_map).
+	wan := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "wan0", HardwareAddr: net.HardwareAddr{0x02, 0x30, 0, 0, 0, 1}}}
+	if err := netlink.LinkAdd(wan); err != nil {
+		t.Fatalf("LinkAdd wan0: %v", err)
+	}
+	if err := netlink.LinkSetMaster(wan, vrfLink); err != nil {
+		t.Fatalf("LinkSetMaster wan0: %v", err)
+	}
+	if err := netlink.LinkSetUp(wan); err != nil {
+		t.Fatalf("LinkSetUp wan0: %v", err)
+	}
+	wanAddr, _ := netlink.ParseAddr("10.30.0.1/24")
+	if err := netlink.AddrAdd(wan, wanAddr); err != nil {
+		t.Fatalf("AddrAdd wan0: %v", err)
+	}
+	if err := netlink.NeighSet(&netlink.Neigh{
+		LinkIndex: wan.Attrs().Index, Family: unix.AF_INET, State: netlink.NUD_PERMANENT,
+		IP: net.ParseIP("10.30.0.10").To4(), HardwareAddr: net.HardwareAddr{0x02, 0x30, 0, 0, 0, 0x10},
+	}); err != nil {
+		t.Fatalf("NeighSet wan0: %v", err)
+	}
+
+	// Remote/local/unknown-FDB neighbors on br200. (10.20.0.55 deliberately absent -> NO_NEIGH.)
+	for _, nb := range []struct {
+		ip  string
+		mac net.HardwareAddr
+	}{
+		{"10.20.0.20", hostBMAC},
+		{"2001:db8:20::20", hostBMAC},
+		{"10.20.0.30", hostCMAC},
+		{"10.20.0.40", hostDMAC},
+	} {
+		parsed := net.ParseIP(nb.ip)
+		af := unix.AF_INET6
+		if v4 := parsed.To4(); v4 != nil {
+			parsed = v4
+			af = unix.AF_INET
+		}
+		if err := netlink.NeighSet(&netlink.Neigh{
+			LinkIndex: br200.Attrs().Index, Family: af,
+			State: netlink.NUD_PERMANENT, Flags: netlink.NTF_EXT_LEARNED,
+			IP: parsed, HardwareAddr: nb.mac,
+		}); err != nil {
+			t.Fatalf("NeighSet br200 %s: %v", nb.ip, err)
+		}
+	}
+
+	// Underlay interface in main table so H.Encaps.L2 / H.Encaps.L2.Red / H.Encaps redirect cleanly.
+	ul := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ul0", HardwareAddr: net.HardwareAddr{0x02, 0xee, 0, 0, 0, 1}}}
+	if err := netlink.LinkAdd(ul); err != nil {
+		t.Fatalf("LinkAdd ul0: %v", err)
+	}
+	if err := netlink.LinkSetUp(ul); err != nil {
+		t.Fatalf("LinkSetUp ul0: %v", err)
+	}
+	ulAddr, _ := netlink.ParseAddr("fc00:1::1/64")
+	ulAddr.Flags = unix.IFA_F_NODAD
+	if err := netlink.AddrAdd(ul, ulAddr); err != nil {
+		t.Fatalf("AddrAdd ul0: %v", err)
+	}
+	if err := netlink.NeighSet(&netlink.Neigh{
+		LinkIndex: ul.Attrs().Index, Family: unix.AF_INET6, State: netlink.NUD_PERMANENT,
+		IP: net.ParseIP("fc00:1::2"), HardwareAddr: net.HardwareAddr{0x02, 0xee, 0, 0, 0, 2},
+	}); err != nil {
+		t.Fatalf("NeighSet ul0: %v", err)
+	}
+	_, ulDst, _ := net.ParseCIDR("fc00:2::/48")
+	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: ul.Attrs().Index, Dst: ulDst, Gw: net.ParseIP("fc00:1::2")}); err != nil {
+		t.Fatalf("RouteAdd ul0: %v", err)
+	}
+
+	ing := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ing0", HardwareAddr: net.HardwareAddr{0x02, 0x11, 0, 0, 0, 1}}}
+	if err := netlink.LinkAdd(ing); err != nil {
+		t.Fatalf("LinkAdd ing0: %v", err)
+	}
+	if err := netlink.LinkSetUp(ing); err != nil {
+		t.Fatalf("LinkSetUp ing0: %v", err)
+	}
+	ingLink, err := netlink.LinkByName("ing0")
+	if err != nil {
+		t.Fatalf("LinkByName ing0: %v", err)
+	}
+
+	h := newXDPTestHelperWithStats(t)
+	srcAddr, _ := ParseIPv6("fc00:1::1")
+	pe2Segs, pe2Num, _ := ParseSegments([]string{"fc00:2::200"})
+	rt5Segs, rt5Num, _ := ParseSegments([]string{"fc00:2::300"})
+	l2Segs, l2Num, _ := ParseSegments([]string{"fc00:2::100"})
+
+	const (
+		bd100   = uint16(100)
+		bd200   = uint16(200)
+		l3VRFID = uint32(7)
+		peerIdx = uint16(64)
+	)
+	ingIdx := uint32(ingLink.Attrs().Index)
+	h.createHeadendL2Entry(ingIdx, vlanID, srcAddr, l2Segs, l2Num, bd100)
+
+	var gw100Key, gw200Key BdIrbGwKey
+	gw100Key.BdId = bd100
+	copy(gw100Key.Mac[:], bd100GW)
+	gw200Key.BdId = bd200
+	copy(gw200Key.Mac[:], bd200GW)
+	if err := h.mapOps.SetIrbGateways(map[BdIrbGwKey]BdIrbGwVal{
+		gw100Key: {L3VrfId: l3VRFID, SviIfindex: uint32(br100.Attrs().Index), L3VrfIfindex: uint32(vrfLink.Attrs().Index), Asymmetric: 1},
+		gw200Key: {L3VrfId: l3VRFID, SviIfindex: uint32(br200.Attrs().Index), L3VrfIfindex: uint32(vrfLink.Attrs().Index), Asymmetric: 1},
+	}); err != nil {
+		t.Fatalf("SetIrbGateways: %v", err)
+	}
+	if err := h.mapOps.SetIrbPolicy(true); err != nil {
+		t.Fatalf("SetIrbPolicy: %v", err)
+	}
+
+	if err := h.mapOps.CreateBdPeer(bd200, peerIdx, &HeadendEntry{
+		Mode: uint8(l2Mode), NumSegments: pe2Num,
+		SrcAddr: srcAddr, Segments: pe2Segs, BdId: bd200, FloodExclude: 1,
+	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+		t.Fatalf("CreateBdPeer(bd200): %v", err)
+	}
+	if err := h.mapOps.CreateFdb(bd200, hostBMAC, &FdbEntry{IsRemote: 1, PeerIndex: peerIdx, BdId: bd200}); err != nil {
+		t.Fatalf("CreateFdb(hostB remote): %v", err)
+	}
+	if err := h.mapOps.CreateFdb(bd200, hostCMAC, &FdbEntry{IsRemote: 0, Oif: ingIdx, BdId: bd200}); err != nil {
+		t.Fatalf("CreateFdb(hostC local): %v", err)
+	}
+
+	h.headendVRFs = []uint32{l3VRFID}
+	h.createHeadendEntry("10.99.0.0/24", srcAddr, [16]byte{}, rt5Segs, rt5Num, true)
+	h.createHeadendEntry("2001:db8:99::/64", srcAddr, [16]byte{}, rt5Segs, rt5Num, false)
+
+	return &asymIRBTestEnv{
+		h:          h,
+		vrfIdx:     uint32(vrfLink.Attrs().Index),
+		br100Idx:   uint32(br100.Attrs().Index),
+		br200Idx:   uint32(br200.Attrs().Index),
+		ingressIdx: ingIdx,
+		bd100GW:    bd100GW,
+		bd200GW:    bd200GW,
+		hostAMAC:   hostAMAC,
+		hostBMAC:   hostBMAC,
+		hostCMAC:   hostCMAC,
+		hostDMAC:   hostDMAC,
+		srcAddr:    srcAddr,
+		pe2Segs:    pe2Segs,
+		rt5Segs:    rt5Segs,
+	}
+}
+
+func TestXDPAsymmetricIRB_RemoteEncapUntaggedAndVLAN(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		vlanID  uint16
+		l2Mode  vinberov1.Srv6HeadendBehavior
+		reduced bool
+	}{
+		{name: "untagged H.Encaps.L2", vlanID: 0, l2Mode: vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2},
+		{name: "untagged H.Encaps.L2.Red", vlanID: 0, l2Mode: vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED, reduced: true},
+		{name: "802.1Q VLAN H.Encaps.L2", vlanID: 100, l2Mode: vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2},
+		{name: "802.1Q VLAN H.Encaps.L2.Red", vlanID: 100, l2Mode: vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED, reduced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := setupAsymmetricIRBEnv(t, tc.vlanID, tc.l2Mode)
+			innerEthOff := ethHeaderLen + ipv6HeaderLen + srhBaseLen + ipv6AddrLen
+			if tc.reduced {
+				innerEthOff = ethHeaderLen + ipv6HeaderLen
+			}
+
+			// IPv4: HostA (BD100) -> BD100_GW -> VRF FIB -> br200 (BD200) -> remote HostB on PE2.
+			pkt4 := buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, tc.vlanID, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.20"), 64, 0x1234)
+			ret, out := env.h.runOnIfindex(pkt4, env.ingressIdx)
+			if ret != XDP_REDIRECT {
+				t.Fatalf("IPv4 Asymmetric IRB: ret=%d, want XDP_REDIRECT", ret)
+			}
+			verifyEtherType(t, out, 0x86DD)
+			if tc.reduced {
+				verifyOuterIPv6HeaderWithNextHdr(t, out, env.srcAddr, env.pe2Segs[0], 143)
+			} else {
+				verifyOuterIPv6Header(t, out, env.srcAddr, env.pe2Segs[0])
+				verifySRHStructure(t, out, 1, [][16]byte{env.pe2Segs[0]})
+			}
+			if gotDMAC := net.HardwareAddr(out[innerEthOff : innerEthOff+6]); !bytes.Equal(gotDMAC, env.hostBMAC) {
+				t.Errorf("inner DMAC = %s, want HostB %s", gotDMAC, env.hostBMAC)
+			}
+			if gotSMAC := net.HardwareAddr(out[innerEthOff+6 : innerEthOff+12]); !bytes.Equal(gotSMAC, env.bd200GW) {
+				t.Errorf("inner SMAC = %s, want BD200 GW %s", gotSMAC, env.bd200GW)
+			}
+			if et := binary.BigEndian.Uint16(out[innerEthOff+12 : innerEthOff+14]); et != 0x0800 {
+				t.Fatalf("inner EtherType = 0x%04x, want 0x0800 (802.1Q stripped)", et)
+			}
+			ip4Off := innerEthOff + ethHeaderLen
+			if out[ip4Off]>>4 != 4 {
+				t.Fatalf("inner IPv4 version = %d, want 4", out[ip4Off]>>4)
+			}
+			if gotTTL := out[ip4Off+8]; gotTTL != 63 {
+				t.Errorf("inner IPv4 TTL = %d, want 63", gotTTL)
+			}
+			if res := ipv4HeaderChecksum(out[ip4Off : ip4Off+ipv4HeaderLen]); res != 0 {
+				t.Errorf("inner IPv4 checksum residual = 0x%04x, want 0", res)
+			}
+
+			// Source MAC must have been learned in BD100 fdb_map.
+			if fdb, err := env.h.mapOps.GetFdb(100, env.hostAMAC); err != nil || fdb.IsRemote != 0 || fdb.Oif != env.ingressIdx {
+				t.Errorf("BD100 source MAC learn mismatch: err=%v fdb=%+v", err, fdb)
+			}
+
+			// IPv6: HostA (BD100) -> BD100_GW -> VRF FIB -> br200 (BD200) -> remote HostB on PE2.
+			pkt6 := buildIRBEthIPv6(t, env.hostAMAC, env.bd100GW, tc.vlanID, net.ParseIP("2001:db8:10::10"), net.ParseIP("2001:db8:20::20"), 64)
+			ret, out = env.h.runOnIfindex(pkt6, env.ingressIdx)
+			if ret != XDP_REDIRECT {
+				t.Fatalf("IPv6 Asymmetric IRB: ret=%d, want XDP_REDIRECT", ret)
+			}
+			if tc.reduced {
+				verifyOuterIPv6HeaderWithNextHdr(t, out, env.srcAddr, env.pe2Segs[0], 143)
+			} else {
+				verifyOuterIPv6Header(t, out, env.srcAddr, env.pe2Segs[0])
+			}
+			if gotDMAC := net.HardwareAddr(out[innerEthOff : innerEthOff+6]); !bytes.Equal(gotDMAC, env.hostBMAC) {
+				t.Errorf("IPv6 inner DMAC = %s, want %s", gotDMAC, env.hostBMAC)
+			}
+			if gotSMAC := net.HardwareAddr(out[innerEthOff+6 : innerEthOff+12]); !bytes.Equal(gotSMAC, env.bd200GW) {
+				t.Errorf("IPv6 inner SMAC = %s, want %s", gotSMAC, env.bd200GW)
+			}
+			if et := binary.BigEndian.Uint16(out[innerEthOff+12 : innerEthOff+14]); et != 0x86DD {
+				t.Fatalf("IPv6 inner EtherType = 0x%04x, want 0x86DD (802.1Q stripped)", et)
+			}
+			ip6Off := innerEthOff + ethHeaderLen
+			if out[ip6Off]>>4 != 6 {
+				t.Fatalf("inner IPv6 version = %d, want 6", out[ip6Off]>>4)
+			}
+			if gotHL := out[ip6Off+7]; gotHL != 63 {
+				t.Errorf("inner IPv6 HopLimit = %d, want 63", gotHL)
+			}
+		})
+	}
+}
+
+func TestXDPAsymmetricIRB_TTLExpiredDrops(t *testing.T) {
+	env := setupAsymmetricIRBEnv(t, 100, vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+
+	for _, ttl := range []uint8{0, 1} {
+		before := readStatPackets(t, env.h)["HOP_LIMIT_DROP"]
+		pkt4 := buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.20"), ttl, 1)
+		if ret, _ := env.h.runOnIfindex(pkt4, env.ingressIdx); ret != XDP_DROP {
+			t.Fatalf("IPv4 TTL=%d Asymmetric IRB: ret=%d, want XDP_DROP", ttl, ret)
+		}
+		if after := readStatPackets(t, env.h)["HOP_LIMIT_DROP"]; after != before+1 {
+			t.Errorf("IPv4 TTL=%d: HOP_LIMIT_DROP=%d, want %d", ttl, after, before+1)
+		}
+
+		before = readStatPackets(t, env.h)["HOP_LIMIT_DROP"]
+		pkt6 := buildIRBEthIPv6(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("2001:db8:10::10"), net.ParseIP("2001:db8:20::20"), ttl)
+		if ret, _ := env.h.runOnIfindex(pkt6, env.ingressIdx); ret != XDP_DROP {
+			t.Fatalf("IPv6 HopLimit=%d Asymmetric IRB: ret=%d, want XDP_DROP", ttl, ret)
+		}
+		if after := readStatPackets(t, env.h)["HOP_LIMIT_DROP"]; after != before+1 {
+			t.Errorf("IPv6 HopLimit=%d: HOP_LIMIT_DROP=%d, want %d", ttl, after, before+1)
+		}
+	}
+}
+
+func TestXDPAsymmetricIRB_PassUnmodified(t *testing.T) {
+	env := setupAsymmetricIRBEnv(t, 100, vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+
+	cases := []struct {
+		name string
+		pkt  []byte
+	}{
+		{
+			name: "NO_NEIGH on BD200",
+			pkt:  buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.55"), 64, 1),
+		},
+		{
+			name: "Anycast GW own IPv4 (NOT_FWDED)",
+			pkt:  buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.10.0.1"), 1, 2),
+		},
+		{
+			name: "Anycast GW own IPv6 (NOT_FWDED)",
+			pkt:  buildIRBEthIPv6(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("2001:db8:10::10"), net.ParseIP("2001:db8:10::1"), 1),
+		},
+		{
+			name: "Local host on BD200 (!is_remote)",
+			pkt:  buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.30"), 64, 3),
+		},
+		{
+			name: "Unknown FDB on BD200",
+			pkt:  buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.40"), 64, 4),
+		},
+		{
+			name: "Non-IP unicast ARP to GW MAC",
+			pkt:  buildIRBArp(t, env.hostAMAC, env.bd100GW, 100),
+		},
+		{
+			name: "Non-SVI L3 interface miss in headend_v4_map",
+			pkt:  buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.30.0.10"), 64, 5),
+		},
+	}
+	for _, tc := range cases {
+		ret, out := env.h.runOnIfindex(tc.pkt, env.ingressIdx)
+		if ret != XDP_PASS {
+			t.Fatalf("%s: ret=%d, want XDP_PASS", tc.name, ret)
+		}
+		if !bytes.Equal(out[:len(tc.pkt)], tc.pkt) {
+			t.Fatalf("%s: frame was modified on XDP_PASS (802.1Q/MAC/TTL must stay untouched)", tc.name)
+		}
+	}
+}
+
+func TestXDPAsymmetricIRB_OffSubnetRT5Fallthrough(t *testing.T) {
+	env := setupAsymmetricIRBEnv(t, 100, vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+	innerOff := ethHeaderLen + ipv6HeaderLen + srhBaseLen + ipv6AddrLen
+
+	// Off-subnet IPv4 EVPN RT5 prefix: kernel VRF FIB returns UNREACHABLE ->
+	// Asymmetric IRB falls through to L2_RESULT_IRB_ROUTE -> process_l3 -> H.Encaps!
+	pkt4 := buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.99.0.5"), 64, 9)
+	ret, out := env.h.runOnIfindex(pkt4, env.ingressIdx)
+	if ret != XDP_REDIRECT {
+		t.Fatalf("IPv4 RT5 fallthrough: ret=%d, want XDP_REDIRECT", ret)
+	}
+	verifyEtherType(t, out, 0x86DD)
+	verifyOuterIPv6Header(t, out, env.srcAddr, env.rt5Segs[0])
+	verifySRHStructure(t, out, 1, [][16]byte{env.rt5Segs[0]})
+	if out[innerOff]>>4 != 4 || out[innerOff+8] != 63 {
+		t.Errorf("IPv4 RT5 inner header version=%d ttl=%d, want v4 ttl=63", out[innerOff]>>4, out[innerOff+8])
+	}
+	if res := ipv4HeaderChecksum(out[innerOff : innerOff+ipv4HeaderLen]); res != 0 {
+		t.Errorf("IPv4 RT5 inner checksum residual = 0x%04x, want 0", res)
+	}
+
+	// Off-subnet IPv6 EVPN RT5 prefix.
+	pkt6 := buildIRBEthIPv6(t, env.hostAMAC, env.bd100GW, 100, net.ParseIP("2001:db8:10::10"), net.ParseIP("2001:db8:99::5"), 64)
+	ret, out = env.h.runOnIfindex(pkt6, env.ingressIdx)
+	if ret != XDP_REDIRECT {
+		t.Fatalf("IPv6 RT5 fallthrough: ret=%d, want XDP_REDIRECT", ret)
+	}
+	verifyOuterIPv6Header(t, out, env.srcAddr, env.rt5Segs[0])
+	if out[innerOff]>>4 != 6 || out[innerOff+7] != 63 {
+		t.Errorf("IPv6 RT5 inner header version=%d hl=%d, want v6 hl=63", out[innerOff]>>4, out[innerOff+7])
+	}
 }

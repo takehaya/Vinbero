@@ -1523,7 +1523,7 @@ func (m *Manager) Reconcile(resolve func(string) (uint32, error), prog Programme
 func (m *Manager) ReconcileLater(resolve func(string) (uint32, error), prog Programmer) (saved func() error, err error) {
 	done := func() error { return nil }
 	snaps, pol := m.reconcileSnapshot()
-	gws, err := m.irbGatewaysSnapshot()
+	gws, err := m.irbGatewaysSnapshot(resolve)
 	if err != nil {
 		return done, err
 	}

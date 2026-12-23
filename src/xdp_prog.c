@@ -41,6 +41,7 @@ char _license[] SEC("license") = "GPL";
 #include "core/xdp_tailcall_macros.h"
 #include "endpoint/tailcall_endpoint.c"
 #include "headend/tailcall_headend.c"
+#include "l2vpn/irb_xdp.h"
 #include "dispatch/srv6_dispatch.c"
 #include "headend/srv6_encaps_l2.h"
 #include "headend/tailcall_headend_l2.c"

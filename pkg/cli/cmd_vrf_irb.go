@@ -12,13 +12,15 @@ import (
 func vrfIrbAttachCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "irb-attach",
-		Usage: "Attach Symmetric EVPN IRB to a VRF's bridge facet (Anycast Gateway SVI)",
+		Usage: "Attach EVPN IRB to a VRF's bridge facet (Anycast Gateway SVI)",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "vrf", Required: true, Usage: "EVI VRF name carrying the bridge facet"},
 			&cli.StringFlag{Name: "l3-vrf", Usage: "Target L3 VRF name (defaults to --vrf when omitted)"},
 			&cli.StringFlag{Name: "anycast-mac", Required: true, Usage: "Anycast Gateway MAC (48-bit unicast)"},
 			&cli.StringFlag{Name: "anycast-ipv4", Usage: "Anycast Gateway IPv4 CIDR (e.g. 10.10.0.1/24)"},
 			&cli.StringFlag{Name: "anycast-ipv6", Usage: "Anycast Gateway IPv6 CIDR (e.g. 2001:db8:10::1/64)"},
+			&cli.StringFlag{Name: "mode", Usage: "IRB forwarding mode: symmetric (default) or asymmetric"},
+			&cli.BoolFlag{Name: "arp-nd-suppression", Usage: "Populate SVI NUD_PERMANENT neighbors from remote RT2 MAC+IP (always effective in asymmetric mode)"},
 		},
 		Action: func(c *cli.Context) error {
 			clients := clientsFromContext(c)
@@ -26,10 +28,12 @@ func vrfIrbAttachCommand() *cli.Command {
 				connect.NewRequest(&v1.VrfIrbAttachRequest{
 					VrfName: c.String("vrf"),
 					Irb: &v1.VrfIrb{
-						L3Vrf:       c.String("l3-vrf"),
-						AnycastMac:  c.String("anycast-mac"),
-						AnycastIpv4: c.String("anycast-ipv4"),
-						AnycastIpv6: c.String("anycast-ipv6"),
+						L3Vrf:            c.String("l3-vrf"),
+						AnycastMac:       c.String("anycast-mac"),
+						AnycastIpv4:      c.String("anycast-ipv4"),
+						AnycastIpv6:      c.String("anycast-ipv6"),
+						Mode:             c.String("mode"),
+						ArpNdSuppression: c.Bool("arp-nd-suppression"),
 					},
 				}))
 			if err != nil {
@@ -40,8 +44,12 @@ func vrfIrbAttachCommand() *cli.Command {
 			}
 			v := resp.Msg.GetVrf()
 			irb := v.GetIrb()
-			fmt.Printf("vrf %s: irb attached (l3_vrf=%s anycast_mac=%s)\n",
-				v.GetName(), irb.GetL3Vrf(), irb.GetAnycastMac())
+			mode := irb.GetMode()
+			if mode == "" {
+				mode = "symmetric"
+			}
+			fmt.Printf("vrf %s: irb attached (l3_vrf=%s mode=%s arp_nd_suppression=%v anycast_mac=%s)\n",
+				v.GetName(), irb.GetL3Vrf(), mode, irb.GetArpNdSuppression(), irb.GetAnycastMac())
 			return nil
 		},
 	}
@@ -70,7 +78,7 @@ func vrfIrbDetachCommand() *cli.Command {
 func vrfIrbListCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "irb-list",
-		Usage: "List attached Symmetric EVPN IRB gateways",
+		Usage: "List attached EVPN IRB gateways",
 		Action: func(c *cli.Context) error {
 			clients := clientsFromContext(c)
 			resp, err := clients.Vrf.VrfIrbList(context.Background(),
@@ -81,7 +89,7 @@ func vrfIrbListCommand() *cli.Command {
 			if useJSON(c) {
 				return printJSON(resp.Msg.GetIrbs())
 			}
-			headers := []string{"VRF", "BRIDGE", "BD_ID", "L3_VRF", "L3_VRF_ID", "ANYCAST_MAC", "ANYCAST_IPV4", "ANYCAST_IPV6"}
+			headers := []string{"VRF", "BRIDGE", "BD_ID", "L3_VRF", "L3_VRF_ID", "MODE", "ARP_ND_SUPP", "ANYCAST_MAC", "ANYCAST_IPV4", "ANYCAST_IPV6"}
 			var rows [][]string
 			for _, e := range resp.Msg.GetIrbs() {
 				irb := e.GetIrb()
@@ -93,12 +101,18 @@ func vrfIrbListCommand() *cli.Command {
 				if v6 == "" {
 					v6 = "-"
 				}
+				mode := irb.GetMode()
+				if mode == "" {
+					mode = "symmetric"
+				}
 				rows = append(rows, []string{
 					e.GetVrfName(),
 					e.GetBridgeName(),
 					fmt.Sprintf("%d", e.GetBdId()),
 					irb.GetL3Vrf(),
 					fmt.Sprintf("%d", e.GetL3VrfId()),
+					mode,
+					fmt.Sprintf("%v", irb.GetArpNdSuppression()),
 					irb.GetAnycastMac(),
 					v4,
 					v6,

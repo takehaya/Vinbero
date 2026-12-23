@@ -247,6 +247,11 @@ type evpnTable struct {
 	// routePending holds the RT2s and RT3s a write failed for, for the next
 	// ReconcileTracked to sync again.
 	routePending map[evpnRouteKey]struct{}
+	// SVI permanent remote neighbor state for Asymmetric IRB & ARP/ND
+	// suppression, guarded by evpnMu.
+	irbNeighContribs map[irbNeighDPKey]map[evpnFdbKey]struct{}
+	irbNeigh         map[irbNeighDPKey]irbNeighInstalled
+	irbNeighPending  map[irbNeighDPKey]struct{}
 	// writeFailed records that a write of tracked EVPN state (a segment, a
 	// route in routePending or the removal of a bd_peer) failed while evpnMu was held; see Applier.flushTrackedFailure.
 	writeFailed bool
@@ -278,7 +283,10 @@ func newEVPNTable() *evpnTable {
 		esWithdrawn: make(map[esMemberKey]struct{}),
 		esPending:   make(map[esDestKey]struct{}),
 
-		routePending: make(map[evpnRouteKey]struct{}),
+		routePending:     make(map[evpnRouteKey]struct{}),
+		irbNeighContribs: make(map[irbNeighDPKey]map[evpnFdbKey]struct{}),
+		irbNeigh:         make(map[irbNeighDPKey]irbNeighInstalled),
+		irbNeighPending:  make(map[irbNeighDPKey]struct{}),
 	}
 }
 
@@ -454,6 +462,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	if a.claimMac(fk, st) == esFailed {
 		return esFailed
 	}
+	a.reconcileIRBNeighForEntryLocked(fk, st)
 	return out
 }
 
@@ -518,6 +527,7 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 		a.evpn.macContribs[mk] = make(map[evpnFdbKey]struct{})
 	}
 	a.evpn.macContribs[mk][fk] = struct{}{}
+	a.addIRBNeighContribLocked(fk, st)
 	a.logger.Info("EVPN MAC installed",
 		zap.String("mac", fk.mac), zap.Uint16("bd_id", st.bdID), zap.String("sid", st.peer.sid))
 	return true
@@ -790,17 +800,21 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 		if !a.handOffMac(fk, mk, st.mac) {
 			// The FDB entry is still there. Keep the ledgers so the tracked
 			// pass can find it; dropping them here would orphan the map entry
-			// and the peer reference it holds.
+			// and the peer reference it holds. Reconcile the SVI neighbor now
+			// since fk is no longer backed by a live path.
+			a.reconcileIRBNeighForEntryLocked(fk, st)
 			return false
 		}
 	case !written:
 		// There is no entry: it was fk's to write, and the write waits for a
 		// retry that fk's withdrawal ends. The latest of the others writes it.
 		if heir, heirSt, ok := a.survivingContrib(mk, fk); ok && !a.installEVPNFdb(heir, heirSt) {
+			a.reconcileIRBNeighForEntryLocked(fk, st)
 			return false
 		}
 	}
 	a.forgetEVPNMac(fk, st)
+	a.reconcileIRBNeighForEntryLocked(fk, st)
 	return true
 }
 
@@ -832,6 +846,7 @@ func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 		}
 	}
 	a.unindexMACByES(fk, st)
+	a.removeIRBNeighContribLocked(fk, st)
 	a.releaseEVPNPeer(a.evpn.peers, st.peer)
 }
 
@@ -1076,6 +1091,7 @@ func (a *Applier) retryEVPNRoutes() int {
 			}
 		}
 	}
+	failed += a.retryIRBNeighborsLocked()
 	return failed
 }
 

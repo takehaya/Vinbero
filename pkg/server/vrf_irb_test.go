@@ -25,11 +25,11 @@ type fakeIRBOps struct {
 	tornDown     []string
 }
 
-func (f *fakeIRBOps) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF string) error {
+func (f *fakeIRBOps) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
 	if f.configureErr != nil {
 		return f.configureErr
 	}
-	f.configured = append(f.configured, bridgeName+":"+l3VRFName+":"+anycastMAC+":"+anycastIPv4+":"+anycastIPv6)
+	f.configured = append(f.configured, bridgeName+":"+l3VRFName+":"+anycastMAC+":"+anycastIPv4+":"+anycastIPv6+":"+mode)
 	return nil
 }
 
@@ -437,5 +437,135 @@ func TestVrfBgpBind_FirstEVIBindPassesFallbackLocatorToIRB(t *testing.T) {
 	}
 	if len(l3Prov.ensured) == 0 || l3Prov.ensured[len(l3Prov.ensured)-1] != "tenant-a" {
 		t.Fatalf("refused L3 re-bind did not resync referencing IRB EVIs: ensured=%v", l3Prov.ensured)
+	}
+}
+
+type fakeIRBNeighSyncer struct {
+	synced  []uint16
+	cleared []struct {
+		bdID       uint16
+		sviIfindex int
+	}
+}
+
+func (f *fakeIRBNeighSyncer) SyncIRBNeighborsForBD(bdID uint16) {
+	f.synced = append(f.synced, bdID)
+}
+
+func (f *fakeIRBNeighSyncer) ClearIRBNeighborsForBD(bdID uint16, sviIfindex int) {
+	f.cleared = append(f.cleared, struct {
+		bdID       uint16
+		sviIfindex int
+	}{bdID, sviIfindex})
+}
+
+func TestVrfServer_IRBAsymmetricAndSuppressionLifecycle(t *testing.T) {
+	vrfBgpMgr := vrfbgp.NewManager()
+	mgr := vrfBgpMgr.VRF()
+	prog := &fakeProgrammer{}
+	irbs := &fakeIRBOps{}
+	var events []string
+	bridges := &fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events}
+	neigh := &fakeNeighReg{}
+	l3Prov := &fakeL3Provider{
+		infoByVRF: map[string]export.L3IRBExportInfo{
+			"tenant-a": {V4SID: netip.MustParseAddr("fd00:1:1:100::"), L3ExportRTs: []string{"65000:200"}, Ready: true},
+		},
+	}
+	evpnExp := &fakeEvpnIRBExporter{}
+	coord := NewEvpnCoordinator(evpnExp, func(name string) (vrf.Bridge, bool) {
+		v, ok := mgr.Get(name)
+		if !ok || v.Bridge == nil {
+			return vrf.Bridge{}, false
+		}
+		return *v.Bridge, true
+	}, func(int) error { return nil }, zap.NewNop())
+	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, neigh)
+
+	replays := 0
+	neighSync := &fakeIRBNeighSyncer{}
+	vrfSrv := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, func() { replays++ }, nil, nil)
+	vrfSrv.SetIRBOps(irbs)
+	vrfSrv.SetNeighWatcher(neigh)
+	vrfSrv.SetIRBNeighborSyncer(neighSync)
+	ctx := context.Background()
+
+	_, _ = vrfSrv.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}}}))
+	_, _ = vrfSrv.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100}}))
+	_ = vrfBgpMgr.Bind(vrfbgp.Binding{
+		VRFName: "evi-100",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
+		},
+	})
+
+	// 1. Attach Symmetric IRB first (ensures L3 SIDs, no SVI neighbor sync).
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24"},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach(symmetric): %v", err)
+	}
+	if len(l3Prov.ensured) != 1 || len(neighSync.synced) != 0 || replays != 0 {
+		t.Fatalf("symmetric attach side effects: ensured=%v synced=%v replays=%d", l3Prov.ensured, neighSync.synced, replays)
+	}
+
+	// 2. Switch to Asymmetric IRB: skips EnsureIRBL3SIDs, releases unused IRB-only L3 SIDs,
+	// sets Asymmetric=true on EVPNExporter, dumps SVI, syncs SVI neighbors, and replays EVPN.
+	att, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb: &v1.VrfIrb{
+			L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00",
+			AnycastIpv4: "10.10.0.1/24", Mode: "asymmetric",
+		},
+	}))
+	if err != nil {
+		t.Fatalf("VrfIrbAttach(asymmetric): %v", err)
+	}
+	if att.Msg.GetVrf().GetIrb().GetMode() != "asymmetric" {
+		t.Errorf("attached mode = %q, want asymmetric", att.Msg.GetVrf().GetIrb().GetMode())
+	}
+	if len(l3Prov.ensured) != 1 || len(l3Prov.released) != 1 {
+		t.Errorf("asymmetric switch L3 SIDs: ensured=%v released=%v", l3Prov.ensured, l3Prov.released)
+	}
+	if cfg := evpnExp.setCalls[100]; cfg == nil || !cfg.Asymmetric {
+		t.Errorf("SetBDIRB(100) asymmetric = %+v, want Asymmetric=true", cfg)
+	}
+	if len(neighSync.synced) != 1 || neighSync.synced[0] != 100 || replays != 1 {
+		t.Errorf("asymmetric attach neighbor sync: synced=%v replays=%d", neighSync.synced, replays)
+	}
+
+	// 3. Switch back to Symmetric without arp_nd_suppression: clears SVI neighbors!
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb: &v1.VrfIrb{
+			L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00",
+			AnycastIpv4: "10.10.0.1/24", Mode: "symmetric", ArpNdSuppression: false,
+		},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach(symmetric off): %v", err)
+	}
+	if len(neighSync.cleared) != 1 || neighSync.cleared[0].bdID != 100 || neighSync.cleared[0].sviIfindex != 60 {
+		t.Errorf("disabling suppression did not clear SVI neighbors: %+v", neighSync.cleared)
+	}
+
+	// 4. Enable arp_nd_suppression on Symmetric IRB, then Detach -> clears SVI neighbors.
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb: &v1.VrfIrb{
+			L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00",
+			AnycastIpv4: "10.10.0.1/24", Mode: "symmetric", ArpNdSuppression: true,
+		},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach(symmetric + supp): %v", err)
+	}
+	if len(neighSync.synced) != 2 {
+		t.Errorf("symmetric + arp_nd_suppression synced = %v, want 2 calls", neighSync.synced)
+	}
+	if _, err := vrfSrv.VrfIrbDetach(ctx, connect.NewRequest(&v1.VrfIrbDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfIrbDetach: %v", err)
+	}
+	if len(neighSync.cleared) != 2 || neighSync.cleared[1].bdID != 100 || neighSync.cleared[1].sviIfindex != 60 {
+		t.Errorf("detach did not clear SVI neighbors: %+v", neighSync.cleared)
 	}
 }

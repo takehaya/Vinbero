@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 )
 
 // Validate checks VRF IRB declarations in vrfs.entries.
@@ -70,6 +71,11 @@ func (c *VRFIRBConfig) validate(vrfName string, br *VRFBridgeConfig) (string, er
 		if err := validateIRBIPv6(c.AnycastIPv6); err != nil {
 			return "", err
 		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Mode)) {
+	case "", "symmetric", "asymmetric":
+	default:
+		return "", fmt.Errorf("irb.mode %q: want \"symmetric\" or \"asymmetric\"", c.Mode)
 	}
 	return mac, nil
 }
