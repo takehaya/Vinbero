@@ -178,3 +178,97 @@ func TestBgpRoute_DualTLVEvpnMac_ValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestBgpRoute_DualTLVEvpnMac_ReplaceCSIDAttrsAndRestore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	locs := locator.NewManager()
+	if err := locs.Add(&locator.Locator{
+		Name: "LOC-REP", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/64"),
+		BlockLen: 48, NodeLen: 16, FunctionLen: 16, ArgumentLen: 48,
+		Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatalf("locator Add: %v", err)
+	}
+
+	fe := &fakeEvpnAdv{}
+	s := NewBgpRouteServer(nil, nil, fe, nil, nil, locs)
+	s.SetStore(res)
+	ctx := context.Background()
+
+	resp, err := s.BgpAdvertiseEvpnMac(ctx, connect.NewRequest(&v1.BgpAdvertiseEvpnMacRequest{
+		Macs: []*v1.BgpEvpnMac{
+			{
+				Rd: "65000:100", RouteTargets: []string{"65000:100"},
+				Mac: "aa:bb:cc:00:00:01", Sid: "fd00:aabb:ccdd:1111:10::", NextHop: "2001:db8::1",
+				IpAddr: "10.10.0.10", L3Sid: "fd00:aabb:ccdd:1111:20::",
+				L3RouteTargets: []string{"65000:200"}, RouterMac: "02:00:00:00:01:00",
+			},
+			{
+				Rd: "65000:100", RouteTargets: []string{"65000:100"},
+				Mac: "aa:bb:cc:00:00:01", Sid: "fd00:aabb:ccdd:1111:10::", NextHop: "2001:db8::1",
+				IpAddr: "2001:db8:10::10", L3Sid: "fd00:aabb:ccdd:1111:21::",
+				L3RouteTargets: []string{"65000:200"}, RouterMac: "02:00:00:00:01:00",
+			},
+			{
+				Rd: "65000:100", RouteTargets: []string{"65000:100"},
+				Mac: "aa:bb:cc:00:00:02", Sid: "fd00:aabb:ccdd:1111:10::", NextHop: "2001:db8::1",
+				IpAddr: "10.10.0.11", L3Sid: "fd00:aabb:ccdd:1111:22::",
+				L3RouteTargets: []string{"65000:200"}, L3EndpointBehavior: uint32(bgp.BehaviorEndDT46ReplaceCSID),
+			},
+		},
+	}))
+	if err != nil || len(resp.Msg.Errors) != 0 || len(resp.Msg.Advertised) != 3 {
+		t.Fatalf("BgpAdvertiseEvpnMac: err=%v adv=%d errs=%+v", err, len(resp.Msg.Advertised), resp.Msg.Errors)
+	}
+
+	wantStruct := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}
+	checkPushed := func(label string, pushed []bgp.EVPNRoute) {
+		t.Helper()
+		if len(pushed) != 3 {
+			t.Fatalf("%s: pushed = %d, want 3", label, len(pushed))
+		}
+		wantL3Behs := []uint16{bgp.BehaviorEndDT4ReplaceCSID, bgp.BehaviorEndDT6ReplaceCSID, bgp.BehaviorEndDT46ReplaceCSID}
+		for i, wantL3 := range wantL3Behs {
+			got := pushed[i]
+			if got.EndpointBehavior != bgp.BehaviorEndDT2UReplaceCSID {
+				t.Errorf("%s[%d] EndpointBehavior = %#04x, want %#04x", label, i, got.EndpointBehavior, bgp.BehaviorEndDT2UReplaceCSID)
+			}
+			if got.L3EndpointBehavior != wantL3 {
+				t.Errorf("%s[%d] L3EndpointBehavior = %#04x, want %#04x", label, i, got.L3EndpointBehavior, wantL3)
+			}
+			if got.SIDStructure != wantStruct || got.L3SIDStructure != wantStruct {
+				t.Errorf("%s[%d] structures = (%+v, %+v), want %+v", label, i, got.SIDStructure, got.L3SIDStructure, wantStruct)
+			}
+		}
+	}
+	checkPushed("advertise", fe.pushed)
+
+	// Persisted records store raw caller override (0 for auto-derived entries, explicit for entry 2).
+	saved := res.RuntimeBgpRoutes()
+	if saved == nil || len(saved.EvpnMac) != 3 {
+		t.Fatalf("saved EvpnMac = %+v, want 3", saved)
+	}
+	if saved.EvpnMac[0].L3EndpointBehavior != 0 || saved.EvpnMac[1].L3EndpointBehavior != 0 ||
+		saved.EvpnMac[2].L3EndpointBehavior != bgp.BehaviorEndDT46ReplaceCSID {
+		t.Errorf("persisted L3EndpointBehavior = [%#04x %#04x %#04x], want [0 0 %#04x]",
+			saved.EvpnMac[0].L3EndpointBehavior, saved.EvpnMac[1].L3EndpointBehavior,
+			saved.EvpnMac[2].L3EndpointBehavior, bgp.BehaviorEndDT46ReplaceCSID)
+	}
+
+	// Restore onto a fresh server re-derives REPLACE-C-SID attributes cleanly.
+	res2, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fe2 := &fakeEvpnAdv{}
+	s2 := NewBgpRouteServer(nil, nil, fe2, nil, nil, locs)
+	s2.SetStore(res2)
+	if err := s2.Restore(ctx, res2.RuntimeBgpRoutes()); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	checkPushed("restore", fe2.pushed)
+}

@@ -140,3 +140,28 @@ func TestSIDStructureClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestReplaceCSIDBehaviorConstants(t *testing.T) {
+	constants := []struct {
+		name string
+		code uint16
+	}{
+		{"End", bgp.BehaviorEndReplaceCSID},
+		{"End.X", bgp.BehaviorEndXReplaceCSID},
+		{"End.T", bgp.BehaviorEndTReplaceCSID},
+		{"End.DT6", bgp.BehaviorEndDT6ReplaceCSID},
+		{"End.DT4", bgp.BehaviorEndDT4ReplaceCSID},
+		{"End.DT46", bgp.BehaviorEndDT46ReplaceCSID},
+		{"End.DT2U", bgp.BehaviorEndDT2UReplaceCSID},
+		{"End.DT2M", bgp.BehaviorEndDT2MReplaceCSID},
+	}
+	f3216 := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}
+	for _, tc := range constants {
+		if !bgp.IsReplaceCSIDBehavior(tc.code) {
+			t.Errorf("%s (%#04x): IsReplaceCSIDBehavior = false, want true", tc.name, tc.code)
+		}
+		if got := f3216.Classification(tc.code); got != bgp.SIDClassReplaceCSID {
+			t.Errorf("%s (%#04x) with 32/16/16/0: Classification = %v, want SIDClassReplaceCSID", tc.name, tc.code, got)
+		}
+	}
+}

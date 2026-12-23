@@ -140,14 +140,15 @@ func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSour
 	}
 	vrfs, importAllowed := a.evpnIRBImportVRFs(r.RTs, excluded)
 	vr := &bgp.VPNRoute{
-		Family:       fam,
-		Prefix:       hostPrefix,
-		RD:           r.RD,
-		RTs:          r.RTs,
-		SRv6SID:      r.L3SRv6SID,
-		SIDStructure: r.L3SIDStructure,
-		NextHop:      r.NextHop,
-		Color:        r.Color,
+		Family:           fam,
+		Prefix:           hostPrefix,
+		RD:               r.RD,
+		RTs:              r.RTs,
+		SRv6SID:          r.L3SRv6SID,
+		SIDStructure:     r.L3SIDStructure,
+		EndpointBehavior: r.L3EndpointBehavior,
+		NextHop:          r.NextHop,
+		Color:            r.Color,
 	}
 	path, diag := selectVPNPath(vr, importAllowed)
 	a.logEVPNIRBDiagnostic(r, hostPrefix, diag)

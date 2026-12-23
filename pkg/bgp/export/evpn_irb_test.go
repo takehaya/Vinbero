@@ -614,3 +614,112 @@ func TestExporter_EnsureIRBL3SIDs_TwoEVIsDifferentFallbackLocatorsNoThrash(t *te
 		t.Fatalf("expected re-mint onto LOC2 after LOC1 delete: err=%v info3=%+v", err, info3)
 	}
 }
+
+func TestEVPNExporter_IRB_ReplaceCSIDBehaviors(t *testing.T) {
+	locs := replaceCSIDLocatorManager(t, "LOC-REP")
+	vm := vrfbgp.NewManager()
+	sid := &fakeSidOps{}
+	l3Exp := New(&fakeAdvertiser{}, sid, locs, vm, fakeResolver{ifindex: 12, table: 100}, "2001:db8:ff::1", UnderlayConfig{}, zap.NewNop())
+
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName:        "tenant-rep",
+		RD:             "65000:300",
+		DefaultLocator: "LOC-REP",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:300", Direction: vrfbgp.DirectionBoth}}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind tenant-rep: %v", err)
+	}
+	info, err := l3Exp.EnsureIRBL3SIDs("tenant-rep", "LOC-REP")
+	if err != nil || !info.Ready {
+		t.Fatalf("EnsureIRBL3SIDs: err=%v info=%+v", err, info)
+	}
+	if info.LocBehavior != locator.BehaviorReplaceCSID {
+		t.Fatalf("info.LocBehavior = %v, want BehaviorReplaceCSID", info.LocBehavior)
+	}
+
+	adv := &fakeEVPNAdv{}
+	evpnExp := NewEVPNExporter(adv, &fakeSidOps{}, locs, "2001:db8:ff::1", zap.NewNop())
+	if err := evpnExp.EnableBD(vrfbgp.Binding{
+		VRFName:        "bd-rep",
+		RD:             "65000:301",
+		ExportRTs:      []string{"65000:301"},
+		DefaultLocator: "LOC-REP",
+	}, 100, 42); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	evpnExp.SetBDIRB(100, &BDIRBExportConfig{
+		L3VRFName: "tenant-rep",
+		RouterMAC: "02:00:00:00:01:00",
+		L3Info:    info,
+	})
+
+	mac := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0x00, 0x00, 0x10}
+	evpnExp.OnLocalNeigh(100, mac, netip.MustParseAddr("10.10.0.10"), true)
+	evpnExp.OnLocalNeigh(100, mac, netip.MustParseAddr("2001:db8:10::10"), true)
+	if len(adv.pushed) != 2 {
+		t.Fatalf("pushed = %d, want 2", len(adv.pushed))
+	}
+	if adv.pushed[0].EndpointBehavior != bgp.BehaviorEndDT2UReplaceCSID ||
+		adv.pushed[0].L3EndpointBehavior != bgp.BehaviorEndDT4ReplaceCSID {
+		t.Errorf("IPv4 Dual-TLV behaviors = (L2=%#04x, L3=%#04x), want (%#04x, %#04x)",
+			adv.pushed[0].EndpointBehavior, adv.pushed[0].L3EndpointBehavior,
+			bgp.BehaviorEndDT2UReplaceCSID, bgp.BehaviorEndDT4ReplaceCSID)
+	}
+	if adv.pushed[1].EndpointBehavior != bgp.BehaviorEndDT2UReplaceCSID ||
+		adv.pushed[1].L3EndpointBehavior != bgp.BehaviorEndDT6ReplaceCSID {
+		t.Errorf("IPv6 Dual-TLV behaviors = (L2=%#04x, L3=%#04x), want (%#04x, %#04x)",
+			adv.pushed[1].EndpointBehavior, adv.pushed[1].L3EndpointBehavior,
+			bgp.BehaviorEndDT2UReplaceCSID, bgp.BehaviorEndDT6ReplaceCSID)
+	}
+
+	// Switching L3 VRF to UseDT46 emits End.DT46 with REPLACE-C-SID.
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName:        "tenant-rep",
+		RD:             "65000:300",
+		DefaultLocator: "LOC-REP",
+		EVPNRT5:        vrfbgp.EVPNRT5Config{UseDT46: true},
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:300", Direction: vrfbgp.DirectionBoth}}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind tenant-rep DT46: %v", err)
+	}
+	infoDT46, err := l3Exp.EnsureIRBL3SIDs("tenant-rep", "LOC-REP")
+	if err != nil || !infoDT46.DT46SID.IsValid() {
+		t.Fatalf("EnsureIRBL3SIDs(DT46): err=%v info=%+v", err, infoDT46)
+	}
+	evpnExp.SetBDIRB(100, &BDIRBExportConfig{
+		L3VRFName: "tenant-rep",
+		RouterMAC: "02:00:00:00:01:00",
+		L3Info:    infoDT46,
+	})
+	if len(adv.pushed) != 4 {
+		t.Fatalf("pushed after DT46 switch = %d, want 4", len(adv.pushed))
+	}
+	for _, r := range adv.pushed[2:] {
+		if r.EndpointBehavior != bgp.BehaviorEndDT2UReplaceCSID || r.L3EndpointBehavior != bgp.BehaviorEndDT46ReplaceCSID {
+			t.Errorf("DT46 Dual-TLV behaviors = (L2=%#04x, L3=%#04x), want (%#04x, %#04x)",
+				r.EndpointBehavior, r.L3EndpointBehavior,
+				bgp.BehaviorEndDT2UReplaceCSID, bgp.BehaviorEndDT46ReplaceCSID)
+		}
+	}
+
+	// Changing only LocBehavior (replace_csid -> classic) triggers re-advertise with classic DT46.
+	classicInfo := infoDT46
+	classicInfo.LocBehavior = locator.BehaviorClassic
+	evpnExp.SetBDIRB(100, &BDIRBExportConfig{
+		L3VRFName: "tenant-rep",
+		RouterMAC: "02:00:00:00:01:00",
+		L3Info:    classicInfo,
+	})
+	if len(adv.pushed) != 6 {
+		t.Fatalf("pushed after LocBehavior change = %d, want 6", len(adv.pushed))
+	}
+	for _, r := range adv.pushed[4:] {
+		if r.L3EndpointBehavior != srv6BehaviorEndDT46 {
+			t.Errorf("classic DT46 L3EndpointBehavior = %#04x, want %#04x", r.L3EndpointBehavior, srv6BehaviorEndDT46)
+		}
+	}
+}

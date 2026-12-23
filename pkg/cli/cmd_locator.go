@@ -12,7 +12,8 @@ import (
 )
 
 func resolveLocatorBehavior(s string) (v1.LocatorBehaviorMode, error) {
-	return resolveProtoEnum[v1.LocatorBehaviorMode](s, "LOCATOR_BEHAVIOR_MODE_", v1.LocatorBehaviorMode_value)
+	normalized := strings.ReplaceAll(s, "-", "_")
+	return resolveProtoEnum[v1.LocatorBehaviorMode](normalized, "LOCATOR_BEHAVIOR_MODE_", v1.LocatorBehaviorMode_value)
 }
 
 func formatLocatorBehavior(b v1.LocatorBehaviorMode) string {
@@ -35,7 +36,7 @@ func locatorCommand() *cli.Command {
 					&cli.UintFlag{Name: "node-len", Required: true, Usage: "Locator-node length in bits"},
 					&cli.UintFlag{Name: "function-len", Required: true, Usage: "Function length in bits"},
 					&cli.UintFlag{Name: "argument-len", Value: 0, Usage: "Argument length in bits"},
-					&cli.StringFlag{Name: "behavior", Value: "classic", Usage: "SID layout: classic | usid"},
+					&cli.StringFlag{Name: "behavior", Value: "classic", Usage: "SID layout: classic | usid | replace_csid"},
 					&cli.UintFlag{Name: "function-auto-start", Value: 0x10, Usage: "Auto-allocator lower bound"},
 					&cli.UintFlag{Name: "function-auto-end", Value: 0xFFFE, Usage: "Auto-allocator upper bound"},
 				},

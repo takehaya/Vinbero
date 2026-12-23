@@ -10,8 +10,10 @@ import (
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -386,7 +388,11 @@ func (s *BgpRouteServer) restoreSrPolicyAndMup(ctx context.Context, saved *netre
 		persistAppendUnrestored(s.persist, &s.persist.unrestored.SrPolicy, saved.SrPolicy...)
 	} else {
 		for _, r := range saved.SrPolicy {
-			pol, err := advertiseSRPolicyFromFields(r.Color, r.Endpoint, r.Distinguisher, r.Preference, r.Segments, r.NextHop)
+			meta, err := managedToSegmentMeta(r.SegmentMeta, len(r.Segments))
+			var pol bgp.SRPolicy
+			if err == nil {
+				pol, err = advertiseSRPolicyFromFields(r.Color, r.Endpoint, r.Distinguisher, r.Preference, r.Segments, meta, r.NextHop)
+			}
 			if err == nil {
 				err = s.srPolicy.PushPolicy(ctx, pol)
 			}
@@ -471,10 +477,7 @@ func (s *BgpRouteServer) restoreEVPNMacAndImet(ctx context.Context, saved *netre
 			r.SID, r.L3SID, r.L3RouteTargets, r.RouterMAC, r.L3EndpointBehavior, r.NextHop,
 		)
 		if err == nil {
-			route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
-			if route.L3SRv6SID != "" {
-				route.L3SIDStructure = s.evpnSIDStructure(route.L3SRv6SID)
-			}
+			s.populateEvpnMacSIDAttrs(&route)
 			err = s.evpn.PushEVPNMac(ctx, route)
 		}
 		if err != nil {
@@ -489,9 +492,10 @@ func (s *BgpRouteServer) restoreEVPNMacAndImet(ctx context.Context, saved *netre
 	}
 	for _, r := range saved.EvpnImet {
 		rd := canonicalizeRD(s.evpn, r.RD)
+		st, beh := s.evpnL2SIDAttrs(r.SID, bgp.BehaviorEndDT2MReplaceCSID)
 		route := bgp.EVPNRoute{
 			Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: rd, RTs: slices.Clone(r.RouteTargets),
-			EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: s.evpnSIDStructure(r.SID), NextHop: r.NextHop,
+			EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: st, EndpointBehavior: beh, NextHop: r.NextHop,
 		}
 		if err := s.evpn.PushEVPNInclusiveMulticast(ctx, route); err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnImet, r)
@@ -534,9 +538,10 @@ func (s *BgpRouteServer) restoreEVPNEsAndAd(ctx context.Context, saved *netresou
 			continue
 		}
 		rd := canonicalizeRD(s.evpn, r.RD)
+		st, beh := s.evpnL2SIDAttrs(r.SID, bgp.BehaviorEndDT2UReplaceCSID)
 		route := bgp.EVPNRoute{
 			Type: bgp.EVPNRouteTypeEthernetAD, RD: rd, RTs: slices.Clone(r.RouteTargets),
-			ESI: esi, EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: s.evpnSIDStructure(r.SID),
+			ESI: esi, EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: st, EndpointBehavior: beh,
 			NextHop: r.NextHop, SingleActive: r.SingleActive,
 		}
 		if err := s.evpn.PushEVPNEthernetAD(ctx, route); err != nil {
@@ -550,6 +555,17 @@ func (s *BgpRouteServer) restoreEVPNEsAndAd(ctx context.Context, saved *netresou
 	return errs
 }
 
+func locatorOfSIDString(sidStr string, locators *locator.Manager) (locator.Locator, bool) {
+	if locators == nil || sidStr == "" {
+		return locator.Locator{}, false
+	}
+	sid, err := netip.ParseAddr(sidStr)
+	if err != nil {
+		return locator.Locator{}, false
+	}
+	return locators.LocatorOfSID(sid)
+}
+
 func (s *BgpRouteServer) buildVPNRoute(fam bgp.Family, prefix, rd string, rts []string, sid, nextHop string, color uint32) bgp.VPNRoute {
 	vr := bgp.VPNRoute{
 		Family:  fam,
@@ -560,8 +576,20 @@ func (s *BgpRouteServer) buildVPNRoute(fam bgp.Family, prefix, rd string, rts []
 		NextHop: nextHop,
 		Color:   color,
 	}
-	vr.SIDStructure = sidStructureFromLocators(vr.SRv6SID, s.locators)
-	vr.SIDStructure.ArgumentLen = 0
+	if loc, ok := locatorOfSIDString(vr.SRv6SID, s.locators); ok {
+		vr.SIDStructure = bgp.SIDStructure{
+			LocatorBlockLen: loc.BlockLen,
+			LocatorNodeLen:  loc.NodeLen,
+			FunctionLen:     loc.FunctionLen,
+		}
+		if loc.Behavior == locator.BehaviorReplaceCSID {
+			if fam == bgp.FamilyVPNv4 {
+				vr.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
+			} else if fam == bgp.FamilyVPNv6 {
+				vr.EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
+			}
+		}
+	}
 	return vr
 }
 
@@ -587,8 +615,10 @@ func (s *BgpRouteServer) rollbackUnicast(ctx context.Context, prefix string, pre
 
 func (s *BgpRouteServer) rollbackSrPolicy(ctx context.Context, key bgp.SRPolicyKey, prev netresource.ManagedBgpSrPolicy, hadPrev bool) error {
 	if hadPrev {
-		if pol, err := advertiseSRPolicyFromFields(prev.Color, prev.Endpoint, prev.Distinguisher, prev.Preference, prev.Segments, prev.NextHop); err == nil {
-			return s.srPolicy.PushPolicy(ctx, pol)
+		if meta, err := managedToSegmentMeta(prev.SegmentMeta, len(prev.Segments)); err == nil {
+			if pol, err := advertiseSRPolicyFromFields(prev.Color, prev.Endpoint, prev.Distinguisher, prev.Preference, prev.Segments, meta, prev.NextHop); err == nil {
+				return s.srPolicy.PushPolicy(ctx, pol)
+			}
 		}
 	}
 	return s.srPolicy.WithdrawPolicy(ctx, key)
@@ -600,10 +630,7 @@ func (s *BgpRouteServer) rollbackEvpnMac(ctx context.Context, key bgp.EVPNMACKey
 			prev.RD, prev.RouteTargets, prev.ESI, prev.EthernetTag, prev.MAC, prev.IPAddr,
 			prev.SID, prev.L3SID, prev.L3RouteTargets, prev.RouterMAC, prev.L3EndpointBehavior, prev.NextHop,
 		); err == nil {
-			route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
-			if route.L3SRv6SID != "" {
-				route.L3SIDStructure = s.evpnSIDStructure(route.L3SRv6SID)
-			}
+			s.populateEvpnMacSIDAttrs(&route)
 			return s.evpn.PushEVPNMac(ctx, route)
 		}
 	}
@@ -615,9 +642,10 @@ func (s *BgpRouteServer) rollbackEvpnImet(ctx context.Context, key bgp.EVPNMcast
 	if !hadPrev {
 		return wdErr
 	}
+	st, beh := s.evpnL2SIDAttrs(prev.SID, bgp.BehaviorEndDT2MReplaceCSID)
 	pushErr := s.evpn.PushEVPNInclusiveMulticast(ctx, bgp.EVPNRoute{
 		Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: prev.RD, RTs: slices.Clone(prev.RouteTargets),
-		EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, SIDStructure: s.evpnSIDStructure(prev.SID), NextHop: prev.NextHop,
+		EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, SIDStructure: st, EndpointBehavior: beh, NextHop: prev.NextHop,
 	})
 	return errors.Join(wdErr, pushErr)
 }
@@ -641,9 +669,10 @@ func (s *BgpRouteServer) rollbackEvpnEs(ctx context.Context, key bgp.EVPNESKey, 
 func (s *BgpRouteServer) rollbackEvpnAd(ctx context.Context, key bgp.EVPNADKey, prev netresource.ManagedBgpEvpnAd, hadPrev bool) error {
 	if hadPrev {
 		if esi, err := bpf.ParseValidESI(prev.ESI); err == nil {
+			st, beh := s.evpnL2SIDAttrs(prev.SID, bgp.BehaviorEndDT2UReplaceCSID)
 			return s.evpn.PushEVPNEthernetAD(ctx, bgp.EVPNRoute{
 				Type: bgp.EVPNRouteTypeEthernetAD, RD: prev.RD, RTs: slices.Clone(prev.RouteTargets),
-				ESI: esi, EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, SIDStructure: s.evpnSIDStructure(prev.SID),
+				ESI: esi, EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, SIDStructure: st, EndpointBehavior: beh,
 				NextHop: prev.NextHop, SingleActive: prev.SingleActive,
 			})
 		}
@@ -703,8 +732,20 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 		RouterMAC:          routerMAC,
 	}
 	if sid != "" {
-		route.L3SIDStructure = sidStructureFromLocators(sid, s.locators)
-		route.L3SIDStructure.ArgumentLen = 0
+		if loc, ok := locatorOfSIDString(sid, s.locators); ok {
+			route.L3SIDStructure = bgp.SIDStructure{
+				LocatorBlockLen: loc.BlockLen,
+				LocatorNodeLen:  loc.NodeLen,
+				FunctionLen:     loc.FunctionLen,
+			}
+			if endpointBehavior == 0 && loc.Behavior == locator.BehaviorReplaceCSID {
+				if pfx.Addr().Is4() {
+					route.L3EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
+				} else {
+					route.L3EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
+				}
+			}
+		}
 	}
 	return route, nil
 }
@@ -786,10 +827,13 @@ func advertiseEvpnMacFromFields(
 	}, nil
 }
 
-func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher, preference uint32, segments []string, nextHop string) (bgp.SRPolicy, error) {
+func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher, preference uint32, segments []string, segmentMeta []bgp.SRPolicySegmentMeta, nextHop string) (bgp.SRPolicy, error) {
 	endpoint, segAddrs, err := parseSRPolicyEndpointSegments(endpointStr, segments)
 	if err != nil {
 		return bgp.SRPolicy{}, err
+	}
+	if len(segmentMeta) > 0 && len(segmentMeta) != len(segAddrs) {
+		return bgp.SRPolicy{}, fmt.Errorf("segment_meta length %d does not match segments length %d", len(segmentMeta), len(segAddrs))
 	}
 	nh, err := bgp.ValidateIPv6NextHop(nextHop)
 	if err != nil {
@@ -798,7 +842,7 @@ func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher
 	if preference == 0 {
 		preference = bgp.SRPolicyDefaultPreference
 	}
-	return bgp.SRPolicy{
+	pol := bgp.SRPolicy{
 		Color:            color,
 		Endpoint:         endpoint,
 		AdvertiseNextHop: nh,
@@ -807,6 +851,13 @@ func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher
 			Distinguisher: distinguisher,
 			Preference:    preference,
 			SegmentList:   segAddrs,
+			SegmentMeta:   segmentMeta,
 		}},
-	}, nil
+	}
+	if len(segmentMeta) > 0 {
+		if err := apply.ValidateSRPolicyCandidate(pol.Candidates[0]); err != nil {
+			return bgp.SRPolicy{}, err
+		}
+	}
+	return pol, nil
 }

@@ -221,6 +221,96 @@ func TestApplier_EVPNIRB_ReplayRescueAfterL3BindingAdded(t *testing.T) {
 	}
 }
 
+func TestApplier_EVPNIRB_ReplaceCSIDNotFalselyReduced(t *testing.T) {
+	a, fh, _, l3ID := setupIRBApplier(t)
+	src := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}
+	f3216 := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}
+	f4816 := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}
+
+	// REPLACE-C-SID IPv4 (End.DT4 REPLACE-C-SID) with F3216 structure must stay H.Encaps (reduced=false).
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100",
+			RTs: []string{"65000:100", "65000:200"},
+			MAC: "02:aa:bb:cc:dd:11", IPAddr: "10.10.0.21",
+			SRv6SID: "fd00:1:1:d2::", SIDStructure: f3216, EndpointBehavior: bgp.BehaviorEndDT2UReplaceCSID,
+			L3SRv6SID: "fd00:1:1:d4::", L3SIDStructure: f3216, L3EndpointBehavior: bgp.BehaviorEndDT4ReplaceCSID,
+			NextHop: "fd00::1",
+		},
+	})
+	kV4 := fmt.Sprintf("vrf %d 10.10.0.21/32", l3ID)
+	tr4 := fh.v4created[kV4]
+	if tr4 == nil {
+		t.Fatalf("missing IPv4 REPLACE-C-SID IRB host route %s", kV4)
+	}
+	if tr4.Mode != uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS) {
+		t.Errorf("IPv4 REPLACE-C-SID IRB mode = %d, want H.Encaps (%d)",
+			tr4.Mode, v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS)
+	}
+	if g := fh.ecmpGroups[tr4.GroupId]; len(g) != 1 || g[0].Entry.Mode != uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS) {
+		t.Errorf("IPv4 REPLACE-C-SID IRB ecmp member mode = %+v, want H.Encaps", g)
+	}
+
+	// REPLACE-C-SID IPv6 (End.DT6 REPLACE-C-SID) with F4816 structure must stay H.Encaps.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100",
+			RTs: []string{"65000:100", "65000:200"},
+			MAC: "02:aa:bb:cc:dd:11", IPAddr: "2001:db8:10::21",
+			SRv6SID: "fd00:1:1:d2::", SIDStructure: f4816, EndpointBehavior: bgp.BehaviorEndDT2UReplaceCSID,
+			L3SRv6SID: "fd00:1:1:d6::", L3SIDStructure: f4816, L3EndpointBehavior: bgp.BehaviorEndDT6ReplaceCSID,
+			NextHop: "fd00::1",
+		},
+	})
+	kV6 := fmt.Sprintf("vrf %d 2001:db8:10::21/128", l3ID)
+	tr6 := fh.v6created[kV6]
+	if tr6 == nil {
+		t.Fatalf("missing IPv6 REPLACE-C-SID IRB host route %s", kV6)
+	}
+	if tr6.Mode != uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS) {
+		t.Errorf("IPv6 REPLACE-C-SID IRB mode = %d, want H.Encaps (%d)",
+			tr6.Mode, v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS)
+	}
+
+	// REPLACE-C-SID End.DT46 with F3216 structure must also stay H.Encaps.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100",
+			RTs: []string{"65000:100", "65000:200"},
+			MAC: "02:aa:bb:cc:dd:12", IPAddr: "10.10.0.22",
+			SRv6SID: "fd00:1:1:d2::", SIDStructure: f3216, EndpointBehavior: bgp.BehaviorEndDT2UReplaceCSID,
+			L3SRv6SID: "fd00:1:1:46::", L3SIDStructure: f3216, L3EndpointBehavior: bgp.BehaviorEndDT46ReplaceCSID,
+			NextHop: "fd00::1",
+		},
+	})
+	kV4DT46 := fmt.Sprintf("vrf %d 10.10.0.22/32", l3ID)
+	tr46 := fh.v4created[kV4DT46]
+	if tr46 == nil || tr46.Mode != uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS) {
+		t.Errorf("DT46 REPLACE-C-SID IRB entry = %+v, want H.Encaps", tr46)
+	}
+
+	// Control check: NEXT-C-SID F3216 (non-REPLACE behavior) still uses H.Encaps.Red.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN, Source: src,
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100",
+			RTs: []string{"65000:100", "65000:200"},
+			MAC: "02:aa:bb:cc:dd:13", IPAddr: "10.10.0.23",
+			SRv6SID: "fd00:1:1:d2::", SIDStructure: f3216,
+			L3SRv6SID: "fd00:1:1:d5::", L3SIDStructure: f3216,
+			NextHop: "fd00::1",
+		},
+	})
+	kV4Next := fmt.Sprintf("vrf %d 10.10.0.23/32", l3ID)
+	trNext := fh.v4created[kV4Next]
+	if trNext == nil || trNext.Mode != uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED) {
+		t.Errorf("NEXT-C-SID IRB entry = %+v, want H.Encaps.Red", trNext)
+	}
+}
+
 func TestApplier_EVPNIRB_ConcurrentEVPNAndVPNNoDeadlock(t *testing.T) {
 	a, _, _, _ := setupIRBApplier(t)
 	src := bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}

@@ -4,9 +4,9 @@
 // SID was built from which (locator, function) pair so a Delete can
 // return the function to the pool.
 //
-// It supports RFC 8986 Classic SRv6 locators and RFC 9800 uSID
-// locators. Data-plane behavior is implemented separately from the SID
-// structure and allocation handled here.
+// It supports RFC 8986 Classic SRv6 locators and RFC 9800 NEXT-C-SID
+// (uSID) and REPLACE-C-SID locators. Data-plane behavior is implemented
+// separately from the SID structure and allocation handled here.
 package locator
 
 import (
@@ -25,7 +25,8 @@ const (
 	BehaviorNextCSID    Behavior = 2
 	// BehaviorUSID is kept as an alias for BehaviorNextCSID for existing
 	// callers and configs.
-	BehaviorUSID = BehaviorNextCSID
+	BehaviorUSID                 = BehaviorNextCSID
+	BehaviorReplaceCSID Behavior = 3
 )
 
 func (b Behavior) String() string {
@@ -34,8 +35,25 @@ func (b Behavior) String() string {
 		return "classic"
 	case BehaviorUSID:
 		return "usid"
+	case BehaviorReplaceCSID:
+		return "replace_csid"
 	default:
 		return "unspecified"
+	}
+}
+
+// ParseBehavior parses a textual locator behavior name. Both "replace_csid"
+// and "replace-csid" are accepted for REPLACE-C-SID locators.
+func ParseBehavior(s string) (Behavior, error) {
+	switch s {
+	case "classic":
+		return BehaviorClassic, nil
+	case "usid":
+		return BehaviorUSID, nil
+	case "replace_csid", "replace-csid":
+		return BehaviorReplaceCSID, nil
+	default:
+		return BehaviorUnspecified, fmt.Errorf("unknown behavior %q (want classic|usid|replace_csid)", s)
 	}
 }
 
@@ -145,6 +163,8 @@ func (l *Locator) validateBehavior(prefixLen uint16) error {
 		return l.validateClassicLayout(prefixLen)
 	case BehaviorUSID:
 		return l.validateUSIDLayout()
+	case BehaviorReplaceCSID:
+		return l.validateReplaceCSIDLayout()
 	default:
 		return fmt.Errorf("%w: unsupported behavior %v", ErrInvalidLocator, l.Behavior)
 	}
@@ -177,6 +197,63 @@ func (l *Locator) validateUSIDLayout() error {
 		}
 	}
 	return nil
+}
+
+// validateReplaceCSIDLayout checks RFC 9800 REPLACE-C-SID bit lengths against
+// the XDP data-plane invariants (src/endpoint/srv6_endpoint_replace.h):
+//   - BlockLen is byte-aligned and >= 8 bits (bl >= 1 byte).
+//   - FunctionLen > 0 and NodeLen + FunctionLen is 16 or 32 bits (LNFL).
+//   - BlockLen + NodeLen + FunctionLen <= 120 so byte 15 index bits stay
+//     disjoint from the C-SID write window.
+//   - ArgumentLen is either 0 (implicit argument tail shorthand, like uSID)
+//     or fills the remainder to 128 bits with at least ceil(log2(K)) index
+//     bits (2 for 32-bit K=4, 3 for 16-bit K=8).
+func (l *Locator) validateReplaceCSIDLayout() error {
+	if l.BlockLen < 8 || l.BlockLen%8 != 0 {
+		return fmt.Errorf("%w: REPLACE-C-SID block_len (%d) must be byte-aligned and >= 8",
+			ErrInvalidLocator, l.BlockLen)
+	}
+	if l.FunctionLen == 0 {
+		return fmt.Errorf("%w: function_len must be > 0", ErrInvalidLocator)
+	}
+	csidLenBits := uint16(l.NodeLen) + uint16(l.FunctionLen)
+	if csidLenBits != 16 && csidLenBits != 32 {
+		return fmt.Errorf("%w: REPLACE-C-SID node_len + function_len (%d) must be 16 or 32",
+			ErrInvalidLocator, csidLenBits)
+	}
+	if uint16(l.BlockLen)+csidLenBits > 120 {
+		return fmt.Errorf("%w: REPLACE-C-SID block_len + node_len + function_len (%d) must be <= 120",
+			ErrInvalidLocator, uint16(l.BlockLen)+csidLenBits)
+	}
+	indexBits := uint16(2)
+	if csidLenBits == 16 {
+		indexBits = 3
+	}
+	if l.ArgumentLen != 0 {
+		total := uint16(l.BlockLen) + csidLenBits + uint16(l.ArgumentLen)
+		if uint16(l.ArgumentLen) < indexBits || total != 128 {
+			return fmt.Errorf("%w: REPLACE-C-SID argument_len (%d) must be 0 or >= %d with bit lengths summing to 128 (got %d)",
+				ErrInvalidLocator, l.ArgumentLen, indexBits, total)
+		}
+	}
+	return nil
+}
+
+// reservesZeroFunction reports whether function == 0 would produce an all-zero
+// C-SID (the reserved container terminator in RFC 9800) and must be refused.
+func (l *Locator) reservesZeroFunction() bool {
+	switch l.Behavior {
+	case BehaviorNextCSID:
+		return true
+	case BehaviorReplaceCSID:
+		if l.NodeLen == 0 || !l.Prefix.IsValid() || !l.Prefix.Addr().Is6() {
+			return true
+		}
+		p16 := l.Prefix.Masked().Addr().As16()
+		return readBits(p16[:], uint(l.BlockLen), uint(l.NodeLen)) == 0
+	default:
+		return false
+	}
 }
 
 // validateFunctionAutoRange rejects a locator whose function_len exceeds
@@ -213,11 +290,11 @@ func (l *Locator) MaxFunction() uint32 {
 // argument tail is left zero. For uSID this builds the zero-filled service
 // uSID form with a FunctionLen-bit function.
 func (l *Locator) BuildSID(function uint32) (netip.Addr, error) {
-	if l.Behavior != BehaviorClassic && l.Behavior != BehaviorUSID {
+	if l.Behavior != BehaviorClassic && l.Behavior != BehaviorUSID && l.Behavior != BehaviorReplaceCSID {
 		return netip.Addr{}, fmt.Errorf("%w: behavior %v BuildSID", ErrUnimplemented, l.Behavior)
 	}
-	if l.Behavior == BehaviorUSID && function == 0 {
-		return netip.Addr{}, fmt.Errorf("%w: uSID CSID 0 is the container terminator", ErrFunctionReserved)
+	if l.reservesZeroFunction() && function == 0 {
+		return netip.Addr{}, fmt.Errorf("%w: C-SID 0 is the container terminator", ErrFunctionReserved)
 	}
 	if function > l.MaxFunction() {
 		return netip.Addr{}, fmt.Errorf("%w: function %d exceeds %d", ErrFunctionOutOfRange, function, l.MaxFunction())
@@ -237,7 +314,7 @@ func (l *Locator) BuildSID(function uint32) (netip.Addr, error) {
 // prefix and the caller should try a different locator. ParseSID does
 // not consult the binding table.
 func (l *Locator) ParseSID(sid netip.Addr) (function uint32, ok bool, err error) {
-	if l.Behavior != BehaviorClassic && l.Behavior != BehaviorUSID {
+	if l.Behavior != BehaviorClassic && l.Behavior != BehaviorUSID && l.Behavior != BehaviorReplaceCSID {
 		return 0, false, fmt.Errorf("%w: behavior %v ParseSID", ErrUnimplemented, l.Behavior)
 	}
 	if !sid.Is6() {
@@ -249,13 +326,23 @@ func (l *Locator) ParseSID(sid netip.Addr) (function uint32, ok bool, err error)
 	b16 := sid.As16()
 	prefixBits := uint(l.BlockLen) + uint(l.NodeLen)
 	v := readBits(b16[:], prefixBits, uint(l.FunctionLen))
-	if l.Behavior == BehaviorUSID {
+	switch l.Behavior {
+	case BehaviorUSID:
 		if !bitsZero(b16[:], prefixBits+uint(l.FunctionLen), 128) {
 			return 0, false, nil
 		}
 		// CSID 0 is the container terminator, so the bare locator prefix
 		// is not a service uSID this locator could have minted.
 		if v == 0 {
+			return 0, false, nil
+		}
+	case BehaviorReplaceCSID:
+		if !bitsZero(b16[:], prefixBits+uint(l.FunctionLen), 128) {
+			return 0, false, nil
+		}
+		// The combined (node || function) C-SID must be non-zero; 0 is the
+		// reserved container terminator.
+		if readBits(b16[:], uint(l.BlockLen), uint(l.NodeLen)+uint(l.FunctionLen)) == 0 {
 			return 0, false, nil
 		}
 	}

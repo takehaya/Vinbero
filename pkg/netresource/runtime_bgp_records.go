@@ -6,13 +6,34 @@ import (
 	"slices"
 )
 
+// ManagedSrPolicySegmentMeta is one segment's persisted SRv6 Endpoint Behavior
+// and SID Structure metadata in a ManagedSrPolicy or ManagedBgpSrPolicy.
+type ManagedSrPolicySegmentMeta struct {
+	EndpointBehavior uint16 `json:"endpoint_behavior,omitempty"`
+	BlockLen         uint8  `json:"block_len,omitempty"`
+	NodeLen          uint8  `json:"node_len,omitempty"`
+	FuncLen          uint8  `json:"func_len,omitempty"`
+	ArgLen           uint8  `json:"arg_len,omitempty"`
+}
+
+func (m *ManagedSrPolicySegmentMeta) UnmarshalJSON(data []byte) error {
+	type plain ManagedSrPolicySegmentMeta
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("segment_meta: %w (a newer vinberod may have written it)", err)
+	}
+	*m = ManagedSrPolicySegmentMeta(v)
+	return nil
+}
+
 // ManagedSrPolicy is one operator-defined local SR Policy (SrPolicyService).
 type ManagedSrPolicy struct {
-	Color      uint32   `json:"color"`
-	Endpoint   string   `json:"endpoint"`
-	Preference uint32   `json:"preference,omitempty"`
-	Segments   []string `json:"segments"`
-	Advertise  bool     `json:"advertise,omitempty"`
+	Color       uint32                       `json:"color"`
+	Endpoint    string                       `json:"endpoint"`
+	Preference  uint32                       `json:"preference,omitempty"`
+	Segments    []string                     `json:"segments"`
+	SegmentMeta []ManagedSrPolicySegmentMeta `json:"segment_meta,omitempty"`
+	Advertise   bool                         `json:"advertise,omitempty"`
 }
 
 func (p *ManagedSrPolicy) UnmarshalJSON(data []byte) error {
@@ -125,12 +146,13 @@ func (r *ManagedBgpUnicastRoute) UnmarshalJSON(data []byte) error {
 }
 
 type ManagedBgpSrPolicy struct {
-	Color         uint32   `json:"color"`
-	Endpoint      string   `json:"endpoint"`
-	Distinguisher uint32   `json:"distinguisher,omitempty"`
-	Preference    uint32   `json:"preference,omitempty"`
-	Segments      []string `json:"segments"`
-	NextHop       string   `json:"next_hop"`
+	Color         uint32                       `json:"color"`
+	Endpoint      string                       `json:"endpoint"`
+	Distinguisher uint32                       `json:"distinguisher,omitempty"`
+	Preference    uint32                       `json:"preference,omitempty"`
+	Segments      []string                     `json:"segments"`
+	SegmentMeta   []ManagedSrPolicySegmentMeta `json:"segment_meta,omitempty"`
+	NextHop       string                       `json:"next_hop"`
 }
 
 func (r *ManagedBgpSrPolicy) UnmarshalJSON(data []byte) error {
@@ -305,6 +327,7 @@ func cloneSrPolicies(in []ManagedSrPolicy) []ManagedSrPolicy {
 	out := make([]ManagedSrPolicy, len(in))
 	for i, p := range in {
 		p.Segments = slices.Clone(p.Segments)
+		p.SegmentMeta = slices.Clone(p.SegmentMeta)
 		out[i] = p
 	}
 	return out
@@ -342,6 +365,7 @@ func cloneBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 		out.SrPolicy = make([]ManagedBgpSrPolicy, len(in.SrPolicy))
 		for i, r := range in.SrPolicy {
 			r.Segments = slices.Clone(r.Segments)
+			r.SegmentMeta = slices.Clone(r.SegmentMeta)
 			out.SrPolicy[i] = r
 		}
 	}

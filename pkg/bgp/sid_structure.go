@@ -38,6 +38,19 @@ func (s SIDStructure) IsZero() bool {
 	return s == SIDStructure{}
 }
 
+// RFC 9800 Section 12.1 Table 1 REPLACE-C-SID SRv6 endpoint behavior
+// codepoints originated and consumed by Vinbero.
+const (
+	BehaviorEndReplaceCSID     uint16 = 0x0065 // End with REPLACE-CSID
+	BehaviorEndXReplaceCSID    uint16 = 0x0069 // End.X with REPLACE-CSID
+	BehaviorEndTReplaceCSID    uint16 = 0x006D // End.T with REPLACE-CSID
+	BehaviorEndDT6ReplaceCSID  uint16 = 0x0076 // End.DT6 with REPLACE-CSID
+	BehaviorEndDT4ReplaceCSID  uint16 = 0x0077 // End.DT4 with REPLACE-CSID
+	BehaviorEndDT46ReplaceCSID uint16 = 0x0078 // End.DT46 with REPLACE-CSID
+	BehaviorEndDT2UReplaceCSID uint16 = 0x007B // End.DT2U with REPLACE-CSID
+	BehaviorEndDT2MReplaceCSID uint16 = 0x007C // End.DT2M with REPLACE-CSID
+)
+
 // IsReplaceCSIDBehavior reports whether code is one of the RFC 9800 Section
 // 12.1 Table 1 REPLACE-C-SID SRv6 endpoint behavior codepoints. NEXT-C-SID
 // codepoints (0x002B..0x0032, 0x0034..0x003B, 0x0055..0x0061) and draft-only

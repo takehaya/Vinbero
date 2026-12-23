@@ -9,6 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -20,6 +21,7 @@ type L3IRBExportInfo struct {
 	V6SID       netip.Addr
 	DT46SID     netip.Addr
 	Structure   bgp.SIDStructure
+	LocBehavior locator.Behavior
 	L3ExportRTs []string
 	Ready       bool
 }
@@ -215,12 +217,14 @@ func (e *Exporter) buildL3IRBInfoLocked(st *vrfState, l3RTs []string) L3IRBExpor
 		return L3IRBExportInfo{}
 	}
 	var structure bgp.SIDStructure
+	var locBehavior locator.Behavior
 	if loc, ok := e.locators.Get(st.binding.DefaultLocator); ok {
 		structure = bgp.SIDStructure{
 			LocatorBlockLen: loc.BlockLen,
 			LocatorNodeLen:  loc.NodeLen,
 			FunctionLen:     loc.FunctionLen,
 		}
+		locBehavior = loc.Behavior
 	}
 	ready := len(l3RTs) > 0 && (st.v4SID.IsValid() || st.v6SID.IsValid() || st.dt46SID.IsValid())
 	return L3IRBExportInfo{
@@ -228,6 +232,7 @@ func (e *Exporter) buildL3IRBInfoLocked(st *vrfState, l3RTs []string) L3IRBExpor
 		V6SID:       st.v6SID,
 		DT46SID:     st.dt46SID,
 		Structure:   structure,
+		LocBehavior: locBehavior,
 		L3ExportRTs: slices.Clone(l3RTs),
 		Ready:       ready,
 	}

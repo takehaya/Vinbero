@@ -289,14 +289,15 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 		sid = ""
 	}
 	vr := &bgp.VPNRoute{
-		Family:       fam,
-		Prefix:       prefix,
-		RD:           r.RD,
-		RTs:          r.RTs,
-		SRv6SID:      sid,
-		SIDStructure: r.L3SIDStructure,
-		NextHop:      r.NextHop,
-		Color:        r.Color,
+		Family:           fam,
+		Prefix:           prefix,
+		RD:               r.RD,
+		RTs:              r.RTs,
+		SRv6SID:          sid,
+		SIDStructure:     r.L3SIDStructure,
+		EndpointBehavior: r.L3EndpointBehavior,
+		NextHop:          r.NextHop,
+		Color:            r.Color,
 	}
 	path, diag := selectVPNPath(vr, importAllowed)
 	a.logRT5Diagnostic(r, prefix, diag)
@@ -392,7 +393,7 @@ func (a *Applier) reconcilePendingForGWLocked(gwIP string) {
 
 func rt2OverlaySID(r *bgp.EVPNRoute) (sid string, reduced bool, ok bool) {
 	if r.L3SRv6SID != "" && isUsableSRv6SID(r.L3SRv6SID) {
-		return r.L3SRv6SID, r.L3SIDStructure.IsUSID(), true
+		return r.L3SRv6SID, r.L3SIDStructure.Classification(r.L3EndpointBehavior) == bgp.SIDClassNextCSID, true
 	}
 	return "", false, false
 }

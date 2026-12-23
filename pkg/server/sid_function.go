@@ -416,10 +416,28 @@ func (s *SidFunctionServer) unbindSupersededCircuit(sidFunc *v1.SidFunction, ent
 	}
 }
 
+func isReplaceLocatorAction(action v1.Srv6LocalAction) bool {
+	switch action {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE:
+		return true
+	}
+	return false
+}
+
 func (s *SidFunctionServer) getUsidLocator(name string, action v1.Srv6LocalAction) (locator.Locator, error) {
 	loc, ok := s.locatorMgr.Get(name)
 	if !ok {
 		return locator.Locator{}, fmt.Errorf("locator %q: %w", name, locator.ErrLocatorNotFound)
+	}
+	if isReplaceLocatorAction(action) {
+		if loc.Behavior != locator.BehaviorReplaceCSID && loc.Behavior != locator.BehaviorUSID {
+			return locator.Locator{}, fmt.Errorf("locator %q: %s from locator_ref needs a replace_csid or usid locator; a classic locator's SIDs are /128 service SIDs", name, action)
+		}
+		return loc, nil
 	}
 	if loc.Behavior != locator.BehaviorUSID {
 		return locator.Locator{}, fmt.Errorf("locator %q: %s from locator_ref needs a usid locator; a classic locator's SIDs are /128 service SIDs", name, action)
@@ -486,6 +504,9 @@ func applyUsidLocatorShape(sidFunc *v1.SidFunction, loc locator.Locator, name st
 }
 
 func applyReplaceCsidShape(sidFunc *v1.SidFunction, loc locator.Locator, name string) error {
+	if loc.Behavior == locator.BehaviorReplaceCSID {
+		return applyReplaceCsidLocatorShape(sidFunc, loc, name)
+	}
 	if uint16(loc.NodeLen)+uint16(loc.FunctionLen) != 32 {
 		return fmt.Errorf("locator %q (node_len=%d, function_len=%d) cannot mint a 32-bit REPLACE-CSID (requires node_len + function_len == 32)",
 			name, loc.NodeLen, loc.FunctionLen)
@@ -499,6 +520,29 @@ func applyReplaceCsidShape(sidFunc *v1.SidFunction, loc locator.Locator, name st
 	if sidFunc.UsidBlockLen == nil {
 		bl := uint32(loc.BlockLen)
 		sidFunc.UsidBlockLen = &bl
+	}
+	return nil
+}
+
+func applyReplaceCsidLocatorShape(sidFunc *v1.SidFunction, loc locator.Locator, name string) error {
+	csidBits, ok := loc.ReplaceCSIDLenBits()
+	if !ok {
+		return fmt.Errorf("locator %q (node_len=%d, function_len=%d) has unsupported REPLACE-CSID length",
+			name, loc.NodeLen, loc.FunctionLen)
+	}
+	wantCSID := uint32(csidBits)
+	if sidFunc.CsidLen != nil && *sidFunc.CsidLen != wantCSID {
+		return fmt.Errorf("csid_len %d contradicts locator %q (csid %d)", *sidFunc.CsidLen, name, wantCSID)
+	}
+	if sidFunc.UsidBlockLen != nil && *sidFunc.UsidBlockLen != uint32(loc.BlockLen) {
+		return fmt.Errorf("usid_block_len %d contradicts locator %q (block %d)", *sidFunc.UsidBlockLen, name, loc.BlockLen)
+	}
+	if sidFunc.UsidBlockLen == nil {
+		bl := uint32(loc.BlockLen)
+		sidFunc.UsidBlockLen = &bl
+	}
+	if sidFunc.CsidLen == nil {
+		sidFunc.CsidLen = &wantCSID
 	}
 	return nil
 }
@@ -806,7 +850,7 @@ func (s *SidFunctionServer) claimUsidFunction(sidFunc *v1.SidFunction) (func(), 
 		return noop, nil
 	}
 	sid := p.Masked().Addr()
-	loc, ok := s.longestUsidLocator(sid)
+	loc, ok := s.longestCSIDLocator(sid)
 	if !ok {
 		return noop, nil
 	}
@@ -829,16 +873,16 @@ func (s *SidFunctionServer) claimUsidFunction(sidFunc *v1.SidFunction) (func(), 
 	return func() { s.locatorMgr.ReleaseSID(sid) }, nil
 }
 
-// longestUsidLocator returns the most specific uSID locator containing sid.
-// Manager.FindByContaining is behavior-agnostic, so a classic locator nested
-// inside a uSID one would win the longest match and make the claim a no-op,
-// leaving the enclosing uSID allocator free to reissue the same CSID as a
-// service SID.
-func (s *SidFunctionServer) longestUsidLocator(sid netip.Addr) (locator.Locator, bool) {
+// longestCSIDLocator returns the most specific NEXT-C-SID or REPLACE-C-SID
+// locator containing sid. Manager.FindByContaining is behavior-agnostic, so a
+// classic locator nested inside a compressed-SID one would win the longest
+// match and make the claim a no-op, leaving the enclosing allocator free to
+// reissue the same CSID as a service SID.
+func (s *SidFunctionServer) longestCSIDLocator(sid netip.Addr) (locator.Locator, bool) {
 	var best locator.Locator
 	found := false
 	for _, loc := range s.locatorMgr.List() {
-		if loc.Behavior != locator.BehaviorUSID || !loc.Prefix.Contains(sid) {
+		if (loc.Behavior != locator.BehaviorUSID && loc.Behavior != locator.BehaviorReplaceCSID) || !loc.Prefix.Contains(sid) {
 			continue
 		}
 		if !found || loc.Prefix.Bits() > best.Prefix.Bits() {
@@ -2451,8 +2495,9 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Pre
 	if err != nil || !ok {
 		return 0, false, false
 	}
-	if loc.Behavior == locator.BehaviorUSID && entry != nil && usidClaimAction(v1.Srv6LocalAction(entry.Action)) {
-		owner, found := s.longestUsidLocator(sid)
+	if (loc.Behavior == locator.BehaviorUSID || loc.Behavior == locator.BehaviorReplaceCSID) &&
+		entry != nil && usidClaimAction(v1.Srv6LocalAction(entry.Action)) {
+		owner, found := s.longestCSIDLocator(sid)
 		if !found || owner.Name != loc.Name {
 			return 0, false, false
 		}

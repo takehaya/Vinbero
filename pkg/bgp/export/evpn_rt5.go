@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 const (
@@ -70,9 +71,22 @@ func (e *Exporter) buildEVPNRT5Route(st *vrfState, prefix netip.Prefix) (bgp.EVP
 			LocatorNodeLen:  loc.NodeLen,
 			FunctionLen:     loc.FunctionLen,
 		}
+		if loc.Behavior == locator.BehaviorReplaceCSID {
+			r.L3EndpointBehavior = replaceCSIDRT5Behavior(st.binding.EVPNRT5.UseDT46 && st.dt46SID.IsValid(), addr.Is4())
+		}
 	}
 	key := bgp.EVPNIPPrefixKey{RD: r.RD, EthernetTag: r.EthernetTag, Prefix: r.Prefix}
 	return r, key
+}
+
+func replaceCSIDRT5Behavior(useDT46, is4 bool) uint16 {
+	if useDT46 {
+		return bgp.BehaviorEndDT46ReplaceCSID
+	}
+	if is4 {
+		return bgp.BehaviorEndDT4ReplaceCSID
+	}
+	return bgp.BehaviorEndDT6ReplaceCSID
 }
 
 // checkEVPNRT5ExportRTs reports whether EVPN RT5 is enabled and has export RTs

@@ -12,9 +12,8 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // advertise can encode the SRv6 SID Structure sub-sub-TLV (RFC 9252)
 // directly from the locator's metadata.
 //
-// Classic SRv6 (RFC 8986) and uSID (RFC 9800, F3216) locators are both
-// supported: uSID locators build and parse 16-bit service uSIDs with
-// CSID 0 reserved as the container terminator.
+// Classic SRv6 (RFC 8986), uSID / NEXT-C-SID (RFC 9800), and
+// REPLACE-C-SID (RFC 9800) locators are supported.
 service LocatorService {
   rpc LocatorCreate(LocatorCreateRequest) returns (LocatorCreateResponse);
   rpc LocatorDelete(LocatorDeleteRequest) returns (LocatorDeleteResponse);
@@ -23,14 +22,14 @@ service LocatorService {
 }
 
 // LocatorBehaviorMode selects the SID structure semantics. Classic uses
-// RFC 8986 layout; uSID uses RFC 9800 compressed SIDs. The two are not
-// interchangeable -- mixing modes inside one locator would break BGP
-// SID-Structure encoding, so each LocatorBehaviorMode lives in its own
-// Locator instance.
+// RFC 8986 layout; USID (NEXT-C-SID) and REPLACE_CSID use RFC 9800
+// compressed SIDs. Modes are not interchangeable -- each mode lives in
+// its own Locator instance.
 enum LocatorBehaviorMode {
   LOCATOR_BEHAVIOR_MODE_UNSPECIFIED = 0;
   LOCATOR_BEHAVIOR_MODE_CLASSIC = 1;
   LOCATOR_BEHAVIOR_MODE_USID = 2;
+  LOCATOR_BEHAVIOR_MODE_REPLACE_CSID = 3;
 }
 
 // Locator describes a Vinbero locator: the prefix the daemon advertises
@@ -39,10 +38,11 @@ enum LocatorBehaviorMode {
 // The (block_len + node_len) bits at the front of the prefix identify
 // the PE; the next function_len bits identify the local behavior.
 // Constraints depend on behavior: CLASSIC requires the four lengths to
-// sum to 128 (argument_len holds the remainder); USID is fixed to the
-// F3216 structure (block_len == 32, node_len == 16, function_len == 16,
-// argument_len == 0), with the container tail after the function left
-// implicit.
+// sum to 128 (argument_len holds the remainder); USID supports uniform
+// NEXT-C-SID layouts (F3216, F4816, F3232 with argument_len == 0);
+// REPLACE_CSID requires byte-aligned block_len >= 8, node_len + function_len
+// in {16, 32} with function_len > 0, block_len + node_len + function_len <= 120,
+// and argument_len either 0 (implicit) or filling the remainder to 128 bits.
 message Locator {
   string name = 1; // Operator-chosen locator name, e.g. "LOC1-CLASSIC".
   string prefix = 2; // IPv6 prefix, e.g. "fd00:1:1::/48".

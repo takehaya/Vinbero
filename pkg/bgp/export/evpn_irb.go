@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 )
 
@@ -44,6 +45,7 @@ func irbConfigEqual(a, b *BDIRBExportConfig) bool {
 		a.L3Info.V6SID == b.L3Info.V6SID &&
 		a.L3Info.DT46SID == b.L3Info.DT46SID &&
 		a.L3Info.Structure == b.L3Info.Structure &&
+		a.L3Info.LocBehavior == b.L3Info.LocBehavior &&
 		sameStringSet(a.L3Info.L3ExportRTs, b.L3Info.L3ExportRTs)
 }
 
@@ -186,13 +188,29 @@ func (e *EVPNExporter) withdrawAllHostsLocked(bdID uint16, st *bdState) {
 }
 
 func selectIRBL3SID(ip netip.Addr, info L3IRBExportInfo) (netip.Addr, uint16, bool) {
+	isReplace := info.LocBehavior == locator.BehaviorReplaceCSID
 	if info.DT46SID.IsValid() {
+		if isReplace {
+			return info.DT46SID, bgp.BehaviorEndDT46ReplaceCSID, true
+		}
 		return info.DT46SID, srv6BehaviorEndDT46, true
 	}
 	if ip.Is4() {
-		return info.V4SID, 0, info.V4SID.IsValid()
+		if !info.V4SID.IsValid() {
+			return netip.Addr{}, 0, false
+		}
+		if isReplace {
+			return info.V4SID, bgp.BehaviorEndDT4ReplaceCSID, true
+		}
+		return info.V4SID, 0, true
 	}
-	return info.V6SID, 0, info.V6SID.IsValid()
+	if !info.V6SID.IsValid() {
+		return netip.Addr{}, 0, false
+	}
+	if isReplace {
+		return info.V6SID, bgp.BehaviorEndDT6ReplaceCSID, true
+	}
+	return info.V6SID, 0, true
 }
 
 func hostEligibleForIRB(ipStr string, info L3IRBExportInfo) bool {
@@ -237,6 +255,7 @@ func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVP
 		IPAddr:             ip.String(),
 		SRv6SID:            st.sidStr,
 		SIDStructure:       st.structure,
+		EndpointBehavior:   evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
 		L3SRv6SID:          l3SID.String(),
 		L3SIDStructure:     cfg.L3Info.Structure,
 		L3EndpointBehavior: l3Beh,
