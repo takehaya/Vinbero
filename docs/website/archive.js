@@ -108,7 +108,18 @@
                     el.setAttribute(name, value);
                     continue;
                 }
-                const asset = diagrams[value.split('/').pop()];
+                // An image is found by its file name, without query or fragment.
+                const image = url => diagrams[url.split(/[?#]/)[0].split('/').pop()];
+                if (name === 'srcset') {
+                    const candidates = value.trim().split(/(?<=\d[wx]),\s*|,\s+/).map(candidate => {
+                        const [url, ...rest] = candidate.trim().split(/\s+/);
+                        const found = image(url);
+                        return found && [new URL('history/' + found, site).href, ...rest].join(' ');
+                    });
+                    if (candidates.every(Boolean)) el.setAttribute(name, candidates.join(', '));
+                    continue;
+                }
+                const asset = image(value);
                 if (asset) {
                     el.setAttribute(name, new URL('history/' + asset, site));
                 } else if (name === 'href') {

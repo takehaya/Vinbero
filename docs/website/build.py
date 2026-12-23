@@ -82,6 +82,8 @@ FIG_DEF_RE = re.compile(
     r'^!\[([^\]]*)\]\(([^)]*figures/svg/([^/)]+\.svg))\)\{([^}]*)\}\s*$'
 )
 FIG_REF_RE = re.compile(r'^(図)?\[-@fig:([\w-]+)\]$')
+# A raw <img> or <source> tag; a quoted attribute may contain ">".
+IMAGE_TAG = r'<(?:img|source)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>'
 # A link label may hold an image, as in [![Logo](logo.png)](https://...).
 LABEL = r'(?:!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)|[^\]`]|`+[^`]*?`+)*'
 MD_LINK_RE = re.compile(rf'^(!?)\[({LABEL})\]\(([^)\s]+(?:\s+"[^"]*")?)\)$')
@@ -90,11 +92,20 @@ INLINE_TOKEN_RE = re.compile(
     r'(`+[^`]*?`+)'
     rf'|(!?\[{LABEL}\]\([^)\s]+(?:\s+"[^"]*")?\))'
     r'|((?:図)?\[-@fig:[\w-]+\])'
-    # A raw HTML <img> or <source>, outside code spans.
-    r'|(<(?:img|source)\b[^>]*>)'
+    # A raw HTML <img> or <source> on one line, outside code spans.
+    rf'|({IMAGE_TAG})'
 )
 # The image attributes of a raw HTML tag, quoted either way.
 IMAGE_ATTR_RE = re.compile(r'(\s(?:src|srcset)=)(["\'])(.*?)\2', re.S)
+IMAGE_TAG_RE = re.compile(IMAGE_TAG)
+
+
+def srcset_candidates(value: str) -> list[list[str]]:
+    """The candidates of a srcset, each as its URL and descriptors. A comma
+    ends a candidate after a descriptor or before a space, so that a URL
+    may itself contain commas."""
+    return [parts for candidate in re.split(r'(?<=\d[wx]),\s*|,\s+', value.strip())
+            if (parts := candidate.split())]
 FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})')
 MERMAID_FENCE_RE = re.compile(r'^(\s*)(`{3,}|~{3,})\s*mermaid\s*$')
 
@@ -278,7 +289,7 @@ def stage_image(
         raise FileNotFoundError(f"{orig_repo_path}: missing image {raw_target!r} (resolved to {rel_repo})")
     if assets is not None:
         assets.add(rel_repo)
-    return posix_relpath(rel_repo, current_staged) + suffix
+    return quote(posix_relpath(rel_repo, current_staged)) + suffix
 
 
 def stage_tag_images(tag: str, stage) -> str:
@@ -286,10 +297,8 @@ def stage_tag_images(tag: str, stage) -> str:
     def repl(match: re.Match[str]) -> str:
         name, quote_mark, value = match.groups()
         if name.strip().startswith("srcset"):
-            value = ", ".join(
-                " ".join([stage(parts[0]), *parts[1:]])
-                for candidate in value.split(",") if (parts := candidate.split())
-            )
+            value = ", ".join(" ".join([stage(parts[0]), *parts[1:]])
+                              for parts in srcset_candidates(value))
         else:
             value = stage(value)
         return f"{name}{quote_mark}{value}{quote_mark}"
@@ -337,6 +346,7 @@ def transform_inline_line(
         if bang == "!":
             return MD_IMAGE_RE.sub(md_image, md_link)
         label = MD_IMAGE_RE.sub(md_image, label)
+        label = IMAGE_TAG_RE.sub(lambda tag: stage_tag_images(tag.group(0), stage), label)
         new_target = rewrite_link_target(
             target, orig_repo_path, current_staged, links, src
         )
@@ -553,7 +563,7 @@ def normalize_and_verify_built_site(
                 errors.append(f"{lang}: missing copied SVG figures/svg/{svg_name}")
 
     href_re = re.compile(r'href="([^"]+)"')
-    img_re = re.compile(r'<(?:img|source)\b[^>]*>')
+    img_re = IMAGE_TAG_RE
     for html_path in html_files:
         rel_html = html_path.relative_to(site_dir).as_posix()
         if in_book(rel_html) in ("print.html", "404.html"):
@@ -620,8 +630,11 @@ def normalize_and_verify_built_site(
             html_path.write_text(new_content, encoding="utf-8")
         for tag in img_re.findall(content):
             for name, _, value in IMAGE_ATTR_RE.findall(tag):
-                candidates = value.split(",") if name.strip().startswith("srcset") else [value]
-                for image in (c.split()[0] for c in candidates if c.split()):
+                if name.strip().startswith("srcset"):
+                    images = [parts[0] for parts in srcset_candidates(value)]
+                else:
+                    images = [value.strip()]
+                for image in images:
                     if re.match(r'^(?:[a-z][a-z0-9+.-]*:|//|#)', image, re.I):
                         continue
                     path = re.match(r'^([^?#]*)', image).group(1)

@@ -200,6 +200,17 @@ class TestWebsiteBuild(unittest.TestCase):
             self.assertIn(f"[![Logo](design/logo-w.png)]({build.REPO_URL}/blob/main/design/prime.png)", rendered)
             self.assertIn('The packet has src="2001:db8::1".', rendered)
             self.assertEqual(assets, {"design/prime.png", "design/logo-w.png"})
+            (root / "design/traffic graph.png").write_bytes(b"png")
+            text = (
+                '<picture><source media="(width >= 600px)" srcset="../../design/logo-w.png 2x">'
+                '<img src="https://cdn.example.org/a.jpg?crop=12,24"></picture>\n'
+                '[<img src="../../design/traffic%20graph.png" width="100">](https://example.org)\n'
+            )
+            assets = set()
+            rendered = build.transform_markdown(text, "docs/en/README.md", "intro.md", {}, links, src, assets)
+            self.assertIn('srcset="design/logo-w.png 2x"', rendered)
+            self.assertIn('[<img src="design/traffic%20graph.png" width="100">](https://example.org)', rendered)
+            self.assertEqual(assets, {"design/logo-w.png", "design/traffic graph.png"})
             for missing in ('<img src="../../design/missing.png">', "![x](../../design/missing.png)"):
                 with self.assertRaisesRegex(FileNotFoundError, "missing image"):
                     build.transform_markdown(missing, "docs/en/README.md", "intro.md", {}, links, src)
@@ -211,9 +222,15 @@ class TestWebsiteBuild(unittest.TestCase):
             (site / "ja/index.html").write_text('<img src="design/prime.png">')
             (site / "ja/design").mkdir()
             (site / "ja/design/prime.png").write_bytes(b"png")
+            (site / "ja/design/traffic graph.png").write_bytes(b"png")
+            (site / "ja/fine.html").write_text(
+                '<img src="design/prime.png?raw=true#x"><img src="design/traffic%20graph.png">'
+                '<source media="(width >= 600px)" srcset="design/prime.png 2x, '
+                'https://cdn.example.org/a.jpg?crop=12,24 3x">')
             with mock.patch.object(build, "ROOT", Path(tmp)):
                 build.normalize_and_verify_built_site(site, {"ja": ({}, set())})
-                for page in ('<p><img alt="" src="../design/prime.png"></p>',
+                for page in (
+                        '<source media="(width >= 600px)" srcset="design/missing.png 2x">','<p><img alt="" src="../design/prime.png"></p>',
                              "<picture><source srcset='design/prime.png 1x, design/dark.png 2x'></picture>"):
                     (site / "ja/page.html").write_text(page)
                     with self.assertRaisesRegex(SystemExit, "broken image"):
@@ -454,6 +471,9 @@ flowchart LR
                 self.assertFalse(parity.same_block(ja, en.replace(old, new)))
         chain = "```mermaid\nflowchart LR\n    A --- B --- C\n```"
         self.assertFalse(parity.same_block(chain, chain.replace("B", "D")))
+        # A--oB is a circle arrow to B, not the start of an edge text.
+        compact = "```mermaid\nflowchart LR\n    A--oB-->C\n```"
+        self.assertFalse(parity.same_block(compact, compact.replace("--oB", "--xD")))
 
     def test_report_lists_japanese_left_in_english_mermaid(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,6 +646,7 @@ class TestVersionHistory(unittest.TestCase):
             git("config", "user.name", "Docs test")
             for lang in ("ja", "en"):
                 (root / f"docs/{lang}").mkdir(parents=True)
+                (root / f"docs/{lang}/shot.jpg").write_bytes(b"jpg")
                 (root / f"docs/{lang}/README.md").write_text(f"# Old {lang}\n")
                 (root / f"docs/{lang}/home.md").write_text(f"# New {lang}\n")
                 (root / f"docs/{lang}/a.md").write_text(f"# A {lang}\n")
@@ -657,6 +678,9 @@ class TestVersionHistory(unittest.TestCase):
                 build.history.build_archive(root, site, work, head, {}, {"main"}, True, prepare, lambda raw: [])
             data = __import__("json").loads((site / f"commit/{head}/archive.json").read_text())
             self.assertEqual(data["books"]["en"]["intro.html"][1], "docs/en/home.md")
+            # Every image type the books copy is in the archive too.
+            self.assertIn("shot.jpg", data["diagrams"])
+            self.assertTrue((site / "history" / data["diagrams"]["shot.jpg"]).is_file())
 
     def test_pull_requests_build_head_only(self):
         # "" is false in a GitHub expression: `cond && '' || x` always gives x.
