@@ -69,7 +69,7 @@ topology:
       exec:
         - ip addr add 10.10.0.10/24 dev eth1
         - ip link set eth1 up
-        - ip route replace default via 10.10.0.1
+        - ip route replace 10.0.0.0/8 via 10.10.0.1
         - sh -c 'for i in 1 2 3 4 5; do apk add --no-cache iputils >>/tmp/apk.log 2>&1 && break; sleep $((i * 2)); done'
 
     # --- ce-osaka-a: BD 100 host behind pe-osaka (10.10.0.20/24) ------------
@@ -79,7 +79,7 @@ topology:
       exec:
         - ip addr add 10.10.0.20/24 dev eth1
         - ip link set eth1 up
-        - ip route replace default via 10.10.0.1
+        - ip route replace 10.0.0.0/8 via 10.10.0.1
 
     # --- ce-osaka-b: BD 200 host behind pe-osaka (10.20.0.10/24) ------------
     ce-osaka-b:
@@ -88,7 +88,7 @@ topology:
       exec:
         - ip addr add 10.20.0.10/24 dev eth1
         - ip link set eth1 up
-        - ip route replace default via 10.20.0.1
+        - ip route replace 10.0.0.0/8 via 10.20.0.1
 
     # --- ce-nagoya: L3VPN host behind pe-nagoya (10.30.0.10/24) -------------
     ce-nagoya:
@@ -97,7 +97,7 @@ topology:
       exec:
         - ip addr add 10.30.0.10/24 dev eth1
         - ip link set eth1 up
-        - ip route replace default via 10.30.0.1
+        - ip route replace 10.0.0.0/8 via 10.30.0.1
 
   links:
     # Provider IPv6 underlay links (all PEs peer directly with rr-core).
