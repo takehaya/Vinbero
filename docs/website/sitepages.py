@@ -1,14 +1,17 @@
-"""Pages outside the books: the page map, the root page of a version, and
-the redirect page that the archive's short commit links use."""
+"""Pages the builder writes itself: the page map, the root page of a
+version, and the chapter pages that both the books and the archive show."""
 from __future__ import annotations
 
-import html
 import json
 from pathlib import Path
 
 from outline import Outline
 
 LANG_NAMES = {"ja": "日本語", "en": "English"}
+CHAPTER_STRINGS = {
+    "ja": ("この章の構成", "ページ", "概要"),
+    "en": ("In this chapter", "Page", "Summary"),
+}
 
 
 def page_map(outlines: dict[str, Outline]) -> list[dict[str, str]]:
@@ -79,20 +82,10 @@ def root_page(languages: list[str]) -> str:
 """
 
 
-def redirect_page(target: str) -> str:
-    """A page that sends the reader to target, keeping the #fragment."""
-    attr = html.escape(target, quote=True)
-    return f"""<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="utf-8">
-<title>移動しました</title>
-<link rel="canonical" href="{attr}">
-<script>location.replace({json.dumps(target)} + location.hash);</script>
-<meta http-equiv="refresh" content="0; url={attr}">
-</head>
-<body>
-<p>このページは移動しました。<a href="{attr}">新しいページ</a>をご覧ください。</p>
-</body>
-</html>
-"""
+def chapter_markdown(lang: str, title: str, pages: list[tuple[str, str, str]]) -> str:
+    """The Markdown of a chapter's landing page: its title and a table of
+    its pages, each given as (title, link, summary)."""
+    contents, page, summary = CHAPTER_STRINGS[lang]
+    lines = [f"# {title}", "", f"## {contents}", "", f"| {page} | {summary} |", "|---|---|"]
+    lines += [f"| [{name}]({link}) | {text} |" for name, link, text in pages]
+    return "\n".join(lines) + "\n"

@@ -157,20 +157,22 @@
         }
     };
 
+    // v is a row of versions.json, or an archived commit: an archived
+    // version names its catalogue, the pages of each language in it.
     async function change(v) {
         try {
-            const lang = v.languages.includes(docsBook.lang) ? docsBook.lang : v.languages[0];
+            const index = v.archive
+                ? await json(new URL('history/catalogue-' + v.catalogue + '.json', siteRoot)) : null;
+            const languages = index ? Object.keys(index.books) : v.languages;
+            const lang = languages.includes(docsBook.lang) ? docsBook.lang : languages[0];
             const root = new URL(v.path, siteRoot);
             let dest = new URL(lang + '/' + current, root);
             let exists = true;
-            if (current) {
-                if (v.archive) {
-                    const index = await json(new URL('archive.json', root));
-                    exists = Object.hasOwn(index.books[lang], current);
-                } else {
-                    const index = await json(new URL('pages.json', root));
-                    exists = index.pages.some(row => row[lang] === lang + '/' + current);
-                }
+            if (current && index) {
+                exists = Object.hasOwn(index.books[lang], current);
+            } else if (current) {
+                const pages = await json(new URL('pages.json', root));
+                exists = pages.pages.some(row => row[lang] === lang + '/' + current);
             }
             if (exists) dest.hash = location.hash;
             else dest = new URL(lang + '/?missing=page', root);
@@ -267,7 +269,7 @@
                     'Several commits match. Enter more digits.';
             } else {
                 const sha = matches[0];
-                await change({languages: commits[sha], path: 'commit/' + sha + '/', archive: true});
+                await change({path: 'commit/' + sha + '/', archive: true, catalogue: commits[sha]});
             }
         } catch {
             status.textContent = unavailable;

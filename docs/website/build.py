@@ -18,9 +18,10 @@ vendor/, whose checksum is in vendor/SHA256SUMS.
 By default only the current tree is built into build/site/. With
 --all-versions, the newest release tags that contain docs/OUTLINE.md are
 also built, each from its own tree, into build/site/vX.Y.Z/. Older releases
-and commit permalinks share an on-demand article archive. Release tags and
-commits whose tree has no docs/OUTLINE.md are left out. Every version uses
-the build script, CSS and JavaScript of this checkout.
+and commit permalinks share an on-demand article archive (history.py),
+which the site's 404.html opens. Release tags and commits whose tree has no
+docs/OUTLINE.md are left out. Every version uses the build script, CSS and
+JavaScript of this checkout.
 """
 from __future__ import annotations
 
@@ -59,9 +60,6 @@ STRINGS = {
     "ja": {
         "figure": "図",
         "enlarge": "拡大",
-        "chapter_contents": "この章の構成",
-        "page": "ページ",
-        "summary": "概要",
         "versioned_title": "{title}（{ref}）",
         "stub": "このページの日本語版はまだありません。[英語のページ]({other})をご覧ください。",
         "see": "日本語では [{title}]({see}) で同じ内容を説明しています。",
@@ -69,9 +67,6 @@ STRINGS = {
     "en": {
         "figure": "Figure",
         "enlarge": "Enlarge",
-        "chapter_contents": "In this chapter",
-        "page": "Page",
-        "summary": "Summary",
         "versioned_title": "{title} ({ref})",
         "stub": "This page is not available in English yet. Read the [Japanese page]({other}).",
         "see": "Until then, [{title}]({see}) covers the same subject in English.",
@@ -841,21 +836,11 @@ def build_book(
 
     # Generate chapter overview landing pages
     for ch in outline.chapters():
-        ch_lines = [
-            f"# {ch.title}",
-            "",
-            f"## {strings['chapter_contents']}",
-            "",
-            f"| {strings['page']} | {strings['summary']} |",
-            "|---|---|",
-        ]
-        for page in ch.pages:
-            rel_link = posix_relpath(page.staged_path, ch.staged_path)
-            ch_lines.append(f"| [{page.title}]({rel_link}) | {page.summary} |")
-        ch_lines.append("")
         dest = src_dir / ch.staged_path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("\n".join(ch_lines), encoding="utf-8")
+        dest.write_text(sitepages.chapter_markdown(lang, ch.title, [
+            (page.title, posix_relpath(page.staged_path, ch.staged_path), page.summary)
+            for page in ch.pages]), encoding="utf-8")
 
     # Copy custom CSS, and the menu-bar switches with this book's settings
     for asset in THEME_FILES:
@@ -1016,8 +1001,6 @@ def main() -> None:
         sys.exit(str(exc))
     versions = [{"version": "main", "commit": head, "label": MAIN_LABEL, "path": "", "languages": languages}]
     shutil.copy2(vendored_mermaid(), site_dir / MERMAID)
-    # GitHub Pages serves the root 404.html for every missing path.
-    shutil.copy2(site_dir / "ja" / "404.html", site_dir / "404.html")
 
     if versions_dir.exists():
         shutil.rmtree(versions_dir)
@@ -1042,6 +1025,7 @@ def main() -> None:
     versions.extend(history.build_archive(
         ROOT, site_dir, versions_dir / "history", head, tags,
         {v["version"] for v in versions}, args.all_versions, archive_markdown, scan_figures_in_markdown,
+        site_url,
     ))
     order = {name: i for i, name in enumerate(tags)}
     versions.sort(key=lambda row: order.get(row["version"], -1))
