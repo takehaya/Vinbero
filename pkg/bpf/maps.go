@@ -4251,6 +4251,24 @@ func (m *MapOperations) ListBdPeerL2Ext() (map[BdPeerKey]BdPeerL2ExtVal, error) 
 	return result, nil
 }
 
+// ListBdPeerRemotes returns, for each bridge-domain peer, the remote PE
+// sources whose reverse entry (bd_peer_reverse_map) names it. A peer written
+// without a reverse entry is not in it.
+func (m *MapOperations) ListBdPeerRemotes() (map[BdPeerKey][][IPv6AddrLen]byte, error) {
+	result := make(map[BdPeerKey][][IPv6AddrLen]byte)
+	var key BdPeerReverseKey
+	var val BdPeerReverseVal
+	iter := m.objs.BdPeerReverseMap.Iterate()
+	for iter.Next(&key, &val) {
+		pk := BdPeerKey{BdId: key.BdId, Index: val.Index}
+		result[pk] = append(result[pk], key.SrcAddr)
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate bd_peer_reverse_map: %w", err)
+	}
+	return result, nil
+}
+
 // ===== Flush Operations =====
 //
 // Each Flush* method removes every entry from its target map in a single

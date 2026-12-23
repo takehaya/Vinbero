@@ -267,3 +267,40 @@ func TestOrdinaryOwnerInventoryAfterPartialDeletion(t *testing.T) {
 		})
 	}
 }
+
+// ListBdPeerRemotes gives, per peer, the remote sources it was written
+// with: what a restarted writer reads to tell which of its declarations an
+// installed peer belongs to.
+func TestBdPeerRemoteInventory(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	owner := OwnerBGPEVPN(65000)
+	esi := [ESILen]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	src := [16]byte{0x20, 1, 0xd, 0xb8, 15: 2}
+	segment, err := m.CreateBdPeerAtFreeIndexOwned(100, &HeadendEntry{NumSegments: 1}, esi, src, true, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := m.CreateBdPeerAtFreeIndexOwned(100, &HeadendEntry{NumSegments: 1, FloodExclude: 1}, [ESILen]byte{}, [16]byte{}, false, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remotes, err := m.ListBdPeerRemotes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := remotes[BdPeerKey{BdId: 100, Index: segment}]; len(got) != 1 || got[0] != src {
+		t.Fatalf("remotes of peer %d = %x, want %x", segment, got, src)
+	}
+	if got, ok := remotes[BdPeerKey{BdId: 100, Index: plain}]; ok {
+		t.Fatalf("peer %d, written without a reverse entry, lists %x", plain, got)
+	}
+	if _, err := m.DeleteBdPeerOwned(100, segment, owner); err != nil {
+		t.Fatal(err)
+	}
+	if remotes, err = m.ListBdPeerRemotes(); err != nil {
+		t.Fatal(err)
+	}
+	if len(remotes) != 0 {
+		t.Fatalf("a deleted peer still lists remotes: %v", remotes)
+	}
+}
