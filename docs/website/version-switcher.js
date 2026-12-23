@@ -61,7 +61,7 @@ function githubSlug(text, seen) {
         // A malformed escape names no page.
     }
     // Pages serves a file for its name without .html.
-    if (pagePath === 'index' || Object.hasOwn(docsBook.sources, pagePath + '.html') ||
+    if (['index', '404'].includes(pagePath) || Object.hasOwn(docsBook.sources, pagePath + '.html') ||
         Object.hasOwn(docsBook.pages, pagePath + '.html')) pagePath += '.html';
 
     const controls = document.createElement('span');
@@ -83,7 +83,7 @@ function githubSlug(text, seen) {
             item.setAttribute('aria-current', 'true');
         } else if (docsBook.languages.includes(lang)) {
             item = document.createElement('a');
-            const target = docsBook.pages[pagePath] || '';
+            const target = Object.hasOwn(docsBook.pages, pagePath) ? docsBook.pages[pagePath] : '';
             const translated = new URL(lang + '/' + target, versionRoot);
             if (pagePath && !target && pagePath !== 'index.html') translated.searchParams.set('missing', 'page');
             item.href = translated.href;
@@ -241,7 +241,8 @@ function githubSlug(text, seen) {
             if (!dialog.open) dialog.showModal();
         }
     }
-    // The rows of versions.json, fetched once; after a failure, again.
+    // The rows of versions.json, fetched once. After a failure they are
+    // fetched again when the selector opens or a ref is submitted.
     let versionRows = null;
     const versions = () => versionRows ||= json(new URL('versions.json', siteRoot)).catch(error => {
         versionRows = null;
@@ -308,7 +309,7 @@ function githubSlug(text, seen) {
     const value = () => input.value.trim().toLowerCase();
     input.oninput = async () => {
         status.textContent = '';
-        show(await versions().catch(() => []), value());
+        show(versionRows ? await versionRows.catch(() => []) : [], value());
     };
     // A tag or commit that has a book here opens it; any other commit or
     // release tag opens this page's source file at it on GitHub.
@@ -320,9 +321,11 @@ function githubSlug(text, seen) {
             rows = await versions();
         } catch {
             // Without the list, a listed version would open on GitHub.
-            status.textContent = unavailable;
+            if (dialog.open) status.textContent = unavailable;
             return;
         }
+        // The reader may have closed the selector or changed the ref meanwhile.
+        if (!dialog.open || ref !== value()) return;
         const exact = rows.find(row => row.version === ref) ||
             (/^[0-9a-f]{7,40}$/.test(ref) && rows.find(row => row.commit?.startsWith(ref)));
         if (exact) return change(exact);

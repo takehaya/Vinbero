@@ -620,8 +620,10 @@ const book = {
 // The menu bar of a book page at href, with a fake DOM that is just enough
 // for the switcher: the page has three headings and, after the second, an
 // element with the id "figure".
-function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersions = 0} = {}) {
+function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersions = 0, hold = false} = {}) {
     const location = new URL(href);
+    let release = () => {}, fetches = 0;
+    const gate = hold ? new Promise(resolve => { release = resolve; }) : null;
     const events = [];
     location.assign = url => events.push('assign ' + url);
     const created = [];
@@ -652,6 +654,8 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
     };
     const fetch = async url => {
         const name = String(url).slice(site.length);
+        if (name === 'versions.json') fetches++;
+        if (name === 'versions.json' && gate) await gate;
         if (name === 'versions.json' && failVersions-- > 0) return {ok: false};
         const body = name === 'versions.json' ? rows :
             name.endsWith('pages.json') ? {pages: [{en: 'en/examples/end.html', ja: 'ja/examples/end.html'}]} : undefined;
@@ -663,13 +667,20 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
         {document, location, fetch, navigator, URL, Node: {DOCUMENT_POSITION_FOLLOWING: 4}, path_to_root: pathToRoot});
     const find = className => created.find(el => el.className === className);
     const dialog = find('versions-dialog');
+    // Let the first fetch of versions.json settle, as it would before a reader acts.
+    const settle = () => new Promise(resolve => setTimeout(resolve, 0));
     return {
-        events,
-        copy: async () => { await find('copy-permalink').onclick(); return events.at(-1); },
-        open: async ref => {
+        events, dialog, release, fetches: () => fetches,
+        lang: created.find(el => el.hreflang)?.href,
+        copy: async () => { await settle(); await find('copy-permalink').onclick(); return events.at(-1); },
+        submit: ref => {
             dialog.querySelector('input').value = ref;
             dialog.open = true;
-            await dialog.querySelector('form').onsubmit({preventDefault() {}});
+            return dialog.querySelector('form').onsubmit({preventDefault() {}});
+        },
+        async open(ref) {
+            await settle();
+            await this.submit(ref);
             return events.at(-1);
         },
     };
@@ -701,10 +712,31 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
     assert.equal(await page(end + '#quick-start', {pathToRoot: '../'}).open('abcdef1'),
                  'assign ' + site + 'v0.1.0/en/examples/end.html#quick-start');
     assert.equal(await page(end, {pathToRoot: '../'}).open('v0.1.0'), 'assign ' + site + 'v0.1.0/en/examples/end.html');
-    // Without versions.json nothing opens; the next try fetches it again.
-    const flaky = page(end, {pathToRoot: '../', failVersions: 1});
+    // Without versions.json nothing opens (the first fetch and the one the
+    // submit starts fail); the next try fetches it again.
+    const flaky = page(end, {pathToRoot: '../', failVersions: 2});
     assert.equal(await flaky.open('v0.1.0'), undefined);
     assert.equal(await flaky.open('v0.1.0'), 'assign ' + site + 'v0.1.0/en/examples/end.html');
+    // Typing does not fetch versions.json again after a failure.
+    const typing = page(end, {pathToRoot: '../', failVersions: 9});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    for (const ref of ['a', 'ab', 'abc']) {
+        typing.dialog.querySelector('input').value = ref;
+        await typing.dialog.querySelector('input').oninput();
+    }
+    assert.equal(typing.fetches(), 1);
+    // Nothing opens once the reader has closed the selector.
+    const slow = page(end, {pathToRoot: '../', hold: true});
+    const submitted = slow.submit('abcdef0');
+    slow.dialog.open = false;
+    slow.release();
+    await submitted;
+    assert.deepEqual(slow.events, []);
+    // The language switch finds the page named without .html, and nothing for
+    // a name that only an object property has; the 404 page is no article.
+    assert.equal(page(end, {pathToRoot: '../'}).lang, site + 'ja/examples/end.html');
+    assert.equal(page(site + 'en/%63onstructor').lang, site + 'ja/?missing=page');
+    assert.equal(await page(site + 'en/404').open('v0.1.0'), 'assign ' + site + 'v0.1.0/en/');
 })().catch(error => { console.log(error); process.exit(1); });
 """], input=script, text=True, check=True)
 
