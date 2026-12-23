@@ -610,6 +610,17 @@ func TestDynamicNeighborGhostPeerDoesNotLockOutCap(t *testing.T) {
 	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ACTIVE)); evict != "" {
 		t.Fatalf("previously-established peer 2 ACTIVE evicted = %q, want empty (GR wait)", evict)
 	}
+	// A failed reconnect attempt during GR helper wait (OPENSENT -> IDLE -> ACTIVE)
+	// must NOT evict peer 2 or tear down its stale routes before the restart timer ends.
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_OPENSENT)); evict != "" {
+		t.Fatalf("peer 2 GR reconnect OPENSENT evicted = %q, want empty", evict)
+	}
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_IDLE)); evict != "" {
+		t.Fatalf("peer 2 failed GR reconnect IDLE evicted = %q, want empty (GR helper must keep stale routes)", evict)
+	}
+	if evict := s.evaluateDynamicPeerEvent(mkEv("10.241.0.2", gobgppkt.BGP_FSM_ACTIVE)); evict != "" {
+		t.Fatalf("peer 2 failed GR reconnect ACTIVE evicted = %q, want empty (GR helper must keep stale routes)", evict)
+	}
 
 	// 2. Live GoBGP loopback test: TCP connect-then-close ghost from 127.0.0.2 must not
 	// lock out a subsequent legitimate dynamic BGP client from 127.0.0.3 with max_dynamic_peers=1.
@@ -640,7 +651,8 @@ func TestDynamicNeighborGhostPeerDoesNotLockOutCap(t *testing.T) {
 		t.Fatalf("hub.AddDynamicNeighbor: %v", err)
 	}
 
-	// Complete a raw TCP handshake from 127.0.0.2 and close immediately without BGP OPEN.
+	// Complete a raw TCP handshake from 127.0.0.2, wait until GoBGP accepts the
+	// dynamic peer into neighborMap, then close immediately without BGP OPEN.
 	dialer := &net.Dialer{
 		LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")},
 		Timeout:   2 * time.Second,
@@ -648,6 +660,17 @@ func TestDynamicNeighborGhostPeerDoesNotLockOutCap(t *testing.T) {
 	conn, err := dialer.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", hubPort))
 	if err != nil {
 		t.Fatalf("ghost TCP dial: %v", err)
+	}
+	acceptDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(acceptDeadline) {
+		if _, gerr := hub.GetPeer(ctx, "127.0.0.2"); gerr == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, gerr := hub.GetPeer(ctx, "127.0.0.2"); gerr != nil {
+		_ = conn.Close()
+		t.Fatalf("hub did not accept ghost dynamic peer 127.0.0.2: %v", gerr)
 	}
 	_ = conn.Close()
 

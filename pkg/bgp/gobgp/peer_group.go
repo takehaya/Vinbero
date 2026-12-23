@@ -583,6 +583,9 @@ func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.Bg
 					zap.String("peer", peerAddr), zap.Error(err))
 				continue
 			}
+			s.dynMu.Lock()
+			delete(s.establishedDynamic, peerAddr)
+			s.dynMu.Unlock()
 			s.logger.Warn("evicted over-cap dynamic BGP peer", zap.String("peer", peerAddr))
 		}
 	}
@@ -618,9 +621,6 @@ func (s *Session) evaluateDynamicPeerEvent(ev *apiutil.WatchEventMessage_PeerEve
 	state := ev.Peer.State.SessionState
 	if state < gobgppkt.BGP_FSM_OPENSENT {
 		return s.handleDynamicPreOpenLocked(addr, canon, pg)
-	}
-	if state == gobgppkt.BGP_FSM_OPENSENT {
-		delete(s.establishedDynamic, canon)
 	}
 	if pg == "" {
 		return ""
