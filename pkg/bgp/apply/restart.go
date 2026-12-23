@@ -18,7 +18,7 @@ import (
 // their state is removed at boot, and a session lists only these in its
 // Graceful Restart Capability, so the peers remove this node's routes of the
 // others when its session goes down.
-var GracefulRestartFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyIPv6Unicast}
+var GracefulRestartFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
 
 // retainedState is the forwarding state an earlier run's applier left in the
 // pinned maps and the kernel FIB, kept until SweepRetained.

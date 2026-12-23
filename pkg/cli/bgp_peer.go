@@ -53,7 +53,7 @@ func bgpPeerGetCmd() *cli.Command {
 		Name:  "get",
 		Usage: "Show detailed status for one BGP peer",
 		Flags: []cli.Flag{
-			&cli.StringFlag{Name: "neighbor", Required: true, Usage: "Neighbor IP address"},
+			&cli.StringFlag{Name: "neighbor", Aliases: []string{"interface"}, Required: true, Usage: "Neighbor IP address or interface name"},
 		},
 		Action: func(c *cli.Context) error {
 			clients := clientsFromContext(c)
@@ -74,15 +74,17 @@ func bgpPeerGetCmd() *cli.Command {
 
 func bgpPeerConfigFlags() []cli.Flag {
 	return []cli.Flag{
-		&cli.StringFlag{Name: "neighbor", Required: true, Usage: "Neighbor IP address"},
-		&cli.UintFlag{Name: "peer-asn", Required: true, Usage: "Peer autonomous system number"},
+		&cli.StringFlag{Name: "neighbor", Usage: "Neighbor IP address (mutually exclusive with --interface)"},
+		&cli.StringFlag{Name: "interface", Usage: "Unnumbered BGP interface name (mutually exclusive with --neighbor)"},
+		&cli.StringFlag{Name: "peer-group", Usage: "Peer group name to inherit settings from"},
+		&cli.UintFlag{Name: "peer-asn", Usage: "Peer autonomous system number (optional when using --peer-group or --interface)"},
 		&cli.StringFlag{Name: "description", Usage: "Human-readable peer description"},
 		&cli.StringFlag{Name: "local-address", Usage: "Local transport IP address"},
 		&cli.UintFlag{Name: "remote-port", Usage: "Remote TCP port (default 179)"},
 		&cli.UintFlag{Name: "hold-time", Value: 90, Usage: "Hold timer in seconds"},
 		&cli.UintFlag{Name: "keepalive", Value: 30, Usage: "Keepalive interval in seconds"},
 		&cli.UintFlag{Name: "connect-retry", Value: 5, Usage: "ConnectRetry timer in seconds"},
-		&cli.StringFlag{Name: "families", Usage: "Comma-separated address families (vpnv4,vpnv6,evpn,ipv6_unicast,sr_policy_ipv6,mup_ipv4,mup_ipv6)"},
+		&cli.StringFlag{Name: "families", Usage: "Comma-separated address families (vpnv4,vpnv6,evpn,ipv4_unicast,ipv6_unicast,sr_policy_ipv6,mup_ipv4,mup_ipv6)"},
 		&cli.BoolFlag{Name: "passive", Usage: "Accept inbound TCP connections only"},
 		&cli.BoolFlag{Name: "add-paths-receive", Usage: "Negotiate ADD-PATH receive"},
 		&cli.UintFlag{Name: "ebgp-multihop", Usage: "eBGP multihop TTL (0 = disabled)"},
@@ -100,6 +102,11 @@ func bgpPeerConfigFlags() []cli.Flag {
 }
 
 func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
+	neighbor := strings.TrimSpace(c.String("neighbor"))
+	iface := strings.TrimSpace(c.String("interface"))
+	if (neighbor == "") == (iface == "") {
+		return nil, fmt.Errorf("exactly one of --neighbor or --interface must be set")
+	}
 	peerASN, err := uint32Flag(c, "peer-asn")
 	if err != nil {
 		return nil, err
@@ -108,18 +115,8 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	holdTime, err := uint32Flag(c, "hold-time")
-	if err != nil {
-		return nil, err
-	}
-	keepalive, err := uint32Flag(c, "keepalive")
-	if err != nil {
-		return nil, err
-	}
-	if c.IsSet("hold-time") && !c.IsSet("keepalive") {
-		keepalive = holdTime / 3
-	}
-	connectRetry, err := uint32Flag(c, "connect-retry")
+	peerGroup := strings.TrimSpace(c.String("peer-group"))
+	holdTime, keepalive, connectRetry, err := bgpPeerTimersFromFlags(c, peerGroup != "")
 	if err != nil {
 		return nil, err
 	}
@@ -136,22 +133,49 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 		return nil, err
 	}
 	return &v1.BgpPeerConfig{
-		Neighbor:        c.String("neighbor"),
-		PeerAsn:         peerASN,
-		Description:     c.String("description"),
-		LocalAddress:    c.String("local-address"),
-		RemotePort:      remotePort,
-		HoldTimeSec:     holdTime,
-		KeepaliveSec:    keepalive,
-		ConnectRetrySec: connectRetry,
-		Families:        csvFlag(c.String("families")),
-		Passive:         c.Bool("passive"),
-		AddPathsReceive: c.Bool("add-paths-receive"),
-		EbgpMultihop:    multihop,
-		AdminDown:       c.Bool("admin-down"),
-		Auth:            authCfg,
-		Bfd:             bfdCfg,
+		Neighbor:          neighbor,
+		NeighborInterface: iface,
+		PeerGroup:         peerGroup,
+		PeerAsn:           peerASN,
+		Description:       c.String("description"),
+		LocalAddress:      c.String("local-address"),
+		RemotePort:        remotePort,
+		HoldTimeSec:       holdTime,
+		KeepaliveSec:      keepalive,
+		ConnectRetrySec:   connectRetry,
+		Families:          csvFlag(c.String("families")),
+		Passive:           c.Bool("passive"),
+		AddPathsReceive:   c.Bool("add-paths-receive"),
+		EbgpMultihop:      multihop,
+		AdminDown:         c.Bool("admin-down"),
+		Auth:              authCfg,
+		Bfd:               bfdCfg,
 	}, nil
+}
+
+func bgpPeerTimersFromFlags(c *cli.Context, hasPeerGroup bool) (hold, keepalive, connectRetry uint32, err error) {
+	if !hasPeerGroup || c.IsSet("hold-time") {
+		hold, err = uint32Flag(c, "hold-time")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	if !hasPeerGroup || c.IsSet("keepalive") {
+		keepalive, err = uint32Flag(c, "keepalive")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	if c.IsSet("hold-time") && !c.IsSet("keepalive") {
+		keepalive = hold / 3
+	}
+	if !hasPeerGroup || c.IsSet("connect-retry") {
+		connectRetry, err = uint32Flag(c, "connect-retry")
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	return hold, keepalive, connectRetry, nil
 }
 
 func bgpPeerAuthFromFlags(c *cli.Context) (*v1.BgpPeerAuth, error) {
@@ -256,7 +280,7 @@ func bgpPeerDeleteCmd() *cli.Command {
 		Name:  "delete",
 		Usage: "Delete a runtime BGP peer",
 		Flags: []cli.Flag{
-			&cli.StringFlag{Name: "neighbor", Required: true, Usage: "Neighbor IP address"},
+			&cli.StringFlag{Name: "neighbor", Aliases: []string{"interface"}, Required: true, Usage: "Neighbor IP address or interface name"},
 		},
 		Action: func(c *cli.Context) error {
 			clients := clientsFromContext(c)
@@ -276,7 +300,7 @@ func bgpPeerResetCmd() *cli.Command {
 		Name:  "reset",
 		Usage: "Hard or soft reset a BGP peer session",
 		Flags: []cli.Flag{
-			&cli.StringFlag{Name: "neighbor", Required: true, Usage: "Neighbor IP address"},
+			&cli.StringFlag{Name: "neighbor", Aliases: []string{"interface"}, Required: true, Usage: "Neighbor IP address or interface name"},
 			&cli.StringFlag{Name: "direction", Value: "hard", Usage: "hard | soft-in | soft-out | soft-both"},
 			&cli.StringFlag{Name: "communication", Usage: "Optional RFC 8203 shutdown communication"},
 		},
@@ -304,7 +328,7 @@ func bgpPeerEnableCmd() *cli.Command {
 		Name:  "enable",
 		Usage: "Administratively enable a BGP peer",
 		Flags: []cli.Flag{
-			&cli.StringFlag{Name: "neighbor", Required: true, Usage: "Neighbor IP address"},
+			&cli.StringFlag{Name: "neighbor", Aliases: []string{"interface"}, Required: true, Usage: "Neighbor IP address or interface name"},
 		},
 		Action: func(c *cli.Context) error {
 			clients := clientsFromContext(c)
@@ -324,7 +348,7 @@ func bgpPeerDisableCmd() *cli.Command {
 		Name:  "disable",
 		Usage: "Administratively disable a BGP peer",
 		Flags: []cli.Flag{
-			&cli.StringFlag{Name: "neighbor", Required: true, Usage: "Neighbor IP address"},
+			&cli.StringFlag{Name: "neighbor", Aliases: []string{"interface"}, Required: true, Usage: "Neighbor IP address or interface name"},
 			&cli.StringFlag{Name: "communication", Usage: "Optional RFC 8203 shutdown communication"},
 		},
 		Action: func(c *cli.Context) error {
@@ -525,11 +549,13 @@ func parseCLITcpAoAlgorithm(raw string) (v1.BgpTcpAoAlgorithm, error) {
 }
 
 func printBgpPeersTable(peers []*v1.BgpPeerStatus) {
-	headers := []string{"NEIGHBOR", "ASN", "STATE", "AUTH", "BFD", "FAMILIES", "OWNER", "DESCRIPTION"}
+	headers := []string{"NEIGHBOR", "INTERFACE", "GROUP", "ASN", "STATE", "AUTH", "BFD", "FAMILIES", "OWNER", "DESCRIPTION"}
 	rows := make([][]string, 0, len(peers))
 	for _, p := range peers {
 		owner := "runtime"
-		if p.GetConfigOwned() {
+		if p.GetDynamic() {
+			owner = "dynamic"
+		} else if p.GetConfigOwned() {
 			owner = "config"
 		}
 		authStr := formatProtoEnum(p.GetAuth().GetMode(), "BGP_PEER_AUTH_MODE_")
@@ -544,6 +570,8 @@ func printBgpPeersTable(peers []*v1.BgpPeerStatus) {
 		}
 		rows = append(rows, []string{
 			p.GetNeighbor(),
+			p.GetNeighborInterface(),
+			p.GetPeerGroup(),
 			strconv.FormatUint(uint64(p.GetPeerAsn()), 10),
 			p.GetSessionState(),
 			authStr,

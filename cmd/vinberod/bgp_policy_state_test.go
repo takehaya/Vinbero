@@ -42,8 +42,18 @@ func (r *recordingPolicyBootSession) PutTcpAoKeychain(_ context.Context, kc auth
 	return nil
 }
 
+func (r *recordingPolicyBootSession) PutPeerGroup(_ context.Context, pg bgp.PeerGroupConfig) error {
+	r.events = append(r.events, "peer_group:"+pg.Name)
+	return nil
+}
+
 func (r *recordingPolicyBootSession) AddPeer(_ context.Context, p bgp.PeerConfig) error {
-	r.events = append(r.events, "peer:"+p.Neighbor)
+	r.events = append(r.events, "peer:"+p.Key())
+	return nil
+}
+
+func (r *recordingPolicyBootSession) AddDynamicNeighbor(_ context.Context, dn bgp.DynamicNeighborConfig) error {
+	r.events = append(r.events, "dynamic:"+dn.Prefix+"@"+dn.PeerGroup)
 	return nil
 }
 

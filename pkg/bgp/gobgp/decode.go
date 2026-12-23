@@ -482,6 +482,44 @@ func decodeNextHop(attrs []gobgppkt.PathAttributeInterface) string {
 	return ""
 }
 
+// decodeUnicastNextHop decodes the next hop of an ipv4_unicast or ipv6_unicast
+// path. For RFC 5549/8950 unnumbered sessions it falls back to LinkLocalNexthop
+// when the global MP_REACH_NLRI next hop is unspecified, and attaches the
+// peer's egress interface zone (from p.PeerAddress.Zone()) to any unzoned
+// link-local next hop so the FIB injector knows which interface to target.
+func decodeUnicastNextHop(p *apiutil.Path) string {
+	nh := extractUnicastNextHopAttr(p.Attrs)
+	if !nh.IsValid() {
+		return ""
+	}
+	if nh.Is6() && nh.IsLinkLocalUnicast() && nh.Zone() == "" && p.PeerAddress.Zone() != "" {
+		nh = nh.WithZone(p.PeerAddress.Zone())
+	}
+	return nh.String()
+}
+
+func extractUnicastNextHopAttr(attrs []gobgppkt.PathAttributeInterface) netip.Addr {
+	for _, a := range attrs {
+		switch attr := a.(type) {
+		case *gobgppkt.PathAttributeMpReachNLRI:
+			if attr.Nexthop.IsValid() && !attr.Nexthop.WithZone("").IsUnspecified() {
+				return attr.Nexthop
+			}
+			if attr.LinkLocalNexthop.IsValid() {
+				return attr.LinkLocalNexthop
+			}
+			if attr.Nexthop.IsValid() {
+				return attr.Nexthop
+			}
+		case *gobgppkt.PathAttributeNextHop:
+			if attr.Value.IsValid() {
+				return attr.Value
+			}
+		}
+	}
+	return netip.Addr{}
+}
+
 // nlriString renders an NLRI, tolerating a nil interface value.
 func nlriString(n gobgppkt.NLRI) string {
 	if n == nil {

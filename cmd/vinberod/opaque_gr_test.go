@@ -73,7 +73,10 @@ func TestBGPPeerConfigs_OpaqueFamilyGracefulRestart(t *testing.T) {
 		t.Fatal("GracefulRestart.Restarting = false, want true")
 	}
 
-	waits := restartWaits(peers, zap.NewNop())
+	waits, hold := restartWaits(peers, nil, nil, zap.NewNop())
+	if hold {
+		t.Fatal("holdUntilTimeout = true, want false")
+	}
 	if len(waits) != 1 {
 		t.Fatalf("len(waits) = %d, want 1", len(waits))
 	}

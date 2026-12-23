@@ -18,6 +18,8 @@ func bgpCommand() *cli.Command {
 		Usage: "Manage BGP peers, policies, authentication, BFD, and routes",
 		Subcommands: []*cli.Command{
 			bgpPeerCommand(),
+			bgpPeerGroupCommand(),
+			bgpDynamicNeighborCommand(),
 			bgpPolicyCommand(),
 			bgpTcpAoCommand(),
 			bgpBfdCommand(),

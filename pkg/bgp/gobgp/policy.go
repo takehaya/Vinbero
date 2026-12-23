@@ -197,6 +197,9 @@ func (s *Session) DeletePolicy(ctx context.Context, name string) error {
 	if target, dir, used := s.policyReferencedByLocked(name); used {
 		return fmt.Errorf("%w: %q referenced by %s/%s", bgp.ErrPolicyInUse, name, target, dir)
 	}
+	if pg := s.policyReferencedByPeerGroup(name); pg != "" {
+		return fmt.Errorf("%w: %q referenced by peer group %q", bgp.ErrPolicyInUse, name, pg)
+	}
 	if err := srv.DeletePolicy(ctx, &gobgpapi.DeletePolicyRequest{
 		Policy:             &gobgpapi.Policy{Name: name},
 		All:                true,
@@ -244,11 +247,23 @@ func (s *Session) SetPolicyAssignment(ctx context.Context, assignment bgp.Policy
 			return fmt.Errorf("%w: %s", bgp.ErrPolicyNotFound, pname)
 		}
 	}
+	key := norm.Key()
+	prev, hadPrev := s.assignments[key]
+	// Publish the assignment and non-global count BEFORE probing GoBGP so any
+	// dynamic neighbor admitted concurrently either is found by lookupAPIPeer
+	// below or observes peerAssignmentCount > 0 in evaluateDynamicPeerEvent.
+	s.assignments[key] = norm.Clone()
+	s.syncPeerAssignmentCountLocked()
 	livePeer, err := s.applyAssignmentToGoBGPLocked(ctx, srv, norm)
 	if err != nil {
+		if hadPrev {
+			s.assignments[key] = prev
+		} else {
+			delete(s.assignments, key)
+		}
+		s.syncPeerAssignmentCountLocked()
 		return err
 	}
-	s.assignments[norm.Key()] = norm.Clone()
 	if !softReset {
 		return nil
 	}
@@ -288,6 +303,7 @@ func (s *Session) DeletePolicyAssignment(ctx context.Context, target string, dir
 		return err
 	}
 	delete(s.assignments, key)
+	s.syncPeerAssignmentCountLocked()
 	if !softReset {
 		return nil
 	}
@@ -334,7 +350,9 @@ func (s *Session) applyAssignmentToGoBGPLocked(ctx context.Context, srv *gobgpsr
 		return false, fmt.Errorf("lookup peer %s: %w", a.Target, err)
 	}
 	if existing == nil {
-		// Pre-staged before AddPeer: AddPeer injects ApplyPolicy on peer creation.
+		// Pre-staged before AddPeer or dynamic neighbor connection:
+		// AddPeer injects ApplyPolicy on static peer creation, and the
+		// dynamic peer watcher re-applies s.assignments on dynamic admission.
 		return false, nil
 	}
 	if err := srv.SetPolicyAssignment(ctx, &gobgpapi.SetPolicyAssignmentRequest{
@@ -360,23 +378,60 @@ func (s *Session) clearAssignmentInGoBGPLocked(ctx context.Context, srv *gobgpsr
 		}
 		return false, nil
 	}
-	existing, err := s.lookupAPIPeer(ctx, srv, target)
+	existing, resolved, err := s.resolveLivePeer(ctx, srv, target, false)
 	if err != nil {
 		return false, fmt.Errorf("lookup peer %s: %w", target, err)
 	}
 	if existing == nil {
 		return false, nil
 	}
+	if resolved == "" {
+		resolved = target
+	}
+	if pgAssignment := s.peerGroupFallbackAssignmentLocked(existing, dir, resolved); pgAssignment != nil {
+		if err := srv.SetPolicyAssignment(ctx, &gobgpapi.SetPolicyAssignmentRequest{
+			Assignment: pgAssignment,
+		}); err != nil {
+			return false, fmt.Errorf("restore peer group %s policy for peer %s: %w", dir, resolved, err)
+		}
+		return true, nil
+	}
 	if err := srv.DeletePolicyAssignment(ctx, &gobgpapi.DeletePolicyAssignmentRequest{
 		Assignment: &gobgpapi.PolicyAssignment{
-			Name:      target,
+			Name:      resolved,
 			Direction: policyDirectionToAPI(dir),
 		},
 		All: true,
 	}); err != nil {
-		return false, fmt.Errorf("delete peer %s %s policy assignment: %w", target, dir, err)
+		return false, fmt.Errorf("delete peer %s %s policy assignment: %w", resolved, dir, err)
 	}
 	return true, nil
+}
+
+func (s *Session) peerGroupFallbackAssignmentLocked(existing *gobgpapi.Peer, dir bgp.PolicyDirection, peerAddr string) *gobgpapi.PolicyAssignment {
+	pgName := existing.GetConf().GetPeerGroup()
+	if pgName == "" {
+		pgName = existing.GetState().GetPeerGroup()
+	}
+	if pgName == "" {
+		return nil
+	}
+	s.dynMu.Lock()
+	pg, ok := s.peerGroups[pgName]
+	s.dynMu.Unlock()
+	if !ok {
+		return nil
+	}
+	names, def := pg.ImportPolicies, pg.DefaultImportAction
+	if dir == bgp.PolicyDirectionExport {
+		names, def = pg.ExportPolicies, pg.DefaultExportAction
+	}
+	if len(names) == 0 && def == "" {
+		return nil
+	}
+	pa := peerGroupPolicyAssignment(dir, names, def)
+	pa.Name = peerAddr
+	return pa
 }
 
 func (s *Session) softResetPolicyDirection(ctx context.Context, srv *gobgpsrv.BgpServer, addr string, dir bgp.PolicyDirection) error {
@@ -399,10 +454,23 @@ func (s *Session) softResetPolicyDirection(ctx context.Context, srv *gobgpsrv.Bg
 	return nil
 }
 
+func (s *Session) syncPeerAssignmentCountLocked() {
+	var n int32
+	for k := range s.assignments {
+		if k.Target != bgp.PolicyTargetGlobal {
+			n++
+		}
+	}
+	s.peerAssignmentCount.Store(n)
+}
+
 func (s *Session) buildPeerApplyPolicy(canonNeighbor string) *gobgpapi.ApplyPolicy {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	return s.buildPeerApplyPolicyLocked(canonNeighbor)
+}
 
+func (s *Session) buildPeerApplyPolicyLocked(canonNeighbor string) *gobgpapi.ApplyPolicy {
 	imp, hasImp := s.assignments[bgp.PolicyAssignmentKey{Target: canonNeighbor, Direction: bgp.PolicyDirectionImport}]
 	exp, hasExp := s.assignments[bgp.PolicyAssignmentKey{Target: canonNeighbor, Direction: bgp.PolicyDirectionExport}]
 	if !hasImp && !hasExp {

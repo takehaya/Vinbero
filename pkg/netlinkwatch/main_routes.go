@@ -18,8 +18,8 @@ import (
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 )
 
-// MainRouteChanges are changes of the IPv6 routes in the kernel's main table,
-// each prefix once.
+// MainRouteChanges are changes of the IPv4 and IPv6 routes in the kernel's
+// main table, each prefix once.
 type MainRouteChanges struct {
 	// Gone are the prefixes a Vinbero BGP route (RTPROT_BGP, fib.RouteMetric)
 	// was removed for, by the kernel or by any program, this daemon included.
@@ -46,9 +46,9 @@ type mainRouteWatch struct {
 	missed          bool
 }
 
-// WatchMainRoutes calls handle with the changes of the IPv6 main table in the
-// calling thread's network namespace, until stop is called; stop returns once
-// handle does not run any more. handle runs on a goroutine of its own, in that
+// WatchMainRoutes calls handle with the changes of the IPv4 and IPv6 main
+// table in the calling thread's network namespace, until stop is called; stop
+// returns once handle does not run any more. handle runs on a goroutine of its own, in that
 // namespace: the changes that arrive while it runs, those its own writes cause
 // among them, are read meanwhile and merged for its next call, so a handle that
 // writes many routes does not overflow the subscription. When it returns an
@@ -148,7 +148,7 @@ func (w *mainRouteWatch) record(ctx context.Context, updates <-chan netlink.Rout
 
 // mainRouteChange is the change u stands for, if any.
 func mainRouteChange(u netlink.RouteUpdate) MainRouteChanges {
-	if u.Table != unix.RT_TABLE_MAIN || u.Family != unix.AF_INET6 || u.Dst == nil {
+	if u.Table != unix.RT_TABLE_MAIN || (u.Family != unix.AF_INET6 && u.Family != unix.AF_INET) || u.Dst == nil {
 		return MainRouteChanges{}
 	}
 	p, ok := fib.IPNetToPrefix(u.Dst)

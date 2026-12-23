@@ -252,6 +252,8 @@ func vinberoFamilyToAPI(f bgp.Family) (gobgppkt.Family, error) {
 		return gobgppkt.RF_IPv4_VPN, nil
 	case bgp.FamilyVPNv6:
 		return gobgppkt.RF_IPv6_VPN, nil
+	case bgp.FamilyIPv4Unicast:
+		return gobgppkt.RF_IPv4_UC, nil
 	case bgp.FamilyIPv6Unicast:
 		return gobgppkt.RF_IPv6_UC, nil
 	case bgp.FamilySRPolicyIPv6:

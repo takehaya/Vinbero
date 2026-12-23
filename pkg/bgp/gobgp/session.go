@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,13 +73,32 @@ type Session struct {
 	// adminMu serializes peer lifecycle and admin-state transitions so an
 	// async GoBGP FSM adminStateCh operation converges before a subsequent
 	// UpdatePeer/EnablePeer/DisablePeer observes or overrides it.
-	// Lock order when multiple mutexes are held: adminMu -> policyMu -> srvMu.
+	// Lock order when multiple mutexes are held: adminMu -> policyMu -> dynMu -> srvMu.
 	adminMu sync.Mutex
 
-	policyMu    sync.Mutex
-	definedSets map[bgp.DefinedSetKey]bgp.DefinedSet
-	policies    map[string]bgp.RoutePolicy
-	assignments map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
+	policyMu            sync.Mutex
+	definedSets         map[bgp.DefinedSetKey]bgp.DefinedSet
+	policies            map[string]bgp.RoutePolicy
+	assignments         map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
+	peerAssignmentCount atomic.Int32
+
+	dynMu                sync.Mutex
+	peerGroups           map[string]bgp.PeerGroupConfig
+	dynamicRanges        map[dynamicRangeKey]dynamicRangeEntry
+	staticPeers          map[string]struct{}
+	unnumberedAddrs      map[string]string
+	pendingUnnumbered    map[string]bgp.PeerConfig
+	peerGroupMembers     map[string]bgp.PeerConfig
+	admittedDynamic      map[dynamicRangeKey]map[string]struct{}
+	pendingDynamicPolicy map[string]struct{}
+
+	watchMu                 sync.Mutex
+	watchCancel             context.CancelFunc
+	watchDone               chan struct{}
+	evictCh                 chan dynamicEvictReq
+	policyWake              chan struct{}
+	pendingWake             chan struct{}
+	unnumberedRetryInterval time.Duration
 }
 
 // bgpServer returns the running BgpServer, or nil when the session is
@@ -101,14 +121,22 @@ var (
 // NewSession returns an unstarted Session.
 func NewSession(logger *zap.Logger) *Session {
 	return &Session{
-		logger:       logger.Named("bgp.gobgp"),
-		advertised:   make(map[bgp.RouteKey]uuid.UUID),
-		producers:    make(map[bgp.RouteKey]string),
-		descriptions: make(map[string]string),
-		keyHashes:    make(map[string]map[tcpAoKeyID][32]byte),
-		definedSets:  make(map[bgp.DefinedSetKey]bgp.DefinedSet),
-		policies:     make(map[string]bgp.RoutePolicy),
-		assignments:  make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
+		logger:               logger.Named("bgp.gobgp"),
+		advertised:           make(map[bgp.RouteKey]uuid.UUID),
+		producers:            make(map[bgp.RouteKey]string),
+		descriptions:         make(map[string]string),
+		keyHashes:            make(map[string]map[tcpAoKeyID][32]byte),
+		definedSets:          make(map[bgp.DefinedSetKey]bgp.DefinedSet),
+		policies:             make(map[string]bgp.RoutePolicy),
+		assignments:          make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
+		peerGroups:           make(map[string]bgp.PeerGroupConfig),
+		dynamicRanges:        make(map[dynamicRangeKey]dynamicRangeEntry),
+		staticPeers:          make(map[string]struct{}),
+		unnumberedAddrs:      make(map[string]string),
+		pendingUnnumbered:    make(map[string]bgp.PeerConfig),
+		peerGroupMembers:     make(map[string]bgp.PeerConfig),
+		admittedDynamic:      make(map[dynamicRangeKey]map[string]struct{}),
+		pendingDynamicPolicy: make(map[string]struct{}),
 	}
 }
 
@@ -149,6 +177,12 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 	if err := srv.StartBgp(ctx, req); err != nil {
 		srv.Stop()
 		return fmt.Errorf("start bgp (asn=%d router_id=%s): %w", cfg.LocalASN, cfg.RouterID, err)
+	}
+	if err := s.startDynamicPeerWatcher(srv); err != nil {
+		_ = srv.StopBgp(context.Background(), &gobgpapi.StopBgpRequest{})
+		<-serveDone
+		srv.Stop()
+		return fmt.Errorf("start bgp dynamic peer watcher: %w", err)
 	}
 	s.server = srv
 	s.serveDone = serveDone
@@ -216,6 +250,7 @@ const stopTimeout = 10 * time.Second
 // bounded by stopTimeout (and by ctx) after acquiring the session handle:
 // if gobgp does not return in time, Stop abandons it and returns an error.
 func (s *Session) Stop(ctx context.Context) error {
+	watchDone := s.stopDynamicPeerWatcher()
 	s.srvMu.Lock()
 	srv := s.server
 	serveDone := s.serveDone
@@ -229,7 +264,18 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.definedSets)
 	clear(s.policies)
 	clear(s.assignments)
+	s.peerAssignmentCount.Store(0)
 	s.policyMu.Unlock()
+	s.dynMu.Lock()
+	clear(s.peerGroups)
+	clear(s.dynamicRanges)
+	clear(s.staticPeers)
+	clear(s.unnumberedAddrs)
+	clear(s.pendingUnnumbered)
+	clear(s.peerGroupMembers)
+	clear(s.admittedDynamic)
+	clear(s.pendingDynamicPolicy)
+	s.dynMu.Unlock()
 	if srv == nil {
 		return nil
 	}
@@ -249,6 +295,9 @@ func (s *Session) Stop(ctx context.Context) error {
 		err := srv.StopBgp(ctx, &gobgpapi.StopBgpRequest{AllowGracefulRestart: true})
 		<-serveDone
 		srv.Stop()
+		if watchDone != nil {
+			<-watchDone
+		}
 		done <- err
 	}()
 
@@ -270,20 +319,27 @@ func (s *Session) Stop(ctx context.Context) error {
 	}
 }
 
-func withAPIPeer(p bgp.PeerConfig, fn func(*gobgpapi.Peer) error) error {
+func withAPIPeer(p bgp.PeerConfig, pg *bgp.PeerGroupConfig, fn func(*gobgpapi.Peer) error) error {
 	p.Neighbor = canonicalPeerAddr(p.Neighbor)
+	p.NeighborInterface = strings.TrimSpace(p.NeighborInterface)
+	p.PeerGroup = strings.TrimSpace(p.PeerGroup)
+	if (p.Neighbor == "") == (p.NeighborInterface == "") {
+		return fmt.Errorf("exactly one of neighbor or neighbor_interface must be set")
+	}
+	if p.NeighborInterface != "" {
+		if err := bgp.ValidateInterfaceName(p.NeighborInterface); err != nil {
+			return err
+		}
+	}
 	if p.HoldTimeSec != 0 && (p.HoldTimeSec < 3 || p.HoldTimeSec > math.MaxUint16) {
 		return fmt.Errorf("hold_time_sec %d out of range (must be 0 or 3..65535)", p.HoldTimeSec)
 	}
-	families := p.Families
-	if len(families) == 0 && (p.AddPathsReceive || p.GracefulRestart != nil) {
-		if addr, err := netip.ParseAddr(p.Neighbor); err == nil && addr.Unmap().Is4() {
-			families = []bgp.Family{bgp.FamilyIPv4Unicast}
-		} else {
-			families = []bgp.Family{bgp.FamilyIPv6Unicast}
-		}
+	families := defaultPeerFamilies(p, pg)
+	addPaths := p.AddPathsReceive
+	if len(p.Families) == 0 && pg != nil {
+		addPaths = addPaths || pg.AddPathsReceive
 	}
-	afiSafis, err := familiesToAfiSafis(families, p.AddPathsReceive)
+	afiSafis, err := familiesToAfiSafis(families, addPaths)
 	if err != nil {
 		return err
 	}
@@ -293,9 +349,11 @@ func withAPIPeer(p bgp.PeerConfig, fn func(*gobgpapi.Peer) error) error {
 	}
 	peer := &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{
-			NeighborAddress: p.Neighbor,
-			PeerAsn:         p.PeerASN,
-			AdminDown:       p.AdminDown,
+			NeighborAddress:   p.Neighbor,
+			NeighborInterface: p.NeighborInterface,
+			PeerGroup:         p.PeerGroup,
+			PeerAsn:           p.PeerASN,
+			AdminDown:         p.AdminDown,
 		},
 		Timers: &gobgpapi.Timers{
 			Config: &gobgpapi.TimersConfig{
@@ -330,8 +388,71 @@ func withAPIPeer(p bgp.PeerConfig, fn func(*gobgpapi.Peer) error) error {
 	return fn(peer)
 }
 
+func defaultPeerFamilies(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) []bgp.Family {
+	if len(p.Families) > 0 {
+		return p.Families
+	}
+	if pg != nil {
+		if p.GracefulRestart != nil || p.AddPathsReceive || (pg.AddPathsReceive && len(pg.Families) == 0) {
+			if len(pg.Families) > 0 {
+				return pg.Families
+			}
+			return fallbackTransportFamilies(p)
+		}
+		if len(pg.Families) == 0 && p.NeighborInterface != "" {
+			return []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+		}
+		return nil
+	}
+	if p.NeighborInterface != "" {
+		return []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+	}
+	if p.AddPathsReceive || p.GracefulRestart != nil {
+		return fallbackTransportFamilies(p)
+	}
+	return nil
+}
+
+func effectivePeerFamilies(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) []bgp.Family {
+	if fams := defaultPeerFamilies(p, pg); len(fams) > 0 {
+		return fams
+	}
+	if pg != nil && len(pg.Families) > 0 {
+		return pg.Families
+	}
+	return fallbackTransportFamilies(p)
+}
+
+func fallbackTransportFamilies(p bgp.PeerConfig) []bgp.Family {
+	if p.NeighborInterface != "" {
+		return []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+	}
+	if addr, err := netip.ParseAddr(p.Neighbor); err == nil && addr.Unmap().Is4() {
+		return []bgp.Family{bgp.FamilyIPv4Unicast}
+	}
+	return []bgp.Family{bgp.FamilyIPv6Unicast}
+}
+
+func (s *Session) lookupPeerGroupCopy(name string) (*bgp.PeerGroupConfig, bool) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return nil, true
+	}
+	s.dynMu.Lock()
+	pg, ok := s.peerGroups[trimmed]
+	s.dynMu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	cp := pg.Clone()
+	return &cp, true
+}
+
 // AddPeer configures a neighbor. The peer starts the FSM immediately;
 // reaching ESTABLISHED is asynchronous and observed via Peers.
+// For an unnumbered peer whose interface is down or has no IPv6 link-local
+// neighbor yet, AddPeer queues the peer as pending and retries in the
+// background so boot and operator workflows are not blocked by a down link.
 func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
@@ -339,21 +460,62 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	canon := canonicalPeerAddr(p.Neighbor)
-	if err := withAPIPeer(p, func(peer *gobgpapi.Peer) error {
-		peer.ApplyPolicy = s.buildPeerApplyPolicy(canon)
-		return srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer})
-	}); err != nil {
-		return fmt.Errorf("add peer %s: %w", canon, err)
+	pgPtr, ok := s.lookupPeerGroupCopy(p.PeerGroup)
+	if !ok {
+		return fmt.Errorf("%w: %s", bgp.ErrPeerGroupNotFound, strings.TrimSpace(p.PeerGroup))
 	}
-	if p.AdminDown {
-		if err := s.waitPeerAdminState(ctx, srv, canon, true); err != nil {
-			return fmt.Errorf("add peer %s admin state: %w", canon, err)
+	key := p.Key()
+	if pgPtr != nil {
+		if err := auth.ValidateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
+			return fmt.Errorf("add peer %s: %w", key, err)
 		}
 	}
-	s.setPeerDescription(canon, p.Description)
+	numbered := p.NeighborInterface == ""
+	if !numbered && s.hasUnnumberedPeer(key) {
+		return fmt.Errorf("add peer %s: peer already exists", key)
+	}
+	insertedStatic := false
+	if numbered && key != "" {
+		s.dynMu.Lock()
+		if _, exists := s.staticPeers[key]; !exists {
+			s.staticPeers[key] = struct{}{}
+			insertedStatic = true
+		}
+		s.dynMu.Unlock()
+	}
+	if err := withAPIPeer(p, pgPtr, func(peer *gobgpapi.Peer) error {
+		if numbered {
+			peer.ApplyPolicy = s.buildPeerApplyPolicy(key)
+			return srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer})
+		}
+		return addUnnumberedPeerWithPrime(ctx, srv, peer, p.NeighborInterface)
+	}); err != nil {
+		if !numbered && isUnnumberedPendingErr(err) {
+			s.queuePendingUnnumbered(key, p, err)
+			return nil
+		}
+		if insertedStatic {
+			s.dynMu.Lock()
+			delete(s.staticPeers, key)
+			s.dynMu.Unlock()
+		}
+		return fmt.Errorf("add peer %s: %w", key, err)
+	}
+	resolved := s.recordAddedPeer(ctx, srv, key, numbered)
+	s.trackPeerGroupMember(key, p)
+	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, resolved); err != nil {
+		return fmt.Errorf("add peer %s policy: %w", key, err)
+	}
+	if p.AdminDown {
+		if err := s.waitPeerAdminState(ctx, srv, resolved, true); err != nil {
+			return fmt.Errorf("add peer %s admin state: %w", key, err)
+		}
+	}
+	s.setPeerDescription(key, p.Description)
 	s.logger.Info("BGP peer added",
-		zap.String("neighbor", canon),
+		zap.String("neighbor", resolved),
+		zap.String("neighbor_interface", p.NeighborInterface),
+		zap.String("peer_group", p.PeerGroup),
 		zap.Uint32("peer_asn", p.PeerASN),
 		zap.String("auth_mode", string(p.Auth.Mode.Normalized())),
 		zap.Bool("bfd_enabled", p.Bfd != nil && p.Bfd.Enabled),
@@ -361,16 +523,49 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	return nil
 }
 
-func (s *Session) lookupAPIPeer(ctx context.Context, srv *gobgpsrv.BgpServer, canonAddr string) (*gobgpapi.Peer, error) {
-	var found *gobgpapi.Peer
-	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{Address: canonAddr}, func(p *gobgpapi.Peer) {
-		if found == nil {
-			found = p
-		}
-	}); err != nil {
-		return nil, err
+func (s *Session) hasUnnumberedPeer(iface string) bool {
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	if _, pending := s.pendingUnnumbered[iface]; pending {
+		return true
 	}
-	return found, nil
+	_, live := s.unnumberedAddrs[iface]
+	return live
+}
+
+func (s *Session) queuePendingUnnumbered(iface string, p bgp.PeerConfig, cause error) {
+	s.dynMu.Lock()
+	s.pendingUnnumbered[iface] = clonePeerConfig(p)
+	s.dynMu.Unlock()
+	s.setPeerDescription(iface, p.Description)
+	s.wakePendingUnnumbered()
+	s.logger.Warn("BGP unnumbered peer neighbor not yet discovered; queued for retry",
+		zap.String("neighbor_interface", iface),
+		zap.String("peer_group", p.PeerGroup),
+		zap.Error(cause),
+	)
+}
+
+func (s *Session) recordAddedPeer(ctx context.Context, srv *gobgpsrv.BgpServer, key string, numbered bool) string {
+	if numbered {
+		return key
+	}
+	resolved := key
+	if _, r, lerr := s.resolveLivePeer(ctx, srv, key, false); lerr == nil && r != "" {
+		resolved = canonicalPeerAddr(r)
+	}
+	s.dynMu.Lock()
+	s.unnumberedAddrs[key] = resolved
+	if resolved != "" {
+		s.staticPeers[resolved] = struct{}{}
+	}
+	s.dynMu.Unlock()
+	return resolved
+}
+
+func (s *Session) lookupAPIPeer(ctx context.Context, srv *gobgpsrv.BgpServer, key string) (*gobgpapi.Peer, error) {
+	found, _, err := s.resolveLivePeer(ctx, srv, key, false)
+	return found, err
 }
 
 // UpdatePeer updates an existing neighbor's configuration. Non-disruptive
@@ -383,24 +578,46 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	if srv == nil {
 		return bgp.UpdatePeerResult{}, bgp.ErrSessionNotStarted
 	}
-	canon := canonicalPeerAddr(p.Neighbor)
-	existing, err := s.lookupAPIPeer(ctx, srv, canon)
+	pgPtr, ok := s.lookupPeerGroupCopy(p.PeerGroup)
+	if !ok {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("%w: %s", bgp.ErrPeerGroupNotFound, strings.TrimSpace(p.PeerGroup))
+	}
+	key := p.Key()
+	if pgPtr != nil {
+		if err := auth.ValidateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
+			return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)
+		}
+	}
+	if err := s.validatePeerGroupTcpAoKeychain(ctx, srv, p.Auth); err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)
+	}
+	if updated, err := s.updatePendingUnnumbered(key, p, pgPtr); updated || err != nil {
+		return bgp.UpdatePeerResult{}, err
+	}
+	existing, resolved, err := s.resolveLivePeer(ctx, srv, key, false)
 	if err != nil {
-		return bgp.UpdatePeerResult{}, fmt.Errorf("lookup peer %s: %w", canon, err)
+		return bgp.UpdatePeerResult{}, fmt.Errorf("lookup peer %s: %w", key, err)
+	}
+	if existing == nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, key)
+	}
+	resolvedAddr := resolved
+	if resolved == "" {
+		resolved = key
 	}
 
 	var resp *gobgpapi.UpdatePeerResponse
-	if err := withAPIPeer(p, func(peer *gobgpapi.Peer) error {
+	if err := withAPIPeer(p, pgPtr, func(peer *gobgpapi.Peer) error {
 		// GoBGP's EnablePeer/DisablePeer mutate FSM admin state without
 		// updating Conf.AdminDown, so passing the desired AdminDown into
 		// UpdatePeer can trigger a false-positive session teardown when
 		// Conf.AdminDown differs from live FSM state. Keep Conf.AdminDown
 		// equal to GoBGP's stored config during UpdatePeer and reconcile any
 		// live admin-state delta via EnablePeer/DisablePeer below.
-		if existing != nil && existing.GetConf() != nil {
+		if existing.GetConf() != nil {
 			peer.Conf.AdminDown = existing.GetConf().GetAdminDown()
 		}
-		peer.ApplyPolicy = s.buildPeerApplyPolicy(canon)
+		peer.ApplyPolicy = s.buildPeerApplyPolicy(resolved)
 		var uerr error
 		resp, uerr = srv.UpdatePeer(ctx, &gobgpapi.UpdatePeerRequest{
 			Peer:          peer,
@@ -408,22 +625,54 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		})
 		return uerr
 	}); err != nil {
-		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", canon, err)
+		if p.NeighborInterface != "" && isUnnumberedPendingErr(err) {
+			if derr := s.demoteLiveUnnumberedLocked(ctx, srv, key, resolvedAddr, p, err); derr != nil {
+				return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, derr)
+			}
+			return bgp.UpdatePeerResult{}, nil
+		}
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)
 	}
-	after, err := s.lookupAPIPeer(ctx, srv, canon)
+	after, afterAddr, err := s.resolveLivePeer(ctx, srv, key, false)
 	if err != nil {
-		return bgp.UpdatePeerResult{}, fmt.Errorf("lookup updated peer %s: %w", canon, err)
+		return bgp.UpdatePeerResult{}, fmt.Errorf("lookup updated peer %s: %w", key, err)
 	}
-	if err := s.reconcilePeerAdminState(ctx, srv, canon, after, p.AdminDown); err != nil {
-		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s admin state: %w", canon, err)
+	if afterAddr == "" {
+		afterAddr = resolved
 	}
-	s.setPeerDescription(canon, p.Description)
+	if err := s.reconcilePeerAdminState(ctx, srv, afterAddr, after, p.AdminDown); err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s admin state: %w", key, err)
+	}
+	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, afterAddr); err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s policy: %w", key, err)
+	}
+	s.trackPeerGroupMember(key, p)
+	s.setPeerDescription(key, p.Description)
 	s.logger.Info("BGP peer updated",
-		zap.String("neighbor", canon),
+		zap.String("neighbor", afterAddr),
+		zap.String("neighbor_interface", p.NeighborInterface),
 		zap.Uint32("peer_asn", p.PeerASN),
 		zap.Bool("needs_soft_reset_in", resp.GetNeedsSoftResetIn()),
 	)
 	return bgp.UpdatePeerResult{NeedsSoftResetIn: resp.GetNeedsSoftResetIn()}, nil
+}
+
+func (s *Session) updatePendingUnnumbered(key string, p bgp.PeerConfig, pgPtr *bgp.PeerGroupConfig) (bool, error) {
+	s.dynMu.Lock()
+	_, isPending := s.pendingUnnumbered[key]
+	s.dynMu.Unlock()
+	if !isPending {
+		return false, nil
+	}
+	if err := withAPIPeer(p, pgPtr, func(*gobgpapi.Peer) error { return nil }); err != nil {
+		return true, fmt.Errorf("update peer %s: %w", key, err)
+	}
+	s.dynMu.Lock()
+	s.pendingUnnumbered[key] = clonePeerConfig(p)
+	s.dynMu.Unlock()
+	s.setPeerDescription(key, p.Description)
+	s.wakePendingUnnumbered()
+	return true, nil
 }
 
 func isPeerAdminDown(p *gobgpapi.Peer) bool {
@@ -482,9 +731,21 @@ func (s *Session) ResetPeer(ctx context.Context, neighbor string, dir bgp.ResetD
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	neighbor = canonicalPeerAddr(neighbor)
+	found, resolved, err := s.resolveLivePeer(ctx, srv, neighbor, false)
+	if err != nil {
+		return fmt.Errorf("reset peer %s: %w", neighbor, err)
+	}
+	if found == nil || resolved == "" {
+		if _, pending := s.getPendingUnnumbered(neighbor); pending {
+			if dir == bgp.ResetHard {
+				s.wakePendingUnnumbered()
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, neighbor)
+	}
 	req := &gobgpapi.ResetPeerRequest{
-		Address:       neighbor,
+		Address:       resolved,
 		Communication: communication,
 	}
 	switch dir {
@@ -505,7 +766,7 @@ func (s *Session) ResetPeer(ctx context.Context, neighbor string, dir bgp.ResetD
 	if err := srv.ResetPeer(ctx, req); err != nil {
 		return fmt.Errorf("reset peer %s: %w", neighbor, err)
 	}
-	s.logger.Info("BGP peer reset", zap.String("neighbor", neighbor), zap.Bool("soft", req.Soft))
+	s.logger.Info("BGP peer reset", zap.String("neighbor", resolved), zap.Bool("soft", req.Soft))
 	return nil
 }
 
@@ -516,14 +777,23 @@ func (s *Session) EnablePeer(ctx context.Context, neighbor string) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	neighbor = canonicalPeerAddr(neighbor)
-	if err := srv.EnablePeer(ctx, &gobgpapi.EnablePeerRequest{Address: neighbor}); err != nil {
+	if s.setPendingUnnumberedAdminDown(neighbor, false) {
+		return nil
+	}
+	found, resolved, err := s.resolveLivePeer(ctx, srv, neighbor, false)
+	if err != nil {
 		return fmt.Errorf("enable peer %s: %w", neighbor, err)
 	}
-	if err := s.waitPeerAdminState(ctx, srv, neighbor, false); err != nil {
+	if found == nil || resolved == "" {
+		return fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, neighbor)
+	}
+	if err := srv.EnablePeer(ctx, &gobgpapi.EnablePeerRequest{Address: resolved}); err != nil {
 		return fmt.Errorf("enable peer %s: %w", neighbor, err)
 	}
-	s.logger.Info("BGP peer enabled", zap.String("neighbor", neighbor))
+	if err := s.waitPeerAdminState(ctx, srv, resolved, false); err != nil {
+		return fmt.Errorf("enable peer %s: %w", neighbor, err)
+	}
+	s.logger.Info("BGP peer enabled", zap.String("neighbor", resolved))
 	return nil
 }
 
@@ -536,21 +806,32 @@ func (s *Session) DisablePeer(ctx context.Context, neighbor, communication strin
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	neighbor = canonicalPeerAddr(neighbor)
+	if s.setPendingUnnumberedAdminDown(neighbor, true) {
+		return nil
+	}
+	found, resolved, err := s.resolveLivePeer(ctx, srv, neighbor, false)
+	if err != nil {
+		return fmt.Errorf("disable peer %s: %w", neighbor, err)
+	}
+	if found == nil || resolved == "" {
+		return fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, neighbor)
+	}
 	if err := srv.DisablePeer(ctx, &gobgpapi.DisablePeerRequest{
-		Address:       neighbor,
+		Address:       resolved,
 		Communication: communication,
 	}); err != nil {
 		return fmt.Errorf("disable peer %s: %w", neighbor, err)
 	}
-	if err := s.waitPeerAdminState(ctx, srv, neighbor, true); err != nil {
+	if err := s.waitPeerAdminState(ctx, srv, resolved, true); err != nil {
 		return fmt.Errorf("disable peer %s: %w", neighbor, err)
 	}
-	s.logger.Info("BGP peer disabled", zap.String("neighbor", neighbor))
+	s.logger.Info("BGP peer disabled", zap.String("neighbor", resolved))
 	return nil
 }
 
-// DeletePeer removes a neighbor.
+// DeletePeer removes a neighbor safely by resolving its live GoBGP neighbor
+// address (and passing Interface: "") so unnumbered peers can be deleted even
+// when their link is down without triggering GoBGP's MustParseAddr("") panic.
 func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
@@ -558,13 +839,90 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	neighbor = canonicalPeerAddr(neighbor)
-	if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: neighbor}); err != nil {
+	if s.deletePendingUnnumbered(neighbor) {
+		s.logger.Info("BGP pending unnumbered peer deleted", zap.String("neighbor_interface", strings.TrimSpace(neighbor)))
+		return nil
+	}
+	found, resolved, err := s.resolveLivePeer(ctx, srv, neighbor, false)
+	if err != nil {
 		return fmt.Errorf("delete peer %s: %w", neighbor, err)
 	}
+	if found == nil || resolved == "" {
+		return fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, neighbor)
+	}
+	if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{
+		Address:   resolved,
+		Interface: "",
+	}); err != nil {
+		return fmt.Errorf("delete peer %s: %w", neighbor, err)
+	}
+	canonResolved := canonicalPeerAddr(resolved)
+	iface := found.GetConf().GetNeighborInterface()
+	s.dynMu.Lock()
+	delete(s.staticPeers, canonResolved)
+	delete(s.peerGroupMembers, canonResolved)
+	if iface != "" {
+		delete(s.unnumberedAddrs, iface)
+		delete(s.peerGroupMembers, iface)
+	}
+	s.forgetDynamicPeerLocked(canonResolved)
+	s.dynMu.Unlock()
 	s.deletePeerDescription(neighbor)
-	s.logger.Info("BGP peer deleted", zap.String("neighbor", neighbor))
+	s.deletePeerDescription(canonResolved)
+	if iface != "" {
+		s.deletePeerDescription(iface)
+	}
+	s.logger.Info("BGP peer deleted", zap.String("neighbor", canonResolved), zap.String("neighbor_interface", iface))
 	return nil
+}
+
+func (s *Session) getPendingUnnumbered(key string) (bgp.PeerConfig, bool) {
+	raw := strings.TrimSpace(key)
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	p, ok := s.pendingUnnumbered[raw]
+	if !ok {
+		return bgp.PeerConfig{}, false
+	}
+	return clonePeerConfig(p), true
+}
+
+func (s *Session) setPendingUnnumberedAdminDown(key string, down bool) bool {
+	raw := strings.TrimSpace(key)
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	p, ok := s.pendingUnnumbered[raw]
+	if !ok {
+		return false
+	}
+	p.AdminDown = down
+	s.pendingUnnumbered[raw] = p
+	return true
+}
+
+func (s *Session) trackPeerGroupMember(key string, p bgp.PeerConfig) {
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	if strings.TrimSpace(p.PeerGroup) != "" {
+		s.peerGroupMembers[key] = clonePeerConfig(p)
+		return
+	}
+	delete(s.peerGroupMembers, key)
+}
+
+func (s *Session) deletePendingUnnumbered(key string) bool {
+	raw := strings.TrimSpace(key)
+	s.dynMu.Lock()
+	_, ok := s.pendingUnnumbered[raw]
+	if ok {
+		delete(s.pendingUnnumbered, raw)
+		delete(s.peerGroupMembers, raw)
+	}
+	s.dynMu.Unlock()
+	if ok {
+		s.deletePeerDescription(raw)
+	}
+	return ok
 }
 
 // Peers returns a snapshot of every configured neighbor's session state.
@@ -576,19 +934,41 @@ func (s *Session) Peers(ctx context.Context) ([]bgp.PeerState, error) {
 	// Small initial cap: peer counts are typically single digits to low
 	// dozens, so one allocation covers the common case.
 	out := make([]bgp.PeerState, 0, 16)
+	seenIfaces := make(map[string]struct{})
 	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
-		st := bgp.PeerState{}
+		st := bgp.PeerState{
+			Neighbor: canonicalPeerAddr(resolvedAPIPeerAddr(p)),
+		}
 		if c := p.GetConf(); c != nil {
-			st.Neighbor = canonicalPeerAddr(c.GetNeighborAddress())
 			st.PeerASN = c.GetPeerAsn()
+			if iface := c.GetNeighborInterface(); iface != "" {
+				seenIfaces[iface] = struct{}{}
+			}
 		}
 		if ps := p.GetState(); ps != nil {
+			if st.PeerASN == 0 {
+				st.PeerASN = ps.GetPeerAsn()
+			}
 			st.SessionState = sessionStateString(ps.GetSessionState())
 		}
 		out = append(out, st)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list peers: %w", err)
+	}
+	for _, p := range s.pendingUnnumberedSnapshot() {
+		if _, seen := seenIfaces[p.NeighborInterface]; seen {
+			continue
+		}
+		state := "active"
+		if p.AdminDown {
+			state = "idle"
+		}
+		out = append(out, bgp.PeerState{
+			Neighbor:     p.NeighborInterface,
+			PeerASN:      p.PeerASN,
+			SessionState: state,
+		})
 	}
 	return out, nil
 }
@@ -598,29 +978,18 @@ func (s *Session) GetPeer(ctx context.Context, neighbor string) (bgp.PeerStatus,
 	if srv == nil {
 		return bgp.PeerStatus{}, bgp.ErrSessionNotStarted
 	}
-	neighbor = canonicalPeerAddr(neighbor)
-	var (
-		found  bool
-		status bgp.PeerStatus
-	)
-	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{
-		Address:          neighbor,
-		EnableAdvertised: true,
-	}, func(p *gobgpapi.Peer) {
-		if !found {
-			status = peerStatusFromAPI(p)
-			if desc, ok := s.getPeerDescription(status.Neighbor); ok {
-				status.Description = desc
-			}
-			found = true
-		}
-	})
+	found, _, err := s.resolveLivePeer(ctx, srv, neighbor, true)
 	if err != nil {
 		return bgp.PeerStatus{}, fmt.Errorf("get peer %s: %w", neighbor, err)
 	}
-	if !found {
+	if found == nil {
+		if p, ok := s.getPendingUnnumbered(neighbor); ok {
+			return s.pendingPeerStatus(p), nil
+		}
 		return bgp.PeerStatus{}, fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, neighbor)
 	}
+	status := peerStatusFromAPI(found)
+	s.applyPeerDescription(&status)
 	return status, nil
 }
 
@@ -630,17 +999,37 @@ func (s *Session) PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error) {
 		return nil, bgp.ErrSessionNotStarted
 	}
 	out := make([]bgp.PeerStatus, 0, 16)
+	seenIfaces := make(map[string]struct{})
 	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{EnableAdvertised: true}, func(p *gobgpapi.Peer) {
 		st := peerStatusFromAPI(p)
-		if desc, ok := s.getPeerDescription(st.Neighbor); ok {
-			st.Description = desc
+		s.applyPeerDescription(&st)
+		if st.NeighborInterface != "" {
+			seenIfaces[st.NeighborInterface] = struct{}{}
 		}
 		out = append(out, st)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list peer statuses: %w", err)
 	}
+	for _, p := range s.pendingUnnumberedSnapshot() {
+		if _, seen := seenIfaces[p.NeighborInterface]; seen {
+			continue
+		}
+		out = append(out, s.pendingPeerStatus(p))
+	}
 	return out, nil
+}
+
+func (s *Session) applyPeerDescription(st *bgp.PeerStatus) {
+	if st.NeighborInterface != "" {
+		if desc, ok := s.getPeerDescription(st.NeighborInterface); ok {
+			st.Description = desc
+			return
+		}
+	}
+	if desc, ok := s.getPeerDescription(st.Neighbor); ok {
+		st.Description = desc
+	}
 }
 
 func peerStatusFromAPI(p *gobgpapi.Peer) bgp.PeerStatus {
@@ -654,6 +1043,9 @@ func peerStatusFromAPI(p *gobgpapi.Peer) bgp.PeerStatus {
 func populatePeerConfStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 	if c := p.GetConf(); c != nil {
 		st.Neighbor = canonicalPeerAddr(c.GetNeighborAddress())
+		st.NeighborInterface = c.GetNeighborInterface()
+		st.PeerGroup = c.GetPeerGroup()
+		st.Dynamic = c.GetNeighborAddress() == "" && c.GetNeighborInterface() == ""
 		st.PeerASN = c.GetPeerAsn()
 		st.LocalASN = c.GetLocalAsn()
 		st.Description = c.GetDescription()
@@ -690,6 +1082,15 @@ func populatePeerConfStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 
 func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 	if ps := p.GetState(); ps != nil {
+		if st.Neighbor == "" && ps.GetNeighborAddress() != "" {
+			st.Neighbor = canonicalPeerAddr(ps.GetNeighborAddress())
+		}
+		if st.PeerGroup == "" && ps.GetPeerGroup() != "" {
+			st.PeerGroup = ps.GetPeerGroup()
+		}
+		if st.PeerASN == 0 && ps.GetPeerAsn() != 0 {
+			st.PeerASN = ps.GetPeerAsn()
+		}
 		st.SessionState = sessionStateString(ps.GetSessionState())
 		st.AdminState = adminStateString(ps.GetAdminState())
 		switch ps.GetAdminState() {

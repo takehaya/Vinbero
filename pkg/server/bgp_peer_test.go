@@ -356,10 +356,14 @@ func TestPeerBootFailClosed(t *testing.T) {
 }
 
 type failingPeerStore struct {
-	failPeers     error
-	failKeychains error
-	peers         []netresource.ManagedBgpPeer
-	keychains     []netresource.ManagedTcpAoKeychain
+	failPeers      error
+	failPeerGroups error
+	failDynamic    error
+	failKeychains  error
+	peers          []netresource.ManagedBgpPeer
+	peerGroups     []netresource.ManagedBgpPeerGroup
+	dynamic        []netresource.ManagedBgpDynamicNeighbor
+	keychains      []netresource.ManagedTcpAoKeychain
 }
 
 func (f *failingPeerStore) RuntimeBgpPeers() []netresource.ManagedBgpPeer { return f.peers }
@@ -368,6 +372,26 @@ func (f *failingPeerStore) SaveRuntimeBgpPeers(p []netresource.ManagedBgpPeer) e
 		return f.failPeers
 	}
 	f.peers = p
+	return nil
+}
+func (f *failingPeerStore) RuntimeBgpPeerGroups() []netresource.ManagedBgpPeerGroup {
+	return f.peerGroups
+}
+func (f *failingPeerStore) SaveRuntimeBgpPeerGroups(pg []netresource.ManagedBgpPeerGroup) error {
+	if f.failPeerGroups != nil {
+		return f.failPeerGroups
+	}
+	f.peerGroups = pg
+	return nil
+}
+func (f *failingPeerStore) RuntimeBgpDynamicNeighbors() []netresource.ManagedBgpDynamicNeighbor {
+	return f.dynamic
+}
+func (f *failingPeerStore) SaveRuntimeBgpDynamicNeighbors(dn []netresource.ManagedBgpDynamicNeighbor) error {
+	if f.failDynamic != nil {
+		return f.failDynamic
+	}
+	f.dynamic = dn
 	return nil
 }
 func (f *failingPeerStore) RuntimeTcpAoKeychains() []netresource.ManagedTcpAoKeychain {

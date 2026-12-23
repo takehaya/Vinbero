@@ -71,16 +71,19 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 	return listErr
 }
 
-// heldUnicast are the routes the kernel holds, by each next hop.
+// heldUnicast are the routes the kernel holds, by each next hop. Both the
+// specific (prefix, gw, ifindex) tuple (for zoned link-local next hops) and
+// the wildcard ifindex=0 tuple (for global next hops) are indexed.
 func (a *Applier) heldUnicast() (map[kernelRoute]struct{}, error) {
 	routes, err := a.fib.List()
 	if err != nil {
 		return nil, err
 	}
-	held := make(map[kernelRoute]struct{}, len(routes))
+	held := make(map[kernelRoute]struct{}, len(routes)*2)
 	for _, r := range routes {
 		for _, nh := range r.NextHops {
-			held[kernelRoute{r.Prefix, nh.Gw}] = struct{}{}
+			held[kernelRoute{r.Prefix, nh.Gw, nh.Ifindex}] = struct{}{}
+			held[kernelRoute{r.Prefix, nh.Gw, 0}] = struct{}{}
 		}
 	}
 	return held, nil
@@ -88,8 +91,29 @@ func (a *Applier) heldUnicast() (map[kernelRoute]struct{}, error) {
 
 // kernelRoute is a route as restoreUnicast looks for it in the kernel.
 type kernelRoute struct {
-	prefix netip.Prefix
-	gw     netip.Addr
+	prefix  netip.Prefix
+	gw      netip.Addr
+	ifindex int
+}
+
+func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, nh netip.Addr) bool {
+	if held == nil {
+		return true
+	}
+	if zone := nh.Zone(); zone != "" {
+		resolve := a.resolveIface
+		if resolve == nil {
+			resolve = defaultResolveIface
+		}
+		ifi, err := resolve(zone)
+		if err != nil {
+			return false
+		}
+		_, ok := held[kernelRoute{p, nh.WithZone(""), ifi}]
+		return ok
+	}
+	_, ok := held[kernelRoute{p, nh, 0}]
+	return ok
 }
 
 // unicastAffected are the prefixes with a path whose next hop c connected, and
@@ -99,7 +123,8 @@ func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefi
 		return nil
 	}
 	connected := func(nh netip.Addr) bool {
-		return slices.ContainsFunc(c.Connected, func(n netip.Prefix) bool { return n.Contains(nh) })
+		bare := nh.WithZone("")
+		return slices.ContainsFunc(c.Connected, func(n netip.Prefix) bool { return n.Contains(bare) })
 	}
 	u := a.unicast
 	u.mu.Lock()
@@ -135,8 +160,7 @@ func (a *Applier) restoreUnicast(p netip.Prefix, held map[kernelRoute]struct{}) 
 	}
 	nh, installed := u.installed[p]
 	_, pending := u.pending[p]
-	_, has := held[kernelRoute{p, nh}]
-	if installed && !pending && (has || held == nil) {
+	if installed && !pending && a.isHeldUnicast(held, p, nh) {
 		return a.moveToPreferredLocked(p, nh)
 	}
 	err = a.writeUnicastLocked(p)
@@ -153,7 +177,12 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 		if hop == nh {
 			break
 		}
-		err := a.fib.Add(unicastRoute(p, hop))
+		r, err := a.buildUnicastRoute(p, hop)
+		if err != nil {
+			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
+			continue
+		}
+		err = a.fib.Add(r)
 		switch {
 		case err == nil:
 			a.unicastInstalledLocked(p, hop, refused)

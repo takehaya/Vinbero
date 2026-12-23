@@ -278,6 +278,26 @@ func (a PeerAuth) Validate() error {
 	}
 }
 
+// ValidateMemberGroupAuth checks that a peer's own authentication settings do
+// not conflict with its PeerGroup's authentication settings when GoBGP merges
+// them via OverwriteNeighborConfigWithPeerGroup.
+func ValidateMemberGroupAuth(memberLabel string, memberAuth, groupAuth PeerAuth) error {
+	mMode := memberAuth.Mode.Normalized()
+	gMode := groupAuth.Mode.Normalized()
+	if mMode == AuthModeNone || gMode == AuthModeNone {
+		return nil
+	}
+	if mMode != gMode {
+		return fmt.Errorf("member %s uses %s auth which conflicts with peer group %s auth",
+			memberLabel, mMode, gMode)
+	}
+	if mMode == AuthModeTCPAO && memberAuth.TcpAoSendID == 0 && groupAuth.TcpAoSendID != 0 {
+		return fmt.Errorf("member %s uses tcp_ao send_id=0 on keychain %q which conflicts with peer group send_id=%d on keychain %q",
+			memberLabel, memberAuth.TcpAoKeychain, groupAuth.TcpAoSendID, groupAuth.TcpAoKeychain)
+	}
+	return nil
+}
+
 type TcpAoKeySpec struct {
 	SendID            uint8
 	ReceiveID         uint8

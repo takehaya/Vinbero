@@ -266,6 +266,8 @@ type VRFACConfig struct {
 type BGPConfig struct {
 	Global            BGPGlobalConfig             `yaml:"global,omitempty"`
 	Peers             []BGPPeerConfig             `yaml:"peers,omitempty"`
+	PeerGroups        []BGPPeerGroupConfig        `yaml:"peer_groups,omitempty"`
+	DynamicNeighbors  []BGPDynamicNeighborConfig  `yaml:"dynamic_neighbors,omitempty"`
 	TcpAoKeychains    []BGPTcpAoKeychainConfig    `yaml:"tcp_ao_keychains,omitempty"`
 	DefinedSets       []BGPDefinedSetConfig       `yaml:"defined_sets,omitempty"`
 	Policies          []BGPRoutePolicyConfig      `yaml:"policies,omitempty"`
@@ -493,11 +495,13 @@ type BGPOpaqueFamilyConfig struct {
 
 // BGPPeerConfig describes one BGP neighbor.
 type BGPPeerConfig struct {
-	Neighbor     string `yaml:"neighbor,omitempty"`
-	PeerASN      uint32 `yaml:"peer_asn,omitempty"`
-	Description  string `yaml:"description,omitempty"`
-	LocalAddress string `yaml:"local_address,omitempty"`
-	RemotePort   uint32 `yaml:"remote_port,omitempty"`
+	Neighbor          string `yaml:"neighbor,omitempty"`
+	NeighborInterface string `yaml:"neighbor_interface,omitempty"`
+	PeerGroup         string `yaml:"peer_group,omitempty"`
+	PeerASN           uint32 `yaml:"peer_asn,omitempty"`
+	Description       string `yaml:"description,omitempty"`
+	LocalAddress      string `yaml:"local_address,omitempty"`
+	RemotePort        uint32 `yaml:"remote_port,omitempty"`
 	// HoldTimeSec is the Hold Time this end offers in its OPEN, 3..65535
 	// (RFC 4271 Section 4.2); 0 or left out is 90.
 	HoldTimeSec uint32 `yaml:"hold_time_sec,omitempty" default:"90"`
@@ -547,15 +551,27 @@ const (
 // no message within it, as on a session with no UPDATE to send, closes the
 // session.
 func (p *BGPPeerConfig) setTimers() error {
+	label := p.Neighbor
+	if label == "" {
+		label = p.NeighborInterface
+	}
+	if strings.TrimSpace(p.PeerGroup) != "" {
+		if p.HoldTimeSec == 0 {
+			if p.KeepaliveSec > 0 {
+				return fmt.Errorf("neighbor %s: keepalive_sec %d requires hold_time_sec to be set when peer_group is used", label, p.KeepaliveSec)
+			}
+			return nil
+		}
+	}
 	if p.HoldTimeSec < MinHoldTimeSec || p.HoldTimeSec > MaxHoldTimeSec {
-		return fmt.Errorf("neighbor %s: hold_time_sec %d out of range (%d..%d)", p.Neighbor, p.HoldTimeSec, MinHoldTimeSec, MaxHoldTimeSec)
+		return fmt.Errorf("neighbor %s: hold_time_sec %d out of range (%d..%d)", label, p.HoldTimeSec, MinHoldTimeSec, MaxHoldTimeSec)
 	}
 	if p.KeepaliveSec == 0 {
 		p.KeepaliveSec = p.HoldTimeSec / 3
 		return nil
 	}
 	if p.KeepaliveSec >= p.HoldTimeSec {
-		return fmt.Errorf("neighbor %s: keepalive_sec %d must be less than hold_time_sec %d (leave it out for a third of the hold time)", p.Neighbor, p.KeepaliveSec, p.HoldTimeSec)
+		return fmt.Errorf("neighbor %s: keepalive_sec %d must be less than hold_time_sec %d (leave it out for a third of the hold time)", label, p.KeepaliveSec, p.HoldTimeSec)
 	}
 	return nil
 }
@@ -806,9 +822,17 @@ func Load(s string) (*Config, error) {
 	// the whole config and clobber values a user set to zero
 	// deliberately (e.g. settings.fdb_aging_seconds: 0 means "disabled").
 	for i := range cfg.BGP.Peers {
-		defaults.SetDefaults(&cfg.BGP.Peers[i])
+		if strings.TrimSpace(cfg.BGP.Peers[i].PeerGroup) == "" {
+			defaults.SetDefaults(&cfg.BGP.Peers[i])
+		}
 		if err := cfg.BGP.Peers[i].setTimers(); err != nil {
 			return nil, fmt.Errorf("bgp.peers[%d]: %w", i, err)
+		}
+	}
+	for i := range cfg.BGP.PeerGroups {
+		defaults.SetDefaults(&cfg.BGP.PeerGroups[i])
+		if err := cfg.BGP.PeerGroups[i].setTimers(); err != nil {
+			return nil, fmt.Errorf("bgp.peer_groups[%d]: %w", i, err)
 		}
 	}
 	for i := range cfg.BGP.Locators {
@@ -842,6 +866,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.BGP.ValidatePeersAndAuth(); err != nil {
+		return err
+	}
+	if err := c.BGP.ValidatePeerGroupsAndDynamic(); err != nil {
 		return err
 	}
 	if err := c.BGP.ValidatePolicies(allOpaqueNames); err != nil {

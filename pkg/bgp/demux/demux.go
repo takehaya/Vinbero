@@ -57,8 +57,13 @@ type consumer struct {
 	view *builtinView
 }
 
-// wants reports whether this consumer subscribed to fam.
+// wants reports whether this consumer subscribed to fam. Non-builtin (plugin)
+// consumers never receive non-deliverable families (such as ipv4_unicast) even
+// when they subscribe to all families (c.families == nil).
 func (c *consumer) wants(fam bgp.Family) bool {
+	if !c.builtin && !bgp.IsDeliverableFamily(fam) {
+		return false
+	}
 	if c.families == nil {
 		return true
 	}
@@ -197,6 +202,10 @@ func (d *Demux) register(name string, families []bgp.Family, handler bgp.RouteHa
 	if len(families) > 0 {
 		c.families = make(map[bgp.Family]struct{}, len(families))
 		for _, f := range families {
+			if builtin && bgp.IsBuiltinFamily(f) {
+				c.families[f] = struct{}{}
+				continue
+			}
 			// Plugin registrations are refused earlier, before anything is
 			// built (cplane.Manager); this holds every other consumer, and a
 			// caller that skipped that check, to the same rule.
@@ -529,8 +538,12 @@ func (d *Demux) ReplayBuiltinScoped(name string, families []bgp.Family, scope fu
 	}
 	target.view.mu.Lock()
 	defer target.view.mu.Unlock()
+	want := families
+	if len(want) == 0 {
+		want = append(bgp.DeliverableFamilies(), bgp.FamilyIPv4Unicast)
+	}
 	deliver := func() error {
-		return d.SnapshotTo(families, func(ev bgp.RouteEvent) {
+		return d.SnapshotTo(want, func(ev bgp.RouteEvent) {
 			if !ev.IsWithdraw && target.wants(ev.Family) {
 				target.view.handleLocked(ev, false)
 			}
@@ -592,6 +605,9 @@ func (d *Demux) replay(c *consumer, families []bgp.Family) {
 	want := families
 	if len(want) == 0 {
 		want = bgp.DeliverableFamilies()
+		if c.builtin {
+			want = append(want, bgp.FamilyIPv4Unicast)
+		}
 	}
 	for _, fam := range want {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {

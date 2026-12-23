@@ -43,6 +43,17 @@ func WithHeadendWriter(writer headend.Writer) Option {
 	return func(a *Applier) { a.headend = writer }
 }
 
+// WithInterfaceResolver overrides how unicast link-local next-hop interface
+// zones (e.g. "fe80::1%veth0") are mapped to kernel ifindexes. Defaults to
+// net.InterfaceByName.
+func WithInterfaceResolver(fn func(string) (int, error)) Option {
+	return func(a *Applier) {
+		if fn != nil {
+			a.resolveIface = fn
+		}
+	}
+}
+
 // mupOps is the subset of bpf.MapOperations the BGP MUP uplink path needs:
 // the F-TEID maps (mup_uplink_v4/v6_map) that the H.M.GTP{4,6}.D_TEID
 // behaviors read, and the ifindex -> uplink-instance map that scopes a
@@ -164,9 +175,10 @@ type Applier struct {
 	// nil otherwise. unicast tracks the paths received for each unicast
 	// prefix, the kernel routes this run installed, and those still to be
 	// written again after a failure.
-	retained *retainedState
-	unicast  *unicastHeld
-	logger   *zap.Logger
+	retained     *retainedState
+	unicast      *unicastHeld
+	resolveIface func(string) (int, error)
+	logger       *zap.Logger
 }
 
 // NewApplier wires an Applier. srcLocator names the locator whose prefix
@@ -197,6 +209,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		mupGateDebt:  make(map[mupGateKey]int),
 		mupT1STStale: make(map[mupT1STEntry]struct{}),
 		unicast:      newUnicastHeld(),
+		resolveIface: defaultResolveIface,
 		logger:       logger.Named("bgp.apply"),
 	}
 	for _, option := range options {

@@ -102,6 +102,47 @@ func TestValidateIPv6NextHop(t *testing.T) {
 	}
 }
 
+func TestValidateUnderlayNextHop(t *testing.T) {
+	tests := []struct {
+		in      string
+		wantErr bool
+	}{
+		{in: "192.0.2.1"},
+		{in: "10.0.0.1"},
+		{in: "2001:db8:ff::1"},
+		{in: "fd00:1::1"},
+		{in: "fe80::1%eth0"},
+		{in: "", wantErr: true},
+		{in: "not-an-ip", wantErr: true},
+		{in: "fe80::1", wantErr: true},          // unzoned link-local
+		{in: "169.254.1.1", wantErr: true},      // IPv4 link-local
+		{in: "::ffff:192.0.2.1", wantErr: true}, // v4-in-6
+		{in: "::", wantErr: true},
+		{in: "0.0.0.0", wantErr: true},
+		{in: "0.1.2.3", wantErr: true},
+		{in: "240.0.0.1", wantErr: true},
+		{in: "::1", wantErr: true},
+		{in: "127.0.0.1", wantErr: true},
+		{in: "ff02::1", wantErr: true},
+		{in: "224.0.0.1", wantErr: true},
+		{in: "::%eth0", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			addr, err := ValidateUnderlayNextHop(tc.in)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("ValidateUnderlayNextHop(%q) = %v, want error", tc.in, addr)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("ValidateUnderlayNextHop(%q): unexpected error %v", tc.in, err)
+			}
+		})
+	}
+}
+
 // The next hop a caller names may be of either family; only values no peer
 // keeps are refused. :: and 0.0.0.0 ask GoBGP for the session's address.
 func TestValidateNextHop(t *testing.T) {

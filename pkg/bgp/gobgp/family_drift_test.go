@@ -57,18 +57,21 @@ func TestFamilyConversionMatchesDeliverableFamilies(t *testing.T) {
 	}
 
 	for _, api := range gobgpFamiliesToProbe(gobgppkt.NewFamily(opaqueTestAFI, opaqueTestSAFI)) {
-		if f, ok := apiFamilyToVinbero(api); ok && !slices.Contains(deliverable, f) {
+		if f, ok := apiFamilyToVinbero(api); ok && !slices.Contains(deliverable, f) && f != bgp.FamilyIPv4Unicast {
 			t.Errorf("GoBGP family %v is delivered as %q, which is not in bgp.DeliverableFamilies()", api, f)
 		}
 	}
 
+	// ipv4_unicast is converted symmetrically as a built-in underlay family
+	// (delivered to built-in appliers only), while remaining excluded from
+	// bgp.DeliverableFamilies() so control-plane plugins still reject it.
 	if slices.Contains(deliverable, bgp.FamilyIPv4Unicast) {
 		t.Errorf("DeliverableFamilies() = %v includes ipv4_unicast", deliverable)
 	}
-	if f, ok := apiFamilyToVinbero(gobgppkt.RF_IPv4_UC); ok {
-		t.Errorf("apiFamilyToVinbero(RF_IPv4_UC) = %q, want no conversion", f)
+	if f, ok := apiFamilyToVinbero(gobgppkt.RF_IPv4_UC); !ok || f != bgp.FamilyIPv4Unicast {
+		t.Errorf("apiFamilyToVinbero(RF_IPv4_UC) = (%q, %v), want (%q, true)", f, ok, bgp.FamilyIPv4Unicast)
 	}
-	if api, err := vinberoFamilyToAPI(bgp.FamilyIPv4Unicast); err == nil {
-		t.Errorf("vinberoFamilyToAPI(ipv4_unicast) = %v, want an error", api)
+	if api, err := vinberoFamilyToAPI(bgp.FamilyIPv4Unicast); err != nil || api != gobgppkt.RF_IPv4_UC {
+		t.Errorf("vinberoFamilyToAPI(ipv4_unicast) = (%v, %v), want (%v, nil)", api, err, gobgppkt.RF_IPv4_UC)
 	}
 }

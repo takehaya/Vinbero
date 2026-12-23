@@ -20,18 +20,24 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
-	BgpPeerService_PeerAdd_FullMethodName             = "/vinbero.v1.BgpPeerService/PeerAdd"
-	BgpPeerService_PeerUpdate_FullMethodName          = "/vinbero.v1.BgpPeerService/PeerUpdate"
-	BgpPeerService_PeerDelete_FullMethodName          = "/vinbero.v1.BgpPeerService/PeerDelete"
-	BgpPeerService_PeerGet_FullMethodName             = "/vinbero.v1.BgpPeerService/PeerGet"
-	BgpPeerService_PeerList_FullMethodName            = "/vinbero.v1.BgpPeerService/PeerList"
-	BgpPeerService_PeerReset_FullMethodName           = "/vinbero.v1.BgpPeerService/PeerReset"
-	BgpPeerService_PeerEnable_FullMethodName          = "/vinbero.v1.BgpPeerService/PeerEnable"
-	BgpPeerService_PeerDisable_FullMethodName         = "/vinbero.v1.BgpPeerService/PeerDisable"
-	BgpPeerService_TcpAoKeychainPut_FullMethodName    = "/vinbero.v1.BgpPeerService/TcpAoKeychainPut"
-	BgpPeerService_TcpAoKeychainDelete_FullMethodName = "/vinbero.v1.BgpPeerService/TcpAoKeychainDelete"
-	BgpPeerService_TcpAoKeychainList_FullMethodName   = "/vinbero.v1.BgpPeerService/TcpAoKeychainList"
-	BgpPeerService_BfdStatus_FullMethodName           = "/vinbero.v1.BgpPeerService/BfdStatus"
+	BgpPeerService_PeerAdd_FullMethodName               = "/vinbero.v1.BgpPeerService/PeerAdd"
+	BgpPeerService_PeerUpdate_FullMethodName            = "/vinbero.v1.BgpPeerService/PeerUpdate"
+	BgpPeerService_PeerDelete_FullMethodName            = "/vinbero.v1.BgpPeerService/PeerDelete"
+	BgpPeerService_PeerGet_FullMethodName               = "/vinbero.v1.BgpPeerService/PeerGet"
+	BgpPeerService_PeerList_FullMethodName              = "/vinbero.v1.BgpPeerService/PeerList"
+	BgpPeerService_PeerReset_FullMethodName             = "/vinbero.v1.BgpPeerService/PeerReset"
+	BgpPeerService_PeerEnable_FullMethodName            = "/vinbero.v1.BgpPeerService/PeerEnable"
+	BgpPeerService_PeerDisable_FullMethodName           = "/vinbero.v1.BgpPeerService/PeerDisable"
+	BgpPeerService_TcpAoKeychainPut_FullMethodName      = "/vinbero.v1.BgpPeerService/TcpAoKeychainPut"
+	BgpPeerService_TcpAoKeychainDelete_FullMethodName   = "/vinbero.v1.BgpPeerService/TcpAoKeychainDelete"
+	BgpPeerService_TcpAoKeychainList_FullMethodName     = "/vinbero.v1.BgpPeerService/TcpAoKeychainList"
+	BgpPeerService_BfdStatus_FullMethodName             = "/vinbero.v1.BgpPeerService/BfdStatus"
+	BgpPeerService_PeerGroupPut_FullMethodName          = "/vinbero.v1.BgpPeerService/PeerGroupPut"
+	BgpPeerService_PeerGroupDelete_FullMethodName       = "/vinbero.v1.BgpPeerService/PeerGroupDelete"
+	BgpPeerService_PeerGroupList_FullMethodName         = "/vinbero.v1.BgpPeerService/PeerGroupList"
+	BgpPeerService_DynamicNeighborAdd_FullMethodName    = "/vinbero.v1.BgpPeerService/DynamicNeighborAdd"
+	BgpPeerService_DynamicNeighborDelete_FullMethodName = "/vinbero.v1.BgpPeerService/DynamicNeighborDelete"
+	BgpPeerService_DynamicNeighborList_FullMethodName   = "/vinbero.v1.BgpPeerService/DynamicNeighborList"
 )
 
 // BgpPeerServiceClient is the client API for BgpPeerService service.
@@ -50,6 +56,12 @@ type BgpPeerServiceClient interface {
 	TcpAoKeychainDelete(ctx context.Context, in *TcpAoKeychainDeleteRequest, opts ...grpc.CallOption) (*TcpAoKeychainDeleteResponse, error)
 	TcpAoKeychainList(ctx context.Context, in *TcpAoKeychainListRequest, opts ...grpc.CallOption) (*TcpAoKeychainListResponse, error)
 	BfdStatus(ctx context.Context, in *BfdStatusRequest, opts ...grpc.CallOption) (*BfdStatusResponse, error)
+	PeerGroupPut(ctx context.Context, in *PeerGroupPutRequest, opts ...grpc.CallOption) (*PeerGroupPutResponse, error)
+	PeerGroupDelete(ctx context.Context, in *PeerGroupDeleteRequest, opts ...grpc.CallOption) (*PeerGroupDeleteResponse, error)
+	PeerGroupList(ctx context.Context, in *PeerGroupListRequest, opts ...grpc.CallOption) (*PeerGroupListResponse, error)
+	DynamicNeighborAdd(ctx context.Context, in *DynamicNeighborAddRequest, opts ...grpc.CallOption) (*DynamicNeighborAddResponse, error)
+	DynamicNeighborDelete(ctx context.Context, in *DynamicNeighborDeleteRequest, opts ...grpc.CallOption) (*DynamicNeighborDeleteResponse, error)
+	DynamicNeighborList(ctx context.Context, in *DynamicNeighborListRequest, opts ...grpc.CallOption) (*DynamicNeighborListResponse, error)
 }
 
 type bgpPeerServiceClient struct {
@@ -168,6 +180,60 @@ func (c *bgpPeerServiceClient) BfdStatus(ctx context.Context, in *BfdStatusReque
 	return out, nil
 }
 
+func (c *bgpPeerServiceClient) PeerGroupPut(ctx context.Context, in *PeerGroupPutRequest, opts ...grpc.CallOption) (*PeerGroupPutResponse, error) {
+	out := new(PeerGroupPutResponse)
+	err := c.cc.Invoke(ctx, BgpPeerService_PeerGroupPut_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *bgpPeerServiceClient) PeerGroupDelete(ctx context.Context, in *PeerGroupDeleteRequest, opts ...grpc.CallOption) (*PeerGroupDeleteResponse, error) {
+	out := new(PeerGroupDeleteResponse)
+	err := c.cc.Invoke(ctx, BgpPeerService_PeerGroupDelete_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *bgpPeerServiceClient) PeerGroupList(ctx context.Context, in *PeerGroupListRequest, opts ...grpc.CallOption) (*PeerGroupListResponse, error) {
+	out := new(PeerGroupListResponse)
+	err := c.cc.Invoke(ctx, BgpPeerService_PeerGroupList_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *bgpPeerServiceClient) DynamicNeighborAdd(ctx context.Context, in *DynamicNeighborAddRequest, opts ...grpc.CallOption) (*DynamicNeighborAddResponse, error) {
+	out := new(DynamicNeighborAddResponse)
+	err := c.cc.Invoke(ctx, BgpPeerService_DynamicNeighborAdd_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *bgpPeerServiceClient) DynamicNeighborDelete(ctx context.Context, in *DynamicNeighborDeleteRequest, opts ...grpc.CallOption) (*DynamicNeighborDeleteResponse, error) {
+	out := new(DynamicNeighborDeleteResponse)
+	err := c.cc.Invoke(ctx, BgpPeerService_DynamicNeighborDelete_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *bgpPeerServiceClient) DynamicNeighborList(ctx context.Context, in *DynamicNeighborListRequest, opts ...grpc.CallOption) (*DynamicNeighborListResponse, error) {
+	out := new(DynamicNeighborListResponse)
+	err := c.cc.Invoke(ctx, BgpPeerService_DynamicNeighborList_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BgpPeerServiceServer is the server API for BgpPeerService service.
 // All implementations should embed UnimplementedBgpPeerServiceServer
 // for forward compatibility
@@ -184,6 +250,12 @@ type BgpPeerServiceServer interface {
 	TcpAoKeychainDelete(context.Context, *TcpAoKeychainDeleteRequest) (*TcpAoKeychainDeleteResponse, error)
 	TcpAoKeychainList(context.Context, *TcpAoKeychainListRequest) (*TcpAoKeychainListResponse, error)
 	BfdStatus(context.Context, *BfdStatusRequest) (*BfdStatusResponse, error)
+	PeerGroupPut(context.Context, *PeerGroupPutRequest) (*PeerGroupPutResponse, error)
+	PeerGroupDelete(context.Context, *PeerGroupDeleteRequest) (*PeerGroupDeleteResponse, error)
+	PeerGroupList(context.Context, *PeerGroupListRequest) (*PeerGroupListResponse, error)
+	DynamicNeighborAdd(context.Context, *DynamicNeighborAddRequest) (*DynamicNeighborAddResponse, error)
+	DynamicNeighborDelete(context.Context, *DynamicNeighborDeleteRequest) (*DynamicNeighborDeleteResponse, error)
+	DynamicNeighborList(context.Context, *DynamicNeighborListRequest) (*DynamicNeighborListResponse, error)
 }
 
 // UnimplementedBgpPeerServiceServer should be embedded to have forward compatible implementations.
@@ -225,6 +297,24 @@ func (UnimplementedBgpPeerServiceServer) TcpAoKeychainList(context.Context, *Tcp
 }
 func (UnimplementedBgpPeerServiceServer) BfdStatus(context.Context, *BfdStatusRequest) (*BfdStatusResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method BfdStatus not implemented")
+}
+func (UnimplementedBgpPeerServiceServer) PeerGroupPut(context.Context, *PeerGroupPutRequest) (*PeerGroupPutResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PeerGroupPut not implemented")
+}
+func (UnimplementedBgpPeerServiceServer) PeerGroupDelete(context.Context, *PeerGroupDeleteRequest) (*PeerGroupDeleteResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PeerGroupDelete not implemented")
+}
+func (UnimplementedBgpPeerServiceServer) PeerGroupList(context.Context, *PeerGroupListRequest) (*PeerGroupListResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PeerGroupList not implemented")
+}
+func (UnimplementedBgpPeerServiceServer) DynamicNeighborAdd(context.Context, *DynamicNeighborAddRequest) (*DynamicNeighborAddResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DynamicNeighborAdd not implemented")
+}
+func (UnimplementedBgpPeerServiceServer) DynamicNeighborDelete(context.Context, *DynamicNeighborDeleteRequest) (*DynamicNeighborDeleteResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DynamicNeighborDelete not implemented")
+}
+func (UnimplementedBgpPeerServiceServer) DynamicNeighborList(context.Context, *DynamicNeighborListRequest) (*DynamicNeighborListResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DynamicNeighborList not implemented")
 }
 
 // UnsafeBgpPeerServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -454,6 +544,114 @@ func _BgpPeerService_BfdStatus_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BgpPeerService_PeerGroupPut_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PeerGroupPutRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpPeerServiceServer).PeerGroupPut(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpPeerService_PeerGroupPut_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpPeerServiceServer).PeerGroupPut(ctx, req.(*PeerGroupPutRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BgpPeerService_PeerGroupDelete_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PeerGroupDeleteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpPeerServiceServer).PeerGroupDelete(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpPeerService_PeerGroupDelete_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpPeerServiceServer).PeerGroupDelete(ctx, req.(*PeerGroupDeleteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BgpPeerService_PeerGroupList_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PeerGroupListRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpPeerServiceServer).PeerGroupList(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpPeerService_PeerGroupList_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpPeerServiceServer).PeerGroupList(ctx, req.(*PeerGroupListRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BgpPeerService_DynamicNeighborAdd_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DynamicNeighborAddRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpPeerServiceServer).DynamicNeighborAdd(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpPeerService_DynamicNeighborAdd_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpPeerServiceServer).DynamicNeighborAdd(ctx, req.(*DynamicNeighborAddRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BgpPeerService_DynamicNeighborDelete_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DynamicNeighborDeleteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpPeerServiceServer).DynamicNeighborDelete(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpPeerService_DynamicNeighborDelete_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpPeerServiceServer).DynamicNeighborDelete(ctx, req.(*DynamicNeighborDeleteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BgpPeerService_DynamicNeighborList_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DynamicNeighborListRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BgpPeerServiceServer).DynamicNeighborList(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BgpPeerService_DynamicNeighborList_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BgpPeerServiceServer).DynamicNeighborList(ctx, req.(*DynamicNeighborListRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // BgpPeerService_ServiceDesc is the grpc.ServiceDesc for BgpPeerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -508,6 +706,30 @@ var BgpPeerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BfdStatus",
 			Handler:    _BgpPeerService_BfdStatus_Handler,
+		},
+		{
+			MethodName: "PeerGroupPut",
+			Handler:    _BgpPeerService_PeerGroupPut_Handler,
+		},
+		{
+			MethodName: "PeerGroupDelete",
+			Handler:    _BgpPeerService_PeerGroupDelete_Handler,
+		},
+		{
+			MethodName: "PeerGroupList",
+			Handler:    _BgpPeerService_PeerGroupList_Handler,
+		},
+		{
+			MethodName: "DynamicNeighborAdd",
+			Handler:    _BgpPeerService_DynamicNeighborAdd_Handler,
+		},
+		{
+			MethodName: "DynamicNeighborDelete",
+			Handler:    _BgpPeerService_DynamicNeighborDelete_Handler,
+		},
+		{
+			MethodName: "DynamicNeighborList",
+			Handler:    _BgpPeerService_DynamicNeighborList_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

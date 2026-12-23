@@ -115,10 +115,10 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 	switch fam {
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
 		ev.VPN = decodeVPNRoute(p, fam)
-	case bgp.FamilyIPv6Unicast:
+	case bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast:
 		ev.Unicast = &bgp.UnicastRoute{
 			Prefix:           nlriString(p.Nlri),
-			NextHop:          decodeNextHop(p.Attrs),
+			NextHop:          decodeUnicastNextHop(p),
 			LargeCommunities: decodeLargeCommunities(p.Attrs),
 		}
 	case bgp.FamilySRPolicyIPv6:
@@ -215,6 +215,8 @@ func apiFamilyToVinbero(f gobgppkt.Family) (bgp.Family, bool) {
 		return bgp.FamilyVPNv4, true
 	case gobgppkt.RF_IPv6_VPN:
 		return bgp.FamilyVPNv6, true
+	case gobgppkt.RF_IPv4_UC:
+		return bgp.FamilyIPv4Unicast, true
 	case gobgppkt.RF_IPv6_UC:
 		return bgp.FamilyIPv6Unicast, true
 	case gobgppkt.RF_SR_POLICY_IPv6:

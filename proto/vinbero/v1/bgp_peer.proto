@@ -23,6 +23,12 @@ service BgpPeerService {
   rpc TcpAoKeychainDelete(TcpAoKeychainDeleteRequest) returns (TcpAoKeychainDeleteResponse);
   rpc TcpAoKeychainList(TcpAoKeychainListRequest) returns (TcpAoKeychainListResponse);
   rpc BfdStatus(BfdStatusRequest) returns (BfdStatusResponse);
+  rpc PeerGroupPut(PeerGroupPutRequest) returns (PeerGroupPutResponse);
+  rpc PeerGroupDelete(PeerGroupDeleteRequest) returns (PeerGroupDeleteResponse);
+  rpc PeerGroupList(PeerGroupListRequest) returns (PeerGroupListResponse);
+  rpc DynamicNeighborAdd(DynamicNeighborAddRequest) returns (DynamicNeighborAddResponse);
+  rpc DynamicNeighborDelete(DynamicNeighborDeleteRequest) returns (DynamicNeighborDeleteResponse);
+  rpc DynamicNeighborList(DynamicNeighborListRequest) returns (DynamicNeighborListResponse);
 }
 
 enum BgpPeerAuthMode {
@@ -80,6 +86,8 @@ message BgpPeerConfig {
   bool admin_down = 13;
   BgpPeerAuth auth = 14;
   BgpPeerBfdConfig bfd = 15;
+  string neighbor_interface = 16;
+  string peer_group = 17;
 }
 
 message BgpPeerFamilyCount {
@@ -137,6 +145,9 @@ message BgpPeerStatus {
   BgpPeerBfdConfig bfd = 23;
   BgpBfdPeerState bfd_state = 24;
   bool config_owned = 25;
+  string neighbor_interface = 26;
+  string peer_group = 27;
+  bool dynamic = 28;
 }
 
 message BgpTcpAoKey {
@@ -237,4 +248,74 @@ message BfdStatusRequest {}
 
 message BfdStatusResponse {
   repeated BgpBfdPeerState peers = 1;
+}
+
+message BgpPeerGroupConfig {
+  string name = 1;
+  uint32 peer_asn = 2;
+  string description = 3;
+  string local_address = 4;
+  uint32 hold_time_sec = 5;
+  uint32 keepalive_sec = 6;
+  uint32 connect_retry_sec = 7;
+  repeated string families = 8;
+  uint32 ebgp_multihop = 9;
+  bool add_paths_receive = 10;
+  bool passive = 11;
+  BgpPeerAuth auth = 12;
+  BgpPeerBfdConfig bfd = 13;
+  repeated string import_policies = 14;
+  repeated string export_policies = 15;
+  string default_import_action = 16;
+  string default_export_action = 17;
+  bool config_owned = 18;
+}
+
+message BgpDynamicNeighborConfig {
+  string prefix = 1;
+  string peer_group = 2;
+  uint32 max_dynamic_peers = 3;
+  bool allow_open_import = 4;
+  bool config_owned = 5;
+}
+
+message PeerGroupPutRequest {
+  BgpPeerGroupConfig peer_group = 1;
+}
+
+message PeerGroupPutResponse {
+  BgpPeerGroupConfig peer_group = 1;
+}
+
+message PeerGroupDeleteRequest {
+  string name = 1;
+}
+
+message PeerGroupDeleteResponse {}
+
+message PeerGroupListRequest {}
+
+message PeerGroupListResponse {
+  repeated BgpPeerGroupConfig peer_groups = 1;
+}
+
+message DynamicNeighborAddRequest {
+  BgpDynamicNeighborConfig dynamic_neighbor = 1;
+}
+
+message DynamicNeighborAddResponse {
+  BgpDynamicNeighborConfig dynamic_neighbor = 1;
+}
+
+message DynamicNeighborDeleteRequest {
+  string prefix = 1;
+  string peer_group = 2;
+}
+
+message DynamicNeighborDeleteResponse {}
+
+message DynamicNeighborListRequest {}
+
+message DynamicNeighborListResponse {
+  repeated BgpDynamicNeighborConfig dynamic_neighbors = 1;
 }

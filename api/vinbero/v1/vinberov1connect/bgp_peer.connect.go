@@ -66,23 +66,47 @@ const (
 	// BgpPeerServiceBfdStatusProcedure is the fully-qualified name of the BgpPeerService's BfdStatus
 	// RPC.
 	BgpPeerServiceBfdStatusProcedure = "/vinbero.v1.BgpPeerService/BfdStatus"
+	// BgpPeerServicePeerGroupPutProcedure is the fully-qualified name of the BgpPeerService's
+	// PeerGroupPut RPC.
+	BgpPeerServicePeerGroupPutProcedure = "/vinbero.v1.BgpPeerService/PeerGroupPut"
+	// BgpPeerServicePeerGroupDeleteProcedure is the fully-qualified name of the BgpPeerService's
+	// PeerGroupDelete RPC.
+	BgpPeerServicePeerGroupDeleteProcedure = "/vinbero.v1.BgpPeerService/PeerGroupDelete"
+	// BgpPeerServicePeerGroupListProcedure is the fully-qualified name of the BgpPeerService's
+	// PeerGroupList RPC.
+	BgpPeerServicePeerGroupListProcedure = "/vinbero.v1.BgpPeerService/PeerGroupList"
+	// BgpPeerServiceDynamicNeighborAddProcedure is the fully-qualified name of the BgpPeerService's
+	// DynamicNeighborAdd RPC.
+	BgpPeerServiceDynamicNeighborAddProcedure = "/vinbero.v1.BgpPeerService/DynamicNeighborAdd"
+	// BgpPeerServiceDynamicNeighborDeleteProcedure is the fully-qualified name of the BgpPeerService's
+	// DynamicNeighborDelete RPC.
+	BgpPeerServiceDynamicNeighborDeleteProcedure = "/vinbero.v1.BgpPeerService/DynamicNeighborDelete"
+	// BgpPeerServiceDynamicNeighborListProcedure is the fully-qualified name of the BgpPeerService's
+	// DynamicNeighborList RPC.
+	BgpPeerServiceDynamicNeighborListProcedure = "/vinbero.v1.BgpPeerService/DynamicNeighborList"
 )
 
 // These variables are the protoreflect.Descriptor objects for the RPCs defined in this package.
 var (
-	bgpPeerServiceServiceDescriptor                   = v1.File_vinbero_v1_bgp_peer_proto.Services().ByName("BgpPeerService")
-	bgpPeerServicePeerAddMethodDescriptor             = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerAdd")
-	bgpPeerServicePeerUpdateMethodDescriptor          = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerUpdate")
-	bgpPeerServicePeerDeleteMethodDescriptor          = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerDelete")
-	bgpPeerServicePeerGetMethodDescriptor             = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerGet")
-	bgpPeerServicePeerListMethodDescriptor            = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerList")
-	bgpPeerServicePeerResetMethodDescriptor           = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerReset")
-	bgpPeerServicePeerEnableMethodDescriptor          = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerEnable")
-	bgpPeerServicePeerDisableMethodDescriptor         = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerDisable")
-	bgpPeerServiceTcpAoKeychainPutMethodDescriptor    = bgpPeerServiceServiceDescriptor.Methods().ByName("TcpAoKeychainPut")
-	bgpPeerServiceTcpAoKeychainDeleteMethodDescriptor = bgpPeerServiceServiceDescriptor.Methods().ByName("TcpAoKeychainDelete")
-	bgpPeerServiceTcpAoKeychainListMethodDescriptor   = bgpPeerServiceServiceDescriptor.Methods().ByName("TcpAoKeychainList")
-	bgpPeerServiceBfdStatusMethodDescriptor           = bgpPeerServiceServiceDescriptor.Methods().ByName("BfdStatus")
+	bgpPeerServiceServiceDescriptor                     = v1.File_vinbero_v1_bgp_peer_proto.Services().ByName("BgpPeerService")
+	bgpPeerServicePeerAddMethodDescriptor               = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerAdd")
+	bgpPeerServicePeerUpdateMethodDescriptor            = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerUpdate")
+	bgpPeerServicePeerDeleteMethodDescriptor            = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerDelete")
+	bgpPeerServicePeerGetMethodDescriptor               = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerGet")
+	bgpPeerServicePeerListMethodDescriptor              = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerList")
+	bgpPeerServicePeerResetMethodDescriptor             = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerReset")
+	bgpPeerServicePeerEnableMethodDescriptor            = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerEnable")
+	bgpPeerServicePeerDisableMethodDescriptor           = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerDisable")
+	bgpPeerServiceTcpAoKeychainPutMethodDescriptor      = bgpPeerServiceServiceDescriptor.Methods().ByName("TcpAoKeychainPut")
+	bgpPeerServiceTcpAoKeychainDeleteMethodDescriptor   = bgpPeerServiceServiceDescriptor.Methods().ByName("TcpAoKeychainDelete")
+	bgpPeerServiceTcpAoKeychainListMethodDescriptor     = bgpPeerServiceServiceDescriptor.Methods().ByName("TcpAoKeychainList")
+	bgpPeerServiceBfdStatusMethodDescriptor             = bgpPeerServiceServiceDescriptor.Methods().ByName("BfdStatus")
+	bgpPeerServicePeerGroupPutMethodDescriptor          = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerGroupPut")
+	bgpPeerServicePeerGroupDeleteMethodDescriptor       = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerGroupDelete")
+	bgpPeerServicePeerGroupListMethodDescriptor         = bgpPeerServiceServiceDescriptor.Methods().ByName("PeerGroupList")
+	bgpPeerServiceDynamicNeighborAddMethodDescriptor    = bgpPeerServiceServiceDescriptor.Methods().ByName("DynamicNeighborAdd")
+	bgpPeerServiceDynamicNeighborDeleteMethodDescriptor = bgpPeerServiceServiceDescriptor.Methods().ByName("DynamicNeighborDelete")
+	bgpPeerServiceDynamicNeighborListMethodDescriptor   = bgpPeerServiceServiceDescriptor.Methods().ByName("DynamicNeighborList")
 )
 
 // BgpPeerServiceClient is a client for the vinbero.v1.BgpPeerService service.
@@ -99,6 +123,12 @@ type BgpPeerServiceClient interface {
 	TcpAoKeychainDelete(context.Context, *connect.Request[v1.TcpAoKeychainDeleteRequest]) (*connect.Response[v1.TcpAoKeychainDeleteResponse], error)
 	TcpAoKeychainList(context.Context, *connect.Request[v1.TcpAoKeychainListRequest]) (*connect.Response[v1.TcpAoKeychainListResponse], error)
 	BfdStatus(context.Context, *connect.Request[v1.BfdStatusRequest]) (*connect.Response[v1.BfdStatusResponse], error)
+	PeerGroupPut(context.Context, *connect.Request[v1.PeerGroupPutRequest]) (*connect.Response[v1.PeerGroupPutResponse], error)
+	PeerGroupDelete(context.Context, *connect.Request[v1.PeerGroupDeleteRequest]) (*connect.Response[v1.PeerGroupDeleteResponse], error)
+	PeerGroupList(context.Context, *connect.Request[v1.PeerGroupListRequest]) (*connect.Response[v1.PeerGroupListResponse], error)
+	DynamicNeighborAdd(context.Context, *connect.Request[v1.DynamicNeighborAddRequest]) (*connect.Response[v1.DynamicNeighborAddResponse], error)
+	DynamicNeighborDelete(context.Context, *connect.Request[v1.DynamicNeighborDeleteRequest]) (*connect.Response[v1.DynamicNeighborDeleteResponse], error)
+	DynamicNeighborList(context.Context, *connect.Request[v1.DynamicNeighborListRequest]) (*connect.Response[v1.DynamicNeighborListResponse], error)
 }
 
 // NewBgpPeerServiceClient constructs a client for the vinbero.v1.BgpPeerService service. By
@@ -183,23 +213,65 @@ func NewBgpPeerServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(bgpPeerServiceBfdStatusMethodDescriptor),
 			connect.WithClientOptions(opts...),
 		),
+		peerGroupPut: connect.NewClient[v1.PeerGroupPutRequest, v1.PeerGroupPutResponse](
+			httpClient,
+			baseURL+BgpPeerServicePeerGroupPutProcedure,
+			connect.WithSchema(bgpPeerServicePeerGroupPutMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		peerGroupDelete: connect.NewClient[v1.PeerGroupDeleteRequest, v1.PeerGroupDeleteResponse](
+			httpClient,
+			baseURL+BgpPeerServicePeerGroupDeleteProcedure,
+			connect.WithSchema(bgpPeerServicePeerGroupDeleteMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		peerGroupList: connect.NewClient[v1.PeerGroupListRequest, v1.PeerGroupListResponse](
+			httpClient,
+			baseURL+BgpPeerServicePeerGroupListProcedure,
+			connect.WithSchema(bgpPeerServicePeerGroupListMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		dynamicNeighborAdd: connect.NewClient[v1.DynamicNeighborAddRequest, v1.DynamicNeighborAddResponse](
+			httpClient,
+			baseURL+BgpPeerServiceDynamicNeighborAddProcedure,
+			connect.WithSchema(bgpPeerServiceDynamicNeighborAddMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		dynamicNeighborDelete: connect.NewClient[v1.DynamicNeighborDeleteRequest, v1.DynamicNeighborDeleteResponse](
+			httpClient,
+			baseURL+BgpPeerServiceDynamicNeighborDeleteProcedure,
+			connect.WithSchema(bgpPeerServiceDynamicNeighborDeleteMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
+		dynamicNeighborList: connect.NewClient[v1.DynamicNeighborListRequest, v1.DynamicNeighborListResponse](
+			httpClient,
+			baseURL+BgpPeerServiceDynamicNeighborListProcedure,
+			connect.WithSchema(bgpPeerServiceDynamicNeighborListMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // bgpPeerServiceClient implements BgpPeerServiceClient.
 type bgpPeerServiceClient struct {
-	peerAdd             *connect.Client[v1.PeerAddRequest, v1.PeerAddResponse]
-	peerUpdate          *connect.Client[v1.PeerUpdateRequest, v1.PeerUpdateResponse]
-	peerDelete          *connect.Client[v1.PeerDeleteRequest, v1.PeerDeleteResponse]
-	peerGet             *connect.Client[v1.PeerGetRequest, v1.PeerGetResponse]
-	peerList            *connect.Client[v1.PeerListRequest, v1.PeerListResponse]
-	peerReset           *connect.Client[v1.PeerResetRequest, v1.PeerResetResponse]
-	peerEnable          *connect.Client[v1.PeerEnableRequest, v1.PeerEnableResponse]
-	peerDisable         *connect.Client[v1.PeerDisableRequest, v1.PeerDisableResponse]
-	tcpAoKeychainPut    *connect.Client[v1.TcpAoKeychainPutRequest, v1.TcpAoKeychainPutResponse]
-	tcpAoKeychainDelete *connect.Client[v1.TcpAoKeychainDeleteRequest, v1.TcpAoKeychainDeleteResponse]
-	tcpAoKeychainList   *connect.Client[v1.TcpAoKeychainListRequest, v1.TcpAoKeychainListResponse]
-	bfdStatus           *connect.Client[v1.BfdStatusRequest, v1.BfdStatusResponse]
+	peerAdd               *connect.Client[v1.PeerAddRequest, v1.PeerAddResponse]
+	peerUpdate            *connect.Client[v1.PeerUpdateRequest, v1.PeerUpdateResponse]
+	peerDelete            *connect.Client[v1.PeerDeleteRequest, v1.PeerDeleteResponse]
+	peerGet               *connect.Client[v1.PeerGetRequest, v1.PeerGetResponse]
+	peerList              *connect.Client[v1.PeerListRequest, v1.PeerListResponse]
+	peerReset             *connect.Client[v1.PeerResetRequest, v1.PeerResetResponse]
+	peerEnable            *connect.Client[v1.PeerEnableRequest, v1.PeerEnableResponse]
+	peerDisable           *connect.Client[v1.PeerDisableRequest, v1.PeerDisableResponse]
+	tcpAoKeychainPut      *connect.Client[v1.TcpAoKeychainPutRequest, v1.TcpAoKeychainPutResponse]
+	tcpAoKeychainDelete   *connect.Client[v1.TcpAoKeychainDeleteRequest, v1.TcpAoKeychainDeleteResponse]
+	tcpAoKeychainList     *connect.Client[v1.TcpAoKeychainListRequest, v1.TcpAoKeychainListResponse]
+	bfdStatus             *connect.Client[v1.BfdStatusRequest, v1.BfdStatusResponse]
+	peerGroupPut          *connect.Client[v1.PeerGroupPutRequest, v1.PeerGroupPutResponse]
+	peerGroupDelete       *connect.Client[v1.PeerGroupDeleteRequest, v1.PeerGroupDeleteResponse]
+	peerGroupList         *connect.Client[v1.PeerGroupListRequest, v1.PeerGroupListResponse]
+	dynamicNeighborAdd    *connect.Client[v1.DynamicNeighborAddRequest, v1.DynamicNeighborAddResponse]
+	dynamicNeighborDelete *connect.Client[v1.DynamicNeighborDeleteRequest, v1.DynamicNeighborDeleteResponse]
+	dynamicNeighborList   *connect.Client[v1.DynamicNeighborListRequest, v1.DynamicNeighborListResponse]
 }
 
 // PeerAdd calls vinbero.v1.BgpPeerService.PeerAdd.
@@ -262,6 +334,36 @@ func (c *bgpPeerServiceClient) BfdStatus(ctx context.Context, req *connect.Reque
 	return c.bfdStatus.CallUnary(ctx, req)
 }
 
+// PeerGroupPut calls vinbero.v1.BgpPeerService.PeerGroupPut.
+func (c *bgpPeerServiceClient) PeerGroupPut(ctx context.Context, req *connect.Request[v1.PeerGroupPutRequest]) (*connect.Response[v1.PeerGroupPutResponse], error) {
+	return c.peerGroupPut.CallUnary(ctx, req)
+}
+
+// PeerGroupDelete calls vinbero.v1.BgpPeerService.PeerGroupDelete.
+func (c *bgpPeerServiceClient) PeerGroupDelete(ctx context.Context, req *connect.Request[v1.PeerGroupDeleteRequest]) (*connect.Response[v1.PeerGroupDeleteResponse], error) {
+	return c.peerGroupDelete.CallUnary(ctx, req)
+}
+
+// PeerGroupList calls vinbero.v1.BgpPeerService.PeerGroupList.
+func (c *bgpPeerServiceClient) PeerGroupList(ctx context.Context, req *connect.Request[v1.PeerGroupListRequest]) (*connect.Response[v1.PeerGroupListResponse], error) {
+	return c.peerGroupList.CallUnary(ctx, req)
+}
+
+// DynamicNeighborAdd calls vinbero.v1.BgpPeerService.DynamicNeighborAdd.
+func (c *bgpPeerServiceClient) DynamicNeighborAdd(ctx context.Context, req *connect.Request[v1.DynamicNeighborAddRequest]) (*connect.Response[v1.DynamicNeighborAddResponse], error) {
+	return c.dynamicNeighborAdd.CallUnary(ctx, req)
+}
+
+// DynamicNeighborDelete calls vinbero.v1.BgpPeerService.DynamicNeighborDelete.
+func (c *bgpPeerServiceClient) DynamicNeighborDelete(ctx context.Context, req *connect.Request[v1.DynamicNeighborDeleteRequest]) (*connect.Response[v1.DynamicNeighborDeleteResponse], error) {
+	return c.dynamicNeighborDelete.CallUnary(ctx, req)
+}
+
+// DynamicNeighborList calls vinbero.v1.BgpPeerService.DynamicNeighborList.
+func (c *bgpPeerServiceClient) DynamicNeighborList(ctx context.Context, req *connect.Request[v1.DynamicNeighborListRequest]) (*connect.Response[v1.DynamicNeighborListResponse], error) {
+	return c.dynamicNeighborList.CallUnary(ctx, req)
+}
+
 // BgpPeerServiceHandler is an implementation of the vinbero.v1.BgpPeerService service.
 type BgpPeerServiceHandler interface {
 	PeerAdd(context.Context, *connect.Request[v1.PeerAddRequest]) (*connect.Response[v1.PeerAddResponse], error)
@@ -276,6 +378,12 @@ type BgpPeerServiceHandler interface {
 	TcpAoKeychainDelete(context.Context, *connect.Request[v1.TcpAoKeychainDeleteRequest]) (*connect.Response[v1.TcpAoKeychainDeleteResponse], error)
 	TcpAoKeychainList(context.Context, *connect.Request[v1.TcpAoKeychainListRequest]) (*connect.Response[v1.TcpAoKeychainListResponse], error)
 	BfdStatus(context.Context, *connect.Request[v1.BfdStatusRequest]) (*connect.Response[v1.BfdStatusResponse], error)
+	PeerGroupPut(context.Context, *connect.Request[v1.PeerGroupPutRequest]) (*connect.Response[v1.PeerGroupPutResponse], error)
+	PeerGroupDelete(context.Context, *connect.Request[v1.PeerGroupDeleteRequest]) (*connect.Response[v1.PeerGroupDeleteResponse], error)
+	PeerGroupList(context.Context, *connect.Request[v1.PeerGroupListRequest]) (*connect.Response[v1.PeerGroupListResponse], error)
+	DynamicNeighborAdd(context.Context, *connect.Request[v1.DynamicNeighborAddRequest]) (*connect.Response[v1.DynamicNeighborAddResponse], error)
+	DynamicNeighborDelete(context.Context, *connect.Request[v1.DynamicNeighborDeleteRequest]) (*connect.Response[v1.DynamicNeighborDeleteResponse], error)
+	DynamicNeighborList(context.Context, *connect.Request[v1.DynamicNeighborListRequest]) (*connect.Response[v1.DynamicNeighborListResponse], error)
 }
 
 // NewBgpPeerServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -356,6 +464,42 @@ func NewBgpPeerServiceHandler(svc BgpPeerServiceHandler, opts ...connect.Handler
 		connect.WithSchema(bgpPeerServiceBfdStatusMethodDescriptor),
 		connect.WithHandlerOptions(opts...),
 	)
+	bgpPeerServicePeerGroupPutHandler := connect.NewUnaryHandler(
+		BgpPeerServicePeerGroupPutProcedure,
+		svc.PeerGroupPut,
+		connect.WithSchema(bgpPeerServicePeerGroupPutMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	bgpPeerServicePeerGroupDeleteHandler := connect.NewUnaryHandler(
+		BgpPeerServicePeerGroupDeleteProcedure,
+		svc.PeerGroupDelete,
+		connect.WithSchema(bgpPeerServicePeerGroupDeleteMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	bgpPeerServicePeerGroupListHandler := connect.NewUnaryHandler(
+		BgpPeerServicePeerGroupListProcedure,
+		svc.PeerGroupList,
+		connect.WithSchema(bgpPeerServicePeerGroupListMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	bgpPeerServiceDynamicNeighborAddHandler := connect.NewUnaryHandler(
+		BgpPeerServiceDynamicNeighborAddProcedure,
+		svc.DynamicNeighborAdd,
+		connect.WithSchema(bgpPeerServiceDynamicNeighborAddMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	bgpPeerServiceDynamicNeighborDeleteHandler := connect.NewUnaryHandler(
+		BgpPeerServiceDynamicNeighborDeleteProcedure,
+		svc.DynamicNeighborDelete,
+		connect.WithSchema(bgpPeerServiceDynamicNeighborDeleteMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
+	bgpPeerServiceDynamicNeighborListHandler := connect.NewUnaryHandler(
+		BgpPeerServiceDynamicNeighborListProcedure,
+		svc.DynamicNeighborList,
+		connect.WithSchema(bgpPeerServiceDynamicNeighborListMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/vinbero.v1.BgpPeerService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case BgpPeerServicePeerAddProcedure:
@@ -382,6 +526,18 @@ func NewBgpPeerServiceHandler(svc BgpPeerServiceHandler, opts ...connect.Handler
 			bgpPeerServiceTcpAoKeychainListHandler.ServeHTTP(w, r)
 		case BgpPeerServiceBfdStatusProcedure:
 			bgpPeerServiceBfdStatusHandler.ServeHTTP(w, r)
+		case BgpPeerServicePeerGroupPutProcedure:
+			bgpPeerServicePeerGroupPutHandler.ServeHTTP(w, r)
+		case BgpPeerServicePeerGroupDeleteProcedure:
+			bgpPeerServicePeerGroupDeleteHandler.ServeHTTP(w, r)
+		case BgpPeerServicePeerGroupListProcedure:
+			bgpPeerServicePeerGroupListHandler.ServeHTTP(w, r)
+		case BgpPeerServiceDynamicNeighborAddProcedure:
+			bgpPeerServiceDynamicNeighborAddHandler.ServeHTTP(w, r)
+		case BgpPeerServiceDynamicNeighborDeleteProcedure:
+			bgpPeerServiceDynamicNeighborDeleteHandler.ServeHTTP(w, r)
+		case BgpPeerServiceDynamicNeighborListProcedure:
+			bgpPeerServiceDynamicNeighborListHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -437,4 +593,28 @@ func (UnimplementedBgpPeerServiceHandler) TcpAoKeychainList(context.Context, *co
 
 func (UnimplementedBgpPeerServiceHandler) BfdStatus(context.Context, *connect.Request[v1.BfdStatusRequest]) (*connect.Response[v1.BfdStatusResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpPeerService.BfdStatus is not implemented"))
+}
+
+func (UnimplementedBgpPeerServiceHandler) PeerGroupPut(context.Context, *connect.Request[v1.PeerGroupPutRequest]) (*connect.Response[v1.PeerGroupPutResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpPeerService.PeerGroupPut is not implemented"))
+}
+
+func (UnimplementedBgpPeerServiceHandler) PeerGroupDelete(context.Context, *connect.Request[v1.PeerGroupDeleteRequest]) (*connect.Response[v1.PeerGroupDeleteResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpPeerService.PeerGroupDelete is not implemented"))
+}
+
+func (UnimplementedBgpPeerServiceHandler) PeerGroupList(context.Context, *connect.Request[v1.PeerGroupListRequest]) (*connect.Response[v1.PeerGroupListResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpPeerService.PeerGroupList is not implemented"))
+}
+
+func (UnimplementedBgpPeerServiceHandler) DynamicNeighborAdd(context.Context, *connect.Request[v1.DynamicNeighborAddRequest]) (*connect.Response[v1.DynamicNeighborAddResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpPeerService.DynamicNeighborAdd is not implemented"))
+}
+
+func (UnimplementedBgpPeerServiceHandler) DynamicNeighborDelete(context.Context, *connect.Request[v1.DynamicNeighborDeleteRequest]) (*connect.Response[v1.DynamicNeighborDeleteResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpPeerService.DynamicNeighborDelete is not implemented"))
+}
+
+func (UnimplementedBgpPeerServiceHandler) DynamicNeighborList(context.Context, *connect.Request[v1.DynamicNeighborListRequest]) (*connect.Response[v1.DynamicNeighborListResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.BgpPeerService.DynamicNeighborList is not implemented"))
 }

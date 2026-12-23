@@ -38,6 +38,47 @@ func ValidateIPv6NextHop(nextHop string) (netip.Addr, error) {
 	return a, nil
 }
 
+// ValidateUnderlayNextHop validates a next hop for underlay unicast routes
+// (ipv4_unicast and ipv6_unicast). Unlike ValidateIPv6NextHop (which stays
+// strictly global-IPv6-only for SRv6 overlay families), underlay unicast
+// accepts global IPv4, global IPv6, and zoned IPv6 link-local addresses
+// ("fe80::1%eth0") used by RFC 5549/8950 unnumbered BGP peering. Unzoned
+// link-local addresses are rejected because the kernel needs an egress
+// interface to install them.
+func ValidateUnderlayNextHop(raw string) (netip.Addr, error) {
+	if raw == "" {
+		return netip.Addr{}, errors.New("is required (a global IPv4, global IPv6, or zoned IPv6 link-local address)")
+	}
+	a, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("%q is not a valid IP address", raw)
+	}
+	if a.Is4In6() {
+		return netip.Addr{}, fmt.Errorf("%q must not be an IPv4-mapped IPv6 address", raw)
+	}
+	w := a.WithZone("")
+	if w.IsUnspecified() || w.IsLoopback() || w.IsMulticast() {
+		return netip.Addr{}, fmt.Errorf("%q must be a routable unicast address", raw)
+	}
+	if w.Is4() {
+		b := w.As4()
+		if !w.IsGlobalUnicast() || b[0] == 0 || b[0]&0xf0 == 0xf0 {
+			return netip.Addr{}, fmt.Errorf("%q must be a routable IPv4 unicast address", raw)
+		}
+		return a, nil
+	}
+	if w.IsLinkLocalUnicast() {
+		if a.Zone() == "" {
+			return netip.Addr{}, fmt.Errorf("%q link-local IPv6 next hop requires an interface zone", raw)
+		}
+		return a, nil
+	}
+	if !w.IsGlobalUnicast() {
+		return netip.Addr{}, fmt.Errorf("%q must be a routable IPv6 address", raw)
+	}
+	return a, nil
+}
+
 // ValidateNextHop validates the next hop of a VPN, IPv6 unicast or MUP route
 // that the caller names, and returns the address as parsed. Any address a
 // peer keeps passes, of either family: IPv4, loopback and link-local next hops
