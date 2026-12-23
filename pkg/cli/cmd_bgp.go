@@ -107,6 +107,7 @@ func bgpCommand() *cli.Command {
 					&cli.UintFlag{Name: "color", Required: true, Usage: "SR Policy color"},
 					&cli.StringFlag{Name: "endpoint", Required: true, Usage: "SR Policy endpoint (IPv6)"},
 					&cli.StringFlag{Name: "segments", Required: true, Usage: "Transport SID list (comma-separated IPv6)"},
+					&cli.StringFlag{Name: "segment-meta", Usage: "Optional comma-separated per-segment behavior:block/node/func/arg metadata"},
 					&cli.UintFlag{Name: "preference", Usage: "Candidate path preference (0 = RFC default)"},
 					&cli.UintFlag{Name: "distinguisher", Usage: "Candidate path distinguisher"},
 					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
@@ -124,10 +125,15 @@ func bgpCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
+					meta, err := parseSegmentMetaFlag(c.String("segment-meta"))
+					if err != nil {
+						return err
+					}
 					p := &v1.BgpSrPolicy{
 						Color:         color,
 						Endpoint:      c.String("endpoint"),
 						Segments:      csvFlag(c.String("segments")),
+						SegmentMeta:   meta,
 						Preference:    preference,
 						Distinguisher: distinguisher,
 						NextHop:       c.String("next-hop"),

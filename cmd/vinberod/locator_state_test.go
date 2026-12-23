@@ -359,3 +359,33 @@ func TestSavedLocators_RefusesBadRecords(t *testing.T) {
 		t.Error("booted with a locator its SID reservation disagrees with")
 	}
 }
+
+func TestSavedLocators_ReplaceCSIDRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	cfgLocs := []config.LocatorConfig{{
+		Name: "CFG-REP", Prefix: "fd00:aabb:ccdd:1111::/64",
+		BlockLen: 48, NodeLen: 16, FunctionLen: 16, ArgumentLen: 48,
+		Behavior: "replace-csid", FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}}
+	n := mustBootLocators(t, path, locatorBoot{configLocators: cfgLocs, bgp: true})
+	if reason := n.create(t, &v1.Locator{
+		Name: "API-REP16", Prefix: "fd00:aabb:ccde::/48",
+		BlockLen: 48, NodeLen: 0, FunctionLen: 16, ArgumentLen: 0,
+		Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_REPLACE_CSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}); reason != "" {
+		t.Fatalf("create API-REP16: %s", reason)
+	}
+	n2 := mustBootLocators(t, path, locatorBoot{configLocators: cfgLocs, bgp: true})
+	for _, want := range []struct {
+		name     string
+		behavior locator.Behavior
+	}{
+		{"CFG-REP", locator.BehaviorReplaceCSID},
+		{"API-REP16", locator.BehaviorReplaceCSID},
+	} {
+		loc, ok := n2.mgr.Get(want.name)
+		if !ok || loc.Behavior != want.behavior {
+			t.Fatalf("after restart Get(%q) = (%+v, %v), want behavior %v", want.name, loc, ok, want.behavior)
+		}
+	}
+}

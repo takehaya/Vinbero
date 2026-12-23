@@ -889,6 +889,13 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 			LocatorNodeLen:  loc.NodeLen,
 			FunctionLen:     loc.FunctionLen,
 		}
+		if loc.Behavior == locator.BehaviorReplaceCSID {
+			if addr.Is4() {
+				r.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
+			} else {
+				r.EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
+			}
+		}
 	}
 	return r
 }

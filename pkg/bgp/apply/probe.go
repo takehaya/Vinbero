@@ -58,8 +58,8 @@ func (a *Applier) probeTargets(paths []bpf.EcmpPath, dsts []string) []prober.Tar
 		// path. Ending the journey at Dst instead asks the same node the
 		// same liveness question. The cost is real but bounded: a terminal
 		// transport segment on a node other than the endpoint goes unprobed.
-		if tr := a.srPolicy.transportOf(p.Entry.PolicyId); len(tr) > 1 {
-			t.Segments = append(t.Segments, tr[:len(tr)-1]...)
+		if tr := a.srPolicy.probeTransportOf(p.Entry.PolicyId); len(tr) > 0 {
+			t.Segments = append(t.Segments, tr...)
 		}
 		n := int(p.Entry.NumSegments)
 		for s := 0; s < n-1; s++ {

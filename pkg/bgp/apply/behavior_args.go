@@ -54,7 +54,7 @@ func (a *Applier) ignoreArgumentSIDOfUnknownBehavior(ev bgp.RouteEvent) bgp.Rout
 	case ev.VPN != nil && ev.VPN.SIDStructure.ArgumentLen != 0:
 		vr := *ev.VPN
 		a.logIgnoredArgumentSID(ev, vr.SRv6SID, ev.EndpointBehavior, vr.SIDStructure)
-		vr.SRv6SID, vr.SIDStructure = "", bgp.SIDStructure{}
+		vr.SRv6SID, vr.SIDStructure, vr.EndpointBehavior = "", bgp.SIDStructure{}, 0
 		ev.VPN = &vr
 	case ev.MUP != nil && ev.MUP.SIDStructure.ArgumentLen != 0 && !mupDownlinkSID(ev.MUP):
 		r := *ev.MUP

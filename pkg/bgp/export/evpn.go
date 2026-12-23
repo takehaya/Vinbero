@@ -58,6 +58,7 @@ type bdState struct {
 	dt2mSID       netip.Addr // End.DT2M (RT3 BUM flood)
 	dt2mSIDStr    string
 	structure     bgp.SIDStructure // SID Structure of both SIDs, from the default locator
+	locBehavior   locator.Behavior // behavior of the default locator the SIDs were cut from
 	locPrefix     netip.Prefix     // of the default locator the SIDs were cut from
 	remoteSrc     string
 	rt3Advertised bool
@@ -266,6 +267,7 @@ func locatorEVPNStructure(loc locator.Locator) bgp.SIDStructure {
 func bdSIDsUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32, loc locator.Locator) bool {
 	return st.bridgeIfindex == bridgeIfindex &&
 		st.locPrefix == loc.Prefix.Masked() && // a locator registered again under its name may have moved
+		st.locBehavior == loc.Behavior &&
 		st.structure == locatorEVPNStructure(loc) &&
 		st.binding.VRFID == b.VRFID && // the SIDs name the VRF object
 		st.binding.VRFName == b.VRFName &&
@@ -444,6 +446,7 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		dt2mSID:       dt2mSID,
 		dt2mSIDStr:    dt2mSID.String(),
 		structure:     locatorEVPNStructure(loc),
+		locBehavior:   loc.Behavior,
 		locPrefix:     locPrefix,
 		remoteSrc:     remoteSrc,
 		local:         make(map[bgp.EVPNMACKey]struct{}),
@@ -484,16 +487,24 @@ func (e *EVPNExporter) sidsAllocated(name string, prefix netip.Prefix, sids ...n
 // non-fatal: RT2 unicast still works, so it is logged and the BD stays
 // enabled; the next ApplyBD of the same binding pushes it again. The caller
 // holds e.mu.
+func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uint16 {
+	if behavior == locator.BehaviorReplaceCSID {
+		return replaceCode
+	}
+	return 0
+}
+
 func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 	r3 := bgp.EVPNRoute{
-		Type:         bgp.EVPNRouteTypeInclusiveMulticast,
-		RD:           st.binding.RD,
-		RTs:          st.binding.ExportRTsForFamily(bgp.FamilyEVPN),
-		EthernetTag:  0,
-		SRv6SID:      st.dt2mSIDStr,
-		SIDStructure: st.structure,
-		NextHop:      e.nextHop,
-		RemoteSrc:    st.remoteSrc,
+		Type:             bgp.EVPNRouteTypeInclusiveMulticast,
+		RD:               st.binding.RD,
+		RTs:              st.binding.ExportRTsForFamily(bgp.FamilyEVPN),
+		EthernetTag:      0,
+		SRv6SID:          st.dt2mSIDStr,
+		SIDStructure:     st.structure,
+		EndpointBehavior: evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2MReplaceCSID),
+		NextHop:          e.nextHop,
+		RemoteSrc:        st.remoteSrc,
 	}
 	if err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3); err != nil {
 		e.logger.Error("advertise RT3 inclusive multicast",
@@ -739,12 +750,13 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		// EthernetTag 0: VLAN-based EVI, one bridge domain = one EVI. ESI is
 		// left zero -- single-homed; multi-homing RT2 ESI is a future
 		// increment that needs the bridge's ES attribute.
-		EthernetTag:  0,
-		MAC:          key.MAC,
-		SRv6SID:      st.sidStr,
-		SIDStructure: st.structure,
-		NextHop:      e.nextHop,
-		RemoteSrc:    st.remoteSrc,
+		EthernetTag:      0,
+		MAC:              key.MAC,
+		SRv6SID:          st.sidStr,
+		SIDStructure:     st.structure,
+		EndpointBehavior: evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
+		NextHop:          e.nextHop,
+		RemoteSrc:        st.remoteSrc,
 	}
 	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
 		e.logger.Error("advertise RT2 for local MAC",

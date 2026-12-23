@@ -393,3 +393,104 @@ func TestLocatorCreate_ResponseIsNormalized(t *testing.T) {
 		t.Errorf("created prefix = %q, want the normalized fd00:aaaa:b002::/48", got)
 	}
 }
+
+func TestResolveLocatorRef_ReplaceCSIDLocator16And32(t *testing.T) {
+	mgr := locator.NewManager()
+	if err := mgr.Add(&locator.Locator{
+		Name: "rep32", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/64"),
+		BlockLen: 48, NodeLen: 16, FunctionLen: 16, ArgumentLen: 48,
+		Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatalf("add rep32: %v", err)
+	}
+	if err := mgr.Add(&locator.Locator{
+		Name: "rep16", Prefix: netip.MustParsePrefix("fd00:aabb:ccde::/48"),
+		BlockLen: 48, NodeLen: 0, FunctionLen: 16, ArgumentLen: 0,
+		Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatalf("add rep16: %v", err)
+	}
+	s := lrefServer(t, mgr)
+	u32 := func(v uint32) *uint32 { return &v }
+
+	t.Run("32-bit BehaviorReplaceCSID END_REPLACE derives block 48 and csid 32", func(t *testing.T) {
+		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, "rep32", u32(0x2222))
+		release, err := s.resolveLocatorRef(sf)
+		if err != nil {
+			t.Fatalf("resolveLocatorRef: %v", err)
+		}
+		defer release()
+		if sf.TriggerPrefix != "fd00:aabb:ccdd:1111:2222::/80" {
+			t.Errorf("trigger = %q, want /80", sf.TriggerPrefix)
+		}
+		if sf.UsidBlockLen == nil || *sf.UsidBlockLen != 48 || sf.CsidLen == nil || *sf.CsidLen != 32 {
+			t.Errorf("derived geometry = (bl=%v, cl=%v), want (48, 32)", sf.UsidBlockLen, sf.CsidLen)
+		}
+		if _, _, err := s.protoToEntry(sf); err != nil {
+			t.Fatalf("protoToEntry: %v", err)
+		}
+	})
+
+	t.Run("16-bit BehaviorReplaceCSID END_X_REPLACE derives block 48 and csid 16", func(t *testing.T) {
+		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, "rep16", u32(0x1234))
+		sf.Nexthop = "fe80::1"
+		release, err := s.resolveLocatorRef(sf)
+		if err != nil {
+			t.Fatalf("resolveLocatorRef: %v", err)
+		}
+		defer release()
+		if sf.TriggerPrefix != "fd00:aabb:ccde:1234::/64" {
+			t.Errorf("trigger = %q, want /64", sf.TriggerPrefix)
+		}
+		if sf.UsidBlockLen == nil || *sf.UsidBlockLen != 48 || sf.CsidLen == nil || *sf.CsidLen != 16 {
+			t.Errorf("derived geometry = (bl=%v, cl=%v), want (48, 16)", sf.UsidBlockLen, sf.CsidLen)
+		}
+		_, aux, err := s.protoToEntry(sf)
+		if err != nil {
+			t.Fatalf("protoToEntry: %v", err)
+		}
+		_, bl, cl := bpf.SidAuxUsidData(aux)
+		if bl != 6 || cl != 2 {
+			t.Errorf("aux geometry = (%d, %d), want (6, 2)", bl, cl)
+		}
+	})
+
+	t.Run("16-bit BehaviorReplaceCSID rejects contradicting csid_len=32", func(t *testing.T) {
+		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, "rep16", u32(0x1235))
+		sf.CsidLen = u32(32)
+		if _, err := s.resolveLocatorRef(sf); err == nil || !strings.Contains(err.Error(), "contradicts") {
+			t.Fatalf("err = %v, want contradiction error", err)
+		}
+	})
+
+	t.Run("NEXT-C-SID actions reject BehaviorReplaceCSID locator", func(t *testing.T) {
+		for _, act := range []v1.Srv6LocalAction{
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS,
+			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
+		} {
+			if _, err := s.resolveLocatorRef(lref(act, "rep32", nil)); err == nil || !strings.Contains(err.Error(), "needs a usid locator") {
+				t.Errorf("action %v on BehaviorReplaceCSID: err = %v, want usid-locator error", act, err)
+			}
+		}
+	})
+
+	t.Run("explicit END_REPLACE inside BehaviorReplaceCSID claims function against service SIDs", func(t *testing.T) {
+		sf := &v1.SidFunction{
+			TriggerPrefix: "fd00:aabb:ccde:5678::/64",
+			Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+			UsidBlockLen:  u32(48),
+			CsidLen:       u32(16),
+		}
+		release, err := s.claimUsidFunction(sf)
+		if err != nil {
+			t.Fatalf("claimUsidFunction: %v", err)
+		}
+		defer release()
+		fn := uint32(0x5678)
+		if _, _, err := mgr.AllocateSID("rep16", &fn); !errors.Is(err, locator.ErrFunctionInUse) {
+			t.Fatalf("AllocateSID(0x5678) = %v, want ErrFunctionInUse", err)
+		}
+	})
+}
