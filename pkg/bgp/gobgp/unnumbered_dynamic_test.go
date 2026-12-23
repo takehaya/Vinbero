@@ -351,9 +351,18 @@ func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
 		t.Fatalf("DeletePolicy imp-safe after pg delete: %v", err)
 	}
 
-	// DeletePeer on unknown peer/interface never panics and returns ErrPeerNotFound.
+	// DeletePeer and UpdatePeer on unknown peer/interface never panic, never create a pending peer, and return ErrPeerNotFound.
 	if err := s.DeletePeer(ctx, "veth-nonexistent"); !errors.Is(err, bgp.ErrPeerNotFound) {
 		t.Fatalf("DeletePeer unknown interface = %v, want ErrPeerNotFound", err)
+	}
+	if _, err := s.UpdatePeer(ctx, bgp.PeerConfig{
+		NeighborInterface: "veth-nonexistent",
+		PeerASN:           65399,
+	}, false); !errors.Is(err, bgp.ErrPeerNotFound) {
+		t.Fatalf("UpdatePeer unknown interface = %v, want ErrPeerNotFound", err)
+	}
+	if st, err := s.GetPeer(ctx, "veth-nonexistent"); !errors.Is(err, bgp.ErrPeerNotFound) {
+		t.Fatalf("UpdatePeer unknown interface unexpectedly created peer: status=%+v err=%v", st, err)
 	}
 }
 

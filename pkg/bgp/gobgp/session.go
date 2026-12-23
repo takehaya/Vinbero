@@ -594,6 +594,10 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	if err != nil {
 		return bgp.UpdatePeerResult{}, fmt.Errorf("lookup peer %s: %w", key, err)
 	}
+	if existing == nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("%w: %s", bgp.ErrPeerNotFound, key)
+	}
+	resolvedAddr := resolved
 	if resolved == "" {
 		resolved = key
 	}
@@ -606,7 +610,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		// Conf.AdminDown differs from live FSM state. Keep Conf.AdminDown
 		// equal to GoBGP's stored config during UpdatePeer and reconcile any
 		// live admin-state delta via EnablePeer/DisablePeer below.
-		if existing != nil && existing.GetConf() != nil {
+		if existing.GetConf() != nil {
 			peer.Conf.AdminDown = existing.GetConf().GetAdminDown()
 		}
 		peer.ApplyPolicy = s.buildPeerApplyPolicy(resolved)
@@ -618,7 +622,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		return uerr
 	}); err != nil {
 		if p.NeighborInterface != "" && isUnnumberedPendingErr(err) {
-			if derr := s.demoteLiveUnnumberedLocked(ctx, srv, key, resolved, p, err); derr != nil {
+			if derr := s.demoteLiveUnnumberedLocked(ctx, srv, key, resolvedAddr, p, err); derr != nil {
 				return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, derr)
 			}
 			return bgp.UpdatePeerResult{}, nil

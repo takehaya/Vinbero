@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -124,7 +125,7 @@ func (s *Session) demoteLiveUnnumberedLocked(
 	p bgp.PeerConfig,
 	cause error,
 ) error {
-	if resolved != "" {
+	if _, perr := netip.ParseAddr(resolved); perr == nil {
 		if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{
 			Address:   resolved,
 			Interface: "",
