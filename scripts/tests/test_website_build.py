@@ -659,12 +659,17 @@ async function open(href) {
     assert.deepEqual(await open(site + 'commit/' + sha + '/ja/vrf?x=1#h'),
                      ['url ' + site + 'commit/' + sha + '/ja/vrf.html?x=1#h', 'article history/v.json',
                       'VRF · aaaaaaaaaaaa · Vinbero ja']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/index'),
+                     ['url ' + site + 'commit/' + sha + '/ja/index.html', 'article history/x.json',
+                      'Home · aaaaaaaaaaaa · Vinbero ja']);
     assert.deepEqual(await open(site + 'v0.1.0/ja/index.html'), ['article history/x.json', 'Home · v0.1.0 · Vinbero ja']);
     // A short hash moves to the full permalink and keeps the rest of the URL.
     assert.deepEqual(await open(site + 'commit/abccccc/ja/vrf.html?x=1#h'),
                      ['replace ' + site + 'commit/' + other + '/ja/vrf.html?x=1#h']);
     assert.deepEqual(await open(site + 'commit/%61bccccc/ja/vrf.html'),
                      ['replace ' + site + 'commit/' + other + '/ja/vrf.html']);
+    assert.deepEqual(await open(site + '%63ommit/abccccc/ja/vrf%2Ehtml'),
+                     ['replace ' + site + 'commit/' + other + '/ja/vrf%2Ehtml']);
     // An ambiguous, unknown or too short hash is not found.
     assert.deepEqual(await open(site + 'commit/aaaaaaa/ja/vrf.html'), ['write ja 404']);
     assert.deepEqual(await open(site + 'commit/' + 'f'.repeat(40) + '/en/vrf.html'), ['write en 404']);
@@ -681,6 +686,8 @@ async function open(href) {
     assert.deepEqual(await open(site + 'commit/' + sha + '/de/'), ['write ja 404']);
     assert.deepEqual(await open(site + 'en/missing.html'), ['write en 404']);
     assert.deepEqual(await open(site + 'commit/' + sha + '/ja/design/en/vrf.html'), ['write ja 404']);
+    assert.deepEqual(await open(site + 'v0.1.0/ja/en/missing.html'), ['write ja 404']);
+    assert.deepEqual(await open(site + 'v0.1.0/en/missing.html'), ['write en 404']);
     assert.deepEqual(await open('https://example.org/elsewhere/en/'), ['write ja 404']);
 })().catch(error => { console.log(error); process.exit(1); });
 """], input=script, text=True, check=True)

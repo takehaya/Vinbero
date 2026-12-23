@@ -31,7 +31,7 @@
     // The book's own 404 page, in the language the path names, shown at
     // this URL as if Pages had served it.
     async function notFound() {
-        const lang = /^(?:(?:commit|v\d[^/]*)\/(?:[^/]+\/)?)?en(\/|$)/.test(route) ? 'en' : 'ja';
+        const lang = /^(?:commit\/[^/]+\/|v\d[^/]*\/)?en(\/|$)/.test(route) ? 'en' : 'ja';
         const response = await fetch(new URL(lang + '/404.html', site));
         if (!response.ok) throw new Error('Missing 404 page');
         const page = await response.text();
@@ -69,8 +69,10 @@
         const {version, commit} = found;
         original = github + 'tree/' + commit;
         if (ref.startsWith('commit/') && ref !== 'commit/' + commit) {
-            // A short hash: the same URL under the full hash.
-            const path = location.pathname.slice(site.pathname.length).replace(/^commit\/[^/]*/, 'commit/' + commit);
+            // A short hash: the same URL under the full hash. The rest of the
+            // path stays as it came, still escaped.
+            const [, , ...rest] = location.pathname.slice(site.pathname.length).split('/');
+            const path = ['commit', commit, ...rest].join('/');
             return location.replace(new URL(path, site).href + location.search + location.hash);
         }
         const versionRoot = new URL(ref + '/', site);
@@ -83,13 +85,14 @@
         }
         const pages = books[lang];
         if (!pages) return notFound();
-        let page = name === '' || name === 'index.html' ? 'intro.html' : name;
-        if (!Object.hasOwn(pages, page) && Object.hasOwn(pages, page + '.html')) {
+        let file = name;
+        if (file && !file.endsWith('.html') && (file === 'index' || Object.hasOwn(pages, file + '.html'))) {
             // Pages serves a file for its name without .html: show the same URL
             // as the books do, so that the switches find the page.
-            page += '.html';
-            history.replaceState(null, '', new URL(page, new URL(lang + '/', versionRoot)).href + location.search + location.hash);
+            file += '.html';
+            history.replaceState(null, '', new URL(file, new URL(lang + '/', versionRoot)).href + location.search + location.hash);
         }
+        const page = file === '' || file === 'index.html' ? 'intro.html' : file;
         if (!Object.hasOwn(pages, page)) return notFound();
         const [title, source, digest] = pages[page];
         if (digest) original = github + 'blob/' + commit + '/' + source;
