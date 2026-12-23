@@ -276,8 +276,8 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 
 	evpnFailedBefore := out.Failed
 	a.evpnMu.Lock()
-	a.sweepRetainedEVPNLocked(&out, &errs)
-	evpnLeft := out.Failed > evpnFailedBefore
+	waiting := a.sweepRetainedEVPNLocked(&out, &errs)
+	evpnLeft := out.Failed > evpnFailedBefore || waiting > 0
 	a.flushTrackedFailure(&evpnLeft)
 	a.evpnMu.Unlock()
 

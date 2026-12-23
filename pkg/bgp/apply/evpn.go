@@ -256,6 +256,10 @@ type evpnTable struct {
 	// writeFailed records that a write of tracked EVPN state (a segment, a
 	// route in routePending or the removal of a bd_peer) failed while evpnMu was held; see Applier.flushTrackedFailure.
 	writeFailed bool
+	// replayOwed is set when the restart sweep removed a bd_peer of the
+	// earlier run and the replay that follows has not been asked for yet
+	// (handEVPNReplayOwedLocked).
+	replayOwed bool
 	// Segment group id allocation, in the partition above esGroupIDBase.
 	nextGroupID  uint32
 	freeGroupIDs []uint32
@@ -739,6 +743,11 @@ func (a *Applier) releaseEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnP
 // replicating. An already-free slot is the opposite: the record must go, or it
 // would collide with the next peer the index is handed to.
 func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPeerKey, st *evpnPeerState) bool {
+	if a.returnUnicastPeerToRetainedLocked(pk, st.index) {
+		// FDB entries of the earlier run still forward over it.
+		delete(peers, pk)
+		return true
+	}
 	existed, err := a.fdbBd.DeleteBdPeerOwned(pk.bdID, st.index, bpf.OwnerBGPEVPN(a.localASN))
 	if err != nil {
 		a.logger.Error("delete EVPN bd_peer",

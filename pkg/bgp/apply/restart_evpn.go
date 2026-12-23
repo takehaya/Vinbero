@@ -11,6 +11,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
@@ -98,9 +99,19 @@ func (a *Applier) retainEarlierEVPN() {
 	re := newRetainedEVPNState()
 	owner := bpf.OwnerBGPEVPN(a.localASN)
 	a.inventoryRetainedIRBNeighbors(re)
-	a.inventoryRetainedEVPNFDB(re, owner)
-	a.inventoryRetainedEVPNPeers(re, owner)
+	// The peers are swept after the FDB entries that point at them, and the
+	// groups after the peers that carry them. When the FDB entries or the
+	// peers cannot be read, nothing tells what still forwards over a peer
+	// or a group, so none of the three is recorded and none is swept by
+	// this run. The next start inventories them again.
+	listed := a.inventoryRetainedEVPNFDB(re, owner) && a.inventoryRetainedEVPNPeers(re, owner)
+	// The groups are read either way: that also keeps the ids this run
+	// allocates clear of the ones in the map.
 	a.inventoryRetainedEVPNGroups(re)
+	if !listed {
+		clear(re.fdb)
+		clear(re.groups)
+	}
 	if !re.empty() {
 		a.evpn.retained = re
 	}
@@ -168,15 +179,18 @@ func (a *Applier) removeEarlierRunIRBNeighbors() {
 	}
 }
 
-func (a *Applier) inventoryRetainedEVPNFDB(re *retainedEVPNState, owner bpf.OwnerTag) {
+// inventoryRetainedEVPNFDB records the FDB entries owner holds with the peer
+// index each points at. It reports false when it could not read them.
+func (a *Applier) inventoryRetainedEVPNFDB(re *retainedEVPNState, owner bpf.OwnerTag) bool {
 	fdbOwners, err := a.fdbBd.ListFdbOwners()
 	if err != nil {
-		a.logger.Error("graceful restart: list EVPN FDB owners; those not listed are not swept", zap.Error(err))
-		return
+		a.logger.Error("graceful restart: list EVPN FDB owners; the EVPN FDB entries, peers and groups of the earlier run are not swept", zap.Error(err))
+		return false
 	}
 	fdbs, err := a.fdbBd.ListFdb()
 	if err != nil {
-		a.logger.Warn("graceful restart: list EVPN FDB entries; peer-index tracking may be incomplete", zap.Error(err))
+		a.logger.Error("graceful restart: list EVPN FDB entries; the EVPN FDB entries, peers and groups of the earlier run are not swept", zap.Error(err))
+		return false
 	}
 	for k, tag := range fdbOwners {
 		if tag != owner {
@@ -188,17 +202,21 @@ func (a *Applier) inventoryRetainedEVPNFDB(re *retainedEVPNState, owner bpf.Owne
 		}
 		re.fdb[k] = peerIdx
 	}
+	return true
 }
 
-func (a *Applier) inventoryRetainedEVPNPeers(re *retainedEVPNState, owner bpf.OwnerTag) {
+// inventoryRetainedEVPNPeers records the bridge-domain peers owner holds. It
+// reports false when it could not read them.
+func (a *Applier) inventoryRetainedEVPNPeers(re *retainedEVPNState, owner bpf.OwnerTag) bool {
 	peerOwners, err := a.fdbBd.ListBdPeerOwners()
 	if err != nil {
-		a.logger.Error("graceful restart: list EVPN bd_peer owners; those not listed are not swept", zap.Error(err))
-		return
+		a.logger.Error("graceful restart: list EVPN bd_peer owners; the EVPN FDB entries, peers and groups of the earlier run are not swept", zap.Error(err))
+		return false
 	}
 	peers, err := a.fdbBd.ListBdPeers()
 	if err != nil {
-		a.logger.Warn("graceful restart: list EVPN bd_peers; in-place adoption disabled for unlisted peers", zap.Error(err))
+		a.logger.Error("graceful restart: list EVPN bd_peers; the EVPN FDB entries, peers and groups of the earlier run are not swept", zap.Error(err))
+		return false
 	}
 	exts, err := a.fdbBd.ListBdPeerL2Ext()
 	if err != nil {
@@ -213,6 +231,7 @@ func (a *Applier) inventoryRetainedEVPNPeers(re *retainedEVPNState, owner bpf.Ow
 		}
 		a.classifyRetainedEVPNPeer(re, k, peers[k], exts)
 	}
+	return true
 }
 
 func (a *Applier) classifyRetainedEVPNPeer(re *retainedEVPNState, k bpf.BdPeerKey, entry *bpf.HeadendEntry, exts map[bpf.BdPeerKey]bpf.BdPeerL2ExtVal) {
@@ -372,25 +391,173 @@ func (a *Applier) commitRetainedESPeerLocked(dk esDestKey) {
 //     sweepDanglingLearnedFDB.
 //  4. Un-adopted & non-stuck OwnerBGPEVPNGroup ECMP groups.
 //
+// An FDB entry whose RT2 was delivered again but could not be written yet
+// stays, with its peer and group, while it points where the route says
+// (retainedFDBAwaitingWriteLocked). It returns how many such entries it left
+// for the tracked pass, which calls it again after the routes' retry.
+//
+// When it removed FDB entries it calls the hook SetEarlierFDBRemoved
+// installed, and when it removed peers it owes a replay of the EVPN routes
+// (handEVPNReplayOwedLocked).
+//
 // Caller holds evpnMu.
-func (a *Applier) sweepRetainedEVPNLocked(out *RetainedSweep, errs *[]error) {
+func (a *Applier) sweepRetainedEVPNLocked(out *RetainedSweep, errs *[]error) int {
 	re := a.evpn.retained
 	if re == nil {
-		return
+		return 0
 	}
 	re.swept = true
 	owner := bpf.OwnerBGPEVPN(a.localASN)
-	stuckPeers := make(map[bpf.BdPeerKey]struct{})
-	stuckGroups := make(map[uint32]struct{})
+	stuckPeers := make(map[bpf.BdPeerKey]bool)
+	stuckGroups := make(map[uint32]bool)
+	fdbBefore, peersBefore := out.EVPNFDB, out.EVPNPeers
 
 	a.sweepRetainedIRBNeighLocked(re, out, errs)
-	a.sweepRetainedEVPNFDBLocked(re, owner, stuckPeers, out, errs)
+	waiting := a.sweepRetainedEVPNFDBLocked(re, owner, stuckPeers, out, errs)
 	a.sweepRetainedEVPNPeersLocked(re, owner, stuckPeers, stuckGroups, out, errs)
 	a.sweepRetainedEVPNGroupsLocked(re, stuckGroups, out, errs)
+
+	if f := a.onEarlierFDBRemoved.Load(); f != nil && out.EVPNFDB > fdbBefore {
+		(*f)()
+	}
+	a.evpn.replayOwed = a.evpn.replayOwed || out.EVPNPeers > peersBefore
+	a.handEVPNReplayOwedLocked()
 
 	if re.empty() {
 		a.evpn.retained = nil
 	}
+	return waiting
+}
+
+// handEVPNReplayOwedLocked asks for the replay of the EVPN routes the
+// restart sweep owes after it removed a bd_peer of the earlier run. A route
+// or a segment that found every index of its range taken is not tracked:
+// the replay installs it at an index that is free now. While the capacity
+// retry is not installed (SetCapacityRetry) the debt stays, and is handed
+// over when it is. Caller holds evpnMu.
+func (a *Applier) handEVPNReplayOwedLocked() {
+	f := a.onCapacityFreed.Load()
+	if !a.evpn.replayOwed || f == nil {
+		return
+	}
+	a.evpn.replayOwed = false
+	(*f)([]bgp.Family{bgp.FamilyEVPN})
+}
+
+// retainedFDBBehindLocked returns the FDB entries of the earlier run that no
+// route of this run has written or withdrawn, and that the earlier run left
+// pointing at the peer at index of bdID. Caller holds evpnMu.
+func (a *Applier) retainedFDBBehindLocked(bdID, index uint16) []bpf.FdbKey {
+	re := a.evpn.retained
+	if re == nil {
+		return nil
+	}
+	var keys []bpf.FdbKey
+	for fk, idx := range re.fdb {
+		if fk.BdId == bdID && idx == index {
+			keys = append(keys, fk)
+		}
+	}
+	return keys
+}
+
+// returnUnicastPeerToRetainedLocked keeps the peer at index, which this run
+// took over and no longer references, when FDB entries of the earlier run
+// still point at it: removing it would drop their traffic, and send it to
+// whichever peer is given the index next. The peer is the earlier run's
+// again, for a route that names its SID to take over or the sweep to remove
+// after those entries. It reports whether it kept the peer. Only a peer of
+// the unicast range has FDB entries behind it. Caller holds evpnMu.
+func (a *Applier) returnUnicastPeerToRetainedLocked(pk evpnPeerKey, index uint16) bool {
+	if !bpf.UnicastPeerRange.Contains(index) || len(a.retainedFDBBehindLocked(pk.bdID, index)) == 0 {
+		return false
+	}
+	a.restoreRetainedUnicastPeerLocked(pk, index)
+	return true
+}
+
+// removeRetainedFDBBehindLocked removes the earlier run's FDB entries that
+// point at the peer at index of bdID, which is about to be removed. It
+// reports false when one could not be removed. Caller holds evpnMu.
+func (a *Applier) removeRetainedFDBBehindLocked(bdID, index uint16) bool {
+	ok, removed := true, false
+	owner := bpf.OwnerBGPEVPN(a.localASN)
+	for _, fk := range a.retainedFDBBehindLocked(bdID, index) {
+		mac := net.HardwareAddr(fk.Mac[:])
+		err := a.fdbBd.DeleteFdbOwned(fk.BdId, mac, owner)
+		if err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			a.logger.Error("graceful restart: remove an FDB entry of the earlier run behind a peer that is going",
+				zap.Uint16("bd_id", fk.BdId), zap.String("mac", mac.String()), zap.Error(err))
+			ok = false
+			continue
+		}
+		delete(a.evpn.retained.fdb, fk)
+		if err == nil {
+			removed = true
+		}
+	}
+	if f := a.onEarlierFDBRemoved.Load(); f != nil && removed {
+		(*f)()
+	}
+	return ok
+}
+
+// retainedFDBAwaitingWriteLocked returns the earlier run's FDB entries that
+// already point at the peer an RT2 in routePending names: the route is
+// here, its write failed, and the entry forwards where the route says, so
+// it stays until the tracked pass has written it. An entry that points
+// elsewhere does not stay for such a route: the MAC moved, and the peer it
+// holds may be what the write waits for. Caller holds evpnMu.
+func (a *Applier) retainedFDBAwaitingWriteLocked(re *retainedEVPNState) map[bpf.FdbKey]struct{} {
+	keep := make(map[bpf.FdbKey]struct{})
+	for k := range a.evpn.routePending {
+		if k.typ != bgp.EVPNRouteTypeMACIP {
+			continue
+		}
+		mac, err := net.ParseMAC(k.mac)
+		if err != nil || len(mac) != 6 {
+			continue
+		}
+		for _, p := range a.installableEVPNPaths(k) {
+			fk := bpf.FdbKey{BdId: p.bdID}
+			copy(fk.Mac[:], mac)
+			held, earlier := re.fdb[fk]
+			if !earlier {
+				continue
+			}
+			if idx, ok := a.peerIndexNamedByLocked(re, p); ok && idx == held {
+				keep[fk] = struct{}{}
+			}
+		}
+	}
+	return keep
+}
+
+// peerIndexNamedByLocked returns the index of the bd_peer the path p
+// forwards over, if it is in the map: the peer of its segment's aliasing
+// group, the peer of its End.DT2U SID, or the one of the earlier run a
+// route can still take over for either. A segment that is not waiting to be
+// formed leaves the route to the peer of its SID, as fdbTargetIndex does.
+// Caller holds evpnMu.
+func (a *Applier) peerIndexNamedByLocked(re *retainedEVPNState, p evpnTarget) (uint16, bool) {
+	var zeroESI [bpf.ESILen]byte
+	if p.route.ESI != zeroESI {
+		dk := esDestKey{bdID: p.bdID, esi: p.route.ESI}
+		if d, ok := a.evpn.esDests[dk]; ok && d.active {
+			return d.peerIdx, true
+		}
+		if _, waiting := a.evpn.esPending[dk]; waiting {
+			if rp, ok := re.esPeers[dk]; ok {
+				return rp.index, true
+			}
+		}
+	}
+	pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
+	if st, ok := a.evpn.peers[pk]; ok {
+		return st.index, true
+	}
+	idx, ok := re.unicastPeers[canonicalEVPNPeerKey(pk)]
+	return idx, ok
 }
 
 func sortedRetainedIRBNeighKeys(m map[retainedIRBNeighKey]struct{}) []retainedIRBNeighKey {
@@ -483,15 +650,27 @@ func (a *Applier) cachedPermanentLearnedNeighLocked(
 	return learned, true
 }
 
+// sweepRetainedEVPNFDBLocked removes the earlier run's FDB entries no route
+// wrote again. One that waits for its route's write, or that could not be
+// removed, holds its peer (stuckPeers; true marks a failed removal). It
+// returns how many entries it left waiting.
 func (a *Applier) sweepRetainedEVPNFDBLocked(
 	re *retainedEVPNState,
 	owner bpf.OwnerTag,
-	stuckPeers map[bpf.BdPeerKey]struct{},
+	stuckPeers map[bpf.BdPeerKey]bool,
 	out *RetainedSweep,
 	errs *[]error,
-) {
+) int {
+	awaiting := a.retainedFDBAwaitingWriteLocked(re)
 	for fk, peerIdx := range re.fdb {
 		mac := net.HardwareAddr(fk.Mac[:])
+		if _, waits := awaiting[fk]; waits {
+			bk := bpf.BdPeerKey{BdId: fk.BdId, Index: peerIdx}
+			if _, held := stuckPeers[bk]; !held {
+				stuckPeers[bk] = false
+			}
+			continue
+		}
 		if tag, owned, oerr := a.fdbBd.GetFdbOwner(fk.BdId, mac); oerr == nil && owned && tag != owner {
 			delete(re.fdb, fk)
 			continue
@@ -502,7 +681,7 @@ func (a *Applier) sweepRetainedEVPNFDBLocked(
 			continue
 		}
 		if err != nil {
-			stuckPeers[bpf.BdPeerKey{BdId: fk.BdId, Index: peerIdx}] = struct{}{}
+			stuckPeers[bpf.BdPeerKey{BdId: fk.BdId, Index: peerIdx}] = true
 			out.Failed++
 			*errs = append(*errs, fmt.Errorf("EVPN FDB bd %d %s: %w", fk.BdId, mac, err))
 			continue
@@ -510,13 +689,14 @@ func (a *Applier) sweepRetainedEVPNFDBLocked(
 		delete(re.fdb, fk)
 		out.EVPNFDB++
 	}
+	return len(awaiting)
 }
 
 func (a *Applier) sweepRetainedEVPNPeersLocked(
 	re *retainedEVPNState,
 	owner bpf.OwnerTag,
-	stuckPeers map[bpf.BdPeerKey]struct{},
-	stuckGroups map[uint32]struct{},
+	stuckPeers map[bpf.BdPeerKey]bool,
+	stuckGroups map[uint32]bool,
 	out *RetainedSweep,
 	errs *[]error,
 ) {
@@ -532,7 +712,7 @@ func (a *Applier) sweepRetainedEVPNPeersLocked(
 	for dk, rp := range re.esPeers {
 		if _, reserved := activeESPeers[bpf.BdPeerKey{BdId: dk.bdID, Index: rp.index}]; reserved {
 			if rp.groupID != 0 {
-				stuckGroups[rp.groupID] = struct{}{}
+				stuckGroups[rp.groupID] = true
 			}
 			continue
 		}
@@ -563,17 +743,21 @@ func (a *Applier) sweepOneRetainedEVPNPeerLocked(
 	bdID, idx uint16,
 	groupID uint32,
 	owner bpf.OwnerTag,
-	stuckPeers map[bpf.BdPeerKey]struct{},
-	stuckGroups map[uint32]struct{},
+	stuckPeers map[bpf.BdPeerKey]bool,
+	stuckGroups map[uint32]bool,
 	out *RetainedSweep,
 	errs *[]error,
 ) bool {
 	bk := bpf.BdPeerKey{BdId: bdID, Index: idx}
-	if _, stuck := stuckPeers[bk]; stuck {
+	if failed, stuck := stuckPeers[bk]; stuck {
+		// An FDB entry still points at it: one that could not be removed
+		// (failed), or one that waits for its route's write.
 		if groupID != 0 {
-			stuckGroups[groupID] = struct{}{}
+			stuckGroups[groupID] = stuckGroups[groupID] || failed
 		}
-		out.Failed++
+		if failed {
+			out.Failed++
+		}
 		return false
 	}
 	if tag, owned, oerr := a.fdbBd.GetBdPeerOwner(bdID, idx); oerr == nil && owned && tag != owner {
@@ -585,7 +769,7 @@ func (a *Applier) sweepOneRetainedEVPNPeerLocked(
 	}
 	if err != nil && existed {
 		if groupID != 0 {
-			stuckGroups[groupID] = struct{}{}
+			stuckGroups[groupID] = true
 		}
 		out.Failed++
 		*errs = append(*errs, fmt.Errorf("EVPN bd_peer bd %d idx %d: %w", bdID, idx, err))
@@ -597,7 +781,7 @@ func (a *Applier) sweepOneRetainedEVPNPeerLocked(
 
 func (a *Applier) sweepRetainedEVPNGroupsLocked(
 	re *retainedEVPNState,
-	stuckGroups map[uint32]struct{},
+	stuckGroups map[uint32]bool,
 	out *RetainedSweep,
 	errs *[]error,
 ) {
@@ -605,7 +789,7 @@ func (a *Applier) sweepRetainedEVPNGroupsLocked(
 	for _, d := range a.evpn.esDests {
 		inUse[d.groupID] = struct{}{}
 		if d.retainedOldGroupID != 0 {
-			stuckGroups[d.retainedOldGroupID] = struct{}{}
+			stuckGroups[d.retainedOldGroupID] = true
 		}
 	}
 	groupOwner := a.esGroupOwner()
@@ -614,8 +798,10 @@ func (a *Applier) sweepRetainedEVPNGroupsLocked(
 			delete(re.groups, gid)
 			continue
 		}
-		if _, stuck := stuckGroups[gid]; stuck {
-			out.Failed++
+		if failed, stuck := stuckGroups[gid]; stuck {
+			if failed {
+				out.Failed++
+			}
 			continue
 		}
 		err := a.ecmp.DeleteEcmpGroup(gid, groupOwner)
@@ -642,7 +828,7 @@ func (a *Applier) retrySweepRetainedEVPNLocked() int {
 	}
 	var out RetainedSweep
 	var errs []error
-	a.sweepRetainedEVPNLocked(&out, &errs)
+	waiting := a.sweepRetainedEVPNLocked(&out, &errs)
 	if out.SVINeighbors+out.EVPNFDB+out.EVPNPeers+out.EVPNGroups > 0 {
 		a.logger.Info("graceful restart: removed EVPN state of the earlier run that the sweep could not",
 			zap.Int("evpn_svi_neighbors", out.SVINeighbors),
@@ -652,5 +838,5 @@ func (a *Applier) retrySweepRetainedEVPNLocked() int {
 	if err := errors.Join(errs...); err != nil {
 		a.logger.Warn("graceful restart: EVPN state of the earlier run still could not be removed", zap.Error(err))
 	}
-	return out.Failed
+	return out.Failed + waiting
 }

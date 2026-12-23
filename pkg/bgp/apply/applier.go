@@ -177,6 +177,11 @@ type Applier struct {
 	// at once and outside the retry's cool-down, when room a failed write or
 	// a refused route waits for was freed (see SetCapacityRetry).
 	onCapacityFreed atomic.Pointer[func([]bgp.Family)]
+	// onEarlierFDBRemoved is called when EVPN FDB entries of the earlier
+	// run were removed without a route that rewrote them: by the restart
+	// sweep or its retry, or with a segment peer that went before the
+	// sweep (see SetEarlierFDBRemoved).
+	onEarlierFDBRemoved atomic.Pointer[func()]
 	// replaying is set while ReplayAndReconcile delivers its replay. The
 	// tracked pass that follows the replay reports what failed, so those
 	// deliveries do not ask for a retry of their own.
@@ -431,8 +436,23 @@ func (a *Applier) SetTrackedRetry(f func()) {
 func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
 	a.onCapacityFreed.Store(&f)
 	a.vpnMu.Lock()
-	defer a.vpnMu.Unlock()
 	a.flushVPNFreedLocked()
+	a.vpnMu.Unlock()
+	a.evpnMu.Lock()
+	a.handEVPNReplayOwedLocked()
+	a.evpnMu.Unlock()
+}
+
+// SetEarlierFDBRemoved installs what the applier calls after the restart
+// sweep, the tracked pass that retries it, or the removal of a segment peer
+// before the sweep removed FDB entries the earlier run wrote for EVPN
+// routes. A MAC that moved behind a local bridge
+// port while the daemon was down was refused there for as long as such an
+// entry stood, so the caller runs the bridge FDB through the RT2 path again.
+// f must not block or call back into the applier. Install it before the
+// sweep can run.
+func (a *Applier) SetEarlierFDBRemoved(f func()) {
+	a.onEarlierFDBRemoved.Store(&f)
 }
 
 // flushVPNFreedLocked hands what the holder of vpnMu freed to the capacity

@@ -866,6 +866,11 @@ func (a *Applier) teardownESDest(dk esDestKey, d *esDest) bool {
 		// would cut it over to nothing.
 		return false
 	}
+	if !d.retainedPeer && !a.removeRetainedFDBBehindLocked(dk.bdID, d.peerIdx) {
+		// So does an FDB entry of the earlier run, when the segment took
+		// its peer over from it.
+		return false
+	}
 	if !d.retainedPeer {
 		// DeleteBdPeer itself reports whether the entry existed, so no
 		// pre-check listing is needed: an already-free slot (a failed
