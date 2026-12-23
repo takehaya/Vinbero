@@ -305,3 +305,139 @@ func TestRestartSync_RestartMetricsSnapshot(t *testing.T) {
 		t.Fatal("Active after sweep = true, want false")
 	}
 }
+
+func TestApplier_StatsSnapshot_MultiVRFAndStaleDualTLVRT2(t *testing.T) {
+	fh := newFakeHeadend()
+	ff := &fakeFib{}
+	fi := newFakeIRBNeighOps()
+	bindings := vrfbgp.NewManager()
+
+	for i, name := range []string{"vrf-a", "vrf-b"} {
+		if _, err := bindings.VRF().SetDevice(name, vrf.Device{TableID: uint32(100 + i), Ifindex: uint32(10 + i)}); err != nil {
+			t.Fatalf("SetDevice %s: %v", name, err)
+		}
+		if err := bindings.Bind(vrfbgp.Binding{
+			VRFName: name,
+			Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+				bgp.FamilyVPNv4: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
+				bgp.FamilyEVPN:  {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
+			},
+		}); err != nil {
+			t.Fatalf("bind %s: %v", name, err)
+		}
+	}
+
+	if _, err := bindings.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 20}); err != nil {
+		t.Fatalf("SetBridge evi-100: %v", err)
+	}
+	if _, err := bindings.VRF().SetIRB("evi-100", vrf.IRB{
+		L3VRF:            "vrf-a",
+		AnycastMAC:       "00:00:5e:00:01:01",
+		AnycastIPv4:      "10.10.0.1/24",
+		Mode:             vrf.IRBModeSymmetric,
+		ArpNdSuppression: true,
+	}); err != nil {
+		t.Fatalf("SetIRB evi-100: %v", err)
+	}
+	if err := bindings.Bind(vrfbgp.Binding{
+		VRFName: "evi-100",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:1000", Direction: vrfbgp.DirectionBoth}}},
+		},
+	}); err != nil {
+		t.Fatalf("bind evi-100: %v", err)
+	}
+
+	a := NewApplier(fh, testLocatorManager(t), bindings, ff, "LOC1", 65100, zap.NewNop(), WithIRBNeighOps(fi))
+	p1 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::2")}
+
+	// One stale VPNv4 path imported into both vrf-a and vrf-b -> counts as 1.
+	a.Apply(bgp.RouteEvent{
+		Family:    bgp.FamilyVPNv4,
+		Source:    p1,
+		LLGRStale: true,
+		VPN: &bgp.VPNRoute{
+			Family:  bgp.FamilyVPNv4,
+			Prefix:  "10.30.0.0/24",
+			RD:      "65100:30",
+			RTs:     []string{"65000:100"},
+			SRv6SID: "fd00:2::1",
+			NextHop: "2001:db8::2",
+		},
+	})
+
+	// One fresh EVPN RT5 path imported into both vrf-a and vrf-b -> counts as 1.
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: p1,
+		EVPN: &bgp.EVPNRoute{
+			Type:      bgp.EVPNRouteTypeIPPrefix,
+			RD:        "65100:50",
+			RTs:       []string{"65000:100"},
+			Prefix:    "10.50.0.0/24",
+			L3SRv6SID: "fd00:2::54",
+			NextHop:   "2001:db8::2",
+		},
+	})
+
+	// One stale Dual-TLV RT2 imported into evi-100 (L2) + vrf-a & vrf-b (L3) ->
+	// must count as 1 IRB host route and 1 LLGR stale EVPN path (never 2 or 3).
+	a.Apply(bgp.RouteEvent{
+		Family:    bgp.FamilyEVPN,
+		Source:    p1,
+		LLGRStale: true,
+		EVPN: &bgp.EVPNRoute{
+			Type:      bgp.EVPNRouteTypeMACIP,
+			RD:        "65100:100",
+			RTs:       []string{"65000:1000", "65000:100"},
+			MAC:       "02:00:00:00:00:20",
+			IPAddr:    "10.10.0.20",
+			SRv6SID:   "fd00:2::d2",
+			L3SRv6SID: "fd00:2::d4",
+			NextHop:   "2001:db8::2",
+		},
+	})
+
+	got := a.StatsSnapshot()
+	want := ApplierStats{
+		LLGRStaleVPNv4:      1,
+		LLGRStaleEVPN:       1,
+		EVPNRT5RoutesV4:     1,
+		EVPNIRBHostRoutesV4: 1,
+		EVPNIRBSVINeighbors: 1,
+	}
+	if got != want {
+		t.Fatalf("multi-VRF stale Dual-TLV StatsSnapshot() =\n  %+v\nwant:\n  %+v", got, want)
+	}
+
+	// An L3-only stale RT2 (only L3 RT, no L2 BD import) imported into both
+	// vrf-a and vrf-b must still contribute exactly +1 IRB host route and +1
+	// LLGR stale EVPN path.
+	a.Apply(bgp.RouteEvent{
+		Family:    bgp.FamilyEVPN,
+		Source:    p1,
+		LLGRStale: true,
+		EVPN: &bgp.EVPNRoute{
+			Type:      bgp.EVPNRouteTypeMACIP,
+			RD:        "65100:200",
+			RTs:       []string{"65000:100"},
+			MAC:       "02:00:00:00:00:21",
+			IPAddr:    "10.20.0.21",
+			SRv6SID:   "fd00:2::e2",
+			L3SRv6SID: "fd00:2::e4",
+			NextHop:   "2001:db8::2",
+		},
+	})
+
+	got2 := a.StatsSnapshot()
+	want2 := ApplierStats{
+		LLGRStaleVPNv4:      1,
+		LLGRStaleEVPN:       2,
+		EVPNRT5RoutesV4:     1,
+		EVPNIRBHostRoutesV4: 2,
+		EVPNIRBSVINeighbors: 1,
+	}
+	if got2 != want2 {
+		t.Fatalf("with L3-only stale RT2 StatsSnapshot() =\n  %+v\nwant:\n  %+v", got2, want2)
+	}
+}

@@ -42,8 +42,8 @@ dexec() { docker exec "$@"; }
 retry()   { retry_n 30 "$@"; }
 retry_n() {
     local n=$1; shift
-    local i
-    for i in $(seq 1 "$n"); do
+    local _
+    for _ in $(seq 1 "$n"); do
         if "$@" >/dev/null 2>&1; then return 0; fi
         sleep 2
     done
@@ -234,7 +234,12 @@ else
     ng "pe-osaka /metrics missing vinbero_bgp_bfd_session_up == 1"
 fi
 
-if metric_ge "$metrics_tokyo" '^vinbero_bgp_peer_prefixes_policy_rejected\{[^}]*family="vpnv4"[^}]*\}' 1; then
+tokyo_policy_rejected_metric() {
+    local body
+    body=$(fetch_metrics "$PE_TOKYO" 2>/dev/null || true)
+    metric_ge "$body" '^vinbero_bgp_peer_prefixes_policy_rejected\{[^}]*family="vpnv4"[^}]*\}' 1
+}
+if retry tokyo_policy_rejected_metric; then
     ok "pe-tokyo /metrics: vinbero_bgp_peer_prefixes_policy_rejected{family=\"vpnv4\"} >= 1"
 else
     ng "pe-tokyo /metrics missing vinbero_bgp_peer_prefixes_policy_rejected >= 1"

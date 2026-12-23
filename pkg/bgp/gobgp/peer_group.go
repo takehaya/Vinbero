@@ -1045,8 +1045,9 @@ func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 					zap.String("peer", req.addr))
 			}
 		},
+		OnPathUpdate: s.trackPostPolicyPaths,
 	}
-	if err := srv.WatchEvent(watchCtx, cbs, gobgpsrv.WatchPeer()); err != nil {
+	if err := srv.WatchEvent(watchCtx, cbs, gobgpsrv.WatchPeer(), gobgpsrv.WatchPostUpdate(true, "", "")); err != nil {
 		cancel()
 		return fmt.Errorf("watch peer events: %w", err)
 	}

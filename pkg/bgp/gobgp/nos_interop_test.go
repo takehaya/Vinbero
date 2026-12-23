@@ -822,9 +822,88 @@ func TestNOSInterop_PeerStatuses_ImportPolicyRejectedCounts(t *testing.T) {
 		}
 	}
 
+	// Also advertise a route from spB -> spA so PeerStatuses (EnableAdvertised=true)
+	// reports Advertised > 0 while PeerPrefixStatuses (EnableAdvertised=false)
+	// skips the Adj-RIB-Out walk and leaves Advertised == 0.
+	if err := spB.Advertise(ctx, bgp.VPNRoute{
+		Family:  bgp.FamilyVPNv4,
+		Prefix:  "10.40.0.0/24",
+		RD:      "65100:400",
+		RTs:     []string{"65000:1000"},
+		SRv6SID: "fd00:200:0:2::",
+		NextHop: "2001:db8:3::2",
+	}); err != nil {
+		t.Fatalf("spB Advertise: %v", err)
+	}
+
 	waitDeadline := time.Now().Add(10 * time.Second)
 	for {
-		statuses, err := spB.PeerStatuses(ctx)
+		statuses, err := spB.PeerPrefixStatuses(ctx)
+		if err == nil && len(statuses) == 1 {
+			for _, fc := range statuses[0].FamilyCounts {
+				if fc.Family == bgp.FamilyVPNv4 && fc.Received == 2 && fc.Accepted == 1 {
+					if fc.Advertised != 0 {
+						t.Fatalf("PeerPrefixStatuses returned Advertised=%d, want 0 (EnableAdvertised must be false)", fc.Advertised)
+					}
+					goto verifyCached
+				}
+			}
+		}
+		if time.Now().After(waitDeadline) {
+			statuses, _ := spB.PeerPrefixStatuses(ctx)
+			t.Fatalf("PeerPrefixStatuses did not report VPNv4 Received=2 Accepted=1: %+v", statuses)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+verifyCached:
+	// Verify full PeerStatuses (EnableAdvertised=true) reports Advertised == 1
+	// and the same post-policy Accepted == 1, while repeated PeerPrefixStatuses
+	// scrapes stay consistent and leave Advertised == 0.
+	fullDeadline := time.Now().Add(5 * time.Second)
+	for {
+		fullStatuses, err := spB.PeerStatuses(ctx)
+		if err == nil && len(fullStatuses) == 1 {
+			for _, fc := range fullStatuses[0].FamilyCounts {
+				if fc.Family == bgp.FamilyVPNv4 && fc.Received == 2 && fc.Accepted == 1 && fc.Advertised == 1 {
+					goto verifyDeletePolicy
+				}
+			}
+		}
+		if time.Now().After(fullDeadline) {
+			fullStatuses, _ := spB.PeerStatuses(ctx)
+			t.Fatalf("PeerStatuses did not report Received=2 Accepted=1 Advertised=1: %+v", fullStatuses)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+verifyDeletePolicy:
+	// Removing the import policy assignment with softReset must restore Accepted == 2.
+	if err := spB.DeletePolicyAssignment(ctx, bgp.PolicyTargetGlobal, bgp.PolicyDirectionImport, true); err != nil {
+		t.Fatalf("DeletePolicyAssignment: %v", err)
+	}
+	statuses, err := spB.PeerPrefixStatuses(ctx)
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("post-delete PeerPrefixStatuses: %v, %+v", err, statuses)
+	}
+	for _, fc := range statuses[0].FamilyCounts {
+		if fc.Family == bgp.FamilyVPNv4 && (fc.Received != 2 || fc.Accepted != 2) {
+			t.Fatalf("post-delete VPNv4 counts = (%d, %d), want (2, 2)", fc.Received, fc.Accepted)
+		}
+	}
+	// Re-adding the import policy with softReset must immediately drop Accepted back to 1
+	// via WatchPostUpdate withdrawal tracking without any ListPath Adj-RIB-In scan.
+	if err := spB.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
+		Target:        bgp.PolicyTargetGlobal,
+		Direction:     bgp.PolicyDirectionImport,
+		Policies:      []string{"reject_sentinel"},
+		DefaultAction: bgp.RouteDispositionAccept,
+	}, true); err != nil {
+		t.Fatalf("re-SetPolicyAssignment: %v", err)
+	}
+	reRejectDeadline := time.Now().Add(5 * time.Second)
+	for {
+		statuses, err := spB.PeerPrefixStatuses(ctx)
 		if err == nil && len(statuses) == 1 {
 			for _, fc := range statuses[0].FamilyCounts {
 				if fc.Family == bgp.FamilyVPNv4 && fc.Received == 2 && fc.Accepted == 1 {
@@ -832,9 +911,9 @@ func TestNOSInterop_PeerStatuses_ImportPolicyRejectedCounts(t *testing.T) {
 				}
 			}
 		}
-		if time.Now().After(waitDeadline) {
-			statuses, _ := spB.PeerStatuses(ctx)
-			t.Fatalf("PeerStatuses did not report VPNv4 Received=2 Accepted=1: %+v", statuses)
+		if time.Now().After(reRejectDeadline) {
+			statuses, _ := spB.PeerPrefixStatuses(ctx)
+			t.Fatalf("post-re-reject PeerPrefixStatuses did not drop Accepted to 1: %+v", statuses)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}

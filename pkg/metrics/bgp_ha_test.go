@@ -31,7 +31,7 @@ type fakePeerStatuses struct {
 	err      error
 }
 
-func (f fakePeerStatuses) PeerStatuses(context.Context) ([]bgp.PeerStatus, error) {
+func (f fakePeerStatuses) PeerPrefixStatuses(context.Context) ([]bgp.PeerStatus, error) {
 	return f.statuses, f.err
 }
 

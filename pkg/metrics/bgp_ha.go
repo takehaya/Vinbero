@@ -17,10 +17,12 @@ type BFDPeerSource interface {
 }
 
 // BGPPeerStatusSource returns per-peer operational status snapshots including
-// per-family prefix counters. Implementations must never include raw auth
-// secrets in returned PeerStatus values.
+// per-family prefix counters (without walking Adj-RIB-Out for advertised
+// counts or blocking on synchronous Adj-RIB-In policy evaluation).
+// Implementations must never include raw auth secrets in returned PeerStatus
+// values.
 type BGPPeerStatusSource interface {
-	PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error)
+	PeerPrefixStatuses(ctx context.Context) ([]bgp.PeerStatus, error)
 }
 
 // BGPApplierMetricsSource returns a lock-safe read-only snapshot of BGP route
@@ -175,7 +177,7 @@ func (c *Collector) collectBGPPeerPrefixes(ch chan<- prometheus.Metric) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), scrapeTimeout)
-	statuses, err := c.src.BGPPeerStatuses.PeerStatuses(ctx)
+	statuses, err := c.src.BGPPeerStatuses.PeerPrefixStatuses(ctx)
 	cancel()
 	if err != nil {
 		ch <- prometheus.MustNewConstMetric(c.scrapeSuccess, prometheus.GaugeValue, 0, "bgp_peer_prefixes")
