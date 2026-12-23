@@ -868,6 +868,72 @@ func TestPeerGroupUpdatePreservesAdminStateAndRefreshesGRFamilies(t *testing.T) 
 	if st2.PeerASN != 65502 || !st2.AddPathsReceive || len(st2.Families) != 2 {
 		t.Fatalf("member 2 did not inherit updated group ASN/families/add-paths: %+v", st2)
 	}
+
+	// Preflight rollback guard: if a GR member's MD5 secret file disappears,
+	// PutPeerGroup changing families must fail BEFORE mutating GoBGP or reverting
+	// member 1's disabled admin state, and retrying after restoring the key succeeds.
+	if ProbeTCPMD5() == nil {
+		keyPath := t.TempDir() + "/member3.key"
+		if err := os.WriteFile(keyPath, []byte("member3-md5-secret\n"), 0o600); err != nil {
+			t.Fatalf("write key: %v", err)
+		}
+		if err := s.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor:        "198.51.100.13",
+			PeerGroup:       "pg-admin-gr",
+			GracefulRestart: gr,
+			Auth: auth.PeerAuth{
+				Mode:           auth.AuthModeMD5,
+				MD5PasswordRef: auth.AuthRef("file:" + keyPath),
+			},
+		}); err != nil {
+			t.Fatalf("AddPeer member 3: %v", err)
+		}
+		if err := os.Remove(keyPath); err != nil {
+			t.Fatalf("remove key: %v", err)
+		}
+		if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+			Name:            "pg-admin-gr",
+			PeerASN:         65503,
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 5,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyVPNv4, bgp.FamilyIPv6Unicast},
+			AddPathsReceive: true,
+		}); err == nil {
+			t.Fatal("PutPeerGroup succeeded despite unreadable GR member MD5 key")
+		}
+		// Member 1 must STILL be disabled and PeerGroup must STILL be at ASN 65502 (not mutated).
+		st1AfterFail, err := s.GetPeer(ctx, "198.51.100.11")
+		if err != nil {
+			t.Fatalf("GetPeer member 1 after failed PutPeerGroup: %v", err)
+		}
+		if !st1AfterFail.AdminDown || st1AfterFail.AdminState != "down" || st1AfterFail.PeerASN != 65502 {
+			t.Fatalf("member 1 mutated after failed PutPeerGroup: down=%v state=%q asn=%d",
+				st1AfterFail.AdminDown, st1AfterFail.AdminState, st1AfterFail.PeerASN)
+		}
+		// Restore key and retry: must succeed and update all GR members while keeping member 1 down.
+		if err := os.WriteFile(keyPath, []byte("member3-md5-secret\n"), 0o600); err != nil {
+			t.Fatalf("restore key: %v", err)
+		}
+		if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+			Name:            "pg-admin-gr",
+			PeerASN:         65503,
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 5,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyVPNv4, bgp.FamilyIPv6Unicast},
+			AddPathsReceive: true,
+		}); err != nil {
+			t.Fatalf("PutPeerGroup retry after restoring key: %v", err)
+		}
+		st1Retry, err := s.GetPeer(ctx, "198.51.100.11")
+		if err != nil {
+			t.Fatalf("GetPeer member 1 after retry: %v", err)
+		}
+		if !st1Retry.AdminDown || st1Retry.PeerASN != 65503 || len(st1Retry.Families) != 3 {
+			t.Fatalf("member 1 after retry = %+v, want AdminDown=true ASN=65503 3 families", st1Retry)
+		}
+	}
 }
 
 func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {

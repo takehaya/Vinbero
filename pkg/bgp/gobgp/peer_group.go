@@ -3,6 +3,7 @@ package gobgp
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -67,12 +68,15 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	}
 	s.dynMu.Unlock()
 
-	var liveAdminDown map[string]bool
+	var (
+		liveAdminDown map[string]bool
+		grRefresh     []bgp.PeerConfig
+	)
 	if exists {
 		var serr error
-		liveAdminDown, serr = s.snapshotPeerGroupAdminDown(ctx, srv, norm.Name)
+		liveAdminDown, grRefresh, serr = s.preparePeerGroupUpdateLocked(ctx, srv, norm)
 		if serr != nil {
-			return fmt.Errorf("put peer group %q snapshot member admin state: %w", norm.Name, serr)
+			return fmt.Errorf("put peer group %q: %w", norm.Name, serr)
 		}
 	}
 	if err := withAPIPeerGroup(norm, func(apiPG *gobgpapi.PeerGroup) error {
@@ -87,20 +91,11 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 
 	s.dynMu.Lock()
 	s.peerGroups[norm.Name] = norm.Clone()
-	var grRefresh []bgp.PeerConfig
-	if exists && (!slices.Equal(existing.Families, norm.Families) || existing.AddPathsReceive != norm.AddPathsReceive) {
-		grRefresh = s.collectGRGroupMembersLocked(norm.Name)
-	}
 	s.dynMu.Unlock()
 
 	if exists {
-		for _, member := range grRefresh {
-			if err := s.refreshGRGroupMemberLocked(ctx, srv, member, &norm); err != nil {
-				return fmt.Errorf("put peer group %q refresh GR member %s: %w", norm.Name, member.Key(), err)
-			}
-		}
-		if err := s.reconcilePeerGroupMembersLocked(ctx, srv, norm, liveAdminDown); err != nil {
-			return fmt.Errorf("put peer group %q reconcile members: %w", norm.Name, err)
+		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, grRefresh, liveAdminDown); err != nil {
+			return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 		}
 	}
 	s.logger.Info("BGP peer group saved",
@@ -111,26 +106,130 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	return nil
 }
 
+// preparePeerGroupUpdateLocked snapshots every live member's admin state and
+// preflights any GR group members whose live families/add-paths differ from
+// next BEFORE UpdatePeerGroup mutates GoBGP. Callers hold adminMu and policyMu.
+func (s *Session) preparePeerGroupUpdateLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	next bgp.PeerGroupConfig,
+) (map[string]bool, []bgp.PeerConfig, error) {
+	liveByKey := make(map[string]*gobgpapi.Peer)
+	liveAdminDown := make(map[string]bool)
+	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
+		if peerGroupNameOfAPI(p) != next.Name {
+			return
+		}
+		addr := canonicalPeerAddr(resolvedAPIPeerAddr(p))
+		if addr != "" {
+			liveAdminDown[addr] = isPeerAdminDown(p)
+			liveByKey[addr] = p
+		}
+		if iface := p.GetConf().GetNeighborInterface(); iface != "" {
+			liveByKey[iface] = p
+		}
+	}); err != nil {
+		return nil, nil, fmt.Errorf("snapshot members: %w", err)
+	}
+
+	s.dynMu.Lock()
+	candidates := s.collectGRGroupMembersLocked(next.Name)
+	s.dynMu.Unlock()
+
+	var grRefresh []bgp.PeerConfig
+	for _, member := range candidates {
+		if !memberNeedsGRRefresh(liveByKey[member.Key()], member, &next) {
+			continue
+		}
+		if err := withAPIPeer(member, &next, func(*gobgpapi.Peer) error { return nil }); err != nil {
+			return nil, nil, fmt.Errorf("preflight GR member %s: %w", member.Key(), err)
+		}
+		grRefresh = append(grRefresh, member)
+	}
+	return liveAdminDown, grRefresh, nil
+}
+
+func memberNeedsGRRefresh(live *gobgpapi.Peer, member bgp.PeerConfig, pg *bgp.PeerGroupConfig) bool {
+	if live == nil {
+		return false
+	}
+	wantFams := defaultPeerFamilies(member, pg)
+	wantAddPaths := member.AddPathsReceive || (pg != nil && pg.AddPathsReceive)
+	st := peerStatusFromAPI(live)
+	if st.AddPathsReceive != wantAddPaths || len(st.Families) != len(wantFams) {
+		return true
+	}
+	for _, f := range wantFams {
+		if !slices.Contains(st.Families, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// finishPeerGroupUpdateLocked refreshes all mismatched GR members and ALWAYS
+// runs member admin-state + policy reconciliation (collecting errors instead of
+// returning early). On any failure it rolls GoBGP and s.peerGroups back to prev
+// and re-reconciles so daemon state, GoBGP, and server persistence stay aligned.
+func (s *Session) finishPeerGroupUpdateLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	prev, next bgp.PeerGroupConfig,
+	grRefresh []bgp.PeerConfig,
+	liveAdminDown map[string]bool,
+) error {
+	var errs []error
+	for _, member := range grRefresh {
+		if err := s.refreshGRGroupMemberLocked(ctx, srv, member, &next); err != nil {
+			errs = append(errs, fmt.Errorf("refresh GR member %s: %w", member.Key(), err))
+		}
+	}
+	if err := s.reconcilePeerGroupMembersLocked(ctx, srv, next, liveAdminDown); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile members: %w", err))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	s.rollbackPeerGroupUpdateLocked(ctx, srv, prev, grRefresh, liveAdminDown)
+	return errors.Join(errs...)
+}
+
+func (s *Session) rollbackPeerGroupUpdateLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	prev bgp.PeerGroupConfig,
+	grRefresh []bgp.PeerConfig,
+	liveAdminDown map[string]bool,
+) {
+	rbCtx := context.WithoutCancel(ctx)
+	if err := withAPIPeerGroup(prev, func(apiPG *gobgpapi.PeerGroup) error {
+		_, uerr := srv.UpdatePeerGroup(rbCtx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
+		return uerr
+	}); err != nil {
+		s.logger.Error("failed to roll back GoBGP peer group after member update error",
+			zap.String("peer_group", prev.Name), zap.Error(err))
+		return
+	}
+	s.dynMu.Lock()
+	s.peerGroups[prev.Name] = prev.Clone()
+	s.dynMu.Unlock()
+	for _, member := range grRefresh {
+		if err := s.refreshGRGroupMemberLocked(rbCtx, srv, member, &prev); err != nil {
+			s.logger.Error("failed to roll back GR member after peer group error",
+				zap.String("peer", member.Key()), zap.Error(err))
+		}
+	}
+	if err := s.reconcilePeerGroupMembersLocked(rbCtx, srv, prev, liveAdminDown); err != nil {
+		s.logger.Error("failed to reconcile members after peer group rollback",
+			zap.String("peer_group", prev.Name), zap.Error(err))
+	}
+}
+
 func peerGroupNameOfAPI(p *gobgpapi.Peer) string {
 	if g := p.GetConf().GetPeerGroup(); g != "" {
 		return g
 	}
 	return p.GetState().GetPeerGroup()
-}
-
-func (s *Session) snapshotPeerGroupAdminDown(ctx context.Context, srv *gobgpsrv.BgpServer, groupName string) (map[string]bool, error) {
-	out := make(map[string]bool)
-	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
-		if peerGroupNameOfAPI(p) != groupName {
-			return
-		}
-		if addr := canonicalPeerAddr(resolvedAPIPeerAddr(p)); addr != "" {
-			out[addr] = isPeerAdminDown(p)
-		}
-	}); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func (s *Session) collectGRGroupMembersLocked(groupName string) []bgp.PeerConfig {
@@ -167,10 +266,9 @@ func (s *Session) refreshGRGroupMemberLocked(ctx context.Context, srv *gobgpsrv.
 }
 
 // reconcilePeerGroupMembersLocked restores live admin state and effective
-// per-direction policies for every live member of pg after UpdatePeerGroup.
-// GoBGP's UpdatePeerGroup re-merges from configuredConf, which can reset FSM
-// admin state back to the AddPeer-time Conf.AdminDown and overwrite live
-// per-peer SetPolicyAssignment entries. Callers hold adminMu and policyMu.
+// per-direction policies for every live member of pg after UpdatePeerGroup,
+// collecting all per-member errors rather than stopping at the first failure.
+// Callers hold adminMu and policyMu.
 func (s *Session) reconcilePeerGroupMembersLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
@@ -185,6 +283,7 @@ func (s *Session) reconcilePeerGroupMembersLocked(
 	}); err != nil {
 		return fmt.Errorf("list members: %w", err)
 	}
+	var errs []error
 	for _, p := range members {
 		addr := canonicalPeerAddr(resolvedAPIPeerAddr(p))
 		if addr == "" {
@@ -192,16 +291,16 @@ func (s *Session) reconcilePeerGroupMembersLocked(
 		}
 		if wantDown, ok := liveAdminDown[addr]; ok {
 			if err := s.reconcilePeerAdminState(ctx, srv, addr, p, wantDown); err != nil {
-				return fmt.Errorf("reconcile admin state %s: %w", addr, err)
+				errs = append(errs, fmt.Errorf("reconcile admin state %s: %w", addr, err))
 			}
 		}
 		for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
 			if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, addr, dir); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("reconcile %s policy %s: %w", dir, addr, err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *Session) applyEffectiveMemberPolicyLocked(
