@@ -98,5 +98,5 @@ CI の step が失敗すると、`diagnostics.sh` が mup-gw、mup-pe、mup-c �
 ## 実行
 
 ```bash
-make all SCENARIO=mup-2site-multivrf
+make all SCENARIO=mup-2site-multivrf     # image のビルド、deploy、test、destroy
 ```

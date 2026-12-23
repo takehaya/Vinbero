@@ -52,4 +52,4 @@ uN の trigger prefix は /48 の wildcard です。その prefix に入るア�
 
 ## uA について
 
-End.X の NEXT-C-SID flavor である uA は `examples/end-ua/` で検証します。
+End.X の NEXT-C-SID flavor である uA は [`examples/end-ua/`](../end-ua/README.ja.md) で検証します。

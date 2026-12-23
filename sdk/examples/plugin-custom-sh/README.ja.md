@@ -49,5 +49,4 @@ vinbero stats show
 
 ## 関連設計
 
-- `docs/plan/plugin-sdk-l2-headend.md` §5.7 Multihoming-aware plugin patterns
 - `sdk/c/include/vinbero/headend_l2_helpers.h` の 5 つの SDK helper

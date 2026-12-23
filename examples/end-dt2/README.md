@@ -56,7 +56,7 @@ sudo ip netns exec dt2-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 ### 2. Configure router1 (forward path)
 
 ```bash
-# H.Encaps.L2: VLAN 100 -> BD 100 -> SRv6 encap
+# H.Encaps.L2: VLAN 100 → BD 100 → SRv6 encap
 sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
   hl2 create --interface dt2-rt1h1 --vlan-id 100 \
   --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3 --bd-id 100
@@ -69,7 +69,7 @@ sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 ### 3. Configure router3 (decap + return path)
 
 ```bash
-# End.DT2: SRv6 decap -> BD 100 -> bridge flood
+# End.DT2: SRv6 decap → BD 100 → bridge flood
 sudo ip netns exec dt2-router3 ../../out/bin/vinbero -s http://127.0.0.1:8083 \
   sid create --trigger-prefix fc00:3::3/128 --action END_DT2 --bd-id 100 --bridge-name br100
 

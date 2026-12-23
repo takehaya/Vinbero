@@ -84,10 +84,10 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-See [`docs/design/ja/configuration.md`](./docs/design/ja/configuration.md) for
-the full field reference, [`docs/design/ja/persistence.md`](./docs/design/ja/persistence.md)
+See [`docs/design/en/configuration.md`](./docs/design/en/configuration.md) for
+the full field reference, [`docs/design/en/persistence.md`](./docs/design/en/persistence.md)
 for what survives a restart with and without `pin_maps`, and
-[`docs/design/ja/troubleshooting.md`](./docs/design/ja/troubleshooting.md)
+[`docs/design/en/troubleshooting.md`](./docs/design/en/troubleshooting.md)
 for XDP drop-reason counters and live packet tracing with `bpf-ninja`.
 
 ## CLI
@@ -309,7 +309,7 @@ spec:
     }
 ```
 
-See [`docs/design/ja/cni.md`](./docs/design/ja/cni.md) for every field, the
+See [`docs/design/en/cni.md`](./docs/design/en/cni.md) for every field, the
 ADD/DEL sequence, the node setup, the `vinberod` config and the current limits, and
 [`examples/cni-l3/`](./examples/cni-l3/) for a two-node run without Kubernetes.
 

@@ -691,6 +691,10 @@ class TestVersionHistory(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/pages.yml").read_text()
         self.assertIn("SITE_BUILD_FLAGS: ${{ github.event_name != 'pull_request' && '--all-versions' || '' }}",
                       workflow)
+        # Pull requests and main run the same, single build step, and it
+        # fails on a parity difference.
+        self.assertEqual(workflow.count("docs/website/build.py"), 1)
+        self.assertIn("run: python3 docs/website/build.py --strict $SITE_BUILD_FLAGS", workflow)
 
     def test_public_pages_follow_the_source_of_the_language(self):
         paths = build.history.public_pages(ROOT)
