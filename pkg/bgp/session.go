@@ -51,6 +51,8 @@ type BfdPeerConfig struct {
 
 type BfdPeerState struct {
 	Neighbor            string
+	LocalAddress        string
+	Multihop            bool
 	SessionState        string
 	RemoteSessionState  string
 	LocalDiagnostic     string

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
+	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
@@ -80,12 +81,44 @@ func (s *Session) ListBfdPeers(ctx context.Context) ([]bgp.BfdPeerState, error) 
 	}
 	var out []bgp.BfdPeerState
 	srv.ListBfdPeer(ctx, func(neighbor string, st *gobgpapi.BfdPeerState) {
-		if ps := bfdStateFromAPI(neighbor, st); ps != nil {
+		if ps := bfdStateFromAPI(canonicalPeerAddr(neighbor), st); ps != nil {
 			out = append(out, *ps)
 		}
 	})
+	if len(out) > 0 {
+		enrichBfdPeerMetadata(ctx, srv, out)
+	}
 	slices.SortFunc(out, func(a, b bgp.BfdPeerState) int {
 		return cmp.Compare(a.Neighbor, b.Neighbor)
 	})
 	return out, nil
+}
+
+type bfdPeerMeta struct {
+	localAddress string
+	multihop     bool
+}
+
+func enrichBfdPeerMetadata(ctx context.Context, srv *gobgpsrv.BgpServer, peers []bgp.BfdPeerState) {
+	meta := make(map[string]bfdPeerMeta, len(peers))
+	_ = srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
+		addr := canonicalPeerAddr(resolvedAPIPeerAddr(p))
+		if addr == "" {
+			return
+		}
+		var m bfdPeerMeta
+		if tr := p.GetTransport(); tr != nil && tr.GetLocalAddress() != "" {
+			m.localAddress = canonicalPeerAddr(tr.GetLocalAddress())
+		}
+		if bfd := p.GetBfd(); bfd != nil {
+			m.multihop = bfd.GetMultihop()
+		}
+		meta[addr] = m
+	})
+	for i := range peers {
+		if m, ok := meta[peers[i].Neighbor]; ok {
+			peers[i].LocalAddress = m.localAddress
+			peers[i].Multihop = m.multihop
+		}
+	}
 }

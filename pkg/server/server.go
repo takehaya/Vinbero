@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 
@@ -92,9 +93,13 @@ type Server struct {
 	onClaimedSID   func(netip.Addr)
 
 	// Optional read-only observability sources exposed on /metrics.
-	bgpPeersSrc   metrics.BGPPeerSource
-	l3ExportSrc   metrics.L3ExportSource
-	evpnExportSrc metrics.EVPNExportSource
+	bgpPeersSrc        metrics.BGPPeerSource
+	bfdPeersSrc        metrics.BFDPeerSource
+	bgpPeerStatusesSrc metrics.BGPPeerStatusSource
+	bgpApplierSrc      metrics.BGPApplierMetricsSource
+	bgpRestartSlot     *restartMetricsSlot
+	l3ExportSrc        metrics.L3ExportSource
+	evpnExportSrc      metrics.EVPNExportSource
 
 	bgpRouteSrv  *BgpRouteServer
 	bgpPeerSrv   *BgpPeerServer
@@ -131,23 +136,24 @@ func (s *Server) SetRuntimeStores(locators LocatorStore, segments *vinbero.Ether
 // guard in SrPolicyServer works.
 func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresource.ResourceManager, fdbWatcher *netlinkwatch.FDBWatcher, locatorMgr *locator.Manager, vrfBgpMgr *vrfbgp.Manager, advertiser bgp.RouteAdvertiser, srPolicyAdv bgp.SRPolicyController, evpnAdv bgp.EVPNController, mupAdv bgp.MUPController, srPolicyApplier *apply.Applier, vrfExporter VrfExporter, evpnCoord *EvpnCoordinator, evpnES EvpnEsHook, evpnReplay func(), vpnReplay func([]bgp.Family) error, logger *zap.Logger) *Server {
 	s := &Server{
-		cfg:         cfg,
-		mapOps:      mapOps,
-		resMgr:      resMgr,
-		fdbWatcher:  fdbWatcher,
-		locatorMgr:  locatorMgr,
-		vrfBgpMgr:   vrfBgpMgr,
-		advertiser:  advertiser,
-		srPolicyAdv: srPolicyAdv,
-		evpnAdv:     evpnAdv,
-		mupAdv:      mupAdv,
-		vrfExporter: vrfExporter,
-		evpnCoord:   evpnCoord,
-		evpnES:      evpnES,
-		evpnReplay:  evpnReplay,
-		vpnReplay:   vpnReplay,
-		logger:      logger,
-		mux:         http.NewServeMux(),
+		cfg:            cfg,
+		mapOps:         mapOps,
+		resMgr:         resMgr,
+		fdbWatcher:     fdbWatcher,
+		locatorMgr:     locatorMgr,
+		vrfBgpMgr:      vrfBgpMgr,
+		advertiser:     advertiser,
+		srPolicyAdv:    srPolicyAdv,
+		evpnAdv:        evpnAdv,
+		mupAdv:         mupAdv,
+		vrfExporter:    vrfExporter,
+		evpnCoord:      evpnCoord,
+		evpnES:         evpnES,
+		evpnReplay:     evpnReplay,
+		vpnReplay:      vpnReplay,
+		logger:         logger,
+		mux:            http.NewServeMux(),
+		bgpRestartSlot: &restartMetricsSlot{},
 	}
 	if srPolicyApplier != nil {
 		s.srPolicyCtrl = srPolicyApplier
@@ -246,6 +252,45 @@ func (s *Server) SetBGPMetricsSources(peers metrics.BGPPeerSource, l3 metrics.L3
 	s.bgpPeersSrc = peers
 	s.l3ExportSrc = l3
 	s.evpnExportSrc = evpn
+}
+
+// SetBGPHAMetricsSources hands the server optional read-only BFD, per-peer
+// prefix counter, and BGP route-applier observability sources exposed on
+// /metrics. Call before Setup.
+func (s *Server) SetBGPHAMetricsSources(bfd metrics.BFDPeerSource, peerStatuses metrics.BGPPeerStatusSource, applier metrics.BGPApplierMetricsSource) {
+	s.bfdPeersSrc = bfd
+	s.bgpPeerStatusesSrc = peerStatuses
+	s.bgpApplierSrc = applier
+}
+
+// SetBGPRestartMetricsSource installs or clears the Graceful Restart / LLGR
+// synchronization metrics source atomically so /metrics can read it safely
+// without data races at any point in the server lifecycle.
+func (s *Server) SetBGPRestartMetricsSource(src metrics.BGPRestartMetricsSource) {
+	if s.bgpRestartSlot == nil {
+		return
+	}
+	s.bgpRestartSlot.set(src)
+}
+
+type restartMetricsSlot struct {
+	src atomic.Pointer[metrics.BGPRestartMetricsSource]
+}
+
+func (r *restartMetricsSlot) set(src metrics.BGPRestartMetricsSource) {
+	if src == nil {
+		r.src.Store(nil)
+		return
+	}
+	r.src.Store(&src)
+}
+
+func (r *restartMetricsSlot) RestartMetricsSnapshot() apply.RestartStats {
+	p := r.src.Load()
+	if p == nil || *p == nil {
+		return apply.RestartStats{}
+	}
+	return (*p).RestartMetricsSnapshot()
 }
 
 // SetPeerManager wires the dynamic BGP peer manager for BgpPeerService.
@@ -556,12 +601,18 @@ func (s *Server) Setup() {
 
 func (s *Server) metricsSources(pluginServer *PluginServer) metrics.Sources {
 	src := metrics.Sources{
-		StatsEnabled: s.cfg != nil && s.cfg.Setting.EnableStats,
-		BGPPeers:     s.bgpPeersSrc,
-		L3Export:     s.l3ExportSrc,
-		EVPNExport:   s.evpnExportSrc,
-		Prober:       s.proberSrc,
-		Cplane:       s.cplaneMgr,
+		StatsEnabled:    s.cfg != nil && s.cfg.Setting.EnableStats,
+		BGPPeers:        s.bgpPeersSrc,
+		BFDPeers:        s.bfdPeersSrc,
+		BGPPeerStatuses: s.bgpPeerStatusesSrc,
+		BGPApplier:      s.bgpApplierSrc,
+		L3Export:        s.l3ExportSrc,
+		EVPNExport:      s.evpnExportSrc,
+		Prober:          s.proberSrc,
+		Cplane:          s.cplaneMgr,
+	}
+	if s.bgpRestartSlot != nil {
+		src.BGPRestart = s.bgpRestartSlot
 	}
 	if pluginServer != nil {
 		src.Plugins = pluginServer

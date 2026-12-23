@@ -91,6 +91,7 @@ jobs:
           - sr-policy-bgp-2site  # SR Policy learned over BGP (SAFI 73)
           - evpn-2site           # EVPN RT2 (MAC/IP) L2VPN over BGP (SAFI 70)
           - evpn-multihoming     # EVPN RT4 multi-homing: DF election + split-horizon
+          - evpn-irb-usid-ha     # 3-PE + FRR RR: F4816 uSID EVPN IRB/RT5, BFD, MD5, Policy, REPLACE-C-SID, SIGKILL HA
           - mup-2site            # BGP MUP (SAFI 85): controller advertises, gateway applies
           - mup-2site-multivrf   # per-VRF MUP uplink: two VPNs share one N3 endpoint + TEID
         include:

@@ -53,6 +53,9 @@ type Session struct {
 	// deferred it (bgp.GlobalConfig.DeferListen); zero otherwise. Guarded
 	// by srvMu.
 	deferredListenPort int32
+	// routerID is the BGP Identifier the session started with. Guarded by
+	// srvMu. RT3 uses it as the PMSI Ingress Replication tunnel identifier.
+	routerID netip.Addr
 
 	advMu      sync.Mutex
 	advertised map[bgp.RouteKey]uuid.UUID
@@ -98,6 +101,8 @@ type Session struct {
 	policyWake              chan struct{}
 	pendingWake             chan struct{}
 	unnumberedRetryInterval time.Duration
+
+	postPolicy postPolicyTracker
 }
 
 // bgpServer returns the running BgpServer, or nil when the session is
@@ -136,6 +141,7 @@ func NewSession(logger *zap.Logger) *Session {
 		peerGroupMembers:     make(map[string]bgp.PeerConfig),
 		admittedDynamic:      make(map[dynamicRangeKey]map[string]struct{}),
 		pendingDynamicPolicy: make(map[string]struct{}),
+		postPolicy:           newPostPolicyTracker(),
 	}
 }
 
@@ -185,6 +191,7 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 	}
 	s.server = srv
 	s.serveDone = serveDone
+	s.routerID, _ = netip.ParseAddr(cfg.RouterID)
 	s.deferredListenPort = deferred
 	s.logger.Info("BGP session started",
 		zap.Uint32("local_asn", cfg.LocalASN),
@@ -255,6 +262,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	serveDone := s.serveDone
 	s.server = nil
 	s.serveDone = nil
+	s.routerID = netip.Addr{}
 	s.srvMu.Unlock()
 	s.keyHashMu.Lock()
 	clear(s.keyHashes)
@@ -275,6 +283,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.admittedDynamic)
 	clear(s.pendingDynamicPolicy)
 	s.dynMu.Unlock()
+	s.postPolicy.reset()
 	if srv == nil {
 		return nil
 	}
@@ -991,17 +1000,30 @@ func (s *Session) GetPeer(ctx context.Context, neighbor string) (bgp.PeerStatus,
 	}
 	status := peerStatusFromAPI(found)
 	s.applyPeerDescription(&status)
+	s.applyPostPolicyAccepted(&status)
 	return status, nil
 }
 
 func (s *Session) PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error) {
+	return s.peerStatuses(ctx, true)
+}
+
+// PeerPrefixStatuses returns per-peer operational status snapshots without
+// computing Adj-RIB-Out advertised counts (EnableAdvertised=false) and without
+// synchronously walking Adj-RIB-In for import-policy-rejected counts, so
+// Prometheus /metrics scrapes remain fast and bounded by ctx.
+func (s *Session) PeerPrefixStatuses(ctx context.Context) ([]bgp.PeerStatus, error) {
+	return s.peerStatuses(ctx, false)
+}
+
+func (s *Session) peerStatuses(ctx context.Context, enableAdvertised bool) ([]bgp.PeerStatus, error) {
 	srv := s.bgpServer()
 	if srv == nil {
 		return nil, bgp.ErrSessionNotStarted
 	}
 	out := make([]bgp.PeerStatus, 0, 16)
 	seenIfaces := make(map[string]struct{})
-	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{EnableAdvertised: true}, func(p *gobgpapi.Peer) {
+	err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{EnableAdvertised: enableAdvertised}, func(p *gobgpapi.Peer) {
 		st := peerStatusFromAPI(p)
 		s.applyPeerDescription(&st)
 		if st.NeighborInterface != "" {
@@ -1011,6 +1033,9 @@ func (s *Session) PeerStatuses(ctx context.Context) ([]bgp.PeerStatus, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list peer statuses: %w", err)
+	}
+	for i := range out {
+		s.applyPostPolicyAccepted(&out[i])
 	}
 	for _, p := range s.pendingUnnumberedSnapshot() {
 		if _, seen := seenIfaces[p.NeighborInterface]; seen {
@@ -1109,9 +1134,7 @@ func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 			st.AuthMode = auth.AuthModeMD5
 			st.AuthConfigured = true
 		}
-		if st.BfdEnabled {
-			st.BfdState = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
-		}
+		populatePeerBfdState(st, ps)
 	}
 	if ts := p.GetTimers().GetState(); ts != nil {
 		if u := ts.GetUptime(); u != nil && u.IsValid() && u.GetSeconds() > 0 {
@@ -1120,6 +1143,20 @@ func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 		if d := ts.GetDowntime(); d != nil && d.IsValid() && d.GetSeconds() > 0 {
 			st.DowntimeUnixSec = d.GetSeconds()
 		}
+	}
+}
+
+func populatePeerBfdState(st *bgp.PeerStatus, ps *gobgpapi.PeerState) {
+	if !st.BfdEnabled {
+		return
+	}
+	st.BfdState = bfdStateFromAPI(st.Neighbor, ps.GetBfdState())
+	if st.BfdState == nil {
+		return
+	}
+	st.BfdState.LocalAddress = st.LocalAddress
+	if st.Bfd != nil {
+		st.BfdState.Multihop = st.Bfd.Multihop
 	}
 }
 

@@ -1,10 +1,21 @@
 package gobgp
 
 import (
+	"net/netip"
 	"testing"
+
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
+	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
+
+var testRouterID = netip.MustParseAddr("10.255.0.1")
+
+// encodeTestRT3 encodes an RT3 as a session started with testRouterID would.
+func encodeTestRT3(r bgp.EVPNRoute) (*apiutil.Path, error) {
+	return encodeEVPNMulticastPath(r, testRouterID)
+}
 
 // Encoding an RT2 then decoding it back must round-trip the identity fields
 // and the End.DT2U SID, proving advertise and receive agree on the wire form.
@@ -77,7 +88,7 @@ func TestEncodeEVPNMulticastPath_RoundTrip(t *testing.T) {
 		SRv6SID:     "fd00:2:2:24::",
 		NextHop:     "2001:db8::1",
 	}
-	path, err := encodeEVPNMulticastPath(in)
+	path, err := encodeEVPNMulticastPath(in, testRouterID)
 	if err != nil {
 		t.Fatalf("encodeEVPNMulticastPath: %v", err)
 	}
@@ -117,9 +128,64 @@ func TestEncodeEVPNMulticastPath_RejectsBadInput(t *testing.T) {
 	for name, mut := range cases {
 		r := base
 		mut(&r)
-		if _, err := encodeEVPNMulticastPath(r); err == nil {
+		if _, err := encodeEVPNMulticastPath(r, testRouterID); err == nil {
 			t.Errorf("%s: expected an error, got nil", name)
 		}
+	}
+	for _, rid := range []netip.Addr{{}, netip.IPv4Unspecified(), netip.MustParseAddr("2001:db8::1")} {
+		if _, err := encodeEVPNMulticastPath(base, rid); err == nil {
+			t.Errorf("router ID %q: expected an error, got nil", rid)
+		}
+	}
+}
+
+// FRR's bgp_attr_pmsi_tunnel answers an Ingress Replication PMSI attribute
+// whose length is not 9 with NOTIFICATION 3/5 and resets the session, so the
+// RT3 tunnel identifier must be the 4-byte IPv4 router ID even though the
+// originating router address in the NLRI is IPv6.
+func TestEncodeEVPNMulticastPath_PMSILengthAcceptedByFRR(t *testing.T) {
+	in := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: "65000:100", RTs: []string{"65000:100"},
+		SRv6SID: "fd00:2:2:24::", NextHop: "2001:db8::1",
+	}
+	path, err := encodeEVPNMulticastPath(in, testRouterID)
+	if err != nil {
+		t.Fatalf("encodeEVPNMulticastPath: %v", err)
+	}
+	var pmsi *gobgppkt.PathAttributePmsiTunnel
+	for _, a := range path.Attrs {
+		if p, ok := a.(*gobgppkt.PathAttributePmsiTunnel); ok {
+			pmsi = p
+		}
+	}
+	if pmsi == nil {
+		t.Fatal("RT3 has no PMSI Tunnel attribute")
+	}
+	wire, err := pmsi.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize: %v", err)
+	}
+	hdr, length := 3, int(wire[2])
+	if wire[0]&byte(gobgppkt.BGP_ATTR_FLAG_EXTENDED_LENGTH) != 0 {
+		hdr, length = 4, int(wire[2])<<8|int(wire[3])
+	}
+	if tt := wire[hdr+1]; tt != byte(gobgppkt.PMSI_TUNNEL_TYPE_INGRESS_REPL) {
+		t.Fatalf("tunnel type = %d, want Ingress Replication", tt)
+	}
+	if length != 9 {
+		t.Fatalf("PMSI attribute length = %d, FRR accepts only 9 for Ingress Replication", length)
+	}
+
+	var decoded gobgppkt.PathAttributePmsiTunnel
+	if err := decoded.DecodeFromBytes(wire); err != nil {
+		t.Fatalf("DecodeFromBytes: %v", err)
+	}
+	tid, ok := decoded.TunnelID.(*gobgppkt.IngressReplTunnelID)
+	if !ok || tid.Value != testRouterID {
+		t.Errorf("tunnel ID = %v, want %s", decoded.TunnelID, testRouterID)
+	}
+	if decoded.Label != 0 {
+		t.Errorf("label = %d, want 0 (no transposition)", decoded.Label)
 	}
 }
 

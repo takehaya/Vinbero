@@ -93,7 +93,7 @@ func TestEncodePaths_FourOctetAS(t *testing.T) {
 			return encodeEVPNMacPath(bgp.EVPNRoute{RD: id, RTs: rts, MAC: mac, SRv6SID: sid, NextHop: nh})
 		}, evpn},
 		{"evpn multicast", func() (*apiutil.Path, error) {
-			return encodeEVPNMulticastPath(bgp.EVPNRoute{RD: id, RTs: rts, SRv6SID: sid, NextHop: nh, IPAddr: nh})
+			return encodeTestRT3(bgp.EVPNRoute{RD: id, RTs: rts, SRv6SID: sid, NextHop: nh, IPAddr: nh})
 		}, evpn},
 		{"evpn ethernet A-D", func() (*apiutil.Path, error) {
 			return encodeEVPNEthernetADPath(bgp.EVPNRoute{RD: id, RTs: rts, ESI: esi, SRv6SID: sid, NextHop: nh})

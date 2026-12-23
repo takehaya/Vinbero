@@ -1,0 +1,111 @@
+# containerlab topology for the evpn-irb-usid-ha interop & HA chaos scenario:
+# a 3-PE + FRR 10.2.1 Route Reflector SRv6 fabric combining:
+#   - F4816 uSID locators on Vinbero PEs (pe-tokyo & pe-osaka)
+#   - EVPN L2VPN (BD 100) + EVPN Symmetric IRB (BD 100 <-> BD 200) + EVPN RT5
+#   - TCP-MD5 authentication + RFC 4724 GR + RFC 9494 LLGR on pe-tokyo <-> rr-core
+#   - Single-hop BFD on pe-osaka <-> rr-core
+#   - Inbound BGP Route Policy rejecting sentinel prefix 10.254.254.0/24 on pe-tokyo
+#   - Color-100 REPLACE-C-SID SR Policy steering pe-tokyo -> pe-osaka End(REP) -> pe-nagoya (FRR)
+#   - SIGKILL pinned-bpffs HA chaos on pe-tokyo under continuous 100 pps traffic
+#
+#   ce-tokyo (10.10.0.10) --- pe-tokyo (Vinbero, MD5+GR+LLGR, Policy, SR-Policy)
+#                                   |
+#                                rr-core (FRR 10.2.1 RR + BFD + GR Helper)
+#                                 /   \
+#  ce-osaka-a (10.10.0.20) -- pe-osaka  pe-nagoya (FRR 10.2.1 L3VPN, Color 100)
+#  ce-osaka-b (10.20.0.10) -- (Vinbero,       \
+#                              BFD+End(REP))   ce-nagoya (10.30.0.10)
+#
+name: evpn-irb-usid-ha
+
+topology:
+  nodes:
+    # --- rr-core: FRR 10.2.1 Route Reflector + IPv6 underlay core + BFD -----
+    rr-core:
+      kind: linux
+      image: frr-interop:10.2.1
+      binds:
+        - rr-core/daemons:/etc/frr/daemons
+        - rr-core/frr.conf:/etc/frr/frr.conf
+        - rr-core/start.sh:/start.sh
+      exec:
+        - sh /start.sh
+
+    # --- pe-tokyo: Vinbero PE (F4816 uSID, IRB, RT5, MD5, GR+LLGR, Policy) --
+    pe-tokyo:
+      kind: linux
+      image: vinbero-interop:latest
+      binds:
+        - pe-tokyo/vinbero.yml:/vinbero.yml
+        - pe-tokyo/start.sh:/start.sh
+        - pe-tokyo/vinberod.sh:/vinberod.sh
+      exec:
+        - bash /start.sh
+
+    # --- pe-osaka: Vinbero PE (F4816 uSID, BD100+BD200 IRB, BFD, End(REP)) --
+    pe-osaka:
+      kind: linux
+      image: vinbero-interop:latest
+      binds:
+        - pe-osaka/vinbero.yml:/vinbero.yml
+        - pe-osaka/start.sh:/start.sh
+      exec:
+        - bash /start.sh
+
+    # --- pe-nagoya: FRR 10.2.1 L3VPN PE (Color 100 + sentinel prefix) -------
+    pe-nagoya:
+      kind: linux
+      image: frr-interop:10.2.1
+      binds:
+        - pe-nagoya/frr.conf:/etc/frr/frr.conf
+        - pe-nagoya/start.sh:/start.sh
+      exec:
+        - sh /start.sh
+
+    # --- ce-tokyo: BD 100 host behind pe-tokyo (10.10.0.10/24) --------------
+    ce-tokyo:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip addr add 10.10.0.10/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace 10.0.0.0/8 via 10.10.0.1
+        - sh -c 'for i in 1 2 3 4 5; do apk add --no-cache iputils >>/tmp/apk.log 2>&1 && break; sleep $((i * 2)); done'
+
+    # --- ce-osaka-a: BD 100 host behind pe-osaka (10.10.0.20/24) ------------
+    ce-osaka-a:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip addr add 10.10.0.20/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace 10.0.0.0/8 via 10.10.0.1
+
+    # --- ce-osaka-b: BD 200 host behind pe-osaka (10.20.0.10/24) ------------
+    ce-osaka-b:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip addr add 10.20.0.10/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace 10.0.0.0/8 via 10.20.0.1
+
+    # --- ce-nagoya: L3VPN host behind pe-nagoya (10.30.0.10/24) -------------
+    ce-nagoya:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip addr add 10.30.0.10/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace 10.0.0.0/8 via 10.30.0.1
+
+  links:
+    # Provider IPv6 underlay links (all PEs peer directly with rr-core).
+    - endpoints: [pe-tokyo:eth1, rr-core:eth1]
+    - endpoints: [pe-osaka:eth1, rr-core:eth2]
+    - endpoints: [pe-nagoya:eth2, rr-core:eth3]
+    # Customer access links.
+    - endpoints: [ce-tokyo:eth1, pe-tokyo:eth2]
+    - endpoints: [ce-osaka-a:eth1, pe-osaka:eth2]
+    - endpoints: [ce-osaka-b:eth1, pe-osaka:eth3]
+    - endpoints: [ce-nagoya:eth1, pe-nagoya:eth1]

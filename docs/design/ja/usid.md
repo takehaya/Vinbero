@@ -285,17 +285,23 @@ RFC 9800 Sec.7 の Locator-Block Swap を、NEXT-C-SID (Sec.7.1.1 / 7.2.1) と R
 
 ## headend 側
 
-headend は変更していません。H.Encaps.Red は segment が 1 つのとき SRH なしの encap を出すので、pre-packed の container を segment list として渡せばそのまま uSID のパケットになります。SR Policy の transport list を container へ自動 packing する処理は未実装です。
+H.Encaps.Red / H.Encaps.L2.Red は segment が 1 つのとき SRH なしの encap を出すため、単一の uSID や pre-packed の container はそのまま SRH なしの uSID パケットになります。さらに、複数の segment を持つ SR Policy や headend の segment list では、`pkg/headend.PackSegments` が RFC 9800 Sec.6.2 に従って NEXT-C-SID と REPLACE-C-SID の連続区間を 128 bit の container へ自動で packing します。
+
+- 連続する NEXT-C-SID (同じ block、LBL、LNL) は 1 つの uSID container に詰めて末尾をゼロ埋めします
+- 連続する REPLACE-C-SID (同じ block、LBL、LNL+FL) は先頭 SID をそのまま出し、続く C-SID を位置 K-1 から 0 へ向かって container へ詰めます。SR Policy の transport list の後ろに 128 bit の service SID を合成するとき、REPLACE 区間が index 0 で終わる場合 (`R == 1` または `(R-1)%K == 0`) は、末尾の REPLACE endpoint が次の 128 bit service SID をロードできるように明示的な全ゼロ終端 container (`::`) を補います
+- 圧縮で segment 数が減った場合は reduced encap を選びます。SRv6 prober も container 単位の境界を意識して probe 用の segment list を組み立てます
 
 ## BGP 統合
 
-L3VPN の advertise 側は、RFC 9252 の SID Structure Sub-Sub-TLV を VPNv4 / VPNv6 経路に付けます。構造は SID を払い出した locator から取るので、F3216 の uSID locator の経路は 32/16/16/0 を運びます。auto-advertise (`pkg/bgp/export`) は binding の default locator から、operator-explicit の `BgpAdvertiseVpn` は SID を含む locator の検索から構造を得ます。構造を持たない経路は従来どおり Sub-Sub-TLV なしで出るため、wire 互換は保たれます。
+L3VPN と EVPN (RT1 / RT2 / RT3 / RT5 / IRB) の advertise 側は、RFC 9252 の SID Structure Sub-Sub-TLV を経路に付けます。構造は SID を払い出した locator から取るため、F3216 / F4816 / F3232 の uSID locator の経路はそれぞれ 32/16/16/0、48/16/16/0、32/32/32/0 を運びます。auto-advertise (`pkg/bgp/export`) は binding の default locator から、operator-explicit の `BgpAdvertiseVpn` 等は SID を含む locator の検索から構造を得ます。構造を持たない経路は従来どおり Sub-Sub-TLV なしで出るため、wire 互換は保たれます。
 
-受信側は peer の SID Structure を decode して経路に載せ、applier は uSID 形状の経路を H.Encaps.Red として設置します (`buildHeadendEntryFrom` の `reduced`)。経路が uSID 形状かどうかは `SIDStructure.Classification` が `SIDClassNextCSID` を返すかで決まり、その条件は、endpoint behavior が REPLACE-C-SID の codepoint でない、Argument なし、function 長が 0 か node 長と同じ、block と node の長さが 32/16、48/16、32/32 のどれか、の 4 つです。ECMP member の fingerprint にもこのフラグが入るので、flavor が変わると group が reconcile されます。
+受信側は peer の SID Structure と endpoint behavior を decode して経路に載せ、applier は NEXT-C-SID 形状の経路を H.Encaps.Red (EVPN L2 は H.Encaps.L2.Red) として設置します (`buildHeadendEntryFrom` の `reduced`)。経路が NEXT-C-SID 形状かどうかは `SIDStructure.Classification` が `SIDClassNextCSID` を返すかで決まり、その条件は、endpoint behavior が REPLACE-C-SID の codepoint でない、Argument なし、function 長が 0 か node 長と同じ、block と node の長さが 32/16、48/16、32/32 のどれか、の 4 つです。ECMP member の fingerprint にもこのフラグが入るので、flavor が変わると group が reconcile されます。
+
+REPLACE-C-SID の BGP 統合も実装しています。SR Policy (SAFI 73、RFC 9830) の `SegmentTypeB` で `B`-flag (SID Structure と Endpoint Behavior) を送受信でき、ローカルの SR Policy でも `vinbero sr-policy create --segment-meta <behavior>:<LBL>/<LNL>/<FL>/<AL>` で各 segment の構造を渡せます。applier は SR Policy の transport segment list と VPN / EVPN RT5 の REPLACE-C-SID service SID を `PackSegments` で container へ packing してから `sr_policy_map` と headend map に書き込みます。
 
 transposition は判定から除外しません。FRR は `format usid-f3216` でも function uSID を VPN label に転置して送るため、転置の有無を uSID の印にはできません。decoder が label を畳み戻してから applier が走るので、設置される SID は常にフルの micro-SID です。この緩和により classic の 32/16/16/0 転置経路 (FRR の classic locator も同形) も H.Encaps.Red になりますが、RFC 8986 は単一 segment の SRH 省略を SID の由来によらず許しており、FRR の End.DT4 が SRH なしの encap を decap することは interop lab で確認済みです。
 
-第三者実装との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で検証します。FRR 10.2.1 の usid-f3216 locator と Vinbero の uSID locator を iBGP で対向させ、label fold、H.Encaps.Red の設置、双方向 ping、Vinbero → FRR 方向の wire に SRH が無いことを tcpdump で確認します。
+第三者実装との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` (FRR 10.2.1 の `usid-f3216` L3VPN) と `examples/interop-clab/scenarios/evpn-irb-usid-ha/` (F4816 uSID による EVPN L2 + Symmetric IRB + RT5、および Color-100 REPLACE-C-SID SR Policy による FRR PE 向け steering) で検証します。Arista EOS 4.32+ の Dual-TLV F4816 EVPN RT2 / RT5 と REPLACE-C-SID SAFI 73 の wire 互換は `pkg/bgp/gobgp/nos_interop_test.go` で検証しています。
 
 ## 運用上の制約
 
@@ -332,7 +338,6 @@ end-ua の router2 は terminal SID への経路を持たないので、uA が�
 - EVPN の uSID service SID は扱えます (`pkg/bgp/export/evpn.go` が SID Structure を付け、`pkg/bgp/apply/evpn.go` が NEXT-C-SID 形状の経路を H.Encaps.L2.Red で設置します)。ただし `pkg/bgp/gobgp/decode.go` の `remoteSrcOf` は、相手 PE の encap source が SID の locator base (SID Structure の locator 長、無ければ /48) と同じだと仮定しています
 - REPLACE-C-SID の End.B6.Encaps への適用は未対応です。classic B6 の aux は union 先頭に 208 byte の headend_entry を置くため、REPLACE のパラメータを持たせるには aux union の新レイアウトか専用 slot が必要で、具体的な interop 需要が出るまで見送ります。End.BM は SR-MPLS の binding SID で、Vinbero に MPLS data plane 自体が無いため対象外です (classic の End.BM も未実装)
 - NEXT-C-SID は F3216、F4816、F3232 以外の SID 構造に対応していません。shift の offset は構造ごとのコンパイル時定数なので、ほかの構造を足すには `pkg/locator/csid_format.go` の一覧だけでなく `src/endpoint/srv6_endpoint_usid.h` の定数も増やす必要があります (REPLACE-C-SID は block 可変・C-SID 32/16 に対応済みです)
-- SR Policy の transport list を container へ自動 packing する処理はありません
 - flavor は単一値のみで、PSP+USP のような組合せは classic と同じく未対応です
 - USP は End.X 系も classic 実装も、SRH を pop した後のパケットを kernel に渡し、次のヘッダの処理を任せます (RFC 8986 Sec.4.16.2 S03.4)。DA はまだこのノードの SID なので、XDP では FIB を引きません。kernel が次のヘッダを処理するのは、SID がノードのアドレスとして登録されているときです。登録されていなければ、kernel は経路に従って転送するか drop します
 - SRH なし終端の USD は nexthdr が直接 IPIP / IPv6 の場合だけ decap します。Hop-by-Hop や Destination Options を挟むパケットは既存 dispatcher 全体の方針どおり extension header 非対応で、kernel への local delivery に fall through します (DA は自ノードの SID なので情報漏洩にはなりません)

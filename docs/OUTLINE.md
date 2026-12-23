@@ -143,6 +143,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.ja.md) | edge 同士の SR Policy の交換と TE（Vinbero ⇄ Vinbero）
 - [evpn-2site](examples/interop-clab/scenarios/evpn-2site/README.ja.md) | BGP EVPN による SRv6 L2VPN（Vinbero ⇄ Vinbero）
 - [evpn-multihoming](examples/interop-clab/scenarios/evpn-multihoming/README.ja.md) | SRv6 EVPN の multi-homing
+- [evpn-irb-usid-ha](examples/interop-clab/scenarios/evpn-irb-usid-ha/README.ja.md) | EVPN Symmetric IRB、F4816 uSID、REPLACE-C-SID、BFD/MD5、SIGKILL HA（3-PE + FRR RR）
 - [mup-2site](examples/interop-clab/scenarios/mup-2site/README.ja.md) | MUP controller、GW/PE、gNB/DN のデータ経路
 - [mup-2site-multivrf](examples/interop-clab/scenarios/mup-2site-multivrf/README.ja.md) | 1 台の GW に 2 つの VRF と重複する F-TEID
 - [cplane-plugin-2site](examples/interop-clab/scenarios/cplane-plugin-2site/README.ja.md) | BGP で運ぶ独自の endpoint behavior を control plane plugin で転送に変える

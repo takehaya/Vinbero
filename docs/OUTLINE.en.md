@@ -144,6 +144,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.md) | Edge-to-edge SR Policy exchange and TE (Vinbero ⇄ Vinbero)
 - [evpn-2site](examples/interop-clab/scenarios/evpn-2site/README.md) | SRv6 EVPN L2VPN over BGP (Vinbero ⇄ Vinbero)
 - [evpn-multihoming](examples/interop-clab/scenarios/evpn-multihoming/README.md) | SRv6 EVPN multi-homing
+- [evpn-irb-usid-ha](examples/interop-clab/scenarios/evpn-irb-usid-ha/README.md) | EVPN Symmetric IRB, F4816 uSID, REPLACE-C-SID, BFD/MD5 and SIGKILL HA (3-PE + FRR RR)
 - [mup-2site](examples/interop-clab/scenarios/mup-2site/README.md) | BGP MUP controller, GW/PE and gNB/DN data path
 - [mup-2site-multivrf](examples/interop-clab/scenarios/mup-2site-multivrf/README.md) | Two VRFs on one GW with overlapping F-TEIDs
 - [cplane-plugin-2site](examples/interop-clab/scenarios/cplane-plugin-2site/README.md) | An operator's own endpoint behavior carried over BGP and turned into forwarding by a control-plane plugin
