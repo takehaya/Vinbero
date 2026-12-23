@@ -474,9 +474,13 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	if !numbered && s.hasUnnumberedPeer(key) {
 		return fmt.Errorf("add peer %s: peer already exists", key)
 	}
+	insertedStatic := false
 	if numbered && key != "" {
 		s.dynMu.Lock()
-		s.staticPeers[key] = struct{}{}
+		if _, exists := s.staticPeers[key]; !exists {
+			s.staticPeers[key] = struct{}{}
+			insertedStatic = true
+		}
 		s.dynMu.Unlock()
 	}
 	if err := withAPIPeer(p, pgPtr, func(peer *gobgpapi.Peer) error {
@@ -490,7 +494,7 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 			s.queuePendingUnnumbered(key, p, err)
 			return nil
 		}
-		if numbered && key != "" {
+		if insertedStatic {
 			s.dynMu.Lock()
 			delete(s.staticPeers, key)
 			s.dynMu.Unlock()
