@@ -95,6 +95,33 @@ func TestBdPeerExplicitIndexChecked(t *testing.T) {
 	}
 }
 
+// An index that a refused allocation waits for and that is freed before the
+// hook is installed is owed to the hook: installing it runs it once.
+func TestBdPeerFreedBeforeTheHookIsInstalled(t *testing.T) {
+	m := newXDPTestHelper(t).mapOps
+	var noESI [ESILen]byte
+	for n := 0; n < MaxBumNexthops; n++ {
+		if _, err := m.CreateBdPeerAtFreeIndex(100, rangeTestPeer(t, n, false), noESI, rangeTestSrc(n), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.CreateBdPeerAtFreeIndex(100, rangeTestPeer(t, 60, false), noESI, rangeTestSrc(60), false); !errors.Is(err, ErrBdPeerRangeFull) {
+		t.Fatalf("ninth flood peer: %v", err)
+	}
+	if _, err := m.DeleteBdPeer(100, 3); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	m.SetBdPeerFreedHook(func() { calls++ })
+	if calls != 1 {
+		t.Fatalf("installing the hook after the index was freed: calls = %d, want 1", calls)
+	}
+	m.SetBdPeerFreedHook(func() { calls++ })
+	if _, err := m.DeleteBdPeer(100, 4); err != nil || calls != 1 {
+		t.Fatalf("with nothing owed any more: calls = %d, %v", calls, err)
+	}
+}
+
 // The freed hook runs once when an index of a range that turned an
 // allocation away is freed in that bridge domain, by whichever path frees
 // it, and not for a range or BD nothing waits on.
