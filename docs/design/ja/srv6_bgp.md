@@ -304,18 +304,20 @@ L3VPN と同じく RD で経路を一意にし、RT で取り込み先を決め�
 
 ### route type と service SID
 
-EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が扱うのは次の 4 つです。
+EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が扱うのは次の 5 つです。
 
 - RT1 (Ethernet A-D): multi-homed segment についての集合的な主張を配ります。per-ES 形式 (Ethernet Tag = MAX-ET) は mass withdraw の signal と Single-Active bit を、per-EVI 形式は aliasing の着地先になる End.DT2U SID を運びます。詳細は [ecmp.md](./ecmp.md) の EVPN RT1 の節を参照してください。広報は `vinbero bgp advertise-evpn-ad` で、per-ES と per-EVI を対で出します。
-- RT2 (MAC/IP advertisement): 1 つの顧客 MAC の所在を配ります。End.DT2U service SID に紐付け、その MAC 宛ての unicast フレームを SID へ encap します。
+- RT2 (MAC/IP advertisement): 1 つの顧客 MAC (および任意で host IP) の所在を配ります。L2 では End.DT2U service SID に紐付け、その MAC 宛ての unicast フレームを SID へ encap します。Symmetric IRB を有効にすると、L2 Service TLV (End.DT2U) と L3 Service TLV (End.DT4 / End.DT6) の両方と Router's MAC extended community (`0x06:0x03`) を載せた Dual-TLV RT2 を交換し、host `/32` / `/128` 経路を tenant L3 VRF へも install します (RFC 9135)。
 - RT3 (Inclusive Multicast): BUM (broadcast / unknown-unicast / multicast) の flood 宛先を配ります。End.DT2M SID に紐付け、PMSI 属性で Ingress Replication を示します。
 - RT4 (Ethernet Segment): multi-homing で、1 つの顧客が複数 PE に接続していることを配ります。service SID は載せず、ES-Import RT で同じ segment に接続する PE 同士を結びます。
+- RT5 (IP Prefix Route): L3 サブネットの IPv4 / IPv6 prefix を EVPN で配ります (RFC 9136)。Interface-less モデル (End.DT4 / End.DT6 / End.DT46 L3 Service TLV を直接運ぶ) と、Gateway IP overlay モデル (GW-IP を RT2 の MAC/IP 経路から解決する) の両方に対応します。
 
 ```mermaid
 flowchart LR
     RT2["RT2 MAC/IP"] --> DT2U["fdb_map[bd, MAC]<br/>→ bd_peer(End.DT2U SID)"]
     RT3["RT3 Inclusive Mc"] --> DT2M["bd_peer(End.DT2M SID)<br/>+ PMSI Ingress Replication"]
     RT4["RT4 Ethernet Segment"] --> ESI["esi_map に DF を書く<br/>(service SID なし)"]
+    RT5["RT5 IP Prefix"] --> L3VRF["headend map[vrf_id, prefix]<br/>→ End.DT4/DT6 SID"]
 ```
 
 受信側は、RT2 の SID から広報した PE の outer source を導き、remote MAC の学習 (`bd_peer_reverse_map`) の鍵にします。outer source は SID を locator の長さで切ったアドレスで、長さは SID Structure Sub-Sub-TLV の locator block と locator node から取り、SID Structure が無ければ /48 とします。そのため Vinbero は RT2 の SID に SID Structure を付けて広報します。SID を運ぶ RT1 (per-EVI) と RT3 にも同じ SID Structure を付けます。Vinbero の受信側がこの鍵に使うのは RT2 の outer source だけですが、SID の構造は経路の種類によらず同じだからです。auto-advertise では binding の `default_locator` の、`vinbero bgp` の RPC による広報では SID を払い出した locator (払い出しの記録が無ければ、SID を含む登録済みの locator のうち最も長いもの) の block、node、function の長さを載せ、argument 長は End.DT2U と End.DT2M が argument を使わないので 0 にします。Vinbero が実際に送る outer source は `bgp.global.source_locator` の prefix なので、その prefix のアドレスが `default_locator` の locator 部分と異なると、受信側の導く送信元と一致しません。この場合 bridge domain を有効にするときに warning を出します。
@@ -415,9 +417,17 @@ flowchart TB
     B4 --> R
 ```
 
+### EVPN IRB と RT5 (IP Prefix Route)
+
+bridge domain に `irb` (`l3_vrf`、`anycast_mac`、`anycast_ipv4` / `anycast_ipv6`、`mode: symmetric | asymmetric`、`arp_nd_suppression`) を設定すると、L2VPN と L3VPN を一体で扱う EVPN IRB (RFC 9135) が動きます。
+
+- **Symmetric IRB と Dual-TLV RT2**: `mode: symmetric` では、ローカルの neighbour watcher と FDB watcher が学習した顧客 host を、L2 Service TLV (End.DT2U) と L3 Service TLV (End.DT4 / End.DT6)、L2 + L3 両方の RT、および Router's MAC extended community を載せた RT2 で広告します。受信側は L2 を `fdb_map` へ、L3 を tenant VRF の `headend_*_map` (`vpnOriginEVPNRT2IRB`) へ install し、同じサブネット内の遠端 host には SVI 上の `NUD_PERMANENT | NTF_EXT_LEARNED` neighbour を入れて ARP/ND suppression を効かせます。data plane では `bd_irb_gw_map` が Anycast GW MAC 宛てのフレームを L3 headend へ切り返し、`svi_to_bd_map` が egress で SVI から元の BD へ戻します。
+- **Asymmetric IRB**: `mode: asymmetric` では、受信した RT2 の IP に対してローカル SVI の neighbour と L2 `fdb_map` を張るだけで L3 転送を完了させます (L3 Service TLV は不要)。
+- **EVPN RT5 (RFC 9136)**: L3 VRF の binding で `evpn_rt5.enabled: true` を設定すると、VRF の経路を VPNv4/VPNv6 に加えて EVPN Type 5 としても広告します。受信側は Interface-less 経路の L3 Service TLV (F3216 / F4816 / F3232 uSID や REPLACE-C-SID を含む) を `headend_*_map` (`vpnOriginEVPNRT5`) に install し、GW-IP overlay 経路 (Gateway IP が非ゼロで L3 SID が無い RT5) は対応する RT2 経路から解決して install します。GW-IP が未解決の RT5 は保留テーブルで待ち、RT2 到着時に自動で解決します。
+
 ### data plane の分担
 
-control plane は何を install するかを決め、eBPF/XDP の data plane がそれを高速に実行します。XDP headend が unicast フレームを End.DT2U SID へ H.Encaps.L2 し、End.DT2 / End.DT2M で decap して bridge domain へ渡します。BUM は TC の clone-to-self で各 flood 先へ複製し、DF drop と split-horizon をここで効かせます。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) と `evpn-multihoming` (RT4 DF + split-horizon) を参照してください。
+control plane は何を install するかを決め、eBPF/XDP の data plane がそれを高速に実行します。XDP headend が unicast フレームを End.DT2U SID へ H.Encaps.L2 (NEXT-C-SID uSID locator の経路は H.Encaps.L2.Red) し、End.DT2 / End.DT2M で decap して bridge domain へ渡します。BUM は TC の clone-to-self で各 flood 先へ複製し、DF drop と split-horizon をここで効かせます。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3)、`evpn-multihoming` (RT4 DF + split-horizon)、`evpn-irb-usid-ha` (F4816 uSID + Symmetric IRB + RT5 + REPLACE-C-SID + HA) を参照してください。
 
 ```mermaid
 flowchart LR
@@ -526,20 +536,32 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
 
 ## graceful restart
 
-`settings.graceful_restart.enabled` を有効にすると、vinberod は BGP Graceful Restart (RFC 4724) を各 session で交換し、再起動の間も VPNv4 / VPNv6 / IPv6 unicast の転送を続けます。`settings.pin_maps.enabled` が必要です。転送の状態 (headend の entry、ECMP group、SID) は pin した map に残るためです。data plane 側の扱いは [persistence.md](persistence.md#graceful-restart) にあります。
+`settings.graceful_restart.enabled` を有効にすると、vinberod は BGP Graceful Restart (RFC 4724) を各 session で交換し、再起動の間もすべての組み込み family (`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast`) および opaque family の転送を続けます。`settings.pin_maps.enabled` が必要です。転送の状態 (headend の entry、ECMP group、EVPN の FDB / `bd_peer` / SVI neighbour、SR Policy、MUP の downlink / uplink / gate、SID) は pin した map と kernel に残るためです。data plane 側の扱いは [persistence.md](persistence.md#graceful-restart) にあります。
 
-- **Capability**: 各 neighbor に、Restart Time (`restart_time_sec`) と、family ごとの tuple を `vpnv4`、`vpnv6`、`ipv6_unicast` のうちその neighbor に設定したものについて送ります。EVPN、MUP、SR Policy は載せません。相手はこれらの family の経路を、session が閉じた時点でいつもどおり消します。
-- **停止 (この node が restarting speaker)**: auto-advertise は経路を withdraw せず、session は NOTIFICATION を送らずに閉じます。相手 (helper) は TCP が閉じたのを見て、この node の経路を stale として Restart Time の間保ち、転送にも使い続けます。crash でも TCP が閉じるので同じです。graceful restart を交換していない session には、今までどおり NOTIFICATION (Cease) を送ります。
+- **Capability**: 各 neighbor に、Restart Time (`restart_time_sec`) と、その neighbor に設定したすべての family (`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast`、および opaque family) の tuple を送ります。
+- **Long-Lived Graceful Restart (RFC 9494)**: `settings.graceful_restart.long_lived.enabled` を有効にすると、BGP OPEN で Capability Code 71 (family ごとの 7 octet tuple: AFI/SAFI + `F`-bit + 24 bit stale timer `long_lived.restart_time_sec`) を併せて交換します。通常の Restart Time が切れた後も、相手と双方向で LLGR をネゴシエートした family の経路は `LLGR_STALE` (`0xFFFF0006`) として stale timer の満了まで保持され (best-path 選定では非 stale 経路より優先度を下げます)、`NO_LLGR` (`0xFFFF0007`) が付いた経路だけは通常の GR 満了時点で即座に破棄します。
+- **停止 (この node が restarting speaker)**: auto-advertise (L3 VPN / EVPN RT2 / RT3 / RT4 / RT5) は経路を withdraw せず、session は NOTIFICATION を送らずに閉じます。相手 (helper) は TCP が閉じたのを見て、この node の経路を stale として Restart Time (LLGR 有効時はさらに LLGR stale timer) の間保ち、転送にも使い続けます。crash でも TCP が閉じるので同じです。graceful restart を交換していない session には、今までどおり NOTIFICATION (Cease) を送ります。
 - **起動**: 前回の map が残っていれば、OPEN の Restart State bit と各 family の Forwarding State bit を立てます。GoBGP は、全 neighbor から End-of-RIB を受けるまで (または `restart_time_sec` まで) この node の経路の広告を待ち (selection deferral)、その後で経路と End-of-RIB を送ります。相手は、受け直さなかった stale の経路をそこで消します。
   - `endpoint_behavior` に plugin の codepoint を書いた binding の経路は、plugin が SID を宣言し直し、その SID の endpoint slot に XDP program が入った後に BGP に入ります。登録済みの XDP plugin は起動の初めに load し直し ([persistence.md](persistence.md#plugin-登録))、plugin は neighbor を足す前に復元して最初の宣言を最大 5 秒待つので、この経路は End-of-RIB より先に BGP に入ります。plugin が待ちに間に合わない場合や、XDP plugin を load し直せなかった場合は End-of-RIB が先に出ます。相手はその経路を消してから受け直し、その間その経路あての転送が止まります。
   - このため neighbor は、auto-advertise が起動時の VRF の経路 (と underlay の経路) を BGP に入れ終えてから足します。先に足すと、すぐに接続した neighbor に、それらの経路より先に End-of-RIB を送ることがあり、相手はその経路を消してから受け直します。その間、その経路あての転送が止まります。待つのは最大 5 秒で、終わらなければ warning を出して neighbor を足します (kernel の route table の読み出しが失敗し続けた場合など。そのときは上の停止が起こりえます)。EVPN の広告は従来どおり neighbor を足した後です。
   - TCP の listen (`bgp.global.listen_port`) は、neighbor をすべて足した後に始めます。それより前に届いた接続は kernel が拒否し (ECONNREFUSED)、相手は connect retry の間隔で接続し直します。先に listen すると、GoBGP はまだ足していない neighbor の接続を受けてすぐに閉じます。FRR はその後 30 秒ほど接続し直さないため、`restart_time_sec` が先に過ぎることがあります。そうなると、前回の applier がその neighbor の経路から書いた entry を、経路を受け直す直前に消してしまい、その経路あての転送が止まります。graceful restart を使わない起動でも、listen は neighbor を足した後に始めます。
-  - `passive: true` の neighbor には、再起動の後もこの node から接続しないので、session が戻るには相手が接続してくる必要があります。graceful restart の family (上の Capability にある `vpnv4`、`vpnv6`、`ipv6_unicast`) をその neighbor に設定していると、相手は helper としてこの node の再起動を待ちます。helper の中には、待つ間 (この node が伝えた Restart Time の間) は自分から接続しないものがあります。FRR 10.2.1 がこの状態で接続しないことを確かめています。FRR は待つ間 (`PEER_STATUS_NSF_WAIT`) は、passive の neighbor と同じく connect timer を止めます ([bgpd/bgp_fsm.c の `bgp_timer_set`、`case Active`](https://github.com/FRRouting/frr/blob/frr-10.2.1/bgpd/bgp_fsm.c#L358-L379))。そうした相手との session は Restart Time が過ぎるまで戻りません。`restart_time_sec` を変えずに再起動したなら、それはこの node の `restart_time_sec` が過ぎるのとほぼ同じ頃です。経路がそれより後に届くと、前回の applier がその neighbor の経路から書いた entry が先に消え、経路を受け直すまで転送が止まります。graceful restart を使うときは、そうした相手との間では `passive` をこの node ではなく相手の側に付けてください。vinberod は、graceful restart が有効なとき、そうした `passive` の neighbor ごとに、起動のたびに warning を 1 行出します。
-- **受信した経路**: 前回の applier が書いた entry は、起動時に消さずに残します。新しい session で経路が届くと同じ entry を書き直し、全 neighbor の End-of-RIB が届くか、起動が終わってから `restart_time_sec` が過ぎると、届かなかった分を消します。End-of-RIB は経路と同じ購読で届き、その前の経路を applier が書いた後に数えます。このため neighbor は、demux が購読した後に足します (GoBGP は購読の時点で受けていた End-of-RIB を、その前の経路の再送より先に渡すためです)。
+  - `passive: true` の neighbor には、再起動の後もこの node から接続しないので、session が戻るには相手が接続してくる必要があります。graceful restart の family をその neighbor に設定していると、相手は helper としてこの node の再起動を待ちます。helper の中には、待つ間 (この node が伝えた Restart Time の間) は自分から接続しないものがあります。FRR 10.2.1 がこの状態で接続しないことを確かめています。FRR は待つ間 (`PEER_STATUS_NSF_WAIT`) は、passive の neighbor と同じく connect timer を止めます ([bgpd/bgp_fsm.c の `bgp_timer_set`、`case Active`](https://github.com/FRRouting/frr/blob/frr-10.2.1/bgpd/bgp_fsm.c#L358-L379))。そうした相手との session は Restart Time が過ぎるまで戻りません。`restart_time_sec` を変えずに再起動したなら、それはこの node の `restart_time_sec` が過ぎるのとほぼ同じ頃です。経路がそれより後に届くと、前回の applier がその neighbor の経路から書いた entry が先に消え、経路を受け直すまで転送が止まります。graceful restart を使うときは、そうした相手との間では `passive` をこの node ではなく相手の側に付けてください。vinberod は、graceful restart が有効なとき、そうした `passive` の neighbor ごとに、起動のたびに warning を 1 行出します。
+- **受信した経路**: 前回の applier が書いた entry は、起動時に消さずに残します。`RestartStateMachine` が `(peer, family)` ごとに `pending` / `converged` / `llgr_stale` / `expired` の状態を追跡し、新しい session で経路が届くと同じ entry を書き直します。全 neighbor の End-of-RIB が届くか、起動が終わってから `restart_time_sec` が過ぎると、届かなかった分を依存順 (trigger → ECMP group → SR Policy、EVPN FDB → `bd_peer` → EVPN ECMP → SVI neighbour、MUP session → gate、unicast kernel route、未引き継ぎの L2/L3 service SID) で消します。End-of-RIB は経路と同じ購読で届き、その前の経路を applier が書いた後に数えます。このため neighbor は、demux が購読した後に足します (GoBGP は購読の時点で受けていた End-of-RIB を、その前の経路の再送より先に渡すためです)。
 - **helper として**: 相手が graceful restart を交換していれば、相手の再起動の間、相手の経路を stale として保ちます。この node の applier には withdraw が届かないので、entry もそのまま残ります。相手が戻って End-of-RIB を送ると、GoBGP が受け直さなかった経路を withdraw し、applier が entry を消します。FRR は既定で helper として動くので、FRR の側に設定は要りません。
   - 相手が戻るときに両側が同時に接続すると、この node から張った接続で session が確立した後に、相手からの接続も届くことがあります。GoBGP はこの接続を最大 5 秒保留し、その間に相手が閉じれば、接続の衝突 (RFC 4271 Section 6.8) とみなして session と stale の経路を保ちます。相手が閉じなければ、前の TCP が切れたことに気付かないまま相手が再起動したとみなし (RFC 4724 Section 4.2)、session を新しい接続に切り替えます。前の再起動から stale のまま残っている経路は、このとき消えます。
 
 上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。
+
+## 運用機能と観測性
+
+BGP の実運用で必要になる保護・自動化・観測の機能を control plane に組み込んでいます。
+
+- **セッション認証 (TCP-MD5 / TCP-AO)**: neighbor または peer group の `auth` (`mode: md5 | ao`) で有効にします。鍵は設定ファイルへ直書きせず、`file:` (mode `0600` を検証) または `env:` の secret 参照で読み込み、CLI 表示・ログ・`/metrics` へ生値を出力しません。
+- **組み込み BFD (RFC 5880 / 5883)**: neighbor ごとに single-hop / multi-hop BFD (`bfd.enabled`、`min_tx_ms`、`min_rx_ms`、`multiplier`) を設定できます。BFD が `down` へ遷移すると BGP session を即座に切断し、状態と障害遷移回数は `vinbero bgp bfd` と `/metrics` から確認できます。
+- **Peer group と Dynamic neighbor**: `bgp.peer_groups` で共通の peer 属性 (認証、BFD、timer、family、policy) をまとめ、`bgp.dynamic_neighbors` で指定 prefix からの着信 peer を peer group の設定で自動受け入れできます。
+- **Route policy**: `bgp.defined_sets` (prefix / neighbor / community / ext-community / as-path)、`bgp.policies`、`bgp.policy_assignments` (global または peer 単位の import / export) を設定と RPC の両方から管理できます。import policy で拒否された prefix 数は `PeerStatuses` と `/metrics` に反映されます。
+- **Unnumbered BGP (RFC 8950)**: interface の link-local IPv6 だけで自動発見する unnumbered neighbor と、IPv6 next-hop (32 byte の global + `fe80::` 形式を含む) で IPv4 unicast 経路を運ぶ Extended Next Hop Encoding に対応しています。
+- **Prometheus `/metrics`**: HTTP server の `/metrics` は独立した registry で全 BPF map・XDP/TC slot に加え、BGP HA と EVPN の指標を出力します (`vinbero_bgp_bfd_session_up`、`vinbero_bgp_bfd_session_state_info`、`vinbero_bgp_bfd_failure_transitions_total`、`vinbero_bgp_peer_prefixes_received` / `accepted` / `policy_rejected`、`vinbero_bgp_llgr_stale_paths`、`vinbero_bgp_evpn_rt5_routes`、`vinbero_bgp_evpn_rt5_pending_gw_routes`、`vinbero_bgp_evpn_irb_host_routes`、`vinbero_bgp_evpn_irb_svi_neighbors`、`vinbero_bgp_graceful_restart_active`、`vinbero_bgp_graceful_restart_phase_peers`)。各 subsystem は個別にエラー隔離され、`vinbero_scrape_success{subsystem="..."}` で健全性を報告します。
 
 ## 今後の BGP SRv6 サービス
 
@@ -548,14 +570,21 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
 ## 参照 RFC
 
 - RFC 4724 — Graceful Restart Mechanism for BGP (restarting speaker と helper、End-of-RIB、Restart State / Forwarding State bit)
+- RFC 9494 — Long-Lived Graceful Restart for BGP (Capability 71、`LLGR_STALE`、`NO_LLGR`)
 - RFC 9252 — BGP ベースの SRv6 services (L3VPN service SID と transposition、§6 EVPN と Local Bias、§8 steering)
 - RFC 9256 — SR Policy アーキテクチャ (candidate path、§2.9 active 選定、protocol-origin)
+- RFC 9800 — Compressed SRv6 Segment List Encoding (NEXT-C-SID / REPLACE-C-SID)
 - RFC 9830 — Advertising SR Policies in BGP (SAFI 73 NLRI、Tunnel Encap、Segment Type B)
 - RFC 9012 — Tunnel Encapsulation 属性 (§4.3 Color Extended Community)
 - RFC 8986 — SRv6 Network Programming (End / End.DT4 / End.DT6 / End.DT2U / End.DT2M / H.Encaps)
 - RFC 9831 — SR Policy の segment type 拡張 (Type C〜K、現状は範囲外)
-- RFC 7432 — BGP MPLS-Based Ethernet VPN (EVPN の route type RT2/RT3/RT4)
+- RFC 7432 — BGP MPLS-Based Ethernet VPN (EVPN の route type RT1/RT2/RT3/RT4)
 - RFC 8584 — EVPN の default DF election (ordinal modulo)
+- RFC 9135 — Integrated Routing and Bridging in EVPN (Symmetric / Asymmetric IRB、Dual-TLV RT2、ARP/ND suppression)
+- RFC 9136 — IP Prefix Advertisement in EVPN (RT5 Interface-less と GW-IP overlay)
+- RFC 8950 — Advertising IPv4 Network Layer Reachability Information (NLRI) with an IPv6 Next Hop
+- RFC 5880 / RFC 5883 — Bidirectional Forwarding Detection (single-hop / multi-hop BFD)
+- RFC 5925 — The TCP Authentication Option (TCP-AO)
 - RFC 9433 — SRv6 Mobile User Plane (End.M.GTP4.E / End.DT4 / Args.Mob.Session ほかの GTP behavior、§6.6 の IPv4 source address embed)
 - draft-mpmz-bess-mup-safi — BGP MUP SAFI (85) による MUP route (ISD/DSD/T1ST/T2ST) のシグナリング
 - draft-ietf-dmm-srv6-mobile-uplane 系 — SRv6 MUP のアーキテクチャ
