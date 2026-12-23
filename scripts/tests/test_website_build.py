@@ -609,37 +609,62 @@ const site = 'https://example.org/Vinbero/';
 const files = {
     'commits.json': {[sha]: 'k1', [twin]: 'k1', [other]: 'k2'},
     'versions.json': [{version: 'main'}, {version: 'v0.1.0', archive: true, commit: other, catalogue: 'k2'}],
-    'history/catalogue-k1.json': {books: {ja: {'intro.html': ['Home', 'docs/ja/README.md', 'x']},
+    'history/catalogue-k1.json': {books: {ja: {'intro.html': ['Home', 'docs/ja/README.md', 'x'],
+                                               'vrf.html': ['VRF', 'docs/design/ja/vrf.md', 'v']},
                                          en: {'intro.html': ['Home', 'docs/en/README.md', 'y']}}},
     'history/catalogue-k2.json': {books: {ja: {'intro.html': ['Home', 'docs/ja/README.md', 'x']}}},
-    'history/ja.json': {}, 'history/en.json': {},
+    'history/ja.json': {styles: []}, 'history/en.json': {styles: []}, 'history/v.json': '<h1>VRF</h1>', 'history/x.json': '<h1>Home</h1>',
     'ja/404.html': 'ja 404', 'en/404.html': 'en 404',
 };
+// The events of opening href: redirects, documents written, and for a page
+// that the reader shows, its title, language and the article it fetched.
+// The fake DOM stops the reader when it starts to build the page.
 async function open(href) {
     const events = [];
     const location = new URL(href);
     location.replace = url => events.push('replace ' + url);
+    const history = {replaceState: (state, title, url) => events.push('url ' + url)};
     const document = {
         currentScript: {dataset: {root: '/Vinbero/'}},
+        documentElement: {},
         open: () => {}, close: () => {},
         write: text => events.push('write ' + text),
-        getElementById: () => null,
+        createElement: () => { throw new Error('page shown'); },
+        getElementById: id => id === 'body-container' ? {} : null,
     };
-    const fetch = async url => {
+    const fetch = async (url, options) => {
         const name = String(url).startsWith(site) ? String(url).slice(site.length) : null;
+        if (/^history\/[a-z]\.json$/.test(name)) events.push('article ' + name);
+        // Each deployment changes these: a cached copy would be stale.
+        if (/^(commits|versions|history\/(ja|en))\.json$/.test(name) && options?.cache !== 'no-cache') {
+            events.push('cached ' + name);
+        }
         const body = files[name];
         return {ok: body !== undefined, json: async () => body, text: async () => body};
     };
     require('node:vm').runInNewContext(script, {
-        document, location, fetch, URL, console: {error: (...args) => events.push('error ' + args)},
+        document, location, history, fetch, URL,
+        console: {error: (message, error) => { if (error.message !== 'page shown') events.push('error ' + error); }},
     });
     await wait(20);
+    if (document.title) events.push(document.title + ' ' + document.documentElement.lang);
     return events;
 }
 (async () => {
+    // A page of a full permalink or of an archived release opens.
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/vrf.html#h'),
+                     ['article history/v.json', 'VRF · aaaaaaaaaaaa · Vinbero ja']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/'), ['article history/x.json', 'Home · aaaaaaaaaaaa · Vinbero ja']);
+    // As on Pages, a name without .html finds the page, shown at its .html URL.
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/vrf?x=1#h'),
+                     ['url ' + site + 'commit/' + sha + '/ja/vrf.html?x=1#h', 'article history/v.json',
+                      'VRF · aaaaaaaaaaaa · Vinbero ja']);
+    assert.deepEqual(await open(site + 'v0.1.0/ja/index.html'), ['article history/x.json', 'Home · v0.1.0 · Vinbero ja']);
     // A short hash moves to the full permalink and keeps the rest of the URL.
     assert.deepEqual(await open(site + 'commit/abccccc/ja/vrf.html?x=1#h'),
                      ['replace ' + site + 'commit/' + other + '/ja/vrf.html?x=1#h']);
+    assert.deepEqual(await open(site + 'commit/%61bccccc/ja/vrf.html'),
+                     ['replace ' + site + 'commit/' + other + '/ja/vrf.html']);
     // An ambiguous, unknown or too short hash is not found.
     assert.deepEqual(await open(site + 'commit/aaaaaaa/ja/vrf.html'), ['write ja 404']);
     assert.deepEqual(await open(site + 'commit/' + 'f'.repeat(40) + '/en/vrf.html'), ['write en 404']);
@@ -655,6 +680,7 @@ async function open(href) {
     assert.deepEqual(await open(site + 'commit/' + other + '/en/'), ['write en 404']);
     assert.deepEqual(await open(site + 'commit/' + sha + '/de/'), ['write ja 404']);
     assert.deepEqual(await open(site + 'en/missing.html'), ['write en 404']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/design/en/vrf.html'), ['write ja 404']);
     assert.deepEqual(await open('https://example.org/elsewhere/en/'), ['write ja 404']);
 })().catch(error => { console.log(error); process.exit(1); });
 """], input=script, text=True, check=True)

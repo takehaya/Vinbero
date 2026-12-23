@@ -31,7 +31,7 @@
     // The book's own 404 page, in the language the path names, shown at
     // this URL as if Pages had served it.
     async function notFound() {
-        const lang = /(^|\/)en(\/|$)/.test(route) ? 'en' : 'ja';
+        const lang = /^(?:(?:commit|v\d[^/]*)\/(?:[^/]+\/)?)?en(\/|$)/.test(route) ? 'en' : 'ja';
         const response = await fetch(new URL(lang + '/404.html', site));
         if (!response.ok) throw new Error('Missing 404 page');
         const page = await response.text();
@@ -60,8 +60,9 @@
         const [, ref, rest = ''] = route.match(/^(commit\/[0-9a-f]{7,40}|v\d+\.\d+\.\d+)(?:\/(.*))?$/) || [];
         const [, lang, name = ''] = rest.match(/^(ja|en)(?:\/(.*))?$/) || [];
         if (!ref || (!lang && rest !== '' && rest !== 'index.html')) return notFound();
-        // Fetch the layout of the book while the revision is looked up.
-        const layoutData = lang ? get(new URL('history/' + lang + '.json', site)) : null;
+        // Fetch the layout of the book while the revision is looked up. It
+        // names the scripts of the current books, which change with them.
+        const layoutData = lang ? get(new URL('history/' + lang + '.json', site), fresh) : null;
         layoutData?.catch(() => {});
         const found = await revision(ref);
         if (!found) return notFound();
@@ -69,8 +70,8 @@
         original = github + 'tree/' + commit;
         if (ref.startsWith('commit/') && ref !== 'commit/' + commit) {
             // A short hash: the same URL under the full hash.
-            const from = new URL(ref, site).href;
-            return location.replace(new URL('commit/' + commit, site).href + location.href.slice(from.length));
+            const path = location.pathname.slice(site.pathname.length).replace(/^commit\/[^/]*/, 'commit/' + commit);
+            return location.replace(new URL(path, site).href + location.search + location.hash);
         }
         const versionRoot = new URL(ref + '/', site);
         const {books, parts, diagrams, figures, translations} =
@@ -80,9 +81,16 @@
             const first = Object.hasOwn(books, 'en') ? 'en' : Object.keys(books)[0];
             return location.replace(new URL(first + '/', versionRoot).href + location.search + location.hash);
         }
-        const page = name === '' || name === 'index.html' ? 'intro.html' : name;
         const pages = books[lang];
-        if (!pages || !Object.hasOwn(pages, page)) return notFound();
+        if (!pages) return notFound();
+        let page = name === '' || name === 'index.html' ? 'intro.html' : name;
+        if (!Object.hasOwn(pages, page) && Object.hasOwn(pages, page + '.html')) {
+            // Pages serves a file for its name without .html: show the same URL
+            // as the books do, so that the switches find the page.
+            page += '.html';
+            history.replaceState(null, '', new URL(page, new URL(lang + '/', versionRoot)).href + location.search + location.hash);
+        }
+        if (!Object.hasOwn(pages, page)) return notFound();
         const [title, source, digest] = pages[page];
         if (digest) original = github + 'blob/' + commit + '/' + source;
         const html = document.documentElement;
