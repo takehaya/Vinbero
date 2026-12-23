@@ -51,6 +51,7 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	// selection lands in the data plane.
 	if len(lists) > 0 {
 		cand.SegmentList = lists[0].Segments
+		cand.SegmentMeta = lists[0].SegmentMeta
 	}
 	return &bgp.SRPolicy{
 		Color:      nlri.Color,
@@ -158,23 +159,28 @@ func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bg
 			if !ok {
 				continue
 			}
-			segments, ok := decodeSegmentList(v)
+			segments, meta, ok := decodeSegmentList(v)
 			if !ok {
 				continue
 			}
 			lists = append(lists, bgp.WeightedSegmentList{
-				Segments: segments,
-				Weight:   weight,
+				Segments:    segments,
+				SegmentMeta: meta,
+				Weight:      weight,
 			})
 		}
 	}
 	return preference, lists
 }
 
-// decodeSegmentList extracts one Segment List's transport SIDs. ok is false
-// when the list cannot be used as written.
-func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) ([]netip.Addr, bool) {
+// decodeSegmentList extracts one Segment List's transport SIDs and optional
+// per-segment SRv6 Endpoint Behavior and SID Structure metadata. ok is false
+// when the list cannot be used as written. When no segment carries metadata,
+// the returned metadata slice is nil.
+func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) ([]netip.Addr, []bgp.SRPolicySegmentMeta, bool) {
 	var segments []netip.Addr
+	var metas []bgp.SRPolicySegmentMeta
+	hasMeta := false
 	for _, seg := range v.Segments {
 		b, ok := seg.(*gobgppkt.SegmentTypeB)
 		if !ok {
@@ -185,17 +191,40 @@ func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) ([]netip.Addr
 		// SID makes this whole list unusable -- dropping just that SID
 		// would steer along a path the advertiser never described.
 		if !ok || !addr.Is6() {
-			return nil, false
+			return nil, nil, false
 		}
 		segments = append(segments, addr)
+		meta := decodeSegmentTypeBMeta(b)
+		if !meta.IsZero() {
+			hasMeta = true
+		}
+		metas = append(metas, meta)
 	}
 	// A list that named no usable segment carries no path; treating it as
 	// an empty-but-valid list would install a policy that encapsulates to
 	// nothing.
 	if len(segments) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
-	return segments, true
+	if !hasMeta {
+		metas = nil
+	}
+	return segments, metas, true
+}
+
+func decodeSegmentTypeBMeta(b *gobgppkt.SegmentTypeB) bgp.SRPolicySegmentMeta {
+	if b.SRv6EBS == nil {
+		return bgp.SRPolicySegmentMeta{}
+	}
+	return bgp.SRPolicySegmentMeta{
+		EndpointBehavior: uint16(b.SRv6EBS.Behavior),
+		Structure: bgp.SIDStructure{
+			LocatorBlockLen: b.SRv6EBS.BlockLen,
+			LocatorNodeLen:  b.SRv6EBS.NodeLen,
+			FunctionLen:     b.SRv6EBS.FuncLen,
+			ArgumentLen:     b.SRv6EBS.ArgLen,
+		},
+	}
 }
 
 // segmentListWeight reads a list's share. ok is false when the list must not

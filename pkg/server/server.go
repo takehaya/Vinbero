@@ -35,6 +35,7 @@ type Server struct {
 	plugins      *PluginServer
 	resMgr       *netresource.ResourceManager
 	fdbWatcher   *netlinkwatch.FDBWatcher
+	neighWatcher *netlinkwatch.NeighWatcher
 	locatorMgr   *locator.Manager
 	vrfBgpMgr    *vrfbgp.Manager
 	advertiser   bgp.RouteAdvertiser
@@ -210,6 +211,11 @@ func (s *Server) SetProber(source ProberStatusSource, intervalMs, multiplier uin
 	s.proberSrc = source
 	s.proberIntervalMs = intervalMs
 	s.proberMultiplier = multiplier
+}
+
+// SetNeighWatcher hands the server the IRB SVI neighbor watcher. Call before Setup.
+func (s *Server) SetNeighWatcher(w *netlinkwatch.NeighWatcher) {
+	s.neighWatcher = w
 }
 
 // SetDeviceAttacher hands the server the data-plane device attach surface.
@@ -497,6 +503,9 @@ func (s *Server) Setup() {
 	s.vrfBgpMgr.VRF().SetLogger(s.logger)
 	vrfServer := NewVrfServer(s.vrfBgpMgr.VRF(), s.mapOps, s.resMgr, s.mapOps, s.vrfBgpMgr, s.resMgr, s.fdbWatcher, s.evpnCoord, s.evpnReplay, vrfMu, grantLease)
 	vrfServer.SetIRBOps(s.resMgr)
+	if s.neighWatcher != nil {
+		vrfServer.SetNeighWatcher(s.neighWatcher)
+	}
 	vrfServer.SetLogger(s.logger)
 	vrfServer.SetL2CircuitPorts(s.mapOps.HeadendL2Ports)
 	if checker, ok := s.devices.(interface{ AttachedIfindex(string) (uint32, bool) }); ok {

@@ -862,6 +862,9 @@ func (c *Config) Validate() error {
 	if err := validateVrfBindings(c.BGP.VrfBindings, rdOpaqueNames); err != nil {
 		return err
 	}
+	if err := validateLocators(c.BGP.Locators); err != nil {
+		return err
+	}
 	if err := c.BGP.ValidatePeersAndAuth(); err != nil {
 		return err
 	}
@@ -885,6 +888,19 @@ func (c *Config) Validate() error {
 	}
 	return c.VRFs.Validate()
 }
+
+func validateLocators(locs []LocatorConfig) error {
+	for i, lc := range locs {
+		switch lc.Behavior {
+		case "", "classic", "usid", "replace_csid", "replace-csid":
+		default:
+			return fmt.Errorf("bgp.locators[%d] (%q): unknown behavior %q (want classic|usid|replace_csid)",
+				i, lc.Name, lc.Behavior)
+		}
+	}
+	return nil
+}
+
 func FileExists(filename string) bool {
 	_, err := os.Stat(filename)
 	return err == nil

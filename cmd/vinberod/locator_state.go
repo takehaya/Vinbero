@@ -65,14 +65,9 @@ func recordToLocator(r netresource.ManagedLocator) (locator.Locator, error) {
 	if err != nil {
 		return locator.Locator{}, fmt.Errorf("prefix: %w", err)
 	}
-	var behavior locator.Behavior
-	switch r.Behavior {
-	case "classic":
-		behavior = locator.BehaviorClassic
-	case "usid":
-		behavior = locator.BehaviorUSID
-	default:
-		return locator.Locator{}, fmt.Errorf("behavior %q: want classic or usid", r.Behavior)
+	behavior, err := locator.ParseBehavior(r.Behavior)
+	if err != nil {
+		return locator.Locator{}, fmt.Errorf("behavior %q: want classic, usid, or replace_csid", r.Behavior)
 	}
 	loc := locator.Locator{
 		Name:              r.Name,

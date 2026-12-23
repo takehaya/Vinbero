@@ -30,10 +30,11 @@ func decodeVPNRoute(p *apiutil.Path, fam bgp.Family) *bgp.VPNRoute {
 	// SID and structure come from one walk so they are guaranteed to
 	// describe the same Information Sub-TLV -- pairing the SID of one
 	// TLV with the structure of another could misclassify the encap mode.
-	if sid, st, ok := srv6ServiceSIDBytes(p.Attrs, label, gobgppkt.TLVTypeSRv6L3Service); ok {
+	if sid, st, beh, ok := srv6ServiceSID(p.Attrs, label, gobgppkt.TLVTypeSRv6L3Service); ok {
 		if addr, ok := netip.AddrFromSlice(sid); ok {
 			vr.SRv6SID = addr.String()
 			vr.SIDStructure = st
+			vr.EndpointBehavior = beh
 		}
 	}
 	vr.PrefixSIDSubSubTLVs = decodePrefixSIDSubSubTLVs(p.Attrs, label, gobgppkt.TLVTypeSRv6L3Service)

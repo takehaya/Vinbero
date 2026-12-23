@@ -6,13 +6,34 @@ import (
 	"slices"
 )
 
+// ManagedSrPolicySegmentMeta is one segment's persisted SRv6 Endpoint Behavior
+// and SID Structure metadata in a ManagedSrPolicy or ManagedBgpSrPolicy.
+type ManagedSrPolicySegmentMeta struct {
+	EndpointBehavior uint16 `json:"endpoint_behavior,omitempty"`
+	BlockLen         uint8  `json:"block_len,omitempty"`
+	NodeLen          uint8  `json:"node_len,omitempty"`
+	FuncLen          uint8  `json:"func_len,omitempty"`
+	ArgLen           uint8  `json:"arg_len,omitempty"`
+}
+
+func (m *ManagedSrPolicySegmentMeta) UnmarshalJSON(data []byte) error {
+	type plain ManagedSrPolicySegmentMeta
+	var v plain
+	if err := decodeStrict(data, &v); err != nil {
+		return fmt.Errorf("segment_meta: %w (a newer vinberod may have written it)", err)
+	}
+	*m = ManagedSrPolicySegmentMeta(v)
+	return nil
+}
+
 // ManagedSrPolicy is one operator-defined local SR Policy (SrPolicyService).
 type ManagedSrPolicy struct {
-	Color      uint32   `json:"color"`
-	Endpoint   string   `json:"endpoint"`
-	Preference uint32   `json:"preference,omitempty"`
-	Segments   []string `json:"segments"`
-	Advertise  bool     `json:"advertise,omitempty"`
+	Color       uint32                       `json:"color"`
+	Endpoint    string                       `json:"endpoint"`
+	Preference  uint32                       `json:"preference,omitempty"`
+	Segments    []string                     `json:"segments"`
+	SegmentMeta []ManagedSrPolicySegmentMeta `json:"segment_meta,omitempty"`
+	Advertise   bool                         `json:"advertise,omitempty"`
 }
 
 func (p *ManagedSrPolicy) UnmarshalJSON(data []byte) error {
@@ -125,12 +146,13 @@ func (r *ManagedBgpUnicastRoute) UnmarshalJSON(data []byte) error {
 }
 
 type ManagedBgpSrPolicy struct {
-	Color         uint32   `json:"color"`
-	Endpoint      string   `json:"endpoint"`
-	Distinguisher uint32   `json:"distinguisher,omitempty"`
-	Preference    uint32   `json:"preference,omitempty"`
-	Segments      []string `json:"segments"`
-	NextHop       string   `json:"next_hop"`
+	Color         uint32                       `json:"color"`
+	Endpoint      string                       `json:"endpoint"`
+	Distinguisher uint32                       `json:"distinguisher,omitempty"`
+	Preference    uint32                       `json:"preference,omitempty"`
+	Segments      []string                     `json:"segments"`
+	SegmentMeta   []ManagedSrPolicySegmentMeta `json:"segment_meta,omitempty"`
+	NextHop       string                       `json:"next_hop"`
 }
 
 func (r *ManagedBgpSrPolicy) UnmarshalJSON(data []byte) error {
@@ -144,13 +166,18 @@ func (r *ManagedBgpSrPolicy) UnmarshalJSON(data []byte) error {
 }
 
 type ManagedBgpEvpnMac struct {
-	RD           string   `json:"rd"`
-	RouteTargets []string `json:"route_targets,omitempty"`
-	ESI          string   `json:"esi,omitempty"`
-	EthernetTag  uint32   `json:"ethernet_tag,omitempty"`
-	MAC          string   `json:"mac"`
-	SID          string   `json:"sid"`
-	NextHop      string   `json:"next_hop"`
+	RD                 string   `json:"rd"`
+	RouteTargets       []string `json:"route_targets,omitempty"`
+	ESI                string   `json:"esi,omitempty"`
+	EthernetTag        uint32   `json:"ethernet_tag,omitempty"`
+	MAC                string   `json:"mac"`
+	IPAddr             string   `json:"ip_addr,omitempty"`
+	SID                string   `json:"sid"`
+	L3SID              string   `json:"l3_sid,omitempty"`
+	L3RouteTargets     []string `json:"l3_route_targets,omitempty"`
+	RouterMAC          string   `json:"router_mac,omitempty"`
+	L3EndpointBehavior uint16   `json:"l3_endpoint_behavior,omitempty"`
+	NextHop            string   `json:"next_hop"`
 }
 
 func (r *ManagedBgpEvpnMac) UnmarshalJSON(data []byte) error {
@@ -300,6 +327,7 @@ func cloneSrPolicies(in []ManagedSrPolicy) []ManagedSrPolicy {
 	out := make([]ManagedSrPolicy, len(in))
 	for i, p := range in {
 		p.Segments = slices.Clone(p.Segments)
+		p.SegmentMeta = slices.Clone(p.SegmentMeta)
 		out[i] = p
 	}
 	return out
@@ -337,6 +365,7 @@ func cloneBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 		out.SrPolicy = make([]ManagedBgpSrPolicy, len(in.SrPolicy))
 		for i, r := range in.SrPolicy {
 			r.Segments = slices.Clone(r.Segments)
+			r.SegmentMeta = slices.Clone(r.SegmentMeta)
 			out.SrPolicy[i] = r
 		}
 	}
@@ -344,6 +373,7 @@ func cloneBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 		out.EvpnMac = make([]ManagedBgpEvpnMac, len(in.EvpnMac))
 		for i, r := range in.EvpnMac {
 			r.RouteTargets = slices.Clone(r.RouteTargets)
+			r.L3RouteTargets = slices.Clone(r.L3RouteTargets)
 			out.EvpnMac[i] = r
 		}
 	}
@@ -386,7 +416,12 @@ func normalizeBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 		return cmp.Or(cmp.Compare(a.Color, b.Color), cmp.Compare(a.Endpoint, b.Endpoint), cmp.Compare(a.Distinguisher, b.Distinguisher))
 	})
 	slices.SortFunc(c.EvpnMac, func(a, b ManagedBgpEvpnMac) int {
-		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.EthernetTag, b.EthernetTag), cmp.Compare(a.MAC, b.MAC))
+		return cmp.Or(
+			cmp.Compare(a.RD, b.RD),
+			cmp.Compare(a.EthernetTag, b.EthernetTag),
+			cmp.Compare(a.MAC, b.MAC),
+			cmp.Compare(a.IPAddr, b.IPAddr),
+		)
 	})
 	slices.SortFunc(c.EvpnImet, func(a, b ManagedBgpEvpnImet) int {
 		return cmp.Or(cmp.Compare(a.RD, b.RD), cmp.Compare(a.EthernetTag, b.EthernetTag))

@@ -260,6 +260,10 @@ func (s *VrfBgpServer) notifyEVPNBindingCommit(prev, updated vrfbgp.Binding, exi
 				s.evpn.Disable(v.Bridge.BdID)
 			}
 		}
+		// If updated is an L3 VRF referenced by one or more IRB bridge domains,
+		// refresh their Dual-TLV RT2 state so newly added/changed L3 export RTs
+		// or locators take effect immediately.
+		s.evpn.SyncIRBForL3VRF(updated.VRFName)
 	}
 	if s.evpnReplay != nil && hasNewImportRT(prev, updated, bgp.FamilyEVPN) {
 		if v, ok := s.mgr.VRF().Get(updated.VRFName); ok && v.Bridge != nil {
@@ -328,6 +332,9 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 	if err := s.applyBinding(updated, prev, existed); err != nil {
 		if created {
 			s.dropRefusedVRF(v)
+		}
+		if s.evpn != nil {
+			s.evpn.SyncIRBForL3VRF(updated.VRFName)
 		}
 		return err
 	}
@@ -561,6 +568,11 @@ func (s *VrfBgpServer) unbindSingleVRF(name string) error {
 	}
 	if err != nil {
 		return err
+	}
+	// Withdraw Dual-TLV RT2 host routes on any IRB bridge referencing this L3
+	// VRF BEFORE RemoveVRF deletes its End.DT4/End.DT6 SIDs from sid_function_map.
+	if s.evpn != nil {
+		s.evpn.SyncIRBForL3VRF(name)
 	}
 	if s.exporter != nil {
 		s.exporter.RemoveVRF(name)

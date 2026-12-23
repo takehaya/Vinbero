@@ -83,3 +83,16 @@ func (l *Locator) CSIDFormat() (CSIDFormat, bool) {
 	}
 	return LookupNextCSIDFormat(l.BlockLen, l.NodeLen, l.FunctionLen, l.ArgumentLen)
 }
+
+// ReplaceCSIDLenBits returns the REPLACE-C-SID length (node_len + function_len,
+// 16 or 32 bits) for a BehaviorReplaceCSID locator.
+func (l *Locator) ReplaceCSIDLenBits() (uint8, bool) {
+	if l.Behavior != BehaviorReplaceCSID {
+		return 0, false
+	}
+	csidLen := uint16(l.NodeLen) + uint16(l.FunctionLen)
+	if csidLen != 16 && csidLen != 32 {
+		return 0, false
+	}
+	return uint8(csidLen), true
+}

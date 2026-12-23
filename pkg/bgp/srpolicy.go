@@ -52,11 +52,24 @@ type SRPolicy struct {
 // none is signaled (RFC 9256 §2.7).
 const SRPolicyDefaultPreference = 100
 
+// SRPolicySegmentMeta carries optional RFC 9830 SRv6 Endpoint Behavior and
+// SID Structure metadata for a single segment in a Segment List.
+type SRPolicySegmentMeta struct {
+	EndpointBehavior uint16
+	Structure        SIDStructure
+}
+
+// IsZero reports whether neither behavior nor structure is set.
+func (m SRPolicySegmentMeta) IsZero() bool {
+	return m.EndpointBehavior == 0 && m.Structure.IsZero()
+}
+
 // WeightedSegmentList is one Segment List of a candidate path with the
 // share it takes (RFC 9256 §2.2).
 type WeightedSegmentList struct {
-	Segments []netip.Addr
-	Weight   uint32
+	Segments    []netip.Addr
+	SegmentMeta []SRPolicySegmentMeta
+	Weight      uint32
 }
 
 type CandidatePath struct {
@@ -65,6 +78,7 @@ type CandidatePath struct {
 	Distinguisher uint32
 	Preference    uint32
 	SegmentList   []netip.Addr
+	SegmentMeta   []SRPolicySegmentMeta
 	SegmentLists  []WeightedSegmentList
 }
 
@@ -78,8 +92,9 @@ func (c CandidatePath) Lists() []WeightedSegmentList {
 		return nil
 	}
 	return []WeightedSegmentList{{
-		Segments: c.SegmentList,
-		Weight:   SRPolicyDefaultWeight,
+		Segments:    c.SegmentList,
+		SegmentMeta: c.SegmentMeta,
+		Weight:      SRPolicyDefaultWeight,
 	}}
 }
 

@@ -34,7 +34,11 @@ func selectVPNPath(vr *bgp.VPNRoute, importAllowed bool) (*vpnPath, vpnDiagnosti
 	if vr.SRv6SID == "" {
 		return nil, vpnSIDMissing
 	}
-	path := &vpnPath{sid: vr.SRv6SID, reduced: vr.SIDStructure.IsUSID(), nh: vr.NextHop}
+	path := &vpnPath{
+		sid:     vr.SRv6SID,
+		reduced: vr.SIDStructure.Classification(vr.EndpointBehavior) == bgp.SIDClassNextCSID,
+		nh:      vr.NextHop,
+	}
 	if vr.Color == 0 {
 		return path, vpnPathOK
 	}
@@ -98,6 +102,9 @@ func compareVPNPaths(ka vpnPathKey, a *vpnPath, kb vpnPathKey, b *vpnPath) int {
 		return c
 	}
 	if c := cmp.Compare(ka.etag, kb.etag); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(ka.mac, kb.mac); c != 0 {
 		return c
 	}
 	if c := cmp.Compare(ka.source.Peer.String(), kb.source.Peer.String()); c != 0 {

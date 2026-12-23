@@ -11,14 +11,16 @@ import (
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 	"github.com/takehaya/vinbero/pkg/evpn"
 )
 
 var _ bgp.EVPNController = (*Session)(nil)
 
 // PushEVPNMac advertises a local EVPN RT2 (MAC/IP) into the BGP RIB. The
-// gobgp path UUID is recorded under the {RD, EthernetTag, MAC} key so a
-// later WithdrawEVPNMac removes that exact path.
+// gobgp path UUID is recorded under the {RD, EthernetTag, MAC, IPAddr} key so a
+// later WithdrawEVPNMac removes that exact path without clobbering sibling
+// MAC-only or dual-stack MAC+IP paths for the same MAC.
 func (s *Session) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
 	srv := s.bgpServer()
 	if srv == nil {
@@ -28,7 +30,7 @@ func (s *Session) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
 	if err != nil {
 		return err
 	}
-	return s.addAndTrack(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC))
+	return s.addAndTrack(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr))
 }
 
 // WithdrawEVPNMac removes a previously advertised RT2. Withdrawing one that
@@ -38,7 +40,7 @@ func (s *Session) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) error {
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	rk, err := s.canonicalRouteKey(evpnAdvKey(key.RD, key.EthernetTag, key.MAC))
+	rk, err := s.canonicalRouteKey(evpnAdvKey(key.RD, key.EthernetTag, key.MAC, key.IPAddr))
 	if err != nil {
 		return err
 	}
@@ -51,8 +53,8 @@ func (s *Session) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) error {
 	// Drop the tracking entry only after gobgp confirms the delete, so a
 	// failed DeletePath leaves the route still withdrawable on retry.
 	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
-		return fmt.Errorf("withdraw EVPN RT2 {rd=%s, etag=%d, mac=%s}: %w",
-			key.RD, key.EthernetTag, key.MAC, err)
+		return fmt.Errorf("withdraw EVPN RT2 {rd=%s, etag=%d, mac=%s, ip=%s}: %w",
+			key.RD, key.EthernetTag, key.MAC, key.IPAddr, err)
 	}
 	delete(s.advertised, rk)
 	delete(s.producers, rk)
@@ -62,14 +64,30 @@ func (s *Session) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) error {
 // evpnAdvKey synthesizes the advertised-path tracking key for an RT2. The
 // shared advertised map is keyed by bgp.RouteKey. The RD goes in the dedicated
 // RD field (like the VPNv4 path) rather than the Prefix, so the ':'-bearing RD
-// cannot blur the boundary with the rest of the tuple; Prefix holds only the
-// EthernetTag (digits) and the already-normalized MAC (fixed 17 chars), which
-// cannot collide across distinct tuples.
-func evpnAdvKey(rd string, etag uint32, mac string) bgp.RouteKey {
+// cannot blur the boundary with the rest of the tuple; Prefix holds the
+// EthernetTag, the normalized lowercase MAC, and (when ipAddr != "") the
+// normalized unmapped host IP separated by '/', preventing MAC-only, MAC+IPv4,
+// and MAC+IPv6 routes on the same MAC from overwriting each other's path UUIDs.
+func evpnAdvKey(rd string, etag uint32, mac, ipAddr string) bgp.RouteKey {
+	normMAC := mac
+	if hw, err := net.ParseMAC(mac); err == nil && len(hw) == 6 {
+		normMAC = hw.String()
+	}
+	if ipAddr == "" {
+		return bgp.RouteKey{
+			Family: bgp.FamilyEVPN,
+			RD:     rd,
+			Prefix: fmt.Sprintf("evpn-rt2:%d:%s", etag, normMAC),
+		}
+	}
+	normIP := ipAddr
+	if ip, err := netip.ParseAddr(ipAddr); err == nil {
+		normIP = ip.Unmap().String()
+	}
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
 		RD:     rd,
-		Prefix: fmt.Sprintf("evpn-rt2:%d:%s", etag, mac),
+		Prefix: fmt.Sprintf("evpn-rt2:%d:%s/%s", etag, normMAC, normIP),
 	}
 }
 
@@ -186,19 +204,18 @@ func encodeEVPNMulticastPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 }
 
 // encodeEVPNMacPath builds the gobgp Path for an RT2 advertisement. It is the
-// inverse of decodeEVPNMacIP: the {RD, ESI, EthernetTag, MAC} NLRI plus an
-// End.DT2U SID in the SRv6 L2 Service TLV (RFC 9252 §6.2) and the route
-// targets as extended communities; the next hop rides in MP_REACH_NLRI.
+// inverse of decodeEVPNMacIP: the {RD, ESI, EthernetTag, MAC[, IP]} NLRI plus
+// an End.DT2U SID in the SRv6 L2 Service TLV (and, when L3SRv6SID is set, an
+// End.DT4/DT6/DT46 SID in the SRv6 L3 Service TLV per RFC 9252 §6.2), route
+// targets (merged and deduplicated across RTs + L3RTs), optional Router's MAC
+// and Color extended communities, and the next hop in MP_REACH_NLRI.
 func encodeEVPNMacPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if err := evpn.ValidateESI(r.ESI); err != nil {
 		return nil, fmt.Errorf("EVPN RT2: %w", err)
 	}
 	hw, err := net.ParseMAC(r.MAC)
-	if err != nil {
-		return nil, fmt.Errorf("parse MAC %q: %w", r.MAC, err)
-	}
-	if len(hw) != 6 {
-		return nil, fmt.Errorf("EVPN RT2 MAC must be 48-bit: %s", r.MAC)
+	if err != nil || len(hw) != 6 {
+		return nil, fmt.Errorf("EVPN RT2 MAC must be 48-bit: %q", r.MAC)
 	}
 	sid, err := netip.ParseAddr(r.SRv6SID)
 	if err != nil || !sid.Is6() || sid.Is4In6() || sid.IsUnspecified() {
@@ -212,40 +229,152 @@ func encodeEVPNMacPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	nlri := gobgppkt.NewEVPNNLRI(
-		gobgppkt.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT,
-		&gobgppkt.EVPNMacIPAdvertisementRoute{
-			RD:               rd,
-			ESI:              arrayToESI(r.ESI),
-			ETag:             r.EthernetTag,
-			MacAddressLength: 48,
-			MacAddress:       hw,
-			Labels:           []uint32{0},
-		},
-	)
-
-	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0)}
-	ecs, err := parseRouteTargets(r.RTs)
+	ip, hasIP, err := parseEVPNMacIPAddr(r.IPAddr)
 	if err != nil {
 		return nil, err
+	}
+	if r.L3SRv6SID != "" && !hasIP {
+		return nil, fmt.Errorf("EVPN RT2 l3_sid requires a non-empty ip_addr (RFC 9252 §6.2)")
+	}
+
+	labels := []uint32{0}
+	if r.L3SRv6SID != "" {
+		labels = []uint32{0, 0}
+	}
+	macRoute := &gobgppkt.EVPNMacIPAdvertisementRoute{
+		RD:               rd,
+		ESI:              arrayToESI(r.ESI),
+		ETag:             r.EthernetTag,
+		MacAddressLength: 48,
+		MacAddress:       hw,
+		Labels:           labels,
+	}
+	if hasIP {
+		macRoute.IPAddressLength = uint8(ip.BitLen())
+		macRoute.IPAddress = ip
+	}
+	nlri := gobgppkt.NewEVPNNLRI(gobgppkt.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT, macRoute)
+
+	attrs, err := buildEVPNMacAttrs(r, sid, hasIP && ip.Is4(), nlri, nh)
+	if err != nil {
+		return nil, err
+	}
+	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, nil
+}
+
+func parseEVPNMacIPAddr(raw string) (netip.Addr, bool, error) {
+	if raw == "" {
+		return netip.Addr{}, false, nil
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Addr{}, false, fmt.Errorf("parse EVPN RT2 ip_addr %q: %w", raw, err)
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() {
+		return netip.Addr{}, false, fmt.Errorf("EVPN RT2 ip_addr must not be unspecified: %q", raw)
+	}
+	return ip, true, nil
+}
+
+func buildEVPNMacAttrs(
+	r bgp.EVPNRoute,
+	sid netip.Addr,
+	isV4 bool,
+	nlri *gobgppkt.EVPNNLRI,
+	nh netip.Addr,
+) ([]gobgppkt.PathAttributeInterface, error) {
+	attrs := []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0)}
+	ecs, err := mergeUniqueRouteTargets(r.RTs, r.L3RTs)
+	if err != nil {
+		return nil, err
+	}
+	if r.RouterMAC != "" {
+		rmEC, err := parseUnicastRouterMAC(r.RouterMAC)
+		if err != nil {
+			return nil, fmt.Errorf("EVPN RT2: %w", err)
+		}
+		ecs = append(ecs, rmEC)
+	}
+	if r.Color != 0 {
+		ecs = append(ecs, gobgppkt.NewColorExtended(r.Color))
 	}
 	if len(ecs) > 0 {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
 	}
-	psid, err := evpnPrefixSIDAttr(sid, evpnL2Behavior(r.EndpointBehavior, gobgppkt.END_DT2U), r.SIDStructure)
+	psid, err := buildEVPNMacPrefixSID(r, sid, isV4)
 	if err != nil {
-		return nil, fmt.Errorf("EVPN RT2: %w", err)
+		return nil, err
 	}
 	attrs = append(attrs, psid)
-
 	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(
 		gobgppkt.RF_EVPN, []gobgppkt.PathNLRI{{NLRI: nlri}}, nh)
 	if err != nil {
 		return nil, fmt.Errorf("build MP_REACH_NLRI: %w", err)
 	}
-	attrs = append(attrs, mpReach)
-	return &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Attrs: attrs}, nil
+	return append(attrs, mpReach), nil
+}
+
+func buildEVPNMacPrefixSID(r bgp.EVPNRoute, sid netip.Addr, isV4 bool) (*gobgppkt.PathAttributePrefixSID, error) {
+	l2TLV, err := buildSRv6ServiceTLV(
+		gobgppkt.TLVTypeSRv6L2Service, sid.String(), evpnL2Behavior(r.EndpointBehavior, gobgppkt.END_DT2U), r.SIDStructure, nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("EVPN RT2: %w", err)
+	}
+	if r.L3SRv6SID == "" {
+		return gobgppkt.NewPathAttributePrefixSID(l2TLV), nil
+	}
+	l3SID, err := netip.ParseAddr(r.L3SRv6SID)
+	if err != nil || !l3SID.Is6() || l3SID.Is4In6() || l3SID.IsUnspecified() ||
+		l3SID.IsLoopback() || l3SID.IsLinkLocalUnicast() || l3SID.IsMulticast() {
+		return nil, fmt.Errorf("EVPN RT2 l3_sid must be a usable IPv6 SID: %q", r.L3SRv6SID)
+	}
+	l3TLV, err := buildSRv6ServiceTLV(
+		gobgppkt.TLVTypeSRv6L3Service, l3SID.String(), evpnIPPrefixBehavior(r.L3EndpointBehavior, isV4), r.L3SIDStructure, nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("EVPN RT2 L3 TLV: %w", err)
+	}
+	return gobgppkt.NewPathAttributePrefixSID(l2TLV, l3TLV), nil
+}
+
+func mergeUniqueRouteTargets(lists ...[]string) ([]gobgppkt.ExtendedCommunityInterface, error) {
+	seen := make(map[string]struct{})
+	var ecs []gobgppkt.ExtendedCommunityInterface
+	for _, list := range lists {
+		for _, rt := range list {
+			id, err := vpnid.Parse(rt)
+			if err != nil {
+				return nil, fmt.Errorf("parse RT: %w", err)
+			}
+			canon := id.String()
+			if _, dup := seen[canon]; dup {
+				continue
+			}
+			seen[canon] = struct{}{}
+			b := id.RouteTarget()
+			ec, err := gobgppkt.ParseExtended(b[:])
+			if err != nil {
+				return nil, fmt.Errorf("parse RT %q: %w", rt, err)
+			}
+			ecs = append(ecs, ec)
+		}
+	}
+	return ecs, nil
+}
+
+func parseUnicastRouterMAC(raw string) (gobgppkt.ExtendedCommunityInterface, error) {
+	hw, err := net.ParseMAC(raw)
+	if err != nil || len(hw) != 6 || hw[0]&0x01 != 0 ||
+		(hw[0]|hw[1]|hw[2]|hw[3]|hw[4]|hw[5]) == 0 {
+		return nil, fmt.Errorf("router_mac must be a 48-bit non-zero unicast MAC: %q", raw)
+	}
+	rm := gobgppkt.NewRoutersMacExtended(hw.String())
+	if rm == nil {
+		return nil, fmt.Errorf("router_mac invalid: %q", raw)
+	}
+	return rm, nil
 }
 
 // PushEVPNEthernetSegment advertises a local EVPN RT4 (Ethernet Segment) into

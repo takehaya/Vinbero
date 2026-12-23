@@ -321,6 +321,7 @@ func (s *BgpRouteServer) advertiseOneSrPolicy(ctx context.Context, p *v1.BgpSrPo
 		Distinguisher: p.GetDistinguisher(),
 		Preference:    p.GetPreference(),
 		Segments:      slices.Clone(p.GetSegments()),
+		SegmentMeta:   segmentMetaToManaged(policy.Candidates[0].SegmentMeta),
 		NextHop:       p.GetNextHop(),
 	}
 	matchPol := func(sp netresource.ManagedBgpSrPolicy) bool {
@@ -405,7 +406,7 @@ func (s *BgpRouteServer) BgpAdvertiseEvpnMac(
 	}
 	for _, m := range req.Msg.Macs {
 		if err := s.advertiseOneEvpnMac(ctx, m); err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnMacTrigger(m.GetRd(), m.GetEthernetTag(), m.GetMac()), Reason: err.Error()})
+			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnMacTrigger(m.GetRd(), m.GetEthernetTag(), m.GetMac(), m.GetIpAddr()), Reason: err.Error()})
 			continue
 		}
 		resp.Advertised = append(resp.Advertised, m)
@@ -421,23 +422,30 @@ func (s *BgpRouteServer) advertiseOneEvpnMac(ctx context.Context, m *v1.BgpEvpnM
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	route.RD = canonicalizeRD(s.evpn, route.RD)
-	route.SIDStructure = s.evpnSIDStructure(route.SRv6SID)
+	s.populateEvpnMacSIDAttrs(&route)
 	if err := s.evpn.PushEVPNMac(ctx, route); err != nil {
 		return err
 	}
-	key := bgp.EVPNMACKey{RD: route.RD, EthernetTag: route.EthernetTag, MAC: route.MAC}
+	key := bgp.EVPNMACKey{RD: route.RD, EthernetTag: route.EthernetTag, MAC: route.MAC, IPAddr: route.IPAddr}
 	rec := netresource.ManagedBgpEvpnMac{
-		RD:           route.RD,
-		RouteTargets: slices.Clone(m.GetRouteTargets()),
-		ESI:          m.GetEsi(),
-		EthernetTag:  route.EthernetTag,
-		MAC:          route.MAC,
-		SID:          route.SRv6SID,
-		NextHop:      route.NextHop,
+		RD:                 route.RD,
+		RouteTargets:       slices.Clone(m.GetRouteTargets()),
+		ESI:                m.GetEsi(),
+		EthernetTag:        route.EthernetTag,
+		MAC:                route.MAC,
+		IPAddr:             route.IPAddr,
+		SID:                route.SRv6SID,
+		L3SID:              route.L3SRv6SID,
+		L3RouteTargets:     slices.Clone(m.GetL3RouteTargets()),
+		RouterMAC:          route.RouterMAC,
+		L3EndpointBehavior: uint16(m.GetL3EndpointBehavior()),
+		NextHop:            route.NextHop,
 	}
 	matchMac := func(em netresource.ManagedBgpEvpnMac) bool {
 		hw, err := net.ParseMAC(em.MAC)
-		return err == nil && canonicalizeRD(s.evpn, em.RD) == key.RD && em.EthernetTag == key.EthernetTag && hw.String() == key.MAC
+		return err == nil && canonicalizeRD(s.evpn, em.RD) == key.RD &&
+			em.EthernetTag == key.EthernetTag && hw.String() == key.MAC &&
+			canonicalUnmappedAddr(em.IPAddr) == key.IPAddr
 	}
 	if prev, hadPrev, err := persistBgpUpsert(s.persist, s.persist.evpnMac, key, rec, &s.persist.unrestored.EvpnMac, matchMac); err != nil {
 		if rbErr := s.rollbackEvpnMac(ctx, key, prev, hadPrev); rbErr != nil {
@@ -461,7 +469,7 @@ func (s *BgpRouteServer) BgpWithdrawEvpnMac(
 	}
 	for _, k := range req.Msg.Keys {
 		if err := s.withdrawOneEvpnMac(ctx, k); err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnMacTrigger(k.GetRd(), k.GetEthernetTag(), k.GetMac()), Reason: err.Error()})
+			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: evpnMacTrigger(k.GetRd(), k.GetEthernetTag(), k.GetMac(), k.GetIpAddr()), Reason: err.Error()})
 			continue
 		}
 		resp.Withdrawn = append(resp.Withdrawn, k)
@@ -474,12 +482,23 @@ func (s *BgpRouteServer) withdrawOneEvpnMac(ctx context.Context, k *v1.BgpEvpnMa
 	if err != nil {
 		return fmt.Errorf("invalid MAC: %v", err)
 	}
+	ipAddr, err := parseOptionalEvpnMacIP(k.GetIpAddr())
+	if err != nil {
+		return err
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	key := bgp.EVPNMACKey{RD: canonicalizeRD(s.evpn, k.GetRd()), EthernetTag: k.GetEthernetTag(), MAC: hw.String()}
+	key := bgp.EVPNMACKey{
+		RD:          canonicalizeRD(s.evpn, k.GetRd()),
+		EthernetTag: k.GetEthernetTag(),
+		MAC:         hw.String(),
+		IPAddr:      ipAddr,
+	}
 	matchMac := func(em netresource.ManagedBgpEvpnMac) bool {
 		mhw, err := net.ParseMAC(em.MAC)
-		return err == nil && canonicalizeRD(s.evpn, em.RD) == key.RD && em.EthernetTag == key.EthernetTag && mhw.String() == key.MAC
+		return err == nil && canonicalizeRD(s.evpn, em.RD) == key.RD &&
+			em.EthernetTag == key.EthernetTag && mhw.String() == key.MAC &&
+			canonicalUnmappedAddr(em.IPAddr) == key.IPAddr
 	}
 	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.evpnMac, key, &s.persist.unrestored.EvpnMac, matchMac)
 	if err != nil {
@@ -521,14 +540,16 @@ func (s *BgpRouteServer) advertiseOneEvpnImet(ctx context.Context, m *v1.BgpEvpn
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	rd := canonicalizeRD(s.evpn, m.GetRd())
+	st, beh := s.evpnL2SIDAttrs(m.GetSid(), bgp.BehaviorEndDT2MReplaceCSID)
 	route := bgp.EVPNRoute{
-		Type:         bgp.EVPNRouteTypeInclusiveMulticast,
-		RD:           rd,
-		RTs:          m.GetRouteTargets(),
-		EthernetTag:  m.GetEthernetTag(),
-		SRv6SID:      m.GetSid(),
-		SIDStructure: s.evpnSIDStructure(m.GetSid()),
-		NextHop:      m.GetNextHop(),
+		Type:             bgp.EVPNRouteTypeInclusiveMulticast,
+		RD:               rd,
+		RTs:              m.GetRouteTargets(),
+		EthernetTag:      m.GetEthernetTag(),
+		SRv6SID:          m.GetSid(),
+		SIDStructure:     st,
+		EndpointBehavior: beh,
+		NextHop:          m.GetNextHop(),
 	}
 	if err := s.evpn.PushEVPNInclusiveMulticast(ctx, route); err != nil {
 		return err
@@ -596,7 +617,10 @@ func (s *BgpRouteServer) withdrawOneEvpnImet(ctx context.Context, k *v1.BgpEvpnI
 	return nil
 }
 
-func evpnMacTrigger(rd string, etag uint32, mac string) string {
+func evpnMacTrigger(rd string, etag uint32, mac, ipAddr string) string {
+	if ipAddr != "" {
+		return fmt.Sprintf("rd=%s etag=%d mac=%s ip=%s", rd, etag, mac, ipAddr)
+	}
 	return fmt.Sprintf("rd=%s etag=%d mac=%s", rd, etag, mac)
 }
 
@@ -744,16 +768,18 @@ func (s *BgpRouteServer) advertiseOneEvpnAd(ctx context.Context, m *v1.BgpEvpnAd
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	rd := canonicalizeRD(s.evpn, m.GetRd())
+	st, beh := s.evpnL2SIDAttrs(m.GetSid(), bgp.BehaviorEndDT2UReplaceCSID)
 	route := bgp.EVPNRoute{
-		Type:         bgp.EVPNRouteTypeEthernetAD,
-		RD:           rd,
-		RTs:          m.GetRouteTargets(),
-		ESI:          esi,
-		EthernetTag:  m.GetEthernetTag(),
-		SRv6SID:      m.GetSid(),
-		SIDStructure: s.evpnSIDStructure(m.GetSid()),
-		NextHop:      m.GetNextHop(),
-		SingleActive: m.GetSingleActive(),
+		Type:             bgp.EVPNRouteTypeEthernetAD,
+		RD:               rd,
+		RTs:              m.GetRouteTargets(),
+		ESI:              esi,
+		EthernetTag:      m.GetEthernetTag(),
+		SRv6SID:          m.GetSid(),
+		SIDStructure:     st,
+		EndpointBehavior: beh,
+		NextHop:          m.GetNextHop(),
+		SingleActive:     m.GetSingleActive(),
 	}
 	if err := s.evpn.PushEVPNEthernetAD(ctx, route); err != nil {
 		return err
@@ -833,15 +859,49 @@ func evpnAdTrigger(rd, esi string, etag uint32) string {
 	return fmt.Sprintf("rd=%s esi=%s etag=%d", rd, esi, etag)
 }
 
-// evpnSIDStructure returns the SID Structure an EVPN route advertises for
-// sid: the lengths of the registered locator it belongs to, zero when there
-// is none. A receiver takes the advertising PE's outer source from the
-// locator length in it, and assumes /48 without one. End.DT2U and End.DT2M
-// carry no argument, so ArgumentLen is 0 as for End.DT4 / End.DT6.
-func (s *BgpRouteServer) evpnSIDStructure(sid string) bgp.SIDStructure {
-	st := sidStructureFromLocators(sid, s.locators)
-	st.ArgumentLen = 0
-	return st
+// evpnL2SIDAttrs returns the SID Structure and optional REPLACE-C-SID endpoint
+// behavior for an EVPN L2 route's service SID. A receiver takes the
+// advertising PE's outer source from the locator length in the structure, and
+// assumes /48 without one. End.DT2U and End.DT2M carry no argument, so
+// ArgumentLen is 0 as for End.DT4 / End.DT6.
+func (s *BgpRouteServer) evpnL2SIDAttrs(sid string, replaceBehavior uint16) (bgp.SIDStructure, uint16) {
+	loc, ok := locatorOfSIDString(sid, s.locators)
+	if !ok {
+		return bgp.SIDStructure{}, 0
+	}
+	st := bgp.SIDStructure{
+		LocatorBlockLen: loc.BlockLen,
+		LocatorNodeLen:  loc.NodeLen,
+		FunctionLen:     loc.FunctionLen,
+	}
+	if loc.Behavior == locator.BehaviorReplaceCSID {
+		return st, replaceBehavior
+	}
+	return st, 0
+}
+
+func (s *BgpRouteServer) populateEvpnMacSIDAttrs(route *bgp.EVPNRoute) {
+	route.SIDStructure, route.EndpointBehavior = s.evpnL2SIDAttrs(route.SRv6SID, bgp.BehaviorEndDT2UReplaceCSID)
+	if route.L3SRv6SID == "" {
+		return
+	}
+	loc, ok := locatorOfSIDString(route.L3SRv6SID, s.locators)
+	if !ok {
+		return
+	}
+	route.L3SIDStructure = bgp.SIDStructure{
+		LocatorBlockLen: loc.BlockLen,
+		LocatorNodeLen:  loc.NodeLen,
+		FunctionLen:     loc.FunctionLen,
+	}
+	if route.L3EndpointBehavior != 0 || loc.Behavior != locator.BehaviorReplaceCSID {
+		return
+	}
+	if ip, err := netip.ParseAddr(route.IPAddr); err == nil && ip.Unmap().Is4() {
+		route.L3EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
+		return
+	}
+	route.L3EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
 }
 
 func (s *BgpRouteServer) BgpAdvertiseEvpnPrefix(
@@ -895,7 +955,7 @@ func (s *BgpRouteServer) advertiseOneEvpnPrefix(ctx context.Context, p *v1.BgpEv
 		NextHop:          route.NextHop,
 		Color:            route.Color,
 		RouterMAC:        route.RouterMAC,
-		EndpointBehavior: route.L3EndpointBehavior,
+		EndpointBehavior: uint16(p.GetEndpointBehavior()),
 	}
 	matchPrefix := func(ep netresource.ManagedBgpEvpnPrefix) bool {
 		return canonicalizeRD(s.evpn, ep.RD) == key.RD && ep.EthernetTag == key.EthernetTag && canonicalPrefix(ep.Prefix) == key.Prefix
@@ -965,9 +1025,20 @@ func evpnPrefixTrigger(rd string, etag uint32, prefix string) string {
 }
 
 func protoToAdvertiseEvpnMac(m *v1.BgpEvpnMac) (bgp.EVPNRoute, error) {
-	return advertiseEvpnMacFromFields(m.GetRd(), m.GetRouteTargets(), m.GetEsi(), m.GetEthernetTag(), m.GetMac(), m.GetSid(), m.GetNextHop())
+	if m.GetL3EndpointBehavior() > 0xFFFF {
+		return bgp.EVPNRoute{}, fmt.Errorf("l3_endpoint_behavior %d out of uint16 range", m.GetL3EndpointBehavior())
+	}
+	return advertiseEvpnMacFromFields(
+		m.GetRd(), m.GetRouteTargets(), m.GetEsi(), m.GetEthernetTag(),
+		m.GetMac(), m.GetIpAddr(), m.GetSid(), m.GetL3Sid(),
+		m.GetL3RouteTargets(), m.GetRouterMac(), uint16(m.GetL3EndpointBehavior()), m.GetNextHop(),
+	)
 }
 
 func protoToAdvertiseSRPolicy(p *v1.BgpSrPolicy) (bgp.SRPolicy, error) {
-	return advertiseSRPolicyFromFields(p.GetColor(), p.GetEndpoint(), p.GetDistinguisher(), p.GetPreference(), p.GetSegments(), p.GetNextHop())
+	meta, err := protoToSegmentMeta(p.GetSegmentMeta(), len(p.GetSegments()))
+	if err != nil {
+		return bgp.SRPolicy{}, err
+	}
+	return advertiseSRPolicyFromFields(p.GetColor(), p.GetEndpoint(), p.GetDistinguisher(), p.GetPreference(), p.GetSegments(), meta, p.GetNextHop())
 }

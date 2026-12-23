@@ -1,10 +1,52 @@
 package server
 
 import (
+	"net"
+	"net/netip"
+
+	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
 )
+
+// EvpnIRBHook configures or clears Symmetric EVPN IRB Dual-TLV RT2 origination
+// for a bridge domain. *export.EVPNExporter satisfies it.
+type EvpnIRBHook interface {
+	SetBDIRB(bdID uint16, cfg *export.BDIRBExportConfig)
+	ClearBDIRB(bdID uint16)
+}
+
+// NeighRegistrar is the NeighWatcher surface driven by IRB lifecycle.
+// *netlinkwatch.NeighWatcher satisfies it; tests use a fake.
+type NeighRegistrar interface {
+	RegisterSVI(sviIfindex int, bdID uint16, ignoreIPs []netip.Addr, ignoreMAC net.HardwareAddr)
+	UnregisterSVI(sviIfindex int)
+	DumpSVI(sviIfindex int) error
+}
+
+// IRBL3SIDProvider ensures or releases L3 VRF service SIDs and export RTs for
+// Symmetric EVPN IRB Dual-TLV RT2 origination. *export.Exporter satisfies it.
+type IRBL3SIDProvider interface {
+	EnsureIRBL3SIDs(l3VRFName, fallbackLocator string) (export.L3IRBExportInfo, error)
+	ReleaseIRBL3SIDs(l3VRFName string)
+}
+
+func irbIgnoreParams(irb vrf.IRB) ([]netip.Addr, net.HardwareAddr) {
+	var ips []netip.Addr
+	if irb.AnycastIPv4 != "" {
+		if p, err := netip.ParsePrefix(irb.AnycastIPv4); err == nil {
+			ips = append(ips, p.Addr().Unmap())
+		}
+	}
+	if irb.AnycastIPv6 != "" {
+		if p, err := netip.ParsePrefix(irb.AnycastIPv6); err == nil {
+			ips = append(ips, p.Addr().Unmap())
+		}
+	}
+	hw, _ := net.ParseMAC(irb.AnycastMAC)
+	return ips, hw
+}
 
 // EvpnBridgeHook enables or disables EVPN auto-advertise (RT2 + RT3) for a
 // bridge domain as its bridge facet is attached or detached. bdID and
@@ -47,7 +89,21 @@ type EvpnCoordinator struct {
 	// replayFDB re-runs a bridge's existing kernel FDB through the RT2 path
 	// (FDBWatcher.DumpBridge), so a bridge already holding MACs advertises them.
 	replayFDB func(ifindex int) error
-	logger    *zap.Logger
+	// Optional Symmetric EVPN IRB wiring (set via SetIRB).
+	vrfMgr     *vrf.Manager
+	bindings   BindingGetter
+	l3Provider IRBL3SIDProvider
+	neigh      NeighRegistrar
+	logger     *zap.Logger
+}
+
+// SetIRB wires the VRF manager, binding registry, L3 SID provider, and SVI
+// neighbor watcher needed to synchronize Symmetric EVPN IRB Dual-TLV RT2 export.
+func (c *EvpnCoordinator) SetIRB(vrfMgr *vrf.Manager, bindings BindingGetter, l3Provider IRBL3SIDProvider, neigh NeighRegistrar) {
+	c.vrfMgr = vrfMgr
+	c.bindings = bindings
+	c.l3Provider = l3Provider
+	c.neigh = neigh
 }
 
 // NewEvpnCoordinator wires the coordinator. exporter is the EVPNExporter,
@@ -95,7 +151,9 @@ func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
 	if !enabled {
 		// Already enabled with the same advertisements: its RT2s are the
 		// MACs the exporter follows, so no FDB replay. ApplyBD has still
-		// looked each remembered MAC up in fdb_map.
+		// looked each remembered MAC up in fdb_map. Still sync IRB in case
+		// L3 VRF export state changed since the last bind.
+		c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
 		return nil
 	}
 	if err := c.replayFDB(int(br.Ifindex)); err != nil {
@@ -106,7 +164,110 @@ func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
 			zap.String("vrf", b.VRFName), zap.Uint16("bd_id", br.BdID),
 			zap.String("bridge", br.Name), zap.Error(err))
 	}
+	c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
 	return nil
+}
+
+// SyncIRBForVRF synchronizes NeighWatcher registration, L3 VRF service SIDs,
+// and EVPNExporter IRB Dual-TLV RT2 state for vrfName's bridge facet.
+// L3 SID resolution runs OUTSIDE EVPNExporter.mu (Lock Ordering DAG).
+func (c *EvpnCoordinator) SyncIRBForVRF(vrfName string) {
+	if c == nil {
+		return
+	}
+	var fallbackLoc string
+	if c.bindings != nil {
+		if b, bound := c.bindings.Get(vrfName); bound {
+			fallbackLoc = b.DefaultLocator
+		}
+	}
+	c.syncIRBForVRFWithFallback(vrfName, fallbackLoc)
+}
+
+func (c *EvpnCoordinator) syncIRBForVRFWithFallback(vrfName, fallbackLocator string) {
+	if c == nil || c.vrfMgr == nil {
+		return
+	}
+	v, ok := c.vrfMgr.Get(vrfName)
+	if !ok || v.Bridge == nil {
+		return
+	}
+	irbHook, _ := c.exporter.(EvpnIRBHook)
+	if v.IRB == nil {
+		if c.neigh != nil {
+			c.neigh.UnregisterSVI(int(v.Bridge.Ifindex))
+		}
+		if irbHook != nil {
+			irbHook.ClearBDIRB(v.Bridge.BdID)
+		}
+		return
+	}
+	if c.neigh != nil {
+		ignoreIPs, ignoreMAC := irbIgnoreParams(*v.IRB)
+		c.neigh.RegisterSVI(int(v.Bridge.Ifindex), v.Bridge.BdID, ignoreIPs, ignoreMAC)
+	}
+	var l3Info export.L3IRBExportInfo
+	if c.l3Provider != nil {
+		info, err := c.l3Provider.EnsureIRBL3SIDs(v.IRB.L3VRF, fallbackLocator)
+		if err != nil {
+			c.logger.Warn("resolve L3 VRF SIDs for EVPN IRB; continuing with L2-only RT2",
+				zap.String("vrf", vrfName), zap.String("l3_vrf", v.IRB.L3VRF), zap.Error(err))
+		} else {
+			l3Info = info
+		}
+	}
+	if irbHook != nil {
+		irbHook.SetBDIRB(v.Bridge.BdID, &export.BDIRBExportConfig{
+			L3VRFName: v.IRB.L3VRF,
+			RouterMAC: v.IRB.AnycastMAC,
+			L3Info:    l3Info,
+		})
+	}
+	if c.neigh != nil && l3Info.Ready {
+		if err := c.neigh.DumpSVI(int(v.Bridge.Ifindex)); err != nil {
+			c.logger.Warn("replay SVI neighbors for EVPN IRB Dual-TLV RT2",
+				zap.String("vrf", vrfName), zap.Uint16("bd_id", v.Bridge.BdID),
+				zap.String("bridge", v.Bridge.Name), zap.Error(err))
+		}
+	}
+}
+
+// SyncIRBForL3VRF refreshes IRB export state on every bridge VRF whose IRB
+// facet targets l3VRFName (called when l3VRFName's BGP binding changes).
+func (c *EvpnCoordinator) SyncIRBForL3VRF(l3VRFName string) {
+	if c == nil || c.vrfMgr == nil || l3VRFName == "" {
+		return
+	}
+	for _, eviName := range c.vrfMgr.IRBReferencingL3VRF(l3VRFName) {
+		c.SyncIRBForVRF(eviName)
+	}
+}
+
+// ClearIRBForVRF tears down SVI neighbor watching and Dual-TLV RT2 origination
+// for a detached IRB facet, releasing IRB-only L3 SIDs when no EVI remains on
+// prevL3VRF.
+func (c *EvpnCoordinator) ClearIRBForVRF(bdID uint16, sviIfindex int, prevL3VRF string) {
+	if c == nil {
+		return
+	}
+	if c.neigh != nil && sviIfindex > 0 {
+		c.neigh.UnregisterSVI(sviIfindex)
+	}
+	if irbHook, ok := c.exporter.(EvpnIRBHook); ok && bdID != 0 {
+		irbHook.ClearBDIRB(bdID)
+	}
+	c.ReleaseUnusedIRBL3(prevL3VRF)
+}
+
+// ReleaseUnusedIRBL3 releases IRB-only L3 SIDs for l3VRFName if no bridge VRF
+// still references it via IRB.
+func (c *EvpnCoordinator) ReleaseUnusedIRBL3(l3VRFName string) {
+	if c == nil || c.vrfMgr == nil || c.l3Provider == nil || l3VRFName == "" {
+		return
+	}
+	if len(c.vrfMgr.IRBReferencingL3VRF(l3VRFName)) == 0 {
+		c.l3Provider.ReleaseIRBL3SIDs(l3VRFName)
+	}
 }
 
 // EnableOrWarn is Enable for a caller that has no request to fail: the boot

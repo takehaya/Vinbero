@@ -72,7 +72,7 @@ func TestReprobeSRPolicyOutcomePerGroup(t *testing.T) {
 	key := policyKey{color: 100, endpoint: netip.MustParseAddr("fd00::2")}
 	other := policyKey{color: 200, endpoint: netip.MustParseAddr("fd00::2")}
 	transport := []netip.Addr{netip.MustParseAddr("fd00:ee::1"), netip.MustParseAddr("fd00:ee::2")}
-	a.srPolicy.byKey[key] = &policyState{id: 7, installed: transport}
+	a.srPolicy.byKey[key] = &policyState{id: 7, installed: transport, probeTransport: transport[:1]}
 	a.srPolicy.byKey[other] = &policyState{id: 8}
 
 	steered := func(sid, nh string) *vpnPath { k := key; return &vpnPath{sid: sid, steer: &k, nh: nh} }
