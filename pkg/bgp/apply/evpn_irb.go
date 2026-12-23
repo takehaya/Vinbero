@@ -384,10 +384,10 @@ func (a *Applier) reconcileIRBNeighForEntryLocked(fk evpnFdbKey, st evpnFdbState
 	if !ok {
 		return
 	}
-	a.reconcileIRBNeighKeyLocked(nk)
+	a.reconcileIRBNeighKeyLocked(nk, false)
 }
 
-func (a *Applier) reconcileIRBNeighKeyLocked(nk irbNeighDPKey) bool {
+func (a *Applier) reconcileIRBNeighKeyLocked(nk irbNeighDPKey, force bool) bool {
 	if a.irbNeigh == nil {
 		return true
 	}
@@ -396,7 +396,7 @@ func (a *Applier) reconcileIRBNeighKeyLocked(nk irbNeighDPKey) bool {
 	if !want {
 		return a.deleteIRBNeighLocked(nk, cur, installed)
 	}
-	if installed && cur.sviIfindex == wantIfindex && cur.mac == wantMAC {
+	if !force && installed && cur.sviIfindex == wantIfindex && cur.mac == wantMAC {
 		delete(a.evpn.irbNeighPending, nk)
 		return true
 	}
@@ -409,6 +409,12 @@ func (a *Applier) reconcileIRBNeighKeyLocked(nk irbNeighDPKey) bool {
 		a.logger.Error("install SVI permanent neighbor",
 			zap.Uint16("bd_id", nk.bdID), zap.Int("svi_ifindex", wantIfindex),
 			zap.Stringer("ip", nk.ip), zap.Error(err))
+		if force {
+			// The kernel may have flushed the SVI neighbor table (e.g. VRF
+			// re-enslave); drop the stale ledger record so retryIRBNeighborsLocked
+			// does not short-circuit on installed && same.
+			delete(a.evpn.irbNeigh, nk)
+		}
 		a.evpn.irbNeighPending[nk] = struct{}{}
 		a.evpn.writeFailed = true
 		return false
@@ -439,7 +445,7 @@ func (a *Applier) deleteIRBNeighLocked(nk irbNeighDPKey, cur irbNeighInstalled, 
 func (a *Applier) retryIRBNeighborsLocked() int {
 	failed := 0
 	for _, nk := range sortedIRBNeighKeys(a.evpn.irbNeighPending) {
-		if !a.reconcileIRBNeighKeyLocked(nk) {
+		if !a.reconcileIRBNeighKeyLocked(nk, false) {
 			failed++
 		}
 	}
@@ -448,7 +454,9 @@ func (a *Applier) retryIRBNeighborsLocked() int {
 
 // SyncIRBNeighborsForBD reconciles kernel SVI permanent neighbors for bdID
 // against the current VRF IRB suppression configuration and active remote
-// EVPN RT2 MAC+IP routes.
+// EVPN RT2 MAC+IP routes. It forces re-installation via NeighSet because SVI
+// reconfiguration (VRF master change, MAC or address update) can cause the
+// kernel to flush existing NUD_PERMANENT entries without notifying the applier.
 func (a *Applier) SyncIRBNeighborsForBD(bdID uint16) {
 	if a == nil || a.evpn == nil || bdID == 0 {
 		return
@@ -469,7 +477,7 @@ func (a *Applier) SyncIRBNeighborsForBD(bdID uint16) {
 		}
 	}
 	for _, nk := range sortedIRBNeighKeys(keys) {
-		a.reconcileIRBNeighKeyLocked(nk)
+		a.reconcileIRBNeighKeyLocked(nk, true)
 	}
 }
 

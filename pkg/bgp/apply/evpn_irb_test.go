@@ -712,3 +712,90 @@ func TestApplier_EVPNIRB_SVINeighborLifecycleAndTieBreak(t *testing.T) {
 		t.Fatalf("CleanupFIB left SVI neighbors: %+v", neighOps.entries)
 	}
 }
+
+// TestApplier_EVPNIRB_SyncReinstallsAfterKernelFlush verifies that
+// SyncIRBNeighborsForBD re-installs all remote SVI permanent neighbors even
+// when the applier ledger already records the same {ifindex, mac} — e.g. after
+// VrfIrbAttach re-enslaves the bridge to another L3 VRF and the kernel flushes
+// the SVI's neighbor table. Also verifies retry recovery when that forced
+// reinstall fails transiently.
+func TestApplier_EVPNIRB_SyncReinstallsAfterKernelFlush(t *testing.T) {
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	if _, err := vm.VRF().SetDevice("tenant-a", vrf.Device{TableID: 100, Ifindex: 40}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.VRF().SetDevice("tenant-b", vrf.Device{TableID: 101, Ifindex: 41}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.VRF().SetIRB("evi-100", vrf.IRB{
+		L3VRF: "tenant-a", AnycastMAC: "02:00:00:00:01:00",
+		AnycastIPv4: "10.10.0.1/24", Mode: vrf.IRBModeAsymmetric,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Bind(vrfbgp.Binding{
+		VRFName: "evi-100",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionImport}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	neighOps := newFakeIRBNeighOps()
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithIRBNeighOps(neighOps))
+
+	a.Apply(bgp.RouteEvent{
+		Family: bgp.FamilyEVPN,
+		Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
+		EVPN: &bgp.EVPNRoute{
+			Type: bgp.EVPNRouteTypeMACIP, RD: "65001:100",
+			RTs: []string{"65000:100"}, MAC: "02:aa:bb:cc:dd:01", IPAddr: "10.10.0.10",
+			SRv6SID: "fd00:1:1:d2::", NextHop: "fd00::1",
+		},
+	})
+	if got, ok := neighOps.get(50, "10.10.0.10"); !ok || got != "02:aa:bb:cc:dd:01" {
+		t.Fatalf("initial SVI neigh = (%q, %v), want 02:aa:bb:cc:dd:01", got, ok)
+	}
+
+	// Simulate kernel neighbor flush caused by re-attaching IRB to tenant-b.
+	if _, err := vm.VRF().SetIRB("evi-100", vrf.IRB{
+		L3VRF: "tenant-b", AnycastMAC: "02:00:00:00:01:00",
+		AnycastIPv4: "10.10.0.1/24", Mode: vrf.IRBModeAsymmetric,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	neighOps.mu.Lock()
+	clear(neighOps.entries)
+	neighOps.mu.Unlock()
+
+	a.SyncIRBNeighborsForBD(100)
+	if got, ok := neighOps.get(50, "10.10.0.10"); !ok || got != "02:aa:bb:cc:dd:01" {
+		t.Fatalf("after kernel flush + SyncIRBNeighborsForBD: SVI neigh = (%q, %v), want 02:aa:bb:cc:dd:01", got, ok)
+	}
+
+	// Simulate kernel flush + transient netlink error during forced Sync ->
+	// ReconcileTracked must NOT short-circuit and must reinstall once error clears.
+	neighOps.mu.Lock()
+	clear(neighOps.entries)
+	neighOps.setErr = errors.New("temporary netlink error")
+	neighOps.mu.Unlock()
+
+	a.SyncIRBNeighborsForBD(100)
+	if _, ok := neighOps.get(50, "10.10.0.10"); ok {
+		t.Fatal("expected failed forced sync to leave entry absent")
+	}
+	neighOps.mu.Lock()
+	neighOps.setErr = nil
+	neighOps.mu.Unlock()
+
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked after failed forced sync: %v", err)
+	}
+	if got, ok := neighOps.get(50, "10.10.0.10"); !ok || got != "02:aa:bb:cc:dd:01" {
+		t.Fatalf("after ReconcileTracked: SVI neigh = (%q, %v), want 02:aa:bb:cc:dd:01", got, ok)
+	}
+}

@@ -568,4 +568,49 @@ func TestVrfServer_IRBAsymmetricAndSuppressionLifecycle(t *testing.T) {
 	if len(neighSync.cleared) != 2 || neighSync.cleared[1].bdID != 100 || neighSync.cleared[1].sviIfindex != 60 {
 		t.Errorf("detach did not clear SVI neighbors: %+v", neighSync.cleared)
 	}
+
+	// 5. Re-attach Asymmetric IRB, then test rollback paths restore flushed SVI neighbors:
+	// (a) ConfigureIRB error during re-attach, (b) reconcile error during re-attach undo,
+	// (c) TeardownIRB error during detach rollback.
+	_, _ = vrfSrv.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-b", TableId: 101}}}))
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24", Mode: "asymmetric"},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach(asymmetric): %v", err)
+	}
+	syncBefore := len(neighSync.synced)
+	irbs.configureErr = errors.New("partial netlink failure")
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-b", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24", Mode: "asymmetric"},
+	})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("expected CodeInternal on ConfigureIRB failure, got %v", err)
+	}
+	if len(neighSync.synced) != syncBefore+1 {
+		t.Errorf("ConfigureIRB failure did not resync prev asymmetric SVI neighbors: synced=%v", neighSync.synced)
+	}
+	irbs.configureErr = nil
+
+	syncBefore = len(neighSync.synced)
+	prog.irbErr = errors.New("bpf map error")
+	if _, err := vrfSrv.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-b", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24", Mode: "asymmetric"},
+	})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("expected CodeInternal on reconcile failure, got %v", err)
+	}
+	if len(neighSync.synced) != syncBefore+1 {
+		t.Errorf("reconcile rollback undo did not resync prev asymmetric SVI neighbors: synced=%v", neighSync.synced)
+	}
+	prog.irbErr = nil
+
+	syncBefore = len(neighSync.synced)
+	irbs.teardownErr = errors.New("teardown netlink failure")
+	if _, err := vrfSrv.VrfIrbDetach(ctx, connect.NewRequest(&v1.VrfIrbDetachRequest{VrfName: "evi-100"})); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("expected CodeInternal on TeardownIRB failure, got %v", err)
+	}
+	if len(neighSync.synced) != syncBefore+1 {
+		t.Errorf("detach teardown rollback did not resync prev asymmetric SVI neighbors: synced=%v", neighSync.synced)
+	}
 }

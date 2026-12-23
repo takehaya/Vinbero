@@ -34,6 +34,7 @@ func (s *VrfServer) VrfIrbAttach(
 
 	var prevIRB *vrf.IRB
 	var bridgeName string
+	var prevBdID uint16
 	if cur, ok := s.mgr.Get(vrfName); ok {
 		if cur.IRB != nil {
 			cp := *cur.IRB
@@ -41,6 +42,7 @@ func (s *VrfServer) VrfIrbAttach(
 		}
 		if cur.Bridge != nil {
 			bridgeName = cur.Bridge.Name
+			prevBdID = cur.Bridge.BdID
 		}
 	}
 
@@ -53,10 +55,18 @@ func (s *VrfServer) VrfIrbAttach(
 		ArpNdSuppression: in.GetArpNdSuppression(),
 	}, s.irbs)
 	if err != nil {
+		// ConfigureIRB may have partially mutated and rolled back bridge
+		// master/MAC/addresses, flushing kernel SVI neighbors; restore them.
+		if prevIRB != nil && prevIRB.EffectiveArpNdSuppression() && s.irbNeigh != nil && prevBdID != 0 {
+			s.irbNeigh.SyncIRBNeighborsForBD(prevBdID)
+		}
 		return nil, mapIRBAttachError(err)
 	}
 	if bridgeName == "" && attached.Bridge != nil {
 		bridgeName = attached.Bridge.Name
+	}
+	if prevBdID == 0 && attached.Bridge != nil {
+		prevBdID = attached.Bridge.BdID
 	}
 
 	undo := func() error {
@@ -67,8 +77,13 @@ func (s *VrfServer) VrfIrbAttach(
 		if err := s.irbs.ConfigureIRB(bridgeName, prevIRB.L3VRF, prevIRB.AnycastMAC, prevIRB.AnycastIPv4, prevIRB.AnycastIPv6, vrfName, prevIRB.Mode, prevIRB.ArpNdSuppression); err != nil {
 			return err
 		}
-		_, err := s.mgr.SetIRB(vrfName, *prevIRB)
-		return err
+		if _, err := s.mgr.SetIRB(vrfName, *prevIRB); err != nil {
+			return err
+		}
+		if prevIRB.EffectiveArpNdSuppression() && s.irbNeigh != nil && prevBdID != 0 {
+			s.irbNeigh.SyncIRBNeighborsForBD(prevBdID)
+		}
+		return nil
 	}
 	if err := s.reconcileOrRollback(undo); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -156,6 +171,9 @@ func (s *VrfServer) VrfIrbDetach(
 	if err := s.irbs.TeardownIRB(bridgeName); err != nil {
 		if _, rerr := s.mgr.SetIRB(vrfName, prevIRB); rerr == nil {
 			_ = s.reconcile()
+			if prevIRB.EffectiveArpNdSuppression() && s.irbNeigh != nil {
+				s.irbNeigh.SyncIRBNeighborsForBD(v.Bridge.BdID)
+			}
 		}
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("teardown IRB on bridge %s: %w", bridgeName, err))
 	}
