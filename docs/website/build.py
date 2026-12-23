@@ -16,12 +16,13 @@ mermaid-init.js renders in the browser with the vendored Mermaid build in
 vendor/, whose checksum is in vendor/SHA256SUMS.
 
 By default only the current tree is built into build/site/. With
---all-versions, the newest release tags that contain docs/OUTLINE.md are
-also built, each from its own tree, into build/site/vX.Y.Z/. Older releases
-and commit permalinks share an on-demand article archive (history.py),
-which the site's 404.html opens. Release tags and commits whose tree has no
-docs/OUTLINE.md are left out. Every version uses the build script, CSS and
-JavaScript of this checkout.
+--all-versions, the newest MAX_VERSIONS release tags that contain
+docs/OUTLINE.md are also built, each from its own tree, into
+build/site/vX.Y.Z/. Every version uses the build script, CSS and JavaScript
+of this checkout. The site has no other copies: any other commit is a link
+to the page's source file at that commit on GitHub. The site's 404.html
+(not-found.js) sends the commit permalinks of earlier deployments, and
+releases that are no longer built, to GitHub.
 """
 from __future__ import annotations
 
@@ -39,7 +40,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-import history
 import parity
 import sitepages
 from outline import LANGS, Outline, PageEntry, check_files, has_outline, parse_outline
@@ -47,8 +47,9 @@ from outline import LANGS, Outline, PageEntry, check_files, has_outline, parse_o
 ROOT = Path(__file__).resolve().parents[2]
 REPO_URL = "https://github.com/takehaya/Vinbero"
 WEBSITE_DIR = ROOT / "docs" / "website"
-# Keep space for the shared archive as indexed release books accumulate.
+# The site's storage grows only with release books: the newest eight are built.
 MAX_VERSIONS = 8
+TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 THEME_FILES = ("custom.css", "home.css", "sidebar-fold.js", "figures.js")
 VERSIONED_ASSETS = (*THEME_FILES, "toc.js", "version-switcher.js", "mermaid-init.js", "favicon.png")
 # The site branding comes from design/ of the current tree for all releases.
@@ -662,6 +663,24 @@ def vendored_mermaid() -> Path:
     return path
 
 
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+
+def releases(root: Path) -> dict[str, str]:
+    """The release tags, newest first, each with its commit. Both annotated
+    and lightweight tags count; other refs do not."""
+    names = git(root, "tag", "--list", "v*", "--sort=-version:refname").splitlines()
+    return {name: git(root, "rev-parse", f"refs/tags/{name}^{{commit}}")
+            for name in names if TAG_RE.fullmatch(name)}
+
+
+def page_sources(outline: Outline) -> dict[str, str]:
+    """The source file of each page of a book, by its path in the book. A
+    stub page has none."""
+    return {html_path(page.staged_path): page.repo_path for page in outline.pages() if page.exists}
+
+
 def release_tags(tags: dict[str, str]) -> list[str]:
     """Build full books when the release contains a documentation outline."""
     eligible = []
@@ -672,28 +691,6 @@ def release_tags(tags: dict[str, str]) -> list[str]:
             if len(eligible) == MAX_VERSIONS:
                 break
     return eligible
-
-
-def archive_markdown(text: str, lang: str) -> str:
-    """Keep original links for resolution against the selected Git tree.
-
-    The browser restores the correct paths and numbers for that revision.
-    Avoid touching code blocks, including snippets that contain Markdown.
-    """
-    output = []
-    for kind, item in markdown_blocks(strip_language_toggle(text)):
-        if kind == "mermaid":
-            output.extend(item)
-            continue
-        line = item
-        if kind == "text":
-            figure = FIG_DEF_RE.match(line)
-            if figure and (label := re.search(r'#fig:([\w-]+)', figure[4])):
-                line = render_figure_html(figure[1], figure[2], label[1], label[1], lang)
-            else:
-                line = re.sub(r'\[-@fig:([\w-]+)\]', r'[\1](#fig-\1)', line)
-        output.append(line)
-    return "\n".join(output) + "\n"
 
 
 def extract_tree(tag: str, dest: Path) -> None:
@@ -853,7 +850,7 @@ def build_book(
     (work_dir / "theme").mkdir()
     shutil.copy2(ROOT / "design" / FAVICON, work_dir / "theme" / "favicon.png")
     (work_dir / "version-switcher.js").write_text(
-        f"const docsBook = window.archiveBook || {json.dumps(switcher_config, ensure_ascii=False)};\n"
+        f"const docsBook = {json.dumps(switcher_config, ensure_ascii=False)};\n"
         + (WEBSITE_DIR / "version-switcher.js").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
@@ -956,6 +953,7 @@ def build_version(
             "languages": list(outlines),
             "siteRoot": site_root_rel,
             "pages": sitepages.switch_targets(page_map, lang),
+            "sources": page_sources(outline),
         }
         books[lang] = build_book(
             src, outline, other, version_dir / lang, work_dir / lang,
@@ -973,7 +971,7 @@ def main() -> None:
     parser.add_argument(
         "--all-versions",
         action="store_true",
-        help="include release tags and commit permalinks from the published history",
+        help="also build the books of the newest release tags",
     )
     parser.add_argument(
         "--strict",
@@ -985,8 +983,8 @@ def main() -> None:
     site_url = os.environ.get("MDBOOK_SITE_URL", "/")
     if not site_url.endswith("/"):
         site_url += "/"
-    head = history.git(ROOT, "rev-parse", "HEAD")
-    tags = history.releases(ROOT) if args.all_versions else {}
+    head = git(ROOT, "rev-parse", "HEAD")
+    tags = releases(ROOT) if args.all_versions else {}
     site_dir = ROOT / "build" / "site"
     versions_dir = ROOT / "build" / "versions"
 
@@ -1000,6 +998,7 @@ def main() -> None:
     except (ValueError, FileNotFoundError) as exc:
         sys.exit(str(exc))
     versions = [{"version": "main", "commit": head, "label": MAIN_LABEL, "path": "", "languages": languages}]
+    sources = {lang: page_sources(parse_outline(ROOT, lang)) for lang in languages}
     shutil.copy2(vendored_mermaid(), site_dir / MERMAID)
 
     if versions_dir.exists():
@@ -1022,11 +1021,12 @@ def main() -> None:
             shutil.rmtree(tree, ignore_errors=True)
         versions.append({"version": tag, "commit": tags[tag], "label": tag, "path": f"{tag}/", "languages": languages})
 
-    versions.extend(history.build_archive(
-        ROOT, site_dir, versions_dir / "history", head, tags,
-        {v["version"] for v in versions}, args.all_versions, archive_markdown, scan_figures_in_markdown,
-        site_url,
-    ))
+    built = {v["version"] for v in versions}
+    (site_dir / "404.html").write_text(sitepages.not_found_page(
+        site_url, sources,
+        [tag for tag in tags if tag not in built],
+        (WEBSITE_DIR / "not-found.js").read_text(encoding="utf-8"),
+    ), encoding="utf-8")
     order = {name: i for i, name in enumerate(tags)}
     versions.sort(key=lambda row: order.get(row["version"], -1))
     (site_dir / "versions.json").write_text(

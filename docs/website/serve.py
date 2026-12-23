@@ -2,7 +2,7 @@
 """Serve the built site the way GitHub Pages does.
 
 A path without a file gets the site's 404.html with status 404, which is how
-commit permalinks and archived releases open; a directory without
+the permalinks of earlier deployments move to GitHub; a directory without
 index.html is not listed. python3 -m http.server does neither. The site is
 served under --prefix, which should match MDBOOK_SITE_URL of the build.
 """

@@ -191,7 +191,7 @@ sdk-archive-verify: sdk-archive build ## Verify tarball end-to-end
 ## Docs:
 # The documentation site has a Japanese book in build/site/ja/ and an English
 # book in build/site/en/, built with mdBook from docs/OUTLINE.md and
-# docs/OUTLINE.en.md. SITE_VERSIONS=1 adds releases and commit permalinks.
+# docs/OUTLINE.en.md. SITE_VERSIONS=1 adds the books of the newest releases.
 # Both modes inspect HEAD. In Docker this mounts the git directory read-only,
 # at its own path so that a linked worktree also finds it.
 .PHONY: site site-image site-local site-serve
@@ -205,7 +205,7 @@ SITE_PORT ?= 8000
 site-image: ## Build the Docker image for generating the mdBook documentation site
 	"$(DOCKER)" build --platform linux/amd64 -f docs/website/Dockerfile -t "$(SITE_IMAGE)" docs/website
 
-site: site-image ## Build the documentation site into build/site/ in Docker (SITE_VERSIONS=1 adds tags and commit history)
+site: site-image ## Build the documentation site into build/site/ in Docker (SITE_VERSIONS=1 adds release books)
 	@mkdir -p build
 	"$(DOCKER)" run --rm --network none --user "$$(id -u):$$(id -g)" \
 	  -e MDBOOK_SITE_URL \
@@ -214,7 +214,7 @@ site: site-image ## Build the documentation site into build/site/ in Docker (SIT
 	  $(if $(SITE_GIT_DIR),-v "$(SITE_GIT_DIR):$(SITE_GIT_DIR):ro") \
 	  "$(SITE_IMAGE)" python3 docs/website/build.py $(SITE_BUILD_FLAGS)
 
-site-local: ## Build the documentation site into build/site/ with a local mdbook 0.4.43 (SITE_VERSIONS=1 adds tags and commit history)
+site-local: ## Build the documentation site into build/site/ with a local mdbook 0.4.43 (SITE_VERSIONS=1 adds release books)
 	python3 docs/website/build.py $(SITE_BUILD_FLAGS)
 
 site-serve: ## Serve build/site/ like GitHub Pages (404.html for missing paths) on localhost:$(SITE_PORT), under MDBOOK_SITE_URL

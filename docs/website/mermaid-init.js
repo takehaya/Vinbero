@@ -3,8 +3,7 @@
 // build relative to this script, which the site keeps once at its root.
 // Pages without a diagram never load it. A diagram follows the mdBook
 // theme, and is drawn again when the reader picks another theme. Printing,
-// which print.html and the archive reader start by themselves, waits until
-// the diagrams are drawn.
+// which print.html starts by itself, waits until the diagrams are drawn.
 (function () {
     'use strict';
     const script = document.currentScript;

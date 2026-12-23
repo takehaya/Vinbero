@@ -32,8 +32,8 @@ jobs:
     name: Build mdBook site
     runs-on: ubuntu-24.04
     steps:
-      # Even a code-only push creates a new commit permalink. Production
-      # needs the reachable history and release tags. PRs check HEAD alone.
+      # A deploy also builds the books of the newest release tags, from
+      # their own trees, so it needs the tags. PRs check HEAD alone.
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
