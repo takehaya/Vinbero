@@ -180,7 +180,8 @@ type Applier struct {
 	// onEarlierFDBRemoved is called when EVPN FDB entries of the earlier
 	// run were removed without a route that rewrote them: by the restart
 	// sweep or its retry, or with a segment peer that went before the
-	// sweep (see SetEarlierFDBRemoved).
+	// sweep. It is also called when MACs learned behind a removed peer
+	// were removed (see SetEarlierFDBRemoved).
 	onEarlierFDBRemoved atomic.Pointer[func()]
 	// replaying is set while ReplayAndReconcile delivers its replay. The
 	// tracked pass that follows the replay reports what failed, so those
@@ -253,6 +254,12 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		a.vpnGroups.reset()
 		a.reserveTriggerGroups(dp)
 		a.retainEarlierRun(dp)
+		// The peers stay, and the MACs learned behind them. A MAC learned
+		// behind a peer that is gone goes, as in any start, before its
+		// index is given to another peer.
+		a.evpn.learnedDangling = true
+		a.removeLearnedBehind()
+		a.flushTrackedFailure(&a.evpn.writeFailed)
 	} else {
 		a.srPolicy.initGracefulRestart(a.srPolicyStore, false)
 		a.resetMUPOwned()
@@ -446,11 +453,12 @@ func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
 // SetEarlierFDBRemoved installs what the applier calls after the restart
 // sweep, the tracked pass that retries it, or the removal of a segment peer
 // before the sweep removed FDB entries the earlier run wrote for EVPN
-// routes. A MAC that moved behind a local bridge
-// port while the daemon was down was refused there for as long as such an
-// entry stood, so the caller runs the bridge FDB through the RT2 path again.
-// f must not block or call back into the applier. Install it before the
-// sweep can run.
+// routes, and after the MACs learned behind a removed peer were removed. A
+// remote entry refuses the same MAC seen on a local bridge port: a MAC that
+// moved there while the daemon was down, or since it was learned, was
+// refused for as long as such an entry stood, so the caller runs the bridge
+// FDB through the RT2 path again. f must not block or call back into the
+// applier. Install it before routes arrive.
 func (a *Applier) SetEarlierFDBRemoved(f func()) {
 	a.onEarlierFDBRemoved.Store(&f)
 }

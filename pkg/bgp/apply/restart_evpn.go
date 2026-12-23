@@ -734,6 +734,8 @@ func (a *Applier) sweepRetainedEVPNPeersLocked(
 	out.EVPNFDB += n
 	re.danglingLearnedPending = !ok
 	if !ok {
+		// No free index is taken until the removal is done (acquireEVPNPeer).
+		a.evpn.learnedDangling = true
 		out.Failed++
 		*errs = append(*errs, errors.New("EVPN dangling learned FDB sweep incomplete"))
 	}

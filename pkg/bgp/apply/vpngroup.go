@@ -892,6 +892,9 @@ func (a *Applier) ReconcileTracked() error {
 	evpnFailed = a.reconcileEVPNSource()
 	evpnFailed += a.retryEVPNRoutes()
 	evpnFailed += a.retrySweepRetainedEVPNLocked()
+	if !a.removeLearnedBehind() {
+		evpnFailed++
+	}
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 
