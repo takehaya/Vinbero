@@ -139,6 +139,7 @@ type (
 	IrbPolicy        = BpfIrbPolicy
 	BdIrbGwKey       = BpfBdIrbGwKey
 	BdIrbGwVal       = BpfBdIrbGwVal
+	SviToBdVal       = BpfSviToBdVal
 	EcmpGroupInfo    = BpfEcmpGroupInfo
 	EcmpPathKey      = BpfEcmpPathKey
 
@@ -2575,11 +2576,39 @@ func (m *MapOperations) SetIngressPolicy(enabled, defaultDeny bool, denyAction u
 	return nil
 }
 
-// ===== Symmetric EVPN IRB =====
+// ===== EVPN IRB =====
 
-// SetIrbGateways replaces bd_irb_gw_map ({bd_id, mac} -> {l3_vrf_id, svi_ifindex})
-// all-or-nothing using snapshot-and-rollback so partial failures keep the prior state.
-func (m *MapOperations) SetIrbGateways(gateways map[BdIrbGwKey]BdIrbGwVal) error {
+func deriveSviToBd(gateways map[BdIrbGwKey]BdIrbGwVal) (map[uint32]SviToBdVal, error) {
+	svis := make(map[uint32]SviToBdVal, len(gateways))
+	for k, v := range gateways {
+		if v.SviIfindex == 0 {
+			continue
+		}
+		if prev, dup := svis[v.SviIfindex]; dup && prev.BdId != k.BdId {
+			return nil, fmt.Errorf("conflicting svi_to_bd mapping for svi_ifindex %d (bd_id %d vs %d)",
+				v.SviIfindex, prev.BdId, k.BdId)
+		}
+		svis[v.SviIfindex] = SviToBdVal{BdId: k.BdId}
+	}
+	return svis, nil
+}
+
+// ListSviToBd returns all entries currently programmed in svi_to_bd_map.
+func (m *MapOperations) ListSviToBd() (map[uint32]SviToBdVal, error) {
+	out := make(map[uint32]SviToBdVal)
+	var key uint32
+	var val SviToBdVal
+	iter := m.objs.SviToBdMap.Iterate()
+	for iter.Next(&key, &val) {
+		out[key] = val
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate svi to bd map: %w", err)
+	}
+	return out, nil
+}
+
+func (m *MapOperations) listIrbGateways() (map[BdIrbGwKey]BdIrbGwVal, error) {
 	old := make(map[BdIrbGwKey]BdIrbGwVal)
 	var key BdIrbGwKey
 	var val BdIrbGwVal
@@ -2588,45 +2617,93 @@ func (m *MapOperations) SetIrbGateways(gateways map[BdIrbGwKey]BdIrbGwVal) error
 		old[key] = val
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("failed to iterate bd irb gw map: %w", err)
+		return nil, fmt.Errorf("failed to iterate bd irb gw map: %w", err)
 	}
+	return old, nil
+}
 
-	var touched []BdIrbGwKey
-	rollback := func() {
-		for _, k := range touched {
-			k := k
-			if v, had := old[k]; had {
-				v := v
-				_ = m.objs.BdIrbGwMap.Put(&k, &v)
-			} else {
-				_ = deleteMapKey(m.objs.BdIrbGwMap, &k)
-			}
+func rollbackMapDiff[K comparable, V any](m *ebpf.Map, old map[K]V, touched []K) {
+	for _, k := range touched {
+		k := k
+		if v, had := old[k]; had {
+			v := v
+			_ = m.Put(&k, &v)
+		} else {
+			_ = deleteMapKey(m, &k)
 		}
 	}
+}
 
-	for k, v := range gateways {
+func putMapDiff[K comparable, V comparable](m *ebpf.Map, old, want map[K]V, touched *[]K, label string) error {
+	for k, v := range want {
 		k, v := k, v
 		if prev, had := old[k]; had && prev == v {
 			continue
 		}
-		if err := m.objs.BdIrbGwMap.Put(&k, &v); err != nil {
-			rollback()
-			return fmt.Errorf("failed to put bd irb gw entry: %w", err)
+		if err := m.Put(&k, &v); err != nil {
+			return fmt.Errorf("failed to put %s entry: %w", label, err)
 		}
-		touched = append(touched, k)
+		*touched = append(*touched, k)
 	}
+	return nil
+}
+
+func deleteMapStale[K comparable, V any](m *ebpf.Map, old, want map[K]V, touched *[]K, label string) error {
 	for k := range old {
-		if _, keep := gateways[k]; keep {
+		if _, keep := want[k]; keep {
 			continue
 		}
 		k := k
-		if err := deleteMapKey(m.objs.BdIrbGwMap, &k); err != nil {
-			rollback()
-			return fmt.Errorf("failed to delete bd irb gw entry: %w", err)
+		if err := deleteMapKey(m, &k); err != nil {
+			return fmt.Errorf("failed to delete %s entry: %w", label, err)
 		}
-		touched = append(touched, k)
+		*touched = append(*touched, k)
 	}
-	if len(touched) > 0 {
+	return nil
+}
+
+// SetIrbGateways replaces bd_irb_gw_map and derives/reconciles svi_to_bd_map
+// all-or-nothing using snapshot-and-rollback so partial failures keep the prior state.
+func (m *MapOperations) SetIrbGateways(gateways map[BdIrbGwKey]BdIrbGwVal) error {
+	wantSvi, err := deriveSviToBd(gateways)
+	if err != nil {
+		return err
+	}
+	oldGw, err := m.listIrbGateways()
+	if err != nil {
+		return err
+	}
+	oldSvi, err := m.ListSviToBd()
+	if err != nil {
+		return err
+	}
+
+	var touchedGw []BdIrbGwKey
+	var touchedSvi []uint32
+	rollback := func() {
+		rollbackMapDiff(m.objs.BdIrbGwMap, oldGw, touchedGw)
+		rollbackMapDiff(m.objs.SviToBdMap, oldSvi, touchedSvi)
+	}
+
+	// Make-before-break across both maps: add new SVI->BD entries before
+	// exposing new gateways, and remove stale gateways before dropping old SVI->BD entries.
+	if err := putMapDiff(m.objs.SviToBdMap, oldSvi, wantSvi, &touchedSvi, "svi to bd"); err != nil {
+		rollback()
+		return err
+	}
+	if err := putMapDiff(m.objs.BdIrbGwMap, oldGw, gateways, &touchedGw, "bd irb gw"); err != nil {
+		rollback()
+		return err
+	}
+	if err := deleteMapStale(m.objs.BdIrbGwMap, oldGw, gateways, &touchedGw, "bd irb gw"); err != nil {
+		rollback()
+		return err
+	}
+	if err := deleteMapStale(m.objs.SviToBdMap, oldSvi, wantSvi, &touchedSvi, "svi to bd"); err != nil {
+		rollback()
+		return err
+	}
+	if len(touchedGw) > 0 {
 		m.resyncBumAll()
 	}
 	return nil
@@ -4585,6 +4662,7 @@ func (m *MapOperations) GetSharedReadOnlyMaps() map[string]*ebpf.Map {
 		"ingress_policy_map":  m.objs.IngressPolicyMap,
 		"irb_policy_map":      m.objs.IrbPolicyMap,
 		"bd_irb_gw_map":       m.objs.BdIrbGwMap,
+		"svi_to_bd_map":       m.objs.SviToBdMap,
 		"ecmp_group_map":      m.objs.EcmpGroupMap,
 		"ecmp_path_map":       m.objs.EcmpPathMap,
 		// Written by the userspace prober only; the data plane and plugins
@@ -4658,6 +4736,7 @@ func SharedReadOnlyMapNames() []string {
 		"ingress_policy_map",
 		"irb_policy_map",
 		"bd_irb_gw_map",
+		"svi_to_bd_map",
 		"ecmp_group_map",
 		"ecmp_path_map",
 		"ecmp_live_map",

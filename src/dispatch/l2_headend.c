@@ -73,8 +73,6 @@ static __always_inline int fdb_flood_from_ac(
 // bpf_tail_call instruction in try_l2_headend below restores delivery.
 // Root cause is not yet pinned down — verifier register-state merge / JIT
 // dispatch / per-CPU bpf_redirect_info aliasing are all suspects.
-#define L2_RESULT_NO_CIRCUIT (-1)
-#define L2_RESULT_IRB_ROUTE  (-2)
 
 static __always_inline struct headend_entry *try_bd_peer_lookup(
     struct xdp_md *ctx,
@@ -107,11 +105,13 @@ static __always_inline struct headend_entry *try_bd_peer_lookup(
         return NULL;
     }
 
-    // Symmetric IRB: unicast frame to the BD's Anycast GW MAC transitions into
-    // the L3 headend pipeline under gw->l3_vrf_id (after source MAC learning
-    // and broadcast/multicast flooding so ARP/ND still flood normally).
+    // EVPN IRB: unicast frame to the BD's Anycast GW MAC transitions into
+    // Asymmetric IRB (VRF FIB -> egress SVI -> remote L2 encap) when enabled,
+    // or Symmetric IRB (L3 headend pipeline under gw->l3_vrf_id) otherwise.
     const struct bd_irb_gw_val *gw = irb_gw_lookup(bd_id, eth->h_dest);
     if (gw) {
+        if (gw->asymmetric && gw->l3_vrf_ifindex != 0)
+            return irb_asymmetric_resolve(ctx, gw, vlan_id, out_action, out_irb_vrf_id);
         *out_irb_vrf_id = gw->l3_vrf_id;
         *out_action = L2_RESULT_IRB_ROUTE;
         return NULL;

@@ -206,8 +206,9 @@ func (c *EvpnCoordinator) syncIRBForVRFWithFallback(vrfName, fallbackLocator str
 		ignoreIPs, ignoreMAC := irbIgnoreParams(*v.IRB)
 		c.neigh.RegisterSVI(int(v.Bridge.Ifindex), v.Bridge.BdID, ignoreIPs, ignoreMAC)
 	}
+	asymmetric := v.IRB.IsAsymmetric()
 	var l3Info export.L3IRBExportInfo
-	if c.l3Provider != nil {
+	if !asymmetric && c.l3Provider != nil {
 		info, err := c.l3Provider.EnsureIRBL3SIDs(v.IRB.L3VRF, fallbackLocator)
 		if err != nil {
 			c.logger.Warn("resolve L3 VRF SIDs for EVPN IRB; continuing with L2-only RT2",
@@ -218,14 +219,15 @@ func (c *EvpnCoordinator) syncIRBForVRFWithFallback(vrfName, fallbackLocator str
 	}
 	if irbHook != nil {
 		irbHook.SetBDIRB(v.Bridge.BdID, &export.BDIRBExportConfig{
-			L3VRFName: v.IRB.L3VRF,
-			RouterMAC: v.IRB.AnycastMAC,
-			L3Info:    l3Info,
+			L3VRFName:  v.IRB.L3VRF,
+			RouterMAC:  v.IRB.AnycastMAC,
+			L3Info:     l3Info,
+			Asymmetric: asymmetric,
 		})
 	}
-	if c.neigh != nil && l3Info.Ready {
+	if c.neigh != nil && (asymmetric || l3Info.Ready) {
 		if err := c.neigh.DumpSVI(int(v.Bridge.Ifindex)); err != nil {
-			c.logger.Warn("replay SVI neighbors for EVPN IRB Dual-TLV RT2",
+			c.logger.Warn("replay SVI neighbors for EVPN IRB RT2",
 				zap.String("vrf", vrfName), zap.Uint16("bd_id", v.Bridge.BdID),
 				zap.String("bridge", v.Bridge.Name), zap.Error(err))
 		}
@@ -260,12 +262,12 @@ func (c *EvpnCoordinator) ClearIRBForVRF(bdID uint16, sviIfindex int, prevL3VRF 
 }
 
 // ReleaseUnusedIRBL3 releases IRB-only L3 SIDs for l3VRFName if no bridge VRF
-// still references it via IRB.
+// still references it via Symmetric IRB.
 func (c *EvpnCoordinator) ReleaseUnusedIRBL3(l3VRFName string) {
 	if c == nil || c.vrfMgr == nil || c.l3Provider == nil || l3VRFName == "" {
 		return
 	}
-	if len(c.vrfMgr.IRBReferencingL3VRF(l3VRFName)) == 0 {
+	if len(c.vrfMgr.SymmetricIRBReferencingL3VRF(l3VRFName)) == 0 {
 		c.l3Provider.ReleaseIRBL3SIDs(l3VRFName)
 	}
 }

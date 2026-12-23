@@ -723,3 +723,51 @@ func TestEVPNExporter_IRB_ReplaceCSIDBehaviors(t *testing.T) {
 		}
 	}
 }
+
+func TestEVPNExporter_AsymmetricL2OnlyRT2MACIP(t *testing.T) {
+	_, _, locs, sid := newTestIRBExporter(t)
+	adv := &syncEVPNAdv{}
+	evpnExp := NewEVPNExporter(adv, sid, locs, "2001:db8:ff::1", zap.NewNop())
+
+	b := vrfbgp.Binding{
+		VRFName:        "evi-100",
+		RD:             "65000:100",
+		DefaultLocator: "LOC1",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
+		},
+	}
+	if err := evpnExp.EnableBD(b, 100, 50); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	// Asymmetric mode originates L2-only RT2 MAC+IP even with L3Info.Ready == false.
+	evpnExp.SetBDIRB(100, &BDIRBExportConfig{
+		L3VRFName:  "tenant-a",
+		RouterMAC:  "02:00:00:00:01:00",
+		Asymmetric: true,
+	})
+	mac := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x10}
+	evpnExp.OnLocalNeigh(100, mac, netip.MustParseAddr("10.10.0.10"), true)
+	evpnExp.OnLocalNeigh(100, mac, netip.MustParseAddr("2001:db8:10::10"), true)
+
+	if len(adv.pushed) != 2 {
+		t.Fatalf("pushed = %d, want 2 L2-only RT2 MAC+IP routes", len(adv.pushed))
+	}
+	for _, r := range adv.pushed {
+		if r.SRv6SID == "" || r.IPAddr == "" || r.MAC != mac.String() {
+			t.Errorf("incomplete L2-only RT2 MAC+IP: %+v", r)
+		}
+		if r.L3SRv6SID != "" || len(r.L3RTs) != 0 || r.RouterMAC != "" {
+			t.Errorf("asymmetric RT2 MAC+IP must carry no L3 SID/RT/RouterMAC: %+v", r)
+		}
+	}
+
+	evpnExp.OnLocalNeigh(100, mac, netip.MustParseAddr("10.10.0.10"), false)
+	if len(adv.withdrawn) != 1 || adv.withdrawn[0].IPAddr != "10.10.0.10" {
+		t.Fatalf("withdrawn = %+v, want 10.10.0.10", adv.withdrawn)
+	}
+	evpnExp.ClearBDIRB(100)
+	if len(adv.withdrawn) != 2 {
+		t.Fatalf("withdrawn after ClearBDIRB = %d, want 2", len(adv.withdrawn))
+	}
+}

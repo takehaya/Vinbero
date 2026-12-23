@@ -7,6 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
@@ -33,6 +34,7 @@ func (s *VrfServer) VrfIrbAttach(
 
 	var prevIRB *vrf.IRB
 	var bridgeName string
+	var prevBdID uint16
 	if cur, ok := s.mgr.Get(vrfName); ok {
 		if cur.IRB != nil {
 			cp := *cur.IRB
@@ -40,20 +42,31 @@ func (s *VrfServer) VrfIrbAttach(
 		}
 		if cur.Bridge != nil {
 			bridgeName = cur.Bridge.Name
+			prevBdID = cur.Bridge.BdID
 		}
 	}
 
 	attached, err := s.mgr.AttachIRB(vrfName, vrf.IRB{
-		L3VRF:       in.GetL3Vrf(),
-		AnycastMAC:  in.GetAnycastMac(),
-		AnycastIPv4: in.GetAnycastIpv4(),
-		AnycastIPv6: in.GetAnycastIpv6(),
+		L3VRF:            in.GetL3Vrf(),
+		AnycastMAC:       in.GetAnycastMac(),
+		AnycastIPv4:      in.GetAnycastIpv4(),
+		AnycastIPv6:      in.GetAnycastIpv6(),
+		Mode:             in.GetMode(),
+		ArpNdSuppression: in.GetArpNdSuppression(),
 	}, s.irbs)
 	if err != nil {
+		// ConfigureIRB may have partially mutated and rolled back bridge
+		// master/MAC/addresses, flushing kernel SVI neighbors; restore them.
+		if prevIRB != nil && prevIRB.EffectiveArpNdSuppression() && s.irbNeigh != nil && prevBdID != 0 {
+			s.irbNeigh.SyncIRBNeighborsForBD(prevBdID)
+		}
 		return nil, mapIRBAttachError(err)
 	}
 	if bridgeName == "" && attached.Bridge != nil {
 		bridgeName = attached.Bridge.Name
+	}
+	if prevBdID == 0 && attached.Bridge != nil {
+		prevBdID = attached.Bridge.BdID
 	}
 
 	undo := func() error {
@@ -61,11 +74,16 @@ func (s *VrfServer) VrfIrbAttach(
 			s.mgr.RemoveIRB(vrfName)
 			return s.irbs.TeardownIRB(bridgeName)
 		}
-		if err := s.irbs.ConfigureIRB(bridgeName, prevIRB.L3VRF, prevIRB.AnycastMAC, prevIRB.AnycastIPv4, prevIRB.AnycastIPv6, vrfName); err != nil {
+		if err := s.irbs.ConfigureIRB(bridgeName, prevIRB.L3VRF, prevIRB.AnycastMAC, prevIRB.AnycastIPv4, prevIRB.AnycastIPv6, vrfName, prevIRB.Mode, prevIRB.ArpNdSuppression); err != nil {
 			return err
 		}
-		_, err := s.mgr.SetIRB(vrfName, *prevIRB)
-		return err
+		if _, err := s.mgr.SetIRB(vrfName, *prevIRB); err != nil {
+			return err
+		}
+		if prevIRB.EffectiveArpNdSuppression() && s.irbNeigh != nil && prevBdID != 0 {
+			s.irbNeigh.SyncIRBNeighborsForBD(prevBdID)
+		}
+		return nil
 	}
 	if err := s.reconcileOrRollback(undo); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -84,9 +102,32 @@ func (s *VrfServer) syncIRBAfterAttachLocked(vrfName string, attached vrf.VRF, p
 	}
 	if s.evpn != nil {
 		s.evpn.SyncIRBForVRF(vrfName)
-		if prevIRB != nil && attached.IRB != nil && prevIRB.L3VRF != attached.IRB.L3VRF {
-			s.evpn.ReleaseUnusedIRBL3(prevIRB.L3VRF)
+		if prevIRB != nil && attached.IRB != nil {
+			if prevIRB.L3VRF != attached.IRB.L3VRF || (!prevIRB.IsAsymmetric() && attached.IRB.IsAsymmetric()) {
+				s.evpn.ReleaseUnusedIRBL3(prevIRB.L3VRF)
+			}
 		}
+	}
+	s.syncIRBNeighborsAfterAttachLocked(vrfName, attached, prevIRB)
+}
+
+func (s *VrfServer) syncIRBNeighborsAfterAttachLocked(vrfName string, attached vrf.VRF, prevIRB *vrf.IRB) {
+	if attached.Bridge == nil || attached.IRB == nil {
+		return
+	}
+	if attached.IRB.EffectiveArpNdSuppression() {
+		if s.irbNeigh != nil {
+			s.irbNeigh.SyncIRBNeighborsForBD(attached.Bridge.BdID)
+		}
+		if s.evpnReplay != nil && s.bindings != nil {
+			if b, bound := s.bindings.Get(vrfName); bound && len(importRTsForFamily(b, bgp.FamilyEVPN)) > 0 {
+				s.evpnReplay()
+			}
+		}
+		return
+	}
+	if prevIRB != nil && prevIRB.EffectiveArpNdSuppression() && s.irbNeigh != nil {
+		s.irbNeigh.ClearIRBNeighborsForBD(attached.Bridge.BdID, int(attached.Bridge.Ifindex))
 	}
 }
 
@@ -130,6 +171,9 @@ func (s *VrfServer) VrfIrbDetach(
 	if err := s.irbs.TeardownIRB(bridgeName); err != nil {
 		if _, rerr := s.mgr.SetIRB(vrfName, prevIRB); rerr == nil {
 			_ = s.reconcile()
+			if prevIRB.EffectiveArpNdSuppression() && s.irbNeigh != nil {
+				s.irbNeigh.SyncIRBNeighborsForBD(v.Bridge.BdID)
+			}
 		}
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("teardown IRB on bridge %s: %w", bridgeName, err))
 	}
@@ -137,6 +181,9 @@ func (s *VrfServer) VrfIrbDetach(
 		s.evpn.ClearIRBForVRF(v.Bridge.BdID, int(v.Bridge.Ifindex), prevIRB.L3VRF)
 	} else if s.neigh != nil {
 		s.neigh.UnregisterSVI(int(v.Bridge.Ifindex))
+	}
+	if s.irbNeigh != nil {
+		s.irbNeigh.ClearIRBNeighborsForBD(v.Bridge.BdID, int(v.Bridge.Ifindex))
 	}
 	return connect.NewResponse(&v1.VrfIrbDetachResponse{}), nil
 }
@@ -160,10 +207,12 @@ func (s *VrfServer) VrfIrbList(
 			SviIfindex: v.Bridge.Ifindex,
 			L3VrfId:    l3ID,
 			Irb: &v1.VrfIrb{
-				L3Vrf:       v.IRB.L3VRF,
-				AnycastMac:  v.IRB.AnycastMAC,
-				AnycastIpv4: v.IRB.AnycastIPv4,
-				AnycastIpv6: v.IRB.AnycastIPv6,
+				L3Vrf:            v.IRB.L3VRF,
+				AnycastMac:       v.IRB.AnycastMAC,
+				AnycastIpv4:      v.IRB.AnycastIPv4,
+				AnycastIpv6:      v.IRB.AnycastIPv6,
+				Mode:             v.IRB.Mode,
+				ArpNdSuppression: v.IRB.ArpNdSuppression,
 			},
 		})
 	}

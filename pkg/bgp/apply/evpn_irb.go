@@ -1,16 +1,115 @@
 package apply
 
 import (
+	"bytes"
+	"cmp"
+	"errors"
+	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
+
+// IRBNeighOps manages kernel SVI NUD_PERMANENT | NTF_EXT_LEARNED neighbor
+// entries populated from remote EVPN RT2 MAC+IP routes for Asymmetric IRB and
+// ARP/ND suppression.
+type IRBNeighOps interface {
+	SetPermanentNeigh(sviIfindex int, ip netip.Addr, mac net.HardwareAddr) error
+	DelPermanentNeigh(sviIfindex int, ip netip.Addr) error
+	ListPermanentLearnedNeigh(sviIfindex int) (map[netip.Addr]net.HardwareAddr, error)
+}
+
+type netlinkIRBNeighOps struct{}
+
+// NewNetlinkIRBNeighOps returns the default Linux netlink IRBNeighOps
+// implementation that manages NUD_PERMANENT | NTF_EXT_LEARNED SVI neighbors.
+func NewNetlinkIRBNeighOps() IRBNeighOps { return netlinkIRBNeighOps{} }
+
+func (netlinkIRBNeighOps) SetPermanentNeigh(sviIfindex int, ip netip.Addr, mac net.HardwareAddr) error {
+	ip = ip.Unmap()
+	if sviIfindex <= 0 || !ip.IsValid() || len(mac) != 6 {
+		return fmt.Errorf("invalid SVI neighbor params: ifindex=%d ip=%v mac=%v", sviIfindex, ip, mac)
+	}
+	af := unix.AF_INET6
+	if ip.Is4() {
+		af = unix.AF_INET
+	}
+	return netlink.NeighSet(&netlink.Neigh{
+		LinkIndex:    sviIfindex,
+		Family:       af,
+		State:        netlink.NUD_PERMANENT,
+		Flags:        netlink.NTF_EXT_LEARNED,
+		IP:           net.IP(ip.AsSlice()),
+		HardwareAddr: mac,
+	})
+}
+
+func (netlinkIRBNeighOps) DelPermanentNeigh(sviIfindex int, ip netip.Addr) error {
+	ip = ip.Unmap()
+	if sviIfindex <= 0 || !ip.IsValid() {
+		return nil
+	}
+	af := unix.AF_INET6
+	if ip.Is4() {
+		af = unix.AF_INET
+	}
+	err := netlink.NeighDel(&netlink.Neigh{
+		LinkIndex: sviIfindex,
+		Family:    af,
+		IP:        net.IP(ip.AsSlice()),
+	})
+	if err == nil || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENODEV) {
+		return nil
+	}
+	return err
+}
+
+func (netlinkIRBNeighOps) ListPermanentLearnedNeigh(sviIfindex int) (map[netip.Addr]net.HardwareAddr, error) {
+	if sviIfindex <= 0 {
+		return nil, nil
+	}
+	neighs, err := netlink.NeighList(sviIfindex, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENODEV) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := make(map[netip.Addr]net.HardwareAddr)
+	for _, n := range neighs {
+		if (n.State&netlink.NUD_PERMANENT) == 0 || (n.Flags&netlink.NTF_EXT_LEARNED) == 0 {
+			continue
+		}
+		if n.Family != unix.AF_INET && n.Family != unix.AF_INET6 {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(n.IP)
+		if !ok || len(n.HardwareAddr) != 6 {
+			continue
+		}
+		out[addr.Unmap()] = append(net.HardwareAddr(nil), n.HardwareAddr...)
+	}
+	return out, nil
+}
+
+type irbNeighDPKey struct {
+	bdID uint16
+	ip   netip.Addr
+}
+
+type irbNeighInstalled struct {
+	sviIfindex int
+	mac        [6]byte
+}
 
 func parseEVPNIRBHostIP(ip netip.Addr, ipStr string) (bgp.Family, string, bool) {
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() ||
@@ -157,4 +256,320 @@ func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSour
 		return
 	}
 	a.placeVPNRoute(rk, path, vrfs)
+}
+
+func isZeroMAC(mac net.HardwareAddr) bool {
+	for _, b := range mac {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func irbNeighKeyOf(bdID uint16, fk evpnFdbKey, mac net.HardwareAddr) (irbNeighDPKey, bool) {
+	if bdID == 0 || fk.ip == "" || len(mac) != 6 || mac[0]&0x01 != 0 || isZeroMAC(mac) {
+		return irbNeighDPKey{}, false
+	}
+	ip, err := netip.ParseAddr(fk.ip)
+	if err != nil {
+		return irbNeighDPKey{}, false
+	}
+	ip = ip.Unmap()
+	if _, _, ok := parseEVPNIRBHostIP(ip, ip.String()); !ok {
+		return irbNeighDPKey{}, false
+	}
+	return irbNeighDPKey{bdID: bdID, ip: ip}, true
+}
+
+func matchesAnycastGW(irb vrf.IRB, ip netip.Addr, mac net.HardwareAddr) bool {
+	if irb.AnycastIPv4 != "" {
+		if p, err := netip.ParsePrefix(irb.AnycastIPv4); err == nil && p.Addr().Unmap() == ip {
+			return true
+		}
+	}
+	if irb.AnycastIPv6 != "" {
+		if p, err := netip.ParsePrefix(irb.AnycastIPv6); err == nil && p.Addr().Unmap() == ip {
+			return true
+		}
+	}
+	if irb.AnycastMAC != "" {
+		if gwMAC, err := net.ParseMAC(irb.AnycastMAC); err == nil && bytes.Equal(gwMAC, mac) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *evpnTable) laterIRBNeigh(x, y evpnFdbKey, bdID uint16) bool {
+	seq := func(k evpnFdbKey) uint64 {
+		if p := t.places[k.route()]; p.bdID == bdID {
+			return p.seq
+		}
+		return 0
+	}
+	return cmp.Or(
+		cmp.Compare(seq(x), seq(y)),
+		cmp.Compare(y.rd, x.rd),
+		cmp.Compare(y.etag, x.etag),
+		cmp.Compare(y.mac, x.mac),
+		cmp.Compare(y.ip, x.ip),
+	) > 0
+}
+
+func sortedIRBNeighKeys(m map[irbNeighDPKey]struct{}) []irbNeighDPKey {
+	return slices.SortedFunc(maps.Keys(m), func(a, b irbNeighDPKey) int {
+		return cmp.Or(cmp.Compare(a.bdID, b.bdID), a.ip.Compare(b.ip))
+	})
+}
+
+func (a *Applier) addIRBNeighContribLocked(fk evpnFdbKey, st evpnFdbState) {
+	nk, ok := irbNeighKeyOf(st.bdID, fk, st.mac)
+	if !ok {
+		return
+	}
+	if a.evpn.irbNeighContribs[nk] == nil {
+		a.evpn.irbNeighContribs[nk] = make(map[evpnFdbKey]struct{})
+	}
+	a.evpn.irbNeighContribs[nk][fk] = struct{}{}
+}
+
+func (a *Applier) removeIRBNeighContribLocked(fk evpnFdbKey, st evpnFdbState) {
+	nk, ok := irbNeighKeyOf(st.bdID, fk, st.mac)
+	if !ok {
+		return
+	}
+	contribs := a.evpn.irbNeighContribs[nk]
+	if contribs == nil {
+		return
+	}
+	delete(contribs, fk)
+	if len(contribs) == 0 {
+		delete(a.evpn.irbNeighContribs, nk)
+	}
+}
+
+func (a *Applier) survivingIRBNeighContribLocked(nk irbNeighDPKey) (evpnFdbKey, evpnFdbState, bool) {
+	var best evpnFdbKey
+	found := false
+	for fk := range a.evpn.irbNeighContribs[nk] {
+		if (!found || a.evpn.laterIRBNeigh(fk, best, nk.bdID)) && a.backed(fk) {
+			best, found = fk, true
+		}
+	}
+	if !found {
+		return evpnFdbKey{}, evpnFdbState{}, false
+	}
+	return best, a.evpn.fdb[best], true
+}
+
+func (a *Applier) desiredIRBNeighLocked(nk irbNeighDPKey) (want bool, sviIfindex int, mac [6]byte) {
+	if a.vrfBindings == nil {
+		return false, 0, mac
+	}
+	sviIdx, irb, hasIRB := a.vrfBindings.VRF().IRBInfoForBD(nk.bdID)
+	if !hasIRB || sviIdx == 0 || !irb.EffectiveArpNdSuppression() {
+		return false, 0, mac
+	}
+	_, winSt, ok := a.survivingIRBNeighContribLocked(nk)
+	if !ok || len(winSt.mac) != 6 || matchesAnycastGW(irb, nk.ip, winSt.mac) {
+		return false, 0, mac
+	}
+	copy(mac[:], winSt.mac)
+	return true, int(sviIdx), mac
+}
+
+func (a *Applier) reconcileIRBNeighForEntryLocked(fk evpnFdbKey, st evpnFdbState) {
+	nk, ok := irbNeighKeyOf(st.bdID, fk, st.mac)
+	if !ok {
+		return
+	}
+	a.reconcileIRBNeighKeyLocked(nk, false)
+}
+
+func (a *Applier) reconcileIRBNeighKeyLocked(nk irbNeighDPKey, force bool) bool {
+	if a.irbNeigh == nil {
+		return true
+	}
+	want, wantIfindex, wantMAC := a.desiredIRBNeighLocked(nk)
+	cur, installed := a.evpn.irbNeigh[nk]
+	if !want {
+		return a.deleteIRBNeighLocked(nk, cur, installed)
+	}
+	if !force && installed && cur.sviIfindex == wantIfindex && cur.mac == wantMAC {
+		delete(a.evpn.irbNeighPending, nk)
+		return true
+	}
+	if installed && cur.sviIfindex != wantIfindex {
+		if !a.deleteIRBNeighLocked(nk, cur, true) {
+			return false
+		}
+	}
+	if err := a.irbNeigh.SetPermanentNeigh(wantIfindex, nk.ip, net.HardwareAddr(wantMAC[:])); err != nil {
+		a.logger.Error("install SVI permanent neighbor",
+			zap.Uint16("bd_id", nk.bdID), zap.Int("svi_ifindex", wantIfindex),
+			zap.Stringer("ip", nk.ip), zap.Error(err))
+		if force {
+			// The kernel may have flushed the SVI neighbor table (e.g. VRF
+			// re-enslave); drop the stale ledger record so retryIRBNeighborsLocked
+			// does not short-circuit on installed && same.
+			delete(a.evpn.irbNeigh, nk)
+		}
+		a.evpn.irbNeighPending[nk] = struct{}{}
+		a.evpn.writeFailed = true
+		return false
+	}
+	a.evpn.irbNeigh[nk] = irbNeighInstalled{sviIfindex: wantIfindex, mac: wantMAC}
+	delete(a.evpn.irbNeighPending, nk)
+	return true
+}
+
+func (a *Applier) deleteIRBNeighLocked(nk irbNeighDPKey, cur irbNeighInstalled, installed bool) bool {
+	if !installed {
+		delete(a.evpn.irbNeighPending, nk)
+		return true
+	}
+	if err := a.irbNeigh.DelPermanentNeigh(cur.sviIfindex, nk.ip); err != nil {
+		a.logger.Error("delete SVI permanent neighbor",
+			zap.Uint16("bd_id", nk.bdID), zap.Int("svi_ifindex", cur.sviIfindex),
+			zap.Stringer("ip", nk.ip), zap.Error(err))
+		a.evpn.irbNeighPending[nk] = struct{}{}
+		a.evpn.writeFailed = true
+		return false
+	}
+	delete(a.evpn.irbNeigh, nk)
+	delete(a.evpn.irbNeighPending, nk)
+	return true
+}
+
+func (a *Applier) retryIRBNeighborsLocked() int {
+	failed := 0
+	for _, nk := range sortedIRBNeighKeys(a.evpn.irbNeighPending) {
+		if !a.reconcileIRBNeighKeyLocked(nk, false) {
+			failed++
+		}
+	}
+	return failed
+}
+
+// SyncIRBNeighborsForBD reconciles kernel SVI permanent neighbors for bdID
+// against the current VRF IRB suppression configuration and active remote
+// EVPN RT2 MAC+IP routes. It forces re-installation via NeighSet because SVI
+// reconfiguration (VRF master change, MAC or address update) can cause the
+// kernel to flush existing NUD_PERMANENT entries without notifying the applier.
+func (a *Applier) SyncIRBNeighborsForBD(bdID uint16) {
+	if a == nil || a.evpn == nil || bdID == 0 {
+		return
+	}
+	a.evpnMu.Lock()
+	defer a.evpnMu.Unlock()
+	defer a.flushTrackedFailure(&a.evpn.writeFailed)
+
+	keys := make(map[irbNeighDPKey]struct{})
+	for nk := range a.evpn.irbNeighContribs {
+		if nk.bdID == bdID {
+			keys[nk] = struct{}{}
+		}
+	}
+	for nk := range a.evpn.irbNeigh {
+		if nk.bdID == bdID {
+			keys[nk] = struct{}{}
+		}
+	}
+	for _, nk := range sortedIRBNeighKeys(keys) {
+		a.reconcileIRBNeighKeyLocked(nk, true)
+	}
+}
+
+// ClearIRBNeighborsForBD deletes all NUD_PERMANENT | NTF_EXT_LEARNED remote
+// neighbors installed for bdID / sviIfindex. Active RT2 contributions stay
+// indexed so re-attaching IRB with suppression repopulates them immediately.
+func (a *Applier) ClearIRBNeighborsForBD(bdID uint16, sviIfindex int) {
+	if a == nil || a.evpn == nil || a.irbNeigh == nil {
+		return
+	}
+	a.evpnMu.Lock()
+	defer a.evpnMu.Unlock()
+	defer a.flushTrackedFailure(&a.evpn.writeFailed)
+
+	for nk, inst := range a.evpn.irbNeigh {
+		if nk.bdID != bdID {
+			continue
+		}
+		ifIdx := inst.sviIfindex
+		if ifIdx <= 0 {
+			ifIdx = sviIfindex
+		}
+		if err := a.irbNeigh.DelPermanentNeigh(ifIdx, nk.ip); err != nil {
+			a.logger.Error("delete SVI permanent neighbor on IRB clear",
+				zap.Uint16("bd_id", bdID), zap.Stringer("ip", nk.ip), zap.Error(err))
+			a.evpn.irbNeighPending[nk] = struct{}{}
+			a.evpn.writeFailed = true
+			continue
+		}
+		delete(a.evpn.irbNeigh, nk)
+		delete(a.evpn.irbNeighPending, nk)
+	}
+	for nk := range a.evpn.irbNeighPending {
+		if nk.bdID == bdID {
+			if _, still := a.evpn.irbNeigh[nk]; !still {
+				delete(a.evpn.irbNeighPending, nk)
+			}
+		}
+	}
+	if sviIfindex > 0 {
+		_ = a.sweepPermanentLearnedNeighLocked(sviIfindex)
+	}
+}
+
+func (a *Applier) sweepPermanentLearnedNeighLocked(sviIfindex int) error {
+	learned, err := a.irbNeigh.ListPermanentLearnedNeigh(sviIfindex)
+	if err != nil {
+		a.logger.Warn("list SVI permanent learned neighbors for sweep",
+			zap.Int("svi_ifindex", sviIfindex), zap.Error(err))
+		return err
+	}
+	var errs []error
+	for ip := range learned {
+		if derr := a.irbNeigh.DelPermanentNeigh(sviIfindex, ip); derr != nil {
+			errs = append(errs, derr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (a *Applier) cleanupIRBNeighbors() error {
+	if a == nil || a.evpn == nil || a.irbNeigh == nil {
+		return nil
+	}
+	a.evpnMu.Lock()
+	defer a.evpnMu.Unlock()
+
+	var errs []error
+	swept := make(map[int]struct{})
+	for nk, inst := range a.evpn.irbNeigh {
+		if err := a.irbNeigh.DelPermanentNeigh(inst.sviIfindex, nk.ip); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	clear(a.evpn.irbNeigh)
+	clear(a.evpn.irbNeighPending)
+	clear(a.evpn.irbNeighContribs)
+
+	if a.vrfBindings != nil {
+		for _, v := range a.vrfBindings.VRF().List() {
+			if v.Bridge == nil || v.IRB == nil || !v.IRB.EffectiveArpNdSuppression() || v.Bridge.Ifindex == 0 {
+				continue
+			}
+			idx := int(v.Bridge.Ifindex)
+			if _, done := swept[idx]; done {
+				continue
+			}
+			swept[idx] = struct{}{}
+			if err := a.sweepPermanentLearnedNeighLocked(idx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }

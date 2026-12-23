@@ -343,8 +343,32 @@ func TestRestoreVRFs_SeedsPersistedIRBAndProgramsBeforeAttach(t *testing.T) {
 	}
 	l3ID, _ := mgr.IDForName("tenant-a")
 	wantKey := bpf.BdIrbGwKey{BdId: 100, Mac: [6]uint8{0x02, 0, 0, 0, 1, 0}}
-	if !prog.irbEnabled || prog.irbGateways[wantKey] != (bpf.BdIrbGwVal{L3VrfId: l3ID, SviIfindex: 60}) {
+	if !prog.irbEnabled || prog.irbGateways[wantKey] != (bpf.BdIrbGwVal{L3VrfId: l3ID, SviIfindex: 60, L3VrfIfindex: 50}) {
 		t.Errorf("programmed IRB = enabled:%v gws:%+v", prog.irbEnabled, prog.irbGateways)
+	}
+}
+
+func TestRestoreVRFs_SeedsPersistedAsymmetricIRB(t *testing.T) {
+	state := `{
+		"vrfs": [{"name": "tenant-a", "table_id": 100, "members": [], "ifindex": 50}],
+		"bridges": [{"name": "br100", "bd_id": 100, "members": [], "ifindex": 60, "vrf": "evi-100"}],
+		"irbs": [{"bridge_name": "br100", "owner_vrf": "evi-100", "l3_vrf": "tenant-a", "anycast_mac": "02:00:00:00:01:00", "anycast_ipv4": "10.10.0.1/24", "mode": "asymmetric", "arp_nd_suppression": true}]
+	}`
+	resMgr := resourceManagerWith(t, state)
+	mgr := vrf.NewManager()
+	prog := &recordingProg{}
+	if err := restoreVRFs(config.VRFsConfig{}, nil, false, mgr, prog, nil, resMgr, zap.NewNop()); err != nil {
+		t.Fatalf("restoreVRFs: %v", err)
+	}
+	v, ok := mgr.Get("evi-100")
+	if !ok || v.IRB == nil || !v.IRB.IsAsymmetric() || !v.IRB.EffectiveArpNdSuppression() {
+		t.Fatalf("restored asymmetric IRB = %+v", v.IRB)
+	}
+	l3ID, _ := mgr.IDForName("tenant-a")
+	wantKey := bpf.BdIrbGwKey{BdId: 100, Mac: [6]uint8{0x02, 0, 0, 0, 1, 0}}
+	wantVal := bpf.BdIrbGwVal{L3VrfId: l3ID, SviIfindex: 60, L3VrfIfindex: 50, Asymmetric: 1}
+	if !prog.irbEnabled || prog.irbGateways[wantKey] != wantVal {
+		t.Errorf("programmed asymmetric IRB = enabled:%v gws:%+v, want %+v", prog.irbEnabled, prog.irbGateways, wantVal)
 	}
 }
 
@@ -372,7 +396,7 @@ func (fakeBootBridgeOps) RecordedMembers() (map[string][]string, map[string][]st
 
 type fakeBootIRBOps struct{ calls int }
 
-func (f *fakeBootIRBOps) ConfigureIRB(string, string, string, string, string, string) error {
+func (f *fakeBootIRBOps) ConfigureIRB(string, string, string, string, string, string, string, bool) error {
 	f.calls++
 	return nil
 }

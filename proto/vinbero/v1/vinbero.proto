@@ -652,12 +652,14 @@ message Vrf {
   VrfIrb irb = 12; // Symmetric EVPN IRB facet; unset = none
 }
 
-// VrfIrb configures Symmetric EVPN IRB on a VRF's bridge facet (SVI).
+// VrfIrb configures EVPN IRB on a VRF's bridge facet (SVI).
 message VrfIrb {
   string l3_vrf = 1; // Target L3 VRF name (empty defaults to this VRF)
   string anycast_mac = 2; // 48-bit unicast Anycast Gateway MAC
   string anycast_ipv4 = 3; // Optional Anycast Gateway IPv4 CIDR (e.g. "10.10.0.1/24")
   string anycast_ipv6 = 4; // Optional Anycast Gateway IPv6 CIDR (e.g. "2001:db8:10::1/64")
+  string mode = 5; // "symmetric" (default when empty) or "asymmetric"
+  bool arp_nd_suppression = 6; // Populate NUD_PERMANENT|NTF_EXT_LEARNED SVI neighbors from remote RT2 MAC+IP (always effective in asymmetric mode)
 }
 
 message VrfCreateRequest {

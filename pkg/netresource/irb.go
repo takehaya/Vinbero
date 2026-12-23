@@ -46,11 +46,11 @@ func parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6 string) (irbNetl
 	return p, nil
 }
 
-// ConfigureIRB configures bridgeName as an SVI for Symmetric EVPN IRB: sets the
+// ConfigureIRB configures bridgeName as an SVI for EVPN IRB: sets the
 // Anycast MAC (locking BR_SET_MAC_ADDR), enslaves the bridge to l3VRFName, brings
 // it up before configuring Anycast IPv4/IPv6 addresses (IFA_F_NODAD on IPv6),
 // disables ICMP redirects best-effort, and persists the ManagedIRB record.
-func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF string) error {
+func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
 	params, err := parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6)
 	if err != nil {
 		return err
@@ -71,13 +71,15 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 	}
 
 	rec := ManagedIRB{
-		BridgeName:  bridgeName,
-		OwnerVRF:    ownerVRF,
-		L3VRF:       l3VRFName,
-		AnycastMAC:  params.mac.String(),
-		AnycastIPv4: anycastIPv4,
-		AnycastIPv6: anycastIPv6,
-		OriginalMAC: origMAC,
+		BridgeName:       bridgeName,
+		OwnerVRF:         ownerVRF,
+		L3VRF:            l3VRFName,
+		AnycastMAC:       params.mac.String(),
+		AnycastIPv4:      anycastIPv4,
+		AnycastIPv6:      anycastIPv6,
+		Mode:             mode,
+		ArpNdSuppression: arpNdSuppression,
+		OriginalMAC:      origMAC,
 	}
 	g := m.upsertIRBInState(rec)
 	if err := m.waitDurable(g); err != nil {

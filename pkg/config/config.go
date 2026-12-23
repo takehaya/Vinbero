@@ -236,12 +236,14 @@ type VRFConfig struct {
 	IRB                  *VRFIRBConfig    `yaml:"irb,omitempty"`
 }
 
-// VRFIRBConfig configures Symmetric EVPN IRB on a VRF's bridge facet.
+// VRFIRBConfig configures EVPN IRB on a VRF's bridge facet.
 type VRFIRBConfig struct {
-	L3VRF       string `yaml:"l3_vrf,omitempty"`
-	AnycastMAC  string `yaml:"anycast_mac,omitempty"`
-	AnycastIPv4 string `yaml:"anycast_ipv4,omitempty"`
-	AnycastIPv6 string `yaml:"anycast_ipv6,omitempty"`
+	L3VRF            string `yaml:"l3_vrf,omitempty"`
+	AnycastMAC       string `yaml:"anycast_mac,omitempty"`
+	AnycastIPv4      string `yaml:"anycast_ipv4,omitempty"`
+	AnycastIPv6      string `yaml:"anycast_ipv6,omitempty"`
+	Mode             string `yaml:"mode,omitempty"`
+	ArpNdSuppression bool   `yaml:"arp_nd_suppression,omitempty"`
 }
 
 // VRFBridgeConfig is a VRF's L2 bridge-domain facet: the Linux bridge device
