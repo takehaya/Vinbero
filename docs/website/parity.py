@@ -34,6 +34,10 @@ MERMAID_TEXT_RE = re.compile(
     r'^(\s*(?:loop|alt|else|opt|par|par_over|and|critical|option|break|box|title|'
     r'accTitle|accDescr))\b.*$'
 )
+MERMAID_EDGE_TEXT_RE = re.compile(
+    r'(?<![-.=<])(<?(?:--|-\.|==))(?![-.=>])\s+(?:(?!--|-\.|\.-|==)[^|"])+?\s+'
+    r'(-{2,}[->xo]|\.-+[>xo]?|={2,}[=>xo]|-{3,})'
+)
 MERMAID_ALIAS_RE = re.compile(r'^(\s*(?:participant|actor)\s+\S+\s+as)\b.*$')
 OPEN = {"[": "]", "(": ")", "{": "}"}
 
@@ -88,6 +92,10 @@ def mermaid_skeleton(line: str) -> str:
     line = line.split("%%", 1)[0]
     line = re.sub(r'"[^"]*"', '"…"', line)
     line = re.sub(r'\|[^|]*\|', '|…|', line)
+    # The text of an edge such as A -- text --> B or A <-. text .-> B.
+    line = MERMAID_EDGE_TEXT_RE.sub(r'\1 … \2', line)
+    # A class such as A:::leg is code, not the start of a message.
+    line = re.sub(r':::(?=[\w-])', '\x00', line)
     out: list[str] = []
     i = 0
     while i < len(line):
@@ -116,7 +124,7 @@ def mermaid_skeleton(line: str) -> str:
     line = MERMAID_TEXT_RE.sub(r'\1 …', line)
     if ":" in line:
         line = line.split(":", 1)[0] + ": …"
-    return " ".join(line.split())
+    return " ".join(line.replace("\x00", ":::").split())
 
 
 def same_mermaid(ja_lines: list[str], en_lines: list[str]) -> bool:
@@ -135,9 +143,15 @@ def same_block(ja: str, en: str) -> bool:
     for a, b in zip(ja_lines, en_lines):
         if a == b:
             continue
-        if not JAPANESE_RE.search(a) or not " ".join(b.split()).startswith(code_of(a)):
+        if not JAPANESE_RE.search(a) or not same_code(code_of(a), " ".join(b.split())):
             return False
     return True
+
+
+def same_code(code: str, line: str) -> bool:
+    """True when line starts with all of code, so that `multiplier: 3`
+    does not match `multiplier: 30`."""
+    return line.startswith(code) and (len(line) == len(code) or not code or line[len(code)] == " ")
 
 
 def compare(src_root: Path, ja: Outline, en: Outline) -> list[str]:

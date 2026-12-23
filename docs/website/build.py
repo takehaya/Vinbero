@@ -87,9 +87,11 @@ INLINE_TOKEN_RE = re.compile(
     r'(`+[^`]*?`+)'
     r'|(!?\[(?:[^\]`]|`+[^`]*?`+)*\]\([^)\s]+(?:\s+"[^"]*")?\))'
     r'|((?:図)?\[-@fig:[\w-]+\])'
+    # The image of a raw HTML <img>, outside code spans.
+    r'|(\bsrc="[^"]*")'
 )
 FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})')
-MERMAID_FENCE_RE = re.compile(r'^(`{3,}|~{3,})\s*mermaid\s*$')
+MERMAID_FENCE_RE = re.compile(r'^(\s*)(`{3,}|~{3,})\s*mermaid\s*$')
 
 
 @dataclass(frozen=True)
@@ -251,6 +253,28 @@ def rewrite_link_target(
     )
 
 
+def stage_image(
+    raw_target: str, orig_repo_path: str, current_staged: str, src: Source,
+    assets: set[str] | None,
+) -> str:
+    """The path in the book of an image the page shows. mdBook copies only
+    what is in the book's source folder, so the image is added to assets,
+    the files build_book copies there, at its path in the repository."""
+    target = raw_target.strip()
+    if not target or re.match(r'^(?:[a-z][a-z0-9+.-]*:|//|#)', target, re.I):
+        return raw_target
+    resolved = ((src.root / orig_repo_path).parent / unquote(target)).resolve()
+    try:
+        rel_repo = resolved.relative_to(src.root).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"{orig_repo_path}: image escapes repository root: {raw_target}") from exc
+    if not resolved.is_file():
+        raise FileNotFoundError(f"{orig_repo_path}: missing image {raw_target!r} (resolved to {rel_repo})")
+    if assets is not None:
+        assets.add(rel_repo)
+    return posix_relpath(rel_repo, current_staged)
+
+
 def transform_inline_line(
     line: str,
     orig_repo_path: str,
@@ -258,11 +282,15 @@ def transform_inline_line(
     fig_index: dict[str, tuple[str, str]],
     links: Links,
     src: Source,
+    assets: set[str] | None = None,
 ) -> str:
     def repl_token(match: re.Match[str]) -> str:
         code_span, md_link, fig_ref = match.group(1), match.group(2), match.group(3)
         if code_span is not None:
             return code_span
+        if match.group(4) is not None:
+            image = match.group(4)[len('src="'):-1]
+            return f'src="{stage_image(image, orig_repo_path, current_staged, src, assets)}"'
         if fig_ref is not None:
             m_fig = FIG_REF_RE.match(fig_ref)
             assert m_fig is not None
@@ -281,7 +309,9 @@ def transform_inline_line(
         assert m_link is not None
         bang, label, target = m_link.group(1), m_link.group(2), m_link.group(3)
         if bang == "!":
-            return md_link
+            m_title = re.match(r'^(\S+)(\s+"[^"]*")?$', target)
+            image = stage_image(m_title.group(1), orig_repo_path, current_staged, src, assets)
+            return f"![{label}]({image}{m_title.group(2) or ''})"
         new_target = rewrite_link_target(
             target, orig_repo_path, current_staged, links, src
         )
@@ -294,8 +324,8 @@ def transform_inline_line(
 # "*(日本語: [README.ja.md](./README.ja.md))*". The site has a language
 # switch instead, so the line is dropped when it stands next to the title.
 LANG_TOGGLE_LINE_RE = re.compile(
-    r"^\*?\(?(?:English|日本語)\b[^\[\]]*?:?\s*\[[^\]]*\]\((?:\./)?[^)\s]+\.md\)\)?\*?\.?\s*$"
-    r"|^\[(?:English[^\]]*|日本語[^\]]*)\]\((?:\./)?[^)\s]+\.md\)\.?\s*$"
+    r"^\*\((?:English|日本語)\s*[:：]\s*\[[^\]]*\]\((?:\./)?[^)\s]+\.md\)\)\*$"
+    r"|^\[(?:English[^\]]*|日本語[^\]]*)\]\((?:\./)?[^)\s]+\.md\)\.?$"
 )
 
 
@@ -318,11 +348,52 @@ def strip_language_toggle(md_text: str) -> str:
     return "\n".join(lines) + ("\n" if md_text.endswith("\n") else "")
 
 
-def mermaid_html(body: list[str]) -> list[str]:
+def mermaid_html(indent: str, body: list[str]) -> list[str]:
     """A Mermaid block as a <pre class="mermaid"> element: mermaid-init.js
-    draws it, and without JavaScript the reader sees its source."""
+    draws it, and without JavaScript the reader sees its source. The
+    element keeps the indentation of the fence, so that a block in a list
+    item stays in it."""
     escaped = [html.escape(line, quote=False) for line in body]
-    return ["", '<pre class="mermaid">', *escaped, "</pre>", ""]
+    return ["", f'{indent}<pre class="mermaid">', *escaped, f"{indent}</pre>", ""]
+
+
+def markdown_blocks(md_text: str):
+    """Split Markdown into ("text", line) for a line outside fenced code,
+    ("code", line) for a line of a fenced block (its fences included), and
+    ("mermaid", lines) for the HTML lines that replace a Mermaid block. A
+    Mermaid fence that is never closed stays code, like any open fence."""
+    fence: str | None = None
+    mermaid: tuple[str, str, list[str]] | None = None
+    for line in md_text.splitlines():
+        m_fence = FENCE_RE.match(line)
+        if fence is None:
+            if not m_fence:
+                yield "text", line
+                continue
+            fence = m_fence.group(1)
+            m_mermaid = MERMAID_FENCE_RE.match(line)
+            if m_mermaid:
+                mermaid = (m_mermaid.group(1), line, [])
+            else:
+                yield "code", line
+            continue
+        marker = m_fence.group(1) if m_fence else ""
+        if marker and marker[0] == fence[0] and len(marker) >= len(fence) \
+                and not line.strip()[len(marker):]:
+            fence = None
+            if mermaid is not None:
+                yield "mermaid", mermaid_html(mermaid[0], mermaid[2])
+                mermaid = None
+            else:
+                yield "code", line
+            continue
+        if mermaid is not None:
+            mermaid[2].append(line)
+        else:
+            yield "code", line
+    if mermaid is not None:
+        for line in (mermaid[1], *mermaid[2]):
+            yield "code", line
 
 
 def transform_markdown(
@@ -332,38 +403,21 @@ def transform_markdown(
     fig_index: dict[str, tuple[str, str]],
     links: Links,
     src: Source,
+    assets: set[str] | None = None,
 ) -> str:
+    """The page as staged in the book: the language link dropped, Mermaid
+    blocks as HTML, figures numbered, and links and images rewritten.
+    assets collects the repository files the page's images need."""
     out_lines: list[str] = []
-    fence: str | None = None
-    mermaid: list[str] | None = None
 
-    for line in strip_language_toggle(md_text).splitlines():
-        m_fence = FENCE_RE.match(line)
-        if m_fence:
-            marker = m_fence.group(1)
-            if fence is None:
-                fence = marker
-                if MERMAID_FENCE_RE.match(line):
-                    mermaid = []
-                    continue
-            elif marker[0] == fence[0] and len(marker) >= len(fence) \
-                    and not line.strip()[len(marker):]:
-                fence = None
-                if mermaid is not None:
-                    out_lines.extend(mermaid_html(mermaid))
-                    mermaid = None
-                    continue
-            if mermaid is None:
-                out_lines.append(line)
-                continue
-
-        if fence is not None:
-            if mermaid is not None:
-                mermaid.append(line)
-            else:
-                out_lines.append(line)
+    for kind, item in markdown_blocks(strip_language_toggle(md_text)):
+        if kind == "mermaid":
+            out_lines.extend(item)
             continue
-
+        if kind == "code":
+            out_lines.append(item)
+            continue
+        line = item
         m_fig = FIG_DEF_RE.match(line)
         if m_fig:
             caption = m_fig.group(1)
@@ -388,30 +442,11 @@ def transform_markdown(
                 fig_index,
                 links,
                 src,
+                assets,
             )
         )
 
     return "\n".join(out_lines) + "\n"
-
-
-ICON_ATTR_RE = re.compile(r'\b(src|srcset)="([^":]*design/[^"]+\.(?:png|jpg|svg))"')
-
-
-def stage_icons(text: str, page: PageEntry, src: Source, src_dir: Path) -> str:
-    """Copy the design/ images that a page's raw HTML shows into the book.
-
-    mdBook passes raw HTML through unchanged, so a path such as
-    ../../design/prime.png would point outside the built site.
-    """
-    def repl(match: re.Match[str]) -> str:
-        target = ((src.root / page.repo_path).parent / match.group(2)).resolve()
-        staged = target.relative_to(src.root).as_posix()
-        dest = src_dir / staged
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(target, dest)
-        return f'{match.group(1)}="{posix_relpath(staged, page.staged_path)}"'
-
-    return ICON_ATTR_RE.sub(repl, text)
 
 
 def version_asset_urls(book_dir: Path, referenced_svgs: set[str]) -> None:
@@ -494,6 +529,7 @@ def normalize_and_verify_built_site(
                 errors.append(f"{lang}: missing copied SVG figures/svg/{svg_name}")
 
     href_re = re.compile(r'href="([^"]+)"')
+    img_re = re.compile(r'<img\b[^>]*?\ssrc="([^"]+)"')
     for html_path in html_files:
         rel_html = html_path.relative_to(site_dir).as_posix()
         if in_book(rel_html) in ("print.html", "404.html"):
@@ -558,6 +594,12 @@ def normalize_and_verify_built_site(
         new_content = href_re.sub(check_and_fix_href, content)
         if changed:
             html_path.write_text(new_content, encoding="utf-8")
+        for image in img_re.findall(content):
+            if re.match(r'^(?:[a-z][a-z0-9+.-]*:|//)', image, re.I):
+                continue
+            joined = posixpath.normpath(posixpath.join(posixpath.dirname(rel_html), unquote(image)))
+            if not (site_dir / joined).is_file():
+                errors.append(f"{rel_html}: broken image {image!r}")
 
     if errors:
         sys.exit("\n".join([f"{site_dir.relative_to(ROOT)}:"] + errors))
@@ -603,28 +645,12 @@ def archive_markdown(text: str, lang: str) -> str:
     Avoid touching code blocks, including snippets that contain Markdown.
     """
     output = []
-    fence = None
-    mermaid: list[str] | None = None
-    for line in strip_language_toggle(text).splitlines():
-        marker = FENCE_RE.match(line)
-        if marker:
-            token = marker[1]
-            if not fence:
-                fence = token
-                if MERMAID_FENCE_RE.match(line):
-                    mermaid = []
-                    continue
-            elif token[0] == fence[0] and len(token) >= len(fence) \
-                    and not line.strip()[len(token):]:
-                fence = None
-                if mermaid is not None:
-                    output.extend(mermaid_html(mermaid))
-                    mermaid = None
-                    continue
-        if mermaid is not None:
-            mermaid.append(line)
+    for kind, item in markdown_blocks(strip_language_toggle(text)):
+        if kind == "mermaid":
+            output.extend(item)
             continue
-        if not fence and not marker:
+        line = item
+        if kind == "text":
             figure = FIG_DEF_RE.match(line)
             if figure and (label := re.search(r'#fig:([\w-]+)', figure[4])):
                 line = render_figure_html(figure[1], figure[2], label[1], label[1], lang)
@@ -747,6 +773,7 @@ def build_book(
             )
 
     # Pass 2: Stage transformed Markdown files, and stubs for missing ones
+    assets: set[str] = set()
     for page in all_pages:
         if page.exists:
             rendered = transform_markdown(
@@ -756,13 +783,20 @@ def build_book(
                 fig_index,
                 links,
                 src,
+                assets,
             )
-            rendered = stage_icons(rendered, page, src, src_dir)
         else:
             rendered = stub_markdown(page, counterparts[page.repo_path], outline, links.other_lang)
         dest = src_dir / page.staged_path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(rendered, encoding="utf-8")
+
+    for asset in sorted(assets):
+        dest = src_dir / asset
+        if dest.exists():
+            raise FileExistsError(f"image {asset} collides with a page of the book")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src.root / asset, dest)
 
     # Generate chapter overview landing pages
     for ch in outline.chapters():

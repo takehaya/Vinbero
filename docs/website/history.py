@@ -27,7 +27,7 @@ REPO_URL = "https://github.com/takehaya/Vinbero"
 # Trees that hold the published pages, and the images those pages show.
 # Never glob them for pages: only the paths in the current outlines are read.
 SOURCE_TREES = ("docs", "examples", "sdk", "design")
-IMAGES = re.compile(r"design/(?:prime|logo|logo-w)\.png")
+IMAGES = re.compile(r"(?:docs|examples|sdk)/.+\.(?:png|jpe?g|gif|svg)|design/(?:prime|logo|logo-w)\.png")
 
 # Apply mdBook's palette before the first paint, including while the reader
 # fetches the article. book.js expects the selected theme to be the only one
@@ -55,11 +55,28 @@ def releases(root: Path) -> dict[str, str]:
             for name in names if TAG.fullmatch(name)}
 
 
-def public_pages(root: Path) -> dict[str, dict[str, str]]:
-    """Map source names to stable public paths, in book order."""
-    return {lang: {page.repo_path: page.staged_path[:-3] + ".html"
-                   for page in parse_outline(root, lang).pages()}
-            for lang in LANGS}
+def public_pages(root: Path, revisions: list[str] = ()) -> dict[str, dict[str, str]]:
+    """Map source names to stable public paths: the pages of the current
+    outlines in book order, then those that only the outlines of the given
+    revisions list, so that a page taken out of the books keeps its
+    permalinks. Never glob old trees for pages."""
+    pages = {lang: {page.repo_path: page.staged_path[:-3] + ".html"
+                    for page in parse_outline(root, lang).pages()}
+             for lang in LANGS}
+    seen = set()
+    for sha in revisions:
+        for lang, name in OUTLINE_FILES.items():
+            try:
+                oid = git(root, "rev-parse", "--verify", "--quiet", f"{sha}:{name}")
+            except subprocess.CalledProcessError:
+                continue
+            if oid in seen:
+                continue
+            seen.add(oid)
+            blob = subprocess.check_output(["git", "-C", root, "cat-file", "blob", oid]).decode()
+            for page in parse_text(blob, lang, lambda path: True).pages():
+                pages[lang].setdefault(page.repo_path, page.staged_path[:-3] + ".html")
+    return pages
 
 
 def archived_revisions(root: Path, head: str, full_history: bool) -> list[str]:
@@ -85,8 +102,7 @@ def snapshot(root: Path, sha: str, approved: set[str]) -> dict[str, str]:
         mode, _, oid = entry.split()
         if mode not in ("100644", "100755"):
             continue
-        if path in approved or re.fullmatch(r"docs/figures/svg/[\w.-]+\.svg", path) \
-                or IMAGES.fullmatch(path):
+        if path in approved or IMAGES.fullmatch(path):
             result[path] = oid
     return result
 
@@ -202,7 +218,8 @@ def build_archive(root: Path, site: Path, work: Path, head: str,
                   prepare, scan_figures) -> list[dict]:
     store = site / "history"
     store.mkdir()
-    public = public_pages(root)
+    revisions = archived_revisions(root, head, full_history)
+    public = public_pages(root, revisions)
     allowed = set(OUTLINE_FILES.values()).union(*public.values())
     articles = {}
     rendered = {}
@@ -213,7 +230,6 @@ def build_archive(root: Path, site: Path, work: Path, head: str,
             write_json(store / f"{lang}.json", reader_layout(site / lang / "index.html"))
     asset = f"history/reader-{content_id(script)[:12]}.js"
     (site / asset).write_text(script)
-    revisions = archived_revisions(root, head, full_history)
     prefixes = Counter(sha[:8] for sha in revisions)
     tag_commits = set(tags.values())
     tagged_books = {}

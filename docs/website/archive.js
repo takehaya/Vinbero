@@ -121,7 +121,9 @@
                     const url = new URL(value, 'https://repo.invalid/' + source);
                     if (url.origin !== 'https://repo.invalid') continue;
                     const path = decodeURIComponent(url.pathname.slice(1)).replace(/\.html$/, '.md');
-                    const local = target.get(path) || target.get(path.replace(/\/?$/, '/README.md'));
+                    // As in the books, a directory is code, except under docs/.
+                    const local = target.get(path) || (path.startsWith('docs/')
+                        ? target.get(path.replace(/\/?$/, '/README.md')) : undefined);
                     const type = /\.\w+$/.test(path) ? 'blob' : 'tree';
                     el.href = (local || github + type + '/' + commit + '/' + path) + url.hash;
                 }

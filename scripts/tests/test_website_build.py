@@ -116,10 +116,14 @@ class TestWebsiteBuild(unittest.TestCase):
                 self.assertNotIn("README", rendered)
 
     def test_language_link_in_the_body_stays(self):
-        text = "# Title\n\nFirst paragraph.\n\n*(English: [README.md](./README.md))*\n"
-        self.assertEqual(build.strip_language_toggle(text), text)
-        text = "# Title\n\nEnglish: see [the guide](guide.md) for more.\n"
-        self.assertEqual(build.strip_language_toggle(text), text)
+        for text in (
+            "# Title\n\nFirst paragraph.\n\n*(English: [README.md](./README.md))*\n",
+            "# Title\n\nEnglish: see [the guide](guide.md) for more.\n",
+            "# Intro\n\nEnglish: see [the guide](guide.md).\n",
+            "# Intro\n\n*(English: see [the guide](guide.md))*\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(build.strip_language_toggle(text), text)
 
     def test_mermaid_blocks_become_escaped_pre_elements(self):
         text = (
@@ -139,6 +143,99 @@ class TestWebsiteBuild(unittest.TestCase):
             self.assertNotIn("```mermaid\nflowchart", rendered)
             # A fence that only shows Mermaid syntax stays a code block.
             self.assertIn("```text\n```mermaid\n```", rendered)
+
+    def test_open_or_indented_mermaid_fences(self):
+        links = build.Links(lang="en", own={})
+        src = build.Source(ROOT, "main")
+        # A fence that is never closed keeps its text, as any open fence does.
+        text = "# Title\n\n```mermaid\ngraph LR\n    A --> B\n"
+        for rendered in (
+            build.transform_markdown(text, "docs/design/en/x.md", "x.md", {}, links, src),
+            build.archive_markdown(text, "en"),
+        ):
+            self.assertIn("```mermaid\ngraph LR\n    A --> B\n", rendered)
+            self.assertNotIn("<pre", rendered)
+        # A diagram in a list item stays in the item.
+        text = "- Item\n\n  ~~~mermaid\n  graph LR\n    A --> B\n  ~~~\n"
+        rendered = build.transform_markdown(text, "docs/design/en/x.md", "x.md", {}, links, src)
+        self.assertIn('  <pre class="mermaid">\n  graph LR\n    A --&gt; B\n  </pre>', rendered)
+
+    def test_images_are_copied_into_the_book(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "design").mkdir()
+            (root / "design/prime.png").write_bytes(b"png")
+            (root / "docs/en").mkdir(parents=True)
+            src = build.Source(root, "main")
+            links = build.Links(lang="en", own={})
+            text = (
+                '<img src="../../design/prime.png" alt="">\n\n'
+                '![Mark](../../design/prime.png "Vinbero")\n\n'
+                '`<img src="../../design/example.png">`\n\n'
+                '```html\n<img src="../../design/example.png">\n```\n'
+                '![Remote](https://example.org/a.png)\n'
+            )
+            assets: set[str] = set()
+            rendered = build.transform_markdown(text, "docs/en/README.md", "intro.md", {}, links, src, assets)
+            self.assertIn('<img src="design/prime.png" alt="">', rendered)
+            self.assertIn('![Mark](design/prime.png "Vinbero")', rendered)
+            # Examples in code stay as they are, and need no file.
+            self.assertIn('`<img src="../../design/example.png">`', rendered)
+            self.assertIn('```html\n<img src="../../design/example.png">\n```', rendered)
+            self.assertIn("![Remote](https://example.org/a.png)", rendered)
+            self.assertEqual(assets, {"design/prime.png"})
+            for missing in ('<img src="../../design/missing.png">', "![x](../../design/missing.png)"):
+                with self.assertRaisesRegex(FileNotFoundError, "missing image"):
+                    build.transform_markdown(missing, "docs/en/README.md", "intro.md", {}, links, src)
+
+    def test_broken_image_in_a_built_page_fails_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site"
+            (site / "ja").mkdir(parents=True)
+            (site / "ja/index.html").write_text('<img src="design/prime.png">')
+            (site / "ja/design").mkdir()
+            (site / "ja/design/prime.png").write_bytes(b"png")
+            with mock.patch.object(build, "ROOT", Path(tmp)):
+                build.normalize_and_verify_built_site(site, {"ja": ({}, set())})
+                (site / "ja/page.html").write_text('<p><img alt="" src="../design/prime.png"></p>')
+                with self.assertRaisesRegex(SystemExit, "broken image"):
+                    build.normalize_and_verify_built_site(site, {"ja": ({}, set())})
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_printing_waits_for_the_diagrams(self):
+        script = "const mermaidScript = '../mermaid.min.js';\n" + (WEBSITE_DIR / "mermaid-init.js").read_text()
+        subprocess.run(["node", "-e", r"""
+const assert = require('node:assert/strict');
+const script = require('node:fs').readFileSync(0, 'utf8');
+const events = [];
+let loader;
+const block = {textContent: 'graph LR', removeAttribute() {}};
+const window = {
+    print: () => events.push('print'),
+    mermaid: {initialize() {}, run: async () => { events.push('drawn'); }},
+};
+const context = {
+    window, URL, console,
+    getComputedStyle: () => ({fontFamily: 'serif'}),
+    MutationObserver: class { observe() {} },
+    document: {
+        currentScript: {src: 'https://example.org/Vinbero/ja/mermaid-init.js?v=1'},
+        querySelectorAll: () => [block],
+        documentElement: {classList: {contains: () => false}},
+        body: {},
+        head: {append: element => { loader = element; }},
+        createElement: () => ({}),
+    },
+};
+require('node:vm').runInNewContext(script, context);
+assert.equal(loader.src, 'https://example.org/Vinbero/mermaid.min.js');
+window.print();
+setTimeout(() => {
+    assert.deepEqual(events, []);
+    loader.onload();
+    setTimeout(() => assert.deepEqual(events, ['drawn', 'print']), 10);
+}, 10);
+"""], input=script, text=True, check=True)
 
     def test_vendored_mermaid_is_checked_against_its_checksum(self):
         path = build.vendored_mermaid()
@@ -285,6 +382,20 @@ flowchart LR
         ja = "```sh\nvinbero sid list   # 一覧を表示\n```"
         self.assertTrue(parity.same_block(ja, "```sh\nvinbero sid list   # list the SIDs\n```"))
         self.assertFalse(parity.same_block(ja, "```sh\nvinbero sid get   # list the SIDs\n```"))
+        ja = "```yaml\nmultiplier: 3    # 3 回失敗で down\n```"
+        self.assertTrue(parity.same_block(ja, "```yaml\nmultiplier: 3    # down after three misses\n```"))
+        self.assertFalse(parity.same_block(ja, "```yaml\nmultiplier: 30   # down after three misses\n```"))
+
+    def test_mermaid_edge_text_and_classes(self):
+        ja = "```mermaid\nflowchart LR\n    leg1(( )):::leg --- pe1\n    pe1 <-. 転送 .-> p\n    A -- 文字 --> B\n```"
+        en = "```mermaid\nflowchart LR\n    leg1(( )):::leg --- pe1\n    pe1 <-. Forwarding .-> p\n    A -- text --> B\n```"
+        self.assertTrue(parity.same_block(ja, en))
+        for old, new in (("--- pe1", "--> pe2"), ("<-. Forwarding .-> p", "<-. Forwarding .-> q"),
+                         ("A -- text --> B", "A -- text --- B")):
+            with self.subTest(change=new):
+                self.assertFalse(parity.same_block(ja, en.replace(old, new)))
+        chain = "```mermaid\nflowchart LR\n    A --- B --- C\n```"
+        self.assertFalse(parity.same_block(chain, chain.replace("B", "D")))
 
     def test_report_lists_japanese_left_in_english_mermaid(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -415,6 +526,41 @@ class TestVersionHistory(unittest.TestCase):
             self.assertEqual(build.history.archived_revisions(root, merge, False), [merge])
             # A local build whose outline is not committed yet still has HEAD.
             self.assertEqual(build.history.archived_revisions(root, before, True), [before])
+
+    def test_a_page_taken_out_of_the_outlines_keeps_its_permalinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return build.history.git(root, *args)
+
+            def outlines(*pages):
+                for lang, name, intro in (("ja", "OUTLINE.md", "はじめに"), ("en", "OUTLINE.en.md", "Intro")):
+                    entries = "".join(f"- [{p}](docs/design/{lang}/{p}.md)\n" for p in pages)
+                    (root / "docs" / name).write_text(
+                        f"# Outline\n[{intro}](docs/{lang}/README.md)\n## Part 1: Design\n{entries}")
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "docs@example.org")
+            git("config", "user.name", "Docs test")
+            (root / "docs").mkdir()
+            outlines("vrf", "ecmp")
+            git("add", "docs")
+            git("commit", "-qm", "two pages")
+            first = git("rev-parse", "HEAD")
+            outlines("vrf")
+            git("commit", "-qam", "drop ecmp")
+            head = git("rev-parse", "HEAD")
+            self.assertNotIn("docs/design/en/ecmp.md", build.history.public_pages(root)["en"])
+            pages = build.history.public_pages(root, [head, first])
+            self.assertEqual(list(pages["en"]), ["docs/en/README.md", "docs/design/en/vrf.md", "docs/design/en/ecmp.md"])
+            self.assertEqual(pages["ja"]["docs/design/ja/ecmp.md"], "ecmp.html")
+
+    def test_pull_requests_build_head_only(self):
+        # "" is false in a GitHub expression: `cond && '' || x` always gives x.
+        workflow = (ROOT / ".github/workflows/pages.yml").read_text()
+        self.assertIn("SITE_BUILD_FLAGS: ${{ github.event_name != 'pull_request' && '--all-versions' || '' }}",
+                      workflow)
 
     def test_public_pages_follow_the_source_of_the_language(self):
         paths = build.history.public_pages(ROOT)
