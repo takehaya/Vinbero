@@ -2200,10 +2200,12 @@ func loadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf
 			continue
 		}
 		if _, err := mgr.AttachIRB(v.Name, vrf.IRB{
-			L3VRF:       v.IRB.L3VRF,
-			AnycastMAC:  v.IRB.AnycastMAC,
-			AnycastIPv4: v.IRB.AnycastIPv4,
-			AnycastIPv6: v.IRB.AnycastIPv6,
+			L3VRF:            v.IRB.L3VRF,
+			AnycastMAC:       v.IRB.AnycastMAC,
+			AnycastIPv4:      v.IRB.AnycastIPv4,
+			AnycastIPv6:      v.IRB.AnycastIPv6,
+			Mode:             v.IRB.Mode,
+			ArpNdSuppression: v.IRB.ArpNdSuppression,
 		}, irbOps); err != nil {
 			return err
 		}
@@ -2308,10 +2310,12 @@ func seedVrfIRBs(resMgr *netresource.ResourceManager, mgr *vrf.Manager) error {
 			owner = bridgeOwner[mirb.BridgeName]
 		}
 		if _, err := mgr.SetIRB(owner, vrf.IRB{
-			L3VRF:       mirb.L3VRF,
-			AnycastMAC:  mirb.AnycastMAC,
-			AnycastIPv4: mirb.AnycastIPv4,
-			AnycastIPv6: mirb.AnycastIPv6,
+			L3VRF:            mirb.L3VRF,
+			AnycastMAC:       mirb.AnycastMAC,
+			AnycastIPv4:      mirb.AnycastIPv4,
+			AnycastIPv6:      mirb.AnycastIPv6,
+			Mode:             mirb.Mode,
+			ArpNdSuppression: mirb.ArpNdSuppression,
 		}); err != nil {
 			return fmt.Errorf("seed irb for bridge %q from state: %w (fix the entry in the netresource state file, settings.state_path, and restart)", mirb.BridgeName, err)
 		}

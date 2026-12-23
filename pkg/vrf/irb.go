@@ -12,18 +12,50 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
-// IRB is the Symmetric EVPN IRB facet attached to a VRF's bridge domain (SVI).
+const (
+	IRBModeSymmetric  = "symmetric"
+	IRBModeAsymmetric = "asymmetric"
+)
+
+// IRB is the EVPN IRB facet attached to a VRF's bridge domain (SVI).
 type IRB struct {
-	L3VRF       string
-	AnycastMAC  string
-	AnycastIPv4 string
-	AnycastIPv6 string
+	L3VRF            string
+	AnycastMAC       string
+	AnycastIPv4      string
+	AnycastIPv6      string
+	Mode             string
+	ArpNdSuppression bool
 }
 
-// IRBOps is the kernel mechanics + persistence surface for Symmetric EVPN IRB.
+// NormalizeIRBMode canonicalizes mode: "" or "symmetric" -> "symmetric",
+// "asymmetric" -> "asymmetric". Any other value returns an error.
+func NormalizeIRBMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", IRBModeSymmetric:
+		return IRBModeSymmetric, nil
+	case IRBModeAsymmetric:
+		return IRBModeAsymmetric, nil
+	default:
+		return "", fmt.Errorf("irb mode %q: want %q or %q", mode, IRBModeSymmetric, IRBModeAsymmetric)
+	}
+}
+
+// IsAsymmetric reports whether the IRB facet runs in Asymmetric EVPN IRB mode.
+func (i IRB) IsAsymmetric() bool {
+	return strings.EqualFold(strings.TrimSpace(i.Mode), IRBModeAsymmetric)
+}
+
+// EffectiveArpNdSuppression reports whether remote EVPN RT2 MAC+IP routes
+// populate NUD_PERMANENT | NTF_EXT_LEARNED neighbors on this SVI.
+// Asymmetric IRB always requires remote SVI neighbors for bpf_fib_lookup.
+func (i IRB) EffectiveArpNdSuppression() bool {
+	return i.IsAsymmetric() || i.ArpNdSuppression
+}
+
+// IRBOps is the kernel mechanics + persistence surface for EVPN IRB.
 // *netresource.ResourceManager satisfies it; tests use a fake.
 type IRBOps interface {
-	ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF string) error
+	ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error
 	TeardownIRB(bridgeName string) error
 }
 
@@ -162,6 +194,10 @@ func (m *Manager) validateIRBLocked(vrfName string, in IRB) (IRB, string, error)
 	if err != nil {
 		return IRB{}, "", fmt.Errorf("vrf %q: %w", vrfName, err)
 	}
+	mode, err := NormalizeIRBMode(in.Mode)
+	if err != nil {
+		return IRB{}, "", fmt.Errorf("vrf %q: %w", vrfName, err)
+	}
 	for _, other := range m.byName {
 		if other.Name == vrfName || other.Bridge == nil || other.IRB == nil {
 			continue
@@ -172,10 +208,12 @@ func (m *Manager) validateIRBLocked(vrfName string, in IRB) (IRB, string, error)
 		}
 	}
 	return IRB{
-		L3VRF:       l3Name,
-		AnycastMAC:  mac,
-		AnycastIPv4: v4,
-		AnycastIPv6: v6,
+		L3VRF:            l3Name,
+		AnycastMAC:       mac,
+		AnycastIPv4:      v4,
+		AnycastIPv6:      v6,
+		Mode:             mode,
+		ArpNdSuppression: in.ArpNdSuppression,
 	}, v.Bridge.Name, nil
 }
 
@@ -202,7 +240,7 @@ func (m *Manager) AttachIRB(vrfName string, irb IRB, ops IRBOps) (VRF, error) {
 	if err != nil {
 		return VRF{}, err
 	}
-	if err := ops.ConfigureIRB(bridgeName, norm.L3VRF, norm.AnycastMAC, norm.AnycastIPv4, norm.AnycastIPv6, vrfName); err != nil {
+	if err := ops.ConfigureIRB(bridgeName, norm.L3VRF, norm.AnycastMAC, norm.AnycastIPv4, norm.AnycastIPv6, vrfName, norm.Mode, norm.ArpNdSuppression); err != nil {
 		return VRF{}, fmt.Errorf("vrf %q: %w on bridge %s: %w", vrfName, ErrIRBConfigure, bridgeName, err)
 	}
 	return m.SetIRB(vrfName, norm)
@@ -264,15 +302,54 @@ func (m *Manager) irbReferencingL3VRFLocked(l3VRFName string) []string {
 	return refs
 }
 
-func (m *Manager) irbGatewaysSnapshot() (map[bpf.BdIrbGwKey]bpf.BdIrbGwVal, error) {
+// SymmetricIRBReferencingL3VRF returns the sorted names of VRFs whose Symmetric
+// (non-asymmetric) IRB facet targets l3VRFName.
+func (m *Manager) SymmetricIRBReferencingL3VRF(l3VRFName string) []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var refs []string
+	for _, v := range m.byName {
+		if v.IRB != nil && !v.IRB.IsAsymmetric() && v.IRB.L3VRF == l3VRFName {
+			refs = append(refs, v.Name)
+		}
+	}
+	sort.Strings(refs)
+	return refs
+}
+
+// IRBInfoForBD returns the SVI bridge ifindex and IRB facet for bdID when a
+// managed VRF carries both a bridge facet with bdID and an attached IRB facet.
+func (m *Manager) IRBInfoForBD(bdID uint16) (sviIfindex uint32, irb IRB, ok bool) {
+	if bdID == 0 {
+		return 0, IRB{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, v := range m.byName {
+		if v.Bridge != nil && v.Bridge.BdID == bdID && v.IRB != nil {
+			return v.Bridge.Ifindex, *v.IRB, true
+		}
+	}
+	return 0, IRB{}, false
+}
+
+type irbGatewaySnapEntry struct {
+	key          bpf.BdIrbGwKey
+	l3VrfName    string
+	l3VrfID      uint32
+	l3VrfIfindex uint32
+	sviIfindex   uint32
+	asymmetric   bool
+}
+
+func (m *Manager) snapshotIRBGatewaysLocked() ([]irbGatewaySnapEntry, error) {
 	names := make([]string, 0, len(m.byName))
 	for name := range m.byName {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	gws := make(map[bpf.BdIrbGwKey]bpf.BdIrbGwVal)
+	seen := make(map[bpf.BdIrbGwKey]struct{})
+	out := make([]irbGatewaySnapEntry, 0)
 	for _, name := range names {
 		v := m.byName[name]
 		if v.IRB == nil || v.Bridge == nil {
@@ -289,12 +366,50 @@ func (m *Manager) irbGatewaysSnapshot() (map[bpf.BdIrbGwKey]bpf.BdIrbGwVal, erro
 		var key bpf.BdIrbGwKey
 		key.BdId = v.Bridge.BdID
 		copy(key.Mac[:], hw)
-		if _, dup := gws[key]; dup {
+		if _, dup := seen[key]; dup {
 			return nil, fmt.Errorf("vrf %q: duplicate irb gateway {bd_id=%d, mac=%s}", v.Name, key.BdId, hw)
 		}
-		gws[key] = bpf.BdIrbGwVal{
-			L3VrfId:    l3.ID,
-			SviIfindex: v.Bridge.Ifindex,
+		seen[key] = struct{}{}
+		var l3Ifindex uint32
+		if l3.Device != nil {
+			l3Ifindex = l3.Device.Ifindex
+		}
+		out = append(out, irbGatewaySnapEntry{
+			key:          key,
+			l3VrfName:    l3.Name,
+			l3VrfID:      l3.ID,
+			l3VrfIfindex: l3Ifindex,
+			sviIfindex:   v.Bridge.Ifindex,
+			asymmetric:   v.IRB.IsAsymmetric(),
+		})
+	}
+	return out, nil
+}
+
+func (m *Manager) irbGatewaysSnapshot(resolve func(string) (uint32, error)) (map[bpf.BdIrbGwKey]bpf.BdIrbGwVal, error) {
+	m.mu.RLock()
+	entries, err := m.snapshotIRBGatewaysLocked()
+	m.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	gws := make(map[bpf.BdIrbGwKey]bpf.BdIrbGwVal, len(entries))
+	for _, e := range entries {
+		l3Ifindex := e.l3VrfIfindex
+		if l3Ifindex == 0 && e.l3VrfName != "" && resolve != nil {
+			if idx, rerr := resolve(e.l3VrfName); rerr == nil && idx != 0 {
+				l3Ifindex = idx
+			}
+		}
+		var asym uint8
+		if e.asymmetric {
+			asym = 1
+		}
+		gws[e.key] = bpf.BdIrbGwVal{
+			L3VrfId:      e.l3VrfID,
+			SviIfindex:   e.sviIfindex,
+			L3VrfIfindex: l3Ifindex,
+			Asymmetric:   asym,
 		}
 	}
 	return gws, nil

@@ -60,6 +60,16 @@ func WithSRPolicyIDStore(store SRPolicyIDStore) Option {
 	return func(a *Applier) { a.srPolicyStore = store }
 }
 
+// WithIRBNeighOps overrides how remote EVPN RT2 MAC+IP entries program kernel
+// SVI NUD_PERMANENT | NTF_EXT_LEARNED neighbors. Defaults to Linux netlink.
+func WithIRBNeighOps(ops IRBNeighOps) Option {
+	return func(a *Applier) {
+		if ops != nil {
+			a.irbNeigh = ops
+		}
+	}
+}
+
 // mupOps is the subset of bpf.MapOperations the BGP MUP uplink path needs:
 // the F-TEID maps (mup_uplink_v4/v6_map) that the H.M.GTP{4,6}.D_TEID
 // behaviors read, and the ifindex -> uplink-instance map that scopes a
@@ -186,6 +196,7 @@ type Applier struct {
 	srPolicyStore  SRPolicyIDStore
 	sviNeighGRHook atomic.Pointer[func() (int, error)]
 	unicast        *unicastHeld
+	irbNeigh       IRBNeighOps
 	resolveIface   func(string) (int, error)
 	logger         *zap.Logger
 }
@@ -218,6 +229,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		mupGateDebt:  make(map[mupGateKey]int),
 		mupT1STStale: make(map[mupT1STEntry]struct{}),
 		unicast:      newUnicastHeld(),
+		irbNeigh:     netlinkIRBNeighOps{},
 		resolveIface: defaultResolveIface,
 		logger:       logger.Named("bgp.apply"),
 	}
@@ -281,19 +293,23 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 // entries are owner-tagged and reconciled separately.
 func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
-	defer a.unicast.mu.Unlock()
 	clear(a.unicast.paths)
 	clear(a.unicast.installed)
 	clear(a.unicast.pending)
 	routes, err := a.fib.List()
-	if err != nil {
-		return fmt.Errorf("list BGP FIB routes: %w", err)
-	}
 	var errs []error
-	for _, r := range routes {
-		if err := a.fib.Delete(r.Prefix); err != nil {
-			errs = append(errs, err)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("list BGP FIB routes: %w", err))
+	} else {
+		for _, r := range routes {
+			if derr := a.fib.Delete(r.Prefix); derr != nil {
+				errs = append(errs, derr)
+			}
 		}
+	}
+	a.unicast.mu.Unlock()
+	if irbErr := a.cleanupIRBNeighbors(); irbErr != nil {
+		errs = append(errs, irbErr)
 	}
 	return errors.Join(errs...)
 }

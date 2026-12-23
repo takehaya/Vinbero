@@ -65,6 +65,14 @@ type FdbRegistrar interface {
 // VrfSetPolicy via vrf.Programmer, which *bpf.MapOperations satisfies). Every
 // dependency is an interface (plus the resolve func) so the handlers can be
 // tested without netlink or a live BPF map.
+// IRBNeighborSyncer synchronizes or clears kernel SVI permanent neighbors
+// managed by the BGP EVPN applier when IRB facets attach, change mode, or detach.
+// *apply.Applier satisfies it.
+type IRBNeighborSyncer interface {
+	SyncIRBNeighborsForBD(bdID uint16)
+	ClearIRBNeighborsForBD(bdID uint16, sviIfindex int)
+}
+
 type VrfServer struct {
 	mgr      *vrf.Manager
 	prog     vrf.Programmer
@@ -76,6 +84,7 @@ type VrfServer struct {
 	irbs     vrf.IRBOps
 	fdb      FdbRegistrar
 	neigh    NeighRegistrar
+	irbNeigh IRBNeighborSyncer
 	evpn     *EvpnCoordinator // nil unless EVPN auto-advertise is on
 	// evpnReplay re-applies the EVPN loc-rib through the applier; nil when
 	// BGP is off. VrfBridgeAttach fires it when the VRF's binding imports
@@ -170,6 +179,12 @@ func (s *VrfServer) SetIRBOps(ops vrf.IRBOps) {
 // SetNeighWatcher installs the SVI neighbor watcher driven by IRB attach/detach.
 func (s *VrfServer) SetNeighWatcher(n NeighRegistrar) {
 	s.neigh = n
+}
+
+// SetIRBNeighborSyncer installs the applier hook that populates or clears SVI
+// NUD_PERMANENT | NTF_EXT_LEARNED neighbors when IRB facets change.
+func (s *VrfServer) SetIRBNeighborSyncer(n IRBNeighborSyncer) {
+	s.irbNeigh = n
 }
 
 // SetDeviceAttached installs the in-memory data-plane attachment check
@@ -1344,10 +1359,12 @@ func vrfToProto(v vrf.VRF) *v1.Vrf {
 	}
 	if v.IRB != nil {
 		out.Irb = &v1.VrfIrb{
-			L3Vrf:       v.IRB.L3VRF,
-			AnycastMac:  v.IRB.AnycastMAC,
-			AnycastIpv4: v.IRB.AnycastIPv4,
-			AnycastIpv6: v.IRB.AnycastIPv6,
+			L3Vrf:            v.IRB.L3VRF,
+			AnycastMac:       v.IRB.AnycastMAC,
+			AnycastIpv4:      v.IRB.AnycastIPv4,
+			AnycastIpv6:      v.IRB.AnycastIPv6,
+			Mode:             v.IRB.Mode,
+			ArpNdSuppression: v.IRB.ArpNdSuppression,
 		}
 	}
 	return out

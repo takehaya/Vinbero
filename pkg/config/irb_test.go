@@ -18,6 +18,16 @@ vrfs:
         anycast_mac: "02:00:00:00:01:00"
         anycast_ipv4: "10.10.0.1/24"
         anycast_ipv6: "2001:db8:10::1/64"
+    - name: evi-200
+      bridge:
+        name: br200
+        bd_id: 200
+      irb:
+        l3_vrf: tenant-a
+        anycast_mac: "02:00:00:00:02:00"
+        anycast_ipv4: "10.20.0.1/24"
+        mode: asymmetric
+        arp_nd_suppression: true
     - name: tenant-a
       table_id: 100
 `
@@ -25,8 +35,13 @@ vrfs:
 	if err != nil {
 		t.Fatalf("Load valid IRB config: %v", err)
 	}
-	if cfg.VRFs.Entries[0].IRB == nil || cfg.VRFs.Entries[0].IRB.L3VRF != "tenant-a" {
-		t.Fatalf("parsed IRB = %+v", cfg.VRFs.Entries[0].IRB)
+	if cfg.VRFs.Entries[0].IRB == nil || cfg.VRFs.Entries[0].IRB.L3VRF != "tenant-a" ||
+		cfg.VRFs.Entries[0].IRB.Mode != "" || cfg.VRFs.Entries[0].IRB.ArpNdSuppression {
+		t.Fatalf("parsed symmetric IRB = %+v", cfg.VRFs.Entries[0].IRB)
+	}
+	if cfg.VRFs.Entries[1].IRB == nil || cfg.VRFs.Entries[1].IRB.Mode != "asymmetric" ||
+		!cfg.VRFs.Entries[1].IRB.ArpNdSuppression {
+		t.Fatalf("parsed asymmetric IRB = %+v", cfg.VRFs.Entries[1].IRB)
 	}
 
 	invalidCases := []struct {
@@ -34,6 +49,20 @@ vrfs:
 		yaml    string
 		wantErr string
 	}{
+		{
+			name: "invalid irb mode",
+			yaml: `
+vrfs:
+  entries:
+    - name: evi-100
+      bridge: { name: br100, bd_id: 100 }
+      irb:
+        anycast_mac: "02:00:00:00:01:00"
+        anycast_ipv4: "10.10.0.1/24"
+        mode: hybrid
+`,
+			wantErr: "irb.mode",
+		},
 		{
 			name: "missing bridge",
 			yaml: `

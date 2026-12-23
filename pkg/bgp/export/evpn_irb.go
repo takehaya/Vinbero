@@ -16,13 +16,16 @@ import (
 
 var _ netlinkwatch.NeighSink = (*EVPNExporter)(nil)
 
-// BDIRBExportConfig configures Symmetric EVPN IRB Dual-TLV RT2 origination
-// for one bridge domain. L3Info MUST be resolved via Exporter.EnsureIRBL3SIDs
-// outside EVPNExporter.mu so EVPNExporter.mu and Exporter.mu never nest.
+// BDIRBExportConfig configures EVPN IRB RT2 MAC+IP origination for one bridge
+// domain. In Symmetric mode (Asymmetric=false), L3Info MUST be resolved via
+// Exporter.EnsureIRBL3SIDs outside EVPNExporter.mu so EVPNExporter.mu and
+// Exporter.mu never nest. In Asymmetric mode (Asymmetric=true), local SVI
+// neighbors originate L2-only RT2 MAC+IP routes without L3 SIDs or L3 RTs.
 type BDIRBExportConfig struct {
-	L3VRFName string
-	RouterMAC string
-	L3Info    L3IRBExportInfo
+	L3VRFName  string
+	RouterMAC  string
+	L3Info     L3IRBExportInfo
+	Asymmetric bool
 }
 
 func cloneBDIRBConfig(cfg *BDIRBExportConfig) *BDIRBExportConfig {
@@ -40,6 +43,7 @@ func irbConfigEqual(a, b *BDIRBExportConfig) bool {
 	}
 	return a.L3VRFName == b.L3VRFName &&
 		a.RouterMAC == b.RouterMAC &&
+		a.Asymmetric == b.Asymmetric &&
 		a.L3Info.Ready == b.L3Info.Ready &&
 		a.L3Info.V4SID == b.L3Info.V4SID &&
 		a.L3Info.V6SID == b.L3Info.V6SID &&
@@ -47,6 +51,10 @@ func irbConfigEqual(a, b *BDIRBExportConfig) bool {
 		a.L3Info.Structure == b.L3Info.Structure &&
 		a.L3Info.LocBehavior == b.L3Info.LocBehavior &&
 		sameStringSet(a.L3Info.L3ExportRTs, b.L3Info.L3ExportRTs)
+}
+
+func irbExportReady(cfg *BDIRBExportConfig) bool {
+	return cfg != nil && (cfg.Asymmetric || cfg.L3Info.Ready)
 }
 
 // SetBDIRB sets or updates the Symmetric IRB export configuration for bdID and
@@ -74,7 +82,7 @@ func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
 		e.refillMACsLocked(bdID, st)
 		return
 	}
-	if !cloned.L3Info.Ready {
+	if !irbExportReady(cloned) {
 		e.withdrawAllHostsLocked(bdID, st)
 		e.refillMACsLocked(bdID, st)
 		return
@@ -141,7 +149,7 @@ func (e *EVPNExporter) refillAllRT2Locked(bdID uint16, st *bdState) {
 
 func (e *EVPNExporter) refillHostsLocked(bdID uint16, st *bdState) {
 	cfg := e.irbCfg[bdID]
-	if cfg == nil || !cfg.L3Info.Ready {
+	if !irbExportReady(cfg) {
 		return
 	}
 	room := func() bool { return e.bdRT2RoomLocked(st) }
@@ -159,7 +167,7 @@ func (e *EVPNExporter) pruneStaleHostsLocked(bdID uint16, st *bdState) []bgp.EVP
 	var held []bgp.EVPNMACKey
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
 		_, stillLocal := st.localHosts[key]
-		if stillLocal && cfg != nil && cfg.L3Info.Ready && hostEligibleForIRB(key.IPAddr, cfg.L3Info) {
+		if stillLocal && irbExportReady(cfg) && hostEligibleForIRB(key.IPAddr, cfg) {
 			held = append(held, key)
 			continue
 		}
@@ -170,7 +178,7 @@ func (e *EVPNExporter) pruneStaleHostsLocked(bdID uint16, st *bdState) []bgp.EVP
 
 func (e *EVPNExporter) reconcileHostsLocked(bdID uint16, st *bdState, forceReAdvertise bool) {
 	cfg := e.irbCfg[bdID]
-	if cfg == nil || !cfg.L3Info.Ready {
+	if !irbExportReady(cfg) {
 		e.withdrawAllHostsLocked(bdID, st)
 		return
 	}
@@ -213,18 +221,50 @@ func selectIRBL3SID(ip netip.Addr, info L3IRBExportInfo) (netip.Addr, uint16, bo
 	return info.V6SID, 0, true
 }
 
-func hostEligibleForIRB(ipStr string, info L3IRBExportInfo) bool {
+func hostEligibleForIRB(ipStr string, cfg *BDIRBExportConfig) bool {
 	ip, err := netip.ParseAddr(ipStr)
 	if err != nil {
 		return false
 	}
-	_, _, ok := selectIRBL3SID(ip.Unmap(), info)
+	if cfg.Asymmetric {
+		return true
+	}
+	_, _, ok := selectIRBL3SID(ip.Unmap(), cfg.L3Info)
 	return ok
+}
+
+func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConfig, key bgp.EVPNMACKey, ip netip.Addr) (bgp.EVPNRoute, bool) {
+	r := bgp.EVPNRoute{
+		Type:             bgp.EVPNRouteTypeMACIP,
+		RD:               st.binding.RD,
+		RTs:              st.binding.ExportRTsForFamily(bgp.FamilyEVPN),
+		EthernetTag:      0,
+		MAC:              key.MAC,
+		IPAddr:           ip.String(),
+		SRv6SID:          st.sidStr,
+		SIDStructure:     st.structure,
+		EndpointBehavior: evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
+		NextHop:          e.nextHop,
+		RemoteSrc:        st.remoteSrc,
+	}
+	if cfg.Asymmetric {
+		return r, true
+	}
+	l3SID, l3Beh, ok := selectIRBL3SID(ip, cfg.L3Info)
+	if !ok {
+		return bgp.EVPNRoute{}, false
+	}
+	r.L3RTs = slices.Clone(cfg.L3Info.L3ExportRTs)
+	r.L3SRv6SID = l3SID.String()
+	r.L3SIDStructure = cfg.L3Info.Structure
+	r.L3EndpointBehavior = l3Beh
+	r.RouterMAC = cfg.RouterMAC
+	return r, true
 }
 
 func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey, force bool) error {
 	cfg := e.irbCfg[bdID]
-	if cfg == nil || !cfg.L3Info.Ready {
+	if !irbExportReady(cfg) {
 		return nil
 	}
 	_, alreadyAdv := st.advertisedHosts[key]
@@ -236,7 +276,7 @@ func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVP
 		return nil
 	}
 	ip = ip.Unmap()
-	l3SID, l3Beh, ok := selectIRBL3SID(ip, cfg.L3Info)
+	r, ok := e.buildIRBHostRouteLocked(st, cfg, key, ip)
 	if !ok {
 		return nil
 	}
@@ -245,34 +285,16 @@ func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVP
 		e.warnMACLimitLocked(bdID, st)
 		return nil
 	}
-	r := bgp.EVPNRoute{
-		Type:               bgp.EVPNRouteTypeMACIP,
-		RD:                 st.binding.RD,
-		RTs:                st.binding.ExportRTsForFamily(bgp.FamilyEVPN),
-		L3RTs:              slices.Clone(cfg.L3Info.L3ExportRTs),
-		EthernetTag:        0,
-		MAC:                key.MAC,
-		IPAddr:             ip.String(),
-		SRv6SID:            st.sidStr,
-		SIDStructure:       st.structure,
-		EndpointBehavior:   evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
-		L3SRv6SID:          l3SID.String(),
-		L3SIDStructure:     cfg.L3Info.Structure,
-		L3EndpointBehavior: l3Beh,
-		RouterMAC:          cfg.RouterMAC,
-		NextHop:            e.nextHop,
-		RemoteSrc:          st.remoteSrc,
-	}
 	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
-		e.logger.Error("advertise Dual-TLV RT2 for local IRB host",
+		e.logger.Error("advertise RT2 MAC+IP for local IRB host",
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr), zap.Error(err))
 		return err
 	}
 	st.advertisedHosts[key] = struct{}{}
 	delete(st.waitingHosts, key)
-	e.logger.Info("auto-advertised local IRB host as Dual-TLV EVPN RT2",
+	e.logger.Info("auto-advertised local IRB host as EVPN RT2 MAC+IP",
 		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr),
-		zap.String("l2_sid", r.SRv6SID), zap.String("l3_sid", r.L3SRv6SID))
+		zap.String("l2_sid", r.SRv6SID), zap.String("l3_sid", r.L3SRv6SID), zap.Bool("asymmetric", cfg.Asymmetric))
 	return nil
 }
 

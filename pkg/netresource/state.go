@@ -300,15 +300,17 @@ type ManagedBridge struct {
 	RuntimeMembers []string `json:"runtime_members,omitempty"`
 }
 
-// ManagedIRB persists a Symmetric EVPN IRB configuration applied to a bridge SVI.
+// ManagedIRB persists an EVPN IRB configuration applied to a bridge SVI.
 type ManagedIRB struct {
-	BridgeName  string `json:"bridge_name"`
-	OwnerVRF    string `json:"owner_vrf"`
-	L3VRF       string `json:"l3_vrf"`
-	AnycastMAC  string `json:"anycast_mac"`
-	AnycastIPv4 string `json:"anycast_ipv4,omitempty"`
-	AnycastIPv6 string `json:"anycast_ipv6,omitempty"`
-	OriginalMAC string `json:"original_mac,omitempty"`
+	BridgeName       string `json:"bridge_name"`
+	OwnerVRF         string `json:"owner_vrf"`
+	L3VRF            string `json:"l3_vrf"`
+	AnycastMAC       string `json:"anycast_mac"`
+	AnycastIPv4      string `json:"anycast_ipv4,omitempty"`
+	AnycastIPv6      string `json:"anycast_ipv6,omitempty"`
+	Mode             string `json:"mode,omitempty"`
+	ArpNdSuppression bool   `json:"arp_nd_suppression,omitempty"`
+	OriginalMAC      string `json:"original_mac,omitempty"`
 }
 
 func loadState(path string) (*ManagedState, error) {

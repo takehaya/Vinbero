@@ -41,9 +41,12 @@ type BpfBdIrbGwKey struct {
 }
 
 type BpfBdIrbGwVal struct {
-	_          structs.HostLayout
-	L3VrfId    uint32
-	SviIfindex uint32
+	_            structs.HostLayout
+	L3VrfId      uint32
+	SviIfindex   uint32
+	L3VrfIfindex uint32
+	Asymmetric   uint8
+	Pad          [3]uint8
 }
 
 type BpfBdLocalEsiVal struct {
@@ -341,6 +344,12 @@ type BpfStatsEntry struct {
 	Bytes   uint64
 }
 
+type BpfSviToBdVal struct {
+	_    structs.HostLayout
+	BdId uint16
+	Pad  uint16
+}
+
 type BpfTailcallCtx struct {
 	_            structs.HostLayout
 	L3Offset     uint16
@@ -512,6 +521,7 @@ type BpfMapSpecs struct {
 	SlotStatsServiceReturn *ebpf.MapSpec `ebpf:"slot_stats_service_return"`
 	SrPolicyMap            *ebpf.MapSpec `ebpf:"sr_policy_map"`
 	StatsMap               *ebpf.MapSpec `ebpf:"stats_map"`
+	SviToBdMap             *ebpf.MapSpec `ebpf:"svi_to_bd_map"`
 	TailcallCtxMap         *ebpf.MapSpec `ebpf:"tailcall_ctx_map"`
 }
 
@@ -609,6 +619,7 @@ type BpfMaps struct {
 	SlotStatsServiceReturn *ebpf.Map `ebpf:"slot_stats_service_return"`
 	SrPolicyMap            *ebpf.Map `ebpf:"sr_policy_map"`
 	StatsMap               *ebpf.Map `ebpf:"stats_map"`
+	SviToBdMap             *ebpf.Map `ebpf:"svi_to_bd_map"`
 	TailcallCtxMap         *ebpf.Map `ebpf:"tailcall_ctx_map"`
 }
 
@@ -676,6 +687,7 @@ func (m *BpfMaps) Close() error {
 		m.SlotStatsServiceReturn,
 		m.SrPolicyMap,
 		m.StatsMap,
+		m.SviToBdMap,
 		m.TailcallCtxMap,
 	)
 }

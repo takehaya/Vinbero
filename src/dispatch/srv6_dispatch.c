@@ -67,32 +67,6 @@ static __always_inline int l3_for_kernel_v4(struct iphdr *iph)
     return (d0 & 0xf0) == 0xe0 || iph->daddr == 0xffffffff;
 }
 
-// Decrement IPv4 TTL and update header checksum via RFC 1624 Eq. 3 in host order.
-// Returns 0 when TTL <= 1 so the caller drops before encapsulation.
-static __always_inline int irb_decrement_ttl_v4(struct iphdr *iph)
-{
-    __u8 old_ttl = iph->ttl;
-    if (old_ttl <= 1)
-        return 0;
-
-    iph->ttl = old_ttl - 1;
-    __u16 old_w = ((__u16)old_ttl << 8) | iph->protocol;
-    __u16 new_w = ((__u16)(old_ttl - 1) << 8) | iph->protocol;
-    __u32 sum = (~bpf_ntohs(iph->check) & 0xffff) + (~old_w & 0xffff) + new_w;
-    sum = (sum & 0xffff) + (sum >> 16);
-    sum = (sum & 0xffff) + (sum >> 16);
-    iph->check = bpf_htons((__u16)(~sum & 0xffff));
-    return 1;
-}
-
-static __always_inline int irb_decrement_hoplimit_v6(struct ipv6hdr *ip6h)
-{
-    if (ip6h->hop_limit <= 1)
-        return 0;
-    ip6h->hop_limit--;
-    return 1;
-}
-
 // vrf_id selects the VRF whose headend entries the packet is matched against.
 static __always_inline int process_headend_v4(
     struct xdp_md *ctx,

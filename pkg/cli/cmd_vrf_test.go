@@ -81,6 +81,9 @@ func TestVrfRequests(t *testing.T) {
 		{name: "irb-attach", rpc: r.irbAttach,
 			args: []string{"vrf", "irb-attach", "--vrf", "evi-100", "--l3-vrf", "tenant-a", "--anycast-mac", "02:00:00:00:01:00", "--anycast-ipv4", "10.10.0.1/24", "--anycast-ipv6", "2001:db8:10::1/64"},
 			want: &v1.VrfIrbAttachRequest{VrfName: "evi-100", Irb: &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24", AnycastIpv6: "2001:db8:10::1/64"}}},
+		{name: "irb-attach asymmetric", rpc: r.irbAttach,
+			args: []string{"vrf", "irb-attach", "--vrf", "evi-100", "--l3-vrf", "tenant-a", "--anycast-mac", "02:00:00:00:01:00", "--anycast-ipv4", "10.10.0.1/24", "--mode", "asymmetric", "--arp-nd-suppression"},
+			want: &v1.VrfIrbAttachRequest{VrfName: "evi-100", Irb: &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24", Mode: "asymmetric", ArpNdSuppression: true}}},
 		{name: "irb-detach", rpc: r.irbDetach,
 			args: []string{"vrf", "irb-detach", "--vrf", "evi-100"},
 			want: &v1.VrfIrbDetachRequest{VrfName: "evi-100"}},
@@ -124,7 +127,7 @@ func TestVrfOutput(t *testing.T) {
 		{[]string{"vrf", "bridge-detach", "--vrf", "evi-100"}, "detached\n"},
 		{[]string{"vrf", "bridge-member-add", "--vrf", "evi-100", "--interface", "veth0"}, "vrf evi-100: veth0 added to bridge br100 (members: eth1,veth0)\n"},
 		{[]string{"vrf", "bridge-member-remove", "--vrf", "evi-100", "--interface", "veth1"}, "vrf evi-100: veth1 removed from bridge br100\n"},
-		{[]string{"vrf", "irb-attach", "--vrf", "evi-100", "--l3-vrf", "tenant-a", "--anycast-mac", "02:00:00:00:01:00", "--anycast-ipv4", "10.10.0.1/24"}, "vrf evi-100: irb attached (l3_vrf=tenant-a anycast_mac=02:00:00:00:01:00)\n"},
+		{[]string{"vrf", "irb-attach", "--vrf", "evi-100", "--l3-vrf", "tenant-a", "--anycast-mac", "02:00:00:00:01:00", "--anycast-ipv4", "10.10.0.1/24"}, "vrf evi-100: irb attached (l3_vrf=tenant-a mode=symmetric arp_nd_suppression=false anycast_mac=02:00:00:00:01:00)\n"},
 		{[]string{"vrf", "irb-detach", "--vrf", "evi-100"}, "detached\n"},
 		{[]string{"vrf", "ac-add", "--vrf", "vrf100", "--interface", "eth0", "--vlan", "100"}, "vrf vrf100 (vrf_id=3): 2 access circuit(s)\n"},
 		{[]string{"vrf", "ac-remove", "--vrf", "vrf100", "--interface", "eth0"}, "removed\n"},
@@ -146,9 +149,11 @@ func TestVrfIrbList(t *testing.T) {
 			SviIfindex: 9,
 			L3VrfId:    3,
 			Irb: &v1.VrfIrb{
-				L3Vrf:       "tenant-a",
-				AnycastMac:  "02:00:00:00:01:00",
-				AnycastIpv4: "10.10.0.1/24",
+				L3Vrf:            "tenant-a",
+				AnycastMac:       "02:00:00:00:01:00",
+				AnycastIpv4:      "10.10.0.1/24",
+				Mode:             "asymmetric",
+				ArpNdSuppression: true,
 			},
 		}},
 	}
@@ -158,7 +163,7 @@ func TestVrfIrbList(t *testing.T) {
 	}
 	checkRows(t, out, []map[string]string{{
 		"VRF": "evi-100", "BRIDGE": "br100", "BD_ID": "100",
-		"L3_VRF": "tenant-a", "L3_VRF_ID": "3",
+		"L3_VRF": "tenant-a", "L3_VRF_ID": "3", "MODE": "asymmetric", "ARP_ND_SUPP": "true",
 		"ANYCAST_MAC": "02:00:00:00:01:00", "ANYCAST_IPV4": "10.10.0.1/24", "ANYCAST_IPV6": "-",
 	}})
 	checkJSON(t, run, r.irbList.resp.Irbs, "vrf", "irb-list")

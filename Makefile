@@ -217,8 +217,8 @@ site: site-image ## Build the documentation site into build/site/ in Docker (SIT
 site-local: ## Build the documentation site into build/site/ with a local mdbook 0.4.43 (SITE_VERSIONS=1 adds tags and commit history)
 	python3 docs/website/build.py $(SITE_BUILD_FLAGS)
 
-site-serve: ## Serve build/site/ on http://localhost:$(SITE_PORT)/
-	python3 -m http.server -d build/site $(SITE_PORT)
+site-serve: ## Serve build/site/ like GitHub Pages (404.html for missing paths) on localhost:$(SITE_PORT), under MDBOOK_SITE_URL
+	python3 docs/website/serve.py --port $(SITE_PORT) --prefix "$${MDBOOK_SITE_URL:-/}" build/site
 
 ## Env:
 .PHONY: remove-ebpfmap show-trace_pipe

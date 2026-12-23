@@ -439,7 +439,7 @@ struct {
     __uint(map_flags, BPF_F_RDONLY_PROG);
 } bd_local_esi_map SEC(".maps");
 
-// Symmetric EVPN IRB: global enable gate + {bd_id, dmac} -> {l3_vrf_id, svi_ifindex}.
+// EVPN IRB: global enable gate + {bd_id, dmac} -> gateway params + svi_ifindex -> bd_id.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, __u32);
@@ -455,6 +455,14 @@ struct {
     __uint(max_entries, 1024);
     __uint(map_flags, BPF_F_RDONLY_PROG);
 } bd_irb_gw_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u32);
+    __type(value, struct svi_to_bd_val);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
+} svi_to_bd_map SEC(".maps");
 
 static __always_inline const struct bd_irb_gw_val *irb_gw_lookup(
     __u16 bd_id, const __u8 *dmac)
