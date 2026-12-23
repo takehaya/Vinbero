@@ -66,6 +66,34 @@ Regenerate and commit generated outputs locally whenever their inputs change:
 - **Mermaid** is drawn in the browser by `docs/website/mermaid-init.js` with the vendored build in `docs/website/vendor/` (update steps in its `README.md`); no CDN.
 - **Verify**: `python3 -m unittest scripts.tests.test_website_build`, then `make site-local` (or `make site` in Docker) and `make site-serve`.
 
+### Terms in both books
+
+Follow the words the code, CLI and proto use, and RFC 8986 / RFC 9252 / RFC 8402 for SRv6. Japanese pages write technical nouns in Latin script with a half-width space next to Japanese text: plugin, slot and map too (not プラグイン, スロット, マップ). The CLI is `vinbero`; write `vbctl` only for commands run inside the interop-clab image, where it is a symlink. Neighbour: "neighbour" for the Linux neighbour table and its entries (ARP / NDP), "neighbor" for a BGP neighbor; protocol names keep the RFC spelling (Neighbor Discovery, Neighbor Solicitation).
+
+| Japanese | English |
+|---|---|
+| 往路 / 復路 | forward path / return path |
+| 回線 | circuit (an L2 headend circuit); AC for an attachment circuit |
+| 掃除 | sweep (restart sweep, CNI sweep, `.swept`) |
+| 台帳 | ledger |
+| 記録 | record |
+| 公開 | publish / publication |
+| 述べていない状態 | unstated state |
+| 委譲 / 引継ぎ | delegation / takeover (take over) |
+| 取り込み | import (routes); take in (CSIDs into the allocator) |
+| 撤去 | removal |
+| 書き直し待ち | pending rewrite |
+| 停止 (while vinberod is down) | outage |
+| 数値 (verifier) | scalar |
+| 組み立て / 組み立て直し | build / rebuild |
+| 複製計画 | replication plan |
+| 差し替え | replacement |
+| 閉じた / 開いた table | closed / open table |
+| 実体化 | materialize |
+| 独立 aux | standalone aux |
+| 隣接解決 | adjacency resolution |
+| 組み込み | built-in |
+
 ## Verification & Commit Checklist
 
 Before committing or opening a PR:
