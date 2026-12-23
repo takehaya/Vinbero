@@ -64,7 +64,8 @@ Regenerate and commit generated outputs locally whenever their inputs change:
 - **Parity** (`docs/website/parity.py`, printed by every build): the same number of headings per level, and fenced code blocks that match line for line except the comment on a line with Japanese text. Mermaid blocks keep the same lines, node IDs, participants and arrows; only label text is translated. No Japanese in an English code block. Any difference fails the build (`--strict`, in CI and in `make site` / `make site-local`).
 - **Links**: link to the same-language counterpart of another page. Relative links to code and configs become GitHub links. A broken relative link or anchor fails the build; anchors use mdBook's heading slugs.
 - **Mermaid** is drawn in the browser by `docs/website/mermaid-init.js` with the vendored build in `docs/website/vendor/` (update steps in its `README.md`); no CDN.
-- **Verify**: `python3 -m unittest scripts.tests.test_website_build`, then `make site-local` (or `make site` in Docker) and `make site-serve`.
+- **Permalinks** (`commit/<sha>/<lang>/<page>.html`) and releases older than the eight built books have no files: GitHub Pages serves the site's `404.html` for them, and `docs/website/archive.js` in that page finds the revision in `commits.json` (a release in `versions.json`). A commit costs one entry in `commits.json`; revisions with the same documents share one catalogue in `history/`.
+- **Verify**: `python3 -m unittest scripts.tests.test_website_build`, then `make site-local` (or `make site` in Docker) and `make site-serve`, which serves `404.html` for missing paths as Pages does (set `MDBOOK_SITE_URL` to the same value for both).
 
 ### Terms in both books
 

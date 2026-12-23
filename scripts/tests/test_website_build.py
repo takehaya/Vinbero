@@ -539,27 +539,196 @@ class TestVersionHistory(unittest.TestCase):
             self.assertEqual(build.history.snapshot(root, "HEAD", {"docs/ja/handtest.md", "docs/ja/alias.md"}),
                              {"docs/ja/handtest.md": build.history.git(root, "rev-parse", "HEAD:docs/ja/handtest.md")})
 
-    def test_nested_permalink_and_short_redirect(self):
-        sha = "0123456789" * 4
-        pages = {
-            "intro.html": ("Home", "docs/ja/README.md", "intro"),
-            "cli/capture.html": ("<Capture>", "docs/ja/cli/capture.md", "article"),
+    def test_a_commit_costs_one_entry_and_shares_its_catalogue(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return build.history.git(root, *args)
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "docs@example.org")
+            git("config", "user.name", "Docs test")
+            for lang, name in (("ja", "OUTLINE.md"), ("en", "OUTLINE.en.md")):
+                (root / f"docs/design/{lang}").mkdir(parents=True)
+                (root / f"docs/{lang}").mkdir()
+                (root / f"docs/{lang}/README.md").write_text(f"# Home {lang}\n")
+                (root / f"docs/design/{lang}/a.md").write_text(f"# A {lang}\n")
+                (root / "docs" / name).write_text(
+                    f"# Outline\n[Home](docs/{lang}/README.md)\n## Part 1: Pages\n"
+                    f"### Chapter\n- [A](docs/design/{lang}/a.md) | About A\n")
+            git("add", "docs")
+            git("commit", "-qm", "docs")
+            first = git("rev-parse", "HEAD")
+            git("commit", "--allow-empty", "-qm", "code only")
+            second = git("rev-parse", "HEAD")
+            (root / "docs/design/en/a.md").write_text("# A en\n\nChanged.\n")
+            git("commit", "-qam", "change a page")
+            head = git("rev-parse", "HEAD")
+            (root / "docs/website").mkdir()
+            (root / "docs/website/archive.js").write_text("")
+            site = root / "site"
+            site.mkdir()
+            with mock.patch.object(build.history, "render_articles") as render, \
+                    mock.patch.object(build.history, "reader_layout", return_value={}):
+                legacy = build.history.build_archive(
+                    root, site, root / "work", head, {"v0.1.0": first}, {"main"}, True,
+                    lambda text, lang: text, lambda raw: [], "/Vinbero/")
+            # No file per commit: the 404 page opens every permalink.
+            self.assertFalse((site / "commit").exists())
+            commits = json.loads((site / "commits.json").read_text())
+            self.assertEqual(set(commits), {first, second, head})
+            self.assertEqual(commits[first], commits[second])
+            self.assertNotEqual(commits[first], commits[head])
+            self.assertEqual(len(list((site / "history").glob("catalogue-*.json"))), 2)
+            data = json.loads((site / f"history/catalogue-{commits[second]}.json").read_text())
+            self.assertEqual(data["books"]["en"]["a.html"][1], "docs/design/en/a.md")
+            self.assertEqual(legacy, [{"version": "v0.1.0", "label": "v0.1.0", "commit": first,
+                                       "path": "v0.1.0/", "archive": True,
+                                       "catalogue": commits[first], "languages": ["ja", "en"]}])
+            page = (site / "404.html").read_text()
+            self.assertRegex(page, r'<script defer src="/Vinbero/history/reader-\w+\.js" data-root="/Vinbero/">')
+            self.assertIn('href="/Vinbero/ja/css/variables.css"', page)
+            self.assertIn('name="robots" content="noindex"', page)
+            # A chapter page has the heading and table of the books' chapter pages.
+            articles = render.call_args.args[0].values()
+            self.assertIn("# Chapter\n\n## In this chapter\n\n| Page | Summary |\n|---|---|\n"
+                          "| [A](../docs/design/en/a.md) | About A |\n", articles)
+            self.assertTrue(any("## この章の構成" in text for text in articles))
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_the_404_page_routes_permalinks_and_other_paths(self):
+        script = (WEBSITE_DIR / "archive.js").read_text()
+        subprocess.run(["node", "-e", r"""
+const assert = require('node:assert/strict');
+const script = require('node:fs').readFileSync(0, 'utf8');
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sha = 'a'.repeat(40), twin = 'a'.repeat(39) + 'b', other = 'ab' + 'c'.repeat(38);
+const site = 'https://example.org/Vinbero/';
+const files = {
+    'commits.json': {[sha]: 'k1', [twin]: 'k1', [other]: 'k2'},
+    'versions.json': [{version: 'main'}, {version: 'v0.1.0', archive: true, commit: other, catalogue: 'k2'}],
+    'history/catalogue-k1.json': {books: {ja: {'intro.html': ['Home', 'docs/ja/README.md', 'x'],
+                                               'vrf.html': ['VRF', 'docs/design/ja/vrf.md', 'v']},
+                                         en: {'intro.html': ['Home', 'docs/en/README.md', 'y']}}},
+    'history/catalogue-k2.json': {books: {ja: {'intro.html': ['Home', 'docs/ja/README.md', 'x']}}},
+    'history/ja.json': {styles: []}, 'history/en.json': {styles: []}, 'history/v.json': '<h1>VRF</h1>', 'history/x.json': '<h1>Home</h1>',
+    'ja/404.html': 'ja 404', 'en/404.html': 'en 404',
+};
+// The events of opening href: redirects, documents written, and for a page
+// that the reader shows, its title, language and the article it fetched.
+// The fake DOM stops the reader when it starts to build the page.
+async function open(href) {
+    const events = [];
+    const location = new URL(href);
+    location.replace = url => events.push('replace ' + url);
+    const history = {replaceState: (state, title, url) => events.push('url ' + url)};
+    const document = {
+        currentScript: {dataset: {root: '/Vinbero/'}},
+        documentElement: {},
+        open: () => {}, close: () => {},
+        write: text => events.push('write ' + text),
+        createElement: () => { throw new Error('page shown'); },
+        getElementById: id => id === 'body-container' ? {} : null,
+    };
+    const fetch = async (url, options) => {
+        const name = String(url).startsWith(site) ? String(url).slice(site.length) : null;
+        if (/^history\/[a-z]\.json$/.test(name)) events.push('article ' + name);
+        // Each deployment changes these: a cached copy would be stale.
+        if (/^(commits|versions|history\/(ja|en))\.json$/.test(name) && options?.cache !== 'no-cache') {
+            events.push('cached ' + name);
         }
+        const body = files[name];
+        return {ok: body !== undefined, json: async () => body, text: async () => body};
+    };
+    require('node:vm').runInNewContext(script, {
+        document, location, history, fetch, URL,
+        console: {error: (message, error) => { if (error.message !== 'page shown') events.push('error ' + error); }},
+    });
+    await wait(20);
+    if (document.title) events.push(document.title + ' ' + document.documentElement.lang);
+    return events;
+}
+(async () => {
+    // A page of a full permalink or of an archived release opens.
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/vrf.html#h'),
+                     ['article history/v.json', 'VRF · aaaaaaaaaaaa · Vinbero ja']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/'), ['article history/x.json', 'Home · aaaaaaaaaaaa · Vinbero ja']);
+    // As on Pages, a name without .html finds the page, shown at its .html URL.
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/vrf?x=1#h'),
+                     ['url ' + site + 'commit/' + sha + '/ja/vrf.html?x=1#h', 'article history/v.json',
+                      'VRF · aaaaaaaaaaaa · Vinbero ja']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/index'),
+                     ['url ' + site + 'commit/' + sha + '/ja/index.html', 'article history/x.json',
+                      'Home · aaaaaaaaaaaa · Vinbero ja']);
+    assert.deepEqual(await open(site + 'v0.1.0/ja/index.html'), ['article history/x.json', 'Home · v0.1.0 · Vinbero ja']);
+    // A short hash moves to the full permalink and keeps the rest of the URL.
+    assert.deepEqual(await open(site + 'commit/abccccc/ja/vrf.html?x=1#h'),
+                     ['replace ' + site + 'commit/' + other + '/ja/vrf.html?x=1#h']);
+    assert.deepEqual(await open(site + 'commit/%61bccccc/ja/vrf.html'),
+                     ['replace ' + site + 'commit/' + other + '/ja/vrf.html']);
+    assert.deepEqual(await open(site + '%63ommit/abccccc/ja/vrf%2Ehtml'),
+                     ['replace ' + site + 'commit/' + other + '/ja/vrf%2Ehtml']);
+    // An ambiguous, unknown or too short hash is not found.
+    assert.deepEqual(await open(site + 'commit/aaaaaaa/ja/vrf.html'), ['write ja 404']);
+    assert.deepEqual(await open(site + 'commit/' + 'f'.repeat(40) + '/en/vrf.html'), ['write en 404']);
+    assert.deepEqual(await open(site + 'commit/abc/en/'), ['write en 404']);
+    // The root of a version opens a book, English first.
+    assert.deepEqual(await open(site + 'commit/' + sha + '/#top'), ['replace ' + site + 'commit/' + sha + '/en/#top']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/index.html'), ['replace ' + site + 'commit/' + sha + '/en/']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/index'), ['replace ' + site + 'commit/' + sha + '/en/']);
+    // A release read from the archive is found through versions.json.
+    assert.deepEqual(await open(site + 'v0.1.0/'), ['replace ' + site + 'v0.1.0/ja/']);
+    assert.deepEqual(await open(site + 'v0.1.0/index'), ['replace ' + site + 'v0.1.0/ja/']);
+    assert.deepEqual(await open(site + 'v0.2.0/ja/a.html'), ['write ja 404']);
+    // A page or language that the revision lacks, and any other path.
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/missing.html'), ['write ja 404']);
+    assert.deepEqual(await open(site + 'commit/' + other + '/en/'), ['write en 404']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/de/'), ['write ja 404']);
+    assert.deepEqual(await open(site + 'en/missing.html'), ['write en 404']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/ja/design/en/vrf.html'), ['write ja 404']);
+    assert.deepEqual(await open(site + 'v0.1.0/ja/en/missing.html'), ['write ja 404']);
+    assert.deepEqual(await open(site + 'v0.1.0/en/missing.html'), ['write en 404']);
+    assert.deepEqual(await open(site + 'commit/' + sha + '/en/%XX'), ['write en 404']);
+    assert.deepEqual(await open('https://example.org/elsewhere/en/'), ['write ja 404']);
+})().catch(error => { console.log(error); process.exit(1); });
+"""], input=script, text=True, check=True)
+
+    def test_local_server_serves_the_404_page_like_pages(self):
+        import functools
+        import serve
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
         with tempfile.TemporaryDirectory() as tmp:
             site = Path(tmp)
-            build.history.write_reader(site, f"commit/{sha}", sha, sha, {"books": {"ja": pages}},
-                                       "history/reader.js", True)
-            url = f"commit/{sha}/ja/cli/capture.html"
-            page = (site / url).read_text()
-            self.assertIn('src="../../../../history/reader.js"', page)
-            self.assertIn('href="../../../../ja/css/variables.css"', page)
-            self.assertIn(f'data-commit="{sha}"', page)
-            self.assertIn('&lt;Capture&gt;', page)
-            self.assertIn(f"/blob/{sha}/docs/ja/cli/capture.md", page)
-            alias = (site / f"commit/{sha[:8]}/ja/cli/capture.html").read_text()
-            self.assertIn(f"../../../{sha}/ja/cli/capture.html", alias)
-            self.assertIn("location.hash", alias)
-            self.assertTrue((site / f"commit/{sha}/ja/index.html").is_file())
+            (site / "404.html").write_text("not found page")
+            (site / "ja").mkdir()
+            (site / "ja/index.html").write_text("home")
+            (site / "history").mkdir()
+            handler = functools.partial(serve.PagesHandler, directory=tmp, prefix="/Vinbero/")
+            with mock.patch.object(serve.PagesHandler, "log_message"), \
+                    ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                url = f"http://127.0.0.1:{server.server_address[1]}"
+
+                def get(path):
+                    try:
+                        with urllib.request.urlopen(url + path) as response:
+                            return response.status, response.read().decode()
+                    except urllib.error.HTTPError as error:
+                        with error:
+                            return error.code, error.read().decode()
+
+                self.assertEqual(get("/Vinbero/ja/"), (200, "home"))
+                self.assertEqual(get("/Vinbero/ja/index.html?x=1"), (200, "home"))
+                self.assertEqual(get("/Vinbero/commit/0123456/ja/a.html"), (404, "not found page"))
+                self.assertEqual(get("/Vinbero/history/"), (404, "not found page"))
+                self.assertEqual(get("/ja/"), (404, "not found page"))
+                server.shutdown()
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
 
@@ -680,7 +849,9 @@ class TestVersionHistory(unittest.TestCase):
             with mock.patch.object(build.history, "render_articles"), \
                     mock.patch.object(build.history, "reader_layout", return_value={}):
                 build.history.build_archive(root, site, work, head, {}, {"main"}, True, prepare, lambda raw: [])
-            data = __import__("json").loads((site / f"commit/{head}/archive.json").read_text())
+            json = __import__("json")
+            key = json.loads((site / "commits.json").read_text())[head]
+            data = json.loads((site / f"history/catalogue-{key}.json").read_text())
             self.assertEqual(data["books"]["en"]["intro.html"][1], "docs/en/home.md")
             # Every image type the books copy is in the archive too.
             self.assertIn("shot.jpg", data["diagrams"])

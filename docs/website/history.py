@@ -7,6 +7,12 @@ A permalink loads its revision's catalogue and the requested article only.
 Only commits on the first-parent line of the published commit whose tree has
 docs/OUTLINE.md get permalinks: main moves by merge commits, and the books
 start with the outline.
+
+A permalink has no file of its own. GitHub Pages serves the site's 404.html
+for every path without a file, and that page runs the reader, which finds
+the revision in commits.json. A commit costs one entry there; revisions
+whose documents are the same share one catalogue file, and every article
+is stored once.
 """
 from __future__ import annotations
 
@@ -20,7 +26,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from outline import LANGS, OUTLINE_FILES, parse_outline, parse_text
-from sitepages import redirect_page, root_page
+from sitepages import chapter_markdown
 
 TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 REPO_URL = "https://github.com/takehaya/Vinbero"
@@ -164,16 +170,24 @@ def reader_layout(index: Path) -> dict:
     }
 
 
-def entry(lang: str, url: str, label: str, sha: str, title: str, source: str,
-          site_root: str, script: str) -> str:
-    """Small static entry point, including a pinned fallback without JS."""
-    depth = url.count("/")
-    prefix = "../" * (depth + 1) + site_root
-    styles = "".join(f'<link rel="stylesheet" href="{prefix}{lang}/{name}">' for name in EARLY_STYLES)
-    repo = f"{REPO_URL}/blob/{sha}/{source}"
-    msg = "この版を GitHub で読む" if lang == "ja" else "Read this revision on GitHub"
+def write_catalogue(store: Path, data: dict) -> str:
+    """Store a revision's catalogue once per content and return its key."""
+    body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    key = content_id(body)[:16]
+    path = store / f"catalogue-{key}.json"
+    if not path.exists():
+        path.write_text(body + "\n")
+    return key
+
+
+def not_found_page(site_url: str, script: str) -> str:
+    """The site's 404.html: the archive reader, which opens a permalink or
+    an archived release from the URL alone and shows the book's own 404
+    page for any other path. Served at any depth, so every URL is absolute."""
+    root = html.escape(site_url, quote=True)
+    styles = "".join(f'<link rel="stylesheet" href="{root}ja/{name}">' for name in EARLY_STYLES)
     return f"""<!doctype html>
-<html lang="{lang}" class="sidebar-hidden archived"><head>
+<html class="sidebar-hidden archived"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex"><meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="">
@@ -181,42 +195,23 @@ def entry(lang: str, url: str, label: str, sha: str, title: str, source: str,
 {styles}
 <style>#fallback{{max-width:820px;margin:4em auto;padding:0 20px}}
 #fallback a{{color:inherit;text-decoration:underline}}</style>
-<link rel="icon" href="{prefix}{lang}/favicon.png">
-<title>{html.escape(title)} · {label[:12]} · Vinbero</title>
-<script defer src="{prefix}{script}" data-version="{label}" data-commit="{sha}"
- data-root="{prefix}" data-page="{url}"></script></head>
-<body><div id="fallback"><p>{html.escape(title)}</p><a href="{repo}">{msg}</a></div></body></html>"""
-
-
-def write_reader(site: Path, folder: str, label: str, sha: str, data: dict,
-                 script: str, short: bool = False) -> None:
-    books = data["books"]
-    version_dir = site / folder
-    version_dir.mkdir(parents=True)
-    (version_dir / "index.html").write_text(root_page(list(books)))
-    write_json(version_dir / "archive.json", data)
-    for lang, pages in books.items():
-        book = version_dir / lang
-        for url, (title, source, _) in pages.items():
-            dest = book / url
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(entry(lang, url, label, sha, title, source,
-                                  "../" * len(Path(folder).parts), script))
-        (book / "index.html").write_text((book / "intro.html").read_text())
-    if short:
-        # Keep user-facing short routes separate from permanent full-SHA links.
-        alias = version_dir.with_name(sha[:8])
-        for page in version_dir.rglob("*.html"):
-            rel = page.relative_to(version_dir)
-            dest = alias / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            target = "../" * len(rel.parts) + sha + "/" + rel.as_posix()
-            dest.write_text(redirect_page(target))
+<link rel="icon" href="{root}ja/favicon.png">
+<title>Vinbero</title>
+<script defer src="{root}{script}" data-root="{root}"></script></head>
+<body><noscript><div id="fallback">
+<p lang="ja">このページは見つかりません。過去の版のページを開くには JavaScript が必要です。</p>
+<p lang="en">Page not found. Pages of earlier versions need JavaScript.</p>
+<p><a href="{root}ja/" lang="ja">日本語</a> / <a href="{root}en/" lang="en">English</a> /
+<a href="{REPO_URL}">GitHub</a></p></div></noscript></body></html>
+"""
 
 
 def build_archive(root: Path, site: Path, work: Path, head: str,
                   tags: dict[str, str], built: set[str], full_history: bool,
-                  prepare, scan_figures) -> list[dict]:
+                  prepare, scan_figures, site_url: str = "/") -> list[dict]:
+    """Write the article store, the catalogues, commits.json (each archived
+    commit and its catalogue) and 404.html. Return the versions.json rows of
+    the releases that are not built as books but read from the archive."""
     store = site / "history"
     store.mkdir()
     revisions = archived_revisions(root, head, full_history)
@@ -231,9 +226,7 @@ def build_archive(root: Path, site: Path, work: Path, head: str,
             write_json(store / f"{lang}.json", reader_layout(site / lang / "index.html"))
     asset = f"history/reader-{content_id(script)[:12]}.js"
     (site / asset).write_text(script)
-    prefixes = Counter(sha[:8] for sha in revisions)
-    tag_commits = set(tags.values())
-    tagged_books = {}
+    languages = {}
 
     @lru_cache(maxsize=None)
     def text(oid: str) -> str:
@@ -289,11 +282,10 @@ def build_archive(root: Path, site: Path, work: Path, head: str,
             if book:
                 chapters = {}
                 for chapter in book.chapters():
-                    rows = [f"# {chapter.title}", ""]
-                    for item in chapter.pages:
-                        if item.repo_path in paths and item.repo_path in files:
-                            rows.append(f"- [{item.title}](../{item.repo_path})  \n  {item.summary}")
-                    md = "\n".join(rows) + "\n"
+                    # The links start at the outline, which is the source of this page.
+                    md = chapter_markdown(lang, chapter.title, [
+                        (item.title, f"../{item.repo_path}", item.summary) for item in chapter.pages
+                        if item.repo_path in paths and item.repo_path in files])
                     key = content_id(md)
                     articles[key] = md
                     chapter_url = chapter.staged_path[:-3] + ".html"
@@ -335,22 +327,19 @@ def build_archive(root: Path, site: Path, work: Path, head: str,
                     counterparts.setdefault("ja", {})[a] = b
                     counterparts.setdefault("en", {})[b] = a
         data = {"books": books, "parts": parts, "diagrams": diagrams, "figures": figures, "translations": counterparts}
-        write_reader(site, f"commit/{sha}", sha, sha, data, asset, prefixes[sha[:8]] == 1)
-        commits[sha] = list(books)
-        if sha in tag_commits:
-            tagged_books[sha] = data
+        commits[sha] = write_catalogue(store, data)
+        languages[sha] = list(books)
     if head not in commits:
         raise ValueError("No published articles for HEAD")
     render_articles(articles, work, store)
     write_json(site / "commits.json", commits)
+    (site / "404.html").write_text(not_found_page(site_url, asset))
     legacy = []
     for tag, sha in tags.items():
-        if tag in built or sha not in tagged_books:
+        if tag in built or sha not in commits:
             continue
-        data = tagged_books[sha]
-        write_reader(site, tag, tag, sha, data, asset)
         legacy.append({"version": tag, "label": tag, "commit": sha, "path": tag + "/",
-                       "archive": True, "languages": list(data["books"])})
-    print(f"Archive: {len(commits)} commits, {len(articles)} unique articles, "
-          f"{len(legacy)} additional releases")
+                       "archive": True, "catalogue": commits[sha], "languages": languages[sha]})
+    print(f"Archive: {len(commits)} commits, {len(set(commits.values()))} catalogues, "
+          f"{len(articles)} unique articles, {len(legacy)} additional releases")
     return legacy
