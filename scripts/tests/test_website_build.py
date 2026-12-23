@@ -637,7 +637,8 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
             showModal() { el.open = true; events.push('dialog shown'); },
             close() {
                 el.open = false;
-                for (const [type, listener] of listeners) if (type === 'close') listener();
+                // A browser queues the close event.
+                setTimeout(() => { for (const [type, listener] of listeners) if (type === 'close') listener(); }, 0);
             },
             focus() {},
             select() {}, querySelector: selector => children[selector] ||= element(selector),
@@ -681,6 +682,8 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
     return {
         events, dialog, release, fetches: () => fetches, settle,
         openSelector: () => find('version-select').onclick(),
+        // The newest button of the list for a version.
+        row: version => created.findLast(el => el.dataset.version === version),
         lang: created.find(el => el.hreflang)?.href,
         copy: async () => { await settle(); await find('copy-permalink').onclick(); return events.at(-1); },
         submit: ref => {
@@ -743,25 +746,44 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
     // Nothing opens once the reader has closed the selector or typed another
     // ref while versions.json or pages.json loads, and a failure then does
     // not reopen the selector.
-    for (const [hold, ref, failPages] of [['versions.json', 'abcdef0'], ['pages.json', 'v0.1.0'],
-                                          ['pages.json', 'v0.1.0', true]]) {
-        for (const act of ['close', 'type']) {
-            const slow = page(end, {pathToRoot: '../', hold, failPages});
+    for (const [hold, ref, failPages, failVersions] of [['versions.json', 'abcdef0'], ['versions.json', 'abcdef0', false, 1],
+                                                        ['pages.json', 'v0.1.0'], ['pages.json', 'v0.1.0', true]]) {
+        for (const act of ['close', 'reopen', 'type', 'retype']) {
+            const slow = page(end, {pathToRoot: '../', hold, failPages, failVersions});
             await slow.settle();
             const submitted = slow.submit(ref);
             await slow.settle();
-            let typed;
+            const input = slow.dialog.querySelector('input');
+            const typed = [];
             if (act === 'close') slow.dialog.close();
-            else {
-                slow.dialog.querySelector('input').value = ref.slice(0, -1) + '2';
-                typed = slow.dialog.querySelector('input').oninput();
+            else if (act === 'reopen') {
+                slow.dialog.close();
+                await slow.settle();
+                slow.dialog.open = true;
+            } else {
+                input.value = ref.slice(0, -1) + '2';
+                typed.push(input.oninput());
             }
+            if (act === 'retype') {
+                input.value = ref;
+                typed.push(input.oninput());
+            }
+            // The data arrives in the same task as the reader's action.
             slow.release();
-            await Promise.all([submitted, typed]);
+            await Promise.all([submitted, ...typed]);
             await slow.settle();
-            assert.deepEqual(slow.events, [], hold + ' ' + act);
+            const name = [hold, act, failPages, failVersions].join(' ');
+            assert.deepEqual(slow.events, [], name);
+            assert.ok(!slow.dialog.querySelector('[role=status]').textContent, name);
         }
     }
+    // Of two rows of the list chosen while pages.json loads, only the second opens.
+    const twice = page(end, {pathToRoot: '../', hold: 'pages.json'});
+    await twice.openSelector();
+    const [first, second] = ['v0.1.0', 'main'].map(version => twice.row(version).onclick());
+    twice.release();
+    await Promise.all([first, second]);
+    assert.deepEqual(twice.events, ['dialog shown', 'assign ' + site + 'en/examples/end.html']);
     // The language switch finds the page named without .html, and nothing for
     // a name that only an object property has; the 404 page is no article.
     assert.equal(page(end, {pathToRoot: '../'}).lang, site + 'ja/examples/end.html');

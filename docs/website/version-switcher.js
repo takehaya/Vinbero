@@ -151,9 +151,10 @@ function githubSlug(text, seen) {
     find('.current-version').append(pinned, copy);
     document.body.append(dialog);
     dialog.addEventListener('keydown', event => event.stopPropagation());
-    // Each choice of a version counts; one that closing the selector, typing
-    // or a newer choice has superseded does not navigate when its data
-    // arrives.
+    // Each choice of a version counts. One that a newer choice, typing or
+    // closing the selector has superseded does not navigate when its data
+    // arrives. The 'close' event comes later than close() itself, so a
+    // choice made in the selector also needs the selector still open.
     let choice = 0;
     dialog.addEventListener('close', () => choice++);
     dialog.addEventListener('click', event => {
@@ -228,6 +229,8 @@ function githubSlug(text, seen) {
     // v is a row of versions.json.
     async function change(v) {
         const mine = ++choice;
+        const fromDialog = dialog.open;
+        const live = () => mine === choice && (!fromDialog || dialog.open);
         try {
             const lang = v.languages.includes(docsBook.lang) ? docsBook.lang : v.languages[0];
             const root = new URL(v.path, siteRoot);
@@ -236,7 +239,7 @@ function githubSlug(text, seen) {
             if (current) {
                 const pages = await json(new URL('pages.json', root));
                 exists = pages.pages.some(row => row[lang] === lang + '/' + current);
-                if (mine !== choice) return;
+                if (!live()) return;
             }
             if (exists) dest.hash = location.hash;
             else dest = new URL(lang + '/?missing=page', root);
@@ -244,7 +247,7 @@ function githubSlug(text, seen) {
             dialog.close();
             location.assign(dest.href);
         } catch {
-            if (mine !== choice) return;
+            if (!live()) return;
             status.textContent = unavailable;
             if (!dialog.open) dialog.showModal();
         }
@@ -331,10 +334,10 @@ function githubSlug(text, seen) {
             rows = await versions();
         } catch {
             // Without the list, a listed version would open on GitHub.
-            if (mine === choice) status.textContent = unavailable;
+            if (mine === choice && dialog.open) status.textContent = unavailable;
             return;
         }
-        if (mine !== choice) return;
+        if (mine !== choice || !dialog.open) return;
         const exact = rows.find(row => row.version === ref) ||
             (/^[0-9a-f]{7,40}$/.test(ref) && rows.find(row => row.commit?.startsWith(ref)));
         if (exact) return change(exact);
