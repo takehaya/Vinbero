@@ -6,16 +6,15 @@
 // <version root>/<language>/. The site has books for main and the newest
 // releases only; any other commit opens the page's source file on GitHub.
 
-// GitHub's id for a heading of a Markdown file, the way github-slugger
-// derives it: the heading's text lowercased, without each character that is
-// not a letter, mark, number, connector punctuation, '-' or ' ', and with
-// each ' ' as '-'. A repeated id gets -1, -2, ...; seen holds the ids given
-// so far on the page. mdBook derives its ids from the same text but
-// lowercases only A-Z and turns any white space into '-', so the two differ
-// for a heading with a capital letter outside A-Z or with white space other
-// than ' ' (such as a full-width space).
+// GitHub's id for a heading of a Markdown file: the heading's text
+// lowercased, without each character that is not a letter, mark, decimal
+// digit, connector punctuation, '-' or ' ', and with each ' ' as '-'. A
+// repeated id gets -1, -2, ...; seen holds the ids given so far on the page.
+// mdBook derives its ids from the same text but lowercases only A-Z, keeps
+// every number (such as ①) and turns any white space into '-', so the two
+// differ for a heading with such a character.
 function githubSlug(text, seen) {
-    const base = text.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '').replace(/ /g, '-');
+    const base = text.toLowerCase().replace(/[^\p{L}\p{M}\p{Nd}\p{Pc}\- ]/gu, '').replace(/ /g, '-');
     let slug = base;
     while (seen.has(slug)) {
         seen.set(base, seen.get(base) + 1);

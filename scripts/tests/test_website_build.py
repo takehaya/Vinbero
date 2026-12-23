@@ -591,9 +591,11 @@ const slugs = texts => { const seen = new Map(); return texts.map(text => contex
 // Headings of docs/design/ja/vrf.md and the ids GitHub gives them.
 assert.deepEqual(slugs(['VRF オブジェクト設計', 'Identity と vrf_id', '概要（Overview）', 'global VRF の direct lookup (fib_lookup_global)']),
                  ['vrf-オブジェクト設計', 'identity-と-vrf_id', '概要overview', 'global-vrf-の-direct-lookup-fib_lookup_global']);
-// Where GitHub and mdBook differ: letters outside A-Z are lowercased, and
-// only ' ' becomes '-'.
-assert.deepEqual(slugs(['Ärger', 'a\u3000b', 'H.Encaps.Red / End.DT2']), ['ärger', 'ab', 'hencapsred--enddt2']);
+// Where GitHub and mdBook differ: letters outside A-Z are lowercased, a
+// number that is not a decimal digit is dropped (bridge_domain.md has ①),
+// and only ' ' becomes '-'.
+assert.deepEqual(slugs(['Ärger', '① HeadendL2Create で', 'x² ½', 'a\u3000b', 'H.Encaps.Red / End.DT2']),
+                 ['ärger', '-headendl2create-で', 'x-', 'ab', 'hencapsred--enddt2']);
 assert.deepEqual(slugs(['a\tb']), ['ab']);
 // Repeated ids are numbered, also past an id that the text already gave.
 assert.deepEqual(slugs(['Overview', 'Overview', 'Overview-1', 'Overview']), ['overview', 'overview-1', 'overview-1-1', 'overview-2']);
