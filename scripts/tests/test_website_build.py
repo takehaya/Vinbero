@@ -601,6 +601,113 @@ assert.deepEqual(slugs(['a\tb']), ['ab']);
 assert.deepEqual(slugs(['Overview', 'Overview', 'Overview-1', 'Overview']), ['overview', 'overview-1', 'overview-1-1', 'overview-2']);
 """], input=script, text=True, check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_the_version_selector_and_copy_permalink_link_to_github(self):
+        script = (WEBSITE_DIR / "version-switcher.js").read_text()
+        subprocess.run(["node", "-e", r"""
+const assert = require('node:assert/strict');
+const script = require('node:fs').readFileSync(0, 'utf8');
+const head = 'c'.repeat(40), release = 'abcdef1' + '2'.repeat(33);
+const repo = 'https://github.com/takehaya/Vinbero/';
+const site = 'https://example.org/Vinbero/';
+const rows = [{version: 'main', commit: head, path: '', languages: ['ja', 'en']},
+              {version: 'v0.1.0', commit: release, path: 'v0.1.0/', languages: ['ja', 'en']}];
+const book = {
+    commit: head, lang: 'en', languages: ['ja', 'en'],
+    pages: {'intro.html': 'intro.html', 'examples/end.html': 'examples/end.html', 'part1-ch1.html': 'part1-ch1.html'},
+    sources: {'intro.html': 'docs/en/README.md', 'examples/end.html': 'examples/end/README.md'},
+};
+// The menu bar of a book page at href, with a fake DOM that is just enough
+// for the switcher: the page has three headings and, after the second, an
+// element with the id "figure".
+function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersions = 0} = {}) {
+    const location = new URL(href);
+    const events = [];
+    location.assign = url => events.push('assign ' + url);
+    const created = [];
+    const element = tag => {
+        const children = {};
+        const el = {
+            tag, dataset: {}, setAttribute() {}, append() {}, prepend() {}, before() {}, replaceChildren() {},
+            addEventListener() {}, showModal() { el.open = true; }, close() { el.open = false; }, focus() {},
+            select() {}, querySelector: selector => children[selector] ||= element(selector),
+            cloneNode: () => element(tag),
+        };
+        created.push(el);
+        return el;
+    };
+    const headings = ['End example', 'Quick start', 'Quick start'].map((textContent, order) =>
+        ({textContent, order, id: ['end-example', 'quick-start', 'quick-start-1'][order]}));
+    const nodes = [...headings, {id: 'figure', order: 1.5}];
+    for (const node of nodes) {
+        node.compareDocumentPosition = other => other.order > node.order ? 4 : other.order < node.order ? 2 : 0;
+    }
+    const main = {contains: () => true, querySelectorAll: () => headings, before() {}};
+    const document = {
+        baseURI: location.href,
+        body: element('body'),
+        createElement: element,
+        getElementById: id => nodes.find(node => node.id === id) || null,
+        querySelector: selector => selector === 'main' ? main : selector === '#menu-bar .right-buttons' ? element('menu') : null,
+    };
+    const fetch = async url => {
+        const name = String(url).slice(site.length);
+        if (name === 'versions.json' && failVersions-- > 0) return {ok: false};
+        const body = name === 'versions.json' ? rows :
+            name.endsWith('pages.json') ? {pages: [{en: 'en/examples/end.html', ja: 'ja/examples/end.html'}]} : undefined;
+        return {ok: body !== undefined, json: async () => body};
+    };
+    const navigator = {clipboard: {writeText: async text => events.push('copy ' + text)}};
+    require('node:vm').runInNewContext(
+        'const docsBook = ' + JSON.stringify({...book, version, siteRoot}) + ';\n' + script,
+        {document, location, fetch, navigator, URL, Node: {DOCUMENT_POSITION_FOLLOWING: 4}, path_to_root: pathToRoot});
+    const find = className => created.find(el => el.className === className);
+    const dialog = find('versions-dialog');
+    return {
+        events,
+        copy: async () => { await find('copy-permalink').onclick(); return events.at(-1); },
+        open: async ref => {
+            dialog.querySelector('input').value = ref;
+            dialog.open = true;
+            await dialog.querySelector('form').onsubmit({preventDefault() {}});
+            return events.at(-1);
+        },
+    };
+}
+(async () => {
+    // Copy permalink on main: the source file at the deployed commit and
+    // GitHub's id for the heading, also for a name without .html, an escaped
+    // name, and an element under a heading.
+    const end = site + 'en/examples/end';
+    assert.equal(await page(end + '#quick-start-1', {pathToRoot: '../'}).copy(),
+                 'copy ' + repo + 'blob/' + head + '/examples/end/README.md#quick-start-1');
+    assert.equal(await page(site + 'en/examples/%65nd.html#figure', {pathToRoot: '../'}).copy(),
+                 'copy ' + repo + 'blob/' + head + '/examples/end/README.md#quick-start');
+    assert.equal(await page(site + 'en/examples/end.html', {pathToRoot: '../'}).copy(),
+                 'copy ' + repo + 'blob/' + head + '/examples/end/README.md');
+    for (const root of ['', 'index.html', 'index']) {
+        assert.equal(await page(site + 'en/' + root).copy(), 'copy ' + repo + 'blob/' + head + '/docs/en/README.md');
+    }
+    assert.equal(await page(site + 'en/part1-ch1.html#end-example').copy(), 'copy ' + repo + 'tree/' + head);
+    // A release book keeps its own URL.
+    assert.equal(await page(site + 'v0.1.0/en/examples/end.html#quick-start', {version: 'v0.1.0', siteRoot: '../', pathToRoot: '../'}).copy(),
+                 'copy ' + site + 'v0.1.0/en/examples/end.html#quick-start');
+    // A typed hash or an unlisted tag opens the page's source on GitHub; the
+    // tag or the hash of a listed version opens its book.
+    assert.equal(await page(end + '#quick-start', {pathToRoot: '../'}).open(' ABCDEF0 '),
+                 'assign ' + repo + 'blob/abcdef0/examples/end/README.md#quick-start');
+    assert.equal(await page(end, {pathToRoot: '../'}).open('v0.0.9'), 'assign ' + repo + 'blob/v0.0.9/examples/end/README.md');
+    assert.equal(await page(site + 'en/part1-ch1.html').open('abcdef0'), 'assign ' + repo + 'tree/abcdef0');
+    assert.equal(await page(end + '#quick-start', {pathToRoot: '../'}).open('abcdef1'),
+                 'assign ' + site + 'v0.1.0/en/examples/end.html#quick-start');
+    assert.equal(await page(end, {pathToRoot: '../'}).open('v0.1.0'), 'assign ' + site + 'v0.1.0/en/examples/end.html');
+    // Without versions.json nothing opens; the next try fetches it again.
+    const flaky = page(end, {pathToRoot: '../', failVersions: 1});
+    assert.equal(await flaky.open('v0.1.0'), undefined);
+    assert.equal(await flaky.open('v0.1.0'), 'assign ' + site + 'v0.1.0/en/examples/end.html');
+})().catch(error => { console.log(error); process.exit(1); });
+"""], input=script, text=True, check=True)
+
     def test_local_server_serves_the_404_page_like_pages(self):
         import functools
         import serve
@@ -614,6 +721,7 @@ assert.deepEqual(slugs(['Overview', 'Overview', 'Overview-1', 'Overview']), ['ov
             (site / "404.html").write_text("not found page")
             (site / "ja").mkdir()
             (site / "ja/index.html").write_text("home")
+            (site / "ja/vrf.html").write_text("vrf")
             (site / "en").mkdir()
             handler = functools.partial(serve.PagesHandler, directory=tmp, prefix="/Vinbero/")
             with mock.patch.object(serve.PagesHandler, "log_message"), \
@@ -631,6 +739,9 @@ assert.deepEqual(slugs(['Overview', 'Overview', 'Overview-1', 'Overview']), ['ov
 
                 self.assertEqual(get("/Vinbero/ja/"), (200, "home"))
                 self.assertEqual(get("/Vinbero/ja/index.html?x=1"), (200, "home"))
+                # As on Pages, a name without .html gets the file.
+                self.assertEqual(get("/Vinbero/ja/vrf"), (200, "vrf"))
+                self.assertEqual(get("/Vinbero/ja/index"), (200, "home"))
                 self.assertEqual(get("/Vinbero/commit/0123456/ja/a.html"), (404, "not found page"))
                 self.assertEqual(get("/Vinbero/en/"), (404, "not found page"))
                 self.assertEqual(get("/ja/"), (404, "not found page"))

@@ -54,7 +54,15 @@ function githubSlug(text, seen) {
     const versionRoot = new URL('../', bookRoot);
     const siteRoot = new URL(docsBook.siteRoot, versionRoot);
     const inBook = location.pathname.startsWith(bookRoot.pathname);
-    const pagePath = inBook ? location.pathname.slice(bookRoot.pathname.length) : '';
+    let pagePath = inBook ? location.pathname.slice(bookRoot.pathname.length) : '';
+    try {
+        pagePath = decodeURIComponent(pagePath);
+    } catch {
+        // A malformed escape names no page.
+    }
+    // Pages serves a file for its name without .html.
+    if (pagePath === 'index' || Object.hasOwn(docsBook.sources, pagePath + '.html') ||
+        Object.hasOwn(docsBook.pages, pagePath + '.html')) pagePath += '.html';
 
     const controls = document.createElement('span');
     controls.className = 'docs-switches';
@@ -233,7 +241,13 @@ function githubSlug(text, seen) {
             if (!dialog.open) dialog.showModal();
         }
     }
-    const versions = json(new URL('versions.json', siteRoot)).catch(() => []);
+    // The rows of versions.json, fetched once; after a failure, again.
+    let versionRows = null;
+    const versions = () => versionRows ||= json(new URL('versions.json', siteRoot)).catch(error => {
+        versionRows = null;
+        throw error;
+    });
+    versions().catch(() => {});
     const missing = new URL(location.href).searchParams.get('missing');
     if (version !== 'main' || missing) {
         const note = document.createElement('aside');
@@ -285,7 +299,7 @@ function githubSlug(text, seen) {
         status.textContent = '';
         dialog.showModal();
         input.focus();
-        const rows = await versions;
+        const rows = await versions().catch(() => []);
         input.placeholder = (rows[1]?.version || 'main') + ' / ' + commit.slice(0, 8);
         show(rows, '');
         list.scrollTop = 0;
@@ -294,14 +308,21 @@ function githubSlug(text, seen) {
     const value = () => input.value.trim().toLowerCase();
     input.oninput = async () => {
         status.textContent = '';
-        show(await versions, value());
+        show(await versions().catch(() => []), value());
     };
     // A tag or commit that has a book here opens it; any other commit or
     // release tag opens this page's source file at it on GitHub.
     find('form').onsubmit = async event => {
         event.preventDefault();
         const ref = value();
-        const rows = await versions;
+        let rows;
+        try {
+            rows = await versions();
+        } catch {
+            // Without the list, a listed version would open on GitHub.
+            status.textContent = unavailable;
+            return;
+        }
         const exact = rows.find(row => row.version === ref) ||
             (/^[0-9a-f]{7,40}$/.test(ref) && rows.find(row => row.commit?.startsWith(ref)));
         if (exact) return change(exact);
