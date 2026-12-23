@@ -39,7 +39,7 @@ sudo ./teardown.sh # clean up
 ```
 
 `sudo BUM_MODE=xdp ./test.sh` runs the same tests with `settings.l2.bum_mode: xdp`
-(BUM replicated in XDP, see `docs/design/ja/bum_mode.md`); the default is `tc`.
+(BUM replicated in XDP, see `docs/design/en/bum_mode.md`); the default is `tc`.
 `BUM_MODE=xdp-native` does the same in native XDP (`device_mode: driver`).
 
 ## Running it by hand
@@ -66,7 +66,7 @@ sudo ip netns exec p2m-router4 ../../out/bin/vinberod -c vinbero_pe3.yaml &
 Each `peer create` takes one of the bridge domain's 32 flood slots, so a
 bridge domain floods to at most 32 remote PEs (33 nodes). The slots are shared with the
 EVPN RT3 peers BGP installs; see
-[bum_mode.md](../../docs/design/ja/bum_mode.md).
+[bum_mode.md](../../docs/design/en/bum_mode.md).
 
 ```bash
 # PE1: H.Encaps.L2 + two BdPeers (PE2 and PE3)

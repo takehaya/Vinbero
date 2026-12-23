@@ -9,7 +9,7 @@ configured adjacency instead of a FIB lookup on the shifted DA. router2's uA
 is served first by the Linux kernel's seg6local next-csid flavor and then by
 Vinbero XDP, so the two are compared on the same topology.
 
-See [`docs/design/ja/usid.md`](../../docs/design/ja/usid.md) for the design.
+See [`docs/design/en/usid.md`](../../docs/design/en/usid.md) for the design.
 
 ## Topology
 

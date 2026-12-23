@@ -43,6 +43,6 @@ sudo ./test.sh
 sudo ./teardown.sh
 ```
 
-See [docs/design/ja/persistence.md](../../docs/design/ja/persistence.md#graceful-restart)
-and [docs/design/ja/srv6_bgp.md](../../docs/design/ja/srv6_bgp.md#graceful-restart)
+See [docs/design/en/persistence.md](../../docs/design/en/persistence.md#graceful-restart)
+and [docs/design/en/srv6_bgp.md](../../docs/design/en/srv6_bgp.md#graceful-restart)
 for the design.

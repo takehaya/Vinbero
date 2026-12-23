@@ -16,7 +16,7 @@ implements only the NEXT-C-SID flavor); the test asserts delivery, the
 END_T_REPLACE with its VRF), and the r2 -> r3 link's TX packet counter
 pinning the two crossings per echo.
 
-See [`docs/design/ja/usid.md`](../../docs/design/ja/usid.md) for the design.
+See [`docs/design/en/usid.md`](../../docs/design/en/usid.md) for the design.
 
 ## Topology
 

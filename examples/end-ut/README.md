@@ -12,7 +12,7 @@ Instead the test proves the VRF binding directly -- the main table
 blackholes the shifted destination, so a delivered ping is only possible
 through table 100.
 
-See [`docs/design/ja/usid.md`](../../docs/design/ja/usid.md) for the design.
+See [`docs/design/en/usid.md`](../../docs/design/en/usid.md) for the design.
 
 ## Topology
 

@@ -7,7 +7,7 @@ prefix fans out over two SRv6 paths by per-flow weighted hashing, and a
 one-word write to the liveness bitmap reroutes every flow to the surviving
 path without touching the group definition.
 
-See [`docs/design/ja/ecmp.md`](../../docs/design/ja/ecmp.md) for the design.
+See [`docs/design/en/ecmp.md`](../../docs/design/en/ecmp.md) for the design.
 
 ## Topology
 

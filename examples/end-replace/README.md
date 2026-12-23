@@ -14,7 +14,7 @@ link's TX packet counter: delivery alone could not rule out a broken
 index that jumps straight to the terminal C-SID, so the counter pins
 the two crossings per echo.
 
-See [`docs/design/ja/usid.md`](../../docs/design/ja/usid.md) for the design.
+See [`docs/design/en/usid.md`](../../docs/design/en/usid.md) for the design.
 
 ## Topology
 

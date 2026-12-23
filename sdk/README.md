@@ -200,7 +200,7 @@ vinbero plugin aux free   --map-type endpoint --slot 32 --index 1
 
 Standalone aux entries are **not persisted across daemon restarts**
 unless `settings.pin_maps.enabled` is true —
-see [`docs/design/ja/persistence.md`](../docs/design/ja/persistence.md)
+see [`docs/design/en/persistence.md`](../docs/design/en/persistence.md)
 for details.
 
 ### Go client wrapper

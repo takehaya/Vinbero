@@ -61,5 +61,5 @@ sudo ./test.sh
 sudo ./teardown.sh
 ```
 
-See [docs/design/ja/cni.md](../../docs/design/ja/cni.md) for the design and
+See [docs/design/en/cni.md](../../docs/design/en/cni.md) for the design and
 deployment with Multus.
