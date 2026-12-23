@@ -57,7 +57,9 @@ cp /vinbero.yml /etc/vinbero/vinbero.yaml
     > /var/log/vinberod.log 2>&1 &
 echo $! > /var/run/vinberod.pid
 
-for i in $(seq 1 30); do
+# vinbero.yml loads the BPF programs with verifier_log_level 2, which takes
+# the daemon 15 to 35 seconds before it listens, depending on the host.
+for i in $(seq 1 90); do
     if /usr/local/bin/vbctl locator list >/dev/null 2>&1; then
         break
     fi
