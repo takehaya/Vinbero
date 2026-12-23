@@ -65,6 +65,9 @@ func (s *BgpPeerServer) PeerGroupPut(ctx context.Context, req *connect.Request[v
 	if err := preflightAuth(pg.Auth); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if err := s.checkPeerGroupMemberAuthLocked(pg); err != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+	}
 	prev, hadPrev := s.runtimePeerGroups[pg.Name]
 	s.runtimePeerGroups[pg.Name] = pg.Clone()
 	if err := s.persistPeerGroupsLocked(); err != nil {
@@ -262,6 +265,26 @@ func (s *BgpPeerServer) restoreRuntimePeerGroupLocked(name string, prev bgp.Peer
 		return
 	}
 	delete(s.runtimePeerGroups, name)
+}
+
+func (s *BgpPeerServer) checkPeerGroupMemberAuthLocked(pg bgp.PeerGroupConfig) error {
+	for _, p := range s.configPeers {
+		if p.PeerGroup != pg.Name {
+			continue
+		}
+		if err := checkMemberGroupAuthCompat(p.Key(), p.Auth, pg.Auth); err != nil {
+			return err
+		}
+	}
+	for _, p := range s.runtimePeers {
+		if p.PeerGroup != pg.Name {
+			continue
+		}
+		if err := checkMemberGroupAuthCompat(p.Key(), p.Auth, pg.Auth); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *BgpPeerServer) peerGroupReferencedByLocked(name string) string {

@@ -88,7 +88,7 @@ type Session struct {
 	staticPeers          map[string]struct{}
 	unnumberedAddrs      map[string]string
 	pendingUnnumbered    map[string]bgp.PeerConfig
-	groupFamilyMembers   map[string]bgp.PeerConfig
+	peerGroupMembers     map[string]bgp.PeerConfig
 	admittedDynamic      map[dynamicRangeKey]map[string]struct{}
 	pendingDynamicPolicy map[string]struct{}
 
@@ -134,7 +134,7 @@ func NewSession(logger *zap.Logger) *Session {
 		staticPeers:          make(map[string]struct{}),
 		unnumberedAddrs:      make(map[string]string),
 		pendingUnnumbered:    make(map[string]bgp.PeerConfig),
-		groupFamilyMembers:   make(map[string]bgp.PeerConfig),
+		peerGroupMembers:     make(map[string]bgp.PeerConfig),
 		admittedDynamic:      make(map[dynamicRangeKey]map[string]struct{}),
 		pendingDynamicPolicy: make(map[string]struct{}),
 	}
@@ -272,7 +272,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.staticPeers)
 	clear(s.unnumberedAddrs)
 	clear(s.pendingUnnumbered)
-	clear(s.groupFamilyMembers)
+	clear(s.peerGroupMembers)
 	clear(s.admittedDynamic)
 	clear(s.pendingDynamicPolicy)
 	s.dynMu.Unlock()
@@ -465,6 +465,11 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 		return fmt.Errorf("%w: %s", bgp.ErrPeerGroupNotFound, strings.TrimSpace(p.PeerGroup))
 	}
 	key := p.Key()
+	if pgPtr != nil {
+		if err := validateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
+			return fmt.Errorf("add peer %s: %w", key, err)
+		}
+	}
 	numbered := p.NeighborInterface == ""
 	if !numbered && s.hasUnnumberedPeer(key) {
 		return fmt.Errorf("add peer %s: peer already exists", key)
@@ -493,7 +498,7 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 		return fmt.Errorf("add peer %s: %w", key, err)
 	}
 	resolved := s.recordAddedPeer(ctx, srv, key, numbered)
-	s.trackGroupFamilyMember(key, p)
+	s.trackPeerGroupMember(key, p)
 	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, resolved); err != nil {
 		return fmt.Errorf("add peer %s policy: %w", key, err)
 	}
@@ -574,6 +579,14 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		return bgp.UpdatePeerResult{}, fmt.Errorf("%w: %s", bgp.ErrPeerGroupNotFound, strings.TrimSpace(p.PeerGroup))
 	}
 	key := p.Key()
+	if pgPtr != nil {
+		if err := validateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
+			return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)
+		}
+	}
+	if err := s.validatePeerGroupTcpAoKeychain(ctx, srv, p.Auth); err != nil {
+		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)
+	}
 	if updated, err := s.updatePendingUnnumbered(key, p, pgPtr); updated || err != nil {
 		return bgp.UpdatePeerResult{}, err
 	}
@@ -619,7 +632,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, afterAddr); err != nil {
 		return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s policy: %w", key, err)
 	}
-	s.trackGroupFamilyMember(key, p)
+	s.trackPeerGroupMember(key, p)
 	s.setPeerDescription(key, p.Description)
 	s.logger.Info("BGP peer updated",
 		zap.String("neighbor", afterAddr),
@@ -833,10 +846,10 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	iface := found.GetConf().GetNeighborInterface()
 	s.dynMu.Lock()
 	delete(s.staticPeers, canonResolved)
-	delete(s.groupFamilyMembers, canonResolved)
+	delete(s.peerGroupMembers, canonResolved)
 	if iface != "" {
 		delete(s.unnumberedAddrs, iface)
-		delete(s.groupFamilyMembers, iface)
+		delete(s.peerGroupMembers, iface)
 	}
 	s.forgetDynamicPeerLocked(canonResolved)
 	s.dynMu.Unlock()
@@ -873,14 +886,14 @@ func (s *Session) setPendingUnnumberedAdminDown(key string, down bool) bool {
 	return true
 }
 
-func (s *Session) trackGroupFamilyMember(key string, p bgp.PeerConfig) {
+func (s *Session) trackPeerGroupMember(key string, p bgp.PeerConfig) {
 	s.dynMu.Lock()
 	defer s.dynMu.Unlock()
-	if strings.TrimSpace(p.PeerGroup) != "" && len(p.Families) == 0 {
-		s.groupFamilyMembers[key] = clonePeerConfig(p)
+	if strings.TrimSpace(p.PeerGroup) != "" {
+		s.peerGroupMembers[key] = clonePeerConfig(p)
 		return
 	}
-	delete(s.groupFamilyMembers, key)
+	delete(s.peerGroupMembers, key)
 }
 
 func (s *Session) deletePendingUnnumbered(key string) bool {
@@ -889,7 +902,7 @@ func (s *Session) deletePendingUnnumbered(key string) bool {
 	_, ok := s.pendingUnnumbered[raw]
 	if ok {
 		delete(s.pendingUnnumbered, raw)
-		delete(s.groupFamilyMembers, raw)
+		delete(s.peerGroupMembers, raw)
 	}
 	s.dynMu.Unlock()
 	if ok {

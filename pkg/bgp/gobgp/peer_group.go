@@ -58,6 +58,9 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	if err := s.validatePeerGroupPoliciesLocked(norm); err != nil {
 		return err
 	}
+	if err := s.validatePeerGroupTcpAoKeychain(ctx, srv, norm.Auth); err != nil {
+		return fmt.Errorf("put peer group %q: %w", norm.Name, err)
+	}
 	s.dynMu.Lock()
 	existing, exists := s.peerGroups[norm.Name]
 	if exists {
@@ -70,22 +73,28 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 
 	var (
 		liveAdminDown map[string]bool
+		liveMembers   []bgp.PeerConfig
 		familyRefresh []bgp.PeerConfig
 	)
 	if exists {
 		var serr error
-		liveAdminDown, familyRefresh, serr = s.preparePeerGroupUpdateLocked(ctx, srv, existing, norm)
+		liveAdminDown, liveMembers, familyRefresh, serr = s.preparePeerGroupUpdateLocked(ctx, srv, existing, norm)
 		if serr != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, serr)
 		}
 	}
+	updateCalled := false
 	if err := withAPIPeerGroup(norm, func(apiPG *gobgpapi.PeerGroup) error {
 		if exists {
+			updateCalled = true
 			_, uerr := srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
 			return uerr
 		}
 		return srv.AddPeerGroup(ctx, &gobgpapi.AddPeerGroupRequest{PeerGroup: apiPG})
 	}); err != nil {
+		if exists && updateCalled {
+			s.rollbackPeerGroupUpdateLocked(ctx, srv, existing, liveMembers, familyRefresh, liveAdminDown)
+		}
 		return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 	}
 
@@ -94,7 +103,7 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	s.dynMu.Unlock()
 
 	if exists {
-		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, familyRefresh, liveAdminDown); err != nil {
+		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, liveMembers, familyRefresh, liveAdminDown); err != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 		}
 	}
@@ -106,16 +115,17 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	return nil
 }
 
-// preparePeerGroupUpdateLocked snapshots every live member's admin state and
-// preflights any group members whose explicit AfiSafis (for GR, member
-// AddPathsReceive, unnumbered defaults, or family-less group AddPathsReceive)
-// must be refreshed against next BEFORE UpdatePeerGroup mutates GoBGP.
-// Callers hold adminMu and policyMu.
+// preparePeerGroupUpdateLocked snapshots every live member's admin state,
+// validates member/group auth compatibility across all static and pending
+// members, and preflights any group members whose explicit AfiSafis (for GR,
+// member AddPathsReceive, unnumbered defaults, or family-less group
+// AddPathsReceive) must be refreshed against next BEFORE UpdatePeerGroup
+// mutates GoBGP. Callers hold adminMu and policyMu.
 func (s *Session) preparePeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev, next bgp.PeerGroupConfig,
-) (map[string]bool, []bgp.PeerConfig, error) {
+) (map[string]bool, []bgp.PeerConfig, []bgp.PeerConfig, error) {
 	liveByKey := make(map[string]*gobgpapi.Peer)
 	liveAdminDown := make(map[string]bool)
 	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
@@ -131,24 +141,76 @@ func (s *Session) preparePeerGroupUpdateLocked(
 			liveByKey[iface] = p
 		}
 	}); err != nil {
-		return nil, nil, fmt.Errorf("snapshot members: %w", err)
+		return nil, nil, nil, fmt.Errorf("snapshot members: %w", err)
 	}
 
 	s.dynMu.Lock()
-	candidates := s.collectGroupFamilyMembersLocked(next.Name)
+	allMembers, pendingMembers := s.collectPeerGroupMembersLocked(next.Name)
 	s.dynMu.Unlock()
 
-	var familyRefresh []bgp.PeerConfig
-	for _, member := range candidates {
-		if !memberNeedsGroupFamilyRefresh(liveByKey[member.Key()], member, &prev, &next) {
+	for _, member := range pendingMembers {
+		if err := validateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
+		}
+	}
+	var (
+		liveMembers   []bgp.PeerConfig
+		familyRefresh []bgp.PeerConfig
+	)
+	for _, member := range allMembers {
+		if err := validateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
+		}
+		live := liveByKey[member.Key()]
+		if live == nil {
+			continue
+		}
+		liveMembers = append(liveMembers, member)
+		if len(member.Families) > 0 || !memberNeedsGroupFamilyRefresh(live, member, &prev, &next) {
 			continue
 		}
 		if err := withAPIPeer(member, &next, func(*gobgpapi.Peer) error { return nil }); err != nil {
-			return nil, nil, fmt.Errorf("preflight member %s: %w", member.Key(), err)
+			return nil, nil, nil, fmt.Errorf("preflight member %s: %w", member.Key(), err)
 		}
 		familyRefresh = append(familyRefresh, member)
 	}
-	return liveAdminDown, familyRefresh, nil
+	return liveAdminDown, liveMembers, familyRefresh, nil
+}
+
+func validateMemberGroupAuth(memberLabel string, memberAuth, groupAuth auth.PeerAuth) error {
+	mMode := memberAuth.Mode.Normalized()
+	gMode := groupAuth.Mode.Normalized()
+	if mMode == auth.AuthModeNone || gMode == auth.AuthModeNone {
+		return nil
+	}
+	if mMode != gMode {
+		return fmt.Errorf("member %s uses %s auth which conflicts with peer group %s auth",
+			memberLabel, mMode, gMode)
+	}
+	if mMode == auth.AuthModeTCPAO && memberAuth.TcpAoSendID == 0 && groupAuth.TcpAoSendID != 0 {
+		return fmt.Errorf("member %s uses tcp_ao send_id=0 on keychain %q which conflicts with peer group send_id=%d on keychain %q",
+			memberLabel, memberAuth.TcpAoKeychain, groupAuth.TcpAoSendID, groupAuth.TcpAoKeychain)
+	}
+	return nil
+}
+
+func (s *Session) validatePeerGroupTcpAoKeychain(ctx context.Context, srv *gobgpsrv.BgpServer, a auth.PeerAuth) error {
+	if a.Mode.Normalized() != auth.AuthModeTCPAO {
+		return nil
+	}
+	kc, found, err := s.lookupTcpAoKeychain(ctx, srv, a.TcpAoKeychain)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("TCP-AO keychain %q does not exist", a.TcpAoKeychain)
+	}
+	for _, k := range kc.GetKeys() {
+		if uint8(k.GetSendId()) == a.TcpAoSendID {
+			return nil
+		}
+	}
+	return fmt.Errorf("TCP-AO keychain %q has no key with send_id %d", a.TcpAoKeychain, a.TcpAoSendID)
 }
 
 func memberNeedsGroupFamilyRefresh(live *gobgpapi.Peer, member bgp.PeerConfig, prev, next *bgp.PeerGroupConfig) bool {
@@ -186,7 +248,7 @@ func (s *Session) finishPeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev, next bgp.PeerGroupConfig,
-	familyRefresh []bgp.PeerConfig,
+	liveMembers, familyRefresh []bgp.PeerConfig,
 	liveAdminDown map[string]bool,
 ) error {
 	var errs []error
@@ -201,7 +263,7 @@ func (s *Session) finishPeerGroupUpdateLocked(
 	if len(errs) == 0 {
 		return nil
 	}
-	s.rollbackPeerGroupUpdateLocked(ctx, srv, prev, familyRefresh, liveAdminDown)
+	s.rollbackPeerGroupUpdateLocked(ctx, srv, prev, liveMembers, familyRefresh, liveAdminDown)
 	return errors.Join(errs...)
 }
 
@@ -209,7 +271,7 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	prev bgp.PeerGroupConfig,
-	familyRefresh []bgp.PeerConfig,
+	liveMembers, familyRefresh []bgp.PeerConfig,
 	liveAdminDown map[string]bool,
 ) {
 	rbCtx := context.WithoutCancel(ctx)
@@ -224,6 +286,7 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	s.dynMu.Lock()
 	s.peerGroups[prev.Name] = prev.Clone()
 	s.dynMu.Unlock()
+	s.restoreMissingPeerGroupMembersLocked(rbCtx, srv, prev, liveMembers, liveAdminDown)
 	for _, member := range familyRefresh {
 		if err := s.refreshGroupFamilyMemberLocked(rbCtx, srv, member, &prev); err != nil {
 			s.logger.Error("failed to roll back group member after peer group error",
@@ -236,6 +299,79 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	}
 }
 
+func (s *Session) restoreMissingPeerGroupMembersLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	prev bgp.PeerGroupConfig,
+	liveMembers []bgp.PeerConfig,
+	liveAdminDown map[string]bool,
+) {
+	if len(liveMembers) == 0 {
+		return
+	}
+	present := make(map[string]struct{})
+	if err := srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
+		if addr := canonicalPeerAddr(resolvedAPIPeerAddr(p)); addr != "" {
+			present[addr] = struct{}{}
+		}
+		if iface := p.GetConf().GetNeighborInterface(); iface != "" {
+			present[iface] = struct{}{}
+		}
+	}); err != nil {
+		s.logger.Error("failed to list members during peer group rollback",
+			zap.String("peer_group", prev.Name), zap.Error(err))
+		return
+	}
+	for _, member := range liveMembers {
+		if _, ok := present[member.Key()]; ok {
+			continue
+		}
+		s.reAddVanishedMemberLocked(ctx, srv, prev, member, liveAdminDown)
+	}
+}
+
+func (s *Session) reAddVanishedMemberLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	prev bgp.PeerGroupConfig,
+	member bgp.PeerConfig,
+	liveAdminDown map[string]bool,
+) {
+	reAdd := clonePeerConfig(member)
+	key := reAdd.Key()
+	numbered := reAdd.NeighborInterface == ""
+	if wantDown, ok := liveAdminDown[key]; ok {
+		reAdd.AdminDown = wantDown
+	} else if !numbered {
+		s.dynMu.Lock()
+		prevResolved := s.unnumberedAddrs[key]
+		s.dynMu.Unlock()
+		if wantDown, ok := liveAdminDown[prevResolved]; ok {
+			reAdd.AdminDown = wantDown
+		}
+	}
+	err := withAPIPeer(reAdd, &prev, func(peer *gobgpapi.Peer) error {
+		if numbered {
+			peer.ApplyPolicy = s.buildPeerApplyPolicyLocked(key)
+			return srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: peer})
+		}
+		return addUnnumberedPeerWithPrime(ctx, srv, peer, reAdd.NeighborInterface)
+	})
+	if err != nil {
+		if !numbered && isUnnumberedPendingErr(err) {
+			s.queuePendingUnnumbered(key, reAdd, err)
+			return
+		}
+		s.logger.Error("failed to restore vanished member after peer group rollback",
+			zap.String("peer", key), zap.String("peer_group", prev.Name), zap.Error(err))
+		return
+	}
+	resolved := s.recordAddedPeer(ctx, srv, key, numbered)
+	if reAdd.AdminDown {
+		_ = s.waitPeerAdminState(ctx, srv, resolved, true)
+	}
+}
+
 func peerGroupNameOfAPI(p *gobgpapi.Peer) string {
 	if g := p.GetConf().GetPeerGroup(); g != "" {
 		return g
@@ -243,18 +379,22 @@ func peerGroupNameOfAPI(p *gobgpapi.Peer) string {
 	return p.GetState().GetPeerGroup()
 }
 
-func (s *Session) collectGroupFamilyMembersLocked(groupName string) []bgp.PeerConfig {
-	var out []bgp.PeerConfig
-	for key, p := range s.groupFamilyMembers {
+func (s *Session) collectPeerGroupMembersLocked(groupName string) (live, pending []bgp.PeerConfig) {
+	for key, p := range s.peerGroupMembers {
 		if p.PeerGroup != groupName {
 			continue
 		}
-		if _, pending := s.pendingUnnumbered[key]; pending {
+		if _, isPending := s.pendingUnnumbered[key]; isPending {
 			continue
 		}
-		out = append(out, clonePeerConfig(p))
+		live = append(live, clonePeerConfig(p))
 	}
-	return out
+	for _, p := range s.pendingUnnumbered {
+		if p.PeerGroup == groupName {
+			pending = append(pending, clonePeerConfig(p))
+		}
+	}
+	return live, pending
 }
 
 func (s *Session) refreshGroupFamilyMemberLocked(ctx context.Context, srv *gobgpsrv.BgpServer, p bgp.PeerConfig, pg *bgp.PeerGroupConfig) error {

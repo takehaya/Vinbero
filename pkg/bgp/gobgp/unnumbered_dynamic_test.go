@@ -1792,6 +1792,254 @@ func TestDynamicNeighborPerPeerPolicyAppliedOnBootAndReconnect(t *testing.T) {
 	waitPrefix("10.93.2.0/24", true)
 }
 
+func TestPeerGroupAuthConflictPreflightAndRollback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Unit checks for validateMemberGroupAuth.
+	md5Auth := auth.PeerAuth{Mode: auth.AuthModeMD5, MD5PasswordRef: auth.AuthRef("file:/tmp/md5.key")}
+	aoAuth1 := auth.PeerAuth{Mode: auth.AuthModeTCPAO, TcpAoKeychain: "kc1", TcpAoSendID: 1}
+	aoAuth0 := auth.PeerAuth{Mode: auth.AuthModeTCPAO, TcpAoKeychain: "kc1", TcpAoSendID: 0}
+	if err := validateMemberGroupAuth("p1", aoAuth1, md5Auth); err == nil {
+		t.Fatal("expected error for tcp_ao member vs md5 group")
+	}
+	if err := validateMemberGroupAuth("p1", md5Auth, aoAuth1); err == nil {
+		t.Fatal("expected error for md5 member vs tcp_ao group")
+	}
+	if err := validateMemberGroupAuth("p1", aoAuth0, aoAuth1); err == nil {
+		t.Fatal("expected error for tcp_ao send_id=0 member vs send_id=1 group")
+	}
+	if err := validateMemberGroupAuth("p1", auth.PeerAuth{}, md5Auth); err != nil {
+		t.Fatalf("inheriting member with md5 group unexpected err: %v", err)
+	}
+	if err := validateMemberGroupAuth("p1", auth.PeerAuth{}, aoAuth1); err != nil {
+		t.Fatalf("inheriting member with tcp_ao group unexpected err: %v", err)
+	}
+	if err := validateMemberGroupAuth("p1", aoAuth1, aoAuth1); err != nil {
+		t.Fatalf("matching tcp_ao member and group unexpected err: %v", err)
+	}
+
+	// 2. Live GoBGP rollback recovery test: verifies rollbackPeerGroupUpdateLocked
+	// restores both a mutated member (preserving live AdminDown) and a member
+	// deleted midway through a failed UpdatePeerGroup.
+	s := newTestSession(t)
+	startTestSession(t, s)
+
+	prevPG := bgp.PeerGroupConfig{
+		Name:            "pg-rb",
+		PeerASN:         65601,
+		HoldTimeSec:     30,
+		KeepaliveSec:    10,
+		ConnectRetrySec: 5,
+		Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+	}
+	if err := s.PutPeerGroup(ctx, prevPG); err != nil {
+		t.Fatalf("PutPeerGroup pg-rb: %v", err)
+	}
+	memberA := bgp.PeerConfig{Neighbor: "198.51.100.41", PeerGroup: "pg-rb"}
+	memberB := bgp.PeerConfig{Neighbor: "198.51.100.42", PeerGroup: "pg-rb"}
+	if err := s.AddPeer(ctx, memberA); err != nil {
+		t.Fatalf("AddPeer memberA: %v", err)
+	}
+	if err := s.DisablePeer(ctx, memberA.Neighbor, "maint"); err != nil {
+		t.Fatalf("DisablePeer memberA: %v", err)
+	}
+	if err := s.AddPeer(ctx, memberB); err != nil {
+		t.Fatalf("AddPeer memberB: %v", err)
+	}
+
+	// Simulate mid-UpdatePeerGroup failure: GoBGP already switched group + memberA
+	// to ASN 65602 and deleted memberB before failing addNeighbor.
+	srv := s.bgpServer()
+	mutatedPG := prevPG
+	mutatedPG.PeerASN = 65602
+	if err := withAPIPeerGroup(mutatedPG, func(apiPG *gobgpapi.PeerGroup) error {
+		_, err := srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
+		return err
+	}); err != nil {
+		t.Fatalf("simulate UpdatePeerGroup: %v", err)
+	}
+	if err := srv.DeletePeer(ctx, &gobgpapi.DeletePeerRequest{Address: memberB.Neighbor}); err != nil {
+		t.Fatalf("simulate mid-update delete of memberB: %v", err)
+	}
+
+	s.adminMu.Lock()
+	s.policyMu.Lock()
+	s.rollbackPeerGroupUpdateLocked(ctx, srv, prevPG, []bgp.PeerConfig{memberA, memberB}, nil, map[string]bool{
+		memberA.Neighbor: true,
+		memberB.Neighbor: false,
+	})
+	s.policyMu.Unlock()
+	s.adminMu.Unlock()
+
+	stA, err := s.GetPeer(ctx, memberA.Neighbor)
+	if err != nil {
+		t.Fatalf("GetPeer memberA after rollback: %v", err)
+	}
+	if stA.PeerASN != 65601 || !stA.AdminDown || stA.AdminState != "down" {
+		t.Fatalf("memberA after rollback = (asn=%d down=%v state=%q), want (65601, true, down)",
+			stA.PeerASN, stA.AdminDown, stA.AdminState)
+	}
+	stB, err := s.GetPeer(ctx, memberB.Neighbor)
+	if err != nil {
+		t.Fatalf("GetPeer vanished memberB after rollback: %v", err)
+	}
+	if stB.PeerASN != 65601 || stB.AdminDown || stB.AdminState != "up" {
+		t.Fatalf("memberB after rollback = (asn=%d down=%v state=%q), want (65601, false, up)",
+			stB.PeerASN, stB.AdminDown, stB.AdminState)
+	}
+
+	// 3. Live GoBGP auth conflict preflight when kernel supports both MD5 and TCP-AO.
+	if ProbeTCPMD5() == nil && ProbeTCPAO() == nil {
+		dir := t.TempDir()
+		md5Path := dir + "/md5.key"
+		aoPath := dir + "/ao.key"
+		if err := os.WriteFile(md5Path, []byte("group-md5-secret\n"), 0o600); err != nil {
+			t.Fatalf("write md5 key: %v", err)
+		}
+		if err := os.WriteFile(aoPath, []byte("member-ao-secret-0123456789abcdef\n"), 0o600); err != nil {
+			t.Fatalf("write ao key: %v", err)
+		}
+		if err := s.PutTcpAoKeychain(ctx, auth.TcpAoKeychainSpec{
+			Name: "kc-conflict",
+			Keys: []auth.TcpAoKeySpec{{
+				SendID:       1,
+				ReceiveID:    1,
+				Algorithm:    auth.TcpAoAlgorithmHMACSHA1,
+				MasterKeyRef: auth.AuthRef("file:" + aoPath),
+			}},
+		}); err != nil {
+			t.Fatalf("PutTcpAoKeychain: %v", err)
+		}
+
+		// Group with no auth; member1 inherits, member2 has TCP-AO.
+		if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+			Name:            "pg-ao-vs-md5",
+			PeerASN:         65610,
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 5,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+		}); err != nil {
+			t.Fatalf("PutPeerGroup pg-ao-vs-md5: %v", err)
+		}
+		if err := s.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor:  "198.51.100.51",
+			PeerGroup: "pg-ao-vs-md5",
+		}); err != nil {
+			t.Fatalf("AddPeer inheriting member: %v", err)
+		}
+		if err := s.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor:  "198.51.100.52",
+			PeerGroup: "pg-ao-vs-md5",
+			Auth: auth.PeerAuth{
+				Mode:          auth.AuthModeTCPAO,
+				TcpAoKeychain: "kc-conflict",
+				TcpAoSendID:   1,
+			},
+		}); err != nil {
+			t.Fatalf("AddPeer tcp_ao member: %v", err)
+		}
+
+		// Updating pg-ao-vs-md5 to MD5 must fail preflight with ErrPeerGroupInUse
+		// and leave BOTH members intact in GoBGP.
+		err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+			Name:            "pg-ao-vs-md5",
+			PeerASN:         65611,
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 5,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+			Auth: auth.PeerAuth{
+				Mode:           auth.AuthModeMD5,
+				MD5PasswordRef: auth.AuthRef("file:" + md5Path),
+			},
+		})
+		if !errors.Is(err, bgp.ErrPeerGroupInUse) {
+			t.Fatalf("PutPeerGroup md5 vs tcp_ao member = %v, want ErrPeerGroupInUse", err)
+		}
+		st51, err := s.GetPeer(ctx, "198.51.100.51")
+		if err != nil || st51.PeerASN != 65610 || st51.AuthMode != auth.AuthModeNone {
+			t.Fatalf("member 198.51.100.51 mutated after rejected PutPeerGroup: status=%+v err=%v", st51, err)
+		}
+		st52, err := s.GetPeer(ctx, "198.51.100.52")
+		if err != nil || st52.PeerASN != 65610 || st52.AuthMode != auth.AuthModeTCPAO {
+			t.Fatalf("member 198.51.100.52 missing/mutated after rejected PutPeerGroup: status=%+v err=%v", st52, err)
+		}
+
+		// Missing TCP-AO keychain on PutPeerGroup must also fail BEFORE mutating members.
+		if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+			Name:            "pg-ao-vs-md5",
+			PeerASN:         65612,
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 5,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+			Auth: auth.PeerAuth{
+				Mode:          auth.AuthModeTCPAO,
+				TcpAoKeychain: "nonexistent-kc",
+				TcpAoSendID:   1,
+			},
+		}); err == nil {
+			t.Fatal("PutPeerGroup with missing TCP-AO keychain unexpectedly succeeded")
+		}
+		if st51b, err := s.GetPeer(ctx, "198.51.100.51"); err != nil || st51b.PeerASN != 65610 {
+			t.Fatalf("member 198.51.100.51 mutated after missing-keychain PutPeerGroup: status=%+v err=%v", st51b, err)
+		}
+
+		// Reverse: inheriting-only group switching MD5 -> TCP-AO MUST succeed.
+		if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+			Name:            "pg-inherit-switch",
+			PeerASN:         65620,
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 5,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+			Auth: auth.PeerAuth{
+				Mode:           auth.AuthModeMD5,
+				MD5PasswordRef: auth.AuthRef("file:" + md5Path),
+			},
+		}); err != nil {
+			t.Fatalf("PutPeerGroup pg-inherit-switch md5: %v", err)
+		}
+		if err := s.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor:  "198.51.100.53",
+			PeerGroup: "pg-inherit-switch",
+		}); err != nil {
+			t.Fatalf("AddPeer 198.51.100.53: %v", err)
+		}
+		if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+			Name:            "pg-inherit-switch",
+			PeerASN:         65620,
+			HoldTimeSec:     30,
+			KeepaliveSec:    10,
+			ConnectRetrySec: 5,
+			Families:        []bgp.Family{bgp.FamilyIPv4Unicast},
+			Auth: auth.PeerAuth{
+				Mode:          auth.AuthModeTCPAO,
+				TcpAoKeychain: "kc-conflict",
+				TcpAoSendID:   1,
+			},
+		}); err != nil {
+			t.Fatalf("PutPeerGroup pg-inherit-switch md5->tcp_ao for inheriting member failed: %v", err)
+		}
+		if st53, err := s.GetPeer(ctx, "198.51.100.53"); err != nil || st53.AuthMode != auth.AuthModeTCPAO {
+			t.Fatalf("inheriting member 198.51.100.53 after md5->tcp_ao switch: status=%+v err=%v", st53, err)
+		}
+
+		// Adding a member with MD5 into a TCP-AO group must fail preflight.
+		if err := s.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor:  "198.51.100.54",
+			PeerGroup: "pg-inherit-switch",
+			Auth: auth.PeerAuth{
+				Mode:           auth.AuthModeMD5,
+				MD5PasswordRef: auth.AuthRef("file:" + md5Path),
+			},
+		}); err == nil {
+			t.Fatal("AddPeer md5 member into tcp_ao group unexpectedly succeeded")
+		}
+	}
+}
+
 func runNetnsCmd(t *testing.T, ns string, name string, args ...string) {
 	t.Helper()
 	full := append([]string{"netns", "exec", ns, name}, args...)
