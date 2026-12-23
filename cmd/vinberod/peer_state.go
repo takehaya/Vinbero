@@ -180,29 +180,15 @@ func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
 		pgIndex[pg.Name] = pg
 	}
 	for _, p := range plan.allPeers {
-		if p.PeerGroup != "" {
-			if _, ok := pgIndex[p.PeerGroup]; !ok {
-				return fmt.Errorf("boot auth preflight peer %s: peer_group %q not found", p.Key(), p.PeerGroup)
-			}
-		}
-		md5Used, aoUsed, err := preflightOnePeerAuth("peer "+p.Key(), p.Auth, kcIndex)
+		md5Used, aoUsed, err := preflightBootPeerEntry(p, pgIndex, kcIndex)
 		if err != nil {
 			return err
 		}
 		needMD5 = needMD5 || md5Used
 		needTCPAO = needTCPAO || aoUsed
 	}
-	for _, dn := range plan.allDynamicNeighbors {
-		pg, ok := pgIndex[dn.PeerGroup]
-		if !ok {
-			return fmt.Errorf("boot preflight dynamic neighbor %s: peer_group %q not found", dn.Prefix, dn.PeerGroup)
-		}
-		if pg.Auth.Mode.Normalized() == auth.AuthModeTCPAO {
-			return fmt.Errorf("boot preflight dynamic neighbor %s: TCP-AO peer_group %q is not supported", dn.Prefix, dn.PeerGroup)
-		}
-		if !dn.AllowOpenImport && !pg.HasImportProtection() {
-			return fmt.Errorf("boot preflight dynamic neighbor %s: %w (peer_group %q)", dn.Prefix, bgp.ErrDynamicNeighborOpenImport, dn.PeerGroup)
-		}
+	if err := preflightBootDynamicNeighbors(plan.allDynamicNeighbors, pgIndex); err != nil {
+		return err
 	}
 	if needMD5 {
 		if err := prober.ProbeTCPMD5(); err != nil {
@@ -212,6 +198,39 @@ func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
 	if needTCPAO {
 		if err := prober.ProbeTCPAO(); err != nil {
 			return fmt.Errorf("boot auth preflight: %w", err)
+		}
+	}
+	return nil
+}
+
+func preflightBootPeerEntry(
+	p bgp.PeerConfig,
+	pgIndex map[string]bgp.PeerGroupConfig,
+	kcIndex map[string]auth.TcpAoKeychainSpec,
+) (needMD5, needTCPAO bool, err error) {
+	if p.PeerGroup != "" {
+		pg, ok := pgIndex[p.PeerGroup]
+		if !ok {
+			return false, false, fmt.Errorf("boot auth preflight peer %s: peer_group %q not found", p.Key(), p.PeerGroup)
+		}
+		if err := auth.ValidateMemberGroupAuth(p.Key(), p.Auth, pg.Auth); err != nil {
+			return false, false, fmt.Errorf("boot auth preflight peer %s: %w", p.Key(), err)
+		}
+	}
+	return preflightOnePeerAuth("peer "+p.Key(), p.Auth, kcIndex)
+}
+
+func preflightBootDynamicNeighbors(dns []bgp.DynamicNeighborConfig, pgIndex map[string]bgp.PeerGroupConfig) error {
+	for _, dn := range dns {
+		pg, ok := pgIndex[dn.PeerGroup]
+		if !ok {
+			return fmt.Errorf("boot preflight dynamic neighbor %s: peer_group %q not found", dn.Prefix, dn.PeerGroup)
+		}
+		if pg.Auth.Mode.Normalized() == auth.AuthModeTCPAO {
+			return fmt.Errorf("boot preflight dynamic neighbor %s: TCP-AO peer_group %q is not supported", dn.Prefix, dn.PeerGroup)
+		}
+		if !dn.AllowOpenImport && !pg.HasImportProtection() {
+			return fmt.Errorf("boot preflight dynamic neighbor %s: %w (peer_group %q)", dn.Prefix, bgp.ErrDynamicNeighborOpenImport, dn.PeerGroup)
 		}
 	}
 	return nil

@@ -149,7 +149,7 @@ func (s *Session) preparePeerGroupUpdateLocked(
 	s.dynMu.Unlock()
 
 	for _, member := range pendingMembers {
-		if err := validateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
+		if err := auth.ValidateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
 		}
 	}
@@ -158,7 +158,7 @@ func (s *Session) preparePeerGroupUpdateLocked(
 		familyRefresh []bgp.PeerConfig
 	)
 	for _, member := range allMembers {
-		if err := validateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
+		if err := auth.ValidateMemberGroupAuth(member.Key(), member.Auth, next.Auth); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: %v", bgp.ErrPeerGroupInUse, err)
 		}
 		live := liveByKey[member.Key()]
@@ -175,23 +175,6 @@ func (s *Session) preparePeerGroupUpdateLocked(
 		familyRefresh = append(familyRefresh, member)
 	}
 	return liveAdminDown, liveMembers, familyRefresh, nil
-}
-
-func validateMemberGroupAuth(memberLabel string, memberAuth, groupAuth auth.PeerAuth) error {
-	mMode := memberAuth.Mode.Normalized()
-	gMode := groupAuth.Mode.Normalized()
-	if mMode == auth.AuthModeNone || gMode == auth.AuthModeNone {
-		return nil
-	}
-	if mMode != gMode {
-		return fmt.Errorf("member %s uses %s auth which conflicts with peer group %s auth",
-			memberLabel, mMode, gMode)
-	}
-	if mMode == auth.AuthModeTCPAO && memberAuth.TcpAoSendID == 0 && groupAuth.TcpAoSendID != 0 {
-		return fmt.Errorf("member %s uses tcp_ao send_id=0 on keychain %q which conflicts with peer group send_id=%d on keychain %q",
-			memberLabel, memberAuth.TcpAoKeychain, groupAuth.TcpAoSendID, groupAuth.TcpAoKeychain)
-	}
-	return nil
 }
 
 func (s *Session) validatePeerGroupTcpAoKeychain(ctx context.Context, srv *gobgpsrv.BgpServer, a auth.PeerAuth) error {

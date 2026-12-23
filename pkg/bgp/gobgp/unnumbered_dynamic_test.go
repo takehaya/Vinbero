@@ -1795,26 +1795,26 @@ func TestDynamicNeighborPerPeerPolicyAppliedOnBootAndReconnect(t *testing.T) {
 func TestPeerGroupAuthConflictPreflightAndRollback(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Unit checks for validateMemberGroupAuth.
+	// 1. Unit checks for auth.ValidateMemberGroupAuth.
 	md5Auth := auth.PeerAuth{Mode: auth.AuthModeMD5, MD5PasswordRef: auth.AuthRef("file:/tmp/md5.key")}
 	aoAuth1 := auth.PeerAuth{Mode: auth.AuthModeTCPAO, TcpAoKeychain: "kc1", TcpAoSendID: 1}
 	aoAuth0 := auth.PeerAuth{Mode: auth.AuthModeTCPAO, TcpAoKeychain: "kc1", TcpAoSendID: 0}
-	if err := validateMemberGroupAuth("p1", aoAuth1, md5Auth); err == nil {
+	if err := auth.ValidateMemberGroupAuth("p1", aoAuth1, md5Auth); err == nil {
 		t.Fatal("expected error for tcp_ao member vs md5 group")
 	}
-	if err := validateMemberGroupAuth("p1", md5Auth, aoAuth1); err == nil {
+	if err := auth.ValidateMemberGroupAuth("p1", md5Auth, aoAuth1); err == nil {
 		t.Fatal("expected error for md5 member vs tcp_ao group")
 	}
-	if err := validateMemberGroupAuth("p1", aoAuth0, aoAuth1); err == nil {
+	if err := auth.ValidateMemberGroupAuth("p1", aoAuth0, aoAuth1); err == nil {
 		t.Fatal("expected error for tcp_ao send_id=0 member vs send_id=1 group")
 	}
-	if err := validateMemberGroupAuth("p1", auth.PeerAuth{}, md5Auth); err != nil {
+	if err := auth.ValidateMemberGroupAuth("p1", auth.PeerAuth{}, md5Auth); err != nil {
 		t.Fatalf("inheriting member with md5 group unexpected err: %v", err)
 	}
-	if err := validateMemberGroupAuth("p1", auth.PeerAuth{}, aoAuth1); err != nil {
+	if err := auth.ValidateMemberGroupAuth("p1", auth.PeerAuth{}, aoAuth1); err != nil {
 		t.Fatalf("inheriting member with tcp_ao group unexpected err: %v", err)
 	}
-	if err := validateMemberGroupAuth("p1", aoAuth1, aoAuth1); err != nil {
+	if err := auth.ValidateMemberGroupAuth("p1", aoAuth1, aoAuth1); err != nil {
 		t.Fatalf("matching tcp_ao member and group unexpected err: %v", err)
 	}
 

@@ -272,7 +272,7 @@ func (s *BgpPeerServer) checkPeerGroupMemberAuthLocked(pg bgp.PeerGroupConfig) e
 		if p.PeerGroup != pg.Name {
 			continue
 		}
-		if err := checkMemberGroupAuthCompat(p.Key(), p.Auth, pg.Auth); err != nil {
+		if err := auth.ValidateMemberGroupAuth(p.Key(), p.Auth, pg.Auth); err != nil {
 			return err
 		}
 	}
@@ -280,7 +280,7 @@ func (s *BgpPeerServer) checkPeerGroupMemberAuthLocked(pg bgp.PeerGroupConfig) e
 		if p.PeerGroup != pg.Name {
 			continue
 		}
-		if err := checkMemberGroupAuthCompat(p.Key(), p.Auth, pg.Auth); err != nil {
+		if err := auth.ValidateMemberGroupAuth(p.Key(), p.Auth, pg.Auth); err != nil {
 			return err
 		}
 	}

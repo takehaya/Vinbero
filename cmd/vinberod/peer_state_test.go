@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -406,5 +407,54 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 	}}
 	if _, err := prepareBootBGPPeers(badCfg, false, nil, fakeBootProber{}, zap.NewNop()); err == nil {
 		t.Fatal("expected fail-closed preflight error for open-import dynamic neighbor")
+	}
+
+	// Verify boot preflight catches member/group auth conflicts for both config
+	// peers and saved runtime peers whose config peer group auth was edited.
+	md5KeyPath := filepath.Join(dir, "boot-md5.key")
+	aoKeyPath := filepath.Join(dir, "boot-ao.key")
+	if err := os.WriteFile(md5KeyPath, []byte("boot-md5-secret\n"), 0o600); err != nil {
+		t.Fatalf("write md5 key: %v", err)
+	}
+	if err := os.WriteFile(aoKeyPath, []byte("boot-ao-secret-0123456789abcdef\n"), 0o600); err != nil {
+		t.Fatalf("write ao key: %v", err)
+	}
+	conflictStatePath := filepath.Join(dir, "conflict-state.json")
+	conflictRes, err := netresource.NewResourceManager(conflictStatePath, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager conflict: %v", err)
+	}
+	if err := conflictRes.SaveRuntimeBgpPeers([]netresource.ManagedBgpPeer{{
+		Neighbor:  "198.51.100.77",
+		PeerGroup: "pg-edited-ao",
+		Auth: &netresource.ManagedBgpPeerAuth{
+			Mode:           "md5",
+			MD5PasswordRef: "file:" + md5KeyPath,
+		},
+	}}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPeers conflict: %v", err)
+	}
+	editedCfg := &config.Config{BGP: config.BGPConfig{
+		TcpAoKeychains: []config.BGPTcpAoKeychainConfig{{
+			Name: "kc-boot",
+			Keys: []config.BGPTcpAoKeyConfig{{
+				SendID:       1,
+				ReceiveID:    1,
+				Algorithm:    "hmac-sha-1-96",
+				MasterKeyRef: "file:" + aoKeyPath,
+			}},
+		}},
+		PeerGroups: []config.BGPPeerGroupConfig{{
+			Name:     "pg-edited-ao",
+			Families: []string{"ipv4_unicast"},
+			Auth: &config.BGPPeerAuthConfig{
+				Mode:          "tcp_ao",
+				TcpAoKeychain: "kc-boot",
+				TcpAoSendID:   1,
+			},
+		}},
+	}}
+	if _, err := prepareBootBGPPeers(editedCfg, false, conflictRes, fakeBootProber{}, zap.NewNop()); err == nil || !strings.Contains(err.Error(), "conflicts with peer group") {
+		t.Fatalf("prepareBootBGPPeers saved runtime peer vs edited config group = %v, want auth conflict error", err)
 	}
 }

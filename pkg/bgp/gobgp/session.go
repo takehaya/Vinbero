@@ -466,7 +466,7 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	}
 	key := p.Key()
 	if pgPtr != nil {
-		if err := validateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
+		if err := auth.ValidateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
 			return fmt.Errorf("add peer %s: %w", key, err)
 		}
 	}
@@ -580,7 +580,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	}
 	key := p.Key()
 	if pgPtr != nil {
-		if err := validateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
+		if err := auth.ValidateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
 			return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)
 		}
 	}

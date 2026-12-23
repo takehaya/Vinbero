@@ -545,28 +545,11 @@ func (s *BgpPeerServer) checkPeerRefsLocked(pc bgp.PeerConfig) error {
 			return connect.NewError(connect.CodeFailedPrecondition,
 				fmt.Errorf("peer group %q does not exist", pc.PeerGroup))
 		}
-		if err := checkMemberGroupAuthCompat(pc.Key(), pc.Auth, pg.Auth); err != nil {
+		if err := auth.ValidateMemberGroupAuth(pc.Key(), pc.Auth, pg.Auth); err != nil {
 			return connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
 	return s.checkAuthRefsLocked(pc.Auth)
-}
-
-func checkMemberGroupAuthCompat(memberLabel string, memberAuth, groupAuth auth.PeerAuth) error {
-	mMode := memberAuth.Mode.Normalized()
-	gMode := groupAuth.Mode.Normalized()
-	if mMode == auth.AuthModeNone || gMode == auth.AuthModeNone {
-		return nil
-	}
-	if mMode != gMode {
-		return fmt.Errorf("member %s uses %s auth which conflicts with peer group %s auth",
-			memberLabel, mMode, gMode)
-	}
-	if mMode == auth.AuthModeTCPAO && memberAuth.TcpAoSendID == 0 && groupAuth.TcpAoSendID != 0 {
-		return fmt.Errorf("member %s uses tcp_ao send_id=0 on keychain %q which conflicts with peer group send_id=%d on keychain %q",
-			memberLabel, memberAuth.TcpAoKeychain, groupAuth.TcpAoSendID, groupAuth.TcpAoKeychain)
-	}
-	return nil
 }
 
 func (s *BgpPeerServer) checkAuthRefsLocked(a auth.PeerAuth) error {

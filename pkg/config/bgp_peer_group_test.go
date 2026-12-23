@@ -84,6 +84,21 @@ bgp:
 			yaml:    "bgp:\n  peer_groups:\n    - name: pg1\n      default_import_action: reject\n  dynamic_neighbors:\n    - prefix: 192.0.2.1/24\n      peer_group: pg1\n    - prefix: 192.0.2.0/24\n      peer_group: pg1\n",
 			wantErr: "duplicate dynamic neighbor prefix",
 		},
+		{
+			name:    "peer md5 conflicts with tcp_ao peer group",
+			yaml:    "bgp:\n  peer_groups:\n    - name: ao-pg\n      auth:\n        mode: tcp_ao\n        tcp_ao_keychain: kc1\n        tcp_ao_send_id: 1\n  peers:\n    - neighbor: 192.0.2.2\n      peer_group: ao-pg\n      auth:\n        mode: md5\n        md5_password_ref: file:/etc/vinbero/p.key\n",
+			wantErr: "conflicts with peer group auth mode tcp_ao",
+		},
+		{
+			name:    "peer tcp_ao conflicts with md5 peer group",
+			yaml:    "bgp:\n  peer_groups:\n    - name: md5-pg\n      auth:\n        mode: md5\n        md5_password_ref: file:/etc/vinbero/g.key\n  peers:\n    - neighbor: 192.0.2.2\n      peer_group: md5-pg\n      auth:\n        mode: tcp_ao\n        tcp_ao_keychain: kc1\n        tcp_ao_send_id: 1\n",
+			wantErr: "conflicts with peer group auth mode md5",
+		},
+		{
+			name:    "peer tcp_ao send_id=0 conflicts with non-zero peer group send_id",
+			yaml:    "bgp:\n  peer_groups:\n    - name: ao-pg\n      auth:\n        mode: tcp_ao\n        tcp_ao_keychain: kc1\n        tcp_ao_send_id: 2\n  peers:\n    - neighbor: 192.0.2.2\n      peer_group: ao-pg\n      auth:\n        mode: tcp_ao\n        tcp_ao_keychain: kc1\n        tcp_ao_send_id: 0\n",
+			wantErr: "send_id=0",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

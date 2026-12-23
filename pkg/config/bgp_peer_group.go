@@ -71,6 +71,23 @@ func (c *BGPConfig) ValidatePeerGroupsAndDynamic() error {
 		}
 		groups[name] = pg
 	}
+	for i, p := range c.Peers {
+		pgName := strings.TrimSpace(p.PeerGroup)
+		if pgName == "" {
+			continue
+		}
+		pg, ok := groups[pgName]
+		if !ok {
+			continue
+		}
+		if err := validateConfigMemberGroupAuth(p.Auth, pg.Auth); err != nil {
+			label := p.Neighbor
+			if label == "" {
+				label = p.NeighborInterface
+			}
+			return fmt.Errorf("bgp.peers[%d] (%s): peer_group %q: %w", i, label, pgName, err)
+		}
+	}
 	seenPrefixes := make(map[string]struct{}, len(c.DynamicNeighbors))
 	for i, dn := range c.DynamicNeighbors {
 		canon, err := dn.validate(groups)
@@ -141,8 +158,37 @@ func (dn *BGPDynamicNeighborConfig) validate(groups map[string]BGPPeerGroupConfi
 }
 
 func isConfigTCPAO(mode string) bool {
-	m := strings.ToLower(strings.TrimSpace(mode))
-	return m == "tcp_ao" || m == "tcp-ao"
+	return normalizeConfigAuthMode(mode) == "tcp_ao"
+}
+
+func normalizeConfigAuthMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "md5":
+		return "md5"
+	case "tcp_ao", "tcp-ao":
+		return "tcp_ao"
+	default:
+		return ""
+	}
+}
+
+func validateConfigMemberGroupAuth(memberAuth, groupAuth *BGPPeerAuthConfig) error {
+	if memberAuth == nil || groupAuth == nil {
+		return nil
+	}
+	mMode := normalizeConfigAuthMode(memberAuth.Mode)
+	gMode := normalizeConfigAuthMode(groupAuth.Mode)
+	if mMode == "" || gMode == "" {
+		return nil
+	}
+	if mMode != gMode {
+		return fmt.Errorf("auth mode %s conflicts with peer group auth mode %s", mMode, gMode)
+	}
+	if mMode == "tcp_ao" && memberAuth.TcpAoSendID == 0 && groupAuth.TcpAoSendID != 0 {
+		return fmt.Errorf("tcp_ao send_id=0 on keychain %q conflicts with peer group send_id=%d on keychain %q",
+			memberAuth.TcpAoKeychain, groupAuth.TcpAoSendID, groupAuth.TcpAoKeychain)
+	}
+	return nil
 }
 
 func validateOptionalDefaultAction(field, raw string) error {
