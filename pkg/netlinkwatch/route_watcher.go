@@ -402,9 +402,14 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 				again = listing.Result(err)
 			}
 		case <-w.linkGone:
-			// Drain already-queued route updates first so an explicit
+			// Take the prunes asked for so far first: one asked for while
+			// this pass runs (a second prune whose timer fires) waits for
+			// the route updates that come meanwhile, on the next pass.
+			// Then drain already-queued route updates so an explicit
 			// RTM_DELROUTE that preceded RTM_DELLINK removes the link's
-			// routes before pruneGone decides whether a table dump is needed.
+			// routes before the prune decides whether a table dump is
+			// needed.
+			pending := w.takePending()
 			if !w.drainBufferedRoutes(updates) {
 				// The resync reads every table, the ones with removed
 				// routes too.
@@ -422,7 +427,7 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			}
 			// A failed listing is retried as a resync, whose removals
 			// cover the prune, as one already waiting does.
-			if err := errors.Join(w.recheckRemoved(), w.pruneGone()); err != nil && again == nil {
+			if err := errors.Join(w.recheckRemoved(), w.prune(pending)); err != nil && again == nil {
 				again = listing.Result(err)
 			}
 		case update, ok := <-updates:
