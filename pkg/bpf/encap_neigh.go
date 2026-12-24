@@ -576,6 +576,10 @@ type EncapNeighKeeper struct {
 	// unresolved are the destinations of the set whose last resolution
 	// failed (resolution.failed); the next pass resolves them again.
 	unresolved map[netip.Addr]struct{}
+	// walkFailed says the last sweep's walk of the maps failed part-way, so
+	// a destination it did not reach may be missing from the set; the
+	// watch's retry sweeps again.
+	walkFailed bool
 	// owned are the next hops of the set whose managed entry this keeper
 	// made, so that each is logged once. A next hop that leaves the set is
 	// forgotten; its entry stays.
@@ -880,6 +884,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	defer k.syncWatchedLocked()
+	k.walkFailed = werr != nil
 	seen := make(map[netip.Addr]struct{}, len(dsts)+len(notified))
 	for _, d := range dsts {
 		seen[d] = struct{}{}
@@ -898,13 +903,13 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 		delete(k.missed, d)
 	}
 	if werr != nil {
-		// Incomplete: add and re-resolve what was seen, keep the rest (all
-		// of it re-resolved after a route change).
-		if ev.reroute {
-			for d := range k.dests {
-				if _, ok := seen[d]; !ok {
-					list = append(list, d)
-				}
+		// Incomplete: add and re-resolve what was seen and what is left
+		// unresolved, keep the rest (all of it re-resolved after a route
+		// change).
+		for d := range k.dests {
+			_, failed := k.unresolved[d]
+			if _, ok := seen[d]; !ok && (ev.reroute || failed) {
+				list = append(list, d)
 			}
 		}
 		err := k.resolveLocked(list, false, ev.relink)
@@ -1118,10 +1123,11 @@ func (k *EncapNeighKeeper) requeueApplyLocked(failed, relink map[uint32]struct{}
 	}
 }
 
-// retryPending reports whether a pass has something left to retry.
+// retryPending reports whether a pass or a sweep has something left to
+// retry.
 func (k *EncapNeighKeeper) retryPending() bool {
 	k.mu.Lock()
-	unresolved := len(k.unresolved) > 0
+	unresolved := len(k.unresolved) > 0 || k.walkFailed
 	k.mu.Unlock()
 	k.pmu.Lock()
 	defer k.pmu.Unlock()
@@ -1461,7 +1467,7 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 			pending()
 		case <-retry.c:
 			retry.c = nil
-			pending()
+			retry.settle(k.retryNow())
 		case <-resweep.C:
 			_, err := k.Sweep()
 			retry.settle(k.failedLeft("sweep", err))
@@ -1472,13 +1478,34 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 	}
 }
 
-// failedLeft logs a sweep's or pass's error and reports whether it left
-// something to retry.
+// retryNow runs the watch's retry: a sweep if the last walk failed part-way
+// (a pass does not walk the maps), a pass otherwise. It reports whether
+// something is left to retry.
+func (k *EncapNeighKeeper) retryNow() bool {
+	if k.retrySweep() {
+		_, err := k.Sweep()
+		return k.failedLeft("sweep", err)
+	}
+	return k.failedLeft("pass", k.pass())
+}
+
+// retrySweep reports whether the retry is to sweep again: the last walk
+// failed part-way. A pass does not walk the maps.
+func (k *EncapNeighKeeper) retrySweep() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.walkFailed
+}
+
+// failedLeft logs a sweep's or pass's error and reports whether something
+// is left to retry: what the error left, or a sweep whose walk failed
+// before, which a pass that succeeds does not finish.
 func (k *EncapNeighKeeper) failedLeft(what string, err error) bool {
-	if err == nil {
+	if err != nil {
+		k.logger.Debug("encapsulation next-hop "+what+" incomplete", zap.Error(err))
+	} else if !k.retrySweep() {
 		return false
 	}
-	k.logger.Debug("encapsulation next-hop "+what+" incomplete", zap.Error(err))
 	return k.retryPending()
 }
 

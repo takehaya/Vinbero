@@ -211,6 +211,37 @@ func TestEncapNeighKeeperCompleteSweepIgnoresStaleWrites(t *testing.T) {
 	}
 }
 
+// A sweep whose walk fails part-way resolves again the destinations left
+// unresolved, also those the walk did not reach: while walks keep failing,
+// every retry is such a sweep.
+func TestEncapNeighKeeperFailedSweepRetriesUnresolved(t *testing.T) {
+	a, b := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
+	walk := []netip.Addr{a, b}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	k.res.dumpMain = func() ([]netlink.Route, error) { return nil, unix.ENOBUFS }
+	k.setFlag(true, false)
+	if err := k.pass(); err == nil {
+		t.Fatal("a pass that could not read the main table reports no error")
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::9", 2)}
+	k.res.dumpMain = func() ([]netlink.Route, error) { return main, nil }
+	k.walk = func() ([]netip.Addr, error) { return []netip.Addr{a}, errors.New("iteration aborted") }
+	if _, err := k.Sweep(); err == nil {
+		t.Fatal("a sweep whose walk failed reports no error")
+	}
+	if ts := k.dests[b]; len(ts) != 1 || ts[0].key() != "2/fe80::9" {
+		t.Errorf("unresolved destination the walk missed: next hops %v, want 2/fe80::9", ts)
+	}
+	if _, left := k.unresolved[b]; left {
+		t.Error("the destination is still unresolved")
+	}
+}
+
 // The watch retries a failed pass by itself: a destination whose lookup
 // failed is resolved after the retry's wait, with no other event.
 func TestEncapNeighKeeperWatchRetries(t *testing.T) {
@@ -298,6 +329,107 @@ func TestEncapNeighKeeperResolvesAgainAfterASkippedRouteMessage(t *testing.T) {
 	mu.Unlock()
 	routes.skipped <- struct{}{}
 	waitCond(t, "the changed next hop managed after a skipped route message", managed("2/fe80::2"))
+}
+
+// A sweep whose walk of the maps failed part-way is retried by the watch
+// with the backoff, not at the next 30 s sweep: a destination the walk did
+// not reach, written with no notification, gets its next hop. A pass that
+// succeeds in between does not call the retry off.
+func TestEncapNeighKeeperRetriesFailedWalk(t *testing.T) {
+	a, b, c := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1"), netip.MustParseAddr("fc00:3::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2), route("fc00:3::/32", "fe80::3", 2)}
+	nt := &lockedNeighTable{nt: &fakeNeighTable{entries: map[string]netlink.Neigh{}}}
+	k := NewEncapNeighKeeper(nil, zap.NewNop())
+	k.neigh = nt.ops()
+	k.retryMin = 3 * encapNeighDebounce // after the pass the write below asks for
+	var mu sync.Mutex
+	walks, passes := 0, 0
+	k.res = resolver{
+		dumpMain: func() ([]netlink.Route, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if walks == 1 { // the failed sweep's dump, then the pass's
+				passes++
+			}
+			return main, nil
+		},
+		ruleGet: func(net.IP) ([]netlink.Route, error) { return nil, unix.ENETUNREACH },
+	}
+	k.walk = func() ([]netip.Addr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		walks++
+		if walks == 1 {
+			return []netip.Addr{a}, errors.New("iteration aborted")
+		}
+		return []netip.Addr{a, b, c}, nil
+	}
+	if _, err := k.Sweep(); err == nil {
+		t.Fatal("a sweep whose walk failed reports no error")
+	}
+	if !k.retryPending() {
+		t.Fatal("a failed walk is not retried")
+	}
+	routes, neighs, links := fakeSubs()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); k.watch(ctx, routes, neighs, links) }()
+	defer func() { cancel(); <-stopped }()
+	k.Notify([]netip.Addr{c}) // a new destination: its pass reads the main table
+	waitCond(t, "the pass of the write", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return passes > 1
+	})
+	waitCond(t, "the next hop of the destination the failed walk missed", func() (have bool) {
+		nt.do(func(f *fakeNeighTable) { _, have = f.entries["2/fe80::2"] })
+		return have
+	})
+	if k.retryPending() {
+		t.Error("something is left to retry after a complete walk")
+	}
+}
+
+// The retry runs its pass when its wait is over, not a debounce later.
+func TestEncapNeighKeeperRetryRunsAtOnce(t *testing.T) {
+	d := netip.MustParseAddr("fc00:1::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	nt := &lockedNeighTable{nt: &fakeNeighTable{entries: map[string]netlink.Neigh{}}}
+	k := NewEncapNeighKeeper(nil, zap.NewNop())
+	k.walk = func() ([]netip.Addr, error) { return nil, nil }
+	k.neigh = nt.ops()
+	k.retryMin = 20 * time.Millisecond
+	var mu sync.Mutex
+	var dumps []time.Time
+	k.res = resolver{
+		dumpMain: func() ([]netlink.Route, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			dumps = append(dumps, time.Now())
+			if len(dumps) == 1 {
+				return nil, unix.ENOBUFS
+			}
+			return main, nil
+		},
+		ruleGet: func(net.IP) ([]netlink.Route, error) { return nil, unix.ENETUNREACH },
+	}
+	routes, neighs, links := fakeSubs()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); k.watch(ctx, routes, neighs, links) }()
+	defer func() { cancel(); <-stopped }()
+	k.Notify([]netip.Addr{d})
+	waitCond(t, "the retry", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(dumps) >= 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	// 20 ms of backoff; a debounce after it would make it 220 ms.
+	if gap := dumps[1].Sub(dumps[0]); gap >= encapNeighDebounce {
+		t.Errorf("the retry ran %v after the failure, want about %v", gap, k.retryMin)
+	}
 }
 
 // The retry waits min, then twice as long after each failure in a row up to

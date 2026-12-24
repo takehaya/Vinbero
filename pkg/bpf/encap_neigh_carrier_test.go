@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// runKeeperHere runs what Run runs (a sweep, the subscriptions and the
+// runKeeperHere runs what Run runs (the subscriptions, a sweep and the
 // watch) on a thread in the calling thread's network namespace: the keeper's
 // netlink calls act on the namespace of the thread they run on. The watch
 // stops when the test ends.
@@ -41,10 +41,12 @@ func runKeeperHere(t *testing.T, k *EncapNeighKeeper) {
 			started <- err
 			return
 		}
-		if _, err := k.Sweep(); err != nil {
-			t.Logf("initial sweep: %v", err)
-		}
 		routes, neighs, links, err := k.subscribe()
+		if err == nil {
+			if _, serr := k.Sweep(); serr != nil {
+				t.Logf("initial sweep: %v", serr)
+			}
+		}
 		started <- err
 		if err == nil {
 			k.watch(ctx, routes, neighs, links)
