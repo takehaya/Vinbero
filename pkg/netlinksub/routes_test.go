@@ -20,7 +20,7 @@ func TestDecodeRoute(t *testing.T) {
 		msg.Table = unix.RT_TABLE_MAIN
 		b := msg.Serialize()
 		b = append(b, nl.NewRtAttr(unix.RTA_OIF, nl.Uint32Attr(2)).Serialize()...)
-		r, ok, err := decodeRoute(b)
+		r, ok, err := DecodeRoute(b)
 		if err != nil || !ok {
 			t.Fatalf("family %d: not decoded: %v", tc.family, err)
 		}
@@ -30,10 +30,10 @@ func TestDecodeRoute(t *testing.T) {
 	}
 	mpls := nl.NewRtMsg()
 	mpls.Family = nl.FAMILY_MPLS
-	if _, ok, err := decodeRoute(mpls.Serialize()); ok || err != nil {
+	if _, ok, err := DecodeRoute(mpls.Serialize()); ok || err != nil {
 		t.Errorf("MPLS route: decoded %v, %v; want passed over", ok, err)
 	}
-	if _, _, err := decodeRoute(make([]byte, 4)); err == nil {
+	if _, _, err := DecodeRoute(make([]byte, 4)); err == nil {
 		t.Error("a truncated message decoded")
 	}
 }
