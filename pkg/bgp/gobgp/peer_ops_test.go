@@ -11,10 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/auth"
@@ -379,6 +382,7 @@ type liveHelperCmd struct {
 	Prefix          string                     `json:"prefix,omitempty"`
 	NextHop         string                     `json:"next_hop,omitempty"`
 	VPN             *bgp.VPNRoute              `json:"vpn,omitempty"`
+	LogMessage      string                     `json:"log_message,omitempty"`
 }
 
 type liveHelperResp struct {
@@ -390,6 +394,39 @@ type liveHelperResp struct {
 	RestoredCount    int                `json:"restored_count,omitempty"`
 	UnicastRoutes    []bgp.UnicastRoute `json:"unicast_routes,omitempty"`
 	VPNRoutes        []bgp.VPNRoute     `json:"vpn_routes,omitempty"`
+	LoggedPeers      []string           `json:"logged_peers,omitempty"`
+}
+
+// helperWarnLogs keeps the Session's warnings in the helper process so that
+// the "logged_peers" op can report which peers a log message named.
+var helperWarnLogs *observer.ObservedLogs
+
+// newLiveHelperLogger logs the helper's Session to stderr, which
+// startNetnsSpeaker keeps and prints when the test fails, and keeps its
+// warnings in helperWarnLogs.
+func newLiveHelperLogger() *zap.Logger {
+	enc := zapcore.NewJSONEncoder(zap.NewDevelopmentEncoderConfig())
+	stderr := zapcore.NewCore(enc, zapcore.Lock(os.Stderr), zapcore.DebugLevel)
+	warnCore, logs := observer.New(zapcore.WarnLevel)
+	helperWarnLogs = logs
+	// The observer comes first, so that a warning is visible to
+	// "logged_peers" by the time it shows in the kept stderr.
+	return zap.New(zapcore.NewTee(warnCore, stderr))
+}
+
+// loggedPeers returns the "peer" field of each warning the helper's Session
+// logged with msg, in order.
+func loggedPeers(msg string) []string {
+	if helperWarnLogs == nil {
+		return nil
+	}
+	var peers []string
+	for _, e := range helperWarnLogs.FilterMessage(msg).All() {
+		if p, ok := e.ContextMap()["peer"].(string); ok {
+			peers = append(peers, p)
+		}
+	}
+	return peers
 }
 
 // TestLivePeerHelperProcess runs inside an isolated Linux netns spawned by
@@ -398,7 +435,7 @@ func TestLivePeerHelperProcess(t *testing.T) {
 	if os.Getenv("VINBERO_LIVE_PEER_HELPER") != "1" {
 		return
 	}
-	sess := NewSession(zap.NewNop())
+	sess := NewSession(newLiveHelperLogger())
 	defer func() { _ = sess.Stop(context.Background()) }()
 
 	enc := json.NewEncoder(os.Stdout)
@@ -470,6 +507,8 @@ func handleLiveHelperCmd(sess *Session, cmd liveHelperCmd) liveHelperResp {
 			}
 		}
 		return liveHelperResp{RestoredCount: len(saved)}
+	case "logged_peers":
+		return liveHelperResp{LoggedPeers: loggedPeers(cmd.LogMessage)}
 	case "quit":
 		_ = sess.Stop(ctx)
 		return liveHelperResp{}
@@ -531,6 +570,38 @@ type netnsSpeaker struct {
 	stdout *bufio.Scanner
 }
 
+// helperStderrKeep bounds how much of a helper's stderr (the GoBGP and
+// Session logs) is kept to print when a test fails.
+const helperStderrKeep = 256 << 10
+
+// tailBuffer keeps the last max bytes written to it.
+type tailBuffer struct {
+	mu        sync.Mutex
+	max       int
+	buf       []byte
+	truncated bool
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if over := len(b.buf) - b.max; over > 0 {
+		b.buf = append(b.buf[:0], b.buf[over:]...)
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.truncated {
+		return "...(earlier output dropped)\n" + string(b.buf)
+	}
+	return string(b.buf)
+}
+
 func startNetnsSpeaker(t *testing.T, ns string) *netnsSpeaker {
 	t.Helper()
 	exe, err := os.Executable()
@@ -547,7 +618,8 @@ func startNetnsSpeaker(t *testing.T, ns string) *netnsSpeaker {
 	if err != nil {
 		t.Fatalf("stdout pipe: %v", err)
 	}
-	cmd.Stderr = io.Discard
+	stderr := &tailBuffer{max: helperStderrKeep}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper in %s: %v", ns, err)
 	}
@@ -556,6 +628,9 @@ func startNetnsSpeaker(t *testing.T, ns string) *netnsSpeaker {
 	sp := &netnsSpeaker{cmd: cmd, stdin: stdin, stdout: sc}
 	t.Cleanup(func() {
 		sp.close()
+		if t.Failed() {
+			t.Logf("log of helper pid %d in netns %s:\n%s", cmd.Process.Pid, ns, stderr.String())
+		}
 	})
 	return sp
 }

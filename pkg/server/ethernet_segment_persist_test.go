@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,10 +45,17 @@ func (f memEsiMap) SetEsiDfPe(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*
 	return &e, nil
 }
 
-type recordingES struct{ enabled, disabled int }
+type recordingES struct {
+	enabled, disabled int
+	localPE           [bpf.IPv6AddrLen]byte // of the last EnableES
+}
 
-func (r *recordingES) EnableES([bpf.ESILen]byte, string) error { r.enabled++; return nil }
-func (r *recordingES) DisableES([bpf.ESILen]byte)              { r.disabled++ }
+func (r *recordingES) EnableES(_ [bpf.ESILen]byte, _ string, localPE [bpf.IPv6AddrLen]byte) error {
+	r.enabled++
+	r.localPE = localPE
+	return nil
+}
+func (r *recordingES) DisableES([bpf.ESILen]byte) { r.disabled++ }
 func (r *recordingES) RDForESI([bpf.ESILen]byte) (string, bool) {
 	return "", false
 }
@@ -76,6 +84,10 @@ func TestEthernetSegmentServer_SaveFailure(t *testing.T) {
 	}
 	if r := create(); len(r.Errors) != 0 || hook.enabled != 1 || elected != 1 {
 		t.Fatalf("create: %+v enabled=%d elected=%d", r.Errors, hook.enabled, elected)
+	}
+	// The RT4 is advertised from the address DF election uses for this PE.
+	if got := netip.AddrFrom16(hook.localPE); got != netip.MustParseAddr("fc00:1::1") {
+		t.Errorf("RT4 enabled with local PE %s, want local_pe_src_addr fc00:1::1", got)
 	}
 
 	if err := os.Remove(path); err != nil {
