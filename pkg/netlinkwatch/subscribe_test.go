@@ -121,6 +121,7 @@ func TestFDBWatcherResubscribesAndReplays(t *testing.T) {
 type fakeRouteSubs struct {
 	mu    sync.Mutex
 	chans []chan<- netlink.RouteUpdate
+	onErr func(error) // the ErrorCallback of the last subscription
 }
 
 func (f *fakeRouteSubs) subscribe(ch chan<- netlink.RouteUpdate, _ <-chan struct{}, o netlink.RouteSubscribeOptions) error {
@@ -130,6 +131,7 @@ func (f *fakeRouteSubs) subscribe(ch chan<- netlink.RouteUpdate, _ <-chan struct
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.chans = append(f.chans, ch)
+	f.onErr = o.ErrorCallback
 	return nil
 }
 

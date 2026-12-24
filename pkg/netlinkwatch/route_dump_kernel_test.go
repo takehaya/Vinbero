@@ -79,3 +79,15 @@ func routeKeys(routes []netlink.Route) []string {
 	slices.Sort(keys)
 	return keys
 }
+
+// A redistributed route the netlink library cannot decode sends events the
+// route subscription drops; the tables are read again then, so the prefix
+// is added when the route comes and removed when it goes.
+func TestRouteWatcherFollowsARouteTheLibraryCannotDecode_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rthmac1")
+	ip(t, "-6", "route", "add", "fc00:a::/64", "table", "100", "proto", "static", "encap", "seg6", "mode", "encap",
+		"segs", "fc00::1", "hmac", "1", "dev", "rthmac1")
+	waitCall(t, sink, "fc00:a::/64", true)
+	ip(t, "-6", "route", "del", "fc00:a::/64", "table", "100", "proto", "static")
+	waitCall(t, sink, "fc00:a::/64", false)
+}

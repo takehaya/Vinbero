@@ -360,12 +360,24 @@ func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struc
 		// A larger socket buffer reduces the chance of an ENOBUFS overflow
 		// during a route-churn burst.
 		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     w.subSt.OnError,
+		ErrorCallback:     w.onRouteSubError,
 	}); err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to route updates: %w", err)
 	}
 	return updates, stop, nil
+}
+
+// onRouteSubError is the route subscription's ErrorCallback. Besides
+// recording the error, it has every table read again, adding what is not
+// delivered as added, and pruned again a settle delay later. The library
+// drops an event it cannot decode (a route with an SRv6 encapsulation that
+// carries an HMAC TLV, for one) and reports it here; that event may have
+// added or removed a redistributed route, which the table dump can read.
+func (w *RouteWatcher) onRouteSubError(err error) {
+	w.subSt.OnError(err)
+	w.kickReconcileAll()
+	w.pruneLater(0)
 }
 
 // follow resyncs the tables, then forwards the subscription's updates until

@@ -2,6 +2,7 @@ package netlinkwatch
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"net/netip"
@@ -327,4 +328,52 @@ func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 	mu.Unlock()
 	back := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: true}
 	eventually(t, "the add back by the interval prune", func() bool { return slices.Contains(sink.get()[n:], back) })
+}
+
+// The library drops a route event it cannot decode and reports it to the
+// subscription's ErrorCallback; the tables are read again then, which
+// removes a prefix whose route went and adds one that came.
+func TestRouteWatcherRereadsTheTablesOnARouteEventItCannotDecode(t *testing.T) {
+	var mu sync.Mutex
+	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)}
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay, w.pruneEvery = 0, 0
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(table), nil
+	}
+	routes := &fakeRouteSubs{}
+	w.subscribe = routes.subscribe
+	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe = nil, nil, nil
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		w.Stop()
+		routes.mu.Lock()
+		for _, ch := range routes.chans {
+			close(ch)
+		}
+		routes.mu.Unlock()
+	})
+	<-w.Listed()
+	routes.mu.Lock()
+	onErr := routes.onErr
+	routes.mu.Unlock()
+
+	mu.Lock()
+	table = []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), 10)}
+	mu.Unlock()
+	onErr(errors.New("DecodeSEG6Encap: error parsing Segment List"))
+	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: false}
+	came := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.2.0.0/24"), added: true}
+	eventually(t, "the re-read after the undecodable event", func() bool {
+		got := sink.get()
+		return slices.Contains(got, gone) && slices.Contains(got, came)
+	})
 }
