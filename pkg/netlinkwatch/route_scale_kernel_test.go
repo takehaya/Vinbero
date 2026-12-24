@@ -151,8 +151,9 @@ func scaleSizes() []int {
 	if s := os.Getenv("VINBERO_ROUTE_SCALE_SIZES"); s != "" {
 		var out []int
 		for f := range strings.SplitSeq(s, ",") {
-			n, err := strconv.Atoi(f)
-			if err == nil {
+			// At least one route per removal measured, so each removes
+			// a prefix of its own.
+			if n, err := strconv.Atoi(f); err == nil && n >= 20 {
 				out = append(out, n)
 			}
 		}
@@ -167,7 +168,12 @@ func scaleSizes() []int {
 func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 	n := 100000
 	if s := os.Getenv("VINBERO_ROUTE_SCALE_RATE_ROUTES"); s != "" {
-		n, _ = strconv.Atoi(s)
+		var err error
+		// Each removal deletes route i*97 % n, a route of its own while
+		// n is at least the 200 removals and 97 does not divide it.
+		if n, err = strconv.Atoi(s); err != nil || n < 200 || n%97 == 0 {
+			t.Fatalf("VINBERO_ROUTE_SCALE_RATE_ROUTES=%q: want a number of routes of at least 200 that 97 does not divide", s)
+		}
 	}
 	for _, rate := range []int{1, 10} {
 		t.Run(fmt.Sprintf("%d_per_s", rate), func(t *testing.T) {
