@@ -306,7 +306,8 @@ func removalOrder(calls []sinkCall) []netip.Prefix {
 // and the add of route 40 behind it: the watcher receives them as soon as
 // that pass ends, so a removal among them waits for the gate (four times as
 // long as the pass took), and the delivery of 40 holds the watcher until
-// the returned func is called (on every exit of the test, too).
+// the returned func is called (on every exit of the test, too: a test
+// registers the cleanup that stops the watcher before it calls this).
 func heldBehindAPass(t *testing.T, w *RouteWatcher, g *gatedTable, ch chan<- netlink.RouteUpdate, first int, hold time.Duration, then ...netlink.RouteUpdate) (release func()) {
 	t.Helper()
 	block := &blockSink{prefix: gatedPrefix(40), blocked: make(chan struct{}), release: make(chan struct{})}
@@ -333,7 +334,7 @@ func heldBehindAPass(t *testing.T, w *RouteWatcher, g *gatedTable, ch chan<- net
 func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 	rsubs := &fakeRouteSubs{}
 	w, sink, g := gatedWatch(t, 32, 20*time.Millisecond, rsubs.subscribe)
-	defer stopFakes(w, rsubs, &fakeLinkSubs{})
+	t.Cleanup(func() { stopFakes(w, rsubs, &fakeLinkSubs{}) })
 	ch, _ := rsubs.last()
 	var want []netip.Prefix
 	var removals []netlink.RouteUpdate
@@ -364,25 +365,43 @@ func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 	}
 }
 
-// A SyncTable signal whose request an earlier listing took does not make a
+// A SyncTable signal that asks for no listing, because an earlier listing
+// took its request or its table was unregistered since, does not make a
 // removal the gate holds go early.
 func TestAStaleSyncTableSignalDoesNotPassTheGate(t *testing.T) {
-	rsubs := &fakeRouteSubs{}
-	w, _, g := gatedWatch(t, 3, 20*time.Millisecond, rsubs.subscribe)
-	defer stopFakes(w, rsubs, &fakeLinkSubs{})
-	ch, _ := rsubs.last()
-	// The gate holds the removal of 1 for more than a second.
-	release := heldBehindAPass(t, w, g, ch, 2, 300*time.Millisecond, g.del(1))
-	select {
-	case w.syncKick <- struct{}{}:
-	default:
+	for name, signal := range map[string]func(t *testing.T, w *RouteWatcher){
+		"request taken": func(_ *testing.T, w *RouteWatcher) {
+			select {
+			case w.syncKick <- struct{}{}:
+			default:
+			}
+		},
+		"table unregistered": func(t *testing.T, w *RouteWatcher) {
+			if err := w.RegisterTable(200, []string{"static"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.SyncTable(200); err != nil {
+				t.Fatal(err)
+			}
+			w.UnregisterTable(200)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rsubs := &fakeRouteSubs{}
+			w, _, g := gatedWatch(t, 3, 20*time.Millisecond, rsubs.subscribe)
+			t.Cleanup(func() { stopFakes(w, rsubs, &fakeLinkSubs{}) })
+			ch, _ := rsubs.last()
+			// The gate holds the removal of 1 for about two seconds.
+			release := heldBehindAPass(t, w, g, ch, 2, 500*time.Millisecond, g.del(1))
+			signal(t, w)
+			release()
+			time.Sleep(300 * time.Millisecond)
+			if !w.Holds(100, gatedPrefix(1)) {
+				t.Fatal("a SyncTable signal that asks for no listing ran the pass the gate held")
+			}
+			eventually(t, "the removal the gate held", func() bool { return !w.Holds(100, gatedPrefix(1)) })
+		})
 	}
-	release()
-	time.Sleep(300 * time.Millisecond)
-	if !w.Holds(100, gatedPrefix(1)) {
-		t.Fatal("a stale SyncTable signal ran the pass the gate held")
-	}
-	eventually(t, "the removal the gate held", func() bool { return !w.Holds(100, gatedPrefix(1)) })
 }
 
 // A removal the gate holds is delivered when the route subscription ends,
@@ -457,7 +476,7 @@ func TestAPruneAskedForGoesWithThePassTheGateLetsThrough(t *testing.T) {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			rsubs := &fakeRouteSubs{}
 			w, sink, g := gatedWatch(t, 4, 20*time.Millisecond, rsubs.subscribe)
-			defer stopFakes(w, rsubs, &fakeLinkSubs{})
+			t.Cleanup(func() { stopFakes(w, rsubs, &fakeLinkSubs{}) })
 			ch, _ := rsubs.last()
 			start := time.Now()
 			// The gate holds the removal of 2 for about four times as long

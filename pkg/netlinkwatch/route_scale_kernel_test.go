@@ -220,8 +220,13 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			t.Cleanup(w.Stop)
 			<-w.Listed()
 			// The prunes the subscriptions start with, and their second
-			// ones: measure once none has run for 5 s.
-			for deadline := time.Now().Add(time.Minute); time.Since(time.Unix(0, lastPrune.Load())) < 5*time.Second; time.Sleep(100 * time.Millisecond) {
+			// ones, which the gate can put off by up to maxListWait:
+			// measure once one has run and none has for longer than that.
+			quiet := func() bool {
+				last := lastPrune.Load()
+				return last != 0 && time.Since(time.Unix(0, last)) > maxListWait+2*time.Second
+			}
+			for deadline := time.Now().Add(2 * time.Minute); !quiet(); time.Sleep(100 * time.Millisecond) {
 				if time.Now().After(deadline) {
 					t.Fatal("the prunes the subscriptions start with did not end")
 				}
