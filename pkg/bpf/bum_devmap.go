@@ -163,6 +163,10 @@ type BumDevmapSync struct {
 	// the maps it builds from.
 	failed     map[uint16]struct{}
 	scanFailed bool
+	// markFailed holds the flood slots' next hops ("ifindex/ip") whose
+	// last mark failed, with the SyncAll rounds since one last tried it
+	// (ageMarksLocked). On the tc path no copy or counter reports them.
+	markFailed map[string]int
 	// built holds what each BD's installed devmaps were built from: a
 	// rebuild that would produce the same ones leaves them alone.
 	// gen numbers the builds; each build's slot keys carry its number.
@@ -224,6 +228,8 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 		excluded: map[bdSlot]string{},
 		failed:   map[uint16]struct{}{},
 		built:    map[uint16]builtDevmaps{},
+
+		markFailed: map[string]int{},
 
 		resyncPoll: bumUplinkResyncPoll,
 		retryPoll:  bumExcludedRetry,
@@ -920,10 +926,34 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 			}
 			seen[key] = struct{}{}
 			if err := s.keepNeigh(up.Ifindex, up.Nexthop); err != nil {
+				s.markFailed[key] = 0
 				s.logger.Debug("xdp BUM: cannot keep a flood slot's next hop resolved",
 					zap.Uint16("bd_id", bd), zap.Uint16("index", sl.index), zap.Error(err))
+				continue
 			}
+			delete(s.markFailed, key)
 		}
+	}
+}
+
+// bumMarkRounds is how many SyncAll rounds in a row may pass a failed
+// mark's next hop by before it is dropped: a round whose probe failed for
+// its peer does not try it, and a next hop no peer uses any more is not
+// retried for ever.
+const bumMarkRounds = 10
+
+// ageMarksLocked ages the failed marks a SyncAll did not try (seen holds
+// what it tried) and drops those passed by bumMarkRounds times.
+func (s *BumDevmapSync) ageMarksLocked(seen map[string]struct{}) {
+	for key, n := range s.markFailed {
+		if _, tried := seen[key]; tried {
+			continue
+		}
+		if n+1 >= bumMarkRounds {
+			delete(s.markFailed, key)
+			continue
+		}
+		s.markFailed[key] = n + 1
 	}
 }
 
@@ -1058,6 +1088,8 @@ func (s *BumDevmapSync) scanIRBBDs() (map[uint16]bool, error) {
 func (s *BumDevmapSync) SyncAll() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	seen := map[string]struct{}{} // the next hops marked, one dump each
+	defer s.ageMarksLocked(seen)  // a failed scan is a round too
 
 	acs, err := s.scanACs()
 	if err != nil {
@@ -1090,7 +1122,6 @@ func (s *BumDevmapSync) SyncAll() error {
 	var (
 		errs   []error
 		builds []*bdBuild
-		seen   = map[string]struct{}{}
 	)
 	for bd := range bds {
 		b, err := s.buildBDLocked(bd, acs[bd], irbBDs[bd], seen)
@@ -1237,8 +1268,9 @@ func (s *BumDevmapSync) uplinkResyncRose() bool {
 
 // bumExcludedRetry is how often the watch rebuilds while something waits
 // for a lookup or a build to work again: a slot a failed probe left out, a
-// BD on the tc path because its ACs disagree, a BD whose build failed, or a
-// device left out of a devmap because it was gone. Those produce no copy, so
+// BD on the tc path because its ACs disagree, a BD whose build failed, a
+// device left out of a devmap because it was gone, or a flood slot's next
+// hop that could not be made managed. Those produce no copy, so
 // the resync counter cannot report them, and what fixes them may send no
 // event (the AC's forwarding sysctl, a device that comes back). A pass is a probe per peer and AC, plus no map
 // swap when the result is unchanged. 30 s bounds how long a peer stays dark
@@ -1252,7 +1284,7 @@ const bumExcludedRetry = 30 * time.Second
 func (s *BumDevmapSync) retryPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.failed) > 0 || s.scanFailed {
+	if len(s.failed) > 0 || s.scanFailed || len(s.markFailed) > 0 {
 		return true
 	}
 	for _, b := range s.built {

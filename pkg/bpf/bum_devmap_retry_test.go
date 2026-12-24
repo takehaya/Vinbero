@@ -227,6 +227,87 @@ func TestBumUnreadableIngressMapFailsTheBuild(t *testing.T) {
 	}
 }
 
+// A flood slot's next hop that could not be made managed is tried again by
+// the retry, with no other event.
+func TestBumRetriesAFailedNeighbourMark(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumn-up")
+	s := newRetrySync(t, h, up)
+	var mu sync.Mutex
+	marks, fails := 0, 1
+	s.SetNeighKeeper(func(uint32, net.IP) error {
+		mu.Lock()
+		defer mu.Unlock()
+		marks++
+		if fails > 0 {
+			fails--
+			return unix.ENOBUFS
+		}
+		return nil
+	})
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.retryPending() {
+		t.Fatal("a failed neighbour mark is not retried")
+	}
+	startWatch(t, s)
+	waitUntil(t, "the failed neighbour mark was not retried", func() bool { return !s.retryPending() })
+	mu.Lock()
+	defer mu.Unlock()
+	if marks < 2 {
+		t.Errorf("marked %d times, want the retry to mark again", marks)
+	}
+}
+
+// On the tc path, as a BD whose ACs use different VLAN IDs is, a failed mark
+// stays to retry while a probe that fails in between leaves its slot out:
+// no copy and no counter would report it, and the slot's probe is not
+// retried for such a BD.
+func TestBumKeepsAFailedMarkWhileItsSlotIsLeftOut(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumk-up")
+	var probeErr, markErr error
+	marks := 0
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		if probeErr != nil {
+			return BumUplink{}, probeErr
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	s.SetNeighKeeper(func(uint32, net.IP) error { marks++; return markErr })
+	h.bumAC(1)
+	src, _ := ParseIPv6("fc00::1")
+	segs, n, _ := ParseSegments([]string{"fc00::200"})
+	h.createHeadendL2Entry(1, 200, src, segs, n, bumTestBD) // another VLAN ID: tc path
+	createFloodPeer(t, h, 0)
+
+	markErr = unix.ENOBUFS
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if _, tc := s.unserved[bumTestBD]; !tc || !s.retryPending() {
+		t.Fatalf("tc path %v, retry pending %v; want the BD on the tc path and its failed mark retried", tc, s.retryPending())
+	}
+	probeErr, markErr = errors.New("no usable route"), nil
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.retryPending() {
+		t.Fatal("the failed mark is not retried after a round that left its slot out")
+	}
+	probeErr = nil
+	marksBefore := marks
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if marks == marksBefore || s.retryPending() {
+		t.Errorf("marked %d times in the last round, retry pending %v; want a mark and nothing left", marks-marksBefore, s.retryPending())
+	}
+}
+
 // An uplink probe that did not run says nothing about the peer's route: the
 // build fails, so the BD takes the tc path instead of flooding without the
 // peer, and it is retried.
@@ -275,16 +356,44 @@ func TestBumProbeThatDidNotRunFailsTheBuild(t *testing.T) {
 	}
 }
 
-// A probe that did not run for one AC fails the build, and the next hop
-// another AC's probe found for the same peer is still made managed.
+// A failed mark that no round tries again, its peer gone, is dropped after
+// bumMarkRounds rounds: the retry does not run for ever.
+func TestBumDropsAFailedMarkNoPeerUses(t *testing.T) {
+	h := newXDPBumHelper(t)
+	s := newRetrySync(t, h, dummyIfindex(t, "bumg-up"))
+	s.SetNeighKeeper(func(uint32, net.IP) error { return unix.ENOBUFS })
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.retryPending() {
+		t.Fatal("a failed mark is not retried")
+	}
+	if _, err := h.mapOps.DeleteBdPeer(bumTestBD, 0); err != nil {
+		t.Fatal(err)
+	}
+	for round := 1; round <= bumMarkRounds; round++ {
+		if err := s.SyncAll(); err != nil {
+			t.Fatal(err)
+		}
+		if pending := s.retryPending(); pending != (round < bumMarkRounds) {
+			t.Fatalf("after %d rounds without its peer: retry pending %v", round, pending)
+		}
+	}
+}
+
+// A probe that did not run for one AC fails the build, and the next hops the
+// other ACs' probes found, for that peer and the others, are still made
+// managed: the tc path needs them.
 func TestBumProbeFailureKeepsWhatOtherACsFound(t *testing.T) {
 	h := newXDPBumHelper(t)
 	up, ac2 := dummyIfindex(t, "bumq-up"), dummyIfindex(t, "bumq-ac2")
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
-		if q.AC == ac2 {
+		if q.AC == 1 { // probed first
 			return BumUplink{}, fmt.Errorf("%w: run it: %w", ErrUplinkProbe, unix.ENOMEM)
 		}
-		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+		return BumUplink{Ifindex: up, Nexthop: net.IP(slices.Clone(q.Dst[:]))}, nil // on-link
 	}, zap.NewNop())
 	var kept []string
 	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error {
@@ -294,10 +403,42 @@ func TestBumProbeFailureKeepsWhatOtherACsFound(t *testing.T) {
 	h.bumAC(1)
 	h.bumAC(ac2)
 	createFloodPeer(t, h, 0)
+	createFloodPeer(t, h, 1)
 	if err := s.SyncBD(bumTestBD); !errors.Is(err, ErrUplinkProbe) {
 		t.Fatalf("build: %v, want the probe's failure", err)
 	}
-	if want := neighKey(up, net.ParseIP("fd00::1")); !slices.Contains(kept, want) {
-		t.Errorf("next hops kept %v, want %s, which the other AC's probe found", kept, want)
+	for _, peer := range []string{"fc00:100:1::1", "fc00:100:2::1"} {
+		if want := neighKey(up, net.ParseIP(peer)); !slices.Contains(kept, want) {
+			t.Errorf("next hops kept %v, want %s, which the other AC's probe found", kept, want)
+		}
+	}
+}
+
+// A failed mark ages in a SyncAll that cannot read the maps too: such a
+// round does not try it either.
+func TestBumFailedMarkAgesInAFailedScan(t *testing.T) {
+	h := newXDPBumHelper(t)
+	s := newRetrySync(t, h, dummyIfindex(t, "buma-up"))
+	s.SetNeighKeeper(func(uint32, net.IP) error { return unix.ENOBUFS })
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 8, ValueSize: 4, MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closed.Close()
+	objs := *h.objs
+	objs.HeadendL2Map = closed // every read fails
+	s.objs = &objs
+	for range bumMarkRounds {
+		if err := s.SyncAll(); err == nil {
+			t.Fatal("a SyncAll that cannot read headend_l2 reports no error")
+		}
+	}
+	if len(s.markFailed) != 0 {
+		t.Errorf("failed marks %v after %d failed scans, want none", s.markFailed, bumMarkRounds)
 	}
 }
