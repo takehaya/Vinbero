@@ -2,7 +2,6 @@ package netlinkwatch
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"sync"
 	"time"
@@ -22,12 +21,18 @@ import (
 // follow prune the tables (pruneGone). Each subscription that starts, or
 // starts again, prunes every table, so an event missed while it was not
 // subscribed is caught too.
+//
+// Each of these prunes runs a second time a settle delay later. The kernel sends
+// the event before it removes the routes, and an IPv4 dump does not wait for
+// it on recent kernels; and an RTM_NEWROUTE sent before the event can still
+// be on its way on the route subscription when the event is handled, and add
+// back a prefix whose route the event removed.
 
-// nexthopUpdate is a nexthop object deletion: oif is the link of a single
-// nexthop, 0 for a group or a nexthop without one.
-type nexthopUpdate struct {
-	oif int
-}
+// defaultSettleDelay is the wait before the second prune of an event.
+const defaultSettleDelay = time.Second
+
+// nexthopUpdate is a nexthop object deletion.
+type nexthopUpdate struct{}
 
 // subscribeOpts are the options every subscription of followUnnotified
 // uses.
@@ -87,7 +92,7 @@ func followPrunes[U any](w *RouteWatcher, quit <-chan struct{}, st *netlinksub.S
 			if restored {
 				st.Restored()
 			}
-			w.kickPruneAll()
+			w.kickPruneSettled(0)
 			ended := forwardUpdates(quit, updates, onUpdate)
 			close(stop)
 			go drain(updates)
@@ -140,7 +145,7 @@ func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	default:
 		return
 	}
-	w.kickPruneLink(deletedLinkIndex(u))
+	w.kickPruneSettled(deletedLinkIndex(u))
 }
 
 // onAddrUpdate prunes every table when an IPv4 address is deleted: the
@@ -151,16 +156,53 @@ func (w *RouteWatcher) onAddrUpdate(u netlink.AddrUpdate) {
 	if u.NewAddr || u.LinkAddress.IP.To4() == nil {
 		return
 	}
-	w.kickPruneAll()
+	w.kickPruneSettled(0)
 }
 
-// onNexthopUpdate prunes the tables with routes through the link of a
-// deleted nexthop, every table for a group: the kernel deletes the IPv4
-// routes using it without an RTM_DELROUTE. A route that names only the
-// nexthop (net.ipv4.nexthop_compat_mode 0) has no known link and is checked
-// for every deletion.
-func (w *RouteWatcher) onNexthopUpdate(u nexthopUpdate) {
-	w.kickPruneLink(u.oif)
+// onNexthopUpdate prunes every table when a nexthop object is deleted: the
+// kernel deletes the IPv4 routes using it without an RTM_DELROUTE. The link
+// a route was recorded with need not be the nexthop's any more (a nexthop
+// replaced while net.ipv4.nexthop_compat_mode is 0 sends no route event).
+func (w *RouteWatcher) onNexthopUpdate(nexthopUpdate) {
+	w.kickPruneSettled(0)
+}
+
+// kickPruneSettled is kickPruneLink now and again w.settleDelay later (not
+// at all when it is 0). The second prunes of the events within one delay run
+// together.
+func (w *RouteWatcher) kickPruneSettled(ifindex int) {
+	w.kickPruneLink(ifindex)
+	if w.settleDelay <= 0 {
+		return
+	}
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	if ifindex <= 0 || w.settleAll || len(w.settleLinks) >= maxPendingLinks {
+		w.settleAll, w.settleLinks = true, nil
+	} else {
+		if w.settleLinks == nil {
+			w.settleLinks = make(map[int]struct{})
+		}
+		w.settleLinks[ifindex] = struct{}{}
+	}
+	if w.settleTimer == nil && !w.stopped {
+		w.settleTimer = time.AfterFunc(w.settleDelay, w.kickSettled)
+	}
+}
+
+// kickSettled runs the second prunes kickPruneSettled scheduled.
+func (w *RouteWatcher) kickSettled() {
+	w.pendingMu.Lock()
+	links, all := w.settleLinks, w.settleAll
+	w.settleLinks, w.settleAll, w.settleTimer = nil, false, nil
+	w.pendingMu.Unlock()
+	if all {
+		w.kickPruneAll()
+		return
+	}
+	for l := range links {
+		w.kickPruneLink(l)
+	}
 }
 
 // subscribeNexthops subscribes to the nexthop object group in o.ns and sends
@@ -198,29 +240,10 @@ func subscribeNexthops(ch chan<- nexthopUpdate, done <-chan struct{}, o subscrib
 			}
 			for _, m := range msgs {
 				if m.Header.Type == unix.RTM_DELNEXTHOP {
-					ch <- nexthopUpdate{oif: nexthopOif(m.Data)}
+					ch <- nexthopUpdate{}
 				}
 			}
 		}
 	}()
 	return nil
-}
-
-// nexthopOif returns the NHA_OIF of a nexthop message (struct nhmsg, then
-// attributes), 0 when it has none or cannot be parsed.
-func nexthopOif(b []byte) int {
-	const nhmsgLen = 8
-	if len(b) < nhmsgLen {
-		return 0
-	}
-	attrs, err := nl.ParseRouteAttr(b[nhmsgLen:])
-	if err != nil {
-		return 0
-	}
-	for _, a := range attrs {
-		if a.Attr.Type == unix.NHA_OIF && len(a.Value) >= 4 {
-			return int(binary.NativeEndian.Uint32(a.Value))
-		}
-	}
-	return 0
 }

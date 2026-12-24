@@ -64,13 +64,18 @@ func waitCall(t *testing.T, sink *lockedSink, cidr string, added bool) {
 	eventually(t, want.prefix.String(), func() bool { return slices.Contains(sink.get(), want) })
 }
 
-// marker adds a route of its own and waits until the watcher delivered it:
-// the watcher handles events in order, so whatever it did for the events
-// before has reached the sink by then.
-func marker(t *testing.T, sink *lockedSink, oif int, cidr string) {
+// marker adds two routes of its own, one after the other has been
+// delivered, and waits until the watcher delivered the second. The watcher
+// handles the events queued behind a removal before it reads the table for
+// it, so the first can reach the sink before that read; the second was not
+// queued yet then, so whatever the watcher did for the events before the
+// first has reached the sink once the second has.
+func marker(t *testing.T, sink *lockedSink, oif int, first, second string) {
 	t.Helper()
-	mustRouteAdd(t, staticRoute(t, cidr, oif, 0))
-	waitCall(t, sink, cidr, true)
+	for _, cidr := range []string{first, second} {
+		mustRouteAdd(t, staticRoute(t, cidr, oif, 0))
+		waitCall(t, sink, cidr, true)
+	}
 }
 
 func assertNotRemoved(t *testing.T, sink *lockedSink, cidr string) {
@@ -94,7 +99,7 @@ func TestRouteWatcherRemovesAPrefixWithItsLastRoute_Kernel(t *testing.T) {
 	if err := netlink.RouteDel(low); err != nil {
 		t.Fatalf("RouteDel: %v", err)
 	}
-	marker(t, sink, oif, "10.29.0.1/32")
+	marker(t, sink, oif, "10.29.0.1/32", "10.29.0.2/32")
 	assertNotRemoved(t, sink, "10.20.0.0/24")
 
 	if err := netlink.RouteDel(high); err != nil {
@@ -114,7 +119,7 @@ func TestRouteWatcherKeepsAMultipathPrefixWhenALegGoes_Kernel(t *testing.T) {
 	waitCall(t, sink, "2001:db8:20::/64", true)
 
 	ip(t, "-6", "route", "del", "2001:db8:20::/64", "table", "100", "proto", "static", "via", "fe80::2", "dev", "rtmp1")
-	marker(t, sink, l.Attrs().Index, "10.29.0.2/32")
+	marker(t, sink, l.Attrs().Index, "10.29.0.3/32", "10.29.0.4/32")
 	assertNotRemoved(t, sink, "2001:db8:20::/64")
 }
 

@@ -92,7 +92,16 @@ type RouteWatcher struct {
 	pendingMu        sync.Mutex
 	pendingLinks     map[int]struct{}
 	pendingAll       bool
-	onPruneDone      func() // test hook called when a pruneGone pass finishes
+	// settleDelay is the wait before the second prune of an event (0: none;
+	// tests set it before Start). settleLinks / settleAll are the second
+	// prunes kickPruneSettled scheduled on settleTimer; stopped is set by Stop
+	// so none is scheduled after it. Guarded by pendingMu.
+	settleDelay time.Duration
+	settleLinks map[int]struct{}
+	settleAll   bool
+	settleTimer *time.Timer
+	stopped     bool
+	onPruneDone func() // test hook called when a pruneGone pass finishes
 	// listed is closed the first time a resync delivered every route of the
 	// watched tables (Listed).
 	listed     chan struct{}
@@ -171,6 +180,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		addrSubscribe:    netlink.AddrSubscribeWithOptions,
 		nexthopSubscribe: subscribeNexthops,
 		linkGone:         make(chan struct{}, 1),
+		settleDelay:      defaultSettleDelay,
 		listed:           make(chan struct{}),
 	}
 	w.subSt = netlinksub.New(w.logger, "routes")
@@ -889,6 +899,13 @@ func (w *RouteWatcher) Stop() {
 		close(w.done)
 	}
 	w.wg.Wait()
+	w.pendingMu.Lock()
+	w.stopped = true
+	if w.settleTimer != nil {
+		w.settleTimer.Stop()
+		w.settleTimer = nil
+	}
+	w.pendingMu.Unlock()
 }
 
 // SyncTable has a table registered after Start listed the way a resync

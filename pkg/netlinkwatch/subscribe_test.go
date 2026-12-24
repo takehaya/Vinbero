@@ -348,12 +348,13 @@ func (f *fakeLinkSubs) subscribe(ch chan<- netlink.LinkUpdate, _ <-chan struct{}
 	return nil
 }
 
-// install has w follow f for its link events and leaves the address and
-// nexthop events out.
+// install has w follow f for its link events, leaves the address and
+// nexthop events out, and prunes once per event.
 func (f *fakeLinkSubs) install(w *RouteWatcher) {
 	w.linkSubscribe = f.subscribe
 	w.addrSubscribe = nil
 	w.nexthopSubscribe = nil
+	w.settleDelay = 0
 }
 
 func (f *fakeLinkSubs) last() (chan<- netlink.LinkUpdate, int) {

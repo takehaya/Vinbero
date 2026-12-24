@@ -2,7 +2,6 @@ package netlinkwatch
 
 import (
 	"context"
-	"encoding/binary"
 	"net"
 	"net/netip"
 	"slices"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
-	"github.com/vishvananda/netlink/nl"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
@@ -28,6 +26,17 @@ func (f *fakeSubs[U, O]) subscribe(ch chan<- U, _ <-chan struct{}, _ O) error {
 	return nil
 }
 
+// closeAll closes the channels handed out, as the library does when a
+// subscription ends, so the watcher's drains return.
+func (f *fakeSubs[U, O]) closeAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, ch := range f.chans {
+		close(ch)
+	}
+	f.chans = nil
+}
+
 func (f *fakeSubs[U, O]) last() chan<- U {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -35,6 +44,50 @@ func (f *fakeSubs[U, O]) last() chan<- U {
 		return nil
 	}
 	return f.chans[len(f.chans)-1]
+}
+
+// unnotifiedFakes are a watcher's subscriptions, all fakes.
+type unnotifiedFakes struct {
+	routes   *fakeRouteSubs
+	links    *fakeSubs[netlink.LinkUpdate, netlink.LinkSubscribeOptions]
+	addrs    *fakeSubs[netlink.AddrUpdate, netlink.AddrSubscribeOptions]
+	nexthops *fakeSubs[nexthopUpdate, subscribeOpts]
+}
+
+// startUnnotified starts w on fakes and waits for its first listing and its
+// three subscriptions. Stopping w and closing the fakes is a cleanup.
+func startUnnotified(t *testing.T, w *RouteWatcher) unnotifiedFakes {
+	t.Helper()
+	f := unnotifiedFakes{
+		routes:   &fakeRouteSubs{},
+		links:    &fakeSubs[netlink.LinkUpdate, netlink.LinkSubscribeOptions]{},
+		addrs:    &fakeSubs[netlink.AddrUpdate, netlink.AddrSubscribeOptions]{},
+		nexthops: &fakeSubs[nexthopUpdate, subscribeOpts]{},
+	}
+	w.subscribe = f.routes.subscribe
+	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe = f.links.subscribe, f.addrs.subscribe, f.nexthops.subscribe
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		w.Stop()
+		f.links.closeAll()
+		f.addrs.closeAll()
+		f.nexthops.closeAll()
+		f.routes.mu.Lock()
+		for _, ch := range f.routes.chans {
+			close(ch)
+		}
+		f.routes.mu.Unlock()
+	})
+	<-w.Listed()
+	eventually(t, "three subscriptions", func() bool {
+		return f.links.last() != nil && f.addrs.last() != nil && f.nexthops.last() != nil
+	})
+	return f
 }
 
 // The kernel removes routes without an RTM_DELROUTE when a link is set
@@ -50,35 +103,21 @@ func TestRouteWatcherPrunesOnUnnotifiedRemovals(t *testing.T) {
 		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), oifA),
 		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), oifB),
 		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.3.0.0/24"), oifB),
-		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.4.0.0/24"), oifB),
 	}
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay = 0
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
-	w.subscribe = (&fakeRouteSubs{}).subscribe
-	links := &fakeSubs[netlink.LinkUpdate, netlink.LinkSubscribeOptions]{}
-	addrs := &fakeSubs[netlink.AddrUpdate, netlink.AddrSubscribeOptions]{}
-	nexthops := &fakeSubs[nexthopUpdate, subscribeOpts]{}
-	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe = links.subscribe, addrs.subscribe, nexthops.subscribe
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		lists++
 		return slices.Clone(table), nil
 	}
-	if err := w.RegisterTable(100, []string{"static"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Start(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	defer w.Stop()
-	<-w.Listed()
-	eventually(t, "three subscriptions", func() bool {
-		return links.last() != nil && addrs.last() != nil && nexthops.last() != nil
-	})
+	f := startUnnotified(t, w)
+	links, addrs, nexthops := f.links, f.addrs, f.nexthops
 	// Let the prunes of the three subscriptions finish.
 	quiet := func() {
 		for {
@@ -140,33 +179,56 @@ func TestRouteWatcherPrunesOnUnnotifiedRemovals(t *testing.T) {
 	addrs.last() <- netlink.AddrUpdate{LinkIndex: 99, LinkAddress: net.IPNet{IP: net.IPv4(10, 9, 0, 1), Mask: net.CIDRMask(24, 32)}}
 	eventually(t, "removal on address deletion", func() bool { return slices.Contains(sink.get(), removed("10.2.0.0/24")) })
 
-	// A nexthop through the link of 10.3.0.0/24, then a group.
+	// A nexthop object is deleted.
 	drop("10.3.0.0/24")
-	nexthops.last() <- nexthopUpdate{oif: oifB}
-	eventually(t, "removal on nexthop deletion", func() bool { return slices.Contains(sink.get(), removed("10.3.0.0/24")) })
-	drop("10.4.0.0/24")
 	nexthops.last() <- nexthopUpdate{}
-	eventually(t, "removal on nexthop group deletion", func() bool { return slices.Contains(sink.get(), removed("10.4.0.0/24")) })
+	eventually(t, "removal on nexthop deletion", func() bool { return slices.Contains(sink.get(), removed("10.3.0.0/24")) })
 }
 
-func TestNexthopOif(t *testing.T) {
-	attr := func(typ uint16, val []byte) []byte {
-		return nl.NewRtAttr(int(typ), val).Serialize()
+// An event is pruned for a second time a settle delay later: the kernel can
+// still list the routes it is about to remove when the event arrives, and an
+// RTM_NEWROUTE sent before the event can arrive after it.
+func TestRouteWatcherPrunesAgainAfterTheEvent(t *testing.T) {
+	shortResubscribe(t)
+	const oif = 10
+	p, q := "10.1.0.0/24", "10.2.0.0/24"
+	var mu sync.Mutex
+	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, p), oif)}
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay = 300 * time.Millisecond
+	pruneDone := make(chan struct{}, 16)
+	w.onPruneDone = func() { pruneDone <- struct{}{} }
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(table), nil
 	}
-	u32 := func(v uint32) []byte { return binary.NativeEndian.AppendUint32(nil, v) }
-	hdr := make([]byte, 8)
-	cases := []struct {
-		name string
-		msg  []byte
-		want int
-	}{
-		{name: "single", msg: slices.Concat(hdr, attr(unix.NHA_ID, u32(7)), attr(unix.NHA_OIF, u32(42))), want: 42},
-		{name: "group", msg: slices.Concat(hdr, attr(unix.NHA_ID, u32(8)), attr(unix.NHA_GROUP, make([]byte, 8)))},
-		{name: "short", msg: hdr[:4]},
+	f := startUnnotified(t, w)
+	// The prunes of the subscriptions, and their second ones.
+	time.Sleep(2 * w.settleDelay)
+	for len(pruneDone) > 0 {
+		<-pruneDone
 	}
-	for _, tc := range cases {
-		if got := nexthopOif(tc.msg); got != tc.want {
-			t.Errorf("%s: nexthopOif = %d, want %d", tc.name, got, tc.want)
-		}
+
+	u := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	u.Index = oif
+	f.links.last() <- u
+	waitPrune(t, pruneDone, "the first prune")
+	// The first prune still listed p. The kernel removes it now, and the
+	// RTM_NEWROUTE of q, through the same link and removed with it, arrives.
+	mu.Lock()
+	table = nil
+	mu.Unlock()
+	rch, _ := f.routes.last()
+	rch <- netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, q), oif)}
+	added := sinkCall{table: 100, prefix: netip.MustParsePrefix(q), added: true}
+	eventually(t, "the late add", func() bool { return slices.Contains(sink.get(), added) })
+	if slices.Contains(sink.get(), sinkCall{table: 100, prefix: netip.MustParsePrefix(p), added: false}) {
+		t.Fatal("the first prune removed a prefix the table still listed")
+	}
+	for _, cidr := range []string{p, q} {
+		gone := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: false}
+		eventually(t, "the second prune removing "+cidr, func() bool { return slices.Contains(sink.get(), gone) })
 	}
 }
