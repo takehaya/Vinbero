@@ -213,7 +213,10 @@ static __always_inline int process_end_m_gtp6_d(
     __u16 old_payload = bpf_ntohs(ip6h->payload_len);
     if ((__u32)srh_total_len + gtp_strip + inner_min > old_payload)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
-    if ((void *)(ip6h + 1) + old_payload > data_end)
+    // Compared as scalars: the 6.x verifiers keep no bounds on a
+    // byte-swapped value and reject adding it to a packet pointer.
+    __u32 frame_payload = (__u32)((char *)data_end - (char *)(ip6h + 1));
+    if (old_payload > frame_payload)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // End.M.GTP6.D forwards the IPv6 packet it received, so it spends one
