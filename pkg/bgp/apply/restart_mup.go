@@ -79,6 +79,8 @@ func (a *Applier) inventoryRetainedMUPT1ST(dp dataPlane, rm *retainedMUPState, p
 		for id, o := range owners {
 			if strings.HasPrefix(string(o), prefix) {
 				rm.t1st[mupT1STEntry{vrf: id.VRF, prefix: canonicalPrefix(id.Prefix), owner: o}] = struct{}{}
+				// The entry holds its key until it is adopted or swept.
+				a.mupSlots.holdT1ST(mupT1STSlot{vrf: id.VRF, prefix: canonicalPrefix(id.Prefix)}, o, mupT1STKey{})
 			}
 		}
 	}
@@ -105,9 +107,7 @@ func (a *Applier) inventoryRetainedMUPT2ST(rm *retainedMUPState, prefix string) 
 			bits:     uint8(k.Prefixlen - 64),
 			owner:    o,
 		}
-		rm.t2st[rk] = struct{}{}
-		dp := a.mupT2STDataPlane(rk.endpoint, rk.endpoint.String())
-		keep[mupGateKey{vrf: a.mupHeadendVRF(rk.instance), prefix: dp.gatePrefix}] = rk.endpoint
+		a.retainMUPT2STSlot(rm, rk, keep)
 	}
 	v6, err6 := inv.ListMupUplinkV6Owners()
 	if err6 != nil {
@@ -124,11 +124,18 @@ func (a *Applier) inventoryRetainedMUPT2ST(rm *retainedMUPState, prefix string) 
 			bits:     uint8(k.Prefixlen - 160),
 			owner:    o,
 		}
-		rm.t2st[rk] = struct{}{}
-		dp := a.mupT2STDataPlane(rk.endpoint, rk.endpoint.String())
-		keep[mupGateKey{vrf: a.mupHeadendVRF(rk.instance), prefix: dp.gatePrefix}] = rk.endpoint
+		a.retainMUPT2STSlot(rm, rk, keep)
 	}
 	return keep
+}
+
+// retainMUPT2STSlot records one uplink entry of the earlier run: it holds
+// its key, and the gate of its VRF, until it is adopted or swept.
+func (a *Applier) retainMUPT2STSlot(rm *retainedMUPState, rk mupRecoveryKey, keep map[mupGateKey]netip.Addr) {
+	rm.t2st[rk] = struct{}{}
+	a.mupSlots.holdT2ST(mupT2STSlot{instance: rk.instance, fteid: newMUPFTEID(rk.endpoint, rk.teid, rk.bits)}, rk.owner, mupT2STKey{})
+	dp := a.mupT2STDataPlane(rk.endpoint, rk.endpoint.String())
+	keep[mupGateKey{vrf: a.mupHeadendVRF(rk.instance), prefix: dp.gatePrefix}] = rk.endpoint
 }
 
 func (a *Applier) holdRetainedMUPGates(rm *retainedMUPState, keep map[mupGateKey]netip.Addr) {
@@ -206,6 +213,10 @@ func (a *Applier) sweepRetainedMUPLocked(out *RetainedSweep, errs *[]error) {
 		} else {
 			err = a.mupUplink.DeleteMupUplinkV6Owned(rk.instance, rk.endpoint.String(), rk.teid, rk.bits, rk.owner)
 		}
+		// Removed or not, the entry is no session's: one that waits for it
+		// is written now, or fails, while it remains, as for a remnant of a
+		// moved session (rekeyMUPT2ST).
+		a.mupSlots.releaseT2ST(mupT2STSlot{instance: rk.instance, fteid: newMUPFTEID(rk.endpoint, rk.teid, rk.bits)}, rk.owner)
 		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 			continue
 		}
@@ -227,6 +238,8 @@ func (a *Applier) sweepRetainedMUPLocked(out *RetainedSweep, errs *[]error) {
 	if rm.empty() {
 		a.mupRetained = nil
 	}
+	// Sessions of other RDs that waited for a swept entry take it now.
+	a.settleMUPSlotsLocked()
 }
 
 func (a *Applier) releaseRetainedMUPGatesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {

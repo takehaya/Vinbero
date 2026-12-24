@@ -1,0 +1,383 @@
+package apply
+
+import (
+	"bytes"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
+	"github.com/takehaya/vinbero/pkg/bpf"
+)
+
+// A MUP session is keyed on its RD, but the entry it writes is not: a
+// downlink entry is keyed on {VRF, UE prefix} and an uplink entry on {VRF,
+// endpoint, TEID, TEID prefix length}, and the entry's owner carries the RD.
+// When several RDs carry the same session (two controllers advertising the
+// same UE), only one of them can hold the entry. mupSlotTable records which
+// one does, and groups the sessions that share a data-plane key apart from
+// the VRF, so that when the holder lets the entry go the others are
+// evaluated again at once, in RD order (compareMUPRD), rather than when an
+// unrelated route or the retry happens to visit them. The groups are what
+// bounds that work: it depends on how many RDs carry the same session, not
+// on how many sessions there are.
+//
+// Guarded by mupMu.
+type mupSlotTable struct {
+	// t1stHolder / t2stHolder name the holder of each entry the applier
+	// wrote and has not removed: a session's, or one the earlier run left
+	// under graceful restart until it is adopted or swept.
+	t1stHolder map[mupT1STSlot]mupHold[mupT1STKey]
+	t2stHolder map[mupT2STSlot]mupHold[mupT2STKey]
+	// t1stGroups / t2stGroups index the tracked sessions by the data-plane
+	// key without the VRF: the canonical UE prefix, the F-TEID.
+	t1stGroups map[string]map[mupT1STKey]struct{}
+	t2stGroups map[mupFTEID]map[mupT2STKey]struct{}
+	// t1stFreed / t2stFreed are the groups one of whose entries was let go
+	// since the last settleMUPSlotsLocked.
+	t1stFreed map[string]struct{}
+	t2stFreed map[mupFTEID]struct{}
+}
+
+// mupT1STSlot is the data-plane key of a downlink entry.
+type mupT1STSlot struct {
+	vrf    uint32
+	prefix string // canonicalPrefix
+}
+
+// mupFTEID is the data-plane key of an uplink entry without the VRF. The
+// TEID is masked to its prefix length, as the map key is (bits past it name
+// the same entry).
+type mupFTEID struct {
+	endpoint netip.Addr
+	teid     uint32
+	teidLen  uint8
+}
+
+func newMUPFTEID(endpoint netip.Addr, teid uint32, teidLen uint8) mupFTEID {
+	return mupFTEID{endpoint: endpoint, teid: maskMUPTEID(teid, teidLen), teidLen: teidLen}
+}
+
+// maskMUPTEID keeps the teidLen leading bits of teid, as the uplink map key
+// does: a shift by 32 yields 0 (teidLen 0) and by 0 keeps everything.
+func maskMUPTEID(teid uint32, teidLen uint8) uint32 {
+	if teidLen >= 32 {
+		return teid
+	}
+	return teid & (^uint32(0) << (32 - teidLen))
+}
+
+// mupT2STSlot is the data-plane key of an uplink entry.
+type mupT2STSlot struct {
+	instance uint32
+	fteid    mupFTEID
+}
+
+func mupT1STGroupOf(key mupT1STKey) string { return canonicalPrefix(key.prefix) }
+
+// mupT2STKeyOf is the session key of an uplink route.
+func mupT2STKeyOf(r *bgp.MUPRoute) mupT2STKey {
+	return mupT2STKey{rd: r.RD, endpoint: r.Endpoint, teid: r.TEID, teidLen: r.TEIDLen}
+}
+
+func mupFTEIDOf(key mupT2STKey) mupFTEID {
+	ep, _ := netip.ParseAddr(key.endpoint) // validated before the session is tracked
+	return newMUPFTEID(ep, key.teid, key.teidLen)
+}
+
+func addToSet[G comparable, K comparable](m *map[G]map[K]struct{}, g G, k K) {
+	if *m == nil {
+		*m = make(map[G]map[K]struct{})
+	}
+	set := (*m)[g]
+	if set == nil {
+		set = make(map[K]struct{}, 1)
+		(*m)[g] = set
+	}
+	set[k] = struct{}{}
+}
+
+func removeFromSet[G comparable, K comparable](m map[G]map[K]struct{}, g G, k K) {
+	set := m[g]
+	delete(set, k)
+	if len(set) == 0 {
+		delete(m, g)
+	}
+}
+
+func markFreed[G comparable](m *map[G]struct{}, g G) {
+	if *m == nil {
+		*m = make(map[G]struct{})
+	}
+	(*m)[g] = struct{}{}
+}
+
+// mupHold is who holds an entry: the owner it was written with and the
+// session that wrote it, or no session (the zero key) for an entry the
+// earlier run left. Two sessions of the same RD can share an entry too (two
+// UE prefix spellings of one prefix, two TEIDs that differ only past the
+// prefix length), so the owner alone does not name the holder.
+type mupHold[K comparable] struct {
+	owner bpf.OwnerTag
+	key   K
+}
+
+// blocks reports whether the entry is not the session's to write: it holds
+// it, or it is the earlier run's entry of the same owner, which the session
+// adopts by writing it.
+func (h mupHold[K]) blocks(owner bpf.OwnerTag, key K) bool {
+	var none K
+	return h.owner != owner || (h.key != none && h.key != key)
+}
+
+func (t *mupSlotTable) holdT1ST(s mupT1STSlot, owner bpf.OwnerTag, key mupT1STKey) {
+	if t.t1stHolder == nil {
+		t.t1stHolder = make(map[mupT1STSlot]mupHold[mupT1STKey])
+	}
+	t.t1stHolder[s] = mupHold[mupT1STKey]{owner: owner, key: key}
+}
+
+// t1stBlocked returns the owner holding s and whether that keeps the session
+// key, writing with owner, from writing s.
+func (t *mupSlotTable) t1stBlocked(s mupT1STSlot, owner bpf.OwnerTag, key mupT1STKey) (bpf.OwnerTag, bool) {
+	h, ok := t.t1stHolder[s]
+	return h.owner, ok && h.blocks(owner, key)
+}
+
+// releaseT1ST forgets the holder of s once owner's entry there is gone, and
+// marks s's group for settleMUPSlotsLocked. An entry another owner holds is
+// left alone.
+func (t *mupSlotTable) releaseT1ST(s mupT1STSlot, owner bpf.OwnerTag) {
+	if h, ok := t.t1stHolder[s]; !ok || h.owner != owner {
+		return
+	}
+	delete(t.t1stHolder, s)
+	markFreed(&t.t1stFreed, s.prefix)
+}
+
+func (t *mupSlotTable) holdT2ST(s mupT2STSlot, owner bpf.OwnerTag, key mupT2STKey) {
+	if t.t2stHolder == nil {
+		t.t2stHolder = make(map[mupT2STSlot]mupHold[mupT2STKey])
+	}
+	t.t2stHolder[s] = mupHold[mupT2STKey]{owner: owner, key: key}
+}
+
+// t2stBlocked is t1stBlocked for an uplink entry.
+func (t *mupSlotTable) t2stBlocked(s mupT2STSlot, owner bpf.OwnerTag, key mupT2STKey) (bpf.OwnerTag, bool) {
+	h, ok := t.t2stHolder[s]
+	return h.owner, ok && h.blocks(owner, key)
+}
+
+// releaseT2ST is releaseT1ST for an uplink entry.
+func (t *mupSlotTable) releaseT2ST(s mupT2STSlot, owner bpf.OwnerTag) {
+	if h, ok := t.t2stHolder[s]; !ok || h.owner != owner {
+		return
+	}
+	delete(t.t2stHolder, s)
+	markFreed(&t.t2stFreed, s.fteid)
+}
+
+// trackMUPT1ST / trackMUPT2ST add a newly tracked session to its group.
+func (a *Applier) trackMUPT1ST(key mupT1STKey) {
+	addToSet(&a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
+}
+
+func (a *Applier) trackMUPT2ST(key mupT2STKey) {
+	addToSet(&a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
+}
+
+// forgetMUPT1ST / forgetMUPT2ST stop tracking a session. Its entry, if it
+// held one, was let go before (or is retried apart from the session).
+func (a *Applier) forgetMUPT1ST(key mupT1STKey) {
+	delete(a.mupT1ST, key)
+	removeFromSet(a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
+}
+
+func (a *Applier) forgetMUPT2ST(key mupT2STKey) {
+	delete(a.mupT2ST, key)
+	removeFromSet(a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
+}
+
+// compareMUPRD is the order in which the sessions that carry the same
+// data-plane key under different RDs are evaluated, and so which of them
+// takes a free entry: by the RD's 8-octet encoding (RFC 4364 §4.2), that is
+// type, then administrator, then assigned number. An RD that does not parse
+// comes after every one that does, in the order of its text.
+func compareMUPRD(a, b string) int {
+	ia, errA := vpnid.Parse(a)
+	ib, errB := vpnid.Parse(b)
+	switch {
+	case errA == nil && errB == nil:
+		ra, rb := ia.RouteDistinguisher(), ib.RouteDistinguisher()
+		if c := bytes.Compare(ra[:], rb[:]); c != 0 {
+			return c
+		}
+	case errA == nil:
+		return -1
+	case errB == nil:
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// compareMUPSessions is the order in which the sessions of one group are
+// evaluated: those that have an entry first, so that one letting its entry
+// go, or moving it to another VRF, does so before a waiting session looks
+// for a free entry; then by RD (compareMUPRD). So among the sessions that
+// can take a free entry, one that is installed in another VRF and moves
+// takes it first (it is never left without an entry), and of the waiting
+// ones the lowest RD.
+func compareMUPSessions(x, y *mupSessionState, rdX, rdY string) int {
+	ix := x != nil && x.installedSID != ""
+	iy := y != nil && y.installedSID != ""
+	if ix != iy {
+		if ix {
+			return -1
+		}
+		return 1
+	}
+	return compareMUPRD(rdX, rdY)
+}
+
+// mupT1STGroupKeys returns the sessions of one downlink group in the order
+// compareMUPSessions gives.
+func (a *Applier) mupT1STGroupKeys(group string) []mupT1STKey {
+	set := a.mupSlots.t1stGroups[group]
+	keys := make([]mupT1STKey, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(x, y mupT1STKey) int { return compareMUPSessions(a.mupT1ST[x], a.mupT1ST[y], x.rd, y.rd) })
+	return keys
+}
+
+// mupT2STGroupKeys is mupT1STGroupKeys for an uplink group.
+func (a *Applier) mupT2STGroupKeys(group mupFTEID) []mupT2STKey {
+	set := a.mupSlots.t2stGroups[group]
+	keys := make([]mupT2STKey, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(x, y mupT2STKey) int { return compareMUPSessions(a.mupT2ST[x], a.mupT2ST[y], x.rd, y.rd) })
+	return keys
+}
+
+// orderedMUPT1STKeys / orderedMUPT2STKeys return every tracked session, each
+// group in the order compareMUPSessions gives, for the passes that evaluate
+// them all: whichever sessions of a group can take a free entry, the same
+// one takes it however the maps iterate.
+func (a *Applier) orderedMUPT1STKeys() []mupT1STKey {
+	keys := make([]mupT1STKey, 0, len(a.mupT1ST))
+	for g := range a.mupSlots.t1stGroups {
+		keys = append(keys, a.mupT1STGroupKeys(g)...)
+	}
+	return keys
+}
+
+func (a *Applier) orderedMUPT2STKeys() []mupT2STKey {
+	keys := make([]mupT2STKey, 0, len(a.mupT2ST))
+	for g := range a.mupSlots.t2stGroups {
+		keys = append(keys, a.mupT2STGroupKeys(g)...)
+	}
+	return keys
+}
+
+// reconcileAllMUPT1STLocked / reconcileAllMUPT2STLocked evaluate every
+// tracked session and return how many writes failed.
+func (a *Applier) reconcileAllMUPT1STLocked() int {
+	failed := 0
+	for _, k := range a.orderedMUPT1STKeys() {
+		if !a.reconcileMUPT1ST(k) {
+			failed++
+		}
+	}
+	return failed
+}
+
+func (a *Applier) reconcileAllMUPT2STLocked() int {
+	failed := 0
+	for _, k := range a.orderedMUPT2STKeys() {
+		if !a.reconcileMUPT2ST(k) {
+			failed++
+		}
+	}
+	return failed
+}
+
+// settleMUPSlotsLocked evaluates again, in RD order, the sessions of every
+// group one of whose entries was let go, so that the next session of the
+// same key takes it at once. Evaluating them can let another entry go (a
+// session that moves VRF), so it runs until no group is left; each round
+// either moves a session into the entry its route names or leaves it
+// waiting, so it ends. It returns how many writes failed. Every operation
+// that takes mupMu and may let an entry go calls it before unlocking.
+func (a *Applier) settleMUPSlotsLocked() int {
+	failed := 0
+	t := &a.mupSlots
+	for len(t.t1stFreed) > 0 || len(t.t2stFreed) > 0 {
+		for g := range t.t1stFreed {
+			delete(t.t1stFreed, g)
+			failed += a.reconcileMUPT1STGroup(g)
+		}
+		for g := range t.t2stFreed {
+			delete(t.t2stFreed, g)
+			failed += a.reconcileMUPT2STGroup(g)
+		}
+	}
+	// Drained: a map keeps the room a large batch grew it to, and ranging
+	// over it would cost that much on every later call.
+	t.t1stFreed, t.t2stFreed = nil, nil
+	return failed
+}
+
+// reconcileMUPT1STGroup / reconcileMUPT2STGroup evaluate the sessions of one
+// group in order and return how many writes failed. A session that arrives
+// is evaluated with its group, so that it does not take a free entry ahead
+// of a session of a lower RD that waits for it.
+func (a *Applier) reconcileMUPT1STGroup(g string) int {
+	failed := 0
+	for _, k := range a.mupT1STGroupKeys(g) {
+		if !a.reconcileMUPT1ST(k) {
+			failed++
+		}
+	}
+	return failed
+}
+
+func (a *Applier) reconcileMUPT2STGroup(g mupFTEID) int {
+	failed := 0
+	for _, k := range a.mupT2STGroupKeys(g) {
+		if !a.reconcileMUPT2ST(k) {
+			failed++
+		}
+	}
+	return failed
+}
+
+// reconcileTrackedMUPLocked is the MUP part of ReconcileTracked: it writes
+// again what failed, evaluates every session and returns how many writes or
+// removals still fail. A downlink entry whose removal failed during the
+// pass (mupT1STStale) counts too, wherever it failed.
+func (a *Applier) reconcileTrackedMUPLocked() int {
+	a.retryMUPOwnedCleanup()
+	a.retryMUPT1STStale()
+	failed := a.payMUPGateDebt() + a.retrySweepRetainedMUPLocked()
+	failed += a.reconcileAllMUPT1STLocked() + a.reconcileAllMUPT2STLocked() + a.settleMUPSlotsLocked()
+	return failed + len(a.mupT1STStale)
+}
+
+// logMUPStandby logs once, when it starts or the holder's owner changes,
+// that a session is not written because another session's entry holds its
+// data-plane key. It is not a failure: the session is written when that
+// entry is let go.
+func (a *Applier) logMUPStandby(st *mupSessionState, typ string, holder bpf.OwnerTag, fields ...zap.Field) {
+	if st.heldBy == holder {
+		return
+	}
+	st.heldBy = holder
+	a.logger.Info("MUP "+typ+" not installed while another session holds the same data-plane entry",
+		append([]zap.Field{zap.String("rd", st.route.RD), zap.String("holder", string(holder))}, fields...)...)
+}
