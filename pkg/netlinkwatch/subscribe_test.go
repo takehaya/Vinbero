@@ -158,6 +158,9 @@ func TestRouteWatcherResyncsAfterResubscribe(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	subs := &fakeRouteSubs{}
 	w.subscribe = subs.subscribe
+	// Only the route resubscription lists the table: no prune can make its
+	// change in its place.
+	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe, w.pruneEvery = nil, nil, nil, 0
 	w.routeList = func(tb uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -217,6 +220,9 @@ func TestRouteWatcherResyncRemovesFirst(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	subs := &fakeRouteSubs{}
 	w.subscribe = subs.subscribe
+	// Only the route resubscription lists the table: no prune can make its
+	// change in its place.
+	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe, w.pruneEvery = nil, nil, nil, 0
 	w.routeList = func(uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()

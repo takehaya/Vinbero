@@ -336,10 +336,12 @@ func TestSyncRemovesOnlyWhatTwoListingsMiss(t *testing.T) {
 
 // When a second listing is read, the adds come from it alone: a prefix the
 // first listing held and the second does not (its route went, or was
-// replaced by one of a protocol not redistributed) is not added, while a
-// prefix delivered as added that only the first listing missed is kept.
+// replaced by one of a protocol not redistributed) is not added, a prefix
+// the second listing holds is, and a prefix delivered as added that only the
+// first listing missed is kept.
 func TestSyncAddsOnlyWhatTheLastListingHolds(t *testing.T) {
 	a, b := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.0.0/24")), newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.1.0/24"))
+	c := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.2.0/24"))
 	for _, tc := range []struct {
 		name string
 		sync func(w *RouteWatcher) error
@@ -348,7 +350,7 @@ func TestSyncAddsOnlyWhatTheLastListingHolds(t *testing.T) {
 		{"periodic", func(w *RouteWatcher) error { w.kickReconcileAll(); return w.pruneGone() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			listings := [][]netlink.Route{{a}, {b}, {a}}
+			listings := [][]netlink.Route{{a}, {b}, {a, c}}
 			sink := &fakeSink{}
 			w := NewRouteWatcher(sink, zap.NewNop())
 			w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
@@ -362,7 +364,7 @@ func TestSyncAddsOnlyWhatTheLastListingHolds(t *testing.T) {
 			if err := w.resync(); err != nil { // {a}
 				t.Fatal(err)
 			}
-			if err := tc.sync(w); err != nil { // {b}, then {a}
+			if err := tc.sync(w); err != nil { // {b}, then {a, c}
 				t.Fatal(err)
 			}
 			if len(listings) != 0 {
@@ -373,6 +375,10 @@ func TestSyncAddsOnlyWhatTheLastListingHolds(t *testing.T) {
 			}
 			if !w.Holds(100, netip.MustParsePrefix("10.0.0.0/24")) {
 				t.Fatalf("a prefix only the first listing missed was removed: %+v", sink.calls)
+			}
+			added := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.0.2.0/24"), added: true}
+			if !slices.Contains(sink.calls, added) {
+				t.Fatalf("a prefix the second listing holds was not added: %+v", sink.calls)
 			}
 		})
 	}
