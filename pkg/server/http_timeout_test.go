@@ -151,8 +151,12 @@ func TestLateFirstRequestGetsNoAnswer(t *testing.T) {
 	time.Sleep(time.Second)
 	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if answer, _ := io.ReadAll(conn); len(answer) != 0 {
+	answer, err := io.ReadAll(conn)
+	if len(answer) != 0 {
 		t.Errorf("answer to a late request: %s, want none", answer)
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Error("the server still holds the connection")
 	}
 }
 
