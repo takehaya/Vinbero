@@ -457,3 +457,15 @@ func TestContainsProbeCacheIsBounded(t *testing.T) {
 		})
 	}
 }
+
+// An address of a family the right index holds no prefix of has no bucket to
+// cache, so the probe does not keep it.
+func TestProbeCachesNoAddressWithoutIndexedLengths(t *testing.T) {
+	v6 := []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}
+	if start, cached := resolve.ProbeStart(v6, netip.MustParseAddr("192.0.2.1")); start != -1 || cached != 0 {
+		t.Fatalf("IPv4 address with only IPv6 prefixes indexed: start %d, %d cached, want -1 and none", start, cached)
+	}
+	if start, cached := resolve.ProbeStart(v6, netip.MustParseAddr("2001:db8::1")); start != 0 || cached != 1 {
+		t.Fatalf("IPv6 address: start %d, %d cached, want 0 and one", start, cached)
+	}
+}

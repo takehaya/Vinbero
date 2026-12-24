@@ -139,13 +139,15 @@ func (p *prefixProbe) seal() {
 }
 
 // start returns the offset of address's buckets in arena, reserving the end
-// of arena for an address not seen before in this evaluation, or -1 when the
-// cache has no room for its buckets.
+// of arena for an address not seen before in this evaluation, or -1 when its
+// family has no indexed length, so there is nothing to cache, or the cache has
+// no room for its buckets.
 func (p *prefixProbe) start(address netip.Addr) int {
 	if start, ok := p.starts[address]; ok {
 		return start
 	}
-	if len(p.arena)+len(p.lengths[family(address)]) > probeCacheBuckets {
+	n := len(p.lengths[family(address)])
+	if n == 0 || len(p.arena)+n > probeCacheBuckets {
 		return -1
 	}
 	if p.starts == nil {

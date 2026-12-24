@@ -1,5 +1,7 @@
 package resolve
 
+import "net/netip"
+
 // ProbeLookups reports the right-index lookups of p's last evaluation.
 func ProbeLookups[L comparable, R comparable](p *Plan[L, R]) int { return p.probe.lookups }
 
@@ -15,4 +17,15 @@ func SetProbeCacheBuckets(n int) func() {
 	old := probeCacheBuckets
 	probeCacheBuckets = n
 	return func() { probeCacheBuckets = old }
+}
+
+// ProbeStart reports where a probe whose index holds the given prefixes
+// places address's buckets, and how many addresses it then caches.
+func ProbeStart(prefixes []netip.Prefix, address netip.Addr) (start, cached int) {
+	var p prefixProbe
+	for _, prefix := range prefixes {
+		p.record(prefix)
+	}
+	p.seal()
+	return p.start(address), len(p.starts)
 }
