@@ -1,10 +1,12 @@
 package bpf
 
 import (
+	"bytes"
 	"net"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
 // skBuffCtx mirrors struct __sk_buff from linux/bpf.h.
@@ -210,3 +212,82 @@ func TestTCBumProgramLoaded(t *testing.T) {
 //   - TC fast-path: no metadata → TC_ACT_OK with proper ifindex (TestTCBumNoMeta)
 //   - TC program loads and shares maps with XDP (TestTCBumProgramLoaded)
 //   - XDP writes correct BUM metadata marker+vlan_id (TestXDPBumMetaWrite)
+
+// runTCEncapCopy runs the tc path's encapsulation of one BUM copy (the
+// clone tc_dispatch_bum_clones sends back to the AC with the peer in cb[])
+// and returns the output packet. The test run returns the packet as the
+// program left it, so the outer headers are there whether the outer lookup
+// redirects the copy or drops it.
+func (h *tcTestHelper) runTCEncapCopy(pkt []byte, bdID, index uint16, vlanID uint32) []byte {
+	h.t.Helper()
+	ctx := skBuffCtx{Ifindex: 1, Cb: [5]uint32{vnbuMarker, uint32(bdID), uint32(index), vlanID}}
+	opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1600), Context: ctx, ContextOut: &skBuffCtx{}, Repeat: 1}
+	if _, err := h.objs.VinberoTcIngress.Run(&opts); err != nil {
+		h.t.Fatalf("tc test run: %v", err)
+	}
+	return opts.DataOut
+}
+
+// A tc-path BUM copy to a peer carries the SRH RFC 8986 gives its mode:
+// H.Encaps.L2 lists every segment with Segments Left at the last index;
+// H.Encaps.L2.Red leaves the first segment out of the SRH, so Segments Left
+// is the number of entries the SRH holds, one past its Last Entry, and the
+// first segment's node takes the next one from the list. The segment at
+// Segments Left - 1 is always the second segment.
+func TestTCBumCopySRHSegmentsLeft(t *testing.T) {
+	const bdID = 300
+	l2 := uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+	red := uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
+	for _, tt := range []struct {
+		name          string
+		mode          uint8
+		segs          []string
+		wantSL        uint8
+		wantLastEntry uint8
+	}{
+		{"H.Encaps.L2 two segments", l2, []string{"fc00:b1::1", "fc00:b2::1"}, 1, 1},
+		{"H.Encaps.L2.Red two segments", red, []string{"fc00:b1::1", "fc00:b2::1"}, 1, 0},
+		{"H.Encaps.L2.Red three segments", red, []string{"fc00:b1::1", "fc00:b2::1", "fc00:b3::1"}, 2, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTCTestHelper(t)
+			src, _ := ParseIPv6("fc00:b0::1")
+			segs, n, err := ParseSegments(tt.segs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := &HeadendEntry{Mode: tt.mode, NumSegments: n, SrcAddr: src, Segments: segs}
+			if err := h.mapOps.CreateBdPeer(bdID, 0, peer, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
+				t.Fatalf("CreateBdPeer: %v", err)
+			}
+
+			pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1").To4(), net.ParseIP("10.97.0.1").To4())
+			if err != nil {
+				t.Fatal(err)
+			}
+			overrideDstMAC(pkt, net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+			out := h.runTCEncapCopy(pkt, bdID, 0, 0)
+
+			ip6 := out[ethHeaderLen:]
+			if ip6[6] != 43 {
+				t.Fatalf("outer next header %d, want 43 (routing)", ip6[6])
+			}
+			if da, s1 := ip6[24:40], segs[0]; !bytes.Equal(da, s1[:]) {
+				t.Errorf("outer DA %x, want the first segment %x", da, s1)
+			}
+			srh := ip6[ipv6HeaderLen:]
+			sl, lastEntry := srh[3], srh[4]
+			if sl != tt.wantSL || lastEntry != tt.wantLastEntry {
+				t.Fatalf("SRH Segments Left %d, Last Entry %d; want %d, %d", sl, lastEntry, tt.wantSL, tt.wantLastEntry)
+			}
+			// No TLVs: Hdr Ext Len counts the segment list only, 2 units per entry.
+			if hdrExtLen, want := int(srh[1]), 2*(int(lastEntry)+1); hdrExtLen != want {
+				t.Errorf("SRH Hdr Ext Len %d, want %d for Last Entry %d", hdrExtLen, want, lastEntry)
+			}
+			next := srh[8+16*int(sl-1) : 8+16*int(sl)]
+			if s2 := segs[1]; !bytes.Equal(next, s2[:]) {
+				t.Errorf("segment list[%d] = %x, want the second segment %x", sl-1, next, s2)
+			}
+		})
+	}
+}

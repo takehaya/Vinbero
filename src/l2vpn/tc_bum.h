@@ -132,9 +132,9 @@ static __always_inline int tc_write_pe_srh(
 
     void *srh_segments = (void *)srh + 8;
     if (reduced) {
-        // TODO: should be reduced_count per RFC 8986, but BPF verifier rejects it
-        // in TC context. XDP path uses the correct value.
-        srh->segments_left = reduced_count - 1;
+        // RFC 8986 reduced SRH: the first segment is only in the DA, so
+        // Segments Left is one past the Last Entry, as on the XDP paths.
+        srh->segments_left = reduced_count;
         srh->first_segment = reduced_count - 1;
         return copy_segments_to_srh_reduced(srh_segments, data_end, entry->segments, entry->num_segments);
     }
