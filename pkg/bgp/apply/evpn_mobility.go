@@ -198,19 +198,21 @@ func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() 
 		a.warnDuplicate(mk)
 		return false
 	}
-	if err := a.fdbBd.DeleteFdbOwned(bdID, mac, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-		a.logger.Error("remove the EVPN entry of a MAC seen on a local port", zap.String("mac", mk.mac), zap.Error(err))
-		return false
-	}
-	if !learn() {
-		if !a.installEVPNFdb(holder, a.evpn.fdb[holder]) {
-			a.evpn.routePending[holder.route()] = struct{}{}
-			a.evpn.writeFailed = true
-		}
-		return false
-	}
+	// From here the entry is not known to be the holder's any more: a retry
+	// of the holder writes it again rather than taking it as written.
+	err := a.fdbBd.DeleteFdbOwned(bdID, mac, bpf.OwnerBGPEVPN(a.localASN))
 	delete(a.evpn.fdbFrom, mk)
+	if err != nil {
+		a.logger.Error("remove the EVPN entry of a MAC seen on a local port", zap.String("mac", mk.mac), zap.Error(err))
+		a.evpn.fdbUnknown[mk] = struct{}{}
+		a.putBackLocked(holder)
+		return false
+	}
 	delete(a.evpn.fdbUnknown, mk)
+	if !learn() {
+		a.putBackLocked(holder)
+		return false
+	}
 	if moves {
 		t.moved(mk, m)
 	}
@@ -219,6 +221,15 @@ func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() 
 	a.logger.Info("EVPN MAC moved to a local port",
 		zap.Uint16("bd_id", bdID), zap.String("mac", mk.mac), zap.Uint32("seq", m.seq))
 	return true
+}
+
+// putBackLocked writes the entry of holder again after a claim that did not
+// write the local one, or leaves it to the tracked pass. Caller holds evpnMu.
+func (a *Applier) putBackLocked(holder evpnFdbKey) {
+	if !a.installEVPNFdb(holder, a.evpn.fdb[holder]) {
+		a.evpn.routePending[holder.route()] = struct{}{}
+		a.evpn.writeFailed = true
+	}
 }
 
 func (a *Applier) warnDuplicate(mk macDPKey) {
