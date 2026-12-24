@@ -68,15 +68,22 @@ func dumpTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 }
 
 // parseDumpedRoute reads the route of one RTM_NEWROUTE message m, and
-// reports whether it is a route of family (AF_UNSPEC: any) in table that is
-// not a cloned (cached) one. Like the library, a route with no RTA_DST gets
-// the zero prefix of its length (the default route). An error is a message
-// that is not a well-formed route message.
+// reports whether it is an IPv4 or IPv6 unicast-table route of family
+// (AF_UNSPEC: either) in table that is not a cloned (cached) one. A dump of
+// AF_UNSPEC also holds the entries of other families, such as MPLS routes
+// (in main) and multicast routing entries (RTNL_FAMILY_IPMR, in a table of
+// their own numbered like the unicast ones), whose destination is no IP
+// prefix of the table; they are skipped. Like the library, a route with no
+// RTA_DST gets the zero prefix of its length (the default route). An error
+// is a message that is not a well-formed route message.
 func parseDumpedRoute(m []byte, family int, table uint32) (netlink.Route, bool, error) {
 	if len(m) < unix.SizeofRtMsg {
 		return netlink.Route{}, false, fmt.Errorf("route message of %d bytes", len(m))
 	}
 	msg := nl.DeserializeRtMsg(m)
+	if msg.Family != unix.AF_INET && msg.Family != unix.AF_INET6 {
+		return netlink.Route{}, false, nil
+	}
 	if family != unix.AF_UNSPEC && int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 {
 		return netlink.Route{}, false, nil
 	}
