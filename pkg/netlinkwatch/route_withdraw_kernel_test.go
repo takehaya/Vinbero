@@ -42,6 +42,10 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 		default:
 		}
 	}
+	opened := make(chan struct{}, 3)
+	w.linkSubscribe = signalOpen(w.linkSubscribe, opened)
+	w.addrSubscribe = signalOpen(w.addrSubscribe, opened)
+	w.nexthopSubscribe = signalOpen(w.nexthopSubscribe, opened)
 	if err := w.RegisterTable(100, []string{"static", "connected"}); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +54,15 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	}
 	t.Cleanup(w.Stop)
 	<-w.Listed()
-	// Three subscriptions, each a prune and its second one.
+	// Each of the three subscriptions starts a prune and its second one once
+	// it is open.
+	for range 3 {
+		select {
+		case <-opened:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the link, address and nexthop subscriptions did not all open")
+		}
+	}
 	for n := 0; ; {
 		select {
 		case <-pruned:
@@ -64,6 +76,21 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 		break
 	}
 	return l, sink
+}
+
+// signalOpen wraps subscribe to send on opened each time it opens a
+// subscription.
+func signalOpen[U, O any](subscribe func(chan<- U, <-chan struct{}, O) error, opened chan<- struct{}) func(chan<- U, <-chan struct{}, O) error {
+	return func(ch chan<- U, done <-chan struct{}, o O) error {
+		err := subscribe(ch, done, o)
+		if err == nil {
+			select {
+			case opened <- struct{}{}:
+			default:
+			}
+		}
+		return err
+	}
 }
 
 func staticRoute(t *testing.T, cidr string, oif, metric int) *netlink.Route {
