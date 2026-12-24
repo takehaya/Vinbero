@@ -24,9 +24,26 @@ import (
 // limits. One such instruction still runs to its end once started.
 var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 
+// MaxFunctionBlocks bounds the blocks, loops and ifs of one function,
+// counting the loops of the termination checks the bounds pass inserts.
+//
+// wazero's compiler takes time that grows with the square of the blocks,
+// loops and ifs in one function (10,000 compile in 0.5 to 2 seconds,
+// 20,000 in 2 to 10) and with the locals a function reads times its loops,
+// and memory that grows with the module's mutable globals times the calls
+// in one function, since it reloads every mutable global after every call.
+// Each call adds a check, so the limit also bounds the calls. With it, the
+// time and memory compiling takes grow with the number of functions rather
+// than with the square of a function's size. In the SDK examples a
+// function holds at most 1,749 of them, checks included (Go; 1,090 with
+// TinyGo).
+const MaxFunctionBlocks = 10000
+
 // Opcodes and immediates the instruction decoder names.
 const (
+	opBlock        = 0x02
 	opLoop         = 0x03
+	opIf           = 0x04
 	opCall         = 0x10
 	opCallIndirect = 0x11
 	opMemoryGrow   = 0x40
@@ -178,6 +195,7 @@ func (s *moduleScan) boundBody(body []byte) ([]byte, error) {
 	out := make([]byte, 0, len(body)+2*len(terminationCheck))
 	out = append(out, body[:r.off]...)
 	out = append(out, terminationCheck...)
+	blocks := 1
 	copied := r.off
 	for r.remaining() > 0 {
 		at := r.off
@@ -190,13 +208,31 @@ func (s *moduleScan) boundBody(body []byte) ([]byte, error) {
 			out = append(out, terminationCheck...)
 			copied = at
 		}
-		if op := body[at]; op == opCall || op == opCallIndirect {
+		op := body[at]
+		if op == opCall || op == opCallIndirect {
 			out = append(out, body[copied:r.off]...)
 			out = append(out, terminationCheck...)
 			copied = r.off
 		}
+		if blocks += blockCount(op, check); blocks > MaxFunctionBlocks {
+			return nil, fmt.Errorf("holds more than %d blocks, loops and ifs, counting a loop at its start, after each call and before each bulk instruction; the limit for a function", MaxFunctionBlocks)
+		}
 	}
 	return append(out, body[copied:]...), nil
+}
+
+// blockCount returns the blocks, loops and ifs an instruction adds to a
+// function, counting the termination checks put before or after it.
+func blockCount(op byte, check bool) int {
+	n := 0
+	if check {
+		n++
+	}
+	switch op {
+	case opBlock, opLoop, opIf, opCall, opCallIndirect:
+		n++
+	}
+	return n
 }
 
 // instruction reads one instruction and reports whether a termination

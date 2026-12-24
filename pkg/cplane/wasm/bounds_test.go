@@ -801,6 +801,49 @@ func TestTerminationChecksArePlaced(t *testing.T) {
 	}
 }
 
+// repeatedBody is a module of one function with no parameters or locals
+// whose body repeats seq n times.
+func repeatedBody(seq []byte, n int) []byte {
+	types := wasmSection(sectionType, 1, 0x60, 0, 0)
+	body := []byte{0}
+	for range n {
+		body = append(body, seq...)
+	}
+	body = append(body, opEnd)
+	code := appendU32([]byte{1}, uint32(len(body)))
+	code = append(code, body...)
+	return wasmModule(types, wasmSection(sectionFunction, 1, 0), wasmSection(sectionCode, code...))
+}
+
+// wazero's compiler takes time that grows with the square of the blocks,
+// loops and ifs in one function, and memory that grows with the mutable
+// globals times its calls, so a function may hold at most
+// MaxFunctionBlocks, counting the check at its start and the one after each
+// call.
+func TestTooManyBlocksInAFunctionAreRefused(t *testing.T) {
+	want := fmt.Sprintf("more than %d blocks, loops and ifs", MaxFunctionBlocks)
+	for name, seq := range map[string][]byte{
+		"blocks": {opBlock, blockTypeEmpty, opEnd},
+		"loops":  {opLoop, blockTypeEmpty, opEnd},
+		"ifs":    {opI32Const, 0, opIf, blockTypeEmpty, opEnd},
+		"calls":  {opCall, 0},
+	} {
+		// The check at the start of the function makes one more.
+		_, err := boundModule(repeatedBody(seq, MaxFunctionBlocks))
+		if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error = %v, want an admission error with %q", name, err, want)
+		}
+		if _, err := boundModule(repeatedBody(seq, MaxFunctionBlocks-1)); err != nil {
+			t.Errorf("%s: a function at the limit was refused: %v", name, err)
+		}
+	}
+	// A block and a call, with the check after it, make two.
+	mixed := []byte{opBlock, blockTypeEmpty, opEnd, opCall, 0}
+	if _, err := boundModule(repeatedBody(mixed, MaxFunctionBlocks/2)); !errors.Is(err, ErrAdmission) {
+		t.Errorf("blocks and calls over the limit together: error = %v, want ErrAdmission", err)
+	}
+}
+
 // A block type is a signed 33-bit LEB128 value, read to the same byte as
 // wazero reads it, so that a check is never put inside one. Padded
 // encodings of a valid type are accepted, as wazero accepts them. A fifth
