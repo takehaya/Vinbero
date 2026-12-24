@@ -21,8 +21,8 @@ const (
 // cost grows with the size of the table, while the events can come at any
 // rate: after a pass that took d, the next one waits until spacing*d (at
 // most maxListWait) has passed, and the removals and prunes asked for
-// meanwhile are listed together then. A small table, whose listing takes
-// microseconds, sees no delay that matters. A second prune (pruneLater)
+// meanwhile are listed together then. The wait follows the last pass,
+// whatever tables it read: it matters only when the tables read are large. A second prune (pruneLater)
 // whose timer fires while a pass waits is done by that pass. A pass that is
 // due runs at once, whatever the gate says, before a listing the gate does
 // not hold (follow). Only the goroutine that follows the route subscription

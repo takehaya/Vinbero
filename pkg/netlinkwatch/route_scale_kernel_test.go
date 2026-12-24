@@ -209,6 +209,8 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 				}
 				return sub(ch, done, o)
 			}
+			var lastPrune atomic.Int64
+			w.onPruneDone = func() { lastPrune.Store(time.Now().UnixNano()) }
 			if err := w.RegisterTable(100, []string{"static"}); err != nil {
 				t.Fatal(err)
 			}
@@ -217,7 +219,13 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			}
 			t.Cleanup(w.Stop)
 			<-w.Listed()
-			time.Sleep(3 * time.Second) // the prunes the subscriptions start with
+			// The prunes the subscriptions start with, and their second
+			// ones: measure once none has run for 5 s.
+			for deadline := time.Now().Add(time.Minute); time.Since(time.Unix(0, lastPrune.Load())) < 5*time.Second; time.Sleep(100 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the prunes the subscriptions start with did not end")
+				}
+			}
 			dumps.Store(0)
 			dumpTime.Store(0)
 			load := loadAvg()
