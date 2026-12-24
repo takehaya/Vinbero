@@ -879,6 +879,49 @@ func TestTooManyBlocksInAFunctionAreRefused(t *testing.T) {
 	}
 }
 
+// A loop whose type is a function type makes wazero's compiler keep a value
+// for each of the type's parameters at the loop's head, so a block counts
+// its type's parameters and results toward MaxFunctionBlocks. Without that,
+// a function of 9,998 nested loops of 1,000 parameters each passed
+// admission, and one of 3,000 such loops took 3.6 seconds and 391 MiB to
+// compile.
+func TestMultiValueBlocksCountTheirTypesValues(t *testing.T) {
+	const params = 1000
+	module := func(loops int) []byte {
+		types := []byte{2, 0x60, 0, 0, 0x60}
+		types = appendU32(types, params)
+		types = append(types, bytes.Repeat([]byte{0x7f}, params)...)
+		types = append(types, 0)
+		body := []byte{0}
+		body = append(body, bytes.Repeat([]byte{opI32Const, 0}, params)...)
+		body = append(body, bytes.Repeat([]byte{opLoop, 1}, loops)...)
+		// The innermost loop branches back to its head, leaving nothing.
+		body = append(body, 0x0c, 0)
+		body = append(body, bytes.Repeat([]byte{opEnd}, loops+1)...)
+		code := appendU32([]byte{1}, uint32(len(body)))
+		code = append(code, body...)
+		return wasmModule(wasmSection(sectionType, types...),
+			wasmSection(sectionFunction, 1, 0), wasmSection(sectionCode, code...))
+	}
+	// The check at the start and each loop with its type's 1,000 values.
+	over := MaxFunctionBlocks / (params + 1)
+	_, err := boundModule(module(over + 1))
+	want := fmt.Sprintf("more than %d blocks, loops and ifs", MaxFunctionBlocks)
+	if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("%d loops of %d parameters: error = %v, want an admission error with %q", over+1, params, err, want)
+	}
+	bounded, err := boundModule(module(over))
+	if err != nil {
+		t.Fatalf("%d loops of %d parameters were refused: %v", over, params, err)
+	}
+	ctx := context.Background()
+	rt := wazero.NewRuntime(ctx)
+	defer func() { _ = rt.Close(ctx) }()
+	if _, err := rt.CompileModule(ctx, bounded); err != nil {
+		t.Fatalf("compile the module at the limit: %v", err)
+	}
+}
+
 // A block type is a signed 33-bit LEB128 value, read to the same byte as
 // wazero reads it, so that a check is never put inside one. Padded
 // encodings of a valid type are accepted, as wazero accepts them. A fifth

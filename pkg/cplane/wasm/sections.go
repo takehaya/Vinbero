@@ -72,9 +72,12 @@ var sectionOrder = map[byte]int{
 // moduleScan is what the bounds pass carries from one section to the next.
 type moduleScan struct {
 	lastOrder int
-	locals    uint64
-	functions uint32
-	names     uint64
+	// typeValues holds the parameters and results of each function type
+	// together, which a block of that type adds to MaxFunctionBlocks.
+	typeValues []uint32
+	locals     uint64
+	functions  uint32
+	names      uint64
 }
 
 // MaxNames bounds the entries of a module's name section: function names,
@@ -274,11 +277,12 @@ func (s *moduleScan) countNames(n uint32) error {
 
 // checkTypeSection reads function types: the form byte and two vectors of
 // value types.
-func checkTypeSection(r *wasmReader, _ *moduleScan) error {
+func checkTypeSection(r *wasmReader, s *moduleScan) error {
 	n, err := r.count(3)
 	if err != nil {
 		return err
 	}
+	s.typeValues = make([]uint32, 0, n)
 	for i := range n {
 		form, err := r.byte()
 		if err != nil {
@@ -287,31 +291,35 @@ func checkTypeSection(r *wasmReader, _ *moduleScan) error {
 		if form != 0x60 {
 			return fmt.Errorf("type %d: form 0x%02x is not supported", i, form)
 		}
-		if err := checkValueTypes(r, "parameters", MaxTypeParams); err != nil {
+		params, err := checkValueTypes(r, "parameters", MaxTypeParams)
+		if err != nil {
 			return fmt.Errorf("type %d: %w", i, err)
 		}
-		if err := checkValueTypes(r, "results", MaxTypeResults); err != nil {
+		results, err := checkValueTypes(r, "results", MaxTypeResults)
+		if err != nil {
 			return fmt.Errorf("type %d: %w", i, err)
 		}
+		s.typeValues = append(s.typeValues, params+results)
 	}
 	return nil
 }
 
-// checkValueTypes reads a vector of value types holding at most limit.
-func checkValueTypes(r *wasmReader, what string, limit uint32) error {
+// checkValueTypes reads a vector of value types holding at most limit and
+// returns its length.
+func checkValueTypes(r *wasmReader, what string, limit uint32) (uint32, error) {
 	n, err := r.count(1)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if n > limit {
-		return fmt.Errorf("%d %s, the limit is %d", n, what, limit)
+		return 0, fmt.Errorf("%d %s, the limit is %d", n, what, limit)
 	}
 	for range n {
 		if err := r.valueType(); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return nil
+	return n, nil
 }
 
 // Import kinds.

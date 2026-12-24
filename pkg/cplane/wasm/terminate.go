@@ -36,7 +36,13 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 // the mutable globals after them. It does not bound every cost of wazero's
 // compiler that grows faster than a function's size: branches (br_if, the
 // labels of br_table) and the locals read after a loop that branches back
-// cost far more than their bytes as well. In the SDK examples a function
+// cost far more than their bytes as well.
+//
+// A block whose type is a function type (a multi-value block) counts its
+// type's parameters and results too: wazero's compiler keeps a value for
+// each at the block's head, and a 12 KB function of 3,000 loops whose type
+// has 1,000 parameters took 3.6 seconds and 391 MiB to compile. No
+// supported toolchain emits such block types. In the SDK examples a function
 // holds at most 1,749 blocks, loops and ifs, checks included (Go; 1,090
 // with TinyGo).
 const MaxFunctionBlocks = 10000
@@ -216,8 +222,9 @@ func (s *moduleScan) boundBody(body []byte) ([]byte, error) {
 			out = append(out, terminationCheck...)
 			copied = r.off
 		}
-		if blocks += blockCount(op, check); blocks > MaxFunctionBlocks {
-			return nil, fmt.Errorf("holds more than %d blocks, loops and ifs, counting a loop at its start, after each call and before each memory.grow and bulk instruction; the limit for a function", MaxFunctionBlocks)
+		blocks += blockCount(op, check) + s.blockTypeValues(op, body[at+1:])
+		if blocks > MaxFunctionBlocks {
+			return nil, fmt.Errorf("holds more than %d blocks, loops and ifs, counting a loop at its start, after each call and before each memory.grow and bulk instruction, and the parameters and results of a block's type; the limit for a function", MaxFunctionBlocks)
 		}
 	}
 	return append(out, body[copied:]...), nil
@@ -235,6 +242,22 @@ func blockCount(op byte, check bool) int {
 		n++
 	}
 	return n
+}
+
+// blockTypeValues returns the parameters and results of the function type
+// that a block, loop or if names as its block type, given the bytes after
+// its opcode, which instruction has already read. A one-value block type
+// adds nothing: its value costs no more than any other instruction's.
+func (s *moduleScan) blockTypeValues(op byte, imm []byte) int {
+	if op != opBlock && op != opLoop && op != opIf {
+		return 0
+	}
+	v, err := (&wasmReader{b: imm}).s33()
+	if err != nil || v < 0 || v >= int64(len(s.typeValues)) {
+		// wazero refuses a type index the module does not declare.
+		return 0
+	}
+	return int(s.typeValues[v])
 }
 
 // instruction reads one instruction and reports whether a termination
