@@ -36,6 +36,7 @@ var routeKinds = []routeKind{
 	{name: "IPv4 broadcast", proto: unix.RTPROT_KERNEL, typ: unix.RTN_BROADCAST, cidr: "10.1.1.255/32"},
 	{name: "IPv6 subnet-router anycast", proto: unix.RTPROT_KERNEL, typ: unix.RTN_ANYCAST, cidr: "2001:db8:1::/128"},
 	{name: "IPv6 multicast route", proto: unix.RTPROT_KERNEL, typ: unix.RTN_MULTICAST, cidr: "ff00::/8"},
+	{name: "multicast route outside the multicast ranges", proto: unix.RTPROT_STATIC, typ: unix.RTN_MULTICAST, cidr: "10.60.0.0/24"},
 	{name: "IPv6 link-local subnet", proto: unix.RTPROT_KERNEL, typ: unix.RTN_UNICAST, cidr: "fe80::/64"},
 	{name: "local IPv6 link-local address", proto: unix.RTPROT_KERNEL, typ: unix.RTN_LOCAL, cidr: "fe80::1/128"},
 	{name: "link-local anycast", proto: unix.RTPROT_KERNEL, typ: unix.RTN_ANYCAST, cidr: "fe80::/128"},
