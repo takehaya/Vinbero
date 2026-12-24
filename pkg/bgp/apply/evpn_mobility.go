@@ -15,7 +15,8 @@ import (
 
 // MAC Mobility (RFC 7432 Sec. 15). A MAC this PE learns on a local port
 // replaces the entry a received RT2 installed for it, and this PE advertises
-// it with a sequence number one above the highest the RT2s carry. A received
+// it with a sequence number one above the highest the RT2s carry, and not
+// below the number it last advertised for the MAC. A received
 // RT2 replaces a local MAC only with a higher sequence number than the one
 // this PE advertises for it (0 for a MAC it never took over), or when it is
 // sticky. An RT2 whose ESI is a segment this PE attaches is not a move: the
@@ -45,6 +46,11 @@ type macMobility struct {
 	// an RT2, and seq is the sequence number it advertises for it then.
 	claimed bool
 	seq     uint32
+	// lastSeq is the highest sequence number this PE advertised for the MAC.
+	// GoBGP may still hold that RT2 after the MAC moved away (the exporter
+	// withdraws it in its next pass), and refuses a local RT2 with a lower
+	// number, so a takeover goes no lower.
+	lastSeq uint32
 	// moves are the times the MAC moved between a local port and another
 	// PE within the last macDupWindow.
 	moves []time.Time
@@ -157,8 +163,8 @@ func (t *mobilityTable) tidy(mk macDPKey) {
 }
 
 // LocalMACSeq returns the MAC Mobility sequence number this PE advertises for
-// a local MAC: one above the highest the RT2s carried when it took the MAC
-// over, 0 for a MAC it did not take over. The EVPN exporter reads it for
+// a local MAC: the number it took the MAC over with (see ClaimLocalMAC), 0
+// for a MAC it did not take over. The EVPN exporter reads it for
 // each RT2 it pushes.
 func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 	t := a.evpn.mobility
@@ -171,7 +177,8 @@ func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 // entry an RT2 installed for it: the FDB watcher calls it when it could not
 // write the local entry over the RT2's. It removes that entry and has learn
 // write the local one, both under evpnMu so no RT2 write or release comes in
-// between, and records the sequence number the local RT2 is to carry. If
+// between, and records the sequence number the local RT2 is to carry: one
+// above the highest of the RT2s, and not below the last this PE advertised. If
 // learn writes nothing, the RT2's entry is put back. It refuses, and leaves
 // the entry, when no RT2 of this applier holds the MAC, an RT2 for it is
 // sticky, the sequence number cannot be raised, or the move makes the MAC a
@@ -216,7 +223,8 @@ func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() 
 	if moves {
 		t.moved(mk, m)
 	}
-	m.claimed, m.seq = true, seq+1
+	m.claimed, m.seq = true, max(seq+1, m.lastSeq)
+	m.lastSeq = m.seq
 	t.publish(mk, m.seq)
 	a.logger.Info("EVPN MAC moved to a local port",
 		zap.Uint16("bd_id", bdID), zap.String("mac", mk.mac), zap.Uint32("seq", m.seq))
@@ -315,8 +323,10 @@ func (a *Applier) forgetMobility(mk macDPKey) {
 }
 
 // remoteMobility returns the highest sequence number of the RT2s installed
-// for mk, whether one of them is sticky, and whether one is from a segment
-// this PE does not attach, so that taking the MAC from it is a move.
+// for mk, counting every path of each (one per neighbor, as GoBGP does when
+// it checks the number of a local RT2), whether one of them is sticky, and
+// whether one is from a segment this PE does not attach, so that taking the
+// MAC from it is a move.
 func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool, bool) {
 	var seq uint32
 	sticky, moves := false, false
@@ -325,6 +335,9 @@ func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool, bool) {
 		seq = max(seq, st.seq)
 		sticky = sticky || st.sticky
 		moves = moves || !a.localSegment(st.esi)
+		for _, p := range a.evpn.paths[fk.route()] {
+			seq = max(seq, p.route.MobilitySeq)
+		}
 	}
 	return seq, sticky, moves
 }
