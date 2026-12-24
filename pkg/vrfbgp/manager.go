@@ -723,21 +723,30 @@ func (m *Manager) List() []Binding {
 // bindings the index (bindingIndex) has under one of rts, not every
 // binding, and the facet lookup runs only for a binding that improves the
 // current minimum, though a later smaller name can still supersede an
-// already-resolved candidate. The lookup takes vrf.Manager's read lock nested inside m.mu;
-// vrf.Manager never calls back into this package, so the order cannot
-// invert.
+// already-resolved candidate. A binding that imports several of rts is
+// still looked at once: one found without a bridge is not looked up again.
+// The lookup takes vrf.Manager's read lock nested inside m.mu; vrf.Manager
+// never calls back into this package, so the order cannot invert.
 func (m *Manager) MatchImportForFamily(rts []string, fam bgp.Family) (vrfName string, bdID uint16, ok bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var noBridge map[string]struct{}
 	m.importersLocked(rts, fam, func(name string) {
 		if ok && name >= vrfName {
 			return
 		}
 		var facetBD uint16
 		if fam == bgp.FamilyEVPN {
+			if _, seen := noBridge[name]; seen {
+				return
+			}
 			var hasBridge bool
 			facetBD, hasBridge = m.resolveEVPNBridgeLocked(name)
 			if !hasBridge {
+				if noBridge == nil {
+					noBridge = make(map[string]struct{})
+				}
+				noBridge[name] = struct{}{}
 				return
 			}
 		}

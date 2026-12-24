@@ -356,7 +356,7 @@ func TestBindingIndexConcurrentLookups(t *testing.T) {
 		}
 	}()
 	rts := []string{"65000:1"}
-	for range 2000 {
+	for range 20000 {
 		targets, allow := m.ImportTargetsForFamily(rts, bgp.FamilyVPNv4)
 		names := make([]string, len(targets))
 		for i, tg := range targets {
@@ -374,6 +374,51 @@ func TestBindingIndexConcurrentLookups(t *testing.T) {
 		}
 		if m.EmptyForFamily(bgp.FamilyVPNv4) {
 			t.Fatal("EmptyForFamily(vpnv4) = true with vrf-b bound")
+		}
+	}
+	close(stop)
+	<-done
+}
+
+// TestBindingIndexConcurrentDefaultAllow binds and unbinds the only binding
+// of a family while other goroutines look a route up under it: a lookup sees
+// either default-allow or the binding, never neither.
+func TestBindingIndexConcurrentDefaultAllow(t *testing.T) {
+	m := NewManager()
+	m.SetImportFilterHook(func([]ImportFilterChange) {})
+	a := Binding{VRFName: "vrf-a", Families: map[bgp.Family]FamilyPolicy{
+		bgp.FamilyVPNv4: {RouteTargets: []RouteTarget{{RT: "65000:1", Direction: DirectionImport}}},
+	}}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			var err error
+			if i%2 == 0 {
+				err = m.Bind(a)
+			} else {
+				err = m.Unbind("vrf-a")
+			}
+			if err != nil {
+				t.Errorf("edit %d: %v", i, err)
+				return
+			}
+		}
+	}()
+	rts := []string{"65000:1"}
+	for range 20000 {
+		targets, allow := m.ImportTargetsForFamily(rts, bgp.FamilyVPNv4)
+		if allow != (len(targets) == 0) || (len(targets) == 1 && targets[0].Name != "vrf-a") || len(targets) > 1 {
+			t.Fatalf("ImportTargetsForFamily = (%v, %v), want (nil, true) or ([vrf-a], false)", targets, allow)
+		}
+		if name, _, ok := m.MatchImportForFamily(rts, bgp.FamilyVPNv4); ok != (name == "vrf-a") {
+			t.Fatalf("MatchImportForFamily = (%q, %v), want vrf-a or nothing", name, ok)
 		}
 	}
 	close(stop)
