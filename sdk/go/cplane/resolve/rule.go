@@ -666,11 +666,14 @@ func (p *Plan[L, R]) evaluateLeftEntry(entry routes.Entry, v *routes.View, right
 		return
 	}
 	c := right[best]
-	// The pair copies every supporting right path, which costs as much as
-	// matching them: without the charge, one candidate supported by many paths
-	// makes each pair's copy grow with the View, outside the work bound.
+	// Results, Range and CopyResults hand the caller a copy of every
+	// supporting right path of the pair, which costs as much as matching them:
+	// without the charge, one candidate supported by many paths makes each
+	// result grow with the View, outside the work bound. The pair itself shares
+	// the candidate's paths, which nothing changes once the right side is
+	// indexed, so the pairs of one candidate hold one list between them.
 	if b.copies && !b.spend(len(c.keys)) {
 		return
 	}
-	p.pairs = append(p.pairs, Pair[L, R]{x.Value, c.value, r.Context, v.Status().Revision, []cplane.BGPPathKey{entry.Key}, append([]cplane.BGPPathKey(nil), c.keys...)})
+	p.pairs = append(p.pairs, Pair[L, R]{x.Value, c.value, r.Context, v.Status().Revision, []cplane.BGPPathKey{entry.Key}, c.keys[:len(c.keys):len(c.keys)]})
 }

@@ -3,8 +3,10 @@ package resolve_test
 import (
 	"fmt"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"testing"
+	"unsafe"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplane/resolve"
@@ -467,5 +469,44 @@ func TestProbeCachesNoAddressWithoutIndexedLengths(t *testing.T) {
 	}
 	if start, cached := resolve.ProbeStart(v6, netip.MustParseAddr("2001:db8::1")); start != 0 || cached != 1 {
 		t.Fatalf("IPv6 address: start %d, %d cached, want 0 and one", start, cached)
+	}
+}
+
+// The pairs of one candidate share its supporting paths instead of each
+// holding a copy, so the memory an evaluation keeps does not grow with pairs
+// times supporting paths. Callers still get independent copies.
+func TestPairsShareTheirCandidatesPaths(t *testing.T) {
+	const supporters, lefts = 256, 256
+	var events []cplane.Event
+	for i := 0; i < supporters; i++ {
+		events = append(events, underlay(t, "2001:db8::/32", fmt.Sprintf("192.0.%d.%d", 2+i/250, 1+i%250), "2001:db8:ffff::1"))
+	}
+	for i := 0; i < lefts; i++ {
+		ev := vpn(t)
+		ev.Route.PathID = uint32(i)
+		events = append(events, ev)
+	}
+	e, p := engine(t, routes.Limits{}, resolve.Limits{})
+	if results := e.Update(replay(events...)); len(results) != 0 {
+		t.Fatalf("results=%+v", results)
+	}
+	// Evaluate again and count what the evaluation allocates. A copy per pair
+	// would take lefts * supporters keys.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	e.Update(nil)
+	runtime.ReadMemStats(&after)
+	copies := uint64(lefts*supporters) * uint64(unsafe.Sizeof(cplane.BGPPathKey{}))
+	if got := after.TotalAlloc - before.TotalAlloc; got >= copies/4 {
+		t.Fatalf("evaluation allocated %d bytes, want well under the %d of a copy per pair", got, copies)
+	}
+	results := p.Results()
+	if len(results) != lefts || len(results[0].RightPaths) != supporters {
+		t.Fatalf("pairs=%d", len(results))
+	}
+	results[0].RightPaths[0] = cplane.BGPPathKey{}
+	results[0].RightPaths = append(results[0].RightPaths, cplane.BGPPathKey{})
+	if again := p.Results(); again[0].RightPaths[0] == (cplane.BGPPathKey{}) || again[1].RightPaths[0] == (cplane.BGPPathKey{}) || len(again[0].RightPaths) != supporters {
+		t.Fatal("a caller's copy changed the plan's results")
 	}
 }
