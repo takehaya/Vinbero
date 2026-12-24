@@ -118,6 +118,62 @@ func TestRouteWatcherKeepsAMultipathPrefixWhenALegGoes_Kernel(t *testing.T) {
 	assertNotRemoved(t, sink, "2001:db8:20::/64")
 }
 
+// Setting a port down drops its IPv4 routes without an RTM_DELROUTE; their
+// prefixes are removed.
+func TestRouteWatcherRemovesTheRoutesOfAPortSetDown_Kernel(t *testing.T) {
+	l, sink := kernelWatch(t, "rtdown0")
+	if err := netlink.AddrAdd(l, &netlink.Addr{IPNet: &net.IPNet{IP: net.IPv4(10, 21, 0, 1), Mask: net.CIDRMask(24, 32)}}); err != nil {
+		t.Fatal(err)
+	}
+	// The connected route of the address lands in main; give table 100 one.
+	mustRouteAdd(t, &netlink.Route{Table: 100, Dst: &net.IPNet{IP: net.IPv4(10, 21, 0, 0).To4(), Mask: net.CIDRMask(24, 32)}, LinkIndex: l.Attrs().Index, Protocol: unix.RTPROT_KERNEL, Scope: netlink.SCOPE_LINK})
+	mustRouteAdd(t, staticRoute(t, "10.22.0.0/24", l.Attrs().Index, 0))
+	waitCall(t, sink, "10.21.0.0/24", true)
+	waitCall(t, sink, "10.22.0.0/24", true)
+
+	if err := netlink.LinkSetDown(l); err != nil {
+		t.Fatalf("LinkSetDown: %v", err)
+	}
+	waitCall(t, sink, "10.21.0.0/24", false)
+	waitCall(t, sink, "10.22.0.0/24", false)
+}
+
+// Deleting the last IPv4 address of a port drops the IPv4 routes through it
+// without an RTM_DELROUTE.
+func TestRouteWatcherRemovesTheRoutesOfAPortThatLostItsAddress_Kernel(t *testing.T) {
+	l, sink := kernelWatch(t, "rtaddr0")
+	addr := &netlink.Addr{IPNet: &net.IPNet{IP: net.IPv4(10, 23, 0, 1), Mask: net.CIDRMask(24, 32)}}
+	if err := netlink.AddrAdd(l, addr); err != nil {
+		t.Fatal(err)
+	}
+	gw := staticRoute(t, "10.24.0.0/24", l.Attrs().Index, 0)
+	gw.Gw = net.IPv4(10, 23, 0, 2)
+	mustRouteAdd(t, gw)
+	waitCall(t, sink, "10.24.0.0/24", true)
+
+	if err := netlink.AddrDel(l, addr); err != nil {
+		t.Fatalf("AddrDel: %v", err)
+	}
+	waitCall(t, sink, "10.24.0.0/24", false)
+}
+
+// Deleting a nexthop object deletes the IPv4 routes that use it without an
+// RTM_DELROUTE.
+func TestRouteWatcherRemovesTheRoutesOfADeletedNexthop_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtnh0")
+	ip(t, "nexthop", "add", "id", "77", "dev", "rtnh0")
+	ip(t, "route", "add", "10.25.0.0/24", "nhid", "77", "table", "100", "proto", "static")
+	ip(t, "-6", "nexthop", "add", "id", "78", "dev", "rtnh0")
+	ip(t, "-6", "route", "add", "2001:db8:25::/64", "nhid", "78", "table", "100", "proto", "static")
+	waitCall(t, sink, "10.25.0.0/24", true)
+	waitCall(t, sink, "2001:db8:25::/64", true)
+
+	ip(t, "nexthop", "del", "id", "77")
+	ip(t, "nexthop", "del", "id", "78")
+	waitCall(t, sink, "10.25.0.0/24", false)
+	waitCall(t, sink, "2001:db8:25::/64", false)
+}
+
 // ip runs ip(8) in the test's network namespace: the child inherits the
 // namespace of the locked thread that starts it.
 func ip(t *testing.T, args ...string) {

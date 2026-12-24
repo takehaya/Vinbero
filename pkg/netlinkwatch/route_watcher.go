@@ -73,19 +73,26 @@ type RouteWatcher struct {
 	routeListFamily func(family int, table uint32) ([]netlink.Route, error)
 	// subSt follows the subscription and logs its state changes.
 	subSt *netlinksub.State
-	// linkSubscribe opens the link event stream (tests replace it), and
-	// linkSt follows it. The kernel drops the IPv4 routes of a deleted
-	// device without an RTM_DELROUTE, so a link deletion records the
-	// deleted ifindex in pendingLinks (collapsing to pendingAll on overflow
-	// or reconnect) and signals linkGone; follow then prunes only tables
-	// and families with tracked routes on those links (pruneGone).
-	linkSubscribe func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, options netlink.LinkSubscribeOptions) error
-	linkSt        *netlinksub.State
-	linkGone      chan struct{}
-	pendingMu     sync.Mutex
-	pendingLinks  map[int]struct{}
-	pendingAll    bool
-	onPruneDone   func() // test hook called when a pruneGone pass finishes
+	// linkSubscribe, addrSubscribe and nexthopSubscribe open the link,
+	// address and nexthop event streams (tests replace them, nil leaves one
+	// out), and linkSt, addrSt and nexthopSt follow them. The kernel drops
+	// some routes without an RTM_DELROUTE (followUnnotified), so such an
+	// event records the ifindex of the link whose routes may be gone in
+	// pendingLinks (collapsing to pendingAll when every link may be
+	// concerned, on overflow or on reconnect) and signals linkGone; follow
+	// then prunes only tables and families with tracked routes on those
+	// links (pruneGone).
+	linkSubscribe    func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, options netlink.LinkSubscribeOptions) error
+	addrSubscribe    func(ch chan<- netlink.AddrUpdate, done <-chan struct{}, options netlink.AddrSubscribeOptions) error
+	nexthopSubscribe func(ch chan<- nexthopUpdate, done <-chan struct{}, options subscribeOpts) error
+	linkSt           *netlinksub.State
+	addrSt           *netlinksub.State
+	nexthopSt        *netlinksub.State
+	linkGone         chan struct{}
+	pendingMu        sync.Mutex
+	pendingLinks     map[int]struct{}
+	pendingAll       bool
+	onPruneDone      func() // test hook called when a pruneGone pass finishes
 	// listed is closed the first time a resync delivered every route of the
 	// watched tables (Listed).
 	listed     chan struct{}
@@ -124,12 +131,16 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		subscribe: netlink.RouteSubscribeWithOptions,
 		done:      make(chan struct{}),
 
-		linkSubscribe: netlink.LinkSubscribeWithOptions,
-		linkGone:      make(chan struct{}, 1),
-		listed:        make(chan struct{}),
+		linkSubscribe:    netlink.LinkSubscribeWithOptions,
+		addrSubscribe:    netlink.AddrSubscribeWithOptions,
+		nexthopSubscribe: subscribeNexthops,
+		linkGone:         make(chan struct{}, 1),
+		listed:           make(chan struct{}),
 	}
 	w.subSt = netlinksub.New(w.logger, "routes")
 	w.linkSt = netlinksub.New(w.logger, "route watch: links")
+	w.addrSt = netlinksub.New(w.logger, "route watch: addresses")
+	w.nexthopSt = netlinksub.New(w.logger, "route watch: nexthops")
 	if sink != nil {
 		w.nextSinkID++
 		w.sinks = append(w.sinks, routeSinkEntry{id: w.nextSinkID, sink: sink})
@@ -211,9 +222,9 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // their routes are delivered as adds again, and a prefix delivered before
 // whose route is gone now is delivered as removed. An RTM_DELROUTE removes a
 // prefix only once the table holds no redistributed route for it
-// (recheckRemoved). A deleted link makes it
-// remove the prefixes whose route the kernel dropped with the device
-// (followLinks).
+// (recheckRemoved). A link deleted or set down, a deleted IPv4 address and a
+// deleted nexthop object make it remove the prefixes whose route the kernel
+// dropped with them without an RTM_DELROUTE (followUnnotified).
 func (w *RouteWatcher) Start(ctx context.Context) error {
 	ns, err := netns.Get()
 	if err != nil {
@@ -236,79 +247,14 @@ func (w *RouteWatcher) Start(ctx context.Context) error {
 	})
 	w.wg.Go(func() {
 		defer func() { _ = linkNs.Close() }()
-		w.followLinks(ctx, linkNs)
+		w.followUnnotified(ctx, linkNs)
 	})
 	return nil
 }
 
-// followLinks signals linkGone for every link deletion in ns, and once per
-// (re)subscription, so a deletion missed while it was not subscribed is
-// caught too. A subscription that ends is opened again after a wait that
-// grows with each failed attempt (netlinksub).
-func (w *RouteWatcher) followLinks(ctx context.Context, ns netns.NsHandle) {
-	quit := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-w.done:
-		}
-		close(quit)
-	}()
-	restored := false
-	for {
-		updates := make(chan netlink.LinkUpdate, 256)
-		stop := make(chan struct{})
-		err := w.linkSubscribe(updates, stop, netlink.LinkSubscribeOptions{
-			Namespace:         &ns,
-			ReceiveBufferSize: 1 << 20,
-			ErrorCallback:     w.linkSt.OnError,
-		})
-		var d time.Duration
-		if err == nil {
-			if restored {
-				w.linkSt.Restored()
-			}
-			w.kickPruneAll()
-			ended := w.forwardLinkDeletions(quit, updates)
-			close(stop)
-			go drain(updates)
-			if !ended {
-				return
-			}
-			d = w.linkSt.Ended()
-		} else {
-			close(stop)
-			d = w.linkSt.Failed(err)
-		}
-		restored = true
-		if !netlinksub.Wait(quit, d) {
-			return
-		}
-	}
-}
-
-// forwardLinkDeletions signals linkGone for each link deletion until the
-// subscription ends (true) or quit is closed (false). A port leaving a
-// bridge also sends RTM_DELLINK (family AF_BRIDGE) and is not a deletion.
-func (w *RouteWatcher) forwardLinkDeletions(quit <-chan struct{}, updates <-chan netlink.LinkUpdate) bool {
-	for {
-		select {
-		case <-quit:
-			return false
-		case u, ok := <-updates:
-			if !ok {
-				return true
-			}
-			if u.Header.Type == unix.RTM_DELLINK && u.Family != unix.AF_BRIDGE {
-				w.kickPruneLink(deletedLinkIndex(u))
-			}
-		}
-	}
-}
-
-// deletedLinkIndex extracts the deleted interface's ifindex from an
-// RTM_DELLINK event, returning 0 when unavailable (which falls back to a full
-// prune of all watched tables).
+// deletedLinkIndex extracts the interface's ifindex from a link event,
+// returning 0 when unavailable (which falls back to a full prune of all
+// watched tables).
 func deletedLinkIndex(u netlink.LinkUpdate) int {
 	if u.IfInfomsg.Index > 0 {
 		return int(u.IfInfomsg.Index)
@@ -320,13 +266,14 @@ func deletedLinkIndex(u netlink.LinkUpdate) int {
 }
 
 // kickPruneAll asks follow to prune every watched table that holds tracked
-// routes (used on link-subscription connect/reconnect and overflow).
+// routes (used on a subscription's connect/reconnect, overflow, and events
+// that do not name the link).
 func (w *RouteWatcher) kickPruneAll() {
 	w.kickPruneLink(0)
 }
 
-// kickPruneLink records ifindex as deleted (<=0 or overflow collapses to
-// pendingAll) and signals follow to run pruneGone.
+// kickPruneLink records ifindex as a link whose routes may be gone (<=0 or
+// overflow collapses to pendingAll) and signals follow to run pruneGone.
 func (w *RouteWatcher) kickPruneLink(ifindex int) {
 	w.pendingMu.Lock()
 	if ifindex <= 0 || w.pendingAll {
@@ -481,10 +428,11 @@ func (w *RouteWatcher) resync() error {
 }
 
 // pruneGone is resync without the adds: it removes the prefixes whose route
-// is gone and delivers nothing else, for a link deletion (the kernel drops
-// the IPv4 routes of a deleted device without an RTM_DELROUTE). It inspects
-// only tables and address families that hold a tracked route matching the
-// deleted link(s) (or all tables with tracked routes on reconnect/overflow).
+// is gone and delivers nothing else, for the events of followUnnotified (the
+// kernel drops, for example, the IPv4 routes of a device deleted or set down
+// without an RTM_DELROUTE). It inspects only tables and address families
+// that hold a tracked route matching the pending link(s) (or all tables with
+// tracked routes on reconnect/overflow).
 func (w *RouteWatcher) pruneGone() error {
 	links, all := w.takePendingLinks()
 	err := w.listTables(false, links, all)

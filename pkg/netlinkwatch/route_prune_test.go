@@ -61,7 +61,7 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	rsubs := &fakeRouteSubs{}
 	lsubs := &fakeLinkSubs{}
 	w.subscribe = rsubs.subscribe
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -133,7 +133,7 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		w := NewRouteWatcher(sink, zap.NewNop())
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -173,7 +173,7 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		w := NewRouteWatcher(sink, zap.NewNop())
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -235,7 +235,7 @@ func TestRouteWatcherPrunesMultipathLegDeleted(t *testing.T) {
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -289,7 +289,7 @@ func TestRouteWatcherPrunesMultipathLegDeleted(t *testing.T) {
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -329,7 +329,7 @@ func TestRouteWatcherPrunesUnknownLinkSentinelZero(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	lsubs := &fakeLinkSubs{}
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -402,7 +402,7 @@ func TestRouteWatcherPendingOverflowAndReconnectFallback(t *testing.T) {
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -453,7 +453,7 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	lsubs := &fakeLinkSubs{}
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()

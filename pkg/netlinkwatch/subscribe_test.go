@@ -348,6 +348,14 @@ func (f *fakeLinkSubs) subscribe(ch chan<- netlink.LinkUpdate, _ <-chan struct{}
 	return nil
 }
 
+// install has w follow f for its link events and leaves the address and
+// nexthop events out.
+func (f *fakeLinkSubs) install(w *RouteWatcher) {
+	w.linkSubscribe = f.subscribe
+	w.addrSubscribe = nil
+	w.nexthopSubscribe = nil
+}
+
 func (f *fakeLinkSubs) last() (chan<- netlink.LinkUpdate, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -372,7 +380,7 @@ func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	links := &fakeLinkSubs{}
-	w.linkSubscribe = links.subscribe
+	links.install(w)
 	w.routeList = func(uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -401,10 +409,12 @@ func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
 	port := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_DELLINK}}
 	port.Family = unix.AF_BRIDGE
 	ch <- port
-	ch <- netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	up := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	up.Flags = unix.IFF_UP
+	ch <- up
 	time.Sleep(50 * time.Millisecond)
 	if listed() != n0 || len(sink.get()) != 3 {
-		t.Errorf("a bridge port leaving or a new link listed the tables (%d -> %d) or delivered %v", n0, listed(), sink.get()[3:])
+		t.Errorf("a bridge port leaving or a link that is up listed the tables (%d -> %d) or delivered %v", n0, listed(), sink.get()[3:])
 	}
 
 	// The pod veth of 10.1.0.2 is deleted; its route went with it.
@@ -443,7 +453,7 @@ func TestRouteWatcherRetriesAFailedPrune(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	links := &fakeLinkSubs{}
-	w.linkSubscribe = links.subscribe
+	links.install(w)
 	w.routeList = func(uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
