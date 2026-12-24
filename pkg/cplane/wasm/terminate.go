@@ -41,10 +41,11 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 //
 // A block whose type is a function type (a multi-value block) counts its
 // type's parameters and results too: wazero's compiler keeps a value for
-// each at the block's head, and a 12 KB function of 3,000 loops whose type
-// has 1,000 parameters took 3.6 seconds and 391 MiB to compile. No
-// supported toolchain emits such block types. In the SDK examples a function
-// holds at most 1,749 blocks, loops and ifs, checks included (Go; 1,090
+// each at the head of a loop, and blocks and ifs of such a type count the
+// same way. A 12 KB function of 3,000 loops whose type has 1,000
+// parameters took 3.6 seconds and 391 MiB to compile. No supported
+// toolchain emits such block types. In the SDK examples a function holds
+// at most 1,749 blocks, loops and ifs, checks included (Go; 1,090
 // with TinyGo).
 const MaxFunctionBlocks = 10000
 
