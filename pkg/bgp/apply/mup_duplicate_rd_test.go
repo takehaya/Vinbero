@@ -684,3 +684,22 @@ func TestApplyMUP_T2ST_SameRDWaitersInTEIDOrder(t *testing.T) {
 		}
 	}
 }
+
+// A write that fails when the cleanup retry frees an entry for a waiting
+// session asks for the tracked retry.
+func TestRetryMUPOwnedCleanup_AsksRetryWhenSuccessorWriteFails(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	d := newDupRDApplier(t, dp)
+	d.Apply(dupT2ST("65100:1", false))
+	d.Apply(dupT2ST("65100:2", false))
+	uk := mupUplinkKey{0, "192.0.2.100", 0x100, 32}
+	dp.failUplinkDel[uk] = errors.New("transient")
+	d.Apply(dupT2ST("65100:1", true))
+	delete(dp.failUplinkDel, uk)
+	dp.createErr = errors.New("transient")
+	before := d.retries.Load()
+	d.RetryMUPOwnedCleanup()
+	if d.retries.Load() == before {
+		t.Fatal("no retry asked for after the waiting session's write failed")
+	}
+}

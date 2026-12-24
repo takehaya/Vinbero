@@ -124,6 +124,9 @@ func (a *Applier) scanMUPOwned() bool {
 func (a *Applier) RetryMUPOwnedCleanup() {
 	a.mupMu.Lock()
 	defer a.mupMu.Unlock()
+	// A write that fails here (a waiting session taking an entry the
+	// cleanup freed) asks for the tracked retry, as on every other path.
+	defer a.flushTrackedFailure(&a.mupWriteFailed)
 	hasRecovery := a.mupRecovery != nil && (a.mupRecovery.rescan || len(a.mupRecovery.pending) > 0 || len(a.mupRecovery.gates) > 0)
 	if hasRecovery {
 		a.retryMUPOwnedCleanup()
