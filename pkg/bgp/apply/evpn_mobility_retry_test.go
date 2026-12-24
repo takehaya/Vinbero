@@ -294,3 +294,27 @@ func TestEVPNFailedReplacementKeepsADuplicate(t *testing.T) {
 		t.Error("a failed replacement of the RT2 ended a duplicate")
 	}
 }
+
+// An RT2 comes again over another SID, sticky and with a higher number, and
+// its entry cannot be written: the old state stays installed until the
+// tracked pass. A local port does not take the MAC in between, and the
+// number a takeover would use is above the new one.
+func TestEVPNClaimCountsTheNewPathsOfAFailedReplacement(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 3))
+	r := mobilityRT2("65000:2", "fd00:2:2:d3::", "2001:db8::2", 9)
+	r.Sticky = true
+	fh.fdbErr = errors.New("boom")
+	applyRT2(a, r)
+	fh.fdbErr = nil
+	if claim(t, a, fh) {
+		t.Error("a local port took a MAC whose new path is sticky")
+	}
+	if seq, _ := func() (uint32, bool) {
+		a.evpnMu.Lock()
+		defer a.evpnMu.Unlock()
+		return a.remoteMobility(macDPKey{100, mobilityMAC})
+	}(); seq != 9 {
+		t.Errorf("sequence number counted for a takeover = %d, want 9", seq)
+	}
+}

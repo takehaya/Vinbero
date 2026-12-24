@@ -343,15 +343,18 @@ func (a *Applier) routeMobility(k evpnRouteKey) (uint32, bool) {
 }
 
 // remoteMobility returns the highest sequence number of the RT2s installed
-// for mk and whether one of them is sticky. Whether taking the MAC is a move
-// goes by the RT2 that holds it: one from a segment this PE attaches is not.
+// for mk and whether one of them is sticky. The paths they have now count
+// too: a replacement whose write failed leaves the old state installed until
+// the tracked pass. Whether taking the MAC is a move goes by the RT2 that
+// holds it: one from a segment this PE attaches is not.
 func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool) {
 	var seq uint32
 	sticky := false
 	for fk := range a.evpn.macContribs[mk] {
 		st := a.evpn.fdb[fk]
-		seq = max(seq, st.seq)
-		sticky = sticky || st.sticky
+		rseq, rsticky := a.routeMobility(fk.route())
+		seq = max(seq, st.seq, rseq)
+		sticky = sticky || st.sticky || rsticky
 	}
 	return seq, sticky
 }
