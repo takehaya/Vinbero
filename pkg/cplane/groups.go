@@ -47,6 +47,12 @@ type groupStore struct {
 	// declaration is applied as the store's difference; zero applies the
 	// next declaration in full.
 	stamp headend.Stamp
+	// unsure is set when an apply failed after it began to change the
+	// maps (headend.ChangedMaps): what they hold is known only by
+	// reading them, until the next apply that succeeds, which is a full
+	// one. While it is set, the store's groups are not applied in full on
+	// their own (applyApartLocked).
+	unsure bool
 	// sources is the plugin's source tracker, which indexes the groups by
 	// the sources they name; nil for a plugin without an input policy. It
 	// is set when the plugin is built and never changes.
