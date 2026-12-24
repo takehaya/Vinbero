@@ -53,13 +53,22 @@ func gzipZeros(t *testing.T, mib int) []byte {
 // returns the answer.
 func postGzip(t *testing.T, ts *httptest.Server, svc protoreflect.ServiceDescriptor, body []byte) string {
 	t.Helper()
+	return post(t, ts, svc, body, "gzip")
+}
+
+// post sends body with the content encoding given, none if empty, to the
+// first method of svc and returns the answer.
+func post(t *testing.T, ts *httptest.Server, svc protoreflect.ServiceDescriptor, body []byte, encoding string) string {
+	t.Helper()
 	url := ts.URL + "/" + string(svc.FullName()) + "/" + string(svc.Methods().Get(0).Name())
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/proto")
-	req.Header.Set("Content-Encoding", "gzip")
+	if encoding != "" {
+		req.Header.Set("Content-Encoding", encoding)
+	}
 	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -147,6 +156,23 @@ func TestPluginRequestLimitFollowsConfig(t *testing.T) {
 		cfg.Setting.CplanePlugins.Limits.MaxBufferBytes = tc.blob
 		if got := pluginRequestMaxBytes(cfg); got != tc.want {
 			t.Errorf("module %d, buffer %d: limit = %d, want %d", tc.module, tc.blob, got, tc.want)
+		}
+	}
+}
+
+// Uncompressed, a request of 16 MiB is decoded and one byte more is refused.
+func TestUncompressedRequestLimit(t *testing.T) {
+	ts := newLimitTestServer(t, &config.Config{})
+	locator := v1.File_vinbero_v1_locator_proto.Services().ByName("LocatorService")
+	for _, tc := range []struct {
+		size int
+		want connect.Code
+	}{
+		{16 << 20, connect.CodeInvalidArgument},
+		{16<<20 + 1, connect.CodeResourceExhausted},
+	} {
+		if msg := post(t, ts, locator, make([]byte, tc.size), ""); !strings.Contains(msg, tc.want.String()) {
+			t.Errorf("answer to %d bytes = %s, want %v", tc.size, msg, tc.want)
 		}
 	}
 }

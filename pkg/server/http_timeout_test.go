@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"testing"
@@ -166,5 +167,90 @@ func TestTimeoutsLeaveRunningHandlersAlone(t *testing.T) {
 				t.Errorf("answer = %q, %v, want %q", body, err, "done")
 			}
 		})
+	}
+}
+
+// closeRecorder is a connection that only records whether it was closed.
+type closeRecorder struct {
+	net.Conn
+	closed bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return nil
+}
+
+// A timer that fires as the connection leaves the new state, too late for
+// the hook to stop it, does not close the connection; one that fires while
+// the connection is still new does.
+func TestSilentTimerFiringLateLeavesConnectionOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after []http.ConnState
+		want  bool
+	}{
+		{"still new", nil, true},
+		{"headers read", []http.ConnState{http.StateActive}, false},
+		{"HTTP/2 idle", []http.ConnState{http.StateIdle}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fire func()
+			hook := closeSilentConns(&http.Server{ReadHeaderTimeout: time.Second}, func(_ time.Duration, f func()) *time.Timer {
+				fire = f
+				timer := time.NewTimer(time.Hour)
+				t.Cleanup(func() { timer.Stop() })
+				return timer
+			})
+			c := &closeRecorder{}
+			hook(c, http.StateNew)
+			for _, state := range tc.after {
+				hook(c, state)
+			}
+			fire()
+			if c.closed != tc.want {
+				t.Errorf("closed = %v, want %v", c.closed, tc.want)
+			}
+		})
+	}
+}
+
+// On HTTP/2 a request whose body stops arriving fails alone: the next one
+// runs on the same connection.
+func TestHTTP2BodyTimeoutKeepsConnection(t *testing.T) {
+	addr := startShortTimeouts(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.Copy(io.Discard, r.Body)
+		_, _ = fmt.Fprintf(w, "%v", err)
+	}))
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	client := &http.Client{Transport: &http.Transport{Protocols: protocols}, Timeout: 10 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+
+	post := func(body io.Reader) (string, bool) {
+		t.Helper()
+		reused := false
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodPost, "http://"+addr+"/", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		answer, _ := io.ReadAll(resp.Body)
+		return string(answer), reused
+	}
+
+	stalled, w := io.Pipe()
+	t.Cleanup(func() { _ = w.Close() })
+	go func() { _, _ = io.WriteString(w, "abc") }() // and then nothing
+	if answer, _ := post(stalled); !strings.Contains(answer, os.ErrDeadlineExceeded.Error()) {
+		t.Fatalf("answer to the stalled request = %q, want %q", answer, os.ErrDeadlineExceeded)
+	}
+	if answer, reused := post(strings.NewReader("request")); answer != "<nil>" || !reused {
+		t.Errorf("next request: answer %q, same connection %v; want %q on the same connection", answer, reused, "<nil>")
 	}
 }

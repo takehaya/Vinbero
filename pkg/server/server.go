@@ -685,13 +685,26 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		ReadTimeout:       readTimeout,
 		IdleTimeout:       idleTimeout,
 	}
-	// Older Go versions (1.25 among them) wait without a deadline for the first
-	// bytes, which tell HTTP/2 from HTTP/1.1. A read deadline set here would
-	// not do: they go on with the connection after it, its context canceled.
+	srv.ConnState = closeSilentConns(srv, time.AfterFunc)
+	return srv
+}
+
+// closeSilentConns returns a ConnState hook for srv that closes a connection
+// still new after srv.ReadHeaderTimeout. Older Go versions (1.25 among them) wait without a deadline
+// for the first bytes, which tell HTTP/2 from HTTP/1.1. A read deadline set
+// here would not do: they go on with the connection after it, its context
+// canceled.
+func closeSilentConns(srv *http.Server, afterFunc func(time.Duration, func()) *time.Timer) func(net.Conn, http.ConnState) {
 	var silent sync.Map // net.Conn to the *time.Timer that closes it
-	srv.ConnState = func(c net.Conn, state http.ConnState) {
+	return func(c net.Conn, state http.ConnState) {
 		if state == http.StateNew {
-			silent.Store(c, time.AfterFunc(srv.ReadHeaderTimeout, func() { _ = c.Close() }))
+			silent.Store(c, afterFunc(srv.ReadHeaderTimeout, func() {
+				// Not once the connection left the new state: a timer
+				// that fired as it did is too late to stop.
+				if _, ok := silent.LoadAndDelete(c); ok {
+					_ = c.Close()
+				}
+			}))
 			return
 		}
 		// Headers read, an HTTP/2 preface read, or closed.
@@ -699,7 +712,6 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 			timer.(*time.Timer).Stop()
 		}
 	}
-	return srv
 }
 
 // Shutdown gracefully shuts down the server, and ends the retries of failed
