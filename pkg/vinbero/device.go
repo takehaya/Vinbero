@@ -76,8 +76,9 @@ type deviceLinkOps interface {
 	// bumCopyDevPrograms counts the TCX programs on the copy device's
 	// ingress.
 	bumCopyDevPrograms(ifindex int) (int, error)
-	// keepBumCopyPeerDown brings the copy device's peer down.
-	keepBumCopyPeerDown(ifindex int) error
+	// bumCopyDevMarked reports whether ifindex is a copy device vinberod
+	// marked, this process's or another's.
+	bumCopyDevMarked(ifindex int) bool
 	// removeBumCopyDev deletes the copy device at ifindex.
 	removeBumCopyDev(ifindex int) error
 }

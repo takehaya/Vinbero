@@ -96,6 +96,7 @@ func TestBumCopyDev_NotAttachable(t *testing.T) {
 
 	// Nor on another vinberod's, which this one does not use.
 	ops = newFakeLinkOps("eth0", bumCopyDevName)
+	ops.copyMarked = true
 	v = newTestVinbero(t, ops, "", "eth0")
 	if err := v.AttachConfigDevices(); err != nil {
 		t.Fatalf("AttachConfigDevices: %v", err)
@@ -103,6 +104,28 @@ func TestBumCopyDev_NotAttachable(t *testing.T) {
 	if _, err := v.AttachDevice(bumCopyDevName, "generic"); !errors.Is(err, ErrReservedDevice) {
 		t.Fatalf("AttachDevice(%s) without a copy device of its own: %v, want ErrReservedDevice", bumCopyDevName, err)
 	}
+
+	// An interface of that name vinberod did not mark attaches as before,
+	// from the config too.
+	ops = newFakeLinkOps("eth0", bumCopyDevName)
+	v = newTestVinbero(t, ops, "", "eth0", bumCopyDevName)
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices with an interface named %s: %v", bumCopyDevName, err)
+	}
+	if ops.open["xdp:11"] != 1 {
+		t.Fatalf("interface named %s not attached", bumCopyDevName)
+	}
+}
+
+// downLookup is a linkLookup that brings links down, as *netlink.Handle.
+type downLookup struct {
+	*countingLinkLookup
+	downs int
+}
+
+func (d *downLookup) LinkSetDown(netlink.Link) error {
+	d.downs++
+	return nil
 }
 
 // A copy device deleted while the daemon runs is forgotten: its link
@@ -271,18 +294,36 @@ func TestBumCopyDev_ChangedAndSweptAtRuntime(t *testing.T) {
 		}
 	}
 
-	// Its peer brought up is brought down again, by the watch and by the
-	// sweep.
-	peer := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 98, Name: bumCopyPeerName, ParentIndex: 99, Flags: net.FlagUp}}
-	v.bumCopyPeerChanged(peer)
+	// Its peer brought up, under any name, is brought down again, by the
+	// watch and by the sweep, through the watch's handle.
+	peer := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 98, Name: "renamed", ParentIndex: 99, Flags: net.FlagUp, NetNsID: -1}}
 	up := dev(net.FlagUp, false)
 	up.Attrs().ParentIndex = 98
-	v.sweepBumCopyDev(&countingLinkLookup{byIndex: map[int]netlink.Link{99: up, 98: peer}})
-	if v.bumDev == nil {
-		t.Fatal("sweep forgot a copy device that exists")
+	h := &downLookup{countingLinkLookup: &countingLinkLookup{byIndex: map[int]netlink.Link{99: up, 98: peer}}}
+	v.bumCopyPeerChanged(h, peer)
+	v.sweepBumCopyDev(h)
+	if v.bumDev == nil || v.bumNamed != 99 {
+		t.Fatalf("sweep: copy device %+v, named %d", v.bumDev, v.bumNamed)
 	}
-	if ops.peerDowns != 2 {
-		t.Fatalf("peer brought down %d times, want 2", ops.peerDowns)
+	if h.downs != 2 {
+		t.Fatalf("peer brought down %d times, want 2", h.downs)
+	}
+	// A VLAN device on top of the copy device is not its peer.
+	v.bumCopyPeerChanged(h, &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 97, ParentIndex: 99, Flags: net.FlagUp, NetNsID: -1}})
+	if h.downs != 2 {
+		t.Fatalf("a VLAN device on the copy device brought down")
+	}
+
+	// Another TCX program on it, as the sweep counts them.
+	ops.copyOthers = 1
+	v.sweepBumCopyDev(h)
+	if v.bumNamed != 0 {
+		t.Fatalf("copy device with another TCX program still named %d", v.bumNamed)
+	}
+	ops.copyOthers = 0
+	v.sweepBumCopyDev(h)
+	if v.bumNamed != 99 {
+		t.Fatalf("copy device named %d after the other TCX program went, want 99", v.bumNamed)
 	}
 	v.sweepBumCopyDev(&countingLinkLookup{})
 	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {

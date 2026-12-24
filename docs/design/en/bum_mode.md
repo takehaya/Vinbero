@@ -7,7 +7,7 @@ This setting chooses the hook at which the BUM (broadcast, unknown unicast, mult
 | `tc` | `bpf_clone_redirect` in TC ingress (once per remote PE) | The kernel bridge | Yes |
 | `xdp` | XDP devmap broadcast (`BPF_F_BROADCAST`) | XDP (the same devmap) | |
 
-`tc` behaves as it always has. Unless you set `xdp`, the data plane's instructions do not change either: when the `bum_xdp_enabled` constant is 0, the verifier removes the xdp mode branches.
+`tc` behaves as it always has, apart from the copy device below. Unless you set `xdp`, the instructions of the xdp mode do not run either: when the `bum_xdp_enabled` constant is 0, the verifier removes the xdp mode branches.
 
 tc mode clones each remote copy of a BUM frame into the ingress of the copy device (`vinbero-bum`) that vinberod makes, where it is encapsulated and sent to the uplink. The copy device has no XDP program, so a copy never passes the XDP program a second time. See [fdb_vrf.md](fdb_vrf.md#bum-forwarding) for how it works and what happens when the copy device cannot be set up.
 
