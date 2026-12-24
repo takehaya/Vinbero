@@ -1,0 +1,264 @@
+package netlinkwatch
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+)
+
+// The tests of this file measure what a removal costs on a large table and
+// log the numbers. They run only with VINBERO_ROUTE_SCALE set, as root: they
+// add up to 100,000 routes to a network namespace of their own and take about
+// a minute. VINBERO_ROUTE_SCALE_SIZES (comma-separated) and
+// VINBERO_ROUTE_SCALE_RATE_ROUTES change the table sizes. Run them on at most
+// two cores, for example:
+//
+//	go test -c ./pkg/netlinkwatch && sudo env VINBERO_ROUTE_SCALE=1 GOMAXPROCS=2 \
+//	    taskset -c 0,1 ./netlinkwatch.test -test.run _Scale -test.v
+
+func scaleTest(t *testing.T) {
+	t.Helper()
+	if os.Getenv("VINBERO_ROUTE_SCALE") == "" {
+		t.Skip("set VINBERO_ROUTE_SCALE=1 to measure the cost of a removal on a large table")
+	}
+	inTestNetns(t)
+}
+
+// scalePrefix is the i-th /24 from 10.0.0.0.
+func scalePrefix(i int) *net.IPNet {
+	ip := make(net.IP, 4)
+	binary.BigEndian.PutUint32(ip, uint32(10<<24+i<<8))
+	return &net.IPNet{IP: ip, Mask: net.CIDRMask(24, 32)}
+}
+
+// scaleTable adds n static routes of /24 prefixes to table 100 through a
+// dummy port and returns the port's index.
+func scaleTable(t *testing.T, n int) int {
+	t.Helper()
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "rtscale0"}}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := netlink.LinkByName("rtscale0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+	oif := l.Attrs().Index
+	for i := range n {
+		if err := netlink.RouteAdd(&netlink.Route{Table: 100, Dst: scalePrefix(i), LinkIndex: oif, Protocol: unix.RTPROT_STATIC}); err != nil {
+			t.Fatalf("RouteAdd %d: %v", i, err)
+		}
+	}
+	return oif
+}
+
+func loadAvg() string {
+	b, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return "?"
+	}
+	return string(b[:len(b)-1])
+}
+
+func cpuTime() time.Duration {
+	var ru unix.Rusage
+	_ = unix.Getrusage(unix.RUSAGE_SELF, &ru)
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+type countSink struct{ removed, added atomic.Int64 }
+
+func (s *countSink) OnRoute(_ uint32, _ netip.Prefix, added bool) {
+	if added {
+		s.added.Add(1)
+	} else {
+		s.removed.Add(1)
+	}
+}
+
+// One removal of a route whose prefix has no other route: the time and the
+// allocations of the recheck it starts, by table size.
+func TestRouteRemovalCostByTableSize_Scale(t *testing.T) {
+	for _, n := range scaleSizes() {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			scaleTest(t)
+			oif := scaleTable(t, n)
+			sink := &countSink{}
+			w := NewRouteWatcher(sink, zap.NewNop())
+			w.settleDelay = 0
+			if err := w.RegisterTable(100, []string{"static"}); err != nil {
+				t.Fatal(err)
+			}
+			var dumps atomic.Int64
+			each := w.routeEach
+			w.routeEach = func(family int, table uint32, fn func(*netlink.Route)) error {
+				dumps.Add(1)
+				return each(family, table, fn)
+			}
+			if err := w.resync(); err != nil {
+				t.Fatal(err)
+			}
+			const reps = 20
+			var took []time.Duration
+			var ms0, ms1 runtime.MemStats
+			var allocs, bytes uint64
+			load := loadAvg()
+			dumps.Store(0)
+			for i := range reps {
+				r := netlink.Route{Table: 100, Dst: scalePrefix(i * (n / reps)), LinkIndex: oif, Protocol: unix.RTPROT_STATIC}
+				if err := netlink.RouteDel(&r); err != nil {
+					t.Fatal(err)
+				}
+				runtime.ReadMemStats(&ms0)
+				start := time.Now()
+				w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: r})
+				if err := w.recheckRemoved(); err != nil {
+					t.Fatal(err)
+				}
+				took = append(took, time.Since(start))
+				runtime.ReadMemStats(&ms1)
+				allocs += ms1.Mallocs - ms0.Mallocs
+				bytes += ms1.TotalAlloc - ms0.TotalAlloc
+			}
+			if got := sink.removed.Load(); got != reps {
+				t.Fatalf("removed %d prefixes, want %d", got, reps)
+			}
+			slices.Sort(took)
+			t.Logf("routes=%d removals=%d median=%v max=%v dumps/removal=%.1f allocs/removal=%d bytes/removal=%d load=%q",
+				n, reps, took[reps/2], took[reps-1], float64(dumps.Load())/reps, allocs/reps, bytes/reps, load)
+		})
+	}
+}
+
+func scaleSizes() []int {
+	if s := os.Getenv("VINBERO_ROUTE_SCALE_SIZES"); s != "" {
+		var out []int
+		for f := range strings.SplitSeq(s, ",") {
+			n, err := strconv.Atoi(f)
+			if err == nil {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	return []int{1000, 10000, 100000}
+}
+
+// Single removals at a steady rate on a table of 100,000 routes, through a
+// started watcher: how far behind the removals reach the sink, how much CPU
+// the process uses, and whether the route subscription overflows.
+func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
+	n := 100000
+	if s := os.Getenv("VINBERO_ROUTE_SCALE_RATE_ROUTES"); s != "" {
+		n, _ = strconv.Atoi(s)
+	}
+	for _, rate := range []int{1, 10} {
+		t.Run(fmt.Sprintf("%d_per_s", rate), func(t *testing.T) {
+			scaleTest(t)
+			oif := scaleTable(t, n)
+			sink := &timedSink{removedAt: map[netip.Prefix]time.Time{}}
+			w := NewRouteWatcher(sink, zap.NewNop())
+			var subErrs, dumps atomic.Int64
+			var dumpTime atomic.Int64
+			each := w.routeEach
+			w.routeEach = func(family int, table uint32, fn func(*netlink.Route)) error {
+				start := time.Now()
+				defer func() { dumps.Add(1); dumpTime.Add(int64(time.Since(start))) }()
+				return each(family, table, fn)
+			}
+			sub := w.subscribe
+			w.subscribe = func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, o netlink.RouteSubscribeOptions) error {
+				cb := o.ErrorCallback
+				o.ErrorCallback = func(err error) { subErrs.Add(1); t.Logf("route subscription: %v", err); cb(err) }
+				return sub(ch, done, o)
+			}
+			if err := w.RegisterTable(100, []string{"static"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(w.Stop)
+			<-w.Listed()
+			time.Sleep(3 * time.Second) // the prunes the subscriptions start with
+			dumps.Store(0)
+			dumpTime.Store(0)
+			load := loadAvg()
+			cpu0, wall0 := cpuTime(), time.Now()
+			deletedAt := map[netip.Prefix]time.Time{}
+			const dur = 20 * time.Second
+			tick := time.NewTicker(time.Second / time.Duration(rate))
+			for i := 0; time.Since(wall0) < dur; i++ {
+				<-tick.C
+				dst := scalePrefix(i * 97 % n)
+				if err := netlink.RouteDel(&netlink.Route{Table: 100, Dst: dst, LinkIndex: oif, Protocol: unix.RTPROT_STATIC}); err != nil {
+					t.Fatal(err)
+				}
+				p, _ := netip.ParsePrefix(dst.String())
+				deletedAt[p] = time.Now()
+			}
+			tick.Stop()
+			sendEnd := time.Now()
+			for deadline := time.Now().Add(5 * time.Minute); sink.count() < len(deletedAt); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%d of %d removals reached the sink", sink.count(), len(deletedAt))
+				}
+			}
+			cpu := cpuTime() - cpu0
+			wall := time.Since(wall0)
+			var lags []time.Duration
+			for p, at := range deletedAt {
+				lags = append(lags, sink.at(p).Sub(at))
+			}
+			slices.Sort(lags)
+			t.Logf("routes=%d rate=%d/s removals=%d lag median=%v p90=%v max=%v drained %v after the last; cpu=%.2f cores over %v; dumps=%d (%.0f%% of wall time); subscription errors=%d; load=%q",
+				n, rate, len(lags), lags[len(lags)/2], lags[len(lags)*9/10], lags[len(lags)-1], time.Since(sendEnd).Round(time.Millisecond),
+				cpu.Seconds()/wall.Seconds(), wall.Round(time.Millisecond), dumps.Load(), 100*time.Duration(dumpTime.Load()).Seconds()/wall.Seconds(), subErrs.Load(), load)
+		})
+	}
+}
+
+type timedSink struct {
+	mu        sync.Mutex
+	removedAt map[netip.Prefix]time.Time
+}
+
+func (s *timedSink) OnRoute(_ uint32, p netip.Prefix, added bool) {
+	if added {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.removedAt[p]; !ok {
+		s.removedAt[p] = time.Now()
+	}
+	s.mu.Unlock()
+}
+
+func (s *timedSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.removedAt)
+}
+
+func (s *timedSink) at(p netip.Prefix) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removedAt[p]
+}
