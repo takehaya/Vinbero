@@ -145,6 +145,9 @@ func TestRouteWatcherKeepsAMultipathPrefixWhenALegGoes_Kernel(t *testing.T) {
 	ip(t, "-6", "route", "del", "2001:db8:20::/64", "table", "100", "proto", "static", "via", "fe80::2", "dev", "rtmp1")
 	marker(t, sink, l.Attrs().Index, "10.29.0.3/32", "10.29.0.4/32")
 	assertNotRemoved(t, sink, "2001:db8:20::/64")
+
+	ip(t, "-6", "route", "del", "2001:db8:20::/64", "table", "100", "proto", "static")
+	waitCall(t, sink, "2001:db8:20::/64", false)
 }
 
 // Setting a port down drops its IPv4 routes without an RTM_DELROUTE; their
@@ -198,8 +201,8 @@ func TestRouteWatcherRemovesTheRoutesOfADeletedNexthop_Kernel(t *testing.T) {
 	waitCall(t, sink, "2001:db8:25::/64", true)
 
 	ip(t, "nexthop", "del", "id", "77")
-	ip(t, "nexthop", "del", "id", "78")
 	waitCall(t, sink, "10.25.0.0/24", false)
+	ip(t, "nexthop", "del", "id", "78")
 	waitCall(t, sink, "2001:db8:25::/64", false)
 }
 

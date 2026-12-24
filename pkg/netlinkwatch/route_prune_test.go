@@ -108,15 +108,18 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 		Type:  unix.RTM_DELROUTE,
 		Route: newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.10/32"), 10),
 	}
-	lch <- linkDelEvent(10)
 	delCall := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.10/32"), added: false}
 	eventually(t, "RTM_DELROUTE withdraw", func() bool { return slices.Contains(sink.get(), delCall) })
-	waitPrune(t, pruneDone, "clean Pod DEL RTM_DELLINK(10)")
 	mu.Lock()
 	got := slices.Clone(calls[base:])
 	mu.Unlock()
 	if want := []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_INET, table: 100}}; !slices.Equal(got, want) {
-		t.Fatalf("clean Pod DEL (RTM_DELROUTE + RTM_DELLINK) dumped %v, want %v (two for the RTM_DELROUTE)", got, want)
+		t.Fatalf("the RTM_DELROUTE of a clean Pod DEL dumped %v, want %v", got, want)
+	}
+	lch <- linkDelEvent(10)
+	waitPrune(t, pruneDone, "clean Pod DEL RTM_DELLINK(10)")
+	if n := callCount(); n != base+2 {
+		t.Fatalf("the RTM_DELLINK of a clean Pod DEL triggered %d dump(s), want 0 (calls=%v)", n-base-2, calls[base+2:])
 	}
 }
 
