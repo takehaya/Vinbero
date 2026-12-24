@@ -94,9 +94,9 @@ func TestEncapNeighKeeperRetriesFailedApply(t *testing.T) {
 		return ops.list(ifindex, family)
 	}
 	var marks []string
-	k.neigh.setManaged = func(ifindex uint32, ip net.IP) error {
+	k.neigh.setManaged = func(ifindex uint32, ip net.IP, proto uint8) error {
 		marks = append(marks, neighKey(ifindex, ip))
-		return ops.setManaged(ifindex, ip)
+		return ops.setManaged(ifindex, ip, proto)
 	}
 	k.carrierUp(2)
 	k.carrierUp(3)

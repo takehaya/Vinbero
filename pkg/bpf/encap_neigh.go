@@ -14,6 +14,7 @@ import (
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
@@ -420,21 +421,50 @@ func mergeTargets(ts, more []NeighTarget) []NeighTarget {
 // ===== Neighbour entries =====
 
 // neighOps is the neighbour-table surface of the keeper; tests replace it.
+// setManaged is setNeighManaged.
 type neighOps struct {
 	list       func(ifindex, family int) ([]netlink.Neigh, error)
-	setManaged func(ifindex uint32, ip net.IP) error
+	setManaged func(ifindex uint32, ip net.IP, proto uint8) error
 }
 
 func kernelNeighOps() neighOps {
-	return neighOps{
-		list: netlink.NeighList,
-		setManaged: func(ifindex uint32, ip net.IP) error {
-			return netlink.NeighSet(&netlink.Neigh{
-				LinkIndex: int(ifindex), Family: ipFamily(ip), IP: ip,
-				State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
-			})
-		},
+	return neighOps{list: netlink.NeighList, setManaged: setNeighManaged}
+}
+
+// neighProtocol is the protocol (NDA_PROTOCOL) of the managed neighbour
+// entries the encapsulation next-hop keeper makes, and bumNeighProtocol that
+// of those the BUM flood slots make (KeepNeighResolved), so that an operator
+// can tell them (`ip neigh show proto 240`). vinberod never deletes either:
+// an entry a vinberod made stays when no encapsulation uses its next hop any
+// more, after a restart included, until its device goes, the kernel flushes
+// it (a carrier loss), or an operator deletes it.
+const (
+	neighProtocol    = 240
+	bumNeighProtocol = 241
+)
+
+// setNeighManaged makes the neighbour entry of ip on ifindex managed
+// (NTF_EXT_MANAGED) and extern_learn, as netlink.NeighSet would, with the
+// protocol proto, which the library does not send; 0 keeps the protocol the
+// entry has. extern_learn keeps neighbour GC off it: a managed entry alone
+// that is FAILED while its next hop is down would be deleted and never
+// probed again.
+func setNeighManaged(ifindex uint32, ip net.IP, proto uint8) error {
+	addr := ip.To4()
+	if addr == nil {
+		addr = ip.To16()
 	}
+	req := nl.NewNetlinkRequest(unix.RTM_NEWNEIGH, unix.NLM_F_CREATE|unix.NLM_F_REPLACE|unix.NLM_F_ACK)
+	req.AddData(&netlink.Ndmsg{
+		Family: uint8(ipFamily(ip)), Index: ifindex, State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED,
+	})
+	req.AddData(nl.NewRtAttr(netlink.NDA_DST, addr))
+	req.AddData(nl.NewRtAttr(netlink.NDA_FLAGS_EXT, nl.Uint32Attr(netlink.NTF_EXT_MANAGED)))
+	if proto != 0 {
+		req.AddData(nl.NewRtAttr(netlink.NDA_PROTOCOL, nl.Uint8Attr(proto)))
+	}
+	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	return err
 }
 
 func ipFamily(ip net.IP) int {
@@ -983,14 +1013,14 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 		}
 		if exists && neighManaged(n) {
 			if _, up := relink[t.Ifindex]; up && remarkAfterCarrier(n) {
-				if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
+				if err := k.neigh.setManaged(t.Ifindex, t.IP, 0); err != nil {
 					k.logger.Debug("cannot re-probe an encapsulation next hop after its carrier came back",
 						zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP), zap.Error(err))
 				}
 			}
 			continue
 		}
-		if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
+		if err := k.neigh.setManaged(t.Ifindex, t.IP, neighProtocol); err != nil {
 			k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,
 				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
 			errs = append(errs, err)

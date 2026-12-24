@@ -21,6 +21,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -427,10 +428,96 @@ func TestEncapNeighKeeperUndecodableMainRoute(t *testing.T) {
 	}
 }
 
+// neighProtocolOf reads the protocol (NDA_PROTOCOL) of the neighbour entry
+// of ip on ifindex, which the netlink library does not decode.
+func neighProtocolOf(t *testing.T, ifindex int, ip net.IP) uint8 {
+	t.Helper()
+	req := nl.NewNetlinkRequest(unix.RTM_GETNEIGH, 0)
+	req.AddData(&netlink.Ndmsg{Family: uint8(ipFamily(ip)), Index: uint32(ifindex)})
+	req.AddData(nl.NewRtAttr(netlink.NDA_DST, ip.To16()))
+	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWNEIGH)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("read the neighbour %s on %d: %d answers, %v", ip, ifindex, len(msgs), err)
+	}
+	attrs, err := nl.ParseRouteAttr(msgs[0][(&netlink.Ndmsg{}).Len():])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range attrs {
+		if a.Attr.Type == netlink.NDA_PROTOCOL && len(a.Value) == 1 {
+			return a.Value[0]
+		}
+	}
+	return 0
+}
+
+// The keeper's managed entries carry protocol 240 and those of the BUM flood
+// slots 241. A carrier re-probe of an entry leaves its protocol, whoever
+// made it.
+func TestNeighProtocolTags(t *testing.T) {
+	h := newXDPTestHelper(t)
+	e := newEncapNeighEnv(t)
+	src, _ := ParseIPv6("fc00:e01::1")
+	segs, n, _ := ParseSegments([]string{"fc00:e00::1"})
+	h.createHeadendEntry("10.90.0.0/24", src, [16]byte{}, segs, n, true)
+	k := NewEncapNeighKeeper(h.mapOps, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if p := neighProtocolOf(t, e.uplink, e.gw1); p != neighProtocol {
+		t.Errorf("the keeper's entry has protocol %d, want %d", p, neighProtocol)
+	}
+	if err := KeepNeighResolved(uint32(e.uplink), e.gw2); err != nil {
+		t.Fatal(err)
+	}
+	if p := neighProtocolOf(t, e.uplink, e.gw2); p != bumNeighProtocol {
+		t.Errorf("the BUM slots' entry has protocol %d, want %d", p, bumNeighProtocol)
+	}
+	if err := setNeighManaged(uint32(e.uplink), e.gw2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if p := neighProtocolOf(t, e.uplink, e.gw2); p != bumNeighProtocol {
+		t.Errorf("after a mark that names no protocol the entry has protocol %d, want %d", p, bumNeighProtocol)
+	}
+	n2, ok := e.neigh(e.gw2)
+	if !ok || !neighManaged(n2) || n2.Flags&netlink.NTF_EXT_LEARNED == 0 {
+		t.Errorf("the BUM slots' entry %+v is not managed and extern_learn", n2)
+	}
+}
+
 // ===== Unprivileged: the keeper's logic with fakes =====
+
+// A next hop the keeper makes managed gets its protocol; a carrier re-probe
+// of an entry someone else made managed names none, so the entry keeps its
+// own.
+func TestEncapNeighKeeperMarksWithItsProtocol(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")}
+	bum := neighKey(2, net.ParseIP("fe80::2"))
+	nt := &fakeNeighTable{
+		entries: map[string]netlink.Neigh{bum: {LinkIndex: 2, IP: net.ParseIP("fe80::2"), State: netlink.NUD_FAILED,
+			Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED}},
+		protos: map[string]uint8{bum: bumNeighProtocol},
+	}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	k.carrierUp(2)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(nt.sets, bum) {
+		t.Fatalf("marked %v, want the failed BUM entry re-probed", nt.sets)
+	}
+	if got := nt.protos; got["2/fe80::1"] != neighProtocol || got[bum] != bumNeighProtocol {
+		t.Errorf("protocols %v, want the keeper's entry %d and the BUM entry still %d", got, neighProtocol, bumNeighProtocol)
+	}
+}
 
 type fakeNeighTable struct {
 	entries map[string]netlink.Neigh // "ifindex/ip"
+	protos  map[string]uint8         // NDA_PROTOCOL, kept when a mark names none
 	lists   int
 	sets    []string
 }
@@ -447,10 +534,16 @@ func (f *fakeNeighTable) ops() neighOps {
 			}
 			return out, nil
 		},
-		setManaged: func(ifindex uint32, ip net.IP) error {
+		setManaged: func(ifindex uint32, ip net.IP, proto uint8) error {
 			key := neighKey(ifindex, ip)
 			f.sets = append(f.sets, key)
 			f.entries[key] = netlink.Neigh{LinkIndex: int(ifindex), IP: ip, FlagsExt: netlink.NTF_EXT_MANAGED, Flags: netlink.NTF_EXT_LEARNED}
+			if proto != 0 {
+				if f.protos == nil {
+					f.protos = map[string]uint8{}
+				}
+				f.protos[key] = proto
+			}
 			return nil
 		},
 	}

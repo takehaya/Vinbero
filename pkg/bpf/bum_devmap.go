@@ -106,7 +106,8 @@ type UplinkResolver func(q UplinkQuery) (BumUplink, error)
 // unresolved next hop to the kernel the way the main program's XDP_PASS
 // does, so without this a peer that only gets BUM would wait for other
 // traffic to resolve its uplink's next hop. Static entries (permanent,
-// noarp) and managed ones are left as they are.
+// noarp) and managed ones are left as they are. The entry carries
+// bumNeighProtocol.
 func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 	family := netlink.FAMILY_V6
 	if ip.To4() != nil {
@@ -125,10 +126,7 @@ func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 		}
 		break
 	}
-	if err := netlink.NeighSet(&netlink.Neigh{
-		LinkIndex: int(ifindex), Family: family, IP: ip,
-		State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
-	}); err != nil {
+	if err := setNeighManaged(ifindex, ip, bumNeighProtocol); err != nil {
 		return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, err)
 	}
 	return nil
