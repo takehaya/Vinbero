@@ -1106,8 +1106,10 @@ func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, boo
 	if r.Dst == nil {
 		return netip.Prefix{}, false
 	}
+	// An IPv6 route within ::ffff:0:0/96 (IPv4-mapped) gets an IPv4 address
+	// with its IPv6 length, which is no valid prefix: no family carries it.
 	p, ok := fib.IPNetToPrefix(r.Dst)
-	if !ok || inSkippedPrefix(p) {
+	if !ok || !p.IsValid() || inSkippedPrefix(p) {
 		return netip.Prefix{}, false
 	}
 	return p, true

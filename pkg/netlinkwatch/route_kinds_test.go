@@ -43,6 +43,8 @@ var routeKinds = []routeKind{
 	{name: "IPv4 link-local subnet", proto: unix.RTPROT_KERNEL, typ: unix.RTN_UNICAST, cidr: "169.254.0.0/16"},
 	{name: "static unicast IPv4 multicast prefix", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "224.0.0.0/4"},
 	{name: "static unicast IPv6 multicast prefix", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "ff02::/16"},
+	{name: "IPv4-mapped IPv6 prefix", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "::ffff:10.0.0.0/120"},
+	{name: "IPv4-mapped IPv6 link-local address", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "::ffff:169.254.1.1/128"},
 }
 
 func (k routeKind) route(t *testing.T) netlink.Route {
