@@ -38,9 +38,6 @@ RECORD_MIN_SECONDS = 1.0
 # go test -list also prints benchmarks, which -run does not run.
 _RUNNABLE = re.compile(r"(Test|Example|Fuzz)\w*")
 _LISTED = re.compile(r"(Test|Benchmark|Example|Fuzz)\w*")
-# The line go test prints after a package: "ok  <pkg> 0.01s" or
-# "?   <pkg> [no test files]".
-_SUMMARY = re.compile(r"(?:ok|\?)\s")
 # A go test -v line, optionally behind the "<job>\t<step>\t<timestamp> " of
 # a GitHub Actions log. Subtests are indented and do not match.
 _LOG_PREFIX = r"^(?:.*\t)?(?:\d{4}-\d\d-\d\dT\S+Z )?"
@@ -48,17 +45,21 @@ _RESULT = re.compile(_LOG_PREFIX + r"--- (?:PASS|FAIL|SKIP): (\w+) \(([\d.]+)s\)
 _PACKAGE_END = re.compile(_LOG_PREFIX + r"(?:ok|FAIL)\s+(\S+)\s+[\d.]+s")
 
 
-def parse_list(output):
-    """Return the runnable test names in go test -list output."""
+def parse_list(output, package):
+    """Return the runnable test names in go test -list output for package.
+
+    Its summary line starts with "ok" or "?", or, for a package without
+    tests listed with coverage, with the import path itself.
+    """
     names = []
     for line in output.splitlines():
-        line = line.strip()
-        if not line or _SUMMARY.match(line):
+        fields = line.split()
+        if not fields or fields[0] in ("ok", "?", package):
             continue
-        if not _LISTED.fullmatch(line):
-            raise ValueError(f"unexpected line in go test -list output: {line!r}")
-        if _RUNNABLE.fullmatch(line):
-            names.append(line)
+        if not _LISTED.fullmatch(line.strip()):
+            raise ValueError(f"unexpected line in go test -list output of {package}: {line!r}")
+        if _RUNNABLE.fullmatch(line.strip()):
+            names.append(line.strip())
     return names
 
 
@@ -156,7 +157,7 @@ def list_tests(command, package):
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout + proc.stderr)
         raise SystemExit(f"listing the tests of {package} failed")
-    return [(package, name) for name in parse_list(proc.stdout)]
+    return [(package, name) for name in parse_list(proc.stdout, package)]
 
 
 def cmd_run(args):

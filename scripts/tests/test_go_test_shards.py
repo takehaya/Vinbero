@@ -99,14 +99,19 @@ class TestRunPatterns(unittest.TestCase):
 class TestParseList(unittest.TestCase):
     def test_keeps_runnable_names_and_drops_benchmarks(self):
         out = "TestA\nExampleB\nFuzzC\nBenchmarkD\nok  \texample.com/m/a\t0.015s\n"
-        self.assertEqual(shards.parse_list(out), ["TestA", "ExampleB", "FuzzC"])
+        self.assertEqual(shards.parse_list(out, PKG_A), ["TestA", "ExampleB", "FuzzC"])
 
     def test_a_package_without_tests(self):
-        self.assertEqual(shards.parse_list("?   \texample.com/m/c\t[no test files]\n"), [])
+        self.assertEqual(shards.parse_list("?   \texample.com/m/a\t[no test files]\n", PKG_A), [])
+        # With -cover or -covermode, go test reports the package's coverage
+        # instead.
+        self.assertEqual(shards.parse_list("\texample.com/m/a\t\tcoverage: 0.0% of statements\n", PKG_A), [])
 
     def test_an_unexpected_line_fails_instead_of_dropping_a_test(self):
-        with self.assertRaises(ValueError):
-            shards.parse_list("TestA\nsome log line\nok  \texample.com/m/a\t0.015s\n")
+        for out in ("TestA\nsome log line\nok  \texample.com/m/a\t0.015s\n",
+                    "\texample.com/m/b\t\tcoverage: 0.0% of statements\n"):
+            with self.assertRaises(ValueError, msg=out):
+                shards.parse_list(out, PKG_A)
 
 
 class TestWithoutExec(unittest.TestCase):
