@@ -1,6 +1,7 @@
 package netlinkwatch
 
 import (
+	"encoding/binary"
 	"maps"
 	"net"
 	"net/netip"
@@ -523,4 +524,50 @@ func TestNilPrimarySinkStillDeliversToAddedSink(t *testing.T) {
 	if len(extra.calls) != 1 {
 		t.Errorf("BGP-protocol route leaked to sink: got %d calls, want 1", len(extra.calls))
 	}
+}
+
+// Rechecking many removals, some of the same prefix, takes time in
+// proportion to their number: a removal burst gathered while the gate waits
+// can hold a whole table.
+func TestRecheckOfManyRemovalsIsNotQuadratic(t *testing.T) {
+	const n = 50000
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay = 0
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) { return nil, nil }
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	routes := make([]netlink.Route, n)
+	for i := range n {
+		ip := make(net.IP, 4)
+		binary.BigEndian.PutUint32(ip, uint32(10<<24+i<<8))
+		routes[i] = newRoute(100, unix.RTPROT_STATIC, &net.IPNet{IP: ip, Mask: net.CIDRMask(24, 32)})
+		w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: routes[i]})
+	}
+	start := time.Now()
+	for range 2 {
+		for _, r := range routes {
+			w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: r})
+		}
+	}
+	if err := w.recheckRemoved(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("noting and rechecking %d removals took %v", 2*n, took)
+	}
+	if got := countRemoved(sink.calls); got != n {
+		t.Fatalf("delivered %d removals, want %d", got, n)
+	}
+}
+
+func countRemoved(calls []sinkCall) int {
+	n := 0
+	for _, c := range calls {
+		if !c.added {
+			n++
+		}
+	}
+	return n
 }

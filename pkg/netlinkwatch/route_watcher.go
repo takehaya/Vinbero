@@ -1,6 +1,7 @@
 package netlinkwatch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -68,6 +69,9 @@ type RouteWatcher struct {
 	// the last recheckRemoved, under the registration the event was read
 	// under. Only the goroutine that follows the subscription touches it.
 	removed map[uint32]*removedRoutes
+	// removals numbers the RTM_DELROUTEs noted in removed. Only the
+	// goroutine that follows the subscription touches it.
+	removals uint64
 	// subscribe opens the route event stream; routeList / routeListFamily
 	// list a table (tests replace them).
 	subscribe       func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, options netlink.RouteSubscribeOptions) error
@@ -124,8 +128,15 @@ type RouteWatcher struct {
 type removedRoutes struct {
 	reg      tableReg
 	prefixes map[netip.Prefix]struct{}
-	order    []netip.Prefix // prefixes in the order of their last removal
+	last     map[netip.Prefix]uint64 // the number of each prefix's last removal
 	oifs     map[int]struct{}
+}
+
+// order returns the prefixes in the order of their last removal.
+func (r *removedRoutes) order() []netip.Prefix {
+	out := slices.Collect(maps.Keys(r.prefixes))
+	slices.SortFunc(out, func(a, b netip.Prefix) int { return cmp.Compare(r.last[a], r.last[b]) })
+	return out
 }
 
 // routeSinkEntry is one registered sink and the id its removal is keyed by.
@@ -557,7 +568,7 @@ func (w *RouteWatcher) recheckRemoved() error {
 	var errs []error
 	for table, r := range removed {
 		reg := r.reg
-		reg.mode, reg.only, reg.order = syncRecheck, r.prefixes, r.order
+		reg.mode, reg.only, reg.order = syncRecheck, r.prefixes, r.order()
 		if err := w.syncOneTable(table, reg); err != nil {
 			errs = append(errs, err)
 			continue
@@ -791,12 +802,17 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 // SID of a claimed VRF again on each. A prefix only the first listing held
 // stays as it is.
 func (w *RouteWatcher) redeliverRechecked(table uint32, r tableReg, latest, present map[netip.Prefix]map[int]struct{}, gone []netip.Prefix) {
+	removedNow := make(map[netip.Prefix]struct{}, len(gone))
+	for _, p := range gone {
+		removedNow[p] = struct{}{}
+	}
 	for _, p := range r.order {
 		if oifs, ok := latest[p]; ok {
 			w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
 			continue
 		}
-		if _, ok := present[p]; !ok && !slices.Contains(gone, p) {
+		_, removed := removedNow[p]
+		if _, ok := present[p]; !ok && !removed {
 			w.sendRouteAs(table, r.gen, p, false, nil)
 		}
 	}
@@ -955,6 +971,7 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 		e = &removedRoutes{
 			reg:      tableReg{protos: protos, gen: gen, family: family},
 			prefixes: map[netip.Prefix]struct{}{},
+			last:     map[netip.Prefix]uint64{},
 			oifs:     map[int]struct{}{},
 		}
 		w.removed[table] = e
@@ -962,11 +979,9 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 	if e.reg.family != family {
 		e.reg.family = unix.AF_UNSPEC
 	}
-	if _, seen := e.prefixes[prefix]; seen {
-		e.order = slices.DeleteFunc(e.order, func(p netip.Prefix) bool { return p == prefix })
-	}
+	w.removals++
 	e.prefixes[prefix] = struct{}{}
-	e.order = append(e.order, prefix)
+	e.last[prefix] = w.removals
 	for _, oif := range routeOifs(r) {
 		e.oifs[oif] = struct{}{}
 	}
