@@ -175,7 +175,7 @@ func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
 		return r
 	}
 	deleted := route(unix.RTPROT_STATIC, 100)
-	twoListings, oneListing := []int{unix.AF_INET, unix.AF_INET}, []int{unix.AF_INET}
+	twoListings, oneListing := []int{unix.AF_INET, unix.AF_UNSPEC}, []int{unix.AF_INET}
 	cases := []struct {
 		name     string
 		left     []netlink.Route
@@ -341,6 +341,39 @@ func TestSyncRemovesOnlyWhatTwoListingsMiss(t *testing.T) {
 	}
 	if w.Holds(100, netip.MustParsePrefix("10.0.1.0/24")) {
 		t.Fatalf("a prefix two listings missed was kept: %+v", sink.calls)
+	}
+}
+
+// A one-family dump whose first route does not fit the kernel's first
+// buffer ends with no route and no error; the listing that confirms a
+// removal reads both families, which fails then, and the prefix is kept.
+func TestSyncKeepsAPrefixWhenOnlyTheOneFamilyDumpMissesIt(t *testing.T) {
+	a := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.0.0/24"))
+	empty := false
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.routeListFamily = func(family int, _ uint32) ([]netlink.Route, error) {
+		switch {
+		case !empty:
+			return []netlink.Route{a}, nil
+		case family == unix.AF_UNSPEC:
+			return nil, unix.EMSGSIZE
+		default:
+			return nil, nil
+		}
+	}
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.resync(); err != nil {
+		t.Fatal(err)
+	}
+	empty = true
+	if err := w.pruneGone(); err == nil {
+		t.Fatal("the prune succeeded although its confirming listing failed")
+	}
+	if !w.Holds(100, netip.MustParsePrefix("10.0.0.0/24")) {
+		t.Fatalf("a prefix only the one-family dump missed was removed: %+v", sink.calls)
 	}
 }
 

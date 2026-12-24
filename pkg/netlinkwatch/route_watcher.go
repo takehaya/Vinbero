@@ -726,17 +726,20 @@ func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, 
 // not hold, then the adds r.mode asks for. A dump of a table that changes
 // while it is read can skip a route (an IPv4 dump resumes within a trie leaf
 // by position), so a prefix is removed only when a second listing misses it
-// too. The adds come from the last listing: a route gone by then, or
+// too. The second listing reads both address families: when the first
+// route of a one-family dump does not fit the kernel's first buffer, the
+// dump ends with no route and no error, while a dump of both families
+// fails then. The adds come from the last listing: a route gone by then, or
 // replaced by one of a protocol not redistributed, which sends no event the
 // watcher acts on, is not added.
 func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
-	present, err := w.listPresent(table, r)
+	present, err := w.listPresent(table, r, r.family)
 	if err != nil {
 		return err
 	}
 	latest := present
 	if w.missingAny(table, r, present) {
-		if latest, err = w.listPresent(table, r); err != nil {
+		if latest, err = w.listPresent(table, r, unix.AF_UNSPEC); err != nil {
 			return err
 		}
 		present = unionPresent(present, latest)
@@ -787,10 +790,11 @@ func unionPresent(a, b map[netip.Prefix]map[int]struct{}) map[netip.Prefix]map[i
 	return out
 }
 
-// listPresent lists the redistributed prefixes of one table and family,
-// each with the outgoing interface indices of its routes.
-func (w *RouteWatcher) listPresent(table uint32, r tableReg) (map[netip.Prefix]map[int]struct{}, error) {
-	routes, err := w.listTableRoutes(r.family, table)
+// listPresent lists the redistributed prefixes of one table and of r's
+// family, each with the outgoing interface indices of its routes, from a
+// dump of family dump.
+func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int) (map[netip.Prefix]map[int]struct{}, error) {
+	routes, err := w.listTableRoutes(dump, table)
 	if err != nil {
 		return nil, fmt.Errorf("table %d: %w", table, err)
 	}

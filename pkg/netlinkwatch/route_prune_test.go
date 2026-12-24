@@ -113,7 +113,7 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	mu.Lock()
 	got := slices.Clone(calls[base:])
 	mu.Unlock()
-	if want := []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_INET, table: 100}}; !slices.Equal(got, want) {
+	if want := []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_UNSPEC, table: 100}}; !slices.Equal(got, want) {
 		t.Fatalf("the RTM_DELROUTE of a clean Pod DEL dumped %v, want %v", got, want)
 	}
 	lch <- linkDelEvent(10)
@@ -163,9 +163,9 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		mu.Lock()
 		after := slices.Clone(calls[base:])
 		mu.Unlock()
-		// Two: a removal is confirmed by a second listing.
-		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_INET, table: 100}}) {
-			t.Errorf("prune dumps = %v, want two AF_INET dumps of table 100", after)
+		// Two: a removal is confirmed by a second listing, of both families.
+		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+			t.Errorf("prune dumps = %v, want an AF_INET dump of table 100 and a dump of both families", after)
 		}
 	})
 
@@ -210,8 +210,8 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		mu.Lock()
 		after := slices.Clone(calls[base:])
 		mu.Unlock()
-		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 200}, {family: unix.AF_INET, table: 200}}) {
-			t.Errorf("prune dumps = %v, want two AF_INET dumps of table 200", after)
+		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 200}, {family: unix.AF_UNSPEC, table: 200}}) {
+			t.Errorf("prune dumps = %v, want an AF_INET dump of table 200 and a dump of both families", after)
 		}
 	})
 }
@@ -440,9 +440,10 @@ func TestRouteWatcherPendingOverflowAndReconnectFallback(t *testing.T) {
 
 // TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily verifies that in a
 // table holding both IPv4 and IPv6 routes, deleting an IPv4-only link dumps
-// only AF_INET without withdrawing the IPv6 route, deleting an IPv6-only link
-// dumps only AF_INET6 without withdrawing IPv4, and a shared link dumps
-// AF_UNSPEC.
+// AF_INET without withdrawing the IPv6 route, deleting an IPv6-only link
+// dumps AF_INET6 without withdrawing IPv4, and a shared link dumps
+// AF_UNSPEC. The listing that confirms a removal dumps AF_UNSPEC each time
+// and still withdraws only in the affected family.
 func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	shortResubscribe(t)
 	v4Route := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.6.0.1/32"), 60)
@@ -492,9 +493,9 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls := slices.Clone(calls[base:])
 	mu.Unlock()
-	// Two: a removal is confirmed by a second listing.
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_INET, table: 100}}) {
-		t.Fatalf("v4-only link deletion dumped %v, want [AF_INET/100] twice", gotCalls)
+	// Two: a removal is confirmed by a second listing, of both families.
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+		t.Fatalf("v4-only link deletion dumped %v, want AF_INET/100, then AF_UNSPEC/100", gotCalls)
 	}
 	delV6 := sinkCall{table: 100, prefix: netip.MustParsePrefix("2001:db8:6::1/128"), added: false}
 	if slices.Contains(sink.get(), delV6) {
@@ -511,8 +512,8 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls = slices.Clone(calls[base:])
 	mu.Unlock()
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET6, table: 100}, {family: unix.AF_INET6, table: 100}}) {
-		t.Fatalf("v6-only link deletion dumped %v, want [AF_INET6/100] twice", gotCalls)
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET6, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+		t.Fatalf("v6-only link deletion dumped %v, want AF_INET6/100, then AF_UNSPEC/100", gotCalls)
 	}
 	delV4Shared := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.6.0.2/32"), added: false}
 	if slices.Contains(sink.get(), delV4Shared) {

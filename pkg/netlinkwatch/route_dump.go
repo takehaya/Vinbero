@@ -25,6 +25,13 @@ import (
 // kernel does not have fails with ENOENT. If the error is
 // netlink.ErrDumpInterrupted, the routes may be incomplete.
 func dumpTableRoutes(family int, table uint32) ([]netlink.Route, error) {
+	return dumpTable(family, table, true)
+}
+
+// dumpTable is dumpTableRoutes, with the socket primed (primeReceive) or
+// not; a test reads with a socket that is not, as the kernel does when it
+// cannot allocate the larger buffer.
+func dumpTable(family int, table uint32, prime bool) ([]netlink.Route, error) {
 	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
 		return nil, fmt.Errorf("open a route socket: %w", err)
@@ -32,7 +39,9 @@ func dumpTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 	defer s.Close()
 	_ = unix.SetsockoptInt(s.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
 	sockets := map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: s}}
-	primeReceive(sockets)
+	if prime {
+		primeReceive(sockets)
+	}
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
 	req.Sockets = sockets
 	msg := &nl.RtMsg{}

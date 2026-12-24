@@ -129,4 +129,14 @@ func TestDumpTableRoutesReadsALargeFirstRoute_Kernel(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("dumpTableRoutes read %d routes, want 2: %v", len(got), routeKeys(got))
 	}
+	// Where the kernel cannot allocate the larger buffer, it uses the one of
+	// a socket that never received: a dump of one family then ends with no
+	// route and no error, and a dump of both families fails, which is why a
+	// removal is confirmed by one.
+	if got, err := dumpTable(unix.AF_INET, 100, false); err != nil || len(got) != 0 {
+		t.Logf("an IPv4 dump with the small first buffer read %d routes, err %v; the kernel no longer ends it empty", len(got), err)
+	}
+	if got, err := dumpTable(unix.AF_UNSPEC, 100, false); err == nil {
+		t.Fatalf("a dump of both families with the small first buffer read %d routes without an error", len(got))
+	}
 }
