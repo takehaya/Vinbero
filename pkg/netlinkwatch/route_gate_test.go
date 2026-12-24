@@ -301,26 +301,48 @@ func removalOrder(calls []sinkCall) []netip.Prefix {
 	return out
 }
 
+// heldBehindAPass sends the removal of route first, holds the pass it
+// starts in its listing for hold, and meanwhile queues the updates of then
+// and the add of route 40 behind it: the watcher receives them as soon as
+// that pass ends, so a removal among them waits for the gate (four times as
+// long as the pass took), and the delivery of 40 holds the watcher until
+// the returned func is called (on every exit of the test, too).
+func heldBehindAPass(t *testing.T, w *RouteWatcher, g *gatedTable, ch chan<- netlink.RouteUpdate, first int, hold time.Duration, then ...netlink.RouteUpdate) (release func()) {
+	t.Helper()
+	block := &blockSink{prefix: gatedPrefix(40), blocked: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	release = func() { once.Do(func() { close(block.release) }) }
+	t.Cleanup(release)
+	w.AddSink(block)
+	holdListing := g.holdNext()
+	ch <- g.del(first)
+	<-g.held
+	for _, u := range then {
+		ch <- u
+	}
+	ch <- g.add(40)
+	time.Sleep(hold)
+	holdListing()
+	<-block.blocked
+	return release
+}
+
 // Removals the gate holds are delivered, in the order of their events,
 // before a table listing the gate does not hold, which would deliver them in
 // no order (a max_prefixes refill would advertise a prefix already gone).
 func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 	rsubs := &fakeRouteSubs{}
-	w, sink, g := gatedWatch(t, 32, 100*time.Millisecond, rsubs.subscribe)
+	w, sink, g := gatedWatch(t, 32, 20*time.Millisecond, rsubs.subscribe)
 	defer stopFakes(w, rsubs, &fakeLinkSubs{})
 	ch, _ := rsubs.last()
-	ch <- g.del(31)
-	eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
-	// The gate now holds the next pass for about 800 ms.
 	var want []netip.Prefix
+	var removals []netlink.RouteUpdate
 	for i := 30; i >= 0; i-- {
-		ch <- g.del(i)
+		removals = append(removals, g.del(i))
 		want = append(want, gatedPrefix(i))
 	}
-	// Once the route added after them is delivered, the watcher has noted
-	// them all.
-	ch <- g.add(40)
-	waitCall(t, sink, gatedPrefix(40).String(), true)
+	// The gate holds them for more than a second.
+	release := heldBehindAPass(t, w, g, ch, 31, 300*time.Millisecond, removals...)
 	if got := removalOrder(sink.get()); len(got) != 1 {
 		t.Fatalf("the gate did not hold the removals: %v", got)
 	}
@@ -328,6 +350,7 @@ func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 	if err := w.SyncTable(100); err != nil {
 		t.Fatal(err)
 	}
+	release()
 	eventually(t, "every removal", func() bool { return len(removalOrder(sink.get())) >= 32 })
 	if got := removalOrder(sink.get())[1:]; !slices.Equal(got, want) {
 		t.Fatalf("removals delivered in the order %v, want the events' %v", got, want)
@@ -339,6 +362,27 @@ func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 	if got := g.listed()[before:]; !slices.Equal(got, want2) {
 		t.Fatalf("listings %v after SyncTable, want %v", got, want2)
 	}
+}
+
+// A SyncTable signal whose request an earlier listing took does not make a
+// removal the gate holds go early.
+func TestAStaleSyncTableSignalDoesNotPassTheGate(t *testing.T) {
+	rsubs := &fakeRouteSubs{}
+	w, _, g := gatedWatch(t, 3, 20*time.Millisecond, rsubs.subscribe)
+	defer stopFakes(w, rsubs, &fakeLinkSubs{})
+	ch, _ := rsubs.last()
+	// The gate holds the removal of 1 for more than a second.
+	release := heldBehindAPass(t, w, g, ch, 2, 300*time.Millisecond, g.del(1))
+	select {
+	case w.syncKick <- struct{}{}:
+	default:
+	}
+	release()
+	time.Sleep(300 * time.Millisecond)
+	if !w.Holds(100, gatedPrefix(1)) {
+		t.Fatal("a stale SyncTable signal ran the pass the gate held")
+	}
+	eventually(t, "the removal the gate held", func() bool { return !w.Holds(100, gatedPrefix(1)) })
 }
 
 // A removal the gate holds is delivered when the route subscription ends,
@@ -386,17 +430,21 @@ func TestAPruneAskedForIsNotHeldByAResubscription(t *testing.T) {
 	}
 }
 
-// blockSink blocks the delivery of one added prefix until released.
+// blockSink blocks the first delivery of one added prefix until released;
+// later ones (a listing delivers it as added again) pass.
 type blockSink struct {
 	prefix  netip.Prefix
 	blocked chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (b *blockSink) OnRoute(_ uint32, p netip.Prefix, added bool) {
 	if added && p == b.prefix {
-		b.blocked <- struct{}{}
-		<-b.release
+		b.once.Do(func() {
+			b.blocked <- struct{}{}
+			<-b.release
+		})
 	}
 }
 
@@ -410,26 +458,11 @@ func TestAPruneAskedForGoesWithThePassTheGateLetsThrough(t *testing.T) {
 			rsubs := &fakeRouteSubs{}
 			w, sink, g := gatedWatch(t, 4, 20*time.Millisecond, rsubs.subscribe)
 			defer stopFakes(w, rsubs, &fakeLinkSubs{})
-			block := &blockSink{prefix: gatedPrefix(40), blocked: make(chan struct{}), release: make(chan struct{})}
-			var releaseOnce sync.Once
-			release := func() { releaseOnce.Do(func() { close(block.release) }) }
-			defer release() // before stopFakes, which waits for the watcher
-			w.AddSink(block)
 			ch, _ := rsubs.last()
-			// The pass of a first removal is held in its listing while the
-			// second removal and an add queue behind it: the watcher
-			// receives them as soon as that pass ends, so the second waits
-			// for the gate, about four times as long as the pass took, and
-			// the add holds the watcher in its delivery.
-			holdListing := g.holdNext()
 			start := time.Now()
-			ch <- g.del(3)
-			<-g.held
-			ch <- g.del(2)
-			ch <- g.add(40)
-			time.Sleep(50 * time.Millisecond)
-			holdListing()
-			<-block.blocked
+			// The gate holds the removal of 2 for about four times as long
+			// as the pass of 3 took.
+			release := heldBehindAPass(t, w, g, ch, 3, 200*time.Millisecond, g.del(2))
 			took := time.Since(start)
 			if got := removalOrder(sink.get()); len(got) != 1 {
 				t.Fatalf("the gate did not hold the second removal: %v", got)
@@ -445,7 +478,7 @@ func TestAPruneAskedForGoesWithThePassTheGateLetsThrough(t *testing.T) {
 			eventually(t, "the removal that waited", func() bool { return !w.Holds(100, gatedPrefix(2)) })
 			removed := time.Now()
 			eventually(t, "the prune", func() bool { return !w.Holds(100, gatedPrefix(1)) })
-			if d := time.Since(removed); d > time.Second {
+			if d := time.Since(removed); d > 1400*time.Millisecond {
 				t.Fatalf("the prune came %v after the removal it waited with", d)
 			}
 		})

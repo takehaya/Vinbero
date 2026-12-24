@@ -505,6 +505,11 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			}
 			again = w.resyncOnce(listing)
 		case <-w.syncKick:
+			// A signal left by a request an earlier listing took asks
+			// for nothing.
+			if !w.syncWaiting() {
+				break
+			}
 			// A failed listing is retried as a resync, which lists every
 			// table with its adds. One already waiting covers this table
 			// too: it keeps its time, so failures that keep coming do not
@@ -1186,6 +1191,14 @@ func (w *RouteWatcher) SyncTable(table uint32) error {
 	default:
 	}
 	return nil
+}
+
+// syncWaiting reports whether SyncTable asked for a listing that is not
+// done yet.
+func (w *RouteWatcher) syncWaiting() bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return len(w.syncPending) > 0
 }
 
 // syncRequested lists the tables SyncTable asked for that are still
