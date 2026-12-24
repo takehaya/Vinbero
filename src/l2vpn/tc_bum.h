@@ -71,11 +71,13 @@ static __always_inline bool tc_proto_is_vlan(__u32 proto)
 // Take a copy's VLAN tags out of skb->vlan_tci, so the outer SRv6 packet
 // leaves untagged, and keep them for the inner frame. Before tc the stack
 // moves the outer tag out of the packet into skb->vlan_tci (after generic
-// and native XDP alike). bpf_skb_vlan_pop clears it and then moves the next
-// tag, the inner tag of a QinQ frame, out of the packet in the same way, so
-// that one is kept and popped as well. Each tag keeps its TPID and TCI
-// (priority and DEI too), as the XDP paths carry the frame. That includes a
-// priority tag (VID 0), which XDP reads as the untagged circuit's frame.
+// and native XDP alike), unless the NIC already took it off before XDP (RX
+// VLAN offload). bpf_skb_vlan_pop clears it and then moves the next tag,
+// the inner tag of a QinQ frame, out of the packet in the same way, so that
+// one is kept and popped as well. Each tag keeps its TPID and TCI (priority
+// and DEI too), as the XDP paths carry the frame. That includes a priority
+// tag (VID 0), which XDP reads as the untagged circuit's frame, and a tag
+// the NIC took off, which XDP did not see.
 //
 // When nothing is in skb->vlan_tci, the frame still has its tags in the
 // packet, where they stay, or has none, and then the circuit's tag is

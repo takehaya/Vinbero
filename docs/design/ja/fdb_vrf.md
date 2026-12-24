@@ -77,7 +77,7 @@ BUMトラフィックはTC BPFのclone-to-selfパターンで対向PEに転送�
 2. TC Mode 1がメタデータを読み取り、bd_peer_mapの各PEに対してclone_redirectで自分に再投入する
 3. TC Mode 2 が個別の clone に SRv6 ヘッダを付与し、フレームの VLAN tag を inner frame に書き戻して redirect する
 
-tag を書き戻すのは、kernel が tc より前に、外側の VLAN tag をパケットデータから `skb->vlan_tci` に移すためです。generic XDP でも native XDP でも同じです。この tag を `bpf_skb_vlan_pop` で外すと、次の tag (QinQ フレームの内側の tag) が同じように `skb->vlan_tci` に移ります。そこに残った tag は SRv6 パケットに付いて送信されるので、TC Mode 2 はこの tag も外します。inner frame には、外した tag を TPID と TCI (priority を含む) のまま戻します。xdp モードと既知 unicast がフレームを運ぶときと同じ形です。untagged の回線のフレームに付いた priority tag (VID 0) も戻します。tag が 3 つ以上あるフレームはコピーしません。
+tag を書き戻すのは、kernel が tc より前に、外側の VLAN tag をパケットデータから `skb->vlan_tci` に移すためです。generic XDP でも native XDP でも同じです。この tag を `bpf_skb_vlan_pop` で外すと、次の tag (QinQ フレームの内側の tag) が同じように `skb->vlan_tci` に移ります。そこに残った tag は SRv6 パケットに付いて送信されるので、TC Mode 2 はこの tag も外します。inner frame には、外した tag を TPID と TCI (priority を含む) のまま戻します。xdp モードと既知 unicast がフレームを運ぶときと同じ形です。untagged の回線のフレームに付いた priority tag (VID 0) も戻します。NIC が XDP より前に外した tag (RX VLAN offload) も `skb->vlan_tci` に入っています。XDP はこの tag を見ていませんが、これも同じように戻します。tag が 3 つ以上あるフレームはコピーしません。
 
 ### Port VLAN
 

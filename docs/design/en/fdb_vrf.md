@@ -77,7 +77,7 @@ Processing goes like this.
 2. TC Mode 1 reads the metadata and, for each PE in bd_peer_map, re-injects the packet into itself with clone_redirect
 3. TC Mode 2 adds the SRv6 header to each clone, writes the frame's VLAN tags back into the inner frame, and redirects it
 
-The tags have to be written back because, before tc, the kernel moves the outer VLAN tag out of the packet data into `skb->vlan_tci`, after generic and native XDP alike. When `bpf_skb_vlan_pop` removes it, the next tag, the inner tag of a QinQ frame, moves into `skb->vlan_tci` the same way. A tag left there would go out on the SRv6 packet, so TC Mode 2 removes that one too. The inner frame gets the tags back with their TPID and TCI, priority included, which is how xdp mode and known unicast carry the frame. This includes a priority tag (VID 0) on a frame of an untagged circuit. A frame with more than two tags is not copied.
+The tags have to be written back because, before tc, the kernel moves the outer VLAN tag out of the packet data into `skb->vlan_tci`, after generic and native XDP alike. When `bpf_skb_vlan_pop` removes it, the next tag, the inner tag of a QinQ frame, moves into `skb->vlan_tci` the same way. A tag left there would go out on the SRv6 packet, so TC Mode 2 removes that one too. The inner frame gets the tags back with their TPID and TCI, priority included, which is how xdp mode and known unicast carry the frame. This includes a priority tag (VID 0) on a frame of an untagged circuit. A tag that the NIC removed before XDP (RX VLAN offload) is in `skb->vlan_tci` too and is written back the same way, although XDP did not see it. A frame with more than two tags is not copied.
 
 ### Port VLAN
 
