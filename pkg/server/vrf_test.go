@@ -1419,6 +1419,56 @@ func TestVrfServer_BridgeAttachFiresEvpnReplay(t *testing.T) {
 	}
 }
 
+// VrfBridgeDetach asks for a replay of the EVPN loc-rib, after the facet is
+// gone, when the VRF's binding imports EVPN RTs: the routes installed into
+// the bridge domain resolved through the facet, and the import filter does
+// not change. Without such a binding nothing was installed through it.
+func TestVrfServer_BridgeDetachRequestsEvpnReplay(t *testing.T) {
+	detach := func(t *testing.T, b *vrfbgp.Binding) [][]bgp.Family {
+		t.Helper()
+		events := []string{}
+		bindings := &fakeBindings{bindings: map[string]vrfbgp.Binding{}}
+		mgr := vrf.NewManager()
+		s := NewVrfServer(mgr, &fakeProgrammer{}, &fakeVrfDeviceOps{}, &fakeSidTable{}, bindings,
+			&fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 42}, events: &events},
+			&fakeFdbRegistrar{events: &events}, nil, nil, &sync.Mutex{}, nil)
+		s.resolve = fakeResolver
+		var requests [][]bgp.Family
+		s.SetReplayRequest(func(families []bgp.Family) {
+			if v, ok := mgr.Get("evi-100"); ok && v.Bridge != nil {
+				t.Error("replay requested while the facet is still attached")
+			}
+			requests = append(requests, families)
+		})
+		if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+			VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+		})); err != nil {
+			t.Fatalf("VrfBridgeAttach: %v", err)
+		}
+		if b != nil {
+			bindings.bindings["evi-100"] = *b
+		}
+		if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+			t.Fatalf("VrfBridgeDetach: %v", err)
+		}
+		return requests
+	}
+	binding := func(dir vrfbgp.Direction) *vrfbgp.Binding {
+		return &vrfbgp.Binding{VRFName: "evi-100", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: dir}}},
+		}}
+	}
+	if got := detach(t, binding(vrfbgp.DirectionImport)); len(got) != 1 || !slices.Equal(got[0], []bgp.Family{bgp.FamilyEVPN}) {
+		t.Errorf("detach with an EVPN import RT requested %v, want one EVPN replay", got)
+	}
+	if got := detach(t, binding(vrfbgp.DirectionExport)); len(got) != 0 {
+		t.Errorf("detach with an export-only binding requested %v, want none", got)
+	}
+	if got := detach(t, nil); len(got) != 0 {
+		t.Errorf("detach without a binding requested %v, want none", got)
+	}
+}
+
 type fakeVrfStore struct {
 	saved []vrf.State
 	err   error

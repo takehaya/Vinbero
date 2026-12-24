@@ -116,7 +116,8 @@ func (r *Reconciler) Leases() *ownership.Leases { return r.leases }
 func (r *Reconciler) ApplySet(owner bpf.OwnerTag, af Family, desired []Desired, quota int) (Result, error) {
 	unlock := r.lockOwner(owner)
 	defer unlock()
-	return r.applyRecorded(owner, []familySet{{af: af, desired: desired}}, quota)
+	res, _, err := r.applyRecorded(owner, []familySet{{af: af, desired: desired}}, quota)
+	return res, err
 }
 
 // ApplySets replaces both families under one owner lock, reserving all desired
@@ -124,7 +125,8 @@ func (r *Reconciler) ApplySet(owner bpf.OwnerTag, af Family, desired []Desired, 
 func (r *Reconciler) ApplySets(owner bpf.OwnerTag, v4, v6 []Desired, quota int) (Result, error) {
 	unlock := r.lockOwner(owner)
 	defer unlock()
-	return r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
+	res, _, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
+	return res, err
 }
 
 // OwnedCount counts the owner's entries of every VRF, including persistent

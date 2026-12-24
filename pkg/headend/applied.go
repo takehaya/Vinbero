@@ -171,7 +171,7 @@ func (r *Reconciler) heldFor(owner bpf.OwnerTag, now time.Time, every time.Durat
 // after drops the records of the declared families: the apply is not a
 // transaction, so how far it got is known only by reading the maps, which
 // the next apply then does in full.
-func (r *Reconciler) applyRecorded(owner bpf.OwnerTag, sets []familySet, quota int) (Result, error) {
+func (r *Reconciler) applyRecorded(owner bpf.OwnerTag, sets []familySet, quota int) (Result, bool, error) {
 	now, every := r.clock()
 	for i := range sets {
 		if rec := r.record(owner, sets[i].af); rec.fresh(now, every) && rec.entries != nil {
@@ -185,12 +185,12 @@ func (r *Reconciler) applyRecorded(owner bpf.OwnerTag, sets []familySet, quota i
 				r.forget(owner, x.af)
 			}
 		}
-		return res, err
+		return res, touched, err
 	}
 	for i := range sets {
 		r.setRecord(owner, sets[i].af, sets[i].recordAfter(now))
 	}
-	return res, nil
+	return res, false, nil
 }
 
 // recordAfter is the record a successful apply of x leaves: the declared
