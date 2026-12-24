@@ -1,14 +1,18 @@
 package bpf
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
 // newRetrySync is a sync over h whose flood peers leave through up, with a
@@ -178,5 +182,122 @@ func TestBumMemberThatCannotBeAddedFailsTheBuild(t *testing.T) {
 	waitUntil(t, "the failed build was not retried", func() bool { return !s.retryPending() })
 	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != up {
 		t.Errorf("flood slot after the retry on %d, want %d", got, up)
+	}
+}
+
+// A BD whose ingress maps cannot be read cannot know its peers' uplinks: its
+// build fails, so it takes the tc path instead of flooding to its local ACs
+// only, and it is retried.
+func TestBumUnreadableIngressMapFailsTheBuild(t *testing.T) {
+	h := newXDPBumHelper(t)
+	s := newRetrySync(t, h, dummyIfindex(t, "bumi-up"))
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+
+	closed, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: uint32(h.objs.IngressPolicyMap.ValueSize()), MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closed.Close()
+	objs := *h.objs
+	objs.IngressPolicyMap = closed // every read fails
+	s.mu.Lock()
+	s.objs = &objs
+	s.mu.Unlock()
+	if err := s.SyncBD(bumTestBD); err == nil {
+		t.Fatal("a build that cannot read ingress_policy reports no error")
+	}
+	if f, l := devmapKeys(t, h.objs.BumFloodMap), devmapKeys(t, h.objs.BumLocalMap); f != nil || l != nil {
+		t.Fatalf("after the failed build: flood devmap %v, local devmap %v; want none (tc path)", f, l)
+	}
+	if !s.retryPending() {
+		t.Fatal("the failed build is not retried")
+	}
+
+	s.mu.Lock()
+	s.objs = h.objs
+	s.mu.Unlock()
+	startWatch(t, s)
+	waitUntil(t, "the failed build was not retried", func() bool { return !s.retryPending() })
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got == 0 {
+		t.Error("the peer's slot is not in the devmap after the retry")
+	}
+}
+
+// An uplink probe that did not run says nothing about the peer's route: the
+// build fails, so the BD takes the tc path instead of flooding without the
+// peer, and it is retried.
+func TestBumProbeThatDidNotRunFailsTheBuild(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bump-up")
+	var mu sync.Mutex
+	var probeErr error
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if probeErr != nil {
+			return BumUplink{}, probeErr
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	s.retryPoll = 5 * time.Millisecond
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+	createFloodPeer(t, h, 1) // the next build is a new one
+
+	mu.Lock()
+	probeErr = fmt.Errorf("%w: run it: %w", ErrUplinkProbe, unix.ENOMEM)
+	mu.Unlock()
+	if err := s.SyncBD(bumTestBD); !errors.Is(err, ErrUplinkProbe) {
+		t.Fatalf("build: %v, want the probe's failure", err)
+	}
+	if f, l := devmapKeys(t, h.objs.BumFloodMap), devmapKeys(t, h.objs.BumLocalMap); f != nil || l != nil {
+		t.Fatalf("after the failed build: flood devmap %v, local devmap %v; want none (tc path)", f, l)
+	}
+	if !s.retryPending() {
+		t.Fatal("the failed build is not retried")
+	}
+	mu.Lock()
+	probeErr = nil
+	mu.Unlock()
+	startWatch(t, s)
+	waitUntil(t, "the failed build was not retried", func() bool { return !s.retryPending() })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if got := devmapKeys(t, h.objs.BumFloodMap); len(got) != 3 {
+		t.Errorf("flood devmap after the retry: %v, want the AC and both peers' slots", got)
+	}
+}
+
+// A probe that did not run for one AC fails the build, and the next hop
+// another AC's probe found for the same peer is still made managed.
+func TestBumProbeFailureKeepsWhatOtherACsFound(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up, ac2 := dummyIfindex(t, "bumq-up"), dummyIfindex(t, "bumq-ac2")
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(q UplinkQuery) (BumUplink, error) {
+		if q.AC == ac2 {
+			return BumUplink{}, fmt.Errorf("%w: run it: %w", ErrUplinkProbe, unix.ENOMEM)
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	var kept []string
+	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error {
+		kept = append(kept, neighKey(ifindex, ip))
+		return nil
+	})
+	h.bumAC(1)
+	h.bumAC(ac2)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); !errors.Is(err, ErrUplinkProbe) {
+		t.Fatalf("build: %v, want the probe's failure", err)
+	}
+	if want := neighKey(up, net.ParseIP("fd00::1")); !slices.Contains(kept, want) {
+		t.Errorf("next hops kept %v, want %s, which the other AC's probe found", kept, want)
 	}
 }

@@ -424,8 +424,8 @@ func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot, hasIRB bool) s
 
 // resolveUplink returns a peer's uplink. A BD has one devmap, so one uplink
 // per peer, but the FIB lookup runs on the frame's own AC with the AC's
-// ingress VRF (frontDoorVrf; ACs of one device on different VLANs can be in
-// different VRFs): the ACs of a BD agree unless an iif ip rule or a VRF
+// ingress VRF (vrfs, frontDoorVrf; ACs of one device on different VLANs can
+// be in different VRFs): the ACs of a BD agree unless an iif ip rule or a VRF
 // sends one of them to another table.
 // disagree reports such a split, an AC that has no usable route included;
 // one devmap cannot serve that, so the BD takes the tc path, where every
@@ -433,16 +433,13 @@ func unservable(acs []bumAC, ifindexes []uint32, slots []bumSlot, hasIRB bool) s
 // the answers of the other ACs that differ from up: their next hops need
 // resolving too. An AC whose device is gone is passed over, the same as it
 // is in the devmap.
-func (s *BumDevmapSync) resolveUplink(acs []bumAC, peer *HeadendEntry) (up BumUplink, others []BumUplink, disagree bool, err error) {
+func (s *BumDevmapSync) resolveUplink(acs []bumAC, vrfs []uint32, peer *HeadendEntry) (up BumUplink, others []BumUplink, disagree bool, err error) {
 	found := false
+	var probeErr error
 	type query struct{ ifindex, vrf uint32 }
 	asked := map[query]bool{}
-	for _, ac := range acs {
-		vrf, e := s.frontDoorVrf(ac)
-		if e != nil {
-			err, disagree = e, true
-			continue
-		}
+	for i, ac := range acs {
+		vrf := vrfs[i]
 		// The lookup depends on the device and the VRF, not the VLAN: ask
 		// once per pair.
 		if asked[query{ac.ifindex, vrf}] {
@@ -451,6 +448,8 @@ func (s *BumDevmapSync) resolveUplink(acs []bumAC, peer *HeadendEntry) (up BumUp
 		asked[query{ac.ifindex, vrf}] = true
 		got, e := s.uplink(UplinkQuery{AC: ac.ifindex, VrfID: vrf, Src: peer.SrcAddr, Dst: peer.Segments[0]})
 		switch {
+		case errors.Is(e, ErrUplinkProbe):
+			probeErr = e // the other ACs' answers still need their neighbours
 		case errors.Is(e, unix.ENODEV):
 			err = e
 		case e != nil:
@@ -463,6 +462,9 @@ func (s *BumDevmapSync) resolveUplink(acs []bumAC, peer *HeadendEntry) (up BumUp
 		case !got.Nexthop.Equal(up.Nexthop):
 			others = append(others, got)
 		}
+	}
+	if probeErr != nil {
+		return up, others, false, probeErr
 	}
 	if !found {
 		return BumUplink{}, nil, false, err
@@ -541,11 +543,33 @@ func (b *bdBuild) close() {
 	_ = b.local.Close()
 }
 
+// frontDoorVrfs is frontDoorVrf of each of acs. A map it could not read
+// fails the BD's build: without it the peers' uplinks are unknown.
+func (s *BumDevmapSync) frontDoorVrfs(acs []bumAC) ([]uint32, error) {
+	vrfs := make([]uint32, len(acs))
+	for i, ac := range acs {
+		vrf, err := s.frontDoorVrf(ac)
+		if err != nil {
+			return nil, err
+		}
+		vrfs[i] = vrf
+	}
+	return vrfs, nil
+}
+
+// resolveBDSlotsLocked resolves the uplink of each of the BD's flood peers.
+// On an error it returns the slots resolved before it, whose next hops the
+// tc path still needs.
 func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlot, bool, error) {
 	var (
 		slots []bumSlot
 		split bool
 	)
+	vrfs, err := s.frontDoorVrfs(acs)
+	if err != nil {
+		return nil, false, fmt.Errorf("bd %d: %w", bdID, err)
+	}
+	var probeErr error
 	left := map[uint16]struct{}{}
 	for i := uint16(0); i < MaxBumNexthops; i++ {
 		var peer HeadendEntry
@@ -554,13 +578,24 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlo
 			continue
 		}
 		if err != nil {
-			return nil, false, fmt.Errorf("bd %d: read bd_peer %d: %w", bdID, i, err)
+			return slots, false, fmt.Errorf("bd %d: read bd_peer %d: %w", bdID, i, err)
 		}
 		if peer.FloodExclude != 0 || peer.NumSegments < 1 {
 			continue
 		}
-		up, others, disagree, err := s.resolveUplink(acs, &peer)
+		up, others, disagree, err := s.resolveUplink(acs, vrfs, &peer)
 		split = split || disagree
+		if errors.Is(err, ErrUplinkProbe) {
+			// The build fails; the other peers are still resolved, for
+			// the next hops the tc path needs.
+			if probeErr == nil {
+				probeErr = fmt.Errorf("bd %d: peer %d: %w", bdID, i, err)
+			}
+			if up.Ifindex != 0 {
+				slots = append(slots, bumSlot{index: i, uplink: up.Ifindex, nexthop: up.Nexthop, others: others})
+			}
+			continue
+		}
 		if err != nil {
 			left[i] = struct{}{}
 			key, msg := bdSlot{bd: bdID, index: i}, err.Error()
@@ -575,6 +610,9 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlo
 			continue
 		}
 		slots = append(slots, bumSlot{index: i, uplink: up.Ifindex, nexthop: up.Nexthop, others: others})
+	}
+	if probeErr != nil {
+		return slots, false, probeErr
 	}
 	for key := range s.excluded {
 		if _, still := left[key.index]; key.bd != bdID || still {
@@ -613,7 +651,7 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 			b.devices = append(b.devices, ifindex)
 			continue
 		}
-		if linkExists(ifindex) {
+		if !linkGone(ifindex) {
 			return fmt.Errorf("bd %d: add local AC %d to the devmap: %w", bdID, ifindex, err)
 		}
 		b.state.placed.acs = slices.DeleteFunc(slices.Clone(b.state.placed.acs), func(ac uint32) bool { return ac == ifindex })
@@ -630,7 +668,7 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 			}
 			continue
 		}
-		if linkExists(sl.uplink) {
+		if !linkGone(sl.uplink) {
 			return fmt.Errorf("bd %d: add flood slot %d to the devmap: %w", bdID, sl.index, err)
 		}
 		b.state.placed.slots = slices.DeleteFunc(slices.Clone(b.state.placed.slots), func(k devmapSlotKey) bool { return k.index == sl.index })
@@ -663,6 +701,7 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, hasIRB bool, see
 
 	slots, split, err := s.resolveBDSlotsLocked(bdID, probed)
 	if err != nil {
+		s.keepNeighsLocked(bdID, slots, seen) // it takes the tc path
 		return nil, err
 	}
 	reason := unservable(acs, ifindexes, slots, hasIRB)
@@ -722,14 +761,15 @@ func (s *BumDevmapSync) devmapsCurrentLocked(bdID uint16, want devmapKey) bool {
 	if !ok || !cur.want.equal(want) {
 		return false
 	}
-	// A device left out because it was gone may be back.
+	// A device left out because it was gone may be back; a lookup that
+	// fails otherwise does not say it is still gone.
 	for _, ac := range want.acs {
-		if !slices.Contains(cur.placed.acs, ac) && linkExists(ac) {
+		if !slices.Contains(cur.placed.acs, ac) && !linkGone(ac) {
 			return false
 		}
 	}
 	for _, sl := range want.slots {
-		if !slices.Contains(cur.placed.slots, sl) && linkExists(sl.uplink) {
+		if !slices.Contains(cur.placed.slots, sl) && !linkGone(sl.uplink) {
 			return false
 		}
 	}
@@ -782,9 +822,11 @@ func (s *BumDevmapSync) devmapHolds(outer *ebpf.Map, bdID uint16, want map[uint3
 	return true
 }
 
-func linkExists(ifindex uint32) bool {
+// linkGone reports whether the kernel says ifindex names no device; a
+// lookup that failed otherwise does not say so.
+func linkGone(ifindex uint32) bool {
 	_, err := netlink.LinkByIndex(int(ifindex))
-	return err == nil
+	return errors.As(err, &netlink.LinkNotFoundError{})
 }
 
 // installLocked swaps the builds' devmaps in. In native XDP every device
@@ -1195,9 +1237,10 @@ func (s *BumDevmapSync) uplinkResyncRose() bool {
 
 // bumExcludedRetry is how often the watch rebuilds while something waits
 // for a lookup or a build to work again: a slot a failed probe left out, a
-// BD on the tc path because its ACs disagree, or a BD whose build failed. Those produce no copy, so the resync
-// counter cannot report them, and what fixes them may send no event (the
-// AC's forwarding sysctl). A pass is a probe per peer and AC, plus no map
+// BD on the tc path because its ACs disagree, a BD whose build failed, or a
+// device left out of a devmap because it was gone. Those produce no copy, so
+// the resync counter cannot report them, and what fixes them may send no
+// event (the AC's forwarding sysctl, a device that comes back). A pass is a probe per peer and AC, plus no map
 // swap when the result is unchanged. 30 s bounds how long a peer stays dark
 // after such a fix while keeping the rounds rare for as long as the failure
 // lasts, which can be indefinitely on a misconfigured AC.
@@ -1211,6 +1254,11 @@ func (s *BumDevmapSync) retryPending() bool {
 	defer s.mu.Unlock()
 	if len(s.failed) > 0 || s.scanFailed {
 		return true
+	}
+	for _, b := range s.built {
+		if len(b.placed.acs) != len(b.want.acs) || len(b.placed.slots) != len(b.want.slots) {
+			return true // a device left out because it was gone
+		}
 	}
 	for key := range s.excluded {
 		if reason, unserved := s.unserved[key.bd]; !unserved || reason == splitACsReason {

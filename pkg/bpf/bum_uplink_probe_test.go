@@ -704,8 +704,8 @@ func TestBumRebuildRestoresEntriesTheKernelRemoved(t *testing.T) {
 }
 
 // A slot whose uplink device is gone cannot be added. Rebuilds with nothing
-// new then neither replace the devmaps nor repeat the warning, and the slot
-// comes back when the device does.
+// new then neither replace the devmaps nor repeat the warning, and the
+// retry brings the slot back when the device does, with no other event.
 func TestBumRebuildLeavesFailedPutsAlone(t *testing.T) {
 	h := newXDPBumHelper(t)
 	core, logs := observer.New(zap.WarnLevel)
@@ -735,15 +735,18 @@ func TestBumRebuildLeavesFailedPutsAlone(t *testing.T) {
 	if n := logs.FilterMessageSnippet("cannot add a flood slot").Len(); n != 1 {
 		t.Errorf("warned %d times, want 1", n)
 	}
+	if !s.retryPending() {
+		t.Fatal("a slot left out because its device is gone is not retried")
+	}
 
 	d := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "bumabs", Index: int(absent)}}
 	if err := netlink.LinkAdd(d); err != nil {
 		t.Skipf("cannot create a dummy with a chosen ifindex: %v", err)
 	}
 	t.Cleanup(func() { _ = netlink.LinkDel(d) })
-	if err := s.SyncBD(bumTestBD); err != nil {
-		t.Fatal(err)
-	}
+	s.retryPoll = 5 * time.Millisecond
+	startWatch(t, s)
+	waitUntil(t, "the slot is not back after its device appeared", func() bool { return !s.retryPending() })
 	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != absent {
 		t.Errorf("after the device appeared: slot uplink = %d, want %d", got, absent)
 	}
