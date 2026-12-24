@@ -71,9 +71,11 @@ func TestEVPNTakeoverGoesAboveEveryPath(t *testing.T) {
 }
 
 // This PE advertised a MAC with 10; an RT2 with 11 took it, and its PE
-// restarted and advertised it again with 2. A takeover before the exporter
-// withdrew the RT2 with 10 does not go below 10, which GoBGP would refuse.
-func TestEVPNTakeoverDoesNotGoBelowTheLastAdvertised(t *testing.T) {
+// restarted and advertised it again with 2. A takeover goes above 10: GoBGP
+// refuses a lower number while it still holds the RT2 with 10, and the
+// exporter pushes the same number again only if it differs from the one it
+// last pushed (GoBGP may have withdrawn that RT2 itself).
+func TestEVPNTakeoverGoesAboveTheLastAdvertised(t *testing.T) {
 	a, fh := evpnApplier(t)
 	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 9))
 	if !claim(t, a, fh) {
@@ -87,8 +89,8 @@ func TestEVPNTakeoverDoesNotGoBelowTheLastAdvertised(t *testing.T) {
 	if !claim(t, a, fh) {
 		t.Fatal("second claim refused")
 	}
-	if got := a.LocalMACSeq(100, hw(t)); got != 10 {
-		t.Errorf("local sequence number = %d, want 10", got)
+	if got := a.LocalMACSeq(100, hw(t)); got != 11 {
+		t.Errorf("local sequence number = %d, want 11", got)
 	}
 }
 
