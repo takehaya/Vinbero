@@ -1689,8 +1689,10 @@ memory 全体への `memory.fill` を何度でも並べられます。そこで 
 つの本体の code を 1 回とこうした命令 1 つまでになり、処理は module の大きさ
 と memory や table の上限で抑えられ、budget はこうした guest も止めます。た
 だし、始まった命令 (1 回の `memory.fill` など) は最後まで走ります。検査のた
-びに guest の code から host に出て戻るので、guest の関数呼び出しはこれまで
-より重くなります。置いた loop の分だけ code の位置がずれるので、host は
+びに guest の code から host に出て戻り、関数呼び出し 1 回は呼ばれた関数の先
+頭と call の後の 2 つの検査を通るので、guest の関数呼び出しはこれまでより重く
+なります。x86-64 で測ると、空の関数の呼び出しに約 3 倍の時間がかかりました。
+置いた loop の分だけ code の位置がずれるので、host は
 DWARF の section を使わず、trap の stack trace は source の行を示しません。
 
 instantiate 自体も同じ budget の下で走らせます。WebAssembly の start

@@ -324,7 +324,7 @@ host は module が宣言するほかのものも compile の前に読みます�
 | data segment | 1,048,576 | 71,643 |
 | name section の entry | 1,048,576 | 1,310 (TinyGo。Go は書かない) |
 
-これで wazero が module のために確保して持ち続ける量は、宣言された数ではなく module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の大きさの何倍にもなりえます。wazero が compile するのは host が書き換えた module で、plugin の設計で述べる検査のために元の最大 2.5 倍の大きさになりえます。compile には module の大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式) は拒否します。対応する toolchain はどれもそれを出力しません。table や global を import する module も拒否します。host も WASI もそれを提供しないからです。
+これで wazero が module のために確保して持ち続ける量は、宣言された数ではなく module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の大きさの何倍にもなりえます。wazero が compile するのは host が書き換えた module で、plugin の設計で述べる検査のために元の最大 2.5 倍の大きさになりえます。compile には module の大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。時間は 1 つの関数の中の loop の数の 2 乗で増え、検査はその loop を増やします。10,000 回の call を持つ関数の compile には約 2 秒かかります。memory は可変の global の数と call の数の積で増えます。wazero は call のたびに可変の global をすべて読み直すからです。1,000 個の global と 1,000 回の call では約 240 MiB を確保します。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式) は拒否します。対応する toolchain はどれもそれを出力しません。table や global を import する module も拒否します。host も WASI もそれを提供しないからです。
 
 上限の目安として、MUP の合成 controller (`sdk/examples/cplane-route-composition`) で session (ST1) の数ごとに測った linear memory の大きさ (replay と 200 回の更新の後、複数回の最大) を示します。
 

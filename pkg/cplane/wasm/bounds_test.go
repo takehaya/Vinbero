@@ -495,7 +495,8 @@ const budgetTimeout = 200 * time.Millisecond
 // 2^31 calls and runs no loop. The batch is empty, so the budget is spent on
 // handle_events alone and not on alloc.
 // wazero checks for the end of the budget only at a loop head, so without
-// a check at every function entry the call would run to its end, seconds
+// the checks the host inserts at every function entry and after every call
+// (either alone stops this fixture) the call would run to its end, seconds
 // later, with the daemon's garbage collector waiting on it.
 func TestCallBudgetStopsGuestWithoutLoops(t *testing.T) {
 	inst := mustInstantiate(t, "recurse", Config{

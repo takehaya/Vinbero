@@ -110,6 +110,11 @@ func (s *moduleScan) checkSectionOrder(id byte) error {
 // every global in every function it compiles. In the SDK examples a module
 // holds at most 98 types, 25 imports, 4,132 functions, one table, 8
 // globals, 13 exports, one element segment and 71,643 data segments.
+//
+// The limit on globals does not bound what they cost to compile: wazero
+// reloads every mutable global after every call and memory.grow, so the
+// memory a compile allocates grows with the globals times the calls (about
+// 240 MiB for 1,000 globals and 1,000 calls in a 10 KB module).
 var sectionItemLimits = map[byte]itemLimit{
 	sectionType:     {"types", 10000},
 	sectionTable:    {"tables", 100},
