@@ -20,7 +20,9 @@ import (
 // this PE advertises for it (0 for a MAC it never took over), or when it is
 // sticky. An RT2 whose ESI is a segment this PE attaches is not a move: the
 // host is local to both PEs (RFC 7432 Sec. 14.1), so it never writes over
-// a local MAC and a takeover from it raises no sequence number. A MAC that
+// a local MAC and a takeover from it counts no move. It still raises the
+// sequence number: GoBGP refuses a local RT2 whose number is not above that
+// of every RT2 it holds for the MAC from another PE. A MAC that
 // moves macDupMoves times within macDupWindow is a duplicate: the RT2 holds
 // it, as an RT2 always did before, until the local entry is gone or no RT2
 // is left.
@@ -116,6 +118,12 @@ func (t *mobilityTable) moved(mk macDPKey, m *macMobility) bool {
 	return m.duplicate
 }
 
+// wouldBeDuplicate reports whether one more move now makes m a duplicate.
+func (t *mobilityTable) wouldBeDuplicate(m *macMobility) bool {
+	t.prune(m, t.now())
+	return len(m.moves)+1 >= macDupMoves
+}
+
 // prune forgets the moves older than macDupWindow.
 func (t *mobilityTable) prune(m *macMobility, now time.Time) {
 	i := 0
@@ -161,44 +169,61 @@ func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 
 // ClaimLocalMAC is how a MAC seen on a local port takes the place of the
 // entry an RT2 installed for it: the FDB watcher calls it when it could not
-// write the local entry over the RT2's. It removes that entry, so the caller
-// can write the local one, and records the sequence number the local RT2 is
-// to carry. It refuses, and leaves the entry, when no RT2 of this applier
-// holds the MAC, an RT2 for it is sticky, the sequence number cannot be
-// raised, or the move makes the MAC a duplicate.
-func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr) bool {
+// write the local entry over the RT2's. It removes that entry and has learn
+// write the local one, both under evpnMu so no RT2 write or release comes in
+// between, and records the sequence number the local RT2 is to carry. If
+// learn writes nothing, the RT2's entry is put back. It refuses, and leaves
+// the entry, when no RT2 of this applier holds the MAC, an RT2 for it is
+// sticky, the sequence number cannot be raised, or the move makes the MAC a
+// duplicate. A move counts only once the local entry is written.
+func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() bool) bool {
 	a.evpnMu.Lock()
 	defer a.evpnMu.Unlock()
+	defer a.flushTrackedFailure(&a.evpn.writeFailed)
 	mk := macDPKey{bdID: bdID, mac: mac.String()}
-	if _, held := a.evpn.fdbFrom[mk]; !held {
+	holder, held := a.evpn.fdbFrom[mk]
+	if !held {
 		return false
 	}
 	t := a.evpn.mobility
 	m := t.get(mk)
+	defer a.unwatchIfIdle(mk)
 	defer t.tidy(mk)
 	seq, sticky, moves := a.remoteMobility(mk)
-	if m.duplicate || sticky || (moves && seq == math.MaxUint32) {
+	if m.duplicate || sticky || seq == math.MaxUint32 {
 		return false
 	}
-	if moves && t.moved(mk, m) {
-		a.logger.Warn("EVPN MAC moves too often between a local port and another PE; the RT2 keeps it until the local host is gone",
-			zap.Uint16("bd_id", bdID), zap.String("mac", mk.mac), zap.Int("moves", macDupMoves), zap.Duration("within", macDupWindow))
+	if moves && t.wouldBeDuplicate(m) {
+		t.moved(mk, m)
+		a.warnDuplicate(mk)
 		return false
 	}
 	if err := a.fdbBd.DeleteFdbOwned(bdID, mac, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		a.logger.Error("remove the EVPN entry of a MAC seen on a local port", zap.String("mac", mk.mac), zap.Error(err))
 		return false
 	}
+	if !learn() {
+		if !a.installEVPNFdb(holder, a.evpn.fdb[holder]) {
+			a.evpn.routePending[holder.route()] = struct{}{}
+			a.evpn.writeFailed = true
+		}
+		return false
+	}
 	delete(a.evpn.fdbFrom, mk)
 	delete(a.evpn.fdbUnknown, mk)
 	if moves {
-		seq++
+		t.moved(mk, m)
 	}
-	m.claimed, m.seq = true, seq
+	m.claimed, m.seq = true, seq+1
 	t.publish(mk, m.seq)
 	a.logger.Info("EVPN MAC moved to a local port",
 		zap.Uint16("bd_id", bdID), zap.String("mac", mk.mac), zap.Uint32("seq", m.seq))
 	return true
+}
+
+func (a *Applier) warnDuplicate(mk macDPKey) {
+	a.logger.Warn("EVPN MAC moves too often between a local port and another PE; the RT2 keeps it until the local host is gone",
+		zap.Uint16("bd_id", mk.bdID), zap.String("mac", mk.mac), zap.Int("moves", macDupMoves), zap.Duration("within", macDupWindow))
 }
 
 // ReleaseLocalMAC is called when the local entry of a MAC is gone (the
@@ -324,21 +349,21 @@ func (a *Applier) localEntry(mk macDPKey) bool {
 // standsAside reports whether the RT2 st must not write the entry of its
 // MAC, because the MAC is local and st does not win over it: st is from a
 // segment this PE attaches, or is not sticky and has no higher sequence
-// number than the local RT2. An RT2 that wins over a local MAC counts as a
-// move. The entry is not this applier's
-// while it stands aside. Caller holds evpnMu.
-func (a *Applier) standsAside(st evpnFdbState) bool {
+// number than the local RT2. The entry is not this applier's while it stands
+// aside. overLocal reports that st wins over a local MAC: once its entry is
+// written, tookLocalMAC records the move. Caller holds evpnMu.
+func (a *Applier) standsAside(st evpnFdbState) (aside, overLocal bool) {
 	mk := st.dpKey()
 	t := a.evpn.mobility
 	m := t.macs[mk]
 	if m != nil && m.duplicate {
-		return false
+		return false, false
 	}
 	if _, held := a.evpn.fdbFrom[mk]; held && (m == nil || !m.claimed) {
-		return false // the entry is this applier's
+		return false, false // the entry is this applier's
 	}
 	if !a.localEntry(mk) {
-		return false
+		return false, false
 	}
 	var local uint32
 	if m != nil && m.claimed {
@@ -347,16 +372,22 @@ func (a *Applier) standsAside(st evpnFdbState) bool {
 	if a.localSegment(st.esi) || (!st.sticky && st.seq <= local) {
 		delete(a.evpn.fdbFrom, mk)
 		t.watch(mk)
-		return true
+		return true, false
 	}
-	m = t.get(mk)
+	return false, true
+}
+
+// tookLocalMAC records that the RT2 st wrote its entry over a local MAC: the
+// MAC moved to another PE. Caller holds evpnMu.
+func (a *Applier) tookLocalMAC(st evpnFdbState) {
+	mk := st.dpKey()
+	t := a.evpn.mobility
+	m := t.get(mk)
 	if t.moved(mk, m) {
-		a.logger.Warn("EVPN MAC moves too often between a local port and another PE; the RT2 keeps it until the local host is gone",
-			zap.Uint16("bd_id", mk.bdID), zap.String("mac", mk.mac), zap.Int("moves", macDupMoves), zap.Duration("within", macDupWindow))
+		a.warnDuplicate(mk)
 	}
 	m.claimed, m.seq = false, 0
 	t.publish(mk, 0)
 	a.logger.Info("EVPN MAC moved from a local port to another PE",
 		zap.Uint16("bd_id", mk.bdID), zap.String("mac", mk.mac), zap.Uint32("seq", st.seq), zap.Bool("sticky", st.sticky))
-	return false
 }

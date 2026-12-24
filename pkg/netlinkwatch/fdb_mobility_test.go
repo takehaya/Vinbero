@@ -13,25 +13,30 @@ import (
 )
 
 // routeHeldOps is fakeFdbMapOps whose LearnFdb refuses the MACs a route's
-// entry holds, as the map operations refuse an owned entry.
+// entry holds, as the map operations refuse an owned entry, and the MACs the
+// data plane learned as remote unless the observation is a move.
 type routeHeldOps struct {
 	*fakeFdbMapOps
-	mu   sync.Mutex
-	held map[string]bool
+	mu     sync.Mutex
+	held   map[string]bool
+	remote map[string]bool
 }
 
-func (r *routeHeldOps) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32) (bool, error) {
+func (r *routeHeldOps) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error) {
 	r.mu.Lock()
-	held := r.held[mac.String()]
+	refused := r.held[mac.String()] || r.remote[mac.String()] && !moved
+	if !refused {
+		delete(r.remote, mac.String())
+	}
 	r.mu.Unlock()
-	if held {
+	if refused {
 		return false, nil
 	}
-	return r.fakeFdbMapOps.LearnFdb(bdID, mac, oif)
+	return r.fakeFdbMapOps.LearnFdb(bdID, mac, oif, moved)
 }
 
 // fakeClaimer is the route applier's side of MAC Mobility: a claim it grants
-// removes the route's entry.
+// removes the route's entry and writes the local one with learn.
 type fakeClaimer struct {
 	ops      *routeHeldOps
 	refuse   bool
@@ -41,7 +46,7 @@ type fakeClaimer struct {
 	passes   int // ReleaseGoneLocalMACs calls
 }
 
-func (c *fakeClaimer) ClaimLocalMAC(_ uint16, mac net.HardwareAddr) bool {
+func (c *fakeClaimer) ClaimLocalMAC(_ uint16, mac net.HardwareAddr, learn func() bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.claims = append(c.claims, mac.String())
@@ -51,7 +56,7 @@ func (c *fakeClaimer) ClaimLocalMAC(_ uint16, mac net.HardwareAddr) bool {
 	c.ops.mu.Lock()
 	delete(c.ops.held, mac.String())
 	c.ops.mu.Unlock()
-	return true
+	return learn()
 }
 
 func (c *fakeClaimer) ReleaseLocalMAC(_ uint16, mac net.HardwareAddr) {
@@ -75,7 +80,7 @@ func (c *fakeClaimer) snapshot() ([]string, []string) {
 func newMobilityTestWatcher(t *testing.T, sink MACSink, mac net.HardwareAddr) (*FDBWatcher, *routeHeldOps, *fakeClaimer) {
 	t.Helper()
 	w, base := newSinkTestWatcher(sink)
-	ops := &routeHeldOps{fakeFdbMapOps: base, held: map[string]bool{mac.String(): true}}
+	ops := &routeHeldOps{fakeFdbMapOps: base, held: map[string]bool{mac.String(): true}, remote: map[string]bool{}}
 	w.mapOps = ops
 	c := &fakeClaimer{ops: ops}
 	w.SetLocalMACClaimer(c)
@@ -126,6 +131,35 @@ func TestFDBWatcherReplayDoesNotClaim(t *testing.T) {
 	}
 	if claims, _ := c.snapshot(); len(claims) != 0 || len(ops.created) != 0 || len(sink.events) != 0 {
 		t.Errorf("a replay claimed %v, wrote %v, advertised %+v; want nothing", claims, ops.created, sink.events)
+	}
+}
+
+// A replay of the bridge FDB does not write over a remote entry the data
+// plane learned from a frame that came through the core: the bridge may still
+// hold the host that moved to another PE. A live notification does: the host
+// is back here.
+func TestFDBWatcherReplayLeavesALearnedRemoteEntry(t *testing.T) {
+	mac := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
+	sink := &fakeMACSink{}
+	w, ops, c := newMobilityTestWatcher(t, sink, mac)
+	ops.held = map[string]bool{}
+	ops.remote[mac.String()] = true
+	w.neighList = func(int, int) ([]netlink.Neigh, error) { return []netlink.Neigh{bridgeNeigh(mac)}, nil }
+	if err := w.replayFDB(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.DumpBridge(10); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops.created) != 0 || len(sink.events) != 0 {
+		t.Fatalf("a replay wrote %v and advertised %+v over a learned remote entry; want nothing", ops.created, sink.events)
+	}
+	w.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_NEWNEIGH, Neigh: bridgeNeigh(mac)})
+	if !slices.Equal(ops.created, []string{mac.String()}) || len(sink.events) != 1 {
+		t.Errorf("a live notification wrote %v and advertised %+v; want the local entry and one add", ops.created, sink.events)
+	}
+	if claims, _ := c.snapshot(); len(claims) != 0 {
+		t.Errorf("claims %v; a learned remote entry is no route's to claim", claims)
 	}
 }
 

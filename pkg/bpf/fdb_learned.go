@@ -10,13 +10,14 @@ import (
 // LearnFdb mirrors a local observation (the kernel bridge, or the XDP
 // learner's event) without claiming RPC ownership. It reports whether a local
 // entry was installed, so callers only advertise MACs backed by local
-// forwarding. It replaces an unowned dynamic entry, a remote one the data
-// plane learned from a frame that came through the core included: the host
-// is here now. Owned and static entries stay; a route's entry gives way only
-// through the route applier (MAC Mobility). Managed entries are protected by
-// the lock; unowned static/remote checks are snapshots relative to BPF
-// learners.
-func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32) (bool, error) {
+// forwarding. It replaces an unowned dynamic local entry. With moved, for an
+// observation made now (not one replayed from a dump, which may be older than
+// the entry), it also replaces a remote one the data plane learned from a
+// frame that came through the core: the host is here now. Owned and static
+// entries stay; a route's entry gives way only through the route applier (MAC
+// Mobility). Managed entries are protected by the lock; unowned static/remote
+// checks are snapshots relative to BPF learners.
+func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error) {
 	if bdID == 0 || len(mac) != 6 || mac[0]&1 != 0 || oif == 0 {
 		return false, errors.New("FDB learning requires a bridge domain, unicast MAC and output interface")
 	}
@@ -35,7 +36,7 @@ func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32) 
 			flags = ebpf.UpdateNoExist
 		} else if err != nil {
 			return false, err
-		} else if current.IsStatic != 0 {
+		} else if current.IsStatic != 0 || current.IsRemote != 0 && !moved {
 			return false, nil
 		}
 		value := FdbEntry{Oif: oif, BdId: bdID, LastSeen: CurrentKtimeNs()}

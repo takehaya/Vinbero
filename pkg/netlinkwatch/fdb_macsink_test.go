@@ -23,7 +23,7 @@ type fakeFdbMapOps struct {
 	gone      map[string]bool               // MACs LocalFdbSeen reports as no longer in fdb_map
 }
 
-func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32) (bool, error) {
+func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
 	if f.createErr != nil {
 		return false, f.createErr
 	}

@@ -13,7 +13,7 @@ func TestLearnFdbUnownedAndBGPReplacement(t *testing.T) {
 	m := newOwnedTestMaps(t)
 	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	for _, oif := range []uint32{3, 4} {
-		if local, err := m.LearnFdb(100, mac, oif); err != nil || !local {
+		if local, err := m.LearnFdb(100, mac, oif, false); err != nil || !local {
 			t.Fatalf("learn on %d: local=%v err=%v", oif, local, err)
 		}
 		entry, err := m.GetFdb(100, mac)
@@ -37,7 +37,7 @@ func TestLearnFdbUnownedAndBGPReplacement(t *testing.T) {
 	if err := m.DeleteLearnedFdb(100, mac, 4); err != nil {
 		t.Fatal(err)
 	}
-	if local, err := m.LearnFdb(100, mac, 9); err != nil || local {
+	if local, err := m.LearnFdb(100, mac, 9, false); err != nil || local {
 		t.Fatalf("learn replaced BGP: local=%v err=%v", local, err)
 	}
 	if entry, err := m.GetFdb(100, mac); err != nil || entry.IsRemote != 1 || entry.PeerIndex != 7 || entry.IsStatic != 1 {
@@ -53,12 +53,14 @@ func TestLearnFdbPreservesProtectedEntries(t *testing.T) {
 		name  string
 		owner OwnerTag
 		entry FdbEntry
+		moved bool
 	}{
-		{"RPC_dynamic", OwnerRPC, FdbEntry{Oif: 3, LastSeen: 1}},
-		{"RPC_static", OwnerRPC, FdbEntry{Oif: 3, IsStatic: 1}},
-		{"BGP", OwnerBGPEVPN(65100), FdbEntry{IsRemote: 1, PeerIndex: 7}},
-		{"plugin", OwnerPluginBundle("test"), FdbEntry{Oif: 3}},
-		{"legacy_static", "", FdbEntry{Oif: 3, IsStatic: 1}},
+		{"RPC_dynamic", OwnerRPC, FdbEntry{Oif: 3, LastSeen: 1}, true},
+		{"RPC_static", OwnerRPC, FdbEntry{Oif: 3, IsStatic: 1}, true},
+		{"BGP", OwnerBGPEVPN(65100), FdbEntry{IsRemote: 1, PeerIndex: 7}, true},
+		{"plugin", OwnerPluginBundle("test"), FdbEntry{Oif: 3}, true},
+		{"legacy_static", "", FdbEntry{Oif: 3, IsStatic: 1}, true},
+		{"unowned_remote", "", FdbEntry{IsRemote: 1, PeerIndex: 7, LastSeen: 1}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newOwnedTestMaps(t)
@@ -74,7 +76,7 @@ func TestLearnFdbPreservesProtectedEntries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if local, err := m.LearnFdb(100, mac, 9); err != nil || local {
+			if local, err := m.LearnFdb(100, mac, 9, tc.moved); err != nil || local {
 				t.Fatalf("protected learn: local=%v err=%v", local, err)
 			}
 			if err := m.DeleteLearnedFdb(100, mac, 3); err != nil {
@@ -91,17 +93,20 @@ func TestLearnFdbPreservesProtectedEntries(t *testing.T) {
 	}
 }
 
-// A local observation replaces a remote entry the data plane learned from a
-// frame that came through the core: the host has moved here. A later stale
-// DEL on another port leaves the new local entry.
+// A live local observation replaces a remote entry the data plane learned
+// from a frame that came through the core: the host has moved here. A later
+// stale DEL on another port leaves the new local entry.
 func TestLearnFdbReplacesALearnedRemoteEntry(t *testing.T) {
 	m := newOwnedTestMaps(t)
 	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	if err := m.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{IsRemote: 1, PeerIndex: 7, BdId: 100, LastSeen: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if local, err := m.LearnFdb(100, mac, 9); err != nil || !local {
+	if local, err := m.LearnFdb(100, mac, 9, true); err != nil || !local {
 		t.Fatalf("learn over a learned remote entry: local=%v err=%v", local, err)
+	}
+	if err := m.DeleteLearnedFdb(100, mac, 3); err != nil {
+		t.Fatal(err)
 	}
 	entry, err := m.GetFdb(100, mac)
 	if err != nil || entry.IsRemote != 0 || entry.Oif != 9 || entry.LastSeen == 0 {
@@ -115,7 +120,7 @@ func TestLearnFdbReplacesALearnedRemoteEntry(t *testing.T) {
 func TestLearnFdbDeleteAndErrors(t *testing.T) {
 	m := newOwnedTestMaps(t)
 	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
-	if local, err := m.LearnFdb(100, mac, 3); err != nil || !local {
+	if local, err := m.LearnFdb(100, mac, 3, false); err != nil || !local {
 		t.Fatalf("learn: %v %v", local, err)
 	}
 	for range 2 {
@@ -126,19 +131,19 @@ func TestLearnFdbDeleteAndErrors(t *testing.T) {
 	if _, err := m.GetFdb(100, mac); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("dynamic local not removed: %v", err)
 	}
-	if _, err := m.LearnFdb(0, mac, 3); err == nil {
+	if _, err := m.LearnFdb(0, mac, 3, false); err == nil {
 		t.Fatal("accepted zero bridge domain")
 	}
-	if _, err := m.LearnFdb(100, nil, 3); err == nil {
+	if _, err := m.LearnFdb(100, nil, 3, false); err == nil {
 		t.Fatal("accepted invalid MAC")
 	}
-	if _, err := m.LearnFdb(100, mac, 0); err == nil {
+	if _, err := m.LearnFdb(100, mac, 0, false); err == nil {
 		t.Fatal("accepted zero interface")
 	}
 	if err := m.objs.FdbMap.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	if local, err := m.LearnFdb(100, mac, 3); err == nil || local {
+	if local, err := m.LearnFdb(100, mac, 3, false); err == nil || local {
 		t.Fatalf("frozen map accepted local learning: %v %v", local, err)
 	}
 	if _, owned, err := m.GetFdbOwner(100, mac); err != nil || owned {
@@ -156,7 +161,7 @@ func TestLearnFdbConcurrentManagedPublication(t *testing.T) {
 	for _, work := range []func() error{
 		func() error {
 			for range 100 {
-				if _, err := m.LearnFdb(100, mac, 3); err != nil {
+				if _, err := m.LearnFdb(100, mac, 3, false); err != nil {
 					return err
 				}
 				if err := m.DeleteLearnedFdb(100, mac, 3); err != nil {
@@ -193,7 +198,7 @@ func TestLearnFdbConcurrentManagedPublication(t *testing.T) {
 func TestXDPProgLearnedFdbBGPReplacement(t *testing.T) {
 	f := newFdbAtomicFixture(t)
 	m := f.h.mapOps
-	if local, err := m.LearnFdb(100, f.mac, 3); err != nil || !local {
+	if local, err := m.LearnFdb(100, f.mac, 3, false); err != nil || !local {
 		t.Fatalf("learn: %v %v", local, err)
 	}
 	probe, err := buildVlanTaggedARPPacket(100, net.HardwareAddr{0, 0, 0, 0, 0, 3}, f.mac)
@@ -206,7 +211,7 @@ func TestXDPProgLearnedFdbBGPReplacement(t *testing.T) {
 	if err := m.CreateFdbOwned(100, f.mac, &FdbEntry{IsRemote: 1, PeerIndex: 1}, OwnerBGPEVPN(65100)); err != nil {
 		t.Fatal(err)
 	}
-	if local, err := m.LearnFdb(100, f.mac, 9); err != nil || local {
+	if local, err := m.LearnFdb(100, f.mac, 9, false); err != nil || local {
 		t.Fatalf("late kernel NEW displaced BGP: %v %v", local, err)
 	}
 	if err := m.DeleteLearnedFdb(100, f.mac, 3); err != nil {

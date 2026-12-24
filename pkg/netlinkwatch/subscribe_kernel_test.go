@@ -73,10 +73,10 @@ type lockedFdbMapOps struct {
 	*fakeFdbMapOps
 }
 
-func (l *lockedFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, link uint32) (bool, error) {
+func (l *lockedFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, link uint32, moved bool) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.fakeFdbMapOps.LearnFdb(bdID, mac, link)
+	return l.fakeFdbMapOps.LearnFdb(bdID, mac, link, moved)
 }
 
 func (l *lockedFdbMapOps) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, link uint32) error {

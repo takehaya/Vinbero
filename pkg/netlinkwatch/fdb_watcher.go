@@ -38,14 +38,15 @@ type MACReconciler interface {
 
 // LocalMACClaimer is the route applier's side of MAC Mobility (RFC 7432
 // Sec. 15): a MAC seen on a local port takes the place of the entry a
-// received RT2 installed for it. ClaimLocalMAC removes that entry and
-// reports whether it did, so the local one can be written; it refuses for a
-// sticky or duplicate MAC. ReleaseLocalMAC tells it a local entry is gone, so
+// received RT2 installed for it. ClaimLocalMAC removes that entry and calls
+// learn to write the local one in its place, with nothing written in
+// between; it reports whether both happened, and refuses for a sticky or
+// duplicate MAC. ReleaseLocalMAC tells it a local entry is gone, so
 // an RT2 that stood aside for it is installed again. ReleaseGoneLocalMACs,
 // called from each reconciliation pass, does that for the MACs whose local
 // entry the data plane turned remote without an event.
 type LocalMACClaimer interface {
-	ClaimLocalMAC(bdID uint16, mac net.HardwareAddr) bool
+	ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() bool) bool
 	ReleaseLocalMAC(bdID uint16, mac net.HardwareAddr)
 	ReleaseGoneLocalMACs()
 }
@@ -59,7 +60,7 @@ type macSinkEntry struct {
 // fdbMapOps is the subset of *bpf.MapOperations the FDBWatcher needs, narrowed
 // to an interface so the watcher is unit-testable without a live BPF map.
 type fdbMapOps interface {
-	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32) (bool, error)
+	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
 	AgeFdbEntries(maxAgeNs uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
 	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
@@ -332,15 +333,20 @@ func (w *FDBWatcher) releaseLocal(bdID uint16, mac net.HardwareAddr) {
 // give it up first (MAC Mobility). Only a live observation claims: a replay of
 // the bridge FDB may hold an entry for a host that has since moved away.
 func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, claim bool) (bool, error) {
-	local, err := w.mapOps.LearnFdb(bdID, mac, oif)
+	local, err := w.mapOps.LearnFdb(bdID, mac, oif, claim)
 	if err != nil || local || !claim {
 		return local, err
 	}
 	c := w.localMACClaimer()
-	if c == nil || !c.ClaimLocalMAC(bdID, mac) {
+	if c == nil {
 		return false, nil
 	}
-	return w.mapOps.LearnFdb(bdID, mac, oif)
+	var learnErr error
+	claimed := c.ClaimLocalMAC(bdID, mac, func() bool {
+		local, learnErr = w.mapOps.LearnFdb(bdID, mac, oif, true)
+		return local
+	})
+	return claimed && local, learnErr
 }
 
 // StartXDPEvents delivers XDP-learned local MACs to the MAC sinks as adds.

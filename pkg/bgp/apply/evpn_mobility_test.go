@@ -25,6 +25,16 @@ func learnLocal(fh *fakeHeadend) {
 	fh.fdb[fdbKey{100, mobilityMAC}] = &bpf.FdbEntry{Oif: 7, BdId: 100, LastSeen: 1}
 }
 
+// claim is the FDB watcher's claim of mobilityMAC: the learn it hands over
+// writes the local entry.
+func claim(t *testing.T, a *Applier, fh *fakeHeadend) bool {
+	t.Helper()
+	return a.ClaimLocalMAC(100, hw(t), func() bool {
+		learnLocal(fh)
+		return true
+	})
+}
+
 func hw(t *testing.T) net.HardwareAddr {
 	t.Helper()
 	mac, err := net.ParseMAC(mobilityMAC)
@@ -35,9 +45,10 @@ func hw(t *testing.T) net.HardwareAddr {
 }
 
 // A host whose RT2 another PE advertised and that then shows up on a local
-// port takes the place of the RT2's entry: the claim removes it, so the
-// watcher can write the local one, and the local RT2 is to carry the
-// sequence number one above the RT2's. The RT2 delivered again does not
+// port takes the place of the RT2's entry: the claim removes it and has the
+// watcher write the local one while the applier is locked, so no RT2 write
+// comes in between, and the local RT2 is to carry the sequence number one
+// above the RT2's. The RT2 delivered again does not
 // write over the local entry; one with a higher sequence number (the host
 // moved on) does, and the local RT2 has no sequence number left.
 func TestEVPNLocalMACTakesTheRT2sPlace(t *testing.T) {
@@ -46,16 +57,26 @@ func TestEVPNLocalMACTakesTheRT2sPlace(t *testing.T) {
 	if e := mobilityEntry(t, fh); e.IsRemote != 1 {
 		t.Fatalf("RT2 entry = %+v, want remote", e)
 	}
-	if !a.ClaimLocalMAC(100, hw(t)) {
+	claimed := a.ClaimLocalMAC(100, hw(t), func() bool {
+		if _, ok := fh.fdb[fdbKey{100, mobilityMAC}]; ok {
+			t.Error("the claim left the RT2's entry in place")
+		}
+		if a.evpnMu.TryLock() {
+			a.evpnMu.Unlock()
+			t.Error("the local entry is written while the applier is not locked")
+		}
+		learnLocal(fh)
+		return true
+	})
+	if !claimed {
 		t.Fatal("a MAC seen on a local port did not take the RT2's place")
 	}
-	if _, ok := fh.fdb[fdbKey{100, mobilityMAC}]; ok {
-		t.Fatal("the claim left the RT2's entry in place")
+	if e := mobilityEntry(t, fh); e.IsRemote != 0 || e.Oif != 7 {
+		t.Fatalf("entry after the claim = %+v, want the local one", e)
 	}
 	if got := a.LocalMACSeq(100, hw(t)); got != 4 {
 		t.Errorf("local sequence number = %d, want 4", got)
 	}
-	learnLocal(fh)
 	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 3))
 	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 4))
 	if e := mobilityEntry(t, fh); e.IsRemote != 0 || e.Oif != 7 {
@@ -117,7 +138,7 @@ func TestEVPNStickyRT2KeepsTheMAC(t *testing.T) {
 	r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)
 	r.Sticky = true
 	applyRT2(a, r)
-	if a.ClaimLocalMAC(100, hw(t)) {
+	if claim(t, a, fh) {
 		t.Fatal("a local port took a sticky MAC")
 	}
 	if e := mobilityEntry(t, fh); e.IsRemote != 1 {
@@ -138,16 +159,75 @@ func TestEVPNClaimKeepsTheEntryWhenTheDeleteFails(t *testing.T) {
 	a, fh := evpnApplier(t)
 	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0))
 	fh.fdbDelErr = errors.New("boom")
-	if a.ClaimLocalMAC(100, hw(t)) {
+	if claim(t, a, fh) {
 		t.Fatal("the claim succeeded although the entry could not be removed")
 	}
 	if got := a.LocalMACSeq(100, hw(t)); got != 0 {
 		t.Errorf("local sequence number = %d after a failed claim, want 0", got)
 	}
+	if m := a.evpn.mobility.macs[macDPKey{100, mobilityMAC}]; m != nil && len(m.moves) != 0 {
+		t.Errorf("a failed claim counted a move: %+v", m)
+	}
 	fh.fdbDelErr = nil
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)})
 	if _, ok := fh.fdb[fdbKey{100, mobilityMAC}]; ok {
 		t.Error("the RT2's entry stayed after its withdrawal")
+	}
+}
+
+// A claim whose local entry cannot be written puts the RT2's entry back,
+// still the applier's, and counts no move.
+func TestEVPNClaimPutsTheRT2BackWhenTheLearnFails(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 3))
+	if a.ClaimLocalMAC(100, hw(t), func() bool { return false }) {
+		t.Fatal("the claim succeeded although the local entry was not written")
+	}
+	if e := mobilityEntry(t, fh); e.IsRemote != 1 {
+		t.Fatalf("entry after the failed claim = %+v, want the RT2's back", e)
+	}
+	if got := a.LocalMACSeq(100, hw(t)); got != 0 {
+		t.Errorf("local sequence number = %d after a failed claim, want 0", got)
+	}
+	if m := a.evpn.mobility.macs[macDPKey{100, mobilityMAC}]; m != nil {
+		t.Errorf("a failed claim left mobility state: %+v", m)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 3)})
+	if _, ok := fh.fdb[fdbKey{100, mobilityMAC}]; ok {
+		t.Error("the RT2's entry stayed after its withdrawal")
+	}
+}
+
+// An RT2 that wins over a local MAC but cannot write its entry leaves the
+// local MAC as it was: its sequence number stays, and no move is counted
+// until the write succeeds.
+func TestEVPNFailedRT2WriteOverALocalMACCountsNoMove(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 3))
+	if !claim(t, a, fh) {
+		t.Fatal("claim refused")
+	}
+	fh.fdbErr = errors.New("boom")
+	for range macDupMoves {
+		applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 5))
+	}
+	if e := mobilityEntry(t, fh); e.IsRemote != 0 {
+		t.Fatalf("entry = %+v, want the local one while the write fails", e)
+	}
+	if got := a.LocalMACSeq(100, hw(t)); got != 4 {
+		t.Errorf("local sequence number = %d after failed writes, want 4", got)
+	}
+	m := a.evpn.mobility.macs[macDPKey{100, mobilityMAC}]
+	if m == nil || len(m.moves) != 1 || m.duplicate {
+		t.Fatalf("mobility state after failed writes = %+v, want the one move here", m)
+	}
+	fh.fdbErr = nil
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 6))
+	if e := mobilityEntry(t, fh); e.IsRemote != 1 {
+		t.Fatalf("entry = %+v, want the RT2's once the write succeeds", e)
+	}
+	if len(m.moves) != 2 {
+		t.Errorf("moves = %d, want 2", len(m.moves))
 	}
 }
 
@@ -164,15 +244,14 @@ func TestEVPNDuplicateMACStaysWithTheRT2(t *testing.T) {
 	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", seq))
 	// Each round is two moves: here, then back to the other PE.
 	for range (macDupMoves - 1) / 2 {
-		if !a.ClaimLocalMAC(100, hw(t)) {
+		if !claim(t, a, fh) {
 			t.Fatal("a claim before the MAC is a duplicate was refused")
 		}
-		learnLocal(fh)
 		seq = a.LocalMACSeq(100, hw(t)) + 1
 		applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", seq))
 		now = now.Add(time.Second)
 	}
-	if a.ClaimLocalMAC(100, hw(t)) {
+	if claim(t, a, fh) {
 		t.Fatalf("the claim of move %d within %s was not refused", macDupMoves, macDupWindow)
 	}
 	if e := mobilityEntry(t, fh); e.IsRemote != 1 {
@@ -181,15 +260,16 @@ func TestEVPNDuplicateMACStaysWithTheRT2(t *testing.T) {
 	a.ReleaseLocalMAC(100, hw(t)) // the local host is gone
 	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", seq))
 	now = now.Add(macDupWindow)
-	if !a.ClaimLocalMAC(100, hw(t)) {
+	if !claim(t, a, fh) {
 		t.Error("the MAC is still a duplicate after the local host was gone and the window passed")
 	}
 }
 
 // An RT2 from a segment this PE attaches is not a move (RFC 7432 Sec. 14.1):
 // whatever its sequence number, it does not write over a MAC learned
-// locally, and a local port takes the MAC from it without raising the
-// sequence number.
+// locally, and a local port takes the MAC from it without counting a move.
+// The sequence number is still raised: GoBGP refuses a local RT2 whose number
+// is not above the received one's.
 func TestEVPNRT2OfALocalSegmentIsNotAMove(t *testing.T) {
 	esi := [bpf.ESILen]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 	r := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 6)
@@ -206,11 +286,14 @@ func TestEVPNRT2OfALocalSegmentIsNotAMove(t *testing.T) {
 	a, fh = evpnApplier(t)
 	fh.esis[esi] = &bpf.EsiEntry{LocalAttached: 1}
 	applyRT2(a, r)
-	if !a.ClaimLocalMAC(100, hw(t)) {
+	if !claim(t, a, fh) {
 		t.Fatal("a local port did not take the MAC from an RT2 of a local segment")
 	}
-	if got := a.LocalMACSeq(100, hw(t)); got != 6 {
-		t.Errorf("local sequence number = %d, want the RT2's 6, not raised", got)
+	if got := a.LocalMACSeq(100, hw(t)); got != 7 {
+		t.Errorf("local sequence number = %d, want 7", got)
+	}
+	if m := a.evpn.mobility.macs[macDPKey{100, mobilityMAC}]; m == nil || len(m.moves) != 0 {
+		t.Errorf("the takeover from a local segment counted a move: %+v", m)
 	}
 }
 
@@ -237,7 +320,7 @@ func TestEVPNReconciliationInstallsTheRT2OfAMACNoLongerLocal(t *testing.T) {
 	a.evpn.mobility.watch(macDPKey{100, mobilityMAC})
 	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0))
 	a.ReleaseGoneLocalMACs()
-	if a.ClaimLocalMAC(100, hw(t)) {
+	if claim(t, a, fh) {
 		t.Error("the reconciliation pass ended a duplicate")
 	}
 	if e := mobilityEntry(t, fh); e.IsRemote != 1 {

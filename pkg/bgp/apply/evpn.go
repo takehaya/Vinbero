@@ -1294,12 +1294,16 @@ func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
 // writeEVPNFdb writes the FDB entry of contribution fk, pointing at bd_peer
 // idx, and records that the entry is from it. Caller holds evpnMu.
 func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error {
-	if a.standsAside(st) {
+	aside, overLocal := a.standsAside(st)
+	if aside {
 		return nil
 	}
 	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: st.bdID, Esi: st.esi}
 	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		return err
+	}
+	if overLocal {
+		a.tookLocalMAC(st)
 	}
 	a.adoptRetainedFDBLocked(st.bdID, st.mac)
 	a.evpn.fdbFrom[st.dpKey()] = fk
