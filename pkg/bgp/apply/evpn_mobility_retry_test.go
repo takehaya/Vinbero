@@ -189,3 +189,21 @@ func TestEVPNRT2WritesAnEntryNoHolderHas(t *testing.T) {
 		t.Fatalf("FDB entry points at peer %d, want the PE with sequence number 8", e.PeerIndex)
 	}
 }
+
+// One RT2 reaches this PE from two neighbors, sticky from only the one not
+// chosen. A local port does not take the MAC.
+func TestEVPNStickyPathOfAnotherNeighborKeepsTheMAC(t *testing.T) {
+	for name, stickyFromA := range map[string]bool{"sticky_from_A": true, "sticky_from_B": false} {
+		t.Run(name, func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			ra := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)
+			rb := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)
+			ra.Sticky, rb.Sticky = stickyFromA, !stickyFromA
+			a.Apply(evpnFrom(evpnPeerA, ra))
+			a.Apply(evpnFrom(evpnPeerB, rb))
+			if claim(t, a, fh) {
+				t.Error("a local port took a MAC a path marks sticky")
+			}
+		})
+	}
+}
