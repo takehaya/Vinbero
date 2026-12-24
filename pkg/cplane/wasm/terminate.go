@@ -217,7 +217,7 @@ func (s *moduleScan) boundBody(body []byte) ([]byte, error) {
 			copied = r.off
 		}
 		if blocks += blockCount(op, check); blocks > MaxFunctionBlocks {
-			return nil, fmt.Errorf("holds more than %d blocks, loops and ifs, counting a loop at its start, after each call and before each bulk instruction; the limit for a function", MaxFunctionBlocks)
+			return nil, fmt.Errorf("holds more than %d blocks, loops and ifs, counting a loop at its start, after each call and before each memory.grow and bulk instruction; the limit for a function", MaxFunctionBlocks)
 		}
 	}
 	return append(out, body[copied:]...), nil
