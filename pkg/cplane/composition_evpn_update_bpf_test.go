@@ -12,17 +12,17 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
-// This opt-in test uses only newly allocated anonymous maps. It checks reverse
-// ownership cleanup, not packet delivery or pinned deployment state.
-func TestCompositionEVPNSegmentUpdateLastMACWithdrawalBPF(t *testing.T) {
-	if os.Getenv("VINBERO_CPLANE_EVPN_BPF") != "1" {
-		t.Skip("set VINBERO_CPLANE_EVPN_BPF=1 with BPF map privileges")
-	}
+// evpnBPFMaps creates anonymous instances of every map the EVPN writes of
+// MapOperations touch: FDB, BD peers with their owners, reverse index and L2
+// extension, and the flood slots the tc path reads. The opt-in EVPN BPF tests
+// share it so that a map MapOperations comes to need is added once for all.
+func evpnBPFMaps(t *testing.T) (*bpf.MapOperations, *bpf.BpfObjects) {
+	t.Helper()
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Fatal(err)
 	}
-	makeMap := func(key, value any) *ebpf.Map {
-		m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: uint32(binary.Size(key)), ValueSize: uint32(binary.Size(value)), MaxEntries: 32})
+	makeMap := func(typ ebpf.MapType, key, value any, entries uint32) *ebpf.Map {
+		m, err := ebpf.NewMap(&ebpf.MapSpec{Type: typ, KeySize: uint32(binary.Size(key)), ValueSize: uint32(binary.Size(value)), MaxEntries: entries})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -34,14 +34,25 @@ func TestCompositionEVPNSegmentUpdateLastMACWithdrawalBPF(t *testing.T) {
 		return m
 	}
 	objects := &bpf.BpfObjects{}
-	objects.SidAuxMap = makeMap(uint32(0), uint32(0))
-	objects.FdbMap = makeMap(bpf.FdbKey{}, bpf.FdbEntry{})
-	objects.FdbOwnerMap = makeMap(bpf.FdbKey{}, [64]byte{})
-	objects.BdPeerMap = makeMap(bpf.BdPeerKey{}, bpf.HeadendEntry{})
-	objects.BdPeerOwnerMap = makeMap(bpf.BdPeerKey{}, [64]byte{})
-	objects.BdPeerReverseMap = makeMap(bpf.BdPeerReverseKey{}, bpf.BdPeerReverseVal{})
-	objects.BdPeerL2ExtMap = makeMap(bpf.BpfBdPeerL2ExtKey{}, bpf.BpfBdPeerL2ExtVal{})
-	maps := bpf.NewMapOperations(objects)
+	objects.SidAuxMap = makeMap(ebpf.Hash, uint32(0), uint32(0), 32)
+	objects.FdbMap = makeMap(ebpf.Hash, bpf.FdbKey{}, bpf.FdbEntry{}, 32)
+	objects.FdbOwnerMap = makeMap(ebpf.Hash, bpf.FdbKey{}, [64]byte{}, 32)
+	objects.BdPeerMap = makeMap(ebpf.Hash, bpf.BdPeerKey{}, bpf.HeadendEntry{}, 32)
+	objects.BdPeerOwnerMap = makeMap(ebpf.Hash, bpf.BdPeerKey{}, [64]byte{}, 32)
+	objects.BdPeerReverseMap = makeMap(ebpf.Hash, bpf.BdPeerReverseKey{}, bpf.BdPeerReverseVal{}, 32)
+	objects.BdPeerL2ExtMap = makeMap(ebpf.Hash, bpf.BpfBdPeerL2ExtKey{}, bpf.BpfBdPeerL2ExtVal{}, 32)
+	// One 32-bit slot set per bridge domain ID, as bd_flood_slots_map.
+	objects.BdFloodSlotsMap = makeMap(ebpf.Array, uint32(0), uint32(0), 1<<16)
+	return bpf.NewMapOperations(objects), objects
+}
+
+// This opt-in test uses only newly allocated anonymous maps. It checks reverse
+// ownership cleanup, not packet delivery or pinned deployment state.
+func TestCompositionEVPNSegmentUpdateLastMACWithdrawalBPF(t *testing.T) {
+	if os.Getenv("VINBERO_CPLANE_EVPN_BPF") != "1" {
+		t.Skip("set VINBERO_CPLANE_EVPN_BPF=1 with BPF map privileges")
+	}
+	maps, objects := evpnBPFMaps(t)
 	p, _ := compositionOps(t)
 	p.services.maps = maps
 	old := evpnUpdateSet(1, "fd00:c::1")
