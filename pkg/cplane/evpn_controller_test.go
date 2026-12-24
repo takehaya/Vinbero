@@ -2,7 +2,6 @@ package cplane
 
 import (
 	"context"
-	"encoding/binary"
 	"net"
 	"net/netip"
 	"os"
@@ -10,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/rlimit"
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -200,28 +197,10 @@ func TestEVPNControllerOwnedBPFMaps(t *testing.T) {
 	if os.Getenv("VINBERO_CPLANE_EVPN_BPF") != "1" {
 		t.Skip("set VINBERO_CPLANE_EVPN_BPF=1 with BPF map privileges")
 	}
-	if err := rlimit.RemoveMemlock(); err != nil {
-		t.Fatal(err)
-	}
 	for _, backend := range []string{BackendNative, BackendWASM} {
 		t.Run(backend, func(t *testing.T) {
-			makeMap := func(key, value any) *ebpf.Map {
-				m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: uint32(binary.Size(key)), ValueSize: uint32(binary.Size(value)), MaxEntries: 32})
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = m.Close() })
-				return m
-			}
-			objects := &bpf.BpfObjects{}
-			objects.SidAuxMap = makeMap(uint32(0), uint32(0))
-			objects.FdbMap = makeMap(bpf.FdbKey{}, bpf.FdbEntry{})
-			objects.FdbOwnerMap = makeMap(bpf.FdbKey{}, [64]byte{})
-			objects.BdPeerMap = makeMap(bpf.BdPeerKey{}, bpf.HeadendEntry{})
-			objects.BdPeerOwnerMap = makeMap(bpf.BdPeerKey{}, [64]byte{})
-			objects.BdPeerReverseMap = makeMap(bpf.BdPeerReverseKey{}, bpf.BdPeerReverseVal{})
-			objects.BdPeerL2ExtMap = makeMap(bpf.BpfBdPeerL2ExtKey{}, bpf.BpfBdPeerL2ExtVal{})
-			evpnManagerLifecycle(t, backend, bpf.NewMapOperations(objects))
+			maps, _ := evpnBPFMaps(t)
+			evpnManagerLifecycle(t, backend, maps)
 		})
 	}
 }

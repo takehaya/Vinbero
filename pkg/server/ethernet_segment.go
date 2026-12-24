@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"connectrpc.com/connect"
 	"github.com/cilium/ebpf"
@@ -18,7 +19,7 @@ import (
 // local Ethernet Segment is created or deleted. *pkg/bgp/export.EVPNExporter
 // satisfies it; it is nil unless EVPN auto-advertise is on.
 type EvpnEsHook interface {
-	EnableES(esi [bpf.ESILen]byte, rd string) error
+	EnableES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte) error
 	DisableES(esi [bpf.ESILen]byte)
 	// RDForESI returns the RD the ES's RT4 is advertised with so EsList can echo
 	// it; the BPF esi_map does not store the RD. ok=false when not advertised.
@@ -36,7 +37,13 @@ type EthernetSegmentServer struct {
 	// segments writes esi_map and the state file together; nil writes the
 	// map only.
 	segments *vinbero.EthernetSegments
-	logger   *zap.Logger
+	// opMu makes the write of a segment and the hooks that follow it (DF
+	// election, RT4 advertise or withdraw) one step. Otherwise two calls for
+	// one ESI could write the map in one order and reach the hooks in the
+	// other, and the RT4 would name another local_pe_src_addr than the one
+	// esi_map holds and DF election uses.
+	opMu   sync.Mutex
+	logger *zap.Logger
 }
 
 func NewEthernetSegmentServer(mapOps *bpf.MapOperations, reElect func(esi [bpf.ESILen]byte), evpn EvpnEsHook, logger *zap.Logger) *EthernetSegmentServer {
@@ -141,50 +148,59 @@ func (s *EthernetSegmentServer) EsCreate(
 	}
 
 	for _, e := range req.Msg.Entries {
-		esi, err := bpf.ParseValidESI(e.Esi)
-		if err != nil {
+		if err := s.createOne(e); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: e.Esi, Reason: err.Error()})
 			continue
-		}
-		cfg, err := protoToEsiCfg(e)
-		if err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: e.Esi, Reason: err.Error()})
-			continue
-		}
-		if err := vrfbgp.ValidateRD(e.GetRd()); err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: e.Esi, Reason: err.Error()})
-			continue
-		}
-		if err := s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()); err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: e.Esi, Reason: err.Error()})
-			continue
-		}
-		// A local attach is what lets DF election write esi_map. Re-run it now
-		// so an RT4 received before this create (recorded in the applier's
-		// membership but skipped at the time) elects a DF without waiting for
-		// the next BGP event.
-		if cfg.LocalAttached && s.reElect != nil {
-			s.reElect(esi)
-		}
-		// If EVPN auto-advertise is on and this ES is locally attached with an RD,
-		// originate its RT4 (Ethernet Segment route) for DF election. Non-fatal:
-		// the ES data-plane entry is created regardless. EsCreate is an upsert, so
-		// re-creating with rd cleared or local_attached=false must withdraw any
-		// RT4 previously advertised for this ESI (DisableES is a no-op otherwise).
-		if s.evpn != nil {
-			if cfg.LocalAttached && e.GetRd() != "" {
-				if err := s.evpn.EnableES(esi, e.GetRd()); err != nil {
-					s.logger.Warn("enable EVPN RT4 auto-advertise for ethernet segment",
-						zap.String("esi", e.Esi), zap.Error(err))
-				}
-			} else {
-				s.evpn.DisableES(esi)
-			}
 		}
 		resp.Created = append(resp.Created, e)
 	}
 
 	return connect.NewResponse(resp), nil
+}
+
+// createOne writes one segment and runs the hooks that follow, under opMu.
+func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) error {
+	esi, err := bpf.ParseValidESI(e.Esi)
+	if err != nil {
+		return err
+	}
+	cfg, err := protoToEsiCfg(e)
+	if err != nil {
+		return err
+	}
+	if err := vrfbgp.ValidateRD(e.GetRd()); err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()); err != nil {
+		return err
+	}
+	// A local attach is what lets DF election write esi_map. Re-run it now
+	// so an RT4 received before this create (recorded in the applier's
+	// membership but skipped at the time) elects a DF without waiting for
+	// the next BGP event.
+	if cfg.LocalAttached && s.reElect != nil {
+		s.reElect(esi)
+	}
+	// If EVPN auto-advertise is on and this ES is locally attached with an RD,
+	// originate its RT4 (Ethernet Segment route) for DF election, from the
+	// local_pe_src_addr this PE elects with. Non-fatal: the ES data-plane
+	// entry is created regardless. EsCreate is an upsert, so re-creating with
+	// rd cleared or local_attached=false must withdraw any RT4 previously
+	// advertised for this ESI (DisableES is a no-op otherwise).
+	if s.evpn == nil {
+		return nil
+	}
+	if !cfg.LocalAttached || e.GetRd() == "" {
+		s.evpn.DisableES(esi)
+		return nil
+	}
+	if err := s.evpn.EnableES(esi, e.GetRd(), cfg.LocalPeSrcAddr); err != nil {
+		s.logger.Warn("enable EVPN RT4 auto-advertise for ethernet segment",
+			zap.String("esi", e.Esi), zap.Error(err))
+	}
+	return nil
 }
 
 func (s *EthernetSegmentServer) EsDelete(
@@ -202,22 +218,32 @@ func (s *EthernetSegmentServer) EsDelete(
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: esiStr, Reason: err.Error()})
 			continue
 		}
-		existed, err := s.deleteEsi(esi)
+		existed, err := s.deleteOne(esi)
 		if err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: esiStr, Reason: err.Error()})
 			continue
 		}
-		if !existed {
-			continue
+		if existed {
+			resp.Deleted = append(resp.Deleted, esiStr)
 		}
-		// Withdraw any RT4 auto-advertised for this ES (a no-op if it was not).
-		if s.evpn != nil {
-			s.evpn.DisableES(esi)
-		}
-		resp.Deleted = append(resp.Deleted, esiStr)
 	}
 
 	return connect.NewResponse(resp), nil
+}
+
+// deleteOne deletes one segment and withdraws any RT4 auto-advertised for it
+// (a no-op if it was not), under opMu.
+func (s *EthernetSegmentServer) deleteOne(esi [bpf.ESILen]byte) (bool, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	existed, err := s.deleteEsi(esi)
+	if err != nil || !existed {
+		return existed, err
+	}
+	if s.evpn != nil {
+		s.evpn.DisableES(esi)
+	}
+	return true, nil
 }
 
 func (s *EthernetSegmentServer) EsList(
