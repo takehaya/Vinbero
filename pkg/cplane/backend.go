@@ -87,6 +87,28 @@ func envelopeCallTimeoutMs(reg Registration) uint32 {
 	return uint32(min(ms, math.MaxUint32))
 }
 
+// inputEnvelope is the configure blob of reg. The call timeout is left out
+// when it alone would take the blob past the instance's buffer limit, so a
+// registration whose envelope fitted before the field was sent still
+// registers and restores; its guest then keeps the work bound of a host that
+// does not send the timeout.
+func inputEnvelope(policy *inputPolicy, reg Registration) ([]byte, error) {
+	config, err := policy.configure(reg.Config, envelopeCallTimeoutMs(reg))
+	if err != nil || len(config) <= envelopeBufferLimit(reg) {
+		return config, err
+	}
+	return policy.configure(reg.Config, 0)
+}
+
+// envelopeBufferLimit is the most bytes the runtime hands the guest's
+// configure, applying its default the same way.
+func envelopeBufferLimit(reg Registration) int {
+	if reg.Limits.MaxBufferBytes > 0 {
+		return reg.Limits.MaxBufferBytes
+	}
+	return wasm.DefaultLimits().MaxBufferBytes
+}
+
 // One factory is used for initial registration, replacement and restart.
 func (m *Manager) instantiate(ctx context.Context, reg Registration, config []byte, ops *PluginOps, cache wazero.CompilationCache) (pluginInstance, error) {
 	grants, err := EncodeGrants(reg.Capabilities, reg.Families, reg.Behaviors, reg.Scope)

@@ -2,7 +2,10 @@ package cplane
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,7 +69,7 @@ func TestRegisteredEnvelopeCarriesTheCallTimeout(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { m.Close(context.Background()) })
-			reg := customRegistration(t, tc.backend, customGroupsConfig)
+			reg := timeoutRegistration(t, tc.backend, customGroupsConfig)
 			reg.Limits.CallTimeout = tc.given
 			if err := m.Register(context.Background(), reg); err != nil {
 				t.Fatal(err)
@@ -80,6 +83,70 @@ func TestRegisteredEnvelopeCarriesTheCallTimeout(t *testing.T) {
 			}
 			if input.CallTimeoutMs != tc.want {
 				t.Fatalf("envelope call timeout %d ms, want %d", input.CallTimeoutMs, tc.want)
+			}
+		})
+	}
+}
+
+// timeoutRegistration is customRegistration on the backend asked for, whatever
+// backend the example tests are set to run on.
+func timeoutRegistration(t *testing.T, backend, config string) Registration {
+	t.Helper()
+	reg := customRegistration(t, BackendNative, config)
+	if backend == BackendWASM {
+		mod, err := os.ReadFile("../../sdk/examples/cplane-custom-behavior/plugin.wasm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg.Backend, reg.NativeID, reg.NativeVersion, reg.Module = BackendWASM, "", "", mod
+	}
+	return reg
+}
+
+// The call timeout adds three bytes to the envelope. A registration whose
+// envelope without it fills the buffer limit exactly, as one stored before
+// the field was sent may, still registers: the timeout is left out and the
+// guest keeps the work bound of a host that does not send one.
+func TestEnvelopeAtTheBufferLimitLeavesTheTimeoutOut(t *testing.T) {
+	config := customGroupsConfig + strings.Repeat(" ", 4000)
+	policy, err := parseInputPolicy(customInputPolicy(16, 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	without, err := policy.configure([]byte(config), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		limit int
+		want  uint32
+	}{
+		{len(without), 0},
+		{len(without) + 2, 0},
+		{len(without) + 3, 2000},
+	} {
+		t.Run(fmt.Sprint(tc.limit-len(without)), func(t *testing.T) {
+			m, err := NewManager(ManagerConfig{AllowNative: true, Source: newFakeSource(), Claims: newFakeClaims(),
+				Headend: newFakeHeadendOps(), EncapSource: testEncapSource, LocatorInfo: testLocators(),
+				VRFBindings: testBindings()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { m.Close(context.Background()) })
+			reg := timeoutRegistration(t, BackendWASM, config)
+			reg.Limits.MaxBufferBytes = tc.limit
+			if err := m.Register(context.Background(), reg); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			p := m.plugins[reg.Name]
+			m.mu.Unlock()
+			input, err := sdk.DecodeInputConfig(p.config, sdk.FeatureBGPPath|sdk.FeatureInputContexts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if input.CallTimeoutMs != tc.want || len(p.config) > tc.limit {
+				t.Fatalf("envelope of %d bytes with call timeout %d ms at a limit of %d, want %d ms", len(p.config), input.CallTimeoutMs, tc.limit, tc.want)
 			}
 		})
 	}

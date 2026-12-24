@@ -193,6 +193,8 @@ func TestDecodeInputConfigRejectsMalformedFields(t *testing.T) {
 		{"contexts as varint", withField(4, protowire.VarintType, 1)},
 		{"max_paths as bytes", withField(5, protowire.BytesType, 1)},
 		{"max_paths beyond uint32", withField(5, protowire.VarintType, 1<<32)},
+		{"call_timeout_ms as bytes", withField(6, protowire.BytesType, 1)},
+		{"call_timeout_ms beyond uint32", withField(6, protowire.VarintType, 1<<32)},
 		{"truncated context name", func() []byte {
 			// Context message field 1 declared as bytes but cut short.
 			nested := []byte{0x0a, 0x05, 'a'}
