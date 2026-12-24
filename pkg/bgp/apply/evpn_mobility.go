@@ -26,7 +26,7 @@ import (
 // of every RT2 it holds for the MAC from another PE. A MAC that
 // moves macDupMoves times within macDupWindow is a duplicate: the RT2 holds
 // it, as an RT2 always did before, until the local entry is gone or no RT2
-// is left.
+// is left; the moves within macDupWindow still count after that.
 const (
 	macDupMoves  = 5
 	macDupWindow = 180 * time.Second
@@ -321,6 +321,14 @@ func (a *Applier) forgetMobility(mk macDPKey) {
 		t.tidy(mk)
 	}
 	a.unwatchIfIdle(mk)
+}
+
+// forgetMobilityWithoutRT2 is forgetMobility for mk if no RT2 for it is
+// installed. Caller holds evpnMu.
+func (a *Applier) forgetMobilityWithoutRT2(mk macDPKey) {
+	if len(a.evpn.macContribs[mk]) == 0 {
+		a.forgetMobility(mk)
+	}
 }
 
 // remoteMobility returns the highest sequence number of the RT2s installed

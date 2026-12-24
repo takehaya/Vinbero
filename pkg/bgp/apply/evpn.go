@@ -548,9 +548,12 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	prev, replaces := a.evpn.fdb[fk]
 	st, acquired, out := a.acquireFirstMacIP(mac, paths, prev, replaces)
 	if st.mac == nil && replaces && (out == esWaiting || !namesPeer(paths, prev.peer)) {
-		if !a.withdrawEVPNMac(fk, prev) {
+		// The RT2 is still there, over another path: its MAC ends its
+		// mobility state (a duplicate) only if none is installed after all.
+		if !a.withdrawEVPNMacAs(fk, prev, false) {
 			return esFailed
 		}
+		defer a.forgetMobilityWithoutRT2(prev.dpKey())
 		replaces = false
 		if out == esWaiting {
 			st, acquired, out = a.acquireFirstMacIP(mac, paths, prev, false)
@@ -1353,6 +1356,13 @@ func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error
 // down a MAC the remaining routes still back. It reports whether the
 // contribution is gone. Caller holds evpnMu.
 func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
+	return a.withdrawEVPNMacAs(fk, st, true)
+}
+
+// withdrawEVPNMacAs is withdrawEVPNMac; with gone false, fk is withdrawn
+// only to be installed again over another path, and the MAC keeps its
+// mobility state (see dropEVPNMac).
+func (a *Applier) withdrawEVPNMacAs(fk evpnFdbKey, st evpnFdbState, gone bool) bool {
 	mk := st.dpKey()
 	from, written := a.evpn.fdbFrom[mk]
 	_, unknown := a.evpn.fdbUnknown[mk]
@@ -1374,7 +1384,7 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 			return false
 		}
 	}
-	a.forgetEVPNMac(fk, st)
+	a.dropEVPNMac(fk, st, gone)
 	a.reconcileIRBNeighForEntryLocked(fk, st)
 	return true
 }
@@ -1397,14 +1407,9 @@ func (a *Applier) handOffMac(gone evpnFdbKey, mk macDPKey, mac net.HardwareAddr)
 	return true
 }
 
-// forgetEVPNMac drops a contribution from the ledgers and releases its peer.
-func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
-	a.dropEVPNMac(fk, st, true)
-}
-
-// dropEVPNMac is forgetEVPNMac; with gone false, fk is being replaced by a
-// new state of its own, so the MAC has not lost its last RT2 and keeps its
-// mobility state.
+// dropEVPNMac drops a contribution from the ledgers and releases its peer.
+// With gone false, fk is being replaced by a new state of its own, so the
+// MAC has not lost its last RT2 and keeps its mobility state.
 func (a *Applier) dropEVPNMac(fk evpnFdbKey, st evpnFdbState, gone bool) {
 	mk := st.dpKey()
 	delete(a.evpn.fdb, fk)

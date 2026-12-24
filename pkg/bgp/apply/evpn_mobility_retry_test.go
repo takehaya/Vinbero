@@ -3,7 +3,9 @@ package apply
 import (
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
@@ -109,5 +111,30 @@ func TestEVPNTakeoverFromALocalSegmentIsNoMoveBesideAnotherRT2(t *testing.T) {
 	}
 	if m := a.evpn.mobility.macs[macDPKey{100, mobilityMAC}]; m == nil || len(m.moves) != 0 {
 		t.Errorf("the takeover from a local segment counted a move: %+v", m)
+	}
+}
+
+// An RT2 of a duplicate MAC that comes again with another SID while the
+// unicast peer range is full is withdrawn to free its index and installed
+// again. The MAC had its RT2 throughout and stays a duplicate.
+func TestEVPNReplacedRT2KeepsADuplicateInAFullRange(t *testing.T) {
+	a, fh := evpnApplier(t)
+	now := time.Unix(1000, 0)
+	a.evpn.mobility.now = func() time.Time { return now }
+	a.evpn.mobility.macs[macDPKey{100, mobilityMAC}] = &macMobility{duplicate: true}
+	a.evpn.mobility.watch(macDPKey{100, mobilityMAC})
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0))
+	fillUnicast(a, fh, 0)
+	now = now.Add(macDupWindow)
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d3::", "2001:db8::2", 0))
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d3::") {
+		t.Fatalf("FDB entry points at peer %d, want the new SID", e.PeerIndex)
+	}
+	if claim(t, a, fh) {
+		t.Error("replacing the RT2 in a full range ended a duplicate")
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: mobilityRT2("65000:2", "fd00:2:2:d3::", "2001:db8::2", 0)})
+	if m := a.evpn.mobility.macs[macDPKey{100, mobilityMAC}]; m != nil && m.duplicate {
+		t.Error("the duplicate stayed after its last RT2 was withdrawn")
 	}
 }
