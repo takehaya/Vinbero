@@ -56,19 +56,54 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 		p.applyMu.Unlock()
 		return err
 	}
+	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	usesComposition := p.strictInputs && (p.latestComposition != nil || p.compositionValid)
+	waits := p.bindingEditWaitsLocked()
+	// Asked without bindingsFollowedLocked, which owes a binding edit to a
+	// generation still handing over: a drain is not one.
+	follows := p.gen.followsBindings()
 	p.mu.Unlock()
-	if p.advertisedIndependently || !usesComposition {
-		_, rerr := p.reconcileAdvertisedLocked(ctx)
-		p.applyMu.Unlock()
-		return errors.Join(err, rerr)
+	if waits || p.advertisedIndependently || !usesComposition {
+		// Only what names the SID goes. The drain re-derives nothing from
+		// the bindings: a binding edit is applied, or waits for a replay,
+		// on its own path, and a declaration a newer composition replaced
+		// is not the drain's to advertise again. Nor is a composition
+		// rebuilt during a replay; its publication applies it in full.
+		return errors.Join(err, p.withdrawDrainedLocked(ctx, usesComposition))
 	}
-	// A composition is re-derived as a whole and takes applyMu itself; one
-	// naming a SID past its deadline fails as it does for a released SID.
-	p.applyMu.Unlock()
-	_, rerr := p.reconcileComposition(ctx)
+	if !follows {
+		return err
+	}
+	// A composition is re-derived as a whole, under the same hold of
+	// applyMu as the decision; one naming a SID past its deadline fails as
+	// it does for a released SID. A replay that began since the decision
+	// (holdInputReplay takes only p.mu) leaves the composition as it is,
+	// and only what names the SID goes, as during any replay.
+	_, rerr := p.reconcileCompositionLocked(ctx, unreadySkips)
+	if errors.Is(rerr, errInputNotReady) {
+		rerr = p.withdrawDrainedLocked(ctx, true)
+	}
 	return errors.Join(err, rerr)
+}
+
+// withdrawDrainedLocked withdraws only the routes naming a SID the drain
+// expired, re-deriving nothing. A composition's route it withdraws leaves the
+// composition no longer applied as a whole, so declaring it again, even
+// unchanged, applies it in full (applyComposition) rather than take the
+// shortcut that would leave the route off the wire. Called with applyMu held.
+func (p *PluginOps) withdrawDrainedLocked(ctx context.Context, usesComposition bool) error {
+	if p.advertise == nil {
+		return nil
+	}
+	before := p.advertise.LiveCount(p.owner)
+	_, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{keepBindings: true, withdrawOnly: true})
+	// Counted by key, not by prefix (withdrawnPrefixes): the route of one
+	// VRF goes while another VRF's route of the prefix stays.
+	if usesComposition && !p.advertisedIndependently && (p.advertise.LiveCount(p.owner) < before || err != nil) {
+		p.compositionHash = [32]byte{}
+	}
+	return err
 }
 
 // routeSIDs is the set of SIDs this owner's live routes name. Called with
