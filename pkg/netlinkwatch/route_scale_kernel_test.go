@@ -282,7 +282,13 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			}
 			var lags []time.Duration
 			for p, at := range deletedAt {
-				lags = append(lags, sink.at(p).Sub(at))
+				// The sink keeps the first removal of each prefix, so a
+				// withdrawal before the route was deleted shows here.
+				lag := sink.at(p).Sub(at)
+				if lag < 0 {
+					t.Errorf("%v withdrawn %v before its route was deleted", p, -lag)
+				}
+				lags = append(lags, lag)
 			}
 			slices.Sort(lags)
 			t.Logf("routes=%d rate=%d/s removals=%d lag median=%v p90=%v max=%v drained %v after the last; cpu=%.2f cores over %v; dumps=%d (%.0f%% of wall time); subscription errors=%q; load=%q",
