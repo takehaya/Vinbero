@@ -396,7 +396,19 @@ func (p *PluginOps) applyComposedHeadends(d compositionDesired) error {
 
 // applyComposition orders dependents before their forwarding changes. Failure
 // retains ownership and the latest desired set for a bounded retry.
-func (p *PluginOps) applyComposition(txn *applyTxn) error {
+//
+// With routesSuperseded an ADVERTISE declaration committed after txn says what
+// the plugin advertises, so the composition's own routes are not advertised:
+// the caller re-derives that declaration once the rest is applied.
+func (p *PluginOps) applyComposition(txn *applyTxn, routesSuperseded bool) error {
+	if err := p.payRebuildWithdrawLocked(); err != nil {
+		return err
+	}
+	// The input can be lost while the withdrawal runs (markInputLost takes
+	// only p.mu).
+	if p.isStale(txn) {
+		return errStaleAfterWithdrawal
+	}
 	m := txn.composition
 	d, err := p.normalizeComposition(m)
 	if err != nil {
@@ -412,7 +424,9 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 	p.mu.Lock()
 	sweepRestored := p.restoredSweepDueLocked(txn.inputEpoch)
 	p.mu.Unlock()
-	if p.compositionValid && hash == p.compositionHash {
+	// An ADVERTISE declaration committed since the composition was applied
+	// is older than this one, which takes the routes back.
+	if p.compositionValid && hash == p.compositionHash && !(p.advertiseDeclHeld && p.advertiseDeclSeq < txn.seq) {
 		if sweepRestored && p.services.holdsRestoredEVPN(p.owner) {
 			return p.sweepRestoredEVPNLocked()
 		}
@@ -420,9 +434,11 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 	}
 	p.compositionValid = false
 	if p.advertise != nil {
-		p.forgetAdvertiseDeclLocked()
-		if err = p.advertise.WithdrawOwner(context.Background(), p.owner); err != nil {
+		if err = p.withdrawAllLocked(context.Background()); err != nil {
 			return err
+		}
+		if p.isStale(txn) {
+			return errStaleAfterWithdrawal
 		}
 	}
 	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
@@ -445,7 +461,7 @@ func (p *PluginOps) applyComposition(txn *applyTxn) error {
 			return err
 		}
 	}
-	if len(d.routes) > 0 {
+	if len(d.routes) > 0 && !routesSuperseded {
 		if _, err = p.advertise.Apply(context.Background(), p.owner, d.routes, p.quotas.MaxAdvertisedRoutes); err != nil {
 			return err
 		}
@@ -685,44 +701,216 @@ func (p *PluginOps) OutputState() (uint64, uint64, string) {
 // revision. Withdraw dependents and reconcile the latest declaration again.
 func (p *PluginOps) reconcileComposition(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	follows := p.bindingsFollowedLocked()
 	p.mu.Unlock()
 	if !follows {
-		p.applyMu.Unlock()
 		return 0, nil
 	}
+	_, err := p.reconcileCompositionLocked(ctx, unreadyRebuilds)
+	return 0, err
+}
+
+// unreadyMode is what reconcileCompositionLocked does when the input is not
+// ready, as during a replay.
+type unreadyMode int
+
+const (
+	// unreadyRebuilds withdraws every route and applies nothing again.
+	unreadyRebuilds unreadyMode = iota
+	// unreadyDefers leaves the routes as they are and the binding edit
+	// owed to the replay's publication (see ReconcileAdvertised).
+	unreadyDefers
+	// unreadySkips leaves the routes as they are and returns
+	// errInputNotReady, owing nothing: for a caller that is not a binding
+	// edit (DrainLocalSIDs).
+	unreadySkips
+)
+
+// errInputNotReady: the input is not ready, so a composition was not rebuilt
+// (unreadySkips).
+var errInputNotReady = errors.New("composition: the input is not ready")
+
+// reconcileCompositionLocked is reconcileComposition for a caller that holds
+// applyMu and has seen the generation follow bindings. The withdrawal and the
+// re-application run under one hold of it, so no declaration lands between
+// them. It reports whether it rebuilt the composition, which then also put
+// back a later ADVERTISE declaration (restoreNewerAdvertiseLocked). An input
+// that is not ready is handled as unready says.
+func (p *PluginOps) reconcileCompositionLocked(ctx context.Context, unready unreadyMode) (bool, error) {
 	p.mu.Lock()
 	txn := p.latestComposition
 	ready := p.inputReady && p.inputFault == ""
+	if !ready && unready == unreadyDefers {
+		p.bindingReconcileOwed = true
+	}
 	fullyApplied := p.outputFailure == "" && !p.inputCleanupPending &&
 		p.appliedRevision == p.desiredRevision && len(p.pending) == 0
 	p.mu.Unlock()
+	switch {
+	case !ready && unready == unreadyDefers:
+		return true, nil
+	case !ready && unready == unreadySkips:
+		return false, errInputNotReady
+	}
 	// A notification may concern another VRF. Revalidate first and preserve
 	// the complete applied set only if its host-derived values still match.
 	if p.compositionValid && txn != nil && ready && fullyApplied {
 		if desired, err := p.normalizeComposition(txn.composition); err == nil {
 			if digest, err := compositionDigest(txn.composition, desired); err == nil && digest == p.compositionHash {
-				p.applyMu.Unlock()
-				return 0, nil
+				return false, nil
 			}
 		}
 	}
+	saved := p.advertiseDeclStateLocked()
+	applied, deferred, err := p.withdrawAndReapplyLocked(ctx, txn, ready, unready, saved)
+	switch {
+	case deferred && unready == unreadySkips:
+		return false, errInputNotReady
+	case deferred:
+		return true, nil
+	}
+	ready = p.readyAfterWithdrawalLocked(ready, unready != unreadySkips)
+	superseded := saved.newerThan(p.compositionSeq(txn))
+	switch {
+	case ready && superseded && applied:
+		// The re-application put the later declaration back.
+	case ready && superseded:
+		// Reported, and retried (reconcileBindingAdvertisedLocked).
+		_, rerr := p.restoreNewerAdvertiseLocked(saved, p.compositionSeq(txn))
+		err = errors.Join(err, rerr)
+	default:
+		// Everything was withdrawn, and nothing declared later puts
+		// routes back.
+		p.forgetAdvertiseDeclLocked()
+	}
+	return true, err
+}
+
+// withdrawAndReapplyLocked withdraws every route of the owner and applies txn
+// again if it may be, reporting whether it tried. A failure of either step
+// holds txn for retry, and a failed withdrawal is repeated first by the
+// retry. A replay that began since the caller looked leaves the routes as
+// they are, before anything is withdrawn (deferred), unless unready says to
+// rebuild; with unreadyDefers it owes the edit too. Called with applyMu held.
+func (p *PluginOps) withdrawAndReapplyLocked(ctx context.Context, txn *applyTxn, ready bool, unready unreadyMode, saved advertiseDeclState) (applied, deferred bool, err error) {
+	reapply := txn != nil && ready && !p.isStale(txn)
+	if txn != nil && ready && !reapply && p.replayBegunSinceLocked(unready) {
+		return false, true, nil
+	}
 	p.compositionValid = false
 	if p.advertise != nil {
-		p.forgetAdvertiseDeclLocked()
 		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
-			p.applyMu.Unlock()
-			return 0, err
+			// Repeated by the retry of txn, or on its own
+			// (retryRebuildWithdraw) when there is nothing to apply.
+			p.setRebuildWithdrawOwedLocked(true)
+			if reapply {
+				p.holdForRetry(txn)
+			}
+			return false, false, err
 		}
+		p.setRebuildWithdrawOwedLocked(false)
 	}
-	p.applyMu.Unlock()
-	if txn == nil || !ready {
-		return 0, nil
+	// The input can be lost while the withdrawal runs (markInputLost takes
+	// only p.mu); a declaration of the lost input is not applied.
+	if reapply && p.isStale(txn) {
+		reapply = false
 	}
-	if err := p.applyTransaction(txn); err != nil {
+	if !reapply {
+		return false, false, nil
+	}
+	restoreErr, err := p.applyCompositionTxnWithLocked(txn, saved)
+	if err != nil {
 		p.holdForRetry(txn)
-		return 0, err
+		return true, false, errors.Join(err, restoreErr)
 	}
-	return 0, nil
+	// A retry an earlier rebuild of txn held is done. A later declaration
+	// that could not be put back is retried on its own.
+	p.dropPending(txn.kind, txn.seq)
+	return true, false, restoreErr
+}
+
+// readyAfterWithdrawalLocked looks at the input again once a rebuild
+// withdrew, as either move takes only p.mu. A replay that began meanwhile is
+// owed the edit, and a later ADVERTISE declaration is still put back, as
+// ADVERTISE routes follow an edit during a replay; an input lost meanwhile
+// puts back nothing. Without owe (a drain, not a binding edit) nothing is
+// owed. Called with applyMu held; it takes p.mu.
+func (p *PluginOps) readyAfterWithdrawalLocked(ready, owe bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !ready || p.inputFault != "" {
+		return false
+	}
+	if !p.inputReady && owe {
+		p.bindingReconcileOwed = true
+	}
+	return true
+}
+
+// replayBegunSinceLocked reports whether the input stopped being ready, for a
+// caller that does not rebuild then (unready); a binding edit's
+// (unreadyDefers) is owed to the replay's publication (replayBegunLocked).
+// Called with applyMu held; it takes p.mu.
+func (p *PluginOps) replayBegunSinceLocked(unready unreadyMode) bool {
+	switch unready {
+	case unreadyDefers:
+		return p.replayBegunLocked()
+	case unreadySkips:
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.inputReady
+	}
+	return false
+}
+
+// replayBegunLocked reports whether the input stopped being ready, and owes
+// the binding edit to the replay's publication if so. Called with applyMu
+// held; it takes p.mu.
+func (p *PluginOps) replayBegunLocked() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inputReady {
+		return false
+	}
+	p.bindingReconcileOwed = true
+	return true
+}
+
+// errStaleAfterWithdrawal: the declaration being applied went stale while
+// the owner's routes were withdrawn first, so the rest of it is not applied.
+var errStaleAfterWithdrawal = errors.New("composition: the input changed while the plugin's routes were withdrawn")
+
+// payRebuildWithdrawLocked repeats the withdrawal a composition rebuild could
+// not finish (rebuildWithdrawOwed). Called with applyMu held.
+func (p *PluginOps) payRebuildWithdrawLocked() error {
+	if !p.rebuildWithdrawOwed || p.advertise == nil {
+		return nil
+	}
+	if err := p.advertise.WithdrawOwner(context.Background(), p.owner); err != nil {
+		return err
+	}
+	p.setRebuildWithdrawOwedLocked(false)
+	return nil
+}
+
+// setRebuildWithdrawOwedLocked sets rebuildWithdrawOwed. Called with applyMu
+// held; it takes p.mu.
+func (p *PluginOps) setRebuildWithdrawOwedLocked(owed bool) {
+	p.mu.Lock()
+	p.rebuildWithdrawOwed = owed
+	p.mu.Unlock()
+}
+
+// compositionSeq is the commit sequence of the newest composition: txn, or
+// one applied after it.
+func (p *PluginOps) compositionSeq(txn *applyTxn) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seq := p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION]
+	if txn != nil && txn.seq > seq {
+		seq = txn.seq
+	}
+	return seq
 }

@@ -352,7 +352,9 @@ composition は、宣言 (revision を除く) が前回 apply に成功したも
 lease の検査も、map への書き込みも広告もしません。この宣言は 30 秒を過ぎ
 ても全量 apply になりません。host が前回の composition を覚えていないとき
 (instance の開始の後、入力を失った後、出力の適用が途中で失敗した後) は、
-この省略をせずに apply します。
+この省略をせずに apply します。その composition の後に ADVERTISE の宣言を
+適用したときも省略しません。composition を宣言し直すと経路を ADVERTISE
+から取り戻すためです (後述の VRF binding による再導出を参照)。
 
 次の場合は全量 apply にします。owner map を走査して owner が持つ entry を
 求め、宣言に無い entry と、一覧に出ない形の key を prune し、宣言した全
@@ -956,13 +958,61 @@ binding が変わった時点で再導出します。unbind も同じで、bindi
 
 再導出の元は、plugin が最後に適用した ADVERTISE の宣言で、wire に残っている経路
 ではありません。unbind で wire から降ろした経路は、その VRF を bind し直した時点で
-戻ります。同じ RD を持つ 2 つの VRF が同じ prefix を宣言したときは、wire にある経路を
-残し、もう一方は広告しません。RD の変更で経路の key が移り、移った先の key を別の plugin が持っている
+戻ります。同じ RD を持つ 2 つの VRF が同じ prefix を宣言したときは、その key で広告する経路は 1 つで、
+wire にある経路を残します。どれも wire にないとき (composition を組み立て直すために経路を
+すべて withdraw した後や、wire にあった経路が経路を失った 3 つ目の VRF のものだったときなど) は、
+名前が先に並ぶ VRF の経路を広告します。RD の変更で経路の key が移り、移った先の key を別の plugin が持っている
 ときや BGP への広告が失敗したときは、再導出を worker の timer で再試行し、成功する
-まで stats の `pending_declarations` に数えます。plugin が local SID を手放したために
+まで stats の `pending_declarations` に数えます。他の経路はその間も再導出します。経路を 1 つずつ
+広告するので、別の plugin が持つ key や、built-in exporter など別の producer が同じ NLRI を
+広告していて BGP が拒む経路があっても、残りの経路は止まりません。plugin が local SID を手放したために
 降ろした経路は、宣言に残っていても戻しません。その withdraw が失敗したときは SID も
 残るので、宣言からも外しません。適用が途中で失敗した宣言は元にせず、
 そのとき wire に残った経路を元にします。plugin には失敗を返しているためです。
+
+input policy を持つ plugin が ADVERTISE で広告した経路も、同じように再導出します。
+composition を使う plugin では、composition と ADVERTISE のうち後に宣言した方が経路を
+決めます。composition を後から宣言し直すと、内容が同じでも ADVERTISE の経路を withdraw
+して composition の経路を広告します。それより前に宣言して再試行を待っている ADVERTISE は
+適用しません。composition をまだ適用できないときも同じです。その ADVERTISE の再導出が
+残っていても、binding がなくなった VRF の経路と、RD か route target が変わった経路を
+withdraw するだけで、何も広告しません。この再導出は composition を適用するまで再試行します。
+replay が composition を捨てると、その宣言がまた経路を決めるためです。その間に binding が変わると
+composition を組み立て直すので plugin の経路はすべて withdraw され、composition を適用
+できるようになった時点で、その再試行が composition の経路を広告します。ADVERTISE の宣言を
+再導出している途中で composition が commit されると、次の経路を広告する前に再導出を止め、
+その再試行も同じように扱います。逆は成り立ちません。再試行を待っている composition は、
+その後に commit した ADVERTISE の宣言が同じく再試行を待っていても、適用できるようになった
+時点で経路も含めて適用します。経路は、その宣言を適用した時点で置き換えます。先に宣言した
+composition の経路を引き取るのは、全部または途中まで wire の経路を変えた ADVERTISE の宣言
+だけです。replay を公開するときは
+宣言をした順に適用するので、composition の経路が、その後に宣言した ADVERTISE に置き
+換わるまでの短い間 wire に載ることがあります。binding の変更や再試行で composition を組み立て直すときは経路をいったん
+全部 withdraw します。その composition より後に ADVERTISE を宣言していれば、composition
+の経路は広告せず、組み立て直した後に ADVERTISE の宣言から広告し直します。withdraw に
+失敗したときは composition の再試行で withdraw からやり直します。適用し直す composition
+がないとき (replay が composition を宣言し直さなかったときなど) は withdraw だけを再試行
+し、`pending_declarations` に数えます。
+
+composition を使う plugin では、replay の間に binding が変わったときは経路をそのまま
+残し、replay を公開した時点で反映します。replay の間の宣言は公開まで保持されるので、
+その場で withdraw すると replay の間 wire に何も残らないためです。input policy を持つ
+plugin で、wire にある経路が ADVERTISE の宣言から来たものでなければ、composition を使う
+plugin として扱います。composition の適用が途中で失敗したときや、置き換えた instance から
+引き継いだときも同じです。local SID の drain は、期限を迎えた SID を指す ADVERTISE の経路を withdraw するだけで、
+何も再導出しません。replay の間は composition の経路にも同じようにします。replay が失敗し続けると、unbind した VRF の経路も公開まで残ります。入力の失敗で cleanup を待つ plugin でも、
+cleanup の後の replay を公開した時点で反映します。composition を使わない plugin は
+replay の間も ADVERTISE の経路をその場で再導出し、失敗した再導出も replay の間に再試行
+します。公開の前に plugin を置き換えて経路を引き継いだときは、新しい instance で反映し、
+前の instance が再試行していた withdraw も新しい instance が引き継ぎます。前の instance の
+composition から引き継いだ経路も、新しい instance の replay を公開するまで待ちます。ADVERTISE の
+宣言から引き継いだ経路は、composition を使わない plugin と同じくその場で再導出します。
+ただし、それまでに新しい instance の replay が composition を commit していれば待ちます。経路を
+引き継いだ instance は ADVERTISE の宣言も引き継ぐので、置き換えの前に unbind で降ろした
+経路も、bind し直した時点で戻ります。binding の変更を各 plugin に反映している間に登録し
+直された plugin にも、同じ変更を反映します。そうした plugin に届けるため、host は plugin
+の一覧を最大 4 回たどります。変更が届く前に毎回置き換えられた plugin には、次の binding の
+変更で反映します。
 
 ### headend の VRF と prefix
 
@@ -1629,7 +1679,7 @@ built-in に届きません。
   引継ぎが panic したときは、登録の終わりで止まったことを反映します。
   旧 instance を止める前に登録が panic したときは、登録の終わりで旧 instance を止めてから、新しい instance を引継ぎの前に止まったものとして扱います。
   旧 instance の停止そのものが途中で panic しても、登録の終わりで停止を最後まで行うので、registry の外で書き続ける instance は残りません。
-  引継ぎの間に VRF binding が変わったときは、新しい instance にはすぐには反映せず、引継ぎを終えて owner を持った時点で反映します。
+  引継ぎの間に VRF binding が変わったときは、新しい instance にはすぐには反映せず、引継ぎを終えて owner を持った時点で反映します。input policy を持ち、経路が composition から来た plugin では、その後に新しい instance の replay を公開した時点で反映します。新しい instance が ADVERTISE の宣言から引き継いだ経路は、引継ぎを終えた時点で再導出します。
 - daemon の shutdown では flush しません。
 - unregister は flush が成功してから claim と store を手放します。先に
   手放すと、flush が失敗したときに retry する手段が無くなります。claim を

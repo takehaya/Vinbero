@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
 // holdAdvertiseDeclLocked records routes, resolved by the scope check, as the
@@ -31,6 +33,21 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.mu.Lock()
 	p.advertiseReconcileOwed = false
 	p.mu.Unlock()
+}
+
+// withdrawAllLocked withdraws every route of the owner, which no longer
+// comes from an ADVERTISE declaration (forgotten even if the withdrawal fails
+// part way). A failure is owed (rebuildWithdrawOwed) apart from whatever
+// called it, which a replay can discard; once it succeeds, nothing is owed.
+// Called with applyMu held.
+func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
+	p.forgetAdvertiseDeclLocked()
+	if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+		p.setRebuildWithdrawOwedLocked(true)
+		return err
+	}
+	p.setRebuildWithdrawOwedLocked(false)
+	return nil
 }
 
 // unownedKey names a route whose SID is not the plugin's any more, by its
@@ -67,27 +84,77 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 	if p.advertise == nil {
 		return 0, nil
 	}
+	if p.declSupersededLocked() {
+		// A composition committed since is the newer statement of the
+		// routes; its own apply, or its retry, decides them. Until then
+		// the edit only takes away what the bindings refuse or moved: it
+		// originates nothing the composition may have dropped.
+		n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{withdrawOnly: true})
+		// Until a composition that replaced the declaration is applied,
+		// the edit stays owed: a replay can discard the composition
+		// (beginInputReplay), and the declaration then decides the routes
+		// again. Applying the composition forgets the declaration.
+		p.setAdvertiseReconcileOwed(err != nil || !p.declAppliedOverLocked())
+		return n, err
+	}
+	// Routes a rebuild still owes withdrawing are not the plugin's to keep,
+	// nor to take for a declaration: they go first.
+	if err := p.payRebuildWithdrawLocked(); err != nil {
+		p.setAdvertiseReconcileOwed(p.advertiseDeclHeld)
+		return 0, err
+	}
 	if !p.advertiseDeclHeld {
 		if live := p.advertise.LiveRoutes(p.owner); len(live) > 0 {
 			p.holdAdvertiseDeclLocked(live, 0)
 			p.advertisedIndependently = true
 		}
 	}
-	n, err := p.reconcileAdvertisedLocked(ctx, true)
-	p.mu.Lock()
-	p.advertiseReconcileOwed = err != nil && p.advertiseDeclHeld
-	p.mu.Unlock()
+	n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{fromDecl: true})
+	p.setAdvertiseReconcileOwed(err != nil && p.advertiseDeclHeld)
 	return n, err
+}
+
+// setAdvertiseReconcileOwed sets advertiseReconcileOwed. It takes p.mu.
+func (p *PluginOps) setAdvertiseReconcileOwed(owed bool) {
+	p.mu.Lock()
+	p.advertiseReconcileOwed = owed
+	p.mu.Unlock()
+}
+
+// declSupersededLocked reports whether the kept declaration was declared
+// before a composition that was applied or committed since. Called with
+// applyMu held; it takes p.mu.
+func (p *PluginOps) declSupersededLocked() bool {
+	if !p.advertiseDeclHeld {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.advertiseDeclSeq < p.newestCompositionLocked()
+}
+
+// declAppliedOverLocked reports whether a composition applied since replaced
+// the kept declaration. Called with applyMu held; it takes p.mu.
+func (p *PluginOps) declAppliedOverLocked() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.advertiseDeclSeq < p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION]
 }
 
 // retryAdvertiseReconcile runs a binding edit's re-derivation that failed
 // (reconcileBindingAdvertisedLocked), once the generation follows bindings
-// and, with an input policy, its input is ready.
+// and the edit would not wait for a replay (bindingEditWaitsLocked).
 func (p *PluginOps) retryAdvertiseReconcile() {
+	p.mu.Lock()
+	owed := p.advertiseReconcileOwed
+	p.mu.Unlock()
+	if !owed {
+		return
+	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	due := p.advertiseReconcileOwed && p.gen.followsBindings() && (!p.strictInputs || p.inputReady)
+	due := p.advertiseReconcileOwed && p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
 	if !due {
 		return
@@ -98,4 +165,106 @@ func (p *PluginOps) retryAdvertiseReconcile() {
 		return
 	}
 	p.logger.Info("re-derived a plugin's advertisements after a VRF binding change that had failed")
+}
+
+// retryRebuildWithdraw repeats a rebuild's withdrawal that failed when no
+// composition was there to apply again -- the replay restated none, or a newer
+// declaration made it stale -- so nothing else would.
+func (p *PluginOps) retryRebuildWithdraw() {
+	// Looked at under mu first: the worker runs this before each batch,
+	// and must not wait on applyMu for nothing (a takeover holds it).
+	p.mu.Lock()
+	owed := p.rebuildWithdrawOwed
+	p.mu.Unlock()
+	if !owed {
+		return
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	if !p.rebuildWithdrawOwed {
+		return
+	}
+	if err := p.payRebuildWithdrawLocked(); err != nil {
+		p.logger.Debug("withdrawing a plugin's routes for a VRF binding change still fails", zap.Error(err))
+		return
+	}
+	p.logger.Info("withdrew a plugin's routes for a VRF binding change that had failed")
+}
+
+// advertiseDeclState is what advertiseDeclStateLocked saves of the kept
+// ADVERTISE declaration.
+type advertiseDeclState struct {
+	routes []AdvertisedRoute
+	seq    uint64
+	held   bool
+}
+
+// advertiseDeclStateLocked saves the kept ADVERTISE declaration before a
+// composition withdraws the owner's routes. Called with applyMu held.
+func (p *PluginOps) advertiseDeclStateLocked() advertiseDeclState {
+	return advertiseDeclState{routes: p.advertiseDecl, seq: p.advertiseDeclSeq, held: p.advertiseDeclHeld}
+}
+
+// newerThan reports whether the saved declaration was declared after the
+// composition committed as compositionSeq. With no composition (0) a held
+// declaration is the newer, though it was taken over with no sequence.
+func (s advertiseDeclState) newerThan(compositionSeq uint64) bool {
+	return s.held && (s.seq > compositionSeq || compositionSeq == 0)
+}
+
+// restoreNewerAdvertiseLocked puts back the ADVERTISE declaration saved, and
+// re-derives it, when a composition committed as compositionSeq was rebuilt
+// or retried, which withdraws every route, although the plugin declared the
+// ADVERTISE set after it. A failed re-derivation is retried
+// (reconcileBindingAdvertisedLocked). It reports whether it put the
+// declaration back, and the re-derivation's failure. Called with applyMu
+// held.
+func (p *PluginOps) restoreNewerAdvertiseLocked(saved advertiseDeclState, compositionSeq uint64) (bool, error) {
+	if !saved.newerThan(compositionSeq) {
+		return false, nil
+	}
+	p.holdAdvertiseDeclLocked(saved.routes, saved.seq)
+	p.advertisedIndependently = len(saved.routes) > 0
+	_, err := p.reconcileBindingAdvertisedLocked(context.Background())
+	if err != nil {
+		p.logger.Warn("could not advertise again what a plugin declared after its composition",
+			zap.Error(err))
+	}
+	return true, err
+}
+
+// inheritAdvertiseDecl takes over old's ADVERTISE declaration when p took
+// over the routes old held, so a binding edit re-derives what old declared,
+// including a route an unbind or a failed RD move had withdrawn. Without a
+// declaration the live routes of a plugin with an input policy came from old's
+// composition, which p's replay restates (usesCompositionLocked). A
+// binding edit old left owed -- its replay had not been published, or its
+// re-derivation or a rebuild's withdrawal was still failing -- is p's to
+// apply. The declaration counts as older than any p commits. Both share
+// applyMu (one manager).
+func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.inheritAdvertiseDeclLocked(old)
+}
+
+// inheritAdvertiseDeclLocked is inheritAdvertiseDecl for a caller holding
+// applyMu.
+func (p *PluginOps) inheritAdvertiseDeclLocked(old *PluginOps) {
+	if old.advertiseDeclHeld && !p.advertiseDeclHeld {
+		p.holdAdvertiseDeclLocked(old.advertiseDecl, 0)
+		p.advertisedIndependently = old.advertisedIndependently
+	}
+	old.mu.Lock()
+	owed := old.bindingReconcileOwed || old.advertiseReconcileOwed || old.rebuildWithdrawOwed
+	old.mu.Unlock()
+	if old.rebuildWithdrawOwed {
+		p.setRebuildWithdrawOwedLocked(true)
+	}
+	if !owed {
+		return
+	}
+	p.mu.Lock()
+	p.bindingReconcileOwed = true
+	p.mu.Unlock()
 }

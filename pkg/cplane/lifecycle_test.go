@@ -637,11 +637,23 @@ func TestBindingEditDuringTheWindowThroughTheManager(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	succ.ops.mu.Lock()
-	owed = succ.ops.bindingReconcileOwed
-	succ.ops.mu.Unlock()
-	if owed || succ.ops.generation() != genHolds {
-		t.Fatalf("after the handover: owed %v, state %d", owed, succ.ops.generation())
+	if got := succ.ops.generation(); got != genHolds {
+		t.Fatalf("after the handover: state %d", got)
+	}
+	// With an input policy the edit then waits for the successor's replay
+	// to be published, and is applied with it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		succ.ops.mu.Lock()
+		owed, ready := succ.ops.bindingReconcileOwed, succ.ops.inputReady
+		succ.ops.mu.Unlock()
+		if ready && !owed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the replay: owed %v, input ready %v", owed, ready)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
