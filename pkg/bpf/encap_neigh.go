@@ -851,9 +851,11 @@ const sweepsBeforeDrop = 2
 // walk that failed part-way may add destinations, never remove them. A
 // dropped destination's next hops keep their entries.
 func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
-	// Events from before the walk are covered by it, except a carrier that
-	// came back; writes during the walk are collected.
-	relink := k.takeEvents().relink
+	// Events from before the walk are covered by a complete walk, except a
+	// carrier that came back; writes during the walk are collected. A walk
+	// that fails part-way covers only what it saw, so the writes from before
+	// it count as seen and a route change before it re-resolves the set.
+	ev := k.takeEvents()
 	k.pmu.Lock()
 	k.walkNotified = map[netip.Addr]struct{}{}
 	k.pmu.Unlock()
@@ -880,14 +882,27 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	for d := range notified {
 		seen[d] = struct{}{}
 	}
+	if werr != nil {
+		for d := range ev.pending {
+			seen[d] = struct{}{}
+		}
+	}
 	list := make([]netip.Addr, 0, len(seen))
 	for d := range seen {
 		list = append(list, d)
 		delete(k.missed, d)
 	}
 	if werr != nil {
-		// Incomplete: add and re-resolve what was seen, keep the rest.
-		err := k.resolveLocked(list, false, relink)
+		// Incomplete: add and re-resolve what was seen, keep the rest (all
+		// of it re-resolved after a route change).
+		if ev.reroute {
+			for d := range k.dests {
+				if _, ok := seen[d]; !ok {
+					list = append(list, d)
+				}
+			}
+		}
+		err := k.resolveLocked(list, false, ev.relink)
 		return k.targetsLocked(), errors.Join(werr, err)
 	}
 	for d := range k.dests {
@@ -901,7 +916,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 		}
 		delete(k.missed, d)
 	}
-	err := k.resolveLocked(list, true, relink)
+	err := k.resolveLocked(list, true, ev.relink)
 	return k.targetsLocked(), err
 }
 
@@ -1016,6 +1031,7 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 				if err := k.neigh.setManaged(t.Ifindex, t.IP, 0); err != nil {
 					k.logger.Debug("cannot re-probe an encapsulation next hop after its carrier came back",
 						zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP), zap.Error(err))
+					errs = append(errs, err)
 				}
 			}
 			continue
@@ -1467,6 +1483,7 @@ func (k *EncapNeighKeeper) failedLeft(what string, err error) bool {
 type retryBackoff struct {
 	min, next time.Duration
 	c         <-chan time.Time
+	after     func(time.Duration) <-chan time.Time // time.After when nil
 }
 
 // settle arms the retry if failed and none is armed, and resets the wait
@@ -1482,7 +1499,11 @@ func (r *retryBackoff) settle(failed bool) {
 	if r.next == 0 {
 		r.next = r.min
 	}
-	r.c = time.After(r.next)
+	after := r.after
+	if after == nil {
+		after = time.After
+	}
+	r.c = after(r.next)
 	r.next = min(2*r.next, encapNeighRetryMax)
 }
 

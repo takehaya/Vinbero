@@ -119,6 +119,98 @@ func TestEncapNeighKeeperRetriesFailedApply(t *testing.T) {
 	}
 }
 
+// A next hop the keeper could not make managed, and one whose re-probe after
+// its carrier came back failed, are tried again by the next pass.
+func TestEncapNeighKeeperRetriesFailedMarks(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 3)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	n := nt.entries["2/fe80::1"]
+	n.State = netlink.NUD_FAILED
+	nt.entries["2/fe80::1"] = n
+	ops := nt.ops()
+	failing := true
+	var marks []string
+	k.neigh.setManaged = func(ifindex uint32, ip net.IP, proto uint8) error {
+		marks = append(marks, neighKey(ifindex, ip))
+		if failing {
+			return unix.ENOBUFS
+		}
+		return ops.setManaged(ifindex, ip, proto)
+	}
+	k.carrierUp(2)
+	k.Notify([]netip.Addr{netip.MustParseAddr("fc00:2::1")})
+	if err := k.pass(); err == nil {
+		t.Fatal("a pass whose marks failed reports no error")
+	}
+	slices.Sort(marks)
+	if !slices.Equal(marks, []string{"2/fe80::1", "3/fe80::2"}) || !k.retryPending() {
+		t.Fatalf("first pass: tried %v, retry pending %v; want both and a retry", marks, k.retryPending())
+	}
+	marks, failing = nil, false
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(marks)
+	if !slices.Equal(marks, []string{"2/fe80::1", "3/fe80::2"}) {
+		t.Errorf("the retry marked %v, want the re-probe and the new mark again", marks)
+	}
+	if _, ok := nt.entries["3/fe80::2"]; !ok || k.retryPending() {
+		t.Errorf("after the retry: 3/fe80::2 managed %v, retry pending %v; want it managed and nothing left", ok, k.retryPending())
+	}
+}
+
+// A walk that fails part-way still resolves the destinations written before
+// it, and re-resolves the whole set after a route change before it: the
+// events it took are not lost.
+func TestEncapNeighKeeperFailedSweepKeepsEvents(t *testing.T) {
+	a, b, c := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1"), netip.MustParseAddr("fc00:3::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2), route("fc00:3::/32", "fe80::3", 2)}
+	walk := []netip.Addr{a, b}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	main = []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::9", 2), route("fc00:3::/32", "fe80::3", 2)}
+	k.setFlag(true, false)
+	k.Notify([]netip.Addr{c})
+	k.walk = func() ([]netip.Addr, error) { return []netip.Addr{a}, errors.New("iteration aborted") }
+	if _, err := k.Sweep(); err == nil {
+		t.Fatal("a sweep whose walk failed reports no error")
+	}
+	if ts := k.dests[c]; len(ts) != 1 || ts[0].key() != "2/fe80::3" {
+		t.Errorf("destination written before the walk: next hops %v, want 2/fe80::3", ts)
+	}
+	if ts := k.dests[b]; len(ts) != 1 || ts[0].key() != "2/fe80::9" {
+		t.Errorf("destination the walk missed after a route change: next hops %v, want 2/fe80::9", ts)
+	}
+}
+
+// A complete walk covers the writes queued before it: a destination
+// notified but not in the maps (a write that was refused) is not added.
+func TestEncapNeighKeeperCompleteSweepIgnoresStaleWrites(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	stale := netip.MustParseAddr("fc00:2::1")
+	k.Notify([]netip.Addr{stale})
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if _, in := k.dests[stale]; in {
+		t.Error("a complete walk added a destination it did not find")
+	}
+	if _, made := nt.entries["2/fe80::2"]; made {
+		t.Error("its next hop was made managed")
+	}
+}
+
 // The watch retries a failed pass by itself: a destination whose lookup
 // failed is resolved after the retry's wait, with no other event.
 func TestEncapNeighKeeperWatchRetries(t *testing.T) {
@@ -211,16 +303,14 @@ func TestEncapNeighKeeperResolvesAgainAfterASkippedRouteMessage(t *testing.T) {
 // The retry waits min, then twice as long after each failure in a row up to
 // encapNeighRetryMax, and min again once a pass succeeds.
 func TestEncapNeighRetryBackoff(t *testing.T) {
-	r := retryBackoff{min: encapNeighRetryMin}
 	var waits []time.Duration
+	r := retryBackoff{min: encapNeighRetryMin, after: func(d time.Duration) <-chan time.Time {
+		waits = append(waits, d)
+		return make(chan time.Time)
+	}}
 	for range 7 {
 		r.c = nil // fired
-		before := r.next
 		r.settle(true)
-		if before == 0 {
-			before = r.min
-		}
-		waits = append(waits, before)
 	}
 	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second}
 	if !slices.Equal(waits, want) {
@@ -228,12 +318,17 @@ func TestEncapNeighRetryBackoff(t *testing.T) {
 	}
 	armed := r.c
 	r.settle(true)
-	if r.c != armed {
+	if r.c != armed || len(waits) != len(want) {
 		t.Error("a failure while a retry is armed armed another")
 	}
 	r.settle(false)
-	if r.c != nil || r.next != 0 {
-		t.Error("a success left the retry armed or its wait grown")
+	if r.c != nil {
+		t.Error("a success left the retry armed")
+	}
+	waits = nil
+	r.settle(true)
+	if !slices.Equal(waits, []time.Duration{time.Second}) {
+		t.Errorf("the first wait after a success: %v, want 1s", waits)
 	}
 }
 
