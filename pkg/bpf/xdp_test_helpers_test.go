@@ -1125,6 +1125,7 @@ const (
 	actionEndMGTP6E   = uint8(vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E)
 	modeHMGTP4D       = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D)
 	modeHMGTP4DTeid   = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)
+	modeHMGTP6D       = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D)
 	modeHMGTP6DTeid   = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D_TEID)
 	modeHEncaps       = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS)
 )
@@ -1188,6 +1189,62 @@ func (h *xdpTestHelper) createHeadendEntryGTP(prefix string, srcAddr [16]byte, s
 			h.t.Fatalf("Failed to create GTP headend entry: %v", err)
 		}
 		h.t.Cleanup(func() { _ = h.mapOps.DeleteHeadendV4In(vrf, prefix, OwnerRPC) })
+	}
+}
+
+// createHeadendEntryGTP6 creates a headend v6 entry with H.M.GTP6.D mode and args_offset
+func (h *xdpTestHelper) createHeadendEntryGTP6(prefix string, srcAddr [16]byte, segments [10][16]byte, numSegments uint8, argsOffset uint8) {
+	h.t.Helper()
+	entry := &HeadendEntry{
+		Mode:        modeHMGTP6D,
+		NumSegments: numSegments,
+		SrcAddr:     srcAddr,
+		Segments:    segments,
+		ArgsOffset:  argsOffset,
+	}
+	for _, vrf := range h.vrfsForHeadend() {
+		if err := h.mapOps.CreateHeadendV6In(vrf, prefix, entry, OwnerRPC); err != nil {
+			h.t.Fatalf("Failed to create GTP6 headend entry: %v", err)
+		}
+		h.t.Cleanup(func() { _ = h.mapOps.DeleteHeadendV6In(vrf, prefix, OwnerRPC) })
+	}
+}
+
+// verifyGTPArgsInLastSID checks the SIDs of an H.M.GTP4.D / H.M.GTP6.D output
+// built from segs: the arguments are at off in the last SID, SRH[0]; the outer
+// DA is the first SID and carries them only when it is also the last one;
+// every other SID, and every other byte, is as configured. It then checks that
+// the inner IPv4 packet starts right after the SRH.
+func verifyGTPArgsInLastSID(t *testing.T, pkt []byte, segs []string, off int, args []byte) {
+	t.Helper()
+	n := len(segs)
+	srhOff := ethHeaderLen + ipv6HeaderLen
+	innerOff := srhOff + srhBaseLen + 16*n
+	if len(pkt) < innerOff+ipv4HeaderLen {
+		t.Fatalf("output packet too short for %d SIDs: %d bytes", n, len(pkt))
+	}
+	sid := func(s string, withArgs bool) []byte {
+		b := append([]byte(nil), net.ParseIP(s).To16()...)
+		if withArgs {
+			copy(b[off:], args)
+		}
+		return b
+	}
+	if got, want := pkt[ethHeaderLen+24:ethHeaderLen+40], sid(segs[0], n == 1); !bytes.Equal(got, want) {
+		t.Errorf("outer DA = %x, want %x", got, want)
+	}
+	if sl := int(pkt[srhOff+3]); sl != n-1 {
+		t.Errorf("Segments Left = %d, want %d", sl, n-1)
+	}
+	// SRH[i] holds segs[n-1-i]; SRH[0] is the last SID.
+	for i := 0; i < n; i++ {
+		at := srhOff + srhBaseLen + 16*i
+		if got, want := pkt[at:at+16], sid(segs[n-1-i], i == 0); !bytes.Equal(got, want) {
+			t.Errorf("SRH[%d] = %x, want %x", i, got, want)
+		}
+	}
+	if v := pkt[innerOff] >> 4; v != 4 {
+		t.Errorf("byte after the SRH = %#02x, want the inner IPv4 header", pkt[innerOff])
 	}
 }
 

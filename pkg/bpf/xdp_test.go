@@ -2074,12 +2074,28 @@ func TestXDPProgEndB6SL0(t *testing.T) {
 
 // ========== GTP-U/SRv6 Tests (RFC 9433) ==========
 
+// TestXDPProgHMGtp4D checks the prefix-keyed H.M.GTP4.D output for lists of
+// one, two and three SIDs: Args.Mob.Session ([IPv4 DA][QFI|R|U][TEID], RFC
+// 9433 §6.7) goes into the last SID, which the End.M.GTP4.E or End.DT at the
+// destination UPF executes; the outer DA carries it only when the list has one
+// SID, and transit SIDs stay as configured.
 func TestXDPProgHMGtp4D(t *testing.T) {
 	h := newXDPTestHelper(t)
 
+	const argsOffset = 7
 	srcAddr, _ := ParseIPv6("fc00::1")
-	segments, numSegments, _ := ParseSegments([]string{"fc00::100", "fc00::200"})
-	h.createHeadendEntryGTP("192.0.2.0/24", srcAddr, segments, numSegments, 7)
+	lists := map[string][]string{
+		"192.0.2.0/24":    {"fc00:2::100", "fc00:3::200"},
+		"198.51.100.0/24": {"fc00:7::300"},
+		"203.0.113.0/24":  {"fc00:4::400", "fc00:5::500", "fc00:6::600"},
+	}
+	for prefix, list := range lists {
+		segments, numSegments, err := ParseSegments(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.createHeadendEntryGTP(prefix, srcAddr, segments, numSegments, argsOffset)
+	}
 
 	tests := []struct {
 		name        string
@@ -2087,24 +2103,24 @@ func TestXDPProgHMGtp4D(t *testing.T) {
 		qfi         uint8
 		outerSrc    string
 		outerDst    string
-		innerSrc    string
-		innerDst    string
+		segs        []string
 		expectEncap bool
 	}{
-		{"GTP-U with QFI", 0x12345678, 9, "10.0.0.1", "192.0.2.100", "172.16.0.1", "172.16.0.2", true},
-		{"GTP-U without QFI", 0xABCDEF00, 0, "10.0.0.2", "192.0.2.100", "172.16.0.3", "172.16.0.4", true},
-		{"GTP-U no match", 0x11111111, 5, "10.0.0.3", "10.10.10.10", "172.16.0.5", "172.16.0.6", false},
+		{"two SIDs, GTP-U with QFI", 0x12345678, 9, "10.0.0.1", "192.0.2.100", lists["192.0.2.0/24"], true},
+		{"two SIDs, GTP-U without QFI", 0xABCDEF00, 0, "10.0.0.2", "192.0.2.100", lists["192.0.2.0/24"], true},
+		{"one SID", 0x0BADF00D, 5, "10.0.0.4", "198.51.100.7", lists["198.51.100.0/24"], true},
+		{"three SIDs", 0x01020304, 63, "10.0.0.5", "203.0.113.9", lists["203.0.113.0/24"], true},
+		{"GTP-U no match", 0x11111111, 5, "10.0.0.3", "10.10.10.10", nil, false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-
 			pkt, err := buildGTPUv4Packet(
 				net.ParseIP(tt.outerSrc).To4(),
 				net.ParseIP(tt.outerDst).To4(),
 				tt.teid, tt.qfi,
-				net.ParseIP(tt.innerSrc).To4(),
-				net.ParseIP(tt.innerDst).To4(),
+				net.ParseIP("172.16.0.1").To4(),
+				net.ParseIP("172.16.0.2").To4(),
 			)
 			if err != nil {
 				t.Fatalf("Failed to build GTP-U packet: %v", err)
@@ -2123,42 +2139,86 @@ func TestXDPProgHMGtp4D(t *testing.T) {
 			if ret != XDP_PASS && ret != XDP_REDIRECT {
 				t.Errorf("Expected XDP_PASS or XDP_REDIRECT, got %d", ret)
 			}
-
-			// Verify outer packet is now IPv6 (SRv6 encapsulated)
 			if len(outPkt) < ethHeaderLen+ipv6HeaderLen+srhBaseLen {
 				t.Fatalf("Output packet too short: %d bytes", len(outPkt))
 			}
-
-			// Check EtherType changed to IPv6
-			etherType := binary.BigEndian.Uint16(outPkt[12:14])
-			if etherType != 0x86DD {
+			if etherType := binary.BigEndian.Uint16(outPkt[12:14]); etherType != 0x86DD {
 				t.Errorf("Expected EtherType 0x86DD (IPv6), got 0x%04X", etherType)
 			}
-
-			// Verify outer IPv6 source address
-			outerSrcAddr := outPkt[ethHeaderLen+8 : ethHeaderLen+24]
-			expectedSrcAddr, _ := ParseIPv6("fc00::1")
-			if !bytes.Equal(outerSrcAddr, expectedSrcAddr[:]) {
+			if outerSrcAddr := outPkt[ethHeaderLen+8 : ethHeaderLen+24]; !bytes.Equal(outerSrcAddr, srcAddr[:]) {
 				t.Errorf("Outer IPv6 src mismatch: got %x", outerSrcAddr)
 			}
 
-			// Verify Args.Mob.Session in DA (offset 7 in DA)
-			daStart := ethHeaderLen + 24 // IPv6 daddr
-			if len(outPkt) >= daStart+16 {
-				da := outPkt[daStart : daStart+16]
-				// At offset 7 (RFC 9433 §6.1): [IPv4Dst(4)][QFI|R|U(1)][TEID(4)]
-				gotQFI := (da[7+4] >> 2) & 0x3F
-				if gotQFI != tt.qfi {
-					t.Errorf("QFI in DA mismatch: expected %d, got %d", tt.qfi, gotQFI)
-				}
-				gotTEID := binary.BigEndian.Uint32(da[7+5 : 7+9])
-				if gotTEID != tt.teid {
-					t.Errorf("TEID in DA mismatch: expected 0x%08X, got 0x%08X", tt.teid, gotTEID)
-				}
+			args := make([]byte, 9)
+			copy(args, net.ParseIP(tt.outerDst).To4())
+			args[4] = tt.qfi << 2
+			binary.BigEndian.PutUint32(args[5:], tt.teid)
+			verifyGTPArgsInLastSID(t, outPkt, tt.segs, argsOffset, args)
+		})
+	}
+}
+
+// TestXDPProgHMGtp6D is TestXDPProgHMGtp4D for the prefix-keyed H.M.GTP6.D:
+// the 5 bytes of Args.Mob.Session ([QFI|R|U][TEID]) go into SRH[0], as
+// End.M.GTP6.D writes them (RFC 9433 §6.3 S08).
+func TestXDPProgHMGtp6D(t *testing.T) {
+	h := newXDPTestHelper(t)
+
+	const argsOffset = 8
+	srcAddr, _ := ParseIPv6("fd00:200::1")
+	lists := map[string][]string{
+		"2001:db8:e1::/64": {"fd00:d1::100", "fd00:d2::200"},
+		"2001:db8:e2::/64": {"fd00:d7::300"},
+		"2001:db8:e3::/64": {"fd00:d4::400", "fd00:d5::500", "fd00:d6::600"},
+	}
+	for prefix, list := range lists {
+		segments, numSegments, err := ParseSegments(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.createHeadendEntryGTP6(prefix, srcAddr, segments, numSegments, argsOffset)
+	}
+
+	tests := []struct {
+		name     string
+		teid     uint32
+		qfi      uint8
+		outerDst string
+		segs     []string
+	}{
+		{"two SIDs", 0x12345678, 9, "2001:db8:e1::1", lists["2001:db8:e1::/64"]},
+		{"one SID", 0x0BADF00D, 0, "2001:db8:e2::1", lists["2001:db8:e2::/64"]},
+		{"three SIDs", 0x01020304, 63, "2001:db8:e3::1", lists["2001:db8:e3::/64"]},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkt, err := buildGTPUv6Packet(
+				net.ParseIP("2001:db8:1::9"),
+				net.ParseIP(tt.outerDst),
+				tt.teid, tt.qfi,
+				net.ParseIP("172.16.0.1").To4(),
+				net.ParseIP("172.16.0.2").To4(),
+			)
+			if err != nil {
+				t.Fatalf("Failed to build GTP-U/IPv6 packet: %v", err)
 			}
 
-			t.Logf("SUCCESS: GTP-U/IPv4 → SRv6 (TEID=0x%08X, QFI=%d, pktlen %d→%d)",
-				tt.teid, tt.qfi, len(pkt), len(outPkt))
+			ret, outPkt := h.run(pkt)
+			if ret != XDP_PASS && ret != XDP_REDIRECT {
+				t.Errorf("Expected XDP_PASS or XDP_REDIRECT, got %d", ret)
+			}
+			if len(outPkt) < ethHeaderLen+ipv6HeaderLen+srhBaseLen {
+				t.Fatalf("Output packet too short: %d bytes", len(outPkt))
+			}
+			if etherType := binary.BigEndian.Uint16(outPkt[12:14]); etherType != 0x86DD {
+				t.Errorf("Expected EtherType 0x86DD (IPv6), got 0x%04X", etherType)
+			}
+
+			args := make([]byte, 5)
+			args[0] = tt.qfi << 2
+			binary.BigEndian.PutUint32(args[1:], tt.teid)
+			verifyGTPArgsInLastSID(t, outPkt, tt.segs, argsOffset, args)
 		})
 	}
 }
@@ -2257,6 +2317,10 @@ func TestXDPProgHMGtp4DTeid(t *testing.T) {
 			if !bytes.Equal(outerDA, tt.wantDA[:]) {
 				t.Errorf("Outer DA mismatch: got %x, want %x (direct SID must not be arg-patched)", outerDA, tt.wantDA)
 			}
+			srh0 := ethHeaderLen + ipv6HeaderLen + srhBaseLen
+			if got := outPkt[srh0 : srh0+16]; !bytes.Equal(got, tt.wantDA[:]) {
+				t.Errorf("SRH[0] mismatch: got %x, want %x (direct SID must not be arg-patched)", got, tt.wantDA)
+			}
 
 			t.Logf("SUCCESS: GTP-U/IPv4 (TEID=0x%08X) → SRv6 direct SID %s (pktlen %d→%d)",
 				tt.teid, net.IP(tt.wantDA[:]), len(pkt), len(outPkt))
@@ -2329,6 +2393,10 @@ func TestXDPProgHMGtp6DTeid(t *testing.T) {
 			outerDA := outPkt[ethHeaderLen+24 : ethHeaderLen+40]
 			if !bytes.Equal(outerDA, tt.wantDA[:]) {
 				t.Errorf("Outer DA mismatch: got %x, want %x (direct SID, no arg patch)", outerDA, tt.wantDA)
+			}
+			srh0 := ethHeaderLen + ipv6HeaderLen + srhBaseLen
+			if got := outPkt[srh0 : srh0+16]; !bytes.Equal(got, tt.wantDA[:]) {
+				t.Errorf("SRH[0] mismatch: got %x, want %x (direct SID, no arg patch)", got, tt.wantDA)
 			}
 			t.Logf("SUCCESS: GTP-U/IPv6 (TEID=0x%08X) → SRv6 direct SID %s", tt.teid, net.IP(tt.wantDA[:]))
 		})
