@@ -209,7 +209,8 @@ func (v *Vinbero) openBumCopyDevLocked() {
 	if err := v.openBumCopyDevErrLocked(); err != nil {
 		v.logger.Warn("tc BUM copies are cloned back into their source AC: under generic XDP the copies "+
 			"of a tagged circuit's frames then pass the XDP program again without their tag, and are "+
-			"dropped by default-deny or taken by the port's untagged circuit",
+			"dropped by default-deny or taken by the port's untagged circuit (for a QinQ frame, by the circuit of its "+
+			"inner tag)",
 			zap.String("copy_device", bumCopyDevName), zap.Error(err))
 	}
 }
@@ -404,7 +405,7 @@ func (v *Vinbero) checkBumCopyDev(l netlink.Link, readLink bool) {
 			v.logger.Warn("the copy device is down, carries an XDP program, has its peer in another namespace or "+
 				"lost vinberod's TCX link: tc BUM copies are cloned back into their source AC, where "+
 				"under generic XDP the copies of a tagged circuit's frames are dropped by default-deny or taken "+
-				"by the port's untagged circuit", zap.String("copy_device", bumCopyDevName))
+				"by the port's untagged circuit (for a QinQ frame, by the circuit of its inner tag)", zap.String("copy_device", bumCopyDevName))
 		} else {
 			v.logger.Info("the copy device takes the tc BUM copies again", zap.String("copy_device", bumCopyDevName))
 		}
