@@ -653,24 +653,47 @@ func newNamedAdvertiseSet(cfg ManagerConfig, leases *Leases) *AdvertiseSet {
 // plugin rather than returned: one plugin that cannot reconcile must not
 // stop the others from following the edit.
 func (m *Manager) ReconcileAdvertised(ctx context.Context) {
-	m.mu.Lock()
-	plugins := make([]*plugin, 0, len(m.plugins))
-	for _, p := range m.plugins {
-		plugins = append(plugins, p)
-	}
-	m.mu.Unlock()
-	sort.Slice(plugins, func(i, j int) bool { return plugins[i].name < plugins[j].name })
-
-	for _, p := range plugins {
+	m.eachPluginUntilStable(func(p *plugin) {
 		withdrawn, err := p.ops.ReconcileAdvertised(ctx)
 		if err != nil {
 			m.logger.Error("could not re-derive what a plugin advertises after a VRF binding changed",
 				zap.String("plugin", p.name), zap.Error(err))
-			continue
+			return
 		}
 		if withdrawn > 0 {
 			m.logger.Info("withdrew plugin routes a changed VRF binding no longer covers",
 				zap.String("plugin", p.name), zap.Int("withdrawn", withdrawn))
+		}
+	})
+}
+
+// maxPluginSweeps bounds eachPluginUntilStable against registrations that
+// never stop.
+const maxPluginSweeps = 4
+
+// eachPluginUntilStable runs fn on every registered plugin, in name order,
+// and again on any registered meanwhile. A re-registration can retire a
+// generation after the list was read and before fn reaches it; the retired
+// one ignores a binding edit, so the generation that replaced it is the one
+// that must see it.
+func (m *Manager) eachPluginUntilStable(fn func(*plugin)) {
+	done := make(map[*plugin]bool)
+	for range maxPluginSweeps {
+		m.mu.Lock()
+		plugins := make([]*plugin, 0, len(m.plugins))
+		for _, p := range m.plugins {
+			if !done[p] {
+				plugins = append(plugins, p)
+			}
+		}
+		m.mu.Unlock()
+		if len(plugins) == 0 {
+			return
+		}
+		sort.Slice(plugins, func(i, j int) bool { return plugins[i].name < plugins[j].name })
+		for _, p := range plugins {
+			done[p] = true
+			fn(p)
 		}
 	}
 }
@@ -1195,6 +1218,9 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		p.ops.inheritGroups(old.ops)
 		removed, err := p.ops.matchInheritedGroups()
 		if err == nil {
+			// So is what old declared to advertise, and a binding edit
+			// old had not applied yet.
+			p.ops.inheritAdvertiseDecl(old.ops)
 			if removed > 0 {
 				m.logger.Info("removed headends no group of the previous instance held",
 					zap.String("plugin", reg.Name), zap.Int("removed", removed))
@@ -1213,6 +1239,11 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	} else if removed > 0 {
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
+	}
+	if old != nil && !p.ops.strictInputs {
+		// Without an input policy the routes stay as old left them, and
+		// so does what old declared to advertise, less what p may not.
+		p.ops.inheritAdvertiseDeclInScope(old.ops)
 	}
 	if p.ops.pruneFlushesOwner() {
 		m.ownerFlushed(reg.Name)
@@ -2232,6 +2263,8 @@ func (m *Manager) publish(p *plugin, inst pluginInstance) {
 		m.logger.Warn("applying what a plugin declared before replay completed",
 			zap.String("plugin", p.name), zap.Error(err))
 	}
+	// A binding edit during the replay was left owed (ReconcileAdvertised).
+	m.reconcileOwedBindings(context.Background(), p)
 	if p.input != nil && p.input.sources != nil {
 		// Wake the sweeper so a periodic group repair that came due during
 		// the replay runs now that the groups reach the maps again.

@@ -362,7 +362,9 @@ does not proceed to the reconciler, so there are no ownership or lease checks, n
 writes and no advertisements. Such a declaration does not become a full apply even after
 30 seconds. When the host does not remember the previous composition (after the instance
 starts, after input loss, or after applying the output failed partway), it applies without
-this shortcut.
+this shortcut. Nor does it take the shortcut when an ADVERTISE declaration was applied after
+that composition: declaring the composition again takes the routes back from it (see the
+re-derivation for VRF bindings below).
 
 A full apply is done in the following cases. It scans the owner map to find the entries the
 owner holds, prunes entries not in the declaration and keys in a form that does not appear
@@ -986,6 +988,83 @@ An event-driven plugin may not declare again for a long time. The declaration pa
 out-of-range set as a whole, but this re-derivation withdraws what exceeds the limit. Refusing
 when the operator lowers the limit would leave all the routes in place, the opposite of what was
 asked.
+
+The re-derivation starts from the plugin's last applied ADVERTISE declaration, not from the
+routes still on the wire. Routes an unbind took off the wire come back when the VRF is bound
+again. When two VRFs that share an RD declare the same prefix, one route is advertised under the
+key: the one on the wire, or, when none of them is, as after a composition rebuild withdrew every
+route or when the route on the wire was a third VRF's that lost it, the one of the VRF whose name
+sorts first. When an RD change moves a route's key and another plugin holds the new key, or the
+advertisement to BGP fails, the re-derivation is retried on the worker's timer and counted in the
+stats' `pending_declarations` until it succeeds. The plugin's other routes are re-derived
+meanwhile: each is advertised on its own, so a key another plugin holds, or a route BGP refuses
+because another producer such as the built-in exporter originates the same NLRI, does not hold
+back the rest. A route taken off the wire because the plugin
+released its local SID is not put back, even though the declaration still names it; if that
+withdrawal fails, the declaration keeps the route, because the SID stays too. A declaration
+whose application failed part way is not the starting point; the routes it left on the wire are,
+because the plugin was told it failed. When a plugin without an input policy is registered again,
+or one with an input policy is registered again with the same input authority and configuration so
+that it keeps its state, the new instance takes over the previous instance's ADVERTISE declaration,
+so a route an unbind took off the wire before the re-registration comes back when the VRF is bound
+again. Routes the new instance may not advertise (it lacks the capability, the route is outside its
+scope, or it does not hold the SID or claim the endpoint behavior) are withdrawn at the
+re-registration and left out of what it takes over, so a later re-registration that allows them
+again does not put them back until the plugin declares them. A route kept off the wire only by a
+missing binding is taken over. A withdrawal of every route of the plugin that failed, for example
+in a composition rebuild, is owed by the plugin rather than the instance. When a plugin without an
+input policy is registered again, it is done before the new instance re-derives the routes it takes
+over, so those routes do not move to a new RD; if it fails, the re-registration fails as it does
+when other state outside the new grants cannot be removed, and the next registration does it
+first again. An instance with an input policy that keeps its state retries it. A failed
+re-derivation of ADVERTISE routes is not such a withdrawal: the new instance re-derives those
+routes with the binding's current values.
+
+Routes a plugin with an input policy advertises with ADVERTISE are re-derived the same way. For a
+plugin that uses a composition, whichever of the composition and the ADVERTISE declaration was
+declared later decides the routes. Declaring the composition again, even unchanged, withdraws the
+ADVERTISE routes and advertises the composition's. An ADVERTISE declaration made before it and
+waiting for a retry is not applied, also while the composition cannot be applied yet. A
+re-derivation still owed for such a declaration only withdraws the routes whose VRF is unbound or
+whose RD or route targets changed, and advertises nothing; it is retried until the composition is
+applied, because a replay can discard the composition, and the declaration then decides the routes
+again. A binding change then rebuilds the composition, which withdraws every route of the plugin,
+and the composition's retry advertises its routes once it can be applied. A composition committed
+while a re-derivation of an ADVERTISE declaration runs stops it before its next advertisement, and
+its retry then does the same. The reverse does not hold: a composition waiting for a retry is
+applied with its routes once it can be, even when the plugin has since committed an ADVERTISE
+declaration that is itself waiting for a retry; that declaration replaces the routes when it
+applies. Only an ADVERTISE declaration that changed the routes on the wire, in full or part way,
+takes the routes from a composition declared before it. When a replay
+is published, its declarations are applied in the order they were made, so a composition's routes
+can be on the wire briefly before an ADVERTISE declaration made after it replaces them. Rebuilding a composition for a binding change or a retry
+withdraws every route first. If ADVERTISE was declared after that composition, the composition's
+routes are not advertised, and the routes of the ADVERTISE declaration are advertised again once
+the rebuild is done. If the withdrawal fails, the composition's retry starts again from the
+withdrawal. When there is no composition to apply again, for example because the replay did not
+declare one, the withdrawal alone is retried and counted in `pending_declarations`.
+
+For a plugin that uses a composition, when a binding changes during a replay, the routes stay as
+they are and the change is applied when the replay is published. Declarations made during the
+replay are held until publication, so withdrawing at once would leave nothing on the wire for the
+length of the replay. A plugin with an input policy whose routes on the wire do not come from an
+ADVERTISE declaration counts as using a composition, also when the composition failed part way or
+was taken over from the instance it replaced. A local SID drain withdraws the ADVERTISE routes naming the SID it
+expires and re-derives nothing; during the replay, so it does with a composition's routes. If the replay keeps failing, routes in a VRF that was unbound also stay until
+publication. A plugin waiting for the cleanup after an input failure applies the change when the
+replay after the cleanup is published. A plugin that does not use a composition re-derives its
+ADVERTISE routes at once, even during a replay, and retries a failed re-derivation during the
+replay too. If the plugin is replaced before publication and its routes are taken over, the new
+instance applies the change, and so does a withdrawal the previous instance was still retrying.
+Routes the new instance took over from the previous instance's composition also wait for the
+publication of the new instance's replay. Routes it took over from an ADVERTISE declaration are
+re-derived at once, as for a plugin that does not use a composition, unless the new instance's
+replay has committed a composition by then. The instance that takes the routes over also takes over
+the ADVERTISE declaration, so a route an unbind took off the wire before the replacement comes back
+when the VRF is bound again. A plugin registered again while a binding change is being applied to
+each plugin also gets the change. To reach such plugins, the host goes over the plugin list up to
+four times, so a plugin replaced again each time before the change reaches it gets the change only
+with the next binding change.
 
 ### Headend VRFs and prefixes
 
@@ -1696,7 +1775,7 @@ Refresh, for example from another plugin's `unregister`.
   If the takeover panics, the stop is applied at the end of the registration.
   If the registration panics before stopping the old instance, the old instance is stopped at the end of the registration, and then the new instance is treated as having stopped before the takeover.
   Even if stopping the old instance itself panics partway, the stop is completed at the end of the registration, so no instance is left writing outside the registry.
-  If a VRF binding changes during the takeover, it is not applied to the new instance at once; it is applied when the takeover finishes and the instance holds the owner.
+  If a VRF binding changes during the takeover, it is not applied to the new instance at once; it is applied when the takeover finishes and the instance holds the owner. For a plugin with an input policy whose routes come from a composition, it is applied when the new instance's replay is published after that; routes the new instance took over from an ADVERTISE declaration are re-derived when the takeover finishes.
 - Daemon shutdown does not flush.
 - Unregister gives up the claim and the store only after the flush succeeds. Giving them up first
   would leave no way to retry when the flush fails. Returning the claim first would send routes back
@@ -2200,9 +2279,8 @@ The next candidates are:
   they share an anonymous producer. An EVPN withdraw deletes the path without looking at the producer,
   so adding a name is not enough.
 - Tracking of local SIDs from before the inventory was introduced, and of advertisements across restarts.
-- Moving binding re-derivation out of the RPC critical section, and adding retries and counters.
-  Currently commitBinding re-advertises every plugin's routes while holding the shared mutex, and only
-  logs failures.
+- Moving binding re-derivation out of the RPC critical section. Currently commitBinding
+  re-advertises every plugin's routes while holding the shared mutex.
 - A reconcile at startup that checks the decap-grant map against the kernel and prunes stale grants
   (see the data plane boundary section).
 - Tying together the identity and readiness of the control plane half and the data plane half

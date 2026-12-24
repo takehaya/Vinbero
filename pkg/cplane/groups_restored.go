@@ -168,10 +168,9 @@ func (p *PluginOps) adoptRestoredHeadendsLocked() error {
 // too, as restored (flushServicesLocked). The caller holds applyMu.
 func (p *PluginOps) removeTransientForRestoreLocked(ctx context.Context) error {
 	if p.advertise != nil {
-		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+		if err := p.withdrawAllLocked(ctx); err != nil {
 			return err
 		}
-		p.advertisedIndependently = false
 	}
 	return p.flushServicesLocked()
 }
