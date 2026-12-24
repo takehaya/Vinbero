@@ -242,7 +242,8 @@ func (a *Applier) createMUPUplinkOwned(instance uint32, endpoint string, teid ui
 		if r.rescan {
 			return fmt.Errorf("MUP startup inventory unavailable")
 		}
-		if r.pending[mupRecoveryKey{instance, ep, teid, bits, owner}] {
+		// Pending keys are map keys, whose TEID is masked to its prefix.
+		if r.pending[mupRecoveryKey{instance, ep, maskMUPTEID(teid, bits), bits, owner}] {
 			return fmt.Errorf("MUP startup cleanup pending for key")
 		}
 	}

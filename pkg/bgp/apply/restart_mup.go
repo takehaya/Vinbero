@@ -177,10 +177,11 @@ func (a *Applier) adoptRetainedMUPT2STLocked(instance uint32, endpoint netip.Add
 	if rm == nil {
 		return
 	}
+	// The inventory lists map keys, whose TEID is masked to its prefix.
 	delete(rm.t2st, mupRecoveryKey{
 		instance: instance,
 		endpoint: endpoint.Unmap(),
-		teid:     teid,
+		teid:     maskMUPTEID(teid, bits),
 		bits:     bits,
 		owner:    owner,
 	})

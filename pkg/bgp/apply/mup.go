@@ -1062,7 +1062,7 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 			zap.Uint32("instance", st.instance), zap.Error(err))
 		// The startup-style cleanup keeps the old instance's gate while the
 		// old entry is still there.
-		a.rememberMUPOwnedCleanup(mupRecoveryKey{st.instance, endpoint, r.TEID, r.TEIDLen, owner})
+		a.rememberMUPOwnedCleanup(mupRecoveryKey{st.instance, endpoint, maskMUPTEID(r.TEID, r.TEIDLen), r.TEIDLen, owner})
 	} else {
 		a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, owner)
 	}
