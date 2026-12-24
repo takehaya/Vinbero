@@ -30,3 +30,19 @@ func TestEVPNFailedClaimRollbackIsRetried(t *testing.T) {
 		t.Fatalf("entry after the tracked pass = %+v, want the RT2's", e)
 	}
 }
+
+// An RT2 that holds the entry comes again with a lower sequence number, and
+// the handoff to the RT2 that now has the higher one fails. The tracked pass
+// hands the entry over.
+func TestEVPNFailedHandoffAfterASequenceDropIsRetried(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 10))
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 8))
+	fh.fdbErr = errors.New("boom")
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 3))
+	fh.fdbErr = nil
+	retryTracked(a)
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
+		t.Fatalf("FDB entry points at peer %d after the tracked pass, want the PE with sequence number 8", e.PeerIndex)
+	}
+}

@@ -566,7 +566,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	} else if replaces && (prev.llgrStale != st.llgrStale || prev.seq != st.seq || prev.sticky != st.sticky) {
 		a.evpn.fdb[fk] = st
 	}
-	if a.claimMac(fk, st, replaces && st.seq < prev.seq) == esFailed {
+	if a.claimMac(fk, st) == esFailed {
 		return esFailed
 	}
 	a.reconcileIRBNeighForEntryLocked(fk, st)
@@ -644,15 +644,16 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 // claimMac settles who has the FDB entry of the installed contribution fk: fk
 // takes it if it should have it, and gives it up if it was last announced for
 // another bridge domain and only fell back to this one, went LLGR_STALE, or
-// came again with a lower MAC Mobility sequence number (demoted). When fk does
-// not take it from a holder that lost its claim (see lapsed), the latest of
-// the others does: nothing else would move it.
-func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutcome {
+// has a lower MAC Mobility sequence number than another installed RT2 (it came
+// again with a lower one, or the handoff to the other failed before). When fk
+// does not take it from a holder that lost its claim (see lapsed), the latest
+// of the others does: nothing else would move it.
+func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
 	mk := st.dpKey()
 	to, toSt, ok := fk, st, a.takesMac(fk, st, mk)
 	holder, held := a.evpn.fdbFrom[mk]
 	switch {
-	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale || demoted):
+	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale || a.outranked(mk, fk, st)):
 		to, toSt, ok = a.survivingContrib(mk, fk)
 		ok = ok && a.evpn.later(to, fk, mk.bdID)
 	case held && holder != fk && !ok && a.lapsed(holder, fk, mk):
@@ -663,6 +664,13 @@ func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutco
 		return esFailed
 	}
 	return esDone
+}
+
+// outranked reports whether another installed RT2 for mk that is not
+// LLGR_STALE has a higher MAC Mobility sequence number than fk with st.
+func (a *Applier) outranked(mk macDPKey, fk evpnFdbKey, st evpnFdbState) bool {
+	_, other, ok := a.survivingContrib(mk, fk)
+	return ok && !other.llgrStale && other.seq > st.seq
 }
 
 // lapsed reports whether the FDB entry of mk, from holder, may not be from the
