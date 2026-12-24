@@ -647,10 +647,11 @@ func (w *FDBWatcher) runLocalAging(ctx context.Context) {
 }
 
 // ageLocal runs one pass of the above. It does nothing when no BD runs in xdp
-// mode and nobody consumes local MACs.
+// mode, nobody consumes local MACs and no route applier waits on local MACs
+// going away (LocalMACClaimer).
 func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 	w.mu.RLock()
-	idle := w.xdpLearned == nil && len(w.macSinks) == 0
+	idle := w.xdpLearned == nil && len(w.macSinks) == 0 && w.claimer == nil
 	w.mu.RUnlock()
 	if idle {
 		return

@@ -89,6 +89,26 @@ func TestAgeLocalIsIdleWithoutXDPBDsOrSinks(t *testing.T) {
 	}
 }
 
+// A route applier that waits on local MACs going away keeps the pass going
+// without an xdp-mode BD or a MAC consumer: its reconciliation is what
+// installs an RT2 again once the data plane turned the local MAC remote.
+func TestAgeLocalRunsForAClaimer(t *testing.T) {
+	ops := &countingFdbMapOps{fakeFdbMapOps: &fakeFdbMapOps{}}
+	w := &FDBWatcher{
+		mapOps:    ops,
+		logger:    zap.NewNop(),
+		allowed:   make(map[int]uint16),
+		neighList: func(int, int) ([]netlink.Neigh, error) { return nil, nil },
+		done:      make(chan struct{}),
+	}
+	c := &fakeClaimer{}
+	w.SetLocalMACClaimer(c)
+	w.ageLocal(uint64(localAgingDefault))
+	if ops.ageLocalCalls != 1 || c.passes != 1 {
+		t.Errorf("aging calls %d, reconciliation passes for the claimer %d; want 1 and 1", ops.ageLocalCalls, c.passes)
+	}
+}
+
 // The aging dump counts only the unicast entries of bridges in tc-mode BDs:
 // a multicast FDB entry does not keep a local entry alive, and an entry of a
 // bridge outside the watched set is skipped rather than treated as held.
