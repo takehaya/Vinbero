@@ -1067,3 +1067,76 @@ func TestEncapNeighKeeperLeavesUnusedNexthops(t *testing.T) {
 		t.Error("the keeper would make the left next hop again after a delete")
 	}
 }
+
+// A destination whose rule lookup fails keeps the next hops it had besides
+// those the main table gives, so the watch still makes them again and
+// re-probes them; once the lookup answers again, its answer replaces them. A
+// route through a nexthop object, whose next hops cannot be read, keeps them
+// the same way.
+func TestEncapNeighKeeperKeepsNexthopsOfAFailedLookup(t *testing.T) {
+	d := netip.MustParseAddr("fc00:1::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{d}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	var ruleErr error
+	ruleRoute := route("fc00:1::/32", "fe80::9", 3)
+	k.res.ruleGet = func(net.IP) ([]netlink.Route, error) {
+		if ruleErr != nil {
+			return nil, ruleErr
+		}
+		return []netlink.Route{ruleRoute}, nil
+	}
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	keys := func() []string {
+		var out []string
+		for _, tg := range k.dests[d] {
+			out = append(out, tg.key())
+		}
+		slices.Sort(out)
+		return out
+	}
+	both := []string{"2/fe80::1", "3/fe80::9"}
+	if got := keys(); !slices.Equal(got, both) {
+		t.Fatalf("next hops = %v, want %v", got, both)
+	}
+
+	ruleErr = unix.ENOBUFS
+	k.setFlag(true, false)
+	if err := k.pass(); err == nil {
+		t.Error("a pass whose rule lookup failed reports no error")
+	}
+	if got := keys(); !slices.Equal(got, both) {
+		t.Errorf("after a failed rule lookup: next hops = %v, want %v", got, both)
+	}
+	if !k.keepsNeigh(3, net.ParseIP("fe80::9")) || !k.hasNexthopsOn(3) {
+		t.Error("the rule's next hop is no longer followed after its lookup failed")
+	}
+	if _, err := k.Sweep(); err == nil {
+		t.Error("a sweep whose rule lookup failed reports no error")
+	}
+	if got := keys(); !slices.Equal(got, both) {
+		t.Errorf("after a sweep whose rule lookup failed: next hops = %v, want %v", got, both)
+	}
+
+	ruleErr = nil
+	ruleRoute = route("fc00:1::/32", "fe80::8", 3)
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := keys(), []string{"2/fe80::1", "3/fe80::8"}; !slices.Equal(got, want) {
+		t.Errorf("after the lookup answered again: next hops = %v, want %v", got, want)
+	}
+
+	ruleRoute = route("fc00:1::/32", "", 0) // RTA_NH_ID only
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := keys(), []string{"2/fe80::1", "3/fe80::8"}; !slices.Equal(got, want) {
+		t.Errorf("after the route became a nexthop object: next hops = %v, want %v", got, want)
+	}
+}

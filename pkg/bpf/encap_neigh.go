@@ -339,32 +339,37 @@ func defaultResolver() resolver {
 	}
 }
 
-// resolve returns the next hops of each destination. nhObject reports a
-// route whose next hops could not be read (see routeTargets).
-func (r resolver) resolve(dsts []netip.Addr) (map[netip.Addr][]NeighTarget, bool, error) {
-	out := make(map[netip.Addr][]NeighTarget, len(dsts))
+// resolution is what resolve found: the next hops of each destination, and
+// the destinations whose next hops it may not have found in full (partial):
+// a route lookup failed, or a route is a nexthop object whose next hops
+// cannot be read (nhObject, see routeTargets).
+type resolution struct {
+	targets  map[netip.Addr][]NeighTarget
+	partial  map[netip.Addr]struct{}
+	nhObject bool
+}
+
+// resolve returns the next hops of each destination.
+func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
+	res := &resolution{targets: make(map[netip.Addr][]NeighTarget, len(dsts)), partial: map[netip.Addr]struct{}{}}
 	if len(dsts) == 0 {
-		return out, false, nil
+		return res, nil
 	}
 	routes, err := r.dumpMain()
 	if err != nil {
-		return nil, false, fmt.Errorf("dump the main table: %w", err)
+		return nil, fmt.Errorf("dump the main table: %w", err)
 	}
 	main := newMainTable(routes)
-	nhObject := false
 	var errs []error
 	for _, d := range dsts {
 		ip := net.IP(d.AsSlice())
-		seen := map[string]struct{}{}
 		var targets []NeighTarget
 		addAll := func(ts []NeighTarget, nh bool) {
-			nhObject = nhObject || nh
-			for _, t := range ts {
-				if _, dup := seen[t.key()]; !dup {
-					seen[t.key()] = struct{}{}
-					targets = append(targets, t)
-				}
+			if nh {
+				res.nhObject = true
+				res.partial[d] = struct{}{}
 			}
+			targets = mergeTargets(targets, ts)
 		}
 		if rt, ok := main.lookup(d); ok {
 			addAll(routeTargets(rt, ip))
@@ -377,11 +382,30 @@ func (r resolver) resolve(dsts []netip.Addr) (map[netip.Addr][]NeighTarget, bool
 			}
 		case isRejectRouteErr(err):
 		default:
+			res.partial[d] = struct{}{}
 			errs = append(errs, fmt.Errorf("route lookup for %s: %w", d, err))
 		}
-		out[d] = targets
+		res.targets[d] = targets
 	}
-	return out, nhObject, errors.Join(errs...)
+	return res, errors.Join(errs...)
+}
+
+// mergeTargets appends to ts the targets of more it does not hold.
+func mergeTargets(ts, more []NeighTarget) []NeighTarget {
+	if len(more) == 0 {
+		return ts
+	}
+	seen := make(map[string]struct{}, len(ts)+len(more))
+	for _, t := range ts {
+		seen[t.key()] = struct{}{}
+	}
+	for _, t := range more {
+		if _, dup := seen[t.key()]; !dup {
+			seen[t.key()] = struct{}{}
+			ts = append(ts, t)
+		}
+	}
+	return ts
 }
 
 // ===== Neighbour entries =====
@@ -854,12 +878,13 @@ func (k *EncapNeighKeeper) pass() error {
 
 // resolveLocked resolves dsts and merges them into the set: replace makes
 // dsts the whole set (a destination not in it is dropped), otherwise they
-// are added. Then the neighbour entries are brought in line (applyLocked,
-// with relink).
+// are added. A destination resolve may not have found every next hop of
+// keeps the ones it had besides those found. Then the neighbour entries are
+// brought in line (applyLocked, with relink).
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
-	resolved, nhObject, rerr := k.res.resolve(dsts)
-	if resolved == nil {
+	res, rerr := k.res.resolve(dsts)
+	if res == nil {
 		k.warnOnce("resolve", "cannot resolve the next hops of encapsulation destinations", rerr)
 		return rerr
 	}
@@ -868,9 +893,13 @@ func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink
 	} else {
 		delete(k.warned, "resolve")
 	}
-	if nhObject {
+	if res.nhObject {
 		k.warnOnce("nhobject", "an encapsulation destination is routed through a nexthop object whose next hops "+
 			"vinberod cannot read; set net.ipv4.nexthop_compat_mode=1 (it covers IPv6 too) so its neighbour is kept resolved", nil)
+	}
+	resolved := res.targets
+	for d := range res.partial {
+		resolved[d] = mergeTargets(resolved[d], k.dests[d])
 	}
 	if replace {
 		k.dests = resolved
