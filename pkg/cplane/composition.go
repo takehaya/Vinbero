@@ -780,6 +780,12 @@ func (p *PluginOps) reconcileCompositionLocked(ctx context.Context, unready unre
 		// Reported, and retried (reconcileBindingAdvertisedLocked).
 		_, rerr := p.restoreNewerAdvertiseLocked(saved, p.compositionSeq(txn))
 		err = errors.Join(err, rerr)
+	case p.declSupersededLocked() && !p.declAppliedOverLocked():
+		// The composition that replaced the declaration was not applied,
+		// and a replay can discard it; the declaration then decides the
+		// routes again, so it is kept and its re-derivation owed
+		// (reconcileBindingAdvertisedLocked).
+		p.setAdvertiseReconcileOwed(true)
 	default:
 		// Everything was withdrawn, and nothing declared later puts
 		// routes back.

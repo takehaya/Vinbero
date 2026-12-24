@@ -2615,3 +2615,64 @@ func TestAPartlyWithdrawingDeclarationAdvertisesIndependently(t *testing.T) {
 		t.Fatalf("declaration kept %v, advertised independently %v; want both", p.advertiseDeclHeld, p.advertisedIndependently)
 	}
 }
+
+// A binding edit that rebuilds a newer composition, which still cannot be
+// applied, keeps the ADVERTISE declaration it replaced: a replay can discard
+// the composition, and the declaration's routes then come back.
+func TestARebuildOfAnUnappliedCompositionKeepsTheDeclaration(t *testing.T) {
+	p, _, desired, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	p.mu.Lock()
+	p.latestComposition = nil
+	delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
+	delete(p.lastDesired, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
+	p.mu.Unlock()
+	p.compositionValid = false
+	bindings := strictTwoVRFOps(t, p)
+	if err := declareAdvertise(t, p, strictRouteInB("10.9.0.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	bindings.remove(testVRF)
+	desired.DesiredRevision = 2
+	if err := putComposition(p, desired); err == nil {
+		t.Fatal("a composition naming an unbound VRF applied")
+	}
+	b, _ := bindings.Get("vpn-b")
+	b.RD = "65000:77"
+	bindings.set("vpn-b", b)
+	_, _ = p.ReconcileAdvertised(t.Context())
+	// The replay discards the composition and restates none.
+	p.mu.Lock()
+	p.latestComposition = nil
+	delete(p.pending, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
+	p.mu.Unlock()
+	p.RetryPending()
+	for _, r := range p.advertise.LiveRoutes(p.owner) {
+		if r.Prefix == "10.9.0.0/24" && r.RD == "65000:77" {
+			return
+		}
+	}
+	t.Fatalf("the plugin originates %+v, want the declared route under its new RD", p.advertise.LiveRoutes(p.owner))
+}
+
+// A drain counts what it withdraws by key: the route of one VRF goes, though
+// another VRF's route of the prefix stays, and the composition is no longer
+// taken for applied as a whole.
+func TestADrainCountsWhatItWithdrawsByKey(t *testing.T) {
+	p, f, sids := drainOps(t, map[string]string{"10.7.0.0/24": "self"})
+	scope := testScope()
+	scope.VRFs = []string{testVRF, "vpn-b"}
+	p.guard = handoverGuardFor(scope)
+	live := p.advertise.LiveRoutes(p.owner)
+	other := live[0]
+	other.VRF, other.RD, other.SRv6SID = "vpn-b", "65000:2", sids["kept"].String()
+	if _, err := p.advertise.Apply(t.Context(), p.owner, append(live, other), unlimited); err != nil {
+		t.Fatalf("adding vpn-b's route: %v", err)
+	}
+	drainDuringAnEdit(t, p, f)
+	if live := p.advertise.LiveRoutes(p.owner); len(live) != 1 || live[0].VRF != "vpn-b" {
+		t.Fatalf("after the drain the plugin originates %+v, want vpn-b's route alone", live)
+	}
+	if p.compositionHash != ([32]byte{}) {
+		t.Fatal("the composition is still taken for applied as a whole after a drain withdrew its route")
+	}
+}

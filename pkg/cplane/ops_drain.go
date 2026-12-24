@@ -93,8 +93,14 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 // unchanged, applies it in full (applyComposition) rather than take the
 // shortcut that would leave the route off the wire. Called with applyMu held.
 func (p *PluginOps) withdrawDrainedLocked(ctx context.Context, usesComposition bool) error {
-	n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{keepBindings: true, withdrawOnly: true})
-	if usesComposition && !p.advertisedIndependently && (n > 0 || err != nil) {
+	if p.advertise == nil {
+		return nil
+	}
+	before := p.advertise.LiveCount(p.owner)
+	_, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{keepBindings: true, withdrawOnly: true})
+	// Counted by key, not by prefix (withdrawnPrefixes): the route of one
+	// VRF goes while another VRF's route of the prefix stays.
+	if usesComposition && !p.advertisedIndependently && (p.advertise.LiveCount(p.owner) < before || err != nil) {
 		p.compositionHash = [32]byte{}
 	}
 	return err
