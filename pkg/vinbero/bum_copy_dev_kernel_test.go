@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
 )
 
@@ -34,6 +37,9 @@ func TestBumCopyDev_Kernel(t *testing.T) {
 	if l.Attrs().Flags&net.FlagUp == 0 {
 		t.Errorf("copy device is not up")
 	}
+	if l.Attrs().Alias != bumCopyDevAlias {
+		t.Errorf("copy device alias %q, want %q", l.Attrs().Alias, bumCopyDevAlias)
+	}
 	peer, err := netlink.LinkByName(bumCopyPeerName)
 	if err != nil {
 		t.Fatal(err)
@@ -55,5 +61,73 @@ func TestBumCopyDev_Kernel(t *testing.T) {
 	}
 	if _, err := netlink.LinkByName(bumCopyDevName); !errors.As(err, &netlink.LinkNotFoundError{}) {
 		t.Errorf("copy device after the stop: %v, want it gone", err)
+	}
+}
+
+// A copy device left behind with its peer up is reused with the peer down;
+// one that another program also runs on is not used, and not deleted.
+func TestBumCopyDev_KernelReuse(t *testing.T) {
+	withKernelNetns(t)
+	addVeth(t, "kcd0", "kcd0p")
+	if err := netlink.LinkAdd(&netlink.Veth{
+		LinkAttrs: netlink.LinkAttrs{Name: bumCopyDevName}, PeerName: bumCopyPeerName,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := netlink.LinkByName(bumCopyDevName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetAlias(dev, bumCopyDevAlias); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := netlink.LinkByName(bumCopyPeerName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(peer); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(t.TempDir(), "state.json")
+	v := newKernelVinbero(t, state, "kcd0")
+	if peer, err = netlink.LinkByName(bumCopyPeerName); err != nil {
+		t.Fatal(err)
+	}
+	if peer.Attrs().Flags&net.FlagUp != 0 {
+		t.Errorf("the reused copy device's peer is up")
+	}
+	if v.bumDev == nil || v.bumNamed == 0 {
+		t.Fatalf("left-behind copy device not reused: %+v, named %d", v.bumDev, v.bumNamed)
+	}
+
+	// Another daemon's program on the device.
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Type: ebpf.SchedCLS, License: "GPL",
+		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, -1 /* TCX_NEXT */), asm.Return()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prog.Close() })
+	other, err := link.AttachTCX(link.TCXOptions{
+		Program: prog, Attach: ebpf.AttachTCXIngress, Interface: v.bumDev.ifindex,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := netlink.LinkByName(bumCopyDevName); err != nil {
+		t.Fatalf("copy device another program runs on deleted by the stop: %v", err)
+	}
+	v2 := newKernelVinbero(t, filepath.Join(t.TempDir(), "state.json"), "kcd0")
+	t.Cleanup(func() { _ = v2.Close() })
+	if v2.bumDev != nil || v2.bumNamed != 0 {
+		t.Fatalf("copy device another program runs on used: %+v, named %d", v2.bumDev, v2.bumNamed)
+	}
+	if _, tc := attachedPrograms(t, bumCopyDevName); tc != 1 {
+		t.Fatalf("%d TCX programs on the copy device, want only the other one", tc)
 	}
 }

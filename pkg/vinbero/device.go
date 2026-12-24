@@ -73,6 +73,9 @@ type deviceLinkOps interface {
 	// cloned into (bum_copy_dev.go), making it when there is none; created
 	// reports that it did.
 	bumCopyDev() (ifindex int, created bool, err error)
+	// bumCopyDevPrograms counts the programs on the copy device's tc
+	// ingress.
+	bumCopyDevPrograms(ifindex int) (int, error)
 	// removeBumCopyDev deletes the copy device at ifindex.
 	removeBumCopyDev(ifindex int) error
 }
@@ -325,6 +328,7 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 func (v *Vinbero) openTC(a *deviceAttachment) (link.Link, bool, bool, error) {
 	ops := v.linkOps()
 	return v.openLink(pinTCX, a.Ifindex, "", func() bool { return true }, func() (link.Link, error) {
+		v.takeOverBumCopyDevFirstLocked()
 		return ops.attachTC(a.Ifindex)
 	})
 }
@@ -339,6 +343,7 @@ func (v *Vinbero) ownTakenTC(a *deviceAttachment, tcPinned *bool) error {
 	if !a.tcTaken {
 		return nil
 	}
+	v.takeOverBumCopyDevFirstLocked()
 	err := v.linkOps().replace(a.tc, pinTCX)
 	if err == nil {
 		a.tcTaken = false

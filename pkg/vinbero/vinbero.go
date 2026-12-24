@@ -36,6 +36,9 @@ type Vinbero struct {
 	// bumDev is the device the tc BUM copies are cloned into; nil without
 	// one (bum_copy_dev.go). Guarded by devMu.
 	bumDev *bumCopyDev
+	// bumNamed is the ifindex last written to tc_bum_copy_dev_map (0: the
+	// copies go back into their AC). Guarded by devMu.
+	bumNamed uint32
 	// unsaved names the detached devices whose state write failed, so a
 	// retried detach writes the state again instead of NOT_FOUND. Guarded
 	// by devMu.

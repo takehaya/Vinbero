@@ -2,9 +2,12 @@ package vinbero
 
 import (
 	"errors"
+	"net"
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/vishvananda/netlink"
 )
 
 // The copy device gets its TC program before any device, and without
@@ -19,8 +22,14 @@ func TestBumCopyDev_AttachedFirstAndRemovedOnStop(t *testing.T) {
 	if want := []string{"attach tc:99", "attach tc:10", "attach xdp:10"}; !slices.Equal(ops.calls, want) {
 		t.Fatalf("calls %v, want %v", ops.calls, want)
 	}
+	if v.bumNamed != 99 {
+		t.Fatalf("copy device named %d, want 99", v.bumNamed)
+	}
 	if err := v.closeAllDevices(); err != nil {
 		t.Fatalf("closeAllDevices: %v", err)
+	}
+	if v.bumNamed != 0 {
+		t.Fatalf("copy device still named %d after the stop", v.bumNamed)
 	}
 	if ops.live() != 0 || ops.removed != 1 {
 		t.Errorf("after the stop: %d links open, copy device removed %d times; want 0 and 1", ops.live(), ops.removed)
@@ -128,6 +137,11 @@ func TestBumCopyDev_GracefulRestart(t *testing.T) {
 	if len(ops.calls) != 0 {
 		t.Fatalf("the restart attached or replaced %v before TakeOverPrograms", ops.calls)
 	}
+	// The earlier process's program on the copy device reads its own maps:
+	// the device is named once this process's program runs on it.
+	if v2.bumNamed != 0 {
+		t.Fatalf("copy device named %d before its program was replaced", v2.bumNamed)
+	}
 	if got := pins.attached(); !slices.Equal(got, want) {
 		t.Fatalf("after the restart: attached %v, want %v", got, want)
 	}
@@ -137,8 +151,108 @@ func TestBumCopyDev_GracefulRestart(t *testing.T) {
 	if len(ops.calls) == 0 || ops.calls[0] != "replace tc:99" {
 		t.Fatalf("replaced %v, want the copy device's program first", ops.calls)
 	}
-	if v2.bumDev == nil || v2.bumDev.taken {
-		t.Fatalf("copy device after TakeOverPrograms: %+v", v2.bumDev)
+	if v2.bumDev == nil || v2.bumDev.taken || v2.bumNamed != 99 {
+		t.Fatalf("copy device after TakeOverPrograms: %+v, named %d", v2.bumDev, v2.bumNamed)
+	}
+}
+
+// A device whose TC program starts during a graceful restart, before
+// TakeOverPrograms, takes the copy device over first: its copies need it.
+func TestBumCopyDev_GracefulRestartNewDeviceTakesItOverFirst(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth0", "eth1")
+	ops.copyDev = 99
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, statePath, "eth0")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatalf("closeAllDevices: %v", err)
+	}
+
+	ops.calls = nil
+	v2 := newPinnedVinbero(t, ops, pins, statePath, "eth0", "eth1")
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if want := []string{"replace tc:99", "attach tc:11", "attach xdp:11"}; !slices.Equal(ops.calls, want) {
+		t.Fatalf("calls %v, want %v", ops.calls, want)
+	}
+	if v2.bumDev == nil || v2.bumDev.taken || v2.bumNamed != 99 {
+		t.Fatalf("copy device after the new device's attach: %+v, named %d", v2.bumDev, v2.bumNamed)
+	}
+}
+
+// A copy device that another program also runs on (a second vinberod in
+// the namespace) is not used, nor one whose link graceful restart cannot
+// pin.
+func TestBumCopyDev_NotUsedSharedOrUnpinned(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	ops.copyDev, ops.copyOthers = 99, 1
+	v := newTestVinbero(t, ops, "", "eth0")
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {
+		t.Fatalf("shared copy device used: %+v, named %d, %d links", v.bumDev, v.bumNamed, ops.open["tc:99"])
+	}
+	if err := v.closeAllDevices(); err != nil {
+		t.Fatalf("closeAllDevices: %v", err)
+	}
+
+	ops = newFakeLinkOps("eth0")
+	ops.copyDev = 99
+	pins := newFakePins(ops)
+	pins.pinErr = map[string]error{pinTCX: errors.New("bpffs full")}
+	v = newPinnedVinbero(t, ops, pins, filepath.Join(t.TempDir(), "state.json"), "eth0")
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {
+		t.Fatalf("unpinned copy device used: %+v, named %d, %d links", v.bumDev, v.bumNamed, ops.open["tc:99"])
+	}
+}
+
+// A copy device brought down or given an XDP program takes no copies until
+// it is usable again; a deletion the watch missed is caught by its sweep.
+func TestBumCopyDev_ChangedAndSweptAtRuntime(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	ops.copyDev = 99
+	v := newTestVinbero(t, ops, "", "eth0")
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	dev := func(flags net.Flags, xdp bool) netlink.Link {
+		a := netlink.LinkAttrs{Index: 99, Name: bumCopyDevName, Flags: flags}
+		if xdp {
+			a.Xdp = &netlink.LinkXdp{Attached: true}
+		}
+		return &netlink.Veth{LinkAttrs: a}
+	}
+	for _, c := range []struct {
+		what  string
+		l     netlink.Link
+		named uint32
+	}{
+		{"down", dev(0, false), 0},
+		{"up", dev(net.FlagUp, false), 99},
+		{"with XDP", dev(net.FlagUp, true), 0},
+		{"without XDP", dev(net.FlagUp, false), 99},
+	} {
+		v.bumCopyDevChanged(c.l)
+		if v.bumNamed != c.named {
+			t.Fatalf("%s: copy device named %d, want %d", c.what, v.bumNamed, c.named)
+		}
+	}
+
+	v.sweepBumCopyDev(&countingLinkLookup{byIndex: map[int]netlink.Link{99: dev(net.FlagUp, false)}})
+	if v.bumDev == nil {
+		t.Fatal("sweep forgot a copy device that exists")
+	}
+	v.sweepBumCopyDev(&countingLinkLookup{})
+	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {
+		t.Fatalf("sweep kept a deleted copy device: %+v, named %d, %d links", v.bumDev, v.bumNamed, ops.open["tc:99"])
 	}
 }
 
