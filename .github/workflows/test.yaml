@@ -154,7 +154,7 @@ jobs:
           test "$(sudo -E env PATH="$PATH" go env GOVERSION)" = "$(go env GOVERSION)"
 
       - name: Test EVPN controller with anonymous owned BPF maps
-        run: go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^(TestEVPNControllerOwnedBPFMaps|TestRestoreKeepsEVPNEntriesOnBPFMaps)$' ./pkg/cplane
+        run: go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^(TestEVPNControllerOwnedBPFMaps|TestRestoreKeepsEVPNEntriesOnBPFMaps|TestCompositionEVPNSegmentUpdateLastMACWithdrawalBPF)$' ./pkg/cplane
 
       - name: Test EVPN controller packet and interface lifecycle
         run: |
