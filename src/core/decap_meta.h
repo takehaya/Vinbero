@@ -48,12 +48,19 @@
 // tc sends the frame, as it is, with bpf_redirect to ifindex; nh is unused.
 #define DECAP_META_KIND_REDIRECT 3
 
+// The most VLAN tags of a frame that the hand-over of a redirect tells
+// apart (core/xdp_redirect.h); a frame with more counts as this many.
+#define DECAP_META_MAX_TAGS 4
+// decap_meta.tags of a frame sent on as it arrived (an L2 frame of a known
+// local unicast): tc keeps what is in skb->vlan_tci.
+#define DECAP_META_TAGS_KEEP 0xff
+
 struct decap_meta {
     __u32 ifindex;               // egress device the lookup chose
     __u32 marker;                // DECAP_META_MARKER
     struct bpf_redir_neigh nh;   // next hop the lookup chose
     __u8 kind;                   // DECAP_META_KIND_*
-    __u8 tags;                   // KIND_REDIRECT: VLAN tags in front of the frame's EtherType
+    __u8 tags;                   // KIND_REDIRECT: the frame's own VLAN tags, or DECAP_META_TAGS_KEEP
     __u8 pad[2];
 };
 

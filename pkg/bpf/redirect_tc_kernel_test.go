@@ -339,6 +339,19 @@ func TestRedirectToDeviceWithoutXDPXmitLive(t *testing.T) {
 				binary.BigEndian.Uint16(got[14:16])&0xfff != rhVlan:
 				t.Errorf("End.DT4 out of the VLAN device: % x", got[:27])
 			}
+			// An inner frame with three tags of its own keeps them all.
+			inner = rhInnerFrame(0xb8)
+			var tags []byte
+			for _, vid := range []byte{10, 20, 30} {
+				tags = append(tags, 0x81, 0x00, 0, vid)
+			}
+			tagged3 := append(append(append([]byte{}, inner[:12]...), tags...), inner[12:]...)
+			l.send(t, rhSIDBridge, 143, tagged3)
+			got = rhRecv(t, l.brFd, func(f []byte) bool { return len(f) > 0 && f[len(f)-1] == 0xb8 })
+			if !bytes.Equal(got, tagged3) {
+				t.Errorf("End.DX2 to the bridge of a frame with three tags: got % x, want % x; %s", got, tagged3, stats())
+			}
+
 			// A tag the ingress frame carried in skb->vlan_tci, which XDP
 			// did not see: it does not go out of the bridge port.
 			inner = rhInnerFrame(0xb4)
@@ -375,8 +388,8 @@ func TestRedirectToDeviceWithoutXDPXmitLive(t *testing.T) {
 			}
 
 			for _, c := range []string{"REDIRECT_TC_HANDED", "REDIRECT_TC_TX"} {
-				if n := l.e.stat(c); n != 5 {
-					t.Errorf("%s = %d, want 5; %s", c, n, stats())
+				if n := l.e.stat(c); n != 6 {
+					t.Errorf("%s = %d, want 6; %s", c, n, stats())
 				}
 			}
 		})
@@ -400,5 +413,35 @@ func TestRedirectToTCBeforeBumTxMap(t *testing.T) {
 	if ret != XDP_PASS || e.stat("REDIRECT_TC_HANDED") != handed+1 {
 		t.Fatalf("End.DX2 to a device in bum_tx_map that takes no XDP redirect: action %d, REDIRECT_TC_HANDED +%d; want XDP_PASS, +1",
 			ret, e.stat("REDIRECT_TC_HANDED")-handed)
+	}
+}
+
+// A known local unicast of an xdp-mode BD sends the frame on as it
+// arrived: its hand-over to tc tells tc to keep skb->vlan_tci, where a tag
+// of its own may be (a priority tag the NIC took off).
+func TestRedirectToTCKeepsTheTagsOfAFrameAsItArrived(t *testing.T) {
+	h := newXDPBumHelper(t)
+	h.bumAC(1)
+	installFloodDevmaps(t, h.objs)
+	oif := dummyIfindex(t, "rh-l2uc")
+	must(t, "redirect_tc_dev_map", h.mapOps.SetRedirectTCWord(oif/64, 1<<(oif%64)))
+	dst := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}
+	h.createFdbEntry(bumTestBD, dst, oif)
+
+	in := vlanFrame(t, dst)
+	out := &xdpMdCtx{}
+	opts := ebpf.RunOptions{
+		Data: in, DataOut: make([]byte, 1600),
+		Context:    xdpMdCtx{DataEnd: uint32(len(in)), IngressIfindex: 1},
+		ContextOut: out,
+	}
+	ret, err := h.objs.VinberoMain.Run(&opts)
+	must(t, "run", err)
+	if ret != XDP_PASS || out.Data != 32 {
+		t.Fatalf("known local unicast to a device that takes no XDP redirect: action %d, %d bytes of metadata; want XDP_PASS, 32", ret, out.Data)
+	}
+	meta := opts.DataOut[:32]
+	if kind, tags := meta[28], meta[29]; kind != 3 || tags != 0xff {
+		t.Fatalf("hand-over kind %d, tags %#x; want 3 (redirect), 0xff (keep skb->vlan_tci)", kind, tags)
 	}
 }

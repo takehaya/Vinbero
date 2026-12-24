@@ -7,15 +7,19 @@
 
 #include "core/decap_meta.h"
 
-// The VLAN tags in the packet in front of its EtherType, at most 2.
+// The VLAN tags in the packet in front of its EtherType, at most
+// DECAP_META_MAX_TAGS.
 static __always_inline __u8 tc_packet_vlan_tags(struct __sk_buff *skb)
 {
-    __be16 proto[3];
-    if (bpf_skb_load_bytes(skb, 12, proto, sizeof(proto)))
-        return 0;
-    if (!tc_proto_is_vlan(proto[0]))
-        return 0;
-    return tc_proto_is_vlan(proto[2]) ? 2 : 1;
+    __u8 n = 0;
+#pragma unroll
+    for (int i = 0; i < DECAP_META_MAX_TAGS; i++) {
+        __be16 proto;
+        if (bpf_skb_load_bytes(skb, 12 + 4 * i, &proto, sizeof(proto)) || !tc_proto_is_vlan(proto))
+            break;
+        n++;
+    }
+    return n;
 }
 
 // Send a redirect vinbero_main handed over (core/xdp_redirect.h) to
@@ -28,10 +32,13 @@ static __always_inline __u8 tc_packet_vlan_tags(struct __sk_buff *skb)
 // back. A tag there with all of the frame's own tags still in the packet is
 // one the NIC took off the ingress frame before XDP (RX VLAN offload), which
 // XDP did not see and did not pop: it would go out on the egress, so it is
-// removed.
+// removed. Told apart up to DECAP_META_MAX_TAGS tags of the frame. A frame
+// sent on as it arrived (DECAP_META_TAGS_KEEP) keeps the tag: it is the
+// frame's own, as in a redirect of generic XDP.
 static __always_inline int tc_send_handed_redirect(struct __sk_buff *skb, __u32 ifindex, __u8 tags)
 {
-    if (skb->vlan_present && tc_packet_vlan_tags(skb) >= tags && bpf_skb_vlan_pop(skb))
+    if (skb->vlan_present && tags != DECAP_META_TAGS_KEEP && tc_packet_vlan_tags(skb) >= tags &&
+        bpf_skb_vlan_pop(skb))
         return TC_ACT_SHOT;
     STATS_INC(STATS_REDIRECT_TC_TX, skb->len);
     return bpf_redirect(ifindex, 0);

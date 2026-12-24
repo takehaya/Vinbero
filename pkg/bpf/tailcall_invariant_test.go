@@ -290,7 +290,7 @@ var blockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
 
 // TestXDPRedirectsGoThroughHelper enforces the invariant documented in
 // src/core/xdp_redirect.h: every XDP redirect of the main program goes
-// through xdp_redirect_dev, so that in native xdp-mode BUM a redirect to a
+// through xdp_redirect_dev (xdp_redirect_dev_frame), so that in native xdp-mode BUM a redirect to a
 // device the BUM devmaps send to carries the same devmap egress program as
 // the BUM copies. A bare bpf_redirect there would make a whole NAPI poll's
 // BUM copies to that device skip the program. Only the helper itself, the
@@ -299,7 +299,7 @@ var blockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
 func TestXDPRedirectsGoThroughHelper(t *testing.T) {
 	root := filepath.Join("..", "..", "src")
 	exempt := map[string]string{ // file -> the one function allowed
-		"core/xdp_redirect.h": "xdp_redirect_dev",
+		"core/xdp_redirect.h": "xdp_redirect_dev_frame",
 		"l2vpn/tc_bum.h":      "tc_do_single_pe_encap_impl",
 		"l2vpn/tc_prog.c":     "tc_send_handed_redirect",
 	}

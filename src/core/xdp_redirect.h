@@ -74,32 +74,36 @@ static __always_inline bool xdp_eth_proto_is_vlan(__be16 proto)
     return proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD);
 }
 
-// The VLAN tags in front of the frame's EtherType (0, 1, or 2 for two or
-// more): those the frame itself carries out, which tc keeps.
+// The VLAN tags in front of the frame's EtherType, at most
+// DECAP_META_MAX_TAGS: those the frame itself carries out, which tc keeps.
 static __always_inline __u8 xdp_frame_vlan_tags(struct xdp_md *ctx)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
-    if (data + ETH_HLEN + 4 > data_end)
-        return 0;
-    if (!xdp_eth_proto_is_vlan(*(__be16 *)(data + 12)))
-        return 0;
-    if (!xdp_eth_proto_is_vlan(*(__be16 *)(data + 16)))
-        return 1;
-    return 2;
+    __u8 n = 0;
+#pragma unroll
+    for (int i = 0; i < DECAP_META_MAX_TAGS; i++) {
+        __be16 *proto = data + 12 + 4 * i;
+        if ((void *)(proto + 1) > data_end || !xdp_eth_proto_is_vlan(*proto))
+            break;
+        n++;
+    }
+    return n;
 }
 
 // Hand a redirect to ifindex to vinbero_tc_ingress (decap_meta.h,
 // DECAP_META_KIND_REDIRECT). The frame is final: its MACs written and its
 // ingress tags popped; the hand-over keeps how many tags of its own it
-// has. Returns false when the driver gives no room for the metadata: the
-// frame is then redirected in XDP as before, which native XDP drops.
-// Packet pointers are invalid afterwards.
-static __always_inline bool xdp_hand_redirect_to_tc(struct xdp_md *ctx, __u32 ifindex)
+// has, or, for a frame sent on as it arrived (as_arrived), that tc keeps
+// skb->vlan_tci. Returns false when the driver gives no room for the
+// metadata: the frame is then redirected in XDP as before, which native
+// XDP drops. Packet pointers are invalid afterwards.
+static __always_inline bool xdp_hand_redirect_to_tc(struct xdp_md *ctx, __u32 ifindex, bool as_arrived)
 {
     __u64 len = ctx->data_end - ctx->data;
     struct bpf_fib_lookup p = { .ifindex = ifindex };
-    if (!xdp_write_decap_meta(ctx, &p, DECAP_META_KIND_REDIRECT, xdp_frame_vlan_tags(ctx))) {
+    __u8 tags = as_arrived ? DECAP_META_TAGS_KEEP : xdp_frame_vlan_tags(ctx);
+    if (!xdp_write_decap_meta(ctx, &p, DECAP_META_KIND_REDIRECT, tags)) {
         STATS_INC(STATS_REDIRECT_TC_META_FAIL, len);
         return false;
     }
@@ -107,15 +111,16 @@ static __always_inline bool xdp_hand_redirect_to_tc(struct xdp_md *ctx, __u32 if
     return true;
 }
 
-// Redirect the frame to ifindex. Returns XDP_REDIRECT, XDP_HAND_TO_TC (the
-// device takes no XDP redirect), or what bpf_redirect returns. The bit set
+// Redirect the frame to ifindex (as_arrived: see xdp_redirect_dev_as_arrived).
+// Returns XDP_REDIRECT, XDP_HAND_TO_TC (the device takes no XDP redirect),
+// or what bpf_redirect returns. The bit set
 // comes before bum_tx_map: a device of an xdp-mode BD that takes no XDP
 // redirect would drop the frame through the devmap too, and a frame handed
 // to tc queues nothing in XDP, so it cannot make a poll's BUM copies skip
 // the egress program.
-static __always_inline long xdp_redirect_dev(struct xdp_md *ctx, __u32 ifindex)
+static __always_inline long xdp_redirect_dev_frame(struct xdp_md *ctx, __u32 ifindex, bool as_arrived)
 {
-    if (xdp_redirect_needs_tc(ifindex) && xdp_hand_redirect_to_tc(ctx, ifindex))
+    if (xdp_redirect_needs_tc(ifindex) && xdp_hand_redirect_to_tc(ctx, ifindex, as_arrived))
         return XDP_HAND_TO_TC;
     if (bum_xdp_native) {
         // XDP_PASS on a miss: no BD devmap sends to the device.
@@ -124,6 +129,18 @@ static __always_inline long xdp_redirect_dev(struct xdp_md *ctx, __u32 ifindex)
             return act;
     }
     return bpf_redirect(ifindex, 0);
+}
+
+static __always_inline long xdp_redirect_dev(struct xdp_md *ctx, __u32 ifindex)
+{
+    return xdp_redirect_dev_frame(ctx, ifindex, false);
+}
+
+// xdp_redirect_dev for a frame sent on as it arrived, whose tags in
+// skb->vlan_tci, if any, are its own: an L2 frame of a known local unicast.
+static __always_inline long xdp_redirect_dev_as_arrived(struct xdp_md *ctx, __u32 ifindex)
+{
+    return xdp_redirect_dev_frame(ctx, ifindex, true);
 }
 
 // A packet the data plane forwards without re-encapsulating it (an

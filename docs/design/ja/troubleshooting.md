@@ -74,7 +74,7 @@ vinbero stats slot reset
 | `REPLACE_CSID_DROP` | REPLACE-CSID で aux 設定不正、コンテナ境界超過、未解決 FIB、またはローカル再ディスパッチに失敗した | C-SID 長 (16/32 bit) と SRH コンテナ構成を確認する |
 | `GTP_DROP` | H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E / End.M.GTP6.E で GTP-U 長さ不正、`args_offset` 範囲外、または内側プロトコル異常で破棄した。End.M.GTP6.D では、GTP-U header を解釈できたうえで、外側 IPv6 の Payload Length が SRH、UDP と GTP-U の header、内側 IPv4 packet の 20 byte（IPv6 なら 40 byte）を覆わないとき、またはフレームがその Payload Length より短いときも破棄する | GTP-U パケット形式、外側 IPv6 の Payload Length、SID/Headend の `args_offset` を確認する |
 | `SERVICE_PROXY_DROP` | End.AS / End.AD / End.AM の往路または復路 (`service_return`) でキャッシュ未学習・プロトコル不一致・aux 不正が発生した (復路の外側 FIB 失敗は `ENCAP_FIB_DROP` / `ENCAP_NO_NEIGH_PASS` に計上される) | `vinbero sid list` の `IFACE_IN` / `OIF` / `INNER` とサービス側 IF の設定を確認する |
-| `REDIRECT_TC_HANDED` / `REDIRECT_TC_TX` | XDP の redirect を受けない device (bridge、VLAN device など) への redirect を tc へ渡し、tc が送った ([forwarding_model.md](forwarding_model.md#xdp-の-redirect-を受けない-device-への転送)) | 正常。GRO が渡したフレームを 1 つの skb にまとめるので、`TX` が `HANDED` より少ないこともある。`HANDED` が増えても `TX` が 0 のままなら、入口のポートで tc が動いていない |
+| `REDIRECT_TC_HANDED` / `REDIRECT_TC_TX` | XDP の redirect を受けない device (bridge、VLAN device など) への redirect を tc へ渡し、tc が送った ([forwarding_model.md](forwarding_model.md#xdp-の-redirect-を受けない-device-への転送)) | 正常。GRO が渡したフレームを 1 つの skb にまとめるので、`TX` が `HANDED` より少ないこともある。`HANDED` が増えても `TX` が 0 のままなら、入口のポートで tc が動いていないか、その前の TCX の program が chain を終えているか、driver が XDP の metadata を skb へ移していない |
 | `REDIRECT_TC_META_FAIL` | driver が XDP の metadata を書かせず、そうした redirect を tc へ渡せなかった。native XDP では破棄される | NIC driver が XDP の metadata に対応しているか確認する |
 | `L2_HAIRPIN_DROP` | XDP モード BD で学習済み出力ポートが入力ポートと一致したためヘアピン防止で破棄した | `vinbero fdb list` で MAC 学習先インターフェースを確認する |
 
