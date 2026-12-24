@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -106,7 +107,8 @@ type evpnPeerState struct {
 	reduced bool
 	// esis counts, for a unicast peer, the RT2s behind it by the ESI each
 	// carries, and rsrc is the remote PE source its reverse-map entry is
-	// keyed on (see evpnReverseKey). Flood peers leave both unset.
+	// keyed on (see evpnReverseKey; set it with setEVPNPeerRemoteSrc, which
+	// keeps evpnTable.reversePeers in step). Flood peers leave both unset.
 	esis map[[bpf.ESILen]byte]int
 	rsrc [bpf.IPv6AddrLen]byte
 }
@@ -334,6 +336,21 @@ type evpnTable struct {
 	// retained is the earlier run's EVPN forwarding state kept across graceful
 	// restart until SweepRetained (guarded by evpnMu); nil without GR.
 	retained *retainedEVPNState
+
+	// reversePeers indexes the unicast peers in peers, those to be removed
+	// (refs 0) too, by the reverse entry they are keyed on (their rsrc), so
+	// that settling one entry visits the peers of one PE source in one
+	// bridge domain and not all of them. Only addEVPNUnicastPeer,
+	// setEVPNPeerRemoteSrc and forgetEVPNPeer change it.
+	reversePeers map[evpnReverseKey]map[evpnPeerKey]struct{}
+	// reverseOwed holds the reverse entries a settlement is owed to: its
+	// last one failed or could not hand the entry over, a write through one
+	// of its peers failed (failEVPNReverseWrite), or a peer keyed on it was
+	// removed or moved to another remote source without a settlement since.
+	// Any other entry is settled: settling it again writes nothing. The
+	// tracked pass settles these, and those of the peers to be removed,
+	// and no others.
+	reverseOwed map[evpnReverseKey]struct{}
 }
 
 func newEVPNTable() *evpnTable {
@@ -361,6 +378,8 @@ func newEVPNTable() *evpnTable {
 		esPending:   make(map[esDestKey]struct{}),
 
 		routePending:     make(map[evpnRouteKey]struct{}),
+		reversePeers:     make(map[evpnReverseKey]map[evpnPeerKey]struct{}),
+		reverseOwed:      make(map[evpnReverseKey]struct{}),
 		irbNeighContribs: make(map[irbNeighDPKey]map[evpnFdbKey]struct{}),
 		irbNeigh:         make(map[irbNeighDPKey]irbNeighInstalled),
 		irbNeighPending:  make(map[irbNeighDPKey]struct{}),
@@ -784,7 +803,8 @@ func (a *Applier) writeEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 		}
 		st.addESI(r.ESI)
 		st.refs++
-		st.src, st.esi, st.reduced, st.rsrc = entry.SrcAddr, esi, reduced, rsrc
+		st.src, st.esi, st.reduced = entry.SrcAddr, esi, reduced
+		a.evpn.setEVPNPeerRemoteSrc(pk, st, rsrc)
 		a.evpn.reverse[rk] = evpnReverseState{holder: pk, esi: esi}
 		return esDone
 	}
@@ -828,23 +848,64 @@ func (a *Applier) writeEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 func (a *Applier) addEVPNUnicastPeer(pk evpnPeerKey, index uint16, src [bpf.IPv6AddrLen]byte, routeESI, written [bpf.ESILen]byte, rsrc [bpf.IPv6AddrLen]byte, reduced bool) {
 	a.evpn.peers[pk] = &evpnPeerState{index: index, refs: 1, src: src, esi: written, reduced: reduced,
 		esis: map[[bpf.ESILen]byte]int{routeESI: 1}, rsrc: rsrc}
+	a.evpn.indexReversePeer(evpnReverseKey{bdID: pk.bdID, rsrc: rsrc}, pk)
 	a.evpn.reverse[evpnReverseKey{bdID: pk.bdID, rsrc: rsrc}] = evpnReverseState{holder: pk, esi: written}
+}
+
+// indexReversePeer and unindexReversePeer add the unicast peer pk to, and
+// take it out of, the peers keyed on the reverse entry rk (reversePeers).
+func (t *evpnTable) indexReversePeer(rk evpnReverseKey, pk evpnPeerKey) {
+	set := t.reversePeers[rk]
+	if set == nil {
+		set = make(map[evpnPeerKey]struct{})
+		t.reversePeers[rk] = set
+	}
+	set[pk] = struct{}{}
+}
+
+func (t *evpnTable) unindexReversePeer(rk evpnReverseKey, pk evpnPeerKey) {
+	set := t.reversePeers[rk]
+	delete(set, pk)
+	if len(set) == 0 {
+		delete(t.reversePeers, rk)
+	}
+}
+
+// setEVPNPeerRemoteSrc keys the unicast peer pk (st) on the remote PE source
+// rsrc, moving it in reversePeers when that changes. The entry it leaves may
+// point at it: a settlement is owed to that one.
+func (t *evpnTable) setEVPNPeerRemoteSrc(pk evpnPeerKey, st *evpnPeerState, rsrc [bpf.IPv6AddrLen]byte) {
+	if st.rsrc == rsrc {
+		return
+	}
+	old := evpnReverseKey{bdID: pk.bdID, rsrc: st.rsrc}
+	t.unindexReversePeer(old, pk)
+	t.reverseOwed[old] = struct{}{}
+	st.rsrc = rsrc
+	t.indexReversePeer(evpnReverseKey{bdID: pk.bdID, rsrc: rsrc}, pk)
 }
 
 // reverseESI is the ESI the reverse entry rk should carry for the RT2s behind
 // the unicast peers keyed on it, counting in one more with ESI extra (all zero
 // adds nothing). Caller holds evpnMu.
 func (a *Applier) reverseESI(rk evpnReverseKey, extra [bpf.ESILen]byte) [bpf.ESILen]byte {
-	merged := map[[bpf.ESILen]byte]int{extra: 1}
-	for pk, st := range a.evpn.peers {
-		if st.refs == 0 || pk.bdID != rk.bdID || st.rsrc != rk.rsrc {
-			continue
-		}
-		for esi, n := range st.esis {
-			merged[esi] += n
+	want := extra
+	for pk := range a.evpn.reversePeers[rk] {
+		if st := a.evpn.peers[pk]; st.refs > 0 {
+			want = lowerESI(want, wantESI(st.esis))
 		}
 	}
-	return wantESI(merged)
+	return want
+}
+
+// lowerESI is wantESI of two ESIs: the lower of them, all zero standing for
+// none.
+func lowerESI(x, y [bpf.ESILen]byte) [bpf.ESILen]byte {
+	var zero [bpf.ESILen]byte
+	if x == zero || (y != zero && bytes.Compare(y[:], x[:]) < 0) {
+		return y
+	}
+	return x
 }
 
 // releaseEVPNMacPeer drops the reference the RT2 contribution st holds to its
@@ -895,7 +956,18 @@ type evpnReverseSettlement struct {
 
 // settleEVPNReverseExcept is settleEVPNReverse with the peer leaving about to
 // be removed: the entry is moved off it to another peer of rk, if there is one.
+// What it leaves undone is owed to rk (reverseOwed).
 func (a *Applier) settleEVPNReverseExcept(rk evpnReverseKey, leaving evpnPeerKey) evpnReverseSettlement {
+	r := a.settleEVPNReverseOnce(rk, leaving)
+	if r.held || r.failed {
+		a.evpn.reverseOwed[rk] = struct{}{}
+	} else {
+		delete(a.evpn.reverseOwed, rk)
+	}
+	return r
+}
+
+func (a *Applier) settleEVPNReverseOnce(rk evpnReverseKey, leaving evpnPeerKey) evpnReverseSettlement {
 	rec, recorded := a.evpn.reverse[rk]
 	holder, live := a.evpn.peers[rec.holder]
 	handover := !recorded || !live || holder.refs == 0 || holder.rsrc != rk.rsrc || rec.holder == leaving
@@ -944,8 +1016,10 @@ func (a *Applier) writeEVPNReverse(rk evpnReverseKey, pk evpnPeerKey, st *evpnPe
 // write through the peer the entry already pointed at, at that peer's index,
 // leaves it on that index or removes it, so the record keeps the peer and
 // marks the ESI stale; any other write may have moved the entry to pk's
-// index, so the record goes. Caller holds evpnMu.
+// index, so the record goes. Either way a settlement is owed to rk. Caller
+// holds evpnMu.
 func (a *Applier) failEVPNReverseWrite(rk evpnReverseKey, pk evpnPeerKey) {
+	a.evpn.reverseOwed[rk] = struct{}{}
 	if rec, ok := a.evpn.reverse[rk]; ok && rec.holder == pk {
 		rec.stale = true
 		a.evpn.reverse[rk] = rec
@@ -964,8 +1038,9 @@ func (a *Applier) refreshEVPNPeerESIs(rk evpnReverseKey, esi [bpf.ESILen]byte, l
 		updates []bpf.BdPeerUpdate
 		states  []*evpnPeerState
 	)
-	for pk, st := range a.evpn.peers {
-		if st.refs == 0 || pk == leaving || pk.bdID != rk.bdID || st.rsrc != rk.rsrc || st.esi == esi {
+	for pk := range a.evpn.reversePeers[rk] {
+		st := a.evpn.peers[pk]
+		if st.refs == 0 || pk == leaving || st.esi == esi {
 			continue
 		}
 		entry, err := buildL2HeadendEntryFrom(st.src, pk.sid, pk.bdID, true, st.reduced)
@@ -1001,8 +1076,9 @@ func (a *Applier) lowestReversePeer(rk evpnReverseKey, except evpnPeerKey) (evpn
 		bestKey evpnPeerKey
 		best    *evpnPeerState
 	)
-	for pk, st := range a.evpn.peers {
-		if st.refs == 0 || pk == except || pk.bdID != rk.bdID || st.rsrc != rk.rsrc {
+	for pk := range a.evpn.reversePeers[rk] {
+		st := a.evpn.peers[pk]
+		if st.refs == 0 || pk == except {
 			continue
 		}
 		if best == nil || st.index < best.index {
@@ -1036,7 +1112,7 @@ func (a *Applier) releaseEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnP
 func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPeerKey, st *evpnPeerState) bool {
 	if a.returnUnicastPeerToRetainedLocked(pk, st.index) {
 		// FDB entries of the earlier run still forward over it.
-		delete(peers, pk)
+		a.forgetEVPNPeer(peers, pk, st)
 		return true
 	}
 	existed, err := a.fdbBd.DeleteBdPeerOwned(pk.bdID, st.index, bpf.OwnerBGPEVPN(a.localASN))
@@ -1049,8 +1125,20 @@ func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPe
 	}
 	a.noteLearnedBehind(pk.bdID, st.index)
 	a.removeLearnedBehind()
-	delete(peers, pk)
+	a.forgetEVPNPeer(peers, pk, st)
 	return true
+}
+
+// forgetEVPNPeer deletes the record of pk (st) from peers, and from
+// reversePeers when it is a unicast peer. The reverse entry of a unicast peer
+// may have pointed at it: a settlement is owed to that one.
+func (a *Applier) forgetEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPeerKey, st *evpnPeerState) {
+	if a.evpn.peers[pk] == st {
+		rk := evpnReverseKey{bdID: pk.bdID, rsrc: st.rsrc}
+		a.evpn.unindexReversePeer(rk, pk)
+		a.evpn.reverseOwed[rk] = struct{}{}
+	}
+	delete(peers, pk)
 }
 
 // noteLearnedBehind records that the applier removed the bd_peer at index
@@ -1508,8 +1596,10 @@ func (a *Applier) evpnPeerNotWritten(bdID uint16, r *bgp.EVPNRoute, err error) e
 // retryEVPNRoutes syncs the routes in routePending again and retries the
 // removals of bd_peers that failed and the rewrites of reverse entries for the
 // MACs that remain (settleEVPNReverse). It returns how many are still failing. It
-// runs after reconcileEVPNSource, whose segments can leave more of both. Caller
-// holds evpnMu.
+// runs after reconcileEVPNSource, whose segments can leave more of both. It
+// settles the reverse entries a settlement is owed to (reverseOwed) and those
+// of the peers to be removed, each over its own peers only (reversePeers).
+// Caller holds evpnMu.
 func (a *Applier) retryEVPNRoutes() int {
 	failed := 0
 	for _, k := range sortedRouteKeys(a.evpn.routePending) {
@@ -1517,20 +1607,19 @@ func (a *Applier) retryEVPNRoutes() int {
 			failed++
 		}
 	}
-	reverse := make(map[evpnReverseKey]struct{}, len(a.evpn.reverse))
-	for rk := range a.evpn.reverse {
-		reverse[rk] = struct{}{}
-	}
+	reverse := maps.Clone(a.evpn.reverseOwed)
+	var doomed []evpnPeerKey
 	for pk, st := range a.evpn.peers {
-		reverse[evpnReverseKey{bdID: pk.bdID, rsrc: st.rsrc}] = struct{}{}
+		if st.refs == 0 {
+			doomed = append(doomed, pk)
+			reverse[evpnReverseKey{bdID: pk.bdID, rsrc: st.rsrc}] = struct{}{}
+		}
 	}
 	// A peer to be removed may hold a reverse entry other peers still need:
 	// it is handed over before the removal takes it, and settled again after.
 	held, _ := a.settleEVPNReverses(reverse)
-	for pk, st := range a.evpn.peers {
-		if st.refs != 0 {
-			continue
-		}
+	for _, pk := range doomed {
+		st := a.evpn.peers[pk]
 		if _, owed := held[evpnReverseKey{bdID: pk.bdID, rsrc: st.rsrc}]; owed {
 			// The entry it may hold was not handed over: the removal would
 			// take it from the peers that still need it.
@@ -1546,7 +1635,7 @@ func (a *Applier) retryEVPNRoutes() int {
 			failed++
 		}
 	}
-	_, unsettled := a.settleEVPNReverses(reverse)
+	_, unsettled := a.settleEVPNReverses(maps.Clone(a.evpn.reverseOwed))
 	failed += unsettled
 	failed += a.retryIRBNeighborsLocked()
 	return failed
