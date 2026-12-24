@@ -108,8 +108,6 @@ type UplinkResolver func(q UplinkQuery) (BumUplink, error)
 // traffic to resolve its uplink's next hop. Static entries (permanent,
 // noarp) and managed ones are left as they are.
 func KeepNeighResolved(ifindex uint32, ip net.IP) error {
-	// The encapsulation next-hop keeper never gives back a BUM next hop.
-	bumNeighClaims.Store(neighKey(ifindex, ip), struct{}{})
 	family := netlink.FAMILY_V6
 	if ip.To4() != nil {
 		family = netlink.FAMILY_V4

@@ -249,7 +249,7 @@ func (e *encapNeighEnv) neighCount() int {
 // unreachable default, so the gateway is never solicited. Once the keeper
 // has swept, the kernel resolves the gateway with no other traffic, and the
 // encapsulation is redirected to it. After the route moves to another
-// gateway, a pass makes that one resolve and gives the first one back;
+// gateway, a pass makes that one resolve and leaves the first one's entry;
 // flipping the route back and forth does not grow the neighbour table.
 func TestEncapNeighKeeperResolvesTenantNexthop(t *testing.T) {
 	h := newXDPTestHelper(t)
@@ -317,8 +317,8 @@ func TestEncapNeighKeeperResolvesTenantNexthop(t *testing.T) {
 	}
 	reroute(e.gw2)
 	converges("gateway 2")
-	if e.hasNeigh(e.gw1) {
-		t.Errorf("the managed entry for %s is still there after no destination uses it", e.gw1)
+	if !e.hasNeigh(e.gw1) {
+		t.Errorf("the managed entry for %s was removed while vinberod runs", e.gw1)
 	}
 	for i := range 20 {
 		if i%2 == 0 {
@@ -327,9 +327,9 @@ func TestEncapNeighKeeperResolvesTenantNexthop(t *testing.T) {
 			reroute(e.gw2)
 		}
 	}
-	if n := e.neighCount(); n > 1 {
+	if n := e.neighCount(); n > 2 {
 		neighs, _ := netlink.NeighList(e.uplink, netlink.FAMILY_V6)
-		t.Errorf("%d neighbour entries on the uplink after 20 route changes, want 1: %+v", n, neighs)
+		t.Errorf("%d neighbour entries on the uplink after 20 route changes, want 2: %+v", n, neighs)
 	}
 	converges("gateway 2 after the churn")
 }
@@ -389,7 +389,6 @@ type fakeNeighTable struct {
 	entries map[string]netlink.Neigh // "ifindex/ip"
 	lists   int
 	sets    []string
-	dels    []string
 }
 
 func (f *fakeNeighTable) ops() neighOps {
@@ -408,12 +407,6 @@ func (f *fakeNeighTable) ops() neighOps {
 			key := neighKey(ifindex, ip)
 			f.sets = append(f.sets, key)
 			f.entries[key] = netlink.Neigh{LinkIndex: int(ifindex), IP: ip, FlagsExt: netlink.NTF_EXT_MANAGED, Flags: netlink.NTF_EXT_LEARNED}
-			return nil
-		},
-		del: func(n netlink.Neigh) error {
-			key := neighKey(uint32(n.LinkIndex), n.IP)
-			f.dels = append(f.dels, key)
-			delete(f.entries, key)
 			return nil
 		},
 	}
@@ -447,10 +440,10 @@ func newFakeKeeper(t *testing.T, main *[]netlink.Route, walk *[]netip.Addr, nt *
 }
 
 // A write resolves only its new destinations; the neighbour table is read
-// once per device and family per pass however many next hops it holds; a
-// next hop no destination uses any more is given back, and only if the
-// keeper made it: static entries, entries already managed by someone else
-// and BUM next hops stay.
+// once per device and family per pass however many next hops it holds;
+// static entries and entries already managed by someone else are left as
+// they are. A next hop no destination uses any more keeps its entry, the
+// keeper's included, and is no longer made again.
 func TestEncapNeighKeeperIncremental(t *testing.T) {
 	main := []netlink.Route{
 		route("fc00:1::/32", "fe80::1", 2),
@@ -492,24 +485,26 @@ func TestEncapNeighKeeperIncremental(t *testing.T) {
 		t.Errorf("sets = %v, want fe80::3 added and the static / foreign-managed ones left", nt.sets)
 	}
 
-	// The maps no longer hold fc00:2, fc00:4 and fc00:5: fe80::2 (the
-	// keeper's) goes, the static fe80::4 and the foreign fe80::5 stay. A BUM
-	// next hop stays too.
-	bumNeighClaims.Store(neighKey(2, net.ParseIP("fe80::3")), struct{}{})
-	t.Cleanup(func() { bumNeighClaims.Delete(neighKey(2, net.ParseIP("fe80::3"))) })
+	// The maps no longer hold fc00:2, fc00:3, fc00:4 and fc00:5: every
+	// entry stays, the keeper's fe80::2 and fe80::3 included, and the keeper
+	// stops making them again.
 	walk = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
-	for range sweepsBeforeRelease {
+	for range sweepsBeforeDrop {
 		if _, err := k.Sweep(); err != nil {
 			t.Fatalf("Sweep: %v", err)
 		}
 	}
-	if !slices.Equal(nt.dels, []string{neighKey(2, net.ParseIP("fe80::2"))}) {
-		t.Errorf("released = %v, want only the keeper's fe80::2", nt.dels)
-	}
-	for _, keep := range []string{"3/fe80::4", "3/fe80::5", "2/fe80::3", "2/fe80::1"} {
+	for _, keep := range []string{"3/fe80::4", "3/fe80::5", "2/fe80::3", "2/fe80::2", "2/fe80::1"} {
 		if _, ok := nt.entries[keep]; !ok {
 			t.Errorf("%s was removed", keep)
 		}
+	}
+	if k.keepsNeigh(2, net.ParseIP("fe80::2")) || !k.keepsNeigh(2, net.ParseIP("fe80::1")) {
+		t.Errorf("made again after a delete: fe80::2 %v (want false), fe80::1 %v (want true)",
+			k.keepsNeigh(2, net.ParseIP("fe80::2")), k.keepsNeigh(2, net.ParseIP("fe80::1")))
+	}
+	if got := slices.Sorted(maps.Keys(k.owned)); !slices.Equal(got, []string{"2/fe80::1"}) {
+		t.Errorf("owned = %v, want only the next hop still used", got)
 	}
 }
 
@@ -966,7 +961,7 @@ func TestEncapNeighKeeperWatchesWhatItResolves(t *testing.T) {
 // destination written while a walk runs counts as seen by it; a destination
 // complete walks miss is dropped only at the second miss in a row, and a
 // write in between resets the count; a write after the walk that drops a
-// destination, before its next hop is given back, keeps it.
+// destination puts it back with the next pass. No entry is removed.
 func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 	a, b := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
@@ -981,9 +976,6 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 		t.Helper()
 		if _, ok := k.dests[b]; !ok {
 			t.Fatalf("%s: fc00:2::1 was dropped", what)
-		}
-		if len(nt.dels) != 0 {
-			t.Fatalf("%s: neighbours deleted: %v", what, nt.dels)
 		}
 	}
 
@@ -1020,8 +1012,8 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 	}
 	kept("a miss, a write, a miss")
 
-	// The second miss in a row, but b is written after the walk, while the
-	// sweep resolves, before the release: kept, and back in the set.
+	// The second miss in a row: dropped, its entry left. A write after the
+	// walk puts it back with the next pass.
 	k.res.dumpMain = func() ([]netlink.Route, error) {
 		k.Notify([]netip.Addr{b})
 		return main, nil
@@ -1029,54 +1021,25 @@ func TestEncapNeighKeeperConservativePrune(t *testing.T) {
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
 	}
-	kept("a miss, then a miss with a write before the release")
-	if ts := k.dests[b]; len(ts) != 1 || ts[0].key() != bKey {
-		t.Fatalf("fc00:2::1 next hops = %v, want %s", ts, bKey)
-	}
-	k.res.dumpMain = func() ([]netlink.Route, error) { return main, nil }
-
-	// Two complete misses in a row: dropped and given back. A writer that
-	// notifies b between the release check and the delete cannot get in: it
-	// waits for the delete, and the next pass resolves b again as new.
-	var writer sync.WaitGroup
-	k.beforeReleaseDel = func(tg NeighTarget) {
-		if tg.key() != bKey {
-			return
-		}
-		if k.pmu.TryLock() {
-			k.pmu.Unlock()
-			t.Error("a writer can notify between the release check and the delete")
-		}
-		writer.Add(1)
-		go func() {
-			defer writer.Done()
-			k.Notify([]netip.Addr{b})
-		}()
-	}
-	for range sweepsBeforeRelease {
-		if _, err := k.Sweep(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writer.Wait()
 	if _, ok := k.dests[b]; ok {
 		t.Fatal("fc00:2::1 kept after two complete misses in a row")
 	}
-	if !slices.Equal(nt.dels, []string{bKey}) {
-		t.Errorf("released = %v, want %s", nt.dels, bKey)
+	if _, ok := nt.entries[bKey]; !ok {
+		t.Fatalf("%s was removed with the destination", bKey)
 	}
-	sets := len(nt.sets)
+	k.res.dumpMain = func() ([]netlink.Route, error) { return main, nil }
 	if err := k.pass(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := k.dests[b]; !ok || len(nt.sets) != sets+1 || nt.sets[sets] != bKey {
-		t.Errorf("after the write that waited for the delete: in set %v, sets %v; want fc00:2::1 resolved again and %s managed", ok, nt.sets[sets:], bKey)
+	if ts := k.dests[b]; len(ts) != 1 || ts[0].key() != bKey || !k.hasNexthopsOn(2) || !k.keepsNeigh(2, net.ParseIP("fe80::2")) {
+		t.Errorf("after the write: fc00:2::1 next hops %v, want %s, kept again", ts, bKey)
 	}
 }
 
-// A release whose neighbour list or delete fails stays owned and is retried
-// by a later pass until the entry is gone.
-func TestEncapNeighKeeperRetriesRelease(t *testing.T) {
+// The keeper deletes no entry while it runs: a next hop a route change
+// leaves keeps its managed entry, is no longer the keeper's, and is not made
+// again when someone deletes it.
+func TestEncapNeighKeeperLeavesUnusedNexthops(t *testing.T) {
 	d := netip.MustParseAddr("fc00:1::1")
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
 	walk := []netip.Addr{d}
@@ -1086,45 +1049,21 @@ func TestEncapNeighKeeperRetriesRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldKey := neighKey(2, net.ParseIP("fe80::1"))
-	ops := nt.ops()
-	failList, failDel := true, true
-	k.neigh.list = func(ifindex, family int) ([]netlink.Neigh, error) {
-		if failList && ifindex == 2 {
-			return nil, errors.New("dump interrupted")
-		}
-		return ops.list(ifindex, family)
-	}
-	k.neigh.del = func(n netlink.Neigh) error {
-		if failDel {
-			return unix.EBUSY
-		}
-		return ops.del(n)
-	}
-	// The next hop moves to another device: fe80::1 on 2 is no longer used.
 	main = []netlink.Route{route("fc00:1::/32", "fe80::9", 3)}
-	reroute := func() {
-		t.Helper()
-		k.setFlag(true, false)
-		_ = k.pass()
-	}
-	reroute()
-	if _, ok := k.owned[oldKey]; !ok {
-		t.Fatal("ownership dropped although the neighbour list failed")
-	}
-	failList = false
-	reroute()
-	if _, ok := k.owned[oldKey]; !ok {
-		t.Fatal("ownership dropped although the delete failed")
+	k.setFlag(true, false)
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
 	}
 	if _, ok := nt.entries[oldKey]; !ok {
-		t.Fatal("the entry is gone although the delete failed")
+		t.Error("the entry of the next hop the route left was removed")
 	}
-	failDel = false
-	reroute()
+	if _, ok := nt.entries["3/fe80::9"]; !ok {
+		t.Error("the new next hop is not managed")
+	}
 	if _, ok := k.owned[oldKey]; ok {
-		t.Error("still owned after the delete succeeded")
+		t.Error("the keeper still owns the next hop the route left")
 	}
-	if _, ok := nt.entries[oldKey]; ok {
-		t.Error("the entry was not removed on the retry")
+	if k.keepsNeigh(2, net.ParseIP("fe80::1")) {
+		t.Error("the keeper would make the left next hop again after a delete")
 	}
 }
