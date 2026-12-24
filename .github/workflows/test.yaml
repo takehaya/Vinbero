@@ -13,6 +13,9 @@ on:
       - 'src/**'
       - 'pkg/**'
       - 'cmd/**'
+      - 'scripts/go_test_shards.py'
+      - 'scripts/cplane_test_seconds.json'
+      - 'scripts/tests/test_go_test_shards.py'
       - '.github/workflows/test.yaml'
       - '.github/workflows/ci-gate.yaml'
   pull_request:
@@ -26,6 +29,9 @@ on:
       - 'src/**'
       - 'pkg/**'
       - 'cmd/**'
+      - 'scripts/go_test_shards.py'
+      - 'scripts/cplane_test_seconds.json'
+      - 'scripts/tests/test_go_test_shards.py'
       - '.github/workflows/test.yaml'
       - '.github/workflows/ci-gate.yaml'
 
@@ -114,17 +120,12 @@ jobs:
             sudo modprobe vrf
           fi
 
-      # The wasm artifacts the controller and parity tests load. Those
-      # packages are tested once, with -race, in "Run unit tests" below.
-      - name: Build shared control-plane controllers
-        run: make cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior
-
-      - name: Build the dedicated Cplane/Dplane packet fixture
+      # pkg/bpf and pkg/server load this object; they skip without it.
+      - name: Build the Cplane/Dplane packet fixture
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-18 libbpf-dev libelf-dev
           make -C sdk/examples/plugin-custom-cdplane-behavior BPF_CLANG=clang-18
-          VINBERO_CPLANE_PARITY=1 go test -race -run '^TestCDplaneMalformedConfigPreservesRunningInstance$' ./pkg/cplane
 
       # pkg/bpf's TestPluginSlotEquivalence compares these plugins with the
       # built-in programs, TestPluginFlow_SameVerdictForOneELF parses a
@@ -153,29 +154,25 @@ jobs:
           echo "setup-go: $(go env GOVERSION); sudo: $(sudo go env GOVERSION 2>/dev/null || echo none)"
           test "$(sudo -E env PATH="$PATH" go env GOVERSION)" = "$(go env GOVERSION)"
 
-      - name: Test EVPN controller with anonymous owned BPF maps
-        run: go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_PARITY=1 VINBERO_CPLANE_EVPN_BPF=1" -race -timeout 35m -run '^(TestEVPNControllerOwnedBPFMaps|TestRestoreKeepsEVPNEntriesOnBPFMaps|TestCompositionEVPNSegmentUpdateLastMACWithdrawalBPF)$' ./pkg/cplane
-
-      - name: Test EVPN controller packet and interface lifecycle
-        run: |
-          go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_EVPN_WIRE=1 VINBERO_CPLANE_EVPN_WASM=$PWD/out/cplane-evpn-imet.wasm" \
-            -v -race -count 1 -timeout 35m \
-            -run '^TestEVPNController(Packet|Wire)Lifecycle$' ./pkg/cplane
-
       - name: Run unit tests
         # pkg/bpf reloads the BPF collection per test and keeps outgrowing
         # go test's per-package timeout under -race (the run takes ~15m on a
         # fast local machine and crossed 20m on the runner once the EVPN
         # aliasing tests landed); give it real headroom.
-        # VINBERO_CPLANE_PARITY=1 makes a missing wasm artifact fail the
-        # controller and parity tests instead of skipping them.
-        # sdk/go/cplaneharness runs in the "Unit Test (cplane harness)" job.
+        # ./pkg/cplane/... runs in the "Unit Test (cplane)" jobs and
+        # sdk/go/cplaneharness in the "Unit Test (cplane harness)" job.
+        # VINBERO_CPLANE_PARITY=1 makes a missing wasm artifact fail a
+        # parity test instead of skipping it.
         run: |
           set -o pipefail
+          # The excluded packages are the ones go list names for the
+          # patterns the other jobs run, so each package runs in one job.
           # pipefail makes a failing go list fail the step (otherwise the
           # pipeline takes grep's status and go test runs a partial list);
           # test -n catches an empty list.
-          pkgs=$(go list ./... | grep -v '/sdk/go/cplaneharness$')
+          elsewhere=$(go list ./pkg/cplane/... ./sdk/go/cplaneharness)
+          test -n "$elsewhere"
+          pkgs=$(go list ./... | grep -vxF "$elsewhere")
           test -n "$pkgs"
           VINBERO_CPLANE_PARITY=1 go test -exec "sudo -E env PATH=$PATH" -race -covermode=atomic -coverprofile=coverage.out -v -timeout 35m $pkgs
 
@@ -183,6 +180,69 @@ jobs:
       # the run above does not see it.
       - name: Test the fault-injection native controller
         run: go test -race -count=1 -tags faultinject -run 'Faulty' ./pkg/cplane/native
+
+  # ./pkg/cplane/... under -race took 23 to 35 minutes in one job, at the
+  # edge of go test's 35m timeout, so its tests are split over these jobs.
+  # scripts/go_test_shards.py lists the tests with the command it runs them
+  # with, gives each test to exactly one job (it checks that before running)
+  # and balances the jobs by scripts/cplane_test_seconds.json. The job count
+  # comes from the matrix, so adding a shard needs only a matrix entry.
+  unit-test-cplane:
+    name: Unit Test (cplane ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-24.04
+    needs: build
+    # An explicit condition: the implicit success() also checks the
+    # skipped gate job behind build and would skip this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ./go.mod
+          cache: true
+
+      - name: Test the shard planner
+        run: python3 -m unittest scripts.tests.test_go_test_shards
+
+      # The wasm artifacts the controller and parity tests load.
+      - name: Build shared control-plane controllers
+        run: make cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior
+
+      - name: Build the dedicated Cplane/Dplane packet fixture
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 libbpf-dev libelf-dev
+          make -C sdk/examples/plugin-custom-cdplane-behavior BPF_CLANG=clang-18
+
+      # See "Check the Go toolchain seen under sudo" in the Unit Test job.
+      - name: Check the Go toolchain seen under sudo
+        run: test "$(sudo -E env PATH="$PATH" go env GOVERSION)" = "$(go env GOVERSION)"
+
+      - name: Run this shard of the control-plane unit tests
+        # VINBERO_CPLANE_PARITY=1 makes a missing wasm artifact fail the
+        # controller and parity tests instead of skipping them. The EVPN
+        # variables enable the tests on anonymous BPF maps, the packet
+        # lifecycle and the veth wire lifecycle; sudo -E passes them on.
+        env:
+          VINBERO_CPLANE_PARITY: '1'
+          VINBERO_CPLANE_EVPN_BPF: '1'
+          VINBERO_CPLANE_EVPN_PACKET: '1'
+          VINBERO_CPLANE_EVPN_WIRE: '1'
+        run: |
+          export VINBERO_CPLANE_EVPN_WASM="$PWD/out/cplane-evpn-imet.wasm"
+          python3 scripts/go_test_shards.py run \
+            --shards ${{ strategy.job-total }} --shard ${{ strategy.job-index }} \
+            --weights scripts/cplane_test_seconds.json --packages ./pkg/cplane/... -- \
+            go test -exec "sudo -E env PATH=$PATH" -race -covermode=atomic -v -timeout 35m
 
   # The harness package alone takes about 18 minutes, so it runs beside the
   # rest of the unit tests instead of after them.
