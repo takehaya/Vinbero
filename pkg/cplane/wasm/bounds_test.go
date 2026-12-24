@@ -828,8 +828,8 @@ func TestTerminationChecksArePlaced(t *testing.T) {
 	}
 }
 
-// repeatedBody is a module of one function with no parameters or locals
-// whose body repeats seq n times.
+// repeatedBody is a module of one function with no parameters or locals,
+// a table and a memory, whose body repeats seq n times.
 func repeatedBody(seq []byte, n int) []byte {
 	types := wasmSection(sectionType, 1, 0x60, 0, 0)
 	body := []byte{0}
@@ -839,7 +839,10 @@ func repeatedBody(seq []byte, n int) []byte {
 	body = append(body, opEnd)
 	code := appendU32([]byte{1}, uint32(len(body)))
 	code = append(code, body...)
-	return wasmModule(types, wasmSection(sectionFunction, 1, 0), wasmSection(sectionCode, code...))
+	return wasmModule(types, wasmSection(sectionFunction, 1, 0),
+		wasmSection(sectionTable, 1, refTypeFuncref, limitsMinOnly, 1),
+		wasmSection(sectionMemory, 1, limitsMinOnly, 1),
+		wasmSection(sectionCode, code...))
 }
 
 // wazero's compiler takes time that grows with the square of the blocks,
@@ -854,6 +857,11 @@ func TestTooManyBlocksInAFunctionAreRefused(t *testing.T) {
 		"loops":  {opLoop, blockTypeEmpty, opEnd},
 		"ifs":    {opI32Const, 0, opIf, blockTypeEmpty, opEnd},
 		"calls":  {opCall, 0},
+		// A check follows each call_indirect and precedes each memory.grow
+		// and bulk instruction.
+		"call_indirects": {opI32Const, 0, opCallIndirect, 0, 0},
+		"memory.grows":   {opI32Const, 0, opMemoryGrow, 0, 0x1a},
+		"memory.fills":   {opI32Const, 0, opI32Const, 0, opI32Const, 0, opPrefixMisc, 11, 0},
 	} {
 		// The check at the start of the function makes one more.
 		_, err := boundModule(repeatedBody(seq, MaxFunctionBlocks))
