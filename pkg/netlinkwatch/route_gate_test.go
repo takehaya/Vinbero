@@ -408,20 +408,29 @@ func TestAPruneAskedForGoesWithThePassTheGateLetsThrough(t *testing.T) {
 	for i := range 4 {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			rsubs := &fakeRouteSubs{}
-			w, sink, g := gatedWatch(t, 4, 50*time.Millisecond, rsubs.subscribe)
+			w, sink, g := gatedWatch(t, 4, 20*time.Millisecond, rsubs.subscribe)
 			defer stopFakes(w, rsubs, &fakeLinkSubs{})
 			block := &blockSink{prefix: gatedPrefix(40), blocked: make(chan struct{}), release: make(chan struct{})}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(block.release) }) }
+			defer release() // before stopFakes, which waits for the watcher
 			w.AddSink(block)
 			ch, _ := rsubs.last()
-			// A pass of two 50 ms listings: the next waits four times as
-			// long as it took, about 400 ms.
+			// The pass of a first removal is held in its listing while the
+			// second removal and an add queue behind it: the watcher
+			// receives them as soon as that pass ends, so the second waits
+			// for the gate, about four times as long as the pass took, and
+			// the add holds the watcher in its delivery.
+			holdListing := g.holdNext()
 			start := time.Now()
 			ch <- g.del(3)
-			eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
-			took := time.Since(start)
-			ch <- g.del(2) // waits for the gate
+			<-g.held
+			ch <- g.del(2)
 			ch <- g.add(40)
-			<-block.blocked // the watcher is held in the delivery of 40
+			time.Sleep(50 * time.Millisecond)
+			holdListing()
+			<-block.blocked
+			took := time.Since(start)
 			if got := removalOrder(sink.get()); len(got) != 1 {
 				t.Fatalf("the gate did not hold the second removal: %v", got)
 			}
@@ -432,7 +441,7 @@ func TestAPruneAskedForGoesWithThePassTheGateLetsThrough(t *testing.T) {
 			g.del(1)
 			w.kickPruneLink(5)
 			g.setCost(200 * time.Millisecond)
-			close(block.release)
+			release()
 			eventually(t, "the removal that waited", func() bool { return !w.Holds(100, gatedPrefix(2)) })
 			removed := time.Now()
 			eventually(t, "the prune", func() bool { return !w.Holds(100, gatedPrefix(1)) })

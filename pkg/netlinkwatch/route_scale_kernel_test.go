@@ -96,7 +96,7 @@ func (s *countSink) OnRoute(_ uint32, _ netip.Prefix, added bool) {
 // One removal of a route whose prefix has no other route: the time and the
 // allocations of the recheck it starts, by table size.
 func TestRouteRemovalCostByTableSize_Scale(t *testing.T) {
-	for _, n := range scaleSizes() {
+	for _, n := range scaleSizes(t) {
 		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			scaleTest(t)
 			oif := scaleTable(t, n)
@@ -150,19 +150,22 @@ func TestRouteRemovalCostByTableSize_Scale(t *testing.T) {
 	}
 }
 
-func scaleSizes() []int {
-	if s := os.Getenv("VINBERO_ROUTE_SCALE_SIZES"); s != "" {
-		var out []int
-		for f := range strings.SplitSeq(s, ",") {
-			// At least one route per removal measured, so each removes
-			// a prefix of its own.
-			if n, err := strconv.Atoi(f); err == nil && n >= 20 {
-				out = append(out, n)
-			}
-		}
-		return out
+func scaleSizes(t *testing.T) []int {
+	s := os.Getenv("VINBERO_ROUTE_SCALE_SIZES")
+	if s == "" {
+		return []int{1000, 10000, 100000}
 	}
-	return []int{1000, 10000, 100000}
+	var out []int
+	for f := range strings.SplitSeq(s, ",") {
+		// At least one route per removal measured, so each removes a
+		// prefix of its own.
+		n, err := strconv.Atoi(f)
+		if err != nil || n < 20 {
+			t.Fatalf("VINBERO_ROUTE_SCALE_SIZES=%q: want numbers of routes of at least 20", s)
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 // Single removals at a steady rate on a table of 100,000 routes, through a
