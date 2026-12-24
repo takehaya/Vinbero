@@ -91,6 +91,13 @@ type EVPNRoute struct {
 	L3RTs              []string
 	Color              uint32
 	RouterMAC          string
+	// MobilitySeq and Sticky are the MAC Mobility extended community of an
+	// RT2 (RFC 7432 Sec. 7.7): the sequence number a PE raises each time it
+	// learns a MAC another PE advertised, and the flag of a static MAC no
+	// local learning may move. A route without the community has sequence
+	// number 0 and is not sticky (RFC 7432 Sec. 15.1).
+	MobilitySeq uint32
+	Sticky      bool
 }
 
 // EVPNMaxEthernetTag is the reserved Ethernet Tag (MAX-ET) that marks a

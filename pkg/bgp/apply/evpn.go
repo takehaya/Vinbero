@@ -178,6 +178,10 @@ type evpnFdbState struct {
 	pe        string
 	reduced   bool
 	llgrStale bool
+	// seq and sticky are the route's MAC Mobility extended community
+	// (RFC 7432 Sec. 15): the higher sequence number takes the MAC.
+	seq    uint32
+	sticky bool
 }
 
 type evpnMcastState struct {
@@ -554,7 +558,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 		if !a.replaceEVPNMac(fk, st, prev, replaces) {
 			return esFailed
 		}
-	} else if replaces && prev.llgrStale != st.llgrStale {
+	} else if replaces && (prev.llgrStale != st.llgrStale || prev.seq != st.seq || prev.sticky != st.sticky) {
 		a.evpn.fdb[fk] = st
 	}
 	if a.claimMac(fk, st) == esFailed {
@@ -575,7 +579,8 @@ func (a *Applier) acquireFirstMacIP(mac net.HardwareAddr, paths []evpnTarget, pr
 	for _, p := range paths {
 		pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
 		reduced := isNextCSIDL2Route(p.route)
-		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop, reduced: reduced, llgrStale: p.llgrStale}
+		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop, reduced: reduced, llgrStale: p.llgrStale,
+			seq: p.route.MobilitySeq, sticky: p.route.Sticky}
 		needAcquire := !installed || !st.same(prev) || evpnPeerModeMismatch(a.evpn.peers, pk, reduced)
 		got := esDone
 		if needAcquire {
@@ -612,7 +617,7 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 		}
 		replaces = false
 	}
-	if holder, held := a.evpn.fdbFrom[mk]; (held && holder == fk || a.takesMac(fk, st.llgrStale, mk)) && !a.installEVPNFdb(fk, st) {
+	if holder, held := a.evpn.fdbFrom[mk]; (held && holder == fk || a.takesMac(fk, st, mk)) && !a.installEVPNFdb(fk, st) {
 		a.releaseEVPNMacPeer(st)
 		return false
 	}
@@ -638,7 +643,7 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 // does: nothing else would move it.
 func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
 	mk := st.dpKey()
-	to, toSt, ok := fk, st, a.takesMac(fk, st.llgrStale, mk)
+	to, toSt, ok := fk, st, a.takesMac(fk, st, mk)
 	holder, held := a.evpn.fdbFrom[mk]
 	switch {
 	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale):
@@ -676,7 +681,7 @@ func (a *Applier) lapsed(holder, fk evpnFdbKey, mk macDPKey) bool {
 // because no other installed RT2 that a path still asks for has a later place.
 // fk is compared with the one the entry is from, unless that one has lapsed:
 // then with the latest of the others.
-func (a *Applier) takesMac(fk evpnFdbKey, fkStale bool, mk macDPKey) bool {
+func (a *Applier) takesMac(fk evpnFdbKey, fkSt evpnFdbState, mk macDPKey) bool {
 	holder, held := a.evpn.fdbFrom[mk]
 	if held && holder == fk {
 		return false
@@ -684,20 +689,25 @@ func (a *Applier) takesMac(fk evpnFdbKey, fkStale bool, mk macDPKey) bool {
 	if !held || a.lapsed(holder, fk, mk) {
 		holder, _, held = a.survivingContrib(mk, fk)
 	}
-	return !held || a.evpn.laterStale(fk, fkStale, holder, a.evpn.fdb[holder].llgrStale, mk.bdID)
+	return !held || a.evpn.laterState(fk, fkSt, holder, a.evpn.fdb[holder], mk.bdID)
 }
 
 // later reports whether x has a later place than y for a MAC of bridge domain
 // bdID. Non-stale contributions always beat LLGR_STALE contributions (RFC 9494
-// §4.4). A route whose place is from another bridge domain (its path changed)
+// §4.4), and then the higher MAC Mobility sequence number wins (RFC 7432
+// §15.1). A route whose place is from another bridge domain (its path changed)
 // comes before all others, and the key decides between two of those.
 func (t *evpnTable) later(x, y evpnFdbKey, bdID uint16) bool {
-	return t.laterStale(x, t.fdb[x].llgrStale, y, t.fdb[y].llgrStale, bdID)
+	return t.laterState(x, t.fdb[x], y, t.fdb[y], bdID)
 }
 
-func (t *evpnTable) laterStale(x evpnFdbKey, xStale bool, y evpnFdbKey, yStale bool, bdID uint16) bool {
-	if xStale != yStale {
-		return !xStale
+// laterState is later for x and y with the states xs and ys.
+func (t *evpnTable) laterState(x evpnFdbKey, xs evpnFdbState, y evpnFdbKey, ys evpnFdbState, bdID uint16) bool {
+	if xs.llgrStale != ys.llgrStale {
+		return !xs.llgrStale
+	}
+	if xs.seq != ys.seq {
+		return xs.seq > ys.seq
 	}
 	seq := func(k evpnFdbKey) uint64 {
 		if p := t.places[k.route()]; p.bdID == bdID {

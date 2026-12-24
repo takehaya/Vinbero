@@ -422,3 +422,21 @@ func TestEVPNOriginatingIPSurvivesWithdrawal(t *testing.T) {
 		})
 	}
 }
+
+// A received RT2's MAC Mobility extended community is decoded. Of two (a
+// route must not carry more than one) the higher sequence number is taken,
+// and either one's sticky flag makes the MAC sticky.
+func TestDecodeEVPN_RT2MACMobility(t *testing.T) {
+	p := rt2Path(t, "aa:bb:cc:00:00:01", "fd00:2:2:d2::")
+	p.Attrs = append(p.Attrs, gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{
+		gobgppkt.NewMacMobilityExtended(3, true),
+		gobgppkt.NewMacMobilityExtended(9, false),
+	}))
+	r := decodeEVPNRoute(p)
+	if r.MobilitySeq != 9 || !r.Sticky {
+		t.Errorf("seq %d sticky %v, want 9 true", r.MobilitySeq, r.Sticky)
+	}
+	if r := decodeEVPNRoute(rt2Path(t, "aa:bb:cc:00:00:01", "fd00:2:2:d2::")); r.MobilitySeq != 0 || r.Sticky {
+		t.Errorf("without the community: seq %d sticky %v, want 0 false", r.MobilitySeq, r.Sticky)
+	}
+}
