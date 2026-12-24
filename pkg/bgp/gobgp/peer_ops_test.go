@@ -17,6 +17,7 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/auth"
@@ -381,6 +382,7 @@ type liveHelperCmd struct {
 	Prefix          string                     `json:"prefix,omitempty"`
 	NextHop         string                     `json:"next_hop,omitempty"`
 	VPN             *bgp.VPNRoute              `json:"vpn,omitempty"`
+	LogMessage      string                     `json:"log_message,omitempty"`
 }
 
 type liveHelperResp struct {
@@ -392,13 +394,37 @@ type liveHelperResp struct {
 	RestoredCount    int                `json:"restored_count,omitempty"`
 	UnicastRoutes    []bgp.UnicastRoute `json:"unicast_routes,omitempty"`
 	VPNRoutes        []bgp.VPNRoute     `json:"vpn_routes,omitempty"`
+	LoggedPeers      []string           `json:"logged_peers,omitempty"`
 }
 
+// helperWarnLogs keeps the Session's warnings in the helper process so that
+// the "logged_peers" op can report which peers a log message named.
+var helperWarnLogs *observer.ObservedLogs
+
 // newLiveHelperLogger logs the helper's Session to stderr, which
-// startNetnsSpeaker keeps and prints when the test fails.
+// startNetnsSpeaker keeps and prints when the test fails, and keeps its
+// warnings in helperWarnLogs.
 func newLiveHelperLogger() *zap.Logger {
 	enc := zapcore.NewJSONEncoder(zap.NewDevelopmentEncoderConfig())
-	return zap.New(zapcore.NewCore(enc, zapcore.Lock(os.Stderr), zapcore.DebugLevel))
+	stderr := zapcore.NewCore(enc, zapcore.Lock(os.Stderr), zapcore.DebugLevel)
+	warnCore, logs := observer.New(zapcore.WarnLevel)
+	helperWarnLogs = logs
+	return zap.New(zapcore.NewTee(stderr, warnCore))
+}
+
+// loggedPeers returns the "peer" field of each warning the helper's Session
+// logged with msg, in order.
+func loggedPeers(msg string) []string {
+	if helperWarnLogs == nil {
+		return nil
+	}
+	var peers []string
+	for _, e := range helperWarnLogs.FilterMessage(msg).All() {
+		if p, ok := e.ContextMap()["peer"].(string); ok {
+			peers = append(peers, p)
+		}
+	}
+	return peers
 }
 
 // TestLivePeerHelperProcess runs inside an isolated Linux netns spawned by
@@ -479,6 +505,8 @@ func handleLiveHelperCmd(sess *Session, cmd liveHelperCmd) liveHelperResp {
 			}
 		}
 		return liveHelperResp{RestoredCount: len(saved)}
+	case "logged_peers":
+		return liveHelperResp{LoggedPeers: loggedPeers(cmd.LogMessage)}
 	case "quit":
 		_ = sess.Stop(ctx)
 		return liveHelperResp{}

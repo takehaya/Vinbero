@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1317,10 +1318,26 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 		}
 
 		// 3rd client connects: WatchPeer eviction worker must disconnect it so hub stays <= 2.
+		//
+		// The worker deletes the peer once the hub's session reaches OpenSent,
+		// and the deletion can land at any point of the handshake. If the
+		// hub has not sent its KEEPALIVE by then, c3 never reaches
+		// Established and counts no flop: GoBGP closes a session that it
+		// deletes before Established without a NOTIFICATION. Every attempt
+		// can go that way, so the hub's eviction log is the evidence that
+		// holds in each order.
+		//
+		// c3's first connection attempt starts within 1 s (GoBGP's
+		// firstConnectDelayMax) and a failed attempt is retried within 2 s
+		// (connectRetryDelay of its minimum ConnectRetry, 2 s), so 5 s
+		// leaves room for the first attempt and two retries.
 		c3 := startClient(65413, "10.201.1.13")
 		deadline := time.Now().Add(5 * time.Second)
 		evictedSeen := false
 		for time.Now().Before(deadline) {
+			evicted := slices.Contains(hub.mustCall(t, liveHelperCmd{
+				Op: "logged_peers", LogMessage: logMsgEvictedOverCapDynamicPeer,
+			}).LoggedPeers, "10.201.1.13")
 			resp := hub.mustCall(t, liveHelperCmd{Op: "peer_statuses"})
 			hasC3 := false
 			establishedDyn := 0
@@ -1332,9 +1349,7 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 					establishedDyn++
 				}
 			}
-			// Wait a short moment for c3 to attempt TCP connect, then verify it is absent/evicted and cap holds.
-			c3State := c3.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: "10.201.1.1"}).PeerStatus
-			if !hasC3 && establishedDyn == 2 && c3State.Flops > 0 {
+			if evicted && !hasC3 && establishedDyn == 2 {
 				evictedSeen = true
 				break
 			}
