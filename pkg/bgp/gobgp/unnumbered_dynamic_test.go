@@ -1321,20 +1321,20 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 		//
 		// The worker deletes the peer once the hub's session reaches OpenSent,
 		// and the deletion can land at any point of the handshake. If the
-		// hub has not sent its KEEPALIVE by then, c3 never reaches
-		// Established and counts no flop: GoBGP closes a session that it
-		// deletes before Established without a NOTIFICATION. Every attempt
-		// can go that way, so the hub's eviction log is the evidence that
-		// holds in each order.
+		// connection closes before the hub's KEEPALIVE reaches c3, c3 never
+		// reaches Established and counts no flop: GoBGP closes a session
+		// that it deletes before Established without a NOTIFICATION. Every
+		// attempt can go that way, so the hub's eviction log is the
+		// evidence that holds in each order.
 		//
-		// c3's first connection attempt starts within 1 s (GoBGP's
-		// firstConnectDelayMax) and a failed attempt is retried within 2 s
-		// (connectRetryDelay of its minimum ConnectRetry, 2 s), so 5 s
-		// leaves room for the first attempt and two retries.
+		// One eviction is enough. c3's first connection attempt starts
+		// within 1 s (GoBGP's firstConnectDelayMax). A failed dial is
+		// retried within 2 s (connectRetryDelay of the minimum ConnectRetry,
+		// 2 s), and a closed session within 3 s (an idle hold of 1 or 2 s,
+		// then up to 1 s before the first attempt). So 5 s leaves room for
+		// the first attempt and at least one retry.
 		c3 := startClient(65413, "10.201.1.13")
-		deadline := time.Now().Add(5 * time.Second)
-		evictedSeen := false
-		for time.Now().Before(deadline) {
+		evictionHolds := func() bool {
 			evicted := slices.Contains(hub.mustCall(t, liveHelperCmd{
 				Op: "logged_peers", LogMessage: logMsgEvictedOverCapDynamicPeer,
 			}).LoggedPeers, "10.201.1.13")
@@ -1349,11 +1349,15 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 					establishedDyn++
 				}
 			}
-			if evicted && !hasC3 && establishedDyn == 2 {
-				evictedSeen = true
-				break
-			}
+			return evicted && !hasC3 && establishedDyn == 2
+		}
+		// Check once more after the deadline, so that an eviction logged
+		// during the last sleep still counts.
+		deadline := time.Now().Add(5 * time.Second)
+		evictedSeen := evictionHolds()
+		for !evictedSeen && time.Now().Before(deadline) {
 			time.Sleep(50 * time.Millisecond)
+			evictedSeen = evictionHolds()
 		}
 		if !evictedSeen {
 			hubSts := hub.mustCall(t, liveHelperCmd{Op: "peer_statuses"}).PeerStatuses
