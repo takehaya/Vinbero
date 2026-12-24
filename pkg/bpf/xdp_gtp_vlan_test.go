@@ -406,3 +406,33 @@ func TestXDPProgEndMGtp6DHopLimit(t *testing.T) {
 		}
 	}
 }
+
+// End.M.GTP6.D measures the frame behind the IPv6 header from the L3
+// offset: a tagged frame one byte shorter than its Payload Length is
+// dropped and counted, as an untagged one is.
+func TestXDPProgEndMGtp6DTaggedFrameShorterThanPayloadLength(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	h.createSidFunctionGTP6D("fc00:1::1/128", 8)
+	unrouted := net.ParseIP("fd00:1:300::1")
+	for _, tc := range gtpTagCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt, err := buildSRv6WithGTPUPayloadSegs(net.ParseIP("fc00::1"), net.ParseIP("fc00:1::1"),
+				[]net.IP{unrouted, net.ParseIP("fc00:3::3")}, 0xAABBCCDD, 9,
+				net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := tc.tag(pkt)
+			if ret, _ := h.run(in); ret != XDP_PASS {
+				t.Fatalf("whole frame: got action %d, want XDP_PASS for an unrouted next segment", ret)
+			}
+			before := readStatPackets(t, h)["GTP_DROP"]
+			if ret, _ := h.run(in[:len(in)-1]); ret != XDP_DROP {
+				t.Fatalf("frame one byte short: got action %d, want XDP_DROP", ret)
+			}
+			if d := readStatPackets(t, h)["GTP_DROP"] - before; d != 1 {
+				t.Errorf("GTP_DROP rose by %d, want 1", d)
+			}
+		})
+	}
+}
