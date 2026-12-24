@@ -282,7 +282,9 @@ func TestSecondPrunesWaitAWholeDelay(t *testing.T) {
 }
 
 // Every table is pruned at a fixed interval too, for a route whose removal
-// no event showed. No subscription runs, so no other prune does.
+// no event showed, and a prefix the table holds that is not delivered as
+// added (a prune removed it while two dumps skipped its route) is added
+// back. No subscription runs, so no other prune does.
 func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 	shortResubscribe(t)
 	var mu sync.Mutex
@@ -318,4 +320,11 @@ func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 	mu.Unlock()
 	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: false}
 	eventually(t, "the removal by the interval prune", func() bool { return slices.Contains(sink.get(), gone) })
+
+	mu.Lock()
+	table = []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)}
+	mu.Unlock()
+	n := len(sink.get())
+	back := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: true}
+	eventually(t, "the add back by the interval prune", func() bool { return slices.Contains(sink.get()[n:], back) })
 }

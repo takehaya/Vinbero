@@ -107,7 +107,7 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 }
 
 // pruneEveryInterval prunes every table each w.pruneEvery until quit is
-// closed.
+// closed, and adds back what a table holds that is not delivered as added.
 func (w *RouteWatcher) pruneEveryInterval(quit <-chan struct{}) {
 	t := time.NewTicker(w.pruneEvery)
 	defer t.Stop()
@@ -116,7 +116,7 @@ func (w *RouteWatcher) pruneEveryInterval(quit <-chan struct{}) {
 		case <-quit:
 			return
 		case <-t.C:
-			w.kickPruneAll()
+			w.kickReconcileAll()
 		}
 	}
 }

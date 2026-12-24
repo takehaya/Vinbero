@@ -93,6 +93,7 @@ type RouteWatcher struct {
 	pendingMu        sync.Mutex
 	pendingLinks     map[int]struct{}
 	pendingAll       bool
+	pendingAddMiss   bool // the pending prune also adds what is not tracked (pruneEveryInterval)
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -289,6 +290,17 @@ func (w *RouteWatcher) kickPruneAll() {
 	w.kickPruneLink(0)
 }
 
+// kickReconcileAll asks follow to prune every watched table and to deliver
+// as added the redistributed prefixes a table holds that are not delivered
+// as added: a prefix a prune removed while its route was there (two dumps
+// that both skipped it) comes back.
+func (w *RouteWatcher) kickReconcileAll() {
+	w.pendingMu.Lock()
+	w.pendingAddMiss = true
+	w.pendingMu.Unlock()
+	w.kickPruneLink(0)
+}
+
 // kickPruneLink records ifindex as a link whose routes may be gone (<=0 or
 // overflow collapses to pendingAll) and signals follow to run pruneGone.
 func (w *RouteWatcher) kickPruneLink(ifindex int) {
@@ -314,11 +326,18 @@ func (w *RouteWatcher) kickPruneLink(ifindex int) {
 }
 
 func (w *RouteWatcher) takePendingLinks() (map[int]struct{}, bool) {
-	w.pendingMu.Lock()
-	links, all := w.pendingLinks, w.pendingAll
-	w.pendingLinks, w.pendingAll = nil, false
-	w.pendingMu.Unlock()
+	links, all, _ := w.takePending()
 	return links, all
+}
+
+// takePending is takePendingLinks and whether the prune also adds what is
+// not tracked (kickReconcileAll).
+func (w *RouteWatcher) takePending() (map[int]struct{}, bool, bool) {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	links, all, addMiss := w.pendingLinks, w.pendingAll, w.pendingAddMiss
+	w.pendingLinks, w.pendingAll, w.pendingAddMiss = nil, false, false
+	return links, all, addMiss
 }
 
 // subscribeRoutes subscribes to route updates in the calling thread's
@@ -441,7 +460,7 @@ func (w *RouteWatcher) resyncOnce(listing *netlinksub.Listing) <-chan time.Time 
 // before the adds. A table whose listing fails is left as it is, and the
 // error is returned for a retry.
 func (w *RouteWatcher) resync() error {
-	return w.listTables(true, nil, true)
+	return w.listTables(syncAddAll, nil, true)
 }
 
 // pruneGone is resync without the adds: it removes the prefixes whose route
@@ -449,10 +468,16 @@ func (w *RouteWatcher) resync() error {
 // kernel drops, for example, the IPv4 routes of a device deleted or set down
 // without an RTM_DELROUTE). It inspects only tables and address families
 // that hold a tracked route matching the pending link(s) (or all tables with
-// tracked routes on reconnect/overflow).
+// tracked routes on reconnect/overflow). After kickReconcileAll it lists
+// every table and also delivers as added the prefixes they hold that are not
+// delivered as added.
 func (w *RouteWatcher) pruneGone() error {
-	links, all := w.takePendingLinks()
-	err := w.listTables(false, links, all)
+	links, all, addMiss := w.takePending()
+	mode := syncRemove
+	if addMiss {
+		mode = syncAddMissing
+	}
+	err := w.listTables(mode, links, all)
 	if w.onPruneDone != nil {
 		w.onPruneDone()
 	}
@@ -488,7 +513,9 @@ func (w *RouteWatcher) recheckRemoved() error {
 	w.removed = nil
 	var errs []error
 	for table, r := range removed {
-		if err := w.syncOneTable(table, r.reg, false); err != nil {
+		reg := r.reg
+		reg.only = r.prefixes
+		if err := w.syncOneTable(table, reg); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -612,31 +639,45 @@ func routeOifs(r *netlink.Route) []int {
 	return oifs
 }
 
+// syncMode is what a listing of a table delivers besides the removals.
+type syncMode int
+
+const (
+	syncRemove     syncMode = iota // removals only
+	syncAddMissing                 // and adds of the prefixes not delivered as added
+	syncAddAll                     // and adds of every prefix
+)
+
+// tableReg is a listing of one table: its registration (protocols and gen),
+// the family listed, what it delivers, and the prefixes it may remove (nil:
+// any).
 type tableReg struct {
 	protos map[int]struct{}
 	gen    uint64
 	family int
+	mode   syncMode
+	only   map[netip.Prefix]struct{}
 }
 
-// listTables is resync (withAdds) and pruneGone.
-func (w *RouteWatcher) listTables(withAdds bool, deletedLinks map[int]struct{}, all bool) error {
+// listTables is resync (syncAddAll) and pruneGone.
+func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, all bool) error {
 	w.mu.RLock()
 	tables := make(map[uint32]tableReg, len(w.watched))
 	for t, p := range w.watched {
 		fam := unix.AF_UNSPEC
-		if !withAdds {
+		if mode == syncRemove {
 			var needed bool
 			fam, needed = w.pruneFamilyLocked(t, deletedLinks, all)
 			if !needed {
 				continue
 			}
 		}
-		tables[t] = tableReg{protos: p, gen: w.regGen[t], family: fam}
+		tables[t] = tableReg{protos: p, gen: w.regGen[t], family: fam, mode: mode}
 	}
 	w.mu.RUnlock()
 	var errs []error
 	for table, r := range tables {
-		if err := w.syncOneTable(table, r, withAdds); err != nil {
+		if err := w.syncOneTable(table, r); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -644,12 +685,12 @@ func (w *RouteWatcher) listTables(withAdds bool, deletedLinks map[int]struct{}, 
 }
 
 // syncOneTable lists one table under the registration r and delivers as
-// removed the prefixes delivered as added that it does not hold, then, with
-// withAdds, every redistributed prefix it holds as added. A dump of a table
-// that changes while it is read can skip a route (an IPv4 dump resumes
-// within a trie leaf by position), so a prefix is removed only when a second
-// listing misses it too.
-func (w *RouteWatcher) syncOneTable(table uint32, r tableReg, withAdds bool) error {
+// removed the prefixes delivered as added (of r.only, when set) that it does
+// not hold, then the adds r.mode asks for. A dump of a table that changes
+// while it is read can skip a route (an IPv4 dump resumes within a trie leaf
+// by position), so a prefix is removed only when a second listing misses it
+// too.
+func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 	present, err := w.listPresent(table, r)
 	if err != nil {
 		return err
@@ -667,15 +708,19 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg, withAdds bool) err
 			maps.Copy(present[p], oifs)
 		}
 	}
-	gone := w.reconcileAddedLocked(table, r.gen, r.family, present)
+	gone, untracked := w.reconcileAddedLocked(table, r, present)
 	for _, p := range gone {
 		w.sendRouteAs(table, r.gen, p, false, nil)
 	}
-	if !withAdds {
-		return nil
-	}
-	for p, oifs := range present {
-		w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+	switch r.mode {
+	case syncAddAll:
+		for p, oifs := range present {
+			w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+		}
+	case syncAddMissing:
+		for _, p := range untracked {
+			w.sendRouteAs(table, r.gen, p, true, mapKeys(present[p]))
+		}
 	}
 	return nil
 }
@@ -712,33 +757,47 @@ func (w *RouteWatcher) missingAny(table uint32, r tableReg, present map[netip.Pr
 		return false
 	}
 	for p := range w.added[table] {
-		if _, ok := present[p]; !ok && prefixMatchesFamily(p, r.family) {
+		if _, ok := present[p]; !ok && prefixMatchesFamily(p, r.family) && inOnly(r.only, p) {
 			return true
 		}
 	}
 	return false
 }
 
-// reconcileAddedLocked returns tracked prefixes of family in table missing
-// from present, and refreshes the stored oif sets of surviving prefixes.
-func (w *RouteWatcher) reconcileAddedLocked(table uint32, gen uint64, family int, present map[netip.Prefix]map[int]struct{}) []netip.Prefix {
+func inOnly(only map[netip.Prefix]struct{}, p netip.Prefix) bool {
+	if only == nil {
+		return true
+	}
+	_, ok := only[p]
+	return ok
+}
+
+// reconcileAddedLocked returns the tracked prefixes of r's family (and of
+// r.only, when set) in table missing from present, and the prefixes of
+// present not tracked, and refreshes the stored oif sets of surviving
+// prefixes.
+func (w *RouteWatcher) reconcileAddedLocked(table uint32, r tableReg, present map[netip.Prefix]map[int]struct{}) (gone, untracked []netip.Prefix) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if cur, watched := w.regGen[table]; !watched || cur != gen {
-		return nil
+	if cur, watched := w.regGen[table]; !watched || cur != r.gen {
+		return nil, nil
 	}
-	var gone []netip.Prefix
 	for p := range w.added[table] {
-		if !prefixMatchesFamily(p, family) {
+		if !prefixMatchesFamily(p, r.family) {
 			continue
 		}
 		if oifs, ok := present[p]; ok {
 			w.added[table][p] = oifs
-		} else {
+		} else if inOnly(r.only, p) {
 			gone = append(gone, p)
 		}
 	}
-	return gone
+	for p := range present {
+		if _, ok := w.added[table][p]; !ok {
+			untracked = append(untracked, p)
+		}
+	}
+	return gone, untracked
 }
 
 func mapKeys(m map[int]struct{}) []int {
@@ -945,14 +1004,14 @@ func (w *RouteWatcher) syncRequested() error {
 	tables := make(map[uint32]tableReg, len(w.syncPending))
 	for t := range w.syncPending {
 		if protos, ok := w.watched[t]; ok {
-			tables[t] = tableReg{protos: protos, gen: w.regGen[t], family: unix.AF_UNSPEC}
+			tables[t] = tableReg{protos: protos, gen: w.regGen[t], family: unix.AF_UNSPEC, mode: syncAddAll}
 		}
 	}
 	w.syncPending = nil
 	w.mu.Unlock()
 	var errs []error
 	for table, r := range tables {
-		if err := w.syncOneTable(table, r, true); err != nil {
+		if err := w.syncOneTable(table, r); err != nil {
 			errs = append(errs, err)
 		}
 	}

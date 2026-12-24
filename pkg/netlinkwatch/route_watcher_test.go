@@ -241,6 +241,28 @@ func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
 	}
 }
 
+// The recheck after an RTM_DELROUTE removes only the prefixes the removal
+// named: another prefix the listing misses has events of its own still on
+// their way.
+func TestRecheckRemovesOnlyTheRemovedPrefixes(t *testing.T) {
+	a, b := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.0.0/24")), newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.1.0/24"))
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) { return nil, nil }
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: a})
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: b})
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: a})
+	if err := w.recheckRemoved(); err != nil {
+		t.Fatal(err)
+	}
+	if w.Holds(100, netip.MustParsePrefix("10.0.0.0/24")) || !w.Holds(100, netip.MustParsePrefix("10.0.1.0/24")) {
+		t.Fatalf("recheck of 10.0.0.0/24 delivered %+v; want only its removal", sink.calls)
+	}
+}
+
 // A prefix missing from one listing of a table is removed only when a
 // second listing misses it too: a dump of a table that changes while it is
 // read can skip a route.
