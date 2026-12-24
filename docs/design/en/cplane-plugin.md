@@ -403,7 +403,8 @@ again at the next full apply.
 The record after a failure partway:
 
 - A refusal by checks, quota, ownership or lease happens before the map is touched, so the
-  record stays.
+  record stays. The plugin's next declaration is applied as a difference as before, unless one
+  of the conditions above (an expired record, for one) calls for a full apply.
 - On a failure after the map started to change, the record for that apply's family is
   discarded. How far the writes got is unknown without re-reading the map. The next
   declaration becomes a full apply, recomputes the difference from the map, and converges.

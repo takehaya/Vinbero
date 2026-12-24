@@ -449,7 +449,11 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 	}
 	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, p.quotas.MaxHeadendEntries, txn.full)
 	if err != nil {
-		p.groups.stamp = 0
+		// The stamp survives a refusal that wrote nothing, so the next
+		// apply is still the store's difference: a retry of many
+		// refused groups costs their size, not the owner's whole set
+		// for each of them.
+		p.groups.stamp = stamp
 		return err
 	}
 	txn.commit(stamp)

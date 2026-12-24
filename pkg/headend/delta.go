@@ -42,8 +42,11 @@ type Change struct {
 // a whole before anything is written. It removes before it writes, in
 // sorted order per family. Like ApplySets it is not a transaction: a
 // failure after the maps began to change drops the owner's records, so the
-// next apply reads the maps in full. On any failure the returned stamp is
-// zero, which makes the caller's next apply a full one.
+// next apply reads the maps in full, and the returned stamp is zero. A
+// refusal before anything was written -- a bad change, the quota, another
+// owner's key or lease, a failed owner lookup -- leaves the records as
+// they were and returns since: the caller's set is still what it applied
+// then, so its next apply is a delta again when since was good for one.
 func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Change, quota int, full func() (v4, v6 []Desired)) (Result, Stamp, error) {
 	if owner == "" {
 		return Result{}, 0, bpf.ErrEmptyOwner
@@ -53,18 +56,21 @@ func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Chang
 	recs, ok := r.deltaBase(owner, since)
 	if !ok {
 		v4, v6 := full()
-		res, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
-		if err != nil {
+		res, touched, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
+		switch {
+		case err != nil && touched:
 			return res, 0, err
+		case err != nil:
+			return res, since, err
 		}
 		return res, r.stamp(owner), nil
 	}
 	d := deltaApply{ops: r.maps, leases: r.leases, owner: owner, recs: recs}
 	if err := d.prepare(changes); err != nil {
-		return Result{}, 0, err
+		return Result{}, since, err
 	}
 	if err := d.checkQuota(quota); err != nil {
-		return Result{}, 0, err
+		return Result{}, since, err
 	}
 	if d.empty() {
 		return Result{Unchanged: d.unchanged}, since, nil
@@ -73,8 +79,9 @@ func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Chang
 	if err != nil {
 		if touched {
 			r.forget(owner, AFv4, AFv6)
+			return res, 0, err
 		}
-		return res, 0, err
+		return res, since, err
 	}
 	return res, r.touch(owner), nil
 }
