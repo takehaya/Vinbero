@@ -287,6 +287,8 @@ End.DT4/DT6/DT46 look up the per-VRF FIB after decap with `bpf_fib_lookup(ifinde
 
 The data plane's lookup key is still the ifindex (a requirement of the kernel FIB). Because one VRF holds both the vrf_id and the ifindex, operators see a single object.
 
+The kernel adds the routes of the addresses on the VRF's ports and VRF device to this table. Of these, a BGP binding with `redistribute: [connected]` advertises the subnet routes and the local routes of the addresses themselves, so an IPv4 /32 on the VRF device is advertised too. The routes of IPv4 broadcast addresses, of IPv6 anycast addresses and of `ff00::/8`, and prefixes within the link-local and multicast ranges (such as `fe80::/64`), are not advertised ([srv6_bgp.md](srv6_bgp.md#advertisement-and-withdrawal)).
+
 ### l3mdev rule
 
 The l3mdev rule directs lookups on a VRF device, or on an interface enslaved to one, to that VRF's table. The kernel adds this rule only when the first VRF device is created in a netns, and does not restore it once it is deleted. Without the rule, packets from a tenant's AC that XDP hands to the kernel are forwarded with the main table.

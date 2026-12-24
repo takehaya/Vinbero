@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -31,7 +30,9 @@ type RouteSink interface {
 // can never match and a received route is never advertised back out. "static"
 // covers RTPROT_STATIC only (controller-authored static routes); RTPROT_BOOT,
 // the default protocol for an unqualified `ip route add`, is intentionally
-// excluded so a casually-added route does not leak into the VPN.
+// excluded so a casually-added route does not leak into the VPN. Of the
+// routes of these protocols, redistributed leaves out the broadcast, anycast
+// and multicast ones and the link-local and multicast prefixes.
 var protocolNames = map[string][]int{
 	"connected": {unix.RTPROT_KERNEL},
 	"static":    {unix.RTPROT_STATIC},
@@ -908,7 +909,7 @@ func addPresent(dst, src map[netip.Prefix]map[int]struct{}) {
 func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int) (map[netip.Prefix]map[int]struct{}, error) {
 	present := map[netip.Prefix]map[int]struct{}{}
 	err := w.eachTableRoute(dump, table, func(route *netlink.Route) {
-		p, ok := redistributed(r.protos, int(route.Protocol), route.Dst)
+		p, ok := redistributed(r.protos, route)
 		if !ok || !prefixMatchesFamily(p, r.family) {
 			return
 		}
@@ -1023,7 +1024,7 @@ func (w *RouteWatcher) handleRouteUpdate(u netlink.RouteUpdate) {
 // hold another route of the prefix. Prefixes noted under an earlier
 // registration are dropped: their removals would be dropped as well.
 func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
-	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
+	prefix, ok := redistributed(protos, r)
 	if !ok {
 		return
 	}
@@ -1062,25 +1063,76 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 // registration that was replaced meanwhile is dropped: the new one may not
 // redistribute its protocol, and would then drop its removal.
 func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
-	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
+	prefix, ok := redistributed(protos, r)
 	if !ok {
 		return
 	}
 	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
 }
 
-// redistributed returns the prefix of a route the protocol allowlist
-// passes.
-func redistributed(protos map[int]struct{}, proto int, dst *net.IPNet) (netip.Prefix, bool) {
-	if _, allow := protos[proto]; !allow {
+// redistributed returns the prefix of a route the table's registration
+// redistributes: one of a protocol of the allowlist protos, of a type that
+// reaches a destination of its own (skippedRouteTypes), whose prefix is not
+// link-local or multicast (skippedPrefixes). It is the one check of every
+// route the watcher adds, keeps or removes, so the underlay, the built-in
+// VPN and EVPN RT5 and the claimed exports all leave out the same routes.
+func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, bool) {
+	if _, allow := protos[int(r.Protocol)]; !allow {
+		return netip.Prefix{}, false
+	}
+	if _, skip := skippedRouteTypes[r.Type]; skip {
 		return netip.Prefix{}, false
 	}
 	// A nil destination is the default route / a route with no prefix; nothing
 	// specific to advertise.
-	if dst == nil {
+	if r.Dst == nil {
 		return netip.Prefix{}, false
 	}
-	return fib.IPNetToPrefix(dst)
+	p, ok := fib.IPNetToPrefix(r.Dst)
+	if !ok || inSkippedPrefix(p) {
+		return netip.Prefix{}, false
+	}
+	return p, true
+}
+
+// skippedRouteTypes are the route types that are never redistributed. The
+// kernel adds them itself next to an address of a port in the table: the
+// IPv4 broadcast address of the subnet (RTN_BROADCAST), the IPv6
+// subnet-router anycast addresses of a forwarding host (RTN_ANYCAST) and
+// ff00::/8 (RTN_MULTICAST), all of protocol kernel. None is a destination
+// that another PE could send to. A route of type local (the address
+// itself) is redistributed: an IPv4 /32 on a loopback or VRF device has no
+// other route. Blackhole, unreachable and prohibit routes are too, as the
+// operator's way to advertise a prefix covered elsewhere or dropped here.
+var skippedRouteTypes = map[int]struct{}{
+	unix.RTN_BROADCAST: {},
+	unix.RTN_ANYCAST:   {},
+	unix.RTN_MULTICAST: {},
+}
+
+// skippedPrefixes are the link-local and multicast ranges. A route whose
+// prefix lies within one is never redistributed, whatever its type: the
+// kernel adds fe80::/64 (unicast) and the local route of each port's
+// link-local address, and an address in 169.254.0.0/16 gets a connected
+// route like any other. Such an address means nothing beyond its link, and
+// a receiver that took ff00::/8 into its headend map would encapsulate the
+// Neighbor Solicitations of its own CEs.
+var skippedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+// inSkippedPrefix reports whether p lies within one of skippedPrefixes. A
+// shorter prefix that covers one, such as the default route, does not.
+func inSkippedPrefix(p netip.Prefix) bool {
+	for _, s := range skippedPrefixes {
+		if p.Bits() >= s.Bits() && s.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 // send records the change in added and forwards it to every registered sink.
