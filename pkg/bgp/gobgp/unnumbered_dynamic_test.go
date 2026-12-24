@@ -1351,13 +1351,16 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 			}
 			return evicted && !hasC3 && establishedDyn == 2
 		}
-		// Check once more after the deadline, so that an eviction logged
-		// during the last sleep still counts.
+		// The last check starts at or after the deadline, so that an
+		// eviction logged before the deadline always counts.
 		deadline := time.Now().Add(5 * time.Second)
-		evictedSeen := evictionHolds()
-		for !evictedSeen && time.Now().Before(deadline) {
+		evictedSeen := false
+		for {
+			last := !time.Now().Before(deadline)
+			if evictedSeen = evictionHolds(); evictedSeen || last {
+				break
+			}
 			time.Sleep(50 * time.Millisecond)
-			evictedSeen = evictionHolds()
 		}
 		if !evictedSeen {
 			hubSts := hub.mustCall(t, liveHelperCmd{Op: "peer_statuses"}).PeerStatuses
