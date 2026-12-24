@@ -47,6 +47,17 @@ func (f *fakeHeadend) EcmpGroup(id uint32) []bpf.EcmpPath {
 	return f.ecmpGroups[id]
 }
 
+// EVPNEviADCount is the number of per-EVI Ethernet A-D routes the applier
+// holds as installed.
+func (a *Applier) EVPNEviADCount() int {
+	a.evpnMu.Lock()
+	defer a.evpnMu.Unlock()
+	return len(a.evpn.eviAD)
+}
+
+// EcmpGroupCount is the number of ECMP groups installed.
+func (f *fakeHeadend) EcmpGroupCount() int { return len(f.ecmpGroups) }
+
 // FailEcmpWrites makes the next n ECMP group writes fail.
 func (f *fakeHeadend) FailEcmpWrites(n int32) { f.putEcmpFailures.Store(n) }
 
@@ -72,4 +83,15 @@ func (a *Applier) Locked(f func()) {
 	a.evpnMu.Lock()
 	defer a.evpnMu.Unlock()
 	f()
+}
+
+// BdPeerCount is the number of bd_peer entries installed in bdID.
+func (f *fakeHeadend) BdPeerCount(bdID uint16) int {
+	n := 0
+	for k := range f.bdPeers {
+		if k.bdID == bdID {
+			n++
+		}
+	}
+	return n
 }

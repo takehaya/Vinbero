@@ -505,6 +505,9 @@ func (s *Server) Setup() {
 	s.vrfBgpMgr.VRF().SetLogger(s.logger)
 	vrfServer := NewVrfServer(s.vrfBgpMgr.VRF(), s.mapOps, s.resMgr, s.mapOps, s.vrfBgpMgr, s.resMgr, s.fdbWatcher, s.evpnCoord, s.evpnReplay, vrfMu, grantLease)
 	vrfServer.SetIRBOps(s.resMgr)
+	if s.replayer != nil {
+		vrfServer.SetReplayRequest(s.replayer.request)
+	}
 	if s.neighWatcher != nil {
 		vrfServer.SetNeighWatcher(s.neighWatcher)
 	}
