@@ -280,6 +280,9 @@ func TestWatchersRetryAFailedListing(t *testing.T) {
 		w := NewRouteWatcher(sink, zap.NewNop())
 		subs := &fakeRouteSubs{}
 		w.subscribe = subs.subscribe
+		// Only the route resubscription lists the table: no prune can take
+		// the failure in its place.
+		w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe, w.pruneEvery = nil, nil, nil, 0
 		w.routeList = func(uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()

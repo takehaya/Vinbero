@@ -232,6 +232,9 @@ func TestRouteWatcherRemovesTheRoutesOfADeletedNexthop_Kernel(t *testing.T) {
 
 	ip(t, "nexthop", "del", "id", "77")
 	waitCall(t, sink, "10.25.0.0/24", false)
+	// Let the second prune of that deletion run first, so the removal of the
+	// IPv6 prefix comes from its own deletion.
+	time.Sleep(400 * time.Millisecond)
 	ip(t, "nexthop", "del", "id", "78")
 	waitCall(t, sink, "2001:db8:25::/64", false)
 }
