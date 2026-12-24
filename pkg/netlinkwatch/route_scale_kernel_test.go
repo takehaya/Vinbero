@@ -194,7 +194,7 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 		t.Run(fmt.Sprintf("%d_per_s", rate), func(t *testing.T) {
 			scaleTest(t)
 			oif := scaleTable(t, n)
-			sink := &timedSink{removedAt: map[netip.Prefix]time.Time{}}
+			sink := &timedSink{added: map[netip.Prefix]bool{}, removedAt: map[netip.Prefix]time.Time{}}
 			w := NewRouteWatcher(sink, zap.NewNop())
 			// inFlight counts the dumps running, lastDump is when the last
 			// one ended.
@@ -249,6 +249,9 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 					t.Fatal("the prunes the subscriptions start with did not end")
 				}
 			}
+			if added, removed := sink.addedCount(), sink.count(); added != n || removed != 0 {
+				t.Fatalf("before the removals: %d of %d prefixes advertised, %d withdrawn", added, n, removed)
+			}
 			dumps.Store(0)
 			dumpTime.Store(0)
 			load := loadAvg()
@@ -274,6 +277,9 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			}
 			cpu := cpuTime() - cpu0
 			wall := time.Since(wall0)
+			// Stop ends the pass that delivered the last removal, so a
+			// withdrawal it makes after that one is counted below.
+			w.Stop()
 			errMu.Lock()
 			errs := slices.Clone(subErrs)
 			errMu.Unlock()
@@ -300,18 +306,26 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 
 type timedSink struct {
 	mu        sync.Mutex
+	added     map[netip.Prefix]bool
 	removedAt map[netip.Prefix]time.Time
 }
 
 func (s *timedSink) OnRoute(_ uint32, p netip.Prefix, added bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if added {
+		s.added[p] = true
 		return
 	}
-	s.mu.Lock()
 	if _, ok := s.removedAt[p]; !ok {
 		s.removedAt[p] = time.Now()
 	}
-	s.mu.Unlock()
+}
+
+func (s *timedSink) addedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.added)
 }
 
 func (s *timedSink) count() int {
