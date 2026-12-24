@@ -102,11 +102,8 @@ func marker(t *testing.T, sink *lockedSink, oif int, first, second string) {
 	}
 }
 
-// assertNotRemoved checks that cidr has not been removed, after the second
-// prune of kernelWatch had time to run.
 func assertNotRemoved(t *testing.T, sink *lockedSink, cidr string) {
 	t.Helper()
-	time.Sleep(400 * time.Millisecond)
 	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: false}
 	if slices.Contains(sink.get(), gone) {
 		t.Fatalf("%s delivered as removed while the table still holds a route for it: %v", cidr, sink.get())

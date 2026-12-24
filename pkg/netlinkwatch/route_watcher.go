@@ -7,7 +7,6 @@ import (
 	"maps"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"time"
 
@@ -122,7 +121,7 @@ type RouteWatcher struct {
 type removedRoutes struct {
 	reg      tableReg
 	prefixes map[netip.Prefix]struct{}
-	order    []netip.Prefix // prefixes in the order of their last removal
+	order    []netip.Prefix // prefixes in the order of their first removal
 	oifs     map[int]struct{}
 }
 
@@ -729,9 +728,8 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 	}
 	gone, untracked := w.reconcileAddedLocked(table, r, present)
 	if r.order != nil {
-		// The order in which the prefixes lost their last route: a prefix
-		// max_prefixes held back that went first does not take the place
-		// another one frees.
+		// The order of the events: a prefix max_prefixes held back that
+		// went first does not take the place another one frees.
 		gone = inOrder(gone, r.order)
 	}
 	for _, p := range gone {
@@ -894,11 +892,10 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 	if e.reg.family != family {
 		e.reg.family = unix.AF_UNSPEC
 	}
-	if _, seen := e.prefixes[prefix]; seen {
-		e.order = slices.DeleteFunc(e.order, func(p netip.Prefix) bool { return p == prefix })
+	if _, seen := e.prefixes[prefix]; !seen {
+		e.prefixes[prefix] = struct{}{}
+		e.order = append(e.order, prefix)
 	}
-	e.prefixes[prefix] = struct{}{}
-	e.order = append(e.order, prefix)
 	for _, oif := range routeOifs(r) {
 		e.oifs[oif] = struct{}{}
 	}

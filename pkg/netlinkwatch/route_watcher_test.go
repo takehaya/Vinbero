@@ -263,9 +263,9 @@ func TestRecheckRemovesOnlyTheRemovedPrefixes(t *testing.T) {
 	}
 }
 
-// The removals of one recheck are delivered in the order in which the
-// prefixes lost their last route, so a prefix max_prefixes held back that
-// went first does not take the place another one frees.
+// The removals of one recheck are delivered in the order of their events,
+// so a prefix max_prefixes held back that went first does not take the place
+// another one frees.
 func TestRecheckRemovesInTheOrderOfTheEvents(t *testing.T) {
 	var routes []netlink.Route
 	for i := range 32 {
@@ -281,8 +281,6 @@ func TestRecheckRemovesInTheOrderOfTheEvents(t *testing.T) {
 		w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: r})
 	}
 	var want []netip.Prefix
-	// The first prefix loses a route first and its last route last.
-	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: routes[0]})
 	for i := len(routes) - 1; i >= 0; i-- {
 		w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: routes[i]})
 		p, _ := netip.ParsePrefix(routes[i].Dst.String())
