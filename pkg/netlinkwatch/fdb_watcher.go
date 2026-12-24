@@ -26,6 +26,16 @@ type MACSink interface {
 	OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 }
 
+// MACReconciler is a MACSink that can also withdraw what it advertised for
+// MACs that are no longer local entries of fdb_map. A local entry becomes a
+// remote one without an event the watcher could report (the data plane
+// learns the MAC from a frame that came through the core, or a received
+// route writes over it), so each reconciliation pass asks the sinks that
+// implement it to look.
+type MACReconciler interface {
+	WithdrawGoneMACs()
+}
+
 // macSinkEntry is one registered sink and the id its removal is keyed by.
 type macSinkEntry struct {
 	id   uint64
@@ -329,6 +339,7 @@ func (w *FDBWatcher) reconcileLocalMACs(kernel *bridgeFDB) {
 	if len(sinks) == 0 {
 		return
 	}
+	defer withdrawGoneMACs(sinks)
 	byBD, err := w.mapOps.ListLocalDynamicFdb(0)
 	if err != nil {
 		w.logger.Warn("FDB reconciliation failed", zap.Error(err))
@@ -342,6 +353,16 @@ func (w *FDBWatcher) reconcileLocalMACs(kernel *bridgeFDB) {
 			if xdp || kernel.mayAdvertise(bdID, mac) {
 				w.announceIfLocal(sinks, bdID, mac)
 			}
+		}
+	}
+}
+
+// withdrawGoneMACs has every sink that implements MACReconciler withdraw
+// what it advertised for MACs that are no longer local entries.
+func withdrawGoneMACs(sinks []MACSink) {
+	for _, sink := range sinks {
+		if r, ok := sink.(MACReconciler); ok {
+			r.WithdrawGoneMACs()
 		}
 	}
 }
@@ -587,8 +608,7 @@ func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 // kernel owns its lifetime, ages it on its own clock and reports the removal,
 // and it sends no event that could put back an entry removed here. Entries
 // that XDP learned without a bridge entry behind them still age here, so they
-// cannot stay advertised with no data-plane entry behind them. Remote entries
-// (IsRemote) were never advertised as RT2, so they are not withdrawn.
+// cannot stay advertised with no data-plane entry behind them.
 func (w *FDBWatcher) ageAndWithdraw(maxAgeNs uint64) {
 	kernel := w.dumpBridgeFDB()
 	defer w.reconcileLocalMACs(kernel)
@@ -600,7 +620,11 @@ func (w *FDBWatcher) ageAndWithdraw(maxAgeNs uint64) {
 	w.withdrawAged(aged)
 }
 
-// withdrawAged withdraws the RT2 of each aged locally-learned MAC.
+// withdrawAged reports each aged MAC to the sinks as removed. A remote entry
+// is reported too: it may have been a local MAC this PE advertised until the
+// data plane learned it from a frame that came through the core (the host
+// moved to another PE), which sends no event. The sinks withdraw only what
+// they advertised.
 func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 	if len(aged) == 0 {
 		return
@@ -609,9 +633,6 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 	sinks := w.snapshotMACSinks()
 	w.mu.RUnlock()
 	for _, a := range aged {
-		if a.IsRemote {
-			continue
-		}
 		w.notifyMAC(sinks, a.BDID, a.MAC, false)
 	}
 	w.logger.Info("FDB aging: deleted stale entries", zap.Int("count", len(aged)))
