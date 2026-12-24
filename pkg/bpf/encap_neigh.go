@@ -14,6 +14,7 @@ import (
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
@@ -322,7 +323,9 @@ func isRejectRouteErr(err error) bool {
 // header up: a tenant AC's encapsulation in the main table directly (the
 // mainTable index, from one dump per pass), the global VRF's through the ip
 // rules (a rule-based route lookup, as a host-originated packet meets them).
-// Both results' next hops are kept.
+// Both results' next hops are kept. Both read routes without their
+// encapsulations (netlinksub), which the netlink library may fail to decode
+// and which say nothing of a next hop.
 type resolver struct {
 	dumpMain func() ([]netlink.Route, error)
 	ruleGet  func(dst net.IP) ([]netlink.Route, error)
@@ -331,42 +334,54 @@ type resolver struct {
 func defaultResolver() resolver {
 	return resolver{
 		dumpMain: func() ([]netlink.Route, error) {
-			return netlinksub.ListTableRoutes(netlink.FAMILY_V6, mainTableID)
+			return netlinksub.ListTableRoutesNoEncap(netlink.FAMILY_V6, mainTableID)
 		},
-		ruleGet: func(dst net.IP) ([]netlink.Route, error) {
-			return netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true})
-		},
+		ruleGet: netlinksub.FIBMatchNoEncap,
 	}
 }
 
-// resolve returns the next hops of each destination. nhObject reports a
-// route whose next hops could not be read (see routeTargets).
-func (r resolver) resolve(dsts []netip.Addr) (map[netip.Addr][]NeighTarget, bool, error) {
-	out := make(map[netip.Addr][]NeighTarget, len(dsts))
-	if len(dsts) == 0 {
-		return out, false, nil
+// resolution is what resolve found: the next hops of each destination, and
+// the destinations whose next hops it may not have found in full (partial):
+// a route lookup failed (failed), or a route is a nexthop object whose next
+// hops cannot be read (nhObject, see routeTargets). Retrying helps only the
+// former; the latter lasts as long as net.ipv4.nexthop_compat_mode=0.
+type resolution struct {
+	targets  map[netip.Addr][]NeighTarget
+	partial  map[netip.Addr]struct{}
+	failed   map[netip.Addr]struct{}
+	nhObject bool
+}
+
+// resolve returns the next hops of each destination. When the main table
+// cannot be read, the rule lookups still give theirs, and every destination
+// is partial.
+func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
+	res := &resolution{
+		targets: make(map[netip.Addr][]NeighTarget, len(dsts)),
+		partial: map[netip.Addr]struct{}{}, failed: map[netip.Addr]struct{}{},
 	}
-	routes, err := r.dumpMain()
-	if err != nil {
-		return nil, false, fmt.Errorf("dump the main table: %w", err)
+	if len(dsts) == 0 {
+		return res, nil
+	}
+	var errs []error
+	routes, dumpErr := r.dumpMain()
+	if dumpErr != nil {
+		errs = append(errs, fmt.Errorf("dump the main table: %w", dumpErr))
 	}
 	main := newMainTable(routes)
-	nhObject := false
-	var errs []error
 	for _, d := range dsts {
 		ip := net.IP(d.AsSlice())
-		seen := map[string]struct{}{}
 		var targets []NeighTarget
 		addAll := func(ts []NeighTarget, nh bool) {
-			nhObject = nhObject || nh
-			for _, t := range ts {
-				if _, dup := seen[t.key()]; !dup {
-					seen[t.key()] = struct{}{}
-					targets = append(targets, t)
-				}
+			if nh {
+				res.nhObject = true
+				res.partial[d] = struct{}{}
 			}
+			targets = mergeTargets(targets, ts)
 		}
-		if rt, ok := main.lookup(d); ok {
+		if dumpErr != nil {
+			res.partial[d], res.failed[d] = struct{}{}, struct{}{}
+		} else if rt, ok := main.lookup(d); ok {
 			addAll(routeTargets(rt, ip))
 		}
 		rs, err := r.ruleGet(ip)
@@ -377,37 +392,84 @@ func (r resolver) resolve(dsts []netip.Addr) (map[netip.Addr][]NeighTarget, bool
 			}
 		case isRejectRouteErr(err):
 		default:
+			res.partial[d], res.failed[d] = struct{}{}, struct{}{}
 			errs = append(errs, fmt.Errorf("route lookup for %s: %w", d, err))
 		}
-		out[d] = targets
+		res.targets[d] = targets
 	}
-	return out, nhObject, errors.Join(errs...)
+	return res, errors.Join(errs...)
+}
+
+// mergeTargets appends to ts the targets of more it does not hold.
+func mergeTargets(ts, more []NeighTarget) []NeighTarget {
+	if len(more) == 0 {
+		return ts
+	}
+	seen := make(map[string]struct{}, len(ts)+len(more))
+	for _, t := range ts {
+		seen[t.key()] = struct{}{}
+	}
+	for _, t := range more {
+		if _, dup := seen[t.key()]; !dup {
+			seen[t.key()] = struct{}{}
+			ts = append(ts, t)
+		}
+	}
+	return ts
 }
 
 // ===== Neighbour entries =====
 
 // neighOps is the neighbour-table surface of the keeper; tests replace it.
+// setManaged is setNeighManaged.
 type neighOps struct {
 	list       func(ifindex, family int) ([]netlink.Neigh, error)
-	setManaged func(ifindex uint32, ip net.IP) error
-	del        func(n netlink.Neigh) error
+	setManaged func(ifindex uint32, ip net.IP, proto uint8) error
 }
 
 func kernelNeighOps() neighOps {
-	return neighOps{
-		list: netlink.NeighList,
-		setManaged: func(ifindex uint32, ip net.IP) error {
-			return netlink.NeighSet(&netlink.Neigh{
-				LinkIndex: int(ifindex), Family: ipFamily(ip), IP: ip,
-				State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED,
-			})
-		},
-		del: func(n netlink.Neigh) error {
-			// Only the key: the kernel deletes the entry whatever flags it
-			// carries.
-			return netlink.NeighDel(&netlink.Neigh{LinkIndex: n.LinkIndex, Family: ipFamily(n.IP), IP: n.IP})
-		},
+	return neighOps{list: netlink.NeighList, setManaged: setNeighManaged}
+}
+
+// neighProtocol is the protocol (NDA_PROTOCOL) of the managed neighbour
+// entries the encapsulation next-hop keeper makes, and bumNeighProtocol that
+// of those the BUM flood slots make (KeepNeighResolved), so that an operator
+// can tell them (`ip neigh show proto 240`). vinberod never deletes either:
+// an entry a vinberod made stays when no encapsulation uses its next hop any
+// more, after a restart included, until its device goes, the kernel flushes
+// it (a carrier loss), or an operator deletes it.
+const (
+	neighProtocol    = 240
+	bumNeighProtocol = 241
+)
+
+// setNeighManaged makes the neighbour entry of ip on ifindex managed
+// (NTF_EXT_MANAGED) and extern_learn, as netlink.NeighSet would, with the
+// protocol proto, which the library does not send. proto 0 marks an entry
+// that is there again and keeps its protocol; with no entry it fails
+// (ENOENT) rather than make one with none. extern_learn keeps neighbour GC
+// off it: a managed entry alone that is FAILED while its next hop is down
+// would be deleted and never probed again.
+func setNeighManaged(ifindex uint32, ip net.IP, proto uint8) error {
+	addr := ip.To4()
+	if addr == nil {
+		addr = ip.To16()
 	}
+	flags := unix.NLM_F_REPLACE | unix.NLM_F_ACK
+	if proto != 0 {
+		flags |= unix.NLM_F_CREATE
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_NEWNEIGH, flags)
+	req.AddData(&netlink.Ndmsg{
+		Family: uint8(ipFamily(ip)), Index: ifindex, State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED,
+	})
+	req.AddData(nl.NewRtAttr(netlink.NDA_DST, addr))
+	req.AddData(nl.NewRtAttr(netlink.NDA_FLAGS_EXT, nl.Uint32Attr(netlink.NTF_EXT_MANAGED)))
+	if proto != 0 {
+		req.AddData(nl.NewRtAttr(netlink.NDA_PROTOCOL, nl.Uint8Attr(proto)))
+	}
+	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	return err
 }
 
 func ipFamily(ip net.IP) int {
@@ -416,10 +478,6 @@ func ipFamily(ip net.IP) int {
 	}
 	return netlink.FAMILY_V6
 }
-
-// bumNeighClaims holds the next hops KeepNeighResolved made managed for the
-// BUM flood slots. The keeper never gives those back.
-var bumNeighClaims sync.Map
 
 func neighStatic(n netlink.Neigh) bool {
 	return n.State&(netlink.NUD_PERMANENT|netlink.NUD_NOARP) != 0
@@ -447,10 +505,9 @@ func neighManaged(n netlink.Neigh) bool { return n.FlagsExt&netlink.NTF_EXT_MANA
 //   - a nexthop-object or ip-rule change re-resolves the set, and so does a
 //     route change whose prefix contains a destination of the set, in a
 //     table a resolution reads (routeTables, routeContains);
-//   - a deleted neighbour entry of a next hop in the set, or of one the
-//     keeper made, is made managed again, whoever made it managed first: a
-//     device that loses its carrier flushes its neighbours, managed ones
-//     included;
+//   - a deleted neighbour entry of a next hop in the set is made managed
+//     again, whoever made it managed first: a device that loses its carrier
+//     flushes its neighbours, managed ones included;
 //   - when a device with a next hop of the set gets its carrier back, the
 //     unresolved managed entries on it are marked managed again, which makes
 //     the kernel probe a failed one at once instead of at its next periodic
@@ -465,12 +522,13 @@ func neighManaged(n netlink.Neigh) bool { return n.FlagsExt&netlink.NTF_EXT_MANA
 //     the data plane's End.AD cache) and drops destinations no entry uses
 //     any more, conservatively (see Sweep).
 //
-// A next hop no destination uses any more is given back: the managed entry
-// the keeper made is deleted. Entries that were static (permanent, noarp),
-// already managed when the keeper first saw them, or kept for the BUM flood
-// slots are left alone. An entry the keeper made again after a flush is its
-// own, unless the BUM flood slots hold it. Each pass reads the neighbour table once per
-// device and family.
+// The keeper never deletes a managed entry it made. A next hop no
+// destination uses any more keeps its entry until its device goes or an
+// operator deletes it: the keeper does not see every lookup that may still
+// use it (a BUM flood slot's, an AC's through an iif or VRF rule), and an
+// entry deleted while in use drops traffic until it is resolved again, where
+// one left over costs a table entry and its probes. Each pass reads the
+// neighbour table once per device and family.
 type EncapNeighKeeper struct {
 	walk    func() ([]netip.Addr, error)
 	res     resolver
@@ -500,9 +558,8 @@ type EncapNeighKeeper struct {
 	reroute bool                    // routes changed: re-resolve the set
 	rekeep  bool                    // a kept entry was deleted
 	relink  map[uint32]struct{}     // devices whose carrier came back
-	// walkNotified collects what is written while a sweep runs, from the
-	// start of its walk to the end of its releases (nil when no sweep
-	// runs): the sweep keeps it whatever the walk saw.
+	// walkNotified collects what is written while a sweep walks the maps
+	// (nil when no sweep runs): the sweep keeps it whatever the walk saw.
 	walkNotified map[netip.Addr]struct{}
 	// watched are the destinations a route change is checked against
 	// (routeContains): the set as of the last pass or sweep, and the ones
@@ -512,18 +569,20 @@ type EncapNeighKeeper struct {
 	// mu guards the set and the owned entries, and is held by a pass.
 	mu sync.Mutex
 	// missed counts, per destination, the complete walks in a row that did
-	// not see it; it is dropped at sweepsBeforeRelease.
+	// not see it; it is dropped at sweepsBeforeDrop.
 	missed map[netip.Addr]int
 	// dests is the destination set with each one's next hops.
 	dests map[netip.Addr][]NeighTarget
-	// dropped holds, while a sweep runs, the destinations it drops with
-	// their next hops, so that one written before its next hop is given back
-	// goes back into the set instead (releaseLocked).
-	dropped map[netip.Addr][]NeighTarget
-	// beforeReleaseDel, when set (tests), runs right before a released
-	// entry is deleted, with pmu held.
-	beforeReleaseDel func(NeighTarget)
-	// owned are the next hops whose managed entry this keeper made.
+	// unresolved are the destinations of the set whose last resolution
+	// failed (resolution.failed); the next pass resolves them again.
+	unresolved map[netip.Addr]struct{}
+	// walkFailed says the last sweep's walk of the maps failed part-way, so
+	// a destination it did not reach may be missing from the set; the
+	// watch's retry sweeps again.
+	walkFailed bool
+	// owned are the next hops of the set whose managed entry this keeper
+	// made, so that each is logged once. A next hop that leaves the set is
+	// forgotten; its entry stays.
 	owned map[string]NeighTarget
 	// wanted and wantedDevs are the next hops of the set and their
 	// devices, as of the last pass; the watch reads them.
@@ -531,6 +590,10 @@ type EncapNeighKeeper struct {
 	wantedDevs map[uint32]struct{}
 	// warned holds what was logged, so a lasting condition logs once.
 	warned map[string]string
+	// retryMin is the watch's first wait before it retries what a pass or
+	// sweep could not finish; each failure in a row doubles it, up to
+	// encapNeighRetryMax.
+	retryMin time.Duration
 }
 
 // routeContains reports whether the change u's destination prefix contains
@@ -663,6 +726,13 @@ const encapNeighResweep = 30 * time.Second
 // pass.
 const encapNeighDebounce = 200 * time.Millisecond
 
+// encapNeighRetryMin and encapNeighRetryMax bound the wait before the watch
+// retries what a failed pass or sweep could not finish.
+const (
+	encapNeighRetryMin = time.Second
+	encapNeighRetryMax = 30 * time.Second
+)
+
 // encapNeighCarrierWindow is how long after a carrier came back the first
 // failure of a kept entry on the device makes the keeper mark the device's
 // unresolved entries once more. An entry whose last solicitation went out
@@ -690,6 +760,9 @@ func NewEncapNeighKeeper(mapOps *MapOperations, logger *zap.Logger) *EncapNeighK
 		missed:  map[netip.Addr]int{},
 		owned:   map[string]NeighTarget{},
 		warned:  map[string]string{},
+
+		unresolved: map[netip.Addr]struct{}{},
+		retryMin:   encapNeighRetryMin,
 	}
 	k.routeSt = netlinksub.New(k.logger, "encap next hops: routes")
 	k.neighSt = netlinksub.New(k.logger, "encap next hops: neighbours")
@@ -770,28 +843,28 @@ func (k *EncapNeighKeeper) warnOnce(key, msg string, err error, fields ...zap.Fi
 	k.logger.Warn(msg, fields...)
 }
 
-// sweepsBeforeRelease is how many complete walks in a row must miss a
-// destination before it is dropped (and a next hop only it used is given
-// back): a destination that moves between maps while a walk runs, or that
-// one walk misses for any other reason, keeps its neighbour.
-const sweepsBeforeRelease = 2
+// sweepsBeforeDrop is how many complete walks in a row must miss a
+// destination before it is dropped: a destination that moves between maps
+// while a walk runs, or that one walk misses for any other reason, stays in
+// the set.
+const sweepsBeforeDrop = 2
 
 // Sweep walks the maps, brings the destination set in line with what they
 // hold, resolves all of it and brings the neighbour entries in line. It
 // returns the next hops kept.
 //
 // Pruning is conservative. A destination leaves the set only after
-// sweepsBeforeRelease complete walks in a row did not see it, and a
+// sweepsBeforeDrop complete walks in a row did not see it, and a
 // destination written while a walk runs counts as seen by it. A dropped
-// destination written after the walk and before its next hop's entry is
-// deleted goes back into the set and keeps the entry; one written after the
-// delete is resolved again by the next pass (releaseLocked). A walk that failed
-// part-way may add destinations, never remove them.
+// destination written after the walk is resolved again by the next pass. A
+// walk that failed part-way may add destinations, never remove them. A
+// dropped destination's next hops keep their entries.
 func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
-	// Events from before the walk are covered by it, except a carrier that
-	// came back; writes from its start to the end of the releases are
-	// collected.
-	relink := k.takeEvents().relink
+	// Events from before the walk are covered by a complete walk, except a
+	// carrier that came back; writes during the walk are collected. A walk
+	// that fails part-way covers only what it saw, so the writes from before
+	// it count as seen and a route change before it re-resolves the set.
+	ev := k.takeEvents()
 	k.pmu.Lock()
 	k.walkNotified = map[netip.Addr]struct{}{}
 	k.pmu.Unlock()
@@ -811,7 +884,7 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	defer k.syncWatchedLocked()
-	defer func() { k.dropped = nil }()
+	k.walkFailed = werr != nil
 	seen := make(map[netip.Addr]struct{}, len(dsts)+len(notified))
 	for _, d := range dsts {
 		seen[d] = struct{}{}
@@ -819,14 +892,27 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 	for d := range notified {
 		seen[d] = struct{}{}
 	}
+	if werr != nil {
+		for d := range ev.pending {
+			seen[d] = struct{}{}
+		}
+	}
 	list := make([]netip.Addr, 0, len(seen))
 	for d := range seen {
 		list = append(list, d)
 		delete(k.missed, d)
 	}
 	if werr != nil {
-		// Incomplete: add and re-resolve what was seen, keep the rest.
-		err := k.resolveLocked(list, false, relink)
+		// Incomplete: add and re-resolve what was seen and what is left
+		// unresolved, keep the rest (all of it re-resolved after a route
+		// change).
+		for d := range k.dests {
+			_, failed := k.unresolved[d]
+			if _, ok := seen[d]; !ok && (ev.reroute || failed) {
+				list = append(list, d)
+			}
+		}
+		err := k.resolveLocked(list, false, ev.relink)
 		return k.targetsLocked(), errors.Join(werr, err)
 	}
 	for d := range k.dests {
@@ -834,21 +920,19 @@ func (k *EncapNeighKeeper) Sweep() ([]NeighTarget, error) {
 			continue
 		}
 		k.missed[d]++
-		if k.missed[d] < sweepsBeforeRelease {
+		if k.missed[d] < sweepsBeforeDrop {
 			list = append(list, d) // missed once: kept for now
 			continue
 		}
 		delete(k.missed, d)
-		if k.dropped == nil {
-			k.dropped = map[netip.Addr][]NeighTarget{}
-		}
-		k.dropped[d] = k.dests[d]
 	}
-	err := k.resolveLocked(list, true, relink)
+	err := k.resolveLocked(list, true, ev.relink)
 	return k.targetsLocked(), err
 }
 
-// pass runs what the events since the last pass asked for.
+// pass runs what the events since the last pass asked for, and resolves
+// again the destinations an earlier resolution left unresolved. What it
+// cannot finish stays for the next pass (unresolved, requeueApplyLocked).
 func (k *EncapNeighKeeper) pass() error {
 	ev := k.takeEvents()
 	k.mu.Lock()
@@ -857,6 +941,10 @@ func (k *EncapNeighKeeper) pass() error {
 	var dsts []netip.Addr
 	if ev.reroute {
 		for d := range k.dests {
+			dsts = append(dsts, d)
+		}
+	} else {
+		for d := range k.unresolved {
 			dsts = append(dsts, d)
 		}
 	}
@@ -877,26 +965,39 @@ func (k *EncapNeighKeeper) pass() error {
 
 // resolveLocked resolves dsts and merges them into the set: replace makes
 // dsts the whole set (a destination not in it is dropped), otherwise they
-// are added. Then the neighbour entries are brought in line (applyLocked,
-// with relink).
+// are added. A destination resolve may not have found every next hop of
+// keeps the ones it had besides those found. Then the neighbour entries are
+// brought in line (applyLocked, with relink).
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
-	resolved, nhObject, rerr := k.res.resolve(dsts)
-	if resolved == nil {
-		k.warnOnce("resolve", "cannot resolve the next hops of encapsulation destinations", rerr)
-		return rerr
-	}
+	res, rerr := k.res.resolve(dsts)
 	if rerr != nil {
 		k.warnOnce("resolve", "cannot resolve the next hop of some encapsulation destinations", rerr)
 	} else {
 		delete(k.warned, "resolve")
 	}
-	if nhObject {
+	if res.nhObject {
 		k.warnOnce("nhobject", "an encapsulation destination is routed through a nexthop object whose next hops "+
 			"vinberod cannot read; set net.ipv4.nexthop_compat_mode=1 (it covers IPv6 too) so its neighbour is kept resolved", nil)
 	}
+	resolved := res.targets
+	for d := range res.partial {
+		resolved[d] = mergeTargets(resolved[d], k.dests[d])
+	}
+	for _, d := range dsts {
+		if _, failed := res.failed[d]; failed {
+			k.unresolved[d] = struct{}{}
+		} else {
+			delete(k.unresolved, d)
+		}
+	}
 	if replace {
 		k.dests = resolved
+		for d := range k.unresolved {
+			if _, ok := k.dests[d]; !ok {
+				delete(k.unresolved, d)
+			}
+		}
 	} else {
 		for d, ts := range resolved {
 			k.dests[d] = ts
@@ -937,14 +1038,15 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 		}
 		if exists && neighManaged(n) {
 			if _, up := relink[t.Ifindex]; up && remarkAfterCarrier(n) {
-				if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
+				if err := k.neigh.setManaged(t.Ifindex, t.IP, 0); err != nil {
 					k.logger.Debug("cannot re-probe an encapsulation next hop after its carrier came back",
 						zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP), zap.Error(err))
+					errs = append(errs, err)
 				}
 			}
 			continue
 		}
-		if err := k.neigh.setManaged(t.Ifindex, t.IP); err != nil {
+		if err := k.neigh.setManaged(t.Ifindex, t.IP, neighProtocol); err != nil {
 			k.warnOnce("keep "+key, "cannot keep an encapsulation next hop resolved", err,
 				zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
 			errs = append(errs, err)
@@ -960,10 +1062,12 @@ func (k *EncapNeighKeeper) ensureGroupNeighboursLocked(
 	return errs
 }
 
-// applyLocked makes every next hop of the set managed and gives back the
-// owned ones no destination uses, reading each device's neighbours once. On
-// the devices in relink, whose carrier came back, it marks the unresolved
-// managed entries managed again (remarkAfterCarrier).
+// applyLocked makes every next hop of the set managed, reading each device's
+// neighbours once, and forgets the owned ones no destination uses (their
+// entries stay). On the devices in relink, whose carrier came back, it marks
+// the unresolved managed entries managed again (remarkAfterCarrier). A
+// device whose neighbours could not be listed or made managed is queued for
+// the next pass (requeueApplyLocked).
 func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 	wanted := map[string]NeighTarget{}
 	for _, ts := range k.dests {
@@ -980,36 +1084,54 @@ func (k *EncapNeighKeeper) applyLocked(relink map[uint32]struct{}) error {
 		g := neighGroup{int(t.Ifindex), ipFamily(t.IP)}
 		byDev[g] = append(byDev[g], t)
 	}
-	var release []NeighTarget
-	for key, t := range k.owned {
+	for key := range k.owned {
 		if _, ok := wanted[key]; !ok {
-			release = append(release, t)
-			g := neighGroup{int(t.Ifindex), ipFamily(t.IP)}
-			if _, ok := byDev[g]; !ok {
-				byDev[g] = nil
-			}
+			delete(k.owned, key)
 		}
 	}
 	dumps, errs := k.dumpDeviceNeighbours(byDev)
+	failed := map[uint32]struct{}{}
 	for g, ts := range byDev {
 		dump, ok := dumps[g]
 		if !ok {
+			failed[uint32(g.ifindex)] = struct{}{}
 			continue
 		}
-		errs = append(errs, k.ensureGroupNeighboursLocked(ts, dump, relink)...)
-	}
-	usedBy := map[string][]netip.Addr{}
-	for d, ts := range k.dropped {
-		for _, t := range ts {
-			usedBy[t.key()] = append(usedBy[t.key()], d)
+		if gerrs := k.ensureGroupNeighboursLocked(ts, dump, relink); len(gerrs) > 0 {
+			errs = append(errs, gerrs...)
+			failed[uint32(g.ifindex)] = struct{}{}
 		}
 	}
-	for _, t := range release {
-		if err := k.releaseLocked(t, usedBy[t.key()], dumps); err != nil {
-			errs = append(errs, err)
-		}
-	}
+	k.requeueApplyLocked(failed, relink)
 	return errors.Join(errs...)
+}
+
+// requeueApplyLocked asks the next pass to check the entries again, and to
+// re-probe again the devices of failed whose carrier came back (relink).
+// Callers hold mu.
+func (k *EncapNeighKeeper) requeueApplyLocked(failed, relink map[uint32]struct{}) {
+	if len(failed) == 0 {
+		return
+	}
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	k.rekeep = true
+	for dev := range failed {
+		if _, up := relink[dev]; up {
+			k.relink[dev] = struct{}{}
+		}
+	}
+}
+
+// retryPending reports whether a pass or a sweep has something left to
+// retry.
+func (k *EncapNeighKeeper) retryPending() bool {
+	k.mu.Lock()
+	unresolved := len(k.unresolved) > 0 || k.walkFailed
+	k.mu.Unlock()
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	return unresolved || k.rekeep || len(k.relink) > 0
 }
 
 // remarkAfterCarrier reports whether a managed entry is marked managed again
@@ -1030,75 +1152,6 @@ const nudValid = netlink.NUD_PERMANENT | netlink.NUD_NOARP | netlink.NUD_REACHAB
 // neighGroup is one device and family, the unit of a neighbour list.
 type neighGroup struct{ ifindex, family int }
 
-// releaseLocked gives back one owned next hop no destination of the set
-// uses; droppedUsers are the destinations this sweep drops that used it.
-// The check for a write of one of them and the delete of the entry both run
-// under pmu, the lock Notify takes, so a write lands either before the check
-// (the destination goes back into the set and the entry stays) or after the
-// delete (the next pass resolves the destination again, as a new one). A
-// release is rare and the delete is one netlink call, so that is as long as
-// a writer can wait. Callers hold mu.
-func (k *EncapNeighKeeper) releaseLocked(t NeighTarget, droppedUsers []netip.Addr, dumps map[neighGroup]map[string]netlink.Neigh) error {
-	k.pmu.Lock()
-	defer k.pmu.Unlock()
-	key := t.key()
-	if k.rescuePLocked(droppedUsers) {
-		return nil // written again since the walk: still in use
-	}
-	if _, bum := bumNeighClaims.Load(key); bum {
-		delete(k.owned, key) // the BUM flood slots hold it now
-		return nil
-	}
-	dump, ok := dumps[neighGroup{int(t.Ifindex), ipFamily(t.IP)}]
-	if !ok {
-		return nil // the list failed: retried later
-	}
-	n, exists := dump[t.IP.String()]
-	if !exists || neighStatic(n) || !neighManaged(n) {
-		delete(k.owned, key) // gone, or someone changed it since
-		return nil
-	}
-	if k.beforeReleaseDel != nil {
-		k.beforeReleaseDel(t)
-	}
-	if err := k.neigh.del(n); err != nil && !errors.Is(err, unix.ENOENT) {
-		k.warnOnce("release "+key, "cannot give back an encapsulation next hop", err,
-			zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
-		return err // still owned: retried later
-	}
-	delete(k.owned, key)
-	delete(k.warned, "release "+key)
-	k.logger.Info("encapsulation next hop no longer used; managed neighbour removed",
-		zap.Uint32("ifindex", t.Ifindex), zap.Stringer("nexthop", t.IP))
-	return nil
-}
-
-// rescuePLocked puts back into the set, with their next hops, the dropped
-// destinations among dsts that were written since the sweep's walk began
-// (queued, or collected by the sweep), and reports whether there was one.
-// A rescue asks for one more pass, which makes any next hop of the rescued
-// destinations released earlier in this one again. Callers hold mu and pmu.
-func (k *EncapNeighKeeper) rescuePLocked(dsts []netip.Addr) bool {
-	rescued := false
-	for _, d := range dsts {
-		_, queued := k.pending[d]
-		_, collected := k.walkNotified[d]
-		if queued || collected {
-			k.dests[d] = k.dropped[d]
-			for _, t := range k.dests[d] {
-				k.wanted[t.key()] = struct{}{}
-				k.wantedDevs[t.Ifindex] = struct{}{}
-			}
-			rescued = true
-		}
-	}
-	if rescued {
-		k.rekeep = true
-		k.poke() // never blocks
-	}
-	return rescued
-}
-
 func (k *EncapNeighKeeper) targetsLocked() []NeighTarget {
 	seen := map[string]NeighTarget{}
 	for _, ts := range k.dests {
@@ -1115,17 +1168,32 @@ func (k *EncapNeighKeeper) targetsLocked() []NeighTarget {
 }
 
 // keepsNeigh reports whether a deleted entry is to be made again: the next
-// hop is in the set, whoever made its entry, or the keeper made it.
+// hop is in the set, whoever made its entry.
 func (k *EncapNeighKeeper) keepsNeigh(ifindex int, ip net.IP) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	key := neighKey(uint32(ifindex), ip)
-	_, wanted := k.wanted[key]
-	_, owned := k.owned[key]
-	return wanted || owned
+	_, wanted := k.wanted[neighKey(uint32(ifindex), ip)]
+	return wanted
 }
 
 // hasNexthopsOn reports whether a next hop of the set is on ifindex.
+// carrierUpAll queues the re-probe of the next hops on every device of the
+// set and opens its window in rearm, as a carrier that came back on each
+// would. It reports whether one was queued.
+func (k *EncapNeighKeeper) carrierUpAll(rearm map[int32]time.Time) bool {
+	k.mu.Lock()
+	devs := make([]uint32, 0, len(k.wantedDevs))
+	for dev := range k.wantedDevs {
+		devs = append(devs, dev)
+	}
+	k.mu.Unlock()
+	for _, dev := range devs {
+		k.carrierUp(dev)
+		rearm[int32(dev)] = time.Now().Add(encapNeighCarrierWindow)
+	}
+	return len(devs) > 0
+}
+
 func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -1134,15 +1202,16 @@ func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
 }
 
 // Run sweeps once and then follows writes, route changes, deleted entries,
-// carrier changes and the resweep until ctx ends. It returns after the first
-// sweep; the watch runs in the background.
+// carrier changes and the resweep until ctx ends. It subscribes before the
+// sweep reads anything, so a change while the sweep runs reaches the watch,
+// and returns after the sweep; the watch runs in the background.
 func (k *EncapNeighKeeper) Run(ctx context.Context) error {
-	if _, err := k.Sweep(); err != nil {
-		k.logger.Warn("initial encapsulation next-hop sweep incomplete", zap.Error(err))
-	}
 	routes, neighs, links, err := k.subscribe()
 	if err != nil {
 		return err
+	}
+	if _, err := k.Sweep(); err != nil {
+		k.logger.Warn("initial encapsulation next-hop sweep incomplete", zap.Error(err))
 	}
 	go k.watch(ctx, routes, neighs, links)
 	return nil
@@ -1311,7 +1380,8 @@ func (k *EncapNeighKeeper) retryLinkSub(rearm map[int32]time.Time, pending func(
 // (netlinksub), while the rest of the watch, the resweep included, goes on.
 // One that comes back resyncs what its events cover: the set is re-resolved
 // (routes), every kept entry is checked (neighbours), or every device up
-// with its carrier counts as having got it back (links).
+// with its carrier counts as having got it back (links). What a pass or
+// sweep could not finish is retried by a pass after a wait (retryBackoff).
 func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *neighSub, links *linkSub) {
 	defer func() {
 		if routes != nil {
@@ -1350,6 +1420,8 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 		reroute()
 	}
 	var routeRetry, neighRetry, linkRetry <-chan time.Time
+	retry := retryBackoff{min: k.retryMin}
+	retry.settle(k.retryPending())
 	routesDown := func() {
 		close(routes.done)
 		go drain(routes.routes)
@@ -1358,6 +1430,10 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 	}
 	for {
 		routesC, nexthopsC, neighsC, linksC := watchChannels(routes, neighs, links)
+		var skipped <-chan struct{}
+		if routes != nil {
+			skipped = routes.skipped
+		}
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -1376,6 +1452,8 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 				continue
 			}
 			rulesChanged()
+		case <-skipped: // a route message the library could not decode
+			reroute()
 		case <-routeRetry:
 			routes, routeRetry = k.retryRouteSub(rulesChanged)
 		case u, ok := <-neighsC:
@@ -1404,17 +1482,78 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 			}
 		case <-k.wake:
 			pending()
+		case <-retry.c:
+			retry.c = nil
+			retry.settle(k.retryNow())
 		case <-resweep.C:
-			if _, err := k.Sweep(); err != nil {
-				k.logger.Debug("encapsulation next-hop sweep incomplete", zap.Error(err))
-			}
+			_, err := k.Sweep()
+			retry.settle(k.failedLeft("sweep", err))
 		case <-fire:
 			fire = nil
-			if err := k.pass(); err != nil {
-				k.logger.Debug("encapsulation next-hop pass incomplete", zap.Error(err))
-			}
+			retry.settle(k.failedLeft("pass", k.pass()))
 		}
 	}
+}
+
+// retryNow runs the watch's retry: a sweep if the last walk failed part-way
+// (a pass does not walk the maps), a pass otherwise. It reports whether
+// something is left to retry.
+func (k *EncapNeighKeeper) retryNow() bool {
+	if k.retrySweep() {
+		_, err := k.Sweep()
+		return k.failedLeft("sweep", err)
+	}
+	return k.failedLeft("pass", k.pass())
+}
+
+// retrySweep reports whether the retry is to sweep again: the last walk
+// failed part-way. A pass does not walk the maps.
+func (k *EncapNeighKeeper) retrySweep() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.walkFailed
+}
+
+// failedLeft logs a sweep's or pass's error and reports whether something
+// is left to retry: what the error left, or a sweep whose walk failed
+// before, which a pass that succeeds does not finish.
+func (k *EncapNeighKeeper) failedLeft(what string, err error) bool {
+	if err != nil {
+		k.logger.Debug("encapsulation next-hop "+what+" incomplete", zap.Error(err))
+	} else if !k.retrySweep() {
+		return false
+	}
+	return k.retryPending()
+}
+
+// retryBackoff times the watch's retries: the first after min, each one
+// after a failure in a row after twice the wait before, up to
+// encapNeighRetryMax, and the wait back at min once nothing is left.
+type retryBackoff struct {
+	min, next time.Duration
+	c         <-chan time.Time
+	after     func(time.Duration) <-chan time.Time // time.After when nil
+}
+
+// settle arms the retry if failed and none is armed, and resets the wait
+// otherwise.
+func (r *retryBackoff) settle(failed bool) {
+	if !failed {
+		r.next, r.c = 0, nil
+		return
+	}
+	if r.c != nil {
+		return
+	}
+	if r.next == 0 {
+		r.next = r.min
+	}
+	after := r.after
+	if after == nil {
+		after = time.After
+	}
+	r.c = after(r.next)
+	r.next = min(2*r.next, encapNeighRetryMax)
 }
 
 // resyncCarrier records in c the carrier of every device and, as a carrier
@@ -1424,8 +1563,9 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 func (k *EncapNeighKeeper) resyncCarrier(c carrierState, rearm map[int32]time.Time) bool {
 	links, err := k.linkList()
 	if err != nil {
-		k.logger.Debug("list devices for the carrier state", zap.Error(err))
-		return false
+		// Unknown: any device may have got its carrier back.
+		k.logger.Debug("list devices for the carrier state; re-probing the next hops on every device", zap.Error(err))
+		return k.carrierUpAll(rearm)
 	}
 	queued := false
 	for _, l := range links {

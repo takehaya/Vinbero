@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/cplane/native"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -61,6 +63,48 @@ func (m *Manager) validateBackend(reg *Registration) error {
 		return fmt.Errorf("%w: unknown backend %q", wasm.ErrAdmission, reg.Backend)
 	}
 	return nil
+}
+
+// envelopeCallTimeoutMs is the call timeout a WASM instance of reg runs
+// under, in whole milliseconds and at least one, as its input envelope states
+// it so the guest can size its work to it. It rounds down, as the store does
+// when it saves the timeout, so a restored registration states the same. The runtime takes the default for a
+// timeout that is not positive, and so does this. A native controller gets
+// zero and keeps the guest's bound that grows with its View: a unit of its
+// work costs much less than in WASM, so a bound sized at WASM speed would
+// refuse work it finishes in time.
+func envelopeCallTimeoutMs(reg Registration) uint32 {
+	if reg.Backend != BackendWASM {
+		return 0
+	}
+	timeout := reg.Limits.CallTimeout
+	if timeout <= 0 {
+		timeout = wasm.DefaultLimits().CallTimeout
+	}
+	ms := max(int64(timeout/time.Millisecond), 1)
+	return uint32(min(ms, math.MaxUint32))
+}
+
+// inputEnvelope is the configure blob of reg. The call timeout is left out
+// when it alone would take the blob past the instance's buffer limit, so a
+// registration whose envelope fitted before the field was sent still
+// registers and restores; its guest then keeps the work bound of a host that
+// does not send the timeout.
+func inputEnvelope(policy *inputPolicy, reg Registration) ([]byte, error) {
+	config, err := policy.configure(reg.Config, envelopeCallTimeoutMs(reg))
+	if err != nil || len(config) <= envelopeBufferLimit(reg) {
+		return config, err
+	}
+	return policy.configure(reg.Config, 0)
+}
+
+// envelopeBufferLimit is the most bytes the runtime hands the guest's
+// configure, applying its default the same way.
+func envelopeBufferLimit(reg Registration) int {
+	if reg.Limits.MaxBufferBytes > 0 {
+		return reg.Limits.MaxBufferBytes
+	}
+	return wasm.DefaultLimits().MaxBufferBytes
 }
 
 // One factory is used for initial registration, replacement and restart.

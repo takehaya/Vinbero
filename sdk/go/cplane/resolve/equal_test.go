@@ -109,7 +109,7 @@ func deliver(t *testing.T, e *resolve.Engine, events ...cplane.Event) {
 
 func evpnEngine(t *testing.T, rule resolve.Rule[evpn.RT2, evpn.RT3], limits resolve.Limits) (*resolve.Engine, *resolve.Plan[evpn.RT2, evpn.RT3]) {
 	t.Helper()
-	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec, CallTimeoutMs: wasmTimeoutMs,
 		Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"evpn"}}}}, routes.Limits{})
 	if err != nil {
 		t.Fatal(err)
@@ -462,16 +462,16 @@ func TestEqualRuleReportsFailures(t *testing.T) {
 
 func TestEqualRuleWorkBudgetStopsMatching(t *testing.T) {
 	const remote = "2001:db8::1"
-	// Two right scans, one left route with its single probe, one candidate match
-	// and one skipped left route spend six units in total, so each smaller
-	// budget stops at a different one of these steps. Each scan runs one
-	// projection, and the left field is read for the key and again for the
-	// match, so their counts show that none of these callbacks ran behind an
-	// exhausted budget.
-	// The RT2 is visited before the RT3: at five the pair already exists when
+	// Two right scans, one left route with its single probe, one candidate
+	// match, the supporting path copied into the pair and one skipped left
+	// route spend seven units in total, so each smaller budget stops at a
+	// different one of these steps. Each scan runs one projection, and the left
+	// field is read for the key and again for the match, so their counts show
+	// that none of these callbacks ran behind an exhausted budget.
+	// The RT2 is visited before the RT3: at six the pair already exists when
 	// the skipped RT3 exhausts the budget, and the engine has to discard it.
-	for _, tc := range []struct{ work, rights, lefts, leftReads int }{{1, 1, 0, 0}, {2, 2, 0, 0}, {3, 2, 1, 1}, {4, 2, 1, 1}, {5, 2, 1, 2}, {6, 2, 2, 2}} {
-		t.Run(fmt.Sprintf("budget %d of 6", tc.work), func(t *testing.T) {
+	for _, tc := range []struct{ work, rights, lefts, leftReads int }{{1, 1, 0, 0}, {2, 2, 0, 0}, {3, 2, 1, 1}, {4, 2, 1, 1}, {5, 2, 1, 2}, {6, 2, 1, 2}, {7, 2, 2, 2}} {
+		t.Run(fmt.Sprintf("budget %d of 7", tc.work), func(t *testing.T) {
 			rights, lefts, reads := 0, 0, 0
 			left := evpnLeft()
 			get := left.Get
@@ -495,7 +495,7 @@ func TestEqualRuleWorkBudgetStopsMatching(t *testing.T) {
 			if rights != tc.rights || lefts != tc.lefts || reads != tc.leftReads {
 				t.Fatalf("got %d right projections, %d left projections and %d left reads, want %+v", rights, lefts, reads, tc)
 			}
-			if tc.work == 6 {
+			if tc.work == 7 {
 				if len(results) != 0 || !e.Status().Ready || len(p.Results()) != 1 {
 					t.Fatalf("want one pair and no incomplete input: results=%+v status=%+v pairs=%+v", results, e.Status(), p.Results())
 				}
