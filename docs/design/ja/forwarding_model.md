@@ -118,6 +118,24 @@ classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱い
 | `ADJ_META_FAIL` | adjacency の neighbour が未解決だが、driver が metadata を書かせず drop した |
 | `ADJ_TC_NEIGH` | tc が adjacency の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |
 
+## XDP の redirect を受けない device への転送
+
+native XDP は、redirect したフレームを出口の device の `ndo_xdp_xmit` で送ります。bridge、VLAN device、macvlan などの仮想 device はこれを持たず、相手側に XDP の program も GRO もない veth も持ちません。これらの device の `xdp_features` には `NETDEV_XDP_ACT_NDO_XMIT` がなく、kernel は redirect されたフレームを破棄します。たとえば、End.DT2M や End.DT2 が宛先 MAC の分からないフレームを BD の bridge へ送るとき、End.DX2 が bridge や VLAN device へ送るとき、decap 後の lookup が VRF に属する VLAN device を答えたときに起きます。
+
+vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifindex ごとに 1 bit で持ちます。集合は netdev generic netlink family から作ります。起動時と 1 分ごとに全 device を dump し、その間は通知に従うので、相手側に XDP の program が載った veth は集合から外れます。集合にある device への redirect は tc へ渡します。XDP は出口の device を XDP の metadata に書いて XDP_PASS し、`vinbero_tc_ingress` がフレームを `bpf_redirect` で device 自身の送信に渡します。フレームは XDP が redirect するはずだったもので、MAC は書き換え済み、入口の tag は外してあります。
+
+- XDP の program には native XDP と generic XDP の区別がつかないので、generic XDP のポートからこれらの device への redirect も同じ経路を通ります。generic XDP なら直接送れるフレームです
+- ifindex が 2^20 以上の device は集合に入らず、vinberod は一度だけ警告を出します。netdev family のない kernel (6.3 より前) では集合は空のままで、警告を出します
+- driver が XDP の metadata の領域を持たないときは、これまでどおり XDP で redirect し、native XDP ではフレームが破棄されます
+- tc へ渡したフレームは、action ごとのカウンタでは `PASS` に数えます
+- コスト: XDP の redirect のたびに array map の 1 entry を引き、1 bit を調べます。集合にある device への redirect は、これまで破棄されていたところで、XDP から tc への受け渡し (skb、GRO、tc の program) の分を払います
+
+| カウンタ | 意味 |
+|---|---|
+| `REDIRECT_TC_HANDED` | XDP の redirect を受けない device への redirect を tc へ渡した |
+| `REDIRECT_TC_META_FAIL` | driver が metadata を書かせず、tc へ渡せなかった。XDP で redirect した |
+| `REDIRECT_TC_TX` | tc が引き継いだ redirect を `bpf_redirect` で送った (GRO がまとめた skb は 1 つと数えます) |
+
 ## VLAN の tag が付いた入口
 
 入口のリンクが VLAN の tag (802.1Q、QinQ) を付けたフレームを受け取っても、Vinbero は tag の内側の IPv6 や IPv4 のヘッダを処理します。tag は入口のリンクのものなので、XDP で出口へ redirect するフレームからは tag を取り除きます。出口のリンクに合わせて tag を付けることはしません。

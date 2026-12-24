@@ -118,6 +118,24 @@ Classic End.X (End.X that advances the SRH segment and sends to the adjacency) i
 | `ADJ_META_FAIL` | The adjacency's neighbour was unresolved, but the driver did not allow writing metadata; dropped |
 | `ADJ_TC_NEIGH` | tc read the adjacency answer and handed the packet to `bpf_redirect_neigh` (an skb merged by GRO counts as one) |
 
+## Redirects to devices that take no XDP redirect
+
+Native XDP sends a redirected frame with the egress device's `ndo_xdp_xmit`. A bridge, a VLAN device, a macvlan and other virtual devices have none, nor has a veth whose peer has no XDP program and no GRO: their `xdp_features` lack `NETDEV_XDP_ACT_NDO_XMIT`, and the kernel drops a frame redirected to them. This happens, for example, when End.DT2M or End.DT2 sends a frame with an unknown destination MAC to the bridge of its BD, when End.DX2 sends to a bridge or a VLAN device, or when the lookup after decap answers a VLAN device that is a member of a VRF.
+
+vinberod keeps the set of such devices in `redirect_tc_dev_map`, one bit per ifindex, from the netdev generic netlink family: a dump of every device at start and every minute, and its notifications in between, so a veth whose peer gets an XDP program leaves the set. A redirect to a device in the set is handed to tc. XDP writes the egress device into the XDP metadata and returns XDP_PASS, and `vinbero_tc_ingress` sends the frame with `bpf_redirect`, through the device's own transmit. The frame is the one XDP would have redirected, with its MACs written and its ingress tags removed.
+
+- The XDP program cannot tell native from generic XDP, so redirects from a port in generic XDP to these devices take the same path, although generic XDP could send them directly.
+- A device whose ifindex is 2^20 or more is not in the set, and vinberod logs a warning once. On a kernel without the netdev family (before 6.3) the set stays empty, with a warning.
+- When the driver gives no room for XDP metadata, the frame is redirected in XDP as before, which native XDP drops.
+- Frames handed to tc count as `PASS` in the per-action counters.
+- Cost: every redirect in XDP looks up one entry of an array map and tests a bit. A redirect to a device in the set pays for the pass from XDP to tc (an skb, GRO and the tc program) where it was dropped before.
+
+| Counter | Meaning |
+|---|---|
+| `REDIRECT_TC_HANDED` | A redirect to a device that takes no XDP redirect was handed to tc |
+| `REDIRECT_TC_META_FAIL` | Such a redirect could not be handed to tc, as the driver did not allow writing metadata; it was redirected in XDP |
+| `REDIRECT_TC_TX` | tc sent a handed-over redirect with `bpf_redirect` (an skb merged by GRO counts as one) |
+
 ## VLAN-tagged ingress
 
 When the ingress link receives frames with a VLAN tag (802.1Q, QinQ), Vinbero still processes the IPv6 or IPv4 header inside the tag. The tag belongs to the ingress link, so it is removed from frames that XDP redirects to the egress. Vinbero does not add a tag to suit the egress link.

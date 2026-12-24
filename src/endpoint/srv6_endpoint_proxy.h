@@ -34,7 +34,7 @@ static __always_inline int svc_fwd_l3_out(
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
         __builtin_memcpy(eth->h_dest, aux->service.dmac, ETH_ALEN);
         __builtin_memcpy(eth->h_source, aux->service.smac, ETH_ALEN);
-        return xdp_redirect_dev(aux->service.iface_out);
+        return xdp_redirect_dev(ctx, aux->service.iface_out);
     }
 
     // FIB mode: the operator routes the inner destination via IFACE-OUT,
@@ -80,7 +80,7 @@ static __always_inline int process_end_as(
         struct ethhdr *inner_eth = data;
         if ((void *)(inner_eth + 1) > data_end)
             return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
-        return xdp_redirect_dev(aux->service.iface_out);
+        return xdp_redirect_dev(ctx, aux->service.iface_out);
     }
 
     // Constant expected-proto per branch: a runtime-selected proto value

@@ -39,6 +39,9 @@
 // the hand-over on the marker alone, as above.
 #define DECAP_META_KIND_DECAP 1
 #define DECAP_META_KIND_ADJ   2
+// A redirect to a device that takes no XDP redirect (core/xdp_redirect.h):
+// tc sends the frame, as it is, with bpf_redirect to ifindex; nh is unused.
+#define DECAP_META_KIND_REDIRECT 3
 
 struct decap_meta {
     __u32 ifindex;               // egress device the lookup chose

@@ -443,7 +443,7 @@ static __always_inline int endpoint_handle_usd_nexthop(
         return XDP_DROP;
     eth->h_proto = bpf_htons(inner_proto == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6);
     if (r == ADJ_RESOLVED)
-        return xdp_redirect_dev(adj.ifindex);
+        return xdp_redirect_dev(ctx, adj.ifindex);
     return endpoint_adj_hand_over(ctx, &adj);
 }
 

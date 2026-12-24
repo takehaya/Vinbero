@@ -37,7 +37,7 @@ static __always_inline int dx2v_forward_l2(
     }
 
     DEBUG_PRINT("End.DX2V: VLAN %d -> oif %d\n", vlan_id, entry->oif);
-    return xdp_redirect_dev(entry->oif);
+    return xdp_redirect_dev(ctx, entry->oif);
 }
 
 // End.DX2V with SRH: decap + VLAN cross-connect lookup

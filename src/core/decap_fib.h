@@ -97,7 +97,7 @@ static __always_inline int decap_fib_action(
     __builtin_memcpy(eth->h_dest, p->dmac, ETH_ALEN);
     __builtin_memcpy(eth->h_source, p->smac, ETH_ALEN);
     STATS_INC(STATS_DECAP_REDIRECT, len);
-    return xdp_redirect_dev(p->ifindex);
+    return xdp_redirect_dev(ctx, p->ifindex);
 }
 
 static __always_inline int decap_fib_forward_v4_impl(

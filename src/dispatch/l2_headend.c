@@ -138,7 +138,7 @@ static __always_inline struct headend_entry *try_bd_peer_lookup(
         // devmap is left to the bridge, like its BUM.
         *out_action = dst.oif == ctx->ingress_ifindex
             ? xdp_drop_ctx(ctx, STATS_L2_HAIRPIN_DROP)
-            : xdp_redirect_dev(dst.oif);
+            : xdp_redirect_dev(ctx, dst.oif);
         return NULL;
     }
     *out_action = XDP_PASS;
