@@ -251,6 +251,17 @@ func TestXDPProgEndMGtp6DTaggedFramesAndSRHTLV(t *testing.T) {
 				if da := out[l3+24 : l3+40]; !bytes.Equal(da, wantDA) {
 					t.Errorf("DA = %x, want %x", da, wantDA)
 				}
+				// The rest of the IPv6 header is as received, but for the
+				// Payload Length and the hop a redirect spends.
+				wantIP6 := append([]byte(nil), in[tc.l3:tc.l3+ipv6HeaderLen]...)
+				binary.BigEndian.PutUint16(wantIP6[4:], uint16(srhLen+gtpInnerLen))
+				if c.redirect {
+					wantIP6[7]--
+				}
+				copy(wantIP6[24:], wantDA)
+				if got := out[l3 : l3+ipv6HeaderLen]; !bytes.Equal(got, wantIP6) {
+					t.Errorf("IPv6 header = % x\nwant          % x", got, wantIP6)
+				}
 				if got, want := out[innerOff:], in[len(in)-gtpInnerLen:]; !bytes.Equal(got, want) {
 					t.Errorf("inner packet = % x\nwant           % x", got, want)
 				}
