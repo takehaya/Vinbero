@@ -79,6 +79,8 @@ static __always_inline void gtp6d_mutate_scratch(
 
     scratch->data[ip6_off + 4] = (__u8)(payload_len >> 8);
     scratch->data[ip6_off + 5] = (__u8)(payload_len & 0xFF);
+    // Spend this node's hop; the caller has checked Hop Limit > 1.
+    scratch->data[ip6_off + 7] -= 1;
 
     __builtin_memcpy(scratch->data + ip6_off + 24, next_seg, 16);
 }
@@ -153,6 +155,7 @@ static __always_inline int gtp6d_restore_outer_headers(
 // 1. Verifies SL > 0 and the payload is GTP-U
 // 2. Extracts TEID/QFI from GTP-U headers
 // 3. Strips UDP + GTP-U portion, advances SRv6 (decrement SL, update DA)
+//    and spends a hop of the Hop Limit
 // 4. Encodes Args.Mob.Session into the last SID (SRH[0]), and into the new
 //    DA when that is the last SID
 // 5. FIB lookup + redirect. Like the other endpoints that forward the packet
@@ -213,6 +216,13 @@ static __always_inline int process_end_m_gtp6_d(
     if ((void *)(ip6h + 1) + old_payload > data_end)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
+    // End.M.GTP6.D forwards the IPv6 packet it received, so it spends one
+    // hop like the other endpoints that advance the segment list (RFC 8200
+    // §3, srv6_endpoint_core.h). A packet with no hop left is dropped before
+    // it is changed, also when it is too large to be changed here.
+    if (ip6h->hop_limit <= 1)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
+
     // Check scratch feasibility BEFORE mutating any headers.
     // If we can't do mid-packet stripping, return XDP_PASS with the packet untouched.
     if (nchunks > GTP6D_MAX_CHUNKS)
@@ -266,6 +276,9 @@ static __always_inline int process_end_m_gtp6_d(
     case FIB_RESULT_DROP:
         return XDP_DROP;
     default:
+        // The kernel's forwarding spends the hop itself: give ours back,
+        // as endpoint_settle_hop_limit does.
+        new_ip6h->hop_limit++;
         return XDP_PASS;
     }
 }

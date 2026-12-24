@@ -326,3 +326,83 @@ func TestXDPProgEndMGtp6DScratchLimit(t *testing.T) {
 		})
 	}
 }
+
+// End.M.GTP6.D forwards the packet it received and spends one hop of its
+// Hop Limit, as the other endpoints that advance the segment list do: a
+// packet with Hop Limit 1 is dropped, also when its SRH is too long to be
+// processed, a redirected one leaves with one hop less, and one handed to
+// the kernel keeps its Hop Limit for the kernel's own forwarding to spend.
+func TestXDPProgEndMGtp6DHopLimit(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	h.createSidFunctionGTP6D("fc00:1::1/128", 8)
+	sid := net.ParseIP("fc00:1::1")
+	nexthop := net.ParseIP("fd00:ad::2") // adjacencyEnv's resolved neighbour
+	last := net.ParseIP("fc00:3::3")
+	unrouted := net.ParseIP("fd00:1:300::1")
+	const gtpStrip = 8 + 16 // UDP and a GTP-U header with a PDU Session Container
+
+	for _, c := range []struct {
+		name     string
+		next     net.IP
+		hop      byte
+		tlvs     int // 8-byte TLV blocks; 14 make the SRH too long to process
+		wantRet  uint32
+		wantHop  byte
+		redirect bool
+	}{
+		{"Hop Limit 0", unrouted, 0, 0, XDP_DROP, 0, false},
+		{"Hop Limit 1", unrouted, 1, 0, XDP_DROP, 0, false},
+		{"Hop Limit 1 with an SRH too long to process", unrouted, 1, 14, XDP_DROP, 0, false},
+		{"handed to the kernel", unrouted, 64, 0, XDP_PASS, 64, false},
+		{"redirected", nexthop, 64, 0, XDP_REDIRECT, 63, true},
+		{"redirected with Hop Limit 2", nexthop, 2, 0, XDP_REDIRECT, 1, true},
+	} {
+		for _, tc := range gtpTagCases {
+			t.Run(c.name+"/"+tc.name, func(t *testing.T) {
+				if c.redirect {
+					if nh, _ := adjacencyEnv(t); !nh.Equal(nexthop) {
+						t.Fatalf("adjacencyEnv next hop %v, want %v", nh, nexthop)
+					}
+				}
+				pkt, err := buildSRv6WithGTPUPayloadSegs(net.ParseIP("fc00::1"), sid, []net.IP{c.next, last}, 0xAABBCCDD, 9,
+					net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < c.tlvs; i++ {
+					pkt = withSRHPadTLV(pkt)
+				}
+				pkt[ethHeaderLen+7] = c.hop
+				in := tc.tag(pkt)
+				before := readStatPackets(t, h)["HOP_LIMIT_DROP"]
+				ret, out := h.run(in)
+				if ret != c.wantRet {
+					t.Fatalf("got action %d, want %d", ret, c.wantRet)
+				}
+				drops := readStatPackets(t, h)["HOP_LIMIT_DROP"] - before
+				if ret == XDP_DROP {
+					if drops != 1 {
+						t.Errorf("HOP_LIMIT_DROP rose by %d, want 1", drops)
+					}
+					return
+				}
+				if drops != 0 {
+					t.Errorf("HOP_LIMIT_DROP rose by %d, want 0", drops)
+				}
+				l3 := tc.l3
+				if c.redirect {
+					l3 = ethHeaderLen
+				}
+				if want := len(in) - gtpStrip - (tc.l3 - l3); len(out) != want {
+					t.Fatalf("output is %d bytes, want %d (the UDP and GTP-U headers removed)", len(out), want)
+				}
+				if sl := out[l3+ipv6HeaderLen+3]; sl != 1 {
+					t.Errorf("Segments Left = %d, want 1", sl)
+				}
+				if hop := out[l3+7]; hop != c.wantHop {
+					t.Errorf("Hop Limit = %d, want %d", hop, c.wantHop)
+				}
+			})
+		}
+	}
+}

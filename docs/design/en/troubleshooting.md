@@ -47,7 +47,7 @@ If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters belo
 | `VLAN_UNMAPPED_DROP` | An unregistered VLAN tag arrived on a port that belongs to a tenant VRF, or for End.DX2V the inner frame was untagged or its VLAN was not in the VLAN table | Register the VLANs you need with `vinbero vrf ac-add`, `vinbero hl2 create` or `vinbero vt create` |
 | `PKT_PARSE_DROP` | Discarded because the packet was too short, a required aux was missing, `bpf_xdp_adjust_head` failed, or the segment count was invalid | Check the MTU and VLAN tag length of the incoming frames, and the aux settings of the SID / headend entry involved |
 | `SRH_INVALID_DROP` | The SRH had `segments_left > first_segment + 1` (out of range, including for a reduced SRH) or too small an `hdrlen`, or removing the SRH for PSP/USP failed | Check `Hdr Ext Len`, `Last Entry` and `Segments Left` in the SRH built by the sending node |
-| `HOP_LIMIT_DROP` | At a transit SID (End / End.X / End.T / uN / uA / uT / REPLACE), or for the inner packet of End.X USD, the Hop Limit / TTL was 1 or less | Look for a routing loop and check the initial Hop Limit / TTL at the sender |
+| `HOP_LIMIT_DROP` | At a transit SID (End / End.X / End.T / uN / uA / uT / REPLACE / End.M.GTP6.D), or for the inner packet of End.X USD, the Hop Limit / TTL was 1 or less | Look for a routing loop and check the initial Hop Limit / TTL at the sender |
 
 ### Headend outer encapsulation / ECMP
 
