@@ -99,7 +99,7 @@ func (m *Manager) Restore(bindings []Binding) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, b := range out {
-		m.bindings[b.VRFName] = b
+		m.putLocked(b)
 		m.restored[b.VRFName] = struct{}{}
 	}
 	return nil

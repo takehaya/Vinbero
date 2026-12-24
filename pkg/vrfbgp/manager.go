@@ -167,6 +167,13 @@ type FamilyPolicy struct {
 }
 
 // Binding is one VRF's BGP route-target policy.
+//
+// A Binding the Manager hands out (Get, List, BindingByRD, the snapshot
+// SaveBindings receives) shares its Families map and slices with the stored
+// one, so it is read-only: a caller that edits it copies it first, as
+// pkg/server's cloneBinding does, and stores the result with Bind. An edit in
+// place would change the stored binding without the lock and without the
+// route lookups' index (bindingIndex) seeing it.
 type Binding struct {
 	VRFName string
 	// VRFID is the vrf_id of the VRF object VRFName names, set by Bind and
@@ -494,7 +501,9 @@ func CanonicalFamilyOrder(families map[bgp.Family]FamilyPolicy) []bgp.Family {
 type Manager struct {
 	mu       sync.RWMutex
 	bindings map[string]Binding
-	vrf      *vrf.Manager
+	// index keys bindings by import route target and RD (bindingIndex).
+	index bindingIndex
+	vrf   *vrf.Manager
 	// onImportFilterChange, set once before use and read under mu, is told
 	// about every Bind or Unbind that changed a family's ImportFilterKey.
 	onImportFilterChange func([]ImportFilterChange)
@@ -526,6 +535,7 @@ const ImportFilterDefaultAllow = "allow"
 func NewManager() *Manager {
 	return &Manager{
 		bindings:       make(map[string]Binding),
+		index:          newBindingIndex(),
 		vrf:            vrf.NewManager(),
 		configDeclared: make(map[string]struct{}),
 		restored:       make(map[string]struct{}),
@@ -575,7 +585,7 @@ func (m *Manager) Bind(b Binding) error {
 	b = b.Normalize()
 	m.mu.Lock()
 	prev := m.bindings[b.VRFName]
-	m.mutateLocked(func() { m.bindings[b.VRFName] = b }, prev, b)
+	m.mutateLocked(func() { m.putLocked(b) }, prev, b)
 	return nil
 }
 
@@ -589,7 +599,7 @@ func (m *Manager) Unbind(vrfName string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("%w: %q", ErrBindingNotFound, vrfName)
 	}
-	m.mutateLocked(func() { delete(m.bindings, vrfName) }, prev)
+	m.mutateLocked(func() { m.deleteLocked(vrfName) }, prev)
 	return nil
 }
 
@@ -671,26 +681,16 @@ func (m *Manager) BindingByRD(rd string) (Binding, bool) {
 	if rd == "" {
 		return Binding{}, false
 	}
-	return m.findUnique(func(b Binding) bool { return b.RD == rd })
-}
-
-// findUnique returns the single binding satisfying pred, or ok=false when
-// none or more than one match.
-func (m *Manager) findUnique(pred func(Binding) bool) (Binding, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var found Binding
-	n := 0
-	for _, b := range m.bindings {
-		if pred(b) {
-			found = b
-			n++
-		}
-	}
-	if n != 1 {
+	names := m.index.byRD[rd]
+	if len(names) != 1 {
 		return Binding{}, false
 	}
-	return m.StampSaved(found), true
+	for name := range names {
+		return m.StampSaved(m.bindings[name]), true
+	}
+	return Binding{}, false
 }
 
 // List returns a snapshot of every binding.
@@ -719,43 +719,40 @@ func (m *Manager) List() []Binding {
 // match must be deterministic, not map-iteration order, because the MUP
 // uplink instance a T2ST installs under follows the matched binding and a
 // flapping match would re-key the session's F-TEID entry on every
-// reconcile. This sits on the per-route apply path, so the facet lookup
-// (vrf.Manager.Get clones the VRF) runs only for a binding that matched
-// the RTs and improves the current minimum -- not for every binding,
-// though a later smaller name can still supersede an already-resolved
-// candidate. The lookup takes vrf.Manager's read lock nested inside m.mu;
-// vrf.Manager never calls back into this package, so the order cannot
-// invert.
+// reconcile. This sits on the per-route apply path, so it visits only the
+// bindings the index (bindingIndex) has under one of rts, not every
+// binding, and the facet lookup runs only for a binding that improves the
+// current minimum, though a later smaller name can still supersede an
+// already-resolved candidate. A binding that imports several of rts is
+// still looked at once: one found without a bridge is not looked up again.
+// The lookup takes vrf.Manager's read lock nested inside m.mu; vrf.Manager
+// never calls back into this package, so the order cannot invert.
 func (m *Manager) MatchImportForFamily(rts []string, fam bgp.Family) (vrfName string, bdID uint16, ok bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, b := range m.bindings {
-		if ok && b.VRFName >= vrfName {
-			continue
-		}
-		if !familyImportsAny(b.Families[fam], rts) {
-			continue
+	var noBridge map[string]struct{}
+	m.importersLocked(rts, fam, func(name string) {
+		if ok && name >= vrfName {
+			return
 		}
 		var facetBD uint16
 		if fam == bgp.FamilyEVPN {
+			if _, seen := noBridge[name]; seen {
+				return
+			}
 			var hasBridge bool
-			facetBD, hasBridge = m.resolveEVPNBridgeLocked(b.VRFName)
+			facetBD, hasBridge = m.resolveEVPNBridgeLocked(name)
 			if !hasBridge {
-				continue
+				if noBridge == nil {
+					noBridge = make(map[string]struct{})
+				}
+				noBridge[name] = struct{}{}
+				return
 			}
 		}
-		vrfName, bdID, ok = b.VRFName, facetBD, true
-	}
+		vrfName, bdID, ok = name, facetBD, true
+	})
 	return vrfName, bdID, ok
-}
-
-func familyImportsAny(fp FamilyPolicy, rts []string) bool {
-	for _, rt := range fp.RouteTargets {
-		if rt.imports() && slices.Contains(rts, rt.RT) {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *Manager) resolveEVPNBridgeLocked(vrfName string) (uint16, bool) {
@@ -813,12 +810,7 @@ func (m *Manager) EmptyForFamily(fam bgp.Family) bool {
 }
 
 func (m *Manager) emptyForFamilyLocked(fam bgp.Family) bool {
-	for _, b := range m.bindings {
-		if fp, has := b.Families[fam]; has && len(fp.RouteTargets) > 0 {
-			return false
-		}
-	}
-	return true
+	return m.index.declared[fam] == 0
 }
 
 // ImportFilterKey summarizes everything the import filter decides from for
@@ -843,11 +835,9 @@ func (m *Manager) importFilterKeyLocked(fam bgp.Family) string {
 		return ImportFilterDefaultAllow
 	}
 	var pairs []string
-	for _, b := range m.bindings {
-		for _, rt := range b.Families[fam].RouteTargets {
-			if rt.imports() {
-				pairs = append(pairs, b.VRFName+"="+rt.RT)
-			}
+	for rt, names := range m.index.imports[fam] {
+		for name := range names {
+			pairs = append(pairs, name+"="+rt)
 		}
 	}
 	slices.Sort(pairs)
@@ -876,20 +866,16 @@ func (m *Manager) ImportTargetsForFamily(rts []string, fam bgp.Family) (targets 
 	if m.emptyForFamilyLocked(fam) {
 		return nil, true
 	}
-	for _, b := range m.bindings {
-		for _, rt := range b.Families[fam].RouteTargets {
-			if !rt.imports() || !slices.Contains(rts, rt.RT) {
-				continue
-			}
-			// The id lookup takes vrf.Manager's read lock nested inside
-			// m.mu, as MatchImportForFamily does.
-			if id, ok := m.vrf.IDForName(b.VRFName); ok {
-				targets = append(targets, ImportTarget{Name: b.VRFName, ID: id})
-			}
-			break
+	var names []string
+	m.importersLocked(rts, fam, func(name string) { names = append(names, name) })
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		// The id lookup takes vrf.Manager's read lock nested inside m.mu, as
+		// MatchImportForFamily does.
+		if id, ok := m.vrf.IDForName(name); ok {
+			targets = append(targets, ImportTarget{Name: name, ID: id})
 		}
 	}
-	slices.SortFunc(targets, func(a, b ImportTarget) int { return strings.Compare(a.Name, b.Name) })
 	return targets, false
 }
 
