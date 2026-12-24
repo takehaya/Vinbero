@@ -236,7 +236,7 @@ func TestTCBumCopyKeepsTheFrameTagsLive(t *testing.T) {
 		{"802.1Q with priority 5", [][2]uint16{{q, 5<<13 | tqVlan}}},
 		{"priority tag on the untagged circuit", [][2]uint16{{q, 5 << 13}}},
 		{"QinQ 802.1Q over 802.1Q", [][2]uint16{{q, tqVlan}, {q, 200}}},
-		{"QinQ 802.1ad over 802.1Q with priorities", [][2]uint16{{ad, 3<<13 | tqVlan}, {q, 6<<13 | 200}}},
+		{"QinQ 802.1ad over 802.1Q with priorities and DEI", [][2]uint16{{ad, 3<<13 | 1<<12 | tqVlan}, {q, 6<<13 | 1<<12 | 200}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			src := net.HardwareAddr{0x02, 0xce, 0, 0, 0, byte(i + 1)}
