@@ -1223,8 +1223,10 @@ call timeout に従います。host は運ぶ path の数によらず、その t
 timeout 1 秒あたり 2^18 単位で、既定の 2 秒なら 2^19 単位です。それより多くを要する評価は、
 止められる代わりに入力が不完全だと報告し、`call_timeout_ms` を上げると上限も同じ割合で上がります。
 native の controller は 1 単位にかかる時間がずっと短いので call timeout を受け取らず、1 path
-あたり 256 単位、最小 2^20 のままで、結果に写す supporting path も数えません。MUP と EVPN の controller はこの既定を使うので、policy の
-`max_paths` を上げると guest が保持できる経路も増えます。
+あたり 256 単位、最小 2^20 のままで、結果に写す supporting path も数えません。call timeout だけで
+envelope が `max_buffer_bytes` を超えるときは host がそれを入れず、その guest も同じです。MUP と
+EVPN の controller はこの既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も
+増えます。
 WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
 量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
 4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの

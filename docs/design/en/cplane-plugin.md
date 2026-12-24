@@ -1267,8 +1267,10 @@ not `max_paths`, because the host stops a call at that timeout however many path
 2^18 units per second, 2^19 for the default of 2 seconds. An evaluation that needs more reports
 its input incomplete instead of being stopped, and raising `call_timeout_ms` raises the bound in
 proportion. A native controller gets no call timeout, since its units cost much less, and keeps
-256 units per path, at least 2^20, without counting the supporting paths a result copies. The MUP and EVPN controllers use these defaults, so raising
-the policy's `max_paths` also raises the routes the guest can hold.
+256 units per path, at least 2^20, without counting the supporting paths a result copies. So does
+a guest whose envelope the call timeout alone would take past `max_buffer_bytes`, from which the
+host leaves it out. The MUP and EVPN controllers use these defaults, so raising the policy's
+`max_paths` also raises the routes the guest can hold.
 The WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) and the quota on what a
 plugin can hold (`settings.cplane_plugins.quotas.max_headend_entries` and others) are separate
 settings. A MUP controller with more than 4096 sessions also needs its quota raised. The number of

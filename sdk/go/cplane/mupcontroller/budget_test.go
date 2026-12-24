@@ -111,7 +111,7 @@ func TestDefaultWorkHoldsTheLargestView(t *testing.T) {
 // and each result copies all of them. Without a call timeout, as in a native
 // controller or from a host that does not send one, the copies are not
 // charged, so 1,024 sessions on an ISD with 1,024 paths resolve as they did
-// before the host sent the timeout: 4 * 2,048 + 3 * 1,024 = 11,264 units. With
+// before the host sent the timeout: 4 * 2,048 + 2 * 1,024 = 10,240 units. With
 // the default timeout of a WASM instance the copies add 1,024 per session and
 // pass its 2^19 units, so the input is reported incomplete instead of the
 // call being stopped.

@@ -41,7 +41,7 @@ headend の集合なら headend の quota、広告と local SID ならそれぞ�
 この数を送らない host では、4,096 path と 8 MiB という既定のままです。
 この field より古い SDK でビルドした guest は field を無視し、同じ既定を使い続けます。
 4,096 path より大きい View には、host と guest の両方がこの版である必要があります。
-call timeout の 3 byte だけで envelope が `max_buffer_bytes` を超えるときも、host は call timeout を入れません。以前に収まっていた envelope の登録は、そのまま登録でき、復元できます。
+call timeout の field (2 から 6 byte) だけで envelope が `max_buffer_bytes` を超えるときも、host は call timeout を入れません。以前に収まっていた envelope の登録は、そのまま登録でき、復元できます。その guest は call timeout を送らない host のときの上限を使うので、この上限の近くでは timeout を上げても上限が上がらないことがあります。
 同じように、call timeout を送らない host では work の上限は View に合わせて増えるままで、`CallTimeoutMs` より古い SDK でビルドした guest はこの field を無視してその上限を使い続けます。
 plugin が指定した field はそのまま使います。
 指定しなかった `MaxBytes` は、plugin が指定したか host から得たかによらず、有効な `MaxPaths` に合わせて決まります。指定した `MaxWork` は timeout によらずそのまま使います。
