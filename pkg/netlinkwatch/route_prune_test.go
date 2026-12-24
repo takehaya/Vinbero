@@ -56,6 +56,7 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	var calls []familyListCall
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
 	rsubs := &fakeRouteSubs{}
@@ -134,6 +135,7 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		var calls []familyListCall
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
 		lsubs.install(w)
@@ -175,6 +177,7 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		var calls []familyListCall
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
 		lsubs.install(w)
@@ -235,6 +238,7 @@ func TestRouteWatcherPrunesMultipathLegDeleted(t *testing.T) {
 		var calls []familyListCall
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		pruneDone := make(chan struct{}, 16)
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
@@ -289,6 +293,7 @@ func TestRouteWatcherPrunesMultipathLegDeleted(t *testing.T) {
 		table := []netlink.Route{mpRoute}
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		pruneDone := make(chan struct{}, 16)
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
@@ -331,6 +336,7 @@ func TestRouteWatcherPrunesUnknownLinkSentinelZero(t *testing.T) {
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	lsubs := &fakeLinkSubs{}
 	lsubs.install(w)
@@ -370,6 +376,7 @@ func TestRouteWatcherPendingOverflowAndReconnectFallback(t *testing.T) {
 
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		if err := w.RegisterTable(100, []string{"static"}); err != nil {
 			t.Fatal(err)
 		}
@@ -402,6 +409,7 @@ func TestRouteWatcherPendingOverflowAndReconnectFallback(t *testing.T) {
 		lists := 0
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		pruneDone := make(chan struct{}, 16)
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
@@ -456,6 +464,7 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	var calls []familyListCall
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	lsubs := &fakeLinkSubs{}
 	lsubs.install(w)
@@ -565,6 +574,7 @@ func TestRouteWatcherSingleFamilyENOENTWithdrawsLastRoute_Kernel(t *testing.T) {
 
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
 		t.Fatal(err)
 	}
