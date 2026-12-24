@@ -455,9 +455,19 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 		again = w.resyncOnce(listing)
 		return true
 	}
+	// takeSignal takes a prune asked for whose signal is not received yet,
+	// so the pass about to run does it too.
+	takeSignal := func() {
+		select {
+		case <-w.linkGone:
+			pruneDue = true
+		default:
+		}
+	}
 	// pass runs the listing pass that is due (listDue) and records its time
 	// in the gate; false means the watcher stops.
 	pass := func() bool {
+		takeSignal()
 		start := time.Now()
 		ok, err := w.listDue(updates, pruneDue)
 		pruneDue = false
@@ -480,11 +490,7 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 	// particular order, and a resubscription can take long. A prune asked
 	// for whose signal is not received yet is due too.
 	passFirst := func() bool {
-		select {
-		case <-w.linkGone:
-			pruneDue = true
-		default:
-		}
+		takeSignal()
 		return (!pruneDue && len(w.removed) == 0) || pass()
 	}
 	for {

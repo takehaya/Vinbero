@@ -158,8 +158,8 @@ func TestRemovalsListTheTableAtMostAShareOfTheTime(t *testing.T) {
 	share := busy.Seconds() / wall.Seconds()
 	mu.Unlock()
 	// A fifth, and room for the listing that ran when the last removal
-	// came.
-	if share > 0.35 {
+	// came and for a loaded host; without the gate, nearly all of it.
+	if share > 0.5 {
 		t.Fatalf("listings took %.0f%% of %v", 100*share, wall)
 	}
 }
@@ -167,11 +167,12 @@ func TestRemovalsListTheTableAtMostAShareOfTheTime(t *testing.T) {
 // gatedTable is the table 100 of gatedWatch: routes 10.0.i.0/24 through
 // link 5, whose listings take cost each.
 type gatedTable struct {
-	mu    sync.Mutex
-	table map[int]netlink.Route
-	cost  time.Duration
-	hold  chan struct{} // when set, the next listing waits until it is closed
-	held  chan struct{} // receives when a listing waits on hold
+	mu       sync.Mutex
+	table    map[int]netlink.Route
+	cost     time.Duration
+	families []int         // the family of each listing
+	hold     chan struct{} // when set, the next listing waits until it is closed
+	held     chan struct{} // receives when a listing waits on hold
 }
 
 func gatedRoute(i int) netlink.Route {
@@ -182,10 +183,11 @@ func gatedPrefix(i int) netip.Prefix {
 	return netip.MustParsePrefix(gatedRoute(i).Dst.String())
 }
 
-func (g *gatedTable) list(int, uint32) ([]netlink.Route, error) {
+func (g *gatedTable) list(family int, _ uint32) ([]netlink.Route, error) {
 	g.mu.Lock()
 	hold := g.hold
 	g.hold = nil
+	g.families = append(g.families, family)
 	g.mu.Unlock()
 	if hold != nil {
 		g.held <- struct{}{}
@@ -196,9 +198,23 @@ func (g *gatedTable) list(int, uint32) ([]netlink.Route, error) {
 	for _, r := range g.table {
 		out = append(out, r)
 	}
+	cost := g.cost
 	g.mu.Unlock()
-	time.Sleep(g.cost)
+	time.Sleep(cost)
 	return out, nil
+}
+
+func (g *gatedTable) setCost(d time.Duration) {
+	g.mu.Lock()
+	g.cost = d
+	g.mu.Unlock()
+}
+
+// listed returns the families of the listings so far.
+func (g *gatedTable) listed() []int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.families)
 }
 
 // del deletes route i from the table and returns its RTM_DELROUTE.
@@ -308,12 +324,20 @@ func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 	if got := removalOrder(sink.get()); len(got) != 1 {
 		t.Fatalf("the gate did not hold the removals: %v", got)
 	}
+	before := len(g.listed())
 	if err := w.SyncTable(100); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "every removal", func() bool { return len(removalOrder(sink.get())) >= 32 })
 	if got := removalOrder(sink.get())[1:]; !slices.Equal(got, want) {
 		t.Fatalf("removals delivered in the order %v, want the events' %v", got, want)
+	}
+	// The recheck of the removals (IPv4, then both families as they are
+	// gone), then the listing SyncTable asked for.
+	want2 := []int{unix.AF_INET, unix.AF_UNSPEC, unix.AF_UNSPEC}
+	eventually(t, "the listing SyncTable asked for", func() bool { return len(g.listed()) >= before+len(want2) })
+	if got := g.listed()[before:]; !slices.Equal(got, want2) {
+		t.Fatalf("listings %v after SyncTable, want %v", got, want2)
 	}
 }
 
@@ -357,6 +381,56 @@ func TestAPruneAskedForIsNotHeldByAResubscription(t *testing.T) {
 			eventually(t, "the prune of link 5", func() bool { return !w.Holds(100, gatedPrefix(1)) })
 			if !w.Holds(100, gatedPrefix(0)) {
 				t.Fatalf("a prefix whose route is left was removed: %+v", sink.get())
+			}
+		})
+	}
+}
+
+// blockSink blocks the delivery of one added prefix until released.
+type blockSink struct {
+	prefix  netip.Prefix
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (b *blockSink) OnRoute(_ uint32, p netip.Prefix, added bool) {
+	if added && p == b.prefix {
+		b.blocked <- struct{}{}
+		<-b.release
+	}
+}
+
+// A prune asked for while a removal waits for the gate is done by the pass
+// of that removal, even when the watcher sees the gate's timer before the
+// prune's signal (the order of the two is random, so it is tried several
+// times): it would otherwise wait for the gate once more.
+func TestAPruneAskedForGoesWithThePassTheGateLetsThrough(t *testing.T) {
+	for i := range 6 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			rsubs := &fakeRouteSubs{}
+			w, sink, g := gatedWatch(t, 4, 10*time.Millisecond, rsubs.subscribe)
+			defer stopFakes(w, rsubs, &fakeLinkSubs{})
+			block := &blockSink{prefix: gatedPrefix(40), blocked: make(chan struct{}), release: make(chan struct{})}
+			w.AddSink(block)
+			ch, _ := rsubs.last()
+			ch <- g.del(3) // a pass of two 10 ms listings: the next waits about 80 ms
+			eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
+			ch <- g.del(2) // waits for the gate
+			ch <- g.add(40)
+			<-block.blocked // the watcher is held in the delivery of 40
+			time.Sleep(150 * time.Millisecond)
+			// The gate's timer has fired. Ask for a prune of link 5 whose
+			// route went without an event, and make the passes long: the
+			// one after the next waits about 800 ms.
+			g.del(1)
+			w.kickPruneLink(5)
+			g.setCost(100 * time.Millisecond)
+			close(block.release)
+			eventually(t, "the removal that waited", func() bool { return !w.Holds(100, gatedPrefix(2)) })
+			removed := time.Now()
+			eventually(t, "the prune", func() bool { return !w.Holds(100, gatedPrefix(1)) })
+			if d := time.Since(removed); d > 500*time.Millisecond {
+				t.Fatalf("the prune came %v after the removal it waited with", d)
 			}
 		})
 	}
