@@ -242,3 +242,32 @@ func TestEVPNHandoffToTheHighestAmongStaleRT2s(t *testing.T) {
 		t.Fatalf("FDB entry points at peer %d, want the PE with sequence number 8", e.PeerIndex)
 	}
 }
+
+// A MAC taken over with 4 from the path of the preferred neighbor (3) is
+// taken back when the other neighbor sends the same RT2 with 9: the RT2's
+// number is the highest of its paths.
+func TestEVPNHigherNumberFromAnotherNeighborTakesALocalMAC(t *testing.T) {
+	a, fh := evpnApplier(t)
+	a.Apply(evpnFrom(evpnPeerA, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 3)))
+	if !claim(t, a, fh) {
+		t.Fatal("claim refused")
+	}
+	a.Apply(evpnFrom(evpnPeerB, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 9)))
+	if e := mobilityEntry(t, fh); e.IsRemote != 1 {
+		t.Fatalf("entry = %+v, want the RT2's: a path has a higher number than the local RT2", e)
+	}
+}
+
+// A MAC learned locally first is written over by an RT2 that only the
+// neighbor not chosen sends sticky.
+func TestEVPNStickyPathOfAnotherNeighborWritesOverALocalMAC(t *testing.T) {
+	a, fh := evpnApplier(t)
+	learnLocal(fh)
+	rb := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)
+	rb.Sticky = true
+	a.Apply(evpnFrom(evpnPeerA, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0)))
+	a.Apply(evpnFrom(evpnPeerB, rb))
+	if e := mobilityEntry(t, fh); e.IsRemote != 1 {
+		t.Fatalf("entry = %+v, want the sticky RT2's", e)
+	}
+}

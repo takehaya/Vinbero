@@ -562,6 +562,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	if st.mac == nil {
 		return out
 	}
+	st.seq, st.sticky = a.routeMobility(fk.route())
 	if acquired {
 		if !a.replaceEVPNMac(fk, st, prev, replaces) {
 			return esFailed

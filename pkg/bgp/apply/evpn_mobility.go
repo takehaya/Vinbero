@@ -335,12 +335,24 @@ func (a *Applier) forgetMobilityWithoutRT2(mk macDPKey) {
 	}
 }
 
+// routeMobility returns the highest MAC Mobility sequence number of the
+// paths of the RT2 k, one per neighbor, and whether one of them is sticky.
+// An installed RT2 carries these, not those of the path it is installed
+// over: GoBGP checks the number of a local RT2 against every path it holds,
+// and the paths of one NLRI are one advertisement.
+func (a *Applier) routeMobility(k evpnRouteKey) (uint32, bool) {
+	var seq uint32
+	sticky := false
+	for _, p := range a.evpn.paths[k] {
+		seq = max(seq, p.route.MobilitySeq)
+		sticky = sticky || p.route.Sticky
+	}
+	return seq, sticky
+}
+
 // remoteMobility returns the highest sequence number of the RT2s installed
-// for mk, counting every path of each (one per neighbor, as GoBGP does when
-// it checks the number of a local RT2), and whether a path of one of them
-// is sticky.
-// Whether taking the MAC is a move goes by the RT2 that holds it: one from a
-// segment this PE attaches is not.
+// for mk and whether one of them is sticky. Whether taking the MAC is a move
+// goes by the RT2 that holds it: one from a segment this PE attaches is not.
 func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool) {
 	var seq uint32
 	sticky := false
@@ -348,10 +360,6 @@ func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool) {
 		st := a.evpn.fdb[fk]
 		seq = max(seq, st.seq)
 		sticky = sticky || st.sticky
-		for _, p := range a.evpn.paths[fk.route()] {
-			seq = max(seq, p.route.MobilitySeq)
-			sticky = sticky || p.route.Sticky
-		}
 	}
 	return seq, sticky
 }
