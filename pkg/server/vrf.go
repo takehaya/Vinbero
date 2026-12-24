@@ -92,6 +92,11 @@ type VrfServer struct {
 	// routes dropped fail-closed before the attach are rescued. Failures
 	// are logged inside the hook (best-effort).
 	evpnReplay func()
+	// requestReplay asks the server's loc-rib replayer for a replay of
+	// families, which runs off the RPC and retries a replay that could not
+	// read the rib (vpnReplayer); nil when BGP is off. VrfBridgeDetach asks
+	// for EVPN, so the routes installed into the detached bd are removed.
+	requestReplay func([]bgp.Family)
 	// links reads the host's interfaces for the member check
 	// (vrf.Manager.MembersWithoutAC); l2Ports lists the ports that carry
 	// an L2 headend circuit, which a create refuses to enslave into a
@@ -147,6 +152,12 @@ type VrfServer struct {
 	// savePolicy keeps the policy VrfSetPolicy sets in the state file; nil
 	// saves nothing (SetPolicyStore).
 	savePolicy func(vrf.Policy) error
+}
+
+// SetReplayRequest installs what asks the loc-rib replayer for a replay; it
+// must not block.
+func (s *VrfServer) SetReplayRequest(request func([]bgp.Family)) {
+	s.requestReplay = request
 }
 
 // SetPolicyStore installs what saves the policy VrfSetPolicy sets. It writes
@@ -699,8 +710,9 @@ func (s *VrfServer) VrfBridgeAttach(
 // VrfBridgeDetach removes the L2 facet: it deletes the kernel bridge (refusing
 // while a SID other than the exporter's own lifecycle SIDs references it, or
 // while a port added at runtime is still enslaved to it),
-// unregisters the FDB watcher, disables EVPN auto-advertise for the bd, and
-// clears the facet. Ordering keeps a failed device delete fully retryable —
+// unregisters the FDB watcher, disables EVPN auto-advertise for the bd,
+// clears the facet, and asks for a replay of the EVPN loc-rib so the
+// received routes installed into the bd are removed. Ordering keeps a failed device delete fully retryable —
 // the watcher stays registered and EVPN stays enabled until the delete
 // actually succeeded (the old bridge path unregistered the watcher first and
 // left the bridge unwatched on failure).
@@ -749,6 +761,16 @@ func (s *VrfServer) VrfBridgeDetach(
 		s.evpn.Disable(v.Bridge.BdID)
 	}
 	s.mgr.RemoveBridge(vrfName)
+	// Receive side: the routes installed into the bridge domain resolved
+	// through this facet. The import filter is unchanged, so nothing else
+	// re-evaluates them; the replay finds them without this bridge domain
+	// and removes their FDB entries, unicast and flood peers and aliasing
+	// groups, which the operator's flushes leave alone.
+	if s.requestReplay != nil {
+		if b, bound := s.bindings.Get(vrfName); bound && len(importRTsForFamily(b, bgp.FamilyEVPN)) > 0 {
+			s.requestReplay([]bgp.Family{bgp.FamilyEVPN})
+		}
+	}
 	return connect.NewResponse(&v1.VrfBridgeDetachResponse{}), nil
 }
 
