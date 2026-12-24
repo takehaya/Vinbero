@@ -63,7 +63,7 @@ echo "=========================================="
 print_info "Starting Vinbero on $ns_router2..."
 start_vinbero "$ns_router2" "${VINBERO_CONFIG}" "/tmp/vinbero_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router2" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router2" "127.0.0.1:8082"
 
 print_info "Registering SID functions..."
 ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8082 \

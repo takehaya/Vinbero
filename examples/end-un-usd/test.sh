@@ -42,7 +42,7 @@ echo ""
 print_info "Starting Vinbero on $ns_router3..."
 start_vinbero "$ns_router3" "${VINBERO_CONFIG}" "/tmp/vinbero_end_un_usd_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8094" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8094"
 
 print_info "Registering the uN SID with the USD flavor..."
 ip netns exec "$ns_router3" ${VINBERO_BIN} -s http://127.0.0.1:8094 \

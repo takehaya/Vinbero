@@ -63,7 +63,7 @@ echo "=========================================="
 print_info "Starting Vinbero on $ns_router2..."
 start_vinbero "$ns_router2" "${VINBERO_CONFIG}" "/tmp/vinbero_end_x_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router2" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router2" "127.0.0.1:8082"
 
 print_info "Registering SID functions with End.X..."
 # Forward path: End.X with nexthop to router3 (fc00:23::1)

@@ -51,8 +51,8 @@ start_vinbero "$ns_router2" "${SCRIPT_DIR}/vinbero_router2.yaml" "/tmp/vinbero_e
 VINBERO_PID_R2=$VINBERO_LAST_PID
 start_vinbero "$ns_router3" "${SCRIPT_DIR}/vinbero_router3.yaml" "/tmp/vinbero_end_t_replace_r3.log"
 VINBERO_PID_R3=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router2" "127.0.0.1:8095" 10
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8096" 10
+wait_vinbero_ready "$ns_router2" "127.0.0.1:8095"
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8096"
 
 print_info "Registering the End.T(REP) / End(REP) C-SIDs (block 48, csid 32)..."
 ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8095 \

@@ -131,7 +131,7 @@ start_mode() {
     cfg=$(BUM_MODE="$mode" bum_mode_config "${SCRIPT_DIR}/vinbero_pe.yaml" "$TMP/pe_${mode}.yaml")
     start_vinbero "$ns_pe" "$cfg" "$PE_LOG"
     VINBERO_PID=$VINBERO_LAST_PID
-    wait_vinbero_ready "$ns_pe" "127.0.0.1:8085" 15
+    wait_vinbero_ready "$ns_pe" "127.0.0.1:8085"
     BUM_EFFECTIVE=$(BUM_MODE="$mode" bum_effective_mode "$PE_LOG")
     print_info "BUM replication runs in mode ${BUM_EFFECTIVE}"
     configure_vinbero

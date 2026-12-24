@@ -101,9 +101,9 @@ VINBERO_PID_PE2=$VINBERO_LAST_PID
 start_vinbero "$NS_PE3" "$(bum_mode_config "${SCRIPT_DIR}/vinbero_pe3.yaml" /tmp/vinbero_dt2m_pe3_bum.yaml)" /tmp/vinbero_dt2m_pe3.log
 VINBERO_PID_PE3=$VINBERO_LAST_PID
 
-wait_vinbero_ready "$NS_PE1" "$BIND_PE1" 10
-wait_vinbero_ready "$NS_PE2" "$BIND_PE2" 10
-wait_vinbero_ready "$NS_PE3" "$BIND_PE3" 10
+wait_vinbero_ready "$NS_PE1" "$BIND_PE1"
+wait_vinbero_ready "$NS_PE2" "$BIND_PE2"
+wait_vinbero_ready "$NS_PE3" "$BIND_PE3"
 BUM_EFFECTIVE=$(bum_effective_mode /tmp/vinbero_dt2m_pe1.log)
 print_info "BUM replication runs in mode ${BUM_EFFECTIVE}"
 
@@ -320,7 +320,7 @@ rm -f "$PE1_PIN_DIR/headend_l2_map"
 start_vinbero "$NS_PE1" "$(bum_mode_config /tmp/vinbero_dt2m_pe1_base.yaml /tmp/vinbero_dt2m_pe1_bum.yaml)" \
     /tmp/vinbero_dt2m_pe1_restart.log
 VINBERO_PID_PE1=$VINBERO_LAST_PID
-wait_vinbero_ready "$NS_PE1" "$BIND_PE1" 15
+wait_vinbero_ready "$NS_PE1" "$BIND_PE1"
 if grep -q "Ethernet Segments restored from the state file" /tmp/vinbero_dt2m_pe1_restart.log &&
     vbctl_pe1 es list | grep -F "$ESI" | grep -qF "$PE2_SRC"; then
     print_success "PE1 restored ES-1 with PE2 as its DF"
