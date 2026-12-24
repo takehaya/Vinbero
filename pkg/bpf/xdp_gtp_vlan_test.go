@@ -3,6 +3,7 @@ package bpf
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"testing"
 )
@@ -130,5 +131,198 @@ func TestXDPProgGTPHeadendTaggedFrames(t *testing.T) {
 				verifyGTPArgsInLastSID(t, out, m.segs, m.off, m.args)
 			})
 		}
+	}
+}
+
+// withSRHPadTLV returns a copy of an untagged SRv6 frame whose SRH carries
+// two 4-byte PadN TLVs (RFC 8754 §2.1.1.2) after its segments, with Hdr Ext
+// Len and the IPv6 Payload Length grown by 8 to match.
+func withSRHPadTLV(pkt []byte) []byte {
+	srh := ethHeaderLen + ipv6HeaderLen
+	end := srh + 8 + 8*int(pkt[srh+1])
+	out := make([]byte, 0, len(pkt)+8)
+	out = append(out, pkt[:end]...)
+	out = append(out, 4, 2, 0, 0, 4, 2, 0, 0) // two PadN, 2 bytes of padding each
+	out = append(out, pkt[end:]...)
+	out[srh+1]++
+	pl := binary.BigEndian.Uint16(out[ethHeaderLen+4:])
+	binary.BigEndian.PutUint16(out[ethHeaderLen+4:], pl+8)
+	return out
+}
+
+// End.M.GTP6.D removes the UDP and GTP-U headers from behind the SRH of a
+// tagged frame, or of one whose SRH carries a TLV, as it does for the plain
+// form: the outer headers move up to the inner packet, which stays as it
+// was. A frame handed to the kernel keeps its tags; a redirected one leaves
+// without them, as from the other endpoints.
+func TestXDPProgEndMGtp6DTaggedFramesAndSRHTLV(t *testing.T) {
+	h := newXDPTestHelper(t)
+	nexthop := net.ParseIP("fd00:ad::2") // adjacencyEnv's resolved neighbour
+	const argsOffset = 8
+	h.createSidFunctionGTP6D("fc00:1::1/128", argsOffset)
+
+	sid := net.ParseIP("fc00:1::1")
+	unrouted := net.ParseIP("fd00:1:300::1")
+	last := net.ParseIP("fc00:3::3")
+	teid := uint32(0xAABBCCDD)
+
+	for _, c := range []struct {
+		name     string
+		rest     []net.IP // segments after the SID, in the order they are visited
+		tlv      bool
+		redirect bool
+		qfi      uint8 // 9 adds the 8-byte PDU Session Container; 0 leaves it out
+	}{
+		{"one SID after", []net.IP{unrouted}, false, false, 9},
+		{"two SIDs after", []net.IP{unrouted, last}, false, false, 9},
+		{"without a PDU Session Container", []net.IP{unrouted, last}, false, false, 0},
+		{"SRH TLV", []net.IP{unrouted}, true, false, 9},
+		{"redirected", []net.IP{nexthop, last}, false, true, 9},
+	} {
+		for _, tc := range gtpTagCases {
+			if c.tlv && tc.l3 != ethHeaderLen {
+				continue
+			}
+			t.Run(c.name+"/"+tc.name, func(t *testing.T) {
+				pkt, err := buildSRv6WithGTPUPayloadSegs(net.ParseIP("fc00::1"), sid, c.rest, teid, c.qfi,
+					net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.tlv {
+					pkt = withSRHPadTLV(pkt)
+				}
+				var nbrMAC net.HardwareAddr
+				if c.redirect {
+					var nh net.IP
+					if nh, nbrMAC = adjacencyEnv(t); !nh.Equal(nexthop) {
+						t.Fatalf("adjacencyEnv next hop %v, want %v", nh, nexthop)
+					}
+				}
+				in := tc.tag(pkt)
+				ret, out := h.run(in)
+
+				l3 := tc.l3
+				if c.redirect {
+					if ret != XDP_REDIRECT {
+						t.Fatalf("expected XDP_REDIRECT, got %d", ret)
+					}
+					if et := etherTypeOf(out); et != 0x86DD {
+						t.Fatalf("EtherType = %#04x, want 0x86dd (the ingress tags popped)", et)
+					}
+					if dst := net.HardwareAddr(out[0:6]); dst.String() != nbrMAC.String() {
+						t.Errorf("destination MAC = %v, want the neighbour's %v", dst, nbrMAC)
+					}
+					l3 = ethHeaderLen
+				} else {
+					if ret != XDP_PASS {
+						t.Fatalf("expected XDP_PASS for an unrouted next segment, got %d", ret)
+					}
+					if !bytes.Equal(out[:l3], in[:l3]) {
+						t.Fatalf("MACs, tags and EtherType = % x, want % x", out[:l3], in[:l3])
+					}
+				}
+
+				inSRH := tc.l3 + ipv6HeaderLen
+				srhLen := 8 + 8*int(in[inSRH+1])
+				innerOff := l3 + ipv6HeaderLen + srhLen
+				if len(out) != innerOff+gtpInnerLen {
+					t.Fatalf("output is %d bytes, want %d", len(out), innerOff+gtpInnerLen)
+				}
+				if pl := binary.BigEndian.Uint16(out[l3+4:]); int(pl) != srhLen+gtpInnerLen {
+					t.Errorf("Payload Length = %d, want %d", pl, srhLen+gtpInnerLen)
+				}
+				// Everything in the SRH but Next Header and Segments Left is
+				// as received, the TLV included, but for the arguments in
+				// SRH[0].
+				outSRH := l3 + ipv6HeaderLen
+				wantSRH := append([]byte(nil), in[inSRH:inSRH+srhLen]...)
+				wantSRH[0] = 4 // IPv4 inner
+				wantSRH[3] = byte(len(c.rest) - 1)
+				wantSRH[8+argsOffset] = c.qfi << 2
+				binary.BigEndian.PutUint32(wantSRH[8+argsOffset+1:], teid)
+				if got := out[outSRH : outSRH+srhLen]; !bytes.Equal(got, wantSRH) {
+					t.Errorf("SRH = % x\nwant  % x", got, wantSRH)
+				}
+				wantDA := append([]byte(nil), c.rest[0].To16()...)
+				if len(c.rest) == 1 {
+					copy(wantDA, wantSRH[8:24])
+				}
+				if da := out[l3+24 : l3+40]; !bytes.Equal(da, wantDA) {
+					t.Errorf("DA = %x, want %x", da, wantDA)
+				}
+				if got, want := out[innerOff:], in[len(in)-gtpInnerLen:]; !bytes.Equal(got, want) {
+					t.Errorf("inner packet = % x\nwant           % x", got, want)
+				}
+			})
+		}
+	}
+}
+
+// End.M.GTP6.D handles an IPv6 header and SRH of up to 200 bytes together,
+// which fits the scratch buffer behind two tags: a QinQ frame with nine
+// SIDs and 8 bytes of TLVs is the largest, and 8 more bytes of TLVs pass
+// the frame to the kernel untouched.
+func TestXDPProgEndMGtp6DScratchLimit(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const argsOffset = 8
+	h.createSidFunctionGTP6D("fc00:1::1/128", argsOffset)
+
+	sid := net.ParseIP("fc00:1::1")
+	var rest []net.IP // eight SIDs after the endpoint's own
+	for i := 1; i <= 8; i++ {
+		rest = append(rest, net.ParseIP(fmt.Sprintf("fd00:1:300::%d", i)))
+	}
+	qinq := gtpTagCases[2]
+	for _, c := range []struct {
+		name   string
+		tlvs   int // 8-byte TLV blocks added to the SRH
+		accept bool
+	}{
+		{"200 bytes", 1, true},
+		{"208 bytes", 2, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pkt, err := buildSRv6WithGTPUPayloadSegs(net.ParseIP("fc00::1"), sid, rest, 0xAABBCCDD, 9,
+				net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < c.tlvs; i++ {
+				pkt = withSRHPadTLV(pkt)
+			}
+			in := qinq.tag(pkt)
+			srhLen := 8 + 8*int(in[qinq.l3+ipv6HeaderLen+1])
+			if got, want := ipv6HeaderLen+srhLen, 192+8*c.tlvs; got != want {
+				t.Fatalf("IPv6 header and SRH are %d bytes, want %d", got, want)
+			}
+			ret, out := h.run(in)
+			if ret != XDP_PASS {
+				t.Fatalf("expected XDP_PASS for an unrouted next segment, got %d", ret)
+			}
+			if !c.accept {
+				if !bytes.Equal(out, in) {
+					t.Fatalf("frame changed; want it passed to the kernel untouched")
+				}
+				return
+			}
+			innerOff := qinq.l3 + ipv6HeaderLen + srhLen
+			if len(out) != innerOff+gtpInnerLen {
+				t.Fatalf("output is %d bytes, want %d (the UDP and GTP-U headers removed)", len(out), innerOff+gtpInnerLen)
+			}
+			srh := qinq.l3 + ipv6HeaderLen
+			if sl := out[srh+3]; sl != 7 {
+				t.Errorf("Segments Left = %d, want 7", sl)
+			}
+			// SRH[8], the endpoint's own SID, and the TLVs behind it are
+			// the last bytes of the outer headers; they arrive as sent.
+			tail := srh + 8 + 8*16
+			if got, want := out[tail:innerOff], in[tail:innerOff]; !bytes.Equal(got, want) {
+				t.Errorf("own SID and TLVs = % x, want % x", got, want)
+			}
+			if got, want := out[innerOff:], in[len(in)-gtpInnerLen:]; !bytes.Equal(got, want) {
+				t.Errorf("inner packet = % x\nwant           % x", got, want)
+			}
+		})
 	}
 }

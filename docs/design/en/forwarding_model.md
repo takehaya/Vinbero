@@ -126,7 +126,7 @@ When the ingress link receives frames with a VLAN tag (802.1Q, QinQ), Vinbero st
 - Behaviors that rewrite and send the packet (End, End.T, End.AN, End.X, the shift of uN and uA, REPLACE-CSID) remove the tag before redirecting to the egress. The same goes for frames that uA and End.X(REP) hand to tc because they could not resolve the adjacency's neighbour, for SRH insertion by H.Insert and End.B6, and for End.AM's forwarding to the service and the traffic returning from the service.
 - Frames that a rewrite-and-send behavior hands to the kernel after the FIB lookup, for example because there is no route, are handed over with the tag still on. The kernel receives the frame on the ingress VLAN device. Frames after decap and frames handed to tc have no tag.
 - The L3 return circuits from a service process frames with at most one tag. A QinQ frame is handed to the kernel as a frame whose payload type does not match.
-- The headends that remove GTP-U (H.M.GTP4.D, H.M.GTP6.D) remove the tags together with the outer IP, UDP and GTP-U headers, as H.Encaps does; a frame they have transformed and hand to the kernel has no tag either. End.M.GTP6.D does not support tagged frames.
+- The headends that remove GTP-U (H.M.GTP4.D, H.M.GTP6.D) remove the tags together with the outer IP, UDP and GTP-U headers, as H.Encaps does; a frame they have transformed and hand to the kernel has no tag either. End.M.GTP6.D removes the tags before a redirect and hands a frame to the kernel with its tags, as the other behaviors that rewrite and forward the packet do.
 - The L2 headend, which carries whole frames, and Ethernet-type service return circuits are out of scope; they carry the tag as part of the frame.
 
 ## The common default / explicit pattern
