@@ -54,9 +54,18 @@ struct {
 
 // A tc BUM copy carries its request in skb->cb[]: the magic (cb[0]), the BD
 // (cb[1]), the flood slot (cb[2]), the circuit's VLAN as XDP read it (cb[3])
-// and the source AC (cb[4]). The magic reuses BUM_META_MARKER so both XDP
-// meta and TC cb[] use the same sentinel.
+// and the source AC (cb[4]). TC_CB_COPY_MAGIC marks this layout.
+// TC_CB_ENCAP_MAGIC (BUM_META_MARKER) is the layout before the copy device:
+// the copy is on its source AC, and cb[4] is not the request's, but
+// whatever the stack left there. A program of that layout runs until a
+// graceful restart replaces it, so its copies are still taken.
+#define TC_CB_COPY_MAGIC  0x564E4243 // "VNBC"
 #define TC_CB_ENCAP_MAGIC BUM_META_MARKER
+
+static __always_inline bool tc_cb_is_copy(const struct __sk_buff *skb)
+{
+    return skb->cb[0] == TC_CB_COPY_MAGIC || skb->cb[0] == TC_CB_ENCAP_MAGIC;
+}
 
 // A tc BUM copy takes at most this many VLAN tags out of skb->vlan_tci into
 // its inner frame: the circuit's tag and, in a QinQ frame, one inner tag. A
@@ -251,9 +260,15 @@ static __noinline int tc_do_single_pe_encap_impl(
 {
     __u16 vlan_id = (__u16)skb->cb[3];
     // The copy is on the copy device (tc_bum_copy_dev_map) or back on its
-    // source AC. A copy an earlier program made during a graceful restart
-    // has no source AC in cb[4] and is on the AC.
-    __u32 src_if = skb->cb[4] ? skb->cb[4] : skb->ifindex;
+    // source AC, which cb[4] names. A copy an earlier program made
+    // (TC_CB_ENCAP_MAGIC) is on its source AC.
+    // Both fields are loaded before the choice: a choice between the two
+    // ctx offsets followed by one load is refused by the verifier.
+    __u32 src_if = skb->ifindex;
+    __u32 cb_if = skb->cb[4];
+    asm volatile("" : "+r"(cb_if));
+    if (skb->cb[0] == TC_CB_COPY_MAGIC)
+        src_if = cb_if;
     // The source AC's ingress VRF, resolved as the front door did for the
     // frame: the AC with the frame's VLAN.
     __u32 vrf_id;
@@ -367,7 +382,7 @@ __noinline int tc_bum_clone_slot(struct __sk_buff *skb, __u32 bd_id, __u32 index
         }
     }
 
-    skb->cb[0] = TC_CB_ENCAP_MAGIC;
+    skb->cb[0] = TC_CB_COPY_MAGIC;
     skb->cb[2] = index;
     long clone_ret = bpf_clone_redirect(skb, copy_if, BPF_F_INGRESS);
     (void)clone_ret;
