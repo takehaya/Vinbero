@@ -48,3 +48,13 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	ip(t, "route", "del", "10.1.1.255/32", "dev", "rtkind0", "table", "100", "proto", "static", "metric", "100")
 	waitCall(t, sink, "10.1.1.255/32", false)
 }
+
+// Replacing a static route with one of protocol boot, which is not
+// redistributed, sends no RTM_DELROUTE; the prefix is removed all the same.
+func TestRouteWatcherRemovesAPrefixWhoseRouteIsReplaced_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtrepl0")
+	ip(t, "route", "add", "10.61.0.0/24", "dev", "rtrepl0", "table", "100", "proto", "static")
+	waitCall(t, sink, "10.61.0.0/24", true)
+	ip(t, "route", "replace", "10.61.0.0/24", "dev", "rtrepl0", "table", "100", "proto", "boot")
+	waitCall(t, sink, "10.61.0.0/24", false)
+}

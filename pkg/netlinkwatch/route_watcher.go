@@ -1013,21 +1013,37 @@ func (w *RouteWatcher) handleRouteUpdate(u netlink.RouteUpdate) {
 	}
 	switch u.Type {
 	case unix.RTM_NEWROUTE:
-		w.deliverRoute(table, gen, protos, &u.Route)
+		if !w.deliverRoute(table, gen, protos, &u.Route) && u.NlFlags&unix.NLM_F_REPLACE != 0 {
+			w.noteReplaced(table, gen, protos, &u.Route)
+		}
 	case unix.RTM_DELROUTE:
-		w.noteRemoved(table, gen, protos, &u.Route)
+		if prefix, ok := redistributed(protos, &u.Route); ok {
+			w.noteRemoved(table, gen, protos, prefix, &u.Route)
+		}
 	}
 }
 
-// noteRemoved records the prefix and the links of a removed route the
-// table's registration gen redistributes for recheckRemoved. The table may
-// hold another route of the prefix. Prefixes noted under an earlier
-// registration are dropped: their removals would be dropped as well.
-func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
-	prefix, ok := redistributed(protos, r)
-	if !ok {
+// noteReplaced notes for recheckRemoved the prefix of a route that is not
+// redistributed and replaced another route in place (NLM_F_REPLACE), when
+// the prefix is delivered as added: the route it replaced may have been the
+// one redistributed, of another protocol or type, and the kernel sends no
+// RTM_DELROUTE for it.
+func (w *RouteWatcher) noteReplaced(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
+	if r.Dst == nil {
 		return
 	}
+	prefix, ok := fib.IPNetToPrefix(r.Dst)
+	if !ok || !w.Holds(table, prefix) {
+		return
+	}
+	w.noteRemoved(table, gen, protos, prefix, r)
+}
+
+// noteRemoved records prefix and the links of r, a removed route of it, for
+// recheckRemoved, under the table's registration gen. The table may hold
+// another route of the prefix. Prefixes noted under an earlier registration
+// are dropped: their removals would be dropped as well.
+func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, prefix netip.Prefix, r *netlink.Route) {
 	family := unix.AF_INET6
 	if prefix.Addr().Is4() {
 		family = unix.AF_INET
@@ -1061,13 +1077,15 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 // sink, recording its outgoing interface indices (removals go through
 // noteRemoved and recheckRemoved instead). A route checked against a
 // registration that was replaced meanwhile is dropped: the new one may not
-// redistribute its protocol, and would then drop its removal.
-func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
+// redistribute its protocol, and would then drop its removal. It reports
+// whether the route is redistributed.
+func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) bool {
 	prefix, ok := redistributed(protos, r)
 	if !ok {
-		return
+		return false
 	}
 	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
+	return true
 }
 
 // redistributed returns the prefix of a route the table's registration

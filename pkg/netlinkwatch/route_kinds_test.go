@@ -189,3 +189,59 @@ func TestInSkippedPrefix(t *testing.T) {
 		}
 	}
 }
+
+// A route that is not redistributed and replaces the one that was in place
+// (NLM_F_REPLACE, no RTM_DELROUTE) removes the prefix unless another route
+// that is redistributed is left; one added next to it changes nothing.
+func TestRouteReplacedByOneNotRedistributed(t *testing.T) {
+	static := routeKind{proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "10.61.0.0/24"}.route(t)
+	other := static
+	other.Priority = 200
+	boot := routeKind{proto: unix.RTPROT_BOOT, typ: unix.RTN_UNICAST, cidr: "10.61.0.0/24"}.route(t)
+	multicast := routeKind{proto: unix.RTPROT_STATIC, typ: unix.RTN_MULTICAST, cidr: "10.61.0.0/24"}.route(t)
+	prefix := netip.MustParsePrefix("10.61.0.0/24")
+	added, removed := sinkCall{table: 100, prefix: prefix, added: true}, sinkCall{table: 100, prefix: prefix, added: false}
+	for _, tc := range []struct {
+		name    string
+		by      netlink.Route
+		flags   uint16
+		before  []netlink.Route
+		after   []netlink.Route
+		want    []sinkCall
+		recheck bool
+	}{
+		{name: "by another protocol", by: boot, flags: unix.NLM_F_REPLACE, before: []netlink.Route{static}, after: []netlink.Route{boot},
+			want: []sinkCall{added, removed}, recheck: true},
+		{name: "by a multicast route", by: multicast, flags: unix.NLM_F_REPLACE, before: []netlink.Route{static}, after: []netlink.Route{multicast},
+			want: []sinkCall{added, removed}, recheck: true},
+		{name: "with another kept route left", by: boot, flags: unix.NLM_F_REPLACE, before: []netlink.Route{static, other}, after: []netlink.Route{boot, other},
+			want: []sinkCall{added, added}, recheck: true},
+		{name: "added next to it", by: boot, flags: unix.NLM_F_CREATE | unix.NLM_F_APPEND, before: []netlink.Route{static}, after: []netlink.Route{static, boot},
+			want: []sinkCall{added}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &fakeSink{}
+			w := NewRouteWatcher(sink, zap.NewNop())
+			t.Cleanup(w.Stop)
+			table := tc.before
+			w.routeListFamily = func(int, uint32) ([]netlink.Route, error) { return table, nil }
+			if err := w.RegisterTable(100, []string{"connected", "static"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := syncTable(w, 100); err != nil {
+				t.Fatal(err)
+			}
+			table = tc.after
+			w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, NlFlags: tc.flags, Route: tc.by})
+			if got := len(w.removed) > 0; got != tc.recheck {
+				t.Fatalf("recheck noted %v, want %v", got, tc.recheck)
+			}
+			if err := w.recheckRemoved(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(sink.calls, tc.want) {
+				t.Errorf("sink got %v, want %v", sink.calls, tc.want)
+			}
+		})
+	}
+}
