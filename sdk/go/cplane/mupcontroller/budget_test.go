@@ -66,28 +66,43 @@ func TestViewHoldsWhatTheHostDelivers(t *testing.T) {
 	}
 }
 
-// The engine's default work bound does not grow with the View, so the largest
-// View a host can deliver must still fit it: 65,535 sessions and their ISD at
+// The largest View a host can deliver fits the engine's default work bound,
+// both in a WASM instance, whose bound follows the default call timeout of
+// 2 seconds and does not grow with the View, and in a native controller,
+// whose envelope carries no call timeout: 65,535 sessions and their ISD at
 // the input limit of 65,536 paths spend 7 * 65,535 + 4 = 458,749 units and
 // resolve without the input being refused.
 func TestDefaultWorkHoldsTheLargestView(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds 65,536 paths")
 	}
-	input := inputConfig(`,"observe_only":false`)
-	input.MaxPaths = cplane.MaxInputPaths
-	r := &recorder{}
-	c, err := New(input, r, func(cplane.LogLevel, string) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := c.engine.Limits().MaxWork; got != resolve.DefaultMaxWork {
-		t.Fatalf("work bound %d at %d paths, want the default %d", got, cplane.MaxInputPaths, resolve.DefaultMaxWork)
-	}
-	if results := c.Update(replay(sessions(t, cplane.MaxInputPaths-1))); len(results) != 0 {
-		t.Fatalf("results = %+v, want 65,536 paths resolved within the default work", results)
-	}
-	if len(r.sets) == 0 || len(r.sets[len(r.sets)-1].Headends) != cplane.MaxInputPaths-1 {
-		t.Fatalf("declared %d sets, want one with 65,535 headends", len(r.sets))
+	events := replay(sessions(t, cplane.MaxInputPaths-1))
+	for _, tc := range []struct {
+		name    string
+		timeout uint32
+		work    int
+	}{
+		{"wasm", 2000, 1 << 19},
+		{"native", 0, cplane.MaxInputPaths * resolve.WorkPerPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := inputConfig(`,"observe_only":false`)
+			input.MaxPaths = cplane.MaxInputPaths
+			input.CallTimeoutMs = tc.timeout
+			r := &recorder{}
+			c, err := New(input, r, func(cplane.LogLevel, string) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.engine.Limits().MaxWork; got != tc.work {
+				t.Fatalf("work bound %d at %d paths, want %d", got, cplane.MaxInputPaths, tc.work)
+			}
+			if results := c.Update(events); len(results) != 0 {
+				t.Fatalf("results = %+v, want 65,536 paths resolved within the default work", results)
+			}
+			if len(r.sets) == 0 || len(r.sets[len(r.sets)-1].Headends) != cplane.MaxInputPaths-1 {
+				t.Fatalf("declared %d sets, want one with 65,535 headends", len(r.sets))
+			}
+		})
 	}
 }

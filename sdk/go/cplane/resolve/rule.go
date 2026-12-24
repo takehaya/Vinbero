@@ -263,22 +263,44 @@ type Issue struct {
 	Key                cplane.BGPPathKey
 }
 
-// Limits bound an Engine. Zero MaxWork takes DefaultMaxWork, whatever the
-// number of paths the View may hold.
+// Limits bound an Engine. A zero MaxWork is sized from the host's call
+// timeout when the configure envelope carries one, WorkPerCallSecond for each
+// second of it. Without a call timeout, from a host that does not send one or
+// for a native controller, it takes WorkPerPath for each path the View may
+// hold, and never less than DefaultMaxWork.
 type Limits struct{ MaxRules, MaxWork, MaxIssues int }
 
-// DefaultMaxWork bounds one evaluation of an Engine whose limits are not
-// given. A unit is one selected path, one probed index bucket, one candidate
-// match, or one supporting path copied into a result. The bound does not grow
-// with the View, because the host stops a call that runs past its call
-// timeout (2 seconds by default) however large the View is. In a WASM guest
-// 2^19 units take roughly half of the default timeout, which leaves the rest
-// to the controller's own work for each path, so an evaluation that needs more
-// is reported as incomplete input rather than stopped. The units estimate
-// time and are no deadline: a slower host or a shorter timeout can still stop
-// the call first, and a plugin whose host allows longer calls can state a
-// larger MaxWork.
-const DefaultMaxWork = 1 << 19
+// Defaults for an Engine whose limits are not given. A unit is one selected
+// path, one probed index bucket, one candidate match, or one supporting path
+// copied into a result.
+//
+// The host stops a call into a WASM instance that runs past its call timeout
+// however many paths the View holds, so there the bound follows the timeout:
+// in a WASM guest WorkPerCallSecond units take roughly half a second, which
+// leaves the other half to the controller's own work for each path, and an
+// evaluation that needs more is reported as incomplete input rather than
+// stopped. The default timeout of 2 seconds gives 2^19 units. The units
+// estimate time and are no deadline: a slower or busier host can still stop
+// the call first. A native controller spends far less time on a unit and gets
+// no call timeout in its envelope, so it keeps the bound that grows with the
+// View.
+const (
+	DefaultMaxWork    = 1 << 20
+	WorkPerPath       = DefaultMaxWork / routes.DefaultMaxPaths
+	WorkPerCallSecond = 1 << 18
+)
+
+// maxTimeoutWork keeps a bound sized from a long call timeout within an int
+// of 32 bits.
+const maxTimeoutWork = 1<<31 - 1
+
+// defaultWork is the work bound of an Engine whose MaxWork is not given.
+func defaultWork(v *routes.View) int {
+	if ms := v.CallTimeoutMs(); ms != 0 {
+		return int(min(uint64(ms)*WorkPerCallSecond/1000, maxTimeoutWork))
+	}
+	return max(DefaultMaxWork, v.Limits().MaxPaths*WorkPerPath)
+}
 
 type Status struct {
 	Ready    bool
@@ -323,7 +345,7 @@ func NewEngine(v *routes.View, limits Limits) (*Engine, error) {
 		limits.MaxRules = 16
 	}
 	if limits.MaxWork == 0 {
-		limits.MaxWork = DefaultMaxWork
+		limits.MaxWork = defaultWork(v)
 	}
 	if limits.MaxIssues == 0 {
 		limits.MaxIssues = 128

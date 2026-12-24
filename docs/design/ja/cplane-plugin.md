@@ -1217,9 +1217,13 @@ context の grant の `route_targets` は、binding の RT と[同じ形](srv6_b
 
 SDK の `routes.View` は、制限を指定しないと envelope の `max_paths` に合わせて保持する
 path の数と byte 数 (1 path あたり 2 KiB、最小 8 MiB) を決めます。`resolve.Engine` の
-評価の work は `max_paths` によらず 2^19 単位のままです。host の call timeout も path の数で
-延びないからで、それより多くを要する評価は入力が不完全だと報告します。MUP と EVPN の
-controller はこの既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
+評価の work は `max_paths` ではなく、host が WASM の instance の envelope に入れて送る
+call timeout に従います。host は運ぶ path の数によらず、その timeout で呼び出しを止めるからです。
+timeout 1 秒あたり 2^18 単位で、既定の 2 秒なら 2^19 単位です。それより多くを要する評価は、
+止められる代わりに入力が不完全だと報告し、`call_timeout_ms` を上げると上限も同じ割合で上がります。
+native の controller は 1 単位にかかる時間がずっと短いので call timeout を受け取らず、1 path
+あたり 256 単位、最小 2^20 のままです。MUP と EVPN の controller はこの既定を使うので、policy の
+`max_paths` を上げると guest が保持できる経路も増えます。
 WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
 量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
 4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの
@@ -1231,6 +1235,8 @@ local SID の宣言には、plugin が持っている SID の数までも入れ�
 宣言の大きさは許される entry 1 件あたり 512 byte (wire の大きさ) までで、16 MiB を下回りません。
 envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
 既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
+envelope の call timeout がないとき、つまり古い host や、それを知らない SDK で作った guest では、
+work は 1 path あたり 256 単位、最小 2^20 のままです。
 memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
 trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 
