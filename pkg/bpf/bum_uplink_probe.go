@@ -14,6 +14,11 @@ import (
 // ret, vrf_id (bum_egress.c).
 const uplinkProbeIOLen = IPv6AddrLen + IPv6AddrLen + 4 + 4 + 4
 
+// ErrUplinkProbe marks an UplinkResolver error that says nothing about the
+// route: the lookup did not run. It fails the BD's build (the tc path takes
+// its BUM, and the build is retried) instead of leaving the peer out.
+var ErrUplinkProbe = errors.New("the uplink probe did not run")
+
 // ProbeUplinkResolver resolves a peer's uplink by running prog
 // (bum_uplink_probe) through BPF_PROG_TEST_RUN. The program makes the same
 // bpf_fib_lookup call as the data plane, with the same arguments, in this
@@ -25,11 +30,6 @@ const uplinkProbeIOLen = IPv6AddrLen + IPv6AddrLen + 4 + 4 + 4
 //
 // BPF_FIB_LKUP_RET_NO_NEIGH still resolves: the uplink is known and the
 // control plane makes its next hop a managed neighbour.
-// ErrUplinkProbe marks an UplinkResolver error that says nothing about the
-// route: the lookup did not run. It fails the BD's build (the tc path takes
-// its BUM, and the build is retried) instead of leaving the peer out.
-var ErrUplinkProbe = errors.New("the uplink probe did not run")
-
 func ProbeUplinkResolver(prog *ebpf.Program) UplinkResolver {
 	return func(q UplinkQuery) (BumUplink, error) {
 		if prog == nil {
