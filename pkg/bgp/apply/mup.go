@@ -641,7 +641,7 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	a.adoptRetainedMUPT1STLocked(vrfID, r.Prefix, owner)
 	// The entry is this session's again: an earlier failed removal of the
 	// same key must not delete it later.
-	delete(a.mupT1STStale, mupT1STEntry{vrf: vrfID, prefix: r.Prefix, owner: owner})
+	delete(a.mupT1STStale, mupT1STEntry{vrf: vrfID, prefix: slot.prefix, owner: owner})
 	if st.installedSID != "" && st.headendVRF != vrfID {
 		// The session moved to another VRF: the new entry is in place, so
 		// the old one goes. A failed removal is retried by the tracked pass.
@@ -823,10 +823,13 @@ type mupT1STEntry struct {
 // removeMUPT1STEntry deletes one downlink entry, and records it for the
 // tracked pass when the delete fails. It reports whether it is gone.
 func (a *Applier) removeMUPT1STEntry(e mupT1STEntry) bool {
+	// Recorded on the canonical prefix, as the entry is keyed, so that a
+	// session writing the entry under another spelling cancels the removal.
+	e.prefix = canonicalPrefix(e.prefix)
 	uePrefix, err := netip.ParsePrefix(e.prefix)
 	if err != nil {
 		delete(a.mupT1STStale, e)
-		a.mupSlots.releaseT1ST(mupT1STSlot{vrf: e.vrf, prefix: canonicalPrefix(e.prefix)}, e.owner)
+		a.mupSlots.releaseT1ST(mupT1STSlot{vrf: e.vrf, prefix: e.prefix}, e.owner)
 		return true
 	}
 	_, deleteHeadend := a.mupT1STHeadendFns(uePrefix)
@@ -840,7 +843,7 @@ func (a *Applier) removeMUPT1STEntry(e mupT1STEntry) bool {
 	}
 	delete(a.mupT1STStale, e)
 	a.adoptRetainedMUPT1STLocked(e.vrf, e.prefix, e.owner)
-	a.mupSlots.releaseT1ST(mupT1STSlot{vrf: e.vrf, prefix: canonicalPrefix(e.prefix)}, e.owner)
+	a.mupSlots.releaseT1ST(mupT1STSlot{vrf: e.vrf, prefix: e.prefix}, e.owner)
 	return true
 }
 

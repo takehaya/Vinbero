@@ -549,3 +549,38 @@ func TestApplyMUP_T1ST_GTP4SourceHookKeepsRDOrder(t *testing.T) {
 	}
 	d.noFailure(t)
 }
+
+// canonicalGRFake is mupOwnedUplinkFake with headend entries keyed on the
+// masked prefix, as the headend map does.
+type canonicalGRFake struct {
+	*mupOwnedUplinkFake
+}
+
+func (f canonicalGRFake) CreateHeadendV4In(v uint32, p string, e *bpf.HeadendEntry, owner bpf.OwnerTag) error {
+	return f.mupOwnedUplinkFake.CreateHeadendV4In(v, canonicalPrefix(p), e, owner)
+}
+
+func (f canonicalGRFake) DeleteHeadendV4In(v uint32, p string, owner bpf.OwnerTag) error {
+	return f.mupOwnedUplinkFake.DeleteHeadendV4In(v, canonicalPrefix(p), owner)
+}
+
+// An earlier run's downlink whose sweep failed is written again by its RD's
+// session under another spelling of the prefix: the retried removal must
+// not delete it.
+func TestApplyMUP_T1ST_RetainedEntryRewrittenUnderAnotherSpelling(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	src := netip.MustParseAddr("fd00:1:1::").As16()
+	entry, _ := buildHeadendEntryFrom(src, "fd00:2:2:a::", false)
+	_ = dp.CreateHeadendV4In(0, "10.1.0.128/25", entry, bpf.OwnerBGPMUP(65000, "65100:1"))
+	d := newDupRDApplier(t, canonicalGRFake{dp}, WithGracefulRestart())
+	dp.deleteErr = errors.New("transient")
+	_, _ = d.SweepRetained()
+	d.Apply(mupT1ST("65100:1", "10.1.0.129/25", "203.0.113.5", 0x200, 9, "fd00:2:2:b::"))
+	dp.deleteErr = nil
+	if err := d.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	if _, ok := dp.v4created["10.1.0.128/25"]; !ok {
+		t.Fatal("downlink removed by the retry of the earlier run's sweep")
+	}
+}
