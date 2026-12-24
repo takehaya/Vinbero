@@ -2887,6 +2887,91 @@ func TestXDPProgEndMGtp6DArgsInLastSID(t *testing.T) {
 	}
 }
 
+// TestXDPProgEndMGtp6DPayloadLengthInsideHeaders sends End.M.GTP6.D packets
+// whose IPv6 Payload Length ends inside the SRH, right after the GTP-U
+// header, or inside the inner IP header, while the bytes behind it are all
+// there. Removing the UDP and GTP-U headers would leave a Payload Length
+// that does not cover the SRH and the inner IP header, so the packet is
+// dropped. A Payload Length that covers the inner IPv4 (20) or IPv6 (40)
+// header is accepted and shortened by the UDP and GTP-U headers.
+func TestXDPProgEndMGtp6DPayloadLengthInsideHeaders(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	h.createSidFunctionGTP6D("fc00:1::1/128", 8)
+
+	const qfi = 9 // GTP-U header with a PDU Session Container: 16 bytes
+	const gtpStrip = 8 + 16
+	segs := []net.IP{net.ParseIP("fc00:2::1"), net.ParseIP("fc00:3::3")}
+	srhLen := srhBaseLen + 16*(len(segs)+1)
+	for _, c := range []struct {
+		name       string
+		payloadLen int
+		inner6     bool // the inner packet starts with version 6
+		frame      int  // inner bytes left in the frame; 0 keeps all 60
+		accept     bool
+	}{
+		{"ends inside the SRH", srhLen - 8, false, 0, false},
+		{"ends with the SRH", srhLen, false, 0, false},
+		{"ends with the GTP-U header", srhLen + gtpStrip, false, 0, false},
+		{"one byte of inner packet", srhLen + gtpStrip + 1, false, 0, false},
+		{"19 bytes of an inner IPv4 packet", srhLen + gtpStrip + 19, false, 0, false},
+		{"an IPv4 header of inner packet", srhLen + gtpStrip + 20, false, 0, true},
+		{"20 bytes of an inner IPv6 packet", srhLen + gtpStrip + 20, true, 0, false},
+		{"39 bytes of an inner IPv6 packet", srhLen + gtpStrip + 39, true, 0, false},
+		{"an IPv6 header of inner packet", srhLen + gtpStrip + 40, true, 0, true},
+		// The Payload Length is right, but the frame ends early.
+		{"frame ends 19 bytes into inner IPv4", srhLen + gtpStrip + 60, false, 19, false},
+		{"frame ends with the inner IPv4 header", srhLen + gtpStrip + 20, false, 20, true},
+		{"frame ends 39 bytes into inner IPv6", srhLen + gtpStrip + 60, true, 39, false},
+		{"frame ends with the inner IPv6 header", srhLen + gtpStrip + 40, true, 40, true},
+		{"frame ends 20 bytes before the Payload Length", srhLen + gtpStrip + 60, false, 40, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pkt, err := buildSRv6WithGTPUPayloadSegs(net.ParseIP("fc00::1"), net.ParseIP("fc00:1::1"), segs,
+				0xAABBCCDD, qfi, net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+			if err != nil {
+				t.Fatal(err)
+			}
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], uint16(c.payloadLen))
+			innerOff := ethHeaderLen + ipv6HeaderLen + srhLen + gtpStrip
+			if c.inner6 {
+				pkt[innerOff] = 0x60 // the version nibble is all End.M.GTP6.D reads
+			}
+			if c.frame > 0 {
+				pkt = pkt[:innerOff+c.frame]
+			}
+			before := readStatPackets(t, h)["GTP_DROP"]
+			ret, out := h.run(pkt)
+			if !c.accept {
+				if ret != XDP_DROP {
+					t.Errorf("got action %d, want XDP_DROP; Payload Length out %d",
+						ret, binary.BigEndian.Uint16(out[ethHeaderLen+4:]))
+				}
+				if d := readStatPackets(t, h)["GTP_DROP"] - before; d != 1 {
+					t.Errorf("GTP_DROP rose by %d, want 1", d)
+				}
+				return
+			}
+			if ret != XDP_PASS && ret != XDP_REDIRECT {
+				t.Fatalf("got action %d, want the packet forwarded or passed", ret)
+			}
+			if len(out) != len(pkt)-gtpStrip {
+				t.Fatalf("output is %d bytes, want %d (the UDP and GTP-U headers removed)", len(out), len(pkt)-gtpStrip)
+			}
+			srh := ethHeaderLen + ipv6HeaderLen
+			if pl := int(binary.BigEndian.Uint16(out[ethHeaderLen+4:])); pl != c.payloadLen-gtpStrip {
+				t.Errorf("Payload Length = %d, want %d", pl, c.payloadLen-gtpStrip)
+			}
+			wantNH := byte(4)
+			if c.inner6 {
+				wantNH = 41
+			}
+			if nh, sl := out[srh], out[srh+3]; nh != wantNH || sl != 1 {
+				t.Errorf("SRH Next Header %d, Segments Left %d; want %d, 1", nh, sl, wantNH)
+			}
+		})
+	}
+}
+
 func TestXDPProgEndMGtp6E(t *testing.T) {
 	h := newXDPTestHelper(t)
 

@@ -185,9 +185,9 @@ static __always_inline int process_end_m_gtp6_d(
     if (gtpu_parse(udp_ptr, data_end, &gtp_info) != 0)
         return XDP_PASS;
 
+    void *inner_ptr = (void *)udp_ptr + sizeof(struct udphdr) + gtp_info.hdr_total_len;
     __u8 inner_nexthdr;
-    if (detect_inner_proto((void *)udp_ptr + sizeof(struct udphdr) + gtp_info.hdr_total_len,
-                           data_end, &inner_nexthdr) != 0)
+    if (detect_inner_proto(inner_ptr, data_end, &inner_nexthdr) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     __u16 gtp_strip = sizeof(struct udphdr) + gtp_info.hdr_total_len;
@@ -202,9 +202,15 @@ static __always_inline int process_end_m_gtp6_d(
     if (next_seg + 16 > data_end)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    // Validate payload_len adjustment
+    // The Payload Length must cover the SRH, the UDP + GTP-U headers that
+    // follow it and at least the inner IP header, and the frame must hold
+    // all of it; otherwise the shortened length would end inside the SRH or
+    // leave a truncated inner packet behind it.
+    __u16 inner_min = inner_nexthdr == IPPROTO_IPV6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
     __u16 old_payload = bpf_ntohs(ip6h->payload_len);
-    if (gtp_strip > old_payload)
+    if ((__u32)srh_total_len + gtp_strip + inner_min > old_payload)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    if ((void *)(ip6h + 1) + old_payload > data_end)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Check scratch feasibility BEFORE mutating any headers.

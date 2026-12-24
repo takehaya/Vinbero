@@ -72,7 +72,7 @@ vinbero stats slot reset
 | `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した | SID に設定した `nexthop` への経路と NIC の metadata 対応を確認する |
 | `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID prefix・block 長・VRF 紐付けを確認する |
 | `REPLACE_CSID_DROP` | REPLACE-CSID で aux 設定不正、コンテナ境界超過、未解決 FIB、またはローカル再ディスパッチに失敗した | C-SID 長 (16/32 bit) と SRH コンテナ構成を確認する |
-| `GTP_DROP` | H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E / End.M.GTP6.E で GTP-U 長さ不正、`args_offset` 範囲外、または内側プロトコル異常で破棄した | GTP-U パケット形式と SID/Headend の `args_offset` を確認する |
+| `GTP_DROP` | H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E / End.M.GTP6.E で GTP-U 長さ不正、`args_offset` 範囲外、または内側プロトコル異常で破棄した。End.M.GTP6.D では、GTP-U header を解釈できたうえで、外側 IPv6 の Payload Length が SRH、UDP と GTP-U の header、内側 IPv4 packet の 20 byte（IPv6 なら 40 byte）を覆わないとき、またはフレームがその Payload Length より短いときも破棄する | GTP-U パケット形式、外側 IPv6 の Payload Length、SID/Headend の `args_offset` を確認する |
 | `SERVICE_PROXY_DROP` | End.AS / End.AD / End.AM の往路または復路 (`service_return`) でキャッシュ未学習・プロトコル不一致・aux 不正が発生した (復路の外側 FIB 失敗は `ENCAP_FIB_DROP` / `ENCAP_NO_NEIGH_PASS` に計上される) | `vinbero sid list` の `IFACE_IN` / `OIF` / `INNER` とサービス側 IF の設定を確認する |
 | `L2_HAIRPIN_DROP` | XDP モード BD で学習済み出力ポートが入力ポートと一致したためヘアピン防止で破棄した | `vinbero fdb list` で MAC 学習先インターフェースを確認する |
 
