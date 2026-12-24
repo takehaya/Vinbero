@@ -196,7 +196,8 @@ func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() 
 	m := t.get(mk)
 	defer a.unwatchIfIdle(mk)
 	defer t.tidy(mk)
-	seq, sticky, moves := a.remoteMobility(mk)
+	seq, sticky := a.remoteMobility(mk)
+	moves := !a.localSegment(a.evpn.fdb[holder].esi)
 	if m.duplicate || sticky || seq == math.MaxUint32 {
 		return false
 	}
@@ -324,22 +325,21 @@ func (a *Applier) forgetMobility(mk macDPKey) {
 
 // remoteMobility returns the highest sequence number of the RT2s installed
 // for mk, counting every path of each (one per neighbor, as GoBGP does when
-// it checks the number of a local RT2), whether one of them is sticky, and
-// whether one is from a segment this PE does not attach, so that taking the
-// MAC from it is a move.
-func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool, bool) {
+// it checks the number of a local RT2), and whether one of them is sticky.
+// Whether taking the MAC is a move goes by the RT2 that holds it: one from a
+// segment this PE attaches is not.
+func (a *Applier) remoteMobility(mk macDPKey) (uint32, bool) {
 	var seq uint32
-	sticky, moves := false, false
+	sticky := false
 	for fk := range a.evpn.macContribs[mk] {
 		st := a.evpn.fdb[fk]
 		seq = max(seq, st.seq)
 		sticky = sticky || st.sticky
-		moves = moves || !a.localSegment(st.esi)
 		for _, p := range a.evpn.paths[fk.route()] {
 			seq = max(seq, p.route.MobilitySeq)
 		}
 	}
-	return seq, sticky, moves
+	return seq, sticky
 }
 
 // localSegment reports whether esi is a multi-homed segment this PE attaches.

@@ -3,6 +3,8 @@ package apply
 import (
 	"errors"
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 func retryTracked(a *Applier) {
@@ -85,5 +87,27 @@ func TestEVPNTakeoverDoesNotGoBelowTheLastAdvertised(t *testing.T) {
 	}
 	if got := a.LocalMACSeq(100, hw(t)); got != 10 {
 		t.Errorf("local sequence number = %d, want 10", got)
+	}
+}
+
+// The RT2 of a segment this PE attaches holds the MAC, and another PE's RT2
+// with a lower number is in the ledger. Taking the MAC from the holder is
+// not a move.
+func TestEVPNTakeoverFromALocalSegmentIsNoMoveBesideAnotherRT2(t *testing.T) {
+	esi := [bpf.ESILen]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	a, fh := evpnApplier(t)
+	fh.esis[esi] = &bpf.EsiEntry{LocalAttached: 1}
+	shared := mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 9)
+	shared.ESI = esi
+	applyRT2(a, shared)
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 3))
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
+		t.Fatalf("FDB entry points at peer %d, want the segment's PE", e.PeerIndex)
+	}
+	if !claim(t, a, fh) {
+		t.Fatal("claim refused")
+	}
+	if m := a.evpn.mobility.macs[macDPKey{100, mobilityMAC}]; m == nil || len(m.moves) != 0 {
+		t.Errorf("the takeover from a local segment counted a move: %+v", m)
 	}
 }
