@@ -66,8 +66,9 @@ func (m *Manager) validateBackend(reg *Registration) error {
 }
 
 // envelopeCallTimeoutMs is the call timeout a WASM instance of reg runs
-// under, in whole milliseconds rounded up, as its input envelope states it so
-// the guest can size its work to it. The runtime takes the default for a
+// under, in whole milliseconds and at least one, as its input envelope states
+// it so the guest can size its work to it. It rounds down, as the store does
+// when it saves the timeout, so a restored registration states the same. The runtime takes the default for a
 // timeout that is not positive, and so does this. A native controller gets
 // zero and keeps the guest's bound that grows with its View: a unit of its
 // work costs much less than in WASM, so a bound sized at WASM speed would
@@ -80,10 +81,7 @@ func envelopeCallTimeoutMs(reg Registration) uint32 {
 	if timeout <= 0 {
 		timeout = wasm.DefaultLimits().CallTimeout
 	}
-	ms := int64(timeout / time.Millisecond)
-	if timeout%time.Millisecond != 0 {
-		ms++
-	}
+	ms := max(int64(timeout/time.Millisecond), 1)
 	return uint32(min(ms, math.MaxUint32))
 }
 

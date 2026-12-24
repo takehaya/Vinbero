@@ -1266,7 +1266,7 @@ count (2 KiB per path, at least 8 MiB) to match the envelope's `max_paths`. The 
 not `max_paths`, because the host stops a call at that timeout however many paths it carries:
 2^18 units per second, 2^19 for the default of 2 seconds. An evaluation that needs more reports
 its input incomplete instead of being stopped, and raising `call_timeout_ms` raises the bound in
-proportion. A native controller gets no call timeout, since its units cost much less, and keeps
+proportion, up to 2^31 - 1 units. A native controller gets no call timeout, since its units cost much less, and keeps
 256 units per path, at least 2^20, without counting the supporting paths a result copies. So does
 a guest whose envelope the call timeout alone would take past `max_buffer_bytes`, from which the
 host leaves it out. The MUP and EVPN controllers use these defaults, so raising the policy's

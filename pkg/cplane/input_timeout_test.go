@@ -26,7 +26,7 @@ func TestEnvelopeCallTimeoutMs(t *testing.T) {
 		{"wasm takes the default for a negative timeout", BackendWASM, -time.Second, 2000},
 		{"wasm raised", BackendWASM, 10 * time.Second, 10000},
 		{"wasm lowered", BackendWASM, 500 * time.Millisecond, 500},
-		{"wasm rounds a part of a millisecond up", BackendWASM, 1500 * time.Microsecond, 2},
+		{"wasm rounds a part of a millisecond down, as the store does", BackendWASM, 2*time.Second + 500*time.Microsecond, 2000},
 		{"wasm keeps a timeout below a millisecond", BackendWASM, time.Microsecond, 1},
 		{"wasm clamps a timeout beyond the field", BackendWASM, time.Duration(math.MaxInt64), math.MaxUint32},
 		{"native states none", BackendNative, 0, 0},

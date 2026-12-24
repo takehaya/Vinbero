@@ -1221,7 +1221,7 @@ path の数と byte 数 (1 path あたり 2 KiB、最小 8 MiB) を決めます�
 評価の work は `max_paths` ではなく、host が WASM の instance の envelope に入れて送る
 call timeout に従います。host は運ぶ path の数によらず、その timeout で呼び出しを止めるからです。
 timeout 1 秒あたり 2^18 単位で、既定の 2 秒なら 2^19 単位です。それより多くを要する評価は、
-止められる代わりに入力が不完全だと報告し、`call_timeout_ms` を上げると上限も同じ割合で上がります。
+止められる代わりに入力が不完全だと報告し、`call_timeout_ms` を上げると上限も同じ割合で 2^31 - 1 単位まで上がります。
 native の controller は 1 単位にかかる時間がずっと短いので call timeout を受け取らず、1 path
 あたり 256 単位、最小 2^20 のままで、結果に写す supporting path も数えません。call timeout だけで
 envelope が `max_buffer_bytes` を超えるときは host がそれを入れず、その guest も同じです。MUP と

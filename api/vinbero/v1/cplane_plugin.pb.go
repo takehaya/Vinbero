@@ -2078,8 +2078,8 @@ type PluginInputConfig struct {
 	// keeps from it, so the guest holds what the host is willing to send.
 	// Zero from an older host means the guest's own default.
 	MaxPaths uint32 `protobuf:"varint,5,opt,name=max_paths,json=maxPaths,proto3" json:"max_paths,omitempty"`
-	// How long one call into this WASM instance may run, in milliseconds,
-	// before the host stops the instance: the registration's call timeout,
+	// How long one call into this WASM instance may run, in whole
+	// milliseconds and at least 1, before the host stops the instance: the registration's call timeout,
 	// or its default. A guest sizes the work of one call from it, so that an
 	// evaluation too large for the time is refused instead of stopped. Zero
 	// from an older host, and for a native controller, whose units of work
