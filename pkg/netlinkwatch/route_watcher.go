@@ -266,8 +266,9 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // deleted nexthop object make it remove the prefixes whose route the kernel
 // dropped with them without an RTM_DELROUTE (followUnnotified). These
 // listings read whole tables, so after one, the next waits until four times
-// as long as it took has passed, and handles the events of that time
-// together (listingGate): a removal on a large table can wait that long.
+// as long as it took has passed (at most 10 seconds), and handles the events
+// of that time together (listingGate): a removal on a large table can wait
+// that long.
 func (w *RouteWatcher) Start(ctx context.Context) error {
 	ns, err := netns.Get()
 	if err != nil {
@@ -454,6 +455,32 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 		again = w.resyncOnce(listing)
 		return true
 	}
+	// pass runs the listing pass that is due (listDue) and records its time
+	// in the gate; false means the watcher stops.
+	pass := func() bool {
+		start := time.Now()
+		ok, err := w.listDue(updates, pruneDue)
+		pruneDue = false
+		if !ok {
+			// The resync reads every table, the ones with removed routes
+			// too, and covers the prune.
+			w.removed = nil
+			return resubscribe()
+		}
+		gate.ran(start, time.Now())
+		// A failed listing is retried as a resync, whose removals cover
+		// the prune, as one already waiting does.
+		if err != nil && again == nil {
+			again = listing.Result(err)
+		}
+		return true
+	}
+	// passFirst runs the pass that is due, whatever the gate says, before a
+	// listing the gate does not hold: a resync delivers removals in no
+	// particular order, and a resubscription can take long.
+	passFirst := func() bool {
+		return (!pruneDue && len(w.removed) == 0) || pass()
+	}
 	for {
 		select {
 		case <-quit:
@@ -461,12 +488,18 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			go drain(updates)
 			return
 		case <-again:
+			if !passFirst() {
+				return
+			}
 			again = w.resyncOnce(listing)
 		case <-w.syncKick:
 			// A failed listing is retried as a resync, which lists every
 			// table with its adds. One already waiting covers this table
 			// too: it keeps its time, so failures that keep coming do not
 			// put it off.
+			if !passFirst() {
+				return
+			}
 			if err := w.syncRequested(); err != nil && again == nil {
 				again = listing.Result(err)
 			}
@@ -476,33 +509,15 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			gate.fired()
 		case update, ok := <-updates:
 			if !ok {
-				if !resubscribe() {
+				if !passFirst() || !resubscribe() {
 					return
 				}
 				continue
 			}
 			w.handleRouteUpdate(update)
 		}
-		if (!pruneDue && len(w.removed) == 0) || !gate.ready(time.Now()) {
-			continue
-		}
-		start := time.Now()
-		ok, err := w.listDue(updates, pruneDue)
-		pruneDue = false
-		if !ok {
-			// The resync reads every table, the ones with removed routes
-			// too, and covers the prune.
-			w.removed = nil
-			if !resubscribe() {
-				return
-			}
-			continue
-		}
-		gate.ran(start, time.Now())
-		// A failed listing is retried as a resync, whose removals cover
-		// the prune, as one already waiting does.
-		if err != nil && again == nil {
-			again = listing.Result(err)
+		if (pruneDue || len(w.removed) > 0) && gate.ready(time.Now()) && !pass() {
+			return
 		}
 	}
 }

@@ -18,7 +18,8 @@ import (
 // connected) in the test's network namespace with one dummy port up, and
 // returns the port and the sink once the prunes its subscriptions start with
 // are over, so a removal the test sees comes from the events it causes. The
-// second prunes come after 100 ms, and none on a timer.
+// second prunes come after 100 ms, and none on a timer. Its passes do not
+// wait for each other (listingGate), so marker orders them as it says.
 func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	t.Helper()
 	inTestNetns(t)
@@ -34,7 +35,7 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
-	w.settleDelay, w.pruneEvery = 100*time.Millisecond, 0
+	w.settleDelay, w.pruneEvery, w.listSpacing = 100*time.Millisecond, 0, 0
 	pruned := make(chan struct{}, 64)
 	w.onPruneDone = func() {
 		select {

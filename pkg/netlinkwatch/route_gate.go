@@ -4,8 +4,9 @@ import "time"
 
 const (
 	// defaultListSpacing is how many times as long as the last listing pass
-	// started by events the next one waits after it: such passes take at
-	// most a fifth of the time of the goroutine that follows the route
+	// started by events the next one waits after it: while a pass takes
+	// less than maxListWait/defaultListSpacing, such passes take at most a
+	// fifth of the time of the goroutine that follows the route
 	// subscription, which keeps reading events meanwhile.
 	defaultListSpacing = 4
 	// maxListWait bounds that wait, so one pass the host held up does not
@@ -19,8 +20,11 @@ const (
 // rate: after a pass that took d, the next one waits until spacing*d (at
 // most maxListWait) has passed, and the removals and prunes asked for
 // meanwhile are listed together then. A small table, whose listing takes
-// microseconds, sees no delay that matters. Only the goroutine that follows
-// the route subscription uses it.
+// microseconds, sees no delay that matters. A second prune (pruneLater)
+// whose timer fires while a pass waits is done by that pass. A pass that is
+// due runs at once, whatever the gate says, before a listing the gate does
+// not hold (follow). Only the goroutine that follows the route subscription
+// uses it.
 type listingGate struct {
 	spacing int
 	next    time.Time // the earliest start of the next pass

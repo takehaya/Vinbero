@@ -3,8 +3,10 @@ package netlinkwatch
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -72,7 +74,8 @@ func TestRemovalsListTheTableAtMostAShareOfTheTime(t *testing.T) {
 	var busy time.Duration
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
-	(&fakeLinkSubs{}).install(w)
+	lsubs := &fakeLinkSubs{}
+	lsubs.install(w)
 	w.linkSubscribe = nil
 	rsubs := &fakeRouteSubs{}
 	w.subscribe = rsubs.subscribe
@@ -96,7 +99,7 @@ func TestRemovalsListTheTableAtMostAShareOfTheTime(t *testing.T) {
 	if err := w.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer w.Stop()
+	defer stopFakes(w, rsubs, lsubs)
 	<-w.Listed()
 	ch, _ := rsubs.last()
 	mu.Lock()
@@ -129,4 +132,118 @@ func TestRemovalsListTheTableAtMostAShareOfTheTime(t *testing.T) {
 	if share > 0.35 {
 		t.Fatalf("listings took %.0f%% of %v", 100*share, wall)
 	}
+}
+
+// gatedWatch starts a watcher of table 100 (static) holding prefixes routes
+// 10.0.i.0/24, whose listings take listCost each, with no link, address or
+// nexthop subscription. del deletes route i from the table and returns its
+// RTM_DELROUTE. After one removal the gate holds the next pass for about
+// eight listings.
+func gatedWatch(t *testing.T, prefixes int, listCost time.Duration, subscribe func(chan<- netlink.RouteUpdate, <-chan struct{}, netlink.RouteSubscribeOptions) error) (w *RouteWatcher, sink *lockedSink, del func(i int) netlink.RouteUpdate) {
+	t.Helper()
+	route := func(i int) netlink.Route {
+		return newRoute(100, unix.RTPROT_STATIC, &net.IPNet{IP: net.IPv4(10, 0, byte(i), 0).To4(), Mask: net.CIDRMask(24, 32)})
+	}
+	var mu sync.Mutex
+	table := map[int]netlink.Route{}
+	for i := range prefixes {
+		table[i] = route(i)
+	}
+	sink = &lockedSink{}
+	w = NewRouteWatcher(sink, zap.NewNop())
+	(&fakeLinkSubs{}).install(w)
+	w.linkSubscribe = nil
+	w.subscribe = subscribe
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		out := make([]netlink.Route, 0, len(table))
+		for _, r := range table {
+			out = append(out, r)
+		}
+		mu.Unlock()
+		time.Sleep(listCost)
+		return out, nil
+	}
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-w.Listed()
+	return w, sink, func(i int) netlink.RouteUpdate {
+		mu.Lock()
+		delete(table, i)
+		mu.Unlock()
+		return netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: route(i)}
+	}
+}
+
+func removalOrder(calls []sinkCall) []netip.Prefix {
+	var out []netip.Prefix
+	for _, c := range calls {
+		if !c.added {
+			out = append(out, c.prefix)
+		}
+	}
+	return out
+}
+
+// Removals the gate holds are delivered, in the order of their events,
+// before a table listing the gate does not hold, which would deliver them in
+// no order (a max_prefixes refill would advertise a prefix already gone).
+func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
+	rsubs := &fakeRouteSubs{}
+	w, sink, del := gatedWatch(t, 32, 100*time.Millisecond, rsubs.subscribe)
+	defer stopFakes(w, rsubs, &fakeLinkSubs{})
+	ch, _ := rsubs.last()
+	ch <- del(31)
+	eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
+	// The gate now holds the next pass for about 800 ms.
+	var want []netip.Prefix
+	for i := 30; i >= 0; i-- {
+		u := del(i)
+		want = append(want, netip.MustParsePrefix(u.Dst.String()))
+		ch <- u
+	}
+	// Let the follow goroutine receive them all before the listing.
+	time.Sleep(20 * time.Millisecond)
+	if got := removalOrder(sink.get()); len(got) != 1 {
+		t.Fatalf("the gate did not hold the removals: %v", got)
+	}
+	if err := w.SyncTable(100); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "every removal", func() bool { return len(removalOrder(sink.get())) >= 32 })
+	if got := removalOrder(sink.get())[1:]; !slices.Equal(got, want) {
+		t.Fatalf("removals delivered in the order %v, want the events' %v", got, want)
+	}
+}
+
+// A removal the gate holds is delivered when the route subscription ends,
+// before the watcher subscribes again, which can take long.
+func TestARemovalTheGateHoldsIsNotHeldByAResubscription(t *testing.T) {
+	shortResubscribe(t)
+	var mu sync.Mutex
+	var first chan<- netlink.RouteUpdate
+	subscribe := func(ch chan<- netlink.RouteUpdate, _ <-chan struct{}, _ netlink.RouteSubscribeOptions) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if first != nil {
+			return errors.New("no buffer space available")
+		}
+		first = ch
+		return nil
+	}
+	w, sink, del := gatedWatch(t, 2, 100*time.Millisecond, subscribe)
+	defer w.Stop()
+	mu.Lock()
+	ch := first
+	mu.Unlock()
+	ch <- del(1)
+	eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
+	ch <- del(0)
+	time.Sleep(20 * time.Millisecond)
+	close(ch)
+	eventually(t, "the removal held by the gate", func() bool { return len(removalOrder(sink.get())) == 2 })
 }
