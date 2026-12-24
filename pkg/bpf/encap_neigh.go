@@ -322,7 +322,9 @@ func isRejectRouteErr(err error) bool {
 // header up: a tenant AC's encapsulation in the main table directly (the
 // mainTable index, from one dump per pass), the global VRF's through the ip
 // rules (a rule-based route lookup, as a host-originated packet meets them).
-// Both results' next hops are kept.
+// Both results' next hops are kept. Both read routes without their
+// encapsulations (netlinksub), which the netlink library may fail to decode
+// and which say nothing of a next hop.
 type resolver struct {
 	dumpMain func() ([]netlink.Route, error)
 	ruleGet  func(dst net.IP) ([]netlink.Route, error)
@@ -331,11 +333,9 @@ type resolver struct {
 func defaultResolver() resolver {
 	return resolver{
 		dumpMain: func() ([]netlink.Route, error) {
-			return netlinksub.ListTableRoutes(netlink.FAMILY_V6, mainTableID)
+			return netlinksub.ListTableRoutesNoEncap(netlink.FAMILY_V6, mainTableID)
 		},
-		ruleGet: func(dst net.IP) ([]netlink.Route, error) {
-			return netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true})
-		},
+		ruleGet: netlinksub.FIBMatchNoEncap,
 	}
 }
 
@@ -349,18 +349,20 @@ type resolution struct {
 	nhObject bool
 }
 
-// resolve returns the next hops of each destination.
+// resolve returns the next hops of each destination. When the main table
+// cannot be read, the rule lookups still give theirs, and every destination
+// is partial.
 func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 	res := &resolution{targets: make(map[netip.Addr][]NeighTarget, len(dsts)), partial: map[netip.Addr]struct{}{}}
 	if len(dsts) == 0 {
 		return res, nil
 	}
-	routes, err := r.dumpMain()
-	if err != nil {
-		return nil, fmt.Errorf("dump the main table: %w", err)
+	var errs []error
+	routes, dumpErr := r.dumpMain()
+	if dumpErr != nil {
+		errs = append(errs, fmt.Errorf("dump the main table: %w", dumpErr))
 	}
 	main := newMainTable(routes)
-	var errs []error
 	for _, d := range dsts {
 		ip := net.IP(d.AsSlice())
 		var targets []NeighTarget
@@ -371,7 +373,9 @@ func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
 			}
 			targets = mergeTargets(targets, ts)
 		}
-		if rt, ok := main.lookup(d); ok {
+		if dumpErr != nil {
+			res.partial[d] = struct{}{}
+		} else if rt, ok := main.lookup(d); ok {
 			addAll(routeTargets(rt, ip))
 		}
 		rs, err := r.ruleGet(ip)
@@ -884,10 +888,6 @@ func (k *EncapNeighKeeper) pass() error {
 func (k *EncapNeighKeeper) resolveLocked(dsts []netip.Addr, replace bool, relink map[uint32]struct{}) error {
 	k.watchResolving(dsts)
 	res, rerr := k.res.resolve(dsts)
-	if res == nil {
-		k.warnOnce("resolve", "cannot resolve the next hops of encapsulation destinations", rerr)
-		return rerr
-	}
 	if rerr != nil {
 		k.warnOnce("resolve", "cannot resolve the next hop of some encapsulation destinations", rerr)
 	} else {

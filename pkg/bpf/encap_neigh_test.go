@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -380,6 +381,49 @@ func TestEncapNeighKeeperMainAndRuleNexthops(t *testing.T) {
 	}
 	if logs.Len() != 0 {
 		t.Errorf("warnings for a normal configuration: %v", logs.All())
+	}
+}
+
+// A seg6 route with an HMAC TLV in the main table, which the netlink
+// library cannot decode, leaves the other destinations' next hops resolved,
+// and its own next hop too.
+func TestEncapNeighKeeperUndecodableMainRoute(t *testing.T) {
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("needs iproute2 for the HMAC key")
+	}
+	h := newXDPTestHelper(t)
+	e := newEncapNeighEnv(t)
+	// Run on this locked thread, so in the test's namespace.
+	ip := func(stdin, args string) {
+		t.Helper()
+		cmd := exec.Command("ip", strings.Fields(args)...)
+		cmd.Stdin = strings.NewReader(stdin)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("ip %v: %v: %s", args, err, out)
+		}
+	}
+	ip("secret\n", "sr hmac set 7 sha256")
+	ip("", fmt.Sprintf("-6 route add fc00:e01::/32 encap seg6 mode encap segs fc00::1 hmac 7 via %s dev eneigh-up", e.gw2))
+	if _, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: mainTableID}, netlink.RT_FILTER_TABLE); err == nil {
+		t.Skip("the netlink library decodes a seg6 HMAC route now")
+	}
+	src, _ := ParseIPv6("fc00:e01::1")
+	for i, sid := range []string{"fc00:e00::1", "fc00:e01::1"} {
+		segs, n, _ := ParseSegments([]string{sid})
+		h.createHeadendEntry(fmt.Sprintf("10.9%d.0.0/24", i), src, [16]byte{}, segs, n, true)
+	}
+	k := NewEncapNeighKeeper(h.mapOps, zap.NewNop())
+	targets, err := k.Sweep()
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	var ips []string
+	for _, tg := range targets {
+		ips = append(ips, tg.IP.String())
+	}
+	slices.Sort(ips)
+	if !slices.Equal(ips, []string{e.gw1.String(), e.gw2.String()}) {
+		t.Errorf("next hops = %v, want %s (plain route) and %s (HMAC route)", ips, e.gw1, e.gw2)
 	}
 }
 
@@ -1138,5 +1182,41 @@ func TestEncapNeighKeeperKeepsNexthopsOfAFailedLookup(t *testing.T) {
 	}
 	if got, want := keys(), []string{"2/fe80::1", "3/fe80::8"}; !slices.Equal(got, want) {
 		t.Errorf("after the route became a nexthop object: next hops = %v, want %v", got, want)
+	}
+}
+
+// A main table that cannot be read leaves the rule lookups: a new
+// destination gets the rule's next hop, and a known one keeps the main
+// table's besides.
+func TestEncapNeighKeeperMainTableUnreadable(t *testing.T) {
+	a, b := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
+	walk := []netip.Addr{a}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	k.res.dumpMain = func() ([]netlink.Route, error) { return nil, unix.ENOBUFS }
+	k.res.ruleGet = func(net.IP) ([]netlink.Route, error) {
+		return []netlink.Route{route("fc00::/16", "fe80::9", 3)}, nil
+	}
+	k.Notify([]netip.Addr{b})
+	k.setFlag(true, false)
+	if err := k.pass(); err == nil {
+		t.Error("a pass that could not read the main table reports no error")
+	}
+	for d, want := range map[netip.Addr][]string{a: {"2/fe80::1", "3/fe80::9"}, b: {"3/fe80::9"}} {
+		var got []string
+		for _, tg := range k.dests[d] {
+			got = append(got, tg.key())
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: next hops %v, want %v", d, got, want)
+		}
+	}
+	if _, ok := nt.entries["3/fe80::9"]; !ok {
+		t.Error("the rule's next hop was not made managed")
 	}
 }
