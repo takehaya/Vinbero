@@ -698,13 +698,16 @@ func closeSilentConns(srv *http.Server, afterFunc func(time.Duration, func()) *t
 	var silent sync.Map // net.Conn to the *time.Timer that closes it
 	return func(c net.Conn, state http.ConnState) {
 		if state == http.StateNew {
-			silent.Store(c, afterFunc(srv.ReadHeaderTimeout, func() {
+			timer := afterFunc(math.MaxInt64, func() {
 				// Not once the connection left the new state: a timer
 				// that fired as it did is too late to stop.
 				if _, ok := silent.LoadAndDelete(c); ok {
 					_ = c.Close()
 				}
-			}))
+			})
+			// Stored before it is set, so that it finds itself.
+			silent.Store(c, timer)
+			timer.Reset(srv.ReadHeaderTimeout)
 			return
 		}
 		// Headers read, an HTTP/2 preface read, or closed.

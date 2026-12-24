@@ -99,7 +99,7 @@ internal:
   - Prober / Control-plane plugin / スクレイプ状態: `vinbero_prober_enabled`、`vinbero_prober_path_up{group_id,path_index,dst}`、`vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`、`vinbero_prober_path_transitions_total{group_id,path_index,dst}`、`vinbero_prober_path_miss_streak{group_id,path_index,dst}`、`vinbero_cplane_plugin_*`、`vinbero_scrape_success{subsystem}`
   - Go / Process ランタイム: `go_*`、`process_open_fds`、`process_resident_memory_bytes` 等 (`prometheus/client_golang` 標準 Collector)
 
-1 つの RPC の要求の大きさは、圧縮した状態でも展開後でも 16 MiB までです。plugin を登録する `PluginService` だけは 64 MiB までで、`settings.cplane_plugins.limits` の `max_module_bytes` と `max_buffer_bytes` (書かなければ既定値) の合計の 2 倍が 64 MiB を超えるときは、その大きさまで受け付けます。`CplanePluginRegister` の input policy と scope も、この大きさに含みます。超えた要求は `resource_exhausted` で失敗します。独立した entry を多数送る client は、要求を分けてください。1 つの defined set を置き換える `BgpDefinedSetPut` や、まとめて適用する `BatchModifyRouteTargets` は分けられないので、この大きさが上限です。
+1 つの RPC の要求の大きさは、圧縮した状態でも展開後でも 16 MiB までです。plugin を登録する `PluginService` だけは 64 MiB までで、`settings.cplane_plugins.limits` の `max_module_bytes` と `max_buffer_bytes` (書かなければ既定値) の合計の 2 倍が 64 MiB を超えるときは、その大きさまで受け付けます。`CplanePluginRegister` の input policy と scope も、この大きさに含みます。超えた要求は `resource_exhausted` で失敗します。独立した entry を多数送る client は、要求を分けてください。1 つの defined set や policy を置き換える `BgpDefinedSetPut` と `BgpPolicyPut`、まとめて適用する `BatchModifyRouteTargets` は分けられないので、この大きさが上限です。
 
 client が送信を止めた接続は、次の時間で閉じます。`/health` と `/metrics` への接続も同じです。handler の実行時間と、client が応答を読む時間は制限しません。
 
@@ -107,7 +107,7 @@ client が送信を止めた接続は、次の時間で閉じます。`/health` 
 |---|---|
 | 接続してから最初の byte まで、HTTP/1.1 の header の受信 | 10 秒 |
 | 要求の受信 (HTTP/1.1 は header から、HTTP/2 は header の後の body) | 5 分 |
-| 次の要求を待つ接続 | 2 分 |
+| 次の要求を待つ接続 (HTTP/1.1 は次の要求の最初の 4 byte まで) | 2 分 |
 
 HTTP/2 では、header が途中で止まった接続も、ほかに処理中の要求が無くなってから 2 分で閉じます。body の受信が 5 分を超えたときは、その要求だけが失敗し、接続は残ります。
 

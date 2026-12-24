@@ -119,9 +119,9 @@ func TestStalledConnectionsAreClosed(t *testing.T) {
 	}
 }
 
-// A connection that was silent for longer than headers may take is closed, and
-// does not answer a late request with a canceled context.
-func TestLateFirstRequestIsNotCanceled(t *testing.T) {
+// A connection that was silent for longer than headers may take is closed: a
+// late request gets no answer, not one with a canceled context.
+func TestLateFirstRequestGetsNoAnswer(t *testing.T) {
 	addr := startShortTimeouts(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, "context: %v", r.Context().Err())
 	}))
@@ -133,8 +133,8 @@ func TestLateFirstRequestIsNotCanceled(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if answer, _ := io.ReadAll(conn); strings.Contains(string(answer), context.Canceled.Error()) {
-		t.Errorf("answer to a late request: %s", answer)
+	if answer, _ := io.ReadAll(conn); len(answer) != 0 {
+		t.Errorf("answer to a late request: %s, want none", answer)
 	}
 }
 
@@ -218,10 +218,18 @@ func TestSilentTimerFiringLateLeavesConnectionOpen(t *testing.T) {
 // On HTTP/2 a request whose body stops arriving fails alone: the next one
 // runs on the same connection.
 func TestHTTP2BodyTimeoutKeepsConnection(t *testing.T) {
-	addr := startShortTimeouts(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	srv := newHTTPServer(addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, err := io.Copy(io.Discard, r.Body)
 		_, _ = fmt.Fprintf(w, "%v", err)
 	}))
+	srv.ReadTimeout = 500 * time.Millisecond // the idle timeout stays as it is
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
 	client := &http.Client{Transport: &http.Transport{Protocols: protocols}, Timeout: 10 * time.Second}
