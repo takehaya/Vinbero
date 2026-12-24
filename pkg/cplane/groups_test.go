@@ -237,8 +237,8 @@ func TestCompositionRedeclaredAfterInputLossIsReinstalled(t *testing.T) {
 }
 
 // A composition refused at the apply -- here for a key another owner
-// holds -- writes nothing and keeps the store, and the next composition
-// converges from the maps.
+// holds -- writes nothing and keeps the store and its stamp, and the next
+// composition is applied as its difference.
 func TestCompositionRefusedHeadendApplyKeepsTheStore(t *testing.T) {
 	p, f := compositionOps(t)
 	if err := putComposition(p, forwardingComposition(1, [2]byte{1, 1}, [2]byte{2, 2})); err != nil {
@@ -247,6 +247,7 @@ func TestCompositionRefusedHeadendApplyKeepsTheStore(t *testing.T) {
 	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
 		t.Fatal(err)
 	}
+	stamp := p.groups.stamp
 	f.takeWrites()
 	if err := putComposition(p, forwardingComposition(2, [2]byte{1, 1}, [2]byte{5, 5})); err == nil {
 		t.Fatal("a composition claiming another owner's key was applied")
@@ -254,11 +255,14 @@ func TestCompositionRefusedHeadendApplyKeepsTheStore(t *testing.T) {
 	if got := f.takeWrites(); len(got) != 0 {
 		t.Fatalf("refused composition wrote %v", got)
 	}
-	if got := p.groups.groups[""]; got == nil || len(got.headends) != 2 || p.groups.stamp != 0 {
-		t.Fatalf("store after the refusal: %+v stamp %d", got, p.groups.stamp)
+	if got := p.groups.groups[""]; got == nil || len(got.headends) != 2 || p.groups.stamp != stamp || stamp == 0 {
+		t.Fatalf("store after the refusal: %+v stamp %d, was %d", got, p.groups.stamp, stamp)
 	}
 	if err := putComposition(p, forwardingComposition(3, [2]byte{1, 1}, [2]byte{3, 3})); err != nil {
 		t.Fatal(err)
+	}
+	if got := f.takeWrites(); !slices.Equal(got, []string{"delete v4 10.0.0.2/32", "create v4 10.0.0.3/32"}) {
+		t.Errorf("writes after the refusal = %v, want only the difference", got)
 	}
 	if f.owner4["10.0.0.2/32"] != "" || f.owner4["10.0.0.3/32"] != p.owner || f.owner4["10.0.0.5/32"] != bpf.OwnerRPC {
 		t.Errorf("owners after the retry: %v", f.owner4)

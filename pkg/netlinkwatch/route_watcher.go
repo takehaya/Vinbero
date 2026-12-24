@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
@@ -62,32 +63,85 @@ type RouteWatcher struct {
 	// wakes follow for them. Guarded by mu.
 	syncPending map[uint32]struct{}
 	syncKick    chan struct{}
-	// subscribe opens the route event stream; routeList / routeListFamily
-	// list a table (tests replace them).
+	// removed holds, per table, the prefixes an RTM_DELROUTE named since
+	// the last recheckRemoved, under the registration the event was read
+	// under. Only the goroutine that follows the subscription touches it.
+	removed map[uint32]*removedRoutes
+	// listSpacing is how many times as long as the last listing pass that
+	// route, link, address or nexthop events started the next one waits
+	// after it ended (listingGate). Tests set it before Start.
+	listSpacing int
+	// subscribe opens the route event stream; routeEach lists a table, and
+	// routeList / routeListFamily replace it in tests.
 	subscribe       func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, options netlink.RouteSubscribeOptions) error
 	routeList       func(table uint32) ([]netlink.Route, error)
 	routeListFamily func(family int, table uint32) ([]netlink.Route, error)
+	routeEach       func(family int, table uint32, fn func(*netlink.Route)) error
 	// subSt follows the subscription and logs its state changes.
 	subSt *netlinksub.State
-	// linkSubscribe opens the link event stream (tests replace it), and
-	// linkSt follows it. The kernel drops the IPv4 routes of a deleted
-	// device without an RTM_DELROUTE, so a link deletion records the
-	// deleted ifindex in pendingLinks (collapsing to pendingAll on overflow
-	// or reconnect) and signals linkGone; follow then prunes only tables
-	// and families with tracked routes on those links (pruneGone).
-	linkSubscribe func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, options netlink.LinkSubscribeOptions) error
-	linkSt        *netlinksub.State
-	linkGone      chan struct{}
-	pendingMu     sync.Mutex
-	pendingLinks  map[int]struct{}
-	pendingAll    bool
-	onPruneDone   func() // test hook called when a pruneGone pass finishes
+	// linkSubscribe, addrSubscribe and nexthopSubscribe open the link,
+	// address and nexthop event streams (tests replace them, nil leaves one
+	// out), and linkSt, addrSt and nexthopSt follow them. The kernel drops
+	// some routes without an RTM_DELROUTE (followUnnotified), so such an
+	// event records the ifindex of the link whose routes may be gone in
+	// pendingLinks (collapsing to pendingAll when every link may be
+	// concerned, on overflow or on reconnect) and signals linkGone; follow
+	// then prunes only tables and families with tracked routes on those
+	// links (pruneGone).
+	linkSubscribe    func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, options netlink.LinkSubscribeOptions) error
+	addrSubscribe    func(ch chan<- netlink.AddrUpdate, done <-chan struct{}, options netlink.AddrSubscribeOptions) error
+	nexthopSubscribe func(ch chan<- nexthopUpdate, done <-chan struct{}, options subscribeOpts) error
+	linkSt           *netlinksub.State
+	addrSt           *netlinksub.State
+	nexthopSt        *netlinksub.State
+	linkGone         chan struct{}
+	pendingMu        sync.Mutex
+	pendingLinks     map[int]struct{}
+	pendingAll       bool
+	// pendingMode is what the pending prune delivers besides removals:
+	// syncAddMissing for kickReconcileAll, syncAddAll for kickResyncAll.
+	pendingMode syncMode
+	// settleDelay is the wait before the second prune of an event, and
+	// pruneEvery the interval of the prune of every table (0: none; tests
+	// set them before Start). settleArmed are the second prunes settleTimer
+	// runs, settleNext those of the events that came after it was set;
+	// stopped is set by Stop so no timer is set after it. Guarded by
+	// pendingMu.
+	settleDelay time.Duration
+	pruneEvery  time.Duration
+	settleArmed pruneSet
+	settleNext  pruneSet
+	settleTimer *time.Timer
+	stopped     bool
+	onPruneDone func() // test hook called when a pruneGone pass finishes
 	// listed is closed the first time a resync delivered every route of the
 	// watched tables (Listed).
 	listed     chan struct{}
 	listedOnce sync.Once
 	done       chan struct{}
 	wg         sync.WaitGroup
+}
+
+// removedRoutes are the prefixes of one table whose route an RTM_DELROUTE
+// removed, and the links of those routes, waiting for recheckRemoved to read
+// the table.
+type removedRoutes struct {
+	reg      tableReg
+	prefixes map[netip.Prefix]struct{}
+	seq      []netip.Prefix       // the prefix of each removal, in order
+	last     map[netip.Prefix]int // the index in seq of each prefix's last removal
+	oifs     map[int]struct{}
+}
+
+// order returns the prefixes in the order of their last removal.
+func (r *removedRoutes) order() []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(r.last))
+	for i, p := range r.seq {
+		if r.last[p] == i {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // routeSinkEntry is one registered sink and the id its removal is keyed by.
@@ -111,14 +165,22 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		regGen:    make(map[uint32]uint64),
 		syncKick:  make(chan struct{}, 1),
 		subscribe: netlink.RouteSubscribeWithOptions,
+		routeEach: eachTableFamilyRoute,
 		done:      make(chan struct{}),
 
-		linkSubscribe: netlink.LinkSubscribeWithOptions,
-		linkGone:      make(chan struct{}, 1),
-		listed:        make(chan struct{}),
+		linkSubscribe:    netlink.LinkSubscribeWithOptions,
+		addrSubscribe:    netlink.AddrSubscribeWithOptions,
+		nexthopSubscribe: subscribeNexthops,
+		linkGone:         make(chan struct{}, 1),
+		settleDelay:      defaultSettleDelay,
+		pruneEvery:       defaultPruneEvery,
+		listSpacing:      defaultListSpacing,
+		listed:           make(chan struct{}),
 	}
 	w.subSt = netlinksub.New(w.logger, "routes")
 	w.linkSt = netlinksub.New(w.logger, "route watch: links")
+	w.addrSt = netlinksub.New(w.logger, "route watch: addresses")
+	w.nexthopSt = netlinksub.New(w.logger, "route watch: nexthops")
 	if sink != nil {
 		w.nextSinkID++
 		w.sinks = append(w.sinks, routeSinkEntry{id: w.nextSinkID, sink: sink})
@@ -198,9 +260,15 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // follow, so the latest state wins. A subscription that ends (e.g. an ENOBUFS
 // overflow) is subscribed again (netlinksub) and the tables are resynced:
 // their routes are delivered as adds again, and a prefix delivered before
-// whose route is gone now is delivered as removed. A deleted link makes it
-// remove the prefixes whose route the kernel dropped with the device
-// (followLinks).
+// whose route is gone now is delivered as removed. An RTM_DELROUTE removes a
+// prefix only once the table holds no redistributed route for it
+// (recheckRemoved). A link deleted or set down, a deleted IPv4 address and a
+// deleted nexthop object make it remove the prefixes whose route the kernel
+// dropped with them without an RTM_DELROUTE (followUnnotified). These
+// listings read whole tables, so after one, the next waits until four times
+// as long as it took has passed (at most 10 seconds), and handles the events
+// of that time together (listingGate): a removal on a large table can wait
+// that long.
 func (w *RouteWatcher) Start(ctx context.Context) error {
 	ns, err := netns.Get()
 	if err != nil {
@@ -223,79 +291,14 @@ func (w *RouteWatcher) Start(ctx context.Context) error {
 	})
 	w.wg.Go(func() {
 		defer func() { _ = linkNs.Close() }()
-		w.followLinks(ctx, linkNs)
+		w.followUnnotified(ctx, linkNs)
 	})
 	return nil
 }
 
-// followLinks signals linkGone for every link deletion in ns, and once per
-// (re)subscription, so a deletion missed while it was not subscribed is
-// caught too. A subscription that ends is opened again after a wait that
-// grows with each failed attempt (netlinksub).
-func (w *RouteWatcher) followLinks(ctx context.Context, ns netns.NsHandle) {
-	quit := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-w.done:
-		}
-		close(quit)
-	}()
-	restored := false
-	for {
-		updates := make(chan netlink.LinkUpdate, 256)
-		stop := make(chan struct{})
-		err := w.linkSubscribe(updates, stop, netlink.LinkSubscribeOptions{
-			Namespace:         &ns,
-			ReceiveBufferSize: 1 << 20,
-			ErrorCallback:     w.linkSt.OnError,
-		})
-		var d time.Duration
-		if err == nil {
-			if restored {
-				w.linkSt.Restored()
-			}
-			w.kickPruneAll()
-			ended := w.forwardLinkDeletions(quit, updates)
-			close(stop)
-			go drain(updates)
-			if !ended {
-				return
-			}
-			d = w.linkSt.Ended()
-		} else {
-			close(stop)
-			d = w.linkSt.Failed(err)
-		}
-		restored = true
-		if !netlinksub.Wait(quit, d) {
-			return
-		}
-	}
-}
-
-// forwardLinkDeletions signals linkGone for each link deletion until the
-// subscription ends (true) or quit is closed (false). A port leaving a
-// bridge also sends RTM_DELLINK (family AF_BRIDGE) and is not a deletion.
-func (w *RouteWatcher) forwardLinkDeletions(quit <-chan struct{}, updates <-chan netlink.LinkUpdate) bool {
-	for {
-		select {
-		case <-quit:
-			return false
-		case u, ok := <-updates:
-			if !ok {
-				return true
-			}
-			if u.Header.Type == unix.RTM_DELLINK && u.Family != unix.AF_BRIDGE {
-				w.kickPruneLink(deletedLinkIndex(u))
-			}
-		}
-	}
-}
-
-// deletedLinkIndex extracts the deleted interface's ifindex from an
-// RTM_DELLINK event, returning 0 when unavailable (which falls back to a full
-// prune of all watched tables).
+// deletedLinkIndex extracts the interface's ifindex from a link event,
+// returning 0 when unavailable (which falls back to a full prune of all
+// watched tables).
 func deletedLinkIndex(u netlink.LinkUpdate) int {
 	if u.IfInfomsg.Index > 0 {
 		return int(u.IfInfomsg.Index)
@@ -307,13 +310,38 @@ func deletedLinkIndex(u netlink.LinkUpdate) int {
 }
 
 // kickPruneAll asks follow to prune every watched table that holds tracked
-// routes (used on link-subscription connect/reconnect and overflow).
+// routes (used on a subscription's connect/reconnect, overflow, and events
+// that do not name the link).
 func (w *RouteWatcher) kickPruneAll() {
 	w.kickPruneLink(0)
 }
 
-// kickPruneLink records ifindex as deleted (<=0 or overflow collapses to
-// pendingAll) and signals follow to run pruneGone.
+// kickReconcileAll asks follow to prune every watched table and to deliver
+// as added the redistributed prefixes a table holds that are not delivered
+// as added: a prefix a prune removed while its route was there (two dumps
+// that both skipped it) comes back.
+func (w *RouteWatcher) kickReconcileAll() {
+	w.kickPruneAs(syncAddMissing)
+}
+
+// kickResyncAll is kickReconcileAll that delivers as added every
+// redistributed prefix the tables hold, as a resync does, so a sink reviews
+// them all as after a route event.
+func (w *RouteWatcher) kickResyncAll() {
+	w.kickPruneAs(syncAddAll)
+}
+
+// kickPruneAs asks follow to prune every watched table and to deliver at
+// least what mode delivers besides removals.
+func (w *RouteWatcher) kickPruneAs(mode syncMode) {
+	w.pendingMu.Lock()
+	w.pendingMode = max(w.pendingMode, mode)
+	w.pendingMu.Unlock()
+	w.kickPruneLink(0)
+}
+
+// kickPruneLink records ifindex as a link whose routes may be gone (<=0 or
+// overflow collapses to pendingAll) and signals follow to run pruneGone.
 func (w *RouteWatcher) kickPruneLink(ifindex int) {
 	w.pendingMu.Lock()
 	if ifindex <= 0 || w.pendingAll {
@@ -337,11 +365,25 @@ func (w *RouteWatcher) kickPruneLink(ifindex int) {
 }
 
 func (w *RouteWatcher) takePendingLinks() (map[int]struct{}, bool) {
+	p := w.takePending()
+	return p.links, p.all
+}
+
+// pendingPrune is a prune asked for: the links whose routes may be gone (or
+// all), and what it delivers besides removals (kickPruneAs).
+type pendingPrune struct {
+	links map[int]struct{}
+	all   bool
+	mode  syncMode
+}
+
+// takePending takes the prune asked for so far.
+func (w *RouteWatcher) takePending() pendingPrune {
 	w.pendingMu.Lock()
-	links, all := w.pendingLinks, w.pendingAll
-	w.pendingLinks, w.pendingAll = nil, false
-	w.pendingMu.Unlock()
-	return links, all
+	defer w.pendingMu.Unlock()
+	p := pendingPrune{links: w.pendingLinks, all: w.pendingAll, mode: w.pendingMode}
+	w.pendingLinks, w.pendingAll, w.pendingMode = nil, false, syncRemove
+	return p
 }
 
 // subscribeRoutes subscribes to route updates in the calling thread's
@@ -355,7 +397,7 @@ func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struc
 		// A larger socket buffer reduces the chance of an ENOBUFS overflow
 		// during a route-churn burst.
 		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     w.subSt.OnError,
+		ErrorCallback:     w.onRouteSubError,
 	}); err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to route updates: %w", err)
@@ -363,10 +405,25 @@ func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struc
 	return updates, stop, nil
 }
 
+// onRouteSubError is the route subscription's ErrorCallback. Besides
+// recording the error, it has every table read again as a resync reads it,
+// delivering each prefix the table holds as added, and pruned again a
+// settle delay later. The library drops an event it cannot decode (a route
+// with an SRv6 encapsulation that carries an HMAC TLV, for one) and reports
+// it here; that event may have added or removed a redistributed route,
+// which the table dump can read, and a sink reviews the prefixes left as it
+// would on the event (the exporter asks a plugin for its SID again).
+func (w *RouteWatcher) onRouteSubError(err error) {
+	w.subSt.OnError(err)
+	w.kickResyncAll()
+	w.pruneLater(0)
+}
+
 // follow resyncs the tables, then forwards the subscription's updates until
 // the watcher stops. It subscribes again in ns each time the subscription
 // ends and resyncs then, and repeats a resync that failed when its retry
-// fires.
+// fires. The tables that RTM_DELROUTEs removed routes from, and the prunes
+// asked for, are listed when the listing gate lets them (listDue).
 func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-chan netlink.RouteUpdate, stop chan struct{}) {
 	if err := enterNetns(ns); err != nil {
 		w.logger.Warn("route watcher: cannot enter the network namespace it watches; a resync may list another", zap.Error(err))
@@ -381,6 +438,61 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 	}()
 	listing := netlinksub.NewListing(w.logger, "routes")
 	again := w.resyncOnce(listing)
+	gate := listingGate{spacing: w.listSpacing}
+	defer gate.stop()
+	pruneDue := false
+	// resubscribe subscribes again once the subscription ended and resyncs;
+	// false means the watcher stops.
+	resubscribe := func() bool {
+		close(stop)
+		if !w.subSt.Again(quit, func() error {
+			var err error
+			updates, stop, err = w.subscribeRoutes()
+			return err
+		}) {
+			return false
+		}
+		again = w.resyncOnce(listing)
+		return true
+	}
+	// takeSignal takes a prune asked for whose signal is not received yet,
+	// so the pass about to run does it too.
+	takeSignal := func() {
+		select {
+		case <-w.linkGone:
+			pruneDue = true
+		default:
+		}
+	}
+	// pass runs the listing pass that is due (listDue) and records its time
+	// in the gate; false means the watcher stops.
+	pass := func() bool {
+		takeSignal()
+		start := time.Now()
+		ok, err := w.listDue(updates, pruneDue)
+		pruneDue = false
+		if !ok {
+			// The resync reads every table, the ones with removed routes
+			// too, and covers the prune.
+			w.removed = nil
+			return resubscribe()
+		}
+		gate.ran(start, time.Now())
+		// A failed listing is retried as a resync, whose removals cover
+		// the prune, as one already waiting does.
+		if err != nil && again == nil {
+			again = listing.Result(err)
+		}
+		return true
+	}
+	// passFirst runs the pass that is due, whatever the gate says, before a
+	// listing the gate does not hold: a resync delivers removals in no
+	// particular order, and a resubscription can take long. A prune asked
+	// for whose signal is not received yet is due too.
+	passFirst := func() bool {
+		takeSignal()
+		return (!pruneDue && len(w.removed) == 0) || pass()
+	}
 	for {
 		select {
 		case <-quit:
@@ -388,52 +500,68 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			go drain(updates)
 			return
 		case <-again:
+			if !passFirst() {
+				return
+			}
 			again = w.resyncOnce(listing)
 		case <-w.syncKick:
+			// A signal left by a request an earlier listing took asks
+			// for nothing.
+			if !w.syncWaiting() {
+				break
+			}
 			// A failed listing is retried as a resync, which lists every
 			// table with its adds. One already waiting covers this table
 			// too: it keeps its time, so failures that keep coming do not
 			// put it off.
+			if !passFirst() {
+				return
+			}
 			if err := w.syncRequested(); err != nil && again == nil {
 				again = listing.Result(err)
 			}
 		case <-w.linkGone:
-			// Drain already-queued route updates first so an explicit
-			// RTM_DELROUTE that preceded RTM_DELLINK removes the link's
-			// routes before pruneGone decides whether a table dump is needed.
-			if !w.drainBufferedRoutes(updates) {
-				close(stop)
-				if !w.subSt.Again(quit, func() error {
-					var err error
-					updates, stop, err = w.subscribeRoutes()
-					return err
-				}) {
+			pruneDue = true
+		case <-gate.wake:
+			gate.fired()
+		case update, ok := <-updates:
+			if !ok {
+				if !passFirst() || !resubscribe() {
 					return
 				}
-				again = w.resyncOnce(listing)
 				continue
 			}
-			// A failed listing is retried as a resync, whose removals
-			// cover the prune, as one already waiting does.
-			if err := w.pruneGone(); err != nil && again == nil {
-				again = listing.Result(err)
-			}
-		case update, ok := <-updates:
-			if ok {
-				w.handleRouteUpdate(update)
-				continue
-			}
-			close(stop)
-			if !w.subSt.Again(quit, func() error {
-				var err error
-				updates, stop, err = w.subscribeRoutes()
-				return err
-			}) {
-				return
-			}
-			again = w.resyncOnce(listing)
+			w.handleRouteUpdate(update)
+		}
+		if (pruneDue || len(w.removed) > 0) && gate.ready(time.Now()) && !pass() {
+			return
 		}
 	}
+}
+
+// listDue rechecks the tables RTM_DELROUTEs removed routes from
+// (recheckRemoved) and runs the prune asked for when pruneDue. It takes the
+// prunes asked for so far first: one asked for while this pass runs (a
+// second prune whose timer fires) waits for the route updates that come
+// meanwhile, on the next pass. Then it handles the route updates already
+// queued, so a burst of removals (a deleted VRF device, a link whose IPv6
+// routes go) reads each table once, and an explicit RTM_DELROUTE that
+// preceded RTM_DELLINK removes the link's routes before the prune decides
+// whether a table dump is needed. ok is false when the subscription ended
+// meanwhile; nothing was listed then.
+func (w *RouteWatcher) listDue(updates <-chan netlink.RouteUpdate, pruneDue bool) (bool, error) {
+	var pending pendingPrune
+	if pruneDue {
+		pending = w.takePending()
+	}
+	if !w.drainBufferedRoutes(updates) {
+		return false, nil
+	}
+	err := w.recheckRemoved()
+	if pruneDue {
+		err = errors.Join(err, w.prune(pending))
+	}
+	return true, err
 }
 
 // Listed is closed once a resync, the one Start runs or a retry of it, has
@@ -458,21 +586,73 @@ func (w *RouteWatcher) resyncOnce(listing *netlinksub.Listing) <-chan time.Time 
 // before the adds. A table whose listing fails is left as it is, and the
 // error is returned for a retry.
 func (w *RouteWatcher) resync() error {
-	return w.listTables(true, nil, true)
+	return w.listTables(syncAddAll, nil, true)
 }
 
 // pruneGone is resync without the adds: it removes the prefixes whose route
-// is gone and delivers nothing else, for a link deletion (the kernel drops
-// the IPv4 routes of a deleted device without an RTM_DELROUTE). It inspects
-// only tables and address families that hold a tracked route matching the
-// deleted link(s) (or all tables with tracked routes on reconnect/overflow).
+// is gone and delivers nothing else, for the events of followUnnotified (the
+// kernel drops, for example, the IPv4 routes of a device deleted or set down
+// without an RTM_DELROUTE). It inspects only tables and address families
+// that hold a tracked route matching the pending link(s) (or all tables with
+// tracked routes on reconnect/overflow). After kickReconcileAll it lists
+// every table and also delivers as added the prefixes they hold that are not
+// delivered as added.
 func (w *RouteWatcher) pruneGone() error {
-	links, all := w.takePendingLinks()
-	err := w.listTables(false, links, all)
+	return w.prune(w.takePending())
+}
+
+// prune is pruneGone for a prune already taken.
+func (w *RouteWatcher) prune(p pendingPrune) error {
+	err := w.listTables(p.mode, p.links, p.all)
 	if w.onPruneDone != nil {
 		w.onPruneDone()
 	}
 	return err
+}
+
+// recheckRemoved reads each table an RTM_DELROUTE removed a route from, in
+// the family of the removed prefixes, and delivers as removed only the
+// prefixes delivered as added for which the table holds no redistributed
+// route any more. Another route of the prefix (a second metric, a remaining
+// next hop of an IPv6 multipath route) keeps it: the kernel forwards on it,
+// and it sends no event that would add the prefix again. The kernel sends
+// an IPv4 RTM_DELROUTE before it takes the route out of the table, which a
+// dump can read without waiting for it, so a prefix the listing keeps may be
+// kept by the removed route itself: the links of the removed routes are
+// pruned again a settle delay later (pruneLater). A table whose listing
+// fails keeps its prefixes, and the error is returned so a resync, which
+// removes those whose route is gone, follows.
+func (w *RouteWatcher) recheckRemoved() error {
+	removed := w.removed
+	w.removed = nil
+	var errs []error
+	for table, r := range removed {
+		reg := r.reg
+		reg.mode, reg.only, reg.order = syncRecheck, r.prefixes, r.order()
+		if err := w.syncOneTable(table, reg); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !w.holdsAny(table, r.prefixes) {
+			continue
+		}
+		for oif := range r.oifs {
+			w.pruneLater(oif)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// holdsAny reports whether any of prefixes is delivered as added in table.
+func (w *RouteWatcher) holdsAny(table uint32, prefixes map[netip.Prefix]struct{}) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for p := range prefixes {
+		if _, ok := w.added[table][p]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *RouteWatcher) drainBufferedRoutes(updates <-chan netlink.RouteUpdate) bool {
@@ -490,14 +670,26 @@ func (w *RouteWatcher) drainBufferedRoutes(updates <-chan netlink.RouteUpdate) b
 	return true
 }
 
-func (w *RouteWatcher) listTableRoutes(family int, table uint32) ([]netlink.Route, error) {
-	if w.routeListFamily != nil {
-		return w.routeListFamily(family, table)
+// eachTableRoute hands each route of one table and family to fn, from the
+// listing hooks of a test or from a dump (routeEach).
+func (w *RouteWatcher) eachTableRoute(family int, table uint32, fn func(*netlink.Route)) error {
+	var routes []netlink.Route
+	var err error
+	switch {
+	case w.routeListFamily != nil:
+		routes, err = w.routeListFamily(family, table)
+	case w.routeList != nil:
+		routes, err = w.routeList(table)
+	default:
+		return w.routeEach(family, table, fn)
 	}
-	if w.routeList != nil {
-		return w.routeList(table)
+	if err != nil {
+		return err
 	}
-	return listTableFamily(family, table)
+	for i := range routes {
+		fn(&routes[i])
+	}
+	return nil
 }
 
 // pruneFamilyLocked returns the address family to dump for table during a
@@ -573,88 +765,232 @@ func routeOifs(r *netlink.Route) []int {
 	return oifs
 }
 
+// syncMode is what a listing of a table delivers besides the removals.
+type syncMode int
+
+const (
+	syncRemove     syncMode = iota // removals only
+	syncAddMissing                 // and adds of the prefixes not delivered as added
+	syncAddAll                     // and adds of every prefix
+	// syncRecheck is syncRemove for the prefixes of an RTM_DELROUTE (only),
+	// and each of them delivered again as the event left it
+	// (redeliverRechecked), so a sink reviews what it advertises as for any
+	// other route event (the exporter asks a plugin for its SID again).
+	syncRecheck
+)
+
+// tableReg is a listing of one table: its registration (protocols and gen),
+// the family listed, what it delivers, and the prefixes it may remove (nil:
+// any), in the order their removals are delivered.
 type tableReg struct {
 	protos map[int]struct{}
 	gen    uint64
 	family int
+	mode   syncMode
+	only   map[netip.Prefix]struct{}
+	order  []netip.Prefix
 }
 
-// listTables is resync (withAdds) and pruneGone.
-func (w *RouteWatcher) listTables(withAdds bool, deletedLinks map[int]struct{}, all bool) error {
+// listTables is resync (syncAddAll) and pruneGone.
+func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, all bool) error {
 	w.mu.RLock()
 	tables := make(map[uint32]tableReg, len(w.watched))
 	for t, p := range w.watched {
 		fam := unix.AF_UNSPEC
-		if !withAdds {
+		if mode == syncRemove {
 			var needed bool
 			fam, needed = w.pruneFamilyLocked(t, deletedLinks, all)
 			if !needed {
 				continue
 			}
 		}
-		tables[t] = tableReg{protos: p, gen: w.regGen[t], family: fam}
+		tables[t] = tableReg{protos: p, gen: w.regGen[t], family: fam, mode: mode}
 	}
 	w.mu.RUnlock()
 	var errs []error
 	for table, r := range tables {
-		if err := w.syncOneTable(table, r, withAdds); err != nil {
+		if err := w.syncOneTable(table, r); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (w *RouteWatcher) syncOneTable(table uint32, r tableReg, withAdds bool) error {
-	routes, err := w.listTableRoutes(r.family, table)
+// syncOneTable lists one table under the registration r and delivers as
+// removed the prefixes delivered as added (of r.only, when set) that it does
+// not hold, then the adds r.mode asks for. A dump of a table that changes
+// while it is read can skip a route (an IPv4 dump resumes within a trie leaf
+// by position), so a prefix is removed only when a second listing misses it
+// too. The second listing reads both address families: when the first
+// route of a one-family dump does not fit the kernel's first buffer, the
+// dump ends with no route and no error, while a dump of both families
+// fails then. The adds come from the last listing: a route gone by then, or
+// replaced by one of a protocol not redistributed, which sends no event the
+// watcher acts on, is not added.
+func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
+	present, err := w.listPresent(table, r, r.family)
 	if err != nil {
-		return fmt.Errorf("table %d: %w", table, err)
+		return err
 	}
-	present := map[netip.Prefix]map[int]struct{}{}
-	for i := range routes {
-		p, ok := redistributed(r.protos, int(routes[i].Protocol), routes[i].Dst)
-		if !ok || !prefixMatchesFamily(p, r.family) {
-			continue
+	latest := present
+	if w.missingAny(table, r, present) {
+		if latest, err = w.listPresent(table, r, unix.AF_UNSPEC); err != nil {
+			return err
 		}
-		if present[p] == nil {
-			present[p] = map[int]struct{}{}
-		}
-		for _, oif := range routeOifs(&routes[i]) {
-			present[p][oif] = struct{}{}
-		}
+		addPresent(present, latest)
 	}
-	gone := w.reconcileAddedLocked(table, r.gen, r.family, present)
+	gone, untracked := w.reconcileAddedLocked(table, r, present)
+	if r.order != nil {
+		// The order in which the prefixes lost their last route: a prefix
+		// max_prefixes held back that went first does not take the place
+		// another one frees.
+		gone = inOrder(gone, r.order)
+	}
 	for _, p := range gone {
 		w.sendRouteAs(table, r.gen, p, false, nil)
 	}
-	if !withAdds {
-		return nil
-	}
-	for p, oifs := range present {
-		w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+	switch r.mode {
+	case syncAddAll:
+		for p, oifs := range latest {
+			w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+		}
+	case syncAddMissing:
+		for _, p := range untracked {
+			if oifs, ok := latest[p]; ok {
+				w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+			}
+		}
+	case syncRecheck:
+		w.redeliverRechecked(table, r, latest, present, gone)
 	}
 	return nil
 }
 
-// reconcileAddedLocked returns tracked prefixes of family in table missing
-// from present, and refreshes the stored oif sets of surviving prefixes.
-func (w *RouteWatcher) reconcileAddedLocked(table uint32, gen uint64, family int, present map[netip.Prefix]map[int]struct{}) []netip.Prefix {
+// redeliverRechecked delivers each prefix of a recheck (r.order) again as
+// the RTM_DELROUTE that named it left it: as added when the last listing
+// holds it, as removed when no listing does and this recheck did not
+// remove it already (it was removed before). Every route event reached the
+// sinks before the recheck existed, and the exporter asks a plugin for the
+// SID of a claimed VRF again on each. A prefix only the first listing held
+// stays as it is.
+func (w *RouteWatcher) redeliverRechecked(table uint32, r tableReg, latest, present map[netip.Prefix]map[int]struct{}, gone []netip.Prefix) {
+	removedNow := make(map[netip.Prefix]struct{}, len(gone))
+	for _, p := range gone {
+		removedNow[p] = struct{}{}
+	}
+	for _, p := range r.order {
+		if oifs, ok := latest[p]; ok {
+			w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+			continue
+		}
+		_, removed := removedNow[p]
+		if _, ok := present[p]; !ok && !removed {
+			w.sendRouteAs(table, r.gen, p, false, nil)
+		}
+	}
+}
+
+// addPresent adds to dst the prefixes of src, and the links of src to those
+// of dst. It leaves src as it is and shares none of its maps.
+func addPresent(dst, src map[netip.Prefix]map[int]struct{}) {
+	for p, oifs := range src {
+		if dst[p] == nil {
+			dst[p] = maps.Clone(oifs)
+			continue
+		}
+		maps.Copy(dst[p], oifs)
+	}
+}
+
+// listPresent lists the redistributed prefixes of one table and of r's
+// family, each with the outgoing interface indices of its routes, from a
+// dump of family dump.
+func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int) (map[netip.Prefix]map[int]struct{}, error) {
+	present := map[netip.Prefix]map[int]struct{}{}
+	err := w.eachTableRoute(dump, table, func(route *netlink.Route) {
+		p, ok := redistributed(r.protos, int(route.Protocol), route.Dst)
+		if !ok || !prefixMatchesFamily(p, r.family) {
+			return
+		}
+		if present[p] == nil {
+			present[p] = map[int]struct{}{}
+		}
+		for _, oif := range routeOifs(route) {
+			present[p][oif] = struct{}{}
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("table %d: %w", table, err)
+	}
+	return present, nil
+}
+
+// missingAny reports whether table, under the registration r, holds a
+// prefix of r's family delivered as added that present lacks.
+func (w *RouteWatcher) missingAny(table uint32, r tableReg, present map[netip.Prefix]map[int]struct{}) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.regGen[table] != r.gen {
+		return false
+	}
+	for p := range w.added[table] {
+		if _, ok := present[p]; !ok && prefixMatchesFamily(p, r.family) && inOnly(r.only, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// inOrder returns the prefixes of set in the order of order, which holds
+// them all.
+func inOrder(set, order []netip.Prefix) []netip.Prefix {
+	in := make(map[netip.Prefix]struct{}, len(set))
+	for _, p := range set {
+		in[p] = struct{}{}
+	}
+	out := make([]netip.Prefix, 0, len(set))
+	for _, p := range order {
+		if _, ok := in[p]; ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func inOnly(only map[netip.Prefix]struct{}, p netip.Prefix) bool {
+	if only == nil {
+		return true
+	}
+	_, ok := only[p]
+	return ok
+}
+
+// reconcileAddedLocked returns the tracked prefixes of r's family (and of
+// r.only, when set) in table missing from present, and the prefixes of
+// present not tracked, and refreshes the stored oif sets of surviving
+// prefixes.
+func (w *RouteWatcher) reconcileAddedLocked(table uint32, r tableReg, present map[netip.Prefix]map[int]struct{}) (gone, untracked []netip.Prefix) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if cur, watched := w.regGen[table]; !watched || cur != gen {
-		return nil
+	if cur, watched := w.regGen[table]; !watched || cur != r.gen {
+		return nil, nil
 	}
-	var gone []netip.Prefix
 	for p := range w.added[table] {
-		if !prefixMatchesFamily(p, family) {
+		if !prefixMatchesFamily(p, r.family) {
 			continue
 		}
 		if oifs, ok := present[p]; ok {
 			w.added[table][p] = oifs
-		} else {
+		} else if inOnly(r.only, p) {
 			gone = append(gone, p)
 		}
 	}
-	return gone
+	for p := range present {
+		if _, ok := w.added[table][p]; !ok {
+			untracked = append(untracked, p)
+		}
+	}
+	return gone, untracked
 }
 
 func mapKeys(m map[int]struct{}) []int {
@@ -676,27 +1012,61 @@ func (w *RouteWatcher) handleRouteUpdate(u netlink.RouteUpdate) {
 	}
 	switch u.Type {
 	case unix.RTM_NEWROUTE:
-		w.deliverRoute(table, gen, protos, &u.Route, true)
+		w.deliverRoute(table, gen, protos, &u.Route)
 	case unix.RTM_DELROUTE:
-		w.deliverRoute(table, gen, protos, &u.Route, false)
+		w.noteRemoved(table, gen, protos, &u.Route)
 	}
 }
 
-// deliverRoute applies the redistribute protocol allowlist of the table's
-// registration gen to one route and forwards it to every registered sink,
-// recording its outgoing interface indices on adds. A route checked against
-// a registration that was replaced meanwhile is dropped: the new one may not
-// redistribute its protocol, and would then drop its removal.
-func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route, added bool) {
+// noteRemoved records the prefix and the links of a removed route the
+// table's registration gen redistributes for recheckRemoved. The table may
+// hold another route of the prefix. Prefixes noted under an earlier
+// registration are dropped: their removals would be dropped as well.
+func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
 	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
 	if !ok {
 		return
 	}
-	var oifs []int
-	if added {
-		oifs = routeOifs(r)
+	family := unix.AF_INET6
+	if prefix.Addr().Is4() {
+		family = unix.AF_INET
 	}
-	w.sendRouteAs(table, gen, prefix, added, oifs)
+	if w.removed == nil {
+		w.removed = make(map[uint32]*removedRoutes)
+	}
+	e := w.removed[table]
+	if e == nil || e.reg.gen != gen {
+		e = &removedRoutes{
+			reg:      tableReg{protos: protos, gen: gen, family: family},
+			prefixes: map[netip.Prefix]struct{}{},
+			last:     map[netip.Prefix]int{},
+			oifs:     map[int]struct{}{},
+		}
+		w.removed[table] = e
+	}
+	if e.reg.family != family {
+		e.reg.family = unix.AF_UNSPEC
+	}
+	e.prefixes[prefix] = struct{}{}
+	e.last[prefix] = len(e.seq)
+	e.seq = append(e.seq, prefix)
+	for _, oif := range routeOifs(r) {
+		e.oifs[oif] = struct{}{}
+	}
+}
+
+// deliverRoute applies the redistribute protocol allowlist of the table's
+// registration gen to one added route and forwards it to every registered
+// sink, recording its outgoing interface indices (removals go through
+// noteRemoved and recheckRemoved instead). A route checked against a
+// registration that was replaced meanwhile is dropped: the new one may not
+// redistribute its protocol, and would then drop its removal.
+func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
+	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
+	if !ok {
+		return
+	}
+	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
 }
 
 // redistributed returns the prefix of a route the protocol allowlist
@@ -784,6 +1154,13 @@ func (w *RouteWatcher) Stop() {
 		close(w.done)
 	}
 	w.wg.Wait()
+	w.pendingMu.Lock()
+	w.stopped = true
+	if w.settleTimer != nil {
+		w.settleTimer.Stop()
+		w.settleTimer = nil
+	}
+	w.pendingMu.Unlock()
 }
 
 // SyncTable has a table registered after Start listed the way a resync
@@ -816,6 +1193,20 @@ func (w *RouteWatcher) SyncTable(table uint32) error {
 	return nil
 }
 
+// syncWaiting reports whether SyncTable asked for a listing that is not
+// done yet of a table that is still registered, and forgets the requests
+// for tables unregistered since, as syncRequested does.
+func (w *RouteWatcher) syncWaiting() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for t := range w.syncPending {
+		if _, ok := w.watched[t]; !ok {
+			delete(w.syncPending, t)
+		}
+	}
+	return len(w.syncPending) > 0
+}
+
 // syncRequested lists the tables SyncTable asked for that are still
 // registered, and returns the errors of those whose listing failed.
 func (w *RouteWatcher) syncRequested() error {
@@ -823,28 +1214,28 @@ func (w *RouteWatcher) syncRequested() error {
 	tables := make(map[uint32]tableReg, len(w.syncPending))
 	for t := range w.syncPending {
 		if protos, ok := w.watched[t]; ok {
-			tables[t] = tableReg{protos: protos, gen: w.regGen[t], family: unix.AF_UNSPEC}
+			tables[t] = tableReg{protos: protos, gen: w.regGen[t], family: unix.AF_UNSPEC, mode: syncAddAll}
 		}
 	}
 	w.syncPending = nil
 	w.mu.Unlock()
 	var errs []error
 	for table, r := range tables {
-		if err := w.syncOneTable(table, r, true); err != nil {
+		if err := w.syncOneTable(table, r); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// listTableFamily lists the routes of one table and address family. Under
-// NETLINK_GET_STRICT_CHK a single-family dump of a table with no routes in
-// that family returns ENOENT; map that to an empty slice so pruning the last
-// route of a table succeeds.
-func listTableFamily(family int, table uint32) ([]netlink.Route, error) {
-	routes, err := netlinksub.ListTableRoutes(family, table)
+// eachTableFamilyRoute hands each route of one table and address family to
+// fn (dumpTableEach). Under NETLINK_GET_STRICT_CHK a single-family dump of a
+// table with no routes in that family returns ENOENT; map that to no route
+// so pruning the last route of a table succeeds.
+func eachTableFamilyRoute(family int, table uint32, fn func(*netlink.Route)) error {
+	err := dumpTableEach(family, table, true, fn)
 	if family != unix.AF_UNSPEC && errors.Is(err, unix.ENOENT) {
-		return nil, nil
+		return nil
 	}
-	return routes, err
+	return err
 }

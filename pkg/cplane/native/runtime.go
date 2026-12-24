@@ -85,7 +85,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 		}
 		switch cfg.Implementation {
 		case MUPComposition, MUPCompositionObserver:
-			input, decodeErr := cplane.DecodeInputConfig(cfg.ConfigBlob, inputFeatures())
+			input, decodeErr := decodeInput(cfg.ConfigBlob)
 			if decodeErr != nil {
 				return decodeErr
 			}
@@ -95,7 +95,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			}
 			i.controller, err = mupcontroller.New(input, client, h.log)
 		case EVPNIMET:
-			input, decodeErr := cplane.DecodeInputConfig(cfg.ConfigBlob, inputFeatures())
+			input, decodeErr := decodeInput(cfg.ConfigBlob)
 			if decodeErr != nil {
 				return decodeErr
 			}
@@ -123,6 +123,17 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 
 // inputFeatures is what the native host offers a controller decoding the envelope.
 func inputFeatures() uint64 { return wasm.InputFeatureBGPPath | wasm.InputFeatureContexts }
+
+// decodeInput decodes the input envelope of a native controller. The host
+// sends a native controller no call timeout, since a unit of its work costs
+// much less than in WASM; one in the bytes can only come from a configuration
+// passed through without an input policy, and is dropped so the controller
+// keeps the work bound it has without a timeout.
+func decodeInput(blob []byte) (cplane.InputConfig, error) {
+	input, err := cplane.DecodeInputConfig(blob, inputFeatures())
+	input.CallTimeoutMs = 0
+	return input, err
+}
 
 // HandleEvents uses the same event decoder and status encoder as the guest ABI.
 func (i *Instance) HandleEvents(ctx context.Context, batch []byte) (out []byte, err error) {

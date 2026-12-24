@@ -12,7 +12,7 @@ route target を使う family には、明示的な RT の grant が必要です
 unicast の grant には、peer と prefix の両方の制限が必要です。
 1 つの grant の中の制限は AND で組み合わさり、複数の grant は OR で組み合わさります。
 1 つの path が複数の context に属することはありますが、View はその path を 1 回だけ保存します。
-configure の envelope に入るのは、context の名前と family、host が一度に渡す path の最大数、それに operator の元の payload と codec の識別子だけです。
+configure の envelope に入るのは、context の名前と family、host が一度に渡す path の最大数、WASM の instance の call timeout、それに operator の元の payload と codec の識別子だけです。
 guest はその catalog を広げられません。
 
 ```go
@@ -24,7 +24,13 @@ view, err := routes.NewView(input, routes.Limits{})
 host が渡す path は policy の `max_paths` 個まで (既定は 4,096、最大 65,536) で、host はその数を envelope の `InputConfig.MaxPaths` として渡します。
 `routes.Limits` のうち 0 の field はこの数に従います。
 `MaxPaths` は host の数をとり、`MaxBytes` は path 1 つあたり 2 KiB で、8 MiB を下回りません。
-`MaxWork` が 0 の `resolve.NewEngine` も同じように、View が保持しうる path 1 つあたり 256 単位の work を許し、2^20 を下回りません。
+`MaxWork` が 0 の `resolve.NewEngine` は、host が envelope の `InputConfig.CallTimeoutMs` として渡す call timeout から 1 回の評価の work を決めます。`MaxPaths` によらず timeout 1 秒あたり 2^18 単位で、`call_timeout_ms` の既定の 2 秒なら 2^19 単位です。
+1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つ、それに envelope に call timeout があるときは結果に写す supporting path 1 つです。`Contains` の rule は、右側にある prefix 長のうち address と同じ family のものだけを見ます。index を読むのは 1 回の評価の中で address と prefix 長の組ごとに 1 度で、保持する bucket は 2^16 個までです (保持しきれなくなってから初めて現れた address は、見るたびに読みます)。ただし見るたびに 1 単位を数えます。
+host は View の path の数によらず、WASM の instance への呼び出しが `call_timeout_ms` を過ぎると止めます。WASM の guest では 2^18 単位におよそ 0.5 秒かかるので、timeout が許すより多くを要する評価は、止められる代わりに入力が不完全だと報告します。
+`call_timeout_ms` を上げると上限も同じ割合で 2^31 - 1 単位 (およそ 8,192 秒) まで上がり、下げると下がります。
+単位は時間の見積もりで、期限ではありません。遅い host や負荷の高い host では先に呼び出しが止められることがあり、評価の外で controller が行う、path の数とともに増える work は数えません。
+host が call timeout を渡すのは WASM の instance だけです。native の controller では 1 単位にかかる時間がずっと短いので、call timeout を受け取りません。call timeout を送らない host の guest と同じく、View が保持しうる path 1 つあたり 256 単位の work を許し、2^20 を下回りません。写す supporting path も数えないので、host が timeout を送る前に受け入れていたものは今も受け入れます。
+call timeout があるとき、MUP の controller は path 1 つあたり 4 単位を使い、session ごとに、引く bucket 1 つ、照合する候補 1 つ、結果を支える path 1 つにつき 1 単位を足します。ST1 は ISD の prefix 長の種類ごとに bucket を引き、endpoint を含む ISD ごとに照合します。ST2 は bucket を 1 回引き、同じ Direct Segment を持つ DSD ごとに照合します。prefix 長が 1 種類で、照合する候補が 1 つ、それを支える path が 1 つなら、session 1 つは 7 単位で、65,536 path の View も既定の timeout の上限に収まります。
 したがって、policy の `max_paths` を上げると、guest が保持する量も増えます。
 `max_paths` を上げても、WASM の memory の上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が保持できる量の quota は上がりません。
 4,096 を超える session を持つ MUP の controller では、`settings.cplane_plugins.quotas.max_headend_entries` も上げる必要があります。
@@ -32,11 +38,13 @@ host が渡す path は policy の `max_paths` 個まで (既定は 4,096、最�
 headend の集合なら headend の quota、広告と local SID ならそれぞれの quota、composition なら headend と広告の quota を足したものです。
 この上限は 4,096 以上 131,072 以下で、無制限の quota でも、1 回の宣言に入れられるのはこの上限までです。
 宣言の大きさは、許される entry 1 件あたり 512 byte (wire の大きさ) までに制限され、この上限は 16 MiB を下回りません。
-この数を送らない host では、4,096 path、8 MiB、2^20 の work という既定のままです。
+この数を送らない host では、4,096 path と 8 MiB という既定のままです。
 この field より古い SDK でビルドした guest は field を無視し、同じ既定を使い続けます。
 4,096 path より大きい View には、host と guest の両方がこの版である必要があります。
+call timeout の field (2 から 6 byte) だけで envelope が `max_buffer_bytes` を超えるときも、host は call timeout を入れません。以前に収まっていた envelope の登録は、そのまま登録でき、復元できます。その guest は call timeout を送らない host のときの上限を使うので、この上限の近くでは timeout を上げても上限が上がらないことがあります。
+同じように、call timeout を送らない host では work の上限は View に合わせて増えるままで、`CallTimeoutMs` より古い SDK でビルドした guest はこの field を無視してその上限を使い続けます。
 plugin が指定した field はそのまま使います。
-指定しなかった `MaxBytes` や `MaxWork` は、plugin が指定したか host から得たかによらず、有効な `MaxPaths` に合わせて決まります。
+指定しなかった `MaxBytes` は、plugin が指定したか host から得たかによらず、有効な `MaxPaths` に合わせて決まります。指定した `MaxWork` は timeout によらずそのまま使います。
 memory の上限がその path の数に対して小さすぎると、guest は入力が不完全だと報告する代わりに、memory を使い切って trap します。
 trap した guest は再起動され、失敗が繰り返されると止められます。
 このため、2 つは合わせて決めてください。

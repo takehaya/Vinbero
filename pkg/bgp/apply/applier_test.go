@@ -53,16 +53,20 @@ type fakeHeadend struct {
 	putEcmpFailures atomic.Int32
 	// bdPeerFailures does the same for bd_peer writes.
 	bdPeerFailures atomic.Int32
+	// bdPeerUpdateFailures fails the next n in-place updates (UpdateBdPeersOwned) only.
+	bdPeerUpdateFailures atomic.Int32
 
 	fdb           map[fdbKey]*bpf.FdbEntry
 	bdPeers       map[bdPeerKey]*bpf.HeadendEntry
 	bdPeerReverse map[bdPeerKey]bool // writeReverse flag passed per peer
 	// reverse models bd_peer_reverse_map: keyed by {bd, remote PE source}
 	// and shared by every peer of the BD with that source, as in the real
-	// map. reverseWrites counts the writes to it.
-	reverse       map[reverseKey]reverseVal
-	reverseWrites int
-	bdPeerESI     map[bdPeerKey][bpf.ESILen]byte
+	// map. reverseWrites counts the writes to it, and reverseDrained the
+	// entries a peer's removal took with it.
+	reverse        map[reverseKey]reverseVal
+	reverseWrites  int
+	reverseDrained int
+	bdPeerESI      map[bdPeerKey][bpf.ESILen]byte
 	// bdPeerUpdateCalls counts UpdateBdPeersOwned calls per bridge domain.
 	bdPeerUpdateCalls                map[uint16]int
 	bdPeerErr                        error
@@ -162,6 +166,7 @@ func (f *fakeHeadend) DeleteBdPeer(bdID, index uint16) (bool, error) {
 	for k, v := range f.reverse {
 		if k.bdID == bdID && v.index == index {
 			delete(f.reverse, k)
+			f.reverseDrained++
 		}
 	}
 	return true, nil
