@@ -54,8 +54,10 @@ type fakeLinkOps struct {
 	copyDev     int
 	copyCreated bool
 	removed     int
-	// copyOthers counts other programs on the copy device's tc ingress.
+	// copyOthers counts other programs on the copy device's tc ingress;
+	// peerDowns the times its peer was brought down again.
 	copyOthers int
+	peerDowns  int
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -122,6 +124,11 @@ func (f *fakeLinkOps) bumCopyDev() (int, bool, error) {
 
 func (f *fakeLinkOps) bumCopyDevPrograms(ifindex int) (int, error) {
 	return f.open[fmt.Sprintf("tc:%d", ifindex)] + f.copyOthers, nil
+}
+
+func (f *fakeLinkOps) keepBumCopyPeerDown(int) error {
+	f.peerDowns++
+	return nil
 }
 
 func (f *fakeLinkOps) removeBumCopyDev(ifindex int) error {

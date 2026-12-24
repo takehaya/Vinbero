@@ -29,7 +29,7 @@ The `SOURCE` column of `device list` is `config` for devices from `internal.devi
 |---|---|
 | Invalid interface name (empty, over 15 bytes, contains `/`, and so on) / unknown mode | `INVALID_ARGUMENT` |
 | The interface to attach does not exist / the interface to detach exists but is not attached | `NOT_FOUND` |
-| Already attached in a different mode / tried to detach a device in `internal.devices` / tried to attach the copy device | `FAILED_PRECONDITION` |
+| Already attached in a different mode / tried to detach a device in `internal.devices` / tried to attach a device named `vinbero-bum` | `FAILED_PRECONDITION` |
 | The interface to detach is already gone (including when a link deletion event removed the record first) | Success (also removed from the state) |
 | Not attached, but a record remains in the state (writing the state failed on the previous detach, or the attach at restart failed) | Success (the state is rewritten) |
 

@@ -139,6 +139,7 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 	}
 	if u.Header.Type == unix.RTM_NEWLINK {
 		v.bumCopyDevChanged(u.Link)
+		v.bumCopyPeerChanged(u.Link)
 		// A rename or a new hardware address of an interface
 		// with L2 headend circuits.
 		if v.l2 != nil {

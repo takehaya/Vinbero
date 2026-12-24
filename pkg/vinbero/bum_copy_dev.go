@@ -26,9 +26,9 @@ import (
 //
 // vinberod marks the device it makes with an interface alias, and uses only
 // a veth that carries the alias and no XDP program. A device whose tc
-// ingress carries another program as well (a second vinberod in the
-// namespace) is not used, and the device is deleted only when no program is
-// left on it.
+// ingress carries another TCX program as well (a second vinberod in the
+// namespace) is not used, and the device is deleted only when no TCX
+// program is left on it.
 const (
 	bumCopyDevName  = "vinbero-bum"
 	bumCopyPeerName = "vinbero-bum-p"
@@ -122,31 +122,41 @@ func bumCopyDevXDP(l netlink.Link) bool {
 
 // bumCopyPeerDown keeps the copy device's peer down, so the device takes
 // nothing but the copies; a reused device's peer may have been brought up.
+// A peer in another namespace is refused: its ifindex names nothing here.
 func bumCopyPeerDown(l netlink.Link) error {
-	veth, ok := l.(*netlink.Veth)
-	if !ok {
+	if _, ok := l.(*netlink.Veth); !ok {
 		return fmt.Errorf("%s is not a veth", bumCopyDevName)
 	}
-	peer, err := netlink.VethPeerIndex(veth)
-	if err == nil {
-		var p netlink.Link
-		if p, err = netlink.LinkByIndex(peer); err == nil {
-			if p.Attrs().Name != bumCopyPeerName {
-				return fmt.Errorf("the peer of %s is %s, not %s", bumCopyDevName, p.Attrs().Name, bumCopyPeerName)
-			}
-			if p.Attrs().Flags&net.FlagUp == 0 {
-				return nil
-			}
-			err = netlink.LinkSetDown(p)
-		}
+	if l.Attrs().NetNsID >= 0 {
+		return fmt.Errorf("the peer of %s is in another network namespace", bumCopyDevName)
 	}
+	p, err := netlink.LinkByIndex(l.Attrs().ParentIndex)
 	if err != nil {
+		return fmt.Errorf("look up the peer of %s: %w", bumCopyDevName, err)
+	}
+	if p.Attrs().Name != bumCopyPeerName || p.Attrs().ParentIndex != l.Attrs().Index {
+		return fmt.Errorf("the peer of %s is %s, not %s", bumCopyDevName, p.Attrs().Name, bumCopyPeerName)
+	}
+	if p.Attrs().Flags&net.FlagUp == 0 {
+		return nil
+	}
+	if err := netlink.LinkSetDown(p); err != nil {
 		return fmt.Errorf("keep the peer of %s down: %w", bumCopyDevName, err)
 	}
 	return nil
 }
 
-// bumCopyDevPrograms counts the programs on the copy device's tc ingress.
+// keepBumCopyPeerDown brings the copy device's peer down again when
+// something brought it up (device watch).
+func (k kernelLinkOps) keepBumCopyPeerDown(ifindex int) error {
+	l, err := netlink.LinkByIndex(ifindex)
+	if err != nil {
+		return fmt.Errorf("look up %s: %w", bumCopyDevName, err)
+	}
+	return bumCopyPeerDown(l)
+}
+
+// bumCopyDevPrograms counts the TCX programs on the copy device's ingress.
 func (k kernelLinkOps) bumCopyDevPrograms(ifindex int) (int, error) {
 	r, err := link.QueryPrograms(link.QueryOptions{Target: ifindex, Attach: ebpf.AttachTCXIngress})
 	if err != nil {
@@ -166,7 +176,7 @@ func (k kernelLinkOps) removeBumCopyDev(ifindex int) error {
 	if l.Attrs().Name != bumCopyDevName || l.Type() != "veth" || l.Attrs().Alias != bumCopyDevAlias {
 		return nil
 	}
-	// Another vinberod's program still runs on it.
+	// Another vinberod's TCX program still runs on it.
 	if n, err := k.bumCopyDevPrograms(ifindex); err != nil || n > 0 {
 		return err
 	}
@@ -334,34 +344,67 @@ func (v *Vinbero) bumCopyDevDeleted(ifindex int) bool {
 
 // bumCopyDevChanged follows a change of the copy device (device watch): a
 // device brought down or given an XDP program takes no copies, which go
-// back into their AC until it is usable again.
+// back into their AC until it is usable again. An interface that holds the
+// ifindex but is not the copy device (renamed, or deleted and the ifindex
+// taken) is a deletion. The map is written until it holds what the device's
+// state asks for, so a failed write is retried by the next change or sweep.
 func (v *Vinbero) bumCopyDevChanged(l netlink.Link) {
 	v.devMu.Lock()
-	defer v.devMu.Unlock()
 	d := v.bumDev
 	if d == nil || d.ifindex != l.Attrs().Index {
+		v.devMu.Unlock()
 		return
 	}
+	if l.Attrs().Name != bumCopyDevName || l.Attrs().Alias != bumCopyDevAlias {
+		v.devMu.Unlock()
+		v.bumCopyDevDeleted(d.ifindex)
+		return
+	}
+	defer v.devMu.Unlock()
 	unusable := l.Attrs().Flags&net.FlagUp == 0 || bumCopyDevXDP(l)
-	if unusable == d.unusable {
-		return
+	if unusable != d.unusable {
+		d.unusable = unusable
+		if unusable {
+			v.logger.Warn("the copy device is down or carries an XDP program: tc BUM copies are cloned back into "+
+				"their source AC, where under generic XDP the copies of a tagged circuit's frames are dropped "+
+				"by default-deny or taken by the port's untagged circuit", zap.String("copy_device", bumCopyDevName))
+		} else {
+			v.logger.Info("the copy device takes the tc BUM copies again", zap.String("copy_device", bumCopyDevName))
+		}
 	}
-	d.unusable = unusable
 	if d.taken {
 		return // named once taken over
 	}
+	want := uint32(d.ifindex)
 	if unusable {
-		v.logger.Warn("the copy device is down or carries an XDP program: tc BUM copies are cloned back into "+
-			"their source AC, and under generic XDP the copies of a tagged circuit's frames are lost",
-			zap.String("copy_device", bumCopyDevName))
-		if err := v.nameBumCopyDev(0); err != nil {
-			v.logger.Warn("send the tc BUM copies back into their AC", zap.Error(err))
-		}
+		want = 0
+	}
+	if want == v.bumNamed {
 		return
 	}
-	v.logger.Info("the copy device takes the tc BUM copies again", zap.String("copy_device", bumCopyDevName))
-	if err := v.nameBumCopyDev(uint32(d.ifindex)); err != nil {
-		v.logger.Warn("name the copy device", zap.Error(err))
+	if err := v.nameBumCopyDev(want); err != nil {
+		v.logger.Warn("name the copy device to the data plane", zap.Uint32("ifindex", want), zap.Error(err))
+	}
+}
+
+// bumCopyPeerChanged brings the copy device's peer down again when
+// something brought it up (device watch).
+func (v *Vinbero) bumCopyPeerChanged(l netlink.Link) {
+	if l.Attrs().Name != bumCopyPeerName || l.Attrs().Flags&net.FlagUp == 0 {
+		return
+	}
+	v.devMu.Lock()
+	ifindex := 0
+	if v.bumDev != nil && v.bumDev.ifindex == l.Attrs().ParentIndex {
+		ifindex = v.bumDev.ifindex
+	}
+	v.devMu.Unlock()
+	if ifindex == 0 {
+		return
+	}
+	v.logger.Warn("the copy device's peer was brought up: bringing it down again", zap.String("peer", bumCopyPeerName))
+	if err := v.linkOps().keepBumCopyPeerDown(ifindex); err != nil {
+		v.logger.Warn("keep the copy device's peer down", zap.Error(err))
 	}
 }
 
@@ -385,13 +428,17 @@ func (v *Vinbero) sweepBumCopyDev(h linkLookup) {
 		v.logger.Warn("device watch: look up the copy device", zap.Error(err))
 	default:
 		v.bumCopyDevChanged(l)
+		if p, err := h.LinkByIndex(l.Attrs().ParentIndex); err == nil && l.Attrs().NetNsID < 0 {
+			v.bumCopyPeerChanged(p)
+		}
 	}
 }
 
-// isBumCopyDevLocked reports whether ifindex is the copy device, which
-// DeviceService does not attach. Caller holds v.devMu.
-func (v *Vinbero) isBumCopyDevLocked(ifindex int) bool {
-	return v.bumDev != nil && v.bumDev.ifindex == ifindex
+// isBumCopyDevLocked reports whether the interface name, ifindex is a copy
+// device, which DeviceService does not attach: this process's, or one of
+// that name another vinberod in the namespace uses. Caller holds v.devMu.
+func (v *Vinbero) isBumCopyDevLocked(name string, ifindex int) bool {
+	return name == bumCopyDevName || (v.bumDev != nil && v.bumDev.ifindex == ifindex)
 }
 
 // closeBumCopyDevLocked closes the copy device's link after the devices'

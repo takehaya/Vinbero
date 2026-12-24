@@ -64,6 +64,21 @@ func TestBumCopyDev_UnavailableDoesNotStopTheStart(t *testing.T) {
 	}
 }
 
+// An interface that takes the copy device's ifindex is not the copy device.
+func TestBumCopyDev_IfindexTakenOver(t *testing.T) {
+	ops := newFakeLinkOps("eth0")
+	ops.copyDev = 99
+	v := newTestVinbero(t, ops, "", "eth0")
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	other := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 99, Name: "veth9", Flags: net.FlagUp, NetNsID: -1}}
+	v.sweepBumCopyDev(&countingLinkLookup{byIndex: map[int]netlink.Link{99: other}})
+	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {
+		t.Fatalf("copy device kept on another interface: %+v, named %d, %d links", v.bumDev, v.bumNamed, ops.open["tc:99"])
+	}
+}
+
 // DeviceService does not put XDP on the copy device.
 func TestBumCopyDev_NotAttachable(t *testing.T) {
 	ops := newFakeLinkOps("eth0", bumCopyDevName)
@@ -77,6 +92,16 @@ func TestBumCopyDev_NotAttachable(t *testing.T) {
 	}
 	if n := ops.open["xdp:11"]; n != 0 {
 		t.Fatalf("%d XDP links on the copy device", n)
+	}
+
+	// Nor on another vinberod's, which this one does not use.
+	ops = newFakeLinkOps("eth0", bumCopyDevName)
+	v = newTestVinbero(t, ops, "", "eth0")
+	if err := v.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if _, err := v.AttachDevice(bumCopyDevName, "generic"); !errors.Is(err, ErrReservedDevice) {
+		t.Fatalf("AttachDevice(%s) without a copy device of its own: %v, want ErrReservedDevice", bumCopyDevName, err)
 	}
 }
 
@@ -224,7 +249,7 @@ func TestBumCopyDev_ChangedAndSweptAtRuntime(t *testing.T) {
 		t.Fatalf("AttachConfigDevices: %v", err)
 	}
 	dev := func(flags net.Flags, xdp bool) netlink.Link {
-		a := netlink.LinkAttrs{Index: 99, Name: bumCopyDevName, Flags: flags}
+		a := netlink.LinkAttrs{Index: 99, Name: bumCopyDevName, Alias: bumCopyDevAlias, Flags: flags, NetNsID: -1}
 		if xdp {
 			a.Xdp = &netlink.LinkXdp{Attached: true}
 		}
@@ -246,9 +271,18 @@ func TestBumCopyDev_ChangedAndSweptAtRuntime(t *testing.T) {
 		}
 	}
 
-	v.sweepBumCopyDev(&countingLinkLookup{byIndex: map[int]netlink.Link{99: dev(net.FlagUp, false)}})
+	// Its peer brought up is brought down again, by the watch and by the
+	// sweep.
+	peer := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 98, Name: bumCopyPeerName, ParentIndex: 99, Flags: net.FlagUp}}
+	v.bumCopyPeerChanged(peer)
+	up := dev(net.FlagUp, false)
+	up.Attrs().ParentIndex = 98
+	v.sweepBumCopyDev(&countingLinkLookup{byIndex: map[int]netlink.Link{99: up, 98: peer}})
 	if v.bumDev == nil {
 		t.Fatal("sweep forgot a copy device that exists")
+	}
+	if ops.peerDowns != 2 {
+		t.Fatalf("peer brought down %d times, want 2", ops.peerDowns)
 	}
 	v.sweepBumCopyDev(&countingLinkLookup{})
 	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {
@@ -284,5 +318,43 @@ func TestBumCopyDev_GracefulRestartReplaceFails(t *testing.T) {
 	}
 	if v2.bumDev == nil || v2.bumDev.taken || ops.open["tc:99"] != 1 {
 		t.Fatalf("copy device after the failed replace: %+v, %d links", v2.bumDev, ops.open["tc:99"])
+	}
+}
+
+// A copy device the restart does not use keeps the earlier link on it until
+// TakeOverPrograms replaced the earlier programs that clone into it.
+func TestBumCopyDev_GracefulRestartKeepsTheEarlierLinkUntilTakeOver(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth0")
+	ops.ifindexes[bumCopyDevName] = 99
+	ops.copyDev = 99
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, statePath, "eth0")
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatalf("closeAllDevices: %v", err)
+	}
+
+	ops.copyOthers = 1 // another vinberod's program joined it meanwhile
+	v2 := newPinnedVinbero(t, ops, pins, statePath, "eth0")
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v2.ReconcileDevices(); err != nil {
+		t.Fatalf("ReconcileDevices: %v", err)
+	}
+	if v2.bumDev != nil {
+		t.Fatalf("shared copy device used: %+v", v2.bumDev)
+	}
+	if got := pins.attached(); !slices.Contains(got, "tc:99") {
+		t.Fatalf("earlier copy device link swept before TakeOverPrograms: %v", got)
+	}
+	if err := v2.TakeOverPrograms(); err != nil {
+		t.Fatalf("TakeOverPrograms: %v", err)
+	}
+	if got := pins.attached(); slices.Contains(got, "tc:99") {
+		t.Fatalf("earlier copy device link kept after TakeOverPrograms: %v", got)
 	}
 }

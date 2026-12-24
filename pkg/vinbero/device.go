@@ -73,9 +73,11 @@ type deviceLinkOps interface {
 	// cloned into (bum_copy_dev.go), making it when there is none; created
 	// reports that it did.
 	bumCopyDev() (ifindex int, created bool, err error)
-	// bumCopyDevPrograms counts the programs on the copy device's tc
+	// bumCopyDevPrograms counts the TCX programs on the copy device's
 	// ingress.
 	bumCopyDevPrograms(ifindex int) (int, error)
+	// keepBumCopyPeerDown brings the copy device's peer down.
+	keepBumCopyPeerDown(ifindex int) error
 	// removeBumCopyDev deletes the copy device at ifindex.
 	removeBumCopyDev(ifindex int) error
 }
@@ -238,7 +240,7 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	if err != nil {
 		return nil, err
 	}
-	if v.isBumCopyDevLocked(ifindex) {
+	if v.isBumCopyDevLocked(name, ifindex) {
 		return nil, fmt.Errorf("%w: %s is the device vinberod sends the tc BUM copies through, which must not carry XDP",
 			ErrReservedDevice, name)
 	}
@@ -700,7 +702,7 @@ func (v *Vinbero) ReconcileDevices() error {
 		v.logger.Warn("Reconcile: persist state after dropping devices", zap.Error(err))
 	}
 	// Every device of this start is attached now, the config's included.
-	v.sweepUnattachedPinsLocked()
+	v.sweepUnattachedPinsLocked(true)
 	return nil
 }
 
@@ -726,17 +728,25 @@ func (v *Vinbero) detachLeftoverLinksLocked() {
 
 // sweepUnattachedPinsLocked detaches the links an earlier run pinned for an
 // interface that is not attached now: removed from internal.devices, or a
-// runtime device the state no longer holds. Caller holds v.devMu.
-func (v *Vinbero) sweepUnattachedPinsLocked() {
+// runtime device the state no longer holds. With earlierCopyDev the link on
+// a copy device this process does not use stays: the earlier programs taken
+// over on the devices clone into it until TakeOverPrograms replaces them,
+// which then sweeps without it. Caller holds v.devMu.
+func (v *Vinbero) sweepUnattachedPinsLocked(earlierCopyDev bool) {
 	if v.pins == nil {
 		return
 	}
-	keep := make(map[int]bool, len(v.attached)+1)
+	keep := make(map[int]bool, len(v.attached)+2)
 	for _, a := range v.attached {
 		keep[a.Ifindex] = true
 	}
 	if v.bumDev != nil {
 		keep[v.bumDev.ifindex] = true
+	}
+	if earlierCopyDev {
+		if i, err := v.linkOps().ifindex(bumCopyDevName); err == nil {
+			keep[i] = true
+		}
 	}
 	n, err := v.pins.sweep(keep)
 	if err != nil {
@@ -786,6 +796,9 @@ func (v *Vinbero) TakeOverPrograms() error {
 		v.logger.Info("graceful restart: this process's programs now run on the devices taken over",
 			zap.Int("devices", taken), zap.Int("failed", len(errs)))
 	}
+	// No earlier program clones into a copy device this process does not
+	// use any more.
+	v.sweepUnattachedPinsLocked(false)
 	// No earlier program is attached now: those taken over run this
 	// process's, the others were detached. What their loads pinned can go.
 	if v.pins != nil {
