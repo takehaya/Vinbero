@@ -1418,7 +1418,7 @@ func startBGPExporters(
 	// The Ethernet Segments restored from the state file were in esi_map
 	// before the session started, so a received RT4 elected their DF; this
 	// elects it once more, as EsCreate does, and advertises their RT4s.
-	var enableES func([bpf.ESILen]byte, string) error
+	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte) error
 	if bc.evpnExporter != nil {
 		enableES = bc.evpnExporter.EnableES
 	}

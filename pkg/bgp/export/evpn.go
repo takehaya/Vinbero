@@ -104,10 +104,11 @@ type EVPNExporter struct {
 	logger     *zap.Logger
 	bds        map[uint16]*bdState
 	irbCfg     map[uint16]*BDIRBExportConfig
-	// es maps a locally-attached Ethernet Segment ID to the RD its RT4 was
-	// advertised with, so DisableES can build the withdraw key. RT4 carries no
-	// SRv6 SID, so there is no per-ES SID to track.
-	es       map[[bpf.ESILen]byte]string
+	// es maps a locally-attached Ethernet Segment ID to the RD and address its
+	// RT4 was advertised with, so DisableES can build the withdraw key and
+	// EnableES can tell a changed address. RT4 carries no SRv6 SID, so there is
+	// no per-ES SID to track.
+	es       map[[bpf.ESILen]byte]esAdvert
 	records  *ServiceSIDRecords
 	retained *RetainedSIDs
 }
@@ -143,7 +144,7 @@ func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manag
 		logger:   logger.Named("bgp.export.evpn"),
 		bds:      make(map[uint16]*bdState),
 		irbCfg:   make(map[uint16]*BDIRBExportConfig),
-		es:       make(map[[bpf.ESILen]byte]string),
+		es:       make(map[[bpf.ESILen]byte]esAdvert),
 	}
 }
 
@@ -175,21 +176,38 @@ func (e *EVPNExporter) warnSourceLocatorMismatchLocked(b vrfbgp.Binding, bdID ui
 		zap.String("derived_source", remoteSrc), zap.String("outer_source", src.Prefix.Masked().Addr().String()))
 }
 
+// esAdvert is what an Ethernet Segment's RT4 was advertised with: the RD and
+// the segment's local PE address, which is both the originating router's IP in
+// the NLRI and the next hop.
+type esAdvert struct {
+	rd      string
+	localPE netip.Addr
+}
+
 // EnableES advertises an EVPN RT4 (Ethernet Segment route) for a locally-attached
 // Ethernet Segment so peers run RFC 8584 DF election with this PE as a candidate.
-// The ES-Import route target is auto-derived from the high-order 6 octets of the
-// ESI value (RFC 7432 Sec. 7.6); RT4 carries no SRv6 SID. rd must be set. It is
-// idempotent: an ES already advertised is replaced. A push failure is returned
-// (the caller logs it; the ES data-plane entry is unaffected).
-func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string) error {
+// The RT4 names this PE by localPE, the segment's local_pe_src_addr: it is the
+// originating router's IP and the next hop, because every PE of the segment
+// elects the DF over the RT4 next hops of the others and its own
+// local_pe_src_addr. Advertising another address (bgp.global.next_hop) would
+// make two PEs order the same candidates differently. The ES-Import route
+// target is auto-derived from the high-order 6 octets of the ESI value (RFC 7432
+// Sec. 7.6); RT4 carries no SRv6 SID. rd must be set. It is idempotent: an ES
+// already advertised is replaced. A push failure is returned (the caller logs
+// it; the ES data-plane entry is unaffected).
+func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte) error {
 	if err := evpn.ValidateESI(esi); err != nil {
 		return fmt.Errorf("ESI %s is not advertised: %w", bpf.FormatESI(esi), err)
 	}
-	if _, err := bgp.ValidateIPv6NextHop(e.nextHop); err != nil {
-		return fmt.Errorf("bgp.global.next_hop %w", err)
-	}
 	if rd == "" {
 		return fmt.Errorf("rd is required for EVPN RT4 auto advertise")
+	}
+	src, err := bgp.ValidateIPv6NextHop(netip.AddrFrom16(localPE).String())
+	if err != nil {
+		// The RT4 still up, if any, names an address this PE no longer
+		// elects with, so it goes too.
+		e.DisableES(esi)
+		return fmt.Errorf("local_pe_src_addr %w", err)
 	}
 	// Another spelling of the RD in use is the same NLRI: withdrawn as the
 	// superseded one below, it would take the new RT4 with it.
@@ -199,35 +217,49 @@ func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string) error {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	prevRD, hadPrev := e.es[esi]
+	prev, hadPrev := e.es[esi]
+	if hadPrev && prev.localPE != src {
+		// The old RT4 names an address this PE no longer elects with, so it
+		// goes first, whether or not the RD changed: kept up after a failed
+		// push it would stay a candidate at the peers. Under the same RD the
+		// order matters too: the originating router's IP is part of the RT4
+		// NLRI, so the new push would not supersede the old path, and the
+		// session tracks an RT4 by RD and ESI only, so the old path could not
+		// be withdrawn after it. The session fails a withdrawal only when it
+		// is stopped (the push below then fails too) or when the path is no
+		// longer in the RIB, so a failure is logged and the push goes on.
+		e.disableESLocked(esi)
+		hadPrev = false
+	}
 	r := bgp.EVPNRoute{
 		Type:       bgp.EVPNRouteTypeEthernetSegment,
 		RD:         rd,
 		ESI:        esi,
 		ESImportRT: esImportRT,
-		NextHop:    e.nextHop,
+		NextHop:    src.String(),
 	}
 	// Push the new RT4 FIRST. gobgp AddPath supersedes a same-NLRI path, so for an
-	// unchanged RD this replaces the prior advertisement in place; for a changed RD
-	// the old NLRI survives and is withdrawn below. Pushing first means a push
-	// failure returns with the prior advertisement still intact rather than having
-	// withdrawn it for a replacement that never landed.
+	// unchanged RD and address this replaces the prior advertisement in place; for a
+	// changed RD under the same address the old NLRI survives and is withdrawn
+	// below. Pushing first means a
+	// push failure returns with the prior advertisement still intact rather than
+	// having withdrawn it for a replacement that never landed.
 	if err := e.evpn.PushEVPNEthernetSegment(context.Background(), r); err != nil {
 		return fmt.Errorf("advertise RT4 for esi %s: %w", bpf.FormatESI(esi), err)
 	}
-	if hadPrev && prevRD != rd {
+	if hadPrev && prev.rd != rd {
 		// The RD changed, so the new push created a different NLRI (RD+ESI) and did
 		// not supersede the old one; withdraw it explicitly. Non-fatal: the new RT4
 		// is already up.
-		if err := e.evpn.WithdrawEVPNEthernetSegment(context.Background(), bgp.EVPNESKey{RD: prevRD, ESI: esi}); err != nil {
+		if err := e.evpn.WithdrawEVPNEthernetSegment(context.Background(), bgp.EVPNESKey{RD: prev.rd, ESI: esi}); err != nil {
 			e.logger.Warn("withdraw superseded RT4 after RD change",
-				zap.String("esi", bpf.FormatESI(esi)), zap.String("old_rd", prevRD), zap.Error(err))
+				zap.String("esi", bpf.FormatESI(esi)), zap.String("old_rd", prev.rd), zap.Error(err))
 		}
 	}
-	e.es[esi] = rd
+	e.es[esi] = esAdvert{rd: rd, localPE: src}
 	e.logger.Info("ethernet segment enabled for EVPN RT4 auto advertise",
 		zap.String("esi", bpf.FormatESI(esi)), zap.String("rd", rd),
-		zap.String("es_import_rt", esImportRT))
+		zap.String("local_pe", src.String()), zap.String("es_import_rt", esImportRT))
 	return nil
 }
 
@@ -246,17 +278,17 @@ func (e *EVPNExporter) DisableES(esi [bpf.ESILen]byte) {
 func (e *EVPNExporter) RDForESI(esi [bpf.ESILen]byte) (string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	rd, ok := e.es[esi]
-	return rd, ok
+	adv, ok := e.es[esi]
+	return adv.rd, ok
 }
 
 // disableESLocked withdraws the ES's RT4 and drops its state. The caller holds e.mu.
 func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
-	rd, ok := e.es[esi]
+	adv, ok := e.es[esi]
 	if !ok {
 		return
 	}
-	if err := e.evpn.WithdrawEVPNEthernetSegment(context.Background(), bgp.EVPNESKey{RD: rd, ESI: esi}); err != nil {
+	if err := e.evpn.WithdrawEVPNEthernetSegment(context.Background(), bgp.EVPNESKey{RD: adv.rd, ESI: esi}); err != nil {
 		e.logger.Warn("withdraw RT4 on disable", zap.String("esi", bpf.FormatESI(esi)), zap.Error(err))
 	}
 	delete(e.es, esi)

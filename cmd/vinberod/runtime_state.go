@@ -70,14 +70,14 @@ func restoreVRFPolicy(cfg config.VRFsConfig, mgr *vrf.Manager, res *netresource.
 // resumeSegments does for the Ethernet Segments restored from the state file
 // what EsCreate does after it writes one: with BGP, a locally attached
 // segment's DF is elected again, and with EVPN auto-advertise one with an RD
-// has its RT4 advertised. It runs once the BGP session is started, as the RT4
+// has its RT4 advertised from its local PE address. It runs once the BGP session is started, as the RT4
 // push is not retried. reElect and enable may be nil.
-func resumeSegments(recs []netresource.ManagedEthernetSegment, reElect func([bpf.ESILen]byte), enable func([bpf.ESILen]byte, string) error, lg *zap.Logger) {
+func resumeSegments(recs []netresource.ManagedEthernetSegment, reElect func([bpf.ESILen]byte), enable func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte) error, lg *zap.Logger) {
 	for _, r := range recs {
 		if !r.LocalAttached {
 			continue
 		}
-		esi, _, err := vinbero.SegmentEntry(r)
+		esi, entry, err := vinbero.SegmentEntry(r)
 		if err != nil {
 			continue // InitResourceManager refused such a record
 		}
@@ -90,7 +90,7 @@ func resumeSegments(recs []netresource.ManagedEthernetSegment, reElect func([bpf
 			reElect(esi)
 		}
 		if enable != nil && r.RD != "" {
-			if err := enable(esi, r.RD); err != nil {
+			if err := enable(esi, r.RD, entry.LocalPeSrcAddr); err != nil {
 				lg.Warn("enable EVPN RT4 auto-advertise for an Ethernet Segment restored from the state file",
 					zap.String("esi", r.ESI), zap.Error(err))
 			}
