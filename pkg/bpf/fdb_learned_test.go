@@ -117,6 +117,52 @@ func TestLearnFdbReplacesALearnedRemoteEntry(t *testing.T) {
 	}
 }
 
+// Removing a learned remote entry removes only the one the caller listed:
+// an entry a local observation replaced, one an owner took and one learned
+// behind another peer stay.
+func TestDeleteLearnedRemoteFdbRemovesOnlyTheListedEntry(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	put := func(e FdbEntry) {
+		t.Helper()
+		if err := m.objs.FdbMap.Put(buildFdbKey(100, mac), &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, e := range map[string]FdbEntry{
+		"local":        {Oif: 9, BdId: 100, LastSeen: 1},
+		"other_peer":   {IsRemote: 1, PeerIndex: 8, BdId: 100, LastSeen: 1},
+		"static_route": {IsRemote: 1, PeerIndex: 7, BdId: 100, IsStatic: 1},
+	} {
+		put(e)
+		if gone, err := m.DeleteLearnedRemoteFdb(100, mac, 7); err != nil || gone {
+			t.Fatalf("%s: deleted=%v err=%v", name, gone, err)
+		}
+		if after, err := m.GetFdb(100, mac); err != nil || *after != e {
+			t.Fatalf("%s: entry changed: %+v err=%v", name, after, err)
+		}
+	}
+	if err := m.objs.FdbMap.Delete(buildFdbKey(100, mac)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateFdbOwned(100, mac, &FdbEntry{IsRemote: 1, PeerIndex: 7}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if gone, err := m.DeleteLearnedRemoteFdb(100, mac, 7); err != nil || gone {
+		t.Fatalf("owned: deleted=%v err=%v", gone, err)
+	}
+	if err := m.DeleteFdbOwned(100, mac, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	put(FdbEntry{IsRemote: 1, PeerIndex: 7, BdId: 100, LastSeen: 1})
+	if gone, err := m.DeleteLearnedRemoteFdb(100, mac, 7); err != nil || !gone {
+		t.Fatalf("learned remote: deleted=%v err=%v", gone, err)
+	}
+	if _, err := m.GetFdb(100, mac); err == nil {
+		t.Fatal("the learned remote entry is still there")
+	}
+}
+
 func TestLearnFdbDeleteAndErrors(t *testing.T) {
 	m := newOwnedTestMaps(t)
 	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}

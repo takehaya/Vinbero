@@ -1208,6 +1208,25 @@ func (a *Applier) removeLearnedBehind() bool {
 	return ok
 }
 
+// learnedRemoteDeleter removes a learned remote entry only if it is still the
+// one listed. The map operations have it.
+type learnedRemoteDeleter interface {
+	DeleteLearnedRemoteFdb(bdID uint16, mac net.HardwareAddr, peerIndex uint16) (bool, error)
+}
+
+// deleteLearnedRemote removes the unowned remote entry k that a listing showed
+// behind bd_peer peerIndex, and reports whether it did. With the map
+// operations an entry that changed since (a local observation replaced it
+// when the host moved here) stays; a writer without learnedRemoteDeleter
+// deletes k as listed.
+func (a *Applier) deleteLearnedRemote(k bpf.FdbKey, peerIndex uint16) (bool, error) {
+	mac := net.HardwareAddr(k.Mac[:])
+	if d, ok := a.fdbBd.(learnedRemoteDeleter); ok {
+		return d.DeleteLearnedRemoteFdb(k.BdId, mac, peerIndex)
+	}
+	return true, a.fdbBd.DeleteFdbOwned(k.BdId, mac, bpf.OwnerBGPEVPN(a.localASN))
+}
+
 // deleteLearnedAt deletes the learned FDB entries that point at one of
 // indexes, and returns the indexes an entry could not be deleted at and how
 // many entries it deleted. It reports false when it could not read the FDB.
@@ -1232,9 +1251,11 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 		if _, owned := owners[k]; owned {
 			continue
 		}
-		err := a.fdbBd.DeleteFdbOwned(k.BdId, net.HardwareAddr(k.Mac[:]), bpf.OwnerBGPEVPN(a.localASN))
+		gone, err := a.deleteLearnedRemote(k, e.PeerIndex)
 		if err == nil {
-			removed++
+			if gone {
+				removed++
+			}
 			continue
 		}
 		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {

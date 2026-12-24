@@ -75,3 +75,36 @@ func (m *MapOperations) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif 
 	// BPF learners; controlLifecycle serializes every managed publication.
 	return deleteMapKey(m.objs.FdbMap, key)
 }
+
+// DeleteLearnedRemoteFdb removes an unowned dynamic remote entry the data
+// plane learned behind bd_peer peerIndex, and reports whether it did. An
+// entry that has changed since the caller listed it (a local observation
+// replaced it, an owner took it, or the data plane learned it behind another
+// peer) stays.
+func (m *MapOperations) DeleteLearnedRemoteFdb(bdID uint16, mac net.HardwareAddr, peerIndex uint16) (bool, error) {
+	if bdID == 0 || len(mac) != 6 {
+		return false, errors.New("FDB deletion requires a bridge domain and MAC")
+	}
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	key := buildFdbKey(bdID, mac)
+	if _, owned, err := m.fdbOwners.Lookup(key); err != nil || owned {
+		return false, err
+	}
+	var current FdbEntry
+	if err := m.objs.FdbMap.Lookup(key, &current); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if current.IsRemote == 0 || current.IsStatic != 0 || current.PeerIndex != peerIndex {
+		return false, nil
+	}
+	// A snapshot relative to the BPF learners, as in DeleteLearnedFdb; the
+	// lock serializes it with LearnFdb and every managed publication.
+	if err := deleteMapKey(m.objs.FdbMap, key); err != nil {
+		return false, err
+	}
+	return true, nil
+}
