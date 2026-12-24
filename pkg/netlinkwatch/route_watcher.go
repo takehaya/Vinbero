@@ -121,6 +121,7 @@ type RouteWatcher struct {
 type removedRoutes struct {
 	reg      tableReg
 	prefixes map[netip.Prefix]struct{}
+	order    []netip.Prefix // prefixes in the order of their first removal
 	oifs     map[int]struct{}
 }
 
@@ -326,18 +327,25 @@ func (w *RouteWatcher) kickPruneLink(ifindex int) {
 }
 
 func (w *RouteWatcher) takePendingLinks() (map[int]struct{}, bool) {
-	links, all, _ := w.takePending()
-	return links, all
+	p := w.takePending()
+	return p.links, p.all
 }
 
-// takePending is takePendingLinks and whether the prune also adds what is
-// not tracked (kickReconcileAll).
-func (w *RouteWatcher) takePending() (map[int]struct{}, bool, bool) {
+// pendingPrune is a prune asked for: the links whose routes may be gone (or
+// all), and whether it also adds what is not tracked (kickReconcileAll).
+type pendingPrune struct {
+	links   map[int]struct{}
+	all     bool
+	addMiss bool
+}
+
+// takePending takes the prune asked for so far.
+func (w *RouteWatcher) takePending() pendingPrune {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
-	links, all, addMiss := w.pendingLinks, w.pendingAll, w.pendingAddMiss
+	p := pendingPrune{links: w.pendingLinks, all: w.pendingAll, addMiss: w.pendingAddMiss}
 	w.pendingLinks, w.pendingAll, w.pendingAddMiss = nil, false, false
-	return links, all, addMiss
+	return p
 }
 
 // subscribeRoutes subscribes to route updates in the calling thread's
@@ -472,12 +480,16 @@ func (w *RouteWatcher) resync() error {
 // every table and also delivers as added the prefixes they hold that are not
 // delivered as added.
 func (w *RouteWatcher) pruneGone() error {
-	links, all, addMiss := w.takePending()
+	return w.prune(w.takePending())
+}
+
+// prune is pruneGone for a prune already taken.
+func (w *RouteWatcher) prune(p pendingPrune) error {
 	mode := syncRemove
-	if addMiss {
+	if p.addMiss {
 		mode = syncAddMissing
 	}
-	err := w.listTables(mode, links, all)
+	err := w.listTables(mode, p.links, p.all)
 	if w.onPruneDone != nil {
 		w.onPruneDone()
 	}
@@ -514,7 +526,7 @@ func (w *RouteWatcher) recheckRemoved() error {
 	var errs []error
 	for table, r := range removed {
 		reg := r.reg
-		reg.only = r.prefixes
+		reg.only, reg.order = r.prefixes, r.order
 		if err := w.syncOneTable(table, reg); err != nil {
 			errs = append(errs, err)
 			continue
@@ -650,13 +662,14 @@ const (
 
 // tableReg is a listing of one table: its registration (protocols and gen),
 // the family listed, what it delivers, and the prefixes it may remove (nil:
-// any).
+// any), in the order their removals are delivered.
 type tableReg struct {
 	protos map[int]struct{}
 	gen    uint64
 	family int
 	mode   syncMode
 	only   map[netip.Prefix]struct{}
+	order  []netip.Prefix
 }
 
 // listTables is resync (syncAddAll) and pruneGone.
@@ -709,6 +722,11 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 		}
 	}
 	gone, untracked := w.reconcileAddedLocked(table, r, present)
+	if r.order != nil {
+		// The order of the events: a prefix max_prefixes held back that
+		// went first does not take the place another one frees.
+		gone = inOrder(gone, r.order)
+	}
 	for _, p := range gone {
 		w.sendRouteAs(table, r.gen, p, false, nil)
 	}
@@ -762,6 +780,22 @@ func (w *RouteWatcher) missingAny(table uint32, r tableReg, present map[netip.Pr
 		}
 	}
 	return false
+}
+
+// inOrder returns the prefixes of set in the order of order, which holds
+// them all.
+func inOrder(set, order []netip.Prefix) []netip.Prefix {
+	in := make(map[netip.Prefix]struct{}, len(set))
+	for _, p := range set {
+		in[p] = struct{}{}
+	}
+	out := make([]netip.Prefix, 0, len(set))
+	for _, p := range order {
+		if _, ok := in[p]; ok {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func inOnly(only map[netip.Prefix]struct{}, p netip.Prefix) bool {
@@ -853,7 +887,10 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 	if e.reg.family != family {
 		e.reg.family = unix.AF_UNSPEC
 	}
-	e.prefixes[prefix] = struct{}{}
+	if _, seen := e.prefixes[prefix]; !seen {
+		e.prefixes[prefix] = struct{}{}
+		e.order = append(e.order, prefix)
+	}
 	for _, oif := range routeOifs(r) {
 		e.oifs[oif] = struct{}{}
 	}

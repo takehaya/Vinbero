@@ -263,6 +263,42 @@ func TestRecheckRemovesOnlyTheRemovedPrefixes(t *testing.T) {
 	}
 }
 
+// The removals of one recheck are delivered in the order of their events,
+// so a prefix max_prefixes held back that went first does not take the place
+// another one frees.
+func TestRecheckRemovesInTheOrderOfTheEvents(t *testing.T) {
+	var routes []netlink.Route
+	for i := range 32 {
+		routes = append(routes, newRoute(100, unix.RTPROT_STATIC, &net.IPNet{IP: net.IPv4(10, 0, byte(i), 0), Mask: net.CIDRMask(24, 32)}))
+	}
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) { return nil, nil }
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range routes {
+		w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: r})
+	}
+	var want []netip.Prefix
+	for i := len(routes) - 1; i >= 0; i-- {
+		w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: routes[i]})
+		p, _ := netip.ParsePrefix(routes[i].Dst.String())
+		want = append(want, p)
+	}
+	n := len(sink.calls)
+	if err := w.recheckRemoved(); err != nil {
+		t.Fatal(err)
+	}
+	var got []netip.Prefix
+	for _, c := range sink.calls[n:] {
+		got = append(got, c.prefix)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("removals delivered in the order %v, want the events' %v", got, want)
+	}
+}
+
 // A prefix missing from one listing of a table is removed only when a
 // second listing misses it too: a dump of a table that changes while it is
 // read can skip a route.

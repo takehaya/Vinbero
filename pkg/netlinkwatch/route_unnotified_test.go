@@ -321,10 +321,10 @@ func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: false}
 	eventually(t, "the removal by the interval prune", func() bool { return slices.Contains(sink.get(), gone) })
 
+	n := len(sink.get())
 	mu.Lock()
 	table = []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)}
 	mu.Unlock()
-	n := len(sink.get())
 	back := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: true}
 	eventually(t, "the add back by the interval prune", func() bool { return slices.Contains(sink.get()[n:], back) })
 }
