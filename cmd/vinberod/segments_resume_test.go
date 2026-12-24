@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"testing"
 
 	"go.uber.org/zap"
@@ -23,12 +24,16 @@ func TestResumeSegments(t *testing.T) {
 	enabled := map[string]string{}
 	resumeSegments(recs,
 		func(esi [bpf.ESILen]byte) { elected = append(elected, bpf.FormatESI(esi)) },
-		func(esi [bpf.ESILen]byte, rd string) error { enabled[bpf.FormatESI(esi)] = rd; return nil },
+		func(esi [bpf.ESILen]byte, rd string, localPE [bpf.IPv6AddrLen]byte) error {
+			enabled[bpf.FormatESI(esi)] = rd + " " + netip.AddrFrom16(localPE).String()
+			return nil
+		},
 		zap.NewNop())
 	if len(elected) != 2 || elected[0] != recs[0].ESI || elected[1] != recs[1].ESI {
 		t.Errorf("elected %v", elected)
 	}
-	if len(enabled) != 1 || enabled[recs[0].ESI] != "65000:1" {
+	// Its RT4 is advertised from its local PE address, as EsCreate does.
+	if len(enabled) != 1 || enabled[recs[0].ESI] != "65000:1 fc00:1::1" {
 		t.Errorf("enabled %v", enabled)
 	}
 	// Without BGP hooks nothing is called.
