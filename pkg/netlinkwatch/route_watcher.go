@@ -708,24 +708,20 @@ func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, 
 // not hold, then the adds r.mode asks for. A dump of a table that changes
 // while it is read can skip a route (an IPv4 dump resumes within a trie leaf
 // by position), so a prefix is removed only when a second listing misses it
-// too.
+// too. The adds come from the last listing: a route gone by then, or
+// replaced by one of a protocol not redistributed, which sends no event the
+// watcher acts on, is not added.
 func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 	present, err := w.listPresent(table, r)
 	if err != nil {
 		return err
 	}
+	latest := present
 	if w.missingAny(table, r, present) {
-		again, err := w.listPresent(table, r)
-		if err != nil {
+		if latest, err = w.listPresent(table, r); err != nil {
 			return err
 		}
-		for p, oifs := range again {
-			if present[p] == nil {
-				present[p] = oifs
-				continue
-			}
-			maps.Copy(present[p], oifs)
-		}
+		present = unionPresent(present, latest)
 	}
 	gone, untracked := w.reconcileAddedLocked(table, r, present)
 	if r.order != nil {
@@ -739,15 +735,32 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 	}
 	switch r.mode {
 	case syncAddAll:
-		for p, oifs := range present {
+		for p, oifs := range latest {
 			w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
 		}
 	case syncAddMissing:
 		for _, p := range untracked {
-			w.sendRouteAs(table, r.gen, p, true, mapKeys(present[p]))
+			if oifs, ok := latest[p]; ok {
+				w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+			}
 		}
 	}
 	return nil
+}
+
+// unionPresent returns the prefixes of a and b, each with the links of both.
+// It leaves a and b as they are.
+func unionPresent(a, b map[netip.Prefix]map[int]struct{}) map[netip.Prefix]map[int]struct{} {
+	out := make(map[netip.Prefix]map[int]struct{}, max(len(a), len(b)))
+	for _, m := range []map[netip.Prefix]map[int]struct{}{a, b} {
+		for p, oifs := range m {
+			if out[p] == nil {
+				out[p] = map[int]struct{}{}
+			}
+			maps.Copy(out[p], oifs)
+		}
+	}
+	return out
 }
 
 // listPresent lists the redistributed prefixes of one table and family,

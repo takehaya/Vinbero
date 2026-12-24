@@ -334,6 +334,50 @@ func TestSyncRemovesOnlyWhatTwoListingsMiss(t *testing.T) {
 	}
 }
 
+// When a second listing is read, the adds come from it alone: a prefix the
+// first listing held and the second does not (its route went, or was
+// replaced by one of a protocol not redistributed) is not added, while a
+// prefix delivered as added that only the first listing missed is kept.
+func TestSyncAddsOnlyWhatTheLastListingHolds(t *testing.T) {
+	a, b := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.0.0/24")), newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.1.0/24"))
+	for _, tc := range []struct {
+		name string
+		sync func(w *RouteWatcher) error
+	}{
+		{"resync", func(w *RouteWatcher) error { return w.resync() }},
+		{"periodic", func(w *RouteWatcher) error { w.kickReconcileAll(); return w.pruneGone() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listings := [][]netlink.Route{{a}, {b}, {a}}
+			sink := &fakeSink{}
+			w := NewRouteWatcher(sink, zap.NewNop())
+			w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
+				l := listings[0]
+				listings = listings[1:]
+				return l, nil
+			}
+			if err := w.RegisterTable(100, []string{"static"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.resync(); err != nil { // {a}
+				t.Fatal(err)
+			}
+			if err := tc.sync(w); err != nil { // {b}, then {a}
+				t.Fatal(err)
+			}
+			if len(listings) != 0 {
+				t.Fatalf("%d listings left, want the second one read", len(listings))
+			}
+			if w.Holds(100, netip.MustParsePrefix("10.0.1.0/24")) {
+				t.Fatalf("a prefix only the first listing held was added: %+v", sink.calls)
+			}
+			if !w.Holds(100, netip.MustParsePrefix("10.0.0.0/24")) {
+				t.Fatalf("a prefix only the first listing missed was removed: %+v", sink.calls)
+			}
+		})
+	}
+}
+
 // A sink added with AddSink receives route changes alongside the one the
 // watcher was built with, and stops once its remove func runs.
 func TestAddSinkFansOutAndRemoves(t *testing.T) {
