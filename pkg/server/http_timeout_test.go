@@ -14,6 +14,16 @@ import (
 	"time"
 )
 
+// The timeouts are the ones the docs give, and nothing bounds the handler or
+// a client that reads its answer slowly.
+func TestHTTPServerTimeouts(t *testing.T) {
+	srv := newHTTPServer("127.0.0.1:0", http.NotFoundHandler())
+	if srv.ReadHeaderTimeout != 10*time.Second || srv.ReadTimeout != 5*time.Minute || srv.IdleTimeout != 2*time.Minute || srv.WriteTimeout != 0 {
+		t.Errorf("header %v, read %v, idle %v, write %v; want 10s, 5m, 2m, none",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout, srv.WriteTimeout)
+	}
+}
+
 // startShortTimeouts serves h with the timeouts of newHTTPServer, which must
 // all be set, scaled down to tenths of a second.
 func startShortTimeouts(t *testing.T, h http.Handler) string {
@@ -130,7 +140,8 @@ func TestLateFirstRequestGetsNoAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	time.Sleep(300 * time.Millisecond)
+	// Well past the 200ms, which count from when the server accepts.
+	time.Sleep(time.Second)
 	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if answer, _ := io.ReadAll(conn); len(answer) != 0 {

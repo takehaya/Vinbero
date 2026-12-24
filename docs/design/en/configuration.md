@@ -105,11 +105,12 @@ A connection whose client stops sending is closed after the following times. The
 
 | What | Time |
 |---|---|
-| From the connection to its first byte, and receiving HTTP/1.1 headers | 10 seconds |
-| Receiving a request (on HTTP/1.1 from its headers, on HTTP/2 the body after them) | 5 minutes |
+| From the connection until the headers of the first request (HTTP/1.1) or the connection preface (HTTP/2) have arrived | 10 seconds |
+| On HTTP/1.1, from the first 4 bytes of a later request to the end of its headers | 10 seconds |
+| Receiving a request (on HTTP/1.1 from the start of its headers, on HTTP/2 the body after them) | 5 minutes |
 | A connection waiting for its next request (on HTTP/1.1 until the first 4 bytes of it) | 2 minutes |
 
-On HTTP/2, a connection whose headers stop halfway is also closed 2 minutes after no other request runs on it. When receiving a body takes more than 5 minutes, only that request fails and the connection stays open.
+The 5 minutes do not grow while data keeps arriving. On HTTP/2, a connection whose headers stop halfway is also closed 2 minutes after no other request runs on it. When receiving a body takes more than 5 minutes, only that request fails and the connection stays open.
 
 ### `internal.logger.*`
 
