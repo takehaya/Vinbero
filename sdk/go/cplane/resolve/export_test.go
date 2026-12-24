@@ -1,0 +1,10 @@
+package resolve
+
+// ProbeLookups reports the right-index lookups of p's last evaluation.
+func ProbeLookups[L comparable, R comparable](p *Plan[L, R]) int { return p.probe.lookups }
+
+// ProbeRetained reports whether p still holds index buckets or cache storage.
+func ProbeRetained[L comparable, R comparable](p *Plan[L, R]) bool {
+	pr := &p.probe
+	return pr.starts != nil || pr.arena != nil || pr.lengths[0] != nil || pr.lengths[1] != nil
+}

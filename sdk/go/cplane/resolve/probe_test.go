@@ -187,15 +187,16 @@ func TestContainsAddressChangesWithinEvaluation(t *testing.T) {
 }
 
 func TestContainsRepeatedAddressStillChargesEveryProbe(t *testing.T) {
-	for _, maxWork := range []int{262, 263} {
+	for _, maxWork := range []int{6, 7} {
 		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
 			e, p := engine(t, routes.Limits{}, resolve.Limits{MaxWork: maxWork})
 			a, b := vpn(t), vpn(t)
 			b.Route.Peer = "192.0.2.5"
 			// One right scan plus two left scans, each spending 1 for the
-			// left path, 129 prefix probes, and 1 matching candidate: 263.
+			// left path, 1 probe at the only indexed length, and 1 matching
+			// candidate: 7. The second address is cached and still charged.
 			results := e.Update(replay(a, b, underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1")))
-			if maxWork == 263 {
+			if maxWork == 7 {
 				if len(results) != 0 || !e.Status().Ready || len(p.Results()) != 2 {
 					t.Fatalf("exact budget failed: %+v %+v", results, e.Status())
 				}
@@ -211,6 +212,126 @@ func TestContainsRepeatedAddressStillChargesEveryProbe(t *testing.T) {
 			e.Update(replay(a))
 			if !e.Status().Ready || len(p.Results()) != 0 {
 				t.Fatal("fresh smaller replay did not recover")
+			}
+		})
+	}
+}
+
+// A left address probes the right index only at the prefix lengths it holds
+// for the address's family, and only once per evaluation however often the
+// address recurs. Each visit is still charged, so the work is the same in
+// any path order.
+func TestContainsProbesIndexedLengthsOncePerAddress(t *testing.T) {
+	addresses := []netip.Addr{
+		netip.MustParseAddr("2001:db8:1::7"), netip.MustParseAddr("2001:db8:2::7"), netip.MustParseAddr("192.0.2.1"),
+		netip.MustParseAddr("2001:db8:1::7"), netip.MustParseAddr("2001:db8:2::7"), netip.MustParseAddr("192.0.2.1"),
+	}
+	rule := vpnRule()
+	sid := resolve.Field[vpnRoute, netip.Addr]{Name: "sid", Get: func(v vpnRoute) resolve.Value[netip.Addr] { return resolve.Known(v.Service.Address) }}
+	prefix := resolve.Field[underlayRoute, netip.Prefix]{Name: "prefix", Get: func(v underlayRoute) resolve.Value[netip.Prefix] { return resolve.Known(v.Prefix) }}
+	rule.Match = resolve.Contains(resolve.Right(prefix), resolve.Left(sid))
+	leftProject, rightProject := rule.Left.Project, rule.Right.Project
+	rule.Left.Project = func(entry routes.Entry) resolve.Value[vpnRoute] {
+		x := leftProject(entry)
+		x.Value.Service.Address = addresses[entry.Key.PathID]
+		return x
+	}
+	rule.Right.Project = func(entry routes.Entry) resolve.Value[underlayRoute] {
+		x := rightProject(entry)
+		if entry.Key.PathID == 1 {
+			x.Value.Prefix = netip.MustParsePrefix("192.0.2.0/24")
+		}
+		return x
+	}
+	var events []cplane.Event
+	for i := range addresses {
+		ev := vpn(t)
+		ev.Route.PathID = uint32(i)
+		events = append(events, ev)
+	}
+	right4 := underlay(t, "2001:db8:9::/64", "192.0.2.4", "2001:db8:ffff::3")
+	right4.Route.PathID = 1
+	events = append(events,
+		underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1"),
+		underlay(t, "2001:db8:1::/48", "192.0.2.3", "2001:db8:ffff::2"),
+		right4)
+	// Right: 3. Left, per pass over the three addresses: 2001:db8:1::7 spends
+	// 1 + 2 lengths + 2 candidates, 2001:db8:2::7 1 + 2 + 1, 192.0.2.1
+	// 1 + 1 + 1. Two passes: 2 * 12 + 3 = 27.
+	for _, maxWork := range []int{26, 27} {
+		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
+			v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+				Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"vpnv4", "ipv6_unicast"}}}}, routes.Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := resolve.NewEngine(v, resolve.Limits{MaxWork: maxWork})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := resolve.Register(e, rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results := e.Update(replay(events...))
+			if maxWork == 26 {
+				if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || e.Status().Ready {
+					t.Fatalf("results=%+v status=%+v, want the budget exceeded", results, e.Status())
+				}
+				return
+			}
+			if len(results) != 0 || !e.Status().Ready || len(p.Results()) != 6 || len(e.Status().Issues) != 0 {
+				t.Fatalf("results=%+v status=%+v pairs=%+v", results, e.Status(), p.Results())
+			}
+			// Two IPv6 addresses at /48 and /32, one IPv4 address at /24.
+			if got := resolve.ProbeLookups(p); got != 5 {
+				t.Fatalf("index lookups = %d, want 5", got)
+			}
+			for _, pair := range p.Results() {
+				a := pair.Left.Service.Address
+				want := map[netip.Addr]int{addresses[0]: 48, addresses[1]: 32, addresses[2]: 24}[a]
+				if pair.Right.Prefix.Bits() != want || !pair.Right.Prefix.Contains(a) {
+					t.Fatalf("%s resolved to %s, want the longest containing prefix /%d", a, pair.Right.Prefix, want)
+				}
+			}
+		})
+	}
+}
+
+// A bucket is charged before the index is read, so an exhausted budget stops
+// a left path before any lookup: none is made for Contains, and an Equal key
+// that cannot be hashed is never used as one.
+func TestExhaustedWorkStopsBeforeTheIndexLookup(t *testing.T) {
+	sid := resolve.Field[vpnRoute, netip.Addr]{Name: "sid", Get: func(v vpnRoute) resolve.Value[netip.Addr] { return resolve.Known(v.Service.Address) }}
+	prefix := resolve.Field[underlayRoute, netip.Prefix]{Name: "prefix", Get: func(v underlayRoute) resolve.Value[netip.Prefix] { return resolve.Known(v.Prefix) }}
+	leftAny := resolve.Field[vpnRoute, any]{Name: "left", Get: func(vpnRoute) resolve.Value[any] { return resolve.Known[any]([]byte("x")) }}
+	rightAny := resolve.Field[underlayRoute, any]{Name: "right", Get: func(underlayRoute) resolve.Value[any] { return resolve.Known[any]("x") }}
+	for name, match := range map[string]resolve.Condition[vpnRoute, underlayRoute]{
+		"contains": resolve.Contains(resolve.Right(prefix), resolve.Left(sid)),
+		"equal":    resolve.Equal(resolve.Left(leftAny), resolve.Right(rightAny)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rule := vpnRule()
+			rule.Match, rule.Rank = match, nil
+			v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+				Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"vpnv4", "ipv6_unicast"}}}}, routes.Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Right: 2 paths. Left: 1 for the path, then the first bucket.
+			e, err := resolve.NewEngine(v, resolve.Limits{MaxWork: 3})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := resolve.Register(e, rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results := e.Update(replay(vpn(t),
+				underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1"),
+				underlay(t, "2001:db8:1::/48", "192.0.2.3", "2001:db8:ffff::2")))
+			if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || resolve.ProbeLookups(p) != 0 {
+				t.Fatalf("results=%+v lookups=%d, want the budget exceeded before any lookup", results, resolve.ProbeLookups(p))
 			}
 		})
 	}
