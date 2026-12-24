@@ -178,7 +178,7 @@ func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGa
 		} else {
 			delete(recovery.pending, k)
 			// A session of another RD may wait for this entry.
-			markFreed(&a.mupSlots.t2stFreed, newMUPFTEID(k.endpoint, k.teid, k.bits))
+			a.mupSlots.freeT2ST(newMUPFTEID(k.endpoint, k.teid, k.bits))
 		}
 	}
 	return keep

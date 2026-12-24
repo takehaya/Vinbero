@@ -593,55 +593,84 @@ func rebindMUP(t *testing.T, vm *vrfbgp.Manager, vrfs map[string][]string) {
 	}
 }
 
-// A binding change in which the holder of an entry leaves for another VRF
-// while two installed sessions move to it gives it to the lower RD, whatever
-// order the three are evaluated in.
-func TestApplyMUP_BindingChangeRotationGivesEntryToLowerRD(t *testing.T) {
-	setup := map[string][]string{"vrf-b": {"100:2"}, "vrf-a": {"100:5"}, "vrf-c": {"100:10"}}
-	after := map[string][]string{"vrf-a": {"100:2", "100:10"}, "vrf-d": {"100:5"}}
-	rds := []string{"65100:2", "65100:5", "65100:10"}
+// A binding change that moves several sessions of one key between VRFs
+// gives each entry to the first session in order that moves there, however
+// the moves are chained, whatever order the sessions are evaluated in.
+func TestApplyMUP_BindingChangeMovesInRDOrder(t *testing.T) {
+	type want struct{ vrf, rd string }
+	cases := []struct {
+		name          string
+		setup, after  map[string][]string
+		rds           []string
+		holds, absent []want
+	}{{
+		name:  "holder leaves for a free entry",
+		setup: map[string][]string{"vrf-b": {"100:2"}, "vrf-a": {"100:5"}, "vrf-c": {"100:10"}},
+		after: map[string][]string{"vrf-a": {"100:2", "100:10"}, "vrf-d": {"100:5"}},
+		rds:   []string{"65100:2", "65100:5", "65100:10"},
+		holds: []want{{"vrf-a", "65100:2"}, {"vrf-d", "65100:5"}},
+	}, {
+		name:  "holder blocked where it goes",
+		setup: map[string][]string{"vrf-b": {"100:2"}, "vrf-a": {"100:5"}, "vrf-c": {"100:10"}, "vrf-d": {"100:50"}},
+		after: map[string][]string{"vrf-a": {"100:2", "100:10"}, "vrf-d": {"100:5", "100:50"}},
+		rds:   []string{"65100:2", "65100:5", "65100:10", "65100:50"},
+		holds: []want{{"vrf-a", "65100:2"}, {"vrf-d", "65100:50"}},
+		// 65100:10 gave up vrf-c for vrf-a, which the lower RD took.
+		absent: []want{{"vrf-c", ""}},
+	}, {
+		name:  "two sessions swap",
+		setup: map[string][]string{"vrf-a": {"100:2"}, "vrf-b": {"100:5"}},
+		after: map[string][]string{"vrf-a": {"100:5"}, "vrf-b": {"100:2"}},
+		rds:   []string{"65100:2", "65100:5"},
+		holds: []want{{"vrf-b", "65100:2"}, {"vrf-a", "65100:5"}},
+	}}
 	rt := func(rd string) string { return "100:" + rd[len("65100:"):] }
-
-	t.Run("T2ST", func(t *testing.T) {
-		dp := newMUPOwnedUplinkFake()
-		vm := vrfbgp.NewManager()
-		rebindMUP(t, vm, setup)
-		d := newDupRDApplierWith(t, dp, vm)
-		for _, rd := range rds {
-			d.Apply(withRTs(dupT2ST(rd, false), rt(rd)))
-		}
-		rebindMUP(t, vm, after)
-		d.ReconcileMUPUplinkInstances()
-		vrfA, _ := vm.VRF().IDForName("vrf-a")
-		vrfD, _ := vm.VRF().IDForName("vrf-d")
-		if got := dp.uplinkOwnerIn(vrfA, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:2") {
-			t.Fatalf("uplink owner in vrf-a %q, want 65100:2", got)
-		}
-		if got := dp.uplinkOwnerIn(vrfD, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:5") {
-			t.Fatalf("uplink owner in vrf-d %q, want 65100:5", got)
-		}
-		d.noFailure(t)
-	})
-	t.Run("T1ST", func(t *testing.T) {
-		fh := newFakeHeadend()
-		vm := vrfbgp.NewManager()
-		rebindMUP(t, vm, setup)
-		d := newDupRDApplierWith(t, fh, vm)
-		for _, rd := range rds {
-			d.Apply(withRTs(dupT1ST(rd, 0x100, false), rt(rd)))
-		}
-		rebindMUP(t, vm, after)
-		d.ReconcileMUPUplinkInstances()
-		vrfA, _ := vm.VRF().IDForName("vrf-a")
-		vrfD, _ := vm.VRF().IDForName("vrf-d")
-		if got := fh.v4owners[fakeHeadendKey(vrfA, "10.1.0.1/32")]; got != bpf.OwnerBGPMUP(65000, "65100:2") {
-			t.Fatalf("downlink owner in vrf-a %q, want 65100:2", got)
-		}
-		if got := fh.v4owners[fakeHeadendKey(vrfD, "10.1.0.1/32")]; got != bpf.OwnerBGPMUP(65000, "65100:5") {
-			t.Fatalf("downlink owner in vrf-d %q, want 65100:5", got)
-		}
-		d.noFailure(t)
-	})
+	for _, tc := range cases {
+		t.Run(tc.name+"/T2ST", func(t *testing.T) {
+			dp := newMUPOwnedUplinkFake()
+			vm := vrfbgp.NewManager()
+			rebindMUP(t, vm, tc.setup)
+			d := newDupRDApplierWith(t, dp, vm)
+			for _, rd := range tc.rds {
+				d.Apply(withRTs(dupT2ST(rd, false), rt(rd)))
+			}
+			rebindMUP(t, vm, tc.after)
+			d.ReconcileMUPUplinkInstances()
+			for _, w := range append(tc.holds, tc.absent...) {
+				id, _ := vm.VRF().IDForName(w.vrf)
+				var owner bpf.OwnerTag
+				if w.rd != "" {
+					owner = bpf.OwnerBGPMUP(65000, w.rd)
+				}
+				if got := dp.uplinkOwnerIn(id, "192.0.2.100", 0x100, 32); got != owner {
+					t.Errorf("uplink owner in %s %q, want %q", w.vrf, got, owner)
+				}
+			}
+			d.noFailure(t)
+		})
+		t.Run(tc.name+"/T1ST", func(t *testing.T) {
+			fh := newFakeHeadend()
+			vm := vrfbgp.NewManager()
+			rebindMUP(t, vm, tc.setup)
+			d := newDupRDApplierWith(t, fh, vm)
+			for _, rd := range tc.rds {
+				d.Apply(withRTs(dupT1ST(rd, 0x100, false), rt(rd)))
+			}
+			rebindMUP(t, vm, tc.after)
+			d.ReconcileMUPUplinkInstances()
+			for _, w := range append(tc.holds, tc.absent...) {
+				id, _ := vm.VRF().IDForName(w.vrf)
+				var owner bpf.OwnerTag
+				if w.rd != "" {
+					owner = bpf.OwnerBGPMUP(65000, w.rd)
+				}
+				if got := fh.v4owners[fakeHeadendKey(id, "10.1.0.1/32")]; got != owner {
+					t.Errorf("downlink owner in %s %q, want %q", w.vrf, got, owner)
+				}
+			}
+			d.noFailure(t)
+		})
+	}
 }
 
 // A re-advertisement that moves an installed T2ST to a VRF a lower RD's
@@ -701,5 +730,41 @@ func TestRetryMUPOwnedCleanup_AsksRetryWhenSuccessorWriteFails(t *testing.T) {
 	d.RetryMUPOwnedCleanup()
 	if d.retries.Load() == before {
 		t.Fatal("no retry asked for after the waiting session's write failed")
+	}
+}
+
+// A move retried by the tracked pass whose old gate cannot be released is a
+// failure of that pass.
+func TestReconcileTracked_ReportsGateReleaseFailedInRetriedMove(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	vm := vrfbgp.NewManager()
+	rebindMUP(t, vm, map[string][]string{"vrf-b": {"100:2"}})
+	d := newDupRDApplierWith(t, dp, vm)
+	d.Apply(withRTs(dupT2ST("65100:2", false), "100:2"))
+	bindMUPImports(t, vm, "vrf-a", "", "", "100:2")
+	dp.createErr = errors.New("transient")
+	d.ReconcileMUPUplinkInstances() // the move fails
+	dp.createErr = nil
+	dp.deleteErr = errors.New("transient") // the old gate stays
+	if err := d.ReconcileTracked(); err == nil {
+		t.Fatal("ReconcileTracked reported no failure while the old gate could not be released")
+	}
+}
+
+// The startup cleanup frees entries no session waits for: nothing is left
+// for the first route to evaluate.
+func TestStartupCleanup_QueuesNoGroupWithoutSessions(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	src := netip.MustParseAddr("fd00:1:1::").As16()
+	entry, _ := buildHeadendEntryFrom(src, "fd00:3:3:c::", false)
+	for i := uint32(0); i < 10; i++ {
+		_ = dp.CreateMupUplinkV4Owned(0, "192.0.2.100", 0x100+i, 32, entry, bpf.OwnerBGPMUP(65000, "65100:1"))
+	}
+	d := newDupRDApplier(t, dp)
+	if n := len(dp.uplinkV4Owners); n != 0 {
+		t.Fatalf("%d uplinks left after the startup cleanup", n)
+	}
+	if n := len(d.mupSlots.t2stFreed); n != 0 {
+		t.Fatalf("%d groups queued for the first route", n)
 	}
 }
