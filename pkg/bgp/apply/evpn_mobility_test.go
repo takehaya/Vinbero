@@ -327,3 +327,19 @@ func TestEVPNReconciliationInstallsTheRT2OfAMACNoLongerLocal(t *testing.T) {
 		t.Errorf("the duplicate MAC left the RT2: %+v", e)
 	}
 }
+
+// An RT2 that comes again with another SID replaces its own contribution:
+// the MAC still has an RT2 throughout, so a duplicate stays one.
+func TestEVPNReplacedRT2KeepsADuplicate(t *testing.T) {
+	a, fh := evpnApplier(t)
+	now := time.Unix(1000, 0)
+	a.evpn.mobility.now = func() time.Time { return now }
+	a.evpn.mobility.macs[macDPKey{100, mobilityMAC}] = &macMobility{duplicate: true}
+	a.evpn.mobility.watch(macDPKey{100, mobilityMAC})
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0))
+	now = now.Add(macDupWindow)
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d3::", "2001:db8::2", 0))
+	if claim(t, a, fh) {
+		t.Error("replacing the RT2 ended a duplicate")
+	}
+}

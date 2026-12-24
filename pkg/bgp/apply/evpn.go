@@ -627,7 +627,7 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 		return false
 	}
 	if replaces {
-		a.forgetEVPNMac(fk, prev)
+		a.dropEVPNMac(fk, prev, false)
 	}
 	a.evpn.fdb[fk] = st
 	a.indexMACByES(fk, st)
@@ -1370,13 +1370,22 @@ func (a *Applier) handOffMac(gone evpnFdbKey, mk macDPKey, mac net.HardwareAddr)
 
 // forgetEVPNMac drops a contribution from the ledgers and releases its peer.
 func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
+	a.dropEVPNMac(fk, st, true)
+}
+
+// dropEVPNMac is forgetEVPNMac; with gone false, fk is being replaced by a
+// new state of its own, so the MAC has not lost its last RT2 and keeps its
+// mobility state.
+func (a *Applier) dropEVPNMac(fk evpnFdbKey, st evpnFdbState, gone bool) {
 	mk := st.dpKey()
 	delete(a.evpn.fdb, fk)
 	if contribs := a.evpn.macContribs[mk]; contribs != nil {
 		delete(contribs, fk)
 		if len(contribs) == 0 {
 			delete(a.evpn.macContribs, mk)
-			a.forgetMobility(mk)
+			if gone {
+				a.forgetMobility(mk)
+			}
 		}
 	}
 	a.unindexMACByES(fk, st)
