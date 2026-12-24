@@ -72,6 +72,10 @@ type RouteWatcher struct {
 	// removals numbers the RTM_DELROUTEs noted in removed. Only the
 	// goroutine that follows the subscription touches it.
 	removals uint64
+	// listSpacing is how many times as long as the last listing pass that
+	// route, link, address or nexthop events started the next one waits
+	// after it ended (listingGate). Tests set it before Start.
+	listSpacing int
 	// subscribe opens the route event stream; routeEach lists a table, and
 	// routeList / routeListFamily replace it in tests.
 	subscribe       func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, options netlink.RouteSubscribeOptions) error
@@ -170,6 +174,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		linkGone:         make(chan struct{}, 1),
 		settleDelay:      defaultSettleDelay,
 		pruneEvery:       defaultPruneEvery,
+		listSpacing:      defaultListSpacing,
 		listed:           make(chan struct{}),
 	}
 	w.subSt = netlinksub.New(w.logger, "routes")
@@ -259,7 +264,10 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // prefix only once the table holds no redistributed route for it
 // (recheckRemoved). A link deleted or set down, a deleted IPv4 address and a
 // deleted nexthop object make it remove the prefixes whose route the kernel
-// dropped with them without an RTM_DELROUTE (followUnnotified).
+// dropped with them without an RTM_DELROUTE (followUnnotified). These
+// listings read whole tables, so after one, the next waits until four times
+// as long as it took has passed, and handles the events of that time
+// together (listingGate): a removal on a large table can wait that long.
 func (w *RouteWatcher) Start(ctx context.Context) error {
 	ns, err := netns.Get()
 	if err != nil {
@@ -413,7 +421,8 @@ func (w *RouteWatcher) onRouteSubError(err error) {
 // follow resyncs the tables, then forwards the subscription's updates until
 // the watcher stops. It subscribes again in ns each time the subscription
 // ends and resyncs then, and repeats a resync that failed when its retry
-// fires.
+// fires. The tables that RTM_DELROUTEs removed routes from, and the prunes
+// asked for, are listed when the listing gate lets them (listDue).
 func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-chan netlink.RouteUpdate, stop chan struct{}) {
 	if err := enterNetns(ns); err != nil {
 		w.logger.Warn("route watcher: cannot enter the network namespace it watches; a resync may list another", zap.Error(err))
@@ -428,6 +437,23 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 	}()
 	listing := netlinksub.NewListing(w.logger, "routes")
 	again := w.resyncOnce(listing)
+	gate := listingGate{spacing: w.listSpacing}
+	defer gate.stop()
+	pruneDue := false
+	// resubscribe subscribes again once the subscription ended and resyncs;
+	// false means the watcher stops.
+	resubscribe := func() bool {
+		close(stop)
+		if !w.subSt.Again(quit, func() error {
+			var err error
+			updates, stop, err = w.subscribeRoutes()
+			return err
+		}) {
+			return false
+		}
+		again = w.resyncOnce(listing)
+		return true
+	}
 	for {
 		select {
 		case <-quit:
@@ -445,53 +471,65 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 				again = listing.Result(err)
 			}
 		case <-w.linkGone:
-			// Take the prunes asked for so far first: one asked for while
-			// this pass runs (a second prune whose timer fires) waits for
-			// the route updates that come meanwhile, on the next pass.
-			// Then drain already-queued route updates so an explicit
-			// RTM_DELROUTE that preceded RTM_DELLINK removes the link's
-			// routes before the prune decides whether a table dump is
-			// needed.
-			pending := w.takePending()
-			if !w.drainBufferedRoutes(updates) {
-				// The resync reads every table, the ones with removed
-				// routes too.
-				w.removed = nil
-				close(stop)
-				if !w.subSt.Again(quit, func() error {
-					var err error
-					updates, stop, err = w.subscribeRoutes()
-					return err
-				}) {
+			pruneDue = true
+		case <-gate.wake:
+			gate.fired()
+		case update, ok := <-updates:
+			if !ok {
+				if !resubscribe() {
 					return
 				}
-				again = w.resyncOnce(listing)
 				continue
 			}
-			// A failed listing is retried as a resync, whose removals
-			// cover the prune, as one already waiting does.
-			if err := errors.Join(w.recheckRemoved(), w.prune(pending)); err != nil && again == nil {
-				again = listing.Result(err)
-			}
-		case update, ok := <-updates:
-			if ok {
-				w.handleRouteUpdate(update)
-				if err := w.recheckAfterBurst(updates); err != nil && again == nil {
-					again = listing.Result(err)
-				}
-				continue
-			}
-			close(stop)
-			if !w.subSt.Again(quit, func() error {
-				var err error
-				updates, stop, err = w.subscribeRoutes()
-				return err
-			}) {
+			w.handleRouteUpdate(update)
+		}
+		if (!pruneDue && len(w.removed) == 0) || !gate.ready(time.Now()) {
+			continue
+		}
+		start := time.Now()
+		ok, err := w.listDue(updates, pruneDue)
+		pruneDue = false
+		if !ok {
+			// The resync reads every table, the ones with removed routes
+			// too, and covers the prune.
+			w.removed = nil
+			if !resubscribe() {
 				return
 			}
-			again = w.resyncOnce(listing)
+			continue
+		}
+		gate.ran(start, time.Now())
+		// A failed listing is retried as a resync, whose removals cover
+		// the prune, as one already waiting does.
+		if err != nil && again == nil {
+			again = listing.Result(err)
 		}
 	}
+}
+
+// listDue rechecks the tables RTM_DELROUTEs removed routes from
+// (recheckRemoved) and runs the prune asked for when pruneDue. It takes the
+// prunes asked for so far first: one asked for while this pass runs (a
+// second prune whose timer fires) waits for the route updates that come
+// meanwhile, on the next pass. Then it handles the route updates already
+// queued, so a burst of removals (a deleted VRF device, a link whose IPv6
+// routes go) reads each table once, and an explicit RTM_DELROUTE that
+// preceded RTM_DELLINK removes the link's routes before the prune decides
+// whether a table dump is needed. ok is false when the subscription ended
+// meanwhile; nothing was listed then.
+func (w *RouteWatcher) listDue(updates <-chan netlink.RouteUpdate, pruneDue bool) (bool, error) {
+	var pending pendingPrune
+	if pruneDue {
+		pending = w.takePending()
+	}
+	if !w.drainBufferedRoutes(updates) {
+		return false, nil
+	}
+	err := w.recheckRemoved()
+	if pruneDue {
+		err = errors.Join(err, w.prune(pending))
+	}
+	return true, err
 }
 
 // Listed is closed once a resync, the one Start runs or a retry of it, has
@@ -538,18 +576,6 @@ func (w *RouteWatcher) prune(p pendingPrune) error {
 		w.onPruneDone()
 	}
 	return err
-}
-
-// recheckAfterBurst handles the route updates already queued behind one that
-// removed a route, then rechecks the tables they removed routes from, so a
-// burst of removals (a deleted VRF device, a link whose IPv6 routes go) reads
-// each table once. A channel found closed is left to the next receive.
-func (w *RouteWatcher) recheckAfterBurst(updates <-chan netlink.RouteUpdate) error {
-	if len(w.removed) == 0 {
-		return nil
-	}
-	w.drainBufferedRoutes(updates)
-	return w.recheckRemoved()
 }
 
 // recheckRemoved reads each table an RTM_DELROUTE removed a route from, in
