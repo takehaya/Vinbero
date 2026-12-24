@@ -41,10 +41,10 @@ H.Encaps.L2 送信側（customer port）
        read-before-writeにより既存エントリと同じなら書き込みをスキップする
        リモートエントリ（is_remote=1）は上書きしない
     ③ dst MACチェック
-       ├─ broadcast/multicast → BUM meta + XDP_PASS → TC clone-to-self flood
+       ├─ broadcast/multicast → BUM meta + XDP_PASS → TC clone flood
        ├─ fdb_map hit, local → XDP_PASS → bridge forwarding
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
-       └─ fdb_map miss → BUM meta + XDP_PASS → TC clone-to-self flood
+       └─ fdb_map miss → BUM meta + XDP_PASS → TC clone flood
 
   bd_id == 0 の場合:
     MAC学習なし。全フレームを直接 H.Encaps.L2 で SRv6 encap する（P2P用）
@@ -70,14 +70,16 @@ FDBウォッチャー（補助）
 ### BUM転送
 
 XDPは1パケットに対して1アクションしか返せないため、パケットクローンができません。
-BUMトラフィックはTC BPFのclone-to-selfパターンで対向PEに転送します。
+BUMトラフィックはTC BPFでPEごとにcloneして対向PEに転送します。
 
 処理の流れは以下の通りです。
 1. XDPがBUMフレームを検出し、`bpf_xdp_adjust_meta` で vlan_id をメタデータに書き込んでXDP_PASSする
-2. TC Mode 1がメタデータを読み取り、bd_peer_mapの各PEに対してclone_redirectで自分に再投入する
+2. TC Mode 1 がメタデータを読み取り、bd_peer_map の各 PE に対して clone_redirect で copy device (`vinbero-bum`) の ingress に投入する
 3. TC Mode 2 が個別の clone に SRv6 ヘッダを付与し、フレームの VLAN tag を inner frame に書き戻して redirect する
 
 tag を書き戻すのは、kernel が tc より前に、外側の VLAN tag をパケットデータから `skb->vlan_tci` に移すためです。generic XDP でも native XDP でも同じです。この tag を `bpf_skb_vlan_pop` で外すと、次の tag (QinQ フレームの内側の tag) が同じように `skb->vlan_tci` に移ります。そこに残った tag は SRv6 パケットに付いて送信されるので、TC Mode 2 はこの tag も外します。inner frame には、外した tag を TPID と TCI (priority を含む) のまま戻します。xdp モードと既知 unicast がフレームを運ぶときと同じ形です。untagged の回線のフレームに付いた priority tag (VID 0) も戻します。NIC が XDP より前に外した tag (RX VLAN offload) も `skb->vlan_tci` に入っています。XDP はこの tag を見ていませんが、これも同じように戻します。tag が 3 つ以上あるフレームはコピーしません。
+
+copy device は、vinberod が起動時に作る veth です。相手側の端 (`vinbero-bum-p`) は down のままにするので、copy device は自分からは何も送らず、clone のほかは何も受け取りません。TCX ingress に `vinbero_tc_ingress` を載せ、XDP の program は載せません。clone を入力ポートの ingress に戻すと、generic XDP では clone が XDP の program をもう一度通ります。そのときには kernel が外側の VLAN tag を `skb->vlan_tci` に移しているので、tag 付きの回線の clone は、そのポートの untagged の回線 (`{ifindex, 0}`) のフレームとして扱われます。default-deny なら破棄され、そこに別の顧客の回線があれば、その回線の peer へ encap されます。copy device に入れた clone は XDP を通らないので、generic XDP でも native XDP でも同じ経路で encap されます。TC Mode 2 は、送信元の AC を `skb->cb` から読み、その AC の ingress VRF と FIB を引きます。copy device を作れないとき (同じ名前の veth でない device がある、TCX の program を attach できないなど) は警告をログに出し、clone を入力ポートの ingress に戻します。native XDP ではそれで動きますが、generic XDP では上の問題が残ります。vinberod が止まると copy device を削除します。`graceful_restart` では残します ([persistence.md](persistence.md#xdp-program-の-attach))。
 
 ### Port VLAN
 

@@ -11,6 +11,7 @@ Attaches are managed per interface. One attach is a pair: the XDP entry program 
 - Attaching the same interface again in the same mode succeeds without touching the kernel. Attaching it again in a different mode is refused with `FAILED_PRECONDITION`; detach it first
 - On a daemon running with `settings.l2.bum_mode: xdp`, an attach in a mode other than `internal.bpf.device_mode` is refused with `FAILED_PRECONDITION`, because the BPF programs for xdp-mode BUM are built for a single XDP mode (see "BUM in xdp mode" below)
 - Interfaces in `internal.devices` are attached through the same path. The config owns them, so they are not recorded in the state file, detach is refused, and the mode is fixed to `internal.bpf.device_mode`
+- At start the daemon makes the copy device that BUM copies pass through (`vinbero-bum`, [fdb_vrf.md](fdb_vrf.md#bum-forwarding)) and puts only `vinbero_tc_ingress` on its TCX ingress. It is not something DeviceService attaches. An XDP program on the copy device would make the copies pass XDP again
 
 By default the bpf_link is not pinned. The attach is tied to the daemon's lifetime and is removed from the kernel when the daemon exits. After a restart, recovery is done by attaching again from the state file (the same approach as for the other resources in [persistence.md](persistence.md)). With `settings.graceful_restart.enabled`, the link is pinned and stays attached even when the daemon stops. The next daemon takes the link over ([attaching the XDP program in persistence.md](persistence.md#attaching-the-xdp-program)).
 

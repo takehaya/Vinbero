@@ -66,6 +66,11 @@ type deviceLinkOps interface {
 	// replace puts this process's program of kind (pinXDP, pinTCX) on l, a
 	// link an earlier process attached.
 	replace(l link.Link, kind string) error
+	// bumCopyDev returns the ifindex of the device the tc BUM copies are
+	// cloned into (bum_copy_dev.go), making it when there is none.
+	bumCopyDev() (int, error)
+	// removeBumCopyDev deletes the copy device at ifindex.
+	removeBumCopyDev(ifindex int) error
 }
 
 type kernelLinkOps struct{ v *Vinbero }
@@ -161,6 +166,8 @@ func (v *Vinbero) AttachConfigDevices() error {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	v.detachLeftoverLinksLocked()
+	// Before the devices: their TC programs clone the BUM copies into it.
+	v.openBumCopyDevLocked()
 	for _, dev := range v.devices {
 		if _, err := v.attachLocked(dev.Name, ""); err != nil {
 			return err
@@ -711,9 +718,12 @@ func (v *Vinbero) sweepUnattachedPinsLocked() {
 	if v.pins == nil {
 		return
 	}
-	keep := make(map[int]bool, len(v.attached))
+	keep := make(map[int]bool, len(v.attached)+1)
 	for _, a := range v.attached {
 		keep[a.Ifindex] = true
+	}
+	if v.bumDev != nil {
+		keep[v.bumDev.ifindex] = true
 	}
 	n, err := v.pins.sweep(keep)
 	if err != nil {
@@ -743,6 +753,13 @@ func (v *Vinbero) TakeOverPrograms() error {
 	defer v.devMu.Unlock()
 	var errs []error
 	taken := 0
+	// The copy device first: the devices' new TC programs clone into it.
+	if v.bumDev != nil && v.bumDev.taken {
+		taken++
+		if err := v.takeOverBumCopyDevLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, a := range v.attached {
 		if !a.xdpTaken && !a.tcTaken {
 			continue
@@ -816,12 +833,13 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 }
 
 // closeAllDevices detaches every device: all XDP links first, then all TC
-// links (see closeLinks for the order). Under graceful restart the links stay
-// pinned, so the devices stay attached for the next process.
+// links (see closeLinks for the order), then the copy device's, into which
+// the TC programs clone. Under graceful restart the links stay pinned, so
+// the devices stay attached for the next process.
 func (v *Vinbero) closeAllDevices() error {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	err := v.closeAttachments(false, slices.Collect(maps.Values(v.attached))...)
 	clear(v.attached)
-	return err
+	return errors.Join(err, v.closeBumCopyDevLocked())
 }

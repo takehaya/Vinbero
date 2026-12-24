@@ -33,6 +33,9 @@ type Vinbero struct {
 	attached  map[string]*deviceAttachment
 	devOps    deviceLinkOps // nil = the kernel; tests replace it
 	stopWatch func()        // stops WatchDevices; guarded by devMu
+	// bumDev is the device the tc BUM copies are cloned into; nil without
+	// one (bum_copy_dev.go). Guarded by devMu.
+	bumDev *bumCopyDev
 	// unsaved names the detached devices whose state write failed, so a
 	// retried detach writes the state again instead of NOT_FOUND. Guarded
 	// by devMu.

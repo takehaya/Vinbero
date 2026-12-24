@@ -180,10 +180,14 @@ func TestGracefulRestart_KernelDeletedDeviceUnpins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	links := 0
+	links, copyDev := 0, 0
 	for _, e := range entries {
 		_, i, _, ok := parsePinName(e.Name())
 		if !ok {
+			continue
+		}
+		if v.bumDev != nil && i == v.bumDev.ifindex {
+			copyDev++
 			continue
 		}
 		links++
@@ -191,8 +195,8 @@ func TestGracefulRestart_KernelDeletedDeviceUnpins(t *testing.T) {
 			t.Errorf("pin of the deleted device left: %s", e.Name())
 		}
 	}
-	if links != 2 {
-		t.Errorf("link pins = %v, want kgr1's XDP and TCX", entries)
+	if links != 2 || copyDev != 1 {
+		t.Errorf("link pins = %v, want kgr1's XDP and TCX, and the copy device's TCX", entries)
 	}
 }
 

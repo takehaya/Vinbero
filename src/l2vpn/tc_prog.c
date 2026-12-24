@@ -8,7 +8,8 @@
 SEC("tc")
 int vinbero_tc_ingress(struct __sk_buff *skb)
 {
-    // Mode 2: Encap — clone returned to self with PE info in cb[]
+    // Mode 2: Encap — a clone Mode 1 made, on the copy device or back on
+    // its source AC, with its request in cb[] (l2vpn/tc_bum.h)
     if (skb->cb[0] == TC_CB_ENCAP_MAGIC) {
         struct bd_peer_key pk = { .bd_id = (__u16)skb->cb[1], .index = (__u16)skb->cb[2] };
         struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);

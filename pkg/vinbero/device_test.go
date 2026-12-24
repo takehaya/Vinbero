@@ -48,6 +48,10 @@ type fakeLinkOps struct {
 	// calls lists every attach ("attach xdp:<ifindex>") and replace
 	// ("replace tc:<ifindex>") in order.
 	calls []string
+	// copyDev is the ifindex of the copy device; 0 has none, and making
+	// one fails. removed counts its removals.
+	copyDev int
+	removed int
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -102,6 +106,20 @@ func (f *fakeLinkOps) replace(l link.Link, kind string) error {
 	}
 	f.replaced = append(f.replaced, l.(*fakeLink).name)
 	f.calls = append(f.calls, "replace "+l.(*fakeLink).name)
+	return nil
+}
+
+func (f *fakeLinkOps) bumCopyDev() (int, error) {
+	if f.copyDev == 0 {
+		return 0, errors.New("no copy device in this test")
+	}
+	return f.copyDev, nil
+}
+
+func (f *fakeLinkOps) removeBumCopyDev(ifindex int) error {
+	if ifindex == f.copyDev {
+		f.removed++
+	}
 	return nil
 }
 
