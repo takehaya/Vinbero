@@ -30,7 +30,8 @@
 
 // gtp6_d_build_srv6 performs the transform once the GTP-U header is parsed.
 // patch_args != 0 writes the GTP6 Args.Mob.Session (TEID + QFI/RQI, 5 bytes;
-// the gNB IPv6 is not carried in the SID) at entry->args_offset. The F-TEID
+// the gNB IPv6 is not carried in the SID) at entry->args_offset of the last
+// SID, and of the DA too when the list has one SID. The F-TEID
 // uplink toward a plain direct (End.DT6) SID passes patch_args=0.
 static __always_inline int gtp6_d_build_srv6(
     struct xdp_md *ctx,
@@ -71,6 +72,7 @@ static __always_inline int gtp6_d_build_srv6(
     __u8 qfi = gtp_info->qfi;
     __u8 rqi = gtp_info->rqi;
     __u8 args_offset = entry->args_offset;
+    __u8 num_segments = entry->num_segments;
 
     // Single adjust_head: replace IPv6+UDP+GTP-U with IPv6+SRH.
     if (bpf_xdp_adjust_head(ctx, delta))
@@ -119,30 +121,30 @@ static __always_inline int gtp6_d_build_srv6(
     if (copy_segments_to_srh(srh_segments, data_end, entry->segments, entry->num_segments) != 0)
         return XDP_DROP;
 
-    // Patch GTP6 Args.Mob.Session (5 bytes: QFI/RQI + TEID, RFC 9433 §6.1 order)
-    // into DA and the first SRH segment. Max valid offset is 11 (offset + 5 <=
-    // 16). Skipped for the F-TEID uplink toward a plain direct (End.DT6) SID.
+    // Write the GTP6 Args.Mob.Session (5 bytes: QFI/RQI + TEID, RFC 9433 §6.1
+    // order) into the last SID, SRH[0], as End.M.GTP6.D does (RFC 9433 §6.3
+    // S08). The outer DA is the first SID; it carries the arguments only when
+    // it is also the last one, so a transit SID keeps the value the operator
+    // gave it. Max valid offset is 11 (offset + 5 <= 16). Skipped for the
+    // F-TEID uplink toward a plain direct (End.DT6) SID.
     if (patch_args) {
         if (args_offset > 11)
             return xdp_drop_ctx(ctx, STATS_GTP_DROP);
         __be32 teid_be = bpf_htonl(teid);
         __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
 
-        __u8 *da = (__u8 *)&outer_ip6h->daddr;
-        __u8 *da_ptr = da + args_offset;
-        if ((void *)(da_ptr + 5) > data_end)
+        __u8 *last = (__u8 *)srh_segments + args_offset;
+        if ((void *)(last + 5) > data_end)
             return XDP_DROP;
-        da_ptr[0] = qfi_rqi;
-        __builtin_memcpy(da_ptr + 1, &teid_be, 4);
+        last[0] = qfi_rqi;
+        __builtin_memcpy(last + 1, &teid_be, 4);
 
-        __u8 first_seg = srh->first_segment;
-        if (first_seg < MAX_SEGMENTS) {
-            void *seg_ptr = srh_segments + ((__u32)first_seg * 16);
-            __u8 *seg = (__u8 *)seg_ptr + args_offset;
-            if ((void *)(seg + 5) > data_end)
+        if (num_segments == 1) {
+            __u8 *da = (__u8 *)&outer_ip6h->daddr + args_offset;
+            if ((void *)(da + 5) > data_end)
                 return XDP_DROP;
-            seg[0] = qfi_rqi;
-            __builtin_memcpy(seg + 1, &teid_be, 4);
+            da[0] = qfi_rqi;
+            __builtin_memcpy(da + 1, &teid_be, 4);
         }
     }
 

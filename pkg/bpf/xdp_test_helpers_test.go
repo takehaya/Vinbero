@@ -1125,6 +1125,7 @@ const (
 	actionEndMGTP6E   = uint8(vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E)
 	modeHMGTP4D       = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D)
 	modeHMGTP4DTeid   = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)
+	modeHMGTP6D       = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D)
 	modeHMGTP6DTeid   = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D_TEID)
 	modeHEncaps       = uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS)
 )
@@ -1188,6 +1189,62 @@ func (h *xdpTestHelper) createHeadendEntryGTP(prefix string, srcAddr [16]byte, s
 			h.t.Fatalf("Failed to create GTP headend entry: %v", err)
 		}
 		h.t.Cleanup(func() { _ = h.mapOps.DeleteHeadendV4In(vrf, prefix, OwnerRPC) })
+	}
+}
+
+// createHeadendEntryGTP6 creates a headend v6 entry with H.M.GTP6.D mode and args_offset
+func (h *xdpTestHelper) createHeadendEntryGTP6(prefix string, srcAddr [16]byte, segments [10][16]byte, numSegments uint8, argsOffset uint8) {
+	h.t.Helper()
+	entry := &HeadendEntry{
+		Mode:        modeHMGTP6D,
+		NumSegments: numSegments,
+		SrcAddr:     srcAddr,
+		Segments:    segments,
+		ArgsOffset:  argsOffset,
+	}
+	for _, vrf := range h.vrfsForHeadend() {
+		if err := h.mapOps.CreateHeadendV6In(vrf, prefix, entry, OwnerRPC); err != nil {
+			h.t.Fatalf("Failed to create GTP6 headend entry: %v", err)
+		}
+		h.t.Cleanup(func() { _ = h.mapOps.DeleteHeadendV6In(vrf, prefix, OwnerRPC) })
+	}
+}
+
+// verifyGTPArgsInLastSID checks the SIDs of an H.M.GTP4.D / H.M.GTP6.D output
+// built from segs: the arguments are at off in the last SID, SRH[0]; the outer
+// DA is the first SID and carries them only when it is also the last one;
+// every other SID, and every other byte, is as configured. It then checks that
+// the inner IPv4 packet starts right after the SRH.
+func verifyGTPArgsInLastSID(t *testing.T, pkt []byte, segs []string, off int, args []byte) {
+	t.Helper()
+	n := len(segs)
+	srhOff := ethHeaderLen + ipv6HeaderLen
+	innerOff := srhOff + srhBaseLen + 16*n
+	if len(pkt) < innerOff+ipv4HeaderLen {
+		t.Fatalf("output packet too short for %d SIDs: %d bytes", n, len(pkt))
+	}
+	sid := func(s string, withArgs bool) []byte {
+		b := append([]byte(nil), net.ParseIP(s).To16()...)
+		if withArgs {
+			copy(b[off:], args)
+		}
+		return b
+	}
+	if got, want := pkt[ethHeaderLen+24:ethHeaderLen+40], sid(segs[0], n == 1); !bytes.Equal(got, want) {
+		t.Errorf("outer DA = %x, want %x", got, want)
+	}
+	if sl := int(pkt[srhOff+3]); sl != n-1 {
+		t.Errorf("Segments Left = %d, want %d", sl, n-1)
+	}
+	// SRH[i] holds segs[n-1-i]; SRH[0] is the last SID.
+	for i := 0; i < n; i++ {
+		at := srhOff + srhBaseLen + 16*i
+		if got, want := pkt[at:at+16], sid(segs[n-1-i], i == 0); !bytes.Equal(got, want) {
+			t.Errorf("SRH[%d] = %x, want %x", i, got, want)
+		}
+	}
+	if v := pkt[innerOff] >> 4; v != 4 {
+		t.Errorf("byte after the SRH = %#02x, want the inner IPv4 header", pkt[innerOff])
 	}
 }
 
@@ -1339,6 +1396,13 @@ func (h *xdpTestHelper) createSidFunctionGTP6E(prefix string, argsOffset uint8, 
 // Structure: [Eth][IPv6][SRH(nexthdr=UDP, SL=1)][UDP:2152][GTP-U][Inner IPv4 ICMP]
 // Used for testing End.M.GTP6.D which receives SRv6 with GTP-U inside.
 func buildSRv6WithGTPUPayload(outerSrc net.IP, sid net.IP, nextSeg net.IP, teid uint32, qfi uint8, argsOffset uint8, innerSrc, innerDst net.IP) ([]byte, error) {
+	return buildSRv6WithGTPUPayloadSegs(outerSrc, sid, []net.IP{nextSeg}, teid, qfi, innerSrc, innerDst)
+}
+
+// buildSRv6WithGTPUPayloadSegs is buildSRv6WithGTPUPayload with the segments
+// that follow sid given in the order the packet visits them: the SRH holds
+// [rest reversed..., sid] with Segments Left pointing at sid.
+func buildSRv6WithGTPUPayloadSegs(outerSrc net.IP, sid net.IP, rest []net.IP, teid uint32, qfi uint8, innerSrc, innerDst net.IP) ([]byte, error) {
 	// Build inner: [IPv4][ICMP][payload]
 	innerIP := &layers.IPv4{
 		Version: 4, IHL: 5, TTL: 64,
@@ -1372,18 +1436,21 @@ func buildSRv6WithGTPUPayload(outerSrc net.IP, sid net.IP, nextSeg net.IP, teid 
 
 	udpGtpPayload := append(udpHdr, gtpPayload...)
 
-	// SRH: 2 segments [nextSeg, sid], SL=1, nexthdr=17 (UDP)
-	numSegments := 2
+	// SRH: [rest reversed..., sid], SL at sid, nexthdr=17 (UDP)
+	numSegments := len(rest) + 1
 	srhLen := 8 + numSegments*16
 	srh := make([]byte, srhLen)
 	srh[0] = 17                     // nexthdr = UDP
 	srh[1] = byte((srhLen - 8) / 8) // hdrlen
 	srh[2] = 4                      // routing type = SRH
-	srh[3] = 1                      // segments_left = 1
+	srh[3] = byte(numSegments - 1)  // segments_left: the active SID is sid
 	srh[4] = byte(numSegments - 1)  // last_entry
-	// segments: [0]=nextSeg, [1]=sid (reversed order per RFC)
-	copy(srh[8:24], nextSeg.To16())
-	copy(srh[24:40], sid.To16())
+	// Reversed order per RFC 8754: SRH[0] is the last segment.
+	for i, seg := range rest {
+		at := 8 + 16*(len(rest)-1-i)
+		copy(srh[at:at+16], seg.To16())
+	}
+	copy(srh[8+16*len(rest):], sid.To16())
 
 	// IPv6 header
 	ipv6 := make([]byte, 40)
