@@ -102,8 +102,9 @@ func TestRouteWatcherFollowsARouteTheLibraryCannotDecode_Kernel(t *testing.T) {
 }
 
 // A first IPv4 route larger than the first part of a dump on a socket that
-// never received (a multipath route of 300 next hops) does not end the dump
-// empty.
+// never received does not end the dump empty. The route has 600 next hops,
+// about 10 KiB: more than that first part, one page capped near 8 KiB, with
+// pages of 4 KiB to 64 KiB.
 func TestDumpTableRoutesReadsALargeFirstRoute_Kernel(t *testing.T) {
 	inTestNetns(t)
 	ip(t, "link", "add", "rtbig0", "type", "dummy")
@@ -114,7 +115,7 @@ func TestDumpTableRoutesReadsALargeFirstRoute_Kernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	var hops []*netlink.NexthopInfo
-	for i := range 300 {
+	for i := range 600 {
 		hops = append(hops, &netlink.NexthopInfo{LinkIndex: l.Attrs().Index, Gw: net.IPv4(10, 50, byte(i/200+1), byte(i%200+2))})
 	}
 	_, dst, _ := net.ParseCIDR("1.0.0.0/8")
