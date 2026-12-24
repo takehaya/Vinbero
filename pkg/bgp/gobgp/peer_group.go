@@ -38,6 +38,10 @@ type dynamicEvictReq struct {
 
 const dynamicEvictQueueSize = int(bgp.MaxDynamicPeersLimit)
 
+// logMsgEvictedOverCapDynamicPeer is logged, with the peer address, each time
+// the eviction worker deletes a dynamic peer over its range's cap.
+const logMsgEvictedOverCapDynamicPeer = "evicted over-cap dynamic BGP peer"
+
 // PutPeerGroup creates or updates a reusable GoBGP PeerGroup with inline
 // ApplyPolicy (GoBGP's SetPolicyAssignment rejects peer-group names via
 // netip.ParseAddr).
@@ -1223,7 +1227,7 @@ func (s *Session) processDynamicEvict(ctx context.Context, srv *gobgpsrv.BgpServ
 		s.logger.Debug("evicted failed dynamic BGP handshake", zap.String("peer", req.addr))
 		return
 	}
-	s.logger.Warn("evicted over-cap dynamic BGP peer", zap.String("peer", req.addr))
+	s.logger.Warn(logMsgEvictedOverCapDynamicPeer, zap.String("peer", req.addr))
 }
 
 // shouldEvictGhostDynamicPeer reports whether live is a dynamic neighbor that
