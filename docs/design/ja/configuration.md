@@ -313,7 +313,7 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 | 8,192 | 44 MiB | 48 MiB |
 | 16,384 | 64 MiB を超える | 64 MiB を超える |
 
-既定の 64 MiB はこの controller の 8,192 session 分の memory に当たります。それだけの session を持つには、input policy の `max_paths` (既定 4096) を session の数に ISD などの経路を足した数以上に、`quotas.max_headend_entries` (既定 4096) を下りの entry と上りの entry の合計以上に上げます (共有される MUP の gate は数えません)。16,384 session では replay の終わりの評価が `call_timeout_ms` の既定 (2 秒) を超えることがあるので、memory と合わせて call timeout も見直します。controller や build の toolchain で値は変わるので、実際の値は harness の `MemoryStats` と `MEM_PAGES` で確かめ、余裕を足して決めます。
+既定の 64 MiB はこの controller の 8,192 session 分の memory に当たります。それだけの session を持つには、input policy の `max_paths` (既定 4096) を session の数に ISD などの経路を足した数以上に、`quotas.max_headend_entries` (既定 4096) を下りの entry と上りの entry の合計以上に上げます (共有される MUP の gate は数えません)。session の数は時間でも制限されます。replay の後に経路が変わる呼び出しは毎回すべての session を評価し直し、replay を終えてすべての session を初めて評価する呼び出しが最も長くかかります。負荷の高い server の 2 core では、8,192 session で `call_timeout_ms` の既定 (2 秒) の大半を使い、16,384 session で超えました。timeout を過ぎた呼び出しは instance を止めて出力を撤去し、再起動後の replay も同じだけかかるので、再起動を繰り返した後に plugin は止まったままになります。8,192 前後より多い session を持つときや、遅い host、負荷の高い host では、memory と合わせて call timeout も上げます。controller、build の toolchain、host で値は変わるので、実際の値は harness の `MemoryStats`、`MEM_PAGES`、replay にかかる時間で確かめ、余裕を足して決めます。
 
 ### `bgp.peers[]` の timer
 
