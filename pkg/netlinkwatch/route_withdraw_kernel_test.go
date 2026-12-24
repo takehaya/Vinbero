@@ -134,9 +134,18 @@ func marker(t *testing.T, sink *lockedSink, oif int, first, second string) {
 func assertNotRemoved(t *testing.T, sink *lockedSink, cidr string) {
 	t.Helper()
 	time.Sleep(400 * time.Millisecond)
-	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: false}
-	if slices.Contains(sink.get(), gone) {
-		t.Fatalf("%s delivered as removed while the table still holds a route for it: %v", cidr, sink.get())
+	notRemovedYet(t, sink, cidr)
+}
+
+// notRemovedYet checks that none of cidrs has been removed so far, so that a
+// removal the test waits for next comes from what it does next.
+func notRemovedYet(t *testing.T, sink *lockedSink, cidrs ...string) {
+	t.Helper()
+	for _, cidr := range cidrs {
+		gone := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: false}
+		if slices.Contains(sink.get(), gone) {
+			t.Fatalf("%s delivered as removed while the table still holds a route for it: %v", cidr, sink.get())
+		}
 	}
 }
 
@@ -193,6 +202,7 @@ func TestRouteWatcherRemovesTheRoutesOfAPortSetDown_Kernel(t *testing.T) {
 	waitCall(t, sink, "10.21.0.0/24", true)
 	waitCall(t, sink, "10.22.0.0/24", true)
 
+	notRemovedYet(t, sink, "10.21.0.0/24", "10.22.0.0/24")
 	if err := netlink.LinkSetDown(l); err != nil {
 		t.Fatalf("LinkSetDown: %v", err)
 	}
@@ -213,6 +223,7 @@ func TestRouteWatcherRemovesTheRoutesOfAPortThatLostItsAddress_Kernel(t *testing
 	mustRouteAdd(t, gw)
 	waitCall(t, sink, "10.24.0.0/24", true)
 
+	notRemovedYet(t, sink, "10.24.0.0/24")
 	if err := netlink.AddrDel(l, addr); err != nil {
 		t.Fatalf("AddrDel: %v", err)
 	}
@@ -230,6 +241,7 @@ func TestRouteWatcherRemovesTheRoutesOfADeletedNexthop_Kernel(t *testing.T) {
 	waitCall(t, sink, "10.25.0.0/24", true)
 	waitCall(t, sink, "2001:db8:25::/64", true)
 
+	notRemovedYet(t, sink, "10.25.0.0/24", "2001:db8:25::/64")
 	ip(t, "nexthop", "del", "id", "77")
 	waitCall(t, sink, "10.25.0.0/24", false)
 	// Let the second prune of that deletion run first, without removing the
@@ -247,6 +259,7 @@ func TestRouteWatcherRemovesTheRoutesOfANexthopWhoseLinkLostCarrier_Kernel(t *te
 	ip(t, "route", "add", "10.26.0.0/24", "nhid", "79", "table", "100", "proto", "static")
 	waitCall(t, sink, "10.26.0.0/24", true)
 
+	notRemovedYet(t, sink, "10.26.0.0/24")
 	ip(t, "link", "set", "rtcar0", "carrier", "off") // rtcar0 stays up
 	waitCall(t, sink, "10.26.0.0/24", false)
 }
