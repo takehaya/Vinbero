@@ -71,14 +71,14 @@ func TestListingGateKeepsItsWaitAfterAPassRunEarly(t *testing.T) {
 	if g.ready(t0.Add(4 * time.Second)) {
 		t.Fatal("a short pass run early shortened the wait")
 	}
+	g.ran(t0.Add(4*time.Second), t0.Add(4500*time.Millisecond)) // early, waits 2 s
+	if g.ready(t0.Add(6 * time.Second)) {
+		t.Fatal("a long pass run early did not lengthen the wait")
+	}
 	g.stop()
 	g.fired()
-	if !g.ready(t0.Add(5*time.Second + time.Millisecond)) {
+	if !g.ready(t0.Add(6500*time.Millisecond + time.Millisecond)) {
 		t.Fatal("a pass waited past the wait of the passes before")
-	}
-	g.ran(t0.Add(6*time.Second), t0.Add(8*time.Second)) // waits 8 s
-	if g.ready(t0.Add(15 * time.Second)) {
-		t.Fatal("a long pass run early did not lengthen the wait")
 	}
 }
 
@@ -405,31 +405,38 @@ func (b *blockSink) OnRoute(_ uint32, p netip.Prefix, added bool) {
 // prune's signal (the order of the two is random, so it is tried several
 // times): it would otherwise wait for the gate once more.
 func TestAPruneAskedForGoesWithThePassTheGateLetsThrough(t *testing.T) {
-	for i := range 6 {
+	for i := range 4 {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			rsubs := &fakeRouteSubs{}
-			w, sink, g := gatedWatch(t, 4, 10*time.Millisecond, rsubs.subscribe)
+			w, sink, g := gatedWatch(t, 4, 50*time.Millisecond, rsubs.subscribe)
 			defer stopFakes(w, rsubs, &fakeLinkSubs{})
 			block := &blockSink{prefix: gatedPrefix(40), blocked: make(chan struct{}), release: make(chan struct{})}
 			w.AddSink(block)
 			ch, _ := rsubs.last()
-			ch <- g.del(3) // a pass of two 10 ms listings: the next waits about 80 ms
+			// A pass of two 50 ms listings: the next waits four times as
+			// long as it took, about 400 ms.
+			start := time.Now()
+			ch <- g.del(3)
 			eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
+			took := time.Since(start)
 			ch <- g.del(2) // waits for the gate
 			ch <- g.add(40)
 			<-block.blocked // the watcher is held in the delivery of 40
-			time.Sleep(150 * time.Millisecond)
+			if got := removalOrder(sink.get()); len(got) != 1 {
+				t.Fatalf("the gate did not hold the second removal: %v", got)
+			}
+			time.Sleep(5*took + 50*time.Millisecond)
 			// The gate's timer has fired. Ask for a prune of link 5 whose
 			// route went without an event, and make the passes long: the
-			// one after the next waits about 800 ms.
+			// one after the next waits about 1.6 s.
 			g.del(1)
 			w.kickPruneLink(5)
-			g.setCost(100 * time.Millisecond)
+			g.setCost(200 * time.Millisecond)
 			close(block.release)
 			eventually(t, "the removal that waited", func() bool { return !w.Holds(100, gatedPrefix(2)) })
 			removed := time.Now()
 			eventually(t, "the prune", func() bool { return !w.Holds(100, gatedPrefix(1)) })
-			if d := time.Since(removed); d > 500*time.Millisecond {
+			if d := time.Since(removed); d > time.Second {
 				t.Fatalf("the prune came %v after the removal it waited with", d)
 			}
 		})

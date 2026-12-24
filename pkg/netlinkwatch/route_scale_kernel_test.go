@@ -115,6 +115,9 @@ func TestRouteRemovalCostByTableSize_Scale(t *testing.T) {
 			if err := w.resync(); err != nil {
 				t.Fatal(err)
 			}
+			if got := sink.added.Load(); got != int64(n) {
+				t.Fatalf("the resync delivered %d prefixes, want %d", got, n)
+			}
 			const reps = 20
 			var took []time.Duration
 			var ms0, ms1 runtime.MemStats
