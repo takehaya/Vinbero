@@ -33,10 +33,17 @@ import (
 
 func scaleTest(t *testing.T) {
 	t.Helper()
+	scaleOptIn(t)
+	inTestNetns(t)
+}
+
+// scaleOptIn skips the test unless VINBERO_ROUTE_SCALE is set; the other
+// variables are read only then.
+func scaleOptIn(t *testing.T) {
+	t.Helper()
 	if os.Getenv("VINBERO_ROUTE_SCALE") == "" {
 		t.Skip("set VINBERO_ROUTE_SCALE=1 to measure the cost of a removal on a large table")
 	}
-	inTestNetns(t)
 }
 
 // scalePrefix is the i-th /24 from 10.0.0.0.
@@ -96,6 +103,7 @@ func (s *countSink) OnRoute(_ uint32, _ netip.Prefix, added bool) {
 // One removal of a route whose prefix has no other route: the time and the
 // allocations of the recheck it starts, by table size.
 func TestRouteRemovalCostByTableSize_Scale(t *testing.T) {
+	scaleOptIn(t)
 	for _, n := range scaleSizes(t) {
 		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			scaleTest(t)
@@ -172,6 +180,7 @@ func scaleSizes(t *testing.T) []int {
 // started watcher: how far behind the removals reach the sink, how much CPU
 // the process uses, and whether the route subscription overflows.
 func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
+	scaleOptIn(t)
 	n := 100000
 	if s := os.Getenv("VINBERO_ROUTE_SCALE_RATE_ROUTES"); s != "" {
 		var err error
