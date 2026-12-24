@@ -445,16 +445,21 @@ const (
 
 // setNeighManaged makes the neighbour entry of ip on ifindex managed
 // (NTF_EXT_MANAGED) and extern_learn, as netlink.NeighSet would, with the
-// protocol proto, which the library does not send; 0 keeps the protocol the
-// entry has. extern_learn keeps neighbour GC off it: a managed entry alone
-// that is FAILED while its next hop is down would be deleted and never
-// probed again.
+// protocol proto, which the library does not send. proto 0 marks an entry
+// that is there again and keeps its protocol; with no entry it fails
+// (ENOENT) rather than make one with none. extern_learn keeps neighbour GC
+// off it: a managed entry alone that is FAILED while its next hop is down
+// would be deleted and never probed again.
 func setNeighManaged(ifindex uint32, ip net.IP, proto uint8) error {
 	addr := ip.To4()
 	if addr == nil {
 		addr = ip.To16()
 	}
-	req := nl.NewNetlinkRequest(unix.RTM_NEWNEIGH, unix.NLM_F_CREATE|unix.NLM_F_REPLACE|unix.NLM_F_ACK)
+	flags := unix.NLM_F_REPLACE | unix.NLM_F_ACK
+	if proto != 0 {
+		flags |= unix.NLM_F_CREATE
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_NEWNEIGH, flags)
 	req.AddData(&netlink.Ndmsg{
 		Family: uint8(ipFamily(ip)), Index: ifindex, State: netlink.NUD_NONE, Flags: netlink.NTF_EXT_LEARNED,
 	})

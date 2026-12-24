@@ -483,13 +483,23 @@ func TestNeighProtocolTags(t *testing.T) {
 	if !ok || !neighManaged(n2) || n2.Flags&netlink.NTF_EXT_LEARNED == 0 {
 		t.Errorf("the BUM slots' entry %+v is not managed and extern_learn", n2)
 	}
+	// A mark that names no protocol re-marks an entry; one that is gone by
+	// then is not made again untagged.
+	gone := net.ParseIP("fd00:e::77")
+	if err := setNeighManaged(uint32(e.uplink), gone, 0); err == nil {
+		t.Error("a mark that names no protocol reports no error for an entry that is not there")
+	}
+	if n, ok := e.neigh(gone); ok {
+		t.Errorf("a mark that names no protocol made the entry %+v", n)
+	}
 }
 
 // ===== Unprivileged: the keeper's logic with fakes =====
 
 // A next hop the keeper makes managed gets its protocol; a carrier re-probe
 // of an entry someone else made managed names none, so the entry keeps its
-// own.
+// own, and an entry gone by then is made by the next pass, with the
+// keeper's protocol.
 func TestEncapNeighKeeperMarksWithItsProtocol(t *testing.T) {
 	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 2)}
 	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")}
@@ -512,6 +522,32 @@ func TestEncapNeighKeeperMarksWithItsProtocol(t *testing.T) {
 	}
 	if got := nt.protos; got["2/fe80::1"] != neighProtocol || got[bum] != bumNeighProtocol {
 		t.Errorf("protocols %v, want the keeper's entry %d and the BUM entry still %d", got, neighProtocol, bumNeighProtocol)
+	}
+
+	// The entry is deleted between the pass's dump and its re-probe.
+	n := nt.entries[bum]
+	n.State = netlink.NUD_FAILED
+	nt.entries[bum] = n
+	ops := nt.ops()
+	k.neigh.list = func(ifindex, family int) ([]netlink.Neigh, error) {
+		out, err := ops.list(ifindex, family)
+		delete(nt.entries, bum)
+		delete(nt.protos, bum)
+		return out, err
+	}
+	k.carrierUp(2)
+	if err := k.pass(); err == nil || !k.retryPending() {
+		t.Fatalf("a re-probe of an entry gone: error %v, retry pending %v; want an error and a retry", err, k.retryPending())
+	}
+	if _, ok := nt.entries[bum]; ok {
+		t.Fatal("the re-probe made the entry that was gone")
+	}
+	k.neigh.list = ops.list
+	if err := k.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := nt.entries[bum]; !ok || nt.protos[bum] != neighProtocol {
+		t.Errorf("after the retry: entry made %v, protocol %d; want it made with %d", ok, nt.protos[bum], neighProtocol)
 	}
 }
 
@@ -537,6 +573,9 @@ func (f *fakeNeighTable) ops() neighOps {
 		setManaged: func(ifindex uint32, ip net.IP, proto uint8) error {
 			key := neighKey(ifindex, ip)
 			f.sets = append(f.sets, key)
+			if _, ok := f.entries[key]; !ok && proto == 0 {
+				return unix.ENOENT // no NLM_F_CREATE
+			}
 			f.entries[key] = netlink.Neigh{LinkIndex: int(ifindex), IP: ip, FlagsExt: netlink.NTF_EXT_MANAGED, Flags: netlink.NTF_EXT_LEARNED}
 			if proto != 0 {
 				if f.protos == nil {
