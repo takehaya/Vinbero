@@ -219,6 +219,12 @@ func (w *RouteWatcher) onNexthopUpdate(nexthopUpdate) {
 // waits at least the delay, and those of one timer run together.
 func (w *RouteWatcher) kickPruneSettled(ifindex int) {
 	w.kickPruneLink(ifindex)
+	w.pruneLater(ifindex)
+}
+
+// pruneLater has the tables with routes through ifindex (every table for 0)
+// pruned one to two w.settleDelay later (never when it is 0).
+func (w *RouteWatcher) pruneLater(ifindex int) {
 	if w.settleDelay <= 0 {
 		return
 	}

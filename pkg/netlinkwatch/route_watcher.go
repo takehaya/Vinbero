@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
@@ -113,63 +114,13 @@ type RouteWatcher struct {
 	wg         sync.WaitGroup
 }
 
-// removedRoutes are the paths of one table that an RTM_DELROUTE removed,
-// waiting for recheckRemoved to read the table.
+// removedRoutes are the prefixes of one table whose route an RTM_DELROUTE
+// removed, and the links of those routes, waiting for recheckRemoved to read
+// the table.
 type removedRoutes struct {
-	reg   tableReg
-	paths map[routePath]struct{}
-}
-
-// routePath is one path of a route: the kernel keeps the routes of a prefix
-// apart by metric, TOS, protocol, type and the rest of their attributes
-// (preferred source, scope, realm), and the paths of a route by next hop. An
-// RTM_DELROUTE names the paths it removed. Flags are left out: the kernel
-// changes some of them (dead, linkdown) on a route in place.
-type routePath struct {
-	prefix   netip.Prefix
-	priority int
-	tos      int
-	protocol int
-	typ      int
-	scope    int
-	realm    int
-	src      netip.Addr
-	oif      int
-	gw       netip.Addr
-	via      string
-}
-
-// routePaths returns the paths of r, whose redistributed prefix is p.
-func routePaths(p netip.Prefix, r *netlink.Route) []routePath {
-	base := routePath{
-		prefix: p, priority: r.Priority, tos: r.Tos, protocol: int(r.Protocol), typ: r.Type,
-		scope: int(r.Scope), realm: r.Realm, src: ipAddr(r.Src),
-	}
-	if len(r.MultiPath) == 0 {
-		base.oif, base.gw, base.via = r.LinkIndex, ipAddr(r.Gw), destString(r.Via)
-		return []routePath{base}
-	}
-	paths := make([]routePath, 0, len(r.MultiPath))
-	for _, nh := range r.MultiPath {
-		path := base
-		if nh != nil {
-			path.oif, path.gw, path.via = nh.LinkIndex, ipAddr(nh.Gw), destString(nh.Via)
-		}
-		paths = append(paths, path)
-	}
-	return paths
-}
-
-func destString(d netlink.Destination) string {
-	if d == nil {
-		return ""
-	}
-	return d.String()
-}
-
-func ipAddr(ip net.IP) netip.Addr {
-	a, _ := netip.AddrFromSlice(ip)
-	return a.Unmap()
+	reg      tableReg
+	prefixes map[netip.Prefix]struct{}
+	oifs     map[int]struct{}
 }
 
 // routeSinkEntry is one registered sink and the id its removal is keyed by.
@@ -525,21 +476,42 @@ func (w *RouteWatcher) recheckAfterBurst(updates <-chan netlink.RouteUpdate) err
 // prefixes delivered as added for which the table holds no redistributed
 // route any more. Another route of the prefix (a second metric, a remaining
 // next hop of an IPv6 multipath route) keeps it: the kernel forwards on it,
-// and it sends no event that would add the prefix again. A removed path the
-// listing still shows does not count: the kernel sends RTM_DELROUTE before it
-// takes the route out of a table that a dump can read without waiting. A
-// table whose listing fails keeps its prefixes, and the error is returned so
-// a resync, which removes those whose route is gone, follows.
+// and it sends no event that would add the prefix again. The kernel sends
+// an IPv4 RTM_DELROUTE before it takes the route out of the table, which a
+// dump can read without waiting for it, so a prefix the listing keeps may be
+// kept by the removed route itself: the links of the removed routes are
+// pruned again a settle delay later (pruneLater). A table whose listing
+// fails keeps its prefixes, and the error is returned so a resync, which
+// removes those whose route is gone, follows.
 func (w *RouteWatcher) recheckRemoved() error {
 	removed := w.removed
 	w.removed = nil
 	var errs []error
 	for table, r := range removed {
-		if err := w.syncTable(table, r.reg, false, r.paths); err != nil {
+		if err := w.syncOneTable(table, r.reg, false); err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if !w.holdsAny(table, r.prefixes) {
+			continue
+		}
+		for oif := range r.oifs {
+			w.pruneLater(oif)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// holdsAny reports whether any of prefixes is delivered as added in table.
+func (w *RouteWatcher) holdsAny(table uint32, prefixes map[netip.Prefix]struct{}) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for p := range prefixes {
+		if _, ok := w.added[table][p]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *RouteWatcher) drainBufferedRoutes(updates <-chan netlink.RouteUpdate) bool {
@@ -671,32 +643,28 @@ func (w *RouteWatcher) listTables(withAdds bool, deletedLinks map[int]struct{}, 
 	return errors.Join(errs...)
 }
 
+// syncOneTable lists one table under the registration r and delivers as
+// removed the prefixes delivered as added that it does not hold, then, with
+// withAdds, every redistributed prefix it holds as added. A dump of a table
+// that changes while it is read can skip a route (an IPv4 dump resumes
+// within a trie leaf by position), so a prefix is removed only when a second
+// listing misses it too.
 func (w *RouteWatcher) syncOneTable(table uint32, r tableReg, withAdds bool) error {
-	return w.syncTable(table, r, withAdds, nil)
-}
-
-// syncTable is syncOneTable with the paths in removed left out of the
-// listing.
-func (w *RouteWatcher) syncTable(table uint32, r tableReg, withAdds bool, removed map[routePath]struct{}) error {
-	routes, err := w.listTableRoutes(r.family, table)
+	present, err := w.listPresent(table, r)
 	if err != nil {
-		return fmt.Errorf("table %d: %w", table, err)
+		return err
 	}
-	present := map[netip.Prefix]map[int]struct{}{}
-	for i := range routes {
-		p, ok := redistributed(r.protos, int(routes[i].Protocol), routes[i].Dst)
-		if !ok || !prefixMatchesFamily(p, r.family) {
-			continue
+	if w.missingAny(table, r, present) {
+		again, err := w.listPresent(table, r)
+		if err != nil {
+			return err
 		}
-		oifs := remainingOifs(p, &routes[i], removed)
-		if len(oifs) == 0 {
-			continue
-		}
-		if present[p] == nil {
-			present[p] = map[int]struct{}{}
-		}
-		for _, oif := range oifs {
-			present[p][oif] = struct{}{}
+		for p, oifs := range again {
+			if present[p] == nil {
+				present[p] = oifs
+				continue
+			}
+			maps.Copy(present[p], oifs)
 		}
 	}
 	gone := w.reconcileAddedLocked(table, r.gen, r.family, present)
@@ -710,6 +678,45 @@ func (w *RouteWatcher) syncTable(table uint32, r tableReg, withAdds bool, remove
 		w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
 	}
 	return nil
+}
+
+// listPresent lists the redistributed prefixes of one table and family,
+// each with the outgoing interface indices of its routes.
+func (w *RouteWatcher) listPresent(table uint32, r tableReg) (map[netip.Prefix]map[int]struct{}, error) {
+	routes, err := w.listTableRoutes(r.family, table)
+	if err != nil {
+		return nil, fmt.Errorf("table %d: %w", table, err)
+	}
+	present := map[netip.Prefix]map[int]struct{}{}
+	for i := range routes {
+		p, ok := redistributed(r.protos, int(routes[i].Protocol), routes[i].Dst)
+		if !ok || !prefixMatchesFamily(p, r.family) {
+			continue
+		}
+		if present[p] == nil {
+			present[p] = map[int]struct{}{}
+		}
+		for _, oif := range routeOifs(&routes[i]) {
+			present[p][oif] = struct{}{}
+		}
+	}
+	return present, nil
+}
+
+// missingAny reports whether table, under the registration r, holds a
+// prefix of r's family delivered as added that present lacks.
+func (w *RouteWatcher) missingAny(table uint32, r tableReg, present map[netip.Prefix]map[int]struct{}) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.regGen[table] != r.gen {
+		return false
+	}
+	for p := range w.added[table] {
+		if _, ok := present[p]; !ok && prefixMatchesFamily(p, r.family) {
+			return true
+		}
+	}
+	return false
 }
 
 // reconcileAddedLocked returns tracked prefixes of family in table missing
@@ -734,21 +741,6 @@ func (w *RouteWatcher) reconcileAddedLocked(table uint32, gen uint64, family int
 	return gone
 }
 
-// remainingOifs returns the outgoing interface indices of the paths of r not
-// in removed (0 for a path without one), none when every path is.
-func remainingOifs(p netip.Prefix, r *netlink.Route, removed map[routePath]struct{}) []int {
-	if len(removed) == 0 {
-		return routeOifs(r)
-	}
-	var oifs []int
-	for _, path := range routePaths(p, r) {
-		if _, gone := removed[path]; !gone {
-			oifs = append(oifs, max(path.oif, 0))
-		}
-	}
-	return oifs
-}
-
 func mapKeys(m map[int]struct{}) []int {
 	out := make([]int, 0, len(m))
 	for k := range m {
@@ -768,17 +760,16 @@ func (w *RouteWatcher) handleRouteUpdate(u netlink.RouteUpdate) {
 	}
 	switch u.Type {
 	case unix.RTM_NEWROUTE:
-		w.forgetRemoved(table, protos, &u.Route)
 		w.deliverRoute(table, gen, protos, &u.Route)
 	case unix.RTM_DELROUTE:
 		w.noteRemoved(table, gen, protos, &u.Route)
 	}
 }
 
-// noteRemoved records the paths of a removed route the table's registration
-// gen redistributes for recheckRemoved. The table may hold another route of
-// the prefix. Paths noted under an earlier registration are dropped: their
-// removals would be dropped as well.
+// noteRemoved records the prefix and the links of a removed route the
+// table's registration gen redistributes for recheckRemoved. The table may
+// hold another route of the prefix. Prefixes noted under an earlier
+// registration are dropped: their removals would be dropped as well.
 func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
 	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
 	if !ok {
@@ -793,30 +784,19 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 	}
 	e := w.removed[table]
 	if e == nil || e.reg.gen != gen {
-		e = &removedRoutes{reg: tableReg{protos: protos, gen: gen, family: family}, paths: map[routePath]struct{}{}}
+		e = &removedRoutes{
+			reg:      tableReg{protos: protos, gen: gen, family: family},
+			prefixes: map[netip.Prefix]struct{}{},
+			oifs:     map[int]struct{}{},
+		}
 		w.removed[table] = e
 	}
 	if e.reg.family != family {
 		e.reg.family = unix.AF_UNSPEC
 	}
-	for _, path := range routePaths(prefix, r) {
-		e.paths[path] = struct{}{}
-	}
-}
-
-// forgetRemoved drops the paths of a route added again from those
-// recheckRemoved leaves out of the listing.
-func (w *RouteWatcher) forgetRemoved(table uint32, protos map[int]struct{}, r *netlink.Route) {
-	e := w.removed[table]
-	if e == nil {
-		return
-	}
-	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
-	if !ok {
-		return
-	}
-	for _, path := range routePaths(prefix, r) {
-		delete(e.paths, path)
+	e.prefixes[prefix] = struct{}{}
+	for _, oif := range routeOifs(r) {
+		e.oifs[oif] = struct{}{}
 	}
 }
 

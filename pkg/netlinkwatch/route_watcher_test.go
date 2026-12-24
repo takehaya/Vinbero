@@ -1,10 +1,12 @@
 package netlinkwatch
 
 import (
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -160,10 +162,11 @@ func TestHandleRouteDelMapsToWithdraw(t *testing.T) {
 
 // An RTM_DELROUTE removes a prefix only when the table holds no
 // redistributed route for it: another route of a protocol the table does not
-// redistribute does not keep it, and neither does the removed route itself,
-// which a listing can still show (the kernel notifies before it unlinks the
-// route), unless the route was added again since. A listing that fails keeps
-// the prefix and returns the error for a resync.
+// redistribute does not keep it. A prefix that is kept, by another route or
+// by the removed route itself while the kernel still lists it, has the links
+// of the removed route pruned again later. A prefix is removed only when two
+// listings miss it. A listing that fails keeps the prefix and returns the
+// error for a resync.
 func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
 	dst := mustIPNet(t, "10.0.0.0/24")
 	route := func(proto, metric int) netlink.Route {
@@ -172,29 +175,28 @@ func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
 		return r
 	}
 	deleted := route(unix.RTPROT_STATIC, 100)
+	twoListings, oneListing := []int{unix.AF_INET, unix.AF_INET}, []int{unix.AF_INET}
 	cases := []struct {
-		name    string
-		left    []netlink.Route
-		readd   bool
-		listErr error
-		removed bool
+		name     string
+		left     []netlink.Route
+		readd    bool
+		listErr  error
+		removed  bool
+		listings []int
 	}{
-		{name: "another static route left", left: []netlink.Route{route(unix.RTPROT_STATIC, 200)}},
-		{name: "only a boot route left", left: []netlink.Route{route(unix.RTPROT_BOOT, 200)}, removed: true},
-		{name: "nothing left", removed: true},
-		{name: "a route with another preferred source left", left: []netlink.Route{func() netlink.Route {
-			r := deleted
-			r.Src = net.IPv4(192, 0, 2, 9)
-			return r
-		}()}},
-		{name: "the removed route still listed", left: []netlink.Route{deleted}, removed: true},
-		{name: "the removed route added again", left: []netlink.Route{deleted}, readd: true},
-		{name: "listing fails", listErr: unix.EINTR},
+		{name: "another static route left", left: []netlink.Route{route(unix.RTPROT_STATIC, 200)}, listings: oneListing},
+		{name: "only a boot route left", left: []netlink.Route{route(unix.RTPROT_BOOT, 200)}, removed: true, listings: twoListings},
+		{name: "nothing left", removed: true, listings: twoListings},
+		{name: "the removed route still listed", left: []netlink.Route{deleted}, listings: oneListing},
+		{name: "the removed route added again", left: []netlink.Route{deleted}, readd: true, listings: oneListing},
+		{name: "listing fails", listErr: unix.EINTR, listings: oneListing},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sink := &fakeSink{}
 			w := NewRouteWatcher(sink, zap.NewNop())
+			w.settleDelay = time.Hour
+			t.Cleanup(w.Stop)
 			var families []int
 			w.routeListFamily = func(family int, _ uint32) ([]netlink.Route, error) {
 				families = append(families, family)
@@ -217,15 +219,58 @@ func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
 			if (err != nil) != (tc.listErr != nil) {
 				t.Fatalf("recheckRemoved = %v, want the listing's error %v", err, tc.listErr)
 			}
-			if !slices.Equal(families, []int{unix.AF_INET}) {
-				t.Errorf("listed families %v, want only AF_INET", families)
+			if !slices.Equal(families, tc.listings) {
+				t.Errorf("listed families %v, want %v", families, tc.listings)
 			}
 			last := sink.calls[len(sink.calls)-1]
 			holds := w.Holds(100, netip.MustParsePrefix("10.0.0.0/24"))
 			if last.added == tc.removed || holds == tc.removed {
 				t.Fatalf("calls %+v, holds %v; want removed=%v", sink.calls, holds, tc.removed)
 			}
+			w.pendingMu.Lock()
+			later := maps.Clone(w.settleArmed.links)
+			w.pendingMu.Unlock()
+			wantLater := map[int]struct{}{}
+			if !tc.removed && tc.listErr == nil {
+				wantLater[7] = struct{}{}
+			}
+			if !maps.Equal(later, wantLater) {
+				t.Errorf("links pruned later %v, want %v", later, wantLater)
+			}
 		})
+	}
+}
+
+// A prefix missing from one listing of a table is removed only when a
+// second listing misses it too: a dump of a table that changes while it is
+// read can skip a route.
+func TestSyncRemovesOnlyWhatTwoListingsMiss(t *testing.T) {
+	a, b := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.0.0/24")), newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.1.0/24"))
+	listings := [][]netlink.Route{{a, b}, {a}, {a, b}, {a}, {a}}
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
+		l := listings[0]
+		listings = listings[1:]
+		return l, nil
+	}
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.resync(); err != nil { // {a, b}
+		t.Fatal(err)
+	}
+	if err := w.pruneGone(); err != nil { // {a}, then {a, b}: b skipped once
+		t.Fatal(err)
+	}
+	if !w.Holds(100, netip.MustParsePrefix("10.0.1.0/24")) {
+		t.Fatalf("a prefix one listing skipped was removed: %+v", sink.calls)
+	}
+	if err := w.pruneGone(); err != nil { // {a}, then {a}
+		t.Fatal(err)
+	}
+	if w.Holds(100, netip.MustParsePrefix("10.0.1.0/24")) {
+		t.Fatalf("a prefix two listings missed was kept: %+v", sink.calls)
 	}
 }
 

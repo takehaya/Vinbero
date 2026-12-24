@@ -47,7 +47,7 @@ func waitPrune(t *testing.T, ch <-chan struct{}, what string) {
 // during link deletions that cannot affect any tracked route: an unrelated
 // host veth (e.g. a peer veth in main) and a pod veth whose RTM_DELROUTE
 // already arrived before RTM_DELLINK. Neither link deletion triggers a dump;
-// the RTM_DELROUTE triggers one of the table's IPv4 routes, which finds no
+// the RTM_DELROUTE triggers two of the table's IPv4 routes, which find no
 // route left for the prefix.
 func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	shortResubscribe(t)
@@ -115,8 +115,8 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	mu.Lock()
 	got := slices.Clone(calls[base:])
 	mu.Unlock()
-	if want := []familyListCall{{family: unix.AF_INET, table: 100}}; !slices.Equal(got, want) {
-		t.Fatalf("clean Pod DEL (RTM_DELROUTE + RTM_DELLINK) dumped %v, want %v (one for the RTM_DELROUTE)", got, want)
+	if want := []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_INET, table: 100}}; !slices.Equal(got, want) {
+		t.Fatalf("clean Pod DEL (RTM_DELROUTE + RTM_DELLINK) dumped %v, want %v (two for the RTM_DELROUTE)", got, want)
 	}
 }
 
@@ -160,8 +160,9 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		mu.Lock()
 		after := slices.Clone(calls[base:])
 		mu.Unlock()
-		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 100}}) {
-			t.Errorf("prune dumps = %v, want single AF_INET dump of table 100", after)
+		// Two: a removal is confirmed by a second listing.
+		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_INET, table: 100}}) {
+			t.Errorf("prune dumps = %v, want two AF_INET dumps of table 100", after)
 		}
 	})
 
@@ -206,8 +207,8 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		mu.Lock()
 		after := slices.Clone(calls[base:])
 		mu.Unlock()
-		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 200}}) {
-			t.Errorf("prune dumps = %v, want single AF_INET dump of table 200", after)
+		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 200}, {family: unix.AF_INET, table: 200}}) {
+			t.Errorf("prune dumps = %v, want two AF_INET dumps of table 200", after)
 		}
 	})
 }
@@ -488,8 +489,9 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls := slices.Clone(calls[base:])
 	mu.Unlock()
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET, table: 100}}) {
-		t.Fatalf("v4-only link deletion dumped %v, want [AF_INET/100]", gotCalls)
+	// Two: a removal is confirmed by a second listing.
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_INET, table: 100}}) {
+		t.Fatalf("v4-only link deletion dumped %v, want [AF_INET/100] twice", gotCalls)
 	}
 	delV6 := sinkCall{table: 100, prefix: netip.MustParsePrefix("2001:db8:6::1/128"), added: false}
 	if slices.Contains(sink.get(), delV6) {
@@ -506,8 +508,8 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls = slices.Clone(calls[base:])
 	mu.Unlock()
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET6, table: 100}}) {
-		t.Fatalf("v6-only link deletion dumped %v, want [AF_INET6/100]", gotCalls)
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET6, table: 100}, {family: unix.AF_INET6, table: 100}}) {
+		t.Fatalf("v6-only link deletion dumped %v, want [AF_INET6/100] twice", gotCalls)
 	}
 	delV4Shared := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.6.0.2/32"), added: false}
 	if slices.Contains(sink.get(), delV4Shared) {
@@ -528,8 +530,8 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls = slices.Clone(calls[base:])
 	mu.Unlock()
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_UNSPEC, table: 100}}) {
-		t.Fatalf("dual-stack link deletion dumped %v, want [AF_UNSPEC/100]", gotCalls)
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_UNSPEC, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+		t.Fatalf("dual-stack link deletion dumped %v, want [AF_UNSPEC/100] twice", gotCalls)
 	}
 }
 
