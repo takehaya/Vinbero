@@ -128,3 +128,55 @@ func TestBumFailedScanTakesDevmapsOutAndRetries(t *testing.T) {
 		t.Errorf("local devmap after the retry = %v, want the AC", got)
 	}
 }
+
+// A device that is there but cannot be added to a devmap fails the build:
+// the BD takes the tc path, with its flood slots' next hops still kept
+// resolved, instead of flooding without the device, and the build is
+// retried.
+func TestBumMemberThatCannotBeAddedFailsTheBuild(t *testing.T) {
+	h := newXDPBumHelper(t)
+	ac2 := dummyIfindex(t, "bumm-ac2")
+	up := dummyIfindex(t, "bumm-up")
+	s := newRetrySync(t, h, up)
+	var kept []uint32
+	s.SetNeighKeeper(func(ifindex uint32, _ net.IP) error {
+		kept = append(kept, ifindex)
+		return nil
+	})
+	h.bumAC(1)
+	h.bumAC(ac2)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.mapOps.DeleteHeadendL2(ac2, 100); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	good := s.egress
+	s.egress = h.objs.BumUplinkProbe // not a devmap program: the kernel refuses the slot
+	s.mu.Unlock()
+	kept = nil
+	if err := s.SyncBD(bumTestBD); err == nil {
+		t.Fatal("a build that could not add a flood slot reports no error")
+	}
+	if f, l := devmapKeys(t, h.objs.BumFloodMap), devmapKeys(t, h.objs.BumLocalMap); f != nil || l != nil {
+		t.Fatalf("after the failed build: flood devmap %v, local devmap %v; want none (tc path)", f, l)
+	}
+	if !slices.Equal(kept, []uint32{up}) {
+		t.Errorf("next hops kept by the failed build: %v, want the slot's on %d", kept, up)
+	}
+	if !s.retryPending() {
+		t.Fatal("the failed build is not retried")
+	}
+
+	s.mu.Lock()
+	s.egress = good
+	s.mu.Unlock()
+	startWatch(t, s)
+	waitUntil(t, "the failed build was not retried", func() bool { return !s.retryPending() })
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != up {
+		t.Errorf("flood slot after the retry on %d, want %d", got, up)
+	}
+}

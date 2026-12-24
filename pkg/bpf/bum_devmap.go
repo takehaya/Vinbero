@@ -589,7 +589,10 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlo
 	return slots, split, nil
 }
 
-func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32, slots []bumSlot, b *bdBuild) {
+// populateBDDevmapsLocked fills a build's devmaps. A device that is gone is
+// left out, and the build is redone once it is back (devmapsCurrentLocked);
+// a device that is there but could not be added fails the build.
+func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32, slots []bumSlot, b *bdBuild) error {
 	uplinks := make(map[uint32]struct{}, len(slots))
 	for _, sl := range slots {
 		uplinks[sl.uplink] = struct{}{}
@@ -608,30 +611,39 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 		}
 		if err == nil {
 			b.devices = append(b.devices, ifindex)
-		} else {
-			b.state.placed.acs = slices.DeleteFunc(slices.Clone(b.state.placed.acs), func(ac uint32) bool { return ac == ifindex })
-			_ = b.local.Delete(ifindex)
-			s.logger.Warn("xdp BUM: cannot add a local AC to the BD devmap; AC left out",
-				zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", ifindex), zap.Error(err))
+			continue
 		}
+		if linkExists(ifindex) {
+			return fmt.Errorf("bd %d: add local AC %d to the devmap: %w", bdID, ifindex, err)
+		}
+		b.state.placed.acs = slices.DeleteFunc(slices.Clone(b.state.placed.acs), func(ac uint32) bool { return ac == ifindex })
+		_ = b.local.Delete(ifindex)
+		s.logger.Warn("xdp BUM: cannot add a local AC to the BD devmap; AC left out",
+			zap.Uint16("bd_id", bdID), zap.Uint32("ifindex", ifindex), zap.Error(err))
 	}
 	for _, sl := range slots {
 		v := devmapVal{Ifindex: sl.uplink, ProgFD: uint32(s.egress.FD())}
 		err := b.flood.Put(BumSlotKey(b.state.gen, sl.index), v)
-		if err == nil && !slices.Contains(b.devices, sl.uplink) {
-			b.devices = append(b.devices, sl.uplink)
+		if err == nil {
+			if !slices.Contains(b.devices, sl.uplink) {
+				b.devices = append(b.devices, sl.uplink)
+			}
+			continue
 		}
-		if err != nil {
-			b.state.placed.slots = slices.DeleteFunc(slices.Clone(b.state.placed.slots), func(k devmapSlotKey) bool { return k.index == sl.index })
-			s.logger.Warn("xdp BUM: cannot add a flood slot to the BD devmap; slot left out",
-				zap.Uint16("bd_id", bdID), zap.Uint16("index", sl.index), zap.Uint32("uplink", sl.uplink), zap.Error(err))
+		if linkExists(sl.uplink) {
+			return fmt.Errorf("bd %d: add flood slot %d to the devmap: %w", bdID, sl.index, err)
 		}
+		b.state.placed.slots = slices.DeleteFunc(slices.Clone(b.state.placed.slots), func(k devmapSlotKey) bool { return k.index == sl.index })
+		s.logger.Warn("xdp BUM: cannot add a flood slot to the BD devmap; slot left out",
+			zap.Uint16("bd_id", bdID), zap.Uint16("index", sl.index), zap.Uint32("uplink", sl.uplink), zap.Error(err))
 	}
+	return nil
 }
 
 // buildBDLocked builds the devmaps of one BD. A BD that gets no devmap is
 // cleared right away, and the build is nil. It clears the BD's record of a
-// failed build; the caller records a failure again.
+// failed build; the caller records a failure again. A BD on the tc path, as
+// one whose build fails is, keeps its flood slots' next hops resolved too.
 func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, hasIRB bool, seen map[string]struct{}) (*bdBuild, error) {
 	delete(s.failed, bdID)
 	if s.modeOf(bdID) != BumModeXDP || len(acs) == 0 {
@@ -661,16 +673,24 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, hasIRB bool, see
 		s.keepNeighsLocked(bdID, slots, seen)
 		return nil, s.clearBDLocked(bdID, reason)
 	}
-	if (len(slots) > 0 || s.native) && s.egress == nil {
-		return nil, fmt.Errorf("bd %d: bum_remote_egress is not loaded", bdID)
-	}
-
 	want := devmapKey{acs: ifindexes, slots: slotKeys(slots)}
 	if s.devmapsCurrentLocked(bdID, want) {
 		s.keepNeighsLocked(bdID, slots, seen)
 		return nil, nil
 	}
+	b, err := s.newBDDevmapsLocked(bdID, ifindexes, slots, want)
+	if err != nil {
+		s.keepNeighsLocked(bdID, slots, seen) // it takes the tc path
+		return nil, err
+	}
+	return b, nil
+}
 
+// newBDDevmapsLocked creates and fills a BD's devmaps.
+func (s *BumDevmapSync) newBDDevmapsLocked(bdID uint16, ifindexes []uint32, slots []bumSlot, want devmapKey) (*bdBuild, error) {
+	if (len(slots) > 0 || s.native) && s.egress == nil {
+		return nil, fmt.Errorf("bd %d: bum_remote_egress is not loaded", bdID)
+	}
 	floodSpec := s.innerSpec.Copy()
 	floodSpec.MaxEntries = bumDevmapSize(len(ifindexes) + len(slots))
 	flood, err := ebpf.NewMap(floodSpec)
@@ -686,7 +706,10 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, hasIRB bool, see
 	}
 	s.gen = (s.gen + 1) & bumSlotGenMask
 	b := &bdBuild{bd: bdID, flood: flood, local: local, slots: slots, state: builtDevmaps{want: want, placed: want, gen: s.gen}}
-	s.populateBDDevmapsLocked(bdID, ifindexes, slots, b)
+	if err := s.populateBDDevmapsLocked(bdID, ifindexes, slots, b); err != nil {
+		b.close()
+		return nil, err
+	}
 	return b, nil
 }
 
@@ -806,29 +829,35 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]struct{
 			s.failed[b.bd] = struct{}{} // retried: the map may have room again
 			continue
 		}
-		key := uint32(b.bd)
-		delete(s.built, b.bd) // until both maps are in
-		// The slots first: a frame that finds the new flood devmap then
-		// finds its slots too, and one that still holds the old devmap
-		// misses the new slot keys and takes the tc path.
-		slots := b.state.slotsVal()
-		if err := s.objs.BumSlotsMap.Update(key, &slots, ebpf.UpdateAny); err != nil {
-			errs = append(errs, s.buildFailedLocked(b.bd, fmt.Errorf("bd %d: write the flood slots: %w", b.bd, err)))
-			continue
-		}
-		if err := s.objs.BumLocalMap.Update(key, b.local, ebpf.UpdateAny); err != nil {
-			errs = append(errs, s.buildFailedLocked(b.bd, fmt.Errorf("bd %d: install local devmap: %w", b.bd, err)))
-			continue
-		}
-		if err := s.objs.BumFloodMap.Update(key, b.flood, ebpf.UpdateAny); err != nil {
-			errs = append(errs, s.buildFailedLocked(b.bd, fmt.Errorf("bd %d: install flood devmap: %w", b.bd, err)))
+		delete(s.built, b.bd)                   // until both maps are in
+		s.keepNeighsLocked(b.bd, b.slots, seen) // on either path
+		if err := s.swapInLocked(b); err != nil {
+			errs = append(errs, s.buildFailedLocked(b.bd, err))
 			continue
 		}
 		s.built[b.bd] = b.state
 		s.noteServedLocked(b.bd, "")
-		s.keepNeighsLocked(b.bd, b.slots, seen)
 	}
 	return errors.Join(errs...)
+}
+
+// swapInLocked writes a build's flood slots and devmaps into the maps.
+func (s *BumDevmapSync) swapInLocked(b *bdBuild) error {
+	key := uint32(b.bd)
+	// The slots first: a frame that finds the new flood devmap then finds
+	// its slots too, and one that still holds the old devmap misses the new
+	// slot keys and takes the tc path.
+	slots := b.state.slotsVal()
+	if err := s.objs.BumSlotsMap.Update(key, &slots, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("bd %d: write the flood slots: %w", b.bd, err)
+	}
+	if err := s.objs.BumLocalMap.Update(key, b.local, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("bd %d: install local devmap: %w", b.bd, err)
+	}
+	if err := s.objs.BumFloodMap.Update(key, b.flood, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("bd %d: install flood devmap: %w", b.bd, err)
+	}
+	return nil
 }
 
 // keepNeighsLocked keeps the next hops of a BD's flood slots resolved.
