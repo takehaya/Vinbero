@@ -120,8 +120,10 @@ type EVPNExporter struct {
 
 // MACMobility gives the MAC Mobility sequence number (RFC 7432 Sec. 15.1) an
 // RT2 for a local MAC carries: one above the highest the received RT2s for
-// the MAC carried when this PE took it over, 0 when it did not. The route
-// applier keeps it. LocalMACSeq is called with the exporter's lock held and
+// the MAC carried when this PE took it over, 0 when it did not. An RT2 with
+// 0 carries no extended community of its own; GoBGP gives it one above an
+// RT2 for the MAC from another PE when it holds one. The route applier keeps
+// it. LocalMACSeq is called with the exporter's lock held and
 // must not wait on anything that calls into the exporter.
 type MACMobility interface {
 	LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32

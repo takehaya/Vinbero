@@ -369,13 +369,13 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 
 別の PE から自 PE の port へ移った host は、その PE が広告した RT2 に代わって local になります (RFC 7432 §15)。
 
-- tc モードの BD の kernel の bridge が、受信した RT2 が FDB エントリを持っている MAC を port で学習したと通知すると、applier はそのエントリを外し、local のエントリを書きます。EVPN の自動広告は、その MAC を、受信した RT2 の MAC Mobility の sequence number のうち最大のものより 1 大きい値で広告します。初めて広告する MAC には MAC Mobility の extended community を付けません。これを行うのは bridge の通知だけです。resubscribe や bind の後に bridge の FDB を読み直すときは行いません。bridge が、すでに移っていった host をまだ持っていることがあるためです。xdp モードの BD では、置き換えられないエントリを持つ MAC からのフレームを data plane が通知しないので、その MAC は remote のエントリが無くなってから local になります。
+- tc モードの BD の kernel の bridge が、受信した RT2 が FDB エントリを持っている MAC を port で学習したと通知すると、applier はそのエントリを外し、代わりに local のエントリを書きます。その間に RT2 のエントリが書かれることはありません。local のエントリを書けなかったときは、RT2 のエントリを書き戻します。EVPN の自動広告は、その MAC を、受信した RT2 の MAC Mobility の sequence number のうち最大のものより 1 大きい値で広告します。自 PE が引き継いでいない MAC は MAC Mobility の extended community を付けずに広告します。このとき GoBGP は、その MAC の RT2 を別の PE から受け取っていれば、その RT2 の値に 1 を足した extended community を付けます。これを行うのは bridge の通知だけです。resubscribe や bind の後に bridge の FDB を読み直すときは行いません。bridge が、すでに移っていった host をまだ持っていることがあるためです。xdp モードの BD では、置き換えられないエントリを持つ MAC からのフレームを data plane が通知しないので、その MAC は remote のエントリが無くなってから local になります。
 - 受信した RT2 が local の MAC を書き換えるのは、sequence number が、自 PE がその MAC に付けて広告している値 (引き継いでいない MAC では 0) より大きいときか、sticky のときだけです。それ以外の RT2 は書き込まずに台帳に残し、local のエントリが無くなったときに書き込みます。bridge や ageing が消したときと、core から届いたフレームで data plane がその MAC を remote として学習し直したときで、後者は次の照合 (30 秒ごと、または `fdb_aging_seconds` ごと) で気づきます。これにより、広告した PE と共有する segment で自 PE が学習した MAC も local のまま残ります。EVPN の自動広告の RT2 は ESI が 0 なので、経路からは segment を見分けられないためです。受信した RT2 が MAC を取ったときは、次の照合で local の RT2 を取り下げます ([bridge_domain.md](./bridge_domain.md) を参照)。
 - RT2 が sticky の MAC は、local の port に移りません (RFC 7432 §15.2)。
-- 自 PE が接続する segment の ESI を持つ RT2 は、移動とみなしません。host が両方の PE の local にいるためです (RFC 7432 §14.1)。local の MAC を書き換えず、その RT2 から MAC を引き継ぐときも sequence number を上げません。
-- 180 秒の間に local の port と別の PE の間を 5 回移った MAC は、重複とみなし (RFC 7432 §15.1)、警告を記録します。その後は、local のエントリが無くなるか、その MAC の RT2 が 1 本も無くなるまで、受信した RT2 が FDB エントリを持ち、local の port に移りません。
-- core から届いたフレームで data plane が学習した remote のエントリは、bridge が port で学習した MAC で置き換えます。local のエントリが remote のエントリで置き換わるのと同じです。
-- sequence number は vinberod の再起動をまたいで保存しません。再起動の後は local の MAC を sequence number なしで広告し、受信した RT2 は sequence number によらずその MAC を取ります。
+- 自 PE が接続する segment の ESI を持つ RT2 は、移動とみなしません。host が両方の PE の local にいるためです (RFC 7432 §14.1)。local の MAC を書き換えず、その RT2 から MAC を引き継いでも移動として数えません。ただし引き継ぐときは sequence number を 1 上げます。GoBGP は、その MAC について別の PE から受け取ったどの RT2 よりも大きい値を持たない local の RT2 を受け付けないためです。
+- 180 秒の間に local の port と別の PE の間を 5 回移った MAC は、重複とみなし (RFC 7432 §15.1)、警告を記録します。移動は FDB エントリを書けたときに数え、書き込みに失敗したときは数えません。その後は、local のエントリが無くなるか、その MAC の RT2 が 1 本も無くなるまで、受信した RT2 が FDB エントリを持ち、local の port に移りません。
+- core から届いたフレームで data plane が学習した remote のエントリは、bridge が port で学習したと通知した MAC で置き換えます。local のエントリが remote のエントリで置き換わるのと同じです。上と同じ理由で、bridge の FDB を読み直すときは置き換えません。applier が bd_peer を消すときにその先で学習した MAC を消す場合も、一覧を読んだ後に local の MAC で置き換わったエントリは残します。
+- sequence number は vinberod の再起動をまたいで保存しません。再起動の後は local の MAC を、引き継いでいない MAC と同じく自分の sequence number なしで広告し、受信した RT2 は sequence number が 0 より大きいときか sticky のときにその MAC を取ります。
 
 ### multi-homing (RT4 / DF election / split-horizon)
 
