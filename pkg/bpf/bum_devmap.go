@@ -145,8 +145,9 @@ type BumDevmapSync struct {
 	innerSpec *ebpf.MapSpec
 	modeOf    func(bdID uint16) uint8
 	uplink    UplinkResolver
-	native    bool // native XDP: keep bum_tx_map in step too
-	live      bool // XDP programs may be running (SetLive)
+	frontDoor func(bumAC) (uint32, error) // frontDoorVrf; tests replace it
+	native    bool                        // native XDP: keep bum_tx_map in step too
+	live      bool                        // XDP programs may be running (SetLive)
 	logger    *zap.Logger
 	// keepNeigh, when set, keeps each flood slot's next hop resolved
 	// (KeepNeighResolved): the next hop the probe chose, so per ECMP member.
@@ -211,7 +212,7 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &BumDevmapSync{
+	s := &BumDevmapSync{
 		objs:   objs,
 		egress: objs.BumRemoteEgress,
 		innerSpec: &ebpf.MapSpec{
@@ -235,6 +236,8 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 		retryPoll:  bumExcludedRetry,
 		routeSt:    netlinksub.New(logger, "xdp BUM: routes"),
 	}
+	s.frontDoor = s.frontDoorVrf
+	return s
 }
 
 // SetNativeXDP tells the sync that the data plane runs in native XDP
@@ -549,18 +552,37 @@ func (b *bdBuild) close() {
 	_ = b.local.Close()
 }
 
-// frontDoorVrfs is frontDoorVrf of each of acs. A map it could not read
-// fails the BD's build: without it the peers' uplinks are unknown.
-func (s *BumDevmapSync) frontDoorVrfs(acs []bumAC) ([]uint32, error) {
-	vrfs := make([]uint32, len(acs))
-	for i, ac := range acs {
-		vrf, err := s.frontDoorVrf(ac)
+// frontDoorVrfs returns the ACs whose frontDoorVrf could be read, with
+// their VRFs, and the first read that failed. A failed read fails the BD's
+// build, since that AC's uplinks are unknown; the other ACs are still
+// probed, for the next hops the tc path needs.
+func (s *BumDevmapSync) frontDoorVrfs(acs []bumAC) ([]bumAC, []uint32, error) {
+	read := make([]bumAC, 0, len(acs))
+	vrfs := make([]uint32, 0, len(acs))
+	var first error
+	for _, ac := range acs {
+		vrf, err := s.frontDoor(ac)
 		if err != nil {
-			return nil, err
+			first = cmp.Or(first, err)
+			continue
 		}
-		vrfs[i] = vrf
+		read, vrfs = append(read, ac), append(vrfs, vrf)
 	}
-	return vrfs, nil
+	return read, vrfs, first
+}
+
+// excludeSlotLocked records a flood slot left out because its peer's uplink
+// could not be resolved, warning once per cause.
+func (s *BumDevmapSync) excludeSlotLocked(key bdSlot, peer *HeadendEntry, err error) {
+	msg := err.Error()
+	log := s.logger.Debug
+	if s.excluded[key] != msg {
+		log = s.logger.Warn
+	}
+	s.excluded[key] = msg
+	log("xdp BUM: cannot resolve the uplink of a flood peer; slot left out",
+		zap.Uint16("bd_id", key.bd), zap.Uint16("index", key.index),
+		zap.String("segment", net.IP(peer.Segments[0][:]).String()), zap.Error(err))
 }
 
 // resolveBDSlotsLocked resolves the uplink of each of the BD's flood peers.
@@ -571,11 +593,14 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlo
 		slots []bumSlot
 		split bool
 	)
-	vrfs, err := s.frontDoorVrfs(acs)
+	acs, vrfs, err := s.frontDoorVrfs(acs)
+	var probeErr error // the first error that fails the build
 	if err != nil {
-		return nil, false, fmt.Errorf("bd %d: %w", bdID, err)
+		probeErr = fmt.Errorf("bd %d: %w", bdID, err)
+		if len(acs) == 0 {
+			return nil, false, probeErr
+		}
 	}
-	var probeErr error
 	left := map[uint16]struct{}{}
 	for i := uint16(0); i < MaxBumNexthops; i++ {
 		var peer HeadendEntry
@@ -604,15 +629,7 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlo
 		}
 		if err != nil {
 			left[i] = struct{}{}
-			key, msg := bdSlot{bd: bdID, index: i}, err.Error()
-			log := s.logger.Debug
-			if s.excluded[key] != msg {
-				log = s.logger.Warn
-			}
-			s.excluded[key] = msg
-			log("xdp BUM: cannot resolve the uplink of a flood peer; slot left out",
-				zap.Uint16("bd_id", bdID), zap.Uint16("index", i),
-				zap.String("segment", net.IP(peer.Segments[0][:]).String()), zap.Error(err))
+			s.excludeSlotLocked(bdSlot{bd: bdID, index: i}, &peer, err)
 			continue
 		}
 		slots = append(slots, bumSlot{index: i, uplink: up.Ifindex, nexthop: up.Nexthop, others: others})

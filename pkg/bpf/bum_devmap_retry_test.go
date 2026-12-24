@@ -442,3 +442,34 @@ func TestBumFailedMarkAgesInAFailedScan(t *testing.T) {
 		t.Errorf("failed marks %v after %d failed scans, want none", s.markFailed, bumMarkRounds)
 	}
 }
+
+// An AC whose ingress VRF cannot be read fails the build, and the other
+// ACs are still probed: the next hops they find are made managed.
+func TestBumUnreadableACKeepsWhatOtherACsFound(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up, ac2 := dummyIfindex(t, "bumr-up"), dummyIfindex(t, "bumr-ac2")
+	s := newRetrySync(t, h, up)
+	s.frontDoor = func(ac bumAC) (uint32, error) {
+		if ac.ifindex == 1 { // read first
+			return 0, errors.New("read ingress_vrf: interrupted")
+		}
+		return 0, nil
+	}
+	var kept []string
+	s.SetNeighKeeper(func(ifindex uint32, ip net.IP) error {
+		kept = append(kept, neighKey(ifindex, ip))
+		return nil
+	})
+	h.bumAC(1)
+	h.bumAC(ac2)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncBD(bumTestBD); err == nil {
+		t.Fatal("a build that could not read an AC's ingress VRF reports no error")
+	}
+	if want := neighKey(up, net.ParseIP("fd00::1")); !slices.Contains(kept, want) {
+		t.Errorf("next hops kept %v, want %s, which the other AC's probe found", kept, want)
+	}
+	if !s.retryPending() {
+		t.Error("the failed build is not retried")
+	}
+}
