@@ -1,14 +1,12 @@
 package netlinkwatch
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"time"
 
@@ -69,9 +67,6 @@ type RouteWatcher struct {
 	// the last recheckRemoved, under the registration the event was read
 	// under. Only the goroutine that follows the subscription touches it.
 	removed map[uint32]*removedRoutes
-	// removals numbers the RTM_DELROUTEs noted in removed. Only the
-	// goroutine that follows the subscription touches it.
-	removals uint64
 	// listSpacing is how many times as long as the last listing pass that
 	// route, link, address or nexthop events started the next one waits
 	// after it ended (listingGate). Tests set it before Start.
@@ -133,14 +128,19 @@ type RouteWatcher struct {
 type removedRoutes struct {
 	reg      tableReg
 	prefixes map[netip.Prefix]struct{}
-	last     map[netip.Prefix]uint64 // the number of each prefix's last removal
+	seq      []netip.Prefix       // the prefix of each removal, in order
+	last     map[netip.Prefix]int // the index in seq of each prefix's last removal
 	oifs     map[int]struct{}
 }
 
 // order returns the prefixes in the order of their last removal.
 func (r *removedRoutes) order() []netip.Prefix {
-	out := slices.Collect(maps.Keys(r.prefixes))
-	slices.SortFunc(out, func(a, b netip.Prefix) int { return cmp.Compare(r.last[a], r.last[b]) })
+	out := make([]netip.Prefix, 0, len(r.last))
+	for i, p := range r.seq {
+		if r.last[p] == i {
+			out = append(out, p)
+		}
+	}
 	return out
 }
 
@@ -1007,7 +1007,7 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 		e = &removedRoutes{
 			reg:      tableReg{protos: protos, gen: gen, family: family},
 			prefixes: map[netip.Prefix]struct{}{},
-			last:     map[netip.Prefix]uint64{},
+			last:     map[netip.Prefix]int{},
 			oifs:     map[int]struct{}{},
 		}
 		w.removed[table] = e
@@ -1015,9 +1015,9 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 	if e.reg.family != family {
 		e.reg.family = unix.AF_UNSPEC
 	}
-	w.removals++
 	e.prefixes[prefix] = struct{}{}
-	e.last[prefix] = w.removals
+	e.last[prefix] = len(e.seq)
+	e.seq = append(e.seq, prefix)
 	for _, oif := range routeOifs(r) {
 		e.oifs[oif] = struct{}{}
 	}

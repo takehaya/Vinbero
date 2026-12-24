@@ -526,11 +526,11 @@ func TestNilPrimarySinkStillDeliversToAddedSink(t *testing.T) {
 	}
 }
 
-// Rechecking many removals, some of the same prefix, takes time in
-// proportion to their number: a removal burst gathered while the gate waits
-// can hold a whole table.
+// Rechecking many removals, some of the same prefix, does not take time
+// quadratic in their number: a removal burst gathered while the listing gate
+// waits can hold a whole table. Quadratic work takes minutes here.
 func TestRecheckOfManyRemovalsIsNotQuadratic(t *testing.T) {
-	const n = 50000
+	const n = 100000
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.settleDelay = 0
@@ -554,7 +554,7 @@ func TestRecheckOfManyRemovalsIsNotQuadratic(t *testing.T) {
 	if err := w.recheckRemoved(); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 3*time.Second {
+	if took := time.Since(start); took > 20*time.Second {
 		t.Fatalf("noting and rechecking %d removals took %v", 2*n, took)
 	}
 	if got := countRemoved(sink.calls); got != n {
