@@ -2,6 +2,7 @@ package apply
 
 import (
 	"bytes"
+	"cmp"
 	"net/netip"
 	"slices"
 	"strings"
@@ -243,66 +244,57 @@ func compareMUPSessions(x, y *mupSessionState, rdX, rdY string) int {
 }
 
 // mupT1STGroupKeys returns the sessions of one downlink group in the order
-// compareMUPSessions gives.
+// compareMUPSessions gives; sessions of one RD (two spellings of one UE
+// prefix) in the order of their prefix text.
 func (a *Applier) mupT1STGroupKeys(group string) []mupT1STKey {
 	set := a.mupSlots.t1stGroups[group]
 	keys := make([]mupT1STKey, 0, len(set))
 	for k := range set {
 		keys = append(keys, k)
 	}
-	slices.SortFunc(keys, func(x, y mupT1STKey) int { return compareMUPSessions(a.mupT1ST[x], a.mupT1ST[y], x.rd, y.rd) })
+	slices.SortFunc(keys, func(x, y mupT1STKey) int {
+		if c := compareMUPSessions(a.mupT1ST[x], a.mupT1ST[y], x.rd, y.rd); c != 0 {
+			return c
+		}
+		return strings.Compare(x.prefix, y.prefix)
+	})
 	return keys
 }
 
-// mupT2STGroupKeys is mupT1STGroupKeys for an uplink group.
+// mupT2STGroupKeys is mupT1STGroupKeys for an uplink group; sessions of one
+// RD (TEIDs that differ past the prefix length) in TEID order.
 func (a *Applier) mupT2STGroupKeys(group mupFTEID) []mupT2STKey {
 	set := a.mupSlots.t2stGroups[group]
 	keys := make([]mupT2STKey, 0, len(set))
 	for k := range set {
 		keys = append(keys, k)
 	}
-	slices.SortFunc(keys, func(x, y mupT2STKey) int { return compareMUPSessions(a.mupT2ST[x], a.mupT2ST[y], x.rd, y.rd) })
-	return keys
-}
-
-// orderedMUPT1STKeys / orderedMUPT2STKeys return every tracked session, each
-// group in the order compareMUPSessions gives, for the passes that evaluate
-// them all: whichever sessions of a group can take a free entry, the same
-// one takes it however the maps iterate.
-func (a *Applier) orderedMUPT1STKeys() []mupT1STKey {
-	keys := make([]mupT1STKey, 0, len(a.mupT1ST))
-	for g := range a.mupSlots.t1stGroups {
-		keys = append(keys, a.mupT1STGroupKeys(g)...)
-	}
-	return keys
-}
-
-func (a *Applier) orderedMUPT2STKeys() []mupT2STKey {
-	keys := make([]mupT2STKey, 0, len(a.mupT2ST))
-	for g := range a.mupSlots.t2stGroups {
-		keys = append(keys, a.mupT2STGroupKeys(g)...)
-	}
+	slices.SortFunc(keys, func(x, y mupT2STKey) int {
+		if c := compareMUPSessions(a.mupT2ST[x], a.mupT2ST[y], x.rd, y.rd); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.teid, y.teid); c != 0 {
+			return c
+		}
+		return strings.Compare(x.endpoint, y.endpoint)
+	})
 	return keys
 }
 
 // reconcileAllMUPT1STLocked / reconcileAllMUPT2STLocked evaluate every
-// tracked session and return how many writes failed.
+// tracked session, group by group, and return how many writes failed.
 func (a *Applier) reconcileAllMUPT1STLocked() int {
 	failed := 0
-	for _, k := range a.orderedMUPT1STKeys() {
-		if !a.reconcileMUPT1ST(k) {
-			failed++
-		}
+	for g := range a.mupSlots.t1stGroups {
+		failed += a.reconcileMUPT1STGroup(g)
 	}
 	return failed
 }
 
 func (a *Applier) reconcileAllMUPT2STLocked() int {
 	failed := 0
-	for _, k := range a.orderedMUPT2STKeys() {
-		if !a.reconcileMUPT2ST(k) {
-			failed++
-		}
+	for g := range a.mupSlots.t2stGroups {
+		failed += a.reconcileMUPT2STGroup(g)
 	}
 	return failed
 }
@@ -335,11 +327,19 @@ func (a *Applier) settleMUPSlotsLocked() int {
 
 // reconcileMUPT1STGroup / reconcileMUPT2STGroup evaluate the sessions of one
 // group in order and return how many writes failed. A session that arrives
-// is evaluated with its group, so that it does not take a free entry ahead
-// of a session of a lower RD that waits for it.
+// or moves is evaluated with its group, so that it does not take a free
+// entry ahead of a session of a lower RD that waits for it.
+//
+// Installed sessions that move to another VRF where the entry is free move
+// first, one at a time and the first in order each time, since a move can
+// free the entry another session moves to: of two sessions moving to an
+// entry a third one leaves, the first in order takes it, whatever order the
+// three come in. A move that fails is evaluated again with the rest.
 func (a *Applier) reconcileMUPT1STGroup(g string) int {
+	keys := a.mupT1STGroupKeys(g)
+	moveMUPSessionsIntoFreeEntries(keys, a.mupT1STMovesIntoFreeEntry, a.reconcileMUPT1ST)
 	failed := 0
-	for _, k := range a.mupT1STGroupKeys(g) {
+	for _, k := range keys {
 		if !a.reconcileMUPT1ST(k) {
 			failed++
 		}
@@ -348,13 +348,68 @@ func (a *Applier) reconcileMUPT1STGroup(g string) int {
 }
 
 func (a *Applier) reconcileMUPT2STGroup(g mupFTEID) int {
+	keys := a.mupT2STGroupKeys(g)
+	moveMUPSessionsIntoFreeEntries(keys, a.mupT2STMovesIntoFreeEntry, a.reconcileMUPT2ST)
 	failed := 0
-	for _, k := range a.mupT2STGroupKeys(g) {
+	for _, k := range keys {
 		if !a.reconcileMUPT2ST(k) {
 			failed++
 		}
 	}
 	return failed
+}
+
+// moveMUPSessionsIntoFreeEntries evaluates, until none is left, the first
+// session of keys that moves into a free entry, each at most once. keys is
+// one group, a handful of sessions.
+func moveMUPSessionsIntoFreeEntries[K comparable](keys []K, movesFreely func(K) bool, reconcile func(K) bool) {
+	done := make([]bool, len(keys))
+	for {
+		i := -1
+		for j, k := range keys {
+			if !done[j] && movesFreely(k) {
+				i = j
+				break
+			}
+		}
+		if i < 0 {
+			return
+		}
+		done[i] = true
+		reconcile(keys[i]) // a failure counts when the group is evaluated
+	}
+}
+
+// mupT1STMovesIntoFreeEntry reports whether the session is installed in
+// one VRF, its route names another, and no other session holds the entry
+// there.
+func (a *Applier) mupT1STMovesIntoFreeEntry(k mupT1STKey) bool {
+	st := a.mupT1ST[k]
+	if st == nil || st.installedSID == "" {
+		return false
+	}
+	inst, _ := a.mupVRFForRoute(st.fam, &st.route)
+	vrf := a.mupHeadendVRF(inst)
+	if vrf == st.headendVRF {
+		return false
+	}
+	_, blocked := a.mupSlots.t1stBlocked(mupT1STSlot{vrf: vrf, prefix: mupT1STGroupOf(k)}, bpf.OwnerBGPMUP(a.localASN, k.rd), k)
+	return !blocked
+}
+
+// mupT2STMovesIntoFreeEntry is mupT1STMovesIntoFreeEntry for an uplink
+// session.
+func (a *Applier) mupT2STMovesIntoFreeEntry(k mupT2STKey) bool {
+	st := a.mupT2ST[k]
+	if st == nil || st.withdrawn || st.installedSID == "" {
+		return false
+	}
+	inst, accepted := a.mupVRFForRoute(st.fam, &st.route)
+	if !accepted || inst == st.instance {
+		return false
+	}
+	_, blocked := a.mupSlots.t2stBlocked(mupT2STSlot{instance: inst, fteid: mupFTEIDOf(k)}, bpf.OwnerBGPMUP(a.localASN, k.rd), k)
+	return !blocked
 }
 
 // reconcileTrackedMUPLocked is the MUP part of ReconcileTracked: it writes

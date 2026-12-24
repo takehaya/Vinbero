@@ -584,3 +584,103 @@ func TestApplyMUP_T1ST_RetainedEntryRewrittenUnderAnotherSpelling(t *testing.T) 
 		t.Fatal("downlink removed by the retry of the earlier run's sweep")
 	}
 }
+
+// rebindMUP binds each VRF to import the RTs named.
+func rebindMUP(t *testing.T, vm *vrfbgp.Manager, vrfs map[string][]string) {
+	t.Helper()
+	for name, rts := range vrfs {
+		bindMUPImports(t, vm, name, "", "", rts...)
+	}
+}
+
+// A binding change in which the holder of an entry leaves for another VRF
+// while two installed sessions move to it gives it to the lower RD, whatever
+// order the three are evaluated in.
+func TestApplyMUP_BindingChangeRotationGivesEntryToLowerRD(t *testing.T) {
+	setup := map[string][]string{"vrf-b": {"100:2"}, "vrf-a": {"100:5"}, "vrf-c": {"100:10"}}
+	after := map[string][]string{"vrf-a": {"100:2", "100:10"}, "vrf-d": {"100:5"}}
+	rds := []string{"65100:2", "65100:5", "65100:10"}
+	rt := func(rd string) string { return "100:" + rd[len("65100:"):] }
+
+	t.Run("T2ST", func(t *testing.T) {
+		dp := newMUPOwnedUplinkFake()
+		vm := vrfbgp.NewManager()
+		rebindMUP(t, vm, setup)
+		d := newDupRDApplierWith(t, dp, vm)
+		for _, rd := range rds {
+			d.Apply(withRTs(dupT2ST(rd, false), rt(rd)))
+		}
+		rebindMUP(t, vm, after)
+		d.ReconcileMUPUplinkInstances()
+		vrfA, _ := vm.VRF().IDForName("vrf-a")
+		vrfD, _ := vm.VRF().IDForName("vrf-d")
+		if got := dp.uplinkOwnerIn(vrfA, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:2") {
+			t.Fatalf("uplink owner in vrf-a %q, want 65100:2", got)
+		}
+		if got := dp.uplinkOwnerIn(vrfD, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:5") {
+			t.Fatalf("uplink owner in vrf-d %q, want 65100:5", got)
+		}
+		d.noFailure(t)
+	})
+	t.Run("T1ST", func(t *testing.T) {
+		fh := newFakeHeadend()
+		vm := vrfbgp.NewManager()
+		rebindMUP(t, vm, setup)
+		d := newDupRDApplierWith(t, fh, vm)
+		for _, rd := range rds {
+			d.Apply(withRTs(dupT1ST(rd, 0x100, false), rt(rd)))
+		}
+		rebindMUP(t, vm, after)
+		d.ReconcileMUPUplinkInstances()
+		vrfA, _ := vm.VRF().IDForName("vrf-a")
+		vrfD, _ := vm.VRF().IDForName("vrf-d")
+		if got := fh.v4owners[fakeHeadendKey(vrfA, "10.1.0.1/32")]; got != bpf.OwnerBGPMUP(65000, "65100:2") {
+			t.Fatalf("downlink owner in vrf-a %q, want 65100:2", got)
+		}
+		if got := fh.v4owners[fakeHeadendKey(vrfD, "10.1.0.1/32")]; got != bpf.OwnerBGPMUP(65000, "65100:5") {
+			t.Fatalf("downlink owner in vrf-d %q, want 65100:5", got)
+		}
+		d.noFailure(t)
+	})
+}
+
+// A re-advertisement that moves an installed T2ST to a VRF a lower RD's
+// installed session also moves to (its move failed before) does not take
+// the entry ahead of it.
+func TestApplyMUP_T2ST_ReadvertisedMoveKeepsRDOrder(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	vm := vrfbgp.NewManager()
+	rebindMUP(t, vm, map[string][]string{"vrf-b": {"100:2"}, "vrf-c": {"100:10"}})
+	d := newDupRDApplierWith(t, dp, vm)
+	d.Apply(withRTs(dupT2ST("65100:2", false), "100:2"))
+	d.Apply(withRTs(dupT2ST("65100:10", false), "100:10"))
+	bindMUPImports(t, vm, "vrf-a", "", "", "100:2", "100:99")
+	dp.createErr = errors.New("transient")
+	d.ReconcileMUPUplinkInstances() // 65100:2's move fails
+	dp.createErr = nil
+	d.Apply(withRTs(dupT2ST("65100:10", false), "100:99"))
+	vrfA, _ := vm.VRF().IDForName("vrf-a")
+	if got := dp.uplinkOwnerIn(vrfA, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:2") {
+		t.Fatalf("uplink owner in vrf-a %q, want 65100:2", got)
+	}
+}
+
+// Sessions of one RD that wait for one entry take it in TEID order, not in
+// the order a map gives.
+func TestApplyMUP_T2ST_SameRDWaitersInTEIDOrder(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		dp := newMUPOwnedUplinkFake()
+		d := newDupRDApplier(t, dp)
+		holder := mupT2ST("65100:1", "192.0.2.100", 0xA8000000, 5, 0, 0, "fd00:3:3:c::")
+		d.Apply(holder)
+		d.Apply(mupT2ST("65100:2", "192.0.2.100", 0xAF000000, 5, 0, 0, "fd00:3:3:d::"))
+		d.Apply(mupT2ST("65100:2", "192.0.2.100", 0xA9000000, 5, 0, 0, "fd00:3:3:e::"))
+		d.Apply(mupT2ST("65100:2", "192.0.2.100", 0xAA000000, 5, 0, 0, "fd00:3:3:f::"))
+		holder.IsWithdraw = true
+		d.Apply(holder)
+		e := dp.mupUplink[mupUplinkKey{0, "192.0.2.100", 0xA8000000, 5}]
+		if e == nil || netip.AddrFrom16(e.DstAddr) != netip.MustParseAddr("fd00:3:3:e::") {
+			t.Fatalf("run %d: uplink entry %+v, want the SID of TEID 0xA9000000", i, e)
+		}
+	}
+}

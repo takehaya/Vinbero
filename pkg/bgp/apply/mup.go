@@ -974,10 +974,9 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 	// F-TEID key minus the vrf_id, so an installed entry can move without
 	// touching the shared gate; a failed move keeps the session on its old
 	// vrf_id until the next reconcile.
-	vrfID, _ := a.mupVRFForRoute(fam, r)
-	if st.installedSID != "" && st.instance != vrfID {
-		a.rekeyMUPT2ST(st, vrfID)
-	} else if st.installedSID == "" {
+	// An installed session moves with its group (reconcileMUPT2STGroup), so
+	// that it does not take an entry ahead of a lower RD moving there too.
+	if vrfID, _ := a.mupVRFForRoute(fam, r); st.installedSID == "" {
 		st.instance = vrfID
 	}
 	if r.SRv6SID != "" && !isUsableSRv6SID(r.SRv6SID) {
@@ -1144,28 +1143,26 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 			a.forgetMUPT2ST(key)
 		}
 	}
-	// Then in order, so that of two sessions moving into the same F-TEID
-	// entry the same one gets it (see mupSlotTable).
-	for _, key := range a.orderedMUPT2STKeys() {
-		st := a.mupT2ST[key]
-		if st == nil {
-			continue
-		}
+	// Then the groups of the sessions whose VRF changed, each in order, so
+	// that of two sessions moving into the same F-TEID entry the same one
+	// gets it (see mupSlotTable). A session with nothing in the data plane
+	// adopts the new vrf_id: a binding change cannot make a deferred
+	// session's SID resolvable (resolution is RT-scoped between routes),
+	// but one that waited for another session's entry may find the entry
+	// free in its new VRF.
+	moved := make(map[mupFTEID]struct{})
+	for key, st := range a.mupT2ST {
 		id, _ := a.mupVRFForRoute(st.fam, &st.route)
 		if st.withdrawn || id == st.instance {
 			continue
 		}
 		if st.installedSID == "" {
-			// Nothing in the data plane to move: adopt the new vrf_id. A
-			// binding change cannot make a deferred session's SID
-			// resolvable (resolution is RT-scoped between routes), but a
-			// session that waited for another RD's entry may find the
-			// entry free in its new VRF, so its group is evaluated again.
 			st.instance = id
-			markFreed(&a.mupSlots.t2stFreed, mupFTEIDOf(key))
-			continue
 		}
-		a.rekeyMUPT2ST(st, id) // a failed move is retried by reconcileMUPT2ST
+		moved[mupFTEIDOf(key)] = struct{}{}
+	}
+	for g := range moved {
+		a.reconcileMUPT2STGroup(g) // a failed move is retried by reconcileMUPT2ST
 	}
 	for key, st := range a.mupT1ST {
 		if _, accepted := a.mupVRFForRoute(st.fam, &st.route); !accepted {
