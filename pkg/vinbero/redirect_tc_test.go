@@ -12,6 +12,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink/nl"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 )
 
@@ -164,5 +165,20 @@ func TestNetdevDumpRequestHeader(t *testing.T) {
 		if len(b) != unix.SizeofNlMsghdr+4 || !bytes.Equal(b[unix.SizeofNlMsghdr:], []byte{netdevCmdDevGet, 1, 0, 0}) {
 			t.Fatalf("dump request % x", b)
 		}
+	}
+}
+
+// An ifindex beyond the map is warned about once, whatever the number of
+// such devices, and nothing is kept per device.
+func TestRedirectTargets_WarnsOnceBeyondTheMap(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	r := newRedirectTargets(zap.New(core), func(uint32, uint64) error { return nil })
+	for i := range 100 {
+		if r.inRange(bpf.RedirectTCMaxIfindex + i) {
+			t.Fatal("an ifindex beyond the map in range")
+		}
+	}
+	if n := logs.Len(); n != 1 {
+		t.Fatalf("%d warnings, want 1", n)
 	}
 }

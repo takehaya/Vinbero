@@ -48,14 +48,14 @@ var redirectTCSweepInterval = time.Minute
 // the first full set writes whole (with pinned maps it may hold an earlier
 // process's set).
 type redirectTargets struct {
-	logger  *zap.Logger
-	set     func(word uint32, bits uint64) error
-	words   []uint64
-	tooHigh map[int]struct{} // ifindexes beyond the map, warned once
+	logger *zap.Logger
+	set    func(word uint32, bits uint64) error
+	words  []uint64
+	warned bool // an ifindex beyond the map was warned about
 }
 
 func newRedirectTargets(logger *zap.Logger, set func(word uint32, bits uint64) error) *redirectTargets {
-	return &redirectTargets{logger: logger, set: set, tooHigh: map[int]struct{}{}}
+	return &redirectTargets{logger: logger, set: set}
 }
 
 // needsTC reports whether native XDP cannot redirect to a device with the
@@ -116,10 +116,10 @@ func (r *redirectTargets) inRange(ifindex int) bool {
 	if ifindex > 0 && ifindex < bpf.RedirectTCMaxIfindex {
 		return true
 	}
-	if _, ok := r.tooHigh[ifindex]; !ok && ifindex > 0 {
-		r.tooHigh[ifindex] = struct{}{}
+	if !r.warned && ifindex > 0 {
+		r.warned = true
 		r.logger.Warn("redirects to a device beyond the ifindexes the data plane keeps go through native XDP, "+
-			"which drops them on a device that takes no XDP redirect",
+			"which drops them on a device that takes no XDP redirect (logged for the first such device only)",
 			zap.Int("ifindex", ifindex), zap.Int("max", bpf.RedirectTCMaxIfindex-1))
 	}
 	return false
