@@ -2823,6 +2823,68 @@ func TestXDPProgEndMGtp6D(t *testing.T) {
 	if !bytes.Equal(da[argsOffset+5:], nextSeg[argsOffset+5:]) {
 		t.Errorf("DA[%d:] = %x, want the next segment's %x", argsOffset+5, da[argsOffset+5:], nextSeg[argsOffset+5:])
 	}
+	// The next segment is the last one, SRH[0]: it carries the same bytes.
+	srh0 := ethHeaderLen + ipv6HeaderLen + srhBaseLen
+	if got := outPkt[srh0 : srh0+16]; !bytes.Equal(got, da) {
+		t.Errorf("SRH[0] = %x, want the DA %x", got, da)
+	}
+}
+
+// TestXDPProgEndMGtp6DArgsInLastSID sends End.M.GTP6.D a packet with two
+// segments after its SID. Args.Mob.Session goes into the last SID, SRH[0]
+// (RFC 9433 §6.3 S08), and the new DA, the transit SID in between, stays as
+// the source wrote it.
+func TestXDPProgEndMGtp6DArgsInLastSID(t *testing.T) {
+	h := newXDPTestHelper(t)
+
+	const argsOffset = 8
+	h.createSidFunctionGTP6D("fc00:1::1/128", argsOffset)
+
+	teid := uint32(0xAABBCCDD)
+	qfi := uint8(9)
+	transit := []byte(net.ParseIP("fc00:2::1").To16())
+	last := []byte(net.ParseIP("fc00:3::3").To16())
+
+	pkt, err := buildSRv6WithGTPUPayloadSegs(
+		net.ParseIP("fc00::1"),
+		net.ParseIP("fc00:1::1"),
+		[]net.IP{transit, last},
+		teid, qfi,
+		net.ParseIP("172.16.0.1").To4(),
+		net.ParseIP("172.16.0.2").To4(),
+	)
+	if err != nil {
+		t.Fatalf("Failed to build packet: %v", err)
+	}
+
+	ret, outPkt := h.run(pkt)
+	if ret != XDP_PASS && ret != XDP_REDIRECT {
+		t.Fatalf("Unexpected action %d", ret)
+	}
+	srhOff := ethHeaderLen + ipv6HeaderLen
+	if len(outPkt) < srhOff+srhBaseLen+3*16+ipv4HeaderLen || len(outPkt) >= len(pkt) {
+		t.Fatalf("GTP-U not stripped: %d -> %d bytes", len(pkt), len(outPkt))
+	}
+
+	wantLast := append([]byte(nil), last...)
+	wantLast[argsOffset] = qfi << 2
+	binary.BigEndian.PutUint32(wantLast[argsOffset+1:], teid)
+
+	if sl := outPkt[srhOff+3]; sl != 1 {
+		t.Errorf("Segments Left = %d, want 1", sl)
+	}
+	if da := outPkt[ethHeaderLen+24 : ethHeaderLen+40]; !bytes.Equal(da, transit) {
+		t.Errorf("outer DA = %x, want the transit SID %x", da, transit)
+	}
+	if got := outPkt[srhOff+8 : srhOff+24]; !bytes.Equal(got, wantLast) {
+		t.Errorf("SRH[0] = %x, want %x", got, wantLast)
+	}
+	if got := outPkt[srhOff+24 : srhOff+40]; !bytes.Equal(got, transit) {
+		t.Errorf("SRH[1] = %x, want the transit SID %x", got, transit)
+	}
+	if inner := outPkt[srhOff+srhBaseLen+3*16]; inner>>4 != 4 {
+		t.Errorf("byte after the SRH = %#02x, want the inner IPv4 header", inner)
+	}
 }
 
 func TestXDPProgEndMGtp6E(t *testing.T) {

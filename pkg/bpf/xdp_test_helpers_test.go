@@ -1396,6 +1396,13 @@ func (h *xdpTestHelper) createSidFunctionGTP6E(prefix string, argsOffset uint8, 
 // Structure: [Eth][IPv6][SRH(nexthdr=UDP, SL=1)][UDP:2152][GTP-U][Inner IPv4 ICMP]
 // Used for testing End.M.GTP6.D which receives SRv6 with GTP-U inside.
 func buildSRv6WithGTPUPayload(outerSrc net.IP, sid net.IP, nextSeg net.IP, teid uint32, qfi uint8, argsOffset uint8, innerSrc, innerDst net.IP) ([]byte, error) {
+	return buildSRv6WithGTPUPayloadSegs(outerSrc, sid, []net.IP{nextSeg}, teid, qfi, innerSrc, innerDst)
+}
+
+// buildSRv6WithGTPUPayloadSegs is buildSRv6WithGTPUPayload with the segments
+// that follow sid given in the order the packet visits them: the SRH holds
+// [rest reversed..., sid] with Segments Left pointing at sid.
+func buildSRv6WithGTPUPayloadSegs(outerSrc net.IP, sid net.IP, rest []net.IP, teid uint32, qfi uint8, innerSrc, innerDst net.IP) ([]byte, error) {
 	// Build inner: [IPv4][ICMP][payload]
 	innerIP := &layers.IPv4{
 		Version: 4, IHL: 5, TTL: 64,
@@ -1429,18 +1436,21 @@ func buildSRv6WithGTPUPayload(outerSrc net.IP, sid net.IP, nextSeg net.IP, teid 
 
 	udpGtpPayload := append(udpHdr, gtpPayload...)
 
-	// SRH: 2 segments [nextSeg, sid], SL=1, nexthdr=17 (UDP)
-	numSegments := 2
+	// SRH: [rest reversed..., sid], SL at sid, nexthdr=17 (UDP)
+	numSegments := len(rest) + 1
 	srhLen := 8 + numSegments*16
 	srh := make([]byte, srhLen)
 	srh[0] = 17                     // nexthdr = UDP
 	srh[1] = byte((srhLen - 8) / 8) // hdrlen
 	srh[2] = 4                      // routing type = SRH
-	srh[3] = 1                      // segments_left = 1
+	srh[3] = byte(numSegments - 1)  // segments_left: the active SID is sid
 	srh[4] = byte(numSegments - 1)  // last_entry
-	// segments: [0]=nextSeg, [1]=sid (reversed order per RFC)
-	copy(srh[8:24], nextSeg.To16())
-	copy(srh[24:40], sid.To16())
+	// Reversed order per RFC 8754: SRH[0] is the last segment.
+	for i, seg := range rest {
+		at := 8 + 16*(len(rest)-1-i)
+		copy(srh[at:at+16], seg.To16())
+	}
+	copy(srh[8+16*len(rest):], sid.To16())
 
 	// IPv6 header
 	ipv6 := make([]byte, 40)

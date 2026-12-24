@@ -97,21 +97,22 @@ static __always_inline int gtp6d_mutate_scratch(
 
     __builtin_memcpy(scratch->data + GTP6D_SCR_IPV6_OFF + 24, next_seg, 16);
 
-    // Encode Args.Mob.Session into scratch DA and SRH segment.
+    // Encode Args.Mob.Session into the last SID, SRH[0] (RFC 9433 §6.3 S08),
+    // where the End.DT or End.M.GTP6.E of the destination reads it. The new
+    // DA carries it only when it is that last SID (new_sl == 0), so a transit
+    // SID keeps the value the source gave it.
     // RFC 9433 §6.1 GTP6 order: [QFI|R|U (1)][TEID (4)].
     __be32 teid_be = bpf_htonl(teid);
     __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
 
-    __u8 da_off = GTP6D_SCR_IPV6_OFF + 24 + g6off;
-    if (da_off + 5 <= SCRATCH_BUF_SIZE) {
+    __u8 seg_off = GTP6D_SCR_SRH_OFF + 8 + g6off;
+    scratch->data[seg_off] = qfi_rqi;
+    __builtin_memcpy(scratch->data + seg_off + 1, &teid_be, 4);
+
+    if (new_sl == 0) {
+        __u8 da_off = GTP6D_SCR_IPV6_OFF + 24 + g6off;
         scratch->data[da_off] = qfi_rqi;
         __builtin_memcpy(scratch->data + da_off + 1, &teid_be, 4);
-    }
-
-    __u16 seg_off = GTP6D_SCR_SRH_OFF + 8 + (__u16)new_sl * 16 + g6off;
-    if (seg_off + 5 <= SCRATCH_BUF_SIZE) {
-        scratch->data[seg_off] = qfi_rqi;
-        __builtin_memcpy(scratch->data + seg_off + 1, &teid_be, 4);
     }
     return 0;
 }
@@ -154,7 +155,8 @@ static __always_inline int gtp6d_restore_outer_headers(
 // 1. Verifies SL > 0 and the payload is GTP-U
 // 2. Extracts TEID/QFI from GTP-U headers
 // 3. Strips UDP + GTP-U portion, advances SRv6 (decrement SL, update DA)
-// 4. Encodes Args.Mob.Session into the next SID
+// 4. Encodes Args.Mob.Session into the last SID (SRH[0]), and into the new
+//    DA when that is the last SID
 // 5. FIB lookup + redirect
 //
 // Note: This function processes the GTP-U tunnel carried WITHIN the SRv6 packet,
