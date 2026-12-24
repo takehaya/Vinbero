@@ -719,6 +719,37 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 	e.refillAllRT2Locked(bdID, st)
 }
 
+// WithdrawGoneMACs withdraws the RT2 of every advertised MAC that is no
+// longer a local entry of fdb_map, in every enabled bridge domain, and lets
+// the MACs the cap held back take the places that frees. The data plane
+// turns a local entry into a remote one when a frame from the MAC arrives
+// through the core (the host moved to another PE), and a received RT2 that
+// wins over the MAC writes a remote entry over it; neither sends an event,
+// and ageing passes remote entries by. The FDBWatcher calls this from its
+// periodic reconciliation (netlinkwatch.MACReconciler), so such an RT2 is
+// withdrawn within one pass instead of drawing traffic for good. It looks
+// up each advertised MAC once, as the pass already does for every local
+// entry it re-announces.
+func (e *EVPNExporter) WithdrawGoneMACs() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, bdID := range slices.Sorted(maps.Keys(e.bds)) {
+		st := e.bds[bdID]
+		withdrew := false
+		for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
+			if !e.forgetGoneMACLocked(bdID, st, key) {
+				continue
+			}
+			if e.withdrawMACLocked(bdID, st, key) == nil {
+				withdrew = true
+			}
+		}
+		if withdrew {
+			e.refillAllRT2Locked(bdID, st)
+		}
+	}
+}
+
 func (e *EVPNExporter) bdRT2RoomLocked(st *bdState) bool {
 	limit := st.binding.MaxPrefixes
 	return limit == 0 || uint32(len(st.advertised)+len(st.advertisedHosts)) < limit
