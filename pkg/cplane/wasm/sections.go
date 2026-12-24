@@ -32,6 +32,17 @@ const (
 	MaxTypeResults = 16
 )
 
+// MaxMutableGlobals bounds the globals a module may define as mutable.
+//
+// wazero's compiler reloads every mutable global after every call, so the
+// memory it takes to compile one function grows with the mutable globals
+// times the calls in it, on the daemon's Go heap: a 15 KB module of 1,000
+// mutable globals and one function of 2,000 calls took 420 MiB. With
+// MaxFunctionBlocks bounding the calls of a function, compiling one takes
+// at most about 250 MiB. The SDK examples define at most 8 (Go; 1 with
+// TinyGo).
+const MaxMutableGlobals = 100
+
 // The bounds pass reads the encodings of WebAssembly 2.0 and refuses later
 // ones: typed and non-nullable references, recursive type groups, table
 // initializers, exnref, 64-bit or shared tables and memories. wazero v1.12
@@ -110,11 +121,8 @@ func (s *moduleScan) checkSectionOrder(id byte) error {
 // every global in every function it compiles. In the SDK examples a module
 // holds at most 98 types, 25 imports, 4,132 functions, one table, 8
 // globals, 13 exports, one element segment and 71,643 data segments.
-//
-// The limit on globals does not bound what they cost to compile: wazero
-// reloads every mutable global after every call and memory.grow, so the
-// memory a compile allocates grows with the globals times the calls (about
-// 240 MiB for 1,000 globals and 1,000 calls in a 10 KB module).
+// Mutable globals cost more still and have a limit of their own,
+// MaxMutableGlobals.
 var sectionItemLimits = map[byte]itemLimit{
 	sectionType:     {"types", 10000},
 	sectionTable:    {"tables", 100},
@@ -313,6 +321,9 @@ const (
 	importGlobal = 3
 )
 
+// globalMutable is the mutability byte of a mutable global.
+const globalMutable = 1
+
 // checkImportSection reads imports: two names and a description.
 func checkImportSection(r *wasmReader, _ *moduleScan) error {
 	// Two empty names, a kind and an index: four bytes.
@@ -402,12 +413,13 @@ func checkMemoryLimits(r *wasmReader) error {
 	return err
 }
 
-func checkGlobalType(r *wasmReader) error {
+// checkGlobalType reads a global's type and reports whether it is mutable.
+func checkGlobalType(r *wasmReader) (bool, error) {
 	if err := r.valueType(); err != nil {
-		return err
+		return false, err
 	}
-	_, err := r.byte()
-	return err
+	mutability, err := r.byte()
+	return mutability == globalMutable, err
 }
 
 func checkGlobalSection(r *wasmReader, _ *moduleScan) error {
@@ -417,9 +429,16 @@ func checkGlobalSection(r *wasmReader, _ *moduleScan) error {
 	if err != nil {
 		return err
 	}
+	mutable := 0
 	for i := range n {
-		if err := checkGlobalType(r); err != nil {
+		isMutable, err := checkGlobalType(r)
+		if err != nil {
 			return fmt.Errorf("global %d: %w", i, err)
+		}
+		if isMutable {
+			if mutable++; mutable > MaxMutableGlobals {
+				return fmt.Errorf("defines more than %d mutable globals, the limit for a module", MaxMutableGlobals)
+			}
 		}
 		if err := r.constExpr(); err != nil {
 			return fmt.Errorf("global %d: %w", i, err)

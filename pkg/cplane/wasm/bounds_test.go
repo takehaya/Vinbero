@@ -317,6 +317,33 @@ func TestLargeFunctionTypesAreRefused(t *testing.T) {
 	}
 }
 
+// globals is a module of i32 globals, the given numbers mutable and
+// immutable.
+func globals(mutable, immutable int) []byte {
+	payload := appendU32(nil, uint32(mutable+immutable))
+	for i := range mutable + immutable {
+		mutability := byte(0)
+		if i < mutable {
+			mutability = globalMutable
+		}
+		payload = append(payload, 0x7f, mutability, opI32Const, 0, opEnd)
+	}
+	return wasmModule(wasmSection(sectionGlobal, payload...))
+}
+
+// wazero's compiler reloads every mutable global after every call, so a
+// module may define at most MaxMutableGlobals of them.
+func TestTooManyMutableGlobalsAreRefused(t *testing.T) {
+	want := fmt.Sprintf("more than %d mutable globals", MaxMutableGlobals)
+	if _, err := boundModule(globals(MaxMutableGlobals+1, 0)); !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %v, want an admission error with %q", err, want)
+	}
+	limit := sectionItemLimits[sectionGlobal].limit
+	if _, err := boundModule(globals(MaxMutableGlobals, int(limit)-MaxMutableGlobals)); err != nil {
+		t.Errorf("mutable globals at the limit, with immutable ones up to the limit on globals, were refused: %v", err)
+	}
+}
+
 // Encodings newer than WebAssembly 2.0 are refused by the bounds pass,
 // which does not decode them.
 func TestNewerEncodingsAreRefused(t *testing.T) {
