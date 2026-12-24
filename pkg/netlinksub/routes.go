@@ -120,7 +120,8 @@ func FIBMatchNoEncap(dst net.IP) ([]netlink.Route, error) {
 // encapsulation that carries an HMAC TLV, decodes here. It reports false
 // for a message of another family than IPv4 and IPv6, and an error for one
 // that is not a well-formed route message. The addresses of the route are
-// slices of m.
+// slices of m, except the destination of a route without RTA_DST, which is
+// net.IPv4zero or net.IPv6zero and not to be written to.
 func DecodeRoute(m []byte) (netlink.Route, bool, error) {
 	if len(m) < unix.SizeofRtMsg {
 		return netlink.Route{}, false, fmt.Errorf("route message of %d bytes", len(m))
@@ -152,14 +153,19 @@ func DecodeRoute(m []byte) (netlink.Route, bool, error) {
 
 // eachAttr calls fn with the type and value of each route attribute in b,
 // as nl.ParseRouteAttr reads them but without collecting them in a slice,
-// and stops at the first error fn returns. An attribute whose length does
-// not fit in b is unix.EINVAL, as there.
+// and stops at the first error fn returns. Like nl.ParseRouteAttr, it
+// checks the length of every attribute first, so an attribute whose length
+// does not fit in b is unix.EINVAL whatever fn would have returned.
 func eachAttr(b []byte, fn func(typ uint16, v []byte) error) error {
-	for len(b) >= unix.SizeofRtAttr {
-		n := int(nl.NativeEndian().Uint16(b[0:2]))
-		if n < unix.SizeofRtAttr || n > len(b) {
+	for rest := b; len(rest) >= unix.SizeofRtAttr; {
+		n := int(nl.NativeEndian().Uint16(rest[0:2]))
+		if n < unix.SizeofRtAttr || n > len(rest) {
 			return unix.EINVAL
 		}
+		rest = rest[min(rtaAlign(n), len(rest)):]
+	}
+	for len(b) >= unix.SizeofRtAttr {
+		n := int(nl.NativeEndian().Uint16(b[0:2]))
 		if err := fn(nl.NativeEndian().Uint16(b[2:4]), b[unix.SizeofRtAttr:n]); err != nil {
 			return err
 		}
@@ -209,9 +215,14 @@ func decodeRouteAttr(r *netlink.Route, msg *nl.RtMsg, typ uint16, v []byte) erro
 	return nil
 }
 
-// decodeMultipath decodes the members of an RTA_MULTIPATH attribute.
+// decodeMultipath decodes the members of an RTA_MULTIPATH attribute. The
+// members, and their vias, share one array each, so a route takes the same
+// few allocations whatever its number of next hops.
 func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
-	var hops []*netlink.NexthopInfo
+	count := countNexthops(v)
+	infos := make([]netlink.NexthopInfo, count)
+	hops := make([]*netlink.NexthopInfo, 0, count)
+	var vias []netlink.Via
 	for len(v) > 0 {
 		if len(v) < unix.SizeofRtNexthop {
 			return nil, errors.New("RTA_MULTIPATH: short next hop")
@@ -221,13 +232,18 @@ func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
 		if n < unix.SizeofRtNexthop || n > len(v) {
 			return nil, fmt.Errorf("RTA_MULTIPATH: next hop of length %d in %d bytes", n, len(v))
 		}
-		info := &netlink.NexthopInfo{LinkIndex: int(nh.RtNexthop.Ifindex), Hops: int(nh.RtNexthop.Hops), Flags: int(nh.RtNexthop.Flags)}
+		i := len(hops)
+		info := &infos[i]
+		*info = netlink.NexthopInfo{LinkIndex: int(nh.RtNexthop.Ifindex), Hops: int(nh.RtNexthop.Hops), Flags: int(nh.RtNexthop.Flags)}
 		err := eachAttr(v[unix.SizeofRtNexthop:n], func(typ uint16, a []byte) error {
 			switch typ {
 			case unix.RTA_GATEWAY:
 				info.Gw = net.IP(a)
 			case unix.RTA_VIA:
-				info.Via = &netlink.Via{}
+				if vias == nil {
+					vias = make([]netlink.Via, count)
+				}
+				info.Via = &vias[i]
 				return info.Via.Decode(a)
 			}
 			return nil
@@ -239,6 +255,21 @@ func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
 		v = v[min(rtaAlign(n), len(v)):]
 	}
 	return hops, nil
+}
+
+// countNexthops counts the members of an RTA_MULTIPATH attribute up to the
+// first one whose length does not fit, which decodeMultipath reports.
+func countNexthops(v []byte) int {
+	count := 0
+	for len(v) >= unix.SizeofRtNexthop {
+		n := int(nl.DeserializeRtNexthop(v).RtNexthop.Len)
+		if n < unix.SizeofRtNexthop || n > len(v) {
+			break
+		}
+		count++
+		v = v[min(rtaAlign(n), len(v)):]
+	}
+	return count
 }
 
 // rtaAlign rounds n up to the alignment of a route attribute, which is

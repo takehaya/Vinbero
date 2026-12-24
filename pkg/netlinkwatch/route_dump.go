@@ -120,11 +120,19 @@ func primeReceive(sockets map[int]*nl.SocketHandle) {
 // length (the default route). An error is a message that is not a
 // well-formed route message.
 func parseDumpedRoute(m []byte, family int, table uint32) (netlink.Route, bool, error) {
+	// The header says the family and whether the route is cloned: such a
+	// route is skipped before its attributes are read.
+	if len(m) >= unix.SizeofRtMsg {
+		msg := nl.DeserializeRtMsg(m)
+		if family != unix.AF_UNSPEC && int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 {
+			return netlink.Route{}, false, nil
+		}
+	}
 	r, ok, err := netlinksub.DecodeRoute(m)
 	if err != nil || !ok {
 		return netlink.Route{}, false, err
 	}
-	if family != unix.AF_UNSPEC && r.Family != family || r.Flags&unix.RTM_F_CLONED != 0 || uint32(r.Table) != table {
+	if uint32(r.Table) != table {
 		return netlink.Route{}, false, nil
 	}
 	return r, true, nil

@@ -55,3 +55,23 @@ func TestParseDumpedRouteSkipsOtherFamilies(t *testing.T) {
 		})
 	}
 }
+
+// A cloned route and a route of another family than the one listed are
+// skipped by their header, before their attributes are read: one that
+// cannot be decoded does not fail the listing of the table.
+func TestParseDumpedRouteSkipsByTheHeaderFirst(t *testing.T) {
+	broken := []byte{0xff, 0x00, byte(unix.RTA_OIF), 0} // length 255 in 4 bytes
+	cloned := routeMessage(unix.AF_INET6, 128, net.ParseIP("2001:db8::1"))
+	nl.DeserializeRtMsg(cloned).Flags |= unix.RTM_F_CLONED // the header is read in place
+	for name, tc := range map[string]struct {
+		m      []byte
+		family int
+	}{
+		"cloned":         {append(cloned, broken...), unix.AF_UNSPEC},
+		"another family": {append(routeMessage(unix.AF_INET, 24, net.IPv4(10, 0, 0, 0).To4()), broken...), unix.AF_INET6},
+	} {
+		if _, ok, err := parseDumpedRoute(tc.m, tc.family, 100); ok || err != nil {
+			t.Errorf("%s: kept %v, error %v; want skipped", name, ok, err)
+		}
+	}
+}
