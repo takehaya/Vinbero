@@ -242,6 +242,35 @@ func TestEncapNeighKeeperFailedSweepRetriesUnresolved(t *testing.T) {
 	}
 }
 
+// A carrier resync that cannot list the devices re-probes the next hops on
+// every device of the set and opens each one's follow-up window: any of
+// them may have got its carrier back.
+func TestEncapNeighKeeperCarrierResyncWithoutDevices(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 3)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	if _, err := k.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	k.linkList = func() ([]netlink.Link, error) { return nil, unix.EINTR }
+	rearm := map[int32]time.Time{}
+	if !k.resyncCarrier(carrierState{}, rearm) {
+		t.Fatal("a resync that could not list the devices queued nothing")
+	}
+	if _, ok := rearm[2]; !ok || len(rearm) != 2 {
+		t.Errorf("follow-up windows %v, want one per device of the set", rearm)
+	}
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	if _, ok2 := k.relink[2]; !ok2 {
+		t.Error("device 2 not queued for a re-probe")
+	}
+	if _, ok3 := k.relink[3]; !ok3 {
+		t.Error("device 3 not queued for a re-probe")
+	}
+}
+
 // The watch retries a failed pass by itself: a destination whose lookup
 // failed is resolved after the retry's wait, with no other event.
 func TestEncapNeighKeeperWatchRetries(t *testing.T) {

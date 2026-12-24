@@ -1177,6 +1177,23 @@ func (k *EncapNeighKeeper) keepsNeigh(ifindex int, ip net.IP) bool {
 }
 
 // hasNexthopsOn reports whether a next hop of the set is on ifindex.
+// carrierUpAll queues the re-probe of the next hops on every device of the
+// set and opens its window in rearm, as a carrier that came back on each
+// would. It reports whether one was queued.
+func (k *EncapNeighKeeper) carrierUpAll(rearm map[int32]time.Time) bool {
+	k.mu.Lock()
+	devs := make([]uint32, 0, len(k.wantedDevs))
+	for dev := range k.wantedDevs {
+		devs = append(devs, dev)
+	}
+	k.mu.Unlock()
+	for _, dev := range devs {
+		k.carrierUp(dev)
+		rearm[int32(dev)] = time.Now().Add(encapNeighCarrierWindow)
+	}
+	return len(devs) > 0
+}
+
 func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -1546,8 +1563,9 @@ func (r *retryBackoff) settle(failed bool) {
 func (k *EncapNeighKeeper) resyncCarrier(c carrierState, rearm map[int32]time.Time) bool {
 	links, err := k.linkList()
 	if err != nil {
-		k.logger.Debug("list devices for the carrier state", zap.Error(err))
-		return false
+		// Unknown: any device may have got its carrier back.
+		k.logger.Debug("list devices for the carrier state; re-probing the next hops on every device", zap.Error(err))
+		return k.carrierUpAll(rearm)
 	}
 	queued := false
 	for _, l := range links {
