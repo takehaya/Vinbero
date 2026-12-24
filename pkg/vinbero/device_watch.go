@@ -152,6 +152,9 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		return
 	}
 	name, ifindex := u.Attrs().Name, u.Attrs().Index
+	if v.bumCopyDevDeleted(ifindex) {
+		return
+	}
 	attached := v.hasAttachment(name, ifindex)
 	hasL2 := v.hasHeadendL2(uint32(ifindex))
 	if !attached && !hasL2 {

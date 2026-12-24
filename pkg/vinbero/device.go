@@ -30,6 +30,9 @@ var (
 	ErrConfigDevice = errors.New("device is declared in internal.devices")
 	// ErrInvalidMode: the XDP mode is not one config.ConvToStrXDPAttachMode knows.
 	ErrInvalidMode = errors.New("invalid XDP mode")
+	// ErrReservedDevice: the device is vinberod's own (the tc BUM copy
+	// device, bum_copy_dev.go).
+	ErrReservedDevice = errors.New("device is reserved by vinberod")
 )
 
 // Device describes one interface the data plane is attached to.
@@ -67,8 +70,9 @@ type deviceLinkOps interface {
 	// link an earlier process attached.
 	replace(l link.Link, kind string) error
 	// bumCopyDev returns the ifindex of the device the tc BUM copies are
-	// cloned into (bum_copy_dev.go), making it when there is none.
-	bumCopyDev() (int, error)
+	// cloned into (bum_copy_dev.go), making it when there is none; created
+	// reports that it did.
+	bumCopyDev() (ifindex int, created bool, err error)
 	// removeBumCopyDev deletes the copy device at ifindex.
 	removeBumCopyDev(ifindex int) error
 }
@@ -230,6 +234,10 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	ifindex, err := ops.ifindex(name)
 	if err != nil {
 		return nil, err
+	}
+	if v.isBumCopyDevLocked(ifindex) {
+		return nil, fmt.Errorf("%w: %s is the device vinberod sends the tc BUM copies through, which must not carry XDP",
+			ErrReservedDevice, name)
 	}
 	if a, ok := v.attached[name]; ok {
 		if a.Ifindex == ifindex {

@@ -128,7 +128,8 @@ func deviceError(err error) error {
 		code = connect.CodeInvalidArgument
 	case errors.Is(err, vinbero.ErrNoInterface), errors.Is(err, vinbero.ErrNotAttached):
 		code = connect.CodeNotFound
-	case errors.Is(err, vinbero.ErrModeConflict), errors.Is(err, vinbero.ErrConfigDevice):
+	case errors.Is(err, vinbero.ErrModeConflict), errors.Is(err, vinbero.ErrConfigDevice),
+		errors.Is(err, vinbero.ErrReservedDevice):
 		code = connect.CodeFailedPrecondition
 	}
 	return connect.NewError(code, err)

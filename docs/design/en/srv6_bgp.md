@@ -418,14 +418,14 @@ flowchart TB
 
 ### Data plane responsibilities
 
-The control plane decides what to install, and the eBPF/XDP data plane executes it fast. The XDP headend applies H.Encaps.L2 toward the End.DT2U SID to unicast frames, and End.DT2 / End.DT2M decapsulate and hand frames to the bridge domain. BUM is replicated to each flood destination with TC clone-to-self, and the DF drop and split-horizon take effect there. For the interop test setups see `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) and `evpn-multihoming` (RT4 DF + split-horizon).
+The control plane decides what to install, and the eBPF/XDP data plane executes it fast. The XDP headend applies H.Encaps.L2 toward the End.DT2U SID to unicast frames, and End.DT2 / End.DT2M decapsulate and hand frames to the bridge domain. BUM is replicated to each flood destination with one TC clone per peer, which vinbero_tc_ingress encapsulates on the copy device ([BUM forwarding](fdb_vrf.md#bum-forwarding)), and the DF drop and split-horizon take effect there. For the interop test setups see `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) and `evpn-multihoming` (RT4 DF + split-horizon).
 
 ```mermaid
 flowchart LR
     F["customer frame (bd)"]
     Q{"destination MAC<br/>resolved in fdb_map?"}
     U["unicast<br/>H.Encaps.L2 to End.DT2U"]
-    B["BUM<br/>replicate to all End.DT2M peers<br/>with TC clone-to-self"]
+    B["BUM<br/>replicate to all End.DT2M peers<br/>with one TC clone per peer"]
     EU["egress: decap with End.DT2 → bd"]
     EB["egress: decap with End.DT2M<br/>only DF forwards / split-horizon suppresses"]
 

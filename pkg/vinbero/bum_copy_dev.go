@@ -21,9 +21,13 @@ import (
 //
 // It is one end of a veth pair whose other end stays down, so the device
 // has no carrier, sends nothing of its own and takes nothing but the copies.
+//
+// vinberod marks the device it makes with an interface alias, and reuses or
+// deletes only a veth that carries it and no XDP program.
 const (
 	bumCopyDevName  = "vinbero-bum"
 	bumCopyPeerName = "vinbero-bum-p"
+	bumCopyDevAlias = "vinberod tc BUM copy device"
 )
 
 // bumCopyDev is the copy device and the TCX link of vinbero_tc_ingress on
@@ -38,26 +42,51 @@ type bumCopyDev struct {
 }
 
 // bumCopyDev returns the copy device's ifindex, making the veth pair when
-// there is none, and brings it up.
-func (k kernelLinkOps) bumCopyDev() (int, error) {
+// there is none, and brings it up. created reports a pair made here, which
+// the caller removes again when the rest of the setup fails.
+func (k kernelLinkOps) bumCopyDev() (ifindex int, created bool, err error) {
 	l, err := netlink.LinkByName(bumCopyDevName)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
-		err = netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: bumCopyDevName}, PeerName: bumCopyPeerName})
-		if err != nil {
-			return 0, fmt.Errorf("add veth %s: %w", bumCopyDevName, err)
+		veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: bumCopyDevName}, PeerName: bumCopyPeerName}
+		if err := netlink.LinkAdd(veth); err != nil {
+			return 0, false, fmt.Errorf("add veth %s: %w", bumCopyDevName, err)
 		}
-		l, err = netlink.LinkByName(bumCopyDevName)
+		if l, err = netlink.LinkByName(bumCopyDevName); err == nil {
+			created = true
+			err = netlink.LinkSetAlias(l, bumCopyDevAlias)
+			l.Attrs().Alias = bumCopyDevAlias
+		}
+		if err != nil {
+			_ = netlink.LinkDel(veth)
+			return 0, false, fmt.Errorf("set up veth %s: %w", bumCopyDevName, err)
+		}
+	} else if err != nil {
+		return 0, false, fmt.Errorf("look up %s: %w", bumCopyDevName, err)
 	}
-	if err != nil {
-		return 0, fmt.Errorf("look up %s: %w", bumCopyDevName, err)
-	}
-	if l.Type() != "veth" {
-		return 0, fmt.Errorf("%s is a %s device, not the veth vinberod makes", bumCopyDevName, l.Type())
+	if err := ownBumCopyDev(l); err != nil {
+		return 0, false, err
 	}
 	if err := netlink.LinkSetUp(l); err != nil {
-		return 0, fmt.Errorf("set %s up: %w", bumCopyDevName, err)
+		if created {
+			_ = netlink.LinkDel(l)
+		}
+		return 0, false, fmt.Errorf("set %s up: %w", bumCopyDevName, err)
 	}
-	return l.Attrs().Index, nil
+	return l.Attrs().Index, created, nil
+}
+
+// ownBumCopyDev refuses a device of the copy device's name that vinberod
+// did not make, or that carries an XDP program, which the copies must not
+// pass.
+func ownBumCopyDev(l netlink.Link) error {
+	if l.Type() != "veth" || l.Attrs().Alias != bumCopyDevAlias {
+		return fmt.Errorf("%s exists and is not the copy device vinberod makes (a %s device, alias %q)",
+			bumCopyDevName, l.Type(), l.Attrs().Alias)
+	}
+	if x := l.Attrs().Xdp; x != nil && x.Attached {
+		return fmt.Errorf("%s carries an XDP program", bumCopyDevName)
+	}
+	return nil
 }
 
 func (k kernelLinkOps) removeBumCopyDev(ifindex int) error {
@@ -68,7 +97,7 @@ func (k kernelLinkOps) removeBumCopyDev(ifindex int) error {
 	if err != nil {
 		return fmt.Errorf("look up the copy device: %w", err)
 	}
-	if l.Attrs().Name != bumCopyDevName || l.Type() != "veth" {
+	if l.Attrs().Name != bumCopyDevName || l.Type() != "veth" || l.Attrs().Alias != bumCopyDevAlias {
 		return nil
 	}
 	return netlink.LinkDel(l)
@@ -87,9 +116,14 @@ func (v *Vinbero) openBumCopyDevLocked() {
 	}
 }
 
+// openBumCopyDevErrLocked is openBumCopyDevLocked. A link taken over from
+// an earlier process still runs its program, with its maps: the device is
+// named to the data plane once this process's program runs on it
+// (takeOverBumCopyDevLocked), and until then the copies of this process's
+// TC programs go back into their AC. Caller holds v.devMu.
 func (v *Vinbero) openBumCopyDevErrLocked() error {
 	ops := v.linkOps()
-	ifindex, err := ops.bumCopyDev()
+	ifindex, created, err := ops.bumCopyDev()
 	if err != nil {
 		return err
 	}
@@ -97,9 +131,17 @@ func (v *Vinbero) openBumCopyDevErrLocked() error {
 		return ops.attachTC(ifindex)
 	})
 	if err != nil {
+		if created {
+			if rerr := ops.removeBumCopyDev(ifindex); rerr != nil {
+				v.logger.Warn("remove the copy device made for this start", zap.Error(rerr))
+			}
+		}
 		return fmt.Errorf("attach TC program to %s: %w", bumCopyDevName, err)
 	}
 	v.bumDev = &bumCopyDev{ifindex: ifindex, tc: l, taken: taken, pinned: pinned}
+	if taken {
+		return nil
+	}
 	return v.nameBumCopyDev(uint32(ifindex))
 }
 
@@ -113,9 +155,10 @@ func (v *Vinbero) nameBumCopyDev(ifindex uint32) error {
 }
 
 // takeOverBumCopyDevLocked puts this process's TC program on the copy
-// device's link taken over from an earlier process. When that fails, the
-// link is detached and attached anew; when that fails too, the copies go
-// back into their AC. Caller holds v.devMu.
+// device's link taken over from an earlier process, then names the device
+// to the data plane. When the replacement fails, the link is detached and
+// attached anew; when that fails too, the copies stay in their AC. Caller
+// holds v.devMu.
 func (v *Vinbero) takeOverBumCopyDevLocked() error {
 	d := v.bumDev
 	if d == nil || !d.taken {
@@ -124,21 +167,56 @@ func (v *Vinbero) takeOverBumCopyDevLocked() error {
 	err := v.linkOps().replace(d.tc, pinTCX)
 	if err == nil {
 		d.taken = false
-		return nil
+		return v.nameBumCopyDev(uint32(d.ifindex))
 	}
 	v.logger.Warn("graceful restart: replacing the TC program of the copy device failed; attaching it again",
 		zap.String("device", bumCopyDevName), zap.Error(err))
-	if nerr := v.nameBumCopyDev(0); nerr != nil {
-		v.logger.Warn("graceful restart: sending the tc BUM copies back into their AC", zap.Error(nerr))
-	}
-	if cerr := v.closeLink(d.tc, true); cerr != nil {
-		v.logger.Warn("graceful restart: detaching the copy device's link taken over", zap.Error(cerr))
-	}
+	// Not named to the data plane yet (openBumCopyDevErrLocked): the
+	// copies are in their AC meanwhile.
 	v.bumDev = nil
+	if cerr := v.closeLink(d.tc, true); cerr != nil {
+		return fmt.Errorf("graceful restart: detach the copy device's link taken over: %w", cerr)
+	}
 	if oerr := v.openBumCopyDevErrLocked(); oerr != nil {
 		return fmt.Errorf("graceful restart: the copy device %s could not be attached again: %w", bumCopyDevName, oerr)
 	}
+	if v.bumDev.taken {
+		// The earlier link is still pinned after its detach: leave the
+		// copies in their AC rather than with the earlier program.
+		_ = v.bumDev.tc.Close()
+		v.bumDev = nil
+		return errors.New("graceful restart: the copy device's link taken over is still pinned after its detach")
+	}
 	return nil
+}
+
+// bumCopyDevDeleted forgets the copy device when its interface is deleted
+// (device watch): the copies go back into their AC rather than to an
+// ifindex a new interface may take.
+func (v *Vinbero) bumCopyDevDeleted(ifindex int) bool {
+	v.devMu.Lock()
+	defer v.devMu.Unlock()
+	d := v.bumDev
+	if d == nil || d.ifindex != ifindex {
+		return false
+	}
+	v.bumDev = nil
+	if err := v.nameBumCopyDev(0); err != nil {
+		v.logger.Warn("send the tc BUM copies back into their AC", zap.Error(err))
+	}
+	if err := v.closeLink(d.tc, d.pinned); err != nil {
+		v.logger.Warn("close the deleted copy device's tc link", zap.Error(err))
+	}
+	v.logger.Warn("the copy device was deleted: tc BUM copies are cloned back into their source AC until "+
+		"vinberod restarts, and under generic XDP the copies of a tagged circuit's frames are lost",
+		zap.String("copy_device", bumCopyDevName))
+	return true
+}
+
+// isBumCopyDevLocked reports whether ifindex is the copy device, which
+// DeviceService does not attach. Caller holds v.devMu.
+func (v *Vinbero) isBumCopyDevLocked(ifindex int) bool {
+	return v.bumDev != nil && v.bumDev.ifindex == ifindex
 }
 
 // closeBumCopyDevLocked closes the copy device's link after the devices'

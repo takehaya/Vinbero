@@ -11,7 +11,7 @@ attach は interface ごとに管理します。1 つの attach は XDP の entr
 - 同じ interface を同じ mode で attach し直すと、kernel に触れず成功します。別の mode で attach し直すと `FAILED_PRECONDITION` で拒否するので、先に detach します
 - `settings.l2.bum_mode: xdp` で動いている daemon では、`internal.bpf.device_mode` と違う mode の attach を `FAILED_PRECONDITION` で拒否します。xdp モードの BUM の BPF program は 1 つの XDP mode 向けに作られるためです (下の「xdp モードの BUM」を参照)
 - `internal.devices` の interface も同じ経路で attach します。config が持ち主なので state file には記録せず、detach は拒否し、mode は `internal.bpf.device_mode` に固定します
-- daemon は起動時に、BUM のコピーを通す copy device (`vinbero-bum`、[fdb_vrf.md](fdb_vrf.md#bum転送)) を作り、その TCX ingress に `vinbero_tc_ingress` だけを載せます。DeviceService の attach の対象ではありません。copy device に XDP の program を載せると、コピーがもう一度 XDP を通ります
+- daemon は起動時に、BUM のコピーを通す copy device (`vinbero-bum`、[fdb_vrf.md](fdb_vrf.md#bum転送)) を作り、その TCX ingress に `vinbero_tc_ingress` だけを載せます。DeviceService は attach を `FAILED_PRECONDITION` で拒否します。copy device に XDP の program を載せると、コピーがもう一度 XDP を通ります
 
 bpf_link は既定では pin しません。attach は daemon の lifetime に縛られ、daemon が終了すると kernel から外れます。再起動後の復旧は state file からの再 attach で行います ([persistence.md](persistence.md) の他の資源と同じ考え方です)。`settings.graceful_restart.enabled` のときは link を pin し、daemon が止まっても attach したまま残します。次の daemon はその link を引き継ぎます ([persistence.md の XDP program の attach](persistence.md#xdp-program-の-attach))。
 
@@ -29,7 +29,7 @@ bpf_link は既定では pin しません。attach は daemon の lifetime に�
 |---|---|
 | interface 名が不正 (空、15 byte 超、`/` を含むなど) / mode が不明 | `INVALID_ARGUMENT` |
 | attach 対象の interface が存在しない / detach 対象の interface はあるが attach されていない | `NOT_FOUND` |
-| 別の mode で attach 済み / `internal.devices` の device を detach しようとした | `FAILED_PRECONDITION` |
+| 別の mode で attach 済み / `internal.devices` の device を detach しようとした / copy device を attach しようとした | `FAILED_PRECONDITION` |
 | detach 対象の interface が既に消えている (link の削除イベントで記録が先に消えた場合も) | 成功 (state からも消す) |
 | attach されていないが state に記録が残っている (前回の detach で state の書き込みに失敗した、再起動時に attach できなかった) | 成功 (state を書き直す) |
 

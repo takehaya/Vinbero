@@ -418,14 +418,14 @@ flowchart TB
 
 ### data plane の分担
 
-control plane は何を install するかを決め、eBPF/XDP の data plane がそれを高速に実行します。XDP headend が unicast フレームを End.DT2U SID へ H.Encaps.L2 し、End.DT2 / End.DT2M で decap して bridge domain へ渡します。BUM は TC の clone-to-self で各 flood 先へ複製し、DF drop と split-horizon をここで効かせます。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) と `evpn-multihoming` (RT4 DF + split-horizon) を参照してください。
+control plane は何を install するかを決め、eBPF/XDP の data plane がそれを高速に実行します。XDP headend が unicast フレームを End.DT2U SID へ H.Encaps.L2 し、End.DT2 / End.DT2M で decap して bridge domain へ渡します。BUM は peer ごとの TC の clone で各 flood 先へ複製し、copy device 上の vinbero_tc_ingress が encap します ([BUM 転送](fdb_vrf.md#bum転送))。DF drop と split-horizon をここで効かせます。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) と `evpn-multihoming` (RT4 DF + split-horizon) を参照してください。
 
 ```mermaid
 flowchart LR
     F["顧客フレーム (bd)"]
     Q{"宛先 MAC を<br/>fdb_map で解決?"}
     U["unicast<br/>End.DT2U へ H.Encaps.L2"]
-    B["BUM<br/>TC clone-to-self で<br/>全 End.DT2M peer へ複製"]
+    B["BUM<br/>peer ごとの TC clone で<br/>全 End.DT2M peer へ複製"]
     EU["egress: End.DT2 で decap → bd"]
     EB["egress: End.DT2M で decap<br/>DF だけ転送 / split-horizon で抑制"]
 

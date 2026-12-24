@@ -49,9 +49,11 @@ type fakeLinkOps struct {
 	// ("replace tc:<ifindex>") in order.
 	calls []string
 	// copyDev is the ifindex of the copy device; 0 has none, and making
-	// one fails. removed counts its removals.
-	copyDev int
-	removed int
+	// one fails. copyCreated reports it made by bumCopyDev; removed counts
+	// its removals.
+	copyDev     int
+	copyCreated bool
+	removed     int
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -109,11 +111,11 @@ func (f *fakeLinkOps) replace(l link.Link, kind string) error {
 	return nil
 }
 
-func (f *fakeLinkOps) bumCopyDev() (int, error) {
+func (f *fakeLinkOps) bumCopyDev() (int, bool, error) {
 	if f.copyDev == 0 {
-		return 0, errors.New("no copy device in this test")
+		return 0, false, errors.New("no copy device in this test")
 	}
-	return f.copyDev, nil
+	return f.copyDev, f.copyCreated, nil
 }
 
 func (f *fakeLinkOps) removeBumCopyDev(ifindex int) error {
