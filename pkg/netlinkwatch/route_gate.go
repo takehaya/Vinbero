@@ -5,10 +5,11 @@ import "time"
 const (
 	// defaultListSpacing is how many times as long as the last listing pass
 	// started by events the next one waits after it: while a pass takes
-	// less than maxListWait/defaultListSpacing, the passes that wait take
-	// at most a fifth of the time of the goroutine that follows the route
-	// subscription, which keeps reading events meanwhile. A pass run early
-	// before a listing the gate does not hold is not counted.
+	// less than maxListWait/defaultListSpacing, the passes the gate lets
+	// through take at most a fifth of the time of the goroutine that
+	// follows the route subscription, which keeps reading events
+	// meanwhile. A pass run early before a listing the gate does not hold
+	// comes on top (listingGate.ran).
 	defaultListSpacing = 4
 	// maxListWait bounds that wait, so one pass the host held up does not
 	// put the next off for long.
@@ -55,14 +56,24 @@ func (g *listingGate) fired() {
 	g.timer, g.wake = nil, nil
 }
 
-// ran records a pass that started at start and ended at end. A timer set
-// for a pass that waited is stopped: the pass ran (follow runs one that is
-// due before a listing the gate does not hold), and the next one waits from
-// this one.
+// ran records a pass that started at start and ended at end: the next one
+// waits until spacing times as long as it took has passed after it, or
+// longer if an earlier pass asked for that. A pass run early (follow runs
+// one that is due before a listing the gate does not hold) thus does not
+// shorten the wait, so the passes the gate lets through keep to their share
+// and those run early come on top. A timer set for a pass that waited is
+// stopped; the next pass that waits sets one for the new time.
 func (g *listingGate) ran(start, end time.Time) {
-	g.next = end.Add(min(time.Duration(g.spacing)*end.Sub(start), maxListWait))
+	g.next = later(g.next, end.Add(min(time.Duration(g.spacing)*end.Sub(start), maxListWait)))
 	g.stop()
 	g.timer, g.wake = nil, nil
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // stop stops the timer.

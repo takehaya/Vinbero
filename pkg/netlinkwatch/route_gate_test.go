@@ -54,22 +54,31 @@ func TestListingGateWaitsSpacingTimesTheLastPass(t *testing.T) {
 }
 
 // A pass run while another waited (follow runs it before a listing the gate
-// does not hold) drops the timer of the one that waited: the next pass
-// waits from the one that ran.
-func TestListingGateWaitsFromAPassRunEarly(t *testing.T) {
+// does not hold) does not shorten the wait of the next one, and lengthens
+// it when it took longer; the timer of the pass that waited is dropped.
+func TestListingGateKeepsItsWaitAfterAPassRunEarly(t *testing.T) {
 	g := listingGate{spacing: 4}
 	defer g.stop()
 	t0 := time.Now()
-	g.ran(t0, t0.Add(2*time.Second)) // the next waits 8 s
-	if g.ready(t0.Add(3 * time.Second)) {
+	g.ran(t0, t0.Add(time.Second)) // the next waits 4 s
+	if g.ready(t0.Add(2 * time.Second)) {
 		t.Fatal("a pass started within the wait")
 	}
-	g.ran(t0.Add(3*time.Second), t0.Add(3*time.Second+time.Millisecond))
+	g.ran(t0.Add(2*time.Second), t0.Add(2*time.Second+time.Millisecond))
 	if g.wake != nil {
 		t.Fatal("the timer of the pass that waited is still set")
 	}
-	if !g.ready(t0.Add(3*time.Second + 5*time.Millisecond)) {
-		t.Fatal("a pass still waited for the wait of the pass before the one that ran")
+	if g.ready(t0.Add(4 * time.Second)) {
+		t.Fatal("a short pass run early shortened the wait")
+	}
+	g.stop()
+	g.fired()
+	if !g.ready(t0.Add(5*time.Second + time.Millisecond)) {
+		t.Fatal("a pass waited past the wait of the passes before")
+	}
+	g.ran(t0.Add(6*time.Second), t0.Add(8*time.Second)) // waits 8 s
+	if g.ready(t0.Add(15 * time.Second)) {
+		t.Fatal("a long pass run early did not lengthen the wait")
 	}
 }
 
