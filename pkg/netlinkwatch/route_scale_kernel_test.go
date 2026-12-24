@@ -175,8 +175,11 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			oif := scaleTable(t, n)
 			sink := &timedSink{removedAt: map[netip.Prefix]time.Time{}}
 			w := NewRouteWatcher(sink, zap.NewNop())
-			var subErrs, dumps atomic.Int64
-			var dumpTime atomic.Int64
+			var dumps, dumpTime atomic.Int64
+			// The library calls ErrorCallback from a goroutine of its own,
+			// which can outlive the test: it only records.
+			var errMu sync.Mutex
+			var subErrs []string
 			each := w.routeEach
 			w.routeEach = func(family int, table uint32, fn func(*netlink.Route)) error {
 				start := time.Now()
@@ -186,7 +189,12 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			sub := w.subscribe
 			w.subscribe = func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, o netlink.RouteSubscribeOptions) error {
 				cb := o.ErrorCallback
-				o.ErrorCallback = func(err error) { subErrs.Add(1); t.Logf("route subscription: %v", err); cb(err) }
+				o.ErrorCallback = func(err error) {
+					errMu.Lock()
+					subErrs = append(subErrs, err.Error())
+					errMu.Unlock()
+					cb(err)
+				}
 				return sub(ch, done, o)
 			}
 			if err := w.RegisterTable(100, []string{"static"}); err != nil {
@@ -208,29 +216,35 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			for i := 0; time.Since(wall0) < dur; i++ {
 				<-tick.C
 				dst := scalePrefix(i * 97 % n)
+				p, _ := netip.ParsePrefix(dst.String())
+				deletedAt[p] = time.Now()
 				if err := netlink.RouteDel(&netlink.Route{Table: 100, Dst: dst, LinkIndex: oif, Protocol: unix.RTPROT_STATIC}); err != nil {
 					t.Fatal(err)
 				}
-				p, _ := netip.ParsePrefix(dst.String())
-				deletedAt[p] = time.Now()
 			}
 			tick.Stop()
 			sendEnd := time.Now()
-			for deadline := time.Now().Add(5 * time.Minute); sink.count() < len(deletedAt); time.Sleep(time.Millisecond) {
+			for deadline := time.Now().Add(5 * time.Minute); !sink.all(deletedAt); time.Sleep(time.Millisecond) {
 				if time.Now().After(deadline) {
 					t.Fatalf("%d of %d removals reached the sink", sink.count(), len(deletedAt))
 				}
 			}
 			cpu := cpuTime() - cpu0
 			wall := time.Since(wall0)
+			errMu.Lock()
+			errs := slices.Clone(subErrs)
+			errMu.Unlock()
+			if extra := sink.count() - len(deletedAt); extra != 0 {
+				t.Errorf("%d prefixes removed that were not deleted", extra)
+			}
 			var lags []time.Duration
 			for p, at := range deletedAt {
 				lags = append(lags, sink.at(p).Sub(at))
 			}
 			slices.Sort(lags)
-			t.Logf("routes=%d rate=%d/s removals=%d lag median=%v p90=%v max=%v drained %v after the last; cpu=%.2f cores over %v; dumps=%d (%.0f%% of wall time); subscription errors=%d; load=%q",
+			t.Logf("routes=%d rate=%d/s removals=%d lag median=%v p90=%v max=%v drained %v after the last; cpu=%.2f cores over %v; dumps=%d (%.0f%% of wall time); subscription errors=%q; load=%q",
 				n, rate, len(lags), lags[len(lags)/2], lags[len(lags)*9/10], lags[len(lags)-1], time.Since(sendEnd).Round(time.Millisecond),
-				cpu.Seconds()/wall.Seconds(), wall.Round(time.Millisecond), dumps.Load(), 100*time.Duration(dumpTime.Load()).Seconds()/wall.Seconds(), subErrs.Load(), load)
+				cpu.Seconds()/wall.Seconds(), wall.Round(time.Millisecond), dumps.Load(), 100*time.Duration(dumpTime.Load()).Seconds()/wall.Seconds(), errs, load)
 		})
 	}
 }
@@ -255,6 +269,18 @@ func (s *timedSink) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.removedAt)
+}
+
+// all reports whether every prefix of want was removed.
+func (s *timedSink) all(want map[netip.Prefix]time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for p := range want {
+		if _, ok := s.removedAt[p]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *timedSink) at(p netip.Prefix) time.Time {
