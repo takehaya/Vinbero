@@ -381,6 +381,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   - 最後の octet が 0x00 でない type 1、2、4、5 の ESI は、受信した GoBGP が UPDATE を不正として session を切ります。そのため 1 つの誤った入力が、その経路を受け取るほかの node の BGP session を落とします。type 6 以上は GoBGP の受信側は通しますが、RFC 7432 に type が無いので vinberod は広告しません。
 - BUM が来たとき、DF だけが顧客へ流し、非 DF は drop します (data plane の dt2m_non_df_drop)。これで二重配送が消えます。
 - split-horizon (RFC 9252 Local Bias) は、ある PE が受けた BUM を、同じ ES の別 PE 経由で共有顧客へ再 flood しないようにします。受信フレームの outer source (相手 PE の encap source) を鍵に、その PE 向けの flood を抑えます。
+  - 受信側の End.DT2M は、frame の outer source が、その BD で自分が接続する ES の member だと RT4 で分かった PE なら drop します。RT4 の membership で決まらないときは、その PE の `bd_peer_reverse_map` のエントリが持つ ESI で判定します。この ESI は、その PE から受けて bridge domain に取り込んでいる RT2 すべてから決めます (同じ MAC の FDB エントリをほかの RT2 が持っていても数えます)。ESI が 0 でない RT2 が 1 つでもあればその ESI (ESI が複数あれば値の最も小さいもの) にし、すべて single-homed なら 0 にします。最後に受けた RT2 の ESI は使いません。そのため、ES の MAC をすべて withdraw して single-homed の MAC だけが残った PE は、RT4 の membership で決まらない限り、split-horizon で drop されません。PE が ES の MAC を広報したあとに single-homed の MAC を広報しても、ESI は 0 に戻りません。PE が 1 つの bridge domain で、outer source が同じになる End.DT2U SID を複数使っていても、エントリは 1 つで、ESI はそのすべての SID の RT2 から決めます。それらの SID の peer は、`bd_peer_l2_ext_map` にも同じ ESI を持ちます。plugin が `vinbero_l2_dst_peer_esi` で読むのはこの ESI です。ESI が 0 のときは `bd_peer_l2_ext_map` にエントリを置かないので、`vinbero_l2_dst_peer_esi` は出力の ESI をすべて 0 にして -1 を返します。エントリが指す SID の RT2 がすべて withdraw されたときは、RT2 が残っているほかの SID の peer を指すように書き直します。
 
 ```mermaid
 flowchart TB
