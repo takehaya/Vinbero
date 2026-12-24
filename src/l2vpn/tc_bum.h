@@ -38,30 +38,101 @@ _Static_assert(MAX_BUM_NEXTHOPS <= 32, "bd_flood_slots_map holds a 32-bit slot s
 // Reuses BUM_META_MARKER so both XDP meta and TC cb[] use the same sentinel.
 #define TC_CB_ENCAP_MAGIC BUM_META_MARKER
 
-// Materialize 802.1Q VLAN tag in the inner L2 frame after encapsulation.
-// Generic XDP on veth moves VLAN from packet data to skb->vlan_tci,
-// so by TC time the inner frame is untagged. This re-inserts the tag.
+// A tc BUM copy takes at most this many VLAN tags out of skb->vlan_tci into
+// its inner frame: the circuit's tag and, in a QinQ frame, one inner tag. A
+// frame with more is not copied.
+#define TC_BUM_MAX_TAGS 2
+
+// The VLAN tags of a frame, outermost first: TPID and TCI of each, in
+// network byte order, as they go back into the inner frame.
+struct tc_vlan_tags {
+    __be16 hdr[2 * TC_BUM_MAX_TAGS];
+    int n;
+};
+
+static __always_inline void tc_vlan_tags_add(struct tc_vlan_tags *t, __be16 proto, __u16 tci)
+{
+    if (t->n == 0) {
+        t->hdr[0] = proto;
+        t->hdr[1] = bpf_htons(tci);
+        t->n = 1;
+        return;
+    }
+    t->hdr[2] = proto;
+    t->hdr[3] = bpf_htons(tci);
+    t->n = 2;
+}
+
+static __always_inline bool tc_proto_is_vlan(__u32 proto)
+{
+    return proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD);
+}
+
+// Take a copy's VLAN tags out of skb->vlan_tci, so the outer SRv6 packet
+// leaves untagged, and keep them for the inner frame. Before tc the stack
+// moves the outer tag out of the packet into skb->vlan_tci (after generic
+// and native XDP alike), unless the NIC already took it off before XDP (RX
+// VLAN offload). bpf_skb_vlan_pop clears it and then moves the next tag,
+// the inner tag of a QinQ frame, out of the packet in the same way, so that
+// one is kept and popped as well. Each tag keeps its TPID and TCI (priority
+// and DEI too), as the XDP paths carry the frame. That includes a priority
+// tag (VID 0), which XDP reads as the untagged circuit's frame, and a tag
+// the NIC took off, which XDP did not see.
 //
-// Layout after bpf_skb_change_head(new_headers_len + 4):
-//   [outer headers][4-byte gap][dst MAC][src MAC][ethertype][payload]
-// After materialization:
-//   [outer headers][dst MAC][src MAC][0x8100][TCI][ethertype][payload]
-static __always_inline int tc_materialize_vlan(
+// When nothing is in skb->vlan_tci, the frame still has its tags in the
+// packet, where they stay, or has none, and then the circuit's tag is
+// written from vlan_id, the circuit's VLAN as XDP read it.
+// Returns -1 when a pop fails or would leave a third tag in skb->vlan_tci,
+// where it would go out on the SRv6 packet.
+static __always_inline int tc_take_vlan_tags(
+    struct __sk_buff *skb,
+    __u16 vlan_id,
+    struct tc_vlan_tags *t)
+{
+    t->n = 0;
+    if (!skb->vlan_present) {
+        if (vlan_id > 0 && !tc_proto_is_vlan(skb->protocol))
+            tc_vlan_tags_add(t, bpf_htons(ETH_P_8021Q), vlan_id);
+        return 0;
+    }
+    tc_vlan_tags_add(t, (__be16)skb->vlan_proto, (__u16)skb->vlan_tci);
+    if (bpf_skb_vlan_pop(skb))
+        return -1;
+    if (!skb->vlan_present)
+        return 0;
+
+    // The pop moved the next tag out of the packet.
+    tc_vlan_tags_add(t, (__be16)skb->vlan_proto, (__u16)skb->vlan_tci);
+    if (bpf_skb_vlan_pop(skb))
+        return -1;
+    if (skb->vlan_present)
+        return -1;
+    return 0;
+}
+
+// Write the kept tags back into the inner frame after encapsulation, between
+// its source MAC and its EtherType.
+//
+// Layout after bpf_skb_change_head(new_headers_len + 4 * n):
+//   [outer headers][4 * n byte gap][dst MAC][src MAC][ethertype][payload]
+// After the tags are written:
+//   [outer headers][dst MAC][src MAC][TPID][TCI]...[ethertype][payload]
+static __always_inline int tc_restore_vlan_tags(
     struct __sk_buff *skb,
     int inner_off,
-    __u16 vlan_id)
+    const struct tc_vlan_tags *t)
 {
+    if (t->n == 0)
+        return 0;
+    int gap = t->n == 1 ? 4 : 8;
     __u8 mac_buf[12];
-    if (bpf_skb_load_bytes(skb, inner_off + 4, mac_buf, 12))
+    if (bpf_skb_load_bytes(skb, inner_off + gap, mac_buf, 12))
         return -1;
     if (bpf_skb_store_bytes(skb, inner_off, mac_buf, 12, 0))
         return -1;
-    __u16 vlan_tag[2];
-    vlan_tag[0] = bpf_htons(ETH_P_8021Q);
-    vlan_tag[1] = bpf_htons(vlan_id);
-    if (bpf_skb_store_bytes(skb, inner_off + 12, vlan_tag, 4, 0))
-        return -1;
-    return 0;
+    if (t->n == 1)
+        return bpf_skb_store_bytes(skb, inner_off + 12, t->hdr, 4, 0) ? -1 : 0;
+    return bpf_skb_store_bytes(skb, inner_off + 12, t->hdr, 8, 0) ? -1 : 0;
 }
 
 // TC FIB lookup of a copy's outer header on its source AC (skb->ifindex),
@@ -132,9 +203,9 @@ static __always_inline int tc_write_pe_srh(
 
     void *srh_segments = (void *)srh + 8;
     if (reduced) {
-        // TODO: should be reduced_count per RFC 8986, but BPF verifier rejects it
-        // in TC context. XDP path uses the correct value.
-        srh->segments_left = reduced_count - 1;
+        // RFC 8986 reduced SRH: the first segment is only in the DA, so
+        // Segments Left is one past the Last Entry, as on the XDP paths.
+        srh->segments_left = reduced_count;
         srh->first_segment = reduced_count - 1;
         return copy_segments_to_srh_reduced(srh_segments, data_end, entry->segments, entry->num_segments);
     }
@@ -147,9 +218,10 @@ static __always_inline int tc_write_pe_srh(
 // Handles both full SRH (reduced=false) and reduced SRH (reduced=true).
 // Uses bpf_skb_change_head (no skb->protocol restriction).
 //
-// VLAN materialization: Generic XDP on veth converts xdp_buff→skb internally,
-// moving VLAN tag from packet data to skb->vlan_tci unconditionally.
-// We re-insert the tag so the decap side (End.DT2) delivers a tagged frame.
+// VLAN tags: the stack has moved the frame's tags out of the packet into
+// skb->vlan_tci (tc_take_vlan_tags). They are written back into the inner
+// frame, so the decap side (End.DT2) delivers the frame with the tags it
+// arrived with, and the outer packet leaves untagged.
 static __noinline int tc_do_single_pe_encap_impl(
     struct __sk_buff *skb,
     __u32 cb_bd_id,
@@ -167,12 +239,11 @@ static __noinline int tc_do_single_pe_encap_impl(
     if (!entry || entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return TC_ACT_SHOT;
 
-    // Pop HW VLAN if present (generic XDP moves VLAN tag to skb->vlan_tci)
-    if (skb->vlan_present)
-        bpf_skb_vlan_pop(skb);
+    struct tc_vlan_tags tags;
+    if (tc_take_vlan_tags(skb, vlan_id, &tags) != 0)
+        return TC_ACT_SHOT;
 
-    bool needs_vlan = (vlan_id > 0);
-    int vlan_extra = needs_vlan ? 4 : 0;
+    int vlan_extra = tags.n == 1 ? 4 : (tags.n == 2 ? 8 : 0);
     __u16 l2_frame_len = (__u16)(skb->len) + (__u16)vlan_extra;
 
     bool no_srh = false;
@@ -221,7 +292,7 @@ static __noinline int tc_do_single_pe_encap_impl(
     if (tc_srv6_fib_lookup_and_update(skb, outer_ip6h, new_eth, &ifindex, vrf_id) != 0)
         return TC_ACT_SHOT;
 
-    if (needs_vlan && tc_materialize_vlan(skb, new_headers_len, vlan_id) != 0)
+    if (tc_restore_vlan_tags(skb, new_headers_len, &tags) != 0)
         return TC_ACT_SHOT;
 
     return bpf_redirect(ifindex, 0);

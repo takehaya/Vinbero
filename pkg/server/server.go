@@ -1,13 +1,17 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"sync"
+	"time"
 
+	"connectrpc.com/connect"
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
@@ -15,6 +19,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/metrics"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
@@ -330,6 +335,27 @@ func NewPluginServerFromConfig(cfg *config.Config, mapOps *bpf.MapOperations, lo
 	return NewPluginServer(mapOps, cfg.BpfConstants(), roEnforce, logger)
 }
 
+// requestMaxBytes bounds one request message, both before and after decompression.
+// connect reads a message into memory before it calls the handler, so without
+// a limit a small compressed request could exhaust the daemon's memory. It
+// leaves room for a batch of tens of thousands of entries.
+const requestMaxBytes = 16 << 20
+
+// pluginRequestMaxBytes is the limit for PluginService, whose requests carry a
+// BPF object, or a WASM module with its configuration: 64 MiB, or twice what
+// the daemon admits for the latter two (max_module_bytes and
+// max_buffer_bytes, set or default) when that is more. A JSON request carries
+// them in base64, a third larger.
+func pluginRequestMaxBytes(cfg *config.Config) int {
+	limits, defaults := cfg.Setting.CplanePlugins.Limits, wasm.DefaultLimits()
+	module := cmp.Or(max(limits.MaxModuleBytes, 0), defaults.MaxModuleBytes)
+	blob := cmp.Or(max(limits.MaxBufferBytes, 0), defaults.MaxBufferBytes)
+	if module > math.MaxInt/2-blob {
+		return math.MaxInt
+	}
+	return max(64<<20, 2*(module+blob))
+}
+
 // Setup registers all service handlers
 func (s *Server) Setup() {
 	// Plugin service is constructed first so SidFunctionServer can resolve
@@ -341,6 +367,9 @@ func (s *Server) Setup() {
 	// Installed before the handler is mounted so the RPCs never see a
 	// half-built server.
 	pluginServer.SetCplaneManager(s.cplaneMgr)
+
+	// Every handler takes a limit; PluginService has its own below.
+	limit := connect.WithReadMaxBytes(requestMaxBytes)
 
 	// VrfBgp service (VRF <-> BGP route-target bindings).
 	// One mutation mutex shared by VrfBgpService and VrfService: their
@@ -365,33 +394,33 @@ func (s *Server) Setup() {
 		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger))
 	}
 	vrfBgpServer.SetCplaneManager(s.cplaneMgr)
-	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer)
+	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer, limit)
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))
 
-	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(s.bgpRouteSrv)
+	bgpRoutePath, bgpRouteHandler := vinberov1connect.NewBgpRouteServiceHandler(s.bgpRouteSrv, limit)
 	s.mux.Handle(bgpRoutePath, bgpRouteHandler)
 	s.logger.Info("Registered BgpRouteService", zap.String("path", bgpRoutePath))
 
-	bgpPeerPath, bgpPeerHandler := vinberov1connect.NewBgpPeerServiceHandler(s.bgpPeerSrv)
+	bgpPeerPath, bgpPeerHandler := vinberov1connect.NewBgpPeerServiceHandler(s.bgpPeerSrv, limit)
 	s.mux.Handle(bgpPeerPath, bgpPeerHandler)
 	s.logger.Info("Registered BgpPeerService", zap.String("path", bgpPeerPath))
 
-	bgpPolicyPath, bgpPolicyHandler := vinberov1connect.NewBgpPolicyServiceHandler(s.bgpPolicySrv)
+	bgpPolicyPath, bgpPolicyHandler := vinberov1connect.NewBgpPolicyServiceHandler(s.bgpPolicySrv, limit)
 	s.mux.Handle(bgpPolicyPath, bgpPolicyHandler)
 	s.logger.Info("Registered BgpPolicyService", zap.String("path", bgpPolicyPath))
 
-	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(s.srPolicySrv)
+	srPolicyPath, srPolicyHandler := vinberov1connect.NewSrPolicyServiceHandler(s.srPolicySrv, limit)
 	s.mux.Handle(srPolicyPath, srPolicyHandler)
 	s.logger.Info("Registered SrPolicyService", zap.String("path", srPolicyPath))
 
 	mupServer := s.mupSrv
 	proberServer := NewProberServer(s.proberSrc, s.proberIntervalMs, s.proberMultiplier)
-	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer)
+	proberPath, proberHandler := vinberov1connect.NewProberServiceHandler(proberServer, limit)
 	s.mux.Handle(proberPath, proberHandler)
 	s.logger.Info("Registered ProberService", zap.String("path", proberPath))
 
-	mupPath, mupHandler := vinberov1connect.NewMupServiceHandler(mupServer)
+	mupPath, mupHandler := vinberov1connect.NewMupServiceHandler(mupServer, limit)
 	s.mux.Handle(mupPath, mupHandler)
 	s.logger.Info("Registered MupService", zap.String("path", mupPath))
 
@@ -416,29 +445,29 @@ func (s *Server) Setup() {
 
 	addLocator, delLocator := s.sourceLocatorHooks(sidFunctionServer.AddLocatorAndClaim, sidFunctionServer.DeleteLocatorGuarded, requestReplay)
 	locatorServer := NewLocatorServer(s.locatorMgr, addLocator, delLocator)
-	path, handler := vinberov1connect.NewLocatorServiceHandler(locatorServer)
+	path, handler := vinberov1connect.NewLocatorServiceHandler(locatorServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered LocatorService", zap.String("path", path))
 
-	path, handler = vinberov1connect.NewSidFunctionServiceHandler(sidFunctionServer)
+	path, handler = vinberov1connect.NewSidFunctionServiceHandler(sidFunctionServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered SidFunctionService", zap.String("path", path))
 
 	// Headendv4 service
 	headendv4Server := NewHeadendv4Server(s.mapOps, s.vrfBgpMgr.VRF())
-	path, handler = vinberov1connect.NewHeadendv4ServiceHandler(headendv4Server)
+	path, handler = vinberov1connect.NewHeadendv4ServiceHandler(headendv4Server, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered Headendv4Service", zap.String("path", path))
 
 	// Headendv6 service
 	headendv6Server := NewHeadendv6Server(s.mapOps, s.vrfBgpMgr.VRF())
-	path, handler = vinberov1connect.NewHeadendv6ServiceHandler(headendv6Server)
+	path, handler = vinberov1connect.NewHeadendv6ServiceHandler(headendv6Server, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered Headendv6Service", zap.String("path", path))
 
 	// HeadendGroup service (read-only view of the ECMP path groups)
 	headendGroupServer := NewHeadendGroupServer(s.mapOps, s.vrfBgpMgr.VRF().NameOf)
-	path, handler = vinberov1connect.NewHeadendGroupServiceHandler(headendGroupServer)
+	path, handler = vinberov1connect.NewHeadendGroupServiceHandler(headendGroupServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered HeadendGroupService", zap.String("path", path))
 
@@ -455,13 +484,13 @@ func (s *Server) Setup() {
 		name, closed := s.vrfBgpMgr.VRF().ClosedVRFOfPort(links, ifindex)
 		return name, closed, nil
 	}, vrfMu)
-	path, handler = vinberov1connect.NewHeadendL2ServiceHandler(headendL2Server)
+	path, handler = vinberov1connect.NewHeadendL2ServiceHandler(headendL2Server, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered HeadendL2Service", zap.String("path", path))
 
 	// BdPeer service (for P2MP BUM flooding)
 	bdPeerServer := NewBdPeerServer(s.mapOps)
-	path, handler = vinberov1connect.NewBdPeerServiceHandler(bdPeerServer)
+	path, handler = vinberov1connect.NewBdPeerServiceHandler(bdPeerServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered BdPeerService", zap.String("path", path))
 
@@ -470,19 +499,19 @@ func (s *Server) Setup() {
 	if s.segments != nil {
 		esServer.SetSegments(s.segments)
 	}
-	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer)
+	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered EthernetSegmentService", zap.String("path", path))
 
 	// FDB service (list, create/delete static entries)
 	fdbServer := NewFdbServer(s.mapOps)
-	path, handler = vinberov1connect.NewFdbServiceHandler(fdbServer)
+	path, handler = vinberov1connect.NewFdbServiceHandler(fdbServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered FdbService", zap.String("path", path))
 
 	// VlanTable service (VLAN cross-connect for End.DX2V)
 	vlanTableServer := NewVlanTableServer(s.mapOps)
-	path, handler = vinberov1connect.NewVlanTableServiceHandler(vlanTableServer)
+	path, handler = vinberov1connect.NewVlanTableServiceHandler(vlanTableServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered VlanTableService", zap.String("path", path))
 
@@ -520,26 +549,26 @@ func (s *Server) Setup() {
 	if s.vrfPolicyStore != nil {
 		vrfServer.SetPolicyStore(s.vrfPolicyStore)
 	}
-	path, handler = vinberov1connect.NewVrfServiceHandler(vrfServer)
+	path, handler = vinberov1connect.NewVrfServiceHandler(vrfServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered VrfService", zap.String("path", path))
 
 	// Device service (attach interfaces to the data plane at runtime)
-	path, handler = vinberov1connect.NewDeviceServiceHandler(NewDeviceServer(s.devices))
+	path, handler = vinberov1connect.NewDeviceServiceHandler(NewDeviceServer(s.devices), limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered DeviceService", zap.String("path", path))
 
 	// Plugin service (dynamic BPF plugin registration). pluginServer was
 	// created at the top of Setup() so SidFunctionServer could hold a
 	// reference for plugin_aux_json encoding.
-	path, handler = vinberov1connect.NewPluginServiceHandler(pluginServer)
+	path, handler = vinberov1connect.NewPluginServiceHandler(pluginServer, connect.WithReadMaxBytes(pluginRequestMaxBytes(s.cfg)))
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered PluginService", zap.String("path", path))
 
 	// Stats service (read-only, for observability). Depends on pluginServer
 	// for resolving per-slot stat labels to plugin program names.
 	statsServer := NewStatsServer(s.mapOps, pluginServer)
-	path, handler = vinberov1connect.NewStatsServiceHandler(statsServer)
+	path, handler = vinberov1connect.NewStatsServiceHandler(statsServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered StatsService", zap.String("path", path))
 
@@ -629,13 +658,63 @@ func (l *onceCloseListener) Close() error {
 	return l.err
 }
 
+// A client that stops sending does not hold its connection for ever. These
+// bound neither how long a handler runs nor how long a client takes to read
+// the answer.
+const (
+	readHeaderTimeout = 10 * time.Second
+	// readTimeout covers the body too: 64 MiB, the default limit of
+	// PluginService, in 5 minutes needs 1.8 Mbit/s.
+	readTimeout = 5 * time.Minute
+	// idleTimeout also ends an HTTP/2 connection whose request headers never
+	// complete, once no other request runs on it. Go's default HTTP client
+	// drops an idle connection after 90 seconds; waiting longer keeps it from
+	// reusing one being closed here.
+	idleTimeout = 2 * time.Minute
+)
+
 // newHTTPServer serves HTTP/1.1 and HTTP/2 without TLS. gRPC clients use
 // HTTP/2 with prior knowledge; Connect clients may use either.
 func newHTTPServer(addr string, h http.Handler) *http.Server {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
-	return &http.Server{Addr: addr, Handler: h, Protocols: protocols}
+	srv := &http.Server{
+		Addr: addr, Handler: h, Protocols: protocols,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+	srv.ConnState = closeSilentConns(srv, time.AfterFunc)
+	return srv
+}
+
+// closeSilentConns returns a ConnState hook for srv that closes a connection
+// still new after srv.ReadHeaderTimeout. Older Go versions (1.25 among them) wait without a deadline
+// for the first bytes, which tell HTTP/2 from HTTP/1.1. A read deadline set
+// here would not do: they go on with the connection after it, its context
+// canceled.
+func closeSilentConns(srv *http.Server, afterFunc func(time.Duration, func()) *time.Timer) func(net.Conn, http.ConnState) {
+	var silent sync.Map // net.Conn to the *time.Timer that closes it
+	return func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			timer := afterFunc(math.MaxInt64, func() {
+				// Not once the connection left the new state: a timer
+				// that fired as it did is too late to stop.
+				if _, ok := silent.LoadAndDelete(c); ok {
+					_ = c.Close()
+				}
+			})
+			// Stored before it is set, so that it finds itself.
+			silent.Store(c, timer)
+			timer.Reset(srv.ReadHeaderTimeout)
+			return
+		}
+		// Headers read, an HTTP/2 preface read, or closed.
+		if timer, ok := silent.LoadAndDelete(c); ok {
+			timer.(*time.Timer).Stop()
+		}
+	}
 }
 
 // Shutdown gracefully shuts down the server, and ends the retries of failed
