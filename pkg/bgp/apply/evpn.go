@@ -569,7 +569,7 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	} else if replaces && (prev.llgrStale != st.llgrStale || prev.seq != st.seq || prev.sticky != st.sticky) {
 		a.evpn.fdb[fk] = st
 	}
-	if a.claimMac(fk, st) == esFailed {
+	if a.claimMac(fk, st, replaces && st.seq < prev.seq) == esFailed {
 		return esFailed
 	}
 	a.reconcileIRBNeighForEntryLocked(fk, st)
@@ -646,17 +646,17 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 
 // claimMac settles who has the FDB entry of the installed contribution fk: fk
 // takes it if it should have it, and gives it up if it was last announced for
-// another bridge domain and only fell back to this one, went LLGR_STALE, or
-// has a lower MAC Mobility sequence number than another installed RT2 (it came
-// again with a lower one, or the handoff to the other failed before). When fk
+// another bridge domain and only fell back to this one, went LLGR_STALE, came
+// again with a lower MAC Mobility sequence number (demoted), or has a lower
+// one than another installed RT2 (a handoff to it failed before). When fk
 // does not take it from a holder that lost its claim (see lapsed), the latest
 // of the others does: nothing else would move it.
-func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
+func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutcome {
 	mk := st.dpKey()
 	to, toSt, ok := fk, st, a.takesMac(fk, st, mk)
 	holder, held := a.evpn.fdbFrom[mk]
 	switch {
-	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale || a.outranked(mk, fk, st)):
+	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale || demoted || a.outranked(mk, fk, st)):
 		to, toSt, ok = a.survivingContrib(mk, fk)
 		ok = ok && a.evpn.later(to, fk, mk.bdID)
 	case held && holder != fk && !ok && a.lapsed(holder, fk, mk):
@@ -678,13 +678,15 @@ func (a *Applier) outranked(mk macDPKey, fk evpnFdbKey, st evpnFdbState) bool {
 
 // lapsed reports whether the FDB entry of mk, from holder, may not be from the
 // latest contribution, so fk has to be compared with all of them. That is so
-// when no path asks for what holder installed, and when holder's place is not
-// in mk's bridge domain and either its move away waits for a retry or fk's
-// place is there (fk is later than holder, but maybe not the latest). A holder
+// when no path asks for what holder installed, when another installed RT2 has
+// a higher MAC Mobility sequence number (a handoff to it failed), and when
+// holder's place is not in mk's bridge domain and either its move away waits
+// for a retry or fk's place is there (fk is later than holder, but maybe not
+// the latest). A holder
 // that only fell back to this bridge domain, compared with another that did,
 // still stands for them all: the entry is from the latest of those.
 func (a *Applier) lapsed(holder, fk evpnFdbKey, mk macDPKey) bool {
-	if !a.backed(holder) {
+	if !a.backed(holder) || a.outranked(mk, holder, a.evpn.fdb[holder]) {
 		return true
 	}
 	if a.evpn.places[holder.route()].bdID == mk.bdID {

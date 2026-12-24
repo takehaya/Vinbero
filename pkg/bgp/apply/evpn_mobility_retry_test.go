@@ -138,3 +138,34 @@ func TestEVPNReplacedRT2KeepsADuplicateInAFullRange(t *testing.T) {
 		t.Error("the duplicate stayed after its last RT2 was withdrawn")
 	}
 }
+
+// A drops from 10 to 3 and the handoff to B (8) fails; C (5) comes again
+// before the tracked pass. C does not take the MAC from A, which B outranks,
+// and the tracked pass gives it to B.
+func TestEVPNHandoffToTheHighestSurvivesAnotherRT2(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 10))
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 8))
+	applyRT2(a, mobilityRT2("65000:4", "fd00:4:4:d2::", "2001:db8::4", 5))
+	fh.fdbErr = errors.New("boom")
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 3))
+	fh.fdbErr = nil
+	applyRT2(a, mobilityRT2("65000:4", "fd00:4:4:d2::", "2001:db8::4", 5))
+	retryTracked(a)
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
+		t.Fatalf("FDB entry points at peer %d, want the PE with sequence number 8", e.PeerIndex)
+	}
+}
+
+// An RT2 that holds the entry and drops to the number of another RT2 that
+// arrived after it gives the entry to that one: arrival order decides
+// between equal numbers.
+func TestEVPNSequenceNumberDropToATieGivesTheMACUp(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 10))
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 8))
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 8))
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
+		t.Fatalf("FDB entry points at peer %d, want the RT2 that arrived later", e.PeerIndex)
+	}
+}
