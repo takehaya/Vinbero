@@ -187,15 +187,23 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			oif := scaleTable(t, n)
 			sink := &timedSink{removedAt: map[netip.Prefix]time.Time{}}
 			w := NewRouteWatcher(sink, zap.NewNop())
-			var dumps, dumpTime atomic.Int64
+			// inFlight counts the dumps running, lastDump is when the last
+			// one ended.
+			var dumps, dumpTime, inFlight, lastDump atomic.Int64
 			// The library calls ErrorCallback from a goroutine of its own,
 			// which can outlive the test: it only records.
 			var errMu sync.Mutex
 			var subErrs []string
 			each := w.routeEach
 			w.routeEach = func(family int, table uint32, fn func(*netlink.Route)) error {
+				inFlight.Add(1)
 				start := time.Now()
-				defer func() { dumps.Add(1); dumpTime.Add(int64(time.Since(start))) }()
+				defer func() {
+					dumps.Add(1)
+					dumpTime.Add(int64(time.Since(start)))
+					lastDump.Store(time.Now().UnixNano())
+					inFlight.Add(-1)
+				}()
 				return each(family, table, fn)
 			}
 			sub := w.subscribe
@@ -209,8 +217,8 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 				}
 				return sub(ch, done, o)
 			}
-			var lastPrune atomic.Int64
-			w.onPruneDone = func() { lastPrune.Store(time.Now().UnixNano()) }
+			var pruned atomic.Bool
+			w.onPruneDone = func() { pruned.Store(true) }
 			if err := w.RegisterTable(100, []string{"static"}); err != nil {
 				t.Fatal(err)
 			}
@@ -221,10 +229,11 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			<-w.Listed()
 			// The prunes the subscriptions start with, and their second
 			// ones, which the gate can put off by up to maxListWait:
-			// measure once one has run and none has for longer than that.
+			// measure once one has run, no dump is running and none has
+			// ended for longer than that.
 			quiet := func() bool {
-				last := lastPrune.Load()
-				return last != 0 && time.Since(time.Unix(0, last)) > maxListWait+2*time.Second
+				return pruned.Load() && inFlight.Load() == 0 &&
+					time.Since(time.Unix(0, lastDump.Load())) > maxListWait+2*time.Second
 			}
 			for deadline := time.Now().Add(2 * time.Minute); !quiet(); time.Sleep(100 * time.Millisecond) {
 				if time.Now().After(deadline) {

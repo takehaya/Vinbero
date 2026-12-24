@@ -110,7 +110,8 @@ func TestRouteWatcherPrunesOnUnnotifiedRemovals(t *testing.T) {
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
-	w.settleDelay, w.pruneEvery = 0, 0
+	// The checks below time the prunes; the gate's wait is tested apart.
+	w.settleDelay, w.pruneEvery, w.listSpacing = 0, 0, 0
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
@@ -207,7 +208,7 @@ func TestRouteWatcherPrunesAgainAfterTheEvent(t *testing.T) {
 	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, p), oif)}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
-	w.settleDelay, w.pruneEvery = 300*time.Millisecond, 0
+	w.settleDelay, w.pruneEvery, w.listSpacing = 300*time.Millisecond, 0, 0
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
@@ -292,7 +293,7 @@ func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
-	w.settleDelay, w.pruneEvery = 0, 50*time.Millisecond
+	w.settleDelay, w.pruneEvery, w.listSpacing = 0, 50*time.Millisecond, 0
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()

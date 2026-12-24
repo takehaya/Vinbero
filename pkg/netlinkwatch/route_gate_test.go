@@ -395,6 +395,11 @@ func TestAStaleSyncTableSignalDoesNotPassTheGate(t *testing.T) {
 			release := heldBehindAPass(t, w, g, ch, 2, 500*time.Millisecond, g.del(1))
 			signal(t, w)
 			release()
+			eventually(t, "the requests of unregistered tables forgotten", func() bool {
+				w.mu.RLock()
+				defer w.mu.RUnlock()
+				return len(w.syncPending) == 0
+			})
 			time.Sleep(300 * time.Millisecond)
 			if !w.Holds(100, gatedPrefix(1)) {
 				t.Fatal("a SyncTable signal that asks for no listing ran the pass the gate held")
@@ -409,15 +414,17 @@ func TestAStaleSyncTableSignalDoesNotPassTheGate(t *testing.T) {
 func TestARemovalTheGateHoldsIsNotHeldByAResubscription(t *testing.T) {
 	shortResubscribe(t)
 	subs := &subscribeOnce{}
-	w, sink, g := gatedWatch(t, 2, 100*time.Millisecond, subs.subscribe)
-	defer w.Stop()
+	w, sink, g := gatedWatch(t, 2, 20*time.Millisecond, subs.subscribe)
+	t.Cleanup(w.Stop)
 	ch, _ := subs.get()
-	ch <- g.del(1)
-	eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
-	ch <- g.del(0)
-	ch <- g.add(40)
-	waitCall(t, sink, gatedPrefix(40).String(), true)
+	// The gate holds the removal of 0 for about two seconds; the
+	// subscription ends while the watcher is held in the delivery of 40.
+	release := heldBehindAPass(t, w, g, ch, 1, 500*time.Millisecond, g.del(0))
+	if got := removalOrder(sink.get()); len(got) != 1 {
+		t.Fatalf("the gate did not hold the second removal: %v", got)
+	}
 	close(ch)
+	release()
 	eventually(t, "the removal held by the gate", func() bool { return len(removalOrder(sink.get())) == 2 })
 	eventually(t, "a resubscription", func() bool { _, n := subs.get(); return n > 1 })
 }

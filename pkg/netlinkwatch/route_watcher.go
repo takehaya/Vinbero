@@ -1194,16 +1194,17 @@ func (w *RouteWatcher) SyncTable(table uint32) error {
 }
 
 // syncWaiting reports whether SyncTable asked for a listing that is not
-// done yet of a table that is still registered.
+// done yet of a table that is still registered, and forgets the requests
+// for tables unregistered since, as syncRequested does.
 func (w *RouteWatcher) syncWaiting() bool {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	for t := range w.syncPending {
-		if _, ok := w.watched[t]; ok {
-			return true
+		if _, ok := w.watched[t]; !ok {
+			delete(w.syncPending, t)
 		}
 	}
-	return false
+	return len(w.syncPending) > 0
 }
 
 // syncRequested lists the tables SyncTable asked for that are still
