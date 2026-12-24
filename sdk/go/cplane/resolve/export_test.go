@@ -8,3 +8,11 @@ func ProbeRetained[L comparable, R comparable](p *Plan[L, R]) bool {
 	pr := &p.probe
 	return pr.starts != nil || pr.arena != nil || pr.lengths[0] != nil || pr.lengths[1] != nil
 }
+
+// SetProbeCacheBuckets lowers the probe cache bound for a test and returns the
+// function that restores it.
+func SetProbeCacheBuckets(n int) func() {
+	old := probeCacheBuckets
+	probeCacheBuckets = n
+	return func() { probeCacheBuckets = old }
+}

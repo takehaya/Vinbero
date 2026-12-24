@@ -396,3 +396,64 @@ func TestContainsLooksUpOnlyThePaidBuckets(t *testing.T) {
 		t.Fatalf("results=%+v lookups=%d, want the budget exceeded after one lookup", results, resolve.ProbeLookups(p))
 	}
 }
+
+// The probe cache holds a bounded number of buckets, whatever the work bound
+// allows. An address first met once it is full is looked up at every visit,
+// with the same results and the same charges as a cached one.
+func TestContainsProbeCacheIsBounded(t *testing.T) {
+	a, b, c := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"), netip.MustParseAddr("2001:db8::3")
+	addresses := []netip.Addr{a, a, b, b, c, c, a}
+	rule := vpnRule()
+	sid := resolve.Field[vpnRoute, netip.Addr]{Name: "dynamic_sid", Get: func(v vpnRoute) resolve.Value[netip.Addr] { return resolve.Known(v.Service.Address) }}
+	prefix := resolve.Field[underlayRoute, netip.Prefix]{Name: "prefix", Get: func(v underlayRoute) resolve.Value[netip.Prefix] { return resolve.Known(v.Prefix) }}
+	rule.Match = resolve.Contains(resolve.Right(prefix), resolve.Left(sid))
+	leftProject := rule.Left.Project
+	rule.Left.Project = func(entry routes.Entry) resolve.Value[vpnRoute] {
+		x := leftProject(entry)
+		x.Value.Service.Address = addresses[entry.Key.PathID]
+		return x
+	}
+	var events []cplane.Event
+	for i := range addresses {
+		ev := vpn(t)
+		ev.Route.PathID = uint32(i)
+		events = append(events, ev)
+	}
+	events = append(events, underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1"))
+	// One indexed length, so one bucket per address. Right 1, each left path
+	// 1 + 1 probe + 1 candidate: 22 units, so 21 refuses the input.
+	for _, tc := range []struct{ buckets, lookups int }{
+		{1 << 16, 3}, // a, b and c once each
+		{2, 4},       // a and b cached, c looked up at both of its visits
+		{0, 7},       // nothing cached
+	} {
+		t.Run(fmt.Sprint(tc.buckets), func(t *testing.T) {
+			defer resolve.SetProbeCacheBuckets(tc.buckets)()
+			for _, work := range []int{21, 22} {
+				v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+					Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"vpnv4", "ipv6_unicast"}}}}, routes.Limits{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				e, err := resolve.NewEngine(v, resolve.Limits{MaxWork: work})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, err := resolve.Register(e, rule)
+				if err != nil {
+					t.Fatal(err)
+				}
+				results := e.Update(replay(events...))
+				if work == 21 {
+					if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete {
+						t.Fatalf("results=%+v, want 21 units to refuse the input", results)
+					}
+					continue
+				}
+				if len(results) != 0 || len(p.Results()) != len(addresses) || resolve.ProbeLookups(p) != tc.lookups || resolve.ProbeRetained(p) {
+					t.Fatalf("results=%+v pairs=%d lookups=%d, want %d pairs and %d lookups", results, len(p.Results()), resolve.ProbeLookups(p), len(addresses), tc.lookups)
+				}
+			}
+		})
+	}
+}

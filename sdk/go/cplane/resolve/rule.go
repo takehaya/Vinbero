@@ -87,9 +87,11 @@ func Equal[L comparable, R comparable, V comparable](l LeftRef[L, V], r RightRef
 // lengths the right index holds for each address family, longest first, and the
 // index buckets each probed address reaches at those lengths, so a repeated
 // address costs no further index lookup. It never caches accessor results,
-// matches, or work-budget charges. Each lookup is charged before it is made, so
-// the cache holds at most one bucket per unit of work, and it is released after
-// every evaluation rather than kept for the next.
+// matches, or work-budget charges. Each lookup is charged before it is made, and
+// the cache holds at most probeCacheBuckets buckets, so its memory depends
+// neither on the work bound, which a long call timeout raises, nor on the View.
+// An address first met once the cache is full is looked up at every visit. The
+// cache is released after every evaluation rather than kept for the next.
 type prefixProbe struct {
 	present [2][129]bool
 	lengths [2][]int
@@ -100,6 +102,10 @@ type prefixProbe struct {
 	// lookups counts index lookups in the last evaluation, for tests.
 	lookups int
 }
+
+// probeCacheBuckets bounds the buckets one evaluation caches: 2^16 slice
+// headers, 1.5 MiB in a 64-bit guest. A variable so that tests can lower it.
+var probeCacheBuckets = 1 << 16
 
 func family(a netip.Addr) int {
 	if a.Is4() {
@@ -133,10 +139,14 @@ func (p *prefixProbe) seal() {
 }
 
 // start returns the offset of address's buckets in arena, reserving the end
-// of arena for an address not seen before in this evaluation.
+// of arena for an address not seen before in this evaluation, or -1 when the
+// cache has no room for its buckets.
 func (p *prefixProbe) start(address netip.Addr) int {
 	if start, ok := p.starts[address]; ok {
 		return start
+	}
+	if len(p.arena)+len(p.lengths[family(address)]) > probeCacheBuckets {
+		return -1
 	}
 	if p.starts == nil {
 		p.starts = map[netip.Addr]int{}
@@ -150,6 +160,10 @@ func (p *prefixProbe) start(address netip.Addr) int {
 // one address at a time, so a bucket not cached yet is the next one in arena.
 // The right index is immutable during the walk.
 func (p *prefixProbe) bucket(address netip.Addr, start, j int, index map[any][]int) []int {
+	if start < 0 {
+		p.lookups++
+		return index[netip.PrefixFrom(address, p.lengths[family(address)][j]).Masked()]
+	}
 	if start+j == len(p.arena) {
 		p.lookups++
 		bits := p.lengths[family(address)][j]

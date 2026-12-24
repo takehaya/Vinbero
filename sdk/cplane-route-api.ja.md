@@ -25,7 +25,7 @@ host が渡す path は policy の `max_paths` 個まで (既定は 4,096、最�
 `routes.Limits` のうち 0 の field はこの数に従います。
 `MaxPaths` は host の数をとり、`MaxBytes` は path 1 つあたり 2 KiB で、8 MiB を下回りません。
 `MaxWork` が 0 の `resolve.NewEngine` は、host が envelope の `InputConfig.CallTimeoutMs` として渡す call timeout から 1 回の評価の work を決めます。`MaxPaths` によらず timeout 1 秒あたり 2^18 単位で、`call_timeout_ms` の既定の 2 秒なら 2^19 単位です。
-1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つ、それに envelope に call timeout があるときは結果に写す supporting path 1 つです。`Contains` の rule は、右側にある prefix 長のうち address と同じ family のものだけを見ます。index を読むのは 1 回の評価の中で address と prefix 長の組ごとに 1 度ですが、見るたびに 1 単位を数えます。
+1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つ、それに envelope に call timeout があるときは結果に写す supporting path 1 つです。`Contains` の rule は、右側にある prefix 長のうち address と同じ family のものだけを見ます。index を読むのは 1 回の評価の中で address と prefix 長の組ごとに 1 度で、保持する bucket は 2^16 個までです (保持しきれなくなってから初めて現れた address は、見るたびに読みます)。ただし見るたびに 1 単位を数えます。
 host は View の path の数によらず、WASM の instance への呼び出しが `call_timeout_ms` を過ぎると止めます。WASM の guest では 2^18 単位におよそ 0.5 秒かかるので、timeout が許すより多くを要する評価は、止められる代わりに入力が不完全だと報告します。
 `call_timeout_ms` を上げると上限も同じ割合で 2^31 - 1 単位 (およそ 8,192 秒) まで上がり、下げると下がります。
 単位は時間の見積もりで、期限ではありません。遅い host や負荷の高い host では先に呼び出しが止められることがあり、評価の外で controller が行う、path の数とともに増える work は数えません。
