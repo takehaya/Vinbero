@@ -167,6 +167,47 @@ func TestEncapNeighKeeperWatchRetries(t *testing.T) {
 	}
 }
 
+// A route message the library could not decode is a route change the watch
+// did not see: the keeper resolves its whole set again.
+func TestEncapNeighKeeperResolvesAgainAfterASkippedRouteMessage(t *testing.T) {
+	d := netip.MustParseAddr("fc00:1::1")
+	var mu sync.Mutex
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	nt := &lockedNeighTable{nt: &fakeNeighTable{entries: map[string]netlink.Neigh{}}}
+	k := NewEncapNeighKeeper(nil, zap.NewNop())
+	k.walk = func() ([]netip.Addr, error) { return []netip.Addr{d}, nil }
+	k.neigh = nt.ops()
+	k.res = resolver{
+		dumpMain: func() ([]netlink.Route, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return main, nil
+		},
+		ruleGet: func(net.IP) ([]netlink.Route, error) { return nil, unix.ENETUNREACH },
+	}
+	routes := &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), skipped: make(chan struct{}, 1), done: make(chan struct{})}
+	neighs := &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}
+	links := &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); k.watch(ctx, routes, neighs, links) }()
+	defer func() { cancel(); <-stopped }()
+
+	k.Notify([]netip.Addr{d})
+	managed := func(key string) func() bool {
+		return func() (have bool) {
+			nt.do(func(f *fakeNeighTable) { _, have = f.entries[key] })
+			return have
+		}
+	}
+	waitCond(t, "the first next hop managed", managed("2/fe80::1"))
+	mu.Lock()
+	main = []netlink.Route{route("fc00:1::/32", "fe80::2", 2)}
+	mu.Unlock()
+	routes.skipped <- struct{}{}
+	waitCond(t, "the changed next hop managed after a skipped route message", managed("2/fe80::2"))
+}
+
 // The retry waits min, then twice as long after each failure in a row up to
 // encapNeighRetryMax, and min again once a pass succeeds.
 func TestEncapNeighRetryBackoff(t *testing.T) {

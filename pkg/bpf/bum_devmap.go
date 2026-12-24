@@ -1055,10 +1055,14 @@ func (s *BumDevmapSync) WatchRoutes(ctx context.Context, debounce time.Duration)
 
 // routeSub is the route, nexthop-object and ip-rule subscription. nexthops
 // carries a value per batch of nexthop and rule messages. Either channel
-// closes when its subscription ends; done stops both.
+// closes when its subscription ends; done stops both. skipped, which never
+// closes, carries a value when the route subscription reported an error: the
+// netlink library passes over a route message it cannot decode (a seg6
+// encapsulation with an HMAC TLV), so a route change may have been missed.
 type routeSub struct {
 	routes   chan netlink.RouteUpdate
 	nexthops chan struct{}
+	skipped  chan struct{}
 	done     chan struct{}
 }
 
@@ -1076,10 +1080,17 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 	r := &routeSub{
 		routes:   make(chan netlink.RouteUpdate, 256),
 		nexthops: make(chan struct{}, 1),
+		skipped:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
 	err := netlink.RouteSubscribeWithOptions(r.routes, r.done, netlink.RouteSubscribeOptions{
-		ErrorCallback:     st.OnError,
+		ErrorCallback: func(err error) {
+			st.OnError(err)
+			select {
+			case r.skipped <- struct{}{}:
+			default: // a resync is already on its way
+			}
+		},
 		ReceiveBufferSize: 1 << 20, // a full table load must not overflow it
 	})
 	if err != nil {
@@ -1232,11 +1243,11 @@ func (s *BumDevmapSync) watchRoutes(ctx context.Context, sub *routeSub, debounce
 	}()
 	for {
 		var (
-			routesC   <-chan netlink.RouteUpdate
-			nexthopsC <-chan struct{}
+			routesC            <-chan netlink.RouteUpdate
+			nexthopsC, skipped <-chan struct{}
 		)
 		if sub != nil {
-			routesC, nexthopsC = sub.routes, sub.nexthops
+			routesC, nexthopsC, skipped = sub.routes, sub.nexthops, sub.skipped
 		}
 		select {
 		case <-ctx.Done():
@@ -1252,6 +1263,8 @@ func (s *BumDevmapSync) watchRoutes(ctx context.Context, sub *routeSub, debounce
 				ended()
 				continue
 			}
+			pending()
+		case <-skipped:
 			pending()
 		case <-again:
 			again = nil

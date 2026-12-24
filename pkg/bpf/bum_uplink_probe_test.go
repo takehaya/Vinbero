@@ -894,6 +894,7 @@ func watchRebuilds(t *testing.T, s *BumDevmapSync, resolved chan struct{}) (sub 
 	sub = &routeSub{
 		routes:   make(chan netlink.RouteUpdate, 1),
 		nexthops: make(chan struct{}, 1),
+		skipped:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -917,8 +918,9 @@ func watchRebuilds(t *testing.T, s *BumDevmapSync, resolved chan struct{}) (sub 
 	}
 }
 
-// A rebuild follows a route update, a nexthop object update, and a rise of
-// the egress program's resync counter: everything the kernel does not send
+// A rebuild follows a route update, a nexthop object update, a route message
+// the library could not decode, and a rise of the egress program's resync
+// counter: everything the kernel does not send
 // an event for. Without a rise a poll does nothing.
 func TestBumWatchRebuilds(t *testing.T) {
 	h := newXDPBumHelper(t)
@@ -944,6 +946,8 @@ func TestBumWatchRebuilds(t *testing.T) {
 	wait("a route update")
 	sub.nexthops <- struct{}{}
 	wait("a nexthop update")
+	sub.skipped <- struct{}{}
+	wait("a skipped route message")
 
 	raise := func(n uint64) {
 		t.Helper()

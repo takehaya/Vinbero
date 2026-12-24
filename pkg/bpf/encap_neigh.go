@@ -1386,6 +1386,10 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 	}
 	for {
 		routesC, nexthopsC, neighsC, linksC := watchChannels(routes, neighs, links)
+		var skipped <-chan struct{}
+		if routes != nil {
+			skipped = routes.skipped
+		}
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -1404,6 +1408,8 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 				continue
 			}
 			rulesChanged()
+		case <-skipped: // a route message the library could not decode
+			reroute()
 		case <-routeRetry:
 			routes, routeRetry = k.retryRouteSub(rulesChanged)
 		case u, ok := <-neighsC:
@@ -1437,19 +1443,22 @@ func (k *EncapNeighKeeper) watch(ctx context.Context, routes *routeSub, neighs *
 			pending()
 		case <-resweep.C:
 			_, err := k.Sweep()
-			if err != nil {
-				k.logger.Debug("encapsulation next-hop sweep incomplete", zap.Error(err))
-			}
-			retry.settle(err != nil && k.retryPending())
+			retry.settle(k.failedLeft("sweep", err))
 		case <-fire:
 			fire = nil
-			err := k.pass()
-			if err != nil {
-				k.logger.Debug("encapsulation next-hop pass incomplete", zap.Error(err))
-			}
-			retry.settle(err != nil && k.retryPending())
+			retry.settle(k.failedLeft("pass", k.pass()))
 		}
 	}
+}
+
+// failedLeft logs a sweep's or pass's error and reports whether it left
+// something to retry.
+func (k *EncapNeighKeeper) failedLeft(what string, err error) bool {
+	if err == nil {
+		return false
+	}
+	k.logger.Debug("encapsulation next-hop "+what+" incomplete", zap.Error(err))
+	return k.retryPending()
 }
 
 // retryBackoff times the watch's retries: the first after min, each one
