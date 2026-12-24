@@ -2730,6 +2730,17 @@ func TestXDPProgEndMGtp6D(t *testing.T) {
 		t.Fatalf("EtherType not IPv6 (0x%04X), action=%d", etherType, ret)
 	}
 
+	// The outer Payload Length must cover what is left after the IPv6
+	// header, in network byte order. A length whose two bytes are equal
+	// would hide a swap, so the packet must not have one.
+	wantPayload := len(outPkt) - ethHeaderLen - ipv6HeaderLen
+	if wantPayload>>8 == wantPayload&0xFF {
+		t.Fatalf("payload length %d reads the same in both byte orders; change the test packet", wantPayload)
+	}
+	if got := binary.BigEndian.Uint16(outPkt[ethHeaderLen+4 : ethHeaderLen+6]); int(got) != wantPayload {
+		t.Errorf("outer Payload Length = %d (bytes %x), want %d", got, outPkt[ethHeaderLen+4:ethHeaderLen+6], wantPayload)
+	}
+
 	// RFC 9433 §6.1 GTP6 order: [QFI|R|U(1)][TEID(4)], QFI in the high 6 bits.
 	da := outPkt[ethHeaderLen+24 : ethHeaderLen+40]
 	if !bytes.Equal(da[:argsOffset], nextSeg[:argsOffset]) {
