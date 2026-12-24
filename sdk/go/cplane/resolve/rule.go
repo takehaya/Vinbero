@@ -271,19 +271,21 @@ type Issue struct {
 type Limits struct{ MaxRules, MaxWork, MaxIssues int }
 
 // Defaults for an Engine whose limits are not given. A unit is one selected
-// path, one probed index bucket, one candidate match, or one supporting path
-// copied into a result.
+// path, one probed index bucket, one candidate match, or, when the envelope
+// carries a call timeout, one supporting path copied into a result.
 //
 // The host stops a call into a WASM instance that runs past its call timeout
 // however many paths the View holds, so there the bound follows the timeout:
 // in a WASM guest WorkPerCallSecond units take roughly half a second, which
 // leaves the other half to the controller's own work for each path, and an
 // evaluation that needs more is reported as incomplete input rather than
-// stopped. The default timeout of 2 seconds gives 2^19 units. The units
-// estimate time and are no deadline: a slower or busier host can still stop
-// the call first. A native controller spends far less time on a unit and gets
-// no call timeout in its envelope, so it keeps the bound that grows with the
-// View.
+// stopped. The default timeout of 2 seconds gives 2^19 units, and the bound
+// stops growing at 2^31-1 units, about 8,192 seconds. The units estimate
+// time and are no deadline: a slower or busier host, or a controller whose
+// own work outgrows the other half, can still be stopped first. A native
+// controller spends far less time on a unit and gets no call timeout in its
+// envelope, so it keeps the bound that grows with the View and the accounting
+// of a host that does not send the timeout.
 const (
 	DefaultMaxWork    = 1 << 20
 	WorkPerPath       = DefaultMaxWork / routes.DefaultMaxPaths
@@ -320,8 +322,13 @@ type Engine struct {
 }
 type budget struct {
 	remaining, maxIssues int
-	exceeded             bool
-	issues               []Issue
+	// copies charges the supporting paths a pair copies. Only a bound that
+	// follows the host's call timeout charges them; without one the
+	// accounting stays as it was before the timeout was sent, so nothing
+	// accepted then is refused now.
+	copies   bool
+	exceeded bool
+	issues   []Issue
 }
 
 func (b *budget) spend(n int) bool {
@@ -371,7 +378,7 @@ func (e *Engine) Update(events []cplane.Event) []cplane.EventResult {
 		}
 		return results
 	}
-	b := &budget{remaining: e.limits.MaxWork, maxIssues: e.limits.MaxIssues}
+	b := &budget{remaining: e.limits.MaxWork, maxIssues: e.limits.MaxIssues, copies: e.view.CallTimeoutMs() != 0}
 	for _, name := range e.order {
 		e.rules[name].evaluate(e.view, b)
 		if b.exceeded {
@@ -646,7 +653,7 @@ func (p *Plan[L, R]) evaluateLeftEntry(entry routes.Entry, v *routes.View, right
 	// The pair copies every supporting right path, which costs as much as
 	// matching them: without the charge, one candidate supported by many paths
 	// makes each pair's copy grow with the View, outside the work bound.
-	if !b.spend(len(c.keys)) {
+	if b.copies && !b.spend(len(c.keys)) {
 		return
 	}
 	p.pairs = append(p.pairs, Pair[L, R]{x.Value, c.value, r.Context, v.Status().Revision, []cplane.BGPPathKey{entry.Key}, append([]cplane.BGPPathKey(nil), c.keys...)})

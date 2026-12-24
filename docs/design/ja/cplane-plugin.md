@@ -1206,7 +1206,8 @@ guest は、`grants` を提供しない host では import の検査で起動前
 
 MUP と EVPN の context input envelope には grants を入れていません。envelope が
 運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
-上限 (input policy の `max_paths`。既定 4096、最大 65536) と operator の payload です。
+上限 (input policy の `max_paths`。既定 4096、最大 65536)、WASM の instance の call timeout と
+operator の payload です。
 grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
 変えずに済みます。
 
@@ -1222,7 +1223,7 @@ call timeout に従います。host は運ぶ path の数によらず、その t
 timeout 1 秒あたり 2^18 単位で、既定の 2 秒なら 2^19 単位です。それより多くを要する評価は、
 止められる代わりに入力が不完全だと報告し、`call_timeout_ms` を上げると上限も同じ割合で上がります。
 native の controller は 1 単位にかかる時間がずっと短いので call timeout を受け取らず、1 path
-あたり 256 単位、最小 2^20 のままです。MUP と EVPN の controller はこの既定を使うので、policy の
+あたり 256 単位、最小 2^20 のままで、結果に写す supporting path も数えません。MUP と EVPN の controller はこの既定を使うので、policy の
 `max_paths` を上げると guest が保持できる経路も増えます。
 WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
 量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
@@ -1236,7 +1237,7 @@ local SID の宣言には、plugin が持っている SID の数までも入れ�
 envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
 既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
 envelope の call timeout がないとき、つまり古い host や、それを知らない SDK で作った guest では、
-work は 1 path あたり 256 単位、最小 2^20 のままです。
+work は 1 path あたり 256 単位、最小 2^20 のままで、写す supporting path も数えません。
 memory 上限が path の数に足りないと、guest は入力の不足を報告する代わりに memory を使い切って
 trap し、再起動を繰り返した後に止まります。`max_paths` と memory 上限は合わせて決めます。
 

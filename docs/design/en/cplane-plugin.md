@@ -1249,7 +1249,8 @@ refused before startup by the import check on a host that does not provide `gran
 
 The MUP and EVPN context input envelopes do not include grants. What an envelope carries is the
 context assignment by which the host narrows routes, the maximum number of paths the host passes
-at once (the input policy's `max_paths`; default 4096, maximum 65536), and the operator's payload.
+at once (the input policy's `max_paths`; default 4096, maximum 65536), the call timeout of a WASM
+instance, and the operator's payload.
 A plugin registered with contexts can read grants through the same function, so the envelope
 format need not change.
 
@@ -1266,7 +1267,7 @@ not `max_paths`, because the host stops a call at that timeout however many path
 2^18 units per second, 2^19 for the default of 2 seconds. An evaluation that needs more reports
 its input incomplete instead of being stopped, and raising `call_timeout_ms` raises the bound in
 proportion. A native controller gets no call timeout, since its units cost much less, and keeps
-256 units per path, at least 2^20. The MUP and EVPN controllers use these defaults, so raising
+256 units per path, at least 2^20, without counting the supporting paths a result copies. The MUP and EVPN controllers use these defaults, so raising
 the policy's `max_paths` also raises the routes the guest can hold.
 The WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) and the quota on what a
 plugin can hold (`settings.cplane_plugins.quotas.max_headend_entries` and others) are separate
@@ -1282,7 +1283,7 @@ With an old host that does not send the envelope's `max_paths`, or a guest built
 that does not know the field, the default stays at 4096 paths, so holding more routes than that
 needs both host and guest at this version. Without the envelope's call timeout, from an old host or
 in a guest built with an SDK that does not know it, the work stays at 256 units per path, at least
-2^20. If the memory limit is too small for the number of
+2^20, without counting the copied supporting paths. If the memory limit is too small for the number of
 paths, the guest runs out of memory and traps instead of reporting insufficient input, and stops
 after repeated restarts. Set `max_paths` and the memory limit together.
 

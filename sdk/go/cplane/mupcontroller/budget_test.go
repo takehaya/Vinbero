@@ -106,3 +106,53 @@ func TestDefaultWorkHoldsTheLargestView(t *testing.T) {
 		})
 	}
 }
+
+// An ISD advertised over many ADD-PATH paths supports every session's result,
+// and each result copies all of them. Without a call timeout, as in a native
+// controller or from a host that does not send one, the copies are not
+// charged, so 1,024 sessions on an ISD with 1,024 paths resolve as they did
+// before the host sent the timeout: 4 * 2,048 + 3 * 1,024 = 11,264 units. With
+// the default timeout of a WASM instance the copies add 1,024 per session and
+// pass its 2^19 units, so the input is reported incomplete instead of the
+// call being stopped.
+func TestCopiesOfAWidelyAdvertisedISD(t *testing.T) {
+	const n = 1024
+	events := sessions(t, n)
+	isd := events[len(events)-1]
+	for i := 1; i < n; i++ {
+		ev := isd
+		ev.Route.PathID = uint32(i)
+		events = append(events, ev)
+	}
+	for _, tc := range []struct {
+		name     string
+		timeout  uint32
+		complete bool
+	}{
+		{"native", 0, true},
+		{"wasm", 2000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := inputConfig(`,"observe_only":false`)
+			input.CallTimeoutMs = tc.timeout
+			r := &recorder{}
+			c, err := New(input, r, func(cplane.LogLevel, string) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			results := c.Update(replay(events))
+			if !tc.complete {
+				if len(results) == 0 || results[0].Disposition != cplane.InputIncomplete {
+					t.Fatalf("results = %+v, want the copies to exceed the work bound", results)
+				}
+				return
+			}
+			if len(results) != 0 {
+				t.Fatalf("results = %+v, want 1,024 sessions resolved", results)
+			}
+			if len(r.sets) == 0 || len(r.sets[len(r.sets)-1].Headends) != n {
+				t.Fatalf("declared %d sets, want one with 1,024 headends", len(r.sets))
+			}
+		})
+	}
+}

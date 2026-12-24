@@ -109,7 +109,7 @@ func deliver(t *testing.T, e *resolve.Engine, events ...cplane.Event) {
 
 func evpnEngine(t *testing.T, rule resolve.Rule[evpn.RT2, evpn.RT3], limits resolve.Limits) (*resolve.Engine, *resolve.Plan[evpn.RT2, evpn.RT3]) {
 	t.Helper()
-	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec, CallTimeoutMs: wasmTimeoutMs,
 		Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"evpn"}}}}, routes.Limits{})
 	if err != nil {
 		t.Fatal(err)

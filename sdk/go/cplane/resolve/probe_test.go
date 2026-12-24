@@ -190,7 +190,7 @@ func TestContainsAddressChangesWithinEvaluation(t *testing.T) {
 func TestContainsRepeatedAddressStillChargesEveryProbe(t *testing.T) {
 	for _, maxWork := range []int{8, 9} {
 		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
-			e, p := engine(t, routes.Limits{}, resolve.Limits{MaxWork: maxWork})
+			e, p := timedEngine(t, routes.Limits{}, resolve.Limits{MaxWork: maxWork}, wasmTimeoutMs)
 			a, b := vpn(t), vpn(t)
 			b.Route.Peer = "192.0.2.5"
 			// One right scan plus two left scans, each spending 1 for the
@@ -263,7 +263,7 @@ func TestContainsProbesIndexedLengthsOncePerAddress(t *testing.T) {
 	// 2 * 15 + 3 = 33.
 	for _, maxWork := range []int{32, 33} {
 		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
-			v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+			v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec, CallTimeoutMs: wasmTimeoutMs,
 				Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"vpnv4", "ipv6_unicast"}}}}, routes.Limits{})
 			if err != nil {
 				t.Fatal(err)
@@ -340,8 +340,11 @@ func TestExhaustedWorkStopsBeforeTheIndexLookup(t *testing.T) {
 	}
 }
 
-// Copying a candidate's supporting paths into each pair is charged, so many
-// pairs that share one widely supported candidate cannot copy without bound.
+// Copying a candidate's supporting paths into each pair is charged when the
+// bound follows the host's call timeout, so many pairs that share one widely
+// supported candidate cannot copy without bound in a WASM instance. Without a
+// call timeout, in a native controller or from a host that does not send one,
+// the copies are not charged, so what was accepted before is still accepted.
 func TestPairsChargeTheSupportingPathsTheyCopy(t *testing.T) {
 	const supporters, lefts = 64, 16
 	var events []cplane.Event
@@ -354,15 +357,23 @@ func TestPairsChargeTheSupportingPathsTheyCopy(t *testing.T) {
 		ev.Route.PathID = uint32(i)
 		events = append(events, ev)
 	}
-	// Right: 64. Each left path: 1 for the path, 1 probe, 1 candidate and 64
-	// supporting paths. 64 + 16 * 67 = 1,136.
-	for _, maxWork := range []int{1135, 1136} {
-		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
-			e, p := engine(t, routes.Limits{}, resolve.Limits{MaxWork: maxWork})
+	// Right: 64. Each left path: 1 for the path, 1 probe, 1 candidate and,
+	// with a call timeout, 64 supporting paths: 64 + 16 * 67 = 1,136.
+	// Without one: 64 + 16 * 3 = 112.
+	for _, tc := range []struct {
+		timeout  uint32
+		maxWork  int
+		complete bool
+	}{
+		{wasmTimeoutMs, 1135, false}, {wasmTimeoutMs, 1136, true},
+		{0, 111, false}, {0, 112, true},
+	} {
+		t.Run(fmt.Sprintf("%dms/%d", tc.timeout, tc.maxWork), func(t *testing.T) {
+			e, p := timedEngine(t, routes.Limits{}, resolve.Limits{MaxWork: tc.maxWork}, tc.timeout)
 			results := e.Update(replay(events...))
-			if maxWork == 1135 {
+			if !tc.complete {
 				if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || e.Status().Ready {
-					t.Fatalf("results=%+v status=%+v, want the copies to exceed the budget", results, e.Status())
+					t.Fatalf("results=%+v status=%+v, want the work to exceed the budget", results, e.Status())
 				}
 				return
 			}
@@ -374,9 +385,6 @@ func TestPairsChargeTheSupportingPathsTheyCopy(t *testing.T) {
 	}
 }
 
-// Each bucket is looked up only once it is paid for: a budget that covers the
-// first bucket but not its candidate reads the index once, not for every
-// length of the address.
 func TestContainsLooksUpOnlyThePaidBuckets(t *testing.T) {
 	// Right: 2 paths. Left: 1 for the path, 1 for the /48 bucket; its
 	// candidate match exhausts a budget of 4.
