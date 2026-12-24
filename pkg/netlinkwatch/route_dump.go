@@ -32,9 +32,22 @@ func dumpTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 // not; a test reads with a socket that is not, as the kernel does when it
 // cannot allocate the larger buffer.
 func dumpTable(family int, table uint32, prime bool) ([]netlink.Route, error) {
+	var routes []netlink.Route
+	err := dumpTableEach(family, table, prime, func(r *netlink.Route) { routes = append(routes, *r) })
+	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+		return nil, err
+	}
+	return routes, err
+}
+
+// dumpTableEach is dumpTable handing each route to fn as it is read, so a
+// listing of a large table does not hold all of its routes at once. The
+// route fn gets is valid only during the call. On an error other than
+// netlink.ErrDumpInterrupted, fn may have had a part of the routes.
+func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)) error {
 	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
-		return nil, fmt.Errorf("open a route socket: %w", err)
+		return fmt.Errorf("open a route socket: %w", err)
 	}
 	defer s.Close()
 	_ = unix.SetsockoptInt(s.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
@@ -56,26 +69,28 @@ func dumpTable(family int, table uint32, prime bool) ([]netlink.Route, error) {
 		req.AddData(msg)
 		req.AddData(nl.NewRtAttr(unix.RTA_TABLE, b))
 	}
-	var routes []netlink.Route
 	var parseErr error
+	// One route read into, rather than one allocated per route.
+	var r netlink.Route
 	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(m []byte) bool {
-		r, ok, err := parseDumpedRoute(m, family, table)
-		if err != nil {
+		var ok bool
+		var err error
+		if r, ok, err = parseDumpedRoute(m, family, table); err != nil {
 			parseErr = err
 			return false
 		}
 		if ok {
-			routes = append(routes, r)
+			fn(&r)
 		}
 		return true
 	})
 	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
-		return nil, err
+		return err
 	}
 	if parseErr != nil {
-		return nil, parseErr
+		return parseErr
 	}
-	return routes, err
+	return err
 }
 
 // primeReceive sends one small request (the link with index 1, the

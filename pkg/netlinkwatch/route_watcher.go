@@ -72,11 +72,12 @@ type RouteWatcher struct {
 	// removals numbers the RTM_DELROUTEs noted in removed. Only the
 	// goroutine that follows the subscription touches it.
 	removals uint64
-	// subscribe opens the route event stream; routeList / routeListFamily
-	// list a table (tests replace them).
+	// subscribe opens the route event stream; routeEach lists a table, and
+	// routeList / routeListFamily replace it in tests.
 	subscribe       func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, options netlink.RouteSubscribeOptions) error
 	routeList       func(table uint32) ([]netlink.Route, error)
 	routeListFamily func(family int, table uint32) ([]netlink.Route, error)
+	routeEach       func(family int, table uint32, fn func(*netlink.Route)) error
 	// subSt follows the subscription and logs its state changes.
 	subSt *netlinksub.State
 	// linkSubscribe, addrSubscribe and nexthopSubscribe open the link,
@@ -160,6 +161,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		regGen:    make(map[uint32]uint64),
 		syncKick:  make(chan struct{}, 1),
 		subscribe: netlink.RouteSubscribeWithOptions,
+		routeEach: eachTableFamilyRoute,
 		done:      make(chan struct{}),
 
 		linkSubscribe:    netlink.LinkSubscribeWithOptions,
@@ -610,14 +612,26 @@ func (w *RouteWatcher) drainBufferedRoutes(updates <-chan netlink.RouteUpdate) b
 	return true
 }
 
-func (w *RouteWatcher) listTableRoutes(family int, table uint32) ([]netlink.Route, error) {
-	if w.routeListFamily != nil {
-		return w.routeListFamily(family, table)
+// eachTableRoute hands each route of one table and family to fn, from the
+// listing hooks of a test or from a dump (routeEach).
+func (w *RouteWatcher) eachTableRoute(family int, table uint32, fn func(*netlink.Route)) error {
+	var routes []netlink.Route
+	var err error
+	switch {
+	case w.routeListFamily != nil:
+		routes, err = w.routeListFamily(family, table)
+	case w.routeList != nil:
+		routes, err = w.routeList(table)
+	default:
+		return w.routeEach(family, table, fn)
 	}
-	if w.routeList != nil {
-		return w.routeList(table)
+	if err != nil {
+		return err
 	}
-	return listTableFamily(family, table)
+	for i := range routes {
+		fn(&routes[i])
+	}
+	return nil
 }
 
 // pruneFamilyLocked returns the address family to dump for table during a
@@ -765,7 +779,7 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 		if latest, err = w.listPresent(table, r, unix.AF_UNSPEC); err != nil {
 			return err
 		}
-		present = unionPresent(present, latest)
+		addPresent(present, latest)
 	}
 	gone, untracked := w.reconcileAddedLocked(table, r, present)
 	if r.order != nil {
@@ -818,41 +832,37 @@ func (w *RouteWatcher) redeliverRechecked(table uint32, r tableReg, latest, pres
 	}
 }
 
-// unionPresent returns the prefixes of a and b, each with the links of both.
-// It leaves a and b as they are.
-func unionPresent(a, b map[netip.Prefix]map[int]struct{}) map[netip.Prefix]map[int]struct{} {
-	out := make(map[netip.Prefix]map[int]struct{}, max(len(a), len(b)))
-	for _, m := range []map[netip.Prefix]map[int]struct{}{a, b} {
-		for p, oifs := range m {
-			if out[p] == nil {
-				out[p] = map[int]struct{}{}
-			}
-			maps.Copy(out[p], oifs)
+// addPresent adds to dst the prefixes of src, and the links of src to those
+// of dst. It leaves src as it is and shares none of its maps.
+func addPresent(dst, src map[netip.Prefix]map[int]struct{}) {
+	for p, oifs := range src {
+		if dst[p] == nil {
+			dst[p] = maps.Clone(oifs)
+			continue
 		}
+		maps.Copy(dst[p], oifs)
 	}
-	return out
 }
 
 // listPresent lists the redistributed prefixes of one table and of r's
 // family, each with the outgoing interface indices of its routes, from a
 // dump of family dump.
 func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int) (map[netip.Prefix]map[int]struct{}, error) {
-	routes, err := w.listTableRoutes(dump, table)
-	if err != nil {
-		return nil, fmt.Errorf("table %d: %w", table, err)
-	}
 	present := map[netip.Prefix]map[int]struct{}{}
-	for i := range routes {
-		p, ok := redistributed(r.protos, int(routes[i].Protocol), routes[i].Dst)
+	err := w.eachTableRoute(dump, table, func(route *netlink.Route) {
+		p, ok := redistributed(r.protos, int(route.Protocol), route.Dst)
 		if !ok || !prefixMatchesFamily(p, r.family) {
-			continue
+			return
 		}
 		if present[p] == nil {
 			present[p] = map[int]struct{}{}
 		}
-		for _, oif := range routeOifs(&routes[i]) {
+		for _, oif := range routeOifs(route) {
 			present[p][oif] = struct{}{}
 		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("table %d: %w", table, err)
 	}
 	return present, nil
 }
@@ -1146,14 +1156,14 @@ func (w *RouteWatcher) syncRequested() error {
 	return errors.Join(errs...)
 }
 
-// listTableFamily lists the routes of one table and address family. Under
-// NETLINK_GET_STRICT_CHK a single-family dump of a table with no routes in
-// that family returns ENOENT; map that to an empty slice so pruning the last
-// route of a table succeeds.
-func listTableFamily(family int, table uint32) ([]netlink.Route, error) {
-	routes, err := dumpTableRoutes(family, table)
+// eachTableFamilyRoute hands each route of one table and address family to
+// fn (dumpTableEach). Under NETLINK_GET_STRICT_CHK a single-family dump of a
+// table with no routes in that family returns ENOENT; map that to no route
+// so pruning the last route of a table succeeds.
+func eachTableFamilyRoute(family int, table uint32, fn func(*netlink.Route)) error {
+	err := dumpTableEach(family, table, true, fn)
 	if family != unix.AF_UNSPEC && errors.Is(err, unix.ENOENT) {
-		return nil, nil
+		return nil
 	}
-	return routes, err
+	return err
 }
