@@ -262,6 +262,9 @@ func TestSecondPrunesWaitAWholeDelay(t *testing.T) {
 		t.Fatalf("armed %v, next %v; want link 1 on the running timer and link 2 on the next", armed, next)
 	}
 	w.takePendingLinks()
+	w.pendingMu.Lock()
+	w.settleTimer.Stop()
+	w.pendingMu.Unlock()
 	w.kickSettled() // the first timer fires
 	links, _ := w.takePendingLinks()
 	w.pendingMu.Lock()
@@ -279,7 +282,7 @@ func TestSecondPrunesWaitAWholeDelay(t *testing.T) {
 }
 
 // Every table is pruned at a fixed interval too, for a route whose removal
-// no event showed.
+// no event showed. No subscription runs, so no other prune does.
 func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 	shortResubscribe(t)
 	var mu sync.Mutex
@@ -292,7 +295,24 @@ func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 		defer mu.Unlock()
 		return slices.Clone(table), nil
 	}
-	startUnnotified(t, w)
+	routes := &fakeRouteSubs{}
+	w.subscribe = routes.subscribe
+	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe = nil, nil, nil
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		w.Stop()
+		routes.mu.Lock()
+		for _, ch := range routes.chans {
+			close(ch)
+		}
+		routes.mu.Unlock()
+	})
+	<-w.Listed()
 	mu.Lock()
 	table = nil
 	mu.Unlock()
