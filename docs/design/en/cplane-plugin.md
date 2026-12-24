@@ -978,6 +978,17 @@ out-of-range set as a whole, but this re-derivation withdraws what exceeds the l
 when the operator lowers the limit would leave all the routes in place, the opposite of what was
 asked.
 
+The re-derivation starts from the plugin's last applied ADVERTISE declaration, not from the
+routes still on the wire. Routes an unbind took off the wire come back when the VRF is bound
+again. When two VRFs that share an RD declare the same prefix, the route already on the wire is
+kept and the other is not advertised. When an RD change moves a route's key and another plugin holds the new key, or the
+advertisement to BGP fails, the re-derivation is retried on the worker's timer and counted in the
+stats' `pending_declarations` until it succeeds. A route taken off the wire because the plugin
+released its local SID is not put back, even though the declaration still names it; if that
+withdrawal fails, the declaration keeps the route, because the SID stays too. A declaration
+whose application failed part way is not the starting point; the routes it left on the wire are,
+because the plugin was told it failed.
+
 ### Headend VRFs and prefixes
 
 The key of `headend_v4_map` is `{vrf_id, prefix}`. A plugin can declare a VRF by name per entry
@@ -2181,9 +2192,8 @@ The next candidates are:
   they share an anonymous producer. An EVPN withdraw deletes the path without looking at the producer,
   so adding a name is not enough.
 - Tracking of local SIDs from before the inventory was introduced, and of advertisements across restarts.
-- Moving binding re-derivation out of the RPC critical section, and adding retries and counters.
-  Currently commitBinding re-advertises every plugin's routes while holding the shared mutex, and only
-  logs failures.
+- Moving binding re-derivation out of the RPC critical section. Currently commitBinding
+  re-advertises every plugin's routes while holding the shared mutex.
 - A reconcile at startup that checks the decap-grant map against the kernel and prunes stale grants
   (see the data plane boundary section).
 - Tying together the identity and readiness of the control plane half and the data plane half

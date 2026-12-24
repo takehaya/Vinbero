@@ -954,6 +954,16 @@ binding が変わった時点で再導出します。unbind も同じで、bindi
 上限を超えた分を withdraw します。operator が上限を下げたときに拒否すると経路が
 全部残り、頼んだことと逆になるためです。
 
+再導出の元は、plugin が最後に適用した ADVERTISE の宣言で、wire に残っている経路
+ではありません。unbind で wire から降ろした経路は、その VRF を bind し直した時点で
+戻ります。同じ RD を持つ 2 つの VRF が同じ prefix を宣言したときは、wire にある経路を
+残し、もう一方は広告しません。RD の変更で経路の key が移り、移った先の key を別の plugin が持っている
+ときや BGP への広告が失敗したときは、再導出を worker の timer で再試行し、成功する
+まで stats の `pending_declarations` に数えます。plugin が local SID を手放したために
+降ろした経路は、宣言に残っていても戻しません。その withdraw が失敗したときは SID も
+残るので、宣言からも外しません。適用が途中で失敗した宣言は元にせず、
+そのとき wire に残った経路を元にします。plugin には失敗を返しているためです。
+
 ### headend の VRF と prefix
 
 `headend_v4_map` の key は `{vrf_id, prefix}` です。plugin は entry ごとに
@@ -2112,9 +2122,8 @@ Copilot が行数上限でレビューできないためです。以後の追加
   あるのに無名の producer を共有しています。EVPN の withdraw は producer を
   見ずに path を消すので、名前を付けるだけでは足りません。
 - inventory 導入前の local SID と、再起動を跨ぐ広告の追跡。
-- binding 再導出を RPC の critical section の外へ出し、retry と counter を足す。
-  いま commitBinding は共有 mutex を握ったまま全 plugin の経路を再広告し、失敗は
-  log するだけです。
+- binding 再導出を RPC の critical section の外へ出す。いま commitBinding は共有
+  mutex を握ったまま全 plugin の経路を再広告します。
 - 起動時に decap-grant map を kernel と突き合わせて stale な grant を刈る
   reconcile (data plane 境界の節)。
 - control plane half と data plane half の identity と readiness の結合
