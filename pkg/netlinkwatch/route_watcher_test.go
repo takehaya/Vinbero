@@ -182,6 +182,11 @@ func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
 		{name: "another static route left", left: []netlink.Route{route(unix.RTPROT_STATIC, 200)}},
 		{name: "only a boot route left", left: []netlink.Route{route(unix.RTPROT_BOOT, 200)}, removed: true},
 		{name: "nothing left", removed: true},
+		{name: "a route with another preferred source left", left: []netlink.Route{func() netlink.Route {
+			r := deleted
+			r.Src = net.IPv4(192, 0, 2, 9)
+			return r
+		}()}},
 		{name: "the removed route still listed", left: []netlink.Route{deleted}, removed: true},
 		{name: "the removed route added again", left: []netlink.Route{deleted}, readd: true},
 		{name: "listing fails", listErr: unix.EINTR},

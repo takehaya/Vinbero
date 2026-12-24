@@ -118,34 +118,50 @@ type removedRoutes struct {
 }
 
 // routePath is one path of a route: the kernel keeps the routes of a prefix
-// apart by metric, TOS, protocol and type, and the paths of a route by next
-// hop. An RTM_DELROUTE names the paths it removed.
+// apart by metric, TOS, protocol, type and the rest of their attributes
+// (preferred source, scope, realm), and the paths of a route by next hop. An
+// RTM_DELROUTE names the paths it removed. Flags are left out: the kernel
+// changes some of them (dead, linkdown) on a route in place.
 type routePath struct {
 	prefix   netip.Prefix
 	priority int
 	tos      int
 	protocol int
 	typ      int
+	scope    int
+	realm    int
+	src      netip.Addr
 	oif      int
 	gw       netip.Addr
+	via      string
 }
 
 // routePaths returns the paths of r, whose redistributed prefix is p.
 func routePaths(p netip.Prefix, r *netlink.Route) []routePath {
-	base := routePath{prefix: p, priority: r.Priority, tos: r.Tos, protocol: int(r.Protocol), typ: r.Type}
+	base := routePath{
+		prefix: p, priority: r.Priority, tos: r.Tos, protocol: int(r.Protocol), typ: r.Type,
+		scope: int(r.Scope), realm: r.Realm, src: ipAddr(r.Src),
+	}
 	if len(r.MultiPath) == 0 {
-		base.oif, base.gw = r.LinkIndex, ipAddr(r.Gw)
+		base.oif, base.gw, base.via = r.LinkIndex, ipAddr(r.Gw), destString(r.Via)
 		return []routePath{base}
 	}
 	paths := make([]routePath, 0, len(r.MultiPath))
 	for _, nh := range r.MultiPath {
 		path := base
 		if nh != nil {
-			path.oif, path.gw = nh.LinkIndex, ipAddr(nh.Gw)
+			path.oif, path.gw, path.via = nh.LinkIndex, ipAddr(nh.Gw), destString(nh.Via)
 		}
 		paths = append(paths, path)
 	}
 	return paths
+}
+
+func destString(d netlink.Destination) string {
+	if d == nil {
+		return ""
+	}
+	return d.String()
 }
 
 func ipAddr(ip net.IP) netip.Addr {
