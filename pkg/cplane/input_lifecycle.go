@@ -240,7 +240,10 @@ func (p *PluginOps) cleanupInputLocked() error {
 	}
 	var errs []error
 	if p.advertise != nil {
-		if err := p.advertise.WithdrawOwner(context.Background(), p.owner); err != nil {
+		// Forgotten even if the withdrawal fails part way: what it left is
+		// withdrawn by the retry, and nothing may advertise from the
+		// declaration meanwhile.
+		if err := p.withdrawAllLocked(context.Background()); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -320,9 +323,11 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
 			}
 		}
 		p.groups.reset()
+		p.groups.unsure = len(errs) > 0
 		return errs
 	}
 	if p.groups.stamp != 0 && p.trySparingDeltaLocked(keep) {
+		p.groups.unsure = false
 		return nil
 	}
 	// Fallback when records are out of sync (stamp == 0 after a prior failure)
@@ -337,6 +342,7 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
 	}
 	p.headend.ForgetApplied(p.owner)
 	p.groups.keepOnly(keep)
+	p.groups.unsure = len(errs) > 0
 	return errs
 }
 

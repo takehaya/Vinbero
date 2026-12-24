@@ -10,6 +10,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 )
 
 // The start makes the copy device, a veth whose peer is down, with the TC
@@ -129,5 +130,47 @@ func TestBumCopyDev_KernelReuse(t *testing.T) {
 	}
 	if _, tc := attachedPrograms(t, bumCopyDevName); tc != 1 {
 		t.Fatalf("%d TCX programs on the copy device, want only the other one", tc)
+	}
+}
+
+// The stop does not delete a copy device whose peer was moved to another
+// namespace: deleting a veth deletes its peer too.
+func TestBumCopyDev_KernelPeerMoved(t *testing.T) {
+	withKernelNetns(t)
+	addVeth(t, "kcd0", "kcd0p")
+	cur, err := netns.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cur.Close() })
+	other, err := netns.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if err := netns.Set(cur); err != nil {
+		t.Fatal(err)
+	}
+	v := newKernelVinbero(t, filepath.Join(t.TempDir(), "state.json"), "kcd0")
+	peer, err := netlink.LinkByName(bumCopyPeerName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetNsFd(peer, int(other)); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := netlink.LinkByName(bumCopyDevName); err != nil {
+		t.Fatalf("copy device whose peer is in another namespace deleted by the stop: %v", err)
+	}
+	h, err := netlink.NewHandleAt(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if _, err := h.LinkByName(bumCopyPeerName); err != nil {
+		t.Fatalf("the peer in the other namespace: %v", err)
 	}
 }

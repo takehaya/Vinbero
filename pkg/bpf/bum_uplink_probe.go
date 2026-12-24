@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 
@@ -24,10 +25,15 @@ const uplinkProbeIOLen = IPv6AddrLen + IPv6AddrLen + 4 + 4 + 4
 //
 // BPF_FIB_LKUP_RET_NO_NEIGH still resolves: the uplink is known and the
 // control plane makes its next hop a managed neighbour.
+// ErrUplinkProbe marks an UplinkResolver error that says nothing about the
+// route: the lookup did not run. It fails the BD's build (the tc path takes
+// its BUM, and the build is retried) instead of leaving the peer out.
+var ErrUplinkProbe = errors.New("the uplink probe did not run")
+
 func ProbeUplinkResolver(prog *ebpf.Program) UplinkResolver {
 	return func(q UplinkQuery) (BumUplink, error) {
 		if prog == nil {
-			return BumUplink{}, fmt.Errorf("bum_uplink_probe is not loaded")
+			return BumUplink{}, fmt.Errorf("%w: bum_uplink_probe is not loaded", ErrUplinkProbe)
 		}
 		in := make([]byte, uplinkProbeIOLen)
 		copy(in[0:IPv6AddrLen], q.Src[:])
@@ -38,10 +44,10 @@ func ProbeUplinkResolver(prog *ebpf.Program) UplinkResolver {
 		out := make([]byte, uplinkProbeIOLen)
 		ret, err := prog.Run(&ebpf.RunOptions{Data: in, DataOut: out})
 		if err != nil {
-			return BumUplink{}, fmt.Errorf("run the uplink probe: %w", err)
+			return BumUplink{}, fmt.Errorf("%w: run it: %w", ErrUplinkProbe, err)
 		}
 		if ret != XDP_PASS {
-			return BumUplink{}, fmt.Errorf("uplink probe returned action %d", ret)
+			return BumUplink{}, fmt.Errorf("%w: it returned action %d", ErrUplinkProbe, ret)
 		}
 
 		fib := int32(binary.NativeEndian.Uint32(out[2*IPv6AddrLen+4:]))

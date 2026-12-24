@@ -46,7 +46,9 @@ func waitPrune(t *testing.T, ch <-chan struct{}, what string) {
 // TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel counts route-table dumps
 // during link deletions that cannot affect any tracked route: an unrelated
 // host veth (e.g. a peer veth in main) and a pod veth whose RTM_DELROUTE
-// already arrived before RTM_DELLINK. Both must trigger zero dumps.
+// already arrived before RTM_DELLINK. Neither link deletion triggers a dump;
+// the RTM_DELROUTE triggers two of the table's IPv4 routes, which find no
+// route left for the prefix.
 func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	shortResubscribe(t)
 	var mu sync.Mutex
@@ -54,12 +56,13 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	var calls []familyListCall
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
 	rsubs := &fakeRouteSubs{}
 	lsubs := &fakeLinkSubs{}
 	w.subscribe = rsubs.subscribe
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -106,12 +109,18 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 		Type:  unix.RTM_DELROUTE,
 		Route: newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.10/32"), 10),
 	}
-	lch <- linkDelEvent(10)
 	delCall := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.10/32"), added: false}
 	eventually(t, "RTM_DELROUTE withdraw", func() bool { return slices.Contains(sink.get(), delCall) })
+	mu.Lock()
+	got := slices.Clone(calls[base:])
+	mu.Unlock()
+	if want := []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_UNSPEC, table: 100}}; !slices.Equal(got, want) {
+		t.Fatalf("the RTM_DELROUTE of a clean Pod DEL dumped %v, want %v", got, want)
+	}
+	lch <- linkDelEvent(10)
 	waitPrune(t, pruneDone, "clean Pod DEL RTM_DELLINK(10)")
-	if got := callCount(); got != base {
-		t.Fatalf("clean Pod DEL (RTM_DELROUTE + RTM_DELLINK) triggered %d dump(s), want 0 (calls=%v)", got-base, calls[base:])
+	if n := callCount(); n != base+2 {
+		t.Fatalf("the RTM_DELLINK of a clean Pod DEL triggered %d dump(s), want 0 (calls=%v)", n-base-2, calls[base+2:])
 	}
 }
 
@@ -126,9 +135,10 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		var calls []familyListCall
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -155,8 +165,9 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		mu.Lock()
 		after := slices.Clone(calls[base:])
 		mu.Unlock()
-		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 100}}) {
-			t.Errorf("prune dumps = %v, want single AF_INET dump of table 100", after)
+		// Two: a removal is confirmed by a second listing, of both families.
+		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+			t.Errorf("prune dumps = %v, want an AF_INET dump of table 100 and a dump of both families", after)
 		}
 	})
 
@@ -166,9 +177,10 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		var calls []familyListCall
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -201,8 +213,8 @@ func TestRouteWatcherPrunesRoutesLearnedOnlyFromDump(t *testing.T) {
 		mu.Lock()
 		after := slices.Clone(calls[base:])
 		mu.Unlock()
-		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 200}}) {
-			t.Errorf("prune dumps = %v, want single AF_INET dump of table 200", after)
+		if !slices.Equal(after, []familyListCall{{family: unix.AF_INET, table: 200}, {family: unix.AF_UNSPEC, table: 200}}) {
+			t.Errorf("prune dumps = %v, want an AF_INET dump of table 200 and a dump of both families", after)
 		}
 	})
 }
@@ -226,11 +238,12 @@ func TestRouteWatcherPrunesMultipathLegDeleted(t *testing.T) {
 		var calls []familyListCall
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		pruneDone := make(chan struct{}, 16)
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -280,11 +293,12 @@ func TestRouteWatcherPrunesMultipathLegDeleted(t *testing.T) {
 		table := []netlink.Route{mpRoute}
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		pruneDone := make(chan struct{}, 16)
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -322,9 +336,10 @@ func TestRouteWatcherPrunesUnknownLinkSentinelZero(t *testing.T) {
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	lsubs := &fakeLinkSubs{}
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -361,6 +376,7 @@ func TestRouteWatcherPendingOverflowAndReconnectFallback(t *testing.T) {
 
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		if err := w.RegisterTable(100, []string{"static"}); err != nil {
 			t.Fatal(err)
 		}
@@ -393,11 +409,12 @@ func TestRouteWatcherPendingOverflowAndReconnectFallback(t *testing.T) {
 		lists := 0
 		sink := &lockedSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 		pruneDone := make(chan struct{}, 16)
 		w.onPruneDone = func() { pruneDone <- struct{}{} }
 		w.subscribe = (&fakeRouteSubs{}).subscribe
 		lsubs := &fakeLinkSubs{}
-		w.linkSubscribe = lsubs.subscribe
+		lsubs.install(w)
 		w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -431,9 +448,10 @@ func TestRouteWatcherPendingOverflowAndReconnectFallback(t *testing.T) {
 
 // TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily verifies that in a
 // table holding both IPv4 and IPv6 routes, deleting an IPv4-only link dumps
-// only AF_INET without withdrawing the IPv6 route, deleting an IPv6-only link
-// dumps only AF_INET6 without withdrawing IPv4, and a shared link dumps
-// AF_UNSPEC.
+// AF_INET without withdrawing the IPv6 route, deleting an IPv6-only link
+// dumps AF_INET6 without withdrawing IPv4, and a shared link dumps
+// AF_UNSPEC. The listing that confirms a removal dumps AF_UNSPEC each time
+// and still withdraws only in the affected family.
 func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	shortResubscribe(t)
 	v4Route := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.6.0.1/32"), 60)
@@ -446,9 +464,10 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	var calls []familyListCall
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	lsubs := &fakeLinkSubs{}
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeListFamily = func(family int, tb uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -483,8 +502,9 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls := slices.Clone(calls[base:])
 	mu.Unlock()
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET, table: 100}}) {
-		t.Fatalf("v4-only link deletion dumped %v, want [AF_INET/100]", gotCalls)
+	// Two: a removal is confirmed by a second listing, of both families.
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+		t.Fatalf("v4-only link deletion dumped %v, want AF_INET/100, then AF_UNSPEC/100", gotCalls)
 	}
 	delV6 := sinkCall{table: 100, prefix: netip.MustParsePrefix("2001:db8:6::1/128"), added: false}
 	if slices.Contains(sink.get(), delV6) {
@@ -501,8 +521,8 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls = slices.Clone(calls[base:])
 	mu.Unlock()
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET6, table: 100}}) {
-		t.Fatalf("v6-only link deletion dumped %v, want [AF_INET6/100]", gotCalls)
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_INET6, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+		t.Fatalf("v6-only link deletion dumped %v, want AF_INET6/100, then AF_UNSPEC/100", gotCalls)
 	}
 	delV4Shared := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.6.0.2/32"), added: false}
 	if slices.Contains(sink.get(), delV4Shared) {
@@ -523,8 +543,8 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 	mu.Lock()
 	gotCalls = slices.Clone(calls[base:])
 	mu.Unlock()
-	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_UNSPEC, table: 100}}) {
-		t.Fatalf("dual-stack link deletion dumped %v, want [AF_UNSPEC/100]", gotCalls)
+	if !slices.Equal(gotCalls, []familyListCall{{family: unix.AF_UNSPEC, table: 100}, {family: unix.AF_UNSPEC, table: 100}}) {
+		t.Fatalf("dual-stack link deletion dumped %v, want [AF_UNSPEC/100] twice", gotCalls)
 	}
 }
 
@@ -554,6 +574,7 @@ func TestRouteWatcherSingleFamilyENOENTWithdrawsLastRoute_Kernel(t *testing.T) {
 
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
 		t.Fatal(err)
 	}

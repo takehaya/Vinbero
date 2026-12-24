@@ -61,7 +61,19 @@ func vpnRule() resolve.Rule[vpnRoute, underlayRoute] {
 
 func engine(t *testing.T, vl routes.Limits, el resolve.Limits) (*resolve.Engine, *resolve.Plan[vpnRoute, underlayRoute]) {
 	t.Helper()
-	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+	return timedEngine(t, vl, el, 0)
+}
+
+// wasmTimeoutMs is the default call timeout a host sends a WASM instance.
+// Exact budgets that count the supporting paths a pair copies use it, since
+// only a bound that follows a call timeout charges the copies.
+const wasmTimeoutMs uint32 = 2000
+
+// timedEngine is engine on a View whose envelope carries the host's call
+// timeout, as a WASM instance's does.
+func timedEngine(t *testing.T, vl routes.Limits, el resolve.Limits, callTimeoutMs uint32) (*resolve.Engine, *resolve.Plan[vpnRoute, underlayRoute]) {
+	t.Helper()
+	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec, CallTimeoutMs: callTimeoutMs,
 		Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"vpnv4", "ipv6_unicast"}}, {Name: "other", Families: []string{"ipv6_unicast"}}}}, vl)
 	if err != nil {
 		t.Fatal(err)

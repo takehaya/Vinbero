@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -175,4 +177,127 @@ func TestListTableRoutesIsStrict(t *testing.T) {
 			t.Fatalf("AF_UNSPEC dump of a missing table: %d routes, %v; want none and no error", len(routes), err)
 		}
 	})
+}
+
+// ListTableRoutesNoEncap decodes what the library decodes of where a route
+// sends a packet, for a table in the header and one past 255, every table
+// (0), IPv6 alone and every family, multipath and encapsulated routes and a
+// route via an IPv6 gateway included. A route the library cannot decode (a
+// seg6 encapsulation with an HMAC TLV) fails the library's listing, and is
+// listed here with its next hop; FIBMatchNoEncap answers a lookup that
+// matches it, and a lookup that matches nothing keeps its errno.
+func TestListTableRoutesNoEncap(t *testing.T) {
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("needs iproute2 for the HMAC key")
+	}
+	inScratchNetns(t, func() {
+		routeTables(t, 2, 100, 300)
+		// Run on this locked thread, so in the scratch namespace.
+		ip := func(stdin, args string) {
+			t.Helper()
+			cmd := exec.Command("ip", strings.Fields(args)...)
+			cmd.Stdin = strings.NewReader(stdin)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Skipf("ip %v: %v: %s", args, err, out)
+			}
+		}
+		for _, tb := range []string{"100", "300", "254"} {
+			ip("", "-6 route add fc00:7::/64 table "+tb+" nexthop via fe80::1 dev d0 nexthop via fe80::2 dev d0")
+			ip("", "-6 route add fc00:8::/64 table "+tb+" encap seg6 mode encap segs fc00::1 via fe80::3 dev d0")
+			ip("", "-6 route add fc00:9::/64 table "+tb+" nexthop via fe80::4 dev d0"+
+				" nexthop encap seg6 mode encap segs fc00::1 via fe80::5 dev d0")
+			ip("", "route add 10.99.0.0/24 via inet6 fe80::7 dev d0 table "+tb)
+		}
+		type query struct{ family, table int }
+		queries := []query{
+			{unix.AF_INET6, 100}, {unix.AF_UNSPEC, 100}, {unix.AF_INET6, 300}, {unix.AF_UNSPEC, 300},
+			{unix.AF_INET6, unix.RT_TABLE_MAIN}, {unix.AF_INET6, unix.RT_TABLE_UNSPEC},
+		}
+		before := map[query][]string{}
+		for _, q := range queries {
+			lib, err := ListTableRoutes(q.family, uint32(q.table))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ListTableRoutesNoEncap(q.family, uint32(q.table))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before[q] = nextHopStrings(lib)
+			if g := nextHopStrings(got); !slices.Equal(g, before[q]) {
+				t.Errorf("%+v: decoded %v, the library decoded %v", q, g, before[q])
+			}
+		}
+
+		ip("secret\n", "sr hmac set 7 sha256")
+		for _, tb := range []string{"100", "300", "254"} {
+			ip("", "-6 route add fc00:5::/64 encap seg6 mode encap segs fc00::1 hmac 7 via fe80::6 dev d0 table "+tb)
+		}
+		if _, err := ListTableRoutes(unix.AF_INET6, 300); err == nil {
+			t.Skip("the netlink library decodes a seg6 HMAC route now")
+		}
+		for _, q := range queries {
+			got, err := ListTableRoutesNoEncap(q.family, uint32(q.table))
+			if err != nil {
+				t.Fatalf("%+v: %v", q, err)
+			}
+			var rest []netlink.Route
+			hmac := 0
+			for _, r := range got {
+				if r.Dst.String() != "fc00:5::/64" {
+					rest = append(rest, r)
+					continue
+				}
+				hmac++
+				if !r.Gw.Equal(net.ParseIP("fe80::6")) || r.LinkIndex == 0 {
+					t.Errorf("%+v: the HMAC route's next hop is %v on %d, want fe80::6 on d0", q, r.Gw, r.LinkIndex)
+				}
+			}
+			want := 1
+			if q.table == unix.RT_TABLE_UNSPEC {
+				want = 3
+			}
+			if hmac != want {
+				t.Errorf("%+v: %d HMAC routes listed, want %d", q, hmac, want)
+			}
+			if g := nextHopStrings(rest); !slices.Equal(g, before[q]) {
+				t.Errorf("%+v: besides the HMAC routes decoded %v, the library decoded %v before them", q, g, before[q])
+			}
+		}
+
+		dst := net.ParseIP("fc00:5::1")
+		if _, err := netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true}); err == nil {
+			t.Error("the netlink library decodes the lookup's answer: the test shows nothing")
+		}
+		matched, err := FIBMatchNoEncap(dst)
+		if err != nil || len(matched) != 1 || !matched[0].Gw.Equal(net.ParseIP("fe80::6")) || matched[0].LinkIndex == 0 ||
+			matched[0].Dst.String() != "fc00:5::/64" {
+			t.Errorf("lookup that matches the HMAC route: %v, %v; want fc00:5::/64 via fe80::6", matched, err)
+		}
+		lib, err := netlink.RouteGetWithOptions(net.ParseIP("fc00:7::1"), &netlink.RouteGetOptions{FIBMatch: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if matched, err := FIBMatchNoEncap(net.ParseIP("fc00:7::1")); err != nil || !slices.Equal(nextHopStrings(matched), nextHopStrings(lib)) {
+			t.Errorf("lookup of a multipath route: %v, %v; the library gives %v", nextHopStrings(matched), err, nextHopStrings(lib))
+		}
+		if _, err := FIBMatchNoEncap(net.ParseIP("fc00:b::1")); !errors.Is(err, unix.ENETUNREACH) {
+			t.Errorf("lookup without a route: %v, want ENETUNREACH", err)
+		}
+	})
+}
+
+// nextHopStrings are the parts of routes decodeRoute decodes.
+func nextHopStrings(routes []netlink.Route) []string {
+	out := make([]string, 0, len(routes))
+	for _, r := range routes {
+		s := fmt.Sprintf("family %d table %d type %d proto %d scope %d tos %d flags %d dst %v src %v gw %v via %v dev %d iif %d metric %d",
+			r.Family, r.Table, r.Type, r.Protocol, r.Scope, r.Tos, r.Flags, r.Dst, r.Src, r.Gw, r.Via, r.LinkIndex, r.ILinkIndex, r.Priority)
+		for _, nh := range r.MultiPath {
+			s += fmt.Sprintf(" nexthop dev %d gw %v via %v weight %d flags %d", nh.LinkIndex, nh.Gw, nh.Via, nh.Hops, nh.Flags)
+		}
+		out = append(out, s)
+	}
+	slices.Sort(out)
+	return out
 }
