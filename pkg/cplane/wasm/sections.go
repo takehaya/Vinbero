@@ -1,0 +1,776 @@
+package wasm
+
+import (
+	"errors"
+	"fmt"
+)
+
+// MaxFunctionLocals and MaxModuleLocals bound the locals one function, and
+// all of a module's functions together, may declare.
+//
+// A function declares its locals as runs of a count and a type, so five
+// bytes can declare 2^32 locals. wazero allocates 8 bytes for each when it
+// decodes the module, and its compiler keeps state for each, on the daemon's
+// Go heap and outside any limit of its own. In the SDK examples, a function
+// built with Go declares at most 20 locals and one built with TinyGo 671; a
+// whole module declares at most about 18,400 with Go and 9,000 with TinyGo.
+const (
+	MaxFunctionLocals = 50000
+	MaxModuleLocals   = 1 << 20
+)
+
+// MaxTypeParams and MaxTypeResults bound the parameters and the results of a
+// function type.
+//
+// wazero's compiler takes time and memory that grow with the square of a
+// function's parameters, and keeps a value for every result of every call
+// it compiles, so a few bytes of code could cost far more than their size.
+// In the SDK examples a function type has at most 60 parameters (TinyGo; 9
+// with Go) and one result.
+const (
+	MaxTypeParams  = 1000
+	MaxTypeResults = 16
+)
+
+// The bounds pass reads the encodings of WebAssembly 2.0 and refuses later
+// ones: typed and non-nullable references, recursive type groups, table
+// initializers, exnref, 64-bit or shared tables and memories. wazero v1.12
+// decodes some of them under its default features, but no toolchain the SDK
+// supports emits them, and to admit them the pass would have to decode them
+// too.
+
+// sectionOrder is the position each non-custom section must take. A module
+// may hold each at most once, in this order, as wazero requires; the bounds
+// pass checks it too so that what it reads is what wazero will decode.
+var sectionOrder = map[byte]int{
+	sectionType:      1,
+	sectionImport:    2,
+	sectionFunction:  3,
+	sectionTable:     4,
+	sectionMemory:    5,
+	sectionGlobal:    6,
+	sectionExport:    7,
+	sectionStart:     8,
+	sectionElement:   9,
+	sectionDataCount: 10,
+	sectionCode:      11,
+	sectionData:      12,
+}
+
+// moduleScan is what the bounds pass carries from one section to the next.
+type moduleScan struct {
+	lastOrder int
+	locals    uint64
+	functions uint32
+	names     uint64
+}
+
+// MaxNames bounds the entries of a module's name section: function names,
+// and the functions and names of its local names. wazero keeps a structure
+// for each however short its encoding. The SDK examples built with TinyGo
+// name at most 1,310 functions; those built with Go have no name section.
+const MaxNames = 1 << 20
+
+// sectionChecks read a section's payload to the end, refusing any count or
+// length that does not fit in the bytes that follow it. The table and code
+// sections are read where they are rewritten.
+var sectionChecks = map[byte]func(*wasmReader, *moduleScan) error{
+	sectionCustom:    checkCustomSection,
+	sectionType:      checkTypeSection,
+	sectionImport:    checkImportSection,
+	sectionFunction:  checkIndexSection,
+	sectionMemory:    checkMemorySection,
+	sectionGlobal:    checkGlobalSection,
+	sectionExport:    checkExportSection,
+	sectionStart:     checkSingleIndex,
+	sectionElement:   checkElementSection,
+	sectionDataCount: checkSingleIndex,
+	sectionData:      checkDataSection,
+}
+
+// checkSectionOrder refuses an unknown section and one out of order.
+func (s *moduleScan) checkSectionOrder(id byte) error {
+	if id == sectionCustom {
+		return nil
+	}
+	order, ok := sectionOrder[id]
+	if !ok {
+		return fmt.Errorf("section id %d is not supported", id)
+	}
+	if order <= s.lastOrder {
+		return fmt.Errorf("section id %d is out of order or repeated", id)
+	}
+	s.lastOrder = order
+	return nil
+}
+
+// sectionItemLimits bound the items a section may hold. wazero keeps tens
+// to hundreds of bytes for every item however short its encoding, and does
+// more for some: it compiles an entry function for every type and declares
+// every global in every function it compiles. In the SDK examples a module
+// holds at most 98 types, 25 imports, 4,132 functions, one table, 8
+// globals, 13 exports, one element segment and 71,643 data segments.
+var sectionItemLimits = map[byte]itemLimit{
+	sectionType:     {"types", 10000},
+	sectionTable:    {"tables", 100},
+	sectionImport:   {"imports", 10000},
+	sectionFunction: {"functions", 100000},
+	sectionGlobal:   {"globals", 1000},
+	sectionExport:   {"exports", 10000},
+	sectionElement:  {"element segments", 10000},
+	sectionData:     {"data segments", 1 << 20},
+}
+
+// itemLimit names the items of a section and bounds their number.
+type itemLimit struct {
+	name  string
+	limit uint32
+}
+
+// checkItemCount refuses a section holding more items than its limit, and a
+// code section whose bodies do not match the functions declared.
+func (s *moduleScan) checkItemCount(id byte, payload []byte) error {
+	items, limited := sectionItemLimits[id]
+	if !limited && id != sectionCode {
+		return nil
+	}
+	n, err := (&wasmReader{b: payload}).u32()
+	if err != nil {
+		return fmt.Errorf("section %d: %w", id, err)
+	}
+	switch {
+	case limited && n > items.limit:
+		return fmt.Errorf("module declares %d %s, the limit is %d", n, items.name, items.limit)
+	case id == sectionFunction:
+		s.functions = n
+	case id == sectionCode && n != s.functions:
+		return fmt.Errorf("code section has %d function bodies, the function section declares %d: %w", n, s.functions, errMalformed)
+	}
+	return nil
+}
+
+// checkSection reads a section the pass does not rewrite.
+func (s *moduleScan) checkSection(id byte, payload []byte) error {
+	check, ok := sectionChecks[id]
+	if !ok {
+		return nil
+	}
+	r := &wasmReader{b: payload}
+	if err := check(r, s); err != nil {
+		return err
+	}
+	return r.expectEnd()
+}
+
+// checkCustomSection reads a custom section's name and, for the name
+// section, the counts inside it. Other custom sections are opaque bytes.
+func checkCustomSection(r *wasmReader, s *moduleScan) error {
+	name, err := r.vec()
+	if err != nil {
+		return err
+	}
+	if string(name) != "name" {
+		r.off = len(r.b)
+		return nil
+	}
+	return s.checkNameSection(r)
+}
+
+// checkNameSection reads the module, function and local name subsections
+// wazero decodes. Each must end exactly where its size says: wazero reads
+// them from the module as a whole, not from the subsection.
+func (s *moduleScan) checkNameSection(r *wasmReader) error {
+	for r.remaining() > 0 {
+		id, err := r.byte()
+		if err != nil {
+			return err
+		}
+		payload, err := r.vec()
+		if err != nil {
+			return err
+		}
+		sub := &wasmReader{b: payload}
+		switch id {
+		case 0:
+			_, err = sub.vec()
+		case 1:
+			err = s.checkNameMap(sub)
+		case 2:
+			err = s.checkIndirectNameMap(sub)
+		default:
+			sub.off = len(sub.b)
+		}
+		if err != nil {
+			return fmt.Errorf("name subsection %d: %w", id, err)
+		}
+		if err := sub.expectEnd(); err != nil {
+			return fmt.Errorf("name subsection %d: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func (s *moduleScan) checkNameMap(r *wasmReader) error {
+	// An entry is an index and a name: at least two bytes.
+	n, err := r.count(2)
+	if err != nil {
+		return err
+	}
+	if err := s.countNames(n); err != nil {
+		return err
+	}
+	for range n {
+		if _, err := r.u32(); err != nil {
+			return err
+		}
+		if _, err := r.vec(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *moduleScan) checkIndirectNameMap(r *wasmReader) error {
+	n, err := r.count(2)
+	if err != nil {
+		return err
+	}
+	if err := s.countNames(n); err != nil {
+		return err
+	}
+	for range n {
+		if _, err := r.u32(); err != nil {
+			return err
+		}
+		if err := s.checkNameMap(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// countNames adds n entries to the name section's and refuses more than
+// MaxNames.
+func (s *moduleScan) countNames(n uint32) error {
+	if s.names += uint64(n); s.names > MaxNames {
+		return fmt.Errorf("name section holds more than %d names, the limit for a module", MaxNames)
+	}
+	return nil
+}
+
+// checkTypeSection reads function types: the form byte and two vectors of
+// value types.
+func checkTypeSection(r *wasmReader, _ *moduleScan) error {
+	n, err := r.count(3)
+	if err != nil {
+		return err
+	}
+	for i := range n {
+		form, err := r.byte()
+		if err != nil {
+			return err
+		}
+		if form != 0x60 {
+			return fmt.Errorf("type %d: form 0x%02x is not supported", i, form)
+		}
+		if err := checkValueTypes(r, "parameters", MaxTypeParams); err != nil {
+			return fmt.Errorf("type %d: %w", i, err)
+		}
+		if err := checkValueTypes(r, "results", MaxTypeResults); err != nil {
+			return fmt.Errorf("type %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// checkValueTypes reads a vector of value types holding at most limit.
+func checkValueTypes(r *wasmReader, what string, limit uint32) error {
+	n, err := r.count(1)
+	if err != nil {
+		return err
+	}
+	if n > limit {
+		return fmt.Errorf("%d %s, the limit is %d", n, what, limit)
+	}
+	for range n {
+		if err := r.valueType(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Import kinds.
+const (
+	importFunc   = 0
+	importTable  = 1
+	importMemory = 2
+	importGlobal = 3
+)
+
+// checkImportSection reads imports: two names and a description.
+func checkImportSection(r *wasmReader, _ *moduleScan) error {
+	// Two empty names, a kind and an index: four bytes.
+	n, err := r.count(4)
+	if err != nil {
+		return err
+	}
+	for i := range n {
+		if err := checkImport(r); err != nil {
+			return fmt.Errorf("import %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func checkImport(r *wasmReader) error {
+	if _, err := r.vec(); err != nil {
+		return err
+	}
+	if _, err := r.vec(); err != nil {
+		return err
+	}
+	kind, err := r.byte()
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case importFunc:
+		_, err = r.u32()
+	case importTable:
+		// An imported table would not count against MaxTableEntries, and
+		// neither the host nor WASI exports one to link it to.
+		err = errors.New("module imports a table; it must define its own")
+	case importMemory:
+		err = checkMemoryLimits(r)
+	case importGlobal:
+		// wazero's compiler declares every global, imported ones too, in
+		// every function, outside the limit on globals; neither the host
+		// nor WASI exports one to link it to.
+		err = errors.New("module imports a global; it must define its own")
+	default:
+		err = fmt.Errorf("import kind 0x%02x is not supported", kind)
+	}
+	return err
+}
+
+// checkIndexSection reads a vector of indices, as the function section is.
+func checkIndexSection(r *wasmReader, _ *moduleScan) error {
+	_, err := r.indices()
+	return err
+}
+
+func checkSingleIndex(r *wasmReader, _ *moduleScan) error {
+	_, err := r.u32()
+	return err
+}
+
+func checkMemorySection(r *wasmReader, _ *moduleScan) error {
+	n, err := r.count(2)
+	if err != nil {
+		return err
+	}
+	for range n {
+		if err := checkMemoryLimits(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkMemoryLimits reads a memory's limits, refusing shared and 64-bit
+// memories. wazero decides what the values may be against the memory limit.
+func checkMemoryLimits(r *wasmReader) error {
+	flag, err := r.byte()
+	if err != nil {
+		return err
+	}
+	if flag != limitsMinOnly && flag != limitsMinMax {
+		return fmt.Errorf("memory limits flag 0x%02x is not supported", flag)
+	}
+	if _, err := r.u32(); err != nil {
+		return err
+	}
+	if flag&limitsMinMax != 0 {
+		_, err = r.u32()
+	}
+	return err
+}
+
+func checkGlobalType(r *wasmReader) error {
+	if err := r.valueType(); err != nil {
+		return err
+	}
+	_, err := r.byte()
+	return err
+}
+
+func checkGlobalSection(r *wasmReader, _ *moduleScan) error {
+	// A type, a mutability and an expression of at least its end: three
+	// bytes.
+	n, err := r.count(3)
+	if err != nil {
+		return err
+	}
+	for i := range n {
+		if err := checkGlobalType(r); err != nil {
+			return fmt.Errorf("global %d: %w", i, err)
+		}
+		if err := r.constExpr(); err != nil {
+			return fmt.Errorf("global %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func checkExportSection(r *wasmReader, _ *moduleScan) error {
+	// An empty name, a kind and an index: three bytes.
+	n, err := r.count(3)
+	if err != nil {
+		return err
+	}
+	for range n {
+		if _, err := r.vec(); err != nil {
+			return err
+		}
+		if _, err := r.byte(); err != nil {
+			return err
+		}
+		if _, err := r.u32(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Parts of an element segment, by the segment's flags (0 to 7).
+const (
+	elemPassiveOrDeclared = 1 << 0
+	elemTableIndex        = 1 << 1
+	elemExpressions       = 1 << 2
+)
+
+// checkElementSection reads the element segments, which may hold at most
+// MaxTableEntries entries together. wazero keeps a constant expression with
+// a slice of its own for every entry, even one written in a single byte,
+// for as long as the module is compiled; no table could hold more entries
+// at once.
+func checkElementSection(r *wasmReader, _ *moduleScan) error {
+	// Flags, and an expression or a kind, and an empty vector: three bytes.
+	n, err := r.count(3)
+	if err != nil {
+		return err
+	}
+	var entries uint64
+	for i := range n {
+		e, err := checkElementSegment(r)
+		if err != nil {
+			return fmt.Errorf("element segment %d: %w", i, err)
+		}
+		if entries += uint64(e); entries > MaxTableEntries {
+			return fmt.Errorf("element segments hold more than %d entries, the limit for a module", MaxTableEntries)
+		}
+	}
+	return nil
+}
+
+// checkElementSegment reads one segment in any of the eight encodings. Bit 0
+// marks a passive or declared segment, bit 1 an explicit table index (or,
+// with bit 0, a declared one), and bit 2 initializers given as expressions
+// rather than function indices. It returns how many entries the segment
+// holds.
+func checkElementSegment(r *wasmReader) (uint32, error) {
+	flags, err := r.u32()
+	if err != nil {
+		return 0, err
+	}
+	if flags > 7 {
+		return 0, fmt.Errorf("flags %d are not supported", flags)
+	}
+	active := flags&elemPassiveOrDeclared == 0
+	if active && flags&elemTableIndex != 0 {
+		if _, err := r.u32(); err != nil {
+			return 0, err
+		}
+	}
+	if active {
+		if err := r.constExpr(); err != nil {
+			return 0, err
+		}
+	}
+	// Every form but 0 and 4 names the element kind or reference type.
+	if flags&(elemPassiveOrDeclared|elemTableIndex) != 0 {
+		if err := r.elementKind(flags&elemExpressions != 0); err != nil {
+			return 0, err
+		}
+	}
+	if flags&elemExpressions == 0 {
+		return r.indices()
+	}
+	return r.constExprs()
+}
+
+// elementKind reads the byte that types a segment: the element kind 0x00
+// (funcref) before function indices, a one-byte reference type before
+// expressions.
+func (r *wasmReader) elementKind(expressions bool) error {
+	b, err := r.byte()
+	if err != nil {
+		return err
+	}
+	if expressions && (b == refTypeFuncref || b == refTypeExternref) {
+		return nil
+	}
+	if !expressions && b == 0x00 {
+		return nil
+	}
+	return fmt.Errorf("element type 0x%02x is not supported", b)
+}
+
+// Data segment forms.
+const (
+	dataActive          = 0
+	dataPassive         = 1
+	dataActiveWithIndex = 2
+)
+
+func checkDataSection(r *wasmReader, _ *moduleScan) error {
+	// Flags and an empty vector: two bytes.
+	n, err := r.count(2)
+	if err != nil {
+		return err
+	}
+	for i := range n {
+		if err := checkDataSegment(r); err != nil {
+			return fmt.Errorf("data segment %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func checkDataSegment(r *wasmReader) error {
+	flags, err := r.u32()
+	if err != nil {
+		return err
+	}
+	switch flags {
+	case dataActive:
+		err = r.constExpr()
+	case dataPassive:
+	case dataActiveWithIndex:
+		if _, err = r.u32(); err == nil {
+			err = r.constExpr()
+		}
+	default:
+		err = fmt.Errorf("flags %d are not supported", flags)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = r.vec()
+	return err
+}
+
+// checkLocals reads a function body's local declarations and adds them to
+// the module's total.
+func (s *moduleScan) checkLocals(r *wasmReader) error {
+	// A run is a count and a type: two bytes.
+	runs, err := r.count(2)
+	if err != nil {
+		return err
+	}
+	var locals uint64
+	for range runs {
+		n, err := r.u32()
+		if err != nil {
+			return err
+		}
+		if err := r.valueType(); err != nil {
+			return err
+		}
+		locals += uint64(n)
+		if locals > MaxFunctionLocals {
+			return fmt.Errorf("declares more than %d locals, the limit for a function", MaxFunctionLocals)
+		}
+	}
+	s.locals += locals
+	if s.locals > MaxModuleLocals {
+		return fmt.Errorf("functions declare more than %d locals, the limit for a module", MaxModuleLocals)
+	}
+	return nil
+}
+
+// checkCodeSection reads every function body's locals. The instructions
+// after them are wazero's to validate.
+func (s *moduleScan) checkCodeSection(r *wasmReader) error {
+	// A body is its size, its local runs and an end: three bytes.
+	n, err := r.count(3)
+	if err != nil {
+		return err
+	}
+	for i := range n {
+		body, err := r.vec()
+		if err != nil {
+			return fmt.Errorf("function body %d: %w", i, err)
+		}
+		if err := s.checkLocals(&wasmReader{b: body}); err != nil {
+			return fmt.Errorf("function body %d: %w", i, err)
+		}
+	}
+	return r.expectEnd()
+}
+
+// Value types of WebAssembly 2.0.
+var valueTypes = [256]bool{
+	0x7f: true, // i32
+	0x7e: true, // i64
+	0x7d: true, // f32
+	0x7c: true, // f64
+	0x7b: true, // v128
+	0x70: true, // funcref
+	0x6f: true, // externref
+}
+
+// valueType reads one value type, refusing the reference forms that take
+// more than one byte.
+func (r *wasmReader) valueType() error {
+	b, err := r.byte()
+	if err != nil {
+		return err
+	}
+	if !valueTypes[b] {
+		return fmt.Errorf("value type 0x%02x is not supported", b)
+	}
+	return nil
+}
+
+// indices reads a vector of LEB128 indices and returns its length.
+func (r *wasmReader) indices() (uint32, error) {
+	n, err := r.count(1)
+	if err != nil {
+		return 0, err
+	}
+	for range n {
+		if _, err := r.u32(); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
+// constExprs reads a vector of constant expressions and returns its length.
+func (r *wasmReader) constExprs() (uint32, error) {
+	n, err := r.count(1)
+	if err != nil {
+		return 0, err
+	}
+	for range n {
+		if err := r.constExpr(); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
+// constExpr reads a constant expression up to its end, accepting the
+// instructions WebAssembly 2.0 allows in one.
+func (r *wasmReader) constExpr() error {
+	for {
+		op, err := r.byte()
+		if err != nil {
+			return err
+		}
+		if op == opEnd {
+			return nil
+		}
+		if err := r.constImmediate(op); err != nil {
+			return err
+		}
+	}
+}
+
+// Opcodes the bounds pass reads.
+const (
+	opEnd       = 0x0b
+	opGlobalGet = 0x23
+	opI32Const  = 0x41
+	opI64Const  = 0x42
+	opF32Const  = 0x43
+	opF64Const  = 0x44
+	opRefNull   = 0xd0
+	opRefFunc   = 0xd2
+	opPrefixVec = 0xfd
+	vecV128Cons = 12
+)
+
+func (r *wasmReader) constImmediate(op byte) error {
+	var err error
+	switch op {
+	case opI32Const:
+		err = r.skipSigned(5)
+	case opI64Const:
+		err = r.skipSigned(10)
+	case opF32Const:
+		_, err = r.take(4)
+	case opF64Const:
+		_, err = r.take(8)
+	case opGlobalGet, opRefFunc:
+		_, err = r.u32()
+	case opRefNull:
+		err = r.refType()
+	case opPrefixVec:
+		err = r.v128Const()
+	default:
+		err = fmt.Errorf("instruction 0x%02x is not allowed in a constant expression", op)
+	}
+	return err
+}
+
+// v128Const reads v128.const after its prefix. wazero reads the sub-opcode
+// of a constant expression as one byte.
+func (r *wasmReader) v128Const() error {
+	sub, err := r.byte()
+	if err != nil {
+		return err
+	}
+	if sub != vecV128Cons {
+		return fmt.Errorf("instruction 0xfd %d is not allowed in a constant expression", sub)
+	}
+	_, err = r.take(16)
+	return err
+}
+
+// skipSigned skips a signed LEB128 value of at most maxBytes bytes.
+func (r *wasmReader) skipSigned(maxBytes int) error {
+	for range maxBytes {
+		b, err := r.byte()
+		if err != nil {
+			return err
+		}
+		if b&0x80 == 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("integer longer than %d bytes at offset %d: %w", maxBytes, r.off, errMalformed)
+}
+
+// expectEnd refuses bytes left over after a section or subsection.
+func (r *wasmReader) expectEnd() error {
+	if r.remaining() != 0 {
+		return fmt.Errorf("%d trailing bytes: %w", r.remaining(), errMalformed)
+	}
+	return nil
+}
+
+// refType reads a one-byte reference type. The typed references that follow
+// it with a heap type are refused.
+func (r *wasmReader) refType() error {
+	b, err := r.byte()
+	if err != nil {
+		return err
+	}
+	if b != refTypeFuncref && b != refTypeExternref {
+		return fmt.Errorf("reference type 0x%02x is not supported", b)
+	}
+	return nil
+}

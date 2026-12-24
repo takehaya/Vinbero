@@ -75,9 +75,10 @@ func boundModule(bin []byte) ([]byte, error) {
 	out := make([]byte, 0, len(bin)+16)
 	out = append(out, wasmHeader...)
 	r := &wasmReader{b: bin, off: len(wasmHeader)}
+	scan := &moduleScan{}
 	for r.remaining() > 0 {
 		var err error
-		if out, err = boundSection(r, out); err != nil {
+		if out, err = scan.boundSection(r, out); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrAdmission, err)
 		}
 	}
@@ -86,7 +87,7 @@ func boundModule(bin []byte) ([]byte, error) {
 
 // boundSection reads one section and appends it, rewritten if it needs to
 // be, to out.
-func boundSection(r *wasmReader, out []byte) ([]byte, error) {
+func (s *moduleScan) boundSection(r *wasmReader, out []byte) ([]byte, error) {
 	start := r.off
 	id, err := r.byte()
 	if err != nil {
@@ -96,7 +97,23 @@ func boundSection(r *wasmReader, out []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("section %d: %w", id, err)
 	}
-	if id != sectionTable {
+	if err := s.checkSectionOrder(id); err != nil {
+		return nil, err
+	}
+	if err := s.checkItemCount(id, payload); err != nil {
+		return nil, err
+	}
+	switch id {
+	case sectionTable:
+	case sectionCode:
+		if err := s.checkCodeSection(&wasmReader{b: payload}); err != nil {
+			return nil, fmt.Errorf("code section: %w", err)
+		}
+		return append(out, r.b[start:r.off]...), nil
+	default:
+		if err := s.checkSection(id, payload); err != nil {
+			return nil, fmt.Errorf("section %d: %w", id, err)
+		}
 		return append(out, r.b[start:r.off]...), nil
 	}
 	tables, err := boundTables(payload)

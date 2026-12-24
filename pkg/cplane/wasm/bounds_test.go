@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/tetratelabs/wazero"
 )
 
 // A table is allocated on the daemon's Go heap at its declared size when
@@ -129,5 +132,342 @@ func TestTablesOverTheLimitTogetherAreRefused(t *testing.T) {
 	}
 	if _, err := boundTables(section); err == nil {
 		t.Fatal("tables over the limit together were accepted")
+	}
+}
+
+// wasmModule assembles a binary from sections.
+func wasmModule(sections ...[]byte) []byte {
+	out := append([]byte(nil), wasmHeader...)
+	for _, s := range sections {
+		out = append(out, s...)
+	}
+	return out
+}
+
+// wasmSection frames a payload as a section.
+func wasmSection(id byte, payload ...byte) []byte {
+	out := appendU32([]byte{id}, uint32(len(payload)))
+	return append(out, payload...)
+}
+
+func instantiateBytes(t *testing.T, bin []byte) error {
+	t.Helper()
+	inst, err := Instantiate(context.Background(), Config{Name: "declared", Module: bin, Ops: &recordingOps{}})
+	if err == nil {
+		_ = inst.Close(context.Background())
+	}
+	return err
+}
+
+// wazero allocates a vector by the length a module declares before it reads
+// the items, and a buffer by the size a section or name declares before it
+// reads the bytes. A few bytes could have the daemon allocate gigabytes. A
+// module that declares more than it holds is refused before wazero sees it,
+// and refusing it allocates next to nothing.
+func TestDeclaredSizesPastTheModuleAreRefused(t *testing.T) {
+	const big = 1 << 26 // 64 MiB as bytes; more as wazero's structs.
+	u32 := func(v uint32) []byte { return appendU32(nil, v) }
+	// Each module is refused by the check of the count or size it declares:
+	// "items declared" for a vector, "bytes declared" for a byte length.
+	tests := []struct {
+		name, want string
+		bin        []byte
+	}{
+		{"function count", "items declared at offset", wasmModule(wasmSection(sectionFunction, u32(sectionItemLimits[sectionFunction].limit)...))},
+		{"custom section size", "bytes declared at offset", append(append(wasmHeader[:8:8], sectionCustom), append(u32(big), 1, 'x')...)},
+		{"import name", "bytes declared at offset", wasmModule(wasmSection(sectionImport, append(u32(1), u32(big)...)...))},
+		{"element indices", "items declared at offset", wasmModule(wasmSection(sectionElement,
+			append([]byte{1, 0, opI32Const, 0, opEnd}, u32(big>>5)...)...))},
+		{"data bytes", "bytes declared at offset", wasmModule(wasmSection(sectionData, append([]byte{1, dataPassive}, u32(big)...)...))},
+		{"function names", "items declared at offset", wasmModule(wasmSection(sectionCustom,
+			append(append([]byte{4, 'n', 'a', 'm', 'e', 1}, u32(uint32(len(u32(big/24))))...), u32(big/24)...)...))},
+		{"type parameters", "items declared at offset", wasmModule(wasmSection(sectionType, append([]byte{1, 0x60}, u32(big)...)...))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			err := instantiateBytes(t, tt.bin)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, ErrAdmission) {
+				t.Fatalf("error = %v, want ErrAdmission", err)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error %q is not the bounds check's (%s)", err, tt.want)
+			}
+			if grew := after.TotalAlloc - before.TotalAlloc; grew > 16<<20 {
+				t.Fatalf("refusing the module allocated %d bytes", grew)
+			}
+		})
+	}
+}
+
+// codeWithLocals is a module of functions with no parameters, one for each
+// count, declaring that many i32 locals.
+func codeWithLocals(locals ...uint32) []byte {
+	types := wasmSection(sectionType, 1, 0x60, 0, 0)
+	funcs := appendU32(nil, uint32(len(locals)))
+	code := appendU32(nil, uint32(len(locals)))
+	for _, n := range locals {
+		funcs = append(funcs, 0)
+		body := appendU32([]byte{1}, n)
+		body = append(body, 0x7f, opEnd)
+		code = appendU32(code, uint32(len(body)))
+		code = append(code, body...)
+	}
+	return wasmModule(types, wasmSection(sectionFunction, funcs...), wasmSection(sectionCode, code...))
+}
+
+// codeWithRuns is a module of one function with no parameters whose locals
+// come in runs of the given lengths, alternately i32 and i64.
+func codeWithRuns(runs ...uint32) []byte {
+	types := wasmSection(sectionType, 1, 0x60, 0, 0)
+	body := appendU32(nil, uint32(len(runs)))
+	for i, n := range runs {
+		body = appendU32(body, n)
+		body = append(body, 0x7f-byte(i%2))
+	}
+	body = append(body, opEnd)
+	code := appendU32([]byte{1}, uint32(len(body)))
+	code = append(code, body...)
+	return wasmModule(types, wasmSection(sectionFunction, 1, 0), wasmSection(sectionCode, code...))
+}
+
+// moduleLocals declares MaxModuleLocals+extra locals over functions of at
+// most MaxFunctionLocals each.
+func moduleLocals(extra int) []byte {
+	var locals []uint32
+	left := MaxModuleLocals + extra
+	for left > 0 {
+		n := min(left, MaxFunctionLocals)
+		locals = append(locals, uint32(n))
+		left -= n
+	}
+	return codeWithLocals(locals...)
+}
+
+// Five bytes declare up to 2^32 locals, each 8 bytes of wazero's decoded
+// module and state in its compiler. One function may declare at most
+// MaxFunctionLocals and the module at most MaxModuleLocals.
+func TestTooManyLocalsAreRefused(t *testing.T) {
+	tests := []struct {
+		name  string
+		bin   []byte
+		limit int
+	}{
+		{"one function", codeWithLocals(MaxFunctionLocals + 1), MaxFunctionLocals},
+		{"runs in one function", codeWithRuns(MaxFunctionLocals/2, MaxFunctionLocals/2+1), MaxFunctionLocals},
+		{"module", moduleLocals(1), MaxModuleLocals},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := instantiateBytes(t, tt.bin)
+			if !errors.Is(err, ErrAdmission) {
+				t.Fatalf("error = %v, want ErrAdmission", err)
+			}
+			if want := fmt.Sprintf("%d locals", tt.limit); !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q does not name the limit (%s)", err, want)
+			}
+		})
+	}
+	for name, bin := range map[string][]byte{
+		"one function":         codeWithLocals(MaxFunctionLocals),
+		"runs in one function": codeWithRuns(MaxFunctionLocals/2, MaxFunctionLocals/2),
+		"module":               moduleLocals(0),
+	} {
+		if _, err := boundModule(bin); err != nil {
+			t.Errorf("%s: locals at the limit were refused: %v", name, err)
+		}
+	}
+}
+
+// funcType is a module with one function type of the given number of i32
+// parameters and results.
+func funcType(params, results uint32) []byte {
+	ty := []byte{1, 0x60}
+	for _, n := range []uint32{params, results} {
+		ty = appendU32(ty, n)
+		for range n {
+			ty = append(ty, 0x7f)
+		}
+	}
+	return wasmModule(wasmSection(sectionType, ty...))
+}
+
+// wazero's compiler costs grow with the square of a function's parameters
+// and with the results of every call, so function types are limited.
+func TestLargeFunctionTypesAreRefused(t *testing.T) {
+	tests := map[string]struct {
+		bin  []byte
+		want string
+	}{
+		"parameters": {funcType(MaxTypeParams+1, 0), fmt.Sprintf("%d parameters, the limit is %d", MaxTypeParams+1, MaxTypeParams)},
+		"results":    {funcType(0, MaxTypeResults+1), fmt.Sprintf("%d results, the limit is %d", MaxTypeResults+1, MaxTypeResults)},
+	}
+	for name, tt := range tests {
+		if _, err := boundModule(tt.bin); !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: error = %v, want an admission error with %q", name, err, tt.want)
+		}
+	}
+	if _, err := boundModule(funcType(MaxTypeParams, MaxTypeResults)); err != nil {
+		t.Errorf("a type at the limits was refused: %v", err)
+	}
+}
+
+// Encodings newer than WebAssembly 2.0 are refused by the bounds pass,
+// which does not decode them.
+func TestNewerEncodingsAreRefused(t *testing.T) {
+	tests := map[string][]byte{
+		"shared memory":  wasmModule(wasmSection(sectionMemory, 1, 0x03, 1, 1)),
+		"64-bit memory":  wasmModule(wasmSection(sectionMemory, 1, 0x04, 1)),
+		"typed table":    wasmModule(wasmSection(sectionTable, 1, 0x63, refTypeFuncref, limitsMinOnly, 1)),
+		"recursive type": wasmModule(wasmSection(sectionType, 1, 0x4e, 1, 0x60, 0, 0)),
+		// ref.null of an abstract heap type outside 2.0's two reference types
+		"typed null": wasmModule(wasmSection(sectionGlobal, 1, refTypeFuncref, 0, opRefNull, 0x73, opEnd)),
+	}
+	for name, bin := range tests {
+		if _, err := boundModule(bin); !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), "not supported") {
+			t.Errorf("%s: error = %v, want an admission error naming what is not supported", name, err)
+		}
+	}
+}
+
+// Every element segment form of WebAssembly 2.0 passes the bounds pass and
+// still compiles: index vectors and expression vectors, active, passive and
+// declarative, funcref and externref.
+func TestElementSegmentFormsAreAccepted(t *testing.T) {
+	refFunc := []byte{opRefFunc, 0, opEnd}
+	nullFunc := []byte{opRefNull, refTypeFuncref, opEnd}
+	nullExtern := []byte{opRefNull, refTypeExternref, opEnd}
+	offset := []byte{opI32Const, 0, opEnd}
+	segs := [][]byte{
+		append(append([]byte{0}, offset...), 1, 0), // active, table 0, indices
+		{1, 0, 1, 0}, // passive, indices
+		append(append([]byte{2, 0}, offset...), 0, 1, 0), // active, explicit table, indices
+		{3, 0, 1, 0}, // declarative, indices
+		append(append(append(append([]byte{4}, offset...), 2), refFunc...), nullFunc...),    // active, expressions
+		append([]byte{5, refTypeFuncref, 1}, refFunc...),                                    // passive, expressions
+		append(append(append([]byte{6, 1}, offset...), refTypeExternref, 1), nullExtern...), // externref table 1
+		append([]byte{7, refTypeFuncref, 1}, refFunc...),                                    // declarative, expressions
+	}
+	elems := []byte{byte(len(segs))}
+	for _, seg := range segs {
+		elems = append(elems, seg...)
+	}
+	bin := wasmModule(
+		wasmSection(sectionType, 1, 0x60, 0, 0),
+		wasmSection(sectionFunction, 1, 0),
+		wasmSection(sectionTable, 2, refTypeFuncref, limitsMinOnly, 4, refTypeExternref, limitsMinOnly, 4),
+		wasmSection(sectionElement, elems...),
+		wasmSection(sectionCode, 1, 2, 0, opEnd),
+	)
+	bounded, err := boundModule(bin)
+	if err != nil {
+		t.Fatalf("boundModule: %v", err)
+	}
+	ctx := context.Background()
+	rt := wazero.NewRuntime(ctx)
+	defer func() { _ = rt.Close(ctx) }()
+	if _, err := rt.CompileModule(ctx, bounded); err != nil {
+		t.Fatalf("the bounded module does not compile: %v", err)
+	}
+}
+
+// declaredElements is a module of declared element segments, one for each
+// count, of that many one-byte function indices.
+func declaredElements(counts ...uint32) []byte {
+	elems := appendU32(nil, uint32(len(counts)))
+	for _, n := range counts {
+		elems = appendU32(append(elems, 3, 0), n)
+		elems = append(elems, make([]byte, n)...)
+	}
+	return wasmModule(
+		wasmSection(sectionType, 1, 0x60, 0, 0),
+		wasmSection(sectionFunction, 1, 0),
+		wasmSection(sectionElement, elems...),
+		wasmSection(sectionCode, 1, 2, 0, opEnd),
+	)
+}
+
+// wazero keeps a constant expression for every element entry, even one
+// written in one byte, so element segments may hold MaxTableEntries entries
+// together.
+func TestTooManyElementsAreRefused(t *testing.T) {
+	_, err := boundModule(declaredElements(MaxTableEntries/2, MaxTableEntries/2+1))
+	if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), fmt.Sprintf("more than %d entries", MaxTableEntries)) {
+		t.Fatalf("error = %v, want an admission error naming the limit", err)
+	}
+	if _, err := boundModule(declaredElements(MaxTableEntries/2, MaxTableEntries/2)); err != nil {
+		t.Fatalf("elements at the limit were refused: %v", err)
+	}
+}
+
+// wazero keeps a structure for every item of a section however short its
+// encoding, so each section may hold a limited number of items.
+func TestTooManySectionItemsAreRefused(t *testing.T) {
+	for id, items := range sectionItemLimits {
+		_, err := boundModule(wasmModule(wasmSection(id, appendU32(nil, items.limit+1)...)))
+		want := fmt.Sprintf("declares %d %s, the limit is %d", items.limit+1, items.name, items.limit)
+		if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), want) {
+			t.Errorf("section %d: error = %v, want an admission error with %q", id, err, want)
+		}
+	}
+	// 349,525 types of three bytes each fit in a megabyte.
+	types := appendU32(nil, 349525)
+	for range 349525 {
+		types = append(types, 0x60, 0, 0)
+	}
+	if _, err := boundModule(wasmModule(wasmSection(sectionType, types...))); !errors.Is(err, ErrAdmission) {
+		t.Errorf("a megabyte of types: error = %v, want ErrAdmission", err)
+	}
+	// A code section must hold a body for every function and no more.
+	code := wasmModule(wasmSection(sectionCode, 1, 2, 0, opEnd))
+	if _, err := boundModule(code); !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), "1 function bodies, the function section declares 0") {
+		t.Errorf("bodies without functions: error = %v", err)
+	}
+}
+
+// nameSection is a module whose name section holds function names in two
+// subsections of the given sizes, each name empty.
+func nameSection(counts ...uint32) []byte {
+	payload := append([]byte{4}, "name"...)
+	for _, n := range counts {
+		sub := appendU32(nil, n)
+		sub = append(sub, make([]byte, 2*int(n))...) // index 0, empty name
+		payload = appendU32(append(payload, 1), uint32(len(sub)))
+		payload = append(payload, sub...)
+	}
+	return wasmModule(wasmSection(sectionCustom, payload...))
+}
+
+// wazero keeps a structure for every entry of the name section, so it may
+// hold MaxNames together.
+func TestTooManyNamesAreRefused(t *testing.T) {
+	_, err := boundModule(nameSection(MaxNames/2, MaxNames/2+1))
+	if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), fmt.Sprintf("more than %d names", MaxNames)) {
+		t.Fatalf("error = %v, want an admission error naming the limit", err)
+	}
+	if _, err := boundModule(nameSection(MaxNames/2, MaxNames/2)); err != nil {
+		t.Fatalf("names at the limit were refused: %v", err)
+	}
+}
+
+// An imported table would escape MaxTableEntries, and an imported global
+// the limit on globals; nothing exports either to link it to, so they are
+// refused as a bad module rather than failing to link.
+func TestImportedTablesAndGlobalsAreRefused(t *testing.T) {
+	tests := map[string][]byte{
+		"a table":  {importTable, refTypeFuncref, limitsMinOnly, 1},
+		"a global": {importGlobal, 0x7f, 0},
+	}
+	for what, desc := range tests {
+		imp := []byte{1, 7}
+		imp = append(imp, "vinbero"...)
+		imp = append(append(imp, 1, 'x'), desc...)
+		_, err := boundModule(wasmModule(wasmSection(sectionImport, imp...)))
+		if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), "imports "+what) {
+			t.Errorf("%s: error = %v, want an admission error about the import", what, err)
+		}
 	}
 }

@@ -305,6 +305,27 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 
 WebAssembly の table は linear memory ではなく、`max_memory_pages` の対象外です。wazero は table を daemon の Go heap に 1 entry 8 byte で持つので、host は設定の無い固定の上限で別に抑えます。1 つの plugin の table は全部合わせて 1,048,576 entry (8 MiB。`table.grow` で table を伸ばすときは Go が余分の容量を持つことがあります) までです。table の初期の大きさの合計がそれを超える module は登録の時点で拒否し、error に上限を書きます。上限から初期の大きさの合計を引いた残りは伸ばせる分で、table の順に配ります。各 table の最大値は、初期の大きさに前の table が残した伸ばせる分を足した値で、table が宣言した最大値のほうが小さければその値です。最大値を超える `table.grow` は失敗して guest に -1 を返します。linear memory と同じく上限は instance ごとなので、登録し直す間は古い instance と新しい instance で一時的に 2 倍まで持ちえます。SDK の例を Go で build した module は 6,400 から 8,300 entry ほどの table を 1 つ、TinyGo で build した module は数百 entry の table を 1 つ使います。
 
+host は module が宣言するほかのものも compile の前に読みます。section、名前、関数や element や data の vector の長さや数が module 自身の byte に収まらない module は拒否します。wazero はそれを確かめる前に確保するからです。wazero は module が宣言する項目ごとに、encoding がどれだけ短くても構造体を持ち、項目によってはそれ以上のことをします。local は 5 byte で 2^32 個を宣言でき、compiler は関数の引数の数の 2 乗に沿って時間と memory を使い、call のたびに戻り値 1 つにつき値を 1 つ持ち、型ごとに入口の関数を compile し、global をすべての関数で宣言します。そこで host は、宣言が次の固定の上限を超える module を拒否し、error に上限を書きます。上限に設定はありません。
+
+| module が宣言するもの | 上限 | SDK の例での最大 |
+|---|---|---|
+| 関数 1 つの local | 50,000 | 671 (TinyGo。Go では 20) |
+| 全関数の local | 1,048,576 | 18,400 ほど |
+| 関数の型の引数 | 1,000 | 60 (TinyGo。Go では 9) |
+| 関数の型の戻り値 | 16 | 1 |
+| 型 | 10,000 | 98 |
+| import | 10,000 | 25 |
+| 関数 | 100,000 | 4,132 |
+| table | 100 | 1 |
+| global | 1,000 | 8 |
+| export | 10,000 | 13 |
+| element segment | 10,000 | 1 |
+| 全 element segment の entry | 1,048,576 | table の大きさより少ない |
+| data segment | 1,048,576 | 71,643 |
+| name section の entry | 1,048,576 | 1,310 (TinyGo。Go は書かない) |
+
+これで wazero が module のために確保して持ち続ける量は、宣言された数ではなく module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の大きさの何倍にもなりえます。compile には module の大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式) は拒否します。対応する toolchain はどれもそれを出力しません。table や global を import する module も拒否します。host も WASI もそれを提供しないからです。
+
 上限の目安として、MUP の合成 controller (`sdk/examples/cplane-route-composition`) で session (ST1) の数ごとに測った linear memory の大きさ (replay と 200 回の更新の後、複数回の最大) を示します。
 
 | session | Go 1.27.3 で build | Go 1.25.5 で build |

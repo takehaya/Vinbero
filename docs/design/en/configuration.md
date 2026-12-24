@@ -305,6 +305,27 @@ The memory a WASM plugin uses appears in the `MEM_PAGES` column of `vinbero plug
 
 WebAssembly tables are not linear memory and are not counted against `max_memory_pages`. wazero keeps them on the daemon's Go heap at 8 bytes per entry, so the host bounds them separately with a fixed limit that has no setting: all of a plugin's tables together hold at most 1,048,576 entries (8 MiB, plus the spare capacity Go may keep when `table.grow` extends a table). A module whose tables declare initial sizes larger than that in total is refused at registration with an error that names the limit. What is left of the limit after the initial sizes is room to grow, handed out in table order: every table is given a maximum of its initial size plus the room the tables before it left, or the maximum it declared if that is lower. `table.grow` past a table's maximum fails and returns -1 to the guest. As with linear memory, the limit applies to each instance, so while a plugin is registered again its old and new instances can hold up to twice as much for a moment. Modules built with Go use one table of about 6,400 to 8,300 entries for the SDK examples, and modules built with TinyGo one of a few hundred.
 
+The host reads the rest of what a module declares before compiling it as well. A module whose lengths and counts (of a section, a name, a vector of functions or of element or data entries) do not fit in its own bytes is refused, because wazero would allocate them before finding out. wazero also keeps a structure for every item a module declares, however short its encoding, and does more for some: five bytes can declare 2^32 locals, its compiler takes time and memory that grow with the square of a function's parameters, keeps a value for every result of every call, compiles an entry function for every type and declares every global in every function. So the host refuses a module that declares more than the following fixed limits, which have no setting, and the error names the limit.
+
+| What a module declares | Limit | Most in the SDK examples |
+|---|---|---|
+| Locals of one function | 50,000 | 671 (TinyGo; 20 with Go) |
+| Locals of all functions | 1,048,576 | about 18,400 |
+| Parameters of a function type | 1,000 | 60 (TinyGo; 9 with Go) |
+| Results of a function type | 16 | 1 |
+| Types | 10,000 | 98 |
+| Imports | 10,000 | 25 |
+| Functions | 100,000 | 4,132 |
+| Tables | 100 | 1 |
+| Globals | 1,000 | 8 |
+| Exports | 10,000 | 13 |
+| Element segments | 10,000 | 1 |
+| Entries of all element segments | 1,048,576 | fewer than the table |
+| Data segments | 1,048,576 | 71,643 |
+| Entries of the name section | 1,048,576 | 1,310 (TinyGo; Go writes none) |
+
+What wazero allocates and keeps for a module then grows in proportion to its size, which `max_module_bytes` limits, rather than with the numbers it declares, although it can still be many times that size. Compiling it takes many times its size in memory and time, and `call_timeout_ms` does not cover that. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
+
 As a guide for the limit, the table below shows the linear memory size measured for the MUP composition controller (`sdk/examples/cplane-route-composition`) per number of sessions (ST1), after replay and 200 updates, taking the maximum over several runs.
 
 | session | Built with Go 1.27.3 | Built with Go 1.25.5 |
