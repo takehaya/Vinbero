@@ -22,14 +22,40 @@ import (
 // starts again, prunes every table, so an event missed while it was not
 // subscribed is caught too.
 //
-// Each of these prunes runs a second time a settle delay later. The kernel sends
-// the event before it removes the routes, and an IPv4 dump does not wait for
-// it on recent kernels; and an RTM_NEWROUTE sent before the event can still
-// be on its way on the route subscription when the event is handled, and add
-// back a prefix whose route the event removed.
+// Each of these prunes runs a second time one to two settle delays later.
+// The kernel sends the event before it removes the routes, and an IPv4 dump
+// does not wait for it on recent kernels; and an RTM_NEWROUTE sent before
+// the event can still be on its way on the route subscription when the event
+// is handled, and add back a prefix whose route the event removed. As a last
+// resort for an RTM_NEWROUTE that comes later still, every table is pruned
+// at a fixed interval as well.
 
-// defaultSettleDelay is the wait before the second prune of an event.
-const defaultSettleDelay = time.Second
+const (
+	// defaultSettleDelay is the least wait before the second prune of an
+	// event.
+	defaultSettleDelay = time.Second
+	// defaultPruneEvery is the interval of the prune of every table.
+	defaultPruneEvery = time.Minute
+)
+
+// pruneSet are the links of pending prunes, or all of them.
+type pruneSet struct {
+	links map[int]struct{}
+	all   bool
+}
+
+func (s *pruneSet) add(ifindex int) {
+	if ifindex <= 0 || s.all || len(s.links) >= maxPendingLinks {
+		s.all, s.links = true, nil
+		return
+	}
+	if s.links == nil {
+		s.links = make(map[int]struct{})
+	}
+	s.links[ifindex] = struct{}{}
+}
+
+func (s pruneSet) empty() bool { return !s.all && len(s.links) == 0 }
 
 // nexthopUpdate is a nexthop object deletion.
 type nexthopUpdate struct{}
@@ -53,6 +79,9 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 		close(quit)
 	}()
 	var wg sync.WaitGroup
+	if w.pruneEvery > 0 {
+		wg.Go(func() { w.pruneEveryInterval(quit) })
+	}
 	if sub := w.linkSubscribe; sub != nil {
 		wg.Go(func() {
 			followPrunes(w, quit, w.linkSt, func(ch chan<- netlink.LinkUpdate, done <-chan struct{}) error {
@@ -75,6 +104,21 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 		})
 	}
 	wg.Wait()
+}
+
+// pruneEveryInterval prunes every table each w.pruneEvery until quit is
+// closed.
+func (w *RouteWatcher) pruneEveryInterval(quit <-chan struct{}) {
+	t := time.NewTicker(w.pruneEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-quit:
+			return
+		case <-t.C:
+			w.kickPruneAll()
+		}
+	}
 }
 
 // followPrunes keeps one subscription open until quit is closed, handing
@@ -127,9 +171,11 @@ func forwardUpdates[U any](quit <-chan struct{}, updates <-chan U, onUpdate func
 	}
 }
 
-// onLinkUpdate prunes the tables with routes through a link that is deleted
-// or down: the kernel drops a link's IPv4 routes when it is set down, and
-// the static ones do not come back when it is set up again. A port leaving a
+// onLinkUpdate prunes the tables with routes through a link that is
+// deleted, down, or without carrier: the kernel drops a link's IPv4 routes
+// when it is set down, and the static ones do not come back when it is set
+// up again; and it deletes the nexthop objects of a link that loses carrier,
+// with the routes that use them, without an RTM_DELNEXTHOP. A port leaving a
 // bridge also sends RTM_DELLINK (family AF_BRIDGE) and is not a deletion;
 // bridge port events of that family say nothing of the link's state.
 func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
@@ -139,7 +185,7 @@ func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	switch u.Header.Type {
 	case unix.RTM_DELLINK:
 	case unix.RTM_NEWLINK:
-		if u.Flags&unix.IFF_UP != 0 {
+		if u.Flags&unix.IFF_UP != 0 && u.Flags&(unix.IFF_RUNNING|unix.IFF_LOWER_UP) != 0 {
 			return
 		}
 	default:
@@ -167,9 +213,10 @@ func (w *RouteWatcher) onNexthopUpdate(nexthopUpdate) {
 	w.kickPruneSettled(0)
 }
 
-// kickPruneSettled is kickPruneLink now and again w.settleDelay later (not
-// at all when it is 0). The second prunes of the events within one delay run
-// together.
+// kickPruneSettled is kickPruneLink now and again one to two
+// w.settleDelay later (not at all when it is 0). The second prunes of the
+// events that come while the timer runs wait for the next timer, so each
+// waits at least the delay, and those of one timer run together.
 func (w *RouteWatcher) kickPruneSettled(ifindex int) {
 	w.kickPruneLink(ifindex)
 	if w.settleDelay <= 0 {
@@ -177,30 +224,33 @@ func (w *RouteWatcher) kickPruneSettled(ifindex int) {
 	}
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
-	if ifindex <= 0 || w.settleAll || len(w.settleLinks) >= maxPendingLinks {
-		w.settleAll, w.settleLinks = true, nil
-	} else {
-		if w.settleLinks == nil {
-			w.settleLinks = make(map[int]struct{})
-		}
-		w.settleLinks[ifindex] = struct{}{}
+	if w.stopped {
+		return
 	}
-	if w.settleTimer == nil && !w.stopped {
-		w.settleTimer = time.AfterFunc(w.settleDelay, w.kickSettled)
+	if w.settleTimer != nil {
+		w.settleNext.add(ifindex)
+		return
 	}
+	w.settleArmed.add(ifindex)
+	w.settleTimer = time.AfterFunc(w.settleDelay, w.kickSettled)
 }
 
-// kickSettled runs the second prunes kickPruneSettled scheduled.
+// kickSettled runs the second prunes of the timer that fired, and sets the
+// next timer for those of the events that came while it ran.
 func (w *RouteWatcher) kickSettled() {
 	w.pendingMu.Lock()
-	links, all := w.settleLinks, w.settleAll
-	w.settleLinks, w.settleAll, w.settleTimer = nil, false, nil
+	due := w.settleArmed
+	w.settleArmed, w.settleNext = w.settleNext, pruneSet{}
+	w.settleTimer = nil
+	if !w.settleArmed.empty() && !w.stopped {
+		w.settleTimer = time.AfterFunc(w.settleDelay, w.kickSettled)
+	}
 	w.pendingMu.Unlock()
-	if all {
+	if due.all {
 		w.kickPruneAll()
 		return
 	}
-	for l := range links {
+	for l := range due.links {
 		w.kickPruneLink(l)
 	}
 }

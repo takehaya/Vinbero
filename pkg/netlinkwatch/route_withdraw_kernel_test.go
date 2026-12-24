@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -15,7 +16,9 @@ import (
 
 // kernelWatch starts a watcher of table 100 (redistribute static and
 // connected) in the test's network namespace with one dummy port up, and
-// returns the port and the sink.
+// returns the port and the sink once the prunes its subscriptions start with
+// are over, so a removal the test sees comes from the events it causes. The
+// second prunes come after 100 ms, and none on a timer.
 func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	t.Helper()
 	inTestNetns(t)
@@ -31,6 +34,14 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay, w.pruneEvery = 100*time.Millisecond, 0
+	pruned := make(chan struct{}, 64)
+	w.onPruneDone = func() {
+		select {
+		case pruned <- struct{}{}:
+		default:
+		}
+	}
 	if err := w.RegisterTable(100, []string{"static", "connected"}); err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +50,19 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	}
 	t.Cleanup(w.Stop)
 	<-w.Listed()
+	// Three subscriptions, each a prune and its second one.
+	for n := 0; ; {
+		select {
+		case <-pruned:
+			n++
+			continue
+		case <-time.After(500 * time.Millisecond):
+		}
+		if n == 0 {
+			t.Fatal("the subscriptions started no prune")
+		}
+		break
+	}
 	return l, sink
 }
 
@@ -177,6 +201,18 @@ func TestRouteWatcherRemovesTheRoutesOfADeletedNexthop_Kernel(t *testing.T) {
 	ip(t, "nexthop", "del", "id", "78")
 	waitCall(t, sink, "10.25.0.0/24", false)
 	waitCall(t, sink, "2001:db8:25::/64", false)
+}
+
+// A link that loses carrier has its nexthop objects deleted with the routes
+// that use them, without an RTM_DELNEXTHOP or an RTM_DELROUTE.
+func TestRouteWatcherRemovesTheRoutesOfANexthopWhoseLinkLostCarrier_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtcar0")
+	ip(t, "nexthop", "add", "id", "79", "dev", "rtcar0")
+	ip(t, "route", "add", "10.26.0.0/24", "nhid", "79", "table", "100", "proto", "static")
+	waitCall(t, sink, "10.26.0.0/24", true)
+
+	ip(t, "link", "set", "rtcar0", "carrier", "off") // rtcar0 stays up
+	waitCall(t, sink, "10.26.0.0/24", false)
 }
 
 // ip runs ip(8) in the test's network namespace: the child inherits the

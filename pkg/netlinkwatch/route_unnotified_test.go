@@ -2,6 +2,7 @@ package netlinkwatch
 
 import (
 	"context"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -103,11 +104,12 @@ func TestRouteWatcherPrunesOnUnnotifiedRemovals(t *testing.T) {
 		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), oifA),
 		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), oifB),
 		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.3.0.0/24"), oifB),
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.4.0.0/24"), oifA),
 	}
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
-	w.settleDelay = 0
+	w.settleDelay, w.pruneEvery = 0, 0
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
@@ -152,7 +154,7 @@ func TestRouteWatcherPrunesOnUnnotifiedRemovals(t *testing.T) {
 	// Events that remove no route.
 	nothingRead("a link that is up", func() {
 		u := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
-		u.Index, u.Flags = oifA, unix.IFF_UP
+		u.Index, u.Flags = oifA, unix.IFF_UP|unix.IFF_RUNNING|unix.IFF_LOWER_UP
 		links.last() <- u
 	})
 	nothingRead("a new IPv4 address", func() {
@@ -183,6 +185,14 @@ func TestRouteWatcherPrunesOnUnnotifiedRemovals(t *testing.T) {
 	drop("10.3.0.0/24")
 	nexthops.last() <- nexthopUpdate{}
 	eventually(t, "removal on nexthop deletion", func() bool { return slices.Contains(sink.get(), removed("10.3.0.0/24")) })
+
+	// The link of 10.4.0.0/24 loses carrier: the kernel deletes its nexthop
+	// objects, and the routes using them, without an event of either.
+	drop("10.4.0.0/24")
+	u = netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	u.Index, u.Flags = oifA, unix.IFF_UP
+	links.last() <- u
+	eventually(t, "removal on carrier loss", func() bool { return slices.Contains(sink.get(), removed("10.4.0.0/24")) })
 }
 
 // An event is pruned for a second time a settle delay later: the kernel can
@@ -196,7 +206,7 @@ func TestRouteWatcherPrunesAgainAfterTheEvent(t *testing.T) {
 	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, p), oif)}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
-	w.settleDelay = 300 * time.Millisecond
+	w.settleDelay, w.pruneEvery = 300*time.Millisecond, 0
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
 	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
@@ -206,9 +216,13 @@ func TestRouteWatcherPrunesAgainAfterTheEvent(t *testing.T) {
 	}
 	f := startUnnotified(t, w)
 	// The prunes of the subscriptions, and their second ones.
-	time.Sleep(2 * w.settleDelay)
-	for len(pruneDone) > 0 {
-		<-pruneDone
+	for {
+		select {
+		case <-pruneDone:
+			continue
+		case <-time.After(3 * w.settleDelay):
+		}
+		break
 	}
 
 	u := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
@@ -231,4 +245,57 @@ func TestRouteWatcherPrunesAgainAfterTheEvent(t *testing.T) {
 		gone := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: false}
 		eventually(t, "the second prune removing "+cidr, func() bool { return slices.Contains(sink.get(), gone) })
 	}
+}
+
+// The second prune of an event that comes while the timer of an earlier one
+// runs waits for a timer of its own, so it too comes a whole delay after its
+// event.
+func TestSecondPrunesWaitAWholeDelay(t *testing.T) {
+	w := NewRouteWatcher(&lockedSink{}, zap.NewNop())
+	w.settleDelay = time.Hour
+	w.kickPruneSettled(1)
+	w.kickPruneSettled(2)
+	w.pendingMu.Lock()
+	armed, next := maps.Clone(w.settleArmed.links), maps.Clone(w.settleNext.links)
+	w.pendingMu.Unlock()
+	if !maps.Equal(armed, map[int]struct{}{1: {}}) || !maps.Equal(next, map[int]struct{}{2: {}}) {
+		t.Fatalf("armed %v, next %v; want link 1 on the running timer and link 2 on the next", armed, next)
+	}
+	w.takePendingLinks()
+	w.kickSettled() // the first timer fires
+	links, _ := w.takePendingLinks()
+	w.pendingMu.Lock()
+	armed, timer := maps.Clone(w.settleArmed.links), w.settleTimer
+	w.pendingMu.Unlock()
+	if !maps.Equal(links, map[int]struct{}{1: {}}) || !maps.Equal(armed, map[int]struct{}{2: {}}) || timer == nil {
+		t.Fatalf("pruned %v and armed %v (timer %v); want link 1 pruned and link 2 on a new timer", links, armed, timer != nil)
+	}
+	w.Stop()
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	if w.settleTimer != nil {
+		t.Fatal("Stop left a timer")
+	}
+}
+
+// Every table is pruned at a fixed interval too, for a route whose removal
+// no event showed.
+func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
+	shortResubscribe(t)
+	var mu sync.Mutex
+	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)}
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay, w.pruneEvery = 0, 50*time.Millisecond
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(table), nil
+	}
+	startUnnotified(t, w)
+	mu.Lock()
+	table = nil
+	mu.Unlock()
+	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: false}
+	eventually(t, "the removal by the interval prune", func() bool { return slices.Contains(sink.get(), gone) })
 }

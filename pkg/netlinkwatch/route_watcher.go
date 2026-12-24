@@ -92,13 +92,16 @@ type RouteWatcher struct {
 	pendingMu        sync.Mutex
 	pendingLinks     map[int]struct{}
 	pendingAll       bool
-	// settleDelay is the wait before the second prune of an event (0: none;
-	// tests set it before Start). settleLinks / settleAll are the second
-	// prunes kickPruneSettled scheduled on settleTimer; stopped is set by Stop
-	// so none is scheduled after it. Guarded by pendingMu.
+	// settleDelay is the wait before the second prune of an event, and
+	// pruneEvery the interval of the prune of every table (0: none; tests
+	// set them before Start). settleArmed are the second prunes settleTimer
+	// runs, settleNext those of the events that came after it was set;
+	// stopped is set by Stop so no timer is set after it. Guarded by
+	// pendingMu.
 	settleDelay time.Duration
-	settleLinks map[int]struct{}
-	settleAll   bool
+	pruneEvery  time.Duration
+	settleArmed pruneSet
+	settleNext  pruneSet
 	settleTimer *time.Timer
 	stopped     bool
 	onPruneDone func() // test hook called when a pruneGone pass finishes
@@ -197,6 +200,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		nexthopSubscribe: subscribeNexthops,
 		linkGone:         make(chan struct{}, 1),
 		settleDelay:      defaultSettleDelay,
+		pruneEvery:       defaultPruneEvery,
 		listed:           make(chan struct{}),
 	}
 	w.subSt = netlinksub.New(w.logger, "routes")

@@ -349,12 +349,13 @@ func (f *fakeLinkSubs) subscribe(ch chan<- netlink.LinkUpdate, _ <-chan struct{}
 }
 
 // install has w follow f for its link events, leaves the address and
-// nexthop events out, and prunes once per event.
+// nexthop events out, and prunes once per event and never on a timer.
 func (f *fakeLinkSubs) install(w *RouteWatcher) {
 	w.linkSubscribe = f.subscribe
 	w.addrSubscribe = nil
 	w.nexthopSubscribe = nil
 	w.settleDelay = 0
+	w.pruneEvery = 0
 }
 
 func (f *fakeLinkSubs) last() (chan<- netlink.LinkUpdate, int) {
@@ -411,7 +412,7 @@ func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
 	port.Family = unix.AF_BRIDGE
 	ch <- port
 	up := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
-	up.Flags = unix.IFF_UP
+	up.Flags = unix.IFF_UP | unix.IFF_RUNNING | unix.IFF_LOWER_UP
 	ch <- up
 	time.Sleep(50 * time.Millisecond)
 	if listed() != n0 || len(sink.get()) != 3 {
