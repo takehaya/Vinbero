@@ -690,10 +690,9 @@ const (
 	syncAddMissing                 // and adds of the prefixes not delivered as added
 	syncAddAll                     // and adds of every prefix
 	// syncRecheck is syncRemove for the prefixes of an RTM_DELROUTE (only),
-	// and adds of those the table still holds: they are delivered again as
-	// a route event that leaves the prefix in place, so a sink reviews what
-	// it advertises for them as for any other route event (the exporter
-	// asks a plugin for its SID again).
+	// and each of them delivered again as the event left it
+	// (redeliverRechecked), so a sink reviews what it advertises as for any
+	// other route event (the exporter asks a plugin for its SID again).
 	syncRecheck
 )
 
@@ -779,13 +778,28 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 			}
 		}
 	case syncRecheck:
-		for _, p := range r.order {
-			if oifs, ok := latest[p]; ok {
-				w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
-			}
-		}
+		w.redeliverRechecked(table, r, latest, present, gone)
 	}
 	return nil
+}
+
+// redeliverRechecked delivers each prefix of a recheck (r.order) again as
+// the RTM_DELROUTE that named it left it: as added when the last listing
+// holds it, as removed when no listing does and this recheck did not
+// remove it already (it was removed before). Every route event reached the
+// sinks before the recheck existed, and the exporter asks a plugin for the
+// SID of a claimed VRF again on each. A prefix only the first listing held
+// stays as it is.
+func (w *RouteWatcher) redeliverRechecked(table uint32, r tableReg, latest, present map[netip.Prefix]map[int]struct{}, gone []netip.Prefix) {
+	for _, p := range r.order {
+		if oifs, ok := latest[p]; ok {
+			w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+			continue
+		}
+		if _, ok := present[p]; !ok && !slices.Contains(gone, p) {
+			w.sendRouteAs(table, r.gen, p, false, nil)
+		}
+	}
 }
 
 // unionPresent returns the prefixes of a and b, each with the links of both.

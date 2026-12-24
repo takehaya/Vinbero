@@ -344,6 +344,49 @@ func TestSyncRemovesOnlyWhatTwoListingsMiss(t *testing.T) {
 	}
 }
 
+// An RTM_DELROUTE for a prefix an earlier recheck already removed is
+// delivered as removed again, as every route event was before the recheck:
+// the exporter reviews a plugin's SID on each one.
+func TestRecheckDeliversALateRemovalAgain(t *testing.T) {
+	low, high := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.0.0/24")), newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.0.0.0/24"))
+	low.Priority, high.Priority = 100, 200
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay = time.Hour
+	t.Cleanup(w.Stop)
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) { return nil, nil }
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: low})
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: high})
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: low})
+	if err := w.recheckRemoved(); err != nil {
+		t.Fatal(err)
+	}
+	removed := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.0.0.0/24"), added: false}
+	if n := countCalls(sink.calls, removed); n != 1 {
+		t.Fatalf("the first recheck delivered %d removals, want 1: %+v", n, sink.calls)
+	}
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: high})
+	if err := w.recheckRemoved(); err != nil {
+		t.Fatal(err)
+	}
+	if n := countCalls(sink.calls, removed); n != 2 {
+		t.Fatalf("the late removal was not delivered again: %+v", sink.calls)
+	}
+}
+
+func countCalls(calls []sinkCall, c sinkCall) int {
+	n := 0
+	for _, x := range calls {
+		if x == c {
+			n++
+		}
+	}
+	return n
+}
+
 // A one-family dump whose first route does not fit the kernel's first
 // buffer ends with no route and no error; the listing that confirms a
 // removal reads both families, which fails then, and the prefix is kept.
