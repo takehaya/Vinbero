@@ -184,7 +184,8 @@ func (a *Applier) LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32 {
 // learn writes nothing, the RT2's entry is put back. It refuses, and leaves
 // the entry, when no RT2 of this applier holds the MAC, an RT2 for it is
 // sticky, the sequence number cannot be raised, or the move makes the MAC a
-// duplicate. A move counts only once the local entry is written.
+// duplicate; that last move is counted. Otherwise a move counts only once the
+// local entry is written.
 func (a *Applier) ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() bool) bool {
 	a.evpnMu.Lock()
 	defer a.evpnMu.Unlock()
