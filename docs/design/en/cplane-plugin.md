@@ -1733,6 +1733,23 @@ wazero has no fuel metering. The only way to stop a running guest is to cancel i
 closes the module. So exceeding the budget loses the whole instance, not only the call. That is why the
 budget is per call.
 
+wazero notices the cancel when the host's call into the guest starts and when it returns, and in
+between, inside compiled guest code, only at the head of a loop. Compiled guest code cannot be
+preempted, so until it gets there the goroutine running it holds its thread, and a garbage collection
+waits for it with every other goroutine of the daemon stopped. Code without loops is not short for that:
+a function that calls itself twice doubles the work with every level, a function that calls itself and
+then runs straight-line code runs that code once for every frame as the calls return, and a function
+body can repeat a `memory.fill` of the whole linear memory many times. Before compiling a module, the
+host therefore puts an empty loop at the start of every function, after every `call` and
+`call_indirect`, and before every `memory.grow` and bulk memory or table instruction (`memory.init`,
+`memory.copy`, `memory.fill`, `table.init`, `table.copy`, `table.grow`, `table.fill`). Between two
+checks the guest then runs at most the code of one function body once and one such instruction, so the
+work is bounded by the size of the module and by the memory and table limits, and the budget stops such
+a guest too, although an instruction that has started, such as one `memory.fill`, still runs to its end.
+Each check leaves guest code for the host and comes back, so function calls in the guest cost more than
+before. The inserted loops move the code, so the host does not use DWARF sections, and the stack trace
+of a trap shows no source lines.
+
 instantiate itself also runs under the same budget. By the spec, a WebAssembly start section runs
 during instantiate, so it is guest code too. Without a budget, a module that loops forever in its
 start section would block registration forever, and the operator's RPC would never return.

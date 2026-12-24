@@ -25,11 +25,14 @@ type Limits struct {
 	// CallTimeout bounds one call into the guest.
 	//
 	// wazero has no fuel metering: the only way to stop a running guest is
-	// to cancel its context, which closes the module. A call that overruns
-	// therefore costs the instance, not just the call, and the plugin is
-	// re-instantiated and replayed. Budgets are per call rather than per
-	// batch of work for that reason -- a long replay is delivered in
-	// chunks so each chunk gets its own budget, instead of one deadline
+	// to cancel its context, which closes the module. wazero notices that at
+	// the head of a loop, and the host adds such a check at the start of
+	// every function, after every call and before every bulk instruction
+	// (terminationCheck), so code without loops is stopped too. A call that
+	// overruns therefore costs the instance, not just the call, and the
+	// plugin is re-instantiated and replayed. Budgets are per call rather
+	// than per batch of work for that reason -- a long replay is delivered
+	// in chunks so each chunk gets its own budget, instead of one deadline
 	// that a large RIB is guaranteed to blow.
 	CallTimeout time.Duration
 	// MaxBufferBytes caps a single buffer handed to or returned by the
@@ -292,9 +295,13 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, err
 	}
 
+	// The bounded module's code is not at the offsets a DWARF section of the
+	// original describes. DWARF would name the wrong source lines in a
+	// trap's stack trace, so it is not used.
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(limits.MaxMemoryPages).
-		WithCloseOnContextDone(true)
+		WithCloseOnContextDone(true).
+		WithDebugInfoEnabled(false)
 	if cfg.CompilationCache != nil {
 		rtCfg = rtCfg.WithCompilationCache(cfg.CompilationCache)
 	}

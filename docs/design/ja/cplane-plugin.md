@@ -1674,6 +1674,25 @@ context の cancel だけで、それは module を閉じます。よって budg
 call ではなく instance を失います。budget を call 単位にしているのはその
 ためです。
 
+wazero が cancel に気付くのは、host から guest への call の始まりと戻りのほ
+かは、compile 済みの guest の code の中では loop の先頭だけです。compile 済
+みの guest の code は中断できないので、そこに着くまで guest を実行する
+goroutine は thread を握ったままになり、GC は daemon のほかの goroutine を全
+部止めてそれを待ちます。loop の無い code でも短いとは限りません。自分を 2 回
+呼ぶ関数は 1 段ごとに処理が倍になり、自分を呼んだ後に一続きの code を持つ関
+数は call が戻るたびに frame ごとにその code を走らせ、関数の本体には linear
+memory 全体への `memory.fill` を何度でも並べられます。そこで host は module
+を compile する前に、各関数の先頭と、`call` と `call_indirect` の後と、
+`memory.grow` と bulk memory や table の命令 (`memory.init`、`memory.copy`、
+`memory.fill`、`table.init`、`table.copy`、`table.grow`、`table.fill`) の前
+に空の loop を置きます。これで 2 つの検査の間に guest が走らせるのは、関数 1
+つの本体の code を 1 回とこうした命令 1 つまでになり、処理は module の大きさ
+と memory や table の上限で抑えられ、budget はこうした guest も止めます。た
+だし、始まった命令 (1 回の `memory.fill` など) は最後まで走ります。検査のた
+びに guest の code から host に出て戻るので、guest の関数呼び出しはこれまで
+より重くなります。置いた loop の分だけ code の位置がずれるので、host は
+DWARF の section を使わず、trap の stack trace は source の行を示しません。
+
 instantiate 自体も同じ budget の下で走らせます。WebAssembly の start
 section は spec 上 instantiate 中に実行されるので、これも guest の code
 です。budget を掛けないと、start section で無限 loop する module が登録を

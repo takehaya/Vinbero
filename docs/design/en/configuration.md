@@ -324,7 +324,7 @@ The host reads the rest of what a module declares before compiling it as well. A
 | Data segments | 1,048,576 | 71,643 |
 | Entries of the name section | 1,048,576 | 1,310 (TinyGo; Go writes none) |
 
-What wazero allocates and keeps for a module then grows in proportion to its size, which `max_module_bytes` limits, rather than with the numbers it declares, although it can still be many times that size. Compiling it takes many times its size in memory and time, and `call_timeout_ms` does not cover that. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
+What wazero allocates and keeps for a module then grows in proportion to its size, which `max_module_bytes` limits, rather than with the numbers it declares, although it can still be many times that size. The module wazero compiles is the host's rewritten copy, which the checks described in the plugin design can make up to 2.5 times as large as the original. Compiling it takes many times its size in memory and time, and `call_timeout_ms` does not cover that. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
 
 As a guide for the limit, the table below shows the linear memory size measured for the MUP composition controller (`sdk/examples/cplane-route-composition`) per number of sessions (ST1), after replay and 200 updates, taking the maximum over several runs.
 

@@ -324,7 +324,7 @@ host は module が宣言するほかのものも compile の前に読みます�
 | data segment | 1,048,576 | 71,643 |
 | name section の entry | 1,048,576 | 1,310 (TinyGo。Go は書かない) |
 
-これで wazero が module のために確保して持ち続ける量は、宣言された数ではなく module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の大きさの何倍にもなりえます。compile には module の大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式) は拒否します。対応する toolchain はどれもそれを出力しません。table や global を import する module も拒否します。host も WASI もそれを提供しないからです。
+これで wazero が module のために確保して持ち続ける量は、宣言された数ではなく module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の大きさの何倍にもなりえます。wazero が compile するのは host が書き換えた module で、plugin の設計で述べる検査のために元の最大 2.5 倍の大きさになりえます。compile には module の大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式) は拒否します。対応する toolchain はどれもそれを出力しません。table や global を import する module も拒否します。host も WASI もそれを提供しないからです。
 
 上限の目安として、MUP の合成 controller (`sdk/examples/cplane-route-composition`) で session (ST1) の数ごとに測った linear memory の大きさ (replay と 200 回の更新の後、複数回の最大) を示します。
 

@@ -60,14 +60,19 @@ var wasmHeader = []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
 var errMalformed = errors.New("malformed module")
 
 // boundModule reads a module before wazero decodes it and returns the binary
-// to compile in its place: the same module with every table given a maximum
-// that keeps the tables within MaxTableEntries.
+// to compile in its place.
 //
-// It runs before compilation because wazero allocates a table's declared
-// size, and grows it on table.grow up to the declared maximum, without any
-// limit of its own. Capping the maximum makes a table.grow past the limit
-// fail the way the specification says a failed grow does, by returning -1 to
-// the guest, rather than stopping a plugin that probes for room.
+// wazero allocates what a module declares -- the length of a vector, the
+// size of a section, the locals of a function, the size of a table -- and
+// grows a table on table.grow up to its declared maximum, without limits of
+// its own. The pass refuses a module whose declarations do not fit in its
+// own bytes or exceed the limits in this package, and gives every table a
+// maximum that keeps the tables within MaxTableEntries, so that a
+// table.grow past the limit fails the way the specification says a failed
+// grow does, by returning -1 to the guest.
+//
+// It also inserts the termination checks described at terminationCheck, so
+// that the call timeout stops a guest that runs without loops.
 func boundModule(bin []byte) ([]byte, error) {
 	if len(bin) < len(wasmHeader) || string(bin[:len(wasmHeader)]) != string(wasmHeader) {
 		return nil, fmt.Errorf("%w: not a WebAssembly 1.0 binary", ErrAdmission)
@@ -103,26 +108,26 @@ func (s *moduleScan) boundSection(r *wasmReader, out []byte) ([]byte, error) {
 	if err := s.checkItemCount(id, payload); err != nil {
 		return nil, err
 	}
+	var bounded []byte
 	switch id {
 	case sectionTable:
+		bounded, err = boundTables(payload)
 	case sectionCode:
-		if err := s.checkCodeSection(&wasmReader{b: payload}); err != nil {
-			return nil, fmt.Errorf("code section: %w", err)
+		if bounded, err = s.boundCode(payload); err != nil {
+			err = fmt.Errorf("code section: %w", err)
 		}
-		return append(out, r.b[start:r.off]...), nil
 	default:
 		if err := s.checkSection(id, payload); err != nil {
 			return nil, fmt.Errorf("section %d: %w", id, err)
 		}
 		return append(out, r.b[start:r.off]...), nil
 	}
-	tables, err := boundTables(payload)
 	if err != nil {
 		return nil, err
 	}
 	out = append(out, id)
-	out = appendU32(out, uint32(len(tables)))
-	return append(out, tables...), nil
+	out = appendU32(out, uint32(len(bounded)))
+	return append(out, bounded...), nil
 }
 
 // tableType is one entry of the table section.

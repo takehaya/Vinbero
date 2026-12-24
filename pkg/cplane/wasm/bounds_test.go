@@ -1,12 +1,14 @@
 package wasm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 )
@@ -468,6 +470,458 @@ func TestImportedTablesAndGlobalsAreRefused(t *testing.T) {
 		_, err := boundModule(wasmModule(wasmSection(sectionImport, imp...)))
 		if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), "imports "+what) {
 			t.Errorf("%s: error = %v, want an admission error about the import", what, err)
+		}
+	}
+}
+
+// markers reads the bytes the timeout fixtures write: 1 at address 1 when
+// handle_events starts, and 1 at address 0 once its work is done. They tell
+// a call stopped by the budget from one that ran to its end and was told at
+// its return that the budget was over, and from one that never started.
+func markers(t *testing.T, inst *Instance) (started, finished bool) {
+	t.Helper()
+	b, ok := inst.mod.Memory().Read(0, 2)
+	if !ok {
+		t.Fatal("cannot read the markers")
+	}
+	return b[1] == 1, b[0] == 1
+}
+
+// budgetTimeout is the call budget of the timeout tests: long enough that
+// the guest starts on a loaded machine, far shorter than its work.
+const budgetTimeout = 200 * time.Millisecond
+
+// A guest that calls itself twice per level, 30 levels deep, makes about
+// 2^31 calls and runs no loop. The batch is empty, so the budget is spent on
+// handle_events alone and not on alloc.
+// wazero checks for the end of the budget only at a loop head, so without
+// a check at every function entry the call would run to its end, seconds
+// later, with the daemon's garbage collector waiting on it.
+func TestCallBudgetStopsGuestWithoutLoops(t *testing.T) {
+	inst := mustInstantiate(t, "recurse", Config{
+		Limits: Limits{CallTimeout: budgetTimeout},
+	})
+	start := time.Now()
+	_, err := inst.HandleEvents(context.Background(), nil)
+	if err == nil {
+		t.Fatalf("a guest making 2^31 calls returned successfully after %s", time.Since(start))
+	}
+	if !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	started, finished := markers(t, inst)
+	if !started {
+		t.Fatal("handle_events never started")
+	}
+	if finished {
+		t.Fatalf("the guest ran to its end (%s) and was stopped only at its return", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("budget took %s to fire", elapsed)
+	}
+}
+
+// appendS32 appends v as signed LEB128.
+func appendS32(b []byte, v int32) []byte {
+	for {
+		c := byte(v & 0x7f)
+		v >>= 7
+		if (v == 0 && c&0x40 == 0) || (v == -1 && c&0x40 != 0) {
+			return append(b, c)
+		}
+		b = append(b, c|0x80)
+	}
+}
+
+// straightLine is a plugin whose handle_events repeats one instruction
+// sequence with no loop and no call. It stores 1 at address 1 before the
+// sequence and 1 at address 0 after it.
+func straightLine(pages, tableEntries uint32, seq []byte, repeat int) []byte {
+	var work []byte
+	for range repeat {
+		work = append(work, seq...)
+	}
+	return plugin(pages, tableEntries, work, []byte{0, opEnd})
+}
+
+// plugin is a module with the exports the host calls. handle_events stores
+// 1 at address 1, runs work, stores 1 at address 0 and returns. Function 4,
+// of type (i32) -> (), has the given body.
+func plugin(pages, tableEntries uint32, work, helper []byte) []byte {
+	types := wasmSection(sectionType,
+		5,
+		0x60, 1, 0x7f, 1, 0x7f, // alloc
+		0x60, 2, 0x7f, 0x7f, 0, // free
+		0x60, 2, 0x7f, 0x7f, 1, 0x7e, // handle_events
+		0x60, 0, 1, 0x7f, // vinbero_abi_version
+		0x60, 1, 0x7f, 0, // helper
+	)
+	funcs := wasmSection(sectionFunction, 5, 0, 1, 2, 3, 4)
+	table := wasmSection(sectionTable, appendU32([]byte{1, refTypeFuncref, limitsMinOnly}, tableEntries)...)
+	memory := wasmSection(sectionMemory, appendU32([]byte{1, limitsMinOnly}, pages)...)
+	var exports []byte
+	exports = append(exports, 5)
+	exports = append(append(append(exports, 6), "memory"...), 2, 0)
+	exports = append(append(append(exports, 5), "alloc"...), 0, 0)
+	exports = append(append(append(exports, 4), "free"...), 0, 1)
+	exports = append(append(append(exports, 13), "handle_events"...), 0, 2)
+	exports = append(append(append(exports, 19), "vinbero_abi_version"...), 0, 3)
+
+	// Mark the start: store 1 at address 1.
+	handle := []byte{0, opI32Const, 1, opI32Const, 1, 0x3a, 0, 0}
+	handle = append(handle, work...)
+	// Mark the end of the work: store 1 at address 0.
+	handle = append(handle, opI32Const, 0, opI32Const, 1, 0x3a, 0, 0)
+	handle = append(handle, opI64Const, 0, opEnd)
+	bodies := [][]byte{
+		{0, opI32Const, 0x80, 0x08, opEnd}, // alloc: 1024
+		{0, opEnd},                         // free
+		handle,
+		{0, opI32Const, 1, opEnd}, // ABI version 1
+		helper,
+	}
+	code := []byte{byte(len(bodies))}
+	for _, b := range bodies {
+		code = append(appendU32(code, uint32(len(b))), b...)
+	}
+	return wasmModule(types, funcs, table, memory, wasmSection(sectionExport, exports...), wasmSection(sectionCode, code...))
+}
+
+// A function that runs straight-line code and then calls itself does that
+// code in every frame on the way down, with no return in between. The check
+// at the start of every function stops it.
+func TestCallBudgetStopsGuestAsCallsDescend(t *testing.T) {
+	const depth, stores = 20000, 50000
+	// helper(n): store a byte at address 2, stores times, then if n {
+	// helper(n-1) } else { store 1 at address 3 }.
+	helper := []byte{0}
+	for range stores {
+		helper = append(helper, opI32Const, 2, opI32Const, 0, 0x3a, 0, 0)
+	}
+	helper = append(helper, 0x20, 0, 0x04, blockTypeEmpty, 0x20, 0, opI32Const, 1, 0x6b, 0x10, 4)
+	helper = append(helper, 0x05, opI32Const, 3, opI32Const, 1, 0x3a, 0, 0, opEnd, opEnd)
+	work := appendS32([]byte{opI32Const}, depth)
+	work = append(work, 0x10, 4)
+	inst, err := Instantiate(context.Background(), Config{
+		Name:   "descend",
+		Module: plugin(1, 1, work, helper),
+		Ops:    &recordingOps{},
+		Limits: Limits{CallTimeout: budgetTimeout},
+	})
+	if err != nil {
+		t.Fatalf("instantiate: %v", err)
+	}
+	defer func() { _ = inst.Close(context.Background()) }()
+	start := time.Now()
+	_, err = inst.HandleEvents(context.Background(), nil)
+	if err == nil {
+		t.Fatalf("%d frames of %d stores returned successfully after %s", depth, stores, time.Since(start))
+	}
+	if !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	started, _ := markers(t, inst)
+	if !started {
+		t.Fatal("handle_events never started")
+	}
+	deepest, ok := inst.mod.Memory().ReadByte(3)
+	if !ok {
+		t.Fatal("cannot read the marker of the deepest frame")
+	}
+	if deepest == 1 {
+		t.Fatalf("every frame ran its stores (%s); the call was stopped only on the way back", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("budget took %s to fire", elapsed)
+	}
+}
+
+// A function that calls itself and then runs straight-line code does that
+// code in every frame as the calls return, with no function entry in
+// between. A check after every call stops it; without one, the call runs
+// every frame's code and is told only at its return that the budget is over.
+func TestCallBudgetStopsGuestAsCallsReturn(t *testing.T) {
+	const depth, stores = 20000, 50000
+	// helper(n): if n { helper(n-1) }, then store a byte at address 2,
+	// stores times.
+	helper := []byte{0, 0x20, 0, 0x04, blockTypeEmpty, 0x20, 0, opI32Const, 1, 0x6b, 0x10, 4, opEnd}
+	for range stores {
+		helper = append(helper, opI32Const, 2, opI32Const, 0, 0x3a, 0, 0)
+	}
+	helper = append(helper, opEnd)
+	work := appendS32([]byte{opI32Const}, depth)
+	work = append(work, 0x10, 4)
+	inst, err := Instantiate(context.Background(), Config{
+		Name:   "unwind",
+		Module: plugin(1, 1, work, helper),
+		Ops:    &recordingOps{},
+		Limits: Limits{CallTimeout: budgetTimeout},
+	})
+	if err != nil {
+		t.Fatalf("instantiate: %v", err)
+	}
+	defer func() { _ = inst.Close(context.Background()) }()
+	start := time.Now()
+	_, err = inst.HandleEvents(context.Background(), nil)
+	if err == nil {
+		t.Fatalf("%d frames of %d stores returned successfully after %s", depth, stores, time.Since(start))
+	}
+	if !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	started, finished := markers(t, inst)
+	if !started {
+		t.Fatal("handle_events never started")
+	}
+	if finished {
+		t.Fatalf("every frame ran its stores (%s); the call was stopped only at its return", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("budget took %s to fire", elapsed)
+	}
+}
+
+// A function body may repeat memory.fill over all of linear memory
+// thousands of times with no loop and no call. wazero runs each fill as a
+// native loop around memmove with no check in it, so without a check before
+// each the call runs every fill and is told only afterwards, at its return,
+// that the budget is over.
+func TestCallBudgetStopsBulkInstructionsWithoutLoops(t *testing.T) {
+	const pages = 1024 // 64 MiB, the default limit
+	// Each fill covers all memory past the first page, which holds the
+	// markers.
+	fill := appendS32([]byte{opI32Const}, 1<<16)
+	fill = append(fill, opI32Const, 0, opI32Const)
+	fill = appendS32(fill, (pages-1)<<16)
+	fill = append(fill, opPrefixMisc, 11, 0)
+	inst, err := Instantiate(context.Background(), Config{
+		Name:   "bulk",
+		Module: straightLine(pages, 1, fill, 1000),
+		Ops:    &recordingOps{},
+		Limits: Limits{CallTimeout: budgetTimeout},
+	})
+	if err != nil {
+		t.Fatalf("instantiate: %v", err)
+	}
+	defer func() { _ = inst.Close(context.Background()) }()
+	start := time.Now()
+	_, err = inst.HandleEvents(context.Background(), nil)
+	if err == nil {
+		t.Fatalf("1000 fills of 64 MiB returned successfully after %s", time.Since(start))
+	}
+	if !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	started, finished := markers(t, inst)
+	if !started {
+		t.Fatal("handle_events never started")
+	}
+	if finished {
+		t.Fatalf("all fills ran (%s); the call was stopped only at its return", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("budget took %s to fire", elapsed)
+	}
+}
+
+// Every function starts with a check, every call is followed by one, and
+// every instruction whose work grows with an operand -- memory.grow and the
+// bulk memory and table instructions -- is preceded by one. Other
+// instructions are left alone, and the body is otherwise copied byte for
+// byte.
+func TestTerminationChecksArePlaced(t *testing.T) {
+	check := []byte{0x03, 0x40, 0x0b}    // loop (empty) end
+	plain := []byte{opI32Const, 0, 0x1a} // i32.const 0, drop
+	bulk := map[string][]byte{
+		"memory.grow": {opMemoryGrow, 0},
+		"memory.init": {opPrefixMisc, 8, 0, 0},
+		"memory.copy": {opPrefixMisc, 10, 0, 0},
+		"memory.fill": {opPrefixMisc, 11, 0},
+		"table.init":  {opPrefixMisc, 12, 0, 0},
+		"table.copy":  {opPrefixMisc, 14, 0, 0},
+		"table.grow":  {opPrefixMisc, 15, 0},
+		"table.fill":  {opPrefixMisc, 17, 0},
+	}
+	unchecked := map[string][]byte{
+		"data.drop":  {opPrefixMisc, 9, 0},
+		"elem.drop":  {opPrefixMisc, 13, 0},
+		"table.size": {opPrefixMisc, 16, 0},
+		// i32x4.dot_i16x8_s: wazero reads the sub-opcode as one byte and
+		// the 0x01 after it as nop.
+		"simd 0xba": {opPrefixVec, 0xba, 0x01},
+	}
+	locals := []byte{1, 2, 0x7f} // two i32 locals
+	join := func(parts ...[]byte) []byte {
+		var out []byte
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	for name, ins := range bulk {
+		body := join(locals, plain, ins, plain, []byte{opEnd})
+		want := join(locals, check, plain, check, ins, plain, []byte{opEnd})
+		got, err := (&moduleScan{}).boundBody(body)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s: got % x, want % x", name, got, want)
+		}
+	}
+	// A call is followed by a check, which runs when it returns.
+	for name, ins := range map[string][]byte{
+		"call":          {opCall, 0},
+		"call_indirect": {opCallIndirect, 0, 0},
+	} {
+		body := join(locals, plain, ins, plain, []byte{opEnd})
+		want := join(locals, check, plain, ins, check, plain, []byte{opEnd})
+		if got, err := (&moduleScan{}).boundBody(body); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: got % x (%v), want % x", name, got, err, want)
+		}
+	}
+	// Each of two bulk instructions in a row gets its own check.
+	fill := bulk["memory.fill"]
+	body := join(locals, fill, fill, []byte{opEnd})
+	want := join(locals, check, check, fill, check, fill, []byte{opEnd})
+	if got, err := (&moduleScan{}).boundBody(body); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("two fills: got % x (%v), want % x", got, err, want)
+	}
+	for name, ins := range unchecked {
+		body := join(locals, plain, ins, []byte{opEnd})
+		want := join(locals, check, plain, ins, []byte{opEnd})
+		got, err := (&moduleScan{}).boundBody(body)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s: got % x, want % x", name, got, want)
+		}
+	}
+}
+
+// A block type is a signed 33-bit LEB128 value, read to the same byte as
+// wazero reads it, so that a check is never put inside one. Padded
+// encodings of a valid type are accepted, as wazero accepts them. A fifth
+// byte that still has its continuation bit set, which wazero reads as the
+// last, is refused.
+func TestBlockTypesDecodeAsWazeroDoes(t *testing.T) {
+	tests := []struct {
+		in   []byte
+		size int // bytes read; 0 for a refusal
+	}{
+		{[]byte{0x40}, 1},             // empty
+		{[]byte{0xc0, 0x7f}, 2},       // empty, padded
+		{[]byte{0x7f}, 1},             // i32
+		{[]byte{0x7b}, 1},             // v128
+		{[]byte{0x70}, 1},             // funcref
+		{[]byte{0xff, 0xff, 0x7f}, 3}, // i32, padded
+		{[]byte{0x00}, 1},             // type 0
+		{[]byte{0x3f}, 1},             // type 63
+		{[]byte{0x80, 0x01}, 2},       // type 128
+		{[]byte{0x80, 0x80, 0x80, 0x80, 0x0f}, 5},
+		{[]byte{0x69}, 0},                         // exnref
+		{[]byte{0x63}, 0},                         // a typed reference
+		{[]byte{0x41}, 0},                         // -63 names nothing
+		{[]byte{0x80, 0x80, 0x80, 0x80, 0x80}, 0}, // wazero: type 0
+	}
+	for _, tt := range tests {
+		r := &wasmReader{b: append(append([]byte(nil), tt.in...), opEnd)}
+		err := r.blockType()
+		switch {
+		case tt.size == 0 && err == nil:
+			t.Errorf("% x: accepted, want a refusal", tt.in)
+		case tt.size != 0 && err != nil:
+			t.Errorf("% x: %v", tt.in, err)
+		case tt.size != 0 && r.off != tt.size:
+			t.Errorf("% x: read %d bytes, want %d", tt.in, r.off, tt.size)
+		}
+	}
+	// wazero runs a module with a padded empty block, checks and all.
+	padded := []byte{0x02, 0xc0, 0x7f, opEnd}
+	inst, err := Instantiate(context.Background(), Config{
+		Name: "padded", Module: straightLine(1, 1, padded, 2), Ops: &recordingOps{},
+	})
+	if err != nil {
+		t.Fatalf("instantiate a padded block type: %v", err)
+	}
+	defer func() { _ = inst.Close(context.Background()) }()
+	if _, err := inst.HandleEvents(context.Background(), []byte("x")); err != nil {
+		t.Fatalf("handle_events: %v", err)
+	}
+}
+
+// Each instruction is read to its last immediate byte, as wazero reads it,
+// so that a check is placed between instructions and never inside one.
+// Indices take two bytes or more, some of them padded as Go's linker pads
+// call targets, so a decoder that skipped too little would stop short.
+func TestInstructionImmediatesAreConsumed(t *testing.T) {
+	idx := []byte{0x80, 0x01}   // 128 in two bytes
+	align := []byte{0x82, 0x00} // alignment 2 (4 bytes), padded
+	cat := func(parts ...[]byte) []byte {
+		var out []byte
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	sixteen := make([]byte, 16)
+	tests := []struct {
+		name  string
+		ins   []byte
+		check bool
+	}{
+		{"block", []byte{0x02, 0x40}, false},
+		{"br_table", cat([]byte{0x0e, 0x02}, idx, idx, idx), false},
+		{"call", cat([]byte{0x10}, idx), false},
+		{"call, padded", []byte{0x10, 0xc0, 0x00}, false},
+		{"call, padded to five bytes", []byte{0x10, 0x80, 0x80, 0x80, 0x80, 0x00}, false},
+		{"call_indirect", cat([]byte{0x11}, idx, idx), false},
+		{"select t", []byte{0x1c, 0x01, 0x7f}, false},
+		{"local.get", cat([]byte{0x20}, idx), false},
+		{"table.get", cat([]byte{0x25}, idx), false},
+		{"i32.load", cat([]byte{0x28}, align, idx), false},
+		{"memory.size", []byte{0x3f, 0x00}, false},
+		{"memory.grow", []byte{opMemoryGrow, 0x00}, true},
+		{"i32.const", []byte{opI32Const, 0x80, 0x80, 0x80, 0x80, 0x00}, false},
+		{"i64.const", cat([]byte{opI64Const}, bytes.Repeat([]byte{0x80}, 9), []byte{0x00}), false},
+		{"f32.const", cat([]byte{opF32Const}, sixteen[:4]), false},
+		{"f64.const", cat([]byte{opF64Const}, sixteen[:8]), false},
+		{"ref.null", []byte{opRefNull, refTypeFuncref}, false},
+		{"ref.func", cat([]byte{opRefFunc}, idx), false},
+		{"i32.trunc_sat_f32_s", []byte{opPrefixMisc, 0x00}, false},
+		{"memory.init", cat([]byte{opPrefixMisc, 8}, idx, []byte{0}), true},
+		{"data.drop", cat([]byte{opPrefixMisc, 9}, idx), false},
+		{"memory.copy", []byte{opPrefixMisc, 10, 0, 0}, true},
+		{"memory.fill", []byte{opPrefixMisc, 11, 0}, true},
+		{"table.init", cat([]byte{opPrefixMisc, 12}, idx, idx), true},
+		{"elem.drop", cat([]byte{opPrefixMisc, 13}, idx), false},
+		{"table.copy", cat([]byte{opPrefixMisc, 14}, idx, idx), true},
+		{"table.grow", cat([]byte{opPrefixMisc, 15}, idx), true},
+		{"table.size", cat([]byte{opPrefixMisc, 16}, idx), false},
+		{"table.fill", cat([]byte{opPrefixMisc, 17}, idx), true},
+		{"misc opcode in two bytes", []byte{opPrefixMisc, 0x8b, 0x00, 0x00}, true}, // memory.fill
+		{"v128.load", cat([]byte{opPrefixVec, 0x00}, align, idx), false},
+		{"v128.const", cat([]byte{opPrefixVec, 0x0c}, sixteen), false},
+		{"i8x16.shuffle", cat([]byte{opPrefixVec, 0x0d}, sixteen), false},
+		{"i8x16.extract_lane_s", []byte{opPrefixVec, 0x15, 0x0f}, false},
+		{"v128.load8_lane", cat([]byte{opPrefixVec, 0x54}, []byte{0x80, 0x00}, idx, []byte{0x0f}), false},
+		{"v128.load32_zero", cat([]byte{opPrefixVec, 0x5c}, align, idx), false},
+		// wazero reads the 0x01 that ends this LEB128 sub-opcode as nop.
+		{"i32x4.dot_i16x8_s", []byte{opPrefixVec, 0xba}, false},
+	}
+	for _, tt := range tests {
+		r := &wasmReader{b: append(append([]byte(nil), tt.ins...), opEnd)}
+		check, err := r.instruction()
+		if err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+			continue
+		}
+		if r.off != len(tt.ins) {
+			t.Errorf("%s: read %d bytes, want %d", tt.name, r.off, len(tt.ins))
+		}
+		if check != tt.check {
+			t.Errorf("%s: check = %v, want %v", tt.name, check, tt.check)
 		}
 	}
 }

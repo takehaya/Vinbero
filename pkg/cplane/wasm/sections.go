@@ -600,26 +600,6 @@ func (s *moduleScan) checkLocals(r *wasmReader) error {
 	return nil
 }
 
-// checkCodeSection reads every function body's locals. The instructions
-// after them are wazero's to validate.
-func (s *moduleScan) checkCodeSection(r *wasmReader) error {
-	// A body is its size, its local runs and an end: three bytes.
-	n, err := r.count(3)
-	if err != nil {
-		return err
-	}
-	for i := range n {
-		body, err := r.vec()
-		if err != nil {
-			return fmt.Errorf("function body %d: %w", i, err)
-		}
-		if err := s.checkLocals(&wasmReader{b: body}); err != nil {
-			return fmt.Errorf("function body %d: %w", i, err)
-		}
-	}
-	return r.expectEnd()
-}
-
 // Value types of WebAssembly 2.0.
 var valueTypes = [256]bool{
 	0x7f: true, // i32
