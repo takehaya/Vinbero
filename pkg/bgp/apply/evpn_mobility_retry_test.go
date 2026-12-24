@@ -169,3 +169,21 @@ func TestEVPNSequenceNumberDropToATieGivesTheMACUp(t *testing.T) {
 		t.Fatalf("FDB entry points at peer %d, want the RT2 that arrived later", e.PeerIndex)
 	}
 }
+
+// A claim whose delete and write-back both fail leaves no holder recorded.
+// The holder then comes again over another SID with a number below another
+// RT2's: that RT2 writes the entry.
+func TestEVPNRT2WritesAnEntryNoHolderHas(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 10))
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 8))
+	fh.fdbDelErr, fh.fdbErr = errors.New("boom"), errors.New("boom")
+	if claim(t, a, fh) {
+		t.Fatal("the claim succeeded although the entry could not be removed")
+	}
+	fh.fdbDelErr, fh.fdbErr = nil, nil
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d3::", "2001:db8::3", 3))
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
+		t.Fatalf("FDB entry points at peer %d, want the PE with sequence number 8", e.PeerIndex)
+	}
+}

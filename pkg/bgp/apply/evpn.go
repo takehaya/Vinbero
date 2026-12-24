@@ -650,7 +650,9 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 // again with a lower MAC Mobility sequence number (demoted), or has a lower
 // one than another installed RT2 (a handoff to it failed before). When fk
 // does not take it from a holder that lost its claim (see lapsed), the latest
-// of the others does: nothing else would move it.
+// of the others does: nothing else would move it. With no holder recorded
+// (the entry's write or delete failed) and fk not taking it, the latest of
+// the others writes it.
 func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutcome {
 	mk := st.dpKey()
 	to, toSt, ok := fk, st, a.takesMac(fk, st, mk)
@@ -662,6 +664,8 @@ func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutco
 	case held && holder != fk && !ok && a.lapsed(holder, fk, mk):
 		to, toSt, ok = a.survivingContrib(mk, fk)
 		ok = ok && to != holder
+	case !held && !ok:
+		to, toSt, ok = a.survivingContrib(mk, fk)
 	}
 	if ok && !a.installEVPNFdb(to, toSt) {
 		return esFailed
