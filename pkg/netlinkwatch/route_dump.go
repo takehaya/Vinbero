@@ -1,0 +1,166 @@
+package netlinkwatch
+
+import (
+	"errors"
+	"fmt"
+	"net"
+
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
+)
+
+// dumpTableRoutes lists the routes of one routing table, of family
+// (AF_INET, AF_INET6, or AF_UNSPEC for both), as netlinksub.ListTableRoutes
+// does, but reads only what the watcher uses: the family, table, protocol,
+// destination, output link and the output links of the next hops. The
+// library's listing decodes every attribute and fails the whole listing on
+// a route it cannot decode, such as one with an SRv6 encapsulation that
+// carries an HMAC TLV; a table holding one would then never be read again,
+// and no prefix of it withdrawn. The request asks for strict checking
+// (NETLINK_GET_STRICT_CHK), under which the kernel sends the table's routes
+// only; a kernel that refuses it sends every table, and the others are
+// dropped here. Under strict checking, a dump of one family of a table the
+// kernel does not have fails with ENOENT. If the error is
+// netlink.ErrDumpInterrupted, the routes may be incomplete.
+func dumpTableRoutes(family int, table uint32) ([]netlink.Route, error) {
+	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, fmt.Errorf("open a route socket: %w", err)
+	}
+	defer s.Close()
+	_ = unix.SetsockoptInt(s.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
+	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: s}}
+	msg := &nl.RtMsg{}
+	msg.Family = uint8(family)
+	if table < 256 {
+		msg.Table = uint8(table)
+		req.AddData(msg)
+	} else {
+		msg.Table = unix.RT_TABLE_UNSPEC
+		b := make([]byte, 4)
+		nl.NativeEndian().PutUint32(b, table)
+		req.AddData(msg)
+		req.AddData(nl.NewRtAttr(unix.RTA_TABLE, b))
+	}
+	var routes []netlink.Route
+	var parseErr error
+	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(m []byte) bool {
+		r, ok, err := parseDumpedRoute(m, family, table)
+		if err != nil {
+			parseErr = err
+			return false
+		}
+		if ok {
+			routes = append(routes, r)
+		}
+		return true
+	})
+	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+		return nil, err
+	}
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	return routes, err
+}
+
+// parseDumpedRoute reads the route of one RTM_NEWROUTE message m, and
+// reports whether it is a route of family (AF_UNSPEC: any) in table that is
+// not a cloned (cached) one. Like the library, a route with no RTA_DST gets
+// the zero prefix of its length (the default route). An error is a message
+// that is not a well-formed route message.
+func parseDumpedRoute(m []byte, family int, table uint32) (netlink.Route, bool, error) {
+	if len(m) < unix.SizeofRtMsg {
+		return netlink.Route{}, false, fmt.Errorf("route message of %d bytes", len(m))
+	}
+	msg := nl.DeserializeRtMsg(m)
+	if family != unix.AF_UNSPEC && int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 {
+		return netlink.Route{}, false, nil
+	}
+	attrs, err := nl.ParseRouteAttr(m[msg.Len():])
+	if err != nil {
+		return netlink.Route{}, false, err
+	}
+	r := netlink.Route{
+		Family:   int(msg.Family),
+		Protocol: netlink.RouteProtocol(msg.Protocol),
+		Table:    int(msg.Table),
+		Type:     int(msg.Type),
+		Scope:    netlink.Scope(msg.Scope),
+	}
+	for _, a := range attrs {
+		if err := readRouteAttr(&r, msg, a.Attr.Type, a.Value); err != nil {
+			return netlink.Route{}, false, err
+		}
+	}
+	if uint32(r.Table) != table {
+		return netlink.Route{}, false, nil
+	}
+	if r.Dst == nil {
+		r.Dst = zeroPrefix(msg)
+	}
+	return r, true, nil
+}
+
+// readRouteAttr sets the field of r that the route attribute typ holds, for
+// the attributes parseDumpedRoute reads, and ignores the others.
+func readRouteAttr(r *netlink.Route, msg *nl.RtMsg, typ uint16, v []byte) error {
+	switch typ {
+	case unix.RTA_DST:
+		r.Dst = &net.IPNet{IP: net.IP(v), Mask: net.CIDRMask(int(msg.Dst_len), 8*len(v))}
+	case unix.RTA_TABLE, unix.RTA_OIF, unix.RTA_PRIORITY:
+		if len(v) < 4 {
+			return fmt.Errorf("route attribute %d of %d bytes", typ, len(v))
+		}
+		n := int(nl.NativeEndian().Uint32(v))
+		switch typ {
+		case unix.RTA_TABLE:
+			r.Table = n
+		case unix.RTA_OIF:
+			r.LinkIndex = n
+		default:
+			r.Priority = n
+		}
+	case unix.RTA_MULTIPATH:
+		hops, err := readNexthops(v)
+		if err != nil {
+			return err
+		}
+		r.MultiPath = hops
+	}
+	return nil
+}
+
+// readNexthops reads the output link of each next hop of an RTA_MULTIPATH
+// attribute.
+func readNexthops(v []byte) ([]*netlink.NexthopInfo, error) {
+	var hops []*netlink.NexthopInfo
+	for len(v) > 0 {
+		if len(v) < unix.SizeofRtNexthop {
+			return nil, errors.New("RTA_MULTIPATH: short next hop")
+		}
+		nh := nl.DeserializeRtNexthop(v)
+		n := int(nh.RtNexthop.Len)
+		if n < unix.SizeofRtNexthop || n > len(v) {
+			return nil, fmt.Errorf("RTA_MULTIPATH: next hop of length %d in %d bytes", n, len(v))
+		}
+		hops = append(hops, &netlink.NexthopInfo{LinkIndex: int(nh.RtNexthop.Ifindex), Hops: int(nh.RtNexthop.Hops), Flags: int(nh.RtNexthop.Flags)})
+		v = v[n:]
+	}
+	return hops, nil
+}
+
+// zeroPrefix returns the prefix of msg's length at address zero of its
+// family, or nil for another family.
+func zeroPrefix(msg *nl.RtMsg) *net.IPNet {
+	switch msg.Family {
+	case unix.AF_INET:
+		return &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(int(msg.Dst_len), 8*net.IPv4len)}
+	case unix.AF_INET6:
+		return &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(int(msg.Dst_len), 8*net.IPv6len)}
+	}
+	return nil
+}

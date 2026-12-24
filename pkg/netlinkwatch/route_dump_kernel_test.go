@@ -1,0 +1,81 @@
+package netlinkwatch
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/netlinksub"
+)
+
+// A route the netlink library cannot decode (an SRv6 encapsulation with an
+// HMAC TLV) in the table does not keep the watcher from reading it: the last
+// route of another prefix going still removes that prefix.
+func TestRouteWatcherRemovesAPrefixNextToARouteTheLibraryCannotDecode_Kernel(t *testing.T) {
+	l, sink := kernelWatch(t, "rthmac0")
+	ip(t, "-6", "route", "add", "2001:db8:30::/64", "table", "100", "proto", "static", "dev", "rthmac0")
+	waitCall(t, sink, "2001:db8:30::/64", true)
+	ip(t, "-6", "route", "add", "fc00:9::/64", "table", "100", "encap", "seg6", "mode", "encap",
+		"segs", "fc00::1", "hmac", "1", "dev", "rthmac0")
+	if _, err := netlinksub.ListTableRoutes(unix.AF_INET6, 100); err == nil {
+		t.Fatal("the library lists a table holding an SRv6 route with an HMAC TLV; this test needs a route it cannot decode")
+	}
+	marker(t, sink, l.Attrs().Index, "10.29.0.11/32", "10.29.0.12/32")
+
+	ip(t, "-6", "route", "del", "2001:db8:30::/64", "table", "100", "proto", "static")
+	waitCall(t, sink, "2001:db8:30::/64", false)
+}
+
+// dumpTableRoutes reads the fields the watcher uses as the library does,
+// for each family, for a table below and above 255, and for main.
+func TestDumpTableRoutesMatchesTheLibrary_Kernel(t *testing.T) {
+	inTestNetns(t)
+	for _, name := range []string{"rtdump0", "rtdump1"} {
+		ip(t, "link", "add", name, "type", "dummy")
+		ip(t, "link", "set", name, "up")
+	}
+	ip(t, "addr", "add", "10.40.0.1/24", "dev", "rtdump0")
+	for _, table := range []string{"100", "1000"} {
+		ip(t, "route", "add", "10.41.0.0/24", "table", table, "proto", "static", "dev", "rtdump0", "metric", "5")
+		ip(t, "route", "add", "default", "table", table, "proto", "static", "via", "10.40.0.2")
+		ip(t, "route", "add", "blackhole", "10.42.0.0/24", "table", table)
+		ip(t, "route", "add", "10.43.0.0/24", "table", table, "nexthop", "via", "10.40.0.2", "nexthop", "dev", "rtdump1")
+		ip(t, "-6", "route", "add", "2001:db8:41::/64", "table", table, "proto", "static", "dev", "rtdump0")
+		ip(t, "-6", "route", "add", "default", "table", table, "dev", "rtdump1")
+		ip(t, "-6", "route", "add", "2001:db8:43::/64", "table", table, "proto", "static",
+			"nexthop", "via", "fe80::1", "dev", "rtdump0", "nexthop", "via", "fe80::2", "dev", "rtdump1")
+	}
+	for _, table := range []uint32{100, 1000, unix.RT_TABLE_MAIN} {
+		for _, family := range []int{unix.AF_INET, unix.AF_INET6, unix.AF_UNSPEC} {
+			want, err := netlinksub.ListTableRoutes(family, table)
+			if err != nil {
+				t.Fatalf("library listing of table %d family %d: %v", table, family, err)
+			}
+			got, err := dumpTableRoutes(family, table)
+			if err != nil {
+				t.Fatalf("dumpTableRoutes(%d, %d): %v", family, table, err)
+			}
+			if g, w := routeKeys(got), routeKeys(want); !slices.Equal(g, w) {
+				t.Errorf("table %d family %d:\n got  %v\n want %v", table, family, g, w)
+			}
+			if table != unix.RT_TABLE_MAIN && len(want) < 3 {
+				t.Errorf("table %d family %d: the library lists %d routes, want the test's", table, family, len(want))
+			}
+		}
+	}
+}
+
+// routeKeys returns the fields the watcher reads of each route, sorted.
+func routeKeys(routes []netlink.Route) []string {
+	keys := make([]string, 0, len(routes))
+	for i := range routes {
+		r := &routes[i]
+		keys = append(keys, fmt.Sprintf("family=%d table=%d proto=%d type=%d dst=%v oif=%d metric=%d oifs=%v",
+			r.Family, r.Table, r.Protocol, r.Type, r.Dst, r.LinkIndex, r.Priority, routeOifs(r)))
+	}
+	slices.Sort(keys)
+	return keys
+}

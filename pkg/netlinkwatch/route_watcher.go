@@ -1068,7 +1068,7 @@ func (w *RouteWatcher) syncRequested() error {
 // that family returns ENOENT; map that to an empty slice so pruning the last
 // route of a table succeeds.
 func listTableFamily(family int, table uint32) ([]netlink.Route, error) {
-	routes, err := netlinksub.ListTableRoutes(family, table)
+	routes, err := dumpTableRoutes(family, table)
 	if family != unix.AF_UNSPEC && errors.Is(err, unix.ENOENT) {
 		return nil, nil
 	}
