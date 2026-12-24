@@ -259,6 +259,10 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			}
 			dumps.Store(0)
 			dumpTime.Store(0)
+			errMu.Lock()
+			startErrs := subErrs
+			subErrs = nil
+			errMu.Unlock()
 			load := loadAvg()
 			cpu0, wall0 := cpuTime(), time.Now()
 			deletedAt := map[netip.Prefix]time.Time{}
@@ -304,9 +308,9 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 				lags = append(lags, lag)
 			}
 			slices.Sort(lags)
-			t.Logf("routes=%d rate=%d/s removals=%d lag median=%v p90=%v max=%v drained %v after the last; cpu=%.2f cores over %v; dumps=%d (%.0f%% of wall time); subscription errors=%q; load=%q",
+			t.Logf("routes=%d rate=%d/s removals=%d lag median=%v p90=%v max=%v drained %v after the last; cpu=%.2f cores over %v; dumps=%d (%.0f%% of wall time); subscription errors=%q (%q before); load=%q",
 				n, rate, len(lags), lags[len(lags)/2], lags[len(lags)*9/10], lags[len(lags)-1], drained.Round(time.Millisecond),
-				cpu.Seconds()/wall.Seconds(), wall.Round(time.Millisecond), nDumps, 100*inDumps.Seconds()/wall.Seconds(), errs, load)
+				cpu.Seconds()/wall.Seconds(), wall.Round(time.Millisecond), nDumps, 100*inDumps.Seconds()/wall.Seconds(), errs, startErrs, load)
 		})
 	}
 }
