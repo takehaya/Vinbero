@@ -8,8 +8,8 @@ import (
 // MaxFunctionLocals and MaxModuleLocals bound the locals one function, and
 // all of a module's functions together, may declare.
 //
-// A function declares its locals as runs of a count and a type, so five
-// bytes can declare 2^32 locals. wazero allocates 8 bytes for each when it
+// A function declares its locals as runs of a count and a type, so seven
+// bytes can declare 2^32 - 1 locals. wazero allocates 8 bytes for each when it
 // decodes the module, and its compiler keeps state for each, on the daemon's
 // Go heap and outside any limit of its own. In the SDK examples, a function
 // built with Go declares at most 20 locals and one built with TinyGo 671; a

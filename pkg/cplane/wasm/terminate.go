@@ -31,7 +31,8 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 // loops and ifs in one function (10,000 compile in 0.5 to 2 seconds,
 // 20,000 in 2 to 10), and the checks add a loop after every call, so
 // without a limit they would make a function of many calls slow to
-// compile. Each call adds a check, so the limit also bounds the calls of a
+// compile. The limit bounds that cost for one function, not for a module
+// of many such functions. Each call adds a check, so the limit also bounds the calls of a
 // function, and with MaxMutableGlobals the memory wazero takes to reload
 // the mutable globals after them. It does not bound every cost of wazero's
 // compiler that grows faster than a function's size: branches (br_if, the

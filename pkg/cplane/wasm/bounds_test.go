@@ -249,7 +249,7 @@ func moduleLocals(extra int) []byte {
 	return codeWithLocals(locals...)
 }
 
-// Five bytes declare up to 2^32 locals, each 8 bytes of wazero's decoded
+// Seven bytes declare up to 2^32 - 1 locals, each 8 bytes of wazero's decoded
 // module and state in its compiler. One function may declare at most
 // MaxFunctionLocals and the module at most MaxModuleLocals.
 func TestTooManyLocalsAreRefused(t *testing.T) {
