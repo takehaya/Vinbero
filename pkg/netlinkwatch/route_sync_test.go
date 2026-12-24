@@ -106,7 +106,7 @@ func TestSyncTableListsUnderTheCurrentRegistration(t *testing.T) {
 	rsubs := &fakeRouteSubs{}
 	w.subscribe = rsubs.subscribe
 	lsubs := &fakeLinkSubs{}
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeList = lst.list
 	if err := w.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestSyncTableRetriesAFailedListing(t *testing.T) {
 	rsubs := &fakeRouteSubs{}
 	w.subscribe = rsubs.subscribe
 	lsubs := &fakeLinkSubs{}
-	w.linkSubscribe = lsubs.subscribe
+	lsubs.install(w)
 	w.routeList = func(table uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -218,7 +218,8 @@ func TestFailingListingsDoNotPutOffTheRetry(t *testing.T) {
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
 	rsubs, lsubs := &fakeRouteSubs{}, &fakeLinkSubs{}
-	w.subscribe, w.linkSubscribe = rsubs.subscribe, lsubs.subscribe
+	w.subscribe = rsubs.subscribe
+	lsubs.install(w)
 	w.routeList = func(table uint32) ([]netlink.Route, error) {
 		// Table 100 fails its first listing only, table 200 every one.
 		if table == 200 || lists.Add(1) == 1 {

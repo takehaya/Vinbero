@@ -1258,7 +1258,8 @@ refused before startup by the import check on a host that does not provide `gran
 
 The MUP and EVPN context input envelopes do not include grants. What an envelope carries is the
 context assignment by which the host narrows routes, the maximum number of paths the host passes
-at once (the input policy's `max_paths`; default 4096, maximum 65536), and the operator's payload.
+at once (the input policy's `max_paths`; default 4096, maximum 65536), the call timeout of a WASM
+instance, and the operator's payload.
 A plugin registered with contexts can read grants through the same function, so the envelope
 format need not change.
 
@@ -1268,10 +1269,17 @@ A context grant's `route_targets` are written in the
 the administrator (RFC 5701) is carried in a different attribute and matches no route. Like
 numbers that do not fit their range, it is refused at registration.
 
-When no limits are specified, the SDK's `routes.View` and `resolve.Engine` set the number of
-paths kept, the byte count (2 KiB per path, at least 8 MiB) and the evaluation work (256 per path,
-at least 2^20) to match the envelope's `max_paths`. The MUP and EVPN controllers use these
-defaults, so raising the policy's `max_paths` also raises the routes the guest can hold.
+When no limits are specified, the SDK's `routes.View` sets the number of paths kept and the byte
+count (2 KiB per path, at least 8 MiB) to match the envelope's `max_paths`. The evaluation work of
+`resolve.Engine` follows the call timeout the host also sends in the envelope of a WASM instance,
+not `max_paths`, because the host stops a call at that timeout however many paths it carries:
+2^18 units per second, 2^19 for the default of 2 seconds. An evaluation that needs more reports
+its input incomplete instead of being stopped, and raising `call_timeout_ms` raises the bound in
+proportion, up to 2^31 - 1 units. A native controller gets no call timeout, since its units cost much less, and keeps
+256 units per path, at least 2^20, without counting the supporting paths a result copies. So does
+a guest whose envelope the call timeout alone would take past `max_buffer_bytes`, from which the
+host leaves it out. The MUP and EVPN controllers use these defaults, so raising the policy's
+`max_paths` also raises the routes the guest can hold.
 The WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) and the quota on what a
 plugin can hold (`settings.cplane_plugins.quotas.max_headend_entries` and others) are separate
 settings. A MUP controller with more than 4096 sessions also needs its quota raised. The number of
@@ -1284,7 +1292,9 @@ set can be declared again after the quota is lowered.
 A declaration's size limit is 512 bytes (wire size) per allowed entry, and the limit is never below 16 MiB.
 With an old host that does not send the envelope's `max_paths`, or a guest built with an old SDK
 that does not know the field, the default stays at 4096 paths, so holding more routes than that
-needs both host and guest at this version. If the memory limit is too small for the number of
+needs both host and guest at this version. Without the envelope's call timeout, from an old host or
+in a guest built with an SDK that does not know it, the work stays at 256 units per path, at least
+2^20, without counting the copied supporting paths. If the memory limit is too small for the number of
 paths, the guest runs out of memory and traps instead of reporting insufficient input, and stops
 after repeated restarts. Set `max_paths` and the memory limit together.
 

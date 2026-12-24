@@ -1,9 +1,13 @@
 package netlinksub
 
 import (
+	"errors"
 	"fmt"
+	"net"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,3 +33,197 @@ func ListTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 	_ = h.SetStrictCheck(true) // refused: the request is sent as without it
 	return h.RouteListFiltered(family, &netlink.Route{Table: int(table)}, netlink.RT_FILTER_TABLE)
 }
+
+// ListTableRoutesNoEncap lists the routes of one routing table as
+// ListTableRoutes does, but decodes them here (decodeRoute) and not with
+// the netlink library: only what says where a route sends a packet, not its
+// encapsulation. The library fails a whole listing on one route it cannot
+// decode, such as a seg6 encapsulation that carries an HMAC TLV, and a table
+// holding such a route could then never be read. Cloned (cached) routes and
+// the entries of families other than IPv4 and IPv6 are left out. A dump the
+// kernel interrupted returns netlink.ErrDumpInterrupted with the routes
+// read.
+func ListTableRoutesNoEncap(family int, table uint32) ([]netlink.Route, error) {
+	sock, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, fmt.Errorf("open a route socket: %w", err)
+	}
+	defer sock.Close()
+	// Refused: the kernel sends every table, and the table is checked below.
+	_ = unix.SetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
+	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: sock}}
+	msg := &nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}}
+	req.AddData(msg)
+	if table < 256 {
+		msg.Table = uint8(table)
+	} else {
+		req.AddData(nl.NewRtAttr(unix.RTA_TABLE, nl.Uint32Attr(table)))
+	}
+	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
+	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+		return nil, err
+	}
+	var routes []netlink.Route
+	for _, m := range msgs {
+		r, ok, derr := decodeRoute(m)
+		if derr != nil {
+			return nil, derr
+		}
+		if !ok || family != unix.AF_UNSPEC && r.Family != family || r.Flags&unix.RTM_F_CLONED != 0 ||
+			table != unix.RT_TABLE_UNSPEC && uint32(r.Table) != table {
+			continue
+		}
+		routes = append(routes, r)
+	}
+	return routes, err
+}
+
+// FIBMatchNoEncap looks dst up as a packet the host sends meets the ip
+// rules, and returns the route that matched, with every next hop of a
+// multipath one (RTM_F_FIB_MATCH), as netlink.RouteGetWithOptions does with
+// FIBMatch. The route is decoded as ListTableRoutesNoEncap decodes routes,
+// so an encapsulation the library cannot decode does not fail the lookup.
+func FIBMatchNoEncap(dst net.IP) ([]netlink.Route, error) {
+	family, addr := unix.AF_INET6, dst.To16()
+	if v4 := dst.To4(); v4 != nil {
+		family, addr = unix.AF_INET, v4
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_REQUEST)
+	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{
+		Family: uint8(family), Dst_len: uint8(8 * len(addr)), Flags: unix.RTM_F_LOOKUP_TABLE | unix.RTM_F_FIB_MATCH,
+	}})
+	req.AddData(nl.NewRtAttr(unix.RTA_DST, addr))
+	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
+	if err != nil {
+		return nil, err
+	}
+	var routes []netlink.Route
+	for _, m := range msgs {
+		r, ok, err := decodeRoute(m)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			routes = append(routes, r)
+		}
+	}
+	return routes, nil
+}
+
+// decodeRoute decodes a route message: family, table, type, protocol,
+// scope, TOS, flags, destination (the zero prefix of its length when there
+// is none, as the library has it), preferred source, device, input device,
+// gateway or via, metric, and each multipath member's device, gateway or
+// via, weight and flags. Everything else, an encapsulation included, is passed over. It
+// reports false for a message of another family than IPv4 and IPv6, and an
+// error for one that is not a well-formed route message.
+func decodeRoute(m []byte) (netlink.Route, bool, error) {
+	if len(m) < unix.SizeofRtMsg {
+		return netlink.Route{}, false, fmt.Errorf("route message of %d bytes", len(m))
+	}
+	msg := nl.DeserializeRtMsg(m)
+	if msg.Family != unix.AF_INET && msg.Family != unix.AF_INET6 {
+		return netlink.Route{}, false, nil
+	}
+	attrs, err := nl.ParseRouteAttr(m[msg.Len():])
+	if err != nil {
+		return netlink.Route{}, false, err
+	}
+	r := netlink.Route{
+		Family: int(msg.Family), Table: int(msg.Table), Type: int(msg.Type),
+		Protocol: netlink.RouteProtocol(msg.Protocol), Scope: netlink.Scope(msg.Scope),
+		Tos: int(msg.Tos), Flags: int(msg.Flags),
+	}
+	for _, a := range attrs {
+		if err := decodeRouteAttr(&r, msg, a.Attr.Type, a.Value); err != nil {
+			return netlink.Route{}, false, err
+		}
+	}
+	if r.Dst == nil {
+		zero, bits := net.IPv6zero, 8*net.IPv6len
+		if msg.Family == unix.AF_INET {
+			zero, bits = net.IPv4zero, 8*net.IPv4len
+		}
+		r.Dst = &net.IPNet{IP: zero, Mask: net.CIDRMask(int(msg.Dst_len), bits)}
+	}
+	return r, true, nil
+}
+
+// decodeRouteAttr sets the field of r that the attribute typ holds, for the
+// attributes decodeRoute reads.
+func decodeRouteAttr(r *netlink.Route, msg *nl.RtMsg, typ uint16, v []byte) error {
+	switch typ {
+	case unix.RTA_DST:
+		r.Dst = &net.IPNet{IP: net.IP(v), Mask: net.CIDRMask(int(msg.Dst_len), 8*len(v))}
+	case unix.RTA_PREFSRC:
+		r.Src = net.IP(v)
+	case unix.RTA_GATEWAY:
+		r.Gw = net.IP(v)
+	case unix.RTA_VIA:
+		via := &netlink.Via{}
+		if err := via.Decode(v); err != nil {
+			return err
+		}
+		r.Via = via
+	case unix.RTA_OIF, unix.RTA_IIF, unix.RTA_PRIORITY, unix.RTA_TABLE:
+		if len(v) < 4 {
+			return fmt.Errorf("route attribute %d of %d bytes", typ, len(v))
+		}
+		n := int(nl.NativeEndian().Uint32(v))
+		switch typ {
+		case unix.RTA_OIF:
+			r.LinkIndex = n
+		case unix.RTA_IIF:
+			r.ILinkIndex = n
+		case unix.RTA_PRIORITY:
+			r.Priority = n
+		default:
+			r.Table = n
+		}
+	case unix.RTA_MULTIPATH:
+		hops, err := decodeMultipath(v)
+		if err != nil {
+			return err
+		}
+		r.MultiPath = hops
+	}
+	return nil
+}
+
+// decodeMultipath decodes the members of an RTA_MULTIPATH attribute.
+func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
+	var hops []*netlink.NexthopInfo
+	for len(v) > 0 {
+		if len(v) < unix.SizeofRtNexthop {
+			return nil, errors.New("RTA_MULTIPATH: short next hop")
+		}
+		nh := nl.DeserializeRtNexthop(v)
+		n := int(nh.RtNexthop.Len)
+		if n < unix.SizeofRtNexthop || n > len(v) {
+			return nil, fmt.Errorf("RTA_MULTIPATH: next hop of length %d in %d bytes", n, len(v))
+		}
+		attrs, err := nl.ParseRouteAttr(v[unix.SizeofRtNexthop:n])
+		if err != nil {
+			return nil, err
+		}
+		info := &netlink.NexthopInfo{LinkIndex: int(nh.RtNexthop.Ifindex), Hops: int(nh.RtNexthop.Hops), Flags: int(nh.RtNexthop.Flags)}
+		for _, a := range attrs {
+			switch a.Attr.Type {
+			case unix.RTA_GATEWAY:
+				info.Gw = net.IP(a.Value)
+			case unix.RTA_VIA:
+				via := &netlink.Via{}
+				if err := via.Decode(a.Value); err != nil {
+					return nil, err
+				}
+				info.Via = via
+			}
+		}
+		hops = append(hops, info)
+		v = v[min(nlmsgAlign(n), len(v)):]
+	}
+	return hops, nil
+}
+
+func nlmsgAlign(n int) int { return (n + unix.NLMSG_ALIGNTO - 1) &^ (unix.NLMSG_ALIGNTO - 1) }

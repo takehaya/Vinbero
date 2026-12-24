@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -248,7 +249,8 @@ func TestBumNativeLocalCopy(t *testing.T) {
 
 // A BD whose device finds no room in bum_tx_map gets no devmap (tc path):
 // a devmap sending to a device outside the map could leave copies on a
-// queue without the egress program.
+// queue without the egress program. It is retried, and gets its devmap once
+// there is room.
 func TestBumNativeTxMapFull(t *testing.T) {
 	h := newXDPTestHelperWithConstants(t, xdpBumNativeConstants)
 	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP },
@@ -269,5 +271,22 @@ func TestBumNativeTxMapFull(t *testing.T) {
 	}
 	if _, ok := s.unserved[bumTestBD]; !ok {
 		t.Error("the BD is not recorded as falling back")
+	}
+	if !s.retryPending() {
+		t.Fatal("the BD is not retried")
+	}
+	var key uint32
+	var v devmapVal
+	if !h.objs.BumTxMap.Iterate().Next(&key, &v) {
+		t.Fatal("bum_tx_map is empty")
+	}
+	if err := h.objs.BumTxMap.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	s.retryPoll = 5 * time.Millisecond
+	startWatch(t, s)
+	waitUntil(t, "the BD was not built once bum_tx_map had room", func() bool { return !s.retryPending() })
+	if devmapEntries(t, h.objs.BumFloodMap, bumTestBD) == nil {
+		t.Error("no devmap once bum_tx_map had room")
 	}
 }

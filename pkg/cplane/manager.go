@@ -1588,7 +1588,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	if err != nil {
 		return nil, err
 	}
-	config, err := policy.configure(reg.Config)
+	config, err := inputEnvelope(policy, reg)
 	if err != nil {
 		return nil, err
 	}
