@@ -391,6 +391,7 @@ func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	links := &fakeLinkSubs{}
 	links.install(w)
@@ -464,6 +465,7 @@ func TestRouteWatcherRetriesAFailedPrune(t *testing.T) {
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	links := &fakeLinkSubs{}
 	links.install(w)
