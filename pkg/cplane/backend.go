@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/cplane/native"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -61,6 +63,28 @@ func (m *Manager) validateBackend(reg *Registration) error {
 		return fmt.Errorf("%w: unknown backend %q", wasm.ErrAdmission, reg.Backend)
 	}
 	return nil
+}
+
+// envelopeCallTimeoutMs is the call timeout a WASM instance of reg runs
+// under, in whole milliseconds rounded up, as its input envelope states it so
+// the guest can size its work to it. The runtime takes the default for a
+// timeout that is not positive, and so does this. A native controller gets
+// zero and keeps the guest's bound that grows with its View: a unit of its
+// work costs much less than in WASM, so a bound sized at WASM speed would
+// refuse work it finishes in time.
+func envelopeCallTimeoutMs(reg Registration) uint32 {
+	if reg.Backend != BackendWASM {
+		return 0
+	}
+	timeout := reg.Limits.CallTimeout
+	if timeout <= 0 {
+		timeout = wasm.DefaultLimits().CallTimeout
+	}
+	ms := int64(timeout / time.Millisecond)
+	if timeout%time.Millisecond != 0 {
+		ms++
+	}
+	return uint32(min(ms, math.MaxUint32))
 }
 
 // One factory is used for initial registration, replacement and restart.

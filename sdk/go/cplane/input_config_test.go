@@ -23,7 +23,8 @@ func TestDecodeInputConfigMatchesHostProtobuf(t *testing.T) {
 			{Name: "l2", Families: []string{"evpn"}},
 			{Name: "v4", Families: []string{"vpnv4", "ipv4_unicast"}},
 		},
-		MaxPaths: 1024,
+		MaxPaths:      1024,
+		CallTimeoutMs: 2000,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +47,8 @@ func TestDecodeInputConfigMatchesHostProtobuf(t *testing.T) {
 			{Name: "l2", Families: []string{"evpn"}},
 			{Name: "v4", Families: []string{"vpnv4", "ipv4_unicast"}},
 		},
-		MaxPaths: 1024,
+		MaxPaths:      1024,
+		CallTimeoutMs: 2000,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("config = %+v, want %+v", got, want)
