@@ -6,6 +6,8 @@ import (
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
 // holdAdvertiseDeclLocked records routes, resolved by the scope check, as the
@@ -37,17 +39,12 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 
 // withdrawAllLocked withdraws every route of the owner, which no longer
 // comes from an ADVERTISE declaration (forgotten even if the withdrawal fails
-// part way). A failure is owed (rebuildWithdrawOwed) apart from whatever
-// called it, which a replay can discard; once it succeeds, nothing is owed.
-// Called with applyMu held.
+// part way). A failure is owed (withdrawalOwed) apart from whatever called
+// it, which a replay can discard; once it succeeds, nothing is owed. Called
+// with applyMu held.
 func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	p.forgetAdvertiseDeclLocked()
-	if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
-		p.setRebuildWithdrawOwedLocked(true)
-		return err
-	}
-	p.setRebuildWithdrawOwedLocked(false)
-	return nil
+	return p.advertise.WithdrawOwner(ctx, p.owner)
 }
 
 // unownedKey names a route whose SID is not the plugin's any more, by its
@@ -171,17 +168,19 @@ func (p *PluginOps) retryAdvertiseReconcile() {
 // composition was there to apply again -- the replay restated none, or a newer
 // declaration made it stale -- so nothing else would.
 func (p *PluginOps) retryRebuildWithdraw() {
-	// Looked at under mu first: the worker runs this before each batch,
-	// and must not wait on applyMu for nothing (a takeover holds it).
-	p.mu.Lock()
-	owed := p.rebuildWithdrawOwed
-	p.mu.Unlock()
-	if !owed {
+	// Looked at before applyMu first: the worker runs this before each
+	// batch, and must not wait on applyMu for nothing (a takeover holds it).
+	if !p.withdrawalOwed() {
 		return
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	if !p.rebuildWithdrawOwed {
+	// The withdrawal is the owner's, so only a generation that holds it
+	// does it: not one still taking it over, whose registration can fail.
+	p.mu.Lock()
+	holds := p.gen.followsBindings()
+	p.mu.Unlock()
+	if !holds {
 		return
 	}
 	if err := p.payRebuildWithdrawLocked(); err != nil {
@@ -248,6 +247,37 @@ func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
 	p.inheritAdvertiseDeclLocked(old)
 }
 
+// inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a plugin
+// without an input policy whose takeover pruned what p's capabilities or
+// scope no longer cover. A route p may not advertise -- without the
+// capability, outside its scope, or naming a SID or a behavior that is not
+// p's -- is left out, so a later re-registration that allows it again does
+// not put it back without a declaration. What only a binding refuses stays:
+// a binding edit decides that.
+func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.inheritAdvertiseDeclLocked(old)
+	if !p.advertiseDeclHeld {
+		return
+	}
+	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
+		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
+			return false
+		}
+		// A unicast route names no VRF, so all of its check is p's: the
+		// prefix must lie in a locator p was granted.
+		if r.Family == bgp.FamilyIPv6Unicast {
+			if _, err := p.guard.resolveAdvertised(r); err != nil {
+				return false
+			}
+		}
+		_, err := p.bindOwnedAdvertisementSID(r, false)
+		return err == nil
+	})
+	p.advertisedIndependently = p.advertisedIndependently && len(p.advertiseDecl) > 0
+}
+
 // inheritAdvertiseDeclLocked is inheritAdvertiseDecl for a caller holding
 // applyMu.
 func (p *PluginOps) inheritAdvertiseDeclLocked(old *PluginOps) {
@@ -256,12 +286,11 @@ func (p *PluginOps) inheritAdvertiseDeclLocked(old *PluginOps) {
 		p.advertisedIndependently = old.advertisedIndependently
 	}
 	old.mu.Lock()
-	owed := old.bindingReconcileOwed || old.advertiseReconcileOwed || old.rebuildWithdrawOwed
+	owed := old.bindingReconcileOwed || old.advertiseReconcileOwed
 	old.mu.Unlock()
-	if old.rebuildWithdrawOwed {
-		p.setRebuildWithdrawOwedLocked(true)
-	}
-	if !owed {
+	// A withdrawal still owed is the owner's, so p owes it already
+	// (withdrawalOwed), and the binding edit behind it too.
+	if !owed && !p.withdrawalOwed() {
 		return
 	}
 	p.mu.Lock()

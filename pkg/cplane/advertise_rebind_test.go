@@ -41,7 +41,7 @@ func advertiseOps(t *testing.T, leases *Leases) (*PluginOps, *AdvertiseSet, *fak
 	t.Helper()
 	set := NewAdvertiseSet(&fakeAdvertiser{}, leases)
 	sids := NewLocalSIDSet(&fakeAllocator{}, newFakeSIDOps(), nil, nil)
-	if _, _, err := sids.Apply(ownerA, []LocalSID{{Name: "s", Locator: "main", Slot: 32}}, unlimited); err != nil {
+	if _, _, err := sids.Apply(ownerA, []LocalSID{{Name: "s", Locator: "main", Slot: 33}}, unlimited); err != nil {
 		t.Fatalf("allocate sid: %v", err)
 	}
 	bindings := testBindings()
@@ -1938,6 +1938,401 @@ func TestABindingEditReachesAReplacingGeneration(t *testing.T) {
 	})
 	if len(seen) != 2 || seen[1] != succ {
 		t.Fatalf("the edit reached %d generations, want the old one and its successor", len(seen))
+	}
+}
+
+// successorOps is a new instance of the plugin advertiseOps built, over the
+// same routes and local SIDs, with guard.
+func successorOps(t *testing.T, old *PluginOps, guard *Guard) *PluginOps {
+	t.Helper()
+	succ, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: old.advertise,
+		LocalSIDs: old.localSIDs, Capabilities: testCaps(), Guard: guard,
+	})
+	if err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	succ.applyMu = old.applyMu
+	return succ
+}
+
+// takeOver has succ take over the owner's state from old, as a
+// re-registration does.
+func takeOver(t *testing.T, succ, old *PluginOps) {
+	t.Helper()
+	m := &Manager{logger: zap.NewNop()}
+	reg := Registration{Name: "p"}
+	if err := m.takeOverOwnerState(context.Background(), reg, &plugin{name: "p", ops: succ}, &plugin{name: "p", ops: old}, false); err != nil {
+		t.Fatalf("takeover: %v", err)
+	}
+}
+
+// Without an input policy a re-registration keeps the routes, and the new
+// instance takes over the declaration they came from: a route an unbind
+// withdrew before the re-registration comes back when the VRF is bound
+// again, though the new instance has not declared yet.
+func TestAReRegistrationCarriesTheDeclaration(t *testing.T) {
+	old, set, bindings := advertiseOps(t, NewLeases())
+	if err := declareAdvertise(t, old, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	blue, _ := bindings.Get(testVRF)
+	bindings.remove(testVRF)
+	if _, err := old.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	succ := successorOps(t, old, old.guard)
+	takeOver(t, succ, old)
+	bindings.set(testVRF, blue)
+	if _, err := succ.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if live := set.LiveRoutes(ownerA); len(live) != 1 || live[0].Prefix != "10.7.0.0/24" {
+		t.Fatalf("after the rebind the new instance originates %+v, want the declared route back", live)
+	}
+}
+
+// A route a re-registration withdrew because its scope no longer covers it
+// is not carried over: a later re-registration whose scope covers it again
+// does not put it back on a binding edit, as the plugin has not declared it
+// since.
+func TestANarrowedReRegistrationDoesNotCarryWhatItPruned(t *testing.T) {
+	old, set, bindings := advertiseOps(t, NewLeases())
+	if err := declareAdvertise(t, old, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	narrow := narrowScope(t)
+	narrow.VRFs = nil
+	mid := successorOps(t, old, NewGuard(narrow, testLocators(), bindings))
+	takeOver(t, mid, old)
+	if n := set.LiveCount(ownerA); n != 0 {
+		t.Fatalf("a scope without the VRF kept %d routes", n)
+	}
+
+	succ := successorOps(t, mid, old.guard)
+	takeOver(t, succ, mid)
+	bindings.set(testVRF, vrfbgp.Binding{VRFName: testVRF, RD: testRD, ExportRTs: []string{"65000:999"}}.Normalize())
+	if _, err := succ.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if live := set.LiveRoutes(ownerA); len(live) != 0 {
+		t.Fatalf("a binding edit put back %+v, which a narrowed scope had withdrawn", live)
+	}
+}
+
+// A route an unbind failed to withdraw, which the re-registration's prune
+// then withdrew for want of a binding, is still the plugin's: it comes back
+// when the VRF is bound again.
+func TestAReRegistrationKeepsARouteOnlyItsBindingRefuses(t *testing.T) {
+	old, set, bindings := advertiseOps(t, NewLeases())
+	adv := set.adv.(*fakeAdvertiser)
+	if err := declareAdvertise(t, old, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	adv.mu.Lock()
+	adv.failWithdraw = "10.7.0.0/24"
+	adv.mu.Unlock()
+	blue, _ := bindings.Get(testVRF)
+	bindings.remove(testVRF)
+	if _, err := old.ReconcileAdvertised(context.Background()); err == nil {
+		t.Fatal("an unbind whose withdrawal failed reported success")
+	}
+	adv.mu.Lock()
+	adv.failWithdraw = ""
+	adv.mu.Unlock()
+
+	succ := successorOps(t, old, old.guard)
+	takeOver(t, succ, old)
+	if n := set.LiveCount(ownerA); n != 0 {
+		t.Fatalf("the prune left %d routes in a VRF with no binding", n)
+	}
+	bindings.set(testVRF, blue)
+	if _, err := succ.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if n := set.LiveCount(ownerA); n != 1 {
+		t.Fatalf("after the rebind the new instance originates %d routes, want the declared route back", n)
+	}
+}
+
+// A route off the wire through a re-registration that does not claim its
+// endpoint behavior is not carried over that re-registration, so one that
+// claims it again does not put the route back without a declaration.
+func TestARevokedBehaviorIsNotCarriedOver(t *testing.T) {
+	old, set, bindings := advertiseOps(t, NewLeases())
+	old.behaviors = []uint16{0x8001}
+	route := declaredVPNRoute("10.7.0.0/24")
+	route.EndpointBehavior = 0x8001
+	if err := declareAdvertise(t, old, route); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	blue, _ := bindings.Get(testVRF)
+	bindings.remove(testVRF)
+	if _, err := old.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	mid := successorOps(t, old, old.guard)
+	takeOver(t, mid, old)
+	succ := successorOps(t, mid, old.guard)
+	succ.behaviors = []uint16{0x8001}
+	takeOver(t, succ, mid)
+	bindings.set(testVRF, blue)
+	if _, err := succ.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if live := set.LiveRoutes(ownerA); len(live) != 0 {
+		t.Fatalf("a binding edit put back %+v, whose behavior a re-registration had not claimed", live)
+	}
+}
+
+// A unicast route a re-registration withdrew because its locators no longer
+// cover the prefix is not carried over, so one granted the locator again
+// does not put it back without a declaration.
+func TestANarrowedLocatorIsNotCarriedOver(t *testing.T) {
+	old, set, bindings := advertiseOps(t, NewLeases())
+	route := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: "fd00:1:0:1::/64", NextHop: "2001:db8::1"}
+	if err := declareAdvertise(t, old, route); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	narrow := narrowScope(t)
+	narrow.Locators = []string{"second"}
+	mid := successorOps(t, old, NewGuard(narrow, testLocators(), bindings))
+	takeOver(t, mid, old)
+	if n := set.LiveCount(ownerA); n != 0 {
+		t.Fatalf("a scope without the locator kept %d routes", n)
+	}
+
+	succ := successorOps(t, mid, old.guard)
+	takeOver(t, succ, mid)
+	bindings.set(testVRF, vrfbgp.Binding{VRFName: testVRF, RD: testRD, ExportRTs: []string{"65000:999"}}.Normalize())
+	if _, err := succ.ReconcileAdvertised(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if live := set.LiveRoutes(ownerA); len(live) != 0 {
+		t.Fatalf("a binding edit put back %+v, which a narrowed locator grant had withdrawn", live)
+	}
+}
+
+// A successor without an input policy does not take routes its predecessor's
+// rebuild owed withdrawing for its own declaration: they are withdrawn.
+func TestAnOwedWithdrawalIsNotTakenOverAsADeclaration(t *testing.T) {
+	old, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := old.guard.bindings.(*fakeBindingSource)
+	adv.mu.Lock()
+	adv.failWithdraw = "10.7.0.0/24"
+	adv.mu.Unlock()
+	blue, _ := bindings.Get(testVRF)
+	blue.RD = "65000:77"
+	bindings.set(testVRF, blue)
+	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("a rebuild whose withdrawal failed reported success")
+	}
+	adv.mu.Lock()
+	adv.failWithdraw = ""
+	adv.mu.Unlock()
+	old.retire()
+
+	succ, err := NewPluginOps(PluginOpsConfig{
+		Owner: old.owner, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: old.advertise,
+		LocalSIDs: old.localSIDs, Capabilities: testCaps(), Guard: old.guard,
+	})
+	if err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	succ.applyMu = old.applyMu
+	if err := succ.Publish(); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	succ.inheritAdvertiseDeclInScope(old)
+	blue.RD = testRD
+	bindings.set(testVRF, blue)
+	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if n := succ.advertise.LiveCount(succ.owner); n != 0 {
+		t.Fatalf("the successor keeps %d routes its predecessor owed withdrawing", n)
+	}
+}
+
+// A successor that is not published yet, or stopped keeping its state,
+// retries the withdrawal its predecessor owed.
+func TestAnUnpublishedSuccessorRetriesAnOwedWithdrawal(t *testing.T) {
+	old, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := old.guard.bindings.(*fakeBindingSource)
+	adv.mu.Lock()
+	adv.failWithdraw = "10.7.0.0/24"
+	adv.mu.Unlock()
+	blue, _ := bindings.Get(testVRF)
+	blue.RD = "65000:77"
+	bindings.set(testVRF, blue)
+	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("a rebuild whose withdrawal failed reported success")
+	}
+	adv.mu.Lock()
+	adv.failWithdraw = ""
+	adv.mu.Unlock()
+	old.retire()
+
+	succ, err := NewPluginOps(PluginOpsConfig{
+		Owner: old.owner, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: old.advertise,
+		LocalSIDs: old.localSIDs, Capabilities: testCaps(), Guard: old.guard,
+	})
+	if err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	succ.applyMu = old.applyMu
+	succ.inheritAdvertiseDeclInScope(old)
+	succ.RetryPending()
+	if n := succ.advertise.LiveCount(succ.owner); n != 0 {
+		t.Fatalf("after the retry the successor keeps %d routes its predecessor owed withdrawing", n)
+	}
+}
+
+// A re-registration without an input policy withdraws the routes its
+// predecessor still owed withdrawing before it re-derives what it took over:
+// they are not moved to the binding's new RD.
+func TestAReRegistrationWithdrawsWhatItsPredecessorOwed(t *testing.T) {
+	old, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := old.guard.bindings.(*fakeBindingSource)
+	adv.mu.Lock()
+	adv.failWithdraw = "10.7.0.0/24"
+	adv.mu.Unlock()
+	blue, _ := bindings.Get(testVRF)
+	blue.RD = "65000:77"
+	bindings.set(testVRF, blue)
+	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("a rebuild whose withdrawal failed reported success")
+	}
+	adv.mu.Lock()
+	adv.failWithdraw = ""
+	adv.mu.Unlock()
+	old.retire()
+
+	succ, err := NewPluginOps(PluginOpsConfig{
+		Owner: old.owner, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: old.advertise,
+		LocalSIDs: old.localSIDs, Capabilities: old.caps, Guard: old.guard,
+	})
+	if err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	succ.applyMu = old.applyMu
+	takeOver(t, succ, old)
+	if live := succ.advertise.LiveRoutes(succ.owner); len(live) != 0 {
+		t.Fatalf("the successor originates %+v, which its predecessor owed withdrawing", live)
+	}
+	if succ.withdrawalOwed() {
+		t.Fatal("the withdrawal is still owed after the successor paid it")
+	}
+}
+
+// A re-registration whose predecessor's owed withdrawal still fails is not
+// reported as one that removed what the new grants refuse.
+func TestAReRegistrationFailsWhileAnOwedWithdrawalDoes(t *testing.T) {
+	old, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := old.guard.bindings.(*fakeBindingSource)
+	adv.mu.Lock()
+	adv.failWithdraw = "10.7.0.0/24"
+	adv.mu.Unlock()
+	blue, _ := bindings.Get(testVRF)
+	blue.RD = "65000:77"
+	bindings.set(testVRF, blue)
+	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("a rebuild whose withdrawal failed reported success")
+	}
+	old.retire()
+
+	succ, err := NewPluginOps(PluginOpsConfig{
+		Owner: old.owner, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: old.advertise,
+		LocalSIDs: old.localSIDs, Capabilities: old.caps, Guard: old.guard,
+	})
+	if err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	succ.applyMu = old.applyMu
+	if _, err := succ.PruneOutOfScope(t.Context()); err == nil {
+		t.Fatal("the prune reported success with a route its predecessor owed withdrawing still on the wire")
+	}
+	if !succ.withdrawalOwed() {
+		t.Fatal("the failed withdrawal is no longer owed")
+	}
+}
+
+// A withdrawal a failed re-registration still owed is owed by the owner, so
+// a later registration, with no instance left to take it from, withdraws the
+// routes rather than moving them to the binding's new RD.
+func TestALaterRegistrationPaysAWithdrawalAFailedOneOwed(t *testing.T) {
+	old, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := old.guard.bindings.(*fakeBindingSource)
+	adv.mu.Lock()
+	adv.failWithdraw = "10.7.0.0/24"
+	adv.mu.Unlock()
+	blue, _ := bindings.Get(testVRF)
+	blue.RD = "65000:77"
+	bindings.set(testVRF, blue)
+	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("a rebuild whose withdrawal failed reported success")
+	}
+	old.retire()
+	instance := func() *PluginOps {
+		ops, err := NewPluginOps(PluginOpsConfig{
+			Owner: old.owner, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: old.advertise,
+			LocalSIDs: old.localSIDs, Capabilities: old.caps, Guard: old.guard,
+		})
+		if err != nil {
+			t.Fatalf("ops: %v", err)
+		}
+		ops.applyMu = old.applyMu
+		return ops
+	}
+	failed := instance()
+	failed.inheritAdvertiseDeclInScope(old)
+	if _, err := failed.PruneOutOfScope(t.Context()); err == nil {
+		t.Fatal("the prune reported success with the owed withdrawal still failing")
+	}
+	// The failed registration is gone; BGP recovers, and the plugin is
+	// registered again.
+	adv.mu.Lock()
+	adv.failWithdraw = ""
+	adv.mu.Unlock()
+	if _, err := instance().PruneOutOfScope(t.Context()); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if live := old.advertise.LiveRoutes(old.owner); len(live) != 0 {
+		t.Fatalf("the later registration originates %+v, which a failed one owed withdrawing", live)
+	}
+}
+
+// A generation still taking the owner over does not do the owner's owed
+// withdrawal: its registration can fail, and the predecessor still runs.
+func TestATakingOverGenerationLeavesTheOwedWithdrawal(t *testing.T) {
+	old, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := old.guard.bindings.(*fakeBindingSource)
+	adv.mu.Lock()
+	adv.failWithdraw = "10.7.0.0/24"
+	adv.mu.Unlock()
+	blue, _ := bindings.Get(testVRF)
+	blue.RD = "65000:77"
+	bindings.set(testVRF, blue)
+	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("a rebuild whose withdrawal failed reported success")
+	}
+	adv.mu.Lock()
+	adv.failWithdraw = ""
+	adv.mu.Unlock()
+	succ, err := NewPluginOps(PluginOpsConfig{
+		Owner: old.owner, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: old.advertise,
+		LocalSIDs: old.localSIDs, Capabilities: old.caps, Guard: old.guard,
+	})
+	if err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	succ.applyMu = old.applyMu
+	forceGeneration(succ, genTakingOver)
+	succ.RetryPending()
+	if n := old.advertise.LiveCount(old.owner); n != 1 {
+		t.Fatalf("a generation taking the owner over withdrew its routes: %d left", n)
 	}
 }
 

@@ -994,7 +994,22 @@ back the rest. A route taken off the wire because the plugin
 released its local SID is not put back, even though the declaration still names it; if that
 withdrawal fails, the declaration keeps the route, because the SID stays too. A declaration
 whose application failed part way is not the starting point; the routes it left on the wire are,
-because the plugin was told it failed.
+because the plugin was told it failed. When a plugin without an input policy is registered again,
+or one with an input policy is registered again with the same input authority and configuration so
+that it keeps its state, the new instance takes over the previous instance's ADVERTISE declaration,
+so a route an unbind took off the wire before the re-registration comes back when the VRF is bound
+again. Routes the new instance may not advertise (it lacks the capability, the route is outside its
+scope, or it does not hold the SID or claim the endpoint behavior) are withdrawn at the
+re-registration and left out of what it takes over, so a later re-registration that allows them
+again does not put them back until the plugin declares them. A route kept off the wire only by a
+missing binding is taken over. A withdrawal of every route of the plugin that failed, for example
+in a composition rebuild, is owed by the plugin rather than the instance. When a plugin without an
+input policy is registered again, it is done before the new instance re-derives the routes it takes
+over, so those routes do not move to a new RD; if it fails, the re-registration fails as it does
+when other state outside the new grants cannot be removed, and the next registration does it
+first again. An instance with an input policy that keeps its state retries it. A failed
+re-derivation of ADVERTISE routes is not such a withdrawal: the new instance re-derives those
+routes with the binding's current values.
 
 Routes a plugin with an input policy advertises with ADVERTISE are re-derived the same way. For a
 plugin that uses a composition, whichever of the composition and the ADVERTISE declaration was

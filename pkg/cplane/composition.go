@@ -802,15 +802,14 @@ func (p *PluginOps) withdrawAndReapplyLocked(ctx context.Context, txn *applyTxn,
 	p.compositionValid = false
 	if p.advertise != nil {
 		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
-			// Repeated by the retry of txn, or on its own
-			// (retryRebuildWithdraw) when there is nothing to apply.
-			p.setRebuildWithdrawOwedLocked(true)
+			// Owed (withdrawalOwed): repeated by the retry of txn, or on
+			// its own (retryRebuildWithdraw) when there is nothing to
+			// apply.
 			if reapply {
 				p.holdForRetry(txn)
 			}
 			return false, false, err
 		}
-		p.setRebuildWithdrawOwedLocked(false)
 	}
 	// The input can be lost while the withdrawal runs (markInputLost takes
 	// only p.mu); a declaration of the lost input is not applied.
@@ -882,25 +881,21 @@ func (p *PluginOps) replayBegunLocked() bool {
 // the owner's routes were withdrawn first, so the rest of it is not applied.
 var errStaleAfterWithdrawal = errors.New("composition: the input changed while the plugin's routes were withdrawn")
 
-// payRebuildWithdrawLocked repeats the withdrawal a composition rebuild could
-// not finish (rebuildWithdrawOwed). Called with applyMu held.
+// payRebuildWithdrawLocked repeats a withdrawal of every route of the owner
+// that failed (withdrawalOwed): a composition rebuild's, or one by an
+// instance of the plugin before this one. Called with applyMu held.
 func (p *PluginOps) payRebuildWithdrawLocked() error {
-	if !p.rebuildWithdrawOwed || p.advertise == nil {
+	if !p.withdrawalOwed() {
 		return nil
 	}
-	if err := p.advertise.WithdrawOwner(context.Background(), p.owner); err != nil {
-		return err
-	}
-	p.setRebuildWithdrawOwedLocked(false)
-	return nil
+	return p.advertise.WithdrawOwner(context.Background(), p.owner)
 }
 
-// setRebuildWithdrawOwedLocked sets rebuildWithdrawOwed. Called with applyMu
-// held; it takes p.mu.
-func (p *PluginOps) setRebuildWithdrawOwedLocked(owed bool) {
-	p.mu.Lock()
-	p.rebuildWithdrawOwed = owed
-	p.mu.Unlock()
+// withdrawalOwed reports whether a withdrawal of every route of the owner
+// failed and is owed (AdvertiseSet.WithdrawalOwed). It is the owner's, so an
+// instance of the plugin owes what one before it failed to withdraw.
+func (p *PluginOps) withdrawalOwed() bool {
+	return p.advertise != nil && p.advertise.WithdrawalOwed(p.owner)
 }
 
 // compositionSeq is the commit sequence of the newest composition: txn, or

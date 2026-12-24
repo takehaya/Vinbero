@@ -969,6 +969,22 @@ wire にある経路を残します。どれも wire にないとき (compositio
 降ろした経路は、宣言に残っていても戻しません。その withdraw が失敗したときは SID も
 残るので、宣言からも外しません。適用が途中で失敗した宣言は元にせず、
 そのとき wire に残った経路を元にします。plugin には失敗を返しているためです。
+input policy を持たない plugin を登録し直したときと、input policy を持つ plugin を同じ
+入力の権限と設定で登録し直して状態を保つときは、新しい instance が前の instance の
+ADVERTISE の宣言を引き継ぐので、登録し直す前に unbind で降ろした経路も、bind し直した
+時点で戻ります。
+新しい instance が広告できない経路 (capability がない、scope の外にある、SID を持って
+いない、endpoint behavior を claim していない) は登録し直した時点で withdraw し、引き継ぐ
+宣言からも外します。後でそれを許す形で登録し直しても、plugin が宣言し直すまで戻しません。
+binding がないためだけに wire から降りている経路は引き継ぎます。
+composition の組み立て直しなどで plugin の経路すべての withdraw に失敗したときは、
+instance ではなく plugin がその withdraw を負います。input policy を持たない plugin を
+登録し直したときは、新しい instance が引き継いだ経路を再導出する前にその withdraw を行う
+ので、その経路が新しい RD に移ることはありません。失敗したときは、新しい権限の外にある他の
+状態を取り除けなかったときと同じく登録し直しは失敗し、次の登録でもまずその withdraw を
+行います。状態を保つ input policy を持つ instance は、その withdraw を再試行します。
+ADVERTISE の経路の再導出が失敗していたときは、これとは異なり、新しい instance がその経路を
+binding の今の値で再導出します。
 
 input policy を持つ plugin が ADVERTISE で広告した経路も、同じように再導出します。
 composition を使う plugin では、composition と ADVERTISE のうち後に宣言した方が経路を

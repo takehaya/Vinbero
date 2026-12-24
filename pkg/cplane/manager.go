@@ -1240,6 +1240,11 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
 	}
+	if old != nil && !p.ops.strictInputs {
+		// Without an input policy the routes stay as old left them, and
+		// so does what old declared to advertise, less what p may not.
+		p.ops.inheritAdvertiseDeclInScope(old.ops)
+	}
 	if p.ops.pruneFlushesOwner() {
 		m.ownerFlushed(reg.Name)
 	}

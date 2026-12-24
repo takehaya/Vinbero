@@ -130,6 +130,12 @@ type AdvertiseSet struct {
 	// live maps owner -> key -> route, the routes each owner has
 	// originated and not withdrawn.
 	live map[bpf.OwnerTag]map[string]AdvertisedRoute
+	// owed lists the owners a withdrawal of every route failed for
+	// (WithdrawOwner): what they still originate is owed withdrawing, not
+	// theirs to keep or re-derive. It is the owner's, so it outlives the
+	// plugin instance that failed, and holds until a withdrawal of every
+	// route succeeds or a declared set replaces them all.
+	owed map[bpf.OwnerTag]struct{}
 
 	// producerMu guards the per-owner advertiser views, which are built on
 	// first use and kept because the session tracks paths by the name they
@@ -477,8 +483,33 @@ func (a *AdvertiseSet) WithdrawOwner(ctx context.Context, owner bpf.OwnerTag) er
 	if len(current) == 0 {
 		delete(a.live, owner)
 	}
+	if firstErr != nil {
+		if a.owed == nil {
+			a.owed = make(map[bpf.OwnerTag]struct{})
+		}
+		a.owed[owner] = struct{}{}
+	} else {
+		delete(a.owed, owner)
+	}
 	a.mu.Unlock()
 	return firstErr
+}
+
+// WithdrawalOwed reports whether a withdrawal of every route of owner failed
+// and has not succeeded since (owed).
+func (a *AdvertiseSet) WithdrawalOwed(owner bpf.OwnerTag) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, owed := a.owed[owner]
+	return owed
+}
+
+// replacedAll records that a declared set replaced every route of owner, so a
+// withdrawal still owed has nothing left to take.
+func (a *AdvertiseSet) replacedAll(owner bpf.OwnerTag) {
+	a.mu.Lock()
+	delete(a.owed, owner)
+	a.mu.Unlock()
 }
 
 // LiveRoutes is what an owner currently originates, in the form a

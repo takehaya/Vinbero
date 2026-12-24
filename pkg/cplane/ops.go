@@ -56,12 +56,6 @@ type PluginOps struct {
 	// declaration advertiseDecl came from; 0 when it was taken from the
 	// live routes. Guarded by applyMu.
 	advertiseDeclSeq uint64
-	// rebuildWithdrawOwed: a composition rebuild could not withdraw the
-	// owner's routes, and the retry of the composition withdraws them before
-	// anything else, whether or not the composition can be applied yet.
-	// Written with applyMu and mu held (setRebuildWithdrawOwedLocked), so
-	// either is enough to read it.
-	rebuildWithdrawOwed bool
 	// advertiseReconcileOwed: a binding edit's re-derivation of the
 	// ADVERTISE routes failed, and RetryPending runs it again. Guarded by
 	// mu.
@@ -822,7 +816,7 @@ func (p *PluginOps) PendingDeclarations() int {
 	if p.advertiseReconcileOwed && !p.gen.fenced() {
 		n++
 	}
-	if p.rebuildWithdrawOwed && !p.gen.fenced() && p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION] == nil {
+	if !p.gen.fenced() && p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION] == nil && p.withdrawalOwed() {
 		n++
 	}
 	if p.groupsLiveLocked() {
@@ -1090,7 +1084,7 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 			p.mu.Lock()
 			owed := p.advertiseReconcileOwed
 			p.mu.Unlock()
-			if p.rebuildWithdrawOwed {
+			if p.withdrawalOwed() {
 				// What is left is owed withdrawing, not declared.
 				p.forgetAdvertiseDeclLocked()
 			} else {
@@ -1105,9 +1099,9 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	p.holdAdvertiseDeclLocked(txn.routes, txn.seq)
-	// The set replaced every route of the owner, so a rebuild's withdrawal
-	// still owed has nothing left to take.
-	p.setRebuildWithdrawOwedLocked(false)
+	// The set replaced every route of the owner, so a withdrawal still owed
+	// has nothing left to take.
+	p.advertise.replacedAll(p.owner)
 	p.logger.Info("plugin advertisement set applied",
 		zap.Int("declared", len(txn.routes)),
 		zap.Int("created", res.Created),
@@ -2111,7 +2105,7 @@ func (p *PluginOps) usesCompositionLocked() bool {
 	if !p.strictInputs {
 		return false
 	}
-	if p.latestComposition != nil || p.compositionValid || p.rebuildWithdrawOwed {
+	if p.latestComposition != nil || p.compositionValid || p.withdrawalOwed() {
 		return true
 	}
 	return !p.advertiseDeclHeld && p.advertise != nil && p.advertise.LiveCount(p.owner) > 0
@@ -2205,9 +2199,8 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode reconcil
 	if p.advertise == nil {
 		return 0, nil
 	}
-	// Routes a rebuild, or the generation p took over from
-	// (takeOverOwedWithdrawal), still owes withdrawing are withdrawn, not
-	// re-derived; while that fails, nothing is.
+	// Routes the owner still owes withdrawing (withdrawalOwed) are
+	// withdrawn, not re-derived; while that fails, nothing is.
 	if err := p.payRebuildWithdrawLocked(); err != nil {
 		return 0, err
 	}
