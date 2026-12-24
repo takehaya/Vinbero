@@ -11,7 +11,7 @@ The policy defines named contexts and grants by family, route target, peer, and 
 Route-target families require explicit RT grants; unicast grants require both peer and prefix restrictions.
 Each grant combines its restrictions with AND; multiple grants combine with OR.
 A path may belong to several contexts, but the View stores it once.
-The configure envelope contains only context names and families, the most paths the host delivers at once, plus the operator's original payload and codec identifier.
+The configure envelope contains only context names and families, the most paths the host delivers at once, the call timeout of a WASM instance, plus the operator's original payload and codec identifier.
 The guest cannot enlarge that catalog.
 
 ```go
@@ -22,12 +22,20 @@ view, err := routes.NewView(input, routes.Limits{})
 
 The host delivers at most the policy's `max_paths` paths (default 4,096, at most 65,536) and passes that number in the envelope as `InputConfig.MaxPaths`.
 Zero `routes.Limits` fields follow it: `MaxPaths` takes the host's number, and `MaxBytes` takes 2 KiB per path, never less than 8 MiB.
-`resolve.NewEngine` with a zero `MaxWork` likewise allows 256 units of work per path the View may hold, never less than 2^20.
+`resolve.NewEngine` with a zero `MaxWork` sizes the work of one evaluation from the call timeout the host passes in the envelope as `InputConfig.CallTimeoutMs`: 2^18 units per second of it, 2^19 for the default `call_timeout_ms` of 2 seconds, whatever `MaxPaths` is.
+A unit is one path a rule selects, one index bucket it probes, one candidate it matches, or, when the envelope carries a call timeout, one supporting path it copies into a result. A `Contains` rule visits only the prefix lengths the right side holds for the address's family; it reads the index once per address and length in an evaluation, keeping at most 2^16 buckets (an address first met once they are kept is read at every visit), but charges every visit.
+The host stops a call into a WASM instance that runs past `call_timeout_ms` however many paths the View holds, and in a WASM guest 2^18 units take roughly half a second, so an evaluation that needs more than its timeout allows reports its input incomplete instead of being stopped.
+Raising `call_timeout_ms` raises the bound in proportion, up to 2^31 - 1 units (about 8,192 seconds), and lowering it lowers the bound.
+The units estimate time and are no deadline: a slower or busier host can still stop the call first, and the controller's own work outside the evaluation, which grows with its paths, is not counted.
+The host sends the call timeout only to a WASM instance. A native controller, whose units cost much less, gets none, and like a guest whose host does not send one it allows 256 units of work per path the View may hold, never less than 2^20, and does not charge the supporting paths it copies, so it accepts what it accepted before the host sent the timeout.
+With a call timeout, the MUP controller spends 4 units per path, and each session adds one per bucket it probes, one per candidate it matches and one per path supporting its result. An ST1 probes each distinct ISD prefix length and matches each ISD containing its endpoint; an ST2 probes once and matches each DSD with its Direct Segment. With one prefix length and one matching candidate supported by one path, a session costs 7 units, and a View of 65,536 paths fits the bound of the default timeout.
 Raising `max_paths` in the policy therefore raises what the guest keeps.
 It raises neither the WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) nor the quota on what a plugin may hold: a MUP controller with more than 4,096 sessions also needs `settings.cplane_plugins.quotas.max_headend_entries` raised.
 One declaration (one transaction) may carry as many entries as the quota it is charged against: the headend quota for headend sets, the advertisement or local-SID quota for those, and the headend and advertisement quotas added for a composition. The limit is at least 4,096 and at most 131,072, which is also what an unbounded quota allows in one declaration. The declaration's size is limited to 512 wire bytes per allowed entry, and at least 16 MiB.
-A host that does not send the number leaves the defaults of 4,096 paths, 8 MiB and 2^20 work, and a guest built with an SDK that predates the field ignores it and keeps those defaults; both host and guest need this version for a View larger than 4,096 paths.
-Fields a plugin states are kept; an unstated `MaxBytes` or `MaxWork` scales with the `MaxPaths` in effect, whether stated or taken from the host.
+A host that does not send the number leaves the defaults of 4,096 paths and 8 MiB, and a guest built with an SDK that predates the field ignores it and keeps those defaults; both host and guest need this version for a View larger than 4,096 paths.
+The host also leaves the call timeout out when the field alone (2 to 6 bytes) would take the envelope past `max_buffer_bytes`, so a registration whose envelope fitted before still registers and restores; its guest then keeps the bound of a host that does not send the timeout, which near that limit can mean a raised timeout no longer raises the bound.
+Likewise a host that does not send the call timeout leaves the work bound that grows with the View, and a guest built with an SDK that predates `CallTimeoutMs` ignores the field and keeps that bound.
+Fields a plugin states are kept; an unstated `MaxBytes` scales with the `MaxPaths` in effect, whether stated or taken from the host, and a stated `MaxWork` is kept whatever the timeout.
 If the memory limit is too small for that many paths, the guest runs out of memory and traps (and is restarted, then stopped after repeated failures) instead of reporting its input incomplete, so size the two together.
 
 `routes.View` starts unready and becomes readable after a complete BGP start/end replay.

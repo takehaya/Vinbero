@@ -360,11 +360,14 @@ func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputP
 	}
 	return policy, nil
 }
-func (p *inputPolicy) configure(payload []byte) ([]byte, error) {
+
+// configure wraps the operator's payload in the input envelope. callTimeoutMs
+// is zero where no call timeout is to be sent (see envelopeCallTimeoutMs).
+func (p *inputPolicy) configure(payload []byte, callTimeoutMs uint32) ([]byte, error) {
 	if p == nil {
 		return payload, nil
 	}
-	cfg := &v1.PluginInputConfig{Version: 1, Payload: payload, Codec: bgp.BGPPathCodec, MaxPaths: uint32(p.maxPaths)}
+	cfg := &v1.PluginInputConfig{Version: 1, Payload: payload, Codec: bgp.BGPPathCodec, MaxPaths: uint32(p.maxPaths), CallTimeoutMs: callTimeoutMs}
 	for _, c := range p.contexts {
 		cfg.Contexts = append(cfg.Contexts, &v1.PluginInputContext{Name: c.spec.Name, Families: c.families})
 	}

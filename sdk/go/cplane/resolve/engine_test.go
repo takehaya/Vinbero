@@ -1,6 +1,8 @@
 package resolve_test
 
 import (
+	"fmt"
+	"math"
 	"net/netip"
 	"testing"
 
@@ -11,7 +13,14 @@ import (
 
 func resolveView(t *testing.T, limits routes.Limits) *routes.View {
 	t.Helper()
-	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec}, limits)
+	return timedView(t, limits, 0)
+}
+
+// timedView is a View whose configure envelope carries the host's call
+// timeout, as a WASM instance's does.
+func timedView(t *testing.T, limits routes.Limits, callTimeoutMs uint32) *routes.View {
+	t.Helper()
+	v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec, CallTimeoutMs: callTimeoutMs}, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,8 +43,7 @@ func TestNewEngineRejectsMissingInputsAndDerivesLimits(t *testing.T) {
 		})
 	}
 	// The numbers below are stated instead of derived, so that changing a default
-	// is a visible decision. sdk/cplane-route-api.md documents the two that bound
-	// the work: 2^20 units, and 256 units per path.
+	// is a visible decision. sdk/cplane-route-api.md documents them.
 	t.Run("zero limits take the defaults", func(t *testing.T) {
 		e, err := resolve.NewEngine(resolveView(t, routes.Limits{}), resolve.Limits{})
 		if err != nil {
@@ -46,23 +54,46 @@ func TestNewEngineRejectsMissingInputsAndDerivesLimits(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
-	t.Run("a smaller view keeps the default floor", func(t *testing.T) {
-		e, err := resolve.NewEngine(resolveView(t, routes.Limits{MaxPaths: 1024}), resolve.Limits{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := e.Limits().MaxWork; got != 1<<20 {
-			t.Fatalf("got work %d, want the default floor %d", got, 1<<20)
-		}
-	})
-	t.Run("a larger view raises the work bound", func(t *testing.T) {
-		e, err := resolve.NewEngine(resolveView(t, routes.Limits{MaxPaths: 8192}), resolve.Limits{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		const want = 8192 * 256
-		if got := e.Limits().MaxWork; got != want {
-			t.Fatalf("got work %d, want %d", got, want)
+	for _, tc := range []struct {
+		name    string
+		paths   int
+		timeout uint32
+		work    int
+	}{
+		// Without a call timeout, from a host that does not send one or for
+		// a native controller: 256 units per path, never less than 2^20.
+		{"no timeout, a smaller view keeps the floor", 1024, 0, 1 << 20},
+		{"no timeout, a larger view raises the bound", 8192, 0, 8192 * 256},
+		{"no timeout, the largest view", 65536, 0, 65536 * 256},
+		// With one: 2^18 units per second of it, whatever the View holds.
+		{"the default timeout", 0, 2000, 1 << 19},
+		{"the default timeout, the largest view", 65536, 2000, 1 << 19},
+		{"a raised timeout", 4096, 10000, 5 << 19},
+		{"a lowered timeout", 65536, 500, 1 << 17},
+		{"the shortest timeout", 4096, 1, 262},
+		{"the longest timeout fits 32 bits", 4096, math.MaxUint32, math.MaxInt32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := resolve.NewEngine(timedView(t, routes.Limits{MaxPaths: tc.paths}, tc.timeout), resolve.Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := e.Limits().MaxWork; got != tc.work {
+				t.Fatalf("got work %d, want %d", got, tc.work)
+			}
+		})
+	}
+	t.Run("a stated work bound is kept whatever the timeout", func(t *testing.T) {
+		for _, timeout := range []uint32{0, 500, 2000, 10000} {
+			for _, work := range []int{7, 1 << 22} {
+				e, err := resolve.NewEngine(timedView(t, routes.Limits{}, timeout), resolve.Limits{MaxWork: work})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := e.Limits().MaxWork; got != work {
+					t.Fatalf("timeout %d ms: got work %d, want the stated %d", timeout, got, work)
+				}
+			}
 		}
 	})
 	t.Run("explicit limits are preserved", func(t *testing.T) {
@@ -196,4 +227,55 @@ func TestRegisterValidatesRuleShape(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// The default work bound follows the host's call timeout, also in a View
+// sized for more paths: an evaluation that would run past the timeout is
+// refused, a longer timeout admits more, and a shorter one less. Without a
+// timeout the bound grows with the View as before. Here every left path visits
+// every candidate of one shared bucket.
+func TestDefaultWorkFollowsTheCallTimeout(t *testing.T) {
+	const candidates = 1024
+	var underlays []cplane.Event
+	for i := 0; i < candidates; i++ {
+		u := underlay(t, "2001:db8::/32", fmt.Sprintf("192.0.2.%d", 1+i%250), fmt.Sprintf("2001:db8:ffff::%x", i+1))
+		u.Route.PathID = uint32(i)
+		underlays = append(underlays, u)
+	}
+	// Units: 1,024 right paths, then for each left path 1 for the path, 1
+	// probe at /32 and 1,024 candidates, so n left paths spend
+	// 1,024 + 1,026n. The bound is 2^18 per second of the timeout: 2^19 at
+	// 2 s lies between 500 (514,024) and 512 (526,336) left paths, 2^18 at
+	// 1 s between 250 (257,524) and 256 (263,680), and 2^20 at 4 s above
+	// 512. Without a timeout a View of 8,192 paths allows 2^21.
+	for _, tc := range []struct {
+		timeout  uint32
+		left     int
+		complete bool
+	}{
+		{2000, 500, true}, {2000, 512, false},
+		{4000, 512, true},
+		{1000, 250, true}, {1000, 256, false},
+		{0, 512, true},
+	} {
+		t.Run(fmt.Sprintf("%dms/%d", tc.timeout, tc.left), func(t *testing.T) {
+			e, _ := timedEngine(t, routes.Limits{MaxPaths: 8192}, resolve.Limits{}, tc.timeout)
+			events := append([]cplane.Event(nil), underlays...)
+			for i := 0; i < tc.left; i++ {
+				ev := vpn(t)
+				ev.Route.PathID = uint32(i)
+				events = append(events, ev)
+			}
+			results := e.Update(replay(events...))
+			if tc.complete {
+				if len(results) != 0 || !e.Status().Ready || !issue(e, "ambiguous") {
+					t.Fatalf("results=%+v ready=%t, want a complete evaluation", results, e.Status().Ready)
+				}
+				return
+			}
+			if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || e.Status().Ready {
+				t.Fatalf("results=%+v ready=%t, want the work bound to refuse the input", results, e.Status().Ready)
+			}
+		})
+	}
 }

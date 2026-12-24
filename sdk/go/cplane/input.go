@@ -8,13 +8,16 @@ import (
 // InputConfig is the configure envelope explicitly selected by input API v1.
 // Payload is the unchanged operator configuration for the plugin itself.
 // MaxPaths is the most paths the host delivers at once (the registration's
-// input max_paths); zero means a host that does not say.
+// input max_paths); zero means a host that does not say. CallTimeoutMs is how
+// long the host lets one call into a WASM instance run before it stops the
+// instance; zero means a host that does not say, or a native controller.
 type InputConfig struct {
-	Version  uint32
-	Payload  []byte
-	Codec    string
-	Contexts []InputContext
-	MaxPaths uint32
+	Version       uint32
+	Payload       []byte
+	Codec         string
+	Contexts      []InputContext
+	MaxPaths      uint32
+	CallTimeoutMs uint32
 }
 
 // MaxInputPaths is the largest max_paths an input policy may set.
@@ -32,14 +35,17 @@ func DecodeInputConfig(data []byte, features uint64) (InputConfig, error) {
 	}
 	err := decodeMessage(data, func(d *wire.Decoder) bool {
 		switch d.Field {
-		case 1, 5:
+		case 1, 5, 6:
 			if d.Type != wire.Varint || d.Uint > 1<<32-1 {
 				return false
 			}
-			if d.Field == 1 {
+			switch d.Field {
+			case 1:
 				out.Version = uint32(d.Uint)
-			} else {
+			case 5:
 				out.MaxPaths = uint32(d.Uint)
+			default:
+				out.CallTimeoutMs = uint32(d.Uint)
 			}
 		case 2, 3, 4:
 			if d.Type != wire.Bytes {
