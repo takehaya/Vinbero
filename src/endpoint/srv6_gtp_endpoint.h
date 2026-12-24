@@ -69,12 +69,14 @@ static __always_inline int gtp6d_save_outer_headers(
 }
 
 // Mutate outer headers in scratch buffer: [ETH(14)][IPv6(40)][SRH(8+segments)].
+// payload_len is in host byte order; it is stored most significant byte
+// first, as the IPv6 header carries it.
 // Returns 0 on success, or -1 when aux->gtp6d.args_offset exceeds 11.
 static __always_inline int gtp6d_mutate_scratch(
     struct scratch_buf *scratch,
     __u8 new_sl,
     __u8 inner_nexthdr,
-    __u16 new_payload,
+    __u16 payload_len,
     void *next_seg,
     struct sid_aux_entry *aux,
     __u32 teid,
@@ -90,8 +92,8 @@ static __always_inline int gtp6d_mutate_scratch(
     scratch->data[GTP6D_SCR_SRH_OFF + 3] = new_sl;
     scratch->data[GTP6D_SCR_SRH_OFF + 0] = inner_nexthdr;
 
-    scratch->data[GTP6D_SCR_IPV6_OFF + 4] = (__u8)(new_payload >> 8);
-    scratch->data[GTP6D_SCR_IPV6_OFF + 5] = (__u8)(new_payload & 0xFF);
+    scratch->data[GTP6D_SCR_IPV6_OFF + 4] = (__u8)(payload_len >> 8);
+    scratch->data[GTP6D_SCR_IPV6_OFF + 5] = (__u8)(payload_len & 0xFF);
 
     __builtin_memcpy(scratch->data + GTP6D_SCR_IPV6_OFF + 24, next_seg, 16);
 
@@ -220,7 +222,7 @@ static __always_inline int process_end_m_gtp6_d(
         return save_action;
 
     // Step 2: Mutate headers in scratch buffer (not in the packet).
-    __u16 new_payload = bpf_htons(old_payload - gtp_strip);
+    __u16 new_payload = old_payload - gtp_strip;
     if (gtp6d_mutate_scratch(scratch, new_sl, inner_nexthdr, new_payload, next_seg,
                              aux, gtp_info.teid, gtp_info.qfi, gtp_info.rqi) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
