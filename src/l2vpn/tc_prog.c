@@ -7,14 +7,48 @@
 
 #include "core/decap_meta.h"
 
+// The VLAN tags in the packet in front of its EtherType, at most 2.
+static __always_inline __u8 tc_packet_vlan_tags(struct __sk_buff *skb)
+{
+    __be16 proto[3];
+    if (bpf_skb_load_bytes(skb, 12, proto, sizeof(proto)))
+        return 0;
+    if (!tc_proto_is_vlan(proto[0]))
+        return 0;
+    return tc_proto_is_vlan(proto[2]) ? 2 : 1;
+}
+
 // Send a redirect vinbero_main handed over (core/xdp_redirect.h) to
 // ifindex, through the device's own transmit. The one bare bpf_redirect of
 // this program: TC has no devmap bulk queue to keep consistent
 // (pkg/bpf/tailcall_invariant_test.go).
-static __always_inline int tc_send_handed_redirect(struct __sk_buff *skb, __u32 ifindex)
+//
+// The frame is the one XDP built, with tags VLAN tags of its own. Before tc
+// the kernel moved its outer tag into skb->vlan_tci, which the transmit puts
+// back. A tag there with all of the frame's own tags still in the packet is
+// one the NIC took off the ingress frame before XDP (RX VLAN offload), which
+// XDP did not see and did not pop: it would go out on the egress, so it is
+// removed.
+static __always_inline int tc_send_handed_redirect(struct __sk_buff *skb, __u32 ifindex, __u8 tags)
 {
+    if (skb->vlan_present && tc_packet_vlan_tags(skb) >= tags && bpf_skb_vlan_pop(skb))
+        return TC_ACT_SHOT;
     STATS_INC(STATS_REDIRECT_TC_TX, skb->len);
     return bpf_redirect(ifindex, 0);
+}
+
+// Remove the tags in skb->vlan_tci from a packet bpf_redirect_neigh sends,
+// which builds its Ethernet header anew: a tag there (the ingress frame's,
+// moved out of the packet by the kernel or taken off by the NIC) would go
+// out on the egress. A pop moves the next tag of the packet there, so a
+// QinQ frame takes two. Returns false when one is left.
+static __always_inline bool tc_pop_neigh_vlan_tags(struct __sk_buff *skb)
+{
+    if (skb->vlan_present && bpf_skb_vlan_pop(skb))
+        return false;
+    if (skb->vlan_present && bpf_skb_vlan_pop(skb))
+        return false;
+    return !skb->vlan_present;
 }
 
 SEC("tc")
@@ -36,10 +70,13 @@ int vinbero_tc_ingress(struct __sk_buff *skb)
     // the neighbour and sends it.
     struct decap_meta dm;
     if (tc_read_decap_meta(skb, &dm)) {
+        tc_clear_decap_meta(skb);
         // A redirect to a device that takes no XDP redirect
         // (core/xdp_redirect.h): the frame is final, send it as it is.
         if (dm.kind == DECAP_META_KIND_REDIRECT)
-            return tc_send_handed_redirect(skb, dm.ifindex);
+            return tc_send_handed_redirect(skb, dm.ifindex, dm.tags);
+        if (!tc_pop_neigh_vlan_tags(skb))
+            return TC_ACT_SHOT;
         if (dm.kind == DECAP_META_KIND_ADJ)
             STATS_INC(STATS_ADJ_TC_NEIGH, skb->len);
         else

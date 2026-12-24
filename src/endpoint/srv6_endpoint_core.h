@@ -345,7 +345,7 @@ static __always_inline int endpoint_spend_inner_hop(void *inner, __u8 inner_prot
 static __always_inline int endpoint_adj_hand_over(struct xdp_md *ctx, const struct bpf_fib_lookup *p)
 {
     __u64 len = ctx->data_end - ctx->data;
-    if (!xdp_write_decap_meta(ctx, p, DECAP_META_KIND_ADJ)) {
+    if (!xdp_write_decap_meta(ctx, p, DECAP_META_KIND_ADJ, 0)) {
         STATS_INC(STATS_ADJ_META_FAIL, len);
         return XDP_DROP;
     }

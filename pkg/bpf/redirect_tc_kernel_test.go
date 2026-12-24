@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -27,8 +28,13 @@ const (
 	rhSIDBridge = "fc00:d2::b"
 	rhSIDVlan   = "fc00:d2::a"
 	rhSIDDT4    = "fc00:d2::4"
+	rhSIDVeth   = "fc00:d2::c"
+	rhSIDDT4x   = "fc00:d2::5" // End.DT4 in rhTable, rh-x's VRF
+	rhTable     = 3201
+	rhVlanIn    = 300 // the sender's VLAN device, in skb->vlan_tci on the node
 	rhVlan      = 100
 	rhDst4      = "10.200.0.2"
+	rhDst4x     = "10.201.0.2" // the peer port, with no neighbour entry on the node
 )
 
 var (
@@ -39,6 +45,8 @@ var (
 	rhMACb    = net.HardwareAddr{0x02, 0xd2, 0, 0, 0, 0x05} // node bridge port
 	rhMACbp   = net.HardwareAddr{0x02, 0xd2, 0, 0, 0, 0x06} // its far end
 	rhMACinnS = net.HardwareAddr{0x02, 0xd2, 0, 0, 0, 0x07} // inner frame source
+	rhMACx    = net.HardwareAddr{0x02, 0xd2, 0, 0, 0, 0x08} // node veth to the peer port
+	rhMACxp   = net.HardwareAddr{0x02, 0xd2, 0, 0, 0, 0x09} // the peer port
 )
 
 type redirectTCLive struct {
@@ -47,6 +55,13 @@ type redirectTCLive struct {
 	sndIfidx int
 	brFd     int
 	vlanFd   int
+	// The sender's VLAN device: veth's TX VLAN offload leaves its tag in
+	// skb->vlan_tci, as a NIC's RX VLAN offload does.
+	sndVlanFd, sndVlanIfidx int
+	// The peer port: the far end of a veth a redirect is handed to tc for,
+	// with a tc program that counts the hand-overs it still sees.
+	peerFd   int
+	peerMeta *ebpf.Map
 }
 
 func newRedirectTCLive(t *testing.T, xdpMode link.XDPAttachFlags) *redirectTCLive {
@@ -58,14 +73,37 @@ func newRedirectTCLive(t *testing.T, xdpMode link.XDPAttachFlags) *redirectTCLiv
 	port := e.vethTo("rh-i", rhMACi, "rh-s", rhMACs, snd)
 	bport := e.vethTo("rh-b", rhMACb, "rh-bp", rhMACbp, capNS)
 	lower := e.vethTo("rh-v", rhMACv, "rh-vp", rhMACvp, capNS)
+	xdev := e.vethTo("rh-x", rhMACx, "rh-xp", rhMACxp, capNS)
 	for _, p := range []struct {
 		h    *netlink.Handle
 		name string
-	}{{sndH, "rh-s"}, {capH, "rh-bp"}, {capH, "rh-vp"}} {
+	}{{sndH, "rh-s"}, {capH, "rh-bp"}, {capH, "rh-vp"}, {capH, "rh-xp"}} {
 		pl, err := p.h.LinkByName(p.name)
 		must(t, "look up "+p.name, err)
 		must(t, "up "+p.name, p.h.LinkSetUp(pl))
 	}
+	sl, err := sndH.LinkByName("rh-s")
+	must(t, "look up rh-s", err)
+	must(t, "add the sender's VLAN device", sndH.LinkAdd(&netlink.Vlan{
+		LinkAttrs: netlink.LinkAttrs{Name: "rh-s.300", ParentIndex: sl.Attrs().Index}, VlanId: rhVlanIn,
+	}))
+	sv, err := sndH.LinkByName("rh-s.300")
+	must(t, "look up the sender's VLAN device", err)
+	must(t, "up the sender's VLAN device", sndH.LinkSetUp(sv))
+	l.peerMeta = rhAttachMetaCounter(t, e, capNS, "rh-xp")
+	// rh-x in a VRF: a lookup there that finds no neighbour is handed to
+	// tc (src/core/decap_meta.h), which sends it with bpf_redirect_neigh.
+	ensureL3mdevRules(t)
+	must(t, "add VRF", netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "rh-vrf"}, Table: rhTable}))
+	vrf, err := netlink.LinkByName("rh-vrf")
+	must(t, "look up the VRF", err)
+	t.Cleanup(func() { _ = netlink.LinkDel(vrf) })
+	must(t, "up the VRF", netlink.LinkSetUp(vrf))
+	must(t, "enslave rh-x", netlink.LinkSetMaster(xdev, vrf))
+	addAddr(t, netlinkHandle(t), xdev, "10.201.0.1/24")
+	xp, err := capH.LinkByName("rh-xp")
+	must(t, "look up rh-xp", err)
+	addAddr(t, capH, xp, rhDst4x+"/24")
 
 	must(t, "add bridge", netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "rh-br"}}))
 	br, err := netlink.LinkByName("rh-br")
@@ -99,10 +137,13 @@ func newRedirectTCLive(t *testing.T, xdpMode link.XDPAttachFlags) *redirectTCLiv
 	e.h.createSidFunctionWithOIF(rhSIDBridge+"/128", actionEndDX2, uint32(br.Attrs().Index))
 	e.h.createSidFunctionWithOIF(rhSIDVlan+"/128", actionEndDX2, uint32(vlan.Attrs().Index))
 	e.h.createSidFunction(rhSIDDT4+"/128", actionEndDT4)
+	e.h.createSidFunctionWithOIF(rhSIDVeth+"/128", actionEndDX2, uint32(xdev.Attrs().Index))
+	e.h.createSidFunctionWithVRF(rhSIDDT4x+"/128", actionEndDT4, uint32(vrf.Attrs().Index))
 	// What the control plane writes from the devices' xdp_features
-	// (pkg/vinbero/redirect_tc.go).
+	// (pkg/vinbero/redirect_tc.go); rh-x's peer has no XDP program and no
+	// GRO.
 	bits := map[uint32]uint64{}
-	for _, d := range []netlink.Link{br, vlan} {
+	for _, d := range []netlink.Link{br, vlan, xdev} {
 		i := uint32(d.Attrs().Index)
 		bits[i/64] |= 1 << (i % 64)
 	}
@@ -113,7 +154,52 @@ func newRedirectTCLive(t *testing.T, xdpMode link.XDPAttachFlags) *redirectTCLiv
 	l.sndFd, l.sndIfidx = rhPacketSocket(t, e, snd, "rh-s")
 	l.brFd, _ = rhPacketSocket(t, e, capNS, "rh-bp")
 	l.vlanFd, _ = rhPacketSocket(t, e, capNS, "rh-vp")
+	l.sndVlanFd, l.sndVlanIfidx = rhPacketSocket(t, e, snd, "rh-s.300")
+	l.peerFd, _ = rhPacketSocket(t, e, capNS, "rh-xp")
 	return l
+}
+
+// rhAttachMetaCounter puts a tc program on ifname in ns that counts the
+// packets arriving with the marker of a hand-over in their metadata
+// (src/core/decap_meta.h), and returns its counter.
+func rhAttachMetaCounter(t *testing.T, e *decapLive, ns netns.NsHandle, ifname string) *ebpf.Map {
+	t.Helper()
+	m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 8, MaxEntries: 1})
+	must(t, "counter map", err)
+	t.Cleanup(func() { _ = m.Close() })
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Type: ebpf.SchedCLS, License: "GPL",
+		Instructions: asm.Instructions{
+			asm.LoadMem(asm.R2, asm.R1, 140, asm.Word), // data_meta
+			asm.LoadMem(asm.R3, asm.R1, 76, asm.Word),  // data
+			asm.Mov.Reg(asm.R4, asm.R2),
+			asm.Add.Imm(asm.R4, 32),
+			asm.JGT.Reg(asm.R4, asm.R3, "out"),
+			asm.LoadMem(asm.R5, asm.R2, 4, asm.Word),
+			asm.JNE.Imm(asm.R5, 0x564E4448, "out"), // DECAP_META_MARKER
+			asm.Mov.Imm(asm.R1, 0),
+			asm.StoreMem(asm.RFP, -4, asm.R1, asm.Word),
+			asm.LoadMapPtr(asm.R1, m.FD()),
+			asm.Mov.Reg(asm.R2, asm.RFP),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "out"),
+			asm.Mov.Imm(asm.R1, 1),
+			asm.StoreXAdd(asm.R0, asm.R1, asm.DWord),
+			asm.Mov.Imm(asm.R0, -1).WithSymbol("out"), // TCX_NEXT
+			asm.Return(),
+		},
+	})
+	must(t, "load the counter program", err)
+	t.Cleanup(func() { _ = prog.Close() })
+	e.inNS(ns, func() {
+		lk, err := netlink.LinkByName(ifname)
+		must(t, ifname, err)
+		tl, err := link.AttachTCX(link.TCXOptions{Program: prog, Attach: ebpf.AttachTCXIngress, Interface: lk.Attrs().Index})
+		must(t, "attach the counter program", err)
+		t.Cleanup(func() { _ = tl.Close() })
+	})
+	return m
 }
 
 func rhPacketSocket(t *testing.T, e *decapLive, ns netns.NsHandle, ifname string) (int, int) {
@@ -133,10 +219,9 @@ func rhPacketSocket(t *testing.T, e *decapLive, ns netns.NsHandle, ifname string
 	return fd, ifidx
 }
 
-// send sends an SRv6 frame without SRH from the sender to sid, carrying
-// payload as next header nh.
-func (l *redirectTCLive) send(t *testing.T, sid string, nh uint8, payload []byte) {
-	t.Helper()
+// rhSRv6Frame is an SRv6 frame without SRH from the sender to sid,
+// carrying payload as next header nh.
+func rhSRv6Frame(sid string, nh uint8, payload []byte) []byte {
 	f := append(append(append([]byte{}, rhMACi...), rhMACs...), 0x86, 0xdd)
 	ip6 := make([]byte, ipv6HeaderLen)
 	ip6[0] = 0x60
@@ -144,9 +229,19 @@ func (l *redirectTCLive) send(t *testing.T, sid string, nh uint8, payload []byte
 	ip6[6], ip6[7] = nh, 64
 	copy(ip6[8:24], net.ParseIP("fc00:d2::99").To16())
 	copy(ip6[24:40], net.ParseIP(sid).To16())
-	f = append(append(f, ip6...), payload...)
-	must(t, "send from the sender", unix.Sendto(l.sndFd, f, 0,
-		&unix.SockaddrLinklayer{Ifindex: l.sndIfidx, Halen: 6}))
+	return append(append(f, ip6...), payload...)
+}
+
+// send sends rhSRv6Frame from the sender.
+func (l *redirectTCLive) send(t *testing.T, sid string, nh uint8, payload []byte) {
+	t.Helper()
+	l.sendOn(t, l.sndFd, l.sndIfidx, sid, nh, payload)
+}
+
+func (l *redirectTCLive) sendOn(t *testing.T, fd, ifidx int, sid string, nh uint8, payload []byte) {
+	t.Helper()
+	must(t, "send from the sender", unix.Sendto(fd, rhSRv6Frame(sid, nh, payload), 0,
+		&unix.SockaddrLinklayer{Ifindex: ifidx, Halen: 6}))
 }
 
 // rhRecv returns the first frame the capture socket fd sees that match
@@ -187,11 +282,15 @@ func rhInnerFrame(marker byte) []byte {
 }
 
 func rhIPv4(marker byte) []byte {
+	return rhIPv4To(rhDst4, marker)
+}
+
+func rhIPv4To(dst string, marker byte) []byte {
 	p := make([]byte, 20+26)
 	p[0], p[8], p[9] = 0x45, 64, 253
 	binary.BigEndian.PutUint16(p[2:4], uint16(len(p)))
 	copy(p[12:16], net.ParseIP("10.200.9.9").To4())
-	copy(p[16:20], net.ParseIP(rhDst4).To4())
+	copy(p[16:20], net.ParseIP(dst).To4())
 	var sum uint32
 	for i := 0; i < 20; i += 2 {
 		sum += uint32(binary.BigEndian.Uint16(p[i:]))
@@ -240,11 +339,66 @@ func TestRedirectToDeviceWithoutXDPXmitLive(t *testing.T) {
 				binary.BigEndian.Uint16(got[14:16])&0xfff != rhVlan:
 				t.Errorf("End.DT4 out of the VLAN device: % x", got[:27])
 			}
+			// A tag the ingress frame carried in skb->vlan_tci, which XDP
+			// did not see: it does not go out of the bridge port.
+			inner = rhInnerFrame(0xb4)
+			l.sendOn(t, l.sndVlanFd, l.sndVlanIfidx, rhSIDBridge, 143, inner)
+			got = rhRecv(t, l.brFd, func(f []byte) bool { return len(f) > 0 && f[len(f)-1] == 0xb4 })
+			if !bytes.Equal(got, inner) {
+				t.Errorf("End.DX2 to the bridge from a tag in skb->vlan_tci: got % x, want the inner frame; %s", got, stats())
+			}
+
+			// The same tag on a packet End.DT4 hands to tc for its
+			// neighbour (bpf_redirect_neigh): it does not go out either.
+			pkt = rhIPv4To(rhDst4x, 0xb6)
+			l.sendOn(t, l.sndVlanFd, l.sndVlanIfidx, rhSIDDT4x, 4, pkt)
+			got = rhRecv(t, l.peerFd, func(f []byte) bool { return len(f) > 0 && f[len(f)-1] == 0xb6 })
+			switch {
+			case got == nil:
+				t.Errorf("End.DT4 to a next hop without a neighbour: packet not out; %s", stats())
+			case len(got) != 14+len(pkt) || binary.BigEndian.Uint16(got[12:14]) != 0x0800:
+				t.Errorf("End.DT4 to a next hop without a neighbour from a tag in skb->vlan_tci: % x", got[:18])
+			}
+
+			// The hand-over does not go on with the frame: the far end of
+			// the veth sees no marker.
+			inner = rhInnerFrame(0xb5)
+			l.send(t, rhSIDVeth, 143, inner)
+			if got := rhRecv(t, l.peerFd, func(f []byte) bool { return bytes.Equal(f, inner) }); got == nil {
+				t.Errorf("End.DX2 to the veth: frame not out of its peer; %s", stats())
+			}
+			var key uint32
+			var marked uint64
+			must(t, "read the peer's counter", l.peerMeta.Lookup(&key, &marked))
+			if marked != 0 {
+				t.Errorf("%d frames reached the veth's peer with the hand-over's marker", marked)
+			}
+
 			for _, c := range []string{"REDIRECT_TC_HANDED", "REDIRECT_TC_TX"} {
-				if n := l.e.stat(c); n != 3 {
-					t.Errorf("%s = %d, want 3; %s", c, n, stats())
+				if n := l.e.stat(c); n != 5 {
+					t.Errorf("%s = %d, want 5; %s", c, n, stats())
 				}
 			}
 		})
+	}
+}
+
+// With xdp-mode BUM in native XDP every redirect goes through bum_tx_map
+// (src/core/xdp_redirect.h). A device in it that takes no XDP redirect is
+// still handed to tc: the devmap would send the frame with the same
+// ndo_xdp_xmit the device lacks.
+func TestRedirectToTCBeforeBumTxMap(t *testing.T) {
+	h := newXDPTestHelperWithConstants(t, xdpBumNativeConstants)
+	ifindex := dummyIfindex(t, "rh-bumtx")
+	must(t, "bum_tx_map", h.objs.BumTxMap.Put(ifindex, devmapVal{Ifindex: ifindex}))
+	h.createSidFunctionWithOIF(rhSIDBridge+"/128", actionEndDX2, ifindex)
+	must(t, "redirect_tc_dev_map", h.mapOps.SetRedirectTCWord(ifindex/64, 1<<(ifindex%64)))
+
+	e := &decapLive{t: t, h: h}
+	handed := e.stat("REDIRECT_TC_HANDED")
+	ret, _ := h.run(rhSRv6Frame(rhSIDBridge, 143, rhInnerFrame(0xb7)))
+	if ret != XDP_PASS || e.stat("REDIRECT_TC_HANDED") != handed+1 {
+		t.Fatalf("End.DX2 to a device in bum_tx_map that takes no XDP redirect: action %d, REDIRECT_TC_HANDED +%d; want XDP_PASS, +1",
+			ret, e.stat("REDIRECT_TC_HANDED")-handed)
 	}
 }

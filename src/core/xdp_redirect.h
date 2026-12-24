@@ -69,16 +69,37 @@ static __always_inline bool xdp_redirect_needs_tc(__u32 ifindex)
     return bits && (*bits >> (ifindex % 64)) & 1;
 }
 
+static __always_inline bool xdp_eth_proto_is_vlan(__be16 proto)
+{
+    return proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD);
+}
+
+// The VLAN tags in front of the frame's EtherType (0, 1, or 2 for two or
+// more): those the frame itself carries out, which tc keeps.
+static __always_inline __u8 xdp_frame_vlan_tags(struct xdp_md *ctx)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    if (data + ETH_HLEN + 4 > data_end)
+        return 0;
+    if (!xdp_eth_proto_is_vlan(*(__be16 *)(data + 12)))
+        return 0;
+    if (!xdp_eth_proto_is_vlan(*(__be16 *)(data + 16)))
+        return 1;
+    return 2;
+}
+
 // Hand a redirect to ifindex to vinbero_tc_ingress (decap_meta.h,
 // DECAP_META_KIND_REDIRECT). The frame is final: its MACs written and its
-// ingress tags popped. Returns false when the driver gives no room for the
-// metadata: the frame is then redirected in XDP as before, which native XDP
-// drops. Packet pointers are invalid afterwards.
+// ingress tags popped; the hand-over keeps how many tags of its own it
+// has. Returns false when the driver gives no room for the metadata: the
+// frame is then redirected in XDP as before, which native XDP drops.
+// Packet pointers are invalid afterwards.
 static __always_inline bool xdp_hand_redirect_to_tc(struct xdp_md *ctx, __u32 ifindex)
 {
     __u64 len = ctx->data_end - ctx->data;
     struct bpf_fib_lookup p = { .ifindex = ifindex };
-    if (!xdp_write_decap_meta(ctx, &p, DECAP_META_KIND_REDIRECT)) {
+    if (!xdp_write_decap_meta(ctx, &p, DECAP_META_KIND_REDIRECT, xdp_frame_vlan_tags(ctx))) {
         STATS_INC(STATS_REDIRECT_TC_META_FAIL, len);
         return false;
     }
@@ -87,17 +108,21 @@ static __always_inline bool xdp_hand_redirect_to_tc(struct xdp_md *ctx, __u32 if
 }
 
 // Redirect the frame to ifindex. Returns XDP_REDIRECT, XDP_HAND_TO_TC (the
-// device takes no XDP redirect), or what bpf_redirect returns.
+// device takes no XDP redirect), or what bpf_redirect returns. The bit set
+// comes before bum_tx_map: a device of an xdp-mode BD that takes no XDP
+// redirect would drop the frame through the devmap too, and a frame handed
+// to tc queues nothing in XDP, so it cannot make a poll's BUM copies skip
+// the egress program.
 static __always_inline long xdp_redirect_dev(struct xdp_md *ctx, __u32 ifindex)
 {
+    if (xdp_redirect_needs_tc(ifindex) && xdp_hand_redirect_to_tc(ctx, ifindex))
+        return XDP_HAND_TO_TC;
     if (bum_xdp_native) {
         // XDP_PASS on a miss: no BD devmap sends to the device.
         long act = bpf_redirect_map(&bum_tx_map, ifindex, XDP_PASS);
         if (act != XDP_PASS)
             return act;
     }
-    if (xdp_redirect_needs_tc(ifindex) && xdp_hand_redirect_to_tc(ctx, ifindex))
-        return XDP_HAND_TO_TC;
     return bpf_redirect(ifindex, 0);
 }
 

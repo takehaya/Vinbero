@@ -29,6 +29,11 @@
 // not write any after that (bpf_xdp_adjust_meta is a forbidden helper). A frame
 // another tc program redirects in with BPF_F_INGRESS keeps the metadata it has:
 // only a privileged program can, and it could call bpf_redirect_neigh itself.
+// The tc program clears the marker of a hand-over it takes before it sends
+// the packet on (tc_clear_decap_meta): the metadata can stay with the skb,
+// and the generic XDP program of a veth peer it lands on does not run on a
+// packet tc redirected (the kernel skips a redirected skb), so that peer's
+// tc program would take the hand-over again.
 
 // "VNDH". At bytes 4-7, where the BUM metadata (bum_meta.h, 8 bytes, read as
 // one __u64 whose upper half is its marker) keeps its own, so neither reader
@@ -48,7 +53,8 @@ struct decap_meta {
     __u32 marker;                // DECAP_META_MARKER
     struct bpf_redir_neigh nh;   // next hop the lookup chose
     __u8 kind;                   // DECAP_META_KIND_*
-    __u8 pad[3];
+    __u8 tags;                   // KIND_REDIRECT: VLAN tags in front of the frame's EtherType
+    __u8 pad[2];
 };
 
 // 32 bytes is the most metadata XDP allows (xdp_metalen_invalid).
@@ -58,9 +64,10 @@ _Static_assert(sizeof(struct decap_meta) == 32, "decap_meta must be 32 bytes");
 // whose egress is p->ifindex and whose next hop is p->ipv4_dst or
 // p->ipv6_dst (p->family: the kernel turns an IPv4 lookup into AF_INET6 for
 // an IPv6 gateway). Returns whether it was written; a driver may give no
-// room for metadata. Packet pointers are invalid afterwards.
+// room for metadata. tags is the frame's own VLAN tags (DECAP_META_KIND_REDIRECT;
+// 0 for the others). Packet pointers are invalid afterwards.
 static __always_inline bool xdp_write_decap_meta(struct xdp_md *ctx, const struct bpf_fib_lookup *p,
-                                                 __u8 kind)
+                                                 __u8 kind, __u8 tags)
 {
     if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0)
         return false;
@@ -72,6 +79,7 @@ static __always_inline bool xdp_write_decap_meta(struct xdp_md *ctx, const struc
     m->ifindex = p->ifindex;
     m->marker = DECAP_META_MARKER;
     m->kind = kind;
+    m->tags = tags;
     m->nh.nh_family = p->family;
     if (p->family == AF_INET6)
         __builtin_memcpy(m->nh.ipv6_nh, p->ipv6_dst, sizeof(m->nh.ipv6_nh));
@@ -93,6 +101,17 @@ static __always_inline bool tc_read_decap_meta(struct __sk_buff *skb, struct dec
         return false;
     __builtin_memcpy(out, m, sizeof(*out));
     return true;
+}
+
+// tc: clear the marker of the hand-over tc_read_decap_meta read, before the
+// packet is sent on (see above). Packet pointers are valid afterwards.
+static __always_inline void tc_clear_decap_meta(struct __sk_buff *skb)
+{
+    void *data = (void *)(long)skb->data;
+    struct decap_meta *m = (void *)(long)skb->data_meta;
+    if ((void *)(m + 1) > data)
+        return;
+    m->marker = 0;
 }
 
 #endif // DECAP_META_H

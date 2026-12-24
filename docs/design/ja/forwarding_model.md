@@ -61,7 +61,7 @@ decap した後、Vinbero は内側のパケットの宛先を `bpf_fib_lookup` 
 
 | lookup の結果 | 入口の interface で引いたとき | VRF device で引いたとき |
 |---|---|---|
-| 成功 | XDP で出口へ redirect | 同じ |
+| 成功 | XDP で出口へ redirect (XDP の redirect を受けない device へは[tc を通して](#xdp-の-redirect-を受けない-device-への転送)) | 同じ |
 | blackhole、unreachable、prohibit の経路 (VRF の unreachable default を含む) | drop | 同じ |
 | neighbour が未解決 | kernel へ渡す | lookup の答えを付けて tc へ渡す |
 | 転送しない宛先 (local address、経路が無い、broadcast など)、IP forwarding が無効、LWT の経路 | kernel へ渡す | drop |
@@ -86,7 +86,7 @@ decap 後の lookup にはパケットの長さを渡さないので、XDP の r
 
 | カウンタ | 意味 |
 |---|---|
-| `DECAP_REDIRECT` | decap した後、XDP で出口へ redirect した |
+| `DECAP_REDIRECT` | decap した後、出口へ redirect した。XDP の redirect を受けない device へは tc を通した |
 | `DECAP_FIB_DROP` | 経路が blackhole、unreachable、prohibit で drop した |
 | `DECAP_KERNEL` | kernel へ渡した (VRF device で引いて tc へ渡したパケットを含む) |
 | `DECAP_NOT_HANDED` | kernel にも tc にも渡せない結果で drop した |
@@ -99,7 +99,7 @@ uA、End.X(REP)、End.X 系の USD (End.X、uA、End.X(REP) の USD flavor) は�
 
 | lookup の結果 | 扱い |
 |---|---|
-| 成功 | XDP で出口へ redirect |
+| 成功 | XDP で出口へ redirect (XDP の redirect を受けない device へは[tc を通して](#xdp-の-redirect-を受けない-device-への転送)) |
 | neighbour が未解決 | lookup の答えを付けて tc へ渡す |
 | それ以外 (経路が無い、ノード自身のアドレス、blackhole、unreachable、prohibit、IP forwarding が無効、LWT の経路) | drop |
 
@@ -122,13 +122,16 @@ classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱い
 
 native XDP は、redirect したフレームを出口の device の `ndo_xdp_xmit` で送ります。bridge、VLAN device、macvlan などの仮想 device はこれを持たず、相手側に XDP の program も GRO もない veth も持ちません。これらの device の `xdp_features` には `NETDEV_XDP_ACT_NDO_XMIT` がなく、kernel は redirect されたフレームを破棄します。たとえば、End.DT2M や End.DT2 が宛先 MAC の分からないフレームを BD の bridge へ送るとき、End.DX2 が bridge や VLAN device へ送るとき、decap 後の lookup が VRF に属する VLAN device を答えたときに起きます。
 
-vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifindex ごとに 1 bit で持ちます。集合は netdev generic netlink family から作ります。起動時と 1 分ごとに全 device を dump し、その間は通知に従うので、相手側に XDP の program が載った veth は集合から外れます。集合にある device への redirect は tc へ渡します。XDP は出口の device を XDP の metadata に書いて XDP_PASS し、`vinbero_tc_ingress` がフレームを `bpf_redirect` で device 自身の送信に渡します。フレームは XDP が redirect するはずだったもので、MAC は書き換え済み、入口の tag は外してあります。
+vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifindex ごとに 1 bit で持ちます。集合は netdev generic netlink family から作ります。起動時と 1 分ごとに全 device を dump し、その間は通知に従うので、相手側に XDP の program が載った veth は集合から外れます。1 分ごとの dump は、通知がいくら来ても行います。失敗した dump、kernel が中断の印を付けた dump、map への書き込みが失敗した dump はやり直し、family の lookup の失敗もやり直します。集合にある device への redirect は tc へ渡します。XDP は出口の device を XDP の metadata に書いて XDP_PASS し、`vinbero_tc_ingress` がフレームを `bpf_redirect` で device 自身の送信に渡します。フレームは XDP が redirect するはずだったもので、MAC は書き換え済み、入口の tag は外してあります。
 
 - XDP の program には native XDP と generic XDP の区別がつかないので、generic XDP のポートからこれらの device への redirect も同じ経路を通ります。generic XDP なら直接送れるフレームです
 - ifindex が 2^20 以上の device は集合に入らず、vinberod は一度だけ警告を出します。netdev family のない kernel (6.3 より前) では集合は空のままで、警告を出します
 - driver が XDP の metadata の領域を持たないときは、これまでどおり XDP で redirect し、native XDP ではフレームが破棄されます
 - tc へ渡したフレームは、action ごとのカウンタでは `PASS` に数えます
-- コスト: XDP の redirect のたびに array map の 1 entry を引き、1 bit を調べます。集合にある device への redirect は、これまで破棄されていたところで、XDP から tc への受け渡し (skb、GRO、tc の program) の分を払います
+- tc はフレームを送る前に、受け渡しの印を消します。消さないと、metadata がフレームと一緒に veth の相手側まで残ることがあります。generic XDP の program は tc が redirect したフレームでは動かないので、相手側の tc の program が受け渡しをもう一度受け取ります。tc が `bpf_redirect_neigh` で送るパケットも同じです
+- NIC が入口のフレームから外した VLAN の tag (RX VLAN offload) は `skb->vlan_tci` にあり、XDP はこの tag を見ていません。tc はこの tag を外し、出口に付けて送りません。フレーム自身の tag は残します。`bpf_redirect_neigh` で送るパケットでは Ethernet ヘッダを作り直すので、tc は `skb->vlan_tci` の tag を外します
+- native XDP の xdp モードの BUM では、`bum_tx_map` より先に bit を調べるので、xdp モードの BD の device で XDP の redirect を受けないものへの unicast も tc を通ります。BD の devmap がそうした device へ送るコピーは、これまでどおり破棄されます ([bum_mode.md](bum_mode.md))
+- コスト: XDP の redirect のたびに array map の 1 entry を引き、1 bit を調べます。集合にある device への redirect は、これまで破棄されていたところで、XDP から tc への受け渡し (skb、GRO、tag のために EtherType を 2 つまで読む tc の program) の分を払います
 
 | カウンタ | 意味 |
 |---|---|
