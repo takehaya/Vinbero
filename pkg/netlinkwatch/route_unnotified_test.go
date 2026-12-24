@@ -332,10 +332,12 @@ func TestRouteWatcherPrunesEveryInterval(t *testing.T) {
 
 // The library drops a route event it cannot decode and reports it to the
 // subscription's ErrorCallback; the tables are read again then, which
-// removes a prefix whose route went and adds one that came.
+// removes a prefix whose route went, adds one that came, and delivers one
+// that stays again as added, so the exporter reviews it as on the event.
 func TestRouteWatcherRereadsTheTablesOnARouteEventItCannotDecode(t *testing.T) {
 	var mu sync.Mutex
-	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)}
+	stays := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.3.0.0/24"), 10)
+	table := []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10), stays}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.settleDelay, w.pruneEvery = 0, 0
@@ -367,13 +369,15 @@ func TestRouteWatcherRereadsTheTablesOnARouteEventItCannotDecode(t *testing.T) {
 	routes.mu.Unlock()
 
 	mu.Lock()
-	table = []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), 10)}
+	table = []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), 10), stays}
 	mu.Unlock()
+	n := len(sink.get())
 	onErr(errors.New("DecodeSEG6Encap: error parsing Segment List"))
 	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.0/24"), added: false}
 	came := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.2.0.0/24"), added: true}
+	again := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.3.0.0/24"), added: true}
 	eventually(t, "the re-read after the undecodable event", func() bool {
-		got := sink.get()
-		return slices.Contains(got, gone) && slices.Contains(got, came)
+		got := sink.get()[n:]
+		return slices.Contains(got, gone) && slices.Contains(got, came) && slices.Contains(got, again)
 	})
 }

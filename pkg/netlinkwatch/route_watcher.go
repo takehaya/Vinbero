@@ -94,7 +94,9 @@ type RouteWatcher struct {
 	pendingMu        sync.Mutex
 	pendingLinks     map[int]struct{}
 	pendingAll       bool
-	pendingAddMiss   bool // the pending prune also adds what is not tracked (pruneEveryInterval)
+	// pendingMode is what the pending prune delivers besides removals:
+	// syncAddMissing for kickReconcileAll, syncAddAll for kickResyncAll.
+	pendingMode syncMode
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -297,8 +299,21 @@ func (w *RouteWatcher) kickPruneAll() {
 // as added: a prefix a prune removed while its route was there (two dumps
 // that both skipped it) comes back.
 func (w *RouteWatcher) kickReconcileAll() {
+	w.kickPruneAs(syncAddMissing)
+}
+
+// kickResyncAll is kickReconcileAll that delivers as added every
+// redistributed prefix the tables hold, as a resync does, so a sink reviews
+// them all as after a route event.
+func (w *RouteWatcher) kickResyncAll() {
+	w.kickPruneAs(syncAddAll)
+}
+
+// kickPruneAs asks follow to prune every watched table and to deliver at
+// least what mode delivers besides removals.
+func (w *RouteWatcher) kickPruneAs(mode syncMode) {
 	w.pendingMu.Lock()
-	w.pendingAddMiss = true
+	w.pendingMode = max(w.pendingMode, mode)
 	w.pendingMu.Unlock()
 	w.kickPruneLink(0)
 }
@@ -333,19 +348,19 @@ func (w *RouteWatcher) takePendingLinks() (map[int]struct{}, bool) {
 }
 
 // pendingPrune is a prune asked for: the links whose routes may be gone (or
-// all), and whether it also adds what is not tracked (kickReconcileAll).
+// all), and what it delivers besides removals (kickPruneAs).
 type pendingPrune struct {
-	links   map[int]struct{}
-	all     bool
-	addMiss bool
+	links map[int]struct{}
+	all   bool
+	mode  syncMode
 }
 
 // takePending takes the prune asked for so far.
 func (w *RouteWatcher) takePending() pendingPrune {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
-	p := pendingPrune{links: w.pendingLinks, all: w.pendingAll, addMiss: w.pendingAddMiss}
-	w.pendingLinks, w.pendingAll, w.pendingAddMiss = nil, false, false
+	p := pendingPrune{links: w.pendingLinks, all: w.pendingAll, mode: w.pendingMode}
+	w.pendingLinks, w.pendingAll, w.pendingMode = nil, false, syncRemove
 	return p
 }
 
@@ -369,14 +384,16 @@ func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struc
 }
 
 // onRouteSubError is the route subscription's ErrorCallback. Besides
-// recording the error, it has every table read again, adding what is not
-// delivered as added, and pruned again a settle delay later. The library
-// drops an event it cannot decode (a route with an SRv6 encapsulation that
-// carries an HMAC TLV, for one) and reports it here; that event may have
-// added or removed a redistributed route, which the table dump can read.
+// recording the error, it has every table read again as a resync reads it,
+// delivering each prefix the table holds as added, and pruned again a
+// settle delay later. The library drops an event it cannot decode (a route
+// with an SRv6 encapsulation that carries an HMAC TLV, for one) and reports
+// it here; that event may have added or removed a redistributed route,
+// which the table dump can read, and a sink reviews the prefixes left as it
+// would on the event (the exporter asks a plugin for its SID again).
 func (w *RouteWatcher) onRouteSubError(err error) {
 	w.subSt.OnError(err)
-	w.kickReconcileAll()
+	w.kickResyncAll()
 	w.pruneLater(0)
 }
 
@@ -503,11 +520,7 @@ func (w *RouteWatcher) pruneGone() error {
 
 // prune is pruneGone for a prune already taken.
 func (w *RouteWatcher) prune(p pendingPrune) error {
-	mode := syncRemove
-	if p.addMiss {
-		mode = syncAddMissing
-	}
-	err := w.listTables(mode, p.links, p.all)
+	err := w.listTables(p.mode, p.links, p.all)
 	if w.onPruneDone != nil {
 		w.onPruneDone()
 	}
