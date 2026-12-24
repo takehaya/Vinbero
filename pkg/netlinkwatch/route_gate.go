@@ -5,9 +5,10 @@ import "time"
 const (
 	// defaultListSpacing is how many times as long as the last listing pass
 	// started by events the next one waits after it: while a pass takes
-	// less than maxListWait/defaultListSpacing, such passes take at most a
-	// fifth of the time of the goroutine that follows the route
-	// subscription, which keeps reading events meanwhile.
+	// less than maxListWait/defaultListSpacing, the passes that wait take
+	// at most a fifth of the time of the goroutine that follows the route
+	// subscription, which keeps reading events meanwhile. A pass run early
+	// before a listing the gate does not hold is not counted.
 	defaultListSpacing = 4
 	// maxListWait bounds that wait, so one pass the host held up does not
 	// put the next off for long.
@@ -54,9 +55,14 @@ func (g *listingGate) fired() {
 	g.timer, g.wake = nil, nil
 }
 
-// ran records a pass that started at start and ended at end.
+// ran records a pass that started at start and ended at end. A timer set
+// for a pass that waited is stopped: the pass ran (follow runs one that is
+// due before a listing the gate does not hold), and the next one waits from
+// this one.
 func (g *listingGate) ran(start, end time.Time) {
 	g.next = end.Add(min(time.Duration(g.spacing)*end.Sub(start), maxListWait))
+	g.stop()
+	g.timer, g.wake = nil, nil
 }
 
 // stop stops the timer.

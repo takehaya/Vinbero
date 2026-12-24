@@ -52,6 +52,26 @@ func TestListingGateWaitsSpacingTimesTheLastPass(t *testing.T) {
 	}
 }
 
+// A pass run while another waited (follow runs it before a listing the gate
+// does not hold) drops the timer of the one that waited: the next pass
+// waits from the one that ran.
+func TestListingGateWaitsFromAPassRunEarly(t *testing.T) {
+	g := listingGate{spacing: 4}
+	defer g.stop()
+	t0 := time.Now()
+	g.ran(t0, t0.Add(2*time.Second)) // the next waits 8 s
+	if g.ready(t0.Add(3 * time.Second)) {
+		t.Fatal("a pass started within the wait")
+	}
+	g.ran(t0.Add(3*time.Second), t0.Add(3*time.Second+time.Millisecond))
+	if g.wake != nil {
+		t.Fatal("the timer of the pass that waited is still set")
+	}
+	if !g.ready(t0.Add(3*time.Second + 5*time.Millisecond)) {
+		t.Fatal("a pass still waited for the wait of the pass before the one that ran")
+	}
+}
+
 // Removals that keep coming while each listing of the table takes long are
 // listed together, so the listings take at most about a fifth of the time,
 // and every removal is still delivered.
