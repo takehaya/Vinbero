@@ -3,6 +3,7 @@ package netlinkwatch
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -135,22 +136,77 @@ func TestSyncTableUnregisteredReturnsError(t *testing.T) {
 func TestHandleRouteDelMapsToWithdraw(t *testing.T) {
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) { return nil, nil }
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
 		t.Fatalf("RegisterTable: %v", err)
 	}
-	w.handleRouteUpdate(netlink.RouteUpdate{
-		Type:  unix.RTM_DELROUTE,
-		Route: newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "2001:db8::/64")),
-	})
-	if len(sink.calls) != 1 {
-		t.Fatalf("want 1 forwarded route, got %d", len(sink.calls))
+	route := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "2001:db8::/64"))
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: route})
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: route})
+	if err := w.recheckRemoved(); err != nil {
+		t.Fatal(err)
 	}
-	c := sink.calls[0]
+	if len(sink.calls) != 2 {
+		t.Fatalf("want 2 forwarded routes, got %+v", sink.calls)
+	}
+	c := sink.calls[1]
 	if c.added {
-		t.Errorf("RTM_DELROUTE must map to added=false, got %+v", c)
+		t.Errorf("RTM_DELROUTE of the last route must map to added=false, got %+v", c)
 	}
 	if c.prefix.String() != "2001:db8::/64" {
 		t.Errorf("prefix = %q", c.prefix.String())
+	}
+}
+
+// An RTM_DELROUTE removes a prefix only when the table holds no
+// redistributed route for it: another route of a protocol the table does not
+// redistribute does not keep it. A listing that fails removes it, as the
+// event said, and returns the error for a resync.
+func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
+	dst := mustIPNet(t, "10.0.0.0/24")
+	cases := []struct {
+		name    string
+		left    []netlink.Route
+		listErr error
+		removed bool
+	}{
+		{name: "another static route left", left: []netlink.Route{newRoute(100, unix.RTPROT_STATIC, dst)}},
+		{name: "only a boot route left", left: []netlink.Route{newRoute(100, unix.RTPROT_BOOT, dst)}, removed: true},
+		{name: "nothing left", removed: true},
+		{name: "listing fails", listErr: unix.EINTR, removed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &fakeSink{}
+			w := NewRouteWatcher(sink, zap.NewNop())
+			var families []int
+			w.routeListFamily = func(family int, _ uint32) ([]netlink.Route, error) {
+				families = append(families, family)
+				return tc.left, tc.listErr
+			}
+			if err := w.RegisterTable(100, []string{"static"}); err != nil {
+				t.Fatal(err)
+			}
+			route := newRoute(100, unix.RTPROT_STATIC, dst)
+			route.Priority = 100
+			w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: route})
+			w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: route})
+			if len(sink.calls) != 1 {
+				t.Fatalf("a removal was delivered before the table was read: %+v", sink.calls)
+			}
+			err := w.recheckRemoved()
+			if (err != nil) != (tc.listErr != nil) {
+				t.Fatalf("recheckRemoved = %v, want the listing's error %v", err, tc.listErr)
+			}
+			if !slices.Equal(families, []int{unix.AF_INET}) {
+				t.Errorf("listed families %v, want only AF_INET", families)
+			}
+			gone := len(sink.calls) == 2 && !sink.calls[1].added
+			holds := w.Holds(100, netip.MustParsePrefix("10.0.0.0/24"))
+			if gone != tc.removed || holds == tc.removed {
+				t.Fatalf("calls %+v, holds %v; want removed=%v", sink.calls, holds, tc.removed)
+			}
+		})
 	}
 }
 

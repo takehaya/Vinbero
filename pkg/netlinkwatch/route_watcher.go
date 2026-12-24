@@ -62,6 +62,10 @@ type RouteWatcher struct {
 	// wakes follow for them. Guarded by mu.
 	syncPending map[uint32]struct{}
 	syncKick    chan struct{}
+	// removed holds, per table, the prefixes an RTM_DELROUTE named since
+	// the last recheckRemoved, under the registration the event was read
+	// under. Only the goroutine that follows the subscription touches it.
+	removed map[uint32]*removedRoutes
 	// subscribe opens the route event stream; routeList / routeListFamily
 	// list a table (tests replace them).
 	subscribe       func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, options netlink.RouteSubscribeOptions) error
@@ -88,6 +92,13 @@ type RouteWatcher struct {
 	listedOnce sync.Once
 	done       chan struct{}
 	wg         sync.WaitGroup
+}
+
+// removedRoutes are the prefixes of one table whose route an RTM_DELROUTE
+// removed, waiting for recheckRemoved to read the table.
+type removedRoutes struct {
+	reg      tableReg
+	prefixes map[netip.Prefix]struct{}
 }
 
 // routeSinkEntry is one registered sink and the id its removal is keyed by.
@@ -198,7 +209,9 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // follow, so the latest state wins. A subscription that ends (e.g. an ENOBUFS
 // overflow) is subscribed again (netlinksub) and the tables are resynced:
 // their routes are delivered as adds again, and a prefix delivered before
-// whose route is gone now is delivered as removed. A deleted link makes it
+// whose route is gone now is delivered as removed. An RTM_DELROUTE removes a
+// prefix only once the table holds no redistributed route for it
+// (recheckRemoved). A deleted link makes it
 // remove the prefixes whose route the kernel dropped with the device
 // (followLinks).
 func (w *RouteWatcher) Start(ctx context.Context) error {
@@ -402,6 +415,9 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			// RTM_DELROUTE that preceded RTM_DELLINK removes the link's
 			// routes before pruneGone decides whether a table dump is needed.
 			if !w.drainBufferedRoutes(updates) {
+				// The resync reads every table, the ones with removed
+				// routes too.
+				w.removed = nil
 				close(stop)
 				if !w.subSt.Again(quit, func() error {
 					var err error
@@ -415,12 +431,15 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 			}
 			// A failed listing is retried as a resync, whose removals
 			// cover the prune, as one already waiting does.
-			if err := w.pruneGone(); err != nil && again == nil {
+			if err := errors.Join(w.recheckRemoved(), w.pruneGone()); err != nil && again == nil {
 				again = listing.Result(err)
 			}
 		case update, ok := <-updates:
 			if ok {
 				w.handleRouteUpdate(update)
+				if err := w.recheckAfterBurst(updates); err != nil && again == nil {
+					again = listing.Result(err)
+				}
 				continue
 			}
 			close(stop)
@@ -473,6 +492,44 @@ func (w *RouteWatcher) pruneGone() error {
 		w.onPruneDone()
 	}
 	return err
+}
+
+// recheckAfterBurst handles the route updates already queued behind one that
+// removed a route, then rechecks the tables they removed routes from, so a
+// burst of removals (a deleted VRF device, a link whose IPv6 routes go) reads
+// each table once. A channel found closed is left to the next receive.
+func (w *RouteWatcher) recheckAfterBurst(updates <-chan netlink.RouteUpdate) error {
+	if len(w.removed) == 0 {
+		return nil
+	}
+	w.drainBufferedRoutes(updates)
+	return w.recheckRemoved()
+}
+
+// recheckRemoved reads each table an RTM_DELROUTE removed a route from, in
+// the family of the removed prefixes, and delivers as removed only the
+// prefixes delivered as added for which the table holds no redistributed
+// route any more. Another route of the prefix (a second metric, a remaining
+// next hop of an IPv6 multipath route) keeps it: the kernel forwards on it,
+// and it sends no event that would add the prefix again. A table whose
+// listing fails has its removed prefixes delivered as removed, as the events
+// said, and the error is returned so a resync, which adds back a prefix that
+// still has a route, follows.
+func (w *RouteWatcher) recheckRemoved() error {
+	removed := w.removed
+	w.removed = nil
+	var errs []error
+	for table, r := range removed {
+		err := w.syncOneTable(table, r.reg, false)
+		if err == nil {
+			continue
+		}
+		errs = append(errs, err)
+		for p := range r.prefixes {
+			w.sendRouteAs(table, r.reg.gen, p, false, nil)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (w *RouteWatcher) drainBufferedRoutes(updates <-chan netlink.RouteUpdate) bool {
@@ -676,27 +733,51 @@ func (w *RouteWatcher) handleRouteUpdate(u netlink.RouteUpdate) {
 	}
 	switch u.Type {
 	case unix.RTM_NEWROUTE:
-		w.deliverRoute(table, gen, protos, &u.Route, true)
+		w.deliverRoute(table, gen, protos, &u.Route)
 	case unix.RTM_DELROUTE:
-		w.deliverRoute(table, gen, protos, &u.Route, false)
+		w.noteRemoved(table, gen, protos, &u.Route)
 	}
 }
 
-// deliverRoute applies the redistribute protocol allowlist of the table's
-// registration gen to one route and forwards it to every registered sink,
-// recording its outgoing interface indices on adds. A route checked against
-// a registration that was replaced meanwhile is dropped: the new one may not
-// redistribute its protocol, and would then drop its removal.
-func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route, added bool) {
+// noteRemoved records the prefix of a removed route the table's
+// registration gen redistributes for recheckRemoved. The table may hold
+// another route of the prefix. Prefixes noted under an earlier registration
+// are dropped: their removals would be dropped as well.
+func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
 	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
 	if !ok {
 		return
 	}
-	var oifs []int
-	if added {
-		oifs = routeOifs(r)
+	family := unix.AF_INET6
+	if prefix.Addr().Is4() {
+		family = unix.AF_INET
 	}
-	w.sendRouteAs(table, gen, prefix, added, oifs)
+	if w.removed == nil {
+		w.removed = make(map[uint32]*removedRoutes)
+	}
+	e := w.removed[table]
+	if e == nil || e.reg.gen != gen {
+		e = &removedRoutes{reg: tableReg{protos: protos, gen: gen, family: family}, prefixes: map[netip.Prefix]struct{}{}}
+		w.removed[table] = e
+	}
+	if e.reg.family != family {
+		e.reg.family = unix.AF_UNSPEC
+	}
+	e.prefixes[prefix] = struct{}{}
+}
+
+// deliverRoute applies the redistribute protocol allowlist of the table's
+// registration gen to one added route and forwards it to every registered
+// sink, recording its outgoing interface indices (removals go through
+// noteRemoved and recheckRemoved instead). A route checked against a
+// registration that was replaced meanwhile is dropped: the new one may not
+// redistribute its protocol, and would then drop its removal.
+func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
+	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
+	if !ok {
+		return
+	}
+	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
 }
 
 // redistributed returns the prefix of a route the protocol allowlist

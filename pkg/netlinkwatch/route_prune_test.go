@@ -46,7 +46,9 @@ func waitPrune(t *testing.T, ch <-chan struct{}, what string) {
 // TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel counts route-table dumps
 // during link deletions that cannot affect any tracked route: an unrelated
 // host veth (e.g. a peer veth in main) and a pod veth whose RTM_DELROUTE
-// already arrived before RTM_DELLINK. Both must trigger zero dumps.
+// already arrived before RTM_DELLINK. Neither link deletion triggers a dump;
+// the RTM_DELROUTE triggers one of the table's IPv4 routes, which finds no
+// route left for the prefix.
 func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	shortResubscribe(t)
 	var mu sync.Mutex
@@ -110,8 +112,11 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 	delCall := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.1.0.10/32"), added: false}
 	eventually(t, "RTM_DELROUTE withdraw", func() bool { return slices.Contains(sink.get(), delCall) })
 	waitPrune(t, pruneDone, "clean Pod DEL RTM_DELLINK(10)")
-	if got := callCount(); got != base {
-		t.Fatalf("clean Pod DEL (RTM_DELROUTE + RTM_DELLINK) triggered %d dump(s), want 0 (calls=%v)", got-base, calls[base:])
+	mu.Lock()
+	got := slices.Clone(calls[base:])
+	mu.Unlock()
+	if want := []familyListCall{{family: unix.AF_INET, table: 100}}; !slices.Equal(got, want) {
+		t.Fatalf("clean Pod DEL (RTM_DELROUTE + RTM_DELLINK) dumped %v, want %v (one for the RTM_DELROUTE)", got, want)
 	}
 }
 

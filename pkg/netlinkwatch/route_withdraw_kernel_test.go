@@ -1,0 +1,132 @@
+package netlinkwatch
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"os/exec"
+	"slices"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+)
+
+// kernelWatch starts a watcher of table 100 (redistribute static and
+// connected) in the test's network namespace with one dummy port up, and
+// returns the port and the sink.
+func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
+	t.Helper()
+	inTestNetns(t)
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
+		t.Fatalf("LinkAdd: %v", err)
+	}
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatalf("LinkSetUp: %v", err)
+	}
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	if err := w.RegisterTable(100, []string{"static", "connected"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(w.Stop)
+	<-w.Listed()
+	return l, sink
+}
+
+func staticRoute(t *testing.T, cidr string, oif, metric int) *netlink.Route {
+	t.Helper()
+	_, dst, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &netlink.Route{Table: 100, Dst: dst, LinkIndex: oif, Priority: metric, Protocol: unix.RTPROT_STATIC}
+}
+
+func mustRouteAdd(t *testing.T, r *netlink.Route) {
+	t.Helper()
+	if err := netlink.RouteAdd(r); err != nil {
+		t.Fatalf("RouteAdd %v: %v", r, err)
+	}
+}
+
+func waitCall(t *testing.T, sink *lockedSink, cidr string, added bool) {
+	t.Helper()
+	want := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: added}
+	eventually(t, want.prefix.String(), func() bool { return slices.Contains(sink.get(), want) })
+}
+
+// marker adds a route of its own and waits until the watcher delivered it:
+// the watcher handles events in order, so whatever it did for the events
+// before has reached the sink by then.
+func marker(t *testing.T, sink *lockedSink, oif int, cidr string) {
+	t.Helper()
+	mustRouteAdd(t, staticRoute(t, cidr, oif, 0))
+	waitCall(t, sink, cidr, true)
+}
+
+func assertNotRemoved(t *testing.T, sink *lockedSink, cidr string) {
+	t.Helper()
+	gone := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: false}
+	if slices.Contains(sink.get(), gone) {
+		t.Fatalf("%s delivered as removed while the table still holds a route for it: %v", cidr, sink.get())
+	}
+}
+
+// Deleting one of two routes of a prefix leaves it advertised; deleting the
+// last one removes it. The kernel keeps forwarding on the route that is left.
+func TestRouteWatcherRemovesAPrefixWithItsLastRoute_Kernel(t *testing.T) {
+	l, sink := kernelWatch(t, "rtlast0")
+	oif := l.Attrs().Index
+	low, high := staticRoute(t, "10.20.0.0/24", oif, 100), staticRoute(t, "10.20.0.0/24", oif, 200)
+	mustRouteAdd(t, low)
+	mustRouteAdd(t, high)
+	waitCall(t, sink, "10.20.0.0/24", true)
+
+	if err := netlink.RouteDel(low); err != nil {
+		t.Fatalf("RouteDel: %v", err)
+	}
+	marker(t, sink, oif, "10.29.0.1/32")
+	assertNotRemoved(t, sink, "10.20.0.0/24")
+
+	if err := netlink.RouteDel(high); err != nil {
+		t.Fatalf("RouteDel: %v", err)
+	}
+	waitCall(t, sink, "10.20.0.0/24", false)
+}
+
+// Removing one next hop of an IPv6 multipath route sends RTM_DELROUTE for
+// that next hop only; the prefix stays.
+func TestRouteWatcherKeepsAMultipathPrefixWhenALegGoes_Kernel(t *testing.T) {
+	l, sink := kernelWatch(t, "rtmp0")
+	ip(t, "link", "add", "rtmp1", "type", "dummy")
+	ip(t, "link", "set", "rtmp1", "up")
+	ip(t, "-6", "route", "add", "2001:db8:20::/64", "table", "100", "proto", "static",
+		"nexthop", "via", "fe80::1", "dev", "rtmp0", "nexthop", "via", "fe80::2", "dev", "rtmp1")
+	waitCall(t, sink, "2001:db8:20::/64", true)
+
+	ip(t, "-6", "route", "del", "2001:db8:20::/64", "table", "100", "proto", "static", "via", "fe80::2", "dev", "rtmp1")
+	marker(t, sink, l.Attrs().Index, "10.29.0.2/32")
+	assertNotRemoved(t, sink, "2001:db8:20::/64")
+}
+
+// ip runs ip(8) in the test's network namespace: the child inherits the
+// namespace of the locked thread that starts it.
+func ip(t *testing.T, args ...string) {
+	t.Helper()
+	path, err := exec.LookPath("ip")
+	if err != nil {
+		t.Skipf("ip(8): %v", err)
+	}
+	if out, err := exec.Command(path, args...).CombinedOutput(); err != nil {
+		t.Fatalf("ip %v: %v: %s", args, err, out)
+	}
+}
