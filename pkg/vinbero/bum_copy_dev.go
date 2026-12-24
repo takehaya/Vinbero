@@ -189,6 +189,11 @@ func (k kernelLinkOps) removeBumCopyDev(ifindex int) error {
 	if l.Attrs().Name != bumCopyDevName || l.Type() != "veth" || l.Attrs().Alias != bumCopyDevAlias {
 		return nil
 	}
+	// Deleting a veth deletes its peer too, which was moved to another
+	// namespace.
+	if l.Attrs().NetNsID >= 0 {
+		return nil
+	}
 	// Another vinberod's TCX program still runs on it.
 	if n, err := k.bumCopyDevPrograms(ifindex); err != nil || n > 0 {
 		return err
@@ -358,19 +363,20 @@ func (v *Vinbero) bumCopyDevDeleted(ifindex int) bool {
 // bumCopyDevChanged follows a change of the copy device (device watch); see
 // checkBumCopyDev.
 func (v *Vinbero) bumCopyDevChanged(l netlink.Link) {
-	v.checkBumCopyDev(l, -1)
+	v.checkBumCopyDev(l, false)
 }
 
-// checkBumCopyDev decides from l, the copy device's link, and attached,
-// whether vinberod's TCX link is still on it (-1: not read), whether it can
-// take the copies: not while it is down, carries an XDP program, has its
-// peer in another namespace, or lost the TCX link. The
+// checkBumCopyDev decides from l, the copy device's link, and, with
+// readLink, from vinberod's TCX link on it, whether it can take the copies:
+// not while it is down, carries an XDP program, has its peer in another
+// namespace, or lost the TCX link. The TCX link is read under v.devMu, so a
+// takeover cannot close or replace it meanwhile. The
 // copies go back into their AC until it can again. An interface that holds
 // the ifindex but is not the copy device (renamed, or deleted and the
 // ifindex taken) is a deletion. The map is written until it holds what the
 // device's state asks for, so a failed write is retried by the next change
 // or sweep.
-func (v *Vinbero) checkBumCopyDev(l netlink.Link, attached int) {
+func (v *Vinbero) checkBumCopyDev(l netlink.Link, readLink bool) {
 	v.devMu.Lock()
 	d := v.bumDev
 	if d == nil || d.ifindex != l.Attrs().Index {
@@ -383,8 +389,13 @@ func (v *Vinbero) checkBumCopyDev(l netlink.Link, attached int) {
 		return
 	}
 	defer v.devMu.Unlock()
-	if attached >= 0 {
-		d.detached = attached == 0
+	if readLink {
+		ok, err := v.linkOps().bumCopyLinkAttached(d.tc, d.ifindex)
+		if err != nil {
+			v.logger.Warn("device watch: read the copy device's TCX link", zap.Error(err))
+		} else {
+			d.detached = !ok
+		}
 	}
 	unusable := l.Attrs().Flags&net.FlagUp == 0 || bumCopyDevXDP(l) || l.Attrs().NetNsID >= 0 || d.detached
 	if unusable != d.unusable {
@@ -446,9 +457,8 @@ func (v *Vinbero) bumCopyPeerChanged(h linkLookup, l netlink.Link) {
 func (v *Vinbero) sweepBumCopyDev(h linkLookup) {
 	v.devMu.Lock()
 	ifindex := 0
-	var tc link.Link
 	if v.bumDev != nil {
-		ifindex, tc = v.bumDev.ifindex, v.bumDev.tc
+		ifindex = v.bumDev.ifindex
 	} else if v.bumNamed != 0 {
 		// The clear after a deletion failed: retry it.
 		if err := v.nameBumCopyDev(0); err != nil {
@@ -466,15 +476,7 @@ func (v *Vinbero) sweepBumCopyDev(h linkLookup) {
 	case err != nil:
 		v.logger.Warn("device watch: look up the copy device", zap.Error(err))
 	default:
-		attached := -1
-		if ok, aerr := v.linkOps().bumCopyLinkAttached(tc, ifindex); aerr != nil {
-			v.logger.Warn("device watch: read the copy device's TCX link", zap.Error(aerr))
-		} else if ok {
-			attached = 1
-		} else {
-			attached = 0
-		}
-		v.checkBumCopyDev(l, attached)
+		v.checkBumCopyDev(l, true)
 		if l.Attrs().NetNsID < 0 {
 			if p, err := h.LinkByIndex(l.Attrs().ParentIndex); err == nil {
 				v.bumCopyPeerChanged(h, p)

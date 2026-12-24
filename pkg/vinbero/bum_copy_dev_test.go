@@ -319,6 +319,15 @@ func TestBumCopyDev_ChangedAndSweptAtRuntime(t *testing.T) {
 	}
 
 	// Its TCX link detached behind vinberod's back, as the sweep reads it.
+	// The sweep reads the link under v.devMu, so a takeover cannot close
+	// or replace it meanwhile.
+	ops.linkLocked = func() bool {
+		if v.devMu.TryLock() {
+			v.devMu.Unlock()
+			return false
+		}
+		return true
+	}
 	ops.copyDetached = true
 	v.sweepBumCopyDev(h)
 	if v.bumNamed != 0 {
@@ -328,6 +337,9 @@ func TestBumCopyDev_ChangedAndSweptAtRuntime(t *testing.T) {
 	v.sweepBumCopyDev(h)
 	if v.bumNamed != 99 {
 		t.Fatalf("copy device named %d with its TCX link back, want 99", v.bumNamed)
+	}
+	if ops.unlockedReads != 0 {
+		t.Fatalf("the sweep read the TCX link %d times without v.devMu", ops.unlockedReads)
 	}
 	v.sweepBumCopyDev(&countingLinkLookup{})
 	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {

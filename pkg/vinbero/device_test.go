@@ -60,6 +60,11 @@ type fakeLinkOps struct {
 	copyOthers   int
 	copyMarked   bool
 	copyDetached bool
+	// linkLocked, when set, reports whether the caller holds v.devMu
+	// while it reads the copy device's TCX link; unlockedReads counts
+	// the reads without it.
+	linkLocked    func() bool
+	unlockedReads int
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -129,6 +134,9 @@ func (f *fakeLinkOps) bumCopyDevPrograms(ifindex int) (int, error) {
 }
 
 func (f *fakeLinkOps) bumCopyLinkAttached(_ link.Link, ifindex int) (bool, error) {
+	if f.linkLocked != nil && !f.linkLocked() {
+		f.unlockedReads++
+	}
 	return !f.copyDetached && f.open[fmt.Sprintf("tc:%d", ifindex)] > 0, nil
 }
 
