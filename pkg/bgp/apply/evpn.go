@@ -654,6 +654,10 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 // (the entry's write or delete failed) and fk not taking it, the latest of
 // the others writes it.
 func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutcome {
+	// A retry may be of a drop whose handoff failed: the ledger has the new
+	// number already, so it is handled as one.
+	_, retry := a.evpn.routePending[fk.route()]
+	demoted = demoted || retry
 	mk := st.dpKey()
 	to, toSt, ok := fk, st, a.takesMac(fk, st, mk)
 	holder, held := a.evpn.fdbFrom[mk]
@@ -674,10 +678,11 @@ func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutco
 }
 
 // outranked reports whether another installed RT2 for mk that is not
-// LLGR_STALE has a higher MAC Mobility sequence number than fk with st.
+// LLGR_STALE, or is and so is st, has a higher MAC Mobility sequence number
+// than fk with st.
 func (a *Applier) outranked(mk macDPKey, fk evpnFdbKey, st evpnFdbState) bool {
 	_, other, ok := a.survivingContrib(mk, fk)
-	return ok && !other.llgrStale && other.seq > st.seq
+	return ok && (!other.llgrStale || st.llgrStale) && other.seq > st.seq
 }
 
 // lapsed reports whether the FDB entry of mk, from holder, may not be from the

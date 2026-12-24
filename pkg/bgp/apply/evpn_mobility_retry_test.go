@@ -153,6 +153,9 @@ func TestEVPNHandoffToTheHighestSurvivesAnotherRT2(t *testing.T) {
 	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 3))
 	fh.fdbErr = nil
 	applyRT2(a, mobilityRT2("65000:4", "fd00:4:4:d2::", "2001:db8::4", 5))
+	if e := mobilityEntry(t, fh); e.PeerIndex == sidPeer(t, fh, "fd00:4:4:d2::") {
+		t.Fatalf("the RT2 with 5 took the MAC although one with 8 is installed")
+	}
 	retryTracked(a)
 	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
 		t.Fatalf("FDB entry points at peer %d, want the PE with sequence number 8", e.PeerIndex)
@@ -205,5 +208,37 @@ func TestEVPNStickyPathOfAnotherNeighborKeepsTheMAC(t *testing.T) {
 				t.Error("a local port took a MAC a path marks sticky")
 			}
 		})
+	}
+}
+
+// A drops from 10 to the 8 of B, which arrived after it, and the handoff
+// fails. The tracked pass hands the entry to B.
+func TestEVPNFailedHandoffAfterADropToATieIsRetried(t *testing.T) {
+	a, fh := evpnApplier(t)
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 10))
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 8))
+	fh.fdbErr = errors.New("boom")
+	applyRT2(a, mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 8))
+	fh.fdbErr = nil
+	retryTracked(a)
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
+		t.Fatalf("FDB entry points at peer %d after the tracked pass, want the RT2 that arrived later", e.PeerIndex)
+	}
+}
+
+// The same with every RT2 LLGR_STALE: the sequence numbers still decide.
+func TestEVPNHandoffToTheHighestAmongStaleRT2s(t *testing.T) {
+	a, fh := evpnApplier(t)
+	stale := func(r *bgp.EVPNRoute) { a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r, LLGRStale: true}) }
+	stale(mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 10))
+	stale(mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 8))
+	stale(mobilityRT2("65000:4", "fd00:4:4:d2::", "2001:db8::4", 5))
+	fh.fdbErr = errors.New("boom")
+	stale(mobilityRT2("65000:3", "fd00:3:3:d2::", "2001:db8::3", 3))
+	fh.fdbErr = nil
+	stale(mobilityRT2("65000:4", "fd00:4:4:d2::", "2001:db8::4", 5))
+	retryTracked(a)
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d2::") {
+		t.Fatalf("FDB entry points at peer %d, want the PE with sequence number 8", e.PeerIndex)
 	}
 }
