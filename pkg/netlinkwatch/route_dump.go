@@ -31,8 +31,10 @@ func dumpTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 	}
 	defer s.Close()
 	_ = unix.SetsockoptInt(s.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
+	sockets := map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: s}}
+	primeReceive(sockets)
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
-	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: s}}
+	req.Sockets = sockets
 	msg := &nl.RtMsg{}
 	msg.Family = uint8(family)
 	if table < 256 {
@@ -65,6 +67,23 @@ func dumpTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 		return nil, parseErr
 	}
 	return routes, err
+}
+
+// primeReceive sends one small request (the link with index 1, the
+// loopback device of every namespace) on the socket of sockets and receives
+// the answer, an error included. The kernel builds the first part of a dump
+// while the request is sent, in a buffer as large as the largest receive on
+// the socket so far (up to 32 KiB), or about one page on a socket that never
+// received. A first IPv4 route larger than that buffer (a multipath route
+// of a few hundred next hops) ends the dump with no route and no error, and
+// every prefix of the table would look gone.
+func primeReceive(sockets map[int]*nl.SocketHandle) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETLINK, 0)
+	req.Sockets = sockets
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = 1
+	req.AddData(msg)
+	_ = req.ExecuteIter(unix.NETLINK_ROUTE, 0, func([]byte) bool { return true })
 }
 
 // parseDumpedRoute reads the route of one RTM_NEWROUTE message m, and

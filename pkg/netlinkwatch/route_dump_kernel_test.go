@@ -2,6 +2,7 @@ package netlinkwatch
 
 import (
 	"fmt"
+	"net"
 	"slices"
 	"testing"
 
@@ -90,4 +91,34 @@ func TestRouteWatcherFollowsARouteTheLibraryCannotDecode_Kernel(t *testing.T) {
 	waitCall(t, sink, "fc00:a::/64", true)
 	ip(t, "-6", "route", "del", "fc00:a::/64", "table", "100", "proto", "static")
 	waitCall(t, sink, "fc00:a::/64", false)
+}
+
+// A first IPv4 route larger than the first part of a dump on a socket that
+// never received (a multipath route of 300 next hops) does not end the dump
+// empty.
+func TestDumpTableRoutesReadsALargeFirstRoute_Kernel(t *testing.T) {
+	inTestNetns(t)
+	ip(t, "link", "add", "rtbig0", "type", "dummy")
+	ip(t, "link", "set", "rtbig0", "up")
+	ip(t, "addr", "add", "10.50.0.1/16", "dev", "rtbig0")
+	l, err := netlink.LinkByName("rtbig0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hops []*netlink.NexthopInfo
+	for i := range 300 {
+		hops = append(hops, &netlink.NexthopInfo{LinkIndex: l.Attrs().Index, Gw: net.IPv4(10, 50, byte(i/200+1), byte(i%200+2))})
+	}
+	_, dst, _ := net.ParseCIDR("1.0.0.0/8")
+	if err := netlink.RouteAdd(&netlink.Route{Table: 100, Dst: dst, Protocol: unix.RTPROT_STATIC, MultiPath: hops}); err != nil {
+		t.Fatal(err)
+	}
+	ip(t, "route", "add", "200.0.0.0/24", "table", "100", "proto", "static", "dev", "rtbig0")
+	got, err := dumpTableRoutes(unix.AF_INET, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("dumpTableRoutes read %d routes, want 2: %v", len(got), routeKeys(got))
+	}
 }
