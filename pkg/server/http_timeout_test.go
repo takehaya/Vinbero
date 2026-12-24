@@ -90,19 +90,26 @@ func TestHTTP2MayWaitBeforeFirstRequest(t *testing.T) {
 	}
 }
 
-// A connection whose client stops sending is closed, wherever it stops.
+// A connection whose client stops sending is closed, wherever it stops, and
+// not before the timeout that applies there: headers 200ms, a request 500ms,
+// an idle connection 300ms.
 func TestStalledConnectionsAreClosed(t *testing.T) {
-	for name, sent := range map[string]string{
-		"nothing sent":                "",
-		"HTTP/1.1 headers unfinished": "POST /read HTTP/1.1\r\nHost: x\r\n",
-		"HTTP/1.1 body unfinished":    "POST /read HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc",
-		"HTTP/1.1 idle":               "GET /read HTTP/1.1\r\nHost: x\r\n\r\n",
-		"HTTP/2 preface unfinished":   preface[:10],
-		"HTTP/2 idle":                 preface,
-		// HEADERS of a POST on stream 1 without END_STREAM, and no DATA.
-		"HTTP/2 body unfinished": preface + "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x86\x84\x41\x01x",
+	const header, request, idle = 150 * time.Millisecond, 450 * time.Millisecond, 250 * time.Millisecond
+	for name, tc := range map[string]struct {
+		sent string
+		min  time.Duration
+	}{
+		"nothing sent":                {"", header},
+		"HTTP/1.1 headers unfinished": {"POST /read HTTP/1.1\r\nHost: x\r\n", header},
+		"HTTP/1.1 body unfinished":    {"POST /read HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc", request},
+		"HTTP/1.1 idle":               {"GET /read HTTP/1.1\r\nHost: x\r\n\r\n", idle},
+		"HTTP/2 preface unfinished":   {preface[:10], header},
+		"HTTP/2 idle":                 {preface, idle},
+		// HEADERS of a POST on stream 1 without END_STREAM, and no DATA: the
+		// request fails, and the connection is idle after it.
+		"HTTP/2 body unfinished": {preface + "\x00\x00\x06\x01\x04\x00\x00\x00\x01\x83\x86\x84\x41\x01x", request + idle + 50*time.Millisecond},
 		// HEADERS on stream 1 without END_HEADERS.
-		"HTTP/2 headers unfinished": preface + "\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82",
+		"HTTP/2 headers unfinished": {preface + "\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82", idle},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -115,15 +122,15 @@ func TestStalledConnectionsAreClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = conn.Close() }()
-			if _, err := io.WriteString(conn, sent); err != nil {
+			if _, err := io.WriteString(conn, tc.sent); err != nil {
 				t.Fatal(err)
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 			if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Error("the server still holds the connection")
 			}
-			if took := time.Since(start); took < 150*time.Millisecond {
-				t.Errorf("closed after %v, before any timeout", took)
+			if took := time.Since(start); took < tc.min {
+				t.Errorf("closed after %v, before its timeout", took)
 			}
 		})
 	}

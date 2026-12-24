@@ -176,3 +176,26 @@ func TestUncompressedRequestLimit(t *testing.T) {
 		}
 	}
 }
+
+// Compressed, a request is refused when it is over 16 MiB on the wire, also
+// where it is less once decompressed.
+func TestCompressedRequestLimitOnTheWire(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := gzip.NewWriterLevel(&buf, gzip.NoCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 16<<20-100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() <= 16<<20 {
+		t.Fatalf("%d bytes on the wire, want more than 16 MiB", buf.Len())
+	}
+	locator := v1.File_vinbero_v1_locator_proto.Services().ByName("LocatorService")
+	if msg := postGzip(t, newLimitTestServer(t, &config.Config{}), locator, buf.Bytes()); !strings.Contains(msg, connect.CodeResourceExhausted.String()) {
+		t.Errorf("answer = %s, want %v", msg, connect.CodeResourceExhausted)
+	}
+}
