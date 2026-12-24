@@ -41,7 +41,7 @@ func TestEVPNExporter_DetachLeavesRoutesAndSIDs(t *testing.T) {
 			}
 			e.OnLocalMAC(100, net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01}, true)
 			esi := [bpf.ESILen]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x00, 0x01}
-			if err := e.EnableES(esi, "65000:100"); err != nil {
+			if err := e.EnableES(esi, "65000:100", testLocalPE); err != nil {
 				t.Fatalf("EnableES: %v", err)
 			}
 
