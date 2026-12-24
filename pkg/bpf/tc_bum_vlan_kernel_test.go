@@ -127,9 +127,10 @@ func (l *tcBumVlanLive) packetSocket(ns netns.NsHandle, ifname string, auxdata b
 	return fd, ifidx
 }
 
-func (l *tcBumVlanLive) send(frame []byte) {
-	l.t.Helper()
-	must(l.t, "send from the CE", unix.Sendto(l.ceFd, frame, 0,
+// send sends frame from the CE; t is the running (sub)test.
+func (l *tcBumVlanLive) send(t *testing.T, frame []byte) {
+	t.Helper()
+	must(t, "send from the CE", unix.Sendto(l.ceFd, frame, 0,
 		&unix.SockaddrLinklayer{Ifindex: l.ceIfidx, Halen: 6, Addr: [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}))
 }
 
@@ -145,8 +146,9 @@ type tqCopy struct {
 
 // copies drains the remote socket until the copy of the frame from the
 // source MAC until arrived or wait passed, and returns every copy to the SID
-// it saw.
-func (l *tcBumVlanLive) copies(until net.HardwareAddr, wait time.Duration) []tqCopy {
+// it saw; t is the running (sub)test.
+func (l *tcBumVlanLive) copies(t *testing.T, until net.HardwareAddr, wait time.Duration) []tqCopy {
+	t.Helper()
 	sid := net.ParseIP(tqSID)
 	innerOff := ethHeaderLen + ipv6HeaderLen + srhBaseLen + ipv6AddrLen
 	var got []tqCopy
@@ -169,7 +171,7 @@ func (l *tcBumVlanLive) copies(until net.HardwareAddr, wait time.Duration) []tqC
 			payloadLen: int(binary.BigEndian.Uint16(f[ethHeaderLen+4 : ethHeaderLen+6])),
 		}
 		msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
-		must(l.t, "parse control messages", err)
+		must(t, "parse control messages", err)
 		for _, m := range msgs {
 			if m.Header.Level == unix.SOL_PACKET && m.Header.Type == unix.PACKET_AUXDATA && len(m.Data) >= 20 {
 				status := binary.NativeEndian.Uint32(m.Data[0:4])
@@ -239,8 +241,8 @@ func TestTCBumCopyKeepsTheFrameTagsLive(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			src := net.HardwareAddr{0x02, 0xce, 0, 0, 0, byte(i + 1)}
 			frame := tqFrame(src, tt.tags...)
-			l.send(frame)
-			got := l.copies(src, 3*time.Second)
+			l.send(t, frame)
+			got := l.copies(t, src, 3*time.Second)
 			if len(got) == 0 || !bytes.Equal(got[len(got)-1].inner[6:12], src) {
 				t.Fatalf("no copy of the frame reached the peer\n%s", l.stats())
 			}
@@ -260,15 +262,15 @@ func TestTCBumCopyKeepsTheFrameTagsLive(t *testing.T) {
 	t.Run("three tags", func(t *testing.T) {
 		three := net.HardwareAddr{0x02, 0xce, 0, 0, 0, 0x33}
 		after := net.HardwareAddr{0x02, 0xce, 0, 0, 0, 0x34}
-		l.send(tqFrame(three, [2]uint16{q, tqVlan}, [2]uint16{q, 200}, [2]uint16{q, 300}))
-		l.send(tqFrame(after, [2]uint16{q, tqVlan}, [2]uint16{q, 200}))
-		got := l.copies(after, 3*time.Second)
+		l.send(t, tqFrame(three, [2]uint16{q, tqVlan}, [2]uint16{q, 200}, [2]uint16{q, 300}))
+		l.send(t, tqFrame(after, [2]uint16{q, tqVlan}, [2]uint16{q, 200}))
+		got := l.copies(t, after, 3*time.Second)
 		if len(got) == 0 || !bytes.Equal(got[len(got)-1].inner[6:12], after) {
 			t.Fatalf("no copy of the QinQ frame sent after it reached the peer\n%s", l.stats())
 		}
 		// Keep listening a little, should a copy of the first frame come
 		// after that of the second.
-		got = append(got, l.copies(nil, 200*time.Millisecond)...)
+		got = append(got, l.copies(t, nil, 200*time.Millisecond)...)
 		for _, c := range got {
 			if bytes.Equal(c.inner[6:12], three) {
 				t.Errorf("a frame with three tags was copied (outer tag %v 0x%04x): %x", c.outerTagged, c.outerTCI, c.inner)
