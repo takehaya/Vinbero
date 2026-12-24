@@ -40,6 +40,11 @@ func (f *fakeHeadend) UpdateBdPeersOwned(bdID uint16, updates []bpf.BdPeerUpdate
 			errs[i] = errors.New("bd peer not present")
 			continue
 		}
+		if f.bdPeerUpdateFailures.Add(-1) >= 0 {
+			errs[i] = errors.New("injected bd_peer update failure")
+			continue
+		}
+		f.bdPeerUpdateFailures.Store(0)
 		var noRemoteSrc [bpf.IPv6AddrLen]byte
 		errs[i] = f.CreateBdPeer(bdID, u.Index, u.Entry, u.ESI, noRemoteSrc, false)
 	}

@@ -324,7 +324,7 @@ func TestProtoToEntry_Gtp4eSrcConfig(t *testing.T) {
 // the 16-byte SID, the uint32 is checked before it narrows to the aux byte
 // (263 must not wrap to 7), and End.M.GTP4.E / End.M.GTP6.E refuse a
 // trigger prefix longer than args_offset*8, which would cover argument bits.
-// End.M.GTP6.D writes the arguments into the next SID, so its /128 stays.
+// End.M.GTP6.D writes the arguments into the last SID, so its /128 stays.
 func TestProtoToEntry_GtpArgsOffset(t *testing.T) {
 	s := newProtoToEntryServer()
 	const (

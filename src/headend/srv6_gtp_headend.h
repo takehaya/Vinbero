@@ -16,18 +16,33 @@
 #include "core/srv6_ecmp.h" // ecmp_flow_label (outer flow-label entropy)
 #include "core/srv6_fib.h"
 
+// gtp4_write_args writes the 9 argument bytes of a GTP4 SID at p, in the
+// RFC 9433 GTP4 layout: [IPv4 DA (4)][QFI|R|U (1)][TEID (4)]. The caller has
+// checked that p + 9 is inside the packet.
+static __always_inline void gtp4_write_args(
+    __u8 *p, const __u8 *ipv4_dst, __u8 qfi_rqi, __be32 teid_be)
+{
+    p[0] = ipv4_dst[0];
+    p[1] = ipv4_dst[1];
+    p[2] = ipv4_dst[2];
+    p[3] = ipv4_dst[3];
+    p[4] = qfi_rqi;
+    __builtin_memcpy(p + 5, &teid_be, 4);
+}
+
 // ========== H.M.GTP4.D: GTP-U/IPv4 → SRv6 (RFC 9433) ==========
 //
-// Receives: [Eth][IPv4][UDP:2152][GTP-U(+ext)][Inner IP]
+// Receives: [Eth][VLAN tags?][IPv4][UDP:2152][GTP-U(+ext)][Inner IP]
 // Produces: [Eth][Outer IPv6][SRH(with Args.Mob.Session)][Inner IP]
 //
 // Uses a single bpf_xdp_adjust_head to replace outer headers:
 //   strip_len = IPv4 + UDP + GTP-U
 //   add_len   = IPv6 + SRH
-//   delta     = strip_len - add_len (positive = shrink, negative = grow)
+//   delta     = strip_len + VLAN tags - add_len (positive = shrink, negative = grow)
 // gtp4_d_build_srv6 performs the H.M.GTP4.D transform once the GTP-U header has
 // been parsed: strip IPv4+UDP+GTP-U, prepend outer IPv6+SRH from `entry`, and
-// (when patch_args != 0) write Args.Mob.Session into the SID DA + first segment.
+// (when patch_args != 0) write Args.Mob.Session into the last SID, and into
+// the DA too when the list has one SID.
 // Shared by the prefix-keyed do_h_m_gtp4_d and the F-TEID-keyed
 // do_h_m_gtp4_d_teid (BGP MUP T2ST). The direct-segment (End.DT4) case passes
 // patch_args=0 so the TEID stays a lookup key only and is not re-encoded.
@@ -69,12 +84,16 @@ static __always_inline int gtp4_d_build_srv6(
     // Negative delta = retreat data pointer (grow headers).
     int srh_len = 8 + (16 * entry->num_segments);
     int add_len = (int)sizeof(struct ipv6hdr) + srh_len;
-    int delta = (int)strip_len - add_len;
+    // The VLAN tags in front of the L3 header go too, as H.Encaps reclaims
+    // them: the new outer header starts right after the Ethernet header, and
+    // its SRH ends where the inner packet starts.
+    int delta = (int)strip_len + (int)(l3_offset - ETH_HLEN) - add_len;
 
     __u32 teid = gtp_info->teid;
     __u8 qfi = gtp_info->qfi;
     __u8 rqi = gtp_info->rqi;
     __u8 args_offset = entry->args_offset;
+    __u8 num_segments = entry->num_segments;
 
     // Single adjust_head: replace IPv4+UDP+GTP-U with IPv6+SRH
     if (bpf_xdp_adjust_head(ctx, delta))
@@ -125,7 +144,11 @@ static __always_inline int gtp4_d_build_srv6(
     if (copy_segments_to_srh(srh_segments, data_end, entry->segments, entry->num_segments) != 0)
         return XDP_DROP;
 
-    // Patch Args.Mob.Session into DA and first SRH segment.
+    // Write Args.Mob.Session into the last SID, SRH[0]: RFC 9433 §6.7 forms
+    // SID B from the Destination UPF Prefix, and the End.M.GTP4.E or End.DT
+    // that reads the arguments executes the last SID. The outer DA is the
+    // first SID; it carries the arguments only when it is also the last one,
+    // so a transit SID keeps the value the operator gave it.
     // Max valid offset is 7 (offset + 9 <= 16 = IPv6 addr len). Reject an
     // out-of-range offset rather than silently masking it (which would fold the
     // 9-byte args over the locator) -- matches the GTP6 path's explicit drop and
@@ -138,32 +161,17 @@ static __always_inline int gtp4_d_build_srv6(
         __be32 teid_be = bpf_htonl(teid);
         __u8 qfi_rqi = ENCODE_QFI_RQI(qfi, rqi);
 
-        // Patch DA — bounds check AFTER variable addition
-        __u8 *da = (__u8 *)&outer_ip6h->daddr;
-        __u8 *da_ptr = da + args_offset;
-        if ((void *)(da_ptr + 9) > data_end)
+        // Bounds check AFTER variable addition.
+        __u8 *last = (__u8 *)srh_segments + args_offset;
+        if ((void *)(last + 9) > data_end)
             return XDP_DROP;
-        // RFC 9433 GTP4 layout: [IPv4 DA (4)][QFI|R|U (1)][TEID (4)].
-        da_ptr[0] = ipv4_dst[0];
-        da_ptr[1] = ipv4_dst[1];
-        da_ptr[2] = ipv4_dst[2];
-        da_ptr[3] = ipv4_dst[3];
-        da_ptr[4] = qfi_rqi;
-        __builtin_memcpy(da_ptr + 5, &teid_be, 4);
+        gtp4_write_args(last, ipv4_dst, qfi_rqi, teid_be);
 
-        // Patch first SRH segment
-        __u8 first_seg = srh->first_segment;
-        if (first_seg < MAX_SEGMENTS) {
-            void *seg_ptr = srh_segments + ((__u32)first_seg * 16);
-            __u8 *seg = (__u8 *)seg_ptr + args_offset;
-            if ((void *)(seg + 9) > data_end)
+        if (num_segments == 1) {
+            __u8 *da = (__u8 *)&outer_ip6h->daddr + args_offset;
+            if ((void *)(da + 9) > data_end)
                 return XDP_DROP;
-            seg[0] = ipv4_dst[0];
-            seg[1] = ipv4_dst[1];
-            seg[2] = ipv4_dst[2];
-            seg[3] = ipv4_dst[3];
-            seg[4] = qfi_rqi;
-            __builtin_memcpy(seg + 5, &teid_be, 4);
+            gtp4_write_args(da, ipv4_dst, qfi_rqi, teid_be);
         }
     }
 
