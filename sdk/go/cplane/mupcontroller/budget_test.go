@@ -68,7 +68,7 @@ func TestViewHoldsWhatTheHostDelivers(t *testing.T) {
 
 // The engine's default work bound does not grow with the View, so the largest
 // View a host can deliver must still fit it: 65,535 sessions and their ISD at
-// the input limit of 65,536 paths spend 6 * 65,535 + 4 = 393,214 units and
+// the input limit of 65,536 paths spend 7 * 65,535 + 4 = 458,749 units and
 // resolve without the input being refused.
 func TestDefaultWorkHoldsTheLargestView(t *testing.T) {
 	if testing.Short() {

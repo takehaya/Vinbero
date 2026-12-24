@@ -268,13 +268,16 @@ type Issue struct {
 type Limits struct{ MaxRules, MaxWork, MaxIssues int }
 
 // DefaultMaxWork bounds one evaluation of an Engine whose limits are not
-// given. A unit is one selected path, one probed index bucket or one candidate
-// match. The bound does not grow with the View, because the host stops a call
-// that runs past its call timeout (2 seconds by default) however large the
-// View is: in a WASM guest 2^19 units take about half of that timeout, which
-// leaves the rest to the controller's own work for each path. An evaluation
-// that needs more is reported as incomplete input instead of being stopped.
-// A plugin whose host allows longer calls can state a larger MaxWork.
+// given. A unit is one selected path, one probed index bucket, one candidate
+// match, or one supporting path copied into a result. The bound does not grow
+// with the View, because the host stops a call that runs past its call
+// timeout (2 seconds by default) however large the View is. In a WASM guest
+// 2^19 units take roughly half of the default timeout, which leaves the rest
+// to the controller's own work for each path, so an evaluation that needs more
+// is reported as incomplete input rather than stopped. The units estimate
+// time and are no deadline: a slower host or a shorter timeout can still stop
+// the call first, and a plugin whose host allows longer calls can state a
+// larger MaxWork.
 const DefaultMaxWork = 1 << 19
 
 type Status struct {
@@ -618,5 +621,11 @@ func (p *Plan[L, R]) evaluateLeftEntry(entry routes.Entry, v *routes.View, right
 		return
 	}
 	c := right[best]
+	// The pair copies every supporting right path, which costs as much as
+	// matching them: without the charge, one candidate supported by many paths
+	// makes each pair's copy grow with the View, outside the work bound.
+	if !b.spend(len(c.keys)) {
+		return
+	}
 	p.pairs = append(p.pairs, Pair[L, R]{x.Value, c.value, r.Context, v.Status().Revision, []cplane.BGPPathKey{entry.Key}, append([]cplane.BGPPathKey(nil), c.keys...)})
 }

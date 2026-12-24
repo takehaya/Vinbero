@@ -1,6 +1,7 @@
 package resolve_test
 
 import (
+	"fmt"
 	"net/netip"
 	"strconv"
 	"testing"
@@ -187,16 +188,17 @@ func TestContainsAddressChangesWithinEvaluation(t *testing.T) {
 }
 
 func TestContainsRepeatedAddressStillChargesEveryProbe(t *testing.T) {
-	for _, maxWork := range []int{6, 7} {
+	for _, maxWork := range []int{8, 9} {
 		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
 			e, p := engine(t, routes.Limits{}, resolve.Limits{MaxWork: maxWork})
 			a, b := vpn(t), vpn(t)
 			b.Route.Peer = "192.0.2.5"
 			// One right scan plus two left scans, each spending 1 for the
-			// left path, 1 probe at the only indexed length, and 1 matching
-			// candidate: 7. The second address is cached and still charged.
+			// left path, 1 probe at the only indexed length, 1 matching
+			// candidate and 1 supporting path copied into the pair: 9. The
+			// second address is cached and still charged.
 			results := e.Update(replay(a, b, underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1")))
-			if maxWork == 7 {
+			if maxWork == 9 {
 				if len(results) != 0 || !e.Status().Ready || len(p.Results()) != 2 {
 					t.Fatalf("exact budget failed: %+v %+v", results, e.Status())
 				}
@@ -257,8 +259,9 @@ func TestContainsProbesIndexedLengthsOncePerAddress(t *testing.T) {
 		right4)
 	// Right: 3. Left, per pass over the three addresses: 2001:db8:1::7 spends
 	// 1 + 2 lengths + 2 candidates, 2001:db8:2::7 1 + 2 + 1, 192.0.2.1
-	// 1 + 1 + 1. Two passes: 2 * 12 + 3 = 27.
-	for _, maxWork := range []int{26, 27} {
+	// 1 + 1 + 1, and each pair 1 for its supporting path. Two passes:
+	// 2 * 15 + 3 = 33.
+	for _, maxWork := range []int{32, 33} {
 		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
 			v, err := routes.NewView(cplane.InputConfig{Version: 1, Codec: cplane.BGPPathCodec,
 				Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"vpnv4", "ipv6_unicast"}}}}, routes.Limits{})
@@ -274,7 +277,7 @@ func TestContainsProbesIndexedLengthsOncePerAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			results := e.Update(replay(events...))
-			if maxWork == 26 {
+			if maxWork == 32 {
 				if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || e.Status().Ready {
 					t.Fatalf("results=%+v status=%+v, want the budget exceeded", results, e.Status())
 				}
@@ -334,5 +337,54 @@ func TestExhaustedWorkStopsBeforeTheIndexLookup(t *testing.T) {
 				t.Fatalf("results=%+v lookups=%d, want the budget exceeded before any lookup", results, resolve.ProbeLookups(p))
 			}
 		})
+	}
+}
+
+// Copying a candidate's supporting paths into each pair is charged, so many
+// pairs that share one widely supported candidate cannot copy without bound.
+func TestPairsChargeTheSupportingPathsTheyCopy(t *testing.T) {
+	const supporters, lefts = 64, 16
+	var events []cplane.Event
+	for i := 0; i < supporters; i++ {
+		// Same prefix and next hop: one candidate with 64 supporting paths.
+		events = append(events, underlay(t, "2001:db8::/32", fmt.Sprintf("192.0.2.%d", i+1), "2001:db8:ffff::1"))
+	}
+	for i := 0; i < lefts; i++ {
+		ev := vpn(t)
+		ev.Route.PathID = uint32(i)
+		events = append(events, ev)
+	}
+	// Right: 64. Each left path: 1 for the path, 1 probe, 1 candidate and 64
+	// supporting paths. 64 + 16 * 67 = 1,136.
+	for _, maxWork := range []int{1135, 1136} {
+		t.Run(strconv.Itoa(maxWork), func(t *testing.T) {
+			e, p := engine(t, routes.Limits{}, resolve.Limits{MaxWork: maxWork})
+			results := e.Update(replay(events...))
+			if maxWork == 1135 {
+				if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || e.Status().Ready {
+					t.Fatalf("results=%+v status=%+v, want the copies to exceed the budget", results, e.Status())
+				}
+				return
+			}
+			pairs := p.Results()
+			if len(results) != 0 || len(pairs) != lefts || len(pairs[0].RightPaths) != supporters {
+				t.Fatalf("results=%+v pairs=%d", results, len(pairs))
+			}
+		})
+	}
+}
+
+// Each bucket is looked up only once it is paid for: a budget that covers the
+// first bucket but not its candidate reads the index once, not for every
+// length of the address.
+func TestContainsLooksUpOnlyThePaidBuckets(t *testing.T) {
+	// Right: 2 paths. Left: 1 for the path, 1 for the /48 bucket; its
+	// candidate match exhausts a budget of 4.
+	e, p := engine(t, routes.Limits{}, resolve.Limits{MaxWork: 4})
+	results := e.Update(replay(vpn(t),
+		underlay(t, "2001:db8::/32", "192.0.2.2", "2001:db8:ffff::1"),
+		underlay(t, "2001:db8:1::/48", "192.0.2.3", "2001:db8:ffff::2")))
+	if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || resolve.ProbeLookups(p) != 1 {
+		t.Fatalf("results=%+v lookups=%d, want the budget exceeded after one lookup", results, resolve.ProbeLookups(p))
 	}
 }

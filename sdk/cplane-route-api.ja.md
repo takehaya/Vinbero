@@ -25,9 +25,10 @@ host が渡す path は policy の `max_paths` 個まで (既定は 4,096、最�
 `routes.Limits` のうち 0 の field はこの数に従います。
 `MaxPaths` は host の数をとり、`MaxBytes` は path 1 つあたり 2 KiB で、8 MiB を下回りません。
 `MaxWork` が 0 の `resolve.NewEngine` は、`MaxPaths` によらず 1 回の評価に 2^19 単位の work を許します。
-1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つです。`Contains` の rule は、右側にある prefix 長だけを、1 回の評価の中で address ごとに 1 度だけ引きます。
-host は View の path の数によらず `call_timeout_ms` を過ぎた呼び出しを止めます。WASM の guest では 2^19 単位で既定の 2 秒の半分ほどかかるので、それより多くを要する評価は、止められる代わりに入力が不完全だと報告します。
-MUP の controller は path 1 つあたり 4 単位を使い、session ごとに、ISD の prefix 長の種類 1 つにつき 1 単位と、session の endpoint を含む ISD 1 つにつき 1 単位を足します。ISD の prefix 長が 1 種類で、endpoint を含む ISD が 1 つなら、65,536 path の View もこの上限に収まります。
+1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つ、結果に写す supporting path 1 つです。`Contains` の rule は、右側にある prefix 長のうち address と同じ family のものだけを見ます。index を読むのは 1 回の評価の中で address と prefix 長の組ごとに 1 度ですが、見るたびに 1 単位を数えます。
+host は View の path の数によらず `call_timeout_ms` を過ぎた呼び出しを止めます。WASM の guest では 2^19 単位で既定の 2 秒のおよそ半分がかかるので、この timeout では、それより多くを要する評価は止められる代わりに入力が不完全だと報告します。
+単位は時間の見積もりで、期限ではありません。遅い host や短い call timeout では先に呼び出しが止められることがあり、長い呼び出しを許す host の plugin は大きな `MaxWork` を指定できます。
+MUP の controller は path 1 つあたり 4 単位を使い、session ごとに、引く bucket 1 つ、照合する候補 1 つ、結果を支える path 1 つにつき 1 単位を足します。ST1 は ISD の prefix 長の種類ごとに bucket を引き、endpoint を含む ISD ごとに照合します。ST2 は bucket を 1 回引き、同じ Direct Segment を持つ DSD ごとに照合します。prefix 長が 1 種類で、照合する候補が 1 つ、それを支える path が 1 つなら、session 1 つは 7 単位で、65,536 path の View もこの上限に収まります。
 したがって、policy の `max_paths` を上げると、guest が保持する量も増えます。
 `max_paths` を上げても、WASM の memory の上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が保持できる量の quota は上がりません。
 4,096 を超える session を持つ MUP の controller では、`settings.cplane_plugins.quotas.max_headend_entries` も上げる必要があります。
