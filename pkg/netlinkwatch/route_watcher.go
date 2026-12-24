@@ -477,8 +477,14 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 	}
 	// passFirst runs the pass that is due, whatever the gate says, before a
 	// listing the gate does not hold: a resync delivers removals in no
-	// particular order, and a resubscription can take long.
+	// particular order, and a resubscription can take long. A prune asked
+	// for whose signal is not received yet is due too.
 	passFirst := func() bool {
+		select {
+		case <-w.linkGone:
+			pruneDue = true
+		default:
+		}
 		return (!pruneDue && len(w.removed) == 0) || pass()
 	}
 	for {

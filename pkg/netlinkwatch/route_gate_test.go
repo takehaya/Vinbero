@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -154,36 +155,82 @@ func TestRemovalsListTheTableAtMostAShareOfTheTime(t *testing.T) {
 	}
 }
 
-// gatedWatch starts a watcher of table 100 (static) holding prefixes routes
-// 10.0.i.0/24, whose listings take listCost each, with no link, address or
-// nexthop subscription. del deletes route i from the table and returns its
-// RTM_DELROUTE. After one removal the gate holds the next pass for about
-// eight listings.
-func gatedWatch(t *testing.T, prefixes int, listCost time.Duration, subscribe func(chan<- netlink.RouteUpdate, <-chan struct{}, netlink.RouteSubscribeOptions) error) (w *RouteWatcher, sink *lockedSink, del func(i int) netlink.RouteUpdate) {
+// gatedTable is the table 100 of gatedWatch: routes 10.0.i.0/24 through
+// link 5, whose listings take cost each.
+type gatedTable struct {
+	mu    sync.Mutex
+	table map[int]netlink.Route
+	cost  time.Duration
+	hold  chan struct{} // when set, the next listing waits until it is closed
+	held  chan struct{} // receives when a listing waits on hold
+}
+
+func gatedRoute(i int) netlink.Route {
+	return newRouteWithOif(100, unix.RTPROT_STATIC, &net.IPNet{IP: net.IPv4(10, 0, byte(i), 0).To4(), Mask: net.CIDRMask(24, 32)}, 5)
+}
+
+func gatedPrefix(i int) netip.Prefix {
+	return netip.MustParsePrefix(gatedRoute(i).Dst.String())
+}
+
+func (g *gatedTable) list(int, uint32) ([]netlink.Route, error) {
+	g.mu.Lock()
+	hold := g.hold
+	g.hold = nil
+	g.mu.Unlock()
+	if hold != nil {
+		g.held <- struct{}{}
+		<-hold
+	}
+	g.mu.Lock()
+	out := make([]netlink.Route, 0, len(g.table))
+	for _, r := range g.table {
+		out = append(out, r)
+	}
+	g.mu.Unlock()
+	time.Sleep(g.cost)
+	return out, nil
+}
+
+// del deletes route i from the table and returns its RTM_DELROUTE.
+func (g *gatedTable) del(i int) netlink.RouteUpdate {
+	g.mu.Lock()
+	delete(g.table, i)
+	g.mu.Unlock()
+	return netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: gatedRoute(i)}
+}
+
+// add adds route i to the table and returns its RTM_NEWROUTE.
+func (g *gatedTable) add(i int) netlink.RouteUpdate {
+	g.mu.Lock()
+	g.table[i] = gatedRoute(i)
+	g.mu.Unlock()
+	return netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: gatedRoute(i)}
+}
+
+// holdNext has the next listing wait until the returned func is called.
+func (g *gatedTable) holdNext() (release func()) {
+	hold := make(chan struct{})
+	g.mu.Lock()
+	g.hold = hold
+	g.mu.Unlock()
+	return func() { close(hold) }
+}
+
+// gatedWatch starts a watcher of a gatedTable of prefixes routes, with no
+// link, address or nexthop subscription.
+func gatedWatch(t *testing.T, prefixes int, cost time.Duration, subscribe func(chan<- netlink.RouteUpdate, <-chan struct{}, netlink.RouteSubscribeOptions) error) (*RouteWatcher, *lockedSink, *gatedTable) {
 	t.Helper()
-	route := func(i int) netlink.Route {
-		return newRoute(100, unix.RTPROT_STATIC, &net.IPNet{IP: net.IPv4(10, 0, byte(i), 0).To4(), Mask: net.CIDRMask(24, 32)})
-	}
-	var mu sync.Mutex
-	table := map[int]netlink.Route{}
+	g := &gatedTable{table: map[int]netlink.Route{}, cost: cost, held: make(chan struct{}, 1)}
 	for i := range prefixes {
-		table[i] = route(i)
+		g.table[i] = gatedRoute(i)
 	}
-	sink = &lockedSink{}
-	w = NewRouteWatcher(sink, zap.NewNop())
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
 	(&fakeLinkSubs{}).install(w)
 	w.linkSubscribe = nil
 	w.subscribe = subscribe
-	w.routeListFamily = func(int, uint32) ([]netlink.Route, error) {
-		mu.Lock()
-		out := make([]netlink.Route, 0, len(table))
-		for _, r := range table {
-			out = append(out, r)
-		}
-		mu.Unlock()
-		time.Sleep(listCost)
-		return out, nil
-	}
+	w.routeListFamily = g.list
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
 		t.Fatal(err)
 	}
@@ -191,12 +238,32 @@ func gatedWatch(t *testing.T, prefixes int, listCost time.Duration, subscribe fu
 		t.Fatal(err)
 	}
 	<-w.Listed()
-	return w, sink, func(i int) netlink.RouteUpdate {
-		mu.Lock()
-		delete(table, i)
-		mu.Unlock()
-		return netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: route(i)}
+	return w, sink, g
+}
+
+// subscribeOnce is a route subscription that opens once and then fails, so
+// the watcher keeps trying to subscribe again. tries counts the attempts.
+type subscribeOnce struct {
+	mu    sync.Mutex
+	ch    chan<- netlink.RouteUpdate
+	tries int
+}
+
+func (s *subscribeOnce) subscribe(ch chan<- netlink.RouteUpdate, _ <-chan struct{}, _ netlink.RouteSubscribeOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tries++
+	if s.ch != nil {
+		return errors.New("no buffer space available")
 	}
+	s.ch = ch
+	return nil
+}
+
+func (s *subscribeOnce) get() (chan<- netlink.RouteUpdate, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ch, s.tries
 }
 
 func removalOrder(calls []sinkCall) []netip.Prefix {
@@ -214,20 +281,21 @@ func removalOrder(calls []sinkCall) []netip.Prefix {
 // no order (a max_prefixes refill would advertise a prefix already gone).
 func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 	rsubs := &fakeRouteSubs{}
-	w, sink, del := gatedWatch(t, 32, 100*time.Millisecond, rsubs.subscribe)
+	w, sink, g := gatedWatch(t, 32, 100*time.Millisecond, rsubs.subscribe)
 	defer stopFakes(w, rsubs, &fakeLinkSubs{})
 	ch, _ := rsubs.last()
-	ch <- del(31)
+	ch <- g.del(31)
 	eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
 	// The gate now holds the next pass for about 800 ms.
 	var want []netip.Prefix
 	for i := 30; i >= 0; i-- {
-		u := del(i)
-		want = append(want, netip.MustParsePrefix(u.Dst.String()))
-		ch <- u
+		ch <- g.del(i)
+		want = append(want, gatedPrefix(i))
 	}
-	// Let the follow goroutine receive them all before the listing.
-	time.Sleep(20 * time.Millisecond)
+	// Once the route added after them is delivered, the watcher has noted
+	// them all.
+	ch <- g.add(40)
+	waitCall(t, sink, gatedPrefix(40).String(), true)
 	if got := removalOrder(sink.get()); len(got) != 1 {
 		t.Fatalf("the gate did not hold the removals: %v", got)
 	}
@@ -244,26 +312,43 @@ func TestRemovalsTheGateHoldsGoBeforeASyncTableListing(t *testing.T) {
 // before the watcher subscribes again, which can take long.
 func TestARemovalTheGateHoldsIsNotHeldByAResubscription(t *testing.T) {
 	shortResubscribe(t)
-	var mu sync.Mutex
-	var first chan<- netlink.RouteUpdate
-	subscribe := func(ch chan<- netlink.RouteUpdate, _ <-chan struct{}, _ netlink.RouteSubscribeOptions) error {
-		mu.Lock()
-		defer mu.Unlock()
-		if first != nil {
-			return errors.New("no buffer space available")
-		}
-		first = ch
-		return nil
-	}
-	w, sink, del := gatedWatch(t, 2, 100*time.Millisecond, subscribe)
+	subs := &subscribeOnce{}
+	w, sink, g := gatedWatch(t, 2, 100*time.Millisecond, subs.subscribe)
 	defer w.Stop()
-	mu.Lock()
-	ch := first
-	mu.Unlock()
-	ch <- del(1)
+	ch, _ := subs.get()
+	ch <- g.del(1)
 	eventually(t, "the first removal", func() bool { return len(removalOrder(sink.get())) == 1 })
-	ch <- del(0)
-	time.Sleep(20 * time.Millisecond)
+	ch <- g.del(0)
+	ch <- g.add(40)
+	waitCall(t, sink, gatedPrefix(40).String(), true)
 	close(ch)
 	eventually(t, "the removal held by the gate", func() bool { return len(removalOrder(sink.get())) == 2 })
+	eventually(t, "a resubscription", func() bool { _, n := subs.get(); return n > 1 })
+}
+
+// A prune asked for while a pass runs is done when the route subscription
+// ends right after, before the watcher subscribes again, even when the
+// watcher sees the end of the subscription before the prune's signal (the
+// order of the two is random, so it is tried several times).
+func TestAPruneAskedForIsNotHeldByAResubscription(t *testing.T) {
+	shortResubscribe(t)
+	for i := range 8 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			subs := &subscribeOnce{}
+			w, sink, g := gatedWatch(t, 3, 0, subs.subscribe)
+			t.Cleanup(w.Stop)
+			ch, _ := subs.get()
+			release := g.holdNext()
+			ch <- g.del(2)
+			<-g.held // the pass of that removal waits in its listing
+			g.del(1) // removed without an event, as a link set down does
+			w.kickPruneLink(5)
+			close(ch)
+			release()
+			eventually(t, "the prune of link 5", func() bool { return !w.Holds(100, gatedPrefix(1)) })
+			if !w.Holds(100, gatedPrefix(0)) {
+				t.Fatalf("a prefix whose route is left was removed: %+v", sink.get())
+			}
+		})
+	}
 }
