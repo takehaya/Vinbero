@@ -55,9 +55,11 @@ type fakeLinkOps struct {
 	copyCreated bool
 	removed     int
 	// copyOthers counts other programs on the copy device's tc ingress;
-	// copyMarked makes every device of its name a marked copy device.
-	copyOthers int
-	copyMarked bool
+	// copyMarked marks the interface named vinbero-bum as a copy device;
+	// copyDetached detaches its TCX link behind vinberod's back.
+	copyOthers   int
+	copyMarked   bool
+	copyDetached bool
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -126,8 +128,15 @@ func (f *fakeLinkOps) bumCopyDevPrograms(ifindex int) (int, error) {
 	return f.open[fmt.Sprintf("tc:%d", ifindex)] + f.copyOthers, nil
 }
 
+func (f *fakeLinkOps) bumCopyLinkAttached(_ link.Link, ifindex int) (bool, error) {
+	return !f.copyDetached && f.open[fmt.Sprintf("tc:%d", ifindex)] > 0, nil
+}
+
 func (f *fakeLinkOps) bumCopyDevMarked(ifindex int) bool {
-	return f.copyMarked || (f.copyDev != 0 && ifindex == f.copyDev)
+	if i, ok := f.ifindexes[bumCopyDevName]; ok && f.copyMarked && i == ifindex {
+		return true
+	}
+	return f.copyDev != 0 && ifindex == f.copyDev
 }
 
 func (f *fakeLinkOps) removeBumCopyDev(ifindex int) error {

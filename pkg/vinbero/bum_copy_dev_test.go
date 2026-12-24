@@ -104,6 +104,10 @@ func TestBumCopyDev_NotAttachable(t *testing.T) {
 	if _, err := v.AttachDevice(bumCopyDevName, "generic"); !errors.Is(err, ErrReservedDevice) {
 		t.Fatalf("AttachDevice(%s) without a copy device of its own: %v, want ErrReservedDevice", bumCopyDevName, err)
 	}
+	ops.ifindexes["alt"] = ops.ifindexes[bumCopyDevName] // an altname
+	if _, err := v.AttachDevice("alt", "generic"); !errors.Is(err, ErrReservedDevice) {
+		t.Fatalf("AttachDevice by another name of the copy device: %v, want ErrReservedDevice", err)
+	}
 
 	// An interface of that name vinberod did not mark attaches as before,
 	// from the config too.
@@ -314,16 +318,16 @@ func TestBumCopyDev_ChangedAndSweptAtRuntime(t *testing.T) {
 		t.Fatalf("a VLAN device on the copy device brought down")
 	}
 
-	// Another TCX program on it, as the sweep counts them.
-	ops.copyOthers = 1
+	// Its TCX link detached behind vinberod's back, as the sweep reads it.
+	ops.copyDetached = true
 	v.sweepBumCopyDev(h)
 	if v.bumNamed != 0 {
-		t.Fatalf("copy device with another TCX program still named %d", v.bumNamed)
+		t.Fatalf("copy device without vinberod's TCX link still named %d", v.bumNamed)
 	}
-	ops.copyOthers = 0
+	ops.copyDetached = false
 	v.sweepBumCopyDev(h)
 	if v.bumNamed != 99 {
-		t.Fatalf("copy device named %d after the other TCX program went, want 99", v.bumNamed)
+		t.Fatalf("copy device named %d with its TCX link back, want 99", v.bumNamed)
 	}
 	v.sweepBumCopyDev(&countingLinkLookup{})
 	if v.bumDev != nil || v.bumNamed != 0 || ops.open["tc:99"] != 0 {
@@ -397,5 +401,33 @@ func TestBumCopyDev_GracefulRestartKeepsTheEarlierLinkUntilTakeOver(t *testing.T
 	}
 	if got := pins.attached(); slices.Contains(got, "tc:99") {
 		t.Fatalf("earlier copy device link kept after TakeOverPrograms: %v", got)
+	}
+}
+
+// An interface named vinbero-bum that vinberod did not mark, dropped from
+// the config, loses its pinned links in the restart's sweep like any other.
+func TestBumCopyDev_GracefulRestartSweepsAnUnmarkedNamesake(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth0", bumCopyDevName)
+	ops.copyDev = 99
+	pins := newFakePins(ops)
+	v1 := newPinnedVinbero(t, ops, pins, statePath, "eth0", bumCopyDevName)
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatalf("closeAllDevices: %v", err)
+	}
+	v2 := newPinnedVinbero(t, ops, pins, statePath, "eth0")
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatalf("AttachConfigDevices: %v", err)
+	}
+	if err := v2.ReconcileDevices(); err != nil {
+		t.Fatalf("ReconcileDevices: %v", err)
+	}
+	for _, p := range pins.attached() {
+		if p == "tc:11" || p == "xdp:11" {
+			t.Fatalf("pinned links of the unmarked %s kept: %v", bumCopyDevName, pins.attached())
+		}
 	}
 }

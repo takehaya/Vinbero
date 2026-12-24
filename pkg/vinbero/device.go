@@ -79,6 +79,9 @@ type deviceLinkOps interface {
 	// bumCopyDevMarked reports whether ifindex is a copy device vinberod
 	// marked, this process's or another's.
 	bumCopyDevMarked(ifindex int) bool
+	// bumCopyLinkAttached reports whether the TCX link l is still attached
+	// to ifindex.
+	bumCopyLinkAttached(l link.Link, ifindex int) (bool, error)
 	// removeBumCopyDev deletes the copy device at ifindex.
 	removeBumCopyDev(ifindex int) error
 }
@@ -241,7 +244,7 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	if err != nil {
 		return nil, err
 	}
-	if v.isBumCopyDevLocked(name, ifindex) {
+	if v.isBumCopyDevLocked(ifindex) {
 		return nil, fmt.Errorf("%w: %s is the device vinberod sends the tc BUM copies through, which must not carry XDP",
 			ErrReservedDevice, name)
 	}
@@ -745,7 +748,8 @@ func (v *Vinbero) sweepUnattachedPinsLocked(earlierCopyDev bool) {
 		keep[v.bumDev.ifindex] = true
 	}
 	if earlierCopyDev {
-		if i, err := v.linkOps().ifindex(bumCopyDevName); err == nil {
+		ops := v.linkOps()
+		if i, err := ops.ifindex(bumCopyDevName); err == nil && ops.bumCopyDevMarked(i) {
 			keep[i] = true
 		}
 	}

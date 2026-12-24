@@ -40,16 +40,16 @@ const (
 // (graceful restart); pinned that the link stays attached when the process
 // stops; unusable that the device stopped being fit for the copies after
 // the setup (down, an XDP program, its peer moved to another namespace, or
-// another TCX program on it), so they go back into their AC meanwhile.
+// the TCX link detached from it), so they go back into their AC meanwhile.
 type bumCopyDev struct {
 	ifindex  int
 	tc       link.Link
 	taken    bool
 	pinned   bool
 	unusable bool
-	// shared: the device's ingress carries other TCX programs than
-	// vinberod's, or none, as the last sweep counted.
-	shared bool
+	// detached: the TCX link is no longer attached to the device, as the
+	// last sweep read it.
+	detached bool
 }
 
 // bumCopyDev returns the copy device's ifindex, making the veth pair when
@@ -155,6 +155,18 @@ func bumCopyPeerDown(l netlink.Link) error {
 func (k kernelLinkOps) bumCopyDevMarked(ifindex int) bool {
 	l, err := netlink.LinkByIndex(ifindex)
 	return err == nil && l.Attrs().Name == bumCopyDevName && l.Type() == "veth" && l.Attrs().Alias == bumCopyDevAlias
+}
+
+// bumCopyLinkAttached reports whether the TCX link l is still attached to
+// ifindex. It reads the link through its own fd, so it does not depend on
+// the calling thread's namespace.
+func (k kernelLinkOps) bumCopyLinkAttached(l link.Link, ifindex int) (bool, error) {
+	info, err := l.Info()
+	if err != nil {
+		return false, fmt.Errorf("read the TCX link of %s: %w", bumCopyDevName, err)
+	}
+	tcx := info.TCX()
+	return tcx != nil && int(tcx.Ifindex) == ifindex, nil
 }
 
 // bumCopyDevPrograms counts the TCX programs on the copy device's ingress.
@@ -349,16 +361,16 @@ func (v *Vinbero) bumCopyDevChanged(l netlink.Link) {
 	v.checkBumCopyDev(l, -1)
 }
 
-// checkBumCopyDev decides from l, the copy device's link, and programs, the
-// TCX programs on it (-1: not counted), whether it can take the copies:
-// not while it is down, carries an XDP program, has its peer in another
-// namespace or runs another TCX program than vinberod's (or none). The
+// checkBumCopyDev decides from l, the copy device's link, and attached,
+// whether vinberod's TCX link is still on it (-1: not read), whether it can
+// take the copies: not while it is down, carries an XDP program, has its
+// peer in another namespace, or lost the TCX link. The
 // copies go back into their AC until it can again. An interface that holds
 // the ifindex but is not the copy device (renamed, or deleted and the
 // ifindex taken) is a deletion. The map is written until it holds what the
 // device's state asks for, so a failed write is retried by the next change
 // or sweep.
-func (v *Vinbero) checkBumCopyDev(l netlink.Link, programs int) {
+func (v *Vinbero) checkBumCopyDev(l netlink.Link, attached int) {
 	v.devMu.Lock()
 	d := v.bumDev
 	if d == nil || d.ifindex != l.Attrs().Index {
@@ -371,15 +383,15 @@ func (v *Vinbero) checkBumCopyDev(l netlink.Link, programs int) {
 		return
 	}
 	defer v.devMu.Unlock()
-	if programs >= 0 {
-		d.shared = programs != 1
+	if attached >= 0 {
+		d.detached = attached == 0
 	}
-	unusable := l.Attrs().Flags&net.FlagUp == 0 || bumCopyDevXDP(l) || l.Attrs().NetNsID >= 0 || d.shared
+	unusable := l.Attrs().Flags&net.FlagUp == 0 || bumCopyDevXDP(l) || l.Attrs().NetNsID >= 0 || d.detached
 	if unusable != d.unusable {
 		d.unusable = unusable
 		if unusable {
 			v.logger.Warn("the copy device is down, carries an XDP program, has its peer in another namespace or "+
-				"another TCX program than vinberod's: tc BUM copies are cloned back into their source AC, where "+
+				"lost vinberod's TCX link: tc BUM copies are cloned back into their source AC, where "+
 				"under generic XDP the copies of a tagged circuit's frames are dropped by default-deny or taken "+
 				"by the port's untagged circuit", zap.String("copy_device", bumCopyDevName))
 		} else {
@@ -434,8 +446,9 @@ func (v *Vinbero) bumCopyPeerChanged(h linkLookup, l netlink.Link) {
 func (v *Vinbero) sweepBumCopyDev(h linkLookup) {
 	v.devMu.Lock()
 	ifindex := 0
+	var tc link.Link
 	if v.bumDev != nil {
-		ifindex = v.bumDev.ifindex
+		ifindex, tc = v.bumDev.ifindex, v.bumDev.tc
 	} else if v.bumNamed != 0 {
 		// The clear after a deletion failed: retry it.
 		if err := v.nameBumCopyDev(0); err != nil {
@@ -453,12 +466,15 @@ func (v *Vinbero) sweepBumCopyDev(h linkLookup) {
 	case err != nil:
 		v.logger.Warn("device watch: look up the copy device", zap.Error(err))
 	default:
-		programs, perr := v.linkOps().bumCopyDevPrograms(ifindex)
-		if perr != nil {
-			v.logger.Warn("device watch: count the copy device's TCX programs", zap.Error(perr))
-			programs = -1
+		attached := -1
+		if ok, aerr := v.linkOps().bumCopyLinkAttached(tc, ifindex); aerr != nil {
+			v.logger.Warn("device watch: read the copy device's TCX link", zap.Error(aerr))
+		} else if ok {
+			attached = 1
+		} else {
+			attached = 0
 		}
-		v.checkBumCopyDev(l, programs)
+		v.checkBumCopyDev(l, attached)
 		if l.Attrs().NetNsID < 0 {
 			if p, err := h.LinkByIndex(l.Attrs().ParentIndex); err == nil {
 				v.bumCopyPeerChanged(h, p)
@@ -467,15 +483,15 @@ func (v *Vinbero) sweepBumCopyDev(h linkLookup) {
 	}
 }
 
-// isBumCopyDevLocked reports whether the interface name, ifindex is a copy
-// device, which DeviceService does not attach: this process's, or one
-// another vinberod in the namespace marked. Another device of that name is
-// attached as before. Caller holds v.devMu.
-func (v *Vinbero) isBumCopyDevLocked(name string, ifindex int) bool {
+// isBumCopyDevLocked reports whether ifindex is a copy device, which
+// DeviceService does not attach: this process's, or one another vinberod in
+// the namespace marked, under whatever name it was asked for. Another
+// interface named vinbero-bum is attached as before. Caller holds v.devMu.
+func (v *Vinbero) isBumCopyDevLocked(ifindex int) bool {
 	if v.bumDev != nil && v.bumDev.ifindex == ifindex {
 		return true
 	}
-	return name == bumCopyDevName && v.linkOps().bumCopyDevMarked(ifindex)
+	return v.linkOps().bumCopyDevMarked(ifindex)
 }
 
 // closeBumCopyDevLocked closes the copy device's link after the devices'
