@@ -29,14 +29,16 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 //
 // wazero's compiler takes time that grows with the square of the blocks,
 // loops and ifs in one function (10,000 compile in 0.5 to 2 seconds,
-// 20,000 in 2 to 10) and with the locals a function reads times its loops,
-// and memory that grows with the module's mutable globals times the calls
-// in one function, since it reloads every mutable global after every call.
-// Each call adds a check, so the limit also bounds the calls. With it, the
-// time and memory compiling takes grow with the number of functions rather
-// than with the square of a function's size. In the SDK examples a
-// function holds at most 1,749 of them, checks included (Go; 1,090 with
-// TinyGo).
+// 20,000 in 2 to 10), and the checks add a loop after every call, so
+// without a limit they would make a function of many calls slow to
+// compile. Each call adds a check, so the limit also bounds the calls of a
+// function, and with MaxMutableGlobals the memory wazero takes to reload
+// the mutable globals after them. It does not bound every cost of wazero's
+// compiler that grows faster than a function's size: branches (br_if, the
+// labels of br_table) and the locals read after a loop that branches back
+// cost far more than their bytes as well. In the SDK examples a function
+// holds at most 1,749 blocks, loops and ifs, checks included (Go; 1,090
+// with TinyGo).
 const MaxFunctionBlocks = 10000
 
 // Opcodes and immediates the instruction decoder names.

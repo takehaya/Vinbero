@@ -38,8 +38,8 @@ const (
 // memory it takes to compile one function grows with the mutable globals
 // times the calls in it, on the daemon's Go heap: a 15 KB module of 1,000
 // mutable globals and one function of 2,000 calls took 420 MiB. With
-// MaxFunctionBlocks bounding the calls of a function, compiling one takes
-// at most about 250 MiB. The SDK examples define at most 8 (Go; 1 with
+// MaxFunctionBlocks bounding the calls of a function, the reloads take at
+// most about 250 MiB to compile a function. The SDK examples define at most 8 (Go; 1 with
 // TinyGo).
 const MaxMutableGlobals = 100
 
