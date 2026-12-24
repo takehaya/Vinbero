@@ -5,6 +5,7 @@ import (
 	"net"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -25,6 +26,10 @@ func TestRouteWatcherRemovesAPrefixNextToARouteTheLibraryCannotDecode_Kernel(t *
 		t.Fatal("the library lists a table holding an SRv6 route with an HMAC TLV; this test needs a route it cannot decode")
 	}
 	marker(t, sink, l.Attrs().Index, "10.29.0.11/32", "10.29.0.12/32")
+	// The undecodable event of the HMAC route's addition has every table
+	// pruned again later; let that run first, so the removal comes from the
+	// deletion below.
+	time.Sleep(400 * time.Millisecond)
 
 	ip(t, "-6", "route", "del", "2001:db8:30::/64", "table", "100", "proto", "static")
 	waitCall(t, sink, "2001:db8:30::/64", false)
@@ -89,6 +94,9 @@ func TestRouteWatcherFollowsARouteTheLibraryCannotDecode_Kernel(t *testing.T) {
 	ip(t, "-6", "route", "add", "fc00:a::/64", "table", "100", "proto", "static", "encap", "seg6", "mode", "encap",
 		"segs", "fc00::1", "hmac", "1", "dev", "rthmac1")
 	waitCall(t, sink, "fc00:a::/64", true)
+	// Let the later prune of the addition run first, so the removal comes
+	// from the deletion.
+	time.Sleep(400 * time.Millisecond)
 	ip(t, "-6", "route", "del", "fc00:a::/64", "table", "100", "proto", "static")
 	waitCall(t, sink, "fc00:a::/64", false)
 }
