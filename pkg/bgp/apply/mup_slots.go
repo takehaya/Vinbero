@@ -344,11 +344,11 @@ func (a *Applier) settleMUPSlotsLocked() int {
 // group in order and return how many writes failed. A session that arrives
 // or moves is evaluated with its group, so that it does not take a free
 // entry ahead of a session of a lower RD that waits for it. The sessions
-// that move to another VRF go first (settleMUPMoves).
+// that move to another VRF go first (settleMUPMoves); then the group is
+// ordered again, as the moves changed which sessions have an entry.
 func (a *Applier) reconcileMUPT1STGroup(g string) int {
-	keys := a.mupT1STGroupKeys(g)
-	failed := settleMUPMoves(keys, a.mupT1STMove, a.reconcileMUPT1ST)
-	for _, k := range keys {
+	failed := settleMUPMoves(a.mupT1STGroupKeys(g), a.mupT1STMove, a.reconcileMUPT1ST)
+	for _, k := range a.mupT1STGroupKeys(g) {
 		if !a.reconcileMUPT1ST(k) {
 			failed++
 		}
@@ -356,10 +356,17 @@ func (a *Applier) reconcileMUPT1STGroup(g string) int {
 	return failed
 }
 
+// A withdrawn uplink session whose removal failed before is removed first,
+// so that the entry it frees is free when the others move.
 func (a *Applier) reconcileMUPT2STGroup(g mupFTEID) int {
-	keys := a.mupT2STGroupKeys(g)
-	failed := settleMUPMoves(keys, a.mupT2STMove, a.reconcileMUPT2ST)
-	for _, k := range keys {
+	failed := 0
+	for _, k := range a.mupT2STGroupKeys(g) {
+		if st := a.mupT2ST[k]; st != nil && st.withdrawn && !a.reconcileMUPT2ST(k) {
+			failed++
+		}
+	}
+	failed += settleMUPMoves(a.mupT2STGroupKeys(g), a.mupT2STMove, a.reconcileMUPT2ST)
+	for _, k := range a.mupT2STGroupKeys(g) {
 		if !a.reconcileMUPT2ST(k) {
 			failed++
 		}

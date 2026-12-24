@@ -768,3 +768,74 @@ func TestStartupCleanup_QueuesNoGroupWithoutSessions(t *testing.T) {
 		t.Fatalf("%d groups queued for the first route", n)
 	}
 }
+
+// A withdrawn holder whose removal failed is removed before the others
+// move: a lower RD moving to its entry takes it ahead of a waiting one.
+func TestApplyMUP_T2ST_MoveAfterFailedWithdrawKeepsRDOrder(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	vm := vrfbgp.NewManager()
+	rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:5", "100:10"}, "vrf-b": {"100:2"}})
+	d := newDupRDApplierWith(t, dp, vm)
+	d.Apply(withRTs(dupT2ST("65100:5", false), "100:5"))
+	d.Apply(withRTs(dupT2ST("65100:2", false), "100:2"))
+	d.Apply(withRTs(dupT2ST("65100:10", false), "100:10"))
+	vrfA, _ := vm.VRF().IDForName("vrf-a")
+	uk := mupUplinkKey{vrfA, "192.0.2.100", 0x100, 32}
+	dp.failUplinkDel[uk] = errors.New("transient")
+	d.Apply(withRTs(dupT2ST("65100:5", true), "100:5"))
+	delete(dp.failUplinkDel, uk)
+	d.Apply(withRTs(dupT2ST("65100:2", false), "100:10")) // moves to vrf-a
+	if got := dp.uplinkOwnerIn(vrfA, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:2") {
+		t.Fatalf("uplink owner in vrf-a %q, want 65100:2", got)
+	}
+}
+
+// A session that gives up its entry to break a cycle of moves waits like
+// any other: a lower RD already waiting for the entry it moves to goes
+// first.
+func TestApplyMUP_SwapLoserWaitsInRDOrder(t *testing.T) {
+	setup := map[string][]string{"vrf-a": {"100:2", "100:1"}, "vrf-b": {"100:10"}}
+	after := map[string][]string{"vrf-a": {"100:10", "100:1"}, "vrf-b": {"100:2"}}
+	rds := []string{"65100:2", "65100:10", "65100:1"}
+	rt := func(rd string) string { return "100:" + rd[len("65100:"):] }
+	t.Run("T2ST", func(t *testing.T) {
+		dp := newMUPOwnedUplinkFake()
+		vm := vrfbgp.NewManager()
+		rebindMUP(t, vm, setup)
+		d := newDupRDApplierWith(t, dp, vm)
+		for _, rd := range rds {
+			d.Apply(withRTs(dupT2ST(rd, false), rt(rd)))
+		}
+		rebindMUP(t, vm, after)
+		d.ReconcileMUPUplinkInstances()
+		vrfA, _ := vm.VRF().IDForName("vrf-a")
+		vrfB, _ := vm.VRF().IDForName("vrf-b")
+		if got := dp.uplinkOwnerIn(vrfA, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:1") {
+			t.Errorf("uplink owner in vrf-a %q, want 65100:1", got)
+		}
+		if got := dp.uplinkOwnerIn(vrfB, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:2") {
+			t.Errorf("uplink owner in vrf-b %q, want 65100:2", got)
+		}
+		d.noFailure(t)
+	})
+	t.Run("T1ST", func(t *testing.T) {
+		fh := newFakeHeadend()
+		vm := vrfbgp.NewManager()
+		rebindMUP(t, vm, setup)
+		d := newDupRDApplierWith(t, fh, vm)
+		for _, rd := range rds {
+			d.Apply(withRTs(dupT1ST(rd, 0x100, false), rt(rd)))
+		}
+		rebindMUP(t, vm, after)
+		d.ReconcileMUPUplinkInstances()
+		vrfA, _ := vm.VRF().IDForName("vrf-a")
+		vrfB, _ := vm.VRF().IDForName("vrf-b")
+		if got := fh.v4owners[fakeHeadendKey(vrfA, "10.1.0.1/32")]; got != bpf.OwnerBGPMUP(65000, "65100:1") {
+			t.Errorf("downlink owner in vrf-a %q, want 65100:1", got)
+		}
+		if got := fh.v4owners[fakeHeadendKey(vrfB, "10.1.0.1/32")]; got != bpf.OwnerBGPMUP(65000, "65100:2") {
+			t.Errorf("downlink owner in vrf-b %q, want 65100:2", got)
+		}
+		d.noFailure(t)
+	})
+}
