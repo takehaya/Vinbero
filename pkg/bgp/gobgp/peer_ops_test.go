@@ -409,7 +409,9 @@ func newLiveHelperLogger() *zap.Logger {
 	stderr := zapcore.NewCore(enc, zapcore.Lock(os.Stderr), zapcore.DebugLevel)
 	warnCore, logs := observer.New(zapcore.WarnLevel)
 	helperWarnLogs = logs
-	return zap.New(zapcore.NewTee(stderr, warnCore))
+	// The observer comes first, so that a warning is visible to
+	// "logged_peers" by the time it shows in the kept stderr.
+	return zap.New(zapcore.NewTee(warnCore, stderr))
 }
 
 // loggedPeers returns the "peer" field of each warning the helper's Session

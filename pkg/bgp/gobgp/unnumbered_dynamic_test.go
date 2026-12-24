@@ -1351,8 +1351,9 @@ func TestLiveUnnumberedAndDynamicNeighbor(t *testing.T) {
 			}
 			return evicted && !hasC3 && establishedDyn == 2
 		}
-		// The last check starts at or after the deadline, so that an
-		// eviction logged before the deadline always counts.
+		// Unless an earlier check succeeds, the last check starts at or
+		// after the deadline, so that an eviction logged before the
+		// deadline always counts.
 		deadline := time.Now().Add(5 * time.Second)
 		evictedSeen := false
 		for {
