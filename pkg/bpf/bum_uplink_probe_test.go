@@ -996,3 +996,80 @@ func TestBumSubscribesToNexthops(t *testing.T) {
 		t.Fatal("no event on the nexthop subscription")
 	}
 }
+
+// WatchRoutes rebuilds once it is subscribed: an uplink that changed after
+// the first build, before the watch could see an event for it, is followed
+// before WatchRoutes returns.
+func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upB := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2")
+	var cur atomic.Uint32
+	cur.Store(upA)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: cur.Load(), Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	cur.Store(upB) // no event announces it
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := s.WatchRoutes(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != upB {
+		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
+	}
+}
+
+// WatchRoutes subscribes before its first rebuild reads anything: a route
+// change while that rebuild runs reaches the watch, which rebuilds again.
+func TestBumWatchRoutesSubscribesBeforeItReads(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upB := dummyIfindex(t, "bums-up1"), dummyIfindex(t, "bums-up2")
+	link, err := netlink.LinkByIndex(int(upA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		t.Fatal(err)
+	}
+	var cur atomic.Uint32
+	cur.Store(upA)
+	var during atomic.Bool
+	routeErr := make(chan error, 1)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		up := cur.Load()
+		if during.CompareAndSwap(true, false) {
+			// The route changes while the first rebuild runs, after it
+			// read this answer.
+			cur.Store(upB)
+			_, dst, _ := net.ParseCIDR("fd00:99::/64")
+			routeErr <- netlink.RouteAdd(&netlink.Route{LinkIndex: int(upA), Dst: dst})
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	during.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := s.WatchRoutes(ctx, 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-routeErr:
+		if err != nil {
+			t.Fatalf("add a route: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WatchRoutes did not rebuild at its start")
+	}
+	waitUntil(t, "the route change during the first rebuild was missed", func() bool {
+		s.mu.Lock() // no rebuild frees the devmap while it is read
+		defer s.mu.Unlock()
+		return devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex == upB
+	})
+}

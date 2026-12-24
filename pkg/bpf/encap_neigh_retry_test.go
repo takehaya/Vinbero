@@ -195,3 +195,40 @@ func TestEncapNeighRetryBackoff(t *testing.T) {
 		t.Error("a success left the retry armed or its wait grown")
 	}
 }
+
+// Run subscribes to routes, neighbours and links before its sweep reads the
+// maps or a route, so a change while the sweep runs reaches the watch.
+func TestEncapNeighKeeperSubscribesBeforeItReads(t *testing.T) {
+	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2)}
+	walk := []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
+	var mu sync.Mutex
+	var steps []string
+	step := func(s string) { mu.Lock(); steps = append(steps, s); mu.Unlock() }
+	walkFn, dump := k.walk, k.res.dumpMain
+	k.walk = func() ([]netip.Addr, error) { step("walk"); return walkFn() }
+	k.res.dumpMain = func() ([]netlink.Route, error) { step("dump"); return dump() }
+	k.subRoutes = func() (*routeSub, error) {
+		step("routes")
+		return &routeSub{routes: make(chan netlink.RouteUpdate), nexthops: make(chan struct{}), done: make(chan struct{})}, nil
+	}
+	k.subNeighs = func() (*neighSub, error) {
+		step("neighbours")
+		return &neighSub{updates: make(chan netlink.NeighUpdate), done: make(chan struct{})}, nil
+	}
+	k.subLinks = func() (*linkSub, error) {
+		step("links")
+		return &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := k.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"routes", "neighbours", "links", "walk", "dump"}; !slices.Equal(steps[:min(len(steps), 5)], want) {
+		t.Errorf("Run did %v, want %v first", steps, want)
+	}
+}
