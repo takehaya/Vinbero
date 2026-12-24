@@ -168,7 +168,7 @@ The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to P
 
 ### Protecting what was learned
 
-Local learning does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3").
+Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). A MAC that the kernel bridge of a tc-mode BD learns on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
 
 ### Local entries of the bridge and ageing
 

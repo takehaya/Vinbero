@@ -179,7 +179,8 @@ type evpnFdbState struct {
 	reduced   bool
 	llgrStale bool
 	// seq and sticky are the route's MAC Mobility extended community
-	// (RFC 7432 Sec. 15): the higher sequence number takes the MAC.
+	// (RFC 7432 Sec. 15): the higher sequence number takes the MAC, and
+	// a sticky MAC is not taken over by a local port.
 	seq    uint32
 	sticky bool
 }
@@ -347,6 +348,9 @@ type evpnTable struct {
 	// bridge domain and not all of them. Only addEVPNUnicastPeer,
 	// setEVPNPeerRemoteSrc and forgetEVPNPeer change it.
 	reversePeers map[evpnReverseKey]map[evpnPeerKey]struct{}
+	// mobility is the MAC Mobility state of the MACs that moved between a
+	// local port and another PE (see evpn_mobility.go).
+	mobility *mobilityTable
 	// reverseOwed holds the reverse entries a settlement is owed to: its
 	// last one failed or could not hand the entry over, a write through one
 	// of its peers failed (failEVPNReverseWrite), or a peer keyed on it was
@@ -387,6 +391,7 @@ func newEVPNTable() *evpnTable {
 		irbNeighContribs: make(map[irbNeighDPKey]map[evpnFdbKey]struct{}),
 		irbNeigh:         make(map[irbNeighDPKey]irbNeighInstalled),
 		irbNeighPending:  make(map[irbNeighDPKey]struct{}),
+		mobility:         newMobilityTable(),
 	}
 }
 
@@ -1288,6 +1293,9 @@ func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
 // writeEVPNFdb writes the FDB entry of contribution fk, pointing at bd_peer
 // idx, and records that the entry is from it. Caller holds evpnMu.
 func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error {
+	if a.standsAside(st) {
+		return nil
+	}
 	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: st.bdID, Esi: st.esi}
 	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		return err
@@ -1363,6 +1371,7 @@ func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
 		delete(contribs, fk)
 		if len(contribs) == 0 {
 			delete(a.evpn.macContribs, mk)
+			a.forgetMobility(mk)
 		}
 	}
 	a.unindexMACByES(fk, st)

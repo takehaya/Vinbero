@@ -65,8 +65,10 @@ type bdState struct {
 	// local are the MACs the bridge holds, advertised or not, so a MAC whose
 	// RT2 push failed is pushed again by the next EnableBD of the same
 	// binding.
-	local      map[bgp.EVPNMACKey]struct{}
-	advertised map[bgp.EVPNMACKey]struct{}
+	local map[bgp.EVPNMACKey]struct{}
+	// advertised maps each MAC advertised as RT2 to the MAC Mobility
+	// sequence number its RT2 carries.
+	advertised map[bgp.EVPNMACKey]uint32
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
 	waiting map[bgp.EVPNMACKey]struct{}
@@ -111,6 +113,39 @@ type EVPNExporter struct {
 	es       map[[bpf.ESILen]byte]esAdvert
 	records  *ServiceSIDRecords
 	retained *RetainedSIDs
+	// mobility gives the MAC Mobility sequence number of a local MAC; nil
+	// advertises every MAC with none.
+	mobility MACMobility
+}
+
+// MACMobility gives the MAC Mobility sequence number (RFC 7432 Sec. 15.1) an
+// RT2 for a local MAC carries: one above the highest the received RT2s for
+// the MAC carried when this PE took it over, 0 when it did not. The route
+// applier keeps it. LocalMACSeq is called with the exporter's lock held and
+// must not wait on anything that calls into the exporter.
+type MACMobility interface {
+	LocalMACSeq(bdID uint16, mac net.HardwareAddr) uint32
+}
+
+// SetMACMobility installs the source of MAC Mobility sequence numbers. Call
+// it before the FDB watcher delivers local MACs.
+func (e *EVPNExporter) SetMACMobility(m MACMobility) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.mobility = m
+}
+
+// localMACSeqLocked is the sequence number the RT2 of key is to carry. The
+// caller holds e.mu.
+func (e *EVPNExporter) localMACSeqLocked(bdID uint16, key bgp.EVPNMACKey) uint32 {
+	if e.mobility == nil {
+		return 0
+	}
+	mac, err := net.ParseMAC(key.MAC)
+	if err != nil {
+		return 0
+	}
+	return e.mobility.LocalMACSeq(bdID, mac)
 }
 
 // SetServiceSIDRecords makes the EVPN exporter record each End.DT2 and
@@ -499,7 +534,7 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		locPrefix:       locPrefix,
 		remoteSrc:       remoteSrc,
 		local:           make(map[bgp.EVPNMACKey]struct{}),
-		advertised:      make(map[bgp.EVPNMACKey]struct{}),
+		advertised:      make(map[bgp.EVPNMACKey]uint32),
 		waiting:         make(map[bgp.EVPNMACKey]struct{}),
 		localHosts:      make(map[bgp.EVPNMACKey]struct{}),
 		advertisedHosts: make(map[bgp.EVPNMACKey]struct{}),
@@ -848,13 +883,21 @@ func (e *EVPNExporter) trimBDToLimitLocked(bdID uint16, st *bdState, heldMACs, h
 }
 
 // advertiseMACLocked pushes the RT2 of a MAC the bridge holds, unless it is
-// advertised already, no longer local, or the BD's cap is reached. A MAC whose push fails
-// stays in local for the next reconcile. The caller holds e.mu.
+// advertised already with the sequence number it is to carry, no longer
+// local, or the BD's cap is reached. An advertised MAC whose sequence number
+// changed (this PE took it over from another PE) is pushed again in its
+// place. A MAC whose push fails stays in local for the next reconcile. The
+// caller holds e.mu.
 func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPNMACKey) error {
-	if _, dup := st.advertised[key]; dup || e.forgetGoneMACLocked(bdID, st, key) {
+	if e.forgetGoneMACLocked(bdID, st, key) {
 		return nil
 	}
-	if !e.bdRT2RoomLocked(st) {
+	seq := e.localMACSeqLocked(bdID, key)
+	was, dup := st.advertised[key]
+	if dup && was == seq {
+		return nil
+	}
+	if !dup && !e.bdRT2RoomLocked(st) {
 		// Per-BD MAC cap reached: stop originating RT2 so a local-MAC flood into
 		// a bound bridge cannot amplify into unbounded off-box advertisements
 		// (the same blast-radius bound the L3VPN path applies). Which MACs land
@@ -878,16 +921,17 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		EndpointBehavior: evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
 		NextHop:          e.nextHop,
 		RemoteSrc:        st.remoteSrc,
+		MobilitySeq:      seq,
 	}
 	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
 		e.logger.Error("advertise RT2 for local MAC",
 			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.Error(err))
 		return err
 	}
-	st.advertised[key] = struct{}{}
+	st.advertised[key] = seq
 	delete(st.waiting, key)
 	e.logger.Info("auto-advertised local MAC as EVPN RT2",
-		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("sid", r.SRv6SID))
+		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("sid", r.SRv6SID), zap.Uint32("seq", seq))
 	return nil
 }
 

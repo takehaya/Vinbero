@@ -59,7 +59,6 @@ func TestLearnFdbPreservesProtectedEntries(t *testing.T) {
 		{"BGP", OwnerBGPEVPN(65100), FdbEntry{IsRemote: 1, PeerIndex: 7}},
 		{"plugin", OwnerPluginBundle("test"), FdbEntry{Oif: 3}},
 		{"legacy_static", "", FdbEntry{Oif: 3, IsStatic: 1}},
-		{"unowned_remote", "", FdbEntry{IsRemote: 1, PeerIndex: 7, LastSeen: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newOwnedTestMaps(t)
@@ -89,6 +88,27 @@ func TestLearnFdbPreservesProtectedEntries(t *testing.T) {
 				t.Fatalf("protected owner changed: %q %v %v", tag, owned, err)
 			}
 		})
+	}
+}
+
+// A local observation replaces a remote entry the data plane learned from a
+// frame that came through the core: the host has moved here. A later stale
+// DEL on another port leaves the new local entry.
+func TestLearnFdbReplacesALearnedRemoteEntry(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	if err := m.objs.FdbMap.Put(buildFdbKey(100, mac), &FdbEntry{IsRemote: 1, PeerIndex: 7, BdId: 100, LastSeen: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if local, err := m.LearnFdb(100, mac, 9); err != nil || !local {
+		t.Fatalf("learn over a learned remote entry: local=%v err=%v", local, err)
+	}
+	entry, err := m.GetFdb(100, mac)
+	if err != nil || entry.IsRemote != 0 || entry.Oif != 9 || entry.LastSeen == 0 {
+		t.Fatalf("entry after the learn: %+v err=%v", entry, err)
+	}
+	if tag, owned, err := m.GetFdbOwner(100, mac); err != nil || owned {
+		t.Fatalf("learning claimed owner: %q %v %v", tag, owned, err)
 	}
 }
 

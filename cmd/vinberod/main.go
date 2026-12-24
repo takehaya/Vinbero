@@ -1372,6 +1372,18 @@ func startBGPExporters(
 	lg *zap.Logger,
 ) ([]func(), error) {
 	var cleanups []func()
+	// MAC Mobility: a MAC the FDB watcher sees on a local port takes the
+	// place of the entry a received RT2 installed for it, and the EVPN
+	// exporter advertises it with the sequence number the applier raised.
+	// The cleanups run in reverse, so the claimer is detached before the
+	// applier closes (its Close was appended earlier).
+	if bc.applier != nil {
+		vin.GetFDBWatcher().SetLocalMACClaimer(bc.applier)
+		cleanups = append(cleanups, func() { vin.GetFDBWatcher().SetLocalMACClaimer(nil) })
+		if bc.evpnExporter != nil {
+			bc.evpnExporter.SetMACMobility(bc.applier)
+		}
+	}
 	// Auto-advertise (VPN and underlay) started before the neighbors were
 	// added (startAutoAdvertiseThenPeers).
 	// EVPN RT2 auto-advertise: feed the FDBWatcher's local MAC events to the
