@@ -271,3 +271,26 @@ func TestEVPNStickyPathOfAnotherNeighborWritesOverALocalMAC(t *testing.T) {
 		t.Fatalf("entry = %+v, want the sticky RT2's", e)
 	}
 }
+
+// The sole RT2 of a duplicate MAC comes again with another SID and its
+// bd_peer cannot be written. The MAC keeps its RT2, which the tracked pass
+// installs, and stays a duplicate.
+func TestEVPNFailedReplacementKeepsADuplicate(t *testing.T) {
+	a, fh := evpnApplier(t)
+	now := time.Unix(1000, 0)
+	a.evpn.mobility.now = func() time.Time { return now }
+	a.evpn.mobility.macs[macDPKey{100, mobilityMAC}] = &macMobility{duplicate: true}
+	a.evpn.mobility.watch(macDPKey{100, mobilityMAC})
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d2::", "2001:db8::2", 0))
+	now = now.Add(macDupWindow)
+	fh.bdPeerErr = errors.New("boom")
+	applyRT2(a, mobilityRT2("65000:2", "fd00:2:2:d3::", "2001:db8::2", 0))
+	fh.bdPeerErr = nil
+	retryTracked(a)
+	if e := mobilityEntry(t, fh); e.PeerIndex != sidPeer(t, fh, "fd00:2:2:d3::") {
+		t.Fatalf("FDB entry points at peer %d, want the new SID", e.PeerIndex)
+	}
+	if claim(t, a, fh) {
+		t.Error("a failed replacement of the RT2 ended a duplicate")
+	}
+}

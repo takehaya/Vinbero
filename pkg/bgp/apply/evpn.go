@@ -548,12 +548,12 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	prev, replaces := a.evpn.fdb[fk]
 	st, acquired, out := a.acquireFirstMacIP(mac, paths, prev, replaces)
 	if st.mac == nil && replaces && (out == esWaiting || !namesPeer(paths, prev.peer)) {
-		// The RT2 is still there, over another path: its MAC ends its
-		// mobility state (a duplicate) only if none is installed after all.
+		// The RT2 is still there, over another path, and is installed
+		// again now or by a retry: its MAC keeps its mobility state (a
+		// duplicate stays one).
 		if !a.withdrawEVPNMacAs(fk, prev, false) {
 			return esFailed
 		}
-		defer a.forgetMobilityWithoutRT2(prev.dpKey())
 		replaces = false
 		if out == esWaiting {
 			st, acquired, out = a.acquireFirstMacIP(mac, paths, prev, false)

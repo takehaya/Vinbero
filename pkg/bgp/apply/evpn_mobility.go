@@ -327,14 +327,6 @@ func (a *Applier) forgetMobility(mk macDPKey) {
 	a.unwatchIfIdle(mk)
 }
 
-// forgetMobilityWithoutRT2 is forgetMobility for mk if no RT2 for it is
-// installed. Caller holds evpnMu.
-func (a *Applier) forgetMobilityWithoutRT2(mk macDPKey) {
-	if len(a.evpn.macContribs[mk]) == 0 {
-		a.forgetMobility(mk)
-	}
-}
-
 // routeMobility returns the highest MAC Mobility sequence number of the
 // paths of the RT2 k, one per neighbor, and whether one of them is sticky.
 // An installed RT2 carries these, not those of the path it is installed
