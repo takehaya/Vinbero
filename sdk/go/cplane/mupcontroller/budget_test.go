@@ -8,6 +8,7 @@ import (
 
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/resolve"
 )
 
 // sessions builds n ST1 routes towards one endpoint and the ISD they share.
@@ -62,5 +63,31 @@ func TestViewHoldsWhatTheHostDelivers(t *testing.T) {
 				t.Fatalf("declared %d sets, want one with 4,096 headends", len(r.sets))
 			}
 		})
+	}
+}
+
+// The engine's default work bound does not grow with the View, so the largest
+// View a host can deliver must still fit it: 65,535 sessions and their ISD at
+// the input limit of 65,536 paths spend 6 * 65,535 + 4 = 393,214 units and
+// resolve without the input being refused.
+func TestDefaultWorkHoldsTheLargestView(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds 65,536 paths")
+	}
+	input := inputConfig(`,"observe_only":false`)
+	input.MaxPaths = cplane.MaxInputPaths
+	r := &recorder{}
+	c, err := New(input, r, func(cplane.LogLevel, string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.engine.Limits().MaxWork; got != resolve.DefaultMaxWork {
+		t.Fatalf("work bound %d at %d paths, want the default %d", got, cplane.MaxInputPaths, resolve.DefaultMaxWork)
+	}
+	if results := c.Update(replay(sessions(t, cplane.MaxInputPaths-1))); len(results) != 0 {
+		t.Fatalf("results = %+v, want 65,536 paths resolved within the default work", results)
+	}
+	if len(r.sets) == 0 || len(r.sets[len(r.sets)-1].Headends) != cplane.MaxInputPaths-1 {
+		t.Fatalf("declared %d sets, want one with 65,535 headends", len(r.sets))
 	}
 }

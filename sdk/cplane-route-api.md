@@ -22,12 +22,15 @@ view, err := routes.NewView(input, routes.Limits{})
 
 The host delivers at most the policy's `max_paths` paths (default 4,096, at most 65,536) and passes that number in the envelope as `InputConfig.MaxPaths`.
 Zero `routes.Limits` fields follow it: `MaxPaths` takes the host's number, and `MaxBytes` takes 2 KiB per path, never less than 8 MiB.
-`resolve.NewEngine` with a zero `MaxWork` likewise allows 256 units of work per path the View may hold, never less than 2^20.
+`resolve.NewEngine` with a zero `MaxWork` allows 2^19 units of work per evaluation, whatever `MaxPaths` is.
+A unit is one path a rule selects, one index bucket it probes, or one candidate it matches; a `Contains` rule probes only the prefix lengths the right side holds, once per address in an evaluation.
+The host stops a call that runs past `call_timeout_ms` however many paths the View holds, and in a WASM guest 2^19 units take about half of the default 2 seconds, so an evaluation that needs more reports its input incomplete instead of being stopped.
+The MUP controller spends 4 units per path, and for each session one more per distinct ISD prefix length and one per ISD containing the session's endpoint: with one ISD prefix length and one containing ISD, a View of 65,536 paths fits the bound.
 Raising `max_paths` in the policy therefore raises what the guest keeps.
 It raises neither the WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) nor the quota on what a plugin may hold: a MUP controller with more than 4,096 sessions also needs `settings.cplane_plugins.quotas.max_headend_entries` raised.
 One declaration (one transaction) may carry as many entries as the quota it is charged against: the headend quota for headend sets, the advertisement or local-SID quota for those, and the headend and advertisement quotas added for a composition. The limit is at least 4,096 and at most 131,072, which is also what an unbounded quota allows in one declaration. The declaration's size is limited to 512 wire bytes per allowed entry, and at least 16 MiB.
-A host that does not send the number leaves the defaults of 4,096 paths, 8 MiB and 2^20 work, and a guest built with an SDK that predates the field ignores it and keeps those defaults; both host and guest need this version for a View larger than 4,096 paths.
-Fields a plugin states are kept; an unstated `MaxBytes` or `MaxWork` scales with the `MaxPaths` in effect, whether stated or taken from the host.
+A host that does not send the number leaves the defaults of 4,096 paths and 8 MiB, and a guest built with an SDK that predates the field ignores it and keeps those defaults; both host and guest need this version for a View larger than 4,096 paths.
+Fields a plugin states are kept; an unstated `MaxBytes` scales with the `MaxPaths` in effect, whether stated or taken from the host.
 If the memory limit is too small for that many paths, the guest runs out of memory and traps (and is restarted, then stopped after repeated failures) instead of reporting its input incomplete, so size the two together.
 
 `routes.View` starts unready and becomes readable after a complete BGP start/end replay.

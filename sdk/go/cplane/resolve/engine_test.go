@@ -1,6 +1,7 @@
 package resolve_test
 
 import (
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -34,37 +35,31 @@ func TestNewEngineRejectsMissingInputsAndDerivesLimits(t *testing.T) {
 		})
 	}
 	// The numbers below are stated instead of derived, so that changing a default
-	// is a visible decision. sdk/cplane-route-api.md documents the two that bound
-	// the work: 2^20 units, and 256 units per path.
+	// is a visible decision. sdk/cplane-route-api.md documents the work bound:
+	// 2^19 units, whatever the size of the View.
 	t.Run("zero limits take the defaults", func(t *testing.T) {
 		e, err := resolve.NewEngine(resolveView(t, routes.Limits{}), resolve.Limits{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := resolve.Limits{MaxRules: 16, MaxWork: 1 << 20, MaxIssues: 128}
+		want := resolve.Limits{MaxRules: 16, MaxWork: 1 << 19, MaxIssues: 128}
 		if got := e.Limits(); got != want {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
-	t.Run("a smaller view keeps the default floor", func(t *testing.T) {
-		e, err := resolve.NewEngine(resolveView(t, routes.Limits{MaxPaths: 1024}), resolve.Limits{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := e.Limits().MaxWork; got != 1<<20 {
-			t.Fatalf("got work %d, want the default floor %d", got, 1<<20)
-		}
-	})
-	t.Run("a larger view raises the work bound", func(t *testing.T) {
-		e, err := resolve.NewEngine(resolveView(t, routes.Limits{MaxPaths: 8192}), resolve.Limits{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		const want = 8192 * 256
-		if got := e.Limits().MaxWork; got != want {
-			t.Fatalf("got work %d, want %d", got, want)
-		}
-	})
+	// The host stops a call at its call timeout however many paths the View
+	// holds, so a larger View does not buy a longer evaluation.
+	for _, paths := range []int{1024, 8192, 65536} {
+		t.Run(fmt.Sprintf("a view of %d paths keeps the default work", paths), func(t *testing.T) {
+			e, err := resolve.NewEngine(resolveView(t, routes.Limits{MaxPaths: paths}), resolve.Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := e.Limits().MaxWork; got != 1<<19 {
+				t.Fatalf("got work %d, want %d", got, 1<<19)
+			}
+		})
+	}
 	t.Run("explicit limits are preserved", func(t *testing.T) {
 		limits := resolve.Limits{MaxRules: 3, MaxWork: 7, MaxIssues: 5}
 		e, err := resolve.NewEngine(resolveView(t, routes.Limits{}), limits)
@@ -196,4 +191,44 @@ func TestRegisterValidatesRuleShape(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// The default work bound refuses an evaluation that would run past the host's
+// call timeout, also in a View sized for more paths. Here every left path
+// visits every candidate of one shared bucket.
+func TestDefaultWorkRefusesQuadraticMatchingInALargeView(t *testing.T) {
+	const candidates = 1024
+	var underlays []cplane.Event
+	for i := 0; i < candidates; i++ {
+		u := underlay(t, "2001:db8::/32", fmt.Sprintf("192.0.2.%d", 1+i%250), fmt.Sprintf("2001:db8:ffff::%x", i+1))
+		u.Route.PathID = uint32(i)
+		underlays = append(underlays, u)
+	}
+	// Units: 1,024 right paths, then for each left path 1 for the path, 1
+	// probe at /32 and 1,024 candidates. 500 left paths spend 514,024 and
+	// 512 spend 526,336, either side of 2^19 = 524,288.
+	for _, tc := range []struct {
+		left     int
+		complete bool
+	}{{500, true}, {512, false}} {
+		t.Run(fmt.Sprint(tc.left), func(t *testing.T) {
+			e, _ := engine(t, routes.Limits{MaxPaths: 8192}, resolve.Limits{})
+			events := append([]cplane.Event(nil), underlays...)
+			for i := 0; i < tc.left; i++ {
+				ev := vpn(t)
+				ev.Route.PathID = uint32(i)
+				events = append(events, ev)
+			}
+			results := e.Update(replay(events...))
+			if tc.complete {
+				if len(results) != 0 || !e.Status().Ready || !issue(e, "ambiguous") {
+					t.Fatalf("results=%+v ready=%t, want a complete evaluation", results, e.Status().Ready)
+				}
+				return
+			}
+			if len(results) != 1 || results[0].Disposition != cplane.InputIncomplete || e.Status().Ready {
+				t.Fatalf("results=%+v ready=%t, want the work bound to refuse the input", results, e.Status().Ready)
+			}
+		})
+	}
 }

@@ -1215,10 +1215,11 @@ context の grant の `route_targets` は、binding の RT と[同じ形](srv6_b
 管理者にする route target (RFC 5701) は別の属性で運ばれ、どの経路にも一致しません。範囲に
 収まらない番号と同じく、登録時に拒否します。
 
-SDK の `routes.View` と `resolve.Engine` は、制限を指定しないと envelope の
-`max_paths` に合わせて保持する path の数、byte 数 (1 path あたり 2 KiB、最小 8 MiB)、
-評価の work (1 path あたり 256、最小 2^20) を決めます。MUP と EVPN の controller は
-この既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
+SDK の `routes.View` は、制限を指定しないと envelope の `max_paths` に合わせて保持する
+path の数と byte 数 (1 path あたり 2 KiB、最小 8 MiB) を決めます。`resolve.Engine` の
+評価の work は `max_paths` によらず 2^19 単位のままです。host の call timeout も path の数で
+延びないからで、それより多くを要する評価は入力が不完全だと報告します。MUP と EVPN の
+controller はこの既定を使うので、policy の `max_paths` を上げると guest が保持できる経路も増えます。
 WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が持てる
 量の quota (`settings.cplane_plugins.quotas.max_headend_entries` など) は別の設定です。
 4096 を超える session を持つ MUP の controller には quota も上げます。1 回の宣言 (1 つの

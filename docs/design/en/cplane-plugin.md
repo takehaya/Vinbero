@@ -1259,10 +1259,12 @@ A context grant's `route_targets` are written in the
 the administrator (RFC 5701) is carried in a different attribute and matches no route. Like
 numbers that do not fit their range, it is refused at registration.
 
-When no limits are specified, the SDK's `routes.View` and `resolve.Engine` set the number of
-paths kept, the byte count (2 KiB per path, at least 8 MiB) and the evaluation work (256 per path,
-at least 2^20) to match the envelope's `max_paths`. The MUP and EVPN controllers use these
-defaults, so raising the policy's `max_paths` also raises the routes the guest can hold.
+When no limits are specified, the SDK's `routes.View` sets the number of paths kept and the byte
+count (2 KiB per path, at least 8 MiB) to match the envelope's `max_paths`. The evaluation work of
+`resolve.Engine` stays at 2^19 units whatever `max_paths` is, because the host's call timeout does
+not grow with the paths either; an evaluation that needs more reports its input incomplete. The
+MUP and EVPN controllers use these defaults, so raising the policy's `max_paths` also raises the
+routes the guest can hold.
 The WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) and the quota on what a
 plugin can hold (`settings.cplane_plugins.quotas.max_headend_entries` and others) are separate
 settings. A MUP controller with more than 4096 sessions also needs its quota raised. The number of

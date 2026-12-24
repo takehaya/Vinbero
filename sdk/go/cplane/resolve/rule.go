@@ -263,16 +263,19 @@ type Issue struct {
 	Key                cplane.BGPPathKey
 }
 
-// Limits bound an Engine. Zero MaxWork takes WorkPerPath for each path the
-// View may hold, and never less than DefaultMaxWork, so a larger View is not
-// refused for the work its own size implies.
+// Limits bound an Engine. Zero MaxWork takes DefaultMaxWork, whatever the
+// number of paths the View may hold.
 type Limits struct{ MaxRules, MaxWork, MaxIssues int }
 
-// Defaults for an Engine whose limits are not given.
-const (
-	DefaultMaxWork = 1 << 20
-	WorkPerPath    = DefaultMaxWork / routes.DefaultMaxPaths
-)
+// DefaultMaxWork bounds one evaluation of an Engine whose limits are not
+// given. A unit is one selected path, one probed index bucket or one candidate
+// match. The bound does not grow with the View, because the host stops a call
+// that runs past its call timeout (2 seconds by default) however large the
+// View is: in a WASM guest 2^19 units take about half of that timeout, which
+// leaves the rest to the controller's own work for each path. An evaluation
+// that needs more is reported as incomplete input instead of being stopped.
+// A plugin whose host allows longer calls can state a larger MaxWork.
+const DefaultMaxWork = 1 << 19
 
 type Status struct {
 	Ready    bool
@@ -317,7 +320,7 @@ func NewEngine(v *routes.View, limits Limits) (*Engine, error) {
 		limits.MaxRules = 16
 	}
 	if limits.MaxWork == 0 {
-		limits.MaxWork = max(DefaultMaxWork, v.Limits().MaxPaths*WorkPerPath)
+		limits.MaxWork = DefaultMaxWork
 	}
 	if limits.MaxIssues == 0 {
 		limits.MaxIssues = 128

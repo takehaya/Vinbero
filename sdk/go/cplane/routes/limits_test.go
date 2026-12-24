@@ -13,8 +13,9 @@ func limitsInput(maxPaths uint32) cplane.InputConfig {
 		Contexts: []cplane.InputContext{{Name: "tenant", Families: []string{"vpnv4"}}}}
 }
 
-// Unset limits follow the host's input max_paths, with the byte and work
-// budgets scaled to the same size and never below their defaults.
+// Unset limits follow the host's input max_paths, with the byte budget scaled
+// to the same size and never below its default. The work budget stays at its
+// default: it is sized to the host's call timeout, not to the View.
 func TestLimitsFollowTheHostsMaxPaths(t *testing.T) {
 	for _, tc := range []struct {
 		host        uint32
@@ -25,7 +26,7 @@ func TestLimitsFollowTheHostsMaxPaths(t *testing.T) {
 		{0, routes.Limits{}, routes.DefaultMaxPaths, routes.DefaultMaxBytes, resolve.DefaultMaxWork},
 		{1024, routes.Limits{}, 1024, routes.DefaultMaxBytes, resolve.DefaultMaxWork},
 		{4096, routes.Limits{}, 4096, routes.DefaultMaxBytes, resolve.DefaultMaxWork},
-		{65536, routes.Limits{}, 65536, 65536 * routes.BytesPerPath, 65536 * resolve.WorkPerPath},
+		{65536, routes.Limits{}, 65536, 65536 * routes.BytesPerPath, resolve.DefaultMaxWork},
 		// A plugin that states its limits keeps them.
 		{65536, routes.Limits{MaxPaths: 10, MaxBytes: 4096}, 10, 4096, resolve.DefaultMaxWork},
 	} {

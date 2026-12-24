@@ -24,7 +24,10 @@ view, err := routes.NewView(input, routes.Limits{})
 host が渡す path は policy の `max_paths` 個まで (既定は 4,096、最大 65,536) で、host はその数を envelope の `InputConfig.MaxPaths` として渡します。
 `routes.Limits` のうち 0 の field はこの数に従います。
 `MaxPaths` は host の数をとり、`MaxBytes` は path 1 つあたり 2 KiB で、8 MiB を下回りません。
-`MaxWork` が 0 の `resolve.NewEngine` も同じように、View が保持しうる path 1 つあたり 256 単位の work を許し、2^20 を下回りません。
+`MaxWork` が 0 の `resolve.NewEngine` は、`MaxPaths` によらず 1 回の評価に 2^19 単位の work を許します。
+1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つです。`Contains` の rule は、右側にある prefix 長だけを、1 回の評価の中で address ごとに 1 度だけ引きます。
+host は View の path の数によらず `call_timeout_ms` を過ぎた呼び出しを止めます。WASM の guest では 2^19 単位で既定の 2 秒の半分ほどかかるので、それより多くを要する評価は、止められる代わりに入力が不完全だと報告します。
+MUP の controller は path 1 つあたり 4 単位を使い、session ごとに、ISD の prefix 長の種類 1 つにつき 1 単位と、session の endpoint を含む ISD 1 つにつき 1 単位を足します。ISD の prefix 長が 1 種類で、endpoint を含む ISD が 1 つなら、65,536 path の View もこの上限に収まります。
 したがって、policy の `max_paths` を上げると、guest が保持する量も増えます。
 `max_paths` を上げても、WASM の memory の上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が保持できる量の quota は上がりません。
 4,096 を超える session を持つ MUP の controller では、`settings.cplane_plugins.quotas.max_headend_entries` も上げる必要があります。
@@ -32,11 +35,11 @@ host が渡す path は policy の `max_paths` 個まで (既定は 4,096、最�
 headend の集合なら headend の quota、広告と local SID ならそれぞれの quota、composition なら headend と広告の quota を足したものです。
 この上限は 4,096 以上 131,072 以下で、無制限の quota でも、1 回の宣言に入れられるのはこの上限までです。
 宣言の大きさは、許される entry 1 件あたり 512 byte (wire の大きさ) までに制限され、この上限は 16 MiB を下回りません。
-この数を送らない host では、4,096 path、8 MiB、2^20 の work という既定のままです。
+この数を送らない host では、4,096 path と 8 MiB という既定のままです。
 この field より古い SDK でビルドした guest は field を無視し、同じ既定を使い続けます。
 4,096 path より大きい View には、host と guest の両方がこの版である必要があります。
 plugin が指定した field はそのまま使います。
-指定しなかった `MaxBytes` や `MaxWork` は、plugin が指定したか host から得たかによらず、有効な `MaxPaths` に合わせて決まります。
+指定しなかった `MaxBytes` は、plugin が指定したか host から得たかによらず、有効な `MaxPaths` に合わせて決まります。
 memory の上限がその path の数に対して小さすぎると、guest は入力が不完全だと報告する代わりに、memory を使い切って trap します。
 trap した guest は再起動され、失敗が繰り返されると止められます。
 このため、2 つは合わせて決めてください。
