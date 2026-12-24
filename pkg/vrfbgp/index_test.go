@@ -293,8 +293,9 @@ func TestBindingIndexMatchesWalk(t *testing.T) {
 }
 
 // TestBindingIndexIgnoresChangedSlices changes a stored binding's route
-// targets in place, as a caller holding a returned binding could, and checks
-// that rebinding and unbinding still take out what was indexed.
+// targets in place, which a caller must not do (Binding is read-only once
+// handed out), and checks that unbinding still takes out what was indexed,
+// so such an edit cannot leave entries behind.
 func TestBindingIndexIgnoresChangedSlices(t *testing.T) {
 	m := NewManager()
 	if err := m.Bind(Binding{VRFName: "vrf-a", RD: "65000:1", Families: map[bgp.Family]FamilyPolicy{
@@ -316,4 +317,65 @@ func TestBindingIndexIgnoresChangedSlices(t *testing.T) {
 	if n := len(m.index.imports) + len(m.index.declared) + len(m.index.byRD) + len(m.index.keys); n != 0 {
 		t.Errorf("index holds %d entries with no binding: %+v", n, m.index)
 	}
+}
+
+// TestBindingIndexConcurrentLookups binds and unbinds a second importer of a
+// route target while other goroutines look the route target up: every
+// lookup sees one whole state, with or without the second importer.
+func TestBindingIndexConcurrentLookups(t *testing.T) {
+	m := NewManager()
+	m.SetImportFilterHook(func([]ImportFilterChange) {})
+	vpn := func(name, rd string) Binding {
+		return Binding{VRFName: name, RD: rd, Families: map[bgp.Family]FamilyPolicy{
+			bgp.FamilyVPNv4: {RouteTargets: []RouteTarget{{RT: "65000:1", Direction: DirectionImport}}},
+		}}
+	}
+	if err := m.Bind(vpn("vrf-b", "65000:2")); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			var err error
+			if i%2 == 0 {
+				err = m.Bind(vpn("vrf-a", "65000:2"))
+			} else {
+				err = m.Unbind("vrf-a")
+			}
+			if err != nil {
+				t.Errorf("edit %d: %v", i, err)
+				return
+			}
+		}
+	}()
+	rts := []string{"65000:1"}
+	for range 2000 {
+		targets, allow := m.ImportTargetsForFamily(rts, bgp.FamilyVPNv4)
+		names := make([]string, len(targets))
+		for i, tg := range targets {
+			names[i] = tg.Name
+		}
+		if allow || (len(names) != 1 && !slices.Equal(names, []string{"vrf-a", "vrf-b"})) || names[len(names)-1] != "vrf-b" {
+			t.Fatalf("ImportTargetsForFamily = (%v, %v), want vrf-b with or without vrf-a", names, allow)
+		}
+		if name, _, ok := m.MatchImportForFamily(rts, bgp.FamilyVPNv4); !ok || (name != "vrf-a" && name != "vrf-b") {
+			t.Fatalf("MatchImportForFamily = (%q, %v), want vrf-a or vrf-b", name, ok)
+		}
+		// vrf-b alone holds the RD, or vrf-a and vrf-b both do.
+		if b, ok := m.BindingByRD("65000:2"); ok && b.VRFName != "vrf-b" {
+			t.Fatalf("BindingByRD = %q, want vrf-b or no unique binding", b.VRFName)
+		}
+		if m.EmptyForFamily(bgp.FamilyVPNv4) {
+			t.Fatal("EmptyForFamily(vpnv4) = true with vrf-b bound")
+		}
+	}
+	close(stop)
+	<-done
 }

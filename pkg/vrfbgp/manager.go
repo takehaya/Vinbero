@@ -167,6 +167,13 @@ type FamilyPolicy struct {
 }
 
 // Binding is one VRF's BGP route-target policy.
+//
+// A Binding the Manager hands out (Get, List, BindingByRD, the snapshot
+// SaveBindings receives) shares its Families map and slices with the stored
+// one, so it is read-only: a caller that edits it copies it first, as
+// pkg/server's cloneBinding does, and stores the result with Bind. An edit in
+// place would change the stored binding without the lock and without the
+// route lookups' index (bindingIndex) seeing it.
 type Binding struct {
 	VRFName string
 	// VRFID is the vrf_id of the VRF object VRFName names, set by Bind and
