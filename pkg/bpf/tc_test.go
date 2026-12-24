@@ -280,8 +280,9 @@ func TestTCBumCopySRHSegmentsLeft(t *testing.T) {
 			if sl != tt.wantSL || lastEntry != tt.wantLastEntry {
 				t.Fatalf("SRH Segments Left %d, Last Entry %d; want %d, %d", sl, lastEntry, tt.wantSL, tt.wantLastEntry)
 			}
-			if entries := int(srh[1]) / 2; entries != int(lastEntry)+1 {
-				t.Errorf("SRH holds %d entries, Last Entry %d", entries, lastEntry)
+			// No TLVs: Hdr Ext Len counts the segment list only, 2 units per entry.
+			if hdrExtLen, want := int(srh[1]), 2*(int(lastEntry)+1); hdrExtLen != want {
+				t.Errorf("SRH Hdr Ext Len %d, want %d for Last Entry %d", hdrExtLen, want, lastEntry)
 			}
 			next := srh[8+16*int(sl-1) : 8+16*int(sl)]
 			if s2 := segs[1]; !bytes.Equal(next, s2[:]) {
