@@ -159,6 +159,12 @@ type BumDevmapSync struct {
 	// excluded holds the flood slots a failed lookup left out, with the
 	// error, so each is logged once and the watch knows to retry them.
 	excluded map[bdSlot]string
+	// failed holds the BDs whose last build failed (buildFailedLocked):
+	// their devmaps are out, so BUM takes the tc path, until the watch's
+	// retry builds them. scanFailed says the last SyncAll could not read
+	// the maps it builds from.
+	failed     map[uint16]struct{}
+	scanFailed bool
 	// built holds what each BD's installed devmaps were built from: a
 	// rebuild that would produce the same ones leaves them alone.
 	// gen numbers the builds; each build's slot keys carry its number.
@@ -218,6 +224,7 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 		logger:   logger,
 		unserved: map[uint16]string{},
 		excluded: map[bdSlot]string{},
+		failed:   map[uint16]struct{}{},
 		built:    map[uint16]builtDevmaps{},
 
 		resyncPoll: bumUplinkResyncPoll,
@@ -271,7 +278,8 @@ type devmapVal struct {
 	ProgFD  uint32
 }
 
-// SyncBD rebuilds the devmaps of one bridge domain.
+// SyncBD rebuilds the devmaps of one bridge domain. A build that fails takes
+// them out (buildFailedLocked).
 func (s *BumDevmapSync) SyncBD(bdID uint16) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -280,18 +288,58 @@ func (s *BumDevmapSync) SyncBD(bdID uint16) error {
 	}
 	acs, err := s.scanACs()
 	if err != nil {
-		return err
+		return s.buildFailedLocked(bdID, err)
 	}
 	irbBDs, err := s.scanIRBBDs()
 	if err != nil {
-		return err
+		return s.buildFailedLocked(bdID, err)
 	}
 	seen := map[string]struct{}{}
 	b, err := s.buildBDLocked(bdID, acs[bdID], irbBDs[bdID], seen)
-	if err != nil || b == nil {
-		return err
+	if err != nil {
+		return s.buildFailedLocked(bdID, err)
+	}
+	if b == nil {
+		return nil
 	}
 	return s.installLocked([]*bdBuild{b}, seen)
+}
+
+// buildFailedLocked takes out the devmaps of a BD whose build failed with
+// err, and records it for the route watch's retry (retryPending). The
+// devmaps may hold a member the BD no longer has, or miss a new peer; with
+// none the BD's BUM takes the tc path, which reads the maps for every frame.
+func (s *BumDevmapSync) buildFailedLocked(bdID uint16, err error) error {
+	s.failed[bdID] = struct{}{}
+	return errors.Join(err, s.dropDevmapsLocked(bdID))
+}
+
+// scanFailedLocked takes out every BD's devmaps after a SyncAll that could
+// not read the maps it builds from, as buildFailedLocked does for one BD.
+// The BDs are those it built, those recorded as failed, and those the outer
+// maps list as far as they can be read.
+func (s *BumDevmapSync) scanFailedLocked(err error) error {
+	s.scanFailed = true
+	bds := map[uint16]struct{}{}
+	for bd := range s.built {
+		bds[bd] = struct{}{}
+	}
+	for bd := range s.failed {
+		bds[bd] = struct{}{}
+	}
+	for _, outer := range []*ebpf.Map{s.objs.BumFloodMap, s.objs.BumLocalMap} {
+		var key uint32
+		var id ebpf.MapID
+		it := outer.Iterate()
+		for it.Next(&key, &id) {
+			bds[uint16(key)] = struct{}{}
+		}
+	}
+	errs := []error{err}
+	for bd := range bds {
+		errs = append(errs, s.buildFailedLocked(bd, nil))
+	}
+	return errors.Join(errs...)
 }
 
 // bumAC is one headend_l2 entry of a BD: a local AC.
@@ -584,8 +632,10 @@ func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32,
 }
 
 // buildBDLocked builds the devmaps of one BD. A BD that gets no devmap is
-// cleared right away, and the build is nil.
+// cleared right away, and the build is nil. It clears the BD's record of a
+// failed build; the caller records a failure again.
 func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, hasIRB bool, seen map[string]struct{}) (*bdBuild, error) {
+	delete(s.failed, bdID)
 	if s.modeOf(bdID) != BumModeXDP || len(acs) == 0 {
 		return nil, s.clearBDLocked(bdID, "")
 	}
@@ -755,6 +805,7 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]struct{
 		if reason, ok := failed[b.bd]; ok {
 			s.keepNeighsLocked(b.bd, b.slots, seen) // it takes the tc path
 			errs = append(errs, s.clearBDLocked(b.bd, reason))
+			s.failed[b.bd] = struct{}{} // retried: the map may have room again
 			continue
 		}
 		key := uint32(b.bd)
@@ -764,15 +815,15 @@ func (s *BumDevmapSync) installLocked(builds []*bdBuild, seen map[string]struct{
 		// misses the new slot keys and takes the tc path.
 		slots := b.state.slotsVal()
 		if err := s.objs.BumSlotsMap.Update(key, &slots, ebpf.UpdateAny); err != nil {
-			errs = append(errs, fmt.Errorf("bd %d: write the flood slots: %w", b.bd, err))
+			errs = append(errs, s.buildFailedLocked(b.bd, fmt.Errorf("bd %d: write the flood slots: %w", b.bd, err)))
 			continue
 		}
 		if err := s.objs.BumLocalMap.Update(key, b.local, ebpf.UpdateAny); err != nil {
-			errs = append(errs, fmt.Errorf("bd %d: install local devmap: %w", b.bd, err))
+			errs = append(errs, s.buildFailedLocked(b.bd, fmt.Errorf("bd %d: install local devmap: %w", b.bd, err)))
 			continue
 		}
 		if err := s.objs.BumFloodMap.Update(key, b.flood, ebpf.UpdateAny); err != nil {
-			errs = append(errs, fmt.Errorf("bd %d: install flood devmap: %w", b.bd, err))
+			errs = append(errs, s.buildFailedLocked(b.bd, fmt.Errorf("bd %d: install flood devmap: %w", b.bd, err)))
 			continue
 		}
 		s.built[b.bd] = b.state
@@ -810,6 +861,20 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 // clearBDLocked removes the BD's devmaps. reason, when set, says why an
 // xdp-mode BD cannot run in xdp mode (it then takes the tc path).
 func (s *BumDevmapSync) clearBDLocked(bdID uint16, reason string) error {
+	err := s.dropDevmapsLocked(bdID)
+	s.noteServedLocked(bdID, reason)
+	if reason == "" { // no xdp-mode BD left to retry the slots of
+		for key := range s.excluded {
+			if key.bd == bdID {
+				delete(s.excluded, key)
+			}
+		}
+	}
+	return err
+}
+
+// dropDevmapsLocked removes the BD's devmaps and its flood slots.
+func (s *BumDevmapSync) dropDevmapsLocked(bdID uint16) error {
 	key := uint32(bdID)
 	var errs []error
 	for _, m := range []*ebpf.Map{s.objs.BumFloodMap, s.objs.BumLocalMap} {
@@ -820,15 +885,7 @@ func (s *BumDevmapSync) clearBDLocked(bdID uint16, reason string) error {
 	if err := s.objs.BumSlotsMap.Update(key, &BpfBumSlots{}, ebpf.UpdateAny); err != nil {
 		errs = append(errs, err)
 	}
-	s.noteServedLocked(bdID, reason)
 	delete(s.built, bdID)
-	if reason == "" { // no xdp-mode BD left to retry the slots of
-		for key := range s.excluded {
-			if key.bd == bdID {
-				delete(s.excluded, key)
-			}
-		}
-	}
 	return errors.Join(errs...)
 }
 
@@ -926,22 +983,26 @@ func (s *BumDevmapSync) scanIRBBDs() (map[uint16]bool, error) {
 	return out, nil
 }
 
-// SyncAll rebuilds every BD the maps know about and drops devmaps of BDs
-// that no longer exist.
+// SyncAll rebuilds every BD the maps know about, and those whose last build
+// failed, and drops devmaps of BDs that no longer exist. One that cannot
+// read those maps takes every devmap out (scanFailedLocked).
 func (s *BumDevmapSync) SyncAll() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	acs, err := s.scanACs()
 	if err != nil {
-		return err
+		return s.scanFailedLocked(err)
 	}
 	irbBDs, err := s.scanIRBBDs()
 	if err != nil {
-		return err
+		return s.scanFailedLocked(err)
 	}
 	bds := map[uint16]struct{}{}
 	for bd := range acs {
+		bds[bd] = struct{}{}
+	}
+	for bd := range s.failed {
 		bds[bd] = struct{}{}
 	}
 	var outerKey uint32
@@ -952,9 +1013,10 @@ func (s *BumDevmapSync) SyncAll() error {
 			bds[uint16(outerKey)] = struct{}{}
 		}
 		if err := it.Err(); err != nil {
-			return fmt.Errorf("scan BUM devmaps: %w", err)
+			return s.scanFailedLocked(fmt.Errorf("scan BUM devmaps: %w", err))
 		}
 	}
+	s.scanFailed = false
 
 	var (
 		errs   []error
@@ -964,7 +1026,7 @@ func (s *BumDevmapSync) SyncAll() error {
 	for bd := range bds {
 		b, err := s.buildBDLocked(bd, acs[bd], irbBDs[bd], seen)
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, s.buildFailedLocked(bd, err))
 		}
 		if b != nil {
 			builds = append(builds, b)
@@ -1094,8 +1156,8 @@ func (s *BumDevmapSync) uplinkResyncRose() bool {
 }
 
 // bumExcludedRetry is how often the watch rebuilds while something waits
-// for a lookup to work again: a slot a failed probe left out, or a BD on the
-// tc path because its ACs disagree. Those produce no copy, so the resync
+// for a lookup or a build to work again: a slot a failed probe left out, a
+// BD on the tc path because its ACs disagree, or a BD whose build failed. Those produce no copy, so the resync
 // counter cannot report them, and what fixes them may send no event (the
 // AC's forwarding sysctl). A pass is a probe per peer and AC, plus no map
 // swap when the result is unchanged. 30 s bounds how long a peer stays dark
@@ -1109,6 +1171,9 @@ const bumExcludedRetry = 30 * time.Second
 func (s *BumDevmapSync) retryPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.failed) > 0 || s.scanFailed {
+		return true
+	}
 	for key := range s.excluded {
 		if reason, unserved := s.unserved[key.bd]; !unserved || reason == splitACsReason {
 			return true
