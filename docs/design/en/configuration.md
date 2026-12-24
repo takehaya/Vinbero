@@ -99,6 +99,18 @@ The same HTTP server exposes the following operational endpoints.
   - Prober / control-plane plugins / scrape status: `vinbero_prober_enabled`, `vinbero_prober_path_up{group_id,path_index,dst}`, `vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`, `vinbero_prober_path_transitions_total{group_id,path_index,dst}`, `vinbero_prober_path_miss_streak{group_id,path_index,dst}`, `vinbero_cplane_plugin_*`, `vinbero_scrape_success{subsystem}`
   - Go / process runtime: `go_*`, `process_open_fds`, `process_resident_memory_bytes` and so on (the standard `prometheus/client_golang` collectors)
 
+One request is at most 16 MiB, both compressed and decompressed. `PluginService`, which registers plugins, takes up to 64 MiB, or twice the sum of `max_module_bytes` and `max_buffer_bytes` under `settings.cplane_plugins.limits` (the defaults where they are not set) when that is more than 64 MiB. A larger request fails with `resource_exhausted`. A client that sends many independent entries splits them over several requests.
+
+A connection whose client stops sending is closed after the following times. The same holds for connections to `/health` and `/metrics`. How long a handler runs and how long the client takes to read the answer are not bounded.
+
+| What | Time |
+|---|---|
+| From the connection to its first byte, and receiving HTTP/1.1 headers | 10 seconds |
+| Receiving a whole request, body included | 5 minutes |
+| A connection waiting for its next request | 2 minutes |
+
+On HTTP/2, a connection whose headers stop halfway is also closed 2 minutes after no other request runs on it. When receiving a body takes more than 5 minutes, only that request fails and the connection stays open.
+
 ### `internal.logger.*`
 
 | Key | Type | Default | Description |
