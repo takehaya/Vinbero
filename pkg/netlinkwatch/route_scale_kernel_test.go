@@ -252,6 +252,11 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			if added, removed := sink.addedCount(), sink.count(); added != n || removed != 0 {
 				t.Fatalf("before the removals: %d of %d prefixes advertised, %d withdrawn", added, n, removed)
 			}
+			for i := range n {
+				if p, _ := netip.ParsePrefix(scalePrefix(i).String()); !sink.wasAdded(p) {
+					t.Fatalf("before the removals: %v not advertised", p)
+				}
+			}
 			dumps.Store(0)
 			dumpTime.Store(0)
 			load := loadAvg()
@@ -277,12 +282,14 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			}
 			cpu := cpuTime() - cpu0
 			wall := time.Since(wall0)
-			// Stop ends the pass that delivered the last removal, so a
-			// withdrawal it makes after that one is counted below.
-			w.Stop()
+			drained := time.Since(sendEnd)
+			nDumps, inDumps := dumps.Load(), time.Duration(dumpTime.Load())
 			errMu.Lock()
 			errs := slices.Clone(subErrs)
 			errMu.Unlock()
+			// Stop ends the pass that delivered the last removal, so a
+			// withdrawal it makes after that one is counted below.
+			w.Stop()
 			if extra := sink.count() - len(deletedAt); extra != 0 {
 				t.Errorf("%d prefixes removed that were not deleted", extra)
 			}
@@ -298,8 +305,8 @@ func TestRouteRemovalRateOnALargeTable_Scale(t *testing.T) {
 			}
 			slices.Sort(lags)
 			t.Logf("routes=%d rate=%d/s removals=%d lag median=%v p90=%v max=%v drained %v after the last; cpu=%.2f cores over %v; dumps=%d (%.0f%% of wall time); subscription errors=%q; load=%q",
-				n, rate, len(lags), lags[len(lags)/2], lags[len(lags)*9/10], lags[len(lags)-1], time.Since(sendEnd).Round(time.Millisecond),
-				cpu.Seconds()/wall.Seconds(), wall.Round(time.Millisecond), dumps.Load(), 100*time.Duration(dumpTime.Load()).Seconds()/wall.Seconds(), errs, load)
+				n, rate, len(lags), lags[len(lags)/2], lags[len(lags)*9/10], lags[len(lags)-1], drained.Round(time.Millisecond),
+				cpu.Seconds()/wall.Seconds(), wall.Round(time.Millisecond), nDumps, 100*inDumps.Seconds()/wall.Seconds(), errs, load)
 		})
 	}
 }
@@ -320,6 +327,12 @@ func (s *timedSink) OnRoute(_ uint32, p netip.Prefix, added bool) {
 	if _, ok := s.removedAt[p]; !ok {
 		s.removedAt[p] = time.Now()
 	}
+}
+
+func (s *timedSink) wasAdded(p netip.Prefix) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.added[p]
 }
 
 func (s *timedSink) addedCount() int {
