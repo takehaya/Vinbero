@@ -194,6 +194,10 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	defer p.applyMu.Unlock()
 	p.groups.groups, p.groups.byOutput, p.groups.stamp, p.groups.condemned = old.groups.groups, old.groups.byOutput, 0, nil
 	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
+	// The doubt about the maps goes with the groups: the sweeper can apply
+	// them before matchInheritedGroups makes the maps what they record,
+	// and the next successful apply ends it.
+	p.groups.unsure, old.groups.unsure = old.groups.unsure, false
 	p.groups.sources.adopt(p.groups.groups)
 	if p.groups.sources != nil && len(p.groups.keyed()) > 0 {
 		// The groups come whole, with their repair: a successor that
@@ -320,12 +324,12 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 		return failed, nil
 	}
 	var sweepErrs []error
-	for _, component := range p.groupComponents(items) {
-		err := p.applyHeadendGroups(component)
+	components := p.groupComponents(items)
+	for i, err := range p.applyApartLocked(components) {
 		if err == nil {
 			continue
 		}
-		for _, g := range component {
+		for _, g := range components[i] {
 			if g.removal {
 				sweepErrs = append(sweepErrs, fmt.Errorf("remove group %q the replay did not declare: %w", g.key, err))
 				continue
@@ -334,6 +338,27 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 		}
 	}
 	return failed, errors.Join(sweepErrs...)
+}
+
+// applyApartLocked applies each of sets on its own, after an apply of them
+// all together failed, and returns the failure of each. The store's record
+// is brought up to date first, once: a refused apply that went in full --
+// the reconciler's record of the owner had expired or been dropped --
+// leaves the record as it was, and each set would otherwise go in full as
+// well, costing the owner's whole set apiece. Not while the store is
+// unsure of the maps: a full apply of the store would write back what the
+// failed apply had already removed. The caller holds applyMu.
+func (p *PluginOps) applyApartLocked(sets [][]groupDeclared) []error {
+	if len(sets) > 1 && !p.groups.unsure {
+		if err := p.applyHeadendGroups(nil); err != nil {
+			p.logger.Debug("the full apply of a plugin's applied groups before applying its declarations apart failed", zap.Error(err))
+		}
+	}
+	errs := make([]error, len(sets))
+	for i, set := range sets {
+		errs[i] = p.applyHeadendGroups(set)
+	}
+	return errs
 }
 
 // groupComponents splits items into the sets that must be applied
@@ -454,9 +479,13 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 		// refused groups costs their size, not the owner's whole set
 		// for each of them.
 		p.groups.stamp = stamp
+		if headend.ChangedMaps(err) {
+			p.groups.unsure = true
+		}
 		return err
 	}
 	txn.commit(stamp)
+	p.groups.unsure = false
 	if p.groups.sources != nil && p.groupsRepairAt.IsZero() && len(p.groups.keyed()) > 0 {
 		// The sweeper schedules the repair (repairGroups).
 		p.groups.sources.wake()
@@ -519,12 +548,21 @@ func (p *PluginOps) removeCondemnedLocked() error {
 		return nil
 	}
 	var errs []error
-	for _, g := range items {
-		if err := p.applyHeadendGroups([]groupDeclared{g}); err != nil {
-			errs = append(errs, fmt.Errorf("remove group %q naming a source that is not live: %w", g.key, err))
+	for i, err := range p.applyApartLocked(eachGroup(items)) {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("remove group %q naming a source that is not live: %w", items[i].key, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// eachGroup puts every item in a set of its own, for applyApartLocked.
+func eachGroup(items []groupDeclared) [][]groupDeclared {
+	sets := make([][]groupDeclared, len(items))
+	for i := range items {
+		sets[i] = items[i : i+1]
+	}
+	return sets
 }
 
 // groupsCount is what group replaces count against the entry limits: each

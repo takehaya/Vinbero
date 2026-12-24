@@ -249,10 +249,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 			items = append(items, groupDeclared{key: key, removal: true})
 		}
 		if err := p.applyHeadendGroups(items); err != nil {
-			var errs []error
-			for _, g := range items {
-				errs = append(errs, p.applyHeadendGroups([]groupDeclared{g}))
-			}
+			errs := p.applyApartLocked(eachGroup(items))
 			p.logger.Warn("could not remove the restored headends at the bound after the restart was decided; retrying",
 				zap.Error(errors.Join(errs...)))
 			retry = true

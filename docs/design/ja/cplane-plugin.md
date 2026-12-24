@@ -469,8 +469,15 @@ host は、まだ適用していない group の宣言を key ごとに 1 つ持
 ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
 group と reconciler が拒否した group (他 owner の key、quota など) は残して
 次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
-渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。まだ適用して
-いない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
+渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。1 回の apply の
+group がまとめて拒否されて分けて適用し直すときは、先に reconciler の記録を最新に
+します。記録の期限が切れていたか捨てていたときは、全量 apply を 1 回します。これで
+group ごとに reconciler が確かめるのは、plugin の全集合ではなくその group の entry になります。
+この全量 apply が失敗したときや、分けて適用する間に記録の期限が切れたときは、残りの
+group を全量で適用することがあります。map を
+変え始めた後に失敗した apply の後は、次に apply が成功するか plugin の entry を
+取り除くまで、これをしません。適用済みの group の全量 apply が、失敗した apply の
+消した entry を書き戻すためです。まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を

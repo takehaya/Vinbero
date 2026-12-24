@@ -484,6 +484,14 @@ before publication and during a replay, it is applied at publication. Groups ref
 and groups refused by the reconciler (another owner's key, quota and so on) are kept and
 retried before the next event, while the other groups in the same declaration are applied.
 Groups that hand entries to each other (such as swapping two groups) are applied together.
+When the groups of one apply are refused together and then applied apart, the host first
+brings the reconciler's record of the plugin up to date, with one full apply if the record
+had expired or been discarded, so that the reconciler checks each group's own entries and not
+the plugin's whole set; if that full apply fails, or the record expires while the groups are applied apart,
+the rest may still be applied in full. It does not do
+this after an apply that failed once it had begun to change the map, until the next apply that
+succeeds or until the plugin's entries are removed: a full apply of the groups it has applied
+would write back entries the failed apply had removed.
 The total of not-yet-applied declarations is capped at the same entry count and byte count as
 one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 sources.
 

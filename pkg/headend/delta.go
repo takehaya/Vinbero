@@ -1,6 +1,7 @@
 package headend
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -47,6 +48,7 @@ type Change struct {
 // owner's key or lease, a failed owner lookup -- leaves the records as
 // they were and returns since: the caller's set is still what it applied
 // then, so its next apply is a delta again when since was good for one.
+// ChangedMaps tells the two failures apart.
 func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Change, quota int, full func() (v4, v6 []Desired)) (Result, Stamp, error) {
 	if owner == "" {
 		return Result{}, 0, bpf.ErrEmptyOwner
@@ -59,7 +61,7 @@ func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Chang
 		res, touched, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
 		switch {
 		case err != nil && touched:
-			return res, 0, err
+			return res, 0, &changedMapsError{err}
 		case err != nil:
 			return res, since, err
 		}
@@ -79,11 +81,26 @@ func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Chang
 	if err != nil {
 		if touched {
 			r.forget(owner, AFv4, AFv6)
-			return res, 0, err
+			return res, 0, &changedMapsError{err}
 		}
 		return res, since, err
 	}
 	return res, r.touch(owner), nil
+}
+
+// changedMapsError is the failure of an ApplyDelta after the maps began
+// to change. It reads as the failure itself.
+type changedMapsError struct{ err error }
+
+func (e *changedMapsError) Error() string { return e.err.Error() }
+func (e *changedMapsError) Unwrap() error { return e.err }
+
+// ChangedMaps reports whether err is the failure of an ApplyDelta that
+// had begun to change the maps: what the owner holds is then known only
+// by reading them. Any other failure of ApplyDelta wrote nothing.
+func ChangedMaps(err error) bool {
+	var changed *changedMapsError
+	return errors.As(err, &changed)
 }
 
 // deltaBase returns the owner's records when a delta since the given stamp
