@@ -10,6 +10,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
 
@@ -60,15 +61,16 @@ func (s pruneSet) empty() bool { return !s.all && len(s.links) == 0 }
 // nexthopUpdate is a nexthop object deletion.
 type nexthopUpdate struct{}
 
-// subscribeOpts are the options every subscription of followUnnotified
-// uses.
+// subscribeOpts are the options of the nexthop subscription.
 type subscribeOpts struct {
-	ns    *netns.NsHandle
 	onErr func(error)
 }
 
 // followUnnotified follows the link, address and nexthop subscriptions in ns
 // until the watcher stops. A nil subscribe func leaves its events out (tests).
+// Each subscription runs on a thread of its own moved to ns (enterNetns),
+// which changes namespace only when the thread is elsewhere, so it needs no
+// CAP_SYS_ADMIN in the namespace the watcher started in.
 func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) {
 	quit := make(chan struct{})
 	go func() {
@@ -84,26 +86,38 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 	}
 	if sub := w.linkSubscribe; sub != nil {
 		wg.Go(func() {
+			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.linkSt, func(ch chan<- netlink.LinkUpdate, done <-chan struct{}) error {
-				return sub(ch, done, netlink.LinkSubscribeOptions{Namespace: &ns, ReceiveBufferSize: 1 << 20, ErrorCallback: w.linkSt.OnError})
+				return sub(ch, done, netlink.LinkSubscribeOptions{ReceiveBufferSize: 1 << 20, ErrorCallback: w.linkSt.OnError})
 			}, w.onLinkUpdate)
 		})
 	}
 	if sub := w.addrSubscribe; sub != nil {
 		wg.Go(func() {
+			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.addrSt, func(ch chan<- netlink.AddrUpdate, done <-chan struct{}) error {
-				return sub(ch, done, netlink.AddrSubscribeOptions{Namespace: &ns, ReceiveBufferSize: 1 << 20, ErrorCallback: w.addrSt.OnError})
+				return sub(ch, done, netlink.AddrSubscribeOptions{ReceiveBufferSize: 1 << 20, ErrorCallback: w.addrSt.OnError})
 			}, w.onAddrUpdate)
 		})
 	}
 	if sub := w.nexthopSubscribe; sub != nil {
 		wg.Go(func() {
+			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.nexthopSt, func(ch chan<- nexthopUpdate, done <-chan struct{}) error {
-				return sub(ch, done, subscribeOpts{ns: &ns, onErr: w.nexthopSt.OnError})
+				return sub(ch, done, subscribeOpts{onErr: w.nexthopSt.OnError})
 			}, w.onNexthopUpdate)
 		})
 	}
 	wg.Wait()
+}
+
+// enterSubscriptionNetns moves the calling goroutine's thread to ns for good
+// (enterNetns), and logs when it cannot: the subscription then follows the
+// namespace the thread is in.
+func (w *RouteWatcher) enterSubscriptionNetns(ns netns.NsHandle) {
+	if err := enterNetns(ns); err != nil {
+		w.logger.Warn("route watcher: cannot enter the network namespace it watches; a subscription may follow another", zap.Error(err))
+	}
 }
 
 // pruneEveryInterval prunes every table each w.pruneEvery until quit is
@@ -261,15 +275,12 @@ func (w *RouteWatcher) kickSettled() {
 	}
 }
 
-// subscribeNexthops subscribes to the nexthop object group in o.ns and sends
-// each deletion to ch until done is closed or a receive fails, then closes
-// ch. The netlink library has no subscription for this group.
+// subscribeNexthops subscribes to the nexthop object group in the calling
+// thread's network namespace and sends each deletion to ch until done is
+// closed or a receive fails, then closes ch. The netlink library has no
+// subscription for this group.
 func subscribeNexthops(ch chan<- nexthopUpdate, done <-chan struct{}, o subscribeOpts) error {
-	ns := netns.None()
-	if o.ns != nil {
-		ns = *o.ns
-	}
-	s, err := nl.SubscribeAt(ns, netns.None(), unix.NETLINK_ROUTE, unix.RTNLGRP_NEXTHOP)
+	s, err := nl.SubscribeAt(netns.None(), netns.None(), unix.NETLINK_ROUTE, unix.RTNLGRP_NEXTHOP)
 	if err != nil {
 		return err
 	}
