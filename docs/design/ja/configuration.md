@@ -303,6 +303,8 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 
 `max_memory_pages` は上限で、前もって確保はしません。linear memory は guest が使った分だけ伸びるので、memory を回収できる plugin なら、上限を上げても使う量は変わりません。その代わり、異常な plugin 1 つが使える memory も上限まで増えます (既定で 64 MiB。8 plugin なら最悪 512 MiB)。GC が呼び出しの間に動かない古い SDK で作った module は、上限まで heap を伸ばすことがあります。同じ名前で登録し直すときは新しい instance を作ってから古いものを閉じるので、その間は 1 plugin が上限の 2 倍まで持ちえます。linear memory は daemon の Go heap に載り、伸ばす間は古い buffer と新しい buffer が一時的に並ぶので、daemon の RSS は linear memory の増分の 3 倍ほどまで増えることがあります。
 
+WebAssembly の table は linear memory ではなく、`max_memory_pages` の対象外です。wazero は table を daemon の Go heap に 1 entry 8 byte で持つので、host は設定の無い固定の上限で別に抑えます。1 つの plugin の table は全部合わせて 1,048,576 entry (8 MiB。`table.grow` で table を伸ばすときは Go が余分の容量を持つことがあります) までです。table の初期の大きさの合計がそれを超える module は登録の時点で拒否し、error に上限を書きます。上限から初期の大きさの合計を引いた残りは伸ばせる分で、table の順に配ります。各 table の最大値は、初期の大きさに前の table が残した伸ばせる分を足した値で、table が宣言した最大値のほうが小さければその値です。最大値を超える `table.grow` は失敗して guest に -1 を返します。linear memory と同じく上限は instance ごとなので、登録し直す間は古い instance と新しい instance で一時的に 2 倍まで持ちえます。SDK の例を Go で build した module は 6,400 から 8,300 entry ほどの table を 1 つ、TinyGo で build した module は数百 entry の table を 1 つ使います。
+
 上限の目安として、MUP の合成 controller (`sdk/examples/cplane-route-composition`) で session (ST1) の数ごとに測った linear memory の大きさ (replay と 200 回の更新の後、複数回の最大) を示します。
 
 | session | Go 1.27.3 で build | Go 1.25.5 で build |

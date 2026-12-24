@@ -284,6 +284,14 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 			ErrAdmission, len(cfg.Module), limits.MaxModuleBytes)
 	}
 
+	// wazero allocates what a module declares, such as the size of its
+	// tables, before anything else limits it, so the declarations are
+	// checked and bounded first and the bounded module is what compiles.
+	bounded, err := boundModule(cfg.Module)
+	if err != nil {
+		return nil, err
+	}
+
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(limits.MaxMemoryPages).
 		WithCloseOnContextDone(true)
@@ -307,7 +315,7 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		inst.nowMonotonic = func() int64 { return monotonicSince(inst.started) }
 	}
 
-	compiled, err := rt.CompileModule(ctx, cfg.Module)
+	compiled, err := rt.CompileModule(ctx, bounded)
 	if err != nil {
 		_ = rt.Close(ctx)
 		return nil, fmt.Errorf("%w: compile: %w", ErrAdmission, err)
