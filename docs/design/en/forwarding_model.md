@@ -126,13 +126,13 @@ vinberod keeps the set of such devices in `redirect_tc_dev_map`, one bit per ifi
 
 - The XDP program cannot tell native from generic XDP, so redirects from a port in generic XDP to these devices take the same path, although generic XDP could send them directly.
 - A device whose ifindex is 2^20 or more is not in the set, and vinberod logs a warning once. On a kernel without the netdev family (before 6.3) the set stays empty, with a warning.
-- When the driver gives no room for XDP metadata, the frame is redirected in XDP as before, which native XDP drops.
+- When there is no room for the XDP metadata (a driver that gives none, or a headroom a long encapsulation used up), the frame is redirected in XDP as before, which native XDP drops, and `REDIRECT_TC_META_FAIL` counts it.
 - As with the other hand-overs to tc, `vinbero_tc_ingress` has to run on the ingress port: a TCX program before it that ends the chain, or a driver that gives room for XDP metadata but does not carry it into the skb (ixgbe with `legacy-rx`, for example), passes the frame into the ingress port's stack instead.
 - Frames handed to tc count as `PASS` in the per-action counters.
 - tc removes the hand-over's marker before it sends the frame. Otherwise the metadata could stay with the frame to the far end of a veth, where a generic XDP program does not run on a frame tc redirected, and that end's tc program would take the hand-over again. The same holds for the packets tc sends with `bpf_redirect_neigh`.
 - A VLAN tag the NIC took off the ingress frame (RX VLAN offload) is in `skb->vlan_tci`, and XDP did not see it. tc removes it, so it does not go out on the egress; the frame's own tags stay (told apart for frames of up to four tags). A known local unicast of an xdp-mode BD sends the frame on as it arrived, and keeps the tag in `skb->vlan_tci`, as a redirect of generic XDP does. tc also removes the tags in `skb->vlan_tci` from the packets it sends with `bpf_redirect_neigh`, which builds the Ethernet header anew.
 - With xdp-mode BUM in native XDP, the bit is tested before `bum_tx_map`, so unicast to a device of an xdp-mode BD that takes no XDP redirect goes through tc too. The BD devmap's copies to such a device are still dropped ([bum_mode.md](bum_mode.md)).
-- Cost: every redirect in XDP looks up one entry of an array map and tests a bit. A redirect to a device in the set pays for the pass from XDP to tc (an skb, GRO and the tc program, which reads up to two EtherTypes for the tags) where it was dropped before.
+- Cost: every redirect in XDP looks up one entry of an array map and tests a bit. A redirect to a device in the set pays for the pass from XDP to tc (an skb, GRO and the tc program, which reads up to four EtherTypes for the tags) where it was dropped before.
 
 | Counter | Meaning |
 |---|---|
