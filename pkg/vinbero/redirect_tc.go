@@ -166,35 +166,32 @@ func (v *Vinbero) WatchRedirectTargets() error {
 	if v.mapOps == nil {
 		return nil
 	}
-	fam, err := netlink.GenlFamilyGet(netdevFamily)
-	if err != nil {
-		v.logger.Warn("the netdev generic netlink family is missing: native XDP drops redirects to bridges, "+
-			"VLAN devices and other devices that take no XDP redirect", zap.Error(err))
-		return nil
-	}
-	group := uint32(0)
-	for _, g := range fam.Groups {
-		if g.Name == netdevGroupMgmt {
-			group = g.ID
-		}
-	}
-	if group == 0 {
-		return fmt.Errorf("watch redirect targets: the netdev family has no %q group", netdevGroupMgmt)
-	}
 	ns, err := netns.Get()
 	if err != nil {
 		return fmt.Errorf("watch redirect targets: %w", err)
 	}
 	w := &redirectWatch{
-		v: v, ns: ns, family: fam.ID, group: group,
+		v: v, ns: ns,
 		targets: newRedirectTargets(v.logger, v.mapOps.SetRedirectTCWord),
 		st:      netlinksub.New(v.logger, "redirect targets: netdev"),
 		done:    make(chan struct{}),
 	}
-	// The set is there before the start goes on to put this process's
-	// programs on the devices; the loop reads it again once subscribed.
-	if err := w.sweep(); err != nil {
-		v.logger.Warn("redirect targets: read the devices", zap.Error(err))
+	switch err := w.resolveFamily(); {
+	case errors.Is(err, unix.ENOENT):
+		_ = ns.Close()
+		v.logger.Warn("the netdev generic netlink family is missing: native XDP drops redirects to bridges, "+
+			"VLAN devices and other devices that take no XDP redirect", zap.Error(err))
+		return nil
+	case err != nil:
+		// The loop looks the family up again.
+		v.logger.Warn("redirect targets: look up the netdev family", zap.Error(err))
+	default:
+		// The set is there before the start goes on to put this
+		// process's programs on the devices; the loop reads it again
+		// once subscribed.
+		if err := w.sweep(); err != nil {
+			v.logger.Warn("redirect targets: read the devices", zap.Error(err))
+		}
 	}
 	stopped := make(chan struct{})
 	v.devMu.Lock()
@@ -210,8 +207,10 @@ func (v *Vinbero) WatchRedirectTargets() error {
 
 // redirectWatch is one WatchRedirectTargets loop.
 type redirectWatch struct {
-	v       *Vinbero
-	ns      netns.NsHandle
+	v  *Vinbero
+	ns netns.NsHandle
+	// family and group are the netdev family's ids; 0 until a lookup
+	// succeeds.
 	family  uint16
 	group   uint32
 	targets *redirectTargets
@@ -220,6 +219,22 @@ type redirectWatch struct {
 
 	mu   sync.Mutex
 	sock *nl.NetlinkSocket // the subscription; stop closes it
+}
+
+// resolveFamily looks up the netdev family and its mgmt group. ENOENT: the
+// kernel has no such family.
+func (w *redirectWatch) resolveFamily() error {
+	fam, err := netlink.GenlFamilyGet(netdevFamily)
+	if err != nil {
+		return err
+	}
+	for _, g := range fam.Groups {
+		if g.Name == netdevGroupMgmt {
+			w.family, w.group = fam.ID, g.ID
+			return nil
+		}
+	}
+	return fmt.Errorf("the netdev family has no %q group", netdevGroupMgmt)
 }
 
 func (w *redirectWatch) stop() {
@@ -242,7 +257,7 @@ func (w *redirectWatch) stopped() bool {
 
 func (w *redirectWatch) run() {
 	for {
-		err := w.subscribe()
+		err := w.connect()
 		if err == nil {
 			err = w.listen()
 		}
@@ -253,6 +268,24 @@ func (w *redirectWatch) run() {
 			return
 		}
 	}
+}
+
+// connect looks the family up when that has not succeeded yet, and
+// subscribes. When the subscription fails, it still reads the full set, so
+// the set does not depend on the notifications to be kept.
+func (w *redirectWatch) connect() error {
+	if w.family == 0 {
+		if err := w.resolveFamily(); err != nil {
+			return fmt.Errorf("look up the netdev family: %w", err)
+		}
+	}
+	err := w.subscribe()
+	if err != nil {
+		if serr := w.sweep(); serr != nil {
+			err = errors.Join(err, serr)
+		}
+	}
+	return err
 }
 
 // subscribe opens the subscription to the netdev family's notifications.
@@ -269,11 +302,6 @@ func (w *redirectWatch) subscribe() error {
 		s.Close()
 		return fmt.Errorf("netdev subscription buffer: %w", err)
 	}
-	tv := unix.NsecToTimeval(redirectTCSweepInterval.Nanoseconds())
-	if err := s.SetReceiveTimeout(&tv); err != nil {
-		s.Close()
-		return fmt.Errorf("netdev subscription timeout: %w", err)
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.stopped() {
@@ -285,8 +313,8 @@ func (w *redirectWatch) subscribe() error {
 }
 
 // listen reads the full set, then the notifications, reading the full set
-// again when none came for a sweep interval. It returns when the
-// subscription ends.
+// again every sweep interval, however many notifications come. It returns
+// when the subscription ends.
 func (w *redirectWatch) listen() error {
 	defer func() {
 		w.mu.Lock()
@@ -294,25 +322,49 @@ func (w *redirectWatch) listen() error {
 		w.sock = nil
 		w.mu.Unlock()
 	}()
-	if err := w.sweep(); err != nil {
+	s := w.sock
+	return w.loop(s.Receive, func(d time.Duration) error {
+		tv := unix.NsecToTimeval(d.Nanoseconds())
+		return s.SetReceiveTimeout(&tv)
+	}, w.sweep)
+}
+
+// redirectTCMinWait keeps a receive timeout above zero, which would be none.
+const redirectTCMinWait = time.Millisecond
+
+// loop runs listen with the socket's receive, its receive timeout and the
+// sweep. The sweep runs when its deadline is up, which a notification does
+// not move.
+func (w *redirectWatch) loop(
+	receive func() ([]syscall.NetlinkMessage, *unix.SockaddrNetlink, error),
+	setTimeout func(time.Duration) error,
+	sweep func() error,
+) error {
+	if err := sweep(); err != nil {
 		return err
 	}
 	w.st.Restored()
+	next := time.Now().Add(redirectTCSweepInterval)
 	for {
-		msgs, from, err := w.sock.Receive()
-		if errors.Is(err, unix.EAGAIN) {
-			if err := w.sweep(); err != nil {
-				return err
-			}
-			continue
+		if err := setTimeout(max(time.Until(next), redirectTCMinWait)); err != nil {
+			return fmt.Errorf("netdev subscription timeout: %w", err)
 		}
-		if err != nil {
+		msgs, from, err := receive()
+		switch {
+		case err == nil && from.Pid == 0:
+			w.apply(msgs)
+		case err == nil:
+			// sent by a process, not the kernel
+		case !errors.Is(err, unix.EAGAIN):
 			return fmt.Errorf("receive netdev notifications: %w", err)
 		}
-		if from.Pid != 0 {
-			continue // sent by a process, not the kernel
+		if time.Now().Before(next) {
+			continue
 		}
-		w.apply(msgs)
+		if err := sweep(); err != nil {
+			return err
+		}
+		next = time.Now().Add(redirectTCSweepInterval)
 	}
 }
 
@@ -339,14 +391,15 @@ func (w *redirectWatch) apply(msgs []syscall.NetlinkMessage) {
 	}
 }
 
-// sweep reads every device's xdp_features and makes them the set.
+// sweep reads every device's xdp_features and makes them the set. A failed
+// write is an error, so the watch tries again after its wait.
 func (w *redirectWatch) sweep() error {
 	devs, err := w.dump()
 	if err != nil {
 		return err
 	}
 	if err := w.targets.replace(devs); err != nil {
-		w.v.logger.Warn("redirect targets: write the set", zap.Error(err))
+		return fmt.Errorf("write the redirect targets: %w", err)
 	}
 	return nil
 }
@@ -357,8 +410,7 @@ func (w *redirectWatch) dump() (map[int]bool, error) {
 		return nil, fmt.Errorf("netdev dump socket: %w", err)
 	}
 	defer s.Close()
-	req := nl.NewNetlinkRequest(int(w.family), unix.NLM_F_DUMP)
-	req.AddData(&nl.Genlmsg{Command: netdevCmdDevGet, Version: 1})
+	req := netdevDumpRequest(w.family)
 	if err := s.Send(req); err != nil {
 		return nil, fmt.Errorf("netdev dump: %w", err)
 	}
@@ -375,26 +427,54 @@ func (w *redirectWatch) dump() (map[int]bool, error) {
 		if from.Pid != 0 {
 			continue
 		}
-		for _, m := range msgs {
-			if m.Header.Seq != req.Seq || m.Header.Pid != pid {
-				continue
-			}
-			switch m.Header.Type {
-			case unix.NLMSG_DONE:
-				return devs, nil
-			case unix.NLMSG_ERROR:
-				if len(m.Data) >= 4 {
-					if errno := int32(binary.NativeEndian.Uint32(m.Data)); errno != 0 {
-						return nil, fmt.Errorf("netdev dump: %w", syscall.Errno(-errno))
-					}
-				}
-				return devs, nil
-			}
-			d, err := parseNetdevMsg(m.Data)
-			if err != nil {
-				return nil, err
-			}
-			devs[d.ifindex] = needsTC(d.features)
+		done, err := parseNetdevDump(msgs, req.Seq, pid, devs)
+		if err != nil {
+			return nil, fmt.Errorf("netdev dump: %w", err)
+		}
+		if done {
+			return devs, nil
 		}
 	}
+}
+
+// netdevDumpRequest is the dump of every device of the netdev family. The
+// genl header is written out: nl.Genlmsg.Serialize returns 4 bytes from a
+// 2-byte struct, so its reserved field would be whatever lies next in
+// memory, and the family's strict validation refuses such a request
+// (EINVAL, "genlmsghdr.reserved field is not 0").
+func netdevDumpRequest(family uint16) *nl.NetlinkRequest {
+	req := nl.NewNetlinkRequest(int(family), unix.NLM_F_DUMP)
+	req.AddRawData([]byte{netdevCmdDevGet, 1, 0, 0})
+	return req
+}
+
+// parseNetdevDump adds the devices of one read of a dump (seq, pid) to devs,
+// and reports whether the dump ended. A dump that ends with an error, or
+// that the kernel marks as interrupted (a device changed while it ran, so
+// it may miss some), is an error: a partial set would clear the bits of the
+// devices it misses.
+func parseNetdevDump(msgs []syscall.NetlinkMessage, seq, pid uint32, devs map[int]bool) (bool, error) {
+	for _, m := range msgs {
+		if m.Header.Seq != seq || m.Header.Pid != pid {
+			continue
+		}
+		if m.Header.Flags&unix.NLM_F_DUMP_INTR != 0 {
+			return false, errors.New("interrupted")
+		}
+		switch m.Header.Type {
+		case unix.NLMSG_DONE, unix.NLMSG_ERROR:
+			if len(m.Data) >= 4 {
+				if errno := int32(binary.NativeEndian.Uint32(m.Data)); errno != 0 {
+					return false, syscall.Errno(-errno)
+				}
+			}
+			return true, nil
+		}
+		d, err := parseNetdevMsg(m.Data)
+		if err != nil {
+			return false, err
+		}
+		devs[d.ifindex] = needsTC(d.features)
+	}
+	return false, nil
 }
