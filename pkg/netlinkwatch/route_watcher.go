@@ -544,7 +544,7 @@ func (w *RouteWatcher) recheckRemoved() error {
 	var errs []error
 	for table, r := range removed {
 		reg := r.reg
-		reg.only, reg.order = r.prefixes, r.order
+		reg.mode, reg.only, reg.order = syncRecheck, r.prefixes, r.order
 		if err := w.syncOneTable(table, reg); err != nil {
 			errs = append(errs, err)
 			continue
@@ -676,6 +676,12 @@ const (
 	syncRemove     syncMode = iota // removals only
 	syncAddMissing                 // and adds of the prefixes not delivered as added
 	syncAddAll                     // and adds of every prefix
+	// syncRecheck is syncRemove for the prefixes of an RTM_DELROUTE (only),
+	// and adds of those the table still holds: they are delivered again as
+	// a route event that leaves the prefix in place, so a sink reviews what
+	// it advertises for them as for any other route event (the exporter
+	// asks a plugin for its SID again).
+	syncRecheck
 )
 
 // tableReg is a listing of one table: its registration (protocols and gen),
@@ -752,6 +758,12 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 		}
 	case syncAddMissing:
 		for _, p := range untracked {
+			if oifs, ok := latest[p]; ok {
+				w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
+			}
+		}
+	case syncRecheck:
+		for _, p := range r.order {
 			if oifs, ok := latest[p]; ok {
 				w.sendRouteAs(table, r.gen, p, true, mapKeys(oifs))
 			}

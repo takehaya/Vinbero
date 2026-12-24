@@ -215,9 +215,19 @@ func TestRemovedRouteIsRecheckedAgainstTheTable(t *testing.T) {
 					t.Fatalf("a removal was delivered before the table was read: %+v", sink.calls)
 				}
 			}
+			before := len(sink.calls)
 			err := w.recheckRemoved()
 			if (err != nil) != (tc.listErr != nil) {
 				t.Fatalf("recheckRemoved = %v, want the listing's error %v", err, tc.listErr)
+			}
+			// A prefix the table still holds is delivered again as added,
+			// as every route event was before, so the exporter reviews
+			// it (a plugin's SID); a failed read delivers nothing.
+			kept := sinkCall{table: 100, prefix: netip.MustParsePrefix("10.0.0.0/24"), added: true}
+			if got := sink.calls[before:]; !tc.removed && tc.listErr == nil && !slices.Equal(got, []sinkCall{kept}) {
+				t.Errorf("recheck delivered %+v, want the kept prefix again as added", got)
+			} else if tc.listErr != nil && len(got) != 0 {
+				t.Errorf("a failed recheck delivered %+v", got)
 			}
 			if !slices.Equal(families, tc.listings) {
 				t.Errorf("listed families %v, want %v", families, tc.listings)
