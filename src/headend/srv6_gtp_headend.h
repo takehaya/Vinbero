@@ -32,13 +32,13 @@ static __always_inline void gtp4_write_args(
 
 // ========== H.M.GTP4.D: GTP-U/IPv4 → SRv6 (RFC 9433) ==========
 //
-// Receives: [Eth][IPv4][UDP:2152][GTP-U(+ext)][Inner IP]
+// Receives: [Eth][VLAN tags?][IPv4][UDP:2152][GTP-U(+ext)][Inner IP]
 // Produces: [Eth][Outer IPv6][SRH(with Args.Mob.Session)][Inner IP]
 //
 // Uses a single bpf_xdp_adjust_head to replace outer headers:
 //   strip_len = IPv4 + UDP + GTP-U
 //   add_len   = IPv6 + SRH
-//   delta     = strip_len - add_len (positive = shrink, negative = grow)
+//   delta     = strip_len + VLAN tags - add_len (positive = shrink, negative = grow)
 // gtp4_d_build_srv6 performs the H.M.GTP4.D transform once the GTP-U header has
 // been parsed: strip IPv4+UDP+GTP-U, prepend outer IPv6+SRH from `entry`, and
 // (when patch_args != 0) write Args.Mob.Session into the last SID, and into
@@ -84,7 +84,10 @@ static __always_inline int gtp4_d_build_srv6(
     // Negative delta = retreat data pointer (grow headers).
     int srh_len = 8 + (16 * entry->num_segments);
     int add_len = (int)sizeof(struct ipv6hdr) + srh_len;
-    int delta = (int)strip_len - add_len;
+    // The VLAN tags in front of the L3 header go too, as H.Encaps reclaims
+    // them: the new outer header starts right after the Ethernet header, and
+    // its SRH ends where the inner packet starts.
+    int delta = (int)strip_len + (int)(l3_offset - ETH_HLEN) - add_len;
 
     __u32 teid = gtp_info->teid;
     __u8 qfi = gtp_info->qfi;
