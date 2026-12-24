@@ -17,13 +17,14 @@
 
 // ========== H.M.GTP6.D: GTP-U/IPv6 → SRv6 (RFC 9433) ==========
 //
-// Receives: [Eth][IPv6][UDP:2152][GTP-U(+ext)][Inner IP]
+// Receives: [Eth][VLAN tags?][IPv6][UDP:2152][GTP-U(+ext)][Inner IP]
 // Produces: [Eth][Outer IPv6][SRH(with Args.Mob.Session)][Inner IP]
 //
 // IPv6 counterpart of H.M.GTP4.D: a single bpf_xdp_adjust_head replaces the
-// outer GTP-U/IPv6 stack with SRv6.
+// outer GTP-U/IPv6 stack, and any VLAN tags, with SRv6.
 //   strip_len = IPv6 + UDP + GTP-U
 //   add_len   = IPv6 + SRH
+//   delta     = strip_len + VLAN tags - add_len
 // Unlike End.M.GTP6.D (a SID-triggered endpoint that strips GTP-U carried
 // *inside* an SRv6 packet), this is a headend that intercepts a raw GTP-U/IPv6
 // tunnel by its outer IPv6 destination.
@@ -66,7 +67,10 @@ static __always_inline int gtp6_d_build_srv6(
 
     int srh_len = 8 + (16 * entry->num_segments);
     int add_len = (int)sizeof(struct ipv6hdr) + srh_len;
-    int delta = (int)strip_len - add_len;
+    // The VLAN tags in front of the L3 header go too, as H.Encaps reclaims
+    // them: the new outer header starts right after the Ethernet header, and
+    // its SRH ends where the inner packet starts.
+    int delta = (int)strip_len + (int)(l3_offset - ETH_HLEN) - add_len;
 
     __u32 teid = gtp_info->teid;
     __u8 qfi = gtp_info->qfi;
