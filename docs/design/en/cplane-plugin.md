@@ -1849,7 +1849,8 @@ the function body can do: its bytes of code, with each load and store weighing 1
 moves only forward unless it branches back to the head of a loop, where wazero checks anyway, so no
 path does more than that before the next charge. Only when the counter goes below zero does the guest
 pass a check, an empty loop, and set the counter back to 2^19. Before a `memory.copy` or `memory.fill`
-whose length is a constant below 1 MiB the guest also charges that length, one for every 16 bytes.
+whose length is a constant below 1 MiB, written in at most three bytes, the guest also charges that
+length, one unit for every 16 bytes and one more.
 Before every other `memory.grow` and bulk memory or table instruction (`memory.init`, `memory.copy`,
 `memory.fill`, `table.init`, `table.copy`, `table.grow`, `table.fill`) the host puts a check. Between
 two checks the guest then does at most 2^19 units of work, plus the code of one function body once and

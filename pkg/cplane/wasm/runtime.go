@@ -27,7 +27,8 @@ type Limits struct {
 	// wazero has no fuel metering: the only way to stop a running guest is
 	// to cancel its context, which closes the module. wazero notices that at
 	// the head of a loop. The host charges a counter at the start of every
-	// function and after every call, and checks when it runs out, and
+	// function that does not start with a loop and after every call, and
+	// checks when it runs out, and
 	// checks before memory.grow and every bulk instruction whose length is
 	// not a small constant (terminationCheck), so code without loops is
 	// stopped too. A call that overruns therefore costs the instance, not just the

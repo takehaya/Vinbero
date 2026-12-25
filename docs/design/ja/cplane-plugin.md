@@ -1790,8 +1790,9 @@ code の byte 数で、load と store は 1 つにつき 16 を足します。�
 code は、loop の先頭 (wazero はそこで必ず検査します) へ戻る分岐のほかは前に
 しか進まないので、次の差し引きまでにそれより多くの処理をする道筋はありませ
 ん。counter が 0 を下回ったときだけ、guest は検査 (空の loop) を通り、
-counter を 2^19 に戻します。長さが 1 MiB 未満の定数である `memory.copy` と
-`memory.fill` の前では、その長さ (16 byte ごとに 1) も差し引きます。ほかの
+counter を 2^19 に戻します。長さが 1 MiB 未満で 3 byte 以内に書かれた定数で
+ある `memory.copy` と `memory.fill` の前では、その長さ (16 byte ごとに 1 と、
+さらに 1) も差し引きます。ほかの
 `memory.grow` と bulk memory や table の命令 (`memory.init`、`memory.copy`、
 `memory.fill`、`table.init`、`table.copy`、`table.grow`、`table.fill`) の前
 には host が検査を置きます。これで 2 つの検査の間に guest が行う処理は、

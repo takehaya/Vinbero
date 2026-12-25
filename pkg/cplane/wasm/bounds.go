@@ -165,7 +165,7 @@ func (s *moduleScan) boundSection(r *wasmReader, out []byte) ([]byte, error) {
 
 // addFuelItem reads a type, function or global section and appends to it
 // what the counter needs: the type and the function of refuel, and the
-// counter itself. A module without functions is left as it is.
+// counter itself. A module without functions gets only the type.
 func (s *moduleScan) addFuelItem(id byte, payload []byte) ([]byte, error) {
 	if err := s.checkSection(id, payload); err != nil {
 		return nil, fmt.Errorf("section %d: %w", id, err)

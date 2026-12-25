@@ -745,7 +745,8 @@ func TestCallBudgetStopsBulkInstructionsWithoutLoops(t *testing.T) {
 // checked, but a body of many such fills still stops at the budget: each is
 // charged before it runs. Charged only at the start of the body, the fills
 // would run to its end, 2.5 GiB of them over all of linear memory, before a
-// check.
+// check. (A check before every fill, as for lengths that are not constant,
+// stops it too, at a higher cost for short fills.)
 func TestCallBudgetStopsConstantLengthFills(t *testing.T) {
 	const pages = 1024 // 64 MiB, the default limit
 	// Fill 2^20-1 bytes, the longest length charged rather than checked,
@@ -986,6 +987,15 @@ func TestChargesAndChecksArePlaced(t *testing.T) {
 	// A body that starts with a loop is checked at its head and not
 	// charged at its start.
 	place("loop first", join(locals, check, plain, end), join(locals, check, plain, end))
+	// The encoding of a charge, written out by hand: global 0, fuel 200,
+	// refuel at function 1.
+	want := []byte{
+		opGlobalGet, 0, opI32Const, 0xc8, 0x01, opI32Sub, opGlobalSet, 0,
+		opGlobalGet, 0, opI32Const, 0, opI32LtS, opIf, blockTypeEmpty, opCall, 1, opEnd,
+	}
+	if got := charge(200); !bytes.Equal(got, want) {
+		t.Errorf("charge(200): got % x, want % x", got, want)
+	}
 	// A charge above FuelPerCheck takes the counter below zero whatever it
 	// holds, so it is written as FuelPerCheck+1.
 	if got, want := charge(FuelPerCheck+100), charge(FuelPerCheck+1); !bytes.Equal(got, want) {
