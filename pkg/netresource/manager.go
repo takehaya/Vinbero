@@ -101,8 +101,8 @@ func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager,
 // device or route is added. A port two records list is settled on one of
 // them next (settleSharedMembersLocked).
 //
-// The unreachable defaults a VRF is to get are saved as pending right
-// before its device is reconciled (PendingUnreachable). A start that fails
+// The unreachable defaults the VRFs are to get are saved as pending before
+// the VRF pass (PendingUnreachable, markBootPendingLocked). A start that fails
 // part way saves only the route ownership (persistRouteOwnership): the
 // records then list the routes the pass added and gave up, so that neither a
 // failed nor an interrupted start leaves a route Vinbero added to the
@@ -197,24 +197,35 @@ func (m *ResourceManager) reconcilePrepare() (empty bool, err error) {
 }
 
 // reconcileVrfsAndIRBs is the rest of Reconcile: the VRF devices, with
-// their unreachable defaults, and the IRBs. A VRF that is to get a route
-// it does not own has it saved as pending first, and its record saved
-// right after, so that the pending record covers only that VRF's add; each
-// save holds only the route ownership (persistRouteOwnership of before). It
-// takes m.mu, and lets it go for each save: nothing else runs during the
-// boot.
+// their unreachable defaults, and the IRBs. The routes the VRFs may add are
+// saved as pending first, in one save for the whole pass
+// (markBootPendingLocked) that holds only the route ownership
+// (persistRouteOwnership of before), so the start writes the state file
+// the same number of times whatever the number of VRFs. It takes m.mu, and
+// lets it go for the save: nothing else runs during the boot.
 func (m *ResourceManager) reconcileVrfsAndIRBs(before []byte) error {
-	for i := 0; ; i++ {
-		done, err := m.reconcileVrfAt(i, before)
-		if err != nil {
-			return err
-		}
-		if done {
-			break
+	m.mu.Lock()
+	marked := m.markBootPendingLocked()
+	m.mu.Unlock()
+	if marked {
+		if err := m.persistRouteOwnership(before); err != nil {
+			return fmt.Errorf("persist state before adding the unreachable defaults: %w", err)
 		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for i := range m.state.VRFs {
+		v := &m.state.VRFs[i]
+		// The l3mdev rule is not added here (false in reconcileVrfLocked):
+		// the config, read after this, may have changed the VRF's
+		// enable_l3mdev_rule. The VRF reconcile adds it once the setting is
+		// known (KeepL3mdevRule).
+		err := m.reconcileVrfLocked(v)
+		m.dropPendingLocked(v.Name, v.TableID) // the record lists what the pass added
+		if err != nil {
+			return m.reconcileFix("vrf "+v.Name, err)
+		}
+	}
 	m.openHeldTablesLocked()
 	for i := range m.state.IRBs {
 		irb := &m.state.IRBs[i]
@@ -223,41 +234,6 @@ func (m *ResourceManager) reconcileVrfsAndIRBs(before []byte) error {
 		}
 	}
 	return nil
-}
-
-// reconcileVrfAt reconciles the VRF record at i (reconcileVrfLocked); done
-// is set past the last one. What the VRF may add is pending, and saved,
-// while it runs.
-func (m *ResourceManager) reconcileVrfAt(i int, before []byte) (done bool, err error) {
-	m.mu.Lock()
-	if i >= len(m.state.VRFs) {
-		m.mu.Unlock()
-		return true, nil
-	}
-	v := m.state.VRFs[i]
-	marked := m.markPendingLocked(v.Name, v.TableID, m.pendingFamiliesLocked(v.Name, v.TableID, v.OptedOut()))
-	m.mu.Unlock()
-	if marked {
-		if err := m.persistRouteOwnership(before); err != nil {
-			return false, fmt.Errorf("persist state before adding the unreachable defaults of VRF %s: %w", v.Name, err)
-		}
-	}
-	m.mu.Lock()
-	// The l3mdev rule is not added here (false below): the config, read
-	// after this, may have changed the VRF's enable_l3mdev_rule. The VRF
-	// reconcile adds it once the setting is known (KeepL3mdevRule).
-	err = m.reconcileVrfLocked(&m.state.VRFs[i])
-	m.dropPendingLocked(v.Name, v.TableID) // the record lists what the pass added
-	m.mu.Unlock()
-	if err != nil {
-		return false, m.reconcileFix("vrf "+v.Name, err)
-	}
-	if marked {
-		if err := m.persistRouteOwnership(before); err != nil {
-			return false, fmt.Errorf("persist state after adding the unreachable defaults of VRF %s: %w", v.Name, err)
-		}
-	}
-	return false, nil
 }
 
 // dropRecordedPendingLocked drops what is pending for the VRFs that have a
@@ -294,7 +270,7 @@ func (m *ResourceManager) reconcileBridgeLocked(b *ManagedBridge) error {
 }
 
 // reconcileVrfLocked is reconcileBridgeLocked for a VRF record. It leaves the
-// l3mdev rule alone (see reconcileVrfAt). Callers hold m.mu.
+// l3mdev rule alone (see reconcileVrfsAndIRBs). Callers hold m.mu.
 func (m *ResourceManager) reconcileVrfLocked(v *ManagedVrf) error {
 	plan, err := planMembers(v.Members)
 	if err != nil {

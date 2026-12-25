@@ -1,11 +1,13 @@
 package netresource
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -588,5 +590,149 @@ func TestReconcileFailureSavesOnlyTheRouteOwnership(t *testing.T) {
 	}
 	if got, _ := m3.GetVrfByName("vrf-a"); got.Ifindex != uint32(vrfA.Attrs().Index) {
 		t.Errorf("vrf-a ifindex = %d, want the device's %d", got.Ifindex, vrfA.Attrs().Index)
+	}
+}
+
+// crashAtRouteAddTry is crashAtRouteAdd at the first add tried, whether it
+// adds the route or finds one there.
+func crashAtRouteAddTry(t *testing.T, path string) (restart func() *ResourceManager) {
+	t.Helper()
+	var onDisk []byte
+	tried := false
+	routeAdd = func(r *netlink.Route) error {
+		if !tried {
+			tried = true
+			data, rerr := os.ReadFile(path)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			onDisk = data
+		}
+		return netlink.RouteAdd(r)
+	}
+	t.Cleanup(func() { routeAdd = netlink.RouteAdd })
+	return func() *ResourceManager {
+		t.Helper()
+		routeAdd = netlink.RouteAdd
+		if !tried {
+			t.Fatal("no route add was tried")
+		}
+		if err := os.WriteFile(path, onDisk, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m, err := NewResourceManager(path, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Reconcile(); err != nil {
+			t.Fatalf("Reconcile after the crash: %v", err)
+		}
+		return m
+	}
+}
+
+// A start or a create that ends while it adopts a VRF whose table already
+// has the operator's unreachable defaults does not make them Vinbero's: a
+// route the table holds is not marked pending. The operator's routes stay
+// after the VRF is deleted, or after its device has gone.
+func TestCrashAtOperatorRoutesClaimsNothing(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addOperatorUnreachable(t, 100)
+	createVrfOrSkip(t, m, "vrf-op", 100, false)
+	wantOwns(t, m, "vrf-op", nil)
+
+	restart := crashAtRouteAddTry(t, m.statePath) // at vrf-op's adds
+	restartManager(t, m)
+	m = restart()
+	wantOwns(t, m, "vrf-op", nil)
+	if err := m.DeleteVrf("vrf-op"); err != nil {
+		t.Fatalf("DeleteVrf: %v", err)
+	}
+	wantUnreachable(t, 100, 1)
+
+	// The operator's device, port and routes, which a create was adopting.
+	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-dev"}, Table: 300}); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := netlink.LinkByName("vrf-dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetMaster(addTestDummy(t, "port-op"), dev); err != nil {
+		t.Fatal(err)
+	}
+	addOperatorUnreachable(t, 300)
+	restart = crashAtRouteAddTry(t, m.statePath)
+	createVrfOrSkip(t, m, "vrf-dev", 300, false)
+	m = restart()
+	if err := netlink.LinkDel(dev); err != nil {
+		t.Fatal(err)
+	}
+	restartManager(t, m)
+	wantUnreachable(t, 300, 1)
+}
+
+// A start writes the state file the same number of times whatever the
+// number of VRFs: once with what the VRFs may add pending, once at the end.
+func TestReconcileWritesStateTwice(t *testing.T) {
+	withTestNetns(t)
+	for _, n := range []int{2, 12} {
+		m := newTestManager(t)
+		for i := range n {
+			table := uint32(1000 + 100*n + i)
+			opted := i%2 == 0 // the start below adds its routes
+			if !opted {
+				addOperatorUnreachable(t, table)
+			}
+			createVrfOrSkip(t, m, fmt.Sprintf("w%d-%d", n, i), table, opted)
+		}
+		m2, err := NewResourceManager(m.statePath, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := map[string]bool{}
+		for i := range n {
+			cfg[fmt.Sprintf("w%d-%d", n, i)] = false
+		}
+		m2.SetConfigUnreachableDefault(cfg)
+		writes := 0
+		writeStateFile = func(p string, d []byte) error {
+			writes++
+			return writeFileAtomic(p, d)
+		}
+		t.Cleanup(func() { writeStateFile = writeFileAtomic })
+		err = m2.Reconcile()
+		writeStateFile = writeFileAtomic
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if writes != 2 {
+			t.Errorf("a start with %d VRFs wrote the state file %d times, want 2", n, writes)
+		}
+	}
+}
+
+// A failed create that added a route it had not marked pending, because the
+// table had one at the check, keeps the route it could not remove pending.
+func TestCreateVrfFailureKeepsUnmarkedRoutePending(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	listTableRoutesNoEncap = func(family int, table uint32) ([]netlink.Route, error) {
+		r := unreachableDefault(table, familyIPv4)
+		if family == netlink.FAMILY_V6 {
+			r = unreachableDefault(table, familyIPv6)
+		}
+		return []netlink.Route{*r}, nil // there at the check, gone before the add
+	}
+	t.Cleanup(func() { listTableRoutesNoEncap = netlinksub.ListTableRoutesNoEncap })
+	failRouteDel(t, 800)
+	if _, err := m.CreateVrf("vrf-u", 800, []string{"lo"}, nil, false); err == nil {
+		t.Fatal("CreateVrf with lo as a member: want an error")
+	}
+	listTableRoutesNoEncap = netlinksub.ListTableRoutesNoEncap
+	wantUnreachable(t, 800, 1)
+	if st, _ := os.ReadFile(m.statePath); !strings.Contains(string(st), `"vrf": "vrf-u"`) {
+		t.Fatalf("state = %s, want the routes left pending for vrf-u", st)
 	}
 }

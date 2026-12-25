@@ -150,27 +150,13 @@ var listTableRoutesNoEncap = netlinksub.ListTableRoutesNoEncap
 // table's IPv6 routes, once per removal: a removal comes with a delete, an
 // opt-out or a table held open, not with a route.
 func (m *ResourceManager) ipv6UnreachableAtMetric(table uint32) (bool, error) {
-	var routes []netlink.Route
-	var err error
-	for range dumpAttempts {
-		if routes, err = listTableRoutesNoEncap(netlink.FAMILY_V6, table); !errors.Is(err, netlink.ErrDumpInterrupted) {
-			break
-		}
-	}
-	switch {
-	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.EAFNOSUPPORT):
-		return false, nil // no such table, or no IPv6 on the host
-	case err != nil:
-		return false, fmt.Errorf("list the IPv6 routes of table %d: %w", table, err)
+	routes, err := defaultsAtMetric(table, netlink.FAMILY_V6)
+	if err != nil {
+		return false, err
 	}
 	for _, r := range routes {
-		if r.Priority != unreachableDefaultMetric || r.Protocol != unix.RTPROT_BOOT {
+		if r.Protocol != unix.RTPROT_BOOT {
 			continue
-		}
-		if r.Dst != nil {
-			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
-				continue
-			}
 		}
 		if r.Type == unix.RTN_UNREACHABLE {
 			return true, nil
@@ -180,6 +166,72 @@ func (m *ResourceManager) ipv6UnreachableAtMetric(table uint32) (bool, error) {
 		return false, nil
 	}
 	return false, nil
+}
+
+// defaultsAtMetric returns the default routes of family in table at the
+// unreachable default's metric, of any protocol and type. It reads that
+// family of the table's routes. No such table, or no such family on the
+// host, has none.
+func defaultsAtMetric(table uint32, family int) ([]netlink.Route, error) {
+	var routes []netlink.Route
+	var err error
+	for range dumpAttempts {
+		if routes, err = listTableRoutesNoEncap(family, table); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.EAFNOSUPPORT):
+		return nil, nil
+	case err != nil:
+		name := "IPv4"
+		if family == netlink.FAMILY_V6 {
+			name = "IPv6"
+		}
+		return nil, fmt.Errorf("list the %s routes of table %d: %w", name, table, err)
+	}
+	var out []netlink.Route
+	for _, r := range routes {
+		if r.Priority != unreachableDefaultMetric {
+			continue
+		}
+		if r.Dst != nil {
+			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// familiesTableLacks returns the families of families for which table holds
+// no default route at the unreachable default's metric (defaultsAtMetric).
+// The add of a family the table holds one for finds it there and does not
+// make it Vinbero's, so that family is not marked pending: after a crash the
+// next start would count the route there, the operator's, as Vinbero's. A
+// family whose routes cannot be read is returned, as a lacking one is, with
+// a warning. It reads each family of the table once.
+func (m *ResourceManager) familiesTableLacks(table uint32, families []string) []string {
+	var out []string
+	for _, f := range families {
+		family := netlink.FAMILY_V4
+		if f == familyIPv6 {
+			family = netlink.FAMILY_V6
+		}
+		routes, err := defaultsAtMetric(table, family)
+		// A route with a TOS does not meet the add, which has none.
+		routes = slices.DeleteFunc(routes, func(r netlink.Route) bool { return r.Tos != 0 })
+		if err != nil {
+			m.logger.Warn("cannot read a VRF table before adding its unreachable default; the route is recorded as pending, and if vinberod ends before the VRF's record is saved, the next start counts a route already there as Vinbero's",
+				zap.Uint32("table_id", table), zap.String("family", f), zap.Error(err))
+		}
+		if err == nil && len(routes) > 0 {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // listVrfDevices returns the kernel's VRF devices; tests replace it.

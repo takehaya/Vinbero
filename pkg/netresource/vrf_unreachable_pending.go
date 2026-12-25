@@ -57,6 +57,38 @@ func (m *ResourceManager) tableWantedOpen(table uint32) bool {
 	return wanted
 }
 
+// markBootPendingLocked records as pending what the VRF pass of the start
+// may add: for each VRF, the families its record does not own
+// (pendingFamiliesLocked) and its table lacks (familiesTableLacks), so that
+// one save before the pass covers every VRF of it and a crash in the pass
+// makes no route that was already there Vinbero's. Each family of a table
+// is read once, and only when a VRF on it is to add that family. It reports
+// whether it recorded anything. Callers hold m.mu.
+func (m *ResourceManager) markBootPendingLocked() bool {
+	type tableFamily struct {
+		table  uint32
+		family string
+	}
+	lacks := map[tableFamily]bool{}
+	marked := false
+	for _, v := range m.state.VRFs {
+		families := m.pendingFamiliesLocked(v.Name, v.TableID, v.OptedOut())
+		families = slices.DeleteFunc(families, func(f string) bool {
+			k := tableFamily{v.TableID, f}
+			lacking, read := lacks[k]
+			if !read {
+				lacking = len(m.familiesTableLacks(v.TableID, []string{f})) > 0
+				lacks[k] = lacking
+			}
+			return !lacking
+		})
+		if m.markPendingLocked(v.Name, v.TableID, families) {
+			marked = true
+		}
+	}
+	return marked
+}
+
 // markPendingLocked records that the VRF name may add families to table
 // and reports whether it recorded anything. Callers hold m.mu and save the
 // state before the add.
@@ -86,18 +118,23 @@ func (m *ResourceManager) dropPendingLocked(name string, table uint32) {
 	}
 }
 
-// markPending records, and saves, what CreateVrf is about to add. It
-// returns what was pending for the VRF on the table before (stale: a create
+// markPending records, and saves, what CreateVrf is about to add: the
+// families the VRF's record does not own and the table lacks
+// (familiesTableLacks). It returns what was pending for the VRF on the table before (stale: a create
 // of an earlier run whose routes the start could not remove) and whether it
 // recorded anything. A failed save is logged and the create goes on: the
 // state is then saved with the create's record, as before the write-ahead
 // record existed.
 func (m *ResourceManager) markPending(name string, table uint32, noUnreachableDefault bool) (stale []string, marked bool) {
+	m.mu.RLock()
+	families := m.pendingFamiliesLocked(name, table, noUnreachableDefault)
+	m.mu.RUnlock()
+	families = m.familiesTableLacks(table, families)
 	m.mu.Lock()
 	if i := m.pendingIndexLocked(name, table); i >= 0 {
 		stale = slices.Clone(m.state.UnreachablePending[i].Families)
 	}
-	marked = m.markPendingLocked(name, table, m.pendingFamiliesLocked(name, table, noUnreachableDefault))
+	marked = m.markPendingLocked(name, table, families)
 	var g uint64
 	if marked {
 		g = m.stageLocked()

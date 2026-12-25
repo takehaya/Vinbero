@@ -93,8 +93,10 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 		ifindex, added, err = m.createVrfNetlink(records, name, tableID, &plan, enableL3mdevRule, noUnreachableDefault)
 	}
 	if err != nil {
-		// added holds the routes the failed call could not remove again.
-		if marked {
+		// added holds the routes the failed call could not remove again;
+		// they may be there with nothing marked, when the table had the
+		// route at the check and lost it before the add.
+		if marked || len(added) > 0 {
 			if uerr := m.settlePending(name, tableID, mergeFamilies(stale, added)); uerr != nil {
 				err = errors.Join(err, fmt.Errorf("persist state after the failed create of VRF %s: %w", name, uerr))
 			}
