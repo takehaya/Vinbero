@@ -97,18 +97,19 @@ func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, holdState) {
 	}
 	var fresh []int
 	state := holdHeld
+	fam := routeFamily(r)
 	w.pendingMu.Lock()
 	for _, l := range links {
 		lost, ok := w.carrierLost[l]
 		if !ok {
-			lost, ok = w.marksSeen[l]
+			lost, ok = w.marksSeen[linkFamily{l, fam}]
 		}
 		if !ok && w.settleDelay > 0 {
 			if w.marksSeen == nil {
-				w.marksSeen = make(map[int]time.Time)
+				w.marksSeen = make(map[linkFamily]time.Time)
 			}
 			lost = time.Now()
-			w.marksSeen[l] = lost
+			w.marksSeen[linkFamily{l, fam}] = lost
 			w.marksSeenN.Store(int64(len(w.marksSeen)))
 			fresh = append(fresh, l)
 		}
@@ -215,17 +216,19 @@ func (w *RouteWatcher) linksWithoutCarrier() map[int]struct{} {
 	for l := range w.carrierLost {
 		down[l] = struct{}{}
 	}
-	for l := range w.marksSeen {
-		down[l] = struct{}{}
+	for k := range w.marksSeen {
+		down[k.link] = struct{}{}
 	}
 	return down
 }
 
-// noteLive forgets the marks seen (marksSeen) on the links of the next hops
-// of r that are not down: those links have carrier. It takes the lock only
-// while marks are noted.
+// noteLive forgets the marks seen (marksSeen) in r's family on the links
+// of the next hops of r that are not down: those links have carrier for
+// that family. Only a unicast route counts: the kernel never marks a local
+// route, and IPv6 marks the routes of a link that is not oper up (dormant)
+// while IPv4 does not. It takes the lock only while marks are noted.
 func (w *RouteWatcher) noteLive(r *netlink.Route) {
-	if w.marksSeenN.Load() == 0 {
+	if w.marksSeenN.Load() == 0 || r.Type != unix.RTN_UNICAST {
 		return
 	}
 	live := make([]int, 0, 1+len(r.MultiPath))
@@ -237,11 +240,33 @@ func (w *RouteWatcher) noteLive(r *netlink.Route) {
 			live = append(live, nh.LinkIndex)
 		}
 	}
+	fam := routeFamily(r)
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
 	for _, l := range live {
-		delete(w.marksSeen, l)
+		delete(w.marksSeen, linkFamily{l, fam})
 	}
+	w.marksSeenN.Store(int64(len(w.marksSeen)))
+}
+
+// linkFamily is a link and an address family (unix.AF_INET or AF_INET6).
+type linkFamily struct {
+	link, family int
+}
+
+// routeFamily returns the address family of r's destination.
+func routeFamily(r *netlink.Route) int {
+	if r.Dst != nil && r.Dst.IP.To4() != nil {
+		return unix.AF_INET
+	}
+	return unix.AF_INET6
+}
+
+// forgetMarksLocked forgets the marks seen on link in both families. The
+// caller holds w.pendingMu.
+func (w *RouteWatcher) forgetMarksLocked(link int) {
+	delete(w.marksSeen, linkFamily{link, unix.AF_INET})
+	delete(w.marksSeen, linkFamily{link, unix.AF_INET6})
 	w.marksSeenN.Store(int64(len(w.marksSeen)))
 }
 
@@ -342,8 +367,7 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 	defer w.pendingMu.Unlock()
 	_, wasUp := w.carrierUpAt[ifindex]
 	delete(w.carrierUpAt, ifindex)
-	delete(w.marksSeen, ifindex)
-	w.marksSeenN.Store(int64(len(w.marksSeen)))
+	w.forgetMarksLocked(ifindex)
 	if w.settleDelay <= 0 {
 		return
 	}
@@ -366,8 +390,7 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 func (w *RouteWatcher) kickCarrierUp(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
-	delete(w.marksSeen, ifindex)
-	w.marksSeenN.Store(int64(len(w.marksSeen)))
+	w.forgetMarksLocked(ifindex)
 	w.carrierUpSeq++
 	if w.carrierUpAt == nil {
 		w.carrierUpAt = make(map[int]uint64)
@@ -433,8 +456,7 @@ func (w *RouteWatcher) forgetLink(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
 	delete(w.carrierUpAt, ifindex)
-	delete(w.marksSeen, ifindex)
-	w.marksSeenN.Store(int64(len(w.marksSeen)))
+	w.forgetMarksLocked(ifindex)
 	w.pendingMu.Unlock()
 	w.mu.Lock()
 	w.held.dropLink(ifindex)

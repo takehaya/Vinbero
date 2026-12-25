@@ -121,10 +121,11 @@ type RouteWatcher struct {
 	// value at that start. Guarded by pendingMu.
 	carrierUpSeq, carrierUpAll uint64
 	carrierUpAt                map[int]uint64
-	// marksSeen holds when routes through each link with no event of a loss
-	// of carrier were first found marked down (heldBack), until the link's
-	// next event. Guarded by pendingMu.
-	marksSeen map[int]time.Time
+	// marksSeen holds when routes of each family through each link with no
+	// event of a loss of carrier were first found marked down (heldBack),
+	// until the link's next event or a live next hop (noteLive). Guarded by
+	// pendingMu.
+	marksSeen map[linkFamily]time.Time
 	// marksSeenN is len(marksSeen), read without the lock (noteLive).
 	marksSeenN atomic.Int64
 	// settleDelay is the wait before the second prune of an event, and
