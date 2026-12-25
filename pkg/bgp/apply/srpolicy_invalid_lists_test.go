@@ -55,4 +55,13 @@ func TestSRPolicyTable_CandidateWithOnlyInvalidListsIsListedAndLoggedOnce(t *tes
 	if n := logs.FilterMessage(msg).Len(); n != 2 {
 		t.Errorf("refusal logged %d times after it changed, want 2", n)
 	}
+
+	// A path meant for other headends only is not logged.
+	other := bgpCand(3, 300)
+	other.InvalidSegmentLists = refused
+	other.NotForThisHeadend = true
+	tbl.apply(policy(100, ep.String(), other), testSource, false)
+	if n := logs.FilterMessage(msg).Len(); n != 2 {
+		t.Errorf("refusal logged %d times after a path for another headend, want still 2", n)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -227,8 +228,8 @@ func originAS(p *apiutil.Path) uint32 {
 // it: the other lists are independent statements about how to reach the same
 // endpoint, and the candidate path stays usable with them. A candidate whose
 // lists are ALL invalid has no valid list and so is invalid itself, and the
-// next candidate by preference is taken. A path with no SR Policy tunnel
-// counts as one invalid entry of Index 0.
+// next candidate by preference is taken. A path with no SR Policy tunnel, or
+// with a tunnel of no Segment List, counts as one invalid entry of Index 0.
 func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bgp.WeightedSegmentList, []bgp.InvalidSegmentList) {
 	preference := uint32(bgp.SRPolicyDefaultPreference)
 	tlvs, ok := findSRPolicyTunnel(attrs)
@@ -319,8 +320,18 @@ func decodeSegment(seg gobgppkt.TunnelEncapSubTLVInterface) (netip.Addr, bgp.SRP
 	case *gobgppkt.SegmentTypeA:
 		return netip.Addr{}, bgp.SRPolicySegmentMeta{}, "is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry"
 	default:
-		return netip.Addr{}, bgp.SRPolicySegmentMeta{}, fmt.Sprintf("is of a segment type (%T) that names no SRv6 SID Vinbero can use", seg)
+		return netip.Addr{}, bgp.SRPolicySegmentMeta{}, fmt.Sprintf("is of segment type %s, which names no SRv6 SID Vinbero can use", segmentTypeCode(seg))
 	}
+}
+
+// segmentTypeCode returns the type code a segment has on the wire, or "?"
+// when it cannot be encoded.
+func segmentTypeCode(seg gobgppkt.TunnelEncapSubTLVInterface) string {
+	b, err := seg.Serialize()
+	if err != nil || len(b) == 0 {
+		return "?"
+	}
+	return strconv.Itoa(int(b[0]))
 }
 
 func decodeSegmentTypeBMeta(b *gobgppkt.SegmentTypeB) bgp.SRPolicySegmentMeta {

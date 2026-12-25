@@ -112,7 +112,7 @@ type CandidatePath struct {
 type InvalidSegmentList struct {
 	// Index is the position of the list among the Segment List sub-TLVs of
 	// the path, from 1. 0 stands for the path as a whole: it carries no SR
-	// Policy tunnel to take lists from.
+	// Policy tunnel, or a tunnel with no Segment List.
 	Index  int
 	Reason string
 }

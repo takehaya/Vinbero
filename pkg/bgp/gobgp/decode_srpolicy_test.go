@@ -115,8 +115,11 @@ func TestDecodeSRPolicy_UnusableSegmentInvalidatesItsList(t *testing.T) {
 	}
 }
 
-// unknownSegment stands for a segment type the decoder does not know.
+// unknownSegment stands for a segment type the decoder does not know, here
+// Type I (14).
 type unknownSegment struct{ gobgppkt.SegmentTypeA }
+
+func (u *unknownSegment) Serialize() ([]byte, error) { return []byte{14, 0}, nil }
 
 // The candidate path goes on with its other lists, the first valid one
 // leading; each refused list is recorded by its position with why.
@@ -142,7 +145,7 @@ func TestDecodeSRPolicy_InvalidListsAreRefusedAndTheRestKept(t *testing.T) {
 	want := []bgp.InvalidSegmentList{
 		{Index: 1, Reason: "segment 2 is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry"},
 		{Index: 2, Reason: "its weight is 0"},
-		{Index: 4, Reason: "segment 2 is of a segment type (*gobgp.unknownSegment) that names no SRv6 SID Vinbero can use"},
+		{Index: 4, Reason: "segment 2 is of segment type 14, which names no SRv6 SID Vinbero can use"},
 		{Index: 5, Reason: "it carries no segment"},
 	}
 	if !slices.Equal(cp.InvalidSegmentLists, want) {
