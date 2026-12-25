@@ -1093,8 +1093,8 @@ func TestHandoverHeldAcrossARestart(t *testing.T) {
 	if _, ok := f.maps.entryFor(before.dispatchPrefix()); !ok || !f.set.HoldsDraining(ownerA) {
 		t.Fatal("a held SID went after a restart while its name had no installed SID")
 	}
-	if err := f.set.adoptRestoredDrains(ownerA); err != nil {
-		t.Fatal(err)
+	if failed, err := f.set.adoptRestoredDrains(ownerA); err != nil || failed != nil {
+		t.Fatal(failed, err)
 	}
 	if sid, _, ok := f.set.DecapSID(ownerA, "tenant-a"); !ok || sid != before.SID {
 		t.Fatalf("DecapSID = %s %v after the restart, want the held SID", sid, ok)
@@ -1294,8 +1294,8 @@ func TestDrainWithoutRoutesWaitsForTheDeadline(t *testing.T) {
 	f.apply([]LocalSID{decapSelf("main", 33)})
 	f.apply([]LocalSID{decapSelf("second", 33)})
 	f.restart()
-	if err := f.set.adoptRestoredDrains(ownerA); err != nil {
-		t.Fatal(err)
+	if failed, err := f.set.adoptRestoredDrains(ownerA); err != nil || failed != nil {
+		t.Fatal(failed, err)
 	}
 	f.set.MarkRoutesReplayed(ownerA)
 	if err := f.set.DrainWithoutRoutes(ownerA, f.clock); err != nil {

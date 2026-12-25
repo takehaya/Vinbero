@@ -4736,6 +4736,14 @@ func (m *MapOperations) GetSharedReadOnlyMaps() map[string]*ebpf.Map {
 		// BPF_F_RDONLY_PROG, so the kernel refuses a plugin write structurally,
 		// not only the validator.
 		"plugin_endt_vrf_map": m.objs.PluginEndtVrfMap,
+		// Written only by the control plane (SR Policy applier and RPC); a
+		// headend reads the transport SIDs of a headend_entry's policy_id
+		// here, and a miss means "bare service SID", so a plugin must see
+		// the live map, not an empty copy. Its definition in the data plane
+		// has no BPF_F_RDONLY_PROG yet, so only the validator stops a plugin
+		// write: it refuses every write it finds to an integrity map, but it
+		// cannot follow every pointer (plugin-sdk.md, "known gap").
+		"sr_policy_map": m.objs.SrPolicyMap,
 	}
 }
 
@@ -4800,6 +4808,7 @@ func SharedReadOnlyMapNames() []string {
 		"ecmp_live_map",
 		"service_ingress_map",
 		"plugin_endt_vrf_map",
+		"sr_policy_map",
 	}
 }
 
