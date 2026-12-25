@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -65,10 +66,15 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	if err := lw.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	<-lw.Listed()
+	select {
+	case <-lw.Listed():
+	case <-time.After(10 * time.Second):
+		t.Fatal("no listing at start")
+	}
 	lw.Stop()
 	for _, cidr := range kept {
-		if !slices.Contains(listing.get(), sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: true}) {
+		prefix := netip.MustParsePrefix(cidr)
+		if !slices.Contains(listing.get(), sinkCall{table: 100, prefix: prefix, added: true}) || !lw.Holds(100, prefix) {
 			t.Errorf("listing at start left out %s", cidr)
 		}
 	}
