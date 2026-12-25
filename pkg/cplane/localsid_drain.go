@@ -492,38 +492,47 @@ func (l *LocalSIDSet) HoldsDraining(owner bpf.OwnerTag) bool {
 // restart, each draining SID restored from the inventory against its own
 // record: one pinned as recorded keeps serving its routes and gets its grant
 // back; one whose entry differs is removed (only an entry of this owner).
-func (l *LocalSIDSet) adoptRestoredDrains(owner bpf.OwnerTag) error {
+// A drain that fails keeps its record, as restored, and the others are
+// still confirmed: failed joins their errors. err is a write-back that
+// failed (catchUp), after which nothing may act.
+func (l *LocalSIDSet) adoptRestoredDrains(owner bpf.OwnerTag) (failed, err error) {
 	for _, got := range l.drainsOf(owner) {
 		if !got.fromInventory || got.drain.phase == drainRemoving {
 			continue
 		}
 		if err := l.catchUp(); err != nil {
-			return err
+			return failed, err
 		}
-		ok, auxIndex, err := l.pinnedDrain(owner, got)
-		if err != nil {
-			return fmt.Errorf("local sid %q: read the draining entry an earlier run installed: %w", got.Name, err)
+		if err := l.adoptRestoredDrain(owner, got); err != nil {
+			failed = errors.Join(failed, err)
 		}
-		if !ok {
-			// Keep the reservation until PeerRoutesHeldUntil passes so peers
-			// holding stale graceful-restart routes cannot collide with a new
-			// SID allocated at the same address.
-			if l.now().Before(l.peerRoutesHeldUntil) {
-				continue
-			}
-			if err := l.forceDrain(owner, got); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := l.grantAdopted(got.declaration(), auxIndex); err != nil {
-			return err
-		}
-		l.updateDrain(owner, got.Name, got.generation, func(d *AllocatedSID) {
-			d.auxIndex = auxIndex
-			d.stranded, d.recoverOwnerless, d.fromInventory = false, false, false
-		})
 	}
+	return failed, nil
+}
+
+// adoptRestoredDrain confirms one draining SID restored from the inventory
+// (adoptRestoredDrains).
+func (l *LocalSIDSet) adoptRestoredDrain(owner bpf.OwnerTag, got AllocatedSID) error {
+	ok, auxIndex, err := l.pinnedDrain(owner, got)
+	if err != nil {
+		return fmt.Errorf("local sid %q: read the draining entry an earlier run installed: %w", got.Name, err)
+	}
+	if !ok {
+		// Keep the reservation until PeerRoutesHeldUntil passes so peers
+		// holding stale graceful-restart routes cannot collide with a new
+		// SID allocated at the same address.
+		if l.now().Before(l.peerRoutesHeldUntil) {
+			return nil
+		}
+		return l.forceDrain(owner, got)
+	}
+	if err := l.grantAdopted(got.declaration(), auxIndex); err != nil {
+		return err
+	}
+	l.updateDrain(owner, got.Name, got.generation, func(d *AllocatedSID) {
+		d.auxIndex = auxIndex
+		d.stranded, d.recoverOwnerless, d.fromInventory = false, false, false
+	})
 	return nil
 }
 

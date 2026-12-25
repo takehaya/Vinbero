@@ -301,10 +301,17 @@ func (l *LocalSIDSet) clearForInstall(owner bpf.OwnerTag, want LocalSID, got All
 	return l.removePersistentEntry(owner, got)
 }
 
+// applyPersistent applies one declaration to the persistent set. A failure
+// refuses the declaration, but does not stop the restored SIDs it declares
+// unchanged from being adopted: once a drain, a removal or a name fails,
+// each later name only takes back what an earlier run installed for it
+// (adoptUnchanged), so one SID that cannot be applied leaves no other
+// without its grant. The error of every failure is returned.
 func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {
 	var res ApplyResult
-	if err := l.adoptRestoredDrains(owner); err != nil {
-		return nil, res, err
+	failed, err := l.adoptRestoredDrains(owner)
+	if err != nil {
+		return nil, res, errors.Join(failed, err)
 	}
 	l.mu.Lock()
 	var stale []AllocatedSID
@@ -316,17 +323,29 @@ func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]Loca
 	l.mu.Unlock()
 	sort.Slice(stale, func(i, j int) bool { return stale[i].Name < stale[j].Name })
 	for _, got := range stale {
+		// A write that failed for an earlier removal stops the rest.
+		if err := l.catchUp(); err != nil {
+			return nil, res, errors.Join(failed, err)
+		}
 		if err := l.removePersistent(owner, got); err != nil {
-			return nil, res, err
+			failed = errors.Join(failed, err)
+			continue
 		}
 		res.Pruned++
 	}
 	sort.Strings(names)
 	out := make([]AllocatedSID, 0, len(names))
 	for _, name := range names {
+		if failed != nil {
+			if err := l.adoptUnchanged(owner, name, byName[name]); err != nil {
+				failed = errors.Join(failed, err)
+			}
+			continue
+		}
 		installed, updated, err := l.applyPersistentEntry(owner, name, byName[name])
 		if err != nil {
-			return nil, res, err
+			failed = err
+			continue
 		}
 		out = append(out, installed)
 		if updated {
@@ -335,7 +354,34 @@ func (l *LocalSIDSet) applyPersistent(owner bpf.OwnerTag, byName map[string]Loca
 			res.Created++
 		}
 	}
+	if failed != nil {
+		return nil, res, failed
+	}
 	return out, res, nil
+}
+
+// adoptUnchanged adopts name's SID restored from the inventory when want
+// declares exactly what it records and its pinned entry is as recorded
+// (adoptPinned): the entry keeps serving and gets its grant back. Anything
+// else -- a changed declaration, a SID confirmed in this run, an entry that
+// differs -- is left as it is for the next declaration.
+func (l *LocalSIDSet) adoptUnchanged(owner bpf.OwnerTag, name string, want LocalSID) error {
+	l.mu.Lock()
+	got, held := l.live[owner][name]
+	l.mu.Unlock()
+	if !held || !got.fromInventory || !got.sameDeclaration(want) || l.persistentAlloc == nil {
+		return nil
+	}
+	if err := l.catchUp(); err != nil {
+		return err
+	}
+	sid, reservation, err := l.reserveSID(owner, got.reservation.Key, want, got.generation)
+	if err != nil {
+		return fmt.Errorf("local sid %q: reserve: %w", name, err)
+	}
+	prefixLen, st := layoutFromLocator(reservation.Locator, want.ArgumentLen)
+	_, _, err = l.adoptPinned(owner, got, want, sid, prefixLen, st)
+	return err
 }
 
 // The daemon supplies an exact lookup; embedders implementing only the
