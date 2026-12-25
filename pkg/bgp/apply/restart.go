@@ -120,7 +120,8 @@ func canonicalPrefix(s string) string {
 // retainEarlierRun records the VPN triggers, EVPN state, MUP state, and kernel
 // routes an earlier run left. It runs from NewApplier, before any route
 // arrives. What it cannot list is left in place and logged: the sweep does not
-// remove what it does not know of.
+// remove what it does not know of. The MUP maps are the exception: the
+// tracked pass lists them again (retainedMUPState.unlisted).
 func (a *Applier) retainEarlierRun(dp dataPlane) {
 	if inv, ok := dp.(retainedInventory); ok {
 		a.inventoryRetainedVPNTriggers(inv)
@@ -223,10 +224,14 @@ func (a *Applier) removeListedUnicast(routes []fib.Route) int {
 type RetainedSweep struct {
 	Triggers, Groups, Unicast      int
 	EVPNFDB, EVPNPeers, EVPNGroups int
-	SRPolicies                     int
-	MUPDownlinks, MUPUplinks       int
-	SVINeighbors                   int
-	Failed                         int
+	// EVPNSegments counts the Ethernet Segments whose DF and members were
+	// kept as the earlier run left them until this sweep (KeepEarlierDF):
+	// no End-of-RIB for EVPN ended their hold before.
+	EVPNSegments             int
+	SRPolicies               int
+	MUPDownlinks, MUPUplinks int
+	SVINeighbors             int
+	Failed                   int
 }
 
 // SweepRetained removes the forwarding state the earlier run left that this
@@ -235,7 +240,8 @@ type RetainedSweep struct {
 //  2. Unreferenced SR Policies (held back if any retained VPN trigger or group
 //     could not yet be removed).
 //  3. EVPN SVI permanent learned neighbors -> FDB -> 3-range bd_peer +
-//     dangling learned FDB -> EVPN ECMP groups.
+//     dangling learned FDB -> EVPN ECMP groups, then the end of the
+//     Ethernet Segments' kept DF and members (KeepEarlierDF).
 //  4. MUP T1ST downlinks -> MUP T2ST uplinks -> unused retained MUP gates.
 //  5. Kernel unicast FIB routes.
 //
@@ -285,6 +291,9 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	evpnLeft := out.Failed > evpnFailedBefore || waiting > 0
 	a.flushTrackedFailure(&evpnLeft)
 	a.evpnMu.Unlock()
+	// After the RT4s the End-of-RIB markers ended were applied; a no-op
+	// when an End-of-RIB for EVPN ended the hold already.
+	out.EVPNSegments = a.releaseEarlierDF()
 
 	a.mupMu.Lock()
 	a.sweepRetainedMUPLocked(&out, &errs)

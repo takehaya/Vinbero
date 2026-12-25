@@ -214,13 +214,13 @@ func TestTCBumProgramLoaded(t *testing.T) {
 //   - XDP writes correct BUM metadata marker+vlan_id (TestXDPBumMetaWrite)
 
 // runTCEncapCopy runs the tc path's encapsulation of one BUM copy (the
-// clone tc_dispatch_bum_clones sends back to the AC with the peer in cb[])
-// and returns the output packet. The test run returns the packet as the
+// clone tc_dispatch_bum_clones sends back to the AC, lo here, without a copy
+// device, with the peer in cb[]) and returns the output packet. The test run returns the packet as the
 // program left it, so the outer headers are there whether the outer lookup
 // redirects the copy or drops it.
 func (h *tcTestHelper) runTCEncapCopy(pkt []byte, bdID, index uint16, vlanID uint32) []byte {
 	h.t.Helper()
-	ctx := skBuffCtx{Ifindex: 1, Cb: [5]uint32{vnbuMarker, uint32(bdID), uint32(index), vlanID}}
+	ctx := skBuffCtx{Ifindex: 1, Cb: [5]uint32{tcCopyMarker, uint32(bdID), uint32(index), vlanID, 1}}
 	opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1600), Context: ctx, ContextOut: &skBuffCtx{}, Repeat: 1}
 	if _, err := h.objs.VinberoTcIngress.Run(&opts); err != nil {
 		h.t.Fatalf("tc test run: %v", err)
@@ -259,6 +259,11 @@ func TestTCBumCopySRHSegmentsLeft(t *testing.T) {
 			peer := &HeadendEntry{Mode: tt.mode, NumSegments: n, SrcAddr: src, Segments: segs}
 			if err := h.mapOps.CreateBdPeer(bdID, 0, peer, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
 				t.Fatalf("CreateBdPeer: %v", err)
+			}
+			// The copy is back on its source AC, lo's untagged circuit.
+			ac := &HeadendEntry{Mode: l2, NumSegments: n, SrcAddr: src, Segments: segs, BdId: bdID}
+			if err := h.mapOps.CreateHeadendL2(1, 0, ac, [ESILen]byte{}); err != nil {
+				t.Fatalf("CreateHeadendL2: %v", err)
 			}
 
 			pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1").To4(), net.ParseIP("10.97.0.1").To4())
