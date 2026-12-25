@@ -172,65 +172,60 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 	}
 }
 
-// A headend with ten full-length segments, the largest one a plugin
-// declares, fits the bytes the limit allows each entry.
-func TestChunkCostOfTheLargestHeadendFitsItsShare(t *testing.T) {
+// Every entry as large as the host takes, of each kind, costs at most
+// twice its wire bytes and transactionEntryBytes more. So a declaration
+// within the earlier limit on its wire bytes is within the limit on its
+// cost (byteLimit), and nothing that limit took is refused now.
+func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 	seg := strings.Repeat("ffff:", 7) + "ffff"
-	e := &v1.PluginHeadendEntry{TriggerPrefix: "2001:db8:ffff:ffff:ffff:ffff:ffff:0/112", SrcAddr: seg, Vrf: strings.Repeat("v", 15), Mode: 31}
+	headend := &v1.PluginHeadendEntry{TriggerPrefix: "2001:db8:ffff:ffff:ffff:ffff:ffff:0/112", SrcAddr: seg, Vrf: strings.Repeat("v", 15), Mode: 31}
 	for range 10 {
-		e.Segments = append(e.Segments, seg)
+		headend.Segments = append(headend.Segments, seg)
 	}
-	one := marshal(t, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{e}})
-	two := marshal(t, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{e, e}})
-	c1, err := chunkCost(one)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c2, err := chunkCost(two)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("one entry: %d wire bytes, costs %d", len(two)-len(one), c2-c1)
-	if c2-c1 > transactionEntryBytes {
-		t.Fatalf("the entry costs %d, above the %d bytes an entry may take", c2-c1, transactionEntryBytes)
-	}
-	f := &v1.PluginForwardingHeadend{Context: strings.Repeat("c", 32), Entry: e}
-	one = marshal(t, &v1.PluginApplyChunk{ForwardingHeadends: []*v1.PluginForwardingHeadend{f}})
-	two = marshal(t, &v1.PluginApplyChunk{ForwardingHeadends: []*v1.PluginForwardingHeadend{f, f}})
-	if c1, err = chunkCost(one); err != nil {
-		t.Fatal(err)
-	}
-	if c2, err = chunkCost(two); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("one forwarding headend: costs %d", c2-c1)
-	if c2-c1 > transactionEntryBytes {
-		t.Fatalf("the forwarding headend costs %d, above the %d bytes an entry may take", c2-c1, transactionEntryBytes)
-	}
-}
-
-// The largest advertised route the host takes fits the bytes the limit
-// allows each advertisement.
-func TestChunkCostOfTheLargestAdvertisementFitsItsShare(t *testing.T) {
-	r := &v1.PluginAdvertisedRoute{Family: "vpnv6", Prefix: "2001:db8:1:2:3:4:5:0/112", Srv6Sid: "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+	route := &v1.PluginAdvertisedRoute{Family: "vpnv6", Prefix: "2001:db8:1:2:3:4:5:0/112", Srv6Sid: seg,
 		NextHop: "2001:db8::1", Vrf: strings.Repeat("v", 15), EndpointBehavior: 0xffff}
+	small := proto.Clone(route).(*v1.PluginAdvertisedRoute)
 	for i := range bgp.MaxLargeCommunities {
-		r.LargeCommunities = append(r.LargeCommunities, &v1.PluginLargeCommunity{GlobalAdmin: 4200000000, LocalData1: uint32(i) + 4200000000, LocalData2: 4200000000})
+		lc := &v1.PluginLargeCommunity{GlobalAdmin: 1, LocalData1: uint32(i), LocalData2: 1}
+		route.LargeCommunities = append(route.LargeCommunities, lc)
+		small.LargeCommunities = append(small.LargeCommunities, lc)
 	}
 	for i := range bgp.MaxPrefixSIDSubSubTLVs {
-		r.PrefixSidSubSubTlvs = append(r.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: make([]byte, bgp.MaxPrefixSIDSubSubTLVValueBytes)})
+		route.PrefixSidSubSubTlvs = append(route.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: make([]byte, bgp.MaxPrefixSIDSubSubTLVValueBytes)})
 	}
-	c1, err := chunkCost(marshal(t, &v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{r}}))
-	if err != nil {
-		t.Fatal(err)
+	group := &v1.PluginGroupReplace{Key: strings.Repeat("k", maxGroupKeyBytes), Context: "ctx", Headends: []*v1.PluginHeadendEntry{headend}}
+	sparse := &v1.PluginGroupReplace{Key: "10.0.0.0/24", Context: "ctx", Headends: []*v1.PluginHeadendEntry{{TriggerPrefix: "10.0.0.0/24", Segments: []string{"2001:db8::1"}}}}
+	for i := range maxGroupSources {
+		group.Sources = append(group.Sources, uint64(i)<<52|1)
+		sparse.Sources = append(sparse.Sources, uint64(i)<<52|1)
 	}
-	c2, err := chunkCost(marshal(t, &v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{r, r}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("the route costs %d", c2-c1)
-	if c2-c1 > advertiseEntryBytes {
-		t.Fatalf("the route costs %d, above the %d bytes an advertisement may take", c2-c1, advertiseEntryBytes)
+	sid := &v1.PluginLocalSid{Name: strings.Repeat("n", 256), Locator: strings.Repeat("l", 256), Slot: 31, AuxRaw: make([]byte, 256), DecapVrf: strings.Repeat("v", 256)}
+	for name, entry := range map[string]*v1.PluginApplyChunk{
+		"headend":               {HeadendEntries: []*v1.PluginHeadendEntry{headend}},
+		"forwarding headend":    {ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: strings.Repeat("c", 32), Entry: headend}}},
+		"advertised route":      {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{route}},
+		"route of communities":  {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{small}},
+		"group":                 {GroupReplaces: []*v1.PluginGroupReplace{group}},
+		"group of many sources": {GroupReplaces: []*v1.PluginGroupReplace{sparse}},
+		"local SID":             {LocalSids: []*v1.PluginLocalSid{sid}},
+	} {
+		one := marshal(t, entry)
+		twice := proto.Clone(entry).(*v1.PluginApplyChunk)
+		proto.Merge(twice, entry)
+		two := marshal(t, twice)
+		c1, err := chunkCost(one)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2, err := chunkCost(two)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, cost := len(two)-len(one), c2-c1
+		t.Logf("%s: %d wire bytes, costs %d (%d in a chunk of its own)", name, wire, cost, c1)
+		if cost > 2*wire+transactionEntryBytes || c1 > 2*len(one)+transactionEntryBytes {
+			t.Errorf("%s costs %d for %d wire bytes (%d alone for %d), above twice the wire and %d", name, cost, wire, c1, len(one), transactionEntryBytes)
+		}
 	}
 }
 

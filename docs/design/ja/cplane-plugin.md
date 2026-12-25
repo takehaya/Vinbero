@@ -1370,11 +1370,14 @@ transaction) に入れられる entry の数は、その宣言が数えられる
 quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
 local SID の宣言には、plugin が持っている SID の数までも入れられます。quota を下げた後も、
 持っている集合を宣言し直せるようにするためです。
-宣言の大きさは許される entry 1 件あたり 3072 byte (広告する経路は 10240 byte) までで、16 MiB を下回りません。大きさは wire の
-byte 数ではなく、復号したときに host が確保する量で数えます (message ごとの構造体、文字列、
-repeated field の配列)。空の entry は wire では 2 byte でも復号すると 100 byte を超えるからです。
-10 個の segment を持つ headend は約 1.2 KiB、host が受け付ける最大の経路 (large community 32 個、256 byte の sub-sub-TLV 16 個) は約 9.1 KiB です。host は chunk を復号する前にこの大きさと
-transaction の有無を調べ、超える chunk は復号せずに拒否します。
+宣言の大きさは、wire の byte 数ではなく、復号したときに host が確保する量で数えます (message
+ごとの構造体、文字列、repeated field の配列)。空の entry は wire では 2 byte でも復号すると
+100 byte を超えるからです。上限は、以前の wire の byte 数での上限 (許される entry 1 件あたり
+512 byte、16 MiB を下回らない) の 2 倍に、entry 1 件あたり 3072 byte を足した大きさです。host が
+受け付ける entry はどれも wire の byte 数の 2 倍と 3072 byte の和を超えないので (10 個の segment を
+持つ headend は 514 byte で約 1.2 KiB、最大の経路は 4973 byte で約 9.1 KiB)、以前の上限に収まった
+宣言は今も収まります。既定の quota では 44 MiB、composition は 56 MiB です。host は chunk を
+復号する前にこの大きさと transaction の有無を調べ、超える chunk は復号せずに拒否します。
 envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
 既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
 envelope の call timeout がないとき、つまり古い host や、それを知らない SDK で作った guest では、
