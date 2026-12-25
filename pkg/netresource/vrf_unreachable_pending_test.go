@@ -341,3 +341,139 @@ func TestOptedOutCreateLeavesStaleRoutesPending(t *testing.T) {
 	}
 	wantUnreachable(t, 600, 0)
 }
+
+// stateAtFirstRouteAdd returns the state file as it was on disk when the
+// first unreachable default went in.
+func stateAtFirstRouteAdd(t *testing.T, path string) func() *ManagedState {
+	t.Helper()
+	var onDisk *ManagedState
+	routeAdd = func(r *netlink.Route) error {
+		err := netlink.RouteAdd(r)
+		if err == nil && onDisk == nil {
+			s, lerr := loadState(path)
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
+			onDisk = s
+		}
+		return err
+	}
+	t.Cleanup(func() { routeAdd = netlink.RouteAdd })
+	return func() *ManagedState {
+		t.Helper()
+		routeAdd = netlink.RouteAdd
+		if onDisk == nil {
+			t.Fatal("no route was added")
+		}
+		return onDisk
+	}
+}
+
+func addTestDummy(t *testing.T, name string) netlink.Link {
+	t.Helper()
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
+		t.Fatalf("add %s: %v", name, err)
+	}
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// wantFoundAsItWas checks a state file a start wrote before it succeeded:
+// the bridge's runtime member it could not find and the ifindex of the VRF
+// device it made again are as the start found them.
+func wantFoundAsItWas(t *testing.T, what string, s *ManagedState, vrf string, ifindex uint32) {
+	t.Helper()
+	i := slices.IndexFunc(s.Bridges, func(b ManagedBridge) bool { return b.Name == "br-r" })
+	if i < 0 || !slices.Equal(s.Bridges[i].RuntimeMembers, []string{"late0"}) {
+		t.Errorf("%s: bridges = %+v, want br-r with its runtime member late0", what, s.Bridges)
+	}
+	j := slices.IndexFunc(s.VRFs, func(v ManagedVrf) bool { return v.Name == vrf })
+	if j < 0 || s.VRFs[j].Ifindex != ifindex {
+		t.Errorf("%s: VRFs = %+v, want %s with ifindex %d", what, s.VRFs, vrf, ifindex)
+	}
+}
+
+// A start that fails saves only the route ownership: the routes it added
+// are recorded, while a bridge's runtime member it could not find and the
+// ifindex of a VRF device it made again stay in the file as they were, also
+// in the file written before its routes went in. The start after it, with
+// the ports back, has the member in the bridge.
+func TestReconcileFailureSavesOnlyTheRouteOwnership(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	late := addTestDummy(t, "late0")
+	if _, err := m.CreateBridge("br-r", 10, nil, ""); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := m.AddBridgeMember("br-r", "late0"); err != nil {
+		t.Fatalf("AddBridgeMember: %v", err)
+	}
+	ifindex := createVrfOrSkip(t, m, "vrf-a", 100, true)
+	portB := addTestDummy(t, "port-b")
+	if _, err := m.CreateVrf("vrf-b", 200, []string{"port-b"}, nil, false); err != nil {
+		t.Fatalf("CreateVrf vrf-b: %v", err)
+	}
+	// The host comes up again without late0, port-b and vrf-a's device.
+	vrfA, err := netlink.LinkByName("vrf-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []netlink.Link{late, portB, vrfA} {
+		if err := netlink.LinkDel(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	atAdd := stateAtFirstRouteAdd(t, m.statePath)
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.SetConfigUnreachableDefault(map[string]bool{"vrf-a": false})
+	if err := m2.Reconcile(); err == nil {
+		t.Fatal("Reconcile with port-b gone: want an error")
+	}
+	wantFoundAsItWas(t, "file at vrf-a's route add", atAdd(), "vrf-a", ifindex)
+	after, err := loadState(m.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFoundAsItWas(t, "file after the failed start", after, "vrf-a", ifindex)
+	m3, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := m3.GetVrfByName("vrf-a"); got.OptedOut() || !slices.Equal(got.UnreachableDefaultAdded, []string{familyIPv4, familyIPv6}) {
+		t.Errorf("saved vrf-a = %+v, want it to own the routes the start added", got)
+	}
+
+	addTestDummy(t, "late0")
+	addTestDummy(t, "port-b")
+	if err := m3.Reconcile(); err != nil {
+		t.Fatalf("Reconcile with the ports back: %v", err)
+	}
+	if b, _ := m3.GetBridgeByName("br-r"); !slices.Equal(b.RuntimeMembers, []string{"late0"}) {
+		t.Errorf("br-r runtime members = %v, want [late0]", b.RuntimeMembers)
+	}
+	port, err := netlink.LinkByName("late0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := netlink.LinkByName("br-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port.Attrs().MasterIndex != br.Attrs().Index {
+		t.Errorf("late0 has master %d, want br-r (%d)", port.Attrs().MasterIndex, br.Attrs().Index)
+	}
+	vrfA, err = netlink.LinkByName("vrf-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := m3.GetVrfByName("vrf-a"); got.Ifindex != uint32(vrfA.Attrs().Index) {
+		t.Errorf("vrf-a ifindex = %d, want the device's %d", got.Ifindex, vrfA.Attrs().Index)
+	}
+}

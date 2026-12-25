@@ -1,6 +1,8 @@
 package netresource
 
 import (
+	"encoding/json"
+	"fmt"
 	"slices"
 
 	"go.uber.org/zap"
@@ -161,4 +163,73 @@ func (m *ResourceManager) resolvePendingLocked() {
 		}
 	}
 	m.state.UnreachablePending = kept
+}
+
+// snapshotState encodes the state as the start found it, for
+// persistRouteOwnership.
+func (m *ResourceManager) snapshotState() ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	data, err := json.Marshal(m.state)
+	if err != nil {
+		return nil, fmt.Errorf("encode the state the start found: %w", err)
+	}
+	return data, nil
+}
+
+// persistRouteOwnership writes before, the state as the start found it
+// (snapshotState), with only the route ownership memory holds now: each VRF
+// record's no_unreachable_default and unreachable_default_added (the record
+// of the same name and table) and the pending list. The start writes this
+// while it has not succeeded, before it adds routes and when it fails: what
+// else it changed in memory (the records' members and runtime members, the
+// choices of settleSharedMembersLocked, the ifindexes) holds for a start that
+// succeeds, and the next start works it out again. The file is then behind
+// memory (fileBehind).
+func (m *ResourceManager) persistRouteOwnership(before []byte) error {
+	var s ManagedState
+	if err := json.Unmarshal(before, &s); err != nil {
+		return fmt.Errorf("decode the state the start found: %w", err)
+	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.RLock()
+	withRouteOwnership(&s, m.state)
+	m.mu.RUnlock()
+	data, err := marshalState(&s)
+	if err == nil {
+		err = writeStateFile(m.statePath, data)
+	}
+	m.fileBehind.Store(true)
+	return err
+}
+
+// withRouteOwnership puts the route ownership of now into s (see
+// persistRouteOwnership).
+func withRouteOwnership(s, now *ManagedState) {
+	type key struct {
+		name  string
+		table uint32
+	}
+	byKey := make(map[key]*ManagedVrf, len(now.VRFs))
+	for i := range now.VRFs {
+		byKey[key{now.VRFs[i].Name, now.VRFs[i].TableID}] = &now.VRFs[i]
+	}
+	for i := range s.VRFs {
+		v := &s.VRFs[i]
+		n, ok := byKey[key{v.Name, v.TableID}]
+		if !ok {
+			continue
+		}
+		v.NoUnreachableDefault = nil
+		if n.NoUnreachableDefault != nil {
+			v.setNoUnreachableDefault(*n.NoUnreachableDefault)
+		}
+		v.UnreachableDefaultAdded = slices.Clone(n.UnreachableDefaultAdded)
+	}
+	s.UnreachablePending = nil
+	for _, p := range now.UnreachablePending {
+		p.Families = slices.Clone(p.Families)
+		s.UnreachablePending = append(s.UnreachablePending, p)
+	}
 }

@@ -102,38 +102,41 @@ func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager,
 // them next (settleSharedMembersLocked).
 //
 // The unreachable defaults a VRF is to get are saved as pending right
-// before its device is reconciled (PendingUnreachable), and the state is
-// saved also when
-// the reconcile fails part way: the records then list the routes the pass
-// added and gave up, so that neither a failed nor an interrupted start leaves
-// a route Vinbero added to the operator.
+// before its device is reconciled (PendingUnreachable). A start that fails
+// part way saves only the route ownership (persistRouteOwnership): the
+// records then list the routes the pass added and gave up, so that neither a
+// failed nor an interrupted start leaves a route Vinbero added to the
+// operator, and the rest of the file stays as the start found it.
 // Called once at startup before any API requests.
 func (m *ResourceManager) Reconcile() error {
 	if err := m.refuseReservedTables(); err != nil {
 		return err
 	}
+	before, err := m.snapshotState()
+	if err != nil {
+		return err
+	}
 
 	empty, err := m.reconcilePrepare()
 	if err == nil {
-		err = m.reconcileVrfsAndIRBs()
+		err = m.reconcileVrfsAndIRBs(before)
 	}
 	m.mu.Lock()
 	m.dropRecordedPendingLocked()
 	m.mu.Unlock()
-	if empty {
+	switch {
+	case empty:
 		// Nothing to protect and nothing to refresh: skipping the persist
 		// keeps a deployment that uses no VRF/bridge features booting even
 		// when the state directory is unwritable (read-only /var/lib, a
 		// container without the volume). With entries present a persist
 		// failure IS boot-fatal -- their refreshed ifindexes must land.
 		return err
-	}
-	perr := m.persist()
-	switch {
 	case err == nil:
-		return perr
-	case perr != nil:
-		return errors.Join(err, fmt.Errorf("persist state after the failed reconcile: %w", perr))
+		return m.persist()
+	}
+	if perr := m.persistRouteOwnership(before); perr != nil {
+		return errors.Join(err, fmt.Errorf("persist the unreachable defaults after the failed reconcile: %w", perr))
 	}
 	return err
 }
@@ -196,12 +199,13 @@ func (m *ResourceManager) reconcilePrepare() (empty bool, err error) {
 // reconcileVrfsAndIRBs is the rest of Reconcile: the VRF devices, with
 // their unreachable defaults, and the IRBs. A VRF that is to get a route
 // it does not own has it saved as pending first, and its record saved
-// right after, so that the pending record covers only that VRF's add. It
+// right after, so that the pending record covers only that VRF's add; each
+// save holds only the route ownership (persistRouteOwnership of before). It
 // takes m.mu, and lets it go for each save: nothing else runs during the
 // boot.
-func (m *ResourceManager) reconcileVrfsAndIRBs() error {
+func (m *ResourceManager) reconcileVrfsAndIRBs(before []byte) error {
 	for i := 0; ; i++ {
-		done, err := m.reconcileVrfAt(i)
+		done, err := m.reconcileVrfAt(i, before)
 		if err != nil {
 			return err
 		}
@@ -224,7 +228,7 @@ func (m *ResourceManager) reconcileVrfsAndIRBs() error {
 // reconcileVrfAt reconciles the VRF record at i (reconcileVrfLocked); done
 // is set past the last one. What the VRF may add is pending, and saved,
 // while it runs.
-func (m *ResourceManager) reconcileVrfAt(i int) (done bool, err error) {
+func (m *ResourceManager) reconcileVrfAt(i int, before []byte) (done bool, err error) {
 	m.mu.Lock()
 	if i >= len(m.state.VRFs) {
 		m.mu.Unlock()
@@ -234,7 +238,7 @@ func (m *ResourceManager) reconcileVrfAt(i int) (done bool, err error) {
 	marked := m.markPendingLocked(v.Name, v.TableID, m.pendingFamiliesLocked(v.Name, v.TableID, v.OptedOut()))
 	m.mu.Unlock()
 	if marked {
-		if err := m.persist(); err != nil {
+		if err := m.persistRouteOwnership(before); err != nil {
 			return false, fmt.Errorf("persist state before adding the unreachable defaults of VRF %s: %w", v.Name, err)
 		}
 	}
@@ -249,7 +253,7 @@ func (m *ResourceManager) reconcileVrfAt(i int) (done bool, err error) {
 		return false, m.reconcileFix("vrf "+v.Name, err)
 	}
 	if marked {
-		if err := m.persist(); err != nil {
+		if err := m.persistRouteOwnership(before); err != nil {
 			return false, fmt.Errorf("persist state after adding the unreachable defaults of VRF %s: %w", v.Name, err)
 		}
 	}
