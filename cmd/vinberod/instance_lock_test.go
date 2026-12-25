@@ -26,7 +26,7 @@ func TestRunLocksTheInstanceFirst(t *testing.T) {
 		t.Fatal("end of run not found in main.go")
 	}
 	run := src[start : start+1+end]
-	order := []string{"vinbero.LockInstance(cfg, lg)", "defer lock.Release()", "bpf.PinnedStateExists(cfg)", "vinbero.NewVinbero(cfg, lg)"}
+	order := []string{"vinbero.LockInstance(cfg, lg)", "defer lock.Release()", "bpf.PinnedStateExists(cfg)", "vinbero.NewVinbero(cfg, lg"}
 	last := -1
 	for _, call := range order {
 		at := strings.Index(run, call)

@@ -276,6 +276,15 @@ type evpnTable struct {
 	// each RT4 and by ReelectDF. Only their members are written to
 	// esi_peer_map: the data plane consults no other.
 	esLocal map[[bpf.ESILen]byte]struct{}
+	// esHeld holds the attached ESIs whose DF and members are kept as an
+	// earlier run left them until the first End-of-RIB for EVPN or the
+	// restart sweep (KeepEarlierDF).
+	// Guarded by esMu.
+	esHeld map[[bpf.ESILen]byte]struct{}
+	// esPeersUnlisted records that KeepEarlierDF could not list the
+	// members the earlier run left in esi_peer_map; the end of the hold
+	// lists them again. Guarded by esMu.
+	esPeersUnlisted bool
 	// esRefusedForeign records that an RT4 of a segment this PE does not
 	// attach was refused at a limit, and esRefusedLocal the attached
 	// segments that refused one at their own. Neither RT4 is kept: an EVPN
@@ -1602,7 +1611,20 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 // esi_peer_map. When an RT4 was refused at a limit while the
 // ESI was not attached, the first read that sees it attached asks for an EVPN
 // replay, which takes it in.
+//
+// The operator wrote the segment, so it is no longer held as an earlier run
+// left it (KeepEarlierDF).
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	delete(a.evpn.esHeld, esi)
+	entry := a.syncESAttachmentLocked(esi)
+	a.electDF(esi, entry)
+}
+
+// ElectRestoredDF does what ReelectDF does for a segment restored from the
+// state file at start, and keeps the hold of KeepEarlierDF.
+func (a *Applier) ElectRestoredDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
 	entry := a.syncESAttachmentLocked(esi)
@@ -1672,6 +1694,11 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 
 	const etag = 0 // ELAN: single Ethernet Tag
 	df := cands[etag%len(cands)]
+	if a.keepsHeldDFLocked(esi, entry, df) {
+		a.logger.Info("EVPN DF kept as the earlier run elected it until the first End-of-RIB for EVPN",
+			zap.String("df", netip.AddrFrom16(entry.DfPeSrcAddr).String()), zap.Int("candidates", len(cands)))
+		return
+	}
 	if _, err := a.fdbBd.SetEsiDfPe(esi, df.As16()); err != nil {
 		a.logger.Error("set EVPN DF",
 			zap.String("df", df.String()), zap.Error(err))

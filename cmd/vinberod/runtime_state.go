@@ -71,7 +71,8 @@ func restoreVRFPolicy(cfg config.VRFsConfig, mgr *vrf.Manager, res *netresource.
 // what EsCreate does after it writes one: with BGP, a locally attached
 // segment's DF is elected again, and with EVPN auto-advertise one with an RD
 // has its RT4 advertised from its local PE address. It runs once the BGP session is started, as the RT4
-// push is not retried. reElect and enable may be nil.
+// push is not retried. reElect and enable may be nil. reElect keeps a DF a
+// graceful restart holds (apply.Applier.ElectRestoredDF).
 func resumeSegments(recs []netresource.ManagedEthernetSegment, reElect func([bpf.ESILen]byte), enable func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte) error, lg *zap.Logger) {
 	for _, r := range recs {
 		if !r.LocalAttached {

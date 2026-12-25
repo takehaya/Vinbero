@@ -71,6 +71,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 			return // still retry failed map operations in the deferred sync
 		}
 		a.removeESPathLocked(k, old)
+		a.endHoldIfDFGoneLocked(old, entry)
 	}
 	if ev.IsWithdraw {
 		return
@@ -241,13 +242,16 @@ func (a *Applier) handESReplayOwedLocked() {
 
 // syncESPeers separates desired membership from successful map writes. Failed
 // creates/deletes remain pending and retry on the next RT4, replay or ReelectDF.
-// The map is unpinned and has no other writer; it does not contain unicast peer
-// indexes. Even failed deletions cannot grow this applied ledger without bound.
+// The map has no other writer; it does not contain unicast peer indexes. It is
+// pinned with pin_maps: a start empties it, but a graceful restart, which
+// records what the earlier run wrote as applied (KeepEarlierDF). Even failed
+// deletions cannot grow this applied ledger without bound.
 // Only the members of segments this PE attaches (esLocal) are written; those
-// of a segment that is no longer attached are deleted. Caller holds esMu.
+// of a segment that is no longer attached are deleted, except while the
+// segment is held (esHeld). Caller holds esMu.
 func (a *Applier) syncESPeers() {
 	for peer := range a.evpn.esApplied {
-		if a.esPeerWanted(peer) {
+		if a.esPeerWanted(peer) || a.esHeldLocked(peer.esi) {
 			continue
 		}
 		if err := a.fdbBd.DeleteEsiPeer(peer.esi, peer.source); err != nil {

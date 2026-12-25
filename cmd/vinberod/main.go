@@ -312,6 +312,12 @@ func initBGPControlPlane(
 		applierOptions(cfg, headendReconciler, vin.GetResourceManager())...,
 	)
 	bc.applier.SetMUPDefaultAllow(cfg.BGP.Global.MupDefaultAllow)
+	// Under graceful restart the earlier run's DF and Ethernet Segment
+	// members stay until the first End-of-RIB for EVPN or the restart
+	// sweep; set before any RT4 is received.
+	if es := vin.EthernetSegments(); es != nil {
+		bc.applier.KeepEarlierDF(es.KeptDF())
+	}
 	// The config vrf_bindings were registered before the applier existed,
 	// so program the uplink instance state (ifindex map) once here; later
 	// runtime mutations re-drive it through the VrfBgpService hook.
@@ -735,7 +741,14 @@ func run(cliCtx *cli.Context) error {
 	// Whether or not this run restarts gracefully, an earlier one may have,
 	// and its drains come back from the inventory even when its maps did not.
 	peerRoutesUntil := peerRoutesHeldUntil(time.Now())
-	vin, err := vinbero.NewVinbero(cfg, lg)
+	bgpEnabled := cliCtx.Bool("bgp-enabled")
+	var startOpts []vinbero.StartOption
+	if !bgpEnabled {
+		// Without BGP nothing would elect the Ethernet Segments' DF again or
+		// update their members, so a graceful restart does not keep them.
+		startOpts = append(startOpts, vinbero.ForgetEarlierSegments())
+	}
+	vin, err := vinbero.NewVinbero(cfg, lg, startOpts...)
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
 	}
@@ -791,7 +804,6 @@ func run(cliCtx *cli.Context) error {
 	if n := xdpPlugins.RestoreRecorded(); n > 0 {
 		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
 	}
-	bgpEnabled := cliCtx.Bool("bgp-enabled")
 	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, lg); err != nil {
 		return err
 	}
@@ -1125,7 +1137,13 @@ func startBGPRuntime(
 	// Nil without graceful restart.
 	restartSync := newRestartSync(cfg, bc, cplaneMgr.RestartDecided, lg)
 	if restartSync != nil {
-		routeDemux.SetEndOfRIBHandler(restartSync.EndOfRIB)
+		routeDemux.SetEndOfRIBHandler(func(peer netip.Addr, family bgp.Family) {
+			// The first one ends the hold on the earlier run's EVPN DF.
+			if family == bgp.FamilyEVPN {
+				bc.applier.EVPNEndOfRIB()
+			}
+			restartSync.EndOfRIB(peer, family)
+		})
 	}
 	// Plugins are stopped, not flushed, on shutdown: the daemon going away is
 	// not the operator taking a plugin away, and its entries should still be
@@ -1238,7 +1256,8 @@ func newRestartSync(cfg *config.Config, bc *bgpComponents, decided func(), lg *z
 			zap.String("reason", reason), zap.Duration("after", elapsed),
 			zap.Int("vpn_triggers", res.Triggers), zap.Int("vpn_groups", res.Groups),
 			zap.Int("evpn_fdb", res.EVPNFDB), zap.Int("evpn_peers", res.EVPNPeers),
-			zap.Int("evpn_groups", res.EVPNGroups), zap.Int("sr_policies", res.SRPolicies),
+			zap.Int("evpn_groups", res.EVPNGroups), zap.Int("evpn_segments_held", res.EVPNSegments),
+			zap.Int("sr_policies", res.SRPolicies),
 			zap.Int("mup_downlinks", res.MUPDownlinks), zap.Int("mup_uplinks", res.MUPUplinks),
 			zap.Int("svi_neighbors", res.SVINeighbors),
 			zap.Int("unicast_routes", res.Unicast), zap.Int("service_sids", sids),
@@ -1446,12 +1465,13 @@ func startBGPExporters(
 	}
 	// The Ethernet Segments restored from the state file were in esi_map
 	// before the session started, so a received RT4 elected their DF; this
-	// elects it once more, as EsCreate does, and advertises their RT4s.
+	// elects it once more, as EsCreate does, and advertises their RT4s. A
+	// segment KeepEarlierDF holds stays held.
 	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte) error
 	if bc.evpnExporter != nil {
 		enableES = bc.evpnExporter.EnableES
 	}
-	resumeSegments(vin.GetResourceManager().EthernetSegments(), bc.applier.ReelectDF, enableES, lg)
+	resumeSegments(vin.GetResourceManager().EthernetSegments(), bc.applier.ElectRestoredDF, enableES, lg)
 	return cleanups, nil
 }
 

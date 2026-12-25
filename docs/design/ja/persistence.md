@@ -228,12 +228,13 @@ RPC は、state.json への書き込みが成功したときだけ成功を返�
 
 `df_pe_src_addr` は operator が `es create` / `df-set` / `df-clear` で決めた DF です。BGP の DF 選出が書いた DF は記録しません。`rd` は RT4 の auto-advertise に使う RD で、`esi_map` には無いのでここにだけ残ります。
 
-`esi_map` は pin しないので、Ethernet Segment は `pin_maps` の有無にかかわらず state.json から戻ります。
+Ethernet Segment は `pin_maps` の有無にかかわらず state.json から戻ります。`pin_maps` では `esi_map` と `esi_peer_map` も pin しますが、起動のたびに組み立て直す state として扱います (`pkg/bpf/bpf.go` の `pinnedRebuiltMaps`)。中身を残さない起動は load の前に 2 つの pin を消すので、どちらの map も空で始まり、前回の run が attach したまま残した program は自分の map をそのまま使い続けます。復元は `esi_map` を state.json から書き、state.json に無い entry を消します。`esi_peer_map` は BGP の applier が受信した RT4 から書きます。graceful restart は DF と member を残します (下の最後の項目)。
 
 - 復元は state を読んだ直後、L2 headend の回線の復元の前に行います。VRF table の reconcile、EVPN の掃除、XDP attach、BGP より前です。ESI を持つ回線の最初のフレームから split horizon と DF の判定が効き、BGP の DF 選出は最初に受信した RT4 から local attach を見ます
 - Ethernet Segment の記録は interface を持たないので、照合せずにそのまま戻します。ESI を持つ回線は回線の規則 (ifindex、名前、hardware address の一致) で戻るかどうかが決まり、interface が消えた回線は戻りませんが Ethernet Segment は戻ります。稼働中に interface を消したときも、消えるのは回線だけで Ethernet Segment は残ります
-- BGP を有効にした起動では、session の起動の後に、local attach の Ethernet Segment の DF を選び直し、EVPN auto-advertise が有効で `rd` を持つものの RT4 を広告します (`es create` の後と同じです)
+- BGP を有効にした起動では、session の起動の後に、local attach の Ethernet Segment の DF を選び直し (graceful restart が残すものを除きます。最後の項目を参照)、EVPN auto-advertise が有効で `rd` を持つものの RT4 を広告します (`es create` の後と同じです)
 - state.json の Ethernet Segment または L2 headend の回線の ESI が、受け付ける形 ([srv6_bgp.md](srv6_bgp.md) の ESI の type ごとの並び) を満たさないときも起動は止まりません。どちらも data plane に戻しますが、警告に ESI を示します。Ethernet Segment は起動時の DF の選出と RT4 の広告を行いません (ほかの PE の RT4 を受信したときの DF の選出は通常どおり走ります。type 6 以上の ESI は GoBGP の受信側が通すためです)。`vinbero es delete` (回線は `hl2 delete`) で消して、正しい ESI で作り直してください
+- `pin_maps` と BGP を有効にした `graceful_restart` では、前回の run が attach したまま残した program がこの 2 つの map を使っているとき (load ごとに `links/progs/` の下にもこの 2 つを pin します。[XDP program の attach](#xdp-program-の-attach) を参照)、中身を残します。record と DF 以外が一致する local attach の segment は前回の run が選んだ DF を保ち、`esi_peer_map` は前回の run が書いた member を保ちます。DF の選出はこれを、いずれかの peer から EVPN の End-of-RIB が最初に届くまで保ちます。届かないときは restart の掃除 (`restart_time_sec`) までです。選出に使う RT4 が、それまでにすべて戻るとは限らないためです。それまでの選出は、受信した RT4 から選んだ DF がほかの PE ならそれを書きますが、ほかの PE の代わりに自 PE を DF にはしません。member は足しますが消しません。保持が終わると、どの RT4 も戻さなかった member を消し、受信した RT4 から DF を選び直します。掃除の log は、掃除の時点でまだ保持していた segment の数を `evpn_segments_held` に出します。保持している DF が最後の RT4 を取り下げたときと、その segment に `es create` か `es delete` を行ったときは、その segment の保持はすぐに終わります。各 PE の RT4 をその PE 自身が送る構成 (route reflector なし) では、DF の RT4 より先にほかの peer の End-of-RIB が届いて保持が終わることがあり、そのときはその RT4 が届くまで、ほかの起動と同じく自 PE が DF と並んで BUM を転送します。ほかの起動 (graceful restart なし、BGP 無効、前回の load がこの map を pin していない downgrade の後など) では、state.json の DF を戻し、member を学習し直します
 
 RPC は、`esi_map` と state.json の両方を書けたときだけ成功を返します。
 
@@ -242,7 +243,7 @@ RPC は、`esi_map` と state.json の両方を書けたときだけ成功を返
 - 失敗した作成と削除 (map への書き込み、または保存と書き戻し) のあとは、BGP の applier が segment を map から読み直します。その間に受けた RT4 が、書き戻す前の entry を見たかもしれないためです。このとき DF は選びません。失敗した RPC で DF が変わらないようにするためです
 - `df-set` / `df-clear`: map の DF を書き換えてから保存します。保存に失敗したら前の DF に戻し、`internal` を返します
 
-`esi_map` は pin しないので、map の書き込みと保存の間で daemon が強制終了すると、次の起動は state.json の内容で始まります。成功を返していない作成は戻らず、成功を返していない削除は取り消されます。
+map の書き込みと保存の間で daemon が強制終了すると、map を pin していてもいなくても、次の起動は state.json の内容で始まります。復元がすべての record を書き、record の無い entry を消すためです。成功を返していない作成は戻らず、成功を返していない削除は取り消されます。graceful restart では DF を保つので、成功を返していない `df-set` の DF が、その保持が終わるまで残ることがあります。
 
 - `runtime_ethernet_segments` が無い state.json は、保存した Ethernet Segment が無いものとして読みます
 - この版が知らない field を持つ記録、ESI (全 0 を含む)、address、`redundancy_mode` を解釈できない記録、同じ ESI の記録が 2 つある state.json は起動を拒否します
@@ -341,6 +342,8 @@ SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`
 
 cilium/ebpf の `PinByName` で、対象の制御 map (`pkg/bpf/bpf.go` の `pinnedControlMaps`) を `<path>/<map_name>` に pin します (`path` はデフォルト `/sys/fs/bpf/vinbero` で、設定した値をそのまま使います)。絶対 path なら `/sys/fs/bpf/vinbero/sid_function_map` のようになり、相対 path は vinberod の working directory からの path になります。その場所が bpffs でなければ、pin に失敗して load がエラーになります。
 
+`esi_map` と `esi_peer_map` (`pinnedRebuiltMaps`) も同じように pin します。中身は graceful restart 以外の起動のたびに組み立て直すので ([Ethernet Segment](#ethernet-segment))、[互換条件](#pin-の互換条件) を満たさない pin は、起動を止めずに警告を出して消し、map を新しく作ります。
+
 挙動:
 - **daemon 起動時**: pin dir に map が無ければ新規作成して pin、既にあれば [互換条件](#pin-の互換条件) を確かめて既存 map を reuse
 - **daemon 終了時**: ユーザ側 FD は閉じるが、bpffs の pin が FD を保持しているため **kernel map は生き残る**
@@ -383,7 +386,7 @@ pin されるのは map だけで、control plane 側の採番状態は再起動
 - `max_entries`
 - flags
 
-これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、[`BPF_F_RDONLY_PROG` への移行](#bpf_f_rdonly_prog-への移行) のとおり起動時に作り直します。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
+これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、[`BPF_F_RDONLY_PROG` への移行](#bpf_f_rdonly_prog-への移行) のとおり起動時に作り直します。もう 1 つの例外は `esi_map` と `esi_peer_map` で、上に述べたとおり pin を消して map を新しく作ります。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
 
 ```
 pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
@@ -482,13 +485,13 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 - 既定 (`graceful_restart` 無効): link は pin しません。daemon の正常終了では `Close()` で外し (`pkg/vinbero/vinbero.go::Close`)、異常終了 (OOM kill / SIGKILL 等) では kernel が fd を閉じて外します。起動すると `internal.devices` と state の device に attach し直すので、停止から attach までの間、この node を通る転送は止まります
 - `settings.graceful_restart.enabled`: link を `<pin_maps.path>/links/` に pin します (`xdp_<ifindex>_<mode>`、`tcx_<ifindex>`)。daemon が止まっても (crash でも) link は attach したまま残り、program は前回の process が load した map (pin した map と、前回の process の pin しない map) で転送を続けます
-  - tail call の table (`PROG_ARRAY`) も、load ごとに `links/progs/<XDP の entry program の id>/` に pin します。kernel は `PROG_ARRAY` の最後の user reference が閉じると中身を空にするので、pin しないと、process が終わった時点で attach したままの program の tail call がすべて失敗します。xdp モードの BUM では、同じ場所に `bum_flood_map` も pin します (`pin_maps` だけでも pin します。[bum_mode.md](bum_mode.md#要件と制約))
+  - tail call の table (`PROG_ARRAY`) も、load ごとに `links/progs/<XDP の entry program の id>/` に pin します。kernel は `PROG_ARRAY` の最後の user reference が閉じると中身を空にするので、pin しないと、process が終わった時点で attach したままの program の tail call がすべて失敗します。xdp モードの BUM では、同じ場所に `bum_flood_map` も pin します (`pin_maps` だけでも pin します。[bum_mode.md](bum_mode.md#要件と制約))。`pin_maps` では `esi_map` と `esi_peer_map` もここに pin します (名前での pin はそのまま残ります)。次の起動が、pin された map を attach したままの program が使っているかを見分けるためです ([Ethernet Segment](#ethernet-segment))
   - 次の daemon は attach の段で、interface の ifindex と XDP の mode が同じ pin を引き継ぎます。program はまだ前回のものです。ifindex が違う pin (interface を作り直した) と mode の違う pin は外してから attach し直すので、その device だけ短く止まります
   - その device の pin が読めない (load できない) と、その device の attach は失敗します。新しい TCX の link を足すと前回の program と 2 つ並んで動き、XDP は前回の link の下に attach できないためです。引き継いだ XDP の link は前回のまま pin して残すので、前回の program が転送を続けます。pin を消すと attach し直せます
   - attach を終えた device の XDP と TCX の link は、2 つとも pin するか、どちらも pin しないかのどちらかです。片方の pin に失敗した device はもう片方の pin も外し、daemon の停止で 2 つとも外れます
   - attach と pin は TCX、XDP の順で、新しい XDP の link は TCX の link を pin できたときだけ pin します。2 つの pin の間で daemon が止まると、TCX の link だけが pin されて残ります。その interface では次の起動まで XDP が動かず、パケットは kernel が転送します。次の daemon はその TCX の link を引き継ぎ、XDP の link をすぐに attach して pin します
   - 引き継いだ TCX の link の隣に新しい XDP の link を attach するとき (上の場合と、XDP の mode を変えた場合) は、先に TCX の link の program を自分の program に差し替えます。差し替えに失敗した TCX の link は外して attach し直します
-  - 起動の最後 (BGP の runtime、plugin、exporter の起動の後、RPC server の起動の前) に、引き継いだ link の program を自分の program に差し替えます (`bpf_link_update`)。差し替えは atomic で、program の無い瞬間はありません。この時点で、自分の program が読む pin しない map (`ingress_vrf_map`、policy、ES など) は書き終わっています。prober の `ecmp_live_map` だけは、prober が起動したばかりで空なので、prober の判定がそろうまで (既定で interval × multiplier、300 ms) すべての path を生きているとみなします。差し替えは TC、XDP の順です。今回の XDP の program が metadata で渡すパケットを、前回の TC の program が読めない場合があるためです。差し替えに失敗した link は外して attach し直します
+  - 起動の最後 (BGP の runtime、plugin、exporter の起動の後、RPC server の起動の前) に、引き継いだ link の program を自分の program に差し替えます (`bpf_link_update`)。差し替えは atomic で、program の無い瞬間はありません。この時点で、自分の program が読む pin しない map (`ingress_vrf_map`、policy など) は書き終わっています。pin した `esi_map` と `esi_peer_map` は前回の run の DF と member を保ち、自分の program は、最初の EVPN の End-of-RIB か restart の掃除で保持が終わるまで、それで転送します ([Ethernet Segment](#ethernet-segment))。prober の `ecmp_live_map` だけは、prober が起動したばかりで空なので、prober の判定がそろうまで (既定で interval × multiplier、300 ms) すべての path を生きているとみなします。差し替えは TC、XDP の順です。今回の XDP の program が metadata で渡すパケットを、前回の TC の program が読めない場合があるためです。差し替えに失敗した link は外して attach し直します
   - state の device を attach し直した後、どの device にも引き継がれなかった pin は外します。config から外した device、state から外れた device、attach し直せなかった device (一時的な失敗も含みます。前回の program に古い map のまま転送を続けさせないためです) の pin です。`DeviceDetach` と interface の消滅でも pin を外します
   - BUM のコピーを通す copy device (`vinbero-bum`、[fdb_vrf.md](fdb_vrf.md#bum転送)) の TCX の link も `tcx_<ifindex>` に pin し、同じように引き継ぎます。copy device は停止しても削除しません。差し替えは、どの device の link よりも先に行います。device の TC の program が、copy device の program へコピーを渡すためです。新しい process の TC の program のコピーは、差し替えが済んでから copy device へ送ります。`TakeOverPrograms` より前に TC の program が動き出す device (新しく attach した device、XDP mode を変えた device) があるときは、先に copy device の program を差し替えます。copy device の link を pin できないときは copy device を使わず、コピーを入力ポートへ戻します。使うと、crash の後に device の pin した program だけが残るためです。新しい process が copy device を使わないときも、copy device (名前と alias で探します) の以前の link は `TakeOverPrograms` まで残します。それまでは device の以前の program が copy device へ clone するためです
   - pin した tail call の table のうち、pin した XDP の link がどれも使っていない load の分 (pin した後で起動に失敗した load の分) は、次の起動が外します
@@ -588,6 +591,7 @@ BGP applier が書いた entry は、次のように扱います。
 - 掃除は、受け直さなかったものを FDB entry、bridge domain の peer、segment の ECMP group の順に消します。peer は、どの経路も引き継がなかったものを消します。消せなかった FDB entry が指している peer は残します。data plane が peer の背後で学習した MAC は、peer と一緒に消します。消すのは、その index を別の peer に渡す前です。この MAC を消せなかった間は、applier は空いている index に unicast 用の peer を書かず、再試行でまず MAC を消します。flood 用の peer と segment の peer は、背後で MAC を学習しないので、通常どおり書きます。graceful restart が無効でも、経路の withdraw で peer を消すときは同じです。消した数は、掃除の log の `evpn_fdb` (学習した MAC の分を含みます)、`evpn_peers`、`evpn_groups` に出ます。
 - 掃除の前に、この起動の経路が引き継いだ peer は、その経路が withdraw されたり置き換わったりしても、まだ受け直していない前回の FDB entry が指している間は残します。残した peer は、経路がもう一度引き継ぐか、掃除がその FDB entry の後で消します。前回の peer を引き継いだ segment が掃除の前に解消したときは、その peer を指す前回の FDB entry を、peer と一緒に消します。
 - IRB を設定した bridge domain では、MAC と IP address を持つ RT2 から vinberod が bridge device に書いた permanent の neighbour entry も、再起動をまたいで残ります。掃除は、経路を受け直さなかったものを、FDB entry より先に消します。消した数は、掃除の log の `svi_neighbors` に出ます。
+- local attach の Ethernet Segment の DF と member は、peer から EVPN の End-of-RIB が最初に届くまで (届かないときは掃除まで)、前回の run が `esi_map` と `esi_peer_map` に残したままにし、そのあと受信した RT4 から選び直して書きます ([Ethernet Segment](#ethernet-segment))。これが無いと、DF でない PE が、program の差し替えから RT4 が戻るまで、本当の DF と並んで multi-homed の CE に BUM を転送します。
 - 前回の FDB entry を消した後は、EVPN auto-advertise を有効にした bridge の FDB を読み直します。掃除で消したときも、掃除のやり直しで消したときも同じです。掃除の前に segment の peer とともに前回の entry を消したときと、後述する plugin の前回の entry を消したときも読み直します。peer の背後で学習した MAC を peer と一緒に消したときも読み直します。daemon が止まっている間に local の port へ移り、前回の PE が RT2 を送らなくなった MAC は、このとき local の entry として書き、広告します。bridge の FDB を読めなかったときは、1、2、4、8、16 秒後に読み直します。それでも読めなければ、log に warning を残してやめます。やり直しが始まるのは、読めなかった bridge があるときだけです。やり直しでは、対象の bridge を全部読み直します。`fdb_map` へ書けなかった MAC は debug の log に出るだけで、やり直しは始まりません。
 - 掃除が bridge domain の peer を消した後は、EVPN の経路を replay します。peer の index に空きが無くて書けなかった経路や segment を、このとき書きます。
 - RT2 を受け直したのにまだ書き込めていない FDB entry は、書き込めるまで peer とともに残します ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行))。残すのは、その entry が、経路の指す peer をすでに指している場合です。経路が別の peer を指していて (MAC が移った場合)、その peer を掃除までに書き込めなかったときは、前回の entry を掃除で消します。これで前回の peer の index が空き、再試行が書き込むまで、その MAC の entry はありません。掃除で消せなかった entry も、同じ仕組みで消し直します。その間に別の owner のものになった entry には触れません。
