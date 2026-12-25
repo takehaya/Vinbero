@@ -32,8 +32,11 @@ bpf_link は既定では pin しません。attach は daemon の lifetime に�
 | 別の mode で attach 済み / `internal.devices` の device を detach しようとした / copy device (vinberod の alias が付いた `vinbero-bum`) を attach しようとした | `FAILED_PRECONDITION` |
 | detach 対象の interface が既に消えている (link の削除イベントで記録が先に消えた場合も) | 成功 (state からも消す) |
 | attach されていないが state に記録が残っている (前回の detach で state の書き込みに失敗した、再起動時に attach できなかった) | 成功 (state を書き直す) |
+| attach 済みの interface を別の名前 (altname、または daemon がまだ追っていない改名後の名前) で attach / detach した | その device の attach として扱う。attach は 2 つ目の attach を作らず、今の attach をその名前で返す (別の mode なら `FAILED_PRECONDITION`)。detach はその device を外す |
 
 CNI の DEL は冪等である必要があるので、呼び出し側は detach の `NOT_FOUND` を成功として扱えます。
+
+1 つの interface に attach は 1 つだけです。2 つ目を作ると、`graceful_restart` では 1 つ目が pin した link を 2 つ目が引き継ぎ、片方の名前の detach が pin を外しても、もう片方の link が XDP を残します。起動時の state に 1 つの interface が 2 つの名前で記録されていれば (以前の build で 2 度 attach した場合)、1 度だけ attach し、もう 1 つの記録を外します。
 
 ## 永続化と再起動
 

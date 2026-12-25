@@ -615,7 +615,7 @@ func TestDetachDevice_RepeatWaitsForTheFirstWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.devMu.Lock()
-	_, firstSaved, err := v.detachLocked("veth1") // the first detach, not yet waiting
+	_, _, firstSaved, err := v.detachLocked("veth1") // the first detach, not yet waiting
 	v.devMu.Unlock()
 	if err != nil {
 		t.Fatal(err)

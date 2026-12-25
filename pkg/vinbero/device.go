@@ -230,7 +230,9 @@ func (v *Vinbero) AttachConfigDevices() error {
 // AttachDevice puts an interface on the data plane at runtime and records
 // it in the state file, so a daemon restart attaches it again. mode ""
 // selects internal.bpf.device_mode. Attaching a device that is already
-// attached in the same mode succeeds without touching the kernel.
+// attached in the same mode succeeds without touching the kernel, also
+// under another name of its interface (an altname, or the name it was
+// renamed to): it returns the attachment there is, under its name.
 //
 // A failure to write the state file is returned, but the attach is kept:
 // a retry is idempotent and writes the state again.
@@ -304,6 +306,11 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 			return nil, err
 		}
 	}
+	if a, ok := v.byIfindex[ifindex]; ok {
+		if same, err := v.sameInterfaceLocked(a, name, mode); same != nil || err != nil {
+			return same, err
+		}
+	}
 
 	a := &deviceAttachment{Device: Device{Name: name, Ifindex: ifindex, Mode: mode, Config: fromConfig}}
 	// Before XDP sees the first frame. A driver may rebuild its rings for
@@ -323,6 +330,68 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 		zap.String("mode", mode), zap.Bool("config", fromConfig), zap.Bool("taken_over", a.xdpTaken || a.tcTaken),
 		zap.Stringer("rx_vlan_offload", a.RxVlan))
 	return a, nil
+}
+
+// sameInterfaceLocked answers an attach under name of a's interface, which
+// a has under another name: name is an altname of it, or the name it was
+// renamed to, which a then follows. A second attachment would take over the
+// links a pinned (graceful restart), and a detach of either would leave the
+// other's. When a's interface is gone and another took its ifindex, a is
+// dropped and nil returned, for an attach anew. Caller holds v.devMu.
+func (v *Vinbero) sameInterfaceLocked(a *deviceAttachment, name, mode string) (*deviceAttachment, error) {
+	f := newDeviceFollow(v.linkOps())
+	alive, err := v.followLocked(a, f)
+	if err != nil {
+		v.logger.Debug("look up an attached interface", zap.String("device", a.Name), zap.Error(err))
+	} else if !alive {
+		v.dropLocked(a, "interface is gone; another interface has its ifindex")
+		f.gone = append(f.gone, a)
+	}
+	_ = v.saveFollowLocked(f) // the caller waits for the state file
+	if !alive && err == nil {
+		return nil, nil
+	}
+	if a.Mode != mode {
+		return nil, fmt.Errorf("%w: %s is attached as %s in %s mode, requested %s (detach it first)",
+			ErrModeConflict, name, a.Name, a.Mode, mode)
+	}
+	if a.Name != name {
+		v.logger.Info("Device is already attached under another name of its interface",
+			zap.String("requested", name), zap.String("device", a.Name), zap.Int("ifindex", a.Ifindex))
+	}
+	return a, nil
+}
+
+// attachedAsLocked returns the attachment of the interface name names: the
+// one under name, unless another interface has the name now (the one
+// attached was renamed, which it then follows, or deleted), or the one
+// whose interface name is another name of. With no interface of the name,
+// it is the one under name, as before a rename could be followed. Caller
+// holds v.devMu and waits for the state file (stateSynced).
+func (v *Vinbero) attachedAsLocked(name string) (*deviceAttachment, bool, error) {
+	ifindex, err := v.linkOps().ifindex(name)
+	a, ok := v.attached[name]
+	if ok && (err != nil || a.Ifindex == ifindex) {
+		return a, true, nil
+	}
+	if err != nil {
+		return nil, false, nil
+	}
+	if ok {
+		if err := v.vacateNameLocked(a); err != nil {
+			return nil, false, err
+		}
+	}
+	a, ok = v.byIfindex[ifindex]
+	if ok {
+		// Under the name the interface has now, which a retry names.
+		f := newDeviceFollow(v.linkOps())
+		if _, err := v.followLocked(a, f); err != nil {
+			v.logger.Debug("look up an attached interface", zap.String("device", a.Name), zap.Error(err))
+		}
+		_ = v.saveFollowLocked(f)
+	}
+	return a, ok, nil
 }
 
 // openLinks puts the XDP and TCX programs on a's interface as a pair, TCX
@@ -498,12 +567,19 @@ func (v *Vinbero) closeLink(l link.Link, unpin bool) error {
 // earlier detach whose state write failed, or an entry the restart could
 // not attach) loses its record, so a retried detach converges.
 //
+// A name that is another name of an attached interface (an altname, or the
+// name it was renamed to) detaches that device, as the attach under it
+// returned it.
+//
 // Like AttachDevice, it waits for the state file after letting go of devMu.
 func (v *Vinbero) DetachDevice(name string) error {
 	v.devMu.Lock()
-	closeErr, saved, err := v.detachLocked(name)
+	detached, closeErr, saved, err := v.detachLocked(name)
 	v.devMu.Unlock()
 	if err != nil {
+		if serr := saved(); serr != nil {
+			v.logger.Warn("persist state after following a renamed device", zap.Error(serr))
+		}
 		return err
 	}
 	persistErr := saved()
@@ -511,8 +587,8 @@ func (v *Vinbero) DetachDevice(name string) error {
 		v.devMu.Lock()
 		// An attach of the name since has a record of its own: only a
 		// name still detached has a detach to save again.
-		if _, again := v.attached[name]; !again {
-			v.markUnsaved(name)
+		if _, again := v.attached[detached]; !again {
+			v.markUnsaved(detached)
 		}
 		v.devMu.Unlock()
 	}
@@ -525,22 +601,24 @@ func (v *Vinbero) DetachDevice(name string) error {
 // handled by detachRecordLocked, which writes under devMu (a rare retry);
 // its wait is for the changes made so far, since the attachment may have
 // gone with a detach or the link watcher whose write is still on its way.
-// The caller holds devMu.
-func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error, err error) {
+// detached is the name of the device detached (attachedAsLocked), name
+// when none was attached. The caller holds devMu.
+func (v *Vinbero) detachLocked(name string) (detached string, closeErr error, saved func() error, err error) {
 	done := func() error { return nil }
-	a, ok := v.attached[name]
+	a, ok, err := v.attachedAsLocked(name)
+	if err != nil {
+		return name, nil, done, err
+	}
 	if !ok {
 		if err := v.detachRecordLocked(name); err != nil {
-			return nil, done, err
+			return name, nil, done, err
 		}
-		if v.resMgr != nil {
-			done = v.resMgr.Synced()
-		}
-		return nil, done, nil
+		return name, nil, v.stateSynced(), nil
 	}
 	if a.Config {
-		return nil, done, fmt.Errorf("%w: %s (remove it from the config file and restart)", ErrConfigDevice, name)
+		return a.Name, nil, v.stateSynced(), fmt.Errorf("%w: %s (remove it from the config file and restart)", ErrConfigDevice, name)
 	}
+	name = a.Name
 	// The links are closed even when Close reports an error, so the record
 	// goes either way: keeping it would only make the next detach fail.
 	// On any close/unpin error — even if the old name is gone (e.g. the
@@ -561,7 +639,7 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	if v.resMgr != nil {
 		saved = v.resMgr.RemoveDevicesLater(name)
 	}
-	return closeErr, saved, nil
+	return name, closeErr, saved, nil
 }
 
 func (v *Vinbero) markUnsaved(name string) {
@@ -794,8 +872,14 @@ func (v *Vinbero) ReconcileDevices() error {
 			drop = append(drop, d.Name)
 			continue
 		}
-		_, err := v.attachLocked(d.Name, d.Mode)
+		a, err := v.attachLocked(d.Name, d.Mode)
 		switch {
+		case err == nil && a.Name != d.Name:
+			// An earlier build attached the interface a second time under
+			// another of its names.
+			v.logger.Info("Reconcile: device is attached under another name of its interface; dropping its state entry",
+				zap.String("device", d.Name), zap.String("attached_as", a.Name))
+			drop = append(drop, d.Name)
 		case err == nil:
 		case errors.Is(err, ErrNoInterface), errors.Is(err, ErrInvalidMode):
 			v.logger.Warn("Reconcile: dropping device",

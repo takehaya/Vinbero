@@ -1,12 +1,15 @@
 package vinbero
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
 
@@ -226,5 +229,193 @@ func TestPruneDevicesKeepsAltname(t *testing.T) {
 	}
 	if got := stateDevices(v); len(got) != 1 || got[0].Name != "alt1" {
 		t.Errorf("state devices = %v, want alt1", got)
+	}
+}
+
+// An attach under an altname of an attached interface returns the
+// attachment there is: under graceful restart a second one would take over
+// the first's pinned links, and a detach under either name would unpin them
+// while the other's links keep XDP on the interface. A detach under the
+// altname detaches the device.
+func TestAttachAltnameOfAttachedInterface(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	ops.ifindexes["alt1"] = 10
+	ops.altnames = map[string]bool{"alt1": true}
+	pins := newFakePins(ops)
+	v := newPinnedVinbero(t, ops, pins, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	d, err := v.AttachDevice("alt1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name != "eth1" || d.Ifindex != 10 || len(v.attached) != 1 || ops.attaches != 1 || ops.live() != 2 {
+		t.Fatalf("attach under the altname = %+v, attachments %v, links %v; want eth1's", d, v.attached, ops.open)
+	}
+	if got := stateDevices(v); len(got) != 1 || got[0].Name != "eth1" {
+		t.Errorf("state devices = %v, want eth1", got)
+	}
+	if _, err := v.AttachDevice("alt1", "generic"); !errors.Is(err, ErrModeConflict) {
+		t.Errorf("attach under the altname in another mode = %v, want ErrModeConflict", err)
+	}
+
+	if err := v.DetachDevice("alt1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := pins.attached(); len(got) != 0 || len(v.attached) != 0 || len(v.byIfindex) != 0 {
+		t.Errorf("after the detach under the altname: attached %v, attachments %v", got, v.attached)
+	}
+	if got := v.resMgr.ListDevices(); len(got) != 0 {
+		t.Errorf("state devices = %v, want none", got)
+	}
+}
+
+// An attach under the name an attached interface was renamed to, before
+// the device watch saw the rename, returns the attachment under that name.
+func TestAttachNewNameBeforeTheWatchFollows(t *testing.T) {
+	ops := newFakeLinkOps("veth1")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("veth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	renameIface(ops, "veth1", "cust1")
+	d, err := v.AttachDevice("cust1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name != "cust1" || v.attached["cust1"] == nil || len(v.attached) != 1 || ops.attaches != 1 {
+		t.Fatalf("attach under the new name = %+v, attachments %v; want veth1's under cust1", d, v.attached)
+	}
+	if got := stateDevices(v); len(got) != 1 || got[0].Name != "cust1" {
+		t.Errorf("state devices = %v, want cust1", got)
+	}
+}
+
+// A state file in which an earlier build recorded one interface under two
+// of its names attaches it once and keeps one record.
+func TestReconcileDevicesDropsTheSecondNameOfAnInterface(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth1")
+	ops.ifindexes["alt1"] = 10
+	ops.altnames = map[string]bool{"alt1": true}
+	v := newTestVinbero(t, ops, statePath)
+	for _, n := range []string{"eth1", "alt1"} {
+		if err := v.resMgr.AddDevice(n, "driver"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.ReconcileDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.attached) != 1 || ops.attaches != 1 || v.attached["eth1"] == nil {
+		t.Errorf("attachments %v after %d attaches, want eth1 once", v.attached, ops.attaches)
+	}
+	if got := stateDevices(v); len(got) != 1 || got[0].Name != "eth1" {
+		t.Errorf("state devices = %v, want eth1", got)
+	}
+}
+
+// A detach under a name that a new interface has now, while the attached
+// interface that had it was renamed and the device watch has not followed
+// yet, leaves the renamed one attached: the new interface is not attached.
+func TestDetachOldNameAfterRename(t *testing.T) {
+	ops := newFakeLinkOps("veth1")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("veth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	renameIface(ops, "veth1", "cust1")
+	ops.ifindexes["veth1"] = 20
+	if err := v.DetachDevice("veth1"); !errors.Is(err, ErrNotAttached) {
+		t.Errorf("DetachDevice(veth1) = %v, want ErrNotAttached", err)
+	}
+	if a := v.attached["cust1"]; a == nil || a.Ifindex != 10 || ops.live() != 2 {
+		t.Errorf("attachments %v, links %v; want veth1's under cust1", v.attached, ops.open)
+	}
+	if got := stateDevices(v); len(got) != 1 || got[0].Name != "cust1" {
+		t.Errorf("state devices = %v, want cust1", got)
+	}
+}
+
+// A rename that an attach follows reaches the state file also when the
+// attach itself records nothing: here it fails with a mode conflict.
+func TestFailedAttachSavesTheRenameItFollowed(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("veth1")
+	v := newTestVinbero(t, ops, statePath)
+	if _, err := v.AttachDevice("veth1", "driver"); err != nil {
+		t.Fatal(err)
+	}
+	renameIface(ops, "veth1", "cust1")
+	if _, err := v.AttachDevice("cust1", "generic"); !errors.Is(err, ErrModeConflict) {
+		t.Fatalf("AttachDevice in another mode = %v, want ErrModeConflict", err)
+	}
+	rm, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rm.ListDevices(); len(got) != 1 || got[0].Name != "cust1" {
+		t.Errorf("state file devices = %v, want cust1", got)
+	}
+}
+
+// An attach under the name of an interface that took the ifindex of a
+// deleted attached one attaches it anew instead of returning the stale
+// attachment, and the stale record goes.
+func TestAttachOnAReusedIfindex(t *testing.T) {
+	ops := newFakeLinkOps("veth9")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("veth9", ""); err != nil {
+		t.Fatal(err)
+	}
+	renameIface(ops, "veth9", "net1")
+	ops.reused = map[int]bool{10: true}
+	d, err := v.AttachDevice("net1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name != "net1" || ops.attaches != 2 || len(v.attached) != 1 || v.attached["net1"] == nil {
+		t.Errorf("attach = %+v after %d attaches, attachments %v; want net1 attached anew", d, ops.attaches, v.attached)
+	}
+	if got := stateDevices(v); len(got) != 1 || got[0].Name != "net1" {
+		t.Errorf("state devices = %v, want net1", got)
+	}
+}
+
+// A detach under the new name of a renamed interface, before the device
+// watch followed the rename, whose state write fails is retried under that
+// name: the retry writes the state, so no record of the old name is left
+// for a new interface of that name to be attached by at the next start.
+func TestDetachNewNameRetryAfterPersistFailure(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("veth1")
+	v := newTestVinbero(t, ops, statePath)
+	if _, err := v.AttachDevice("veth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	renameIface(ops, "veth1", "cust1")
+	// Renaming the new state onto a directory fails, also for root.
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.DetachDevice("cust1"); err == nil {
+		t.Fatal("detach with an unwritable state file succeeded")
+	}
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.DetachDevice("cust1"); err != nil {
+		t.Fatalf("retried detach: %v", err)
+	}
+	rm, err := netresource.NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rm.ListDevices(); len(got) != 0 {
+		t.Errorf("state on disk = %v, want none", got)
 	}
 }
