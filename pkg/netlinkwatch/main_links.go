@@ -23,7 +23,8 @@ import (
 // was added just before, which then goes into the copy after the kernel
 // removed it. So a route over a link set down or deleted lately, even one set
 // up again since, also has the table listed again, and so does a listing that
-// still holds one over a link that is still down (listAgain).
+// still holds one over a link that is still down (listAgain). A link that
+// only lost its carrier keeps its routes, and is not recorded so.
 //
 // Other removals without an event, of the IPv4 routes of a link that loses
 // its last IPv4 address and of the routes over a deleted nexthop object, are
@@ -79,7 +80,7 @@ func (w *mainRouteWatch) readLinks(ctx context.Context, updates <-chan netlink.L
 				continue
 			}
 			i := int(u.Index)
-			w.markLink(i, u.Header.Type == unix.RTM_DELLINK || u.Flags&linkState != linkState)
+			w.markLink(i, u.Header.Type == unix.RTM_DELLINK || u.Flags&unix.IFF_UP == 0)
 			if w.table.HasLink(i, false) {
 				w.requestListing()
 			}

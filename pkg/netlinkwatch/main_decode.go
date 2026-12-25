@@ -67,9 +67,6 @@ func decodeMainMsg(m []byte) (mainMsg, bool, error) {
 	if len(msg.hops) == 0 && (single.gw.IsValid() || single.ifindex > 0) {
 		msg.hops = []mainHop{single}
 	}
-	for i := range msg.hops {
-		msg.hops[i].opaque = msg.hops[i].opaque || msg.encap || msg.onlink
-	}
 	return msg, true, nil
 }
 

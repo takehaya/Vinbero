@@ -96,6 +96,7 @@ func TestMainTableResolve(t *testing.T) {
 		added("fd00:e::/48", via("fe80::1", 2), func(m *mainMsg) { m.encap = true }),
 		added("fd00:f::/48", via("fd00:9::1", 2), func(m *mainMsg) { m.hops[0].opaque = true }),
 		added("fd00:c::/48", via("fe80::1", 2), func(m *mainMsg) { m.nhid = true }),
+		added("fe80::/64", via("fd00:ff::9", 2)), // a link-local network is left out
 		added("fd00:2::/64", via("fe80::1", 2)),
 		added("fd00:2::/64", dev(3)), // not a sibling: a route of its own of the same metric
 		added("fd00:b::/48", func(m *mainMsg) { m.nhid = true }),
@@ -122,7 +123,7 @@ func TestMainTableResolve(t *testing.T) {
 		"fd00:e::1":          nil,                                    // encapsulated
 		"fd00:f::1":          nil,                                    // onlink
 		"fd00:b::1":          nil,                                    // a nexthop object without its next hops
-		"fd00:c::1":          nil,                                    // a nexthop object with its next hops
+		"fd00:c::1":          nextHops("fe80::1", 2),                 // a nexthop object with its next hops (nexthop_compat_mode)
 		"fd00:2::1":          nil,                                    // connected by a route of the metric of a gateway route
 		"fd00:a::1":          nextHops("fe80::1", 2, "fd00:a::1", 3), // the dead next hop is left out
 		"fe80::1":            nil,                                    // link-local
@@ -136,6 +137,9 @@ func TestMainTableResolve(t *testing.T) {
 		if got := table.Resolve(netip.MustParseAddr(addr)); !slices.Equal(got, want) {
 			t.Errorf("Resolve(%s) = %+v, want %+v", addr, got, want)
 		}
+	}
+	if slices.Contains(table.prefixes(), netip.MustParsePrefix("fe80::/64")) {
+		t.Error("a route to a link-local network was copied")
 	}
 	if got := table.Resolve(netip.MustParseAddr("fd00:ff::1%eth0")); got != nil {
 		t.Errorf("a zoned next hop resolved to %+v", got)
@@ -204,6 +208,23 @@ func TestMainTableUpdate(t *testing.T) {
 		t.Errorf("after the onlink sibling was removed: %+v", got)
 	}
 	apply(removed("fd00:ff::/48", via("fe80::1", 2)), true)
+
+	// A gateway route with an encapsulation is a sibling too: its event alone
+	// has it at the top level, the event of a sibling appended to it in the
+	// multipath attribute.
+	encapHop := mhop("fe80::3", 2)
+	encapHop.opaque = true
+	encap := func(m *mainMsg) { m.encap = true }
+	apply(added("fd00:ff::/48", via("fe80::3", 2), encap), true)
+	apply(added("fd00:ff::/48", multipath(mhop("fe80::1", 2), encapHop)), true)
+	apply(removed("fd00:ff::/48", via("fe80::3", 2), encap), true)
+	if got := table.Resolve(addr); !slices.Equal(got, nextHops("fe80::1", 2)) {
+		t.Errorf("after the encapsulated sibling was removed: %+v", got)
+	}
+	apply(removed("fd00:ff::/48", via("fe80::1", 2)), true)
+	if got := table.prefixes(); len(got) != 0 {
+		t.Errorf("left %v", got)
+	}
 
 	v4 := netip.MustParseAddr("192.168.1.1")
 	resolves := func(want []fib.NextHop) {
@@ -365,10 +386,8 @@ func TestDecodeMainMsg(t *testing.T) {
 		rtAttr(unix.RTA_OIF, u32(6)),
 		rtAttr(unix.RTA_PREFSRC, []byte{192, 0, 2, 1}),
 		rtAttr(unix.RTA_VIA, append([]byte{unix.AF_INET6, 0}, netip.MustParseAddr("fe80::4").AsSlice()...)))
-	onlink := mhop("fe80::4", 6)
-	onlink.opaque = true
 	if msg, _, err = decodeMainMsg(via4); err != nil || msg.dst != netip.MustParsePrefix("198.51.100.0/24") || !msg.onlink ||
-		msg.prefsrc != netip.MustParseAddr("192.0.2.1") || !slices.Equal(msg.hops, []mainHop{onlink}) {
+		msg.prefsrc != netip.MustParseAddr("192.0.2.1") || !slices.Equal(msg.hops, []mainHop{mhop("fe80::4", 6)}) {
 		t.Errorf("decoded %+v, %v", msg, err)
 	}
 
@@ -412,11 +431,25 @@ func TestRouteOverDownLink(t *testing.T) {
 		t.Error("link 8 was not set down")
 	}
 	updates := make(chan mainUpdate, 1)
+	updates <- added("192.168.0.0/16", via("10.0.0.1", 7), func(m *mainMsg) { m.table = 100 })
+	close(updates)
+	w.readTable(context.Background(), updates)
+	if _, relist := w.take(); relist {
+		t.Error("a route of another table over a link set down asked for a listing")
+	}
+	updates = make(chan mainUpdate, 1)
 	updates <- added("192.168.0.0/16", via("10.0.0.1", 7))
 	close(updates)
 	w.readTable(context.Background(), updates)
 	if _, relist := w.take(); !relist {
 		t.Error("a route over a link set down did not ask for a listing")
+	}
+
+	// Links set down before downFor are forgotten with the next link event.
+	w.down[9] = linkDown{at: time.Now().Add(-downFor), down: true}
+	w.markLink(10, false)
+	if _, ok := w.down[9]; ok {
+		t.Error("a link set down long ago is still recorded")
 	}
 }
 
@@ -445,6 +478,29 @@ func TestLinkChanged(t *testing.T) {
 		if got := linkChanged(tc.u, up); got != tc.want {
 			t.Errorf("event %d: changed = %v, want %v", i, got, tc.want)
 		}
+	}
+}
+
+// A link that loses its carrier has the table listed again when the copy
+// routes over it, but is not taken for a link set down: the kernel keeps its
+// routes, so a listing that still has them is not checked again.
+func TestCarrierLossListsAgain(t *testing.T) {
+	w := newMainRouteWatch(0, zap.NewNop(), nil)
+	w.table = NewMainTable()
+	w.table.Update(added("192.168.0.0/16", via("10.0.0.1", 4)))
+	updates := make(chan netlink.LinkUpdate, 2)
+	for _, flags := range []uint32{unix.IFF_UP | unix.IFF_LOWER_UP, unix.IFF_UP} {
+		u := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+		u.Index, u.Flags = 4, flags
+		updates <- u
+	}
+	close(updates)
+	w.readLinks(context.Background(), updates, map[int]uint32{})
+	if _, relist := w.take(); !relist {
+		t.Error("a carrier loss did not ask for a listing")
+	}
+	if got := w.downLinks(); len(got) != 0 {
+		t.Errorf("down links %v after a carrier loss", got)
 	}
 }
 

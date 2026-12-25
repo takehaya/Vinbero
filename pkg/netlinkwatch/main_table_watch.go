@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"time"
 
@@ -116,9 +117,11 @@ func (w *mainRouteWatch) readTable(ctx context.Context, updates <-chan mainUpdat
 			if !ok {
 				return
 			}
-			if p, ok := w.table.Update(u); ok {
-				w.add(MainRouteChanges{Changed: []netip.Prefix{p}})
+			p, ok := w.table.Update(u)
+			if !ok {
+				continue // not a route of the copy
 			}
+			w.add(MainRouteChanges{Changed: []netip.Prefix{p}})
 			if u.typ == unix.RTM_NEWROUTE && w.overDownLink(u.msg.hops) {
 				w.requestListing()
 			}
@@ -126,19 +129,21 @@ func (w *mainRouteWatch) readTable(ctx context.Context, updates <-chan mainUpdat
 	}
 }
 
-// linkDown is when a link was last set down, deleted or lost its carrier,
-// and whether it still is.
+// linkDown is when a link was last set down or deleted, and whether it still
+// is.
 type linkDown struct {
 	at   time.Time
 	down bool
 }
 
-// markLink records that a link was set down, deleted or lost its carrier,
-// or is up again. A link up again stays recorded until downFor has passed:
-// the event of a route the kernel removed while it was down may still come.
+// markLink records that a link was set down or deleted, or is up again. A
+// link up again stays recorded until downFor has passed: the event of a
+// route the kernel removed while it was down may still come. The links
+// recorded before that are forgotten.
 func (w *mainRouteWatch) markLink(ifindex int, down bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	maps.DeleteFunc(w.down, func(_ int, d linkDown) bool { return time.Since(d.at) >= downFor })
 	if down {
 		w.down[ifindex] = linkDown{at: time.Now(), down: true}
 	} else if d, ok := w.down[ifindex]; ok {
