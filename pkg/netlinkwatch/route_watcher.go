@@ -114,6 +114,12 @@ type RouteWatcher struct {
 	// held holds, per link and per table, the watched tables with a route
 	// held back through a link (heldBack). Guarded by mu.
 	held heldIndex
+	// carrierUpSeq counts carrier coming back (kickCarrierUp) and link
+	// subscriptions starting (kickHeldAll); carrierUpAt holds its value at
+	// the last time on each link since the last start, and carrierUpAll its
+	// value at that start. Guarded by pendingMu.
+	carrierUpSeq, carrierUpAll uint64
+	carrierUpAt                map[int]uint64
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -864,7 +870,7 @@ func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, 
 // fails then. The adds come from the last listing: a route gone by then, or
 // replaced by one that is not redistributed, is not added.
 func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
-	held := map[int]struct{}{}
+	held, since := map[int]struct{}{}, w.carrierSeq()
 	present, err := w.listPresent(table, r, r.family, held)
 	if err != nil {
 		return err
@@ -876,7 +882,7 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 		}
 		addPresent(present, latest)
 	}
-	w.noteListedHeld(table, r, held)
+	w.noteListedHeld(table, r, held, since)
 	gone, untracked := w.reconcileAddedLocked(table, r, present)
 	if r.order != nil {
 		// The order in which the prefixes lost their last route: a prefix

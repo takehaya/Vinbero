@@ -356,3 +356,66 @@ func TestCarrierBackReadsOnlyTheTablesHeldThroughTheLink(t *testing.T) {
 		t.Errorf("tables read %v, want only 100", read)
 	}
 }
+
+// noteListedHeld has a table read again with its adds when a listing of
+// both families that adds nothing (a prune or a recheck) finds a noted link
+// without a held route, or when carrier came back on a link it held a route
+// through after it took its count; a listing that adds forgets the link.
+func TestAListingNotesHeldLinksAndCatchesCarrierBack(t *testing.T) {
+	newWatcher := func(t *testing.T) *RouteWatcher {
+		w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+		w.settleDelay = 0
+		if err := w.RegisterTable(100, []string{"static"}); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	readAgain := func(w *RouteWatcher) bool {
+		_, ok := w.takePending().up[100]
+		return ok
+	}
+	for _, mode := range []syncMode{syncRemove, syncRecheck, syncAddMissing, syncAddAll} {
+		w := newWatcher(t)
+		w.held.add(10, 100)
+		r := tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: mode}
+		w.noteListedHeld(100, r, map[int]struct{}{}, w.carrierSeq())
+		adds := mode == syncAddMissing || mode == syncAddAll
+		if got := readAgain(w); got == adds {
+			t.Errorf("mode %d: read again %v", mode, got)
+		}
+		if _, noted := w.held.byLink[10][100]; noted == adds {
+			t.Errorf("mode %d: link noted %v", mode, noted)
+		}
+	}
+	for _, back := range []bool{false, true} {
+		w := newWatcher(t)
+		if !back {
+			w.onLinkUpdate(carrierEvent(10, true))
+		}
+		since := w.carrierSeq()
+		if back {
+			w.onLinkUpdate(carrierEvent(10, true))
+		}
+		w.takePending()
+		r := tableReg{gen: w.regGen[100], family: unix.AF_INET, mode: syncRemove}
+		w.noteListedHeld(100, r, map[int]struct{}{10: {}}, since)
+		if got := readAgain(w); got != back {
+			t.Errorf("carrier back after the count %v: read again %v", back, got)
+		}
+	}
+}
+
+// A link subscription that starts again forgets the links that lost
+// carrier more than a settle delay ago and keeps the times of the others.
+func TestALinkResubscriptionKeepsARecentLossOfCarrier(t *testing.T) {
+	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	w.settleDelay = time.Second
+	w.carrierLost = map[int]time.Time{10: time.Now(), 11: time.Now().Add(-2 * time.Second)}
+	w.kickHeldAll()
+	if _, ok := w.carrierLost[10]; !ok {
+		t.Error("a recent loss of carrier was forgotten")
+	}
+	if _, ok := w.carrierLost[11]; ok {
+		t.Error("an old loss of carrier was kept")
+	}
+}
