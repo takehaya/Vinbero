@@ -93,7 +93,7 @@ func TestCleanupFIB(t *testing.T) {
 			f := &cleanupFib{inventory: tc.inventory, listErr: tc.listErr, deleteErr: tc.deleteErr}
 			held := newUnicastHeld()
 			for _, p := range tc.installed {
-				held.installed[p] = netip.MustParseAddr("fd00:1::2")
+				held.installed[p] = unicastRoute{hop: netip.MustParseAddr("fd00:1::2")}
 			}
 			for _, p := range tc.pending {
 				held.pending[p] = struct{}{}

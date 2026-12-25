@@ -325,9 +325,7 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
 	recorded := a.unicast.recordedPrefixesLocked()
-	clear(a.unicast.paths)
-	clear(a.unicast.installed)
-	clear(a.unicast.pending)
+	a.unicast.forget()
 	var errs []error
 	prefixes, err := a.listedUnicast()
 	if err != nil {
@@ -867,9 +865,8 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	if nh, ok := u.installed[prefix]; ok {
-		a.logger.Info("unicast route installed",
-			zap.String("prefix", ur.Prefix), zap.Stringer("nexthop", nh))
+	if r, ok := u.installed[prefix]; ok {
+		a.logger.Info("unicast route installed", r.logFields(prefix)...)
 	}
 }
 
