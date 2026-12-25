@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -45,8 +44,13 @@ func validateMUPRouteFields(r *v1.BgpMupRoute) error {
 // The RD and the route targets take their canonical form here, so a route is
 // tracked, matched to a binding by RD and listed the same whatever spelling the
 // request uses. One that does not parse is left for the encoder to refuse.
+// route_targets_derived drops the route targets, so a route MupList returned
+// keeps following its binding when it is sent back.
 func protoToMUPRoute(r *v1.BgpMupRoute) bgp.MUPRoute {
-	rts := slices.Clone(r.GetRouteTargets())
+	var rts []string
+	if !r.GetRouteTargetsDerived() {
+		rts = slices.Clone(r.GetRouteTargets())
+	}
 	for i := range rts {
 		rts[i] = vpnid.Canonical(rts[i])
 	}
@@ -112,6 +116,10 @@ func parseMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
 	return canonicalizeMUPRoute(mr), nil
 }
 
+// canonicalizeMUPRoute writes the key fields of mr in one form, so two
+// spellings of one NLRI are one route: the prefix with its host bits clear,
+// the address in its short form, and a T2ST's TEID with the bits past its
+// TEID prefix length clear (the NLRI carries only the first teid_len bits).
 func canonicalizeMUPRoute(mr bgp.MUPRoute) bgp.MUPRoute {
 	switch mr.Type {
 	case bgp.MUPRouteTypeISD:
@@ -122,6 +130,7 @@ func canonicalizeMUPRoute(mr bgp.MUPRoute) bgp.MUPRoute {
 		mr.Prefix = canonicalPrefix(mr.Prefix)
 	case bgp.MUPRouteTypeT2ST:
 		mr.Endpoint = canonicalAddr(mr.Endpoint)
+		mr.TEID = bgp.MaskT2STTEID(mr.TEID, mr.TEIDLen)
 	}
 	return mr
 }
@@ -153,7 +162,7 @@ func withdrawMUPRoute(ctx context.Context, ctrl bgp.MUPController, mr bgp.MUPRou
 	case bgp.MUPRouteTypeDSD:
 		return ctrl.WithdrawMUPDSD(ctx, bgp.MUPDSDKey{RD: mr.RD, Address: mr.Address})
 	case bgp.MUPRouteTypeT1ST:
-		return ctrl.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: mr.RD, Prefix: mr.Prefix, TEID: mr.TEID})
+		return ctrl.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: mr.RD, Prefix: mr.Prefix})
 	case bgp.MUPRouteTypeT2ST:
 		return ctrl.WithdrawMUPT2ST(ctx, bgp.MUPT2STKey{RD: mr.RD, Endpoint: mr.Endpoint, TEID: mr.TEID, TEIDLen: mr.TEIDLen})
 	default:
@@ -168,53 +177,39 @@ func (s *BgpRouteServer) BgpAdvertiseMup(
 	if s.mup == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errBGPDisabled)
 	}
-	resp := &v1.BgpAdvertiseMupResponse{
-		Advertised: make([]*v1.BgpMupRoute, 0),
-		Errors:     make([]*v1.OperationError, 0),
-	}
-	for _, r := range req.Msg.Routes {
-		if err := s.advertiseOneMup(ctx, r); err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
-		}
-		resp.Advertised = append(resp.Advertised, r)
-	}
+	items := req.Msg.Routes
+	errs := runRouteBatch(ctx, s.opMu, items, s.advertiseOneMupLocked, s.saveRoutes)
+	resp := &v1.BgpAdvertiseMupResponse{}
+	resp.Advertised, resp.Errors = batchResults(items, errs, func(r *v1.BgpMupRoute) string { return mupRouteID(r) })
 	return connect.NewResponse(resp), nil
 }
 
-func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute) error {
+func (s *BgpRouteServer) advertiseOneMupLocked(ctx context.Context, b *routeBatch, r *v1.BgpMupRoute) error {
 	mr, err := parseMUPRoute(r)
 	if err != nil {
 		return err
 	}
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	rawRD := mr.RD
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
 	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
 		return fmt.Errorf("MUP route %s is already managed by MupService", mupRouteID(r))
 	}
-	mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
-	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
+	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
+	mr = fillMUPSIDAttrs(mr, s.locators, s.layout)
 	if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
 		return err
 	}
 	rec := managedMupFromRoute(mr)
-	matchMup := func(m netresource.ManagedMupRoute) bool {
-		pmr, err := parseManagedMUPRoute(m)
-		if err != nil {
-			return false
-		}
-		pmr.RD = canonicalizeRD(s.mup, pmr.RD)
-		return mupKeyFor(pmr) == key
-	}
-	if prev, hadPrev, err := persistBgpUpsert(s.persist, s.persist.mup, key, rec, &s.persist.unrestored.Mup, matchMup); err != nil {
-		if rbErr := s.rollbackBgpMup(ctx, mr, prev, hadPrev); rbErr != nil {
-			return errors.Join(err, rbErr)
-		}
-		return err
-	}
+	matchMup := matchMupKey(s.mup, key)
+	persistBgpUpsert(b, s.persist, s.persist.mup, key, rec, &s.persist.unrestored.Mup, matchMup,
+		func(ctx context.Context, key mupLocalKey, prev netresource.ManagedMupRoute, hadPrev bool) error {
+			if !hadPrev {
+				s.mupFollowing.remove(key)
+				s.mupSIDs.remove(key)
+			}
+			return s.rollbackBgpMup(ctx, mr, prev, hadPrev)
+		})
+	s.recordAdvertisedMupLocked(key, mr)
 	return nil
 }
 
@@ -225,51 +220,32 @@ func (s *BgpRouteServer) BgpWithdrawMup(
 	if s.mup == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errBGPDisabled)
 	}
-	resp := &v1.BgpWithdrawMupResponse{
-		Withdrawn: make([]*v1.BgpMupRoute, 0),
-		Errors:    make([]*v1.OperationError, 0),
-	}
-	for _, r := range req.Msg.Routes {
-		if err := s.withdrawOneMup(ctx, r); err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-			continue
-		}
-		resp.Withdrawn = append(resp.Withdrawn, r)
-	}
+	items := req.Msg.Routes
+	errs := runRouteBatch(ctx, s.opMu, items, s.withdrawOneMupLocked, s.saveRoutes)
+	resp := &v1.BgpWithdrawMupResponse{}
+	resp.Withdrawn, resp.Errors = batchResults(items, errs, func(r *v1.BgpMupRoute) string { return mupRouteID(r) })
 	return connect.NewResponse(resp), nil
 }
 
-func (s *BgpRouteServer) withdrawOneMup(ctx context.Context, r *v1.BgpMupRoute) error {
+func (s *BgpRouteServer) withdrawOneMupLocked(ctx context.Context, b *routeBatch, r *v1.BgpMupRoute) error {
 	mr, err := parseMUPRoute(r)
 	if err != nil {
 		return err
 	}
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
 	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
 		return fmt.Errorf("MUP route %s is managed by MupService; use MupDelete", mupRouteID(r))
 	}
-	matchMup := func(m netresource.ManagedMupRoute) bool {
-		pmr, err := parseManagedMUPRoute(m)
-		if err != nil {
-			return false
+	matchMup := matchMupKey(s.mup, key)
+	d := persistBgpDelete(b, s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
+	withdrawAfterSave(b, d, func(ctx context.Context) error {
+		if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
+			return err
 		}
-		pmr.RD = canonicalizeRD(s.mup, pmr.RD)
-		return mupKeyFor(pmr) == key
-	}
-	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
-	if err != nil {
-		return err
-	}
-	if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
-		if hadPrev || len(prevUn) != len(s.persist.unrestored.Mup) {
-			if rbErr := persistBgpReinsert(s.persist, s.persist.mup, key, prev, hadPrev, &s.persist.unrestored.Mup, prevUn); rbErr != nil {
-				return errors.Join(err, rbErr)
-			}
-		}
-		return err
-	}
+		s.mupFollowing.remove(key)
+		s.mupSIDs.remove(key)
+		return nil
+	})
 	return nil
 }

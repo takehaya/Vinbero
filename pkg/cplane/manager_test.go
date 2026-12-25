@@ -2299,9 +2299,10 @@ func TestASuccessfulReRegisterClearsTheUnrestoredRecord(t *testing.T) {
 	if len(m.Unrestored()) != 0 {
 		t.Fatalf("the stale unrestored record survived a successful re-register: %+v", m.Unrestored())
 	}
-	// Forget must refuse to touch a running plugin.
-	if err := m.Forget("declare"); err == nil || !errors.Is(err, ErrPluginNotRegistered) {
-		t.Fatalf("Forget acted on a running plugin: %v", err)
+	// Forget must refuse to touch a running plugin, and say that it runs
+	// rather than that it is gone.
+	if err := m.Forget("declare"); !errors.Is(err, ErrPluginInUse) {
+		t.Fatalf("Forget of a running plugin = %v, want ErrPluginInUse", err)
 	}
 	// The running plugin still owns its state.
 	if _, ok := ops.getV4("10.99.0.0/24"); !ok {
@@ -2337,7 +2338,7 @@ func TestForgetRefusesAPluginThatIsRunning(t *testing.T) {
 	// Simulate the window: the plugin is running and also recorded unrestored.
 	m.recordUnrestored(Registration{Name: "declare", Behaviors: []uint16{0x8001}}, errContext("persist failed"))
 
-	if err := m.Forget("declare"); err == nil || !strings.Contains(err.Error(), "running") {
+	if err := m.Forget("declare"); !errors.Is(err, ErrPluginInUse) || !strings.Contains(err.Error(), "running") {
 		t.Fatalf("Forget acted on a running plugin: %v", err)
 	}
 	// It is still running and still claimed.

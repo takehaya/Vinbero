@@ -7,9 +7,19 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-const maxRT5PendingGW = 4096
+// maxRT5PendingGW bounds the RT5s with a gateway IP. maxRT5GWRT2 bounds the
+// RT2 paths kept to resolve gateway IPs. When it is reached, a path whose IP
+// a pending RT5 names (awaited) takes the place of one whose IP none names
+// (spare): the host routes of a fabric, which no RT5 needs, must not take the
+// room of the gateways RT5s wait for. Spare paths are kept while there is room
+// so that an RT5 that comes later finds its gateway without a replay.
+const (
+	maxRT5PendingGW = 4096
+	maxRT5GWRT2     = 8192
+)
 
 type rt5GWTarget struct {
 	ip        string
@@ -36,13 +46,29 @@ type rt5RT2Key struct {
 	source bgp.PathSource
 }
 
+// rt5GWState resolves the gateway IP of RT5s (RFC 9136 §3.2) to the RT2s that
+// carry it. An RT2 path is awaited while an RT5 in pending names its IP and
+// spare otherwise; spareIPs holds the IPs with spare paths.
 type rt5GWState struct {
-	pending        map[vpnRouteKey]*rt5PendingEntry
-	pendingByGW    map[string]map[vpnRouteKey]struct{}
-	rt2ByKey       map[rt5RT2Key]rt5GWTarget
-	rt2ByIP        map[string][]rt5RT2Key
-	pendingRefused bool
-	rt2Refused     bool
+	pending     map[vpnRouteKey]*rt5PendingEntry
+	pendingByGW map[string]map[vpnRouteKey]struct{}
+	rt2ByKey    map[rt5RT2Key]rt5GWTarget
+	rt2ByIP     map[string][]rt5RT2Key
+	spareIPs    map[string]struct{}
+	// pendingRefused and rt2Refused record that an RT5, or an awaited RT2,
+	// was refused at its bound; the change that makes room owes a replay.
+	// droppedIPs holds the IPs of spare RT2s that were dropped, or gave
+	// their place to an awaited one, since the last replay one of them
+	// owed; droppedOverflow that there were more than it holds. An RT5 that
+	// comes to wait for such an IP (any IP, after an overflow) owes a
+	// replay. A dropped spare RT2 owes nothing on its own.
+	pendingRefused  bool
+	rt2Refused      bool
+	droppedIPs      map[string]struct{}
+	droppedOverflow bool
+	// replayOwed is a replay of the EVPN rib one of the above owes, taken by
+	// takeReplayOwed.
+	replayOwed bool
 }
 
 func newRT5GWState() *rt5GWState {
@@ -51,7 +77,19 @@ func newRT5GWState() *rt5GWState {
 		pendingByGW: make(map[string]map[vpnRouteKey]struct{}),
 		rt2ByKey:    make(map[rt5RT2Key]rt5GWTarget),
 		rt2ByIP:     make(map[string][]rt5RT2Key),
+		spareIPs:    make(map[string]struct{}),
+		droppedIPs:  make(map[string]struct{}),
 	}
+}
+
+func (s *rt5GWState) takeReplayOwed() bool {
+	owed := s.replayOwed
+	s.replayOwed = false
+	return owed
+}
+
+func (s *rt5GWState) awaited(ip string) bool {
+	return len(s.pendingByGW[ip]) > 0
 }
 
 func (s *rt5GWState) upsertPending(rk vpnRouteKey, entry rt5PendingEntry) bool {
@@ -65,70 +103,129 @@ func (s *rt5GWState) upsertPending(rk vpnRouteKey, entry rt5PendingEntry) bool {
 	}
 	cp := entry
 	s.pending[rk] = &cp
-	if s.pendingByGW[entry.gwIP] == nil {
-		s.pendingByGW[entry.gwIP] = make(map[vpnRouteKey]struct{})
-	}
-	s.pendingByGW[entry.gwIP][rk] = struct{}{}
+	s.linkPendingGW(entry.gwIP, rk)
 	return true
 }
 
-func (s *rt5GWState) deletePending(rk vpnRouteKey) bool {
+func (s *rt5GWState) deletePending(rk vpnRouteKey) {
 	old, ok := s.pending[rk]
 	if !ok {
-		return false
+		return
 	}
 	s.unlinkPendingGW(old.gwIP, rk)
 	delete(s.pending, rk)
 	if s.pendingRefused && len(s.pending) < maxRT5PendingGW {
 		s.pendingRefused = false
-		return true
+		s.replayOwed = true
 	}
-	return false
 }
 
+// linkPendingGW records that rk waits for gwIP. The RT2 paths of an IP that
+// becomes awaited are awaited from then on. If a spare path of the IP was
+// dropped (or more IPs than droppedIPs holds), a replay is owed.
+func (s *rt5GWState) linkPendingGW(gwIP string, rk vpnRouteKey) {
+	set := s.pendingByGW[gwIP]
+	if set == nil {
+		set = make(map[vpnRouteKey]struct{})
+		s.pendingByGW[gwIP] = set
+		delete(s.spareIPs, gwIP)
+		if _, dropped := s.droppedIPs[gwIP]; dropped || s.droppedOverflow {
+			clear(s.droppedIPs)
+			s.droppedOverflow = false
+			s.replayOwed = true
+		}
+	}
+	set[rk] = struct{}{}
+}
+
+// unlinkPendingGW records that rk no longer waits for gwIP. The paths of an
+// IP no RT5 waits for any more are kept as spare ones, which a refused
+// awaited path may take the place of now.
 func (s *rt5GWState) unlinkPendingGW(gwIP string, rk vpnRouteKey) {
 	set := s.pendingByGW[gwIP]
 	if set == nil {
 		return
 	}
 	delete(set, rk)
-	if len(set) == 0 {
-		delete(s.pendingByGW, gwIP)
+	if len(set) > 0 {
+		return
+	}
+	delete(s.pendingByGW, gwIP)
+	if len(s.rt2ByIP[gwIP]) > 0 {
+		s.spareIPs[gwIP] = struct{}{}
+	}
+	s.noteRoom()
+}
+
+// noteRoom owes a replay when an awaited RT2 was refused and there is room
+// for one now.
+func (s *rt5GWState) noteRoom() {
+	if s.rt2Refused && (len(s.rt2ByKey) < maxRT5GWRT2 || len(s.spareIPs) > 0) {
+		s.rt2Refused = false
+		s.replayOwed = true
 	}
 }
 
-func (s *rt5GWState) upsertRT2(k rt5RT2Key, target rt5GWTarget) (oldIP string, ok bool) {
-	hadSameIP := false
-	if prev, exists := s.rt2ByKey[k]; exists {
-		oldIP = prev.ip
-		if prev.ip != target.ip {
-			s.unlinkRT2IP(prev.ip, k)
-		} else {
-			hadSameIP = true
+// upsertRT2 records target for the RT2 path k, and reports whether k is
+// recorded. The IP is part of k, so a recorded path keeps its kind until an
+// RT5 starts or stops waiting for its IP.
+func (s *rt5GWState) upsertRT2(k rt5RT2Key, target rt5GWTarget) bool {
+	if _, exists := s.rt2ByKey[k]; exists {
+		s.rt2ByKey[k] = target
+		return true
+	}
+	awaited := s.awaited(target.ip)
+	if len(s.rt2ByKey) >= maxRT5GWRT2 {
+		if !awaited {
+			s.noteDropped(target.ip)
+			return false
 		}
-	} else if len(s.rt2ByKey) >= maxRT5PendingGW {
-		s.rt2Refused = true
-		return "", false
+		if !s.evictSpare() {
+			s.rt2Refused = true
+			return false
+		}
 	}
 	s.rt2ByKey[k] = target
-	if !hadSameIP {
-		s.rt2ByIP[target.ip] = append(s.rt2ByIP[target.ip], k)
+	s.rt2ByIP[target.ip] = append(s.rt2ByIP[target.ip], k)
+	if !awaited {
+		s.spareIPs[target.ip] = struct{}{}
 	}
-	return oldIP, true
+	return true
 }
 
-func (s *rt5GWState) deleteRT2(k rt5RT2Key) (oldIP string, existed, freed bool) {
+// evictSpare removes one spare path, if there is one, to make room for an
+// awaited one.
+func (s *rt5GWState) evictSpare() bool {
+	for ip := range s.spareIPs {
+		keys := s.rt2ByIP[ip]
+		s.deleteRT2(keys[len(keys)-1])
+		s.noteDropped(ip)
+		return true
+	}
+	return false
+}
+
+// noteDropped records that a spare RT2 of ip was dropped.
+func (s *rt5GWState) noteDropped(ip string) {
+	if _, known := s.droppedIPs[ip]; known {
+		return
+	}
+	if len(s.droppedIPs) >= maxRT5GWRT2 {
+		s.droppedOverflow = true
+		return
+	}
+	s.droppedIPs[ip] = struct{}{}
+}
+
+func (s *rt5GWState) deleteRT2(k rt5RT2Key) bool {
 	prev, ok := s.rt2ByKey[k]
 	if !ok {
-		return "", false, false
+		return false
 	}
 	s.unlinkRT2IP(prev.ip, k)
 	delete(s.rt2ByKey, k)
-	if s.rt2Refused && len(s.rt2ByKey) < maxRT5PendingGW {
-		s.rt2Refused = false
-		return prev.ip, true, true
-	}
-	return prev.ip, true, false
+	s.noteRoom()
+	return true
 }
 
 func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
@@ -143,6 +240,7 @@ func (s *rt5GWState) unlinkRT2IP(ip string, k rt5RT2Key) {
 	keys = keys[:last]
 	if len(keys) == 0 {
 		delete(s.rt2ByIP, ip)
+		delete(s.spareIPs, ip)
 		return
 	}
 	s.rt2ByIP[ip] = keys
@@ -172,7 +270,8 @@ func (a *Applier) resolveGWByVRFLocked(gwIP string) map[uint32]rt5GWTarget {
 		if !ok {
 			continue
 		}
-		for _, t := range a.vrfBindings.ImportTargetsForEVPNL3(cand.rts) {
+		targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(cand.rts, "")
+		for _, t := range targets {
 			if prev, exists := bestByVRF[t.ID]; !exists || rt5GWTargetBetter(cand, prev) {
 				bestByVRF[t.ID] = cand
 			}
@@ -195,20 +294,6 @@ func parseEVPNRT5Prefix(raw string) (bgp.Family, string, bool) {
 	return fam, norm, true
 }
 
-func (a *Applier) evpnL3ImportVRFs(rts []string, excluded []uint32) ([]uint32, bool) {
-	targets := a.vrfBindings.ImportTargetsForEVPNL3(rts)
-	if len(targets) == 0 {
-		return nil, false
-	}
-	vrfs := make([]uint32, 0, len(targets))
-	for _, t := range targets {
-		if !slices.Contains(excluded, t.ID) {
-			vrfs = append(vrfs, t.ID)
-		}
-	}
-	return vrfs, true
-}
-
 // ImportVRFsForEVPNL3 returns the VRFs the built-in applier places an EVPN
 // L3 route (RT5 IP Prefix or Dual-TLV RT2 IRB host route) in. The demux uses
 // it to scope plugin-claimed prefix takeovers to the overlapping VRFs only.
@@ -218,14 +303,12 @@ func (a *Applier) ImportVRFsForEVPNL3(r *bgp.EVPNRoute) []uint32 {
 	}
 	switch r.Type {
 	case bgp.EVPNRouteTypeIPPrefix:
-		vrfs, _ := a.evpnL3ImportVRFs(r.RTs, nil)
-		return vrfs
+		return a.evpnL3ImportVRFs(r.RTs, "", nil).vrfs
 	case bgp.EVPNRouteTypeMACIP:
 		if r.IPAddr == "" || r.L3SRv6SID == "" {
 			return nil
 		}
-		vrfs, _ := a.evpnIRBImportVRFs(r.RTs, nil)
-		return vrfs
+		return a.evpnL3ImportVRFs(r.RTs, vrfbgp.EVPNL3HostFamily(r), nil).vrfs
 	default:
 		return nil
 	}
@@ -253,9 +336,7 @@ func (a *Applier) logRT5Diagnostic(r *bgp.EVPNRoute, prefix string, diag vpnDiag
 }
 
 func (a *Applier) deleteRT5PendingLocked(rk vpnRouteKey) {
-	if a.rt5GW.deletePending(rk) {
-		a.vpnGroups.replay[bgp.FamilyEVPN] = struct{}{}
-	}
+	a.rt5GW.deletePending(rk)
 }
 
 func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdraw bool, excluded []uint32, llgrStale bool) {
@@ -283,7 +364,9 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 		return
 	}
 
-	vrfs, importAllowed := a.evpnL3ImportVRFs(r.RTs, excluded)
+	imp := a.evpnL3ImportVRFs(r.RTs, "", excluded)
+	a.noteEVPNL3Default(imp, r)
+	vrfs, importAllowed := imp.vrfs, imp.imported
 	if r.GWIPAddr != "" {
 		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed, llgrStale)
 		return
@@ -337,10 +420,13 @@ func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fa
 		nextHop:   r.NextHop,
 		llgrStale: llgrStale,
 	}
+	wasRefused := a.rt5GW.pendingRefused
 	if !a.rt5GW.upsertPending(rk, pending) {
 		a.removeVPNRoute(rk, nil)
-		a.logger.Warn("EVPN RT5 GW-IP pending table full; dropping route",
-			zap.String("prefix", prefix), zap.String("gw_ip", gwStr), zap.Int("limit", maxRT5PendingGW))
+		if !wasRefused {
+			a.logger.Warn("EVPN RT5 GW-IP pending table full; dropping routes until there is room",
+				zap.String("prefix", prefix), zap.String("gw_ip", gwStr), zap.Int("limit", maxRT5PendingGW))
+		}
 		return
 	}
 	a.reconcilePendingRT5Locked(rk, &pending, a.resolveGWByVRFLocked(gwStr))
@@ -406,42 +492,34 @@ func rt2OverlaySID(r *bgp.EVPNRoute) (sid string, reduced bool, ok bool) {
 }
 
 // reconcileRT5GWFromRT2Locked updates RT5 GW-IP overlay index resolution from
-// an EVPN RT2 MAC+IP event. Caller holds vpnMu and VRF ID lease.
+// an EVPN RT2 MAC+IP event. An RT2 that no VRF imports for L3 is not kept: it
+// cannot resolve a gateway, and a binding that imports it later replays the
+// EVPN rib. Caller holds vpnMu and VRF ID lease.
 func (a *Applier) reconcileRT5GWFromRT2Locked(r *bgp.EVPNRoute, src bgp.PathSource, ipStr string, withdraw, llgrStale bool) {
 	k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
-
-	if withdraw {
-		if oldIP, existed, freed := a.rt5GW.deleteRT2(k); existed {
-			if freed {
-				a.vpnGroups.replay[bgp.FamilyEVPN] = struct{}{}
-			}
-			a.reconcilePendingForGWLocked(oldIP)
-		}
-		return
-	}
 	sid, reduced, usable := rt2OverlaySID(r)
-	if !usable {
-		if oldIP, existed, freed := a.rt5GW.deleteRT2(k); existed {
-			if freed {
-				a.vpnGroups.replay[bgp.FamilyEVPN] = struct{}{}
-			}
-			a.reconcilePendingForGWLocked(oldIP)
+	// The rule of RT5s, as where the gateway is looked up (resolveGWByVRFLocked).
+	targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(r.RTs, "")
+	if withdraw || !usable || len(targets) == 0 {
+		if a.rt5GW.deleteRT2(k) {
+			a.reconcilePendingForGWLocked(ipStr)
 		}
 		return
 	}
-	oldIP, ok := a.rt5GW.upsertRT2(k, rt5GWTarget{
+	wasRefused := a.rt5GW.rt2Refused
+	if !a.rt5GW.upsertRT2(k, rt5GWTarget{
 		ip:        ipStr,
 		sid:       sid,
 		reduced:   reduced,
 		llgrStale: llgrStale,
 		nextHop:   r.NextHop,
 		rts:       slices.Clone(r.RTs),
-	})
-	if !ok {
+	}) {
+		if !wasRefused && a.rt5GW.rt2Refused {
+			a.logger.Warn("EVPN RT2 that a GW-IP RT5 waits for refused: table full; the RT5 stays uninstalled until there is room",
+				zap.String("ip", ipStr), zap.String("rd", r.RD), zap.Int("limit", maxRT5GWRT2))
+		}
 		return
-	}
-	if oldIP != "" && oldIP != ipStr {
-		a.reconcilePendingForGWLocked(oldIP)
 	}
 	a.reconcilePendingForGWLocked(ipStr)
 }

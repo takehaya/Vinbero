@@ -15,8 +15,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// dummyIfindex creates a dummy link: devmap entries must name a device
-// that exists.
+// dummyIfindex creates a dummy link, up: devmap entries must name a device
+// that exists, and the sync leaves one that is down out.
 func dummyIfindex(t *testing.T, name string) uint32 {
 	t.Helper()
 	d := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
@@ -26,6 +26,9 @@ func dummyIfindex(t *testing.T, name string) uint32 {
 	t.Cleanup(func() { _ = netlink.LinkDel(d) })
 	l, err := netlink.LinkByName(name)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
 		t.Fatal(err)
 	}
 	return uint32(l.Attrs().Index)

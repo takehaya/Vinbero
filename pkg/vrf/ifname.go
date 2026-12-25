@@ -17,7 +17,7 @@ import (
 // SIOCGIFINDEX, which tries to autoload a module for a missing name. Any
 // failure reports false, so the caller asks the resolver.
 func IfindexNamed(ifindex uint32, name string) bool {
-	got, err := ifindexName(ifindex)
+	got, err := IfindexName(ifindex)
 	return err == nil && got == name
 }
 
@@ -25,16 +25,17 @@ func IfindexNamed(ifindex uint32, name string) bool {
 // interface ifindex now, whatever its name. Like IfindexNamed it takes no
 // rtnl_lock.
 func IfindexExists(ifindex uint32) (bool, error) {
-	_, err := ifindexName(ifindex)
+	_, err := IfindexName(ifindex)
 	if errors.Is(err, unix.ENODEV) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-// ifindexName asks for the name of interface ifindex with SIOCGIFNAME, which
-// fails with ENODEV when there is none.
-func ifindexName(ifindex uint32) (string, error) {
+// IfindexName asks for the name of interface ifindex of the calling
+// thread's network namespace with SIOCGIFNAME, which fails with ENODEV when
+// there is none. Like IfindexNamed it takes no rtnl_lock.
+func IfindexName(ifindex uint32) (string, error) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return "", err

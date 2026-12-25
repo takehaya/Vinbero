@@ -11,6 +11,7 @@
 
 #include "endpoint/srv6_endpoint_core.h"
 #include "core/xdp_redirect.h"
+#include "core/ip_hop.h"
 
 // Emit a decapsulated L3 packet towards the service. The frame's Ethernet
 // header was preserved by srv6_decap*; only the ethertype (and, in static
@@ -104,6 +105,30 @@ static __always_inline int process_end_as(
 // a preceding ip6h derivation (see the comment on the target).
 
 // ========== End.AD (dynamic proxy) forward direction ==========
+
+// Whether the SRH's Next Header is the payload type the proxy serves
+// (aux->service.inner_type), the one check of the payload that End.AS's
+// decapsulation (process_end_as) makes before it changes the packet.
+// End.AD makes it before it writes the cache: a packet with another Next
+// Header, which the decap then drops, must not leave its header there, or
+// every packet the service hands back would mismatch the cached Next Header
+// and be dropped by the return path (svc_ad_payload_matches) until a good
+// forward packet seeds the row again. (Other drops after the write, of a
+// short payload or by the FIB, leave a header whose Next Header matches.)
+static __always_inline int svc_inner_nexthdr_ok(const struct sid_aux_entry *aux,
+                                                const struct ipv6_sr_hdr *srh)
+{
+    switch (aux->service.inner_type) {
+    case SVC_INNER_IPV4:
+        return srh->nexthdr == IPPROTO_IPIP;
+    case SVC_INNER_IPV6:
+        return srh->nexthdr == IPPROTO_IPV6;
+    case SVC_INNER_ETHERNET:
+        return srh->nexthdr == IPPROTO_ETHERNET;
+    default:
+        return 0;
+    }
+}
 
 // svc_ad_cache_seed captures the outer IPv6 + SRH (already SL-decremented
 // and DA-updated, i.e. ready to prepend verbatim on return) into
@@ -314,6 +339,14 @@ static __always_inline int process_end_ad(
 
     if (srh->hdrlen != (__u16)(srh->first_segment + 1) * 2)
         return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
+    if (!svc_inner_nexthdr_ok(aux, srh))
+        return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
+
+    // The segment list advances: spend the outer hop as End does (RFC 8986
+    // S05-S11). The cache keeps the decremented header, so the return path
+    // replays it; the outer header does not reach the kernel from here on.
+    if (ipv6_spend_hop(ip6h) != 0)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     if (endpoint_update_da(&ectx) != 0)
         return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
@@ -356,6 +389,12 @@ static __always_inline int process_end_am(
     int ret = endpoint_init(&ectx, ctx, ip6h, srh, entry, l3_offset);
     if (ret != 0)
         return xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP);
+
+    // The segment list advances: spend the outer hop as End does (RFC 8986
+    // S05-S11). The service hands the packet back with this header, and the
+    // return path forwards it as it comes.
+    if (ipv6_spend_hop(ip6h) != 0)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     // Masquerade: SL consumed, DA = Segment List[0] (the final segment).
     srh->segments_left = ectx.new_sl;

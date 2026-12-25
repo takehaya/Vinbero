@@ -70,3 +70,48 @@ func TestBridgeAttachEVPNReplayRunsOffTheRPC(t *testing.T) {
 		}
 	}
 }
+
+// Setup hands the VRF service the hooks that ask the server's replayer for a
+// replay (the EVPN replay of a bridge or IRB attach and the family replay of
+// an L3 surface change), and the binding manager the import filter hook: each
+// one reaches the replayer the daemon runs.
+func TestSetupWiresTheReplaysToTheReplayer(t *testing.T) {
+	replayed := make(chan []bgp.Family, 4)
+	cfg := &config.Config{}
+	cfg.InternalConfig.Server.BindAddress = lifecycleAddr
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil,
+		func(f []bgp.Family) error { replayed <- f; return nil }, zap.NewNop())
+	defer s.replayer.stop()
+	s.Setup()
+	if s.vrfSrv == nil {
+		t.Fatal("Setup built no VRF service")
+	}
+	expect := func(what string, ask func()) {
+		t.Helper()
+		ask()
+		select {
+		case got := <-replayed:
+			if !slices.Contains(got, bgp.FamilyEVPN) {
+				t.Errorf("%s replayed %v, want evpn", what, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not reach the replayer", what)
+		}
+		waitReplayerIdle(t, s.replayer)
+	}
+	if s.vrfSrv.evpnReplay == nil {
+		t.Fatal("Setup did not install the VRF service's EVPN replay")
+	}
+	expect("the attach's EVPN replay", s.vrfSrv.evpnReplay)
+	if s.vrfSrv.requestReplay == nil {
+		t.Fatal("Setup did not install the VRF service's replay request")
+	}
+	expect("the VRF service's replay request", func() { s.vrfSrv.requestReplay([]bgp.Family{bgp.FamilyEVPN}) })
+	expect("a binding's new import RT", func() {
+		if err := s.vrfBgpMgr.Bind(vrfbgp.Binding{VRFName: "evi-100", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionImport}}},
+		}}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+	})
+}
