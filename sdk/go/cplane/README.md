@@ -353,7 +353,8 @@ Encoding failures are explicit in `EncodingError`; the adapter rejects them rath
 An attribute failure can still carry a valid `BGPKey()`.
 When maintaining a view, remove the previous value of that key before decoding or filtering its replacement, so a rejected update cannot leave stale input.
 A missing key requires an explicit recovery policy such as rebuilding the view; the SDK does not provide a generic MUP/EVPN view yet.
-Withdrawals retain the destination key and NLRI and omit attributes.
+Withdrawals retain the destination key and omit attributes.
+Without an input policy they also retain the NLRI; with one, the host sends them without `BGPPath.NLRI` (see the [context route API](../../cplane-route-api.md)), and `gobgppath.Decode` refuses such a withdrawal as `ErrMalformed`, so match it by `BGPKey()`.
 
 `guest.InputFeatures()` returns a support bitmap; test `cplane.FeatureBGPPath` before requiring this input.
 This read-only import adds no capabilities and leaves `Configure` bytes unchanged.
