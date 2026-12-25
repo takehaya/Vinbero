@@ -19,7 +19,7 @@
 | Ethernet Segment (`es create`、`es df-set` / `df-clear`) | `state.json` | 回線より前、XDP attach より前に復元 ([Ethernet Segment](#ethernet-segment)) |
 | cplane plugin の module、SID 名と割り当て | cplane store (有効時) | locator 登録より前に予約を復元。再宣言が pin した entry と同じなら entry を残して grant だけ書き、違えば作り直す |
 | auto-advertise の service SID (End.DT4 / DT6 / DT2U / DT2M) と広告 | `state.json` + binding / locator | 起動時に `service_sids` に保存された SID を同じ VRF / bridge domain と locator で再利用する (`pin_maps` や `graceful_restart` の有無を問わない) ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
-| SID function / aux (`sid create`)、SID owner | `pin_maps` | 起動時および実行時の `locator create` で、pin 済み / 既存 entry の canonical な SID の function を locator の allocator で使用中に戻す ([locator](#locator)) |
+| SID function / aux (`sid create`)、SID owner、SID の保留 | `pin_maps` | 起動時および実行時の `locator create` で、pin 済み / 既存 entry の canonical な SID の function を locator の allocator で使用中に戻す ([locator](#locator))。保留中のアドレスは改めて `sid_hold_time_sec` いっぱい保留する ([configuration.md](configuration.md#settingssid_hold_time_sec)) |
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP の applier が書いた entry は、BGP の有無にかかわらず起動時に全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。BGP を有効にした `graceful_restart` の起動では、同じ ASN の VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
 | BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP の applier が書いた EVPN の FDB と peer は、BGP の有無にかかわらず起動時に消す。`graceful_restart` を有効にして BGP を有効にした起動では、消さずに掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry))。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
 | BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では、graceful restart の family の転送を受け直すまで続ける |
@@ -45,6 +45,12 @@ locator 定義、dispatch 宣言も保存し、`local-sids.version` で導入済
 aux index は pin した entry から読み、VRF ifindex はその時点で求め直します。inventory が
 欠落・破損している場合は起動を拒否します。store 無効時の SID 名は memory のみです。
 詳細は [local SID と daemon 再起動](cplane-plugin.md#local-sid-と-daemon-再起動) を参照してください。
+
+store の directory がなく、作ることもできないとき (read-only の file system、volume なしで起動した container)、
+vinberod は warning を出して store なしで動きます。何も復元せず、control-plane plugin の RPC は path を示す
+error で `failed_precondition` を返すので、再起動で失われる plugin は登録されません。
+directory があって開けないとき (読めない、または初めて使うときに書けない) は起動を止めます。そこにある plugin が
+失われるためです。参照先のない symbolic link を通る path (そこに mount されていない volume) でも起動を止めます。
 
 `pkg/netresource/manager.go` の ResourceManager が:
 1. 起動時に `state.json` を読み込み、記録されていた Bridge / VRF デバイスを netlink で確認
@@ -196,10 +202,10 @@ binding と同じく、state.json の rename が済んだ後に directory の fs
 - config が同じ名前の locator を `bgp.locators` で宣言している、または config の locator が同じ prefix を持つ場合は config を使い、保存した locator は捨てて state.json から消します。warning を 1 行出します。後で config から消しても、保存していた locator は戻りません
 - IPv4-mapped (`::ffff:0:0/96` の中) の SID を作りうる locator は登録できません。以前の版が保存したものは、warning を 1 行出して捨て、state.json から消します
 - config が宣言する名前の locator を API で作る (BGP を無効にして起動したときなど)、または消す変更は、メモリには反映しますが保存しません。名前は BGP の有無に関係なく config のものです
-- 戻した locator からの割り当てのうち、binding の auto-advertise が作る End.DT4 / DT6 と EVPN の End.DT2U / DT2M は、`state.json` の `service_sids` に記録された前回の SID を優先して再利用します ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新規の VRF や bridge domain に割り当てる前に既存分の function を予約するため、起動順や追加の VRF によって既存の SID 値がずれることはありません
+- 戻した locator からの割り当てのうち、binding の auto-advertise が作る End.DT4 / DT6 と EVPN の End.DT2U / DT2M は、`state.json` の `service_sids` に記録された前回の SID を優先して再利用します ([auto-advertise の service SID](#auto-advertise-の-service-sid))。新規の VRF や bridge domain に割り当てる前に既存分の function を予約するため、起動順や追加の VRF によって既存の SID 値がずれることはありません。`default_locator` が無く、SID を bridge domain の symmetric IRB だけが使う L3 VRF は、SID を切り出した locator が登録されている間はその locator を使い続け、そうでなければ記録された SID を持つ locator を使うので、それらの bridge domain のどれが先に有効になるかに左右されません。記録が無ければ、VRF 名の順で最初の bridge domain の `default_locator` を使います
 - 起動時に、locator を登録して前回の予約 (plugin の inventory、graceful restart で引き継ぐ auto-advertise の SID) を取った後、pin した map に残る entry のうち、登録した locator がその function に作る SID と address が一致するもの (argument の bit などを持つ直接の SID は除きます) の function を、すべて使用中にします。`sid create --locator-ref` で割り当てた SID の entry も `pin_maps` で残るので、再起動の後の自動の割り当て (auto-advertise の SID、別の `sid create --locator-ref` など) が同じ値を取って entry を上書きすることはありません。使用中の印は、その entry を消すとき (/128 の SID か uA の `sid delete`、plugin の残った entry の掃除、下の auto-advertise の SID の掃除) に外します。同じ address に別の entry が残っているとき、entry を消せなかったとき、掃除の前に entry が消えるか置き換わっていたときは外しません (次の起動まで使用中のままです)。/128 より短い prefix の SID (uA を除く) は、消しても次の再起動まで使用中のままです。起動の後に API (`locator create`) で登録した locator でも、その時点で `sid_function_map` に存在する uA / REPLACE-CSID および canonical な SID の function を同じ critical section で使用中に取り込みます
 - 前回の auto-advertise や EVPN の exporter が作った SID で、この起動が引き継がなかったものは、`graceful_restart: true` では graceful restart の掃除で、`graceful_restart: false` では起動時に消します。daemon の停止中に locator を消したか、prefix や構成を変えたために、登録したどの locator の SID でもなくなったものも同じように消します (この SID は function を持ちません)。BGP を無効にした起動は config の locator を登録しないので、このような SID を消さずに残します。`graceful_restart: true` でも、End.DT2U / DT2M のうち、entry が指す bridge の device を bridge domain がもう持っていないものは起動時に消します ([auto-advertise の service SID](#auto-advertise-の-service-sid))。entry を消せなかった SID の function は使用中のまま残します
-- locator の自動の割り当ては、空いている function を位置の順に渡します。解放した function は、位置がまだ届いていなければ位置をその先へ進め、届いていれば位置を戻さないので、自動の割り当てが auto の範囲を一周するまで渡しません。function を明示した割り当ては、解放した function もすぐに取れます。位置は保存しないので、daemon の再起動の後は範囲の先頭から始まります
+- locator の自動の割り当ては、空いている function を位置の順に、auto の範囲を一周ずつ回りながら渡します。function を解放しても位置は動きません。いまの一周の間に解放した function は、位置が `function_auto_end` を越えて先頭へ戻り、その function まで来るまで飛ばします。その locator で最後に解放した 4096 個に入る function は次の周からも飛ばすので、先頭へ戻る直前に解放した function を戻った直後に渡すことはありません。`function_auto_end` までに渡せる function がなくなったときは、位置をそこで先頭へ戻します。空いている function がすべて最後に解放した 4096 個に入るときは、自動の割り当ては失敗する代わりに、そのうち最も前に解放したものを渡します。function を明示した割り当ては、解放した function もすぐに取れます。位置も解放した function の記録も保存しないので、daemon の再起動の後は位置が範囲の先頭から始まり、再起動の前に解放した function も飛ばしません。再起動をまたいで残るのは、上で述べた、install されたままの SID の使用中の印です
 - auto-advertise の SID を消せなかったときは、その function を解放せずに使用中のまま残します (EVPN の SID と同じです)
 - pin した uA の CSID も、上の起動時の印で使用中になります (uSID locator の作成で行う取り込みは、起動時の復元では行いませんが、同じ結果になります)。uA を別の action で上書きすると、これまでどおりその時点で CSID を解放します。entry の address が、入れ子になった複数の locator に含まれるときは、そのすべてで使用中にします
 
@@ -310,7 +316,7 @@ API から登録した以下の BGP 制御状態は、`pin_maps` の有無にか
 
 ### 1 つの host で複数の vinberod
 
-1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外すためです (`graceful_restart` が無効のとき)。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。plugin の記録も別にします。XDP / TC plugin の記録は state file と同じ directory の `xdp-plugins/` に置くので、plugin を登録する daemon では `settings.state_path` を directory から分けます。control-plane plugin の記録は `settings.cplane_plugins.path` で分けます。この 2 つの directory には lock を取りません。
+1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外し (`graceful_restart` が無効のとき)、そこに pin された制御 map を消すためです ([`pin_maps.enabled: false`](#pin_mapsenabled-false-default))。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。plugin の記録も別にします。XDP / TC plugin の記録は state file と同じ directory の `xdp-plugins/` に置くので、plugin を登録する daemon では `settings.state_path` を directory から分けます。control-plane plugin の記録は `settings.cplane_plugins.path` で分けます。この 2 つの directory には lock を取りません。
 
 vinberod は起動の最初に、state file (隣の `<state_path>.lock` を使います) と pin の directory に排他 lock (`flock`) を取り、process が終わるまで持ちます。state file は directory の symbolic link をたどった先の directory にある entry、pin の directory は `..` などを整理した path で lock するので、同じ file や directory を別の書き方で指定しても同じ lock になります。state file そのものが symbolic link だと、最初の保存がその link を普通の file で置き換えるので、link の先ではなくその entry を lock します。ほかの vinberod がどちらかを使っていれば、何も読み書きせずに起動を止めます。共有したまま 2 つ目を起動すると、動いている daemon の pin した link を外し、pin した map から BGP の entry を消してから attach に失敗して終わり、動いている daemon は消えた entry を書き直さないためです。
 
@@ -318,7 +324,7 @@ vinberod は起動の最初に、state file (隣の `<state_path>.lock` を使�
 another vinberod is running with the state file /var/lib/vinbero/state.json: give each vinberod on a host its own settings.state_path
 ```
 
-pin の directory は、`pin_maps` の有無にかかわらず作ってから lock します。無効でも起動のたびに、前回の起動が残した link をそこから外すためです。`pin_maps` が無効で作れない (bpffs が無い) ときは、state file だけを lock します。
+pin の directory は、`pin_maps` の有無にかかわらず作ってから lock します。無効でも起動のたびに、前回の起動が残した link と制御 map の pin をそこから外すためです。`pin_maps` が無効で作れない (bpffs が無い) ときは、state file だけを lock します。
 
 state file の directory に書けない (read-only、空きが無い、権限が無い) ときも起動は続けます。lock file が既にあればそれを lock し、lock できなければ起動を止めます。lock file が無ければ warning を出して pin の directory だけを lock します。この場合、後で directory に書けるようになっても、起動し直すまで state file は lock されません。
 
@@ -334,6 +340,8 @@ SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`
 - 次回起動時は空の map でスタート
 - 既存エントリの引き継ぎは一切なし
 - クライアント側 (API caller) が残りの状態を保持している前提
+- SID の保留 (`settings.sid_hold_time_sec`) も daemon の終了で終わり、次の起動は 1 つも見つけない。保留時間を設定していれば、vinberod は起動時に warning を出す ([configuration.md](configuration.md#settingssid_hold_time_sec))
+- 以前に `pin_maps: true` で動いた起動が `pin_maps.path` に pin したまま残した制御 map (`pinnedControlMaps` と `sid_function_ident_map`) は、起動を終えた時点 (RPC server が listen した時点) で消して log に出す。この起動が変えた内容はその pin に届かないので、残すと後で `pin_maps: true` にした起動がこの起動より前の状態を、この間に消した entry も含めて取り戻してしまう。後で `pin_maps: true` にした起動は空の map から始まる。起動を終える前に失敗した起動は pin を残すので、その後で `pin_maps: true` に戻せば pin した状態を引き継ぐ (前の起動の link は、次に述べるとおりそれでも外す)。`links/` の directory はそれ自体の扱いに任せる。その link は起動の最初に外す ([graceful restart](#graceful-restart))。外せなかった link の program は、load されたときの map を使い続ける。消せない pin があっても daemon は止めない。warning が path を示すので、`pin_maps` を有効に戻す前にその pin を手で消す
 
 大量の SID を扱う運用では外部 DB / etcd / Kubernetes CRD 等に正本を置き、daemon 起動時に一括再投入する "external SoT" モデルが向きます。
 

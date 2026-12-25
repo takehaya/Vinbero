@@ -821,3 +821,23 @@ func TestManager_ImportTargetsForEVPNL3(t *testing.T) {
 		t.Fatal("expected Bind to reject evpn_rt5.enabled combined with endpoint_behavior")
 	}
 }
+
+// List goes in VRF name order, so the boot loops over it enable and reserve
+// in the same order on every start.
+func TestManager_ListIsSortedByVRFName(t *testing.T) {
+	m := NewManager()
+	names := []string{"red", "blue", "green", "amber", "violet", "cyan", "indigo", "black"}
+	for _, n := range names {
+		if err := m.Bind(Binding{VRFName: n, RD: "65000:1"}); err != nil {
+			t.Fatalf("Bind %s: %v", n, err)
+		}
+	}
+	for range 20 {
+		got := m.List()
+		for i := 1; i < len(got); i++ {
+			if got[i-1].VRFName >= got[i].VRFName {
+				t.Fatalf("List order %v is not by VRF name", got)
+			}
+		}
+	}
+}

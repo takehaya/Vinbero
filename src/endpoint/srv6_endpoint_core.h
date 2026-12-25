@@ -196,6 +196,12 @@ static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
     void *data_end = (void *)(long)ectx->ctx->data_end;
     __u16 l3_off = ectx->l3_offset;
 
+    // The barrier keeps the checks below in the program. A caller that has
+    // checked the IPv6 header at a variable offset from data makes them
+    // redundant to clang, but not to the verifier, to which such a check
+    // proves nothing about data itself.
+    asm volatile("" : "+r"(data));
+
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return -1;
@@ -309,7 +315,14 @@ static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(struct xdp_
     struct ipv6_sr_hdr *next = (void *)srh + len;
     if ((void *)next + 8 > data_end || next->type != IPV6_SRCRT_TYPE_4)
         return 0;
-    return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, l3_offset);
+    // One call per offset (0, 1 or 2 VLAN tags), as CALL_WITH_CONST_L3 does:
+    // a caller may hold l3_offset as a variable (End.AM's return path), and
+    // the verifier cannot follow the strip with one.
+    if (l3_offset == ETH_HLEN + 4)
+        return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, ETH_HLEN + 4);
+    if (l3_offset == ETH_HLEN + 8)
+        return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, ETH_HLEN + 8);
+    return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, ETH_HLEN);
 }
 
 // Handle USD flavor: decapsulate inner packet at SL=0
@@ -611,6 +624,15 @@ static __always_inline int endpoint_handle_usp(
     return XDP_PASS;
 }
 
+// The entry of sid_function_map that addr falls in, or NULL: the SID of
+// this node a packet to addr is for (held addresses included).
+static __always_inline struct sid_function_entry *local_sid_lookup(const __u8 *addr)
+{
+    struct lpm_key_v6 key = { .prefixlen = 128 };
+    __builtin_memcpy(key.addr, addr, IPV6_ADDR_LEN);
+    return bpf_map_lookup_elem(&sid_function_map, &key);
+}
+
 // Hand the packet to the slot of another local SID, next. Does not return
 // when the tail call succeeds; returns on failure (empty slot, tail-call
 // limit, no context), and the caller drops the packet.
@@ -633,14 +655,15 @@ static __always_inline void endpoint_handoff(
     tctx->dispatch_type = DISPATCH_HANDOFF_FAILED;
 }
 
-// The DA an advance produced (End, End.T, End.AN, REPLACE-CSID) can be a
-// local SID of this node: the segment list names two SIDs of the same node
-// in a row, e.g. [End, End.DT4]. XDP cannot reach it by forwarding to
-// itself, and the kernel would route the packet by the DA without running
-// the SID's behavior, so re-dispatch it to its own tail-call slot with its
-// own entry/aux context, like uN's shift loop does. The hop limit the
-// advance spent stands: the SID re-dispatched to is a further segment of
-// the path.
+// The DA an advance produced (End, End.T, End.AN, REPLACE-CSID,
+// End.M.GTP6.D, End.B6), or the one a service proxy's return path wrote
+// (End.AS, End.AD, End.AM), can be a local SID of this node: the segment
+// list names two SIDs of the same node in a row, e.g. [End, End.DT4]. XDP
+// cannot reach it by forwarding to itself, and the kernel would route the
+// packet by the DA without running the SID's behavior, so re-dispatch it to
+// its own tail-call slot with its own entry/aux context, like uN's shift
+// loop does. The hop limit the advance spent stands: the SID re-dispatched
+// to is a further segment of the path.
 //
 // The caller applies its own PSP first, so the dispatch shape follows the
 // packet: DISPATCH_LOCALSID while an SRH follows the IPv6 header (this one,
@@ -650,13 +673,15 @@ static __always_inline void endpoint_handoff(
 // re-derived here because a pop moves the packet.
 //
 // Each re-dispatch costs one tail call, so a chain of local SIDs longer
-// than the kernel's tail-call limit (33) fails closed partway. That is far
-// outside any real segment list or container plan.
+// than the kernel's tail-call limit (33) fails closed partway, counted as
+// LOCAL_HANDOFF_DROP. That is far outside any real segment list or
+// container plan.
 //
 // Returns 0 when no local SID matched (the caller forwards by FIB), 1 when
 // the packet is finished here with *out_action: XDP_PASS when the kernel
 // has to process its upper-layer header, XDP_DROP for a held SID address
-// or on failure. Does not return when the tail call succeeds.
+// or on failure, counted here. Does not return when the tail call
+// succeeds.
 static __always_inline int endpoint_local_redispatch(
     struct xdp_md *ctx, __u16 l3_offset, int *out_action)
 {
@@ -664,16 +689,17 @@ static __always_inline int endpoint_local_redispatch(
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
-    if ((void *)(ip6h + 1) > data_end)
+    if ((void *)(ip6h + 1) > data_end) {
+        *out_action = xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         return 1;
-    struct lpm_key_v6 key = { .prefixlen = 128 };
-    __builtin_memcpy(key.addr, &ip6h->daddr, IPV6_ADDR_LEN);
-    struct sid_function_entry *next =
-        bpf_map_lookup_elem(&sid_function_map, &key);
+    }
+    struct sid_function_entry *next = local_sid_lookup((const __u8 *)&ip6h->daddr);
     if (!next)
         return 0;
-    if (sid_entry_is_held(next))
+    if (sid_entry_is_held(next)) {
+        *out_action = xdp_drop_ctx(ctx, STATS_LOCAL_HANDOFF_DROP);
         return 1;
+    }
     __u8 dispatch = DISPATCH_LOCALSID;
     __u8 inner = 0;
     if (!ipv6_srh_follows(ip6h, data_end)) {
@@ -688,7 +714,21 @@ static __always_inline int endpoint_local_redispatch(
         return 1;
     }
     endpoint_handoff(ctx, next, l3_offset, dispatch, inner);
-    return 1; // the hand-off failed: fail closed
+    // The hand-off failed: fail closed.
+    *out_action = xdp_drop_ctx(ctx, STATS_LOCAL_HANDOFF_DROP);
+    return 1;
+}
+
+// Run the local SID at the DA of a packet that an encap or insert built
+// with FIB_ENCAP_BUILD_ONLY (End.B6, a service proxy's return), its IPv6
+// header at l3_offset. Does not return when the hand-off succeeds.
+static __always_inline int endpoint_run_built_local(struct xdp_md *ctx, __u16 l3_offset)
+{
+    int action;
+    if (endpoint_local_redispatch(ctx, l3_offset, &action))
+        return action;
+    // The SID was removed after the caller found it.
+    return xdp_drop_ctx(ctx, STATS_LOCAL_HANDOFF_DROP);
 }
 
 // ========================================================================

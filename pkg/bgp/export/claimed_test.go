@@ -1340,3 +1340,38 @@ func TestRebindOntoConflictingRDKeepsTheVRF(t *testing.T) {
 		}
 	}
 }
+
+// A removal in a claimed-behavior VRF at its max_prefixes cap takes the next
+// held-back prefix the way a VRF with the built-in SIDs does, without
+// rebuilding the routes of the whole table: it allocates no more for a large
+// table than for a small one.
+func TestClaimedVRFAtCapRefillsWithoutRebuildingTheTable(t *testing.T) {
+	const local, limit = 4000, 100
+	prefix := func(i int) netip.Prefix {
+		return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 0}), 24)
+	}
+	e, adv, _, res := newClaimedExporter(t)
+	res.set("vrf1", pluginSID)
+	b := claimedBinding()
+	b.MaxPrefixes = limit
+	if _, err := e.EnableVRF(b); err != nil {
+		t.Fatalf("EnableVRF: %v", err)
+	}
+	for i := range local {
+		e.OnRoute(testTable, prefix(i), true)
+	}
+	removed := 0
+	allocs := testing.AllocsPerRun(50, func() {
+		e.OnRoute(testTable, prefix(removed), false) // the lowest prefixes are the advertised ones
+		removed++
+	})
+	if got := len(adv.advertised); got != limit+removed {
+		t.Fatalf("advertised %d routes after %d removals at the cap, want %d", got, removed, limit+removed)
+	}
+	if last := adv.advertised[len(adv.advertised)-1].Prefix; last != prefix(limit+removed-1).String() {
+		t.Errorf("last advertised %s, want the smallest held-back prefix %s", last, prefix(limit+removed-1))
+	}
+	if allocs > 100 {
+		t.Errorf("a removal at the cap costs %.0f allocations with %d prefixes in the table, want no allocation per prefix of the table", allocs, local)
+	}
+}

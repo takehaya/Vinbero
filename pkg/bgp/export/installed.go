@@ -49,7 +49,7 @@ type InstalledSIDs struct {
 }
 
 // occupiedFunc records a nested-locator function slot taken with Occupy for a
-// stale installed SID so SweepStale/SweepStaleL2 can release it when the stale
+// stale installed SID so SweepStale can release it when the stale
 // entry is removed.
 type occupiedFunc struct {
 	locatorName string
@@ -229,18 +229,6 @@ func canonicalFunction(loc *locator.Locator, sid netip.Addr) (uint32, bool) {
 // in use and is tried again by the next call. Call it at the graceful
 // restart sweep, or right after MarkInstalledSIDs without graceful restart.
 func (s *InstalledSIDs) SweepStale() int {
-	return s.sweepStaleFiltered(false)
-}
-
-// SweepStaleL2 deletes only stale earlier-run EVPN L2 exporter SIDs (End.DT2 /
-// End.DT2M) and releases their functions. Called immediately at boot even under
-// graceful restart because EVPN routes are not retained across restart, freeing
-// the saved EVPN functions for reuse before EVPN auto-advertise starts.
-func (s *InstalledSIDs) SweepStaleL2() int {
-	return s.sweepStaleFiltered(true)
-}
-
-func (s *InstalledSIDs) sweepStaleFiltered(onlyL2 bool) int {
 	if s == nil {
 		return 0
 	}
@@ -256,10 +244,7 @@ func (s *InstalledSIDs) sweepStaleFiltered(onlyL2 bool) int {
 	}
 	sharing := byAddress(entries)
 	sids := make([]netip.Addr, 0, len(s.stale))
-	for sid, st := range s.stale {
-		if onlyL2 && !isL2ServiceAction(st.action) {
-			continue
-		}
+	for sid := range s.stale {
 		sids = append(sids, sid)
 	}
 	sort.Slice(sids, func(i, j int) bool { return sids[i].Less(sids[j]) })

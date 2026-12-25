@@ -49,16 +49,17 @@ RPC で attach した device は state file (`settings.state_path`) の `devices
 
 起動時の順序は次のとおりです。
 
-1. `internal.devices` を attach します。失敗すると起動を中止します
-2. `netresource.Reconcile` が VRF と bridge を復元します
-3. state の `devices` を記録された mode で attach し直します
+1. `netresource.Reconcile` が VRF と bridge を復元します
+2. VRF object を復元し、`ingress_vrf_map` と policy を書きます ([vrf.md](vrf.md#永続化と-boot))。前回の BGP applier が書いた entry を片付けます ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))
+3. `internal.devices` を attach します。失敗すると起動を中止します
+4. state の `devices` を記録された mode で attach し直します
 
-3 は fail-closed にしていません。1 つの veth のために node 全体の data plane を止めないためです。
+4 は fail-closed にしていません。1 つの veth のために node 全体の data plane を止めないためです。
 
 - interface が消えている entry (daemon の停止中に pod が消えた、host が再起動した) と mode が不正な entry は、warning を出して state から外します
 - それ以外の理由で attach に失敗した entry は、warning を出して state に残します。一時的な失敗で device を忘れないためです。次の起動で attach し直し、不要なら `DeviceDetach` で記録を消せます
 - `internal.devices` に移った名前の entry は、config が持ち主になるので外します
-- `graceful_restart` では、1 と 3 で pin した link を引き継ぎ、引き継げなかった device だけを新しく attach します。3 の後、どの device にも引き継がれなかった pin (config から外した device、state から外れた device、attach し直せなかった device) を外します。`DeviceDetach` と interface の消滅でも pin を外します
+- `graceful_restart` では、3 と 4 で pin した link を引き継ぎ、引き継げなかった device だけを新しく attach します。4 の後、どの device にも引き継がれなかった pin (config から外した device、state から外れた device、attach し直せなかった device) を外します。`DeviceDetach` と interface の消滅でも pin を外します
 
 state への書き込みに失敗した場合、attach / detach の結果は残したままエラーを返します。attach は retry すれば state も書き直します。detach の retry は、device が既に外れていても state を書き直して成功します。
 
@@ -122,7 +123,7 @@ xdp モードの BUM ([bum_mode.md](bum_mode.md)) の devmap と `bum_tx_map` �
 
 ## 排他
 
-attach の表は `pkg/vinbero` が mutex 1 つで守ります。attach / detach / list / 起動時の再 attach と終了時の一括 detach はこの mutex の下で行い、state file への書き込みもその中で行います。そのため同じ interface への attach と detach が並行しても、kernel と state の順序は入れ替わりません。`DeviceService` の handler は lock を持ちません。
+attach の表は `pkg/vinbero` が mutex 1 つで守ります。attach / detach / list / 起動時の再 attach と終了時の一括 detach はこの mutex の下で行い、memory 上の state の変更もその中で行います。実行時の attach と detach は mutex を放してから state file の書き込みを待つので、その間の attach と detach は 1 回の書き込みにまとまります (attach されていない device の detach のやり直しは mutex の下で書きます)。そのため同じ interface への attach と detach が並行しても、kernel と state の順序は入れ替わりません。`DeviceService` の handler は lock を持ちません。
 
 ## 関連ドキュメント
 
