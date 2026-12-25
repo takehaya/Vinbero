@@ -84,12 +84,42 @@ type SidFunctionServer struct {
 	// in removeOneSidFunction; nil outside tests.
 	afterCircuitRead func(prefix string)
 	// afterCircuitBind runs between the proxy circuit bind and the SID
-	// write in createOneSidFunction; nil outside tests.
-	afterCircuitBind func(prefix string)
+	// write in createOneSidFunction, and an error it returns fails the
+	// create there; nil outside tests.
+	afterCircuitBind func(prefix string) error
 	// vrfPorts lists the VRF member ports whose packets local SIDs take
 	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
 	vrfPorts     func() ([]vrf.SIDPort, error)
 	onClaimedSID func(netip.Addr)
+	// followers re-advertise the routes whose attributes come from the SID
+	// function covering their SID or from its locator, after a create,
+	// delete, flush, hold release or locator change.
+	followers []SidFunctionFollower
+}
+
+// SetSidFunctionFollowers installs the servers whose local routes take
+// attributes from the SID function covering their SID (the MUP ISD and DSD).
+// Call before serving.
+func (s *SidFunctionServer) SetSidFunctionFollowers(f ...SidFunctionFollower) {
+	s.followers = f
+}
+
+// followSidFunctions hands the trigger prefixes a create, delete, flush,
+// hold release or locator change touched to the followers. It runs after mu is released, and whether or not
+// the change succeeded: a follower only re-advertises what the maps now
+// give another attribute.
+func (s *SidFunctionServer) followSidFunctions(ctx context.Context, prefixes ...string) {
+	if len(s.followers) == 0 {
+		return
+	}
+	parsed := parseSidPrefixes(prefixes)
+	if len(parsed) == 0 {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	for _, f := range s.followers {
+		f.FollowSidFunctions(ctx, parsed)
+	}
 }
 
 // SetVRFPortCheck installs the lister SidFunctionCreate uses to name the
@@ -131,6 +161,13 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	req *connect.Request[v1.SidFunctionCreateRequest],
 ) (*connect.Response[v1.SidFunctionCreateResponse], error) {
 	resp, err := s.createSidFunctions(req.Msg.SidFunctions)
+	// A request item names the prefix it wrote, also when a locator_ref
+	// allocated it (resolveLocatorRef writes it in).
+	prefixes := make([]string, 0, len(req.Msg.SidFunctions))
+	for _, sf := range req.Msg.SidFunctions {
+		prefixes = append(prefixes, sf.GetTriggerPrefix())
+	}
+	s.followSidFunctions(ctx, prefixes...)
 	if err != nil {
 		return nil, err
 	}
@@ -350,19 +387,19 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	// non-proxy action — must unbind the old circuit or it is orphaned
 	// forever (a permanent black-hole on that port, surviving restart via
 	// the pinned map).
-	oldIf, oldVlan, hadOldCircuit := s.captureProxyCircuit(sidFunc.TriggerPrefix)
+	// The entry is also what learned the End.AD cache row of its circuit.
+	replaced, hadOldCircuit := s.captureProxyEntry(sidFunc.TriggerPrefix)
 
 	// Proxy SIDs bind their return circuit before the SID goes live so the
 	// draft's one-proxy-per-IFACE-IN rule is enforced atomically
 	// (CreateServiceIngress uses a no-exist update). The defer unbinds it
 	// again when any later step fails.
-	rebound := false
-	if isProxyAction(v1.Srv6LocalAction(entry.Action)) {
-		unbind, changed, err := s.bindProxyCircuit(sidFunc)
+	proxy := isProxyAction(v1.Srv6LocalAction(entry.Action))
+	if proxy {
+		unbind, err := s.bindProxyCircuit(sidFunc)
 		if err != nil {
 			return err
 		}
-		rebound = changed
 		defer func() {
 			if !committed {
 				unbind()
@@ -370,7 +407,9 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 		}()
 	}
 	if s.afterCircuitBind != nil {
-		s.afterCircuitBind(sidFunc.TriggerPrefix)
+		if err := s.afterCircuitBind(sidFunc.TriggerPrefix); err != nil {
+			return err
+		}
 	}
 
 	if err := s.writeSidFunction(sidFunc, entry, aux, id); err != nil {
@@ -378,10 +417,13 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	}
 	committed = true
 
-	// The bind dropped the End.AD cache row of a changed binding, but until
-	// the write above the old entry still took forward packets and could
-	// learn the row again with its old header. Drop it once more.
-	if rebound {
+	// The End.AD cache row of the circuit holds the outer header forward
+	// packets had for the entry the write replaced, which took them until
+	// now. Unless that entry was the same proxy on the same circuit with
+	// the same inner type, the header is stale: drop the row. Deciding by
+	// the replaced entry, not by the binding, also covers a binding
+	// already changed by an earlier create that stopped before its write.
+	if proxy && !replaced.learnsLike(entry, aux) {
 		_ = s.mapOps.DeleteAdCache(sidFunc.GetIfaceIn(), uint16(sidFunc.GetVlanIn()))
 	}
 
@@ -398,7 +440,7 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	// stale binding now. Skip when the circuit is unchanged: the bind
 	// above already replaced it (same-SID re-bind).
 	if hadOldCircuit {
-		s.unbindSupersededCircuit(sidFunc, entry, oldIf, oldVlan)
+		s.unbindSupersededCircuit(sidFunc, entry, replaced.svc.IfaceIn, replaced.svc.VlanIn)
 	}
 	return nil
 }
@@ -406,18 +448,17 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 // bindProxyCircuit binds the return circuit of the proxy SID sidFunc and
 // returns how to undo the bind: a fresh bind is unbound, a same-SID re-bind
 // restores the previous binding instead of leaving the circuit
-// half-updated. changed reports a binding replaced by a different one
-// (bpf.ServiceIngressChanged).
-func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (undo func(), changed bool, err error) {
+// half-updated.
+func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (undo func(), err error) {
 	ingress, err := s.buildServiceIngress(sidFunc)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	ifaceIn := sidFunc.GetIfaceIn()
 	vlanIn := uint16(sidFunc.GetVlanIn())
 	prev, err := s.mapOps.CreateServiceIngress(ifaceIn, vlanIn, ingress)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	return func() {
 		if prev == nil {
@@ -425,7 +466,7 @@ func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (undo func
 		} else {
 			_ = s.mapOps.RestoreServiceIngress(ifaceIn, vlanIn, prev)
 		}
-	}, prev != nil && bpf.ServiceIngressChanged(prev, ingress), nil
+	}, nil
 }
 
 // writeSidFunction writes the SID entry of sidFunc owned by the RPC and
@@ -1104,6 +1145,13 @@ func (s *SidFunctionServer) SidFunctionDelete(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionDeleteRequest],
 ) (*connect.Response[v1.SidFunctionDeleteResponse], error) {
+	resp := s.deleteSidFunctions(req.Msg.TriggerPrefixes)
+	s.followSidFunctions(ctx, req.Msg.TriggerPrefixes...)
+	return connect.NewResponse(resp), nil
+}
+
+// deleteSidFunctions is SidFunctionDelete's change, under mu.
+func (s *SidFunctionServer) deleteSidFunctions(prefixes []string) *v1.SidFunctionDeleteResponse {
 	resp := &v1.SidFunctionDeleteResponse{
 		DeletedTriggerPrefixes: make([]string, 0),
 		Errors:                 make([]*v1.OperationError, 0),
@@ -1112,7 +1160,7 @@ func (s *SidFunctionServer) SidFunctionDelete(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, prefix := range req.Msg.TriggerPrefixes {
+	for _, prefix := range prefixes {
 		if err := s.deleteOneSidFunction(prefix); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: prefix,
@@ -1122,8 +1170,7 @@ func (s *SidFunctionServer) SidFunctionDelete(
 		}
 		resp.DeletedTriggerPrefixes = append(resp.DeletedTriggerPrefixes, prefix)
 	}
-
-	return connect.NewResponse(resp), nil
+	return resp
 }
 
 // entryRemainsAt reports whether an installed SID entry (another prefix
@@ -1282,6 +1329,7 @@ func (s *SidFunctionServer) SidFunctionFlush(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionFlushRequest],
 ) (*connect.Response[v1.SidFunctionFlushResponse], error) {
+	defer s.followSidFunctions(ctx, "::/0")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -2289,19 +2337,45 @@ func (s *SidFunctionServer) buildServiceIngress(sidFunc *v1.SidFunction) (*bpf.S
 // names a proxy SID, so delete/flush can clean service_ingress_map after
 // the SID entry goes away.
 func (s *SidFunctionServer) captureProxyCircuit(prefix string) (ifaceIn uint32, vlanIn uint16, ok bool) {
+	p, ok := s.captureProxyEntry(prefix)
+	return p.svc.IfaceIn, p.svc.VlanIn, ok
+}
+
+// proxyEntry is the live proxy SID entry of a prefix: its action and its
+// service aux (return circuit, inner type).
+type proxyEntry struct {
+	action uint8
+	svc    bpf.SidAuxService
+}
+
+// captureProxyEntry returns the proxy entry installed for prefix when it
+// has a return circuit.
+func (s *SidFunctionServer) captureProxyEntry(prefix string) (proxyEntry, bool) {
 	entry, err := s.mapOps.GetSidFunction(prefix)
 	if err != nil || entry == nil || entry.AuxIndex == 0 {
-		return 0, 0, false
+		return proxyEntry{}, false
 	}
 	if !isProxyAction(v1.Srv6LocalAction(entry.Action)) {
-		return 0, 0, false
+		return proxyEntry{}, false
 	}
 	aux, err := s.mapOps.GetSidAux(uint32(entry.AuxIndex))
 	if err != nil || aux == nil {
-		return 0, 0, false
+		return proxyEntry{}, false
 	}
 	svc := bpf.SidAuxServiceData(aux)
-	return svc.IfaceIn, svc.VlanIn, svc.IfaceIn != 0
+	return proxyEntry{action: entry.Action, svc: *svc}, svc.IfaceIn != 0
+}
+
+// learnsLike reports whether the new proxy entry and aux would learn an
+// End.AD cache row with the same outer header as p (the zero proxyEntry,
+// no entry, never does): the same action on the same circuit with the
+// same inner type.
+func (p proxyEntry) learnsLike(entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry) bool {
+	if p.svc.IfaceIn == 0 || aux == nil || p.action != entry.Action {
+		return false
+	}
+	svc := bpf.SidAuxServiceData(aux)
+	return p.svc.IfaceIn == svc.IfaceIn && p.svc.VlanIn == svc.VlanIn && p.svc.InnerType == svc.InnerType
 }
 
 // encodePluginAuxJSON resolves the plugin's BTF aux type and asks the
@@ -2585,6 +2659,9 @@ func (s *SidFunctionServer) DeleteLocatorGuarded(name string, force bool) error 
 	if s.locatorMgr == nil {
 		return errors.New("locator manager is not wired up")
 	}
+	if loc, ok := s.locatorMgr.Get(name); ok {
+		defer s.followSidFunctions(context.Background(), loc.Prefix.String())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !force && s.mapOps != nil {
@@ -2648,6 +2725,8 @@ func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 	if s.locatorMgr == nil {
 		return errors.New("locator manager is not wired up")
 	}
+	// The locator of a SID gives its SID Structure (sidStructureFromLocators).
+	defer s.followSidFunctions(context.Background(), loc.Prefix.String())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

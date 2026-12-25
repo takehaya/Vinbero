@@ -35,18 +35,26 @@ type BgpRouteServer struct {
 	persist               *bgpRoutePersistence
 	mupConflictCheck      func(mupLocalKey) bool
 	srPolicyConflictCheck func(uint32, netip.Addr) bool
+	// mupFollowing holds the advertised MUP routes whose route targets
+	// follow their binding (FollowBindingRouteTargets). Guarded by opMu.
+	mupFollowing mupFollowIndex[bgp.MUPRoute]
+	// mupSIDs holds the advertised ISDs and DSDs by their SID
+	// (FollowSidFunctions). Guarded by opMu.
+	mupSIDs mupSIDIndex[bgp.MUPRoute]
 }
 
 func NewBgpRouteServer(advertiser bgp.RouteAdvertiser, srPolicy bgp.SRPolicyController, evpn bgp.EVPNController, mup bgp.MUPController, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *BgpRouteServer {
 	return &BgpRouteServer{
-		advertiser:  advertiser,
-		srPolicy:    srPolicy,
-		evpn:        evpn,
-		mup:         mup,
-		vrfBindings: vrfBindings,
-		locators:    locators,
-		opMu:        &sync.Mutex{},
-		persist:     newBgpRoutePersistence(),
+		advertiser:   advertiser,
+		srPolicy:     srPolicy,
+		evpn:         evpn,
+		mup:          mup,
+		vrfBindings:  vrfBindings,
+		locators:     locators,
+		opMu:         &sync.Mutex{},
+		persist:      newBgpRoutePersistence(),
+		mupFollowing: make(mupFollowIndex[bgp.MUPRoute]),
+		mupSIDs:      newMupSIDIndex[bgp.MUPRoute](),
 	}
 }
 

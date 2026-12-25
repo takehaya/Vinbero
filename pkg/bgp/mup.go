@@ -42,25 +42,32 @@ func (t MUPRouteType) String() string {
 // (a 4-octet global and a 2-octet local administrator). All three are zero
 // when the route carries none. A route Vinbero advertises carries the 2-octet
 // AS form only.
+//
+// RTsFromBinding marks a local route whose RTs are its VRF binding's export
+// route targets rather than its own, and NextHopFromDaemon one whose NextHop
+// is the daemon's bgp.global.next_hop rather than its own. Neither is
+// encoded, and a received route never has them.
 type MUPRoute struct {
-	Type             MUPRouteType
-	RD               string
-	RTs              []string
-	Prefix           string
-	Address          string
-	TEID             uint32
-	TEIDLen          uint8
-	QFI              uint8
-	RQI              uint8
-	Endpoint         string
-	Source           string
-	SegmentID2       uint16
-	SegmentID4       uint32
-	SegmentIDType    uint8
-	SRv6SID          string
-	NextHop          string
-	SIDStructure     SIDStructure
-	EndpointBehavior uint16
+	Type              MUPRouteType
+	RD                string
+	RTs               []string
+	RTsFromBinding    bool
+	NextHopFromDaemon bool
+	Prefix            string
+	Address           string
+	TEID              uint32
+	TEIDLen           uint8
+	QFI               uint8
+	RQI               uint8
+	Endpoint          string
+	Source            string
+	SegmentID2        uint16
+	SegmentID4        uint32
+	SegmentIDType     uint8
+	SRv6SID           string
+	NextHop           string
+	SIDStructure      SIDStructure
+	EndpointBehavior  uint16
 }
 
 // The Direct Segment Identifier sub-types of the BGP MUP Extended Community
@@ -110,11 +117,15 @@ type (
 		RD      string
 		Address string
 	}
+	// MUPT1STKey holds no TEID: the T1ST NLRI is keyed on the RD and
+	// the prefix alone (draft-ietf-bess-mup-safi-01 §3.1.3), so a new TEID
+	// for a prefix replaces the route of the old one.
 	MUPT1STKey struct {
 		RD     string
 		Prefix string
-		TEID   uint32
 	}
+	// MUPT2STKey holds the TEID prefix: TEID's TEIDLen high-order bits
+	// (MaskT2STTEID); the bits past TEIDLen are not part of the key.
 	MUPT2STKey struct {
 		RD       string
 		Endpoint string
@@ -122,6 +133,17 @@ type (
 		TEIDLen  uint8
 	}
 )
+
+// MaskT2STTEID clears the bits of teid past its teidLen high-order ones.
+// A T2ST carries a TEID prefix (draft-ietf-bess-mup-safi-01 §3.1.4): the
+// receiver reads only the first teidLen bits, so two TEIDs that differ past
+// them name one route. teidLen 0 gives 0, and one above 32 keeps every bit.
+func MaskT2STTEID(teid uint32, teidLen uint8) uint32 {
+	if teidLen >= 32 {
+		return teid
+	}
+	return teid & ^(^uint32(0) >> teidLen)
+}
 
 // MUPController advertises Vinbero's local BGP MUP routes (SAFI 85).
 type MUPController interface {

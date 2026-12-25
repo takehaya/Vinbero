@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -51,12 +52,59 @@ func (m *MapOperations) releaseAuxAt(key *LpmKeyV6, idx uint32, due time.Time) {
 	m.auxReleases = append(m.auxReleases, auxRelease{idx: idx, key: k, due: due})
 }
 
-// releaseAux releases idx, which the entry at key referred to, at once if
-// no entry refers to it now. One that cannot be released is logged and
-// stays queued for ReleaseDueAux. The caller holds sidLifecycle.
+// releaseAux releases idx, which the entry at key referred to, at once
+// unless the entry now at key refers to it (H15). A builtin index belongs
+// to the one entry it was allocated for, so that entry decides, in a few
+// lookups whatever the size of the map, as a deletion's does; a scan of
+// every entry is left to ReleaseDueAux, once per call. One that cannot be
+// released is logged and stays queued for ReleaseDueAux. The caller holds
+// sidLifecycle.
 func (m *MapOperations) releaseAux(key *LpmKeyV6, idx uint32) {
 	m.releaseAuxAt(key, idx, m.sidNow())
-	m.releaseQueuedAux(func(r auxRelease) bool { return r.idx == idx })
+	var taken, kept []auxRelease
+	for _, r := range m.auxReleases {
+		if r.idx == idx {
+			taken = append(taken, r)
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	if len(taken) == 0 {
+		return
+	}
+	if key != nil && m.auxReferencedAt(key, idx) {
+		m.auxReleases = kept // left to that entry, whose removal frees it
+		return
+	}
+	for i := range taken {
+		if m.tryReleaseAux(&taken[i]) {
+			break // freed: the other rows of idx are done with it
+		}
+		kept = append(kept, taken[i])
+	}
+	m.auxReleases = kept
+}
+
+// releaseReplacedAux releases idx, which the entry at key referred to until
+// an upsert put another index in its place, at once. A builtin index is
+// handed to one entry only, and a start reserves one that several entries
+// of an earlier version refer to (RecoverAuxIndices), so no other entry
+// refers to it; unlike releaseAux this adds no count of every entry's
+// references to the upsert. Only a builtin index is released, grant first.
+// A record of idx already queued (from an earlier release that failed)
+// goes, so that it cannot free the index after it was handed out again. A
+// release whose grant cannot be withdrawn is logged and queued for
+// ReleaseDueAux. The caller holds sidLifecycle.
+func (m *MapOperations) releaseReplacedAux(key *LpmKeyV6, idx uint32) {
+	if m.auxAlloc.OwnerOf(idx) != AuxOwnerBuiltin {
+		return
+	}
+	m.auxReleases = slices.DeleteFunc(m.auxReleases, func(r auxRelease) bool { return r.idx == idx })
+	copied := *key
+	r := auxRelease{idx: idx, key: &copied}
+	if !m.tryReleaseAux(&r) {
+		m.auxReleases = append(m.auxReleases, r)
+	}
 }
 
 // ReleaseDueAux releases the queued aux indices whose time has come and

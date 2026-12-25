@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"debug/elf"
 	"encoding/binary"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -196,14 +197,19 @@ func lineInfoExt(t *testing.T, count, held uint32) testSection {
 	return testSection{name: ".BTF.ext", typ: elf.SHT_PROGBITS, data: buf.Bytes()}
 }
 
-// typedefChain returns a raw .BTF of n typedefs, each of the next. They are
-// named .kconfig, which the loader looks up and thereby decodes.
+// typedefChain returns a raw .BTF of n typedefs, each of the next. The first
+// is named .kconfig, which the loader looks up and thereby decodes the chain;
+// the others have no name, as more of one name are refused.
 func typedefChain(t *testing.T, n int) testSection {
 	t.Helper()
 	const kindInt, kindTypedef = 1 << 24, 8 << 24
 	types := make([]uint32, 0, 3*n+4)
 	for i := range n {
-		types = append(types, 1, kindTypedef, uint32(i+2))
+		name := uint32(0)
+		if i == 0 {
+			name = 1
+		}
+		types = append(types, name, kindTypedef, uint32(i+2))
 	}
 	types = append(types, 1, kindInt, 4, 32)
 	size := uint32(4 * len(types))
@@ -460,7 +466,7 @@ func TestLoadPluginCollectionSpec_CountsReferredStrings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := checkPluginTypes(f, &copyBudget{left: maxPluginCopiedSize}); err != nil {
+	if _, err := checkPluginTypes(f, &copyBudget{left: maxPluginCopiedSize}, nil); err != nil {
 		t.Error(err)
 	}
 }
@@ -518,7 +524,7 @@ func TestLoadPluginCollectionSpec_CopiesWithinBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := checkPluginSymbols(f, &copyBudget{left: maxPluginCopiedSize}, 0); err != nil {
+		if _, _, err := checkPluginSymbols(f, &copyBudget{left: maxPluginCopiedSize}, 0); err != nil {
 			t.Error(err)
 		}
 	}
@@ -559,4 +565,63 @@ func TestLoadPluginCollectionSpec_Accepts(t *testing.T) {
 	if spec.Maps["m"] == nil || spec.Maps[".bss"] == nil || spec.Maps[".bss"].ValueSize != 1<<20 {
 		t.Errorf("maps: %v", spec.Maps)
 	}
+}
+
+// sharedNameTypes returns n distinct types whose names, flavours aside, are
+// all name: the type itself, then flavours of it.
+func sharedNameTypes(name string, n int) []btf.Type {
+	types := []btf.Type{&btf.Int{Name: name, Size: 4}}
+	for i := 1; i < n; i++ {
+		types = append(types, &btf.Int{Name: fmt.Sprintf("%s___%d", name, i), Size: uint32(1 + i%8)})
+	}
+	return types
+}
+
+// The BTF library looks a type up among every type of its name, dropping the
+// flavours one by one, so each lookup costs the square of their number; the
+// parser looks up the name of each section, .kconfig, .ksyms and .maps, and
+// the validator <program>_aux. More types of one of these names than a
+// compiler makes are refused, flavours and identical names alike. Other names
+// are not looked up, and clang gives every bpf_printk in a function f a static
+// "f.____fmt.N", all "f._" up to the last "___".
+func TestLoadPluginCollectionSpec_SharedTypeNames(t *testing.T) {
+	refused := func(what string, sections ...testSection) {
+		t.Helper()
+		if _, err := LoadPluginCollectionSpec(buildELF(t, sections...)); err == nil || !strings.Contains(err.Error(), "share the name") {
+			t.Errorf("%s: got error %v", what, err)
+		}
+	}
+	accepted := func(what string, sections ...testSection) {
+		t.Helper()
+		if _, err := LoadPluginCollectionSpec(buildELF(t, sections...)); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	over := maxPluginSharedTypeName + 1
+	refused("flavours of .kconfig", btfSection(t, sharedNameTypes(".kconfig", over)...))
+	same := make([]btf.Type, 0, over)
+	for i := range over {
+		same = append(same, &btf.Int{Name: "x", Size: uint32(1 + i%8)})
+	}
+	section := testSection{name: "x", typ: elf.SHT_PROGBITS, data: make([]byte, 8)}
+	refused("types named as a section", btfSection(t, same...), section)
+	program := testSection{name: "xdp", typ: elf.SHT_PROGBITS, flags: elf.SHF_EXECINSTR, data: make([]byte, 8), symbol: "p"}
+	refused("flavours of a program's _aux", btfSection(t, sharedNameTypes("p_aux", over)...), program)
+	// The library looks ___p_aux up as it is, and indexes ___p_aux___N under it.
+	underscored := program
+	underscored.symbol = "___p"
+	flavours := []btf.Type{}
+	for i := range over {
+		flavours = append(flavours, &btf.Int{Name: fmt.Sprintf("___p_aux___%d", i), Size: 1})
+	}
+	refused("flavours of the _aux of a program named ___p", btfSection(t, flavours...), underscored)
+
+	accepted("types of a name nothing looks up", btfSection(t, same...))
+	fmts := []btf.Type{}
+	for i := range 2 * over {
+		fmts = append(fmts, &btf.Int{Name: fmt.Sprintf("p.____fmt.%d", i), Size: 1})
+	}
+	accepted("bpf_printk formats", btfSection(t, fmts...), program)
+	within := append(sharedNameTypes(".kconfig", maxPluginSharedTypeName), sharedNameTypes("x", maxPluginSharedTypeName)...)
+	accepted("as many as the limit", btfSection(t, within...), section)
 }
