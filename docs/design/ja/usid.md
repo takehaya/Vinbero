@@ -259,7 +259,7 @@ vinbero sid create --trigger-prefix fd00:aaaa:b002::/48 --action END_UN --flavor
 
 ## REPLACE-C-SID (End / End.X / End.T)
 
-RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE` (29) と `END_X_REPLACE` (30) として実装しています。NEXT-C-SID が DA の中で shift するのに対し、REPLACE は packed container を SRH の segment list に置き、DA の Argument 下位 bit (LNFL=32 なら 2 bit、16 なら 3 bit) が container 内の index を運びます。endpoint は container を歩く間も跨ぐときも DA の C-SID 部分 (bits [LBL..LBL+LNFL-1]) だけを書き換えます (跨ぎでは index を K-1 に戻すだけです)。次の 128 bit SID を丸ごとロードするのは、container が zero C-SID で早期に終わったとき (R06-R10) だけで、そのとき segment list の次の entry は packed container でなく完全な SID です (RFC の R01-R21)。
+RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE` (29) と `END_X_REPLACE` (30) として実装しています。NEXT-C-SID が DA の中で shift するのに対し、REPLACE は packed container を SRH の segment list に置き、DA の Argument 下位 bit (LNFL=32 なら 2 bit、16 なら 3 bit) が container 内の index を運びます。endpoint は container を歩く間も跨ぐときも DA の C-SID 部分 (bits [LBL..LBL+LNFL-1]) だけを書き換えます (跨ぎでは index を K-1 に戻すだけです)。次の 128 bit SID を丸ごとロードするのは、container が zero C-SID で早期に終わったとき (R06-R10) だけで、そのとき segment list の次の entry は packed container でなく完全な SID です (RFC の R01-R21)。次の container の位置 K-1 が 0 のときも同じように読みますが、それは container 全体が 0 で、その後ろにまだ entry があるときに限ります。この全 0 の container は、RFC 9800 では終われない run の後ろに headend の packer が足す終端です (下の headend 側を参照)。Vinbero の拡張なので、ほかの実装の REPLACE-CSID endpoint はこれを読めません。
 
 - SID 構造は可変です。locator block は byte 境界の任意長、C-SID 長は 32 bit (RFC 必須) と 16 bit (任意) の 2 つをコンパイル時定数の 2 系統として実装し、aux の `csid_len_bytes` で選びます。block 長も aux (`block_len_bytes`) にあり、block + C-SID は 120 bit 以下 (index の byte 15 を prefix の外に残すため)
 - trigger prefix は block + C-SID です。C-SID 0 は container 終端の予約値なので登録を拒否します
@@ -285,7 +285,20 @@ RFC 9800 Sec.7 の Locator-Block Swap を、NEXT-C-SID (Sec.7.1.1 / 7.2.1) と R
 
 ## headend 側
 
-headend は変更していません。H.Encaps.Red は segment が 1 つのとき SRH なしの encap を出すので、pre-packed の container を segment list として渡せばそのまま uSID のパケットになります。SR Policy の transport list を container へ自動 packing する処理は未実装です。
+H.Encaps.Red は segment が 1 つのとき SRH なしの encap を出すので、pre-packed の container を segment list として渡せばそのまま uSID のパケットになります。
+
+SR Policy の transport list は、segment に segment metadata (endpoint behavior と SID structure) が付いていれば C-SID の container に詰めます (`pkg/headend/csid_pack.go`、RFC 9800 Sec.6.2 に沿う)。metadata は `--segment-meta` で渡すか、BGP の Type B segment の SRv6 Endpoint Behavior and SID Structure で受け取ります。詰められるのは C-SID の flavor を持つ segment だけです。structure の形だけでは決めません。32/16/16 の locator の classic End SID (FRR の classic locator もこの形です) は uSID と同じ形でも shift しないからです。
+
+| segment | 詰め方 |
+|---|---|
+| NEXT-CSID の codepoint、F3216 / F4816 / F3232 の layout、AL が 0 か 128-LBL-LNL-FL | uSID として詰める。block と node 長が同じものが続けば同じ container に入れる |
+| behavior が 0 (未指定)、F3216 / F4816 / F3232 の layout、AL が 0 | 同上 |
+| uSID に分けられない NEXT-C-SID の segment (node か function が 0、詰め済みの container のように function より後ろに bit がある) | そのまま |
+| REPLACE-CSID の codepoint | 先頭の SID は 128 bit のまま、続く block と C-SID 長が同じものは位置 K-1 から順に packed container へ |
+| REPLACE の run の直後にある C-SID の flavor を持たない segment で、先頭の SID と block も structure も同じ、structure が圧縮に使える (Sec.6.1)、argument が 0 のもの | run の最後の C-SID (Sec.4.2) |
+| それ以外 (metadata なし、classic の behavior、ほかの layout) | そのまま |
+
+REPLACE の run が index 0 の REPLACE-CSID SID (run の長さが 1 か 1+mK) で終わり、その後ろに経路の service SID か run に入れない segment が来ることもあります。RFC 9800 にはこの形の encoding がなく (Sec.6.4 の rule 2)、そのままの list でも endpoint は次の 128 bit SID の一部を C-SID として写してしまうので処理できません。このとき packer は全 0 の container (`::`) を足し、Vinbero の REPLACE endpoint はこれを「次の SID を丸ごとロードする」と読みます。これは Vinbero の拡張で、ほかの実装の REPLACE-CSID endpoint ではこのパケットは落ちるか誤った宛先へ送られます。そうした endpoint を通る path では、run の最後に block も structure も同じで flavor を持たない segment を置いてください。
 
 ## BGP 統合
 
@@ -332,7 +345,7 @@ end-ua の router2 は terminal SID への経路を持たないので、uA が�
 - EVPN の uSID service SID は扱えます (`pkg/bgp/export/evpn.go` が SID Structure を付け、`pkg/bgp/apply/evpn.go` が NEXT-C-SID 形状の経路を H.Encaps.L2.Red で設置します)。ただし `pkg/bgp/gobgp/decode.go` の `remoteSrcOf` は、相手 PE の encap source が SID の locator base (SID Structure の locator 長、無ければ /48) と同じだと仮定しています
 - REPLACE-C-SID の End.B6.Encaps への適用は未対応です。classic B6 の aux は union 先頭に 208 byte の headend_entry を置くため、REPLACE のパラメータを持たせるには aux union の新レイアウトか専用 slot が必要で、具体的な interop 需要が出るまで見送ります。End.BM は SR-MPLS の binding SID で、Vinbero に MPLS data plane 自体が無いため対象外です (classic の End.BM も未実装)
 - NEXT-C-SID は F3216、F4816、F3232 以外の SID 構造に対応していません。shift の offset は構造ごとのコンパイル時定数なので、ほかの構造を足すには `pkg/locator/csid_format.go` の一覧だけでなく `src/endpoint/srv6_endpoint_usid.h` の定数も増やす必要があります (REPLACE-C-SID は block 可変・C-SID 32/16 に対応済みです)
-- SR Policy の transport list を container へ自動 packing する処理はありません
+- headend の packer は、NEXT-C-SID の run の次の SID を最後の container に入れること (RFC 9800 Sec.6.2 の S10-S15) をしません。また、ほかの SID の前で index 0 に終わる REPLACE の run は、headend 側で述べた全 0 の container で終えます。これを読めるのは Vinbero の endpoint だけです
 - flavor は単一値のみで、PSP+USP のような組合せは classic と同じく未対応です
 - USP は End.X 系も classic 実装も、SRH を pop した後のパケットを kernel に渡し、次のヘッダの処理を任せます (RFC 8986 Sec.4.16.2 S03.4)。DA はまだこのノードの SID なので、XDP では FIB を引きません。kernel が次のヘッダを処理するのは、SID がノードのアドレスとして登録されているときです。登録されていなければ、kernel は経路に従って転送するか drop します
 - SRH なし終端の USD は nexthdr が直接 IPIP / IPv6 の場合だけ decap します。Hop-by-Hop や Destination Options を挟むパケットは既存 dispatcher 全体の方針どおり extension header 非対応で、kernel への local delivery に fall through します (DA は自ノードの SID なので情報漏洩にはなりません)

@@ -259,7 +259,7 @@ Use `--usid-block-len` to state the SID structure explicitly. For the NEXT-C-SID
 
 ## REPLACE-C-SID (End / End.X / End.T)
 
-The REPLACE-CSID flavor of RFC 9800 Sec.4.2 is implemented as `SRV6_LOCAL_ACTION_END_REPLACE` (29) and `END_X_REPLACE` (30). Where NEXT-C-SID shifts within the DA, REPLACE puts packed containers in the SRH segment list, and the low bits of the DA's Argument (2 bits for LNFL=32, 3 bits for 16) carry the index within the container. While walking a container, and also when crossing into the next one, the endpoint rewrites only the C-SID part of the DA (bits [LBL..LBL+LNFL-1]); crossing only resets the index to K-1. It loads the whole next 128-bit SID only when a container ends early with a zero C-SID (R06-R10), and then the next entry in the segment list is a full SID, not a packed container (R01-R21 in the RFC).
+The REPLACE-CSID flavor of RFC 9800 Sec.4.2 is implemented as `SRV6_LOCAL_ACTION_END_REPLACE` (29) and `END_X_REPLACE` (30). Where NEXT-C-SID shifts within the DA, REPLACE puts packed containers in the SRH segment list, and the low bits of the DA's Argument (2 bits for LNFL=32, 3 bits for 16) carry the index within the container. While walking a container, and also when crossing into the next one, the endpoint rewrites only the C-SID part of the DA (bits [LBL..LBL+LNFL-1]); crossing only resets the index to K-1. It loads the whole next 128-bit SID only when a container ends early with a zero C-SID (R06-R10), and then the next entry in the segment list is a full SID, not a packed container (R01-R21 in the RFC). A zero at position K-1 of the next container is read the same way only when the whole container is zero and another entry follows it. That all-zero container is the terminator the headend packer appends after a run that RFC 9800 cannot end (see Headend side below); it is a Vinbero extension, and a REPLACE-CSID endpoint of another implementation does not read it.
 
 - The SID structure is variable. The locator block may be any byte-aligned length. The C-SID length is 32 bits (required by the RFC) or 16 bits (optional), implemented as two compile-time constant variants and selected by `csid_len_bytes` in the aux. The block length is in the aux as well (`block_len_bytes`), and block + C-SID is at most 120 bits, to keep byte 15, the index, outside the prefix
 - The trigger prefix is block + C-SID. C-SID 0 is the reserved value for a container end, so it is rejected at registration
@@ -285,7 +285,20 @@ The Locator-Block Swap of RFC 9800 Sec.7 is implemented for both the NEXT-C-SID 
 
 ## Headend side
 
-The headend is unchanged. H.Encaps.Red emits an encap without an SRH when there is a single segment, so passing a pre-packed container as the segment list produces a uSID packet as it is. Packing an SR Policy's transport list into containers automatically is not implemented.
+H.Encaps.Red emits an encap without an SRH when there is a single segment, so passing a pre-packed container as the segment list produces a uSID packet as it is.
+
+An SR Policy's transport list is packed into C-SID containers (`pkg/headend/csid_pack.go`, after RFC 9800 Sec.6.2) when its segments carry segment metadata: an endpoint behavior and a SID structure, given with `--segment-meta` or received in the SRv6 Endpoint Behavior and SID Structure of a BGP Type B segment. Only a C-SID flavor makes a segment compressible. The shape of the structure alone does not, because a classic End SID of a 32/16/16 locator (FRR's classic locators have this shape) looks like a uSID but does not shift.
+
+| Segment | Packed as |
+|---|---|
+| NEXT-CSID codepoint, F3216 / F4816 / F3232 layout, AL 0 or 128-LBL-LNL-FL | uSIDs; consecutive ones with the same block and node length share containers |
+| Behavior 0 (unset), F3216 / F4816 / F3232 layout, AL 0 | the same |
+| NEXT-C-SID segment that cannot be split (a zero node or function, bits beyond the function such as a container packed already) | as it is |
+| REPLACE-CSID codepoint | the first SID in full, the following ones with the same block and C-SID length into packed containers from position K-1 down |
+| Segment without a C-SID flavor right after a REPLACE run, with the first SID's block and structure, a structure valid for compression (Sec.6.1) and a zero argument | the last C-SID of the run (Sec.4.2) |
+| Anything else (no metadata, a classic behavior, another layout) | as it is |
+
+A REPLACE run can also end with a REPLACE-CSID SID at index 0 (a run of 1 or 1+mK SIDs) before the route's service SID or before a segment that cannot join the run. RFC 9800 has no encoding for that (Sec.6.4 rule 2), and the list as it is cannot be processed either, because the endpoint would copy a C-SID out of the next full SID. The packer then appends an all-zero container (`::`), which Vinbero's REPLACE endpoints read as "load the next full SID". This is a Vinbero extension: a REPLACE-CSID endpoint of another implementation drops or misroutes such a packet. A path through such endpoints needs a segment without the flavor, of the same block and structure, at the end of the run.
 
 ## BGP integration
 
@@ -332,7 +345,7 @@ In end-ua, router2 has no route to the terminal SID, so if uA ignored the config
 - uSID service SIDs for EVPN are handled (`pkg/bgp/export/evpn.go` attaches the SID Structure, and `pkg/bgp/apply/evpn.go` installs NEXT-C-SID-shaped routes as H.Encaps.L2.Red). However, `remoteSrcOf` in `pkg/bgp/gobgp/decode.go` assumes that the remote PE's encap source equals the SID's locator base (the locator length from the SID Structure, or /48 without one)
 - REPLACE-C-SID is not applied to End.B6.Encaps. The classic B6 aux puts a 208-byte headend_entry at the start of the union, so giving it REPLACE parameters would need a new aux union layout or a dedicated slot, which is deferred until there is concrete interop demand. End.BM is the binding SID of SR-MPLS, and Vinbero has no MPLS data plane at all, so it is out of scope (classic End.BM is not implemented either)
 - NEXT-C-SID does not support SID structures other than F3216, F4816 and F3232. The shift offsets are compile-time constants for each structure, so adding another structure needs new constants in `src/endpoint/srv6_endpoint_usid.h` as well as an entry in the list in `pkg/locator/csid_format.go` (REPLACE-C-SID already supports a variable block and 32/16-bit C-SIDs)
-- There is no automatic packing of an SR Policy's transport list into containers
+- The headend packer does not fold the SID that follows a NEXT-C-SID run into the last container (S10-S15 of RFC 9800 Sec.6.2), and ends a REPLACE run at index 0 before another SID with the all-zero container described in Headend side, which only Vinbero's endpoints read
 - Only a single flavor value is supported, and combinations such as PSP+USP are not supported, as in classic
 - For USP, both the End.X family and the classic implementation hand the packet to the kernel after popping the SRH and leave the next header to it (RFC 8986 Sec.4.16.2 S03.4). The DA is still this node's SID, so XDP does not look up the FIB. The kernel processes the next header when the SID is configured as an address of the node. If it is not, the kernel forwards the packet along its route or drops it
 - USD at a termination without an SRH decapsulates only when nexthdr is IPIP / IPv6 directly. Packets with Hop-by-Hop or Destination Options in between fall through to local delivery to the kernel, following the dispatcher-wide policy of not supporting extension headers. The DA is this node's SID, so nothing leaks
