@@ -871,15 +871,15 @@ message StatsResetResponse {}
 // Per-slot invocation counter entry (one per PROG_ARRAY slot).
 // name: human-readable label (built-in enum name, or "plugin:<program>", or empty for reserved).
 message SlotStatsEntry {
-  string map_type = 1; // "endpoint" | "headend_v4" | "headend_v6"
-  uint32 slot = 2; // 0-63 (endpoint) / 0-31 (headend)
+  string map_type = 1; // "endpoint" | "headend_v4" | "headend_v6" | "headend_l2" | "service_return"
+  uint32 slot = 2; // 0-63 (endpoint) / 0-31 (headend_*) / 0-7 (service_return)
   string name = 3;
   uint64 packets = 4;
   uint64 bytes = 5;
 }
 
 message StatsSlotShowRequest {
-  repeated string map_types = 1; // empty = all three types
+  repeated string map_types = 1; // empty = all five types
   bool include_empty = 2; // include packets==0 slots (default: hide)
 }
 message StatsSlotShowResponse {
@@ -887,7 +887,7 @@ message StatsSlotShowResponse {
 }
 
 message StatsSlotResetRequest {
-  repeated string map_types = 1; // empty = reset all three types
+  repeated string map_types = 1; // empty = reset all five types
 }
 message StatsSlotResetResponse {}
 

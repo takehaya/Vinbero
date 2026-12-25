@@ -6350,8 +6350,8 @@ type SlotStatsEntry struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	MapType string `protobuf:"bytes,1,opt,name=map_type,json=mapType,proto3" json:"map_type,omitempty"` // "endpoint" | "headend_v4" | "headend_v6"
-	Slot    uint32 `protobuf:"varint,2,opt,name=slot,proto3" json:"slot,omitempty"`                     // 0-63 (endpoint) / 0-31 (headend)
+	MapType string `protobuf:"bytes,1,opt,name=map_type,json=mapType,proto3" json:"map_type,omitempty"` // "endpoint" | "headend_v4" | "headend_v6" | "headend_l2" | "service_return"
+	Slot    uint32 `protobuf:"varint,2,opt,name=slot,proto3" json:"slot,omitempty"`                     // 0-63 (endpoint) / 0-31 (headend_*) / 0-7 (service_return)
 	Name    string `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	Packets uint64 `protobuf:"varint,4,opt,name=packets,proto3" json:"packets,omitempty"`
 	Bytes   uint64 `protobuf:"varint,5,opt,name=bytes,proto3" json:"bytes,omitempty"`
@@ -6429,7 +6429,7 @@ type StatsSlotShowRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	MapTypes     []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"`              // empty = all three types
+	MapTypes     []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"`              // empty = all five types
 	IncludeEmpty bool     `protobuf:"varint,2,opt,name=include_empty,json=includeEmpty,proto3" json:"include_empty,omitempty"` // include packets==0 slots (default: hide)
 }
 
@@ -6531,7 +6531,7 @@ type StatsSlotResetRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	MapTypes []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"` // empty = reset all three types
+	MapTypes []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"` // empty = reset all five types
 }
 
 func (x *StatsSlotResetRequest) Reset() {
