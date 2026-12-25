@@ -38,6 +38,17 @@ var protocolNames = map[string][]int{
 	"static":    {unix.RTPROT_STATIC},
 }
 
+// ValidateRedistribute returns the error RegisterTable returns for an
+// unknown keyword in protocols, or nil. It changes nothing.
+func ValidateRedistribute(protocols []string) error {
+	for _, name := range protocols {
+		if _, ok := protocolNames[name]; !ok {
+			return fmt.Errorf("unknown redistribute protocol %q (want connected|static)", name)
+		}
+	}
+	return nil
+}
+
 // RouteWatcher watches Linux route updates via Netlink and forwards the ones
 // belonging to a registered VRF table (and a redistributed protocol) to a
 // RouteSink. It mirrors FDBWatcher's lifecycle: subscribe in Start, drain on a
@@ -224,13 +235,12 @@ func (w *RouteWatcher) AddSink(sink RouteSink) func() {
 // An unknown keyword is rejected so a config typo surfaces instead of silently
 // redistributing nothing.
 func (w *RouteWatcher) RegisterTable(table uint32, protocols []string) error {
+	if err := ValidateRedistribute(protocols); err != nil {
+		return err
+	}
 	set := make(map[int]struct{})
 	for _, name := range protocols {
-		protos, ok := protocolNames[name]
-		if !ok {
-			return fmt.Errorf("unknown redistribute protocol %q (want connected|static)", name)
-		}
-		for _, p := range protos {
+		for _, p := range protocolNames[name] {
 			set[p] = struct{}{}
 		}
 	}

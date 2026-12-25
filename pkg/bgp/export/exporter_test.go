@@ -583,15 +583,16 @@ func TestAddVRFEmptyRedistributeIsNoop(t *testing.T) {
 }
 
 // When RegisterTable rejects the redistribute set, enableAndWatch self-disables
-// the VRF so AddVRF leaves no SID installed -- the invariant Start's unwind now
+// the VRF so it leaves no SID installed -- the invariant Start's unwind
 // relies on. An unknown protocol keyword makes RegisterTable fail without
-// touching netlink, so this stays a pure unit test.
-func TestAddVRFRollsBackOnRegisterTableFailure(t *testing.T) {
+// touching netlink, so this stays a pure unit test. (AddVRF refuses such a
+// binding before it mints anything: TestRefusedRebindKeepsTheVRF.)
+func TestEnableAndWatchRollsBackOnRegisterTableFailure(t *testing.T) {
 	e, _, sid := newTestExporter(t)
 	b := testBinding()
 	b.Redistribute = []string{"bogus"}
-	if err := e.AddVRF(b); err == nil {
-		t.Fatal("AddVRF should fail when RegisterTable rejects the redistribute set")
+	if err := e.enableAndWatch(b, false); err == nil {
+		t.Fatal("enableAndWatch should fail when RegisterTable rejects the redistribute set")
 	}
 	if len(e.vrfs) != 0 {
 		t.Errorf("a RegisterTable failure must self-disable the VRF; vrfs=%v", e.vrfs)
@@ -739,5 +740,75 @@ func TestDisableVRFKeepsTheFunctionOfAFailedDelete(t *testing.T) {
 		if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
 			t.Errorf("function %#x of an entry whose delete failed was released", fn)
 		}
+	}
+}
+
+// A re-bind that EnableVRF or the watcher would refuse for a reason that
+// needs no attempt (a locator that is not registered, an unknown
+// redistribute keyword, a VRF device that cannot be resolved or resolves to
+// a reserved table or to another VRF's table) is refused before the VRF is
+// torn down: nothing is withdrawn, no SID is deleted or minted, and the VRF
+// keeps advertising under its current binding with the same SIDs. The error
+// is the one the enable would have returned.
+func TestRefusedRebindKeepsTheVRF(t *testing.T) {
+	type device struct{ ifindex, table uint32 }
+	for _, tc := range []struct {
+		name    string
+		change  func(*vrfbgp.Binding)
+		vrf1    *device // what vrf1 resolves to at the re-bind; nil: nothing
+		wantErr string
+	}{
+		{"unknown locator", func(b *vrfbgp.Binding) { b.DefaultLocator = "LOCX" },
+			&device{10, testTable}, `vrf "vrf1": install End.DT4 SID: locator: not found: "LOCX"`},
+		{"unknown redistribute keyword", func(b *vrfbgp.Binding) { b.Redistribute = []string{"connected", "bogus"} },
+			&device{10, testTable}, `unknown redistribute protocol "bogus" (want connected|static)`},
+		{"device gone", func(b *vrfbgp.Binding) { b.RD = "65000:300" },
+			nil, `resolve vrf "vrf1": unknown vrf`},
+		{"reserved table", func(b *vrfbgp.Binding) { b.RD = "65000:300" },
+			&device{10, 254}, `vrf "vrf1": routing table 254 is reserved`},
+		{"another VRF's table", func(b *vrfbgp.Binding) { b.RD = "65000:300" },
+			&device{10, 101}, `vrf "vrf1": routing table 101 is already exported by vrf "vrf2"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, adv, sid := newTestExporter(t)
+			res := &mapVRFResolver{vrfs: map[string]struct{ ifindex, table uint32 }{
+				"vrf1": {10, testTable},
+				"vrf2": {11, 101},
+			}}
+			e.resolver = res
+			b := vrfFullBinding()
+			other := vrfFullBinding()
+			other.VRFName, other.RD = "vrf2", "65000:200"
+			for _, x := range []vrfbgp.Binding{b, other} {
+				if err := e.AddVRF(x); err != nil {
+					t.Fatalf("AddVRF %s: %v", x.VRFName, err)
+				}
+			}
+			e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), true)
+			before := e.vrfs["vrf1"]
+			v4SID, created := before.v4SID, len(sid.created)
+
+			rebind := b
+			tc.change(&rebind)
+			delete(res.vrfs, "vrf1")
+			if tc.vrf1 != nil {
+				res.vrfs["vrf1"] = *tc.vrf1
+			}
+			err := e.AddVRF(rebind)
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("AddVRF = %v, want %q", err, tc.wantErr)
+			}
+			if len(adv.withdrawn) != 0 || len(sid.deleted) != 0 || len(sid.created) != created {
+				t.Fatalf("the refused re-bind withdrew %v, deleted %v, minted %d SIDs",
+					keysOf(adv.withdrawn), sid.deleted, len(sid.created)-created)
+			}
+			if st := e.vrfs["vrf1"]; st != before || st.binding.RD != b.RD || st.v4SID != v4SID {
+				t.Fatal("the refused re-bind replaced the VRF's enablement")
+			}
+			e.OnRoute(testTable, netip.MustParsePrefix("10.0.1.0/24"), true)
+			if got := prefixesOf(adv.advertised); !slices.Equal(got, []string{"10.0.0.0/24", "10.0.1.0/24"}) {
+				t.Fatalf("advertised %v, want vrf1 still following its table", got)
+			}
+		})
 	}
 }
