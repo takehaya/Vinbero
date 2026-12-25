@@ -224,11 +224,25 @@ func (d *rpcDaemon) BindingReady(ctx context.Context, b Binding) (bool, error) {
 	}
 	for _, cur := range list.Msg.GetBindings() {
 		if cur.GetVrfName() == b.VRF {
-			err := checkBinding(cur, b)
-			return err == nil, err
+			if err := checkBinding(cur, b); err != nil {
+				return false, otherBindingError{err}
+			}
+			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// otherBindingError is BindingReady's refusal of the binding the VRF has:
+// the VRF is bound, only not as the network configuration says.
+type otherBindingError struct{ error }
+
+func (e otherBindingError) Unwrap() error { return e.error }
+
+// hasBinding reports whether err says the VRF has a binding (another one).
+func hasBinding(err error) bool {
+	var other otherBindingError
+	return errors.As(err, &other)
 }
 
 func (d *rpcDaemon) EnsureBinding(ctx context.Context, b Binding) error {

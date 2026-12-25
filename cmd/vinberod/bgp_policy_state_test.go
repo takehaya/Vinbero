@@ -48,7 +48,7 @@ func (r *recordingPolicyBootSession) PutPeerGroup(_ context.Context, pg bgp.Peer
 	return nil
 }
 
-func (r *recordingPolicyBootSession) AddPeer(_ context.Context, p bgp.PeerConfig) error {
+func (r *recordingPolicyBootSession) AddBootPeer(_ context.Context, p bgp.PeerConfig) error {
 	r.events = append(r.events, "peer:"+p.Key())
 	return nil
 }

@@ -276,6 +276,23 @@ func decodeEVPNIPPrefix(p *apiutil.Path, rt *gobgppkt.EVPNIPPrefixRoute) *bgp.EV
 	return r
 }
 
+// evpnRT5HasESIAndGW reports an RT5 whose ESI and GW IP Address are both
+// non-zero. RFC 9136 Sec. 3.2 says they "MUST NOT both be non-zero at the
+// same time" and that such a route "SHOULD be treated as withdraw": the two
+// fields each name the overlay index the prefix resolves through, and a route
+// naming two gives no way to choose.
+func evpnRT5HasESIAndGW(p *apiutil.Path) bool {
+	nlri, ok := p.Nlri.(*gobgppkt.EVPNNLRI)
+	if !ok {
+		return false
+	}
+	rt, ok := nlri.RouteTypeData.(*gobgppkt.EVPNIPPrefixRoute)
+	if !ok {
+		return false
+	}
+	return esiToArray(rt.ESI) != [10]byte{} && rt.GWIPAddress.IsValid() && !rt.GWIPAddress.IsUnspecified()
+}
+
 func decodeRouterMAC(attrs []gobgppkt.PathAttributeInterface) string {
 	for _, a := range attrs {
 		ec, ok := a.(*gobgppkt.PathAttributeExtendedCommunities)
