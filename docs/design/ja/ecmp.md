@@ -97,6 +97,14 @@ path の識別は `{rd, PathSource}` です。RD が PE を、`PathSource` が p
 
 program する member は SID で dedupe して SID 順に並べ、8 本で打ち切ります。並び順を固定するのは見た目のためではありません。data plane は member 数の剰余で path を選ぶので、Go の map 反復順に依存すると同じ path 集合でも reconcile のたびに flow の分散先が変わってしまいます。同じ SID に解決する path は転送結果が同じなので dedupe します。両方 program すると、その PE の取り分だけが黙って倍になります。
 
+applier に届いた path はすべて member になり、どの member も同じ weight です。LOCAL_PREF、AS_PATH の長さ、MED など、BGP の best path 選択の基準は見ません。[srv6_bgp.md](srv6_bgp.md) のほかの経路と同じです。PE1 が LOCAL_PREF 200、PE2 が LOCAL_PREF 50 で同じ prefix を別の RD で広告し、両方の path がこのノードに届くと、flow の約半分が PE2 へ送られます。SID が 8 個を超えると SID の小さい順に 8 個を残すので、優先したい PE の SID が大きければ group から外れることもあります。1 台の PE に送り、別の PE を予備に置く構成は、主の PE が生きている間に予備の path がこのノードに届かないときにだけ成り立ちます。
+
+- PE が同じ RD を使い、このノードは best path だけを送る route reflector から経路を受け取る (このノードへの ADD-PATH の送信を使わない)。route reflector が LOCAL_PREF で選び、主の PE が withdraw すると予備の path を代わりに送ります。
+- 予備の PE は、主の PE が生きている間その prefix を広告しない。たとえば、主の経路を import したら自分の経路を withdraw する構成です。
+- このノードの import policy (`vinbero bgp policy`) で、ある PE の経路を reject する。reject した経路は withdraw と同じに扱うので、その PE は、ほかの PE がすべて withdraw しても使いません。
+
+BGP の優先度で member を選ぶ機能はありません。
+
 追跡するのは、宛先 (`{VRF, family, prefix}`) がノード全体で 4096 個まで、1 つの宛先の path が 32 本までです。どちらも、path を大量に送る peer への上限です。path の上限では、member を選ぶのと同じ順 (SID、同じ SID なら由来 (L3VPN / EVPN RT5)、RD、Ethernet Tag、peer、ADD-PATH の識別子の順) で先頭の 32 本を残し、それより後になる path を捨てます。どの path を残すかは到着順に依存しません。宛先の上限を超えた prefix は捨てます。捨てた経路は記録しないので、withdraw で枠が空いたときに、捨てた経路の family (L3VPN なら `vpnv4` / `vpnv6`、EVPN RT5 なら `evpn`) の loc-rib を受け取り直して ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行)) 改めて取り込みます。
 
 trigger エントリには group_id に加えて先頭 member の segments も入れます。data plane は group を解決できないとき trigger 自身の segments に fallback するので、reconcile の途中の窓で drop でなく単一 path 転送に degrade します。前回の起動の trigger は、pin した map に残っていても起動時に消します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。
