@@ -172,7 +172,7 @@ type modelState struct {
 	// nothing restated it (devRebuildNothing).
 	compForgotten bool
 	// vague: a failed composition's hold was dropped, and the model knows
-	// only that the wire holds keys from vagueKeys, and nothing of the
+	// only that the wire holds routes (key|SID) from vagueKeys, and nothing of the
 	// forwarding while fwdVague, until a declaration is applied whole
 	// (devCompHeld).
 	vague, fwdVague bool
@@ -386,11 +386,11 @@ func (s *modelState) dropFailedHold(prevWire map[string]string) {
 	}
 	s.compFailed, s.vague, s.fwdVague = false, true, true
 	s.vagueKeys = map[string]bool{}
-	for key := range prevWire {
-		s.vagueKeys[key] = true
+	for key, sid := range prevWire {
+		s.vagueKeys[key+"|"+sid] = true
 	}
-	for key := range s.wire {
-		s.vagueKeys[key] = true
+	for key, sid := range s.wire {
+		s.vagueKeys[key+"|"+sid] = true
 	}
 	s.vagueFwd = append(slices.Clone(s.failedFromFwd), s.fwd...)
 }
@@ -964,7 +964,7 @@ func newModelWorld(t testing.TB, strict bool) *modelWorld {
 		w.p.advertise = NewAdvertiseSet(w.wire, w.p.leases)
 	} else {
 		w.fwd = newFakeHeadendOps()
-		w.p = w.newPlainOps(NewAdvertiseSet(w.wire, NewLeases()), false)
+		w.p = w.newPlainOps(NewAdvertiseSet(w.wire, NewLeases()), false, nil)
 		if err := w.p.Publish(); err != nil {
 			t.Fatal(err)
 		}
@@ -982,10 +982,10 @@ func newModelWorld(t testing.TB, strict bool) *modelWorld {
 	return w
 }
 
-func (w *modelWorld) newPlainOps(set *AdvertiseSet, takingOver bool) *PluginOps {
+func (w *modelWorld) newPlainOps(set *AdvertiseSet, takingOver bool, applyMu *sync.Mutex) *PluginOps {
 	ops, err := NewPluginOps(PluginOpsConfig{
-		takingOver: takingOver,
-		Owner:      ownerA, Headend: w.fwd, Leases: set.leases, Advertise: set,
+		takingOver: takingOver, ApplyMutex: applyMu,
+		Owner: ownerA, Headend: w.fwd, Leases: set.leases, Advertise: set,
 		LocalSIDs: w.fix.set, Capabilities: testCaps(), Guard: NewGuard(w.scope, w.locators, w.bindings),
 		OnLocalSIDs: w.told,
 	})
@@ -1110,8 +1110,7 @@ func (w *modelWorld) successor(scope Scope, build []mDecl, edit func()) {
 	w.heal()
 	old, oldPl := w.p, w.pl
 	w.scope = scope
-	succ := w.newPlainOps(old.advertise, true)
-	succ.applyMu = old.applyMu
+	succ := w.newPlainOps(old.advertise, true, old.applyMu)
 	pl := &plugin{name: "p", ops: succ}
 	w.p, w.pl = succ, pl
 	for _, d := range build {
@@ -1393,11 +1392,16 @@ func (w *modelWorld) commitDuringEdit(d mDecl, vrf, rd string) {
 			_ = w.commit(d)
 		}()
 		// Until the commit is recorded, or it failed before it was.
+		deadline := time.Now().Add(10 * time.Second)
 		for {
 			w.p.mu.Lock()
 			now := w.p.commits
 			w.p.mu.Unlock()
 			if now > before {
+				return
+			}
+			if time.Now().After(deadline) {
+				w.t.Errorf("the commit during the RD edit was not recorded in 10s")
 				return
 			}
 			select {
@@ -1575,11 +1579,18 @@ func (tr modelTrace) check(events []int, today deviationSet) []modelProblem {
 		}
 		s.settle()
 		if s.vague {
-			for key := range s.wire {
-				s.vagueKeys[key] = true
+			for key, sid := range s.wire {
+				s.vagueKeys[key+"|"+sid] = true
 			}
 		}
 		out = append(out, checkStep(step, before, s, left, i)...)
+		for key := range left.keys {
+			// A failed key that is on neither side is left behind by
+			// nothing.
+			if _, real := step.wire[key]; !real && s.wire[key] == "" {
+				delete(left.keys, key)
+			}
+		}
 		left.fwd = s.failFwd || (left.fwd && !slices.Equal(step.fwd, sortedCopy(s.fwd)))
 	}
 	s.heal()
@@ -1609,7 +1620,7 @@ func checkSettled(tr modelTrace, s *modelState) []modelProblem {
 	}
 	if s.vague {
 		for key, sid := range tr.settled.wire {
-			if !s.vagueKeys[key] && s.wire[key] != sid {
+			if !s.vagueKeys[key+"|"+sid] && s.wire[key] != sid {
 				out = append(out, modelProblem{check: "settled wire", step: -1, what: "extra " + key + " " + sid})
 			}
 		}
@@ -1685,12 +1696,13 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int) []mod
 		out = append(out, modelProblem{check: check, step: step, what: fmt.Sprintf(f, args...)})
 	}
 	prevWire := st.prevWire
-	for key, sid := range st.wire {
+	for _, key := range sortedKeys(st.wire) {
+		sid := st.wire[key]
 		if s.wire[key] == sid {
 			continue
 		}
 		left := (prevWire[key] == sid && (s.failWd[keyPrefix(key)] || s.failAdv[keyPrefix(key)] || s.failFwd || l.keys[key] || l.fwd)) ||
-			s.vagueKeys[key] || (prevWire[key] == sid && *l.stopped && s.today.has(devStop))
+			s.vagueKeys[key+"|"+sid] || (prevWire[key] == sid && *l.stopped && s.today.has(devStop))
 		if !left {
 			add("wire", "%s %s is on the wire, model %q", key, sid, s.wire[key])
 		}
@@ -1700,8 +1712,8 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int) []mod
 	if quiet {
 		// Nothing failed, is left from a failure or waits for a retry:
 		// what the model wants is on the wire now.
-		for key, sid := range s.wire {
-			if st.wire[key] != sid {
+		for _, key := range sortedKeys(s.wire) {
+			if sid := s.wire[key]; st.wire[key] != sid {
 				add("missing", "%s %s is not on the wire (have %q)", key, sid, st.wire[key])
 			}
 		}
@@ -1855,24 +1867,25 @@ func TestAdvertiseModel(t *testing.T) {
 }
 
 // TestAdvertiseModelRandom runs longer random sequences. CI runs the seeds in
-// modelSeeds; VINBERO_ADVERTISE_MODEL_SEED runs one other seed, a number or
-// "time". About one sequence in 2,000 is one no row of knownDeviations
-// explains -- the failure paths of today's code combine in more ways than the
-// rows say -- and which sequences a seed draws changes with modelEvents, so
-// up to one run in 500 unexplained is logged, not failed. A regression on a
-// common path leaves far more.
+// modelSeeds, every run of which a row explains. VINBERO_ADVERTISE_MODEL_SEED
+// runs one other seed, a number or "time": there about one sequence in 2,000
+// is one no row of knownDeviations explains -- the failure paths of today's
+// code combine in more ways than the rows say -- so up to one run in 500
+// unexplained is logged, not failed. Which sequences a seed draws changes
+// with modelEvents: a new event can bring such a run into modelSeeds, which
+// then needs a row (or the model a rule).
 func TestAdvertiseModelRandom(t *testing.T) {
-	seeds := modelSeeds
+	seeds, tolerate := modelSeeds, false
 	switch v := os.Getenv("VINBERO_ADVERTISE_MODEL_SEED"); v {
 	case "":
 	case "time":
-		seeds = []int64{time.Now().UnixNano()}
+		seeds, tolerate = []int64{time.Now().UnixNano()}, true
 	default:
 		seed, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
 			t.Fatalf("VINBERO_ADVERTISE_MODEL_SEED: %v", err)
 		}
-		seeds = []int64{seed}
+		seeds, tolerate = []int64{seed}, true
 	}
 	report := newDeviationReport()
 	for _, seed := range seeds {
@@ -1893,7 +1906,11 @@ func TestAdvertiseModelRandom(t *testing.T) {
 			report.run(t, strict, seq)
 		}
 	}
-	report.finishTolerating(t, report.runs/500)
+	tolerated := 0
+	if tolerate {
+		tolerated = report.runs / 500
+	}
+	report.finishTolerating(t, tolerated)
 }
 
 var modelSeeds = []int64{1, 2, 3}
@@ -2143,5 +2160,12 @@ func TestTheRestoredStateKeepsNoAdvertisedRoute(t *testing.T) {
 	w.setRD(mVRFB, mRDB)
 	if got := w.wireOf(); len(got) != 0 {
 		t.Fatalf("a binding edit brought back a route of the declaration before the restart: %v", got)
+	}
+	// The plugin still advertises what it declares after the adoption.
+	if err := w.commit(declA1); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.wireOf(); len(got) != 2 {
+		t.Fatalf("a declaration after the adoption advertised %v", got)
 	}
 }
