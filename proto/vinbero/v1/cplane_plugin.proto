@@ -304,7 +304,9 @@ enum PluginApplyKind {
 // PluginGroupReplace is one group's whole content after a declaration.
 message PluginGroupReplace {
   // Key names the group within the plugin: the plugin's choice, such as a
-  // route key or a prefix. The empty key is the composition's.
+  // prefix. It is UTF-8 text like every string here; a BGP route key is raw
+  // bytes and goes in formatted (as a prefix or in hex). The empty key is
+  // the composition's, and a key starting with NUL is refused.
   string key = 1;
   // Context is the input context the group's outputs are checked against,
   // as an output of the composition is.

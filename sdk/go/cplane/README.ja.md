@@ -219,6 +219,8 @@ input policy の下では、`Client.ApplyGroups` が headend を group ごとに
 各 `GroupReplace` は、plugin が選んだ key の下で 1 つの group の内容全体を述べ、1 回の宣言では変わった group だけを挙げます。
 headend を持たない group は削除されます。
 空の key は予約されています。
+key は NUL で始まらない UTF-8 の文字列です。
+BGP の経路の key は RD から始まる生の byte 列なので、prefix や 16 進の文字列にしてから key に使います。
 `Sources` には、その group を作るのに使った各 path の `Route.SourceHandle` を挙げます。
 host は handle を path の識別子から導くので、更新とその withdraw は同じ handle を持ちます。
 
@@ -241,7 +243,7 @@ commit が失敗するのは、host がその中身を何も受け取らなか�
 保留の上限、失敗した chunk、開いている transaction の数の上限、host の障害がこれに当たります。
 そのとき host は遅延を置いてから plugin の入力を replay し、その replay で plugin が宣言したものが、失敗した commit の代わりになります。
 host が受け取らないと client が判断できる group は、何も送る前に、その group を名指しする `GroupError` で失敗します。
-不正な key や source の list、1 つの chunk より大きいもの、host が対応しない VRF がこれに当たります。
+不正な key や source の list、UTF-8 でない文字列、1 つの chunk より大きいもの、host が対応しない VRF がこれに当たります。
 その group は外してほかの group を宣言し、その replay の宣言が完全だとは表明しないでください。
 `TrackPrefixes` を付けた `RouteView` は、直前の `Applied` 以降に path が変わった prefix を `ChangedPrefixes` として保持し、1 つの prefix の path を `RangePrefix` で返します。
 replay はこの集合を最初から作り直すので、replay の終わりの `ChangedPrefixes` は view が持つすべての prefix を挙げます。

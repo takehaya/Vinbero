@@ -459,12 +459,17 @@ touching anyone else's key is a different problem, covered in the scope section.
 
 A plugin with an input policy can also declare its headend per group
 (`PLUGIN_APPLY_KIND_GROUPS`). A group is a set of headend entries under a key the plugin
-assigns; the plugin picks the key, such as a route key or a prefix. A transaction names
+assigns; the plugin picks the key, UTF-8 text such as a prefix. A route key is a byte
+string that starts with the RD, so it is formatted, as a prefix or in hex, before it is used
+as a key. A transaction names
 only the groups that changed, and for each group it writes the whole content
 (`PluginGroupReplace`). The host passes the reconciler only the difference from the
 entries that group held before, and does not touch groups that are not named. A group with
 an empty headend disappears. The empty key is the group for the composition headend, so it
-cannot be used. Writing the same key twice in one transaction is refused.
+cannot be used. A key starting with NUL is the host's and is refused. Writing the same key
+twice in one transaction is refused. A group with text that is not valid UTF-8 makes its
+chunk undecodable and fails the whole declaration, so the SDK refuses that group before it
+sends anything.
 
 A group carries an input context and sources. As with composition entries, its entries are
 checked for capability, scope, encoding and VRF against that context. A source is the
