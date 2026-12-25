@@ -1104,6 +1104,9 @@ plugin (composition) の宣言と公開前の宣言は、ほかの失敗と同�
 なります。data plane はパケットを入口の AC の VRF で引くので、tenant の口から来る
 パケットを encap する entry はその VRF に宣言します ([vrf.md](vrf.md#headend-entry-の-vrf))。
 MUP composition の uplink の gate も、uplink の instance の VRF に置きます。
+MUP composition の downlink はほかと同じ headend entry で、context の `mup_vrf` の instance ではなく、entry が指定する VRF に入ります。
+共有の MUP controller は `downlink_vrf` の設定の VRF を指定し、設定がなければ global VRF です。built-in の applier は ST1 の downlink を、経路を import する VRF に置きます
+([経路合成の example](../../../sdk/examples/cplane-route-composition/README.ja.md#転送を有効にする))。
 
 host は headend の VRF に対応していることを `input_features` の bit
 (`FeatureHeadendVRF`、4) で示します。field を知らない古い host は VRF を無視して

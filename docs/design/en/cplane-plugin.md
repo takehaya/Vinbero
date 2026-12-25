@@ -1136,6 +1136,9 @@ this window. Declaring the same prefix in the global VRF and in another VRF give
 encapsulates packets arriving from a tenant port is declared in that VRF
 ([vrf.md](vrf.md#vrfs-of-headend-entries)).
 The gate of a MUP composition uplink is also placed in the VRF of the uplink's instance.
+A MUP composition downlink is a headend entry like the others and goes into the VRF it names, not into the instance of the context's `mup_vrf`.
+The shared MUP controller names the VRF of its `downlink_vrf` setting, the global VRF without it, while the built-in applier puts an ST1's downlink in the VRF that imports the route
+([route composition example](../../../sdk/examples/cplane-route-composition/README.md#enable-forwarding)).
 
 The host shows that it supports headend VRF with a bit in `input_features`
 (`FeatureHeadendVRF`, 4). An old host that does not know the field ignores the VRF and writes into
