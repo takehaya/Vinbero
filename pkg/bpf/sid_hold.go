@@ -29,10 +29,12 @@ import (
 
 // minHeldSidPrefixLen is the shortest SID whose removal is held. The held
 // marker drops every vrf 0 IPv6 packet its key covers that no longer SID
-// matches, so a hold of ::/0 or of a short prefix would drop traffic to
-// addresses that are no SIDs of this node, SRv6 or not. A locator gives no
-// SID shorter than /48 (the uN, uT and End.LBS of an F3216 uSID locator);
-// a shorter SID is deleted at once at any hold time.
+// matches, so a hold of ::/0 or of a short prefix would drop the traffic
+// to every address under it, SRv6 or not, for the whole hold. The SIDs of
+// the usual locators are /48 or longer (the uN, uT and End.LBS of an F3216
+// uSID locator are /48); a shorter SID, which a classic locator with a
+// short prefix or a REPLACE-C-SID locator with a short block can give, is
+// deleted at once at any hold time.
 const minHeldSidPrefixLen = 48
 
 // sidHoldable reports whether the removal of the SID at key is held.

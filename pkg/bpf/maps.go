@@ -1893,11 +1893,15 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if exists && cur == heldSidEntry {
 		return false, nil
 	}
-	if exists && m.sidHoldTime > 0 && m.sidIdents != nil && sidHoldable(key) {
-		if err := m.holdSidLocked(key, cur); err != nil {
-			return false, err
+	if exists && m.sidHoldTime > 0 && m.sidIdents != nil {
+		if sidHoldable(key) {
+			if err := m.holdSidLocked(key, cur); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
-		return true, nil
+		m.sidLog().Info("SID shorter than the shortest held prefix deleted at once, not held",
+			zap.String("prefix", triggerPrefix), zap.Int("min_held_prefix_len", minHeldSidPrefixLen))
 	}
 	auxIndex := cur.AuxIndex
 
