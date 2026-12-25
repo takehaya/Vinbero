@@ -6,8 +6,12 @@ Demo environment for SRv6 End.X (endpoint with L3 cross-connect) on Vinbero
 XDP.
 
 End.X does the usual SRH processing (update the DA, decrement SL) and then
-forwards to a configured next hop instead of consulting the FIB, which gives
-a fixed cross-connect that does not depend on routing.
+looks up a configured next hop with `bpf_fib_lookup` instead of looking up the
+updated DA (a link-local next hop with an interface skips the lookup and goes
+through `tc` `bpf_redirect_neigh`). While a global next hop's neighbour is
+unresolved, classic End.X hands the packet to the kernel, which routes by the
+updated DA without resolving the next hop; see
+[forwarding_model.md](../../docs/design/en/forwarding_model.md#forwarding-to-an-adjacency).
 
 ## Topology
 
@@ -24,8 +28,8 @@ graph LR
 2. router1 runs Linux native H.Encaps with the segment list `[fc00:2::1, fc00:3::3]`
 3. **router2 (Vinbero XDP)** runs End.X on fc00:2::1:
    - SRH processing updates the DA to fc00:3::3 and decrements SL
-   - no FIB lookup: the packet goes to the configured next hop `fc00:23::1`
-     (router3 on the rt2-rt3 link)
+   - `bpf_fib_lookup` looks up the configured next hop `fc00:23::1` (router3
+     on the rt2-rt3 link) instead of the updated DA, and redirects there
 4. router3 runs End.DX4 on fc00:3::3 and forwards the inner IPv4 packet to host2
 5. The return direction is symmetric: End.X on fc00:2::2 forwards to next hop
    `fc00:12::1` (router1)
@@ -71,7 +75,14 @@ sudo ip netns exec end-x-router2 ../../out/bin/vinbero -s http://127.0.0.1:8082 
 
 ### 3. Test
 
+`setup.sh` does not resolve NDP on router2 (in `test.sh`, phase 1's Linux
+native End.X pings populate the neighbour table first). Resolve both next hops
+after starting `vinberod` so XDP redirects directly instead of falling back to
+kernel DA routing:
+
 ```bash
+sudo ip netns exec end-x-router2 ping6 -c 1 fc00:23::1
+sudo ip netns exec end-x-router2 ping6 -c 1 fc00:12::1
 sudo ip netns exec end-x-host1 ping -c 3 172.0.2.1
 ```
 
