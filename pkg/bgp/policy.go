@@ -1084,13 +1084,12 @@ func parseExtCommunityID(s string, strict bool) (string, vpnid.ID, bool) {
 
 // checkExtCommunityPatternMatchable refuses an rt: or soo: pattern that can
 // match no route target, so that a set or a removal written with it does not
-// silently do nothing. A pattern with the shape of one value that is not a
-// valid one goes to GoBGP as the regular expression ^pattern$, in which a dot
-// matches any character: rt:1.2.3:100 matches 10203:100, and only a pattern
-// that no text GoBGP prints can match (rt:70000:70000, rt:065000:1,
-// rt:1.4464:70000) is refused. A bare number is the 32-bit form GoBGP splits
-// into a 2-octet AS and a value (70000 is 1:4464); one that does not fit 32
-// bits matches nothing.
+// silently do nothing. It looks only at patterns of digits and one colon,
+// which GoBGP reads as the literal text ^pattern$: one that is no valid route
+// target (rt:70000:70000, rt:065000:1) matches no text GoBGP prints. A bare
+// number is the 32-bit form GoBGP splits into a 2-octet AS and a value (70000
+// is 1:4464); one that does not fit 32 bits matches nothing. Any other
+// pattern, also one with a dot, goes to GoBGP as written.
 func checkExtCommunityPatternMatchable(s string) error {
 	sub, val, found := strings.Cut(s, ":")
 	if !found {
@@ -1108,84 +1107,20 @@ func checkExtCommunityPatternMatchable(s string) error {
 		}
 		return nil
 	}
-	if !reExtCommunityExactShape.MatchString(val) {
+	if !reCommunityExact.MatchString(val) {
 		return nil
 	}
-	err := vpnid.ValidateRouteTarget(val)
-	if err == nil || wildcardShapeMatchesPrinted(val) {
-		return nil
+	if err := vpnid.ValidateRouteTarget(val); err != nil {
+		return fmt.Errorf("ext_community %q matches no route: %w", s, err)
 	}
-	return fmt.Errorf("ext_community %q matches no route: %w", s, err)
-}
-
-// maxPrintedAdminLen is the length of the longest administrator GoBGP prints
-// in a route target: 255.255.255.255.
-const maxPrintedAdminLen = 15
-
-// wildcardShapeMatchesPrinted reports whether ^val$, for a val of
-// reExtCommunityExactShape, matches a text GoBGP prints an AS or IPv4 route
-// target in: as:local, hi.lo:local or a.b.c.d:local, in decimal without
-// leading zeros. Such a text has one colon, which only the colon of val can
-// match, and each dot of val matches a digit or a dot.
-func wildcardShapeMatchesPrinted(val string) bool {
-	admin, local, _ := strings.Cut(val, ":")
-	if len(admin) > maxPrintedAdminLen {
-		return false
-	}
-	if wildcardDecimalFits(admin, 16) && canonicalDecimalFits(local, 32) {
-		return true
-	}
-	if !canonicalDecimalFits(local, 16) {
-		return false
-	}
-	return wildcardFieldsFit(admin, 2, 16) || wildcardFieldsFit(admin, 4, 8)
-}
-
-// wildcardFieldsFit reports whether s splits, at dots, into n fields that
-// each match a decimal of the given size.
-func wildcardFieldsFit(s string, n, bits int) bool {
-	if n == 1 {
-		return wildcardDecimalFits(s, bits)
-	}
-	for i := 1; i < len(s)-1; i++ {
-		if s[i] == '.' && wildcardDecimalFits(s[:i], bits) && wildcardFieldsFit(s[i+1:], n-1, bits) {
-			return true
-		}
-	}
-	return false
-}
-
-// wildcardDecimalFits reports whether some digits in place of the dots of s
-// give a decimal without leading zeros that fits the given size. The smallest
-// such decimal has a 1 in a leading dot and 0 in every other one.
-func wildcardDecimalFits(s string, bits int) bool {
-	b := []byte(s)
-	for i := range b {
-		if b[i] != '.' {
-			continue
-		}
-		b[i] = '0'
-		if i == 0 && len(b) > 1 {
-			b[i] = '1'
-		}
-	}
-	return canonicalDecimalFits(string(b), bits)
-}
-
-// canonicalDecimalFits reports whether s is a decimal without leading zeros
-// that fits the given size, as GoBGP prints numbers.
-func canonicalDecimalFits(s string, bits int) bool {
-	if s == "" || (len(s) > 1 && s[0] == '0') {
-		return false
-	}
-	_, err := strconv.ParseUint(s, 10, bits)
-	return err == nil
+	return nil
 }
 
 // CheckMatchable refuses an ext_community entry that can match no route
 // (see checkExtCommunityPatternMatchable). Normalize accepts such an entry,
-// so that one saved before vinbero refused it still loads; the API and the
-// config file call CheckMatchable on what an operator writes.
+// so that one written before vinbero refused it still loads: the API refuses
+// what an operator writes, and the daemon warns at start about the config
+// file and the saved state.
 func (d DefinedSet) CheckMatchable() error {
 	if d.Type != DefinedSetExtCommunity {
 		return nil

@@ -447,7 +447,9 @@ func TestBgpPolicyServer_RefusesExtCommunityThatMatchesNoRoute(t *testing.T) {
 		}))
 		return err
 	}
-	if err := putSet("rt:70000:100", "rt:1.4464:200", `rt:^1\.4464:.*$`); err != nil {
+	// rt:1.4464:70000 is no valid value, but its dot is a wildcard of the
+	// regular expression GoBGP makes of it, and it is not refused.
+	if err := putSet("rt:70000:100", "rt:1.4464:200", `rt:^1\.4464:.*$`, "rt:1.4464:70000"); err != nil {
 		t.Fatalf("put set of 4-octet AS route targets: %v", err)
 	}
 	if err := putRemove("rt:70000:100"); err != nil {

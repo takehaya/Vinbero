@@ -357,14 +357,14 @@ func TestCheckMatchable_ExtCommunity(t *testing.T) {
 		"rt:65000:100", "rt:70000:100", "rt:1.4464:100", "soo:192.0.2.1:7",
 		"rt:70000", "rt:4294967295", "rt:04294967295", // GoBGP's 32-bit community form
 		"rt:65000:.*", `rt:^1\.4464:.*$`, "rt:2001:db8::1:10", "lb:65000:1000", "encap:vxlan",
-		// No valid value, but a dot of GoBGP's regular expression matches a
-		// digit: 10203:100, 65000:100, 60001:100, 102:70000, 19200.20300:1.
-		"rt:1.2.3:100", "rt:65.00:100", "rt:6.001:100", "rt:1.2:70000", "soo:192.0.2.300:1",
+		// No valid value, but one with a dot goes to GoBGP as written, where
+		// a dot is a wildcard (rt:1.2.3:100 matches 10203:100).
+		"rt:1.2.3:100", "rt:65.00:100", "rt:1.2:70000", "soo:192.0.2.300:1",
+		"rt:1.4464:70000", "rt:1.70000:1", "soo:192.0.2.300:70000", "rt:1.2.3.4.5.6.7.8.9.10.11:1",
 	}
 	bad := []string{
 		"rt:4294967296", "rt:04294967296", "rt:4294967296:1", "rt:70000:70000", "rt:65000:4294967296",
-		"rt:1.4464:70000", "rt:1.70000:1", "rt:065000:1", "rt:65000:01", "soo:192.0.2.300:70000",
-		"rt:1.2.3.4.5.6.7.8.9.10.11:1",
+		"rt:065000:1", "rt:65000:01", "soo:4294967296:1",
 	}
 	for _, e := range good {
 		ds, err := DefinedSet{Type: DefinedSetExtCommunity, Name: "s", List: []string{e}}.Normalize()
@@ -383,7 +383,8 @@ func TestCheckMatchable_ExtCommunity(t *testing.T) {
 		}
 	}
 	for _, e := range bad {
-		// Normalize keeps accepting them, so that a saved set still loads.
+		// Normalize keeps accepting them, so that a set written before still
+		// loads.
 		ds, err := DefinedSet{Type: DefinedSetExtCommunity, Name: "s", List: []string{"rt:65000:1", e}}.Normalize()
 		if err != nil {
 			t.Fatalf("Normalize(%q): %v", e, err)

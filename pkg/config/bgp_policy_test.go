@@ -28,8 +28,6 @@ bgp:
       name: tenant_rts
       list:
         - "rt:65001:100"
-        - "rt:70000:100"
-        - "rt:^1\\.4464:.*$"
   policies:
     - name: peer_in
       statements:
@@ -144,30 +142,6 @@ bgp:
       default_action: reject
 `,
 			wantErr: "unknown policy",
-		},
-		{
-			name: "ext_community set entry that matches no route",
-			yml: `
-bgp:
-  defined_sets:
-    - type: ext_community
-      name: s1
-      list: ["rt:70000:100", "rt:70000:70000"]
-`,
-			wantErr: "matches no route",
-		},
-		{
-			name: "ext_community removal that matches no route",
-			yml: `
-bgp:
-  policies:
-    - name: p1
-      statements:
-        - name: "10"
-          actions:
-            ext_community: { op: remove, values: ["rt:4294967296"] }
-`,
-			wantErr: "matches no route",
 		},
 		{
 			name: "duplicate canonical neighbor assignment",
