@@ -23,7 +23,7 @@ SR-unaware なサービスは SRv6 を理解しないため、proxy behavior は
 
 ## IFACE-IN circuit
 
-IFACE-IN はサービスからの戻りを受ける attachment circuit で、1 proxy segment 専用です。draft のとおり control plane が 1:1 を enforce します。`service_ingress_map` の bind は `CreateServiceIngress` が `UpdateNoExist` で行い、kernel 側の atomic な存在検査で二重 bind を弾きます。同一 SID の再 bind だけは update として許し、rollback 用に旧値を返します。
+IFACE-IN はサービスからの戻りを受ける attachment circuit で、1 proxy segment 専用です。draft のとおり control plane が 1:1 を enforce します。`service_ingress_map` の bind は `CreateServiceIngress` が `UpdateNoExist` で行い、kernel 側の atomic な存在検査で二重 bind を弾きます。同一 SID の再 bind だけは update として許し、rollback 用に旧値を返します。bind が指す SID がもうその circuit の proxy SID でなければ、次にその circuit を bind する proxy SID が同じように引き継ぎ、End.AD の cache の行は消します。このような bind は、bind と SID の書き込みの間に vinberod が止まったときや、削除または移動した SID の unbind が失敗したとき (log に出すだけ) に残ります。`service_ingress_map` は pin するので、引き継がなければその circuit はずっと拒否されます。
 
 proxy SID の trigger_prefix を別 circuit に付け替えたり非 proxy action に作り替えたりしたときは、`createOneSidFunction` が旧 circuit を unbind します。front door は `try_l2_headend` より前段なので、放置すると旧 binding が orphan になり、そのポートが恒久的に black-hole になります。`SidFunctionServer` は create / delete / flush を mutation mutex で直列化し、capture-then-delete の順序が並行 unbind と race しないようにします。
 

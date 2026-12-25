@@ -3629,7 +3629,14 @@ func TestServiceIngressLifecycle(t *testing.T) {
 	if prev == nil || prev.InnerTypeMask != SvcInnerIPv4 {
 		t.Fatalf("same-SID re-bind did not report the previous binding: %+v", prev)
 	}
-	// Different owning SID: conflict.
+	// Different owning SID while the first is a proxy on this circuit:
+	// conflict.
+	svc := &SidAuxService{IfaceOut: 41, IfaceIn: 41, VlanIn: 7, InnerType: SvcInnerIPv6}
+	if err := h.mapOps.CreateSidFunction("::1/128", &SidFunctionEntry{Action: actionEndAS},
+		NewSidAuxService(svc), OwnerRPC); err != nil {
+		t.Fatalf("create the owning SID: %v", err)
+	}
+	t.Cleanup(func() { _ = h.mapOps.DeleteSidFunction("::1/128", OwnerRPC) })
 	other := *entry
 	other.Sid[15] = 0x02
 	if _, err := h.mapOps.CreateServiceIngress(41, 7, &other); err == nil {
