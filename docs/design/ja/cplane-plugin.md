@@ -789,6 +789,17 @@ message は設定の名前と許す値を示します。
 node が再起動しても保留を続けるものとみなしています。再起動を越えて保留を続けるには、
 その node で `settings.pin_maps` が要ります ([configuration.md](configuration.md#settingssid_hold_time_sec))。
 
+T_stale は、daemon の再起動の後、復元した出力が plugin の宣言を待つ長さでもあります。
+この期限は `KEEP` と `REMOVE` で max(5 秒, T_stale) です
+([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。T_stale を長く
+すると、前回の run が残した headend の entry、local SID、EVPN の entry が消えるまでの
+時間が延びます。代わりに、古い行が map に残る時間も長くなります。上の検査が数えるのは、daemon が動いて
+いる間に失った更新からです。daemon が止まっていた時間と、起動してから graceful
+restart の同期が決まるまでの時間 (`settings.graceful_restart.restart_time_sec`) は
+数えていませんが、復元した出力はその間も転送しえます。再起動もまたいで
+`settings.sid_hold_time_sec` に守らせたい operator は、最も長い停止時間と、同期が
+決まるまでの時間と、25 秒と、T_stale (5 秒より短ければ 5 秒) を足した長さにします。
+
 keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ごとに全量 apply
 をして、reconciler の外で変わった entry を直します。apply が失敗したときは、次の
 30 秒を待ちます。入力の喪失や replay の最中のように group を map に書けない間に
@@ -819,9 +830,9 @@ input policy を持つ plugin を restore するとき、host は replay の前�
 - 復元した group と未引き継ぎの local SID は、graceful restart の同期が決まるまで
   残します。graceful restart が無効なら、起動した時点で決まったものとします。
   決まった後に始まった replay の最初の完全な宣言で、引き取られなかった group を
-  消します。replay がどうなっても、決まってから 5 秒たてば残りの復元 group と
-  未引き継ぎの local SID を消します。local SID の宣言が復元した SID を外すと、その SID は
-  すぐに消します。
+  消します。replay がどうなっても、決まってから、5 秒か T_stale の長いほうがたてば
+  残りの復元 group と未引き継ぎの local SID を消します。local SID の宣言が復元した
+  SID を外すと、その SID はすぐに消します。
 
 `settings.graceful_restart.enabled` のときは、plugin の EVPN の entry
 (`PluginEvpnForward`) も、daemon の再起動をまたいで同じように残します。composition は
@@ -844,7 +855,7 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
   引き取らなかった残した entry を消します。FDB entry を先に消し、peer を後に消します。
   composition が宣言したのにまだ書き込めていない残した FDB entry も、このとき消し、
   composition の再試行で書きます。残した peer は、それをまだ指している owner の
-  FDB entry とともに消します。replay がどうなっても、決まってから 5 秒たてば消します。
+  FDB entry とともに消します。replay がどうなっても、決まってから同じ期限がたてば消します。
   消せなかった分は 1 秒ごとに消し直します。
 - 残した entry は、消えるまで、宣言した entry に加えて owner が持ちます。その間は、
   owner が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
@@ -878,24 +889,24 @@ daemon が再起動すると、peer は経路をまとめて送り直します�
   ときも、新しい登録はそのすべてをこの run の出力として扱います。
 - `KEEP` が前回の run の出力を守る期間には終わりがあります。headend と EVPN の entry を
   守るのは、同期が決まった後に始まった replay の最初の完全な宣言を適用するか、決まってから
-  5 秒たつかの、早いほうまでです。local SID は、決まってから 5 秒たつまで守ります。その後に
-  queue があふれたときは、source を挙げないほかの出力と同じように消します。
+  5 秒か T_stale の長いほうがたつかの、早いほうまでです。local SID は、同じ期限まで
+  守ります。その後に queue があふれたときは、source を挙げないほかの出力と同じように消します。
 - plugin の停止と、host が正しい入力を示せない障害では、どれを選んでも、前回の run が
   残した出力を含めてすべて消します。
 
 operator から見える制限は次の 3 つです。
 
-- 決まった後の上限は 5 秒で固定で、設定では変えられません。replay が 5 秒の
-  うちに宣言し直さなかった出力 (未引き継ぎの local SID を含みます) は、いったん
-  消え、宣言された時点で書き直されます。
+- 決まった後の上限は既定で 5 秒です。`KEEP` か `REMOVE` で `stale_seconds` を長くすると
+  T_stale まで延び、短くしても変わりません。replay がその時間のうちに宣言し直さなかった
+  出力 (未引き継ぎの local SID を含みます) は、いったん消え、宣言された時点で書き直されます。
 - `on_input_loss` が `REMOVE` か `STRICT` のときは、前回の run が残した出力がある間に
   queue があふれると、その出力は消え、replay で宣言し直すまで戻りません。再起動の後の
   経路の集中から守るのは `KEEP` だけです。
 - 引き取るのは、同じ名前の plugin が動いていない登録だけです。復元した group や
   未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、復元した group と
   owner のほかの出力を消し、新しい登録の replay で作り直します。新しい scope に入る local
-  SID は、input policy を持つ plugin のほかの置き換えと同じく残し、replay が 5 秒以内に
-  宣言しなければ消します。
+  SID は、input policy を持つ plugin のほかの置き換えと同じく残し、replay が
+  その期限までに宣言しなければ消します。
 
 ## ABI
 
@@ -1288,7 +1299,8 @@ entry と古い VRF の grant と、それを指す経路を持ったまま drai
 経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての packet は、古い VRF へ
 decap されます。store が有効なら、input policy を持つ plugin の置き換えも scope の中の local
 SID を残すので、input policy があっても handover になります。ただし、置き換えは先に plugin の
-経路を withdraw し、置き換えた後の instance が 5 秒以内に宣言し直さない SID は消します。
+経路を withdraw し、置き換えた後の instance が期限 (5 秒か T_stale の長いほう) までに
+宣言し直さない SID は消します。
 input の fault、終わっていない input の cleanup、置き換えられる instance が処理し残した input、
 前の失敗から残っている flush のどれかがあるときだけ、置き換えは store が無効なときと同じく SID も消します。drain 中の SID は、
 その locator、slot、VRF を scope が許可しなくなるとすぐに消えます。そのため SID を移すときは、
@@ -2384,7 +2396,8 @@ plugin が同じ内容で宣言し直した SID は、その場で引き継ぎ�
 すぐに消します。広告と service entry は消す (graceful restart で残す EVPN の entry を除きます)
 ので、SID を使う経路は、replay の後の宣言で初めて広報し直します。headend の entry を復元した
 group として残すのは、印があるときだけです。plugin の宣言が外した復元 SID はその宣言で消し、
-plugin が一度も宣言しない復元 SID は、graceful restart の同期が決まってから 5 秒たてば消します。restore が登録の前に失敗した plugin は、状態を消さずに持ったまま、経路を広報しません。
+plugin が一度も宣言しない復元 SID は、graceful restart の同期が決まってから、5 秒か
+T_stale の長いほうがたてば消します。restore が登録の前に失敗した plugin は、状態を消さずに持ったまま、経路を広報しません。
 
 daemon は plugin を BGP の neighbor を足す前に restore し、すべての plugin が最初の宣言を
 反映するまで、全体で最大 5 秒待ちます。plugin の SID で広報する VRF の経路を、この node の
