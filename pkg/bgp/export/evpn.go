@@ -81,6 +81,9 @@ type bdState struct {
 	localHosts      map[bgp.EVPNMACKey]struct{}
 	advertisedHosts map[bgp.EVPNMACKey]struct{}
 	waitingHosts    map[bgp.EVPNMACKey]struct{}
+	// hostsByMAC holds the keys of localHosts by MAC, so a MAC that is
+	// local again finds its hosts without walking localHosts.
+	hostsByMAC map[string]map[bgp.EVPNMACKey]struct{}
 	// atLimit is set once the BD crosses into the MaxPrefixes-capped state, so the
 	// cap-reached warning fires once per crossing rather than per flooded MAC.
 	atLimit bool
@@ -545,6 +548,7 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		localHosts:      make(map[bgp.EVPNMACKey]struct{}),
 		advertisedHosts: make(map[bgp.EVPNMACKey]struct{}),
 		waitingHosts:    make(map[bgp.EVPNMACKey]struct{}),
+		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 	}
 	e.bds[bdID] = st
 	e.pushRT3Locked(bdID, st)
@@ -745,6 +749,7 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 	if added {
 		st.local[key] = struct{}{}
 		_ = e.advertiseMACLocked(bdID, st, key)
+		e.advertiseHostsOfMACLocked(bdID, st, key)
 		return
 	}
 	delete(st.local, key)
@@ -762,7 +767,8 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 }
 
 // WithdrawGoneMACs withdraws the RT2 of every advertised MAC that is no
-// longer a local entry of fdb_map, in every enabled bridge domain, and lets
+// longer a local entry of fdb_map, and the MAC+IP RT2 of every host whose
+// MAC is a remote entry, in every enabled bridge domain, and lets
 // the MACs the cap held back take the places that frees. The data plane
 // turns a local entry into a remote one when a frame from the MAC arrives
 // through the core (the host moved to another PE), and a received RT2 that
@@ -770,8 +776,8 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // and ageing passes remote entries by. The FDBWatcher calls this from its
 // periodic reconciliation (netlinkwatch.MACReconciler), so such an RT2 is
 // withdrawn within one pass instead of drawing traffic for good. It looks
-// up each advertised MAC once, as the pass already does for every local
-// entry it re-announces.
+// up each advertised MAC and host once, as the pass already does for every
+// local entry it re-announces.
 func (e *EVPNExporter) WithdrawGoneMACs() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -785,6 +791,9 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 			if e.withdrawMACLocked(bdID, st, key) == nil {
 				withdrew = true
 			}
+		}
+		if e.withdrawGoneHostsLocked(bdID, st) {
+			withdrew = true
 		}
 		if withdrew {
 			e.refillAllRT2Locked(bdID, st)
