@@ -24,7 +24,7 @@ BD のリモート PE は `bd_peer_map` の `{bd_id, index}` に入ります。i
 どちらのモードも、BUM の複製では flood slot（0〜31）だけを見ます。RT2 の peer は flood slot を使いません。そのため、1 つの BD に入る node 数は flood slot の数で決まります。
 
 - 1 BD のリモート PE は 32 台まで、ローカルの PE を含めて 33 node までです。リモート PE は RT3 の peer ごとに slot を 1 つ使います。
-- `vinbero peer create` の peer と plugin の flood peer も同じ 32 slot を使います。手動の peer を作ると、その数だけ入る PE が減ります。
+- `vinbero peer create` の peer と plugin の flood peer も同じ 32 slot を使います。手動の peer を作ると、その数だけ入る PE が減ります。同じ内容の `peer create` を繰り返しても、slot は 1 つのままです。
 - RT2 の peer は BD あたり 64 個までです（リモート PE の End.DT2U SID ごとに 1 個）。
 - 空きがないとき、`peer create` はエラーを返します。BGP の経路は書き込まず、警告をログに出します。その BD の同じ範囲で peer が消えて空きができると、vinberod は受信済みの EVPN 経路をすべて入れ直し、入らなかった経路を書き込みます。
 

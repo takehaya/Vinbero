@@ -63,7 +63,7 @@ flowchart TD
     G -->|no| GATE{"inner proto が<br/>IPIP / IPv6 / Ethernet か"}
     GATE -->|yes| TC
     GATE -->|no| PASS0
-    TC["tail call sid_endpoint_progs[entry->action]<br/>slot が空なら XDP_PASS"] -->|"slot 26 / 27 / 28"| AUX[("sid_aux_map[aux_index]<br/>usid variant")]
+    TC["tail call sid_endpoint_progs[entry->action]<br/>slot が空なら kernel が転送するものは drop"] -->|"slot 26 / 27 / 28"| AUX[("sid_aux_map[aux_index]<br/>usid variant")]
     TC -->|"それ以外の slot"| OTHER["既存の End 系 behavior<br/>(この図の対象外)"]
     AUX -->|"block_len_bytes / csid_len_bytes が<br/>F3216 / F4816 / F3232 のどれでもない"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0 か"}
@@ -233,6 +233,7 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 - node CSID が 0 の prefix は拒否します。uA は function CSID 0 も拒否します
 - uN に nexthop を付けた場合は拒否します
 - uA の nexthop は IPv6 アドレスのみです。`netip.ParseAddr` で解析し、IPv4 リテラル、IPv4-mapped 表記、unspecified を弾きます
+- link-local の uA の nexthop には interface を指定し (`fe80::1%eth0`、または `oif`)、ほかの nexthop に付けた zone は弾きます。data plane が転送できない nexthop (interface の無い link-local、multicast、loopback) は、End.X と同じく警告を log に残して受け付けます ([adjacency への転送](forwarding_model.md#adjacency-への転送))
 
 uA は 16 bit の function CSID を消費するので、その prefix を含む uSID locator があれば allocator に予約します。予約しないと同じ CSID が service SID にも払い出され、/128 が LPM で /64 に勝って uA の終端動作が置き換わります。この衝突は登録時にエラーにならず、データプレーンの誤転送として現れるため切り分けが困難です。予約は SID の削除と create の rollback で解放します。uSID locator の外に登録された uA は、衝突する相手がいないので予約しません。
 
@@ -265,7 +266,7 @@ RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE` (29
 - trigger prefix は block + C-SID です。C-SID 0 は container 終端の予約値なので登録を拒否します
 - terminal 条件 (S02) は「SL==0 かつ (Index==0 または SegList[0][Index-1]==0)」で、SL==0 だけでは終端になりません。列の最終 C-SID は任意の behavior でよく、DA の argument bit が変動するため /128 でなく block + C-SID の prefix で登録して受けます
 - flavor は entry.Flavor をそのまま使います。PSP は RFC 9800 Sec.4.2.8 の 2 挿入点 (R09 の後は素の SL==0、R20 の後は R20.1 の複合条件)、USP/USD は S02 terminal で既存の SL=0 handler を呼びます。SRH なし (reduced encap) の bare SID も USD で decap します (End(REP) は inner の FIB 転送、End.X(REP) は uA と同じ adjacency 転送)
-- 転送は uN と同じ `usid_forward` です。End(REP) は置換後 DA の FIB (NO_NEIGH は kernel 渡し)、End.X(REP) は aux nexthop (uA と同じく、NO_NEIGH は tc 渡し、ほかの失敗は drop)
+- 転送は uN と同じ `usid_forward` です。End(REP) は置換後 DA の FIB (NO_NEIGH は kernel 渡し)、End.X(REP) は aux nexthop (uA と同じく、NO_NEIGH は tc 渡し、ほかの失敗は drop。interface を指定した link-local の nexthop は毎パケット tc 渡し。[adjacency への転送](forwarding_model.md#adjacency-への転送) を参照)
 - End.X 系 (End.X / uA / End.X(REP)) の USD は SRH の有無に関わらず adjacency J へ転送します (RFC 8986 Sec.4.16.3)。SRH ありは `endpoint_handle_usd_nexthop`、SRH なしは `nosrh_decap_and_adj` で、どちらも外側パケットが残っているうちに adjacency を引きます。neighbour が未解決なら decap してから tc へ渡し、経路が無いなどほかの理由で引けなければ decap せずに drop します。露出する inner パケットの Hop Limit / TTL は redirect 前にここで 1 消費します (redirect は kernel の転送経路を通らないため)。FIB ベースの既存 decap 経路 (End.DT4 等) は inner の寿命を消費しない既存挙動のままで、これは別途の課題です
 - REPLACE には uN のような同一ノード連続 C-SID の loop 内消費はありません。代わりに End(REP) と End.T(REP) は、置換後の DA が自ノードの local SID に一致すれば、その entry の slot へ tail call で re-dispatch します (`endpoint_local_redispatch`)。その SID が hold 中なら drop し、SRH の無いパケットをその action が扱えなければ kernel へ渡します (XDP_PASS)。End.X(REP) は adjacency へ転送するので re-dispatch しません
 - End.T(REP) は API の仮想 action `END_T_REPLACE` (104) です。VRF binding が及ぶのはこの entry 自身の advance と USD decap の lookup で、advance 先が自ノードの別 local SID だったときの re-dispatch には引き継ぎません。着地した entry の挙動はその entry 自身の登録が決めます (VRF を通したければ次の C-SID も END_T_REPLACE で登録します)。これは uT の loop 内 re-dispatch と同じ意図設計で、攻撃者はその local SID を /128 で直撃できるため VRF の迂回にはなりません。また VRF 束縛の実体は uT と同じく、VRF device を ifindex にした bpf_fib_lookup で、`BPF_FIB_LOOKUP_DIRECT` によりその VRF の table だけを引きます。ip rule はたどりません ([vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト))。uT や LBS と同じ property 方式で、実体は END_REPLACE + aux 先頭 4 byte への VRF ifindex の aliasing として格納し、新しい tail-call slot を消費しません。data plane は End(REP) の 2 つの転送点と USD decap の FIB context を `aux_vrf_or_ingress_ifindex` に置き換えるだけで、素の End(REP) は先頭 word が零なので ingress に fallback します (End.X(REP) の先頭 16 byte は実 nexthop なので aliasing の対象外)。vrf_name は必須で実在の VRF device を検証し、List は先頭 word 非零の END_REPLACE entry を END_T_REPLACE + VRF 名として逆引きします (`examples/end-t-replace/` が main table blackhole で VRF lookup を構造証明します)

@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	gobgpapi "github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 	"go.uber.org/zap"
@@ -60,6 +61,11 @@ type Session struct {
 	advMu      sync.Mutex
 	advertised map[bgp.RouteKey]uuid.UUID
 	producers  map[bgp.RouteKey]string
+	// withdrawals holds, for an EVPN key, the withdrawal of the NLRI the
+	// key's path was advertised with. The key does not always name the
+	// whole NLRI (an RT3 or RT4 key leaves out the originating router), so
+	// the session keeps what it sent. Guarded by advMu.
+	withdrawals map[bgp.RouteKey]*apiutil.Path
 
 	// descMu guards per-peer operator descriptions. GoBGP's
 	// NeighborConfig.Equal includes Description, so passing Description into
@@ -126,6 +132,7 @@ func NewSession(logger *zap.Logger) *Session {
 		logger:               logger.Named("bgp.gobgp"),
 		advertised:           make(map[bgp.RouteKey]uuid.UUID),
 		producers:            make(map[bgp.RouteKey]string),
+		withdrawals:          make(map[bgp.RouteKey]*apiutil.Path),
 		descriptions:         make(map[string]string),
 		keyHashes:            make(map[string]map[tcpAoKeyID][32]byte),
 		definedSets:          make(map[bgp.DefinedSetKey]bgp.DefinedSet),
