@@ -230,3 +230,24 @@ func TestRouteViewTrimPreservesBGPKeyWithdrawalAndPrefixIndex(t *testing.T) {
 		t.Fatalf("RangePrefix still visits %d paths after all withdrawn", count)
 	}
 }
+
+// A replay that delivers no route after every route is gone is pending for
+// a whole-set view, so it declares the empty set, and is not pending with
+// TrackPrefixes, whose plugin states the replay's groups complete on the
+// end marker itself (README, "Maintaining a route view").
+func TestRouteViewEmptyReplayIsPendingOnlyForAWholeSet(t *testing.T) {
+	route := cplane.Route{Family: "vpnv4", RD: "65000:1", Prefix: "10.0.0.0/24", Peer: "192.0.2.1", EndpointBehavior: 0x8001, SRv6SID: "fc00::1"}
+	replay := []cplane.Event{
+		{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource},
+		{Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource},
+	}
+	for _, track := range []bool{false, true} {
+		v := cplane.RouteView{TrackPrefixes: track}
+		v.Update([]cplane.Event{routeEvent(route)})
+		v.Applied()
+		v.Update(replay)
+		if v.Replaying() || viewCount(&v) != 0 || v.Pending() == track {
+			t.Errorf("TrackPrefixes %t: replaying %t, %d paths, pending %t", track, v.Replaying(), viewCount(&v), v.Pending())
+		}
+	}
+}

@@ -165,3 +165,41 @@ func TestReplaceCSIDBehaviorConstants(t *testing.T) {
 		}
 	}
 }
+
+func TestIsNextCSIDBehavior(t *testing.T) {
+	want := map[uint16]bool{}
+	for _, r := range [][2]uint16{{0x002B, 0x0032}, {0x0034, 0x003B}, {0x0055, 0x0061}} {
+		for c := r[0]; c <= r[1]; c++ {
+			want[c] = true
+		}
+	}
+	for c := uint16(0); c < 0x0100; c++ {
+		if got := bgp.IsNextCSIDBehavior(c); got != want[c] {
+			t.Errorf("IsNextCSIDBehavior(0x%04X) = %v, want %v", c, got, want[c])
+		}
+		if want[c] && bgp.IsReplaceCSIDBehavior(c) {
+			t.Errorf("0x%04X is both NEXT-CSID and REPLACE-CSID", c)
+		}
+	}
+}
+
+func TestSIDStructureValidForCompression(t *testing.T) {
+	cases := []struct {
+		s    bgp.SIDStructure
+		want bool
+	}{
+		{bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, ArgumentLen: 80}, true},
+		{bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 48}, true},
+		{bgp.SIDStructure{LocatorBlockLen: 48, FunctionLen: 16, ArgumentLen: 64}, true},
+		{bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}, false},
+		{bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, ArgumentLen: 16}, false},
+		{bgp.SIDStructure{LocatorNodeLen: 16, ArgumentLen: 112}, false},
+		{bgp.SIDStructure{LocatorBlockLen: 48, ArgumentLen: 80}, false},
+		{bgp.SIDStructure{}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.s.ValidForCompression(); got != tc.want {
+			t.Errorf("%+v.ValidForCompression() = %v, want %v", tc.s, got, tc.want)
+		}
+	}
+}

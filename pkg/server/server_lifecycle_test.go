@@ -35,7 +35,7 @@ func newLifecycleServer(logger *zap.Logger) *Server {
 	cfg := &config.Config{}
 	cfg.InternalConfig.Server.BindAddress = lifecycleAddr
 	replay := func([]bgp.Family) error { return nil }
-	return NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, replay, logger)
+	return NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, replay, logger)
 }
 
 // requireNotListening fails when the address cannot be bound, which is when

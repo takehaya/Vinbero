@@ -17,8 +17,8 @@ import (
 )
 
 // Advertise injects a VPNv4 / VPNv6 route carrying an SRv6 service SID
-// into the BGP RIB. The gobgp path UUID is recorded so a later Withdraw
-// can remove that exact path.
+// into the BGP RIB. The path is recorded so a later Withdraw can remove
+// that exact path.
 func (s *Session) Advertise(_ context.Context, r bgp.VPNRoute) error {
 	srv := s.bgpServer()
 	if srv == nil {
@@ -153,7 +153,7 @@ func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer strin
 	}
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
-	id, ok := s.advertised[key]
+	_, ok := s.advertised[key]
 	holder := s.producers[key]
 	if !ok {
 		return nil
@@ -166,68 +166,59 @@ func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer strin
 			zap.String("caller", producerName(producer)))
 		return nil
 	}
-	// Drop the tracking entry only after gobgp confirms the delete, so a
-	// failed DeletePath leaves the route still withdrawable on retry.
-	if err := deleteLocalPath(srv, key, id); err != nil {
-		return fmt.Errorf("withdraw %s: %w", key.Prefix, err)
+	return s.deleteTrackedLocked(srv, key)
+}
+
+// forgetLocked drops the tracking of key. The caller holds s.advMu.
+func (s *Session) forgetLocked(key bgp.RouteKey) {
+	if wp, ok := s.withdrawals[key]; ok {
+		if id := pathIDOf(wp); s.paths[id] == key {
+			delete(s.paths, id)
+		}
 	}
 	delete(s.advertised, key)
 	delete(s.producers, key)
-	return nil
+	delete(s.withdrawals, key)
 }
 
-// deleteLocalPath removes the local path advertised under key, whose
-// gobgp UUID is id.
+// deleteLocalPathLocked removes the local path advertised under key, by
+// the withdrawal of the NLRI the key's path was advertised with
+// (s.withdrawals). A key with no path recorded (never advertised, withdrawn
+// already, or replaced by another key of the same path) is done. The caller
+// holds s.advMu.
 //
-// gobgp finds a path by UUID by walking its whole RIB, every family, for
-// each UUID it matches, so withdrawing the routes of a VRF one by one costs
-// the number of routes times the size of the RIB. A VPN or IPv6 unicast key
-// names its NLRI, so it is withdrawn by that path instead, at a cost that
-// does not depend on the RIB. gobgp keeps one local path per NLRI, and the
-// session lets only the producer holding a key withdraw it, so the path is
-// the one the key's UUID names. Other families go by UUID.
-func deleteLocalPath(srv *gobgpsrv.BgpServer, key bgp.RouteKey, id uuid.UUID) error {
-	if path, ok := withdrawPath(key); ok {
-		return srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{path}})
+// Every family goes by NLRI, not by the UUID AddPath returned. gobgp finds
+// a path by UUID by walking its whole RIB, every family, for each UUID it
+// matches, so withdrawing one route cost the size of the RIB, and
+// withdrawing the MACs of a bridge domain, the sessions of a MUP gateway or
+// the routes of a VRF one by one cost their number times the size of the
+// RIB. A path is found by its NLRI at a cost that does not depend on the
+// RIB. gobgp keeps one local path per NLRI, the session records which key
+// holds each (s.paths), and lets only the producer holding a key withdraw
+// it, so the NLRI names the path the key advertised. gobgp also withdraws a
+// local RT2 itself when a received one takes its MAC over (RFC 7432 section
+// 15), and then no longer finds it by UUID, so a withdraw by UUID would fail
+// for good. By NLRI, the withdraw of a path gobgp already removed changes
+// nothing and succeeds.
+func (s *Session) deleteLocalPathLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey) error {
+	path, ok := s.withdrawals[key]
+	if !ok {
+		return nil
 	}
-	return srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}})
+	return srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{path}})
 }
 
-// withdrawPath builds the withdrawal of the path a canonical VPN or IPv6
-// unicast key names, as encodeVPNPath and encodeUnicastPath build its NLRI.
-// It reports false for a key of another family, or one it cannot encode.
-func withdrawPath(key bgp.RouteKey) (*apiutil.Path, bool) {
-	var (
-		family gobgppkt.Family
-		nlri   gobgppkt.NLRI
-		err    error
-	)
-	switch key.Family {
-	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
-		family, err = vinberoFamilyToAPI(key.Family)
-		if err != nil {
-			return nil, false
-		}
-		rd, rerr := parseRD(key.RD)
-		prefix, perr := parseNLRIPrefix(key.Family, key.Prefix)
-		if rerr != nil || perr != nil {
-			return nil, false
-		}
-		nlri, err = gobgppkt.NewLabeledVPNIPAddrPrefix(prefix.Masked(), *gobgppkt.NewMPLSLabelStack(0), rd)
-	case bgp.FamilyIPv6Unicast:
-		family = gobgppkt.RF_IPv6_UC
-		prefix, perr := parseNLRIPrefix(key.Family, key.Prefix)
-		if perr != nil {
-			return nil, false
-		}
-		nlri, err = gobgppkt.NewIPAddrPrefix(prefix.Masked())
-	default:
-		return nil, false
-	}
-	if err != nil {
-		return nil, false
-	}
-	return &apiutil.Path{Family: family, Nlri: nlri, Withdrawal: true}, true
+// pathID is how gobgp tells local paths apart: the family and the route key
+// of the NLRI, which for every family the session advertises is the NLRI's
+// String. A tracking key can differ from it, so two keys can name one path,
+// and an advertisement under one of them can replace the other's.
+type pathID struct {
+	family gobgppkt.Family
+	nlri   string
+}
+
+func pathIDOf(p *apiutil.Path) pathID {
+	return pathID{family: p.Family, nlri: p.Nlri.String()}
 }
 
 // WithdrawMany is Withdraw for several routes at once.
@@ -239,11 +230,11 @@ func (s *Session) WithdrawMany(ctx context.Context, keys []bgp.RouteKey) []error
 // key, in the order of keys, nil for a key withdrawn, never advertised, or
 // held by another producer (left alone, as withdrawAs does).
 //
-// The VPN and IPv6 unicast routes go to gobgp in one DeletePath, which
+// The routes go to gobgp in one DeletePath, whatever their family, which
 // takes them all or none (it changes the RIB only once every path is
 // read). When it fails, each is withdrawn on its own, so one route that
 // cannot be withdrawn does not keep the others advertised, and each key
-// gets its own error. Keys of other families are withdrawn one by one.
+// gets its own error.
 func (s *Session) withdrawManyAs(_ context.Context, keys []bgp.RouteKey, producer string) []error {
 	errs := make([]error, len(keys))
 	srv := s.bgpServer()
@@ -266,13 +257,8 @@ func (s *Session) withdrawManyAs(_ context.Context, keys []bgp.RouteKey, produce
 			continue
 		}
 		canon[i] = ck
-		path, ok := withdrawPath(ck)
-		if !ok {
-			errs[i] = s.deleteTrackedLocked(srv, ck)
-			continue
-		}
 		batch = append(batch, i)
-		paths = append(paths, path)
+		paths = append(paths, s.withdrawals[ck])
 	}
 	if len(paths) == 0 {
 		return errs
@@ -280,8 +266,7 @@ func (s *Session) withdrawManyAs(_ context.Context, keys []bgp.RouteKey, produce
 	err := srv.DeletePath(apiutil.DeletePathRequest{Paths: paths})
 	if err == nil {
 		for _, i := range batch {
-			delete(s.advertised, canon[i])
-			delete(s.producers, canon[i])
+			s.forgetLocked(canon[i])
 		}
 		return errs
 	}
@@ -320,11 +305,10 @@ func (s *Session) ownedKeyLocked(key bgp.RouteKey, producer string, errp *error)
 // deleteTrackedLocked withdraws the tracked route under the canonical key
 // and forgets it once gobgp has. The caller holds s.advMu.
 func (s *Session) deleteTrackedLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey) error {
-	if err := deleteLocalPath(srv, key, s.advertised[key]); err != nil {
+	if err := s.deleteLocalPathLocked(srv, key); err != nil {
 		return fmt.Errorf("withdraw %s: %w", key.Prefix, err)
 	}
-	delete(s.advertised, key)
-	delete(s.producers, key)
+	s.forgetLocked(key)
 	return nil
 }
 
@@ -336,11 +320,13 @@ func producerName(p string) string {
 	return p
 }
 
-// addAndTrack adds path to the RIB and records its UUID under key so
-// Withdraw can later delete exactly this path. Re-advertising an
-// existing key is safe: gobgp supersedes the local path with the same
-// NLRI on AddPath, so the prior UUID is already invalid and is simply
-// overwritten here -- no orphan path is left in the RIB.
+// addAndTrack adds path to the RIB and records its withdrawal under key
+// so Withdraw can later delete exactly this path. Re-advertising an
+// existing key with the same NLRI is safe: gobgp supersedes the local
+// path with that NLRI on AddPath, and the record is simply overwritten
+// here. A key whose new path has another NLRI (an RT3
+// or RT4 from another originating router) has its old path withdrawn first
+// (withdrawReplacedLocked), so no orphan path is left in the RIB either.
 func (s *Session) addAndTrack(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey) error {
 	return s.addAndTrackAs(srv, path, key, "")
 }
@@ -353,33 +339,41 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 		return err
 	}
 
-	// Keep the RIB operation and its ownership/UUID commit in one order.
+	// Keep the RIB operation and its ownership/path commit in one order.
 	// Otherwise a completed withdrawal can erase a newer advertisement's
-	// tracking entry, or concurrent advertisements can commit stale UUIDs.
+	// tracking entry, or concurrent advertisements can commit stale paths.
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
 	holder, taken := s.producers[key]
 	if taken && holder != producer {
 		// Refused rather than superseded. There is one local path per
-		// NLRI, so taking it over discards the first producer's UUID: the
+		// NLRI, so taking it over discards the first producer's record: the
 		// second producer's withdraw then removes the route outright,
 		// while the first goes on believing it is advertising and never
 		// puts it back. Whoever got there first keeps it, and the one
 		// refused is told why, which is a conflict it can act on.
-		return fmt.Errorf("advertise %s: already advertised by %s; %s cannot originate the same route "+
+		return fmt.Errorf("advertise %s: %w: %s holds it; %s cannot originate the same route "+
 			"because BGP carries one local path per NLRI",
-			key.Prefix, producerName(holder), producerName(producer))
+			key.Prefix, bgp.ErrAdvertisedByAnotherProducer, producerName(holder), producerName(producer))
+	}
+	if err := s.refuseOtherProducersPathLocked(path, key, producer); err != nil {
+		return err
 	}
 	s.producers[key] = producer
 
-	resps, err := srv.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
 	// The claim is released on every failure path, or a route that was
-	// never advertised would keep the key from anyone else forever.
+	// never advertised would keep the key from anyone else forever. A key
+	// whose path is still live (a failed re-advertisement) keeps it.
 	release := func() {
-		if _, live := s.advertised[key]; !live && !taken {
+		if _, live := s.advertised[key]; !live {
 			delete(s.producers, key)
 		}
 	}
+	if err := s.withdrawReplacedLocked(srv, key, path); err != nil {
+		release()
+		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
+	}
+	resps, err := srv.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
 	if err != nil {
 		release()
 		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
@@ -392,7 +386,65 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 		release()
 		return fmt.Errorf("advertise %s: %w", key.Prefix, resps[0].Error)
 	}
-	s.advertised[key] = resps[0].UUID
+	s.recordLocked(key, path, resps[0].UUID)
+	return nil
+}
+
+// recordLocked records path, which AddPath has just put in the RIB under
+// id, as the path of key. Another key of the same producer that recorded
+// the same path is forgotten: AddPath replaced its route, so withdrawing it
+// must not remove the one just advertised. The caller holds s.advMu.
+func (s *Session) recordLocked(key bgp.RouteKey, path *apiutil.Path, id uuid.UUID) {
+	pid := pathIDOf(path)
+	if other, ok := s.paths[pid]; ok && other != key {
+		s.forgetLocked(other)
+	}
+	s.paths[pid] = key
+	s.advertised[key] = id
+	s.withdrawals[key] = &apiutil.Path{Family: path.Family, Nlri: path.Nlri, Withdrawal: true}
+}
+
+// refuseOtherProducersPathLocked refuses path when another producer holds
+// it under another key, for the reason addAndTrackAs refuses a key another
+// producer holds. The caller holds s.advMu.
+func (s *Session) refuseOtherProducersPathLocked(path *apiutil.Path, key bgp.RouteKey, producer string) error {
+	if path == nil || path.Nlri == nil {
+		return nil // AddPath refuses it
+	}
+	other, ok := s.paths[pathIDOf(path)]
+	if !ok || other == key || s.producers[other] == producer {
+		return nil
+	}
+	return fmt.Errorf("advertise %s: %w: %s holds its NLRI; %s cannot originate the same route "+
+		"because BGP carries one local path per NLRI",
+		key.Prefix, bgp.ErrAdvertisedByAnotherProducer, producerName(s.producers[other]), producerName(producer))
+}
+
+// withdrawReplacedLocked withdraws the path key holds when path, which is
+// to take its place, has another NLRI. The key of an RT3 or RT4 leaves out
+// the originating router, which is part of the NLRI: advertised again from
+// another address, the route is a second path in gobgp, not a replacement
+// of the first, and once the key holds the second the first could be
+// withdrawn by nothing short of a restart. So the first goes before the
+// second is added. When the withdraw fails nothing has changed, and the
+// key still holds the first. When the add fails after it, which gobgp does
+// only while it stops, neither route is advertised and the key holds
+// nothing; the error says the route was not advertised. The caller holds
+// s.advMu.
+func (s *Session) withdrawReplacedLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey, path *apiutil.Path) error {
+	old, ok := s.withdrawals[key]
+	if !ok || path == nil || path.Nlri == nil || pathIDOf(old) == pathIDOf(path) {
+		return nil
+	}
+	if err := srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{old}}); err != nil {
+		return fmt.Errorf("withdraw the route it replaces, %s: %w", old.Nlri, err)
+	}
+	// The producer keeps its claim on the key for the path to come.
+	if pid := pathIDOf(old); s.paths[pid] == key {
+		delete(s.paths, pid)
+	}
+	delete(s.advertised, key)
+	delete(s.withdrawals, key)
 	return nil
 }
 
@@ -651,8 +703,9 @@ func buildLargeCommunitiesAttr(in []bgp.LargeCommunity) (*gobgppkt.PathAttribute
 // they cannot collide with a plugin's owner tag, which is what a plugin's
 // producer name is.
 const (
-	// ProducerExport is the VRF auto-advertise path (pkg/bgp/export): the
-	// routes vinbero originates because a VRF's own prefixes changed.
+	// ProducerExport is the auto-advertise path (pkg/bgp/export): the
+	// routes vinbero originates because a VRF's own prefixes changed, and
+	// the EVPN routes of the bridge domains and segments it exports.
 	ProducerExport = "vinbero:export"
 	// ProducerOperator is the operator's own advertisements, made over
 	// RPC. They are a separate producer from the exporter because they are

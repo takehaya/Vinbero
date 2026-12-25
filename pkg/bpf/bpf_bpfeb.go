@@ -34,6 +34,25 @@ type BpfBdConfig struct {
 	Pad     [3]uint8
 }
 
+type BpfBdEsPorts struct {
+	_      structs.HostLayout
+	Nports uint8
+	Nesis  uint8
+	Nplain uint8
+	Pad    uint8
+	Esi    [8]struct {
+		_   structs.HostLayout
+		Esi [10]uint8
+		Pad [2]uint8
+	}
+	Port [32]struct {
+		_       structs.HostLayout
+		Ifindex uint32
+		Es      uint8
+		Pad     [3]uint8
+	}
+}
+
 type BpfBdIrbGwKey struct {
 	_    structs.HostLayout
 	BdId uint16
@@ -50,9 +69,10 @@ type BpfBdIrbGwVal struct {
 }
 
 type BpfBdLocalEsiVal struct {
-	_   structs.HostLayout
-	Esi [10]uint8
-	Pad [6]uint8
+	_     structs.HostLayout
+	Esi   [10]uint8
+	Flags uint8
+	Pad   [5]uint8
 }
 
 type BpfBdPeerKey struct {
@@ -183,10 +203,23 @@ type BpfFdbEntry struct {
 	PadEsi    [2]uint8
 }
 
+type BpfFdbHeldBudget struct {
+	_     structs.HostLayout
+	Start uint64
+	Sent  uint32
+	Pad   uint32
+}
+
 type BpfFdbKey struct {
 	_    structs.HostLayout
 	BdId uint16
 	Mac  [6]uint8
+}
+
+type BpfFdbLearnCap struct {
+	_     structs.HostLayout
+	Limit uint32
+	Count uint32
 }
 
 type BpfFibGlobalMode struct {
@@ -320,8 +353,10 @@ type BpfSidAuxEntry struct {
 	Nexthop struct {
 		_       structs.HostLayout
 		Nexthop [16]uint8
+		Pad     [24]uint8
+		Oif     uint32
 	}
-	_ [240]byte
+	_ [212]byte
 }
 
 type BpfSidFunctionEntry struct {
@@ -462,6 +497,7 @@ type BpfMapSpecs struct {
 	AdCacheMap             *ebpf.MapSpec `ebpf:"ad_cache_map"`
 	AuxOwnerMap            *ebpf.MapSpec `ebpf:"aux_owner_map"`
 	BdConfigMap            *ebpf.MapSpec `ebpf:"bd_config_map"`
+	BdEsPortMap            *ebpf.MapSpec `ebpf:"bd_es_port_map"`
 	BdFloodSlotsMap        *ebpf.MapSpec `ebpf:"bd_flood_slots_map"`
 	BdIrbGwMap             *ebpf.MapSpec `ebpf:"bd_irb_gw_map"`
 	BdLocalEsiMap          *ebpf.MapSpec `ebpf:"bd_local_esi_map"`
@@ -485,7 +521,11 @@ type BpfMapSpecs struct {
 	EsiMap                 *ebpf.MapSpec `ebpf:"esi_map"`
 	EsiPeerMap             *ebpf.MapSpec `ebpf:"esi_peer_map"`
 	FdbEventRb             *ebpf.MapSpec `ebpf:"fdb_event_rb"`
+	FdbHeldBudgetMap       *ebpf.MapSpec `ebpf:"fdb_held_budget_map"`
+	FdbHeldEventMap        *ebpf.MapSpec `ebpf:"fdb_held_event_map"`
+	FdbLearnCapMap         *ebpf.MapSpec `ebpf:"fdb_learn_cap_map"`
 	FdbMap                 *ebpf.MapSpec `ebpf:"fdb_map"`
+	FdbMoveBudgetMap       *ebpf.MapSpec `ebpf:"fdb_move_budget_map"`
 	FdbOwnerMap            *ebpf.MapSpec `ebpf:"fdb_owner_map"`
 	FibGlobalModeMap       *ebpf.MapSpec `ebpf:"fib_global_mode_map"`
 	FibLocalV4Map          *ebpf.MapSpec `ebpf:"fib_local_v4_map"`
@@ -563,6 +603,7 @@ type BpfMaps struct {
 	AdCacheMap             *ebpf.Map `ebpf:"ad_cache_map"`
 	AuxOwnerMap            *ebpf.Map `ebpf:"aux_owner_map"`
 	BdConfigMap            *ebpf.Map `ebpf:"bd_config_map"`
+	BdEsPortMap            *ebpf.Map `ebpf:"bd_es_port_map"`
 	BdFloodSlotsMap        *ebpf.Map `ebpf:"bd_flood_slots_map"`
 	BdIrbGwMap             *ebpf.Map `ebpf:"bd_irb_gw_map"`
 	BdLocalEsiMap          *ebpf.Map `ebpf:"bd_local_esi_map"`
@@ -586,7 +627,11 @@ type BpfMaps struct {
 	EsiMap                 *ebpf.Map `ebpf:"esi_map"`
 	EsiPeerMap             *ebpf.Map `ebpf:"esi_peer_map"`
 	FdbEventRb             *ebpf.Map `ebpf:"fdb_event_rb"`
+	FdbHeldBudgetMap       *ebpf.Map `ebpf:"fdb_held_budget_map"`
+	FdbHeldEventMap        *ebpf.Map `ebpf:"fdb_held_event_map"`
+	FdbLearnCapMap         *ebpf.Map `ebpf:"fdb_learn_cap_map"`
 	FdbMap                 *ebpf.Map `ebpf:"fdb_map"`
+	FdbMoveBudgetMap       *ebpf.Map `ebpf:"fdb_move_budget_map"`
 	FdbOwnerMap            *ebpf.Map `ebpf:"fdb_owner_map"`
 	FibGlobalModeMap       *ebpf.Map `ebpf:"fib_global_mode_map"`
 	FibLocalV4Map          *ebpf.Map `ebpf:"fib_local_v4_map"`
@@ -634,6 +679,7 @@ func (m *BpfMaps) Close() error {
 		m.AdCacheMap,
 		m.AuxOwnerMap,
 		m.BdConfigMap,
+		m.BdEsPortMap,
 		m.BdFloodSlotsMap,
 		m.BdIrbGwMap,
 		m.BdLocalEsiMap,
@@ -657,7 +703,11 @@ func (m *BpfMaps) Close() error {
 		m.EsiMap,
 		m.EsiPeerMap,
 		m.FdbEventRb,
+		m.FdbHeldBudgetMap,
+		m.FdbHeldEventMap,
+		m.FdbLearnCapMap,
 		m.FdbMap,
+		m.FdbMoveBudgetMap,
 		m.FdbOwnerMap,
 		m.FibGlobalModeMap,
 		m.FibLocalV4Map,

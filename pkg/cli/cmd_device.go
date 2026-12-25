@@ -33,7 +33,8 @@ func deviceCommand() *cli.Command {
 						return printJSON(resp.Msg)
 					}
 					d := resp.Msg.GetDevice()
-					fmt.Printf("device %s attached (ifindex=%d mode=%s)\n", d.GetName(), d.GetIfindex(), d.GetMode())
+					fmt.Printf("device %s attached (ifindex=%d mode=%s rx_vlan_offload=%s)\n", d.GetName(), d.GetIfindex(), d.GetMode(),
+						rxVlanColumn(d.GetRxVlanOffload()))
 					return nil
 				},
 			},
@@ -71,12 +72,28 @@ func deviceCommand() *cli.Command {
 						if d.GetConfig() {
 							source = "config"
 						}
-						rows = append(rows, []string{d.GetName(), strconv.FormatUint(uint64(d.GetIfindex()), 10), d.GetMode(), source})
+						rows = append(rows, []string{d.GetName(), strconv.FormatUint(uint64(d.GetIfindex()), 10), d.GetMode(), source,
+							rxVlanColumn(d.GetRxVlanOffload())})
 					}
-					printTable([]string{"NAME", "IFINDEX", "MODE", "SOURCE"}, rows)
+					printTable([]string{"NAME", "IFINDEX", "MODE", "SOURCE", "RX_VLAN_OFFLOAD"}, rows)
 					return nil
 				},
 			},
 		},
 	}
+}
+
+// rxVlanColumn spells a device's RX VLAN offload for the list.
+func rxVlanColumn(s v1.RxVlanOffload) string {
+	switch s {
+	case v1.RxVlanOffload_RX_VLAN_OFFLOAD_OFF:
+		return "off"
+	case v1.RxVlanOffload_RX_VLAN_OFFLOAD_TURNED_OFF:
+		return "turned-off"
+	case v1.RxVlanOffload_RX_VLAN_OFFLOAD_ON:
+		return "on"
+	case v1.RxVlanOffload_RX_VLAN_OFFLOAD_SOFTWARE:
+		return "software"
+	}
+	return "unknown"
 }

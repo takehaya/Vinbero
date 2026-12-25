@@ -12,12 +12,15 @@ import (
 
 func TestDeviceCommands(t *testing.T) {
 	attach := &rpc[v1.DeviceAttachRequest, v1.DeviceAttachResponse]{procedure: vinberov1connect.DeviceServiceDeviceAttachProcedure,
-		resp: &v1.DeviceAttachResponse{Device: &v1.Device{Name: "eth1", Ifindex: 4, Mode: "generic"}}}
+		resp: &v1.DeviceAttachResponse{Device: &v1.Device{Name: "eth1", Ifindex: 4, Mode: "generic",
+			RxVlanOffload: v1.RxVlanOffload_RX_VLAN_OFFLOAD_TURNED_OFF}}}
 	detach := &rpc[v1.DeviceDetachRequest, v1.DeviceDetachResponse]{procedure: vinberov1connect.DeviceServiceDeviceDetachProcedure}
 	list := &rpc[v1.DeviceListRequest, v1.DeviceListResponse]{procedure: vinberov1connect.DeviceServiceDeviceListProcedure,
 		resp: &v1.DeviceListResponse{Devices: []*v1.Device{
-			{Name: "eth0", Ifindex: 2, Mode: "driver", Config: true},
-			{Name: "eth1", Ifindex: 4, Mode: "generic"},
+			{Name: "eth0", Ifindex: 2, Mode: "driver", Config: true, RxVlanOffload: v1.RxVlanOffload_RX_VLAN_OFFLOAD_ON},
+			{Name: "eth1", Ifindex: 4, Mode: "generic", RxVlanOffload: v1.RxVlanOffload_RX_VLAN_OFFLOAD_TURNED_OFF},
+			{Name: "veth0", Ifindex: 5, Mode: "generic", RxVlanOffload: v1.RxVlanOffload_RX_VLAN_OFFLOAD_SOFTWARE},
+			{Name: "eth2", Ifindex: 6, Mode: "generic"},
 		}}}
 	rpcs := []fakeRPC{attach, detach, list}
 	checkRequests(t, rpcs, []requestCase{
@@ -29,7 +32,7 @@ func TestDeviceCommands(t *testing.T) {
 
 	run := vinberoCLI(t, rpcs...)
 	checkOutputs(t, run, []outputCase{
-		{[]string{"device", "attach", "--name", "eth1"}, "device eth1 attached (ifindex=4 mode=generic)\n"},
+		{[]string{"device", "attach", "--name", "eth1"}, "device eth1 attached (ifindex=4 mode=generic rx_vlan_offload=turned-off)\n"},
 		{[]string{"device", "detach", "--name", "eth1"}, "device eth1 detached\n"},
 	})
 	checkJSON(t, run, attach.resp, "device", "attach", "--name", "eth1")
@@ -45,8 +48,10 @@ func TestDeviceCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRows(t, out, []map[string]string{
-		{"NAME": "eth0", "IFINDEX": "2", "MODE": "driver", "SOURCE": "config"},
-		{"NAME": "eth1", "IFINDEX": "4", "MODE": "generic", "SOURCE": "api"},
+		{"NAME": "eth0", "IFINDEX": "2", "MODE": "driver", "SOURCE": "config", "RX_VLAN_OFFLOAD": "on"},
+		{"NAME": "eth1", "IFINDEX": "4", "MODE": "generic", "SOURCE": "api", "RX_VLAN_OFFLOAD": "turned-off"},
+		{"NAME": "veth0", "IFINDEX": "5", "MODE": "generic", "SOURCE": "api", "RX_VLAN_OFFLOAD": "software"},
+		{"NAME": "eth2", "IFINDEX": "6", "MODE": "generic", "SOURCE": "api", "RX_VLAN_OFFLOAD": "unknown"},
 	})
 	checkJSON(t, run, list.resp, "device", "list")
 }

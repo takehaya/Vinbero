@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -55,7 +56,7 @@ func TestHeadendModeMustBelongToTheFamily(t *testing.T) {
 		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT_RED, false},
 		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2, false},
 		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D, false},
-		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D, true},
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED, true},
 		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT, true},
 		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED, false},
 		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D, false},
@@ -67,6 +68,37 @@ func TestHeadendModeMustBelongToTheFamily(t *testing.T) {
 		}, tc.af, src)
 		if (err == nil) != tc.ok {
 			t.Errorf("%s on %s: err = %v, want ok=%v", tc.mode, tc.prefix, err, tc.ok)
+		}
+	}
+}
+
+// H.M.GTP4.D and H.M.GTP6.D belong to their family but write
+// Args.Mob.Session at an args_offset a plugin headend entry cannot set, so
+// the entry would carry 0 and overwrite the last SID's locator: both are
+// refused for that reason. The F-TEID modes stay accepted.
+func TestHeadendModeNeedingArgsOffsetIsRefused(t *testing.T) {
+	src := netip.MustParseAddr("fd00:1::1")
+	for _, tc := range []struct {
+		af     AddressFamily
+		prefix string
+		mode   v1.Srv6HeadendBehavior
+		ok     bool
+	}{
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D, false},
+		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D, false},
+		{AFv4, "10.0.0.0/24", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID, true},
+		{AFv6, "2001:db8::/32", v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D_TEID, true},
+	} {
+		_, _, err := DecodeHeadendEntry(&v1.PluginHeadendEntry{
+			TriggerPrefix: tc.prefix,
+			Segments:      []string{"fd00:2::1"},
+			Mode:          uint32(tc.mode),
+		}, tc.af, src)
+		if tc.ok && err != nil {
+			t.Errorf("%s: unexpected error %v", tc.mode, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "needs an args_offset")) {
+			t.Errorf("%s: want the args_offset refusal, got %v", tc.mode, err)
 		}
 	}
 }
@@ -102,6 +134,14 @@ func TestHeadendEntryAddressesMustBeUsable(t *testing.T) {
 		{"H.Insert.Red keeps the packet's source", uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT_RED), ten[:1], "::1", true},
 		{"F-TEID takes the session's source", uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D_TEID), ten[:1], "::1", true},
 		{"H.Insert with an IPv4 source", hInsert, ten[:1], "192.0.2.1", false},
+		// RFC 9800 Section 4.2: a later segment may be a packed REPLACE-C-SID
+		// container, which can read as any address.
+		{"container ::1 after the first", 0, []string{"fd00::1", "::1"}, "fd00::99", true},
+		{"container ff01: after the first", 0, []string{"fd00::1", "ff01:8:7:6:5:4:3:2"}, "fd00::99", true},
+		{"container ::ffff:x:y after the first", 0, []string{"fd00::1", "::ffff:0.3.0.2"}, "fd00::99", true},
+		{"container as the first", 0, []string{"::1", "fd00::1"}, "fd00::99", false},
+		{"unspecified after the first", 0, []string{"fd00::1", "::"}, "fd00::99", false},
+		{"IPv4 after the first", 0, []string{"fd00::1", "192.0.2.1"}, "fd00::99", false},
 	} {
 		_, _, err := DecodeHeadendEntry(&v1.PluginHeadendEntry{
 			TriggerPrefix: "2001:db8::/32", Segments: tc.segments, Mode: tc.mode, SrcAddr: tc.src,

@@ -29,7 +29,10 @@ graph LR
 6. host2 receives the ARP request and replies
 
 Subsequent unicast frames are encapsulated straight to the peer PE, because
-the FDB has been learned.
+the FDB has been learned. End.DT2 learns a MAC for the peer whose
+`--remote-src-addr` is the outer source of the frame, the source the other
+PE encapsulates with; a peer created without it is keyed on its own
+`--src-addr`, which matches no frame here.
 
 ## Quick start
 
@@ -63,7 +66,8 @@ sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 
 # BdPeer: register the remote PE (router3) for BD 100
 sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  peer create --bd-id 100 --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3
+  peer create --bd-id 100 --src-addr fc00:1::1 --remote-src-addr fc00:3::3 \
+  --segments fc00:2::1,fc00:3::3
 ```
 
 ### 3. Configure router3 (decap + return path)
@@ -80,7 +84,8 @@ sudo ip netns exec dt2-router3 ../../out/bin/vinbero -s http://127.0.0.1:8083 \
 
 # BdPeer: return path
 sudo ip netns exec dt2-router3 ../../out/bin/vinbero -s http://127.0.0.1:8083 \
-  peer create --bd-id 100 --src-addr fc00:3::3 --segments fc00:2::2,fc00:1::2
+  peer create --bd-id 100 --src-addr fc00:3::3 --remote-src-addr fc00:1::1 \
+  --segments fc00:2::2,fc00:1::2
 ```
 
 ### 4. Test

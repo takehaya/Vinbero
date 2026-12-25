@@ -28,7 +28,10 @@ static __always_inline int process_end(
     return endpoint_settle_hop_limit(&ectx, endpoint_fib_redirect(&ectx, ctx->ingress_ifindex));
 }
 
-// End.X: Cross-connect to specified nexthop (RFC 8986 Section 4.2)
+// End.X: Cross-connect to specified nexthop (RFC 8986 Section 4.2). A
+// link-local nexthop with its egress device (aux->nexthop.oif) is handed
+// to tc for every packet (endpoint_adj_link_params); uA falls through here
+// with its usid view, whose oif sits at the same offset.
 static __always_inline int process_end_x(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -40,9 +43,10 @@ static __always_inline int process_end_x(
     if (!aux) return XDP_DROP;
     struct endpoint_ctx ectx;
     int action = endpoint_common_processing(&ectx, ctx, ip6h, srh, entry,
-                                            l3_offset, ctx->ingress_ifindex,
-                                            aux->nexthop.nexthop);
+                                            l3_offset, ctx->ingress_ifindex, aux);
     if (action >= 0) return action;
+    if (aux->nexthop.oif)
+        return endpoint_adj_hand_over_link(ctx, aux, l3_offset);
     return endpoint_settle_hop_limit(&ectx, endpoint_fib_redirect_nexthop(&ectx, aux->nexthop.nexthop));
 }
 

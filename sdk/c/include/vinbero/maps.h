@@ -7,9 +7,19 @@
  * These maps are created and populated by vinbero itself. Plugins declare
  * matching definitions in their ELF and vinbero replaces them at load
  * time (see MapReplacements). Treat vinbero-owned lookup state
- * (sid_function_map / sid_aux_map / fdb_map / headend_*_map / stats_map) as
- * read-only; writing corrupts the data plane or stats observed by user
- * space. scratch_map is per-CPU and safe for transient buffering.
+ * (sid_function_map / sid_aux_map / fdb_map / headend_*_map /
+ * sr_policy_map / stats_map) as read-only; writing corrupts the data plane
+ * or stats observed by user space. scratch_map is per-CPU and safe for
+ * transient buffering. sr_policy_map does not carry BPF_F_RDONLY_PROG
+ * yet: unlike the other maps no vinbero program writes, only the
+ * load-time validator refuses a plugin store into it, and it cannot follow
+ * every pointer (plugin-sdk.md, "known gap"). Earlier vinbero
+ * versions gave a plugin an empty sr_policy_map of its own; a plugin that
+ * wrote into that copy is now refused at registration.
+ *
+ * Exception: the owner tags (aux_owner_map and the *_owner_map maps) are
+ * vinbero's own bookkeeping and are not replaced: in a plugin they are
+ * empty maps of its own, so do not read them.
  *
  * For custom counters and any other state, declare a plugin-private map
  * (such as a PERCPU_ARRAY) in the plugin ELF; vinbero creates it fresh at registration.

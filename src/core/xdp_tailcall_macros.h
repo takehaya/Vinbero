@@ -206,10 +206,10 @@ int prog_name(struct xdp_md *ctx)                                             \
 //
 // Use this macro for any End.* function that decapsulates the SR packet — the
 // reduced-encap form lacks an SRH so callers cannot rely on a Routing header
-// being present. Current users: End.DT2, End.DT2M, End.M.GTP4.E, End.M.GTP6.E.
-// For transit/forwarding End.* (e.g. End.M.GTP6.D which advances the SR list
-// and structurally requires `SL > 0` with an SRH), stay on Pattern A
-// (DEFINE_ENDPOINT_LOCALSID_AUX).
+// being present. Current users: End.DT2, End.DT2M, End.M.GTP4.E, End.M.GTP6.E,
+// and End.M.GTP6.D, whose no-SRH path takes raw GTP-U/IPv6 to the SID into
+// its bound policy (RFC 9433 §6.3). Other transit/forwarding End.* stay on
+// Pattern A (DEFINE_ENDPOINT_LOCALSID_AUX).
 #define DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(prog_name, srh_fn, nosrh_fn)        \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \

@@ -68,7 +68,7 @@ func fakeResolver(name string) (uint32, error) {
 	case "eth1":
 		return 11, nil
 	}
-	return 0, fmt.Errorf("no such interface %q", name)
+	return 0, fmt.Errorf("%w: %q", vrf.ErrInterfaceGone, name)
 }
 
 // fakeVrfDeviceOps records device create/delete calls; create hands out
@@ -231,10 +231,14 @@ func (f *fakeBindings) Get(name string) (vrfbgp.Binding, bool) {
 type fakeServerBridgeOps struct {
 	ifindexes         map[string]uint32
 	deleteErr         error
-	deleteDropsRecord bool // DeleteBridge removes the in-memory record before returning deleteErr
-	memberErr         error
-	events            *[]string
-	members           map[string][]string // the record, by bridge
+	deleteDropsRecord bool  // DeleteBridge removes the in-memory record before returning deleteErr
+	persistErr        error // CreateBridge makes and records the bridge, then fails to save
+	// vrfMembers is the VRF devices' record; DeleteBridge drops the bridge
+	// from it, as the resource manager does.
+	vrfMembers map[string][]string
+	memberErr  error
+	events     *[]string
+	members    map[string][]string // the record, by bridge
 	// runtime and runtimeErr answer EnslavedRuntimeMembers.
 	runtime    map[string][]string
 	runtimeErr error
@@ -258,7 +262,7 @@ func (f *fakeServerBridgeOps) record(bridge string, members ...string) {
 func (f *fakeServerBridgeOps) CreateBridge(name string, bdID uint16, members []string, ownerVRF string) (uint32, error) {
 	*f.events = append(*f.events, "create:"+name)
 	f.record(name, members...)
-	return f.ifindexes[name], nil
+	return f.ifindexes[name], f.persistErr
 }
 
 func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) {
@@ -266,7 +270,13 @@ func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]stri
 	for name, members := range f.members {
 		bridges[name] = slices.Clone(members)
 	}
-	return nil, bridges
+	if f.vrfMembers != nil {
+		vrfs = map[string][]string{}
+		for name, members := range f.vrfMembers {
+			vrfs[name] = slices.Clone(members)
+		}
+	}
+	return vrfs, bridges
 }
 
 func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
@@ -278,6 +288,9 @@ func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
 	}
 	*f.events = append(*f.events, "delete:"+name)
 	delete(f.members, name)
+	for vrfName, members := range f.vrfMembers {
+		f.vrfMembers[vrfName] = slices.DeleteFunc(members, func(n string) bool { return n == name })
+	}
 	return nil
 }
 
@@ -1265,6 +1278,27 @@ func TestVrfServer_BridgeDetach(t *testing.T) {
 	}
 }
 
+// A detached bridge that was a member of a VRF device leaves that VRF's
+// members, in the record and in what the server shows.
+func TestVrfServer_BridgeDetachDropsTheBridgeFromVrfMembers(t *testing.T) {
+	s, bridges, _, _, _ := newTestVrfServerBridge(nil)
+	bridges.vrfMembers = map[string][]string{"red": {"br100", "eth1"}}
+	if _, err := s.mgr.SetDevice("red", vrf.Device{TableID: 100, Ifindex: 100, Members: []string{"br100", "eth1"}}); err != nil {
+		t.Fatalf("SetDevice: %v", err)
+	}
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfBridgeDetach: %v", err)
+	}
+	if v, _ := s.mgr.Get("red"); v.Device == nil || !slices.Equal(v.Device.Members, []string{"eth1"}) {
+		t.Fatalf("red after the detach = %+v, want members [eth1]", v.Device)
+	}
+}
+
 // If DeleteBridge drops the device and in-memory record but fails to persist,
 // VrfBridgeDetach leaves the bridge facet on the server. A subsequent
 // VrfBridgeMemberRemove succeeds and must update both its response and VrfShow.
@@ -1705,6 +1739,39 @@ func TestVrfServer_BridgeAttachSaveFailureIsRetryable(t *testing.T) {
 	}
 	if last := store.saved[len(store.saved)-1]; len(last.VRFs) != 1 || last.VRFs[0].Name != "evi-100" {
 		t.Errorf("saved %+v", last)
+	}
+}
+
+// An attach whose bridge is in place but whose record could not be saved
+// attaches the facet, registers the bridge and reports that the state file
+// was not written; the facet then blocks the VRF delete and can be detached.
+func TestVrfServer_BridgeAttachUnsavedBridgeRecordKeepsTheFacet(t *testing.T) {
+	hook := &fakeEvpnBridge{}
+	s, bridges, fdb, bindings, _ := newTestVrfServerBridge(hook)
+	bindings.bindings["evi-100"] = vrfbgp.Binding{
+		VRFName: "evi-100",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
+		},
+	}
+	bridges.persistErr = errors.New("disk full")
+	_, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100}}))
+	if connect.CodeOf(err) != connect.CodeInternal || !strings.Contains(err.Error(), "not written") || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("attach with an unsaved bridge record: %v, want Internal not written", err)
+	}
+	if v, ok := s.mgr.Get("evi-100"); !ok || v.Bridge == nil || v.Bridge.Ifindex != 42 || fdb.byBd[100] != 42 || !hook.enabled[100] {
+		t.Fatalf("attach not in effect: %+v, registered %v, EVPN %v", v, fdb.byBd, hook.enabled)
+	}
+	// The VRF delete is refused while the bridge is attached; the binding
+	// would refuse it too, so it goes first.
+	delete(bindings.bindings, "evi-100")
+	resp, err := s.VrfDelete(context.Background(), connect.NewRequest(&v1.VrfDeleteRequest{Names: []string{"evi-100"}}))
+	if err != nil || len(resp.Msg.Errors) != 1 || !strings.Contains(resp.Msg.Errors[0].Reason, "bridge") {
+		t.Fatalf("delete of the VRF: %v %+v, want refused while the bridge is attached", err, resp)
+	}
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("detach: %v", err)
 	}
 }
 

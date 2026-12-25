@@ -29,7 +29,7 @@ data plane はパケットを入口の VRF で引き、別の VRF で引き直�
 このため、パケットの宛先で引くときは、`instance` にその vrf_id を入れ、`prefixlen` を 64 (IPv4) か 160 (IPv6) にします。
 `<vinbero/maps.h>` はすべての共有 map を宣言するので、data plane plugin はこれらの header (`VINBERO_SDK_VERSION` 6) でビルドしてください。
 登録は、headend map の key の型か大きさが違う ELF を拒否します。
-kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` を除く read-only の共有 map への store をすべて拒否します。
+kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` を除く read-only の共有 map への store をすべて拒否します。この 4 本への store を止めるのは、登録時の validator だけです。
 詳しくは plugin SDK の設計資料を参照してください。
 lookup の例と raw の key の layout は [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) を参照してください。
 
@@ -212,8 +212,10 @@ v, _   := aux.Get(ctx, idx)
 _       = aux.Free(ctx, idx)
 ```
 
-`MyAuxStruct` は、固定サイズで little-endian の、C の struct と互換な layout でなければなりません。
+`MyAuxStruct` は、固定サイズで host byte order の、C の struct と互換な layout でなければなりません。
 wire 上の raw bytes から `encoding/binary` で decode されるためです。
+`encoding/binary` は field を詰めて読むので、C の struct で member の前にある padding は `_` field として宣言します (packed の C struct に対応する型は、代わりに `_ plugin.Packed` field を宣言します)。
+member の前に padding がある型には、`Get` がエラーを返します。
 
 ## ディレクトリ
 
@@ -223,7 +225,7 @@ wire 上の raw bytes から `encoding/binary` で decode されるためです�
 - `examples/plugin-counter/` は、aux で増分を決めるパケットカウンタで、3 台のルータによる E2E のデモです。
 - `examples/plugin-acl-prefix/` は、aux (`vinbero_ipv6_prefix_t`) で動く source prefix の ACL で、3 台のルータによる E2E のデモです。
 - `examples/simple-acl/` は、hash map による IPv6 の source の ACL で、`CALL_WITH_CONST_L3` helper のデモです。
-  ビルドと検証だけを行います。
+  `pkg/bpf/plugin_slot_forward_test.go` が実行して確かめます。
 - `examples/plugin-end/` は、SRv6 End を endpoint の plugin として書き、パケットの書き換えを subprogram で行う例です。
   `pkg/bpf/plugin_slot_bench_test.go` が built-in の End と比べます。
 - `examples/plugin-h-encaps/` は、IPv4 の SRv6 H.Encaps を headend_v4 の plugin として書いた例です。
