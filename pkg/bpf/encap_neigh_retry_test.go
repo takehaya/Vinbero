@@ -518,11 +518,11 @@ func TestEncapNeighKeeperSubscribesBeforeItReads(t *testing.T) {
 		step("links")
 		return &linkSub{updates: make(chan netlink.LinkUpdate), done: make(chan struct{})}, nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := k.Run(ctx); err != nil {
+	stop, err := k.Run(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer stop()
 	mu.Lock()
 	defer mu.Unlock()
 	if want := []string{"routes", "neighbours", "links", "walk", "dump"}; !slices.Equal(steps[:min(len(steps), 5)], want) {

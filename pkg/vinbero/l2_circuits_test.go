@@ -29,6 +29,9 @@ type fakeL2Maps struct {
 	puts      int
 	failDel   bool
 	failWhere bool
+	// bdChecks counts CheckBdLocalEsi; failBdCheck makes it fail.
+	bdChecks    int
+	failBdCheck bool
 }
 
 func newFakeL2Maps() *fakeL2Maps {
@@ -108,6 +111,14 @@ func (f *fakeL2Maps) DeleteHeadendL2Where(match func(uint32) bool) (int, error) 
 		}
 	}
 	return n, nil
+}
+
+func (f *fakeL2Maps) CheckBdLocalEsi() error {
+	f.bdChecks++
+	if f.failBdCheck {
+		return errors.New("injected BD check failure")
+	}
+	return nil
 }
 
 // fakeL2Store is the state file's circuit record. file is what was last

@@ -8,6 +8,7 @@ import (
 
 	"connectrpc.com/connect"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -47,7 +48,7 @@ func (r *recordingPolicyBootSession) PutPeerGroup(_ context.Context, pg bgp.Peer
 	return nil
 }
 
-func (r *recordingPolicyBootSession) AddPeer(_ context.Context, p bgp.PeerConfig) error {
+func (r *recordingPolicyBootSession) AddBootPeer(_ context.Context, p bgp.PeerConfig) error {
 	r.events = append(r.events, "peer:"+p.Key())
 	return nil
 }
@@ -219,5 +220,80 @@ func TestBootBGPPolicies_MergePruneAndStartupOrderBeforeListen(t *testing.T) {
 	}
 	if listResp.Msg.Assignments[1].GetTarget() != "global" || !listResp.Msg.Assignments[1].GetConfigOwned() {
 		t.Fatalf("assignment[1] = %+v, want config-owned global", listResp.Msg.Assignments[1])
+	}
+}
+
+// An ext_community entry the API refuses because it matches no route still
+// loads from the config file and from the state file, with one warning per
+// set or policy, so that a start does not fail over a set or a policy written
+// before the refusal.
+func TestPrepareBootBGPPolicies_KeepsUnmatchableExtCommunity(t *testing.T) {
+	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	saved := []string{"rt:70000:100", "rt:70000:70000", "rt:065000:1"}
+	if err := resMgr.SaveRuntimeBgpDefinedSets([]netresource.ManagedBgpDefinedSet{
+		{Type: "ext_community", Name: "rt-ec", List: saved},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpDefinedSets: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPolicies([]netresource.ManagedBgpRoutePolicy{{
+		Name: "rt-pol",
+		Statements: []netresource.ManagedBgpPolicyStatement{{
+			Name:       "10",
+			Conditions: netresource.ManagedBgpPolicyConditions{ExtCommunitySet: netresource.ManagedBgpMatchSetRef{Name: "rt-ec"}},
+			Actions: netresource.ManagedBgpPolicyActions{
+				Disposition:  "accept",
+				ExtCommunity: netresource.ManagedBgpCommunityModAction{Op: "remove", Values: []string{"rt:4294967296:1"}},
+			},
+		}},
+	}}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPolicies: %v", err)
+	}
+	cfgList := []string{"rt:65000:1", "rt:4294967296", "rt:65000:01"}
+	cfg := &config.Config{BGP: config.BGPConfig{
+		DefinedSets: []config.BGPDefinedSetConfig{{Type: "ext_community", Name: "cfg-ec", List: cfgList}},
+		Policies: []config.BGPRoutePolicyConfig{{
+			Name: "cfg-pol",
+			Statements: []config.BGPPolicyStatementConfig{{
+				Name:       "10",
+				Conditions: config.BGPPolicyConditionsConfig{ExtCommunitySet: &config.BGPMatchSetRefConfig{Name: "cfg-ec"}},
+				Actions: config.BGPPolicyActionsConfig{
+					Disposition:  "accept",
+					ExtCommunity: &config.BGPCommunityModActionConfig{Op: "remove", Values: []string{"rt:70000:70000", "rt:065000:1"}},
+				},
+			}},
+		}},
+	}}
+	if err := cfg.BGP.ValidatePolicies(nil); err != nil {
+		t.Fatalf("ValidatePolicies: %v", err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	plan, err := prepareBootBGPPolicies(cfg, resMgr, zap.New(core))
+	if err != nil {
+		t.Fatalf("prepareBootBGPPolicies: %v", err)
+	}
+	if len(plan.configDefinedSets) != 1 || !slices.Equal(plan.configDefinedSets[0].List, cfgList) {
+		t.Fatalf("config defined sets = %+v, want cfg-ec with %v", plan.configDefinedSets, cfgList)
+	}
+	if len(plan.runtimeDefinedSets) != 1 || !slices.Equal(plan.runtimeDefinedSets[0].List, saved) {
+		t.Fatalf("runtime defined sets = %+v, want rt-ec with %v", plan.runtimeDefinedSets, saved)
+	}
+	if len(plan.configPolicies) != 1 || len(plan.runtimePolicies) != 1 {
+		t.Fatalf("policies = %+v and %+v, want cfg-pol and rt-pol", plan.configPolicies, plan.runtimePolicies)
+	}
+	warned := logs.FilterMessageSnippet("matches no route").All()
+	var names []string
+	for _, e := range warned {
+		for _, f := range e.Context {
+			if f.Key == "name" || f.Key == "policy" {
+				names = append(names, f.String)
+			}
+		}
+	}
+	slices.Sort(names)
+	if want := []string{"cfg-ec", "cfg-pol", "rt-ec", "rt-pol"}; !slices.Equal(names, want) || len(warned) != len(want) {
+		t.Fatalf("warnings about entries that match no route name %v (%d), want one each for %v", names, len(warned), want)
 	}
 }

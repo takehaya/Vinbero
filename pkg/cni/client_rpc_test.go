@@ -220,6 +220,10 @@ func TestEnsureBindingChecksAnExistingBinding(t *testing.T) {
 			if len(fake.binds) != tc.wantBinds {
 				t.Errorf("binds = %d, want %d", len(fake.binds), tc.wantBinds)
 			}
+			// A refusal of the binding the VRF has says that it is bound.
+			if want := tc.existing != nil && tc.wantErr != ""; hasBinding(err) != want {
+				t.Errorf("EnsureBinding = %v: says the VRF is bound %v, want %v", err, hasBinding(err), want)
+			}
 		})
 	}
 }
@@ -322,7 +326,7 @@ func (f *fakeVrfShow) VrfBridgeMemberRemove(_ context.Context, req *connect.Requ
 }
 
 // The bridge domain is declared in vinberod's config: the plugin accepts the
-// configured name and bd_id and refuses everything else.
+// configured name and bd_id, without an IRB, and refuses everything else.
 func TestEnsureBridgeDomain(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -335,6 +339,11 @@ func TestEnsureBridgeDomain(t *testing.T) {
 		{"no bridge", []*v1.Vrf{{Name: "tenant-l2"}}, nil, "no bridge domain"},
 		{"another bridge", []*v1.Vrf{{Name: "tenant-l2", Bridge: &v1.Bridge{Name: "br-x", BdId: 100}}}, nil, "has bridge"},
 		{"another bd id", []*v1.Vrf{{Name: "tenant-l2", Bridge: &v1.Bridge{Name: "br-l2", BdId: 200}}}, nil, "bd_id"},
+		// The bridge of an IRB gateway: hardening it would take the
+		// gateway's addresses and its ARP and ND off the node.
+		{"irb", []*v1.Vrf{{Name: "tenant-l2", Bridge: &v1.Bridge{Name: "br-l2", BdId: 100, Ifindex: 9},
+			Irb: &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "00:00:5e:00:01:01", AnycastIpv4: "10.10.0.1/24"}}}, nil,
+			"carries an EVPN IRB gateway"},
 		{"show failure", nil, errors.New("boom"), "VrfShow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

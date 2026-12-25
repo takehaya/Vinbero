@@ -274,6 +274,8 @@ type plugin struct {
 	replayed bool
 	// counters holds this plugin's observable statistics.
 	counters *counters
+	// statusLog bounds the lines its statuses cost the log (reportStatus).
+	statusLog wasm.RepeatLog
 	// snapshotting is set while a rib replay is in flight for this plugin.
 	//
 	// Replays must not overlap. Two of them push into one queue with no
@@ -443,6 +445,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = zap.NewNop()
+	}
+	if n := cfg.DefaultLimits.MaxBufferBytes; n > 0 && n < wasm.SDKChunkBytes {
+		logger.Warn("max_buffer_bytes is below the chunk the Go SDK puts; a WASM plugin built on it is refused "+
+			"each declaration larger than the limit", zap.Int("max_buffer_bytes", n), zap.Int("sdk_chunk_bytes", wasm.SDKChunkBytes))
 	}
 	if cfg.RetryForwardingCleanup != nil {
 		cfg.RetryForwardingCleanup()
@@ -704,6 +710,11 @@ func (m *Manager) eachPluginUntilStable(fn func(*plugin)) {
 // ErrPluginNotRegistered is a name the manager does not hold. It is the
 // caller's to fix, so callers can tell it from a daemon failure.
 var ErrPluginNotRegistered = errors.New("plugin is not registered")
+
+// ErrPluginInUse is Forget refusing a plugin that still runs or still holds
+// forwarding or local SID state. Nothing is wrong with the request; the
+// plugin has to be unregistered first, which tears that state down.
+var ErrPluginInUse = errors.New("plugin is in use")
 
 // ErrGrantHeld is a data-plane slot or a locator another plugin already
 // holds. Like a behavior claim, it is the caller's to resolve, so the RPC
@@ -1567,6 +1578,19 @@ func (m *Manager) Forget(name string) error {
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
 
+	// A running plugin is refused first, whether or not it is also recorded
+	// unrestored, so a caller is not told that a plugin that runs is gone.
+	// It can be both: a re-registration that published the new instance but
+	// then failed to persist it returns before clearing the old unrestored
+	// record. Forgetting it would release its claim and store entry and drop
+	// it from the registry without tearing the worker down, leaking a running
+	// instance. Unregister stops it cleanly.
+	m.mu.Lock()
+	_, running := m.plugins[name]
+	m.mu.Unlock()
+	if running {
+		return fmt.Errorf("cplane: %w: %q is running; Unregister it rather than Forget", ErrPluginInUse, name)
+	}
 	m.unrestoredMu.Lock()
 	record, held := m.unrestored[name]
 	m.unrestoredMu.Unlock()
@@ -1574,27 +1598,16 @@ func (m *Manager) Forget(name string) error {
 		return fmt.Errorf("cplane: %w: %q is not one that failed to restore",
 			ErrPluginNotRegistered, name)
 	}
-	// A plugin can be both unrestored and running: a re-registration that
-	// published the new instance but then failed to persist it returns before
-	// clearing the old unrestored record. Forgetting it here would release its
-	// claim and store entry and drop it from the registry without tearing the
-	// worker down, leaking a running instance. Refuse and send the operator to
-	// Unregister, which stops it cleanly.
-	m.mu.Lock()
-	_, running := m.plugins[name]
-	m.mu.Unlock()
-	if running {
-		return fmt.Errorf("cplane: plugin %q is running; Unregister it rather than Forget", name)
-	}
 	owners, err := m.services.inventoryOwners()
 	if err != nil {
 		return err
 	}
 	if owners[bpf.OwnerPluginBundle(name)] {
-		return fmt.Errorf("plugin %q holds forwarding inventory; Unregister it to clean up", name)
+		return fmt.Errorf("cplane: %w: %q holds forwarding inventory; Unregister it to clean up", ErrPluginInUse, name)
 	}
 	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
-		return fmt.Errorf("cplane: plugin %q still holds local SID inventory; Unregister it to clean up its state", name)
+		return fmt.Errorf("cplane: %w: %q still holds local SID inventory; Unregister it to clean up its state",
+			ErrPluginInUse, name)
 	}
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
@@ -2441,27 +2454,46 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 }
 
 // reportStatus records what a plugin said about the events it was given.
+//
+// The status holds at most one result per event of the batch and one
+// more (worker.boundStatus). Its INPUT_INCOMPLETE results fail the input once,
+// with the reason of the first: each failure would remove the same
+// outputs again under applyMu and count as another failure in a row.
+// Its QUARANTINE results are counted, and said in one line for the batch.
 func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
+	var incomplete, quarantine *v1.PluginEventResult
+	quarantined := 0
 	for _, r := range status.GetResults() {
-		if r.GetDisposition() == v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE && p.reg.Input != nil {
-			reason := r.GetReason()
-			if reason == "" {
-				reason = "the plugin reported its input incomplete"
+		switch r.GetDisposition() {
+		case v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE:
+			if incomplete == nil {
+				incomplete = r
 			}
-			if err := m.failInputStrictly(p, reason); err != nil {
-				m.logger.Warn("input cleanup pending", zap.String("plugin", p.name), zap.Error(err))
+		case v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE:
+			if quarantine == nil {
+				quarantine = r
 			}
+			quarantined++
 		}
-		if r.GetDisposition() == v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE {
-			// The plugin declined this event on purpose. Recording it is
-			// the whole value of having a polite refusal: the alternative
-			// signal is a trap, which costs the instance and repeats.
-			p.counters.addQuarantined(1)
-			m.logger.Warn("plugin quarantined an event",
-				zap.String("plugin", p.name),
-				zap.Uint64("sequence", r.GetSequence()),
-				zap.String("reason", r.GetReason()))
+	}
+	if incomplete != nil && p.reg.Input != nil {
+		reason := wasm.Truncate(incomplete.GetReason(), wasm.MaxQuotedBytes)
+		if reason == "" {
+			reason = "the plugin reported its input incomplete"
 		}
+		if err := m.failInputStrictly(p, reason); err != nil {
+			p.statusLog.Warn(m.logger, "input cleanup pending", err.Error(), zap.String("plugin", p.name))
+		}
+	}
+	if quarantine != nil {
+		// The plugin declined these events on purpose. Recording it is
+		// the whole value of having a polite refusal: the alternative
+		// signal is a trap, which costs the instance and repeats.
+		p.counters.addQuarantined(quarantined)
+		p.statusLog.WarnAs(m.logger, "plugin quarantined events", "reason", quarantine.GetReason(),
+			zap.String("plugin", p.name),
+			zap.Uint64("sequence", quarantine.GetSequence()),
+			zap.Int("events", quarantined))
 	}
 }
 
