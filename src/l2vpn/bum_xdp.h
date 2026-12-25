@@ -184,6 +184,21 @@ struct {
     __type(value, struct fdb_held_budget);
 } fdb_held_budget_map SEC(".maps");
 
+// FDB_EVENT_MOVE reports a CPU sends per FDB_HELD_EVENT_INTERVAL_NS at most,
+// in a budget of their own so that a MAC flapping between two ports (a loop,
+// a duplicated MAC) neither fills fdb_event_rb, which would hold back the
+// adds of every BD, nor silences the held reports. The entry moves all the
+// same; a move left out changes nothing the control plane advertises (an RT2
+// names no port), and the reconciliation re-announces every local MAC.
+#define FDB_MOVE_EVENTS_PER_CPU 64
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fdb_held_budget);
+} fdb_move_budget_map SEC(".maps");
+
 // Per-BD cap on the dynamic entries of fdb_map, opt-in
 // (settings.l2.bridge_domains[].max_learned_macs). fdb_map is one hash for
 // every BD, so without a cap one circuit sending from many source MACs can
