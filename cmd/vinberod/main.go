@@ -313,8 +313,10 @@ func initBGPControlPlane(
 	)
 	bc.applier.SetMUPDefaultAllow(cfg.BGP.Global.MupDefaultAllow)
 	// DF election writes through the Ethernet Segment book, under the lock
-	// its creates and deletes take.
+	// its creates and deletes take. A segment whose RT4 this PE advertises
+	// takes part in the election from its first RT4 on.
 	if es := vin.EthernetSegments(); es != nil {
+		es.SetRT4AutoAdvertise(cfg.BGP.Global.EVPNAutoAdvertise)
 		bc.applier.SetESBook(es)
 	}
 	// The config vrf_bindings were registered before the applier existed,

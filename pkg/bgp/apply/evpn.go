@@ -1631,8 +1631,45 @@ func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) erro
 	if err := write(); err != nil {
 		return err
 	}
+	// With RT4s of other PEs election still decides: at the next RT4, or
+	// when they are withdrawn, as after es create.
+	if e, err := a.fdbBd.GetEsi(esi); err == nil && e.LocalAttached != 0 &&
+		len(a.otherESMembers(esi, netip.AddrFrom16(e.LocalPeSrcAddr))) > 0 {
+		a.markESElected(esi)
+		return nil
+	}
 	delete(a.evpn.esElected, esi)
 	return nil
+}
+
+// otherESMembers returns the RT4 member PEs of esi other than local, each
+// once. IPv4-mapped member addresses are left out (the same guard RT2/RT3
+// apply to SIDs) so a crafted next hop cannot skew the ordering or be
+// elected as a bogus DF. Caller holds esMu.
+func (a *Applier) otherESMembers(esi [bpf.ESILen]byte, local netip.Addr) []netip.Addr {
+	seen := map[netip.Addr]struct{}{local: {}}
+	var out []netip.Addr
+	for peStr := range a.evpn.esMembers[esi] {
+		addr, perr := netip.ParseAddr(peStr)
+		if perr != nil || !addr.Is6() || addr.Is4In6() {
+			continue
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+	return out
+}
+
+// markESElected records that esi's DF was elected from another PE's RT4.
+// Caller holds esMu.
+func (a *Applier) markESElected(esi [bpf.ESILen]byte) {
+	if a.evpn.esElected == nil {
+		a.evpn.esElected = map[[bpf.ESILen]byte]struct{}{}
+	}
+	a.evpn.esElected[esi] = struct{}{}
 }
 
 // SyncESAttachment does what ReelectDF does except elect: it brings the
@@ -1678,22 +1715,7 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 		return
 	}
 
-	// Candidate set: local PE plus the RT4 member PEs, deduplicated. Reject
-	// IPv4-mapped member addresses (the same guard RT2/RT3 apply to SIDs) so a
-	// crafted next hop cannot skew the ordering or be elected as a bogus DF.
-	seen := map[netip.Addr]struct{}{local: {}}
-	cands := []netip.Addr{local}
-	for peStr := range a.evpn.esMembers[esi] {
-		addr, perr := netip.ParseAddr(peStr)
-		if perr != nil || !addr.Is6() || addr.Is4In6() {
-			continue
-		}
-		if _, dup := seen[addr]; dup {
-			continue
-		}
-		seen[addr] = struct{}{}
-		cands = append(cands, addr)
-	}
+	cands := append([]netip.Addr{local}, a.otherESMembers(esi, local)...)
 	slices.SortFunc(cands, func(x, y netip.Addr) int { return x.Compare(y) })
 
 	const etag = 0 // ELAN: single Ethernet Tag
@@ -1726,10 +1748,7 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 // the operator's DF may be the PE that went away. Caller holds esMu.
 func (a *Applier) keptOperatorDF(esi [bpf.ESILen]byte, cands int) ([bpf.IPv6AddrLen]byte, bool) {
 	if cands > 1 {
-		if a.evpn.esElected == nil {
-			a.evpn.esElected = map[[bpf.ESILen]byte]struct{}{}
-		}
-		a.evpn.esElected[esi] = struct{}{}
+		a.markESElected(esi)
 		return [bpf.IPv6AddrLen]byte{}, false
 	}
 	if _, elected := a.evpn.esElected[esi]; elected || a.evpn.esBook == nil {

@@ -397,3 +397,42 @@ func TestEthernetSegmentsRestoreWarnsSingleActive(t *testing.T) {
 		t.Errorf("map = %v, warnings = %+v", m, logs.All())
 	}
 }
+
+// With EVPN auto-advertise on, a segment with an RD has its RT4 advertised
+// and takes part in DF election, so its operator DF is not kept; without
+// an RD, or with auto-advertise off, it is.
+func TestEthernetSegmentsOperatorDFOfAdvertisedSegment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, _, res := bootSegments(t, path)
+	pe2, _ := bpf.ParseIPv6("fc00:2::2")
+	if err := s.Create(esi1, esEntry(true, 2, "fc00:1::1", "fc00:2::2"), "65000:1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Create(esi2, esEntry(true, 2, "fc00:1::1", "fc00:2::2"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if df, ok := s.OperatorDF(esi1); !ok || df != pe2 {
+		t.Errorf("auto-advertise off: OperatorDF(esi1) = %v, %v; want fc00:2::2", df, ok)
+	}
+	s.SetRT4AutoAdvertise(true)
+	if _, ok := s.OperatorDF(esi1); ok {
+		t.Error("auto-advertise on: the operator DF of a segment with an RD is kept")
+	}
+	if df, ok := s.OperatorDF(esi2); !ok || df != pe2 {
+		t.Errorf("auto-advertise on: OperatorDF(esi2) without an RD = %v, %v; want fc00:2::2", df, ok)
+	}
+	s2 := NewEthernetSegments(fakeEsiMap{}, res, zap.NewNop())
+	if err := s2.restore(); err != nil {
+		t.Fatal(err)
+	}
+	s2.SetRT4AutoAdvertise(true)
+	if _, ok := s2.OperatorDF(esi1); ok {
+		t.Error("after a restart: the operator DF of a segment with an RD is kept")
+	}
+	if err := s.Create(esi1, esEntry(true, 2, "fc00:1::1", "fc00:2::2"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.OperatorDF(esi1); !ok {
+		t.Error("the RD taken away by es create still counts")
+	}
+}

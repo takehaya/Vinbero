@@ -260,3 +260,26 @@ func TestApplier_EVPNDFWriteDoesNotRevertCreate(t *testing.T) {
 		t.Fatalf("entry after the create = %+v, %v; want local_pe_src_addr fd00:1:5::", e, err)
 	}
 }
+
+// es df-set while RT4s of other PEs are there leaves the DF to election:
+// when they are withdrawn it elects this PE, as the operator's DF may be
+// the PE that went away.
+func TestApplier_EVPNDFOperatorSetWithRT4sLeavesElection(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	book := &fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}}
+	a.SetESBook(book)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+	op := netip.MustParseAddr("fd00:2:2::").As16()
+	if err := a.WriteOperatorDF(testESI, func() error { // es df-set fd00:2:2::
+		book.operator[testESI] = op
+		_, err := fh.SetEsiDfPe(testESI, op)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fd00:2:2::")})
+	if got := dfAddr(fh, testESI); got != "fd00:1:1::" {
+		t.Errorf("DF = %s after the RT4 of the operator's DF is withdrawn, want this PE fd00:1:1::", got)
+	}
+}

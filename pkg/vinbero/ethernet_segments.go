@@ -45,7 +45,12 @@ type EthernetSegments struct {
 	// BGP DF election keeps it while it has no RT4 of another PE to elect
 	// from (see OperatorDF).
 	operatorDF map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
-	logger     *zap.Logger
+	// withRD holds the segments created with an RD. With rt4Auto (EVPN
+	// auto-advertise on) this PE advertises their RT4, and they take part
+	// in BGP DF election (see OperatorDF).
+	withRD  map[[bpf.ESILen]byte]struct{}
+	rt4Auto bool
+	logger  *zap.Logger
 }
 
 // NewEthernetSegments returns the segment book over maps and store. A nil
@@ -54,7 +59,30 @@ func NewEthernetSegments(maps esiMaps, store esStore, logger *zap.Logger) *Ether
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &EthernetSegments{maps: maps, store: store, operatorDF: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}, logger: logger}
+	return &EthernetSegments{
+		maps: maps, store: store, logger: logger,
+		operatorDF: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{},
+		withRD:     map[[bpf.ESILen]byte]struct{}{},
+	}
+}
+
+// SetRT4AutoAdvertise tells the book that EVPN auto-advertise is on, so a
+// segment with an RD has its RT4 advertised. Call before serving.
+func (s *EthernetSegments) SetRT4AutoAdvertise(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rt4Auto = on
+}
+
+// recordLocked keeps what the operator gave esi: its DF (all-zero is none)
+// and whether it has an RD. Caller holds mu.
+func (s *EthernetSegments) recordLocked(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte, rd string) {
+	s.recordDFLocked(esi, df)
+	if rd == "" {
+		delete(s.withRD, esi)
+		return
+	}
+	s.withRD[esi] = struct{}{}
 }
 
 // recordDFLocked keeps df as the designated forwarder the operator gave esi;
@@ -68,11 +96,17 @@ func (s *EthernetSegments) recordDFLocked(esi [bpf.ESILen]byte, df [bpf.IPv6Addr
 }
 
 // OperatorDF returns the designated forwarder the operator gave esi in its
-// es create or a later es df-set, and false when none was given (or es
-// df-clear took it back).
+// es create or a later es df-set, for BGP DF election to keep, and false
+// when none was given (or es df-clear took it back). It is false too for a
+// segment whose RT4 this PE advertises: that PE takes part in the
+// election, and a PE that receives the RT4 elects from it, so keeping
+// another DF here could leave the segment with no DF.
 func (s *EthernetSegments) OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, rd := s.withRD[esi]; rd && s.rt4Auto {
+		return [bpf.IPv6AddrLen]byte{}, false
+	}
 	df, ok := s.operatorDF[esi]
 	return df, ok
 }
@@ -203,7 +237,7 @@ func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd 
 			return s.putBack(esi, prev, fmt.Errorf("the Ethernet Segment is not created: %w", err))
 		}
 	}
-	s.recordDFLocked(esi, entry.DfPeSrcAddr)
+	s.recordLocked(esi, entry.DfPeSrcAddr, rd)
 	return nil
 }
 
@@ -240,6 +274,7 @@ func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
 		}
 	}
 	delete(s.operatorDF, esi)
+	delete(s.withRD, esi)
 	return true, nil
 }
 
@@ -317,7 +352,7 @@ func (s *EthernetSegments) restore() error {
 		if err := s.maps.CreateEsi(esi, entry); err != nil {
 			return fmt.Errorf("restore the Ethernet Segment %s: %w", r.ESI, err)
 		}
-		s.recordDFLocked(esi, entry.DfPeSrcAddr)
+		s.recordLocked(esi, entry.DfPeSrcAddr, r.RD)
 		if entry.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE) {
 			s.logger.Warn(SingleActiveWarning, zap.String("esi", r.ESI))
 		}

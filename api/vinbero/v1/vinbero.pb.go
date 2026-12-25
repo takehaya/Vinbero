@@ -3936,8 +3936,9 @@ type EthernetSegment struct {
 	// df_pe_src_addr names the current Designated Forwarder for this ES. Empty
 	// means "no DF configured yet" (all attached PEs forward BUM, DF=implicit).
 	// With BGP on, a DF given in EsCreate or EsSetDf stays until BGP DF
-	// election receives an RT4 of another PE for the ES; EsCreate and EsList
-	// return the DF esi_map holds.
+	// election receives an RT4 of another PE for the ES (not for an ES with an
+	// rd while EVPN auto-advertise is on: BGP DF election decides it from the
+	// start); EsCreate and EsList return the DF esi_map holds.
 	DfPeSrcAddr string `protobuf:"bytes,4,opt,name=df_pe_src_addr,json=dfPeSrcAddr,proto3" json:"df_pe_src_addr,omitempty"`
 	// redundancy_mode is recorded and listed; no forwarding reads it (see
 	// ESI_REDUNDANCY_MODE_SINGLE_ACTIVE).
