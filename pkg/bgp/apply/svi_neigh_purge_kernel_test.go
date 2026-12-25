@@ -98,3 +98,60 @@ func neighIPs(t *testing.T, link netlink.Link) map[string]bool {
 	}
 	return out
 }
+
+// skippingNeighOps hides one entry from the first list, as a neighbour dump
+// does that skips an entry when the table changes between its messages.
+type skippingNeighOps struct {
+	entries map[netip.Addr]net.HardwareAddr
+	hide    netip.Addr
+	lists   int
+}
+
+func (f *skippingNeighOps) SetPermanentNeigh(int, netip.Addr, net.HardwareAddr) error { return nil }
+
+func (f *skippingNeighOps) DelPermanentNeigh(_ int, ip netip.Addr) error {
+	delete(f.entries, ip)
+	return nil
+}
+
+func (f *skippingNeighOps) ListPermanentLearnedNeigh(int) (map[netip.Addr]net.HardwareAddr, error) {
+	f.lists++
+	out := make(map[netip.Addr]net.HardwareAddr)
+	for ip, mac := range f.entries {
+		if f.lists == 1 && ip == f.hide {
+			continue
+		}
+		out[ip] = mac
+	}
+	return out, nil
+}
+
+// An entry the first list skipped is found by the next one and removed.
+func TestPurgeEarlierRunSVINeighborsListsAgain(t *testing.T) {
+	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 1}
+	a, b := netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2")
+	ops := &skippingNeighOps{entries: map[netip.Addr]net.HardwareAddr{a: mac, b: mac}, hide: b}
+	n, err := PurgeEarlierRunSVINeighbors(ops, []int{7})
+	if err != nil || n != 2 || len(ops.entries) != 0 {
+		t.Fatalf("PurgeEarlierRunSVINeighbors = %d, %v, left %v; want 2, nil, none", n, err, ops.entries)
+	}
+	if ops.lists != 3 {
+		t.Errorf("%d lists, want 3: the last finds none", ops.lists)
+	}
+}
+
+// reappearingNeighOps lists an entry each time, however often it is removed.
+type reappearingNeighOps struct{ skippingNeighOps }
+
+func (f *reappearingNeighOps) DelPermanentNeigh(int, netip.Addr) error { return nil }
+
+// Entries a list still finds after the last pass are reported.
+func TestPurgeEarlierRunSVINeighborsReportsWhatStays(t *testing.T) {
+	ip := netip.MustParseAddr("10.0.0.1")
+	ops := &reappearingNeighOps{skippingNeighOps{entries: map[netip.Addr]net.HardwareAddr{ip: {0x02, 0, 0, 0, 0, 1}}}}
+	n, err := PurgeEarlierRunSVINeighbors(ops, []int{7})
+	if err == nil || n != sviNeighPurgePasses || ops.lists != sviNeighPurgePasses+1 {
+		t.Fatalf("PurgeEarlierRunSVINeighbors = %d, %v after %d lists; want %d and an error after %d lists",
+			n, err, ops.lists, sviNeighPurgePasses, sviNeighPurgePasses+1)
+	}
+}
