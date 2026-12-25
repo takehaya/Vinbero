@@ -141,8 +141,8 @@ func TestKeepEarlierDF_EsCreateEndsTheHold(t *testing.T) {
 }
 
 // Without graceful restart there is no sweep to end a hold, so nothing is
-// held; and when esi_peer_map cannot be listed, a member nobody knows of
-// would never go, so nothing is held either.
+// held; and when esi_peer_map cannot be listed, nothing is held either (the
+// end of the hold lists it again, TestKeepEarlierDF_ListsTheMembersAgainAtTheEnd).
 func TestKeepEarlierDF_NoHold(t *testing.T) {
 	for name, tc := range map[string]struct {
 		gr      bool
@@ -338,10 +338,10 @@ func TestElectRestoredDF_OperatorDFHoldsAgain(t *testing.T) {
 	}
 }
 
-// A DF above this PE in esi_map was written by the operator (es df-set),
-// not elected: the hold does not keep it over the election, which here has
-// every RT4 and elects this PE.
-func TestKeepEarlierDF_OperatorWrittenHigherDFIsNotHeld(t *testing.T) {
+// A DF above this PE in esi_map (one the operator wrote with es df-set
+// while RT4s were there) counts as a candidate but cannot win over this
+// PE: with every RT4 back the election chooses this PE.
+func TestKeepEarlierDF_HigherEarlierDFLosesToThisPE(t *testing.T) {
 	fh := newFakeHeadend()
 	seedLocalEsi(fh, testESI, "fd00:9:9::")
 	fh.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:f:f::").As16()
