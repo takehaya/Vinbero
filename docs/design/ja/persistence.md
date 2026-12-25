@@ -46,6 +46,12 @@ aux index は pin した entry から読み、VRF ifindex はその時点で求�
 欠落・破損している場合は起動を拒否します。store 無効時の SID 名は memory のみです。
 詳細は [local SID と daemon 再起動](cplane-plugin.md#local-sid-と-daemon-再起動) を参照してください。
 
+store の directory がなく、作ることもできないとき (read-only の file system、volume なしで起動した container)、
+vinberod は warning を出して store なしで動きます。何も復元せず、control-plane plugin の RPC は path を示す
+error で `failed_precondition` を返すので、再起動で失われる plugin は登録されません。
+directory があって開けないとき (読めない、または初めて使うときに書けない) は起動を止めます。そこにある plugin が
+失われるためです。参照先のない symbolic link を通る path (そこに mount されていない volume) でも起動を止めます。
+
 `pkg/netresource/manager.go` の ResourceManager が:
 1. 起動時に `state.json` を読み込み、記録されていた Bridge / VRF デバイスを netlink で確認
    - table が 253〜255 の VRF の記録があれば、最初に起動を止めます ([vrf.md](vrf.md#kernel-device-facet))。そのときは次の項目の決定もせず、記録の member は変えません
