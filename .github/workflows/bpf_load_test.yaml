@@ -8,8 +8,8 @@ on:
       - '**.c'
       - 'src/**'
       - 'pkg/bpf/*.o'
-      # The loader and the library it loads with: a change of either can
-      # make an older kernel refuse the objects.
+      # The loader, its load tests and the library it loads with: a change
+      # of any can make an older kernel refuse the objects.
       - 'pkg/bpf/*.go'
       - 'go.mod'
       - 'go.sum'

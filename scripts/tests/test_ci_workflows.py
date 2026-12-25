@@ -5,8 +5,10 @@ A workflow with path filters runs only for the paths it lists. A script, a
 Makefile recipe or a Go package it executes but does not list can be broken
 by a pull request that no run checks, and the failure then lands on the next
 unrelated pull request. These tests follow what each workflow runs (its run
-steps, the Makefile targets they call and the scripts those call) and require
-the filters to match it.
+steps, the root Makefile targets they call and the scripts those call) and
+require the filters to match it. What a container build compiles from the
+tree is not followed: the interop labs copy the whole module into their
+image, and their filters choose the packages on purpose.
 """
 from __future__ import annotations
 
@@ -68,9 +70,18 @@ def path_filters(workflow: dict) -> dict[str, list[str]]:
             if isinstance(spec, dict) and "paths" in spec}
 
 
-def run_scripts(workflow: dict) -> list[str]:
-    return [step["run"] for job in workflow["jobs"].values()
-            for step in job.get("steps", []) if "run" in step]
+def run_scripts(workflow: dict) -> list[tuple[str, str | None]]:
+    """Each run step with its working directory: "" for the repository root,
+    None for one an expression names."""
+    steps = []
+    for job in workflow["jobs"].values():
+        default = job.get("defaults", {}).get("run", {}).get("working-directory", "")
+        for step in job.get("steps", []):
+            if "run" not in step:
+                continue
+            workdir = step.get("working-directory", default).removeprefix("./").rstrip("/")
+            steps.append((step["run"], None if "${{" in workdir else workdir))
+    return steps
 
 
 def makefile_rules(text: str) -> dict[str, tuple[list[str], str]]:
@@ -102,19 +113,21 @@ class Coverage:
         self.packages: set[str] = set()
         self.rules = makefile_rules((ROOT / "Makefile").read_text(encoding="utf-8"))
 
-    def scan(self, text: str, base: Path) -> None:
+    def scan(self, text: str, base: Path, workdir: str | None = "") -> None:
+        """Scans commands run in workdir (relative to the root; None when an
+        expression names it) for the files, packages and targets they run."""
         text = _COMMENT.sub("", text)
         for module in _UNITTEST_MODULE.findall(text):
-            self.add_file(module.replace(".", "/") + ".py", ROOT)
+            self.add_file(module.replace(".", "/") + ".py", ROOT, workdir)
         for token in _FILE_TOKEN.findall(text):
-            self.add_file(token, base)
+            self.add_file(token, base, workdir)
         for pkg in _GO_PACKAGE.findall(text):
             if (ROOT / pkg).is_dir():
                 self.packages.add(pkg.rstrip("/"))
         for args in _MAKE_CALL.findall(text):
-            self.add_make(args.split())
+            self.add_make(args.split(), workdir)
 
-    def add_file(self, token: str, base: Path) -> None:
+    def add_file(self, token: str, base: Path, workdir: str | None = "") -> None:
         # "$ROOT/scripts/x.py" leaves "ROOT/scripts/x.py": try the token
         # without its leading parts too.
         parts = token.removeprefix("./").split("/")
@@ -129,15 +142,20 @@ class Coverage:
                     # A Python program imports modules rather than naming
                     # paths, and its strings are data (test fixtures).
                     if candidate.suffix == ".sh":
-                        self.scan(candidate.read_text(encoding="utf-8", errors="replace"), candidate.parent)
+                        self.scan(candidate.read_text(encoding="utf-8", errors="replace"),
+                                  candidate.parent, workdir)
                 return
 
-    def add_make(self, args: list[str]) -> None:
+    def add_make(self, args: list[str], workdir: str | None = "") -> None:
         if "-C" in args:
             # A Makefile in another directory; a loop variable names none.
             rest = args[args.index("-C") + 1:]
-            if rest and (ROOT / rest[0] / "Makefile").is_file():
-                self.files.add(f"{rest[0]}/Makefile")
+            workdir = rest[0] if rest else None
+        if workdir != "":
+            # Another directory's Makefile: its directory's filter covers
+            # it. Its recipes are not followed.
+            if workdir and (ROOT / workdir / "Makefile").is_file():
+                self.files.add(f"{workdir}/Makefile")
             return
         self.files.add("Makefile")
         pending = [a for a in args if not a.startswith("-") and "=" not in a]
@@ -154,8 +172,8 @@ class Coverage:
 
 def coverage(workflow: dict) -> Coverage:
     cov = Coverage()
-    for script in run_scripts(workflow):
-        cov.scan(script, ROOT)
+    for script, workdir in run_scripts(workflow):
+        cov.scan(script, ROOT / workdir if workdir else ROOT, workdir)
     return cov
 
 
@@ -241,7 +259,9 @@ class TestFiltersCoverWhatRuns(unittest.TestCase):
 class TestUnitJobBuildsTheObjectsItsTestsRead(unittest.TestCase):
     # A test that reads an example object skips when it is missing, so a
     # fixture the job does not build turns the test off without a failure.
-    _OBJECT = re.compile(r"sdk/examples/([\w-]+)/[\w-]+\.o\b")
+    # "sdk/examples/<x>/plugin.o", and "<x>/plugin.o" joined to the
+    # directory elsewhere; <x> must be an example.
+    _OBJECT = re.compile(r"(?:^|[\"/])([\w-]+)/[\w-]+\.o\b")
 
     def test_unit_job_builds_every_example_object_its_packages_read(self):
         workflow = load("test.yaml")
@@ -255,24 +275,59 @@ class TestUnitJobBuildsTheObjectsItsTestsRead(unittest.TestCase):
             if rel.startswith(elsewhere) or not rel.startswith(("pkg/", "cmd/", "sdk/")):
                 continue
             for example in self._OBJECT.findall(test.read_text(encoding="utf-8")):
-                read.setdefault(example, rel)
+                if (ROOT / "sdk/examples" / example / "Makefile").is_file():
+                    read.setdefault(example, rel)
         self.assertTrue(read)
         for example, test in sorted(read.items()):
             with self.subTest(example=example):
                 self.assertIn(example, built, f"{test} reads sdk/examples/{example} but the Unit Test job never builds it")
 
 
+def plugin_dirs() -> list[str]:
+    """The SDK_PLUGIN_DIRS of the Makefile."""
+    return subprocess.run(["make", "-s", "--no-print-directory", "-C", str(ROOT),
+                           "-f", "Makefile", "-f", "-", "print-plugin-dirs"],
+                          input="print-plugin-dirs:\n\t@echo $(SDK_PLUGIN_DIRS)\n",
+                          check=True, capture_output=True, text=True).stdout.split()
+
+
+def write_tool(path: Path, body: str) -> None:
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
 class TestSDKArchiveBuildsEveryExample(unittest.TestCase):
     def test_archive_verify_gets_every_positive_plugin_example(self):
-        out = subprocess.run(["make", "-s", "--no-print-directory", "-C", str(ROOT),
-                              "-f", "Makefile", "-f", "-", "print-plugin-dirs"],
-                             input="print-plugin-dirs:\n\t@echo $(SDK_PLUGIN_DIRS)\n",
-                             check=True, capture_output=True, text=True).stdout.split()
         negative = {"plugin-counter-evil", "plugin-slot-evil"}
         examples = {p.parent.name for p in (ROOT / "sdk/examples").glob("*/plugin.c")}
-        self.assertEqual(sorted(Path(d).name for d in out), sorted(examples - negative))
+        self.assertEqual(sorted(Path(d).name for d in plugin_dirs()), sorted(examples - negative))
         rules = makefile_rules((ROOT / "Makefile").read_text(encoding="utf-8"))
         self.assertIn("$(SDK_PLUGIN_DIRS)", rules["sdk-archive-verify"][1])
+
+    def test_archive_verify_builds_and_validates_each_example_it_gets(self):
+        # The staged tarball with a make that records the build and a CLI
+        # that records the validation, so that no compiler is needed.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            subprocess.run([str(ROOT / "scripts/stage_sdk.sh"), str(tmp / "stage")],
+                           check=True, capture_output=True)
+            tarball = tmp / "sdk.tar.gz"
+            subprocess.run(["tar", "czf", str(tarball), "include", "share"],
+                           cwd=tmp / "stage", check=True)
+            bindir = tmp / "bin"
+            bindir.mkdir()
+            log = tmp / "log"
+            write_tool(bindir / "make", f'echo "build $(basename "$2")" >> {log}; touch "$2/plugin.o"')
+            write_tool(bindir / "vinbero", f'echo "validate $6" >> {log}')
+            env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+                       VBCTL=str(bindir / "vinbero"))
+            dirs = plugin_dirs()
+            result = subprocess.run([str(ROOT / "scripts/sdk_archive_verify.sh"), str(tarball), *dirs],
+                                    cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            names = [Path(d).name for d in dirs]
+            self.assertEqual(log.read_text().split("\n")[:-1],
+                             [f"build {n}" for n in names] + [f"validate {n.replace('-', '_')}" for n in names])
 
     def test_every_plugin_example_takes_the_shipped_makefile_template(self):
         # sdk_archive_verify.sh builds each example outside the tree with
