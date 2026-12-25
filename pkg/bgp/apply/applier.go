@@ -293,7 +293,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		// After the groups, whose paths may name a policy id, are gone.
 		a.srPolicy.removeEarlierRun()
 		a.removeEarlierRunUnicast()
-		a.removeEarlierRunIRBNeighbors()
+		// The SVI neighbours of the earlier run went at the start
+		// (PurgeEarlierRunSVINeighbors).
 	}
 	return a
 }

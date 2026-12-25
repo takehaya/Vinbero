@@ -381,6 +381,34 @@ func PurgeDanglingLearnedFDB(ops fdbBdOps, logger *zap.Logger) (int, error) {
 	return n, nil
 }
 
+// PurgeEarlierRunSVINeighbors removes, at a start before any route is
+// received, the SVI neighbour entries an earlier run's applier wrote on the
+// bridge devices sviIfindexes: those with both NUD_PERMANENT and
+// NTF_EXT_LEARNED, the state and the flag SetPermanentNeigh sets. An
+// operator's permanent entry without extern_learn, and the NUD_NOARP
+// extern_learn entries an EVPN daemon such as FRR writes, are not listed
+// and stay. It returns how many it removed and every failure; the entries
+// of a device that cannot be listed stay.
+func PurgeEarlierRunSVINeighbors(ops IRBNeighOps, sviIfindexes []int) (int, error) {
+	n := 0
+	var errs []error
+	for _, idx := range sviIfindexes {
+		learned, err := ops.ListPermanentLearnedNeigh(idx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list the permanent extern_learn neighbours of ifindex %d: %w", idx, err))
+			continue
+		}
+		for ip := range learned {
+			if err := ops.DelPermanentNeigh(idx, ip); err != nil {
+				errs = append(errs, fmt.Errorf("delete the neighbour %s of ifindex %d: %w", ip, idx, err))
+				continue
+			}
+			n++
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
 // purgeBuiltinMUPUplinks removes the MUP uplink entries the applier of
 // localASN owns, in every instance.
 func purgeBuiltinMUPUplinks(ops HeadendPurgeOps, localASN uint32) (int, error) {

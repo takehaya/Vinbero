@@ -942,6 +942,7 @@ func bringUpDaemonDataPlane(
 		if err := purgeEarlierBGPState(vin.GetMapOperations(), bgpEnabled, cfg.BGP.Global.LocalASN, cfg.Setting.GracefulRestart.Enabled, lg); err != nil {
 			return err
 		}
+		purgeEarlierSVINeighbors(apply.NewNetlinkIRBNeighOps(), vrfBgpMgr.VRF().List(), bgpEnabled, cfg.Setting.GracefulRestart.Enabled, lg)
 		// After the EVPN sweep, which removes what the applier wrote under
 		// the earlier peer index layout: what is left there stops the start.
 		return vin.GetMapOperations().CheckBdPeerLayout()
@@ -1929,6 +1930,40 @@ func purgeEarlierBGPState(ops apply.PurgeOps, bgpEnabled bool, localASN uint32, 
 		return err
 	}
 	return purgeBGPEVPN(ops, localASN, lg)
+}
+
+// purgeEarlierSVINeighbors removes, before the BGP session starts, the SVI
+// neighbours an earlier run's applier wrote for remote RT2 MAC+IP routes
+// (apply.PurgeEarlierRunSVINeighbors) on the bridge of every VRF: the
+// bridges of the state file and of the config, the only devices the
+// applier writes them on. Nothing else removes them once the bridge has no
+// IRB, or once BGP is disabled. With BGP enabled and graceful restart, a
+// bridge with an IRB keeps them: the applier, made with the same two
+// settings, inventories them and removes those not received again
+// (Applier.SweepRetained). A failure is a warning: the neighbours left
+// answer ARP and ND for hosts that may have gone, and the next start
+// removes them.
+func purgeEarlierSVINeighbors(ops apply.IRBNeighOps, vrfs []vrf.VRF, bgpEnabled, gracefulRestart bool, lg *zap.Logger) {
+	n, err := apply.PurgeEarlierRunSVINeighbors(ops, earlierRunSVIs(vrfs, bgpEnabled && gracefulRestart))
+	if err != nil {
+		lg.Warn("an earlier run's SVI neighbours were not all removed; the next start removes them", zap.Error(err))
+	}
+	if n > 0 {
+		lg.Info("removed the SVI neighbours an earlier run installed for remote RT2 MAC+IP routes", zap.Int("entries", n))
+	}
+}
+
+// earlierRunSVIs returns the ifindexes of the VRF bridges, without those
+// with an IRB when keepIRB is set. A bridge is the facet of one VRF only.
+func earlierRunSVIs(vrfs []vrf.VRF, keepIRB bool) []int {
+	var out []int
+	for _, v := range vrfs {
+		if v.Bridge == nil || v.Bridge.Ifindex == 0 || (keepIRB && v.IRB != nil) {
+			continue
+		}
+		out = append(out, int(v.Bridge.Ifindex))
+	}
+	return out
 }
 
 func purgeLegacyFloodRangeESPeers(ops apply.EVPNPurgeOps, localASN uint32, lg *zap.Logger) error {
