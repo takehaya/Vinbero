@@ -731,7 +731,8 @@ after the wait brings the input back).
 The wait is 1 second after the first fault, doubles each time a replay fails again, and is at
 most 5 minutes. A fault counts once per replay: a later batch of the failed input that fails
 again does not count. A fault within 1 minute of the publication of the replay that brought the
-input back continues the count, and a fault after that minute starts again from 1 second. When a
+input back continues the count, and a fault after that minute, or after an input loss since,
+starts again from 1 second. When a
 replay for an input loss or a trap is already waiting, the fault neither cancels nor delays it,
 and an input loss after the fault is replayed at once as well.
 

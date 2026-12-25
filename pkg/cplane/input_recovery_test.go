@@ -494,3 +494,40 @@ func TestStrictInputFailureWarningNamesARemovalOwedToAHandover(t *testing.T) {
 		t.Fatalf("warnings %v; want the removal said not done", logs.All())
 	}
 }
+
+// A strict failure after a recovery and then a lost input whose replay
+// began cleanly starts a run of its own, as it does when that replay
+// began during a cleanup.
+func TestStrictFailureAfterARecoveryAndACleanLossStartsAgain(t *testing.T) {
+	p, _ := compositionOps(t)
+	replay := func() {
+		t.Helper()
+		p.RetryPending()
+		p.mu.Lock()
+		p.recovery.at = time.Now()
+		p.mu.Unlock()
+		if !p.takeInputRecoveryReplay() {
+			t.Fatal("the replay was not asked for")
+		}
+		p.beginInputReplay()
+		if err := p.finishInputReplay(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		_ = p.failInput("input: max_paths exceeded")
+		replay()
+	}
+	p.noteInputLoss()
+	replay()
+	_ = p.failInput("input: max_paths exceeded")
+	p.mu.Lock()
+	failures := p.recovery.failures
+	p.mu.Unlock()
+	if failures != 1 {
+		t.Fatalf("failure %d in a row after a lost input, want 1", failures)
+	}
+	if n, ok := p.takeStrictFailureNotice(); !ok || n.failures != 1 {
+		t.Fatalf("notice %+v, %v; want the failure named as the first", n, ok)
+	}
+}

@@ -22,9 +22,10 @@ import (
 // already failed fail again and change nothing. A replay that began while
 // the cleanup was owed cannot publish and counts as one that failed. A run
 // ends when the replay that recovered the input is followed by
-// inputRecoveryQuiet without a strict failure, or by a lost input. The log names the cause once per failure, not per replay
-// that fails again with the same cause; the plugin's input fault names it,
-// and when the next replay starts, until it does.
+// inputRecoveryQuiet without a strict failure, or by a lost input. The log
+// names the cause once per failure, not per replay that fails again with
+// the same cause; the plugin's input fault names it, and when the next
+// replay starts, until it does.
 //
 // A recovery already asked for (by a lost input or a trap) stays as it was:
 // a strict failure neither cancels nor delays it. A dead plugin is never
@@ -143,11 +144,9 @@ func (p *PluginOps) askRecoveryAfterStrictFailureLocked(reason string, now time.
 func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
 	r := &p.recovery
 	r.failedSince, r.uncaused = true, true
-	if !r.recoveredAt.IsZero() {
-		// A replay recovered the input, which was lost since: a new
-		// run, whose wait owes nothing to the strict failures before.
-		r.failures = 0
-	}
+	// A replay recovered the input, which was lost or trapped since: a
+	// new run, whose wait owes nothing to the strict failures before.
+	p.endRecoveredRunLocked()
 	if r.failures == 0 {
 		// A run that no strict failure began: a lost input. A strict
 		// failure in this replay is a cause to name.
@@ -157,6 +156,16 @@ func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
 	r.failures++
 	p.inputRecoveryReplay = true
 	r.at = now.Add(r.wait(r.failures))
+}
+
+// endRecoveredRunLocked ends a run whose input a replay recovered, as the
+// input is lost: what fails next starts a run of its own. The caller holds
+// p.mu.
+func (p *PluginOps) endRecoveredRunLocked() {
+	r := &p.recovery
+	if !r.recoveredAt.IsZero() {
+		r.failures, r.recoveredAt = 0, time.Time{}
+	}
 }
 
 // replayBeganLocked starts the count of a replay's strict failures. The

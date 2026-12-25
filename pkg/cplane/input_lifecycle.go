@@ -116,6 +116,7 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.inputReplaying = false
 	p.inputFault = "delivery queue lost input"
 	p.askRecoveryNowLocked()
+	p.endRecoveredRunLocked()
 	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.pending = nil
