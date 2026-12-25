@@ -30,7 +30,7 @@ func decodeMUPRoute(p *apiutil.Path) *bgp.MUPRoute {
 		NextHop: decodeNextHop(p.Attrs),
 	}
 	r.SRv6SID, r.SIDStructure, r.EndpointBehavior = decodeMUPServiceSID(p.Attrs, pathServiceLabel(p))
-	r.SegmentID2, r.SegmentID4 = decodeMUPSegmentID(p.Attrs)
+	r.SegmentIDType, r.SegmentID2, r.SegmentID4 = decodeMUPSegmentID(p.Attrs)
 
 	switch rt := nlri.RouteTypeData.(type) {
 	case *gobgppkt.MUPInterworkSegmentDiscoveryRoute:
@@ -114,21 +114,50 @@ func teidToUint32(a netip.Addr) uint32 {
 	return binary.BigEndian.Uint32(b[:])
 }
 
-// decodeMUPSegmentID returns the BGP MUP Extended Community segment identifier
-// halves (draft §3.2), or (0, 0) when the community is absent. Only the
-// Direct Segment sub-type (0) counts: GoBGP also decodes the Interwork Segment
-// sub-type into a MUPExtended, and that one does not identify a direct segment.
-func decodeMUPSegmentID(attrs []gobgppkt.PathAttributeInterface) (uint16, uint32) {
+// decodeMUPSegmentID returns the Direct Segment Identifier of the BGP MUP
+// Extended Community (draft-ietf-bess-mup-safi-01 §3.2): its sub-type and its
+// six octets of value split after the second (see bgp.MUPRoute), or zeros
+// when the route carries none. Each of the three Direct Segment sub-types
+// counts (2-octet AS, IPv4 address, 4-octet AS), the first one found; the
+// Interwork Segment sub-types do not identify a direct segment.
+func decodeMUPSegmentID(attrs []gobgppkt.PathAttributeInterface) (uint8, uint16, uint32) {
 	for _, a := range attrs {
 		ec, ok := a.(*gobgppkt.PathAttributeExtendedCommunities)
 		if !ok {
 			continue
 		}
 		for _, c := range ec.Value {
-			if mup, ok := c.(*gobgppkt.MUPExtended); ok && mup.SubType == gobgppkt.EC_SUBTYPE_MUP_DIRECT_SEG {
-				return mup.SegmentID2, mup.SegmentID4
+			if typ, s2, s4, ok := directSegmentID(c); ok {
+				return typ, s2, s4
 			}
 		}
 	}
-	return 0, 0
+	return 0, 0, 0
+}
+
+// directSegmentID reads c when it is a Direct Segment Identifier.
+func directSegmentID(c gobgppkt.ExtendedCommunityInterface) (uint8, uint16, uint32, bool) {
+	switch m := c.(type) {
+	case *gobgppkt.MUPExtended:
+		if m.SubType == gobgppkt.EC_SUBTYPE_MUP_DIRECT_SEG {
+			return bgp.MUPSegmentID2OctetAS, m.SegmentID2, m.SegmentID4, true
+		}
+	case *gobgppkt.MUPIPv4AddressSpecificExtended:
+		if m.SubType == gobgppkt.EC_SUBTYPE_MUP_DIRECT_SEG_IPV4 && m.IPv4.Is4() {
+			s2, s4 := splitSegmentID(binary.BigEndian.Uint32(m.IPv4.AsSlice()), m.LocalAdmin)
+			return bgp.MUPSegmentIDIPv4Address, s2, s4, true
+		}
+	case *gobgppkt.MUPFourOctetAsSpecificExtended:
+		if m.SubType == gobgppkt.EC_SUBTYPE_MUP_DIRECT_SEG_4_OCTET_AS {
+			s2, s4 := splitSegmentID(m.AS, m.LocalAdmin)
+			return bgp.MUPSegmentID4OctetAS, s2, s4, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// splitSegmentID splits a 4-octet global and a 2-octet local administrator
+// after the value's second octet.
+func splitSegmentID(global uint32, local uint16) (uint16, uint32) {
+	return uint16(global >> 16), global<<16 | uint32(local)
 }
