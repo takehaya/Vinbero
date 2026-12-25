@@ -531,6 +531,10 @@ func TestGroupsOverTheEntryLimitAloneIsNamed(t *testing.T) {
 	p, _ := compositionOps(t)
 	p.beginInputReplay()
 	p.maxEntries = 3
+	if err := putGroups(p, grp("full", [2]byte{6, 6}, [2]byte{7, 7}, [2]byte{8, 8})); err != nil {
+		t.Fatalf("a group of exactly the limit: %v", err)
+	}
+	p.groupDecl, p.groupEntries, p.groupBytes = nil, 0, 0
 	err := putGroups(p, grp("small", [2]byte{1, 1}), grp("big", [2]byte{2, 2}, [2]byte{3, 3}, [2]byte{4, 4}, [2]byte{5, 5}))
 	want := `group "big" alone holds 4 entries, limit 3`
 	if err == nil || !strings.Contains(err.Error(), want) {
