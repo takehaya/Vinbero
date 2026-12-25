@@ -1782,6 +1782,9 @@ Refresh, for example from another plugin's `unregister`.
   replay, by a successful delivery or a successful tick. Deliveries in the middle of a replay (such as
   the start marker) do not count, so a plugin that fails every time on a replayed route also stops at
   the limit.
+  Failures of the periodic callback are also counted on their own, reset only by a successful tick, so
+  a plugin whose every tick fails stops at the limit even though it handles the events in between;
+  stats show the larger of the two counts as `restarts`.
   A plugin without an input policy keeps its state after it stops.
   The events still queued when it stops are not handed to the stopped instance, and a WASM instance refuses every call after one that trapped or ran out of time: the failed call left its memory undefined, so a stopped plugin declares nothing more.
   Advertisements and headend after a stop are fail-static and do not reflect later network changes.

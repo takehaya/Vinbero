@@ -1720,6 +1720,7 @@ built-in に届きません。
   状態を残して止めます。上限は連続失敗の数で、instance が replay を終えた後に
   配送か tick が成功するとリセットします。replay の途中の配送 (開始の印など) は数えないので、replay される
   経路で毎回失敗する plugin も上限で止まります。
+  周期 callback の失敗はこれとは別にも数え、tick の成功だけでリセットするので、tick が毎回失敗する plugin は、その間の event を処理できていても上限で止まります。stats の `restarts` には二つの数の大きい方を出します。
   input policy を持たない plugin は、止めた後も状態を残します。
   止めた時点で queue に残っている event は止めた instance に渡しません。WASM の instance は、trap か budget 超過で失敗した呼び出しの後はどの呼び出しも拒否します。失敗した呼び出しが memory を不定にしたので、止めた plugin はそれ以上何も宣言しません。
   止めた後の広告と headend は fail-static で、以後の network の変化を映し

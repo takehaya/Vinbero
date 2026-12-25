@@ -266,6 +266,12 @@ type plugin struct {
 	worker           *worker
 	cancel           func()
 	restarts         int
+	// tickFailures counts the periodic callback's consecutive failures
+	// (m.mu). Only a successful tick resets it: a plugin whose tick always
+	// fails still handles the events between two ticks, and each of those
+	// resets restarts, so restarts alone would never reach maxRestarts and
+	// the instance would be rebuilt and replayed every tick.
+	tickFailures int
 	// replayed is set once the current instance has been replayed the rib
 	// and published (m.mu). Until then a successful delivery does not reset
 	// restarts: the replay's own markers succeed even for an instance that
@@ -1978,7 +1984,10 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 		m.mu.Unlock()
 	}()
 	p.restarts++
-	restarts := p.restarts
+	if errors.As(cause, new(tickFailure)) {
+		p.tickFailures++
+	}
+	restarts := max(p.restarts, p.tickFailures)
 	reg := p.reg
 	m.mu.Unlock()
 
@@ -2338,19 +2347,29 @@ func (m *Manager) tick(p *plugin) error {
 		return nil
 	}
 	if err := inst.Tick(context.Background(), m.nowMonotonic()); err != nil {
-		return err
+		return tickFailure{err}
 	}
 	// A successful tick shows a replayed instance working, as a delivery
 	// does: a plugin that only ticks must not have its rare failures
-	// add up over its lifetime.
+	// add up over its lifetime. It also ends a run of failed ticks.
 	m.mu.Lock()
-	if p.inst == inst && p.replayed {
-		p.restarts = 0
+	if p.inst == inst {
+		p.tickFailures = 0
+		if p.replayed {
+			p.restarts = 0
+		}
 	}
 	m.mu.Unlock()
 	m.repairRefusedGroups(p)
 	return nil
 }
+
+// tickFailure is a failure of the periodic callback, which instanceFailed
+// counts in tickFailures as well as in restarts.
+type tickFailure struct{ err error }
+
+func (e tickFailure) Error() string { return e.err.Error() }
+func (e tickFailure) Unwrap() error { return e.err }
 
 func (m *Manager) nowMonotonic() int64 { return int64(time.Since(m.started)) }
 
