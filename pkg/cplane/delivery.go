@@ -648,8 +648,9 @@ func (w *worker) endSnapshot() {
 	//
 	// The rounds are bounded because arrivals do not stop. A plugin slower
 	// than its traffic would keep the hold populated forever, and the hold
-	// is released by whoever took the snapshot -- on a register, that is
-	// the RPC, which would never return.
+	// is released by whoever took the snapshot -- a replay goroutine that
+	// would never end, and the plugin, whose replay it reserves, would
+	// never be idle for WaitIdle or WaitRestored.
 	for round := 0; round < maxDrainRounds; round++ {
 		w.mu.Lock()
 		if len(w.pending) == 0 {
