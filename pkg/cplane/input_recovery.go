@@ -225,10 +225,14 @@ func (p *PluginOps) inputStateForStats() (ready bool, fault string, cleanup bool
 func (m *Manager) failInputStrictly(p *plugin, reason string) error {
 	err := p.ops.failInput(reason)
 	if n, ok := p.ops.takeStrictFailureNotice(); ok {
-		m.logger.Warn("a plugin's input failed and all of its outputs were removed; "+
-			"the host replays its input to recover it",
-			zap.String("plugin", p.name), zap.String("reason", n.reason),
-			zap.Int("failures_in_a_row", n.failures), zap.Duration("after", n.after))
+		msg := "a plugin's input failed and all of its outputs were removed; " +
+			"the host replays its input to recover it"
+		if err != nil {
+			msg = "a plugin's input failed and removing its outputs failed; " +
+				"the host retries the removal, then replays its input to recover it"
+		}
+		m.logger.Warn(msg, zap.String("plugin", p.name), zap.String("reason", n.reason),
+			zap.Int("failures_in_a_row", n.failures), zap.Duration("after", n.after), zap.NamedError("removal_error", err))
 	}
 	m.mu.Lock()
 	m.armInputRecoveryLocked(p)

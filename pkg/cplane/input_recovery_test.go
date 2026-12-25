@@ -323,3 +323,23 @@ func TestReplayBeganDuringACleanupAsksForAnother(t *testing.T) {
 		t.Fatal("no replay was asked for after the cleanup")
 	}
 }
+
+// The warning of a strict failure says whether the outputs are gone or
+// their removal is still owed.
+func TestStrictInputFailureWarningNamesAFailedRemoval(t *testing.T) {
+	m, src, ops, _, logs := recoveryManager(t, time.Hour, time.Hour)
+	r0 := customInputRoute(t, "10.1.0.0/24", "fd00:2::1", "65000:1", false)
+	r1 := customInputRoute(t, "10.1.1.0/24", "fd00:2::2", "65000:1", false)
+	r2 := customInputRoute(t, "10.1.2.0/24", "fd00:2::3", "65000:1", false)
+	src.emit("custom-behavior", r0)
+	src.emit("custom-behavior", r1)
+	waitDelivered(t, m, "custom-behavior")
+	ops.failDelete("10.1.0.0/24")
+	src.emit("custom-behavior", r2)
+	waitFor(t, "the strict failure's warning", func() bool {
+		return logs.FilterMessageSnippet("removing its outputs failed").Len() == 1
+	})
+	if n := strictFailureWarnings(logs); n != 0 {
+		t.Fatalf("%d warnings said every output was removed while one was left", n)
+	}
+}
