@@ -92,7 +92,7 @@ func mupFTEIDOf(key mupT2STKey) mupFTEID {
 	return newMUPFTEID(ep, key.teid, key.teidLen)
 }
 
-func addToSet[G comparable, K comparable](m *map[G]map[K]struct{}, g G, k K) {
+func addToSet[G comparable, K comparable](m *map[G]map[K]struct{}, g G, k K) map[K]struct{} {
 	if *m == nil {
 		*m = make(map[G]map[K]struct{})
 	}
@@ -102,6 +102,7 @@ func addToSet[G comparable, K comparable](m *map[G]map[K]struct{}, g G, k K) {
 		(*m)[g] = set
 	}
 	set[k] = struct{}{}
+	return set
 }
 
 func removeFromSet[G comparable, K comparable](m map[G]map[K]struct{}, g G, k K) {
@@ -201,11 +202,11 @@ func (t *mupSlotTable) releaseT2ST(s mupT2STSlot, owner bpf.OwnerTag) {
 
 // trackMUPT1ST / trackMUPT2ST add a newly tracked session to its group.
 func (a *Applier) trackMUPT1ST(key mupT1STKey) {
-	addToSet(&a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
+	a.mupT1ST[key].t1stPeers = addToSet(&a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
 }
 
 func (a *Applier) trackMUPT2ST(key mupT2STKey) {
-	addToSet(&a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
+	a.mupT2ST[key].t2stPeers = addToSet(&a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
 }
 
 // forgetMUPT1ST / forgetMUPT2ST stop tracking a session. Its entry, if it
@@ -322,19 +323,37 @@ func (a *Applier) mupT2STGroupKeys(group mupFTEID) []mupT2STKey {
 }
 
 // reconcileAllMUPT1STLocked / reconcileAllMUPT2STLocked evaluate every
-// tracked session, group by group, and return how many writes failed.
+// tracked session and return how many writes failed: a session alone in its
+// group directly, as it comes (see reconcileMUPT1STGroup), and the groups of
+// several sessions each in order after that.
 func (a *Applier) reconcileAllMUPT1STLocked() int {
 	failed := 0
-	for g := range a.mupSlots.t1stGroups {
-		failed += a.reconcileMUPT1STGroup(g)
+	var shared map[string]struct{}
+	for k, st := range a.mupT1ST {
+		if len(st.t1stPeers) > 1 {
+			markFreed(&shared, mupSessionUEPrefix(st))
+			continue
+		}
+		failed += mupFailures(a.reconcileMUPT1ST(k))
+	}
+	for g := range shared {
+		failed += a.reconcileMUPT1STGroupInOrder(g)
 	}
 	return failed
 }
 
 func (a *Applier) reconcileAllMUPT2STLocked() int {
 	failed := 0
-	for g := range a.mupSlots.t2stGroups {
-		failed += a.reconcileMUPT2STGroup(g)
+	var shared map[mupFTEID]struct{}
+	for k, st := range a.mupT2ST {
+		if len(st.t2stPeers) > 1 {
+			markFreed(&shared, mupFTEIDOf(k))
+			continue
+		}
+		failed += mupFailures(a.reconcileMUPT2ST(k))
+	}
+	for g := range shared {
+		failed += a.reconcileMUPT2STGroupInOrder(g)
 	}
 	return failed
 }
@@ -390,7 +409,18 @@ func settleMUPRound[G comparable](rounds *map[G]int, g G) bool {
 // group in order and return how many writes failed. A session that arrives
 // or moves is evaluated with its group, so that it does not take a free
 // entry ahead of a session of a lower RD that waits for it.
+//
+// A session alone in its group, nearly every one, is evaluated once: with
+// nobody to order it against or to move ahead of it, the three steps of
+// reconcileMUPGroup come to that one evaluation.
 func (a *Applier) reconcileMUPT1STGroup(g string) int {
+	if k, alone := soleMUPSession(a.mupSlots.t1stGroups[g]); alone {
+		return mupFailures(a.reconcileMUPT1ST(k))
+	}
+	return a.reconcileMUPT1STGroupInOrder(g)
+}
+
+func (a *Applier) reconcileMUPT1STGroupInOrder(g string) int {
 	return reconcileMUPGroup(mupGroupOps[mupT1STKey]{
 		keys:      func() []mupT1STKey { return a.mupT1STGroupKeys(g) },
 		stays:     a.mupT1STStays,
@@ -400,12 +430,38 @@ func (a *Applier) reconcileMUPT1STGroup(g string) int {
 }
 
 func (a *Applier) reconcileMUPT2STGroup(g mupFTEID) int {
+	if k, alone := soleMUPSession(a.mupSlots.t2stGroups[g]); alone {
+		return mupFailures(a.reconcileMUPT2ST(k))
+	}
+	return a.reconcileMUPT2STGroupInOrder(g)
+}
+
+func (a *Applier) reconcileMUPT2STGroupInOrder(g mupFTEID) int {
 	return reconcileMUPGroup(mupGroupOps[mupT2STKey]{
 		keys:      func() []mupT2STKey { return a.mupT2STGroupKeys(g) },
 		stays:     a.mupT2STStays,
 		classify:  a.mupT2STMove,
 		reconcile: a.reconcileMUPT2ST,
 	})
+}
+
+// soleMUPSession returns the session of a group of one.
+func soleMUPSession[K comparable](set map[K]struct{}) (K, bool) {
+	var none K
+	if len(set) != 1 {
+		return none, false
+	}
+	for k := range set {
+		return k, true
+	}
+	return none, false
+}
+
+func mupFailures(ok bool) int {
+	if ok {
+		return 0
+	}
+	return 1
 }
 
 // mupGroupOps is what reconcileMUPGroup needs of one group: its sessions in

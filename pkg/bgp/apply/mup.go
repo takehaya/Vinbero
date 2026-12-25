@@ -184,6 +184,16 @@ type mupSessionState struct {
 	// key when the session was last left unwritten for it (see
 	// mupSlotTable), so that this is logged once.
 	heldBy bpf.OwnerTag
+	// owner and uePrefix cache the entry owner (from the RD) and, for a
+	// downlink, the canonical UE prefix: both part of the session key, so
+	// fixed for its life, and needed on every evaluation (mupSessionOwner,
+	// mupSessionUEPrefix).
+	owner    bpf.OwnerTag
+	uePrefix string
+	// t1stPeers / t2stPeers are the session's group (mupSlotTable): the
+	// sessions that share its data-plane key, itself included.
+	t1stPeers map[mupT1STKey]struct{}
+	t2stPeers map[mupT2STKey]struct{}
 }
 
 // mupUpsertSession returns the session state for key, creating it when absent.
@@ -615,9 +625,16 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 
 	instance, _ := a.mupVRFForRoute(st.fam, r)
 	vrfID := a.mupHeadendVRF(instance)
-	owner := bpf.OwnerBGPMUP(a.localASN, r.RD)
-	slot := mupT1STSlot{vrf: vrfID, prefix: canonicalPrefix(r.Prefix)}
-	if holder, blocked := a.mupSlots.t1stBlocked(slot, owner, key); blocked {
+	owner := a.mupSessionOwner(st)
+	slot := mupT1STSlot{vrf: vrfID, prefix: mupSessionUEPrefix(st)}
+	// A session installed in this VRF holds the entry itself: nobody else
+	// writes an entry that is held.
+	var holder bpf.OwnerTag
+	blocked := false
+	if st.installedSID == "" || st.headendVRF != vrfID {
+		holder, blocked = a.mupSlots.t1stBlocked(slot, owner, key)
+	}
+	if blocked {
 		// Another session holds the UE prefix in this VRF. An entry this
 		// session has in the VRF its route left goes; a failed removal is
 		// retried apart from the session (mupT1STStale).
@@ -828,6 +845,23 @@ func (a *Applier) uninstallMUPT1ST(st *mupSessionState) {
 	a.removeMUPT1STEntry(mupT1STEntry{vrf: st.headendVRF, prefix: r.Prefix, owner: bpf.OwnerBGPMUP(a.localASN, r.RD)})
 	st.installedSID = ""
 	st.installedSrc = [16]byte{}
+}
+
+// mupSessionOwner is the owner of the entries the session writes.
+func (a *Applier) mupSessionOwner(st *mupSessionState) bpf.OwnerTag {
+	if st.owner == "" {
+		st.owner = bpf.OwnerBGPMUP(a.localASN, st.route.RD)
+	}
+	return st.owner
+}
+
+// mupSessionUEPrefix is a downlink session's UE prefix as the entry is
+// keyed (canonicalPrefix).
+func mupSessionUEPrefix(st *mupSessionState) string {
+	if st.uePrefix == "" {
+		st.uePrefix = canonicalPrefix(st.route.Prefix)
+	}
+	return st.uePrefix
 }
 
 // mupT1STEntry is one downlink headend entry the applier wrote.
@@ -1337,10 +1371,16 @@ func (a *Applier) deferMUPT2STNoSID(st *mupSessionState) bool {
 // without the entry or a gate reference if so. ok is false when giving up a
 // gate reference kept from a failed write failed.
 func (a *Applier) standbyMUPT2ST(st *mupSessionState) (standby, ok bool) {
+	if st.installedSID != "" {
+		// Installed in its instance (syncMUPT2STVRF moved it), so it holds
+		// the entry itself: nobody else writes an entry that is held.
+		st.heldBy = ""
+		return false, true
+	}
 	r := &st.route
 	endpoint, _ := netip.ParseAddr(r.Endpoint)
 	slot := mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)}
-	holder, blocked := a.mupSlots.t2stBlocked(slot, bpf.OwnerBGPMUP(a.localASN, r.RD), mupT2STKeyOf(r))
+	holder, blocked := a.mupSlots.t2stBlocked(slot, a.mupSessionOwner(st), mupT2STKeyOf(r))
 	if !blocked {
 		st.heldBy = ""
 		return false, true
