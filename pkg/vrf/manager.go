@@ -1649,6 +1649,9 @@ type resolvedACs struct {
 	// renamed are the runtime ACs whose name no interface has while the
 	// interface they had is still there: they keep its ifindex.
 	renamed map[runtimeACKey]bool
+	// claimed are the runtime ACs left out because an AC of another VRF
+	// (the vrf_id) resolved by name to the port they would keep.
+	claimed map[runtimeACKey]uint32
 }
 
 func (r resolvedACs) equal(o resolvedACs) bool {
@@ -1688,31 +1691,63 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 }
 
 func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs, error) {
-	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}, renamed: map[runtimeACKey]bool{}}
+	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}, renamed: map[runtimeACKey]bool{}, claimed: map[runtimeACKey]uint32{}}
+	var kept []keptAC
 	for _, s := range snaps {
 		for _, ac := range s.acs {
-			key := runtimeACKey{s.name, ac}
 			idx, ok, err := m.resolveAC(r, &res, s, ac)
 			if err != nil {
 				return resolvedACs{}, fmt.Errorf("vrf %q: resolve %q: %w", s.name, ac.Interface, err)
 			}
-			if !ok {
-				continue
+			switch {
+			case !ok:
+			case res.renamed[runtimeACKey{s.name, ac}]:
+				kept = append(kept, keptAC{s, ac, idx})
+			default:
+				if err := res.claim(s, ac, idx); err != nil {
+					return resolvedACs{}, err
+				}
 			}
-			// AddAC blocks the same {interface, vlan} across VRFs, but two
-			// distinct interface names can still resolve to one ifindex; surface
-			// that as a fatal config error rather than letting classification
-			// depend on iteration order.
-			mk := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
-			if owner, dup := res.mapping[mk]; dup && owner != s.id {
-				return resolvedACs{}, fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
-					s.name, idx, ac.VLAN, owner)
-			}
-			res.mapping[mk] = s.id
-			res.programmed[key] = idx
 		}
 	}
+	// An AC whose interface has its name wins the port over one kept on a
+	// renamed interface, whatever the order of the VRFs: the interface was
+	// renamed to the name another VRF's AC waited for (or names it now).
+	for _, k := range kept {
+		key := runtimeACKey{k.s.name, k.ac}
+		owner, dup := res.mapping[bpf.IngressACKey{Ifindex: k.idx, VlanId: k.ac.VLAN}]
+		if !dup || owner == k.s.id {
+			res.mapping[bpf.IngressACKey{Ifindex: k.idx, VlanId: k.ac.VLAN}] = k.s.id
+			res.programmed[key] = k.idx
+			continue
+		}
+		delete(res.renamed, key)
+		res.claimed[key] = owner
+		res.leaveOut(k.s, k.ac)
+	}
 	return res, nil
+}
+
+// keptAC is a runtime AC kept on the ifindex its interface had (mayBeGone).
+type keptAC struct {
+	s   acSnapshot
+	ac  AC
+	idx uint32
+}
+
+// claim puts ac, resolved to idx, into the mapping. AddAC blocks the same
+// {interface, vlan} across VRFs, but two distinct interface names can still
+// resolve to one ifindex; that is a fatal config error rather than a
+// classification that depends on iteration order.
+func (res *resolvedACs) claim(s acSnapshot, ac AC, idx uint32) error {
+	mk := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
+	if owner, dup := res.mapping[mk]; dup && owner != s.id {
+		return fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
+			s.name, idx, ac.VLAN, owner)
+	}
+	res.mapping[mk] = s.id
+	res.programmed[runtimeACKey{s.name, ac}] = idx
+	return nil
 }
 
 // resolveAC returns the ifindex of ac's interface, and false when the
@@ -1726,18 +1761,25 @@ func (m *Manager) resolveAC(r *acResolver, res *resolvedACs, s acSnapshot, ac AC
 	if err != nil {
 		return 0, false, err
 	}
-	key := runtimeACKey{s.name, ac}
 	if keep != 0 {
-		res.renamed[key] = true
+		res.renamed[runtimeACKey{s.name, ac}] = true
 		return keep, true, nil
 	}
+	res.leaveOut(s, ac)
+	return 0, false, nil
+}
+
+// leaveOut records that the reconcile leaves ac out as one whose interface
+// is gone: a runtime AC that goes with its interface is removed, any other
+// is skipped.
+func (res *resolvedACs) leaveOut(s acSnapshot, ac AC) {
+	key := runtimeACKey{s.name, ac}
 	res.configSkipped = res.configSkipped || !s.runtime[ac]
 	if s.withIf[ac] {
 		res.gone = append(res.gone, key)
 	} else {
 		res.programmed[key] = 0
 	}
-	return 0, false, nil
 }
 
 // noteSkipped warns about the ACs the reconcile skips, and the runtime ACs
@@ -1750,6 +1792,9 @@ func (m *Manager) noteSkipped(snaps []acSnapshot, res resolvedACs) {
 				m.warnRenamed(key, res.programmed[key])
 			} else {
 				m.noteRenamed(key, false)
+			}
+			if owner, ok := res.claimed[key]; ok {
+				m.warnClaimed(key, owner, s.withIf[ac])
 			}
 			switch idx, ok := res.programmed[key]; {
 			case ok && idx == 0:
@@ -1802,6 +1847,23 @@ func (m *Manager) warnRenamed(key runtimeACKey, ifindex uint32) {
 		"the interface is deleted or the AC is removed (vinbero vrf ac-remove), after which it can be added under the new name",
 		zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN),
 		zap.Uint32("ifindex", ifindex))
+}
+
+// warnClaimed warns once that a runtime AC, whose interface has another
+// name now, lost its port to an AC of another VRF (owner, the vrf_id) that
+// names the interface by its new name. It counts as a disappearance, so the
+// skip that follows is not reported again.
+func (m *Manager) warnClaimed(key runtimeACKey, owner uint32, withIf bool) {
+	if !m.noteGone(key, true) {
+		return
+	}
+	what := "it is skipped until it is removed (vinbero vrf ac-remove)"
+	if withIf {
+		what = "it goes as one whose interface is gone (remove_with_interface)"
+	}
+	m.logger.Warn("AC's interface has another name now, which an AC of another VRF names: that AC takes the port, and "+what,
+		zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN),
+		zap.Uint32("claimed_by_vrf_id", owner))
 }
 
 // noteRenamed records whether a runtime AC is kept on a renamed interface
