@@ -291,14 +291,16 @@ SR Policy の transport list は、segment に segment metadata (endpoint behavi
 
 | segment | 詰め方 |
 |---|---|
-| NEXT-CSID の codepoint、F3216 / F4816 / F3232 の layout、AL が 0 か 128-LBL-LNL-FL | uSID として詰める。block と node 長が同じものが続けば同じ container に入れる |
+| NEXT-CSID の codepoint、F3216 / F4816 / F3232 の layout、AL が 0 か 128-LBL-LNL-FL | uSID として詰める。block と node 長が同じものが続けば同じ container に入れる。End.LBS か End.XLBS があればそこまで |
 | behavior が 0 (未指定)、F3216 / F4816 / F3232 の layout、AL が 0 | 同上 |
 | uSID に分けられない NEXT-C-SID の segment (node か function が 0、詰め済みの container のように function より後ろに bit がある) | そのまま |
-| REPLACE-CSID の codepoint | 先頭の SID は 128 bit のまま、続く block と C-SID 長が同じものは位置 K-1 から順に packed container へ |
-| REPLACE の run の直後にある C-SID の flavor を持たない segment で、先頭の SID と block も structure も同じ、structure が圧縮に使える (Sec.6.1)、argument が 0 のもの | run の最後の C-SID (Sec.4.2) |
+| REPLACE-CSID の codepoint | 先頭の SID は 128 bit のまま、続く block と C-SID 長が同じものは位置 K-1 から順に packed container へ。End.LBS か End.XLBS があればそこまで |
+| REPLACE の run の直後にある segment で、behavior が argument を読まないもの (End、End.X、End.T とその PSP / USP / USD flavor、End.B6.Encaps(.Red)、End.DX6 / DX4 / DT6 / DT4 / DT46 / DX2 / DX2V / DT2U)、先頭の SID と block も structure も同じ、structure が圧縮に使える (Sec.6.1。両方とも AL = 128-LBL-LNL-FL)、argument が 0 | run の最後の C-SID (Sec.4.2) |
 | それ以外 (metadata なし、classic の behavior、ほかの layout) | そのまま |
 
-REPLACE の run が index 0 の REPLACE-CSID SID (run の長さが 1 か 1+mK) で終わり、その後ろに経路の service SID か run に入れない segment が来ることもあります。RFC 9800 にはこの形の encoding がなく (Sec.6.4 の rule 2)、そのままの list でも endpoint は次の 128 bit SID の一部を C-SID として写してしまうので処理できません。このとき packer は全 0 の container (`::`) を足し、Vinbero の REPLACE endpoint はこれを「次の SID を丸ごとロードする」と読みます。これは Vinbero の拡張で、ほかの実装の REPLACE-CSID endpoint ではこのパケットは落ちるか誤った宛先へ送られます。そうした endpoint を通る path では、run の最後に block も structure も同じで flavor を持たない segment を置いてください。
+REPLACE の run が index 0 の REPLACE-CSID SID (run の長さが 1 か 1+mK) で終わり、その後ろに経路の service SID か run に入れない segment が来ることもあります。RFC 9800 にはこの形の encoding がなく (Sec.6.4 の rule 2)、そのままの list でも endpoint は次の 128 bit SID の一部を C-SID として写してしまうので処理できません。このとき packer は全 0 の container (`::`) を足し、Vinbero の REPLACE endpoint はこれを「次の SID を丸ごとロードする」と読みます。これは Vinbero の拡張で、ほかの実装の REPLACE-CSID endpoint ではこのパケットは落ちるか誤った宛先へ送られます。そうした endpoint を通る path では、run の最後に表の最後の行に当たる segment を置いてください。そのためには segment metadata の AL を 128-LBL-LNL-FL にする必要があります (たとえば `48/16/16/0` ではなく `0x0065:48/16/16/48`)。
+
+最後の C-SID として詰めた SID には、argument の下位 bit に container の index (K-1 以下) が入って届きます。そのためその SID の node は、RFC 9800 Sec.5.3 が勧めるとおり locator と function の長さ (prefix 長 LBL+LNL+FL) で SID を設置しておく必要があり、/128 の entry には一致しません。Vinbero の local SID のうち argument 長を持つものは、この形で設置されます。metadata の AL が 0 の segment は最後の C-SID として詰めないので、/128 で設置した SID にはこれまでどおり全 0 の container を経て届きます。
 
 ## BGP 統合
 

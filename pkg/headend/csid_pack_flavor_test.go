@@ -2,6 +2,7 @@ package headend
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"slices"
 	"testing"
@@ -213,6 +214,12 @@ func TestPackSegments_ReplaceRunEndsWithPlainSID(t *testing.T) {
 			want: []netip.Addr{tailSID(tailBlock, 0x11110001, 0), container32(0, 0, 0x22220001, 0x11110002)},
 		},
 		{
+			name: "X then an End.DT4",
+			segs: []SegmentSpec{tailReplace(0x11110001),
+				{SID: tailSID(tailBlock, 0x33330001, 0), Structure: tailStruct, Behavior: 0x0013}},
+			want: []netip.Addr{tailSID(tailBlock, 0x11110001, 0), container32(0, 0, 0, 0x33330001)},
+		},
+		{
 			name: "a full container then a plain End opens the next one",
 			segs: []SegmentSpec{tailReplace(0x11110001), tailReplace(0x11110002), tailReplace(0x11110003),
 				tailReplace(0x11110004), tailReplace(0x11110005), plainEnd},
@@ -225,13 +232,13 @@ func TestPackSegments_ReplaceRunEndsWithPlainSID(t *testing.T) {
 	}
 	for _, tc := range cases {
 		for _, transport := range []bool{false, true} {
-			t.Run(tc.name, func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/transport=%v", tc.name, transport), func(t *testing.T) {
 				got, err := PackSegments(tc.segs, PackOptions{ForSRPolicyTransport: transport})
 				if err != nil {
 					t.Fatalf("PackSegments: %v", err)
 				}
 				if !slices.Equal(got.Segments, tc.want) {
-					t.Fatalf("transport=%v: got %v, want %v", transport, got.Segments, tc.want)
+					t.Fatalf("got %v, want %v", got.Segments, tc.want)
 				}
 				if wantReduced := len(tc.want) < len(tc.segs); got.Reduced != wantReduced {
 					t.Errorf("Reduced = %v, want %v", got.Reduced, wantReduced)
@@ -257,6 +264,8 @@ func TestPackSegments_ReplaceRunEndsWithPlainSID(t *testing.T) {
 		{"no structure", SegmentSpec{SID: plainEnd.SID, Behavior: behaviorEnd}, x},
 		{"unset behavior", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct}, x},
 		{"opaque behavior", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct, Behavior: 0xFFFF}, x},
+		{"End.DT2M, which reads its argument", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct, Behavior: 0x0018}, x},
+		{"End.M.GTP4.E, which reads its argument", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct, Behavior: 0x0048}, x},
 		{"a NEXT-CSID flavor", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct, Behavior: behaviorEndNextCSID}, x},
 		{
 			"a structure without the Section 6.1 argument length",
@@ -265,15 +274,17 @@ func TestPackSegments_ReplaceRunEndsWithPlainSID(t *testing.T) {
 		},
 	}
 	for _, tc := range refused {
-		t.Run("not packed: "+tc.name, func(t *testing.T) {
-			got, err := PackSegments([]SegmentSpec{tc.head, tc.next}, PackOptions{})
-			if err != nil {
-				t.Fatalf("PackSegments: %v", err)
-			}
-			if want := zeroTerm(tc.next); !slices.Equal(got.Segments, want) {
-				t.Fatalf("got %v, want %v", got.Segments, want)
-			}
-		})
+		for _, transport := range []bool{false, true} {
+			t.Run(fmt.Sprintf("not packed: %s/transport=%v", tc.name, transport), func(t *testing.T) {
+				got, err := PackSegments([]SegmentSpec{tc.head, tc.next}, PackOptions{ForSRPolicyTransport: transport})
+				if err != nil {
+					t.Fatalf("PackSegments: %v", err)
+				}
+				if want := zeroTerm(tc.next); !slices.Equal(got.Segments, want) {
+					t.Fatalf("got %v, want %v", got.Segments, want)
+				}
+			})
+		}
 	}
 }
 

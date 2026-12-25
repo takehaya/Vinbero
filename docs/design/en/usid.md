@@ -291,14 +291,16 @@ An SR Policy's transport list is packed into C-SID containers (`pkg/headend/csid
 
 | Segment | Packed as |
 |---|---|
-| NEXT-CSID codepoint, F3216 / F4816 / F3232 layout, AL 0 or 128-LBL-LNL-FL | uSIDs; consecutive ones with the same block and node length share containers |
+| NEXT-CSID codepoint, F3216 / F4816 / F3232 layout, AL 0 or 128-LBL-LNL-FL | uSIDs; consecutive ones with the same block and node length share containers, up to and including an End.LBS or End.XLBS |
 | Behavior 0 (unset), F3216 / F4816 / F3232 layout, AL 0 | the same |
 | NEXT-C-SID segment that cannot be split (a zero node or function, bits beyond the function such as a container packed already) | as it is |
-| REPLACE-CSID codepoint | the first SID in full, the following ones with the same block and C-SID length into packed containers from position K-1 down |
-| Segment without a C-SID flavor right after a REPLACE run, with the first SID's block and structure, a structure valid for compression (Sec.6.1) and a zero argument | the last C-SID of the run (Sec.4.2) |
+| REPLACE-CSID codepoint | the first SID in full, the following ones with the same block and C-SID length into packed containers from position K-1 down, up to and including an End.LBS or End.XLBS |
+| Segment right after a REPLACE run whose behavior ignores the argument (End, End.X, End.T and their PSP / USP / USD flavors, End.B6.Encaps(.Red), End.DX6 / DX4 / DT6 / DT4 / DT46 / DX2 / DX2V / DT2U), with the first SID's block and structure, a structure valid for compression (Sec.6.1, so AL = 128-LBL-LNL-FL for both) and a zero argument | the last C-SID of the run (Sec.4.2) |
 | Anything else (no metadata, a classic behavior, another layout) | as it is |
 
-A REPLACE run can also end with a REPLACE-CSID SID at index 0 (a run of 1 or 1+mK SIDs) before the route's service SID or before a segment that cannot join the run. RFC 9800 has no encoding for that (Sec.6.4 rule 2), and the list as it is cannot be processed either, because the endpoint would copy a C-SID out of the next full SID. The packer then appends an all-zero container (`::`), which Vinbero's REPLACE endpoints read as "load the next full SID". This is a Vinbero extension: a REPLACE-CSID endpoint of another implementation drops or misroutes such a packet. A path through such endpoints needs a segment without the flavor, of the same block and structure, at the end of the run.
+A REPLACE run can also end with a REPLACE-CSID SID at index 0 (a run of 1 or 1+mK SIDs) before the route's service SID or before a segment that cannot join the run. RFC 9800 has no encoding for that (Sec.6.4 rule 2), and the list as it is cannot be processed either, because the endpoint would copy a C-SID out of the next full SID. The packer then appends an all-zero container (`::`), which Vinbero's REPLACE endpoints read as "load the next full SID". This is a Vinbero extension: a REPLACE-CSID endpoint of another implementation drops or misroutes such a packet. A path through such endpoints needs the last row of the table at the end of the run, which in turn needs segment metadata with AL = 128-LBL-LNL-FL (for example `0x0065:48/16/16/48`, not `48/16/16/0`).
+
+A SID packed as the last C-SID arrives with the container index (K-1 or lower) in the low bits of its argument. Its node must therefore install it for its locator and function (prefix length LBL+LNL+FL), as RFC 9800 Sec.5.3 recommends; an entry at /128 does not match. Vinbero's local SIDs with an argument length are installed that way. A segment whose metadata states AL 0 is never packed as a last C-SID, so a SID installed at /128 is reached through the all-zero container as before.
 
 ## BGP integration
 

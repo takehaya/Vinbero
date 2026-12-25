@@ -58,9 +58,10 @@ type PackedSegments struct {
 //   - Consecutive REPLACE-C-SID SIDs sharing (block, LBL, LNL+FL) emit the
 //     first SID verbatim and pack subsequent C-SIDs from position K-1 downward
 //     to position 0. A SID without the flavor that follows the run is packed
-//     as its last C-SID when it shares the first SID's block and structure,
-//     the structure is valid for compression (Section 6.1) and its argument
-//     is zero (ComCheck of Section 6.2).
+//     as its last C-SID when its behavior ignores the argument, it shares
+//     the first SID's block and structure, the structure is valid for
+//     compression (Section 6.1) and its argument is zero (ComCheck of
+//     Section 6.2).
 //   - When a REPLACE-C-SID run ends with a REPLACE-C-SID SID at idx == 0
 //     (R == 1 or (R-1)%K == 0) and another 128-bit SID follows, RFC 9800 has
 //     no encoding (Section 6.4 rule 2) and the list as it is cannot be
@@ -310,19 +311,14 @@ func sameReplaceCSIDRun(spec SegmentSpec, blockBytes, csidBytes int, block []byt
 // replaceRunTail reports whether spec, the SID right after a REPLACE-C-SID
 // run started by first, ends the run as its last C-SID (RFC 9800 Section
 // 6.2, S06-S14, and Section 4.2: the last C-SID need not have the flavor).
-// It must be a classic SID with a behavior the source knows, share first's
+// Its behavior must be one that ignores the argument, into which the
+// endpoint before it writes the container index; it must share first's
 // block and structure, have a structure valid for compression (Section 6.1,
-// so its node matches it with any argument) and a zero argument. A
-// NEXT-C-SID SID is left out: the index the endpoint writes into the
-// argument would read as further uSIDs.
+// so its node matches it with any argument, Section 5.3) and a zero
+// argument.
 func replaceRunTail(first, spec SegmentSpec, blockBytes, csidBytes int) ([16]byte, bool) {
 	var raw [16]byte
-	switch spec.Behavior {
-	case 0, behaviorRFC8754SID, behaviorOpaque:
-		return raw, false
-	}
-	if bgp.IsNextCSIDBehavior(spec.Behavior) || packClass(spec) != bgp.SIDClassClassic ||
-		spec.Structure != first.Structure ||
+	if !ignoresArgument(spec.Behavior) || spec.Structure != first.Structure ||
 		!first.Structure.ValidForCompression() || validatePackSID(0, spec.SID) != nil {
 		return raw, false
 	}
@@ -336,12 +332,17 @@ func replaceRunTail(first, spec SegmentSpec, blockBytes, csidBytes int) ([16]byt
 	return raw, true
 }
 
-// RFC 8986 Section 10.2 endpoint behavior codepoints that name no SRv6
-// endpoint behavior the source can reason about.
-const (
-	behaviorRFC8754SID uint16 = 0x7FFF // the SID defined in RFC 8754
-	behaviorOpaque     uint16 = 0xFFFF
-)
+// ignoresArgument reports whether code is an RFC 8986 endpoint behavior
+// without a C-SID flavor that does not read the argument of its SID: End,
+// End.X and End.T with their PSP/USP/USD flavors, End.B6.Encaps,
+// End.B6.Encaps.Red, End.DX6, End.DX4, End.DT6, End.DT4, End.DT46, End.DX2,
+// End.DX2V and End.DT2U. End.DT2M (Arg.FE2), End.BM, the GTP and other
+// behaviors with arguments, the unset, opaque and C-SID codepoints are left
+// out.
+func ignoresArgument(code uint16) bool {
+	return (code >= 0x0001 && code <= 0x000C) || code == 0x000E ||
+		(code >= 0x0010 && code <= 0x0017) || (code >= 0x001B && code <= 0x0027)
+}
 
 func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, out *[]netip.Addr) (int, bool, error) {
 	blockBytes, csidBytes, firstRaw, err := validateReplaceCSIDSpec(start, segs[start])
