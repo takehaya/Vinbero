@@ -181,7 +181,8 @@ Delivery runs in a worker goroutine per plugin. The demux handler runs in the BG
 watch goroutine, whose contract is that it must not block. A single plugin using its
 whole call budget would stall every consumer, the built-in applier included, so the
 handler enqueues and returns. Whatever overflows the queue is dropped and counted.
-`Manager.DroppedEvents` shows the count.
+`Manager.DroppedEvents` shows the count. A LOCAL_SID notice the queue refuses is not
+counted: the host sends it again before the next batch.
 
 A drop leaves a hole in the plugin's view. For a consumer that declares a desired set
 this is worse than delay: its next declaration prunes what it cannot see. So a drop is

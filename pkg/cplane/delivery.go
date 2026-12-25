@@ -242,9 +242,7 @@ func (w *worker) submitDelivery(next delivery) bool {
 		}
 		// Too far behind to hold any more. Drop, and owe another
 		// snapshot: the view this one is building is already stale.
-		w.dropped++
-		w.processed++
-		w.oweRouteLocked(next)
+		w.dropLocked(next)
 		if next.live {
 			w.holdOverflowed = true
 		}
@@ -256,15 +254,13 @@ func (w *worker) submitDelivery(next delivery) bool {
 		w.mu.Unlock()
 		return true
 	default:
-		w.dropped++
-		w.processed++ // it will never be delivered; do not wait for it
-		w.oweRouteLocked(next)
+		counted := w.dropLocked(next)
 		dropped := w.dropped
 		w.mu.Unlock()
 		// Logged at intervals rather than per drop: a plugin that has
 		// fallen behind drops continuously, and a line each would bury
 		// everything else in the log.
-		if dropped == 1 || dropped%1000 == 0 {
+		if counted && (dropped == 1 || dropped%1000 == 0) {
 			w.logger.Warn("dropping events for a plugin that cannot keep up",
 				zap.String("plugin", w.name),
 				zap.Uint64("dropped_total", dropped))
@@ -734,13 +730,20 @@ func (w *worker) owe() {
 	w.oweLocked()
 }
 
-// oweRouteLocked owes a snapshot for a dropped delivery, unless its sender
-// sends it again itself (it has lost set: a LOCAL_SID notice, which the
-// rib's replay would not repeat anyway).
-func (w *worker) oweRouteLocked(d delivery) {
-	if d.lost == nil {
-		w.oweLocked()
+// dropLocked accounts for a delivery that will never run. A delivery its
+// sender sends again itself (it has lost set: a LOCAL_SID notice, which the
+// rib's replay would not repeat anyway) is neither counted as a dropped
+// event nor owes a snapshot: it is retried before each batch, and counting
+// each refusal would add one drop per batch while the hold stays full. It
+// reports whether the drop was counted. The caller holds w.mu.
+func (w *worker) dropLocked(d delivery) bool {
+	w.processed++ // it will never be delivered; do not wait for it
+	if d.lost != nil {
+		return false
 	}
+	w.dropped++
+	w.oweLocked()
+	return true
 }
 
 func (w *worker) oweLocked() {
@@ -815,9 +818,7 @@ func (w *worker) endSnapshot() {
 				unrun = append(unrun, next)
 			}
 		default:
-			w.dropped++
-			w.processed++
-			w.oweRouteLocked(next)
+			w.dropLocked(next)
 			if next.live {
 				w.holdOverflowed = true
 			}

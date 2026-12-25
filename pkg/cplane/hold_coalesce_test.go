@@ -147,3 +147,43 @@ func TestHeldEventsReplacedByTheirPathAreNotAnInputLoss(t *testing.T) {
 		t.Fatalf("after the replay: ready %v, fault %q, dropped %d", st.InputReady, st.InputFault, st.DroppedEvents)
 	}
 }
+
+// A LOCAL_SID notice the full hold refuses is sent again by its sender
+// before each batch, so a refusal is neither a dropped event nor owes a
+// replay: the stats would otherwise grow by one per batch while the hold
+// stays full.
+func TestRefusedNoticeIsNoDrop(t *testing.T) {
+	w := newWorker("notice", zap.NewNop(),
+		func(context.Context, []byte) ([]byte, error) { return nil, nil },
+		func(error) {}, func(*v1.PluginEventStatus) {}, nil, 0, nil)
+	defer w.close()
+	epoch := w.beginSnapshot()
+	for i := 0; i < deliveryQueueDepth; i++ {
+		if !w.submitLiveRoute(liveRouteBatch(t, fmt.Sprintf("10.3.%d.0/24", i), 0, i+1)) {
+			t.Fatalf("route %d was refused by the hold", i)
+		}
+	}
+	notice := &v1.PluginEventBatch{Events: []*v1.PluginEvent{{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_LOCAL_SID}}}
+	for i := 0; i < 3; i++ {
+		lost := false
+		if w.submitNotice(notice, func() {}, func() { lost = true }) {
+			t.Fatal("the full hold accepted a notice")
+		}
+		if lost {
+			t.Fatal("a refused notice reported lost: its sender already knows")
+		}
+	}
+	if n := w.droppedCount(); n != 0 {
+		t.Fatalf("refused notices counted %d dropped events", n)
+	}
+	if !w.snapshotCurrent(epoch) {
+		t.Fatal("a refused notice made the replay stale")
+	}
+	if w.submitLiveRoute(liveRouteBatch(t, "10.4.0.0/24", 0, deliveryQueueDepth+1)) {
+		t.Fatal("the full hold accepted a route of a new path")
+	}
+	if n := w.droppedCount(); n != 1 {
+		t.Fatalf("a dropped route counted %d dropped events, want 1", n)
+	}
+	w.endSnapshot()
+}

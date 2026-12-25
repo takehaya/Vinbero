@@ -173,7 +173,7 @@ demux が引き受ける規則は 2 つです。
 watch goroutine で走り、そこは block してはいけない契約です。call budget
 いっぱい使う plugin が 1 つあると built-in applier を含む全 consumer が
 止まるので、handler は queue に積んで返ります。queue が溢れた分は drop
-して数えます。`Manager.DroppedEvents` で確認できます。
+して数えます。`Manager.DroppedEvents` で確認できます。queue が受け付けなかった LOCAL_SID の通知は数えません。host が次の配送の前に送り直します。
 
 drop は plugin の view に穴を空けます。desired set を宣言する consumer に
 とってこれは遅延より悪く、次の宣言が見えていない状態を prune します。
