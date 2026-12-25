@@ -377,26 +377,28 @@ sequenceDiagram
 
     Note over Op,V: Basic End.X
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
-    V-->>V: parse nexthop → write aux map (nexthop variant)<br/>→ write sid_function_map (aux_index!=0)
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
+    V-->>V: parse nexthop → eth0 to its ifindex (2)<br/>→ write aux map (nexthop variant, nexthop + oif)<br/>→ write sid_function_map (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: End.X with a flavor (PSP: Penultimate Segment Pop)
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
     V-->>V: set the flavor flag → write BPF map
     V-->>Op: Created
 
     Note over Op,V: Check
 
     Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1",<br/>flavor: NONE}
+    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: NONE}
 ```
 
 Flavors:
 - PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet
 - USP (Ultimate Segment Pop): removes the SRH at SL=0 and leaves the next header to the kernel
 - USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header
+
+A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop names its interface, with a zone (`fe80::1%eth0`, or `%2` by ifindex) or with `oif`, and every packet to it is handed to tc, which sends it with `bpf_redirect_neigh` ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)). Get and List report it as `nexthop` without the zone and `oif` with the ifindex. uA and End.X(REP) take the nexthop the same way; they refuse a link-local nexthop without an interface and a multicast or loopback nexthop. End.X accepts these with a warning in the log; its packets follow the DA's route, except that the USD flavor drops those at the last segment. A zone on a global nexthop is refused.
 
 ---
 

@@ -107,13 +107,15 @@ neighbour が未解決のパケットを XDP_PASS で kernel に渡しても、a
 
 tc へ渡すパケットは、redirect するパケットと同じ処理を済ませています。uA と End.X(REP) は DA を進めて hop limit を 1 減らし、USD は decap して内側のパケットの hop limit (IPv4 では TTL) を 1 減らします。`bpf_redirect_neigh` は kernel の転送経路を通らないので、hop limit はそれ以上減りません。
 
+link-local の nexthop (`fe80::/10`) は、`bpf_fib_lookup` が引けません。kernel は link-local の宛先に必ず `BPF_FIB_LKUP_RET_NOT_FWDED` を返すからです。そこで link-local の nexthop には出口の interface を指定します。`nexthop: "fe80::1%eth0"` のように zone で書くか、`oif` にその ifindex を書きます (両方書くときは同じ interface を指します)。作成の時点で interface が実在することを確かめ、その ifindex を aux に nexthop と並べて置きます。この adjacency へのパケットは、End.X、uA、End.X(REP)、それぞれの USD のどれでも lookup を引かず、毎回その interface と nexthop を付けて tc へ渡します。`bpf_redirect_neigh` が neighbour を解決して送るので、Linux の seg6local で `nh6 fe80::1 oif eth0` を指定した End.X と同じ adjacency に届きます。パケットごとに kernel の skb を作って tc を通るので、XDP の redirect より重い経路です。後で interface を消すと、tc はそのパケットを送れずに捨てます。XDP に metadata の場所を与えない driver では、neighbour の未解決のときのように最初のパケットだけでなく、このパケットをすべて drop します (`ADJ_META_FAIL`)。uA と End.X(REP) は、interface の無い link-local の nexthop と、multicast と loopback の nexthop を作成の時点で拒否します。どれも lookup が答えず、転送するパケットをすべて drop するからです。End.X はこれらを従来どおり受け付け、警告を log に残します。次の段落の classic End.X の扱いで、パケットは DA の経路で届くからです。USD flavor が最後の segment でそれを drop するのは従来どおりです。global の nexthop に付けた `oif` は、従来どおり使いません。
+
 classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱いが違います。nexthop を引けなかったパケットは、neighbour が未解決の場合も含めて hop limit を戻して kernel へ渡します。drop するのは blackhole、unreachable、prohibit の経路だけです。kernel は DA (次の segment) で経路を引くので、DA に経路があればパケットは adjacency ではなく DA の経路で届き、無ければ ICMPv6 unreachable が返ります。adjacency の neighbour は解決されません。Linux の seg6local の End.X は adjacency へ送るか drop するので、ここは Linux と違う既知の制約です。DA の経路で届いている通信を止めないために、この扱いを残しています。
 
-`vinbero stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。classic End.X のパケットは数えません。
+`vinbero stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。classic End.X のパケットは、link-local の adjacency へ送るものだけを数えます。
 
 | カウンタ | 意味 |
 |---|---|
-| `ADJ_HANDED` | adjacency の neighbour が未解決で、lookup の答えを付けて tc へ渡した |
+| `ADJ_HANDED` | adjacency の neighbour が未解決で、lookup の答えを付けて tc へ渡した。link-local の adjacency では、出口の interface と nexthop を付けて毎回渡す |
 | `ADJ_DROP` | neighbour の未解決以外の理由で adjacency を引けず、drop した |
 | `ADJ_META_FAIL` | adjacency の neighbour が未解決だが、driver が metadata を書かせず drop した |
 | `ADJ_TC_NEIGH` | tc が adjacency の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |

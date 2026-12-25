@@ -108,7 +108,7 @@ static __always_inline int endpoint_nosrh_usd(struct xdp_md *ctx,
 // resolved interface. An unresolved neighbour hands the exposed packet to
 // tc; any other unresolved result drops it before the decap.
 static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
-                                               void *nexthop,
+                                               const struct sid_aux_entry *adj_aux,
                                                __u8 nh, __u16 l3_off)
 {
     void *data = (void *)(long)ctx->data;
@@ -139,7 +139,7 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
     }
 
     struct bpf_fib_lookup adj = {};
-    int r = endpoint_resolve_adjacency(ctx, eth, inner_src6, nexthop, &adj);
+    int r = endpoint_resolve_adjacency(ctx, eth, inner_src6, adj_aux, &adj);
     if (r == ADJ_UNUSABLE)
         return XDP_DROP;
 
@@ -201,7 +201,7 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
         if (tctx->sid_entry.flavor == SRV6_LOCAL_FLAVOR_USD &&
             (tctx->inner_proto == IPPROTO_IPIP ||
              tctx->inner_proto == IPPROTO_IPV6))
-            TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux->nexthop.nexthop,
+            TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux,
                                                     tctx->inner_proto, l3_off));
         TAILCALL_RETURN(ctx,XDP_PASS);
     }
@@ -595,7 +595,7 @@ static __always_inline int end_replace_tailcall(struct xdp_md *ctx, int is_endx)
 
     if (action == USID_RET_USD_NOSRH) {
         if (is_endx)
-            return nosrh_decap_and_adj(ctx, aux->usid.nexthop,
+            return nosrh_decap_and_adj(ctx, aux,
                                        tctx->inner_proto, l3_off);
         return nosrh_decap_and_fib(ctx, aux, tctx->inner_proto, l3_off);
     }
@@ -632,7 +632,7 @@ int tailcall_endpoint_end_ua(struct xdp_md *ctx)
     // USD on a bare uA SID with no SRH: decap and forward the exposed
     // packet over the adjacency.
     if (action == USID_RET_USD_NOSRH)
-        TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux->usid.nexthop,
+        TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux,
                                                 tctx->inner_proto, l3_off));
     TAILCALL_RETURN(ctx,action);
 }

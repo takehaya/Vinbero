@@ -377,26 +377,28 @@ sequenceDiagram
 
     Note over Op,V: 基本的な End.X
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
-    V-->>V: nexthop パース → aux map (nexthop variant) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
+    V-->>V: nexthop パース → eth0 を ifindex (2) に解決<br/>→ aux map (nexthop variant、nexthop と oif) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: Flavor付き End.X（PSP: Penultimate Segment Pop）
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
     V-->>V: flavor フラグ設定 → BPF map書き込み
     V-->>Op: Created
 
     Note over Op,V: 確認
 
     Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1",<br/>flavor: NONE}
+    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: NONE}
 ```
 
 **Flavor一覧:**
 - PSP (Penultimate Segment Pop): SL=1の時にSRHを除去して転送
 - USP (Ultimate Segment Pop): SL=0の時にSRHを除去し、次のヘッダの処理をkernelに任せる
 - USD (Ultimate Segment Decapsulation): SL=0の時に外部ヘッダごと除去
+
+global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone (`fe80::1%eth0`、ifindex なら `%2`) か `oif` で指定し、そこへのパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります ([adjacency への転送](forwarding_model.md#adjacency-への転送))。Get と List は、zone を外した `nexthop` と ifindex の `oif` を返します。uA と End.X(REP) も nexthop を同じように受け取り、interface の無い link-local の nexthop と、multicast と loopback の nexthop を拒否します。End.X はこれらを受け付けて警告を log に残します。パケットは DA の経路で届きますが、USD flavor は最後の segment でそれを drop します。global の nexthop に付けた zone は拒否します。
 
 ---
 

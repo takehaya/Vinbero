@@ -371,10 +371,15 @@ static __always_inline int sid_entry_is_held(const struct sid_function_entry *e)
 // as it stays within the cap.
 struct sid_aux_entry {
     union {
-        // End.X, End.DX2: nexthop address (DX2 stores OIF in first 4 bytes)
+        // End.X, End.DX2: nexthop address (DX2 stores OIF in first 4 bytes).
+        // oif is the egress device of a link-local End.X nexthop, 0 for a
+        // nexthop the FIB resolves; it sits at the offset of usid.oif so
+        // uA's classic End.X fall-through reads either view (SID_AUX_ADJ_OIF_OFF).
         struct {
             __u8 nexthop[IPV6_ADDR_LEN];
-        } nexthop;                                         // 16 bytes
+            __u8 _pad[24];
+            __u32 oif;
+        } nexthop;                                         // 44 bytes
 
         // End.DT2: L2 bridge domain parameters
         struct {
@@ -482,7 +487,8 @@ struct sid_aux_entry {
             __u8 target_block[IPV6_ADDR_LEN];
             __u8 target_block_len_bytes;
             __u8 _pad2[3];
-        } usid;                                            // 40 bytes
+            __u32 oif;  // uA, End.X(REP): egress of a link-local nexthop, as nexthop.oif
+        } usid;                                            // 44 bytes
 
         // Plugin-defined raw payload. Sized larger than every behavior
         // variant so it is the union's layout anchor (pins the union size).
@@ -499,6 +505,15 @@ _Static_assert(sizeof(struct headend_entry) <= SID_AUX_PLUGIN_RAW_MAX,
 // The union size is plugin ABI: adding a variant must not grow it.
 _Static_assert(sizeof(struct sid_aux_entry) == SID_AUX_PLUGIN_RAW_MAX,
                "sid_aux_entry union must stay pinned at the plugin_raw size");
+// An End.X-family adjacency is its nexthop at offset 0 and its egress at
+// this offset, in the nexthop view (End.X) and the usid view (uA,
+// End.X(REP)) alike: the adjacency helpers read it through the nexthop
+// view whichever behaviour wrote it. Mirrored on the Go side as
+// bpf.SidAuxAdjOifOffset.
+#define SID_AUX_ADJ_OIF_OFF 40
+_Static_assert(__builtin_offsetof(struct sid_aux_entry, nexthop.oif) == SID_AUX_ADJ_OIF_OFF &&
+               __builtin_offsetof(struct sid_aux_entry, usid.oif) == SID_AUX_ADJ_OIF_OFF,
+               "an adjacency's oif must sit at the same offset in the nexthop and usid views");
 
 // Key for FDB map: Bridge Domain ID + MAC address
 struct fdb_key {

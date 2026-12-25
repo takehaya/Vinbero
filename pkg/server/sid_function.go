@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -764,15 +765,95 @@ func parseTargetBlock(raw string, base v1.Srv6LocalAction, sidFunc *v1.SidFuncti
 	return tgt, m, nil
 }
 
-// parseIPv6Nexthop validates a nexthop that feeds an AF_INET6
-// bpf_fib_lookup, as parseIPv6Address does, so a create-time error never
-// becomes a per-packet NO_NEIGH failure.
-func parseIPv6Nexthop(who, raw string) ([16]uint8, error) {
-	nh, err := parseIPv6Address(who, raw)
-	if err != nil {
-		return nh, fmt.Errorf("%s requires an IPv6 nexthop, got %q", who, raw)
+// adjacency is the nexthop of End.X, uA or End.X(REP) as the data plane
+// keeps it: the address and, for a link-local one, the ifindex of the
+// device it is reached on (sid_aux_entry nexthop.oif and usid.oif).
+// bpf_fib_lookup never answers for a link-local address, so the data plane
+// hands each packet for such an adjacency to tc, which sends it there with
+// bpf_redirect_neigh.
+type adjacency struct {
+	nexthop [16]uint8
+	oif     uint32
+	// unusable marks an address the data plane never forwards to:
+	// bpf_fib_lookup answers NOT_FWDED for a link-local address, which has
+	// no device here, and for a multicast or loopback one.
+	unusable bool
+}
+
+// parseAdjacency parses the nexthop of End.X, uA or End.X(REP), as
+// parseIPv6Address does, except that a link-local nexthop names its device:
+// with a zone (fe80::1%eth0, or %2 by ifindex), with oif, or with both
+// naming the same device, which must exist. A zone on any other address is
+// refused; oif with any other address is ignored, as it always was.
+func parseAdjacency(who, raw string, oif uint32) (adjacency, error) {
+	a, err := netip.ParseAddr(raw)
+	if err != nil || !a.Is6() || a.Is4In6() || a.WithZone("").IsUnspecified() {
+		return adjacency{}, fmt.Errorf("%s requires an IPv6 nexthop, got %q", who, raw)
 	}
-	return nh, nil
+	zone := a.Zone()
+	a = a.WithZone("")
+	adj := adjacency{nexthop: a.As16()}
+	if !a.IsLinkLocalUnicast() {
+		if zone != "" {
+			return adjacency{}, fmt.Errorf("%s nexthop %q: only a link-local nexthop names its interface", who, raw)
+		}
+		adj.unusable = a.IsMulticast() || a.IsLoopback()
+		return adj, nil
+	}
+	if zone == "" && oif == 0 {
+		adj.unusable = true
+		return adj, nil
+	}
+	adj.oif, err = adjacencyDevice(zone, oif)
+	if err != nil {
+		return adjacency{}, fmt.Errorf("%s nexthop %q: %w", who, raw, err)
+	}
+	return adj, nil
+}
+
+// adjacencyDevice resolves the device of a link-local nexthop from its zone
+// (a device name or an ifindex) and oif.
+func adjacencyDevice(zone string, oif uint32) (uint32, error) {
+	idx := oif
+	if zone != "" {
+		z, err := zoneIfindex(zone)
+		if err != nil {
+			return 0, err
+		}
+		if oif != 0 && oif != z {
+			return 0, fmt.Errorf("the zone names ifindex %d, oif %d", z, oif)
+		}
+		idx = z
+	}
+	if _, err := net.InterfaceByIndex(int(idx)); err != nil {
+		return 0, fmt.Errorf("no interface has ifindex %d", idx)
+	}
+	return idx, nil
+}
+
+// zoneIfindex reads a zone as Go's net package does: a device name, or
+// else an ifindex.
+func zoneIfindex(zone string) (uint32, error) {
+	if iface, err := net.InterfaceByName(zone); err == nil {
+		return uint32(iface.Index), nil
+	}
+	if n, err := strconv.ParseUint(zone, 10, 32); err == nil {
+		return uint32(n), nil
+	}
+	return 0, fmt.Errorf("no interface is named %q", zone)
+}
+
+// parseUsableAdjacency is parseAdjacency for uA and End.X(REP), which drop
+// every forwarded packet whose adjacency the data plane cannot use.
+func parseUsableAdjacency(who, raw string, oif uint32) (adjacency, error) {
+	adj, err := parseAdjacency(who, raw, oif)
+	if err != nil || !adj.unusable {
+		return adj, err
+	}
+	if netip.AddrFrom16(adj.nexthop).IsLinkLocalUnicast() {
+		return adjacency{}, fmt.Errorf("%s nexthop %q is link-local: name its interface (%s%%eth0, or oif)", who, raw, raw)
+	}
+	return adjacency{}, fmt.Errorf("%s nexthop %q is a multicast or loopback address, which is never forwarded to", who, raw)
 }
 
 // parseIPv6Address parses an address the data plane writes into a packet
@@ -1362,14 +1443,14 @@ func checkUsidPrefixBits(isUA bool, gotBits int, format locator.CSIDFormat) erro
 	return nil
 }
 
-func resolveUsidNexthop(action v1.Srv6LocalAction, raw string) ([16]uint8, error) {
+func resolveUsidNexthop(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (adjacency, error) {
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
-		return parseIPv6Nexthop("uA", raw)
+		return parseUsableAdjacency("uA", sidFunc.Nexthop, sidFunc.Oif)
 	}
-	if raw != "" {
-		return [16]uint8{}, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
+	if sidFunc.Nexthop != "" {
+		return adjacency{}, fmt.Errorf("uN/uT do not take a nexthop (use uA)")
 	}
-	return [16]uint8{}, nil
+	return adjacency{}, nil
 }
 
 func validateUsidVrfScope(action v1.Srv6LocalAction, vrfName string) error {
@@ -1393,7 +1474,7 @@ func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex
 	if err := validateUsidTriggerPrefix(action, sidFunc.TriggerPrefix, format); err != nil {
 		return nil, err
 	}
-	nexthop, err := resolveUsidNexthop(action, sidFunc.Nexthop)
+	adj, err := resolveUsidNexthop(action, sidFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -1405,7 +1486,8 @@ func buildUsidAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex
 			bpf.NewSidAuxUsidVrfWithCSID(vrfIfindex, format.BlockLenBytes(), format.CSIDLenBytes()),
 		), nil
 	}
-	return bpf.NewSidAuxUsidWithCSID(nexthop, format.BlockLenBytes(), format.CSIDLenBytes()), nil
+	return bpf.SidAuxSetAdjacencyOif(
+		bpf.NewSidAuxUsidWithCSID(adj.nexthop, format.BlockLenBytes(), format.CSIDLenBytes()), adj.oif), nil
 }
 
 func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfindex uint32) (*bpf.SidAuxEntry, uint8, error) {
@@ -1420,7 +1502,7 @@ func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfin
 	if err := validateReplaceTriggerPrefix(sidFunc.TriggerPrefix, blockLen, csidLen); err != nil {
 		return nil, 0, err
 	}
-	nexthop, err := resolveReplaceNexthop(action, sidFunc.Nexthop)
+	adj, err := resolveReplaceNexthop(action, sidFunc)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1428,7 +1510,8 @@ func buildReplaceAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction, vrfIfin
 		return bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxReplaceVrf(vrfIfindex, uint8(blockLen/8), uint8(csidLen/8))),
 			uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE), nil
 	}
-	return bpf.NewSidAuxReplace(nexthop, uint8(blockLen/8), uint8(csidLen/8)), uint8(action), nil
+	return bpf.SidAuxSetAdjacencyOif(bpf.NewSidAuxReplace(adj.nexthop, uint8(blockLen/8), uint8(csidLen/8)), adj.oif),
+		uint8(action), nil
 }
 
 // validateReplaceVrfScope checks which REPLACE behaviors may name a VRF and,
@@ -1490,14 +1573,14 @@ func validateReplaceTriggerPrefix(triggerPrefix string, blockLen, csidLen uint32
 
 // resolveReplaceNexthop parses the nexthop for END_X_REPLACE and rejects one on
 // the other REPLACE behaviors.
-func resolveReplaceNexthop(action v1.Srv6LocalAction, raw string) ([16]uint8, error) {
+func resolveReplaceNexthop(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (adjacency, error) {
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE {
-		return parseIPv6Nexthop("END_X_REPLACE", raw)
+		return parseUsableAdjacency("END_X_REPLACE", sidFunc.Nexthop, sidFunc.Oif)
 	}
-	if raw != "" {
-		return [16]uint8{}, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
+	if sidFunc.Nexthop != "" {
+		return adjacency{}, fmt.Errorf("END_REPLACE / END_T_REPLACE do not take a nexthop (use END_X_REPLACE)")
 	}
-	return [16]uint8{}, nil
+	return adjacency{}, nil
 }
 
 func buildGtp4eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
@@ -1562,6 +1645,24 @@ func markIfVrfDevice(aux *bpf.SidAuxEntry, name string, ifindex uint32) (*bpf.Si
 	return aux, nil
 }
 
+// buildEndXAux builds End.X's adjacency. One the data plane never forwards
+// to stays accepted, as it was: End.X hands its packets to the kernel, which
+// routes them by the destination address instead of via the nexthop, and
+// only USD at the last segment drops them.
+func (s *SidFunctionServer) buildEndXAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	adj, err := parseAdjacency("END_X", sidFunc.Nexthop, sidFunc.Oif)
+	if err != nil {
+		return nil, err
+	}
+	if adj.unusable {
+		s.logger.Warn("End.X nexthop is never forwarded to: its packets go to the kernel, which routes them by "+
+			"the destination address, not via the nexthop; a link-local nexthop needs its interface "+
+			"(fe80::1%eth0, or oif)",
+			zap.String("sid", sidFunc.TriggerPrefix), zap.String("nexthop", sidFunc.Nexthop))
+	}
+	return bpf.SidAuxSetAdjacencyOif(bpf.NewSidAuxNexthop(adj.nexthop), adj.oif), nil
+}
+
 func (s *SidFunctionServer) buildActionAux(
 	action v1.Srv6LocalAction,
 	sidFunc *v1.SidFunction,
@@ -1577,11 +1678,7 @@ func (s *SidFunctionServer) buildActionAux(
 			return markIfVrfDevice(bpf.NewSidAuxL3Vrf(vrfIfindex), sidFunc.VrfName, vrfIfindex)
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
-		nexthop, err := parseIPv6Nexthop("END_X", sidFunc.Nexthop)
-		if err != nil {
-			return nil, err
-		}
-		return bpf.NewSidAuxNexthop(nexthop), nil
+		return s.buildEndXAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT:
@@ -2093,6 +2190,7 @@ func populateUsidProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bpf.S
 	sf.CsidLen = &csidLen
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA {
 		sf.Nexthop = bpf.FormatIPv6(nexthop)
+		sf.Oif = bpf.SidAuxAdjacencyOif(aux)
 	}
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT {
 		sf.VrfName = sidDeviceName(bpf.SidAuxL3VrfData(aux))
@@ -2110,6 +2208,7 @@ func populateReplaceProto(sf *v1.SidFunction, action v1.Srv6LocalAction, aux *bp
 	sf.CsidLen = &csidLen
 	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE {
 		sf.Nexthop = bpf.FormatIPv6(nexthop)
+		sf.Oif = bpf.SidAuxAdjacencyOif(aux)
 	} else if vrfIfindex := bpf.SidAuxL3VrfData(aux); vrfIfindex != 0 {
 		sf.Action = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE
 		sf.VrfName = sidDeviceName(vrfIfindex)
@@ -2180,6 +2279,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		sf.VrfName = sidDeviceName(bpf.SidAuxL3VrfData(aux))
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X:
 		sf.Nexthop = bpf.FormatIPv6(aux.Nexthop.Nexthop)
+		sf.Oif = bpf.SidAuxAdjacencyOif(aux)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT:

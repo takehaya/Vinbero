@@ -9,9 +9,11 @@
 // XDP program to the tc ingress program of the same port. Two lookups use it
 // (the kind byte says which, for the counters): the inner lookup after a
 // decap into a VRF, described below, and the lookup of a configured
-// adjacency (uA, End.X(REP), End.X-family USD), which the kernel would not
-// repeat either: given the packet, it routes by the destination address, not
-// via the adjacency (endpoint/srv6_endpoint_core.h, endpoint_adj_hand_over).
+// adjacency (uA, End.X(REP), End.X-family USD, and End.X too when the
+// adjacency is link-local, which bpf_fib_lookup never resolves), which the
+// kernel would not repeat either: given the packet, it routes by the
+// destination address, not via the adjacency
+// (endpoint/srv6_endpoint_core.h, endpoint_adj_hand_over).
 //
 // After End.DT4/DT6/DT46 (or a plugin's L3 decap) looked the inner packet up
 // in a VRF and the lookup answered BPF_FIB_LKUP_RET_NO_NEIGH, the XDP program

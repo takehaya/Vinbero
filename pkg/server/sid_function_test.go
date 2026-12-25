@@ -813,9 +813,9 @@ func TestProtoToEntry_Replace(t *testing.T) {
 		{"End(REP) rejects oversized geometry", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222:3333:4444:0/128", UsidBlockLen: u32(96)}, "byte-aligned, block + csid_len <= 120"},
 		{"End(REP) rejects nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), Nexthop: "fe80::1"}, "do not take a nexthop"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), Nexthop: "fc00:23::1"}, "do not take a nexthop"},
 		{"End.X(REP) with nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), Nexthop: "fe80::1"}, ""},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), Nexthop: "fc00:23::1"}, ""},
 		{"End.X(REP) missing nexthop", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48)}, "requires an IPv6 nexthop"},
 		{"csid_len on wrong action", &v1.SidFunction{
@@ -827,7 +827,7 @@ func TestProtoToEntry_Replace(t *testing.T) {
 		{"End.T(REP) rejects a non-VRF device", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), VrfName: "lo"}, "not a vrf"},
 		{"End.T(REP) rejects nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), VrfName: "lo", Nexthop: "fe80::1"}, "do not take a nexthop"},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80", UsidBlockLen: u32(48), VrfName: "lo", Nexthop: "fc00:23::1"}, "do not take a nexthop"},
 	}
 
 	for _, tt := range tests {
@@ -897,13 +897,13 @@ func TestBuildReplaceAux_ErrorPrecedence(t *testing.T) {
 		{
 			name:    "T_REPLACE rejects nexthop before requiring vrf_name",
 			action:  endTReplace,
-			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(48), Nexthop: "fe80::1"},
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(48), Nexthop: "fc00:23::1"},
 			wantErr: "do not take a nexthop",
 		},
 		{
 			name:    "END_REPLACE rejects vrf_name before nexthop and block len",
 			action:  endReplace,
-			sf:      &v1.SidFunction{TriggerPrefix: valid80, VrfName: "lo", Nexthop: "fe80::1"},
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, VrfName: "lo", Nexthop: "fc00:23::1"},
 			wantErr: "do not take a vrf_name",
 		},
 		{
@@ -939,7 +939,7 @@ func TestBuildReplaceAux_ErrorPrecedence(t *testing.T) {
 		{
 			name:    "zero C-SID precedes a forbidden nexthop",
 			action:  endReplace,
-			sf:      &v1.SidFunction{TriggerPrefix: zero80, UsidBlockLen: u32(48), Nexthop: "fe80::1"},
+			sf:      &v1.SidFunction{TriggerPrefix: zero80, UsidBlockLen: u32(48), Nexthop: "fc00:23::1"},
 			wantErr: "must be non-zero",
 		},
 		{
@@ -957,7 +957,7 @@ func TestBuildReplaceAux_ErrorPrecedence(t *testing.T) {
 		{
 			name:    "END_REPLACE rejects a nexthop after the C-SID check",
 			action:  endReplace,
-			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(48), Nexthop: "fe80::1"},
+			sf:      &v1.SidFunction{TriggerPrefix: valid80, UsidBlockLen: u32(48), Nexthop: "fc00:23::1"},
 			wantErr: "do not take a nexthop",
 		},
 	}
@@ -990,13 +990,13 @@ func TestProtoToEntry_Lbs(t *testing.T) {
 			TargetBlock: str("fd77:7777:7777::/48")}, "", v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN},
 		{"End.XLBS maps to uA", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS, TriggerPrefix: "fd00:aaaa:b002:c001::/64",
-			Nexthop: "fe80::1", TargetBlock: str("fd77:7777:7777:7777::/64")}, "", v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA},
+			Nexthop: "fc00:23::1", TargetBlock: str("fd77:7777:7777:7777::/64")}, "", v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA},
 		{"End.LBS(REP) maps to END_REPLACE", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80",
 			UsidBlockLen: u32(48), TargetBlock: str("fd77:7777:7777::/48")}, "", v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE},
 		{"End.XLBS(REP) maps to END_X_REPLACE", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE, TriggerPrefix: "fd00:aabb:ccdd:1111:2222::/80",
-			UsidBlockLen: u32(48), Nexthop: "fe80::1", TargetBlock: str("fd77:7777:7777::/48")}, "", v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE},
+			UsidBlockLen: u32(48), Nexthop: "fc00:23::1", TargetBlock: str("fd77:7777:7777::/48")}, "", v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE},
 		{"missing target rejected", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS, TriggerPrefix: "fd00:aaaa:b002::/48"},
 			"require target_block", 0},
@@ -1076,14 +1076,14 @@ func TestProtoToEntry_Lbs(t *testing.T) {
 				sf.TriggerPrefix = "fd00:aaaa:b002::/48"
 			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS:
 				sf.TriggerPrefix = "fd00:aaaa:b002:c001::/64"
-				sf.Nexthop = "fe80::1"
+				sf.Nexthop = "fc00:23::1"
 			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE:
 				sf.TriggerPrefix = "fd00:aabb:ccdd:1111:2222::/80"
 				sf.UsidBlockLen = u32(48)
 			case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE:
 				sf.TriggerPrefix = "fd00:aabb:ccdd:1111:2222::/80"
 				sf.UsidBlockLen = u32(48)
-				sf.Nexthop = "fe80::1"
+				sf.Nexthop = "fc00:23::1"
 			}
 			entry, aux, err := s.protoToEntry(sf)
 			if err != nil {
@@ -1118,7 +1118,7 @@ func TestProtoToEntry_Lbs(t *testing.T) {
 		srv := NewSidFunctionServer(nil, nil, mgr, nil)
 		sf := &v1.SidFunction{
 			Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
-			TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fe80::1",
+			TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fc00:23::1",
 			TargetBlock: str("fd77:7777:7777:7777::/64"),
 		}
 		release, err := srv.claimUsidFunction(sf)
@@ -1177,15 +1177,15 @@ func TestProtoToEntry_USID(t *testing.T) {
 		{"uN F4816 wrong prefix width", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0001:0002:0100::/48", UsidBlockLen: u32(48)}, "must be /64", 0, 0},
 		{"uN rejects nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fe80::1"}, "do not take a nexthop", 0, 0},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fc00:23::1"}, "do not take a nexthop", 0, 0},
 		{"uA /64 with nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fe80::1"}, "", 4, 2},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fc00:23::1"}, "", 4, 2},
 		{"uA F4816 /80 with nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0001:0002:0100:a001::/80", UsidBlockLen: u32(48), Nexthop: "fe80::1"}, "", 6, 2},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0001:0002:0100:a001::/80", UsidBlockLen: u32(48), Nexthop: "fc00:23::1"}, "", 6, 2},
 		{"uA F3232 /96 with nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0000:0001:0001:0002:0002::/96", UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1"}, "", 4, 4},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0000:0001:0001:0002:0002::/96", UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fc00:23::1"}, "", 4, 4},
 		{"uA wrong prefix width", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fe80::1"}, "must be /64", 0, 0},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/48", Nexthop: "fc00:23::1"}, "must be /64", 0, 0},
 		{"uA missing nexthop", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64"}, "requires an IPv6 nexthop", 0, 0},
 		{"uN rejects zero node CSID", &v1.SidFunction{
@@ -1195,11 +1195,11 @@ func TestProtoToEntry_USID(t *testing.T) {
 		{"uN F3232 rejects zero node CSID", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, TriggerPrefix: "fc00:0000:0000:0000::/64", UsidBlockLen: u32(32), CsidLen: u32(32)}, "node CSID must be non-zero", 0, 0},
 		{"uA rejects zero node CSID", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:0000:c001::/64", Nexthop: "fe80::1"}, "node CSID must be non-zero", 0, 0},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:0000:c001::/64", Nexthop: "fc00:23::1"}, "node CSID must be non-zero", 0, 0},
 		{"uA rejects zero function CSID", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/64", Nexthop: "fe80::1"}, "function CSID must be non-zero", 0, 0},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002::/64", Nexthop: "fc00:23::1"}, "function CSID must be non-zero", 0, 0},
 		{"uA F3232 rejects zero function CSID", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0000:0001:0001::/96", UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1"}, "function CSID must be non-zero", 0, 0},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fc00:0000:0001:0001::/96", UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fc00:23::1"}, "function CSID must be non-zero", 0, 0},
 		{"uA rejects unspecified nexthop", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "::"}, "requires an IPv6 nexthop", 0, 0},
 		{"uA rejects IPv4 nexthop", &v1.SidFunction{
@@ -1213,7 +1213,7 @@ func TestProtoToEntry_USID(t *testing.T) {
 		{"uT wrong prefix width", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/64"}, "must be /48", 0, 0},
 		{"uT rejects nexthop", &v1.SidFunction{
-			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48", Nexthop: "fe80::1"}, "do not take a nexthop", 0, 0},
+			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:b004::/48", Nexthop: "fc00:23::1"}, "do not take a nexthop", 0, 0},
 		{"uT rejects zero node CSID", &v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT, TriggerPrefix: "fd00:aaaa:0000::/48"}, "node CSID must be non-zero", 0, 0},
 		{"uT unsupported block 64 rejected", &v1.SidFunction{
@@ -1281,14 +1281,14 @@ func TestProtoToEntry_USID(t *testing.T) {
 		// F3232 uA arg_off = 12 (/96 max).
 		if _, _, err := s.protoToEntry(&v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS, TriggerPrefix: "fc00:0000:0001:0001:0002:0002::/96",
-			UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1",
+			UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fc00:23::1",
 			TargetBlock: str("fd77:7777:7777:7777:7777:7777::/96"),
 		}); err != nil {
 			t.Errorf("F3232 End.XLBS /96 target should pass: %v", err)
 		}
 		if _, _, err := s.protoToEntry(&v1.SidFunction{
 			Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS, TriggerPrefix: "fc00:0000:0001:0001:0002:0002::/96",
-			UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fe80::1",
+			UsidBlockLen: u32(32), CsidLen: u32(32), Nexthop: "fc00:23::1",
 			TargetBlock: str("fd77:7777:7777:7777:7777:7777:7777::/112"),
 		}); err == nil || !strings.Contains(err.Error(), "max /96") {
 			t.Errorf("F3232 End.XLBS /112 target: err = %v, want max /96", err)
@@ -1442,7 +1442,7 @@ func uaSidFunction(prefix string) *v1.SidFunction {
 	return &v1.SidFunction{
 		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 		TriggerPrefix: prefix,
-		Nexthop:       "fe80::1",
+		Nexthop:       "fc00:23::1",
 	}
 }
 
@@ -1575,7 +1575,7 @@ func TestClaimUsidFunction_ReplaceActions(t *testing.T) {
 		if _, _, err := mgr.AllocateSID("loc1", &fn); err != nil {
 			t.Fatalf("service SID allocation: %v", err)
 		}
-		if _, err := s.claimUsidFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, "fe80::1")); err == nil {
+		if _, err := s.claimUsidFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, "fc00:23::1")); err == nil {
 			t.Fatal("registration on a CSID already held by a service SID must fail")
 		}
 	})
@@ -2093,7 +2093,7 @@ func TestAddLocatorAndClaim_InvokesOnClaimedSID(t *testing.T) {
 	if err := s.createOneSidFunction(&v1.SidFunction{
 		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 		TriggerPrefix: "fd00:5:5:e010::/64",
-		Nexthop:       "fe80::1",
+		Nexthop:       "fc00:23::1",
 		Oif:           1,
 	}); err != nil {
 		t.Fatalf("create uA SID: %v", err)

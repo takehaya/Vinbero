@@ -330,7 +330,7 @@ static __always_inline int endpoint_spend_inner_hop(void *inner, __u8 inner_prot
 
 // An adjacency lookup's outcome (endpoint_resolve_adjacency).
 #define ADJ_RESOLVED 0  // route and neighbour: the MACs are written, redirect
-#define ADJ_NO_NEIGH 1  // the neighbour is unresolved: hand over (endpoint_adj_hand_over)
+#define ADJ_NO_NEIGH 1  // the neighbour is unresolved, or the adjacency is link-local: hand over (endpoint_adj_hand_over)
 #define ADJ_UNUSABLE 2  // anything else: counted, the caller drops
 
 // Hand a packet whose adjacency has no neighbour entry to tc: XDP cannot
@@ -353,22 +353,59 @@ static __always_inline int endpoint_adj_hand_over(struct xdp_md *ctx, const stru
     return XDP_PASS;
 }
 
-// Resolve an End.X-family adjacency: a plain neighbour/route resolution
+// The hand-over of a link-local adjacency: an End.X-family aux (End.X,
+// uA, End.X(REP); see SID_AUX_ADJ_OIF_OFF) whose nexthop.oif names the
+// egress device of its link-local nexthop. bpf_fib_lookup never answers
+// for a link-local address (BPF_FIB_LKUP_RET_NOT_FWDED), so XDP cannot
+// resolve such an adjacency: every packet goes to tc with the egress and
+// the next hop, as for an unresolved neighbour, and bpf_redirect_neigh
+// resolves the neighbour on that device and sends it, as the kernel's own
+// End.X with nh6 and oif does.
+static __always_inline void endpoint_adj_link_params(const struct sid_aux_entry *adj,
+                                                     struct bpf_fib_lookup *p)
+{
+    p->family = AF_INET6;
+    p->ifindex = adj->nexthop.oif;
+    __builtin_memcpy(p->ipv6_dst, adj->nexthop.nexthop, sizeof(p->ipv6_dst));
+}
+
+// Hand a packet with an SRH to a link-local adjacency (endpoint_adj_link_params).
+// tc sends it out of the adjacency's device like a redirect, so it leaves
+// without the ingress VLAN tags. The hop limit this node spent stands.
+// Packet pointers are invalid afterwards.
+static __always_inline int endpoint_adj_hand_over_link(struct xdp_md *ctx,
+                                                       const struct sid_aux_entry *adj,
+                                                       __u16 l3_offset)
+{
+    if (xdp_pop_vlan_tags(ctx, l3_offset) != 0)
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    struct bpf_fib_lookup p = {};
+    endpoint_adj_link_params(adj, &p);
+    return endpoint_adj_hand_over(ctx, &p);
+}
+
+// Resolve an End.X-family adjacency adj (its nexthop and oif, see
+// endpoint_adj_link_params): a plain neighbour/route resolution
 // of the configured nexthop, with the source set to the packet that will
 // actually leave (the exposed inner IPv6 source, or unspecified for an
 // inner IPv4 packet) so source-specific routing cannot pick a different
-// interface than the forwarded packet would. p must be zeroed; it keeps the
+// interface than the forwarded packet would. A link-local adjacency is not
+// looked up: it is always handed over. p must be zeroed; it keeps the
 // lookup's answer. Returns ADJ_*: on ADJ_RESOLVED the MACs are written into
 // eth, an ADJ_UNUSABLE result is counted.
 static __always_inline int endpoint_resolve_adjacency(
     struct xdp_md *ctx, struct ethhdr *eth,
-    const void *inner_src6, void *nexthop, struct bpf_fib_lookup *p)
+    const void *inner_src6, const struct sid_aux_entry *adj, struct bpf_fib_lookup *p)
 {
+    if (adj->nexthop.oif) {
+        endpoint_adj_link_params(adj, p);
+        return ADJ_NO_NEIGH;
+    }
     p->family = AF_INET6;
     p->ifindex = ctx->ingress_ifindex;
     if (inner_src6)
         __builtin_memcpy(p->ipv6_src, inner_src6, sizeof(p->ipv6_src));
-    __builtin_memcpy(p->ipv6_dst, nexthop, sizeof(p->ipv6_dst));
+    __builtin_memcpy(p->ipv6_dst, adj->nexthop.nexthop, sizeof(p->ipv6_dst));
     __u32 flags = srv6_fib_global_flags(AF_INET6, p->ipv6_dst);
     int ret = bpf_fib_lookup(ctx, p, sizeof(*p), flags);
     if (ret == BPF_FIB_LKUP_RET_SUCCESS) {
@@ -392,7 +429,7 @@ static __always_inline int endpoint_handle_usd_nexthop(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
-    void *nexthop,
+    const struct sid_aux_entry *adj_aux,
     __u16 l3_offset)
 {
     __u8 inner_proto = srh->nexthdr;
@@ -426,7 +463,7 @@ static __always_inline int endpoint_handle_usd_nexthop(
     }
 
     struct bpf_fib_lookup adj = {};
-    int r = endpoint_resolve_adjacency(ctx, eth, inner_src6, nexthop, &adj);
+    int r = endpoint_resolve_adjacency(ctx, eth, inner_src6, adj_aux, &adj);
     if (r == ADJ_UNUSABLE)
         return XDP_DROP;
 
@@ -558,8 +595,8 @@ static __always_inline int endpoint_local_redispatch(
 //
 // sl0_fib_ifindex: FIB ifindex for the USD flavor at SL=0
 // (End/End.X: ingress, End.T/uT: the bound VRF).
-// usd_nexthop: non-NULL for the End.X family, whose USD forwards the
-// exposed packet via the adjacency instead of by a FIB lookup.
+// usd_adj: the aux of an End.X-family SID, non-NULL for those, whose USD
+// forwards the exposed packet via the adjacency instead of by a FIB lookup.
 static __always_inline int endpoint_common_processing(
     struct endpoint_ctx *ectx,
     struct xdp_md *ctx,
@@ -568,15 +605,15 @@ static __always_inline int endpoint_common_processing(
     struct sid_function_entry *entry,
     __u16 l3_offset,
     __u32 sl0_fib_ifindex,
-    void *usd_nexthop)
+    const struct sid_aux_entry *usd_adj)
 {
     int ret = endpoint_init(ectx, ctx, ip6h, srh, entry, l3_offset);
 
     if (ret == -1) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD) {
-            if (usd_nexthop)
+            if (usd_adj)
                 return endpoint_handle_usd_nexthop(ctx, ip6h, srh,
-                                                   usd_nexthop, l3_offset);
+                                                   usd_adj, l3_offset);
             return endpoint_handle_usd(ctx, ip6h, srh, entry, sl0_fib_ifindex, l3_offset);
         }
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USP)

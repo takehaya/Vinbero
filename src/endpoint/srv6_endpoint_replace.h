@@ -200,8 +200,7 @@ static __always_inline int replace_handle_terminal(
     if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
         (srh->nexthdr == IPPROTO_IPIP || srh->nexthdr == IPPROTO_IPV6)) {
         if (is_endx)
-            *out_action = endpoint_handle_usd_nexthop(ctx, ip6h, srh,
-                                                      aux->usid.nexthop, l3_offset);
+            *out_action = endpoint_handle_usd_nexthop(ctx, ip6h, srh, aux, l3_offset);
         else
             // End.T(REP) decaps into its VRF table; a plain End(REP)
             // aux has a zero leading word and falls back to ingress.
@@ -259,7 +258,7 @@ static __always_inline int replace_exhaust_container(
     // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
     // resolve through aux_vrf_or_ingress_ifindex -- zero for a
     // plain End(REP), the bound VRF for End.T(REP).
-    return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
+    return usid_forward(ctx, is_endx ? aux : NULL,
                         l3_offset,
                         is_endx ? ctx->ingress_ifindex
                                 : aux_vrf_or_ingress_ifindex(aux, ctx),
@@ -484,7 +483,7 @@ static __always_inline int process_end_replace_core(
                    ? xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP)
                    : local_action;
     // Same VRF resolution as the R06-R10 branch above.
-    return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
+    return usid_forward(ctx, is_endx ? aux : NULL,
                         l3_offset,
                         is_endx ? ctx->ingress_ifindex
                                 : aux_vrf_or_ingress_ifindex(aux, ctx),
