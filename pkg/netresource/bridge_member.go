@@ -25,7 +25,8 @@ var (
 // set (members named at create or attach time, which the caller placed
 // deliberately) and refused with ErrEnslavedElsewhere otherwise (members
 // added at runtime, whose name may have been reused by an unrelated port).
-func enslave(port, master netlink.Link, move bool) error {
+// The port keeps its configured IPv6 addresses (keepIPv6Addrs).
+func (m *ResourceManager) enslave(port, master netlink.Link, move bool) error {
 	switch cur := port.Attrs().MasterIndex; {
 	case cur == master.Attrs().Index:
 		return nil
@@ -33,10 +34,12 @@ func enslave(port, master netlink.Link, move bool) error {
 		return fmt.Errorf("%w: interface %s is enslaved to another device (ifindex %d); release it first",
 			ErrEnslavedElsewhere, port.Attrs().Name, cur)
 	}
-	if err := netlink.LinkSetMaster(port, master); err != nil {
-		return fmt.Errorf("enslave %s to %s: %w", port.Attrs().Name, master.Attrs().Name, err)
-	}
-	return nil
+	return m.keepIPv6Addrs(port, func() error {
+		if err := netlink.LinkSetMaster(port, master); err != nil {
+			return fmt.Errorf("enslave %s to %s: %w", port.Attrs().Name, master.Attrs().Name, err)
+		}
+		return nil
+	})
 }
 
 // AddBridgeMember enslaves one more port to a managed bridge and records it
@@ -59,7 +62,7 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 	if err != nil {
 		return fmt.Errorf("member %s lookup: %w", member, err)
 	}
-	if err := enslave(port, br, false); err != nil {
+	if err := m.enslave(port, br, false); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -226,7 +229,7 @@ func (m *ResourceManager) enslaveRuntimeMembers(bridge string, ifindex uint32, m
 			continue
 		}
 		if err == nil {
-			err = enslave(port, br, false)
+			err = m.enslave(port, br, false)
 		}
 		switch {
 		case err == nil:
