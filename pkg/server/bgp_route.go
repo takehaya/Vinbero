@@ -161,10 +161,22 @@ func prefixMismatch(fam bgp.Family, prefix string) bool {
 	}
 }
 
+// bgpWithdrawKey is a BgpWithdraw key as the request names it, so that a
+// key named twice in one request reports the first entry's result whichever
+// record it removes.
+type bgpWithdrawKey struct {
+	fam        bgp.Family
+	prefix, rd string
+}
+
 func (s *BgpRouteServer) withdrawOneRouteLocked(ctx context.Context, b *routeBatch, k *v1.BgpRouteKey) error {
 	fam, err := bgp.ParseFamily(k.GetFamily())
 	if err != nil {
 		return err
+	}
+	if first, ok := b.claim(bgpWithdrawKey{fam, canonicalPrefix(k.GetPrefix()), canonicalizeRD(s.advertiser, k.GetRd())}); !ok {
+		b.sameAs(first, nil)
+		return nil
 	}
 	if fam == bgp.FamilyIPv4Unicast || fam == bgp.FamilyIPv6Unicast {
 		if k.GetRd() != "" {

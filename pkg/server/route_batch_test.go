@@ -417,3 +417,23 @@ func TestSrPolicyDeleteRepeatedKey(t *testing.T) {
 		t.Fatalf("%d uninstalls, %d saves, last %v; want 1, 2, none", uninstalls, st.srSaves, st.lastSr)
 	}
 }
+
+// A BgpWithdraw that names one key twice reports the first entry's result
+// for the second, also when the first removed only an unrestored record:
+// the second must not go on to withdraw the live unicast route.
+func TestBgpWithdrawRepeatedKeyAfterAnUnrestoredRecord(t *testing.T) {
+	ctx := context.Background()
+	st := &countingRouteStore{}
+	fa := &fakeAdvertiser{}
+	s := NewBgpRouteServer(fa, nil, nil, nil, nil, nil)
+	s.SetStore(st)
+	resp, err := s.BgpAdvertiseUnicast(ctx, connect.NewRequest(&v1.BgpAdvertiseUnicastRequest{Routes: []*v1.BgpUnicastRoute{{Prefix: "10.0.0.0/24", NextHop: "192.0.2.1"}}}))
+	noOpErrors(t, "BgpAdvertiseUnicast", err, resp.Msg.GetErrors())
+	s.persist.unrestored.VPN = []netresource.ManagedBgpVpnRoute{{Family: "ipv4_unicast", Prefix: "10.0.0.0/24", RD: "65000:1"}}
+	key := &v1.BgpRouteKey{Family: "ipv4_unicast", Prefix: "10.0.0.0/24", Rd: "65000:1"}
+	wd, err := s.BgpWithdraw(ctx, connect.NewRequest(&v1.BgpWithdrawRequest{Keys: []*v1.BgpRouteKey{key, key}}))
+	noOpErrors(t, "BgpWithdraw", err, wd.Msg.GetErrors())
+	if len(fa.withdrawn) != 0 || len(s.persist.unicast) != 1 || len(s.persist.unrestored.VPN) != 0 {
+		t.Fatalf("withdrawn %v, unicast %v, unrestored %v; want only the unrestored record removed", fa.withdrawn, s.persist.unicast, s.persist.unrestored.VPN)
+	}
+}
