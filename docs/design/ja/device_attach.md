@@ -33,6 +33,7 @@ bpf_link は既定では pin しません。attach は daemon の lifetime に�
 | detach 対象の interface が既に消えている (link の削除イベントで記録が先に消えた場合も) | 成功 (state からも消す) |
 | attach されていないが state に記録が残っている (前回の detach で state の書き込みに失敗した、再起動時に attach できなかった) | 成功 (state を書き直す) |
 | attach 済みの interface を別の名前 (altname、または daemon がまだ追っていない改名後の名前) で attach / detach した | その device の attach として扱う。attach は 2 つ目の attach を作らず、今の attach をその名前で返す (別の mode なら `FAILED_PRECONDITION`)。detach はその device を外す |
+| daemon が追った改名の前の名前で detach した (その名前の interface は無い) | その device を外す (state からも消す) |
 
 CNI の DEL は冪等である必要があるので、呼び出し側は detach の `NOT_FOUND` を成功として扱えます。
 

@@ -368,7 +368,9 @@ func (v *Vinbero) sameInterfaceLocked(a *deviceAttachment, name, mode string) (*
 // one under name, unless another interface has the name now (the one
 // attached was renamed, which it then follows, or deleted), or the one
 // whose interface name is another name of. With no interface of the name,
-// it is the one under name, as before a rename could be followed. Caller
+// it is the one under name, as before a rename could be followed, or the
+// one whose interface had the name before a rename vinberod followed: a
+// detach under the old name takes the port off the data plane. Caller
 // holds v.devMu and waits for the state file (stateSynced).
 func (v *Vinbero) attachedAsLocked(name string) (*deviceAttachment, bool, error) {
 	ifindex, err := v.linkOps().ifindex(name)
@@ -377,7 +379,8 @@ func (v *Vinbero) attachedAsLocked(name string) (*deviceAttachment, bool, error)
 		return a, true, nil
 	}
 	if err != nil {
-		return nil, false, nil
+		a, ok = v.formerNames[name]
+		return a, ok && errors.Is(err, ErrNoInterface), nil
 	}
 	if ok {
 		if err := v.vacateNameLocked(a); err != nil {

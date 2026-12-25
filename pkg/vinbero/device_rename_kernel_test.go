@@ -30,7 +30,8 @@ func renameLink(t *testing.T, from, to string) {
 }
 
 // An attached veth that is renamed keeps XDP and TCX; the link watcher
-// records the new name, and a restart attaches it under that name.
+// records the new name, a restart attaches it under that name, and a
+// detach under a name it had before a followed rename detaches it.
 func TestWatchDevices_Kernel_Rename(t *testing.T) {
 	withKernelNetns(t)
 	addVeth(t, "kdr0", "kdr0p")
@@ -63,11 +64,6 @@ func TestWatchDevices_Kernel_Rename(t *testing.T) {
 		_ = v.Close()
 		t.Fatalf("the renamed veth: xdp=%v tcx=%d, want both attached", xdp, tc)
 	}
-	// Under the old name the device is not attached any more, and
-	// detaching it changes nothing.
-	if err := v.DetachDevice("kdr0"); err != nil {
-		t.Errorf("DetachDevice(kdr0): %v", err)
-	}
 	if got := v.ListDevices(); len(got) != 1 || got[0].Name != "kdr0x" {
 		t.Errorf("ListDevices = %+v, want kdr0x", got)
 	}
@@ -81,6 +77,26 @@ func TestWatchDevices_Kernel_Rename(t *testing.T) {
 		t.Fatalf("ReconcileDevices: %v", err)
 	}
 	if xdp, tc := attachedPrograms(t, "kdr0x"); !xdp || tc != 1 {
-		t.Errorf("after the restart: xdp=%v tcx=%d, want both attached", xdp, tc)
+		t.Fatalf("after the restart: xdp=%v tcx=%d, want both attached", xdp, tc)
+	}
+
+	// Renamed again and followed, the device is detached under the name
+	// it had before.
+	if err := v.WatchDevices(); err != nil {
+		t.Fatalf("WatchDevices: %v", err)
+	}
+	renameLink(t, "kdr0x", "kdr0y")
+	deadline = time.Now().Add(5 * time.Second)
+	for !recorded("kdr0y") && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := v.DetachDevice("kdr0x"); err != nil {
+		t.Fatalf("DetachDevice(kdr0x) after the rename to kdr0y: %v", err)
+	}
+	if xdp, tc := attachedPrograms(t, "kdr0y"); xdp || tc != 0 {
+		t.Errorf("after the detach under the former name: xdp=%v tcx=%d, want neither", xdp, tc)
+	}
+	if got := v.GetResourceManager().ListDevices(); len(got) != 0 {
+		t.Errorf("state devices = %v, want none", got)
 	}
 }

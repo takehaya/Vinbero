@@ -33,6 +33,7 @@ The `SOURCE` column of `device list` is `config` for devices from `internal.devi
 | The interface to detach is already gone (including when a link deletion event removed the record first) | Success (also removed from the state) |
 | Not attached, but a record remains in the state (writing the state failed on the previous detach, or the attach at restart failed) | Success (the state is rewritten) |
 | An attached interface is attached or detached under another of its names (an altname, or the name it was renamed to that the daemon has not followed yet) | Taken as that device's attachment. Attach makes no second one and returns the attachment there is under its name (`FAILED_PRECONDITION` for another mode); detach detaches the device |
+| Detached under the name its interface had before a rename the daemon followed, while no interface has that name | Detaches the device (also removed from the state) |
 
 CNI DEL has to be idempotent, so callers can treat `NOT_FOUND` from detach as success.
 

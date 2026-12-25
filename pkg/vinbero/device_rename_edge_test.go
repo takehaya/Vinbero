@@ -122,3 +122,29 @@ func TestAttachedIfindexOfAFormerName(t *testing.T) {
 		t.Errorf("AttachedIfindex(veth1) after the detach = (%d, %v), want (0, false)", idx, ok)
 	}
 }
+
+// A detach under the name an interface had before a rename vinberod
+// followed takes the device off the data plane, as it did before the
+// rename was followed: no interface has that name now.
+func TestDetachFormerNameAfterTheWatchFollowed(t *testing.T) {
+	ops := newFakeLinkOps("veth1")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("veth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	renameIface(ops, "veth1", "cust1")
+	present, _ := ops.links()
+	v.pruneDevices(present, ops)
+	if err := v.DetachDevice("veth1"); err != nil {
+		t.Fatalf("DetachDevice(veth1) = %v", err)
+	}
+	if len(v.attached) != 0 || len(v.byIfindex) != 0 || ops.live() != 0 {
+		t.Errorf("attachments %v, links %v; want none", v.attached, ops.open)
+	}
+	if got := stateDevices(v); len(got) != 0 {
+		t.Errorf("state devices = %v, want none", got)
+	}
+	if idx, ok := v.AttachedIfindex("veth1"); ok {
+		t.Errorf("AttachedIfindex(veth1) = (%d, true), want false", idx)
+	}
+}
