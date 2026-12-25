@@ -1724,7 +1724,7 @@ daemon を再起動すれば、保存した登録のまま restore されます�
 native の登録は、受け付けた daemon の identity を保存します。identity は、Go の version、
 `go.mod`、`go.sum`、control-plane SDK (`sdk/go/cplane`) と native adapter (`pkg/cplane/native`)
 の Go の source (test を除く) の hash で、`identity.go` がそれを挙げます。このどれかを変えて build した daemon や、別の Go の version で build した daemon は、
-identity とともに保存した native plugin の restore を拒否し、log と `stats` は理由を
+保存したすべての native plugin の restore を拒否し、log と `stats` は理由を
 `native implementation identity changed` と示します (build が保存した実装の version も無くした
 ときは `native implementation ... unavailable` です)。WASM の plugin には影響しません。
 plugin は、登録したときと同じ flag で、同じ名前で登録し直します。たとえば

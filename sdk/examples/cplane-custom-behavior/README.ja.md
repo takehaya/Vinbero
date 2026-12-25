@@ -187,7 +187,7 @@ host は composition と group のどちらにも自分の encap の送信元を
 この plugin は input policy の下での広告に対応していません。
 広告する設定は登録時に拒否され、送信側は policy なしで登録します。
 local SID は policy の下でも確保します。
-host は、入力を失ったとき、plugin store が無効なら別の設定や grant で登録し直したときにもその SID を解放するので、plugin はその後の replay でそれを宣言し直します。
+host は、入力を失ったとき、plugin store が無効なら、登録が変わらず前の instance がきれいに引き継いだとき以外は、登録し直したときにもその SID を解放するので、plugin はその後の replay でそれを宣言し直します。
 context は許可された context を示すだけで entry を変えないので、別の context に移った path は次の宣言だけを変えます。
 policy が同じ prefix の経路を許す 2 つの登録はどちらもその prefix を宣言し、host は 2 つ目を拒否します。
 policy がないときに別の owner の宣言を拒否するのと同じです。

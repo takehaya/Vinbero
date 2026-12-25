@@ -212,7 +212,8 @@ Advertising under an input policy is not supported by this plugin: a
 configuration that advertises is refused at registration, and a sender
 registers without a policy. A local SID is still allocated; the host releases
 it when the input is lost, and with the plugin store off also when it is
-registered again with another configuration or other grants, so the plugin
+registered again, unless the registration is unchanged and the previous
+instance handed over cleanly, so the plugin
 declares it again with the replay that follows. The context only
 names a granted context and does not change the entry, so a path that moves
 to another context changes only the next declaration; two registrations

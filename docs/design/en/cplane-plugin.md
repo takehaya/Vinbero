@@ -1789,7 +1789,7 @@ registration as is. When the cause is `ipv4_unicast`, do the following.
 A native registration stores the identity of the daemon that accepted it: a hash of the Go version,
 `go.mod`, `go.sum` and the Go sources, tests aside, of the control-plane SDK (`sdk/go/cplane`) and
 the native adapters (`pkg/cplane/native`); `identity.go` lists them. A daemon built with a change to any of them, or with another Go version,
-refuses to restore the native plugins stored with an identity, and the log and `stats` give the
+refuses to restore every stored native plugin, and the log and `stats` give the
 reason as `native implementation identity changed` (or `native implementation ... unavailable` when
 the build also dropped the implementation's stored version). WASM plugins are not affected. Register the plugin again
 under the same name with the flags it was registered with, for example
