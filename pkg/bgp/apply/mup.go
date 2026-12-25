@@ -504,18 +504,13 @@ func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
 func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
 	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
 	if withdraw {
-		st, ok := a.mupT1ST[key]
-		if !ok {
-			return
-		}
-		// Ignore a withdraw whose TEID does not match the installed session: it is
-		// for a superseded T1ST that a newer advertise on the same UE prefix already
-		// replaced. Tearing down here would remove the active downlink (the bug the
-		// {RD,prefix}-only key would otherwise hide).
-		if st.route.TEID != r.TEID {
-			return
-		}
-		a.removeMUPT1ST(key)
+		// The NLRI's key is {RD, prefix} without the TEID (draft-ietf-bess-
+		// mup-safi-01 §3.1.3), so a withdraw from the path the session came
+		// from removes it whatever TEID it carries: GoBGP has dropped that
+		// path. One that GoBGP makes of a re-advertisement its import policy
+		// refuses carries the new TEID. A withdraw from another path is for
+		// that path's T1ST and removes the session only with its TEID.
+		a.dropReplacedMUPT1ST(r, src)
 		return
 	}
 	// Validate the parseable fields once here so a re-reconcile triggered by an
@@ -557,11 +552,11 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSour
 	a.reconcileMUPT1STGroup(mupT1STGroupOf(key))
 }
 
-// dropReplacedMUPT1ST removes the session that r, an advertised T1ST the
-// applier does not install, replaces. The TEID is not part of the NLRI's key
-// {RD, prefix}, so an advertisement replaces the one src sent before whatever
+// dropReplacedMUPT1ST removes the session that r, a withdrawn T1ST or an
+// advertised one the applier does not install, replaces. The TEID is not part
+// of the NLRI's key {RD, prefix}, so r replaces what src sent before whatever
 // TEID that had. A session that came from another path stays unless it has
-// r's TEID, as for a withdraw. The caller holds mupMu.
+// r's TEID. The caller holds mupMu.
 func (a *Applier) dropReplacedMUPT1ST(r *bgp.MUPRoute, src bgp.PathSource) {
 	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
 	st, ok := a.mupT1ST[key]

@@ -580,11 +580,13 @@ func TestApplyMUP_DSD_SegmentIDCollisionDeterministic(t *testing.T) {
 	}
 }
 
-// A withdraw whose TEID does not match the currently-installed T1ST is for a
-// superseded session (a newer T1ST on the same UE prefix replaced it) and must
-// NOT tear down the active downlink. (The {RD,prefix}-only key would otherwise
-// let a stale withdraw remove a live install.)
-func TestApplyMUP_T1ST_SupersededWithdrawIgnored(t *testing.T) {
+// A T1ST's NLRI key is {RD, prefix}, so a withdraw from the path the session
+// came from removes it whatever TEID the withdraw carries: GoBGP sends one with
+// the new TEID when its import policy refuses a re-advertisement, and nothing
+// else would remove the downlink afterwards. A withdraw from another path
+// with another TEID is for that path's T1ST (a newer advertisement replaced
+// it) and must not tear down the downlink.
+func TestApplyMUP_T1ST_WithdrawFromOwnPathIgnoresTEID(t *testing.T) {
 	const (
 		rd   = "65100:1"
 		ue   = "10.1.0.1/32"
@@ -592,27 +594,39 @@ func TestApplyMUP_T1ST_SupersededWithdrawIgnored(t *testing.T) {
 		isdP = "172.16.0.0/24"
 		isid = "fd00:a:0:1::"
 	)
-	fh := newFakeHeadend()
-	a := newMUPApplier(t, fh)
-	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
-	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, "")) // TEID 0x100
-	a.Apply(mupT1ST(rd, ue, gnb, 0x200, 9, "")) // TEID 0x200 supersedes (same UE prefix)
-
-	wdOld := mupT1ST(rd, ue, gnb, 0x100, 9, "") // withdraw the superseded TEID
-	wdOld.IsWithdraw = true
-	a.Apply(wdOld)
-	if len(fh.v4deleted) != 0 {
-		t.Errorf("a superseded-TEID withdraw tore down the live downlink; deleted=%v", fh.v4deleted)
-	}
-	if _, ok := fh.v4created[ue]; !ok {
-		t.Error("downlink headend missing after a superseded-TEID withdraw")
-	}
-
-	wdCur := mupT1ST(rd, ue, gnb, 0x200, 9, "") // withdraw the current TEID
-	wdCur.IsWithdraw = true
-	a.Apply(wdCur)
-	if len(fh.v4deleted) != 1 || fh.v4deleted[0] != ue {
-		t.Errorf("withdrawing the current TEID did not tear down the downlink; deleted=%v", fh.v4deleted)
+	peer1 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::1")}
+	peer2 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::2")}
+	for _, tc := range []struct {
+		name    string
+		teid    uint32
+		from    bgp.PathSource
+		removed bool
+	}{
+		{"same path, the installed TEID", 0x200, peer1, true},
+		{"same path, another TEID", 0x100, peer1, true},
+		{"local path, another TEID", 0x100, bgp.PathSource{}, false},
+		{"other peer, another TEID", 0x100, peer2, false},
+		{"other peer, the installed TEID", 0x200, peer2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplier(t, fh)
+			a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
+			for _, teid := range []uint32{0x100, 0x200} { // 0x200 replaces 0x100
+				adv := mupT1ST(rd, ue, gnb, teid, 9, "")
+				adv.Source = peer1
+				a.Apply(adv)
+			}
+			wd := mupT1ST(rd, ue, gnb, tc.teid, 9, "")
+			wd.Source = tc.from
+			wd.IsWithdraw = true
+			a.Apply(wd)
+			_, tracked := a.mupT1ST[mupT1STKey{rd: rd, prefix: ue}]
+			deleted := len(fh.v4deleted) == 1 && fh.v4deleted[0] == ue
+			if tracked == tc.removed || deleted != tc.removed {
+				t.Errorf("tracked=%v deleted=%v (v4deleted=%v), want removed=%v", tracked, deleted, fh.v4deleted, tc.removed)
+			}
+		})
 	}
 }
 

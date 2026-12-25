@@ -468,7 +468,7 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 ペアは downlink が T1ST + ISD、uplink が T2ST + DSD です。T1ST は TEID を exact 値で運びますが、T2ST は TEID を可変長 prefix で運び (EndpointAddressLength が endpoint と TEID の有効ビットを覆う)、1 経路で TEID 範囲を集約できます。これが uplink の data plane の選択を決めます。
 
-TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier は何も install せず、同じ path (peer と path ID) が前に広報した {RD, prefix} のセッションを TEID によらず撤去します。NLRI の鍵に TEID は入らず、新しい広報が前の広報を置き換えるためです。import RT がどの VRF にも一致しなくなった T1ST の再広報も同じ扱いです。別の peer の path から入れたセッションは、TEID が一致するときだけ撤去します。SDK の MUP controller も TEID が 0 の T1ST を使いません。
+TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier は何も install せず、同じ path (peer と path ID) が前に広報した {RD, prefix} のセッションを TEID によらず撤去します。NLRI の鍵に TEID は入らず、新しい広報が前の広報を置き換えるためです。import RT がどの VRF にも一致しなくなった T1ST の再広報も、withdraw も同じ扱いです。GoBGP は、import policy が拒んだ再広報を、新しい TEID を持つ withdraw にして渡すためです。別の peer の path から入れたセッションは、TEID が一致するときだけ撤去します。SDK の MUP controller も TEID が 0 の T1ST を使いません。
 
 ```mermaid
 flowchart LR
