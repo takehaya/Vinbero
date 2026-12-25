@@ -12,10 +12,8 @@ const statusResultsField protowire.Number = 1
 
 // boundStatusResults keeps at most limit results of an encoded
 // PluginEventStatus, before it is decoded, and reports how many it left
-// out. A result reports one event, so a status with more results than the
-// batch had events says nothing more about them; decoding every one first
-// would let a guest make the host allocate a result for every two bytes
-// of a status the buffer limit admits.
+// out. Decoding every one first would let a guest make the host allocate a
+// result for every two bytes of a status the buffer limit admits.
 func boundStatusResults(raw []byte, limit int) ([]byte, int, error) {
 	kept := 0
 	dropped := 0
@@ -45,16 +43,17 @@ func boundStatusResults(raw []byte, limit int) ([]byte, int, error) {
 }
 
 // boundStatus is the status the worker decodes: raw with at most one
-// result per event of the batch. A malformed status is returned as it is,
-// for the decoder to refuse.
+// result per event of the batch and one for the batch as a whole, such as
+// the INPUT_INCOMPLETE the SDK's resolver adds when its work budget runs
+// out. A malformed status is returned as it is, for the decoder to refuse.
 func (w *worker) boundStatus(raw []byte, events int) []byte {
-	bounded, dropped, err := boundStatusResults(raw, events)
+	bounded, dropped, err := boundStatusResults(raw, events+1)
 	if err != nil {
 		return raw
 	}
 	if dropped > 0 {
 		w.statusLog.WarnAs(w.logger, "plugin returned more results than it was given events",
-			"reason", "one result per event is kept", zap.String("plugin", w.name),
+			"reason", "one result per event and one for the batch are kept", zap.String("plugin", w.name),
 			zap.Int("events", events), zap.Int("results_left_out", dropped))
 	}
 	return bounded

@@ -2448,8 +2448,8 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 
 // reportStatus records what a plugin said about the events it was given.
 //
-// The status holds at most one result per event of the batch
-// (boundStatusResults). Its INPUT_INCOMPLETE results fail the input once,
+// The status holds at most one result per event of the batch and one
+// more (worker.boundStatus). Its INPUT_INCOMPLETE results fail the input once,
 // with the reason of the first: each failure would remove the same
 // outputs again under applyMu and count as another failure in a row.
 // Its QUARANTINE results are counted, and said in one line for the batch.

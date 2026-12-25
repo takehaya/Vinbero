@@ -42,19 +42,25 @@ func TestStatusKeepsOneResultPerEvent(t *testing.T) {
 	}
 }
 
-// The worker hands the manager no more results than the batch had events.
+// The worker hands the manager no more results than the batch had events,
+// and one for the batch: the SDK's resolver reports a spent work budget
+// after a result for each event.
 func TestWorkerDecodesNoMoreResultsThanEvents(t *testing.T) {
-	raw, err := proto.Marshal(manyResults(1000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE))
+	st := manyResults(3, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE)
+	st.Results = append(st.Results, &v1.PluginEventResult{Disposition: v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE})
+	st.Results = append(st.Results, manyResults(1000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE).Results...)
+	raw, err := proto.Marshal(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := make(chan int, 1)
+	got := make(chan *v1.PluginEventStatus, 1)
 	w := &worker{name: "p", logger: zap.NewNop(),
 		handler:  func(context.Context, []byte) ([]byte, error) { return raw, nil },
-		onStatus: func(st *v1.PluginEventStatus) { got <- len(st.GetResults()) }}
+		onStatus: func(st *v1.PluginEventStatus) { got <- st }}
 	w.deliver(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{Sequence: 1}, {Sequence: 2}, {Sequence: 3}}})
-	if n := <-got; n != 3 {
-		t.Fatalf("the manager was given %d results for 3 events", n)
+	res := (<-got).GetResults()
+	if len(res) != 4 || res[3].GetDisposition() != v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE {
+		t.Fatalf("the manager was given %d results for 3 events, want the 3 and the batch's", len(res))
 	}
 }
 
