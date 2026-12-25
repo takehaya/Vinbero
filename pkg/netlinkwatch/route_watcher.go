@@ -615,18 +615,18 @@ func (w *RouteWatcher) prune(p pendingPrune) error {
 
 // recheckRemoved reads each table an RTM_DELROUTE or a replacement
 // (noteReplaced) removed a route from, in the family of the removed
-// prefixes, and delivers as removed only the prefixes delivered as added
-// for which the table holds no redistributed route any more. Another route
-// of the prefix (a second metric, a remaining next hop of an IPv6 multipath
+// prefixes, and delivers as removed only the prefixes delivered as added for
+// which the table holds no redistributed route any more. Another route of
+// the prefix (a second metric, a remaining next hop of an IPv6 multipath
 // route) keeps it: the kernel forwards on it, and it sends no event that
 // would add the prefix again. The kernel sends an IPv4 RTM_DELROUTE before
-// it takes the route out of the table, which a dump can read without
-// waiting for it, so a prefix the listing keeps may be kept by the removed
-// route itself: the links of the removed routes are pruned again a settle
-// delay later (pruneLater). A replacement is notified once the replaced
-// route is gone, and its links are those of the route that replaced it. A table whose listing
-// fails keeps its prefixes, and the error is returned so a resync, which
-// removes those whose route is gone, follows.
+// it takes the route out of the table, which a dump can read without waiting
+// for it, so a prefix the listing keeps may be kept by the removed route
+// itself: the links of the removed routes are pruned again a settle delay
+// later (pruneLater). A replacement is notified once the replaced route is
+// gone, and its links are those of the route that replaced it. A table whose
+// listing fails keeps its prefixes, and the error is returned so a resync,
+// which removes those whose route is gone, follows.
 func (w *RouteWatcher) recheckRemoved() error {
 	removed := w.removed
 	w.removed = nil
@@ -1043,10 +1043,11 @@ func (w *RouteWatcher) noteReplaced(table uint32, gen uint64, protos map[int]str
 	w.noteRemoved(table, gen, protos, prefix, r)
 }
 
-// noteRemoved records prefix and the links of r, a removed route of it, for
-// recheckRemoved, under the table's registration gen. The table may hold
-// another route of the prefix. Prefixes noted under an earlier registration
-// are dropped: their removals would be dropped as well.
+// noteRemoved records prefix and the links of r, a removed route of it (or
+// the route that replaced one, noteReplaced), for recheckRemoved, under the
+// table's registration gen. The table may hold another route of the prefix.
+// Prefixes noted under an earlier registration are dropped: their removals
+// would be dropped as well.
 func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, prefix netip.Prefix, r *netlink.Route) {
 	family := unix.AF_INET6
 	if prefix.Addr().Is4() {
@@ -1123,11 +1124,13 @@ func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, boo
 // kernel adds them itself next to an address of a port in the table: the
 // IPv4 broadcast address of the subnet (RTN_BROADCAST), the IPv6
 // subnet-router anycast addresses of a forwarding host (RTN_ANYCAST) and
-// ff00::/8 (RTN_MULTICAST), all of protocol kernel. None is a destination
-// that another PE could send to. A route of type local (the address
-// itself) is redistributed: an IPv4 /32 on a loopback or VRF device has no
-// other route. Blackhole, unreachable and prohibit routes are too, as the
-// operator's way to advertise a prefix covered elsewhere or dropped here.
+// ff00::/8 (RTN_MULTICAST), all of protocol kernel. None needs a route of
+// its own: the first two lie within the route of their subnet, and a
+// receiving Vinbero hands multicast to its kernel. A route of type local
+// (the address itself) is redistributed: an IPv4 /32 on a loopback or VRF
+// device has no other route. Blackhole, unreachable and prohibit routes are
+// too, as the operator's way to advertise a prefix covered elsewhere or
+// dropped here.
 var skippedRouteTypes = map[int]struct{}{
 	unix.RTN_BROADCAST: {},
 	unix.RTN_ANYCAST:   {},
