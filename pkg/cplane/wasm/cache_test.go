@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/tetratelabs/wazero"
@@ -99,4 +102,56 @@ func TestCompileIntoTheCacheAnInstanceRuns(t *testing.T) {
 	if err != nil || !bytes.Equal(got, input) {
 		t.Fatalf("instance of a compiled module: %q %v", got, err)
 	}
+}
+
+// An instance finds in the cache the code Compile left there and compiles
+// nothing itself, so the compile a caller runs before its lock is the only
+// one. The cache keeps its code in a directory too, which wazero writes
+// only when it compiles: with the file removed after Compile, an
+// instantiation that compiled again would write it back.
+func TestInstantiateFindsWhatCompileLeftInTheCache(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cache, err := wazero.NewCompilationCacheWithDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close(ctx) })
+	if err := Compile(ctx, Config{CompilationCache: cache, Module: fixture(t, "echo")}); err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if n := removeCachedCode(t, dir); n != 1 {
+		t.Fatalf("Compile left %d files of code, want 1", n)
+	}
+	inst := mustInstantiate(t, "echo", Config{CompilationCache: cache})
+	if _, err := inst.HandleEvents(ctx, []byte("x")); err != nil {
+		t.Fatalf("instance of a compiled module: %v", err)
+	}
+	if n := removeCachedCode(t, dir); n != 0 {
+		t.Fatalf("an instance of a module Compile compiled compiled it again (%d files written)", n)
+	}
+	// The directory does show a compile: a module Compile never saw is
+	// written when its instance compiles it.
+	mustInstantiate(t, "apply", Config{CompilationCache: cache, Capabilities: mustCaps(t, "headend")})
+	if n := removeCachedCode(t, dir); n != 1 {
+		t.Fatalf("an instance that compiled its module wrote %d files, want 1", n)
+	}
+}
+
+// removeCachedCode removes the files of compiled code under dir and
+// reports how many there were.
+func removeCachedCode(t *testing.T, dir string) int {
+	t.Helper()
+	n := 0
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		n++
+		return os.Remove(path)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
