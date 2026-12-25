@@ -6,29 +6,43 @@
 
 // Report a local frame from port (ifindex, vlan_id) whose source MAC has a
 // remote entry the learner may not replace (FDB_EVENT_REMOTE_HELD), at most
-// once per FDB_HELD_EVENT_INTERVAL_NS per MAC: the control plane takes the
-// MAC over (MAC Mobility) or lets the entry stand. A remote entry this PE
-// learned from the core (dynamic) is not reported for a port on a segment:
-// a host on the segment also reaches this PE through the other PE of the
-// segment, whose frames would turn the entry back into a remote one each
-// time.
+// once per FDB_HELD_EVENT_INTERVAL_NS per MAC and FDB_HELD_EVENTS_PER_CPU
+// per interval on each CPU: the control plane takes the MAC over or lets
+// the entry stand. A remote entry this PE learned from the core (dynamic)
+// is not reported for a port on a segment: a host on the segment also
+// reaches this PE through the other PE of the segment, whose frames would
+// turn the entry back into a remote one each time. Such an entry stays
+// remote, as before this report.
 static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifindex, __u16 vlan_id,
                                             bool dynamic)
 {
-    __u64 now = bpf_ktime_get_ns();
-    __u64 *last = bpf_map_lookup_elem(&fdb_held_event_map, key);
-    if (last && now < *last + FDB_HELD_EVENT_INTERVAL_NS)
-        return;
-    if (last)
-        *last = now;
-    else
-        bpf_map_update_elem(&fdb_held_event_map, key, &now, BPF_ANY);
     if (dynamic) {
         struct headend_l2_key ac = { .ifindex = ifindex, .vlan_id = vlan_id };
         struct headend_l2_ext_val *x = bpf_map_lookup_elem(&headend_l2_ext_map, &ac);
         if (x && !esi_is_zero(x->esi))
             return;
     }
+    __u64 now = bpf_ktime_get_ns();
+    __u64 *last = bpf_map_lookup_elem(&fdb_held_event_map, key);
+    if (last && now < *last + FDB_HELD_EVENT_INTERVAL_NS)
+        return;
+    // More held MACs than the map holds would each be new again with every
+    // frame: the budget bounds what they send.
+    __u32 zero = 0;
+    struct fdb_held_budget *b = bpf_map_lookup_elem(&fdb_held_budget_map, &zero);
+    if (!b)
+        return;
+    if (now >= b->start + FDB_HELD_EVENT_INTERVAL_NS) {
+        b->start = now;
+        b->sent = 0;
+    }
+    if (b->sent >= FDB_HELD_EVENTS_PER_CPU)
+        return;
+    b->sent++;
+    if (last)
+        *last = now;
+    else
+        bpf_map_update_elem(&fdb_held_event_map, key, &now, BPF_ANY);
     bum_fdb_event_emit(key->bd_id, key->mac, ifindex, FDB_EVENT_REMOTE_HELD);
 }
 

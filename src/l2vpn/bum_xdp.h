@@ -166,6 +166,24 @@ struct {
     __uint(max_entries, 4096);
 } fdb_held_event_map SEC(".maps");
 
+// Held reports a CPU sends per FDB_HELD_EVENT_INTERVAL_NS at most: with more
+// held MACs than fdb_held_event_map holds, each would be new with every
+// frame. The ones left out are reported with a later frame.
+#define FDB_HELD_EVENTS_PER_CPU 64
+
+struct fdb_held_budget {
+    __u64 start;              // bpf_ktime_get_ns of the interval's start
+    __u32 sent;
+    __u32 _pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fdb_held_budget);
+} fdb_held_budget_map SEC(".maps");
+
 // ===== Per-frame replication plan =====
 //
 // bum_seq numbers the AC-side BUM frames of each CPU; frame seq's plan is

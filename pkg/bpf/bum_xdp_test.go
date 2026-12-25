@@ -431,6 +431,34 @@ func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
 		})
 	}
 
+	t.Run("a CPU that spent its budget reports nothing", func(t *testing.T) {
+		h := newXDPBumHelper(t)
+		h.bumAC(1)
+		installFloodDevmaps(t, h.objs)
+		must(t, "put the entry", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, src),
+			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		n, err := ebpf.PossibleCPU()
+		must(t, "count CPUs", err)
+		spent := make([]BpfFdbHeldBudget, n)
+		for i := range spent {
+			spent[i] = BpfFdbHeldBudget{Start: CurrentKtimeNs(), Sent: 64}
+		}
+		must(t, "spend the budget", h.objs.FdbHeldBudgetMap.Put(uint32(0), spent))
+		rd := drainFdbEvents(t, h.objs)
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("spent budget: got %+v, want no event", ev)
+		}
+		for i := range spent {
+			spent[i].Start = CurrentKtimeNs() - 2_000_000_000
+		}
+		must(t, "start a new interval", h.objs.FdbHeldBudgetMap.Put(uint32(0), spent))
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
+			t.Fatalf("new interval: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
+		}
+	})
+
 	t.Run("tc mode reports nothing", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.bumAC(1)
