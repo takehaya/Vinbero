@@ -523,6 +523,7 @@ type BpfMapSpecs struct {
 	StatsMap               *ebpf.MapSpec `ebpf:"stats_map"`
 	SviToBdMap             *ebpf.MapSpec `ebpf:"svi_to_bd_map"`
 	TailcallCtxMap         *ebpf.MapSpec `ebpf:"tailcall_ctx_map"`
+	TcBumCopyDevMap        *ebpf.MapSpec `ebpf:"tc_bum_copy_dev_map"`
 }
 
 // BpfVariableSpecs contains global variables before they are loaded into the kernel.
@@ -621,6 +622,7 @@ type BpfMaps struct {
 	StatsMap               *ebpf.Map `ebpf:"stats_map"`
 	SviToBdMap             *ebpf.Map `ebpf:"svi_to_bd_map"`
 	TailcallCtxMap         *ebpf.Map `ebpf:"tailcall_ctx_map"`
+	TcBumCopyDevMap        *ebpf.Map `ebpf:"tc_bum_copy_dev_map"`
 }
 
 func (m *BpfMaps) Close() error {
@@ -689,6 +691,7 @@ func (m *BpfMaps) Close() error {
 		m.StatsMap,
 		m.SviToBdMap,
 		m.TailcallCtxMap,
+		m.TcBumCopyDevMap,
 	)
 }
 

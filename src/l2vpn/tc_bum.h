@@ -34,9 +34,38 @@ struct {
 
 _Static_assert(MAX_BUM_NEXTHOPS <= 32, "bd_flood_slots_map holds a 32-bit slot set");
 
-// Magic value in skb->cb[0] to identify clone-to-self encap requests.
-// Reuses BUM_META_MARKER so both XDP meta and TC cb[] use the same sentinel.
+// The device every tc BUM copy is cloned into (index 0, an ifindex; 0 when
+// there is none). The control plane makes it for this alone: a device with
+// vinbero_tc_ingress on its tc ingress and no XDP program, so a copy goes
+// from the source AC's tc program straight to the tc program that
+// encapsulates it, without passing an XDP program again (pkg/vinbero,
+// bum_copy_dev.go). With none, a copy is cloned back into its source AC's
+// ingress, which is enough under native XDP only: generic XDP runs on the
+// copy again, and by then the stack has moved the frame's VLAN tag out of
+// the packet, so vinbero_main takes a copy from a tagged circuit for a frame
+// of the port's untagged circuit.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
+} tc_bum_copy_dev_map SEC(".maps");
+
+// A tc BUM copy carries its request in skb->cb[]: the magic (cb[0]), the BD
+// (cb[1]), the flood slot (cb[2]), the circuit's VLAN as XDP read it (cb[3])
+// and the source AC (cb[4]). TC_CB_COPY_MAGIC marks this layout.
+// TC_CB_ENCAP_MAGIC (BUM_META_MARKER) is the layout before the copy device:
+// the copy is on its source AC, and cb[4] is not the request's, but
+// whatever the stack left there. A program of that layout runs until a
+// graceful restart replaces it, so its copies are still taken.
+#define TC_CB_COPY_MAGIC  0x564E4243 // "VNBC"
 #define TC_CB_ENCAP_MAGIC BUM_META_MARKER
+
+static __always_inline bool tc_cb_is_copy(const struct __sk_buff *skb)
+{
+    return skb->cb[0] == TC_CB_COPY_MAGIC || skb->cb[0] == TC_CB_ENCAP_MAGIC;
+}
 
 // A tc BUM copy takes at most this many VLAN tags out of skb->vlan_tci into
 // its inner frame: the circuit's tag and, in a QinQ frame, one inner tag. A
@@ -135,16 +164,17 @@ static __always_inline int tc_restore_vlan_tags(
     return bpf_skb_store_bytes(skb, inner_off + 12, t->hdr, 8, 0) ? -1 : 0;
 }
 
-// TC FIB lookup of a copy's outer header on its source AC (skb->ifindex),
-// with the AC's ingress VRF, and update Ethernet header.
+// TC FIB lookup of a copy's outer header on its source AC (src_if), with
+// the AC's ingress VRF, and update Ethernet header.
 static __always_inline int tc_srv6_fib_lookup_and_update(
     struct __sk_buff *skb,
     struct ipv6hdr *ip6h,
     struct ethhdr *eth,
     __u32 *out_ifindex,
+    __u32 src_if,
     __u32 vrf_id)
 {
-    if (srv6_fib_lookup_outer(skb, ip6h, eth, out_ifindex, skb->ifindex, vrf_id) != FIB_RESULT_REDIRECT)
+    if (srv6_fib_lookup_outer(skb, ip6h, eth, out_ifindex, src_if, vrf_id) != FIB_RESULT_REDIRECT)
         return -1;
     return 0;
 }
@@ -229,10 +259,20 @@ static __noinline int tc_do_single_pe_encap_impl(
     bool reduced)
 {
     __u16 vlan_id = (__u16)skb->cb[3];
+    // The copy is on the copy device (tc_bum_copy_dev_map) or back on its
+    // source AC, which cb[4] names. A copy an earlier program made
+    // (TC_CB_ENCAP_MAGIC) is on its source AC.
+    // Both fields are loaded before the choice: a choice between the two
+    // ctx offsets followed by one load is refused by the verifier.
+    __u32 src_if = skb->ifindex;
+    __u32 cb_if = skb->cb[4];
+    asm volatile("" : "+r"(cb_if));
+    if (skb->cb[0] == TC_CB_COPY_MAGIC)
+        src_if = cb_if;
     // The source AC's ingress VRF, resolved as the front door did for the
-    // frame: the clone is on the AC (skb->ifindex) with the frame's VLAN.
+    // frame: the AC with the frame's VLAN.
     __u32 vrf_id;
-    ingress_vrf_lookup(skb->ifindex, vlan_id, &vrf_id);
+    ingress_vrf_lookup(src_if, vlan_id, &vrf_id);
 
     struct bd_peer_key pk = { .bd_id = (__u16)cb_bd_id, .index = (__u16)cb_pe_index };
     struct headend_entry *entry = bpf_map_lookup_elem(&bd_peer_map, &pk);
@@ -289,7 +329,7 @@ static __noinline int tc_do_single_pe_encap_impl(
 
     // FIB lookup for next-hop MAC
     __u32 ifindex;
-    if (tc_srv6_fib_lookup_and_update(skb, outer_ip6h, new_eth, &ifindex, vrf_id) != 0)
+    if (tc_srv6_fib_lookup_and_update(skb, outer_ip6h, new_eth, &ifindex, src_if, vrf_id) != 0)
         return TC_ACT_SHOT;
 
     if (tc_restore_vlan_tags(skb, new_headers_len, &tags) != 0)
@@ -312,10 +352,11 @@ static __noinline int tc_do_single_pe_encap_red(
 
 // One flood slot of tc_dispatch_bum_clones: clone the frame to the slot's
 // peer unless it is missing, flood_exclude, or on the source AC's Ethernet
-// Segment (src_ext, NULL when the AC has none). A global function on
-// purpose: the verifier checks it once, not once per slot of the loop.
-// The caller holds no packet pointer across the clone.
-__noinline int tc_bum_clone_slot(struct __sk_buff *skb, __u32 bd_id, __u32 index, __u32 vlan_id,
+// Segment (src_ext, NULL when the AC has none), into the ingress of
+// copy_if. The caller has written the request's other fields into cb[]. A
+// global function on purpose: the verifier checks it once, not once per
+// slot of the loop. The caller holds no packet pointer across the clone.
+__noinline int tc_bum_clone_slot(struct __sk_buff *skb, __u32 bd_id, __u32 index, __u32 copy_if,
                                  const struct headend_l2_ext_val *src_ext)
 {
     if (!skb)
@@ -341,17 +382,16 @@ __noinline int tc_bum_clone_slot(struct __sk_buff *skb, __u32 bd_id, __u32 index
         }
     }
 
-    skb->cb[0] = TC_CB_ENCAP_MAGIC;
-    skb->cb[1] = bd_id;
+    skb->cb[0] = TC_CB_COPY_MAGIC;
     skb->cb[2] = index;
-    skb->cb[3] = vlan_id;
-    long clone_ret = bpf_clone_redirect(skb, skb->ifindex, BPF_F_INGRESS);
+    long clone_ret = bpf_clone_redirect(skb, copy_if, BPF_F_INGRESS);
     (void)clone_ret;
     DEBUG_PRINT("TC dispatch: clone pe=%d ret=%ld\n", index, clone_ret);
     return 0;
 }
 
-// Mode 1: clone-to-self, one clone per remote PE in the BD. RFC 9252
+// Mode 1: one clone per remote PE in the BD, into the copy device
+// (tc_bum_copy_dev_map), or back into the source AC without one. RFC 9252
 // split-horizon: if the source AC's ESI matches a peer's ESI, the peer is on
 // the same Ethernet Segment and would re-flood to the shared CE — skip it.
 static __noinline int tc_dispatch_bum_clones(
@@ -370,10 +410,8 @@ static __noinline int tc_dispatch_bum_clones(
     DEBUG_PRINT("TC dispatch: bd_id=%d\n", bd_id);
 
     // An xdp-mode BD on the tc path. Counted here, on the frame XDP marked,
-    // not in XDP: in generic XDP the clones below pass through the XDP
-    // program again, and on an untagged AC they would be counted as well
-    // (the stack has moved the tag of a tagged one out of the packet, so
-    // they no longer match it).
+    // not in XDP: without the copy device, in generic XDP the clones below
+    // pass through the XDP program again.
     // The bytes are the frame's length on the wire, as XDP counts it: by
     // now the stack has moved a VLAN tag out of the packet.
     if (bum_bd_mode(bd_id) != BUM_MODE_TC)
@@ -387,11 +425,18 @@ static __noinline int tc_dispatch_bum_clones(
     __u32 *slotsp = bpf_map_lookup_elem(&bd_flood_slots_map, &bd_key);
     __u32 slots = slotsp ? *slotsp : 0;
 
+    __u32 dev_key = 0;
+    __u32 *copy_devp = bpf_map_lookup_elem(&tc_bum_copy_dev_map, &dev_key);
+    __u32 copy_if = copy_devp && *copy_devp ? *copy_devp : skb->ifindex;
+
+    skb->cb[1] = bd_id;
+    skb->cb[3] = vlan_id;
+    skb->cb[4] = skb->ifindex;
     for (__u32 i = 0; i < MAX_BUM_NEXTHOPS; i++) {
         if (!(slots >> i))
             break;
         if (slots & (1u << i))
-            tc_bum_clone_slot(skb, bd_id, i, vlan_id, src_esi_set ? src_ext : NULL);
+            tc_bum_clone_slot(skb, bd_id, i, copy_if, src_esi_set ? src_ext : NULL);
     }
 
     // Clear cb so the original packet doesn't trigger Mode 2

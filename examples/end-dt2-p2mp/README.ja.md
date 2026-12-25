@@ -20,7 +20,7 @@ graph LR
 
 **テストシナリオ:**
 
-1. BUM P2MP flood: host1がARP broadcastを送ると、PE1のTC clone-to-selfが PE2 と PE3 の両方にSRv6 encapしたコピーを送出する
+1. BUM P2MP flood: host1がARP broadcastを送ると、PE1のTCが copy device を通して clone し、PE2 と PE3 の両方にSRv6 encapしたコピーを送出する
 2. Bridge multi-port flood: PE2のEnd.DT2がdecapした後、bridge br100がhost2とhost3の両方にfloodする
 3. ローカルL2: host2とhost3は同じbridge上なので直接通信できる
 

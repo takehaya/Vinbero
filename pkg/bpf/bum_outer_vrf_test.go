@@ -125,15 +125,32 @@ func (e *bumOuterEnv) xdpCopy(t *testing.T) (uint32, net.HardwareAddr) {
 
 // tcCopyGateway runs the tc path's encapsulation of the frame's copy to
 // the BD's peer (the clone tc_dispatch_bum_clones makes) and returns the MAC
-// it was sent to, or nil when the copy was dropped.
+// it was sent to, or nil when the copy was dropped. It runs the copy as
+// tc_dispatch_bum_clones makes it, on another device (the copy device's
+// place) with the source AC in cb[4], and as an earlier program made it, on
+// the AC with garbage in cb[4]; both must take the same path.
 func (e *bumOuterEnv) tcCopyGateway(t *testing.T) net.HardwareAddr {
+	t.Helper()
+	got := e.tcCopyGatewayCtx(t, skBuffCtx{Ifindex: e.up,
+		Cb: [5]uint32{tcCopyMarker, uint32(bumTestBD), 0, bumOuterBDVlan, e.tenant}})
+	earlier := e.tcCopyGatewayCtx(t, skBuffCtx{Ifindex: e.tenant,
+		Cb: [5]uint32{vnbuMarker, uint32(bumTestBD), 0, bumOuterBDVlan, 0xdd}})
+	if !bytes.Equal(got, earlier) {
+		t.Errorf("tc BUM copy through the copy device sent to %s, an earlier program's copy on the AC to %s", got, earlier)
+	}
+	return got
+}
+
+// tcCopyMarker is TC_CB_COPY_MAGIC (src/l2vpn/tc_bum.h).
+const tcCopyMarker = uint32(0x564E4243)
+
+func (e *bumOuterEnv) tcCopyGatewayCtx(t *testing.T, ctx skBuffCtx) net.HardwareAddr {
 	t.Helper()
 	pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1"), net.ParseIP("10.97.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	overrideDstMAC(pkt, bcast) // the stack has moved the VLAN tag out by now
-	ctx := skBuffCtx{Ifindex: e.tenant, Cb: [5]uint32{vnbuMarker, uint32(bumTestBD), 0, bumOuterBDVlan}}
 	opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1600), Context: ctx, ContextOut: &skBuffCtx{}, Repeat: 1}
 	ret, err := e.h.objs.VinberoTcIngress.Run(&opts)
 	if err != nil {

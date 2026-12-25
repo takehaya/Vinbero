@@ -143,9 +143,11 @@ func bpffsDir(t *testing.T) string {
 // maps: the egress program and bum_flood_map are freed with the daemon.
 // Needs root.
 func TestBumFloodReleasedOnClose_Kernel(t *testing.T) {
-	withKernelNetns(t)
 	for _, pin := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pin_maps=%v", pin), func(t *testing.T) {
+			// In the subtest: it runs on a goroutine of its own, and the
+			// daemon makes its copy device in the namespace it runs in.
+			withKernelNetns(t)
 			dir := ""
 			if pin {
 				dir = bpffsDir(t)
