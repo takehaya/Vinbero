@@ -1602,8 +1602,8 @@ so a VRF where both run can hold up to each limit.
 
 MUP and SR Policy advertises have no producer name. Their writers are two RPC services each, and
 those refuse each other's routes themselves. EVPN has two writers in the session, the
-auto-advertise exporter and operator RPCs, and both write RT1 to RT5 through views with their
-producer names, so neither replaces or withdraws the other's route.
+auto-advertise exporters and operator RPCs, and both write their EVPN routes through views with
+their producer names, so neither replaces or withdraws the other's route.
 
 The conformance harness checks only the part of scope that can be decided without a daemon.
 Whether a prefix is inside a locator and whether a VRF has a binding depend on daemon state, so
