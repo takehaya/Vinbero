@@ -69,8 +69,10 @@ func New(input cplane.InputConfig, grants cplane.Grants, client CompositionClien
 		return nil, fmt.Errorf("operator config: expected one JSON object")
 	}
 	source, err := netip.ParseAddr(config.Source)
-	if err != nil || !source.Is6() || source.Is4In6() || source.IsUnspecified() || source.IsMulticast() || source.Zone() != "" {
-		return nil, fmt.Errorf("source must be a usable IPv6 outer source address")
+	// The builders take only a global unicast source (mup.BuildDownlink),
+	// so a loopback or link-local one would fail every pair.
+	if err != nil || !source.Is6() || source.Is4In6() || source.Zone() != "" || !source.IsGlobalUnicast() {
+		return nil, fmt.Errorf("source must be a global unicast IPv6 outer source address (got %q)", config.Source)
 	}
 	if config.Context == "" || config.ArgsOffset == nil || *config.ArgsOffset > 7 {
 		return nil, fmt.Errorf("context and explicit args_offset (0..7) are required")

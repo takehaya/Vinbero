@@ -212,10 +212,12 @@ func TestConfigFailsClosed(t *testing.T) {
 	}
 	for name, payload := range map[string]string{
 		"empty": "{}", "null": "null", "unknown": string(inputConfig(`,"typo":true`).Payload),
-		"trailing":       string(inputConfig("").Payload) + "{}",
-		"bad-offset":     `{"context":"mobile","source":"fd00::1","args_offset":8}`,
-		"missing-offset": `{"context":"mobile","source":"fd00::1"}`,
-		"bad-source":     `{"context":"mobile","source":"192.0.2.1","args_offset":7}`,
+		"trailing":          string(inputConfig("").Payload) + "{}",
+		"bad-offset":        `{"context":"mobile","source":"fd00::1","args_offset":8}`,
+		"missing-offset":    `{"context":"mobile","source":"fd00::1"}`,
+		"bad-source":        `{"context":"mobile","source":"192.0.2.1","args_offset":7}`,
+		"loopback-source":   `{"context":"mobile","source":"::1","args_offset":7}`,
+		"link-local-source": `{"context":"mobile","source":"fe80::1","args_offset":7}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			input := inputConfig("")
