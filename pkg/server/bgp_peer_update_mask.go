@@ -41,7 +41,7 @@ func (s *BgpPeerServer) maskedPeerUpdateLocked(in *v1.BgpPeerConfig, paths []str
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	if prev.PeerGroup == "" && strings.TrimSpace(out.GetPeerGroup()) != "" {
-		clearUnnamedGroupDefaults(out, paths)
+		clearUnnamedPeerDefaults(out, prev, paths)
 	}
 	return out, nil
 }
@@ -54,30 +54,33 @@ func checkMaskedSettingsApply(out *v1.BgpPeerConfig, paths []string) error {
 	if !out.GetBfd().GetEnabled() && namesBfdSetting(paths) {
 		return errors.New("update_mask names a bfd setting but the peer has no BFD setting of its own; name bfd.enabled too")
 	}
-	if out.GetAuth().GetMode() != v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO &&
-		out.GetAuth().GetTcpAoSendId() != 0 && slices.Contains(paths, "auth.tcp_ao_send_id") {
-		return errors.New("update_mask names auth.tcp_ao_send_id but the peer's own auth mode is not tcp_ao")
+	namesSendID := slices.Contains(paths, "auth") || slices.Contains(paths, "auth.tcp_ao_send_id")
+	if namesSendID && out.GetAuth().GetTcpAoSendId() != 0 &&
+		out.GetAuth().GetMode() != v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO {
+		return errors.New("update_mask sets auth.tcp_ao_send_id but the peer's own auth mode is not tcp_ao")
 	}
 	return nil
 }
 
-// groupFilledPaths are the fields a peer outside a group stores with their
-// defaults written out (families for its address, timers 90/30/5) and a
-// peer group fills in for a member that leaves them unset.
-var groupFilledPaths = []string{"families", "hold_time_sec", "keepalive_sec", "connect_retry_sec"}
-
-// clearUnnamedGroupDefaults clears the group-filled fields that paths does
-// not name, so a peer that joins a group takes them from it as a peer added
-// to the group does, instead of keeping the defaults it was stored with. A
-// member that moves to another group keeps them: it stores only the values
-// it was given.
-func clearUnnamedGroupDefaults(out *v1.BgpPeerConfig, paths []string) {
-	for _, p := range groupFilledPaths {
-		if slices.Contains(paths, p) {
-			continue
-		}
-		fd := out.ProtoReflect().Descriptor().Fields().ByName(protoreflect.Name(p))
-		out.ProtoReflect().Clear(fd)
+// clearUnnamedPeerDefaults clears, of the fields a peer group fills in, the
+// ones that paths does not name and that prev, a peer in no group, stores
+// with the defaults it got for leaving them out: its address's families,
+// timers 90/30 and connect-retry 5. A peer that joins a group then takes
+// them from the group as a peer added to it does, and keeps any value it
+// was given. A member that moves to another group stores only the values
+// it was given and keeps them all.
+func clearUnnamedPeerDefaults(out *v1.BgpPeerConfig, prev bgp.PeerConfig, paths []string) {
+	if !slices.Contains(paths, "families") &&
+		slices.Equal(prev.Families, defaultPeerFamilies(prev.Neighbor, prev.NeighborInterface)) {
+		out.Families = nil
+	}
+	defHold, defKeepalive, defRetry := normalizePeerTimers(0, 0, 0)
+	if !slices.Contains(paths, "hold_time_sec") && !slices.Contains(paths, "keepalive_sec") &&
+		prev.HoldTimeSec == defHold && prev.KeepaliveSec == defKeepalive {
+		out.HoldTimeSec, out.KeepaliveSec = 0, 0
+	}
+	if !slices.Contains(paths, "connect_retry_sec") && prev.ConnectRetrySec == defRetry {
+		out.ConnectRetrySec = 0
 	}
 }
 

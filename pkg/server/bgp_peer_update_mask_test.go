@@ -48,14 +48,20 @@ func TestPeerUpdateMaskKeepsUnnamedFields(t *testing.T) {
 	keyRef := "file:" + writeTestKeyFile(t, t.TempDir(), "md5.key", "secret", 0o600)
 	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
 		Neighbor: "198.51.100.2", PeerAsn: 65020, Description: "initial",
-		Families: []string{"vpnv4", "vpnv6", "evpn"}, EbgpMultihop: 2, AdminDown: true,
+		Families: []string{"vpnv4", "vpnv6", "evpn"}, EbgpMultihop: 2,
 		HoldTimeSec: 30, KeepaliveSec: 10,
 		Auth: &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5, Md5PasswordRef: keyRef},
 		Bfd:  &v1.BgpPeerBfdConfig{Enabled: true, MinTxMs: 100, MinRxMs: 100, Multiplier: 3},
 	}})); err != nil {
 		t.Fatalf("PeerAdd: %v", err)
 	}
+	if _, err := srv.PeerDisable(ctx, connect.NewRequest(&v1.PeerDisableRequest{Neighbor: "198.51.100.2"})); err != nil {
+		t.Fatalf("PeerDisable: %v", err)
+	}
 	before := clonePeerConfig(srv.runtimePeers["198.51.100.2"])
+	if !before.AdminDown {
+		t.Fatal("PeerDisable did not store admin-down")
+	}
 
 	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "198.51.100.2", Description: "spine-1-v2"}, "description")); err != nil {
 		t.Fatalf("PeerUpdate: %v", err)
@@ -201,6 +207,31 @@ func TestPeerUpdateMaskJoiningAGroupInherits(t *testing.T) {
 	}
 }
 
+// A peer that joins a group keeps the families and timers it was given;
+// only the defaults it got for leaving them out give way to the group's.
+func TestPeerUpdateMaskJoiningAGroupKeepsGivenValues(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := newMaskTestServer(t)
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: &v1.BgpPeerGroupConfig{
+		Name: "timers", PeerAsn: 65030, HoldTimeSec: 9, KeepaliveSec: 3, ConnectRetrySec: 2,
+	}})); err != nil {
+		t.Fatalf("PeerGroupPut: %v", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		Neighbor: "198.51.100.6", PeerAsn: 65030, Families: []string{"vpnv4", "evpn"}, HoldTimeSec: 90, KeepaliveSec: 5,
+	}})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "198.51.100.6", PeerGroup: "timers"}, "peer_group")); err != nil {
+		t.Fatalf("PeerUpdate join: %v", err)
+	}
+	got := srv.runtimePeers["198.51.100.6"]
+	if !slices.Equal(got.Families, []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN}) || got.HoldTimeSec != 90 || got.KeepaliveSec != 5 ||
+		got.ConnectRetrySec != 0 {
+		t.Fatalf("peer after joining timers = %+v, want its families and 90/5 kept and connect-retry from the group", got)
+	}
+}
+
 // An unnumbered peer is named by its interface and keeps what the update
 // does not name.
 func TestPeerUpdateMaskUnnumberedPeer(t *testing.T) {
@@ -229,6 +260,7 @@ func TestPeerUpdateMaskRejectsBadPaths(t *testing.T) {
 		t.Fatalf("PeerAdd: %v", err)
 	}
 	before := clonePeerConfig(srv.runtimePeers["198.51.100.4"])
+	keyRef := "file:" + writeTestKeyFile(t, t.TempDir(), "md5.key", "secret", 0o600)
 	for _, tc := range []struct {
 		name  string
 		peer  *v1.BgpPeerConfig
@@ -240,6 +272,9 @@ func TestPeerUpdateMaskRejectsBadPaths(t *testing.T) {
 		{"path through a scalar", &v1.BgpPeerConfig{Neighbor: "198.51.100.4"}, []string{"description.x"}, connect.CodeInvalidArgument},
 		{"bfd setting without bfd", &v1.BgpPeerConfig{Neighbor: "198.51.100.4", Bfd: &v1.BgpPeerBfdConfig{MinTxMs: 300}}, []string{"bfd.min_tx_ms"}, connect.CodeInvalidArgument},
 		{"tcp-ao send id without tcp-ao", &v1.BgpPeerConfig{Neighbor: "198.51.100.4", Auth: &v1.BgpPeerAuth{TcpAoSendId: 3}}, []string{"auth.tcp_ao_send_id"}, connect.CodeInvalidArgument},
+		{"tcp-ao send id in a whole md5 auth", &v1.BgpPeerConfig{Neighbor: "198.51.100.4", Auth: &v1.BgpPeerAuth{
+			Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5, Md5PasswordRef: keyRef, TcpAoSendId: 7,
+		}}, []string{"auth"}, connect.CodeInvalidArgument},
 		{"no identity", &v1.BgpPeerConfig{Description: "x"}, []string{"description"}, connect.CodeInvalidArgument},
 		{"unknown peer", &v1.BgpPeerConfig{Neighbor: "198.51.100.5"}, []string{"description"}, connect.CodeNotFound},
 	} {

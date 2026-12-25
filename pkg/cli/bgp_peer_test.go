@@ -403,3 +403,24 @@ func TestBgpPeerUpdateNeedsASetting(t *testing.T) {
 		{name: "neighbor only", args: []string{"bgp", "peer", "update", "--neighbor", "2001:db8::2", "--do-soft-reset-in"}, wantErr: "nothing to update"},
 	})
 }
+
+// Every setting flag of peer update has a path, and every path names a field
+// of BgpPeerConfig, so a flag added later cannot be ignored by update.
+func TestBgpPeerUpdatePathsCoverFlags(t *testing.T) {
+	paths := map[string]string{}
+	for _, p := range bgpPeerUpdatePaths {
+		paths[p.flag] = p.path
+		if _, err := fieldmaskpb.New(&v1.BgpPeerConfig{}, p.path); err != nil {
+			t.Errorf("--%s maps to %q: %v", p.flag, p.path, err)
+		}
+	}
+	for _, f := range bgpPeerConfigFlags() {
+		name := f.Names()[0]
+		if name == "neighbor" || name == "interface" {
+			continue
+		}
+		if _, ok := paths[name]; !ok {
+			t.Errorf("--%s has no update_mask path", name)
+		}
+	}
+}

@@ -258,9 +258,9 @@ func bgpPeerUpdateCmd() *cli.Command {
 			"families or the peer group's). --auth-mode replaces the whole auth setting, so give\n" +
 			"--md5-password-ref or --tcp-ao-keychain/--tcp-ao-send-id with it; --md5-password-ref alone\n" +
 			"changes only the reference. --hold-time without --keepalive sets keepalive to hold/3.\n" +
-			"--peer-group on a peer in no group also makes it take the families and timers that are\n" +
-			"not given from the group, as a peer added to it does; a member that moves to another\n" +
-			"group keeps the ones it has of its own.\n" +
+			"--peer-group on a peer in no group also makes it take from the group the families and\n" +
+			"timers that are not given and that it holds at their defaults, as a peer added to the\n" +
+			"group does; values it was given, and those of a member that moves to another group, stay.\n" +
 			"--bfd=false removes the peer's own BFD setting (a peer group's BFD still applies); the\n" +
 			"--bfd-* flags change one setting of the peer's own BFD and need it on (or --bfd).",
 		Flags: flags,
