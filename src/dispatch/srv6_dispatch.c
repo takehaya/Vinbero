@@ -78,8 +78,16 @@ static __always_inline int l3_for_kernel_v4(struct iphdr *iph)
 // kernel owns too, the node's own address under a covering headend entry),
 // a route with a lightweight tunnel of the kernel's own (seg6local, seg6
 // encap), a port that does not forward, and a destination it refuses.
-static __always_inline int slot_empty_verdict(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4)
+//
+// A packet of a tenant VRF (vrf_id != 0, headend entries only) still goes to
+// the kernel: the lookup would run on the ingress port, which for a tagged
+// AC is not the VLAN device enslaved to the VRF, and so would read the main
+// table, not the VRF's. The kernel routes it in the tenant's VRF.
+static __always_inline int slot_empty_verdict(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4,
+                                              __u32 vrf_id)
 {
+    if (vrf_id != 0)
+        return XDP_PASS;
     return srv6_fib_kernel_verdict(ctx, l3_offset, is_v4, STATS_SLOT_EMPTY_DROP);
 }
 
@@ -120,7 +128,7 @@ static __always_inline int process_headend_v4(
 
     if (irb)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
-    return slot_empty_verdict(ctx, l3_offset, 1);
+    return slot_empty_verdict(ctx, l3_offset, 1, vrf_id);
 }
 
 static __always_inline int process_headend_v6(
@@ -156,7 +164,7 @@ static __always_inline int process_headend_v6(
 
     if (irb)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
-    return slot_empty_verdict(ctx, l3_offset, 0);
+    return slot_empty_verdict(ctx, l3_offset, 0, vrf_id);
 }
 
 static __always_inline int process_srv6_decap_nosrh(
@@ -183,7 +191,7 @@ static __always_inline int process_srv6_decap_nosrh(
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_NOSRH, nh, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
 
-    return slot_empty_verdict(ctx, l3_offset, 0);
+    return slot_empty_verdict(ctx, l3_offset, 0, 0);
 }
 
 static __always_inline int process_srv6_localsid(
@@ -221,5 +229,5 @@ static __always_inline int process_srv6_localsid(
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
 
-    return slot_empty_verdict(ctx, l3_offset, 0);
+    return slot_empty_verdict(ctx, l3_offset, 0, 0);
 }

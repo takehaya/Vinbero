@@ -126,3 +126,37 @@ func TestXDPProgEmptySlot_DropsWhatTheKernelWouldForward(t *testing.T) {
 		}
 	}
 }
+
+// A headend entry of a tenant VRF whose slot has no program leaves the
+// packet to the kernel, which routes it in that VRF. The lookup here would
+// run on the ingress port, which for a tagged AC is not the VLAN device in
+// the VRF, and would read the main table instead: a CE's packet to an
+// address of the PE in its VRF would be dropped for the main table's route.
+func TestXDPProgEmptySlot_TenantVRFGoesToTheKernel(t *testing.T) {
+	port := slotEmptyEnv(t)
+	h := newXDPTestHelperWithStats(t)
+	const tenant = 7
+	must(t, "SetIngressPolicy", h.mapOps.SetIngressPolicy(true, false, 0))
+	must(t, "SetIngressVrf", h.mapOps.SetIngressVrf(map[IngressACKey]uint32{{Ifindex: port}: tenant}))
+	t.Cleanup(func() {
+		_ = h.mapOps.SetIngressVrf(map[IngressACKey]uint32{})
+		_ = h.mapOps.SetIngressPolicy(false, false, 0)
+	})
+	var src [16]byte
+	copy(src[:], net.ParseIP("fd00:5e::1").To16())
+	segs := [10][16]byte{}
+	copy(segs[0][:], net.ParseIP("fd00:5e:5e::99").To16())
+	entry := &HeadendEntry{Mode: emptyHeadendSlot, NumSegments: 1, SrcAddr: src, Segments: segs}
+	must(t, "create the tenant's entry", h.mapOps.CreateHeadendV4In(tenant, "198.51.100.0/24", entry, OwnerRPC))
+	t.Cleanup(func() { _ = h.mapOps.DeleteHeadendV4In(tenant, "198.51.100.0/24", OwnerRPC) })
+
+	pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.1.1.1"), net.ParseIP("198.51.100.1"))
+	must(t, "build the packet", err)
+	before := readStatPackets(t, h)["SLOT_EMPTY_DROP"]
+	if ret, _ := h.runOnIfindex(pkt, port); ret != XDP_PASS {
+		t.Errorf("action = %d, want XDP_PASS (the main table routes the destination)", ret)
+	}
+	if got := readStatPackets(t, h)["SLOT_EMPTY_DROP"]; got != before {
+		t.Errorf("SLOT_EMPTY_DROP = %d, want %d", got, before)
+	}
+}

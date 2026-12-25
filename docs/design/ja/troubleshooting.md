@@ -48,7 +48,7 @@ vinbero stats slot reset
 | `PKT_PARSE_DROP` | パケット長不足、必須 aux 欠落、`bpf_xdp_adjust_head` 失敗、segment 数の不正で破棄した | 入力フレームの MTU・VLAN タグ長と、対象 SID / Headend エントリの aux 設定を確認する |
 | `SRH_INVALID_DROP` | SRH の `segments_left > first_segment + 1` (reduced SRH を含む範囲超過)、`hdrlen` 不足、または PSP/USP の SRH 除去に失敗した | 送信元ノードが生成した SRH の `Hdr Ext Len`・`Last Entry`・`Segments Left` を確認する |
 | `HOP_LIMIT_DROP` | トランジット SID (End / End.X / End.T / uN / uA / uT / REPLACE / End.M.GTP6.D) または End.X USD の内側パケットで Hop Limit / TTL が 1 以下だった | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認する |
-| `SLOT_EMPTY_DROP` | SID または L3 の headend entry が program の無い plugin の slot を指しており (plugin が未登録、または起動時の load し直しに失敗した)、kernel が届いたままのパケットを転送するところだった。headend entry ならトンネルの外へ、SID ならその SID を覆う経路へ出て行く。kernel が転送しないパケット (この node のアドレスあて、kernel 自身の seg6local や seg6 encap の経路、経路の無い宛先、転送しないポート) は kernel へ渡す | `vinbero plugin list` で slot を、起動時の log で load に失敗した plugin を確認し、`vinbero plugin register` で登録し直す |
+| `SLOT_EMPTY_DROP` | SID または L3 の headend entry が program の無い plugin の slot を指しており (plugin が未登録、または起動時の load し直しに失敗した)、kernel が届いたままのパケットを転送するところだった。headend entry ならトンネルの外へ、SID ならその SID を覆う経路へ出て行く。kernel が転送しないパケット (この node のアドレスあて、kernel 自身の seg6local や seg6 encap の経路、経路の無い宛先、転送しないポート) は kernel へ渡す。tenant の VRF の headend entry のパケットも kernel へ渡し、kernel がその VRF で経路を引く | `vinbero plugin list` で slot を、起動時の log で load に失敗した plugin を確認し、`vinbero plugin register` で登録し直す |
 | `SEGMENTS_LEFT_DROP` | segment list を終える SID (End.DX4 / DX6 / DT4 / DT6 / DT46 / DX2 / DX2V / DT2 / DT2M) に、SRH の Segments Left が 0 より大きいパケットが届き、RFC 8986 のとおり破棄した。kernel へ渡すと、kernel が変更の無いまま転送するか、SID が End であるかのように segment list を進める | 送信側の headend が作る segment list を確認する。service SID は最後の segment でなければならない |
 
 ### Headend 外側カプセル化 / ECMP
