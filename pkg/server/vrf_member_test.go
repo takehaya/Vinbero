@@ -9,9 +9,14 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/vinbero"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // VrfBridgeMemberAdd / Remove drive the bridge ops of the attached facet and
@@ -211,5 +216,47 @@ func TestVrfServer_BridgeDetachRefusesRuntimeMembers(t *testing.T) {
 		VrfName: "evi-100", InterfaceName: "vb0123456789a",
 	})); err != nil {
 		t.Errorf("VrfBridgeMemberRemove after the detach: %v", err)
+	}
+}
+
+// VrfBridgeAttach and VrfBridgeMemberAdd hand the members they enslave to
+// the bridge member check, which warns about a VLAN device of an AC; a
+// failed add checks nothing.
+func TestVrfServer_BridgeMembersChecked(t *testing.T) {
+	s, _, _, _, _ := newTestVrfServerBridge(nil)
+	var checked []string
+	s.SetBridgeMemberCheck(func(bridge string, members []string) {
+		checked = append(checked, bridge+":"+strings.Join(members, ","))
+	})
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100, Members: []string{"eth2.100"}},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	if _, err := s.VrfBridgeMemberAdd(context.Background(), connect.NewRequest(&v1.VrfBridgeMemberAddRequest{
+		VrfName: "evi-100", InterfaceName: "eth3.200",
+	})); err != nil {
+		t.Fatalf("VrfBridgeMemberAdd: %v", err)
+	}
+	if _, err := s.VrfBridgeMemberAdd(context.Background(), connect.NewRequest(&v1.VrfBridgeMemberAddRequest{
+		VrfName: "missing", InterfaceName: "eth4.300",
+	})); err == nil {
+		t.Fatal("VrfBridgeMemberAdd to a missing VRF succeeded")
+	}
+	if want := []string{"br100:eth2.100", "br100:eth3.200"}; !slices.Equal(checked, want) {
+		t.Errorf("checked %v, want %v", checked, want)
+	}
+}
+
+// Setup hands the VRF service the L2 circuits' bridge member check, so the
+// members VrfBridgeAttach and VrfBridgeMemberAdd enslave are checked.
+func TestSetupInstallsTheBridgeMemberCheck(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.InternalConfig.Server.BindAddress = lifecycleAddr
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
+	s.SetL2Circuits(vinbero.NewL2Circuits(nil, nil, nil))
+	s.Setup()
+	if s.vrfSrv == nil || s.vrfSrv.bridgeMembers == nil {
+		t.Fatal("Setup did not install the bridge member check")
 	}
 }
