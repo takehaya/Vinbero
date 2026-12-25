@@ -343,31 +343,55 @@ func (a *Applier) settleMUPSlotsLocked() int {
 // reconcileMUPT1STGroup / reconcileMUPT2STGroup evaluate the sessions of one
 // group in order and return how many writes failed. A session that arrives
 // or moves is evaluated with its group, so that it does not take a free
-// entry ahead of a session of a lower RD that waits for it. The sessions
-// that move to another VRF go first (settleMUPMoves); then the group is
-// ordered again, as the moves changed which sessions have an entry.
+// entry ahead of a session of a lower RD that waits for it.
 func (a *Applier) reconcileMUPT1STGroup(g string) int {
-	failed := settleMUPMoves(a.mupT1STGroupKeys(g), a.mupT1STMove, a.reconcileMUPT1ST)
-	for _, k := range a.mupT1STGroupKeys(g) {
-		if !a.reconcileMUPT1ST(k) {
-			failed++
-		}
-	}
-	return failed
+	return reconcileMUPGroup(mupGroupOps[mupT1STKey]{
+		keys:      func() []mupT1STKey { return a.mupT1STGroupKeys(g) },
+		stays:     a.mupT1STStays,
+		classify:  a.mupT1STMove,
+		reconcile: a.reconcileMUPT1ST,
+	})
 }
 
-// A withdrawn uplink session whose removal failed before is removed first,
-// so that the entry it frees is free when the others move.
 func (a *Applier) reconcileMUPT2STGroup(g mupFTEID) int {
+	return reconcileMUPGroup(mupGroupOps[mupT2STKey]{
+		keys:      func() []mupT2STKey { return a.mupT2STGroupKeys(g) },
+		stays:     a.mupT2STStays,
+		classify:  a.mupT2STMove,
+		reconcile: a.reconcileMUPT2ST,
+	})
+}
+
+// mupGroupOps is what reconcileMUPGroup needs of one group: its sessions in
+// order, which of them have an entry they do not move (or are withdrawn),
+// where a moving one stands, and how to evaluate one.
+type mupGroupOps[K comparable] struct {
+	keys      func() []K
+	stays     func(K) bool
+	classify  func(K) (mupMoveKind, K)
+	reconcile func(K) bool
+}
+
+// reconcileMUPGroup evaluates one group in three steps. The sessions that
+// have an entry and do not move go first, so that one letting its entry go
+// (withdrawn, its SID gone) frees it before the others move. Then the moves
+// (settleMUPMoves). Then every session, in the order the moves left: a
+// session that gave up its entry waits behind lower RDs. A session whose
+// new entry is held by a session that leaves it keeps its old entry, and
+// moves when the new one is let go.
+func reconcileMUPGroup[K comparable](ops mupGroupOps[K]) int {
 	failed := 0
-	for _, k := range a.mupT2STGroupKeys(g) {
-		if st := a.mupT2ST[k]; st != nil && st.withdrawn && !a.reconcileMUPT2ST(k) {
+	for _, k := range ops.keys() {
+		if ops.stays(k) && !ops.reconcile(k) {
 			failed++
 		}
 	}
-	failed += settleMUPMoves(a.mupT2STGroupKeys(g), a.mupT2STMove, a.reconcileMUPT2ST)
-	for _, k := range a.mupT2STGroupKeys(g) {
-		if !a.reconcileMUPT2ST(k) {
+	failed += settleMUPMoves(ops.keys(), ops.classify, ops.reconcile)
+	for _, k := range ops.keys() {
+		if kind, _ := ops.classify(k); kind == mupMoveBlockedLeft {
+			continue
+		}
+		if !ops.reconcile(k) {
 			failed++
 		}
 	}
@@ -382,49 +406,32 @@ const (
 	mupNoMove          mupMoveKind = iota // not installed, or staying
 	mupMoveFree                           // no other session holds the entry there
 	mupMoveBlocked                        // a session that stays, or an earlier run's entry, holds it
-	mupMoveBlockedLeft                    // a session that moves away itself holds it
+	mupMoveBlockedLeft                    // a session that leaves it holds it: it moves, or it is withdrawn
 )
 
 // settleMUPMoves evaluates the sessions of one group (keys, in order) that
 // move to another VRF, one at a time, until none is left: the first whose
 // entry there is free moves; else the first that a staying holder blocks
-// gives up its entry and waits; else (the holders move in a cycle) the
-// holder of the first blocked one's entry gives its entry up, which lets
-// that one move. So of the sessions that move to one entry, the first in
-// order takes it however the moves are chained, and a session gives up its
-// entry only when it cannot get the new one. Each session is evaluated at
-// most once; keys is one group, a handful of sessions. It returns how many
-// writes failed.
+// gives up its entry and waits; else, when the holders move in a cycle,
+// the holder of the entry the first session of the cycle moves to gives
+// its entry up, which lets that one move. A session whose holder leaves
+// otherwise (its move failed, it is withdrawn) is left as it is. So of the
+// sessions that move to one entry, the first in order takes it however the
+// moves are chained, and a session gives up its entry only when it cannot
+// get the new one. Each session is evaluated at most once; keys is one
+// group, a handful of sessions. It returns how many writes failed.
 func settleMUPMoves[K comparable](keys []K, classify func(K) (mupMoveKind, K), reconcile func(K) bool) int {
 	done := make([]bool, len(keys))
 	failed := 0
 	for {
-		first := [mupMoveBlockedLeft + 1]int{-1, -1, -1, -1}
-		var holder K
-		for i, k := range keys {
-			if done[i] {
-				continue
-			}
-			kind, h := classify(k)
-			if kind != mupNoMove && first[kind] < 0 {
-				first[kind] = i
-				if kind == mupMoveBlockedLeft {
-					holder = h
-				}
-			}
+		next := firstMUPMove(keys, done, classify, mupMoveFree)
+		if next < 0 {
+			next = firstMUPMove(keys, done, classify, mupMoveBlocked)
 		}
-		var next int
-		switch {
-		case first[mupMoveFree] >= 0:
-			next = first[mupMoveFree]
-		case first[mupMoveBlocked] >= 0:
-			next = first[mupMoveBlocked]
-		case first[mupMoveBlockedLeft] >= 0:
-			next = first[mupMoveBlockedLeft]
-			if j := slices.Index(keys, holder); j >= 0 && !done[j] {
-				next = j
-			}
-		default:
+		if next < 0 {
+			next = mupMoveCycleBreaker(keys, done, classify)
+		}
+		if next < 0 {
 			return failed
 		}
 		done[next] = true
@@ -434,8 +441,57 @@ func settleMUPMoves[K comparable](keys []K, classify func(K) (mupMoveKind, K), r
 	}
 }
 
+func firstMUPMove[K comparable](keys []K, done []bool, classify func(K) (mupMoveKind, K), kind mupMoveKind) int {
+	for i, k := range keys {
+		if !done[i] {
+			if c, _ := classify(k); c == kind {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// mupMoveCycleBreaker returns the session to give up its entry for the
+// first cycle of moves keys has (each session's new entry held by the next
+// one), or -1: the holder of the entry the cycle's first session moves to.
+func mupMoveCycleBreaker[K comparable](keys []K, done []bool, classify func(K) (mupMoveKind, K)) int {
+	for i, k := range keys {
+		if c, _ := classify(k); done[i] || c != mupMoveBlockedLeft {
+			continue
+		}
+		path := []int{i}
+		for cur := i; ; {
+			c, h := classify(keys[cur])
+			next := slices.Index(keys, h)
+			if c != mupMoveBlockedLeft || next < 0 {
+				break // the chain ends at a holder that leaves otherwise
+			}
+			if p := slices.Index(path, next); p >= 0 {
+				_, h := classify(keys[slices.Min(path[p:])])
+				if j := slices.Index(keys, h); j >= 0 && !done[j] {
+					return j
+				}
+				break
+			}
+			path = append(path, next)
+			cur = next
+		}
+	}
+	return -1
+}
+
+// mupT1STStays reports whether a downlink session has an entry in the VRF
+// its route names.
+func (a *Applier) mupT1STStays(k mupT1STKey) bool {
+	st := a.mupT1ST[k]
+	_, moves := a.mupT1STMoveTarget(st)
+	return st != nil && st.installedSID != "" && !moves
+}
+
 // mupT1STMove classifies a downlink session for settleMUPMoves, with the
-// session holding the entry it moves to.
+// session holding the entry it moves to. A holder whose session is gone
+// (its removal is retried, mupT1STStale) leaves.
 func (a *Applier) mupT1STMove(k mupT1STKey) (mupMoveKind, mupT1STKey) {
 	var none mupT1STKey
 	vrf, moves := a.mupT1STMoveTarget(a.mupT1ST[k])
@@ -446,7 +502,11 @@ func (a *Applier) mupT1STMove(k mupT1STKey) (mupMoveKind, mupT1STKey) {
 	if !held || !h.blocks(bpf.OwnerBGPMUP(a.localASN, k.rd), k) {
 		return mupMoveFree, none
 	}
-	if _, leaves := a.mupT1STMoveTarget(a.mupT1ST[h.key]); h.key != none && leaves {
+	if h.key == none {
+		return mupMoveBlocked, none // an earlier run's entry, until the sweep
+	}
+	hs := a.mupT1ST[h.key]
+	if _, leaves := a.mupT1STMoveTarget(hs); hs == nil || leaves {
 		return mupMoveBlockedLeft, h.key
 	}
 	return mupMoveBlocked, none
@@ -463,7 +523,19 @@ func (a *Applier) mupT1STMoveTarget(st *mupSessionState) (uint32, bool) {
 	return vrf, vrf != st.headendVRF
 }
 
-// mupT2STMove is mupT1STMove for an uplink session.
+// mupT2STStays is mupT1STStays for an uplink session; a withdrawn one
+// counts, as it is to be removed first.
+func (a *Applier) mupT2STStays(k mupT2STKey) bool {
+	st := a.mupT2ST[k]
+	if st == nil {
+		return false
+	}
+	_, moves := a.mupT2STMoveTarget(st)
+	return st.withdrawn || (st.installedSID != "" && !moves)
+}
+
+// mupT2STMove is mupT1STMove for an uplink session; a withdrawn holder
+// leaves.
 func (a *Applier) mupT2STMove(k mupT2STKey) (mupMoveKind, mupT2STKey) {
 	var none mupT2STKey
 	inst, moves := a.mupT2STMoveTarget(a.mupT2ST[k])
@@ -474,7 +546,11 @@ func (a *Applier) mupT2STMove(k mupT2STKey) (mupMoveKind, mupT2STKey) {
 	if !held || !h.blocks(bpf.OwnerBGPMUP(a.localASN, k.rd), k) {
 		return mupMoveFree, none
 	}
-	if _, leaves := a.mupT2STMoveTarget(a.mupT2ST[h.key]); h.key != none && leaves {
+	if h.key == none {
+		return mupMoveBlocked, none // an earlier run's entry, until the sweep
+	}
+	hs := a.mupT2ST[h.key]
+	if _, leaves := a.mupT2STMoveTarget(hs); hs == nil || hs.withdrawn || leaves {
 		return mupMoveBlockedLeft, h.key
 	}
 	return mupMoveBlocked, none
