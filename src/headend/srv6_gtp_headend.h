@@ -185,6 +185,13 @@ static __always_inline int gtp4_d_build_srv6(
 // gtp4_d_parse validates the GTP-U/IPv4 packet and parses its header. Shared
 // preamble for both H.M.GTP4.D variants. Returns 0 on success (gtp_info
 // populated), or an XDP action (>0) to return immediately.
+//
+// A fragment (More Fragments set or a non-zero Fragment Offset) goes to the
+// kernel as it is. The first one holds only part of the inner packet, and
+// a later one starts with bytes of the inner packet, which the UE chooses,
+// so parsing it as UDP and GTP-U would take them for a TEID. Over IPv6 a
+// fragment has a Fragment header, so its Next Header is not UDP and the
+// GTP6 paths leave it alone already.
 static __always_inline int gtp4_d_parse(
     struct xdp_md *ctx,
     struct iphdr *iph,
@@ -193,6 +200,8 @@ static __always_inline int gtp4_d_parse(
     void *data_end = (void *)(long)ctx->data_end;
 
     if (iph->protocol != IPPROTO_UDP)
+        return XDP_PASS;
+    if (iph->frag_off & bpf_htons(0x3FFF)) // IP_MF | IP_OFFSET
         return XDP_PASS;
     if (iph->ihl < 5)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
