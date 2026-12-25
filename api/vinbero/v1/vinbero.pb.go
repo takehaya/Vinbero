@@ -3964,7 +3964,7 @@ type EthernetSegment struct {
 	// ES. Required when local_attached=true so DF judgement can compare against
 	// df_pe_src_addr. With BGP on it must then be a routable IPv6 address (not
 	// IPv4, IPv4-mapped, ::, loopback, link-local or multicast), as DF election
-	// and RT4 need; without BGP any IPv6 address other than ::. Ignored
+	// and RT4 need; without BGP any IP address other than ::. Ignored
 	// otherwise.
 	LocalPeSrcAddr string `protobuf:"bytes,3,opt,name=local_pe_src_addr,json=localPeSrcAddr,proto3" json:"local_pe_src_addr,omitempty"`
 	// df_pe_src_addr names the current Designated Forwarder for this ES. Empty
