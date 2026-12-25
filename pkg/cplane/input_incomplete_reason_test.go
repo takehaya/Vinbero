@@ -37,4 +37,7 @@ func TestInputIncompleteWithoutAReasonIsNamed(t *testing.T) {
 	if st.InputReady || !strings.Contains(st.InputFault, "the plugin reported its input incomplete") {
 		t.Fatalf("ready %v, fault %q; want the plugin's report named", st.InputReady, st.InputFault)
 	}
+	if _, ok := p.ops.inputRecoveryAt(); !ok {
+		t.Fatal("no replay was scheduled to recover the input")
+	}
 }

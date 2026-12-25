@@ -95,11 +95,10 @@ func TestStrictInputFailureReplaysWithABoundedWait(t *testing.T) {
 	routes := resyncRoutes(t, 4)
 	src.setRib(routes...)
 	before := snapshotCount(src)
+	failedAt := time.Now()
 	for _, r := range routes[:3] {
 		src.emit("custom-behavior", r)
 	}
-	waitFor(t, "the strict input failure", func() bool { return recoveryFailures(p) >= 1 })
-	failedAt := time.Now()
 	waitFor(t, "five strict failures in a row", func() bool { return recoveryFailures(p) >= 5 })
 	// The four replays waited 10, 20, 40 and 40 ms.
 	if took := time.Since(failedAt); took < 110*time.Millisecond {
@@ -321,6 +320,34 @@ func TestReplayBeganDuringACleanupAsksForAnother(t *testing.T) {
 	p.mu.Unlock()
 	if !p.takeInputRecoveryReplay() {
 		t.Fatal("no replay was asked for after the cleanup")
+	}
+}
+
+// A failure within the quiet minute after the replay that recovered the
+// input continues the run; one after it starts a new run.
+func TestStrictInputRecoveryQuietMinute(t *testing.T) {
+	p, _ := compositionOps(t)
+	t0 := time.Now()
+	fail := func(at time.Time) int {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.recovery.failedSince = false // a replay began
+		p.askRecoveryAfterStrictFailureLocked("input: max_paths exceeded", at)
+		return p.recovery.failures
+	}
+	recover := func(at time.Time) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.noteRecoveredLocked(at)
+	}
+	fail(t0)
+	recover(t0.Add(time.Second))
+	if n := fail(t0.Add(2 * time.Second)); n != 2 {
+		t.Fatalf("a failure within the quiet minute counted %d, want 2", n)
+	}
+	recover(t0.Add(3 * time.Second))
+	if n := fail(t0.Add(3*time.Second + inputRecoveryQuiet)); n != 1 {
+		t.Fatalf("a failure after the quiet minute counted %d, want 1", n)
 	}
 }
 
