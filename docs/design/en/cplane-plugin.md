@@ -1714,7 +1714,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
 | `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
-| `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module that could not finish initialization or configure. |
+| `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module or a native controller that could not finish initialization or configure, for example by a panic or by overrunning the call deadline. |
 
 The registration checks look at the request's content (family, input policy, scope) first and the
 backend after it, and only then check conflicts with other plugins. Even on a daemon with native disabled,

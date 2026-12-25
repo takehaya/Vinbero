@@ -116,6 +116,11 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 		return err
 	})
 	if err != nil {
+		if i.closed || ctx.Err() != nil {
+			// The controller panicked or overran its deadline, or the caller
+			// gave up: none of these is a config the controller refused.
+			return nil, fmt.Errorf("native configure: %w", err)
+		}
 		return nil, fmt.Errorf("%w: native configure: %w", wasm.ErrAdmission, err)
 	}
 	return i, nil
