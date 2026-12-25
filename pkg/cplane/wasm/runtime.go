@@ -25,12 +25,19 @@ type Limits struct {
 	// CallTimeout bounds one call into the guest.
 	//
 	// wazero has no fuel metering: the only way to stop a running guest is
-	// to cancel its context, which closes the module. A call that overruns
-	// therefore costs the instance, not just the call, and the plugin is
-	// re-instantiated and replayed. Budgets are per call rather than per
-	// batch of work for that reason -- a long replay is delivered in
-	// chunks so each chunk gets its own budget, instead of one deadline
-	// that a large RIB is guaranteed to blow.
+	// to cancel its context, which closes the module. wazero notices that at
+	// the head of a loop. The host charges a counter at the start of every
+	// function that does not start with a loop and after every call of the
+	// module's own code, and checks when it runs out, and checks after every
+	// call of a host function and before memory.grow, ref.func, every table
+	// instruction that copies, fills, grows or initializes, and every bulk
+	// memory instruction whose length is not a small constant
+	// (terminationCheck), so code without loops is stopped too. A call
+	// that overruns therefore costs the instance, not just the call, and
+	// the plugin is re-instantiated and replayed. Budgets are per call
+	// rather than per batch of work for that reason -- a long replay is
+	// delivered in chunks so each chunk gets its own budget, instead of one
+	// deadline that a large RIB is guaranteed to blow.
 	CallTimeout time.Duration
 	// MaxBufferBytes caps a single buffer handed to or returned by the
 	// guest.
@@ -284,9 +291,21 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 			ErrAdmission, len(cfg.Module), limits.MaxModuleBytes)
 	}
 
+	// wazero allocates what a module declares, such as the size of its
+	// tables, before anything else limits it, so the declarations are
+	// checked and bounded first and the bounded module is what compiles.
+	bounded, err := boundModule(cfg.Module)
+	if err != nil {
+		return nil, err
+	}
+
+	// The bounded module's code is not at the offsets a DWARF section of the
+	// original describes. DWARF would name the wrong source lines in a
+	// trap's stack trace, so it is not used.
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(limits.MaxMemoryPages).
-		WithCloseOnContextDone(true)
+		WithCloseOnContextDone(true).
+		WithDebugInfoEnabled(false)
 	if cfg.CompilationCache != nil {
 		rtCfg = rtCfg.WithCompilationCache(cfg.CompilationCache)
 	}
@@ -307,7 +326,7 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		inst.nowMonotonic = func() int64 { return monotonicSince(inst.started) }
 	}
 
-	compiled, err := rt.CompileModule(ctx, cfg.Module)
+	compiled, err := rt.CompileModule(ctx, bounded)
 	if err != nil {
 		_ = rt.Close(ctx)
 		return nil, fmt.Errorf("%w: compile: %w", ErrAdmission, err)

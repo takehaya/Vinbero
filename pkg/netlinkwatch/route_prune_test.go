@@ -72,7 +72,7 @@ func TestRouteWatcherSkipsDumpsOnUnrelatedAndCleanPodDel(t *testing.T) {
 		}
 		var out []netlink.Route
 		for _, r := range table {
-			p, ok := redistributed(map[int]struct{}{unix.RTPROT_STATIC: {}}, int(r.Protocol), r.Dst)
+			p, ok := redistributed(map[int]struct{}{unix.RTPROT_STATIC: {}}, &r)
 			if ok && prefixMatchesFamily(p, family) {
 				out = append(out, r)
 			}
@@ -474,7 +474,7 @@ func TestRouteWatcherMixedFamilyTablePrunesOnlyAffectedFamily(t *testing.T) {
 		calls = append(calls, familyListCall{family: family, table: tb})
 		var out []netlink.Route
 		for _, r := range table {
-			p, ok := redistributed(map[int]struct{}{unix.RTPROT_STATIC: {}}, int(r.Protocol), r.Dst)
+			p, ok := redistributed(map[int]struct{}{unix.RTPROT_STATIC: {}}, &r)
 			if ok && prefixMatchesFamily(p, family) {
 				out = append(out, r)
 			}
