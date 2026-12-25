@@ -872,18 +872,7 @@ func (a *Applier) ReconcileTracked() error {
 
 	a.mupMu.Lock()
 	release = a.vrfBindings.VRF().HoldIDs()
-	a.retryMUPOwnedCleanup()
-	mupFailed += a.retryMUPT1STStale() + a.payMUPGateDebt() + a.retrySweepRetainedMUPLocked()
-	for k := range a.mupT1ST {
-		if !a.reconcileMUPT1ST(k) {
-			mupFailed++
-		}
-	}
-	for k := range a.mupT2ST {
-		if !a.reconcileMUPT2ST(k) {
-			mupFailed++
-		}
-	}
+	mupFailed += a.reconcileTrackedMUPLocked()
 	a.mupWriteFailed = false
 	release()
 	a.mupMu.Unlock()

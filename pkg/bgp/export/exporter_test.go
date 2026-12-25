@@ -355,6 +355,35 @@ func TestOnRouteWithdrawMirrorsAdvertise(t *testing.T) {
 	}
 }
 
+// IPv4 link-local prefixes are ordinary unicast inside a VRF (a static route
+// to a metadata address, a /30 on a tunnel): they are advertised as VPNv4
+// and withdrawn like any other prefix.
+func TestOnRouteAdvertisesIPv4LinkLocalPrefixes(t *testing.T) {
+	for _, cidr := range []string{"169.254.169.254/32", "169.254.10.0/30"} {
+		t.Run(cidr, func(t *testing.T) {
+			e, adv, _ := newTestExporter(t)
+			b := testBinding()
+			b.RD = "65000:7"
+			if _, err := e.EnableVRF(b); err != nil {
+				t.Fatalf("EnableVRF: %v", err)
+			}
+			prefix := netip.MustParsePrefix(cidr)
+			e.OnRoute(testTable, prefix, true)
+			if len(adv.advertised) != 1 || len(adv.withdrawn) != 0 {
+				t.Fatalf("advertised %+v and withdrew %+v, want %s advertised", adv.advertised, adv.withdrawn, cidr)
+			}
+			want := bgp.RouteKey{Family: bgp.FamilyVPNv4, Prefix: cidr, RD: "65000:7"}
+			if got := adv.advertised[0]; got.Key() != want || !slices.Equal(got.RTs, []string{"65000:100"}) {
+				t.Fatalf("advertised %+v with RTs %v, want %+v with RT 65000:100", got.Key(), got.RTs, want)
+			}
+			e.OnRoute(testTable, prefix, false)
+			if len(adv.withdrawn) != 1 || adv.withdrawn[0] != want {
+				t.Errorf("withdrawn %+v, want %+v", adv.withdrawn, want)
+			}
+		})
+	}
+}
+
 func TestDisableVRFWithdrawsAllAndReleases(t *testing.T) {
 	e, adv, sid := newTestExporter(t)
 	if _, err := e.EnableVRF(testBinding()); err != nil {

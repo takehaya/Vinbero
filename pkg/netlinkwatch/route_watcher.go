@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -31,7 +30,9 @@ type RouteSink interface {
 // can never match and a received route is never advertised back out. "static"
 // covers RTPROT_STATIC only (controller-authored static routes); RTPROT_BOOT,
 // the default protocol for an unqualified `ip route add`, is intentionally
-// excluded so a casually-added route does not leak into the VPN.
+// excluded so a casually-added route does not leak into the VPN. Of the
+// routes of these protocols, redistributed leaves out the broadcast, anycast
+// and multicast ones and the IPv6 link-local and the multicast prefixes.
 var protocolNames = map[string][]int{
 	"connected": {unix.RTPROT_KERNEL},
 	"static":    {unix.RTPROT_STATIC},
@@ -63,9 +64,10 @@ type RouteWatcher struct {
 	// wakes follow for them. Guarded by mu.
 	syncPending map[uint32]struct{}
 	syncKick    chan struct{}
-	// removed holds, per table, the prefixes an RTM_DELROUTE named since
-	// the last recheckRemoved, under the registration the event was read
-	// under. Only the goroutine that follows the subscription touches it.
+	// removed holds, per table, the prefixes an RTM_DELROUTE or a
+	// replacement (noteReplaced) named since the last recheckRemoved, under
+	// the registration the event was read under. Only the goroutine that
+	// follows the subscription touches it.
 	removed map[uint32]*removedRoutes
 	// listSpacing is how many times as long as the last listing pass that
 	// route, link, address or nexthop events started the next one waits
@@ -123,8 +125,9 @@ type RouteWatcher struct {
 }
 
 // removedRoutes are the prefixes of one table whose route an RTM_DELROUTE
-// removed, and the links of those routes, waiting for recheckRemoved to read
-// the table.
+// or a replacement removed, and the links of those routes (of the route
+// that replaced it, for a replacement: the kernel names no other), waiting
+// for recheckRemoved to read the table.
 type removedRoutes struct {
 	reg      tableReg
 	prefixes map[netip.Prefix]struct{}
@@ -539,13 +542,13 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 	}
 }
 
-// listDue rechecks the tables RTM_DELROUTEs removed routes from
-// (recheckRemoved) and runs the prune asked for when pruneDue. It takes the
-// prunes asked for so far first: one asked for while this pass runs (a
-// second prune whose timer fires) waits for the route updates that come
-// meanwhile, on the next pass. Then it handles the route updates already
-// queued, so a burst of removals (a deleted VRF device, a link whose IPv6
-// routes go) reads each table once, and an explicit RTM_DELROUTE that
+// listDue rechecks the tables RTM_DELROUTEs and replacements removed
+// routes from (recheckRemoved) and runs the prune asked for when pruneDue.
+// It takes the prunes asked for so far first: one asked for while this pass
+// runs (a second prune whose timer fires) waits for the route updates that
+// come meanwhile, on the next pass. Then it handles the route updates
+// already queued, so a burst of removals (a deleted VRF device, a link whose
+// IPv6 routes go) reads each table once, and an explicit RTM_DELROUTE that
 // preceded RTM_DELLINK removes the link's routes before the prune decides
 // whether a table dump is needed. ok is false when the subscription ended
 // meanwhile; nothing was listed then.
@@ -610,18 +613,20 @@ func (w *RouteWatcher) prune(p pendingPrune) error {
 	return err
 }
 
-// recheckRemoved reads each table an RTM_DELROUTE removed a route from, in
-// the family of the removed prefixes, and delivers as removed only the
-// prefixes delivered as added for which the table holds no redistributed
-// route any more. Another route of the prefix (a second metric, a remaining
-// next hop of an IPv6 multipath route) keeps it: the kernel forwards on it,
-// and it sends no event that would add the prefix again. The kernel sends
-// an IPv4 RTM_DELROUTE before it takes the route out of the table, which a
-// dump can read without waiting for it, so a prefix the listing keeps may be
-// kept by the removed route itself: the links of the removed routes are
-// pruned again a settle delay later (pruneLater). A table whose listing
-// fails keeps its prefixes, and the error is returned so a resync, which
-// removes those whose route is gone, follows.
+// recheckRemoved reads each table an RTM_DELROUTE or a replacement
+// (noteReplaced) removed a route from, in the family of the removed
+// prefixes, and delivers as removed only the prefixes delivered as added for
+// which the table holds no redistributed route any more. Another route of
+// the prefix (a second metric, a remaining next hop of an IPv6 multipath
+// route) keeps it: the kernel forwards on it, and it sends no event that
+// would add the prefix again. The kernel sends an IPv4 RTM_DELROUTE before
+// it takes the route out of the table, which a dump can read without waiting
+// for it, so a prefix the listing keeps may be kept by the removed route
+// itself: the links of the removed routes are pruned again a settle delay
+// later (pruneLater). A replacement is notified once the replaced route is
+// gone, and its links are those of the route that replaced it. A table whose
+// listing fails keeps its prefixes, and the error is returned so a resync,
+// which removes those whose route is gone, follows.
 func (w *RouteWatcher) recheckRemoved() error {
 	removed := w.removed
 	w.removed = nil
@@ -772,10 +777,11 @@ const (
 	syncRemove     syncMode = iota // removals only
 	syncAddMissing                 // and adds of the prefixes not delivered as added
 	syncAddAll                     // and adds of every prefix
-	// syncRecheck is syncRemove for the prefixes of an RTM_DELROUTE (only),
-	// and each of them delivered again as the event left it
-	// (redeliverRechecked), so a sink reviews what it advertises as for any
-	// other route event (the exporter asks a plugin for its SID again).
+	// syncRecheck is syncRemove for the prefixes of an RTM_DELROUTE or a
+	// replacement (only), and each of them delivered again as the event
+	// left it (redeliverRechecked), so a sink reviews what it advertises as
+	// for any other route event (the exporter asks a plugin for its SID
+	// again).
 	syncRecheck
 )
 
@@ -825,8 +831,7 @@ func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, 
 // route of a one-family dump does not fit the kernel's first buffer, the
 // dump ends with no route and no error, while a dump of both families
 // fails then. The adds come from the last listing: a route gone by then, or
-// replaced by one of a protocol not redistributed, which sends no event the
-// watcher acts on, is not added.
+// replaced by one that is not redistributed, is not added.
 func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 	present, err := w.listPresent(table, r, r.family)
 	if err != nil {
@@ -867,9 +872,9 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 }
 
 // redeliverRechecked delivers each prefix of a recheck (r.order) again as
-// the RTM_DELROUTE that named it left it: as added when the last listing
-// holds it, as removed when no listing does and this recheck did not
-// remove it already (it was removed before). Every route event reached the
+// the event that named it left it: as added when the last listing holds
+// it, as removed when no listing does and this recheck did not remove it
+// already (it was removed before). Every route event reached the
 // sinks before the recheck existed, and the exporter asks a plugin for the
 // SID of a claimed VRF again on each. A prefix only the first listing held
 // stays as it is.
@@ -908,7 +913,7 @@ func addPresent(dst, src map[netip.Prefix]map[int]struct{}) {
 func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int) (map[netip.Prefix]map[int]struct{}, error) {
 	present := map[netip.Prefix]map[int]struct{}{}
 	err := w.eachTableRoute(dump, table, func(route *netlink.Route) {
-		p, ok := redistributed(r.protos, int(route.Protocol), route.Dst)
+		p, ok := redistributed(r.protos, route)
 		if !ok || !prefixMatchesFamily(p, r.family) {
 			return
 		}
@@ -1012,21 +1017,38 @@ func (w *RouteWatcher) handleRouteUpdate(u netlink.RouteUpdate) {
 	}
 	switch u.Type {
 	case unix.RTM_NEWROUTE:
-		w.deliverRoute(table, gen, protos, &u.Route)
+		if !w.deliverRoute(table, gen, protos, &u.Route) && u.NlFlags&unix.NLM_F_REPLACE != 0 {
+			w.noteReplaced(table, gen, protos, &u.Route)
+		}
 	case unix.RTM_DELROUTE:
-		w.noteRemoved(table, gen, protos, &u.Route)
+		if prefix, ok := redistributed(protos, &u.Route); ok {
+			w.noteRemoved(table, gen, protos, prefix, &u.Route)
+		}
 	}
 }
 
-// noteRemoved records the prefix and the links of a removed route the
-// table's registration gen redistributes for recheckRemoved. The table may
-// hold another route of the prefix. Prefixes noted under an earlier
-// registration are dropped: their removals would be dropped as well.
-func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
-	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
-	if !ok {
+// noteReplaced notes for recheckRemoved the prefix of a route that is not
+// redistributed and replaced another route in place (NLM_F_REPLACE), when
+// the prefix is delivered as added: the route it replaced may have been the
+// one redistributed, of another protocol or type, and the kernel sends no
+// RTM_DELROUTE for it.
+func (w *RouteWatcher) noteReplaced(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
+	if r.Dst == nil {
 		return
 	}
+	prefix, ok := fib.IPNetToPrefix(r.Dst)
+	if !ok || !w.Holds(table, prefix) {
+		return
+	}
+	w.noteRemoved(table, gen, protos, prefix, r)
+}
+
+// noteRemoved records prefix and the links of r, a removed route of it (or
+// the route that replaced one, noteReplaced), for recheckRemoved, under the
+// table's registration gen. The table may hold another route of the prefix.
+// Prefixes noted under an earlier registration are dropped: their removals
+// would be dropped as well.
+func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]struct{}, prefix netip.Prefix, r *netlink.Route) {
 	family := unix.AF_INET6
 	if prefix.Addr().Is4() {
 		family = unix.AF_INET
@@ -1060,27 +1082,87 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 // sink, recording its outgoing interface indices (removals go through
 // noteRemoved and recheckRemoved instead). A route checked against a
 // registration that was replaced meanwhile is dropped: the new one may not
-// redistribute its protocol, and would then drop its removal.
-func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) {
-	prefix, ok := redistributed(protos, int(r.Protocol), r.Dst)
+// redistribute its protocol, and would then drop its removal. It reports
+// whether the route is redistributed.
+func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) bool {
+	prefix, ok := redistributed(protos, r)
 	if !ok {
-		return
+		return false
 	}
 	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
+	return true
 }
 
-// redistributed returns the prefix of a route the protocol allowlist
-// passes.
-func redistributed(protos map[int]struct{}, proto int, dst *net.IPNet) (netip.Prefix, bool) {
-	if _, allow := protos[proto]; !allow {
+// redistributed returns the prefix of a route the table's registration
+// redistributes: one of a protocol of the allowlist protos, of a type that
+// reaches a destination of its own (skippedRouteTypes), whose prefix is not
+// IPv6 link-local or multicast (skippedPrefixes). It is the one check of every
+// route the watcher adds, keeps or removes, so the underlay, the built-in
+// VPN and EVPN RT5 and the claimed exports all leave out the same routes.
+func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, bool) {
+	if _, allow := protos[int(r.Protocol)]; !allow {
+		return netip.Prefix{}, false
+	}
+	if _, skip := skippedRouteTypes[r.Type]; skip {
 		return netip.Prefix{}, false
 	}
 	// A nil destination is the default route / a route with no prefix; nothing
 	// specific to advertise.
-	if dst == nil {
+	if r.Dst == nil {
 		return netip.Prefix{}, false
 	}
-	return fib.IPNetToPrefix(dst)
+	// An IPv6 route within ::ffff:0:0/96 (IPv4-mapped) gets an IPv4 address
+	// with its IPv6 length, which is no valid prefix: no family carries it.
+	p, ok := fib.IPNetToPrefix(r.Dst)
+	if !ok || !p.IsValid() || inSkippedPrefix(p) {
+		return netip.Prefix{}, false
+	}
+	return p, true
+}
+
+// skippedRouteTypes are the route types that are never redistributed. The
+// kernel adds them itself next to an address of a port in the table: the
+// IPv4 broadcast address of the subnet (RTN_BROADCAST), the IPv6
+// subnet-router anycast addresses of a forwarding host (RTN_ANYCAST) and
+// ff00::/8 (RTN_MULTICAST), all of protocol kernel. None needs a route of
+// its own: the first two lie within the route of their subnet, and a
+// receiving Vinbero hands multicast to its kernel. A route of type local
+// (the address itself) is redistributed: an IPv4 /32 on a loopback or VRF
+// device has no other route. Blackhole, unreachable and prohibit routes are
+// too, as the operator's way to advertise a prefix covered elsewhere or
+// dropped here.
+var skippedRouteTypes = map[int]struct{}{
+	unix.RTN_BROADCAST: {},
+	unix.RTN_ANYCAST:   {},
+	unix.RTN_MULTICAST: {},
+}
+
+// skippedPrefixes are the IPv6 link-local range and the multicast ranges. A
+// route whose prefix lies within one is never redistributed, whatever its
+// type: the kernel adds fe80::/64 (unicast) and the local route of each
+// port's link-local address. Such an address means nothing beyond its link,
+// and a receiving Vinbero hands packets to these ranges to its kernel before
+// the headend lookup, so their routes would only take up max_prefixes and
+// headend entries. IPv4 169.254.0.0/16 is not among them: inside a VRF it is
+// ordinary unicast (a static route to a metadata address, a /30 on a
+// tunnel), which the headend encapsulates like any other prefix, and the
+// kernel adds no route in it on its own; its broadcast routes stay out by
+// their type.
+var skippedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+// inSkippedPrefix reports whether p lies within one of skippedPrefixes. A
+// shorter prefix that covers one, such as the default route, does not.
+func inSkippedPrefix(p netip.Prefix) bool {
+	for _, s := range skippedPrefixes {
+		if p.Bits() >= s.Bits() && s.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 // send records the change in added and forwards it to every registered sink.
