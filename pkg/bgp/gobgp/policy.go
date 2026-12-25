@@ -448,7 +448,7 @@ func (s *Session) softResetPolicyDirection(ctx context.Context, srv *gobgpsrv.Bg
 		req.Direction = gobgpapi.ResetPeerRequest_DIRECTION_OUT
 	}
 	if err := srv.ResetPeer(ctx, req); err != nil {
-		return fmt.Errorf("soft-reset %s (%s): %w", dir, addr, err)
+		return fmt.Errorf("%w: soft-reset %s (%s): %w", bgp.ErrPolicySoftResetFailed, dir, addr, err)
 	}
 	s.logger.Info("BGP policy soft-reset applied",
 		zap.String("target", addr),

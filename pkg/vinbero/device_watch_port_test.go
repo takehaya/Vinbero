@@ -48,11 +48,11 @@ func newPortLossVinbero(t *testing.T) (*Vinbero, *fakeL2Maps, *fakeMACForgetter)
 	for name, ifindex := range map[string]int{"ac7": 7, "eth8": 8} {
 		xdp, tc := fmt.Sprintf("xdp:%d", ifindex), fmt.Sprintf("tc:%d", ifindex)
 		ops.open[xdp], ops.open[tc] = 1, 1
-		v.attached[name] = &deviceAttachment{
+		v.putAttachedLocked(&deviceAttachment{
 			Device: Device{Name: name, Ifindex: ifindex},
 			xdp:    &fakeLink{ops: ops, name: xdp},
 			tc:     &fakeLink{ops: ops, name: tc},
-		}
+		})
 	}
 	f := &fakeMACForgetter{probe: []uint32{7, 8, 9}}
 	v.portFDB.Store(&portMACs{f})

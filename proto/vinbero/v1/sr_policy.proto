@@ -72,6 +72,7 @@ message SrPolicyCandidate {
   repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata.
   repeated string route_targets = 7; // Received path: the BGP Identifiers its IPv4-address Route Targets name. Empty for a local path.
   bool not_for_this_headend = 8; // Received path with Route Targets none of which is this node's BGP Identifier (RFC 9830 Section 4.2.2): kept, never active.
+  repeated string invalid_segment_lists = 9; // Received path (the one selected for the candidate): each Segment List that cannot be used and why, as "segment list <n>: <reason>", or the reason alone when the path carries no Segment List to judge (RFC 9256 Section 5.1). It is not in segments; a path with no valid list is never active.
 }
 
 // SrPolicyEntry is the full state of one {color, endpoint} policy.

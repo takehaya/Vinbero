@@ -81,7 +81,12 @@ type CandidatePath struct {
 	SegmentList   []netip.Addr
 	SegmentMeta   []SRPolicySegmentMeta
 	SegmentLists  []WeightedSegmentList
-	LLGRStale     bool
+	// InvalidSegmentLists are the Segment Lists of a received candidate
+	// path that cannot be used, each with why (RFC 9256 Section 5.1). They
+	// are not in SegmentLists; a candidate left with no valid list is
+	// invalid.
+	InvalidSegmentLists []InvalidSegmentList
+	LLGRStale           bool
 	// RouteTargets are the headends the candidate path is meant for, by BGP
 	// Identifier: the IPv4 addresses of its IPv4-address-specific Route
 	// Target extended communities (RFC 9830 Section 4.1). An advertised
@@ -100,6 +105,25 @@ type CandidatePath struct {
 	// targets name other headends only (RFC 9830 Section 4.2.2). It is
 	// valid and kept, but never becomes active here.
 	NotForThisHeadend bool
+}
+
+// InvalidSegmentList is a Segment List of a received candidate path that
+// Vinbero cannot use, with the reason.
+type InvalidSegmentList struct {
+	// Index is the position of the list among the Segment List sub-TLVs of
+	// the path, from 1. 0 stands for the path as a whole: it carries no SR
+	// Policy tunnel, or a tunnel with no Segment List.
+	Index  int
+	Reason string
+}
+
+// String renders the list as "segment list <Index>: <Reason>", or the
+// reason alone for Index 0.
+func (l InvalidSegmentList) String() string {
+	if l.Index == 0 {
+		return l.Reason
+	}
+	return fmt.Sprintf("segment list %d: %s", l.Index, l.Reason)
 }
 
 // ForHeadend reports whether the candidate path is meant for the headend

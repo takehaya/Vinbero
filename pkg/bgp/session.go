@@ -329,6 +329,10 @@ type PeerStatus struct {
 	BfdEnabled        bool
 	Bfd               *BfdPeerConfig
 	BfdState          *BfdPeerState
+	// PendingReason is set for an unnumbered peer that is not added to the
+	// speaker yet: why its last try failed (the link is down, its neighbor
+	// is not known yet or not unique, its MD5 secret cannot be read).
+	PendingReason string
 }
 
 type ResetDirection uint8
