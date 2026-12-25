@@ -280,7 +280,7 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored |
-| `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries |
+| `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) is refused before anything is written |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |

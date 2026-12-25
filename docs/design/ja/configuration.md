@@ -280,7 +280,7 @@ control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 
 | `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
 | `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先 |
-| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限。1 回の宣言は 131072 件まで |
+| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、書き込む前に拒否する |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |

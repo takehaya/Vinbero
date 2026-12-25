@@ -2397,6 +2397,14 @@ func (m *MapOperations) ListHeadendV4IDs() (map[HeadendID]*HeadendEntry, error) 
 	return listHeadend[HeadendV4Key](&m.headendLifecycle, m.objs.HeadendV4Map, "v4")
 }
 
+// HeadendV4Capacity is how many entries headend_v4_map holds at most, in
+// every VRF together.
+func (m *MapOperations) HeadendV4Capacity() int { return int(m.objs.HeadendV4Map.MaxEntries()) }
+
+// HeadendV6Capacity is how many entries headend_v6_map holds at most, in
+// every VRF together.
+func (m *MapOperations) HeadendV6Capacity() int { return int(m.objs.HeadendV6Map.MaxEntries()) }
+
 // ===== MUP Uplink V4 Map Operations (BGP MUP T2ST / F-TEID) =====
 
 // buildMupUplinkV4Key assembles the LPM_TRIE key for mup_uplink_v4_map.
