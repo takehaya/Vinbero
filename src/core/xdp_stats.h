@@ -50,7 +50,7 @@ enum stats_counter {
     STATS_SRH_INVALID_DROP   = 32,  // dropped: invalid SRH length, SL/Last Entry bounds, or SRH strip failure
     STATS_HOP_LIMIT_DROP     = 33,  // dropped: outer IPv6 hop limit <= 1 (or inner TTL/hop limit <= 1)
     STATS_ENCAP_FIB_DROP     = 34,  // dropped: headend outer IPv6 FIB unreachable/blackhole/prohibit (or L2/proxy unresolved)
-    STATS_ENCAP_NO_NEIGH_PASS = 35, // passed to kernel: headend outer IPv6 FIB NO_NEIGH (triggers NDP)
+    STATS_ENCAP_NO_NEIGH_PASS = 35, // passed to kernel: headend outer IPv6 FIB NO_NEIGH (triggers NDP); End.M.GTP4.E/GTP6.E: handed to tc
     STATS_ECMP_DEAD_DROP     = 36,  // dropped: ECMP group has zero live paths
     STATS_DECAP_PROTO_DROP   = 37,  // dropped: unsupported inner protocol on decap (End.DT46, USD, L2 decap)
     STATS_USID_DROP          = 38,  // dropped: uSID (uN/uA/uT) invalid aux, FIB drop, or re-dispatch failure

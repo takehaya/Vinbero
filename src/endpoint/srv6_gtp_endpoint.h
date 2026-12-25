@@ -14,6 +14,8 @@
 #include "core/srv6_gtp.h"
 #include "headend/srv6_headend_utils.h"
 #include "core/srv6_fib.h"
+#include "endpoint/srv6_gtp_encap.h" // gtp_e_save_macs, gtp_e_fib_action
+#include "headend/srv6_gtp6_headend.h" // gtp6_d_parse, gtp6_d_build_srv6_policy
 
 // ========== End.M.GTP6.D: GTP-U/IPv6 → SRv6 (RFC 9433) ==========
 
@@ -286,6 +288,56 @@ static __always_inline int process_end_m_gtp6_d(
     }
 }
 
+// GTP-U/IPv6 without an SRH, destined to the SID (RFC 9433 §6.3, the form a
+// legacy gNB sends): the IPv6, UDP and GTP-U headers are replaced with a new
+// IPv6 header and an SRH of the SR Policy B bound to the SID, from its
+// source S, with Args.Mob.Session in SRH[0], as H.M.GTP6.D does for a
+// headend entry. A packet that is not GTP-U (S10-S11) goes to the kernel,
+// and so does any packet to a SID with no policy bound.
+//
+// Receives: [Eth][tags?][IPv6(DA=SID)][UDP:2152][GTP-U(+ext)][Inner IP]
+// Produces: [Eth][IPv6(DA=first SID of B)][SRH(B, Args.Mob.Session in SRH[0])][Inner IP]
+static __always_inline int process_end_m_gtp6_d_nosrh(
+    struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
+    __u8 nexthdr,
+    struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
+    __u16 l3_offset)
+{
+    if (!aux || aux->gtp6d.num_segments == 0)
+        return XDP_PASS;
+
+    struct gtpu_parsed gtp_info = {};
+    int ret = gtp6_d_parse(ctx, ip6h, &gtp_info);
+    if (ret != 0)
+        return ret;
+
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    // The check of ip6h behind it implies this one to the compiler, not to
+    // the verifier, which knows ip6h by another pointer: keep it.
+    asm volatile("" : "+r"(data));
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+
+    // The outer flow label, as for H.M.GTP6.D: the endpoint dispatch does
+    // not hash, so hash the received GTP-U/IPv6 header here, and the build
+    // mixes the TEID in (headend_ctx_flow_label).
+    struct tailcall_ctx *tctx = tailcall_ctx_read();
+    if (tctx)
+        tctx->flow_hash = ecmp_flow_hash_v6(ctx, ip6h, l3_offset);
+
+    struct gtp6_d_policy pol = {
+        .src_addr = aux->gtp6d.src_addr,
+        .segments = aux->gtp6d.segments,
+        .num_segments = aux->gtp6d.num_segments,
+        .args_offset = aux->gtp6d.args_offset,
+    };
+    return gtp6_d_build_srv6_policy(ctx, eth, ip6h, &pol, &gtp_info, l3_offset, /*patch_args=*/1, 0);
+}
+
 // ========== End.M.GTP6.D.Di: GTP-U/IPv6 → SRv6 Drop-In (RFC 9433) ==========
 //
 // Receives: [Eth][IPv6(DA=SID)][SRH][UDP:2152][GTP-U(+ext)][Inner IP]
@@ -346,7 +398,8 @@ static __always_inline int process_end_m_gtp6_d_di(
 // QFI before TEID with QFI in the high 6 bits -- see srv6_gtp.h):
 //   byte 0: flags = (QFI << 2) | (R << 1) | U
 //   bytes 1-4: TEID (big-endian)
-// Outer IPv6 src/dst come from the auxiliary entry, not from the SID.
+// Outer IPv6 src/dst come from the auxiliary entry, not from the SID; with
+// Segments Left 1 the destination is SRH[0] (gtp6e_dst_from_srh).
 struct gtp6e_args {
     __u32 teid;
     __u8 qfi;
@@ -388,11 +441,33 @@ static __always_inline int gtp6e_parse_args(
     return 0;
 }
 
+// RFC 9433 §6.5 S01 (upper-layer processing): with Segments Left 1, the gNB
+// address is SRH[0], the last segment, behind this SID. It replaces the aux
+// destination in out. The SRH may hold this SID as SRH[1] or leave it out,
+// as a reduced SRH does (RFC 8754 §4.1.1, H.Encaps.Red). Returns 0, or -1
+// when the SRH holds no SRH[0] or the packet is shorter than it.
+static __always_inline int gtp6e_dst_from_srh(
+    struct xdp_md *ctx,
+    struct ipv6_sr_hdr *srh,
+    struct gtp6e_args *out)
+{
+    void *data_end = (void *)(long)ctx->data_end;
+    if (!srh_has_segment(srh, 0))
+        return -1;
+    __u8 *seg0 = (__u8 *)srh + 8;
+    if ((void *)(seg0 + IPV6_ADDR_LEN) > data_end)
+        return -1;
+    __builtin_memcpy(out->dst_addr, seg0, IPV6_ADDR_LEN);
+    return 0;
+}
+
 // Build the outer GTP-U/IPv6 encap on top of [Eth][Inner IP] (post-decap state)
-// and FIB-redirect.
+// and send it to the gNB (gtp_e_fib_action), behind rx_macs, the received
+// frame's addresses.
 static __always_inline int gtp6e_build_and_redirect(
     struct xdp_md *ctx,
-    const struct gtp6e_args *args)
+    const struct gtp6e_args *args,
+    const __u8 *rx_macs)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -420,7 +495,8 @@ static __always_inline int gtp6e_build_and_redirect(
     struct udphdr *udph = (struct udphdr *)((void *)outer_ip6h + sizeof(struct ipv6hdr));
     void *gtpu_start = (void *)(udph + 1);
 
-    // Ethernet: only protocol matters; FIB redirect rewrites MACs.
+    // The received frame's addresses until the lookup gives the next hop's.
+    __builtin_memcpy(new_eth, rx_macs, 2 * ETH_ALEN);
     new_eth->h_proto = bpf_htons(ETH_P_IPV6);
 
     // Outer IPv6 header.
@@ -435,7 +511,10 @@ static __always_inline int gtp6e_build_and_redirect(
     __builtin_memcpy(&outer_ip6h->saddr, args->src_addr, sizeof(struct in6_addr));
     __builtin_memcpy(&outer_ip6h->daddr, args->dst_addr, sizeof(struct in6_addr));
 
-    // UDP header (checksum 0 per RFC 6935/6936 for tunnel-over-IPv6).
+    // UDP header. Checksum 0, which RFC 6935/6936 allow for a tunnel over
+    // IPv6: the receiver must accept it (on Linux, UDP_NO_CHECK6_RX), as
+    // docs/design/en/srv6_bgp.md states. Computing it would mean summing the
+    // whole inner packet.
     udph->source = bpf_htons(GTPU_PORT);
     udph->dest = bpf_htons(GTPU_PORT);
     udph->len = bpf_htons(sizeof(struct udphdr) + gtpu_hdr_len + inner_len);
@@ -444,12 +523,17 @@ static __always_inline int gtp6e_build_and_redirect(
     if (gtpu_build_headers(gtpu_start, data_end, args->teid, args->qfi, args->rqi, inner_len) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    __u32 ifindex;
-    int fib_result = srv6_fib_lookup_and_update(ctx, outer_ip6h, new_eth, &ifindex, ctx->ingress_ifindex);
-    return fib_result_to_xdp_action(ctx, fib_result, ifindex);
+    struct bpf_fib_lookup p = {};
+    int ret = srv6_fib_lookup_v6_params(ctx, &p, &outer_ip6h->saddr, &outer_ip6h->daddr,
+                                        ctx->ingress_ifindex, 0);
+    return gtp_e_fib_action(ctx, new_eth, ret, &p);
 }
 
-// SRH-present (RFC 9433 §6.2 nominal) variant.
+// SRH-present variant. RFC 9433 §6.5 makes End.M.GTP6.E the penultimate
+// SID: Segments Left 1, the gNB in SRH[0] (S02-S03 discard any other
+// value). Vinbero also takes Segments Left 0, this SID being the last one,
+// with the gNB from the SID's aux, as for the reduced encap below: one gNB
+// per SID, an extension of its own. Segments Left 2 or more is dropped.
 static __always_inline int process_end_m_gtp6_e(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -460,12 +544,17 @@ static __always_inline int process_end_m_gtp6_e(
 {
     if (!aux) return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    // SL must be 0 (we are the last segment).
-    if (srh->segments_left != 0)
-        return XDP_PASS;
+    __u8 sl = srh->segments_left;
+    if (sl > 1)
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     struct gtp6e_args args;
     if (gtp6e_parse_args(ctx, ip6h, aux, &args) != 0)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    if (sl == 1 && gtp6e_dst_from_srh(ctx, srh, &args) != 0)
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
+    __u8 rx_macs[2 * ETH_ALEN];
+    if (gtp_e_save_macs(ctx, rx_macs) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Accept either IPIP or IPv6 inner.
@@ -476,16 +565,16 @@ static __always_inline int process_end_m_gtp6_e(
     if (srv6_decap(ctx, srh, inner_nexthdr, l3_offset) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    return gtp6e_build_and_redirect(ctx, &args);
+    return gtp6e_build_and_redirect(ctx, &args, rx_macs);
 }
 
 // Reduced-encap variant: outer IPv6 with no SRH (RFC 8986 §4.1.1 single-SID
 // H.Encaps). Same dual-path treatment as End.M.GTP4.E. Strip is two-step like
 // srv6_decap_nosrh(): drop outer L2 + IPv6 first, then re-expand ETH_HLEN so
 // the head ends at [Eth][Inner IP] for gtp6e_build_and_redirect(). The new
-// Ethernet header is left uninitialized -- the build helper rewrites h_proto
-// and bpf_redirect (via FIB lookup) populates the MACs, so saving / restoring
-// the original eth is unnecessary.
+// Ethernet header is left uninitialized: the build helper writes the whole
+// header in front of the outer IPv6, with the received frame's addresses
+// saved here.
 static __always_inline int process_end_m_gtp6_e_nosrh(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -502,6 +591,9 @@ static __always_inline int process_end_m_gtp6_e_nosrh(
     struct gtp6e_args args;
     if (gtp6e_parse_args(ctx, ip6h, aux, &args) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    __u8 rx_macs[2 * ETH_ALEN];
+    if (gtp_e_save_macs(ctx, rx_macs) != 0)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Two-step strip so the head ends at [Eth][Inner IP], matching what
     // gtp6e_build_and_redirect() expects (eth = data).
@@ -511,7 +603,7 @@ static __always_inline int process_end_m_gtp6_e_nosrh(
     if (bpf_xdp_adjust_head(ctx, -(int)ETH_HLEN))
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    return gtp6e_build_and_redirect(ctx, &args);
+    return gtp6e_build_and_redirect(ctx, &args, rx_macs);
 }
 
 #endif // SRV6_GTP_ENDPOINT_H

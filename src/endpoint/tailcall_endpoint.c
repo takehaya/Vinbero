@@ -217,14 +217,17 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
 }
 DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6, process_end_b6_insert)
 DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6_encaps, process_end_b6_encaps)
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_m_gtp6_d, process_end_m_gtp6_d)
 
 // ========== Pattern B: localsid + aux + SRH/no-SRH dual-path ==========
 //
-// One tailcall site handles both RFC 9433 §6.x nominal (SRH-present, SL=0) and
-// RFC 8986 §4.1.1 single-SID H.Encaps reduced encap (no SRH on wire, IPv6
-// nexthdr is the inner protocol). See xdp_tailcall_macros.h for the per-path
-// contract. Used for End.* that decapsulate the SR packet.
+// One tailcall site handles both RFC 9433 §6.x nominal (SRH-present: SL 0,
+// or SL 1 for End.M.GTP6.E) and RFC 8986 §4.1.1 single-SID H.Encaps reduced
+// encap (no SRH on wire, IPv6 nexthdr is the inner protocol). See
+// xdp_tailcall_macros.h for the per-path contract. Used for End.* that
+// decapsulate the SR packet, and for End.M.GTP6.D, whose no-SRH path takes
+// raw GTP-U/IPv6 to the SID into its bound policy.
+DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_m_gtp6_d,
+                                  process_end_m_gtp6_d, process_end_m_gtp6_d_nosrh)
 DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_m_gtp4_e,
                                   process_end_m_gtp4_e, process_end_m_gtp4_e_nosrh)
 DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_m_gtp6_e,

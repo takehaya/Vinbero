@@ -120,6 +120,19 @@ Classic End.X (End.X that advances the SRH segment and sends to the adjacency) i
 | `ADJ_META_FAIL` | The adjacency's neighbour was unresolved, but the driver did not allow writing metadata; dropped |
 | `ADJ_TC_NEIGH` | tc read the adjacency answer and handed the packet to `bpf_redirect_neigh` (an skb merged by GRO counts as one) |
 
+## Sending the GTP-U packets of End.M.GTP4.E and End.M.GTP6.E
+
+End.M.GTP4.E and End.M.GTP6.E replace the outer IPv6 header (and SRH) of the packet they receive with an IPv4 or IPv6 header, UDP and GTP-U towards the gNB. The Ethernet header in front keeps the addresses of the received frame until the lookup of the new outer header gives the next hop's. The lookup runs on the ingress interface, and its result is handled as follows.
+
+| Lookup result | Handling |
+|---|---|
+| Success | Redirect to the egress in XDP ([through tc](#redirects-to-devices-that-take-no-xdp-redirect) for a device that takes no XDP redirect) |
+| Neighbour unresolved | Hand to tc with the lookup answer attached, as in [Forwarding to an adjacency](#forwarding-to-an-adjacency) |
+| Blackhole, unreachable, prohibit | Drop |
+| Anything else (no route, an address of the node itself, IP forwarding disabled) | Hand to the kernel with XDP_PASS, with the MAC addresses of the received frame (so addressed to this node) and without its VLAN tags |
+
+The kernel would not send a packet with an unresolved neighbour either: its source is usually an address of this node, and IPv4 forwarding drops such a packet as a martian. So `vinbero_tc_ingress` sends it with `bpf_redirect_neigh`, which resolves the neighbour by ARP or NDP. The counters are `ENCAP_NO_NEIGH_PASS` when the packet is handed to tc, `GTP_DROP` when the driver did not allow writing metadata, and `DECAP_TC_NEIGH` when tc sends it.
+
 ## Redirects to devices that take no XDP redirect
 
 Native XDP sends a redirected frame with the egress device's `ndo_xdp_xmit`. A bridge, a VLAN device, a macvlan and other virtual devices have none, nor has a veth whose peer has no XDP program and no GRO: their `xdp_features` lack `NETDEV_XDP_ACT_NDO_XMIT`, and the kernel drops a frame redirected to them. This happens, for example, when End.DT2M or End.DT2 sends a frame with an unknown destination MAC to the bridge of its BD, when End.DX2 sends to a bridge or a VLAN device, or when the lookup after decap answers a VLAN device that is a member of a VRF.
@@ -150,7 +163,7 @@ When the ingress link receives frames with a VLAN tag (802.1Q, QinQ), Vinbero st
 - Behaviors that rewrite and send the packet (End, End.T, End.AN, End.X, the shift of uN and uA, REPLACE-CSID) remove the tag before redirecting to the egress. The same goes for frames that uA and End.X(REP) hand to tc because they could not resolve the adjacency's neighbour, for SRH insertion by H.Insert and End.B6, and for End.AM's forwarding to the service and the traffic returning from the service.
 - Frames that a rewrite-and-send behavior hands to the kernel after the FIB lookup, for example because there is no route, are handed over with the tag still on. The kernel receives the frame on the ingress VLAN device. Frames after decap and frames handed to tc have no tag.
 - The L3 return circuits from a service process frames with at most one tag. A QinQ frame is handed to the kernel as a frame whose payload type does not match.
-- The headends that remove GTP-U (H.M.GTP4.D, H.M.GTP6.D) remove the tags together with the outer IP, UDP and GTP-U headers, as H.Encaps does; a frame they have transformed and hand to the kernel has no tag either. End.M.GTP6.D removes the tags before a redirect and hands a frame to the kernel with its tags, as the other behaviors that rewrite and forward the packet do.
+- The headends that remove GTP-U (H.M.GTP4.D, H.M.GTP6.D) remove the tags together with the outer IP, UDP and GTP-U headers, as H.Encaps does; a frame they have transformed and hand to the kernel has no tag either. End.M.GTP6.D removes the tags before a redirect and hands a frame to the kernel with its tags, as the other behaviors that rewrite and forward the packet do, for GTP-U behind an SRH; GTP-U without an SRH it converts as H.M.GTP6.D does, removing the tags with the outer headers. End.M.GTP4.E and End.M.GTP6.E remove the tags with the outer IPv6 header; the GTP-U frame they build has none, also when it goes to tc or to the kernel, which then receives it on the parent device, not on the ingress VLAN device.
 - The L2 headend, which carries whole frames, and Ethernet-type service return circuits are out of scope; they carry the tag as part of the frame.
 
 ## The common default / explicit pattern

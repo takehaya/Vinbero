@@ -120,6 +120,19 @@ classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱い
 | `ADJ_META_FAIL` | adjacency の neighbour が未解決だが、driver が metadata を書かせず drop した |
 | `ADJ_TC_NEIGH` | tc が adjacency の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |
 
+## End.M.GTP4.E と End.M.GTP6.E の GTP-U パケットの送信
+
+End.M.GTP4.E と End.M.GTP6.E は、受け取ったパケットの外側 IPv6 ヘッダ (と SRH) を、gNB 宛ての IPv4 または IPv6 ヘッダ、UDP、GTP-U に置き換えます。前に付く Ethernet ヘッダは、新しい外側ヘッダの lookup がネクストホップのアドレスを返すまで、受け取ったフレームのアドレスのままです。lookup は入口のインタフェースで行い、結果は次のように扱います。
+
+| lookup の結果 | 扱い |
+|---|---|
+| 成功 | XDP で出口へ redirect する (XDP の redirect を受けない device へは [tc を経由](#xdp-の-redirect-を受けない-device-への転送)) |
+| 隣接が未解決 | [adjacency への転送](#adjacency-への転送) と同じく、lookup の答えを付けて tc へ引き継ぐ |
+| blackhole、unreachable、prohibit | drop する |
+| それ以外 (経路が無い、ノード自身のアドレス、IP forwarding が無効) | 受け取ったフレームの MAC アドレスのまま (つまり自ノード宛てで)、VLAN の tag は付けずに、XDP_PASS で kernel へ渡す |
+
+隣接が未解決のパケットは kernel も送れません。送信元はたいてい自ノードのアドレスで、IPv4 の転送はそのようなパケットを martian として捨てます。そこで `vinbero_tc_ingress` が `bpf_redirect_neigh` で送り、ARP または NDP で隣接を解決させます。カウンタは、tc へ引き継いだときが `ENCAP_NO_NEIGH_PASS`、ドライバが metadata の書き込みを許さなかったときが `GTP_DROP`、tc が送ったときが `DECAP_TC_NEIGH` です。
+
 ## XDP の redirect を受けない device への転送
 
 native XDP は、redirect したフレームを出口の device の `ndo_xdp_xmit` で送ります。bridge、VLAN device、macvlan などの仮想 device はこれを持たず、相手側に XDP の program も GRO もない veth も持ちません。これらの device の `xdp_features` には `NETDEV_XDP_ACT_NDO_XMIT` がなく、kernel は redirect されたフレームを破棄します。たとえば、End.DT2M や End.DT2 が宛先 MAC の分からないフレームを BD の bridge へ送るとき、End.DX2 が bridge や VLAN device へ送るとき、decap 後の lookup が VRF に属する VLAN device を答えたときに起きます。
@@ -150,7 +163,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 - パケットを書き換えて送る behavior (End、End.T、End.AN、End.X、uN と uA の shift、REPLACE-CSID) は、出口へ redirect する前に tag を取り除きます。uA と End.X(REP) が adjacency の neighbour を解決できずに tc へ渡すフレーム、H.Insert と End.B6 の SRH の挿入、End.AM の service への転送と service からの戻りも同じです。
 - パケットを書き換えて送る behavior が、経路が無いなどの理由で FIB の lookup の後に kernel へ渡すフレームは、tag を付けたまま渡します。kernel は入口の VLAN の device でフレームを受け取ります。decap した後のフレームと、tc へ渡すフレームには tag がありません。
 - service からの戻りの L3 の回線は、tag が 1 つまでのフレームを処理します。QinQ のフレームが届くと、payload の型が合わないフレームとして kernel に渡します。
-- GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。
+- GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、SRH の後ろの GTP-U については、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。SRH の無い GTP-U は H.M.GTP6.D と同じく変換し、外側のヘッダと一緒に tag を取り除きます。End.M.GTP4.E と End.M.GTP6.E は外側の IPv6 ヘッダと一緒に tag を取り除くので、組み立てた GTP-U のフレームには tc や kernel へ渡すときも tag がありません。kernel はそのフレームを、入口の VLAN の device ではなく親の device で受け取ります。
 - フレーム全体を運ぶ L2 の headend と Ethernet 型の service の戻りの回線は対象外で、tag もフレームの一部として運びます。
 
 ## default と explicit という共通パターン
