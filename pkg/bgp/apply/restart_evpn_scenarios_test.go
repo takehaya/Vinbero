@@ -549,8 +549,15 @@ func TestGracefulRestartEVPN_RefusedSegmentIsFormedAfterTheSweep(t *testing.T) {
 		t.Fatalf("after the sweep: %d replays asked for, %d segment peers; want 1 and 0", asked, esPeers(dp))
 	}
 	// The replay delivers the routes again.
-	for _, ev := range replayed {
-		a.Apply(ev)
+	if err := a.ReplayAndReconcile(func(scope ReplayScope) error {
+		return scope(func() error {
+			for _, ev := range replayed {
+				a.Apply(ev)
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("ReplayAndReconcile: %v", err)
 	}
 	if got := esPeers(dp); got != 1 {
 		t.Fatalf("%d segment peers after the replay, want the new segment's", got)

@@ -5,6 +5,8 @@
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 
+#include "core/xdp_meta.h"
+
 // The hand-over of a packet whose next hop has no neighbour entry, from the
 // XDP program to the tc ingress program of the same port. Three lookups hand
 // a packet over this way (the kind byte picks tc's counter; the GTP-U one
@@ -30,10 +32,11 @@
 // which creates the neighbour if it is missing, queues the packet, solicits,
 // and sends it once resolved. The packet never enters the port's own IP stack.
 //
-// The tc program acts on this metadata only because this XDP program clears
-// every metadata a frame arrives with (vinbero_main, xdp_meta_clear),
-// including a frame another native XDP program redirected in, and a plugin may
-// not write any after that (bpf_xdp_adjust_meta is a forbidden helper). A frame
+// The tc program acts on this metadata only because this XDP program
+// replaces the metadata a frame arrives with by 4 bytes of its own,
+// including a length generic XDP and a veth's skb path keep from the skb
+// (vinbero_main, core/xdp_meta.h), and a plugin may not write any after that
+// (bpf_xdp_adjust_meta is a forbidden helper). A frame
 // another tc program redirects in with BPF_F_INGRESS keeps the metadata it has:
 // only a privileged program can, and it could call bpf_redirect_neigh itself.
 // The tc program clears the marker of a hand-over it takes before it sends
@@ -88,7 +91,7 @@ _Static_assert(sizeof(struct decap_meta) == 32, "decap_meta must be 32 bytes");
 static __always_inline bool xdp_write_decap_meta(struct xdp_md *ctx, const struct bpf_fib_lookup *p,
                                                  __u8 kind, __u8 tags)
 {
-    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0)
+    if (xdp_meta_set_len(ctx, (int)sizeof(struct decap_meta)) != 0)
         return false;
     void *data = (void *)(long)ctx->data;
     struct decap_meta *m = (void *)(long)ctx->data_meta;

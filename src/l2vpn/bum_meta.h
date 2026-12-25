@@ -4,6 +4,8 @@
 #include <linux/types.h>
 #include <bpf/bpf_helpers.h>
 
+#include "core/xdp_meta.h"
+
 // BUM metadata marker (upper 32 bits of __u64)
 // "VNBU" in ASCII
 #define BUM_META_MARKER 0x564E4255
@@ -14,7 +16,7 @@
 // Returns whether the marker was written.
 static __always_inline bool xdp_write_bum_meta(struct xdp_md *ctx, __u16 vlan_id)
 {
-    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(__u64)) != 0)
+    if (xdp_meta_set_len(ctx, (int)sizeof(__u64)) != 0)
         return false;
     void *data = (void *)(long)ctx->data;
     __u64 *meta = (void *)(long)ctx->data_meta;

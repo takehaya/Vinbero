@@ -134,16 +134,22 @@ const statePrettyLimitBytes = 64 * 1024
 // The caller holds mu.
 func (m *ResourceManager) marshalLocked() ([]byte, uint64, error) {
 	gen := m.staged.Load()
-	compact, err := json.Marshal(m.state)
+	data, err := marshalState(m.state)
+	return data, gen, err
+}
+
+// marshalState encodes s as marshalLocked does.
+func marshalState(s *ManagedState) ([]byte, error) {
+	compact, err := json.Marshal(s)
 	if err != nil || len(compact) > statePrettyLimitBytes {
-		return compact, gen, err
+		return compact, err
 	}
 	var buf bytes.Buffer
 	buf.Grow(len(compact) * 2)
 	if err := json.Indent(&buf, compact, "", "  "); err != nil {
-		return nil, gen, err
+		return nil, err
 	}
-	return buf.Bytes(), gen, nil
+	return buf.Bytes(), nil
 }
 
 // noted records a durable snapshot written outside the group commit (a

@@ -586,6 +586,14 @@ func (w *worker) takeSnapshotDebt() bool {
 	return owed
 }
 
+// owesReplay reports whether a drop left the plugin's view incomplete and
+// no replay has taken the debt yet.
+func (w *worker) owesReplay() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.owesSnapshot
+}
+
 // owe records that the plugin still needs a snapshot.
 func (w *worker) owe() {
 	w.mu.Lock()
