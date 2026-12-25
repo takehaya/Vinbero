@@ -712,8 +712,8 @@ host が decode できても encode し直せない NLRI (各 field の後ろに
 encode に失敗し、識別子も求められない event は障害にしません。plugin はその path を
 名指しできないので、host は live でも replay でもその event を飛ばし、warning を log に
 出し (最初の 1 回と 1,000 回ごと)、`Manager.StatsFor` が返す plugin の stats の
-`UnnamedRoutes` に数えます。この数は API では返しません。この event を
-捨てても入力は失われません。
+`UnnamedRoutes` に数えます。この数は API では返しません。このような live の event は
+queue に入れないので、捨てられることも queue を埋めることもありません。
 
 入力は、障害の後の replay を plugin がすべて受け取り、その replay を公開した時点で
 戻ります。live の event では戻りません。記録する path の上限の超過では、入力の喪失と

@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -70,5 +71,28 @@ func TestDroppedUnnamedRouteLosesNoInput(t *testing.T) {
 	}}})
 	if ready, fault, pending := p.ops.InputState(); !ready || fault != "" || pending {
 		t.Fatalf("ready %v, fault %q, cleanup pending %v; want the input untouched", ready, fault, pending)
+	}
+}
+
+// Routes the host cannot encode or name are counted and not queued: behind
+// a full queue none of them is dropped, and the input stays.
+func TestSourcesUnnamedRoutesAreNotQueued(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	snapshots := snapshotCount(src)
+	release := fillQueue(t, src, p, r1)
+	dropped := p.worker.droppedCount()
+	for i := range 8 {
+		src.emit("custom-behavior", unnamedInputRoute(t, fmt.Sprintf("10.9.%d.0/24", i)))
+	}
+	if n := p.worker.droppedCount() - dropped; n != 0 {
+		t.Fatalf("%d unnamed routes dropped behind a full queue", n)
+	}
+	release()
+	waitDelivered(t, m, "custom-behavior")
+	st, _ := m.StatsFor("custom-behavior")
+	if !st.InputReady || st.InputFault != "" || st.UnnamedRoutes != 8 || snapshotCount(src) != snapshots {
+		t.Fatalf("ready %v, fault %q, unnamed %d, %d replays; want the routes counted and the input untouched",
+			st.InputReady, st.InputFault, st.UnnamedRoutes, snapshotCount(src)-snapshots)
 	}
 }

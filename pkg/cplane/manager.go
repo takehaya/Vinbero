@@ -2570,9 +2570,15 @@ func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 		return false
 	}
 	batch := m.routeBatch(ev)
-	seq := batch.Events[0].Sequence
+	seq, r := batch.Events[0].Sequence, batch.Events[0].Route
+	if p.input != nil && unnamedRoute(r) {
+		// The input skips it (prepareRoute): counted here, it cannot
+		// fill the queue.
+		m.noteUnnamedRoute(p, r)
+		return false
+	}
 	// Seen before it is queued, so a drop still counts.
-	gone, unseen := p.input.tracker().see(batch.Events[0].Route, seq)
+	gone, unseen := p.input.tracker().see(r, seq)
 	if gone {
 		return true
 	}

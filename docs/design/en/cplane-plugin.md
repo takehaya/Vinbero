@@ -733,7 +733,7 @@ context, and a plugin that was shown the path gets its withdrawal. An event whos
 and whose identifier cannot be derived either is not a fault: the plugin could not name its path,
 so the host skips it, live and in a replay, logs a warning (the first and every 1,000th) and counts
 it in `UnnamedRoutes` of the plugin's stats in `Manager.StatsFor`, which the API does not carry.
-Dropping such an event loses no input.
+Such a live event is not queued, so it is never dropped and cannot fill the queue.
 
 The input comes back when the plugin has taken the whole replay after the fault and that replay
 is published. A live event does not bring it back. When the limit of recorded paths is exceeded,
