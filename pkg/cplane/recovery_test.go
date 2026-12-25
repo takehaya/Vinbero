@@ -125,14 +125,16 @@ func TestFailedRegistrationRestoresBuiltinView(t *testing.T) {
 					}
 				}}
 				var source EventSource = d
-				module := []byte("not wasm")
+				// The module compiles, before any claim is taken, and its
+				// instance refuses the config it is given, after.
+				config := []byte("a config the module takes no configure for")
 				if stage == "subscribe" {
 					source = &rejectingDemux{d}
-					module = declareModule(t)
+					config = nil
 				}
 				m, _ := newTestManager(t, source, claims)
 				if err := m.Register(context.Background(), Registration{
-					Name: "declare", Module: module, Behaviors: []uint16{0x8001},
+					Name: "declare", Module: declareModule(t), Config: config, Behaviors: []uint16{0x8001},
 					Capabilities: testCaps(), Scope: testScope(),
 				}); err == nil {
 					t.Fatal("registration unexpectedly succeeded")

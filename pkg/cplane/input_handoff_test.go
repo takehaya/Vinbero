@@ -314,11 +314,16 @@ func TestInputHandoffWaitsForHealthyInFlightApply(t *testing.T) {
 		t.Fatal("replacement did not wait for old worker")
 	}
 	finishOnce.Do(func() { close(finishApply) })
+	// Register may return before its replay reads the rib, which it does
+	// on a goroutine of its own; it must not have failed.
 	select {
 	case <-entered:
-	case err := <-done:
-		t.Fatalf("replacement ended before replay: %v", err)
 	case <-time.After(5 * time.Second):
+		select {
+		case err := <-done:
+			t.Fatalf("replacement did not reach replay: %v", err)
+		default:
+		}
 		t.Fatal("replacement did not reach replay")
 	}
 	if got := f.v4["10.0.0.1/32"]; got == nil || *got == before || len(f.v4) != 2 || len(f.uplinks) != 1 {
