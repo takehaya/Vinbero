@@ -1,6 +1,7 @@
 package gobgp
 
 import (
+	"context"
 	"net/netip"
 	"testing"
 
@@ -30,8 +31,8 @@ func TestMUPRouteKeys(t *testing.T) {
 		},
 		{
 			"T1ST",
-			mupT1STAdvKey("65000:1", "10.0.0.1/32", 0x12345678),
-			bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: "65000:1", Prefix: "mup-t1st:10.0.0.1/32:305419896"},
+			mupT1STAdvKey("65000:1", "10.0.0.1/32"),
+			bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: "65000:1", Prefix: "mup-t1st:10.0.0.1/32"},
 		},
 		{
 			"T2ST",
@@ -48,12 +49,11 @@ func TestMUPRouteKeys(t *testing.T) {
 	}
 }
 
-// The TEID and its prefix length both identify a session, so they have to be
-// part of the key; otherwise a T1ST for one UE and a T2ST for one prefix
-// width would collide.
+// A T2ST's TEID and its prefix length are part of its NLRI key, so they
+// separate two sessions. A T1ST's TEID is not (TestPushMUPT1STReplacesTEID).
 func TestMUPRouteKeysSeparateSessions(t *testing.T) {
-	if mupT1STAdvKey("65000:1", "10.0.0.1/32", 1) == mupT1STAdvKey("65000:1", "10.0.0.1/32", 2) {
-		t.Error("T1ST keys for different TEIDs are equal")
+	if mupT1STAdvKey("65000:1", "10.0.0.1/32") == mupT1STAdvKey("65000:1", "10.0.0.2/32") {
+		t.Error("T1ST keys for different prefixes are equal")
 	}
 	if mupT2STAdvKey("65000:1", "192.0.2.100", 0xab000000, 8) == mupT2STAdvKey("65000:1", "192.0.2.100", 0xab000000, 16) {
 		t.Error("T2ST keys for different TEID prefix lengths are equal")
@@ -63,6 +63,33 @@ func TestMUPRouteKeysSeparateSessions(t *testing.T) {
 	}
 	if mupISDKey("65000:1", "192.0.2.0/24") == mupISDKey("65000:2", "192.0.2.0/24") {
 		t.Error("ISD keys for different RDs are equal")
+	}
+}
+
+// The T1ST NLRI is keyed on {RD, prefix} alone, so a new TEID for a prefix
+// replaces the path in the RIB. The tracked path has to follow it: a second
+// tracked entry for the old TEID would hold a UUID the RIB no longer has, and
+// withdrawing the prefix would leave the new path advertised.
+func TestPushMUPT1STReplacesTEID(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+	r := bgp.MUPRoute{RD: "65000:1", Prefix: "10.60.0.1/32", Endpoint: "192.0.2.1", TEID: 100, NextHop: "2001:db8::1"}
+	if err := s.PushMUPT1ST(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	r.TEID = 200
+	if err := s.PushMUPT1ST(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if n := countLocalPaths(t, s); n != 1 || len(s.advertised) != 1 {
+		t.Fatalf("after a TEID change: %d paths in the RIB, tracked %v; want one of each", n, s.advertised)
+	}
+	if err := s.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: "65000:1", Prefix: "10.60.0.1/32"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := countLocalPaths(t, s); n != 0 || len(s.advertised) != 0 {
+		t.Errorf("after the withdrawal: %d paths in the RIB, tracked %v", n, s.advertised)
 	}
 }
 

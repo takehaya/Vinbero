@@ -110,10 +110,12 @@ type (
 		RD      string
 		Address string
 	}
+	// MUPT1STKey holds no TEID: the T1ST NLRI is keyed on the RD and
+	// the prefix alone (draft-ietf-bess-mup-safi-01 §3.1.3), so a new TEID
+	// for a prefix replaces the route of the old one.
 	MUPT1STKey struct {
 		RD     string
 		Prefix string
-		TEID   uint32
 	}
 	MUPT2STKey struct {
 		RD       string

@@ -550,7 +550,7 @@ flowchart LR
 
 ## 広報方向
 
-Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
+Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。MUP 経路は route type と NLRI の鍵 (ISD は {RD, prefix}、DSD は {RD, address}、T1ST は {RD, prefix}、T2ST は {RD, endpoint, TEID, TEID prefix 長}) で管理します。T1ST の TEID は鍵に入らないので、同じ prefix に新しい TEID を広報すると前の経路を置き換え、削除と withdraw は TEID を見ません。
 
 ## graceful restart
 

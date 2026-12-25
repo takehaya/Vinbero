@@ -550,7 +550,7 @@ flowchart LR
 
 ## Advertising direction
 
-Besides receiving routes and SR Policies, Vinbero can advertise them. It can advertise local customer prefixes as VPN routes with a service SID, and locally defined SR Policies over SAFI 73. Advertised SR Policies are managed by {distinguisher, color, endpoint}, and withdrawals use the same key. MUP can be advertised as well: MUP-C sends T1ST/T2ST, and MUP-GW/MUP-PE each send their own ISD/DSD.
+Besides receiving routes and SR Policies, Vinbero can advertise them. It can advertise local customer prefixes as VPN routes with a service SID, and locally defined SR Policies over SAFI 73. Advertised SR Policies are managed by {distinguisher, color, endpoint}, and withdrawals use the same key. MUP can be advertised as well: MUP-C sends T1ST/T2ST, and MUP-GW/MUP-PE each send their own ISD/DSD. MUP routes are managed by their route type and NLRI key ({RD, prefix} for ISD, {RD, address} for DSD, {RD, prefix} for T1ST, {RD, endpoint, TEID, TEID prefix length} for T2ST). A T1ST's TEID is not part of its key, so advertising a new TEID for a prefix replaces the earlier route, and a delete or withdraw ignores the TEID.
 
 ## graceful restart
 

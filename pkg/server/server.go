@@ -305,6 +305,7 @@ func (s *Server) RestoreBGPRuntimeState(ctx context.Context) error {
 		s.srPolicySrv.Restore(ctx, s.resMgr.RuntimeSrPolicies()),
 		s.mupSrv.Restore(ctx, s.resMgr.RuntimeMupRoutes()),
 		s.bgpRouteSrv.Restore(ctx, s.resMgr.RuntimeBgpRoutes()),
+		settleRestoredMupOwners(s.mupSrv, s.bgpRouteSrv),
 	)
 }
 

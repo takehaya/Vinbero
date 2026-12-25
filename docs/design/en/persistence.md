@@ -307,6 +307,7 @@ Behavior:
 - When vinberod starts without `--bgp-enabled`, these fields are not touched, and the records in `state.json` are kept as they are
 - If a create or update RPC fails to save to `state.json`, the changes to memory, the applier and GoBGP are rolled back and a per-item error is returned. If a delete or withdraw RPC fails to remove the record from `state.json`, it returns an error without withdrawing the BGP route
 - If these fields contain keys this version does not know, startup is refused, as with the other runtime records
+- An earlier version saved a T1ST per TEID, so `runtime_mup_routes` or `runtime_bgp_routes` can hold several records of one {RD, prefix}. The restore at startup brings back only the last of them in the file that it can restore (the records are sorted by RD, prefix, gNB endpoint and TEID), logs the records before it with the TEID it kept as a warning and removes them from `state.json`. Records it cannot restore are not removed. A restart of the earlier version also left this record advertised; it is not necessarily the TEID advertised last. When both `mup create` and `bgp advertise-mup` hold a route of one key, the one a restart of the earlier version left advertised is kept: the `bgp advertise-mup` route when it could be restored, else the `mup create` route. The other is logged as a warning and removed (kept in both, each delete RPC would refuse it as the other's route)
 
 ### Several vinberod instances on one host
 

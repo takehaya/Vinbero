@@ -153,7 +153,7 @@ func withdrawMUPRoute(ctx context.Context, ctrl bgp.MUPController, mr bgp.MUPRou
 	case bgp.MUPRouteTypeDSD:
 		return ctrl.WithdrawMUPDSD(ctx, bgp.MUPDSDKey{RD: mr.RD, Address: mr.Address})
 	case bgp.MUPRouteTypeT1ST:
-		return ctrl.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: mr.RD, Prefix: mr.Prefix, TEID: mr.TEID})
+		return ctrl.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: mr.RD, Prefix: mr.Prefix})
 	case bgp.MUPRouteTypeT2ST:
 		return ctrl.WithdrawMUPT2ST(ctx, bgp.MUPT2STKey{RD: mr.RD, Endpoint: mr.Endpoint, TEID: mr.TEID, TEIDLen: mr.TEIDLen})
 	default:

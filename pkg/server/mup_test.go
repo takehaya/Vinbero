@@ -245,7 +245,7 @@ func TestMupServer_UpdateReplacesInPlace(t *testing.T) {
 }
 
 // The route type is part of the local key, so an ISD {rd,prefix} and a T1ST
-// {rd,prefix,teid=0} with the same rd+prefix are two distinct entries.
+// {rd,prefix} with the same rd+prefix are two distinct entries.
 func TestMupServer_TypeDisambiguatesKey(t *testing.T) {
 	adv := &fakeMUPController{}
 	s := NewMupServer(adv, mupTestNH, 0, nil, nil)

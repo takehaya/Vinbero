@@ -307,6 +307,7 @@ API から登録した以下の BGP 制御状態は、`pin_maps` の有無にか
 - `--bgp-enabled` なしで起動したときはこれらの field に触れず、`state.json` 上の記録をそのまま保持します
 - 作成・更新 RPC で `state.json` への保存に失敗した場合は、メモリ・applier・GoBGP の変更をロールバックして item ごとのエラーを返します。削除・withdraw RPC では `state.json` からの削除に失敗すると BGP 経路を withdraw せずにエラーを返します
 - これらの field にこの版が知らないキーが含まれる場合、他の runtime record と同じく起動を拒否します
+- 以前の版は T1ST を TEID ごとに保存したので、同じ {RD, prefix} の記録が `runtime_mup_routes` や `runtime_bgp_routes` に複数残っていることがあります。起動時の復元はそのうち、戻せた記録のうちファイルで最後のもの (記録は RD、prefix、gNB の endpoint、TEID の順に並んでいます) だけを戻し、それより前の記録を、残した記録の TEID とともに warning の log に出して `state.json` から消します。戻せなかった記録は消しません。以前の版の再起動で広報に残ったのも、この記録です。最後に広報した TEID とは限りません。`mup create` と `bgp advertise-mup` の両方に同じ鍵の経路が残っていれば、以前の版の再起動で広報に残った方を残します。`bgp advertise-mup` の経路を戻せたらそちらを、戻せなければ `mup create` の経路を残し、もう一方を warning の log に出して消します (両方に残すと、どちらの削除 RPC も相手の経路として拒否します)
 
 ### 1 つの host で複数の vinberod
 

@@ -36,13 +36,15 @@ func (s *Session) WithdrawMUPDSD(ctx context.Context, key bgp.MUPDSDKey) error {
 }
 
 // PushMUPT1ST advertises a Type-1 Session Transformed route (per-UE downlink).
+// The path is tracked under {RD, Prefix}, the NLRI key, so pushing a new TEID
+// for a prefix replaces the path of the old one.
 func (s *Session) PushMUPT1ST(_ context.Context, r bgp.MUPRoute) error {
-	return s.pushMUP(encodeMUPT1STPath, r, mupT1STAdvKey(r.RD, r.Prefix, r.TEID))
+	return s.pushMUP(encodeMUPT1STPath, r, mupT1STAdvKey(r.RD, r.Prefix))
 }
 
 // WithdrawMUPT1ST removes a previously advertised T1ST.
 func (s *Session) WithdrawMUPT1ST(ctx context.Context, key bgp.MUPT1STKey) error {
-	return s.Withdraw(ctx, mupT1STAdvKey(key.RD, key.Prefix, key.TEID))
+	return s.Withdraw(ctx, mupT1STAdvKey(key.RD, key.Prefix))
 }
 
 // PushMUPT2ST advertises a Type-2 Session Transformed route (aggregate uplink).
@@ -79,8 +81,8 @@ func mupDSDKey(rd, address string) bgp.RouteKey {
 	return bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: rd, Prefix: "mup-dsd:" + address}
 }
 
-func mupT1STAdvKey(rd, prefix string, teid uint32) bgp.RouteKey {
-	return bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: rd, Prefix: fmt.Sprintf("mup-t1st:%s:%d", prefix, teid)}
+func mupT1STAdvKey(rd, prefix string) bgp.RouteKey {
+	return bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: rd, Prefix: "mup-t1st:" + prefix}
 }
 
 func mupT2STAdvKey(rd, endpoint string, teid uint32, teidLen uint8) bgp.RouteKey {

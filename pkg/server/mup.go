@@ -24,13 +24,17 @@ type MupRouteStore interface {
 	SaveRuntimeMupRoutes([]netresource.ManagedMupRoute) error
 }
 
+// mupLocalKey is the identity of a local MUP route: the fields of its NLRI
+// key (draft-ietf-bess-mup-safi-01 §3.1). A T1ST is keyed on its RD and
+// prefix only, so a new TEID for a prefix replaces the route, as it does on
+// the wire.
 type mupLocalKey struct {
 	typ      bgp.MUPRouteType
 	rd       string
 	prefix   string // ISD / T1ST
 	address  string // DSD
 	endpoint string // T2ST
-	teid     uint32 // T1ST / T2ST
+	teid     uint32 // T2ST
 	teidLen  uint8  // T2ST
 }
 
@@ -43,7 +47,6 @@ func mupKeyFor(mr bgp.MUPRoute) mupLocalKey {
 		k.address = canonicalAddr(mr.Address)
 	case bgp.MUPRouteTypeT1ST:
 		k.prefix = canonicalPrefix(mr.Prefix)
-		k.teid = mr.TEID
 	case bgp.MUPRouteTypeT2ST:
 		k.endpoint = canonicalAddr(mr.Endpoint)
 		k.teid = mr.TEID
@@ -117,8 +120,9 @@ func (s *MupServer) HasRoute(key mupLocalKey) bool {
 	return false
 }
 
-// Restore re-originates saved local MUP routes at daemon startup without
-// re-writing the state file.
+// Restore re-originates saved local MUP routes at daemon startup. It writes
+// the state file only when it dropped saved records for a later one of the
+// same key.
 func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupRoute) error {
 	if s.advertiser == nil || len(saved) == 0 {
 		return nil
@@ -126,29 +130,100 @@ func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupR
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	var errs []error
-	for _, rec := range saved {
-		mr, err := s.prepareManagedMUPRoute(rec)
-		if err != nil {
-			s.appendUnrestored(rec)
-			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
+	rewrite := false
+	for _, group := range groupSavedMUP(saved, s.advertiser) {
+		i, groupErrs := restoreLastOf(group, func(rec netresource.ManagedMupRoute) error {
+			return s.restoreOneLocked(ctx, rec)
+		})
+		errs = append(errs, groupErrs...)
+		if i < 0 {
 			continue
 		}
-		key := mupKeyFor(mr)
-		if err := s.checkCapLocked(key); err != nil {
-			s.appendUnrestored(rec)
-			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
-			continue
-		}
-		if err := pushMUPRoute(ctx, s.advertiser, mr); err != nil {
-			s.appendUnrestored(rec)
-			errs = append(errs, fmt.Errorf("restore mup %s: %w", managedMupID(rec), err))
-			continue
-		}
+		logDroppedMUP(s.layout.logger, group[:i], group[i])
+		rewrite = rewrite || i > 0
+	}
+	if rewrite && s.store != nil {
 		s.mu.Lock()
-		s.routes[key] = mr
+		snap := s.snapshotManagedLocked()
 		s.mu.Unlock()
+		if err := s.store.SaveRuntimeMupRoutes(snap); err != nil {
+			errs = append(errs, fmt.Errorf("save restored mup routes: %w", err))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// restoreOneLocked re-originates one saved route; one that fails is kept
+// unrestored. Caller holds s.opMu.
+func (s *MupServer) restoreOneLocked(ctx context.Context, rec netresource.ManagedMupRoute) error {
+	mr, err := s.prepareManagedMUPRoute(rec)
+	key := mupKeyFor(mr)
+	if err == nil {
+		err = s.checkCapLocked(key)
+	}
+	if err == nil {
+		err = pushMUPRoute(ctx, s.advertiser, mr)
+	}
+	if err != nil {
+		s.appendUnrestored(rec)
+		return fmt.Errorf("restore mup %s: %w", managedMupID(rec), err)
+	}
+	s.mu.Lock()
+	s.routes[key] = mr
+	s.mu.Unlock()
+	return nil
+}
+
+// groupSavedMUP groups the saved records by route key, in file order. An
+// earlier version keyed a T1ST on its TEID too, so a TEID change saved a
+// second record for the prefix, and only one of them can be on the wire. A
+// record that does not parse is a group of its own, for the restore to report.
+func groupSavedMUP(saved []netresource.ManagedMupRoute, adv any) [][]netresource.ManagedMupRoute {
+	var groups [][]netresource.ManagedMupRoute
+	at := make(map[mupLocalKey]int, len(saved))
+	for _, rec := range saved {
+		key, ok := managedMupKey(rec, adv)
+		if !ok {
+			groups = append(groups, []netresource.ManagedMupRoute{rec})
+			continue
+		}
+		if i, seen := at[key]; seen {
+			groups[i] = append(groups[i], rec)
+			continue
+		}
+		at[key] = len(groups)
+		groups = append(groups, []netresource.ManagedMupRoute{rec})
+	}
+	return groups
+}
+
+// restoreLastOf restores the last record of a group that restores and returns
+// its index, -1 when none does. The records before it are the ones to drop.
+// That earlier version wrote the records sorted (by RD, prefix, endpoint,
+// then TEID) and a restart of it pushed them all, so the last one that
+// restored stayed on the wire; this keeps the one it would have.
+func restoreLastOf(group []netresource.ManagedMupRoute, restore func(netresource.ManagedMupRoute) error) (int, []error) {
+	var errs []error
+	for i := len(group) - 1; i >= 0; i-- {
+		if err := restore(group[i]); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return i, errs
+	}
+	return -1, errs
+}
+
+func logDroppedMUP(logger *zap.Logger, dropped []netresource.ManagedMupRoute, kept netresource.ManagedMupRoute) {
+	if logger == nil {
+		return
+	}
+	for _, rec := range dropped {
+		logger.Warn("saved MUP route dropped: a later record has the same route key",
+			zap.String("type", rec.RouteType), zap.String("rd", rec.RD),
+			zap.String("route", managedMupID(rec)), zap.Uint32("teid", rec.TEID),
+			zap.Uint32("kept_teid", kept.TEID))
+	}
 }
 
 func (s *MupServer) appendUnrestored(rec netresource.ManagedMupRoute) {
