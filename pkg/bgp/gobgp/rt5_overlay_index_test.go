@@ -122,8 +122,9 @@ func TestSubscribe_RT5WithESIAndGWIsAWithdraw(t *testing.T) {
 	}
 
 	addRT5(gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: make([]byte, 9)})
-	if ev := nthEvent(1); ev.IsWithdraw || ev.EVPN.GWIPAddr != "192.0.2.9" {
-		t.Fatalf("GW-IP RT5: withdraw=%v gw=%q, want an advertise through 192.0.2.9", ev.IsWithdraw, ev.EVPN.GWIPAddr)
+	first := nthEvent(1)
+	if first.IsWithdraw || first.EVPN.GWIPAddr != "192.0.2.9" {
+		t.Fatalf("GW-IP RT5: withdraw=%v gw=%q, want an advertise through 192.0.2.9", first.IsWithdraw, first.EVPN.GWIPAddr)
 	}
 
 	addRT5(gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}})
@@ -133,6 +134,11 @@ func TestSubscribe_RT5WithESIAndGWIsAWithdraw(t *testing.T) {
 	}
 	if ev.EVPN.RD != "65001:1" || ev.EVPN.EthernetTag != 0 || ev.Source.Peer != netip.MustParseAddr("127.0.0.1") {
 		t.Errorf("withdraw names RD %q tag %d peer %s, want 65001:1, 0, 127.0.0.1", ev.EVPN.RD, ev.EVPN.EthernetTag, ev.Source.Peer)
+	}
+	// The demux takes the path back by this key.
+	if ev.BGPPath == nil || first.BGPPath == nil || len(ev.BGPPath.RouteKey) == 0 ||
+		string(ev.BGPPath.RouteKey) != string(first.BGPPath.RouteKey) {
+		t.Errorf("withdraw route key %+v, want the advertised one %+v", ev.BGPPath, first.BGPPath)
 	}
 	if n := logs.FilterMessage(rt5ESIAndGWWarning).Len(); n != 1 {
 		t.Errorf("warnings for the route = %d, want 1", n)

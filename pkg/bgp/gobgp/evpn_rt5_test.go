@@ -54,6 +54,19 @@ func TestEncodeDecodeEVPNIPPrefix_RoundTrip(t *testing.T) {
 			wantBehavior: uint16(gobgppkt.END_DT46),
 		},
 		{
+			name: "IPv4 ESI overlay index with SID, no GW IP",
+			route: bgp.EVPNRoute{
+				Type:      bgp.EVPNRouteTypeIPPrefix,
+				RD:        "65000:100",
+				RTs:       []string{"65000:200"},
+				ESI:       [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+				Prefix:    "192.0.2.0/24",
+				L3SRv6SID: "fd00:1:1:10::",
+				NextHop:   "2001:db8::1",
+			},
+			wantBehavior: uint16(gobgppkt.END_DT4),
+		},
+		{
 			name: "IPv4 GW-IP overlay index without SID",
 			route: bgp.EVPNRoute{
 				Type:        bgp.EVPNRouteTypeIPPrefix,
@@ -98,6 +111,9 @@ func TestEncodeDecodeEVPNIPPrefix_RoundTrip(t *testing.T) {
 			if got.RD != tc.route.RD || got.EthernetTag != tc.route.EthernetTag || got.Prefix != tc.route.Prefix {
 				t.Errorf("NLRI = {%s %d %s}, want {%s %d %s}",
 					got.RD, got.EthernetTag, got.Prefix, tc.route.RD, tc.route.EthernetTag, tc.route.Prefix)
+			}
+			if got.ESI != tc.route.ESI {
+				t.Errorf("ESI = %x, want %x", got.ESI, tc.route.ESI)
 			}
 			if got.GWIPAddr != tc.route.GWIPAddr {
 				t.Errorf("GWIPAddr = %q, want %q", got.GWIPAddr, tc.route.GWIPAddr)

@@ -81,9 +81,11 @@ func (s *Session) Subscribe(filter bgp.Family, handler bgp.RouteHandler) (func()
 	return cancel, nil
 }
 
-// warnRT5WithESIAndGW logs, once per received route, an RT5 that
-// pathToRouteEvent hands on as a withdraw because it carries both an ESI and
-// a GW IP Address. The rib snapshot (ListRoutes) skips such a route without a
+// warnRT5WithESIAndGW logs an RT5 that pathToRouteEvent hands on as a
+// withdraw because it carries both an ESI and a GW IP Address: one line each
+// time the watch delivers it, which is once per received route and again only
+// when gobgp changes the path (an LLGR_STALE mark); an identical re-send is
+// not delivered. The rib snapshot (ListRoutes) skips such a route without a
 // line of its own, as the watch has already reported it.
 func (s *Session) warnRT5WithESIAndGW(p *apiutil.Path) {
 	if p.Withdrawal || !evpnRT5HasESIAndGW(p) {
