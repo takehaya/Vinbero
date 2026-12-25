@@ -280,9 +280,10 @@ type evpnTable struct {
 	// attach was refused at a limit, and esRefusedLocal the attached
 	// segments that refused one at their own. Neither RT4 is kept: an EVPN
 	// replay takes it in once a read sees the segment attached
-	// (attachedLocked) or, for an attached one, once a path of it is removed. esReplayOwed is that replay
-	// until the capacity retry is installed (handESReplayOwedLocked). All
-	// guarded by esMu.
+	// (attachedLocked) or, for an attached one, once the removal of a path
+	// frees room on it (esRoomFreedLocked). esReplayOwed is that replay until
+	// the capacity retry is installed (handESReplayOwedLocked). All guarded
+	// by esMu.
 	esRefusedForeign bool
 	esRefusedLocal   map[[bpf.ESILen]byte]struct{}
 	esReplayOwed     bool

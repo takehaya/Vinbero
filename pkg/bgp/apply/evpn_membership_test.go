@@ -315,6 +315,65 @@ func TestEVPNMembershipMemberCapRetriedWhenRoomReturns(t *testing.T) {
 	}
 }
 
+// Only a removal that frees room on the segment asks for the replay. Each
+// member comes from two route reflectors: the first withdrawal of a member
+// leaves it one path and frees no member slot, so it asks for nothing (else
+// every withdrawal on a segment kept over its limits would cost a replay that
+// refuses again); the second frees the slot. The same holds for the paths of
+// one member.
+func TestEVPNMembershipReplayOnlyWhenRoomFreed(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "fd00:ff::1")
+	asks := replayAsks(a)
+	viaRR := func(pe, rr string) bgp.RouteEvent {
+		return bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, pe), Source: bgp.PathSource{Peer: netip.MustParseAddr(rr)}}
+	}
+	for i := 0; i < maxMembersPerESI; i++ {
+		pe := fmt.Sprintf("fd00:10::%x", i+1)
+		a.Apply(viaRR(pe, "192.0.2.1"))
+		a.Apply(viaRR(pe, "192.0.2.2"))
+	}
+	a.Apply(viaRR("fc00::1", "192.0.2.1"))
+	if _, ok := a.evpn.esMembers[testESI]["fc00::1"]; ok || *asks != 0 {
+		t.Fatalf("precondition: a member taken past the member limit (asks %d)", *asks)
+	}
+	for i, rr := range []string{"192.0.2.1", "192.0.2.2"} {
+		w := viaRR("fd00:10::1", rr)
+		w.IsWithdraw = true
+		a.Apply(w)
+		if *asks != i {
+			t.Fatalf("withdrawal %d of a member's two paths asked for %d replays, want %d", i+1, *asks, i)
+		}
+	}
+	// The paths of one member: a 9th path is refused, and only a withdrawal
+	// of that member's own paths makes room for it.
+	withRD := func(rd string) bgp.RouteEvent {
+		ev := viaRR("fc00::1", "192.0.2.1")
+		ev.EVPN.RD = rd
+		return ev
+	}
+	for i := 0; i <= maxPathsPerESMember; i++ {
+		a.Apply(withRD(fmt.Sprintf("65000:%d", i+10)))
+	}
+	peer := esPeerKey{esi: testESI, source: netip.MustParseAddr("fc00::1").As16()}
+	if n := a.evpn.esRefs[peer]; n != maxPathsPerESMember {
+		t.Fatalf("precondition: the member holds %d paths, want %d", n, maxPathsPerESMember)
+	}
+	*asks = 0
+	w := viaRR("fd00:10::2", "192.0.2.1")
+	w.IsWithdraw = true
+	a.Apply(w)
+	if *asks != 0 {
+		t.Fatalf("a withdrawal of another member's path asked for %d replays, want 0", *asks)
+	}
+	w = withRD("65000:10")
+	w.IsWithdraw = true
+	a.Apply(w)
+	if *asks != 1 {
+		t.Fatalf("a withdrawal under the member's path limit asked for %d replays, want 1", *asks)
+	}
+}
+
 // A refusal on an attached segment outlives detaching it: room that comes back
 // while it is detached asks for nothing, and attaching it again asks for the
 // replay.

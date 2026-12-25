@@ -99,7 +99,14 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 // esMu.
 func (a *Applier) removeESPathLocked(k esPathKey, peer esPeerKey) {
 	delete(a.evpn.esPaths, k)
-	a.esPathRemovedLocked(peer.esi)
+	// Room comes back on the segment's own limits only when the peer drops
+	// below its path limit (paths recorded before the segment was attached
+	// can hold it above), or its last path goes while the segment is at the
+	// member limit.
+	refs := a.evpn.esRefs[peer]
+	if refs == maxPathsPerESMember || (refs == 1 && len(a.evpn.esMembers[peer.esi]) >= maxMembersPerESI) {
+		a.esRoomFreedLocked(peer.esi)
+	}
 	a.evpn.esRefs[peer]--
 	if a.evpn.esRefs[peer] > 0 {
 		return
@@ -141,11 +148,12 @@ func (a *Applier) esRefusedLocked(esi [bpf.ESILen]byte, local bool) {
 	a.evpn.esRefusedForeign = true
 }
 
-// esPathRemovedLocked owes an EVPN replay when a path of an attached segment
-// that refused an RT4 is removed: the room it frees may take that RT4, such as
-// the new address of a member whose old one was held until now. Caller holds
-// esMu.
-func (a *Applier) esPathRemovedLocked(esi [bpf.ESILen]byte) {
+// esRoomFreedLocked owes an EVPN replay when the removal of a path frees room
+// on an attached segment that refused an RT4: that room may take the RT4, such
+// as the new address of a member whose old one was held until now. A removal
+// that frees no room asks for nothing, so a peer that keeps a segment over its
+// limits cannot make every withdrawal cost a replay. Caller holds esMu.
+func (a *Applier) esRoomFreedLocked(esi [bpf.ESILen]byte) {
 	if _, refused := a.evpn.esRefusedLocal[esi]; !refused {
 		return
 	}
