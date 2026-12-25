@@ -517,15 +517,17 @@ const (
 // chunk is charged what decoding it allocates (chunkCost), not its wire
 // bytes, which bound nothing: an empty entry is two bytes on the wire and
 // over a hundred decoded. The limit grows with the entry limit, so a
-// declaration of headends the quota admits is not refused for its size:
-// 3072 bytes per entry hold a headend with ten full-length segments
-// (about 1.2 KiB decoded from 514 wire bytes, 1.3 KiB as a composition's
-// forwarding headend). An advertisement with many attributes costs more
-// (one with 32 large communities about 3.5 KiB), which the 16 MiB floor
-// holds at the default quotas. At the entry ceiling that is 384 MiB.
+// declaration the quota admits is not refused for its size: 3072 bytes per
+// entry hold a headend with ten full-length segments (about 1.2 KiB
+// decoded from 514 wire bytes, 1.3 KiB as a composition's forwarding
+// headend), and 10240 per advertised route hold the largest one the host
+// takes, with 32 large communities and 16 sub-sub-TLVs of 256 bytes (about
+// 9.1 KiB from 4973 wire bytes). At the entry ceiling that is 384 MiB, or
+// 1.25 GiB for advertisements.
 const (
 	minTransactionBytes   = 16 << 20
 	transactionEntryBytes = 3072
+	advertiseEntryBytes   = 10240
 )
 
 // byteLimit is how many bytes a transaction of kind may hold, as
@@ -534,7 +536,11 @@ func (p *PluginOps) byteLimit(kind v1.PluginApplyKind) int {
 	if p.maxBytes > 0 {
 		return p.maxBytes
 	}
-	return max(minTransactionBytes, p.entryLimit(kind)*transactionEntryBytes)
+	share := transactionEntryBytes
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+		share = advertiseEntryBytes
+	}
+	return max(minTransactionBytes, p.entryLimit(kind)*share)
 }
 
 // entryLimit is how many entries a transaction of kind may carry.

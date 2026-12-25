@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
 // allocated is what decoding raw into a PluginApplyChunk allocates.
@@ -205,6 +206,31 @@ func TestChunkCostOfTheLargestHeadendFitsItsShare(t *testing.T) {
 	t.Logf("one forwarding headend: costs %d", c2-c1)
 	if c2-c1 > transactionEntryBytes {
 		t.Fatalf("the forwarding headend costs %d, above the %d bytes an entry may take", c2-c1, transactionEntryBytes)
+	}
+}
+
+// The largest advertised route the host takes fits the bytes the limit
+// allows each advertisement.
+func TestChunkCostOfTheLargestAdvertisementFitsItsShare(t *testing.T) {
+	r := &v1.PluginAdvertisedRoute{Family: "vpnv6", Prefix: "2001:db8:1:2:3:4:5:0/112", Srv6Sid: "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+		NextHop: "2001:db8::1", Vrf: strings.Repeat("v", 15), EndpointBehavior: 0xffff}
+	for i := range bgp.MaxLargeCommunities {
+		r.LargeCommunities = append(r.LargeCommunities, &v1.PluginLargeCommunity{GlobalAdmin: 4200000000, LocalData1: uint32(i) + 4200000000, LocalData2: 4200000000})
+	}
+	for i := range bgp.MaxPrefixSIDSubSubTLVs {
+		r.PrefixSidSubSubTlvs = append(r.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: make([]byte, bgp.MaxPrefixSIDSubSubTLVValueBytes)})
+	}
+	c1, err := chunkCost(marshal(t, &v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{r}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := chunkCost(marshal(t, &v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{r, r}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the route costs %d", c2-c1)
+	if c2-c1 > advertiseEntryBytes {
+		t.Fatalf("the route costs %d, above the %d bytes an advertisement may take", c2-c1, advertiseEntryBytes)
 	}
 }
 
