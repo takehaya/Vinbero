@@ -3,6 +3,7 @@ package vinbero
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -30,7 +31,9 @@ const vlanWarning = "VLAN device of an L2 headend circuit is a bridge port"
 
 // A create of an AC with a VLAN in a BD warns when the VLAN device of that
 // VLAN on the same port is a bridge port; an AC without a VLAN, another
-// VLAN, a VLAN device on another port, or an AC of BD 0 does not.
+// VLAN, a VLAN device on another port, or an AC of BD 0 does not. The
+// warning tells the BUM modes apart: an xdp-mode BD floods to the ACs'
+// ports from XDP, and only the frames that fall back reach the bridge.
 func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
 	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
 	l2 := LinkID{Name: "eth2", Ifindex: 12, MAC: macB}
@@ -61,6 +64,10 @@ func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
 	f := got[0].ContextMap()
 	if f["interface"] != "eth1" || fmt.Sprint(f["vlan"]) != "100" || f["vlan_device"] != "eth1.100" || f["bridge"] != "br10" {
 		t.Errorf("fields %v", f)
+	}
+	if msg := got[0].Message; !strings.Contains(msg, "in tc BUM mode every BUM frame") ||
+		!strings.Contains(msg, "in xdp BUM mode the frames that fall back to the bridge") {
+		t.Errorf("warning %q does not tell the BUM modes apart", msg)
 	}
 }
 

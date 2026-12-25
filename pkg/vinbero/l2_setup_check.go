@@ -23,7 +23,9 @@ import (
 //     and CheckSetups at start.
 //   - An AC with a VLAN whose VLAN device on the same port is a bridge
 //     port. A frame decapsulated from a remote PE keeps the AC's tag, and
-//     the VLAN device adds a second one when the frame leaves through it.
+//     the VLAN device adds a second one when the frame leaves through it:
+//     what the bridge floods or sends by its FDB in a tc-mode BD, what
+//     falls back to the bridge in an xdp-mode BD.
 //
 // docs/design/*/bridge_domain.md ("Setups the data plane cannot serve")
 // states both for the operator.
@@ -88,9 +90,11 @@ func headendL2ACs(maps l2CircuitMaps) ([]l2AC, error) {
 // warnBridgedVlanDevice logs an AC whose VLAN device is a bridge port.
 func (c *L2Circuits) warnBridgedVlanDevice(ac l2AC, dev bridgeVlanPort) {
 	c.logger.Warn("the VLAN device of an L2 headend circuit is a bridge port; a frame decapsulated from a remote PE "+
-		"keeps the circuit's VLAN tag and gets a second one when it leaves through the VLAN device (a BUM frame the bridge floods, "+
-		"every one in tc BUM mode, and a known unicast while the FDB entry the bridge learned points at the VLAN device), "+
-		"so hosts behind the port do not get broadcasts from remote PEs. Make the port itself the bridge member",
+		"keeps the circuit's VLAN tag and gets a second one when it leaves through the VLAN device: in tc BUM mode every BUM frame "+
+		"the bridge floods and a known unicast while the FDB entry the bridge learned points at the VLAN device, in xdp BUM mode "+
+		"the frames that fall back to the bridge (BUM_XDP_FALLBACK; on a kernel without xdp BUM replication the BD runs as in tc mode). "+
+		"Hosts behind the port then miss broadcasts from remote PEs. "+
+		"Make the port itself the bridge member",
 		zap.String("interface", c.linkName(ac.ifindex)), zap.Uint32("ifindex", ac.ifindex), zap.Uint16("vlan", ac.vlan),
 		zap.String("vlan_device", dev.name), zap.String("bridge", dev.bridge))
 }
