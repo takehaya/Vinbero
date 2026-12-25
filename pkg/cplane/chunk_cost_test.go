@@ -175,7 +175,9 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 // Every entry as large as the host takes, of each kind, costs at most
 // twice its wire bytes and transactionEntryBytes more. So a declaration
 // within the earlier limit on its wire bytes is within the limit on its
-// cost (byteLimit), and nothing that limit took is refused now.
+// cost (byteLimit), and nothing that limit took is refused now, but for
+// unknown fields, which the host ignores, and groups without headends
+// naming small numbers as sources, which the host never hands out.
 func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 	seg := strings.Repeat("ffff:", 7) + "ffff"
 	headend := &v1.PluginHeadendEntry{TriggerPrefix: "2001:db8:ffff:ffff:ffff:ffff:ffff:0/112", SrcAddr: seg, Vrf: strings.Repeat("v", 15), Mode: 31}
@@ -190,8 +192,10 @@ func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 		route.LargeCommunities = append(route.LargeCommunities, lc)
 		small.LargeCommunities = append(small.LargeCommunities, lc)
 	}
+	tiny := proto.Clone(small).(*v1.PluginAdvertisedRoute)
 	for i := range bgp.MaxPrefixSIDSubSubTLVs {
 		route.PrefixSidSubSubTlvs = append(route.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: make([]byte, bgp.MaxPrefixSIDSubSubTLVValueBytes)})
+		tiny.PrefixSidSubSubTlvs = append(tiny.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: []byte{1}})
 	}
 	group := &v1.PluginGroupReplace{Key: strings.Repeat("k", maxGroupKeyBytes), Context: "ctx", Headends: []*v1.PluginHeadendEntry{headend}}
 	sparse := &v1.PluginGroupReplace{Key: "10.0.0.0/24", Context: "ctx", Headends: []*v1.PluginHeadendEntry{{TriggerPrefix: "10.0.0.0/24", Segments: []string{"2001:db8::1"}}}}
@@ -201,13 +205,14 @@ func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 	}
 	sid := &v1.PluginLocalSid{Name: strings.Repeat("n", 256), Locator: strings.Repeat("l", 256), Slot: 31, AuxRaw: make([]byte, 256), DecapVrf: strings.Repeat("v", 256)}
 	for name, entry := range map[string]*v1.PluginApplyChunk{
-		"headend":               {HeadendEntries: []*v1.PluginHeadendEntry{headend}},
-		"forwarding headend":    {ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: strings.Repeat("c", 32), Entry: headend}}},
-		"advertised route":      {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{route}},
-		"route of communities":  {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{small}},
-		"group":                 {GroupReplaces: []*v1.PluginGroupReplace{group}},
-		"group of many sources": {GroupReplaces: []*v1.PluginGroupReplace{sparse}},
-		"local SID":             {LocalSids: []*v1.PluginLocalSid{sid}},
+		"headend":                   {HeadendEntries: []*v1.PluginHeadendEntry{headend}},
+		"forwarding headend":        {ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: strings.Repeat("c", 32), Entry: headend}}},
+		"advertised route":          {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{route}},
+		"route of communities":      {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{small}},
+		"route of small attributes": {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{tiny}},
+		"group":                     {GroupReplaces: []*v1.PluginGroupReplace{group}},
+		"group of many sources":     {GroupReplaces: []*v1.PluginGroupReplace{sparse}},
+		"local SID":                 {LocalSids: []*v1.PluginLocalSid{sid}},
 	} {
 		one := marshal(t, entry)
 		twice := proto.Clone(entry).(*v1.PluginApplyChunk)
@@ -223,7 +228,9 @@ func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 		}
 		wire, cost := len(two)-len(one), c2-c1
 		t.Logf("%s: %d wire bytes, costs %d (%d in a chunk of its own)", name, wire, cost, c1)
-		if cost > 2*wire+transactionEntryBytes || c1 > 2*len(one)+transactionEntryBytes {
+		// A pending group is charged in a chunk of its own (groupBytes).
+		alone := len(entry.GroupReplaces) > 0 && c1 > 2*len(one)+transactionEntryBytes
+		if cost > 2*wire+transactionEntryBytes || alone {
 			t.Errorf("%s costs %d for %d wire bytes (%d alone for %d), above twice the wire and %d", name, cost, wire, c1, len(one), transactionEntryBytes)
 		}
 	}

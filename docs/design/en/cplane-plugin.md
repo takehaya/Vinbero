@@ -1425,11 +1425,14 @@ set can be declared again after the quota is lowered.
 A declaration's size is not its wire size but what the host allocates to decode it (the struct of each
 message, strings, and the arrays of repeated fields), because an empty entry is 2 bytes on the wire and
 over 100 decoded. The limit is twice the earlier limit on the wire size (512 bytes per allowed entry,
-never below 16 MiB) plus 3072 bytes per entry. No entry the host takes costs more than twice its wire
-size plus 3072 bytes (a headend with ten segments is about 1.2 KiB for 514 bytes, the largest route
-about 9.1 KiB for 4973), so a declaration within the earlier limit is still within it. At the default
-quotas that is 44 MiB, 56 MiB for a composition. The host checks this size and that the transaction
-exists before it decodes a chunk, and refuses a chunk over the limit without decoding it.
+never below 16 MiB) plus 4096 bytes per entry. An entry the host takes, in the form a protobuf encoder
+writes, costs no more than twice its wire size plus 4096 bytes (a headend with ten segments is about
+1.2 KiB for 514 bytes; a route with 32 large communities and 16 sub-sub-TLVs of 1 byte, the most per
+wire byte, about 4.8 KiB for 477), so a declaration within the earlier limit is still within it. Only
+forms no encoder writes cost more: unknown fields, which the host does not read, and a group without
+headends naming small numbers as sources, which the host never hands out. At the default quotas the
+limit is 48 MiB, 64 MiB for a composition. The host checks this size and that the transaction exists
+before it decodes a chunk, and refuses a chunk over the limit without decoding it.
 With an old host that does not send the envelope's `max_paths`, or a guest built with an old SDK
 that does not know the field, the default stays at 4096 paths, so holding more routes than that
 needs both host and guest at this version. Without the envelope's call timeout, from an old host or
