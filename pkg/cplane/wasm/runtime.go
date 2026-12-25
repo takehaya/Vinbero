@@ -618,10 +618,12 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 }
 
 // freeGuest returns a region to the guest allocator, best effort: the call
-// is already over, and a failing free is worth a log rather than turning a
-// successful delivery into an error.
+// is already over, so a failing free is logged rather than returned. Like
+// any failed call it leaves the instance failed, and the next call is
+// refused. After a call that failed, the guest is not called at all: its
+// allocator is in whatever state the trap left it.
 func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
-	if ptr == 0 || length == 0 {
+	if ptr == 0 || length == 0 || i.failure != nil {
 		return
 	}
 	freeFn := i.mod.ExportedFunction(ExportFree)
