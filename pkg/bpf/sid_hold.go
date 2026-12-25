@@ -323,10 +323,7 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 
 // coveringHold refuses an install under a held key of another identity.
 func (m *MapOperations) coveringHold(key *LpmKeyV6, p *sidInstall) error {
-	for held := range m.sidHolds {
-		if held.Prefixlen >= key.Prefixlen || !lpmKeyCovers(&held, key) {
-			continue
-		}
+	for _, held := range m.heldKeysCovering(key) {
 		row, hasRow, err := m.sidIdentRow(&held)
 		if err != nil {
 			return err
@@ -358,27 +355,23 @@ func (m *MapOperations) SidAddressUsable(fn netip.Prefix, owner OwnerTag, id sid
 	named := id != sidhold.Anonymous
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	for held := range m.sidHolds {
-		if held.Prefixlen < rng.Prefixlen && lpmKeyCovers(&held, rng) {
-			if err := m.refuseUnlessNamed(&held, want, named, true); err != nil {
-				return err
-			}
-		}
-	}
-	var key LpmKeyV6
-	var entry SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-	for iter.Next(&key, &entry) {
-		if key.Prefixlen < rng.Prefixlen || !lpmKeyCovers(rng, &key) {
-			continue
-		}
-		k := key
-		if err := m.refuseUnlessNamed(&k, want, named, entry == heldSidEntry); err != nil {
+	for _, held := range m.heldKeysCovering(rng) {
+		if err := m.refuseUnlessNamed(&held, want, named, true); err != nil {
 			return err
 		}
 	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("failed to iterate SID function map: %w", err)
+	keys, err := m.sidKeysLocked()
+	if err != nil {
+		return fmt.Errorf("failed to read the SID function keys: %w", err)
+	}
+	for _, key := range keys.Subnets(sidKeyPrefix(rng)) {
+		var entry SidFunctionEntry
+		if err := m.objs.SidFunctionMap.Lookup(&key, &entry); err != nil {
+			return fmt.Errorf("failed to read SID function %s: %w", lpmKeyV6ToString(&key), err)
+		}
+		if err := m.refuseUnlessNamed(&key, want, named, entry == heldSidEntry); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -510,7 +503,11 @@ func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 			return err
 		}
 	}
-	return m.objs.SidFunctionMap.Put(key, e)
+	if err := m.objs.SidFunctionMap.Put(key, e); err != nil {
+		return err
+	}
+	m.sidKeyPut(key)
+	return nil
 }
 
 // auxReferencedAt reads the entry now at key and reports whether it refers
@@ -543,6 +540,7 @@ func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error
 	if err := m.objs.SidFunctionMap.Put(key, &heldSidEntry); err != nil {
 		return fmt.Errorf("hold SID function entry: %w", err)
 	}
+	m.sidKeyPut(key)
 	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
 	// H15: under the SID lock, the marker write that just succeeded is the
 	// read of the entry; it no longer refers to this index.
@@ -574,6 +572,7 @@ func (m *MapOperations) endSidHoldLocked(key *LpmKeyV6) error {
 		if err := deleteMapKey(m.objs.SidFunctionMap, key); err != nil {
 			return fmt.Errorf("delete held SID: %w", err)
 		}
+		m.sidKeyDeleted(key)
 	}
 	delete(m.sidHolds, *key)
 	return m.deleteSidIdentRow(key)
@@ -745,10 +744,18 @@ func (m *MapOperations) sidCapacityError(what string, err error) error {
 // next call; an identity row it cannot delete is removed before the next
 // create at its key or at the next start. The errors are returned joined.
 func (m *MapOperations) EndExpiredSidHolds() (int, error) {
+	ended, err := m.EndExpiredSidHoldPrefixes()
+	return len(ended), err
+}
+
+// EndExpiredSidHoldPrefixes is EndExpiredSidHolds returning the prefixes of
+// the holds it ended: the end of a hold can change which SID function covers
+// an address under it.
+func (m *MapOperations) EndExpiredSidHoldPrefixes() ([]string, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	now := m.sidNow()
-	ended := 0
+	var ended []string
 	var errs error
 	for key, until := range m.sidHolds {
 		if now.Before(until) {
@@ -758,7 +765,7 @@ func (m *MapOperations) EndExpiredSidHolds() (int, error) {
 			errs = errors.Join(errs, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&key), err))
 			continue
 		}
-		ended++
+		ended = append(ended, lpmKeyV6ToString(&key))
 	}
 	return ended, errs
 }

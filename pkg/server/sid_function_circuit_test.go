@@ -30,6 +30,34 @@ func newLiveSidServer(t *testing.T) (*SidFunctionServer, *bpf.MapOperations) {
 	return NewSidFunctionServer(mapOps, nil, nil, nil), mapOps
 }
 
+// newLiveSidServerObjs is newLiveSidServer that also returns the maps.
+func newLiveSidServerObjs(t *testing.T) (*SidFunctionServer, *bpf.MapOperations, *bpf.BpfObjects) {
+	t.Helper()
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mapOps := bpf.NewMapOperations(objs)
+	return NewSidFunctionServer(mapOps, nil, nil, nil), mapOps, objs
+}
+
+// seedAdCacheRow writes an End.AD cache row for the circuit ifindex, as a
+// forward packet would.
+func seedAdCacheRow(t *testing.T, objs *bpf.BpfObjects, ifindex uint32) {
+	t.Helper()
+	key := bpf.ServiceIngressKey{Ifindex: ifindex}
+	if err := objs.AdCacheMap.Update(&key, &bpf.AdCacheVal{Valid: 1, HdrLen: 48}, 0); err != nil {
+		t.Fatalf("seed ad cache: %v", err)
+	}
+}
+
+func hasAdCacheRow(objs *bpf.BpfObjects, ifindex uint32) bool {
+	key := bpf.ServiceIngressKey{Ifindex: ifindex}
+	var v bpf.AdCacheVal
+	return objs.AdCacheMap.Lookup(&key, &v) == nil
+}
+
 func adProxy(prefix string, ifaceIn, oif uint32) *v1.SidFunction {
 	in := ifaceIn
 	return &v1.SidFunction{
@@ -251,15 +279,88 @@ func TestSidFunctionRebindDropsAdCacheLearnedDuringCreate(t *testing.T) {
 		t.Error("an identical re-apply dropped the End.AD cache row")
 	}
 
-	s.afterCircuitBind = func(p string) {
+	s.afterCircuitBind = func(p string) error {
 		if p == prefix {
 			seed() // a forward packet through the old IPv4 entry
 		}
+		return nil
 	}
 	v6 := adProxy(prefix, 13, 13)
 	v6.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6
 	createSid(t, s, v6)
 	if cached() {
 		t.Error("the End.AD cache row learned through the old entry survived the re-create")
+	}
+}
+
+// A re-create of a live End.AD SID with another inner type that fails after
+// the circuit bind puts the old binding back and keeps the End.AD cache row
+// the live entry learned: End.AD drops return packets while it is missing.
+func TestSidFunctionFailedRebindKeepsAdCache(t *testing.T) {
+	s, mapOps, objs := newLiveSidServerObjs(t)
+	const prefix = "fc00:2::51/128"
+	const ifindex = 14
+	createSid(t, s, adProxy(prefix, ifindex, ifindex))
+	seedAdCacheRow(t, objs, ifindex)
+	before, err := mapOps.GetServiceIngress(ifindex, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.afterCircuitBind = func(string) error { return errors.New("the SID write fails") }
+	v6 := adProxy(prefix, ifindex, ifindex)
+	v6.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6
+	if err := s.createOneSidFunction(v6); err == nil {
+		t.Fatal("the create succeeded")
+	}
+	if after, err := mapOps.GetServiceIngress(ifindex, 0); err != nil || *after != *before {
+		t.Fatalf("binding after the failed create = %+v (%v), want %+v", after, err, before)
+	}
+	if !hasAdCacheRow(objs, ifindex) {
+		t.Error("the failed re-create dropped the End.AD cache row of the live SID")
+	}
+}
+
+// A create that stopped between the circuit bind and the SID write left the
+// new binding (inner IPv6) with the old IPv4 entry live, which learned the
+// cache row again. Applying the create again finds the binding unchanged,
+// but replaces the IPv4 entry, so it drops the row.
+func TestSidFunctionRecreateAfterStopDropsAdCacheOfReplacedEntry(t *testing.T) {
+	s, mapOps, objs := newLiveSidServerObjs(t)
+	const prefix = "fc00:2::52/128"
+	const ifindex = 15
+	createSid(t, s, adProxy(prefix, ifindex, ifindex))
+	v6 := adProxy(prefix, ifindex, ifindex)
+	v6.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6
+	ingress, err := s.buildServiceIngress(v6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mapOps.CreateServiceIngress(ifindex, 0, ingress); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	seedAdCacheRow(t, objs, ifindex) // learned by the IPv4 entry
+
+	createSid(t, s, v6)
+	if hasAdCacheRow(objs, ifindex) {
+		t.Error("the End.AD cache row the replaced IPv4 entry learned survived the re-create")
+	}
+}
+
+// A re-create that turns a live End.AD SID into End.AS on its circuit drops
+// the End.AD cache row the End.AD entry learned.
+func TestSidFunctionActionChangeDropsAdCache(t *testing.T) {
+	s, _, objs := newLiveSidServerObjs(t)
+	const prefix = "fc00:2::53/128"
+	const ifindex = 16
+	createSid(t, s, adProxy(prefix, ifindex, ifindex))
+	seedAdCacheRow(t, objs, ifindex)
+	as := adProxy(prefix, ifindex, ifindex)
+	as.Action = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS
+	as.Segments = []string{"fc00:9::1"}
+	as.SrcAddr = "fc00:9::2"
+	createSid(t, s, as)
+	if hasAdCacheRow(objs, ifindex) {
+		t.Error("the End.AD cache row survived the change to End.AS")
 	}
 }

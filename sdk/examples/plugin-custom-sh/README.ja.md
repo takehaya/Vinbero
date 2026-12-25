@@ -43,6 +43,8 @@ vinbero stats show
 ## 制約
 
 - 呼ばれるのは HOOK BETA (post-BD-forwarding) だけです。`dst==LOCAL` や BUM の処理では呼ばれません。HOOK ALPHA は Phase 3 以降の対応待ちです。
+- `vinbero_l2_dst_peer_esi` の答えは MAC ごとではなく peer ごとです。dispatcher が plugin を呼ぶのは mode がその slot の peer に対してだけで、BGP はその mode を付けない (operator が `bd-peer create --mode` で付ける) ので、返るのはその peer に `bd-peer create --esi` で付けた ESI です。この ESI は、その peer の BD の port がすべてその segment にあることを宣言します。
+  そのため plugin は、その segment の AC から peer の後ろのどの MAC へ向かう既知 unicast も drop します。built-in の BUM の処理がその peer への複製を省くのと同じ rule です。peer に ESI を付けるのは、その peer の BD の port がすべてその segment にあるときだけにしてください。
 - `vinbero_l2_dst_peer_esi` は、内側の Ethernet ヘッダと FDB があることを前提とします。
   FDB を引けない場合、つまり学習前の flow では dst_esi がすべて 0 で返り、filter は pass します。
 - DF election の処理を上書きしたい場合は、この example の対象外です。それには Phase 3 の HOOK ALPHA と control plane plugin が必要です。

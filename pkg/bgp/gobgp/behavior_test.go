@@ -166,3 +166,34 @@ func TestIsReplaceCSIDBehavior(t *testing.T) {
 		t.Errorf("non-RFC-9800 high codepoints must not match IsReplaceCSIDBehavior")
 	}
 }
+
+// The applier recognizes, for a SID with an argument, every built-in
+// behavior and the NEXT-CSID service behaviors (IANA: uDX6 0x003C .. uDT2M
+// 0x0044, checked on 2026-12-25), and nothing else: a codepoint beyond
+// those it cannot interpret stays unrecognized.
+func TestRecognizedEndpointBehaviors(t *testing.T) {
+	want := make(map[uint16]struct{})
+	for _, b := range BuiltinEndpointBehaviors() {
+		want[b] = struct{}{}
+	}
+	for cp := uint16(0x003C); cp <= 0x0044; cp++ {
+		if _, ok := want[cp]; ok {
+			t.Fatalf("%#04x is already built-in; it must stay claimable", cp)
+		}
+		want[cp] = struct{}{}
+	}
+	got := make(map[uint16]struct{})
+	for _, b := range RecognizedEndpointBehaviors() {
+		got[b] = struct{}{}
+	}
+	for cp := range want {
+		if _, ok := got[cp]; !ok {
+			t.Errorf("%#04x is not recognized", cp)
+		}
+	}
+	for cp := range got {
+		if _, ok := want[cp]; !ok {
+			t.Errorf("%#04x is recognized but is neither built-in nor a NEXT-CSID service behavior", cp)
+		}
+	}
+}

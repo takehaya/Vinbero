@@ -64,6 +64,50 @@ static __always_inline int svc_next_is_local(const struct tailcall_ctx *tctx, co
 
 // ========== Return tail-call targets ==========
 
+// The packet the service hands back on an L3 circuit is one this node
+// encapsulates and forwards into the SR domain, as a headend does, so it
+// spends one hop of its lifetime (core/ip_hop.h). That is also what bounds a
+// chain misconfigured to come back to the same proxy: End.AS builds a new
+// outer header with hop limit 64 on every return, and End.AD replays the
+// cached hop limit for as long as it stays within the update-skip margin.
+// l3 is the payload's IP header. Returns -1 when the lifetime would expire
+// here; the caller drops the packet, which IFACE-IN, a dedicated circuit,
+// never hands to the kernel. A payload that is not a whole IPv4 or IPv6
+// header is left to the caller's own checks.
+static __always_inline int svc_return_spend_hop(void *l3, void *data_end)
+{
+    if (l3 + 1 > data_end)
+        return 0;
+    __u8 ver = (*(__u8 *)l3) >> 4;
+    if (ver == 4) {
+        struct iphdr *iph = l3;
+        if ((void *)(iph + 1) > data_end)
+            return 0;
+        return ipv4_spend_hop(iph);
+    }
+    if (ver == 6) {
+        struct ipv6hdr *ip6h = l3;
+        if ((void *)(ip6h + 1) > data_end)
+            return 0;
+        return ipv6_spend_hop(ip6h);
+    }
+    return 0;
+}
+
+// End.AM spent the outer hop on the forward path (process_end_am), and the
+// return path forwards the header as the service hands it back. A packet the
+// return hands to the kernel is forwarded by the kernel, which spends a hop
+// of it again: give that one back, as endpoint_settle_hop_limit does.
+static __always_inline void svc_am_return_give_back_hop(struct xdp_md *ctx, __u16 l3_off)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ipv6hdr *ip6h = data + l3_off;
+    if ((void *)(ip6h + 1) > data_end || ip6h->hop_limit == 255)
+        return;
+    ip6h->hop_limit++;
+}
+
 // SVC_RET_AS: re-encapsulate the service's output from the static CACHE
 // (tctx->headend, copied from service_ingress_entry.encap by the front
 // door below). L3 circuits carry the real l3_offset; an Ethernet circuit
@@ -125,6 +169,9 @@ int tailcall_service_return_as(struct xdp_md *ctx)
     // headroom. The Ethernet branch returned above and is unaffected:
     // do_h_encaps_l2_mode hardcodes an unlabeled outer.
     tctx->flow_hash = ecmp_flow_hash_l3(ctx, l3_off);
+
+    if (svc_return_spend_hop(l3, data_end) != 0)
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP));
 
     int action;
     if (ver == 4) {
@@ -204,6 +251,9 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
     // prepends the cached header itself rather than going through the headend
     // encap path that reads that field.
     __u32 flow_label = ecmp_flow_label(ecmp_flow_hash_l3(ctx, l3_off));
+
+    if (l3_off != 0 && svc_return_spend_hop(data + l3_off, data_end) != 0)
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP));
 
     struct ethhdr saved_eth = {};
     if (l3_off != 0) {
@@ -334,6 +384,8 @@ int tailcall_service_return_am(struct xdp_md *ctx)
     int fib = srv6_fib_lookup_encap(ctx, ip6h, eth, &out_ifindex, tctx->vrf_id);
     action = fib_encap_result_to_xdp_action_l3(ctx, fib, out_ifindex,
                                                    FIB_ENCAP_ALLOW_NO_NEIGH_PASS, l3_off);
+    if (action == XDP_PASS)
+        svc_am_return_give_back_hop(ctx, l3_off);
     TAILCALL_RETURN(ctx, action);
 }
 
