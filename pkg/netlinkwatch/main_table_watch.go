@@ -280,7 +280,7 @@ func (w *mainRouteWatch) listCopies(c *MainRouteChanges, relist [2]bool) (rechec
 		routes, err := listMainTable(familyAF(fam))
 		changed, removed := w.table.endListing(fam, routes, err == nil)
 		c.Changed = append(c.Changed, changed...)
-		if err == nil && removed && fam == 1 {
+		if err == nil && removed {
 			err = errRemovedWhileListed // listed again after the listing's waits, which grow while routes keep going
 		}
 		f.again = f.listing.Result(err)
@@ -291,8 +291,8 @@ func (w *mainRouteWatch) listCopies(c *MainRouteChanges, relist [2]bool) (rechec
 	return recheck
 }
 
-// errRemovedWhileListed is why an IPv6 listing is made again (endListing).
-var errRemovedWhileListed = errors.New("an IPv6 route was removed during the listing, which may have skipped another")
+// errRemovedWhileListed is why a listing is made again (endListing).
+var errRemovedWhileListed = errors.New("a route was removed during the listing, which may have skipped another")
 
 // listMainTable lists the routes of the main table of address family af,
 // again while the dump is interrupted. The kernel marks no route dump so

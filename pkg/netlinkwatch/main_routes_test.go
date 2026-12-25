@@ -81,6 +81,11 @@ func TestMainRouteChange(t *testing.T) {
 			t.Errorf("%s: change = %+v, want %+v", name, got, want)
 		}
 	}
+	ll := route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Dst, r.LinkIndex = mustIPNet(t, "fe80::/64"), 4 })
+	want := MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fe80::/64")}, LinkLocal: []int{4}}
+	if got := mainRouteChange(ll); !reflect.DeepEqual(got, want) {
+		t.Errorf("link-local network connected: change = %+v, want %+v", got, want)
+	}
 }
 
 func byAddr(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) }

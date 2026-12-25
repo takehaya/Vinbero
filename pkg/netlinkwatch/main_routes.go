@@ -28,6 +28,9 @@ type MainRouteChanges struct {
 	// address in one is directly connected, which the kernel asks of the
 	// gateway of a route.
 	Connected []netip.Prefix
+	// LinkLocal are the interfaces whose IPv6 link-local network is among
+	// Connected: the kernel takes a link-local gateway on them again.
+	LinkLocal []int
 	// Changed are the prefixes whose routes in the MainTable changed: other
 	// programs' routes that were added, replaced or removed, and those a
 	// listing of the table found different. A next hop in one of them may
@@ -59,6 +62,7 @@ type mainRouteWatch struct {
 
 	mu                       sync.Mutex
 	gone, connected, changed map[netip.Prefix]struct{}
+	linkLocal                map[int]struct{}
 	missed                   bool
 	// relist are the families to be listed before the next call of handle,
 	// settle those to be listed again settleDelay later.
@@ -140,6 +144,7 @@ func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRo
 		gone:        make(map[netip.Prefix]struct{}),
 		connected:   make(map[netip.Prefix]struct{}),
 		changed:     make(map[netip.Prefix]struct{}),
+		linkLocal:   make(map[int]struct{}),
 	}
 }
 
@@ -199,6 +204,8 @@ func mainRouteChange(u netlink.RouteUpdate) MainRouteChanges {
 	case !ok:
 	case u.Type == unix.RTM_DELROUTE && u.Protocol == unix.RTPROT_BGP && u.Priority == fib.RouteMetric:
 		return MainRouteChanges{Gone: []netip.Prefix{p}}
+	case u.Type == unix.RTM_NEWROUTE && onLink(&u.Route) && p.Addr().Is6() && p.Addr().IsLinkLocalUnicast() && u.LinkIndex > 0:
+		return MainRouteChanges{Connected: []netip.Prefix{p}, LinkLocal: []int{u.LinkIndex}}
 	case u.Type == unix.RTM_NEWROUTE && onLink(&u.Route):
 		return MainRouteChanges{Connected: []netip.Prefix{p}}
 	}
@@ -231,6 +238,9 @@ func (w *mainRouteWatch) add(c MainRouteChanges) {
 	}
 	for _, p := range c.Changed {
 		w.changed[p] = struct{}{}
+	}
+	for _, i := range c.LinkLocal {
+		w.linkLocal[i] = struct{}{}
 	}
 	w.missed = w.missed || c.Missed
 	w.wakeLocked()
@@ -265,12 +275,14 @@ func (w *mainRouteWatch) take() (c MainRouteChanges, relist, settle [2]bool) {
 		Gone:      slices.Collect(maps.Keys(w.gone)),
 		Connected: slices.Collect(maps.Keys(w.connected)),
 		Changed:   slices.Collect(maps.Keys(w.changed)),
+		LinkLocal: slices.Collect(maps.Keys(w.linkLocal)),
 		Missed:    w.missed,
 	}
 	relist, settle = w.relist, w.settle
 	clear(w.gone)
 	clear(w.connected)
 	clear(w.changed)
+	clear(w.linkLocal)
 	w.missed, w.relist, w.settle = false, [2]bool{}, [2]bool{}
 	return c, relist, settle
 }

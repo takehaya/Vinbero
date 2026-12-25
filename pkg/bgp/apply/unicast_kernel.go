@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -81,7 +82,7 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 			held, listErr = a.heldUnicast()
 		}
 		if listErr != nil && c.Missed {
-			prefixes = a.unicastAffected(netlinkwatch.MainRouteChanges{Connected: c.Connected, Changed: c.Changed})
+			prefixes = a.unicastAffected(netlinkwatch.MainRouteChanges{Connected: c.Connected, LinkLocal: c.LinkLocal, Changed: c.Changed})
 		}
 		for _, p := range prefixes {
 			wrote, err := a.restoreUnicast(p, held)
@@ -153,8 +154,12 @@ func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, r
 	return ok
 }
 
+// linkLocalNet holds every IPv6 link-local address.
+var linkLocalNet = netip.MustParsePrefix("fe80::/10")
+
 // unicastAffected are the prefixes with a path whose next hop, or a gateway
-// it resolved to at the prefix's last write, is in a network c connected;
+// it resolved to at the prefix's last write, is in a network c connected (an
+// IPv6 link-local gateway only on the link c names in LinkLocal);
 // those with a path whose next hop is in a network c changed the routes of
 // and resolves to other gateways now (resolvesAgain), found through the
 // indexes; and every prefix with a path when c missed changes.
@@ -179,7 +184,17 @@ func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefi
 	}
 	for _, n := range c.Connected {
 		u.byHop.within(n, over(&u.byHop))
-		u.byGateway.within(n, over(&u.byGateway))
+		if !n.Addr().Is6() || !n.Addr().IsLinkLocalUnicast() {
+			u.byGateway.within(n, over(&u.byGateway))
+		}
+	}
+	for _, i := range c.LinkLocal {
+		zone := strconv.Itoa(i)
+		u.byGateway.within(linkLocalNet, func(gw netip.Addr) {
+			if gw.Zone() == zone {
+				over(&u.byGateway)(gw)
+			}
+		})
 	}
 	for _, n := range c.Changed {
 		u.byHop.within(n, func(nh netip.Addr) {

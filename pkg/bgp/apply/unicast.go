@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 
 	"go.uber.org/zap"
@@ -199,19 +200,23 @@ func (u *unicastHeld) dropInstalled(p netip.Prefix) { delete(u.installed, p) }
 
 // setGateways records, after a write of p, the gateways p's next hops
 // resolved to: tried, those of the paths the write tried, and those of the
-// route p has (byGateway). An IPv6 link-local gateway is in it too: with
-// skip_notify_on_dev_down, a route over one that the kernel removed with its
-// link without a report is found when the link's link-local network is
-// connected again, though every link's link-local network then reaches the
-// prefixes over any link-local gateway.
+// route p has (byGateway). An IPv6 link-local gateway is in it with its
+// interface as the zone: with skip_notify_on_dev_down, a route over one that
+// the kernel removed with its link without a report is found when that link's
+// link-local network is connected again (MainRouteChanges.LinkLocal), and the
+// link-local network of another link does not reach it.
 func (u *unicastHeld) setGateways(p netip.Prefix, tried []fib.NextHop) {
 	for _, gw := range u.gateways[p] {
 		u.byGateway.remove(gw, p)
 	}
 	var gws []netip.Addr
 	for _, nh := range slices.Concat(tried, u.installed[p].via) {
-		if !slices.Contains(gws, nh.Gw) {
-			gws = append(gws, nh.Gw)
+		gw := nh.Gw
+		if gw.Is6() && gw.IsLinkLocalUnicast() {
+			gw = gw.WithZone(strconv.Itoa(nh.Ifindex))
+		}
+		if !slices.Contains(gws, gw) {
+			gws = append(gws, gw)
 		}
 	}
 	if len(gws) == 0 {

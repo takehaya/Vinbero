@@ -595,12 +595,13 @@ func (t *MainTable) beginListing(fam int) {
 // copy not filled yet stays empty and reports nothing: the next listing
 // fills it.
 //
-// removed reports whether a route was removed meanwhile. An IPv6 dump that
-// the table changes under starts again at the root and skips as many routes
-// as it has sent (fib6_dump_table), so a removal can make it skip a route that
-// did not change and has no event; the caller lists the family again then.
-// An IPv4 dump goes on after the last key it sent, and misses only routes
-// whose events are kept.
+// removed reports whether a route of the main table was removed meanwhile,
+// Vinbero's own included: a removal can make the dump skip a route that did
+// not change and has no event, and the caller lists the family again then.
+// An IPv6 dump that the table changes under starts again at the root and
+// skips as many routes as it has sent (fib6_dump_table); an IPv4 dump goes on
+// at the key it stopped at, after as many routes of it as it had passed, also
+// of other tables (fn_trie_dump_leaf).
 func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) (changed []netip.Prefix, removed bool) {
 	c := &t.fams[fam]
 	if !ok {
@@ -630,7 +631,9 @@ func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) (changed []ne
 	}
 	t.mu.Lock()
 	changed = append(changed, c.applyLogLocked(&fresh.mainState)...)
-	removed = slices.ContainsFunc(c.log, func(u mainUpdate) bool { return u.typ == unix.RTM_DELROUTE })
+	removed = slices.ContainsFunc(c.log, func(u mainUpdate) bool {
+		return u.typ == unix.RTM_DELROUTE && u.msg.table == unix.RT_TABLE_MAIN
+	})
 	*c = fresh
 	t.listings[fam]++
 	t.mu.Unlock()
