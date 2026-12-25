@@ -181,6 +181,21 @@ func (s *BgpRouteServer) BgpWithdraw(
 	return connect.NewResponse(resp), nil
 }
 
+// withdrawnRecord is the outcome of an operator's withdraw after the RPC
+// removed its own record of the route, if it had one (removed). The session
+// refuses to withdraw a route another producer (the exporter, a plugin)
+// holds, and that route stays advertised. With a record, the operator's
+// route is what the withdraw asked to remove and it is gone, so that is a
+// success, as before. Without one, the operator never advertised the route
+// and the withdraw removed nothing: the error says who holds it, instead of
+// reporting a withdraw that left the route advertised.
+func withdrawnRecord(err error, removed bool) error {
+	if removed && errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		return nil
+	}
+	return err
+}
+
 func prefixMismatch(fam bgp.Family, prefix string) bool {
 	p, err := netip.ParsePrefix(prefix)
 	if err != nil {
@@ -248,7 +263,7 @@ func (s *BgpRouteServer) withdrawUnicastRouteLocked(ctx context.Context, fam bgp
 	if err != nil {
 		return err
 	}
-	if err := s.advertiser.Withdraw(ctx, bgp.RouteKey{Family: fam, Prefix: normPrefix, RD: k.GetRd()}); err != nil {
+	if err := withdrawnRecord(s.advertiser.Withdraw(ctx, bgp.RouteKey{Family: fam, Prefix: normPrefix, RD: k.GetRd()}), hadPrev || len(prevUn) != len(s.persist.unrestored.Unicast)); err != nil {
 		if hadPrev || len(prevUn) != len(s.persist.unrestored.Unicast) {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.unicast, normPrefix, prev, hadPrev, &s.persist.unrestored.Unicast, prevUn); rbErr != nil {
 				return errors.Join(err, rbErr)
@@ -271,7 +286,7 @@ func (s *BgpRouteServer) withdrawVPNRouteLocked(ctx context.Context, fam bgp.Fam
 		return err
 	}
 	removedUnrestored := len(prevUn) != len(s.persist.unrestored.VPN)
-	if err := s.advertiser.Withdraw(ctx, key); err != nil {
+	if err := withdrawnRecord(s.advertiser.Withdraw(ctx, key), hadPrev || removedUnrestored); err != nil {
 		// A key whose prefix fails the family check cannot be in the RIB; if
 		// we just removed a legacy unrestored record (with no live route),
 		// keep the deletion so the operator can clear it via BgpWithdraw.
@@ -513,7 +528,7 @@ func (s *BgpRouteServer) withdrawOneEvpnMac(ctx context.Context, k *v1.BgpEvpnMa
 	if err != nil {
 		return err
 	}
-	if err := s.evpn.WithdrawEVPNMac(ctx, key); err != nil {
+	if err := withdrawnRecord(s.evpn.WithdrawEVPNMac(ctx, key), hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnMac)); err != nil {
 		if hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnMac) {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.evpnMac, key, prev, hadPrev, &s.persist.unrestored.EvpnMac, prevUn); rbErr != nil {
 				return errors.Join(err, rbErr)
@@ -615,7 +630,7 @@ func (s *BgpRouteServer) withdrawOneEvpnImet(ctx context.Context, k *v1.BgpEvpnI
 	if err != nil {
 		return err
 	}
-	if err := s.evpn.WithdrawEVPNInclusiveMulticast(ctx, key); err != nil {
+	if err := withdrawnRecord(s.evpn.WithdrawEVPNInclusiveMulticast(ctx, key), hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnImet)); err != nil {
 		if hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnImet) {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.evpnImet, key, prev, hadPrev, &s.persist.unrestored.EvpnImet, prevUn); rbErr != nil {
 				return errors.Join(err, rbErr)
@@ -733,7 +748,7 @@ func (s *BgpRouteServer) withdrawOneEvpnEs(ctx context.Context, k *v1.BgpEvpnEsK
 	if err != nil {
 		return err
 	}
-	if err := s.evpn.WithdrawEVPNEthernetSegment(ctx, key); err != nil {
+	if err := withdrawnRecord(s.evpn.WithdrawEVPNEthernetSegment(ctx, key), hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnEs)); err != nil {
 		if hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnEs) {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.evpnEs, key, prev, hadPrev, &s.persist.unrestored.EvpnEs, prevUn); rbErr != nil {
 				return errors.Join(err, rbErr)
@@ -853,7 +868,7 @@ func (s *BgpRouteServer) withdrawOneEvpnAd(ctx context.Context, k *v1.BgpEvpnAdK
 	if err != nil {
 		return err
 	}
-	if err := s.evpn.WithdrawEVPNEthernetAD(ctx, key); err != nil {
+	if err := withdrawnRecord(s.evpn.WithdrawEVPNEthernetAD(ctx, key), hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnAd)); err != nil {
 		if hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnAd) {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.evpnAd, key, prev, hadPrev, &s.persist.unrestored.EvpnAd, prevUn); rbErr != nil {
 				return errors.Join(err, rbErr)
@@ -1018,7 +1033,7 @@ func (s *BgpRouteServer) withdrawOneEvpnPrefix(ctx context.Context, k *v1.BgpEvp
 	if err != nil {
 		return err
 	}
-	if err := s.evpn.WithdrawEVPNIPPrefix(ctx, key); err != nil {
+	if err := withdrawnRecord(s.evpn.WithdrawEVPNIPPrefix(ctx, key), hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnPrefix)); err != nil {
 		if hadPrev || len(prevUn) != len(s.persist.unrestored.EvpnPrefix) {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.evpnPrefix, key, prev, hadPrev, &s.persist.unrestored.EvpnPrefix, prevUn); rbErr != nil {
 				return errors.Join(err, rbErr)

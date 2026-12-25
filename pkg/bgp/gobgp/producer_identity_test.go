@@ -3,6 +3,7 @@ package gobgp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
@@ -72,8 +73,8 @@ func TestProducerPrefixAliasesAndWithdrawal(t *testing.T) {
 				t.Fatal("another producer replaced the same wire prefix")
 			}
 			alias := bgp.RouteKey{Family: tc.family, Prefix: tc.alias, RD: "065000:00100"}
-			if err := other.Withdraw(context.Background(), alias); err != nil {
-				t.Fatal(err)
+			if err := other.Withdraw(context.Background(), alias); !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+				t.Fatalf("operator withdraw of the owner's route = %v, want ErrAdvertisedByAnotherProducer", err)
 			}
 			count := func() int {
 				n := 0
