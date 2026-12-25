@@ -369,7 +369,8 @@ static __always_inline int dt2m_bum_filter(
         // The table is being replaced: the first segment's verdict.
     }
 
-    int v = es_rx_verdict(lv->esi, es_rx_reverse(bd_id, es->sender.addr), es->sender.addr);
+    struct bd_peer_reverse_val *rv = es_rx_reverse(bd_id, es->sender.addr);
+    int v = es_rx_verdict(lv->esi, rv ? rv->esi : NULL, es->sender.addr);
     if (v == ES_RX_SPLIT_HORIZON) {
         STATS_INC(STATS_SPLIT_HORIZON_RX, pkt_len);
         return XDP_DROP;

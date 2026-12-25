@@ -78,18 +78,21 @@ struct {
     __uint(map_flags, BPF_F_NO_PREALLOC);
 } bd_es_port_map SEC(".maps");
 
+// Verdicts. bd_es_masks takes SPLIT_HORIZON and NON_DF apart as bits 0 and 1.
 #define ES_RX_FORWARD       0
 #define ES_RX_SPLIT_HORIZON 1
 #define ES_RX_NON_DF        2
+_Static_assert(ES_RX_SPLIT_HORIZON == 1 && ES_RX_NON_DF == 2, "bd_es_masks reads the verdict as bits");
 
-// What a frame from sender may do to the local ports on segment esi. rv is
-// the sender's reverse entry in the frame's BD, or NULL. A segment this PE
+// What a frame from sender may do to the local ports on segment esi. rv_esi
+// is the ESI of the sender's reverse entry in the frame's BD, or NULL
+// without one. A segment this PE
 // does not attach (es create --local-attached) filters nothing. The sender
 // shares the segment when RT4 says so (esi_peer_map) or when its reverse
 // entry carries the segment's ESI (the RT2s it advertised in the BD, or an
 // operator's peer). Otherwise only the DF forwards; no DF set yet fails
 // open.
-static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], const struct bd_peer_reverse_val *rv,
+static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], const __u8 *rv_esi,
                                          const __u8 sender[IPV6_ADDR_LEN])
 {
     struct esi_key ek = {};
@@ -101,7 +104,7 @@ static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], const struct b
     __builtin_memcpy(pk.esi, esi, ESI_LEN);
     __builtin_memcpy(pk.src_addr, sender, IPV6_ADDR_LEN);
     __u8 *present = bpf_map_lookup_elem(&esi_peer_map, &pk);
-    if ((present && *present) || (rv && esi_equal(rv->esi, esi)))
+    if ((present && *present) || (rv_esi && esi_equal(rv_esi, esi)))
         return ES_RX_SPLIT_HORIZON;
     if (!ipv6_is_zero(e->df_pe_src_addr) && !ipv6_equal(e->df_pe_src_addr, e->local_pe_src_addr))
         return ES_RX_NON_DF;
@@ -121,25 +124,53 @@ struct es_sender {
     __u8 addr[IPV6_ADDR_LEN];
 };
 
+// The sender as es_rx_segment_verdict takes it, on the stack: a global
+// function may write through a pointer argument, so it cannot take the
+// reverse entry, which programs may only read.
+struct es_from {
+    __u8 addr[IPV6_ADDR_LEN];
+    __u8 esi[ESI_LEN];        // the ESI of its reverse entry, when has_esi
+    __u8 has_esi;
+    __u8 _pad[5];
+};
+
+// es_rx_verdict of one segment of a table. A global function on purpose: in
+// the walk of bd_es_masks its verdict is a value the verifier does not
+// know, so each step is one path. Inline, every step forks on the verdict
+// and the masks built so far differ on each path, 3^8 of them for 8
+// segments, which exceeds what the verifier of kernel 6.1 explores.
+__noinline int es_rx_segment_verdict(const struct bd_es_esi *esi, const struct es_from *from)
+{
+    if (!esi || !from)
+        return ES_RX_FORWARD;
+    return es_rx_verdict(esi->esi, from->has_esi ? from->esi : NULL, from->addr);
+}
+
 // The segments of table t whose ports a frame from sender must not reach,
 // as two sets of t->esi[] indexes: split horizon in the low 32 bits, non-DF
 // in the high 32 (ES_MASK_SH, ES_MASK_NDF). A global function on purpose:
 // the verifier checks the walk once, not on every path that reaches it.
+// The masks are built without a branch on the verdict (see
+// es_rx_segment_verdict).
 __noinline __u64 bd_es_masks(const struct bd_es_ports *t, __u32 bd_id, const struct es_sender *sender)
 {
     if (!t || !sender)
         return 0;
+    struct es_from from = {};
+    __builtin_memcpy(from.addr, sender->addr, IPV6_ADDR_LEN);
     struct bd_peer_reverse_val *rv = es_rx_reverse((__u16)bd_id, sender->addr);
+    if (rv) {
+        __builtin_memcpy(from.esi, rv->esi, ESI_LEN);
+        from.has_esi = 1;
+    }
     __u32 n = t->nesis;
     __u32 sh = 0, ndf = 0;
     for (__u32 i = 0; i < BD_ES_MAX_ESIS; i++) {
         if (i >= n)
             break;
-        int v = es_rx_verdict(t->esi[i].esi, rv, sender->addr);
-        if (v == ES_RX_SPLIT_HORIZON)
-            sh |= 1u << i;
-        else if (v == ES_RX_NON_DF)
-            ndf |= 1u << i;
+        __u32 v = (__u32)es_rx_segment_verdict(&t->esi[i], &from);
+        sh |= (v & ES_RX_SPLIT_HORIZON) << i;
+        ndf |= ((v & ES_RX_NON_DF) >> 1) << i;
     }
     return (__u64)ndf << 32 | sh;
 }
