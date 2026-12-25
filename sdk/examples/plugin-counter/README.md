@@ -16,14 +16,13 @@ See the [Plugin SDK documentation](../../../docs/design/en/plugin-sdk.md) for ho
 
 ```mermaid
 graph LR
-    host1[host1<br/>172.0.1.1] -->|IPv4| router1[router1<br/>H.Encaps]
-    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter]
-    router2 -->|SRv6| router3[router3<br/>End]
-    router3 -->|IPv4| host2[host2<br/>172.0.2.1]
+    host1[host1<br/>fc00:101::1] -->|IPv6| router1[router1<br/>H.Encaps]
+    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter + End]
+    router2 -->|SRv6| router3[router3<br/>fc00:3::3, decap]
 ```
 
 Packets flow in this order:
-1. host1 sends a ping.
+1. host1 sends a ping6 to fc00:3::3.
 2. router1 encapsulates it with Linux's native H.Encaps, using the Segment List [fc00:2::32, fc00:3::3].
 3. router2 (Vinbero XDP) tail-calls into the plugin at fc00:2::32.
    - `plugin_counter` counts the packet and tail-calls vinbero's built-in End in `sid_endpoint_progs`.

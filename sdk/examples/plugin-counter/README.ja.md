@@ -17,14 +17,13 @@ SDK ヘッダの使い方と、`VINBERO_PLUGIN` マクロを含む契約の詳�
 
 ```mermaid
 graph LR
-    host1[host1<br/>172.0.1.1] -->|IPv4| router1[router1<br/>H.Encaps]
-    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter]
-    router2 -->|SRv6| router3[router3<br/>End]
-    router3 -->|IPv4| host2[host2<br/>172.0.2.1]
+    host1[host1<br/>fc00:101::1] -->|IPv6| router1[router1<br/>H.Encaps]
+    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter + End]
+    router2 -->|SRv6| router3[router3<br/>fc00:3::3, decap]
 ```
 
 パケットは次の順に流れます。
-1. host1 が ping を送信します。
+1. host1 が fc00:3::3 へ ping6 を送信します。
 2. router1 が Linux の native の H.Encaps でカプセル化します。Segment List は [fc00:2::32, fc00:3::3] です。
 3. router2 (Vinbero XDP) が、fc00:2::32 で plugin に tail call します。
    - `plugin_counter` がパケットを数え、`sid_endpoint_progs` にある vinbero の built-in の End に tail call します。
