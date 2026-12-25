@@ -8,6 +8,8 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // The MACs learned on a lost port are withdrawn from every sink and released
@@ -41,6 +43,23 @@ func TestForgetPortMACsWithdrawsTheLostPortsMACs(t *testing.T) {
 	}
 	if len(ops.onPort[6]) != 1 {
 		t.Errorf("the MAC of another port was removed: %+v", ops.onPort)
+	}
+}
+
+// A BD that reaches its learning cap is logged once, and again only after it
+// fell below it.
+func TestRecountLearnCapsLogsABDAtItsCapOnce(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	ops := &fakeFdbMapOps{full: []uint16{100}}
+	w := &FDBWatcher{mapOps: ops, logger: zap.New(core), done: make(chan struct{})}
+	full := w.recountLearnCaps(nil)
+	full = w.recountLearnCaps(full)
+	ops.full = nil
+	full = w.recountLearnCaps(full)
+	ops.full = []uint16{100}
+	w.recountLearnCaps(full)
+	if n := logs.FilterMessageSnippet("learning cap reached").Len(); n != 2 {
+		t.Errorf("logged %d times, want 2", n)
 	}
 }
 

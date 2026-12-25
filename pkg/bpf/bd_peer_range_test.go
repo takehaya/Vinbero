@@ -405,6 +405,49 @@ func TestXDPProgEndDT2LearnMovesUnicastPointer(t *testing.T) {
 	}
 }
 
+// End.DT2 learns no new remote MAC in a BD at its learning cap, and learns it
+// once a recount finds a place free.
+func TestXDPProgEndDT2LearnStopsAtTheCap(t *testing.T) {
+	h := newXDPTestHelper(t)
+	bdID := uint16(100)
+	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2, bdID)
+	sender, _ := ParseIPv6("fd00:1:1::1")
+	e := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, SrcAddr: sender, FloodExclude: 1}
+	if err := h.mapOps.CreateBdPeer(bdID, UnicastPeerIndexBase, e, [ESILen]byte{}, sender, true); err != nil {
+		t.Fatalf("CreateBdPeer: %v", err)
+	}
+	held := net.HardwareAddr{2, 0, 0, 0, 0, 9}
+	if err := h.objs.FdbMap.Put(buildFdbKey(bdID, held), &FdbEntry{Oif: 3, BdId: bdID, LastSeen: CurrentKtimeNs()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mapOps.SetFdbLearnCaps(map[uint16]uint32{bdID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	pkt, err := buildL2EncapsulatedPacket(
+		net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:100::10"),
+		[]net.IP{net.ParseIP("fd00:1:100::10")}, 0,
+		100, net.ParseIP("10.0.0.1"), net.ParseIP("192.0.2.100"), true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcMAC := net.HardwareAddr{0, 0, 0, 0, 0, 1} // newTestEthernet's source MAC
+	h.run(pkt)
+	if got, err := h.mapOps.GetFdb(bdID, srcMAC); err == nil {
+		t.Fatalf("learned %+v at the cap", got)
+	}
+	if err := h.objs.FdbMap.Delete(buildFdbKey(bdID, held)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.mapOps.RecountLearnedFdb(); err != nil {
+		t.Fatal(err)
+	}
+	h.run(pkt)
+	if got, err := h.mapOps.GetFdb(bdID, srcMAC); err != nil || got.IsRemote == 0 {
+		t.Errorf("after the recount: %+v, %v; want a remote entry", got, err)
+	}
+}
+
 // On the AC side, a frame whose source MAC the FDB holds as remote changes
 // neither a PE's peer pointer (unicast range included) nor an ES-range one,
 // and refreshes no last_seen: a local frame is no sign of the remote host,

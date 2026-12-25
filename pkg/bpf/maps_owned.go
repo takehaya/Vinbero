@@ -147,7 +147,14 @@ func (m *MapOperations) CreateFdbOwned(bdID uint16, mac net.HardwareAddr, entry 
 		value.IsStatic = 1
 		value.LastSeen = 0
 	}
-	return putControlEntry(m.objs.FdbMap, m.fdbOwners, buildFdbKey(bdID, mac), &value, owner, false)
+	key := buildFdbKey(bdID, mac)
+	var prior FdbEntry
+	hadDynamic := m.objs.FdbMap.Lookup(key, &prior) == nil && fdbDynamic(&prior)
+	if err := putControlEntry(m.objs.FdbMap, m.fdbOwners, key, &value, owner, false); err != nil {
+		return err
+	}
+	m.fdbLearnReplaced(bdID, hadDynamic, fdbDynamic(&value))
+	return nil
 }
 func (m *MapOperations) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner OwnerTag) error {
 	if len(mac) != 6 {
@@ -155,7 +162,14 @@ func (m *MapOperations) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner 
 	}
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
-	return deleteControlEntry[FdbKey, FdbEntry](m.objs.FdbMap, m.fdbOwners, buildFdbKey(bdID, mac), owner, false)
+	key := buildFdbKey(bdID, mac)
+	var prior FdbEntry
+	hadDynamic := m.objs.FdbMap.Lookup(key, &prior) == nil && fdbDynamic(&prior)
+	if err := deleteControlEntry[FdbKey, FdbEntry](m.objs.FdbMap, m.fdbOwners, key, owner, false); err != nil {
+		return err
+	}
+	m.fdbLearnReplaced(bdID, hadDynamic, false)
+	return nil
 }
 
 func (m *MapOperations) CreateBdPeerOwned(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) error {

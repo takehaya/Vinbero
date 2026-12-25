@@ -857,6 +857,141 @@ func TestXDPProgHeadendL2SkipsGroupSourceMAC(t *testing.T) {
 	}
 }
 
+// A BD with a learning cap learns no new MAC once it holds that many dynamic
+// entries, from its circuits, from the core or from the bridge (LearnFdb), and
+// learns again once a recount finds a place free. Another BD is not limited.
+func TestXDPProgFdbLearningCap(t *testing.T) {
+	h := newXDPTestHelper(t)
+	srcAddr, _ := ParseIPv6("fc00::1")
+	segments, numSegments, _ := ParseSegments([]string{"fc00::200"})
+	h.createHeadendL2Entry(0, 100, srcAddr, segments, numSegments, 100)
+	h.createHeadendL2Entry(1, 100, srcAddr, segments, numSegments, 100)
+	h.createHeadendL2Entry(1, 200, srcAddr, segments, numSegments, 200)
+	if err := h.mapOps.SetFdbLearnCaps(map[uint16]uint32{100: 2}); err != nil {
+		t.Fatal(err)
+	}
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	dst := net.HardwareAddr{2, 0, 0, 0, 0, 0x99}
+	send := func(vlan uint16, src net.HardwareAddr) {
+		t.Helper()
+		pkt, err := buildVlanTaggedARPPacket(vlan, src, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.run(pkt)
+	}
+	learned := func(bd uint16, src net.HardwareAddr) bool {
+		_, err := h.mapOps.GetFdb(bd, src)
+		return err == nil
+	}
+	for b := byte(1); b <= 3; b++ {
+		send(100, mac(b))
+		send(200, mac(b))
+	}
+	if !learned(100, mac(1)) || !learned(100, mac(2)) || learned(100, mac(3)) {
+		t.Fatalf("bd 100 learned %v %v %v, want the first two only", learned(100, mac(1)), learned(100, mac(2)), learned(100, mac(3)))
+	}
+	for b := byte(1); b <= 3; b++ {
+		if !learned(200, mac(b)) {
+			t.Errorf("bd 200, which has no cap, did not learn %s", mac(b))
+		}
+	}
+	if local, err := h.mapOps.LearnFdb(100, mac(4), 1, false); err != nil || local {
+		t.Errorf("LearnFdb at the cap = %v, %v; want refused", local, err)
+	}
+	// A frame of a known MAC is not refused.
+	send(100, mac(1))
+	if !learned(100, mac(1)) {
+		t.Fatal("a known MAC was lost")
+	}
+	if err := h.objs.FdbMap.Delete(buildFdbKey(100, mac(2))); err != nil {
+		t.Fatal(err)
+	}
+	send(100, mac(3))
+	if learned(100, mac(3)) {
+		t.Fatal("learned before a recount freed the place")
+	}
+	full, err := h.mapOps.RecountLearnedFdb()
+	if err != nil || len(full) != 0 {
+		t.Fatalf("recount = %v, %v; want bd 100 below its cap", full, err)
+	}
+	send(100, mac(3))
+	if !learned(100, mac(3)) {
+		t.Error("not learned after the recount freed a place")
+	}
+	if full, err := h.mapOps.RecountLearnedFdb(); err != nil || len(full) != 1 || full[0] != 100 {
+		t.Errorf("recount = %v, %v; want bd 100 at its cap", full, err)
+	}
+
+	// A removal by the control plane frees its place at once, and an entry
+	// LearnFdb writes takes one.
+	e, err := h.mapOps.GetFdb(100, mac(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mapOps.DeleteLearnedFdb(100, mac(1), e.Oif); err != nil {
+		t.Fatal(err)
+	}
+	if local, err := h.mapOps.LearnFdb(100, mac(4), 1, false); err != nil || !local {
+		t.Fatalf("LearnFdb after a removal = %v, %v; want written without a recount", local, err)
+	}
+	send(100, mac(5))
+	if learned(100, mac(5)) {
+		t.Error("learned over the cap: LearnFdb's entry was not counted")
+	}
+}
+
+// Every removal or overwrite of a dynamic entry by the control plane takes
+// it off its BD's count at once, without waiting for the recount.
+func TestFdbLearnCapCountFollowsControlPlaneRemovals(t *testing.T) {
+	h := newXDPTestHelper(t)
+	m := h.mapOps
+	must(t, "set the cap", m.SetFdbLearnCaps(map[uint16]uint32{100: 100}))
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	now := CurrentKtimeNs()
+	for b, e := range map[byte]FdbEntry{
+		1: {Oif: 5, LastSeen: now},                    // on a port that is lost
+		2: {Oif: 6, LastSeen: 1},                      // aged
+		3: {IsRemote: 1, PeerIndex: 2, LastSeen: now}, // learned from the core, removed
+		4: {Oif: 6, LastSeen: now},                    // a route's entry takes its place
+		5: {Oif: 6, LastSeen: now},                    // flushed
+		6: {Oif: 6, IsStatic: 1},                      // an operator's, not counted
+	} {
+		e.BdId = 100
+		must(t, "put an entry", h.objs.FdbMap.Put(buildFdbKey(100, mac(b)), &e))
+	}
+	_, err := m.RecountLearnedFdb()
+	must(t, "recount", err)
+	count := func() uint32 {
+		var c BpfFdbLearnCap
+		must(t, "read the count", h.objs.FdbLearnCapMap.Lookup(uint32(100), &c))
+		return c.Count
+	}
+	if got := count(); got != 5 {
+		t.Fatalf("count %d after the recount, want 5", got)
+	}
+	for i, step := range []struct {
+		name string
+		do   func() error
+	}{
+		{"a lost port", func() error {
+			_, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(FdbKey) bool { return false })
+			return err
+		}},
+		{"ageing", func() error { _, err := m.AgeFdbEntries(1_000_000_000, func(FdbKey) bool { return false }); return err }},
+		{"the removal of a remote entry", func() error { _, err := m.DeleteLearnedRemoteFdb(100, mac(3), 2); return err }},
+		{"a route's entry", func() error {
+			return m.CreateFdbOwned(100, mac(4), &FdbEntry{IsRemote: 1, PeerIndex: 3}, OwnerBGPEVPN(65000))
+		}},
+		{"a flush", func() error { _, err := m.FlushFdb(100, true); return err }},
+	} {
+		must(t, step.name, step.do())
+		if got, want := count(), uint32(4-i); got != want {
+			t.Errorf("after %s: count %d, want %d", step.name, got, want)
+		}
+	}
+}
+
 // End.DT2 floods a frame to a group MAC even when the FDB holds an entry for
 // that address: one port must not take the BD's broadcast.
 func TestXDPProgEndDT2FloodsGroupDestination(t *testing.T) {

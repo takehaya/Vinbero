@@ -67,6 +67,8 @@ type fdbMapOps interface {
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 	ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error)
 	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error)
+	RecountLearnedFdb() ([]uint16, error)
+	FdbLearnFull(bdID uint16) bool
 }
 
 // FdbEventSource yields the local MACs the XDP learner installs in
@@ -210,6 +212,10 @@ func (w *FDBWatcher) Start(ctx context.Context) error {
 		w.follow(ctx, ns, updates, stop, listing, again)
 	})
 
+	w.wg.Go(func() {
+		w.runLearnCapRecount(ctx)
+	})
+
 	// Start aging timer if configured
 	if w.agingSeconds > 0 {
 		w.wg.Go(func() {
@@ -337,6 +343,11 @@ func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, c
 	local, err := w.mapOps.LearnFdb(bdID, mac, oif, claim)
 	if err != nil || local || !claim {
 		return local, err
+	}
+	// At its learning cap the BD writes no new entry, so the route's entry
+	// would only be removed and written back.
+	if w.mapOps.FdbLearnFull(bdID) {
+		return false, nil
 	}
 	c := w.localMACClaimer()
 	if c == nil {
@@ -646,6 +657,45 @@ func (w *FDBWatcher) runLocalAging(ctx context.Context) {
 			w.ageLocal(uint64(localAgingDefault))
 		}
 	}
+}
+
+// runLearnCapRecount recounts the dynamic entries of the BDs with a
+// learning cap every localAgingInterval, so the entries removed since (by
+// ageing, a bridge notification or a lost port) free their place within that
+// time. It logs a BD that reaches its cap, once until it falls below it.
+func (w *FDBWatcher) runLearnCapRecount(ctx context.Context) {
+	ticker := time.NewTicker(localAgingInterval)
+	defer ticker.Stop()
+	full := map[uint16]bool{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.done:
+			return
+		case <-ticker.C:
+			full = w.recountLearnCaps(full)
+		}
+	}
+}
+
+// recountLearnCaps runs one recount and returns the BDs now at their cap,
+// logging those that were not before.
+func (w *FDBWatcher) recountLearnCaps(before map[uint16]bool) map[uint16]bool {
+	bds, err := w.mapOps.RecountLearnedFdb()
+	if err != nil {
+		w.logger.Warn("FDB learning cap: recount failed", zap.Error(err))
+		return before
+	}
+	now := make(map[uint16]bool, len(bds))
+	for _, bd := range bds {
+		now[bd] = true
+		if !before[bd] {
+			w.logger.Warn("FDB learning cap reached: new MACs of the bridge domain are flooded, not learned",
+				zap.Uint16("bd_id", bd))
+		}
+	}
+	return now
 }
 
 // ageLocal runs one pass of the above. It does nothing when no BD runs in xdp

@@ -184,6 +184,45 @@ struct {
     __type(value, struct fdb_held_budget);
 } fdb_held_budget_map SEC(".maps");
 
+// Per-BD cap on the dynamic entries of fdb_map, opt-in
+// (settings.l2.bridge_domains[].max_learned_macs). fdb_map is one hash for
+// every BD, so without a cap one circuit sending from many source MACs can
+// fill it for all of them. Only a BD with a cap has an entry. count is the
+// BD's dynamic entries: a learner adds one for each entry it inserts, the
+// control plane takes off each one it removes, and recounts them every 30
+// seconds. A cap is soft: CPUs that learn at the same moment, and additions
+// made while the control plane writes count, may take a BD some entries
+// over until the recount.
+struct fdb_learn_cap {
+    __u32 limit;
+    __u32 count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u32);
+    __type(value, struct fdb_learn_cap);
+    __uint(max_entries, BUM_MAX_BDS);
+} fdb_learn_cap_map SEC(".maps");
+
+// Whether bd_id has reached its cap, so a learner must not insert a new
+// entry. Asked only before an insert, never for an entry that exists.
+static __always_inline bool fdb_learn_full(__u16 bd_id)
+{
+    __u32 k = bd_id;
+    struct fdb_learn_cap *c = bpf_map_lookup_elem(&fdb_learn_cap_map, &k);
+    return c && c->count >= c->limit;
+}
+
+// Count an entry a learner inserted into bd_id against its cap.
+static __always_inline void fdb_learn_counted(__u16 bd_id)
+{
+    __u32 k = bd_id;
+    struct fdb_learn_cap *c = bpf_map_lookup_elem(&fdb_learn_cap_map, &k);
+    if (c)
+        __sync_fetch_and_add(&c->count, 1);
+}
+
 // ===== Per-frame replication plan =====
 //
 // bum_seq numbers the AC-side BUM frames of each CPU; frame seq's plan is

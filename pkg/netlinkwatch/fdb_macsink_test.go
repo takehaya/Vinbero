@@ -23,6 +23,7 @@ type fakeFdbMapOps struct {
 	gone      map[string]bool               // MACs LocalFdbSeen reports as no longer in fdb_map
 	onPort    map[uint32][]bpf.FdbKey       // learned local entries per port, for DeleteLearnedFdbOnPorts
 	portErr   error                         // returned by DeleteLearnedFdbOnPorts after its removals
+	full      []uint16                      // returned by RecountLearnedFdb
 }
 
 func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
@@ -82,6 +83,10 @@ func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep fun
 	}
 	return out, f.portErr
 }
+
+func (f *fakeFdbMapOps) RecountLearnedFdb() ([]uint16, error) { return f.full, nil }
+
+func (f *fakeFdbMapOps) FdbLearnFull(bdID uint16) bool { return slices.Contains(f.full, bdID) }
 
 type macEvent struct {
 	bdID  uint16

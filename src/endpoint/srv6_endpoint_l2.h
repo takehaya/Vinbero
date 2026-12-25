@@ -83,14 +83,15 @@ static __always_inline void fdb_learn_remote_mac(
         }
         // Aging metadata is best effort and is not part of the identity CAS.
         existing->last_seen = bpf_ktime_get_ns();
-    } else {
+    } else if (!fdb_learn_full(bd_id)) {
         struct fdb_entry learn_val = {
             .is_remote = 1,
             .peer_index = peer_idx,
             .bd_id = bd_id,
             .last_seen = bpf_ktime_get_ns(),
         };
-        bpf_map_update_elem(&fdb_map, &learn_key, &learn_val, BPF_NOEXIST);
+        if (bpf_map_update_elem(&fdb_map, &learn_key, &learn_val, BPF_NOEXIST) == 0)
+            fdb_learn_counted(bd_id);
     }
     DEBUG_PRINT("FDB: learned remote MAC, bd_id=%d peer_index=%d\n", bd_id, peer_idx);
 }

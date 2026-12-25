@@ -62,12 +62,16 @@ static __always_inline void fdb_learn_source(
     __builtin_memcpy(key.mac, eth->h_source, ETH_ALEN);
     struct fdb_entry *existing = bpf_map_lookup_elem(&fdb_map, &key);
     if (!existing) {
+        if (fdb_learn_full(bd_id))
+            return;
         struct fdb_entry learn_val = {
             .oif = ctx->ingress_ifindex,
             .last_seen = bpf_ktime_get_ns(),
         };
-        if (bpf_map_update_elem(&fdb_map, &key, &learn_val, BPF_NOEXIST) == 0 &&
-            bum_mode == BUM_MODE_XDP)
+        if (bpf_map_update_elem(&fdb_map, &key, &learn_val, BPF_NOEXIST) != 0)
+            return;
+        fdb_learn_counted(bd_id);
+        if (bum_mode == BUM_MODE_XDP)
             bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex, FDB_EVENT_ADD);
         return;
     }

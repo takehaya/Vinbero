@@ -215,6 +215,10 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 		_ = mapOps.CloseSidIdentities()
 		return nil, nil, fmt.Errorf("recover the flood slots of the bridge domains: %w", err)
 	}
+	if err := mapOps.SetFdbLearnCaps(cfg.Setting.L2.FdbLearnCaps()); err != nil {
+		_ = mapOps.CloseSidIdentities()
+		return nil, nil, fmt.Errorf("set the FDB learning caps: %w", err)
+	}
 	var bumSync *bpf.BumDevmapSync
 	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
 		native := cfg.InternalConfig.BpfOptions.DeviceMode == "driver"
