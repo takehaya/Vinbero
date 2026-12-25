@@ -174,6 +174,50 @@ func TestPeerUpdateMaskJoiningAGroupInherits(t *testing.T) {
 	if got := srv.runtimePeers["2001:db8::3"]; !slices.Equal(got.Families, []bgp.Family{bgp.FamilyEVPN}) || got.ConnectRetrySec != 7 {
 		t.Fatalf("member after restating its group = %+v, want its own families and connect-retry kept", got)
 	}
+
+	// A member that moves to another group (the name padded with spaces)
+	// keeps the values it has of its own.
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: &v1.BgpPeerGroupConfig{
+		Name: "leaves", PeerAsn: 65030, Families: []string{"vpnv4"},
+	}})); err != nil {
+		t.Fatalf("PeerGroupPut leaves: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "2001:db8::3", PeerGroup: " leaves ",
+	}, "peer_group")); err != nil {
+		t.Fatalf("PeerUpdate move: %v", err)
+	}
+	if got := srv.runtimePeers["2001:db8::3"]; got.PeerGroup != "leaves" || !slices.Equal(got.Families, []bgp.Family{bgp.FamilyEVPN}) || got.ConnectRetrySec != 7 {
+		t.Fatalf("member after moving to leaves = %+v, want its own families and connect-retry kept", got)
+	}
+
+	// Leaving the group fills in the defaults of a peer outside one.
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "2001:db8::3"}, "peer_group", "families")); err != nil {
+		t.Fatalf("PeerUpdate leave: %v", err)
+	}
+	if got := srv.runtimePeers["2001:db8::3"]; got.PeerGroup != "" || !slices.Equal(got.Families, []bgp.Family{bgp.FamilyIPv6Unicast}) ||
+		got.HoldTimeSec != 90 || got.KeepaliveSec != 30 || got.ConnectRetrySec != 7 || got.PeerASN != 65030 {
+		t.Fatalf("peer after leaving its group = %+v", got)
+	}
+}
+
+// An unnumbered peer is named by its interface and keeps what the update
+// does not name.
+func TestPeerUpdateMaskUnnumberedPeer(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := newMaskTestServer(t)
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		NeighborInterface: "vbnoexist0", PeerAsn: 65050, Families: []string{"evpn"}, AdminDown: true,
+	}})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{NeighborInterface: "vbnoexist0", Description: "uplink"}, "description")); err != nil {
+		t.Fatalf("PeerUpdate: %v", err)
+	}
+	if got := srv.runtimePeers["vbnoexist0"]; got.Description != "uplink" || !slices.Equal(got.Families, []bgp.Family{bgp.FamilyEVPN}) ||
+		got.PeerASN != 65050 || !got.AdminDown {
+		t.Fatalf("unnumbered peer after a description update = %+v", got)
+	}
 }
 
 func TestPeerUpdateMaskRejectsBadPaths(t *testing.T) {
@@ -195,6 +239,7 @@ func TestPeerUpdateMaskRejectsBadPaths(t *testing.T) {
 		{"unknown field", &v1.BgpPeerConfig{Neighbor: "198.51.100.4"}, []string{"bogus"}, connect.CodeInvalidArgument},
 		{"path through a scalar", &v1.BgpPeerConfig{Neighbor: "198.51.100.4"}, []string{"description.x"}, connect.CodeInvalidArgument},
 		{"bfd setting without bfd", &v1.BgpPeerConfig{Neighbor: "198.51.100.4", Bfd: &v1.BgpPeerBfdConfig{MinTxMs: 300}}, []string{"bfd.min_tx_ms"}, connect.CodeInvalidArgument},
+		{"tcp-ao send id without tcp-ao", &v1.BgpPeerConfig{Neighbor: "198.51.100.4", Auth: &v1.BgpPeerAuth{TcpAoSendId: 3}}, []string{"auth.tcp_ao_send_id"}, connect.CodeInvalidArgument},
 		{"no identity", &v1.BgpPeerConfig{Description: "x"}, []string{"description"}, connect.CodeInvalidArgument},
 		{"unknown peer", &v1.BgpPeerConfig{Neighbor: "198.51.100.5"}, []string{"description"}, connect.CodeNotFound},
 	} {

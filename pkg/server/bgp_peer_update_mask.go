@@ -37,14 +37,28 @@ func (s *BgpPeerServer) maskedPeerUpdateLocked(in *v1.BgpPeerConfig, paths []str
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update_mask: %w", err))
 		}
 	}
-	if !out.GetBfd().GetEnabled() && namesBfdSetting(paths) {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("update_mask names a bfd setting but the peer has no BFD setting of its own; name bfd.enabled too"))
+	if err := checkMaskedSettingsApply(out, paths); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	if out.GetPeerGroup() != "" && out.GetPeerGroup() != prev.PeerGroup {
+	if prev.PeerGroup == "" && strings.TrimSpace(out.GetPeerGroup()) != "" {
 		clearUnnamedGroupDefaults(out, paths)
 	}
 	return out, nil
+}
+
+// checkMaskedSettingsApply rejects a named setting that the merged peer
+// would store without using: a BFD setting of a peer without its own BFD,
+// a TCP-AO send ID of a peer whose own auth is not TCP-AO. Validation of
+// the merged peer rejects the other auth fields of another mode.
+func checkMaskedSettingsApply(out *v1.BgpPeerConfig, paths []string) error {
+	if !out.GetBfd().GetEnabled() && namesBfdSetting(paths) {
+		return errors.New("update_mask names a bfd setting but the peer has no BFD setting of its own; name bfd.enabled too")
+	}
+	if out.GetAuth().GetMode() != v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO &&
+		out.GetAuth().GetTcpAoSendId() != 0 && slices.Contains(paths, "auth.tcp_ao_send_id") {
+		return errors.New("update_mask names auth.tcp_ao_send_id but the peer's own auth mode is not tcp_ao")
+	}
+	return nil
 }
 
 // groupFilledPaths are the fields a peer outside a group stores with their
@@ -53,8 +67,10 @@ func (s *BgpPeerServer) maskedPeerUpdateLocked(in *v1.BgpPeerConfig, paths []str
 var groupFilledPaths = []string{"families", "hold_time_sec", "keepalive_sec", "connect_retry_sec"}
 
 // clearUnnamedGroupDefaults clears the group-filled fields that paths does
-// not name, so a peer that moves into a group takes them from it as a peer
-// added to the group does, instead of keeping the defaults it was stored with.
+// not name, so a peer that joins a group takes them from it as a peer added
+// to the group does, instead of keeping the defaults it was stored with. A
+// member that moves to another group keeps them: it stores only the values
+// it was given.
 func clearUnnamedGroupDefaults(out *v1.BgpPeerConfig, paths []string) {
 	for _, p := range groupFilledPaths {
 		if slices.Contains(paths, p) {

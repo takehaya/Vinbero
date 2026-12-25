@@ -185,11 +185,11 @@ message PeerUpdateRequest {
   // "description", "families", "auth" or "bfd.min_tx_ms") are taken from
   // peer, a named field left at its zero value clears it, and every other
   // field keeps its stored value, including the ones a peer group fills in.
-  // When the update moves the peer into another peer group, the families and
-  // timers it does not name are cleared, so that they come from the new group
-  // as for a peer added to it. neighbor and neighbor_interface cannot be
-  // named, and a bfd setting other than bfd.enabled needs the peer's own BFD
-  // on.
+  // When the update puts a peer that is in no peer group into one, the
+  // families and timers it does not name are cleared, so that they come from
+  // the group as for a peer added to it. neighbor and neighbor_interface
+  // cannot be named, a bfd setting other than bfd.enabled needs the peer's
+  // own BFD on, and auth.tcp_ao_send_id needs its own auth mode tcp_ao.
   google.protobuf.FieldMask update_mask = 3;
 }
 
