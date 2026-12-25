@@ -80,3 +80,41 @@ func TestWatchRedirectTargets_Kernel(t *testing.T) {
 	}
 	waitFor("deleted bridge", br, false)
 }
+
+// A port attached in native XDP is in the data plane's set of native ports
+// until it is detached; a port in generic XDP is not: its redirects are not
+// handed to tc.
+func TestNativeIngressBit_Kernel(t *testing.T) {
+	withKernelNetns(t)
+	addVeth(t, "kni0", "kni0p")
+	addVeth(t, "kni1", "kni1p")
+	v := newKernelVinbero(t, filepath.Join(t.TempDir(), "state.json"))
+	t.Cleanup(func() { _ = v.Close() })
+	native := func(name string) bool {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := l.Attrs().Index
+		var bits uint64
+		if err := v.obj.RedirectNativeInMap.Lookup(uint32(i/64), &bits); err != nil {
+			t.Fatal(err)
+		}
+		return bits>>(i%64)&1 != 0
+	}
+	if _, err := v.AttachDevice("kni0", "driver"); err != nil {
+		t.Fatalf("attach kni0 in driver mode: %v", err)
+	}
+	if _, err := v.AttachDevice("kni1", "generic"); err != nil {
+		t.Fatalf("attach kni1 in generic mode: %v", err)
+	}
+	if !native("kni0") || native("kni1") {
+		t.Fatalf("native bits: kni0 %v (want true), kni1 %v (want false)", native("kni0"), native("kni1"))
+	}
+	if err := v.DetachDevice("kni0"); err != nil {
+		t.Fatal(err)
+	}
+	if native("kni0") {
+		t.Fatal("kni0 still in the native set after its detach")
+	}
+}

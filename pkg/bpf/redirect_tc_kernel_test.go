@@ -62,6 +62,9 @@ type redirectTCLive struct {
 	// with a tc program that counts the hand-overs it still sees.
 	peerFd   int
 	peerMeta *ebpf.Map
+	// native: the port runs native XDP, so redirects to the devices in
+	// redirect_tc_dev_map are handed to tc; generic XDP sends them itself.
+	native bool
 }
 
 func newRedirectTCLive(t *testing.T, xdpMode link.XDPAttachFlags) *redirectTCLive {
@@ -150,6 +153,10 @@ func newRedirectTCLive(t *testing.T, xdpMode link.XDPAttachFlags) *redirectTCLiv
 	for w, b := range bits {
 		must(t, "redirect_tc_dev_map", e.h.mapOps.SetRedirectTCWord(w, b))
 	}
+	// What the control plane writes for a port it attached in native XDP
+	// (pkg/vinbero/device.go): only redirects from such a port go to tc.
+	l.native = xdpMode == link.XDPDriverMode
+	must(t, "redirect_native_in_map", e.h.mapOps.SetRedirectNativeIngress(port.Attrs().Index, l.native))
 
 	l.sndFd, l.sndIfidx = rhPacketSocket(t, e, snd, "rh-s")
 	l.brFd, _ = rhPacketSocket(t, e, capNS, "rh-bp")
@@ -367,9 +374,11 @@ func TestRedirectToDeviceWithoutXDPXmitLive(t *testing.T) {
 			// A tag the ingress frame carried in skb->vlan_tci, which XDP
 			// did not see: it does not go out of the bridge port.
 			inner = rhInnerFrame(0xb4)
+			// Generic XDP redirects the skb itself, with skb->vlan_tci, as
+			// before.
 			l.sendOn(t, l.sndVlanFd, l.sndVlanIfidx, rhSIDBridge, 143, inner)
 			got = rhRecv(t, l.brFd, func(f []byte) bool { return len(f) > 0 && f[len(f)-1] == 0xb4 })
-			if !bytes.Equal(got, inner) {
+			if l.native && !bytes.Equal(got, inner) {
 				t.Errorf("End.DX2 to the bridge from a tag in skb->vlan_tci: got % x, want the inner frame; %s", got, stats())
 			}
 
@@ -399,9 +408,16 @@ func TestRedirectToDeviceWithoutXDPXmitLive(t *testing.T) {
 				t.Errorf("%d frames reached the veth's peer with the hand-over's marker", marked)
 			}
 
+			// Native XDP hands its seven redirects to tc. Generic XDP
+			// sends them itself: a frame tc redirected would not pass the
+			// generic XDP program of a veth peer that runs one.
+			wantHanded := uint64(0)
+			if l.native {
+				wantHanded = 7
+			}
 			for _, c := range []string{"REDIRECT_TC_HANDED", "REDIRECT_TC_TX"} {
-				if n := l.e.stat(c); n != 7 {
-					t.Errorf("%s = %d, want 7; %s", c, n, stats())
+				if n := l.e.stat(c); n != wantHanded {
+					t.Errorf("%s = %d, want %d; %s", c, n, wantHanded, stats())
 				}
 			}
 		})
@@ -418,6 +434,8 @@ func TestRedirectToTCBeforeBumTxMap(t *testing.T) {
 	must(t, "bum_tx_map", h.objs.BumTxMap.Put(ifindex, devmapVal{Ifindex: ifindex}))
 	h.createSidFunctionWithOIF(rhSIDBridge+"/128", actionEndDX2, ifindex)
 	must(t, "redirect_tc_dev_map", h.mapOps.SetRedirectTCWord(ifindex/64, 1<<(ifindex%64)))
+	// The test run's ingress is lo.
+	must(t, "redirect_native_in_map", h.mapOps.SetRedirectNativeIngress(1, true))
 
 	e := &decapLive{t: t, h: h}
 	handed := e.stat("REDIRECT_TC_HANDED")
@@ -437,6 +455,7 @@ func TestRedirectToTCKeepsTheTagsOfAFrameAsItArrived(t *testing.T) {
 	installFloodDevmaps(t, h.objs)
 	oif := dummyIfindex(t, "rh-l2uc")
 	must(t, "redirect_tc_dev_map", h.mapOps.SetRedirectTCWord(oif/64, 1<<(oif%64)))
+	must(t, "redirect_native_in_map", h.mapOps.SetRedirectNativeIngress(1, true))
 	dst := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}
 	h.createFdbEntry(bumTestBD, dst, oif)
 
@@ -455,5 +474,24 @@ func TestRedirectToTCKeepsTheTagsOfAFrameAsItArrived(t *testing.T) {
 	meta := opts.DataOut[:32]
 	if kind, tags := meta[28], meta[29]; kind != 3 || tags != 0xff {
 		t.Fatalf("hand-over kind %d, tags %#x; want 3 (redirect), 0xff (keep skb->vlan_tci)", kind, tags)
+	}
+}
+
+// A redirect from a port in generic XDP is not handed to tc: generic XDP
+// sends to any device, and a frame tc redirected to a veth would skip the
+// generic XDP program of its peer.
+func TestRedirectFromGenericPortStaysInXDP(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	ifindex := dummyIfindex(t, "rh-gen")
+	h.createSidFunctionWithOIF(rhSIDBridge+"/128", actionEndDX2, ifindex)
+	must(t, "redirect_tc_dev_map", h.mapOps.SetRedirectTCWord(ifindex/64, 1<<(ifindex%64)))
+	e := &decapLive{t: t, h: h}
+	frame := rhSRv6Frame(rhSIDBridge, 143, rhInnerFrame(0xba))
+	if ret, _ := h.run(frame); ret != XDP_REDIRECT || e.stat("REDIRECT_TC_HANDED") != 0 {
+		t.Fatalf("from a port not in native XDP: action %d, REDIRECT_TC_HANDED %d; want XDP_REDIRECT, 0", ret, e.stat("REDIRECT_TC_HANDED"))
+	}
+	must(t, "redirect_native_in_map", h.mapOps.SetRedirectNativeIngress(1, true))
+	if ret, _ := h.run(frame); ret != XDP_PASS || e.stat("REDIRECT_TC_HANDED") != 1 {
+		t.Fatalf("from a port in native XDP: action %d, REDIRECT_TC_HANDED %d; want XDP_PASS, 1", ret, e.stat("REDIRECT_TC_HANDED"))
 	}
 }

@@ -50,9 +50,12 @@ struct {
 // device's xdp_features). The control plane keeps the set from xdp_features
 // (pkg/vinbero/redirect_tc.go). A redirect to such a device is handed to
 // vinbero_tc_ingress, which sends it with bpf_redirect: the stack's transmit
-// takes any device. Generic XDP could send to them, as it transmits an skb,
-// but the XDP program cannot tell the two modes apart; their redirects go
-// the same way.
+// takes any device. Generic XDP sends to them, as it transmits an skb, and
+// a frame tc redirected would not pass the generic XDP program of a veth
+// peer that runs one (the kernel skips a redirected skb there): so only a
+// redirect from a port in native XDP is handed to tc. The XDP program cannot
+// tell the two modes apart; the control plane keeps the ports it attached
+// in native XDP in redirect_native_in_map.
 #define REDIRECT_TC_MAX_IFINDEX (1 << 20)
 
 struct {
@@ -63,11 +66,43 @@ struct {
     __uint(map_flags, BPF_F_RDONLY_PROG);
 } redirect_tc_dev_map SEC(".maps");
 
-static __always_inline bool xdp_redirect_needs_tc(__u32 ifindex)
+// The ports vinbero_main runs on in native XDP, as the same kind of bit set
+// (pkg/vinbero/device.go).
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, REDIRECT_TC_MAX_IFINDEX / 64);
+    __type(key, __u32);
+    __type(value, __u64);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
+} redirect_native_in_map SEC(".maps");
+
+static __always_inline bool xdp_ifindex_bit(void *map, __u32 ifindex)
 {
     __u32 key = ifindex / 64;
-    __u64 *bits = bpf_map_lookup_elem(&redirect_tc_dev_map, &key);
+    __u64 *bits = bpf_map_lookup_elem(map, &key);
     return bits && (*bits >> (ifindex % 64)) & 1;
+}
+
+// ctx->ingress_ifindex, read at its offset: in some callers the compiler
+// would read it through a pointer it derived from ctx, which the verifier
+// refuses (dereference of modified ctx ptr).
+static __always_inline __u32 xdp_ingress_ifindex(struct xdp_md *ctx)
+{
+    __u32 in;
+    asm volatile("%[in] = *(u32 *)(%[ctx] + %[off])"
+                 : [in] "=r"(in)
+                 : [ctx] "r"(ctx), [off] "i"(__builtin_offsetof(struct xdp_md, ingress_ifindex)));
+    return in;
+}
+
+// Whether a redirect to ifindex goes through tc: the device takes no
+// redirect from native XDP, and the frame came in on a port in native XDP.
+// The egress is looked up first, so a redirect to any other device pays for
+// one lookup.
+static __always_inline bool xdp_redirect_needs_tc(struct xdp_md *ctx, __u32 ifindex)
+{
+    return xdp_ifindex_bit(&redirect_tc_dev_map, ifindex) &&
+           xdp_ifindex_bit(&redirect_native_in_map, xdp_ingress_ifindex(ctx));
 }
 
 static __always_inline bool xdp_eth_proto_is_vlan(__be16 proto)
@@ -121,7 +156,7 @@ static __always_inline bool xdp_hand_redirect_to_tc(struct xdp_md *ctx, __u32 if
 // the egress program.
 static __always_inline long xdp_redirect_dev_frame(struct xdp_md *ctx, __u32 ifindex, bool as_arrived)
 {
-    if (xdp_redirect_needs_tc(ifindex) && xdp_hand_redirect_to_tc(ctx, ifindex, as_arrived))
+    if (xdp_redirect_needs_tc(ctx, ifindex) && xdp_hand_redirect_to_tc(ctx, ifindex, as_arrived))
         return XDP_HAND_TO_TC;
     if (bum_xdp_native) {
         // XDP_PASS on a miss: no BD devmap sends to the device.

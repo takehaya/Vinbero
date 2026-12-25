@@ -122,9 +122,9 @@ classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱い
 
 native XDP は、redirect したフレームを出口の device の `ndo_xdp_xmit` で送ります。bridge、VLAN device、macvlan などの仮想 device はこれを持たず、相手側に XDP の program も GRO もない veth も持ちません。これらの device の `xdp_features` には `NETDEV_XDP_ACT_NDO_XMIT` がなく、kernel は redirect されたフレームを破棄します。たとえば、End.DT2M や End.DT2 が宛先 MAC の分からないフレームを BD の bridge へ送るとき、End.DX2 が bridge や VLAN device へ送るとき、decap 後の lookup が VRF に属する VLAN device を答えたときに起きます。
 
-vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifindex ごとに 1 bit で持ちます。集合は netdev generic netlink family から作ります。起動時と 1 分ごとに全 device を dump し、その間は通知に従うので、相手側に XDP の program が載った veth は集合から外れます。1 分ごとの dump は、通知がいくら来ても行います。失敗した dump、kernel が中断の印を付けた dump、map への書き込みが失敗した dump はやり直し、family の lookup の失敗もやり直します。集合にある device への redirect は tc へ渡します。XDP は出口の device を XDP の metadata に書いて XDP_PASS し、`vinbero_tc_ingress` がフレームを `bpf_redirect` で device 自身の送信に渡します。フレームは XDP が redirect するはずだったもので、MAC は書き換え済み、入口の tag は外してあります。
+vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifindex ごとに 1 bit で持ちます。集合は netdev generic netlink family から作ります。起動時と 1 分ごとに全 device を dump し、その間は通知に従うので、相手側に XDP の program が載った veth は集合から外れます。1 分ごとの dump は、通知がいくら来ても行います。失敗した dump、kernel が中断の印を付けた dump、map への書き込みが失敗した dump はやり直し、family の lookup の失敗もやり直します。native XDP (`driver`) で attach したポート (`redirect_native_in_map` に持ちます) から、集合にある device への redirect は tc へ渡します。XDP は出口の device を XDP の metadata に書いて XDP_PASS し、`vinbero_tc_ingress` がフレームを `bpf_redirect` で device 自身の送信に渡します。フレームは XDP が redirect するはずだったもので、MAC は書き換え済み、入口の tag は外してあります。
 
-- XDP の program には native XDP と generic XDP の区別がつかないので、generic XDP のポートからこれらの device への redirect も同じ経路を通ります。generic XDP なら直接送れるフレームです
+- generic XDP のポートは、これまでどおりこれらの device へ自分で送ります。tc が redirect したフレームは、veth の相手側で動く generic XDP の program を通りません (kernel は redirect された skb を飛ばします)。そのため、veth でつないだ generic XDP のノードの連なりはこれまでどおり動きます。generic XDP では、NIC が入口のフレームから外した tag は、redirect でもこれまでどおり `skb->vlan_tci` に残ります
 - ifindex が 2^20 以上の device は集合に入らず、vinberod は一度だけ警告を出します。netdev family のない kernel (6.3 より前) では集合は空のままで、警告を出します
 - XDP の metadata の領域がないとき (領域を持たない driver や、長い encap が使い切った headroom) は、これまでどおり XDP で redirect し、native XDP ではフレームが破棄されます。`REDIRECT_TC_META_FAIL` が数えます
 - tc へのほかの受け渡しと同じく、入口のポートで `vinbero_tc_ingress` が動く必要があります。その前に chain を終える TCX の program があるときや、XDP の metadata の領域を持つのに skb へ移さない driver (たとえば `legacy-rx` の ixgbe) では、フレームは入口のポートの stack に渡ります
@@ -132,7 +132,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 - tc はフレームを送る前に、受け渡しの印を消します。消さないと、metadata がフレームと一緒に veth の相手側まで残ることがあります。generic XDP の program は tc が redirect したフレームでは動かないので、相手側の tc の program が受け渡しをもう一度受け取ります。tc が `bpf_redirect_neigh` で送るパケットも同じです
 - NIC が入口のフレームから外した VLAN の tag (RX VLAN offload) は `skb->vlan_tci` にあり、XDP はこの tag を見ていません。tc はこの tag を外し、出口に付けて送りません。フレーム自身の tag は残します (tag が 4 つまでのフレームで区別します)。xdp モードの BD の既知のローカル unicast は、届いたままのフレームを送るので、generic XDP の redirect と同じく `skb->vlan_tci` の tag を残します。`bpf_redirect_neigh` で送るパケットでは Ethernet ヘッダを作り直すので、tc は `skb->vlan_tci` の tag を外します
 - native XDP の xdp モードの BUM では、`bum_tx_map` より先に bit を調べるので、xdp モードの BD の device で XDP の redirect を受けないものへの unicast も tc を通ります。BD の devmap がそうした device へ送るコピーは、これまでどおり破棄されます ([bum_mode.md](bum_mode.md))
-- コスト: XDP の redirect のたびに array map の 1 entry を引き、1 bit を調べます。集合にある device への redirect は、これまで破棄されていたところで、XDP から tc への受け渡し (skb、GRO、tag のために EtherType を 4 つまで読む tc の program) の分を払います
+- コスト: XDP の redirect のたびに array map の 1 entry を引き、1 bit を調べます。集合にある device への redirect は、入口のポートについてもう 1 entry を引きます。集合にある device への redirect は、これまで破棄されていたところで、XDP から tc への受け渡し (skb、GRO、tag のために EtherType を 4 つまで読む tc の program) の分を払います
 
 | カウンタ | 意味 |
 |---|---|

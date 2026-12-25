@@ -507,6 +507,7 @@ type BpfMapSpecs struct {
 	MupUplinkV6Map         *ebpf.MapSpec `ebpf:"mup_uplink_v6_map"`
 	MupUplinkV6OwnerMap    *ebpf.MapSpec `ebpf:"mup_uplink_v6_owner_map"`
 	PluginEndtVrfMap       *ebpf.MapSpec `ebpf:"plugin_endt_vrf_map"`
+	RedirectNativeInMap    *ebpf.MapSpec `ebpf:"redirect_native_in_map"`
 	RedirectTcDevMap       *ebpf.MapSpec `ebpf:"redirect_tc_dev_map"`
 	ScratchMap             *ebpf.MapSpec `ebpf:"scratch_map"`
 	ServiceIngressMap      *ebpf.MapSpec `ebpf:"service_ingress_map"`
@@ -607,6 +608,7 @@ type BpfMaps struct {
 	MupUplinkV6Map         *ebpf.Map `ebpf:"mup_uplink_v6_map"`
 	MupUplinkV6OwnerMap    *ebpf.Map `ebpf:"mup_uplink_v6_owner_map"`
 	PluginEndtVrfMap       *ebpf.Map `ebpf:"plugin_endt_vrf_map"`
+	RedirectNativeInMap    *ebpf.Map `ebpf:"redirect_native_in_map"`
 	RedirectTcDevMap       *ebpf.Map `ebpf:"redirect_tc_dev_map"`
 	ScratchMap             *ebpf.Map `ebpf:"scratch_map"`
 	ServiceIngressMap      *ebpf.Map `ebpf:"service_ingress_map"`
@@ -677,6 +679,7 @@ func (m *BpfMaps) Close() error {
 		m.MupUplinkV6Map,
 		m.MupUplinkV6OwnerMap,
 		m.PluginEndtVrfMap,
+		m.RedirectNativeInMap,
 		m.RedirectTcDevMap,
 		m.ScratchMap,
 		m.ServiceIngressMap,

@@ -18,3 +18,29 @@ func (m *MapOperations) SetRedirectTCWord(word uint32, bits uint64) error {
 	}
 	return nil
 }
+
+// SetRedirectNativeIngress sets or clears ifindex in redirect_native_in_map,
+// the ports vinbero_main runs on in native XDP: only a redirect from one of
+// them is handed to tc. The caller serializes the calls (a read, then a
+// write of the word). An ifindex beyond the map is not kept: redirects from
+// that port go through XDP.
+func (m *MapOperations) SetRedirectNativeIngress(ifindex int, native bool) error {
+	if ifindex <= 0 || ifindex >= RedirectTCMaxIfindex {
+		return nil
+	}
+	word := uint32(ifindex / 64)
+	var bits uint64
+	if err := m.objs.RedirectNativeInMap.Lookup(&word, &bits); err != nil {
+		return fmt.Errorf("failed to read redirect_native_in_map[%d]: %w", word, err)
+	}
+	bit := uint64(1) << (ifindex % 64)
+	if native {
+		bits |= bit
+	} else {
+		bits &^= bit
+	}
+	if err := m.objs.RedirectNativeInMap.Put(&word, &bits); err != nil {
+		return fmt.Errorf("failed to put redirect_native_in_map[%d]: %w", word, err)
+	}
+	return nil
+}
