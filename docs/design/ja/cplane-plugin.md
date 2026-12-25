@@ -1293,8 +1293,8 @@ MUP と EVPN の context input envelope には grants を入れていません�
 運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
 上限 (input policy の `max_paths`。既定 4096、最大 65536)、WASM の instance の call timeout と
 operator の payload です。
-grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
-変えずに済みます。
+grants は context 登録の plugin も同じ関数で読めるので、envelope には
+繰り返し入れません。
 ただし context ごとに、MUP の出力の scope (`PluginInputContext.mup_output`) も入れます。context が
 委譲する MUP の route type と、`endpoint_prefixes` と `teid_prefixes` で、MUP の uplink を制限し、
 grants には含まれない値です。host は grants かこの scope の外の entry を 1 つでも含む composition を

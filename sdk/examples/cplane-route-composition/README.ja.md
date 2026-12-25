@@ -113,7 +113,7 @@ builder の profile の検査に通らない組も除くので、その組の前
 
 host は、登録の grants の外の entry を 1 つでも含む composition を全体で拒否するので、書き込み用のビルドはそうした entry を除きます。
 grants は `guest.Grants()` で読み、context の MUP の出力の scope (委譲された route type、`endpoint_prefixes`、`teid_prefixes`) は configure の envelope から読みます。
-trigger prefix が headend の scope の外にある downlink を除きます。uplink は、`mup` の capability がないとき、endpoint の `/32` の gate が headend の scope の外にあるとき、ST2 が委譲されていないとき、endpoint か TEID が context の scope の外にあるときに除きます。
+downlink は、`headend` の capability がないとき、trigger prefix が headend の scope の外にあるとき、global 以外の付与されていない VRF にあるときに除きます。uplink は、`mup` の capability がないとき、endpoint の `/32` の gate が headend の scope の外にあるとき、ST2 が委譲されていないとき、endpoint か TEID が context の scope の外にあるときに除きます。
 集合の残りは適用されるので、`--headend-prefix` の外の UE の session を 1 つの peer が広告しても、ほかの session の withdraw や新しい session は止まりません。
 この検査は上の衝突の検査の後に行うので、scope が広ければ曖昧として除かれる entry を取り込むことはありません。
 除いた entry は、最初に除いたときに log に出し、除いたままの revision ごとには出しません。revision の log は、除いたものすべての数を `out_of_scope` として数えます。

@@ -102,7 +102,7 @@ A pair that fails the builder's profile checks is also omitted, allowing its pre
 
 The host refuses a whole composition that holds one entry outside the registration's grants, so the writing build leaves such entries out instead.
 It reads the grants with `guest.Grants()` and the context's MUP output scope (delegated route types, `endpoint_prefixes` and `teid_prefixes`) from the configure envelope.
-A downlink whose trigger prefix is outside the headend scope is left out, and so is an uplink without the `mup` capability, with its endpoint `/32` gate outside the headend scope, without ST2 delegated, or with its endpoint or TEID outside the context's scope.
+A downlink is left out without the `headend` capability, with its trigger prefix outside the headend scope, or in a VRF other than the global one that is not granted, and so is an uplink without the `mup` capability, with its endpoint `/32` gate outside the headend scope, without ST2 delegated, or with its endpoint or TEID outside the context's scope.
 The rest of the set is applied, so one peer's session for a UE outside `--headend-prefix` no longer stops the withdrawals and new sessions of the others.
 The check runs after the collision check above, so it never brings in an entry that a wider scope would leave out as ambiguous.
 An entry is logged when it is first left out, not at every revision that still leaves it out, and the revision log counts all of them as `out_of_scope`.
