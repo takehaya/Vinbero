@@ -278,7 +278,11 @@ func (w *mainRouteWatch) listCopies(c *MainRouteChanges, relist [2]bool) (rechec
 		}
 		w.table.beginListing(fam)
 		routes, err := listMainTable(familyAF(fam))
-		c.Changed = append(c.Changed, w.table.endListing(fam, routes, err == nil)...)
+		changed, removed := w.table.endListing(fam, routes, err == nil)
+		c.Changed = append(c.Changed, changed...)
+		if err == nil && removed && fam == 1 {
+			err = errRemovedWhileListed // listed again after the listing's waits, which grow while routes keep going
+		}
 		f.again = f.listing.Result(err)
 		for _, i := range w.downLinks() {
 			recheck[fam] = recheck[fam] || w.table.hasLink(fam, i, true)
@@ -287,9 +291,13 @@ func (w *mainRouteWatch) listCopies(c *MainRouteChanges, relist [2]bool) (rechec
 	return recheck
 }
 
+// errRemovedWhileListed is why an IPv6 listing is made again (endListing).
+var errRemovedWhileListed = errors.New("an IPv6 route was removed during the listing, which may have skipped another")
+
 // listMainTable lists the routes of the main table of address family af,
-// again while the kernel interrupts the dump, which it does when the table
-// changes meanwhile.
+// again while the dump is interrupted. The kernel marks no route dump so
+// (endListing says what it does instead), so a listing of a table that
+// changes all the time still ends, and fills the copy.
 func listMainTable(af int) ([]mainMsg, error) {
 	var err error
 	for range listAttempts {

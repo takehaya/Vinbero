@@ -330,7 +330,10 @@ func TestMainTableListing(t *testing.T) {
 	if got := table.Resolve(netip.MustParseAddr("fd00:a::1")); !slices.Equal(got, nextHops("fe80::1", 2)) {
 		t.Errorf("during the listing the copy resolves to %+v", got)
 	}
-	changed := table.endListing(1, listed, true)
+	changed, anyRemoved := table.endListing(1, listed, true)
+	if anyRemoved {
+		t.Error("a listing without a removal reported one")
+	}
 	slices.SortFunc(changed, byAddr)
 	want := []netip.Prefix{
 		netip.MustParsePrefix("fd00:a::/48"), netip.MustParsePrefix("fd00:b::/48"), netip.MustParsePrefix("fd00:c::/48"),
@@ -347,7 +350,7 @@ func TestMainTableListing(t *testing.T) {
 	}
 	table.beginListing(1)
 	table.Update(added("fd00:d::/48", via("fe80::1", 2)))
-	if changed := table.endListing(1, nil, false); !slices.Equal(changed, []netip.Prefix{netip.MustParsePrefix("fd00:d::/48")}) ||
+	if changed, _ := table.endListing(1, nil, false); !slices.Equal(changed, []netip.Prefix{netip.MustParsePrefix("fd00:d::/48")}) ||
 		len(table.prefixes()) != 6 {
 		t.Errorf("a failed listing changed %v, left %v", changed, table.prefixes())
 	}
@@ -363,7 +366,7 @@ func TestMainTableListing(t *testing.T) {
 	appended := added("192.168.0.0/16", via("10.0.0.2", 5))
 	appended.nlflags = unix.NLM_F_APPEND
 	table.Update(appended)
-	changed = table.endListing(0, []mainMsg{
+	changed, _ = table.endListing(0, []mainMsg{
 		msgTo("192.168.0.0/16", via("10.0.0.1", 5)),
 		msgTo("192.168.0.0/16", via("10.0.0.2", 5)),
 	}, true)
@@ -380,6 +383,38 @@ func TestMainTableListing(t *testing.T) {
 	}
 	if table.Resolve(netip.MustParseAddr("10.1.0.1")) != nil {
 		t.Error("the event before the IPv4 listing was applied")
+	}
+}
+
+// A failed listing of a copy not filled yet, at first or after a drop, leaves
+// it empty and reports nothing, though events arrived meanwhile; the next
+// listing fills it and reports the family's default prefix. A removal
+// during a listing is reported.
+func TestMainTableFailedFill(t *testing.T) {
+	for fam, u := range []mainUpdate{
+		added("10.0.0.0/24", via("192.0.2.1", 2)),
+		added("2001:db8::/64", via("fe80::1", 2)),
+	} {
+		table := NewMainTable()
+		for range 2 {
+			table.beginListing(fam)
+			table.Update(u)
+			if changed, _ := table.endListing(fam, nil, false); changed != nil || len(table.prefixes()) != 0 || table.fams[fam].filled {
+				t.Errorf("family %d: a failed fill changed %v, left %v", fam, changed, table.prefixes())
+			}
+			table.beginListing(fam)
+			gone := u
+			gone.typ = unix.RTM_DELROUTE
+			table.Update(gone)
+			changed, anyRemoved := table.endListing(fam, []mainMsg{u.msg}, true)
+			if want := netip.PrefixFrom(zeroAddr(familyAF(fam)), 0); !slices.Equal(changed, []netip.Prefix{want}) || !anyRemoved {
+				t.Errorf("family %d: the fill changed %v, removed %v; want %v, true", fam, changed, anyRemoved, want)
+			}
+			if !table.fams[fam].filled || len(table.prefixes()) != 0 {
+				t.Errorf("family %d: after the fill, prefixes %v", fam, table.prefixes())
+			}
+			table.drop(fam)
+		}
 	}
 }
 
@@ -707,7 +742,7 @@ func TestMainTableEventsMatchListing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if changed := table.endListing(fam, listed, true); len(changed) != 0 {
+		if changed, _ := table.endListing(fam, listed, true); len(changed) != 0 {
 			t.Errorf("a listing changed %v", changed)
 		}
 	}

@@ -591,15 +591,26 @@ func (t *MainTable) beginListing(fam int) {
 // may resolve differently. The copy does not change while it is listed
 // (Update), so the new one is built and compared with it without the lock:
 // Resolve, and Update, wait only for the events to be applied. With ok false
-// (the listing failed), the events are applied to the copy as it was.
-func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) []netip.Prefix {
+// (the listing failed), the events are applied to the copy as it was, and a
+// copy not filled yet stays empty and reports nothing: the next listing
+// fills it.
+//
+// removed reports whether a route was removed meanwhile. An IPv6 dump that
+// the table changes under starts again at the root and skips as many routes
+// as it has sent (fib6_dump_table), so a removal can make it skip a route that
+// did not change and has no event; the caller lists the family again then.
+// An IPv4 dump goes on after the last key it sent, and misses only routes
+// whose events are kept.
+func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) (changed []netip.Prefix, removed bool) {
 	c := &t.fams[fam]
 	if !ok {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		changed := c.applyLogLocked(&c.mainState)
+		if c.filled {
+			changed = c.applyLogLocked(&c.mainState)
+		}
 		c.log = nil
-		return changed
+		return changed, false
 	}
 	fresh := familyCopy{mainState: newMainState(), filled: true}
 	for i := range listed {
@@ -614,19 +625,19 @@ func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) []netip.Prefi
 	}
 	// Only this goroutine writes c.routes and c.filled (endListing, drop).
 	filled := c.filled
-	var changed []netip.Prefix
 	if filled {
 		changed = changedPrefixes(c.routes, fresh.routes)
 	}
 	t.mu.Lock()
 	changed = append(changed, c.applyLogLocked(&fresh.mainState)...)
+	removed = slices.ContainsFunc(c.log, func(u mainUpdate) bool { return u.typ == unix.RTM_DELROUTE })
 	*c = fresh
 	t.listings[fam]++
 	t.mu.Unlock()
 	if !filled {
-		return []netip.Prefix{netip.PrefixFrom(zeroAddr(familyAF(fam)), 0)}
+		return []netip.Prefix{netip.PrefixFrom(zeroAddr(familyAF(fam)), 0)}, removed
 	}
-	return changed
+	return changed, removed
 }
 
 // applyLogLocked applies the events logged while c was listed to s, and
