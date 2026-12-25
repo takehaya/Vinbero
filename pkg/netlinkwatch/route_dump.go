@@ -14,7 +14,7 @@ import (
 // dumpTableRoutes lists the routes of one routing table, of family
 // (AF_INET, AF_INET6, or AF_UNSPEC for both), as netlinksub.ListTableRoutes
 // does, but reads only what the watcher uses: the family, table, protocol,
-// destination, output link and the output links of the next hops. The
+// type, destination, output link and the output links of the next hops. The
 // library's listing decodes every attribute and fails the whole listing on
 // a route it cannot decode, such as one with an SRv6 encapsulation that
 // carries an HMAC TLV; a table holding one would then never be read again,
