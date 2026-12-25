@@ -886,3 +886,24 @@ func TestApplyMUP_T2ST_BlockedMoverLosingSIDLetsEntryGo(t *testing.T) {
 		t.Fatalf("uplink owner in vrf-b %q, want the waiting 65100:1", got)
 	}
 }
+
+// Two ISDs that differ only in how their prefix is spelled resolve the same
+// way however the map iterates: the one spelled first wins.
+func TestResolveInterworkSID_SpellingTieIsFixed(t *testing.T) {
+	const rd = "65100:1"
+	st := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 8, ArgumentLen: 72}
+	for i := 0; i < 30; i++ {
+		fh := newFakeHeadend()
+		a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+			WithBuiltinEndpointBehaviors([]uint16{testEndDT4}))
+		a.Apply(mupISD(rd, "172.16.0.0/24", "fd00:a:0:100::", st))
+		refused := mupISD(rd, "172.16.0.1/24", "fd00:a:0:100::", st)
+		refused.EndpointBehavior = testUnknownBehav
+		refused.MUP.EndpointBehavior = testUnknownBehav
+		a.Apply(refused)
+		a.Apply(mupT1ST(rd, "10.1.0.1/32", "172.16.0.1", 0x100, 9, ""))
+		if _, ok := fh.v4created["10.1.0.1/32"]; !ok {
+			t.Fatalf("run %d: the downlink resolved through the ISD spelled 172.16.0.1/24", i)
+		}
+	}
+}

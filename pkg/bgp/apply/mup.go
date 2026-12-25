@@ -425,20 +425,34 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 func (a *Applier) resolveInterworkSID(st *mupSessionState, ep netip.Addr) (string, mupArgsLayout) {
 	r := &st.route
 	var best mupISDEntry
-	bestRD, bestBits := "", -1
+	var bestKey mupISDKey
+	bestBits := -1
 	for k, e := range a.mupISD {
 		if !rtsIntersect(e.rts, r.RTs) || !e.prefix.Contains(ep) {
 			continue
 		}
 		bits := e.prefix.Bits()
-		if bits > bestBits || (bits == bestBits && (e.sid < best.sid || (e.sid == best.sid && k.rd < bestRD))) {
-			best, bestRD, bestBits = e, k.rd, bits
+		if bits > bestBits || (bits == bestBits && mupISDBefore(e.sid, k, best.sid, bestKey)) {
+			best, bestKey, bestBits = e, k, bits
 		}
 	}
 	if bestBits >= 0 {
 		return best.sid, best.layout
 	}
 	return r.SRv6SID, st.ownLayout
+}
+
+// mupISDBefore orders ISDs of the same prefix length: by SID, then RD, then
+// the prefix as the route spelled it, so the same one wins however the map
+// iterates (two spellings of one prefix can carry different SID layouts).
+func mupISDBefore(sid string, k mupISDKey, bestSID string, best mupISDKey) bool {
+	if sid != bestSID {
+		return sid < bestSID
+	}
+	if k.rd != best.rd {
+		return k.rd < best.rd
+	}
+	return k.prefix < best.prefix
 }
 
 // resolveDirectSID returns the direct SID for a T2ST: the DSD within the
