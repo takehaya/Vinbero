@@ -182,12 +182,20 @@ func (v *Vinbero) linkOnLocked(a *deviceAttachment) (bool, error) {
 
 // noteFormerNameLocked remembers that a had the name old before its
 // interface was renamed, so that AttachedIfindex still answers for it
-// (an AC that names the interface so). Caller holds v.devMu.
+// (an AC that names the interface so). A former name points only at the
+// attachment that last had it, and never while one has it: an attachment
+// that takes a name clears it (putAttachedLocked on an attach), the one
+// that leaves it records it unless another attachment has it by then (two
+// interfaces swapped names), and it goes with the attachment it points at
+// (removeAttachedLocked). Caller holds v.devMu.
 func (v *Vinbero) noteFormerNameLocked(a *deviceAttachment, old string) {
+	delete(v.formerNames, a.Name)
+	if _, taken := v.attached[old]; taken {
+		return
+	}
 	if v.formerNames == nil {
 		v.formerNames = make(map[string]*deviceAttachment)
 	}
-	delete(v.formerNames, a.Name)
 	v.formerNames[old] = a
 	if !slices.Contains(a.formerNames, old) {
 		a.formerNames = append(a.formerNames, old)
