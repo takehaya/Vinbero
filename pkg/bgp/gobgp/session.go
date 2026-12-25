@@ -53,6 +53,9 @@ type Session struct {
 	// deferred it (bgp.GlobalConfig.DeferListen); zero otherwise. Guarded
 	// by srvMu.
 	deferredListenPort int32
+	// routerID is the BGP Identifier Start gave the speaker; the zero Addr
+	// when it is not an IPv4 address. Guarded by srvMu.
+	routerID netip.Addr
 
 	advMu      sync.Mutex
 	advertised map[bgp.RouteKey]uuid.UUID
@@ -186,6 +189,7 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 	s.server = srv
 	s.serveDone = serveDone
 	s.deferredListenPort = deferred
+	s.routerID = parseRouterID(cfg.RouterID)
 	s.logger.Info("BGP session started",
 		zap.Uint32("local_asn", cfg.LocalASN),
 		zap.String("router_id", cfg.RouterID),
@@ -193,6 +197,24 @@ func (s *Session) Start(ctx context.Context, cfg bgp.GlobalConfig) error {
 		zap.Bool("listen_deferred", deferred != 0),
 	)
 	return nil
+}
+
+// parseRouterID returns the BGP Identifier id names, or the zero Addr when
+// it is not an IPv4 address.
+func parseRouterID(id string) netip.Addr {
+	a, err := netip.ParseAddr(id)
+	if err != nil || !a.Is4() {
+		return netip.Addr{}
+	}
+	return a
+}
+
+// localRouterID is the speaker's BGP Identifier, the address a received SR
+// Policy's route targets have to name (RFC 9830 Section 4.2.2).
+func (s *Session) localRouterID() netip.Addr {
+	s.srvMu.RLock()
+	defer s.srvMu.RUnlock()
+	return s.routerID
 }
 
 // startListenPort is the listen port Start passes to gobgp, and the port it
