@@ -411,6 +411,9 @@ func (s *BgpPeerServer) TcpAoKeychainPut(ctx context.Context, req *connect.Reque
 	if err := preflightKeychainSecrets(spec); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if err := s.checkKeychainKeepsSendIDsLocked(spec); err != nil {
+		return nil, err
+	}
 	prev, hadPrev := s.runtimeKeychains[spec.Name]
 	s.runtimeKeychains[spec.Name] = cloneKeychainSpec(spec)
 	if err := s.persistKeychainsLocked(); err != nil {
@@ -599,6 +602,37 @@ func (s *BgpPeerServer) keychainReferencedByLocked(name string) string {
 		}
 	}
 	return ""
+}
+
+// checkKeychainKeepsSendIDsLocked refuses a keychain whose keys drop a
+// send_id that a peer or peer group of either owner still uses. GoBGP checks
+// only the peers it runs, not a pending unnumbered peer, and the next start
+// refuses a saved peer whose send_id its keychain lacks, so the API must not
+// save such a keychain. The walk is over the configured peers and groups,
+// not over BGP sessions or routes, as TcpAoKeychainDelete's.
+func (s *BgpPeerServer) checkKeychainKeepsSendIDsLocked(kc auth.TcpAoKeychainSpec) error {
+	check := func(owner string, a auth.PeerAuth) error {
+		if a.Mode.Normalized() != auth.AuthModeTCPAO || a.TcpAoKeychain != kc.Name || kc.HasSendID(a.TcpAoSendID) {
+			return nil
+		}
+		return connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("tcp-ao keychain %q must keep send_id %d, which %s uses", kc.Name, a.TcpAoSendID, owner))
+	}
+	for _, peers := range []map[string]bgp.PeerConfig{s.configPeers, s.runtimePeers} {
+		for neighbor, p := range peers {
+			if err := check("peer "+neighbor, p.Auth); err != nil {
+				return err
+			}
+		}
+	}
+	for _, groups := range []map[string]bgp.PeerGroupConfig{s.configPeerGroups, s.runtimePeerGroups} {
+		for name, pg := range groups {
+			if err := check("peer group "+name, pg.Auth); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *BgpPeerServer) cloneGRLocked() *bgp.GracefulRestart {
