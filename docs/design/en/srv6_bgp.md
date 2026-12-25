@@ -246,7 +246,7 @@ When carried over BGP, a candidate is expressed by the NLRI {distinguisher, colo
 
 ### Selecting the active path
 
-When the same {color, endpoint} has several candidates, one is selected as active by highest preference first, then strongest origin, then lowest originator, and finally highest distinguisher (RFC 9256 §2.9). A candidate whose segment list is empty, or too long to fit in forwarding, is not selected.
+When the same {color, endpoint} has several candidates, one is selected as active by highest preference first, then strongest origin, then lowest originator, and finally highest distinguisher (RFC 9256 §2.9). A candidate whose segment list is empty, or too long to fit in forwarding, is not selected, and neither is one meant for another headend ([Intended headends](#intended-headends-route-targets-and-no_advertise)).
 
 The originator is the node that sent the candidate, a pair of an AS number and an address. The AS number is compared first, then the address. For a candidate learned over BGP, the AS number is the last AS in AS_PATH. If the last segment is an AS_SET, the lowest AS in it is used; if no AS remains once confederation segments are excluded, the peer's AS is used. For the address, the first one present among an IPv4-address-format Route Origin community, ORIGINATOR_ID and the peer's Router ID is used, in that order (RFC 9830 §2.1). With several Route Origin communities, the lowest address is used.
 
@@ -254,8 +254,19 @@ SR Policies defined locally by the operator and SR Policies learned over BGP com
 
 When several peers (redundant route reflectors, for example) advertise the same NLRI, there is still one candidate. Routes are remembered per peer (per path with ADD-PATH), and one of them is chosen to supply the candidate's preference and segment list.
 
-- The choice goes by routes whose segment list fits in forwarding first, then lowest originator, lowest peer address and, within the same peer, lowest ADD-PATH path id. Arrival order does not matter. LOCAL_PREF, AS_PATH length and MED are not considered.
+- The choice goes by routes meant for this headend whose segment list fits in forwarding first, then lowest originator, lowest peer address and, within the same peer, lowest ADD-PATH path id. Arrival order does not matter. LOCAL_PREF, AS_PATH length and MED are not considered.
 - When the route in use is withdrawn, or removed because the session with its peer dropped, the candidate switches to one of the remaining routes. A candidate disappears only when its last route is gone.
+
+### Intended headends (route targets and NO_ADVERTISE)
+
+An SR Policy advertisement says which headends it is for (RFC 9830 §4.1). Vinbero advertises it in one of two forms:
+
+- With route targets (`--route-target` on `vinbero bgp advertise-sr-policy` and `vinbero sr-policy create` / `update`, `route_targets` in `BgpSrPolicy` and `SrPolicyDef`), each value is the BGP Identifier of an intended headend, sent as an IPv4-address-format Route Target extended community with Local Administrator 0. Route reflectors carry such a policy on to its headends. The option is repeated once per headend.
+- Without route targets, the advertisement carries the NO_ADVERTISE community. It is meant for the peers Vinbero sends it to directly; a receiver does not pass it on, so it does not get through a route reflector.
+
+A receiver that follows RFC 9830 treats an SR Policy with neither as malformed and does not use it (§4.2.1). Earlier releases advertised SR Policies with neither. A setup that relays Vinbero's SR Policies through a route reflector therefore needs route targets naming the headends: after an upgrade, the policies the earlier release stored are advertised again with NO_ADVERTISE, which the route reflector does not pass on. Route targets on a local policy (`SrPolicyDef`) need `advertise`, because they describe only the advertisement; the local candidate is used on this node whatever they say.
+
+On receipt, a candidate path that carries Route Targets is meant for the headends its IPv4-address-format Route Targets name; a Route Target of another format names none. A candidate with Route Targets none of which is this node's BGP Identifier (`bgp.global.router_id`) is meant for another headend. It is kept, and `SrPolicyList` (`vinbero --json sr-policy list`) shows it with its `route_targets` and `not_for_this_headend`, but it never becomes active (§4.2.2); the table of `vinbero sr-policy list` shows it as not active. A candidate with neither route targets nor NO_ADVERTISE, which RFC 9830 calls malformed, is still used, so that SR Policies from senders running an earlier release, which carried neither, keep working.
 
 ## Mental model of color binding (auto-steering)
 
@@ -557,7 +568,7 @@ flowchart LR
 
 ## Advertising direction
 
-Besides receiving routes and SR Policies, Vinbero can advertise them. It can advertise local customer prefixes as VPN routes with a service SID, and locally defined SR Policies over SAFI 73. Advertised SR Policies are managed by {distinguisher, color, endpoint}, and withdrawals use the same key. MUP can be advertised as well: MUP-C sends T1ST/T2ST, and MUP-GW/MUP-PE each send their own ISD/DSD.
+Besides receiving routes and SR Policies, Vinbero can advertise them. It can advertise local customer prefixes as VPN routes with a service SID, and locally defined SR Policies over SAFI 73. Advertised SR Policies are managed by {distinguisher, color, endpoint}, and withdrawals use the same key. Each carries route targets or NO_ADVERTISE ([Intended headends](#intended-headends-route-targets-and-no_advertise)). MUP can be advertised as well: MUP-C sends T1ST/T2ST, and MUP-GW/MUP-PE each send their own ISD/DSD.
 
 ## graceful restart
 

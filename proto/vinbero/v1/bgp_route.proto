@@ -87,6 +87,13 @@ message BgpWithdrawResponse {
 // BgpSrPolicy is a local SR Policy (SAFI 73) to advertise. The
 // {color, endpoint, distinguisher} tuple is the NLRI key (RFC 9830); the
 // segments are the transport SID list of the single candidate path.
+//
+// route_targets name the headends the policy is for, each by its BGP
+// Identifier (an IPv4 address), and are sent as IPv4-address-specific Route
+// Target extended communities (RFC 9830 Section 4.1); route reflectors carry
+// such a policy on. Without route targets the policy carries the
+// NO_ADVERTISE community and is meant for the peers it is sent to directly:
+// a receiver does not pass it on.
 message BgpSrPolicy {
   uint32 color = 1;
   string endpoint = 2; // IPv6 endpoint
@@ -95,6 +102,7 @@ message BgpSrPolicy {
   uint32 distinguisher = 5;
   string next_hop = 6; // IPv6 BGP next hop
   repeated SrPolicySegmentMeta segment_meta = 8; // optional per-segment SRv6 behavior & structure metadata
+  repeated string route_targets = 9; // BGP Identifiers (IPv4) of the intended headends; empty -> NO_ADVERTISE
 }
 
 // BgpSrPolicyKey identifies a previously advertised SR Policy for withdrawal.
