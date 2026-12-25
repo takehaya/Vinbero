@@ -237,6 +237,7 @@ BUM replication mode of Bridge Domains. See [bum_mode.md](bum_mode.md) for detai
 | `bum_mode` | string | `tc` | Default for all BDs: `tc` or `xdp`. `xdp` is available when `internal.bpf.device_mode` is `generic` or `driver`, and not on PREEMPT_RT kernels. On kernels where the broadcast copies of generic XDP share a buffer, this is detected at startup and the BD runs in tc mode |
 | `bridge_domains[].bd_id` | int | - | BD to override |
 | `bridge_domains[].bum_mode` | string | follows the default | Mode for that BD |
+| `bridge_domains[].max_learned_macs` | int | `0` (no cap) | Most dynamic entries the BD may have in `fdb_map`: the MACs the data plane learns on its circuits or from the core, and those the kernel bridge reports (the bridge's own FDB is not capped). Beyond it a frame from a new MAC is still forwarded, but the MAC is not written to `fdb_map` and frames to it are flooded; in a tc mode BD the bridge still delivers them to the port it learned. Entries a route or an RPC writes are not counted |
 
 ```yaml
 settings:
@@ -245,7 +246,11 @@ settings:
     bridge_domains:
       - bd_id: 200
         bum_mode: tc
+      - bd_id: 300
+        max_learned_macs: 500
 ```
+
+`fdb_map` is one table for the MACs of every BD (`settings.entries.fdb.capacity`). Without a cap, one circuit that sends from many source MACs can fill it, after which no BD learns a new MAC and the entries a route or an RPC writes fail too. `max_learned_macs` keeps a BD below its share. A place is free again as soon as vinberod removes an entry (by ageing, a lost circuit, a bridge notification or a flush). The cap is soft: CPUs that learn at the same moment, and additions the data plane makes while vinberod writes the count, can take a BD some entries over it until the count is taken again, every 30 seconds. At the cap a host that moves here from another PE is not taken over either: the entry of the other PE's RT2 stays until that PE withdraws it. vinberod logs a warning when a BD reaches its cap.
 
 ### `settings.entries.*.capacity`
 
@@ -257,7 +262,7 @@ settings:
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
-| `fdb.capacity` | `1024` | `fdb_map` |
+| `fdb.capacity` | `1024` | `fdb_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |

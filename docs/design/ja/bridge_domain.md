@@ -178,7 +178,7 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 ### 学習の保護
 
-XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
+XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
 
 ### bridge の local エントリーと ageing
 
@@ -190,6 +190,8 @@ tc モードの BD では、kernel の bridge の FDB を `fdb_map` に写し、
 - それより長く静かだった MAC は bridge の ageing で RT2 を取り下げます。XDP がまた学習すると、ageing の周期ごとに RT2 に戻します
 
 どちらのモードの BD でも、RT2 を広告した MAC が `fdb_map` の local エントリーでなくなったときは、次の周期（`fdb_aging_seconds: 0` なら 30 秒ごと、そうでなければ `fdb_aging_seconds` ごと）に RT2 を取り下げます。ホストが別の PE に移り、core から届いたフレームで data plane がその MAC を remote として学習し直したときや、受信した RT2 がその MAC を書き換えたときです。どちらも通知を出さず、local の ageing は remote のエントリーを見ないためです。ageing で消えた remote のエントリーも、その MAC の RT2 が残っていれば取り下げます。
+
+attachment circuit が動かなくなったとき（carrier を失ったときや down にされたとき）や、その interface が削除されたときは、どちらのモードの BD でも、vinberod はその port で学習した MAC をすぐに `fdb_map` から消し、RT2 を取り下げます。kernel の bridge が転送をやめた port を flush するのと同じです。xdp モードの BD ではこれをする bridge がなく、それらの MAC は ageing まで残り、ほかの PE がそれらに送ったフレームは失われていました。static のエントリー、route や RPC が書いたエントリー、tc モードの BD で bridge がまだ持っているエントリーは残ります。bridge は carrier を失っても static のエントリーを残し、動的なエントリーは自分で消して通知するからです。また動くようになった circuit は、次のフレームから MAC を学習します。link の監視は XDP を attach した interface について、続けて届いた link の通知を処理し終えるたびに、それぞれの interface の状態を読み直してから、その間に失われた port をまとめて 1 回の `fdb_map` の走査で確かめます。1 分ごとにも確かめるので、見落とした喪失もそのときに拾います。FDB の監視が動き出す前と、走査が失敗した後は、次の走査か 1 分ごとの確認まで消すのを待ちます。
 
 ## 設定例
 

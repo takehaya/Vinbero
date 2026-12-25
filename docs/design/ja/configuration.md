@@ -237,6 +237,7 @@ Bridge Domain の BUM 複製モード。詳細は [bum_mode.md](bum_mode.md) を
 | `bum_mode` | string | `tc` | 全 BD の既定。`tc` か `xdp`。`xdp` は `internal.bpf.device_mode` が `generic` か `driver` のときに使え、PREEMPT_RT のカーネルでは使えない。generic XDP の broadcast のコピーがバッファを共有するカーネルでは、起動時に検出して tc で動く |
 | `bridge_domains[].bd_id` | int | - | 上書きする BD |
 | `bridge_domains[].bum_mode` | string | 既定に従う | その BD のモード |
+| `bridge_domains[].max_learned_macs` | int | `0` (上限なし) | その BD が `fdb_map` に持てる動的なエントリーの数の上限。data plane が circuit や core から学習した MAC と、kernel の bridge が通知した MAC を数えます (bridge 自身の FDB には上限を設けません)。上限を超えると、新しい MAC からのフレームは転送しますが MAC は `fdb_map` に書かず、その MAC 宛てのフレームは flood します。tc モードの BD では、bridge が学習した port にそのフレームを届けます。route や RPC が書いたエントリーは数えません |
 
 ```yaml
 settings:
@@ -245,7 +246,11 @@ settings:
     bridge_domains:
       - bd_id: 200
         bum_mode: tc
+      - bd_id: 300
+        max_learned_macs: 500
 ```
+
+`fdb_map` は全 BD の MAC で共有する 1 つの table です (`settings.entries.fdb.capacity`)。上限がないと、多くの送信元 MAC からフレームを送る circuit が 1 つあれば table が埋まり、どの BD も新しい MAC を学習できなくなり、route や RPC によるエントリーの書き込みも失敗します。`max_learned_macs` で BD ごとの取り分を抑えられます。vinberod がエントリーを消すと (ageing、circuit の喪失、bridge の通知、flush)、その分はすぐに空きます。上限は厳密ではありません。同時に学習する CPU があるときや、vinberod が数を書く間に data plane が数を足したときは、30 秒ごとに数え直すまで、BD が上限をいくらか超えることがあります。上限に達した BD では、ほかの PE からこの PE に移ってきたホストも引き継ぎません。ほかの PE の RT2 のエントリーは、その PE が RT2 を取り下げるまで残ります。BD が上限に達すると vinberod は warning を log に出します。
 
 ### `settings.entries.*.capacity`
 
@@ -257,7 +262,7 @@ settings:
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
-| `fdb.capacity` | `1024` | `fdb_map` |
+| `fdb.capacity` | `1024` | `fdb_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |

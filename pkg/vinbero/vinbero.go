@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -58,6 +59,19 @@ type Vinbero struct {
 	l2              *L2Circuits        // set by InitResourceManager
 	es              *EthernetSegments  // set by InitResourceManager
 	bumSync         *bpf.BumDevmapSync // nil unless a BD runs in xdp BUM mode
+
+	// portFDB holds fdbWatcher once it runs, read by the link watcher,
+	// which starts first. Tests replace it.
+	portFDB atomic.Pointer[portMACs]
+	// lostPorts holds the attached ports whose MACs were forgotten since
+	// they stopped running (device_watch.go); stoppedPorts and gonePorts
+	// the stopped and the deleted ones whose MACs are still to be
+	// forgotten. Used only by the link watcher's goroutine.
+	lostPorts    map[uint32]struct{}
+	stoppedPorts map[uint32]struct{}
+	gonePorts    map[uint32]struct{}
+	flushFailed  bool // the last flush failed: only the sweep tries again
+
 	// pins keeps the device links pinned under settings.graceful_restart;
 	// nil otherwise. linkPinDir is where they are pinned, under the pin_maps
 	// path; it is set whether or not pin_maps is on, so a start without
@@ -203,6 +217,10 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 	if err := mapOps.RecoverBdFloodSlots(); err != nil {
 		_ = mapOps.CloseSidIdentities()
 		return nil, nil, fmt.Errorf("recover the flood slots of the bridge domains: %w", err)
+	}
+	if err := mapOps.SetFdbLearnCaps(cfg.Setting.L2.FdbLearnCaps()); err != nil {
+		_ = mapOps.CloseSidIdentities()
+		return nil, nil, fmt.Errorf("set the FDB learning caps: %w", err)
 	}
 	var bumSync *bpf.BumDevmapSync
 	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
@@ -595,6 +613,7 @@ func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwat
 	if err := v.fdbWatcher.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start FDB watcher: %w", err)
 	}
+	v.portFDB.Store(&portMACs{v.fdbWatcher})
 	if v.bumSync != nil {
 		events, err := v.mapOps.NewFdbEventReader()
 		if err != nil {
@@ -689,6 +708,9 @@ func (v *Vinbero) Close() error {
 	}
 
 	if v.fdbWatcher != nil {
+		// The link watcher, stopped below, starts no flush through it any
+		// more; one already running finishes while the maps are open.
+		v.portFDB.Store(nil)
 		v.fdbWatcher.Stop()
 	}
 	if v.neighWatcher != nil {

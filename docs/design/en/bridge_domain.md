@@ -178,7 +178,7 @@ The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to P
 
 ### Protecting what was learned
 
-Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
+Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). Nor does a local frame refresh a remote entry's age, so the frames of a host that moved here do not keep its remote entry learned from the core alive: the control plane takes the MAC over on the held report of an xdp mode BD or the bridge's notification of a tc mode BD, and otherwise the entry ages out (with `fdb_aging_seconds` above 0) and the host's next frame learns it as local. A source MAC with the group bit (broadcast or multicast) names no single host and is not learned, locally or from the core, and a frame to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
 
 ### Local entries of the bridge and ageing
 
@@ -190,6 +190,8 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
 - For a MAC that has been quiet for longer than that, bridge ageing withdraws the RT2. When XDP learns it again, it goes back into RT2 at the next ageing cycle
 
 In a BD of either mode, when a MAC whose RT2 this PE advertises is no longer a local entry of `fdb_map`, the RT2 is withdrawn at the next cycle (every 30 seconds with `fdb_aging_seconds: 0`, otherwise every `fdb_aging_seconds`). That happens when the host moves to another PE and the data plane learns the MAC again as remote from a frame that came through the core, or when a received RT2 writes over the MAC. Neither sends a notification, and local ageing does not look at remote entries. A remote entry removed by ageing also withdraws an RT2 still advertised for its MAC.
+
+When an attachment circuit stops running (its carrier is lost or it is set down) or its interface is deleted, vinberod removes the MACs learned on its port from `fdb_map` at once and withdraws their RT2, in a BD of either mode, as the kernel bridge flushes a port it stops forwarding to. In an xdp mode BD no bridge does this, and those MACs stayed until ageing, with the frames other PEs sent for them lost. Static entries, those a route or an RPC wrote, and in a tc mode BD those the bridge still holds stay: the bridge keeps its static entries over a loss of carrier, and removes its dynamic ones itself and reports it. A circuit that runs again learns its MACs from its next frames. The link watcher checks this for the interfaces XDP is attached to after each burst of link notifications, in one pass over `fdb_map` for every port lost in it and after reading each interface's state again, and every minute, so a loss it missed is caught then. Before the FDB watcher runs, and after a failed pass, the removal waits for the next pass or the minute check.
 
 ## Configuration examples
 

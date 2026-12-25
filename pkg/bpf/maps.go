@@ -3935,6 +3935,7 @@ func (m *MapOperations) deleteAgedFdbEntryLocked(k FdbKey, now, maxAgeNs uint64)
 	if err := m.objs.FdbMap.Delete(&k); err != nil {
 		return AgedFdbEntry{}, false, nil
 	}
+	m.fdbLearnForgot(k.BdId)
 	if err := m.fdbOwners.Delete(&k); err != nil {
 		return AgedFdbEntry{}, false, err
 	}
@@ -4606,6 +4607,9 @@ func (m *MapOperations) FlushFdb(bdID uint16, keepStatic bool) (uint32, error) {
 		if err := deleteControlEntry[FdbKey, FdbEntry](m.objs.FdbMap, m.fdbOwners, &key, OwnerRPC, false); err != nil {
 			return count, fmt.Errorf("flush fdb: delete bd=%d mac=%s: %w",
 				key.BdId, net.HardwareAddr(key.Mac[:]), err)
+		}
+		if fdbDynamic(entry) {
+			m.fdbLearnForgot(key.BdId)
 		}
 		count++
 	}

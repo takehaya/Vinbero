@@ -29,7 +29,8 @@ type L2Config struct {
 	// and keeps the bridge off the path. It applies to every BD that
 	// bridge_domains does not override.
 	BumMode string `yaml:"bum_mode,omitempty"`
-	// BridgeDomains overrides BumMode per bridge domain.
+	// BridgeDomains overrides BumMode per bridge domain and sets its
+	// learning cap.
 	BridgeDomains []BridgeDomainL2Config `yaml:"bridge_domains,omitempty"`
 
 	// xdpUnavailable, when set, says why xdp mode cannot run on this host;
@@ -41,6 +42,13 @@ type L2Config struct {
 type BridgeDomainL2Config struct {
 	BdID    uint16 `yaml:"bd_id"`
 	BumMode string `yaml:"bum_mode,omitempty"`
+	// MaxLearnedMACs caps the dynamic FDB entries of the BD, the MACs the
+	// data plane and the kernel bridge learn: once it has that many, a frame
+	// from a new MAC is still forwarded, but the MAC is not learned, and
+	// frames to it are flooded. fdb_map is shared by every BD, so a cap
+	// keeps one BD from filling it for the others. 0 (the default) is no
+	// cap. Entries written by a route or an RPC are not counted.
+	MaxLearnedMACs uint32 `yaml:"max_learned_macs,omitempty"`
 }
 
 func bumModeValue(mode string) (uint8, error) {
@@ -156,6 +164,17 @@ func (c *L2Config) EffectiveBumMode(bdID uint16) uint8 {
 		break
 	}
 	return c.DefaultBumMode()
+}
+
+// FdbLearnCaps returns the learning cap of each BD that sets one.
+func (c *L2Config) FdbLearnCaps() map[uint16]uint32 {
+	out := map[uint16]uint32{}
+	for _, bd := range c.BridgeDomains {
+		if bd.MaxLearnedMACs > 0 {
+			out[bd.BdID] = bd.MaxLearnedMACs
+		}
+	}
+	return out
 }
 
 // ConfiguresXDP reports whether the configuration puts any bridge domain in
