@@ -12,6 +12,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/tetratelabs/wazero"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -108,7 +109,10 @@ func (m *Manager) compile(ctx context.Context, reg Registration) (wazero.Compila
 		return cache, lease, nil
 	case <-ctx.Done():
 		go func() {
-			<-done
+			if err := <-done; err != nil {
+				m.logger.Debug("the compile of a registration given up on failed",
+					zap.String("plugin", reg.Name), zap.Error(err))
+			}
 			_ = lease.release(context.Background())
 		}()
 		return nil, nil, fmt.Errorf("cplane: compile plugin %q: %w", reg.Name, ctx.Err())

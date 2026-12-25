@@ -1172,14 +1172,8 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		// not under registerMu: it waits for room in the queue of a plugin
 		// that may be slow, for as long as the rib takes to replay, and an
 		// Unregister, a Forget, another registration or Close would wait
-		// behind it. Reserved under m.mu before this registration's own
-		// reservation goes, so no stats read sees the plugin idle between,
-		// and in the worker until the replay has queued all it replays, so
-		// WaitIdle and WaitRestored after Register still cover it.
-		m.mu.Lock()
-		p.worker.reserve()
-		m.launchSnapshotLocked(p, p.worker.settle)
-		m.mu.Unlock()
+		// behind it.
+		m.launchRegistrationReplay(p)
 	} else {
 		m.publish(p, inst)
 	}
@@ -2151,6 +2145,33 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 	}()
 }
 
+// launchRegistrationReplay starts the replay of a registration on a
+// goroutine of its own. It begins here, before Register returns: from then
+// on live events are held behind the replay, as they were when Register
+// queued the whole replay itself, so none reaches the new plugin ahead of
+// the start of the replay that would clear it. It is reserved under m.mu
+// before the registration's own reservation goes, so no stats read sees the
+// plugin idle between, and in the worker until the replay has queued all it
+// replays, so WaitIdle and WaitRestored after Register still cover it.
+func (m *Manager) launchRegistrationReplay(p *plugin) {
+	m.mu.Lock()
+	p.pendingSnapshots++
+	m.mu.Unlock()
+	p.worker.reserve()
+	inst, epoch, begun := m.beginReplay(p)
+	go func() {
+		defer func() {
+			p.worker.settle()
+			m.mu.Lock()
+			p.pendingSnapshots--
+			m.mu.Unlock()
+		}()
+		if begun {
+			m.replay(p, inst, epoch)
+		}
+	}()
+}
+
 // repayInputRecoveryLocked transfers completed cleanup's replay request to
 // pending delivery atomically with stats. The caller holds m.mu.
 func (m *Manager) repayInputRecoveryLocked(p *plugin) {
@@ -2188,24 +2209,35 @@ const (
 // Delivery blocks rather than dropping, which is safe because this does
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
+	if inst, epoch, begun := m.beginReplay(p); begun {
+		m.replay(p, inst, epoch)
+	}
+}
+
+// beginReplay starts holding live events for a replay of p and reports the
+// instance and snapshot epoch it replays to. It reports false when no replay
+// is to run: p is replaced, dead or not yet holding its owner, another
+// replay runs (which owes this one), or the worker stopped while it waited
+// out a retry delay. Otherwise replay must follow, which ends the hold.
+func (m *Manager) beginReplay(p *plugin) (pluginInstance, uint64, bool) {
 	m.mu.Lock()
 	if current := m.plugins[p.name]; current != p || p.ops.generation() != genHolds {
 		m.mu.Unlock()
-		return
+		return nil, 0, false
 	}
 	if p.snapshotting {
 		// One is already running. Ask for another afterwards while holding
 		// m.mu so the finishing snapshot's repaySnapshotDebt cannot miss it.
 		p.worker.owe()
 		m.mu.Unlock()
-		return
+		return nil, 0, false
 	}
 	p.snapshotting = true
 	for {
 		if m.plugins[p.name] != p || p.isDead() {
 			p.snapshotting = false
 			m.mu.Unlock()
-			return
+			return nil, 0, false
 		}
 		delay := time.Until(p.snapshotRetryAt)
 		if delay <= 0 {
@@ -2220,7 +2252,7 @@ func (m *Manager) snapshot(p *plugin) {
 			m.mu.Lock()
 			p.snapshotting = false
 			m.mu.Unlock()
-			return
+			return nil, 0, false
 		}
 		m.mu.Lock()
 	}
@@ -2230,7 +2262,12 @@ func (m *Manager) snapshot(p *plugin) {
 	// an uninterrupted prefix rather than interleaved with updates that
 	// supersede parts of it.
 	p.ops.holdInputReplay()
-	epoch := p.worker.beginSnapshot()
+	return inst, p.worker.beginSnapshot(), true
+}
+
+// replay replays the rib to the instance a beginReplay began a replay for
+// and ends its hold.
+func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 	// Only worker callbacks touch replayOK. The publication barrier follows
 	// both the EOR and all held live events, so an incomplete drain cannot
 	// prune inherited state through an earlier EOR completion.
