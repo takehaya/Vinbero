@@ -312,8 +312,10 @@ func TestApplyMUP_T2ST_SameEntryWithDifferentBitsPastTEIDPrefix(t *testing.T) {
 }
 
 // An entry the restart sweep could not remove is left to the recovery
-// cleanup. A session that arrives once the cleanup can remove it does not
-// take it ahead of the lower RD that waited for it.
+// cleanup, which the tracked pass retries. A session that arrives once the
+// cleanup can remove it does not take it ahead of the lower RD that waited for
+// it: the arrival does not run the cleanup, and the pass gives the entry to
+// the lowest RD.
 func TestApplyMUP_T2ST_ArrivalDoesNotOvertakeWaitingLowerRD(t *testing.T) {
 	dp := newMUPOwnedUplinkFake()
 	src := netip.MustParseAddr("fd00:1:1::").As16()
@@ -327,6 +329,12 @@ func TestApplyMUP_T2ST_ArrivalDoesNotOvertakeWaitingLowerRD(t *testing.T) {
 	}
 	delete(dp.failUplinkDel, mupUplinkKey{0, "192.0.2.100", 0x100, 32})
 	d.Apply(dupT2ST("65100:10", false))
+	if got := dp.uplinkOwner("192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:9") {
+		t.Fatalf("uplink owner %q after the arrival, want the earlier run's 65100:9 until the tracked pass", got)
+	}
+	if err := d.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
 	if got := dp.uplinkOwner("192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:2") {
 		t.Fatalf("uplink owner %q, want the waiting 65100:2", got)
 	}

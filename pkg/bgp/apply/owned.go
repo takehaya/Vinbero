@@ -67,24 +67,51 @@ type mupRecoveryKey struct {
 	bits     uint8
 	owner    bpf.OwnerTag
 }
+
+// pending are the remnants still to remove, each with how its removal last
+// failed, and gates the recovery gates kept for them, each with how its
+// restore or release last failed: a cleanup that keeps failing the same way is
+// logged once per remnant or gate, and the inventory once while rescan holds.
 type mupStartupRecovery struct {
-	pending map[mupRecoveryKey]bool
-	gates   map[mupGateKey]bool
-	rescan  bool
+	pending   map[mupRecoveryKey]failureNote
+	gates     map[mupGateKey]failureNote
+	rescan    bool
+	inventory failureNote
 }
+
+func newMUPStartupRecovery(rescan bool) *mupStartupRecovery {
+	return &mupStartupRecovery{pending: map[mupRecoveryKey]failureNote{}, gates: map[mupGateKey]failureNote{}, rescan: rescan}
+}
+
 type mupOwnerInventory interface {
 	ListMupUplinkV4Owners() (map[bpf.MupUplinkV4Key]bpf.OwnerTag, error)
 	ListMupUplinkV6Owners() (map[bpf.MupUplinkV6Key]bpf.OwnerTag, error)
 }
 
 // A live instance move can leave the same kind of owned remnant as startup.
-// Protect it independently of the current session's gate reference.
+// Protect it independently of the current session's gate reference. The
+// caller has just failed to remove it, so it is not tried again here: its
+// gate is kept, and the removal is left to the tracked pass, which it asks
+// for. Trying every remnant at each one recorded would cost the whole cleanup
+// per remnant while removals fail (a restart sweep records one per entry).
 func (a *Applier) rememberMUPOwnedCleanup(key mupRecoveryKey) {
 	if a.mupRecovery == nil {
-		a.mupRecovery = &mupStartupRecovery{pending: map[mupRecoveryKey]bool{}, gates: map[mupGateKey]bool{}}
+		a.mupRecovery = newMUPStartupRecovery(false)
 	}
-	a.mupRecovery.pending[key] = true
-	a.retryMUPOwnedCleanup()
+	recovery := a.mupRecovery
+	if _, ok := recovery.pending[key]; !ok {
+		recovery.pending[key] = ""
+	}
+	dp := a.mupT2STDataPlane(key.endpoint, key.endpoint.String())
+	keep := map[mupGateKey]netip.Addr{{vrf: a.mupHeadendVRF(key.instance), prefix: dp.gatePrefix}: key.endpoint}
+	a.keepMUPRecoveryGates(recovery, keep, mupRecoveryGateOwner(a.localASN))
+	a.mupFailed()
+}
+
+// mupRecoveryGateOwner is the owner of the gate references the owned cleanup
+// keeps for its remnants.
+func mupRecoveryGateOwner(localASN uint32) bpf.OwnerTag {
+	return bpf.OwnerTag(string(bpf.OwnerBGPMUPGate(localASN)) + ":recovery")
 }
 
 // Reset built-in MUP entries before replay, leaving every foreign owner alone.
@@ -92,7 +119,7 @@ func (a *Applier) resetMUPOwned() {
 	if _, ok := a.mupUplink.(mupOwnerInventory); !ok {
 		return
 	}
-	a.mupRecovery = &mupStartupRecovery{pending: map[mupRecoveryKey]bool{}, gates: map[mupGateKey]bool{}, rescan: true}
+	a.mupRecovery = newMUPStartupRecovery(true)
 	a.retryMUPOwnedCleanup()
 }
 
@@ -100,27 +127,33 @@ func (a *Applier) scanMUPOwned() bool {
 	inventory := a.mupUplink.(mupOwnerInventory)
 	v4, err4 := inventory.ListMupUplinkV4Owners()
 	v6, err6 := inventory.ListMupUplinkV6Owners()
-	if err4 != nil || err6 != nil {
-		a.logger.Error("MUP owner inventory", zap.Error(errors.Join(err4, err6)))
+	if err := errors.Join(err4, err6); err != nil {
+		a.mupRecovery.inventory.log(a.logger, "MUP owner inventory", err)
 		return false
 	}
+	a.mupRecovery.inventory.clear()
 	prefix := string(bpf.OwnerBGPMUP(a.localASN, ""))
 	for k, o := range v4 {
 		if strings.HasPrefix(string(o), prefix) {
-			a.mupRecovery.pending[mupRecoveryKey{binary.BigEndian.Uint32(k.Instance[:]), netip.AddrFrom4(k.Endpoint), binary.BigEndian.Uint32(k.Teid[:]), uint8(k.Prefixlen - 64), o}] = true
+			a.mupRecovery.pending[mupRecoveryKey{binary.BigEndian.Uint32(k.Instance[:]), netip.AddrFrom4(k.Endpoint), binary.BigEndian.Uint32(k.Teid[:]), uint8(k.Prefixlen - 64), o}] = ""
 		}
 	}
 	for k, o := range v6 {
 		if strings.HasPrefix(string(o), prefix) {
-			a.mupRecovery.pending[mupRecoveryKey{binary.BigEndian.Uint32(k.Instance[:]), netip.AddrFrom16(k.Endpoint), binary.BigEndian.Uint32(k.Teid[:]), uint8(k.Prefixlen - 160), o}] = true
+			a.mupRecovery.pending[mupRecoveryKey{binary.BigEndian.Uint32(k.Instance[:]), netip.AddrFrom16(k.Endpoint), binary.BigEndian.Uint32(k.Teid[:]), uint8(k.Prefixlen - 160), o}] = ""
 		}
 	}
 	a.mupRecovery.rescan = false
 	return true
 }
 
-// RetryMUPOwnedCleanup can be called by host reconciliation even when all MUP
-// routes are delegated and no built-in route callback will arrive.
+// RetryMUPOwnedCleanup runs the owned cleanup now, and evaluates the uplink
+// sessions still being removed and those waiting for an entry it frees. The
+// tracked pass (ReconcileTracked) runs the same cleanup, and a cleanup that
+// fails asks for it, so nothing has to call this for the cleanup to finish:
+// the daemon does not call it per route or per plugin batch, where it would
+// cost the whole cleanup and a walk of every uplink session each time while
+// a removal keeps failing.
 func (a *Applier) RetryMUPOwnedCleanup() {
 	a.mupMu.Lock()
 	defer a.mupMu.Unlock()
@@ -159,7 +192,7 @@ func (a *Applier) retryMUPOwnedCleanup() {
 	}
 	if !recovery.rescan || a.scanMUPOwned() {
 		keep := a.sweepPendingMUPUplinks(recovery)
-		owner := bpf.OwnerTag(string(bpf.OwnerBGPMUPGate(a.localASN)) + ":recovery")
+		owner := mupRecoveryGateOwner(a.localASN)
 		a.keepMUPRecoveryGates(recovery, keep, owner)
 		a.releaseUnusedMUPRecoveryGates(recovery, keep, owner)
 	}
@@ -187,7 +220,7 @@ func (a *Applier) mupOwnedCleanupLeft() int {
 
 func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGateKey]netip.Addr {
 	keep := map[mupGateKey]netip.Addr{}
-	for k := range recovery.pending {
+	for k, note := range recovery.pending {
 		var err error
 		if k.endpoint.Is4() {
 			err = a.mupUplink.DeleteMupUplinkV4Owned(k.instance, k.endpoint.String(), k.teid, k.bits, k.owner)
@@ -197,7 +230,9 @@ func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGa
 		// An entry another owner holds is no remnant of ours any more, and
 		// removing it again cannot succeed (as in sweepRetainedMUPLocked).
 		if err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			a.logger.Error("MUP startup cleanup; retaining gate", zap.Error(err))
+			note.log(a.logger, "MUP startup cleanup; retaining gate", err,
+				zap.Uint32("instance", k.instance), zap.Stringer("endpoint", k.endpoint), zap.Uint32("teid", k.teid))
+			recovery.pending[k] = note
 			// The remnant forwards through the gate of its own instance's VRF.
 			dp := a.mupT2STDataPlane(k.endpoint, k.endpoint.String())
 			keep[mupGateKey{vrf: a.mupHeadendVRF(k.instance), prefix: dp.gatePrefix}] = k.endpoint
@@ -219,16 +254,20 @@ func (a *Applier) keepMUPRecoveryGates(recovery *mupStartupRecovery, keep map[mu
 			KeepGateReferences(headend.Family, uint32, string, uint8, bpf.OwnerTag, int) error
 		}); ok {
 			// Record the dependency even if restoring the physical map entry fails.
-			recovery.gates[gk] = true
+			if _, ok := recovery.gates[gk]; !ok {
+				recovery.gates[gk] = ""
+			}
 			err = shared.KeepGateReferences(af, gk.vrf, gk.prefix, dp.gateMode, owner, 1)
-		} else if !recovery.gates[gk] {
+		} else if _, kept := recovery.gates[gk]; !kept {
 			err = a.acquireMUPGate(gk.vrf, gk.prefix, dp.gateMode, bpf.OwnerBGPMUPGate(a.localASN), dp.createGate)
 			if err == nil {
-				recovery.gates[gk] = true
+				recovery.gates[gk] = ""
 			}
 		}
 		if err != nil {
-			a.logger.Error("restore MUP recovery gate", zap.Error(err))
+			a.logMUPRecoveryGate(recovery, gk, "restore MUP recovery gate", err)
+		} else if _, kept := recovery.gates[gk]; kept {
+			recovery.gates[gk] = "" // restored: its next failure is logged
 		}
 	}
 }
@@ -241,7 +280,7 @@ func (a *Applier) releaseUnusedMUPRecoveryGates(recovery *mupStartupRecovery, ke
 		af, mode := gateFamily(gk.prefix)
 		if shared, ok := a.headend.(sharedMUPGate); ok {
 			if err := shared.SetGateReferences(af, gk.vrf, gk.prefix, mode, owner, 0); err != nil {
-				a.logger.Error("release MUP recovery gate", zap.Error(err))
+				a.logMUPRecoveryGate(recovery, gk, "release MUP recovery gate", err)
 				continue
 			}
 		} else {
@@ -260,6 +299,18 @@ func (a *Applier) releaseUnusedMUPRecoveryGates(recovery *mupStartupRecovery, ke
 	}
 }
 
+// logMUPRecoveryGate logs a failed restore or release of a recovery gate once
+// while it keeps failing that way. Without a shared gate writer (the daemon
+// always has one) a gate whose first restore failed is not recorded, so
+// nothing keeps its note and it is logged each time.
+func (a *Applier) logMUPRecoveryGate(recovery *mupStartupRecovery, gk mupGateKey, msg string, err error) {
+	note := recovery.gates[gk]
+	note.log(a.logger, msg, err, zap.Uint32("vrf_id", gk.vrf), zap.String("gate", gk.prefix))
+	if _, ok := recovery.gates[gk]; ok {
+		recovery.gates[gk] = note
+	}
+}
+
 func (a *Applier) createMUPUplinkOwned(instance uint32, endpoint string, teid uint32, bits uint8, entry *bpf.HeadendEntry, owner bpf.OwnerTag) error {
 	ep, err := netip.ParseAddr(endpoint)
 	if err != nil {
@@ -272,7 +323,7 @@ func (a *Applier) createMUPUplinkOwned(instance uint32, endpoint string, teid ui
 			return fmt.Errorf("MUP startup inventory unavailable")
 		}
 		// Pending keys are map keys, whose TEID is masked to its prefix.
-		if r.pending[mupRecoveryKey{instance, ep, maskMUPTEID(teid, bits), bits, owner}] {
+		if _, pending := r.pending[mupRecoveryKey{instance, ep, maskMUPTEID(teid, bits), bits, owner}]; pending {
 			return fmt.Errorf("MUP startup cleanup pending for key")
 		}
 	}

@@ -119,6 +119,7 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 
 - applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment、sr_policy_map の SR Policy の entry) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。graceful restart の掃除で消せなかった前回の VPN の trigger と ECMP group の撤去も、ここでやり直します。
   - 同じ失敗を繰り返す書き込みや撤去は、entry (L3VPN の prefix、SR Policy、MUP のセッション、消せずに残った MUP の uplink) ごとに、error として 1 回だけ log に出します。最初に失敗したときと、エラーの内容が変わったとき、entry を一度書き込めた後に失敗したときに出します。その間の再試行では debug として出し、失敗が残った再試行ごとに、まだ失敗している書き込みの数を 1 行出します。
+  - この daemon が持つ MUP の uplink のうち消せなかったもの (前回の起動が残したものや、別の VRF に移ったセッションが残したもの) は、この処理と、VRF の binding を変えたときに消し直します。MUP の経路を受け取るたびや、control-plane plugin の batch ごとには消し直しません。
 - IPv6 unicast の prefix は、kernel への書き込みか撤去に失敗すると書き直し待ちになり、unicast の kernel の経路だけを書き直す処理で書き直します。kernel にまだ経路が無い prefix の最初の書き込みも、claim していた plugin が経路を手放した後の書き込みも同じです。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちは、書き込みか撤去が成功するまで続きます。
   - 経路を書き込めない間も、kernel に前の経路があれば消しません。gobgp は変わらない経路を送り直さないので、消すと、広告されている prefix の経路が無いままになりえます。graceful restart で前回の起動が残した経路も、受け直した prefix のものは書き込めるまで残します。
   - 再試行の回数、間隔、止まった後の 5 分は、ほかの family と別に数えます。next hop に届かない経路は peer が広告している限り失敗し続けうるので、一緒に数えると、L3VPN、MUP、EVPN の再試行まで止まったままになるためです。binding の変更や locator の登録では、unicast の経路を書き直しません。

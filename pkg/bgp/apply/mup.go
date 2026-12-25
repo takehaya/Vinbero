@@ -278,7 +278,9 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, 
 	defer a.mupMu.Unlock()
 	defer a.flushTrackedFailure(&a.mupWriteFailed)
 	defer a.settleMUPSlotsLocked()
-	a.retryMUPOwnedCleanup()
+	// The owned cleanup is not retried here: what it could not do asked for
+	// the tracked pass, which retries it, and a route whose entry it still
+	// holds fails and asks for that pass too.
 	if !withdraw && r.Type == bgp.MUPRouteTypeT1ST && r.TEID == 0 {
 		// The MUP draft makes a T1ST with TEID 0 malformed and asks to treat
 		// it as a withdraw (RFC 7606).
