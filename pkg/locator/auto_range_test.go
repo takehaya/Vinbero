@@ -1,7 +1,9 @@
 package locator
 
 import (
+	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -245,5 +247,28 @@ func TestManager_WarnsGIBFunctionOfRestoredReservation(t *testing.T) {
 	}
 	if got := warnings(logs, "below the LIB band"); len(got) != 1 || got[0].ContextMap()["function"] != "0x20" {
 		t.Fatalf("warnings for a restored reservation: %v", got)
+	}
+}
+
+// An exhausted automatic range names the settings that widen it.
+func TestManager_ExhaustedRangeNamesTheSetting(t *testing.T) {
+	m := NewManager()
+	u := usidLocator("U", "fc00:0:b002::/48", 0xe000, 0xe001)
+	if err := m.Add(&u); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	for range 2 {
+		if _, _, err := m.AllocateSID("U", nil); err != nil {
+			t.Fatalf("auto: %v", err)
+		}
+	}
+	_, _, err := m.AllocateSID("U", nil)
+	if !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("third allocation: %v, want ErrPoolExhausted", err)
+	}
+	for _, want := range []string{`"U"`, "0xe000-0xe001", "function_auto_start", "function_auto_end"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %s", err, want)
+		}
 	}
 }

@@ -404,6 +404,10 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip
 	}()
 	for {
 		fn, err := e.alloc.Allocate(nil)
+		if errors.Is(err, ErrPoolExhausted) {
+			return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no free function in its automatic range %#x-%#x; widen function_auto_start / function_auto_end (bgp.locators[] in the config, or the locator's create request)",
+				err, locatorName, e.loc.FunctionAutoStart, e.loc.FunctionAutoEnd)
+		}
 		if err != nil {
 			return netip.Addr{}, Binding{}, err
 		}
