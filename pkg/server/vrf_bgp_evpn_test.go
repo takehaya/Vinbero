@@ -38,7 +38,7 @@ func TestVrfBgpBindAgainEnablesEVPNAfterAFailedEnable(t *testing.T) {
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
 	coord := newEvpnCoordForTest(hook, mgr)
-	s := NewVrfBgpServer(mgr, nil, coord, nil, nil, nil)
+	s := NewVrfBgpServer(mgr, nil, coord, nil, nil)
 	req := evpnBindRequest("evi", "65000:100", "LOC1")
 	restored, err := protoToBinding(req.Msg.GetBindings()[0])
 	if err != nil {
@@ -81,7 +81,7 @@ func TestVrfBgpBindRefusesAnEVPNChangeTheExporterRefuses(t *testing.T) {
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
-	s := NewVrfBgpServer(mgr, nil, newEvpnCoordForTest(hook, mgr), nil, nil, nil)
+	s := NewVrfBgpServer(mgr, nil, newEvpnCoordForTest(hook, mgr), nil, nil)
 	if resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:100", "LOC1")); err != nil || len(resp.Msg.GetErrors()) != 0 {
 		t.Fatalf("VrfBgpBind: %v %v", err, resp.Msg.GetErrors())
 	}
@@ -110,7 +110,7 @@ func TestVrfBgpBindRefusesANewEVPNBindingTheExporterRefuses(t *testing.T) {
 	mgr := newEvpnTestMgr(t, map[string]vrf.Bridge{
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
-	s := NewVrfBgpServer(mgr, nil, newEvpnCoordForTest(hook, mgr), nil, nil, nil)
+	s := NewVrfBgpServer(mgr, nil, newEvpnCoordForTest(hook, mgr), nil, nil)
 	resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:100", "LOCX"))
 	if err != nil {
 		t.Fatalf("VrfBgpBind: %v", err)
@@ -132,7 +132,7 @@ func TestVrfBgpBindRefusesANewEVPNBindingTheExporterRefuses(t *testing.T) {
 func TestVrfBgpBindWithoutAFacetDoesNotReachTheExporter(t *testing.T) {
 	hook := &fakeEvpnBridge{refuse: refuseLocator("LOCX")}
 	mgr := newEvpnTestMgr(t, nil)
-	s := NewVrfBgpServer(mgr, nil, newEvpnCoordForTest(hook, mgr), nil, nil, nil)
+	s := NewVrfBgpServer(mgr, nil, newEvpnCoordForTest(hook, mgr), nil, nil)
 	resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:100", "LOCX"))
 	if err != nil || len(resp.Msg.GetErrors()) != 0 {
 		t.Fatalf("VrfBgpBind: %v %v", err, resp.Msg.GetErrors())
@@ -154,7 +154,7 @@ func newEvpnPersistServer(t *testing.T) (*VrfBgpServer, *vrfbgp.Manager, *fakeBi
 	store := &fakeBindingStore{}
 	mgr.SetStore(store)
 	exp := &fakeVrfExporter{}
-	s := NewVrfBgpServer(mgr, exp, newEvpnCoordForTest(hook, mgr), nil, nil, nil)
+	s := NewVrfBgpServer(mgr, exp, newEvpnCoordForTest(hook, mgr), nil, nil)
 	if resp, err := s.VrfBgpBind(context.Background(), evpnBindRequest("evi", "65000:100", "LOC1")); err != nil || len(resp.Msg.GetErrors()) != 0 {
 		t.Fatalf("VrfBgpBind: %v %v", err, resp.Msg.GetErrors())
 	}

@@ -21,9 +21,10 @@ var linkSweepInterval = time.Minute
 // pod veth deleted without a detach does not linger. The headend_l2 entries
 // of a deleted interface go with it: they are keyed by an ifindex nothing
 // can name any more, so no RPC could remove them, and their saved circuits
-// with them. A rename or a new hardware address of an interface with saved
-// circuits is recorded, so the next start still restores them. It watches the network
-// namespace of the calling thread. A subscription that ends (e.g. a
+// with them, and so do the static FDB entries the RPC wrote on its ifindex,
+// which learning would never replace. A rename or a new hardware address of
+// an interface with saved circuits is recorded, so the next start still
+// restores them. It watches the network namespace of the calling thread. A subscription that ends (e.g. a
 // receive buffer overflow) is opened again after a wait that grows with each
 // failed attempt (netlinksub), and every (re)subscription starts with a
 // sweep over the current interfaces, so a deletion missed in between is
@@ -129,8 +130,9 @@ func (v *Vinbero) watchOnce(h linkLookup, updates <-chan netlink.LinkUpdate, sub
 }
 
 // handleLinkUpdate acts on one link update of the subscription: it follows
-// a rename or a new hardware address, and forgets the attachment and the
-// headend_l2 entries of an interface whose deletion it confirms.
+// a rename or a new hardware address, and forgets the attachment, the
+// headend_l2 entries and the static FDB entries of an interface whose
+// deletion it confirms.
 func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 	if u.Family == unix.AF_BRIDGE {
 		// A port leaving a bridge also sends RTM_DELLINK (family
@@ -161,7 +163,8 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 	}
 	attached := v.hasAttachment(name, ifindex)
 	hasL2 := v.hasHeadendL2(uint32(ifindex))
-	if !attached && !hasL2 {
+	hasFdb := v.mapOps != nil && v.mapOps.MayHaveStaticFdbOif(uint32(ifindex))
+	if !attached && !hasL2 && !hasFdb {
 		return
 	}
 	if attached {
@@ -173,12 +176,20 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		}
 		v.linkDeleted(name, ifindex)
 	}
+	if !hasL2 && !hasFdb {
+		return
+	}
+	// A new interface can already hold the ifindex; check it before
+	// touching its entries.
+	if _, err := h.LinkByIndex(ifindex); !errors.As(err, &netlink.LinkNotFoundError{}) {
+		return
+	}
+	match := func(i uint32) bool { return i == uint32(ifindex) }
 	if hasL2 {
-		// A new interface can already hold the ifindex; check it before
-		// touching its entries.
-		if _, err := h.LinkByIndex(ifindex); errors.As(err, &netlink.LinkNotFoundError{}) {
-			v.deleteHeadendL2(func(i uint32) bool { return i == uint32(ifindex) })
-		}
+		v.deleteHeadendL2(match)
+	}
+	if hasFdb {
+		v.deleteStaticFdb(match)
 	}
 }
 
@@ -204,8 +215,8 @@ func (v *Vinbero) hasHeadendL2(ifindex uint32) bool {
 	}
 }
 
-// sweepLinks compares the attachments and headend_l2 entries with the
-// interfaces that exist, which catches a deletion the subscription missed and
+// sweepLinks compares the attachments, headend_l2 entries and static FDB
+// entries with the interfaces that exist, which catches a deletion the subscription missed and
 // retries a removal that failed.
 func (v *Vinbero) sweepLinks(h linkLookup) {
 	present, err := linkIndexes(h.LinkList())
@@ -215,6 +226,9 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 	}
 	v.pruneDevices(present)
 	v.pruneHeadendL2(h, present)
+	if v.mapOps != nil {
+		v.deleteStaticFdb(goneIfindex(h, present))
+	}
 	v.sweepBumCopyDev(h)
 	v.recheckAllRxVlan()
 }
@@ -238,17 +252,43 @@ func (v *Vinbero) linkDeleted(name string, ifindex int) {
 // present may predate an interface created since, so an ifindex missing from
 // it is confirmed gone before its entries are removed.
 func (v *Vinbero) pruneHeadendL2(h linkLookup, present map[string]int) {
-	live := make(map[uint32]struct{}, len(present))
+	v.deleteHeadendL2(goneIfindex(h, present))
+}
+
+// goneIfindex selects the ifindexes of no interface: those missing from
+// present (name to ifindex) that a lookup confirms gone. Each is looked up
+// once.
+func goneIfindex(h linkLookup, present map[string]int) func(uint32) bool {
+	live := make(map[uint32]bool, len(present))
 	for _, ifindex := range present {
-		live[uint32(ifindex)] = struct{}{}
+		live[uint32(ifindex)] = true
 	}
-	v.deleteHeadendL2(func(i uint32) bool {
-		if _, ok := live[i]; ok || i == 0 {
+	return func(i uint32) bool {
+		if i == 0 {
 			return false
 		}
+		if alive, ok := live[i]; ok {
+			return !alive
+		}
 		_, err := h.LinkByIndex(int(i))
-		return errors.As(err, &netlink.LinkNotFoundError{})
-	})
+		gone := errors.As(err, &netlink.LinkNotFoundError{})
+		live[i] = !gone
+		return gone
+	}
+}
+
+// deleteStaticFdb removes the static FDB entries on the interfaces gone
+// selects, so learning can take their MACs on a port that exists, and logs
+// each one.
+func (v *Vinbero) deleteStaticFdb(gone func(oif uint32) bool) {
+	removed, err := v.mapOps.DeleteStaticFdbWhere(gone)
+	if err != nil {
+		v.logger.Warn("device watch: remove static FDB entries of a deleted interface", zap.Error(err))
+	}
+	for _, r := range removed {
+		v.logger.Info("Removed a static FDB entry of a deleted interface",
+			zap.Uint16("bd_id", r.BDID), zap.Stringer("mac", r.MAC), zap.Uint32("oif", r.Oif))
+	}
 }
 
 func (v *Vinbero) deleteHeadendL2(match func(ifindex uint32) bool) {

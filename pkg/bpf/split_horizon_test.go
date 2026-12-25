@@ -7,6 +7,29 @@ import (
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
+// floodNoBridge stands for a frame that passed the filters and reached the
+// flood. The SIDs of these tests have no bridge and their BD no port map,
+// so the flood drops it as L2_NO_FLOOD_DROP.
+const floodNoBridge = ^uint32(0)
+
+// checkFloodOrAction runs pkt and checks its action, or, for want
+// floodNoBridge, that it was dropped at the flood and not by a filter.
+func checkFloodOrAction(t *testing.T, h *xdpTestHelper, pkt []byte, want uint32) {
+	t.Helper()
+	delta := statDelta(t, h)
+	ret, _ := h.run(pkt)
+	flooded := delta("L2_NO_FLOOD_DROP") == 1
+	if want == floodNoBridge {
+		if ret != XDP_DROP || !flooded {
+			t.Errorf("action %d (flooded %v), want the flood's XDP_DROP", ret, flooded)
+		}
+		return
+	}
+	if ret != want || flooded {
+		t.Errorf("action %d (flooded %v), want %d before the flood", ret, flooded, want)
+	}
+}
+
 // TestXDPProgEndDT2MSplitHorizonRX verifies that End.DT2M drops a BUM frame
 // whose outer source IPv6 belongs to a peer sharing the ES of the BD's
 // local port. Control: same packet with a peer in ESI_B (not local-attached)
@@ -23,8 +46,8 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 		expectAction uint32
 	}{
 		{"same ES as local → drop", esiA, esiA, XDP_DROP},
-		{"different ES → forward (PASS: no bridge)", esiB, esiA, XDP_PASS},
-		{"peer single-homing (zero ESI) → forward", [ESILen]byte{}, esiA, XDP_PASS},
+		{"different ES → forward", esiB, esiA, floodNoBridge},
+		{"peer single-homing (zero ESI) → forward", [ESILen]byte{}, esiA, floodNoBridge},
 		// As before the per-port verdicts: without a port on a segment, the
 		// reverse entry decides for the whole BD.
 		{"no port of the BD on a segment → drop", esiA, [ESILen]byte{}, XDP_DROP},
@@ -35,7 +58,7 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newXDPTestHelper(t)
+			h := newXDPTestHelperWithStats(t)
 			triggerSID := "fd00:1:100::10/128"
 			bdID := uint16(100)
 
@@ -78,10 +101,7 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 				t.Fatalf("buildL2EncapsulatedPacket: %v", err)
 			}
 
-			ret, _ := h.run(pkt)
-			if ret != tc.expectAction {
-				t.Errorf("expected action %d, got %d", tc.expectAction, ret)
-			}
+			checkFloodOrAction(t, h, pkt, tc.expectAction)
 		})
 	}
 }
@@ -106,8 +126,8 @@ func TestXDPProgEndDT2MNonDFDrop(t *testing.T) {
 		dfPE         [16]byte // all-zero = unset
 		expectAction uint32
 	}{
-		{"DF unset → forward (fail-open)", [16]byte{}, XDP_PASS},
-		{"this PE is DF → forward", localPE, XDP_PASS},
+		{"DF unset → forward (fail-open)", [16]byte{}, floodNoBridge},
+		{"this PE is DF → forward", localPE, floodNoBridge},
 		{"this PE is non-DF → drop", otherPE, XDP_DROP},
 	}
 
@@ -155,10 +175,7 @@ func TestXDPProgEndDT2MNonDFDrop(t *testing.T) {
 				t.Fatalf("buildL2EncapsulatedPacket: %v", err)
 			}
 
-			ret, _ := h.run(pkt)
-			if ret != tc.expectAction {
-				t.Errorf("expected action %d, got %d", tc.expectAction, ret)
-			}
+			checkFloodOrAction(t, h, pkt, tc.expectAction)
 		})
 	}
 }

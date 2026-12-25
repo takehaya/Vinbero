@@ -172,3 +172,40 @@ func (m *MapOperations) deleteBdEsPorts(bdKey uint32) error {
 	}
 	return nil
 }
+
+// EsiCircuit is an L2 headend circuit on an Ethernet Segment.
+type EsiCircuit struct {
+	Ifindex uint32
+	VlanID  uint16
+	BdID    uint16
+}
+
+// HeadendL2OnEsi returns the L2 headend circuits whose ESI is esi. It walks
+// headend_l2_ext_map, which holds only the circuits on a segment (at most
+// 1024), and is meant for operator calls such as es delete.
+func (m *MapOperations) HeadendL2OnEsi(esi [ESILen]byte) ([]EsiCircuit, error) {
+	var (
+		key HeadendL2Key
+		ext BpfHeadendL2ExtVal
+		out []EsiCircuit
+	)
+	iter := m.objs.HeadendL2ExtMap.Iterate()
+	for iter.Next(&key, &ext) {
+		if ext.Esi != esi {
+			continue
+		}
+		c := EsiCircuit{Ifindex: key.Ifindex, VlanID: key.VlanId}
+		var entry HeadendEntry
+		k := key
+		if err := m.objs.HeadendL2Map.Lookup(&k, &entry); err == nil {
+			c.BdID = entry.BdId
+		} else if !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil, fmt.Errorf("read headend_l2 entry of ifindex %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+		}
+		out = append(out, c)
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("scan headend_l2 ESIs: %w", err)
+	}
+	return out, nil
+}

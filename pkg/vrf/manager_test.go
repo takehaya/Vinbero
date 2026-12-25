@@ -383,7 +383,7 @@ func TestManager_MovedPortLeavesOldFacet(t *testing.T) {
 	check("member add", []string{"eth1"}, []string{"eth2"})
 
 	set(nil, []string{"eth2", "eth1"})
-	ops.fakeBridgeOps.createErr = errors.New("persist state: no space left on device")
+	ops.fakeBridgeOps.persistErr = errors.New("persist state: no space left on device")
 	if err := attach(); err == nil {
 		t.Fatal("a failing attach: want an error")
 	}
@@ -1334,6 +1334,9 @@ type fakeBridgeOps struct {
 	memberOps []string
 	// members is the record RecordedMembers reports, by bridge.
 	members map[string][]string
+	// persistErr makes CreateBridge make and record the bridge but fail
+	// to save the record.
+	persistErr error
 }
 
 func (f *fakeBridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) {
@@ -1350,7 +1353,7 @@ func (f *fakeBridgeOps) CreateBridge(name string, bdID uint16, members []string,
 	}
 	f.owners[name] = ownerVRF
 	recordMembers(&f.members, name, members...)
-	return f.ifindexes[name], nil
+	return f.ifindexes[name], f.persistErr
 }
 
 func (f *fakeBridgeOps) DeleteBridge(name string) error {
@@ -1813,5 +1816,32 @@ func TestManager_KeepL3mdevRuleForIRBOnlyL3VRFs(t *testing.T) {
 	}
 	if len(k.need) != 0 || len(k.optedOut) != 0 || len(k.tables) != 0 {
 		t.Fatalf("after full detach: need=%v optedOut=%v tables=%v; want all empty", k.need, k.optedOut, k.tables)
+	}
+}
+
+// A bridge that is in place and recorded but whose record could not be
+// saved gets its facet, and the VRF comes back with the error: without the
+// facet a detach answered "no bridge facet" and the VRF delete let a VRF go
+// that the bridge's record brought back on the next start.
+func TestAttachBridge_UnsavedRecordAttachesTheFacet(t *testing.T) {
+	m := NewManager()
+	ops := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 42}, persistErr: errors.New("disk full")}
+	v, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100, Members: []string{"eth1"}}, ops)
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("AttachBridge = %v, want the save error", err)
+	}
+	if v.Bridge == nil || v.Bridge.Ifindex != 42 || !slices.Equal(v.Bridge.Members, []string{"eth1"}) {
+		t.Fatalf("returned VRF = %+v, want the facet at ifindex 42 with its members", v)
+	}
+	if got, ok := m.Get("evi-100"); !ok || got.Bridge == nil || got.Bridge.Ifindex != 42 {
+		t.Fatalf("stored VRF = %+v, want the facet", got)
+	}
+	// A bridge that was not made attaches nothing.
+	ops.createErr = errors.New("netlink boom")
+	if v, err := m.AttachBridge("evi-200", Bridge{Name: "br200", BdID: 200}, ops); err == nil || v.Bridge != nil {
+		t.Fatalf("failed create = %+v, %v; want no facet and the error", v, err)
+	}
+	if _, ok := m.Get("evi-200"); ok {
+		t.Fatal("a failed create left a VRF")
 	}
 }

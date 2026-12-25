@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-3 台の Vinbero PE が SRv6 EVPN L2VPN (ELAN) を構成し、そのうち 1 つの customer を multi-home する [containerlab](https://containerlab.dev/) シナリオ。`ce-mh` は共有 Ethernet Segment (ES-1) を通じて `pe1` と `pe2` の両方に接続し、`pe3` は single-home の `ce-remote` を収容する remote PE となる。`pe1` と `pe2` はこの segment を ES-Import route target 付きの BGP EVPN RT4 (Ethernet Segment route, AFI 25 / SAFI 70) として広告し、各 PE が独立に RFC 8584 の default DF election を実行して 1 つの Designated Forwarder で合意する。split-horizon と組み合わせて、BUM トラフィックが multi-home された CE へ 2 回以上届くことと転送ループを防ぐ。コントローラも FRR もなく、BGP EVPN だけで multi-homing を実現する。
+3 台の Vinbero PE が SRv6 EVPN L2VPN (ELAN) を構成し、そのうち 1 つの customer を multi-home する [containerlab](https://containerlab.dev/) シナリオ。`ce-mh` は共有 Ethernet Segment (ES-1) を通じて `pe1` と `pe2` の両方に接続し、`pe3` は single-home の `ce-remote` を収容する remote PE となる。`pe1` と `pe2` はこの segment を ES-Import route target 付きの BGP EVPN RT4 (Ethernet Segment route, AFI 25 / SAFI 70) として広告し、各 PE が独立に DF election (segment で最小の PE のアドレスを選ぶ。[srv6_bgp.md](../../../../docs/design/ja/srv6_bgp.md#multi-homing-rt4--df-election--split-horizon) を参照) を実行して 1 つの Designated Forwarder で合意する。split-horizon と組み合わせて、BUM トラフィックが multi-home された CE へ 2 回以上届くことと転送ループを防ぐ。コントローラも FRR もなく、BGP EVPN だけで multi-homing を実現する。
 
 ## トポロジ
 
@@ -27,7 +27,7 @@ graph LR
 
 ## 何を確認するか
 
-1. BGP EVPN による ES membership と DF election。`pe1` と `pe2` はそれぞれ ES-1 を ES-Import RT `00:00:00:00:00:01` と自分の encap source を next hop に持つ RT4 として広告する。各 PE は受信した RT4 と自分の local source から候補集合 {`fd00:100::`, `fd00:200::`} を集め、RFC 8584 の ordinal election (`ETag mod N`、ELAN は ETag 0 なので最小の source) を実行する。両 PE が独立に `fd00:100::` (pe1) を DF に選出し、election は決定的で PE 間で一致する。
+1. BGP EVPN による ES membership と DF election。`pe1` と `pe2` はそれぞれ ES-1 を ES-Import RT `00:00:00:00:00:01` と自分の encap source を next hop に持つ RT4 として広告する。各 PE は受信した RT4 と自分の local source から候補集合 {`fd00:100::`, `fd00:200::`} を集め、最小の source を DF に選ぶ。両 PE が独立に `fd00:100::` (pe1) を DF に選出し、election は決定的で PE 間で一致する。
 2. RT2 による MAC 交換。`pe3` は `ce-mh` の MAC を、`pe1` と `pe2` は `ce-remote` の MAC を RT2 で学習する (相手の End.DT2U SID へ向かう `fdb_map` の remote エントリ)。
 3. データプレーンの双方向通信。`ce-mh` と `ce-remote` が SRv6 コアをまたいで stretched L2 domain 越しに ping できる。
 4. BUM の単一配送。`pe3` から `pe1` と `pe2` の両 End.DT2M へ flood された BUM フレームが multi-home された `ce-mh` にちょうど 1 回だけ届く。DF (`pe1`) が転送し、non-DF (`pe2`) は `es_rx_verdict` で drop する。さらに split-horizon が、一方の PE が他方の BUM を共有 CE へ再 flood するのを防ぐ。このため `ce-remote` は重複した (`DUP!`) 応答を受け取らない。DF election は `pe1`–`pe2` の session だけで決まるが、`pe3` は `pe1` の RT3 を受け取るまで BUM を non-DF にしか flood しない。そのため probe の前に、各 PE の flood 先に残り 2 台の End.DT2M SID が揃うまで待つ。
@@ -36,7 +36,7 @@ graph LR
 
 ## スコープ
 
-RT1 (Ethernet A-D: aliasing + mass withdraw) と RT4 (Ethernet Segment)、RFC 8584 DF election、Local-Bias / static-DF の split-horizon を、[evpn-2site](../evpn-2site/) の RT2 (ユニキャスト) + RT3 (Inclusive Multicast / BUM flood) コアの上に重ねる。redundancy は aliasing に必要な `ALL_ACTIVE` とし、BUM は引き続き DF で gate する。customer host は flood 越しに ARP を動的解決する。各 PE は自分の customer MAC と flood 宛先を、multi-home する PE はさらに Ethernet Segment と両 A-D 形式を、起動時に明示的に広告する。
+RT1 (Ethernet A-D: aliasing + mass withdraw) と RT4 (Ethernet Segment)、DF election、Local-Bias / static-DF の split-horizon を、[evpn-2site](../evpn-2site/) の RT2 (ユニキャスト) + RT3 (Inclusive Multicast / BUM flood) コアの上に重ねる。redundancy は aliasing に必要な `ALL_ACTIVE` とし、BUM は引き続き DF で gate する。customer host は flood 越しに ARP を動的解決する。各 PE は自分の customer MAC と flood 宛先を、multi-home する PE はさらに Ethernet Segment と両 A-D 形式を、起動時に明示的に広告する。
 
 ## 実行
 
