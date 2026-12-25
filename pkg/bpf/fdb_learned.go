@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"errors"
+	"fmt"
 	"net"
 
 	"github.com/cilium/ebpf"
@@ -107,4 +108,71 @@ func (m *MapOperations) DeleteLearnedRemoteFdb(bdID uint16, mac net.HardwareAddr
 		return false, err
 	}
 	return true, nil
+}
+
+// FlushLearnedLocalFdb removes the unowned dynamic local entries of bdID
+// learned on a port onPort accepts (nil: any port), and returns their MACs.
+// Owned, static and remote entries stay: they belong to a control-plane
+// writer or to the bridge domain's peers, not to its ports. A bridge domain
+// whose bridge is detached calls it with the bridge's ports, because
+// nothing else would remove what they learned once nothing watches that
+// bridge. It walks fdb_map once, as ListLocalDynamicFdb does: the map has no
+// index by bridge domain.
+func (m *MapOperations) FlushLearnedLocalFdb(bdID uint16, onPort func(oif uint32) bool) ([]net.HardwareAddr, error) {
+	if bdID == 0 {
+		return nil, errors.New("FDB flush requires a bridge domain")
+	}
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	var (
+		key   FdbKey
+		entry FdbEntry
+		keys  []FdbKey
+	)
+	iter := m.objs.FdbMap.Iterate()
+	for iter.Next(&key, &entry) {
+		if key.BdId == bdID && isLearnedLocal(&entry) && (onPort == nil || onPort(entry.Oif)) {
+			keys = append(keys, key)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("scan fdb map: %w", err)
+	}
+	var flushed []net.HardwareAddr
+	for i := range keys {
+		gone, err := m.deleteLearnedLocalLocked(&keys[i], onPort)
+		if err != nil {
+			return flushed, err
+		}
+		if gone {
+			flushed = append(flushed, net.HardwareAddr(append([]byte(nil), keys[i].Mac[:]...)))
+		}
+	}
+	return flushed, nil
+}
+
+// isLearnedLocal reports whether e is a dynamic entry learned on a local
+// port.
+func isLearnedLocal(e *FdbEntry) bool {
+	return e.IsRemote == 0 && e.IsStatic == 0 && e.Oif != 0
+}
+
+// deleteLearnedLocalLocked deletes the entry k if it is still an unowned
+// dynamic local entry on a port onPort accepts, and reports whether it did.
+// The caller holds controlLifecycle.
+func (m *MapOperations) deleteLearnedLocalLocked(k *FdbKey, onPort func(oif uint32) bool) (bool, error) {
+	if _, owned, err := m.fdbOwners.Lookup(k); err != nil || owned {
+		return false, err
+	}
+	var current FdbEntry
+	if err := m.objs.FdbMap.Lookup(k, &current); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !isLearnedLocal(&current) || onPort != nil && !onPort(current.Oif) {
+		return false, nil
+	}
+	return deleteMapKeyExisted(m.objs.FdbMap, k)
 }

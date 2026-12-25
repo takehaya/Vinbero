@@ -298,10 +298,14 @@ func (f *fakeServerBridgeOps) RemoveBridgeMember(bridge, member string) error {
 	return nil
 }
 
-// fakeFdbRegistrar records register/unregister into the shared event log.
+// fakeFdbRegistrar records register/unregister/forget into the shared event
+// log. forgetErr fails ForgetBridgeDomain; forgotPorts is the port filter
+// the last ForgetBridgeDomain got.
 type fakeFdbRegistrar struct {
-	events *[]string
-	byBd   map[uint16]int // bd -> last registered ifindex
+	events      *[]string
+	byBd        map[uint16]int // bd -> last registered ifindex
+	forgetErr   error
+	forgotPorts func(oif uint32) bool
 }
 
 func (f *fakeFdbRegistrar) RegisterBridge(ifindex int, bdID uint16) {
@@ -314,6 +318,12 @@ func (f *fakeFdbRegistrar) RegisterBridge(ifindex int, bdID uint16) {
 
 func (f *fakeFdbRegistrar) UnregisterBridge(ifindex int) {
 	*f.events = append(*f.events, fmt.Sprintf("unregister:%d", ifindex))
+}
+
+func (f *fakeFdbRegistrar) ForgetBridgeDomain(bdID uint16, onPort func(oif uint32) bool) error {
+	*f.events = append(*f.events, fmt.Sprintf("forget:%d", bdID))
+	f.forgotPorts = onPort
+	return f.forgetErr
 }
 
 func newTestVrfServer() (*VrfServer, *fakeProgrammer) {
@@ -1227,27 +1237,30 @@ func TestVrfServer_BridgeDetach(t *testing.T) {
 		t.Fatal("failed delete cleared the facet")
 	}
 	for _, e := range *events {
-		if e == "unregister:42" {
-			t.Fatal("failed delete unregistered the FDB watcher")
+		if e == "unregister:42" || e == "forget:100" {
+			t.Fatalf("failed delete touched the FDB watcher: %s", e)
 		}
 	}
 	bridges.deleteErr = nil
 
-	// 3. Success: delete precedes unregister; EVPN disabled; facet gone.
+	// 3. Success: delete precedes unregister, which precedes the removal of
+	// the bridge domain's learned MACs; EVPN disabled; facet gone.
 	if err := detach(); err != nil {
 		t.Fatalf("detach: %v", err)
 	}
-	delIdx, unregIdx := -1, -1
+	delIdx, unregIdx, forgetIdx := -1, -1, -1
 	for i, e := range *events {
 		switch e {
 		case "delete:br100":
 			delIdx = i
 		case "unregister:42":
 			unregIdx = i
+		case "forget:100":
+			forgetIdx = i
 		}
 	}
-	if delIdx == -1 || unregIdx == -1 || delIdx > unregIdx {
-		t.Errorf("ordering events = %v, want delete before unregister", *events)
+	if delIdx == -1 || unregIdx == -1 || forgetIdx == -1 || delIdx > unregIdx || unregIdx > forgetIdx {
+		t.Errorf("ordering events = %v, want delete, unregister, forget:100", *events)
 	}
 	if len(hook.disabled) != 1 || hook.disabled[0] != 100 {
 		t.Errorf("EVPN disabled = %v, want [100]", hook.disabled)
@@ -1262,6 +1275,77 @@ func TestVrfServer_BridgeDetach(t *testing.T) {
 	}
 	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "ghost"})); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Errorf("unknown vrf: code = %v, want NotFound", connect.CodeOf(err))
+	}
+}
+
+// A detach whose removal of the learned MACs fails still completes, and
+// says how to remove them: retrying it would find no bridge facet.
+func TestVrfServer_BridgeDetachReportsUnflushedMACs(t *testing.T) {
+	hook := &fakeEvpnBridge{}
+	s, _, fdb, _, _ := newTestVrfServerBridge(hook)
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	fdb.forgetErr = errors.New("scan fdb map: boom")
+	_, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"}))
+	if connect.CodeOf(err) != connect.CodeInternal || !strings.Contains(err.Error(), "fdb flush --yes --keep-static --bd-id 100") {
+		t.Fatalf("detach with a failed flush: %v, want Internal naming the fdb flush", err)
+	}
+	if v, _ := s.mgr.Get("evi-100"); v.Bridge != nil {
+		t.Error("the facet stayed after a detach whose flush failed")
+	}
+	if len(hook.disabled) != 1 || hook.disabled[0] != 100 {
+		t.Errorf("EVPN disabled = %v, want [100]", hook.disabled)
+	}
+}
+
+// The flush of a detach covers the bridge itself, whose own address the
+// watcher syncs on it, its ports as they were before its deletion, and the
+// parent of a VLAN subinterface port, which XDP learns that subinterface's
+// frames on. Another port of the bridge domain, such as
+// an L2 circuit that is no bridge port, keeps its MACs. Without the
+// interfaces, the flush covers every port.
+func TestVrfServer_BridgeDetachFlushesTheBridgesPorts(t *testing.T) {
+	s, _, fdb, _, _ := newTestVrfServerBridge(nil)
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	s.links = func() (vrf.Links, error) {
+		return vrf.Links{
+			5: {Name: "eth5", Master: 42},
+			6: {Name: "eth6.10", Master: 42, VLANOf: 7, VLANID: 10},
+			7: {Name: "eth6"},
+			8: {Name: "eth8"},
+			9: {Name: "eth9", Master: 43},
+		}, nil
+	}
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfBridgeDetach: %v", err)
+	}
+	if fdb.forgotPorts == nil {
+		t.Fatal("the flush got no port filter")
+	}
+	for oif, want := range map[uint32]bool{42: true, 5: true, 6: true, 7: true, 8: false, 9: false} {
+		if got := fdb.forgotPorts(oif); got != want {
+			t.Errorf("flush of port %d = %v, want %v", oif, got, want)
+		}
+	}
+
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	s.links = func() (vrf.Links, error) { return nil, errors.New("netlink boom") }
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfBridgeDetach: %v", err)
+	}
+	if fdb.forgotPorts != nil {
+		t.Error("without the interfaces, the flush did not cover every port")
 	}
 }
 

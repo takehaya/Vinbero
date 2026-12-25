@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 
@@ -272,5 +273,59 @@ func TestXDPProgLearnedFdbBGPReplacement(t *testing.T) {
 	}
 	if got := outerIPv6DA(t, out); got != f.peerSID[1] {
 		t.Fatalf("wrong BGP peer after kernel/BPF learning: got=%v want=%v", got, f.peerSID[1])
+	}
+}
+
+// Flushing a bridge domain's learned local entries removes only those on the
+// ports named: another bridge domain's, another port's, the remote, static
+// and owned entries stay.
+func TestFlushLearnedLocalFdbRemovesOnlyTheBridgeDomainsLearnedEntries(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	put := func(bd uint16, mac net.HardwareAddr, e FdbEntry) {
+		t.Helper()
+		e.BdId = bd
+		if err := m.objs.FdbMap.Put(buildFdbKey(bd, mac), &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(100, mac(1), FdbEntry{Oif: 3, LastSeen: 1})
+	put(100, mac(2), FdbEntry{Oif: 4, LastSeen: 1})
+	put(200, mac(1), FdbEntry{Oif: 3, LastSeen: 1})
+	put(100, mac(3), FdbEntry{IsRemote: 1, PeerIndex: 7, LastSeen: 1})
+	put(100, mac(4), FdbEntry{Oif: 3, IsStatic: 1})
+	put(100, mac(6), FdbEntry{Oif: 8, LastSeen: 1})
+	if err := m.CreateFdbOwned(100, mac(5), &FdbEntry{Oif: 3}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+
+	flushed, err := m.FlushLearnedLocalFdb(100, func(oif uint32) bool { return oif == 3 || oif == 4 })
+	if err != nil {
+		t.Fatalf("FlushLearnedLocalFdb: %v", err)
+	}
+	got := make([]string, 0, len(flushed))
+	for _, f := range flushed {
+		got = append(got, f.String())
+	}
+	slices.Sort(got)
+	if want := []string{mac(1).String(), mac(2).String()}; !slices.Equal(got, want) {
+		t.Fatalf("flushed %v, want %v", got, want)
+	}
+	for _, k := range []struct {
+		bd   uint16
+		mac  net.HardwareAddr
+		gone bool
+	}{{100, mac(1), true}, {100, mac(2), true}, {200, mac(1), false}, {100, mac(3), false}, {100, mac(4), false}, {100, mac(5), false}, {100, mac(6), false}} {
+		_, err := m.GetFdb(k.bd, k.mac)
+		if gone := err != nil; gone != k.gone {
+			t.Errorf("bd %d %s: gone = %v, want %v", k.bd, k.mac, gone, k.gone)
+		}
+	}
+	// Without a port filter, every port's learned entries go.
+	if flushed, err := m.FlushLearnedLocalFdb(100, nil); err != nil || len(flushed) != 1 || flushed[0].String() != mac(6).String() {
+		t.Errorf("flush of every port: %v %v, want [%s]", flushed, err, mac(6))
+	}
+	if _, err := m.FlushLearnedLocalFdb(0, nil); err == nil {
+		t.Error("a flush of bridge domain 0 was accepted")
 	}
 }

@@ -21,6 +21,7 @@ type fakeFdbMapOps struct {
 	aged      []bpf.AgedFdbEntry            // returned by AgeFdbEntries (the entries it removed)
 	local     map[uint16][]net.HardwareAddr // returned by ListLocalDynamicFdb (XDP-learned MACs)
 	gone      map[string]bool               // MACs LocalFdbSeen reports as no longer in fdb_map
+	flushed   []string                      // mac.String() of each MAC FlushLearnedLocalFdb removed
 }
 
 func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
@@ -54,6 +55,17 @@ func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, kee
 		}
 	}
 	return out, nil
+}
+
+// FlushLearnedLocalFdb removes the bridge domain's XDP-learned MACs; the
+// fake's MACs have no port, so onPort is not consulted.
+func (f *fakeFdbMapOps) FlushLearnedLocalFdb(bdID uint16, _ func(uint32) bool) ([]net.HardwareAddr, error) {
+	flushed := f.local[bdID]
+	delete(f.local, bdID)
+	for _, mac := range flushed {
+		f.flushed = append(f.flushed, mac.String())
+	}
+	return flushed, nil
 }
 func (f *fakeFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error) {
 	if bdID == 0 {
