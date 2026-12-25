@@ -2162,13 +2162,15 @@ func watchIRBFacets(mgr *vrf.Manager, nw neighSVIRegistrar) error {
 }
 
 func resolveEVPNL3InputTarget(vrfBgpMgr *vrfbgp.Manager, ev bgp.RouteEvent) (string, uint16, bool) {
-	targets, defaultAllow := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs, vrfbgp.EVPNL3HostFamily(ev.EVPN))
+	hostFam := vrfbgp.EVPNL3HostFamily(ev.EVPN)
+	targets, defaultAllow := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs, hostFam)
 	if defaultAllow {
 		return "", 0, true
 	}
-	// The applier installs EVPN L3 routes in no bridge-only VRF.
+	// The applier installs a host route in no bridge-only VRF; an RT5 goes
+	// to every VRF that imports it.
 	for _, t := range targets {
-		if !vrfBgpMgr.VRF().IsBridgeOnly(t.Name) {
+		if hostFam == "" || !vrfBgpMgr.VRF().IsBridgeOnly(t.Name) {
 			return t.Name, 0, true
 		}
 	}

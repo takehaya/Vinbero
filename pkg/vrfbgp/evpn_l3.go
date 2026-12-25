@@ -119,11 +119,11 @@ func (m *Manager) irbHostRouteImportPairsLocked() []string {
 }
 
 // EVPNImporters reports which VRFs import EVPN routes by an EVPN import
-// route target: routes says one of them routes (it is not bridge-only) and
-// so takes RT5s, bridgeOnly lists, sorted, the bridge-only ones, which take
-// RT2s and RT3s but no L3 route. The L3 VRF of a Symmetric IRB bridge domain
-// that takes host routes by vpnv4 / vpnv6 import RTs takes no RT5 and is not
-// counted. The import filter hook uses it to say what the end of the EVPN L3
+// route target: routes says one of them routes (it is not bridge-only),
+// bridgeOnly lists, sorted, the bridge-only ones, which take RT5s but no
+// host route, and where no packet is looked up yet. The L3 VRF of a
+// Symmetric IRB bridge domain that takes host routes by vpnv4 / vpnv6
+// import RTs takes no RT5 and is not counted. The import filter hook uses it to say what the end of the EVPN L3
 // default leaves. It walks the EVPN import index: call it on a binding
 // change, not per route.
 func (m *Manager) EVPNImporters() (routes bool, bridgeOnly []string) {

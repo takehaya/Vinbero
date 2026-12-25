@@ -53,9 +53,9 @@ func TestVPNImportFilterHook(t *testing.T) {
 
 // The first binding with an EVPN route target ends the default that installs
 // EVPN L3 routes in the global VRF, also when it is the binding of a
-// bridge-only VRF. The warning then says that no VRF that routes imports
-// them and names the bridge-only VRF; with a VRF that routes it says the
-// routes move there; the last such binding gone, it says they return.
+// bridge-only VRF. The warning then says that the RT5s go to VRFs where no
+// packet is looked up yet and names them; with a VRF that routes it says
+// the routes move there; the last such binding gone, it says they return.
 func TestVPNImportFilterHookEVPNL3DefaultEnd(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	vm := vrfbgp.NewManager()
@@ -85,7 +85,7 @@ func TestVPNImportFilterHookEVPNL3DefaultEnd(t *testing.T) {
 	if err := vm.Bind(vrfbgp.Binding{VRFName: "evi-100", Families: evpnRT("65000:100")}); err != nil {
 		t.Fatal(err)
 	}
-	expect("bind of the L2-only EVI", "bind an EVPN import RT to the VRF that should take the L3 routes", "evi-100")
+	expect("bind of the L2-only EVI", "no packet is looked up there yet", "evi-100")
 	if err := vm.Unbind("evi-100"); err != nil {
 		t.Fatal(err)
 	}

@@ -273,7 +273,7 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 	a.noteEVPNL3Default(imp, r)
 	vrfs, importAllowed := imp.vrfs, imp.imported
 	if r.GWIPAddr != "" {
-		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, imp, llgrStale)
+		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed, llgrStale)
 		return
 	}
 	a.deleteRT5PendingLocked(rk)
@@ -293,9 +293,6 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 		Color:            r.Color,
 	}
 	path, diag := selectVPNPath(vr, importAllowed)
-	if diag == vpnImportDenied && imp.bridgeOnly {
-		diag = vpnPathOK // logged once per RT set (noteRT5OnlyBridgeOnly)
-	}
 	a.logRT5Diagnostic(r, prefix, diag)
 	if path == nil {
 		a.removeVPNRoute(rk, nil)
@@ -305,14 +302,11 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 	a.placeVPNRoute(rk, path, vrfs)
 }
 
-func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fam bgp.Family, prefix string, imp evpnL3Import, llgrStale bool) {
-	vrfs := imp.vrfs
-	if !imp.imported {
+func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fam bgp.Family, prefix string, vrfs []uint32, importAllowed, llgrStale bool) {
+	if !importAllowed {
 		a.deleteRT5PendingLocked(rk)
 		a.removeVPNRoute(rk, nil)
-		if !imp.bridgeOnly { // else logged once per RT set (noteRT5OnlyBridgeOnly)
-			a.logRT5Diagnostic(r, prefix, vpnImportDenied)
-		}
+		a.logRT5Diagnostic(r, prefix, vpnImportDenied)
 		return
 	}
 	gw, err := netip.ParseAddr(r.GWIPAddr)

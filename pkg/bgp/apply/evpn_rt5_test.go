@@ -112,10 +112,6 @@ func TestApplier_EVPNRT5_GWIPOverlayIndexResolution(t *testing.T) {
 	if _, err := vm.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 5}); err != nil {
 		t.Fatalf("SetBridge: %v", err)
 	}
-	// A device makes evi-100 a VRF that routes: a bridge-only VRF takes no RT5.
-	if _, err := vm.VRF().SetDevice("evi-100", vrf.Device{TableID: 100}); err != nil {
-		t.Fatalf("SetDevice: %v", err)
-	}
 	if err := vm.Bind(vrfbgp.Binding{
 		VRFName: "evi-100",
 		Families: map[bgp.Family]vrfbgp.FamilyPolicy{

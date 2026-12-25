@@ -58,10 +58,11 @@ type evpnImporters interface {
 // or restores the default of a node without a binding that declares EVPN
 // route targets: every received RT5 and host route of an RT2 is installed in
 // the global VRF (vrfbgp.Manager.ImportTargetsForEVPNL3). RT2s and RT3s fail
-// closed without a bridged binding, so EVPN has no other default. When the
-// end leaves no VRF that routes with an EVPN import RT, as when the first
-// EVPN binding is that of an L2-only EVI, no RT5 is installed any more: the
-// warning says so and names the bridge-only VRFs.
+// closed without a bridged binding, so EVPN has no other default. When every
+// VRF with an EVPN import RT is bridge-only, as when the first EVPN binding
+// is that of an L2-only EVI, the RT5s go to those VRFs, where no packet is
+// looked up until one gets a device or an AC: the warning says so and names
+// them.
 func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger, evpn evpnImporters) {
 	before := c.Before == vrfbgp.ImportFilterDefaultAllow
 	after := c.After == vrfbgp.ImportFilterDefaultAllow
@@ -71,14 +72,12 @@ func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger, ev
 		if evpn != nil {
 			routes, bridgeOnly = evpn.EVPNImporters()
 		}
-		if routes {
+		if routes || len(bridgeOnly) == 0 {
 			logger.Warn("a VRF binding declares EVPN route targets now; the RT5s and RT2 host routes installed in the global VRF move to the VRFs whose import RTs they match, and the others are removed")
 			return
 		}
-		logger.Warn("a VRF binding declares EVPN route targets now, but no VRF that routes has an EVPN import RT "+
-			"(a bridge-only VRF, with a bridge facet and neither a device nor ACs, takes no L3 route): "+
-			"no RT5 is installed any more, nor an RT2 host route that no symmetric IRB L3 VRF takes by its vpnv4 / vpnv6 import RTs, "+
-			"and those in the global VRF are removed; bind an EVPN import RT to the VRF that should take the L3 routes",
+		logger.Warn("a VRF binding declares EVPN route targets now; the RT5s installed in the global VRF move to the VRFs that import their RTs, "+
+			"but these have neither a device nor ACs, so no packet is looked up there yet",
 			zap.Strings("bridge_only_vrfs", bridgeOnly))
 	case !before && after:
 		logger.Warn("no VRF binding declares EVPN route targets any more; every received RT5 and RT2 host route is installed in the global VRF again")
