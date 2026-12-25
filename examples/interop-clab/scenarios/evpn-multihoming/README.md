@@ -48,8 +48,8 @@ the outer header.
    ES-1 as an RT4 with the ES-Import RT `00:00:00:00:00:01` and their own encap
    source as the next hop. Each PE collects the candidate set
    {`fd00:100::`, `fd00:200::`} from the received RT4 plus its local source and
-   elects the lowest source. Both independently elect **`fd00:100::` (pe1)** as DF — the election
-   is deterministic and agrees across PEs.
+   elects the lowest source. Both independently elect **`fd00:100::` (pe1)**
+   as DF — the election is deterministic and agrees across PEs.
 2. **MAC exchange over RT2.** `pe3` learns `ce-mh`'s MAC and both `pe1`/`pe2`
    learn `ce-remote`'s MAC over RT2 (a `fdb_map` remote entry toward the peer's
    End.DT2U SID).
