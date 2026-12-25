@@ -95,6 +95,7 @@ const allFeatures = cplane.FeatureHeadendVRF | cplane.FeatureLocalSIDArgument | 
 var senderGrants = cplane.Grants{
 	Capabilities:   []string{cplane.CapabilityLocalSID, cplane.CapabilityAdvertise},
 	OpaqueFamilies: []string{"slice_session_v4"},
+	Behaviors:      []uint32{0xff50},
 }
 
 const senderConfig = `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,
@@ -284,6 +285,10 @@ func TestNewRejects(t *testing.T) {
 		{"repeated session", `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,"next_hop":"2001:db8::1",
 			"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1},{"prefix":"10.200.1.9/24","qfi":5,"session_arg":1}]}`, senderGrants, allFeatures,
 			"opaquecontroller: session 10.200.1.0/24 with qfi 5 and session_arg 1 appears twice", nil},
+		{"unclaimed behavior", strings.Replace(senderConfig, `"behavior":65360`, `"behavior":65361`, 1), senderGrants, allFeatures,
+			"opaquecontroller: behavior 0xFF51 is advertised but not claimed by the registration", nil},
+		{"receive VRF outside the grant", `{"receive_vrf":"vpn-z"}`, withGrants(receiverGrants, func(g *cplane.Grants) { g.VRFs = []string{"vpn-b"} }), allFeatures,
+			"opaquecontroller: receive_vrf vpn-z is outside the registration's VRFs (vpn-b)", nil},
 		{"input policy", "\x08\x01\x12\x02{}", senderGrants, allFeatures,
 			"opaquecontroller: this controller does not support input policies", nil},
 	}
@@ -399,14 +404,16 @@ func TestAdvertiseDefaultsAndGating(t *testing.T) {
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
 		{"family from the delivered families when no opaque family is granted", `{` + sessions + `}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.OpaqueFamilies = nil; g.Families = []string{"other_safi"} }), allFeatures,
-			[]*v1.PluginAdvertisedRoute{{Family: "other_safi", Srv6Sid: "fd00::40", NextHop: "2001:db8::1",
+			[]*v1.PluginAdvertisedRoute{{Family: "other_safi", Srv6Sid: "fd00::40", NextHop: "2001:db8::1", EndpointBehavior: 0xff50,
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
 		{"opaque family grant wins over the delivered families", `{` + sessions + `}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.Families = []string{"other_safi"} }), allFeatures,
-			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Srv6Sid: "fd00::40", NextHop: "2001:db8::1",
+			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Srv6Sid: "fd00::40", NextHop: "2001:db8::1", EndpointBehavior: 0xff50,
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
+		// The host advertises only a claimed behavior, so the configured
+		// one is among the claims; with two claims none is the default.
 		{"configured values win over grants", `{"family":"mine","behavior":7,"vrf":"vpn-c",` + sessions + `}`,
-			withGrants(senderGrants, func(g *cplane.Grants) { g.Behaviors = []uint32{0xff51}; g.VRFs = []string{"vpn-z"} }), allFeatures,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Behaviors = []uint32{0xff51, 7}; g.VRFs = []string{"vpn-z"} }), allFeatures,
 			[]*v1.PluginAdvertisedRoute{{Family: "mine", Vrf: "vpn-c", Srv6Sid: "fd00::40", NextHop: "2001:db8::1", EndpointBehavior: 7,
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
 		{"advertise not granted", `{` + sessions + `}`,

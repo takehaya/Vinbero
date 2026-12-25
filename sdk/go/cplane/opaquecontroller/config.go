@@ -146,33 +146,57 @@ func parseConfig(data []byte, g cplane.Grants) (Config, error) {
 const sessionArgBits = 32
 
 // checkConfig refuses the settings the host, or a receiver of the
-// advertisements, would refuse every time the configuration uses them.
-// headend_src_addr goes into every headend entry of a configuration that
-// receives, and the host takes only an IPv6 node address there; empty lends
-// the daemon's encap source. The rest concerns a configuration that
-// advertises: every advertisement carries next_hop; the host refuses an
-// advertisement set that declares one route twice, which two sessions with
-// the same prefix, QFI and session_arg do; and a receiver refuses a SID
-// whose argument is narrower than the 32-bit session argument, so
-// argument_len must be 0 (the SID itself, no argument) or at least 32.
-// Sessions with the same prefix and different values are left to the host:
-// whether they are the same route depends on the key length of the daemon's
-// family.
+// advertisements, would refuse every time the configuration uses them:
+// checkReceive's in a configuration that receives, checkAdvertise's in one
+// that advertises.
 func checkConfig(cfg Config, g cplane.Grants) error {
-	if hasCap(g, cplane.CapabilityHeadend) && len(cfg.receive) > 0 && cfg.HeadendSrcAddr != "" {
+	if hasCap(g, cplane.CapabilityHeadend) && len(cfg.receive) > 0 {
+		if err := checkReceive(cfg, g); err != nil {
+			return err
+		}
+	}
+	if cfg.advertises(g) {
+		return checkAdvertise(cfg, g)
+	}
+	return nil
+}
+
+// checkReceive checks what goes into every headend entry. The host takes
+// only an IPv6 node address as its source (empty lends the daemon's encap
+// source), and only the global VRF or a granted one; a host that names no
+// VRFs is not second-guessed.
+func checkReceive(cfg Config, g cplane.Grants) error {
+	if cfg.HeadendSrcAddr != "" {
 		src, err := netip.ParseAddr(cfg.HeadendSrcAddr)
 		if err != nil || !src.Is6() || src.Is4In6() || src.Zone() != "" || !src.IsGlobalUnicast() {
 			return fmt.Errorf("opaquecontroller: headend_src_addr %q must be a global unicast IPv6 address", cfg.HeadendSrcAddr)
 		}
 	}
-	if !cfg.advertises(g) {
-		return nil
+	if cfg.ReceiveVRF != "" && cfg.ReceiveVRF != "global" && len(g.VRFs) > 0 && !slices.Contains(g.VRFs, cfg.ReceiveVRF) {
+		return fmt.Errorf("opaquecontroller: receive_vrf %s is outside the registration's VRFs (%s)", cfg.ReceiveVRF, strings.Join(g.VRFs, ", "))
 	}
+	return nil
+}
+
+// checkAdvertise checks what goes into every advertisement. The host needs
+// a next hop and advertises only a behavior the registration claims (or 0,
+// the family default); it refuses an advertisement set that declares one
+// route twice, which two sessions with the same prefix, QFI and session_arg
+// do; and a receiver refuses a SID whose argument is narrower than the
+// 32-bit session argument, so argument_len must be 0 (the SID itself, no
+// argument) or at least 32. Sessions with the same prefix and different
+// values are left to the host: whether they are the same route depends on
+// the key length of the daemon's family.
+func checkAdvertise(cfg Config, g cplane.Grants) error {
 	if cfg.NextHop == "" {
 		return fmt.Errorf("opaquecontroller: next_hop is required to advertise sessions")
 	}
 	if _, err := netip.ParseAddr(cfg.NextHop); err != nil {
 		return fmt.Errorf("opaquecontroller: next_hop %q is not an IP address", cfg.NextHop)
+	}
+	if cfg.Behavior != 0 && !slices.Contains(g.Behaviors, cfg.Behavior) {
+		return fmt.Errorf("opaquecontroller: behavior 0x%04X is advertised but not claimed by the registration, "+
+			"and the host advertises only a claimed behavior: register with --behavior 0x%04X", cfg.Behavior, cfg.Behavior)
 	}
 	if cfg.ArgumentLen > 0 && cfg.ArgumentLen < sessionArgBits {
 		return fmt.Errorf("opaquecontroller: argument_len %d cannot carry the %d-bit session argument; use 0 or at least %d",

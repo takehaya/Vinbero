@@ -38,6 +38,9 @@ func TestNewController_RefusesSettingsTheHostAlwaysRefuses(t *testing.T) {
 		"no next_hop":            {withKeys(t, map[string]string{"next_hop": ""}, ""), "next_hop is required"},
 		"empty next_hop":         {withKeys(t, map[string]string{"next_hop": `""`}, ""), "next_hop is required"},
 		"bad next_hop":           {withKeys(t, map[string]string{"next_hop": `"pe2"`}, ""), `next_hop "pe2" is not an IP address`},
+		"unclaimed behavior":     {withKeys(t, map[string]string{"behavior": "32771"}, ""), "behavior 0x8003 is advertised but not claimed"},
+		"headend_vrf outside the grant": {withKeys(t, map[string]string{"headend_vrf": `"vrf-other"`}, ""),
+			"headend_vrf vrf-other is outside the registration's VRFs (vrf-cust)"},
 		"repeated local session": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
 			{"prefix": "10.1.0.9/24", "session_arg": 1}]`}, ""), "local session 10.1.0.0/24 with session_arg 1 appears twice"},
 	} {
@@ -68,9 +71,11 @@ func TestNewController_AcceptsWhatItDoesNotUse(t *testing.T) {
 		cfg    string
 		grants cplane.Grants
 	}{
-		"receiver without next_hop":             {withKeys(t, map[string]string{"next_hop": "", "local_sessions": "[]"}, ""), testGrants},
-		"sessions not advertised":               {withKeys(t, map[string]string{"next_hop": ""}, ""), noAdvertise},
-		"headend_src where nothing is received": {withKeys(t, map[string]string{"headend_src": `"fe80::1"`}, ""), noHeadend},
+		"receiver without next_hop":                      {withKeys(t, map[string]string{"next_hop": "", "local_sessions": "[]"}, ""), testGrants},
+		"sessions not advertised":                        {withKeys(t, map[string]string{"next_hop": ""}, ""), noAdvertise},
+		"unclaimed behavior where nothing is advertised": {withKeys(t, map[string]string{"behavior": "32771"}, ""), noAdvertise},
+		"headend_vrf global":                             {withKeys(t, map[string]string{"headend_vrf": `"global"`}, ""), testGrants},
+		"headend_src where nothing is received":          {withKeys(t, map[string]string{"headend_src": `"fe80::1"`}, ""), noHeadend},
 		"one prefix with two arguments": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
 			{"prefix": "10.1.0.0/24", "session_arg": 2}]`}, ""), testGrants},
 	} {
@@ -152,7 +157,7 @@ func TestNewFromConfigure_RefusesAnInputContextTheRegistrationCannotServe(t *tes
 		"no policy and no input_context": {[]byte(retryConfig), testGrants},
 		// A sender under a policy receives nothing, so it needs neither.
 		"sender under a policy": {envelopeOf(withKeys(t, map[string]string{"headend_src": ""}, ""), "peer-sessions"),
-			cplane.Grants{Capabilities: []string{cplane.CapabilityLocalSID, cplane.CapabilityAdvertise}}},
+			cplane.Grants{Capabilities: []string{cplane.CapabilityLocalSID, cplane.CapabilityAdvertise}, Behaviors: []uint32{0x8002}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := NewFromConfigure(tc.data, features, grantsOf(tc.grants), &cplane.Client{Host: newFakeHost()}, nil); err != nil {

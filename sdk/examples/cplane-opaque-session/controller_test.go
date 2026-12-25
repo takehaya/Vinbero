@@ -28,8 +28,10 @@ type fakeHost struct {
 	last    map[cplane.Kind][]byte
 }
 
-// testGrants grants the headend prefixes the tests receive from.
-var testGrants = cplane.Grants{HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")}}
+// testGrants is what test.sh registers: the advertised behavior, the
+// tenant VRF and the headend prefixes the tests receive from.
+var testGrants = cplane.Grants{Behaviors: []uint32{0x8002}, VRFs: []string{"vrf-cust"},
+	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")}}
 
 func grantsOf(g cplane.Grants) func() (cplane.Grants, error) {
 	return func() (cplane.Grants, error) { return g, nil }

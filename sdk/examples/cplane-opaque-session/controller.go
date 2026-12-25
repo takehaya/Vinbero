@@ -177,7 +177,7 @@ func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 	}
 	cfg.receives = len(cfg.receive) > 0 && granted(grants, cplane.CapabilityHeadend)
 	cfg.advertises = len(cfg.LocalSessions) > 0 && granted(grants, cplane.CapabilityAdvertise)
-	if err := checkSettings(cfg); err != nil {
+	if err := checkSettings(cfg, grants); err != nil {
 		return Config{}, err
 	}
 	cfg.args, cfg.unaccepted = acceptedArgs(cfg.LocalSessions, cfg.PrevSessionArg)
@@ -191,30 +191,55 @@ func granted(g cplane.Grants, capability string) bool {
 }
 
 // checkSettings refuses the settings the host would refuse on every
-// declaration that carries them, where the configuration declares them.
-// headend_src goes into every headend entry of a configuration that
-// receives, and the host takes only an IPv6 node address there; empty lends
-// the daemon's encap source. next_hop goes into every advertisement of a
-// configuration that advertises, and the host refuses an advertisement set
-// that declares one route twice, so two local sessions with the same prefix
-// and session_arg, which make the same route, are refused too. Sessions with
-// the same prefix and different arguments are left to the host: whether
-// they are the same route depends on the key length of the daemon's family.
-func checkSettings(cfg Config) error {
-	if cfg.receives && cfg.HeadendSrc != "" {
+// declaration that carries them, where the configuration declares them:
+// checkReceive's in a configuration that receives, checkAdvertise's in one
+// that advertises.
+func checkSettings(cfg Config, g cplane.Grants) error {
+	if cfg.receives {
+		if err := checkReceive(cfg, g); err != nil {
+			return err
+		}
+	}
+	if cfg.advertises {
+		return checkAdvertise(cfg, g)
+	}
+	return nil
+}
+
+// checkReceive checks what goes into every headend entry. The host takes
+// only an IPv6 node address as its source (empty lends the daemon's encap
+// source), and only the global VRF or a granted one; a host that names no
+// VRFs is not second-guessed.
+func checkReceive(cfg Config, g cplane.Grants) error {
+	if cfg.HeadendSrc != "" {
 		src, err := netip.ParseAddr(cfg.HeadendSrc)
 		if err != nil || !src.Is6() || src.Is4In6() || src.Zone() != "" || !src.IsGlobalUnicast() {
 			return fmt.Errorf("opaque-session config: headend_src %q must be a global unicast IPv6 address", cfg.HeadendSrc)
 		}
 	}
-	if !cfg.advertises {
-		return nil
+	if cfg.HeadendVRF != "" && cfg.HeadendVRF != "global" && len(g.VRFs) > 0 && !slices.Contains(g.VRFs, cfg.HeadendVRF) {
+		return fmt.Errorf("opaque-session config: headend_vrf %s is outside the registration's VRFs (%s)", cfg.HeadendVRF, strings.Join(g.VRFs, ", "))
 	}
+	return nil
+}
+
+// checkAdvertise checks what goes into every advertisement. The host needs
+// a next hop, advertises only a behavior the registration claims (or 0,
+// the family default), and refuses an advertisement set that declares one
+// route twice, so two local sessions with the same prefix and session_arg,
+// which make the same route, are refused too. Sessions with the same prefix
+// and different arguments are left to the host: whether they are the same
+// route depends on the key length of the daemon's family.
+func checkAdvertise(cfg Config, g cplane.Grants) error {
 	if cfg.NextHop == "" {
 		return errors.New("opaque-session config: next_hop is required to advertise local_sessions")
 	}
 	if _, err := netip.ParseAddr(cfg.NextHop); err != nil {
 		return fmt.Errorf("opaque-session config: next_hop %q is not an IP address", cfg.NextHop)
+	}
+	if cfg.Behavior != 0 && !slices.Contains(g.Behaviors, cfg.Behavior) {
+		return fmt.Errorf("opaque-session config: behavior 0x%04X is advertised but not claimed by the registration, "+
+			"and the host advertises only a claimed behavior: register with --behavior 0x%04X", cfg.Behavior, cfg.Behavior)
 	}
 	type route struct {
 		prefix netip.Prefix
