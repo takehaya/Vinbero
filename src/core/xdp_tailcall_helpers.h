@@ -4,6 +4,9 @@
 // This file must be included AFTER xdp_map.h (needs map declarations).
 // xdp_tailcall.h defines the struct/constants; this file provides the helpers.
 
+#include <linux/ipv6.h>
+#include <bpf/bpf_endian.h>
+
 #include "core/xdp_tailcall.h"
 #include "core/xdp_stats.h"
 
@@ -44,6 +47,25 @@ static __always_inline int nosrh_dispatchable(__u8 action, __u8 nh)
            action == SRV6_LOCAL_ACTION_END_REPLACE ||
            action == SRV6_LOCAL_ACTION_END_X_REPLACE ||
            nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET;
+}
+
+// Whether a packet without an SRH runs the End.M.GTP6.D of entry: a UDP
+// packet to the GTP-U port (2152), and only when the SID has an SR policy
+// bound, which it encapsulates the packet into (RFC 9433 §6.3). Any other
+// packet goes on as before to the headend stage, where a covering entry may
+// take it, or to the kernel: the tail-called program could not hand it back.
+// ip6h is checked against data_end by the caller.
+static __always_inline int nosrh_gtp6_d_bound(
+    struct xdp_md *ctx, const struct sid_function_entry *entry, struct ipv6hdr *ip6h)
+{
+    if (entry->action != SRV6_LOCAL_ACTION_END_M_GTP6_D || ip6h->nexthdr != IPPROTO_UDP || !entry->aux_index)
+        return 0;
+    __be16 *dport = (__be16 *)((void *)(ip6h + 1) + 2); // udphdr.dest
+    if ((void *)(dport + 1) > (void *)(long)ctx->data_end || *dport != bpf_htons(2152))
+        return 0;
+    __u32 idx = entry->aux_index;
+    struct sid_aux_entry *aux = bpf_map_lookup_elem(&sid_aux_map, &idx);
+    return aux && aux->gtp6d.num_segments != 0;
 }
 
 // Write headend context. Caller must pass DISPATCH_HEADEND_V4/V6/L2 so the

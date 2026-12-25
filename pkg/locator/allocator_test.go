@@ -2,6 +2,7 @@ package locator
 
 import (
 	"errors"
+	"math/bits"
 	"testing"
 )
 
@@ -217,8 +218,8 @@ func TestAllocator_ReleasedComesBackAfterWrap(t *testing.T) {
 }
 
 // A function taken explicitly (as the start-time marking of installed SIDs
-// does) is not passed by the cursor; when it is released, the cursor moves
-// past it, so it is not the next auto allocation either.
+// does) is not passed by the cursor; when it is released, it is skipped
+// for the rest of the lap, so it is not the next auto allocation either.
 func TestAllocator_ReleasedAheadOfTheCursorIsPassed(t *testing.T) {
 	loc := makeClassic48(t)
 	a := NewBitmapAllocator(&loc)
@@ -229,6 +230,283 @@ func TestAllocator_ReleasedAheadOfTheCursorIsPassed(t *testing.T) {
 	a.Release(fn)
 	if got, err := a.Allocate(nil); err != nil || got == fn {
 		t.Fatalf("after releasing %#x taken explicitly: got %#x err=%v", fn, got, err)
+	}
+}
+
+// bothAllocators returns a bitmap and a sparse allocator for loc.
+func bothAllocators(loc Locator) []FunctionAllocator {
+	return []FunctionAllocator{NewBitmapAllocator(&loc), NewSparseAllocator(&loc)}
+}
+
+func allocateAuto(t *testing.T, a FunctionAllocator, want ...uint32) {
+	t.Helper()
+	for _, w := range want {
+		if got, err := a.Allocate(nil); err != nil || got != w {
+			t.Fatalf("%T: got %#x err=%v, want %#x", a, got, err, w)
+		}
+	}
+}
+
+func allocateExplicit(t *testing.T, a FunctionAllocator, f uint32) {
+	t.Helper()
+	if _, err := a.Allocate(&f); err != nil {
+		t.Fatalf("%T: explicit %#x: %v", a, f, err)
+	}
+}
+
+// Releasing an explicit function at the end of the auto range (a create
+// rolled back, an operator's SID deleted) does not wrap the cursor onto a
+// function freed a moment before, and an explicit function below the end
+// does not make the cursor skip the free functions up to it.
+func TestAllocator_ExplicitReleaseLeavesTheCursor(t *testing.T) {
+	loc := makeClassic48(t)
+	for _, explicit := range []uint32{loc.FunctionAutoEnd, 0x100} {
+		for _, a := range bothAllocators(loc) {
+			allocateAuto(t, a, 0x10, 0x11, 0x12)
+			a.Release(0x10)
+			allocateExplicit(t, a, explicit)
+			a.Release(explicit)
+			allocateAuto(t, a, 0x13, 0x14)
+		}
+	}
+}
+
+// A function released ahead of the cursor is skipped when the cursor
+// reaches it, and comes back in the next lap once it has left the latest
+// freed.
+func TestAllocator_FreedAheadComesBackInTheNextLap(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x10+recentFreedCap+3
+	for _, a := range bothAllocators(loc) {
+		allocateAuto(t, a, 0x10, 0x11)
+		allocateExplicit(t, a, 0x13)
+		a.Release(0x13)
+		allocateAuto(t, a, 0x12, 0x14)
+		for f := uint32(0x15); f <= loc.FunctionAutoEnd; f++ {
+			allocateAuto(t, a, f)
+		}
+		// The cursor has wrapped. Push 0x13 out of the latest freed.
+		for f := loc.FunctionAutoEnd; f > loc.FunctionAutoEnd-recentFreedCap; f-- {
+			a.Release(f)
+		}
+		allocateAuto(t, a, 0x13)
+	}
+}
+
+// When every free function is among the latest freed, an automatic
+// allocation takes the one freed longest ago instead of failing, whatever
+// its place in the range.
+func TestAllocator_OnlyLatestFreedGivesTheOldest(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x14
+	for _, a := range bothAllocators(loc) {
+		allocateAuto(t, a, 0x10, 0x11, 0x12)
+		allocateExplicit(t, a, 0x13)
+		allocateExplicit(t, a, 0x14)
+		a.Release(0x13)
+		a.Release(0x11)
+		a.Release(0x14)
+		allocateAuto(t, a, 0x13, 0x11, 0x14)
+		if _, err := a.Allocate(nil); !errors.Is(err, ErrPoolExhausted) {
+			t.Fatalf("%T: full pool: got %v, want ErrPoolExhausted", a, err)
+		}
+	}
+}
+
+// An explicit request takes a function freed in this lap at once, and
+// that function, freed again, counts as freed at that later time.
+func TestAllocator_ExplicitTakesFreedAtOnce(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x13
+	for _, a := range bothAllocators(loc) {
+		allocateAuto(t, a, 0x10, 0x11, 0x12, 0x13)
+		a.Release(0x10)
+		a.Release(0x11)
+		allocateExplicit(t, a, 0x10)
+		a.Release(0x10)
+		allocateAuto(t, a, 0x11, 0x10)
+	}
+}
+
+// A function outside the auto range, released, is not handed out by an
+// automatic allocation.
+func TestAllocator_FreedOutsideTheAutoRangeStaysOut(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x10
+	for _, a := range bothAllocators(loc) {
+		allocateAuto(t, a, 0x10)
+		allocateExplicit(t, a, 0x20)
+		a.Release(0x20)
+		if got, err := a.Allocate(nil); !errors.Is(err, ErrPoolExhausted) {
+			t.Fatalf("%T: got %#x err=%v, want ErrPoolExhausted", a, got, err)
+		}
+	}
+}
+
+// When the scan finds nothing up to the end of the auto range, the cursor
+// wraps there instead of staying, and the allocation takes a function freed
+// before the latest recentFreedCap releases ahead of those releases, even
+// when one of them sits lower in the range.
+func TestAllocator_FailedScanWrapsAndPrefersOlderThanLatest(t *testing.T) {
+	loc := makeClassic48(t)
+	n := uint32(recentFreedCap + 2)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x10+n-1
+	for _, a := range bothAllocators(loc) {
+		for f := loc.FunctionAutoStart; f < loc.FunctionAutoEnd; f++ {
+			allocateAuto(t, a, f)
+		}
+		allocateExplicit(t, a, loc.FunctionAutoEnd) // the cursor is at the end, which is in use
+		old := loc.FunctionAutoStart + 1
+		a.Release(old)
+		a.Release(loc.FunctionAutoStart) // lower, but freed later
+		for f := old + 1; f < old+1+recentFreedCap-1; f++ {
+			a.Release(f) // pushes old out of the latest freed
+		}
+		allocateAuto(t, a, old)
+		// The cursor wrapped and stands after old: the next scan goes on
+		// from there and finds only latest freed, so it takes the oldest.
+		allocateAuto(t, a, loc.FunctionAutoStart)
+	}
+}
+
+// What the allocators remember about freed functions does not grow with
+// SIDs that come and go: 100 SIDs live at a time, each replaced by a new
+// one, over several laps of a range a little wider than recentFreedCap, so
+// that SIDs of the previous lap are freed ahead of the cursor, and over a
+// large range. Every function freed ahead of the cursor was live: at most
+// 101 at a release.
+func TestAllocator_ChurnKeepsMemoryBounded(t *testing.T) {
+	small := makeClassic48(t)
+	small.FunctionAutoStart, small.FunctionAutoEnd = 0x10, 0x10+recentFreedCap+299
+	small32 := makeUSIDF3232(t)
+	small32.FunctionAutoStart, small32.FunctionAutoEnd = 1, recentFreedCap+300
+	for _, loc := range []Locator{small, small32, makeClassic48(t), makeUSIDF3232(t)} {
+		a := NewFunctionAllocator(&loc)
+		var live []uint32
+		for range 10 * recentFreedCap {
+			f, err := a.Allocate(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live = append(live, f)
+			if len(live) > 100 {
+				a.Release(live[0])
+				live = live[1:]
+			}
+		}
+		var recent, ahead int
+		switch a := a.(type) {
+		case *bitmapAllocator:
+			recent = a.recent.order.Len()
+			for _, w := range a.ahead {
+				ahead += bits.OnesCount64(w)
+			}
+		case *sparseAllocator:
+			recent, ahead = a.recent.order.Len(), len(a.ahead)
+		}
+		if recent > recentFreedCap || ahead > len(live)+1 {
+			t.Errorf("%T [%#x, %#x]: %d latest freed, %d ahead of the cursor with %d live", a, loc.FunctionAutoStart, loc.FunctionAutoEnd, recent, ahead, len(live))
+		}
+	}
+}
+
+// The ahead set alone keeps a function freed ahead of the cursor, or at
+// it, out of the rest of the lap, after it has left the latest freed.
+func TestAllocator_FreedAheadSkippedAfterLeavingTheLatest(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x10+2*recentFreedCap+10
+	for _, off := range []uint32{0, 5} {
+		for _, a := range bothAllocators(loc) {
+			freedAheadSkipped(t, a, 0x10+recentFreedCap+off)
+		}
+	}
+}
+
+func freedAheadSkipped(t *testing.T, a FunctionAllocator, ahead uint32) {
+	t.Helper()
+	for f := uint32(0x10); f < 0x10+recentFreedCap; f++ {
+		allocateAuto(t, a, f)
+	}
+	allocateExplicit(t, a, ahead)
+	a.Release(ahead)
+	for f := uint32(0x10); f < 0x10+recentFreedCap; f++ {
+		a.Release(f) // behind the cursor; pushes ahead out of the latest freed
+	}
+	for f := uint32(0x10 + recentFreedCap); f < ahead; f++ {
+		allocateAuto(t, a, f)
+	}
+	allocateAuto(t, a, ahead+1)
+}
+
+// A freed function taken by an explicit request is not handed out again
+// by an automatic allocation while it is held.
+func TestAllocator_ExplicitTakenIsNotHandedOutAgain(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x13
+	for _, a := range bothAllocators(loc) {
+		allocateAuto(t, a, 0x10, 0x11, 0x12, 0x13)
+		a.Release(0x10)
+		a.Release(0x11)
+		allocateExplicit(t, a, 0x10)
+		allocateAuto(t, a, 0x11)
+		if got, err := a.Allocate(nil); !errors.Is(err, ErrPoolExhausted) {
+			t.Fatalf("%T: got %#x err=%v, want ErrPoolExhausted", a, got, err)
+		}
+	}
+}
+
+// A scan that finds nothing ends the lap: functions freed ahead of the
+// cursor that have left the latest freed are handed out again, lowest
+// first, although the other one was freed earlier.
+func TestAllocator_FailedScanEndsTheLap(t *testing.T) {
+	loc := makeClassic48(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x10+recentFreedCap+2
+	for _, a := range bothAllocators(loc) {
+		for f := loc.FunctionAutoStart; f <= loc.FunctionAutoEnd; f++ {
+			allocateAuto(t, a, f)
+		}
+		// The cursor has wrapped to 0x10: both are freed ahead of it.
+		a.Release(0x11)
+		a.Release(0x10)
+		for f := uint32(0x12); f < 0x12+recentFreedCap; f++ {
+			a.Release(f)
+		}
+		allocateAuto(t, a, 0x10, 0x11)
+	}
+}
+
+// The sparse allocator drops the functions the cursor passes from its ahead
+// set, walking the set or the passed functions, whichever is fewer.
+func TestSparseAllocator_PrunesPassedAhead(t *testing.T) {
+	loc := makeUSIDF3232(t)
+	loc.FunctionAutoStart, loc.FunctionAutoEnd = 0x10, 0x1000
+	for _, tc := range []struct {
+		name        string
+		used, frees []uint32
+		next        uint32
+		left        []uint32
+	}{
+		// One member, eleven functions passed: walks the set.
+		{"by member", []uint32{0x10, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a}, []uint32{0x11}, 0x1b, nil},
+		// Three members, two functions passed: walks the functions.
+		{"by function", []uint32{0x10}, []uint32{0x11, 0x500, 0x501}, 0x12, []uint32{0x500, 0x501}},
+	} {
+		a := NewSparseAllocator(&loc).(*sparseAllocator)
+		for _, f := range append(append([]uint32{}, tc.used...), tc.frees...) {
+			allocateExplicit(t, a, f)
+		}
+		for _, f := range tc.frees {
+			a.Release(f)
+		}
+		allocateAuto(t, a, tc.next)
+		if len(a.ahead) != len(tc.left) {
+			t.Errorf("%s: ahead %v, want %v", tc.name, a.ahead, tc.left)
+		}
+		for _, f := range tc.left {
+			if _, ok := a.ahead[f]; !ok {
+				t.Errorf("%s: %#x left the ahead set", tc.name, f)
+			}
+		}
 	}
 }
 
