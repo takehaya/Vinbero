@@ -40,19 +40,22 @@ type EthernetSegmentServer struct {
 	// segment (warnCircuitsLeft); nil checks nothing.
 	circuits esCircuitLister
 	// reElect re-runs BGP DF election for an ESI after each write of it that
-	// succeeded, deletes included. It is nil when the in-process BGP speaker
-	// is disabled. Without it, an RT4 that arrived before `es create` would
+	// succeeded, deletes included, when there is no operatorWrite (which
+	// does it itself; see writeSegment). It is nil when the in-process BGP
+	// speaker is disabled. Without it, an RT4 that arrived before `es create` would
 	// never elect a DF (the applier skipped it at receive time because the
 	// ESI was not yet locally attached), and the applier would not learn
 	// which segments are attached.
 	reElect func(esi [bpf.ESILen]byte)
-	// syncAttachment brings the applier's record of the segment's attachment
-	// in line with esi_map without electing a DF. It runs after a write that
-	// failed and was put back: an RT4 may have read the map in between, and
-	// a failed RPC must not change the DF. nil when BGP is off.
-	syncAttachment func(esi [bpf.ESILen]byte)
-	// operatorDF runs an es df-set or df-clear write under the applier's
-	// election lock and tells it the operator gave the DF again (see
+	// operatorWrite runs an es create or es delete write through the
+	// applier (Applier.WriteOperatorES): DF election goes on while the
+	// state file is written, and after a write that failed and was put back
+	// the applier reads the segment's attachment again (an RT4 may have read
+	// the map in between) and changes the DF only if an RT4 elected
+	// meanwhile. nil when BGP is off.
+	operatorWrite func(esi [bpf.ESILen]byte, write func() error) error
+	// operatorDF runs an es df-set or df-clear write through the applier,
+	// which tells election the operator gave the DF again (see
 	// Applier.WriteOperatorDF). nil when BGP is off.
 	operatorDF func(esi [bpf.ESILen]byte, write func() error) error
 	evpn       EvpnEsHook // RT4 auto-advertise hook; nil when off
@@ -113,9 +116,9 @@ func circuitName(c bpf.EsiCircuit) string {
 	return fmt.Sprintf("%s vlan %d bd %d", dev, c.VlanID, c.BdID)
 }
 
-// SetAttachmentSync installs syncAttachment. Call before serving.
-func (s *EthernetSegmentServer) SetAttachmentSync(f func(esi [bpf.ESILen]byte)) {
-	s.syncAttachment = f
+// SetOperatorWrite installs operatorWrite. Call before serving.
+func (s *EthernetSegmentServer) SetOperatorWrite(f func(esi [bpf.ESILen]byte, write func() error) error) {
+	s.operatorWrite = f
 }
 
 // SetOperatorDFWrite installs operatorDF. Call before serving.
@@ -123,12 +126,33 @@ func (s *EthernetSegmentServer) SetOperatorDFWrite(f func(esi [bpf.ESILen]byte, 
 	s.operatorDF = f
 }
 
-// syncAfterFailure tells the applier to read the segment's attachment again
-// after a write that failed.
-func (s *EthernetSegmentServer) syncAfterFailure(esi [bpf.ESILen]byte) {
-	if s.syncAttachment != nil {
-		s.syncAttachment(esi)
+// writeSegment runs write, a create or delete of esi, through
+// operatorWrite, which runs DF election again once it succeeds, before the
+// operator's next write of a segment. Without one it runs reElect itself.
+//
+// Election runs again after a create so that an RT4 received before it
+// (recorded in the applier's membership but skipped then, as the segment
+// was not attached) elects a DF without waiting for the next BGP event. It
+// runs for a segment that is not attached and after a delete too: the
+// applier writes the RT4 members of attached segments only to
+// esi_peer_map, and takes out those of one no longer attached.
+// write reports whether it changed anything (a delete of no segment
+// does not).
+func (s *EthernetSegmentServer) writeSegment(esi [bpf.ESILen]byte, write func() (bool, error)) (bool, error) {
+	var changed bool
+	if s.operatorWrite != nil {
+		err := s.operatorWrite(esi, func() error {
+			var err error
+			changed, err = write()
+			return err
+		})
+		return changed, err
 	}
+	changed, err := write()
+	if err == nil && changed && s.reElect != nil {
+		s.reElect(esi)
+	}
+	return changed, err
 }
 
 // SetSegments hands the server the Ethernet Segment book that saves them.
@@ -169,7 +193,9 @@ func (s *EthernetSegmentServer) deleteEsi(esi [bpf.ESILen]byte) (bool, error) {
 	return true, nil
 }
 
-// setDF writes the DF the operator gives esi (all-zero clears it).
+// setDF writes the DF the operator gives esi (all-zero clears it). It
+// returns the entry esi_map holds once the applier is done: an RT4 that
+// came during the write can have elected another DF.
 func (s *EthernetSegmentServer) setDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
 	if s.operatorDF == nil {
 		return s.writeDF(esi, df)
@@ -180,7 +206,13 @@ func (s *EthernetSegmentServer) setDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]
 		entry, err = s.writeDF(esi, df)
 		return err
 	})
-	return entry, err
+	if err != nil {
+		return nil, err
+	}
+	if cur, gerr := s.getEsi(esi); gerr == nil {
+		entry = cur
+	}
+	return entry, nil
 }
 
 func (s *EthernetSegmentServer) writeDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
@@ -282,8 +314,9 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if err := s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()); err != nil {
-		s.syncAfterFailure(esi)
+	if _, err := s.writeSegment(esi, func() (bool, error) {
+		return true, s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd())
+	}); err != nil {
 		return nil, err
 	}
 	s.afterCreate(esi, cfg, e)
@@ -308,15 +341,6 @@ func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSe
 // afterCreate runs the hooks that follow a create that succeeded. Caller
 // holds opMu.
 func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiConfig, e *v1.EthernetSegment) {
-	// A local attach is what lets DF election write esi_map. Re-run it now
-	// so an RT4 received before this create (recorded in the applier's
-	// membership but skipped at the time) elects a DF without waiting for
-	// the next BGP event. It runs for a segment that is not attached too:
-	// the applier writes the RT4 members of attached segments only to
-	// esi_peer_map, and an upsert to local_attached=false takes them out.
-	if s.reElect != nil {
-		s.reElect(esi)
-	}
 	if !cfg.LocalAttached {
 		s.warnCircuitsLeft(esi, "created as not attached")
 	}
@@ -375,17 +399,12 @@ func (s *EthernetSegmentServer) EsDelete(
 func (s *EthernetSegmentServer) deleteOne(esi [bpf.ESILen]byte) (bool, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	existed, err := s.deleteEsi(esi)
+	existed, err := s.writeSegment(esi, func() (bool, error) { return s.deleteEsi(esi) })
 	if err != nil {
-		s.syncAfterFailure(esi)
 		return false, err
 	}
 	if !existed {
 		return false, nil
-	}
-	// The applier takes the segment's RT4 members out of esi_peer_map.
-	if s.reElect != nil {
-		s.reElect(esi)
 	}
 	if s.evpn != nil {
 		s.evpn.DisableES(esi)

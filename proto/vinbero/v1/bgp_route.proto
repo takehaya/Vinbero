@@ -330,7 +330,7 @@ message BgpMupRoute {
   repeated string route_targets = 3;
   string prefix = 4; // isd segment prefix / t1st UE prefix (CIDR)
   string address = 5; // dsd direct-segment endpoint address
-  uint32 teid = 6; // t1st exact TEID / t2st TEID-prefix value
+  uint32 teid = 6; // t1st exact TEID / t2st TEID-prefix value (bits past teid_len are cleared)
   uint32 teid_len = 7; // t2st significant TEID prefix bits (t1st: 32)
   uint32 qfi = 8; // t1st QoS Flow Identifier
   uint32 rqi = 9; // t1st Reflective QoS Indicator
@@ -340,6 +340,12 @@ message BgpMupRoute {
   uint32 segment_id4 = 13; // BGP MUP Extended Community segment id (32-bit half)
   string srv6_sid = 14; // segment locator:function (SRv6 Services TLV)
   string next_hop = 15;
+  // route_targets_derived is set in MupList when route_targets were not given
+  // with the route but are the export route targets of the VRF binding of its
+  // RD for its family; they follow the binding as it changes. In a request,
+  // true makes route_targets ignored, so a route MupList returned can be sent
+  // back as it is and keeps following the binding.
+  bool route_targets_derived = 16;
 }
 
 message BgpAdvertiseMupRequest {

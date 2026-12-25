@@ -47,8 +47,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A tag without a patch level is the newest of its series. The two
+        # with one are older: their verifiers count the stack of a call chain
+        # differently from the newest of the same series.
         kernel:
+          - "6.1.112"
           - "6.1"
+          - "6.6.10"
           - "6.6"
           - "6.12"
           - "7.0"

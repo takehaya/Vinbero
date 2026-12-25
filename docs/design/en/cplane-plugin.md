@@ -752,7 +752,13 @@ The host logs the cause as a warning once per fault, and not again when a replay
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
 plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
 number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a reason is
-`the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
+`the plugin reported its input incomplete`. However many `INPUT_INCOMPLETE` results one status
+holds, the input fails once, for the reason of the first result (cut at 512 bytes). Before it
+decodes a status the host cuts its results to the number of events it delivered plus one, for a result
+about the whole batch such as the `INPUT_INCOMPLETE` the SDK's resolver adds after the result of each event
+when its work budget runs out. The first `INPUT_INCOMPLETE` is kept even past that number. `QUARANTINE`
+results are counted (`quarantined`) and logged in one line per batch, at most once a minute while
+the same reason repeats. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done
 cannot be published, so the host replays once more after the deletion. Unless a replay is already
 asked for, that replay waits as one after a replay that failed again (from 1 second after an input
@@ -896,6 +902,13 @@ declaration again does not change the wire.
 neither stdout nor a filesystem, so without log a plugin author has no way to investigate.
 Without a clock, liveness logic cannot be written. No other nondeterministic input is added
 until it is needed.
+
+A `log` line holds at most 4096 bytes, and lines past 64 a second are dropped, with one line the
+next second giving the number dropped. The warnings for an `apply_begin`, `apply_put` or
+`apply_commit` the host refused are written per kind for the first refusal and whenever the error
+changes; while the same error repeats it is counted and written at most once a minute with that count
+(`repeated`); the line of a changed error carries the number of failures not written since the line before (`unlogged_before`). Errors that differ only in their numbers (a transaction id, a count) are the same error. A line for a changed error counts against the same limit as `log`, and a string the
+plugin chose is cut at 512 bytes where the host quotes it.
 
 In the daemon, `on_tick` and `now_monotonic` share the same clock from startup, and
 recreating an instance does not move its origin. In the harness, the time advanced with
@@ -1447,7 +1460,18 @@ quotas, and composition uses the sum of the headend and advertisement quotas. Th
 4096 and the upper bound 131072; even with an unlimited quota, one declaration is capped there.
 A local SID declaration can also hold up to the number of SIDs the plugin holds, so that the held
 set can be declared again after the quota is lowered.
-A declaration's size limit is 512 bytes (wire size) per allowed entry, and the limit is never below 16 MiB.
+A declaration's size is not its wire size but what the host allocates to decode it (the struct of each
+message, strings, and the arrays of repeated fields), because an empty entry is 2 bytes on the wire and
+over 100 decoded. The limit is twice the earlier limit on the wire size (512 bytes per allowed entry,
+never below 16 MiB) plus 6144 bytes per entry. An entry the host takes, in the form a protobuf encoder
+writes, even alone in a chunk, costs no more than twice its wire size plus 6144 bytes (a headend with ten
+segments is about 1.2 KiB for 514 bytes; a route with 32 large communities and 16 sub-sub-TLVs of 1 byte,
+among the costliest per wire byte, about 4.6 KiB for 269), so a declaration within the earlier limit is
+still within it. Only forms no encoder writes (unknown fields, which the host does not read, a field given
+more than once, packed values split over records) and a group without headends naming small numbers as
+sources (the host hands out only large ones) cost more. At the default quotas the limit is 56 MiB,
+80 MiB for a composition. The host checks this size and that the transaction exists before it decodes
+a chunk, and refuses a chunk over the limit without decoding it.
 With an old host that does not send the envelope's `max_paths`, or a guest built with an old SDK
 that does not know the field, the default stays at 4096 paths, so holding more routes than that
 needs both host and guest at this version. Without the envelope's call timeout, from an old host or
