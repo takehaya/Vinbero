@@ -928,6 +928,12 @@ func bringUpDaemonDataPlane(
 		if err := restoreVRFs(cfg.VRFs, bindingVRFs, bgpEnabled, vrfBgpMgr.VRF(), vin.GetMapOperations(), vin.GetMapOperations(), vin.GetResourceManager(), lg); err != nil {
 			return err
 		}
+		// The bridges of the state file and of the config are there now,
+		// with their members: warn about the bridge-domain setups the data
+		// plane cannot serve.
+		if l2 := vin.L2Circuits(); l2 != nil {
+			l2.CheckSetups()
+		}
 		if err := purgeEarlierBGPState(vin.GetMapOperations(), bgpEnabled, cfg.BGP.Global.LocalASN, cfg.Setting.GracefulRestart.Enabled, lg); err != nil {
 			return err
 		}

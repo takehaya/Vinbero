@@ -27,6 +27,19 @@ import (
 // until it is configured: then a removal deletes as before, and the
 // identity rows are written but refuse nothing.
 
+// minHeldSidPrefixLen is the shortest SID whose removal is held. The held
+// marker drops every vrf 0 IPv6 packet its key covers that no longer SID
+// matches, so a hold of ::/0 or of a short prefix would drop the traffic
+// to every address under it, SRv6 or not, for the whole hold. The SIDs of
+// the usual locators are /48 or longer (the uN, uT and End.LBS of an F3216
+// uSID locator are /48); a shorter SID, which a classic locator with a
+// short prefix or a REPLACE-C-SID locator with a short block can give, is
+// deleted at once at any hold time.
+const minHeldSidPrefixLen = 48
+
+// sidHoldable reports whether the removal of the SID at key is held.
+func sidHoldable(key *LpmKeyV6) bool { return key.Prefixlen >= minHeldSidPrefixLen }
+
 // SidIdentMapName is the pin name of the identity rows, next to the pinned
 // maps of the collection.
 const SidIdentMapName = "sid_function_ident_map"
@@ -665,8 +678,10 @@ func (m *MapOperations) staleSidRows(all map[LpmKeyV6]bool) (idents, owners []Lp
 // rows that mean nothing (a row it cannot delete is logged: H5 rows are
 // deleted again before a create at their key, or at the next start) and
 // starts a full hold for every held key; with a zero hold time it ends
-// them. An error means the held keys are not known, or one could not be
-// ended: the start must not go on.
+// them, and it ends a held key shorter than minHeldSidPrefixLen at any
+// hold time (left by an earlier version). holds counts the holds it starts,
+// not the ones it ends. An error means the held keys are not known, or one
+// could not be ended: the start must not go on.
 func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
@@ -689,15 +704,16 @@ func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 		m.sidLog().Warn("SID rows left by a stop not all deleted", zap.Error(rowErrs))
 	}
 	for i := range held {
-		if m.sidHoldTime > 0 {
+		if m.sidHoldTime > 0 && sidHoldable(&held[i]) {
 			m.sidHolds[held[i]] = m.sidNow().Add(m.sidHoldTime)
+			holds++
 			continue
 		}
 		if err := m.endSidHoldLocked(&held[i]); err != nil {
-			return len(held), 0, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&held[i]), err)
+			return holds, 0, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&held[i]), err)
 		}
 	}
-	return len(held), len(idents) + len(owners), nil
+	return holds, len(idents) + len(owners), nil
 }
 
 // sidCapacityError adds, for a full map, the counts of live and held keys

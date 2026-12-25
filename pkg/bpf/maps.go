@@ -1893,7 +1893,8 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if exists && cur == heldSidEntry {
 		return false, nil
 	}
-	if exists && m.sidHoldTime > 0 && m.sidIdents != nil {
+	holding := m.sidHoldTime > 0 && m.sidIdents != nil
+	if exists && holding && sidHoldable(key) {
 		if err := m.holdSidLocked(key, cur); err != nil {
 			return false, err
 		}
@@ -1927,6 +1928,10 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		if existed, err = deleteMapKeyExisted(m.objs.SidFunctionMap, key); err != nil {
 			return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 		}
+	}
+	if existed && holding {
+		m.sidLog().Info("SID shorter than the shortest held prefix deleted at once, not held",
+			zap.String("prefix", triggerPrefix), zap.Int("min_held_prefix_len", minHeldSidPrefixLen))
 	}
 
 	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree

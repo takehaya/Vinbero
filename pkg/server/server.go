@@ -110,6 +110,7 @@ type Server struct {
 	bgpPolicySrv *BgpPolicyServer
 	srPolicySrv  *SrPolicyServer
 	mupSrv       *MupServer
+	vrfSrv       *VrfServer // set by Setup
 	peerMgr      bgp.PeerManager
 	policyCtrl   bgp.PolicyController
 }
@@ -553,6 +554,9 @@ func (s *Server) Setup() {
 	}
 	vrfServer.SetLogger(s.logger)
 	vrfServer.SetL2CircuitPorts(s.mapOps.HeadendL2Ports)
+	if s.l2Circuits != nil {
+		vrfServer.SetBridgeMemberCheck(s.l2Circuits.CheckBridgeMembers)
+	}
 	if checker, ok := s.devices.(interface{ AttachedIfindex(string) (uint32, bool) }); ok {
 		vrfServer.SetDeviceAttached(checker.AttachedIfindex)
 	}
@@ -560,6 +564,7 @@ func (s *Server) Setup() {
 	if s.vrfPolicyStore != nil {
 		vrfServer.SetPolicyStore(s.vrfPolicyStore)
 	}
+	s.vrfSrv = vrfServer
 	path, handler = vinberov1connect.NewVrfServiceHandler(vrfServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered VrfService", zap.String("path", path))
