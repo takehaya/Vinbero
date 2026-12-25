@@ -76,9 +76,9 @@ message SidFunction {
   uint32 args_offset = 15; // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
   string gtp_v4_src_addr = 16; // GTP4 outer IPv4 source address (End.M.GTP4.E)
   uint32 table_id = 17; // VLAN table ID (End.DX2V: VLAN cross-connect scope)
-  bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
-  string plugin_aux_json = 19; // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw. Requires a plugin action, like plugin_aux_raw.
-  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase. Get / List report it only for an index the SID's plugin slot owns (see aux_index).
+  bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Mutually exclusive with plugin_aux_json and plugin_aux_index (giving two or more reports the SID in SidFunctionCreateResponse.errors and creates the other SIDs of the request). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
+  string plugin_aux_json = 19; // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw and plugin_aux_index. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1).
+  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw and plugin_aux_json. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report it only for an index the SID's plugin slot owns (see aux_index).
 
   // Allocate the SID from a registered locator pool. Mutually exclusive
   // with trigger_prefix: requests that set both fields are rejected with
