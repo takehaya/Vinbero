@@ -1,6 +1,7 @@
 package netresource
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -95,87 +96,170 @@ func NewResourceManager(statePath string, logger *zap.Logger) (*ResourceManager,
 // A VRF recorded on a table the kernel reserves fails the boot before any
 // device or route is added. A port two records list is settled on one of
 // them next (settleSharedMembersLocked).
+//
+// The unreachable defaults a VRF is to get are saved as pending right
+// before its device is reconciled (PendingUnreachable), and the state is
+// saved also when
+// the reconcile fails part way: the records then list the routes the pass
+// added and gave up, so that neither a failed nor an interrupted start leaves
+// a route Vinbero added to the operator.
 // Called once at startup before any API requests.
 func (m *ResourceManager) Reconcile() error {
-	fix := func(name string, err error) error {
-		return fmt.Errorf("reconcile %s from state %s: %w (restore the device / its members, or remove the entry from the state file, then restart)", name, m.statePath, err)
-	}
-
 	if err := m.refuseReservedTables(); err != nil {
 		return err
 	}
 
-	// The locked section is a closure so the unlock is deferred (panic-safe)
-	// while persist still runs outside the lock (RWMutex is not reentrant).
-	empty := false
-	err := func() error {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		empty = len(m.state.Bridges) == 0 && len(m.state.VRFs) == 0 && len(m.state.IRBs) == 0
-		if err := m.settleSharedMembersLocked(); err != nil {
-			return fmt.Errorf("reconcile the members recorded in state %s: %w", m.statePath, err)
-		}
-
-		for i := range m.state.Bridges {
-			b := &m.state.Bridges[i]
-			if err := m.reconcileBridgeLocked(b); err != nil {
-				return fix("bridge "+b.Name, err)
-			}
-		}
-
-		// Every record's unreachable-default setting is settled first (the
-		// config's wins), so no table gets a route the config has opted out of,
-		// and a record that now opts out gives back the routes it added.
-		for i := range m.state.VRFs {
-			if err := m.decideUnreachableLocked(i); err != nil {
-				return fix("vrf "+m.state.VRFs[i].Name, err)
-			}
-		}
-		// Each table is checked for L2 headend circuits once, over every
-		// port that will be on it, before any VRF on it is processed, and
-		// the routes a table that stays open has are removed first.
-		checked := map[uint32]bool{}
-		for i := range m.state.VRFs {
-			v := m.state.VRFs[i]
-			if checked[v.TableID] {
-				continue
-			}
-			checked[v.TableID] = true
-			if _, err := m.checkTable(m.state.VRFs, v.Name, v.TableID, nil, v.OptedOut()); err != nil {
-				return fix("vrf "+v.Name, err)
-			}
-		}
-		m.openHeldTablesLocked()
-		// The l3mdev rule is not added here (false below): the config, read
-		// after this, may have changed the VRF's enable_l3mdev_rule. The
-		// VRF reconcile adds it once the setting is known (KeepL3mdevRule).
-		for i := range m.state.VRFs {
-			v := &m.state.VRFs[i]
-			if err := m.reconcileVrfLocked(v); err != nil {
-				return fix("vrf "+v.Name, err)
-			}
-		}
-		m.openHeldTablesLocked()
-		for i := range m.state.IRBs {
-			irb := &m.state.IRBs[i]
-			if err := m.reconcileIRBLocked(irb); err != nil {
-				return fix("irb "+irb.BridgeName, err)
-			}
-		}
-		return nil
-	}()
-	if err != nil {
-		return err
+	empty, err := m.reconcilePrepare()
+	if err == nil {
+		err = m.reconcileVrfsAndIRBs()
 	}
+	m.mu.Lock()
+	m.dropRecordedPendingLocked()
+	m.mu.Unlock()
 	if empty {
 		// Nothing to protect and nothing to refresh: skipping the persist
 		// keeps a deployment that uses no VRF/bridge features booting even
 		// when the state directory is unwritable (read-only /var/lib, a
 		// container without the volume). With entries present a persist
 		// failure IS boot-fatal -- their refreshed ifindexes must land.
-		return nil
+		return err
 	}
-	return m.persist()
+	perr := m.persist()
+	switch {
+	case err == nil:
+		return perr
+	case perr != nil:
+		return errors.Join(err, fmt.Errorf("persist state after the failed reconcile: %w", perr))
+	}
+	return err
+}
+
+// reconcileFix wraps the error of the entry name with the repair hint.
+func (m *ResourceManager) reconcileFix(name string, err error) error {
+	return fmt.Errorf("reconcile %s from state %s: %w (restore the device / its members, or remove the entry from the state file, then restart)", name, m.statePath, err)
+}
+
+// reconcilePrepare is the part of Reconcile before the VRF devices: what an
+// earlier run left pending, the shared members, the bridges, every
+// record's unreachable-default setting and the tables' L2 circuit check. It
+// reports whether the state has nothing to reconcile (empty). It takes m.mu;
+// the unlock is deferred (panic-safe) while the persists run outside the
+// lock (RWMutex is not reentrant).
+func (m *ResourceManager) reconcilePrepare() (empty bool, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	empty = len(m.state.Bridges) == 0 && len(m.state.VRFs) == 0 && len(m.state.IRBs) == 0 &&
+		len(m.state.UnreachablePending) == 0
+	// First, so that what is pending is never dropped unsettled below.
+	m.resolvePendingLocked()
+	if err := m.settleSharedMembersLocked(); err != nil {
+		return empty, fmt.Errorf("reconcile the members recorded in state %s: %w", m.statePath, err)
+	}
+
+	for i := range m.state.Bridges {
+		b := &m.state.Bridges[i]
+		if err := m.reconcileBridgeLocked(b); err != nil {
+			return empty, m.reconcileFix("bridge "+b.Name, err)
+		}
+	}
+
+	// Every record's unreachable-default setting is settled first (the
+	// config's wins), so no table gets a route the config has opted out of,
+	// and a record that now opts out gives back the routes it added.
+	for i := range m.state.VRFs {
+		if err := m.decideUnreachableLocked(i); err != nil {
+			return empty, m.reconcileFix("vrf "+m.state.VRFs[i].Name, err)
+		}
+	}
+	// Each table is checked for L2 headend circuits once, over every
+	// port that will be on it, before any VRF on it is processed, and
+	// the routes a table that stays open has are removed first.
+	checked := map[uint32]bool{}
+	for i := range m.state.VRFs {
+		v := m.state.VRFs[i]
+		if checked[v.TableID] {
+			continue
+		}
+		checked[v.TableID] = true
+		if _, err := m.checkTable(m.state.VRFs, v.Name, v.TableID, nil, v.OptedOut()); err != nil {
+			return empty, m.reconcileFix("vrf "+v.Name, err)
+		}
+	}
+	m.openHeldTablesLocked()
+	return empty, nil
+}
+
+// reconcileVrfsAndIRBs is the rest of Reconcile: the VRF devices, with
+// their unreachable defaults, and the IRBs. A VRF that is to get a route
+// it does not own has it saved as pending first, and its record saved
+// right after, so that the pending record covers only that VRF's add. It
+// takes m.mu, and lets it go for each save: nothing else runs during the
+// boot.
+func (m *ResourceManager) reconcileVrfsAndIRBs() error {
+	for i := 0; ; i++ {
+		done, err := m.reconcileVrfAt(i)
+		if err != nil {
+			return err
+		}
+		if done {
+			break
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.openHeldTablesLocked()
+	for i := range m.state.IRBs {
+		irb := &m.state.IRBs[i]
+		if err := m.reconcileIRBLocked(irb); err != nil {
+			return m.reconcileFix("irb "+irb.BridgeName, err)
+		}
+	}
+	return nil
+}
+
+// reconcileVrfAt reconciles the VRF record at i (reconcileVrfLocked); done
+// is set past the last one. What the VRF may add is pending, and saved,
+// while it runs.
+func (m *ResourceManager) reconcileVrfAt(i int) (done bool, err error) {
+	m.mu.Lock()
+	if i >= len(m.state.VRFs) {
+		m.mu.Unlock()
+		return true, nil
+	}
+	v := m.state.VRFs[i]
+	marked := m.markPendingLocked(v.Name, v.TableID, m.pendingFamiliesLocked(v.Name, v.TableID, v.OptedOut()))
+	m.mu.Unlock()
+	if marked {
+		if err := m.persist(); err != nil {
+			return false, fmt.Errorf("persist state before adding the unreachable defaults of VRF %s: %w", v.Name, err)
+		}
+	}
+	m.mu.Lock()
+	// The l3mdev rule is not added here (false below): the config, read
+	// after this, may have changed the VRF's enable_l3mdev_rule. The VRF
+	// reconcile adds it once the setting is known (KeepL3mdevRule).
+	err = m.reconcileVrfLocked(&m.state.VRFs[i])
+	m.dropPendingLocked(v.Name, v.TableID) // the record lists what the pass added
+	m.mu.Unlock()
+	if err != nil {
+		return false, m.reconcileFix("vrf "+v.Name, err)
+	}
+	if marked {
+		if err := m.persist(); err != nil {
+			return false, fmt.Errorf("persist state after adding the unreachable defaults of VRF %s: %w", v.Name, err)
+		}
+	}
+	return false, nil
+}
+
+// dropRecordedPendingLocked drops what is pending for the VRFs that have a
+// record on the table: the VRF pass has recorded what it added, and added
+// nothing for a VRF it did not reach. What a create without a record left
+// pending stays (resolvePendingLocked). Callers hold m.mu.
+func (m *ResourceManager) dropRecordedPendingLocked() {
+	for _, v := range m.state.VRFs {
+		m.dropPendingLocked(v.Name, v.TableID)
+	}
 }
 
 // reconcileBridgeLocked recreates or adopts the device of one bridge record,
@@ -202,7 +286,7 @@ func (m *ResourceManager) reconcileBridgeLocked(b *ManagedBridge) error {
 }
 
 // reconcileVrfLocked is reconcileBridgeLocked for a VRF record. It leaves the
-// l3mdev rule alone (see Reconcile). Callers hold m.mu.
+// l3mdev rule alone (see reconcileVrfAt). Callers hold m.mu.
 func (m *ResourceManager) reconcileVrfLocked(v *ManagedVrf) error {
 	plan, err := planMembers(v.Members)
 	if err != nil {
@@ -217,11 +301,12 @@ func (m *ResourceManager) reconcileVrfLocked(v *ManagedVrf) error {
 			zap.String("name", v.Name), zap.Uint32("table_id", v.TableID))
 		ifindex, added, err = m.createVrfNetlink(m.state.VRFs, v.Name, v.TableID, &plan, false, v.OptedOut())
 	}
+	// On a failure added holds the routes that could not be removed again.
+	v.addUnreachableFamilies(added)
 	if err != nil {
 		return err
 	}
 	v.Ifindex = ifindex
-	v.addUnreachableFamilies(added)
 	return nil
 }
 

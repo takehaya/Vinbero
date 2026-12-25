@@ -1,0 +1,164 @@
+package netresource
+
+import (
+	"slices"
+
+	"go.uber.org/zap"
+)
+
+// PendingUnreachable records, before the add, the unreachable defaults a
+// create, an adopt or the startup reconcile of a VRF is about to add to its
+// table. Only an add that succeeds makes a route Vinbero's, and the VRF's
+// record says so only once it is saved; if the process ends in between, the
+// route would otherwise count as the operator's from then on, and a delete or
+// an opt-out would leave it in the table. The next start gives the families
+// still pending to the VRF's record (resolvePendingLocked).
+type PendingUnreachable struct {
+	VRF      string   `json:"vrf"`
+	TableID  uint32   `json:"table_id"`
+	Families []string `json:"families"`
+}
+
+// pendingFamiliesLocked returns the families the VRF name would add to
+// table: both (IPv4 only once the host has turned out to have no IPv6),
+// less those its record on the table already owns. None when
+// the routes are not to be added (opt-out, open tables, a table the boot
+// holds open). Callers hold m.mu.
+func (m *ResourceManager) pendingFamiliesLocked(name string, table uint32, noUnreachableDefault bool) []string {
+	if noUnreachableDefault || m.tablesOpen || m.tableWantedOpen(table) {
+		return nil
+	}
+	var owned []string
+	if i := slices.IndexFunc(m.state.VRFs, func(v ManagedVrf) bool { return v.Name == name && v.TableID == table }); i >= 0 {
+		owned = m.state.VRFs[i].UnreachableDefaultAdded
+	}
+	var out []string
+	for _, f := range []string{familyIPv4, familyIPv6} {
+		if f == familyIPv6 && m.noIPv6Logged.Load() {
+			continue // no IPv6 on the host: nothing is added
+		}
+		if !slices.Contains(owned, f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// tableWantedOpen reports whether the boot holds table open for an L2
+// headend circuit (checkTable). It takes heldMu.
+func (m *ResourceManager) tableWantedOpen(table uint32) bool {
+	m.heldMu.Lock()
+	defer m.heldMu.Unlock()
+	_, wanted := m.wantOpen[table]
+	return wanted
+}
+
+// markPendingLocked records that the VRF name may add families to table
+// and reports whether it recorded anything. Callers hold m.mu and save the
+// state before the add.
+func (m *ResourceManager) markPendingLocked(name string, table uint32, families []string) bool {
+	if len(families) == 0 {
+		return false
+	}
+	if i := m.pendingIndexLocked(name, table); i >= 0 {
+		p := &m.state.UnreachablePending[i]
+		p.Families = mergeFamilies(p.Families, families)
+		return true
+	}
+	m.state.UnreachablePending = append(m.state.UnreachablePending,
+		PendingUnreachable{VRF: name, TableID: table, Families: slices.Clone(families)})
+	return true
+}
+
+// dropPendingLocked removes what is pending for the VRF name on table: its
+// record now lists the routes the call added, or the call removed them
+// again. Callers hold m.mu.
+func (m *ResourceManager) dropPendingLocked(name string, table uint32) {
+	m.state.UnreachablePending = slices.DeleteFunc(m.state.UnreachablePending, func(p PendingUnreachable) bool {
+		return p.VRF == name && p.TableID == table
+	})
+	if len(m.state.UnreachablePending) == 0 {
+		m.state.UnreachablePending = nil
+	}
+}
+
+// markPending records, and saves, what CreateVrf is about to add. It
+// returns what was pending for the VRF on the table before (stale: a create
+// of an earlier run whose routes the start could not remove) and whether it
+// recorded anything. A failed save is logged and the create goes on: the
+// state is then saved with the create's record, as before the write-ahead
+// record existed.
+func (m *ResourceManager) markPending(name string, table uint32, noUnreachableDefault bool) (stale []string, marked bool) {
+	m.mu.Lock()
+	if i := m.pendingIndexLocked(name, table); i >= 0 {
+		stale = slices.Clone(m.state.UnreachablePending[i].Families)
+	}
+	marked = m.markPendingLocked(name, table, m.pendingFamiliesLocked(name, table, noUnreachableDefault))
+	var g uint64
+	if marked {
+		g = m.stageLocked()
+	}
+	m.mu.Unlock()
+	if !marked {
+		return stale, false
+	}
+	if err := m.waitDurable(g); err != nil {
+		m.logger.Warn("cannot save the unreachable defaults a VRF create is about to add; the create goes on",
+			zap.String("vrf", name), zap.Uint32("table_id", table), zap.Error(err))
+	}
+	return stale, true
+}
+
+// settlePending leaves, and saves, only families pending for the VRF on
+// table after a failed CreateVrf: those still in the table, which the call
+// could not remove or an earlier run left. None drops the entry.
+func (m *ResourceManager) settlePending(name string, table uint32, families []string) error {
+	m.mu.Lock()
+	m.dropPendingLocked(name, table)
+	m.markPendingLocked(name, table, families)
+	g := m.stageLocked()
+	m.mu.Unlock()
+	return m.waitDurable(g)
+}
+
+func (m *ResourceManager) pendingIndexLocked(name string, table uint32) int {
+	return slices.IndexFunc(m.state.UnreachablePending, func(p PendingUnreachable) bool {
+		return p.VRF == name && p.TableID == table
+	})
+}
+
+// mergeFamilies returns a with the families of b it lacks.
+func mergeFamilies(a, b []string) []string {
+	out := slices.Clone(a)
+	for _, f := range b {
+		if !slices.Contains(out, f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// resolvePendingLocked settles, at the start, what an earlier run had
+// recorded as pending and not settled before it ended. The VRF's record on
+// the table, if there is one, owns the families from now on: a removal
+// finds a family whose add never happened gone, and the next add puts it
+// in. Without such a record the create never saved one, and the routes go as
+// a deleted VRF's do (releaseRoutesLocked); one whose removal fails stays
+// pending for the next start. Callers hold m.mu.
+func (m *ResourceManager) resolvePendingLocked() {
+	var kept []PendingUnreachable
+	for _, p := range m.state.UnreachablePending {
+		i := slices.IndexFunc(m.state.VRFs, func(v ManagedVrf) bool { return v.Name == p.VRF && v.TableID == p.TableID })
+		if i >= 0 {
+			m.state.VRFs[i].addUnreachableFamilies(p.Families)
+			continue
+		}
+		if left, err := m.releaseRoutesLocked(p.VRF, p.TableID, p.Families); err != nil {
+			m.logger.Error("cannot remove the unreachable default of a VRF create that ended before its record was saved; the next start tries again",
+				zap.String("vrf", p.VRF), zap.Uint32("table_id", p.TableID), zap.Error(err))
+			p.Families = left
+			kept = append(kept, p)
+		}
+	}
+	m.state.UnreachablePending = kept
+}
