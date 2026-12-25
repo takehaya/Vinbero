@@ -97,7 +97,7 @@ path の識別は `{rd, PathSource}` です。RD が PE を、`PathSource` が p
 
 program する member は SID で dedupe して SID 順に並べ、8 本で打ち切ります。並び順を固定するのは見た目のためではありません。data plane は member 数の剰余で path を選ぶので、Go の map 反復順に依存すると同じ path 集合でも reconcile のたびに flow の分散先が変わってしまいます。同じ SID に解決する path は転送結果が同じなので dedupe します。両方 program すると、その PE の取り分だけが黙って倍になります。
 
-applier に届いた path はすべて member になり、どの member も同じ weight です。優先するのは、宛先の path に fresh なものが 1 本でもある間、LLGR で stale になった path を外すことだけです。LOCAL_PREF、AS_PATH の長さ、MED など、BGP の best path 選択の基準は見ません。[srv6_bgp.md](srv6_bgp.md) のほかの経路と同じです。PE1 が LOCAL_PREF 200、PE2 が LOCAL_PREF 50 で同じ prefix を別の RD で広告し、両方の path がこのノードに届くと、flow の約半分が PE2 へ送られます。SID が 8 個を超えると並べた順で先頭の 8 個を残すので、優先したい PE が group から外れることもあります。SID は数値でなく文字列として並べます (`fc00:0:10::` は `fc00:0:9::` より前です)。1 台の PE に送り、別の PE を予備に置く構成は、主の PE が生きている間に予備の path がこのノードに届かないときにだけ成り立ちます。
+import され、使える service SID をもつ path はすべて member になり (上のとおり SID ごとに 1 つ)、どの member も同じ weight です。優先するのは、宛先の path に fresh なものが 1 本でもある間、LLGR で stale になった path を外すことだけです。LOCAL_PREF、AS_PATH の長さ、MED など、BGP の best path 選択の基準は見ません。[srv6_bgp.md](srv6_bgp.md) のほかの経路と同じです。PE1 が LOCAL_PREF 200、PE2 が LOCAL_PREF 50 で同じ prefix を別の RD で広告し、両方の path がこのノードに届くと、flow の約半分が PE2 へ送られます。SID が 8 個を超えると並べた順で先頭の 8 個を残すので、優先したい PE が group から外れることもあります。SID は数値でなく文字列として並べます (`fc00:0:10::` は `fc00:0:9::` より前です)。1 台の PE に送り、別の PE を予備に置く構成は、主の PE が生きている間に予備の path がこのノードに届かないときにだけ成り立ちます。
 
 - PE が同じ RD を使い、このノードは best path だけを送る route reflector から経路を受け取る (このノードへの ADD-PATH の送信を使わない)。route reflector が LOCAL_PREF で選び、主の PE が withdraw すると予備の path を代わりに送ります。
 - 予備の PE は、主の PE が生きている間その prefix を広告しない。たとえば、主の経路を import したら自分の経路を withdraw する構成です。
