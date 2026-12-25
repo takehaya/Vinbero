@@ -65,6 +65,11 @@ func (h *host) Commit(generation uint64) cplane.Status {
 		return cplane.StatusInternal
 	}
 	if err := h.ops.ApplyCommit(generation); err != nil {
+		var accepted interface{ Accepted() bool }
+		if errors.As(err, &accepted) && accepted.Accepted() {
+			h.logger.Info("plugin apply_commit accepted with routes waiting", zap.Error(err))
+			return cplane.StatusWaiting
+		}
 		h.logger.Warn("plugin apply_commit failed", zap.Error(err))
 		var denied interface{ Denied() bool }
 		if errors.As(err, &denied) && denied.Denied() {

@@ -1,0 +1,209 @@
+package cplane
+
+import (
+	"errors"
+	"maps"
+	"net/netip"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
+	"github.com/takehaya/vinbero/sdk/go/cplane/opaquecontroller"
+)
+
+// commitLocalSIDs commits a LOCAL_SID declaration through the host calls.
+func commitLocalSIDs(t *testing.T, ops *PluginOps, sids ...*v1.PluginLocalSid) error {
+	t.Helper()
+	gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID))
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	chunk, err := proto.Marshal(&v1.PluginApplyChunk{LocalSids: sids})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := ops.ApplyPut(gen, chunk); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	return ops.ApplyCommit(gen)
+}
+
+// livePrefixes is what the owner originates, by prefix and next hop.
+func livePrefixes(set *AdvertiseSet, owner bpf.OwnerTag) map[string]string {
+	out := map[string]string{}
+	for _, r := range set.LiveRoutes(owner) {
+		out[r.Prefix] = r.NextHop
+	}
+	return out
+}
+
+// One route BGP refuses -- another producer that takes no lease, such as an
+// operator's RPC, originates the same NLRI -- does not stop the rest of the
+// declaration: the routes after it are advertised and updated, the one
+// refused waits and is retried, and the commit says the declaration was
+// accepted.
+func TestAnAdvertiseCommitGoesOnPastARefusedRoute(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	adv := set.adv.(*fakeAdvertiser)
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.0.1.0/24"), declaredVPNRoute("10.0.8.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	adv.mu.Lock()
+	adv.failOn = "10.0.2.0/24"
+	adv.mu.Unlock()
+	moved := declaredVPNRoute("10.0.8.0/24")
+	moved.NextHop = "2001:db8::2"
+	err := declareAdvertise(t, ops, declaredVPNRoute("10.0.2.0/24"), declaredVPNRoute("10.0.3.0/24"), moved)
+	var waiting *RoutesWaitingError
+	if !errors.As(err, &waiting) || !waiting.Accepted() || waiting.Declared != 3 || waiting.Waiting != 1 {
+		t.Fatalf("commit: err = %v, want it accepted with one route waiting", err)
+	}
+	want := map[string]string{"10.0.3.0/24": "2001:db8::1", "10.0.8.0/24": "2001:db8::2"}
+	if got := livePrefixes(set, ownerA); !maps.Equal(got, want) {
+		t.Fatalf("the plugin originates %v, want %v", got, want)
+	}
+	if n := ops.PendingDeclarations(); n != 1 {
+		t.Fatalf("%d declarations pending, want the one with a refused route", n)
+	}
+	adv.mu.Lock()
+	adv.failOn = ""
+	adv.mu.Unlock()
+	ops.RetryPending()
+	want["10.0.2.0/24"] = "2001:db8::1"
+	if got := livePrefixes(set, ownerA); !maps.Equal(got, want) {
+		t.Fatalf("after the retry the plugin originates %v, want %v", got, want)
+	}
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("%d declarations pending after the retry advertised every route", n)
+	}
+}
+
+// A local SID declaration that drops a SID withdraws every route naming it,
+// each on its own: one withdrawal that fails does not keep the others on the
+// wire.
+func TestALocalSIDApplyWithdrawsEachReferenceOnItsOwn(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	adv := set.adv.(*fakeAdvertiser)
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), declaredVPNRoute("10.8.0.0/24"), declaredVPNRoute("10.9.0.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	adv.mu.Lock()
+	adv.failWithdraw = "10.8.0.0/24"
+	adv.mu.Unlock()
+	if err := commitLocalSIDs(t, ops); err == nil {
+		t.Fatal("a local SID apply whose withdrawal failed reported success")
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 1 || got["10.8.0.0/24"] == "" {
+		t.Fatalf("the plugin originates %v, want only the route whose withdrawal failed", got)
+	}
+}
+
+// A route naming a SID the plugin has not been allocated yet waits, and goes
+// out when the plugin's next local SID declaration allocates it: the commit
+// is accepted, not refused, and the plugin need not declare the route again.
+func TestARouteWaitsForItsSIDUntilTheNextLocalSIDApply(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	early := declaredVPNRoute("10.6.0.0/24")
+	early.Srv6Sid = "fd00:1::2" // the fake allocator's next address
+	err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), early)
+	var waiting *RoutesWaitingError
+	if !errors.As(err, &waiting) || waiting.Waiting != 1 {
+		t.Fatalf("commit: err = %v, want it accepted with the route on the unallocated SID waiting", err)
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 1 || got["10.7.0.0/24"] == "" {
+		t.Fatalf("the plugin originates %v, want only the route on its SID", got)
+	}
+	if n := ops.PendingDeclarations(); n != 1 {
+		t.Fatalf("%d declarations pending, want 1 while a route waits", n)
+	}
+	ops.RetryPending()
+	if got := livePrefixes(set, ownerA); len(got) != 1 {
+		t.Fatalf("a retry advertised %v before the SID was allocated", got)
+	}
+	if err := commitLocalSIDs(t, ops,
+		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
+		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	if !ops.localSIDs.OwnsSID(ownerA, netip.MustParseAddr("fd00:1::2")) {
+		t.Fatalf("the fixture's allocation moved: the plugin holds %v", ops.localSIDs.LiveSIDs(ownerA))
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 2 || got["10.6.0.0/24"] == "" {
+		t.Fatalf("after the SID was allocated the plugin originates %v, want both routes", got)
+	}
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("%d declarations pending after every route went out", n)
+	}
+}
+
+// An opaque route of a family that carries an RD, declared before
+// publication and refused by another producer's lease at the publication,
+// is advertised once the lease is released: the declaration kept is the one
+// the plugin wrote, with the RD bytes zero, not one with the RD the host
+// stamped, which a check of the plugin's input would refuse.
+func TestAnOpaqueRouteHeldThroughAFailedPublicationIsAdvertisedLater(t *testing.T) {
+	spec := registerTestSliceSessionFamily(t)
+	bindings := testBindings()
+	blue, _ := bindings.Get(testVRF)
+	blue.Families = map[bgp.Family]vrfbgp.FamilyPolicy{
+		spec.Name: {RouteTargets: []vrfbgp.RouteTarget{{RT: testRD, Direction: vrfbgp.DirectionBoth}}},
+	}
+	bindings.set(testVRF, blue)
+	scope := testScope()
+	scope.OpaqueFamilies = []string{string(spec.Name)}
+	guard := NewGuard(scope, testLocators(), bindings)
+	nlri, err := opaquecontroller.EncodeSliceSessionNLRI(opaquecontroller.SliceSessionNLRI{
+		Prefix: netip.MustParsePrefix("10.200.1.0/24"), QFI: 5, SessionArg: 0x11112222,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases := NewLeases()
+	adv := &fakeOpaqueAdvertiser{fakeAdvertiser: &fakeAdvertiser{}}
+	set := NewAdvertiseSet(adv, leases)
+	caps, err := wasm.ParseCapabilities([]string{"advertise"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: set,
+		Capabilities: caps, Guard: guard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := AdvertisedRoute{Family: spec.Name, VRF: testVRF, NextHop: "fd00:1::1", OpaqueNLRI: nlri}
+	resolved, err := guard.resolveAdvertised(declared)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if err := leases.Acquire(LeaseAdvertise, resolved.key(), ownerB); err != nil {
+		t.Fatalf("taking the key: %v", err)
+	}
+	ops.mu.Lock()
+	ops.published = false
+	ops.mu.Unlock()
+	if err := declareAdvertise(t, ops, &v1.PluginAdvertisedRoute{
+		Family: string(spec.Name), Vrf: testVRF, NextHop: "fd00:1::1", OpaqueNlri: nlri,
+	}); err != nil {
+		t.Fatalf("a commit before publication: %v", err)
+	}
+	_ = ops.Publish()
+	if n := set.LiveCount(ownerA); n != 0 {
+		t.Fatalf("the plugin originates %d routes on a key another producer holds", n)
+	}
+	leases.Release(LeaseAdvertise, resolved.key(), ownerB)
+	ops.RetryPending()
+	live := set.LiveRoutes(ownerA)
+	if len(live) != 1 || live[0].OpaqueRouteKey != resolved.OpaqueRouteKey {
+		t.Fatalf("after the lease was released the plugin originates %+v, want the opaque route", live)
+	}
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("%d declarations pending after the route went out", n)
+	}
+}

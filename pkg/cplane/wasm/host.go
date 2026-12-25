@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/tetratelabs/wazero"
@@ -26,6 +27,12 @@ const (
 	// StatusInternal means the host failed for reasons the guest cannot
 	// act on.
 	StatusInternal int32 = 3
+	// StatusWaiting means apply_commit accepted the declaration, which
+	// replaced the previous one, but part of it is not applied yet: some
+	// routes of an ADVERTISE declaration wait for a binding, a SID, a
+	// lease or BGP, and follow on their own. Unlike the statuses above,
+	// nothing needs declaring again.
+	StatusWaiting int32 = 4
 )
 
 // linkHost defines the host module the guest imports from. Every function
@@ -232,8 +239,13 @@ func (i *Instance) hostApplyCommit(_ context.Context, generation int64) int32 {
 		return StatusInvalid
 	}
 	if err := i.ops.ApplyCommit(uint64(generation)); err != nil {
+		status := commitStatus(err)
+		if status == StatusWaiting {
+			i.logger.Info("plugin apply_commit accepted with routes waiting", zap.Error(err))
+			return status
+		}
 		i.logger.Warn("plugin apply_commit failed", zap.Error(err))
-		return commitStatus(err)
+		return status
 	}
 	return StatusOK
 }
@@ -251,6 +263,10 @@ func (i *Instance) hostApplyAbort(_ context.Context, generation int64) {
 // set -- so that case is distinguished from a host-side failure it can do
 // nothing about.
 func commitStatus(err error) int32 {
+	var accepted interface{ Accepted() bool }
+	if errors.As(err, &accepted) && accepted.Accepted() {
+		return StatusWaiting
+	}
 	if isDenied(err) {
 		return StatusDenied
 	}

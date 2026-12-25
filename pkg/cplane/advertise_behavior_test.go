@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -148,8 +149,10 @@ func TestAdvertiseRefusesAnUnclaimedBehavior(t *testing.T) {
 	}
 }
 
-// A built-in behavior on a SID the plugin was never allocated is refused
-// for the SID, and on its own SID for the behavior.
+// A built-in behavior the plugin did not claim is refused, on its own SID
+// or another party's. A route on a SID the plugin was never allocated is not
+// advertised: it waits for the plugin's next local SID apply, and the commit
+// says why.
 func TestAdvertiseRefusesABuiltinBehaviorItDoesNotHold(t *testing.T) {
 	adv := &fakeAdvertiser{}
 	ops, set, _ := advertiseBehaviorOps(t, []uint16{0x8001}, adv)
@@ -157,8 +160,13 @@ func TestAdvertiseRefusesABuiltinBehaviorItDoesNotHold(t *testing.T) {
 	// fd00:1::99 is inside the plugin's locator but is not its SID: the
 	// built-in exporter or an operator could hold it.
 	err := commitAdvertise(t, ops, declaredRoute("10.7.0.0/24", "fd00:1::99", uint32(gp.END_DT46)))
-	if err == nil || !strings.Contains(err.Error(), "not one this plugin was allocated") {
+	var waiting *RoutesWaitingError
+	if err == nil || errors.As(err, &waiting) || !strings.Contains(err.Error(), "does not claim") {
 		t.Fatalf("a built-in behavior on another party's SID: err = %v", err)
+	}
+	err = commitAdvertise(t, ops, declaredRoute("10.7.0.0/24", "fd00:1::99", 0x8001))
+	if !errors.As(err, &waiting) || !strings.Contains(err.Error(), "not one this plugin was allocated") {
+		t.Fatalf("a claimed behavior on another party's SID: err = %v, want it accepted and waiting for the SID", err)
 	}
 	err = commitAdvertise(t, ops, declaredRoute("10.7.0.0/24", "fd00:1::1", uint32(gp.END_DT46)))
 	if err == nil || !strings.Contains(err.Error(), "does not claim") {
