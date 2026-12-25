@@ -375,10 +375,10 @@ func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
 	src := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01} // newTestEthernet's source
 	esi := [ESILen]byte{0, 0xaa, 1}
 	for _, tc := range []struct {
-		name     string
-		entry    FdbEntry
-		acOnES   bool // the frame's port is on a segment
-		want     bool
+		name   string
+		entry  FdbEntry
+		acOnES bool // the frame's port is on a segment
+		want   bool
 	}{
 		{name: "a route's remote entry", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3}, want: true},
 		{name: "a route's remote entry, port on a segment", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, Esi: esi}, acOnES: true, want: true},
