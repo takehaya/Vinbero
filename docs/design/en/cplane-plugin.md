@@ -639,8 +639,14 @@ period, more may be deleted than when the instance does not change.
 
 When two paths map to the same source handle, the handle is not treated as valid, the groups
 that name it are deleted, and an error is logged once. When the recorded paths exceed 4 times
-`max_paths`, it is treated as input loss, and no source is valid until the next replay
-starts. The composition headend, groups that name no sources, local SIDs and advertisements
+`max_paths` plus 512 (the live events the queue and the hold keep), it is treated as input loss,
+and no source is valid until the next replay starts. A path that no group names, that the plugin
+is not shown and that has no event in flight is not recorded for an event that puts it in no
+context (a route no grant matches), and the host does not queue such an event, so a full queue
+cannot lose the input to it. Such events are recorded and queued as others are while a replay's
+start is queued or the replay is not published yet. They are queued without a record while the
+recorded paths are over the bound, and when the input policy cannot compute the contexts of a path
+the host encoded, so that the worker fails the input on it. The composition headend, groups that name no sources, local SIDs and advertisements
 are outside the scope of this section.
 
 ### Input loss and T_stale
@@ -726,6 +732,13 @@ before all of the owner's outputs are deleted. These are invalid input, an event
 identifier, exceeding `max_paths`, the plugin's `INPUT_INCOMPLETE`, and exceeding the limit of
 recorded paths. Even when this fault happens in the middle of a deletion that keeps groups that
 name sources, local SIDs are released after all groups are deleted.
+A path whose NLRI the host decoded but cannot encode again (a MUP route with octets past its
+fields, for example) keeps the identifier the host derives from the decoded fields; it is in no
+context, and a plugin that was shown the path gets its withdrawal. An event whose encoding failed
+and whose identifier cannot be derived either is not a fault: the plugin could not name its path,
+so the host skips it, live and in a replay, logs a warning (the first and every 1,000th) and counts
+it in `UnnamedRoutes` of the plugin's stats in `Manager.StatsFor`, which the API does not carry.
+Such a live event is not queued, so it is never dropped and cannot fill the queue.
 
 The input comes back when the plugin has taken the whole replay after the fault and that replay
 is published. A live event does not bring it back. When the limit of recorded paths is exceeded,
@@ -741,12 +754,15 @@ since, starts again from 1 second. When a replay for an input loss or a trap is 
 the fault neither cancels nor delays it, and an input loss after the fault is replayed at once as
 well.
 
-A plugin that stays over its limit gets one replay every 5 minutes. In one replay the host reads
+A plugin that stays over its limit gets one replay every 5 minutes. The wait counts from the
+batch that failed, not from the end of its replay, so a replay whose remaining routes take longer
+than the wait is followed by the next one as soon as it ends. In one replay the host reads
 the routes of the plugin's families from the rib and makes them events (10,000 events for 10,000
 routes), matches them against the input policy and hands up to `max_paths` paths to the plugin.
-A batch that contains a path over the limit fails without reaching the plugin. After the failure,
-each later batch runs the output deletion again (nothing is left to delete). While the replay waits,
-`delivery_idle` is false.
+A batch that contains a path over the limit fails without reaching the plugin. The output deletion
+runs once for the failure: the later batches that fail again, and the live events until the next
+replay, delete nothing more, and a replay that fails again runs it once more. A deletion that failed
+is retried until it succeeds. While the replay waits, `delivery_idle` is false.
 
 The host logs the cause as a warning once per fault, and not again when a replay fails again for
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
