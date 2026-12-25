@@ -474,7 +474,7 @@ func (s *MupServer) MupDelete(
 }
 
 func (s *MupServer) deleteOne(ctx context.Context, r *v1.BgpMupRoute) error {
-	mr, err := parseMUPRoute(r)
+	mr, err := parseMUPRouteKey(r)
 	if err != nil {
 		return err
 	}
