@@ -153,21 +153,37 @@ func keyOf(key any) any {
 // owns them, of each vrf_id other than the global one that keep refuses,
 // malformed keys included. It is the boot-time cleanup of VRFs that no
 // longer exist, and the end of a VRF delete. It returns how many entries
-// and records it removed per vrf_id. keep runs while the headend writers
-// are held off, so it must not call the headend methods of MapOperations.
+// and records it removed per vrf_id. The keys are collected without
+// headendLifecycle, so the walks do not hold up the writers of other VRFs,
+// and deleted under it. On a kernel whose NextKey is not exact
+// (lpmNextKeyExact) a walk that meets a deleted key may go on from another
+// one and skip keys, so there the walks hold headendLifecycle too. keep
+// must not call the headend methods of MapOperations.
 func (m *MapOperations) PurgeHeadendVRFs(keep func(vrfID uint32) bool) (map[uint32]int, error) {
-	m.headendLifecycle.Lock()
-	defer m.headendLifecycle.Unlock()
+	if !lpmNextKeyExact() {
+		m.headendLifecycle.Lock()
+		defer m.headendLifecycle.Unlock()
+		return m.purgeHeadendVRFs(keep, func(f func()) { f() })
+	}
+	return m.purgeHeadendVRFs(keep, func(f func()) {
+		m.headendLifecycle.Lock()
+		defer m.headendLifecycle.Unlock()
+		f()
+	})
+}
+
+// purgeHeadendVRFs is PurgeHeadendVRFs with the deletes run by locked.
+func (m *MapOperations) purgeHeadendVRFs(keep func(uint32) bool, locked func(func())) (map[uint32]int, error) {
 	removed := map[uint32]int{}
 	for _, f := range []struct {
 		family string
 		purge  func() (map[uint32]int, error)
 	}{
 		{"v4", func() (map[uint32]int, error) {
-			return purgeHeadendVRFs[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, keep)
+			return purgeHeadendVRFs[HeadendV4Key](m.objs.HeadendV4Map, m.headendV4Owners, keep, locked)
 		}},
 		{"v6", func() (map[uint32]int, error) {
-			return purgeHeadendVRFs[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, keep)
+			return purgeHeadendVRFs[HeadendV6Key](m.objs.HeadendV6Map, m.headendV6Owners, keep, locked)
 		}},
 	} {
 		counts, err := f.purge()
@@ -181,38 +197,45 @@ func (m *MapOperations) PurgeHeadendVRFs(keep func(vrfID uint32) bool) (map[uint
 	return removed, nil
 }
 
-func purgeHeadendVRFs[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryOwnerMap, keep func(uint32) bool) (map[uint32]int, error) {
+func purgeHeadendVRFs[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryOwnerMap, keep func(uint32) bool, locked func(func())) (map[uint32]int, error) {
 	drop := func(key *K) bool {
 		id := PK(key).vrf()
 		return id != globalVRF && !keep(id)
 	}
 	doomed := map[K]struct{}{}
-	collect := func(key *K) bool {
-		if drop(key) {
-			doomed[*key] = struct{}{}
-		}
-		return true
+	collect := func(walked *ebpf.Map) error {
+		return eachKey(walked, func(key *K) bool {
+			headendVRFScanStepHook(walked, key)
+			if drop(key) {
+				doomed[*key] = struct{}{}
+			}
+			return true
+		})
 	}
-	if err := eachKey(main, collect); err != nil {
+	if err := collect(main); err != nil {
 		return nil, err
 	}
 	if owners != nil {
-		if err := eachKey(owners.m, collect); err != nil {
+		if err := collect(owners.m); err != nil {
 			return nil, err
 		}
 	}
 	removed := map[uint32]int{}
-	for key := range doomed {
-		if _, err := deleteHeadendKey(main, owners, &key, "", true, ""); err != nil {
-			return removed, err
+	var err error
+	locked(func() {
+		for key := range doomed {
+			if _, err = deleteHeadendKey(main, owners, &key, "", true, ""); err != nil {
+				return
+			}
+			removed[PK(&key).vrf()]++
 		}
-		removed[PK(&key).vrf()]++
-	}
-	return removed, nil
+	})
+	return removed, err
 }
 
 // headendVRFScanStep, set only by tests, runs at each key of the walks of
-// HeadendVRFRefs and HeadendVRFInUse, with the map walked and the key.
+// HeadendVRFRefs, HeadendVRFInUse and PurgeHeadendVRFs, with the map
+// walked and the key.
 var headendVRFScanStep func(m *ebpf.Map, key any)
 
 func headendVRFScanStepHook(m *ebpf.Map, key any) {
