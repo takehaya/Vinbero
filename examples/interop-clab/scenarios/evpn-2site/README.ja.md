@@ -59,4 +59,4 @@ Docker、containerlab、sudo が必要。`vrf` カーネルモジュールは不
 - bd 100 (VRF `evi-100` の bridge facet) を EVPN import route target `65000:100` に、`start.sh` の `vbctl vrf-bgp bind` で bind する。`br100` を attach した後、SID / headend の設定より前に bind することで、早く到着した相手の RT2/RT3 が bridge domain binding 不在で drop されるのを防ぐ。
 - `vbctl bgp advertise-evpn-mac` で自分の customer MAC を自分の End.DT2U SID 付きで、`vbctl bgp advertise-evpn-imet` で flood 宛先を自分の End.DT2M SID 付きで広告する。
 
-受信した RT2 は `fdb_map[bd, peer-MAC] → bd_peer(End.DT2U SID)` をインストールし、XDP headend がユニキャストフレームをその SID へ H.Encaps.L2 する。受信した RT3 は flood 用の `bd_peer(End.DT2M SID)` をインストールし、TC の clone-to-self BUM 経路がそこへ複製する。
+受信した RT2 は `fdb_map[bd, peer-MAC] → bd_peer(End.DT2U SID)` をインストールし、XDP headend がユニキャストフレームをその SID へ H.Encaps.L2 する。受信した RT3 は flood 用の `bd_peer(End.DT2M SID)` をインストールし、TC の BUM 経路が peer ごとの clone でそこへ複製する。

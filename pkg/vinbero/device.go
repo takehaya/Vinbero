@@ -30,6 +30,9 @@ var (
 	ErrConfigDevice = errors.New("device is declared in internal.devices")
 	// ErrInvalidMode: the XDP mode is not one config.ConvToStrXDPAttachMode knows.
 	ErrInvalidMode = errors.New("invalid XDP mode")
+	// ErrReservedDevice: the device is vinberod's own (the tc BUM copy
+	// device, bum_copy_dev.go).
+	ErrReservedDevice = errors.New("device is reserved by vinberod")
 )
 
 // Device describes one interface the data plane is attached to.
@@ -66,6 +69,21 @@ type deviceLinkOps interface {
 	// replace puts this process's program of kind (pinXDP, pinTCX) on l, a
 	// link an earlier process attached.
 	replace(l link.Link, kind string) error
+	// bumCopyDev returns the ifindex of the device the tc BUM copies are
+	// cloned into (bum_copy_dev.go), making it when there is none; created
+	// reports that it did.
+	bumCopyDev() (ifindex int, created bool, err error)
+	// bumCopyDevPrograms counts the TCX programs on the copy device's
+	// ingress.
+	bumCopyDevPrograms(ifindex int) (int, error)
+	// bumCopyDevMarked reports whether ifindex is a copy device vinberod
+	// marked, this process's or another's.
+	bumCopyDevMarked(ifindex int) bool
+	// bumCopyLinkAttached reports whether the TCX link l is still attached
+	// to ifindex.
+	bumCopyLinkAttached(l link.Link, ifindex int) (bool, error)
+	// removeBumCopyDev deletes the copy device at ifindex.
+	removeBumCopyDev(ifindex int) error
 }
 
 type kernelLinkOps struct{ v *Vinbero }
@@ -161,6 +179,8 @@ func (v *Vinbero) AttachConfigDevices() error {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	v.detachLeftoverLinksLocked()
+	// Before the devices: their TC programs clone the BUM copies into it.
+	v.openBumCopyDevLocked()
 	for _, dev := range v.devices {
 		if _, err := v.attachLocked(dev.Name, ""); err != nil {
 			return err
@@ -224,6 +244,10 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	if err != nil {
 		return nil, err
 	}
+	if v.isBumCopyDevLocked(ifindex) {
+		return nil, fmt.Errorf("%w: %s is the device vinberod sends the tc BUM copies through, which must not carry XDP",
+			ErrReservedDevice, name)
+	}
 	if a, ok := v.attached[name]; ok {
 		if a.Ifindex == ifindex {
 			if a.Mode != mode {
@@ -244,6 +268,7 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 		v.attached = make(map[string]*deviceAttachment)
 	}
 	v.attached[name] = a
+	v.markNativeIngressLocked(a, true)
 	delete(v.uncertainAttach, name)
 	v.logger.Info("Attached device", zap.String("device", name), zap.Int("ifindex", ifindex),
 		zap.String("mode", mode), zap.Bool("config", fromConfig), zap.Bool("taken_over", a.xdpTaken || a.tcTaken))
@@ -310,6 +335,7 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 func (v *Vinbero) openTC(a *deviceAttachment) (link.Link, bool, bool, error) {
 	ops := v.linkOps()
 	return v.openLink(pinTCX, a.Ifindex, "", func() bool { return true }, func() (link.Link, error) {
+		v.takeOverBumCopyDevFirstLocked()
 		return ops.attachTC(a.Ifindex)
 	})
 }
@@ -324,6 +350,7 @@ func (v *Vinbero) ownTakenTC(a *deviceAttachment, tcPinned *bool) error {
 	if !a.tcTaken {
 		return nil
 	}
+	v.takeOverBumCopyDevFirstLocked()
 	err := v.linkOps().replace(a.tc, pinTCX)
 	if err == nil {
 		a.tcTaken = false
@@ -470,6 +497,7 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	// uncertain so callers do not assume the kernel XDP link is detached.
 	var rawErr error
 	closeErr, rawErr = v.closeLinks(a)
+	v.markNativeIngressLocked(a, false)
 	delete(v.attached, name)
 	if rawErr != nil {
 		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
@@ -601,6 +629,23 @@ func (v *Vinbero) alive(a *deviceAttachment) bool {
 	return ifindex == a.Ifindex
 }
 
+// markNativeIngressLocked keeps a's port in the data plane's set of ports
+// in native XDP (src/core/xdp_redirect.h, redirect_native_in_map): only a
+// redirect from one of them to a device that takes no XDP redirect is
+// handed to tc. A port in generic XDP sends those itself. attached is false
+// when a leaves the data plane. A failed write, or an ifindex beyond the
+// set, is logged: the port's redirects then go through XDP as without the
+// set. Caller holds v.devMu.
+func (v *Vinbero) markNativeIngressLocked(a *deviceAttachment, attached bool) {
+	if v.mapOps == nil || (attached && a.Mode != "driver") {
+		return
+	}
+	if err := v.mapOps.SetRedirectNativeIngress(a.Ifindex, attached); err != nil {
+		v.logger.Warn("keep the ports in native XDP for the redirects handed to tc",
+			zap.String("device", a.Name), zap.Bool("native", attached), zap.Error(err))
+	}
+}
+
 // dropLocked forgets a stale attachment (its interface is gone or was
 // recreated). Caller holds v.devMu.
 func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
@@ -608,6 +653,7 @@ func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
 		v.logger.Debug("close stale device links", zap.String("device", a.Name), zap.Error(err))
 		v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
 	}
+	v.markNativeIngressLocked(a, false)
 	delete(v.attached, a.Name)
 	v.logger.Info("Dropped stale device", zap.String("device", a.Name), zap.String("reason", why))
 }
@@ -680,7 +726,7 @@ func (v *Vinbero) ReconcileDevices() error {
 		v.logger.Warn("Reconcile: persist state after dropping devices", zap.Error(err))
 	}
 	// Every device of this start is attached now, the config's included.
-	v.sweepUnattachedPinsLocked()
+	v.sweepUnattachedPinsLocked(true)
 	return nil
 }
 
@@ -706,14 +752,26 @@ func (v *Vinbero) detachLeftoverLinksLocked() {
 
 // sweepUnattachedPinsLocked detaches the links an earlier run pinned for an
 // interface that is not attached now: removed from internal.devices, or a
-// runtime device the state no longer holds. Caller holds v.devMu.
-func (v *Vinbero) sweepUnattachedPinsLocked() {
+// runtime device the state no longer holds. With earlierCopyDev the link on
+// a copy device this process does not use stays: the earlier programs taken
+// over on the devices clone into it until TakeOverPrograms replaces them,
+// which then sweeps without it. Caller holds v.devMu.
+func (v *Vinbero) sweepUnattachedPinsLocked(earlierCopyDev bool) {
 	if v.pins == nil {
 		return
 	}
-	keep := make(map[int]bool, len(v.attached))
+	keep := make(map[int]bool, len(v.attached)+2)
 	for _, a := range v.attached {
 		keep[a.Ifindex] = true
+	}
+	if v.bumDev != nil {
+		keep[v.bumDev.ifindex] = true
+	}
+	if earlierCopyDev {
+		ops := v.linkOps()
+		if i, err := ops.ifindex(bumCopyDevName); err == nil && ops.bumCopyDevMarked(i) {
+			keep[i] = true
+		}
 	}
 	n, err := v.pins.sweep(keep)
 	if err != nil {
@@ -743,6 +801,14 @@ func (v *Vinbero) TakeOverPrograms() error {
 	defer v.devMu.Unlock()
 	var errs []error
 	taken := 0
+	// The copy device first: the devices' new TC programs clone into it.
+	// It is not one of the devices the log counts.
+	copyTaken := v.bumDev != nil && v.bumDev.taken
+	if copyTaken {
+		if err := v.takeOverBumCopyDevLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, a := range v.attached {
 		if !a.xdpTaken && !a.tcTaken {
 			continue
@@ -752,10 +818,13 @@ func (v *Vinbero) TakeOverPrograms() error {
 			errs = append(errs, err)
 		}
 	}
-	if taken > 0 {
+	if taken > 0 || copyTaken {
 		v.logger.Info("graceful restart: this process's programs now run on the devices taken over",
-			zap.Int("devices", taken), zap.Int("failed", len(errs)))
+			zap.Int("devices", taken), zap.Bool("copy_device", copyTaken), zap.Int("failed", len(errs)))
 	}
+	// No earlier program clones into a copy device this process does not
+	// use any more.
+	v.sweepUnattachedPinsLocked(false)
 	// No earlier program is attached now: those taken over run this
 	// process's, the others were detached. What their loads pinned can go.
 	if v.pins != nil {
@@ -805,6 +874,7 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 		err = v.openLinks(a, flags)
 	}
 	if err != nil {
+		v.markNativeIngressLocked(a, false)
 		delete(v.attached, a.Name)
 		if closeErr != nil {
 			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
@@ -816,12 +886,13 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 }
 
 // closeAllDevices detaches every device: all XDP links first, then all TC
-// links (see closeLinks for the order). Under graceful restart the links stay
-// pinned, so the devices stay attached for the next process.
+// links (see closeLinks for the order), then the copy device's, into which
+// the TC programs clone. Under graceful restart the links stay pinned, so
+// the devices stay attached for the next process.
 func (v *Vinbero) closeAllDevices() error {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	err := v.closeAttachments(false, slices.Collect(maps.Values(v.attached))...)
 	clear(v.attached)
-	return err
+	return errors.Join(err, v.closeBumCopyDevLocked())
 }

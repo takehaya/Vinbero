@@ -73,6 +73,7 @@ func TestDeviceServer_ErrorCodes(t *testing.T) {
 		{fmt.Errorf("wrap: %w", vinbero.ErrNotAttached), connect.CodeNotFound},
 		{fmt.Errorf("wrap: %w", vinbero.ErrModeConflict), connect.CodeFailedPrecondition},
 		{fmt.Errorf("wrap: %w", vinbero.ErrConfigDevice), connect.CodeFailedPrecondition},
+		{fmt.Errorf("wrap: %w", vinbero.ErrReservedDevice), connect.CodeFailedPrecondition},
 		{fmt.Errorf("EBUSY"), connect.CodeInternal},
 	} {
 		s := NewDeviceServer(&fakeAttacher{attachErr: tc.err, detachErr: tc.err})

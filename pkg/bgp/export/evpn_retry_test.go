@@ -662,3 +662,37 @@ func TestWithdrawGoneMACsWithdrawsMACsNoLongerLocal(t *testing.T) {
 		t.Errorf("RT2 pushed %v, want the held-back MAC to take the freed place", got)
 	}
 }
+
+// fakeMobility is the route applier's MAC Mobility sequence numbers.
+type fakeMobility map[string]uint32
+
+func (f fakeMobility) LocalMACSeq(_ uint16, mac net.HardwareAddr) uint32 { return f[mac.String()] }
+
+// A local MAC's RT2 carries the MAC Mobility sequence number the applier
+// gives it: none for a MAC advertised for the first time, and one above the
+// other PE's after this PE took it over, in which case an RT2 already
+// advertised is pushed again with it, even with the cap reached.
+func TestOnLocalMACAdvertisesTheMobilitySequenceNumber(t *testing.T) {
+	e, adv, _ := newTestEVPNExporter(t)
+	mob := fakeMobility{}
+	e.SetMACMobility(mob)
+	b := evpnTestBinding()
+	b.MaxPrefixes = 1
+	if err := e.EnableBD(b, 100, 10); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	e.OnLocalMAC(100, macOf(1), true)
+	e.OnLocalMAC(100, macOf(1), true)
+	if len(adv.pushed) != 1 || adv.pushed[0].MobilitySeq != 0 {
+		t.Fatalf("pushed %+v, want one RT2 with no sequence number", adv.pushed)
+	}
+	mob[macOf(1).String()] = 4
+	e.OnLocalMAC(100, macOf(1), true)
+	if len(adv.pushed) != 2 || adv.pushed[1].MobilitySeq != 4 || adv.pushed[1].MAC != macOf(1).String() {
+		t.Fatalf("pushed %+v, want the RT2 pushed again with sequence number 4", adv.pushed)
+	}
+	e.OnLocalMAC(100, macOf(1), true)
+	if len(adv.pushed) != 2 {
+		t.Errorf("an unchanged sequence number pushed the RT2 again: %+v", adv.pushed)
+	}
+}

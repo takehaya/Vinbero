@@ -11,6 +11,7 @@ Attaches are managed per interface. One attach is a pair: the XDP entry program 
 - Attaching the same interface again in the same mode succeeds without touching the kernel. Attaching it again in a different mode is refused with `FAILED_PRECONDITION`; detach it first
 - On a daemon running with `settings.l2.bum_mode: xdp`, an attach in a mode other than `internal.bpf.device_mode` is refused with `FAILED_PRECONDITION`, because the BPF programs for xdp-mode BUM are built for a single XDP mode (see "BUM in xdp mode" below)
 - Interfaces in `internal.devices` are attached through the same path. The config owns them, so they are not recorded in the state file, detach is refused, and the mode is fixed to `internal.bpf.device_mode`
+- At start the daemon makes the copy device that BUM copies pass through (`vinbero-bum`, [fdb_vrf.md](fdb_vrf.md#bum-forwarding)) and puts only `vinbero_tc_ingress` on its TCX ingress. DeviceService refuses to attach it (`FAILED_PRECONDITION`). An XDP program on the copy device would make the copies pass XDP again
 
 By default the bpf_link is not pinned. The attach is tied to the daemon's lifetime and is removed from the kernel when the daemon exits. After a restart, recovery is done by attaching again from the state file (the same approach as for the other resources in [persistence.md](persistence.md)). With `settings.graceful_restart.enabled`, the link is pinned and stays attached even when the daemon stops. The next daemon takes the link over ([attaching the XDP program in persistence.md](persistence.md#attaching-the-xdp-program)).
 
@@ -28,7 +29,7 @@ The `SOURCE` column of `device list` is `config` for devices from `internal.devi
 |---|---|
 | Invalid interface name (empty, over 15 bytes, contains `/`, and so on) / unknown mode | `INVALID_ARGUMENT` |
 | The interface to attach does not exist / the interface to detach exists but is not attached | `NOT_FOUND` |
-| Already attached in a different mode / tried to detach a device in `internal.devices` | `FAILED_PRECONDITION` |
+| Already attached in a different mode / tried to detach a device in `internal.devices` / tried to attach a copy device (`vinbero-bum` with vinberod's alias) | `FAILED_PRECONDITION` |
 | The interface to detach is already gone (including when a link deletion event removed the record first) | Success (also removed from the state) |
 | Not attached, but a record remains in the state (writing the state failed on the previous detach, or the attach at restart failed) | Success (the state is rewritten) |
 

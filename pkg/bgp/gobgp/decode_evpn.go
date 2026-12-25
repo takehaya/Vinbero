@@ -123,6 +123,7 @@ func decodeEVPNMacIP(p *apiutil.Path, rt *gobgppkt.EVPNMacIPAdvertisementRoute) 
 		RouterMAC:   decodeRouterMAC(p.Attrs),
 		Color:       decodeColor(p.Attrs),
 	}
+	r.MobilitySeq, r.Sticky = decodeMACMobility(p.Attrs)
 	r.RD = rdString(rt.RD)
 	if len(rt.MacAddress) == 6 {
 		r.MAC = rt.MacAddress.String()
@@ -288,6 +289,29 @@ func decodeRouterMAC(attrs []gobgppkt.PathAttributeInterface) string {
 		}
 	}
 	return ""
+}
+
+// decodeMACMobility returns the sequence number and the sticky flag of the
+// MAC Mobility extended community (RFC 7432 Sec. 7.7), 0 and false without
+// one. A route must not carry more than one; if it does, the highest
+// sequence number is taken, and the MAC is sticky if any says so, so a
+// malformed route cannot make a MAC easier to move.
+func decodeMACMobility(attrs []gobgppkt.PathAttributeInterface) (uint32, bool) {
+	var seq uint32
+	sticky := false
+	for _, a := range attrs {
+		ec, ok := a.(*gobgppkt.PathAttributeExtendedCommunities)
+		if !ok {
+			continue
+		}
+		for _, c := range ec.Value {
+			if mm, ok := c.(*gobgppkt.MacMobilityExtended); ok {
+				seq = max(seq, mm.Sequence)
+				sticky = sticky || mm.IsSticky
+			}
+		}
+	}
+	return seq, sticky
 }
 
 // esiToArray renders a gobgp ESI as the RFC 7432 10-byte identifier:

@@ -507,6 +507,8 @@ type BpfMapSpecs struct {
 	MupUplinkV6Map         *ebpf.MapSpec `ebpf:"mup_uplink_v6_map"`
 	MupUplinkV6OwnerMap    *ebpf.MapSpec `ebpf:"mup_uplink_v6_owner_map"`
 	PluginEndtVrfMap       *ebpf.MapSpec `ebpf:"plugin_endt_vrf_map"`
+	RedirectNativeInMap    *ebpf.MapSpec `ebpf:"redirect_native_in_map"`
+	RedirectTcDevMap       *ebpf.MapSpec `ebpf:"redirect_tc_dev_map"`
 	ScratchMap             *ebpf.MapSpec `ebpf:"scratch_map"`
 	ServiceIngressMap      *ebpf.MapSpec `ebpf:"service_ingress_map"`
 	ServiceReturnProgs     *ebpf.MapSpec `ebpf:"service_return_progs"`
@@ -523,6 +525,7 @@ type BpfMapSpecs struct {
 	StatsMap               *ebpf.MapSpec `ebpf:"stats_map"`
 	SviToBdMap             *ebpf.MapSpec `ebpf:"svi_to_bd_map"`
 	TailcallCtxMap         *ebpf.MapSpec `ebpf:"tailcall_ctx_map"`
+	TcBumCopyDevMap        *ebpf.MapSpec `ebpf:"tc_bum_copy_dev_map"`
 }
 
 // BpfVariableSpecs contains global variables before they are loaded into the kernel.
@@ -605,6 +608,8 @@ type BpfMaps struct {
 	MupUplinkV6Map         *ebpf.Map `ebpf:"mup_uplink_v6_map"`
 	MupUplinkV6OwnerMap    *ebpf.Map `ebpf:"mup_uplink_v6_owner_map"`
 	PluginEndtVrfMap       *ebpf.Map `ebpf:"plugin_endt_vrf_map"`
+	RedirectNativeInMap    *ebpf.Map `ebpf:"redirect_native_in_map"`
+	RedirectTcDevMap       *ebpf.Map `ebpf:"redirect_tc_dev_map"`
 	ScratchMap             *ebpf.Map `ebpf:"scratch_map"`
 	ServiceIngressMap      *ebpf.Map `ebpf:"service_ingress_map"`
 	ServiceReturnProgs     *ebpf.Map `ebpf:"service_return_progs"`
@@ -621,6 +626,7 @@ type BpfMaps struct {
 	StatsMap               *ebpf.Map `ebpf:"stats_map"`
 	SviToBdMap             *ebpf.Map `ebpf:"svi_to_bd_map"`
 	TailcallCtxMap         *ebpf.Map `ebpf:"tailcall_ctx_map"`
+	TcBumCopyDevMap        *ebpf.Map `ebpf:"tc_bum_copy_dev_map"`
 }
 
 func (m *BpfMaps) Close() error {
@@ -673,6 +679,8 @@ func (m *BpfMaps) Close() error {
 		m.MupUplinkV6Map,
 		m.MupUplinkV6OwnerMap,
 		m.PluginEndtVrfMap,
+		m.RedirectNativeInMap,
+		m.RedirectTcDevMap,
 		m.ScratchMap,
 		m.ServiceIngressMap,
 		m.ServiceReturnProgs,
@@ -689,6 +697,7 @@ func (m *BpfMaps) Close() error {
 		m.StatsMap,
 		m.SviToBdMap,
 		m.TailcallCtxMap,
+		m.TcBumCopyDevMap,
 	)
 }
 

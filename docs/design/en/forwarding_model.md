@@ -61,7 +61,7 @@ After decap, Vinbero looks up the destination of the inner packet with `bpf_fib_
 
 | Lookup result | Looked up on the ingress interface | Looked up on the VRF device |
 |---|---|---|
-| Success | Redirect to the egress in XDP | Same |
+| Success | Redirect to the egress in XDP ([through tc](#redirects-to-devices-that-take-no-xdp-redirect) for a device that takes no XDP redirect) | Same |
 | blackhole, unreachable or prohibit route (including the VRF's unreachable default) | Drop | Same |
 | Neighbour unresolved | Hand to the kernel | Hand to tc with the lookup answer attached |
 | Destination not forwarded (local address, no route, broadcast and so on), IP forwarding disabled, LWT route | Hand to the kernel | Drop |
@@ -86,7 +86,7 @@ The lookup after decap is not given the packet length, so neither the XDP redire
 
 | Counter | Meaning |
 |---|---|
-| `DECAP_REDIRECT` | Redirected to the egress in XDP after decap |
+| `DECAP_REDIRECT` | Redirected to the egress after decap, in XDP or, for a device that takes no XDP redirect, through tc |
 | `DECAP_FIB_DROP` | Dropped because the route was blackhole, unreachable or prohibit |
 | `DECAP_KERNEL` | Handed to the kernel (including packets looked up on the VRF device and handed to tc) |
 | `DECAP_NOT_HANDED` | Dropped on a result that can be handed to neither the kernel nor tc |
@@ -99,7 +99,7 @@ uA, End.X(REP) and the End.X-family USD (the USD flavor of End.X, uA and End.X(R
 
 | Lookup result | Handling |
 |---|---|
-| Success | Redirect to the egress in XDP |
+| Success | Redirect to the egress in XDP ([through tc](#redirects-to-devices-that-take-no-xdp-redirect) for a device that takes no XDP redirect) |
 | Neighbour unresolved | Hand to tc with the lookup answer attached |
 | Anything else (no route, an address of the node itself, blackhole, unreachable, prohibit, IP forwarding disabled, LWT route) | Drop |
 
@@ -117,6 +117,28 @@ Classic End.X (End.X that advances the SRH segment and sends to the adjacency) i
 | `ADJ_DROP` | The adjacency could not be looked up for a reason other than an unresolved neighbour; dropped |
 | `ADJ_META_FAIL` | The adjacency's neighbour was unresolved, but the driver did not allow writing metadata; dropped |
 | `ADJ_TC_NEIGH` | tc read the adjacency answer and handed the packet to `bpf_redirect_neigh` (an skb merged by GRO counts as one) |
+
+## Redirects to devices that take no XDP redirect
+
+Native XDP sends a redirected frame with the egress device's `ndo_xdp_xmit`. A bridge, a VLAN device, a macvlan and other virtual devices have none, nor has a veth whose peer has no XDP program and no GRO: their `xdp_features` lack `NETDEV_XDP_ACT_NDO_XMIT`, and the kernel drops a frame redirected to them. This happens, for example, when End.DT2M or End.DT2 sends a frame with an unknown destination MAC to the bridge of its BD, when End.DX2 sends to a bridge or a VLAN device, or when the lookup after decap answers a VLAN device that is a member of a VRF.
+
+vinberod keeps the set of such devices in `redirect_tc_dev_map`, one bit per ifindex, from the netdev generic netlink family: a dump of every device at start and every minute, however many notifications come, and its notifications in between, so a veth whose peer gets an XDP program leaves the set. A dump that fails, that the kernel marks as interrupted, or whose map write fails is tried again, and so is a failed lookup of the family. A redirect to a device in the set, from a port vinberod attached in native XDP (`driver`; the ports are in `redirect_native_in_map`), is handed to tc. XDP writes the egress device into the XDP metadata and returns XDP_PASS, and `vinbero_tc_ingress` sends the frame with `bpf_redirect`, through the device's own transmit. The frame is the one XDP would have redirected, with its MACs written and its ingress tags removed.
+
+- A port in generic XDP sends to these devices itself, as before. A frame tc redirected would not pass the generic XDP program of a veth peer that runs one (the kernel skips a redirected skb there), so a chain of nodes in generic XDP over veth keeps working. Under generic XDP a tag the NIC took off the ingress frame stays in `skb->vlan_tci` on a redirect, as before.
+- A device whose ifindex is 2^20 or more is not in the set, and vinberod logs a warning once. A port in native XDP whose ifindex is 2^20 or more is not in `redirect_native_in_map` either, with a warning at its attach: its redirects go through XDP. On a kernel without the netdev family (before 6.3) the set stays empty, with a warning.
+- When there is no room for the XDP metadata (a driver that gives none, or a headroom a long encapsulation used up), the frame is redirected in XDP as before, which native XDP drops, and `REDIRECT_TC_META_FAIL` counts it.
+- As with the other hand-overs to tc, `vinbero_tc_ingress` has to run on the ingress port: a TCX program before it that ends the chain, or a driver that gives room for XDP metadata but does not carry it into the skb (ixgbe with `legacy-rx`, for example), passes the frame into the ingress port's stack instead.
+- Frames handed to tc count as `PASS` in the per-action counters.
+- tc removes the hand-over's marker before it sends the frame. Otherwise the metadata could stay with the frame to the far end of a veth, where a generic XDP program does not run on a frame tc redirected, and that end's tc program would take the hand-over again. The same holds for the packets tc sends with `bpf_redirect_neigh`.
+- A VLAN tag the NIC took off the ingress frame (RX VLAN offload) is in `skb->vlan_tci`, and XDP did not see it. tc removes it, so it does not go out on the egress; the frame's own tags stay (told apart for frames of up to four tags). A known local unicast of an xdp-mode BD sends the frame on as it arrived, and keeps the tag in `skb->vlan_tci`, as a redirect of generic XDP does. tc also removes the tags in `skb->vlan_tci` from the packets it sends with `bpf_redirect_neigh`, which builds the Ethernet header anew.
+- With xdp-mode BUM in native XDP, the bit is tested before `bum_tx_map`, so unicast to a device of an xdp-mode BD that takes no XDP redirect goes through tc too. The BD devmap's copies to such a device are still dropped ([bum_mode.md](bum_mode.md)).
+- Cost: every redirect in XDP looks up one entry of an array map and tests a bit; a redirect to a device in the set looks up a second one for the ingress port. A redirect to a device in the set pays for the pass from XDP to tc (an skb, GRO and the tc program, which reads up to four EtherTypes for the tags) where it was dropped before.
+
+| Counter | Meaning |
+|---|---|
+| `REDIRECT_TC_HANDED` | A redirect to a device that takes no XDP redirect was handed to tc |
+| `REDIRECT_TC_META_FAIL` | Such a redirect could not be handed to tc, as the driver did not allow writing metadata; it was redirected in XDP |
+| `REDIRECT_TC_TX` | tc sent a handed-over redirect with `bpf_redirect` (an skb merged by GRO counts as one) |
 
 ## VLAN-tagged ingress
 

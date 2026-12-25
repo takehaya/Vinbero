@@ -41,10 +41,10 @@ H.Encaps.L2 sender (customer port)
        read-before-write skips the write if the existing entry is the same
        a remote entry (is_remote=1) is not overwritten
     ③ dst MAC check
-       ├─ broadcast/multicast → BUM meta + XDP_PASS → TC clone-to-self flood
+       ├─ broadcast/multicast → BUM meta + XDP_PASS → TC clone flood
        ├─ fdb_map hit, local → XDP_PASS → bridge forwarding
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
-       └─ fdb_map miss → BUM meta + XDP_PASS → TC clone-to-self flood
+       └─ fdb_map miss → BUM meta + XDP_PASS → TC clone flood
 
   When bd_id == 0:
     No MAC learning. Every frame is SRv6-encapsulated directly with H.Encaps.L2 (for P2P)
@@ -70,14 +70,16 @@ FDB watcher (auxiliary)
 ### BUM forwarding
 
 XDP can return only one action per packet, so it cannot clone packets.
-BUM traffic is forwarded to the remote PEs with the clone-to-self pattern in TC BPF.
+BUM traffic is forwarded to the remote PEs by cloning it once per PE in TC BPF.
 
 Processing goes like this.
 1. XDP detects a BUM frame, writes vlan_id into the metadata with `bpf_xdp_adjust_meta`, and returns XDP_PASS
-2. TC Mode 1 reads the metadata and, for each PE in bd_peer_map, re-injects the packet into itself with clone_redirect
+2. TC Mode 1 reads the metadata and, for each PE in bd_peer_map the frame is flooded to, injects a clone into the ingress of the copy device (`vinbero-bum`) with clone_redirect
 3. TC Mode 2 adds the SRv6 header to each clone, writes the frame's VLAN tags back into the inner frame, and redirects it
 
 The tags have to be written back because, before tc, the kernel moves the outer VLAN tag out of the packet data into `skb->vlan_tci`, after generic and native XDP alike. When `bpf_skb_vlan_pop` removes it, the next tag, the inner tag of a QinQ frame, moves into `skb->vlan_tci` the same way. A tag left there would go out on the SRv6 packet, so TC Mode 2 removes that one too. The inner frame gets the tags back with their TPID and TCI, priority included, which is how xdp mode and known unicast carry the frame. This includes a priority tag (VID 0) on a frame of an untagged circuit. A tag that the NIC removed before XDP (RX VLAN offload) is in `skb->vlan_tci` too and is written back the same way, although XDP did not see it. A frame with more than two tags is not copied.
+
+The copy device is a veth that vinberod makes at start. Its other end (`vinbero-bum-p`) stays down, so the copy device sends nothing of its own and receives nothing but the clones. It carries `vinbero_tc_ingress` on TCX ingress and no XDP program. A clone injected back into the ingress port would pass the XDP program again under generic XDP. By then the kernel has moved the outer VLAN tag into `skb->vlan_tci`, so a clone from a tagged circuit is taken for a frame of the port's untagged circuit (`{ifindex, 0}`), and a clone of a QinQ frame for one of the circuit of its inner tag: default-deny drops it, and another customer's circuit there encapsulates it to that circuit's peer. A clone injected into the copy device does not pass XDP, so it is encapsulated the same way under generic and native XDP. TC Mode 2 reads the source AC from `skb->cb` and looks up that AC's ingress VRF and FIB. vinberod marks the veth it makes with an interface alias and uses or deletes no device of that name without it. When the copy device cannot be set up (a device of that name exists that vinberod did not make or that carries an XDP program, another TCX program runs on its ingress because a second vinberod in the namespace uses it, its peer is not `vinbero-bum-p` in the same namespace, the TCX program cannot be attached, and so on), or is deleted while vinberod runs, vinberod logs a warning and injects the clones back into the ingress port. While the copy device is down, carries an XDP program, has its peer in another namespace or has lost vinberod's TCX link, the clones go back to the ingress port too, with a warning. The device watch's sweep, which runs every minute while the watch is subscribed, catches a deletion or a change vinberod was not notified of. During a graceful restart, until `TakeOverPrograms`, the earlier process's programs keep their own copy device setting. vinberod keeps the copy device's peer down, also on a device it reuses and when something brings the peer up, and deletes the device only when no TCX program is left on its ingress. `vinbero device attach` refuses a copy device, also one another vinberod marked and under any name of it; another interface named `vinbero-bum` attaches as before. That works under native XDP; under generic XDP the problem above remains. vinberod deletes the copy device when it stops, except with `graceful_restart` ([persistence.md](persistence.md#attaching-the-xdp-program)).
 
 ### Port VLAN
 
@@ -94,7 +96,7 @@ The same VLAN can be bound to a different BD on each port. Untagged traffic is e
 
 XDP sees frames before the bridge does, so during H.Encaps.L2 processing XDP writes the src MAC into `fdb_map` itself. The FDB can be built by XDP alone, without relying on the bridge. The FDB watcher helps by learning from the frames that XDP handed to the kernel with XDP_PASS.
 
-Local learning does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering remote MACs learned by End.DT2.
+Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering remote MACs learned by End.DT2. A MAC the kernel bridge reports learning on a port does replace them, and takes the place of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
 
 ### BPF maps
 

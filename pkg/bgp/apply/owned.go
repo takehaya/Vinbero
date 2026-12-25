@@ -124,14 +124,26 @@ func (a *Applier) scanMUPOwned() bool {
 func (a *Applier) RetryMUPOwnedCleanup() {
 	a.mupMu.Lock()
 	defer a.mupMu.Unlock()
+	// A write that fails here (a waiting session taking an entry the
+	// cleanup freed) asks for the tracked retry, as on every other path.
+	defer a.flushTrackedFailure(&a.mupWriteFailed)
 	hasRecovery := a.mupRecovery != nil && (a.mupRecovery.rescan || len(a.mupRecovery.pending) > 0 || len(a.mupRecovery.gates) > 0)
 	if hasRecovery {
 		a.retryMUPOwnedCleanup()
 	}
+	defer a.settleMUPSlotsLocked()
+	// Each group with a session to evaluate is evaluated as a whole, in
+	// order, so that a session does not take a free entry ahead of a lower
+	// RD's (see mupSlotTable). Without recovery work that is the sessions
+	// still being removed, usually none.
+	groups := make(map[mupFTEID]struct{})
 	for key, st := range a.mupT2ST {
 		if hasRecovery || st.withdrawn || (st.gateHeld && st.installedSID == "") {
-			a.reconcileMUPT2ST(key)
+			groups[mupFTEIDOf(key)] = struct{}{}
 		}
+	}
+	for g := range groups {
+		a.reconcileMUPT2STGroup(g)
 	}
 }
 
@@ -165,6 +177,8 @@ func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGa
 			keep[mupGateKey{vrf: a.mupHeadendVRF(k.instance), prefix: dp.gatePrefix}] = k.endpoint
 		} else {
 			delete(recovery.pending, k)
+			// A session of another RD may wait for this entry.
+			a.mupSlots.freeT2ST(newMUPFTEID(k.endpoint, k.teid, k.bits))
 		}
 	}
 	return keep
@@ -231,7 +245,8 @@ func (a *Applier) createMUPUplinkOwned(instance uint32, endpoint string, teid ui
 		if r.rescan {
 			return fmt.Errorf("MUP startup inventory unavailable")
 		}
-		if r.pending[mupRecoveryKey{instance, ep, teid, bits, owner}] {
+		// Pending keys are map keys, whose TEID is masked to its prefix.
+		if r.pending[mupRecoveryKey{instance, ep, maskMUPTEID(teid, bits), bits, owner}] {
 			return fmt.Errorf("MUP startup cleanup pending for key")
 		}
 	}

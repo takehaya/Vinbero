@@ -43,7 +43,7 @@ TRex port 0 が DUT の ingress NIC へ送信し、Vinbero が処理した packe
 | `end` | End transit (XDP) | IPv6 + SRH (SL=1) |
 | `end-dt4` | End.DT4 decap + VRF lookup (XDP) | IPv6 + SRH (SL=0) + inner IPv4 |
 | `l2-unicast` | H.Encaps.L2 (XDP) | VLAN tagged L2 frame (unicast) |
-| `bum` | BUM flood (TC clone-to-self) | VLAN tagged L2 frame (broadcast) |
+| `bum` | BUM flood (TC clones) | VLAN tagged L2 frame (broadcast) |
 
 `ecmp` は `encaps-v4` との差分で ECMP hot path (group/live/path map lookup + weighted 選択) のコストを示します。なお ECMP 基盤の導入以降、headend は group なしでも flow hash を毎 packet 計算するため、`encaps-v4` の数字も ECMP 基盤込みの headend の数字です。
 

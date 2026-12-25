@@ -3,6 +3,8 @@ package gobgp
 import (
 	"testing"
 
+	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
@@ -282,5 +284,49 @@ func TestEncodeEVPNEthernetSegmentPath_RejectsBadInput(t *testing.T) {
 		if _, err := encodeEVPNEthernetSegmentPath(r); err == nil {
 			t.Errorf("%s: expected an error, got nil", name)
 		}
+	}
+}
+
+// An RT2 carries the MAC Mobility extended community only when it has a
+// sequence number or is sticky (RFC 7432 Sec. 15.1: a MAC advertised for the
+// first time carries none), and the receive path reads back what was sent.
+func TestEncodeEVPNMacPath_MACMobility(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		seq    uint32
+		sticky bool
+		carry  bool
+	}{
+		{"first advertisement", 0, false, false},
+		{"taken over", 7, false, true},
+		{"sticky", 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := bgp.EVPNRoute{
+				Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100", RTs: []string{"65000:100"},
+				MAC: "aa:bb:cc:00:00:01", SRv6SID: "fd00:2:2:d2::", NextHop: "2001:db8::1",
+				MobilitySeq: tc.seq, Sticky: tc.sticky,
+			}
+			path, err := encodeEVPNMacPath(in)
+			if err != nil {
+				t.Fatalf("encodeEVPNMacPath: %v", err)
+			}
+			carried := false
+			for _, a := range path.Attrs {
+				if ec, ok := a.(*gobgppkt.PathAttributeExtendedCommunities); ok {
+					for _, c := range ec.Value {
+						_, mm := c.(*gobgppkt.MacMobilityExtended)
+						carried = carried || mm
+					}
+				}
+			}
+			if carried != tc.carry {
+				t.Errorf("MAC Mobility community carried = %v, want %v", carried, tc.carry)
+			}
+			got := decodeEVPNRoute(path)
+			if got.MobilitySeq != tc.seq || got.Sticky != tc.sticky {
+				t.Errorf("decoded seq %d sticky %v, want %d %v", got.MobilitySeq, got.Sticky, tc.seq, tc.sticky)
+			}
+		})
 	}
 }
