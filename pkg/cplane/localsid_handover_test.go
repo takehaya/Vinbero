@@ -33,6 +33,7 @@ type handoverFixture struct {
 
 func newHandoverFixture(t *testing.T) *handoverFixture {
 	f := &handoverFixture{restartFixture: newRestartFixture(t), clock: time.Unix(1_800_000_000, 0)}
+	f.now = func() time.Time { return f.clock }
 	f.prepare()
 	return f
 }
@@ -956,7 +957,7 @@ func TestHandoverDrainsForAPluginThatIsNotRunning(t *testing.T) {
 	f.apply([]LocalSID{selfDecl("second", 33, 0)})
 	store := reopenInventory(t, f.store)
 	m, err := NewManager(ManagerConfig{Store: store, Headend: newFakeHeadendOps(),
-		Locators: locator.NewManager(), SIDFunctions: f.maps, Source: newFakeSource()})
+		Locators: locator.NewManager(), SIDFunctions: f.maps, Source: newFakeSource(), localSIDNow: f.now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -966,8 +967,8 @@ func TestHandoverDrainsForAPluginThatIsNotRunning(t *testing.T) {
 	store.sids.write = writesUnder(t, &m.registerMu, &m.applyMu)
 	ctx := context.Background()
 	m.DrainLocalSIDs(ctx, f.clock.Add(drainDeadline-time.Second))
-	if !m.localSIDs.HoldsDraining(ownerA) {
-		t.Fatal("drained before its deadline without the owner's routes")
+	if d := m.localSIDs.drainsOf(ownerA); len(d) != 1 || d[0].drain.phase != drainDraining {
+		t.Fatalf("drains %+v before their deadline without the owner's routes, want one draining", d)
 	}
 	for _, at := range []time.Duration{drainDeadline, drainDeadline + drainInterval, drainDeadline + drainInterval + drainGrace} {
 		m.DrainLocalSIDs(ctx, f.clock.Add(at))
@@ -1141,7 +1142,7 @@ func TestCloseWaitsForADrainIteration(t *testing.T) {
 	var finished atomic.Bool
 	ticks := make(chan time.Time)
 	m, err := NewManager(ManagerConfig{Store: reopenInventory(t, f.store), Headend: newFakeHeadendOps(),
-		Locators: locator.NewManager(), SIDFunctions: f.maps, Source: newFakeSource(), drainTicks: ticks,
+		Locators: locator.NewManager(), SIDFunctions: f.maps, Source: newFakeSource(), localSIDNow: f.now, drainTicks: ticks,
 		OnClaimedSIDChange: func(string, []uint16) error {
 			close(entered)
 			<-release
@@ -2015,7 +2016,7 @@ func TestDrainWithoutRoutesOnlyForAnOwnerThatHasNotRun(t *testing.T) {
 	before := f.apply([]LocalSID{selfDecl("main", 33, 0)})[0]
 	f.apply([]LocalSID{selfDecl("second", 33, 0)})
 	m, err := NewManager(ManagerConfig{Store: reopenInventory(t, f.store), Headend: newFakeHeadendOps(),
-		Locators: locator.NewManager(), SIDFunctions: f.maps, Source: newFakeSource()})
+		Locators: locator.NewManager(), SIDFunctions: f.maps, Source: newFakeSource(), localSIDNow: f.now})
 	if err != nil {
 		t.Fatal(err)
 	}

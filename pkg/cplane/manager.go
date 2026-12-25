@@ -414,6 +414,9 @@ type ManagerConfig struct {
 	// drainTicks, when set, drives the drain loop instead of a ticker
 	// every drainInterval (tests).
 	drainTicks <-chan time.Time
+	// localSIDNow, when set, is the local SID tracker's clock, from before
+	// the inventory is read (tests).
+	localSIDNow func() time.Time
 	// EndpointSlotReady reports whether a plugin XDP program is currently
 	// loaded in the given endpoint PROG_ARRAY slot. When non-nil,
 	// ResolveClaimedVRFSID withholds a DecapVRF SID until its slot is ready.
@@ -507,6 +510,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
 	m.localSIDs.logger = logger.Named("localsid")
 	m.localSIDs.peerRoutesHeldUntil = cfg.PeerRoutesHeldUntil
+	if cfg.localSIDNow != nil {
+		m.localSIDs.now = cfg.localSIDNow
+	}
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
