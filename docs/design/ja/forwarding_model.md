@@ -82,6 +82,8 @@ service proxy (End.AS/End.AD) の FIB mode は、payload を service へ向け�
 
 decap 後の lookup にはパケットの長さを渡さないので、XDP の redirect と tc からの `bpf_redirect_neigh` は出口の MTU を確かめません。出口の MTU を超える内側のパケットに対して、kernel の転送のように分割したり ICMP (fragmentation needed、Packet Too Big) を返したりはしません。kernel へ渡したパケットは、kernel がいつもどおり MTU を確かめます。
 
+内側のパケットはこのノードが転送するので、kernel の転送と同じく寿命を 1 hop 使います。XDP の redirect や tc から出ていくパケットは、XDP で TTL (IPv6 では Hop Limit) を 1 減らします。kernel へ渡したパケットは kernel が減らします。TTL か Hop Limit が 1 以下のパケットは転送しません。入口の interface で引いた場合はそのまま kernel へ渡し、kernel が ICMP Time Exceeded (IPv6 では ICMPv6 の Time Exceeded) を返すので、VPN を通した traceroute には Linux の PE と同じくこの PE が 1 hop として現れます。ほかの device (SID を結び付けた VRF device などの device) で引いた場合は kernel が引き直せないので、パケットを捨てて `HOP_LIMIT_DROP` に数えます。このとき traceroute では、この PE は応答の無い hop (`* * *`) になります。service proxy の FIB mode は、service へ送るときには減らしません。
+
 `vinbero stats show`（`enable_stats: true` のとき）に次のカウンタが加わります。
 
 | カウンタ | 意味 |

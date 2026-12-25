@@ -82,6 +82,8 @@ Packets are dropped in the following cases.
 
 The lookup after decap is not given the packet length, so neither the XDP redirect nor `bpf_redirect_neigh` from tc checks the egress MTU. For an inner packet larger than the egress MTU, Vinbero neither fragments it nor returns ICMP (fragmentation needed, Packet Too Big) the way kernel forwarding does. For packets handed to the kernel, the kernel checks the MTU as usual.
 
+The inner packet is forwarded by this node, so it spends one hop of its lifetime, as in kernel forwarding. A packet that leaves by the XDP redirect or through tc has its TTL (the Hop Limit for IPv6) decremented by 1 in XDP; for a packet handed to the kernel, the kernel decrements it. A packet whose TTL or Hop Limit is 1 or less is not forwarded. If the lookup is done on the ingress interface, the packet is handed to the kernel as it is, and the kernel returns an ICMP Time Exceeded (an ICMPv6 Time Exceeded for IPv6), so a traceroute through the VPN shows this PE as a hop, as with a Linux PE. If the lookup is done on another device (the VRF device or other device the SID is bound to), the kernel cannot redo it, so the packet is dropped and counted under `HOP_LIMIT_DROP`; a traceroute then shows this PE as a hop that does not answer (`* * *`). The FIB mode of the service proxy does not decrement on the way to the service.
+
 `vinbero stats show` (with `enable_stats: true`) gains the following counters.
 
 | Counter | Meaning |
