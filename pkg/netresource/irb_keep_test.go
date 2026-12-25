@@ -35,6 +35,10 @@ func irbTestSetup(t *testing.T) (*ResourceManager, string) {
 	if err := m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:00", "10.10.0.1/24", "2001:db8:10::1/64", "evi-100", "asymmetric", true); err != nil {
 		t.Fatalf("ConfigureIRB: %v", err)
 	}
+	// That attach set the anycast MAC (the bridge had a random one), which
+	// the kernel records as NET_ADDR_SET. /sys/class/net is the host's in
+	// the test's namespace, so the later attaches and starts are told so.
+	stubMACAssignType(t, netAddrSet)
 	return m, statePath
 }
 
@@ -54,9 +58,6 @@ func restart(t *testing.T, statePath string) (*ResourceManager, error) {
 // neighbours, permanent ones too).
 func TestIRB_StartAndReattachKeepPermanentSVINeighbours(t *testing.T) {
 	m, statePath := irbTestSetup(t)
-	// The first attach set the anycast MAC (the bridge had a random one).
-	// /sys/class/net is the host's in the test's namespace: report the set.
-	stubMACAssignType(t, netAddrSet)
 	br, err := netlink.LinkByName("br100")
 	if err != nil {
 		t.Fatal(err)
@@ -429,8 +430,9 @@ func TestIRB_NeedMACSet(t *testing.T) {
 		{"same, unreadable", a, 0, errors.New("no sysfs"), false},
 	} {
 		old := macAssignType
-		macAssignType = func(string) (int, error) { return c.assign, c.readErr }
-		got := needMACSet("br100", c.cur, a)
+		macAssignType = func(string, int) (int, error) { return c.assign, c.readErr }
+		br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br100", HardwareAddr: c.cur}}
+		got := (&ResourceManager{logger: zap.NewNop()}).needMACSet(br, a)
 		macAssignType = old
 		if got != c.wantSet {
 			t.Errorf("%s: needMACSet = %v, want %v", c.name, got, c.wantSet)
@@ -466,7 +468,7 @@ func TestIRB_UnchangedReattachKeepsItsRepairOnAFailedWrite(t *testing.T) {
 func stubMACAssignType(t *testing.T, assign int) {
 	t.Helper()
 	old := macAssignType
-	macAssignType = func(string) (int, error) { return assign, nil }
+	macAssignType = func(string, int) (int, error) { return assign, nil }
 	t.Cleanup(func() { macAssignType = old })
 }
 
@@ -476,7 +478,14 @@ func TestIRB_MACAssignTypeReadsSysfs(t *testing.T) {
 	if _, err := os.Stat("/sys/class/net/lo/addr_assign_type"); err != nil {
 		t.Skipf("no sysfs: %v", err)
 	}
-	if got, err := macAssignType("lo"); err != nil || got != 0 {
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := macAssignType("lo", lo.Attrs().Index); err != nil || got != 0 {
 		t.Fatalf("macAssignType(lo) = %d, %v, want 0", got, err)
+	}
+	if _, err := macAssignType("lo", lo.Attrs().Index+1000); err == nil {
+		t.Fatal("macAssignType accepted the sysfs entry of another ifindex")
 	}
 }

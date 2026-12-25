@@ -284,7 +284,7 @@ func (m *ResourceManager) applyIRBNetlink(
 
 	// Lock BR_SET_MAC_ADDR before enslaving so bridge MAC stays fixed across
 	// port churn (needMACSet).
-	if needMACSet(bridgeName, prevMAC, params.mac) {
+	if m.needMACSet(brLink, params.mac) {
 		if err := netlink.LinkSetHardwareAddr(brLink, params.mac); err != nil {
 			return nil, fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
 		}
@@ -318,9 +318,23 @@ func (m *ResourceManager) applyIRBNetlink(
 }
 
 // macAssignType reads how the device's MAC was assigned (NET_ADDR_*);
-// tests replace it.
-var macAssignType = func(name string) (int, error) {
-	b, err := os.ReadFile(filepath.Join("/sys/class/net", name, "addr_assign_type"))
+// tests replace it. sysfs shows the devices of the network namespace it
+// was mounted in, so an entry whose ifindex is not the device's (vinberod
+// entered another namespace without mounting sysfs again) is an error.
+var macAssignType = func(name string, ifindex int) (int, error) {
+	dir := filepath.Join("/sys/class/net", name)
+	idx, err := readSysfsInt(filepath.Join(dir, "ifindex"))
+	if err != nil {
+		return 0, err
+	}
+	if idx != ifindex {
+		return 0, fmt.Errorf("%s in sysfs has ifindex %d, not %d: sysfs is another network namespace's", name, idx, ifindex)
+	}
+	return readSysfsInt(filepath.Join(dir, "addr_assign_type"))
+}
+
+func readSysfsInt(path string) (int, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return 0, err
 	}
@@ -338,12 +352,17 @@ const netAddrSet = 3
 // already is set only when its MAC was not set (it came from a port, and
 // would follow the ports). When that cannot be read, the set is skipped:
 // the bridge got the anycast MAC from an earlier set in all but that case.
-func needMACSet(bridge string, cur, want net.HardwareAddr) bool {
-	if !slices.Equal(cur, want) {
+func (m *ResourceManager) needMACSet(br netlink.Link, want net.HardwareAddr) bool {
+	if !slices.Equal(br.Attrs().HardwareAddr, want) {
 		return true
 	}
-	t, err := macAssignType(bridge)
-	return err == nil && t != netAddrSet
+	t, err := macAssignType(br.Attrs().Name, br.Attrs().Index)
+	if err != nil {
+		m.logger.Warn("cannot read how the bridge got its MAC; not setting the anycast MAC it has already, which stays unlocked if it came from a port",
+			zap.String("bridge", br.Attrs().Name), zap.Error(err))
+		return false
+	}
+	return t != netAddrSet
 }
 
 // enslaveBridgeToVRF moves the bridge to the L3 VRF and returns the undo.
