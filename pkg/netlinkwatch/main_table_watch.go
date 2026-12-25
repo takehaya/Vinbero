@@ -126,14 +126,24 @@ func (w *mainRouteWatch) readTable(ctx context.Context, updates <-chan mainUpdat
 	}
 }
 
-// markLink records that a link was set down or deleted, or up.
+// linkDown is when a link was last set down, deleted or lost its carrier,
+// and whether it still is.
+type linkDown struct {
+	at   time.Time
+	down bool
+}
+
+// markLink records that a link was set down, deleted or lost its carrier,
+// or is up again. A link up again stays recorded until downFor has passed:
+// the event of a route the kernel removed while it was down may still come.
 func (w *mainRouteWatch) markLink(ifindex int, down bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if down {
-		w.down[ifindex] = time.Now()
-	} else {
-		delete(w.down, ifindex)
+		w.down[ifindex] = linkDown{at: time.Now(), down: true}
+	} else if d, ok := w.down[ifindex]; ok {
+		d.down = false
+		w.down[ifindex] = d
 	}
 }
 
@@ -144,40 +154,45 @@ func (w *mainRouteWatch) overDownLink(hops []mainHop) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, h := range hops {
-		if at, ok := w.down[h.ifindex]; ok && !h.dead && time.Since(at) < downFor {
+		if d, ok := w.down[h.ifindex]; ok && !h.dead && time.Since(d.at) < downFor {
 			return true
 		}
 	}
 	return false
 }
 
-// downLinks are the links set down or deleted lately, and forgets the
-// others.
+// downLinks are the links set down or deleted lately that are not up again,
+// and forgets those set down before downFor.
 func (w *mainRouteWatch) downLinks() []int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var out []int
-	for i, at := range w.down {
-		if time.Since(at) >= downFor {
+	for i, d := range w.down {
+		if time.Since(d.at) >= downFor {
 			delete(w.down, i)
 			continue
 		}
-		out = append(out, i)
+		if d.down {
+			out = append(out, i)
+		}
 	}
 	return out
 }
 
-// listFirst fills the table before WatchMainRoutes returns. When the listing
-// fails, the first call of handle has Missed set, and lists it again.
-func (w *mainRouteWatch) listFirst() {
+// listFirst fills the table before WatchMainRoutes returns, and reports
+// whether it is to be listed again settleDelay later (listAgain). When the
+// listing fails, the first call of handle has Missed set, and lists it again.
+func (w *mainRouteWatch) listFirst() (recheck bool) {
 	if w.table == nil {
-		return
+		return false
 	}
 	var c MainRouteChanges
-	if _, err := w.listAgain(&c); err != nil {
+	recheck, err := w.listAgain(&c)
+	if err != nil {
 		w.logger.Warn("list the main routing table; next hops are given to the kernel unresolved until it is listed", zap.Error(err))
 		w.add(MainRouteChanges{Missed: true})
 	}
+	return recheck
 }
 
 // listAgain lists the table into w.table, and adds to c the prefixes whose

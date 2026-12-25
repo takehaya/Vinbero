@@ -25,10 +25,11 @@ import (
 // event (followLinks).
 type MainTable struct {
 	mu sync.RWMutex
-	// routes are the routes of each prefix, by metric, and of one metric, for
-	// IPv4, in the kernel's order: the first is used, the others are
-	// alternatives (`ip route append`). IPv6 keeps one route per metric, whose
-	// next hops are those of all its siblings.
+	// routes are the routes of each prefix, by metric, and of one metric in
+	// the kernel's order. For IPv4 the first is used and the others are
+	// alternatives (`ip route append`). For IPv6 the routes of a metric that
+	// can be ECMP siblings (ecmp) are one route with the next hops of all of
+	// them; the others, such as a connected route, are routes of their own.
 	routes map[netip.Prefix][]mainRoute
 	// lengths counts the prefixes of each length, by family (0 IPv4, 1 IPv6),
 	// so a lookup tries only the lengths some prefix has.
@@ -48,25 +49,32 @@ type mainUpdate struct {
 	msg     mainMsg
 }
 
-// mainRoute is one route of a prefix.
+// mainRoute is one route of a prefix. protocol, scope and prefsrc tell
+// apart IPv4 routes of one metric that differ in those only.
 type mainRoute struct {
-	metric int
-	typ    int
-	// opaque is a route not resolved over: one with an encapsulation, which a
-	// route over its gateway would leave out; one with an onlink next hop,
-	// whose gateway the kernel takes only with the flag; and one without a
-	// next hop the copy knows, as a route over a nexthop object can be.
+	metric   int
+	typ      int
+	protocol int
+	scope    int
+	prefsrc  netip.Addr
+	// opaque is a route not resolved over (see also mainHop.opaque): one with
+	// an encapsulation; one over a nexthop object, whose next hops the kernel
+	// changes without a route event; and one without a next hop.
 	opaque bool
 	hops   []mainHop
 }
 
 // mainHop is a next hop of a route: the gateway (zero on link) and the
-// interface.
+// interface. opaque is set for a next hop with an encapsulation, which a
+// route over its gateway would leave out, or with the onlink flag, whose
+// gateway the kernel takes only with that flag; a route with such a next hop
+// is not resolved over.
 type mainHop struct {
 	gw      netip.Addr
 	ifindex int
 	weight  int
 	dead    bool
+	opaque  bool
 }
 
 // NewMainTable returns an empty table.
@@ -81,8 +89,9 @@ func NewMainTable() *MainTable {
 // rejects it, and the caller gives it addr as before:
 //
 //   - addr is in a network the table reaches without a gateway (for IPv4, in
-//     any such network, by any route of it, as the kernel accepts an IPv4
-//     gateway in any of them),
+//     any such network of the link or host scope, by any route of it, as the
+//     kernel accepts an IPv4 gateway in any of them; for IPv6, by a route of
+//     the metric used),
 //   - the route used is not a unicast route (blackhole, unreachable, ...), has
 //     an encapsulation or an onlink next hop, or no next hop of it is up,
 //   - only the default route covers addr: a next hop is not resolved over it,
@@ -110,7 +119,7 @@ func (t *MainTable) Resolve(addr netip.Addr) []fib.NextHop {
 		if r == nil {
 			continue
 		}
-		if r.onLink() || addr.Is4() && slices.ContainsFunc(rs, func(r mainRoute) bool { return r.onLink() }) {
+		if connects(rs, r, addr.Is4()) {
 			return nil
 		}
 		if best == nil {
@@ -137,18 +146,42 @@ func used(rs []mainRoute) *mainRoute {
 	return nil
 }
 
-// onLink reports whether r is a unicast route without a gateway.
-func (r *mainRoute) onLink() bool {
-	if r.typ != unix.RTN_UNICAST || len(r.hops) == 0 {
+// connects reports whether the routes rs of a prefix, of which used is the
+// one the kernel uses, make an address of it a gateway the kernel takes
+// directly: for IPv4 any of them that is on link, for IPv6 one on link of
+// used's metric (the kernel picks among the routes of one metric that are
+// not siblings by the state of their next hops).
+func connects(rs []mainRoute, used *mainRoute, v4 bool) bool {
+	return slices.ContainsFunc(rs, func(r mainRoute) bool { return (v4 || r.metric == used.metric) && r.onLink(v4) })
+}
+
+// onLink reports whether r is a unicast route without a gateway; for IPv4,
+// one of the link or host scope, as the kernel looks up an IPv4 gateway among
+// those only.
+func (r *mainRoute) onLink(v4 bool) bool {
+	if r.typ != unix.RTN_UNICAST || len(r.hops) == 0 || v4 && r.scope == unix.RT_SCOPE_UNIVERSE {
 		return false
 	}
 	return !slices.ContainsFunc(r.hops, func(h mainHop) bool { return h.gw.IsValid() })
 }
 
+// resolvable reports whether a route may be resolved over r.
+func (r *mainRoute) resolvable() bool {
+	return r.typ == unix.RTN_UNICAST && !r.opaque && !slices.ContainsFunc(r.hops, func(h mainHop) bool { return h.opaque })
+}
+
+// ecmp reports whether r is an IPv6 route the kernel makes a sibling of the
+// others of its metric that are (rt6_qualify_for_ecmp): every next hop over a
+// gateway, not over a nexthop object, not learnt from a router advertisement.
+func (r *mainRoute) ecmp() bool {
+	return r.typ == unix.RTN_UNICAST && !r.opaque && r.protocol != unix.RTPROT_RA && len(r.hops) > 0 &&
+		!slices.ContainsFunc(r.hops, func(h mainHop) bool { return !h.gw.IsValid() })
+}
+
 // via are r's live next hops for a route to addr, or nil if r is not one to
 // resolve over.
 func (r *mainRoute) via(addr netip.Addr) []fib.NextHop {
-	if r.typ != unix.RTN_UNICAST || r.opaque {
+	if !r.resolvable() {
 		return nil
 	}
 	var out []fib.NextHop
@@ -203,11 +236,11 @@ func (t *MainTable) updateLocked(u mainUpdate) (netip.Prefix, bool) {
 	}
 	switch {
 	case u.typ == unix.RTM_NEWROUTE && u.msg.family == unix.AF_INET6:
-		t.setLocked(p, r) // the event has every sibling's next hop
+		t.addIPv6Locked(p, r, u.nlflags)
 	case u.typ == unix.RTM_NEWROUTE:
 		t.addIPv4Locked(p, r, u.nlflags)
 	case u.typ == unix.RTM_DELROUTE && u.msg.family == unix.AF_INET6:
-		t.removeHopsLocked(p, r) // an event of one sibling has its next hop only
+		t.removeIPv6Locked(p, r)
 	case u.typ == unix.RTM_DELROUTE:
 		t.removeIPv4Locked(p, r)
 	default:
@@ -226,9 +259,9 @@ func copiedRoute(msg *mainMsg) (netip.Prefix, mainRoute, bool) {
 	if msg.protocol == unix.RTPROT_BGP && msg.metric == fib.RouteMetric {
 		return netip.Prefix{}, mainRoute{}, false
 	}
-	r := mainRoute{metric: msg.metric, typ: msg.typ, opaque: msg.encap || msg.onlink, hops: msg.hops}
-	if r.typ == unix.RTN_UNICAST && len(r.hops) == 0 {
-		r.opaque = true // over a nexthop object the event does not spell out
+	r := mainRoute{
+		metric: msg.metric, typ: msg.typ, protocol: msg.protocol, scope: msg.scope, prefsrc: msg.prefsrc,
+		opaque: msg.encap || msg.nhid || msg.typ == unix.RTN_UNICAST && len(msg.hops) == 0, hops: msg.hops,
 	}
 	return msg.dst, r, true
 }
@@ -243,20 +276,11 @@ func metricRange(rs []mainRoute, metric int) (i, j int) {
 	return i, j
 }
 
-// setLocked makes r p's only route of its metric.
-func (t *MainTable) setLocked(p netip.Prefix, r mainRoute) {
-	rs := t.routes[p]
-	i, j := metricRange(rs, r.metric)
-	for _, old := range rs[i:j] {
-		t.countLinks(old, -1)
-	}
-	t.putLocked(p, slices.Replace(rs, i, j, r), len(rs))
-	t.countLinks(r, 1)
-}
-
 // addIPv4Locked adds r to p's routes as the kernel does: in place of the
 // first route of its metric (NLM_F_REPLACE), after the last one
-// (NLM_F_APPEND), or before the first.
+// (NLM_F_APPEND), or before the first. A route the copy has already, as
+// after a listing that the event came before, stays where it is: the kernel
+// refuses a second one.
 func (t *MainTable) addIPv4Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 	rs := t.routes[p]
 	n := len(rs)
@@ -265,6 +289,8 @@ func (t *MainTable) addIPv4Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 	case nlflags&unix.NLM_F_REPLACE != 0 && i < j:
 		t.countLinks(rs[i], -1)
 		rs[i] = r
+	case slices.ContainsFunc(rs[i:j], func(e mainRoute) bool { return sameIPv4Route(e, r) }):
+		return
 	case nlflags&unix.NLM_F_APPEND != 0:
 		rs = slices.Insert(rs, j, r)
 	default:
@@ -278,36 +304,96 @@ func (t *MainTable) addIPv4Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 func (t *MainTable) removeIPv4Locked(p netip.Prefix, r mainRoute) {
 	rs := t.routes[p]
 	i, j := metricRange(rs, r.metric)
-	for k := i; k < j; k++ {
-		if rs[k].typ == r.typ && slices.EqualFunc(rs[k].hops, r.hops, sameHop) {
-			t.countLinks(rs[k], -1)
-			t.putLocked(p, slices.Delete(rs, k, k+1), len(rs))
-			return
-		}
+	if k := slices.IndexFunc(rs[i:j], func(e mainRoute) bool { return sameIPv4Route(e, r) }); k >= 0 {
+		t.countLinks(rs[i+k], -1)
+		t.putLocked(p, slices.Delete(rs, i+k, i+k+1), len(rs))
 	}
 }
 
-// removeHopsLocked removes from p's route with r's metric the next hops of
-// r, and the route when none is left or r has none.
-func (t *MainTable) removeHopsLocked(p netip.Prefix, r mainRoute) {
+// sameIPv4Route reports whether a and b are one IPv4 route of a metric: the
+// kernel keeps a route of a metric once, by all it holds of the route.
+func sameIPv4Route(a, b mainRoute) bool {
+	return a.typ == b.typ && a.protocol == b.protocol && a.scope == b.scope && a.prefsrc == b.prefsrc &&
+		a.opaque == b.opaque && slices.EqualFunc(a.hops, b.hops, sameIPv4Hop)
+}
+
+func sameIPv4Hop(a, b mainHop) bool {
+	return sameHop(a, b) && a.weight == b.weight && a.opaque == b.opaque
+}
+
+// addIPv6Locked adds r to p's routes as the kernel does. A route that can be
+// a sibling (ecmp) takes the place of the siblings of its metric, as the
+// event of one has the next hops of all of them; any other takes the place
+// of the route of its metric over the same next hops, which the kernel holds
+// once. NLM_F_REPLACE replaces the first route of the metric that is a
+// sibling, or not, as r is. Otherwise r goes after the routes of its metric.
+func (t *MainTable) addIPv6Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
+	if r.ecmp() {
+		// An event of a sibling has its next hop first, a listing the first
+		// sibling's.
+		r.hops = slices.SortedFunc(slices.Values(r.hops), compareHops)
+	}
+	rs := t.routes[p]
+	n := len(rs)
+	i, j := metricRange(rs, r.metric)
+	k := slices.IndexFunc(rs[i:j], func(e mainRoute) bool {
+		if nlflags&unix.NLM_F_REPLACE != 0 || r.ecmp() {
+			return e.ecmp() == r.ecmp()
+		}
+		return !e.ecmp() && sameIPv6Hops(e, r)
+	})
+	if k >= 0 {
+		t.countLinks(rs[i+k], -1)
+		rs[i+k] = r
+	} else {
+		rs = slices.Insert(rs, j, r)
+	}
+	t.putLocked(p, rs, n)
+	t.countLinks(r, 1)
+}
+
+// removeIPv6Locked removes r from p's routes. The event of a removed sibling
+// has the next hop of that sibling only, which leaves the siblings' route;
+// the route goes when none is left. Any other route is removed whole: the one
+// of r's metric that is not a sibling and goes over r's next hops, or, for r
+// without any (as a blackhole route is), the first of r's type.
+func (t *MainTable) removeIPv6Locked(p netip.Prefix, r mainRoute) {
 	rs := t.routes[p]
 	i, j := metricRange(rs, r.metric)
-	if i == j {
-		return
-	}
-	old := rs[i]
-	kept := slices.DeleteFunc(slices.Clone(old.hops), func(h mainHop) bool {
-		return slices.ContainsFunc(r.hops, func(d mainHop) bool { return sameHop(d, h) })
+	k := slices.IndexFunc(rs[i:j], func(e mainRoute) bool {
+		if r.ecmp() {
+			return e.ecmp()
+		}
+		return !e.ecmp() && e.typ == r.typ && (len(r.hops) == 0 || sameIPv6Hops(e, r))
 	})
-	t.countLinks(old, -1)
-	if len(r.hops) > 0 && len(kept) > 0 {
-		old.hops = kept
-		rs[i] = old
-		t.countLinks(old, 1)
+	if k < 0 {
 		return
 	}
-	t.putLocked(p, slices.Delete(rs, i, j), len(rs))
+	k += i
+	old := rs[k]
+	t.countLinks(old, -1)
+	if r.ecmp() {
+		kept := slices.DeleteFunc(slices.Clone(old.hops), func(h mainHop) bool {
+			return slices.ContainsFunc(r.hops, func(d mainHop) bool { return sameHop(d, h) })
+		})
+		if len(kept) > 0 {
+			old.hops = kept
+			rs[k] = old
+			t.countLinks(old, 1)
+			return
+		}
+	}
+	t.putLocked(p, slices.Delete(rs, k, k+1), len(rs))
 }
+
+func compareHops(a, b mainHop) int {
+	if c := a.gw.Compare(b.gw); c != 0 {
+		return c
+	}
+	return a.ifindex - b.ifindex
+}
+
+func sameIPv6Hops(a, b mainRoute) bool { return slices.EqualFunc(a.hops, b.hops, sameHop) }
 
 func sameHop(a, b mainHop) bool { return a.gw == b.gw && a.ifindex == b.ifindex }
 
@@ -372,7 +458,12 @@ func (t *MainTable) endListing(listed []mainMsg, ok bool) []netip.Prefix {
 	clear(t.links)
 	clear(t.live)
 	for i := range listed {
-		if p, r, ok := copiedRoute(&listed[i]); ok {
+		p, r, ok := copiedRoute(&listed[i])
+		switch {
+		case !ok:
+		case listed[i].family == unix.AF_INET6:
+			t.addIPv6Locked(p, r, 0) // a dump has the siblings of a metric in one message
+		default:
 			t.addIPv4Locked(p, r, unix.NLM_F_APPEND) // a dump lists the routes of a metric in order
 		}
 	}
@@ -400,7 +491,7 @@ func changedPrefixes(a, b map[netip.Prefix][]mainRoute) []netip.Prefix {
 }
 
 func sameRoute(a, b mainRoute) bool {
-	return a.metric == b.metric && a.typ == b.typ && a.opaque == b.opaque && slices.Equal(a.hops, b.hops)
+	return a.metric == b.metric && sameIPv4Route(a, b) && slices.Equal(a.hops, b.hops)
 }
 
 // prefixes are the prefixes of the table (tests).

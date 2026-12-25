@@ -20,13 +20,15 @@ type mainMsg struct {
 	protocol int
 	typ      int
 	flags    uint32 // rtm_flags
+	scope    int
 	tos      int
 	srcLen   int
 	dst      netip.Prefix
+	prefsrc  netip.Addr
 	metric   int
-	// encap is set when the route or one of its next hops has an
-	// encapsulation, onlink when one has RTNH_F_ONLINK, nhid when the route
-	// goes over a nexthop object.
+	// encap is set when the route (not one of its multipath next hops) has an
+	// encapsulation, onlink when it has RTNH_F_ONLINK, nhid when it goes over
+	// a nexthop object. A multipath next hop with either has opaque set.
 	encap, onlink, nhid bool
 	hops                []mainHop
 }
@@ -48,7 +50,7 @@ func decodeMainMsg(m []byte) (mainMsg, bool, error) {
 	}
 	msg := mainMsg{
 		family: int(rtm.Family), table: uint32(rtm.Table), protocol: int(rtm.Protocol), typ: int(rtm.Type),
-		flags: rtm.Flags, tos: int(rtm.Tos), srcLen: int(rtm.Src_len),
+		flags: rtm.Flags, scope: int(rtm.Scope), tos: int(rtm.Tos), srcLen: int(rtm.Src_len),
 	}
 	single := mainHop{weight: 1, dead: rtm.Flags&unix.RTNH_F_DEAD != 0}
 	msg.onlink = rtm.Flags&unix.RTNH_F_ONLINK != 0
@@ -64,6 +66,9 @@ func decodeMainMsg(m []byte) (mainMsg, bool, error) {
 	msg.dst = netip.PrefixFrom(dst, int(rtm.Dst_len)).Masked()
 	if len(msg.hops) == 0 && (single.gw.IsValid() || single.ifindex > 0) {
 		msg.hops = []mainHop{single}
+	}
+	for i := range msg.hops {
+		msg.hops[i].opaque = msg.hops[i].opaque || msg.encap || msg.onlink
 	}
 	return msg, true, nil
 }
@@ -86,6 +91,8 @@ func (msg *mainMsg) decodeAttr(typ uint16, v []byte, dst *netip.Addr, single *ma
 		single.gw, err = addrOf(v)
 	case unix.RTA_VIA:
 		single.gw, err = viaOf(v)
+	case unix.RTA_PREFSRC:
+		msg.prefsrc, err = addrOf(v)
 	case unix.RTA_OIF:
 		single.ifindex, err = uint32Of(v)
 	case unix.RTA_PRIORITY:
@@ -122,8 +129,10 @@ func (msg *mainMsg) decodeMultipath(v []byte) error {
 		if err != nil {
 			return err
 		}
-		h := mainHop{ifindex: int(rtnh.RtNexthop.Ifindex), weight: int(rtnh.RtNexthop.Hops) + 1, dead: rtnh.RtNexthop.Flags&unix.RTNH_F_DEAD != 0}
-		msg.onlink = msg.onlink || rtnh.RtNexthop.Flags&unix.RTNH_F_ONLINK != 0
+		h := mainHop{
+			ifindex: int(rtnh.RtNexthop.Ifindex), weight: int(rtnh.RtNexthop.Hops) + 1,
+			dead: rtnh.RtNexthop.Flags&unix.RTNH_F_DEAD != 0, opaque: rtnh.RtNexthop.Flags&unix.RTNH_F_ONLINK != 0,
+		}
 		for _, a := range attrs {
 			switch a.Attr.Type {
 			case unix.RTA_GATEWAY:
@@ -131,7 +140,7 @@ func (msg *mainMsg) decodeMultipath(v []byte) error {
 			case unix.RTA_VIA:
 				h.gw, err = viaOf(a.Value)
 			case unix.RTA_ENCAP:
-				msg.encap = true
+				h.opaque = true
 			}
 			if err != nil {
 				return err

@@ -62,7 +62,7 @@ type mainRouteWatch struct {
 	// down are the links an event set down or deleted, with when, so that a
 	// route over one that the copy takes in later has the table listed again
 	// (see followLinks).
-	down map[int]time.Time
+	down map[int]linkDown
 }
 
 // WatchMainRoutes calls handle with the changes of the IPv4 and IPv6 main
@@ -113,12 +113,10 @@ func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, 
 	entered := make(chan error, 1)
 	wg.Go(func() {
 		err := enterNetns(ns)
-		if err == nil {
-			w.listFirst()
-		}
+		recheck := err == nil && w.listFirst()
 		entered <- err
 		if err == nil {
-			w.run(ctx)
+			w.run(ctx, recheck)
 		}
 	})
 	if err := <-entered; err != nil {
@@ -135,7 +133,7 @@ func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRo
 		sub:         netlinksub.New(logger, "main table routes"),
 		linkSub:     netlinksub.New(logger, "main table links"),
 		tableSub:    netlinksub.New(logger, "main table copy"),
-		down:        make(map[int]time.Time),
+		down:        make(map[int]linkDown),
 		handle:      handle,
 		wake:        make(chan struct{}, 1),
 		settleDelay: defaultSettleDelay,
@@ -278,11 +276,14 @@ func (w *mainRouteWatch) take() (MainRouteChanges, bool) {
 // a call with Missed set, and one a link change asked for, the table is
 // listed again; a link change asks for a second listing settleDelay after
 // the last one asked for, and so does a listing that still holds a route
-// over a link set down (listAgain). A listing that fails is made up for as a
-// failed call is.
-func (w *mainRouteWatch) run(ctx context.Context) {
+// over a link set down (listAgain), the first listing (recheck) too. A
+// listing that fails is made up for as a failed call is.
+func (w *mainRouteWatch) run(ctx context.Context, recheck bool) {
 	listing := netlinksub.NewListing(w.logger, "main table routes")
 	var again, settle <-chan time.Time
+	if recheck {
+		settle = time.After(w.settleDelay)
+	}
 	for {
 		var c MainRouteChanges
 		relist := false
