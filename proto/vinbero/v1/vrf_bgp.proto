@@ -13,8 +13,12 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // routes carry the per-family export RTs. default_locator names the
 // locator the VRF's local Endpoint SIDs are allocated from.
 //
-// Depends on: NetworkResourceService (the vrf_name must already exist)
-// and LocatorService (default_locator must be registered).
+// VrfBgpBind creates the VRF object in VrfService if absent. When L3VPN
+// auto-advertise is on and redistribute is non-empty, the VRF's Linux VRF
+// device must exist and (when endpoint_behavior is 0) default_locator must
+// be registered in LocatorService. When EVPN auto-advertise is on and the
+// binding exports EVPN route targets, default_locator must be registered in
+// LocatorService once a bridge is attached via VrfService.VrfBridgeAttach.
 //
 // API surface is the primary operator interface. YAML config (in
 // pkg/config/) is a thin bootstrap form; runtime changes go through
