@@ -74,7 +74,9 @@ make sdk-test && make sdk-test-negative
 go test -race ./cmd/... ./pkg/server/... ./pkg/headend/... ./pkg/bgp/apply/... ./pkg/cli/...
 
 # Control-plane WASM parity tests (CI runs with -race and -timeout 35m;
-# wazero compilation under -race exceeds Go's default 10m timeout)
+# wazero compilation under -race exceeds Go's default 10m timeout; the
+# parity tests fail on a missing wasm module, so build them all first)
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test -race -timeout 35m ./pkg/cplane/...
 go test -race -timeout 35m ./sdk/go/cplaneharness
 
