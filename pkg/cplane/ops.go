@@ -517,11 +517,12 @@ const (
 // chunk is charged what decoding it allocates (chunkCost), not its wire
 // bytes, which bound nothing: an empty entry is two bytes on the wire and
 // over a hundred decoded. The limit grows with the entry limit, so a
-// declaration the quota admits is not refused for its size: 3072 bytes per
-// entry hold a headend with ten full-length segments (about 1.2 KiB
-// decoded from 514 wire bytes, 1.3 KiB as a composition's forwarding
-// headend) with room for larger advertisements. At the entry ceiling that
-// is 384 MiB.
+// declaration of headends the quota admits is not refused for its size:
+// 3072 bytes per entry hold a headend with ten full-length segments
+// (about 1.2 KiB decoded from 514 wire bytes, 1.3 KiB as a composition's
+// forwarding headend). An advertisement with many attributes costs more
+// (one with 32 large communities about 3.5 KiB), which the 16 MiB floor
+// holds at the default quotas. At the entry ceiling that is 384 MiB.
 const (
 	minTransactionBytes   = 16 << 20
 	transactionEntryBytes = 3072

@@ -99,6 +99,23 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 		unknown = protowire.AppendVarint(protowire.AppendTag(unknown, 11, protowire.VarintType), 0)
 	}
 	cases["unknown fields"] = unknown
+	// A field the chunk defines, in a wire type it does not take.
+	var wrongType []byte
+	for range 200_000 {
+		wrongType = protowire.AppendBytes(protowire.AppendTag(wrongType, 8, protowire.BytesType), nil)
+	}
+	cases["desired_revision as bytes"] = wrongType
+	// A singular message given many times, which the decoder merges:
+	// their segments grow one slice.
+	var entry []byte
+	for range 256 {
+		entry = protowire.AppendString(protowire.AppendTag(entry, 2, protowire.BytesType), "")
+	}
+	var forwarding []byte
+	for range 1000 {
+		forwarding = protowire.AppendBytes(protowire.AppendTag(forwarding, 2, protowire.BytesType), entry)
+	}
+	cases["one forwarding headend's entry given 1000 times"] = protowire.AppendBytes(protowire.AppendTag(nil, 4, protowire.BytesType), forwarding)
 	for name, raw := range cases {
 		cost, err := chunkCost(raw)
 		if err != nil {

@@ -48,16 +48,12 @@ func messageCost(raw []byte, md protoreflect.MessageDescriptor, depth int) (int,
 	if depth > costMaxDepth {
 		return 0, fmt.Errorf("message nested deeper than %d", costMaxDepth)
 	}
-	cost := structSize(md)
+	w := messageWalk{md: md, depth: depth, cost: structSize(md)}
 	if depth == 0 {
 		// The wire bytes once, which stand for the string and bytes
 		// values the decoder copies out of them.
-		cost += len(raw)
+		w.cost += len(raw)
 	}
-	// lists holds the length and capacity of each repeated field's slice
-	// as the decoder grows it, and unknown the unknown fields it keeps.
-	var lists [countedFields]struct{ n, c int }
-	unknown := 0
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		if n < 0 {
@@ -67,50 +63,133 @@ func messageCost(raw []byte, md protoreflect.MessageDescriptor, depth int) (int,
 		if m < 0 {
 			return 0, protowire.ParseError(m)
 		}
-		value := raw[n : n+m]
-		raw = raw[n+m:]
-		fd := md.Fields().ByNumber(num)
-		if fd == nil {
-			// Appended to the message's unknown bytes, which grow as a
-			// slice does.
-			unknown += n + m
-			continue
-		}
-		c, elements, err := fieldCost(fd, typ, value, depth)
-		if err != nil {
+		if err := w.field(num, typ, raw[:n+m], n); err != nil {
 			return 0, err
 		}
-		cost += c
-		if !fd.IsList() {
-			continue
-		}
-		size, scan := elementSize(fd)
-		if int(num) >= countedFields {
-			cost += elements * maxGrowth * size
-			continue
-		}
-		l := &lists[num]
-		if isPacked(fd, typ) {
-			// Each packed record reallocates the slice to exactly its new
-			// length (make, not append), copying what it held: records of
-			// one value each cost the square of their number.
-			alloc, _ := allocSize((l.n+elements)*size, scan)
-			cost += alloc
-			l.n += elements
-			l.c = l.n
-			continue
-		}
+		raw = raw[n+m:]
+	}
+	return w.finish()
+}
+
+// messageWalk is what one message's fields cost so far.
+type messageWalk struct {
+	md    protoreflect.MessageDescriptor
+	depth int
+	cost  int
+	// lists holds the length and capacity of each repeated field's slice
+	// as the decoder grows it.
+	lists [countedFields]struct{ n, c int }
+	// merged holds the payloads of each singular message field, which the
+	// decoder merges into one message: it decodes as their concatenation.
+	merged [countedFields][]byte
+	// unknown is the bytes the decoder keeps as unknown fields.
+	unknown int
+}
+
+// field charges one field occurrence: record is its tag and value, tag
+// the length of the tag.
+func (w *messageWalk) field(num protowire.Number, typ protowire.Type, record []byte, tag int) error {
+	fd := w.md.Fields().ByNumber(num)
+	if fd == nil || !wireTypeFits(fd, typ) {
+		// Appended to the message's unknown bytes, which grow as a
+		// slice does: a field it does not define, or one whose wire type
+		// it does not take.
+		w.unknown += len(record)
+		return nil
+	}
+	value := record[tag:]
+	if !fd.IsList() && fd.Kind() == protoreflect.MessageKind && int(num) < countedFields {
+		inner, _ := protowire.ConsumeBytes(value)
+		w.merge(num, inner)
+		return nil
+	}
+	c, elements, err := fieldCost(fd, typ, value, w.depth)
+	if err != nil {
+		return err
+	}
+	w.cost += c
+	if fd.IsList() {
+		w.grow(fd, num, typ, elements)
+	}
+	return nil
+}
+
+// merge adds the payload of one occurrence of a singular message field.
+// Only a field that occurs more than once is copied.
+func (w *messageWalk) merge(num protowire.Number, inner []byte) {
+	if w.merged[num] == nil {
+		w.merged[num] = inner[:len(inner):len(inner)]
+		return
+	}
+	w.merged[num] = append(w.merged[num], inner...)
+}
+
+// grow charges the slice of repeated field fd for elements more values.
+func (w *messageWalk) grow(fd protoreflect.FieldDescriptor, num protowire.Number, typ protowire.Type, elements int) {
+	size, scan := elementSize(fd)
+	if int(num) >= countedFields {
+		w.cost += elements * maxGrowth * size
+		return
+	}
+	l := &w.lists[num]
+	if isPacked(fd, typ) {
+		// Each packed record reallocates the slice to exactly its new
+		// length (make, not append), copying what it held: records of one
+		// value each cost the square of their number.
+		alloc, _ := allocSize((l.n+elements)*size, scan)
+		w.cost += alloc
+		l.n += elements
+		l.c = l.n
+		return
+	}
+	for range elements {
 		if l.n+1 > l.c {
 			alloc, usable := allocSize(nextCap(l.n+1, l.c)*size, scan)
-			cost += alloc
+			w.cost += alloc
 			l.c = usable / size
 		}
 		l.n++
 	}
-	if unknown > 0 {
-		cost += growthCost(unknown, 1, false)
+}
+
+// finish charges what only the whole message shows: its merged singular
+// messages and its unknown bytes.
+func (w *messageWalk) finish() (int, error) {
+	for num, inner := range w.merged {
+		if inner == nil {
+			continue
+		}
+		c, err := messageCost(inner, w.md.Fields().ByNumber(protowire.Number(num)).Message(), w.depth+1)
+		if err != nil {
+			return 0, err
+		}
+		w.cost += c
 	}
-	return cost, nil
+	if w.unknown > 0 {
+		w.cost += growthCost(w.unknown, 1, false)
+	}
+	return w.cost, nil
+}
+
+// wireTypeFits reports whether the decoder takes typ for field fd; one it
+// does not take it keeps as an unknown field.
+func wireTypeFits(fd protoreflect.FieldDescriptor, typ protowire.Type) bool {
+	switch fd.Kind() {
+	case protoreflect.MessageKind, protoreflect.StringKind, protoreflect.BytesKind:
+		return typ == protowire.BytesType
+	case protoreflect.GroupKind:
+		return typ == protowire.StartGroupType
+	}
+	if fd.IsList() && typ == protowire.BytesType {
+		return true
+	}
+	switch fd.Kind() {
+	case protoreflect.Fixed32Kind, protoreflect.Sfixed32Kind, protoreflect.FloatKind:
+		return typ == protowire.Fixed32Type
+	case protoreflect.Fixed64Kind, protoreflect.Sfixed64Kind, protoreflect.DoubleKind:
+		return typ == protowire.Fixed64Type
+	}
+	return typ == protowire.VarintType
 }
 
 // isPacked reports whether a field occurrence is a packed record of
@@ -129,7 +208,7 @@ func isPacked(fd protoreflect.FieldDescriptor, typ protowire.Type) bool {
 func fieldCost(fd protoreflect.FieldDescriptor, typ protowire.Type, value []byte, depth int) (int, int, error) {
 	kind := fd.Kind()
 	if typ != protowire.BytesType {
-		return 0, 1, nil // a scalar, or a wire type the decoder refuses
+		return 0, 1, nil // a scalar
 	}
 	inner, n := protowire.ConsumeBytes(value)
 	if n < 0 {
