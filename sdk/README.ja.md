@@ -212,8 +212,10 @@ v, _   := aux.Get(ctx, idx)
 _       = aux.Free(ctx, idx)
 ```
 
-`MyAuxStruct` は、固定サイズで little-endian の、C の struct と互換な layout でなければなりません。
+`MyAuxStruct` は、固定サイズで host byte order の、C の struct と互換な layout でなければなりません。
 wire 上の raw bytes から `encoding/binary` で decode されるためです。
+`encoding/binary` は field を詰めて読むので、C の struct で member の前にある padding は `_` field として宣言します (packed の C struct に対応する型は、代わりに `_ plugin.Packed` field を宣言します)。
+member の前に padding がある型には、`Get` がエラーを返します。
 
 ## ディレクトリ
 

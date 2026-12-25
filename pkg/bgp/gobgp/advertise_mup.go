@@ -15,7 +15,7 @@ import (
 var _ bgp.MUPController = (*Session)(nil)
 
 // PushMUPISD advertises a local BGP MUP Interwork Segment Discovery route
-// (Type 1). The path UUID is tracked under {RD, Prefix} for a later withdraw.
+// (Type 1). The path is tracked under {RD, Prefix} for a later withdraw.
 func (s *Session) PushMUPISD(_ context.Context, r bgp.MUPRoute) error {
 	return s.pushMUP(encodeMUPISDPath, r, mupISDKey(r.RD, r.Prefix))
 }

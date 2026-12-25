@@ -40,7 +40,7 @@ flowchart TD
 
 `sid_function_map` を引くのは vrf_id 0 のパケットだけです。tenant VRF の access circuit から来た IPv6 パケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます。このゲートが守る範囲と、kernel の VRF table が受け持つ残りは [vrf.md](vrf.md) の「local SID と AC」にあります。local SID 宛のパケットは `sid_function_map` で behavior を引き、`sid_aux_map` に置いた behavior ごとのパラメータで配送先が決まります。decap 系 (End.DT4/DT6/DT46) は aux の vrf_ifindex が指す kernel VRF へ渡し、そこからは kernel の per-VRF FIB が転送します。lookup の結果ごとの扱いは「[decap 後の転送](#decap-後の転送)」にあります。End.DT2/DT2M は bridge domain へ、End や End.X や GTP behavior は global の next hop へ向かいます。uSID の uN と uA も同じ `sid_function_map` に載りますが、これらは /128 でなく locator prefix (/48 と /64) のエントリで、DA を書き換えながら転送します。詳細は [usid.md](usid.md) を参照してください。
 
-End、End.T、End.AN は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。
+End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
 
 encap 対象のパケットは `headend_v4/v6_map` を {vrf_id, prefix} で引きます。vrf_id は front door が決めた入口の VRF です。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF の entry を引き直しません。AC の無い入口のパケットは global VRF (vrf_id 0) の entry を引きます。BGP の applier は受信した VPN 経路を import する各 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF) に書きます ([vrf.md](vrf.md#headend-entry-の-vrf))。そのため同じ prefix でも VRF ごとに別の転送先を持てます。エントリが H.Encaps なら service SID へ encap し、color が付いていれば `sr_policy_map` を policy_id で引いて transport SID を前置します。エントリが MUP の gate なら、front door で決めた vrf_id を使って `mup_uplink_v4/v6_map` を {vrf_id, endpoint, TEID} で引いて direct SID を得ます。同じ N3 endpoint と TEID 空間を複数の VRF が共有しても、vrf_id がキーに入るので衝突しません。encap した外側の IPv6 ヘッダの next hop は main table で引きます。vrf_id 0 のパケットは入口の interface で (ip rule を通して)、tenant VRF のパケットは ip rule を通さずに main table を直接引きます (`BPF_FIB_LOOKUP_TBID` を受け付ける kernel の場合。受け付けない kernel ではすべて入口で引き、VRF の table は閉じません)。next hop の neighbour は vinberod が managed の entry にして解決したまま保ちます。link の flap で kernel が neighbour を消しても作り直し、carrier が戻るとすぐに解決し直します。詳細は [vrf.md](vrf.md) の「encap の外側の経路」と「encap の next hop の neighbour」にあります。ip rule の履歴が FIB lookup のコストに効くことと、`internal.bpf.fib_lookup_global: "auto"` で vrf_id 0 の lookup を同じ答えになる間だけ ip rule を通さずに引く動きは、[vrf.md](vrf.md) の「ip rule と FIB lookup のコスト」にあります。headend に一致しなかったパケットは kernel へ渡し (XDP_PASS)、入口が VRF device に enslave されていれば kernel の VRF table が引きます。Vinbero が管理する VRF の table は unreachable default で終わるので、table に無い宛先は main table へは進みません。
 
@@ -120,6 +120,19 @@ classic End.X (SRH の segment を進めて adjacency へ送る End.X) は扱い
 | `ADJ_META_FAIL` | adjacency の neighbour が未解決だが、driver が metadata を書かせず drop した |
 | `ADJ_TC_NEIGH` | tc が adjacency の答えを読んで `bpf_redirect_neigh` へ渡した (GRO がまとめた skb は 1 つと数えます) |
 
+## End.M.GTP4.E と End.M.GTP6.E の GTP-U パケットの送信
+
+End.M.GTP4.E と End.M.GTP6.E は、受け取ったパケットの外側 IPv6 ヘッダ (と SRH) を、gNB 宛ての IPv4 または IPv6 ヘッダ、UDP、GTP-U に置き換えます。前に付く Ethernet ヘッダは、新しい外側ヘッダの lookup がネクストホップのアドレスを返すまで、受け取ったフレームのアドレスのままです。lookup は入口のインタフェースで行い、結果は次のように扱います。
+
+| lookup の結果 | 扱い |
+|---|---|
+| 成功 | XDP で出口へ redirect する (XDP の redirect を受けない device へは [tc を経由](#xdp-の-redirect-を受けない-device-への転送)) |
+| 隣接が未解決 | [adjacency への転送](#adjacency-への転送) と同じく、lookup の答えを付けて tc へ引き継ぐ |
+| blackhole、unreachable、prohibit | drop する |
+| それ以外 (経路が無い、ノード自身のアドレス、IP forwarding が無効) | 受け取ったフレームの MAC アドレスのまま (つまり自ノード宛てで)、VLAN の tag は付けずに、XDP_PASS で kernel へ渡す |
+
+隣接が未解決のパケットは kernel も送れません。送信元はたいてい自ノードのアドレスで、IPv4 の転送はそのようなパケットを martian として捨てます。そこで `vinbero_tc_ingress` が `bpf_redirect_neigh` で送り、ARP または NDP で隣接を解決させます。カウンタは、tc へ引き継いだときが `ENCAP_NO_NEIGH_PASS`、ドライバが metadata の書き込みを許さなかったときが `GTP_DROP`、tc が送ったときが `DECAP_TC_NEIGH` です。
+
 ## XDP の redirect を受けない device への転送
 
 native XDP は、redirect したフレームを出口の device の `ndo_xdp_xmit` で送ります。bridge、VLAN device、macvlan などの仮想 device はこれを持たず、相手側に XDP の program も GRO もない veth も持ちません。これらの device の `xdp_features` には `NETDEV_XDP_ACT_NDO_XMIT` がなく、kernel は redirect されたフレームを破棄します。たとえば、End.DT2M や End.DT2 が宛先 MAC の分からないフレームを BD の bridge へ送るとき、End.DX2 が bridge や VLAN device へ送るとき、decap 後の lookup が VRF に属する VLAN device を答えたときに起きます。
@@ -150,7 +163,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 - パケットを書き換えて送る behavior (End、End.T、End.AN、End.X、uN と uA の shift、REPLACE-CSID) は、出口へ redirect する前に tag を取り除きます。uA と End.X(REP) が adjacency の neighbour を解決できずに tc へ渡すフレーム、H.Insert と End.B6 の SRH の挿入、End.AM の service への転送と service からの戻りも同じです。
 - パケットを書き換えて送る behavior が、経路が無いなどの理由で FIB の lookup の後に kernel へ渡すフレームは、tag を付けたまま渡します。kernel は入口の VLAN の device でフレームを受け取ります。decap した後のフレームと、tc へ渡すフレームには tag がありません。
 - service からの戻りの L3 の回線は、tag が 1 つまでのフレームを処理します。QinQ のフレームが届くと、payload の型が合わないフレームとして kernel に渡します。
-- GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。
+- GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、SRH の後ろの GTP-U については、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。SRH の無い GTP-U は H.M.GTP6.D と同じく変換し、外側のヘッダと一緒に tag を取り除きます。End.M.GTP4.E と End.M.GTP6.E は外側の IPv6 ヘッダと一緒に tag を取り除くので、組み立てた GTP-U のフレームには tc や kernel へ渡すときも tag がありません。kernel はそのフレームを、入口の VLAN の device ではなく親の device で受け取ります。
 - フレーム全体を運ぶ L2 の headend と Ethernet 型の service の戻りの回線は対象外で、tag もフレームの一部として運びます。
 
 ## default と explicit という共通パターン

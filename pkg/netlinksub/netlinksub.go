@@ -26,7 +26,10 @@ import (
 )
 
 // Delays between subscribe attempts: the first attempt waits MinDelay, each
-// failure doubles the wait up to MaxDelay. Tests shorten them.
+// failure doubles the wait up to MaxDelay. A subscription that worked
+// (Restored) starts the wait over, so the first failure after it waits
+// MinDelay again, whether its owner reports the end with Ended or Failed.
+// Tests shorten them.
 var (
 	MinDelay = time.Second
 	MaxDelay = 30 * time.Second
@@ -91,7 +94,11 @@ func (s *State) Failed(err error) time.Duration {
 	logIt := text != s.failure
 	s.failure = text
 	s.down = true
-	s.delay = min(2*max(s.delay, MinDelay), MaxDelay)
+	if s.delay == 0 {
+		s.delay = MinDelay
+	} else {
+		s.delay = min(2*s.delay, MaxDelay)
+	}
 	d := s.delay
 	s.mu.Unlock()
 	if logIt {
@@ -101,13 +108,15 @@ func (s *State) Failed(err error) time.Duration {
 	return d
 }
 
-// Restored records a successful subscribe, logged when one had ended.
+// Restored records a successful subscribe, logged when one had ended, and
+// starts the wait over.
 func (s *State) Restored() {
 	s.mu.Lock()
 	was := s.down
 	s.down = false
 	s.failure = ""
 	s.lastErr = nil
+	s.delay = 0
 	s.mu.Unlock()
 	if was {
 		s.logger.Info("netlink subscription restored; resyncing", zap.String("subscription", s.name))

@@ -83,7 +83,7 @@ grant と矛盾する設定値は `Configure` から報告します。
 
 host は設定の bytes を decode せずにそのまま渡します。
 設定には `schema_version` key を持つ JSON を使い、`jsonconfig.Decode` で decode します。
-`jsonconfig.Decode` は期待する version の object がちょうど 1 つあることを求め、`null`、重複した key、対象の json 名と完全には一致しない key をどの階層でも拒否します。
+`jsonconfig.Decode` は期待する version の object がちょうど 1 つあることを求め、`null`、重複した key、対象の json 名と完全には一致しない key をどの階層でも (配列の中と map の値の中でも) 拒否し、固定長の配列より多い要素も拒否します。
 そのため綴りを誤った key があると、既定値が使われずに登録が失敗します。
 `jsonconfig` は、両方の compiler で動く `encoding/json` を使います。
 base SDK が reflection を使わずに済むよう、別の package にしています。

@@ -50,11 +50,11 @@ enum stats_counter {
     STATS_SRH_INVALID_DROP   = 32,  // dropped: invalid SRH length, SL/Last Entry bounds, or SRH strip failure
     STATS_HOP_LIMIT_DROP     = 33,  // dropped: outer IPv6 hop limit <= 1 (or inner TTL/hop limit <= 1)
     STATS_ENCAP_FIB_DROP     = 34,  // dropped: headend outer IPv6 FIB unreachable/blackhole/prohibit (or L2/proxy unresolved)
-    STATS_ENCAP_NO_NEIGH_PASS = 35, // passed to kernel: headend outer IPv6 FIB NO_NEIGH (triggers NDP)
+    STATS_ENCAP_NO_NEIGH_PASS = 35, // passed to kernel: headend outer IPv6 FIB NO_NEIGH (triggers NDP); End.M.GTP4.E/GTP6.E: handed to tc
     STATS_ECMP_DEAD_DROP     = 36,  // dropped: ECMP group has zero live paths
     STATS_DECAP_PROTO_DROP   = 37,  // dropped: unsupported inner protocol on decap (End.DT46, USD, L2 decap)
     STATS_USID_DROP          = 38,  // dropped: uSID (uN/uA/uT) invalid aux, FIB drop, or re-dispatch failure
-    STATS_REPLACE_CSID_DROP  = 39,  // dropped: REPLACE-CSID invalid aux, SRH bounds, FIB drop, or re-dispatch failure
+    STATS_REPLACE_CSID_DROP  = 39,  // dropped: REPLACE-CSID invalid aux, SRH bounds, or FIB drop
     STATS_GTP_DROP           = 40,  // dropped: GTP-U / MUP validation, args offset, or encap/decap failure
     STATS_SERVICE_PROXY_DROP = 41,  // dropped: service proxy (End.AS/AD/AM) forward or return-circuit failure
     STATS_L2_HAIRPIN_DROP    = 42,  // dropped: L2 unicast same-port hairpin
@@ -70,9 +70,11 @@ enum stats_counter {
     STATS_SLOT_EMPTY_DROP    = 49,  // dropped: the SID's or headend entry's slot has no program, and the kernel would forward the packet as it is
     STATS_SEGMENTS_LEFT_DROP = 50,  // dropped: Segments Left != 0 at a SID that ends the segment list (decap, cross-connect)
     STATS_L2_NO_FLOOD_DROP   = 51,  // dropped: End.DT2/DT2M flood in a BD with neither a bridge nor an xdp-mode port map
+    // A next segment that is a SID of this node (endpoint_local_redispatch).
+    STATS_LOCAL_HANDOFF_DROP = 52,  // dropped: that SID is held for removal, or the hand-off to its slot failed (tail-call limit, empty slot)
     // tc-mode BUM copies that are lost (l2vpn/tc_bum.h)
-    STATS_BUM_TC_COPY_DROP   = 52,  // tc: a copy dropped: a BD or slot out of range, a peer the flood leaves out, too many tags, no room for the headers, no route or neighbour for the outer header, or a copy not taken (l2vpn/tc_prog.c)
-    STATS_BUM_TC_CLONE_FAIL  = 53,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
+    STATS_BUM_TC_COPY_DROP   = 53,  // tc: a copy dropped: a BD or slot out of range, a peer the flood leaves out, too many tags, no room for the headers, no route or neighbour for the outer header, or a copy not taken (l2vpn/tc_prog.c)
+    STATS_BUM_TC_CLONE_FAIL  = 54,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
     STATS_MAX,
 };
 

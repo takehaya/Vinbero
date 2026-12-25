@@ -301,3 +301,49 @@ func nextHopStrings(routes []netlink.Route) []string {
 	slices.Sort(out)
 	return out
 }
+
+// ListTableProtocolRoutesNoEncap lists the routes of one protocol in one
+// table, of both families, as the library lists them with its protocol
+// filter, and passes over a route of another protocol it could not decode.
+func TestListTableProtocolRoutesNoEncap(t *testing.T) {
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("needs iproute2 for the HMAC key")
+	}
+	inScratchNetns(t, func() {
+		routeTables(t, 2, unix.RT_TABLE_MAIN, 100)
+		ip := func(stdin, args string) {
+			t.Helper()
+			cmd := exec.Command("ip", strings.Fields(args)...)
+			cmd.Stdin = strings.NewReader(stdin)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Skipf("ip %v: %v: %s", args, err, out)
+			}
+		}
+		for _, tb := range []string{"100", "254"} {
+			ip("", "-6 route add fc00:7::/64 proto bgp metric 986 table "+tb+" nexthop via fe80::1 dev d0 nexthop via fe80::2 dev d0")
+			ip("", "route add 10.99.0.0/24 proto bgp table "+tb+" dev d0")
+			ip("", "-6 route add fc00:8::/64 proto static table "+tb+" via fe80::3 dev d0")
+		}
+		bgp := &netlink.Route{Table: unix.RT_TABLE_MAIN, Protocol: unix.RTPROT_BGP}
+		lib, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, bgp, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(lib) != 2 {
+			t.Fatalf("the library lists %d BGP routes in main, want 2", len(lib))
+		}
+		ip("secret\n", "sr hmac set 7 sha256")
+		ip("", "-6 route add fc00:5::/64 encap seg6 mode encap segs fc00::1 hmac 7 via fe80::6 dev d0")
+		got, err := ListTableProtocolRoutesNoEncap(unix.AF_UNSPEC, unix.RT_TABLE_MAIN, unix.RTPROT_BGP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g, w := nextHopStrings(got), nextHopStrings(lib); !slices.Equal(g, w) {
+			t.Errorf("decoded %v, the library decoded %v", g, w)
+		}
+		all, err := ListTableProtocolRoutesNoEncap(unix.AF_UNSPEC, unix.RT_TABLE_MAIN, unix.RTPROT_UNSPEC)
+		if err != nil || len(all) <= len(got) {
+			t.Errorf("every protocol: %d routes, %v; want more than the %d BGP ones", len(all), err, len(got))
+		}
+	})
+}

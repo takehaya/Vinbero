@@ -122,10 +122,15 @@ func reserveSavedServiceSIDs(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, loca
 	if records == nil {
 		return
 	}
-	records.ReserveTargets(locatorMgr, collectServiceSIDTargets(cfg, vrfBgpMgr))
+	savedLoc := func(vrf string) string { return records.SavedL3Locator(locatorMgr, vrf) }
+	records.ReserveTargets(locatorMgr, collectServiceSIDTargets(cfg, vrfBgpMgr, savedLoc))
 }
 
-func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager) []export.ServiceSIDTarget {
+// collectServiceSIDTargets lists the service SIDs the boot enables, with the
+// locator each is cut from. savedLoc names the locator of the saved SIDs of
+// an L3 VRF, the one an IRB-only L3 VRF without default_locator takes
+// (Exporter.EnsureIRBL3SIDs); nil names none.
+func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, savedLoc func(string) string) []export.ServiceSIDTarget {
 	var targets []export.ServiceSIDTarget
 	for _, b := range vrfBgpMgr.List() {
 		if b.DefaultLocator == "" {
@@ -149,7 +154,7 @@ func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager) []e
 					export.ServiceSIDTarget{VRF: b.VRFName, BdID: v.Bridge.BdID, Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M), LocatorName: b.DefaultLocator},
 				)
 				if cfg.BGP.Global.AutoAdvertise && v.IRB != nil && v.IRB.L3VRF != "" {
-					targets = appendIRBL3SIDTargets(targets, vrfBgpMgr, v.IRB.L3VRF, b.DefaultLocator)
+					targets = appendIRBL3SIDTargets(targets, vrfBgpMgr, v.IRB.L3VRF, b.DefaultLocator, savedLoc)
 				}
 			}
 		}
@@ -157,12 +162,15 @@ func collectServiceSIDTargets(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager) []e
 	return targets
 }
 
-func appendIRBL3SIDTargets(targets []export.ServiceSIDTarget, vrfBgpMgr *vrfbgp.Manager, l3VRFName, fallbackLoc string) []export.ServiceSIDTarget {
+func appendIRBL3SIDTargets(targets []export.ServiceSIDTarget, vrfBgpMgr *vrfbgp.Manager, l3VRFName, fallbackLoc string, savedLoc func(string) string) []export.ServiceSIDTarget {
 	l3b, ok := vrfBgpMgr.Get(l3VRFName)
 	if !ok || l3b.EndpointBehavior != 0 {
 		return targets
 	}
 	locName := l3b.DefaultLocator
+	if locName == "" && savedLoc != nil {
+		locName = savedLoc(l3VRFName)
+	}
 	if locName == "" {
 		locName = fallbackLoc
 	}
