@@ -82,7 +82,7 @@ func newPersistServer(t *testing.T) (*VrfBgpServer, *vrfbgp.Manager, *fakeBindin
 	store := &fakeBindingStore{}
 	mgr.SetStore(store)
 	exp := &fakeVrfExporter{}
-	return NewVrfBgpServer(mgr, exp, nil, nil, nil, nil), mgr, store, exp
+	return NewVrfBgpServer(mgr, exp, nil, nil, nil), mgr, store, exp
 }
 
 func bindReq(b ...*v1.VrfBgpBinding) *connect.Request[v1.VrfBgpBindRequest] {

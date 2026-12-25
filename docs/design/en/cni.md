@@ -256,7 +256,7 @@ ip -6 route add fd00:2::/48 via 2001:db8:12::2 dev eth0
 sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 ```
 
-`bpf_fib_lookup` fails on an interface where forwarding is disabled, so both sysctls are required. XDP handles SRv6, so `seg6_enabled` is not needed.
+`bpf_fib_lookup` fails on an interface where forwarding is disabled, so both sysctls are required. XDP handles SRv6, so `seg6_enabled` is not needed, except on a node that another node's prober probes through an SR Policy of two or more SIDs ([ecmp.md](ecmp.md#prober)).
 
 Packets between pods on the same node go through kernel forwarding, and therefore through the node's netfilter as well. If a rule MASQUERADEs every destination outside the cluster CIDR (kindnet's kind-masq-agent, for example), packets are dropped at the host veth, which has no IPv4 address, and dmesg shows `vbXXXXXXXXXXX ate my IP address`. Exclude the host veths from NAT. This rule is also needed at every node boot.
 

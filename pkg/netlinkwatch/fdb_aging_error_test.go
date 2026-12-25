@@ -46,11 +46,14 @@ type countingFdbMapOps struct {
 	*fakeFdbMapOps
 	ageLocalCalls int
 	listCalls     int
+	agedLocal     []bpf.AgedFdbEntry // what the local aging calls removed
 }
 
 func (c *countingFdbMapOps) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
 	c.ageLocalCalls++
-	return c.fakeFdbMapOps.AgeLocalFdbEntries(maxAgeNs, inBD, keep)
+	aged, err := c.fakeFdbMapOps.AgeLocalFdbEntries(maxAgeNs, inBD, keep)
+	c.agedLocal = append(c.agedLocal, aged...)
+	return aged, err
 }
 
 func (c *countingFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error) {
@@ -69,8 +72,9 @@ func TestReconcileSkipsTheMapWithoutSinks(t *testing.T) {
 	}
 }
 
-// Without an xdp-mode BD and without a MAC consumer, the local aging pass has
-// nothing to age or announce and must not touch the maps or the kernel.
+// Without an xdp-mode BD, a tc-mode bridge or a MAC consumer, the local aging
+// pass has nothing to age or announce and must not touch the maps or the
+// kernel.
 func TestAgeLocalIsIdleWithoutXDPBDsOrSinks(t *testing.T) {
 	ops := &countingFdbMapOps{fakeFdbMapOps: &fakeFdbMapOps{}}
 	w := &FDBWatcher{
@@ -86,6 +90,28 @@ func TestAgeLocalIsIdleWithoutXDPBDsOrSinks(t *testing.T) {
 	w.ageLocal(uint64(localAgingDefault))
 	if ops.ageLocalCalls != 0 {
 		t.Errorf("an idle aging pass ran %d BPF aging calls", ops.ageLocalCalls)
+	}
+}
+
+// A tc-mode bridge alone keeps the pass going, with no MAC consumer and no
+// route applier (vinberod without BGP): a local MAC whose bridge entry
+// expired while XDP still saw it is kept by the event handler and must age
+// here once XDP stops seeing it.
+func TestAgeLocalRunsForATCBridgeWithoutBGP(t *testing.T) {
+	mac := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x70}
+	ops := &countingFdbMapOps{fakeFdbMapOps: &fakeFdbMapOps{
+		aged: []bpf.AgedFdbEntry{{BDID: 10, MAC: mac}},
+	}}
+	w := &FDBWatcher{
+		mapOps:    ops,
+		logger:    zap.NewNop(),
+		allowed:   map[int]uint16{5: 10},
+		neighList: func(int, int) ([]netlink.Neigh, error) { return nil, nil },
+		done:      make(chan struct{}),
+	}
+	w.ageLocal(uint64(localAgingDefault))
+	if ops.ageLocalCalls != 1 || len(ops.agedLocal) != 1 || ops.agedLocal[0].BDID != 10 {
+		t.Errorf("aging calls %d, aged %+v with a tc-mode bridge registered; want 1 call aging the MAC of BD 10", ops.ageLocalCalls, ops.agedLocal)
 	}
 }
 

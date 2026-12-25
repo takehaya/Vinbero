@@ -9,7 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The 0-7 args_offset bound belongs to H.M.GTP4.D, the only v4 mode that
+// The 1-7 args_offset bound belongs to H.M.GTP4.D, the only v4 mode that
 // writes Args.Mob.Session from this entry. The other modes take 0-15, and
 // what Get returns for such an entry goes back through Create unchanged.
 func TestHeadendv4ArgsOffsetByMode(t *testing.T) {
@@ -33,8 +33,8 @@ func TestHeadendv4ArgsOffsetByMode(t *testing.T) {
 		{"H_ENCAPS_RED 8", encapsRed, 8, ""},
 		{"H_M_GTP4_D_TEID 12", gtp4dTEID, 12, ""},
 		{"H_M_GTP4_D 7", gtp4d, 7, ""},
-		{"H_M_GTP4_D 8", gtp4d, 8, "args_offset must be 0-7"},
-		{"H_M_GTP4_D 263", gtp4d, 263, "args_offset must be 0-7"},
+		{"H_M_GTP4_D 8", gtp4d, 8, "args_offset must be 1-7"},
+		{"H_M_GTP4_D 263", gtp4d, 263, "args_offset must be 1-7"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := &v1.Headendv4{

@@ -225,8 +225,12 @@ func (v *RouteView) RangePrefix(prefix string, visit func(PathKey, Route)) {
 }
 
 // Pending reports whether there is something to declare: with
-// TrackPrefixes, a changed prefix; otherwise a change since Applied. Never
-// during a replay.
+// TrackPrefixes, a changed prefix; otherwise a change since Applied, which
+// the end of a replay is too. Never during a replay. With TrackPrefixes, a
+// replay that changed no prefix (one that delivered no route the view
+// keeps, say) leaves Pending false, so a plugin that declares groups calls
+// CompleteGroups on every replay's end marker itself (unless a group of the
+// replay could not be declared).
 func (v *RouteView) Pending() bool {
 	if v.replaying {
 		return false
