@@ -37,7 +37,12 @@ graph LR
 
 ## global VRF
 
-このシナリオには import route target を持つ VRF binding が無いので、受信した VPN 経路はすべて受け入れられ (default-allow)、global VRF に入ります。CE 側の口 (`eth2`) にも access circuit が無いので、そのパケットも global VRF で引かれます。`test.sh` はその経路を global VRF で確認します (group の trigger が素の prefix、つまり global VRF の trigger であること。テナントの VRF の trigger は `<prefix> vrf <名前>` と表示されます)。テナントの VRF として動かすには、CE 側の口をその VRF の access circuit にし (`vbctl vrf ac-add`)、経路の route target を import する binding を VRF に置きます。経路はその VRF にだけ入り、global VRF のパケットからは届かなくなります。
+このシナリオには import route target を持つ VRF binding が無いので、受信した VPN 経路は default-allow で受け入れられ、global VRF に入ります。CE 側のポート (`eth2`) にも access circuit が無いので、そのパケットも global VRF で引かれます。`test.sh` はその経路を global VRF で確認します。group の trigger が素の prefix であれば global VRF の trigger です（テナントの VRF の trigger は `<prefix> vrf <名前>` と表示されます）。
+
+テナントの VRF として動かすには次の 2 つを設定します。
+
+1. CE 側のポート (`eth2`) をその VRF の access circuit にします (`vbctl vrf ac-add`)。
+2. 経路の route target を import する binding を VRF に置きます (`vbctl vrf-bgp bind`)。経路はその VRF にだけ入り、global VRF のパケットからは届かなくなります。
 
 ## 実行方法
 
