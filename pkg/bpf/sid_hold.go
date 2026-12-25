@@ -679,8 +679,9 @@ func (m *MapOperations) staleSidRows(all map[LpmKeyV6]bool) (idents, owners []Lp
 // deleted again before a create at their key, or at the next start) and
 // starts a full hold for every held key; with a zero hold time it ends
 // them, and it ends a held key shorter than minHeldSidPrefixLen at any
-// hold time (left by an earlier version). An error means the held keys are
-// not known, or one could not be ended: the start must not go on.
+// hold time (left by an earlier version). holds counts the holds it starts,
+// not the ones it ends. An error means the held keys are not known, or one
+// could not be ended: the start must not go on.
 func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
@@ -705,13 +706,14 @@ func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 	for i := range held {
 		if m.sidHoldTime > 0 && sidHoldable(&held[i]) {
 			m.sidHolds[held[i]] = m.sidNow().Add(m.sidHoldTime)
+			holds++
 			continue
 		}
 		if err := m.endSidHoldLocked(&held[i]); err != nil {
-			return len(held), 0, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&held[i]), err)
+			return holds, 0, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&held[i]), err)
 		}
 	}
-	return len(held), len(idents) + len(owners), nil
+	return holds, len(idents) + len(owners), nil
 }
 
 // sidCapacityError adds, for a full map, the counts of live and held keys

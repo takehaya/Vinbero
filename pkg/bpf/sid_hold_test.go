@@ -181,8 +181,12 @@ func TestSidHold_StartClearsRowsAndRestartsHolds(t *testing.T) {
 			t.Fatal(err)
 		}
 		holds, stale, err := m.RecoverSidHolds()
-		if err != nil || holds != 1 || stale != 3 {
-			t.Fatalf("hold %v: holds %d, stale %d, %v", hold, holds, stale, err)
+		wantHolds := 1
+		if hold == 0 {
+			wantHolds = 0 // ended, not held
+		}
+		if err != nil || holds != wantHolds || stale != 3 {
+			t.Fatalf("hold %v: holds %d (want %d), stale %d, %v", hold, holds, wantHolds, stale, err)
 		}
 		if _, ok, owner, _, hasRow := rows(t, m, orphan); ok || owner != "" || hasRow {
 			t.Errorf("hold %v: rows of %s stay", hold, orphan)
@@ -759,8 +763,8 @@ func TestSidHold_ShortPrefixIsNotHeld(t *testing.T) {
 	if err := m2.objs.SidFunctionMap.Put(mustKey(t, def), &heldSidEntry); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := m2.RecoverSidHolds(); err != nil {
-		t.Fatal(err)
+	if holds, _, err := m2.RecoverSidHolds(); err != nil || holds != 0 {
+		t.Fatalf("RecoverSidHolds: holds %d, want 0 (the hold it ends is not counted), %v", holds, err)
 	}
 	if _, ok, _, _, hasRow := rows(t, m2, def); ok || hasRow {
 		t.Errorf("held %s stays after start (entry %v, row %v)", def, ok, hasRow)
