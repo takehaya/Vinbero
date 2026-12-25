@@ -50,7 +50,7 @@ static __always_inline int ipv6_srh_follows(const struct ipv6hdr *ip6h, const vo
 }
 
 // An IPv4 or IPv6 payload behind the IPv6 header, without an SRH, at an L2
-// SID (End.DT2, End.DT2M, End.DX2V), which takes an Ethernet frame only
+// SID (End.DX2, End.DX2V, End.DT2, End.DT2M), which takes an Ethernet frame only
 // (nosrh_dispatchable admits the tunnel payloads to its slot). The kernel
 // gets it when it is for this node, as RFC 8986 Sec.4.1.1 lets local
 // configuration process an upper-layer header: a tunnel device of the

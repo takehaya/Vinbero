@@ -68,7 +68,7 @@ func TestXDPProgTerminalSIDDropsSegmentsLeft(t *testing.T) {
 	}
 }
 
-// Without an SRH, End.DT2, End.DT2M and End.DX2V take an Ethernet frame
+// Without an SRH, End.DT2, End.DT2M, End.DX2V and End.DX2 take an Ethernet frame
 // only. Another tunnel payload (IPv4 or IPv6 behind the IPv6 header) that
 // the kernel would forward, unchanged towards the route covering the SID,
 // is dropped, as with an SRH. One for an address of this node goes to the
@@ -83,6 +83,7 @@ func TestXDPProgL2SIDTakesNoL3PayloadWithoutSRH(t *testing.T) {
 		{"End.DT2", func(sid string) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2, 100) }},
 		{"End.DT2M", func(sid string) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2M, 100) }},
 		{"End.DX2V", func(sid string) { h.createSidFunctionWithTableID(sid+"/128", actionEndDX2V, 10) }},
+		{"End.DX2", func(sid string) { h.createSidFunctionWithOIF(sid+"/128", actionEndDX2, 1) }},
 	} {
 		for _, d := range []struct {
 			sid  string

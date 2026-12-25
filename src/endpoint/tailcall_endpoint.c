@@ -254,6 +254,8 @@ int tailcall_endpoint_end_dx2(struct xdp_md *ctx)
         __u32 oif;
         __builtin_memcpy(&oif, aux->nexthop.nexthop, sizeof(__u32));
         if (oif == 0) TAILCALL_RETURN(ctx,XDP_DROP);
+        if (tctx->inner_proto != IPPROTO_ETHERNET) // see l2_nosrh_not_a_frame
+            TAILCALL_RETURN(ctx,l2_nosrh_not_a_frame(ctx, l3_off));
         if (CALL_WITH_CONST_L3(l3_off, srv6_decap_l2_nosrh, ctx, tctx->inner_proto) != 0)
             TAILCALL_RETURN(ctx,XDP_DROP);
         TAILCALL_RETURN(ctx,xdp_redirect_dev(ctx, oif));
