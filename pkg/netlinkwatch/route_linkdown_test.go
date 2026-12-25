@@ -299,28 +299,34 @@ func TestARemovalListingFindingAHeldRouteBackReadsItsTableWithAdds(t *testing.T)
 	}
 }
 
-// A route found marked after carrier came back (a listing or an event that
-// read the flags before the kernel cleared them) is read again a settle
-// delay after carrier came back.
-func TestCarrierBackReadsAgainTheTablesNotedAfterIt(t *testing.T) {
-	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+// A route found marked through a link whose last event said it has carrier
+// (an event queued before that one, or marks read before the kernel
+// cleared them) is not held back yet: it starts the settle delay and has
+// the link's tables pruned when it has passed, which holds it back only if
+// it is still marked then.
+func TestAMarkedRouteThroughALinkWithCarrierWaitsTheSettleDelay(t *testing.T) {
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
 	w.settleDelay = 50 * time.Millisecond
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
 		t.Fatal(err)
 	}
 	w.onLinkUpdate(carrierEvent(10, true))
-	if p := w.takePending(); p.up != nil {
-		t.Fatalf("carrier back with nothing held asked for %+v", p)
-	}
 	stale := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
 	stale.Flags = unix.RTNH_F_LINKDOWN
 	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: stale})
-	eventually(t, "the second read", func() bool {
+	if !slices.Equal(sink.calls, []sinkCall{call("10.1.0.0/24", true)}) {
+		t.Fatalf("a route through a link with carrier delivered %v", sink.calls)
+	}
+	eventually(t, "the prune of the link", func() bool {
 		w.pendingMu.Lock()
 		defer w.pendingMu.Unlock()
-		_, ok := w.pendingUp[100]
+		_, ok := w.pendingLinks[10]
 		return ok
 	})
+	if _, held := w.heldBack(&stale); !held {
+		t.Error("a route still marked a settle delay later is not held back")
+	}
 }
 
 // A read for carrier coming back reads only the tables with a route held

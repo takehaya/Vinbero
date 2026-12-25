@@ -18,18 +18,21 @@ import (
 // (heldBack). A link event without carrier already has the tables with routes
 // through the link read again (onLinkUpdate); the held routes found there
 // are noted per link and table in held, and carrier coming back on the link
-// has those tables read again with their adds (kickCarrierUp), at once and
-// a settle delay later, for a route found marked while carrier came back.
-// A listing that only removes and finds a noted route no longer marked has
-// its table read again with its adds, so carrier that came back unnoticed
-// is caught then as well.
+// has those tables read again with their adds (kickCarrierUp). A listing
+// under way then reads its table again when it held a route through the
+// link (carrierBackSince). A listing that only removes and finds a noted
+// route no longer marked has its table read again with its adds, so carrier
+// that came back unnoticed is caught then as well.
 //
 // A link that comes back within a settle delay costs no update: a route
 // through a link that lost carrier less than w.settleDelay ago is not held
 // back yet (carrierLost), so only the second prune of the event, one to two
-// settle delays later, withdraws it. Each longer loss of carrier costs one
-// withdrawal and one advertisement of each prefix whose routes all go
-// through the link.
+// settle delays later, withdraws it. A route found marked through a link
+// whose last event said it has carrier starts that wait itself, with a prune
+// of its own a settle delay later: the event of the loss has not been
+// handled yet, or the marks were read before the kernel cleared them. Each
+// longer loss of carrier costs one withdrawal and one advertisement of each
+// prefix whose routes all go through the link.
 
 // nexthopDown are the flags of a next hop the kernel does not forward on.
 const nexthopDown = unix.RTNH_F_LINKDOWN | unix.RTNH_F_DEAD
@@ -62,18 +65,36 @@ func downLinks(r *netlink.Route) []int {
 
 // heldBack returns the links of r, and true, when r is held back: every next
 // hop of r is down, and none of them goes through a link that lost carrier
-// less than a settle delay ago.
+// less than a settle delay ago. A link that the last event said has carrier
+// is taken to lose it now, and has its tables pruned a settle delay later.
 func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, bool) {
 	links := downLinks(r)
 	if links == nil {
 		return nil, false
 	}
+	var fresh []int
+	held := true
 	w.pendingMu.Lock()
-	defer w.pendingMu.Unlock()
 	for _, l := range links {
-		if lost, ok := w.carrierLost[l]; ok && time.Since(lost) < w.settleDelay {
-			return nil, false
+		if lost, ok := w.carrierLost[l]; ok {
+			held = held && time.Since(lost) >= w.settleDelay
+			continue
 		}
+		if _, up := w.carrierUpAt[l]; up && w.settleDelay > 0 {
+			if w.carrierLost == nil {
+				w.carrierLost = make(map[int]time.Time)
+			}
+			w.carrierLost[l] = time.Now()
+			fresh = append(fresh, l)
+			held = false
+		}
+	}
+	w.pendingMu.Unlock()
+	for _, l := range fresh {
+		w.pruneLater(l)
+	}
+	if !held {
+		return nil, false
 	}
 	return links, true
 }
@@ -216,11 +237,15 @@ func (h *heldIndex) dropLink(link int) {
 // down) since it last had carrier. Nothing is recorded when there is no
 // settle delay, which would hold nothing.
 func (w *RouteWatcher) noteCarrierLost(ifindex int) {
-	if ifindex <= 0 || w.settleDelay <= 0 {
+	if ifindex <= 0 {
 		return
 	}
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
+	delete(w.carrierUpAt, ifindex)
+	if w.settleDelay <= 0 {
+		return
+	}
 	if _, ok := w.carrierLost[ifindex]; ok {
 		return
 	}
@@ -233,10 +258,10 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 // kickCarrierUp has the tables with a route held back through ifindex read
 // again with their adds (syncAddMissing), when ifindex is up and has
 // carrier: the kernel cleared the flags of its next hops without an event.
-// A listing under way notes its tables with the count it took
-// (carrierBackSince); a route event that found the flags before they were
-// cleared can be handled later still, so the tables are read again a
-// settle delay later as well.
+// A listing under way that held a route through it reads its table again
+// (carrierBackSince); a route read marked later, from an event queued
+// before this one or before the kernel cleared the flags, is not held back
+// yet (heldBack).
 func (w *RouteWatcher) kickCarrierUp(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
@@ -247,9 +272,6 @@ func (w *RouteWatcher) kickCarrierUp(ifindex int) {
 	w.carrierUpAt[ifindex] = w.carrierUpSeq
 	w.pendingMu.Unlock()
 	w.kickHeldThrough(ifindex)
-	if w.settleDelay > 0 {
-		time.AfterFunc(w.settleDelay, func() { w.kickHeldThrough(ifindex) })
-	}
 }
 
 // kickHeldThrough has the tables with a route held back through ifindex
