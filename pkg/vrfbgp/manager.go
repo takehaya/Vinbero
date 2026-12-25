@@ -650,6 +650,11 @@ func (m *Manager) mutateLocked(mutate func(), affected ...Binding) {
 			if !slices.Contains(families, fam) {
 				families = append(families, fam)
 			}
+			// The vpnv4 / vpnv6 import RTs of an IRB L3 VRF also place
+			// EVPN host routes (irbHostRouteImportersLocked).
+			if (fam == bgp.FamilyVPNv4 || fam == bgp.FamilyVPNv6) && !slices.Contains(families, bgp.FamilyEVPN) {
+				families = append(families, bgp.FamilyEVPN)
+			}
 		}
 	}
 	slices.Sort(families)
@@ -822,9 +827,11 @@ func (m *Manager) ExportRTsForFamily(vrfName string, fam bgp.Family) []string {
 // undeclared so `vbctl vrf-bgp family add` with no --rt does not flip the
 // global default-allow off and silently drop traffic on every other binding.
 //
-// EVPN is intentionally not routed through EmptyForFamily -- the applier
-// always requires an explicit BD-bound binding, so a default-allow path
-// would have nothing to install into.
+// EVPN has a default-allow for its L3 routes only. RT2s and RT3s need a
+// binding whose VRF has a bridge facet and fail closed without one. RT5s
+// and the host routes of RT2s go to the global VRF while EmptyForFamily of
+// FamilyEVPN holds (ImportTargetsForEVPNL3), and any binding with an EVPN
+// route target ends that, the binding of a bridge-only VRF included.
 func (m *Manager) EmptyForFamily(fam bgp.Family) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -861,6 +868,9 @@ func (m *Manager) importFilterKeyLocked(fam bgp.Family) string {
 		for name := range names {
 			pairs = append(pairs, name+"="+rt)
 		}
+	}
+	if fam == bgp.FamilyEVPN {
+		pairs = append(pairs, m.irbHostRouteImportPairsLocked()...)
 	}
 	slices.Sort(pairs)
 	return "import:" + strings.Join(slices.Compact(pairs), ",")
@@ -899,18 +909,6 @@ func (m *Manager) ImportTargetsForFamily(rts []string, fam bgp.Family) (targets 
 		}
 	}
 	return targets, false
-}
-
-// ImportTargetsForEVPNL3 returns every VRF that imports EVPN L3 routes
-// (RT5 IP Prefix) matching rts, without requiring a bridge facet. When no
-// binding declares FamilyEVPN with any RT, default-allow routes to the global
-// VRF.
-func (m *Manager) ImportTargetsForEVPNL3(rts []string) []ImportTarget {
-	targets, defaultAllow := m.ImportTargetsForFamily(rts, bgp.FamilyEVPN)
-	if defaultAllow {
-		return []ImportTarget{{Name: vrf.GlobalVRFName, ID: vrf.GlobalVRFID}}
-	}
-	return targets
 }
 
 // imports reports whether rt applies in the import direction.

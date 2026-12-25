@@ -535,6 +535,13 @@ func (a *Applier) applyEVPNL2Locked(ev bgp.RouteEvent) {
 func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	a.evpnSerialMu.Lock()
 	defer a.evpnSerialMu.Unlock()
+	// A replay follows a change of the import filter: an EVPN L3 route no
+	// VRF that routes takes is reported again (firstUnimported). The
+	// warning of the global-VRF default is not: it re-arms only when the
+	// default ends (noteEVPNL3Default).
+	a.vpnMu.Lock()
+	a.irbUnimported = nil
+	a.vpnMu.Unlock()
 	var rt5Events []bgp.RouteEvent
 	var rt2GWEvents []bgp.RouteEvent
 	a.evpnMu.Lock()

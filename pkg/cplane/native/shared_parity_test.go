@@ -74,7 +74,7 @@ func sharedModule(t *testing.T, id string) []byte {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.Getenv("VINBERO_CPLANE_PARITY") == "1" {
-			t.Fatal("build fresh artifacts with make cplane-example cplane-bgp-observer: ", err)
+			t.Fatal("build every parity module with make cplane-parity-wasm: ", err)
 		}
 		t.Skip("build shared controller artifacts: ", err)
 	}

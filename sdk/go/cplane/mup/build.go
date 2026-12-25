@@ -16,10 +16,20 @@ import (
 // Structure puts the arguments elsewhere (see ArgsOffset). It never
 // discovers an UPF anchor from an ST2.
 // RQI is explicit because the pinned ST1 codec carries QFI but no RQI field.
+//
+// VRF is the VRF the downlink's headend entry is placed in, written as given
+// to HeadendEntry.VRF: empty (or "global") is the global VRF. The data plane
+// looks a packet up in the VRF of the AC it arrived on, so a downlink
+// encapsulates only the packets of ACs in this VRF. The built-in MUP applier
+// puts the downlink of an ST1 in the VRF that imports the route, which for
+// an ST1 delegated to a plugin is the context's mup_vrf; the host places a
+// plugin's uplinks there too, but it does not move a downlink, so a context
+// with a non-empty mup_vrf names the same VRF here.
 type DownlinkContext struct {
 	Source     netip.Addr
 	ArgsOffset uint8
 	RQI        uint8
+	VRF        string
 }
 
 func serviceForBuild(v resolve.Value[gobgppath.ServiceSID]) (gobgppath.ServiceSID, error) {
@@ -91,7 +101,7 @@ func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.For
 	if !usableIP(segment) {
 		return out, fmt.Errorf("GTP4 arguments make the segment %s, which is not an SRv6 node address", segment)
 	}
-	return cplane.ForwardingHeadend{Context: pair.Context, Entry: cplane.HeadendEntry{TriggerPrefix: s.Prefix.Masked().String(), Segments: []string{segment.String()}, SrcAddr: ctx.Source.String(), Mode: 2}}, nil // H.Encaps wire enum.
+	return cplane.ForwardingHeadend{Context: pair.Context, Entry: cplane.HeadendEntry{TriggerPrefix: s.Prefix.Masked().String(), Segments: []string{segment.String()}, SrcAddr: ctx.Source.String(), Mode: 2, VRF: ctx.VRF}}, nil // H.Encaps wire enum.
 }
 
 // BuildUplink targets the DSD's direct decapsulation SID. The host's MUP
