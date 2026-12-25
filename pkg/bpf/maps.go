@@ -1657,16 +1657,15 @@ func (m *MapOperations) sidAlias(key *LpmKeyV6) (LpmKeyV6, SidFunctionEntry, boo
 }
 
 // releaseSupersededBuiltinAux releases the aux index an upsert of the entry
-// at key left behind, as a removal does (releaseAux): its decap-VRF grant
-// is withdrawn before the index is freed. Plugin-owned indices are left
-// alone (releaseAuxAt queues only builtin ones); their lifecycle belongs to
-// the PluginAux RPCs. newIdx guards the case where nothing actually
-// changed. The caller holds sidLifecycle.
+// at key left behind (releaseReplacedAux): its decap-VRF grant is withdrawn
+// before the index is freed. Plugin-owned indices are left alone; their
+// lifecycle belongs to the PluginAux RPCs. newIdx guards the case where
+// nothing actually changed. The caller holds sidLifecycle.
 func (m *MapOperations) releaseSupersededBuiltinAux(key *LpmKeyV6, oldIdx, newIdx uint16) {
 	if oldIdx == 0 || oldIdx == newIdx {
 		return
 	}
-	m.releaseAux(key, uint32(oldIdx))
+	m.releaseReplacedAux(key, uint32(oldIdx))
 }
 
 // CreateSidFunctionWithAuxIndex binds a SID function entry to an aux index
