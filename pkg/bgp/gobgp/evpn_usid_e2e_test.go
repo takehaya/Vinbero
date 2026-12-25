@@ -193,8 +193,6 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 
 	cases := []struct {
 		name      string
-		pe1Port   int32
-		pe2Port   int32
 		bdID      uint16
 		vlanID    uint16
 		rt        string
@@ -203,7 +201,7 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 		structure bgp.SIDStructure
 	}{
 		{
-			name: "F3216", pe1Port: 10271, pe2Port: 10272, bdID: 301, vlanID: 301, rt: "65000:301",
+			name: "F3216", bdID: 301, vlanID: 301, rt: "65000:301",
 			loc1: locator.Locator{
 				Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:aa11:b001::/48"),
 				BlockLen: 32, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorUSID,
@@ -217,7 +215,7 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 			structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16},
 		},
 		{
-			name: "F4816", pe1Port: 10273, pe2Port: 10274, bdID: 302, vlanID: 302, rt: "65000:302",
+			name: "F4816", bdID: 302, vlanID: 302, rt: "65000:302",
 			loc1: locator.Locator{
 				Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:aa11:bbbb:c001::/64"),
 				BlockLen: 48, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorUSID,
@@ -231,7 +229,7 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 			structure: bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16},
 		},
 		{
-			name: "F3232", pe1Port: 10275, pe2Port: 10276, bdID: 303, vlanID: 303, rt: "65000:303",
+			name: "F3232", bdID: 303, vlanID: 303, rt: "65000:303",
 			loc1: locator.Locator{
 				Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:aa11:b001:c001::/64"),
 				BlockLen: 32, NodeLen: 32, FunctionLen: 32, Behavior: locator.BehaviorUSID,
@@ -248,8 +246,9 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pe1 := startEVPNUSIDPeer(t, 65001, "10.0.1.1", tc.pe1Port, tc.loc1, tc.bdID, tc.rt, "2001:db8::1")
-			pe2 := startEVPNUSIDPeer(t, 65002, "10.0.1.2", tc.pe2Port, tc.loc2, tc.bdID, tc.rt, "2001:db8::2")
+			pe1Port, pe2Port := gobgp.FreePort(t), gobgp.FreePort(t)
+			pe1 := startEVPNUSIDPeer(t, 65001, "10.0.1.1", pe1Port, tc.loc1, tc.bdID, tc.rt, "2001:db8::1")
+			pe2 := startEVPNUSIDPeer(t, 65002, "10.0.1.2", pe2Port, tc.loc2, tc.bdID, tc.rt, "2001:db8::2")
 
 			if err := pe1.session.AddPeer(ctx, bgp.PeerConfig{
 				Neighbor: "127.0.0.2", LocalAddress: "127.0.0.1", PeerASN: 65002,
@@ -259,7 +258,7 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 				t.Fatalf("PE1 AddPeer: %v", err)
 			}
 			if err := pe2.session.AddPeer(ctx, bgp.PeerConfig{
-				Neighbor: "127.0.0.1", LocalAddress: "127.0.0.2", RemotePort: uint16(tc.pe1Port),
+				Neighbor: "127.0.0.1", LocalAddress: "127.0.0.2", RemotePort: uint16(pe1Port),
 				PeerASN: 65001, HoldTimeSec: 90, KeepaliveSec: 30,
 				Families: []bgp.Family{bgp.FamilyEVPN},
 			}); err != nil {
