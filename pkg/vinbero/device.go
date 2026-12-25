@@ -782,8 +782,9 @@ func (v *Vinbero) TakeOverPrograms() error {
 	var errs []error
 	taken := 0
 	// The copy device first: the devices' new TC programs clone into it.
-	if v.bumDev != nil && v.bumDev.taken {
-		taken++
+	// It is not one of the devices the log counts.
+	copyTaken := v.bumDev != nil && v.bumDev.taken
+	if copyTaken {
 		if err := v.takeOverBumCopyDevLocked(); err != nil {
 			errs = append(errs, err)
 		}
@@ -797,9 +798,9 @@ func (v *Vinbero) TakeOverPrograms() error {
 			errs = append(errs, err)
 		}
 	}
-	if taken > 0 {
+	if taken > 0 || copyTaken {
 		v.logger.Info("graceful restart: this process's programs now run on the devices taken over",
-			zap.Int("devices", taken), zap.Int("failed", len(errs)))
+			zap.Int("devices", taken), zap.Bool("copy_device", copyTaken), zap.Int("failed", len(errs)))
 	}
 	// No earlier program clones into a copy device this process does not
 	// use any more.

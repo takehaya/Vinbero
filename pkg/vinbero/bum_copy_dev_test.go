@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // The copy device gets its TC program before any device, and without
@@ -197,8 +199,16 @@ func TestBumCopyDev_GracefulRestart(t *testing.T) {
 	if got := pins.attached(); !slices.Equal(got, want) {
 		t.Fatalf("after the restart: attached %v, want %v", got, want)
 	}
+	core, logs := observer.New(zap.InfoLevel)
+	v2.logger = zap.New(core)
 	if err := v2.TakeOverPrograms(); err != nil {
 		t.Fatalf("TakeOverPrograms: %v", err)
+	}
+	// The log counts the devices, which operators and the graceful-restart
+	// example read; the copy device is not one of them.
+	done := logs.FilterMessageSnippet("programs now run on the devices taken over").All()
+	if len(done) != 1 || done[0].ContextMap()["devices"] != int64(1) || done[0].ContextMap()["copy_device"] != true {
+		t.Fatalf("takeover log %+v, want devices=1 and copy_device=true", done)
 	}
 	if len(ops.calls) == 0 || ops.calls[0] != "replace tc:99" {
 		t.Fatalf("replaced %v, want the copy device's program first", ops.calls)
