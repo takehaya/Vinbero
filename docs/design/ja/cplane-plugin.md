@@ -700,6 +700,33 @@ owner の出力を全部消します。対象は、不正な入力、path の識
 source を挙げる group を残す削除の途中でこの障害が起きたときも、local SID は
 すべての group を消した後に解放します。
 
+入力は、障害の後の replay を plugin がすべて受け取り、その replay を公開した時点で
+戻ります。live の event では戻りません。記録する path の上限の超過では、入力の喪失と
+同じく削除を終えた後にすぐ replay します。そのほかの障害では、原因が続いているかも
+しれないので、待ちを置いて replay します (peer が古い経路を取り下げる前に新しい経路
+を広告して、`max_paths` を一時的に超えた場合などは、待ちの後の replay で戻ります)。
+待ちは最初の障害の後が 1 秒で、replay がまた失敗するたびに倍にし、5 分を上限に
+します。障害は replay 1 回につき 1 回と数えます。失敗した入力の後続の batch がまた
+失敗しても数えません。入力を戻した replay の公開から 1 分以内の障害は続きとして
+数え、1 分を過ぎた障害は 1 秒から数え直します。すでに入力の喪失や trap による replay
+を待っているときは、障害がその replay を取り消したり遅らせたりすることはなく、
+障害の後に入力を失ったときもすぐ replay します。
+
+上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。replay 1 回では、
+host が rib からその plugin の family の経路を読んで event にし (10,000 経路なら
+10,000 個)、input policy で照合し、`max_paths` 個までの path を plugin に渡します。
+上限を超える path を含む batch は plugin に渡さずに失敗させます。失敗した後は、
+後続の batch ごとに出力の削除をやり直します (削除するものは残っていません)。replay を待つ間は
+`delivery_idle` が false です。
+
+host は原因を障害ごとに 1 回 warning として log に出します。同じ原因で replay が
+また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
+stats の入力障害 (`input_fault`) には、原因の後に次の replay までの時間と、続けて
+起きた障害の数を示します。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
+失敗すると戻ります。削除を終える前に始めた replay は公開できないので、削除を終えた後に
+もう一度 replay します。host が plugin を止めた (dead) ときは replay しません。入力障害は
+止めた原因のまま変わりません。
+
 T_stale は input policy の `stale_seconds` で決まります。0 は 5 秒で、指定できる
 のは 1 から 30 秒です (`STRICT` では 0 のみ)。配送を待つ猶予と、影響を受けた group
 を残す上限の両方に使います。登録は、T_stale が `settings.sid_hold_time_sec` で

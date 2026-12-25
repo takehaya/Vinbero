@@ -41,7 +41,7 @@ If the memory limit is too small for that many paths, the guest runs out of memo
 `routes.View` starts unready and becomes readable after a complete BGP start/end replay.
 It keys paths by host-supplied identity, including peer and ADD-PATH ID, independently of attributes.
 An attribute replacement removes the old value before decoding the replacement.
-Malformed attributes quarantine that path; missing identity or exceeded budgets invalidate the whole input until a new complete replay.
+Malformed attributes quarantine that path; missing identity or exceeded budgets invalidate the whole input until a new complete replay, which the host starts itself after a wait.
 The host sends a key-only withdrawal when a path loses its last authorized context, without disclosing its new attributes.
 `Range` yields packet models borrowed read-only for that callback; `gobgppath.Encode` copies them before serialization.
 The byte budget measures retained encoded data plus accounting overhead, not the Go runtime's exact heap consumption.
@@ -60,7 +60,7 @@ Non-blocking live queue and replay-hold drop limits continue to count original l
 Events retain their order and sequence numbers, including successive replacements of the same path.
 A controller that reconciles once per callback may install only the final desired state of that group, so enable grouping when intermediate forwarding states are unnecessary.
 Input preparation is also performed on the group: if one route fails validation, the group is withheld from the controller and the host marks input incomplete and starts output cleanup.
-There is no guarantee that a valid prefix of that group will be delivered before the failure; a complete valid replay is required to recover.
+There is no guarantee that a valid prefix of that group will be delivered before the failure; a complete valid replay is required to recover, and the host starts one after a wait (the intervals are in [cplane-plugin.md](../docs/design/en/cplane-plugin.md#input-loss-and-t_stale)).
 Per-event status still refers to the original sequence number; a handler failure applies to the combined call and uses the existing restart/replay recovery.
 This host setting is preserved in input policy and stats and does not alter the guest configure envelope.
 

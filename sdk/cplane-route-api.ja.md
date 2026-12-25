@@ -53,7 +53,7 @@ trap した guest は再起動され、失敗が繰り返されると止めら�
 View は path を、peer と ADD-PATH ID を含む、host が渡す識別子で key 付けし、属性には依存しません。
 属性が置き換わると、置き換え後の値を decode する前に古い値を削除します。
 不正な形式の属性を持つ path は隔離されます。
-識別子が欠けているか budget を超えると、次に完全な replay が来るまで入力全体が無効になります。
+識別子が欠けているか budget を超えると、次に完全な replay が来るまで入力全体が無効になります。この replay は host が待ちを置いて自分で始めます。
 path が最後の許可された context を失うと、host は key だけの withdraw を送り、新しい属性は明かしません。
 `Range` は、その callback の間だけ読み取り専用で借りた packet model を渡します。
 `gobgppath.Encode` は、serialize の前にそれをコピーします。
@@ -81,7 +81,7 @@ callback 1 回につき 1 回 reconcile する controller は、その group の
 入力の準備も group 単位で行います。
 1 つの経路が検証に失敗すると、group は controller に渡されず、host は入力を不完全とし、出力のクリーンアップを始めます。
 失敗より前にある group の正しい先頭部分が配送される保証はありません。
-回復には、完全で正しい replay が必要です。
+回復には、完全で正しい replay が必要です。host はその replay を待ちを置いて始めます (間隔は [cplane-plugin.md](../docs/design/ja/cplane-plugin.md#入力の喪失と-t_stale))。
 event ごとの status は、これまでどおり元の sequence number を指します。
 handler の失敗はまとめた呼び出し全体に当てはまり、既存の restart と replay による回復を使います。
 この host の設定は input policy と stats に残り、guest の configure envelope は変えません。

@@ -299,6 +299,9 @@ type plugin struct {
 	resyncTimer   *time.Timer
 	resyncStopped bool
 	resyncWholeAt time.Time
+	// recoveryTimer starts the replay a strict input failure asked for
+	// when its wait is over (input_recovery.go). Guarded by Manager.mu.
+	recoveryTimer *time.Timer
 	// flushesAtReplace is Manager.ownerFlushes for the name when a
 	// registration replaced this generation. Guarded by Manager.mu.
 	flushesAtReplace uint64
@@ -1730,7 +1733,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		return p.input.prepare(batch)
 	}
 	p.worker.onInputError = func(err error) {
-		if cleanupErr := ops.failInput(err.Error()); cleanupErr != nil {
+		if cleanupErr := m.failInputStrictly(p, err.Error()); cleanupErr != nil {
 			m.logger.Error("input cleanup failed", zap.Error(cleanupErr))
 		}
 	}
@@ -1859,6 +1862,7 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 	cancel := p.cancel
 	p.cancel = nil
 	m.cancelGroupResyncLocked(p)
+	m.cancelInputRecoveryLocked(p)
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -2254,6 +2258,7 @@ func (m *Manager) publish(p *plugin, inst pluginInstance) {
 	if err := p.ops.finishInputReplay(); err != nil {
 		return
 	}
+	m.noteInputRecovered(p)
 	m.mu.Lock()
 	if m.plugins[p.name] == p && p.inst == inst {
 		p.replayed = true
@@ -2435,7 +2440,7 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
 	for _, r := range status.GetResults() {
 		if r.GetDisposition() == v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE && p.reg.Input != nil {
-			if err := p.ops.failInput(r.GetReason()); err != nil {
+			if err := m.failInputStrictly(p, r.GetReason()); err != nil {
 				m.logger.Warn("input cleanup pending", zap.String("plugin", p.name), zap.Error(err))
 			}
 		}

@@ -722,6 +722,34 @@ identifier, exceeding `max_paths`, the plugin's `INPUT_INCOMPLETE`, and exceedin
 recorded paths. Even when this fault happens in the middle of a deletion that keeps groups that
 name sources, local SIDs are released after all groups are deleted.
 
+The input comes back when the plugin has taken the whole replay after the fault and that replay
+is published. A live event does not bring it back. When the limit of recorded paths is exceeded,
+the host replays as soon as the deletion is done, as for an input loss. For the other faults the
+cause may still be there, so the host replays after a wait (when a peer advertises a new path
+before it withdraws the old one and exceeds `max_paths` for a moment, for example, the replay
+after the wait brings the input back).
+The wait is 1 second after the first fault, doubles each time a replay fails again, and is at
+most 5 minutes. A fault counts once per replay: a later batch of the failed input that fails
+again does not count. A fault within 1 minute of the publication of the replay that brought the
+input back continues the count, and a fault after that minute starts again from 1 second. When a
+replay for an input loss or a trap is already waiting, the fault neither cancels nor delays it,
+and an input loss after the fault is replayed at once as well.
+
+A plugin that stays over its limit gets one replay every 5 minutes. In one replay the host reads
+the routes of the plugin's families from the rib and makes them events (10,000 events for 10,000
+routes), matches them against the input policy and hands up to `max_paths` paths to the plugin.
+A batch that contains a path over the limit fails without reaching the plugin. After the failure,
+each later batch runs the output deletion again (nothing is left to delete). While the replay waits,
+`delivery_idle` is false.
+
+The host logs the cause as a warning once per fault, and not again when a replay fails again for
+the same cause. When a replay brings the input back, it logs info once. The input fault in the
+plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
+number of faults in a row. The input fault is cleared when a replay starts after the deletion is
+done, and comes back if that replay fails again. A replay that starts before the deletion is done
+cannot be published, so the host replays once more after the deletion. A plugin the host stopped (dead) is not replayed, and its input fault
+stays the cause it was stopped for.
+
 T_stale is set by the input policy's `stale_seconds`. 0 means 5 seconds, and the allowed range
 is 1 to 30 seconds (only 0 under `STRICT`). It is used both as the grace period for waiting on
 delivery and as the upper limit for keeping affected groups. Registration is refused when
