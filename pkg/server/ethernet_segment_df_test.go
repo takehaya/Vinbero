@@ -72,6 +72,31 @@ func TestEthernetSegmentServer_SetDfWritesThroughTheApplier(t *testing.T) {
 	}
 }
 
+// es df-set answers with the DF esi_map holds once the applier is done, as
+// es create does: election may have written another one meanwhile.
+func TestEthernetSegmentServer_SetDfAnswersWithMapDF(t *testing.T) {
+	m := memEsiMap{}
+	esi, _ := bpf.ParseESI("01:00:00:00:00:00:00:00:01:00")
+	m[esi] = bpf.EsiEntry{LocalAttached: 1}
+	elected, _ := bpf.ParseIPv6("fc00:1::1")
+	s := NewEthernetSegmentServer(nil, nil, nil, zap.NewNop())
+	s.SetOperatorDFWrite(func(esi [bpf.ESILen]byte, write func() error) error {
+		if err := write(); err != nil {
+			return err
+		}
+		_, err := m.SetEsiDfPe(esi, elected) // an RT4 elected meanwhile
+		return err
+	})
+	s.SetSegments(vinbero.NewEthernetSegments(m, nil, zap.NewNop()))
+	resp, err := s.EsSetDf(context.Background(), connect.NewRequest(&v1.EsSetDfRequest{Esi: "01:00:00:00:00:00:00:00:01:00", DfPeSrcAddr: "fc00:2::2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.Msg.Updated.DfPeSrcAddr; got != "fc00:1::1" {
+		t.Errorf("df-set answered DF %s, want fc00:1::1 that esi_map holds", got)
+	}
+}
+
 // lockCheckingEsiMap fails the test when the DF is written outside the
 // applier's operatorDF.
 type lockCheckingEsiMap struct {

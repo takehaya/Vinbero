@@ -323,6 +323,41 @@ func TestApplier_EVPNDFOperatorSetKeepsItOverAnElectionMeanwhile(t *testing.T) {
 	}
 }
 
+// Two es df-set of one segment at once: the first one's elections, its
+// own follow-up included, are not the second one's, so the second's DF is
+// not elected over at once.
+func TestApplier_EVPNDFOverlappingOperatorWritesKeepTheirOwnElections(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	book := &fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}}
+	a.SetESBook(book)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+	aDone, bDone := make(chan struct{}), make(chan error)
+	y := netip.MustParseAddr("fd00:2:2::").As16()
+	if err := a.WriteOperatorDF(testESI, func() error { // es df-set fd00:9:9::
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+		go func() {
+			bDone <- a.WriteOperatorDF(testESI, func() error { // es df-set fd00:2:2::
+				<-aDone // its save waits for the first one's
+				book.operator[testESI] = y
+				_, err := fh.SetEsiDfPe(testESI, y)
+				return err
+			})
+		}()
+		time.Sleep(50 * time.Millisecond) // the second one begins meanwhile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(aDone)
+	if err := <-bDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
+		t.Errorf("DF = %s after the second df-set, want its fd00:2:2:: until the next RT4", got)
+	}
+}
+
 // An RT4 that elects while es create gives the segment another
 // local_pe_src_addr must not write the old entry back: the create waits for
 // the election's write and its entry stays.

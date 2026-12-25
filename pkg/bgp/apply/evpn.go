@@ -277,10 +277,12 @@ type evpnTable struct {
 	// PE's RT4 since the operator last wrote the segment (ReelectDF). Until
 	// then the DF the operator gave stays (see electDF). Guarded by esMu.
 	esElected map[[bpf.ESILen]byte]struct{}
-	// esWrites holds the ESIs an operator's write is in flight for (see
-	// operatorWrite), and notes whether DF election of one of them ran
-	// since the write began. Guarded by esMu.
-	esWrites  map[[bpf.ESILen]byte]*esWrite
+	// esOpMu makes the operator's writes (operatorWrite) one at a time,
+	// each with its follow-up election. Election never takes it.
+	esOpMu sync.Mutex
+	// esWriting is the operator's write in flight, nil when there is none.
+	// Guarded by esMu.
+	esWriting *esWrite
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
@@ -1624,41 +1626,35 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.electDF(esi, entry)
 }
 
-// esWrite is an operator's write of one ESI in flight: how many there are
-// and whether DF election of the ESI ran since the first began.
+// esWrite is the operator's write of one ESI in flight and whether DF
+// election of the ESI ran since it began.
 type esWrite struct {
-	n       int
+	esi     [bpf.ESILen]byte
 	elected bool
 }
 
 // operatorWrite runs write, an operator's change of esi in esi_map that
 // waits for the state file, without esMu: every EVPN route apply takes esMu
-// to elect, and would wait for the disk. An election of esi while write
-// runs is noted. When write fails, esi's attachment is read again, as
-// esi_map holds what write put back, and an election that ran meanwhile is
-// run again, as the put-back undid what it wrote; with none, a failed write
+// to elect, and would wait for the disk. The operator's writes run one at a
+// time (esOpMu), so an election of esi while write runs is noted for this
+// write only. When write fails, esi's attachment is read again, as esi_map
+// holds what write put back, and an election that ran meanwhile is run
+// again, as the put-back undid what it wrote; with none, a failed write
 // changes no DF. Otherwise done runs, with whether an election ran. Both
 // run under esMu.
 func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done func(elected bool)) error {
+	a.evpn.esOpMu.Lock()
+	defer a.evpn.esOpMu.Unlock()
+	w := &esWrite{esi: esi}
 	a.evpn.esMu.Lock()
-	if a.evpn.esWrites == nil {
-		a.evpn.esWrites = map[[bpf.ESILen]byte]*esWrite{}
-	}
-	w := a.evpn.esWrites[esi]
-	if w == nil {
-		w = &esWrite{}
-		a.evpn.esWrites[esi] = w
-	}
-	w.n++
+	a.evpn.esWriting = w
 	a.evpn.esMu.Unlock()
 
 	err := write()
 
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
-	if w.n--; w.n == 0 {
-		delete(a.evpn.esWrites, esi)
-	}
+	a.evpn.esWriting = nil
 	if err != nil {
 		entry := a.syncESAttachmentLocked(esi)
 		if w.elected {
@@ -1675,7 +1671,7 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 // noteESElectionLocked records that election of esi runs while an
 // operator's write of esi is in flight. Caller holds esMu.
 func (a *Applier) noteESElectionLocked(esi [bpf.ESILen]byte) {
-	if w := a.evpn.esWrites[esi]; w != nil {
+	if w := a.evpn.esWriting; w != nil && w.esi == esi {
 		w.elected = true
 	}
 }

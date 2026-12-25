@@ -172,7 +172,9 @@ func (s *EthernetSegmentServer) deleteEsi(esi [bpf.ESILen]byte) (bool, error) {
 	return true, nil
 }
 
-// setDF writes the DF the operator gives esi (all-zero clears it).
+// setDF writes the DF the operator gives esi (all-zero clears it). It
+// returns the entry esi_map holds once the applier is done: an RT4 that
+// came during the write can have elected another DF.
 func (s *EthernetSegmentServer) setDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
 	if s.operatorDF == nil {
 		return s.writeDF(esi, df)
@@ -183,7 +185,13 @@ func (s *EthernetSegmentServer) setDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]
 		entry, err = s.writeDF(esi, df)
 		return err
 	})
-	return entry, err
+	if err != nil {
+		return nil, err
+	}
+	if cur, gerr := s.getEsi(esi); gerr == nil {
+		entry = cur
+	}
+	return entry, nil
 }
 
 func (s *EthernetSegmentServer) writeDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
