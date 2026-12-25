@@ -22,10 +22,13 @@ func (m *MapOperations) SetRedirectTCWord(word uint32, bits uint64) error {
 // SetRedirectNativeIngress sets or clears ifindex in redirect_native_in_map,
 // the ports vinbero_main runs on in native XDP: only a redirect from one of
 // them is handed to tc. The caller serializes the calls (a read, then a
-// write of the word). An ifindex beyond the map is not kept: redirects from
-// that port go through XDP.
+// write of the word). An ifindex beyond the map is not kept, an error when
+// it is set: redirects from that port go through XDP.
 func (m *MapOperations) SetRedirectNativeIngress(ifindex int, native bool) error {
 	if ifindex <= 0 || ifindex >= RedirectTCMaxIfindex {
+		if native {
+			return fmt.Errorf("ifindex %d is beyond the %d ifindexes redirect_native_in_map keeps", ifindex, RedirectTCMaxIfindex)
+		}
 		return nil
 	}
 	word := uint32(ifindex / 64)

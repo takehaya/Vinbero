@@ -495,3 +495,15 @@ func TestRedirectFromGenericPortStaysInXDP(t *testing.T) {
 		t.Fatalf("from a port in native XDP: action %d, REDIRECT_TC_HANDED %d; want XDP_PASS, 1", ret, e.stat("REDIRECT_TC_HANDED"))
 	}
 }
+
+// A port beyond redirect_native_in_map is refused with an error, which
+// vinberod logs; clearing one is a no-op.
+func TestSetRedirectNativeIngressBeyondTheMap(t *testing.T) {
+	h := newXDPTestHelper(t)
+	if err := h.mapOps.SetRedirectNativeIngress(RedirectTCMaxIfindex, true); err == nil {
+		t.Fatal("an ifindex beyond the map set without an error")
+	}
+	if err := h.mapOps.SetRedirectNativeIngress(RedirectTCMaxIfindex, false); err != nil {
+		t.Fatalf("clearing an ifindex beyond the map: %v", err)
+	}
+}

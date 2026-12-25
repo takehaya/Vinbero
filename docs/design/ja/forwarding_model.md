@@ -125,7 +125,7 @@ native XDP は、redirect したフレームを出口の device の `ndo_xdp_xmi
 vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifindex ごとに 1 bit で持ちます。集合は netdev generic netlink family から作ります。起動時と 1 分ごとに全 device を dump し、その間は通知に従うので、相手側に XDP の program が載った veth は集合から外れます。1 分ごとの dump は、通知がいくら来ても行います。失敗した dump、kernel が中断の印を付けた dump、map への書き込みが失敗した dump はやり直し、family の lookup の失敗もやり直します。native XDP (`driver`) で attach したポート (`redirect_native_in_map` に持ちます) から、集合にある device への redirect は tc へ渡します。XDP は出口の device を XDP の metadata に書いて XDP_PASS し、`vinbero_tc_ingress` がフレームを `bpf_redirect` で device 自身の送信に渡します。フレームは XDP が redirect するはずだったもので、MAC は書き換え済み、入口の tag は外してあります。
 
 - generic XDP のポートは、これまでどおりこれらの device へ自分で送ります。tc が redirect したフレームは、veth の相手側で動く generic XDP の program を通りません (kernel は redirect された skb を飛ばします)。そのため、veth でつないだ generic XDP のノードの連なりはこれまでどおり動きます。generic XDP では、NIC が入口のフレームから外した tag は、redirect でもこれまでどおり `skb->vlan_tci` に残ります
-- ifindex が 2^20 以上の device は集合に入らず、vinberod は一度だけ警告を出します。netdev family のない kernel (6.3 より前) では集合は空のままで、警告を出します
+- ifindex が 2^20 以上の device は集合に入らず、vinberod は一度だけ警告を出します。ifindex が 2^20 以上の native XDP のポートも `redirect_native_in_map` に入らず、attach のときに警告を出します。そのポートからの redirect は XDP を通ります。netdev family のない kernel (6.3 より前) では集合は空のままで、警告を出します
 - XDP の metadata の領域がないとき (領域を持たない driver や、長い encap が使い切った headroom) は、これまでどおり XDP で redirect し、native XDP ではフレームが破棄されます。`REDIRECT_TC_META_FAIL` が数えます
 - tc へのほかの受け渡しと同じく、入口のポートで `vinbero_tc_ingress` が動く必要があります。その前に chain を終える TCX の program があるときや、XDP の metadata の領域を持つのに skb へ移さない driver (たとえば `legacy-rx` の ixgbe) では、フレームは入口のポートの stack に渡ります
 - tc へ渡したフレームは、action ごとのカウンタでは `PASS` に数えます

@@ -633,8 +633,9 @@ func (v *Vinbero) alive(a *deviceAttachment) bool {
 // in native XDP (src/core/xdp_redirect.h, redirect_native_in_map): only a
 // redirect from one of them to a device that takes no XDP redirect is
 // handed to tc. A port in generic XDP sends those itself. attached is false
-// when a leaves the data plane. A failed write is logged: the port's
-// redirects then go through XDP as without the set. Caller holds v.devMu.
+// when a leaves the data plane. A failed write, or an ifindex beyond the
+// set, is logged: the port's redirects then go through XDP as without the
+// set. Caller holds v.devMu.
 func (v *Vinbero) markNativeIngressLocked(a *deviceAttachment, attached bool) {
 	if v.mapOps == nil || (attached && a.Mode != "driver") {
 		return
