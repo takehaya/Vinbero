@@ -840,37 +840,6 @@ func TestApplyMUP_SwapLoserWaitsInRDOrder(t *testing.T) {
 	})
 }
 
-// A session whose new entry is held by a session that moves away keeps its
-// own entry while that move fails, and moves once it succeeds: a lower RD
-// waiting for the entry does not take it.
-func TestApplyMUP_T2ST_MoveWaitsForHolderWhoseMoveFailed(t *testing.T) {
-	dp := newMUPOwnedUplinkFake()
-	vm := vrfbgp.NewManager()
-	rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:5", "100:1"}, "vrf-b": {"100:10"}})
-	d := newDupRDApplierWith(t, dp, vm)
-	for _, rd := range []string{"65100:5", "65100:10", "65100:1"} {
-		d.Apply(withRTs(dupT2ST(rd, false), "100:"+rd[len("65100:"):]))
-	}
-	rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:10", "100:1"}, "vrf-c": {"100:5"}})
-	dp.createErr = errors.New("transient")
-	d.ReconcileMUPUplinkInstances() // 65100:5's move to vrf-c fails
-	vrfA, _ := vm.VRF().IDForName("vrf-a")
-	vrfB, _ := vm.VRF().IDForName("vrf-b")
-	vrfC, _ := vm.VRF().IDForName("vrf-c")
-	if got := dp.uplinkOwnerIn(vrfB, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:10") {
-		t.Fatalf("uplink owner in vrf-b %q while the holder's move fails, want 65100:10", got)
-	}
-	dp.createErr = nil
-	if err := d.ReconcileTracked(); err != nil {
-		t.Fatalf("ReconcileTracked: %v", err)
-	}
-	for vrfID, rd := range map[uint32]string{vrfA: "65100:10", vrfC: "65100:5"} {
-		if got := dp.uplinkOwnerIn(vrfID, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, rd) {
-			t.Errorf("uplink owner in vrf %d %q, want %s", vrfID, got, rd)
-		}
-	}
-}
-
 // A holder that lets its entry go when it is evaluated (its SID no longer
 // resolves) does so before the others move: a session moving to the entry
 // takes it ahead of a lower RD waiting for it.
@@ -892,5 +861,28 @@ func TestApplyMUP_T2ST_HolderLosingSIDGoesBeforeMoves(t *testing.T) {
 	d.Apply(withRTs(dupT2ST("65100:10", false), "100:99")) // moves to vrf-a
 	if got := dp.uplinkOwnerIn(vrfA, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:10") {
 		t.Fatalf("uplink owner in vrf-a %q, want 65100:10", got)
+	}
+}
+
+// A session moving to an entry whose holder's removal keeps failing is
+// still evaluated: when its SID no longer resolves its entry goes, and a
+// waiting session takes it.
+func TestApplyMUP_T2ST_BlockedMoverLosingSIDLetsEntryGo(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	vm := vrfbgp.NewManager()
+	rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:5", "100:99"}, "vrf-b": {"100:2", "100:1"}})
+	d := newDupRDApplierWith(t, dp, vm)
+	for _, rd := range []string{"65100:5", "65100:2", "65100:1"} {
+		d.Apply(withRTs(dupT2ST(rd, false), "100:"+rd[len("65100:"):]))
+	}
+	vrfA, _ := vm.VRF().IDForName("vrf-a")
+	vrfB, _ := vm.VRF().IDForName("vrf-b")
+	dp.failUplinkDel[mupUplinkKey{vrfA, "192.0.2.100", 0x100, 32}] = errors.New("transient")
+	d.Apply(withRTs(dupT2ST("65100:5", true), "100:5"))
+	moved := withRTs(dupT2ST("65100:2", false), "100:99") // to vrf-a
+	moved.MUP.SRv6SID = "::"                              // unusable: no direct SID resolves
+	d.Apply(moved)
+	if got := dp.uplinkOwnerIn(vrfB, "192.0.2.100", 0x100, 32); got != bpf.OwnerBGPMUP(65000, "65100:1") {
+		t.Fatalf("uplink owner in vrf-b %q, want the waiting 65100:1", got)
 	}
 }

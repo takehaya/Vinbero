@@ -376,9 +376,10 @@ type mupGroupOps[K comparable] struct {
 // have an entry and do not move go first, so that one letting its entry go
 // (withdrawn, its SID gone) frees it before the others move. Then the moves
 // (settleMUPMoves). Then every session, in the order the moves left: a
-// session that gave up its entry waits behind lower RDs. A session whose
-// new entry is held by a session that leaves it keeps its old entry, and
-// moves when the new one is let go.
+// session that gave up its entry waits behind lower RDs, and one whose move
+// is still blocked gives up its old entry. The order holds when the writes
+// succeed; when one fails, another session may end up with the entry, and
+// the retry the failure asks for goes on until every write succeeds.
 func reconcileMUPGroup[K comparable](ops mupGroupOps[K]) int {
 	failed := 0
 	for _, k := range ops.keys() {
@@ -388,9 +389,6 @@ func reconcileMUPGroup[K comparable](ops mupGroupOps[K]) int {
 	}
 	failed += settleMUPMoves(ops.keys(), ops.classify, ops.reconcile)
 	for _, k := range ops.keys() {
-		if kind, _ := ops.classify(k); kind == mupMoveBlockedLeft {
-			continue
-		}
 		if !ops.reconcile(k) {
 			failed++
 		}
@@ -415,7 +413,8 @@ const (
 // gives up its entry and waits; else, when the holders move in a cycle,
 // the holder of the entry the first session of the cycle moves to gives
 // its entry up, which lets that one move. A session whose holder leaves
-// otherwise (its move failed, it is withdrawn) is left as it is. So of the
+// otherwise (its move failed, it is withdrawn) is left to the evaluation
+// that follows. So of the
 // sessions that move to one entry, the first in order takes it however the
 // moves are chained, and a session gives up its entry only when it cannot
 // get the new one. Each session is evaluated at most once; keys is one
