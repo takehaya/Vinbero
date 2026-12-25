@@ -103,6 +103,19 @@ func (s *moduleScan) fuel() fuelSites {
 // function, () -> (), after the module's own types.
 func (s *moduleScan) refuelType() uint32 { return uint32(len(s.typeValues)) }
 
+// checkFuncRef refuses a reference to a function the module does not
+// declare, and one to an imported function: a call through a table is
+// charged as a call of the module's own code, and a host function may do
+// work that grows with its arguments, which only a check after the call,
+// as a direct call to it gets, would stop. No supported toolchain puts an
+// imported function in a table.
+func (s *moduleScan) checkFuncRef(idx uint32) error {
+	if idx < s.funcImports {
+		return fmt.Errorf("refers to imported function %d, which may be called directly but not put in a table", idx)
+	}
+	return checkIndex("function", idx, s.functionSpace())
+}
+
 // checkIndex refuses an index past the n items of a kind the module
 // declares.
 func checkIndex(kind string, idx, n uint32) error {
@@ -600,7 +613,7 @@ func (s *moduleScan) checkElementSegment(r *wasmReader) (uint32, error) {
 		}
 	}
 	if flags&elemExpressions == 0 {
-		return r.indicesBelowCount("function", s.functionSpace())
+		return s.funcRefs(r)
 	}
 	return s.constExprs(r)
 }
@@ -719,9 +732,9 @@ func (r *wasmReader) valueType() error {
 	return nil
 }
 
-// indicesBelowCount reads a vector of LEB128 indices, refusing one of n or
-// more, and returns its length.
-func (r *wasmReader) indicesBelowCount(kind string, n uint32) (uint32, error) {
+// funcRefs reads the function indices of an element segment, refusing
+// those checkFuncRef refuses, and returns their number.
+func (s *moduleScan) funcRefs(r *wasmReader) (uint32, error) {
 	count, err := r.count(1)
 	if err != nil {
 		return 0, err
@@ -731,17 +744,29 @@ func (r *wasmReader) indicesBelowCount(kind string, n uint32) (uint32, error) {
 		if err != nil {
 			return 0, err
 		}
-		if err := checkIndex(kind, idx, n); err != nil {
+		if err := s.checkFuncRef(idx); err != nil {
 			return 0, err
 		}
 	}
 	return count, nil
 }
 
-// indicesBelow is indicesBelowCount without the length.
+// indicesBelow reads a vector of LEB128 indices, refusing one of n or more.
 func (r *wasmReader) indicesBelow(kind string, n uint32) error {
-	_, err := r.indicesBelowCount(kind, n)
-	return err
+	count, err := r.count(1)
+	if err != nil {
+		return err
+	}
+	for range count {
+		idx, err := r.u32()
+		if err != nil {
+			return err
+		}
+		if err := checkIndex(kind, idx, n); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // constExprs reads a vector of constant expressions and returns its length.
@@ -779,7 +804,7 @@ func (s *moduleScan) constExpr(r *wasmReader) error {
 			if err != nil {
 				return err
 			}
-			if err := checkIndex("function", idx, s.functionSpace()); err != nil {
+			if err := s.checkFuncRef(idx); err != nil {
 				return err
 			}
 			continue

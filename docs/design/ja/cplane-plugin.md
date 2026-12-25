@@ -1784,7 +1784,8 @@ call は 30 から 40 % 遅くなりました。
 
 そこで host は module を compile する前に、guest が名前で指せない global を
 counter として加え、検査を置くはずだった場所で counter から差し引きます。
-loop で始まらない各関数の先頭と、`call` と `call_indirect` の後で、guest は
+loop で始まらない各関数の先頭と、module 自身の関数への `call` と各
+`call_indirect` の後で、guest は
 関数の本体の残りが行いうる最大の処理を counter から引きます。その量は残りの
 code の byte 数で、load と store は 1 つにつき 16 を足します。本体の中の
 code は、loop の先頭 (wazero はそこで必ず検査します) へ戻る分岐のほかは前に
@@ -1794,15 +1795,21 @@ counter を 2^19 に戻します。長さが 1 MiB 未満で 3 byte 以内に書
 ある `memory.copy` と `memory.fill` の前では、その長さ (16 byte ごとに 1 と、
 さらに 1) も差し引きます。ほかの
 `memory.grow` と bulk memory や table の命令 (`memory.init`、`memory.copy`、
-`memory.fill`、`table.init`、`table.copy`、`table.grow`、`table.fill`) の前
-には host が検査を置きます。これで 2 つの検査の間に guest が行う処理は、
-2^19 単位までと、関数 1 つの本体の code を 1 回と、こうした命令 1 つまでに
-なり、budget はこうした guest も止めます。ただし、始まった命令 (1 回の
-`memory.fill` など) は最後まで走ります。負荷のある x86-64 の host で測ると、
+`memory.fill`、`table.init`、`table.copy`、`table.grow`、`table.fill`) と、
+wazero が Go で実行する `ref.func` の前には host が検査を置きます。import した
+関数への `call` の後にも置きます。host の関数の処理は引数に応じて増えること
+があり (`random_get` は任意の長さの buffer を埋めます)、wazero はその戻りでは
+検査しないからです。module は import した関数を table に入れることも、その参
+照を取ることもできないので、`call_indirect` が呼べるのは module 自身の関数だ
+けです。対応する toolchain はどちらも行いません。これで 2 つの検査の間に
+guest が行う処理は、2^19 単位までと、関数 1 つの本体の code を 1 回と、こう
+した命令か host の関数の呼び出し 1 つまでになり、budget はこうした guest も
+止めます。ただし、始まった命令や host の呼び出し (1 回の `memory.fill` など)
+は最後まで走ります。負荷のある x86-64 の host で測ると、
 一続きの code は 1 byte あたり最大 8.6 ns、cache を外す load は 1 単位あた
 り 3 から 9 ns かかったので、2^19 単位は 5 ms ほどです。budget で止められた
 guest は最大 6.3 ms 遅れて戻りました。差し引きは数命令で、route composition
-の例への call は、これらが無いときより 2 から 3 % 長くかかりました (3,800
+の例への call は、これらが無いときより 2 から 5 % 長くかかりました (3,800
 session、call ごとに ISD を 1 つ変更)。書き換えた code は位置がずれるので、
 host は DWARF の section を使わず、trap の stack trace は source の行を示しま
 せん。

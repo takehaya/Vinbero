@@ -25,21 +25,28 @@ import (
 // percent longer. The bounds pass therefore gives the module a counter, a
 // mutable global the guest cannot name that starts at FuelPerCheck, and
 // charges it at those places: at the start of every function that does not
-// start with a loop, and after every call, the guest subtracts from it the
-// fuel of the rest of the function body, which bounds the work the body
-// may do before the next charge or check. A body moves only forward unless
+// start with a loop, and after every call of the module's own functions and
+// every call_indirect, the guest subtracts from it the fuel of the rest of
+// the function body, which bounds the work the body may do before the next
+// charge or check. A body moves only forward unless
 // it branches back to a loop's head, where wazero checks, so no path does
 // more. Before a memory.copy or memory.fill of a constant length the guest
 // subtracts that length's fuel too. Only when the counter goes below zero
 // does the guest call the refuel function the pass adds, which runs a
 // check and sets the counter back to FuelPerCheck. Before memory.grow and
 // every other bulk or table instruction, whose work grows with an operand,
-// the pass puts a check itself.
+// and before ref.func, which wazero runs in Go, the pass puts a check
+// itself. So it does after every call of an imported function: a host
+// function's work may grow with its arguments (random_get fills a buffer
+// of any length), and wazero does not check when it returns. A module may
+// not put an imported function in a table or take a reference to one, so
+// call_indirect reaches only the module's own functions.
 //
 // Between two checks the guest then does work worth at most FuelPerCheck,
 // plus the code of one function body once, done before its first charge
 // (or after a check, before the next charge), and one bulk or table
-// instruction, which still runs to its end once started.
+// instruction or host function call, which still runs to its end once
+// started.
 var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 
 // FuelPerCheck is the fuel the guest may spend between two checks for the
@@ -55,7 +62,7 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 // one instruction: a call stopped by its timeout returned at most 6.3
 // milliseconds late. A charge costs a few instructions inline; a check,
 // once for every FuelPerCheck, is lost in the noise: a call of the route
-// composition example took 2 to 3 percent longer than with neither charges
+// composition example took 2 to 5 percent longer than with neither charges
 // nor checks, and no different with 2^18 or 2^20.
 const FuelPerCheck = 1 << 19
 
@@ -346,9 +353,11 @@ type bodyInstruction struct {
 	// bulk is the fuel of a memory.copy or memory.fill of a constant
 	// length, charged before it; zero for other instructions.
 	bulk uint64
-	// check marks an instruction that gets a check before it, and charge
-	// one after which the counter is charged: a call.
-	check, charge bool
+	// check marks an instruction that gets a check before it, charge one
+	// after which the counter is charged (a call of the module's own
+	// function, or call_indirect), and checkAfter one after which a check
+	// goes: a call of an imported function.
+	check, charge, checkAfter bool
 }
 
 // boundBody returns a function body with the counter charged at its start,
@@ -404,6 +413,11 @@ func (s *moduleScan) boundBody(body []byte) ([]byte, error) {
 			copied = in.at
 		}
 		rest -= in.fuel
+		if in.checkAfter {
+			out = append(out, body[copied:in.end]...)
+			out = append(out, terminationCheck...)
+			copied = in.end
+		}
 		if in.charge {
 			out = append(out, body[copied:in.end]...)
 			out = fuel.appendCharge(out, rest)
@@ -423,7 +437,7 @@ const chargeBlocks = 2
 // after it.
 func (s *moduleScan) instructionBlocks(body []byte, in bodyInstruction) int {
 	n := 0
-	if in.check {
+	if in.check || in.checkAfter {
 		n++
 	}
 	if in.charge {
@@ -466,7 +480,15 @@ func (s *moduleScan) walkBody(body []byte, start int, visit func(bodyInstruction
 			in.check = false
 			in.bulk = 1 + uint64(constLen)>>fuelBulkShift
 		}
+		if ins[0] == opRefFunc {
+			// wazero runs ref.func in Go: 55 nanoseconds at best, and up
+			// to 3 microseconds when the goroutine waits on the way.
+			in.check = true
+		}
 		in.charge = ins[0] == opCall || ins[0] == opCallIndirect
+		if ins[0] == opCall && s.callsImport(ins) {
+			in.charge, in.checkAfter = false, true
+		}
 		constLen = smallI32Const(ins)
 		if err := visit(in); err != nil {
 			return err
@@ -481,8 +503,14 @@ func (s *moduleScan) checkInstructionIndex(ins []byte) error {
 	var kind string
 	var limit uint32
 	switch ins[0] {
-	case opCall, opRefFunc:
+	case opCall:
 		kind, limit = "function", s.functionSpace()
+	case opRefFunc:
+		idx, err := (&wasmReader{b: ins[1:]}).u32()
+		if err != nil {
+			return nil
+		}
+		return s.checkFuncRef(idx)
 	case opCallIndirect:
 		kind, limit = "type", uint32(len(s.typeValues))
 	case opGlobalGet, opGlobalSet:
@@ -501,6 +529,13 @@ func (s *moduleScan) checkInstructionIndex(ins []byte) error {
 		return nil
 	}
 	return fmt.Errorf("names %s %d, the module declares %d", kind, idx, limit)
+}
+
+// callsImport reports whether a call instruction calls an imported
+// function.
+func (s *moduleScan) callsImport(ins []byte) bool {
+	idx, err := (&wasmReader{b: ins[1:]}).u32()
+	return err == nil && idx < s.funcImports
 }
 
 // isMemoryAccess reports whether an instruction loads from or stores to

@@ -786,6 +786,67 @@ func TestCallBudgetStopsConstantLengthFills(t *testing.T) {
 	}
 }
 
+// A host function may do work that grows with its arguments, in Go, and
+// wazero does not check for the end of the budget when it returns. Charged
+// only by the guest bytes left after it, 300 calls of random_get filling
+// 15 MiB each ran to their end, 7.6 seconds past a budget of 200
+// milliseconds. A check after every call of an imported function stops the
+// guest after the call that is running.
+func TestCallBudgetStopsHostCalls(t *testing.T) {
+	inst := mustInstantiate(t, "hostcalls", Config{
+		Limits: Limits{CallTimeout: budgetTimeout},
+	})
+	start := time.Now()
+	_, err := inst.HandleEvents(context.Background(), nil)
+	if err == nil {
+		t.Fatalf("300 host calls returned successfully after %s", time.Since(start))
+	}
+	if !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	started, finished := markers(t, inst)
+	if !started {
+		t.Fatal("handle_events never started")
+	}
+	if finished {
+		t.Fatalf("every host call ran (%s); the call was stopped only at its return", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("budget took %s to fire", elapsed)
+	}
+}
+
+// A function reached through a table is charged as the module's own code,
+// with no check after the call, so a module may not put an imported
+// function in a table or take a reference to one.
+func TestImportedFunctionsStayOutOfTables(t *testing.T) {
+	types := wasmSection(sectionType, 1, 0x60, 0, 0)
+	imports := wasmSection(sectionImport, 1, 1, 'm', 1, 'f', importFunc, 0)
+	funcs := wasmSection(sectionFunction, 1, 0)
+	table := wasmSection(sectionTable, 1, refTypeFuncref, limitsMinOnly, 2)
+	codeOf := func(ins ...byte) []byte {
+		body := append([]byte{0}, ins...)
+		body = append(body, opEnd)
+		return wasmSection(sectionCode, append(appendU32([]byte{1}, uint32(len(body))), body...)...)
+	}
+	for name, bin := range map[string][]byte{
+		"element index": wasmModule(types, imports, funcs, table, wasmSection(sectionElement, 1, 0, opI32Const, 0, opEnd, 1, 0), codeOf()),
+		"element expr":  wasmModule(types, imports, funcs, table, wasmSection(sectionElement, 1, 4, opI32Const, 0, opEnd, 1, opRefFunc, 0, opEnd), codeOf()),
+		"ref.func":      wasmModule(types, imports, funcs, codeOf(opRefFunc, 0, 0x1a)),
+		"global init":   wasmModule(types, imports, funcs, wasmSection(sectionGlobal, 1, refTypeFuncref, 0, opRefFunc, 0, opEnd), codeOf()),
+	} {
+		_, err := boundModule(bin)
+		if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), "imported function 0") {
+			t.Errorf("%s: error = %v, want an admission error naming imported function 0", name, err)
+		}
+	}
+	// The module's own function, 1, may go in a table.
+	own := wasmModule(types, imports, funcs, table, wasmSection(sectionElement, 1, 0, opI32Const, 0, opEnd, 1, 1), codeOf())
+	if _, err := boundModule(own); err != nil {
+		t.Errorf("a table of the module's own function: %v", err)
+	}
+}
+
 // The pass appends a global (the counter), a function (refuel) and its
 // type. A module that names any of them, which wazero would have refused
 // before they were added, is refused: a guest that could set the counter
@@ -984,12 +1045,25 @@ func TestChargesAndChecksArePlaced(t *testing.T) {
 	load := []byte{0x28, 2, 0} // i32.load
 	place("i32.load", join(locals, plain[:2], load, plain[2:], end),
 		join(locals, charge(2+3+fuelPerMemoryAccess+1+1), plain[:2], load, plain[2:], end))
+	// ref.func, which wazero runs in Go, gets a check before it.
+	refFunc := []byte{opRefFunc, 0, 0x1a}
+	place("ref.func", join(locals, refFunc, end),
+		join(locals, charge(2+1+1), check, refFunc, end))
+	// A call of an imported function (here function 0, with refuel at 2)
+	// is followed by a check, not a charge.
+	importScan := &moduleScan{typeValues: []uint32{0}, funcImports: 1, functions: 1}
+	body := join(locals, plain, []byte{opCall, 0}, plain, end)
+	want := join(locals, fuelSites{global: 0, refuel: 2}.appendCharge(nil, 3+2+3+1), plain,
+		[]byte{opCall, 0}, check, plain, end)
+	if got, err := importScan.boundBody(body); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("call of an import:\n got % x (%v)\nwant % x", got, err, want)
+	}
 	// A body that starts with a loop is checked at its head and not
 	// charged at its start.
 	place("loop first", join(locals, check, plain, end), join(locals, check, plain, end))
 	// The encoding of a charge, written out by hand: global 0, fuel 200,
 	// refuel at function 1.
-	want := []byte{
+	want = []byte{
 		opGlobalGet, 0, opI32Const, 0xc8, 0x01, opI32Sub, opGlobalSet, 0,
 		opGlobalGet, 0, opI32Const, 0, opI32LtS, opIf, blockTypeEmpty, opCall, 1, opEnd,
 	}
