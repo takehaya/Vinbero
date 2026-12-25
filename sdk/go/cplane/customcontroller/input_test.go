@@ -378,6 +378,27 @@ func TestPolicyRouteWithoutContextIsNotSteered(t *testing.T) {
 	}
 }
 
+// The host refuses a whole composition with one segment that is not an
+// SRv6 node address. A peer's route with such a SID is skipped, so the other
+// routes are still declared and a later withdrawal still reaches the host.
+func TestRouteWithAnUnusableSIDLeavesTheRestDeclared(t *testing.T) {
+	host := &compositionHost{}
+	var logs logLines
+	c := policyController(t, host, policyGrants, &logs)
+	good := vpnRoute("10.2.0.0/24", "fd00:2::1", "b", "vpn")
+	c.Update(replay(vpnRoute("10.1.0.0/24", "fe80::1", "a", "vpn"), vpnRoute("10.3.0.0/24", "::ffff:192.0.2.1", "c", "vpn"), good))
+	if d := declared(host.last(t)); len(d) != 1 || d["10.2.0.0/24"] != "vpn fd00:2::1 fd00:feed::1" {
+		t.Fatalf("declared %v, want only 10.2.0.0/24", d)
+	}
+	if logs.count("not an SRv6 node address") != 2 {
+		t.Fatalf("logs = %v", logs)
+	}
+	c.Update(routes(withdrawal(good, false)))
+	if d := declared(host.last(t)); len(d) != 0 {
+		t.Fatalf("declared %v after the withdrawal, want nothing", d)
+	}
+}
+
 func localSIDDeclarations(h *compositionHost) int {
 	n := 0
 	for _, call := range h.calls {
