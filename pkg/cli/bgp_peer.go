@@ -259,8 +259,9 @@ func bgpPeerUpdateCmd() *cli.Command {
 			"--md5-password-ref or --tcp-ao-keychain/--tcp-ao-send-id with it; --md5-password-ref alone\n" +
 			"changes only the reference. --hold-time without --keepalive sets keepalive to hold/3.\n" +
 			"--peer-group on a peer in no group also makes it take from the group the families and\n" +
-			"timers that are not given and that it holds at their defaults, as a peer added to the\n" +
-			"group does; values it was given, and those of a member that moves to another group, stay.\n" +
+			"timers that are not given and equal the defaults (its address's families, 90/30, 5), as\n" +
+			"a peer added to the group does, so --keepalive then needs --hold-time; other values, and\n" +
+			"those of a member that moves to another group, stay.\n" +
 			"--bfd=false removes the peer's own BFD setting (a peer group's BFD still applies); the\n" +
 			"--bfd-* flags change one setting of the peer's own BFD and need it on (or --bfd).",
 		Flags: flags,

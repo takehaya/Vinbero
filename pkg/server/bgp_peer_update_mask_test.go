@@ -307,6 +307,21 @@ func TestPeerUpdateMaskKeepsTCPAO(t *testing.T) {
 	if a := srv.runtimePeers["198.51.100.8"].Auth; a.Mode.Normalized() != auth.AuthModeTCPAO || a.TcpAoKeychain != "kc1" || a.TcpAoSendID != 2 {
 		t.Fatalf("auth after a send id update = %+v", a)
 	}
+
+	// Leaving TCP-AO by sub-paths must not keep the send ID behind.
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "198.51.100.8", Auth: &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+	}, "auth.mode", "auth.tcp_ao_keychain")); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("leaving tcp-ao with the send id set: err = %v, want InvalidArgument", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "198.51.100.8", Auth: &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+	}, "auth.mode", "auth.tcp_ao_keychain", "auth.tcp_ao_send_id")); err != nil {
+		t.Fatalf("leaving tcp-ao: %v", err)
+	}
+	if a := srv.runtimePeers["198.51.100.8"].Auth; a.Mode.Normalized() != auth.AuthModeNone || a.TcpAoKeychain != "" || a.TcpAoSendID != 0 {
+		t.Fatalf("auth after leaving tcp-ao = %+v", a)
+	}
 }
 
 // An unnumbered peer is named by its interface and keeps what the update

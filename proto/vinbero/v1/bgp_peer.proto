@@ -186,12 +186,15 @@ message PeerUpdateRequest {
   // peer, a named field left at its zero value clears it, and every other
   // field keeps its stored value, including the ones a peer group fills in.
   // When the update puts a peer that is in no peer group into one, the
-  // families and timers it does not name and still holds at the defaults it
-  // got for leaving them out are cleared, so that they come from the group
-  // as for a peer added to it. Naming hold_time_sec does not change
-  // keepalive_sec; name both. neighbor and neighbor_interface cannot be
-  // named, a bfd setting other than bfd.enabled needs the peer's own BFD on,
-  // and a non-zero auth.tcp_ao_send_id needs its own auth mode tcp_ao.
+  // families and timers it does not name and that equal the defaults a peer
+  // outside a group gets (its address's families, hold 90 with keepalive 30,
+  // connect-retry 5) are cleared, so that they come from the group as for a
+  // peer added to it; values that differ from those defaults stay. Otherwise
+  // naming hold_time_sec leaves keepalive_sec as stored; name both.
+  // neighbor and neighbor_interface cannot be named, a bfd setting other
+  // than bfd.enabled needs the peer's own BFD on, and an update that names an
+  // auth field must not leave a non-zero tcp_ao_send_id on a peer whose own
+  // auth mode is not tcp_ao.
   google.protobuf.FieldMask update_mask = 3;
 }
 

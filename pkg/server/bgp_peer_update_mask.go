@@ -54,10 +54,9 @@ func checkMaskedSettingsApply(out *v1.BgpPeerConfig, paths []string) error {
 	if !out.GetBfd().GetEnabled() && namesBfdSetting(paths) {
 		return errors.New("update_mask names a bfd setting but the peer's own BFD is off; turn it on with bfd.enabled")
 	}
-	namesSendID := slices.Contains(paths, "auth") || slices.Contains(paths, "auth.tcp_ao_send_id")
-	if namesSendID && out.GetAuth().GetTcpAoSendId() != 0 &&
+	if namesAuthSetting(paths) && out.GetAuth().GetTcpAoSendId() != 0 &&
 		out.GetAuth().GetMode() != v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO {
-		return errors.New("update_mask sets auth.tcp_ao_send_id but the peer's own auth mode is not tcp_ao")
+		return errors.New("the update leaves auth.tcp_ao_send_id set but the peer's own auth mode is not tcp_ao; name auth.tcp_ao_send_id as 0")
 	}
 	return nil
 }
@@ -131,6 +130,10 @@ func applyPeerUpdatePath(dst, src *v1.BgpPeerConfig, path string) error {
 		d, s = d.Mutable(fd).Message(), s.Get(fd).Message()
 	}
 	return nil
+}
+
+func namesAuthSetting(paths []string) bool {
+	return slices.ContainsFunc(paths, func(p string) bool { return p == "auth" || strings.HasPrefix(p, "auth.") })
 }
 
 func namesBfdSetting(paths []string) bool {
