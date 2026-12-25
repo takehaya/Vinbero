@@ -74,6 +74,7 @@ eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います
 - `bd_id` は 0-65535、`vlan_id` は 0-4095 です。範囲外の値は、切り詰めて別の BD や VLAN にせず拒否します。以前の版が 4095 を超える `vlan_id` で保存した回線は、`hl2 delete` で消せます。
 - `src_addr` は、この PE が peer へ送る frame の outer source です。`remote_src_addr` は、peer からこの PE に届く frame の outer source、つまり peer 側の `src_addr` です。End.DT2 は、outer source が `remote_src_addr` の frame の inner source MAC をこの peer へ学習し、peer の `esi` をその frame に当てます。省略すると `src_addr` を使います。この field が無かったころと同じ動作で、相手の PE がこちらの `src_addr` で送ってこない限り、どの frame にも一致せず、相手側の MAC 宛ての unicast は flood され続けます。BGP の EVPN で同じ bridge domain に経路を受けている PE や、plugin が MAC を持つ peer を置く PE を `remote_src_addr` に指定しないでください。逆引きの entry は PE ごとに 1 つで、先に書いた側が持つため、後から来た側 (この create、その PE の RT2 の peer、または plugin の peer) は書けません。
 - `src_addr`、`segments`、`mode`、`esi` が同じ operator の peer がすでにあれば、新しい flood slot を取らずに成功を返し、その peer の slot に書き直します。その slot の逆引きは、この要求の `remote_src_addr` (省略時は `src_addr`) だけになり、前に指定した source は外れます。owner の記録が無い同じ内容の peer (owner を記録しない版が pin した map に残ったもの) も operator の peer として扱います。client の再試行や、`pin_maps` で残った map に設定 script をもう一度流しても、新しい slot は増えません。ただし、これより前の版が同じ peer をすでに 2 つの slot に入れていた場合、書き直すのは番号の小さい slot だけで、もう 1 つは残ります。BD の operator の peer を `peer delete --bd-id` ですべて消してから作り直してください。
+- `peer delete --bd-id` (`BdPeerDelete`) は、その BD の operator の peer を消します。BGP (IMET 経路) や plugin が入れた flood peer は、`peer flush` と同じく残し、error にもしません。
 - `mode` は H.Encaps.L2 (省略時) か H.Encaps.L2.Red です。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱うので、ほかの mode と plugin の slot は拒否します。
 
 ### ② SidFunctionCreate でdecap後のBDを指定する
