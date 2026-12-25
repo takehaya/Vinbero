@@ -1,10 +1,12 @@
 package netlinkwatch
 
 import (
+	"cmp"
 	"maps"
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -19,20 +21,56 @@ import (
 // as a gateway is looked up without either, and so are the routes to IPv6
 // link-local networks, as a link-local next hop is not resolved.
 //
-// WatchMainRoutes keeps it current from route events, which it decodes
-// itself (decodeMainMsg), and lists the table again when events may have been
-// missed, and when a link that some route of the copy goes over is deleted or
-// set up or down: the kernel then removes or revives IPv4 routes without an
-// event (followLinks).
+// The copy of a family is kept only while a next hop of that family is held
+// (Hold), and for keepFor after the last one is released: a router may hold a
+// full table of a family that no BGP next hop is resolved over, and copying it
+// costs memory and listings (about 230 bytes a route, and a listing of a
+// million routes takes one to two seconds), so a family without such a next
+// hop is neither subscribed to nor listed. keepFor spares a session that goes
+// down and comes back, after a reconnect or a graceful restart, a listing of
+// the whole table. Until a family's copy is filled,
+// Resolve resolves none of its next hops, which then go to the kernel as they
+// are; the listing that fills it reports the family's default prefix in
+// Changed, so the routes written meanwhile are written again.
+//
+// WatchMainRoutes keeps each copy current from the route events of its
+// family, which it decodes itself (decodeMainMsg), and lists the family again
+// when events may have been missed, and when a link that some route of the
+// copy goes over is deleted or set up or down: the kernel then removes or
+// revives routes without an event (followLinks).
 type MainTable struct {
-	mu sync.RWMutex
+	mu   sync.RWMutex
+	fams [2]familyCopy // IPv4, IPv6 (familyIndex)
+
+	// keepFor is how long a family's copy is kept after its last next hop is
+	// released.
+	keepFor time.Duration
+
+	hmu sync.Mutex
+	// held counts the next hops held, by family.
+	held [2]int
+	// wake tells WatchMainRoutes that a family's count left or reached 0.
+	wake func()
+	// listings counts the listings of each family (tests).
+	listings [2]int
+}
+
+// keepCopyFor is the default MainTable.keepFor: longer than a BGP restart time
+// (120 s by default) and a connect retry (120 s) together.
+const keepCopyFor = 5 * time.Minute
+
+// familyCopy is the copy of the routes of one family.
+type familyCopy struct {
 	mainState
-	// log holds the events that arrive while the table is listed, to be
+	// filled is set once a listing filled the copy; before, Resolve resolves
+	// nothing of the family and route events change nothing.
+	filled bool
+	// log holds the events that arrive while the family is listed, to be
 	// applied again on top of the listing (nil when it is not listed).
 	log []mainUpdate
 }
 
-// mainState is what a MainTable holds of the routes.
+// mainState is what a MainTable holds of the routes of a family.
 type mainState struct {
 	// routes are the routes of each prefix, by metric, and of one metric in
 	// the kernel's order. For IPv4 the first is used and the others are
@@ -40,9 +78,9 @@ type mainState struct {
 	// can be ECMP siblings (ecmp) are one route with the next hops of all of
 	// them; the others, such as a connected route, are routes of their own.
 	routes map[netip.Prefix][]mainRoute
-	// lengths counts the prefixes of each length, by family (0 IPv4, 1 IPv6),
-	// so a lookup tries only the lengths some prefix has.
-	lengths [2][129]int
+	// lengths counts the prefixes of each length, so a lookup tries only the
+	// lengths some prefix has.
+	lengths [129]int
 	// links and live count the next hops over each interface, all of them
 	// and those that are not dead.
 	links, live map[int]int
@@ -60,14 +98,15 @@ type mainUpdate struct {
 // a route over a nexthop object, whose next hops the kernel spells out in its
 // events and listings unless net.ipv4.nexthop_compat_mode is off; without
 // them it has no next hop the copy knows, and is not resolved over.
+//
+// The fields have the widths of the kernel's, which keeps a route of one next
+// hop, with its map entry, to about 230 bytes rather than 280.
 type mainRoute struct {
-	metric   int
-	typ      int
-	protocol int
-	scope    int
-	prefsrc  netip.Addr
-	nhid     bool
-	hops     []mainHop
+	metric               uint32
+	typ, protocol, scope uint8
+	nhid                 bool
+	prefsrc              netip.Addr
+	hops                 []mainHop
 }
 
 // mainHop is a next hop of a route: the gateway (zero on link) and the
@@ -76,15 +115,14 @@ type mainRoute struct {
 // gateway the kernel takes only with that flag; a route with such a next hop
 // is not resolved over.
 type mainHop struct {
-	gw      netip.Addr
-	ifindex int
-	weight  int
-	dead    bool
-	opaque  bool
+	gw           netip.Addr
+	ifindex      int32
+	weight       uint16 // 1 to 256
+	dead, opaque bool
 }
 
-// NewMainTable returns an empty table.
-func NewMainTable() *MainTable { return &MainTable{mainState: newMainState()} }
+// NewMainTable returns an empty table, which holds no family.
+func NewMainTable() *MainTable { return &MainTable{keepFor: keepCopyFor} }
 
 func newMainState() mainState {
 	return mainState{routes: make(map[netip.Prefix][]mainRoute), links: make(map[int]int), live: make(map[int]int)}
@@ -103,7 +141,8 @@ func newMainState() mainState {
 //   - the route used is not a unicast route (blackhole, unreachable, ...), has
 //     an encapsulation or an onlink next hop, or no next hop of it is up,
 //   - only the default route covers addr: a next hop is not resolved over it,
-//   - addr is link-local or has a zone.
+//   - addr is link-local or has a zone,
+//   - the copy of addr's family is not filled (see MainTable).
 //
 // The route used is that of the longest prefix, with the lowest metric, the
 // first of that metric whose next hops are not all dead. A next hop of it
@@ -111,18 +150,21 @@ func newMainState() mainState {
 // over that member's interface. An IPv4-mapped addr is looked up among the
 // IPv6 routes, as the kernel looks up such a gateway.
 func (t *MainTable) Resolve(addr netip.Addr) []fib.NextHop {
-	if t == nil || !addr.IsValid() || addr.Zone() != "" || addr.IsLinkLocalUnicast() {
+	if t == nil || !resolvable(addr) {
 		return nil
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	fam := familyIndex(addr)
+	c := &t.fams[familyIndex(addr)]
+	if !c.filled {
+		return nil
+	}
 	var best *mainRoute
 	for bits := addr.BitLen(); bits > 0; bits-- {
-		if t.lengths[fam][bits] == 0 {
+		if c.lengths[bits] == 0 {
 			continue
 		}
-		rs := t.routes[netip.PrefixFrom(addr, bits).Masked()]
+		rs := c.routes[netip.PrefixFrom(addr, bits).Masked()]
 		r := used(rs)
 		if r == nil {
 			continue
@@ -202,22 +244,30 @@ func (r *mainRoute) via(addr netip.Addr) []fib.NextHop {
 		if !gw.IsValid() {
 			gw = addr
 		}
-		out = append(out, fib.NextHop{Gw: gw, Ifindex: h.ifindex, Weight: h.weight})
+		out = append(out, fib.NextHop{Gw: gw, Ifindex: int(h.ifindex), Weight: int(h.weight)})
 	}
 	return out
 }
 
-// HasLink reports whether a route of the table has a next hop over ifindex;
-// with live, one that is not dead.
-func (t *MainTable) HasLink(ifindex int, live bool) bool {
+// hasLink reports whether a route of the copy of family fam has a next hop
+// over ifindex; with live, one that is not dead.
+func (t *MainTable) hasLink(fam, ifindex int, live bool) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if live {
-		return t.live[ifindex] > 0
+		return t.fams[fam].live[ifindex] > 0
 	}
-	return t.links[ifindex] > 0
+	return t.fams[fam].links[ifindex] > 0
 }
 
+// resolvable reports whether Resolve looks addr up at all.
+func resolvable(addr netip.Addr) bool {
+	return addr.IsValid() && addr.Zone() == "" && !addr.IsLinkLocalUnicast()
+}
+
+// familyIndex is the index in MainTable.fams of the copy addr is looked up
+// in: an IPv4-mapped address is an IPv6 one, as the kernel looks up such a
+// gateway among the IPv6 routes.
 func familyIndex(a netip.Addr) int {
 	if a.Is4() {
 		return 0
@@ -225,17 +275,79 @@ func familyIndex(a netip.Addr) int {
 	return 1
 }
 
+// msgFamily is the index in MainTable.fams of a route message's family.
+func msgFamily(m *mainMsg) int {
+	if m.family == unix.AF_INET {
+		return 0
+	}
+	return 1
+}
+
+// Hold records that a route is to be resolved over addr, which keeps the copy
+// of addr's family, and Release that one is no longer; an address Resolve
+// does not look up counts for nothing. They do not wait for a listing: a next
+// hop of a family whose copy is not filled yet resolves to nothing, and the
+// listing that fills it reports the family in Changed.
+func (t *MainTable) Hold(addr netip.Addr) { t.count(addr, 1) }
+
+// Release undoes a Hold of addr.
+func (t *MainTable) Release(addr netip.Addr) { t.count(addr, -1) }
+
+func (t *MainTable) count(addr netip.Addr, n int) {
+	if !resolvable(addr) {
+		return
+	}
+	t.hmu.Lock()
+	fam := familyIndex(addr)
+	was := t.held[fam] > 0
+	t.held[fam] += n
+	changed, wake := was != (t.held[fam] > 0), t.wake
+	t.hmu.Unlock()
+	if changed && wake != nil {
+		wake()
+	}
+}
+
+// holds reports whether a next hop of family fam is held.
+func (t *MainTable) holds(fam int) bool {
+	t.hmu.Lock()
+	defer t.hmu.Unlock()
+	return t.held[fam] > 0
+}
+
+// setWake sets the function Hold and Release call when a family's count
+// leaves or reaches 0.
+func (t *MainTable) setWake(wake func()) {
+	t.hmu.Lock()
+	defer t.hmu.Unlock()
+	t.wake = wake
+}
+
+// drop forgets the copy of family fam and frees its routes.
+func (t *MainTable) drop(fam int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.fams[fam] = familyCopy{}
+}
+
 // Update applies a route event and returns the prefix whose routes it
 // changed, if any. Events of other tables, of Vinbero's routes, of routes
 // with a TOS or a source prefix or to a link-local network, and of the
 // default route, which no next hop is resolved over, change nothing.
+//
+// Before the copy of the event's family is filled, an event changes nothing;
+// while it is listed, the event is kept to be applied on top of the listing.
 func (t *MainTable) Update(u mainUpdate) (netip.Prefix, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.log != nil {
-		t.log = append(t.log, u)
+	c := &t.fams[msgFamily(&u.msg)]
+	if c.log != nil {
+		c.log = append(c.log, u)
 	}
-	return t.updateLocked(u)
+	if !c.filled {
+		return netip.Prefix{}, false
+	}
+	return c.updateLocked(u)
 }
 
 func (t *mainState) updateLocked(u mainUpdate) (netip.Prefix, bool) {
@@ -272,8 +384,8 @@ func copiedRoute(msg *mainMsg) (netip.Prefix, mainRoute, bool) {
 		return netip.Prefix{}, mainRoute{}, false // a link-local next hop is not resolved
 	}
 	r := mainRoute{
-		metric: msg.metric, typ: msg.typ, protocol: msg.protocol, scope: msg.scope, prefsrc: msg.prefsrc,
-		nhid: msg.nhid, hops: msg.hops,
+		metric: uint32(msg.metric), typ: uint8(msg.typ), protocol: uint8(msg.protocol), scope: uint8(msg.scope),
+		prefsrc: msg.prefsrc, nhid: msg.nhid, hops: msg.hops,
 	}
 	if msg.encap || msg.onlink { // of the route's one next hop
 		r.hops = slices.Clone(r.hops)
@@ -285,8 +397,8 @@ func copiedRoute(msg *mainMsg) (netip.Prefix, mainRoute, bool) {
 }
 
 // metricRange is where p's routes of metric are in rs: from i up to j.
-func metricRange(rs []mainRoute, metric int) (i, j int) {
-	i, _ = slices.BinarySearchFunc(rs, metric, func(e mainRoute, m int) int { return e.metric - m })
+func metricRange(rs []mainRoute, metric uint32) (i, j int) {
+	i, _ = slices.BinarySearchFunc(rs, metric, func(e mainRoute, m uint32) int { return cmp.Compare(e.metric, m) })
 	j = i
 	for j < len(rs) && rs[j].metric == metric {
 		j++
@@ -408,7 +520,7 @@ func compareHops(a, b mainHop) int {
 	if c := a.gw.Compare(b.gw); c != 0 {
 		return c
 	}
-	return a.ifindex - b.ifindex
+	return cmp.Compare(a.ifindex, b.ifindex)
 }
 
 func sameIPv6Hops(a, b mainRoute) bool { return slices.EqualFunc(a.hops, b.hops, sameHop) }
@@ -417,14 +529,13 @@ func sameHop(a, b mainHop) bool { return a.gw == b.gw && a.ifindex == b.ifindex 
 
 // putLocked stores rs as p's routes, which numbered before.
 func (t *mainState) putLocked(p netip.Prefix, rs []mainRoute, before int) {
-	fam := familyIndex(p.Addr())
 	switch {
 	case len(rs) == 0 && before > 0:
 		delete(t.routes, p)
-		t.lengths[fam][p.Bits()]--
+		t.lengths[p.Bits()]--
 		return
 	case len(rs) > 0 && before == 0:
-		t.lengths[fam][p.Bits()]++
+		t.lengths[p.Bits()]++
 	}
 	if len(rs) > 0 {
 		t.routes[p] = rs
@@ -436,9 +547,9 @@ func (t *mainState) countLinks(r mainRoute, n int) {
 		if h.ifindex <= 0 {
 			continue
 		}
-		addCount(t.links, h.ifindex, n)
+		addCount(t.links, int(h.ifindex), n)
 		if !h.dead {
-			addCount(t.live, h.ifindex, n)
+			addCount(t.live, int(h.ifindex), n)
 		}
 	}
 }
@@ -449,49 +560,63 @@ func addCount(m map[int]int, k, n int) {
 	}
 }
 
-// beginListing starts recording the events that arrive while the table is
-// listed.
-func (t *MainTable) beginListing() {
+// beginListing starts recording the events of family fam that arrive while
+// it is listed.
+func (t *MainTable) beginListing(fam int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.log = []mainUpdate{}
+	t.fams[fam].log = []mainUpdate{}
 }
 
-// endListing replaces the table by the routes listed, in the order listed,
-// with the events that arrived since beginListing applied on top, and returns
-// the prefixes whose routes differ from before, the default route left out.
-// The table is built from the listing before it is locked, so that Resolve
-// does not wait for that. With ok false (the listing failed), the table stays
-// as it was and stops recording.
-func (t *MainTable) endListing(listed []mainMsg, ok bool) []netip.Prefix {
+// endListing replaces the copy of family fam by the routes listed, in the
+// order listed, with the events that arrived since beginListing applied on
+// top, and returns the prefixes whose routes differ from before, the default
+// route left out. A listing that fills the copy returns the family's default
+// prefix instead: every next hop of the family may resolve differently. The
+// copy is built from the listing before it is locked, so that Resolve does
+// not wait for that. With ok false (the listing failed), the copy stays as it
+// was and stops recording.
+func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) []netip.Prefix {
 	if !ok {
 		t.mu.Lock()
-		t.log = nil
+		t.fams[fam].log = nil
 		t.mu.Unlock()
 		return nil
 	}
-	fresh := newMainState()
+	fresh := familyCopy{mainState: newMainState(), filled: true}
 	for i := range listed {
 		p, r, ok := copiedRoute(&listed[i])
 		switch {
-		case !ok:
-		case listed[i].family == unix.AF_INET6:
+		case !ok || msgFamily(&listed[i]) != fam:
+		case fam == 1:
 			fresh.addIPv6Locked(p, r, 0) // a dump has the siblings of a metric in one message
 		default:
 			fresh.addIPv4Locked(p, r, unix.NLM_F_APPEND) // a dump lists the routes of a metric in order
 		}
 	}
 	t.mu.Lock()
-	for _, u := range t.log {
+	c := &t.fams[fam]
+	for _, u := range c.log {
 		fresh.updateLocked(u)
 	}
-	t.log = nil
-	old := t.routes
-	t.mainState = fresh
+	old, filled := c.routes, c.filled
+	*c = fresh
+	t.listings[fam]++
 	t.mu.Unlock()
+	if !filled {
+		return []netip.Prefix{netip.PrefixFrom(zeroAddr(familyAF(fam)), 0)}
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return changedPrefixes(old, t.routes)
+	return changedPrefixes(old, c.routes)
+}
+
+// familyAF is the address family of the copy at index fam.
+func familyAF(fam int) int {
+	if fam == 0 {
+		return unix.AF_INET
+	}
+	return unix.AF_INET6
 }
 
 // changedPrefixes are the prefixes, other than the default route, whose
@@ -519,5 +644,5 @@ func sameRoute(a, b mainRoute) bool {
 func (t *MainTable) prefixes() []netip.Prefix {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return slices.Collect(maps.Keys(t.routes))
+	return slices.Concat(slices.Collect(maps.Keys(t.fams[0].routes)), slices.Collect(maps.Keys(t.fams[1].routes)))
 }

@@ -38,7 +38,7 @@ func removed(dst string, edits ...func(*mainMsg)) mainUpdate {
 }
 
 func mhop(gw string, ifindex int) mainHop {
-	h := mainHop{ifindex: ifindex, weight: 1}
+	h := mainHop{ifindex: int32(ifindex), weight: 1}
 	if gw != "" {
 		h.gw = netip.MustParseAddr(gw)
 	}
@@ -80,8 +80,34 @@ func nextHops(spec ...any) []fib.NextHop {
 // default route or a route it cannot forward over, and needs no resolving in
 // a connected network (for IPv4, in any connected network that holds it, by
 // any route).
+// filledTable is a table whose copies of both families are filled, and
+// empty.
+func filledTable() *MainTable {
+	t := NewMainTable()
+	for fam := range t.fams {
+		t.fams[fam] = familyCopy{mainState: newMainState(), filled: true}
+	}
+	return t
+}
+
+// waitFilled waits until the copy of each family of fams is filled.
+func waitFilled(t *testing.T, table *MainTable, fams ...int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		table.mu.RLock()
+		filled := !slices.ContainsFunc(fams, func(fam int) bool { return !table.fams[fam].filled })
+		table.mu.RUnlock()
+		if filled {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the copies of families %v are not filled", fams)
+		}
+	}
+}
+
 func TestMainTableResolve(t *testing.T) {
-	table := NewMainTable()
+	table := filledTable()
 	dead := mhop("fe80::3", 4)
 	dead.dead = true
 	for _, u := range []mainUpdate{
@@ -156,7 +182,7 @@ func TestMainTableResolve(t *testing.T) {
 // a replace takes the first one's place. Each change names its prefix, other
 // than the default route's.
 func TestMainTableUpdate(t *testing.T) {
-	table := NewMainTable()
+	table := filledTable()
 	addr := netip.MustParseAddr("fd00:ff::1")
 	apply := func(u mainUpdate, changes bool) {
 		t.Helper()
@@ -170,11 +196,11 @@ func TestMainTableUpdate(t *testing.T) {
 	if got := table.Resolve(addr); !slices.Equal(got, nextHops("fe80::2", 3)) {
 		t.Errorf("after one next hop was removed: %+v", got)
 	}
-	if table.HasLink(2, false) || !table.HasLink(3, true) {
-		t.Errorf("links 2 and 3: %v %v, want only 3", table.HasLink(2, false), table.HasLink(3, true))
+	if table.hasLink(1, 2, false) || !table.hasLink(1, 3, true) {
+		t.Errorf("links 2 and 3: %v %v, want only 3", table.hasLink(1, 2, false), table.hasLink(1, 3, true))
 	}
 	apply(removed("fd00:ff::/48", via("fe80::2", 3)), true)
-	if got := table.Resolve(addr); got != nil || len(table.prefixes()) != 0 || table.HasLink(3, false) {
+	if got := table.Resolve(addr); got != nil || len(table.prefixes()) != 0 || table.hasLink(1, 3, false) {
 		t.Errorf("after the last next hop was removed: %+v, prefixes %v", got, table.prefixes())
 	}
 
@@ -283,40 +309,59 @@ func TestMainTableUpdate(t *testing.T) {
 // prefixes that differ are returned. A failed listing leaves the copy as it
 // was.
 func TestMainTableListing(t *testing.T) {
-	table := NewMainTable()
+	table := filledTable()
 	table.Update(added("fd00:1::/64", dev(2)))
 	table.Update(added("fd00:ff::/48", via("fe80::1", 2)))
 	table.Update(added("fd00:a::/48", via("fe80::1", 2)))
 
-	table.beginListing()
+	table.beginListing(1)
 	listed := []mainMsg{
 		msgTo("fd00:1::/64", dev(2)),
 		msgTo("fd00:ff::/48", via("fe80::2", 2)),
 		msgTo("fd00:b::/48", via("fe80::1", 2)),
-		msgTo("192.168.0.0/16", via("10.0.0.1", 5)),
-		msgTo("192.168.0.0/16", via("10.0.0.2", 5)),
 		msgTo("::/0", via("fe80::1", 2)),
+		msgTo("192.168.0.0/16", via("10.0.0.1", 5)), // of the other family
 	}
 	// The event reports its change itself; the listing reports the others.
 	if _, ok := table.Update(added("fd00:c::/48", via("fe80::1", 2))); !ok {
 		t.Error("an event during the listing changed nothing")
 	}
-	// An event of a route the listing has already is not applied twice.
-	appended := added("192.168.0.0/16", via("10.0.0.2", 5))
-	appended.nlflags = unix.NLM_F_APPEND
-	table.Update(appended)
-	changed := table.endListing(listed, true)
+	changed := table.endListing(1, listed, true)
 	slices.SortFunc(changed, byAddr)
 	want := []netip.Prefix{
-		netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("fd00:a::/48"),
-		netip.MustParsePrefix("fd00:b::/48"), netip.MustParsePrefix("fd00:ff::/48"),
+		netip.MustParsePrefix("fd00:a::/48"), netip.MustParsePrefix("fd00:b::/48"), netip.MustParsePrefix("fd00:ff::/48"),
 	}
-	slices.SortFunc(want, byAddr)
 	if !slices.Equal(changed, want) {
 		t.Errorf("changed = %v, want %v", changed, want)
 	}
 	if got := table.Resolve(netip.MustParseAddr("fd00:c::1")); !slices.Equal(got, nextHops("fe80::1", 2)) {
 		t.Errorf("the route added during the listing resolves to %+v", got)
+	}
+	if got := table.Resolve(netip.MustParseAddr("192.168.1.1")); got != nil {
+		t.Errorf("an IPv4 route of the IPv6 listing resolves to %+v", got)
+	}
+	table.beginListing(1)
+	if changed := table.endListing(1, nil, false); changed != nil || len(table.prefixes()) != 5 {
+		t.Errorf("a failed listing changed %v, left %v", changed, table.prefixes())
+	}
+
+	// A copy that is not filled resolves nothing and keeps no event; the
+	// listing that fills it reports the family's default prefix, and an event
+	// of a route it has already is not applied twice.
+	table.drop(0)
+	if _, ok := table.Update(added("10.1.0.0/16", via("10.0.0.1", 5))); ok {
+		t.Error("an event changed a copy that is not filled")
+	}
+	table.beginListing(0)
+	appended := added("192.168.0.0/16", via("10.0.0.2", 5))
+	appended.nlflags = unix.NLM_F_APPEND
+	table.Update(appended)
+	changed = table.endListing(0, []mainMsg{
+		msgTo("192.168.0.0/16", via("10.0.0.1", 5)),
+		msgTo("192.168.0.0/16", via("10.0.0.2", 5)),
+	}, true)
+	if !slices.Equal(changed, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}) {
+		t.Errorf("the listing that filled the IPv4 copy changed %v, want 0.0.0.0/0", changed)
 	}
 	if got := table.Resolve(netip.MustParseAddr("192.168.1.1")); !slices.Equal(got, nextHops("10.0.0.1", 5)) {
 		t.Errorf("the first IPv4 route listed resolves to %+v", got)
@@ -326,10 +371,8 @@ func TestMainTableListing(t *testing.T) {
 	if got := table.Resolve(netip.MustParseAddr("192.168.1.1")); got != nil {
 		t.Errorf("the IPv4 routes removed after the listing resolve to %+v", got)
 	}
-
-	table.beginListing()
-	if changed := table.endListing(nil, false); changed != nil || len(table.prefixes()) != 5 {
-		t.Errorf("a failed listing changed %v, left %v", changed, table.prefixes())
+	if table.Resolve(netip.MustParseAddr("10.1.0.1")) != nil {
+		t.Error("the event before the IPv4 listing was applied")
 	}
 }
 
@@ -408,7 +451,7 @@ func TestDecodeMainMsg(t *testing.T) {
 // link event was read.
 func TestRouteOverDownLink(t *testing.T) {
 	w := newMainRouteWatch(0, zap.NewNop(), nil)
-	w.table = NewMainTable()
+	w.table = filledTable()
 	w.markLink(7, true)
 	if !w.overDownLink([]mainHop{mhop("10.0.0.1", 7)}) || w.overDownLink([]mainHop{mhop("10.0.0.1", 8)}) {
 		t.Error("over a link set down: want only link 7")
@@ -433,15 +476,15 @@ func TestRouteOverDownLink(t *testing.T) {
 	updates := make(chan mainUpdate, 1)
 	updates <- added("192.168.0.0/16", via("10.0.0.1", 7), func(m *mainMsg) { m.table = 100 })
 	close(updates)
-	w.readTable(context.Background(), updates)
-	if _, relist := w.take(); relist {
+	w.readTable(context.Background(), 0, updates)
+	if _, relist, _ := w.take(); relist[0] {
 		t.Error("a route of another table over a link set down asked for a listing")
 	}
 	updates = make(chan mainUpdate, 1)
 	updates <- added("192.168.0.0/16", via("10.0.0.1", 7))
 	close(updates)
-	w.readTable(context.Background(), updates)
-	if _, relist := w.take(); !relist {
+	w.readTable(context.Background(), 0, updates)
+	if _, relist, settle := w.take(); !relist[0] || !settle[0] || relist[1] {
 		t.Error("a route over a link set down did not ask for a listing")
 	}
 
@@ -486,7 +529,7 @@ func TestLinkChanged(t *testing.T) {
 // routes, so a listing that still has them is not checked again.
 func TestCarrierLossListsAgain(t *testing.T) {
 	w := newMainRouteWatch(0, zap.NewNop(), nil)
-	w.table = NewMainTable()
+	w.table = filledTable()
 	w.table.Update(added("192.168.0.0/16", via("10.0.0.1", 4)))
 	updates := make(chan netlink.LinkUpdate, 2)
 	for _, flags := range []uint32{unix.IFF_UP | unix.IFF_LOWER_UP, unix.IFF_UP} {
@@ -496,7 +539,7 @@ func TestCarrierLossListsAgain(t *testing.T) {
 	}
 	close(updates)
 	w.readLinks(context.Background(), updates, map[int]uint32{})
-	if _, relist := w.take(); !relist {
+	if _, relist, _ := w.take(); !relist[0] || relist[1] {
 		t.Error("a carrier loss did not ask for a listing")
 	}
 	if got := w.downLinks(); len(got) != 0 {
@@ -504,9 +547,10 @@ func TestCarrierLossListsAgain(t *testing.T) {
 	}
 }
 
-// Against the kernel: the copy is filled before WatchMainRoutes returns, and
-// follows routes that are added, replaced and removed; when a link goes down,
-// the IPv4 routes the kernel removes without an event leave it, by a listing.
+// Against the kernel: the copy of a family is filled once a next hop of it is
+// held, and follows routes that are added, replaced and removed; when a link
+// goes down, the IPv4 routes the kernel removes without an event leave it, by
+// a listing.
 func TestWatchMainRoutesKeepsTable(t *testing.T) {
 	inTestNetns(t)
 	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "mt0"}}
@@ -545,6 +589,8 @@ func TestWatchMainRoutesKeepsTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stop()
+	table.Hold(netip.MustParseAddr("fd00:ff::1"))
+	table.Hold(netip.MustParseAddr("192.168.1.1"))
 	resolves := func(addr string, want []fib.NextHop) {
 		t.Helper()
 		var got []fib.NextHop
@@ -565,26 +611,28 @@ func TestWatchMainRoutesKeepsTable(t *testing.T) {
 	}
 	resolves("fd00:ff::1", nil)
 
-	changedPrefix := func(p string) {
-		t.Helper()
-		want := netip.MustParsePrefix(p)
-		for deadline := time.After(5 * time.Second); ; {
-			select {
-			case c := <-changes:
-				if slices.Contains(c.Changed, want) {
-					return
-				}
-			case <-deadline:
-				t.Fatalf("no change of %s reported", p)
-			}
-		}
-	}
-	changedPrefix("fd00:ff::/48")
+	waitChanged(t, changes, "fd00:ff::/48")
 	if err := netlink.LinkSetDown(link); err != nil {
 		t.Fatal(err)
 	}
 	resolves("192.168.1.1", nil)
-	changedPrefix("192.168.0.0/16")
+	waitChanged(t, changes, "192.168.0.0/16")
+}
+
+// waitChanged waits until changes report a change of p.
+func waitChanged(t *testing.T, changes <-chan MainRouteChanges, p string) {
+	t.Helper()
+	want := netip.MustParsePrefix(p)
+	for deadline := time.After(5 * time.Second); ; {
+		select {
+		case c := <-changes:
+			if slices.Contains(c.Changed, want) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("no change of %s reported", p)
+		}
+	}
 }
 
 // Against the kernel: the copy kept from the events of IPv6 routes of one
@@ -604,6 +652,9 @@ func TestMainTableEventsMatchListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stop()
+	table.Hold(netip.MustParseAddr("fd00:ff::1"))
+	table.Hold(netip.MustParseAddr("192.168.1.1"))
+	waitFilled(t, table, 0, 1)
 	mt1, err := netlink.LinkByName("mt1")
 	if err != nil {
 		t.Fatal(err)
@@ -634,18 +685,101 @@ func TestMainTableEventsMatchListing(t *testing.T) {
 			t.Errorf("Resolve(%s) = %+v, want %+v", addr, got, want)
 		}
 	}
-	table.beginListing()
-	listed, err := listMainTable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if changed := table.endListing(listed, true); len(changed) != 0 {
-		t.Errorf("a listing changed %v", changed)
+	for fam := range table.fams {
+		table.beginListing(fam)
+		listed, err := listMainTable(familyAF(fam))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed := table.endListing(fam, listed, true); len(changed) != 0 {
+			t.Errorf("a listing changed %v", changed)
+		}
 	}
 	ip(t, "-6", "route", "del", "fd00:1::/64", "dev", "mt0")
 	for deadline := time.Now().Add(5 * time.Second); !slices.Equal(table.Resolve(netip.MustParseAddr("fd00:1::9")), nextHops("fd00:2::2", idx)); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("with the connected route gone, Resolve = %+v", table.Resolve(netip.MustParseAddr("fd00:1::9")))
 		}
+	}
+}
+
+// Against the kernel: no family is copied, subscribed to or listed while no
+// next hop of it is held. The first one held has its family listed, which
+// reports the family's default prefix; a next hop released and held again
+// within keepFor lists nothing, and keepFor after the last one is released
+// the copy is dropped, to be listed again for the next one held.
+func TestMainTableKeptWhileHeld(t *testing.T) {
+	inTestNetns(t)
+	ip(t, "link", "add", "mt0", "type", "dummy")
+	ip(t, "link", "set", "mt0", "up")
+	ip(t, "-6", "addr", "add", "fd00:1::1/64", "dev", "mt0", "nodad")
+	ip(t, "addr", "add", "10.0.0.1/24", "dev", "mt0")
+	ip(t, "-6", "route", "add", "fd00:ff::/48", "via", "fd00:1::2", "proto", "static")
+	ip(t, "route", "add", "192.168.0.0/16", "via", "10.0.0.2", "proto", "static")
+	mt0, err := netlink.LinkByName("mt0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := mt0.Attrs().Index
+
+	table := NewMainTable()
+	table.keepFor = 300 * time.Millisecond
+	changes := make(chan MainRouteChanges, 64)
+	stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), table, func(c MainRouteChanges) error {
+		changes <- c
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	listings := func() [2]int {
+		table.mu.RLock()
+		defer table.mu.RUnlock()
+		return table.listings
+	}
+	ip(t, "-6", "route", "add", "fd00:ee::/48", "via", "fd00:1::2", "proto", "static")
+	time.Sleep(200 * time.Millisecond)
+	if n := listings(); n != [2]int{} || len(table.prefixes()) != 0 {
+		t.Fatalf("without a next hop held: listings %v, prefixes %v", n, table.prefixes())
+	}
+	for len(changes) > 0 {
+		if c := <-changes; len(c.Changed) > 0 {
+			t.Errorf("a change of a family not copied: %v", c.Changed)
+		}
+	}
+
+	loopback := netip.MustParseAddr("fd00:ff::1")
+	table.Hold(loopback)
+	waitFilled(t, table, 1)
+	if got := table.Resolve(loopback); !slices.Equal(got, nextHops("fd00:1::2", idx)) {
+		t.Errorf("Resolve(%s) = %+v", loopback, got)
+	}
+	if got := table.Resolve(netip.MustParseAddr("192.168.1.1")); got != nil || listings()[0] != 0 {
+		t.Errorf("IPv4 without a next hop held: resolves to %+v, listings %v", got, listings())
+	}
+	waitChanged(t, changes, "::/0")
+	// A flap within keepFor.
+	table.Release(loopback)
+	table.Hold(loopback)
+	time.Sleep(2 * table.keepFor)
+	if got := table.Resolve(loopback); listings() != [2]int{0, 1} || got == nil {
+		t.Errorf("after a flap: listings %v, Resolve = %+v", listings(), got)
+	}
+
+	table.Release(loopback)
+	for deadline := time.Now().Add(5 * time.Second); len(table.prefixes()) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the IPv6 copy was not dropped")
+		}
+	}
+	if got := table.Resolve(loopback); got != nil {
+		t.Errorf("Resolve(%s) after the drop = %+v", loopback, got)
+	}
+	ip(t, "-6", "route", "replace", "fd00:ff::/48", "via", "fd00:1::3", "proto", "static")
+	table.Hold(loopback)
+	waitFilled(t, table, 1)
+	if got := table.Resolve(loopback); listings() != [2]int{0, 2} || !slices.Equal(got, nextHops("fd00:1::3", idx)) {
+		t.Errorf("held again: listings %v, Resolve = %+v", listings(), got)
 	}
 }

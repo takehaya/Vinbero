@@ -13,17 +13,17 @@ import (
 // dead, and alive again when the link comes up, without one either; IPv6 does
 // the same with net.ipv6.route.skip_notify_on_dev_down set. With
 // ignore_routes_with_linkdown set, the next hops over a link that loses its
-// carrier are dead, again without an event. followLinks has the MainTable
-// listed again when a link that a route of the copy goes over is deleted, set
-// up or down, or gains or loses its carrier, and once more settleDelay later:
-// the kernel sends the link event before it removes the routes, and an IPv4
-// dump does not wait for that.
+// carrier are dead, again without an event. followLinks has a copy of the
+// MainTable listed again when a link that a route of it goes over is deleted,
+// set up or down, or gains or loses its carrier, and once more settleDelay
+// later: the kernel sends the link event before it removes or revives the
+// routes, and a dump does not wait for that.
 //
 // A link event can be read before the event of a route over that link that
 // was added just before, which then goes into the copy after the kernel
 // removed it. So a route over a link set down or deleted lately, even one set
 // up again since, also has the table listed again, and so does a listing that
-// still holds one over a link that is still down (listAgain). A link that
+// still holds one over a link that is still down (listCopies). A link that
 // only lost its carrier keeps its routes, and is not recorded so.
 //
 // Other removals without an event, of the IPv4 routes of a link that loses
@@ -46,23 +46,18 @@ func (w *mainRouteWatch) subscribeLinks() (<-chan netlink.LinkUpdate, chan struc
 }
 
 // followLinks follows the link events until ctx ends, and subscribes again
-// each time the subscription ends; the table is listed again then, since a
+// each time the subscription ends; the copies are listed again then, since a
 // link may have changed meanwhile.
-func (w *mainRouteWatch) followLinks(ctx context.Context, updates <-chan netlink.LinkUpdate, end chan struct{}) {
+func (w *mainRouteWatch) followLinks(ctx context.Context) {
 	up := make(map[int]uint32)
-	for {
-		w.readLinks(ctx, updates, up)
-		close(end)
-		go drain(updates)
-		if ctx.Err() != nil || !w.linkSub.Again(ctx.Done(), func() (err error) {
-			updates, end, err = w.subscribeLinks()
-			return err
-		}) {
-			return
-		}
-		clear(up)
-		w.requestListing()
-	}
+	keepSubscribed(ctx, w.linkSub, w.subscribeLinks,
+		func(ctx context.Context, updates <-chan netlink.LinkUpdate) { w.readLinks(ctx, updates, up) },
+		func() {
+			clear(up)
+			for fam := range w.fams {
+				w.requestListing(fam, true)
+			}
+		})
 }
 
 // readLinks handles link events until updates is closed or ctx ends. up has
@@ -81,8 +76,10 @@ func (w *mainRouteWatch) readLinks(ctx context.Context, updates <-chan netlink.L
 			}
 			i := int(u.Index)
 			w.markLink(i, u.Header.Type == unix.RTM_DELLINK || u.Flags&unix.IFF_UP == 0)
-			if w.table.HasLink(i, false) {
-				w.requestListing()
+			for fam := range w.fams {
+				if w.table.hasLink(fam, i, false) {
+					w.requestListing(fam, true)
+				}
 			}
 		}
 	}

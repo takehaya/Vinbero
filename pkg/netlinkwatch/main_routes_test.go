@@ -209,7 +209,7 @@ func TestWatchMainRoutesSubscribesAgain(t *testing.T) {
 		t.Helper()
 		select {
 		case <-w.wake:
-			c, _ := w.take()
+			c, _, _ := w.take()
 			return c
 		case <-time.After(5 * time.Second):
 			t.Fatal("no change reported")

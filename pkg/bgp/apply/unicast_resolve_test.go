@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -17,13 +18,28 @@ import (
 )
 
 // fakeResolver stands for the MainTable: the gateways each next hop resolves
-// to, none when it is the gateway itself.
+// to, none when it is the gateway itself, and the next hops held.
 type fakeResolver struct {
-	mu  sync.Mutex
-	via map[netip.Addr][]fib.NextHop
+	mu   sync.Mutex
+	via  map[netip.Addr][]fib.NextHop
+	held map[netip.Addr]int
 }
 
-func (r *fakeResolver) resolve(nh netip.Addr) []fib.NextHop {
+func (r *fakeResolver) Hold(nh netip.Addr) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.held[nh]++
+}
+
+func (r *fakeResolver) Release(nh netip.Addr) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.held[nh]--; r.held[nh] == 0 {
+		delete(r.held, nh)
+	}
+}
+
+func (r *fakeResolver) Resolve(nh netip.Addr) []fib.NextHop {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.via[nh])
@@ -54,8 +70,8 @@ func resolvingApplier(t *testing.T) (*Applier, *refusingFib, *fakeResolver) {
 	kf := newRefusingFib()
 	kf.refuse[loopback] = true // not directly connected
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
-	r := &fakeResolver{via: map[netip.Addr][]fib.NextHop{}}
-	a.setNextHopResolver(r.resolve)
+	r := &fakeResolver{via: map[netip.Addr][]fib.NextHop{}, held: map[netip.Addr]int{}}
+	a.setNextHopResolver(r)
 	return a, kf, r
 }
 
@@ -182,17 +198,23 @@ func TestUnicastResolvedRouteRestored(t *testing.T) {
 	wantRoute(t, kf, sharedPrefix, router1, router2)
 }
 
-// Against the kernel: a next hop behind a router, which the kernel refuses as
-// a gateway, is installed over the router, also for the route to the next hop
-// itself, which never resolves over its own route; it moves with the route
-// it resolves over. A next hop in a connected network is the gateway.
+// Against the kernel: the first next hop of a family behind a router, which
+// reaches the kernel before the copy of the family is filled and is refused,
+// is installed over the router once the family is listed, for IPv6 and then
+// for IPv4, with the IPv6 copy kept meanwhile. The route to the next hop
+// itself never resolves over its own route; a route moves with the route it
+// resolves over. A next hop in a connected network is the gateway.
 func TestUnicastNextHopBehindRouter_Kernel(t *testing.T) {
 	dev := inTestNetns(t)
 	connect(t, dev)
+	connectTo(t, dev, "10.0.0.1/24")
 	router := net.ParseIP("fd00:1::2")
 	igp := &netlink.Route{LinkIndex: dev.Attrs().Index, Dst: mustNet(t, "fd00:ff::/48"), Gw: router, Protocol: unix.RTPROT_STATIC, Priority: 20}
-	if err := netlink.RouteAdd(igp); err != nil {
-		t.Fatal(err)
+	igp4 := &netlink.Route{LinkIndex: dev.Attrs().Index, Dst: mustNet(t, "192.0.2.0/24"), Gw: net.ParseIP("10.0.0.2"), Protocol: unix.RTPROT_STATIC}
+	for _, r := range []*netlink.Route{igp, igp4} {
+		if err := netlink.RouteAdd(r); err != nil {
+			t.Fatal(err)
+		}
 	}
 	a := newUnicastApplier(t, fib.NewKernelInjector(), false, zap.NewNop())
 	stop, err := a.WatchKernelRoutes(t.Context())
@@ -208,12 +230,48 @@ func TestUnicastNextHopBehindRouter_Kernel(t *testing.T) {
 	waitGateways(t, self, "fd00:1::2")
 	waitGateways(t, netip.MustParsePrefix("2001:db8:a::/64"), hopA.String())
 
+	v4 := netip.MustParsePrefix("198.51.100.0/24")
+	a.Apply(unicastFrom(fromA, v4, netip.MustParseAddr("192.0.2.1")))
+	waitGateways(t, v4, "10.0.0.2")
+
 	igp.Gw = net.ParseIP("fd00:1::3")
 	if err := netlink.RouteReplace(igp); err != nil {
 		t.Fatal(err)
 	}
 	waitGateways(t, sharedPrefix, "fd00:1::3")
 	waitGateways(t, self, "fd00:1::3")
+}
+
+// The resolver holds each next hop a path goes over once, from the first
+// path over it to the last: one set later holds those of the paths recorded
+// before, and CleanupFIB releases them all.
+func TestUnicastNextHopsHeld(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	r := &fakeResolver{via: map[netip.Addr][]fib.NextHop{}, held: map[netip.Addr]int{}}
+	a.setNextHopResolver(r)
+	held := func(want map[netip.Addr]int) {
+		t.Helper()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !maps.Equal(r.held, want) {
+			t.Errorf("held %v, want %v", r.held, want)
+		}
+	}
+	held(map[netip.Addr]int{loopback: 1})
+	other := netip.MustParsePrefix("2001:db8:b::/64")
+	a.Apply(unicastFrom(fromA, other, loopback))
+	a.Apply(unicastFrom(fromB, other, hopA))
+	held(map[netip.Addr]int{loopback: 1, hopA: 1})
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	a.Apply(unicastFrom(fromA, other, hopA)) // fromA moves off loopback
+	held(map[netip.Addr]int{hopA: 1})
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	if err := a.CleanupFIB(); err != nil {
+		t.Fatal(err)
+	}
+	held(map[netip.Addr]int{})
 }
 
 func mustNet(t *testing.T, s string) *net.IPNet {

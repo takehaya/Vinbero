@@ -91,7 +91,9 @@ func (msg *mainMsg) decodeAttr(typ uint16, v []byte, dst *netip.Addr, single *ma
 	case unix.RTA_PREFSRC:
 		msg.prefsrc, err = addrOf(v)
 	case unix.RTA_OIF:
-		single.ifindex, err = uint32Of(v)
+		var i int
+		i, err = uint32Of(v)
+		single.ifindex = int32(i)
 	case unix.RTA_PRIORITY:
 		msg.metric, err = uint32Of(v)
 	case unix.RTA_TABLE:
@@ -127,7 +129,7 @@ func (msg *mainMsg) decodeMultipath(v []byte) error {
 			return err
 		}
 		h := mainHop{
-			ifindex: int(rtnh.RtNexthop.Ifindex), weight: int(rtnh.RtNexthop.Hops) + 1,
+			ifindex: rtnh.RtNexthop.Ifindex, weight: uint16(rtnh.RtNexthop.Hops) + 1,
 			dead: rtnh.RtNexthop.Flags&unix.RTNH_F_DEAD != 0, opaque: rtnh.RtNexthop.Flags&unix.RTNH_F_ONLINK != 0,
 		}
 		for _, a := range attrs {

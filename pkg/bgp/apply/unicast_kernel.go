@@ -19,11 +19,12 @@ import (
 // changes under them, until stop is called. BGP does not send a route again
 // because the kernel dropped it, which it does when the route's interface goes
 // down. It also keeps the copy of the main table that next hops are resolved
-// over (buildUnicastRoute), and moves a route when the route its next hop
+// over (buildUnicastRoute), of each family while a path has a next hop of it
+// (netlinkwatch.MainTable), and moves a route when the route its next hop
 // resolves over changes. Call it before routes arrive.
 func (a *Applier) WatchKernelRoutes(ctx context.Context) (stop func(), err error) {
 	table := netlinkwatch.NewMainTable()
-	a.setNextHopResolver(table.Resolve)
+	a.setNextHopResolver(table)
 	stopWatch, err := netlinkwatch.WatchMainRoutes(ctx, a.logger, table, a.kernelRoutesChanged)
 	if err != nil {
 		a.setNextHopResolver(nil)
@@ -35,10 +36,10 @@ func (a *Applier) WatchKernelRoutes(ctx context.Context) (stop func(), err error
 	}, nil
 }
 
-func (a *Applier) setNextHopResolver(resolve func(netip.Addr) []fib.NextHop) {
+func (a *Applier) setNextHopResolver(r nextHopResolver) {
 	a.unicast.mu.Lock()
 	defer a.unicast.mu.Unlock()
-	a.unicast.resolve = resolve
+	a.unicast.setResolver(r)
 }
 
 // kernelRoutesChanged writes the routes that c says are gone, and those that c

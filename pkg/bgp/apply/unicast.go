@@ -47,9 +47,11 @@ func defaultResolveIface(name string) (int, error) {
 // route written, and those of the paths preferred to it that the kernel
 // refused. So a network connected again reaches the routes over a gateway in
 // it, which the kernel may have removed without a report, and the prefixes
-// that may move back to the path they prefer. resolve
+// that may move back to the path they prefer. resolver
 // is the MainTable that a next hop is resolved over (nil before
-// WatchKernelRoutes and after it stops: the next hop is then the gateway).
+// WatchKernelRoutes and after it stops: the next hop is then the gateway);
+// it holds each next hop of byHop, so it keeps the copy of a family only
+// while a path has a next hop of that family.
 //
 // pending are the prefixes whose last kernel write failed: one still to be
 // removed, when the prefix has no path, and otherwise one still to be
@@ -75,7 +77,16 @@ type unicastHeld struct {
 	byGateway hopIndex
 	gateways  map[netip.Prefix][]netip.Addr
 	hopVia    map[netip.Addr][]fib.NextHop
-	resolve   func(netip.Addr) []fib.NextHop
+	resolver  nextHopResolver
+}
+
+// nextHopResolver resolves a next hop (netlinkwatch.MainTable). A next hop is
+// held from the time a path over it is recorded until the last such path is
+// dropped.
+type nextHopResolver interface {
+	Resolve(netip.Addr) []fib.NextHop
+	Hold(netip.Addr)
+	Release(netip.Addr)
 }
 
 // unicastRoute is the kernel route written for a prefix: over the BGP next
@@ -124,6 +135,9 @@ func (u *unicastHeld) setPath(p netip.Prefix, src bgp.PathSource, nextHop netip.
 	if ok {
 		u.unindexPath(old.nextHop, p)
 	}
+	if _, known := u.byHop.prefixes[nextHop]; !known && nextHop.IsValid() && u.resolver != nil {
+		u.resolver.Hold(nextHop)
+	}
 	u.byHop.add(nextHop, p)
 }
 
@@ -144,11 +158,30 @@ func (u *unicastHeld) unindexPath(nh netip.Addr, p netip.Prefix) {
 	u.byHop.remove(nh, p)
 	if _, ok := u.byHop.prefixes[nh]; !ok {
 		delete(u.hopVia, nh)
+		if nh.IsValid() && u.resolver != nil {
+			u.resolver.Release(nh)
+		}
+	}
+}
+
+// setResolver makes r the resolver, and holds the next hops of byHop in it.
+func (u *unicastHeld) setResolver(r nextHopResolver) {
+	u.resolver = r
+	if r == nil {
+		return
+	}
+	for nh := range u.byHop.prefixes {
+		r.Hold(nh)
 	}
 }
 
 // forget forgets every path and route (CleanupFIB).
 func (u *unicastHeld) forget() {
+	if u.resolver != nil {
+		for nh := range u.byHop.prefixes {
+			u.resolver.Release(nh)
+		}
+	}
 	clear(u.paths)
 	clear(u.installed)
 	clear(u.pending)
@@ -197,10 +230,10 @@ func (u *unicastHeld) setGateways(p netip.Prefix, tried []fib.NextHop) {
 // those of hopVia, a prefix over nh may be written over them now, and hopVia
 // forgets nh.
 func (u *unicastHeld) resolved(nh netip.Addr) []fib.NextHop {
-	if u.resolve == nil {
+	if u.resolver == nil {
 		return nil
 	}
-	via := u.resolve(nh)
+	via := u.resolver.Resolve(nh)
 	if old, ok := u.hopVia[nh]; ok && !slices.Equal(old, via) {
 		delete(u.hopVia, nh)
 	}

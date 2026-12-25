@@ -2,7 +2,6 @@ package netlinkwatch
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -32,7 +31,9 @@ type MainRouteChanges struct {
 	// Changed are the prefixes whose routes in the MainTable changed: other
 	// programs' routes that were added, replaced or removed, and those a
 	// listing of the table found different. A next hop in one of them may
-	// resolve differently now.
+	// resolve differently now. A family's default prefix (0.0.0.0/0, ::/0)
+	// stands for the whole family: its copy was filled, and any next hop of
+	// it may resolve differently.
 	Changed []netip.Prefix
 	// Missed is set when the subscription was down, or an earlier call failed,
 	// so that other changes may have happened too.
@@ -44,21 +45,24 @@ type mainRouteWatch struct {
 	ns     netns.NsHandle
 	logger *zap.Logger
 	sub    *netlinksub.State
-	// linkSub and tableSub follow the link subscription (followLinks) and
-	// the route subscription the table is kept from (followTable).
-	linkSub, tableSub *netlinksub.State
-	handle            func(MainRouteChanges) error
-	wake              chan struct{}
+	// linkSub follows the link subscription (followLinks).
+	linkSub *netlinksub.State
+	handle  func(MainRouteChanges) error
+	wake    chan struct{}
 	// table is the copy of the main table kept for resolving next hops, nil
-	// when none is kept.
+	// when none is kept; fams follow its IPv4 and IPv6 copies.
 	table *MainTable
+	fams  [2]familyWatch
 	// settleDelay is the wait before the second listing a link change asks
 	// for (see followLinks).
 	settleDelay time.Duration
 
 	mu                       sync.Mutex
 	gone, connected, changed map[netip.Prefix]struct{}
-	missed, relist           bool
+	missed                   bool
+	// relist are the families to be listed before the next call of handle,
+	// settle those to be listed again settleDelay later.
+	relist, settle [2]bool
 	// down are the links an event set down or deleted, with when, so that a
 	// route over one that the copy takes in later has the table listed again
 	// (see followLinks).
@@ -74,10 +78,12 @@ type mainRouteWatch struct {
 // error, it is called again after a wait, with Missed set in place of what it
 // was called with; other changes reach it meanwhile.
 //
-// A non-nil table is filled with the table's routes before WatchMainRoutes
-// returns, and kept current until stop: from the route events, and by listing
-// the table again when changes were missed and when a link a route of the
-// copy goes over changes (followLinks). The changes it makes are in Changed.
+// A non-nil table keeps the copy of a family while a next hop of it is held
+// (MainTable.Hold), current from the route events of the family and by
+// listing it again when its events were missed and when a link a route of the
+// copy goes over changes (followLinks), until stop. The changes it makes are
+// in Changed. Its subscriptions and listings are retried on their own: one
+// that fails leaves the other family and the changes above as they are.
 func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, handle func(MainRouteChanges) error) (stop func(), err error) {
 	ns, err := netns.Get()
 	if err != nil {
@@ -90,33 +96,27 @@ func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, 
 		_ = ns.Close()
 		return nil, err
 	}
-	var start []func(context.Context)
-	if table != nil {
-		if start, err = w.subscribeCopy(); err != nil {
-			close(end)
-			go drain(updates)
-			_ = ns.Close()
-			return nil, err
-		}
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	stop = func() {
 		cancel()
 		wg.Wait()
+		if table != nil {
+			table.setWake(nil)
+		}
 		_ = ns.Close()
 	}
 	wg.Go(func() { w.follow(ctx, updates, end) })
-	for _, f := range start {
-		wg.Go(func() { f(ctx) })
+	if table != nil {
+		table.setWake(w.wakeUp)
+		wg.Go(func() { w.followLinks(ctx) })
 	}
 	entered := make(chan error, 1)
 	wg.Go(func() {
 		err := enterNetns(ns)
-		recheck := err == nil && w.listFirst()
 		entered <- err
 		if err == nil {
-			w.run(ctx, recheck)
+			w.run(ctx)
 		}
 	})
 	if err := <-entered; err != nil {
@@ -132,7 +132,7 @@ func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRo
 		logger:      logger,
 		sub:         netlinksub.New(logger, "main table routes"),
 		linkSub:     netlinksub.New(logger, "main table links"),
-		tableSub:    netlinksub.New(logger, "main table copy"),
+		fams:        [2]familyWatch{newFamilyWatch(logger, "IPv4"), newFamilyWatch(logger, "IPv6")},
 		down:        make(map[int]linkDown),
 		handle:      handle,
 		wake:        make(chan struct{}, 1),
@@ -236,83 +236,107 @@ func (w *mainRouteWatch) add(c MainRouteChanges) {
 	w.wakeLocked()
 }
 
-// requestListing asks run to list the table again before the next call of
-// handle.
-func (w *mainRouteWatch) requestListing() {
+// requestListing asks run to list the copy of family fam again before the
+// next call of handle, and with settle once more settleDelay later.
+func (w *mainRouteWatch) requestListing(fam int, settle bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.relist = true
+	w.relist[fam] = true
+	w.settle[fam] = w.settle[fam] || settle
 	w.wakeLocked()
 }
 
-func (w *mainRouteWatch) wakeLocked() {
+func (w *mainRouteWatch) wakeLocked() { w.wakeUp() }
+
+// wakeUp has run look at the recorded changes and at the families held.
+func (w *mainRouteWatch) wakeUp() {
 	select {
 	case w.wake <- struct{}{}:
 	default:
 	}
 }
 
-// take returns the changes for the next call of handle, and whether the
-// table is to be listed first.
-func (w *mainRouteWatch) take() (MainRouteChanges, bool) {
+// take returns the changes for the next call of handle, and the families to
+// be listed first, now and settleDelay later.
+func (w *mainRouteWatch) take() (c MainRouteChanges, relist, settle [2]bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	c := MainRouteChanges{
+	c = MainRouteChanges{
 		Gone:      slices.Collect(maps.Keys(w.gone)),
 		Connected: slices.Collect(maps.Keys(w.connected)),
 		Changed:   slices.Collect(maps.Keys(w.changed)),
 		Missed:    w.missed,
 	}
-	relist := w.relist
+	relist, settle = w.relist, w.settle
 	clear(w.gone)
 	clear(w.connected)
 	clear(w.changed)
-	w.missed, w.relist = false, false
-	return c, relist
+	w.missed, w.relist, w.settle = false, [2]bool{}, [2]bool{}
+	return c, relist, settle
 }
 
 // run calls handle with the recorded changes until ctx ends. The call that makes
-// up for a failed one keeps its time, whatever changes arrive before. Before
-// a call with Missed set, and one a link change asked for, the table is
-// listed again; a link change asks for a second listing settleDelay after
-// the last one asked for, and so does a listing that still holds a route
-// over a link set down (listAgain), the first listing (recheck) too. A
-// listing that fails is made up for as a failed call is.
-func (w *mainRouteWatch) run(ctx context.Context, recheck bool) {
+// up for a failed one keeps its time, whatever changes arrive before. It also
+// starts and drops the copies of the table's families (steerCopies), and
+// lists a copy again before the call of handle when that was asked for
+// (requestListing); a link change asks for a second listing settleDelay
+// after the last one asked for, and so does a listing that still holds a
+// route over a link set down (listCopies).
+func (w *mainRouteWatch) run(ctx context.Context) {
 	listing := netlinksub.NewListing(w.logger, "main table routes")
 	var again, settle <-chan time.Time
-	if recheck {
-		settle = time.After(w.settleDelay)
-	}
+	var settling [2]bool
+	w.steerCopies(ctx, [2]bool{}, false)
 	for {
 		var c MainRouteChanges
-		relist := false
+		var relist, settleAsked, dropDue [2]bool
 		select {
 		case <-ctx.Done():
+			w.steerCopies(ctx, dropDue, true)
 			return
 		case <-w.wake:
-			c, relist = w.take()
-			if relist {
-				settle = time.After(w.settleDelay)
-			}
+			c, relist, settleAsked = w.take()
 		case <-settle:
-			settle, relist = nil, true
+			settle, relist, settling = nil, settling, [2]bool{}
 		case <-again:
 			again = nil
 			c.Missed = true
+		case <-w.fams[0].again:
+			w.fams[0].again, relist[0] = nil, true
+		case <-w.fams[1].again:
+			w.fams[1].again, relist[1] = nil, true
+		case <-w.fams[0].dropAt:
+			w.fams[0].dropAt, dropDue[0] = nil, true
+		case <-w.fams[1].dropAt:
+			w.fams[1].dropAt, dropDue[1] = nil, true
 		}
-		var listErr error
-		if relist || c.Missed {
-			var recheck bool
-			recheck, listErr = w.listAgain(&c)
-			if recheck && settle == nil {
-				settle = time.After(w.settleDelay)
-			}
+		w.steerCopies(ctx, dropDue, false)
+		recheck := w.listCopies(&c, relist)
+		settle = w.settleLater(settle, &settling, settleAsked, recheck)
+		if !c.Missed && len(c.Gone) == 0 && len(c.Connected) == 0 && len(c.Changed) == 0 {
+			continue
 		}
-		if err := errors.Join(listErr, w.handle(c)); err != nil && again == nil {
+		if err := w.handle(c); err != nil && again == nil {
 			again = listing.Result(err)
 		} else if err == nil && c.Missed {
 			again = listing.Result(nil)
 		}
 	}
+}
+
+// settleLater adds to settling the families asked to be listed settleDelay
+// after the last ask (asked), and those whose listing still holds a route
+// over a link set down (recheck), which do not put off a listing already
+// waited for; a family whose copy is not kept is left out. It returns the
+// timer of that listing.
+func (w *mainRouteWatch) settleLater(settle <-chan time.Time, settling *[2]bool, asked, recheck [2]bool) <-chan time.Time {
+	for fam := range settling {
+		kept := w.fams[fam].stop != nil
+		asked[fam] = asked[fam] && kept
+		settling[fam] = settling[fam] || asked[fam] || recheck[fam]
+	}
+	if asked != [2]bool{} || settle == nil && recheck != [2]bool{} {
+		return time.After(w.settleDelay)
+	}
+	return settle
 }

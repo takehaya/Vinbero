@@ -12,6 +12,8 @@ import (
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,30 +21,113 @@ import (
 // it that the copy takes in meanwhile has the table listed again.
 const downFor = 10 * time.Second
 
-// subscribeCopy opens the subscriptions the MainTable is kept from, and
-// returns the loops that follow them.
-func (w *mainRouteWatch) subscribeCopy() ([]func(context.Context), error) {
-	routes, routesEnd, err := w.subscribeTable()
-	if err != nil {
-		return nil, err
-	}
-	links, linksEnd, err := w.subscribeLinks()
-	if err != nil {
-		close(routesEnd)
-		go drain(routes)
-		return nil, err
-	}
-	return []func(context.Context){
-		func(ctx context.Context) { w.followTable(ctx, routes, routesEnd) },
-		func(ctx context.Context) { w.followLinks(ctx, links, linksEnd) },
-	}, nil
+// familyWatch follows the copy of one family of a MainTable. It is used by
+// run only, but for sub and listing, which log.
+type familyWatch struct {
+	name    string
+	sub     *netlinksub.State
+	listing *netlinksub.Listing
+	// stop ends the subscription of a copy kept (keepFamily), nil when none
+	// is; done is closed once it has ended.
+	stop func()
+	done chan struct{}
+	// again fires for the next attempt of a failed listing, dropAt when the
+	// copy is to be dropped because no next hop of the family is held.
+	again, dropAt <-chan time.Time
 }
 
-// subscribeTable opens a route subscription of its own, whose messages are
-// decoded here (decodeMainMsg); closing end ends it. A message that cannot be
-// decoded has the table listed again.
-func (w *mainRouteWatch) subscribeTable() (<-chan mainUpdate, chan struct{}, error) {
-	s, err := nl.SubscribeAt(w.ns, netns.None(), unix.NETLINK_ROUTE, unix.RTNLGRP_IPV4_ROUTE, unix.RTNLGRP_IPV6_ROUTE)
+func newFamilyWatch(logger *zap.Logger, name string) familyWatch {
+	return familyWatch{
+		name:    name,
+		sub:     netlinksub.New(logger, "main table copy "+name),
+		listing: netlinksub.NewListing(logger, "main table copy "+name),
+	}
+}
+
+// steerCopies starts the copy of each family a next hop is held of, and
+// drops one whose next hops were all released keepFor ago, or, with ending
+// set, every copy. dropDue are the families whose dropAt fired.
+func (w *mainRouteWatch) steerCopies(ctx context.Context, dropDue [2]bool, ending bool) {
+	if w.table == nil {
+		return
+	}
+	for fam := range w.fams {
+		f := &w.fams[fam]
+		held := !ending && w.table.holds(fam)
+		switch {
+		case held && f.stop == nil:
+			w.startCopy(ctx, fam)
+		case held:
+			f.dropAt = nil
+		case f.stop == nil:
+		case ending || dropDue[fam]:
+			w.dropCopy(fam)
+		case f.dropAt == nil:
+			f.dropAt = time.After(w.table.keepFor)
+		}
+	}
+}
+
+// startCopy subscribes to the routes of family fam, and has the family listed
+// once subscribed.
+func (w *mainRouteWatch) startCopy(ctx context.Context, fam int) {
+	f := &w.fams[fam]
+	ctx, f.stop = context.WithCancel(ctx)
+	f.done = make(chan struct{})
+	w.logger.Info("keeping a copy of the main table to resolve next hops over", zap.String("family", f.name))
+	go func(done chan struct{}) {
+		defer close(done)
+		keepSubscribed(ctx, f.sub, func() (<-chan mainUpdate, chan struct{}, error) { return w.subscribeTable(fam) },
+			func(ctx context.Context, updates <-chan mainUpdate) { w.readTable(ctx, fam, updates) },
+			func() { w.requestListing(fam, false) })
+	}(f.done)
+}
+
+// dropCopy ends the subscription of family fam and drops its copy.
+func (w *mainRouteWatch) dropCopy(fam int) {
+	f := &w.fams[fam]
+	f.stop()
+	<-f.done
+	f.stop, f.done, f.again, f.dropAt = nil, nil, nil, nil
+	w.table.drop(fam)
+	w.logger.Info("dropped the copy of the main table: no next hop to resolve over it", zap.String("family", f.name))
+}
+
+// keepSubscribed subscribes with open until it succeeds, and then, until ctx
+// ends, reads the subscription with read, and subscribes again each time it
+// ends; opened is called after each successful subscribe.
+func keepSubscribed[T any](ctx context.Context, s *netlinksub.State, open func() (<-chan T, chan struct{}, error),
+	read func(context.Context, <-chan T), opened func()) {
+	updates, end, err := open()
+	for err != nil {
+		if !netlinksub.Wait(ctx.Done(), s.Failed(err)) {
+			return
+		}
+		updates, end, err = open()
+	}
+	s.Restored()
+	for {
+		opened()
+		read(ctx, updates)
+		close(end)
+		go drain(updates)
+		if ctx.Err() != nil || !s.Again(ctx.Done(), func() (err error) {
+			updates, end, err = open()
+			return err
+		}) {
+			return
+		}
+	}
+}
+
+// routeGroups are the route groups of the families.
+var routeGroups = [2]uint{unix.RTNLGRP_IPV4_ROUTE, unix.RTNLGRP_IPV6_ROUTE}
+
+// subscribeTable opens a subscription to the routes of family fam, whose
+// messages are decoded here (decodeMainMsg); closing end ends it. A message
+// that cannot be decoded has the family listed again.
+func (w *mainRouteWatch) subscribeTable(fam int) (<-chan mainUpdate, chan struct{}, error) {
+	s, err := nl.SubscribeAt(w.ns, netns.None(), unix.NETLINK_ROUTE, routeGroups[fam])
 	if err != nil {
 		return nil, nil, fmt.Errorf("subscribe to the main routing table: %w", err)
 	}
@@ -55,60 +140,45 @@ func (w *mainRouteWatch) subscribeTable() (<-chan mainUpdate, chan struct{}, err
 		<-end
 		s.Close()
 	}()
+	sub := w.fams[fam].sub
 	go func() {
 		defer close(updates)
 		for {
 			msgs, from, err := s.Receive()
 			if err != nil {
-				w.tableSub.OnError(err)
+				sub.OnError(err)
 				return
 			}
 			if from.Pid != nl.PidKernel {
 				continue
 			}
 			for _, m := range msgs {
-				w.receiveTable(m.Header.Type, m.Header.Flags, m.Data, updates)
+				w.receiveTable(fam, m.Header.Type, m.Header.Flags, m.Data, updates)
 			}
 		}
 	}()
 	return updates, end, nil
 }
 
-// receiveTable decodes a route event and sends it on updates.
-func (w *mainRouteWatch) receiveTable(typ, flags uint16, data []byte, updates chan<- mainUpdate) {
+// receiveTable decodes a route event of family fam and sends it on updates.
+func (w *mainRouteWatch) receiveTable(fam int, typ, flags uint16, data []byte, updates chan<- mainUpdate) {
 	if typ != unix.RTM_NEWROUTE && typ != unix.RTM_DELROUTE {
 		return
 	}
 	msg, ok, err := decodeMainMsg(data)
 	if err != nil {
-		w.tableSub.OnError(err)
-		w.requestListing()
+		w.fams[fam].sub.OnError(err)
+		w.requestListing(fam, false)
 		return
 	}
-	if ok {
+	if ok && msgFamily(&msg) == fam {
 		updates <- mainUpdate{typ: typ, nlflags: flags, msg: msg}
 	}
 }
 
-// followTable applies the route events to the table until ctx ends, and
-// subscribes again each time the subscription ends; the table is listed
-// again then.
-func (w *mainRouteWatch) followTable(ctx context.Context, updates <-chan mainUpdate, end chan struct{}) {
-	for {
-		w.readTable(ctx, updates)
-		close(end)
-		go drain(updates)
-		if ctx.Err() != nil || !w.tableSub.Again(ctx.Done(), func() (err error) {
-			updates, end, err = w.subscribeTable()
-			return err
-		}) {
-			return
-		}
-		w.requestListing()
-	}
-}
-
-func (w *mainRouteWatch) readTable(ctx context.Context, updates <-chan mainUpdate) {
+// readTable applies the route events of family fam to the table until
+// updates is closed or ctx ends.
+func (w *mainRouteWatch) readTable(ctx context.Context, fam int, updates <-chan mainUpdate) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -123,7 +193,7 @@ func (w *mainRouteWatch) readTable(ctx context.Context, updates <-chan mainUpdat
 			}
 			w.add(MainRouteChanges{Changed: []netip.Prefix{p}})
 			if u.typ == unix.RTM_NEWROUTE && w.overDownLink(u.msg.hops) {
-				w.requestListing()
+				w.requestListing(fam, true)
 			}
 		}
 	}
@@ -159,7 +229,7 @@ func (w *mainRouteWatch) overDownLink(hops []mainHop) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, h := range hops {
-		if d, ok := w.down[h.ifindex]; ok && !h.dead && time.Since(d.at) < downFor {
+		if d, ok := w.down[int(h.ifindex)]; ok && !h.dead && time.Since(d.at) < downFor {
 			return true
 		}
 	}
@@ -184,46 +254,36 @@ func (w *mainRouteWatch) downLinks() []int {
 	return out
 }
 
-// listFirst fills the table before WatchMainRoutes returns, and reports
-// whether it is to be listed again settleDelay later (listAgain). When the
-// listing fails, the first call of handle has Missed set, and lists it again.
-func (w *mainRouteWatch) listFirst() (recheck bool) {
-	if w.table == nil {
-		return false
-	}
-	var c MainRouteChanges
-	recheck, err := w.listAgain(&c)
-	if err != nil {
-		w.logger.Warn("list the main routing table; next hops are given to the kernel unresolved until it is listed", zap.Error(err))
-		w.add(MainRouteChanges{Missed: true})
+// listCopies lists each family of relist whose copy is kept, and adds to c
+// the prefixes whose routes the listing changed. A failed listing of a family
+// is tried again after a wait (familyWatch.again). recheck are the families
+// whose copy still has a live route over a link set down lately: the kernel
+// may not have removed it yet.
+func (w *mainRouteWatch) listCopies(c *MainRouteChanges, relist [2]bool) (recheck [2]bool) {
+	for fam := range w.fams {
+		f := &w.fams[fam]
+		if !relist[fam] || f.stop == nil {
+			continue
+		}
+		w.table.beginListing(fam)
+		routes, err := listMainTable(familyAF(fam))
+		c.Changed = append(c.Changed, w.table.endListing(fam, routes, err == nil)...)
+		f.again = f.listing.Result(err)
+		for _, i := range w.downLinks() {
+			recheck[fam] = recheck[fam] || w.table.hasLink(fam, i, true)
+		}
 	}
 	return recheck
 }
 
-// listAgain lists the table into w.table, and adds to c the prefixes whose
-// routes the listing changed. recheck is set when the table still has a live
-// route over a link set down lately: the kernel may not have removed it yet.
-func (w *mainRouteWatch) listAgain(c *MainRouteChanges) (recheck bool, err error) {
-	if w.table == nil {
-		return false, nil
-	}
-	w.table.beginListing()
-	routes, err := listMainTable()
-	c.Changed = append(c.Changed, w.table.endListing(routes, err == nil)...)
-	for _, i := range w.downLinks() {
-		recheck = recheck || w.table.HasLink(i, true)
-	}
-	return recheck, err
-}
-
-// listMainTable lists the IPv4 and IPv6 routes of the main table, again while
-// the kernel interrupts the dump, which it does when the table changes
-// meanwhile.
-func listMainTable() ([]mainMsg, error) {
+// listMainTable lists the routes of the main table of address family af,
+// again while the kernel interrupts the dump, which it does when the table
+// changes meanwhile.
+func listMainTable(af int) ([]mainMsg, error) {
 	var err error
 	for range listAttempts {
 		var routes []mainMsg
-		if routes, err = dumpMainTable(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+		if routes, err = dumpMainTable(af); !errors.Is(err, netlink.ErrDumpInterrupted) {
 			if err != nil {
 				return nil, fmt.Errorf("list the main routing table: %w", err)
 			}
@@ -236,11 +296,12 @@ func listMainTable() ([]mainMsg, error) {
 // listAttempts bounds how often listMainTable reads the table.
 const listAttempts = 5
 
-// dumpMainTable dumps the main table's routes, decoded by decodeMainMsg. The
+// dumpMainTable dumps the main table's routes of address family af, decoded
+// by decodeMainMsg. The
 // request asks for strict checking (NETLINK_GET_STRICT_CHK), under which the
 // kernel sends the main table only; a kernel that refuses it sends every
 // table, and the table copies the main one's routes only.
-func dumpMainTable() ([]mainMsg, error) {
+func dumpMainTable(af int) ([]mainMsg, error) {
 	sock, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
 		return nil, fmt.Errorf("open a route socket: %w", err)
@@ -249,7 +310,7 @@ func dumpMainTable() ([]mainMsg, error) {
 	_ = unix.SetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
 	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: sock}}
-	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: unix.AF_UNSPEC, Table: unix.RT_TABLE_MAIN}})
+	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(af), Table: unix.RT_TABLE_MAIN}})
 	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
 	if err != nil {
 		return nil, err
