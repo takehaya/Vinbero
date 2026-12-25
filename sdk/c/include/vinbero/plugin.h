@@ -71,13 +71,15 @@
  *       declare the old key sizes and fail PluginRegister (BTF key type
  *       check, and the MapReplacements compatibility check) — recompile
  *       against the v5 headers.
- *   v6: the 24 shared read-only maps vinbero's own programs never write
- *       are declared with BPF_F_RDONLY_PROG, so the kernel verifier
- *       refuses any plugin store into them, under either ro_enforce
- *       setting. Only fdb_map, headend_l2_ext_map and tailcall_ctx_map,
- *       which vinbero's programs write, are left to the load-time
- *       validator (and sr_policy_map, linked later without the flag:
- *       see maps.h). BREAKING for plugins that write one of the 24 maps:
+ *   v6: 24 of the 28 shared read-only maps are declared with
+ *       BPF_F_RDONLY_PROG, so the kernel verifier refuses any plugin
+ *       store into them, under either ro_enforce setting. Only fdb_map
+ *       and tailcall_ctx_map (which vinbero's programs write),
+ *       headend_l2_ext_map (read-only in BPF, but passed by value
+ *       pointer to the global tc_bum_clone_slot, which the verifier
+ *       refuses with the flag) and sr_policy_map (linked without the
+ *       flag: see maps.h) are left to the load-time validator.
+ *       BREAKING for plugins that write one of the 24 maps:
  *       they fail PluginRegister with "write into map forbidden". Plugin
  *       ELFs built against v5 headers that do not write them still load:
  *       the loader gives their shared-map declarations the live flags.
