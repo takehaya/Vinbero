@@ -156,13 +156,7 @@ func (m *ResourceManager) Reconcile() error {
 			}
 		}
 		m.openHeldTablesLocked()
-		for i := range m.state.IRBs {
-			irb := &m.state.IRBs[i]
-			if err := m.reconcileIRBLocked(irb); err != nil {
-				return fix("irb "+irb.BridgeName, err)
-			}
-		}
-		return nil
+		return m.reconcileIRBsLocked(fix)
 	}()
 	if err != nil {
 		return err

@@ -155,7 +155,12 @@ func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link
 	return uint32(link.Attrs().Index), added, nil
 }
 
+// DeleteVrf deletes the kernel VRF device and its record. It refuses while
+// an IRB record names the VRF as its L3 VRF (refuseIRBUser).
 func (m *ResourceManager) DeleteVrf(name string) error {
+	if err := m.refuseIRBUser(name); err != nil {
+		return err
+	}
 	link, err := netlink.LinkByName(name)
 	switch {
 	case err == nil:

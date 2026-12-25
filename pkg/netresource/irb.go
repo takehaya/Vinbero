@@ -146,9 +146,71 @@ func (m *ResourceManager) GetIRBByBridge(bridgeName string) (ManagedIRB, bool) {
 	return ManagedIRB{}, false
 }
 
-func (m *ResourceManager) reconcileIRBLocked(irb *ManagedIRB) error {
-	_, err := m.applyIRBRecord(irb)
-	return err
+// ErrIRBInUse: the bridge or VRF to delete is named by an IRB record.
+var ErrIRBInUse = errors.New("used by an IRB")
+
+// refuseIRBUser returns ErrIRBInUse, with the detach that frees it, when an
+// IRB record names device as its bridge or its L3 VRF: deleting either
+// would leave a record that stops the next start. The walk is over the IRB
+// records, one per bridge, for an operator's delete.
+func (m *ResourceManager) refuseIRBUser(device string) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, irb := range m.state.IRBs {
+		var role string
+		switch device {
+		case irb.BridgeName:
+			role = "bridge"
+		case irb.L3VRF:
+			role = "L3 VRF"
+		default:
+			continue
+		}
+		owner := irb.OwnerVRF
+		if owner == "" {
+			owner = m.bridgeOwnerLocked(irb.BridgeName)
+		}
+		return fmt.Errorf("%s is the %s of the IRB on bridge %s (VRF %s): %w; detach the IRB first (vinbero vrf irb-detach --vrf %s)",
+			device, role, irb.BridgeName, owner, ErrIRBInUse, owner)
+	}
+	return nil
+}
+
+// bridgeOwnerLocked is the VRF an IRB record of an older version, which
+// has no owner, is seeded under at the start: the bridge record's VRF, or
+// the bridge's name when that is empty too. Callers hold m.mu.
+func (m *ResourceManager) bridgeOwnerLocked(bridge string) string {
+	if i := slices.IndexFunc(m.state.Bridges, func(b ManagedBridge) bool { return b.Name == bridge }); i >= 0 && m.state.Bridges[i].VRF != "" {
+		return m.state.Bridges[i].VRF
+	}
+	return bridge
+}
+
+// reconcileIRBsLocked puts every recorded IRB on its bridge at the start.
+// An IRB whose bridge is gone (no device of the name, or one of another
+// kind: an older vinberod let a bridge with an IRB record be deleted) is
+// dropped from the state with a warning, as a detach of it would do,
+// instead of stopping the start. Any other failure stops it, through fix.
+// Callers hold m.mu.
+func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) error) error {
+	kept := make([]ManagedIRB, 0, len(m.state.IRBs))
+	for _, irb := range m.state.IRBs {
+		br, err := bridgeLink(irb.BridgeName)
+		if err == nil && br == nil {
+			m.logger.Warn("Reconcile: dropping the IRB of a bridge that is gone",
+				zap.String("bridge", irb.BridgeName), zap.String("vrf", irb.OwnerVRF))
+			continue
+		}
+		if err == nil {
+			_, err = m.applyIRBRecord(&irb)
+		}
+		if err != nil {
+			return fix("irb "+irb.BridgeName, err)
+		}
+		kept = append(kept, irb)
+	}
+	m.state.IRBs = kept
+	return nil
 }
 
 // applyIRBRecord puts a recorded IRB on its bridge and returns the undo of

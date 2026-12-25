@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -301,4 +302,60 @@ func newManagerAt(t *testing.T, statePath string) *ResourceManager {
 		t.Fatal(err)
 	}
 	return m
+}
+
+// The bridge and the L3 VRF of an IRB record cannot be deleted until the
+// IRB is detached: the record would stop the next start.
+func TestIRB_DeleteRefusedWhileAnIRBNamesTheDevice(t *testing.T) {
+	m, _ := irbTestSetup(t)
+	for _, del := range []struct {
+		name string
+		fn   func(string) error
+	}{{"br100", m.DeleteBridge}, {"tenant-a", m.DeleteVrf}} {
+		err := del.fn(del.name)
+		if !errors.Is(err, ErrIRBInUse) || !strings.Contains(err.Error(), "vrf irb-detach --vrf evi-100") {
+			t.Fatalf("delete %s with an IRB on it: %v, want ErrIRBInUse naming the detach", del.name, err)
+		}
+		if _, err := netlink.LinkByName(del.name); err != nil {
+			t.Fatalf("the refused delete removed %s: %v", del.name, err)
+		}
+	}
+	if err := m.TeardownIRB("br100"); err != nil {
+		t.Fatalf("TeardownIRB: %v", err)
+	}
+	if err := m.DeleteBridge("br100"); err != nil {
+		t.Fatalf("DeleteBridge after the detach: %v", err)
+	}
+	if err := m.DeleteVrf("tenant-a"); err != nil {
+		t.Fatalf("DeleteVrf after the detach: %v", err)
+	}
+}
+
+// A start with an IRB record whose bridge is gone (an older vinberod let
+// the bridge be deleted) drops the record with a warning and goes on.
+func TestIRB_StartDropsTheIRBOfAGoneBridge(t *testing.T) {
+	m, statePath := irbTestSetup(t)
+	m.mu.Lock()
+	m.state.Bridges = nil
+	m.mu.Unlock()
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatalf("LinkDel: %v", err)
+	}
+	m2, err := restart(t, statePath)
+	if err != nil {
+		t.Fatalf("Reconcile with the IRB's bridge gone: %v", err)
+	}
+	if irbs := m2.ListIRBs(); len(irbs) != 0 {
+		t.Fatalf("IRB records after the start: %+v, want none", irbs)
+	}
+	if irbs := newManagerAt(t, statePath).ListIRBs(); len(irbs) != 0 {
+		t.Fatalf("the state file keeps the IRB of the gone bridge: %+v", irbs)
+	}
 }

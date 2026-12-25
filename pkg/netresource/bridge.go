@@ -91,7 +91,12 @@ func (m *ResourceManager) adoptBridgeDevice(link netlink.Link, name string, plan
 	return uint32(link.Attrs().Index), nil
 }
 
+// DeleteBridge deletes the kernel bridge and its record. It refuses while an
+// IRB record names the bridge (refuseIRBUser).
 func (m *ResourceManager) DeleteBridge(name string) error {
+	if err := m.refuseIRBUser(name); err != nil {
+		return err
+	}
 	link, err := netlink.LinkByName(name)
 	switch {
 	case err == nil:
