@@ -44,6 +44,9 @@ type Device struct {
 	// Config is true for an internal.devices entry. Those are attached at
 	// boot from the config file and are not persisted in the state file.
 	Config bool
+	// RxVlan is what the device's RX VLAN offload is since the attach or
+	// the device watch's last look (rx_vlan.go).
+	RxVlan RxVlanOffload
 }
 
 // deviceAttachment is an attached device and the two links that put it on
@@ -57,6 +60,9 @@ type deviceAttachment struct {
 	tc       link.Link
 	xdpTaken bool
 	tcTaken  bool
+	// kept: both links are pinned (graceful restart), so the device stays
+	// on the data plane when the daemon stops.
+	kept bool
 }
 
 // deviceLinkOps is the kernel surface of a device attach. Tests replace it.
@@ -264,6 +270,9 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	if err := v.openLinks(a, flags); err != nil {
 		return nil, err
 	}
+	// Once the device is attached: a failed attach leaves its offload as
+	// it was. A driver may rebuild its rings for the change.
+	a.RxVlan, _ = v.applyRxVlanLocked(name, ifindex, rxVlanNew)
 	if v.attached == nil {
 		v.attached = make(map[string]*deviceAttachment)
 	}
@@ -271,7 +280,8 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	v.markNativeIngressLocked(a, true)
 	delete(v.uncertainAttach, name)
 	v.logger.Info("Attached device", zap.String("device", name), zap.Int("ifindex", ifindex),
-		zap.String("mode", mode), zap.Bool("config", fromConfig), zap.Bool("taken_over", a.xdpTaken || a.tcTaken))
+		zap.String("mode", mode), zap.Bool("config", fromConfig), zap.Bool("taken_over", a.xdpTaken || a.tcTaken),
+		zap.Stringer("rx_vlan_offload", a.RxVlan))
 	return a, nil
 }
 
@@ -328,6 +338,7 @@ func (v *Vinbero) openLinks(a *deviceAttachment, flags link.XDPAttachFlags) erro
 		return fmt.Errorf("attach XDP program to device %s: %w", a.Name, err)
 	}
 	v.unpinHalf(a, xdpPinned, tcPinned)
+	a.kept = xdpPinned && tcPinned
 	return nil
 }
 
@@ -498,6 +509,7 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	var rawErr error
 	closeErr, rawErr = v.closeLinks(a)
 	v.markNativeIngressLocked(a, false)
+	v.restoreRxVlanLocked(name, a.Ifindex)
 	delete(v.attached, name)
 	if rawErr != nil {
 		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
@@ -654,6 +666,7 @@ func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
 		v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
 	}
 	v.markNativeIngressLocked(a, false)
+	v.restoreRxVlanLocked(a.Name, a.Ifindex)
 	delete(v.attached, a.Name)
 	v.logger.Info("Dropped stale device", zap.String("device", a.Name), zap.String("reason", why))
 }
@@ -727,6 +740,7 @@ func (v *Vinbero) ReconcileDevices() error {
 	}
 	// Every device of this start is attached now, the config's included.
 	v.sweepUnattachedPinsLocked(true)
+	v.restoreUnattachedRxVlanLocked()
 	return nil
 }
 
@@ -875,6 +889,7 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 	}
 	if err != nil {
 		v.markNativeIngressLocked(a, false)
+		v.restoreRxVlanLocked(a.Name, a.Ifindex)
 		delete(v.attached, a.Name)
 		if closeErr != nil {
 			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
@@ -888,11 +903,17 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 // closeAllDevices detaches every device: all XDP links first, then all TC
 // links (see closeLinks for the order), then the copy device's, into which
 // the TC programs clone. Under graceful restart the links stay pinned, so
-// the devices stay attached for the next process.
+// the devices stay attached for the next process, and so does what
+// vinberod turned off on them: the next process finds it in the record.
 func (v *Vinbero) closeAllDevices() error {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	err := v.closeAttachments(false, slices.Collect(maps.Values(v.attached))...)
+	for _, a := range v.attached {
+		if !a.kept {
+			v.restoreRxVlanLocked(a.Name, a.Ifindex)
+		}
+	}
 	clear(v.attached)
 	return errors.Join(err, v.closeBumCopyDevLocked())
 }

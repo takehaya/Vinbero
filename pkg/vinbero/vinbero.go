@@ -63,7 +63,14 @@ type Vinbero struct {
 	linkPinDir string
 	// gen names this load when it pinned objects of its own
 	// (pinGeneration); "" otherwise.
-	gen    string
+	gen string
+
+	// rxOps is the kernel surface of the RX VLAN offload handling (nil:
+	// the kernel; tests replace it). rxBook is what vinberod turned off
+	// (rx_vlan.go); guarded by devMu.
+	rxOps  rxVlanOps
+	rxBook *rxVlanBook
+
 	logger *zap.Logger
 }
 
@@ -111,6 +118,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		linkPinDir: linkPinDir,
 		logger:     logger,
 	}
+	v.rxOps = openRxVlanOps()
 	gr := cfg.Setting.GracefulRestart.Enabled
 	if gr {
 		v.dropUnusedGenerations()
@@ -678,6 +686,8 @@ func (v *Vinbero) Close() error {
 	if err := v.closeAllDevices(); err != nil {
 		errs = append(errs, err)
 	}
+	// After the devices, whose offload the close turns back on.
+	v.closeRxVlanOps()
 	if err := v.releaseGeneration(); err != nil {
 		errs = append(errs, err)
 	}
