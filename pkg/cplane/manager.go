@@ -2126,8 +2126,9 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 // has not begun, or a drop owes one that is about to be launched, the
 // request stays: that replay begins after the request was made, and
 // another launched now would leave it unpublished (snapshot owes the
-// next). Every loss owes its replay before it makes the request. The
-// caller holds m.mu.
+// next). Every loss owes its replay before it makes the request, and
+// every debt has a repayer to come (deliverLocalSIDs's too). The caller
+// holds m.mu.
 func (m *Manager) repayInputRecoveryLocked(p *plugin) {
 	if m.plugins[p.name] != p || p.isDead() || p.replaysUnbegun > 0 || p.worker.owesReplay() || !p.ops.takeInputRecoveryReplay() {
 		return
@@ -2473,7 +2474,18 @@ func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID) bool {
 	// Queued without blocking: this runs inside the guest call that
 	// declared the set, and waiting on the queue the same worker drains
 	// would deadlock.
-	return p.worker.submit(&v1.PluginEventBatch{Events: events})
+	if p.worker.submit(&v1.PluginEventBatch{Events: events}) {
+		return true
+	}
+	// A drop from a full queue owes a replay that nothing else repays,
+	// and the recovery of a failed input waits for it
+	// (repayInputRecoveryLocked). The replay does not carry these
+	// addresses; a plugin that declares again on the routes it is handed
+	// is sent them then, as they are not recorded as told. Repaid from a
+	// goroutine of its own: this runs under the plugin's apply locks,
+	// which are taken after m.mu.
+	go m.repaySnapshotDebt(p)
+	return false
 }
 
 // routeBatch wraps one route event as a batch for delivery.

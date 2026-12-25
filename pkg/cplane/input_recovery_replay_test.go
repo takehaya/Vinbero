@@ -2,8 +2,10 @@ package cplane
 
 import (
 	"errors"
+	"net/netip"
 	"sync"
 	"testing"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
@@ -76,6 +78,33 @@ func TestInputRecoveryWaitsForTheOwedReplay(t *testing.T) {
 	}
 	if p.ops.inputRecoveryPending() {
 		t.Fatal("the recovery request outlived the replay that served it")
+	}
+}
+
+// A local SID batch dropped on a full queue owes a replay, and the
+// recovery of a failed input waits for it. The drop launches that replay,
+// which serves the recovery too.
+func TestLocalSIDDropRepaysItsReplay(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	release := fillQueue(t, src, p, r1)
+	before := snapshotCount(src)
+	p.ops.mu.Lock()
+	p.ops.recovery.delay, p.ops.recovery.maxDelay = time.Hour, time.Hour // no recovery replay of its own
+	p.ops.mu.Unlock()
+	if err := m.failInputStrictly(p, "injected"); err != nil {
+		t.Fatal(err)
+	}
+	if m.deliverLocalSIDs(p, []AllocatedSID{{Name: "x", SID: netip.MustParseAddr("fc00::1")}}) {
+		t.Fatal("the local SID batch was not dropped")
+	}
+	release()
+	waitFor(t, "the recovery of the failed input", func() bool {
+		st, _ := m.StatsFor("custom-behavior")
+		return st.DeliveryIdle && st.InputReady
+	})
+	if n := snapshotCount(src) - before; n != 1 {
+		t.Fatalf("%d replays for one failure and one debt, want 1", n)
 	}
 }
 
