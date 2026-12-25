@@ -186,19 +186,66 @@ func TestIRB_FailedFirstAttachKeepsTheOperatorsAddress(t *testing.T) {
 	}
 }
 
-// A changed attach whose IPv6 step fails puts the prior IPv4 address back
-// and takes the new one off.
-func TestIRB_FailedChangeRestoresThePriorAddress(t *testing.T) {
+// A changed attach that also moves the bridge to another L3 VRF, and whose
+// state write fails, leaves the bridge in the first VRF with its prior
+// anycast addresses, the IPv6 one included (the VRF driver's cycle of the
+// bridge takes IPv6 addresses off), and takes the new ones off.
+func TestIRB_FailedChangeRestoresThePriorAddresses(t *testing.T) {
 	m, _ := irbTestSetup(t)
-	if err := os.WriteFile("/proc/sys/net/ipv6/conf/br100/disable_ipv6", []byte("1"), 0o644); err != nil {
-		t.Fatalf("disable_ipv6: %v", err)
+	if _, err := m.CreateVrf("tenant-b", 200, nil, nil, false); err != nil {
+		t.Fatalf("CreateVrf tenant-b: %v", err)
 	}
-	if err := m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:00", "10.20.0.1/24", "2001:db8:20::1/64", "evi-100", "asymmetric", true); err == nil {
-		t.Fatal("ConfigureIRB succeeded with IPv6 off on the bridge")
+	vrfA, err := netlink.LinkByName("tenant-a")
+	if err != nil {
+		t.Fatal(err)
 	}
-	got := linkAddrs(t, "br100", netlink.FAMILY_V4)
-	if !hasAddr(got, "10.10.0.1/24") || hasAddr(got, "10.20.0.1/24") {
-		t.Fatalf("after the failed change: %v, want [10.10.0.1/24]", got)
+	writeHook(t, func([]byte) error { return errors.New("disk full") })
+	if err := m.ConfigureIRB("br100", "tenant-b", "02:00:00:00:01:00", "10.20.0.1/24", "2001:db8:20::1/64", "evi-100", "asymmetric", true); err == nil {
+		t.Fatal("ConfigureIRB succeeded with the state write failing")
+	}
+	master, _, got := irbOnBridge(t)
+	if master != vrfA.Attrs().Index {
+		t.Fatalf("bridge master %d after the failed change, want tenant-a (%d)", master, vrfA.Attrs().Index)
+	}
+	if !hasAddr(got, "10.10.0.1/24") || !hasAddr(got, "2001:db8:10::1/64") || hasAddr(got, "10.20.0.1/24") || hasAddr(got, "2001:db8:20::1/64") {
+		t.Fatalf("after the failed change: %v, want the prior anycast addresses only", got)
+	}
+}
+
+// An IPv6 address the operator put on the bridge stays through the IRB
+// attach and detach, which move the bridge into the L3 VRF and out again.
+func TestIRB_AttachAndDetachKeepTheOperatorsIPv6Address(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root (netns)")
+	}
+	withTestNetns(t)
+	m := newTestManager(t)
+	if _, err := m.CreateVrf("tenant-a", 100, nil, nil, false); err != nil {
+		t.Fatalf("CreateVrf: %v", err)
+	}
+	if _, err := m.CreateBridge("br100", 100, nil, "evi-100"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := netlink.ParseAddr("2001:db8:99::1/64")
+	a.Flags = unix.IFA_F_NODAD
+	if err := netlink.AddrAdd(br, a); err != nil {
+		t.Fatalf("AddrAdd: %v", err)
+	}
+	if err := m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:00", "10.10.0.1/24", "2001:db8:10::1/64", "evi-100", "symmetric", false); err != nil {
+		t.Fatalf("ConfigureIRB: %v", err)
+	}
+	if got := linkAddrs(t, "br100", netlink.FAMILY_V6); !hasAddr(got, "2001:db8:99::1/64") || !hasAddr(got, "2001:db8:10::1/64") {
+		t.Fatalf("after the attach: %v", got)
+	}
+	if err := m.TeardownIRB("br100"); err != nil {
+		t.Fatalf("TeardownIRB: %v", err)
+	}
+	if got := linkAddrs(t, "br100", netlink.FAMILY_V6); !hasAddr(got, "2001:db8:99::1/64") || hasAddr(got, "2001:db8:10::1/64") {
+		t.Fatalf("after the detach: %v, want the operator's address only", got)
 	}
 }
 

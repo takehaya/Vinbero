@@ -89,7 +89,7 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 	}
 	if err := m.saveSwapped(swapIRB(bridgeName, &rec), "IRB on bridge "+bridgeName); err != nil {
 		undo()
-		return fmt.Errorf("%w (bridge %s is back as it was before the IRB attach; retry it)", err, bridgeName)
+		return fmt.Errorf("%w (the IRB changes to bridge %s are undone; retry the attach)", err, bridgeName)
 	}
 	m.logger.Info("Configured IRB on bridge",
 		zap.String("bridge", bridgeName),
@@ -261,6 +261,12 @@ func (m *ResourceManager) applyIRBNetlink(
 		return nil, fmt.Errorf("bridge %s is already enslaved to master ifindex %d", bridgeName, prevMaster)
 	}
 
+	// The addresses before any step: a master change below takes the
+	// IPv6 ones off for a moment (keepIPv6Addrs puts them back).
+	had, err := linkAddrSet(brLink)
+	if err != nil {
+		return nil, fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
+	}
 	prevMAC := append(net.HardwareAddr(nil), brLink.Attrs().HardwareAddr...)
 	var rollbackSteps []func()
 	rollback := func() {
@@ -286,7 +292,7 @@ func (m *ResourceManager) applyIRBNetlink(
 
 	// Enslave to L3 VRF and bring link UP before adding Anycast IPv4/IPv6 so
 	// master transitions never flush newly installed IPv6 addresses.
-	masterUndo, err := enslaveBridgeToVRF(brLink, vrfLink, prevMaster)
+	masterUndo, err := m.enslaveBridgeToVRF(brLink, vrfLink, prevMaster)
 	if err != nil {
 		rollback()
 		return nil, err
@@ -301,14 +307,18 @@ func (m *ResourceManager) applyIRBNetlink(
 
 	m.disableBridgeRedirects(bridgeName)
 
-	if err := replaceIRBAddrs(brLink, params, prevIPv4, prevIPv6, &rollbackSteps); err != nil {
+	if err := replaceIRBAddrs(brLink, params, had, prevIPv4, prevIPv6, &rollbackSteps); err != nil {
 		rollback()
 		return nil, err
 	}
 	return rollback, nil
 }
 
-func enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int) (func(), error) {
+// enslaveBridgeToVRF moves the bridge to the L3 VRF and returns the undo.
+// Both keep the bridge's configured IPv6 addresses (keepIPv6Addrs), which
+// the VRF driver's cycle of the bridge would take off: the operator's, and
+// a prior anycast address that a rollback must leave on the bridge.
+func (m *ResourceManager) enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int) (func(), error) {
 	bridgeName := brLink.Attrs().Name
 	if prevMaster == vrfLink.Attrs().Index {
 		return nil, nil
@@ -316,21 +326,32 @@ func enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int) (func(), e
 	var prevMasterLink netlink.Link
 	if prevMaster != 0 {
 		prevMasterLink, _ = netlink.LinkByIndex(prevMaster)
-		if err := netlink.LinkSetNoMaster(brLink); err != nil {
-			return nil, fmt.Errorf("unenslave bridge %s from prior master: %w", bridgeName, err)
-		}
 	}
-	if err := netlink.LinkSetMaster(brLink, vrfLink); err != nil {
-		if prevMasterLink != nil {
-			_ = netlink.LinkSetMaster(brLink, prevMasterLink)
+	err := m.keepIPv6Addrs(brLink, func() error {
+		if prevMaster != 0 {
+			if err := netlink.LinkSetNoMaster(brLink); err != nil {
+				return fmt.Errorf("unenslave bridge %s from prior master: %w", bridgeName, err)
+			}
 		}
-		return nil, fmt.Errorf("enslave bridge %s to VRF %s: %w", bridgeName, vrfLink.Attrs().Name, err)
+		if err := netlink.LinkSetMaster(brLink, vrfLink); err != nil {
+			if prevMasterLink != nil {
+				_ = netlink.LinkSetMaster(brLink, prevMasterLink)
+			}
+			return fmt.Errorf("enslave bridge %s to VRF %s: %w", bridgeName, vrfLink.Attrs().Name, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return func() {
-		_ = netlink.LinkSetNoMaster(brLink)
-		if prevMasterLink != nil {
-			_ = netlink.LinkSetMaster(brLink, prevMasterLink)
-		}
+		_ = m.keepIPv6Addrs(brLink, func() error {
+			_ = netlink.LinkSetNoMaster(brLink)
+			if prevMasterLink != nil {
+				_ = netlink.LinkSetMaster(brLink, prevMasterLink)
+			}
+			return nil
+		})
 	}, nil
 }
 
@@ -340,12 +361,9 @@ func enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int) (func(), e
 // have before the call, and puts back the prior ones it deleted: a start or
 // a first attach over a bridge that has an anycast address already (the
 // previous run's, or the operator's) keeps it when a later step fails.
-func replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, prevIPv4, prevIPv6 string, rollbackSteps *[]func()) error {
+// had is the bridge's addresses before the call.
+func replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, had map[string]bool, prevIPv4, prevIPv6 string, rollbackSteps *[]func()) error {
 	bridgeName := brLink.Attrs().Name
-	had, err := linkAddrSet(brLink)
-	if err != nil {
-		return fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
-	}
 	for _, a := range []struct {
 		addr      *netlink.Addr
 		key, cidr string
@@ -430,7 +448,8 @@ func (m *ResourceManager) teardownIRBNetlink(tracked ManagedIRB) (changed bool, 
 		}
 	}
 	if brLink.Attrs().MasterIndex != 0 {
-		if err := netlink.LinkSetNoMaster(brLink); err != nil {
+		// The operator's IPv6 addresses on the bridge stay (keepIPv6Addrs).
+		if err := m.keepIPv6Addrs(brLink, func() error { return netlink.LinkSetNoMaster(brLink) }); err != nil {
 			return false, fmt.Errorf("unenslave bridge %s: %w", tracked.BridgeName, err)
 		}
 	}
