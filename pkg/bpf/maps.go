@@ -4405,7 +4405,7 @@ func (m *MapOperations) GetBdPeer(bdID, index uint16) (*HeadendEntry, error) {
 // a transient read failure is an error, never a mismatch.
 func (m *MapOperations) DeleteBdPeerIfFirstSegment(bdID, index uint16, seg [IPv6AddrLen]byte) (existed, matched bool, err error) {
 	defer m.notifyBdPeerFreed()
-	defer m.resyncBum(bdID)
+	defer m.resyncBumAt(bdID, index)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
 	var cur HeadendEntry
@@ -4703,7 +4703,8 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
 	// Snapshot and delete under one critical section: a slot deleted and
 	// re-created by a concurrent writer between the two would otherwise be
 	// flushed as if it were the snapshotted peer.
-	// One devmap rebuild per BD touched, not per peer, after the lock.
+	// One devmap rebuild per BD whose flood slots it touched, not per
+	// peer, after the lock.
 	touched := map[uint16]struct{}{}
 	defer m.notifyBdPeerFreed()
 	defer func() {
@@ -4745,7 +4746,9 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
 		if owned && tag != OwnerRPC {
 			continue
 		}
-		touched[key.BdId] = struct{}{}
+		if FloodPeerRange.Contains(key.Index) {
+			touched[key.BdId] = struct{}{}
+		}
 		existed, err := m.deleteBdPeerOwnedLocked(key.BdId, key.Index, OwnerRPC)
 		if err != nil {
 			return count, fmt.Errorf("flush bd_peer: delete bd=%d idx=%d: %w",

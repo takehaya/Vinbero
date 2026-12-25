@@ -55,8 +55,9 @@ type fdbBdOps interface {
 	CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *bpf.HeadendEntry, esi [bpf.ESILen]byte, remoteSrc [bpf.IPv6AddrLen]byte, writeReverse bool, owner bpf.OwnerTag) (uint16, error)
 	// UpdateBdPeersOwned rewrites existing bd_peer entries of one bridge
 	// domain in place (the forward entry and its ESI side entry; not the
-	// reverse map) and rebuilds the BD's BUM flood state once. It returns
-	// one error per update, nil where the update was written.
+	// reverse map) and rebuilds the BD's BUM flood state once if one of
+	// them is a flood slot. It returns one error per update, nil where the
+	// update was written.
 	UpdateBdPeersOwned(bdID uint16, updates []bpf.BdPeerUpdate, owner bpf.OwnerTag) []error
 	// FindFreeBdPeerIndex returns the lowest bd_peer index not in use in the
 	// real map, so a BGP-allocated peer never collides with an operator-created
@@ -2167,7 +2168,7 @@ func (a *Applier) rewriteEVPNPeers(src [bpf.IPv6AddrLen]byte) int {
 	owner := bpf.OwnerBGPEVPN(a.localASN)
 	for bdID, updates := range byBD {
 		// One call per bridge domain: the BD's BUM flood state is rebuilt
-		// once for all of its peers.
+		// once for all of its flood peers.
 		errs := a.fdbBd.UpdateBdPeersOwned(bdID, updates, owner)
 		for i, err := range errs {
 			st := peersByBD[bdID][i]
