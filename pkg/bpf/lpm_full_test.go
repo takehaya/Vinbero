@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -178,6 +179,45 @@ func TestFullLPM_RemovalWithoutAMarkerReportsALeftOwnerRow(t *testing.T) {
 	}
 	if _, ok, owner, _, hasRow := rows(t, m, p); ok || owner != "" || hasRow {
 		t.Fatalf("entry %v, owner %q, row %v: want nothing left", ok, owner, hasRow)
+	}
+	mustCreateAs(t, m, p, OwnerRPC, idB)
+}
+
+// A hold whose marker a take-back lost refuses a removal by anyone, which
+// would otherwise delete its identity row, keeps an allocation of another
+// identity away from its address, is listed, and is released early.
+func TestFullLPM_HoldWithoutItsMarker(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p = "fd00:1:f::6/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	failLPMWrites(m, m.objs.SidFunctionMap, unix.ENOSPC, unix.ENOMEM, unix.ENOMEM)
+	if err := createAs(m, p, OwnerRPC, idA); err == nil {
+		t.Fatal("the take-back succeeded through failed writes")
+	}
+	if err := m.ForceDeleteSidFunction(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, id, hasRow := rows(t, m, p); !hasRow || id != idA {
+		t.Fatalf("row %v naming %q after a removal: want idA's row kept", hasRow, id)
+	}
+	if held, err := m.SidHeldForInstall(p, OwnerRPC, idA); !held || err != nil {
+		t.Fatalf("check for its own identity: %v (%v), want a take-back", held, err)
+	}
+	_, errB := m.SidHeldForInstall(p, OwnerRPC, idB)
+	wantHeld(t, errB, idA)
+	wantHeld(t, m.SidAddressUsable(netip.MustParsePrefix(p), OwnerRPC, idB), idA)
+	if err := m.SidAddressUsable(netip.MustParsePrefix(p), OwnerRPC, idA); err != nil {
+		t.Fatalf("its own identity: %v", err)
+	}
+	holds, err := m.ListSidHolds()
+	if err != nil || len(holds) != 1 || holds[0].Prefix != p || holds[0].Identity != idA {
+		t.Fatalf("holds %+v (%v): want the one for idA", holds, err)
+	}
+	if err := m.ReleaseSidHold(p); err != nil {
+		t.Fatal(err)
 	}
 	mustCreateAs(t, m, p, OwnerRPC, idB)
 }

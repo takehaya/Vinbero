@@ -288,10 +288,7 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 	if err != nil {
 		return nil, err
 	}
-	// A hold whose marker a failed take-back lost (putSidEntry) still holds
-	// the key: it has no entry, but its row and its time are kept.
-	_, holdKept := m.sidHolds[*key]
-	held := exists && cur == heldSidEntry || !exists && holdKept
+	held := m.sidHeldLocked(key, cur, exists)
 	// A held key, at the key or covering it, refuses everyone its row does
 	// not name before the owner check: an owner row a removal left there
 	// means nothing (H5).
@@ -318,6 +315,23 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 		p.newKey, p.dropRow = true, hasRow
 	}
 	return p, nil
+}
+
+// sidHeldLocked reports whether key, whose exact entry is cur (exists), is
+// held: its entry is the held marker, or it has no entry and its hold is
+// kept, after a take-back lost the marker (putSidEntry: the new entry and
+// the marker were both refused after the delete). Such a hold keeps its row
+// and its time, refuses installs at it and removals as a marker does, keeps
+// allocations away (SidAddressUsable), and is listed and released. Packets
+// to it find a covering entry or none, an install of a covering prefix is
+// not refused (coveringHold would have to read the map for every hold under
+// it), and a restart, which finds holds by their marker, ends it.
+func (m *MapOperations) sidHeldLocked(key *LpmKeyV6, cur SidFunctionEntry, exists bool) bool {
+	if exists {
+		return cur == heldSidEntry
+	}
+	_, kept := m.sidHolds[*key]
+	return kept
 }
 
 // coveringHold refuses an install under a held key of another identity.
@@ -358,7 +372,9 @@ func (m *MapOperations) SidAddressUsable(fn netip.Prefix, owner OwnerTag, id sid
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	for held := range m.sidHolds {
-		if held.Prefixlen < rng.Prefixlen && lpmKeyCovers(&held, rng) {
+		covering := held.Prefixlen < rng.Prefixlen && lpmKeyCovers(&held, rng)
+		inside := held.Prefixlen >= rng.Prefixlen && lpmKeyCovers(rng, &held) // also one without its marker
+		if covering || inside {
 			if err := m.refuseUnlessNamed(&held, want, named, true); err != nil {
 				return err
 			}
@@ -539,7 +555,7 @@ func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 	lost, err := m.putLPM(m.objs.SidFunctionMap, key, e, true)
 	if lost {
 		m.auxCollectPending = true
-		m.sidLog().Error("SID entry removed: the full sid_function_map took neither the new entry nor the old one back",
+		m.sidLog().Error("SID entry or held marker removed: the full sid_function_map took neither the new entry nor the old one back",
 			zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
 		err = fmt.Errorf("%w (the key has no entry now: its old one could not be put back)", err)
 	}
@@ -649,7 +665,7 @@ func (m *MapOperations) ReleaseSidHold(prefix string) error {
 	if err != nil {
 		return err
 	}
-	if !exists || cur != heldSidEntry {
+	if !m.sidHeldLocked(key, cur, exists) {
 		return fmt.Errorf("%w: %s", ErrSIDNotHeld, prefix)
 	}
 	row, _, _ := m.sidIdentRow(key)
@@ -662,9 +678,14 @@ func (m *MapOperations) ReleaseSidHold(prefix string) error {
 func (m *MapOperations) ListSidHolds() ([]SidHold, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	held, _, err := m.scanSidKeys()
+	held, all, err := m.scanSidKeys()
 	if err != nil {
 		return nil, err
+	}
+	for key := range m.sidHolds {
+		if _, ok := all[key]; !ok { // a hold without its marker (sidHeldLocked)
+			held = append(held, key)
+		}
 	}
 	out := make([]SidHold, 0, len(held))
 	for _, key := range held {

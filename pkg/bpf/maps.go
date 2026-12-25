@@ -2004,7 +2004,7 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if err != nil {
 		return false, err
 	}
-	if exists && cur == heldSidEntry {
+	if m.sidHeldLocked(key, cur, exists) {
 		return false, nil
 	}
 	holding := m.sidHoldTime > 0 && m.sidIdents != nil
