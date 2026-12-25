@@ -1848,7 +1848,7 @@ after every `call` of the module's own functions and every `call_indirect`, the 
 the function body can do: its bytes of code, with each load and store weighing 16 more. Code in a body
 moves only forward unless it branches back to the head of a loop, where wazero checks anyway, so no
 path does more than that before the next charge. Only when the counter goes below zero does the guest
-pass a check, an empty loop, and set the counter back to 2^19. Before a `memory.copy` or `memory.fill`
+pass a check, an empty loop, and set the counter back to 2^18. Before a `memory.copy` or `memory.fill`
 whose length is a constant below 1 MiB, written in at most three bytes, the guest also charges that
 length, one unit for every 16 bytes and one more.
 Before every other `memory.grow` and bulk memory or table instruction (`memory.init`, `memory.copy`,
@@ -1857,17 +1857,18 @@ wazero runs in Go, the host puts a check. It puts one after every `call` of an i
 a host function's work can grow with its arguments (`random_get` fills a buffer of any length), and
 wazero does not check when it returns. A module may not put an imported function in a table or take a
 reference to one, so `call_indirect` reaches only the module's own functions; none of the supported
-toolchains does either. Between two checks the guest then does at most 2^19 units of work, plus the
-code of one function body once and one such instruction or host function call, so the budget stops
+toolchains does either. Between two checks the guest then does at most 2^18 units of work, plus the
+code of one function body once, one such instruction and one host function call, so the budget stops
 such a guest too, although an instruction or host call that has started, such as one `memory.fill`,
-still runs to its end (`random_get` over all of 64 MiB took up to 160 ms). On a loaded x86-64 host
-straight-line code took at most 8.6 ns a byte, and loads that each miss the cache 3 to 9 ns a unit,
-so 2^19 units take about 5 ms: a guest running such code returned at most 6.3 ms late. Two costs
+still runs to its end (`random_get` over all of 64 MiB took up to 200 ms). On a loaded x86-64 host
+straight-line code took at most 22 ns a byte (a chain of float and integer conversions; `f64.sqrt`
+took up to 14), and loads that each miss the cache 3 to 9 ns a unit, so 2^18 units take at most
+about 6 ms: a guest running such code returned at most 4.6 ms late. Two costs
 outside the guest's code are not counted either. wazero grows the guest's stack in Go, doubling and
-copying it, up to about 50 MB in each call: a deep recursion of wide frames returned up to 91 ms
+copying it, up to about 84 MB in each call with the old copy alive while it copies: a deep recursion of wide frames returned up to 91 ms
 late. And the first store to each page of linear memory takes a page fault of about 2 µs, once in
 the life of an instance: a guest storing to fresh pages returned up to 34 ms late. A charge is a few instructions,
-and a call into the route composition example took 2 to 5 percent longer than without any of this
+and a call into the route composition example took 3 to 6 percent longer than without any of this
 (3,800 sessions, one ISD change per call). The rewritten code is at other offsets, so the host does
 not use DWARF sections, and the stack trace of a trap shows no source lines.
 

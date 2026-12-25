@@ -45,14 +45,15 @@ import (
 // Between two checks the guest then does work worth at most FuelPerCheck,
 // plus the code of one function body once, done before its first charge
 // (or after a check, before the next charge), and one bulk or table
-// instruction or host function call, which still runs to its end once
-// started: random_get over all of 64 MiB took up to 160 milliseconds. Two
-// costs outside the guest's code are not counted either. wazero grows the
-// guest's stack in Go, doubling and copying it, up to about 50 MB in each
-// call: a deep recursion of wide frames returned up to 91 milliseconds
-// late. And the first store to each page of linear memory takes a page
-// fault of about 2 microseconds, once in the life of an instance: a guest
-// storing to fresh pages returned up to 34 milliseconds late.
+// instruction and one host function call, each of which still runs to its
+// end once started: random_get over all of 64 MiB took up to 200
+// milliseconds. Two costs outside the guest's code are not counted either.
+// wazero grows the guest's stack in Go, doubling and copying it, up to
+// about 84 MB in each call with the old copy still alive while it copies:
+// a deep recursion of wide frames returned up to 91 milliseconds late. And
+// the first store to each page of linear memory takes a page fault of
+// about 2 microseconds, once in the life of an instance: a guest storing to
+// fresh pages returned up to 34 milliseconds late.
 var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 
 // FuelPerCheck is the fuel the guest may spend between two checks for the
@@ -60,17 +61,19 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 // access weighted by fuelPerMemoryAccess, plus the length of a bulk
 // instruction scaled by fuelBulkShift.
 //
-// On a loaded x86-64 host straight-line code took at most 8.6 nanoseconds
-// a byte (a chain of f64.sqrt, one byte each; i64.div_u took 4, i32.add
-// 1), and a chain of loads that each miss the cache over 64 MiB 18 to 53,
-// which the weight brings to 3 to 9 a unit of fuel. So the guest runs at
-// most about 4.5 milliseconds between two checks, besides the one body and
-// one instruction: a call of such code stopped by its timeout returned at
-// most 6.3 milliseconds late. A charge costs a few instructions inline; a check,
-// once for every FuelPerCheck, is lost in the noise: a call of the route
-// composition example took 2 to 5 percent longer than with neither charges
-// nor checks, and no different with 2^18 or 2^20.
-const FuelPerCheck = 1 << 19
+// On a loaded x86-64 host straight-line code took at most 22 nanoseconds
+// a byte (a chain of i64.trunc_f64_u and f64.convert_i64_u, one byte each,
+// 12 at best; f64.sqrt took 7 to 14, i64.div_u 4, i32.add 1), and a chain
+// of loads that each miss the cache over 64 MiB 18 to 53, which the weight
+// brings to 3 to 9 a unit of fuel. So the guest runs at most about 6
+// milliseconds between two checks, besides the one body and one
+// instruction: a call of such code stopped by its timeout returned at most
+// 4.6 milliseconds late (2.6 with f64.sqrt, 1.8 with the loads). A charge
+// costs a few instructions inline; a check, once for every FuelPerCheck, is
+// lost in the noise: a call of the route composition example took 3 to 6
+// percent longer than with neither charges nor checks, and no different
+// with 2^18 or 2^20.
+const FuelPerCheck = 1 << 18
 
 // fuelPerMemoryAccess is the fuel a load or store adds to its bytes. A
 // chain of loads that each miss the cache took 50 to 160 nanoseconds a
