@@ -10,6 +10,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 // SidFunctionReader reads the installed SID function that covers a SID
@@ -97,6 +98,50 @@ func interworkArgsOffset(sids SidFunctionReader, sid string, want v1.Srv6LocalAc
 	}
 	off, _, _ := bpf.SidAuxGtp6eData(aux)
 	return off, nil
+}
+
+// dsdBehaviors maps the decapsulating actions a DSD's SID function may have
+// to the endpoint behavior the DSD signals.
+var dsdBehaviors = map[v1.Srv6LocalAction]uint16{
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4:  bgp.BehaviorEndDT4,
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6:  bgp.BehaviorEndDT6,
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46: bgp.BehaviorEndDT46,
+}
+
+// dsdEndpointBehavior returns the End.DT4 / End.DT6 / End.DT46 behavior of
+// the SID function covering a DSD's SID. An error means no such function
+// covers it: the encoder then signals End.DT4 or End.DT6 by the DSD's
+// address family.
+func dsdEndpointBehavior(sids SidFunctionReader, sid string) (uint16, error) {
+	entry, err := sids.GetSidFunction(sid)
+	if err != nil {
+		return 0, fmt.Errorf("no SID function covers the SID: %w", err)
+	}
+	action := v1.Srv6LocalAction(entry.Action)
+	behavior, ok := dsdBehaviors[action]
+	if !ok {
+		return 0, fmt.Errorf("SID function covering the SID is %s, not End.DT4, End.DT6 or End.DT46", action)
+	}
+	return behavior, nil
+}
+
+// fillMUPSIDAttrs gives mr the SID Structure (fillMUPSIDStructure) and, for a
+// DSD, the endpoint behavior it is advertised with: that of the SID function
+// covering its SID, or none (the address family's End.DT4 / End.DT6) when no
+// End.DT* function covers it or the server reads no SID functions.
+func fillMUPSIDAttrs(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.MUPRoute {
+	mr.SIDStructure = fillMUPSIDStructure(mr, locators, layout)
+	if mr.Type != bgp.MUPRouteTypeDSD || mr.SRv6SID == "" || mr.EndpointBehavior != 0 || layout.sids == nil {
+		return mr
+	}
+	behavior, err := dsdEndpointBehavior(layout.sids, mr.SRv6SID)
+	if err != nil {
+		layout.logger.Warn("DSD signals the End.DT* behavior of its address family",
+			zap.String("sid", mr.SRv6SID), zap.String("address", mr.Address), zap.Error(err))
+		return mr
+	}
+	mr.EndpointBehavior = behavior
+	return mr
 }
 
 // formatSIDStructure renders a structure as LBL/LNL/FL/AL for the log.

@@ -106,7 +106,8 @@ func teidToAddr(teid uint32) netip.Addr {
 // The behavior identifies the SRv6 endpoint function the receiver should
 // associate with the SID: ISD carries the GW's interwork-segment behavior
 // (`ENDM_GTP4E` for IPv4 underlay, `ENDM_GTP6E` for IPv6), DSD carries the
-// PE's decap behavior (`END_DT4` / `END_DT6`). On receive Vinbero keeps the
+// PE's decap behavior (`END_DT4` / `END_DT6` / `END_DT46`, the one of the SID
+// function in MUPRoute.EndpointBehavior). On receive Vinbero keeps the
 // field with the SID (MUPRoute.EndpointBehavior), and other MUP-aware
 // implementations key off it to choose an install path,
 // so reporting `END_DT4` for an ISD prevents the PE-side downlink H.Encaps
@@ -218,11 +219,15 @@ func encodeMUPDSDPath(r bgp.MUPRoute) (*apiutil.Path, error) {
 		return nil, fmt.Errorf("parse DSD address %q: %w", r.Address, err)
 	}
 	nlri := gobgppkt.NewMUPDirectSegmentDiscoveryRoute(rd, addr)
-	// DSD advertises the PE's decap SID; mirror the address family with the
-	// matching End.DT* function.
-	behavior := gobgppkt.END_DT4
-	if addr.Is6() {
-		behavior = gobgppkt.END_DT6
+	// DSD advertises the PE's decap SID with the End.DT* behavior of the SID
+	// function that executes it (EndpointBehavior). A route that does not
+	// name one mirrors the address family with End.DT4 or End.DT6.
+	behavior := gobgppkt.SRBehavior(r.EndpointBehavior)
+	if behavior == 0 {
+		behavior = gobgppkt.END_DT4
+		if addr.Is6() {
+			behavior = gobgppkt.END_DT6
+		}
 	}
 	return mupFinishPath(nlri, r, true, behavior)
 }

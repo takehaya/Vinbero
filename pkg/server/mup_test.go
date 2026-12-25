@@ -426,7 +426,9 @@ func TestMupServer_BindingWithoutMUPFamilyKeepsEmptyRTs(t *testing.T) {
 // When the SID belongs to a registered locator, MupCreate populates the
 // SRv6 SID Structure on the advertised route so the receiver can derive the
 // locator-block length. Without this a receiver defaults it to 0 and leaves
-// the DSD NEXT_HOP_UNREACHABLE through BGP NHT.
+// the DSD NEXT_HOP_UNREACHABLE through BGP NHT. A DSD's End.DT* takes no
+// argument, so its argument length is 0 whatever the locator's
+// (RFC 9252 §3.2.1.1).
 func TestMupServer_FillsSIDStructureFromLocator(t *testing.T) {
 	adv := &fakeMUPController{}
 	locMgr := locator.NewManager()
@@ -448,7 +450,7 @@ func TestMupServer_FillsSIDStructureFromLocator(t *testing.T) {
 		t.Fatalf("expected 1 DSD push, got %d", len(adv.pushedDSD))
 	}
 	got := adv.pushedDSD[0].SIDStructure
-	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 64}
+	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 0}
 	if got != want {
 		t.Errorf("SIDStructure = %+v, want %+v", got, want)
 	}
@@ -726,7 +728,8 @@ func TestMupServer_ISDStructureWithoutReaderUsesLocator(t *testing.T) {
 }
 
 // Only the ISD follows the interwork function. DSD and T1ST keep the locator
-// layout even for a SID the End.M.GTP4.E covers.
+// layout even for a SID the End.M.GTP4.E covers; the DSD's without an
+// argument, and with a warning that no End.DT* executes its SID.
 func TestMupServer_NonISDStructureStaysLocatorDerived(t *testing.T) {
 	s, adv, logs := mupLayoutServer(t, newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)))
 	mupCreate(t, s,
@@ -736,14 +739,16 @@ func TestMupServer_NonISDStructureStaysLocatorDerived(t *testing.T) {
 	if len(adv.pushedDSD) != 1 || len(adv.pushedT1ST) != 1 {
 		t.Fatalf("pushes: dsd=%d t1st=%d, want 1 each", len(adv.pushedDSD), len(adv.pushedT1ST))
 	}
-	if got := adv.pushedDSD[0].SIDStructure; got != mupGWLocatorLayout {
-		t.Errorf("DSD SIDStructure = %+v, want %+v", got, mupGWLocatorLayout)
+	dsdLayout := mupGWLocatorLayout
+	dsdLayout.ArgumentLen = 0
+	if got := adv.pushedDSD[0].SIDStructure; got != dsdLayout {
+		t.Errorf("DSD SIDStructure = %+v, want %+v", got, dsdLayout)
 	}
 	if got := adv.pushedT1ST[0].SIDStructure; got != mupGWLocatorLayout {
 		t.Errorf("T1ST SIDStructure = %+v, want %+v", got, mupGWLocatorLayout)
 	}
-	if logs.Len() != 0 {
-		t.Errorf("unexpected warnings: %v", logs.All())
+	if warns := logs.All(); len(warns) != 1 || warns[0].ContextMap()["address"] != "10.0.0.2" {
+		t.Errorf("warnings = %v, want the DSD's alone", warns)
 	}
 }
 

@@ -485,8 +485,7 @@ func (s *BgpRouteServer) mupRouteFromRecord(rec netresource.ManagedMupRoute) (bg
 	mr = adoptLegacyMupRouteTargets(rec, mr, s.vrfBindings)
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
-	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
-	return mr, nil
+	return fillMUPSIDAttrs(mr, s.locators, s.layout), nil
 }
 
 func (s *BgpRouteServer) restoreEVPN(ctx context.Context, saved *netresource.ManagedBgpRoutes) []error {

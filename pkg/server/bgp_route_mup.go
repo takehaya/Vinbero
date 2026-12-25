@@ -205,7 +205,7 @@ func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute)
 		return fmt.Errorf("MUP route %s is already managed by MupService", mupRouteID(r))
 	}
 	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
-	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
+	mr = fillMUPSIDAttrs(mr, s.locators, s.layout)
 	if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
 		return err
 	}

@@ -235,11 +235,18 @@ func (s *MupServer) appendUnrestored(rec netresource.ManagedMupRoute) {
 	s.mu.Unlock()
 }
 
+// fillMUPSIDStructure returns the SID Structure mr is advertised with: the
+// locator layout of its SID, with the function and argument of the interwork
+// function for an ISD (isdSIDStructure) and no argument for a DSD, whose
+// End.DT4 / End.DT6 / End.DT46 takes none (RFC 9252 §3.2.1.1).
 func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.SIDStructure {
 	if !mr.SIDStructure.IsZero() {
 		return mr.SIDStructure
 	}
 	st := sidStructureFromLocators(mr.SRv6SID, locators)
+	if mr.Type == bgp.MUPRouteTypeDSD {
+		st.ArgumentLen = 0
+	}
 	if mr.Type != bgp.MUPRouteTypeISD || st.IsZero() || layout.sids == nil {
 		return st
 	}
@@ -297,8 +304,7 @@ func (s *MupServer) finalizeMUPRoute(mr bgp.MUPRoute) (bgp.MUPRoute, error) {
 	if _, err := bgp.ValidateIPv6NextHop(mr.NextHop); err != nil {
 		return bgp.MUPRoute{}, fmt.Errorf("bgp.global.next_hop %v (or set --next-hop)", err)
 	}
-	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
-	return mr, nil
+	return fillMUPSIDAttrs(mr, s.locators, s.layout), nil
 }
 
 func (s *MupServer) prepareMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
