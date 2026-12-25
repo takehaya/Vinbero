@@ -3,8 +3,11 @@ package apply
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
+	"encoding/hex"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.uber.org/zap"
@@ -223,20 +226,42 @@ func (a *Applier) forgetMUPT2ST(key mupT2STKey) {
 // type, then administrator, then assigned number. An RD that does not parse
 // comes after every one that does, in the order of its text.
 func compareMUPRD(a, b string) int {
-	ia, errA := vpnid.Parse(a)
-	ib, errB := vpnid.Parse(b)
+	ra, okA := mupRDEncoding(a)
+	rb, okB := mupRDEncoding(b)
 	switch {
-	case errA == nil && errB == nil:
-		ra, rb := ia.RouteDistinguisher(), ib.RouteDistinguisher()
+	case okA && okB:
 		if c := bytes.Compare(ra[:], rb[:]); c != 0 {
 			return c
 		}
-	case errA == nil:
+	case okA:
 		return -1
-	case errB == nil:
+	case okB:
 		return 1
 	}
 	return strings.Compare(a, b)
+}
+
+// mupRDEncoding returns the 8-octet encoding of an RD as the route carries
+// it in text. An RD of a type GoBGP does not know is printed as the type in
+// decimal and the six value octets in 12 hex digits, which no known type's
+// assigned number fills (at most 10 decimal digits), so it is read as such
+// before the known forms.
+func mupRDEncoding(s string) ([8]byte, bool) {
+	var rd [8]byte
+	if typ, value, ok := strings.Cut(s, ":"); ok && len(value) == 12 {
+		t, errT := strconv.ParseUint(typ, 10, 16)
+		v, errV := hex.DecodeString(value)
+		if errT == nil && errV == nil {
+			binary.BigEndian.PutUint16(rd[:2], uint16(t))
+			copy(rd[2:], v)
+			return rd, true
+		}
+	}
+	id, err := vpnid.Parse(s)
+	if err != nil {
+		return rd, false
+	}
+	return id.RouteDistinguisher(), true
 }
 
 // compareMUPSessions is the order in which the sessions of one group are

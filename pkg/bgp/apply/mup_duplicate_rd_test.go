@@ -398,7 +398,8 @@ func TestReconcileTracked_ReportsDownlinkRemovalFailedDuringPass(t *testing.T) {
 }
 
 func TestCompareMUPRD(t *testing.T) {
-	ordered := []string{"65100:2", "65100:10", "1.2.3.4:1", "70000:1", "not-an-rd", "zz"}
+	// "3:000000000001" is how GoBGP prints an RD of unknown type 3.
+	ordered := []string{"65100:2", "65100:10", "1.2.3.4:1", "70000:1", "3:000000000001", "3:00000000000a", "not-an-rd", "zz"}
 	for i := range ordered {
 		for j := range ordered {
 			got := compareMUPRD(ordered[i], ordered[j])
