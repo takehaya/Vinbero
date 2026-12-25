@@ -1029,14 +1029,12 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 	// it as the argument width of the advertised behavior, and End.DT4 /
 	// End.DT6 use none -- the locator's argument space is layout, not
 	// behavior. A uSID locator thus advertises 32/16/16/0, which is how the
-	// peer recognizes a NEXT-C-SID service SID.
-	if loc, ok := e.locators.Get(st.binding.DefaultLocator); ok {
-		r.SIDStructure = bgp.SIDStructure{
-			LocatorBlockLen: loc.BlockLen,
-			LocatorNodeLen:  loc.NodeLen,
-			FunctionLen:     loc.FunctionLen,
-		}
-		if loc.Behavior == locator.BehaviorReplaceCSID {
+	// peer recognizes a NEXT-C-SID service SID. The locator is the one the
+	// SIDs were cut from, so a locator registered again under the name with
+	// another layout does not describe them until the VRF is bound again.
+	if src, ok := e.l3SourceOf(st); ok {
+		r.SIDStructure = src.structure
+		if src.behavior == locator.BehaviorReplaceCSID {
 			if addr.Is4() {
 				r.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
 			} else {

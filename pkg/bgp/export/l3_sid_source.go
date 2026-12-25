@@ -20,6 +20,20 @@ func sourceOf(loc locator.Locator) sidSource {
 	return sidSource{prefix: loc.Prefix.Masked(), behavior: loc.Behavior, structure: locatorEVPNStructure(loc)}
 }
 
+// l3SourceOf returns the locator st's SIDs were cut from, for the SID
+// Structure and behavior of what names them: the one recorded at the mint,
+// or, for a state that has none, the locator registered now under the
+// binding's default_locator.
+func (e *Exporter) l3SourceOf(st *vrfState) (sidSource, bool) {
+	if st.source.prefix.IsValid() {
+		return st.source, true
+	}
+	if loc, ok := e.locators.Get(st.binding.DefaultLocator); ok {
+		return sourceOf(loc), true
+	}
+	return sidSource{}, false
+}
+
 // l3LocatorMovedLocked reports whether the locator named name is
 // registered with another prefix or layout than st's SIDs were cut from.
 // The caller holds e.mu.

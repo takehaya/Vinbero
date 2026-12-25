@@ -244,13 +244,8 @@ func (e *Exporter) buildL3IRBInfoLocked(st *vrfState, l3RTs []string) L3IRBExpor
 	}
 	var structure bgp.SIDStructure
 	var locBehavior locator.Behavior
-	if loc, ok := e.locators.Get(st.binding.DefaultLocator); ok {
-		structure = bgp.SIDStructure{
-			LocatorBlockLen: loc.BlockLen,
-			LocatorNodeLen:  loc.NodeLen,
-			FunctionLen:     loc.FunctionLen,
-		}
-		locBehavior = loc.Behavior
+	if src, ok := e.l3SourceOf(st); ok {
+		structure, locBehavior = src.structure, src.behavior
 	}
 	ready := len(l3RTs) > 0 && (st.v4SID.IsValid() || st.v6SID.IsValid() || st.dt46SID.IsValid())
 	return L3IRBExportInfo{
