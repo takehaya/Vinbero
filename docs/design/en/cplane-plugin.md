@@ -1537,7 +1537,7 @@ sent. Without this, a withdraw that arrived later would delete another producer'
 and the deleted side would stay convinced it is still advertising.
 
 Duplicate advertises are refused too. There is only one path per NLRI, so overwriting would
-discard the UUID of the producer that sent first; when the later sender withdraws, the route
+discard the record of the path the first sender advertised; when the later sender withdraws, the route
 itself disappears, while the first sender, convinced it is still advertising, does not put it
 back. The first sender keeps it, and the refused side is given the reason.
 
