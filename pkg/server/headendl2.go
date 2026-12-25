@@ -378,6 +378,9 @@ func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uin
 	if err != nil {
 		return nil, err
 	}
+	if limit := bpf.MaxHeadendSegments(uint32(m)); encaps && int(numSegments) > limit {
+		return nil, fmt.Errorf("mode %s takes at most %d segments, got %d", modeName(v1.Srv6HeadendBehavior(m)), limit, numSegments)
+	}
 	return &bpf.HeadendEntry{
 		Mode:        m,
 		NumSegments: numSegments,

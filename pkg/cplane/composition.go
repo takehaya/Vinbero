@@ -52,8 +52,8 @@ func outputAddress(raw string) (netip.Addr, error) {
 }
 func outputEntry(segments []string, source string, mode uint8) (bpf.HeadendEntry, error) {
 	var e bpf.HeadendEntry
-	if len(segments) == 0 || len(segments) > bpf.MaxSegments {
-		return e, fmt.Errorf("invalid segment count")
+	if len(segments) == 0 || len(segments) > bpf.MaxHeadendSegments(uint32(mode)) {
+		return e, fmt.Errorf("invalid segment count: %d, mode %d takes 1 to %d", len(segments), mode, bpf.MaxHeadendSegments(uint32(mode)))
 	}
 	src, err := outputAddress(source)
 	if err != nil {
