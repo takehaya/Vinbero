@@ -45,8 +45,8 @@ var redirectTCSweepInterval = time.Minute
 
 // redirectTargets keeps redirect_tc_dev_map: words mirrors the map, and only
 // a word that changes is written. nil words is a map not written yet, which
-// the first full set writes whole (with pinned maps it may hold an earlier
-// process's set).
+// the first full set writes whole. The map is not pinned: every start
+// begins with it empty.
 type redirectTargets struct {
 	logger *zap.Logger
 	set    func(word uint32, bits uint64) error
@@ -186,9 +186,12 @@ func (v *Vinbero) WatchRedirectTargets() error {
 		// The loop looks the family up again.
 		v.logger.Warn("redirect targets: look up the netdev family", zap.Error(err))
 	default:
-		// The set is there before the start goes on to put this
-		// process's programs on the devices; the loop reads it again
-		// once subscribed.
+		// The set is there when WatchRedirectTargets returns; the loop
+		// reads it again once subscribed. vinberod starts the watch
+		// after it attached the devices, so until then the set is empty
+		// and redirects go through XDP as without it: generic XDP sends
+		// them, native XDP drops those to devices that take no XDP
+		// redirect.
 		if err := w.sweep(); err != nil {
 			v.logger.Warn("redirect targets: read the devices", zap.Error(err))
 		}

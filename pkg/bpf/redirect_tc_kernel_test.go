@@ -339,6 +339,18 @@ func TestRedirectToDeviceWithoutXDPXmitLive(t *testing.T) {
 				binary.BigEndian.Uint16(got[14:16])&0xfff != rhVlan:
 				t.Errorf("End.DT4 out of the VLAN device: % x", got[:27])
 			}
+			// An inner frame with a tag of its own keeps it under the VLAN
+			// device's tag: the VLAN device writes its tag into
+			// skb->vlan_tci, so the frame's tag has to be in the packet.
+			inner = rhInnerFrame(0xb9)
+			own := append(append(append([]byte{}, inner[:12]...), 0x81, 0x00, 0, 200), inner[12:]...)
+			l.send(t, rhSIDVlan, 143, own)
+			want := append(append(append([]byte{}, own[:12]...), 0x81, 0x00, 0, rhVlan), own[12:]...)
+			got = rhRecv(t, l.vlanFd, func(f []byte) bool { return len(f) > 0 && f[len(f)-1] == 0xb9 })
+			if !bytes.Equal(got, want) {
+				t.Errorf("End.DX2 to the VLAN device of a frame tagged 200: got % x, want % x; %s", got, want, stats())
+			}
+
 			// An inner frame with three tags of its own keeps them all.
 			inner = rhInnerFrame(0xb8)
 			var tags []byte
@@ -388,8 +400,8 @@ func TestRedirectToDeviceWithoutXDPXmitLive(t *testing.T) {
 			}
 
 			for _, c := range []string{"REDIRECT_TC_HANDED", "REDIRECT_TC_TX"} {
-				if n := l.e.stat(c); n != 6 {
-					t.Errorf("%s = %d, want 6; %s", c, n, stats())
+				if n := l.e.stat(c); n != 7 {
+					t.Errorf("%s = %d, want 7; %s", c, n, stats())
 				}
 			}
 		})
