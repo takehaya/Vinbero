@@ -1,6 +1,7 @@
 package headend
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"slices"
 	"testing"
@@ -171,5 +172,107 @@ func TestPackSegments_UnsplittableNextCSIDEmitsVerbatim(t *testing.T) {
 	bad = append(bad, SegmentSpec{SID: netip.MustParseAddr("::ffff:10.0.0.1"), Structure: f3216Node, Behavior: behaviorEndNextCSID})
 	if _, err := PackSegments(bad, PackOptions{}); err == nil {
 		t.Fatal("PackSegments accepted a 4-in-6 segment inside a NEXT-C-SID run")
+	}
+}
+
+var tailBlock = [6]byte{0xfd, 0x00, 0xaa, 0xbb, 0x00, 0x01}
+
+// 48/16/16/48, valid for compression (RFC 9800 Section 6.1).
+var tailStruct = bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 48}
+
+func tailSID(block [6]byte, csid uint32, arg byte) netip.Addr {
+	var raw [16]byte
+	copy(raw[:6], block[:])
+	binary.BigEndian.PutUint32(raw[6:10], csid)
+	raw[15] = arg
+	return netip.AddrFrom16(raw)
+}
+
+func tailReplace(csid uint32) SegmentSpec {
+	return SegmentSpec{SID: tailSID(tailBlock, csid, 0), Structure: tailStruct, Behavior: bgp.BehaviorEndReplaceCSID}
+}
+
+// A SID without the REPLACE-CSID flavor right after a REPLACE-C-SID run is
+// packed as the run's last C-SID (RFC 9800 Section 6.2 S06-S14, Section 4.2)
+// instead of after an all-zero container that only Vinbero reads.
+func TestPackSegments_ReplaceRunEndsWithPlainSID(t *testing.T) {
+	plainEnd := SegmentSpec{SID: tailSID(tailBlock, 0x22220001, 0), Structure: tailStruct, Behavior: behaviorEnd}
+	cases := []struct {
+		name string
+		segs []SegmentSpec
+		want []netip.Addr
+	}{
+		{
+			name: "X then a plain End of the same block and structure",
+			segs: []SegmentSpec{tailReplace(0x11110001), plainEnd},
+			want: []netip.Addr{tailSID(tailBlock, 0x11110001, 0), container32(0, 0, 0, 0x22220001)},
+		},
+		{
+			name: "X, Y then a plain End shares the container",
+			segs: []SegmentSpec{tailReplace(0x11110001), tailReplace(0x11110002), plainEnd},
+			want: []netip.Addr{tailSID(tailBlock, 0x11110001, 0), container32(0, 0, 0x22220001, 0x11110002)},
+		},
+		{
+			name: "a full container then a plain End opens the next one",
+			segs: []SegmentSpec{tailReplace(0x11110001), tailReplace(0x11110002), tailReplace(0x11110003),
+				tailReplace(0x11110004), tailReplace(0x11110005), plainEnd},
+			want: []netip.Addr{
+				tailSID(tailBlock, 0x11110001, 0),
+				container32(0x11110005, 0x11110004, 0x11110003, 0x11110002),
+				container32(0, 0, 0, 0x22220001),
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, transport := range []bool{false, true} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := PackSegments(tc.segs, PackOptions{ForSRPolicyTransport: transport})
+				if err != nil {
+					t.Fatalf("PackSegments: %v", err)
+				}
+				if !slices.Equal(got.Segments, tc.want) {
+					t.Fatalf("transport=%v: got %v, want %v", transport, got.Segments, tc.want)
+				}
+				if wantReduced := len(tc.want) < len(tc.segs); got.Reduced != wantReduced {
+					t.Errorf("Reduced = %v, want %v", got.Reduced, wantReduced)
+				}
+			})
+		}
+	}
+
+	// A following SID that ComCheck or Section 6.1 refuses is not packed, and
+	// the run still ends with the all-zero container.
+	x := tailReplace(0x11110001)
+	zeroTerm := func(next SegmentSpec) []netip.Addr {
+		return []netip.Addr{x.SID, netip.IPv6Unspecified(), next.SID}
+	}
+	refused := []struct {
+		name string
+		next SegmentSpec
+		head SegmentSpec
+	}{
+		{"another block", SegmentSpec{SID: tailSID([6]byte{0xfd, 0, 0xaa, 0xbb, 0, 2}, 0x22220001, 0), Structure: tailStruct, Behavior: behaviorEnd}, x},
+		{"another structure", SegmentSpec{SID: plainEnd.SID, Structure: bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 32, ArgumentLen: 48}, Behavior: behaviorEnd}, x},
+		{"a non-zero argument", SegmentSpec{SID: tailSID(tailBlock, 0x22220001, 0x10), Structure: tailStruct, Behavior: behaviorEnd}, x},
+		{"no structure", SegmentSpec{SID: plainEnd.SID, Behavior: behaviorEnd}, x},
+		{"unset behavior", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct}, x},
+		{"opaque behavior", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct, Behavior: 0xFFFF}, x},
+		{"a NEXT-CSID flavor", SegmentSpec{SID: plainEnd.SID, Structure: tailStruct, Behavior: behaviorEndNextCSID}, x},
+		{
+			"a structure without the Section 6.1 argument length",
+			SegmentSpec{SID: plainEnd.SID, Structure: bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}, Behavior: behaviorEnd},
+			SegmentSpec{SID: x.SID, Structure: bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}, Behavior: bgp.BehaviorEndReplaceCSID},
+		},
+	}
+	for _, tc := range refused {
+		t.Run("not packed: "+tc.name, func(t *testing.T) {
+			got, err := PackSegments([]SegmentSpec{tc.head, tc.next}, PackOptions{})
+			if err != nil {
+				t.Fatalf("PackSegments: %v", err)
+			}
+			if want := zeroTerm(tc.next); !slices.Equal(got.Segments, want) {
+				t.Fatalf("got %v, want %v", got.Segments, want)
+			}
+		})
 	}
 }

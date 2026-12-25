@@ -24,9 +24,9 @@ type PackOptions struct {
 	// ForSRPolicyTransport indicates that a 128-bit service SID will be
 	// composed after the packed output in the XDP headend. A trailing
 	// REPLACE-C-SID run ending at idx == 0 (R == 1 or (R-1)%K == 0) then gets
-	// an explicit all-zero terminator container (::) so the final REPLACE
-	// endpoint reloads the following 128-bit service SID, and a zero
-	// MaxSegments defaults to bpf.MaxSegments - 1.
+	// an all-zero terminator container (::) so the final REPLACE endpoint
+	// reloads the following 128-bit service SID (a Vinbero extension, see
+	// PackSegments), and a zero MaxSegments defaults to bpf.MaxSegments - 1.
 	ForSRPolicyTransport bool
 	// MaxSegments caps the packed segment count. Values <= 0 default to
 	// bpf.MaxSegments (or bpf.MaxSegments - 1 when ForSRPolicyTransport is set).
@@ -56,9 +56,16 @@ type PackedSegments struct {
 //     function) emits verbatim.
 //   - Consecutive REPLACE-C-SID SIDs sharing (block, LBL, LNL+FL) emit the
 //     first SID verbatim and pack subsequent C-SIDs from position K-1 downward
-//     to position 0; when another 128-bit SID follows and the run ends at
-//     idx == 0 (R == 1 or (R-1)%K == 0), an explicit all-zero terminator
-//     container (::) is appended.
+//     to position 0. A SID without the flavor that follows the run is packed
+//     as its last C-SID when it shares the first SID's block and structure,
+//     the structure is valid for compression (Section 6.1) and its argument
+//     is zero (ComCheck of Section 6.2).
+//   - When a REPLACE-C-SID run ends with a REPLACE-C-SID SID at idx == 0
+//     (R == 1 or (R-1)%K == 0) and another 128-bit SID follows, RFC 9800 has
+//     no encoding (Section 6.4 rule 2) and the list as it is cannot be
+//     processed either. An all-zero container (::) is then appended, which
+//     Vinbero's REPLACE-C-SID endpoints read as "load the next full SID";
+//     an endpoint of another implementation does not.
 func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) {
 	if len(segs) == 0 {
 		return PackedSegments{}, errors.New("segment list must not be empty")
@@ -286,6 +293,42 @@ func sameReplaceCSIDRun(spec SegmentSpec, blockBytes, csidBytes int, block []byt
 	return bytes.Equal(raw[:blockBytes], block)
 }
 
+// replaceRunTail reports whether spec, the SID right after a REPLACE-C-SID
+// run started by first, ends the run as its last C-SID (RFC 9800 Section
+// 6.2, S06-S14, and Section 4.2: the last C-SID need not have the flavor).
+// It must be a classic SID with a behavior the source knows, share first's
+// block and structure, have a structure valid for compression (Section 6.1,
+// so its node matches it with any argument) and a zero argument. A
+// NEXT-C-SID SID is left out: the index the endpoint writes into the
+// argument would read as further uSIDs.
+func replaceRunTail(first, spec SegmentSpec, blockBytes, csidBytes int) ([16]byte, bool) {
+	var raw [16]byte
+	switch spec.Behavior {
+	case 0, behaviorRFC8754SID, behaviorOpaque:
+		return raw, false
+	}
+	if bgp.IsNextCSIDBehavior(spec.Behavior) || packClass(spec) != bgp.SIDClassClassic ||
+		spec.Structure != first.Structure ||
+		!first.Structure.ValidForCompression() || validatePackSID(0, spec.SID) != nil {
+		return raw, false
+	}
+	raw = spec.SID.As16()
+	firstRaw := first.SID.As16()
+	if !bytes.Equal(raw[:blockBytes], firstRaw[:blockBytes]) ||
+		allZeroBytes(raw[blockBytes:blockBytes+csidBytes]) ||
+		!allZeroBytes(raw[blockBytes+csidBytes:]) {
+		return raw, false
+	}
+	return raw, true
+}
+
+// RFC 8986 Section 10.2 endpoint behavior codepoints that name no SRv6
+// endpoint behavior the source can reason about.
+const (
+	behaviorRFC8754SID uint16 = 0x7FFF // the SID defined in RFC 8754
+	behaviorOpaque     uint16 = 0xFFFF
+)
+
 func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, out *[]netip.Addr) (int, bool, error) {
 	blockBytes, csidBytes, firstRaw, err := validateReplaceCSIDSpec(start, segs[start])
 	if err != nil {
@@ -297,12 +340,7 @@ func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool
 
 	var container [16]byte
 	pos := k - 1
-	end := start + 1
-	for end < len(segs) && sameReplaceCSIDRun(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes]) {
-		_, _, raw, err := validateReplaceCSIDSpec(end, segs[end])
-		if err != nil {
-			return end, false, err
-		}
+	put := func(raw [16]byte) {
 		copy(container[pos*csidBytes:(pos+1)*csidBytes], raw[blockBytes:blockBytes+csidBytes])
 		pos--
 		if pos < 0 {
@@ -310,16 +348,32 @@ func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool
 			container = [16]byte{}
 			pos = k - 1
 		}
+	}
+	end := start + 1
+	for end < len(segs) && sameReplaceCSIDRun(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes]) {
+		_, _, raw, err := validateReplaceCSIDSpec(end, segs[end])
+		if err != nil {
+			return end, false, err
+		}
+		put(raw)
 		end++
+	}
+	runLen := end - start
+	endsWithTail := false
+	if end < len(segs) {
+		if raw, ok := replaceRunTail(segs[start], segs[end], blockBytes, csidBytes); ok {
+			put(raw)
+			end++
+			endsWithTail = true
+		}
 	}
 	if pos < k-1 {
 		*out = append(*out, netip.AddrFrom16(container))
 	}
-	runLen := end - start
 	hasFollowingSID := end < len(segs) || forSRPolicyTransport
-	if hasFollowingSID && (runLen == 1 || (runLen-1)%k == 0) {
+	if !endsWithTail && hasFollowingSID && (runLen == 1 || (runLen-1)%k == 0) {
 		*out = append(*out, netip.IPv6Unspecified())
 	}
 	emitted := len(*out) - startOut
-	return end, emitted < runLen, nil
+	return end, emitted < end-start, nil
 }
