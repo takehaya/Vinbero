@@ -5070,30 +5070,6 @@ func (m *MapOperations) resolvePluginMap(mapType string) (*ebpf.Map, uint32, uin
 	}
 }
 
-// BdPeerEsiKey identifies a (BD, src_addr) pair for the caller-side
-// ESI lookup table returned by ListBdPeerEsi.
-type BdPeerEsiKey struct {
-	BdId    uint16
-	SrcAddr [IPv6AddrLen]uint8
-}
-
-// ListBdPeerEsi returns a per-peer ESI table built from bd_peer_reverse_map.
-func (m *MapOperations) ListBdPeerEsi() (map[BdPeerEsiKey][ESILen]byte, error) {
-	result := make(map[BdPeerEsiKey][ESILen]byte)
-	var key BdPeerReverseKey
-	var val BdPeerReverseVal
-	iter := m.objs.BdPeerReverseMap.Iterate()
-	for iter.Next(&key, &val) {
-		k := BdPeerEsiKey{BdId: key.BdId}
-		copy(k.SrcAddr[:], key.SrcAddr[:])
-		result[k] = val.Esi
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate bd_peer_reverse_map: %w", err)
-	}
-	return result, nil
-}
-
 // ===== Ethernet Segment (ESI) Map Operations =====
 
 // EsiConfig is the user-facing description of an Ethernet Segment. NewEsiEntry

@@ -139,11 +139,15 @@ func (s *BdPeerServer) BdPeerList(
 		Peers: make([]*v1.BdPeer, 0, len(entries)),
 	}
 
-	esiByPeer, err := s.mapOps.ListBdPeerEsi()
+	// The ESI is kept per slot: the reverse entry of a source holds the
+	// ESI of the peer written last with it, and a BGP peer's is keyed on
+	// the remote PE, not on the peer's own source.
+	exts, err := s.mapOps.ListBdPeerL2Ext()
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 
+	var noESI [bpf.ESILen]byte
 	for key, entry := range entries {
 		if req.Msg.BdId != 0 && uint32(key.BdId) != req.Msg.BdId {
 			continue
@@ -154,8 +158,8 @@ func (s *BdPeerServer) BdPeerList(
 			Segments: bpf.FormatSegments(entry.Segments, entry.NumSegments),
 			Mode:     v1.Srv6HeadendBehavior(entry.Mode),
 		}
-		if esi, ok := esiByPeer[bpf.BdPeerEsiKey{BdId: key.BdId, SrcAddr: entry.SrcAddr}]; ok {
-			peer.Esi = bpf.FormatESI(esi)
+		if ext, ok := exts[key]; ok && ext.Esi != noESI {
+			peer.Esi = bpf.FormatESI(ext.Esi)
 		}
 		resp.Peers = append(resp.Peers, peer)
 	}
