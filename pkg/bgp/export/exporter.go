@@ -107,6 +107,8 @@ type vrfState struct {
 	v4SID   netip.Addr
 	v6SID   netip.Addr
 	dt46SID netip.Addr
+	// source is the locator the SIDs were cut from, for a built-in VRF.
+	source sidSource
 	prefixExport
 	evpnRT5Advertised map[bgp.EVPNIPPrefixKey]struct{}
 	// prefixRefs counts active advertisements per normalized prefix across
@@ -439,6 +441,11 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return table, nil
 	}
 
+	// Read before the SIDs are cut, so a locator registered again meanwhile
+	// makes the next bind mint them again rather than keep them.
+	if loc, ok := e.locators.Get(b.DefaultLocator); ok {
+		st.source = sourceOf(loc)
+	}
 	ref := bindingVRF(b)
 	v4SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT4)
 	if err != nil {
@@ -768,8 +775,9 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 // same VPNv4/VPNv6 advertisements and SIDs as the current state, so AddVRF
 // can skip a needless flap. It compares the binding fields that shape
 // origination first (RD, export RTs, default locator, MaxPrefixes,
-// redistribute set, endpoint behavior) and only resolves the device when
-// those match -- the
+// redistribute set, endpoint behavior), and that the SIDs are still of the
+// default locator as it is registered now (l3SIDsCurrentLocked), and only
+// resolves the device when those match -- the
 // remaining trigger is a VRF netdev recreated under the same name with a
 // new ifindex/table. A transient resolve failure on an otherwise-unchanged
 // binding is treated as unchanged so a momentary netlink error does not
@@ -781,8 +789,9 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 	b = b.Normalize()
 	e.mu.Lock()
 	st, ok := e.vrfs[b.VRFName]
+	sidsCurrent := ok && (b.EndpointBehavior != 0 || e.l3SIDsCurrentLocked(st, b.DefaultLocator))
 	e.mu.Unlock()
-	if !ok || st.irbOnly {
+	if !ok || st.irbOnly || !sidsCurrent {
 		return false
 	}
 	// The SIDs name the VRF object (VRFID). VRFSaved is not compared: a SID

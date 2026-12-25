@@ -109,13 +109,13 @@ func (e *Exporter) reuseExistingIRBL3SIDsLocked(
 	}
 	curLoc, curIfindex, curTable, curVRFID := st.binding.DefaultLocator, st.ifindex, st.table, st.binding.VRFID
 	curUseDT46 := st.binding.EVPNRT5.UseDT46
+	sidsCurrent := e.l3SIDsCurrentLocked(st, curLoc)
 	e.mu.Unlock()
 
 	// When the L3 VRF binding omits default_locator, keep the existing irbOnly
-	// locator (as long as it still exists) instead of thrashing between EVIs
-	// that declare different default locators.
-	_, curLocExists := e.locators.Get(curLoc)
-	locMatches := curLocExists && (explicitLoc == "" || curLoc == explicitLoc)
+	// locator (as long as its SIDs are still its own) instead of thrashing
+	// between EVIs that declare different default locators.
+	locMatches := sidsCurrent && (explicitLoc == "" || curLoc == explicitLoc)
 	ifindex, table, err := e.resolver.Resolve(l3VRFName)
 	if err == nil && locMatches && curIfindex == ifindex && curTable == table &&
 		curVRFID == b.VRFID && curUseDT46 == b.EVPNRT5.UseDT46 {
@@ -154,6 +154,10 @@ func (e *Exporter) mintIRBL3SIDsLocked(
 		return e.buildL3IRBInfoLocked(st, l3RTs), nil
 	}
 
+	var source sidSource
+	if loc, ok := e.locators.Get(locName); ok {
+		source = sourceOf(loc)
+	}
 	ref := bindingVRF(b)
 	v4SID, err := e.installEndpointSID(ref, locName, ifindex, endpointActionDT4)
 	if err != nil {
@@ -177,6 +181,7 @@ func (e *Exporter) mintIRBL3SIDsLocked(
 	storedBinding := b
 	storedBinding.DefaultLocator = locName
 	st := &vrfState{
+		source:       source,
 		binding:      storedBinding,
 		table:        table,
 		ifindex:      ifindex,
@@ -251,6 +256,8 @@ func (e *Exporter) keepIRBOnlyOnEmptyRedistribute(b vrfbgp.Binding) bool {
 	if b.DefaultLocator != "" && b.DefaultLocator != st.binding.DefaultLocator {
 		return false
 	}
+	// SIDs a moved locator no longer holds are kept here too: the IRB sync
+	// that follows the bind mints them again from that locator.
 	if len(resolveIRBL3ExportRTs(b)) == 0 {
 		return false
 	}
@@ -272,7 +279,8 @@ func (e *Exporter) tryPromoteIRBOnly(b vrfbgp.Binding) (bool, error) {
 		e.mu.Unlock()
 		return false, nil
 	}
-	if b.EndpointBehavior != 0 || b.DefaultLocator != st.binding.DefaultLocator || b.VRFID != st.binding.VRFID {
+	if b.EndpointBehavior != 0 || b.DefaultLocator != st.binding.DefaultLocator || b.VRFID != st.binding.VRFID ||
+		!e.l3SIDsCurrentLocked(st, b.DefaultLocator) {
 		e.mu.Unlock()
 		return false, nil
 	}
