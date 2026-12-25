@@ -286,6 +286,14 @@ type plugin struct {
 	// asynchronous replay before its goroutine sets snapshotting.
 	// Guarded by Manager.mu.
 	pendingSnapshots int
+	// replaysUnbegun counts the replays launched or running whose start
+	// the worker has not handled yet. Each such replay begins after
+	// whatever asked for it, which is all an input recovery needs, so the
+	// replay a recovery asks for waits until none is left
+	// (repayInputRecoveryLocked): beginInputReplay then drops the request,
+	// or keeps it when the replay cannot publish.
+	// Guarded by Manager.mu.
+	replaysUnbegun int
 	// A failed source read reserves one delayed retry. Live events cannot
 	// bypass this deadline, and stopping the worker cancels the wait.
 	snapshotRetryAt time.Time
@@ -1730,6 +1738,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 				ops.beginInputReplay()
 				// A replay that began during a cleanup asked for another.
 				m.mu.Lock()
+				m.replayBegunLocked(p)
 				m.armInputRecoveryLocked(p)
 				m.mu.Unlock()
 			}
@@ -2091,13 +2100,14 @@ func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 // goroutine. The caller holds m.mu, so stats cannot observe an idle gap.
 func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 	p.pendingSnapshots++
+	p.replaysUnbegun++
 	go func() {
 		defer func() {
 			m.mu.Lock()
 			p.pendingSnapshots--
 			m.mu.Unlock()
 		}()
-		m.snapshot(p)
+		m.runSnapshot(p)
 		if after != nil {
 			after()
 		}
@@ -2105,12 +2115,27 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 }
 
 // repayInputRecoveryLocked transfers completed cleanup's replay request to
-// pending delivery atomically with stats. The caller holds m.mu.
+// pending delivery atomically with stats. While a replay launched before
+// has not begun, or a drop owes one that is about to be launched, the
+// request stays: that replay begins after the request was made, and
+// another launched now would leave it unpublished (snapshot owes the
+// next). Every loss owes its replay before it makes the request. The
+// caller holds m.mu.
 func (m *Manager) repayInputRecoveryLocked(p *plugin) {
-	if m.plugins[p.name] != p || p.isDead() || !p.ops.takeInputRecoveryReplay() {
+	if m.plugins[p.name] != p || p.isDead() || p.replaysUnbegun > 0 || p.worker.owesReplay() || !p.ops.takeInputRecoveryReplay() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
+}
+
+// replayBegunLocked records that the worker handled a replay's start, or
+// that a replay ended without one. A recovery request it held back is
+// taken now if it still stands. The caller holds m.mu.
+func (m *Manager) replayBegunLocked(p *plugin) {
+	if p.replaysUnbegun > 0 {
+		p.replaysUnbegun--
+	}
+	m.repayInputRecoveryLocked(p)
 }
 
 // repaySnapshotDebt transfers debt to pending work under the same lock used
@@ -2142,7 +2167,18 @@ const (
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
 	m.mu.Lock()
+	p.replaysUnbegun++
+	m.mu.Unlock()
+	m.runSnapshot(p)
+}
+
+// runSnapshot is snapshot for a replay counted in replaysUnbegun: the
+// worker's handling of its start ends the count, or runSnapshot does when
+// it queues none.
+func (m *Manager) runSnapshot(p *plugin) {
+	m.mu.Lock()
 	if current := m.plugins[p.name]; current != p || p.ops.generation() != genHolds {
+		m.replayBegunLocked(p)
 		m.mu.Unlock()
 		return
 	}
@@ -2150,6 +2186,7 @@ func (m *Manager) snapshot(p *plugin) {
 		// One is already running. Ask for another afterwards while holding
 		// m.mu so the finishing snapshot's repaySnapshotDebt cannot miss it.
 		p.worker.owe()
+		m.replayBegunLocked(p)
 		m.mu.Unlock()
 		return
 	}
@@ -2157,6 +2194,7 @@ func (m *Manager) snapshot(p *plugin) {
 	for {
 		if m.plugins[p.name] != p || p.isDead() {
 			p.snapshotting = false
+			m.replayBegunLocked(p)
 			m.mu.Unlock()
 			return
 		}
@@ -2172,6 +2210,7 @@ func (m *Manager) snapshot(p *plugin) {
 			timer.Stop()
 			m.mu.Lock()
 			p.snapshotting = false
+			m.replayBegunLocked(p)
 			m.mu.Unlock()
 			return
 		}
@@ -2209,13 +2248,20 @@ func (m *Manager) snapshot(p *plugin) {
 		// the plugin's view stays incomplete and that is worth knowing.
 		m.logger.Warn("cannot rebuild a plugin's view: the event source serves no snapshot",
 			zap.String("plugin", p.name))
+		m.mu.Lock()
+		m.replayBegunLocked(p)
+		m.mu.Unlock()
 		return
 	}
 	// The reset goes first. What follows is the whole of the source, so
 	// anything the plugin still holds from before is either restated here
 	// or was withdrawn while it was not listening -- and a replay cannot
 	// tell it about the second kind.
-	p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP))
+	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		m.mu.Lock()
+		m.replayBegunLocked(p)
+		m.mu.Unlock()
+	}
 	batcher := newSnapshotBatcher(p.worker)
 	err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {
 		batcher.add(m.routeBatch(ev))
@@ -2306,7 +2352,13 @@ func (m *Manager) snapshotFor(name string) error {
 	if m.snapshots == nil {
 		return fmt.Errorf("cplane: the event source serves no snapshot")
 	}
+	m.mu.Lock()
+	p.replaysUnbegun++
+	m.mu.Unlock()
 	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		m.mu.Lock()
+		m.replayBegunLocked(p)
+		m.mu.Unlock()
 		return fmt.Errorf("cplane: plugin %q stopped during replay submission", name)
 	}
 	stopped := false
@@ -2486,8 +2538,8 @@ func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 // are due are removed.
 func (m *Manager) sweepSources(p *plugin) time.Duration {
 	if p.input.sources.report() {
-		p.ops.noteStrictInputLoss()
 		p.worker.owe()
+		p.ops.noteStrictInputLoss()
 		m.repaySnapshotDebt(p)
 	}
 	next := p.ops.sweepCondemned(false, false)
@@ -2600,12 +2652,12 @@ func (m *Manager) replacedUnhandled(p *plugin) {
 	if hook != nil {
 		hook(current)
 	}
+	current.worker.owe()
 	current.ops.noteStrictInputLoss()
 	if m.replaced(current) {
 		m.replacedUnhandled(current)
 		return
 	}
-	current.worker.owe()
 	m.repaySnapshotDebt(current)
 }
 
