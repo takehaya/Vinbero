@@ -296,7 +296,7 @@ func (m *MapOperations) UpdateBdPeersOwned(bdID uint16, updates []BdPeerUpdate, 
 func (m *MapOperations) CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) (uint16, error) {
 	defer m.notifyBdPeerFreed()
 	defer m.resyncBumIn(bdID, PeerRangeFor(entry))
-	m.bdPeerLifecycle.Lock()
+	m.lockBdPeerForFreeIndex(bdID, PeerRangeFor(entry))
 	defer m.bdPeerLifecycle.Unlock()
 	return m.createBdPeerAtFreeIndexLocked(bdID, entry, esi, remoteSrc, writeReverse, owner)
 }
@@ -314,7 +314,7 @@ func (m *MapOperations) CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *Headend
 func (m *MapOperations) CreateOperatorBdPeer(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte) (index uint16, created bool, err error) {
 	defer m.notifyBdPeerFreed()
 	defer m.resyncBumIn(bdID, PeerRangeFor(entry))
-	m.bdPeerLifecycle.Lock()
+	m.lockBdPeerForFreeIndex(bdID, PeerRangeFor(entry))
 	defer m.bdPeerLifecycle.Unlock()
 	if entry == nil {
 		return 0, false, errors.New("nil BD peer entry")

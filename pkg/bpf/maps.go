@@ -311,10 +311,18 @@ type MapOperations struct {
 	bdPeerStarved map[bdPeerRangeKey]struct{}
 	bdPeerFreed   atomic.Bool
 	onBdPeerFreed atomic.Pointer[func()]
+	// learnedOwed holds the bd_peer slots the operator's deletes freed
+	// whose learned remote MACs no walk has removed yet (oweLearned,
+	// DeleteLearnedRemoteFdbBehind). Guarded by learnedOwedMu, which is
+	// taken after bdPeerLifecycle and never held across a walk.
+	learnedOwedMu    sync.Mutex
+	learnedOwed      map[BdPeerKey]uint64 // the generation each slot was owed with
+	learnedOwedGen   uint64
+	onLearnedRemoved atomic.Pointer[func()]
 
-	// bum rebuilds the xdp-mode BUM devmaps after every bd_peer and
-	// headend_l2 mutation (nil: no BD runs in xdp mode), once per public
-	// call. It only reads the maps and takes its own lock; the bd_peer
+	// bum rebuilds the xdp-mode BUM devmaps after every headend_l2
+	// mutation and every bd_peer mutation of a flood slot (nil: no BD runs
+	// in xdp mode), once per public call. It only reads the maps and takes its own lock; the bd_peer
 	// writers call it after releasing bdPeerLifecycle.
 	bumMu sync.Mutex
 	bum   *BumDevmapSync
@@ -4202,7 +4210,21 @@ func (m *MapOperations) putBdPeerL2ExtLocked(bdID, index uint16, esi [ESILen]byt
 // re-pin it, or the next peer allocated onto the slot collides with the
 // stale ledger.
 func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
-	return m.DeleteBdPeerOwned(bdID, index, OwnerRPC)
+	defer m.notifyBdPeerFreed()
+	defer m.resyncBumAt(bdID, index)
+	m.bdPeerLifecycle.Lock()
+	defer m.bdPeerLifecycle.Unlock()
+	key := BdPeerKey{BdId: bdID, Index: index}
+	_, hadOwner, _ := m.bdPeerOwners.Lookup(&key)
+	existed, err := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC)
+	if err == nil && (existed || hadOwner) {
+		// Owed before the freed slot is announced: a create at a free
+		// index takes it before a walk (the caller's
+		// DeleteLearnedRemoteFdbBehind, or the create's own) has removed
+		// the MACs learned behind it only when no other slot is free.
+		m.oweLearned(key)
+	}
+	return existed, err
 }
 
 func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() error, error) {
@@ -4420,6 +4442,9 @@ func (m *MapOperations) DeleteBdPeerIfFirstSegment(bdID, index uint16, seg [IPv6
 		return true, false, nil
 	}
 	ex, derr := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC)
+	if derr == nil {
+		m.oweLearned(BdPeerKey{BdId: bdID, Index: index}) // as DeleteBdPeer
+	}
 	return ex, true, derr
 }
 
@@ -4439,6 +4464,7 @@ func (m *MapOperations) FindFreeBdPeerIndex(bdID uint16) uint16 {
 // nor an owner record of the BD holds, and false if there is none.
 func (m *MapOperations) findFreeBdPeerIndexLocked(bdID uint16, r BdPeerRange) (uint16, bool) {
 	var entry HeadendEntry
+	owedFree, haveOwed := uint16(0), false
 	for i := r.Base; i < r.End(); i++ {
 		key := &BdPeerKey{BdId: bdID, Index: i}
 		err := m.objs.BdPeerMap.Lookup(key, &entry)
@@ -4446,6 +4472,16 @@ func (m *MapOperations) findFreeBdPeerIndexLocked(bdID uint16, r BdPeerRange) (u
 			if _, owned, oerr := m.bdPeerOwners.Lookup(key); oerr != nil {
 				return 0, false
 			} else if owned {
+				continue
+			}
+			if m.learnedOwedAt(*key) {
+				// MACs learned behind its earlier peer may still point
+				// at it (a walk could not remove them): any other free
+				// slot is taken first, and this one only when there is
+				// none, rather than leave the peer out.
+				if !haveOwed {
+					owedFree, haveOwed = i, true
+				}
 				continue
 			}
 			return i, true
@@ -4457,7 +4493,7 @@ func (m *MapOperations) findFreeBdPeerIndexLocked(bdID uint16, r BdPeerRange) (u
 			return 0, false
 		}
 	}
-	return 0, false
+	return owedFree, haveOwed
 }
 
 // ListBdPeers returns all BD peer entries
@@ -4698,14 +4734,26 @@ func (m *MapOperations) FlushFdb(bdID uint16, keepStatic bool) (uint32, error) {
 
 // FlushBdPeers removes BD peer entries, optionally scoped to a single BD.
 // bdID == 0 means all BDs. The companion reverse-map entries are cleaned
-// up transitively via DeleteBdPeer.
-func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
+// up transitively via DeleteBdPeer, and the remote MACs the data plane
+// learned behind the removed peers go after them, with one listing of the
+// FDB (DeleteLearnedRemoteFdbBehind).
+func (m *MapOperations) FlushBdPeers(bdID uint16) (count uint32, err error) {
 	// Snapshot and delete under one critical section: a slot deleted and
 	// re-created by a concurrent writer between the two would otherwise be
 	// flushed as if it were the snapshotted peer.
 	// One devmap rebuild per BD whose flood slots it touched, not per
 	// peer, after the lock.
 	touched := map[uint16]struct{}{}
+	freed := map[BdPeerKey]struct{}{}
+	defer func() { // last, also when the flush stopped early
+		// The freed slots are owed already, so the rebuild and the freed
+		// notice need not wait for this walk. What it cannot remove stays
+		// owed (ErrLearnedFdbOwed); it is the error only of a flush that
+		// did all else.
+		if _, lerr := m.DeleteLearnedRemoteFdbBehind(freed); lerr != nil && err == nil {
+			err = fmt.Errorf("flush bd_peer: removed %d peers, but not all the MACs learned behind them: %w", count, lerr)
+		}
+	}()
 	defer m.notifyBdPeerFreed()
 	defer func() {
 		for bd := range touched {
@@ -4726,7 +4774,6 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
 	if err := iter.Err(); err != nil {
 		return 0, fmt.Errorf("flush bd_peer: snapshot: %w", err)
 	}
-	var count uint32
 	for _, key := range keys {
 		if bdID != 0 && key.BdId != bdID {
 			continue
@@ -4754,6 +4801,8 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
 			return count, fmt.Errorf("flush bd_peer: delete bd=%d idx=%d: %w",
 				key.BdId, key.Index, err)
 		}
+		freed[key] = struct{}{}
+		m.oweLearned(key) // before the unlock: a create that takes it removes them first
 		if existed {
 			count++
 		}
