@@ -121,3 +121,142 @@ func TestApplier_EVPNDFWriteDoesNotRestoreDeletedSegment(t *testing.T) {
 		t.Fatalf("the deleted segment is back in esi_map: %+v, %v", e, err)
 	}
 }
+
+// fakeDFBook is an Ethernet Segment book over fakeHeadend's esi_map that
+// holds the DF the operator gave.
+type fakeDFBook struct {
+	fh       *fakeHeadend
+	operator map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
+}
+
+func (b *fakeDFBook) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error {
+	_, err := b.fh.SetEsiDfPe(esi, df)
+	return err
+}
+
+func (b *fakeDFBook) OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool) {
+	df, ok := b.operator[esi]
+	return df, ok
+}
+
+// A DF the operator gave stays while no other PE's RT4 of the segment is
+// there, as on a PE whose BGP carries no EVPN: electing itself, every PE of
+// the segment would forward BUM. An RT4 hands the DF to election, and once
+// its RT4s are gone election elects this PE, as before (the operator's DF
+// may be the PE that went away), until the operator writes the segment
+// again.
+func TestApplier_EVPNDFKeepsOperatorDFUntilRT4(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{
+		testESI: netip.MustParseAddr("fd00:9:9::").As16(),
+	}})
+
+	a.ReelectDF(testESI) // es create --df-pe fd00:9:9::
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Fatalf("DF = %s without RT4s, want the operator's fd00:9:9::", got)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+	if got := dfAddr(fh, testESI); got != "fd00:1:1::" {
+		t.Errorf("DF = %s with an RT4, want the elected fd00:1:1::", got)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fd00:2:2::")})
+	if got := dfAddr(fh, testESI); got != "fd00:1:1::" {
+		t.Errorf("DF = %s after the RT4 is withdrawn, want this PE fd00:1:1::", got)
+	}
+	a.ReelectDF(testESI) // es create again
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s after the operator writes the segment again, want fd00:9:9::", got)
+	}
+}
+
+// Without a DF from the operator, a PE with no RT4 to elect from elects
+// itself, as before.
+func TestApplier_EVPNDFWithoutOperatorDFElectsLocal(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	a.SetESBook(&fakeDFBook{fh: fh})
+	a.ReelectDF(testESI)
+	if got := dfAddr(fh, testESI); got != "fd00:1:1::" {
+		t.Errorf("DF = %s, want this PE fd00:1:1::", got)
+	}
+}
+
+// es df-set after RT4s came and went gives the DF to the operator again: a
+// later RT4 event with no other PE to elect from keeps it.
+func TestApplier_EVPNDFOperatorSetAfterRT4sWentKeepsIt(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	book := &fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}}
+	a.SetESBook(book)
+	a.ReelectDF(testESI)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fc00::1")})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fc00::1")})
+	if got := dfAddr(fh, testESI); got != "fd00:1:1::" {
+		t.Fatalf("precondition: DF = %s, want this PE", got)
+	}
+	op := netip.MustParseAddr("fd00:9:9::").As16()
+	if err := a.WriteOperatorDF(testESI, func() error { // es df-set fd00:9:9::
+		book.operator[testESI] = op
+		_, err := fh.SetEsiDfPe(testESI, op)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Another event of the segment with no other PE: the withdraw of a
+	// path that is gone already.
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fc00::1")})
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s after df-set, want the operator's fd00:9:9::", got)
+	}
+}
+
+// WriteOperatorDF holds the election lock while it writes, so an RT4 cannot
+// elect between the operator's write of the book and of the map.
+func TestApplier_EVPNDFOperatorWriteExcludesElection(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	a.SetESBook(&fakeDFBook{fh: fh})
+	_ = a.WriteOperatorDF(testESI, func() error {
+		if a.evpn.esMu.TryLock() {
+			a.evpn.esMu.Unlock()
+			t.Error("the operator's DF write runs without esMu")
+		}
+		return nil
+	})
+}
+
+// An RT4 that elects while es create gives the segment another
+// local_pe_src_addr must not write the old entry back: the create waits for
+// the election's write and its entry stays.
+func TestApplier_EVPNDFWriteDoesNotRevertCreate(t *testing.T) {
+	fh := newFakeHeadend()
+	shared := &sharedEsiMap{m: map[[bpf.ESILen]byte]bpf.EsiEntry{}}
+	book := vinbero.NewEthernetSegments(shared, nil, nil)
+	entry := func(local string) *bpf.EsiEntry {
+		return &bpf.EsiEntry{LocalAttached: 1, LocalPeSrcAddr: netip.MustParseAddr(local).As16()}
+	}
+	if err := book.Create(testESI, entry("fd00:1:1::"), ""); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApplier(headendOnSharedEsi{fh, shared}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.SetESBook(book)
+
+	created := make(chan error, 1)
+	shared.between = func() {
+		go func() { created <- book.Create(testESI, entry("fd00:1:5::"), "") }()
+		select {
+		case err := <-created:
+			created <- err
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fc00::1")})
+	if err := <-created; err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	e, err := shared.GetEsi(testESI)
+	if err != nil || e.LocalPeSrcAddr != netip.MustParseAddr("fd00:1:5::").As16() {
+		t.Fatalf("entry after the create = %+v, %v; want local_pe_src_addr fd00:1:5::", e, err)
+	}
+}

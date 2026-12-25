@@ -564,6 +564,9 @@ message EthernetSegment {
   string local_pe_src_addr = 3;
   // df_pe_src_addr names the current Designated Forwarder for this ES. Empty
   // means "no DF configured yet" (all attached PEs forward BUM, DF=implicit).
+  // With BGP on, a DF given in EsCreate or EsSetDf stays until BGP DF
+  // election receives an RT4 of another PE for the ES; EsCreate and EsList
+  // return the DF esi_map holds.
   string df_pe_src_addr = 4;
   EsiRedundancyMode redundancy_mode = 5;
   // rd is the route distinguisher for this Ethernet Segment's RT4 (Ethernet

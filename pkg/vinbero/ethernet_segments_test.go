@@ -320,3 +320,55 @@ type failingGet struct{ fakeEsiMap }
 func (failingGet) GetEsi([bpf.ESILen]byte) (*bpf.EsiEntry, error) {
 	return nil, errors.New("injected read failure")
 }
+
+// OperatorDF is the DF the operator gave the segment: the one es create and
+// es df-set wrote and the state file restores, not one DF election wrote,
+// and nothing once es df-clear or es delete took it back or a save failed.
+func TestEthernetSegmentsOperatorDF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, _, _ := bootSegments(t, path)
+	pe2, _ := bpf.ParseIPv6("fc00:2::2")
+	pe3, _ := bpf.ParseIPv6("fc00:3::3")
+	want := func(when string, s *EthernetSegments, df [bpf.IPv6AddrLen]byte, ok bool) {
+		t.Helper()
+		if got, gotOK := s.OperatorDF(esi1); got != df || gotOK != ok {
+			t.Errorf("%s: OperatorDF = %v, %v; want %v, %v", when, got, gotOK, df, ok)
+		}
+	}
+	if err := s.Create(esi1, esEntry(true, 2, "fc00:1::1", "fc00:2::2"), ""); err != nil {
+		t.Fatal(err)
+	}
+	want("after create", s, pe2, true)
+	if err := s.WriteDF(esi1, pe3); err != nil {
+		t.Fatal(err)
+	}
+	want("after an election", s, pe2, true)
+	s2, _, _ := bootSegments(t, path)
+	want("after a restart", s2, pe2, true)
+
+	if _, err := s.SetDF(esi1, pe3); err != nil {
+		t.Fatal(err)
+	}
+	want("after df-set", s, pe3, true)
+	restore := breakStateFile(t, path)
+	if _, err := s.SetDF(esi1, pe2); err == nil {
+		t.Fatal("df-set with a failed save succeeded")
+	}
+	want("after a df-set whose save failed", s, pe3, true)
+	if err := s.Create(esi1, esEntry(true, 2, "fc00:1::1", ""), ""); err == nil {
+		t.Fatal("create with a failed save succeeded")
+	}
+	want("after a create whose save failed", s, pe3, true)
+	restore()
+	if _, err := s.SetDF(esi1, [bpf.IPv6AddrLen]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	want("after df-clear", s, [bpf.IPv6AddrLen]byte{}, false)
+	if _, err := s.SetDF(esi1, pe2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Delete(esi1); err != nil {
+		t.Fatal(err)
+	}
+	want("after delete", s, [bpf.IPv6AddrLen]byte{}, false)
+}

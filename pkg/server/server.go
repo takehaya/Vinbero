@@ -60,6 +60,9 @@ type Server struct {
 	vpnReplay    func([]bgp.Family) error   // loc-rib replay (VPN import filter changed, EVPN after the source locator); nil when BGP is off
 	logger       *zap.Logger
 	mux          *http.ServeMux
+	// esDFWrite runs es df-set / df-clear under the applier's DF election
+	// lock; nil when BGP is off.
+	esDFWrite func(esi [bpf.ESILen]byte, write func() error) error
 
 	// lifecycleMu makes starting to listen and Shutdown exclude each other:
 	// it guards the three fields below.
@@ -159,6 +162,7 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		s.srPolicyCtrl = srPolicyApplier
 		s.esReElectDF = srPolicyApplier.ReelectDF
 		s.esSync = srPolicyApplier.SyncESAttachment
+		s.esDFWrite = srPolicyApplier.WriteOperatorDF
 		s.mupSrc = srPolicyApplier
 		s.irbNeigh = srPolicyApplier
 		s.tracked = srPolicyApplier
@@ -502,6 +506,7 @@ func (s *Server) Setup() {
 		esServer.SetSegments(s.segments)
 	}
 	esServer.SetAttachmentSync(s.esSync)
+	esServer.SetOperatorDFWrite(s.esDFWrite)
 	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered EthernetSegmentService", zap.String("path", path))

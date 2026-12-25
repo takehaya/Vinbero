@@ -226,7 +226,7 @@ Ethernet Segments created with `vinbero es create` (`EsCreate`) are saved in `ru
 ]
 ```
 
-`df_pe_src_addr` is the DF that the operator set with `es create` / `df-set` / `df-clear`. A DF written by BGP DF election is not recorded. `rd` is the RD used for RT4 auto-advertise; it is not in `esi_map`, so it is kept only here.
+`df_pe_src_addr` is the DF that the operator set with `es create` / `df-set` / `df-clear`. A DF written by BGP DF election is not recorded. At startup the recorded DF goes into `esi_map` and stays the DF until BGP DF election receives an RT4 of another PE for the segment ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon)). `rd` is the RD used for RT4 auto-advertise; it is not in `esi_map`, so it is kept only here.
 
 `esi_map` is not pinned, so Ethernet Segments come back from state.json with or without `pin_maps`.
 

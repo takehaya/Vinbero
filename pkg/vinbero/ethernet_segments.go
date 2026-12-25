@@ -33,13 +33,19 @@ type esStore interface {
 
 // EthernetSegments keeps the Ethernet Segments made over the API in esi_map
 // and in the state file together. Every change of either goes through it and
-// runs under its lock: the RPCs and the restore at boot. The BGP DF election
-// writes the map's designated forwarder directly and is not recorded.
+// runs under its lock: the RPCs, the restore at boot and the BGP DF
+// election's write of the designated forwarder (WriteDF), which is not
+// recorded.
 type EthernetSegments struct {
-	mu     sync.Mutex
-	maps   esiMaps
-	store  esStore // nil: nothing is saved
-	logger *zap.Logger
+	mu    sync.Mutex
+	maps  esiMaps
+	store esStore // nil: nothing is saved
+	// operatorDF holds the designated forwarder the operator gave each
+	// segment (es create, es df-set), the one the state file records. The
+	// BGP DF election keeps it while it has no RT4 of another PE to elect
+	// from (see OperatorDF).
+	operatorDF map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
+	logger     *zap.Logger
 }
 
 // NewEthernetSegments returns the segment book over maps and store. A nil
@@ -48,7 +54,32 @@ func NewEthernetSegments(maps esiMaps, store esStore, logger *zap.Logger) *Ether
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &EthernetSegments{maps: maps, store: store, logger: logger}
+	return &EthernetSegments{maps: maps, store: store, operatorDF: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}, logger: logger}
+}
+
+// recordDFLocked keeps df as the designated forwarder the operator gave esi;
+// all-zero is none. Caller holds mu.
+func (s *EthernetSegments) recordDFLocked(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) {
+	if df == ([bpf.IPv6AddrLen]byte{}) {
+		delete(s.operatorDF, esi)
+		return
+	}
+	s.operatorDF[esi] = df
+}
+
+// OperatorDF returns the designated forwarder the operator gave esi in its
+// es create or a later es df-set, and false when none was given (or es
+// df-clear took it back).
+func (s *EthernetSegments) OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	df, ok := s.operatorDF[esi]
+	return df, ok
+}
+
+// Get reads esi's entry in esi_map.
+func (s *EthernetSegments) Get(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	return s.maps.GetEsi(esi)
 }
 
 // WriteDF writes the designated forwarder the BGP DF election chose into
@@ -156,19 +187,19 @@ func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd 
 	if err := s.maps.CreateEsi(esi, entry); err != nil {
 		return err
 	}
-	if s.store == nil {
-		return nil
+	if s.store != nil {
+		recs := s.store.EthernetSegments()
+		rec := segmentRecord(esi, entry, rd)
+		if i := indexOfSegment(recs, esi); i >= 0 {
+			recs[i] = rec
+		} else {
+			recs = append(recs, rec)
+		}
+		if err := s.store.SaveEthernetSegments(recs); err != nil {
+			return s.putBack(esi, prev, fmt.Errorf("the Ethernet Segment is not created: %w", err))
+		}
 	}
-	recs := s.store.EthernetSegments()
-	rec := segmentRecord(esi, entry, rd)
-	if i := indexOfSegment(recs, esi); i >= 0 {
-		recs[i] = rec
-	} else {
-		recs = append(recs, rec)
-	}
-	if err := s.store.SaveEthernetSegments(recs); err != nil {
-		return s.putBack(esi, prev, fmt.Errorf("the Ethernet Segment is not created: %w", err))
-	}
+	s.recordDFLocked(esi, entry.DfPeSrcAddr)
 	return nil
 }
 
@@ -195,16 +226,16 @@ func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
 			return false, err
 		}
 	}
-	if i < 0 {
-		return true, nil
-	}
-	if err := s.store.SaveEthernetSegments(slices.Delete(recs, i, i+1)); err != nil {
-		cause := fmt.Errorf("the Ethernet Segment is not deleted: %w", err)
-		if prev == nil {
-			return false, cause
+	if i >= 0 {
+		if err := s.store.SaveEthernetSegments(slices.Delete(recs, i, i+1)); err != nil {
+			cause := fmt.Errorf("the Ethernet Segment is not deleted: %w", err)
+			if prev == nil {
+				return false, cause
+			}
+			return false, s.putBack(esi, prev, cause)
 		}
-		return false, s.putBack(esi, prev, cause)
 	}
+	delete(s.operatorDF, esi)
 	return true, nil
 }
 
@@ -223,11 +254,13 @@ func (s *EthernetSegments) SetDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte)
 		return nil, err
 	}
 	if s.store == nil {
+		s.recordDFLocked(esi, df)
 		return entry, nil
 	}
 	recs := s.store.EthernetSegments()
 	i := indexOfSegment(recs, esi)
 	if i < 0 {
+		s.recordDFLocked(esi, df)
 		return entry, nil
 	}
 	recs[i].DfPeSrcAddr = ""
@@ -241,6 +274,7 @@ func (s *EthernetSegments) SetDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte)
 		}
 		return nil, cause
 	}
+	s.recordDFLocked(esi, df)
 	return entry, nil
 }
 
@@ -279,6 +313,7 @@ func (s *EthernetSegments) restore() error {
 		if err := s.maps.CreateEsi(esi, entry); err != nil {
 			return fmt.Errorf("restore the Ethernet Segment %s: %w", r.ESI, err)
 		}
+		s.recordDFLocked(esi, entry.DfPeSrcAddr)
 	}
 	if len(recs) > 0 {
 		s.logger.Info("Ethernet Segments restored from the state file", zap.Int("segments", len(recs)))

@@ -13,6 +13,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/vinbero"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 )
 
 // EvpnEsHook advertises or withdraws an EVPN RT4 (Ethernet Segment route) as a
@@ -40,7 +41,11 @@ type EthernetSegmentServer struct {
 	// failed and was put back: an RT4 may have read the map in between, and
 	// a failed RPC must not change the DF. nil when BGP is off.
 	syncAttachment func(esi [bpf.ESILen]byte)
-	evpn           EvpnEsHook // RT4 auto-advertise hook; nil when off
+	// operatorDF runs an es df-set or df-clear write under the applier's
+	// election lock and tells it the operator gave the DF again (see
+	// Applier.WriteOperatorDF). nil when BGP is off.
+	operatorDF func(esi [bpf.ESILen]byte, write func() error) error
+	evpn       EvpnEsHook // RT4 auto-advertise hook; nil when off
 	// segments writes esi_map and the state file together; nil writes the
 	// map only.
 	segments *vinbero.EthernetSegments
@@ -60,6 +65,11 @@ func NewEthernetSegmentServer(mapOps *bpf.MapOperations, reElect func(esi [bpf.E
 // SetAttachmentSync installs syncAttachment. Call before serving.
 func (s *EthernetSegmentServer) SetAttachmentSync(f func(esi [bpf.ESILen]byte)) {
 	s.syncAttachment = f
+}
+
+// SetOperatorDFWrite installs operatorDF. Call before serving.
+func (s *EthernetSegmentServer) SetOperatorDFWrite(f func(esi [bpf.ESILen]byte, write func() error) error) {
+	s.operatorDF = f
 }
 
 // syncAfterFailure tells the applier to read the segment's attachment again
@@ -83,6 +93,17 @@ func (s *EthernetSegmentServer) createEsi(esi [bpf.ESILen]byte, entry *bpf.EsiEn
 	return s.mapOps.CreateEsi(esi, entry)
 }
 
+// getEsi reads esi's entry in esi_map.
+func (s *EthernetSegmentServer) getEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	if s.segments != nil {
+		return s.segments.Get(esi)
+	}
+	if s.mapOps == nil {
+		return nil, errors.New("no esi_map")
+	}
+	return s.mapOps.GetEsi(esi)
+}
+
 // deleteEsi reports whether there was such a segment.
 func (s *EthernetSegmentServer) deleteEsi(esi [bpf.ESILen]byte) (bool, error) {
 	if s.segments != nil {
@@ -97,7 +118,21 @@ func (s *EthernetSegmentServer) deleteEsi(esi [bpf.ESILen]byte) (bool, error) {
 	return true, nil
 }
 
+// setDF writes the DF the operator gives esi (all-zero clears it).
 func (s *EthernetSegmentServer) setDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
+	if s.operatorDF == nil {
+		return s.writeDF(esi, df)
+	}
+	var entry *bpf.EsiEntry
+	err := s.operatorDF(esi, func() error {
+		var err error
+		entry, err = s.writeDF(esi, df)
+		return err
+	})
+	return entry, err
+}
+
+func (s *EthernetSegmentServer) writeDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
 	if s.segments != nil {
 		return s.segments.SetDF(esi, df)
 	}
@@ -168,35 +203,60 @@ func (s *EthernetSegmentServer) EsCreate(
 	}
 
 	for _, e := range req.Msg.Entries {
-		if err := s.createOne(e); err != nil {
+		created, err := s.createOne(e)
+		if err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{TriggerPrefix: e.Esi, Reason: err.Error()})
 			continue
 		}
-		resp.Created = append(resp.Created, e)
+		resp.Created = append(resp.Created, created)
 	}
 
 	return connect.NewResponse(resp), nil
 }
 
 // createOne writes one segment and runs the hooks that follow, under opMu.
-func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) error {
+// It returns the segment as created, with the DF esi_map holds once DF
+// election has run.
+func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSegment, error) {
 	esi, err := bpf.ParseValidESI(e.Esi)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cfg, err := protoToEsiCfg(e)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := vrfbgp.ValidateRD(e.GetRd()); err != nil {
-		return err
+		return nil, err
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if err := s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()); err != nil {
 		s.syncAfterFailure(esi)
-		return err
+		return nil, err
 	}
+	s.afterCreate(esi, cfg, e)
+	return s.asCreated(esi, e), nil
+}
+
+// asCreated is e with the DF esi_map holds for esi: DF election may have
+// written another one than e asked for (a segment with RT4s of other PEs).
+func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSegment) *v1.EthernetSegment {
+	out := proto.CloneOf(e)
+	cur, err := s.getEsi(esi)
+	if err != nil {
+		return out
+	}
+	out.DfPeSrcAddr = ""
+	if cur.DfPeSrcAddr != ([bpf.IPv6AddrLen]byte{}) {
+		out.DfPeSrcAddr = bpf.FormatIPv6(cur.DfPeSrcAddr)
+	}
+	return out
+}
+
+// afterCreate runs the hooks that follow a create that succeeded. Caller
+// holds opMu.
+func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiConfig, e *v1.EthernetSegment) {
 	// A local attach is what lets DF election write esi_map. Re-run it now
 	// so an RT4 received before this create (recorded in the applier's
 	// membership but skipped at the time) elects a DF without waiting for
@@ -213,17 +273,16 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) error {
 	// rd cleared or local_attached=false must withdraw any RT4 previously
 	// advertised for this ESI (DisableES is a no-op otherwise).
 	if s.evpn == nil {
-		return nil
+		return
 	}
 	if !cfg.LocalAttached || e.GetRd() == "" {
 		s.evpn.DisableES(esi)
-		return nil
+		return
 	}
 	if err := s.evpn.EnableES(esi, e.GetRd(), cfg.LocalPeSrcAddr); err != nil {
 		s.logger.Warn("enable EVPN RT4 auto-advertise for ethernet segment",
 			zap.String("esi", e.Esi), zap.Error(err))
 	}
-	return nil
 }
 
 func (s *EthernetSegmentServer) EsDelete(

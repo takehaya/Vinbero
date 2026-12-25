@@ -226,7 +226,7 @@ RPC は、state.json への書き込みが成功したときだけ成功を返�
 ]
 ```
 
-`df_pe_src_addr` は operator が `es create` / `df-set` / `df-clear` で決めた DF です。BGP の DF 選出が書いた DF は記録しません。`rd` は RT4 の auto-advertise に使う RD で、`esi_map` には無いのでここにだけ残ります。
+`df_pe_src_addr` は operator が `es create` / `df-set` / `df-clear` で決めた DF です。BGP の DF 選出が書いた DF は記録しません。起動時には記録した DF を `esi_map` に書き、BGP の DF 選出がその segment について他の PE の RT4 を受けるまで、それが DF のままです ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。`rd` は RT4 の auto-advertise に使う RD で、`esi_map` には無いのでここにだけ残ります。
 
 `esi_map` は pin しないので、Ethernet Segment は `pin_maps` の有無にかかわらず state.json から戻ります。
 

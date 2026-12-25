@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -271,7 +272,11 @@ type evpnTable struct {
 	esMu      sync.Mutex
 	// esBook is where electDF writes the DF (see esDFBook); nil writes
 	// esi_map directly. Guarded by esMu.
-	esBook    esDFBook
+	esBook esDFBook
+	// esElected holds the attached ESIs whose DF was elected from another
+	// PE's RT4 since the operator last wrote the segment (ReelectDF). Until
+	// then the DF the operator gave stays (see electDF). Guarded by esMu.
+	esElected map[[bpf.ESILen]byte]struct{}
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
@@ -1608,8 +1613,26 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
+	// The operator wrote the segment: its DF holds again until another
+	// PE's RT4 is there to elect from.
+	delete(a.evpn.esElected, esi)
 	entry := a.syncESAttachmentLocked(esi)
 	a.electDF(esi, entry)
+}
+
+// WriteOperatorDF runs write, the operator's change of esi's DF (es df-set,
+// es df-clear), under esMu, so no election runs between the DF it reads
+// from the book and its write, and once the change is written the DF it
+// gives holds again until another PE's RT4 is there to elect from, as after
+// es create. When write fails, election goes on as before.
+func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) error {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	if err := write(); err != nil {
+		return err
+	}
+	delete(a.evpn.esElected, esi)
+	return nil
 }
 
 // SyncESAttachment does what ReelectDF does except elect: it brings the
@@ -1675,13 +1698,44 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 
 	const etag = 0 // ELAN: single Ethernet Tag
 	df := cands[etag%len(cands)]
+	msg := "EVPN DF elected"
+	if op, ok := a.keptOperatorDF(esi, len(cands)); ok {
+		df, msg = netip.AddrFrom16(op), "EVPN DF kept as the operator set it: no RT4 of another PE"
+	}
 	if err := a.writeDF(esi, df.As16()); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			// es delete removed the segment after it was read.
+			a.logger.Debug("EVPN DF not written: the Ethernet Segment is gone", zap.String("df", df.String()))
+			return
+		}
 		a.logger.Error("set EVPN DF",
 			zap.String("df", df.String()), zap.Error(err))
 		return
 	}
-	a.logger.Info("EVPN DF elected",
+	a.logger.Info(msg,
 		zap.String("df", df.String()), zap.Int("candidates", len(cands)))
+}
+
+// keptOperatorDF returns the DF the operator gave esi when election is to
+// keep it instead of electing from cands candidates: none of them is
+// another PE (no RT4 of the segment), and none was since the operator last
+// wrote the segment. Otherwise a PE that has no RT4 to elect from, such as
+// one whose BGP carries no EVPN, would elect itself over the DF the
+// operator gave, and so would every PE of the segment. Once the RT4s that
+// election used are withdrawn, it elects this PE again as it always did:
+// the operator's DF may be the PE that went away. Caller holds esMu.
+func (a *Applier) keptOperatorDF(esi [bpf.ESILen]byte, cands int) ([bpf.IPv6AddrLen]byte, bool) {
+	if cands > 1 {
+		if a.evpn.esElected == nil {
+			a.evpn.esElected = map[[bpf.ESILen]byte]struct{}{}
+		}
+		a.evpn.esElected[esi] = struct{}{}
+		return [bpf.IPv6AddrLen]byte{}, false
+	}
+	if _, elected := a.evpn.esElected[esi]; elected || a.evpn.esBook == nil {
+		return [bpf.IPv6AddrLen]byte{}, false
+	}
+	return a.evpn.esBook.OperatorDF(esi)
 }
 
 // esDFBook is the book of the Ethernet Segments the operator made
@@ -1689,9 +1743,11 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 // it, under the lock the book's creates and deletes take: written straight
 // to esi_map, the read and write of the entry could put back an entry a
 // create replaced in between (an old local_pe_src_addr) or one a delete
-// removed.
+// removed. OperatorDF is the DF the operator gave the segment, which
+// election keeps until it has another PE's RT4 to elect from.
 type esDFBook interface {
 	WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error
+	OperatorDF(esi [bpf.ESILen]byte) ([bpf.IPv6AddrLen]byte, bool)
 }
 
 // SetESBook installs the Ethernet Segment book DF election writes through.
