@@ -2440,7 +2440,11 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
 	for _, r := range status.GetResults() {
 		if r.GetDisposition() == v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE && p.reg.Input != nil {
-			if err := m.failInputStrictly(p, r.GetReason()); err != nil {
+			reason := r.GetReason()
+			if reason == "" {
+				reason = "the plugin reported its input incomplete"
+			}
+			if err := m.failInputStrictly(p, reason); err != nil {
 				m.logger.Warn("input cleanup pending", zap.String("plugin", p.name), zap.Error(err))
 			}
 		}

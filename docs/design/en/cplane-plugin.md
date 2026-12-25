@@ -745,7 +745,8 @@ each later batch runs the output deletion again (nothing is left to delete). Whi
 The host logs the cause as a warning once per fault, and not again when a replay fails again for
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
 plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
-number of faults in a row. The input fault is cleared when a replay starts after the deletion is
+number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a reason is
+`the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done
 cannot be published, so the host replays once more after the deletion. A plugin the host stopped (dead) is not replayed, and its input fault
 stays the cause it was stopped for.

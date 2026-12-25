@@ -722,7 +722,8 @@ host が rib からその plugin の family の経路を読んで event にし (
 host は原因を障害ごとに 1 回 warning として log に出します。同じ原因で replay が
 また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
 stats の入力障害 (`input_fault`) には、原因の後に次の replay までの時間と、続けて
-起きた障害の数を示します。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
+起きた障害の数を示します。reason の無い `INPUT_INCOMPLETE` の入力障害は
+`the plugin reported its input incomplete` です。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
 失敗すると戻ります。削除を終える前に始めた replay は公開できないので、削除を終えた後に
 もう一度 replay します。host が plugin を止めた (dead) ときは replay しません。入力障害は
 止めた原因のまま変わりません。

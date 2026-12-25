@@ -172,6 +172,11 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	if !p.strictInputs {
 		return nil
 	}
+	if reason == "" {
+		// The fault is what holds the input until a replay after it
+		// (markInputReady): it must not be empty.
+		reason = "input failed without a reason"
+	}
 	p.applyMu.Lock()
 	p.mu.Lock()
 	if p.failedAfterStopLocked() {
