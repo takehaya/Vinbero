@@ -362,15 +362,17 @@ func TestOnRouteAdvertisesIPv4LinkLocalPrefixes(t *testing.T) {
 	for _, cidr := range []string{"169.254.169.254/32", "169.254.10.0/30"} {
 		t.Run(cidr, func(t *testing.T) {
 			e, adv, _ := newTestExporter(t)
-			if _, err := e.EnableVRF(testBinding()); err != nil {
+			b := testBinding()
+			b.RD = "65000:7"
+			if _, err := e.EnableVRF(b); err != nil {
 				t.Fatalf("EnableVRF: %v", err)
 			}
 			prefix := netip.MustParsePrefix(cidr)
 			e.OnRoute(testTable, prefix, true)
-			if len(adv.advertised) != 1 {
-				t.Fatalf("advertised %+v, want %s", adv.advertised, cidr)
+			if len(adv.advertised) != 1 || len(adv.withdrawn) != 0 {
+				t.Fatalf("advertised %+v and withdrew %+v, want %s advertised", adv.advertised, adv.withdrawn, cidr)
 			}
-			want := bgp.RouteKey{Family: bgp.FamilyVPNv4, Prefix: cidr, RD: "65000:100"}
+			want := bgp.RouteKey{Family: bgp.FamilyVPNv4, Prefix: cidr, RD: "65000:7"}
 			if got := adv.advertised[0].Key(); got != want {
 				t.Fatalf("advertised %+v, want %+v", got, want)
 			}

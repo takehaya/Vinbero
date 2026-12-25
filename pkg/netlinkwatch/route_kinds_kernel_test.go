@@ -66,6 +66,7 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	if err := lw.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(lw.Stop)
 	select {
 	case <-lw.Listed():
 	case <-time.After(10 * time.Second):
@@ -85,8 +86,10 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	ip(t, "route", "del", "10.1.1.255/32", "dev", "rtkind0", "table", "100", "proto", "static", "metric", "100")
 	waitCall(t, sink, "10.1.1.255/32", false)
 
+	notRemovedYet(t, sink, "169.254.169.254/32", "169.254.10.0/30", "169.254.10.1/32")
 	ip(t, "route", "del", "169.254.169.254/32", "dev", "rtkind0", "table", "100", "proto", "static")
 	waitCall(t, sink, "169.254.169.254/32", false)
+	notRemovedYet(t, sink, "169.254.10.0/30", "169.254.10.1/32")
 	ip(t, "addr", "del", "169.254.10.1/30", "dev", "rtkind0")
 	waitCall(t, sink, "169.254.10.0/30", false)
 	waitCall(t, sink, "169.254.10.1/32", false)
