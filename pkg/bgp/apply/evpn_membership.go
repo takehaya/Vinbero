@@ -71,7 +71,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 			return // still retry failed map operations in the deferred sync
 		}
 		a.removeESPathLocked(k, old)
-		a.endHoldIfDFGoneLocked(old)
+		a.forgetEarlierLocked(old)
 	}
 	if ev.IsWithdraw {
 		return
@@ -247,11 +247,11 @@ func (a *Applier) handESReplayOwedLocked() {
 // records what the earlier run wrote as applied (KeepEarlierDF). Even failed
 // deletions cannot grow this applied ledger without bound.
 // Only the members of segments this PE attaches (esLocal) are written; those
-// of a segment that is no longer attached are deleted, except while the
-// segment is held (esHeld). Caller holds esMu.
+// of a segment that is no longer attached are deleted, except the earlier
+// run's members of a held segment (esHeld). Caller holds esMu.
 func (a *Applier) syncESPeers() {
 	for peer := range a.evpn.esApplied {
-		if a.esPeerWanted(peer) || a.esHeldLocked(peer.esi) {
+		if a.esPeerWanted(peer) || a.esEarlierLocked(peer) {
 			continue
 		}
 		if err := a.fdbBd.DeleteEsiPeer(peer.esi, peer.source); err != nil {

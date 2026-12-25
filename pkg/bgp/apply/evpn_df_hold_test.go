@@ -198,9 +198,9 @@ func TestKeepEarlierDF_EndOfRIBEndsTheHold(t *testing.T) {
 	}
 }
 
-// The DF the hold keeps withdrawing its last RT4 ends the hold of its
-// segment at once.
-func TestKeepEarlierDF_WithdrawnDFEndsTheHold(t *testing.T) {
+// The DF the earlier run elected withdrawing its last RT4 drops it from
+// the candidates and from the members at once; the segment stays held.
+func TestKeepEarlierDF_WithdrawnDFIsForgotten(t *testing.T) {
 	a, fh := restartedESApplier(t, true, nil)
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
 	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
@@ -212,6 +212,30 @@ func TestKeepEarlierDF_WithdrawnDFEndsTheHold(t *testing.T) {
 	}
 	if hasESPeer(fh, "fd00:2:2::") {
 		t.Error("the withdrawn DF is still a member")
+	}
+	if len(a.evpn.esHeld) != 1 {
+		t.Errorf("held %v, want the segment still held", a.evpn.esHeld)
+	}
+}
+
+// When the earlier run's DF withdraws, its other members still count and
+// stay in split horizon: the next lowest of them becomes the DF, not this
+// PE, before its RT4 is back.
+func TestKeepEarlierDF_OtherEarlierMembersStayWhenTheDFWithdraws(t *testing.T) {
+	a, fh := restartedESApplier(t, true, nil)
+	m := esPeerKey{esi: testESI, source: netip.MustParseAddr("fd00:5:5::").As16()}
+	fh.esPeers[m] = struct{}{}
+	a.evpn.esMu.Lock()
+	a.evpn.esApplied[m] = struct{}{}
+	a.evpn.esHeld[testESI][m.source] = struct{}{}
+	a.evpn.esMu.Unlock()
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fd00:2:2::")})
+	if got := dfAddr(fh, testESI); got != "fd00:5:5::" {
+		t.Errorf("DF = %s after the earlier DF withdrew, want the earlier member fd00:5:5::", got)
+	}
+	if !hasESPeer(fh, "fd00:5:5::") {
+		t.Error("the earlier member fd00:5:5:: left esi_peer_map while the segment is held")
 	}
 }
 
@@ -253,14 +277,14 @@ func TestKeepEarlierDF_HeldDFStandsOverTheOperatorDF(t *testing.T) {
 	}
 }
 
-// A PE the hold let become DF, since its RT4 showed it lower than this PE,
-// withdrawing again does not end the hold: the DF the earlier run elected
-// has not been heard from yet, and comes back as DF.
+// The RT4 of a PE between the earlier run's DF and this PE leaves that DF
+// in place, and its withdrawal does not end the hold: the earlier DF has
+// not been heard from yet and still counts.
 func TestKeepEarlierDF_InterimDFWithdrawnKeepsTheHold(t *testing.T) {
 	a, fh := restartedESApplier(t, true, nil)
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:5:5::")})
-	if got := dfAddr(fh, testESI); got != "fd00:5:5::" {
-		t.Fatalf("DF = %s after the RT4 of fd00:5:5::, want it", got)
+	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
+		t.Fatalf("DF = %s after the RT4 of fd00:5:5::, want the earlier run's fd00:2:2:: (lower)", got)
 	}
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fd00:5:5::")})
 	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
