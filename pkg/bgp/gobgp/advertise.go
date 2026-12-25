@@ -380,9 +380,9 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 		// while the first goes on believing it is advertising and never
 		// puts it back. Whoever got there first keeps it, and the one
 		// refused is told why, which is a conflict it can act on.
-		return fmt.Errorf("advertise %s: already advertised by %s; %s cannot originate the same route "+
+		return fmt.Errorf("advertise %s: %w: %s holds it; %s cannot originate the same route "+
 			"because BGP carries one local path per NLRI",
-			key.Prefix, producerName(holder), producerName(producer))
+			key.Prefix, bgp.ErrAdvertisedByAnotherProducer, producerName(holder), producerName(producer))
 	}
 	s.producers[key] = producer
 
@@ -698,8 +698,9 @@ func buildLargeCommunitiesAttr(in []bgp.LargeCommunity) (*gobgppkt.PathAttribute
 // they cannot collide with a plugin's owner tag, which is what a plugin's
 // producer name is.
 const (
-	// ProducerExport is the VRF auto-advertise path (pkg/bgp/export): the
-	// routes vinbero originates because a VRF's own prefixes changed.
+	// ProducerExport is the auto-advertise path (pkg/bgp/export): the
+	// routes vinbero originates because a VRF's own prefixes changed, and
+	// the EVPN routes of the bridge domains and segments it exports.
 	ProducerExport = "vinbero:export"
 	// ProducerOperator is the operator's own advertisements, made over
 	// RPC. They are a separate producer from the exporter because they are

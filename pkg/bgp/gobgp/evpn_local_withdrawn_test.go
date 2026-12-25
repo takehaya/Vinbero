@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -221,5 +222,96 @@ func TestEVPNRT3AndRT4ReplacedOnNewNextHop(t *testing.T) {
 	}
 	if got := localEVPNNLRIs(t, srv); len(got) != 0 {
 		t.Fatalf("local EVPN paths after the withdraws = %v, want none", got)
+	}
+}
+
+// TestEVPNProducersKeepTheirRoutes covers the EVPN exporter and the
+// operator's RPCs, which advertise RT1 to RT4 through views of one session
+// under their own producer names: neither can replace or withdraw a route
+// the other advertises, and each withdraws its own.
+func TestEVPNProducersKeepTheirRoutes(t *testing.T) {
+	s := newTestSession(t)
+	startTestSession(t, s)
+	srv := s.bgpServer()
+	ctx := context.Background()
+	exporter := s.AsEVPNProducer(ProducerExport)
+	operator := s.AsEVPNProducer(ProducerOperator)
+	esi := [10]byte{0x03, 0x02, 0, 0, 0, 0, 0x01, 0, 0, 0x01}
+
+	mac := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100", RTs: []string{"65000:100"},
+		MAC: "02:00:00:00:00:10", SRv6SID: "fd00:2::10", NextHop: "2001:db8::2",
+	}
+	imet := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: "65000:100", RTs: []string{"65000:100"},
+		SRv6SID: "fd00:2::20", NextHop: "2001:db8::2",
+	}
+	es := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeEthernetSegment, RD: "65000:100", ESI: esi,
+		ESImportRT: "02:00:00:00:01:00", NextHop: "2001:db8::2",
+	}
+	ad := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeEthernetAD, RD: "65000:100", RTs: []string{"65000:100"},
+		ESI: esi, EthernetTag: bgp.EVPNMaxEthernetTag, NextHop: "2001:db8::2",
+	}
+	push := []func(bgp.EVPNController) error{
+		func(c bgp.EVPNController) error { return c.PushEVPNMac(ctx, mac) },
+		func(c bgp.EVPNController) error { return c.PushEVPNInclusiveMulticast(ctx, imet) },
+		func(c bgp.EVPNController) error { return c.PushEVPNEthernetSegment(ctx, es) },
+		func(c bgp.EVPNController) error { return c.PushEVPNEthernetAD(ctx, ad) },
+	}
+	withdraw := []func(bgp.EVPNController) error{
+		func(c bgp.EVPNController) error {
+			return c.WithdrawEVPNMac(ctx, bgp.EVPNMACKey{RD: mac.RD, MAC: mac.MAC})
+		},
+		func(c bgp.EVPNController) error {
+			return c.WithdrawEVPNInclusiveMulticast(ctx, bgp.EVPNMcastKey{RD: imet.RD})
+		},
+		func(c bgp.EVPNController) error {
+			return c.WithdrawEVPNEthernetSegment(ctx, bgp.EVPNESKey{RD: es.RD, ESI: esi})
+		},
+		func(c bgp.EVPNController) error {
+			return c.WithdrawEVPNEthernetAD(ctx, bgp.EVPNADKey{RD: ad.RD, ESI: esi, EthernetTag: ad.EthernetTag})
+		},
+	}
+	for i := range push {
+		if err := push[i](exporter); err != nil {
+			t.Fatalf("exporter push %d: %v", i, err)
+		}
+	}
+	for i := range push {
+		if err := push[i](operator); !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+			t.Fatalf("operator push %d over the exporter's route = %v, want ErrAdvertisedByAnotherProducer", i, err)
+		}
+		if err := withdraw[i](operator); err != nil {
+			t.Fatalf("operator withdraw %d: %v", i, err)
+		}
+	}
+	if got := localEVPNNLRIs(t, srv); len(got) != 4 {
+		t.Fatalf("local EVPN paths after the operator's withdraws = %v, want the exporter's four", got)
+	}
+	for i := range withdraw {
+		if err := withdraw[i](exporter); err != nil {
+			t.Fatalf("exporter withdraw %d: %v", i, err)
+		}
+	}
+	if got := localEVPNNLRIs(t, srv); len(got) != 0 {
+		t.Fatalf("local EVPN paths after the exporter's withdraws = %v, want none", got)
+	}
+
+	// The other way round: the operator's routes are the operator's.
+	for i := range push {
+		if err := push[i](operator); err != nil {
+			t.Fatalf("operator push %d: %v", i, err)
+		}
+		if err := push[i](exporter); !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+			t.Fatalf("exporter push %d over the operator's route = %v, want ErrAdvertisedByAnotherProducer", i, err)
+		}
+		if err := withdraw[i](exporter); err != nil {
+			t.Fatalf("exporter withdraw %d: %v", i, err)
+		}
+	}
+	if got := localEVPNNLRIs(t, srv); len(got) != 4 {
+		t.Fatalf("local EVPN paths after the exporter's withdraws = %v, want the operator's four", got)
 	}
 }

@@ -81,6 +81,7 @@ func (e *EVPNExporter) SetBDIRB(bdID uint16, cfg *BDIRBExportConfig) {
 	}
 	if cloned == nil {
 		clear(st.localHosts)
+		maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
 		e.withdrawAllHostsLocked(bdID, st)
 		e.refillMACsLocked(bdID, st)
 		return
@@ -106,6 +107,7 @@ func (e *EVPNExporter) ClearBDIRB(bdID uint16) {
 		return
 	}
 	clear(st.localHosts)
+	maps.DeleteFunc(st.refused, func(k bgp.EVPNMACKey, _ struct{}) bool { return k.IPAddr != "" })
 	e.withdrawAllHostsLocked(bdID, st)
 	e.refillMACsLocked(bdID, st)
 }
@@ -136,6 +138,7 @@ func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.
 	}
 	delete(st.localHosts, key)
 	delete(st.waitingHosts, key)
+	delete(st.refused, key)
 	if _, adv := st.advertisedHosts[key]; !adv {
 		return
 	}
@@ -289,12 +292,13 @@ func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVP
 		return nil
 	}
 	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
-		e.logger.Error("advertise RT2 MAC+IP for local IRB host",
-			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr), zap.Error(err))
+		e.logPushErrorLocked(st, key, "advertise RT2 MAC+IP for local IRB host", err,
+			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr))
 		return err
 	}
 	st.advertisedHosts[key] = struct{}{}
 	delete(st.waitingHosts, key)
+	delete(st.refused, key)
 	e.logger.Info("auto-advertised local IRB host as EVPN RT2 MAC+IP",
 		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr),
 		zap.String("l2_sid", r.SRv6SID), zap.String("l3_sid", r.L3SRv6SID), zap.Bool("asymmetric", cfg.Asymmetric))
