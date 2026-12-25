@@ -65,11 +65,13 @@ sudo ip netns exec end-t-router2 ../../out/bin/vinbero -s http://127.0.0.1:8082 
 
 ### 3. テスト
 
+VRF を指定した End.T は、next hop の neighbour が未解決のとき kernel に渡さず `XDP_DROP` で捨てます。また `vinberod` は End.T の neighbour を自動では保ちません。`test.sh` と同じく、`vinberod` の起動後に `vrf100` で NDP を解決してから ping を送ります。
+
 ```bash
+sudo ip netns exec end-t-router2 ip vrf exec vrf100 ping6 -c 1 fc00:23::1
+sudo ip netns exec end-t-router2 ip vrf exec vrf100 ping6 -c 1 fc00:12::1
 sudo ip netns exec end-t-host1 ping -c 3 172.0.2.1
 ```
-
-bpf_fib_lookupはNDP解決済みのnext-hopを要求するため、setup.shで事前にrouter間のNDPを解決しています。
 
 ### 4. 環境のクリーンアップ
 
