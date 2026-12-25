@@ -8,10 +8,11 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
 // VrfBgpService binds a VRF to its BGP route-target policy across all
 // supported address families (L3VPN VPNv4 / VPNv6, EVPN, MUP IPv4 /
-// IPv6). A received route is accepted only when one of its route
-// targets matches the binding's per-family import RTs; advertised
-// routes carry the per-family export RTs. default_locator names the
-// locator the VRF's local Endpoint SIDs are allocated from.
+// IPv6, and registered RD-bearing opaque families). A received route is
+// accepted only when one of its route targets matches the binding's
+// per-family import RTs; advertised routes carry the per-family export
+// RTs. default_locator names the locator the VRF's local Endpoint SIDs are
+// allocated from.
 //
 // VrfBgpBind creates the VRF object in VrfService if absent. When L3VPN
 // auto-advertise is on and redistribute is non-empty, the VRF's Linux VRF
@@ -92,7 +93,8 @@ message VrfBgpBinding {
   uint32 max_prefixes = 8; // cap on auto-advertised prefixes for this VRF; 0 = unlimited
 
   // Primary form. Maps family name to its per-family RT policy.
-  // family key is one of: "vpnv4", "vpnv6", "evpn", "mup_ipv4", "mup_ipv6".
+  // family key is one of: "vpnv4", "vpnv6", "evpn", "mup_ipv4", "mup_ipv6",
+  // or a registered RD-bearing (has_rd=true) opaque family.
   map<string, VrfBgpFamily> families = 9;
 
   // RFC 9433 6.6 GTP4 downlink source-embed prefix for MUP T1ST routes

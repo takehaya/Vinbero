@@ -1328,11 +1328,11 @@ type CplanePluginRegisterRequest struct {
 	// ordinary service SID. Standardized codepoints cannot be claimed.
 	EndpointBehaviors []uint32 `protobuf:"varint,5,rep,packed,name=endpoint_behaviors,json=endpointBehaviors,proto3" json:"endpoint_behaviors,omitempty"`
 	// Capabilities are what this plugin is allowed to do, by name:
-	// "headend", "advertise", "local_sid". The daemon links only the host
-	// functions they cover, so a capability that was not granted is not a
-	// call that fails but a function the module cannot reach. An empty list
-	// leaves the plugin able to observe and to log, which is a real way to
-	// run one.
+	// "headend", "advertise", "local_sid", "mup", "evpn". The daemon links
+	// only the host functions they cover (and checks "mup" / "evpn" on input
+	// delegations), so a capability that was not granted cannot be exercised.
+	// An empty list leaves the plugin able to observe and to log, which is a
+	// real way to run one.
 	Capabilities []string `protobuf:"bytes,7,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	// TickIntervalMs asks for the plugin's on_tick export to be called at
 	// this rate. Zero leaves it undriven, which is right for a purely
@@ -1492,11 +1492,12 @@ type CplanePluginScope struct {
 	Locators []string `protobuf:"bytes,1,rep,name=locators,proto3" json:"locators,omitempty"`
 	// Vrfs are the VRFs this plugin may originate VPN and RD-bearing
 	// opaque-family routes into, decapsulate its local SIDs into
-	// (decap_vrf), and install headend entries in, by name. The route
+	// (decap_vrf), install headend entries in, and delegate MUP session
+	// routes in (CplaneInputContext.mup_vrf), by name. The route
 	// distinguisher and route targets of an advertised route come from the
 	// VRF's binding rather than from the plugin, so a plugin cannot name a
 	// VPN it was not given. The global VRF needs no entry here for a headend
-	// entry.
+	// entry or for an empty mup_vrf.
 	Vrfs []string `protobuf:"bytes,2,rep,name=vrfs,proto3" json:"vrfs,omitempty"`
 	// HeadendPrefixes bound the trigger prefixes this plugin may install
 	// headend entries for, in CIDR form. A declared prefix must be
@@ -2600,7 +2601,7 @@ type CplaneInputPolicy struct {
 	// 1..64 grants).
 	Contexts []*CplaneInputContext `protobuf:"bytes,2,rep,name=contexts,proto3" json:"contexts,omitempty"`
 	// Maximum concurrent paths the host holds in the plugin's input view; 0
-	// means 4096, at most 65536. Reaching it fails the input strictly,
+	// means 4096, at most 65536. Exceeding it fails the input strictly,
 	// removing the plugin's outputs until a replay completes.
 	MaxPaths uint32 `protobuf:"varint,3,opt,name=max_paths,json=maxPaths,proto3" json:"max_paths,omitempty"`
 	// Opt-in grouping of contiguous snapshot replay route events and already

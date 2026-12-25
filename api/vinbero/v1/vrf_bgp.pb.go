@@ -96,7 +96,8 @@ type VrfBgpBinding struct {
 	Redistribute   []string `protobuf:"bytes,7,rep,name=redistribute,proto3" json:"redistribute,omitempty"`                           // "connected"/"static" protocols auto-advertised; empty = receive-only
 	MaxPrefixes    uint32   `protobuf:"varint,8,opt,name=max_prefixes,json=maxPrefixes,proto3" json:"max_prefixes,omitempty"`         // cap on auto-advertised prefixes for this VRF; 0 = unlimited
 	// Primary form. Maps family name to its per-family RT policy.
-	// family key is one of: "vpnv4", "vpnv6", "evpn", "mup_ipv4", "mup_ipv6".
+	// family key is one of: "vpnv4", "vpnv6", "evpn", "mup_ipv4", "mup_ipv6",
+	// or a registered RD-bearing (has_rd=true) opaque family.
 	Families map[string]*VrfBgpFamily `protobuf:"bytes,9,rep,name=families,proto3" json:"families,omitempty" protobuf_key:"bytes,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
 	// RFC 9433 6.6 GTP4 downlink source-embed prefix for MUP T1ST routes
 	// received under this binding's rd: the downlink outer IPv6 source

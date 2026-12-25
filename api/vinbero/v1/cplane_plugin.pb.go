@@ -1604,10 +1604,12 @@ func (x *PluginHeadendEntry) GetVrf() string {
 // PluginAdvertisedRoute is one route the plugin wants originated.
 //
 // VPN (vpnv4, vpnv6), IPv6 unicast and the operator-defined opaque BGP
-// families in the plugin's scope (opaque_nlri) are expressible here; EVPN,
-// MUP and full-path composition advertisements have their own messages. A
-// plugin's own SRv6 behavior rides on the Prefix-SID attribute as a
-// codepoint inside the SID TLV, not a family of its own.
+// families in the plugin's scope (opaque_nlri) are the families a plugin may
+// originate (PluginBgpAdvertisement is the full-path composition form for
+// the same families; PluginEvpnForward and PluginMupUplink declare
+// data-plane forwarding entries, not BGP advertisements). A plugin's own
+// SRv6 behavior rides on the Prefix-SID attribute as a codepoint inside the
+// SID TLV, not a family of its own.
 type PluginAdvertisedRoute struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
