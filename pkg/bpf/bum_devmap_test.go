@@ -137,8 +137,8 @@ func TestBumDevmapSync(t *testing.T) {
 	if got := sortedKeys(flood); !slices.Equal(got, want) {
 		t.Fatalf("flood devmap keys = %#x, want %#x", got, want)
 	}
-	if flood[1].ProgFD != 0 || flood[1].Ifindex != 1 {
-		t.Errorf("AC entry = %+v, want ifindex 1 without a program", flood[1])
+	if flood[1].ProgFD == 0 || flood[1].Ifindex != 1 {
+		t.Errorf("AC entry = %+v, want ifindex 1 with the egress program", flood[1])
 	}
 	// The kernel reports the attached program by ID, not by fd.
 	info, err := s.egress.Info()

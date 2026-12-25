@@ -290,7 +290,7 @@ func TestXDPProgEndpointRefusesTenantContext(t *testing.T) {
 
 	t.Run("End from a tenant context", func(t *testing.T) {
 		setCtx(t, 1, actionEnd)
-		ret, out, err := h.objs.TailcallEndpointEnd.Test(pkt)
+		ret, out, err := runXDPProg(h.objs.TailcallEndpointEnd, pkt, xdpMdCtx{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -304,7 +304,7 @@ func TestXDPProgEndpointRefusesTenantContext(t *testing.T) {
 
 	t.Run("End from the global VRF", func(t *testing.T) {
 		setCtx(t, 0, actionEnd)
-		_, out, err := h.objs.TailcallEndpointEnd.Test(pkt)
+		_, out, err := runXDPProg(h.objs.TailcallEndpointEnd, pkt, xdpMdCtx{})
 		if err != nil {
 			t.Fatal(err)
 		}

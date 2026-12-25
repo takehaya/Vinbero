@@ -164,8 +164,8 @@ type Applier struct {
 	mupT1ST      map[mupT1STKey]*mupSessionState
 	mupT2ST      map[mupT2STKey]*mupSessionState
 	mupSlots     mupSlotTable
-	mupISD       map[mupISDKey]mupISDEntry
-	mupDSD       map[mupDSDKey]mupDSDEntry
+	mupISD       map[mupISDKey]*mupISDEntry
+	mupDSD       map[mupDSDKey]*mupDSDEntry
 	mupGateRefs  map[mupGateKey]int
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]failureNote
@@ -242,8 +242,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		evpn:         newEVPNTable(),
 		mupT1ST:      make(map[mupT1STKey]*mupSessionState),
 		mupT2ST:      make(map[mupT2STKey]*mupSessionState),
-		mupISD:       make(map[mupISDKey]mupISDEntry),
-		mupDSD:       make(map[mupDSDKey]mupDSDEntry),
+		mupISD:       make(map[mupISDKey]*mupISDEntry),
+		mupDSD:       make(map[mupDSDKey]*mupDSDEntry),
 		mupGateRefs:  make(map[mupGateKey]int),
 		mupGateDebt:  make(map[mupGateKey]int),
 		mupT1STStale: make(map[mupT1STEntry]failureNote),
@@ -395,7 +395,7 @@ func (a *Applier) Apply(ev bgp.RouteEvent) {
 	case ev.EVPN != nil:
 		a.applyEVPN(ev)
 	case ev.MUP != nil:
-		a.applyMUP(ev.Family, ev.MUP, ev.Source, ev.IsWithdraw)
+		a.applyMUP(ev.Family, ev.MUP, mupPathOrigin{source: ev.Source, llgrStale: ev.LLGRStale}, ev.IsWithdraw)
 	}
 }
 
@@ -884,15 +884,27 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 		u.setPath(prefix, src, nextHop, llgrStale)
 	}
 	if err := a.writeUnicastLocked(prefix); err != nil {
-		msg := "install unicast route"
-		if len(u.paths[prefix]) == 0 {
-			msg = "withdraw unicast route"
-		}
-		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
+		a.logUnicastWriteError(prefix, err)
 		return
 	}
 	if r, ok := u.installed[prefix]; ok {
 		a.logger.Info("unicast route installed", r.logFields(prefix)...)
+	}
+}
+
+// logUnicastWriteError logs the failed write of prefix's route with its
+// prefix, unless the install awaits the copy of the main table, which the
+// write after the copy is filled reports if it is refused again, or was
+// logged already. Callers hold a.unicast.mu.
+func (a *Applier) logUnicastWriteError(prefix netip.Prefix, err error) {
+	switch {
+	case errors.Is(err, errAwaitingCopy):
+		a.logger.Debug("unicast route waits for the routes its next hops are resolved over", zap.String("prefix", prefix.String()), zap.Error(err))
+	case errors.Is(err, errReported):
+	case len(a.unicast.paths[prefix]) == 0:
+		a.logger.Error("withdraw unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
+	default:
+		a.logger.Error("install unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
 	}
 }
 
