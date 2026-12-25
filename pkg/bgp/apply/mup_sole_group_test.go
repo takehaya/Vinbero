@@ -28,6 +28,24 @@ type soleGroupCase struct {
 	deleteErr bool // removals fail during the evaluation
 }
 
+// soleGroupFake lists the headend owners of every VRF, as the map does (the
+// shared fake lists them all in VRF 0).
+type soleGroupFake struct {
+	*mupOwnedUplinkFake
+}
+
+func (f soleGroupFake) ListHeadendV4OwnerIDs() (map[bpf.HeadendID]bpf.OwnerTag, error) {
+	out := make(map[bpf.HeadendID]bpf.OwnerTag, len(f.v4owners))
+	for k, o := range f.v4owners {
+		var id bpf.HeadendID
+		if _, err := fmt.Sscanf(k, "vrf %d %s", &id.VRF, &id.Prefix); err != nil {
+			id = bpf.HeadendID{Prefix: k}
+		}
+		out[id] = o
+	}
+	return out, nil
+}
+
 // soleGroupWorld builds the state of c and returns the applier and its fake.
 func soleGroupWorld(t *testing.T, c soleGroupCase) (*Applier, *mupOwnedUplinkFake, *vrfbgp.Manager) {
 	t.Helper()
@@ -42,7 +60,7 @@ func soleGroupWorld(t *testing.T, c soleGroupCase) (*Applier, *mupOwnedUplinkFak
 		_ = dp.CreateHeadendV4In(vrfA, "10.1.0.1/32", entry, earlier)
 		_ = dp.CreateMupUplinkV4Owned(vrfA, "192.0.2.100", 0x100, 32, entry, earlier)
 	}
-	a := NewApplier(dp, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a := NewApplier(soleGroupFake{dp}, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	a.SetTrackedRetry(func() {})
 	ev := withRTs(dupT1ST("65100:1", 0x100, false), "100:1")
 	if c.uplink {
@@ -80,7 +98,7 @@ func soleGroupWorld(t *testing.T, c soleGroupCase) (*Applier, *mupOwnedUplinkFak
 	a.mupMu.Lock()
 	for _, st := range a.mupT1ST {
 		if c.newSID {
-			st.route.SRv6SID = "fd00:2:2:c::"
+			st.route.SRv6SID = "fd00:2:3:b::" // a locator byte, before the args
 		}
 	}
 	for _, st := range a.mupT2ST {
@@ -159,6 +177,7 @@ func soleGroupSnapshot(a *Applier, dp *mupOwnedUplinkFake, failed int) soleGroup
 // changed, and with writes or removals failing.
 func TestMUPSoleGroupMatchesOrderedEvaluation(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
+	seen := map[string]int{}
 	for i := 0; i < 400; i++ {
 		c := soleGroupCase{uplink: rng.IntN(2) == 0, retained: rng.IntN(3) == 0, install: rng.IntN(4) != 0,
 			move: rng.IntN(2) == 0, withdraw: rng.IntN(4) == 0, newSID: rng.IntN(3) == 0,
@@ -187,5 +206,37 @@ func TestMUPSoleGroupMatchesOrderedEvaluation(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("case %d %+v:\none evaluation: %+v\nordered:        %+v", i, c, got, want)
 		}
+		countSoleGroupOutcome(fast, seen)
+	}
+	// The cases reach each state the evaluation can leave a session in.
+	for _, o := range []string{"installed", "installed in vrf-b", "waiting", "withdrawn", "failed"} {
+		if seen[o] == 0 {
+			t.Errorf("no case left a session %s: %v", o, seen)
+		}
+	}
+}
+
+func countSoleGroupOutcome(a *Applier, seen map[string]int) {
+	vrfB, _ := a.vrfBindings.VRF().IDForName("vrf-b")
+	for _, st := range a.mupT1ST {
+		countSoleSession(st, st.headendVRF == vrfB, seen)
+	}
+	for _, st := range a.mupT2ST {
+		countSoleSession(st, st.instance == vrfB, seen)
+	}
+}
+
+func countSoleSession(st *mupSessionState, inB bool, seen map[string]int) {
+	switch {
+	case st.withdrawn:
+		seen["withdrawn"]++
+	case st.heldBy != "":
+		seen["waiting"]++
+	case st.installedSID != "" && inB:
+		seen["installed in vrf-b"]++
+	case st.installedSID != "":
+		seen["installed"]++
+	default:
+		seen["failed"]++
 	}
 }
