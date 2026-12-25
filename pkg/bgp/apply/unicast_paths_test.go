@@ -1,10 +1,13 @@
 package apply
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -43,15 +46,17 @@ func unicastWithdrawFrom(src bgp.PathSource, p netip.Prefix) bgp.RouteEvent {
 }
 
 // refusingFib is a kernelFib that refuses routes over the next hops in refuse,
-// as the kernel does with a gateway it cannot reach, and counts the writes.
+// as the kernel does with a gateway it cannot reach, fails those over the next
+// hops in fail with their error, and counts the writes.
 type refusingFib struct {
 	*kernelFib
 	refuse map[netip.Addr]bool
+	fail   map[netip.Addr]error
 	writes int
 }
 
 func newRefusingFib(earlier ...netip.Prefix) *refusingFib {
-	f := &refusingFib{kernelFib: newKernelFib(earlier...), refuse: map[netip.Addr]bool{}}
+	f := &refusingFib{kernelFib: newKernelFib(earlier...), refuse: map[netip.Addr]bool{}, fail: map[netip.Addr]error{}}
 	f.onWrite = func() { f.writes++ }
 	return f
 }
@@ -60,6 +65,10 @@ func (f *refusingFib) Add(r fib.Route) error {
 	if len(r.NextHops) == 1 && f.refuse[r.NextHops[0].Gw] {
 		f.writes++
 		return unix.EHOSTUNREACH
+	}
+	if len(r.NextHops) == 1 && f.fail[r.NextHops[0].Gw] != nil {
+		f.writes++
+		return f.fail[r.NextHops[0].Gw]
 	}
 	return f.kernelFib.Add(r)
 }
@@ -168,6 +177,56 @@ func TestUnicastRefusedNextHopUsesOtherPeer(t *testing.T) {
 			wantGateway(t, kf, hopB)
 			if pending, _ := unicastState(a, sharedPrefix); pending {
 				t.Error("pending, though the prefix has a route")
+			}
+		})
+	}
+}
+
+// A write over the preferred next hop that fails for another reason than a
+// gateway the kernel refuses (here a full socket buffer) leaves the prefix on
+// the next hop written and pending, so the unicast pass moves it back once the
+// write succeeds, though neither an UPDATE nor a change of the kernel's routes
+// comes. The passes that leave it as it was do not log it again.
+func TestUnicastTransientFailureReturnsToPreferred(t *testing.T) {
+	for name, fail := range map[string]func(a *Applier){
+		"on an UPDATE": func(a *Applier) { a.Apply(unicastFrom(fromA, sharedPrefix, hopA)) },
+		"on a rewrite after the kernel removed the route": func(a *Applier) {
+			if _, err := a.kernelRouteGone(sharedPrefix); err != nil {
+				t.Fatalf("kernelRouteGone = %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kf := newRefusingFib()
+			core, logs := observer.New(zapcore.WarnLevel)
+			a := newUnicastApplier(t, kf, false, zap.New(core))
+			requests := countRetryRequests(a)
+			a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+			if name != "on an UPDATE" {
+				a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+			}
+			kf.fail[hopA] = unix.ENOBUFS
+			fail(a)
+			wantGateway(t, kf, hopB)
+			if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
+				t.Fatalf("pending %v, requests %d; want pending and 1 request", pending, requests.Load())
+			}
+			var tw *TrackedWriteError
+			if err := a.ReconcileUnicast(); !errors.As(err, &tw) || tw.Unicast != 1 {
+				t.Fatalf("ReconcileUnicast = %v with the preferred write still failing, want 1 unicast prefix", err)
+			}
+			wantGateway(t, kf, hopB)
+			const warn = "unicast route installed over a less preferred path"
+			if n := logs.FilterMessage(warn).Len(); n != 1 {
+				t.Errorf("%d warnings %q, want 1", n, warn)
+			}
+			delete(kf.fail, hopA)
+			if err := a.ReconcileUnicast(); err != nil {
+				t.Fatalf("ReconcileUnicast = %v", err)
+			}
+			wantGateway(t, kf, hopA)
+			if pending, _ := unicastState(a, sharedPrefix); pending {
+				t.Error("pending after the preferred next hop was written")
 			}
 		})
 	}

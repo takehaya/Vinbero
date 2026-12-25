@@ -134,7 +134,7 @@ When an L3VPN ECMP group or trigger is deleted while some L3VPN prefix (EVPN RT5
 IPv6 unicast routes go into the kernel FIB. Routes are remembered per peer (per path with ADD-PATH), and one of them is chosen and written per prefix. Routes from several peers are not combined into multipath.
 
 - The choice goes by lowest peer address first and, within the same peer, lowest ADD-PATH path id first. Arrival order does not matter. LOCAL_PREF, AS_PATH and MED are not considered.
-- If the kernel rejects the next hop of the chosen route, the next route is tried. When the next route is written, a warning is logged.
+- If the kernel rejects the next hop of the chosen route, the next route is tried. When the next route is written, a warning is logged. When the write over the chosen route failed for another reason than the kernel rejecting its next hop (a full socket buffer or a timeout, for example), the prefix also stays pending rewrite over the route written, and the step that rewrites the unicast kernel routes tries the chosen route again, because no change of the kernel's routes would. While it keeps failing, the warning is not logged again.
 - When the route in use is withdrawn, the prefix switches to one of the remaining routes. The kernel route is deleted only when the last route is withdrawn. If the most preferred route is still in use after a withdraw, nothing is written to the kernel (a prefix pending rewrite is rewritten).
 - When a plugin claims one of the routes, the other peers' routes for the same prefix stop reaching the applier as well, and the kernel route is deleted. When the claimed route goes away, one of the remaining routes is chosen and written again.
 

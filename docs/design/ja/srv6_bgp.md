@@ -134,7 +134,7 @@ L3VPN の ECMP group や trigger を消したときに、書き込みに失敗�
 IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと (ADD-PATH では path ごと) に覚え、prefix ごとに 1 本を選んで書き込みます。複数の peer の経路を multipath にはしません。
 
 - 選ぶ順は、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
-- 選んだ経路の next hop を kernel が受け付けなければ、次の経路を試します。次の経路を書き込めたときは warning を出します。
+- 選んだ経路の next hop を kernel が受け付けなければ、次の経路を試します。次の経路を書き込めたときは warning を出します。選んだ経路の書き込みが、kernel が next hop を受け付けないこと以外の理由 (socket buffer の不足や timeout など) で失敗したときは、書き込んだ経路のまま書き直し待ちにもなり、unicast の kernel の経路だけを書き直す処理で選んだ経路をもう一度試します。kernel の経路が変わることを待っても、試し直す機会は来ないためです。失敗が続く間、warning は繰り返し出しません。
 - 使っている経路が withdraw されると、残りの経路へ切り替えます。kernel の経路を消すのは、最後の経路が withdraw されたときだけです。withdraw の後も、いちばん優先する経路を使ったままなら、kernel には書き込みません (書き直し待ちの prefix は書き直します)。
 - plugin が経路の 1 つを claim すると、同じ prefix のほかの peer の経路も applier には渡らず、kernel の経路は消えます。claim された経路が無くなると、残りの経路を書き込みます。
 

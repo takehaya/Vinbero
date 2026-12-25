@@ -247,7 +247,7 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 		err = a.fib.Add(r)
 		switch {
 		case err == nil:
-			a.unicastInstalledLocked(p, unicastRoute{hop: hop, via: via}, refused)
+			a.unicastInstalledLocked(p, unicastRoute{hop: hop, via: via}, refused, false)
 			a.unicast.setGateways(p, tried)
 			return true, nil
 		case gatewayRefused(err):
