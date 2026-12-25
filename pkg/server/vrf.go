@@ -499,7 +499,10 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 			abort()
 		}
 	}()
-	ifindex := s.deleteIfindexLocked(name, v)
+	ifindexes, err := s.deleteIfindexesLocked(name, v)
+	if err != nil {
+		return fail(fmt.Sprintf("failed to check SID references: %v", err))
+	}
 	// Hold the grant lease across the grant-reference check and the device
 	// teardown below. A plugin's decap-grant install takes the same lock across
 	// its VRF resolve and grant write, so a grant cannot appear for this
@@ -513,8 +516,10 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 		s.grantLease.Lock()
 		defer s.grantLease.Unlock()
 	}
-	if reason := s.sidReferenceRefusalLocked(ifindex); reason != "" {
-		return fail(reason)
+	for _, ifindex := range ifindexes {
+		if reason := s.sidReferenceRefusalLocked(ifindex); reason != "" {
+			return fail(reason)
+		}
 	}
 	if reason := s.tearDownVrfLocked(name, v); reason != "" {
 		return fail(reason)
@@ -546,18 +551,44 @@ func (s *VrfServer) deleteRefusalLocked(name string, v vrf.VRF) string {
 	return ""
 }
 
-// deleteIfindexLocked returns the ifindex the SID reference check of a
-// delete runs on (0: none). A deviceless VRF can still shadow a same-named
-// raw kernel device that SIDs reference, so fall back to a best-effort name
-// resolve. Caller holds s.mu.
-func (s *VrfServer) deleteIfindexLocked(name string, v vrf.VRF) uint32 {
-	var ifindex uint32
+// deleteIfindexesLocked returns the ifindexes the SID reference check of a
+// delete runs on. For a VRF with a device facet they are the recorded
+// ifindex and the one the name resolves to now (deviceIfindexes): the two
+// differ after the device was re-created outside Vinbero, and the delete
+// goes by name. A deviceless VRF can still shadow a same-named raw kernel
+// device that SIDs reference, so its name is resolved best-effort; nothing
+// is deleted for it. Caller holds s.mu.
+func (s *VrfServer) deleteIfindexesLocked(name string, v vrf.VRF) ([]uint32, error) {
 	if v.Device != nil {
-		ifindex = v.Device.Ifindex
-	} else if resolved, err := s.resolve(name); err == nil {
-		ifindex = resolved
+		return s.deviceIfindexes(name, v.Device.Ifindex)
 	}
-	return ifindex
+	if resolved, err := s.resolve(name); err == nil && resolved != 0 {
+		return []uint32{resolved}, nil
+	}
+	return nil, nil
+}
+
+// deviceIfindexes returns the ifindex recorded for a device Vinbero manages
+// and, when it differs, the ifindex its name resolves to now. A delete of
+// the device goes by name, so it removes the second one; a reference check
+// on the recorded one alone would pass for a SID made after the device was
+// re-created outside Vinbero and leave that SID on a missing device. A
+// lookup that fails other than with "no such interface" is returned: it
+// cannot rule out the device the delete would remove.
+func (s *VrfServer) deviceIfindexes(name string, recorded uint32) ([]uint32, error) {
+	var out []uint32
+	if recorded != 0 {
+		out = append(out, recorded)
+	}
+	current, err := s.resolve(name)
+	switch {
+	case errors.Is(err, vrf.ErrInterfaceGone):
+	case err != nil:
+		return nil, fmt.Errorf("look up device %q: %w", name, err)
+	case current != 0 && current != recorded:
+		out = append(out, current)
+	}
+	return out, nil
 }
 
 // sidReferenceRefusalLocked returns why a VRF device at ifindex cannot be
@@ -761,12 +792,20 @@ func (s *VrfServer) VrfBridgeDetach(
 	if s.evpn != nil {
 		selfSIDs = s.evpn.SIDsForBD(v.Bridge.BdID)
 	}
-	ref, err := findBridgeReference(s.sids, v.Bridge.Ifindex, selfSIDs)
+	// The delete below goes by name: check the bridge the name holds now
+	// too, which is another one when it was re-created outside Vinbero.
+	ifindexes, err := s.deviceIfindexes(v.Bridge.Name, v.Bridge.Ifindex)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to check SID references: %w", err))
 	}
-	if ref != "" {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("bridge is referenced by SID %s", ref))
+	for _, ifindex := range ifindexes {
+		ref, err := findBridgeReference(s.sids, ifindex, selfSIDs)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to check SID references: %w", err))
+		}
+		if ref != "" {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("bridge is referenced by SID %s", ref))
+		}
 	}
 	if err := s.refuseRuntimeMembers(v.Bridge.Name); err != nil {
 		return nil, err
@@ -774,7 +813,9 @@ func (s *VrfServer) VrfBridgeDetach(
 	if err := s.bridges.DeleteBridge(v.Bridge.Name); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("delete bridge: %w", err))
 	}
-	s.fdb.UnregisterBridge(int(v.Bridge.Ifindex))
+	for _, ifindex := range ifindexes {
+		s.fdb.UnregisterBridge(int(ifindex))
+	}
 	if s.evpn != nil {
 		s.evpn.Disable(v.Bridge.BdID)
 	}

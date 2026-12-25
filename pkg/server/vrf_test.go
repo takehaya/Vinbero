@@ -68,7 +68,7 @@ func fakeResolver(name string) (uint32, error) {
 	case "eth1":
 		return 11, nil
 	}
-	return 0, fmt.Errorf("no such interface %q", name)
+	return 0, fmt.Errorf("%w: %q", vrf.ErrInterfaceGone, name)
 }
 
 // fakeVrfDeviceOps records device create/delete calls; create hands out
