@@ -235,7 +235,7 @@ RFC 9800 の Section 5 は、block の C-SID の値を、どのノードでも�
 
 受け取った経路は検査しません。相手の SID の node C-SID が手元で使用中の function と一致するかを見るには、受け取った経路ごとに allocator を引き、すでに出した警告の記録を持つ必要があるからです。
 
-帯には 7,680 個の function が入ります。それより多く使うノードは、たとえば `function_auto_end: 0xfffe` のように範囲を明示します。domain がノードをほかの値で番号付けしているなら、0xE000 より下の範囲でもかまいません。範囲がいっぱいになると、自動の割り当ては、locator の名前、その範囲、2 つの設定の名前を含むエラーで失敗します。
+帯には 7,680 個の function が入ります。それより多く使うノードは、たとえば `function_auto_start: 0xe000` と `function_auto_end: 0xfffe` のように両方の境界を書きます。domain がノードをほかの値で番号付けしているなら、0xE000 より下の範囲でもかまいません。片方の境界だけを書くと、書いていない境界は uSID locator でも 16 または 65534 と読みます。そのため `function_auto_end: 0xfffe` だけでは 16〜65534 に戻り、その function は node C-SID と一致しえます。範囲がいっぱいになると、自動の割り当ては、locator の名前、その範囲、2 つの設定の名前を含み、両方を書くよう求めるエラーで失敗します。
 
 #### 前の版からの upgrade
 
@@ -243,6 +243,7 @@ RFC 9800 の Section 5 は、block の C-SID の値を、どのノードでも�
 
 - `bgp.locators[]` の uSID locator で `function_auto_start` と `function_auto_end` を書いていないものは、新しい function を 0xE000 から渡します。前の版が割り当てた service SID は、最初の起動で値を保ちます。graceful restart が pin された map から取り戻すものと、state file の `service_sids` が VRF や bridge domain について記録しているものです ([persistence.md](persistence.md#auto-advertise-の-service-sid))。そのため、それらの経路は撤回されず、広告し直されることもありません。locator には両方の帯の function が混ざり、log はその locator について 1 回警告します。前の範囲を保つには `function_auto_start: 16` と `function_auto_end: 65534` を書きます。このときは、起動のたびに LIB の帯より下の function が使われているという警告が log に出ます。範囲が block の uSID locator の node C-SID を含めば、その警告も出ます
 - 範囲を明示した locator と、API で作って state file に保存された locator は、範囲が変わりません。意味が変わるのは、`bgp.locators[]` に `0` と `0` を両方書いた場合だけです。前の版は書いた 0 を書いていないものとして読んだので、これは 16〜65534 になりました。これからは自動の割り当てなしを意味します。片方の境界だけに書いた 0 は、今も 16 または 65534 と読みます
+- 範囲のない uSID locator では、手で pin した 0xE000〜0xFDFF の function が、自動で渡した function とぶつかることがあります。前の版では自動の SID は 16 から始まりましたが、これからは起動時に作る service SID などが 0xE000 から先に取ります。そのため、その後に登録する pin した function は使用中として失敗します。function は、既定の帯が空けている 0xFE00 以上に pin してください
 - 範囲が 0 と 0 の locator は、自動では何も渡しません。前の版では、classic の locator と、node の bit が 0 でない REPLACE-C-SID の locator は、function 0 を 1 回だけ渡していました
 - どちらの境界も指定しない create の要求 (`LocatorCreate`、`vinbero locator create`) は、behavior の既定を受け取ります。前の版では、境界のない `LocatorCreate` の要求は 0〜0 になり、その locator は、classic の locator と、node の bit が 0 でない REPLACE-C-SID の locator の function 0 のほかには自動で何も渡しませんでした。一方、2 つの flag を省いた `vinbero locator create` は 0x10〜0xFFFE を送っていたので、そうして作る uSID locator はこれからは LIB の帯を使います。flag を 1 つだけ指定したときは、もう片方は今も 0x10 または 0xFFFE です。前の版の vinberod は 2 つの flag のない create を 0〜0 にするので、daemon をまだ upgrade していないときは 2 つとも指定します。前の proto から作った client は 0 の field を送らないので、その 0 と 0 はこれからは未指定と読まれます。自動の割り当てのない locator を作るには、field が `optional` になったこの proto から作った client で 0 と 0 を送ります。たとえば `vinbero locator create --function-auto-start 0 --function-auto-end 0` です
 

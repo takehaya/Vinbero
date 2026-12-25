@@ -1,9 +1,13 @@
 package main
 
 import (
+	"net/netip"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
@@ -78,4 +82,61 @@ func TestRecordToLocator_KeepsTheSavedRange(t *testing.T) {
 			t.Errorf("saved %#x-%#x restored as %#x-%#x", r[0], r[1], loc.FunctionAutoStart, loc.FunctionAutoEnd)
 		}
 	}
+}
+
+// The YAML that configuration.md gives a node that needs more than the LIB
+// band, in both languages, loads into a range that still starts at 0xE000: a
+// documented example that wrote only function_auto_end would read as 16 and
+// hand out functions that equal node C-SIDs.
+func TestConfigToLocator_DocumentedWiderRange(t *testing.T) {
+	for _, doc := range []string{"../../docs/design/en/configuration.md", "../../docs/design/ja/configuration.md"} {
+		y := documentedWiderRangeYAML(t, doc)
+		cfg, err := config.Load(y)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", doc, err)
+		}
+		if len(cfg.BGP.Locators) != 1 {
+			t.Fatalf("%s: %d locators, want 1", doc, len(cfg.BGP.Locators))
+		}
+		loc, err := configToLocator(cfg.BGP.Locators[0])
+		if err != nil {
+			t.Fatalf("%s: configToLocator: %v", doc, err)
+		}
+		m := locator.NewManager()
+		if err := m.Add(loc); err != nil {
+			t.Fatalf("%s: Add: %v", doc, err)
+		}
+		sid, _, err := m.AllocateSID(loc.Name, nil)
+		if err != nil {
+			t.Fatalf("%s: AllocateSID: %v", doc, err)
+		}
+		if want := netip.MustParseAddr("fc00:0:b002:e000::"); sid != want {
+			t.Errorf("%s: first automatic SID %s (range %#x-%#x), want %s",
+				doc, sid, loc.FunctionAutoStart, loc.FunctionAutoEnd, want)
+		}
+		if loc.FunctionAutoEnd != 0xfffe {
+			t.Errorf("%s: range ends at %#x, want 0xfffe", doc, loc.FunctionAutoEnd)
+		}
+	}
+}
+
+// documentedWiderRangeYAML returns the one yaml block of doc that writes
+// function_auto_end.
+func documentedWiderRangeYAML(t *testing.T, doc string) string {
+	t.Helper()
+	b, err := os.ReadFile(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, block := range strings.Split(string(b), "```yaml\n")[1:] {
+		body, _, ok := strings.Cut(block, "```")
+		if ok && strings.Contains(body, "function_auto_end:") {
+			found = append(found, body)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%s: %d yaml blocks write function_auto_end, want 1", doc, len(found))
+	}
+	return found[0]
 }

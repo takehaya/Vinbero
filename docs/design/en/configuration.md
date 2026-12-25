@@ -386,9 +386,9 @@ Registers SRv6 locators at startup, before the BGP sessions start, so that auto-
 | `prefix` | string | — | IPv6 prefix, block + node bits long |
 | `block_len` / `node_len` / `function_len` / `argument_len` | uint8 | — | Bit lengths of the SID structure |
 | `behavior` | string | `classic` | `classic`, `usid` or `replace_csid` |
-| `function_auto_start` / `function_auto_end` | uint32 | the default of `behavior` (below) | Inclusive bounds of the functions handed out automatically. 0 and 0 mean no automatic allocation. Otherwise, when one bound is written, a bound not written or written as 0 is 16 or 65534 |
+| `function_auto_start` / `function_auto_end` | uint32 | the default of `behavior` (below) | Inclusive bounds of the functions handed out automatically. 0 and 0 mean no automatic allocation. Otherwise, when one bound is written, a bound not written or written as 0 is 16 or 65534, on a `usid` locator too |
 
-With neither bound written, a `usid` locator takes the LIB band 0xE000–0xFDFF (0xE0000000–0xFDFFFFFF with a 32-bit function), whose functions cannot equal a node C-SID numbered below 0xE000, and `classic` and `replace_csid` take 16–65534, ending below the largest value of a function narrower than 16 bits ([usid.md](usid.md#automatic-function-range-gib--lib)). The band holds 7,680 functions. A node that needs more writes the range out, for example:
+With neither bound written, a `usid` locator takes the LIB band 0xE000–0xFDFF (0xE0000000–0xFDFFFFFF with a 32-bit function), whose functions cannot equal a node C-SID numbered below 0xE000, and `classic` and `replace_csid` take 16–65534, ending below the largest value of a function narrower than 16 bits ([usid.md](usid.md#automatic-function-range-gib--lib)). The band holds 7,680 functions. A node that needs more writes both bounds, for example:
 
 ```yaml
 bgp:
@@ -399,12 +399,15 @@ bgp:
       node_len: 16
       function_len: 16
       behavior: usid
+      function_auto_start: 0xe000
       function_auto_end: 0xfffe
 ```
 
-When the range is full, an automatic allocation fails with an error that names the locator, its range and these two keys.
+Write both. A bound left out while the other is written reads as 16 or 65534, on a `usid` locator too: `function_auto_end: 0xfffe` alone gives 16–65534, the earlier range, whose functions can equal node C-SIDs of the block. The range above also covers 0xFE00 and up, which the default leaves for functions pinned by hand.
 
-Upgrade note: earlier versions gave a locator without these keys 16–65534. A `usid` locator without them now hands out new functions from 0xE000, while the service SIDs an earlier version allocated keep their values at the first start (graceful restart and `service_sids` in the state file), so their routes are not withdrawn. Earlier versions read a 0 written for these keys as unwritten, so `0` and `0` gave 16–65534; they now mean no automatic allocation, while a 0 written for one key still reads as 16 or 65534. Write `function_auto_start: 16` and `function_auto_end: 65534` to keep the earlier range; the log then warns at each start that a function below the LIB band is in use, and also when the range holds the node C-SID of a uSID locator of the block ([usid.md](usid.md#upgrade-from-an-earlier-version)).
+When the range is full, an automatic allocation fails with an error that names the locator, its range and these two keys, and asks for both.
+
+Upgrade note: earlier versions gave a locator without these keys 16–65534. A `usid` locator without them now hands out new functions from 0xE000, while the service SIDs an earlier version allocated keep their values at the first start (graceful restart and `service_sids` in the state file), so their routes are not withdrawn. Earlier versions read a 0 written for these keys as unwritten, so `0` and `0` gave 16–65534; they now mean no automatic allocation, while a 0 written for one key still reads as 16 or 65534. Write `function_auto_start: 16` and `function_auto_end: 65534` to keep the earlier range; the log then warns at each start that a function below the LIB band is in use, and also when the range holds the node C-SID of a uSID locator of the block. On a `usid` locator without these keys, a function of 0xE000–0xFDFF pinned by hand can now meet one handed out automatically: the automatic SIDs, such as the service SIDs made at start, take 0xE000 and up first, so a pinned function registered after them fails as already in use. Pin functions from 0xFE00 up, which the default leaves free ([usid.md](usid.md#upgrade-from-an-earlier-version)).
 
 ### `vrfs.*`
 
