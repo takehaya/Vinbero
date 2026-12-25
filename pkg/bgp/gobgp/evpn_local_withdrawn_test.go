@@ -17,13 +17,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
-// Loopback ports of the two speakers of the tests in this file. Above 1024,
-// so no privilege is needed, and apart from the other tests' ports.
-const (
-	mobilityRemotePort = 10291
-	mobilityLocalPort  = 10292
-)
-
 // localEVPNNLRIs lists the NLRIs of the EVPN paths srv originated itself.
 func localEVPNNLRIs(t *testing.T, srv *gobgpsrv.BgpServer) map[string]struct{} {
 	t.Helper()
@@ -60,6 +53,7 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 func peerWithRemoteEVPN(t *testing.T, s *Session) *gobgpsrv.BgpServer {
 	t.Helper()
 	ctx := context.Background()
+	mobilityRemotePort, mobilityLocalPort := freePort(t), freePort(t)
 	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: mobilityLocalPort}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -81,7 +75,7 @@ func peerWithRemoteEVPN(t *testing.T, s *Session) *gobgpsrv.BgpServer {
 	if err := remote.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: mobilityLocalPort, LocalAddress: "127.0.0.1",
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(mobilityLocalPort), LocalAddress: "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN},

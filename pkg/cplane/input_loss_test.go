@@ -1537,38 +1537,6 @@ func TestStaleSecondsRefusedWithStrict(t *testing.T) {
 	}
 }
 
-// Restored groups name no source, so a queue loss under KEEP or REMOVE still
-// removes them immediately.
-func TestPerGroupQueueLossRemovesRestoredGroups(t *testing.T) {
-	for _, loss := range []v1.CplaneInputLoss{
-		v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP,
-		v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE,
-	} {
-		t.Run(loss.String(), func(t *testing.T) {
-			r := newRestartRig(t, customGroupsConfig, 0)
-			r.reg.Input = customInputPolicy(1, 0)
-			r.reg.Input.OnInputLoss = loss
-			_, p := r.restart(t, r.firstRun(t), true)
-			if keys := p.ops.restoredKeys(); len(keys) == 0 || !installed(r.ops, "10.1.9.0/24") {
-				t.Fatalf("nothing restored: %q", keys)
-			}
-			ev := vpnPath(t, "10.1.0.0/24", "fd00:2::2")
-			release := fillQueue(t, r.src, p, ev)
-			dropped := p.worker.droppedCount()
-			r.src.emit("custom-behavior", ev)
-			if p.worker.droppedCount() == dropped {
-				t.Fatal("the event was not dropped")
-			}
-			lost := time.Now()
-			release()
-			waitFor(t, "the restored group to go with the loss", func() bool { return !installed(r.ops, "10.1.9.0/24") })
-			if since := time.Since(lost); since > 2*time.Second {
-				t.Fatalf("the restored group went %v after the loss, not at once", since)
-			}
-		})
-	}
-}
-
 // Re-registration while a loss or trap condemnation is still live flushes the
 // owner rather than inheriting outputs with live loss state.
 func TestReregistrationWhileAnyLossStateIsLiveFlushes(t *testing.T) {

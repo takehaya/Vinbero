@@ -56,12 +56,7 @@ func BenchmarkXDPProgEndUnF3216(b *testing.B) {
 	rewind := newUsidBenchRewind(b, pkt, h.objs.VinberoMain)
 
 	// Verify shift runs on every repetition before timing.
-	opts := ebpf.RunOptions{
-		Data:    pkt,
-		DataOut: make([]byte, 1500),
-		Repeat:  2,
-	}
-	ret, err := rewind.Run(&opts)
+	ret, out, err := runXDPProgN(rewind, pkt, xdpMdCtx{}, 2)
 	if err != nil {
 		b.Fatalf("warmup run: %v", err)
 	}
@@ -69,20 +64,15 @@ func BenchmarkXDPProgEndUnF3216(b *testing.B) {
 		b.Fatalf("expected fail-closed XDP_DROP, got %d", ret)
 	}
 	wantDA := net.ParseIP("fd00:aaaa:cccc:dddd::")
-	if got := net.IP(opts.DataOut[ethHeaderLen+24 : ethHeaderLen+40]); !got.Equal(wantDA) {
+	if got := net.IP(out[ethHeaderLen+24 : ethHeaderLen+40]); !got.Equal(wantDA) {
 		b.Fatalf("DA = %v, want %v", got, wantDA)
 	}
-	if hl := opts.DataOut[ethHeaderLen+7]; hl != 63 {
+	if hl := out[ethHeaderLen+7]; hl != 63 {
 		b.Fatalf("hop limit = %d, want 63", hl)
 	}
 
-	opts = ebpf.RunOptions{
-		Data:    pkt,
-		DataOut: make([]byte, 1500),
-		Repeat:  uint32(b.N),
-	}
 	b.ResetTimer()
-	ret, err = rewind.Run(&opts)
+	ret, out, err = runXDPProgN(rewind, pkt, xdpMdCtx{}, uint32(b.N))
 	b.StopTimer()
 	if err != nil {
 		b.Fatalf("rewind.Run: %v", err)
@@ -90,10 +80,10 @@ func BenchmarkXDPProgEndUnF3216(b *testing.B) {
 	if ret != XDP_DROP {
 		b.Fatalf("expected XDP_DROP on timed run, got %d", ret)
 	}
-	if got := net.IP(opts.DataOut[ethHeaderLen+24 : ethHeaderLen+40]); !got.Equal(wantDA) {
+	if got := net.IP(out[ethHeaderLen+24 : ethHeaderLen+40]); !got.Equal(wantDA) {
 		b.Fatalf("post-run DA = %v, want %v", got, wantDA)
 	}
-	if hl := opts.DataOut[ethHeaderLen+7]; hl != 63 {
+	if hl := out[ethHeaderLen+7]; hl != 63 {
 		b.Fatalf("post-run hop limit = %d, want 63", hl)
 	}
 }
