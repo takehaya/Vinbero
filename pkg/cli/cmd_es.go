@@ -31,8 +31,8 @@ func esCommand() *cli.Command {
 					&cli.StringFlag{Name: "esi", Required: true, Usage: esiUsage},
 					&cli.BoolFlag{Name: "local-attached", Usage: "This PE attaches to the ES"},
 					&cli.StringFlag{Name: "local-pe", Usage: "Local PE IPv6 (required when --local-attached, used for DF judgement)"},
-					&cli.StringFlag{Name: "df-pe", Usage: "Initial Designated Forwarder IPv6 (optional; set later with df-set)"},
-					&cli.StringFlag{Name: "mode", Value: "ALL_ACTIVE", Usage: "Redundancy mode: SINGLE_HOMING, ALL_ACTIVE, SINGLE_ACTIVE"},
+					&cli.StringFlag{Name: "df-pe", Usage: "Initial Designated Forwarder IPv6 (optional; set later with df-set). With BGP, it stays until an RT4 of another PE for the segment is received (with --rd and EVPN auto-advertise, DF election decides at create, at start and on each RT4); DF election decides from then on, until the next es create or df-set of the segment or a restart"},
+					&cli.StringFlag{Name: "mode", Value: "ALL_ACTIVE", Usage: "Redundancy mode: SINGLE_HOMING, ALL_ACTIVE, SINGLE_ACTIVE. SINGLE_ACTIVE is recorded but forwards as ALL_ACTIVE: a non-DF PE stops only BUM and still forwards known unicast"},
 					&cli.StringFlag{Name: "rd", Usage: "Route distinguisher for RT4 auto-advertise (with --local-attached; ES-Import RT is derived from the ESI). Empty = no RT4 auto-advertise"},
 				},
 				Action: func(c *cli.Context) error {
@@ -59,7 +59,7 @@ func esCommand() *cli.Command {
 			},
 			{
 				Name:  "delete",
-				Usage: "Delete Ethernet Segments by ESI",
+				Usage: "Delete Ethernet Segments by ESI (delete their L2 circuits first: circuits left with the ESI lose the DF filter and the receive split-horizon, and vinberod logs a warning)",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "esi", Required: true, Usage: "ESI to delete"},
 				},

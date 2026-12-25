@@ -13,15 +13,18 @@ import (
 )
 
 var (
-	ErrSessionNotStarted         = errors.New("bgp: session not started")
-	ErrSessionAlreadyStarted     = errors.New("bgp: session already started")
-	ErrPeerNotFound              = errors.New("bgp: peer not found")
-	ErrPeerGroupNotFound         = errors.New("bgp: peer group not found")
-	ErrPeerGroupInUse            = errors.New("bgp: peer group is in use")
-	ErrDynamicNeighborNotFound   = errors.New("bgp: dynamic neighbor not found")
-	ErrDynamicNeighborOpenImport = errors.New("bgp: dynamic neighbor peer group requires import_policies, default_import_action=reject, or allow_open_import=true")
-	ErrTCPMD5Unsupported         = errors.New("bgp: kernel does not support TCP-MD5 (TCP_MD5SIG_EXT)")
-	ErrTCPAOUnsupported          = errors.New("bgp: kernel does not support TCP-AO (CONFIG_TCP_AO)")
+	ErrSessionNotStarted     = errors.New("bgp: session not started")
+	ErrSessionAlreadyStarted = errors.New("bgp: session already started")
+	// ErrAdvertisedByAnotherProducer refuses a route whose NLRI another
+	// producer of the same session already advertises.
+	ErrAdvertisedByAnotherProducer = errors.New("bgp: route already advertised by another producer")
+	ErrPeerNotFound                = errors.New("bgp: peer not found")
+	ErrPeerGroupNotFound           = errors.New("bgp: peer group not found")
+	ErrPeerGroupInUse              = errors.New("bgp: peer group is in use")
+	ErrDynamicNeighborNotFound     = errors.New("bgp: dynamic neighbor not found")
+	ErrDynamicNeighborOpenImport   = errors.New("bgp: dynamic neighbor peer group requires import_policies, default_import_action=reject, or allow_open_import=true")
+	ErrTCPMD5Unsupported           = errors.New("bgp: kernel does not support TCP-MD5 (TCP_MD5SIG_EXT)")
+	ErrTCPAOUnsupported            = errors.New("bgp: kernel does not support TCP-AO (CONFIG_TCP_AO)")
 )
 
 const (

@@ -23,7 +23,7 @@ SR-unaware なサービスは SRv6 を理解しないため、proxy behavior は
 
 ## IFACE-IN circuit
 
-IFACE-IN はサービスからの戻りを受ける attachment circuit で、1 proxy segment 専用です。draft のとおり control plane が 1:1 を enforce します。`service_ingress_map` の bind は `CreateServiceIngress` が `UpdateNoExist` で行い、kernel 側の atomic な存在検査で二重 bind を弾きます。同一 SID の再 bind だけは update として許し、rollback 用に旧値を返します。
+IFACE-IN はサービスからの戻りを受ける attachment circuit で、1 proxy segment 専用です。draft のとおり control plane が 1:1 を enforce します。`service_ingress_map` の bind は `CreateServiceIngress` が `UpdateNoExist` で行い、kernel 側の atomic な存在検査で二重 bind を弾きます。同一 SID の再 bind だけは update として許し、rollback 用に旧値を返します。bind が指す SID がもうその circuit の proxy SID でなければ、次にその circuit を bind する proxy SID が同じように引き継ぎ、End.AD の cache の行は消します。このような bind は、bind と SID の書き込みの間に vinberod が止まったときや、削除または移動した SID の unbind が失敗したとき (log に出すだけ) に残ります。`service_ingress_map` は pin するので、引き継がなければその circuit はずっと拒否されます。
 
 proxy SID の trigger_prefix を別 circuit に付け替えたり非 proxy action に作り替えたりしたときは、`createOneSidFunction` が旧 circuit を unbind します。front door は `try_l2_headend` より前段なので、放置すると旧 binding が orphan になり、そのポートが恒久的に black-hole になります。`SidFunctionServer` は create / delete / flush を mutation mutex で直列化し、capture-then-delete の順序が並行 unbind と race しないようにします。
 
@@ -39,7 +39,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 `service_ingress_map` は control plane が書き data plane が読むため read-only partition、`ad_cache_map` は往路の BPF が書くため read-write partition に登録します。`service_return_progs` は plugin から tail call させないため `ValidTailCallMaps` には含めません。容量は `settings.entries.service_ingress.capacity` で両 map まとめて設定します。
 
-`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。
+`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。同じ理由で、同一 SID の再 bind で behavior か inner type が変わるときも、unbind と同じくその circuit の行を消します。内容が同じ再適用では消しません。End.AD は行を学習し直すまで復路の packet を drop するからです。
 
 ## End.AS 静的 proxy
 

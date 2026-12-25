@@ -51,7 +51,12 @@ A withdrawal is matched by family, RD, masked prefix, peer and ADD-PATH ID,
 or, when an input policy withdraws a path without prefix or RD, by its BGP
 path identity. BGP withdrawals carry no behavior attributes. Several paths for one prefix
 remain distinct until selection: this example chooses the lowest RD, then
-peer, then numeric path ID.
+peer, then numeric path ID, among the paths whose segment it can declare. A
+path whose SID is not an SRv6 node address (link-local, IPv4-mapped), or whose
+SID Structure has no room for `headend_argument_len`, is skipped (the first
+few of each batch with a warning each, the rest in one count), so it neither
+hides another path of its prefix nor makes the host refuse the whole
+declaration.
 
 The SDK suspends headend declarations from BGP replay start through its end,
 across batches and ticks. Empty completed snapshots still declare an empty set
