@@ -18,7 +18,9 @@ package export
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -584,8 +586,10 @@ func (e *Exporter) disableVRFWithWatch(vrfName string, policy recordPolicy) (uin
 	}
 	watched := !st.irbOnly
 	e.setDirtyLocked(vrfName, false)
-	for key := range st.advertised {
-		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
+	keys := slices.SortedFunc(maps.Keys(st.advertised), compareRouteKeys)
+	for i, err := range e.withdrawRoutes(keys) {
+		key := keys[i]
+		if err != nil {
 			e.logger.Warn("withdraw on disable",
 				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
 			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
@@ -667,14 +671,37 @@ func (e *Exporter) Close() {
 	_ = e.retryPendingWithdrawsLocked("", nil)
 	e.retryPendingEVPNRT5WithdrawsLocked()
 	if e.underlay != nil {
-		for key := range e.underlay.advertised {
-			if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
+		keys := slices.SortedFunc(maps.Keys(e.underlay.advertised), compareRouteKeys)
+		for i, err := range e.withdrawRoutes(keys) {
+			if err != nil {
 				e.logger.Warn("withdraw underlay on close",
-					zap.String("prefix", key.Prefix), zap.Error(err))
+					zap.String("prefix", keys[i].Prefix), zap.Error(err))
 			}
 		}
 		e.underlay = nil
 	}
+}
+
+// withdrawRoutes withdraws keys and returns one error per key, in the order
+// of keys. An advertiser that can withdraw several routes in one call
+// (bgp.BatchWithdrawer, as the gobgp session does) gets them all at once:
+// withdrawing them one by one makes gobgp look up each route on its own, and
+// a VRF of many routes then holds e.mu for a time that grows with the square
+// of its size.
+func (e *Exporter) withdrawRoutes(keys []bgp.RouteKey) []error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if bw, ok := e.advertiser.(bgp.BatchWithdrawer); ok {
+		if errs := bw.WithdrawMany(context.Background(), keys); len(errs) == len(keys) {
+			return errs
+		}
+	}
+	errs := make([]error, len(keys))
+	for i, key := range keys {
+		errs[i] = e.advertiser.Withdraw(context.Background(), key)
+	}
+	return errs
 }
 
 // AddVRF enables a VRF binding at runtime (e.g. from a VrfBgpBind RPC)
