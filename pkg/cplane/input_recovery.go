@@ -22,7 +22,8 @@ import (
 // already failed fail again and change nothing. A replay that began while
 // the cleanup was owed cannot publish and counts as one that failed. A run
 // ends when the replay that recovered the input is followed by
-// inputRecoveryQuiet without a strict failure, or by a lost input. The log
+// inputRecoveryQuiet without a strict failure, or by a lost input or a
+// trap. The log
 // names the cause once per failure, not per replay that fails again with
 // the same cause; the plugin's input fault names it, and when the next
 // replay starts, until it does.
@@ -76,6 +77,10 @@ type inputRecovery struct {
 	// recovered: a replay recovered the input of the run, and the manager
 	// has not said so yet.
 	recovered bool
+	// recoveredCause and recoveredFailures are the cause and the
+	// failures in a row of the run that replay recovered.
+	recoveredCause    string
+	recoveredFailures int
 }
 
 // wait is how long the replay after the n-th failure in a row waits.
@@ -159,7 +164,7 @@ func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
 }
 
 // endRecoveredRunLocked ends a run whose input a replay recovered, as the
-// input is lost: what fails next starts a run of its own. The caller holds
+// input is lost or trapped: what fails next starts a run of its own. The caller holds
 // p.mu.
 func (p *PluginOps) endRecoveredRunLocked() {
 	r := &p.recovery
@@ -182,6 +187,9 @@ func (p *PluginOps) noteRecoveredLocked(now time.Time) {
 		return
 	}
 	r.recoveredAt, r.recovered = now, true
+	// Read for the log now: a lost input may end the run before the
+	// manager takes it.
+	r.recoveredCause, r.recoveredFailures = r.logged, r.failures
 }
 
 // takeRecovered returns, once, the cause and the failures in a row of a
@@ -194,7 +202,7 @@ func (p *PluginOps) takeRecovered() (string, int, bool) {
 		return "", 0, false
 	}
 	r.recovered = false
-	return r.logged, r.failures, true
+	return r.recoveredCause, r.recoveredFailures, true
 }
 
 // recoveryDueLocked reports whether the replay asked for may start now.

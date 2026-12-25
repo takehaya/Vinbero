@@ -193,6 +193,9 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	switch ask {
 	case recoverNow:
 		p.askRecoveryNowLocked()
+		p.endRecoveredRunLocked()
+	case recoverByRestart:
+		p.endRecoveredRunLocked()
 	case recoverAfterWait:
 		p.askRecoveryAfterStrictFailureLocked(reason, time.Now())
 	}

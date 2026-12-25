@@ -519,6 +519,10 @@ func TestStrictFailureAfterARecoveryAndACleanLossStartsAgain(t *testing.T) {
 		replay()
 	}
 	p.noteInputLoss()
+	// The recovery is said with the run it ended.
+	if reason, failures, ok := p.takeRecovered(); !ok || failures != 3 || reason != "input: max_paths exceeded" {
+		t.Fatalf("recovered %q after %d, %v; want the run of 3", reason, failures, ok)
+	}
 	replay()
 	_ = p.failInput("input: max_paths exceeded")
 	p.mu.Lock()
@@ -529,5 +533,32 @@ func TestStrictFailureAfterARecoveryAndACleanLossStartsAgain(t *testing.T) {
 	}
 	if n, ok := p.takeStrictFailureNotice(); !ok || n.failures != 1 {
 		t.Fatalf("notice %+v, %v; want the failure named as the first", n, ok)
+	}
+}
+
+// A trap after a recovery ends the run as a lost input does.
+func TestStrictFailureAfterARecoveryAndATrapStartsAgain(t *testing.T) {
+	p, _ := compositionOps(t)
+	for range 3 {
+		_ = p.failInput("input: max_paths exceeded")
+		p.RetryPending()
+		p.mu.Lock()
+		p.recovery.at = time.Now()
+		p.mu.Unlock()
+		if !p.takeInputRecoveryReplay() {
+			t.Fatal("the replay was not asked for")
+		}
+		p.beginInputReplay()
+		if err := p.finishInputReplay(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = p.failInputSparing("trap: unreachable")
+	_ = p.failInput("input: max_paths exceeded")
+	p.mu.Lock()
+	failures := p.recovery.failures
+	p.mu.Unlock()
+	if failures != 1 {
+		t.Fatalf("failure %d in a row after a trap, want 1", failures)
 	}
 }
