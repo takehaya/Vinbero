@@ -266,7 +266,7 @@ func TestSRPolicyGR_SweepRemovesEarlierTransportWhileWriteFails(t *testing.T) {
 	}
 	fm.upsertErr = errors.New("transient")
 	tbl.apply(policy(100, ep.String(), bgpCand(1, 100, "fd00:b::")), testSource, false)
-	if removed, failed, _ := tbl.sweepRetained(); removed != 1 || failed != 0 {
+	if removed, failed, _ := tbl.sweepRetained(nil); removed != 1 || failed != 0 {
 		t.Fatalf("sweep removed %d, failed %d; want the earlier transport removed", removed, failed)
 	}
 	if got, ok := fm.current[7]; ok {

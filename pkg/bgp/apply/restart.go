@@ -41,8 +41,10 @@ type retainedState struct {
 	// tracked pass removes them (retrySweepRetainedLocked). The state is
 	// dropped once nothing is left.
 	swept bool
-	// srPolicyDeferred is true when SweepRetained held back SR Policy sweeping
-	// because retained VPN triggers or groups were still present.
+	// srPolicyDeferred is true when SweepRetained found retained VPN triggers
+	// or groups still present: the SR Policy sweep then keeps the ids the data
+	// plane still refers to (sweepSRPolicyAroundRetainedLocked), and the full
+	// sweep waits until those triggers and groups are gone.
 	srPolicyDeferred bool
 }
 
@@ -232,8 +234,8 @@ type RetainedSweep struct {
 // SweepRetained removes the forwarding state the earlier run left that this
 // run has not written again, in strict dependency order:
 //  1. VPN triggers, then VPN ECMP groups.
-//  2. Unreferenced SR Policies (held back if any retained VPN trigger or group
-//     could not yet be removed).
+//  2. Unreferenced SR Policies (while a retained VPN trigger or group
+//     remains, those a headend entry or an ECMP path refers to stay).
 //  3. EVPN SVI permanent learned neighbors -> FDB -> 3-range bd_peer +
 //     dangling learned FDB -> EVPN ECMP groups.
 //  4. MUP T1ST downlinks -> MUP T2ST uplinks -> unused retained MUP gates.
@@ -256,7 +258,11 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	vpnClear := len(r.triggers) == 0 && len(a.vpnGroups.retainedIDs) == 0
 	if !vpnClear {
 		r.srPolicyDeferred = true
-		a.logger.Warn("graceful restart: holding SR Policy sweep while retained VPN triggers or groups remain")
+		a.logger.Warn("graceful restart: keeping the SR Policies that remaining VPN triggers or groups of the earlier run refer to")
+		srRemoved, srFailed, srErrs := a.sweepSRPolicyAroundRetainedLocked()
+		out.SRPolicies += srRemoved
+		out.Failed += srFailed
+		errs = append(errs, srErrs...)
 	}
 	left := out.Failed > 0
 	a.flushTrackedFailure(&left)
@@ -264,11 +270,12 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	// destination whose group did not fit beside them fits now.
 	a.flushVPNFreedLocked()
 	a.vpnMu.Unlock()
+	// The earlier run's entries share sr_policy_map with this run's: a policy
+	// whose write did not fit beside them fits now.
+	a.srPolicy.notifyRoomFreedIfWaiting()
 
 	if vpnClear {
-		srRemoved, srFailed, srErrs := a.srPolicy.sweepRetained()
-		// The earlier run's entries share sr_policy_map with this run's:
-		// a policy whose write did not fit beside them fits now.
+		srRemoved, srFailed, srErrs := a.srPolicy.sweepRetained(nil)
 		a.srPolicy.notifyRoomFreedIfWaiting()
 		out.SRPolicies += srRemoved
 		out.Failed += srFailed
@@ -304,8 +311,25 @@ func (a *Applier) sweepDeferredSRPolicyIfReady() int {
 	a.vpnMu.Lock()
 	r := a.retained
 	if r != nil && (!r.swept || len(r.triggers) > 0 || len(a.vpnGroups.retainedIDs) > 0) {
+		// The sweep that keeps the referenced ids runs again only while it
+		// has work left: the references could not be read, or a removal
+		// failed.
+		failed := 0
+		if r.swept && a.srPolicy.sweepPendingBesidesKept() {
+			removed, f, errs := a.sweepSRPolicyAroundRetainedLocked()
+			failed = f
+			if removed > 0 {
+				a.logger.Info("graceful restart: removed SR Policy state of the earlier run that no VPN entry refers to",
+					zap.Int("sr_policies", removed), zap.Int("failed", f))
+			}
+			if err := errors.Join(errs...); err != nil {
+				a.logger.Warn("graceful restart: SR Policy state of the earlier run could not be removed", zap.Error(err))
+			}
+		}
 		a.vpnMu.Unlock()
-		return 0
+		// Within the tracked pass: retryFailed, after this, makes the
+		// writes the removals made room for, so no other pass is asked for.
+		return failed
 	}
 	if r != nil && r.srPolicyDeferred {
 		r.srPolicyDeferred = false
@@ -318,7 +342,7 @@ func (a *Applier) sweepDeferredSRPolicyIfReady() int {
 	}
 	// Also the removals a start without graceful restart could not make
 	// (removeEarlierRun), hence no "graceful restart:" in the messages.
-	removed, failed, errs := a.srPolicy.sweepRetained()
+	removed, failed, errs := a.srPolicy.sweepRetained(nil)
 	if removed > 0 {
 		a.logger.Info("removed SR Policy state of the earlier run",
 			zap.Int("sr_policies", removed), zap.Int("failed", failed))
@@ -327,6 +351,30 @@ func (a *Applier) sweepDeferredSRPolicyIfReady() int {
 		a.logger.Warn("SR Policy state of the earlier run could not be removed", zap.Error(err))
 	}
 	return failed
+}
+
+// sweepSRPolicyAroundRetainedLocked runs the SR Policy sweep while some of the
+// earlier run's VPN triggers or groups remain: a destination this run tracks
+// that has not written its trigger yet, or a removal that keeps failing, must
+// not keep every earlier entry, and garbage collection, off for good. It keeps
+// the ids a headend entry or an ECMP path still refers to, so that no
+// remaining trigger or group finds its id given to another policy, and their
+// entries, except that of a policy this run took back and has no transport
+// for, which goes as at the full sweep. It removes the rest. Without a data plane that lists the references it
+// does nothing, and the sweep waits for those triggers and groups to be gone;
+// when the references cannot be read it counts one failure, for the tracked
+// pass to try again. Callers hold vpnMu, so no trigger of the earlier run goes
+// meanwhile and has the full sweep run first.
+func (a *Applier) sweepSRPolicyAroundRetainedLocked() (removed, failed int, errs []error) {
+	inv, ok := a.srPolicy.mapOps.(srPolicyRefInventory)
+	if !ok {
+		return 0, 0, nil
+	}
+	refs, err := inv.ReferencedSRPolicyIDs()
+	if err != nil {
+		return 0, 1, []error{fmt.Errorf("list the SR Policy ids headend entries refer to: %w", err)}
+	}
+	return a.srPolicy.sweepRetained(refs)
 }
 
 // retrySweepRetainedLocked removes, from the tracked pass, the earlier run's

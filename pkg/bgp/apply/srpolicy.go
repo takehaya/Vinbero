@@ -199,6 +199,21 @@ type srPolicyTable struct {
 	retaining      bool
 	retainedIDs    map[policyKey]uint32
 	retainedMapIDs map[uint32]struct{}
+	// earlierMaxID is the highest id the earlier run may have used, as
+	// graceful restart found it (initGracefulRestart): ids above it are this
+	// run's.
+	earlierMaxID uint32
+	// kept are the ids up to earlierMaxID that a headend entry or an ECMP
+	// path referred to when a sweep ran while some of the earlier run's VPN
+	// triggers or groups remained (sweepRetained with a keep set). One of
+	// them may be named by such a trigger, so gc does not free it for another
+	// policy, and its sr_policy_map entry stays unless a policy of this run
+	// took the id back, until a sweep without a keep set.
+	kept map[uint32]struct{}
+	// earlierFailures is how the removal of each earlier-run entry in
+	// retainedMapIDs last failed, so that one failing the same way at every
+	// pass is logged once.
+	earlierFailures map[uint32]failureNote
 	// earlierPending is set when a start without graceful restart could not
 	// read the maps to remove the earlier run's entries (removeEarlierRun);
 	// the tracked pass tries again.
@@ -579,6 +594,9 @@ func (t *srPolicyTable) allocID(key policyKey) uint32 {
 // Caller holds t.mu.
 func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {
+		return
+	}
+	if _, kept := t.kept[st.id]; kept {
 		return
 	}
 	_, hasRetained := t.retainedMapIDs[st.id]
