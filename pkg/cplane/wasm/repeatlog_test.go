@@ -28,6 +28,9 @@ func TestRepeatLogSaysAFailureOnceAMinuteAndEveryChange(t *testing.T) {
 	if logs.Len() != 2 {
 		t.Fatalf("a changed failure wrote no line")
 	}
+	if ctx := logs.All()[1].ContextMap(); ctx["unlogged_before"] != int64(99) || ctx["repeated"] != nil {
+		t.Fatalf("the line of a changed failure says %v, want the 99 earlier ones as unlogged_before", ctx)
+	}
 	r.Warn(logger, "plugin apply_put failed", "quota")
 	if logs.Len() != 3 {
 		t.Fatalf("a failure of another kind wrote no line")

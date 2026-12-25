@@ -60,20 +60,26 @@ func (r *RepeatLog) Warn(logger *zap.Logger, what, msg string, fields ...zap.Fie
 // WarnAs is Warn writing the message under key.
 func (r *RepeatLog) WarnAs(logger *zap.Logger, what, key, msg string, fields ...zap.Field) {
 	msg = Truncate(msg, MaxQuotedBytes)
-	repeated, ok := r.note(what, msg)
+	unlogged, changed, ok := r.note(what, msg)
 	if !ok {
 		return
 	}
 	fields = append(fields, zap.String(key, msg))
-	if repeated > 0 {
-		fields = append(fields, zap.Int("repeated", repeated))
+	switch {
+	case unlogged > 0 && changed:
+		// Not this failure's count: the failures before it, of an earlier
+		// message, that were not logged.
+		fields = append(fields, zap.Int("unlogged_before", unlogged))
+	case unlogged > 0:
+		fields = append(fields, zap.Int("repeated", unlogged))
 	}
 	logger.Warn(what, fields...)
 }
 
-// note records one failure and reports whether to log it, and how many
-// of its kind were not logged since the last line.
-func (r *RepeatLog) note(what, msg string) (int, bool) {
+// note records one failure and reports whether to log it, how many of its
+// kind were not logged since the last line, and whether its message
+// differs from that line's.
+func (r *RepeatLog) note(what, msg string) (int, bool, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now
@@ -90,23 +96,24 @@ func (r *RepeatLog) note(what, msg string) (int, bool) {
 		r.last[what] = s
 	}
 	shape := withoutNumbers(msg)
+	changed := s.at.IsZero() || s.msg != shape
 	switch {
-	case s.at.IsZero() || s.msg != shape:
+	case changed:
 		allow := r.Allow
 		if allow == nil {
 			allow = r.budget.Allow
 		}
 		if !allow() {
 			s.repeated++
-			return 0, false
+			return 0, false, false
 		}
 	case at.Sub(s.at) < RepeatInterval:
 		s.repeated++
-		return 0, false
+		return 0, false, false
 	}
-	repeated := s.repeated
+	unlogged := s.repeated
 	s.msg, s.at, s.repeated = shape, at, 0
-	return repeated, true
+	return unlogged, changed, true
 }
 
 // withoutNumbers is msg with every run of digits replaced by one '#'.
