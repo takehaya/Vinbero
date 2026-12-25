@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/jsonconfig"
 )
 
 const (
@@ -107,6 +108,8 @@ type Config struct {
 	Sessions        []SessionDeclaration `json:"sessions,omitempty"`
 
 	receive []netip.Prefix
+	// unknown names the configuration keys encoding/json ignored.
+	unknown []string
 	// clipped says, per configured receive prefix the granted headend
 	// prefixes do not wholly hold, what was kept of it.
 	clipped []string
@@ -114,10 +117,17 @@ type Config struct {
 
 func parseConfig(data []byte, g cplane.Grants) (Config, error) {
 	var cfg Config
+	// Under an input policy the host passes a protobuf input envelope
+	// (first byte 0x08, the tag of its version field), which no JSON text
+	// starts with.
+	if len(data) > 0 && data[0] == 0x08 {
+		return cfg, fmt.Errorf("opaquecontroller: this controller does not support input policies: register it without --input-policy")
+	}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return cfg, fmt.Errorf("opaquecontroller: parse config: %w", err)
 		}
+		cfg.unknown = jsonconfig.UnknownKeys(data, &cfg)
 	}
 	if err := applyConfigDefaults(&cfg, g); err != nil {
 		return cfg, err
@@ -125,7 +135,64 @@ func parseConfig(data []byte, g cplane.Grants) (Config, error) {
 	if err := parseConfigPrefixes(&cfg, g); err != nil {
 		return cfg, err
 	}
+	if err := checkConfig(cfg, g); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// sessionArgBits is the width of the session argument the NLRI carries,
+// which a receiver writes into the advertised SID (WithSIDArgument).
+const sessionArgBits = 32
+
+// checkConfig refuses the settings the host, or a receiver of the
+// advertisements, would refuse every time the configuration uses them.
+// headend_src_addr goes into every headend entry of a configuration that
+// receives, and the host takes only an IPv6 node address there; empty lends
+// the daemon's encap source. The rest concerns a configuration that
+// advertises: every advertisement carries next_hop; the host refuses an
+// advertisement set that declares one route twice, which two sessions with
+// the same prefix, QFI and session_arg do; and a receiver refuses a SID
+// whose argument is narrower than the 32-bit session argument, so
+// argument_len must be 0 (the SID itself, no argument) or at least 32.
+// Sessions with the same prefix and different values are left to the host:
+// whether they are the same route depends on the key length of the daemon's
+// family.
+func checkConfig(cfg Config, g cplane.Grants) error {
+	if hasCap(g, cplane.CapabilityHeadend) && len(cfg.receive) > 0 && cfg.HeadendSrcAddr != "" {
+		src, err := netip.ParseAddr(cfg.HeadendSrcAddr)
+		if err != nil || !src.Is6() || src.Is4In6() || src.Zone() != "" || !src.IsGlobalUnicast() {
+			return fmt.Errorf("opaquecontroller: headend_src_addr %q must be a global unicast IPv6 address", cfg.HeadendSrcAddr)
+		}
+	}
+	if !cfg.advertises(g) {
+		return nil
+	}
+	if cfg.NextHop == "" {
+		return fmt.Errorf("opaquecontroller: next_hop is required to advertise sessions")
+	}
+	if _, err := netip.ParseAddr(cfg.NextHop); err != nil {
+		return fmt.Errorf("opaquecontroller: next_hop %q is not an IP address", cfg.NextHop)
+	}
+	if cfg.ArgumentLen > 0 && cfg.ArgumentLen < sessionArgBits {
+		return fmt.Errorf("opaquecontroller: argument_len %d cannot carry the %d-bit session argument; use 0 or at least %d",
+			cfg.ArgumentLen, sessionArgBits, sessionArgBits)
+	}
+	type route struct {
+		prefix netip.Prefix
+		qfi    uint8
+		arg    uint32
+	}
+	seen := make(map[route]bool, len(cfg.Sessions))
+	for _, sess := range cfg.Sessions {
+		r := route{sess.prefix, sess.QFI, sess.SessionArg}
+		if seen[r] {
+			return fmt.Errorf("opaquecontroller: session %s with qfi %d and session_arg %d appears twice; the host refuses advertisements that repeat a route",
+				sess.prefix, sess.QFI, sess.SessionArg)
+		}
+		seen[r] = true
+	}
+	return nil
 }
 
 func applyConfigDefaults(cfg *Config, g cplane.Grants) error {
@@ -231,6 +298,16 @@ func (c Config) allowsReceive(p netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+// allocates reports whether the configuration declares a local SID for its
+// sessions, and advertises whether it advertises the sessions with it.
+func (c Config) allocates(g cplane.Grants) bool {
+	return len(c.Sessions) > 0 && c.Locator != "" && c.EndpointSlot != 0 && hasCap(g, cplane.CapabilityLocalSID)
+}
+
+func (c Config) advertises(g cplane.Grants) bool {
+	return c.allocates(g) && hasCap(g, cplane.CapabilityAdvertise)
 }
 
 func hasCap(g cplane.Grants, want string) bool {

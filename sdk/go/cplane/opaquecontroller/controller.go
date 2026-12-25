@@ -47,7 +47,10 @@ const (
 )
 
 // New validates data against grants, declares the local parameterized SID when
-// configured for origination, and returns a ready Controller.
+// configured for origination, and returns a ready Controller. It refuses a
+// setting the host, or a receiver of the advertisements, refuses every time
+// the configuration uses it, and warns about keys it does not know, which it
+// ignores.
 //
 // A declaration that fails later is retried from Tick, so register the plugin
 // with a tick interval.
@@ -64,10 +67,13 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 	if err != nil {
 		return nil, err
 	}
+	if len(cfg.unknown) > 0 {
+		log(cplane.LogWarn, "opaquecontroller: ignoring unknown configuration keys: "+someOf(cfg.unknown))
+	}
 	if len(cfg.clipped) > 0 {
 		log(cplane.LogWarn, "opaquecontroller: receive prefixes outside the granted headend prefixes: "+someOf(cfg.clipped))
 	}
-	wantLocal := len(cfg.Sessions) > 0 && cfg.Locator != "" && cfg.EndpointSlot != 0 && hasCap(grants, cplane.CapabilityLocalSID)
+	wantLocal := cfg.allocates(grants)
 	c := &Controller{
 		cfg:       cfg,
 		grants:    grants,
@@ -76,7 +82,7 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		view:      cplane.NewOpaqueRouteView(),
 		wantLocal: wantLocal,
 		localOwed: wantLocal,
-		canAdv:    wantLocal && hasCap(grants, cplane.CapabilityAdvertise),
+		canAdv:    cfg.advertises(grants),
 		// With no receive prefix left the headend set is still declared,
 		// empty, so the headends of an earlier instance under the same
 		// name are removed.
@@ -260,7 +266,7 @@ func (c *Controller) buildHeadendEntry(r cplane.Route) (cplane.HeadendEntry, boo
 	}
 	targetSID := sidAddr
 	if r.SIDStructure.ArgumentLen > 0 {
-		withArg, err := cplane.WithSIDArgument(sidAddr, r.SIDStructure, 32, uint64(sess.SessionArg))
+		withArg, err := cplane.WithSIDArgument(sidAddr, r.SIDStructure, sessionArgBits, uint64(sess.SessionArg))
 		if err != nil {
 			c.log(cplane.LogWarn, "opaquecontroller WithSIDArgument: "+err.Error())
 			return cplane.HeadendEntry{}, false

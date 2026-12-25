@@ -125,9 +125,9 @@ func TestNewDeclaresParameterizedLocalSID(t *testing.T) {
 	}{
 		{"sender", senderConfig, senderGrants,
 			[]*v1.PluginLocalSid{{Name: "slice-session", Locator: "main", Slot: 40, ArgumentLen: 32}}},
-		{"named SID", `{"locator":"main","endpoint_slot":40,"local_sid_name":"gold","sessions":[{"prefix":"10.0.0.0/8"}]}`, senderGrants,
+		{"named SID", `{"locator":"main","endpoint_slot":40,"local_sid_name":"gold","next_hop":"2001:db8::1","sessions":[{"prefix":"10.0.0.0/8"}]}`, senderGrants,
 			[]*v1.PluginLocalSid{{Name: "gold", Locator: "main", Slot: 40}}},
-		{"locator and slot from single grants", `{"sessions":[{"prefix":"10.0.0.0/8"}]}`,
+		{"locator and slot from single grants", `{"next_hop":"2001:db8::1","sessions":[{"prefix":"10.0.0.0/8"}]}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.Locators = []string{"main"}; g.EndpointSlots = []uint32{41} }),
 			[]*v1.PluginLocalSid{{Name: "slice-session", Locator: "main", Slot: 41}}},
 		{"no sessions to originate", `{"locator":"main","endpoint_slot":40}`, senderGrants, nil},
@@ -268,6 +268,24 @@ func TestNewRejects(t *testing.T) {
 			`opaquecontroller: receive prefix "2001:db8::/32": invalid IPv4 CIDR`, nil},
 		{"host without parameterized local SIDs", senderConfig, senderGrants, cplane.FeatureOpaqueFamilies,
 			"opaquecontroller: declare local sid: ", cplane.ErrNoLocalSIDArgument},
+		// What the host, or a receiver, refuses every time.
+		{"link-local headend source", `{"headend_src_addr":"fe80::1"}`, receiverGrants, allFeatures,
+			`opaquecontroller: headend_src_addr "fe80::1" must be a global unicast IPv6 address`, nil},
+		{"IPv4 headend source", `{"headend_src_addr":"192.0.2.1"}`, receiverGrants, allFeatures,
+			`opaquecontroller: headend_src_addr "192.0.2.1" must be`, nil},
+		{"sender without next hop", strings.Replace(senderConfig, `"next_hop":"2001:db8::1",`, ``, 1), senderGrants, allFeatures,
+			"opaquecontroller: next_hop is required to advertise sessions", nil},
+		{"sender with a bad next hop", strings.Replace(senderConfig, `"2001:db8::1"`, `"pe2"`, 1), senderGrants, allFeatures,
+			`opaquecontroller: next_hop "pe2" is not an IP address`, nil},
+		{"argument narrower than the session argument", strings.Replace(senderConfig, `"argument_len":32`, `"argument_len":31`, 1), senderGrants, allFeatures,
+			"opaquecontroller: argument_len 31 cannot carry the 32-bit session argument", nil},
+		{"one-bit argument", strings.Replace(senderConfig, `"argument_len":32`, `"argument_len":1`, 1), senderGrants, allFeatures,
+			"opaquecontroller: argument_len 1 cannot carry", nil},
+		{"repeated session", `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,"next_hop":"2001:db8::1",
+			"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1},{"prefix":"10.200.1.9/24","qfi":5,"session_arg":1}]}`, senderGrants, allFeatures,
+			"opaquecontroller: session 10.200.1.0/24 with qfi 5 and session_arg 1 appears twice", nil},
+		{"input policy", "\x08\x01\x12\x02{}", senderGrants, allFeatures,
+			"opaquecontroller: this controller does not support input policies", nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -286,6 +304,41 @@ func TestNewRejects(t *testing.T) {
 				t.Errorf("a rejected configuration declared %d sets", len(host.decls))
 			}
 		})
+	}
+}
+
+// A setting is refused only where the configuration uses it: without the
+// advertise grant the sessions are not advertised, so neither next_hop nor
+// argument_len is refused; argument_len 0 advertises
+// the SID without an argument; and a key the controller does not know is
+// ignored as before, with a warning that names it.
+func TestNewAcceptsWhatItDoesNotUse(t *testing.T) {
+	noAdvertise := withGrants(senderGrants, func(g *cplane.Grants) {
+		g.Capabilities = []string{cplane.CapabilityLocalSID, cplane.CapabilityHeadend}
+	})
+	unadvertised := strings.Replace(senderConfig, `"next_hop":"2001:db8::1",`, ``, 1)
+	unadvertised = strings.Replace(unadvertised, `"argument_len":32`, `"argument_len":8`, 1)
+	newController(t, unadvertised, noAdvertise, &recordingHost{features: allFeatures})
+	// Without the headend grant nothing is received, so the headend source
+	// is not used either.
+	noHeadend := withGrants(senderGrants, func(g *cplane.Grants) {
+		g.Capabilities = []string{cplane.CapabilityLocalSID, cplane.CapabilityAdvertise}
+	})
+	newController(t, `{"headend_src_addr":"fe80::1"}`, noHeadend, &recordingHost{features: allFeatures})
+	// Sessions with one prefix and different values may be different routes
+	// of the daemon's family.
+	newController(t, strings.Replace(senderConfig, `10.200.2.9/24`, `10.200.1.9/24`, 1), senderGrants, &recordingHost{features: allFeatures})
+	newController(t, strings.Replace(senderConfig, `"argument_len":32`, `"argument_len":0`, 1), senderGrants, &recordingHost{features: allFeatures})
+
+	_, logs := newController(t, strings.Replace(senderConfig, `"vrf":"vpn-a"`, `"vrf":"vpn-a","receive_vfr":"vpn-b","Next_Hop":"2001:db8::1"`, 1),
+		senderGrants, &recordingHost{features: allFeatures})
+	if !logs.has(cplane.LogWarn, "opaquecontroller: ignoring unknown configuration keys: receive_vfr") {
+		t.Fatalf("logs = %v, want a warning naming receive_vfr", logs.lines)
+	}
+	for _, line := range logs.lines {
+		if strings.Contains(line.msg, "Next_Hop") {
+			t.Fatalf("warned about Next_Hop, which encoding/json reads as next_hop: %q", line.msg)
+		}
 	}
 }
 
@@ -331,7 +384,7 @@ func TestAdvertiseFollowsLocalSID(t *testing.T) {
 }
 
 func TestAdvertiseDefaultsAndGating(t *testing.T) {
-	sessions := `"locator":"main","endpoint_slot":40,"sessions":[{"prefix":"10.9.0.0/16","qfi":1,"session_arg":2}]`
+	sessions := `"locator":"main","endpoint_slot":40,"next_hop":"2001:db8::1","sessions":[{"prefix":"10.9.0.0/16","qfi":1,"session_arg":2}]`
 	tests := []struct {
 		name       string
 		config     string
@@ -342,19 +395,19 @@ func TestAdvertiseDefaultsAndGating(t *testing.T) {
 	}{
 		{"family, behavior and VRF from single grants", `{` + sessions + `}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.Behaviors = []uint32{0xff51}; g.VRFs = []string{"vpn-z"} }), allFeatures,
-			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Vrf: "vpn-z", Srv6Sid: "fd00::40", EndpointBehavior: 0xff51,
+			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Vrf: "vpn-z", Srv6Sid: "fd00::40", NextHop: "2001:db8::1", EndpointBehavior: 0xff51,
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
 		{"family from the delivered families when no opaque family is granted", `{` + sessions + `}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.OpaqueFamilies = nil; g.Families = []string{"other_safi"} }), allFeatures,
-			[]*v1.PluginAdvertisedRoute{{Family: "other_safi", Srv6Sid: "fd00::40",
+			[]*v1.PluginAdvertisedRoute{{Family: "other_safi", Srv6Sid: "fd00::40", NextHop: "2001:db8::1",
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
 		{"opaque family grant wins over the delivered families", `{` + sessions + `}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.Families = []string{"other_safi"} }), allFeatures,
-			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Srv6Sid: "fd00::40",
+			[]*v1.PluginAdvertisedRoute{{Family: "slice_session_v4", Srv6Sid: "fd00::40", NextHop: "2001:db8::1",
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
 		{"configured values win over grants", `{"family":"mine","behavior":7,"vrf":"vpn-c",` + sessions + `}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.Behaviors = []uint32{0xff51}; g.VRFs = []string{"vpn-z"} }), allFeatures,
-			[]*v1.PluginAdvertisedRoute{{Family: "mine", Vrf: "vpn-c", Srv6Sid: "fd00::40", EndpointBehavior: 7,
+			[]*v1.PluginAdvertisedRoute{{Family: "mine", Vrf: "vpn-c", Srv6Sid: "fd00::40", NextHop: "2001:db8::1", EndpointBehavior: 7,
 				OpaqueNlri: []byte{1, 18, 0, 0, 0, 0, 0, 0, 0, 0, 16, 10, 9, 0, 0, 1, 0, 0, 0, 2}}}, ""},
 		{"advertise not granted", `{` + sessions + `}`,
 			withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityHeadend} }), allFeatures, nil, ""},
@@ -872,7 +925,7 @@ func TestRefusedBeginIsNotRetried(t *testing.T) {
 		g.Capabilities = nil // unknown: every kind is tried
 		g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("10.200.0.0/16")}
 	})
-	config := `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,
+	config := `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,"next_hop":"2001:db8::1",
 		"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1}],"receive_vrf":"vpn-b"}`
 	c := mustNew(t, config, grants, host)
 	host.refuse = map[cplane.Kind]bool{cplane.Advertise: true, cplane.HeadendV4: true, cplane.LocalSIDs: true}

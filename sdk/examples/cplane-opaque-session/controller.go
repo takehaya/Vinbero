@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/jsonconfig"
 )
 
 const (
@@ -55,6 +57,11 @@ type Config struct {
 
 	receive []netip.Prefix
 	clipped []string
+	// unknown names the configuration keys encoding/json ignored.
+	unknown []string
+	// receives is whether received sessions are installed as headends,
+	// advertises whether the local sessions are advertised.
+	receives, advertises bool
 	// args are the session arguments the endpoint accepts: each distinct
 	// session_arg in order, then prev_session_arg, at most maxSessionArgs.
 	// unaccepted are the ones that did not fit.
@@ -144,6 +151,7 @@ func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("opaque-session config: %w", err)
 	}
+	cfg.unknown = jsonconfig.UnknownKeys(raw, &cfg)
 	if cfg.SchemaVersion != 1 {
 		return Config{}, fmt.Errorf("opaque-session config: unsupported schema_version %d", cfg.SchemaVersion)
 	}
@@ -163,8 +171,60 @@ func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 	if err := parseSessionSpecs(&cfg, grants.HeadendPrefixes); err != nil {
 		return Config{}, err
 	}
+	cfg.receives = len(cfg.receive) > 0 && granted(grants, cplane.CapabilityHeadend)
+	cfg.advertises = len(cfg.LocalSessions) > 0 && granted(grants, cplane.CapabilityAdvertise)
+	if err := checkSettings(cfg); err != nil {
+		return Config{}, err
+	}
 	cfg.args, cfg.unaccepted = acceptedArgs(cfg.LocalSessions, cfg.PrevSessionArg)
 	return cfg, nil
+}
+
+// granted reports whether the registration grants a capability; a host
+// that does not say grants every one.
+func granted(g cplane.Grants, capability string) bool {
+	return len(g.Capabilities) == 0 || slices.Contains(g.Capabilities, capability)
+}
+
+// checkSettings refuses the settings the host would refuse on every
+// declaration that carries them, where the configuration declares them.
+// headend_src goes into every headend entry of a configuration that
+// receives, and the host takes only an IPv6 node address there; empty lends
+// the daemon's encap source. next_hop goes into every advertisement of a
+// configuration that advertises, and the host refuses an advertisement set
+// that declares one route twice, so two local sessions with the same prefix
+// and session_arg, which make the same route, are refused too. Sessions with
+// the same prefix and different arguments are left to the host: whether
+// they are the same route depends on the key length of the daemon's family.
+func checkSettings(cfg Config) error {
+	if cfg.receives && cfg.HeadendSrc != "" {
+		src, err := netip.ParseAddr(cfg.HeadendSrc)
+		if err != nil || !src.Is6() || src.Is4In6() || src.Zone() != "" || !src.IsGlobalUnicast() {
+			return fmt.Errorf("opaque-session config: headend_src %q must be a global unicast IPv6 address", cfg.HeadendSrc)
+		}
+	}
+	if !cfg.advertises {
+		return nil
+	}
+	if cfg.NextHop == "" {
+		return errors.New("opaque-session config: next_hop is required to advertise local_sessions")
+	}
+	if _, err := netip.ParseAddr(cfg.NextHop); err != nil {
+		return fmt.Errorf("opaque-session config: next_hop %q is not an IP address", cfg.NextHop)
+	}
+	type route struct {
+		prefix netip.Prefix
+		arg    uint32
+	}
+	seen := make(map[route]bool, len(cfg.LocalSessions))
+	for _, s := range cfg.LocalSessions {
+		r := route{s.parsed, s.SessionArg}
+		if seen[r] {
+			return fmt.Errorf("opaque-session config: local session %s with session_arg %d appears twice; the host refuses advertisements that repeat a route", s.parsed, s.SessionArg)
+		}
+		seen[r] = true
+	}
+	return nil
 }
 
 // acceptedArgs lists each distinct session argument in configuration order,
@@ -325,33 +385,85 @@ const (
 // the registration granted (guest.Grants in WASM).
 func NewFromConfigure(data []byte, features func() uint64, grants func() (cplane.Grants, error),
 	client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	var input *cplane.InputConfig
 	if len(data) > 0 && data[0] == 0x08 {
 		var feat uint64
 		if features != nil {
 			feat = features()
 		}
-		input, err := cplane.DecodeInputConfig(data, feat)
+		decoded, err := cplane.DecodeInputConfig(data, feat)
 		if err != nil {
 			return nil, err
 		}
+		input = &decoded
 		data = input.Payload
 	}
 	g, err := grants()
 	if err != nil {
 		return nil, fmt.Errorf("opaque-session grants: %w", err)
 	}
-	return NewController(data, g, client, log)
+	cfg, err := parseConfig(data, g)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkInput(cfg, input); err != nil {
+		return nil, err
+	}
+	return start(cfg, client, log)
+}
+
+// checkInput refuses an input_context the registration cannot serve, in a
+// configuration that receives. Under an input policy the host refuses a
+// plain headend set, so the received sessions go into groups of an input
+// context the policy names, with a source address of their own: the host
+// lends its encap source only outside a policy. Without a policy the host
+// refuses groups, so input_context would leave every received session out.
+func checkInput(cfg Config, input *cplane.InputConfig) error {
+	if !cfg.receives {
+		return nil
+	}
+	if input == nil {
+		if cfg.InputContext != "" {
+			return fmt.Errorf("opaque-session config: input_context %q needs an input policy; register with --input-policy or drop input_context", cfg.InputContext)
+		}
+		return nil
+	}
+	if cfg.InputContext == "" {
+		return errors.New("opaque-session config: input_context is required under an input policy; the host installs no other headend set")
+	}
+	if !slices.ContainsFunc(input.Contexts, func(c cplane.InputContext) bool { return c.Name == cfg.InputContext }) {
+		names := make([]string, len(input.Contexts))
+		for i, c := range input.Contexts {
+			names[i] = c.Name
+		}
+		return fmt.Errorf("opaque-session config: input_context %q is not a context of the input policy (%s)", cfg.InputContext, strings.Join(names, ", "))
+	}
+	if cfg.HeadendSrc == "" {
+		return errors.New("opaque-session config: headend_src is required under an input policy; the host lends its encap source only outside one")
+	}
+	return nil
 }
 
 // NewController validates config against grants, declares the parameterized
-// Local SID, and returns a ready Controller.
+// Local SID, and returns a ready Controller. It does not know whether the
+// registration has an input policy; NewFromConfigure checks input_context
+// against it too.
 func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
-	if log == nil {
-		log = func(cplane.LogLevel, string) {}
-	}
 	cfg, err := parseConfig(raw, grants)
 	if err != nil {
 		return nil, err
+	}
+	return start(cfg, client, log)
+}
+
+// start warns about what the configuration leaves out, declares the
+// parameterized Local SID, and returns a ready Controller.
+func start(cfg Config, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	if log == nil {
+		log = func(cplane.LogLevel, string) {}
+	}
+	if len(cfg.unknown) > 0 {
+		log(cplane.LogWarn, "opaque-session config: ignoring unknown keys: "+someOf(cfg.unknown))
 	}
 	if len(cfg.clipped) > 0 {
 		log(cplane.LogWarn, "opaque-session receive prefixes outside the granted headend prefixes: "+someOf(cfg.clipped))
