@@ -150,3 +150,67 @@ func TestMUPGR_TakenOverUplinkMovesVRF(t *testing.T) {
 		t.Error("the session did not write its uplink in the VRF it moved to")
 	}
 }
+
+// A downlink that took over the earlier run's entry and moves to another VRF
+// before it could write removes that entry, also while the source locator is
+// missing and it cannot write its own.
+func TestMUPGR_TakenOverDownlinkMovesVRFWithoutLocator(t *testing.T) {
+	const asn = 65000
+	owner := bpf.OwnerBGPMUP(asn, "65000:100")
+	earlier, _ := buildHeadendEntryFrom(netip.MustParseAddr("fd00:1:1::").As16(), "fd00:2:2:a::", false)
+	dp := newMUPGRFake()
+	_ = dp.CreateHeadendV4In(0, "10.0.0.1/32", earlier, owner)
+	vm := vrfbgp.NewManager()
+	lm := testLocatorManager(t)
+	a := NewApplier(dp, lm, vm, &fakeFib{}, "LOC1", asn, zap.NewNop(), WithGracefulRestart())
+	a.SetTrackedRetry(func() {})
+	if err := lm.Delete("LOC1", true); err != nil {
+		t.Fatalf("delete locator: %v", err)
+	}
+	a.Apply(withRTs(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+		Type: bgp.MUPRouteTypeT1ST, RD: "65000:100", Prefix: "10.0.0.1/32",
+		Endpoint: "203.0.113.5", TEID: 0x10, QFI: 9, SRv6SID: "fd00:2:2:b::",
+	}}, "100:2"))
+	_, _ = a.SweepRetained()
+	if dp.v4created["10.0.0.1/32"] != earlier {
+		t.Fatal("the sweep removed the earlier downlink of a session delivered again")
+	}
+	rebindMUP(t, vm, map[string][]string{"vrf-b": {"100:2"}})
+	a.ReconcileMUPUplinkInstances()
+	_ = a.ReconcileTracked()
+	if dp.v4created["10.0.0.1/32"] != nil {
+		t.Error("the earlier downlink stayed in the VRF its session left")
+	}
+}
+
+// Of two uplink sessions of one owner that share the earlier run's entry
+// (TEIDs that differ past the prefix length), the one whose SID resolves
+// takes it over, whatever their order: the other would only remove it.
+func TestMUPGR_TakeOverByTheSessionThatResolves(t *testing.T) {
+	const asn = 65000
+	owner := bpf.OwnerBGPMUP(asn, "65000:100")
+	earlier, _ := buildHeadendEntryFrom(netip.MustParseAddr("fd00:1:1::").As16(), "fd00:2:2:a::", false)
+	gateEntry := &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)}
+	for _, withSID := range []uint32{0x10000000, 0x10000001} {
+		dp := newMUPOwnedUplinkFake()
+		_ = dp.CreateHeadendV4In(0, "192.0.2.10/32", gateEntry, bpf.OwnerBGPMUPGate(asn))
+		_ = dp.CreateMupUplinkV4Owned(0, "192.0.2.10", 0x10000000, 24, earlier, owner)
+		lm := testLocatorManager(t)
+		a := NewApplier(dp, lm, vrfbgp.NewManager(), &fakeFib{}, "LOC1", asn, zap.NewNop(), WithGracefulRestart())
+		a.SetTrackedRetry(func() {})
+		if err := lm.Delete("LOC1", true); err != nil {
+			t.Fatalf("delete locator: %v", err)
+		}
+		for _, teid := range []uint32{0x10000000, 0x10000001} {
+			r := &bgp.MUPRoute{Type: bgp.MUPRouteTypeT2ST, RD: "65000:100", Endpoint: "192.0.2.10", TEID: teid, TEIDLen: 24}
+			if teid == withSID {
+				r.SRv6SID = "fd00:2:2:c::"
+			}
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: r})
+		}
+		_, _ = a.SweepRetained()
+		if dp.uplinkOwner("192.0.2.10", 0x10000000, 24) != owner {
+			t.Errorf("SID on TEID %#x: the sweep removed the earlier uplink of a session delivered again", withSID)
+		}
+	}
+}

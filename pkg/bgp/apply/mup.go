@@ -770,6 +770,12 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	vrfID := a.mupHeadendVRF(instance)
 	owner := a.mupSessionOwner(st)
 	slot := mupT1STSlot{vrf: vrfID, prefix: mupSessionUEPrefix(st)}
+	if st.installedSID == mupEarlierRunSID && st.headendVRF != vrfID {
+		// The earlier run's entry the session took over stays in the VRF
+		// its route left only until the session moves: it has no source
+		// of its own to write the new one with before removing it.
+		a.uninstallMUPT1ST(st)
+	}
 	// A session installed in this VRF holds the entry itself: nobody else
 	// writes an entry that is held.
 	var holder bpf.OwnerTag

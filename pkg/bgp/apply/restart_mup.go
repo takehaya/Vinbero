@@ -340,9 +340,11 @@ const mupEarlierRunSID = "earlier run"
 
 // takeOverEarlierMUPT1STLocked gives the earlier run's downlink entry e,
 // which the sweep would remove, to the session of this run that has the
-// same key and owner, wants it in the same VRF, and has not written it yet:
-// its route was delivered again, but its write failed or waits for the
-// source locator. The entry then keeps forwarding until the session writes
+// same key and owner, wants it in the same VRF, resolves an SID, and has
+// not written it yet: its route was delivered again, but its write failed
+// or waits for the source locator. Of two such sessions of one owner (two
+// spellings of one UE prefix) the first in group order takes it; one whose
+// SID does not resolve would only remove it. The entry then keeps forwarding until the session writes
 // it, as a VPN trigger of a destination with paths does, and goes with the
 // session. It reports whether a session took it, and evaluates that
 // session. Caller holds mupMu.
@@ -353,6 +355,10 @@ func (a *Applier) takeOverEarlierMUPT1STLocked(e mupT1STEntry) bool {
 			continue
 		}
 		if inst, _ := a.mupVRFForRoute(st.fam, &st.route); a.mupHeadendVRF(inst) != e.vrf {
+			continue
+		}
+		ep, _ := netip.ParseAddr(st.route.Endpoint)
+		if base, layout := a.resolveInterworkSID(st, ep); base == "" || layout.err != nil {
 			continue
 		}
 		st.installedSID, st.headendVRF = mupEarlierRunSID, e.vrf
@@ -366,7 +372,8 @@ func (a *Applier) takeOverEarlierMUPT1STLocked(e mupT1STEntry) bool {
 }
 
 // takeOverEarlierMUPT2STLocked is takeOverEarlierMUPT1STLocked for an
-// uplink entry. The session takes a reference to the gate of its VRF with
+// uplink entry (two sessions of one owner share it when their TEIDs differ
+// only past the prefix length). The session takes a reference to the gate of its VRF with
 // it, which keeps the gate when the sweep releases the retained one; when
 // that fails the entry is swept as before.
 func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) bool {
@@ -377,6 +384,9 @@ func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) bool {
 			continue
 		}
 		if inst, accepted := a.mupVRFForRoute(st.fam, &st.route); !accepted || inst != rk.instance {
+			continue
+		}
+		if a.resolveDirectSID(&st.route) == "" {
 			continue
 		}
 		gateVRF := a.mupHeadendVRF(rk.instance)
