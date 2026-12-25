@@ -125,9 +125,10 @@ func (s *PluginServer) SetRecordDir(dir string) {
 // The daemon runs it at start, before the control-plane plugins are
 // restored and before a graceful restart takes the links over: the PROG_ARRAY
 // slots of a new load start empty, and a SID dispatching to an empty slot
-// drops its packets that the kernel would forward. A record that cannot be read, or whose program cannot
-// be loaded, is logged and its slot stays empty; the record is kept, so a
-// later start tries again, and an unregister of the slot removes it.
+// drops its packets that the kernel would forward. A record that cannot be
+// read, or whose program cannot be loaded, is logged and its slot stays
+// empty; the record is kept, so a later start tries again, and an
+// unregister of the slot removes it.
 func (s *PluginServer) RestoreRecorded() int {
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()

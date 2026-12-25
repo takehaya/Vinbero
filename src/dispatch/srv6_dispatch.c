@@ -73,11 +73,14 @@ static __always_inline int l3_for_kernel_v4(struct iphdr *iph)
 // Its behavior or encapsulation did not run, so it is the packet as it
 // arrived. The kernel would forward a headend packet outside the tunnel its
 // entry names, and a SID packet back towards the route that covers the
-// SID: those are dropped and counted (SLOT_EMPTY_DROP). The kernel keeps
-// the others (srv6_fib_kernel_verdict): an address of this node (a SID the
+// SID: those are dropped and counted (SLOT_EMPTY_DROP). The others go on
+// as before (srv6_fib_kernel_verdict): an address of this node (a SID the
 // kernel owns too, the node's own address under a covering headend entry),
 // a route with a lightweight tunnel of the kernel's own (seg6local, seg6
-// encap), a port that does not forward, and a destination it refuses.
+// encap), a port that does not forward, and a destination it refuses. A
+// headend packet goes to the kernel; a SID packet first meets the stages
+// after the SID's (xdp_main.c), where a covering headend entry of the
+// global VRF can still encapsulate it.
 //
 // A packet of a tenant VRF (vrf_id != 0, headend entries only) still goes to
 // the kernel: the lookup would run on the ingress port, which for a tagged
