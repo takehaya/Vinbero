@@ -5434,6 +5434,10 @@ func (m *MapOperations) GetEsi(esi [ESILen]byte) (*EsiEntry, error) {
 	return &entry, nil
 }
 
+// afterEsiRead runs between SetEsiDfPe's read and write of the entry; tests
+// replace it.
+var afterEsiRead = func() {}
+
 // SetEsiDfPe replaces the df_pe_src_addr of an existing ES. Pass an all-zero
 // dfAddr to clear the DF. Returns ErrKeyNotExist if the ESI isn't registered.
 // It reads the entry and writes it back: callers that race a create or
@@ -5444,6 +5448,7 @@ func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (
 	if err != nil {
 		return nil, err
 	}
+	afterEsiRead()
 	entry.DfPeSrcAddr = dfAddr
 	key := &EsiKey{Esi: esi}
 	if err := m.objs.EsiMap.Update(key, entry, ebpf.UpdateExist); err != nil {
