@@ -41,10 +41,10 @@ H.Encaps.L2 送信側（customer port）
        read-before-writeにより既存エントリと同じなら書き込みをスキップする
        リモートエントリ（is_remote=1）は上書きしない
     ③ dst MACチェック
-       ├─ broadcast/multicast → BUM meta + XDP_PASS → TC clone flood
-       ├─ fdb_map hit, local → XDP_PASS → bridge forwarding
+       ├─ broadcast/multicast → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
+       ├─ fdb_map hit, local → tc mode は XDP_PASS（bridge 転送）、xdp mode は oif へ redirect
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
-       └─ fdb_map miss → BUM meta + XDP_PASS → TC clone flood
+       └─ fdb_map miss → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
 
   bd_id == 0 の場合:
     MAC学習なし。全フレームを直接 H.Encaps.L2 で SRv6 encap する（P2P用）
@@ -58,9 +58,9 @@ End.DT2 受信側
        bd_peer_reverse_map で outer src → peer_index を O(1) 解決
        Ethernet Segment の peer（index 32〜63）を指すエントリは書き換えない
     ④ fdb_map[(bd_id, dst_MAC)] lookup
-       ├─ hit, local → bpf_redirect(oif)（fast-path）
-       ├─ hit, remote → XDP_PASS（routing loop防止）
-       └─ miss → bpf_redirect(bridge_ifindex) → bridge flood
+       ├─ hit, local → oif へ redirect（fast-path）
+       ├─ hit, remote → flood: devmap（xdp mode）または bridge_ifindex（どちらも無ければ drop）
+       └─ miss（または group 宛先）→ flood: devmap（xdp mode）または bridge_ifindex（どちらも無ければ drop）
 
 FDBウォッチャー（補助）
   VrfBridgeAttach API呼び出し時に FDBWatcher に動的登録される
@@ -69,8 +69,7 @@ FDBウォッチャー（補助）
 
 ### BUM転送
 
-XDPは1パケットに対して1アクションしか返せないため、パケットクローンができません。
-BUMトラフィックはTC BPFでPEごとにcloneして対向PEに転送します。
+既定の `tc` mode (`settings.l2.bum_mode: tc`。XDP の devmap で flood する `xdp` mode は [bum_mode.md](bum_mode.md) を参照) では、XDP は 1 パケットに 1 つの action しか返せないため、BUM フレームの複製を TC BPF に渡し、対向 PE ごとに clone して転送します。
 
 処理の流れは以下の通りです。
 1. XDPがBUMフレームを検出し、`bpf_xdp_adjust_meta` で vlan_id をメタデータに書き込んでXDP_PASSする
@@ -117,6 +116,6 @@ VRF device も Bridge も `VrfService` API で、一級 VRF オブジェクト�
 
 VrfBridgeAttach を呼ぶと、FDBWatcherへの登録も同時に行われます。登録の時点で bridge が既に持つ FDB も `fdb_map` に入ります。daemon の起動時は、state の bridge と bridge facet をすべて登録してから FDBWatcher を起動するので、再起動の前に bridge が学習していた MAC も `fdb_map` に戻ります。FDBWatcher は neighbour の event を購読してから、既存の FDB を別の request で読みます。購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、既存の FDB を読み直します。その間に学習や移動した MAC は読み直しで `fdb_map` に入ります。その間に bridge が消した MAC は、ageing の pass が消すまで `fdb_map` に残ります。既存の FDB の読み込みが失敗したとき (kernel が dump を中断したときを含みます) は、購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) を error が変わったときだけ出します。
 
-`HeadendL2Create` で作った回線 (`headend_l2_map` と ESI) は state ファイルにも保存し、再起動時に戻します。`EsCreate` で作った Ethernet Segment (`esi_map`、operator が決めた DF と RT4 の RD を含む) も state ファイルに保存し、`pin_maps` の有無にかかわらず回線より前に戻します ([persistence.md](persistence.md#ethernet-segment))。手で作った BD peer の ESI は `pin_maps` でだけ残り、BGP の RT2 / RT3 / RT4 から作った peer と ES の member は経路の受信で戻ります。前回の BGP applier が書いた EVPN の FDB entry と peer は、BGP の有無にかかわらず XDP attach の前に消し、BGP を有効にしていれば経路の受信で書き直します。どちらも詳細は [persistence.md](persistence.md#l2-headend-の回線) と [vrf.md](vrf.md#永続化と-boot) を参照してください。削除・detach 時はどちらもSIDが参照していないかを確認し、参照がある場合はエラーを返します (VRF の削除はさらに ingress AC、vrf-bgp binding、attach 済み bridge の残存でも拒否します)。
+`HeadendL2Create` で作った回線 (`headend_l2_map` と ESI) は state ファイルにも保存し、再起動時に戻します。`EsCreate` で作った Ethernet Segment (`esi_map`、operator が決めた DF と RT4 の RD を含む) も state ファイルに保存し、`pin_maps` の有無にかかわらず回線より前に戻します ([persistence.md](persistence.md#ethernet-segment))。手で作った BD peer の ESI は `pin_maps` でだけ残り、BGP の RT2 / RT3 / RT4 から作った peer と ES の member は経路の受信で戻ります。前回の BGP applier が書いた EVPN の FDB entry と peer は、BGP の有無にかかわらず XDP attach の前に消します。ただし BGP が有効で `settings.graceful_restart.enabled` のときは、同じ local ASN の entry を restart の掃除まで残します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。BGP を有効にしていれば経路の受信で書き直します。どちらも詳細は [persistence.md](persistence.md#l2-headend-の回線) と [vrf.md](vrf.md#永続化と-boot) を参照してください。削除・detach 時はどちらも SID が参照していないかを確認し (bridge の detach では EVPN exporter 自身の SID を除く)、参照があればエラーを返します。さらに `VrfBridgeDetach` は IRB facet や実行時に追加した bridge port の残存でも拒否し、`VrfDelete` は ingress AC、`vrf-bgp` binding、attach 済み bridge、IRB facet (この VRF に付いたもの、またはこの L3 VRF を参照するもの)、その VRF の headend entry、plugin の decap-VRF grant の残存でも拒否します。
 
 API呼び出しの依存関係と利用シーケンスは [api_sequence.md](api_sequence.md) を参照してください。
