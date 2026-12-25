@@ -209,7 +209,7 @@ The transport's own terminal segment is not part of the journey. The last segmen
 
 Interop testing is done by the failure injection of sr-policy-2site (down when the waypoint End SID is deleted, up when it is restored).
 
-The probe destination is the PE's loopback, not the service SID (under the locator) itself. The member entries of L3VPN and EVPN have a single service SID, so the probe degenerates into a plain echo. As a result, a failure in which the underlay still has a route to the loopback but has lost only the route to the locator prefix cannot be detected. This shared-fate assumption (the loopback and the locator follow the same underlay path) holds for common PE designs, but in networks that separate them on purpose the prober's guarantee is weaker. An extension that probes a routable address under the locator is left for later.
+The probe destination is the PE's loopback, not the service SID (under the locator) itself. The member entries of L3VPN and EVPN have a single service SID, so the probe of a member that is not steered degenerates into a plain echo. As a result, a failure in which the underlay still has a route to the loopback but has lost only the route to the locator prefix cannot be detected. This shared-fate assumption (the loopback and the locator follow the same underlay path) holds for common PE designs, but in networks that separate them on purpose the prober's guarantee is weaker. An extension that probes a routable address under the locator is left for later.
 
 ## Limitations and future work
 
