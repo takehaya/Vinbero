@@ -122,3 +122,24 @@ func TestCommitAfterTheBudgetRanOutIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A call that returned normally after its budget ended failed, as a
+// timeout: wazero may not have closed the module yet when the guest
+// returns. One that returned in time did not.
+func TestACallThatReturnsAfterItsBudgetIsATimeout(t *testing.T) {
+	ended, cancel := NewCallBudget(context.Background(), time.Millisecond)
+	defer cancel()
+	<-ended.Done()
+	if !callFailed(ended, nil) {
+		t.Fatal("a call that returned after its budget ended did not fail")
+	}
+	inst := &Instance{limits: Limits{CallTimeout: time.Millisecond}}
+	if err := inst.classify(ended, nil); !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("classify = %v, want ErrCallTimeout", err)
+	}
+	live, cancelLive := NewCallBudget(context.Background(), time.Hour)
+	defer cancelLive()
+	if callFailed(live, nil) {
+		t.Fatal("a call that returned in time failed")
+	}
+}
