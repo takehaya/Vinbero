@@ -1274,7 +1274,14 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 	}
 	src, ok := a.mupEncapSource(st, "endpoint", r.Endpoint)
 	if !ok {
-		// Waiting for the source locator is not a failed write.
+		// Waiting for the source locator is not a failed write. A gate
+		// kept from a failed release, with no uplink entry, goes meanwhile.
+		if st.installedSID == "" && st.gateHeld {
+			if !a.releaseMUPGate(st.gateVRF, dp.gatePrefix, gateOwner, dp.deleteGate) {
+				return a.mupFailed()
+			}
+			st.gateHeld = false
+		}
 		return true
 	}
 	if st.installedSID == sid && st.installedSrc == src {

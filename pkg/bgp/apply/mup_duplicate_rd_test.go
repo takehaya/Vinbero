@@ -907,3 +907,30 @@ func TestResolveInterworkSID_SpellingTieIsFixed(t *testing.T) {
 		}
 	}
 }
+
+// A waiting uplink session with no entry gives up a gate it kept from a
+// failed release, also while the source locator is missing.
+func TestApplyMUP_T2ST_WaitingSessionReleasesGateWithoutLocator(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	vm := vrfbgp.NewManager()
+	rebindMUP(t, vm, map[string][]string{"vrf-x": {"100:1", "100:9"}, "vrf-y": {"100:2"}})
+	lm := testLocatorManager(t)
+	core, _ := observer.New(zapcore.DebugLevel)
+	a := NewApplier(dp, lm, vm, &fakeFib{}, "LOC1", 65000, zap.New(core))
+	a.SetTrackedRetry(func() {})
+	a.Apply(withRTs(dupT2ST("65100:1", false), "100:1"))
+	a.Apply(withRTs(dupT2ST("65100:2", false), "100:2"))
+	if err := lm.Delete("LOC1", true); err != nil {
+		t.Fatalf("delete locator: %v", err)
+	}
+	rebindMUP(t, vm, map[string][]string{"vrf-x": {"100:9"}, "vrf-y": {"100:2", "100:1"}})
+	dp.deleteErr = errors.New("transient") // the gate in vrf-x stays
+	a.ReconcileMUPUplinkInstances()        // 65100:1 waits for vrf-y
+	dp.deleteErr = nil
+	a.Apply(withRTs(dupT2ST("65100:1", false), "100:9")) // back to vrf-x
+	_ = a.ReconcileTracked()
+	vrfX, _ := vm.VRF().IDForName("vrf-x")
+	if n := a.mupGateRefs[mupGateKey{vrf: vrfX, prefix: "192.0.2.100/32"}]; n != 0 {
+		t.Fatalf("gate references in vrf-x = %d with no uplink there", n)
+	}
+}
