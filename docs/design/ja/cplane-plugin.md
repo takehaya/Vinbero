@@ -699,6 +699,14 @@ owner の出力を全部消します。対象は、不正な入力、path の識
 `max_paths` の超過、plugin の `INPUT_INCOMPLETE`、記録する path の上限の超過です。
 source を挙げる group を残す削除の途中でこの障害が起きたときも、local SID は
 すべての group を消した後に解放します。
+host が decode できても encode し直せない NLRI (各 field の後ろに余分な octet がある MUP
+の経路など) の path は、decode した値から host が求めた識別子を保ちます。この path は
+どの context にも入らず、その path を渡されていた plugin には withdraw が届きます。
+encode に失敗し、識別子も求められない event は障害にしません。plugin はその path を
+名指しできないので、host は live でも replay でもその event を飛ばし、warning を log に
+出し (最初の 1 回と 1,000 回ごと)、`Manager.StatsFor` が返す plugin の stats の
+`UnnamedRoutes` に数えます。この数は API では返しません。この event を
+捨てても入力は失われません。
 
 入力は、障害の後の replay を plugin がすべて受け取り、その replay を公開した時点で
 戻ります。live の event では戻りません。記録する path の上限の超過では、入力の喪失と

@@ -721,6 +721,13 @@ before all of the owner's outputs are deleted. These are invalid input, an event
 identifier, exceeding `max_paths`, the plugin's `INPUT_INCOMPLETE`, and exceeding the limit of
 recorded paths. Even when this fault happens in the middle of a deletion that keeps groups that
 name sources, local SIDs are released after all groups are deleted.
+A path whose NLRI the host decoded but cannot encode again (a MUP route with octets past its
+fields, for example) keeps the identifier the host derives from the decoded fields; it is in no
+context, and a plugin that was shown the path gets its withdrawal. An event whose encoding failed
+and whose identifier cannot be derived either is not a fault: the plugin could not name its path,
+so the host skips it, live and in a replay, logs a warning (the first and every 1,000th) and counts
+it in `UnnamedRoutes` of the plugin's stats in `Manager.StatsFor`, which the API does not carry.
+Dropping such an event loses no input.
 
 The input comes back when the plugin has taken the whole replay after the fault and that replay
 is published. A live event does not bring it back. When the limit of recorded paths is exceeded,

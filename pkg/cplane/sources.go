@@ -302,7 +302,8 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 	}
 	key, ok := inputSDKRoute(r).BGPKey()
 	if !ok {
-		// The worker fails the input when it reaches it.
+		// The worker skips it (unnamedRoute) or fails the input when it
+		// reaches it.
 		return false
 	}
 	h, contextKey, digest := t.handle(key), routeContextKey(r), routeDigest(r)

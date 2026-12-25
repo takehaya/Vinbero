@@ -1687,7 +1687,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	p := &plugin{name: reg.Name, reg: reg, inst: inst, ops: ops, counters: newCounters(), config: config, compilationCache: cache, cacheLease: lease}
 	onFail := func(err error) { m.instanceFailed(p, err) }
 	if policy != nil {
-		p.input = &inputDelivery{policy: policy, sources: sources}
+		p.input = &inputDelivery{policy: policy, sources: sources, skipped: func(r *v1.PluginRoute) { m.noteUnnamedRoute(p, r) }}
 		onFail = sweepBeforeFail(ops, onFail)
 	}
 	interval := reg.TickInterval
@@ -2580,16 +2580,21 @@ func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 // dropInput handles every drop of a live event the plugin will never be
 // handed: the live submit's, and the hold's at the end of its drain.
 func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
-	unidentified := false
+	unidentified, identified := false, false
 	for _, ev := range batch.Events {
 		r := ev.GetRoute()
 		p.input.tracker().dropped(r, ev.Sequence)
-		if r == nil {
+		switch {
+		case r == nil:
 			unidentified = true
-			continue
-		}
-		if _, ok := inputSDKRoute(r).BGPKey(); !ok {
-			unidentified = true
+		case unnamedRoute(r):
+			// The worker would have skipped it: nothing is lost.
+		default:
+			if _, ok := inputSDKRoute(r).BGPKey(); ok {
+				identified = true
+			} else {
+				unidentified = true
+			}
 		}
 	}
 	if m.replaced(p) {
@@ -2602,7 +2607,7 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 	case p.reg.Input == nil:
 	case unidentified:
 		p.ops.noteStrictInputLoss()
-	default:
+	case identified:
 		p.ops.noteInputLoss()
 	}
 	if m.replaced(p) {
@@ -2612,6 +2617,17 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 		return
 	}
 	m.repaySnapshotDebt(p)
+}
+
+// noteUnnamedRoute counts a route the plugin's input skipped because the
+// host could not encode it and cannot name it, and says so at intervals.
+func (m *Manager) noteUnnamedRoute(p *plugin, r *v1.PluginRoute) {
+	n := p.counters.addUnnamed()
+	if n == 1 || n%1000 == 0 {
+		m.logger.Warn("skipped a route the host could not encode and cannot name; the plugin is not shown it",
+			zap.String("plugin", p.name), zap.String("family", r.GetFamily()), zap.String("peer", r.GetPeer()),
+			zap.String("encoding_error", r.GetBgpPath().GetEncodingError()), zap.Uint64("unnamed_routes", n))
+	}
 }
 
 // replaced reports whether the registry holds another generation, or none,
