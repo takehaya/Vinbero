@@ -178,7 +178,7 @@ When a plugin declares a map with the same name, the loader replaces it with vin
 
 | Category | Example maps | Purpose | How plugins may use them |
 |---|---|---|---|
-| **Read-Only** (25 maps) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | Control state such as routing, BDs, ESIs and SR Policies | Read only. The kernel rejects writes to the 21 maps other than `fdb_map`, `headend_l2_ext_map`, `tailcall_ctx_map` and `sr_policy_map` (see below) |
+| **Read-Only** (28 maps) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `irb_policy_map`, `bd_irb_gw_map`, `svi_to_bd_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | Control state such as routing, BDs, ESIs and SR Policies | Read only. The kernel rejects writes to the 24 maps other than `fdb_map`, `headend_l2_ext_map`, `tailcall_ctx_map` and `sr_policy_map` (see below) |
 | **Read-Write** (13 maps) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | Stats / scratch / cache / PROG_ARRAY | `scratch_map` may be written as a work area while one packet is processed. `stats_map` and `slot_stats_*` hold vinbero-wide stats that only `tailcall_epilogue` writes (validation lets a direct write through, but it corrupts what `vinbero stats show` reports). The PROG_ARRAYs are for `bpf_tail_call` only, and `service_return_progs` cannot be a tail call target. Keep plugin state in the plugin's own maps |
 
 Of the maps `<vinbero/maps.h>` declares, the owner tags (`aux_owner_map` and the `*_owner_map` maps) are not replaced. The control plane records the owner of each entry in them, and in a plugin they are empty maps of the plugin's own, so do not read them.
@@ -220,7 +220,7 @@ Plugins registered by an earlier version, whose registration records remain, go 
 
 #### RO maps enforced by the kernel
 
-Of the 25 RO maps, 21 are created with `BPF_F_RDONLY_PROG`. No BPF program can write to a map with this flag. The verifier rejects stores and atomics to the map's values, helper arguments that write a value, and `bpf_map_update_elem` / `bpf_map_delete_elem` (`write into map forbidden`). The verifier tracks the origin of a pointer precisely, so this also stops the patterns the static check above cannot resolve, such as writing in a subprogram through a pointer a kfunc returned. Writes from control plane syscalls work as before.
+Of the 28 RO maps, 24 are created with `BPF_F_RDONLY_PROG`. No BPF program can write to a map with this flag. The verifier rejects stores and atomics to the map's values, helper arguments that write a value, and `bpf_map_update_elem` / `bpf_map_delete_elem` (`write into map forbidden`). The verifier tracks the origin of a pointer precisely, so this also stops the patterns the static check above cannot resolve, such as writing in a subprogram through a pointer a kfunc returned. Writes from control plane syscalls work as before.
 
 There is one exception: helpers that declare an argument they write their result into as a read argument. The kernel does not reject a value of a map with the flag above for such an argument, and the helper writes into the map value.
 
@@ -231,13 +231,13 @@ There is one exception: helpers that declare an argument they write their result
 | `bpf_check_mtu` | `mtu_len` | 6.6 |
 | `bpf_strtol`, `bpf_strtoul` | `res` | 6.6 |
 
-The static check above is what stops this: it rejects a plugin that passes a value of any of the 25 RO maps to these arguments. For maps that are not integrity maps, `ro_enforce=warn` only logs it, as with other writes.
+The static check above is what stops this: it rejects a plugin that passes a value of any of the 28 RO maps to these arguments. For maps that are not integrity maps, `ro_enforce=warn` only logs it, as with other writes.
 
-Of the remaining 4 maps, `fdb_map`, `headend_l2_ext_map` and `tailcall_ctx_map` are written by vinbero's own programs, so they cannot carry the flag. `sr_policy_map` is created without the flag and pinned. For all 4, only the static check stops plugin writes.
+Of the remaining 4 maps, `fdb_map`, `headend_l2_ext_map` and `tailcall_ctx_map` are written by vinbero's own programs, so they cannot carry the flag. No program writes `sr_policy_map`, but its definition in the data plane does not carry the flag yet. For all 4, only the static check stops plugin writes, and the validator refuses every write it finds to the 3 integrity maps among them, `tailcall_ctx_map`, `fdb_map` and `sr_policy_map`, whatever `ro_enforce` says.
 
-This is a breaking change. Writes to the 21 maps fail registration even with `ro_enforce=warn`, because the kernel verifier rejects them with `write into map forbidden`. All that `warn` still lets through are writes to `headend_l2_ext_map`, the one of the remaining 4 that is not an integrity map, and writes by the helpers in the table above. Fix an out-of-tree plugin as follows.
+This is a breaking change. Writes to the 24 maps fail registration even with `ro_enforce=warn`, because the kernel verifier rejects them with `write into map forbidden`. All that `warn` still lets through are writes to `headend_l2_ext_map`, the one of the remaining 4 that is not an integrity map, and writes by the helpers in the table above. Fix an out-of-tree plugin as follows.
 
-- Do not write to the 21 maps. Keep the plugin's own state in maps the ELF declares itself, which are created fresh at registration.
+- Do not write to the 24 maps. Keep the plugin's own state in maps the ELF declares itself, which are created fresh at registration.
 - If you want the control plane to change some state, pass it to the control plane through cplane plugin declarations or RPCs.
 - A plugin built with the headers of an older SDK can still be registered as it is, because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Only plugins that contain writes are rejected.
 

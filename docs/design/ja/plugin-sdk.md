@@ -178,7 +178,7 @@ plugin が同名で宣言するとロード時に vinbero の実 map に差し�
 
 | カテゴリ | map 例 | 用途 | plugin の扱い |
 |---|---|---|---|
-| **Read-Only** (25 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | ルーティング / BD / ESI / SR Policy などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` 以外の 21 本は kernel が書き込みを拒否する (下記) |
+| **Read-Only** (28 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `irb_policy_map`, `bd_irb_gw_map`, `svi_to_bd_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | ルーティング / BD / ESI / SR Policy などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` 以外の 24 本は kernel が書き込みを拒否する (下記) |
 | **Read-Write** (13 本) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | 統計 / scratch / cache / PROG_ARRAY | `scratch_map` は 1 パケットの処理中の作業領域として書き込み可。`stats_map` と `slot_stats_*` は vinbero 全体の統計で、書くのは `tailcall_epilogue` だけ (検査は通るが、直接書くと `vinbero stats show` の値が壊れる)。PROG_ARRAY は `bpf_tail_call` 専用で、`service_return_progs` へは tail call できない。plugin の状態は独自の map に置く |
 
 `<vinbero/maps.h>` が宣言する map のうち、owner tag (`aux_owner_map` と `*_owner_map`) は差し替えません。control plane が entry の持ち主を記録する map で、plugin の中では plugin 自身の空の map になるので、読まないでください。
@@ -220,7 +220,7 @@ plugin 独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に
 
 #### kernel が拒否する RO map
 
-RO の 25 本のうち 21 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が正確に追うので、上の静的検査が解決できない書き方 (kfunc が返した pointer を subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
+RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が正確に追うので、上の静的検査が解決できない書き方 (kfunc が返した pointer を subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
 
 例外があります。結果を書き込む引数を、読み取りの引数として宣言している helper です。kernel はこの引数に上の flag の map の値が渡されても拒否せず、helper が map の値に書きます。
 
@@ -231,13 +231,13 @@ RO の 25 本のうち 21 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 | `bpf_check_mtu` | `mtu_len` | 6.6 |
 | `bpf_strtol`、`bpf_strtoul` | `res` | 6.6 |
 
-これを止めるのは上の静的検査で、RO の 25 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
+これを止めるのは上の静的検査で、RO の 28 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
 
-残る 4 本のうち `fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` は vinbero 自身の program が書くので flag を付けられません。`sr_policy_map` は flag なしで作り、pin しています。4 本とも、plugin の書き込みを止めるのは静的検査だけです。
+残る 4 本のうち `fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` は vinbero 自身の program が書くので flag を付けられません。`sr_policy_map` はどの program も書きませんが、data plane の定義にはまだ flag が付いていません。4 本とも、plugin の書き込みを止めるのは静的検査だけです。このうち integrity map の 3 本 (`tailcall_ctx_map`、`fdb_map`、`sr_policy_map`) への書き込みは、見つかれば `ro_enforce` によらず validator が拒否します。
 
-**破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 4 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
+**破壊的な変更**: 24 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 4 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
-- 21 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) に置きます。
+- 24 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
 - 古い SDK の header で build した plugin も、そのまま登録できます。loader が共有 map の宣言の flag と容量を実 map に合わせてから差し替えるためです。書き込みを含む plugin だけが拒否されます。
 
