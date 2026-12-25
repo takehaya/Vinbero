@@ -391,7 +391,7 @@ func (s *BgpRouteServer) restoreSrPolicyAndMup(ctx context.Context, saved *netre
 			meta, err := managedToSegmentMeta(r.SegmentMeta, len(r.Segments))
 			var pol bgp.SRPolicy
 			if err == nil {
-				pol, err = advertiseSRPolicyFromFields(r.Color, r.Endpoint, r.Distinguisher, r.Preference, r.Segments, meta, r.NextHop)
+				pol, err = advertiseSRPolicyFromFields(r.Color, r.Endpoint, r.Distinguisher, r.Preference, r.Segments, meta, r.NextHop, r.RouteTargets)
 			}
 			if err == nil {
 				err = s.srPolicy.PushPolicy(ctx, pol)
@@ -616,7 +616,7 @@ func (s *BgpRouteServer) rollbackUnicast(ctx context.Context, prefix string, pre
 func (s *BgpRouteServer) rollbackSrPolicy(ctx context.Context, key bgp.SRPolicyKey, prev netresource.ManagedBgpSrPolicy, hadPrev bool) error {
 	if hadPrev {
 		if meta, err := managedToSegmentMeta(prev.SegmentMeta, len(prev.Segments)); err == nil {
-			if pol, err := advertiseSRPolicyFromFields(prev.Color, prev.Endpoint, prev.Distinguisher, prev.Preference, prev.Segments, meta, prev.NextHop); err == nil {
+			if pol, err := advertiseSRPolicyFromFields(prev.Color, prev.Endpoint, prev.Distinguisher, prev.Preference, prev.Segments, meta, prev.NextHop, prev.RouteTargets); err == nil {
 				return s.srPolicy.PushPolicy(ctx, pol)
 			}
 		}
@@ -827,7 +827,11 @@ func advertiseEvpnMacFromFields(
 	}, nil
 }
 
-func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher, preference uint32, segments []string, segmentMeta []bgp.SRPolicySegmentMeta, nextHop string) (bgp.SRPolicy, error) {
+// advertiseSRPolicyFromFields builds the SR Policy BgpAdvertiseSrPolicy
+// advertises. Without routeTargets the policy is advertised with
+// NO_ADVERTISE (RFC 9830 Section 4.1), which is also what a record an earlier
+// release stored becomes on restore.
+func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher, preference uint32, segments []string, segmentMeta []bgp.SRPolicySegmentMeta, nextHop string, routeTargets []string) (bgp.SRPolicy, error) {
 	endpoint, segAddrs, err := parseSRPolicyEndpointSegments(endpointStr, segments)
 	if err != nil {
 		return bgp.SRPolicy{}, err
@@ -838,6 +842,10 @@ func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher
 	nh, err := bgp.ValidateIPv6NextHop(nextHop)
 	if err != nil {
 		return bgp.SRPolicy{}, fmt.Errorf("next_hop %w", err)
+	}
+	rts, err := bgp.ParseSRPolicyRouteTargets(routeTargets)
+	if err != nil {
+		return bgp.SRPolicy{}, err
 	}
 	if preference == 0 {
 		preference = bgp.SRPolicyDefaultPreference
@@ -852,6 +860,7 @@ func advertiseSRPolicyFromFields(color uint32, endpointStr string, distinguisher
 			Preference:    preference,
 			SegmentList:   segAddrs,
 			SegmentMeta:   segmentMeta,
+			RouteTargets:  rts,
 		}},
 	}
 	if len(segmentMeta) > 0 {

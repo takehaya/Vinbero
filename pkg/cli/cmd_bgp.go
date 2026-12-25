@@ -113,6 +113,7 @@ func bgpCommand() *cli.Command {
 					&cli.UintFlag{Name: "preference", Usage: "Candidate path preference (0 = RFC default)"},
 					&cli.UintFlag{Name: "distinguisher", Usage: "Candidate path distinguisher"},
 					&cli.StringFlag{Name: "next-hop", Required: true, Usage: "BGP next hop (IPv6)"},
+					srPolicyRouteTargetFlag(),
 				},
 				Action: func(c *cli.Context) error {
 					color, err := uint32Flag(c, "color")
@@ -139,6 +140,7 @@ func bgpCommand() *cli.Command {
 						Preference:    preference,
 						Distinguisher: distinguisher,
 						NextHop:       c.String("next-hop"),
+						RouteTargets:  c.StringSlice("route-target"),
 					}
 					clients := clientsFromContext(c)
 					resp, err := clients.BgpRoute.BgpAdvertiseSrPolicy(context.Background(),
