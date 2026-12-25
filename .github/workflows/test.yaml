@@ -154,10 +154,12 @@ jobs:
       # built-in End, TestPluginFlow_SameVerdictForOneELF parses a
       # negative plugin many times, and
       # TestValidatePluginCollection_ProgramTypeFromELF reads the program type
-      # of plugin-counter and of a negative plugin. They skip when their
-      # objects are missing.
+      # of plugin-counter and of a negative plugin, and
+      # TestValidateRealInteropPluginPasses validates plugin-custom-behavior.
+      # They skip when their objects are missing.
       - name: Build the plugin slot fixtures
         run: |
+          make -C sdk/examples/plugin-custom-behavior BPF_CLANG=clang-18
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
           make -C sdk/examples/plugin-counter BPF_CLANG=clang-18

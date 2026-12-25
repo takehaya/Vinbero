@@ -234,6 +234,30 @@ class TestFiltersCoverWhatRuns(unittest.TestCase):
                     self.assertEqual(missing(paths, {go_source(pkg)}), [])
 
 
+class TestUnitJobBuildsTheObjectsItsTestsRead(unittest.TestCase):
+    # A test that reads an example object skips when it is missing, so a
+    # fixture the job does not build turns the test off without a failure.
+    _OBJECT = re.compile(r"sdk/examples/([\w-]+)/[\w-]+\.o\b")
+
+    def test_unit_job_builds_every_example_object_its_packages_read(self):
+        workflow = load("test.yaml")
+        built = set(re.findall(r"make -C sdk/examples/([\w-]+)",
+                               "\n".join(s.get("run", "") for s in workflow["jobs"]["unit-test"]["steps"])))
+        # The packages the other jobs of test.yaml run.
+        elsewhere = ("pkg/cplane/", "sdk/go/cplaneharness/")
+        read: dict[str, str] = {}
+        for test in sorted(ROOT.glob("**/*_test.go")):
+            rel = test.relative_to(ROOT).as_posix()
+            if rel.startswith(elsewhere) or not rel.startswith(("pkg/", "cmd/", "sdk/")):
+                continue
+            for example in self._OBJECT.findall(test.read_text(encoding="utf-8")):
+                read.setdefault(example, rel)
+        self.assertTrue(read)
+        for example, test in sorted(read.items()):
+            with self.subTest(example=example):
+                self.assertIn(example, built, f"{test} reads sdk/examples/{example} but the Unit Test job never builds it")
+
+
 
 
 if __name__ == "__main__":
