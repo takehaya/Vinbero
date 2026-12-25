@@ -405,10 +405,11 @@ func TestXDPProgEndDT2LearnMovesUnicastPointer(t *testing.T) {
 	}
 }
 
-// On the AC side, a frame whose source MAC the FDB holds as remote refreshes
-// last_seen when the entry points at a PE's peer (unicast range included),
-// and leaves an ES-range pointer as the control plane wrote it.
-func TestXDPProgHeadendL2RefreshesUnicastPointerOnly(t *testing.T) {
+// On the AC side, a frame whose source MAC the FDB holds as remote changes
+// neither a PE's peer pointer (unicast range included) nor an ES-range one,
+// and refreshes no last_seen: a local frame is no sign of the remote host,
+// so the entry of a host that moved here still ages out while it sends.
+func TestXDPProgHeadendL2LeavesRemoteEntriesAsTheyAre(t *testing.T) {
 	h := newXDPTestHelper(t)
 	bdID := uint16(100)
 	src, _ := ParseIPv6("fc00::1")
@@ -417,11 +418,14 @@ func TestXDPProgHeadendL2RefreshesUnicastPointerOnly(t *testing.T) {
 	h.createHeadendL2Entry(1, 100, src, segs, n, bdID)
 	uniMAC := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	esMAC := net.HardwareAddr{2, 0, 0, 0, 0, 2}
+	// The unicast entry was learned from the core a while ago.
+	learned := CurrentKtimeNs() - 1
 	for _, c := range []struct {
-		mac net.HardwareAddr
-		idx uint16
-	}{{uniMAC, UnicastPeerIndexBase}, {esMAC, EsPeerIndexBase}} {
-		if err := h.objs.FdbMap.Put(buildFdbKey(bdID, c.mac), &FdbEntry{IsRemote: 1, PeerIndex: c.idx, BdId: bdID}); err != nil {
+		mac  net.HardwareAddr
+		idx  uint16
+		seen uint64
+	}{{uniMAC, UnicastPeerIndexBase, learned}, {esMAC, EsPeerIndexBase, 0}} {
+		if err := h.objs.FdbMap.Put(buildFdbKey(bdID, c.mac), &FdbEntry{IsRemote: 1, PeerIndex: c.idx, BdId: bdID, LastSeen: c.seen}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -437,8 +441,8 @@ func TestXDPProgHeadendL2RefreshesUnicastPointerOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if uni.LastSeen == 0 || uni.PeerIndex != UnicastPeerIndexBase {
-		t.Errorf("unicast pointer = index %d last_seen %d, want refreshed in place", uni.PeerIndex, uni.LastSeen)
+	if uni.LastSeen != learned || uni.PeerIndex != UnicastPeerIndexBase {
+		t.Errorf("unicast pointer = index %d last_seen %d, want index %d last_seen %d", uni.PeerIndex, uni.LastSeen, UnicastPeerIndexBase, learned)
 	}
 	es, err := h.mapOps.GetFdb(bdID, esMAC)
 	if err != nil {

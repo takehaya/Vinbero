@@ -168,7 +168,7 @@ The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to P
 
 ### Protecting what was learned
 
-Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). A source MAC with the group bit (broadcast or multicast) names no single host and is not learned, locally or from the core, and a frame to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
+Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). Nor does a local frame refresh a remote entry's age, so the frames of a host that moved here do not keep its remote entry learned from the core alive: the control plane takes the MAC over on the held report of an xdp mode BD or the bridge's notification of a tc mode BD, and otherwise the entry ages out (with `fdb_aging_seconds` above 0) and the host's next frame learns it as local. A source MAC with the group bit (broadcast or multicast) names no single host and is not learned, locally or from the core, and a frame to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
 
 ### Local entries of the bridge and ageing
 

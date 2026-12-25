@@ -11,8 +11,8 @@
 // the entry stand. A remote entry this PE learned from the core (dynamic)
 // is not reported for a port on a segment: a host on the segment also
 // reaches this PE through the other PE of the segment, whose frames would
-// turn the entry back into a remote one each time. Such an entry stays
-// remote, as before this report.
+// turn the entry back into a remote one each time. Such an entry is left to
+// ageing (with fdb_aging_seconds above 0).
 static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifindex, __u16 vlan_id,
                                             bool dynamic)
 {
@@ -89,10 +89,12 @@ static __always_inline void fdb_learn_source(
                 bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex,
                                    FDB_EVENT_MOVE);
         }
-    } else if (!old.is_remote || !bd_peer_index_is_es(old.peer_index)) {
+    } else if (!old.is_remote) {
         existing->last_seen = bpf_ktime_get_ns();
-        if (old.is_remote && bum_mode == BUM_MODE_XDP)
-            fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, true);
+    } else if (!bd_peer_index_is_es(old.peer_index) && bum_mode == BUM_MODE_XDP) {
+        // A local frame is no sign of the remote host: last_seen stays, so
+        // the entry of a host that moved here ages out while it sends.
+        fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, true);
     }
 }
 
