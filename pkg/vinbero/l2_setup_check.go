@@ -153,11 +153,12 @@ func (c *L2Circuits) warnBridgedVlanDevice(ac l2AC, dev bridgeVlanPort) {
 }
 
 // checkSetup warns about the setups above that ckt, just created, is part
-// of. It runs once per create, never per frame, MAC or route. The segment
-// check walks the keys of headend_l2_map, as the create's own
-// bd_local_esi derivation does, and reads the ESIs of the ACs on ckt's
-// port in ckt's BD only. The VLAN device check, for an AC with a VLAN,
-// reads the host's links. A failed read is logged and checks nothing.
+// of. It runs once per create of an AC in a BD, never per frame, MAC or
+// route. The segment check walks the entries of headend_l2_map (the
+// create of an AC on a segment walks it once more to derive the BD's
+// local ESI) and reads the ESIs of the ACs on ckt's port in ckt's BD only.
+// The VLAN device check, for an AC with a VLAN, reads the host's links. A
+// failed read is logged and checks nothing.
 func (c *L2Circuits) checkSetup(ckt L2Circuit) {
 	if ckt.Entry == nil || ckt.Entry.BdId == 0 {
 		return
