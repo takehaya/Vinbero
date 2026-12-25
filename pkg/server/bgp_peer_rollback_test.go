@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -140,5 +141,159 @@ func TestTcpAoKeychainPutKeepsSendIDsInUse(t *testing.T) {
 	}
 	if got := saved["kc-group"]; len(got) != 1 || got[0] != 3 {
 		t.Fatalf("saved send_ids of kc-group = %v, want [3] (the refused put must not replace it)", got)
+	}
+}
+
+// halfApplyPeerManager stands for a GoBGP that takes a peer change and then
+// fails a later step of the same call (the admin-state wait, the policy
+// overrides): with failNext set, the next UpdatePeer, EnablePeer or
+// DisablePeer applies and returns an error; other calls apply and succeed.
+// With queueAdmin set, admin-state changes wait in a queue, as GoBGP's FSM
+// holds them until it gets to them, and UpdatePeer decides from the admin
+// state it sees now whether to ask for a change, as Session.UpdatePeer does.
+type halfApplyPeerManager struct {
+	bgp.PeerManager
+	live       bgp.PeerConfig
+	updates    []bgp.PeerConfig
+	failNext   bool
+	queueAdmin bool
+	queued     []bool
+}
+
+func (m *halfApplyPeerManager) result(op string) error {
+	if !m.failNext {
+		return nil
+	}
+	m.failNext = false
+	return fmt.Errorf("%s peer: timed out waiting for admin state", op)
+}
+
+func (m *halfApplyPeerManager) setAdmin(down bool) {
+	if m.queueAdmin {
+		m.queued = append(m.queued, down)
+		return
+	}
+	m.live.AdminDown = down
+}
+
+// settle lets the FSM handle the admin-state changes it holds, in order.
+func (m *halfApplyPeerManager) settle() {
+	for _, down := range m.queued {
+		m.live.AdminDown = down
+	}
+	m.queued = nil
+}
+
+func (m *halfApplyPeerManager) GetPeer(_ context.Context, neighbor string) (bgp.PeerStatus, error) {
+	if neighbor != m.live.Neighbor {
+		return bgp.PeerStatus{}, bgp.ErrPeerNotFound
+	}
+	return bgp.PeerStatus{Neighbor: m.live.Neighbor, PeerASN: m.live.PeerASN, Description: m.live.Description, AdminDown: m.live.AdminDown}, nil
+}
+
+func (m *halfApplyPeerManager) UpdatePeer(_ context.Context, p bgp.PeerConfig, _ bool) (bgp.UpdatePeerResult, error) {
+	m.updates = append(m.updates, p)
+	liveDown := m.live.AdminDown
+	m.live = p
+	m.live.AdminDown = liveDown
+	if p.AdminDown != liveDown {
+		m.setAdmin(p.AdminDown)
+	}
+	return bgp.UpdatePeerResult{}, m.result("update")
+}
+
+func (m *halfApplyPeerManager) EnablePeer(_ context.Context, _ string) error {
+	m.setAdmin(false)
+	return m.result("enable")
+}
+
+func (m *halfApplyPeerManager) DisablePeer(_ context.Context, _, _ string) error {
+	m.setAdmin(true)
+	return m.result("disable")
+}
+
+// A PeerUpdate, PeerEnable or PeerDisable that fails after GoBGP took the
+// change reverts the record, and must revert GoBGP too, so that the peer runs
+// what PeerGet's record and the next start say.
+func TestFailedPeerChangeAfterGoBGPAppliedItIsUndoneInGoBGP(t *testing.T) {
+	ctx := context.Background()
+	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := bgp.PeerConfig{Neighbor: "192.0.2.20", PeerASN: 65020, Description: "old", AdminDown: true}
+	mgr := &halfApplyPeerManager{live: prev}
+	srv := NewBgpPeerServer(mgr, res, zap.NewNop())
+	srv.SeedBootState(nil, []bgp.PeerConfig{prev}, nil, nil)
+	recorded := func() netresource.ManagedBgpPeer {
+		t.Helper()
+		peers := res.RuntimeBgpPeers()
+		if len(peers) != 1 {
+			t.Fatalf("recorded peers = %+v, want 1", peers)
+		}
+		return peers[0]
+	}
+
+	mgr.failNext = true
+	if _, err := srv.PeerUpdate(ctx, connect.NewRequest(&v1.PeerUpdateRequest{
+		Peer: &v1.BgpPeerConfig{Neighbor: "192.0.2.20", PeerAsn: 65020, Description: "new", AdminDown: true},
+	})); err == nil {
+		t.Fatal("PeerUpdate succeeded, want the injected failure")
+	}
+	if got := recorded().Description; got != "old" {
+		t.Fatalf("recorded description after failed update = %q, want old", got)
+	}
+	if mgr.live.Description != "old" {
+		t.Fatalf("GoBGP runs description %q after failed update, want old (updates pushed: %d)", mgr.live.Description, len(mgr.updates))
+	}
+
+	mgr.failNext = true
+	if _, err := srv.PeerEnable(ctx, connect.NewRequest(&v1.PeerEnableRequest{Neighbor: "192.0.2.20"})); err == nil {
+		t.Fatal("PeerEnable succeeded, want the injected failure")
+	}
+	if !recorded().AdminDown || !mgr.live.AdminDown {
+		t.Fatalf("after failed enable: recorded admin_down = %v, GoBGP admin_down = %v, want both true", recorded().AdminDown, mgr.live.AdminDown)
+	}
+
+	if _, err := srv.PeerEnable(ctx, connect.NewRequest(&v1.PeerEnableRequest{Neighbor: "192.0.2.20"})); err != nil {
+		t.Fatalf("PeerEnable: %v", err)
+	}
+	mgr.failNext = true
+	if _, err := srv.PeerDisable(ctx, connect.NewRequest(&v1.PeerDisableRequest{Neighbor: "192.0.2.20"})); err == nil {
+		t.Fatal("PeerDisable succeeded, want the injected failure")
+	}
+	if recorded().AdminDown || mgr.live.AdminDown {
+		t.Fatalf("after failed disable: recorded admin_down = %v, GoBGP admin_down = %v, want both false", recorded().AdminDown, mgr.live.AdminDown)
+	}
+}
+
+// A PeerUpdate that changes the admin state can time out while GoBGP still
+// holds the change queued. Pushing the previous config then sees the old
+// admin state and asks for nothing, so the queued change would land after
+// the revert unless the revert asks for the previous admin state again.
+func TestFailedPeerUpdateUndoesAQueuedAdminStateChange(t *testing.T) {
+	ctx := context.Background()
+	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := bgp.PeerConfig{Neighbor: "192.0.2.21", PeerASN: 65021}
+	mgr := &halfApplyPeerManager{live: prev, queueAdmin: true}
+	srv := NewBgpPeerServer(mgr, res, zap.NewNop())
+	srv.SeedBootState(nil, []bgp.PeerConfig{prev}, nil, nil)
+
+	mgr.failNext = true
+	if _, err := srv.PeerUpdate(ctx, connect.NewRequest(&v1.PeerUpdateRequest{
+		Peer: &v1.BgpPeerConfig{Neighbor: "192.0.2.21", PeerAsn: 65021, AdminDown: true},
+	})); err == nil {
+		t.Fatal("PeerUpdate succeeded, want the injected failure")
+	}
+	mgr.settle()
+	peers := res.RuntimeBgpPeers()
+	if len(peers) != 1 || peers[0].AdminDown {
+		t.Fatalf("recorded peers after failed update = %+v, want one with admin_down false", peers)
+	}
+	if mgr.live.AdminDown {
+		t.Fatal("GoBGP is admin-down after the failed update settled, want the record's admin state (up)")
 	}
 }

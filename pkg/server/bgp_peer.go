@@ -198,7 +198,7 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 	}
 	res, err := s.mgr.UpdatePeer(context.WithoutCancel(ctx), pc, req.Msg.GetDoSoftResetIn())
 	if err != nil {
-		s.recoverFailedPeerUpdateLocked(context.WithoutCancel(ctx), prev)
+		s.recoverFailedPeerUpdateLocked(context.WithoutCancel(ctx), prev, pc.AdminDown != prev.AdminDown)
 		return nil, classifyPeerError(err)
 	}
 	status, err := s.peerStatusProtoLocked(ctx, key)
@@ -211,15 +211,33 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 	}), nil
 }
 
-func (s *BgpPeerServer) recoverFailedPeerUpdateLocked(ctx context.Context, prev bgp.PeerConfig) {
+// recoverFailedPeerUpdateLocked puts the record and GoBGP back to prev after
+// a failed UpdatePeer. The update may have reached GoBGP before the step that
+// failed (the admin-state wait, the policy overrides), so prev is pushed to a
+// peer that is still there as well: otherwise GoBGP would run the new config
+// while PeerGet's record and the next start use prev. When the update changed
+// the admin state, GoBGP may still hold that change queued (a timed-out wait
+// for it), and pushing prev reads the admin state before the queued change
+// lands, so prev's admin state is asked for again after it.
+func (s *BgpPeerServer) recoverFailedPeerUpdateLocked(ctx context.Context, prev bgp.PeerConfig, adminChanged bool) {
 	key := prev.Key()
-	if _, getErr := s.mgr.GetPeer(ctx, key); errors.Is(getErr, bgp.ErrPeerNotFound) {
+	_, getErr := s.mgr.GetPeer(ctx, key)
+	switch {
+	case errors.Is(getErr, bgp.ErrPeerNotFound):
 		if addErr := s.mgr.AddPeer(ctx, prev); addErr != nil {
 			s.logger.Error("peer disappeared after failed update and restore failed",
 				zap.String("neighbor", key), zap.Error(addErr))
 			delete(s.runtimePeers, key)
 			_ = s.persistPeersLocked()
 			return
+		}
+	case getErr == nil:
+		if _, uerr := s.mgr.UpdatePeer(ctx, prev, false); uerr != nil {
+			s.logger.Error("failed to put the previous peer config back after update failure",
+				zap.String("neighbor", key), zap.Error(uerr))
+		}
+		if adminChanged {
+			s.restoreAdminStateLocked(ctx, key, prev.AdminDown)
 		}
 	}
 	s.runtimePeers[key] = prev
@@ -355,6 +373,7 @@ func (s *BgpPeerServer) PeerEnable(ctx context.Context, req *connect.Request[v1.
 			p.AdminDown = true
 			s.runtimePeers[neighbor] = p
 			_ = s.persistPeersLocked()
+			s.restoreAdminStateLocked(context.WithoutCancel(ctx), neighbor, true)
 		}
 		return nil, classifyPeerError(err)
 	}
@@ -388,10 +407,37 @@ func (s *BgpPeerServer) PeerDisable(ctx context.Context, req *connect.Request[v1
 			p.AdminDown = false
 			s.runtimePeers[neighbor] = p
 			_ = s.persistPeersLocked()
+			s.restoreAdminStateLocked(context.WithoutCancel(ctx), neighbor, false)
 		}
 		return nil, classifyPeerError(err)
 	}
 	return connect.NewResponse(&v1.PeerDisableResponse{}), nil
+}
+
+// restoreAdminStateLocked puts a runtime peer's admin state in GoBGP back to
+// its record after a failed PeerEnable or PeerDisable. GoBGP may have taken
+// the change before the step that failed (the admin-state wait), and the
+// record was reverted, so without this the peer would keep the new state
+// until the next start brings back the old one. GoBGP's FSM ignores a
+// request for the admin state a peer already has.
+func (s *BgpPeerServer) restoreAdminStateLocked(ctx context.Context, neighbor string, down bool) {
+	if _, err := s.mgr.GetPeer(ctx, neighbor); err != nil {
+		if !errors.Is(err, bgp.ErrPeerNotFound) {
+			s.logger.Error("failed to look up the peer to put its admin state back after a failed change",
+				zap.String("neighbor", neighbor), zap.Bool("admin_down", down), zap.Error(err))
+		}
+		return
+	}
+	var err error
+	if down {
+		err = s.mgr.DisablePeer(ctx, neighbor, "")
+	} else {
+		err = s.mgr.EnablePeer(ctx, neighbor)
+	}
+	if err != nil {
+		s.logger.Error("failed to put the peer's admin state back after a failed change",
+			zap.String("neighbor", neighbor), zap.Bool("admin_down", down), zap.Error(err))
+	}
 }
 
 func (s *BgpPeerServer) TcpAoKeychainPut(ctx context.Context, req *connect.Request[v1.TcpAoKeychainPutRequest]) (*connect.Response[v1.TcpAoKeychainPutResponse], error) {
