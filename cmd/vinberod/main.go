@@ -518,8 +518,19 @@ const maxHoldTimeSec = 65535
 // configuration -- so the largest each can be is used. It holds whether or
 // not the earlier run's maps survived: its drains come back from the
 // inventory either way, and removing one gives its address back.
-func peerRoutesHeldUntil(start time.Time) time.Time {
-	return start.Add((maxHoldTimeSec + config.MaxRestartTimeSec) * time.Second)
+//
+// With long-lived graceful restart a peer keeps the routes as LLGR-stale for
+// the Long-Lived Stale Time after the Restart Time (RFC 9494), so a SID they
+// name must not go to another use before that is over either. Its largest
+// value, about 194 days, would hold a drained SID back for that long at
+// every start, so the stale time configured now is added: an earlier run
+// with a longer one is not covered.
+func peerRoutesHeldUntil(start time.Time, gr config.GracefulRestartConfig) time.Time {
+	held := time.Duration(maxHoldTimeSec+config.MaxRestartTimeSec) * time.Second
+	if gr.Enabled && gr.LongLived.Enabled {
+		held += time.Duration(gr.LongLived.RestartTimeSec) * time.Second
+	}
+	return start.Add(held)
 }
 
 func buildDaemonCplaneManager(
@@ -759,7 +770,7 @@ func run(cliCtx *cli.Context) error {
 	restarted := cfg.Setting.GracefulRestart.Enabled && bpf.PinnedStateExists(cfg)
 	// Whether or not this run restarts gracefully, an earlier one may have,
 	// and its drains come back from the inventory even when its maps did not.
-	peerRoutesUntil := peerRoutesHeldUntil(time.Now())
+	peerRoutesUntil := peerRoutesHeldUntil(time.Now(), cfg.Setting.GracefulRestart)
 	vin, err := vinbero.NewVinbero(cfg, lg)
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
@@ -1047,7 +1058,7 @@ func startBGPRuntime(
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
 	peers := peerPlan.allPeers
-	warnPassiveGracefulRestart(peers, lg)
+	warnPassiveGracefulRestart(peers, peerPlan.allPeerGroups, peerPlan.allDynamicNeighbors, lg)
 	// Registered before the Start attempt so a partial failure (global up,
 	// peers half-added) still gets torn down. Under graceful restart the
 	// sessions close without a NOTIFICATION (gobgp.Session.Stop), so the
@@ -1330,8 +1341,9 @@ func hasUnnumberedPeerConfig(peers []bgp.PeerConfig) bool {
 // configured with (inheriting PeerGroup families or transport defaults when
 // omitted), plus holdUntilTimeout when any GR-capable peer could not be
 // resolved to a concrete peer address yet (e.g. a pending unnumbered peer
-// whose link is down at boot). A neighbor with no GR families is skipped so it
-// cannot hold the sweep back.
+// whose link is down at boot). A neighbor with no GR families, or one shut
+// down by admin_down, is skipped so it cannot hold the sweep back: it opens
+// no session and sends no End-of-RIB.
 func restartWaits(
 	peers []bgp.PeerConfig,
 	peerGroups []bgp.PeerGroupConfig,
@@ -1345,6 +1357,9 @@ func restartWaits(
 	var waits []apply.RestartPeer
 	holdUntilTimeout := false
 	for _, p := range peers {
+		if p.AdminDown {
+			continue
+		}
 		fams := effectiveRestartFamilies(p, pgIndex)
 		if len(fams) == 0 {
 			continue
@@ -1734,24 +1749,51 @@ type peerListener interface {
 // warnPassiveGracefulRestart logs one warning for each neighbor that is
 // passive and negotiates graceful restart for at least one of its families
 // (the families whose forwarding state the neighbor keeps for this node, as
-// the capability lists them). After a restart such a session comes
-// back only when the neighbor (the helper) connects, and some helpers do not
-// connect while they wait for a restarting peer: the session then stays down
-// until their wait, the Restart Time this node advertises, is over, and by
-// then this node may have removed the earlier run's state for the neighbor's
-// routes (settings.graceful_restart.restart_time_sec).
-func warnPassiveGracefulRestart(peers []bgp.PeerConfig, lg *zap.Logger) {
+// the capability lists them), and for each dynamic neighbor range whose
+// peer group does: this node never connects to a range neighbor. passive
+// and the families count as the neighbor gets them, from its peer group or
+// by default. After a restart such a session comes back only when the
+// neighbor (the helper) connects, and some helpers do not connect while
+// they wait for a restarting peer: the session then stays down until their
+// wait, the Restart Time this node advertises, is over, and by then this
+// node may have removed the earlier run's state for the neighbor's routes
+// (settings.graceful_restart.restart_time_sec).
+func warnPassiveGracefulRestart(peers []bgp.PeerConfig, peerGroups []bgp.PeerGroupConfig, ranges []bgp.DynamicNeighborConfig, lg *zap.Logger) {
+	pgIndex := make(map[string]bgp.PeerGroupConfig, len(peerGroups))
+	for _, pg := range peerGroups {
+		pgIndex[pg.Name] = pg
+	}
 	for _, p := range peers {
-		if !p.Passive || p.GracefulRestart == nil ||
-			!slices.ContainsFunc(p.Families, func(f bgp.Family) bool { return slices.Contains(p.GracefulRestart.Families, f) }) {
+		if !p.Passive && !pgIndex[p.PeerGroup].Passive {
 			continue
 		}
-		lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+
-			"and some helpers do not connect while they wait for a restarting peer, so the session can stay down "+
-			"until the Restart Time is over",
-			zap.String("neighbor", p.Key()),
-			zap.Uint32("restart_time_sec", p.GracefulRestart.RestartTimeSec))
+		warnPassiveGRNeighbor(p, pgIndex, zap.String("neighbor", p.Key()), lg)
 	}
+	for _, dn := range ranges {
+		// A range neighbor negotiates graceful restart only for the
+		// families of its peer group: a group without families sends no
+		// tuple.
+		pg, ok := pgIndex[dn.PeerGroup]
+		if !ok || len(pg.Families) == 0 {
+			continue
+		}
+		member := bgp.PeerConfig{PeerGroup: pg.Name, GracefulRestart: pg.GracefulRestart}
+		warnPassiveGRNeighbor(member, pgIndex, zap.String("dynamic_neighbor_prefix", dn.Prefix), lg)
+	}
+}
+
+// warnPassiveGRNeighbor logs the warning of warnPassiveGracefulRestart for
+// p, which this node does not connect to, when it negotiates graceful
+// restart for one of its families.
+func warnPassiveGRNeighbor(p bgp.PeerConfig, pgIndex map[string]bgp.PeerGroupConfig, who zap.Field, lg *zap.Logger) {
+	if p.GracefulRestart == nil || len(effectiveRestartFamilies(p, pgIndex)) == 0 {
+		return
+	}
+	lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+
+		"and some helpers do not connect while they wait for a restarting peer, so the session can stay down "+
+		"until the Restart Time is over",
+		who,
+		zap.Uint32("restart_time_sec", p.GracefulRestart.RestartTimeSec))
 }
 
 // addBGPPeersThenListen registers every neighbor with the started speaker,
