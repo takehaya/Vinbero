@@ -1615,13 +1615,7 @@ func (s *SidFunctionServer) buildActionAux(
 		return buildGtp4eAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
-		// End.M.GTP6.D writes the arguments into the last SID, never its
-		// own DA, so its trigger prefix may be a /128.
-		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
-		if err != nil {
-			return nil, err
-		}
-		return bpf.NewSidAuxGtp6d(argsOffset), nil
+		return buildGtp6dAux(action, sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
 		return buildGtp6eAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
@@ -1657,6 +1651,23 @@ func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 		bridgeIfindex = idx
 	}
 	return bpf.NewSidAuxL2(uint16(sidFunc.BdId), bridgeIfindex), nil
+}
+
+// buildGtp6dAux builds the aux of End.M.GTP6.D and End.M.GTP6.D.Di.
+// End.M.GTP6.D writes the arguments into the last SID, never its own DA, so
+// its trigger prefix may be a /128; the write needs a non-zero offset
+// (requireGtpArgsOffset). Drop-In never reads the offset, so it keeps 0.
+func buildGtp6dAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
+	if err != nil {
+		return nil, err
+	}
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D {
+		if err := requireGtpArgsOffset("END_M_GTP6_D", sidFunc.ArgsOffset); err != nil {
+			return nil, err
+		}
+	}
+	return bpf.NewSidAuxGtp6d(argsOffset), nil
 }
 
 func buildGtp6eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
@@ -1841,6 +1852,21 @@ func gtpArgsOffset(sidFunc *v1.SidFunction, name string, argsLen uint32, argsInD
 		}
 	}
 	return uint8(off), nil
+}
+
+// requireGtpArgsOffset refuses an args_offset of 0 for a behavior that
+// writes Args.Mob.Session into a SID it sends the packet to (End.M.GTP6.D,
+// H.M.GTP4.D, H.M.GTP6.D): the first bytes of that SID are its locator, so
+// arguments written at byte 0 replace the locator and the packet goes
+// nowhere. An omitted args_offset is 0, so this also catches a create that
+// forgot it. The behaviors that read the arguments from their own DA
+// (End.M.GTP4.E, End.M.GTP6.E) need no such check: gtpArgsOffset already
+// bounds their trigger prefix by the offset.
+func requireGtpArgsOffset(name string, off uint32) error {
+	if off == 0 {
+		return fmt.Errorf("%s requires args_offset, the byte of the last SID where Args.Mob.Session starts, after its locator and function (0 would overwrite the locator)", name)
+	}
+	return nil
 }
 
 // validateProxyFieldScope rejects behavior-specific fields set on the
