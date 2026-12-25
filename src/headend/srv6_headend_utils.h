@@ -95,6 +95,19 @@ static __always_inline int restore_vlan_tags(
 // Segment Copy Utilities
 // ========================================================================
 
+// Bound idx, which the caller tested already, again in the register that
+// indexes segments. clang may test one copy of idx and index with another it
+// reloads from the stack, and the 6.6 verifier does not carry a bound from
+// one copy to another (no scalar ID on spill; later kernels assign one).
+// Never taken: the caller's test returned.
+static __always_inline __u64 bound_segment_index(__u64 idx)
+{
+    asm volatile("if %[idx] < %[max] goto +1\n\t%[idx] = 0"
+                 : [idx] "+r"(idx)
+                 : [max] "i"(MAX_SEGMENTS));
+    return idx;
+}
+
 // Copy segments to SRH in reverse order (RFC 8754)
 // Input: [S1, S2, S3] -> SRH storage: [S3, S2, S1]
 // Returns 0 on success, -1 on failure
@@ -117,7 +130,8 @@ static __always_inline int copy_segments_to_srh(
             // BPF verifier requires per-iteration boundary check
             if (dst + 16 > data_end)
                 return -1;
-            __builtin_memcpy(dst, &segments[num_segments - 1 - i], 16);
+            __u64 idx = bound_segment_index(num_segments - 1 - i);
+            __builtin_memcpy(dst, &segments[idx], 16);
         }
     }
     return 0;
@@ -147,15 +161,7 @@ static __always_inline int copy_segments_to_srh_reduced(
             __u64 idx = num_segments - 1 - i;
             if (idx >= MAX_SEGMENTS)
                 return -1;
-            // Bound idx again in the register that indexes segments. clang
-            // may test one copy of idx and index with another it reloads
-            // from the stack, and the 6.6 verifier does not carry a bound
-            // from one copy to another (no scalar ID on spill; later kernels
-            // assign one). Never taken: the test above already returned.
-            asm volatile("if %[idx] < %[max] goto +1\n\t%[idx] = 0"
-                         : [idx] "+r"(idx)
-                         : [max] "i"(MAX_SEGMENTS));
-            __builtin_memcpy(dst, &segments[idx], 16);
+            __builtin_memcpy(dst, &segments[bound_segment_index(idx)], 16);
         }
     }
     return 0;
