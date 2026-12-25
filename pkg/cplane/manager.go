@@ -1175,12 +1175,18 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// granted, as a dead holder does. One that keeps its predecessor's
 	// outputs -- without an input policy, or with one whose removal
 	// failed and waits for its retry -- holds the behaviors its
-	// predecessor claimed as well: those outputs may carry them.
+	// predecessor claimed as well: those outputs may carry them. The
+	// second case is read from the record diedTakingOver made, not from
+	// the generation again, which the retry timer may have moved since.
 	claims := reg.Behaviors
-	if gen := p.ops.generation(); err != nil && (gen == genDeadKept || gen == genDeadRemoving) {
+	recorded := err != nil && m.isUnrestored(reg.Name)
+	if err != nil && (p.ops.generation() == genDeadKept || recorded) {
 		claims = m.keepPredecessorClaims(reg.Name, previousClaims, reg.Behaviors)
 	}
 	m.commitClaims(claims, policy, previousClaims, wasInactive)
+	if recorded {
+		m.setUnrestoredBehaviors(reg.Name, claims)
+	}
 	if err != nil {
 		return err
 	}
@@ -1514,7 +1520,8 @@ func (m *Manager) Restore(ctx context.Context) error {
 func (m *Manager) restoreOne(reg Registration, delegates bool, err error) {
 	if errors.Is(err, ErrStoppedBeforeTakeover) {
 		// Registered, as a stopped plugin that holds its state and
-		// claims: not unrestored.
+		// claims. It stays listed as unrestored only when the removal
+		// of its state failed and waits for its retry (diedTakingOver).
 		m.logger.Error("a restored plugin stopped before it took over",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return
@@ -1677,6 +1684,25 @@ func (m *Manager) headendSlotsInUse(name string) headendSlotsRead {
 		}
 	}
 	return out
+}
+
+// isUnrestored reports whether name is recorded as unrestored.
+func (m *Manager) isUnrestored(name string) bool {
+	m.unrestoredMu.Lock()
+	defer m.unrestoredMu.Unlock()
+	_, ok := m.unrestored[name]
+	return ok
+}
+
+// setUnrestoredBehaviors records behaviors as the codepoints claimed on
+// behalf of name's unrestored record.
+func (m *Manager) setUnrestoredBehaviors(name string, behaviors []uint16) {
+	m.unrestoredMu.Lock()
+	defer m.unrestoredMu.Unlock()
+	if u, ok := m.unrestored[name]; ok {
+		u.Behaviors = slices.Clone(behaviors)
+		m.unrestored[name] = u
+	}
 }
 
 func (m *Manager) clearUnrestored(name string) {

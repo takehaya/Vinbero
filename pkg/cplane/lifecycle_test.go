@@ -364,6 +364,12 @@ func TestDiedTakingOverWithAFailedRemovalKeepsWhatThePredecessorHeld(t *testing.
 				if !claimed || !listed {
 					t.Fatalf("with the removal pending: claimed %v, listed as unrestored %v; want both", claimed, listed)
 				}
+				// The record names what is still claimed on its behalf.
+				for _, u := range m.Unrestored() {
+					if u.Name == old.name && !slices.Contains(u.Behaviors, 0x8001) {
+						t.Fatalf("the record lists behaviors %v, want the kept 0x8001", u.Behaviors)
+					}
+				}
 				return
 			}
 			if claimed || listed {
