@@ -164,6 +164,8 @@ type evpnL3Import struct {
 	// defaultAllow says vrfs is the global VRF because no binding imports
 	// EVPN L3 routes (vrfbgp.Manager.ImportTargetsForEVPNL3).
 	defaultAllow bool
+	// bridgeOnly says a bridge-only VRF imports it and was skipped.
+	bridgeOnly bool
 }
 
 // evpnL3ImportVRFs returns where an RT5 (hostFam "") or the host route of
@@ -175,6 +177,7 @@ func (a *Applier) evpnL3ImportVRFs(rts []string, hostFam bgp.Family, excluded []
 	out := evpnL3Import{defaultAllow: defaultAllow}
 	for _, t := range targets {
 		if t.ID != vrf.GlobalVRFID && a.vrfBindings.VRF().IsBridgeOnly(t.Name) {
+			out.bridgeOnly = true
 			continue
 		}
 		out.imported = true
@@ -190,6 +193,9 @@ func (a *Applier) evpnL3ImportVRFs(rts []string, hostFam bgp.Family, excluded []
 // EVPN L3 routes: a node that only bridges EVPN installs the RT5s and host
 // routes it receives in its global table. The caller holds vpnMu.
 func (a *Applier) noteEVPNL3Default(imp evpnL3Import, r *bgp.EVPNRoute) {
+	if !imp.imported && imp.bridgeOnly && r.Type == bgp.EVPNRouteTypeIPPrefix {
+		a.noteRT5OnlyBridgeOnly(r)
+	}
 	if !imp.defaultAllow {
 		a.evpnL3DefaultLogged = false
 		return
@@ -208,20 +214,43 @@ func (a *Applier) noteEVPNL3Default(imp evpnL3Import, r *bgp.EVPNRoute) {
 // at worst, a repeated line per set.
 const irbUnimportedSets = 1024
 
-// noteIRBHostRouteUnimported logs, once per route target set, that an RT2
-// carries an L3 SID for a host route no L3 VRF imports. The caller holds
-// vpnMu.
-func (a *Applier) noteIRBHostRouteUnimported(r *bgp.EVPNRoute) {
+// firstUnimported reports whether r is the first route of its type with
+// its route target set that noteIRBHostRouteUnimported or
+// noteRT5OnlyBridgeOnly is told about since the last EVPN replay. The caller
+// holds vpnMu.
+func (a *Applier) firstUnimported(r *bgp.EVPNRoute) bool {
 	rts := slices.Clone(r.RTs)
 	slices.Sort(rts)
-	key := strings.Join(slices.Compact(rts), ",")
+	key := fmt.Sprintf("%d:%s", r.Type, strings.Join(slices.Compact(rts), ","))
 	if _, seen := a.irbUnimported[key]; seen {
-		return
+		return false
 	}
 	if a.irbUnimported == nil || len(a.irbUnimported) >= irbUnimportedSets {
 		a.irbUnimported = make(map[string]struct{})
 	}
 	a.irbUnimported[key] = struct{}{}
+	return true
+}
+
+// noteRT5OnlyBridgeOnly logs, once per route target set, that an RT5 is
+// imported only by bridge-only VRFs, where no packet is looked up, so it is
+// not installed. The caller holds vpnMu.
+func (a *Applier) noteRT5OnlyBridgeOnly(r *bgp.EVPNRoute) {
+	if !a.firstUnimported(r) {
+		return
+	}
+	a.logger.Warn("EVPN RT5 is imported only by VRFs with a bridge facet and neither a device nor ACs; it is not installed "+
+		"(import its RTs into a VRF that routes); logged once per route target set",
+		zap.Strings("rts", r.RTs), zap.String("rd", r.RD), zap.String("prefix", r.Prefix))
+}
+
+// noteIRBHostRouteUnimported logs, once per route target set, that an RT2
+// carries an L3 SID for a host route no L3 VRF imports. The caller holds
+// vpnMu.
+func (a *Applier) noteIRBHostRouteUnimported(r *bgp.EVPNRoute) {
+	if !a.firstUnimported(r) {
+		return
+	}
 	a.logger.Warn("EVPN RT2 carries an L3 SID but no L3 VRF imports its route targets; its host route is not installed "+
 		"(bind the L3 VRF with these EVPN import RTs, or, for the L3 VRF of a symmetric IRB bridge domain without EVPN RTs, with them as vpnv4/vpnv6 import RTs); "+
 		"logged once per route target set",

@@ -615,7 +615,8 @@ func (m *Manager) Unbind(vrfName string) error {
 }
 
 // SetImportFilterHook installs fn, called after every Bind or Unbind that
-// changed the ImportFilterKey of some family, with each change. Every
+// changed the ImportFilterKey of some family, with each change, and after a
+// VRFFacetsChanged that changed the key of FamilyEVPN. Every
 // mutation is compared on its own, under the lock, so a change that a later
 // call undoes is still reported. fn runs on the mutating goroutine after the
 // lock is released and must not block. Set it once, before the manager is

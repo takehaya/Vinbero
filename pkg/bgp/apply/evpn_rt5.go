@@ -293,6 +293,9 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 		Color:            r.Color,
 	}
 	path, diag := selectVPNPath(vr, importAllowed)
+	if diag == vpnImportDenied && imp.bridgeOnly {
+		diag = vpnPathOK // logged once per RT set (noteRT5OnlyBridgeOnly)
+	}
 	a.logRT5Diagnostic(r, prefix, diag)
 	if path == nil {
 		a.removeVPNRoute(rk, nil)
