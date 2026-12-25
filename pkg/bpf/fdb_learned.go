@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"errors"
+	"fmt"
 	"net"
 
 	"github.com/cilium/ebpf"
@@ -107,4 +108,64 @@ func (m *MapOperations) DeleteLearnedRemoteFdb(bdID uint16, mac net.HardwareAddr
 		return false, err
 	}
 	return true, nil
+}
+
+// DeleteLearnedFdbOnPorts removes the unowned dynamic local entries whose
+// port lost selects (an interface that went down or away) and that keep
+// does not keep (the bridge of a tc-mode BD still holds them), and returns
+// the keys it removed, also when it stops on an error. Remote, static and
+// owned entries stay. lost and keep are asked about each dynamic local
+// entry, so they must be cheap (a set lookup). The scan reads fdb_map once
+// per call, like the ageing pass and the kernel bridge's own flush of a
+// port.
+func (m *MapOperations) DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(FdbKey) bool) ([]FdbKey, error) {
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	onLostPort := func(e *FdbEntry) bool {
+		return e.IsRemote == 0 && e.IsStatic == 0 && e.Oif != 0 && lost(e.Oif)
+	}
+	var (
+		key   FdbKey
+		entry FdbEntry
+		found []FdbKey
+	)
+	iter := m.objs.FdbMap.Iterate()
+	for iter.Next(&key, &entry) {
+		if onLostPort(&entry) && !keep(key) {
+			found = append(found, key)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("scan fdb map: %w", err)
+	}
+	var removed []FdbKey
+	for i := range found {
+		k := &found[i]
+		if _, owned, err := m.fdbOwners.Lookup(k); err != nil {
+			return removed, err
+		} else if owned {
+			continue
+		}
+		// The learners may have moved the MAC to another port since the
+		// scan: such an entry stays. A snapshot relative to them, as in
+		// DeleteLearnedFdb.
+		var current FdbEntry
+		if err := m.objs.FdbMap.Lookup(k, &current); err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				continue
+			}
+			return removed, err
+		}
+		if !onLostPort(&current) {
+			continue
+		}
+		existed, err := deleteMapKeyExisted(m.objs.FdbMap, k)
+		if err != nil {
+			return removed, err
+		}
+		if existed {
+			removed = append(removed, *k)
+		}
+	}
+	return removed, nil
 }

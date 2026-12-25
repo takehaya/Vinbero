@@ -66,6 +66,7 @@ type fdbMapOps interface {
 	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 	ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error)
+	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error)
 }
 
 // FdbEventSource yields the local MACs the XDP learner installs in
@@ -709,6 +710,39 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 		w.releaseLocal(a.BDID, a.MAC)
 	}
 	w.logger.Info("FDB aging: deleted stale entries", zap.Int("count", len(aged)))
+}
+
+// ForgetPortMACs removes from fdb_map the MACs learned on the ports lost
+// selects, attachment circuits that went down or away, and withdraws them,
+// as the kernel bridge's flush of a port does in a tc-mode BD. Nothing else
+// flushes a port in an xdp-mode BD, or the MACs of a tc-mode BD that XDP
+// learned without the bridge: remote PEs would send to the dead port until
+// ageing. A route's or an operator's entry stays, and so does one the
+// bridge of a tc-mode BD still holds: the bridge keeps its static entries
+// over a loss of carrier and sends no notification that would write them
+// back, and it reports the removal of a dynamic one itself. It returns how
+// many MACs it removed; on an error, those removed before it are withdrawn
+// too. When the dump of the bridges failed, the MACs of tc-mode BDs all stay
+// and the error asks the caller to try again.
+func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
+	kernel := w.dumpBridgeFDB()
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holds)
+	if err == nil && kernel.unknown {
+		err = errors.New("the bridge FDB could not be read: the MACs of tc-mode bridge domains stay for now")
+	}
+	if len(gone) > 0 {
+		w.mu.RLock()
+		sinks := w.snapshotMACSinks()
+		w.mu.RUnlock()
+		for _, k := range gone {
+			mac := net.HardwareAddr(append([]byte(nil), k.Mac[:]...))
+			w.notifyMAC(sinks, k.BdId, mac, false)
+			w.releaseLocal(k.BdId, mac)
+		}
+	}
+	return len(gone), err
 }
 
 func (w *FDBWatcher) handleNeighUpdate(update netlink.NeighUpdate) {
