@@ -54,6 +54,9 @@ func restart(t *testing.T, statePath string) (*ResourceManager, error) {
 // neighbours, permanent ones too).
 func TestIRB_StartAndReattachKeepPermanentSVINeighbours(t *testing.T) {
 	m, statePath := irbTestSetup(t)
+	// The first attach set the anycast MAC (the bridge had a random one).
+	// /sys/class/net is the host's in the test's namespace: report the set.
+	stubMACAssignType(t, netAddrSet)
 	br, err := netlink.LinkByName("br100")
 	if err != nil {
 		t.Fatal(err)
@@ -457,5 +460,23 @@ func TestIRB_UnchangedReattachKeepsItsRepairOnAFailedWrite(t *testing.T) {
 	}
 	if got := linkAddrs(t, "br100", netlink.FAMILY_V4); !hasAddr(got, "10.10.0.1/24") {
 		t.Fatalf("the failed write took the repaired address off again: %v", got)
+	}
+}
+
+func stubMACAssignType(t *testing.T, assign int) {
+	t.Helper()
+	old := macAssignType
+	macAssignType = func(string) (int, error) { return assign, nil }
+	t.Cleanup(func() { macAssignType = old })
+}
+
+// macAssignType reads the kernel's addr_assign_type: lo's MAC is the
+// device's own (NET_ADDR_PERM, 0).
+func TestIRB_MACAssignTypeReadsSysfs(t *testing.T) {
+	if _, err := os.Stat("/sys/class/net/lo/addr_assign_type"); err != nil {
+		t.Skipf("no sysfs: %v", err)
+	}
+	if got, err := macAssignType("lo"); err != nil || got != 0 {
+		t.Fatalf("macAssignType(lo) = %d, %v, want 0", got, err)
 	}
 }
