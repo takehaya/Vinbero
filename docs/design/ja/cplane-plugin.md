@@ -750,8 +750,9 @@ message は設定の名前と許す値を示します。
 を hold の間だけ止めるので、伝搬にかかる 25 秒と T_stale が hold に収まれば安全
 です。hold が 0 (既定) のときは何も守れませんが、配送を待つ 5 秒の猶予は以前から
 あるので、5 秒までは許します。古い転送を避けたい operator は `REMOVE` または
-`STRICT` を選びます。この検査は、自 node の設定を domain 全体で同じものとみなして
-います。
+`STRICT` を選びます。この検査は、自 node の設定を domain 全体で同じものとみなし、
+node が再起動しても保留を続けるものとみなしています。再起動を越えて保留を続けるには、
+その node で `settings.pin_maps` が要ります ([configuration.md](configuration.md#settingssid_hold_time_sec))。
 
 keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ごとに全量 apply
 をして、reconciler の外で変わった entry を直します。apply が失敗したときは、次の

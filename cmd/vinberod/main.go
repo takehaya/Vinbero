@@ -900,6 +900,9 @@ func run(cliCtx *cli.Context) error {
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
+	// With pin_maps off, the pins an earlier run left go once the start is
+	// complete: a start that failed before here changed nothing they hold.
+	vin.RemoveStaleControlPins()
 	defer func() {
 		if err := shutdown(srv, lg); err != nil {
 			lg.Error("server shutdown error", zap.Error(err))
