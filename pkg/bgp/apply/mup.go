@@ -527,8 +527,12 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSour
 		return
 	}
 	endpoint, err := netip.ParseAddr(r.Endpoint)
-	if err != nil {
-		a.logger.Error("parse MUP T1ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
+	if err != nil || endpoint.IsUnspecified() {
+		// The unspecified address names no gNB to send GTP-U to. The route
+		// still replaces the path's earlier T1ST of the same key, whose
+		// downlink would otherwise stay without a route behind it.
+		a.logger.Error("unusable MUP T1ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
+		a.dropReplacedMUPT1ST(r, src)
 		return
 	}
 	// Update the route in place on a re-advertise so installedSID is preserved;

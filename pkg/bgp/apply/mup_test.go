@@ -1710,3 +1710,38 @@ func TestApplyMUP_T2ST_UnspecifiedEndpointIgnored(t *testing.T) {
 		})
 	}
 }
+
+// A T1ST whose gNB endpoint is the unspecified address or does not parse
+// names no gNB: it installs no downlink, and as a re-advertisement it
+// removes the downlink of the earlier T1ST it replaces on the same path.
+func TestApplyMUP_T1ST_UnusableEndpointReplacesSession(t *testing.T) {
+	const (
+		rd = "65100:1"
+		ue = "10.1.0.1/32"
+	)
+	peer := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::1")}
+	for _, ep := range []string{"0.0.0.0", "::", "not-an-address"} {
+		t.Run(ep, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplier(t, fh)
+			a.Apply(mupISD(rd, "0.0.0.0/0", "fd00:a:0:1::", bgp.SIDStructure{}))
+			fresh := mupT1ST(rd, "10.1.0.2/32", ep, 0x100, 9, "fd00:2:2:b::")
+			a.Apply(fresh)
+			if fh.v4created["10.1.0.2/32"] != nil {
+				t.Errorf("downlink installed toward gNB %s", ep)
+			}
+			first := mupT1ST(rd, ue, "172.16.0.1", 0x100, 9, "")
+			first.Source = peer
+			a.Apply(first)
+			if fh.v4created[ue] == nil {
+				t.Fatal("downlink not installed")
+			}
+			next := mupT1ST(rd, ue, ep, 0x200, 9, "")
+			next.Source = peer
+			a.Apply(next)
+			if fh.v4created[ue] != nil || len(a.mupT1ST) != 0 {
+				t.Errorf("the replaced downlink stayed (sessions %d)", len(a.mupT1ST))
+			}
+		})
+	}
+}
