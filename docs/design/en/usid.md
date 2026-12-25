@@ -220,11 +220,22 @@ Routes from BGP go into the headend maps through the applier in `pkg/bgp/apply`.
 
 `BuildSID` and `ParseSID` handle the service uSID form, in which block + node + function come first and the rest is zero. CSID 0 is rejected on every path: `BuildSID`, `ParseSID`, and both manual and automatic allocation in the allocator.
 
+`BehaviorReplaceCSID` (`replace_csid` / `LOCATOR_BEHAVIOR_MODE_REPLACE_CSID`) represents a REPLACE-C-SID locator. `Validate` checks that `block_len` is byte-aligned and at least 8 bits, `function_len > 0`, `node_len + function_len` is 16 or 32 bits, `block_len + node_len + function_len <= 120` (keeping byte 15 for the container index), and `argument_len` is either 0 or fills the rest to 128 bits (with at least 2 index bits for a 32-bit C-SID, or 3 for a 16-bit C-SID). Function 0 is reserved and rejected whenever `node_len` is 0 or the prefix's node bits are zero, so an allocated C-SID is never all zeros.
+
 The SID Structure sub-sub-TLV passed to BGP carries the locator's lengths: LBL/LNL/FL/AL = 32/16/16/0 for F3216. This is the structure of the service SIDs the locator allocates, not that of uN / uA themselves. AL in RFC 9252 is the argument width the behavior actually uses, and the total does not need to be 128.
 
 ### Registering SID functions
 
-uN / uA / uT, the LBS family and the REPLACE family can be registered from a `locator_ref` as well as with an explicit `trigger_prefix`. How the SID is materialized depends on the action. uN / uT / End.LBS take the uSID locator's prefix itself (/48; no function is allocated, and `locator_ref.function` is rejected). uA / End.XLBS and the REPLACE family with 32-bit C-SIDs (including the LBS aliases) mint a function CSID and make a /64 of block + node + function. An auto mint that leaves out the function digs out a different CSID on every run, so it is not idempotent; pin the function when you want an upsert. In addition, a uSID locator cannot be deleted without force while an entry whose trigger is the locator's prefix remains. That form has no allocation binding, so a guard on the SID side closes the gap. This allocation doubles as the uSID claim, so claimUsidFunction does not run for a locator_ref registration, which would allocate twice. A classic locator cannot be the locator_ref of a uSID action, because it can mint only /128 service SIDs. For the REPLACE family, `usid_block_len` is derived from the locator's block length, and a conflicting explicit value or a 16-bit `csid_len` is rejected. On delete, the existing claim-release path returns the function to the pool unchanged.
+uN / uA / uT, the LBS family and the REPLACE family can be registered from a `locator_ref` as well as with an explicit `trigger_prefix`. How `locator_ref` materializes the SID depends on the action and the locator's behavior.
+
+| Action | Accepted locator behavior | Materialized `trigger_prefix` | Function minted? | `usid_block_len` / `csid_len` |
+|---|---|---|---|---|
+| `uN` / `uT` / `End.LBS` | `usid` | The locator's own prefix (`block + node`, `/48` for F3216) | No (`locator_ref.function` is rejected) | Derived from the locator (`block_len` / `node_len`); conflicting explicit values are rejected |
+| `uA` / `End.XLBS` | `usid` | `block + node + function` (`/64` for F3216) | Yes (doubles as the uSID claim) | Derived from the locator (`block_len` / `node_len`); conflicting explicit values are rejected |
+| `REPLACE` family (including `END_LBS_REPLACE` / `END_XLBS_REPLACE`) | `replace_csid`, or `usid` with `node_len + function_len == 32` | `block + node + function` | Yes | With a `replace_csid` locator, `usid_block_len` and `csid_len` (16 or 32) come from the locator; with a `usid` locator, `usid_block_len` comes from `block_len` and only 32-bit `csid_len` is minted (`csid_len` 16 is rejected). Conflicting explicit values are rejected |
+| Classic actions (such as terminal `End.DT4`) | `classic`, `usid` or `replace_csid` | `/128` service SID | Yes | Not applicable (rejected if set) |
+
+Omitting `locator_ref.function` allocates a different C-SID on each call and is not idempotent; pin `function` when you want an upsert. Deleting a SID returns its allocated function to the locator pool, and a `usid` locator cannot be deleted without `force` while a `uN`, `uT` or `End.LBS` entry still uses the locator's prefix as its trigger.
 
 Registration checks the following.
 
