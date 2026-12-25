@@ -707,18 +707,36 @@ func (e *EVPNExporter) withdrawBDRoutesLocked(bdID uint16, st *bdState) {
 			e.logger.Warn("withdraw RT3 on disable", zap.Uint16("bd_id", bdID), zap.Error(err))
 		}
 	}
-	for key := range st.advertised {
-		if err := e.evpn.WithdrawEVPNMac(context.Background(), key); err != nil {
-			e.logger.Warn("withdraw RT2 on disable",
-				zap.Uint16("bd_id", bdID), zap.String("mac", key.MAC), zap.Error(err))
-		}
-	}
+	keys := slices.Collect(maps.Keys(st.advertised))
 	for key := range st.advertisedHosts {
-		if err := e.evpn.WithdrawEVPNMac(context.Background(), key); err != nil {
-			e.logger.Warn("withdraw Dual-TLV RT2 on disable",
-				zap.Uint16("bd_id", bdID), zap.String("mac", key.MAC), zap.String("ip", key.IPAddr), zap.Error(err))
+		keys = append(keys, key)
+	}
+	for i, err := range e.withdrawMACs(keys) {
+		if err != nil {
+			e.logger.Warn("withdraw RT2 on disable", zap.Uint16("bd_id", bdID),
+				zap.String("mac", keys[i].MAC), zap.String("ip", keys[i].IPAddr), zap.Error(err))
 		}
 	}
+}
+
+// withdrawMACs withdraws the RT2s of keys and returns one error per key, in
+// the order of keys. An advertiser that can withdraw several in one call
+// (bgp.EVPNMACBatchWithdrawer, as the gobgp session does) gets them all at
+// once, so disabling a bridge domain of many MACs is one RIB update.
+func (e *EVPNExporter) withdrawMACs(keys []bgp.EVPNMACKey) []error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if bw, ok := e.evpn.(bgp.EVPNMACBatchWithdrawer); ok {
+		if errs := bw.WithdrawEVPNMacs(context.Background(), keys); len(errs) == len(keys) {
+			return errs
+		}
+	}
+	errs := make([]error, len(keys))
+	for i, key := range keys {
+		errs[i] = e.evpn.WithdrawEVPNMac(context.Background(), key)
+	}
+	return errs
 }
 
 func (e *EVPNExporter) disableBDLocked(bdID uint16, policy recordPolicy) {

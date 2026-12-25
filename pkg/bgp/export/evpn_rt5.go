@@ -224,8 +224,10 @@ func (e *Exporter) withdrawAllEVPNRT5Locked(st *vrfState) {
 	if e.evpnRT5 == nil || len(st.evpnRT5Advertised) == 0 {
 		return
 	}
-	for key := range st.evpnRT5Advertised {
-		if err := e.evpnRT5.WithdrawEVPNIPPrefix(context.Background(), key); err != nil {
+	keys := slices.Collect(maps.Keys(st.evpnRT5Advertised))
+	for i, err := range e.withdrawEVPNRT5s(keys) {
+		key := keys[i]
+		if err != nil {
 			e.logger.Warn("withdraw EVPN RT5 on disable",
 				zap.String("vrf", st.binding.VRFName), zap.String("prefix", key.Prefix), zap.Error(err))
 			e.addPendingEVPNRT5WithdrawLocked(key, st.binding.VRFName)
@@ -233,6 +235,23 @@ func (e *Exporter) withdrawAllEVPNRT5Locked(st *vrfState) {
 		}
 		e.deletePendingEVPNRT5WithdrawLocked(key)
 	}
+}
+
+// withdrawEVPNRT5s withdraws the RT5s of keys and returns one error per key,
+// in the order of keys. An advertiser that can withdraw several in one call
+// (bgp.EVPNIPPrefixBatchWithdrawer, as the gobgp session does) gets them all
+// at once, as withdrawRoutes does for VPN routes.
+func (e *Exporter) withdrawEVPNRT5s(keys []bgp.EVPNIPPrefixKey) []error {
+	if bw, ok := e.evpnRT5.(bgp.EVPNIPPrefixBatchWithdrawer); ok {
+		if errs := bw.WithdrawEVPNIPPrefixes(context.Background(), keys); len(errs) == len(keys) {
+			return errs
+		}
+	}
+	errs := make([]error, len(keys))
+	for i, key := range keys {
+		errs[i] = e.evpnRT5.WithdrawEVPNIPPrefix(context.Background(), key)
+	}
+	return errs
 }
 
 func (e *Exporter) canonicalEVPNIPPrefixKey(key bgp.EVPNIPPrefixKey) bgp.EVPNIPPrefixKey {

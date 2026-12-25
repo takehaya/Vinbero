@@ -3,6 +3,7 @@ package gobgp
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -279,5 +280,62 @@ func TestAdvertiseRefusesAnotherProducersPathUnderAnotherKey(t *testing.T) {
 	defer s.advMu.Unlock()
 	if len(s.advertised) != 1 || len(s.producers) != 1 || s.producers[mupT1STAdvKey("65000:100", "10.0.0.1/32", 100)] != "first" {
 		t.Errorf("the refused advertisement changed the ledger: %v", s.producers)
+	}
+}
+
+// The EVPN views withdraw several RT2s or RT5s of their producer in one
+// call, leave another producer's alone, and report a key they cannot read.
+func TestEVPNProducerWithdrawsMACsAndPrefixesInOneCall(t *testing.T) {
+	s := newTestSession(t)
+	startTestSession(t, s)
+	ctx := context.Background()
+	exp := s.AsEVPNProducer(ProducerExport)
+	op := s.AsEVPNProducer(ProducerOperator)
+	mac := func(i int) bgp.EVPNRoute {
+		return bgp.EVPNRoute{Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100", RTs: []string{"65000:100"},
+			MAC: fmt.Sprintf("02:00:00:00:00:%02x", i), SRv6SID: "fd00:2:2:d2::", NextHop: "2001:db8::1"}
+	}
+	for i := 1; i <= 3; i++ {
+		if err := exp.PushEVPNMac(ctx, mac(i)); err != nil {
+			t.Fatalf("PushEVPNMac %d: %v", i, err)
+		}
+	}
+	if err := op.PushEVPNMac(ctx, mac(4)); err != nil {
+		t.Fatalf("operator PushEVPNMac: %v", err)
+	}
+	for _, p := range []string{"10.50.0.0/24", "10.51.0.0/24"} {
+		r := bgp.EVPNRoute{Type: bgp.EVPNRouteTypeIPPrefix, RD: "65000:100", RTs: []string{"65000:100"},
+			Prefix: p, L3SRv6SID: "fd00:1:1:10::", NextHop: "2001:db8::1"}
+		if err := exp.PushEVPNIPPrefix(ctx, r); err != nil {
+			t.Fatalf("PushEVPNIPPrefix %s: %v", p, err)
+		}
+	}
+
+	macs := make([]bgp.EVPNMACKey, 0, 4)
+	for i := 1; i <= 4; i++ {
+		macs = append(macs, bgp.EVPNMACKey{RD: "65000:100", MAC: mac(i).MAC})
+	}
+	for i, err := range exp.(bgp.EVPNMACBatchWithdrawer).WithdrawEVPNMacs(ctx, macs) {
+		if err != nil {
+			t.Errorf("WithdrawEVPNMacs %s: %v", macs[i].MAC, err)
+		}
+	}
+	prefixes := []bgp.EVPNIPPrefixKey{
+		{RD: "65000:100", Prefix: "10.50.0.0/24"},
+		{RD: "65000:100", Prefix: "not-a-prefix"},
+		{RD: "65000:100", Prefix: "10.51.0.0/24"},
+	}
+	errs := exp.(bgp.EVPNIPPrefixBatchWithdrawer).WithdrawEVPNIPPrefixes(ctx, prefixes)
+	if len(errs) != 3 || errs[0] != nil || errs[1] == nil || errs[2] != nil {
+		t.Errorf("WithdrawEVPNIPPrefixes errors %v, want only the unreadable key's", errs)
+	}
+
+	if n := localPathCount(t, s, bgp.FamilyEVPN); n != 1 {
+		t.Errorf("%d EVPN paths left, want the operator's RT2 only", n)
+	}
+	s.advMu.Lock()
+	defer s.advMu.Unlock()
+	if len(s.advertised) != 1 || len(s.withdrawals) != 1 || len(s.paths) != 1 {
+		t.Errorf("tracked %d records, %d withdrawals, %d paths; want the operator's one", len(s.advertised), len(s.withdrawals), len(s.paths))
 	}
 }
