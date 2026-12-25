@@ -81,7 +81,7 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 		must(s2.PutDefinedSet(ctx, bgp.DefinedSet{Type: bgp.DefinedSetExtCommunity, Name: name, List: list}))
 	}
 	put("common", "rt:65100:1")
-	put("four", "rt:70000:100")
+	put("four", "rt:65099:9") // replaced below, once a policy refers to it
 	put("dot", "rt:1.1:200")
 	put("re", `rt:^1\.4464:3.*$`)
 	accept := func(name, set string) bgp.PolicyStatement {
@@ -100,6 +100,9 @@ func TestPolicy_ExtCommunityFourOctetASAsPrinted(t *testing.T) {
 		Name:       "in",
 		Statements: []bgp.PolicyStatement{add, rm, accept("20", "four"), accept("30", "dot"), accept("40", "re")},
 	}))
+	// A set a policy refers to is replaced through SetPolicies
+	// (syncAllPoliciesLocked), which must translate its entries too.
+	put("four", "rt:70000:100")
 	must(s2.SetPolicyAssignment(ctx, bgp.PolicyAssignment{
 		Target: "127.0.0.1", Direction: bgp.PolicyDirectionImport,
 		Policies: []string{"in"}, DefaultAction: bgp.RouteDispositionReject,
