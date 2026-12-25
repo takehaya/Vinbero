@@ -51,13 +51,26 @@
 // Plugins that cannot meet these constraints should use the raw-bytes
 // variants (PluginAuxAllocRequest.Raw) and marshal themselves.
 //
-// Persistence. Aux indices allocated via Alloc but not bound to a
-// SidFunction live only in the daemon's in-memory allocator. They are
-// lost on daemon restart (BPF map pinning is not yet wired through to
-// the plugin allocator — see docs/design/ja/persistence.md). Plugin
-// authors should either re-allocate at startup or bind the index to a
-// SidFunction immediately after allocating. PluginUnregister also does
-// NOT free aux indices owned by the slot; call Free per-index before
-// unregistering, or expect the daemon to log a warning about orphaned
-// aux entries.
+// Persistence. What becomes of an index allocated with Alloc when the
+// daemon restarts depends on settings.pin_maps.enabled
+// (docs/design/en/persistence.md):
+//
+//   - Pinning off: every index is lost with the maps, so a controller
+//     allocates its aux again at startup.
+//   - Pinning on: the daemon restores every index, bound to a SID or not,
+//     under the owner tag of its (map_type, slot) and with its bytes.
+//     Allocating again at each startup would leave the old indices in use
+//     and take new ones each time, until sid_aux_map (as many indices as
+//     settings.entries.sid_function.capacity, shared with the aux of
+//     built-in SIDs) has no free index and SIDs that need
+//     aux cannot be created. Instead, list what the slot already owns with
+//     the PluginAuxList RPC (MapType, Slot, MatchSlot: true), then reuse
+//     those indices with Get and Update, or release the ones no longer
+//     wanted with Free before allocating more.
+//
+// PluginUnregister does NOT free aux indices owned by the slot, with or
+// without pinning: call Free per index before unregistering, or call the
+// PluginAuxPurge RPC for the slot after unregistering. PluginUnregister
+// logs a warning when the slot still owns indices, and until they are freed
+// a plugin registered again in that slot inherits them.
 package plugin
