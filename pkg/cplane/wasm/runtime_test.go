@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 )
@@ -561,5 +562,42 @@ func TestGrantsHostFunction(t *testing.T) {
 	res, err := empty.mod.ExportedFunction("read_grants").Call(ctx, 2048, 64)
 	if err != nil || int32(res[0]) != 0 {
 		t.Fatalf("no grants: %v %v", res, err)
+	}
+}
+
+// A guest that refuses its configuration is refused with the reason it
+// logged, even when the log's rate limit kept that line out of the log.
+func TestRefusedConfigureCarriesTheGuestsReason(t *testing.T) {
+	_, err := instantiate(t, "refuseconfig", Config{ConfigBlob: []byte(`{"colr":1}`)})
+	if err == nil {
+		t.Fatal("a refused configuration was accepted")
+	}
+	if !errors.Is(err, ErrAdmission) {
+		t.Fatalf("error = %v, want ErrAdmission", err)
+	}
+	if !strings.Contains(err.Error(), `unknown key "colr"`) {
+		t.Fatalf("error = %q, want the guest's reason", err)
+	}
+}
+
+// The reason a refused configuration carries is valid UTF-8 of at most
+// maxConfigureReasonBytes, whatever bytes the guest wrote.
+func TestConfigureReasonIsBoundedValidUTF8(t *testing.T) {
+	for name, in := range map[string]struct {
+		s   string
+		cut bool
+	}{
+		"short":                {"unknown key", false},
+		"rune split at cut":    {strings.Repeat("a", maxConfigureReasonBytes-1) + "é", true},
+		"multibyte everywhere": {strings.Repeat("設定", 200)[:maxConfigureReasonBytes], true},
+		"invalid bytes grow":   {strings.Repeat("\xffa", maxConfigureReasonBytes/2), true},
+	} {
+		got := cutReason(in.s, in.cut)
+		if len(got) > maxConfigureReasonBytes || !utf8.ValidString(got) {
+			t.Errorf("%s: %d bytes, valid=%t", name, len(got), utf8.ValidString(got))
+		}
+		if in.cut != strings.HasSuffix(got, "...") {
+			t.Errorf("%s: %q does not say whether it was cut", name, got)
+		}
 	}
 }

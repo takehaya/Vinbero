@@ -1328,6 +1328,12 @@ grants は plugin への情報であって、権限ではありません。host 
 grants を誤読しても宣言が拒否されるだけで、書ける範囲は広がりません。
 設定の値が grants と食い違うことを `configure` で検出して失敗させるのは plugin の
 判断で、こうすると operator は登録時点で誤りに気付けます。
+WASM の guest の `configure` が 0 以外を返すと、登録は `INVALID_ARGUMENT` で拒否され、
+error には guest が `configure` の中で最後に出した warning か error の log の行が
+有効な UTF-8 の 512 byte 以内で入ります (Go SDK は `Configure` が返した error を log に出します)。
+log の rate limit でその行が log に出なかったときも同じで、制御文字は空白に変わります。
+trap したか時間切れになった `configure` は `INTERNAL` で、その error にも同じ行が入ります。
+native の controller の error はそのまま入ります。
 
 `grants` を import しない guest はこの関数と無関係に動きます。Go SDK の
 `guest.Grants()` を呼ばない guest には import 自体が入りません。import した

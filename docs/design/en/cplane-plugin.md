@@ -1376,6 +1376,12 @@ plugin that misreads its grants only gets its declarations refused; what it can 
 grow.
 Detecting in `configure` that a configuration value disagrees with the grants, and failing, is
 the plugin's choice; doing so lets the operator notice the mistake at registration time.
+When a WASM guest's `configure` returns nonzero, the registration is refused with
+`INVALID_ARGUMENT`, and the error carries the last warning or error line the guest logged
+during `configure` (the Go SDK logs the error `Configure` returned), as valid UTF-8 of at most 512 bytes, whether
+or not the log's rate limit let it through, with control characters turned into spaces. A
+`configure` that traps or runs out of time is `INTERNAL`, and its error carries the same line.
+A native controller's error is carried as it is.
 
 A guest that does not import `grants` runs independently of this function. A guest that does not
 call the Go SDK's `guest.Grants()` does not include the import at all. A guest that imports it is

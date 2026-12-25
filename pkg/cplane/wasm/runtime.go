@@ -140,6 +140,11 @@ type Instance struct {
 	logWindow  time.Time
 	logCount   int
 	logDropped int
+	// configuring is set while configure runs; configureReason then holds
+	// the last warning or error line the guest wrote, which a refused
+	// configuration is reported with.
+	configuring     bool
+	configureReason string
 
 	// callMu serializes every call into the guest.
 	//
@@ -480,14 +485,32 @@ func (i *Instance) configure(ctx context.Context, blob []byte) error {
 	if len(blob) > i.limits.MaxBufferBytes {
 		return fmt.Errorf("%w: config is %d bytes, limit %d", ErrAdmission, len(blob), i.limits.MaxBufferBytes)
 	}
+	i.watchConfigureReason(true)
 	rc, err := i.callWithBuffer(ctx, fn, blob)
+	reason := i.watchConfigureReason(false)
 	if err != nil {
+		if reason != "" {
+			return fmt.Errorf("wasm: %s: %w (the plugin last logged: %s)", ExportConfigure, err, reason)
+		}
 		return fmt.Errorf("wasm: %s: %w", ExportConfigure, err)
 	}
-	if rc != 0 {
+	if rc == 0 {
+		return nil
+	}
+	if reason == "" {
 		return fmt.Errorf("%w: %s rejected the config (status %d)", ErrAdmission, ExportConfigure, int32(rc))
 	}
-	return nil
+	return fmt.Errorf("%w: %s rejected the config (status %d): %s", ErrAdmission, ExportConfigure, int32(rc), reason)
+}
+
+// watchConfigureReason starts or stops keeping the guest's last warning or
+// error line, and returns the line kept so far.
+func (i *Instance) watchConfigureReason(on bool) string {
+	i.logMu.Lock()
+	defer i.logMu.Unlock()
+	reason := i.configureReason
+	i.configuring, i.configureReason = on, ""
+	return reason
 }
 
 // HandleEvents delivers a serialized event batch and returns the guest's
