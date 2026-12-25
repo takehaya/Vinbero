@@ -178,6 +178,11 @@ type evpnFdbState struct {
 	pe        string
 	reduced   bool
 	llgrStale bool
+	// seq and sticky are the route's MAC Mobility extended community
+	// (RFC 7432 Sec. 15): the higher sequence number takes the MAC, and
+	// a sticky MAC is not taken over by a local port.
+	seq    uint32
+	sticky bool
 }
 
 type evpnMcastState struct {
@@ -343,6 +348,9 @@ type evpnTable struct {
 	// bridge domain and not all of them. Only addEVPNUnicastPeer,
 	// setEVPNPeerRemoteSrc and forgetEVPNPeer change it.
 	reversePeers map[evpnReverseKey]map[evpnPeerKey]struct{}
+	// mobility is the MAC Mobility state of the MACs that moved between a
+	// local port and another PE (see evpn_mobility.go).
+	mobility *mobilityTable
 	// reverseOwed holds the reverse entries a settlement is owed to: its
 	// last one failed or could not hand the entry over, a write through one
 	// of its peers failed (failEVPNReverseWrite), or a peer keyed on it was
@@ -383,6 +391,7 @@ func newEVPNTable() *evpnTable {
 		irbNeighContribs: make(map[irbNeighDPKey]map[evpnFdbKey]struct{}),
 		irbNeigh:         make(map[irbNeighDPKey]irbNeighInstalled),
 		irbNeighPending:  make(map[irbNeighDPKey]struct{}),
+		mobility:         newMobilityTable(),
 	}
 }
 
@@ -539,7 +548,10 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	prev, replaces := a.evpn.fdb[fk]
 	st, acquired, out := a.acquireFirstMacIP(mac, paths, prev, replaces)
 	if st.mac == nil && replaces && (out == esWaiting || !namesPeer(paths, prev.peer)) {
-		if !a.withdrawEVPNMac(fk, prev) {
+		// The RT2 is still there, over another path, and is installed
+		// again now or by a retry: its MAC keeps its mobility state (a
+		// duplicate stays one).
+		if !a.withdrawEVPNMacAs(fk, prev, false) {
 			return esFailed
 		}
 		replaces = false
@@ -550,14 +562,15 @@ func (a *Applier) installEVPNMacIP(fk evpnFdbKey, paths []evpnTarget) esOutcome 
 	if st.mac == nil {
 		return out
 	}
+	st.seq, st.sticky = a.routeMobility(fk.route())
 	if acquired {
 		if !a.replaceEVPNMac(fk, st, prev, replaces) {
 			return esFailed
 		}
-	} else if replaces && prev.llgrStale != st.llgrStale {
+	} else if replaces && (prev.llgrStale != st.llgrStale || prev.seq != st.seq || prev.sticky != st.sticky) {
 		a.evpn.fdb[fk] = st
 	}
-	if a.claimMac(fk, st) == esFailed {
+	if a.claimMac(fk, st, replaces && st.seq < prev.seq) == esFailed {
 		return esFailed
 	}
 	a.reconcileIRBNeighForEntryLocked(fk, st)
@@ -575,7 +588,8 @@ func (a *Applier) acquireFirstMacIP(mac net.HardwareAddr, paths []evpnTarget, pr
 	for _, p := range paths {
 		pk := evpnPeerKey{bdID: p.bdID, sid: p.route.SRv6SID}
 		reduced := isNextCSIDL2Route(p.route)
-		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop, reduced: reduced, llgrStale: p.llgrStale}
+		st := evpnFdbState{bdID: p.bdID, mac: mac, peer: pk, esi: p.route.ESI, pe: p.route.NextHop, reduced: reduced, llgrStale: p.llgrStale,
+			seq: p.route.MobilitySeq, sticky: p.route.Sticky}
 		needAcquire := !installed || !st.same(prev) || evpnPeerModeMismatch(a.evpn.peers, pk, reduced)
 		got := esDone
 		if needAcquire {
@@ -612,12 +626,12 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 		}
 		replaces = false
 	}
-	if holder, held := a.evpn.fdbFrom[mk]; (held && holder == fk || a.takesMac(fk, st.llgrStale, mk)) && !a.installEVPNFdb(fk, st) {
+	if holder, held := a.evpn.fdbFrom[mk]; (held && holder == fk || a.takesMac(fk, st, mk)) && !a.installEVPNFdb(fk, st) {
 		a.releaseEVPNMacPeer(st)
 		return false
 	}
 	if replaces {
-		a.forgetEVPNMac(fk, prev)
+		a.dropEVPNMac(fk, prev, false)
 	}
 	a.evpn.fdb[fk] = st
 	a.indexMACByES(fk, st)
@@ -633,20 +647,30 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 
 // claimMac settles who has the FDB entry of the installed contribution fk: fk
 // takes it if it should have it, and gives it up if it was last announced for
-// another bridge domain and only fell back to this one. When fk does not take
-// it from a holder that lost its claim (see lapsed), the latest of the others
-// does: nothing else would move it.
-func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
+// another bridge domain and only fell back to this one, went LLGR_STALE, came
+// again with a lower MAC Mobility sequence number (demoted), or has a lower
+// one than another installed RT2 (a handoff to it failed before). When fk
+// does not take it from a holder that lost its claim (see lapsed), the latest
+// of the others does: nothing else would move it. With no holder recorded
+// (the entry's write or delete failed) and fk not taking it, the latest of
+// the others writes it.
+func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState, demoted bool) esOutcome {
+	// A retry may be of a drop whose handoff failed: the ledger has the new
+	// number already, so it is handled as one.
+	_, retry := a.evpn.routePending[fk.route()]
+	demoted = demoted || retry
 	mk := st.dpKey()
-	to, toSt, ok := fk, st, a.takesMac(fk, st.llgrStale, mk)
+	to, toSt, ok := fk, st, a.takesMac(fk, st, mk)
 	holder, held := a.evpn.fdbFrom[mk]
 	switch {
-	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale):
+	case held && holder == fk && (a.evpn.places[fk.route()].bdID != mk.bdID || st.llgrStale || demoted || a.outranked(mk, fk, st)):
 		to, toSt, ok = a.survivingContrib(mk, fk)
 		ok = ok && a.evpn.later(to, fk, mk.bdID)
 	case held && holder != fk && !ok && a.lapsed(holder, fk, mk):
 		to, toSt, ok = a.survivingContrib(mk, fk)
 		ok = ok && to != holder
+	case !held && !ok:
+		to, toSt, ok = a.survivingContrib(mk, fk)
 	}
 	if ok && !a.installEVPNFdb(to, toSt) {
 		return esFailed
@@ -654,15 +678,25 @@ func (a *Applier) claimMac(fk evpnFdbKey, st evpnFdbState) esOutcome {
 	return esDone
 }
 
+// outranked reports whether another installed RT2 for mk that is not
+// LLGR_STALE, or is and so is st, has a higher MAC Mobility sequence number
+// than fk with st.
+func (a *Applier) outranked(mk macDPKey, fk evpnFdbKey, st evpnFdbState) bool {
+	_, other, ok := a.survivingContrib(mk, fk)
+	return ok && (!other.llgrStale || st.llgrStale) && other.seq > st.seq
+}
+
 // lapsed reports whether the FDB entry of mk, from holder, may not be from the
 // latest contribution, so fk has to be compared with all of them. That is so
-// when no path asks for what holder installed, and when holder's place is not
-// in mk's bridge domain and either its move away waits for a retry or fk's
-// place is there (fk is later than holder, but maybe not the latest). A holder
+// when no path asks for what holder installed, when another installed RT2 has
+// a higher MAC Mobility sequence number (a handoff to it failed), and when
+// holder's place is not in mk's bridge domain and either its move away waits
+// for a retry or fk's place is there (fk is later than holder, but maybe not
+// the latest). A holder
 // that only fell back to this bridge domain, compared with another that did,
 // still stands for them all: the entry is from the latest of those.
 func (a *Applier) lapsed(holder, fk evpnFdbKey, mk macDPKey) bool {
-	if !a.backed(holder) {
+	if !a.backed(holder) || a.outranked(mk, holder, a.evpn.fdb[holder]) {
 		return true
 	}
 	if a.evpn.places[holder.route()].bdID == mk.bdID {
@@ -676,7 +710,7 @@ func (a *Applier) lapsed(holder, fk evpnFdbKey, mk macDPKey) bool {
 // because no other installed RT2 that a path still asks for has a later place.
 // fk is compared with the one the entry is from, unless that one has lapsed:
 // then with the latest of the others.
-func (a *Applier) takesMac(fk evpnFdbKey, fkStale bool, mk macDPKey) bool {
+func (a *Applier) takesMac(fk evpnFdbKey, fkSt evpnFdbState, mk macDPKey) bool {
 	holder, held := a.evpn.fdbFrom[mk]
 	if held && holder == fk {
 		return false
@@ -684,20 +718,25 @@ func (a *Applier) takesMac(fk evpnFdbKey, fkStale bool, mk macDPKey) bool {
 	if !held || a.lapsed(holder, fk, mk) {
 		holder, _, held = a.survivingContrib(mk, fk)
 	}
-	return !held || a.evpn.laterStale(fk, fkStale, holder, a.evpn.fdb[holder].llgrStale, mk.bdID)
+	return !held || a.evpn.laterState(fk, fkSt, holder, a.evpn.fdb[holder], mk.bdID)
 }
 
 // later reports whether x has a later place than y for a MAC of bridge domain
 // bdID. Non-stale contributions always beat LLGR_STALE contributions (RFC 9494
-// §4.4). A route whose place is from another bridge domain (its path changed)
+// §4.4), and then the higher MAC Mobility sequence number wins (RFC 7432
+// §15.1). A route whose place is from another bridge domain (its path changed)
 // comes before all others, and the key decides between two of those.
 func (t *evpnTable) later(x, y evpnFdbKey, bdID uint16) bool {
-	return t.laterStale(x, t.fdb[x].llgrStale, y, t.fdb[y].llgrStale, bdID)
+	return t.laterState(x, t.fdb[x], y, t.fdb[y], bdID)
 }
 
-func (t *evpnTable) laterStale(x evpnFdbKey, xStale bool, y evpnFdbKey, yStale bool, bdID uint16) bool {
-	if xStale != yStale {
-		return !xStale
+// laterState is later for x and y with the states xs and ys.
+func (t *evpnTable) laterState(x evpnFdbKey, xs evpnFdbState, y evpnFdbKey, ys evpnFdbState, bdID uint16) bool {
+	if xs.llgrStale != ys.llgrStale {
+		return !xs.llgrStale
+	}
+	if xs.seq != ys.seq {
+		return xs.seq > ys.seq
 	}
 	seq := func(k evpnFdbKey) uint64 {
 		if p := t.places[k.route()]; p.bdID == bdID {
@@ -1192,6 +1231,25 @@ func (a *Applier) removeLearnedBehind() bool {
 	return ok
 }
 
+// learnedRemoteDeleter removes a learned remote entry only if it is still the
+// one listed. The map operations have it.
+type learnedRemoteDeleter interface {
+	DeleteLearnedRemoteFdb(bdID uint16, mac net.HardwareAddr, peerIndex uint16) (bool, error)
+}
+
+// deleteLearnedRemote removes the unowned remote entry k that a listing showed
+// behind bd_peer peerIndex, and reports whether it did. With the map
+// operations an entry that changed since (a local observation replaced it
+// when the host moved here) stays; a writer without learnedRemoteDeleter
+// deletes k as listed.
+func (a *Applier) deleteLearnedRemote(k bpf.FdbKey, peerIndex uint16) (bool, error) {
+	mac := net.HardwareAddr(k.Mac[:])
+	if d, ok := a.fdbBd.(learnedRemoteDeleter); ok {
+		return d.DeleteLearnedRemoteFdb(k.BdId, mac, peerIndex)
+	}
+	return true, a.fdbBd.DeleteFdbOwned(k.BdId, mac, bpf.OwnerBGPEVPN(a.localASN))
+}
+
 // deleteLearnedAt deletes the learned FDB entries that point at one of
 // indexes, and returns the indexes an entry could not be deleted at and how
 // many entries it deleted. It reports false when it could not read the FDB.
@@ -1216,9 +1274,11 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 		if _, owned := owners[k]; owned {
 			continue
 		}
-		err := a.fdbBd.DeleteFdbOwned(k.BdId, net.HardwareAddr(k.Mac[:]), bpf.OwnerBGPEVPN(a.localASN))
+		gone, err := a.deleteLearnedRemote(k, e.PeerIndex)
 		if err == nil {
-			removed++
+			if gone {
+				removed++
+			}
 			continue
 		}
 		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
@@ -1278,9 +1338,16 @@ func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
 // writeEVPNFdb writes the FDB entry of contribution fk, pointing at bd_peer
 // idx, and records that the entry is from it. Caller holds evpnMu.
 func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error {
+	aside, overLocal := a.standsAside(st)
+	if aside {
+		return nil
+	}
 	fdb := &bpf.FdbEntry{IsRemote: 1, PeerIndex: idx, BdId: st.bdID, Esi: st.esi}
 	if err := a.fdbBd.CreateFdbOwned(st.bdID, st.mac, fdb, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
 		return err
+	}
+	if overLocal {
+		a.tookLocalMAC(st)
 	}
 	a.adoptRetainedFDBLocked(st.bdID, st.mac)
 	a.evpn.fdbFrom[st.dpKey()] = fk
@@ -1301,6 +1368,13 @@ func (a *Applier) writeEVPNFdb(fk evpnFdbKey, st evpnFdbState, idx uint16) error
 // down a MAC the remaining routes still back. It reports whether the
 // contribution is gone. Caller holds evpnMu.
 func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
+	return a.withdrawEVPNMacAs(fk, st, true)
+}
+
+// withdrawEVPNMacAs is withdrawEVPNMac; with gone false, fk is withdrawn
+// only to be installed again over another path, and the MAC keeps its
+// mobility state (see dropEVPNMac).
+func (a *Applier) withdrawEVPNMacAs(fk evpnFdbKey, st evpnFdbState, gone bool) bool {
 	mk := st.dpKey()
 	from, written := a.evpn.fdbFrom[mk]
 	_, unknown := a.evpn.fdbUnknown[mk]
@@ -1322,7 +1396,7 @@ func (a *Applier) withdrawEVPNMac(fk evpnFdbKey, st evpnFdbState) bool {
 			return false
 		}
 	}
-	a.forgetEVPNMac(fk, st)
+	a.dropEVPNMac(fk, st, gone)
 	a.reconcileIRBNeighForEntryLocked(fk, st)
 	return true
 }
@@ -1345,14 +1419,19 @@ func (a *Applier) handOffMac(gone evpnFdbKey, mk macDPKey, mac net.HardwareAddr)
 	return true
 }
 
-// forgetEVPNMac drops a contribution from the ledgers and releases its peer.
-func (a *Applier) forgetEVPNMac(fk evpnFdbKey, st evpnFdbState) {
+// dropEVPNMac drops a contribution from the ledgers and releases its peer.
+// With gone false, fk is being replaced by a new state of its own, so the
+// MAC has not lost its last RT2 and keeps its mobility state.
+func (a *Applier) dropEVPNMac(fk evpnFdbKey, st evpnFdbState, gone bool) {
 	mk := st.dpKey()
 	delete(a.evpn.fdb, fk)
 	if contribs := a.evpn.macContribs[mk]; contribs != nil {
 		delete(contribs, fk)
 		if len(contribs) == 0 {
 			delete(a.evpn.macContribs, mk)
+			if gone {
+				a.forgetMobility(mk)
+			}
 		}
 	}
 	a.unindexMACByES(fk, st)

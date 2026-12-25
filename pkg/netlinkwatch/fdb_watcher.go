@@ -36,6 +36,21 @@ type MACReconciler interface {
 	WithdrawGoneMACs()
 }
 
+// LocalMACClaimer is the route applier's side of MAC Mobility (RFC 7432
+// Sec. 15): a MAC seen on a local port takes the place of the entry a
+// received RT2 installed for it. ClaimLocalMAC removes that entry and calls
+// learn to write the local one in its place, with nothing written in
+// between; it reports whether both happened, and refuses for a sticky or
+// duplicate MAC. ReleaseLocalMAC tells it a local entry is gone, so
+// an RT2 that stood aside for it is installed again. ReleaseGoneLocalMACs,
+// called from each reconciliation pass, does that for the MACs whose local
+// entry the data plane turned remote without an event.
+type LocalMACClaimer interface {
+	ClaimLocalMAC(bdID uint16, mac net.HardwareAddr, learn func() bool) bool
+	ReleaseLocalMAC(bdID uint16, mac net.HardwareAddr)
+	ReleaseGoneLocalMACs()
+}
+
 // macSinkEntry is one registered sink and the id its removal is keyed by.
 type macSinkEntry struct {
 	id   uint64
@@ -45,7 +60,7 @@ type macSinkEntry struct {
 // fdbMapOps is the subset of *bpf.MapOperations the FDBWatcher needs, narrowed
 // to an interface so the watcher is unit-testable without a live BPF map.
 type fdbMapOps interface {
-	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32) (bool, error)
+	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
 	AgeFdbEntries(maxAgeNs uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
 	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
@@ -100,6 +115,9 @@ type FDBWatcher struct {
 	// localMu keeps a reconcile re-announcement from landing after the
 	// withdrawal of the MAC it read.
 	localMu sync.Mutex
+	// claimer lets a local MAC take the place of a route's entry. Nil:
+	// a route's entry always stays. Guarded by mu.
+	claimer LocalMACClaimer
 }
 
 // NewFDBWatcher creates a new FDB watcher
@@ -146,7 +164,7 @@ func (w *FDBWatcher) syncBridge(ifindex int, bdID uint16) {
 	for i := range neighs {
 		n := &neighs[i]
 		if n.MasterIndex == ifindex && isUnicastMAC(n.HardwareAddr) {
-			w.learnFromBridge(nil, bdID, n)
+			w.learnFromBridge(nil, bdID, n, false)
 		}
 	}
 }
@@ -228,7 +246,7 @@ func (w *FDBWatcher) subscribeFDB() (<-chan netlink.NeighUpdate, chan struct{}, 
 func (w *FDBWatcher) replayFDB() error {
 	neighs, err := w.neighList(0, unix.AF_BRIDGE)
 	for i := range neighs {
-		w.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_NEWNEIGH, Neigh: neighs[i]})
+		w.applyNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_NEWNEIGH, Neigh: neighs[i]}, false)
 	}
 	if err != nil {
 		return fmt.Errorf("list the existing FDB: %w", err)
@@ -289,6 +307,48 @@ func (w *FDBWatcher) isXDPLearnedLocked(bdID uint16) bool {
 	return w.xdpLearned != nil && w.xdpLearned(bdID)
 }
 
+// SetLocalMACClaimer installs the route applier's side of MAC Mobility. A nil
+// claimer leaves every route's entry in place, as before MAC Mobility.
+func (w *FDBWatcher) SetLocalMACClaimer(c LocalMACClaimer) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.claimer = c
+}
+
+func (w *FDBWatcher) localMACClaimer() LocalMACClaimer {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.claimer
+}
+
+// releaseLocal tells the claimer that the local entry of a MAC is gone.
+func (w *FDBWatcher) releaseLocal(bdID uint16, mac net.HardwareAddr) {
+	if c := w.localMACClaimer(); c != nil {
+		c.ReleaseLocalMAC(bdID, mac)
+	}
+}
+
+// learnLocal writes the local entry of a MAC seen on a port, as LearnFdb does.
+// When claim is set and a route's entry is in the way, the claimer is asked to
+// give it up first (MAC Mobility). Only a live observation claims: a replay of
+// the bridge FDB may hold an entry for a host that has since moved away.
+func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, claim bool) (bool, error) {
+	local, err := w.mapOps.LearnFdb(bdID, mac, oif, claim)
+	if err != nil || local || !claim {
+		return local, err
+	}
+	c := w.localMACClaimer()
+	if c == nil {
+		return false, nil
+	}
+	var learnErr error
+	claimed := c.ClaimLocalMAC(bdID, mac, func() bool {
+		local, learnErr = w.mapOps.LearnFdb(bdID, mac, oif, true)
+		return local
+	})
+	return claimed && local, learnErr
+}
+
 // StartXDPEvents delivers XDP-learned local MACs to the MAC sinks as adds.
 // The data plane already wrote the fdb_map entry, so nothing is synced
 // here; aging withdraws them through the usual ageAndWithdraw path. The
@@ -318,10 +378,16 @@ func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 			}
 			w.logger.Debug("XDP learned local MAC",
 				zap.Uint16("bd_id", ev.BdID), zap.String("mac", ev.MAC.String()),
-				zap.Uint32("oif", ev.Oif), zap.Bool("move", ev.Kind == bpf.FdbEventMove))
+				zap.Uint32("oif", ev.Oif), zap.Uint8("kind", ev.Kind))
 			w.mu.RLock()
 			sinks := w.snapshotMACSinks()
 			w.mu.RUnlock()
+			if ev.Kind == bpf.FdbEventRemoteHeld {
+				// The data plane could not write the entry: write it here,
+				// after the route's entry gave way.
+				w.syncAndNotify(sinks, ev.BdID, ev.MAC, int(ev.Oif), true)
+				continue
+			}
 			w.notifyMAC(sinks, ev.BdID, ev.MAC, true)
 		}
 	})
@@ -336,6 +402,9 @@ func (w *FDBWatcher) reconcileLocalMACs(kernel *bridgeFDB) {
 	w.mu.RLock()
 	sinks := w.snapshotMACSinks()
 	w.mu.RUnlock()
+	if c := w.localMACClaimer(); c != nil {
+		defer c.ReleaseGoneLocalMACs()
+	}
 	if len(sinks) == 0 {
 		return
 	}
@@ -578,10 +647,11 @@ func (w *FDBWatcher) runLocalAging(ctx context.Context) {
 }
 
 // ageLocal runs one pass of the above. It does nothing when no BD runs in xdp
-// mode and nobody consumes local MACs.
+// mode, nobody consumes local MACs and no route applier waits on local MACs
+// going away (LocalMACClaimer).
 func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 	w.mu.RLock()
-	idle := w.xdpLearned == nil && len(w.macSinks) == 0
+	idle := w.xdpLearned == nil && len(w.macSinks) == 0 && w.claimer == nil
 	w.mu.RUnlock()
 	if idle {
 		return
@@ -624,7 +694,8 @@ func (w *FDBWatcher) ageAndWithdraw(maxAgeNs uint64) {
 // is reported too: it may have been a local MAC this PE advertised until the
 // data plane learned it from a frame that came through the core (the host
 // moved to another PE), which sends no event. The sinks withdraw only what
-// they advertised.
+// they advertised. The claimer hears of each, so an RT2 that stood aside
+// for a local MAC is installed again.
 func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 	if len(aged) == 0 {
 		return
@@ -634,11 +705,18 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 	w.mu.RUnlock()
 	for _, a := range aged {
 		w.notifyMAC(sinks, a.BDID, a.MAC, false)
+		w.releaseLocal(a.BDID, a.MAC)
 	}
 	w.logger.Info("FDB aging: deleted stale entries", zap.Int("count", len(aged)))
 }
 
 func (w *FDBWatcher) handleNeighUpdate(update netlink.NeighUpdate) {
+	w.applyNeighUpdate(update, true)
+}
+
+// applyNeighUpdate applies one bridge FDB update; live is false for the
+// entries of a replay, which do not claim a route's entry (learnLocal).
+func (w *FDBWatcher) applyNeighUpdate(update netlink.NeighUpdate, live bool) {
 	neigh := update.Neigh
 
 	if neigh.Family != unix.AF_BRIDGE {
@@ -662,7 +740,7 @@ func (w *FDBWatcher) handleNeighUpdate(update netlink.NeighUpdate) {
 
 	switch update.Type {
 	case unix.RTM_NEWNEIGH:
-		w.learnFromBridge(sinks, bdID, &neigh)
+		w.learnFromBridge(sinks, bdID, &neigh, live)
 
 	case unix.RTM_DELNEIGH:
 		// An expiry of a MAC XDP is still seeing only means the bridge lost
@@ -681,6 +759,7 @@ func (w *FDBWatcher) handleNeighUpdate(update netlink.NeighUpdate) {
 				zap.Error(err))
 		}
 		w.notifyMAC(sinks, bdID, mac, false)
+		w.releaseLocal(bdID, mac)
 	}
 }
 
@@ -689,14 +768,15 @@ func (w *FDBWatcher) handleNeighUpdate(update netlink.NeighUpdate) {
 // flooded, but is not advertised: a frame decapsulated for it cannot reach the
 // host through the bridge's transmit path, and advertising it would spend a
 // route on every PE for each port. It is withdrawn in case it was advertised
-// before the bridge took it over.
-func (w *FDBWatcher) learnFromBridge(sinks []MACSink, bdID uint16, n *netlink.Neigh) {
+// before the bridge took it over. A live entry (claim) may take the place of
+// a route's entry (learnLocal); a device address never does.
+func (w *FDBWatcher) learnFromBridge(sinks []MACSink, bdID uint16, n *netlink.Neigh, claim bool) {
 	if w.isDeviceAddress(n) {
-		w.syncAndNotify(nil, bdID, n.HardwareAddr, n.LinkIndex)
+		w.syncAndNotify(nil, bdID, n.HardwareAddr, n.LinkIndex, false)
 		w.notifyMAC(sinks, bdID, n.HardwareAddr, false)
 		return
 	}
-	w.syncAndNotify(sinks, bdID, n.HardwareAddr, n.LinkIndex)
+	w.syncAndNotify(sinks, bdID, n.HardwareAddr, n.LinkIndex, claim)
 }
 
 // isDeviceAddress reports whether a bridge entry is the address of the device
@@ -742,8 +822,8 @@ func linkHardwareAddr(ifindex int) (net.HardwareAddr, error) {
 // live update path (handleNeighUpdate) and the replay path (DumpBridge), so the
 // two cannot drift on this safety rule. The caller has already filtered to a
 // registered bridge and a unicast MAC.
-func (w *FDBWatcher) syncAndNotify(sinks []MACSink, bdID uint16, mac net.HardwareAddr, linkIndex int) {
-	local, err := w.mapOps.LearnFdb(bdID, mac, uint32(linkIndex))
+func (w *FDBWatcher) syncAndNotify(sinks []MACSink, bdID uint16, mac net.HardwareAddr, linkIndex int, claim bool) {
+	local, err := w.learnLocal(bdID, mac, uint32(linkIndex), claim)
 	if err != nil {
 		w.logger.Debug("Failed to sync FDB entry to BPF map",
 			zap.String("mac", mac.String()), zap.Uint16("bd_id", bdID), zap.Error(err))
@@ -814,7 +894,7 @@ func (w *FDBWatcher) DumpBridge(ifindex int) error {
 		// Same path as a live add: re-sync the BPF fdb_map (idempotent for entries
 		// already present, and a backstop if a Start-time Put had failed) and only
 		// then advertise RT2, so a MAC missing from the data plane is not advertised.
-		w.learnFromBridge(sinks, bdID, n)
+		w.learnFromBridge(sinks, bdID, n, false)
 	}
 	return nil
 }

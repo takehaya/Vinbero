@@ -299,6 +299,12 @@ func buildEVPNMacAttrs(
 	if r.Color != 0 {
 		ecs = append(ecs, gobgppkt.NewColorExtended(r.Color))
 	}
+	// A MAC advertised for the first time carries no MAC Mobility extended
+	// community (RFC 7432 Sec. 15.1); one this PE took over from another PE
+	// carries the sequence number it raised.
+	if r.MobilitySeq != 0 || r.Sticky {
+		ecs = append(ecs, gobgppkt.NewMacMobilityExtended(r.MobilitySeq, r.Sticky))
+	}
 	if len(ecs) > 0 {
 		attrs = append(attrs, gobgppkt.NewPathAttributeExtendedCommunities(ecs))
 	}

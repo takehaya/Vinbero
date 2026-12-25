@@ -57,6 +57,24 @@ func TestGracefulRestartEVPN_LearnedMACsGoWithTheirPeer(t *testing.T) {
 	}
 }
 
+// A MAC learned behind a peer that a local observation turns local between
+// the listing and the removal (the host moved here) keeps its local entry
+// when the peer goes.
+func TestEVPNLearnedMACThatTurnedLocalStaysWhenItsPeerGoes(t *testing.T) {
+	dp := newEVPNRestartDP()
+	a := runOn(t, dp)
+	r := rt2From("65000:100:2", macA, sidPE2, "fd00::2", [10]byte{})
+	a.Apply(evpnEvent(r))
+	const learned = "aa:bb:cc:00:00:f2"
+	dp.fdb[fdbKey{100, learned}] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: peerOf(t, dp, macA), BdId: 100}
+	local := bpf.FdbEntry{Oif: 7, BdId: 100, LastSeen: 1}
+	dp.afterListFdb = func() { dp.fdb[fdbKey{100, learned}] = &local }
+	a.Apply(withdrawn(evpnEvent(r)))
+	if e := dp.fdb[fdbKey{100, learned}]; e == nil || *e != local {
+		t.Fatalf("entry after the peer went = %+v, want the local one", e)
+	}
+}
+
 // A peer whose index is handed out again in the same event takes none of
 // the MACs learned behind it along: they go with the peer, before the index
 // is allocated again.

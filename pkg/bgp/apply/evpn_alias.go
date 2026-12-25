@@ -226,13 +226,16 @@ func (a *Applier) sweepDanglingLearnedFDB() (int, bool) {
 		if _, held := peers[bpf.BdPeerKey{BdId: k.BdId, Index: e.PeerIndex}]; held {
 			continue
 		}
-		if err := a.fdbBd.DeleteFdbOwned(k.BdId, net.HardwareAddr(k.Mac[:]), bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+		gone, err := a.deleteLearnedRemote(k, e.PeerIndex)
+		if err != nil {
 			a.logger.Error("sweep learned MAC of a removed EVPN peer",
 				zap.Uint16("bd_id", k.BdId), zap.Uint16("index", e.PeerIndex), zap.Error(err))
 			ok = false
 			continue
 		}
-		removed++
+		if gone {
+			removed++
+		}
 	}
 	return removed, ok
 }

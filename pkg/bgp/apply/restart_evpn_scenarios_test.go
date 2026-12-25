@@ -25,6 +25,9 @@ type evpnRestartDP struct {
 	// listFdbOwnersErr fails ListFdbOwners when set, listPeerOwnersErr
 	// ListBdPeerOwners, listFdbErr ListFdb, listGroupsErr ListEcmpGroups.
 	listFdbOwnersErr, listPeerOwnersErr, listFdbErr, listGroupsErr error
+	// afterListFdb, when set, runs after each ListFdb, as a learner that
+	// writes between a listing and what the applier does with it.
+	afterListFdb func()
 	// reusedUnderLearned counts the peers created at a free index that a
 	// learned MAC (remote, no owner, not static) pointed at just then.
 	reusedUnderLearned int
@@ -59,7 +62,22 @@ func (d *evpnRestartDP) ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error) {
 	if d.listFdbErr != nil {
 		return nil, d.listFdbErr
 	}
-	return d.evpnGRFake.ListFdb()
+	fdbs, err := d.evpnGRFake.ListFdb()
+	if d.afterListFdb != nil {
+		d.afterListFdb()
+	}
+	return fdbs, err
+}
+
+// DeleteLearnedRemoteFdb deletes the entry only if it is still the unowned
+// learned remote entry behind peerIndex, as the map operations do.
+func (d *evpnRestartDP) DeleteLearnedRemoteFdb(bdID uint16, mac net.HardwareAddr, peerIndex uint16) (bool, error) {
+	k := fdbKeyOf(bdID, mac.String())
+	e := d.fdb[fdbKey{bdID, mac.String()}]
+	if _, owned := d.fdbOwners[k]; owned || e == nil || e.IsRemote == 0 || e.IsStatic != 0 || e.PeerIndex != peerIndex {
+		return false, nil
+	}
+	return true, d.DeleteFdb(bdID, mac)
 }
 
 func (d *evpnRestartDP) CreateBdPeerAtFreeIndexOwned(bdID uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte, remoteSrc [bpf.IPv6AddrLen]byte, writeReverse bool, owner bpf.OwnerTag) (uint16, error) {
