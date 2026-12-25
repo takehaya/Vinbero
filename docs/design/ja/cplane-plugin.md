@@ -156,6 +156,12 @@ withdraw、claim 巻き戻し、RIB 走査結果から順序付きの配送 acti
 `builtinView` は既存の lock 内で状態遷移と callback 呼び出しを直列化します。
 配送履歴は callback へ渡す判断の記録であり、kernel への反映成功を示しません。
 VPN は family / prefix、他 family は NLRI を集約キーとして同じ遷移処理を使います。
+group のどの path も claim されていない間、event は自分の path だけを決めるので、
+その費用は prefix の path 数に比例して増えません（多数の VRF にある 1 つの prefix は RD ごとに 1 つの path として届きます）。
+ほかの path の claim は、claim か delegation が変わった後の group の次の event、Refresh、
+claim された path を見つけた RIB 再走査で読み直します。
+delegation の matcher が設定されている間は、毎回の event で読み直します（control-plane plugin manager は input policy 付きで登録された plugin ごとに 1 つ設定します）。
+matcher は VRF の import route target のように demux から見えない設定に依存しうるためです。
 
 demux が引き受ける規則は 2 つです。
 

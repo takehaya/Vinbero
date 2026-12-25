@@ -82,6 +82,9 @@ type Demux struct {
 	// than to the built-in appliers. Nil until SetClaimRegistry is called,
 	// in which case nothing is claimed.
 	claims *ClaimRegistry
+	// claimGen counts registry swaps and delegation changes, so the
+	// built-in view knows when routeClaimed may answer differently.
+	claimGen uint64
 	// ledger remembers which NLRIs were advertised under a claimed
 	// behavior, so a withdraw -- which carries no attributes to decide
 	// from -- inherits the decision its advertise made.
@@ -123,6 +126,7 @@ func (d *Demux) SetClaimRegistry(claims *ClaimRegistry) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.claims = claims
+	d.claimGen++
 }
 
 // SetVPNImportResolver installs the function that names the VRFs the
@@ -644,8 +648,13 @@ func familyNames(families []bgp.Family) []string {
 
 // SetDelegation installs an operator-approved route matcher. It changes neither
 // peer configuration nor plugin scope; callers must retract before publication.
+//
+// A matcher may read state the demux does not see. While one is installed,
+// the built-in view therefore asks the claims of every path of a prefix at
+// each of its events, as it does for a prefix with a claimed path.
 func (d *Demux) SetDelegation(name string, match func(bgp.RouteEvent) bool) {
 	d.mu.Lock()
+	d.claimGen++
 	if d.delegations == nil {
 		d.delegations = map[string]func(bgp.RouteEvent) bool{}
 	}

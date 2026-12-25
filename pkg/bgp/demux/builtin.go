@@ -43,7 +43,25 @@ func (s *builtinScan) retract(ev bgp.RouteEvent) {
 func (d *Demux) newBuiltinView(h bgp.RouteHandler) *builtinView {
 	state := newBuiltinDeliveryState(forwardingKey)
 	state.vrfs = d.vpnPlacement
+	state.epoch = d.claimEpoch
 	return &builtinView{state: state, handler: h, claimed: d.routeClaimed}
+}
+
+// claimEpoch names a state of the claims routeClaimed answers from: the
+// registry's generation and the demux's own, which counts registry swaps and
+// delegation changes.
+type claimEpoch struct {
+	registry uint64
+	demux    uint64
+}
+
+// claimEpoch reports the current epoch, and whether equal epochs give equal
+// answers. They do not while a delegation is installed: its matcher can read
+// state the demux does not see, such as the VRFs' import route targets.
+func (d *Demux) claimEpoch() (claimEpoch, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return claimEpoch{registry: d.claims.generation(), demux: d.claimGen}, len(d.delegations) == 0
 }
 
 // vpnPlacement is the VRFs the built-in applier places a VPN or EVPN RT5 path

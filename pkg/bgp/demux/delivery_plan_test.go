@@ -100,7 +100,7 @@ func TestBuiltinDeliveryStatePlansEveryRetainedPath(t *testing.T) {
 				want[path] = tc.want[ev.VPN.RD]
 			}
 			for i := 0; i < 64; i++ {
-				plan, whole := state.plan(g, claimed)
+				plan, whole, _ := state.plan(g, claimed)
 				if whole != tc.whole {
 					t.Fatalf("whole = %v, want %v", whole, tc.whole)
 				}
