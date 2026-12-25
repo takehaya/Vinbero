@@ -140,7 +140,6 @@ func (m *Manager) importersLocked(rts []string, fam bgp.Family, fn func(name str
 // putLocked stores b as the binding of b.VRFName, replacing any earlier one.
 // The caller holds m.mu for writing.
 func (m *Manager) putLocked(b Binding) {
-	m.gen++
 	m.index.remove(b.VRFName)
 	m.bindings[b.VRFName] = b
 	m.index.add(b)
@@ -149,7 +148,6 @@ func (m *Manager) putLocked(b Binding) {
 // deleteLocked removes the binding of name, if any. The caller holds m.mu
 // for writing.
 func (m *Manager) deleteLocked(name string) {
-	m.gen++
 	m.index.remove(name)
 	delete(m.bindings, name)
 }

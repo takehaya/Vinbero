@@ -13,42 +13,37 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// On a node whose only EVPN binding is that of an L2-only EVI, an RT5 goes
-// to the global VRF, as it does with no binding at all, and not into the
-// bridge-only VRF whose import RT it matches: no packet is looked up there.
-func TestApplier_EVPNRT5_L2OnlyBindingKeepsGlobalDefaultAndSkipsBridgeOnlyVRF(t *testing.T) {
+// An RT5 goes to the global VRF while no binding declares EVPN route
+// targets. The binding of an L2-only EVI ends that default: a PE that only
+// bridges EVPN then installs no RT5 in its global VRF, and not in the
+// bridge-only VRF whose import RT the RT5 matches either, since no packet
+// is looked up there.
+func TestApplier_EVPNRT5_L2OnlyBindingEndsGlobalDefaultAndSkipsBridgeOnlyVRF(t *testing.T) {
 	fh := newFakeHeadend()
 	vm := vrfbgp.NewManager()
 	if _, err := vm.VRF().SetBridge("evi100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 50}); err != nil {
 		t.Fatal(err)
 	}
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(evpnRT5Event("10.20.0.0/24", "65000:2", "fd00:1:1:10::", "fd00::1", []string{"65000:999"}, false))
+	if fh.v4created["10.20.0.0/24"] == nil {
+		t.Errorf("RT5 with no EVPN binding: not in the global VRF; created %v", fh.v4created)
+	}
+
 	if err := vm.Bind(vrfbgp.Binding{VRFName: "evi100", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
 		bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	eviID, _ := vm.VRF().IDForName("evi100")
-	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
-	a.Apply(evpnRT5Event("10.20.0.0/24", "65000:2", "fd00:1:1:10::", "fd00::1", []string{"65000:999"}, false))
-	if fh.v4created["10.20.0.0/24"] == nil {
-		t.Errorf("RT5 with an RT no binding imports: not in the global VRF; created %v", fh.v4created)
-	}
-
-	// Now an L3 VRF imports EVPN L3 routes: the default is over.
-	if _, err := vm.VRF().SetDevice("tenant", vrf.Device{TableID: 100}); err != nil {
-		t.Fatal(err)
-	}
-	if err := vm.Bind(vrfbgp.Binding{VRFName: "tenant", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
-		bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:10", Direction: vrfbgp.DirectionImport}}},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	a.Apply(evpnRT5Event("10.30.0.0/24", "65000:2", "fd00:1:1:10::", "fd00::1", []string{"65000:100"}, false))
-	if fh.v4created[fmt.Sprintf("vrf %d 10.30.0.0/24", eviID)] != nil {
-		t.Error("RT5 placed in the bridge-only VRF evi100")
-	}
-	if fh.v4created["10.30.0.0/24"] != nil {
-		t.Error("RT5 placed in the global VRF after an L3 VRF was bound")
+	for pfx, rt := range map[string]string{"10.30.0.0/24": "65000:999", "10.40.0.0/24": "65000:100"} {
+		a.Apply(evpnRT5Event(pfx, "65000:2", "fd00:1:1:10::", "fd00::1", []string{rt}, false))
+		if fh.v4created[pfx] != nil {
+			t.Errorf("RT5 %s (RT %s) placed in the global VRF after the L2-only EVI was bound", pfx, rt)
+		}
+		if fh.v4created[fmt.Sprintf("vrf %d %s", eviID, pfx)] != nil {
+			t.Errorf("RT5 %s placed in the bridge-only VRF evi100", pfx)
+		}
 	}
 }
 

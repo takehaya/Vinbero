@@ -615,70 +615,50 @@ func TestVrfServer_IRBAsymmetricAndSuppressionLifecycle(t *testing.T) {
 	}
 }
 
-// A change of VRF facets or ACs that changes which VRFs import EVPN L3
-// routes reaches the import filter hook, which replays the EVPN loc-rib and
-// warns, as a binding change does: an IRB attach and detach for an L3 VRF
-// bound by vpnv4 RTs, and the first and last AC of the bridge-only VRF of
-// the only EVPN binding, which ends and restores the global-VRF default.
-func TestVrfServer_FacetChangesReachTheImportFilterHook(t *testing.T) {
-	vm := vrfbgp.NewManager()
-	var changes []vrfbgp.ImportFilterChange
-	vm.SetImportFilterHook(func(cs []vrfbgp.ImportFilterChange) { changes = append(changes, cs...) })
-	var events []string
-	s := NewVrfServer(vm.VRF(), &fakeProgrammer{}, &fakeVrfDeviceOps{}, &fakeSidTable{}, vm,
-		&fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events},
-		&fakeFdbRegistrar{events: &events}, nil, nil, nil, nil)
-	s.resolve = fakeResolver
-	s.SetIRBOps(&fakeIRBOps{})
-	ctx := context.Background()
-	if _, err := s.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100}})); err != nil {
-		t.Fatalf("VrfBridgeAttach: %v", err)
-	}
-	if err := vm.Bind(vrfbgp.Binding{VRFName: "evi-100", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
-		bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	evpnChanges := func(step string, want int) {
+// Attaching and detaching a symmetric IRB facet asks for a replay of the
+// EVPN loc-rib when its L3 VRF takes host routes by vpnv4 / vpnv6 import RTs,
+// which it does only while such a facet routes into it; an L3 VRF with an
+// EVPN import RT takes them either way.
+func TestVrfServer_IRBAttachDetachReplaysHostRoutesOfVPNBoundL3VRF(t *testing.T) {
+	run := func(t *testing.T, l3 vrfbgp.Binding) int {
 		t.Helper()
-		n := 0
-		for _, c := range changes {
-			if c.Family == bgp.FamilyEVPN {
-				n++
+		mgr := vrf.NewManager()
+		var events []string
+		bindings := &fakeBindings{bindings: map[string]vrfbgp.Binding{"tenant-a": l3.Normalize()}}
+		s := NewVrfServer(mgr, &fakeProgrammer{}, &fakeVrfDeviceOps{}, &fakeSidTable{}, bindings,
+			&fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events},
+			&fakeFdbRegistrar{events: &events}, nil, nil, nil, nil)
+		s.SetIRBOps(&fakeIRBOps{})
+		replays := 0
+		s.SetReplayRequest(func(families []bgp.Family) {
+			if len(families) == 1 && families[0] == bgp.FamilyEVPN {
+				replays++
 			}
+		})
+		ctx := context.Background()
+		if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}}})); err != nil || len(resp.Msg.Errors) > 0 {
+			t.Fatalf("VrfCreate: %v %+v", err, resp.Msg.GetErrors())
 		}
-		if n != want {
-			t.Errorf("%s: %d EVPN import filter changes (%+v), want %d", step, n, changes, want)
+		if _, err := s.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100}})); err != nil {
+			t.Fatalf("VrfBridgeAttach: %v", err)
 		}
-		changes = nil
+		if _, err := s.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{VrfName: "evi-100", Irb: &v1.VrfIrb{
+			L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24",
+		}})); err != nil {
+			t.Fatalf("VrfIrbAttach: %v", err)
+		}
+		if _, err := s.VrfIrbDetach(ctx, connect.NewRequest(&v1.VrfIrbDetachRequest{VrfName: "evi-100"})); err != nil {
+			t.Fatalf("VrfIrbDetach: %v", err)
+		}
+		return replays
 	}
-	evpnChanges("bind of the L2-only EVI", 1)
-
-	ac := &v1.VrfAc{InterfaceName: "eth0", Vlan: 100}
-	if _, err := s.VrfAcAdd(ctx, connect.NewRequest(&v1.VrfAcAddRequest{Name: "evi-100", Ac: ac})); err != nil {
-		t.Fatalf("VrfAcAdd: %v", err)
+	if got := run(t, vrfbgp.Binding{VRFName: "tenant-a", ImportRTs: []string{"65000:10"}}); got != 2 {
+		t.Errorf("L3 VRF bound by vpnv4/vpnv6 RTs: %d EVPN replays for an attach and a detach, want 2", got)
 	}
-	evpnChanges("first AC of evi-100", 1)
-	if _, err := s.VrfAcRemove(ctx, connect.NewRequest(&v1.VrfAcRemoveRequest{Name: "evi-100", Ac: ac})); err != nil {
-		t.Fatalf("VrfAcRemove: %v", err)
+	if got := run(t, vrfbgp.Binding{VRFName: "tenant-a", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+		bgp.FamilyVPNv4: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:10", Direction: vrfbgp.DirectionBoth}}},
+		bgp.FamilyEVPN:  {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:10", Direction: vrfbgp.DirectionImport}}},
+	}}); got != 0 {
+		t.Errorf("L3 VRF with an EVPN import RT: %d EVPN replays, want 0", got)
 	}
-	evpnChanges("last AC of evi-100", 1)
-
-	if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}}})); err != nil || len(resp.Msg.Errors) > 0 {
-		t.Fatalf("VrfCreate: %v %+v", err, resp.Msg.GetErrors())
-	}
-	if err := vm.Bind(vrfbgp.Binding{VRFName: "tenant-a", ImportRTs: []string{"65000:10"}}); err != nil {
-		t.Fatal(err)
-	}
-	changes = nil
-	if _, err := s.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{VrfName: "evi-100", Irb: &v1.VrfIrb{
-		L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24",
-	}})); err != nil {
-		t.Fatalf("VrfIrbAttach: %v", err)
-	}
-	evpnChanges("IRB attach into tenant-a", 1)
-	if _, err := s.VrfIrbDetach(ctx, connect.NewRequest(&v1.VrfIrbDetachRequest{VrfName: "evi-100"})); err != nil {
-		t.Fatalf("VrfIrbDetach: %v", err)
-	}
-	evpnChanges("IRB detach", 1)
 }

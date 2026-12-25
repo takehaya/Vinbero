@@ -230,7 +230,6 @@ func (m *Manager) SetIRB(vrfName string, irb IRB) (VRF, error) {
 	m.noteIRBLocked(v.IRB, -1)
 	v.IRB = &norm
 	m.noteIRBLocked(v.IRB, +1)
-	m.reshapedLocked()
 	return v.clone(), nil
 }
 
@@ -285,7 +284,6 @@ func (m *Manager) RemoveIRB(vrfName string) bool {
 	}
 	m.noteIRBLocked(v.IRB, -1)
 	v.IRB = nil
-	m.reshapedLocked()
 	return true
 }
 

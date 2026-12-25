@@ -3,7 +3,6 @@ package vrfbgp
 import (
 	"net/netip"
 	"slices"
-	"strings"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/vrf"
@@ -64,13 +63,15 @@ func EVPNL3HostFamily(r *bgp.EVPNRoute) bgp.Family {
 // Symmetric IRB bridge domain whose binding declares no EVPN import route
 // target, by its import route targets of hostFam (IRBHostRouteRTFamily), the
 // route targets the exporter puts on such a VRF's RT2s. defaultAllow is true
-// while no binding imports EVPN L3 routes (evpnL3DefaultAllowLocked):
-// targets is then the global VRF. The lookup costs the route's own route
-// targets (bindingIndex).
+// while no binding declares FamilyEVPN with any RT: targets is then the
+// global VRF. The binding of a bridge-only VRF ends that default too, so a
+// PE that only bridges EVPN does not install the L3 routes of every tenant
+// in its global VRF. The lookup costs the route's own route targets
+// (bindingIndex).
 func (m *Manager) ImportTargetsForEVPNL3(rts []string, hostFam bgp.Family) (targets []ImportTarget, defaultAllow bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.evpnL3DefaultAllowLocked() {
+	if m.emptyForFamilyLocked(bgp.FamilyEVPN) {
 		return []ImportTarget{{Name: vrf.GlobalVRFName, ID: vrf.GlobalVRFID}}, true
 	}
 	var names []string
@@ -117,83 +118,26 @@ func (m *Manager) irbHostRouteImportPairsLocked() []string {
 	return pairs
 }
 
-// ImportFilterEVPNL3DefaultAllow ends the ImportFilterKey of FamilyEVPN while
-// no binding imports EVPN L3 routes, and every received RT5 and host route
-// of an RT2 goes to the global VRF (ImportTargetsForEVPNL3).
-const ImportFilterEVPNL3DefaultAllow = ";l3=allow"
-
-// ImportFilterBridgeOnly follows the name of a bridge-only VRF in the
-// ImportFilterKey of FamilyEVPN, so a VRF that becomes bridge-only, or
-// stops being so, changes the key.
-const ImportFilterBridgeOnly = "(bridge-only)"
-
-// evpnImportFilterKeyLocked is ImportFilterKey(FamilyEVPN): every VRF and
-// route target that imports EVPN routes, marked ImportFilterBridgeOnly for a
-// bridge-only VRF (which takes RT2s and RT3s but no L3 route), those an IRB
-// L3 VRF takes host routes by under vpnv4 / vpnv6, and
-// ImportFilterEVPNL3DefaultAllow while EVPN L3 routes are default-allow.
-// RT2s and RT3s have no default-allow (they fail closed without a bridged
-// binding), so there is no other. The caller holds m.mu.
-func (m *Manager) evpnImportFilterKeyLocked() string {
-	pairs := m.irbHostRouteImportPairsLocked()
-	for rt, names := range m.index.imports[bgp.FamilyEVPN] {
+// EVPNImporters reports which VRFs import EVPN routes by an import route
+// target: routes says one of them routes (it is not bridge-only, or it is
+// the L3 VRF of a Symmetric IRB bridge domain taking host routes by vpnv4 /
+// vpnv6 import RTs), bridgeOnly lists, sorted, the bridge-only ones, which
+// take RT2s and RT3s but no L3 route. The import filter hook uses it to say
+// why the EVPN L3 default ended. It walks the EVPN import index: call it on
+// a binding change, not per route.
+func (m *Manager) EVPNImporters() (routes bool, bridgeOnly []string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	routes = len(m.irbHostRouteImportPairsLocked()) > 0
+	for _, names := range m.index.imports[bgp.FamilyEVPN] {
 		for name := range names {
 			if m.vrf.IsBridgeOnly(name) {
-				pairs = append(pairs, name+ImportFilterBridgeOnly+"="+rt)
+				bridgeOnly = append(bridgeOnly, name)
 			} else {
-				pairs = append(pairs, name+"="+rt)
+				routes = true
 			}
 		}
 	}
-	slices.Sort(pairs)
-	key := "import:" + strings.Join(slices.Compact(pairs), ",")
-	if m.evpnL3DefaultAllowLocked() {
-		key += ImportFilterEVPNL3DefaultAllow
-	}
-	return key
-}
-
-// evpnL3Count is how many bindings imported EVPN L3 routes at the bindings'
-// gen and the VRFs' ShapeGen it was counted at.
-type evpnL3Count struct {
-	gen, shapeGen uint64
-	importers     int
-}
-
-// evpnL3DefaultAllowLocked reports whether no binding imports EVPN L3
-// routes, so that RT5s and the host routes of RT2s go to the global VRF, the
-// default of a node that has not opted in. A binding imports them when it
-// declares FamilyEVPN with an RT and its VRF is not bridge-only (it routes),
-// or when its VRF takes host routes by vpnv4 / vpnv6 import RTs
-// (irbHostRouteImportersLocked). The binding of an L2-only EVPN instance so
-// leaves the default alone. The count walks the bindings once after each
-// change of a binding or of a VRF's facets and is then read from the cache,
-// so a received route does not walk them. The caller holds m.mu.
-func (m *Manager) evpnL3DefaultAllowLocked() bool {
-	shapeGen := m.vrf.ShapeGen()
-	if c := m.evpnL3.Load(); c != nil && c.gen == m.gen && c.shapeGen == shapeGen {
-		return c.importers == 0
-	}
-	n := 0
-	for name, b := range m.bindings {
-		if m.importsEVPNL3Locked(name, b) {
-			n++
-		}
-	}
-	m.evpnL3.Store(&evpnL3Count{gen: m.gen, shapeGen: shapeGen, importers: n})
-	return n == 0
-}
-
-// importsEVPNL3Locked reports whether the binding b of name imports EVPN L3
-// routes (evpnL3DefaultAllowLocked). The caller holds m.mu.
-func (m *Manager) importsEVPNL3Locked(name string, b Binding) bool {
-	if len(b.Families[bgp.FamilyEVPN].RouteTargets) > 0 {
-		return !m.vrf.IsBridgeOnly(name)
-	}
-	for _, fam := range []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6} {
-		if len(b.IRBHostRouteRTs(DirectionImport, fam)) > 0 && m.vrf.IsSymmetricIRBL3(name) {
-			return true
-		}
-	}
-	return false
+	slices.Sort(bridgeOnly)
+	return routes, slices.Compact(bridgeOnly)
 }

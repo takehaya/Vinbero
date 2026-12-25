@@ -1580,7 +1580,7 @@ func vpnReplayRecorder(t *testing.T) (*VrfBgpServer, *[][]bgp.Family) {
 		families = slices.Clone(families)
 		slices.Sort(families)
 		got = append(got, families)
-	}, zap.NewNop()))
+	}, zap.NewNop(), mgr))
 	return s, &got
 }
 

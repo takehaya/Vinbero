@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
@@ -504,17 +503,7 @@ type Manager struct {
 	bindings map[string]Binding
 	// index keys bindings by import route target and RD (bindingIndex).
 	index bindingIndex
-	// gen counts the writes to bindings, under mu. evpnL3 caches how many
-	// bindings import EVPN L3 routes (evpnL3DefaultAllowLocked) with the gen
-	// and the vrf.Manager.ShapeGen it was counted at.
-	gen    uint64
-	evpnL3 atomic.Pointer[evpnL3Count]
-	// evpnKey is the ImportFilterKey of FamilyEVPN last reported to the
-	// import filter hook, or taken when it was installed, so that a change
-	// of VRF facets between two reports is reported as well
-	// (VRFFacetsChanged). Guarded by mu.
-	evpnKey string
-	vrf     *vrf.Manager
+	vrf   *vrf.Manager
 	// onImportFilterChange, set once before use and read under mu, is told
 	// about every Bind or Unbind that changed a family's ImportFilterKey.
 	onImportFilterChange func([]ImportFilterChange)
@@ -615,8 +604,7 @@ func (m *Manager) Unbind(vrfName string) error {
 }
 
 // SetImportFilterHook installs fn, called after every Bind or Unbind that
-// changed the ImportFilterKey of some family, with each change, and after a
-// VRFFacetsChanged that changed the key of FamilyEVPN. Every
+// changed the ImportFilterKey of some family, with each change. Every
 // mutation is compared on its own, under the lock, so a change that a later
 // call undoes is still reported. fn runs on the mutating goroutine after the
 // lock is released and must not block. Set it once, before the manager is
@@ -625,29 +613,6 @@ func (m *Manager) SetImportFilterHook(fn func([]ImportFilterChange)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onImportFilterChange = fn
-	m.evpnKey = m.evpnImportFilterKeyLocked()
-}
-
-// VRFFacetsChanged tells the manager that VRF facets or ACs may have
-// changed: a bridge, device or IRB facet, or a VRF's first or last AC. They
-// decide which VRFs import EVPN L3 routes, so the EVPN import filter key can
-// change with no Bind or Unbind. When it did since the last report, the
-// import filter hook is told, as for a binding change. The caller is the
-// VRF service after each such change.
-func (m *Manager) VRFFacetsChanged() {
-	m.mu.Lock()
-	hook := m.onImportFilterChange
-	if hook == nil {
-		m.mu.Unlock()
-		return
-	}
-	before := m.evpnKey
-	after := m.evpnImportFilterKeyLocked()
-	m.evpnKey = after
-	m.mu.Unlock()
-	if after != before {
-		hook([]ImportFilterChange{{Family: bgp.FamilyEVPN, Before: before, After: after}})
-	}
 }
 
 // mutateLocked applies mutate, which may only change the families declared
@@ -660,14 +625,16 @@ func (m *Manager) mutateLocked(mutate func(), affected ...Binding) {
 		m.mu.Unlock()
 		return
 	}
-	// FamilyEVPN is always compared: the vpnv4 / vpnv6 import RTs of an IRB
-	// L3 VRF also place EVPN host routes (irbHostRouteImportersLocked), and
-	// its key holds VRF facet changes not reported yet (evpnKey).
-	families := []bgp.Family{bgp.FamilyEVPN}
+	var families []bgp.Family
 	for _, b := range affected {
 		for fam := range b.Families {
 			if !slices.Contains(families, fam) {
 				families = append(families, fam)
+			}
+			// The vpnv4 / vpnv6 import RTs of an IRB L3 VRF also place
+			// EVPN host routes (irbHostRouteImportersLocked).
+			if (fam == bgp.FamilyVPNv4 || fam == bgp.FamilyVPNv6) && !slices.Contains(families, bgp.FamilyEVPN) {
+				families = append(families, bgp.FamilyEVPN)
 			}
 		}
 	}
@@ -675,19 +642,11 @@ func (m *Manager) mutateLocked(mutate func(), affected ...Binding) {
 	before := make([]string, len(families))
 	for i, fam := range families {
 		before[i] = m.importFilterKeyLocked(fam)
-		if fam == bgp.FamilyEVPN {
-			// What changed with the VRF facets since the last report.
-			before[i] = m.evpnKey
-		}
 	}
 	mutate()
 	var changes []ImportFilterChange
 	for i, fam := range families {
-		after := m.importFilterKeyLocked(fam)
-		if fam == bgp.FamilyEVPN {
-			m.evpnKey = after
-		}
-		if after != before[i] {
+		if after := m.importFilterKeyLocked(fam); after != before[i] {
 			changes = append(changes, ImportFilterChange{Family: fam, Before: before[i], After: after})
 		}
 	}
@@ -846,11 +805,11 @@ func (m *Manager) ExportRTsForFamily(vrfName string, fam bgp.Family) []string {
 // undeclared so `vbctl vrf-bgp family add` with no --rt does not flip the
 // global default-allow off and silently drop traffic on every other binding.
 //
-// EVPN does not use it. RT2s and RT3s need a binding whose VRF has a bridge
-// facet and fail closed without one. RT5s and the host routes of RT2s go to
-// the global VRF while no binding imports EVPN L3 routes, which
-// ImportTargetsForEVPNL3 counts on its own (evpnL3DefaultAllowLocked): a
-// binding of a bridge-only VRF does not end that default.
+// EVPN has a default-allow for its L3 routes only. RT2s and RT3s need a
+// binding whose VRF has a bridge facet and fail closed without one. RT5s
+// and the host routes of RT2s go to the global VRF while EmptyForFamily of
+// FamilyEVPN holds (ImportTargetsForEVPNL3), and any binding with an EVPN
+// route target ends that, the binding of a bridge-only VRF included.
 func (m *Manager) EmptyForFamily(fam bgp.Family) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -878,28 +837,21 @@ func (m *Manager) ImportFilterKey(fam bgp.Family) string {
 // importFilterKeyLocked is ImportFilterKey under a held m.mu. It decides
 // default-allow with emptyForFamilyLocked and collects RTs with imports, the
 // same predicates EmptyForFamily and ImportTargetsForFamily apply.
-// FamilyEVPN has its own key (evpnImportFilterKeyLocked).
 func (m *Manager) importFilterKeyLocked(fam bgp.Family) string {
-	if fam == bgp.FamilyEVPN {
-		return m.evpnImportFilterKeyLocked()
-	}
 	if m.emptyForFamilyLocked(fam) {
 		return ImportFilterDefaultAllow
 	}
-	return "import:" + m.importPairsLocked(fam)
-}
-
-// importPairsLocked lists, sorted and joined, each VRF and route target that
-// imports under fam. The caller holds m.mu.
-func (m *Manager) importPairsLocked(fam bgp.Family) string {
 	var pairs []string
 	for rt, names := range m.index.imports[fam] {
 		for name := range names {
 			pairs = append(pairs, name+"="+rt)
 		}
 	}
+	if fam == bgp.FamilyEVPN {
+		pairs = append(pairs, m.irbHostRouteImportPairsLocked()...)
+	}
 	slices.Sort(pairs)
-	return strings.Join(slices.Compact(pairs), ",")
+	return "import:" + strings.Join(slices.Compact(pairs), ",")
 }
 
 // ImportTarget is one VRF a received route is placed in.

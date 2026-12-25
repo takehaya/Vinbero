@@ -161,8 +161,8 @@ type evpnL3Import struct {
 	vrfs []uint32
 	// imported says some VRF that routes imports it, claimed or not.
 	imported bool
-	// defaultAllow says vrfs is the global VRF because no binding imports
-	// EVPN L3 routes (vrfbgp.Manager.ImportTargetsForEVPNL3).
+	// defaultAllow says vrfs is the global VRF because no binding declares
+	// EVPN route targets (vrfbgp.Manager.ImportTargetsForEVPNL3).
 	defaultAllow bool
 	// bridgeOnly says a bridge-only VRF imports it and was skipped.
 	bridgeOnly bool
@@ -189,9 +189,9 @@ func (a *Applier) evpnL3ImportVRFs(rts []string, hostFam bgp.Family, excluded []
 }
 
 // noteEVPNL3Default logs once, each time EVPN L3 routes become default-allow,
-// that a received route goes to the global VRF because no binding imports
-// EVPN L3 routes: a node that only bridges EVPN installs the RT5s and host
-// routes it receives in its global table. The caller holds vpnMu.
+// that a received route goes to the global VRF because no binding declares
+// EVPN route targets: a node that has not opted in to EVPN installs the RT5s
+// and host routes it receives in its global table. The caller holds vpnMu.
 func (a *Applier) noteEVPNL3Default(imp evpnL3Import, r *bgp.EVPNRoute) {
 	if !imp.imported && imp.bridgeOnly && r.Type == bgp.EVPNRouteTypeIPPrefix {
 		a.noteRT5OnlyBridgeOnly(r)
@@ -204,8 +204,8 @@ func (a *Applier) noteEVPNL3Default(imp evpnL3Import, r *bgp.EVPNRoute) {
 		return
 	}
 	a.evpnL3DefaultLogged = true
-	a.logger.Warn("no VRF binding imports EVPN L3 routes; received RT5s and RT2 host routes are installed in the global VRF "+
-		"(bind a VRF that routes with their EVPN import RTs to place them there); logged once until a binding imports them",
+	a.logger.Warn("no VRF binding declares EVPN route targets; received RT5s and RT2 host routes are installed in the global VRF "+
+		"(bind the VRF that should take them with their EVPN import RTs); logged once until a binding declares EVPN route targets",
 		zap.String("rd", r.RD), zap.Strings("rts", r.RTs))
 }
 

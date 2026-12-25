@@ -394,7 +394,7 @@ func (s *Server) Setup() {
 		}
 		// The manager reports every binding mutation that changed what the
 		// import-RT filter accepts, whichever path made it.
-		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger))
+		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger, s.vrfBgpMgr))
 	}
 	vrfBgpServer.SetCplaneManager(s.cplaneMgr)
 	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer, limit)

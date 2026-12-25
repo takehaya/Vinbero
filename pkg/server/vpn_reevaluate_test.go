@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -24,7 +26,7 @@ import (
 func TestVPNImportFilterHook(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	var got [][]bgp.Family
-	hook := vpnImportFilterHook(func(f []bgp.Family) { got = append(got, slices.Clone(f)) }, zap.New(core))
+	hook := vpnImportFilterHook(func(f []bgp.Family) { got = append(got, slices.Clone(f)) }, zap.New(core), nil)
 
 	hook([]vrfbgp.ImportFilterChange{
 		{Family: bgp.FamilyIPv6Unicast, Before: "import:65000:1", After: "import:"},
@@ -41,26 +43,57 @@ func TestVPNImportFilterHook(t *testing.T) {
 
 	hook([]vrfbgp.ImportFilterChange{
 		{Family: bgp.FamilyVPNv4, Before: "import:65000:1", After: vrfbgp.ImportFilterDefaultAllow},
-		{Family: bgp.FamilyEVPN, Before: "import:", After: vrfbgp.ImportFilterDefaultAllow + vrfbgp.ImportFilterEVPNL3DefaultAllow},
+		{Family: bgp.FamilyEVPN, Before: "import:", After: vrfbgp.ImportFilterDefaultAllow},
 	})
 	warns := logs.TakeAll()
-	if len(warns) != 2 || warns[0].ContextMap()["family"] != string(bgp.FamilyVPNv4) || !strings.Contains(warns[1].Message, "EVPN L3 routes any more") {
+	if len(warns) != 2 || warns[0].ContextMap()["family"] != string(bgp.FamilyVPNv4) || !strings.Contains(warns[1].Message, "installed in the global VRF again") {
 		t.Errorf("warnings = %+v, want vpnv4 and the return of the EVPN L3 default", warns)
 	}
+}
 
-	// EVPN: only the L3 part has a default; its end is warned about too.
-	hook([]vrfbgp.ImportFilterChange{
-		{Family: bgp.FamilyEVPN, Before: vrfbgp.ImportFilterDefaultAllow + vrfbgp.ImportFilterEVPNL3DefaultAllow, After: "import:evi=65000:1" + vrfbgp.ImportFilterEVPNL3DefaultAllow},
-	})
-	if n := logs.Len(); n != 0 {
-		t.Errorf("an L2-only EVPN binding: %d warnings, want none (EVPN L3 routes stay in the global VRF)", n)
+// The first binding with an EVPN route target ends the default that installs
+// EVPN L3 routes in the global VRF, also when it is the binding of a
+// bridge-only VRF. The warning then says that no VRF that routes imports
+// them and names the bridge-only VRF; with a VRF that routes it says the
+// routes move there; the last such binding gone, it says they return.
+func TestVPNImportFilterHookEVPNL3DefaultEnd(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	vm := vrfbgp.NewManager()
+	vm.SetImportFilterHook(vpnImportFilterHook(func([]bgp.Family) {}, zap.New(core), vm))
+	if _, err := vm.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100}); err != nil {
+		t.Fatal(err)
 	}
-	hook([]vrfbgp.ImportFilterChange{
-		{Family: bgp.FamilyEVPN, Before: "import:evi=65000:1" + vrfbgp.ImportFilterEVPNL3DefaultAllow, After: "import:evi=65000:1,tenant=65000:2"},
-	})
-	if warns := logs.TakeAll(); len(warns) != 1 || !strings.Contains(warns[0].Message, "imports EVPN L3 routes now") {
-		t.Errorf("warnings = %+v, want one for the end of the EVPN L3 default", warns)
+	if _, err := vm.VRF().SetDevice("tenant", vrf.Device{TableID: 100}); err != nil {
+		t.Fatal(err)
 	}
+	evpnRT := func(rt string) map[bgp.Family]vrfbgp.FamilyPolicy {
+		return map[bgp.Family]vrfbgp.FamilyPolicy{bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: rt, Direction: vrfbgp.DirectionBoth}}}}
+	}
+	expect := func(step, want string, bridgeOnly ...string) {
+		t.Helper()
+		warns := logs.TakeAll()
+		if len(warns) != 1 || !strings.Contains(warns[0].Message, want) {
+			t.Fatalf("%s: warnings = %+v, want one containing %q", step, warns, want)
+		}
+		if len(bridgeOnly) == 0 {
+			return
+		}
+		if got := fmt.Sprint(warns[0].ContextMap()["bridge_only_vrfs"]); got != fmt.Sprint(bridgeOnly) {
+			t.Errorf("%s: bridge_only_vrfs = %s, want %v", step, got, bridgeOnly)
+		}
+	}
+	if err := vm.Bind(vrfbgp.Binding{VRFName: "evi-100", Families: evpnRT("65000:100")}); err != nil {
+		t.Fatal(err)
+	}
+	expect("bind of the L2-only EVI", "bind an EVPN import RT to the VRF that should take the L3 routes", "evi-100")
+	if err := vm.Unbind("evi-100"); err != nil {
+		t.Fatal(err)
+	}
+	expect("unbind", "installed in the global VRF again")
+	if err := vm.Bind(vrfbgp.Binding{VRFName: "tenant", Families: evpnRT("65000:10")}); err != nil {
+		t.Fatal(err)
+	}
+	expect("bind of a VRF that routes", "move to the VRFs whose import RTs they match")
 }
 
 type fakeTracked struct {

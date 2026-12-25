@@ -19,7 +19,6 @@ import (
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
@@ -221,11 +220,6 @@ type Manager struct {
 	// symIRBL3 counts, per L3 VRF name, the Symmetric IRB facets that
 	// route into it (IsSymmetricIRBL3). Guarded by mu.
 	symIRBL3 map[string]int
-	// shapeGen counts the changes of what IsBridgeOnly and IsSymmetricIRBL3
-	// answer from: a device, bridge or IRB facet, a VRF's first or last AC,
-	// a VRF deleted or restored. It is written under mu and read without it
-	// (ShapeGen).
-	shapeGen atomic.Uint64
 }
 
 type runtimeACKey struct {
@@ -249,25 +243,6 @@ func NewManager() *Manager {
 		goneACs:        make(map[runtimeACKey]struct{}),
 		deleting:       make(map[string]struct{}),
 		symIRBL3:       make(map[string]int),
-	}
-}
-
-// ShapeGen returns a number that changes whenever the answer of IsBridgeOnly
-// or IsSymmetricIRBL3 for some VRF may have changed. A caller that caches a
-// result computed from them compares the number taken before the
-// computation with a later one.
-func (m *Manager) ShapeGen() uint64 { return m.shapeGen.Load() }
-
-// reshapedLocked notes a change of a facet, or of whether a VRF has ACs
-// (ShapeGen). The caller holds mu for writing.
-func (m *Manager) reshapedLocked() { m.shapeGen.Add(1) }
-
-// acsChangedLocked notes a change of v's ACs, of which it had had before:
-// only a VRF gaining its first AC or losing its last changes IsBridgeOnly. The caller
-// holds mu for writing.
-func (m *Manager) acsChangedLocked(had int, v *VRF) {
-	if (had == 0) != (len(v.ACs) == 0) {
-		m.reshapedLocked()
 	}
 }
 
@@ -549,7 +524,6 @@ func (m *Manager) AddAC(name string, ac AC) (added bool, err error) {
 		}
 	}
 	v.ACs = append(v.ACs, ac)
-	m.acsChangedLocked(len(v.ACs)-1, v)
 	return true, nil
 }
 
@@ -565,7 +539,6 @@ func (m *Manager) RemoveAC(name string, ac AC) (removed bool) {
 	if !ok {
 		return false
 	}
-	had := len(v.ACs)
 	out := v.ACs[:0]
 	for _, e := range v.ACs {
 		if e != ac {
@@ -575,7 +548,6 @@ func (m *Manager) RemoveAC(name string, ac AC) (removed bool) {
 		}
 	}
 	v.ACs = out
-	m.acsChangedLocked(had, v)
 	v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
 	if _, ok := m.runtimeACs[runtimeACKey{name, ac}]; ok {
 		delete(m.runtimeACs, runtimeACKey{name, ac})
@@ -662,7 +634,6 @@ func (m *Manager) DeleteIfBare(name string, id uint32) bool {
 
 func (m *Manager) deleteLocked(name string, v *VRF) {
 	m.noteIRBLocked(v.IRB, -1)
-	m.reshapedLocked()
 	delete(m.byName, name)
 	delete(m.byID, v.ID)
 	delete(m.deleting, name)
@@ -872,7 +843,6 @@ func (m *Manager) Restore(s State) error {
 	}
 	m.nextID = max(s.NextID, 1)
 	m.savedNext = s.NextID
-	m.reshapedLocked()
 	return nil
 }
 
@@ -982,10 +952,8 @@ func (m *Manager) ReleaseRuntimeAC(ac AC) (string, bool) {
 			// holds the records of the ACs a VRF has.
 			return "", false
 		}
-		had := len(v.ACs)
 		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == ac })
 		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == ac })
-		m.acsChangedLocked(had, v)
 		m.dirty = true
 		return key.vrf, true
 	}
@@ -1081,7 +1049,6 @@ func (m *Manager) SetDevice(name string, d Device) (VRF, error) {
 	dd := d
 	dd.Members = append([]string(nil), d.Members...)
 	v.Device = &dd
-	m.reshapedLocked()
 	return v.clone(), nil
 }
 
@@ -1237,7 +1204,6 @@ func (m *Manager) SetBridge(name string, b Bridge) (VRF, error) {
 	bb.Members = append([]string(nil), b.Members...)
 	bb.ConfigMembers = append([]string(nil), b.ConfigMembers...)
 	v.Bridge = &bb
-	m.reshapedLocked()
 	return v.clone(), nil
 }
 
@@ -1370,7 +1336,6 @@ func (m *Manager) RemoveBridge(name string) (removed bool) {
 		return false
 	}
 	v.Bridge = nil
-	m.reshapedLocked()
 	return true
 }
 
@@ -1858,10 +1823,8 @@ func (m *Manager) dropGoneACs(gone []runtimeACKey) (dropped bool) {
 		if !ok || !slices.Contains(v.RemoveWithInterface, key.ac) {
 			continue
 		}
-		had := len(v.ACs)
 		v.ACs = slices.DeleteFunc(v.ACs, func(a AC) bool { return a == key.ac })
 		v.RemoveWithInterface = slices.DeleteFunc(v.RemoveWithInterface, func(a AC) bool { return a == key.ac })
-		m.acsChangedLocked(had, v)
 		delete(m.runtimeACs, key)
 		m.goneMu.Lock()
 		delete(m.goneACs, key)

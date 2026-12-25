@@ -2,7 +2,6 @@ package server
 
 import (
 	"slices"
-	"strings"
 
 	"go.uber.org/zap"
 
@@ -23,8 +22,10 @@ var vpnFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyMUPIP
 // an added import RT brings in routes that were dropped, a removed RT or
 // binding takes out routes no VRF imports any more, the first binding of a
 // family ends its default-allow and removing the last one restores it.
-// request must not block (vpnReplayer.request does not).
-func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]vrfbgp.ImportFilterChange) {
+// evpn, when not nil, says which VRFs import EVPN routes for the warning at
+// the end of the EVPN L3 default. request must not block
+// (vpnReplayer.request does not).
+func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger, evpn evpnImporters) func([]vrfbgp.ImportFilterChange) {
 	return func(changes []vrfbgp.ImportFilterChange) {
 		var families []bgp.Family
 		for _, c := range changes {
@@ -33,7 +34,7 @@ func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]
 			}
 			families = append(families, c.Family)
 			if c.Family == bgp.FamilyEVPN {
-				warnEVPNL3DefaultChange(c, logger)
+				warnEVPNL3DefaultChange(c, logger, evpn)
 				continue
 			}
 			if c.After == vrfbgp.ImportFilterDefaultAllow {
@@ -47,19 +48,40 @@ func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]
 	}
 }
 
+// evpnImporters is the part of *vrfbgp.Manager that says which VRFs import
+// EVPN routes.
+type evpnImporters interface {
+	EVPNImporters() (routes bool, bridgeOnly []string)
+}
+
 // warnEVPNL3DefaultChange warns when a change of the EVPN import filter ends
-// or restores the default of a node without a binding that imports EVPN L3
-// routes: every received RT5 and host route of an RT2 is installed in the
-// global VRF (vrfbgp.Manager.ImportTargetsForEVPNL3). RT2s and RT3s fail
-// closed without a bridged binding, so EVPN has no other default.
-func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger) {
-	before := strings.HasSuffix(c.Before, vrfbgp.ImportFilterEVPNL3DefaultAllow)
-	after := strings.HasSuffix(c.After, vrfbgp.ImportFilterEVPNL3DefaultAllow)
+// or restores the default of a node without a binding that declares EVPN
+// route targets: every received RT5 and host route of an RT2 is installed in
+// the global VRF (vrfbgp.Manager.ImportTargetsForEVPNL3). RT2s and RT3s fail
+// closed without a bridged binding, so EVPN has no other default. When the
+// end leaves no VRF that routes importing EVPN routes, as when the first
+// EVPN binding is that of an L2-only EVI, the warning says so and names the
+// bridge-only VRFs.
+func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger, evpn evpnImporters) {
+	before := c.Before == vrfbgp.ImportFilterDefaultAllow
+	after := c.After == vrfbgp.ImportFilterDefaultAllow
 	switch {
 	case before && !after:
-		logger.Warn("a VRF binding imports EVPN L3 routes now; the RT5s and RT2 host routes installed in the global VRF move to the VRFs whose import RTs they match, and the others are removed")
+		routes, bridgeOnly := true, []string(nil)
+		if evpn != nil {
+			routes, bridgeOnly = evpn.EVPNImporters()
+		}
+		if routes {
+			logger.Warn("a VRF binding declares EVPN route targets now; the RT5s and RT2 host routes installed in the global VRF move to the VRFs whose import RTs they match, and the others are removed")
+			return
+		}
+		logger.Warn("a VRF binding declares EVPN route targets now, but no VRF that routes imports EVPN routes "+
+			"(a bridge-only VRF, with a bridge facet and neither a device nor ACs, takes no L3 route): "+
+			"RT5s and RT2 host routes are no longer installed in the global VRF, and those installed there are removed; "+
+			"bind an EVPN import RT to the VRF that should take the L3 routes",
+			zap.Strings("bridge_only_vrfs", bridgeOnly))
 	case !before && after:
-		logger.Warn("no VRF binding imports EVPN L3 routes any more; every received RT5 and RT2 host route is installed in the global VRF again")
+		logger.Warn("no VRF binding declares EVPN route targets any more; every received RT5 and RT2 host route is installed in the global VRF again")
 	}
 }
 
