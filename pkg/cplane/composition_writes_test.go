@@ -3,6 +3,7 @@ package cplane
 import (
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -99,4 +100,31 @@ func mustMAC(t *testing.T, s string) net.HardwareAddr {
 		t.Fatal(err)
 	}
 	return m
+}
+
+// Uplinks behind one endpoint share its gate: an apply writes the gate
+// once, however many uplinks it fronts.
+func TestCompositionHoldsAGateOncePerApply(t *testing.T) {
+	const n = 50
+	p, maps := compositionOps(t)
+	set := &v1.PluginApplyChunk{DesiredRevision: 1}
+	for i := range n {
+		set.MupUplinks = append(set.MupUplinks, &v1.PluginMupUplink{
+			Context: "mobile", Endpoint: "192.0.2.1", Teid: uint32(256 + i), TeidBits: 32,
+			Segments: []string{"fd00:b::1"}, SrcAddr: "fd00:feed::1",
+		})
+	}
+	before := len(maps.writes)
+	if err := putComposition(p, set); err != nil {
+		t.Fatal(err)
+	}
+	gate := 0
+	for _, w := range maps.writes[before:] {
+		if strings.Contains(w, "192.0.2.1/32") {
+			gate++
+		}
+	}
+	if gate != 1 || len(maps.uplinks) != n {
+		t.Fatalf("%d uplinks behind one endpoint: gate written %d times, %d uplinks, want 1 and %d (%v)", n, gate, len(maps.uplinks), n, maps.writes[before:])
+	}
 }

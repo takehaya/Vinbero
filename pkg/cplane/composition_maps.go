@@ -247,10 +247,16 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	// Each gate is held, and so written, once per apply, before the first
+	// uplink behind it: many uplinks share one endpoint.
+	held := map[gateKey]bool{}
 	for _, key := range keys {
 		u := want[key]
-		if err := s.holdGate(owner, u.gate()); err != nil {
-			return err
+		if g := u.gate(); !held[g] {
+			if err := s.holdGate(owner, g); err != nil {
+				return err
+			}
+			held[g] = true
 		}
 		if err := s.maps.CreateMupUplinkV4Owned(u.instance, u.endpoint, u.teid, u.bits, &u.entry, owner); err != nil {
 			return err
