@@ -397,6 +397,7 @@ func (s *Server) Setup() {
 		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger))
 	}
 	vrfBgpServer.SetCplaneManager(s.cplaneMgr)
+	vrfBgpServer.SetMupRouteTargetFollowers(s.mupSrv, s.bgpRouteSrv)
 	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer, limit)
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))

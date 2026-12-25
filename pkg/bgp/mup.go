@@ -42,10 +42,15 @@ func (t MUPRouteType) String() string {
 // (a 4-octet global and a 2-octet local administrator). All three are zero
 // when the route carries none. A route Vinbero advertises carries the 2-octet
 // AS form only.
+//
+// RTsFromBinding marks a local route whose RTs are its VRF binding's export
+// route targets rather than its own; it is not encoded, and a received route
+// never has it.
 type MUPRoute struct {
 	Type             MUPRouteType
 	RD               string
 	RTs              []string
+	RTsFromBinding   bool
 	Prefix           string
 	Address          string
 	TEID             uint32

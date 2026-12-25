@@ -117,14 +117,18 @@ func TestMupServer_RestoreFallsBackToEarlierT1STRecord(t *testing.T) {
 	}
 }
 
-// A restore without duplicates leaves the state file alone.
+// A restore without duplicates of records this version wrote leaves the
+// state file alone.
 func TestMupServer_RestoreWithoutDuplicatesDoesNotSave(t *testing.T) {
 	store := &recordingMupStore{}
 	s := NewMupServer(&fakeMUPController{}, mupTestNH, 0, nil, nil)
 	s.SetStore(store)
 	if err := s.Restore(context.Background(), []netresource.ManagedMupRoute{
-		{RouteType: "t1st", RD: "65000:1", Prefix: "10.60.0.1/32", Endpoint: "192.0.2.1", TEID: 100},
-		{RouteType: "t1st", RD: "65000:1", Prefix: "10.60.0.2/32", Endpoint: "192.0.2.1", TEID: 100},
+		{RouteType: "t1st", RD: "65000:1", Prefix: "10.60.0.1/32", Endpoint: "192.0.2.1", TEID: 100, RouteTargetsFrom: "binding"},
+		{RouteType: "t1st", RD: "65000:1", Prefix: "10.60.0.2/32", Endpoint: "192.0.2.1", TEID: 100, RouteTargetsFrom: "request", RouteTargets: []string{"65000:9"}},
+		// A record of an earlier version without route targets follows the
+		// binding whichever way it is read.
+		{RouteType: "t1st", RD: "65000:1", Prefix: "10.60.0.3/32", Endpoint: "192.0.2.1", TEID: 100},
 	}); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}

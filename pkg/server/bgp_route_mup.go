@@ -45,8 +45,13 @@ func validateMUPRouteFields(r *v1.BgpMupRoute) error {
 // The RD and the route targets take their canonical form here, so a route is
 // tracked, matched to a binding by RD and listed the same whatever spelling the
 // request uses. One that does not parse is left for the encoder to refuse.
+// route_targets_derived drops the route targets, so a route MupList returned
+// keeps following its binding when it is sent back.
 func protoToMUPRoute(r *v1.BgpMupRoute) bgp.MUPRoute {
-	rts := slices.Clone(r.GetRouteTargets())
+	var rts []string
+	if !r.GetRouteTargetsDerived() {
+		rts = slices.Clone(r.GetRouteTargets())
+	}
 	for i := range rts {
 		rts[i] = vpnid.Canonical(rts[i])
 	}
@@ -189,13 +194,12 @@ func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute)
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	rawRD := mr.RD
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
 	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
 		return fmt.Errorf("MUP route %s is already managed by MupService", mupRouteID(r))
 	}
-	mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
+	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
 	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 	if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
 		return err
@@ -215,6 +219,7 @@ func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute)
 		}
 		return err
 	}
+	s.mupFollowing.set(key, mr.RTsFromBinding, mr)
 	return nil
 }
 
@@ -271,5 +276,6 @@ func (s *BgpRouteServer) withdrawOneMup(ctx context.Context, r *v1.BgpMupRoute) 
 		}
 		return err
 	}
+	s.mupFollowing.remove(key)
 	return nil
 }

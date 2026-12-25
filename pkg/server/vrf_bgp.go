@@ -36,6 +36,13 @@ type MupBindingReconciler interface {
 	ReconcileMUPUplinkInstances()
 }
 
+// MupRouteTargetFollower re-advertises the local MUP routes of an RD whose
+// route targets follow the RD's binding, after that binding changed.
+// *MupServer and *BgpRouteServer satisfy it.
+type MupRouteTargetFollower interface {
+	FollowBindingRouteTargets(ctx context.Context, rd string)
+}
+
 // VrfBgpServer is the Connect RPC handler for VrfBgpService, a thin
 // adapter over vrfbgp.Manager. When auto-advertise is on it also drives the
 // L3VPN VrfExporter and the EVPN coordinator so a runtime bind/unbind
@@ -74,6 +81,15 @@ type VrfBgpServer struct {
 	// names (VrfServer.checkHeadendRefs). nil keeps every VRF object a
 	// refused bind created.
 	vrfRefCheck func(name string, id uint32) error
+	// mupRTs re-advertise the local MUP routes whose route targets come
+	// from a binding when its RD or its MUP export route targets change.
+	mupRTs []MupRouteTargetFollower
+}
+
+// SetMupRouteTargetFollowers installs the servers whose local MUP routes
+// follow the export route targets of their binding. Call before serving.
+func (s *VrfBgpServer) SetMupRouteTargetFollowers(f ...MupRouteTargetFollower) {
+	s.mupRTs = f
 }
 
 // SetVrfRefCheck installs the check a refused bind runs, under the VRF id
@@ -245,6 +261,7 @@ func (s *VrfBgpServer) applyExporterBinding(updated, prev vrfbgp.Binding, existe
 func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
 	s.notifyEVPNBindingCommit(prev, updated, existed)
 	s.notifyMUPBindingCommit(prev, updated, existed)
+	s.followMUPExportRTs(mupExportRDsChanged(existed, prev, updated)...)
 	if s.cplane != nil {
 		s.cplane.ReconcileAdvertised(context.Background())
 	}
@@ -479,6 +496,38 @@ func importRTsForFamily(b vrfbgp.Binding, fam bgp.Family) []string {
 	return out
 }
 
+// followMUPExportRTs has the local MUP routes of each RD re-advertised with
+// the route targets its binding gives them now.
+func (s *VrfBgpServer) followMUPExportRTs(rds ...string) {
+	for _, rd := range rds {
+		if rd == "" {
+			continue
+		}
+		for _, f := range s.mupRTs {
+			f.FollowBindingRouteTargets(context.Background(), rd)
+		}
+	}
+}
+
+// mupExportRDsChanged returns the RDs whose binding a mutation may have given
+// other MUP export route targets. A new binding can also make its RD
+// ambiguous (two bindings with one RD give none), and a moved RD leaves its
+// routes and takes over others.
+func mupExportRDsChanged(existed bool, prev, updated vrfbgp.Binding) []string {
+	if !existed {
+		return []string{updated.RD}
+	}
+	if prev.RD != updated.RD {
+		return []string{prev.RD, updated.RD}
+	}
+	for _, fam := range []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6} {
+		if !slices.Equal(prev.ExportRTsForFamily(fam), updated.ExportRTsForFamily(fam)) {
+			return []string{updated.RD}
+		}
+	}
+	return nil
+}
+
 // mupUplinkFieldsChanged reports whether a binding mutation can move a T2ST's
 // resolved VRF, so an unrelated edit (max_prefixes, a vpnv4 RT) does not re-run
 // the O(sessions) re-key walk. Only the binding's MUP import RT policy matters:
@@ -586,6 +635,9 @@ func (s *VrfBgpServer) unbindSingleVRF(name string) error {
 	if s.mupSrc != nil && existed &&
 		(len(importRTsForFamily(prev, bgp.FamilyMUPIPv4)) > 0 || len(importRTsForFamily(prev, bgp.FamilyMUPIPv6)) > 0) {
 		s.mupSrc.ReconcileMUPUplinkInstances()
+	}
+	if existed {
+		s.followMUPExportRTs(prev.RD)
 	}
 	return nil
 }

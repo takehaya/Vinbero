@@ -550,7 +550,7 @@ flowchart LR
 
 ## 広報方向
 
-Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。MUP 経路は route type と NLRI の鍵 (ISD は {RD, prefix}、DSD は {RD, address}、T1ST は {RD, prefix}、T2ST は {RD, endpoint, TEID, TEID prefix 長}) で管理します。T1ST の TEID は鍵に入らないので、同じ prefix に新しい TEID を広報すると前の経路を置き換え、削除と withdraw は TEID を見ません。
+Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。MUP 経路は route type と NLRI の鍵 (ISD は {RD, prefix}、DSD は {RD, address}、T1ST は {RD, prefix}、T2ST は {RD, endpoint, TEID, TEID prefix 長}) で管理します。T1ST の TEID は鍵に入らないので、同じ prefix に新しい TEID を広報すると前の経路を置き換え、削除と withdraw は TEID を見ません。route target を指定しない MUP 経路 (`mup create` と `bgp advertise-mup`) は、RD の VRF binding がその経路の family (mup_ipv4 / mup_ipv6) に持つ export RT で広報します。RD の binding がないか、2 つの binding が同じ RD を持つときは route target を付けません。binding の作成、RT の変更、RD の変更、unbind でこの export RT が変わると、その RD の該当する経路を新しい RT で広報し直します。広報し直しに失敗した経路は warning の log に出し、その binding の RD か MUP の export RT がまた変わるか、経路を更新するか、再起動するまで前の RT のままです。指定した route target はそのまま使い、binding に追従しません。`mup list` は経路が実際に持つ route target を返し、binding から取ったものには `route_targets_derived` を付けます。`route_targets_derived` を付けた経路を `mup update` に渡すと、route target を binding から取り直すので、一覧をそのまま送り返しても binding への追従は続きます。
 
 ## graceful restart
 

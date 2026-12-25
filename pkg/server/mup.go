@@ -69,6 +69,7 @@ type MupServer struct {
 	layout        mupSIDLayout
 	store         MupRouteStore
 	routes        map[mupLocalKey]bgp.MUPRoute
+	following     mupFollowIndex[struct{}] // routes whose RTs follow their binding
 	unrestored    []netresource.ManagedMupRoute
 	conflictCheck func(mupLocalKey) bool
 }
@@ -82,6 +83,7 @@ func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32
 		vrfBindings: vrfBindings,
 		locators:    locators,
 		routes:      make(map[mupLocalKey]bgp.MUPRoute),
+		following:   make(mupFollowIndex[struct{}]),
 	}
 }
 
@@ -122,7 +124,8 @@ func (s *MupServer) HasRoute(key mupLocalKey) bool {
 
 // Restore re-originates saved local MUP routes at daemon startup. It writes
 // the state file only when it dropped saved records for a later one of the
-// same key.
+// same key or restored a record of an earlier version with route targets
+// (adoptLegacyMupRouteTargets).
 func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupRoute) error {
 	if s.advertiser == nil || len(saved) == 0 {
 		return nil
@@ -140,7 +143,7 @@ func (s *MupServer) Restore(ctx context.Context, saved []netresource.ManagedMupR
 			continue
 		}
 		logDroppedMUP(s.layout.logger, group[:i], group[i])
-		rewrite = rewrite || i > 0
+		rewrite = rewrite || i > 0 || isLegacyMupRecordWithRTs(group[i])
 	}
 	if rewrite && s.store != nil {
 		s.mu.Lock()
@@ -169,7 +172,7 @@ func (s *MupServer) restoreOneLocked(ctx context.Context, rec netresource.Manage
 		return fmt.Errorf("restore mup %s: %w", managedMupID(rec), err)
 	}
 	s.mu.Lock()
-	s.routes[key] = mr
+	s.setRouteLocked(key, mr)
 	s.mu.Unlock()
 	return nil
 }
@@ -285,40 +288,7 @@ func (s *MupServer) disabledErr() error {
 		errors.New("MUP service requires the in-process BGP speaker (--bgp-enabled)"))
 }
 
-func fillMUPExportRTs(mr bgp.MUPRoute, vrfBindings *vrfbgp.Manager) []string {
-	if len(mr.RTs) > 0 || vrfBindings == nil || mr.RD == "" {
-		return mr.RTs
-	}
-	fam, ok := mr.Family()
-	if !ok {
-		return mr.RTs
-	}
-	b, ok := vrfBindings.BindingByRD(mr.RD)
-	if !ok {
-		return mr.RTs
-	}
-	if rts := b.ExportRTsForFamily(fam); len(rts) > 0 {
-		return rts
-	}
-	return mr.RTs
-}
-
-func fillMUPExportRTsWithRD(mr bgp.MUPRoute, rawRD string, vrfBindings *vrfbgp.Manager) []string {
-	if len(mr.RTs) > 0 || vrfBindings == nil {
-		return mr.RTs
-	}
-	if rawRD != "" && rawRD != mr.RD {
-		raw := mr
-		raw.RD = rawRD
-		if rts := fillMUPExportRTs(raw, vrfBindings); len(rts) > 0 {
-			return rts
-		}
-	}
-	return fillMUPExportRTs(mr, vrfBindings)
-}
-
 func (s *MupServer) finalizeMUPRoute(mr bgp.MUPRoute) (bgp.MUPRoute, error) {
-	rawRD := mr.RD
 	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
 	if mr.NextHop == "" {
 		mr.NextHop = s.nextHop
@@ -326,7 +296,6 @@ func (s *MupServer) finalizeMUPRoute(mr bgp.MUPRoute) (bgp.MUPRoute, error) {
 	if _, err := bgp.ValidateIPv6NextHop(mr.NextHop); err != nil {
 		return bgp.MUPRoute{}, fmt.Errorf("bgp.global.next_hop %v (or set --next-hop)", err)
 	}
-	mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
 	mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
 	return mr, nil
 }
@@ -344,7 +313,11 @@ func (s *MupServer) prepareManagedMUPRoute(rec netresource.ManagedMupRoute) (bgp
 	if err != nil {
 		return bgp.MUPRoute{}, err
 	}
-	return s.finalizeMUPRoute(mr)
+	mr, err = s.finalizeMUPRoute(adoptLegacyMupRouteTargets(rec, mr, s.vrfBindings))
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	return resolveMUPRouteTargets(mr, s.vrfBindings), nil
 }
 
 func (s *MupServer) upsert(ctx context.Context, routes []*v1.BgpMupRoute) []*v1.OperationError {
@@ -364,6 +337,9 @@ func (s *MupServer) upsertOne(ctx context.Context, r *v1.BgpMupRoute) error {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	// Under opMu, so a binding change either comes before and is read here,
+	// or comes after and finds the route to follow it.
+	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
 
 	key := mupKeyFor(mr)
 	if s.conflictCheck != nil && s.conflictCheck(key) {
@@ -395,7 +371,7 @@ func (s *MupServer) commitUpsertLocked(ctx context.Context, key mupLocalKey, mr 
 	prev, hadPrev := s.routes[key]
 	prevUnrestored := s.unrestored
 	s.unrestored = dropUnrestoredMup(s.unrestored, s.advertiser, key)
-	s.routes[key] = mr
+	s.setRouteLocked(key, mr)
 	snap := s.snapshotManagedLocked()
 	s.mu.Unlock()
 
@@ -404,9 +380,9 @@ func (s *MupServer) commitUpsertLocked(ctx context.Context, key mupLocalKey, mr 
 			s.mu.Lock()
 			s.unrestored = prevUnrestored
 			if hadPrev {
-				s.routes[key] = prev
+				s.setRouteLocked(key, prev)
 			} else {
-				delete(s.routes, key)
+				s.deleteRouteLocked(key)
 			}
 			s.mu.Unlock()
 			var rbErr error
@@ -522,7 +498,7 @@ func (s *MupServer) removePersistedLocked(key mupLocalKey) (bgp.MUPRoute, bool, 
 		s.mu.Unlock()
 		return bgp.MUPRoute{}, false, prevUnrestored, nil
 	}
-	delete(s.routes, key)
+	s.deleteRouteLocked(key)
 	s.unrestored = nextUnrestored
 	snap := s.snapshotManagedLocked()
 	s.mu.Unlock()
@@ -530,7 +506,7 @@ func (s *MupServer) removePersistedLocked(key mupLocalKey) (bgp.MUPRoute, bool, 
 		if err := s.store.SaveRuntimeMupRoutes(snap); err != nil {
 			s.mu.Lock()
 			if existed {
-				s.routes[key] = prev
+				s.setRouteLocked(key, prev)
 			}
 			s.unrestored = prevUnrestored
 			s.mu.Unlock()
@@ -543,7 +519,7 @@ func (s *MupServer) removePersistedLocked(key mupLocalKey) (bgp.MUPRoute, bool, 
 func (s *MupServer) reinsertPersistedLocked(key mupLocalKey, prev bgp.MUPRoute, existed bool, prevUnrestored []netresource.ManagedMupRoute) error {
 	s.mu.Lock()
 	if existed {
-		s.routes[key] = prev
+		s.setRouteLocked(key, prev)
 	}
 	s.unrestored = prevUnrestored
 	snap := s.snapshotManagedLocked()
@@ -577,22 +553,24 @@ func (s *MupServer) MupList(
 }
 
 func managedMupFromRoute(mr bgp.MUPRoute) netresource.ManagedMupRoute {
+	rts, from := managedMupRouteTargets(mr)
 	return netresource.ManagedMupRoute{
-		RouteType:    mr.Type.String(),
-		RD:           mr.RD,
-		RouteTargets: slices.Clone(mr.RTs),
-		Prefix:       mr.Prefix,
-		Address:      mr.Address,
-		TEID:         mr.TEID,
-		TEIDLen:      uint32(mr.TEIDLen),
-		QFI:          uint32(mr.QFI),
-		RQI:          uint32(mr.RQI),
-		Endpoint:     mr.Endpoint,
-		Source:       mr.Source,
-		SegmentID2:   uint32(mr.SegmentID2),
-		SegmentID4:   mr.SegmentID4,
-		SRv6SID:      mr.SRv6SID,
-		NextHop:      mr.NextHop,
+		RouteType:        mr.Type.String(),
+		RD:               mr.RD,
+		RouteTargets:     rts,
+		RouteTargetsFrom: from,
+		Prefix:           mr.Prefix,
+		Address:          mr.Address,
+		TEID:             mr.TEID,
+		TEIDLen:          uint32(mr.TEIDLen),
+		QFI:              uint32(mr.QFI),
+		RQI:              uint32(mr.RQI),
+		Endpoint:         mr.Endpoint,
+		Source:           mr.Source,
+		SegmentID2:       uint32(mr.SegmentID2),
+		SegmentID4:       mr.SegmentID4,
+		SRv6SID:          mr.SRv6SID,
+		NextHop:          mr.NextHop,
 	}
 }
 
@@ -604,7 +582,10 @@ func parseManagedMUPRoute(rec netresource.ManagedMupRoute) (bgp.MUPRoute, error)
 	if err := validateMUPRange(rec.TEIDLen, rec.QFI, rec.RQI, rec.SegmentID2); err != nil {
 		return bgp.MUPRoute{}, err
 	}
-	rts := slices.Clone(rec.RouteTargets)
+	rts, err := savedMupRouteTargets(rec)
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
 	for i := range rts {
 		rts[i] = vpnid.Canonical(rts[i])
 	}
@@ -641,20 +622,21 @@ func managedMupID(rec netresource.ManagedMupRoute) string {
 
 func mupRouteToProto(mr bgp.MUPRoute) *v1.BgpMupRoute {
 	return &v1.BgpMupRoute{
-		RouteType:    mr.Type.String(),
-		Rd:           mr.RD,
-		RouteTargets: mr.RTs,
-		Prefix:       mr.Prefix,
-		Address:      mr.Address,
-		Teid:         mr.TEID,
-		TeidLen:      uint32(mr.TEIDLen),
-		Qfi:          uint32(mr.QFI),
-		Rqi:          uint32(mr.RQI),
-		Endpoint:     mr.Endpoint,
-		Source:       mr.Source,
-		SegmentId2:   uint32(mr.SegmentID2),
-		SegmentId4:   mr.SegmentID4,
-		Srv6Sid:      mr.SRv6SID,
-		NextHop:      mr.NextHop,
+		RouteType:           mr.Type.String(),
+		Rd:                  mr.RD,
+		RouteTargets:        slices.Clone(mr.RTs),
+		RouteTargetsDerived: mr.RTsFromBinding,
+		Prefix:              mr.Prefix,
+		Address:             mr.Address,
+		Teid:                mr.TEID,
+		TeidLen:             uint32(mr.TEIDLen),
+		Qfi:                 uint32(mr.QFI),
+		Rqi:                 uint32(mr.RQI),
+		Endpoint:            mr.Endpoint,
+		Source:              mr.Source,
+		SegmentId2:          uint32(mr.SegmentID2),
+		SegmentId4:          mr.SegmentID4,
+		Srv6Sid:             mr.SRv6SID,
+		NextHop:             mr.NextHop,
 	}
 }

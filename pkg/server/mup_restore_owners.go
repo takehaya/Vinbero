@@ -100,7 +100,7 @@ func (s *MupServer) dropRestoredLocked(keys []mupLocalKey) error {
 		drop[key] = struct{}{}
 		if mr, ok := s.routes[key]; ok {
 			logMupOwnerDropped(s.layout.logger, "MupService", "BgpAdvertiseMup", managedMupFromRoute(mr))
-			delete(s.routes, key)
+			s.deleteRouteLocked(key)
 		}
 	}
 	kept := make([]netresource.ManagedMupRoute, 0, len(s.unrestored))
