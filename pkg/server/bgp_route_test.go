@@ -1009,6 +1009,8 @@ func TestBgpRoute_EvpnPrefixKeepsMappedPrefixUnmasked(t *testing.T) {
 		t.Errorf("mapped withdraw without a saved record: errors=%v session withdraws=%+v, want one error and none", resp.Errors, fe.prefixWithdrawn)
 	}
 
+	// The fake refuses everything here; the real encoder refuses this
+	// prefix (TestEncodeEVPNIPPrefix_RejectsInvalidInputs).
 	fe.err = errors.New("refused")
 	saved := netresource.ManagedBgpEvpnPrefix{RD: "65000:100", Prefix: "::ffff:10.0.0.0/120", SID: "fd00:1:1:40::", NextHop: "2001:db8::1"}
 	if err := s.Restore(ctx, &netresource.ManagedBgpRoutes{EvpnPrefix: []netresource.ManagedBgpEvpnPrefix{saved}}); err == nil {

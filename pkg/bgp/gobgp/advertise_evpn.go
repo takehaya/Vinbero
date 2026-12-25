@@ -733,7 +733,7 @@ func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey,
 	if pfx.Addr().Is4In6() {
 		// No RT5 is advertised under a mapped prefix, and masking one may
 		// name a real route (::ffff:10.0.0.1/0 is ::/0).
-		return bgp.RouteKey{}, fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; give the IPv4 prefix", prefixStr)
+		return bgp.RouteKey{}, fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; use its IPv4 form (for /96 and longer) or the plain IPv6 prefix", prefixStr)
 	}
 	pfx = pfx.Masked()
 	return bgp.RouteKey{
@@ -787,7 +787,7 @@ func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error
 		// It would go out as an IPv6 RT5 that a receiver unmaps and then
 		// cannot fit the length to (Vinbero reads no prefix at all); the
 		// VPNv6 encoder refuses it too.
-		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; give the IPv4 prefix", r.Prefix)
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; use its IPv4 form (for /96 and longer) or the plain IPv6 prefix", r.Prefix)
 	}
 	pfx = pfx.Masked()
 	nh, err := netip.ParseAddr(r.NextHop)

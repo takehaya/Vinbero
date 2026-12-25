@@ -1012,7 +1012,7 @@ func (s *BgpRouteServer) withdrawOneEvpnPrefix(ctx context.Context, k *v1.BgpEvp
 		if removed, err := persistBgpDeleteUnrestored(s.persist, &s.persist.unrestored.EvpnPrefix, matchPrefix); err != nil || removed {
 			return err
 		}
-		return fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; give the IPv4 prefix", k.GetPrefix())
+		return fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; use its IPv4 form (for /96 and longer) or the plain IPv6 prefix", k.GetPrefix())
 	}
 	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.evpnPrefix, key, &s.persist.unrestored.EvpnPrefix, matchPrefix)
 	if err != nil {
