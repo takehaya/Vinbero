@@ -313,6 +313,33 @@ func (r *ServiceSIDRecords) takeReserved(key serviceSIDKey, locatorName string) 
 	return res.sid, true
 }
 
+// SavedL3Locator returns the name of the registered locator that holds the
+// saved End.DT4 SID of the L3 VRF vrf, or its End.DT6 SID when there is no
+// End.DT4 one; "" when neither is saved or no registered locator holds it
+// as a SID it would make.
+// An L3 VRF without default_locator whose SIDs only IRB uses takes its
+// locator from the first bridge domain that uses it, so the saved SIDs tell
+// which one that was on the earlier run.
+func (r *ServiceSIDRecords) SavedL3Locator(locators *locator.Manager, vrf string) string {
+	if r == nil || locators == nil {
+		return ""
+	}
+	for _, action := range []uint8{endpointActionDT4, endpointActionDT6} {
+		sid, ok := r.lookupPreferred(serviceSIDKey{vrf: vrf, action: action})
+		if !ok {
+			continue
+		}
+		// A locator that only covers the address (the saved SID's own one
+		// is gone) is not taken: the SID must be one it would make.
+		if loc, ok := locators.LocatorOfSID(sid); ok {
+			if _, canonical := canonicalFunction(&loc, sid); canonical {
+				return loc.Name
+			}
+		}
+	}
+	return ""
+}
+
 func (r *ServiceSIDRecords) lookupPreferred(key serviceSIDKey) (netip.Addr, bool) {
 	if r == nil {
 		return netip.Addr{}, false

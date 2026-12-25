@@ -4,6 +4,8 @@ import (
 	"net/netip"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/locator"
 )
 
@@ -116,5 +118,37 @@ func TestIRBOnlyL3SIDsAfterLocatorMovedAreMintedAgain(t *testing.T) {
 	}
 	if len(sid.deleted) != 2 {
 		t.Errorf("deleted %v, want the 2 old SIDs", sid.deleted)
+	}
+}
+
+// The records of the SIDs the moved locator no longer holds are dropped
+// before the new SIDs are minted: a locator that covers the old prefix is
+// not taken for the one the saved SIDs name.
+func TestIRBOnlyL3SIDsAfterLocatorMovedForgetTheOldRecords(t *testing.T) {
+	e, vm, locs, _ := newTestIRBExporter(t)
+	e.SetServiceSIDRecords(NewServiceSIDRecords(&memSIDStore{}, zap.NewNop()))
+	if err := locs.Add(&locator.Locator{
+		Name: "COVER", Prefix: netip.MustParsePrefix("fd00::/16"), BlockLen: 8, NodeLen: 8, FunctionLen: 16,
+		ArgumentLen: 96, Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatalf("add COVER: %v", err)
+	}
+	b := vrfFullBinding()
+	b.VRFName = "tenant-a"
+	b.DefaultLocator = ""
+	b.Redistribute = nil
+	if err := vm.Bind(b); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if info, err := e.EnsureIRBL3SIDs("tenant-a", "LOC1"); err != nil || !info.Ready {
+		t.Fatalf("EnsureIRBL3SIDs: %+v %v", info, err)
+	}
+	moved := registerLOC1Again(t, locs, "fd01:2:2::/48")
+	again, err := e.EnsureIRBL3SIDs("tenant-a", "LOC1")
+	if err != nil || !again.Ready {
+		t.Fatalf("EnsureIRBL3SIDs after the move: %+v %v", again, err)
+	}
+	if got := e.vrfs["tenant-a"].binding.DefaultLocator; got != "LOC1" || !moved.Contains(again.V4SID) {
+		t.Errorf("minted %s from %q, want a SID of LOC1 (%s)", again.V4SID, got, moved)
 	}
 }

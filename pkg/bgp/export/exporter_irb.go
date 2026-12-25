@@ -77,10 +77,21 @@ func (e *Exporter) EnsureIRBL3SIDs(l3VRFName, fallbackLocator string) (L3IRBExpo
 		return L3IRBExportInfo{}, nil
 	}
 	explicitLoc := b.DefaultLocator
+	prevLoc := e.irbOnlyLocator(l3VRFName)
 	if info, reused, err := e.reuseExistingIRBL3SIDsLocked(l3VRFName, b, explicitLoc, l3RTs); err != nil || reused {
 		return info, err
 	}
+	// Without default_locator, the locator the IRB-only SIDs had (still
+	// registered, when they are made again because it moved or the device
+	// changed) and then the locator of the saved SIDs come first, so the
+	// SIDs do not change with the bridge domain that is synced first.
 	locName := explicitLoc
+	if _, ok := e.locators.Get(prevLoc); locName == "" && ok {
+		locName = prevLoc
+	}
+	if locName == "" {
+		locName = e.records.SavedL3Locator(e.locators, l3VRFName)
+	}
 	if locName == "" {
 		locName = fallbackLocator
 	}
@@ -111,6 +122,12 @@ func (e *Exporter) reuseExistingIRBL3SIDsLocked(
 	curLoc, curIfindex, curTable, curVRFID := st.binding.DefaultLocator, st.ifindex, st.table, st.binding.VRFID
 	curUseDT46 := st.binding.EVPNRT5.UseDT46
 	sidsCurrent := e.l3SIDsCurrentLocked(st, curLoc)
+	// The records of SIDs outside the locator as it is now name nothing
+	// the next mint can reuse, and would point SavedL3Locator elsewhere.
+	policy := keepPersistedRecords
+	if e.l3LocatorMovedLocked(st, curLoc) {
+		policy = dropPersistedRecords
+	}
 	e.mu.Unlock()
 
 	// When the L3 VRF binding omits default_locator, keep the existing irbOnly
@@ -131,7 +148,7 @@ func (e *Exporter) reuseExistingIRBL3SIDsLocked(
 		}
 		e.mu.Unlock()
 	}
-	e.disableVRF(l3VRFName, keepPersistedRecords)
+	e.disableVRF(l3VRFName, policy)
 	return L3IRBExportInfo{}, false, nil
 }
 
@@ -459,4 +476,15 @@ func (e *Exporter) fitDT46Locked(st *vrfState, b vrfbgp.Binding) bool {
 		st.dt46SID = netip.Addr{}
 	}
 	return true
+}
+
+// irbOnlyLocator returns the locator of vrfName's IRB-only SIDs, "" when
+// vrfName is not IRB-only.
+func (e *Exporter) irbOnlyLocator(vrfName string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if st, ok := e.vrfs[vrfName]; ok && st.irbOnly {
+		return st.binding.DefaultLocator
+	}
+	return ""
 }

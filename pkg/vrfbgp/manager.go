@@ -712,7 +712,9 @@ func (m *Manager) BindingByRD(rd string) (Binding, bool) {
 	return Binding{}, false
 }
 
-// List returns a snapshot of every binding.
+// List returns a snapshot of every binding, sorted by VRF name, so a walk
+// over it (the boot loops that enable auto-advertise and reserve saved
+// SIDs) goes in the same order on every start.
 func (m *Manager) List() []Binding {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -720,6 +722,7 @@ func (m *Manager) List() []Binding {
 	for _, b := range m.bindings {
 		out = append(out, m.StampSaved(b))
 	}
+	slices.SortFunc(out, func(a, b Binding) int { return strings.Compare(a.VRFName, b.VRFName) })
 	return out
 }
 

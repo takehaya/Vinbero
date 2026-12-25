@@ -20,6 +20,14 @@ func sourceOf(loc locator.Locator) sidSource {
 	return sidSource{prefix: loc.Prefix.Masked(), behavior: loc.Behavior, structure: locatorEVPNStructure(loc)}
 }
 
+// l3LocatorMovedLocked reports whether the locator named name is
+// registered with another prefix or layout than st's SIDs were cut from.
+// The caller holds e.mu.
+func (e *Exporter) l3LocatorMovedLocked(st *vrfState, name string) bool {
+	loc, ok := e.locators.Get(name)
+	return ok && sourceOf(loc) != st.source
+}
+
 // l3SIDsCurrentLocked reports whether st's SIDs are still SIDs of the
 // locator named name: it is registered with the prefix and layout they were
 // cut from, and the locator manager records each as allocated from it. A
