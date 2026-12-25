@@ -295,6 +295,8 @@ message BgpDynamicNeighborConfig {
 }
 
 message PeerGroupPutRequest {
+  // peer_group is the group's whole configuration: it replaces a runtime
+  // group of the same name.
   BgpPeerGroupConfig peer_group = 1;
 }
 

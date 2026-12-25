@@ -2569,6 +2569,8 @@ type PeerGroupPutRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
+	// peer_group is the group's whole configuration: it replaces a runtime
+	// group of the same name.
 	PeerGroup *BgpPeerGroupConfig `protobuf:"bytes,1,opt,name=peer_group,json=peerGroup,proto3" json:"peer_group,omitempty"`
 }
 
