@@ -55,7 +55,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 End.AS と同じ構造ですが、CACHE を静的設定でなく往路のパケットから学習します。往路は endpoint の標準処理 (SL 減算、DA 更新) を outer に行ったあと、前置できる完成形の outer IPv6 + SRH を `ad_cache_map` に IFACE-IN circuit 単位で保存します。復路は cache を前置して payload_len を再計算するだけです。
 
-SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。
+SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。SRH の Next Header が SID の扱う payload の種類 (IPv4 は 4、IPv6 は 41、Ethernet は 143) でないパケットも、cache を触る前に drop します。どのみち decap で drop されるパケットであり、そのヘッダを cache すると、復路はサービスのパケットに合わない Next Header を付けて送るためです。
 
 ### update-skip
 
