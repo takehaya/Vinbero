@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
 // liveRouteBatch is a live route event of prefix's path, numbered seq, whose
@@ -145,5 +146,119 @@ func TestHeldEventsReplacedByTheirPathAreNotAnInputLoss(t *testing.T) {
 	st, _ := m.StatsFor(name)
 	if !st.InputReady || st.InputFault != "" || st.DroppedEvents != 0 {
 		t.Fatalf("after the replay: ready %v, fault %q, dropped %d", st.InputReady, st.InputFault, st.DroppedEvents)
+	}
+}
+
+// A LOCAL_SID notice the full hold refuses is sent again by its sender
+// before each batch, so a refusal is neither a dropped event nor owes a
+// replay: the stats would otherwise grow by one per batch while the hold
+// stays full.
+func TestRefusedNoticeIsNoDrop(t *testing.T) {
+	w := newWorker("notice", zap.NewNop(),
+		func(context.Context, []byte) ([]byte, error) { return nil, nil },
+		func(error) {}, func(*v1.PluginEventStatus) {}, nil, 0, nil)
+	defer w.close()
+	epoch := w.beginSnapshot()
+	for i := 0; i < deliveryQueueDepth; i++ {
+		if !w.submitLiveRoute(liveRouteBatch(t, fmt.Sprintf("10.3.%d.0/24", i), 0, i+1)) {
+			t.Fatalf("route %d was refused by the hold", i)
+		}
+	}
+	notice := &v1.PluginEventBatch{Events: []*v1.PluginEvent{{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_LOCAL_SID}}}
+	for i := 0; i < 3; i++ {
+		lost := false
+		if w.submitNotice(notice, func() {}, func() { lost = true }) {
+			t.Fatal("the full hold accepted a notice")
+		}
+		if lost {
+			t.Fatal("a refused notice reported lost: its sender already knows")
+		}
+	}
+	if n := w.droppedCount(); n != 0 {
+		t.Fatalf("refused notices counted %d dropped events", n)
+	}
+	if !w.snapshotCurrent(epoch) {
+		t.Fatal("a refused notice made the replay stale")
+	}
+	if w.submitLiveRoute(liveRouteBatch(t, "10.4.0.0/24", 0, deliveryQueueDepth+1)) {
+		t.Fatal("the full hold accepted a route of a new path")
+	}
+	if n := w.droppedCount(); n != 1 {
+		t.Fatalf("a dropped route counted %d dropped events, want 1", n)
+	}
+	w.endSnapshot()
+}
+
+// Only a held route that shows its path to the plugin is replaced by a newer
+// event of the path. Moving the newest event of a path withdrawn, or matched
+// to no context, behind other paths' events would show the path in between,
+// and could take the plugin past max_paths where arrival order did not: the
+// withdrawal keeps its place and the newer event takes one of its own.
+func TestHoldReplacesOnlyARouteThatShowsItsPath(t *testing.T) {
+	policy, err := parseInputPolicy(customInputPolicy(16, 2), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := func(prefix, rt string, withdraw bool, seq int) *v1.PluginEventBatch {
+		t.Helper()
+		ev := customInputRoute(t, prefix, "fd00:2::1", rt, withdraw)
+		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{{
+			Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: uint64(seq), Route: EncodeRouteEvent(ev),
+		}}}
+	}
+	const p, q = "10.5.0.0/24", "10.5.1.0/24"
+	for _, tc := range []struct {
+		name   string
+		events []*v1.PluginEventBatch
+		want   []uint64
+	}{
+		{"a withdrawal keeps its place", []*v1.PluginEventBatch{
+			route(p, "", true, 1), route(q, "65000:1", false, 2), route(p, "65000:1", false, 3),
+		}, []uint64{1, 2, 3}},
+		{"a route of no context keeps its place", []*v1.PluginEventBatch{
+			route(p, "65000:9", false, 1), route(q, "65000:1", false, 2), route(p, "65000:1", false, 3),
+		}, []uint64{1, 2, 3}},
+		{"a shown route is replaced by its withdrawal", []*v1.PluginEventBatch{
+			route(p, "65000:1", false, 1), route(q, "65000:1", false, 2), route(p, "", true, 3),
+		}, []uint64{2, 3}},
+		{"a shown route is replaced by a newer one", []*v1.PluginEventBatch{
+			route(p, "65000:1", false, 1), route(q, "65000:1", false, 2), route(p, "65000:1", false, 3),
+		}, []uint64{2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu   sync.Mutex
+				seen []uint64
+			)
+			w := newWorker("replace", zap.NewNop(),
+				func(_ context.Context, encoded []byte) ([]byte, error) {
+					var batch v1.PluginEventBatch
+					if err := proto.Unmarshal(encoded, &batch); err != nil {
+						t.Error(err)
+					}
+					mu.Lock()
+					for _, ev := range batch.Events {
+						seen = append(seen, ev.GetSequence())
+					}
+					mu.Unlock()
+					return nil, nil
+				},
+				func(error) {}, func(*v1.PluginEventStatus) {}, nil, 0, nil)
+			defer w.close()
+			w.replaceable = func(b *v1.PluginEventBatch) bool { return policy.shows(b.Events[0].GetRoute()) }
+			w.beginSnapshot()
+			for _, b := range tc.events {
+				if !w.submitLiveRoute(b) {
+					t.Fatal("the hold refused an event")
+				}
+			}
+			w.endSnapshot()
+			waitFor(t, "the worker to catch up", w.caughtUp)
+			mu.Lock()
+			defer mu.Unlock()
+			if fmt.Sprint(seen) != fmt.Sprint(tc.want) {
+				t.Fatalf("handed %v, want %v", seen, tc.want)
+			}
+		})
 	}
 }

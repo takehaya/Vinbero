@@ -1817,6 +1817,9 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		p.worker.onSuperseded = func(batch *v1.PluginEventBatch) {
 			sources.superseded(batch.Events[0].GetSequence())
 		}
+		p.worker.replaceable = func(batch *v1.PluginEventBatch) bool {
+			return policy.shows(batch.Events[0].GetRoute())
+		}
 		p.worker.onUnhandled = func() { m.replacedUnhandled(p) }
 		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
 		sources.wake = p.input.sweeper.wake
@@ -2473,13 +2476,13 @@ func (m *Manager) tick(p *plugin) error {
 	}
 	// A successful tick shows a replayed instance working, as a delivery
 	// does: a plugin that only ticks must not have its rare failures
-	// add up over its lifetime. It also ends a run of failed ticks.
+	// add up over its lifetime. It also ends a run of failed ticks, but
+	// only once the instance holds its replay: a tick that fails on what
+	// the plugin holds succeeds on the empty instance a failure left.
 	m.mu.Lock()
-	if p.inst == inst {
+	if p.inst == inst && p.replayed {
 		p.tickFailures = 0
-		if p.replayed {
-			p.restarts = 0
-		}
+		p.restarts = 0
 	}
 	m.mu.Unlock()
 	m.repairRefusedGroups(p)

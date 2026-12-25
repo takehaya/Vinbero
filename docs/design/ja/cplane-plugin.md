@@ -173,7 +173,7 @@ demux が引き受ける規則は 2 つです。
 watch goroutine で走り、そこは block してはいけない契約です。call budget
 いっぱい使う plugin が 1 つあると built-in applier を含む全 consumer が
 止まるので、handler は queue に積んで返ります。queue が溢れた分は drop
-して数えます。`Manager.DroppedEvents` で確認できます。
+して数えます。`Manager.DroppedEvents` で確認できます。queue が受け付けなかった LOCAL_SID の通知は数えません。host が次の配送の前に送り直します。
 
 drop は plugin の view に穴を空けます。desired set を宣言する consumer に
 とってこれは遅延より悪く、次の宣言が見えていない状態を prune します。
@@ -198,10 +198,14 @@ snapshot 自体が rib のある一瞬を写した atomic な cut だという�
 収まらなかった分は drop されて snapshot debt に戻るため、この一致は
 過負荷が続く間は次の replay へ先送りされます。追い越しはしませんが、
 恒常的に溢れている plugin の view は遅れ続けます。
-保留は path ごとに最新の 1 件だけを持ちます。保留にすでに event がある path の event が届くと、古い方を
-捨てて新しい方の位置に置くので、plugin は各 path の最新の状態を、最新の event が届いた順に受け取り、
-最新の event に置き換わった途中の状態は受け取りません。長い replay の間に何度も変わる path も保留の
-256 件のうち 1 件しか使わず、溢れるのは変わる path がそれより多いときだけです。保留が溢れた replay は
+保留は path ごとに最新の 1 件だけを持ちます。保留にある event が path を plugin に見せるもの (input
+policy があればいずれかの context に一致する広告) なら、同じ path の event が届くと古い方を捨てて新しい方の
+位置に置くので、plugin は各 path の最新の状態を、最新の event が届いた順に受け取り、最新の event に
+置き換わった途中の状態は受け取りません。保留にある取り下げや、policy がどの context にも一致させない経路は
+その位置に残り、新しい event は別の 1 件を使います。最新の event をほかの path の event の後ろに移すと、
+その間 path を見せることになり、届いた順なら超えない `max_paths` を超えることがあるからです。長い replay
+の間に属性が何度も変わる path も保留の 256 件のうち 1 件しか使わず、溢れるのは変わる path がそれより多い
+ときだけです。取り下げと広告を繰り返す path は、取り下げのたびにもう 1 件を使います。保留が溢れた replay は
 公開せず、次の replay はすぐには始めずに 100 ms 待ちます。そのように終わる replay が続く間は待ち時間を
 倍にし、5 秒で止めます。
 
@@ -1765,7 +1769,7 @@ built-in に届きません。
   状態を残して止めます。上限は連続失敗の数で、instance が replay を終えた後に
   配送か tick が成功するとリセットします。replay の途中の配送 (開始の印など) は数えないので、replay される
   経路で毎回失敗する plugin も上限で止まります。
-  周期 callback の失敗はこれとは別にも数え、tick の成功だけでリセットするので、tick が毎回失敗する plugin は、その間の event を処理できていても上限で止まります。stats の `restarts` には二つの数の大きい方を出します。
+  周期 callback の失敗はこれとは別にも数え、replay を終えた instance の tick の成功だけでリセットするので、tick が毎回失敗する plugin は、その間の event を処理できていても上限で止まります。stats の `restarts` には二つの数の大きい方を出します。
   input policy を持たない plugin は、止めた後も状態を残します。
   止めた時点で queue に残っている event は止めた instance に渡しません。WASM の instance は、trap か budget 超過で失敗した呼び出しの後はどの呼び出しも拒否します。失敗した呼び出しが memory を不定にしたので、止めた plugin はそれ以上何も宣言しません。
   止めた後の広告と headend は fail-static で、以後の network の変化を映し
