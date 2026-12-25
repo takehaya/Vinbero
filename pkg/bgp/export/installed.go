@@ -182,10 +182,10 @@ func (s *InstalledSIDs) markStale(prefix string, p netip.Prefix, entry *bpf.SidF
 // KeepUnbound leaves out of SweepStale the earlier run's exporter SIDs that
 // no registered locator has as its own, so they stay installed. The start
 // calls it under graceful restart, where RetainSIDs holds those SIDs as
-// orphans and its sweep removes them (it leaves one whose locator came back
-// and binds it), and in a start without BGP, which registers none of the
-// config's locators: their SIDs are then outside every locator only because
-// the locators are not loaded.
+// orphans and its sweep removes them (one whose locator came back too; it
+// leaves one a new holder has bound since), and in a start without BGP,
+// which registers none of the config's locators: their SIDs are then
+// outside every locator only because the locators are not loaded.
 func (s *InstalledSIDs) KeepUnbound() {
 	if s == nil {
 		return
