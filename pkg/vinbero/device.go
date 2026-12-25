@@ -268,6 +268,7 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 		v.attached = make(map[string]*deviceAttachment)
 	}
 	v.attached[name] = a
+	v.markNativeIngressLocked(a, true)
 	delete(v.uncertainAttach, name)
 	v.logger.Info("Attached device", zap.String("device", name), zap.Int("ifindex", ifindex),
 		zap.String("mode", mode), zap.Bool("config", fromConfig), zap.Bool("taken_over", a.xdpTaken || a.tcTaken))
@@ -496,6 +497,7 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	// uncertain so callers do not assume the kernel XDP link is detached.
 	var rawErr error
 	closeErr, rawErr = v.closeLinks(a)
+	v.markNativeIngressLocked(a, false)
 	delete(v.attached, name)
 	if rawErr != nil {
 		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
@@ -627,6 +629,23 @@ func (v *Vinbero) alive(a *deviceAttachment) bool {
 	return ifindex == a.Ifindex
 }
 
+// markNativeIngressLocked keeps a's port in the data plane's set of ports
+// in native XDP (src/core/xdp_redirect.h, redirect_native_in_map): only a
+// redirect from one of them to a device that takes no XDP redirect is
+// handed to tc. A port in generic XDP sends those itself. attached is false
+// when a leaves the data plane. A failed write, or an ifindex beyond the
+// set, is logged: the port's redirects then go through XDP as without the
+// set. Caller holds v.devMu.
+func (v *Vinbero) markNativeIngressLocked(a *deviceAttachment, attached bool) {
+	if v.mapOps == nil || (attached && a.Mode != "driver") {
+		return
+	}
+	if err := v.mapOps.SetRedirectNativeIngress(a.Ifindex, attached); err != nil {
+		v.logger.Warn("keep the ports in native XDP for the redirects handed to tc",
+			zap.String("device", a.Name), zap.Bool("native", attached), zap.Error(err))
+	}
+}
+
 // dropLocked forgets a stale attachment (its interface is gone or was
 // recreated). Caller holds v.devMu.
 func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
@@ -634,6 +653,7 @@ func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
 		v.logger.Debug("close stale device links", zap.String("device", a.Name), zap.Error(err))
 		v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
 	}
+	v.markNativeIngressLocked(a, false)
 	delete(v.attached, a.Name)
 	v.logger.Info("Dropped stale device", zap.String("device", a.Name), zap.String("reason", why))
 }
@@ -854,6 +874,7 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 		err = v.openLinks(a, flags)
 	}
 	if err != nil {
+		v.markNativeIngressLocked(a, false)
 		delete(v.attached, a.Name)
 		if closeErr != nil {
 			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))

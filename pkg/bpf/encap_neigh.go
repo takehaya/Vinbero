@@ -1176,7 +1176,6 @@ func (k *EncapNeighKeeper) keepsNeigh(ifindex int, ip net.IP) bool {
 	return wanted
 }
 
-// hasNexthopsOn reports whether a next hop of the set is on ifindex.
 // carrierUpAll queues the re-probe of the next hops on every device of the
 // set and opens its window in rearm, as a carrier that came back on each
 // would. It reports whether one was queued.
@@ -1194,6 +1193,7 @@ func (k *EncapNeighKeeper) carrierUpAll(rearm map[int32]time.Time) bool {
 	return len(devs) > 0
 }
 
+// hasNexthopsOn reports whether a next hop of the set is on ifindex.
 func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()

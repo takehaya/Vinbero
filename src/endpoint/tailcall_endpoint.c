@@ -163,7 +163,7 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
         return XDP_DROP;
     eth->h_proto = bpf_htons(nh == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6);
     if (r == ADJ_RESOLVED)
-        return xdp_redirect_dev(adj.ifindex);
+        return xdp_redirect_dev(ctx, adj.ifindex);
     return endpoint_adj_hand_over(ctx, &adj);
 }
 
@@ -256,7 +256,7 @@ int tailcall_endpoint_end_dx2(struct xdp_md *ctx)
         if (oif == 0) TAILCALL_RETURN(ctx,XDP_DROP);
         if (CALL_WITH_CONST_L3(l3_off, srv6_decap_l2_nosrh, ctx, tctx->inner_proto) != 0)
             TAILCALL_RETURN(ctx,XDP_DROP);
-        TAILCALL_RETURN(ctx,xdp_redirect_dev(oif));
+        TAILCALL_RETURN(ctx,xdp_redirect_dev(ctx, oif));
     }
 
     struct ethhdr *eth;
@@ -439,7 +439,7 @@ int tailcall_endpoint_end_as(struct xdp_md *ctx)
                 TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
             if (CALL_WITH_CONST_L3(l3_off, srv6_decap_l2_nosrh, ctx, tctx->inner_proto) != 0)
                 TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
-            TAILCALL_RETURN(ctx,xdp_redirect_dev(aux->service.iface_out));
+            TAILCALL_RETURN(ctx,xdp_redirect_dev(ctx, aux->service.iface_out));
         }
         if (inner_type == SVC_INNER_IPV4) {
             if (CALL_WITH_CONST_L3(l3_off, srv6_decap_nosrh, ctx, IPPROTO_IPIP, tctx->inner_proto) != 0)

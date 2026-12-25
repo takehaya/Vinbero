@@ -183,5 +183,5 @@ out:
     // This path handles: L2 headend, tail call fallback (empty slot), XDP_PASS.
     stats_action_inc(action, pkt_len);
 
-    return action;
+    return xdp_final_action(action);
 }

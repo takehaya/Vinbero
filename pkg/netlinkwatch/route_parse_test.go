@@ -55,3 +55,33 @@ func TestParseDumpedRouteSkipsOtherFamilies(t *testing.T) {
 		})
 	}
 }
+
+// A cloned route and a route of another family or table than the one
+// listed are skipped by their header, before their attributes are read:
+// one that cannot be decoded does not fail the listing of the table. The
+// header holds a table below 256, and RT_TABLE_COMPAT for any other.
+func TestParseDumpedRouteSkipsByTheHeaderFirst(t *testing.T) {
+	broken := []byte{0xff, 0x00, byte(unix.RTA_OIF), 0} // length 255 in 4 bytes
+	cloned := routeMessage(unix.AF_INET6, 128, net.ParseIP("2001:db8::1"))
+	nl.DeserializeRtMsg(cloned).Flags |= unix.RTM_F_CLONED // the header is read in place
+	inTable := func(table uint8) []byte {
+		m := routeMessage(unix.AF_INET, 24, net.IPv4(10, 0, 0, 0).To4())
+		nl.DeserializeRtMsg(m).Table = table
+		return m
+	}
+	for name, tc := range map[string]struct {
+		m      []byte
+		family int
+		table  uint32
+	}{
+		"cloned":                 {append(cloned, broken...), unix.AF_UNSPEC, 100},
+		"another family":         {append(routeMessage(unix.AF_INET, 24, net.IPv4(10, 0, 0, 0).To4()), broken...), unix.AF_INET6, 100},
+		"another table":          {append(inTable(101), broken...), unix.AF_UNSPEC, 100},
+		"a table below 256":      {append(inTable(100), broken...), unix.AF_UNSPEC, 1000},
+		"a table of 256 or more": {append(inTable(unix.RT_TABLE_COMPAT), broken...), unix.AF_UNSPEC, 100},
+	} {
+		if _, ok, err := parseDumpedRoute(tc.m, tc.family, tc.table); ok || err != nil {
+			t.Errorf("%s: kept %v, error %v; want skipped", name, ok, err)
+		}
+	}
+}

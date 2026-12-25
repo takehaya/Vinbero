@@ -120,7 +120,7 @@ static __always_inline int fdb_forward_l2(
         // FDB miss: redirect to bridge device for flooding.
         if (bridge_ifindex != 0) {
             DEBUG_PRINT("FDB: miss, redirect to bridge ifindex %d\n", bridge_ifindex);
-            return xdp_redirect_dev(bridge_ifindex);
+            return xdp_redirect_dev(ctx, bridge_ifindex);
         }
         DEBUG_PRINT("FDB: miss, no bridge, passing to kernel\n");
         return XDP_PASS;
@@ -130,7 +130,7 @@ static __always_inline int fdb_forward_l2(
     if (!dst.is_remote) {
         // Local FDB hit: fast-path redirect
         DEBUG_PRINT("FDB: hit local, redirect to ifindex %d\n", dst.oif);
-        return xdp_redirect_dev(dst.oif);
+        return xdp_redirect_dev(ctx, dst.oif);
     }
 
     // Remote FDB hit on receiving PE — routing loop or stale entry
@@ -139,7 +139,7 @@ static __always_inline int fdb_forward_l2(
         return flood;
     DEBUG_PRINT("FDB: hit remote on receiver, redirect to bridge\n");
     if (bridge_ifindex != 0)
-        return xdp_redirect_dev(bridge_ifindex);
+        return xdp_redirect_dev(ctx, bridge_ifindex);
     return XDP_PASS;
 }
 

@@ -58,6 +58,10 @@ enum stats_counter {
     STATS_GTP_DROP           = 40,  // dropped: GTP-U / MUP validation, args offset, or encap/decap failure
     STATS_SERVICE_PROXY_DROP = 41,  // dropped: service proxy (End.AS/AD/AM) forward or return-circuit failure
     STATS_L2_HAIRPIN_DROP    = 42,  // dropped: L2 unicast same-port hairpin
+    // Redirects to a device that takes no XDP redirect (core/xdp_redirect.h, xdp_redirect_dev).
+    STATS_REDIRECT_TC_HANDED = 43,  // handed to tc: the device takes no XDP redirect (a bridge, a VLAN device, ...)
+    STATS_REDIRECT_TC_META_FAIL = 44, // redirected in XDP anyway: the driver gave no room for XDP metadata
+    STATS_REDIRECT_TC_TX     = 45,  // tc: a handed-over redirect sent with bpf_redirect
     STATS_MAX,
 };
 
@@ -127,13 +131,29 @@ static __always_inline int xdp_drop_ctx(struct xdp_md *ctx, enum stats_counter c
     return XDP_DROP;
 }
 
+// XDP_HAND_TO_TC is an action of this program's own, never returned to the
+// kernel: a redirect that xdp_redirect_dev handed to the tc ingress program
+// (core/xdp_redirect.h). It leaves the XDP program as XDP_PASS, but to the
+// code between, like XDP_REDIRECT, it means the packet is gone: it is not
+// to be processed any further or given to the kernel's forwarding. Every
+// return to the kernel turns it into XDP_PASS (xdp_final_action).
+#define XDP_HAND_TO_TC 5
+
+static __always_inline int xdp_final_action(int action)
+{
+    return action == XDP_HAND_TO_TC ? XDP_PASS : action;
+}
+
 // stats_action_inc maps an XDP action to its per-action counter. Shared
 // by tailcall_epilogue and vinbero_main's out: label so both paths stay
 // in sync when the enum grows.
 static __always_inline void stats_action_inc(int action, __u64 pkt_len)
 {
     switch (action) {
-    case XDP_PASS:     STATS_INC(STATS_PASS, pkt_len); break;
+    case XDP_PASS:
+    case XDP_HAND_TO_TC:
+        STATS_INC(STATS_PASS, pkt_len);
+        break;
     case XDP_DROP:     STATS_INC(STATS_DROP, pkt_len); break;
     case XDP_REDIRECT: STATS_INC(STATS_REDIRECT, pkt_len); break;
     case XDP_ABORTED:  STATS_INC(STATS_ABORTED, pkt_len); break;

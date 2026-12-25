@@ -205,7 +205,7 @@ int tailcall_epilogue(struct xdp_md *ctx, int action)
     if (tctx)
         tailcall_count_slot(tctx, pkt_len);
 
-    return action;
+    return xdp_final_action(action);
 }
 
 #define TAILCALL_RETURN(ctx, action) return tailcall_epilogue(ctx, action)

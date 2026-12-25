@@ -140,6 +140,10 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 	if err := vin.WatchDevices(); err != nil {
 		return fmt.Errorf("watch devices: %w", err)
 	}
+	// Hand redirects to devices native XDP cannot send to over to tc.
+	if err := vin.WatchRedirectTargets(); err != nil {
+		return fmt.Errorf("watch redirect targets: %w", err)
+	}
 	// Every bridge facet is registered before the watcher starts, so its
 	// dump of the existing FDB reaches them.
 	if err := vin.StartFDBWatcher(ctx, func(w *netlinkwatch.FDBWatcher) error {

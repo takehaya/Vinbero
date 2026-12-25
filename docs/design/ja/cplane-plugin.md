@@ -1797,6 +1797,57 @@ context の cancel だけで、それは module を閉じます。よって budg
 call ではなく instance を失います。budget を call 単位にしているのはその
 ためです。
 
+wazero が cancel に気付くのは、host から guest への call の始まりと戻りのほ
+かは、compile 済みの guest の code の中では loop の先頭だけです。compile 済
+みの guest の code は中断できないので、そこに着くまで guest を実行する
+goroutine は thread を握ったままになり、GC は daemon のほかの goroutine を全
+部止めてそれを待ちます。loop の無い code でも短いとは限りません。自分を 2 回
+呼ぶ関数は 1 段ごとに処理が倍になり、自分を呼んだ後に一続きの code を持つ関
+数は call が戻るたびに frame ごとにその code を走らせ、関数の本体には linear
+memory 全体への `memory.fill` を何度でも並べられます。各関数の先頭と各 call
+の後に空の loop を置けば wazero はそこでも検査しますが、検査のたびに guest
+の code から host に出て戻り、call 1 回は検査を 2 つ通ります。これで route
+composition の例 (`sdk/examples/cplane-route-composition`、Go で build) への
+call は 30 から 40 % 遅くなりました。
+
+そこで host は module を compile する前に、guest が名前で指せない global を
+counter として加え、検査を置くはずだった場所で counter から差し引きます。
+loop で始まらない各関数の先頭と、module 自身の関数への `call` と各
+`call_indirect` の後で、guest は
+関数の本体の残りが行いうる最大の処理を counter から引きます。その量は残りの
+code の byte 数で、load と store は 1 つにつき 16 を足します。本体の中の
+code は、loop の先頭 (wazero はそこで必ず検査します) へ戻る分岐のほかは前に
+しか進まないので、次の差し引きまでにそれより多くの処理をする道筋はありませ
+ん。counter が 0 を下回ったときだけ、guest は検査 (空の loop) を通り、
+counter を 2^18 に戻します。長さが 1 MiB 未満で 3 byte 以内に書かれた定数で
+ある `memory.copy` と `memory.fill` の前では、その長さ (16 byte ごとに 1 と、
+さらに 1) も差し引きます。ほかの
+`memory.grow` と bulk memory や table の命令 (`memory.init`、`memory.copy`、
+`memory.fill`、`table.init`、`table.copy`、`table.grow`、`table.fill`) と、
+wazero が Go で実行する `ref.func` の前には host が検査を置きます。import した
+関数への `call` の後にも置きます。host の関数の処理は引数に応じて増えること
+があり (`random_get` は任意の長さの buffer を埋めます)、wazero はその戻りでは
+検査しないからです。module は import した関数を table に入れることも、その参
+照を取ることもできないので、`call_indirect` が呼べるのは module 自身の関数だ
+けです。対応する toolchain はどちらも行いません。これで 2 つの検査の間に
+guest が行う処理は、2^18 単位までと、関数 1 つの本体の code を 1 回と、こう
+した命令 1 つと host の関数の呼び出し 1 つまでになり、budget はこうした guest も
+止めます。ただし、始まった命令や host の呼び出し (1 回の `memory.fill` など)
+は最後まで走ります (64 MiB 全体への `random_get` は最大 200 ms かかりまし
+た)。負荷のある x86-64 の host で測ると、一続きの code は 1 byte あたり最大
+22 ns (浮動小数点数と整数の変換の連続。`f64.sqrt` は最大 14 ns)、cache を外
+す load は 1 単位あたり 3 から 9 ns かかったので、2^18 単位は最大 6 ms ほど
+です。そうした code を走らせる guest は最大 4.6 ms 遅れて戻りました。guest の code の外にある 2 つの費用も数えません。wazero は guest の
+stack を Go で 2 倍にして写すことで伸ばし、call 1 回につき 84 MB ほどまで伸
+ばします (写す間は古い stack も残ります)。幅の広い frame で深く再帰する guest は最大 91 ms 遅れて戻りまし
+た。また linear memory の各 page への最初の store は 2 µs ほどの page fault
+を起こします。instance の生涯で page ごとに 1 回だけですが、新しい page に
+store する guest は最大 34 ms 遅れて戻りました。差し引きは数命令で、route composition
+の例への call は、これらが無いときより 1 から 6 % 長くかかりました (3,800
+session、call ごとに ISD を 1 つ変更)。書き換えた code は位置がずれるので、
+host は DWARF の section を使わず、trap の stack trace は source の行を示しま
+せん。
+
 instantiate 自体も同じ budget の下で走らせます。WebAssembly の start
 section は spec 上 instantiate 中に実行されるので、これも guest の code
 です。budget を掛けないと、start section で無限 loop する module が登録を
