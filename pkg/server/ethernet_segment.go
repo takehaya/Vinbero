@@ -232,21 +232,24 @@ func setDFError(esiStr string, err error) error {
 	return connect.NewError(connect.CodeInternal, err)
 }
 
-func protoToEsiCfg(e *v1.EthernetSegment) (bpf.EsiConfig, error) {
-	var localPE [bpf.IPv6AddrLen]byte
-	var err error
-	if e.LocalAttached {
-		if localPE, err = electingAddr("local_pe_src_addr", e.LocalPeSrcAddr); err != nil {
-			return bpf.EsiConfig{}, fmt.Errorf("%w (needed for DF judgement when local_attached=true)", err)
-		}
-	} else if localPE, err = bpf.ParseIPv6(e.LocalPeSrcAddr); err != nil {
-		return bpf.EsiConfig{}, fmt.Errorf("local_pe_src_addr: %w", err)
+// protoToEsiCfg parses e. With elects (the BGP speaker is on) the addresses
+// DF election uses must be ones it can use (see electingAddr); without BGP
+// the static DF check compares bytes only, and any IPv6 address will do.
+func protoToEsiCfg(e *v1.EthernetSegment, elects bool) (bpf.EsiConfig, error) {
+	localElects := elects && e.LocalAttached
+	localPE, err := peAddr("local_pe_src_addr", e.LocalPeSrcAddr, localElects)
+	if err != nil && localElects {
+		return bpf.EsiConfig{}, fmt.Errorf("%w (needed for DF judgement when local_attached=true)", err)
 	}
-	var dfPE [bpf.IPv6AddrLen]byte
-	if e.DfPeSrcAddr != "" {
-		if dfPE, err = electingAddr("df_pe_src_addr", e.DfPeSrcAddr); err != nil {
-			return bpf.EsiConfig{}, err
-		}
+	if err != nil {
+		return bpf.EsiConfig{}, err
+	}
+	if e.LocalAttached && localPE == ([bpf.IPv6AddrLen]byte{}) {
+		return bpf.EsiConfig{}, errors.New("local_pe_src_addr required when local_attached=true (needed for DF judgement)")
+	}
+	dfPE, err := peAddr("df_pe_src_addr", e.DfPeSrcAddr, elects && e.DfPeSrcAddr != "")
+	if err != nil {
+		return bpf.EsiConfig{}, err
 	}
 	return bpf.EsiConfig{
 		LocalAttached:  e.LocalAttached,
@@ -256,17 +259,37 @@ func protoToEsiCfg(e *v1.EthernetSegment) (bpf.EsiConfig, error) {
 	}, nil
 }
 
-// electingAddr parses a PE address that DF election orders or compares:
-// local_pe_src_addr of an attached segment, or a DF the operator gives. It
-// must be an address a remote PE can name in its RT4, as
-// bgp.ValidateIPv6NextHop requires. For any other local address EVPN
+// elects reports whether the in-process BGP speaker is on, so that DF
+// election and RT4 use the segments' addresses.
+func (s *EthernetSegmentServer) elects() bool {
+	return s.reElect != nil || s.operatorWrite != nil || s.operatorDF != nil
+}
+
+// peAddr parses the PE address of field: with elects as electingAddr, else
+// as any IPv6 address.
+func peAddr(field, addr string, elects bool) ([bpf.IPv6AddrLen]byte, error) {
+	if elects {
+		return electingAddr(field, addr)
+	}
+	a, err := bpf.ParseIPv6(addr)
+	if err != nil {
+		return a, fmt.Errorf("%s: %w", field, err)
+	}
+	return a, nil
+}
+
+// electingAddr parses a PE address that DF election orders or compares
+// while the BGP speaker is on: local_pe_src_addr of an attached segment, or
+// a DF the operator gives. It must be an address a remote PE can name in its
+// RT4, as bgp.ValidateIPv6NextHop requires. For any other local address EVPN
 // auto-advertise sends no RT4, so the other PEs of the segment leave this PE
 // out and more than one PE can be the DF (election itself skips an
 // IPv4-mapped one and writes no DF at all). A DF that is no PE's address
 // makes every PE of the segment a non-DF. "" and :: are refused too: a zero
 // DF in esi_map means none, and every PE then forwards BUM to the segment
-// (es df-clear is the way to clear it). Only the RPCs check this; a segment
-// restored from the state file is loaded as it was saved.
+// (es df-clear is the way to clear it). Without BGP the static DF check
+// compares bytes only, so none of this applies. Only the RPCs check this; a
+// segment restored from the state file is loaded as it was saved.
 func electingAddr(field, addr string) ([bpf.IPv6AddrLen]byte, error) {
 	if _, err := bgp.ValidateIPv6NextHop(addr); err != nil {
 		return [bpf.IPv6AddrLen]byte{}, fmt.Errorf("%s %w", field, err)
@@ -331,7 +354,7 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := protoToEsiCfg(e)
+	cfg, err := protoToEsiCfg(e, s.elects())
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +485,7 @@ func (s *EthernetSegmentServer) EsSetDf(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	df, err := electingAddr("df_pe_src_addr", req.Msg.DfPeSrcAddr)
+	df, err := peAddr("df_pe_src_addr", req.Msg.DfPeSrcAddr, s.elects())
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}

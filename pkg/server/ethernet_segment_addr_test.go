@@ -21,12 +21,16 @@ import (
 // does not carry.
 var nonElectingAddrs = []string{"10.0.0.1", "::ffff:10.0.0.1", "::", "::1", "fe80::1", "ff02::1", "2001:db8::1%eth0"}
 
+// Of those, the ones a segment takes without BGP, where the static DF check
+// compares bytes only (a zone does not parse, and an attached segment needs
+// a local address that is not ::).
+var bytesOnlyAddrs = []string{"10.0.0.1", "::ffff:10.0.0.1", "::1", "fe80::1", "ff02::1"}
+
+// addrTestServer is a server with the BGP speaker on: DF election (counted
+// in elected) and RT4 auto-advertise (hook).
 func addrTestServer(t *testing.T, m memEsiMap) (*EthernetSegmentServer, *recordingES, *netresource.ResourceManager, *int) {
 	t.Helper()
-	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
+	res := addrTestStore(t)
 	hook := &recordingES{}
 	elected := new(int)
 	s := NewEthernetSegmentServer(nil, func([bpf.ESILen]byte) { *elected++ }, hook, zap.NewNop())
@@ -34,7 +38,24 @@ func addrTestServer(t *testing.T, m memEsiMap) (*EthernetSegmentServer, *recordi
 	return s, hook, res, elected
 }
 
-// es create refuses an attached segment whose local_pe_src_addr cannot
+// addrTestServerNoBGP is a server with the BGP speaker off.
+func addrTestServerNoBGP(t *testing.T, m memEsiMap) *EthernetSegmentServer {
+	t.Helper()
+	s := NewEthernetSegmentServer(nil, nil, nil, zap.NewNop())
+	s.SetSegments(vinbero.NewEthernetSegments(m, addrTestStore(t), zap.NewNop()))
+	return s
+}
+
+func addrTestStore(t *testing.T) *netresource.ResourceManager {
+	t.Helper()
+	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// With the BGP speaker on, es create refuses an attached segment whose local_pe_src_addr cannot
 // elect, and a DF that is no PE's address, before anything is written: no
 // map entry, no record, no RT4, no election.
 func TestEthernetSegmentServer_CreateRefusesAddressThatCannotElect(t *testing.T) {
@@ -93,8 +114,8 @@ func TestEthernetSegmentServer_CreateKeepsAddressesThatCanElect(t *testing.T) {
 	}
 }
 
-// es df-set refuses "", :: and any address that is no PE's, with
-// InvalidArgument, and leaves the DF as it was. es df-clear clears.
+// With the BGP speaker on, es df-set refuses "", :: and any address that is
+// no PE's, with InvalidArgument, and leaves the DF as it was. es df-clear clears.
 func TestEthernetSegmentServer_SetDfRefusesAddressThatCannotElect(t *testing.T) {
 	esi, _ := bpf.ParseESI("01:00:00:00:00:00:00:00:01:00")
 	local, _ := bpf.ParseIPv6("fc00:1::1")
@@ -112,5 +133,56 @@ func TestEthernetSegmentServer_SetDfRefusesAddressThatCannotElect(t *testing.T) 
 		if m[esi].DfPeSrcAddr != df || calls != 0 {
 			t.Errorf("df-set %q: DF = %v, applier calls = %d, want the DF unchanged", a, m[esi].DfPeSrcAddr, calls)
 		}
+	}
+}
+
+// Without BGP nothing elects and no RT4 goes out: the static DF check
+// compares bytes only, so es create takes these addresses as it did, both
+// as an attached segment's local_pe_src_addr and as its DF.
+func TestEthernetSegmentServer_CreateWithoutBGPKeepsAddressesCompared(t *testing.T) {
+	esi, _ := bpf.ParseESI("01:00:00:00:00:00:00:00:01:00")
+	for _, a := range bytesOnlyAddrs {
+		for _, e := range []*v1.EthernetSegment{
+			{Esi: bpf.FormatESI(esi), LocalAttached: true, LocalPeSrcAddr: a},
+			{Esi: bpf.FormatESI(esi), LocalAttached: true, LocalPeSrcAddr: "fc00:1::1", DfPeSrcAddr: a},
+		} {
+			m := memEsiMap{}
+			s := addrTestServerNoBGP(t, m)
+			resp, err := s.EsCreate(context.Background(), connect.NewRequest(&v1.EsCreateRequest{Entries: []*v1.EthernetSegment{e}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, _ := bpf.ParseIPv6(a)
+			got := m[esi].LocalPeSrcAddr
+			if e.DfPeSrcAddr != "" {
+				got = m[esi].DfPeSrcAddr
+			}
+			if len(resp.Msg.Errors) != 0 || got != want {
+				t.Errorf("%+v: errors=%v stored=%v, want %v", e, resp.Msg.Errors, got, want)
+			}
+		}
+	}
+}
+
+// Without BGP es df-set takes the same addresses, and "" and :: as before
+// (they write no DF, as es df-clear does); a zone still does not parse.
+func TestEthernetSegmentServer_SetDfWithoutBGPKeepsAddressesCompared(t *testing.T) {
+	esi, _ := bpf.ParseESI("01:00:00:00:00:00:00:00:01:00")
+	local, _ := bpf.ParseIPv6("fc00:1::1")
+	df, _ := bpf.ParseIPv6("fc00:2::2")
+	for _, a := range append([]string{"", "::"}, bytesOnlyAddrs...) {
+		m := memEsiMap{esi: {LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: df}}
+		s := addrTestServerNoBGP(t, m)
+		if _, err := s.EsSetDf(context.Background(), connect.NewRequest(&v1.EsSetDfRequest{Esi: bpf.FormatESI(esi), DfPeSrcAddr: a})); err != nil {
+			t.Errorf("df-set %q: %v", a, err)
+		}
+		if want, _ := bpf.ParseIPv6(a); m[esi].DfPeSrcAddr != want {
+			t.Errorf("df-set %q: DF = %v, want %v", a, m[esi].DfPeSrcAddr, want)
+		}
+	}
+	m := memEsiMap{esi: {LocalAttached: 1, LocalPeSrcAddr: local, DfPeSrcAddr: df}}
+	s := addrTestServerNoBGP(t, m)
+	if _, err := s.EsSetDf(context.Background(), connect.NewRequest(&v1.EsSetDfRequest{Esi: bpf.FormatESI(esi), DfPeSrcAddr: "2001:db8::1%eth0"})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("df-set with a zone: err = %v, want invalid_argument", err)
 	}
 }
