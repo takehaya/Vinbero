@@ -64,9 +64,10 @@ type RouteWatcher struct {
 	// wakes follow for them. Guarded by mu.
 	syncPending map[uint32]struct{}
 	syncKick    chan struct{}
-	// removed holds, per table, the prefixes an RTM_DELROUTE named since
-	// the last recheckRemoved, under the registration the event was read
-	// under. Only the goroutine that follows the subscription touches it.
+	// removed holds, per table, the prefixes an RTM_DELROUTE or a
+	// replacement (noteReplaced) named since the last recheckRemoved, under
+	// the registration the event was read under. Only the goroutine that
+	// follows the subscription touches it.
 	removed map[uint32]*removedRoutes
 	// listSpacing is how many times as long as the last listing pass that
 	// route, link, address or nexthop events started the next one waits
@@ -124,8 +125,8 @@ type RouteWatcher struct {
 }
 
 // removedRoutes are the prefixes of one table whose route an RTM_DELROUTE
-// removed, and the links of those routes, waiting for recheckRemoved to read
-// the table.
+// or a replacement removed, and the links of those routes, waiting for
+// recheckRemoved to read the table.
 type removedRoutes struct {
 	reg      tableReg
 	prefixes map[netip.Prefix]struct{}
@@ -540,13 +541,13 @@ func (w *RouteWatcher) follow(ctx context.Context, ns netns.NsHandle, updates <-
 	}
 }
 
-// listDue rechecks the tables RTM_DELROUTEs removed routes from
-// (recheckRemoved) and runs the prune asked for when pruneDue. It takes the
-// prunes asked for so far first: one asked for while this pass runs (a
-// second prune whose timer fires) waits for the route updates that come
-// meanwhile, on the next pass. Then it handles the route updates already
-// queued, so a burst of removals (a deleted VRF device, a link whose IPv6
-// routes go) reads each table once, and an explicit RTM_DELROUTE that
+// listDue rechecks the tables RTM_DELROUTEs and replacements removed
+// routes from (recheckRemoved) and runs the prune asked for when pruneDue.
+// It takes the prunes asked for so far first: one asked for while this pass
+// runs (a second prune whose timer fires) waits for the route updates that
+// come meanwhile, on the next pass. Then it handles the route updates
+// already queued, so a burst of removals (a deleted VRF device, a link whose
+// IPv6 routes go) reads each table once, and an explicit RTM_DELROUTE that
 // preceded RTM_DELLINK removes the link's routes before the prune decides
 // whether a table dump is needed. ok is false when the subscription ended
 // meanwhile; nothing was listed then.
@@ -611,11 +612,12 @@ func (w *RouteWatcher) prune(p pendingPrune) error {
 	return err
 }
 
-// recheckRemoved reads each table an RTM_DELROUTE removed a route from, in
-// the family of the removed prefixes, and delivers as removed only the
-// prefixes delivered as added for which the table holds no redistributed
-// route any more. Another route of the prefix (a second metric, a remaining
-// next hop of an IPv6 multipath route) keeps it: the kernel forwards on it,
+// recheckRemoved reads each table an RTM_DELROUTE or a replacement
+// (noteReplaced) removed a route from, in the family of the removed
+// prefixes, and delivers as removed only the prefixes delivered as added
+// for which the table holds no redistributed route any more. Another route
+// of the prefix (a second metric, a remaining next hop of an IPv6 multipath
+// route) keeps it: the kernel forwards on it,
 // and it sends no event that would add the prefix again. The kernel sends
 // an IPv4 RTM_DELROUTE before it takes the route out of the table, which a
 // dump can read without waiting for it, so a prefix the listing keeps may be
@@ -773,10 +775,11 @@ const (
 	syncRemove     syncMode = iota // removals only
 	syncAddMissing                 // and adds of the prefixes not delivered as added
 	syncAddAll                     // and adds of every prefix
-	// syncRecheck is syncRemove for the prefixes of an RTM_DELROUTE (only),
-	// and each of them delivered again as the event left it
-	// (redeliverRechecked), so a sink reviews what it advertises as for any
-	// other route event (the exporter asks a plugin for its SID again).
+	// syncRecheck is syncRemove for the prefixes of an RTM_DELROUTE or a
+	// replacement (only), and each of them delivered again as the event
+	// left it (redeliverRechecked), so a sink reviews what it advertises as
+	// for any other route event (the exporter asks a plugin for its SID
+	// again).
 	syncRecheck
 )
 
@@ -826,8 +829,7 @@ func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, 
 // route of a one-family dump does not fit the kernel's first buffer, the
 // dump ends with no route and no error, while a dump of both families
 // fails then. The adds come from the last listing: a route gone by then, or
-// replaced by one of a protocol not redistributed, which sends no event the
-// watcher acts on, is not added.
+// replaced by one that is not redistributed, is not added.
 func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 	present, err := w.listPresent(table, r, r.family)
 	if err != nil {
@@ -868,9 +870,9 @@ func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
 }
 
 // redeliverRechecked delivers each prefix of a recheck (r.order) again as
-// the RTM_DELROUTE that named it left it: as added when the last listing
-// holds it, as removed when no listing does and this recheck did not
-// remove it already (it was removed before). Every route event reached the
+// the event that named it left it: as added when the last listing holds
+// it, as removed when no listing does and this recheck did not remove it
+// already (it was removed before). Every route event reached the
 // sinks before the recheck existed, and the exporter asks a plugin for the
 // SID of a claimed VRF again on each. A prefix only the first listing held
 // stays as it is.
@@ -1134,12 +1136,13 @@ var skippedRouteTypes = map[int]struct{}{
 // route whose prefix lies within one is never redistributed, whatever its
 // type: the kernel adds fe80::/64 (unicast) and the local route of each
 // port's link-local address. Such an address means nothing beyond its link,
-// and a receiver that took ff00::/8 into its headend map would encapsulate
-// the Neighbor Solicitations of its own CEs. IPv4 169.254.0.0/16 is not
-// among them: inside a VRF it is ordinary unicast (a static route to a
-// metadata address, a /30 on a tunnel), which the headend encapsulates like
-// any other prefix, and the kernel adds no route in it on its own; its
-// broadcast routes stay out by their type.
+// and a receiving Vinbero hands packets to these ranges to its kernel before
+// the headend lookup, so their routes would only take up max_prefixes and
+// headend entries. IPv4 169.254.0.0/16 is not among them: inside a VRF it is
+// ordinary unicast (a static route to a metadata address, a /30 on a
+// tunnel), which the headend encapsulates like any other prefix, and the
+// kernel adds no route in it on its own; its broadcast routes stay out by
+// their type.
 var skippedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("fe80::/10"),

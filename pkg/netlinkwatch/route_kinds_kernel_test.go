@@ -1,10 +1,13 @@
 package netlinkwatch
 
 import (
+	"context"
 	"net/netip"
 	"os"
 	"slices"
 	"testing"
+
+	"go.uber.org/zap"
 )
 
 // Of the routes the kernel adds to a VRF's table for the addresses of its
@@ -13,9 +16,9 @@ import (
 // included, and the IPv4 broadcast, the IPv6 anycast and multicast routes
 // and the IPv6 link-local prefixes are not. A static blackhole is, and so are
 // IPv4 link-local prefixes: a connected /30 and a static /32, withdrawn when
-// they go. A static route to the broadcast address is advertised, and
-// removed with it although the kernel's broadcast route of the address is
-// left.
+// they go. A watcher started after them lists the same routes. A static
+// route to the broadcast address is advertised, and removed with it although
+// the kernel's broadcast route of the address is left.
 func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	l, sink := kernelWatch(t, "rtkind0")
 	// A forwarding host adds the IPv6 subnet-router anycast routes.
@@ -32,21 +35,44 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	ip(t, "route", "add", "blackhole", "10.50.0.0/24", "table", "100", "proto", "static")
 	ip(t, "addr", "add", "169.254.10.1/30", "dev", "rtkind0")
 	ip(t, "route", "add", "169.254.169.254/32", "dev", "rtkind0", "table", "100", "proto", "static")
-	for _, cidr := range []string{"10.1.1.0/24", "10.1.1.1/32", "10.9.9.9/32", "2001:db8:1::/64", "2001:db8:1::1/128", "10.50.0.0/24",
-		"169.254.10.0/30", "169.254.10.1/32", "169.254.169.254/32"} {
+	kept := []string{"10.1.1.0/24", "10.1.1.1/32", "10.9.9.9/32", "2001:db8:1::/64", "2001:db8:1::1/128", "10.50.0.0/24",
+		"169.254.10.0/30", "169.254.10.1/32", "169.254.169.254/32"}
+	for _, cidr := range kept {
 		waitCall(t, sink, cidr, true)
 	}
 	marker(t, sink, l.Attrs().Index, "10.29.0.1/32", "10.29.0.2/32")
-	for _, call := range sink.get() {
-		if call.added && inSkippedPrefix(call.prefix) {
-			t.Errorf("%s delivered as added", call.prefix)
+	checkLeftOut := func(calls []sinkCall) {
+		t.Helper()
+		for _, call := range calls {
+			if call.added && inSkippedPrefix(call.prefix) {
+				t.Errorf("%s delivered as added", call.prefix)
+			}
+		}
+		for _, cidr := range []string{"10.1.1.255/32", "169.254.10.3/32", "2001:db8:1::/128", "ff00::/8", "fe80::/64", "fe80::/128"} {
+			if slices.Contains(calls, sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: true}) {
+				t.Errorf("%s delivered as added", cidr)
+			}
 		}
 	}
-	for _, cidr := range []string{"10.1.1.255/32", "169.254.10.3/32", "2001:db8:1::/128", "ff00::/8", "fe80::/64", "fe80::/128"} {
-		if slices.Contains(sink.get(), sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: true}) {
-			t.Errorf("%s delivered as added", cidr)
+	checkLeftOut(sink.get())
+
+	// A watcher started now finds the same routes by listing the table.
+	listing := &lockedSink{}
+	lw := NewRouteWatcher(listing, zap.NewNop())
+	if err := lw.RegisterTable(100, []string{"static", "connected"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lw.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-lw.Listed()
+	lw.Stop()
+	for _, cidr := range kept {
+		if !slices.Contains(listing.get(), sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: true}) {
+			t.Errorf("listing at start left out %s", cidr)
 		}
 	}
+	checkLeftOut(listing.get())
 
 	ip(t, "route", "add", "10.1.1.255/32", "dev", "rtkind0", "table", "100", "proto", "static", "metric", "100")
 	waitCall(t, sink, "10.1.1.255/32", true)
