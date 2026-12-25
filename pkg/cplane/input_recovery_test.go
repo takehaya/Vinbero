@@ -364,7 +364,7 @@ func TestStrictInputFailureWarningNamesAFailedRemoval(t *testing.T) {
 	ops.failDelete("10.1.0.0/24")
 	src.emit("custom-behavior", r2)
 	waitFor(t, "the strict failure's warning", func() bool {
-		return logs.FilterMessageSnippet("removing its outputs failed").Len() == 1
+		return logs.FilterMessageSnippet("removing its outputs is not done").Len() == 1
 	})
 	if n := strictFailureWarnings(logs); n != 0 {
 		t.Fatalf("%d warnings said every output was removed while one was left", n)
@@ -436,5 +436,33 @@ func TestReplayBeganDuringACleanupAfterALossIsNotStrict(t *testing.T) {
 	reason, failures, ok := p.takeRecovered()
 	if !ok || reason != "delivery queue lost input" || failures != 1 {
 		t.Fatalf("recovered %q after %d, %v; want the lost input named", reason, failures, ok)
+	}
+}
+
+// A strict failure after a replay recovered the input is named again even
+// when the replay it fails in began during a cleanup of a lost input.
+func TestStrictFailureAfterARecoveryAndALossIsNamed(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := p.failInput("input: max_paths exceeded"); err != nil {
+		t.Fatal(err)
+	}
+	p.takeStrictFailureNotice()
+	p.RetryPending()
+	p.mu.Lock()
+	p.recovery.at = time.Now()
+	p.mu.Unlock()
+	if !p.takeInputRecoveryReplay() {
+		t.Fatal("the replay was not asked for")
+	}
+	p.beginInputReplay()
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	p.takeRecovered()
+	p.noteInputLoss()
+	takeReplayThenFailCleanup(t, p, f)
+	_ = p.failInput("input: max_paths exceeded")
+	if n, ok := p.takeStrictFailureNotice(); !ok || n.reason != "input: max_paths exceeded" {
+		t.Fatalf("notice %+v, %v; want the failure that came back named", n, ok)
 	}
 }

@@ -144,8 +144,10 @@ func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
 	if !r.recoveredAt.IsZero() && now.Sub(r.recoveredAt) >= inputRecoveryQuiet {
 		r.failures = 0
 	}
-	if r.failures == 0 {
-		// A run that no strict failure began: a lost input.
+	if r.failures == 0 || !r.recoveredAt.IsZero() {
+		// A run that no strict failure began, or one whose input a
+		// replay recovered: the input was lost since. A strict failure
+		// in this replay is a cause to name.
 		r.logged = p.inputFault
 	}
 	r.recoveredAt = time.Time{}
@@ -232,8 +234,13 @@ func (p *PluginOps) inputStateForStats() (ready bool, fault string, cleanup bool
 	fault = p.inputFault
 	r := &p.recovery
 	if fault != "" && p.inputRecoveryReplay && !r.at.IsZero() && !p.gen.dead() {
-		fault += fmt.Sprintf("; the host replays the input in %s (failure %d in a row)",
-			max(time.Until(r.at), 0).Round(time.Second), r.failures)
+		wait := time.Until(r.at)
+		if p.inputCleanupPending && wait <= 0 {
+			fault += fmt.Sprintf("; the host replays the input once its outputs are removed (failure %d in a row)", r.failures)
+		} else {
+			fault += fmt.Sprintf("; the host replays the input in %s (failure %d in a row)",
+				max(wait, 0).Round(time.Second), r.failures)
+		}
 	}
 	return p.inputReady, fault, p.inputCleanupPending
 }
@@ -246,9 +253,10 @@ func (m *Manager) failInputStrictly(p *plugin, reason string) error {
 	if n, ok := p.ops.takeStrictFailureNotice(); ok {
 		msg := "a plugin's input failed and all of its outputs were removed; " +
 			"the host replays its input to recover it"
-		if err != nil {
-			msg = "a plugin's input failed and removing its outputs failed; " +
-				"the host retries the removal, then replays its input to recover it"
+		if _, _, pending := p.ops.InputState(); err != nil || pending {
+			// The removal failed, or waits for the end of a handover.
+			msg = "a plugin's input failed and removing its outputs is not done; " +
+				"the host finishes the removal, then replays its input to recover it"
 		}
 		m.logger.Warn(msg, zap.String("plugin", p.name), zap.String("reason", n.reason),
 			zap.Int("failures_in_a_row", n.failures), zap.Duration("after", n.after), zap.NamedError("removal_error", err))
