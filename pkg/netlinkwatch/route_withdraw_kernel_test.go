@@ -277,3 +277,44 @@ func ip(t *testing.T, args ...string) {
 		t.Fatalf("ip %v: %v: %s", args, err, out)
 	}
 }
+
+// A port that loses carrier keeps its routes, marked linkdown, without a
+// route event: the prefixes whose routes all go through it are withdrawn,
+// connected, static and IPv6 alike, a multipath prefix with a leg on another
+// port stays, and carrier coming back advertises them again, with a route
+// added through the port while it had no carrier.
+func TestRouteWatcherWithdrawsThePrefixesOfAPortWithoutCarrier_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtld0")
+	ip(t, "link", "add", "rtld1", "type", "dummy")
+	ip(t, "link", "set", "rtld1", "up")
+	ip(t, "route", "add", "10.30.0.0/24", "dev", "rtld0", "table", "100", "proto", "kernel", "scope", "link")
+	ip(t, "route", "add", "10.31.0.0/24", "dev", "rtld0", "table", "100", "proto", "static")
+	ip(t, "-6", "route", "add", "2001:db8:31::/64", "dev", "rtld0", "table", "100", "proto", "static")
+	ip(t, "route", "add", "10.32.0.0/24", "table", "100", "proto", "static", "nexthop", "dev", "rtld0", "nexthop", "dev", "rtld1")
+	withdrawn := []string{"10.30.0.0/24", "10.31.0.0/24", "2001:db8:31::/64"}
+	for _, cidr := range append(slices.Clone(withdrawn), "10.32.0.0/24") {
+		waitCall(t, sink, cidr, true)
+	}
+
+	ip(t, "link", "set", "rtld0", "carrier", "off") // rtld0 stays up
+	for _, cidr := range withdrawn {
+		waitCall(t, sink, cidr, false)
+	}
+	ip(t, "route", "add", "10.33.0.0/24", "dev", "rtld0", "table", "100", "proto", "static")
+	other, err := netlink.LinkByName("rtld1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker(t, sink, other.Attrs().Index, "10.39.0.1/32", "10.39.0.2/32")
+	assertNotRemoved(t, sink, "10.32.0.0/24")
+	if slices.Contains(sink.get(), sinkCall{table: 100, prefix: netip.MustParsePrefix("10.33.0.0/24"), added: true}) {
+		t.Fatal("a route through a port without carrier was advertised")
+	}
+
+	ip(t, "link", "set", "rtld0", "carrier", "on")
+	for _, cidr := range withdrawn {
+		want := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: true}
+		eventually(t, cidr+" advertised again", func() bool { return countCalls(sink.get(), want) == 2 })
+	}
+	waitCall(t, sink, "10.33.0.0/24", true)
+}

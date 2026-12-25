@@ -1,0 +1,255 @@
+package netlinkwatch
+
+import (
+	"net/netip"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+)
+
+// linkdownRoutes are routes of table 100 with next hops marked down, each
+// with whether its prefix is advertised: only when a next hop is not down,
+// or when the route has no next hop of its own.
+func linkdownRoutes(t *testing.T) ([]netlink.Route, []netip.Prefix) {
+	t.Helper()
+	down := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
+	down.Flags = unix.RTNH_F_LINKDOWN
+	dead := newRouteWithOif(100, unix.RTPROT_KERNEL, mustIPNet(t, "10.2.0.0/24"), 10)
+	dead.Flags = unix.RTNH_F_LINKDOWN | unix.RTNH_F_DEAD
+	oneLeg := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.3.0.0/24"))
+	oneLeg.MultiPath = []*netlink.NexthopInfo{{LinkIndex: 10, Flags: unix.RTNH_F_LINKDOWN}, {LinkIndex: 11}}
+	allLegs := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.4.0.0/24"))
+	allLegs.MultiPath = []*netlink.NexthopInfo{{LinkIndex: 10, Flags: unix.RTNH_F_LINKDOWN}, {LinkIndex: 11, Flags: unix.RTNH_F_DEAD}}
+	blackhole := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.5.0.0/24"))
+	blackhole.Type = unix.RTN_BLACKHOLE
+	low := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.6.0.0/24"), 10)
+	low.Flags, low.Priority = unix.RTNH_F_LINKDOWN, 100
+	high := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.6.0.0/24"), 11)
+	high.Priority = 200
+	v6 := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "2001:db8:1::/64"), 10)
+	v6.Flags = unix.RTNH_F_LINKDOWN
+	routes := []netlink.Route{down, dead, oneLeg, allLegs, blackhole, low, high, v6}
+	return routes, []netip.Prefix{
+		netip.MustParsePrefix("10.3.0.0/24"), netip.MustParsePrefix("10.5.0.0/24"), netip.MustParsePrefix("10.6.0.0/24"),
+	}
+}
+
+// A route whose next hops are all down (the link has no carrier) does not
+// make its prefix advertised, from an event or from a listing; another
+// next hop or another route of the prefix that is not down does.
+func TestRoutesWhoseNextHopsAreAllDownAreHeldBack(t *testing.T) {
+	routes, want := linkdownRoutes(t)
+	t.Run("events", func(t *testing.T) {
+		sink := &fakeSink{}
+		w := NewRouteWatcher(sink, zap.NewNop())
+		if err := w.RegisterTable(100, []string{"connected", "static"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range routes {
+			w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: r})
+		}
+		if got := addedPrefixes(t, sink.calls); !slices.Equal(got, want) {
+			t.Errorf("events delivered %v, want %v", got, want)
+		}
+	})
+	t.Run("listing", func(t *testing.T) {
+		sink := &fakeSink{}
+		w := NewRouteWatcher(sink, zap.NewNop())
+		w.routeList = func(uint32) ([]netlink.Route, error) { return routes, nil }
+		if err := w.RegisterTable(100, []string{"connected", "static"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncTable(w, 100); err != nil {
+			t.Fatal(err)
+		}
+		if got := addedPrefixes(t, sink.calls); !slices.Equal(got, want) {
+			t.Errorf("listing delivered %v, want %v", got, want)
+		}
+	})
+}
+
+// addedPrefixes returns the prefixes of calls, sorted, failing on a removal.
+func addedPrefixes(t *testing.T, calls []sinkCall) []netip.Prefix {
+	t.Helper()
+	var got []netip.Prefix
+	for _, c := range calls {
+		if !c.added {
+			t.Errorf("removed %v", c.prefix)
+		}
+		got = append(got, c.prefix)
+	}
+	slices.SortFunc(got, comparePrefix)
+	return got
+}
+
+// carrierTable is a table whose routes the test marks down and up, as the
+// kernel does when a link loses carrier and gets it back, without a route
+// event.
+type carrierTable struct {
+	mu     sync.Mutex
+	routes []netlink.Route
+}
+
+func (c *carrierTable) list(int, uint32) ([]netlink.Route, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.routes), nil
+}
+
+// mark sets the flags of the routes through oif.
+func (c *carrierTable) mark(oif, flags int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.routes {
+		if c.routes[i].LinkIndex == oif {
+			c.routes[i].Flags = flags
+		}
+	}
+}
+
+func (c *carrierTable) add(r netlink.Route) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.routes = append(c.routes, r)
+}
+
+func carrierEvent(oif int, carrier bool) netlink.LinkUpdate {
+	u := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	u.Index, u.Flags = int32(oif), unix.IFF_UP
+	if carrier {
+		u.Flags |= unix.IFF_RUNNING | unix.IFF_LOWER_UP
+	}
+	return u
+}
+
+func call(cidr string, added bool) sinkCall {
+	return sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: added}
+}
+
+// A link that loses carrier keeps its routes, marked down, and the kernel
+// sends no route event: the prefixes whose routes all go through it are
+// withdrawn, and advertised again when carrier comes back, with a route
+// added through the link meanwhile. The prefixes of other links stay.
+func TestCarrierLossWithdrawsAndCarrierBackAdvertisesAgain(t *testing.T) {
+	shortResubscribe(t)
+	const oifA, oifB = 10, 20
+	table := &carrierTable{routes: []netlink.Route{
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), oifA),
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), oifB),
+	}}
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay, w.pruneEvery, w.listSpacing = 0, 0, 0
+	w.routeListFamily = table.list
+	f := startUnnotified(t, w)
+	eventually(t, "the first listing", func() bool { return slices.Contains(sink.get(), call("10.1.0.0/24", true)) })
+
+	table.mark(oifA, unix.RTNH_F_LINKDOWN)
+	f.links.last() <- carrierEvent(oifA, false)
+	eventually(t, "withdrawal on carrier loss", func() bool { return slices.Contains(sink.get(), call("10.1.0.0/24", false)) })
+
+	// A route added through the link while it has no carrier is held back.
+	added := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.3.0.0/24"), oifA)
+	added.Flags = unix.RTNH_F_LINKDOWN
+	table.add(added)
+	rch, _ := f.routes.last()
+	rch <- netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: added}
+	marker := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.9.0.1/32"), oifB)
+	table.add(marker)
+	rch <- netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: marker}
+	eventually(t, "the marker", func() bool { return slices.Contains(sink.get(), call("10.9.0.1/32", true)) })
+	if slices.Contains(sink.get(), call("10.3.0.0/24", true)) {
+		t.Fatal("a route through a link without carrier was advertised")
+	}
+
+	table.mark(oifA, 0)
+	f.links.last() <- carrierEvent(oifA, true)
+	eventually(t, "advertisement on carrier back", func() bool {
+		return countCalls(sink.get(), call("10.1.0.0/24", true)) == 2 && slices.Contains(sink.get(), call("10.3.0.0/24", true))
+	})
+	if slices.Contains(sink.get(), call("10.2.0.0/24", false)) {
+		t.Fatal("a prefix of another link was withdrawn")
+	}
+}
+
+// A link whose carrier comes back within the settle delay costs no update;
+// one without carrier for longer has its prefixes withdrawn by the second
+// prune of its event, a settle delay after it.
+func TestCarrierLossWithinTheSettleDelayWithdrawsNothing(t *testing.T) {
+	shortResubscribe(t)
+	const oif = 10
+	table := &carrierTable{routes: []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), oif)}}
+	sink := &lockedSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay, w.pruneEvery, w.listSpacing = 300*time.Millisecond, 0, 0
+	pruneDone := make(chan struct{}, 16)
+	w.onPruneDone = func() { pruneDone <- struct{}{} }
+	w.routeListFamily = table.list
+	f := startUnnotified(t, w)
+	// The prunes of the subscriptions, and their second ones.
+	for {
+		select {
+		case <-pruneDone:
+			continue
+		case <-time.After(3 * w.settleDelay):
+		}
+		break
+	}
+
+	table.mark(oif, unix.RTNH_F_LINKDOWN)
+	f.links.last() <- carrierEvent(oif, false)
+	waitPrune(t, pruneDone, "the first prune")
+	table.mark(oif, 0)
+	f.links.last() <- carrierEvent(oif, true)
+	time.Sleep(3 * w.settleDelay)
+	if calls := sink.get(); !slices.Equal(calls, []sinkCall{call("10.1.0.0/24", true)}) {
+		t.Fatalf("a short loss of carrier delivered %v", calls)
+	}
+
+	table.mark(oif, unix.RTNH_F_LINKDOWN)
+	lost := time.Now()
+	f.links.last() <- carrierEvent(oif, false)
+	eventually(t, "withdrawal after the settle delay", func() bool { return slices.Contains(sink.get(), call("10.1.0.0/24", false)) })
+	if d := time.Since(lost); d < w.settleDelay {
+		t.Fatalf("withdrawn %v after carrier loss, before the settle delay", d)
+	}
+}
+
+// A table registered again or unregistered drops the links noted for it, and
+// a deleted link drops its own.
+func TestHeldLinksFollowTheTablesAndLinks(t *testing.T) {
+	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	w.settleDelay = 0
+	for _, table := range []uint32{100, 101} {
+		if err := w.RegisterTable(table, []string{"static"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
+	held.Flags = unix.RTNH_F_LINKDOWN
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: held})
+	held.Table, held.LinkIndex = 101, 11
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: held})
+	if len(w.heldDown[10]) != 1 || len(w.heldDown[11]) != 1 {
+		t.Fatalf("held links %v, want 10 in table 100 and 11 in table 101", w.heldDown)
+	}
+	w.UnregisterTable(100)
+	if _, ok := w.heldDown[10]; ok {
+		t.Errorf("unregistered table still noted: %v", w.heldDown)
+	}
+	w.onLinkUpdate(linkDelEvent(11))
+	if len(w.heldDown) != 0 {
+		t.Errorf("deleted link still noted: %v", w.heldDown)
+	}
+	// Carrier on a link with nothing held asks for no listing.
+	w.takePending()
+	w.onLinkUpdate(carrierEvent(12, true))
+	if p := w.takePending(); p.up != nil || p.all || p.links != nil {
+		t.Errorf("carrier back on a link with nothing held asked for %+v", p)
+	}
+}

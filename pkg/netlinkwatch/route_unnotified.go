@@ -30,6 +30,10 @@ import (
 // is handled, and add back a prefix whose route the event removed. As a last
 // resort for an RTM_NEWROUTE that comes later still, every table is pruned
 // at a fixed interval as well.
+//
+// A link that loses carrier keeps its routes, marked down; the prunes of its
+// event withdraw those held back, and carrier coming back has them read
+// again with their adds (route_linkdown.go).
 
 const (
 	// defaultSettleDelay is the least wait before the second prune of an
@@ -89,7 +93,7 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.linkSt, func(ch chan<- netlink.LinkUpdate, done <-chan struct{}) error {
 				return sub(ch, done, netlink.LinkSubscribeOptions{ReceiveBufferSize: 1 << 20, ErrorCallback: w.linkSt.OnError})
-			}, w.onLinkUpdate)
+			}, w.onLinkUpdate, w.kickHeldAll)
 		})
 	}
 	if sub := w.addrSubscribe; sub != nil {
@@ -97,7 +101,7 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.addrSt, func(ch chan<- netlink.AddrUpdate, done <-chan struct{}) error {
 				return sub(ch, done, netlink.AddrSubscribeOptions{ReceiveBufferSize: 1 << 20, ErrorCallback: w.addrSt.OnError})
-			}, w.onAddrUpdate)
+			}, w.onAddrUpdate, nil)
 		})
 	}
 	if sub := w.nexthopSubscribe; sub != nil {
@@ -105,7 +109,7 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.nexthopSt, func(ch chan<- nexthopUpdate, done <-chan struct{}) error {
 				return sub(ch, done, subscribeOpts{onErr: w.nexthopSt.OnError})
-			}, w.onNexthopUpdate)
+			}, w.onNexthopUpdate, nil)
 		})
 	}
 	wg.Wait()
@@ -136,10 +140,11 @@ func (w *RouteWatcher) pruneEveryInterval(quit <-chan struct{}) {
 }
 
 // followPrunes keeps one subscription open until quit is closed, handing
-// each event to onUpdate and asking for a prune of every table each time it
-// is subscribed. A subscription that ends is opened again after a wait that
-// grows with each failed attempt (netlinksub).
-func followPrunes[U any](w *RouteWatcher, quit <-chan struct{}, st *netlinksub.State, subscribe func(ch chan<- U, done <-chan struct{}) error, onUpdate func(U)) {
+// each event to onUpdate and asking for a prune of every table, and calling
+// onSubscribed when it is not nil, each time it is subscribed. A
+// subscription that ends is opened again after a wait that grows with each
+// failed attempt (netlinksub).
+func followPrunes[U any](w *RouteWatcher, quit <-chan struct{}, st *netlinksub.State, subscribe func(ch chan<- U, done <-chan struct{}) error, onUpdate func(U), onSubscribed func()) {
 	restored := false
 	for {
 		updates := make(chan U, 256)
@@ -151,6 +156,9 @@ func followPrunes[U any](w *RouteWatcher, quit <-chan struct{}, st *netlinksub.S
 				st.Restored()
 			}
 			w.kickPruneSettled(0)
+			if onSubscribed != nil {
+				onSubscribed()
+			}
 			ended := forwardUpdates(quit, updates, onUpdate)
 			close(stop)
 			go drain(updates)
@@ -188,24 +196,32 @@ func forwardUpdates[U any](quit <-chan struct{}, updates <-chan U, onUpdate func
 // onLinkUpdate prunes the tables with routes through a link that is
 // deleted, down, or without carrier: the kernel drops a link's IPv4 routes
 // when it is set down, and the static ones do not come back when it is set
-// up again; and it deletes the nexthop objects of a link that loses carrier,
-// with the routes that use them, without an RTM_DELNEXTHOP. A port leaving a
-// bridge also sends RTM_DELLINK (family AF_BRIDGE) and is not a deletion;
-// bridge port events of that family say nothing of the link's state.
+// up again; it deletes the nexthop objects of a link that loses carrier,
+// with the routes that use them, without an RTM_DELNEXTHOP; and it marks
+// the other routes through such a link down, which holds them back once a
+// settle delay has passed (heldBack), when the second prune runs. A link
+// that is up and has carrier has the tables with routes held back through
+// it read again (kickCarrierUp). A port leaving a bridge also sends
+// RTM_DELLINK (family AF_BRIDGE) and is not a deletion; bridge port events
+// of that family say nothing of the link's state.
 func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	if u.Family == unix.AF_BRIDGE {
 		return
 	}
+	ifindex := deletedLinkIndex(u)
 	switch u.Header.Type {
 	case unix.RTM_DELLINK:
+		w.forgetLink(ifindex)
 	case unix.RTM_NEWLINK:
 		if u.Flags&unix.IFF_UP != 0 && u.Flags&(unix.IFF_RUNNING|unix.IFF_LOWER_UP) != 0 {
+			w.kickCarrierUp(ifindex)
 			return
 		}
+		w.noteCarrierLost(ifindex)
 	default:
 		return
 	}
-	w.kickPruneSettled(deletedLinkIndex(u))
+	w.kickPruneSettled(ifindex)
 }
 
 // onAddrUpdate prunes every table when an IPv4 address is deleted: the
