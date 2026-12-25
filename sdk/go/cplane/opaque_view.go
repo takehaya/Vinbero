@@ -16,8 +16,9 @@ type OpaqueRouteKey struct {
 // operator-defined opaque BGP families across updates, in-place non-key
 // parameter replacements, withdrawals, and BGP snapshot replays.
 //
-// A BGP replay can come at any time, not only first: the host replays the
-// input to a running instance when its delivery queue overflowed. The
+// A BGP replay can come at any time, not only first: the host also replays
+// the input to a running instance, for example after its delivery queue
+// overflowed. The
 // replay's start empties the view, and its routes come back over the
 // following batches. Declare from Routes only while Replayed is true: a
 // plugin without an input policy whose declaration replaces a whole set
@@ -35,7 +36,7 @@ func NewOpaqueRouteView() *OpaqueRouteView {
 
 // Replayed reports whether the latest BGP snapshot replay has completed. It
 // is false before the first replay ends and from each later replay's start
-// marker to its end marker.
+// marker until a replay ends again.
 func (v *OpaqueRouteView) Replayed() bool { return v.replayed }
 
 // Apply processes one EventBatch and reports whether the view changed, a BGP

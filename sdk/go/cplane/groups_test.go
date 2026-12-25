@@ -256,6 +256,8 @@ func protowireAppendBytes(b []byte, field int, v []byte) []byte {
 // protobuf decoding of such a group fails.
 func TestApplyGroupsRefusesTextTheHostCannotRead(t *testing.T) {
 	vpnv4Key := string([]byte{0, 0, 0xfd, 0xe8, 0, 0, 0, 1, 10, 1, 0, 0, 24})
+	// RD 100:1: valid UTF-8, refused only for its leading NUL.
+	nulKey := string([]byte{0, 0, 0, 100, 0, 0, 0, 1, 10, 1, 0, 0, 24})
 	ipv6Key := string(append(netip.MustParseAddr("fd00::").AsSlice(), 64))
 	entry := cplane.HeadendEntry{TriggerPrefix: "10.1.0.0/24", Segments: []string{"fd00:2::1"}}
 	bad := func(edit func(*cplane.HeadendEntry)) []cplane.HeadendEntry {
@@ -266,6 +268,7 @@ func TestApplyGroupsRefusesTextTheHostCannotRead(t *testing.T) {
 	}
 	for name, g := range map[string]cplane.GroupReplace{
 		"vpnv4 route key":        {Key: vpnv4Key, Headends: []cplane.HeadendEntry{entry}},
+		"rd 100:1 route key":     {Key: nulKey, Headends: []cplane.HeadendEntry{entry}},
 		"ipv6_unicast route key": {Key: ipv6Key, Headends: []cplane.HeadendEntry{entry}},
 		"context":                {Key: "c", Context: "\xff", Headends: []cplane.HeadendEntry{entry}},
 		"trigger prefix":         {Key: "t", Headends: bad(func(e *cplane.HeadendEntry) { e.TriggerPrefix = "10.1.0.0/2\xc0" })},
