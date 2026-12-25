@@ -561,6 +561,38 @@ func TestController_OwedAgreedVersionFollowsNegotiation(t *testing.T) {
 	}
 }
 
+// A registration without the headend capability has its headend set refused
+// at begin, which no retry changes, so Tick does not repeat it.
+func TestController_RefusedHeadendBeginIsNotRetried(t *testing.T) {
+	host := &refusingKindHost{fakeHost: newFakeHost(), refuse: cplane.HeadendV4}
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	ctrl.Tick(1)
+	ctrl.Tick(2)
+	if host.begins != 1 {
+		t.Fatalf("opened %d headend declarations, want the one refused", host.begins)
+	}
+}
+
+// refusingKindHost refuses to open declarations of one kind, as the host does
+// for a capability the registration did not grant.
+type refusingKindHost struct {
+	*fakeHost
+	refuse cplane.Kind
+	begins int
+}
+
+func (h *refusingKindHost) Begin(kind cplane.Kind) uint64 {
+	if kind == h.refuse {
+		h.begins++
+		return 0
+	}
+	return h.fakeHost.Begin(kind)
+}
+
 // The local SID is declared again at each Tick until its allocation event
 // arrives, so a declaration refused after configure, or an event the host
 // could not queue, is repeated.

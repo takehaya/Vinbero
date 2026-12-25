@@ -718,7 +718,9 @@ func (c *Controller) applyHeadends(byPrefix map[string]evaluatedRoute) {
 		entries = append(entries, byPrefix[k].entry)
 	}
 	if err := c.client.ApplyHeadendV4(entries); err != nil {
-		c.headendOwed = true
+		// A refused begin is a registration without the headend
+		// capability, which no retry changes.
+		c.headendOwed = !errors.Is(err, cplane.ErrBeginRefused)
 		c.failed(declHeadend, "opaque-session headend_v4: "+err.Error())
 		return
 	}
