@@ -108,7 +108,7 @@ BD 100にリモートPEを追加します。BUM trafficが発生すると、こ�
 - `segments` は 1 個以上の IPv6 アドレスです。BUM のコピーはこの segment で encap します。`segments` と `src_addr` は、他の node から届く IPv6 のユニキャストアドレスに限ります。
 - `mode` は H.Encaps.L2 (省略時)、H.Encaps.L2.Red、または headend_l2 の plugin の slot (16-31) です。slot を指定すると、この peer への unicast は plugin を通ります。slot に plugin が登録されているかは検査しないので、登録するまで、この peer への unicast は捨てられます。BUM のコピーは H.Encaps.L2 で encap します。
 
-`FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その entry を削除するまで、End.DT2 で受けたその MAC 宛てのフレームはその ifindex への redirect になって捨てられます。ローカルの port から入るユニキャストフレームも、xdp mode で devmap を持つ BD では同じく捨てられます。tc mode の BD と devmap を持たない BD では bridge に渡し、その先は bridge の転送に従います。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。
+`FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その entry を削除するまで、End.DT2 で受けたその MAC 宛てのフレームはその ifindex への redirect になって捨てられます。ローカルの port から入るユニキャストフレームも、xdp mode で devmap を持つ BD では同じく捨てられます。tc mode の BD と devmap を持たない BD では bridge に渡し、その先は bridge の転送に従います。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。静的な entry の interface が削除されると、vinberod はその entry を消し (link watcher が削除の通知で、または次の sweep で。sweep は watch の購読中に 1 分ごとに動きます)、BD、MAC、ifindex を付けて `Removed a static FDB entry of a deleted interface` を log に出します。学習がその MAC を存在する port で取れるようにするためです。対象は `FdbCreate` が書いた entry です。XDP plugin が `fdb_map` に書いたものなど持ち主の記録の無いローカルの静的な entry も、watcher が FDB を走査するときに消します。走査するのは起動後に 1 回と、その後はその走査で見つけた entry か、それ以降に `FdbCreate` が書いた entry の interface が削除されたときだけです。EVPN と control-plane plugin の entry はそれぞれの持ち主が消します。同じ名前で作り直した interface は別の ifindex を持つので、entry を作り直してください。
 
 ## Linux bridgeとの関係
 

@@ -207,6 +207,13 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// staticFdbOifs holds at least every oif a local static FDB entry of
+	// the RPC names, and those of unowned entries the last walk saw
+	// (fdb_static_oif.go); nil until DeleteStaticFdbWhere has walked the
+	// FDB. staticFdbNotes counts the
+	// entries noted in it since. Guarded by controlLifecycle.
+	staticFdbOifs  map[uint32]struct{}
+	staticFdbNotes uint64
 
 	// sidLifecycle serializes the read-modify-write sequences that bind a
 	// SID entry to its aux index: the owner check, the exact-entry read,

@@ -147,6 +147,7 @@ func (m *MapOperations) CreateFdbOwned(bdID uint16, mac net.HardwareAddr, entry 
 		value.IsStatic = 1
 		value.LastSeen = 0
 	}
+	m.noteStaticFdbOifLocked(&value, owner)
 	return putControlEntry(m.objs.FdbMap, m.fdbOwners, buildFdbKey(bdID, mac), &value, owner, false)
 }
 func (m *MapOperations) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner OwnerTag) error {
