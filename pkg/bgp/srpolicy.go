@@ -107,13 +107,20 @@ func ForHeadend(rts []netip.Addr, id netip.Addr) bool {
 	return len(rts) == 0 || slices.Contains(rts, id)
 }
 
+// MaxSRPolicyRouteTargets bounds the route targets of an advertised SR
+// Policy, as for other routes, so the UPDATE fits a BGP message.
+const MaxSRPolicyRouteTargets = 128
+
 // ParseSRPolicyRouteTargets parses the route targets of an SR Policy to
 // advertise: each is a headend's BGP Identifier, a non-zero IPv4 address
-// (RFC 9830 Section 4.2.2). The result is sorted and without duplicates, or
-// nil when there are none.
+// (RFC 9830 Section 4.2.2), and there are at most MaxSRPolicyRouteTargets.
+// The result is sorted and without duplicates, or nil when there are none.
 func ParseSRPolicyRouteTargets(in []string) ([]netip.Addr, error) {
 	if len(in) == 0 {
 		return nil, nil
+	}
+	if len(in) > MaxSRPolicyRouteTargets {
+		return nil, fmt.Errorf("%d route targets, at most %d", len(in), MaxSRPolicyRouteTargets)
 	}
 	out := make([]netip.Addr, 0, len(in))
 	for _, s := range in {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 
 	"connectrpc.com/connect"
@@ -114,7 +115,7 @@ func (s *SrPolicyServer) Restore(ctx context.Context, policies []netresource.Man
 			errs = append(errs, fmt.Errorf("restore sr-policy %s: %w", srPolicyTrigger(rec.Color, rec.Endpoint), err))
 			continue
 		}
-		if err := s.ctrl.ApplyLocalSRPolicyCapped(p, s.maxPolicies); err != nil {
+		if err := s.ctrl.ApplyLocalSRPolicyCapped(localCandidate(p), s.maxPolicies); err != nil {
 			s.appendUnrestored(rec)
 			errs = append(errs, fmt.Errorf("restore sr-policy %s: %w", srPolicyTrigger(rec.Color, rec.Endpoint), err))
 			continue
@@ -169,7 +170,7 @@ func (s *SrPolicyServer) upsertOne(ctx context.Context, def *v1.SrPolicyDef) err
 		return fmt.Errorf("SR Policy %s (dist=0) is already advertised by BgpRouteService", srPolicyTrigger(p.Color, p.Endpoint.String()))
 	}
 
-	if err := s.ctrl.ApplyLocalSRPolicyCapped(p, s.maxPolicies); err != nil {
+	if err := s.ctrl.ApplyLocalSRPolicyCapped(localCandidate(p), s.maxPolicies); err != nil {
 		return fmt.Errorf("SR Policy limit reached (sr_policy_max_policies=%d)", s.maxPolicies)
 	}
 	s.mu.Lock()
@@ -179,9 +180,12 @@ func (s *SrPolicyServer) upsertOne(ctx context.Context, def *v1.SrPolicyDef) err
 	rec := managedSrPolicyFromPolicy(p, def.GetPreference(), def.GetAdvertise())
 	advErr := s.syncAdvertise(ctx, def.GetAdvertise(), p)
 	if advErr != nil {
+		// The advertisement in BGP is still the earlier one, if any: record
+		// its route targets, so a restart advertises what was advertised.
 		rec.Advertise = hadPrev && prev.Advertise
-		if !rec.Advertise {
-			rec.RouteTargets = nil
+		rec.RouteTargets = nil
+		if rec.Advertise {
+			rec.RouteTargets = slices.Clone(prev.RouteTargets)
 		}
 	}
 	s.mu.Lock()
@@ -210,7 +214,7 @@ func (s *SrPolicyServer) upsertOne(ctx context.Context, def *v1.SrPolicyDef) err
 
 func (s *SrPolicyServer) rollbackLocalSRPolicyLocked(ctx context.Context, applied bgp.SRPolicy, advertised bool, prev netresource.ManagedSrPolicy, hadPrev bool) error {
 	if !hadPrev {
-		s.ctrl.ApplyLocalSRPolicy(applied, true)
+		s.ctrl.ApplyLocalSRPolicy(localCandidate(applied), true)
 		if advertised && s.advertiser != nil {
 			if err := s.advertiser.WithdrawPolicy(ctx, srPolicyAdvertiseKey(applied)); err != nil {
 				return fmt.Errorf("rollback SR Policy withdraw: %w", err)
@@ -222,7 +226,7 @@ func (s *SrPolicyServer) rollbackLocalSRPolicyLocked(ctx context.Context, applie
 	if err != nil {
 		return fmt.Errorf("rollback SR Policy restore previous: %w", err)
 	}
-	s.ctrl.ApplyLocalSRPolicy(prevPolicy, false)
+	s.ctrl.ApplyLocalSRPolicy(localCandidate(prevPolicy), false)
 	if err := s.syncAdvertise(ctx, prev.Advertise, prevPolicy); err != nil {
 		return fmt.Errorf("rollback SR Policy advertise: %w", err)
 	}
@@ -467,6 +471,18 @@ func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, err
 		return bgp.SRPolicy{}, err
 	}
 	return withSRPolicyRouteTargets(p, rec.RouteTargets, rec.Advertise)
+}
+
+// localCandidate is local policy p as the SR Policy table holds it. Route
+// targets describe only the advertisement, so the local candidate carries
+// none.
+func localCandidate(p bgp.SRPolicy) bgp.SRPolicy {
+	if len(p.Candidates) == 0 || p.Candidates[0].RouteTargets == nil {
+		return p
+	}
+	p.Candidates = slices.Clone(p.Candidates)
+	p.Candidates[0].RouteTargets = nil
+	return p
 }
 
 // withSRPolicyRouteTargets sets the route targets of local policy p's

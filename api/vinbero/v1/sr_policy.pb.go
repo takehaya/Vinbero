@@ -318,8 +318,8 @@ type SrPolicyCandidate struct {
 	Segments          []string               `protobuf:"bytes,4,rep,name=segments,proto3" json:"segments,omitempty"`
 	Active            bool                   `protobuf:"varint,5,opt,name=active,proto3" json:"active,omitempty"`                                                    // True for the path whose transport is written in sr_policy_map.
 	SegmentMeta       []*SrPolicySegmentMeta `protobuf:"bytes,6,rep,name=segment_meta,json=segmentMeta,proto3" json:"segment_meta,omitempty"`                        // Optional per-segment SRv6 behavior & structure metadata.
-	RouteTargets      []string               `protobuf:"bytes,7,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`                     // BGP Identifiers of the headends the path is for (IPv4-address Route Targets; for a local path, those it is advertised with).
-	NotForThisHeadend bool                   `protobuf:"varint,8,opt,name=not_for_this_headend,json=notForThisHeadend,proto3" json:"not_for_this_headend,omitempty"` // A received path whose route_targets name other headends only (RFC 9830 Section 4.2.2): kept, never active.
+	RouteTargets      []string               `protobuf:"bytes,7,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`                     // Received path: the BGP Identifiers its IPv4-address Route Targets name. Empty for a local path.
+	NotForThisHeadend bool                   `protobuf:"varint,8,opt,name=not_for_this_headend,json=notForThisHeadend,proto3" json:"not_for_this_headend,omitempty"` // Received path with Route Targets none of which is this node's BGP Identifier (RFC 9830 Section 4.2.2): kept, never active.
 }
 
 func (x *SrPolicyCandidate) Reset() {

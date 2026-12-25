@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -75,13 +76,18 @@ func TestBgpRoute_AdvertiseSrPolicy_RouteTargetsPersistAndRestore(t *testing.T) 
 }
 
 func TestBgpRoute_AdvertiseSrPolicy_RejectsBadRouteTarget(t *testing.T) {
-	for _, rt := range []string{"2001:db8::9", "0.0.0.0", "65000:1", "::ffff:192.0.2.1"} {
+	tooMany := make([]string, bgp.MaxSRPolicyRouteTargets+1)
+	for i := range tooMany {
+		tooMany[i] = netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}).String()
+	}
+	for _, rts := range [][]string{{"2001:db8::9"}, {"0.0.0.0"}, {"65000:1"}, {"::ffff:192.0.2.1"}, tooMany} {
+		rt := rts[0]
 		fp := &fakeSRPolicyAdv{}
 		s := NewBgpRouteServer(nil, fp, nil, nil, nil, nil)
 		resp, err := s.BgpAdvertiseSrPolicy(context.Background(), connect.NewRequest(&v1.BgpAdvertiseSrPolicyRequest{
 			Policies: []*v1.BgpSrPolicy{{
 				Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:200:0:1::"},
-				NextHop: "2001:db8::1", RouteTargets: []string{rt},
+				NextHop: "2001:db8::1", RouteTargets: rts,
 			}},
 		}))
 		if err != nil {
@@ -154,5 +160,43 @@ func TestSrPolicyServer_ListShowsCandidateForAnotherHeadend(t *testing.T) {
 	c := resp.Msg.Entries[0].Candidates[0]
 	if !slices.Equal(c.RouteTargets, []string{"192.0.2.11"}) || !c.NotForThisHeadend || c.Active {
 		t.Errorf("candidate = %+v, want route targets [192.0.2.11], not for this headend, not active", c)
+	}
+}
+
+// When an update cannot change the advertisement, BGP keeps the earlier
+// one, and the stored record keeps its route targets, so a restart
+// advertises what was advertised. The table's local candidate carries no
+// route targets: they describe only the advertisement.
+func TestSrPolicyServer_FailedAdvertiseKeepsStoredRouteTargets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &fakeSRPolicyCtrl{}
+	adv := &fakeSRPolicyAdv{}
+	s := NewSrPolicyServer(ctrl, adv, "2001:db8:ff::1", 0)
+	s.SetStore(res)
+	def := &v1.SrPolicyDef{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}, Advertise: true, RouteTargets: []string{"192.0.2.12"}}
+	if resp, err := s.SrPolicyCreate(context.Background(), connect.NewRequest(&v1.SrPolicyCreateRequest{Policies: []*v1.SrPolicyDef{def}})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("SrPolicyCreate: err=%v opErrs=%v", err, resp.Msg.Errors)
+	}
+	if rts := ctrl.applied[0].p.Candidates[0].RouteTargets; rts != nil {
+		t.Errorf("table candidate route targets = %v, want none", rts)
+	}
+
+	adv.err = errors.New("gobgp refused")
+	for _, upd := range []*v1.SrPolicyDef{
+		{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}},
+		{Color: 100, Endpoint: "2001:db8::2", Segments: []string{"fd00:2::1"}, Advertise: true, RouteTargets: []string{"192.0.2.13"}},
+	} {
+		resp, err := s.SrPolicyUpdate(context.Background(), connect.NewRequest(&v1.SrPolicyUpdateRequest{Policies: []*v1.SrPolicyDef{upd}}))
+		if err != nil || len(resp.Msg.Errors) != 1 {
+			t.Fatalf("SrPolicyUpdate advertise=%v: err=%v opErrs=%v, want one error", upd.Advertise, err, resp.Msg.Errors)
+		}
+		saved := res.RuntimeSrPolicies()
+		if len(saved) != 1 || !saved[0].Advertise || !slices.Equal(saved[0].RouteTargets, []string{"192.0.2.12"}) {
+			t.Errorf("after failed update advertise=%v: saved %+v, want advertised with route targets [192.0.2.12]", upd.Advertise, saved)
+		}
 	}
 }
