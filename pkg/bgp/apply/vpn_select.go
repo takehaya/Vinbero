@@ -29,9 +29,12 @@ func selectVPNPath(vr *bgp.VPNRoute, importAllowed bool) (*vpnPath, vpnDiagnosti
 	if !importAllowed {
 		return nil, vpnImportDenied
 	}
-	// Decode already removes unusable SID information. A replacement without
-	// a service SID must also remove any previously accepted version of the path.
-	if vr.SRv6SID == "" {
+	// Decode removes SID information whose structure is invalid, but not a
+	// SID whose address no remote PE can be reached at (::, ::1, link-local,
+	// multicast, IPv4-mapped). Either is a path without a valid SID, which
+	// RFC 9252 Sec. 7 makes ineligible, and a replacement without one must
+	// also remove any previously accepted version of the path.
+	if !isUsableSRv6SID(vr.SRv6SID) {
 		return nil, vpnSIDMissing
 	}
 	path := &vpnPath{
