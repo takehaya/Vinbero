@@ -287,7 +287,7 @@ func TestListTableRoutesNoEncap(t *testing.T) {
 	})
 }
 
-// nextHopStrings are the parts of routes decodeRoute decodes.
+// nextHopStrings are the parts of routes DecodeRoute decodes.
 func nextHopStrings(routes []netlink.Route) []string {
 	out := make([]string, 0, len(routes))
 	for _, r := range routes {
