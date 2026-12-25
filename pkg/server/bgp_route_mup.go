@@ -224,7 +224,7 @@ func (s *BgpRouteServer) advertiseOneMup(ctx context.Context, r *v1.BgpMupRoute)
 		}
 		return err
 	}
-	s.mupFollowing.set(key, mr.RTsFromBinding, mr)
+	s.recordAdvertisedMupLocked(key, mr)
 	return nil
 }
 
@@ -282,5 +282,6 @@ func (s *BgpRouteServer) withdrawOneMup(ctx context.Context, r *v1.BgpMupRoute) 
 		return err
 	}
 	s.mupFollowing.remove(key)
+	s.mupSIDs.remove(key)
 	return nil
 }

@@ -311,6 +311,7 @@ API から登録した以下の BGP 制御状態は、`pin_maps` の有無にか
 - 以前の版は、`teid_len` より後ろのビットだけが違う 2 つの T2ST も別の記録にしていました。今は 1 つの経路なので (`teid_len` より後ろのビットは 0 にします)、起動時の復元は上の T1ST の記録と同じく扱います。ファイルで後にあり戻せる方を戻し、その前の記録を log に出して消します
 - MUP 経路の記録は、route target が要求で指定されたもの (`route_targets_from: request`、`route_targets` に保存) か、VRF binding から取るもの (`route_targets_from: binding`、`route_targets` は空) かを持ちます。binding から取る経路は、起動時にそのときの binding から route target を求めます。以前の版の記録はこれを持たず、binding から取った route target も `route_targets` に保存しています。起動時の復元は、その `route_targets` が binding のそのときの export RT と同じなら binding から取るものとし、違えば指定されたものとして、`state.json` をこの形で書き直します。指定した route target がたまたま binding のものと同じだった経路は、以後 binding に追従します。固定したいときは、route target を指定して `mup update` (または `bgp advertise-mup`) で送り直してください。この版が書く MUP 経路の記録はすべて `route_targets_from` を持ちます。以前の版が知らないキーなので、以前の版はこの版が書いた `state.json` で起動しません
 - `next_hop` を指定しない `mup create` の経路は `bgp.global.next_hop` で広報し、その記録には next hop を保存しません。そのため、`bgp.global.next_hop` を変えて再起動すると新しい next hop で広報します (`mup list` は広報している next hop を表示します)。`mup list` の出力をそのまま `mup update` に送ると、表示された next hop で固定します。以前の版の記録はその next hop を保存しているので、そのまま使います。`bgp.global.next_hop` に追従させるには、`next_hop` を指定せずに `mup update` で送り直してください
+- ISD は SID Structure を、DSD は End.DT* の behavior を、SID を覆う SID function から取ります ([広報の wire format](srv6_bgp.md#広報の-wire-format))。`pin_maps: false` では `sid create` で作った SID function は再起動で消えるので、復元した経路は SID function を作り直すまで locator 由来の構造 (DSD は address の family の End.DT4 / End.DT6) で出ます。SID function を作り直すと、その function から導いた値で経路を広報し直します
 
 ### 1 つの host で複数の vinberod
 

@@ -843,6 +843,9 @@ func run(cliCtx *cli.Context) error {
 	srv := server.NewServer(cfg, vin.GetMapOperations(), vin.GetResourceManager(), vin.GetFDBWatcher(), locatorMgr, vrfBgpMgr, bc.advertiser, bc.srPolicyAdv, bc.evpnAdv, bc.mupAdv, bc.applier, bc.vrfExp, bc.evpnCoord, bc.evpnES, evpnReplay, vpnReplay, lg)
 	srv.SetNeighWatcher(vin.GetNeighWatcher())
 	srv.SetDeviceAttacher(vin)
+	// The local MUP routes take attributes from the SID function covering
+	// their SID, which the end of a hold over a longer prefix can change.
+	vin.SetSidHoldsEndedHook(func(prefixes []string) { srv.FollowSidFunctionPrefixes(ctx, prefixes...) })
 	srv.SetL2Circuits(vin.L2Circuits())
 	srv.SetRuntimeStores(locatorStateStore{res: vin.GetResourceManager(), configNames: configLocators},
 		vin.EthernetSegments(), vrfPolicyStore(vin.GetResourceManager(), cfg.VRFs))

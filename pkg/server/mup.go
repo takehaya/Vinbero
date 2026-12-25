@@ -70,6 +70,7 @@ type MupServer struct {
 	store         MupRouteStore
 	routes        map[mupLocalKey]bgp.MUPRoute
 	following     mupFollowIndex[struct{}] // routes whose RTs follow their binding
+	sidRoutes     mupSIDIndex[struct{}]    // ISDs and DSDs by SID (FollowSidFunctions)
 	unrestored    []netresource.ManagedMupRoute
 	conflictCheck func(mupLocalKey) bool
 }
@@ -84,6 +85,7 @@ func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32
 		locators:    locators,
 		routes:      make(map[mupLocalKey]bgp.MUPRoute),
 		following:   make(mupFollowIndex[struct{}]),
+		sidRoutes:   newMupSIDIndex[struct{}](),
 	}
 }
 
@@ -337,15 +339,17 @@ func (s *MupServer) upsert(ctx context.Context, routes []*v1.BgpMupRoute) []*v1.
 	return errs
 }
 
+// upsertOne derives the route under opMu, so a binding change
+// (FollowBindingRouteTargets) or a SID function change (FollowSidFunctions)
+// either comes before and is read here, or comes after and finds the route to
+// follow it.
 func (s *MupServer) upsertOne(ctx context.Context, r *v1.BgpMupRoute) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	mr, err := s.prepareMUPRoute(r)
 	if err != nil {
 		return err
 	}
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	// Under opMu, so a binding change either comes before and is read here,
-	// or comes after and finds the route to follow it.
 	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
 
 	key := mupKeyFor(mr)

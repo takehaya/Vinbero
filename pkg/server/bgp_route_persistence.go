@@ -471,13 +471,19 @@ func (s *BgpRouteServer) restoreOneMup(ctx context.Context, r netresource.Manage
 	}
 	key := mupKeyFor(mr)
 	persistRecordRestored(s.persist, s.persist.mup, key, managedMupFromRoute(mr))
-	s.mupFollowing.set(key, mr.RTsFromBinding, mr)
+	s.recordAdvertisedMupLocked(key, mr)
 	return nil
 }
 
 // mupRouteFromRecord rebuilds the route a saved BgpAdvertiseMup record
 // advertises.
 func (s *BgpRouteServer) mupRouteFromRecord(rec netresource.ManagedMupRoute) (bgp.MUPRoute, error) {
+	return s.mupRouteFromRecordWith(rec, s.layout)
+}
+
+// mupRouteFromRecordWith is mupRouteFromRecord deriving the SID attributes
+// with layout.
+func (s *BgpRouteServer) mupRouteFromRecordWith(rec netresource.ManagedMupRoute, layout mupSIDLayout) (bgp.MUPRoute, error) {
 	mr, err := parseManagedMUPRoute(rec)
 	if err != nil {
 		return bgp.MUPRoute{}, err
@@ -485,7 +491,7 @@ func (s *BgpRouteServer) mupRouteFromRecord(rec netresource.ManagedMupRoute) (bg
 	mr = adoptLegacyMupRouteTargets(rec, mr, s.vrfBindings)
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
-	return fillMUPSIDAttrs(mr, s.locators, s.layout), nil
+	return fillMUPSIDAttrs(mr, s.locators, layout), nil
 }
 
 func (s *BgpRouteServer) restoreEVPN(ctx context.Context, saved *netresource.ManagedBgpRoutes) []error {
@@ -818,7 +824,7 @@ func (s *BgpRouteServer) rollbackBgpMup(ctx context.Context, cur bgp.MUPRoute, p
 			}
 			// The route targets of a route that follows its binding are
 			// read again here, so record what went out.
-			s.mupFollowing.set(mupKeyFor(mr), mr.RTsFromBinding, mr)
+			s.recordAdvertisedMupLocked(mupKeyFor(mr), mr)
 			return nil
 		}
 	}

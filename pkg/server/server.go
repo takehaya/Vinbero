@@ -441,6 +441,7 @@ func (s *Server) Setup() {
 	if s.onClaimedSID != nil {
 		sidFunctionServer.SetOnClaimedSID(s.onClaimedSID)
 	}
+	sidFunctionServer.SetSidFunctionFollowers(s)
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()
 		// Under the VRF servers' lock, so the check sees no AC or policy

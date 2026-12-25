@@ -178,12 +178,14 @@ func (s *MupServer) FollowBindingRouteTargets(ctx context.Context, rd string) {
 func (s *MupServer) setRouteLocked(key mupLocalKey, mr bgp.MUPRoute) {
 	s.routes[key] = mr
 	s.following.set(key, mr.RTsFromBinding, struct{}{})
+	s.sidRoutes.set(key, mr, struct{}{})
 }
 
 // deleteRouteLocked drops the route of key. Caller holds s.mu.
 func (s *MupServer) deleteRouteLocked(key mupLocalKey) {
 	delete(s.routes, key)
 	s.following.remove(key)
+	s.sidRoutes.remove(key)
 }
 
 // FollowBindingRouteTargets re-advertises the MUP routes BgpAdvertiseMup

@@ -14,10 +14,9 @@ import (
 // argument for any End.DT*. Without such a function it names no behavior,
 // so the encoder signals End.DT4 / End.DT6 by the address family.
 func TestMupServer_DSDBehaviorFromSidFunction(t *testing.T) {
-	// Built by hand: the API needs the VRF device of an End.DT* to exist.
 	dt := func(a v1.Srv6LocalAction) *fakeSidFunctions {
 		return &fakeSidFunctions{entries: map[netip.Prefix]bpf.SidFunctionEntry{
-			netip.MustParsePrefix("fd00:a:0:200::/64"): {Action: uint8(a), AuxIndex: 1},
+			netip.MustParsePrefix("fd00:a:0:200::/64"): dtEntry(a),
 		}}
 	}
 	noArg := mupGWLocatorLayout
@@ -49,4 +48,10 @@ func TestMupServer_DSDBehaviorFromSidFunction(t *testing.T) {
 			}
 		})
 	}
+}
+
+// dtEntry is an End.DT* entry built by hand: the API needs the VRF device of
+// an End.DT* to exist.
+func dtEntry(a v1.Srv6LocalAction) bpf.SidFunctionEntry {
+	return bpf.SidFunctionEntry{Action: uint8(a), AuxIndex: 1}
 }
