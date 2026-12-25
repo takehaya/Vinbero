@@ -35,7 +35,7 @@ func ListTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 }
 
 // ListTableRoutesNoEncap lists the routes of one routing table as
-// ListTableRoutes does, but decodes them here (decodeRoute) and not with
+// ListTableRoutes does, but decodes them here (DecodeRoute) and not with
 // the netlink library: only what says where a route sends a packet, not its
 // encapsulation. The library fails a whole listing on one route it cannot
 // decode, such as a seg6 encapsulation that carries an HMAC TLV, and a table
@@ -66,7 +66,7 @@ func ListTableRoutesNoEncap(family int, table uint32) ([]netlink.Route, error) {
 	}
 	var routes []netlink.Route
 	for _, m := range msgs {
-		r, ok, derr := decodeRoute(m)
+		r, ok, derr := DecodeRoute(m)
 		if derr != nil {
 			return nil, derr
 		}
@@ -100,7 +100,7 @@ func FIBMatchNoEncap(dst net.IP) ([]netlink.Route, error) {
 	}
 	var routes []netlink.Route
 	for _, m := range msgs {
-		r, ok, err := decodeRoute(m)
+		r, ok, err := DecodeRoute(m)
 		if err != nil {
 			return nil, err
 		}
@@ -111,14 +111,18 @@ func FIBMatchNoEncap(dst net.IP) ([]netlink.Route, error) {
 	return routes, nil
 }
 
-// decodeRoute decodes a route message: family, table, type, protocol,
+// DecodeRoute decodes a route message: family, table, type, protocol,
 // scope, TOS, flags, destination (the zero prefix of its length when there
 // is none, as the library has it), preferred source, device, input device,
 // gateway or via, metric, and each multipath member's device, gateway or
-// via, weight and flags. Everything else, an encapsulation included, is passed over. It
-// reports false for a message of another family than IPv4 and IPv6, and an
-// error for one that is not a well-formed route message.
-func decodeRoute(m []byte) (netlink.Route, bool, error) {
+// via, weight and flags. Everything else, an encapsulation included, is
+// passed over, so a route the netlink library cannot decode, such as a seg6
+// encapsulation that carries an HMAC TLV, decodes here. It reports false
+// for a message of another family than IPv4 and IPv6, and an error for one
+// that is not a well-formed route message. The addresses of the route are
+// slices of m, except the destination of a route without RTA_DST, which is
+// net.IPv4zero or net.IPv6zero and not to be written to.
+func DecodeRoute(m []byte) (netlink.Route, bool, error) {
 	if len(m) < unix.SizeofRtMsg {
 		return netlink.Route{}, false, fmt.Errorf("route message of %d bytes", len(m))
 	}
@@ -126,19 +130,16 @@ func decodeRoute(m []byte) (netlink.Route, bool, error) {
 	if msg.Family != unix.AF_INET && msg.Family != unix.AF_INET6 {
 		return netlink.Route{}, false, nil
 	}
-	attrs, err := nl.ParseRouteAttr(m[msg.Len():])
-	if err != nil {
-		return netlink.Route{}, false, err
-	}
 	r := netlink.Route{
 		Family: int(msg.Family), Table: int(msg.Table), Type: int(msg.Type),
 		Protocol: netlink.RouteProtocol(msg.Protocol), Scope: netlink.Scope(msg.Scope),
 		Tos: int(msg.Tos), Flags: int(msg.Flags),
 	}
-	for _, a := range attrs {
-		if err := decodeRouteAttr(&r, msg, a.Attr.Type, a.Value); err != nil {
-			return netlink.Route{}, false, err
-		}
+	err := eachAttr(m[msg.Len():], func(typ uint16, v []byte) error {
+		return decodeRouteAttr(&r, msg, typ, v)
+	})
+	if err != nil {
+		return netlink.Route{}, false, err
 	}
 	if r.Dst == nil {
 		zero, bits := net.IPv6zero, 8*net.IPv6len
@@ -150,8 +151,31 @@ func decodeRoute(m []byte) (netlink.Route, bool, error) {
 	return r, true, nil
 }
 
+// eachAttr calls fn with the type and value of each route attribute in b,
+// as nl.ParseRouteAttr reads them but without collecting them in a slice,
+// and stops at the first error fn returns. Like nl.ParseRouteAttr, it
+// checks the length of every attribute first, so an attribute whose length
+// does not fit in b is unix.EINVAL whatever fn would have returned.
+func eachAttr(b []byte, fn func(typ uint16, v []byte) error) error {
+	for rest := b; len(rest) >= unix.SizeofRtAttr; {
+		n := int(nl.NativeEndian().Uint16(rest[0:2]))
+		if n < unix.SizeofRtAttr || n > len(rest) {
+			return unix.EINVAL
+		}
+		rest = rest[min(rtaAlign(n), len(rest)):]
+	}
+	for len(b) >= unix.SizeofRtAttr {
+		n := int(nl.NativeEndian().Uint16(b[0:2]))
+		if err := fn(nl.NativeEndian().Uint16(b[2:4]), b[unix.SizeofRtAttr:n]); err != nil {
+			return err
+		}
+		b = b[min(rtaAlign(n), len(b)):]
+	}
+	return nil
+}
+
 // decodeRouteAttr sets the field of r that the attribute typ holds, for the
-// attributes decodeRoute reads.
+// attributes DecodeRoute reads.
 func decodeRouteAttr(r *netlink.Route, msg *nl.RtMsg, typ uint16, v []byte) error {
 	switch typ {
 	case unix.RTA_DST:
@@ -191,9 +215,17 @@ func decodeRouteAttr(r *netlink.Route, msg *nl.RtMsg, typ uint16, v []byte) erro
 	return nil
 }
 
-// decodeMultipath decodes the members of an RTA_MULTIPATH attribute.
+// decodeMultipath decodes the members of an RTA_MULTIPATH attribute. The
+// members share one array, and so do their vias, so a route takes the same
+// few allocations whatever its number of next hops.
 func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
-	var hops []*netlink.NexthopInfo
+	count, viaCount := countNexthops(v)
+	infos := make([]netlink.NexthopInfo, count)
+	hops := make([]*netlink.NexthopInfo, 0, count)
+	var vias []netlink.Via
+	if viaCount > 0 {
+		vias = make([]netlink.Via, 0, viaCount)
+	}
 	for len(v) > 0 {
 		if len(v) < unix.SizeofRtNexthop {
 			return nil, errors.New("RTA_MULTIPATH: short next hop")
@@ -203,27 +235,51 @@ func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
 		if n < unix.SizeofRtNexthop || n > len(v) {
 			return nil, fmt.Errorf("RTA_MULTIPATH: next hop of length %d in %d bytes", n, len(v))
 		}
-		attrs, err := nl.ParseRouteAttr(v[unix.SizeofRtNexthop:n])
+		i := len(hops)
+		info := &infos[i]
+		*info = netlink.NexthopInfo{LinkIndex: int(nh.RtNexthop.Ifindex), Hops: int(nh.RtNexthop.Hops), Flags: int(nh.RtNexthop.Flags)}
+		err := eachAttr(v[unix.SizeofRtNexthop:n], func(typ uint16, a []byte) error {
+			switch typ {
+			case unix.RTA_GATEWAY:
+				info.Gw = net.IP(a)
+			case unix.RTA_VIA:
+				vias = append(vias, netlink.Via{}) // within the count: no move
+				via := &vias[len(vias)-1]
+				info.Via = via
+				return via.Decode(a)
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		info := &netlink.NexthopInfo{LinkIndex: int(nh.RtNexthop.Ifindex), Hops: int(nh.RtNexthop.Hops), Flags: int(nh.RtNexthop.Flags)}
-		for _, a := range attrs {
-			switch a.Attr.Type {
-			case unix.RTA_GATEWAY:
-				info.Gw = net.IP(a.Value)
-			case unix.RTA_VIA:
-				via := &netlink.Via{}
-				if err := via.Decode(a.Value); err != nil {
-					return nil, err
-				}
-				info.Via = via
-			}
-		}
 		hops = append(hops, info)
-		v = v[min(nlmsgAlign(n), len(v)):]
+		v = v[min(rtaAlign(n), len(v)):]
 	}
 	return hops, nil
 }
 
-func nlmsgAlign(n int) int { return (n + unix.NLMSG_ALIGNTO - 1) &^ (unix.NLMSG_ALIGNTO - 1) }
+// countNexthops counts the members of an RTA_MULTIPATH attribute, and
+// those with a via, up to the first member whose length does not fit,
+// which decodeMultipath reports.
+func countNexthops(v []byte) (members, vias int) {
+	for len(v) >= unix.SizeofRtNexthop {
+		n := int(nl.DeserializeRtNexthop(v).RtNexthop.Len)
+		if n < unix.SizeofRtNexthop || n > len(v) {
+			break
+		}
+		members++
+		_ = eachAttr(v[unix.SizeofRtNexthop:n], func(typ uint16, _ []byte) error {
+			if typ == unix.RTA_VIA {
+				vias++
+			}
+			return nil
+		})
+		v = v[min(rtaAlign(n), len(v)):]
+	}
+	return members, vias
+}
+
+// rtaAlign rounds n up to the alignment of a route attribute, which is
+// also that of a multipath member (RTA_ALIGN, RTNH_ALIGN).
+func rtaAlign(n int) int { return (n + unix.RTA_ALIGNTO - 1) &^ (unix.RTA_ALIGNTO - 1) }
