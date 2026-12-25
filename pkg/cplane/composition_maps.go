@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -390,22 +391,62 @@ func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.
 	return want, macWant, nil
 }
 
-// deletePeerMacs removes the owner's FDB entries that point at the peer pk,
-// which is about to go: the ones the declaration keeps are written again at
-// their own peer. entries is the FDB as it is now; a MAC that is not in it
-// (an owner record whose entry is gone) is removed too.
-func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, fdbs map[bpf.FdbKey]bpf.OwnerTag, entries map[bpf.FdbKey]*bpf.FdbEntry, rs *restoredEVPN) error {
-	var errs []error
+// stalePeerMacs is the owner's FDB entries that go with its stale peers:
+// by the peer each points at, and per BD the ones whose entry is gone (an
+// owner record left without its entry). The declaration keeps none of
+// them where they are; the ones it names are written again at their own
+// peer.
+type stalePeerMacs struct {
+	byPeer  map[bpf.BdPeerKey][]bpf.FdbKey
+	orphans map[uint16][]bpf.FdbKey
+}
+
+// indexStalePeerMacs finds the FDB entries of stalePeerMacs in one walk of
+// fdbs, the FDB's owners. entries is the FDB as it is now; removed is the
+// entries the prune has just removed, which are not removed again.
+func indexStalePeerMacs(
+	owner bpf.OwnerTag,
+	stale []bpf.BdPeerKey,
+	fdbs map[bpf.FdbKey]bpf.OwnerTag,
+	entries map[bpf.FdbKey]*bpf.FdbEntry,
+	removed map[bpf.FdbKey]bool,
+	rs *restoredEVPN,
+) stalePeerMacs {
+	idx := stalePeerMacs{byPeer: map[bpf.BdPeerKey][]bpf.FdbKey{}, orphans: map[uint16][]bpf.FdbKey{}}
+	stalePeer := make(map[bpf.BdPeerKey]bool, len(stale))
+	staleBD := map[uint16]bool{}
+	for _, pk := range stale {
+		stalePeer[pk], staleBD[pk.BdId] = true, true
+	}
 	for fk, fo := range fdbs {
-		if fo != owner || fk.BdId != pk.BdId || rs.holdsFdb(fk) {
+		if fo != owner || !staleBD[fk.BdId] || removed[fk] || rs.holdsFdb(fk) {
 			continue
 		}
-		if e := entries[fk]; e != nil && (e.IsRemote == 0 || e.PeerIndex != pk.Index) {
+		e := entries[fk]
+		if e == nil {
+			idx.orphans[fk.BdId] = append(idx.orphans[fk.BdId], fk)
 			continue
 		}
+		if pk := (bpf.BdPeerKey{BdId: fk.BdId, Index: e.PeerIndex}); e.IsRemote != 0 && stalePeer[pk] {
+			idx.byPeer[pk] = append(idx.byPeer[pk], fk)
+		}
+	}
+	return idx
+}
+
+// deletePeerMacs removes the FDB entries of idx that go with the stale
+// peer pk: the ones that point at it and, the first time its BD comes,
+// the BD's orphans.
+func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, idx stalePeerMacs) error {
+	keys := slices.Concat(idx.byPeer[pk], idx.orphans[pk.BdId])
+	var errs []error
+	for _, fk := range keys {
 		if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if len(errs) == 0 {
+		delete(idx.orphans, pk.BdId)
 	}
 	return errors.Join(errs...)
 }
@@ -424,14 +465,18 @@ func (s *compositionMaps) pruneStaleEVPN(
 	rs *restoredEVPN,
 ) error {
 	var errs []error
+	removed := map[bpf.FdbKey]bool{}
 	for fk, o := range fdbs {
 		if o != owner || rs.holdsFdb(fk) {
 			continue
 		}
-		if _, keep := macWant[fk]; !keep {
-			if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
-				errs = append(errs, err)
-			}
+		if _, keep := macWant[fk]; keep {
+			continue
+		}
+		if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
+			errs = append(errs, err)
+		} else {
+			removed[fk] = true
 		}
 	}
 	if len(errs) > 0 {
@@ -446,15 +491,17 @@ func (s *compositionMaps) pruneStaleEVPN(
 	if len(stale) == 0 {
 		return nil
 	}
-	return s.pruneStalePeers(owner, stale, fdbs, current, rs)
+	return s.pruneStalePeers(owner, stale, fdbs, removed, current, rs)
 }
 
 // pruneStalePeers removes the owner's peers the declaration does not keep
-// (stale), each with the FDB entries that point at it.
+// (stale), each with the FDB entries that point at it. removed is the FDB
+// entries the prune has removed already.
 func (s *compositionMaps) pruneStalePeers(
 	owner bpf.OwnerTag,
 	stale []bpf.BdPeerKey,
 	fdbs map[bpf.FdbKey]bpf.OwnerTag,
+	removed map[bpf.FdbKey]bool,
 	current map[string]bpf.BdPeerKey,
 	rs *restoredEVPN,
 ) error {
@@ -462,10 +509,15 @@ func (s *compositionMaps) pruneStalePeers(
 	if err != nil {
 		return err
 	}
+	idx := indexStalePeerMacs(owner, stale, fdbs, entries, removed, rs)
+	identities := map[bpf.BdPeerKey][]string{}
+	for k, v := range current {
+		identities[v] = append(identities[v], k)
+	}
 	for _, pk := range stale {
 		// The owner's other FDB entries that point at the peer go either
 		// way: the declaration no longer names the peer for them.
-		if err := s.deletePeerMacs(owner, pk, fdbs, entries, rs); err != nil {
+		if err := s.deletePeerMacs(owner, pk, idx); err != nil {
 			return err
 		}
 		if rs.fdbPointsAt(pk, entries) {
@@ -475,10 +527,8 @@ func (s *compositionMaps) pruneStalePeers(
 		} else if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
 			return err
 		}
-		for k, v := range current {
-			if v == pk {
-				delete(current, k)
-			}
+		for _, k := range identities[pk] {
+			delete(current, k)
 		}
 	}
 	return nil

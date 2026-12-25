@@ -128,3 +128,37 @@ func TestCompositionHoldsAGateOncePerApply(t *testing.T) {
 		t.Fatalf("%d uplinks behind one endpoint: gate written %d times, %d uplinks, want 1 and %d (%v)", n, gate, len(maps.uplinks), n, maps.writes[before:])
 	}
 }
+
+// Two peers go and one MAC of theirs moves to a new peer: each MAC the
+// declaration drops is removed once, and the moved one once at its old
+// peer, however many stale peers the BD has.
+func TestCompositionRemovesEachMACOfStalePeersOnce(t *testing.T) {
+	p, maps := evpnUpdateFixture(t)
+	first := evpnMACSet(1, 20)
+	for _, f := range first.EvpnForwards[10:] {
+		f.RemoteSrc, f.Segments = "fd00:c::3", []string{"fd00:c::7"}
+	}
+	if err := putComposition(p, first); err != nil {
+		t.Fatal(err)
+	}
+	if len(maps.peers) != 2 {
+		t.Fatalf("%d peers, want 2", len(maps.peers))
+	}
+	next := evpnMACSet(2, 1)
+	next.EvpnForwards[0].RemoteSrc, next.EvpnForwards[0].Segments = "fd00:c::4", []string{"fd00:c::9"}
+	ops := map[string]int{}
+	maps.after = func(op string) { ops[op]++ }
+	if err := putComposition(p, next); err != nil {
+		t.Fatal(err)
+	}
+	if ops["delete MAC"] != 20 || ops["delete peer"] != 2 {
+		t.Fatalf("removed %d MAC entries and %d peers, want 20 and 2 (%v)", ops["delete MAC"], ops["delete peer"], ops)
+	}
+	moved := maps.entries[fk(100, mustMAC(t, evpnMAC(0)))]
+	if len(maps.entries) != 1 || moved == nil || len(maps.peers) != 1 {
+		t.Fatalf("FDB %v, peers %v: want the moved MAC at the one new peer", maps.entries, maps.peers)
+	}
+	if o := maps.peers[bpf.BdPeerKey{BdId: 100, Index: moved.PeerIndex}]; o != p.owner {
+		t.Fatalf("moved MAC points at a slot owned by %q", o)
+	}
+}
