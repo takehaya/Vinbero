@@ -68,6 +68,7 @@ enum stats_counter {
     STATS_ES_FLOOD_TC_TX     = 48,  // tc: copies sent to the ports left in
     // Packets the entry they matched cannot serve
     STATS_SLOT_EMPTY_DROP    = 49,  // dropped: the SID's or headend entry's slot has no program, and the kernel would forward the packet as it is
+    STATS_SEGMENTS_LEFT_DROP = 50,  // dropped: Segments Left != 0 at a SID that ends the segment list (decap, cross-connect)
     STATS_MAX,
 };
 

@@ -251,11 +251,9 @@ static __always_inline int end_dt2_srh(
 {
     if (!aux) return XDP_DROP;
 
-    // 1. SL must be 0
-    if (srh->segments_left != 0) {
-        DEBUG_PRINT("End.DT2: SL != 0, passing\n");
-        return XDP_PASS;
-    }
+    // 1. SL must be 0 (see decap_and_fib_v4)
+    if (srh->segments_left != 0)
+        return xdp_drop_ctx(ctx, STATS_SEGMENTS_LEFT_DROP);
 
     // 2. nexthdr must be IPPROTO_ETHERNET
     if (srh->nexthdr != IPPROTO_ETHERNET) {
@@ -318,9 +316,10 @@ static __always_inline int end_dt2_nosrh(
 {
     if (!aux) return XDP_DROP;
 
-    // 1. nexthdr must be IPPROTO_ETHERNET
+    // 1. nexthdr must be IPPROTO_ETHERNET: another tunnel payload drops,
+    // as with an SRH (see nosrh_dispatchable).
     if (nexthdr != IPPROTO_ETHERNET)
-        return XDP_PASS;
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
 
     __u16 bd_id = aux->l2.bd_id;
     __u32 bridge_ifindex = aux->l2.bridge_ifindex;

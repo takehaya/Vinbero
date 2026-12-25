@@ -49,6 +49,7 @@ vinbero stats slot reset
 | `SRH_INVALID_DROP` | SRH の `segments_left > first_segment + 1` (reduced SRH を含む範囲超過)、`hdrlen` 不足、または PSP/USP の SRH 除去に失敗した | 送信元ノードが生成した SRH の `Hdr Ext Len`・`Last Entry`・`Segments Left` を確認する |
 | `HOP_LIMIT_DROP` | トランジット SID (End / End.X / End.T / uN / uA / uT / REPLACE / End.M.GTP6.D) または End.X USD の内側パケットで Hop Limit / TTL が 1 以下だった | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認する |
 | `SLOT_EMPTY_DROP` | SID または L3 の headend entry が program の無い plugin の slot を指しており (plugin が未登録、または起動時の load し直しに失敗した)、kernel が届いたままのパケットを転送するところだった。headend entry ならトンネルの外へ、SID ならその SID を覆う経路へ出て行く。kernel が転送しないパケット (この node のアドレスあて、kernel 自身の seg6local や seg6 encap の経路、経路の無い宛先、転送しないポート) は kernel へ渡す | `vinbero plugin list` で slot を、起動時の log で load に失敗した plugin を確認し、`vinbero plugin register` で登録し直す |
+| `SEGMENTS_LEFT_DROP` | segment list を終える SID (End.DX4 / DX6 / DT4 / DT6 / DT46 / DX2 / DX2V / DT2 / DT2M) に、SRH の Segments Left が 0 より大きいパケットが届き、RFC 8986 のとおり破棄した。kernel へ渡すと、kernel が変更の無いまま転送するか、SID が End であるかのように segment list を進める | 送信側の headend が作る segment list を確認する。service SID は最後の segment でなければならない |
 
 ### Headend 外側カプセル化 / ECMP
 
@@ -68,7 +69,7 @@ vinbero stats slot reset
 | `DECAP_NOT_HANDED` | VRF table での decap 後 lookup が転送不可 (`NOT_FWDED` 等) またはエラーで破棄した | VRF デバイスの `forwarding` sysctl と経路種別を確認する |
 | `DECAP_META_FAIL` | VRF 内の `NO_NEIGH` で XDP metadata 領域を確保できず破棄した | NIC ドライバの XDP headroom / metadata 対応状況を確認する |
 | `DECAP_TC_NEIGH` | TC へ引き継いだ decap パケットを `bpf_redirect_neigh` で送信した | 正常な隣接解決フォールバック |
-| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DT2・End.DX2V) で未対応の内側プロトコル (`nexthdr`) を受信した | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
+| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DT2・End.DX2V) で未対応の内側プロトコル (`nexthdr`) を受信した。SRH の有無によらず、L2 decap が受け取るのは Ethernet フレームだけ | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
 | `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ | 一時的な NDP 解決で増える |
 | `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した | SID に設定した `nexthop` への経路と NIC の metadata 対応を確認する |
 | `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID prefix・block 長・VRF 紐付けを確認する |

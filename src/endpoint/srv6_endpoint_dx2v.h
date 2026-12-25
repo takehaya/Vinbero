@@ -51,10 +51,8 @@ static __always_inline int process_end_dx2v(
 {
     if (!aux) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
-    if (srh->segments_left != 0) {
-        DEBUG_PRINT("End.DX2V: SL != 0, passing\n");
-        return XDP_PASS;
-    }
+    if (srh->segments_left != 0) // see decap_and_fib_v4
+        return xdp_drop_ctx(ctx, STATS_SEGMENTS_LEFT_DROP);
 
     if (srh->nexthdr != IPPROTO_ETHERNET) {
         DEBUG_PRINT("End.DX2V: nexthdr is not Ethernet (%d)\n", srh->nexthdr);
@@ -88,8 +86,10 @@ static __always_inline int process_end_dx2v_nosrh(
 {
     if (!aux) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
+    // A tunnel payload that is not a frame, as with an SRH (see
+    // nosrh_dispatchable).
     if (nexthdr != IPPROTO_ETHERNET)
-        return XDP_PASS;
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
 
     __u16 table_id = aux->dx2v.table_id;
 

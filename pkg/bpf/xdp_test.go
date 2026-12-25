@@ -273,10 +273,10 @@ func TestXDPProgEndDX(t *testing.T) {
 	}{
 		// End.DX4 tests
 		{"End.DX4 SL=0 (decap)", actionEndDX4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::10"}, 0, "10.0.0.1", "192.0.2.100", true},
-		{"End.DX4 SL!=0 (pass)", actionEndDX4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", false},
+		{"End.DX4 SL!=0 (drop)", actionEndDX4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", false},
 		// End.DX6 tests
 		{"End.DX6 SL=0 (decap)", actionEndDX6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::20"}, 0, "2001:db8:1::1", "2001:db8:2::1", true},
-		{"End.DX6 SL!=0 (pass)", actionEndDX6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", false},
+		{"End.DX6 SL!=0 (drop)", actionEndDX6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", false},
 	}
 
 	for _, tt := range tests {
@@ -319,8 +319,8 @@ func TestXDPProgEndDX(t *testing.T) {
 				}
 				t.Logf("SUCCESS: Decapsulation verified (original: %d, decapsulated: %d, action: %d)", originalLen, len(outPkt), ret)
 			} else {
-				if ret != XDP_PASS {
-					t.Errorf("Expected XDP_PASS, got %d", ret)
+				if ret != XDP_DROP {
+					t.Errorf("Expected XDP_DROP for SL!=0, got %d", ret)
 				}
 			}
 		})
@@ -344,7 +344,7 @@ func TestXDPProgEndDX2(t *testing.T) {
 	}{
 		{"End.DX2 SL=0 IPv4 inner", "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::10"}, 0, 100, "10.0.0.1", "192.0.2.100", true, 1, true},
 		{"End.DX2 SL=0 IPv6 inner", "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::20"}, 0, 200, "2001:db8:1::1", "2001:db8:2::1", false, 1, true},
-		{"End.DX2 SL!=0 (pass)", "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, 100, "10.0.0.1", "192.0.2.100", true, 1, false},
+		{"End.DX2 SL!=0 (drop)", "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, 100, "10.0.0.1", "192.0.2.100", true, 1, false},
 	}
 
 	for _, tt := range tests {
@@ -383,8 +383,8 @@ func TestXDPProgEndDX2(t *testing.T) {
 
 				t.Logf("SUCCESS: End.DX2 decapsulation verified (action: %d)", ret)
 			} else {
-				if ret != XDP_PASS {
-					t.Errorf("Expected XDP_PASS for SL!=0 case, got %d", ret)
+				if ret != XDP_DROP {
+					t.Errorf("Expected XDP_DROP for SL!=0 case, got %d", ret)
 				}
 			}
 		})
@@ -425,12 +425,12 @@ func TestXDPProgEndDX2V(t *testing.T) {
 			XDP_DROP,
 		},
 		{
-			"DX2V SL!=0 (pass)",
+			"DX2V SL!=0 (drop)",
 			"fd00:1:100::30/128", 10, 100, 1, true,
 			"fd00:1:1::1", "fd00:1:100::30",
 			[]string{"fd00:1:100::40", "fd00:1:100::30"}, 1,
 			"10.0.0.1", "192.0.2.100", true,
-			XDP_PASS,
+			XDP_DROP,
 		},
 	}
 
@@ -565,15 +565,15 @@ func TestXDPProgEndDT(t *testing.T) {
 	}{
 		// End.DT4 tests
 		{"End.DT4 SL=0 default VRF", actionEndDT4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::10"}, 0, "10.0.0.1", "192.0.2.100", 0, true},
-		{"End.DT4 SL!=0 (pass)", actionEndDT4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
+		{"End.DT4 SL!=0 (drop)", actionEndDT4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
 		// End.DT6 tests
 		{"End.DT6 SL=0 default VRF", actionEndDT6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::20"}, 0, "2001:db8:1::1", "2001:db8:2::1", 0, true},
-		{"End.DT6 SL!=0 (pass)", actionEndDT6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", 0, false},
+		{"End.DT6 SL!=0 (drop)", actionEndDT6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", 0, false},
 		// End.DT46 tests (dual-stack: IPv4 inner)
 		{"End.DT46 SL=0 IPv4 inner", actionEndDT46, true, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::30"}, 0, "10.0.0.1", "192.0.2.100", 0, true},
 		// End.DT46 tests (dual-stack: IPv6 inner)
 		{"End.DT46 SL=0 IPv6 inner", actionEndDT46, false, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::30"}, 0, "2001:db8:1::1", "2001:db8:2::1", 0, true},
-		{"End.DT46 SL!=0 (pass)", actionEndDT46, true, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::40", "fd00:1:100::30"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
+		{"End.DT46 SL!=0 (drop)", actionEndDT46, true, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::40", "fd00:1:100::30"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
 		// VRF path tests (vrf_ifindex 999: no such device, the lookup errs → XDP_DROP after decap)
 		{"End.DT4 SL=0 with VRF", actionEndDT4, true, "fd00:1:100::40/128", "fd00:1:1::1", "fd00:1:100::40", []string{"fd00:1:100::40"}, 0, "10.0.0.1", "192.0.2.100", 999, true},
 		{"End.DT6 SL=0 with VRF", actionEndDT6, false, "fd00:1:100::50/128", "fd00:1:1::1", "fd00:1:100::50", []string{"fd00:1:100::50"}, 0, "2001:db8:1::1", "2001:db8:2::1", 999, true},
@@ -625,8 +625,8 @@ func TestXDPProgEndDT(t *testing.T) {
 				}
 				t.Logf("SUCCESS: End.DT decapsulation verified (original: %d, decapsulated: %d, action: %d)", originalLen, len(outPkt), ret)
 			} else {
-				if ret != XDP_PASS {
-					t.Errorf("Expected XDP_PASS, got %d", ret)
+				if ret != XDP_DROP {
+					t.Errorf("Expected XDP_DROP for SL!=0, got %d", ret)
 				}
 			}
 		})
@@ -671,12 +671,12 @@ func TestXDPProgEndDT2(t *testing.T) {
 			XDP_PASS,
 		},
 		{
-			"End.DT2 SL!=0 (pass)",
+			"End.DT2 SL!=0 (drop)",
 			100, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10",
 			[]string{"fd00:1:100::20", "fd00:1:100::10"}, 1,
 			100, "10.0.0.1", "192.0.2.100", true,
 			0, nil, 0, false,
-			XDP_PASS,
+			XDP_DROP,
 		},
 		{
 			"End.DT2 known unicast IPv6 inner (redirect)",
