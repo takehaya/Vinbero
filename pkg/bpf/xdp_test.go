@@ -4546,9 +4546,9 @@ func TestXDPProgEndAMNegative(t *testing.T) {
 			t.Fatalf("create service ingress: %v", err)
 		}
 		// A well-formed SRv6 packet whose DA is NOT Segment List[0] — i.e.
-		// one this proxy never masqueraded. De-masquerade must refuse it,
-		// otherwise the return path is an arbitrary-redirect primitive for
-		// anything that can put a frame on the IFACE-IN circuit.
+		// one this proxy never masqueraded. De-masquerade must refuse a
+		// frame that is not in the masqueraded form (End.AM still trusts
+		// the service for the DA of one that is).
 		segments := []net.IP{net.ParseIP("fc00:3::3"), net.ParseIP("fc00:4::4"), net.ParseIP("fc00:aaaa::9")}
 		// buildSRv6Packet sets DA = the given dst; use a victim DA that is
 		// none of the segments (no masquerade produced this).

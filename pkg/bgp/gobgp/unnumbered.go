@@ -22,10 +22,12 @@ import (
 const (
 	unnumberedAddMaxWait           = 500 * time.Millisecond
 	defaultUnnumberedRetryInterval = 500 * time.Millisecond
+	maxUnnumberedRetryBackoff      = 30 * time.Second
 	unnumberedPrimeSettleDelay     = 25 * time.Millisecond
 	noLinkLocalNeighMsg            = "no ipv6 link-local neighbor found"
 	noLinkLocalAddrMsg             = "no ipv6 link local address"
 	noSuchInterfaceMsg             = "no such network interface"
+	multipleLinkLocalNeighMsg      = "link-local neighbors. only support p2p link"
 )
 
 var unnumberedAddBackoffs = [...]time.Duration{
@@ -73,6 +75,19 @@ func isUnnumberedPendingErr(err error) bool {
 		strings.Contains(msg, noSuchInterfaceMsg)
 }
 
+// isUnnumberedNeighborAmbiguousErr reports GoBGP's answer for an interface
+// whose neighbour table holds more than one IPv6 link-local entry that is not
+// FAILED ("found 2 link-local neighbors. only support p2p link"). Like the
+// answers isUnnumberedPendingErr matches, it comes from the kernel's neighbour
+// table at the moment of the lookup, not from the configuration: on a
+// point-to-point link a STALE entry of a peer replaced while vinberod was
+// stopped, or a peer with two link-local addresses, gives it, and it goes away
+// when the extra entry does. PeerAdd still refuses such a peer (AddPeer); a
+// peer restored at start is queued as pending instead (AddBootPeer).
+func isUnnumberedNeighborAmbiguousErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), multipleLinkLocalNeighMsg)
+}
+
 func isInterfaceUp(ifname string) bool {
 	ifi, err := net.InterfaceByName(ifname)
 	return err == nil && ifi.Flags&net.FlagUp != 0
@@ -99,18 +114,45 @@ func hasLocalLinkLocalIPv6(ifname string) bool {
 	return false
 }
 
-// unnumberedLinkResolvable reports whether GoBGP's SetDefaultNeighborConfigValues
-// can currently resolve the IPv6 link-local peer and local address for ifname.
-// Returns false only for link-down / unresolved-neighbor conditions that should
-// demote the peer to pending; non-pending errors (such as multiple neighbors on
-// a non-p2p link) still return true so GoBGP surfaces them.
-func unnumberedLinkResolvable(ifname string) bool {
+// unnumberedLinkLookupErr reports why GoBGP's SetDefaultNeighborConfigValues
+// cannot currently resolve the IPv6 link-local peer and local address for
+// ifname, or nil if it can. It returns only link-down / unresolved-neighbor
+// conditions that should demote the peer to pending; for other errors (such
+// as multiple neighbors on a non-p2p link) it returns nil so GoBGP surfaces
+// them.
+func unnumberedLinkLookupErr(ifname string) error {
 	if !isInterfaceUp(ifname) || !hasLocalLinkLocalIPv6(ifname) {
+		return errUnnumberedLinkUnavailable
+	}
+	if _, err := gobgpoc.GetIPv6LinkLocalNeighborAddress(ifname); isUnnumberedPendingErr(err) {
+		return err
+	}
+	return nil
+}
+
+// unnumberedSessionHoldsLink reports whether a live unnumbered peer stays in
+// the speaker although the lookup of its neighbor failed: its session is
+// Established and its interface is up, has carrier and has a link-local
+// address, so only the neighbour entry is missing (flushed by hand, or dropped
+// by a carrier flap shorter than the hold time), and the next packet to the
+// peer brings it back. Demoting such a peer would reset a working session for
+// an edit; the edit fails instead and can be sent again. A peer on a link that
+// is down or has lost its carrier is still demoted, so that the dead link does
+// not block peer and peer-group updates.
+func unnumberedSessionHoldsLink(live *gobgpapi.Peer, iface string) bool {
+	if live.GetState().GetSessionState() != gobgpapi.PeerState_SESSION_STATE_ESTABLISHED {
 		return false
 	}
-	_, err := gobgpoc.GetIPv6LinkLocalNeighborAddress(ifname)
-	return !isUnnumberedPendingErr(err)
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil || ifi.Flags&(net.FlagUp|net.FlagRunning) != net.FlagUp|net.FlagRunning {
+		return false
+	}
+	return hasLocalLinkLocalIPv6(iface)
 }
+
+// errUnnumberedMemberHeld marks the refusal of a peer-group update because a
+// member is held (unnumberedSessionHoldsLink).
+var errUnnumberedMemberHeld = errors.New("established unnumbered member's neighbor cannot be looked up")
 
 var errUnnumberedLinkUnavailable = errors.New("unnumbered interface link or link-local neighbor unavailable")
 
@@ -140,7 +182,7 @@ func (s *Session) demoteLiveUnnumberedLocked(
 	if canonResolved != "" {
 		delete(s.staticPeers, canonResolved)
 	}
-	s.pendingUnnumbered[iface] = cp
+	s.setPendingUnnumberedLocked(iface, cp, cause)
 	if strings.TrimSpace(cp.PeerGroup) != "" {
 		s.peerGroupMembers[iface] = clonePeerConfig(cp)
 	} else {
@@ -187,6 +229,102 @@ func addUnnumberedPeerWithPrime(ctx context.Context, srv *gobgpsrv.BgpServer, pe
 		case <-timer.C:
 		}
 	}
+}
+
+// pendingRetry is what the pending worker keeps for one pending unnumbered
+// peer: why it could not be added the last time, shown in its status, and
+// when to try it again.
+type pendingRetry struct {
+	reason string
+	// failures counts the tries in a row that failed with an error that
+	// stays (isUnnumberedPendingErr is false: two neighbors on the link, an
+	// MD5 secret that cannot be read, a TCP-AO keychain or send_id that
+	// GoBGP does not have). Each doubles the wait.
+	failures int
+	// next is the earliest time of the next try; zero means the next tick.
+	next time.Time
+}
+
+// setPendingUnnumberedLocked queues p as pending with cause as its reason
+// and the next try at the next tick. Callers hold dynMu.
+func (s *Session) setPendingUnnumberedLocked(iface string, p bgp.PeerConfig, cause error) {
+	s.pendingUnnumbered[iface] = clonePeerConfig(p)
+	r := pendingRetry{}
+	if cause != nil {
+		r.reason = cause.Error()
+	}
+	s.pendingRetries[iface] = r
+}
+
+// retryPendingNowLocked moves the next try of a pending peer to the next
+// tick, keeping its reason: its configuration changed, or an operator asked
+// for a reset. Callers hold dynMu.
+func (s *Session) retryPendingNowLocked(iface string) {
+	r, ok := s.pendingRetries[iface]
+	if !ok {
+		return
+	}
+	r.failures = 0
+	r.next = time.Time{}
+	s.pendingRetries[iface] = r
+}
+
+// retryPendingGroupMembersNowLocked moves the next try of every pending
+// member of group to the next tick, after a change of the group. It walks
+// the pending peers, as collectPeerGroupMembersLocked does. Callers hold
+// dynMu.
+func (s *Session) retryPendingGroupMembersNowLocked(group string) bool {
+	found := false
+	for iface, p := range s.pendingUnnumbered {
+		if p.PeerGroup == group {
+			s.retryPendingNowLocked(iface)
+			found = true
+		}
+	}
+	return found
+}
+
+// pendingRetryDue reports whether a pending peer may be tried at now.
+func (s *Session) pendingRetryDue(iface string, now time.Time) bool {
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	return !now.Before(s.pendingRetries[iface].next)
+}
+
+// notePendingFailure records why a try of a pending peer failed and when to
+// try it again: at the next tick for a link that is not ready yet, after a
+// wait that doubles up to maxUnnumberedRetryBackoff for an error that stays.
+// lasting tells the two apart. It returns whether the reason changed, so that
+// the caller logs each reason once, and the wait.
+func (s *Session) notePendingFailure(iface string, cause error, lasting bool, interval time.Duration, now time.Time) (bool, time.Duration) {
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	r, ok := s.pendingRetries[iface]
+	if _, pending := s.pendingUnnumbered[iface]; !pending {
+		return false, 0
+	}
+	reason := cause.Error()
+	changed := !ok || r.reason != reason
+	r.reason = reason
+	var wait time.Duration
+	if !lasting {
+		r.failures = 0
+	} else {
+		r.failures++
+		wait = min(interval<<min(r.failures, 16), maxUnnumberedRetryBackoff)
+	}
+	r.next = time.Time{}
+	if wait > 0 {
+		r.next = now.Add(wait)
+	}
+	s.pendingRetries[iface] = r
+	return changed, wait
+}
+
+func (s *Session) pendingReason(iface string) string {
+	s.dynMu.Lock()
+	defer s.dynMu.Unlock()
+	return s.pendingRetries[iface].reason
 }
 
 func (s *Session) wakePendingUnnumbered() {
@@ -249,17 +387,22 @@ func (s *Session) runPendingUnnumberedWorker(ctx context.Context, srv *gobgpsrv.
 		case <-wake:
 		case <-ticker.C:
 		}
-		s.reconcilePendingUnnumbered(ctx, srv)
+		s.reconcilePendingUnnumbered(ctx, srv, interval)
 	}
 }
 
-func (s *Session) reconcilePendingUnnumbered(ctx context.Context, srv *gobgpsrv.BgpServer) {
+func (s *Session) reconcilePendingUnnumbered(ctx context.Context, srv *gobgpsrv.BgpServer, interval time.Duration) {
 	pending := s.pendingUnnumberedSnapshot()
 	for _, p := range pending {
 		if ctx.Err() != nil {
 			return
 		}
+		if !s.pendingRetryDue(p.NeighborInterface, time.Now()) {
+			continue
+		}
 		if !isInterfaceUp(p.NeighborInterface) {
+			s.logPendingFailure(p.NeighborInterface,
+				fmt.Errorf("interface %s is down or missing", p.NeighborInterface), false, interval)
 			continue
 		}
 		primeIPv6ND(p.NeighborInterface)
@@ -270,11 +413,26 @@ func (s *Session) reconcilePendingUnnumbered(ctx context.Context, srv *gobgpsrv.
 			return
 		case <-timer.C:
 		}
-		s.tryPromotePendingUnnumbered(ctx, srv, p.NeighborInterface)
+		s.tryPromotePendingUnnumbered(ctx, srv, p.NeighborInterface, interval)
 	}
 }
 
-func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv.BgpServer, ifname string) {
+// logPendingFailure records a failed try of a pending peer and logs an error
+// that stays when it is not the reason recorded last. A link that is not
+// ready yet is only recorded: queueing or demoting the peer logged it, and a
+// link that flaps would log it on every change.
+func (s *Session) logPendingFailure(ifname string, cause error, lasting bool, interval time.Duration) {
+	changed, wait := s.notePendingFailure(ifname, cause, lasting, interval, time.Now())
+	if !changed || !lasting {
+		return
+	}
+	s.logger.Warn("pending unnumbered BGP peer not added; retrying",
+		zap.String("neighbor_interface", ifname),
+		zap.Duration("retry_after", max(wait, interval)),
+		zap.Error(cause))
+}
+
+func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv.BgpServer, ifname string, interval time.Duration) {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
 	if s.bgpServer() != srv {
@@ -299,10 +457,7 @@ func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv
 		return srv.AddPeer(addCtx, &gobgpapi.AddPeerRequest{Peer: peer})
 	})
 	if err != nil {
-		if !isUnnumberedPendingErr(err) {
-			s.logger.Warn("pending unnumbered BGP peer failed to resolve",
-				zap.String("neighbor_interface", ifname), zap.Error(err))
-		}
+		s.logPendingFailure(ifname, err, !isUnnumberedPendingErr(err), interval)
 		return
 	}
 	resolved := ifname
@@ -311,6 +466,7 @@ func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv
 	}
 	s.dynMu.Lock()
 	delete(s.pendingUnnumbered, ifname)
+	delete(s.pendingRetries, ifname)
 	s.unnumberedAddrs[ifname] = resolved
 	if resolved != "" {
 		s.staticPeers[resolved] = struct{}{}
@@ -370,6 +526,7 @@ func (s *Session) pendingPeerStatus(p bgp.PeerConfig) bgp.PeerStatus {
 		AuthConfigured:    p.Auth.IsConfigured(),
 		TcpAoKeychain:     p.Auth.TcpAoKeychain,
 		TcpAoSendID:       p.Auth.TcpAoSendID,
+		PendingReason:     s.pendingReason(p.NeighborInterface),
 	}
 	if st.AdminDown {
 		st.AdminState = "down"

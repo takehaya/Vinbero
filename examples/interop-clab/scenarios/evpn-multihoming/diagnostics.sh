@@ -62,10 +62,9 @@ for site in ce-mh ce-remote core; do
         run docker exec "$node" cat /proc/net/snmp6
     fi
     if [ "$site" = ce-mh ]; then
-        # Alpine ships BusyBox brctl, without iproute2's bridge or ip -d.
-        run docker exec "$node" brctl show
-        run docker exec "$node" brctl showmacs br-ce
-        run docker exec "$node" brctl showstp br-ce
+        # The bond of the two legs: its mode and each leg's state. Alpine
+        # ships BusyBox ip, without ip -d.
+        run docker exec "$node" cat /proc/net/bonding/bond0
     fi
 done
 

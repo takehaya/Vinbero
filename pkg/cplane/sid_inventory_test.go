@@ -458,8 +458,8 @@ func TestLocalSIDInventoryUnregistersWithoutGuestOrManifest(t *testing.T) {
 			if err := m.checkGrantsExclusive("other", Scope{Locators: []string{"main"}}); !errors.Is(err, ErrGrantHeld) {
 				t.Fatalf("unrestored inventory lost locator reservation: %v", err)
 			}
-			if err := m.Forget("a"); err == nil {
-				t.Fatal("forget released inventory without cleanup")
+			if err := m.Forget("a"); !errors.Is(err, ErrPluginInUse) {
+				t.Fatalf("forget released inventory without cleanup: %v", err)
 			}
 			maps.delFailOn = out[0].SID.String() + "/128"
 			if err := m.Unregister(context.Background(), "a"); err == nil {

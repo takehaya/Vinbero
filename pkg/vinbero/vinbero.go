@@ -36,16 +36,26 @@ type Vinbero struct {
 	// last write, the full lookup (nil: none runs).
 	stopFibMode func()
 
-	cfg       *config.Config
-	obj       *bpf.BpfObjects
-	mapOps    *bpf.MapOperations
-	devices   []net.Interface // internal.devices, resolved at startup
-	devMu     sync.Mutex      // guards attached
-	attached  map[string]*deviceAttachment
-	devOps    deviceLinkOps // nil = the kernel; tests replace it
-	stopWatch func()        // stops WatchDevices; guarded by devMu
+	cfg      *config.Config
+	obj      *bpf.BpfObjects
+	mapOps   *bpf.MapOperations
+	devices  []net.Interface // internal.devices, resolved at startup
+	devMu    sync.Mutex      // guards attached and byIfindex
+	attached map[string]*deviceAttachment
+	// byIfindex holds the same attachments by the ifindex of their
+	// interface, which a rename does not change (putAttachedLocked).
+	byIfindex map[int]*deviceAttachment
+	// formerNames holds attachments by the names their interfaces had
+	// before renames vinberod followed, for AttachedIfindex; a name goes
+	// once an attachment has it again or the attachment goes.
+	formerNames map[string]*deviceAttachment
+	devOps      deviceLinkOps // nil = the kernel; tests replace it
+	stopWatch   func()        // stops WatchDevices; guarded by devMu
 	// stopRedirectWatch stops WatchRedirectTargets; guarded by devMu.
 	stopRedirectWatch func()
+	// renameACs renames the runtime ACs of the devices whose renames
+	// vinberod follows (SetACRenamer); nil renames none. Guarded by devMu.
+	renameACs acRenamer
 	// bumDev is the device the tc BUM copies are cloned into; nil without
 	// one (bum_copy_dev.go). Guarded by devMu.
 	bumDev *bumCopyDev

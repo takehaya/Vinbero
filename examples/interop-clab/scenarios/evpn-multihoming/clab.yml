@@ -1,7 +1,7 @@
 # containerlab topology for the evpn-multihoming interop scenario.
 #
-# A customer (ce-mh) is dual-homed to two Vinbero PEs (pe1, pe2) over a shared
-# bridge -- one Ethernet Segment (ES-1) -- and reaches a remote single-homed
+# A customer (ce-mh) is dual-homed to two Vinbero PEs (pe1, pe2) over a bond
+# of two links -- one Ethernet Segment (ES-1) -- and reaches a remote single-homed
 # customer (ce-remote behind pe3) over SRv6 EVPN:
 #
 #   ce-mh --- pe1 --+
@@ -26,18 +26,27 @@ topology:
     ce-mh:
       kind: linux
       image: alpine:3.20
-      # Dual-homed CE: a local bridge fans the host out to pe1 and pe2 over two
-      # legs of the same Ethernet Segment. The host is MAC-pinned on the bridge
-      # so both PEs see one stable customer MAC.
+      # Dual-homed CE: the host bonds its two legs, one to pe1 and one to
+      # pe2, into one LAG on the Ethernet Segment, and the bond's pinned MAC
+      # is the one customer MAC both PEs see. An All-Active segment needs a
+      # LAG (RFC 7432 Sec. 8.5): a bridge here would send the BUM one PE
+      # delivers (the DF, or either PE before the election) back out on the
+      # other leg, and the other PE would take the remote hosts' MACs as
+      # moved onto the segment. BusyBox ip makes a bond in its default mode,
+      # balance-rr, which spreads the frames of a flow over both legs rather
+      # than hashing them to one; test.sh checks the mode. A leg must be
+      # down to be enslaved.
       exec:
-        - ip link add br-ce type bridge
-        - ip link set br-ce address aa:bb:cc:00:00:10
-        - ip link set eth1 master br-ce
-        - ip link set eth2 master br-ce
+        - ip link add bond0 type bond
+        - ip link set eth1 down
+        - ip link set eth2 down
+        - ip link set eth1 master bond0
+        - ip link set eth2 master bond0
+        - ip link set bond0 address aa:bb:cc:00:00:10
         - ip link set eth1 up
         - ip link set eth2 up
-        - ip link set br-ce up
-        - ip addr add 10.0.0.10/24 dev br-ce
+        - ip link set bond0 up
+        - ip addr add 10.0.0.10/24 dev bond0
 
     pe1:
       kind: linux
