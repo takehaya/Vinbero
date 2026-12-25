@@ -381,6 +381,71 @@ func PurgeDanglingLearnedFDB(ops fdbBdOps, logger *zap.Logger) (int, error) {
 	return n, nil
 }
 
+// PurgeEarlierRunSVINeighbors removes, at a start before any route is
+// received, the SVI neighbour entries an earlier run's applier wrote on the
+// bridge devices sviIfindexes: those with both NUD_PERMANENT and
+// NTF_EXT_LEARNED, the state and the flag SetPermanentNeigh sets. An
+// operator's permanent entry without extern_learn, and the NUD_NOARP
+// extern_learn entries an EVPN daemon such as FRR writes, are not listed
+// and stay. It returns how many it removed and every failure; the entries
+// of a device that cannot be listed stay.
+func PurgeEarlierRunSVINeighbors(ops IRBNeighOps, sviIfindexes []int) (int, error) {
+	n := 0
+	var errs []error
+	for _, idx := range sviIfindexes {
+		removed, err := purgeSVINeighbors(ops, idx)
+		n += removed
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
+// sviNeighPurgePasses bounds how often purgeSVINeighbors removes what a list
+// of a device found.
+const sviNeighPurgePasses = 3
+
+// purgeSVINeighbors removes the permanent extern_learn neighbours of
+// ifindex, and lists it again until a list finds none. The kernel resumes a
+// neighbour dump that takes more than one message at a position in its hash
+// table, so an entry added or removed meanwhile can make it skip one of
+// ours, and it does not report the dump as interrupted. A list that still
+// finds some after the last pass is an error.
+func purgeSVINeighbors(ops IRBNeighOps, ifindex int) (int, error) {
+	n := 0
+	for pass := 0; ; pass++ {
+		learned, err := ops.ListPermanentLearnedNeigh(ifindex)
+		if err != nil {
+			return n, fmt.Errorf("list the permanent extern_learn neighbours of ifindex %d: %w", ifindex, err)
+		}
+		if len(learned) == 0 {
+			return n, nil
+		}
+		if pass == sviNeighPurgePasses {
+			return n, fmt.Errorf("ifindex %d still has %d permanent extern_learn neighbours after %d removals", ifindex, len(learned), pass)
+		}
+		removed, err := deleteSVINeighbors(ops, ifindex, learned)
+		n += removed
+		if err != nil {
+			return n, err
+		}
+	}
+}
+
+func deleteSVINeighbors(ops IRBNeighOps, ifindex int, learned map[netip.Addr]net.HardwareAddr) (int, error) {
+	n := 0
+	var errs []error
+	for ip := range learned {
+		if err := ops.DelPermanentNeigh(ifindex, ip); err != nil {
+			errs = append(errs, fmt.Errorf("delete the neighbour %s of ifindex %d: %w", ip, ifindex, err))
+			continue
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
+}
+
 // purgeBuiltinMUPUplinks removes the MUP uplink entries the applier of
 // localASN owns, in every instance.
 func purgeBuiltinMUPUplinks(ops HeadendPurgeOps, localASN uint32) (int, error) {

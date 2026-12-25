@@ -618,8 +618,11 @@ func TestEVPNGR_SVINeighborRetainAdoptSweepAndManualProtection(t *testing.T) {
 		t.Fatalf("a.evpn.retained not cleared after all SVI neighbors swept: %+v", a.evpn.retained)
 	}
 
-	// Non-GR boot removes leftover learned SVI neighbors while preserving manual NUD_PERMANENT entries!
-	_ = NewApplier(newEVPNGRFake(), locs, vm, &fakeFib{}, "LOC1", asn, zap.NewNop(), WithIRBNeighOps(neighOps))
+	// A start without graceful restart removes leftover learned SVI neighbors
+	// before the applier is made, and keeps the manual NUD_PERMANENT ones.
+	if _, err := PurgeEarlierRunSVINeighbors(neighOps, []int{sviIdx}); err != nil {
+		t.Fatalf("PurgeEarlierRunSVINeighbors: %v", err)
+	}
 	if _, ok := neighOps.entries[sviIdx][netip.MustParseAddr("10.10.0.10")]; ok {
 		t.Error("non-GR boot did not sweep leftover learned SVI neighbor 10.10.0.10")
 	}
