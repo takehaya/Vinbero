@@ -21,6 +21,8 @@ SR-unaware なサービスは SRv6 を理解しないため、proxy behavior は
 
 `service_return_progs` への `bpf_tail_call` は `try_service_return` 内の 1 箇所だけに保ちます。同一 PROG_ARRAY への lexical site が 2 つ以上あると XDP_REDIRECT が silent drop する既知の問題があるためです。この不変条件は behavior を追加するときも守ります。
 
+proxy とその service を 1 回通るごとに、パケットが運び続ける寿命をそれぞれ 1 hop 使います。End.AD と End.AM は往路で segment list を進めるので、End と同じくそこで外側の Hop Limit を確かめて 1 減らします。Hop Limit が 1 以下のパケットは捨てて `HOP_LIMIT_DROP` に数えます。End.AD は減らしたヘッダを cache し、End.AM は減らしたパケットを service へ送ります。End.AM の復路は service が返したヘッダのまま転送し、パケットを kernel へ渡すときは、kernel がもう一度減らすので 1 戻します。End.AS と End.AD の復路は service が返したパケットを encap するので、headend と同じくその TTL (IPv6 では Hop Limit) を 1 減らします ([forwarding_model.md](forwarding_model.md))。TTL か Hop Limit が 1 以下のパケットは、IFACE-IN が専用の回線なので kernel へは渡さず、捨てて `HOP_LIMIT_DROP` に数えます。End.AS は復路のたびに Hop Limit 64 の外側ヘッダを新しく作り、End.AD は cache した hop limit を update-skip の margin に収まる間は使い続けるので、この減算が無いと、同じ proxy へ戻ってくる誤った chain では、service が TTL を変えない限りパケットが回り続けます。Ethernet の回線のフレームには IP の寿命が無いので、そのままにします。往路で service へ送る payload は、static MAC mode でも FIB mode でも減らしません。FIB mode で service 側の neighbour が未解決のために kernel へ渡した payload は kernel が減らすので、neighbour が解決するまで、そのパケットは 2 hop を使います。
+
 ## IFACE-IN circuit
 
 IFACE-IN はサービスからの戻りを受ける attachment circuit で、1 proxy segment 専用です。draft のとおり control plane が 1:1 を enforce します。`service_ingress_map` の bind は `CreateServiceIngress` が `UpdateNoExist` で行い、kernel 側の atomic な存在検査で二重 bind を弾きます。同一 SID の再 bind だけは update として許し、rollback 用に旧値を返します。bind が指す SID がもうその circuit の proxy SID でなければ、次にその circuit を bind する proxy SID が同じように引き継ぎ、End.AD の cache の行は消します。このような bind は、bind と SID の書き込みの間に vinberod が止まったときや、削除または移動した SID の unbind が失敗したとき (log に出すだけ) に残ります。`service_ingress_map` は pin するので、引き継がなければその circuit はずっと拒否されます。
@@ -39,7 +41,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 `service_ingress_map` は control plane が書き data plane が読むため read-only partition、`ad_cache_map` は往路の BPF が書くため read-write partition に登録します。`service_return_progs` は plugin から tail call させないため `ValidTailCallMaps` には含めません。容量は `settings.entries.service_ingress.capacity` で両 map まとめて設定します。
 
-`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。同じ理由で、同一 SID の再 bind で behavior か inner type が変わるときも、unbind と同じくその circuit の行を消します。内容が同じ再適用では消しません。End.AD は行を学習し直すまで復路の packet を drop するからです。
+`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。同じ理由で、proxy SID を作り直すときは、新しい SID の entry を書き込んだあとにその circuit の行を消します。ただし、置き換えた entry が同じ action、同じ circuit、同じ inner type だったときは消しません。行はその entry が受けた往路の packet から学習したものだからです。binding ではなく置き換えた entry で判断するので、前の作成が bind と SID の書き込みの間で止まり、新しい binding と古い entry が残ったときも同じ扱いになります。内容が同じ再適用では行を消しません。End.AD は行を学習し直すまで復路の packet を drop するからです。作成が失敗したときも消しません。古い binding を戻すので、古い entry が行とともに使われ続けます。
 
 ## End.AS 静的 proxy
 
@@ -88,6 +90,12 @@ inner はサービス由来で信頼境界の外側です。この変更前は l
 復路の各 target は !ctx / bounds 失敗 / slot 未実装 / ctx write 失敗ですべて XDP_DROP です。front door の tail call 失敗も drop に落とします。IFACE-IN は専用線なので、raw フレームを通常 pipeline に漏らさないためです。
 
 FIB miss の扱いは AS / AD と AM で分けます。AS と AD は復路で新しい outer encapsulation を組み立てるため、FIB miss を XDP_DROP に統一します。組み立て済みの SR パケットを service 側の kernel stack に渡すのは意図した経路ではないためです。AM は service 由来の well-formed な SRv6 パケットの DA を書き換えるだけで新規に組み立てないため、FIB miss 時に kernel へ渡して routing させるのは妥当です。
+
+## このノードの次の segment
+
+proxy の次の segment が同じノードの SID のことがあります。たとえば egress PE で VPN の decap の前に firewall を置く `[End.AS, End.DT4]` です。この SID を FIB で引くと、パケットを捨てるか (経路が無い、ノードのアドレス、blackhole)、encap したままノードの外へ送ってしまいます (SID を含む経路がある)。そこで復路は FIB を引く前に新しい DA を `sid_function_map` で引き、見つかればその SID の behavior を同じ処理の中で動かします。End と同じです ([forwarding_model.md](forwarding_model.md#転送の-lookup-chain))。End.AS と End.AD は先に outer header を組み立て、End.AM は先に DA を戻します。その先のパケットの扱いは次の SID の behavior が決め、その SID 自身の FIB miss の扱いもそれに従います。AS と AD の復路は FIB miss で捨てますが、End はそのようなパケットを kernel へ渡します。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel の tail call の上限、または program の無い slot) は、パケットを捨てて `LOCAL_HANDOFF_DROP` を数えます。
+
+これは global VRF の IFACE-IN だけです。tenant の VRF の AC である IFACE-IN では、復路はこれまでどおり次の segment を FIB で引くので、tenant の回線はこの経路で local SID に届きません ([vrf.md](vrf.md#local-sid-と-ac))。そのような chain の次の segment は別のノードに置いてください。global VRF では、End.AS は次の segment を operator が設定した静的な CACHE から、End.AD は SR domain から proxy SID に届いた SRv6 パケットから cache した header から取ります。End.AM は service が返すパケットの SRH から取ります。その SRH を書くのは service で、DA の確認が縛るのは service 自身も書く Segment List[0] だけなので、service はこのノードの SID を含めてどの SID でも指定できます。これは global VRF が proxy の回線ではないどの port にも与える範囲です。そのような port では local SID が動くためです。この範囲を持たせてはいけない service は、tenant の VRF の AC に置いてください。
 
 front door は、circuit の payload 型に合わないフレーム (IPv4 circuit の ARP など) を kernel に渡します。L3 circuit では、payload 型に合っていても次のパケットを kernel に渡します。Neighbor Discovery や link-local と multicast 宛てのパケットを drop したり proxy へ encap したりすると、circuit の neighbour 状態や routing protocol を維持できないためです。予約済みの IPv4 の 240.0.0.0/4 も、unicast の宛先としては使わないので kernel に渡します。
 

@@ -408,11 +408,18 @@ struct sid_aux_entry {
             __u8 _pad;
         } gtp4e;                                           // 8 bytes
 
-        // End.M.GTP6.D: GTP-U IPv6 decode
+        // End.M.GTP6.D: GTP-U IPv6 decode. num_segments, src_addr and
+        // segments are SR Policy B and source S bound to the SID (RFC 9433
+        // §6.3), which a GTP-U/IPv6 packet without an SRH to the SID is
+        // encapsulated into; num_segments 0 binds none, the layout entries
+        // written before the policy existed have.
         struct {
             __u8 args_offset;
-            __u8 _pad[7];
-        } gtp6d;                                           // 8 bytes
+            __u8 num_segments;
+            __u8 _pad[6];
+            __u8 src_addr[IPV6_ADDR_LEN];
+            __u8 segments[MAX_SEGMENTS][IPV6_ADDR_LEN];
+        } gtp6d;                                           // 184 bytes
 
         // End.M.GTP6.E: GTP-U to IPv6
         struct {

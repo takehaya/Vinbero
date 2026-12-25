@@ -643,6 +643,8 @@ type SettingConfig struct {
 	// local SIDs allocate around held addresses. A plugin SID is held for its
 	// plugin's name, the SID's name and its decap VRF, not for the plugin's
 	// module: a plugin registered again under the same name takes it back.
+	// A hold lasts through a restart only with pin_maps: the held keys are
+	// in the pinned maps, and without them a restart ends every hold.
 	SidHoldTimeSec uint32 `yaml:"sid_hold_time_sec,omitempty" default:"0"`
 }
 
@@ -756,7 +758,10 @@ type EntriesConfig struct {
 	// IFACE-IN return map (service_ingress_map) and the End.AD dynamic
 	// cache (ad_cache_map) are keyed by the proxy attachment circuit.
 	ServiceIngress EntryCapacityConfig `yaml:"service_ingress,omitempty"`
-	MaxSegments    int                 `yaml:"max_segments,omitempty" default:"10"`
+	// MaxSegments is read and has no effect: a segment list holds at most
+	// bpf.MaxSegments (10) segments, fixed when the data plane is built.
+	// vinberod warns when it is set to another value.
+	MaxSegments int `yaml:"max_segments,omitempty" default:"10"`
 }
 
 // EntryCapacityConfig holds capacity setting for a single entry type

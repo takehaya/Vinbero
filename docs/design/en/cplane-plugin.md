@@ -752,7 +752,13 @@ The host logs the cause as a warning once per fault, and not again when a replay
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
 plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
 number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a reason is
-`the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
+`the plugin reported its input incomplete`. However many `INPUT_INCOMPLETE` results one status
+holds, the input fails once, for the reason of the first result (cut at 512 bytes). Before it
+decodes a status the host cuts its results to the number of events it delivered plus one, for a result
+about the whole batch such as the `INPUT_INCOMPLETE` the SDK's resolver adds after the result of each event
+when its work budget runs out. The first `INPUT_INCOMPLETE` is kept even past that number. `QUARANTINE`
+results are counted (`quarantined`) and logged in one line per batch, at most once a minute while
+the same reason repeats. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done
 cannot be published, so the host replays once more after the deletion. Unless a replay is already
 asked for, that replay waits as one after a replay that failed again (from 1 second after an input
@@ -776,7 +782,8 @@ SID's address only for the hold, so it is safe if the 25 seconds of propagation 
 fit within the hold. With a hold of 0 (the default) nothing is protected, but the 5-second grace
 for waiting on delivery existed before, so up to 5 seconds is allowed. An operator who wants to
 avoid stale forwarding chooses `REMOVE` or `STRICT`. This check assumes the local node's
-setting is the same across the whole domain.
+setting is the same across the whole domain, and that a node keeps its holds through a
+restart, which needs `settings.pin_maps` there ([configuration.md](configuration.md#settingssid_hold_time_sec)).
 
 For an owner with keyed groups, the sweeper runs a full apply every 30 seconds even without a
 declaration, and repairs entries changed outside the reconciler. When the apply fails, it waits
@@ -888,6 +895,13 @@ What the host provides. All are imported from the `vinbero` module.
 neither stdout nor a filesystem, so without log a plugin author has no way to investigate.
 Without a clock, liveness logic cannot be written. No other nondeterministic input is added
 until it is needed.
+
+A `log` line holds at most 4096 bytes, and lines past 64 a second are dropped, with one line the
+next second giving the number dropped. The warnings for an `apply_begin`, `apply_put` or
+`apply_commit` the host refused are written per kind for the first refusal and whenever the error
+changes; while the same error repeats it is counted and written at most once a minute with that count
+(`repeated`); the line of a changed error carries the number of failures not written since the line before (`unlogged_before`). Errors that differ only in their numbers (a transaction id, a count) are the same error. A line for a changed error counts against the same limit as `log`, and a string the
+plugin chose is cut at 512 bytes where the host quotes it.
 
 In the daemon, `on_tick` and `now_monotonic` share the same clock from startup, and
 recreating an instance does not move its origin. In the harness, the time advanced with
@@ -1419,7 +1433,18 @@ quotas, and composition uses the sum of the headend and advertisement quotas. Th
 4096 and the upper bound 131072; even with an unlimited quota, one declaration is capped there.
 A local SID declaration can also hold up to the number of SIDs the plugin holds, so that the held
 set can be declared again after the quota is lowered.
-A declaration's size limit is 512 bytes (wire size) per allowed entry, and the limit is never below 16 MiB.
+A declaration's size is not its wire size but what the host allocates to decode it (the struct of each
+message, strings, and the arrays of repeated fields), because an empty entry is 2 bytes on the wire and
+over 100 decoded. The limit is twice the earlier limit on the wire size (512 bytes per allowed entry,
+never below 16 MiB) plus 6144 bytes per entry. An entry the host takes, in the form a protobuf encoder
+writes, even alone in a chunk, costs no more than twice its wire size plus 6144 bytes (a headend with ten
+segments is about 1.2 KiB for 514 bytes; a route with 32 large communities and 16 sub-sub-TLVs of 1 byte,
+among the costliest per wire byte, about 4.6 KiB for 269), so a declaration within the earlier limit is
+still within it. Only forms no encoder writes (unknown fields, which the host does not read, a field given
+more than once, packed values split over records) and a group without headends naming small numbers as
+sources (the host hands out only large ones) cost more. At the default quotas the limit is 56 MiB,
+80 MiB for a composition. The host checks this size and that the transaction exists before it decodes
+a chunk, and refuses a chunk over the limit without decoding it.
 With an old host that does not send the envelope's `max_paths`, or a guest built with an old SDK
 that does not know the field, the default stays at 4096 paths, so holding more routes than that
 needs both host and guest at this version. Without the envelope's call timeout, from an old host or
@@ -1536,7 +1561,7 @@ sent. Without this, a withdraw that arrived later would delete another producer'
 and the deleted side would stay convinced it is still advertising.
 
 Duplicate advertises are refused too. There is only one path per NLRI, so overwriting would
-discard the UUID of the producer that sent first; when the later sender withdraws, the route
+discard the record of the path the first sender advertised; when the later sender withdraws, the route
 itself disappears, while the first sender, convinced it is still advertising, does not put it
 back. The first sender keeps it, and the refused side is given the reason.
 
@@ -1708,7 +1733,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | code | reason for the refusal |
 |---|---|
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
-| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. |
+| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. Every plugin call also answers this when the plugin store directory could not be created at startup; the message names the path, and it lasts until a restart with a usable path ([persistence.md](persistence.md)). |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
 | `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module that could not finish initialization or configure. |
 
@@ -2209,8 +2234,10 @@ The example is in `sdk/examples/cplane-custom-behavior`. It builds its headend f
 does not use reflection, and its compatibility with the generated protobuf types the daemon uses is
 tested.
 The registration is read with `guest.Grants()`, and the configuration is decoded as JSON with `jsonconfig`.
-`jsonconfig` requires `schema_version` and, at every level, refuses unknown keys, keys whose case
-does not match the json name, duplicate keys in the same object, `null`, and multiple JSON values.
+`jsonconfig` requires `schema_version` and, at every level (inside arrays and map values too),
+refuses unknown keys, keys whose case does not match the json name, duplicate keys in the same
+object, `null`, and multiple JSON values. It also refuses more elements than a fixed-length Go array
+holds.
 It uses `encoding/json`, so it is a package separate from the base SDK.
 
 A harness for trying a plugin without a daemon is in `sdk/go/cplaneharness`.

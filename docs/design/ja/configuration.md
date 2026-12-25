@@ -211,6 +211,8 @@ settings:
 
 削除した SID のアドレスを、その SID を入れた主体のために保留しておく秒数です。保留中のアドレスに届いたパケットは捨て、そこへ SID を入れ直せるのは同じ主体だけです。保留は `vinbero sid hold list` で確認でき、`vinbero sid hold release` で終えられます。`0` では削除したアドレスをすぐに空け、起動時には前回の実行が残した保留も終えます。
 
+保留が再起動を越えて続くのは `settings.pin_maps.enabled: true` のときだけです。保留中のアドレスは pin した map に残ります。保留の終わる時刻は保存しないので、起動は見つけた保留中のアドレスをそれぞれ改めて保留時間いっぱい保留します。`pin_maps` が無効 (既定) なら、保留はすべて vinberod の停止で終わります。再起動の後は、直前に削除した SID のアドレスが、ほかの node がまだそこへ送っている間に別の VRF や plugin に割り当てられることがあります。この設定が `0` でなく `pin_maps` が無効なら、vinberod は起動時に warning を出します。
+
 prefix が /48 より短い SID は保留しません。どの値でもすぐに空けて info の log を出し、以前の版が残したその保留も起動時に終えます。保留中のアドレスは、その下にある既定の VRF の IPv6 パケットのうち、より長い SID に一致しないものをすべて捨てます。そのため `::/0` などの短い prefix を保留すると、SRv6 かどうかによらず、その下のすべてのアドレスへの通信を保留の間ずっと捨ててしまいます。通常の locator が与える SID は /48 以上です (F3216 の uSID locator の uN、uT、End.LBS が /48 です)。prefix の短い classic の locator や、block の短い REPLACE-C-SID の locator は、より短い SID を与えることがあり (block 16、node 8、function 8 なら /32)、その SID も保留しません。
 
 `0` 以外の値を設定したとき、保留中のアドレスを割り当てで避けるのは、BGP、EVPN、`vinbero sid create --locator-ref`、plugin が locator から SID を割り当てる処理です。これらは、ほかの主体のために保留中のアドレスを使わずに、次の function の値を割り当てます。function の値を指定した要求は、そのアドレスが保留中であることを示して拒否します。
@@ -235,6 +237,7 @@ Bridge Domain の BUM 複製モード。詳細は [bum_mode.md](bum_mode.md) を
 | `bum_mode` | string | `tc` | 全 BD の既定。`tc` か `xdp`。`xdp` は `internal.bpf.device_mode` が `generic` か `driver` のときに使え、PREEMPT_RT のカーネルでは使えない。generic XDP の broadcast のコピーがバッファを共有するカーネルでは、起動時に検出して tc で動く |
 | `bridge_domains[].bd_id` | int | - | 上書きする BD |
 | `bridge_domains[].bum_mode` | string | 既定に従う | その BD のモード |
+| `bridge_domains[].max_learned_macs` | int | `0` (上限なし) | その BD が `fdb_map` に持てる動的なエントリーの数の上限。data plane が circuit や core から学習した MAC と、kernel の bridge が通知した MAC を数えます (bridge 自身の FDB には上限を設けません)。上限を超えると、新しい MAC からのフレームは転送しますが MAC は `fdb_map` に書かず、その MAC 宛てのフレームは flood します。tc モードの BD では、bridge が学習した port にそのフレームを届けます。route や RPC が書いたエントリーは数えません |
 
 ```yaml
 settings:
@@ -243,7 +246,11 @@ settings:
     bridge_domains:
       - bd_id: 200
         bum_mode: tc
+      - bd_id: 300
+        max_learned_macs: 500
 ```
+
+`fdb_map` は全 BD の MAC で共有する 1 つの table です (`settings.entries.fdb.capacity`)。上限がないと、多くの送信元 MAC からフレームを送る circuit が 1 つあれば table が埋まり、どの BD も新しい MAC を学習できなくなり、route や RPC によるエントリーの書き込みも失敗します。`max_learned_macs` で BD ごとの取り分を抑えられます。vinberod がエントリーを消すと (ageing、circuit の喪失、bridge の通知、flush)、その分はすぐに空きます。上限は厳密ではありません。同時に学習する CPU があるときや、vinberod が数を書く間に data plane が数を足したときは、30 秒ごとに数え直すまで、BD が上限をいくらか超えることがあります。上限に達した BD では、ほかの PE からこの PE に移ってきたホストも引き継ぎません。ほかの PE の RT2 のエントリーは、その PE が RT2 を取り下げるまで残ります。BD が上限に達すると vinberod は warning を log に出します。
 
 ### `settings.entries.*.capacity`
 
@@ -255,13 +262,13 @@ settings:
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
-| `fdb.capacity` | `1024` | `fdb_map` |
+| `fdb.capacity` | `1024` | `fdb_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` はこの 8 倍) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` と `ad_cache_map` (どちらも proxy circuit がキー) |
-| `max_segments` | `10` | SRv6 segment list の最大長 |
+| `max_segments` | `10` | 効果はありません。segment list は最大 10 個で、data plane の build 時に決まります。別の値も受け付け、vinberod は起動時に warning を出します |
 
 ```yaml
 settings:
@@ -270,7 +277,6 @@ settings:
       capacity: 8192
     fdb:
       capacity: 65536
-    max_segments: 10
 ```
 
 ### `settings.cplane_plugins.*`
@@ -281,14 +287,14 @@ control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 
 |---|---|---|
 | `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
-| `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先 |
-| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限。1 回の宣言は 131072 件まで |
+| `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先。directory がなく作れないときも起動は止めず、store なしで動いて plugin の RPC を断る ([persistence.md](persistence.md)) |
+| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、書き込む前に拒否する |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
 | `limits.max_memory_pages` | `1024` (64 MiB) | WASM の linear memory の上限。単位は 64 KiB の page。最大 65536 (4 GiB) で、それを超える値は起動時に拒否する |
 | `limits.call_timeout_ms` | `2000` | guest を 1 回呼ぶときの時間の上限。超えると instance を作り直す |
-| `limits.max_buffer_bytes` | `4194304` (4 MiB) | 1 回の event batch や返り値の大きさの上限 |
+| `limits.max_buffer_bytes` | `4194304` (4 MiB) | 1 回の event batch や返り値、`apply_put` の chunk の大きさの上限。Go SDK は chunk を 32 KiB までにまとめるので、32768 未満にすると、daemon は起動時に warning を出し、native の controller は chunk をこの上限に合わせます。WASM の plugin の大きすぎる chunk は拒否し、log に出します |
 
 ```yaml
 settings:

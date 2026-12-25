@@ -31,6 +31,11 @@ Where it differs from the built-in H.Encaps:
   of the ingress port when that port is enslaved to the VRF device, a
   table that ends in an unreachable default and may hold a tenant route
   that covers the SID.
+- An expiring packet (TTL 1 or less) goes to the kernel unchanged, whatever
+  the kernel's route for it. The built-in first makes the kernel's lookup
+  and drops a packet the kernel would not forward, because the kernel's ICMP
+  unreachable would end a traceroute at this node. Otherwise both spend one
+  hop of the TTL, as a router does.
 
 ## Build and register
 

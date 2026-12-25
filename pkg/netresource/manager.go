@@ -1,6 +1,7 @@
 package netresource
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -158,7 +159,17 @@ func (m *ResourceManager) Reconcile() error {
 		m.openHeldTablesLocked()
 		for i := range m.state.IRBs {
 			irb := &m.state.IRBs[i]
-			if err := m.reconcileIRBLocked(irb); err != nil {
+			err := m.reconcileIRBLocked(irb)
+			if errors.Is(err, ErrIRBBridgeClosed) {
+				// The bridge has changed under the record (a CNI L2
+				// network took it): the gateway cannot work there, and
+				// the rest of the node can. The record stays for a
+				// detach or a repaired bridge.
+				m.logger.Error("Reconcile: not putting the IRB on its bridge; detach the IRB or repair the bridge",
+					zap.String("bridge", irb.BridgeName), zap.String("vrf", irb.OwnerVRF), zap.Error(err))
+				continue
+			}
+			if err != nil {
 				return fix("irb "+irb.BridgeName, err)
 			}
 		}
