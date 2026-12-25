@@ -1,6 +1,7 @@
 package opaquecontroller
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"sort"
@@ -25,6 +26,11 @@ type Controller struct {
 
 // New validates data against grants, declares the local parameterized SID when
 // configured for origination, and returns a ready Controller.
+//
+// A kind the registration grants but the configuration does not use is
+// declared empty, advertisements before the local SID they name: an earlier
+// instance under the same name may have declared it, and the host keeps an
+// instance's sets until the plugin replaces them.
 func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
 	if log == nil {
 		log = func(cplane.LogLevel, string) {}
@@ -33,15 +39,21 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 	if err != nil {
 		return nil, err
 	}
+	wantLocal := len(cfg.Sessions) > 0 && cfg.Locator != "" && cfg.EndpointSlot != 0 && hasCap(grants, cplane.CapabilityLocalSID)
 	c := &Controller{
 		cfg:        cfg,
 		grants:     grants,
 		client:     client,
 		log:        log,
 		view:       cplane.NewOpaqueRouteView(),
-		wantLocal:  len(cfg.Sessions) > 0 && cfg.Locator != "" && cfg.EndpointSlot != 0 && hasCap(grants, cplane.CapabilityLocalSID),
-		canAdv:     len(cfg.Sessions) > 0 && hasCap(grants, cplane.CapabilityAdvertise),
+		wantLocal:  wantLocal,
+		canAdv:     wantLocal && hasCap(grants, cplane.CapabilityAdvertise),
 		canHeadend: hasCap(grants, cplane.CapabilityHeadend) && len(cfg.receive) > 0,
+	}
+	if !c.canAdv && hasCap(grants, cplane.CapabilityAdvertise) {
+		if err := ignoreRefused(c.client.ApplyAdvertise(nil)); err != nil {
+			return nil, fmt.Errorf("opaquecontroller: withdraw advertisements: %w", err)
+		}
 	}
 	if c.wantLocal {
 		if err := c.client.ApplyLocalSIDs([]cplane.LocalSID{{
@@ -52,8 +64,22 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		}}); err != nil {
 			return nil, fmt.Errorf("opaquecontroller: declare local sid: %w", err)
 		}
+	} else if hasCap(grants, cplane.CapabilityLocalSID) {
+		if err := ignoreRefused(c.client.ApplyLocalSIDs(nil)); err != nil {
+			return nil, fmt.Errorf("opaquecontroller: release local sid: %w", err)
+		}
 	}
 	return c, nil
+}
+
+// ignoreRefused drops ErrBeginRefused from clearing a kind: the host refuses
+// to open a declaration of a kind the registration does not grant, and then
+// there is nothing of that kind to clear.
+func ignoreRefused(err error) error {
+	if errors.Is(err, cplane.ErrBeginRefused) {
+		return nil
+	}
+	return err
 }
 
 // Update ingests a host EventBatch and reconciles advertisements and headend

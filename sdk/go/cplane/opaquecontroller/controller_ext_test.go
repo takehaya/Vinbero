@@ -3,6 +3,7 @@ package opaquecontroller_test
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -130,8 +131,10 @@ func TestNewDeclaresParameterizedLocalSID(t *testing.T) {
 			newController(t, tc.config, tc.grants, host)
 			decls := host.declared(t, cplane.LocalSIDs)
 			if tc.want == nil {
-				if len(host.decls) != 0 {
-					t.Fatalf("New declared %d sets, want none", len(host.decls))
+				for _, d := range decls {
+					if len(d.LocalSids) != 0 {
+						t.Fatalf("New declared local SIDs %v, want none", d.LocalSids)
+					}
 				}
 				return
 			}
@@ -143,6 +146,74 @@ func TestNewDeclaresParameterizedLocalSID(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A kind the registration grants but the configuration leaves unused is
+// declared empty, advertisements first, so re-registering under the same name
+// with fewer sessions withdraws what the earlier instance declared.
+func TestNewClearsUnusedKinds(t *testing.T) {
+	headendOnly := withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityHeadend} })
+	tests := []struct {
+		name   string
+		config string
+		grants cplane.Grants
+		want   []cplane.Kind
+	}{
+		{"no sessions", `{"locator":"main","endpoint_slot":40}`, senderGrants, []cplane.Kind{cplane.Advertise, cplane.LocalSIDs}},
+		{"no locator to allocate from", `{"endpoint_slot":40,"sessions":[{"prefix":"10.0.0.0/8"}]}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Locators = []string{"main", "backup"} }),
+			[]cplane.Kind{cplane.Advertise, cplane.LocalSIDs}},
+		{"local_sid not granted", senderConfig,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityAdvertise} }),
+			[]cplane.Kind{cplane.Advertise}},
+		{"advertise not granted", `{"locator":"main","endpoint_slot":40}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityLocalSID} }),
+			[]cplane.Kind{cplane.LocalSIDs}},
+		{"neither granted", `{}`, headendOnly, nil},
+		{"sessions to originate", senderConfig, senderGrants, []cplane.Kind{cplane.LocalSIDs}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: allFeatures}
+			newController(t, tc.config, tc.grants, host)
+			var kinds []cplane.Kind
+			for _, d := range host.decls {
+				kinds = append(kinds, d.kind)
+			}
+			if !slices.Equal(kinds, tc.want) {
+				t.Fatalf("New declared kinds %v, want %v", kinds, tc.want)
+			}
+			for _, chunk := range host.declared(t, cplane.Advertise) {
+				if len(chunk.AdvertisedRoutes) != 0 {
+					t.Errorf("advertised %v, want an empty set", chunk.AdvertisedRoutes)
+				}
+			}
+		})
+	}
+}
+
+// A host that refuses to open a kind the plugin does not hold has nothing of
+// that kind to clear, so the refusal does not fail the configuration.
+func TestNewClearingRefusedIsNotAnError(t *testing.T) {
+	host := &refusingHost{recordingHost: recordingHost{features: allFeatures}}
+	c, err := opaquecontroller.New([]byte(`{}`), cplane.Grants{OpaqueFamilies: []string{"slice_session_v4"}}, &cplane.Client{Host: host}, nil)
+	if err != nil || c == nil {
+		t.Fatalf("New = (%v, %v), want a controller", c, err)
+	}
+	if host.begins != 2 {
+		t.Fatalf("New opened %d declarations, want the advertisement and local SID clears", host.begins)
+	}
+}
+
+// refusingHost refuses to open every declaration.
+type refusingHost struct {
+	recordingHost
+	begins int
+}
+
+func (h *refusingHost) Begin(cplane.Kind) uint64 {
+	h.begins++
+	return 0
 }
 
 func withGrants(g cplane.Grants, f func(*cplane.Grants)) cplane.Grants {
@@ -247,7 +318,7 @@ func TestAdvertiseFollowsLocalSID(t *testing.T) {
 }
 
 func TestAdvertiseDefaultsAndGating(t *testing.T) {
-	sessions := `"sessions":[{"prefix":"10.9.0.0/16","qfi":1,"session_arg":2}]`
+	sessions := `"locator":"main","endpoint_slot":40,"sessions":[{"prefix":"10.9.0.0/16","qfi":1,"session_arg":2}]`
 	tests := []struct {
 		name       string
 		config     string
@@ -537,8 +608,8 @@ func TestHeadendGating(t *testing.T) {
 		c, _ := newController(t, receiverConfig,
 			withGrants(receiverGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityAdvertise} }), host)
 		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
-		if len(host.decls) != 0 {
-			t.Fatalf("declared %d sets without the headend capability", len(host.decls))
+		if sets := headendSets(t, host); len(sets) != 0 {
+			t.Fatalf("declared %d headend sets without the headend capability", len(sets))
 		}
 	})
 	t.Run("no IPv4 receive scope", func(t *testing.T) {
