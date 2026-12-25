@@ -163,6 +163,13 @@ RIB scan results. `builtinView` serializes state transitions and callback calls 
 the existing lock. The delivery history is a record of what was decided to pass to the
 callback; it does not show that the kernel was updated. VPN uses family / prefix and
 other families use the NLRI as the aggregation key, through the same transition logic.
+While no path of a group is claimed, an event decides only its own path, so its cost does
+not grow with the number of paths of its prefix (one prefix in many VRFs arrives as one path
+per RD). The claims of the other paths are read again at the group's next event after a
+claim or delegation changes, on Refresh, and on a RIB rescan that finds a claimed path.
+While a delegation matcher is installed (the control-plane plugin manager installs one for
+every plugin registered with an input policy) every event reads them, because a matcher can
+depend on configuration the demux does not see, such as a VRF's import route targets.
 
 The demux enforces two rules.
 
