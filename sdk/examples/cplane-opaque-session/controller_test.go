@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -20,8 +22,10 @@ type fakeHost struct {
 	// refused how many it did refuse.
 	fail    map[cplane.Kind]int
 	refused map[cplane.Kind]int
-	// applied lists the kinds of the commits the host accepted, in order.
+	// applied lists the kinds of the commits the host accepted, in order,
+	// and last holds the chunks of the newest accepted commit of each kind.
 	applied []cplane.Kind
+	last    map[cplane.Kind][]byte
 }
 
 // testGrants grants the headend prefixes the tests receive from.
@@ -38,6 +42,7 @@ func newFakeHost() *fakeHost {
 		commits: make(map[cplane.Kind]int),
 		fail:    make(map[cplane.Kind]int),
 		refused: make(map[cplane.Kind]int),
+		last:    make(map[cplane.Kind][]byte),
 	}
 }
 
@@ -59,6 +64,7 @@ func (h *fakeHost) Put(gen uint64, chunk []byte) cplane.Status {
 
 func (h *fakeHost) Commit(gen uint64) cplane.Status {
 	kind := h.active[gen]
+	data := bytes.Join(h.staged[gen], nil)
 	delete(h.active, gen)
 	delete(h.staged, gen)
 	if h.fail[kind] > 0 {
@@ -68,6 +74,7 @@ func (h *fakeHost) Commit(gen uint64) cplane.Status {
 	}
 	h.commits[kind]++
 	h.applied = append(h.applied, kind)
+	h.last[kind] = data
 	return cplane.StatusOK
 }
 
@@ -234,17 +241,6 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 	}})
 	if host.commits[cplane.Kind(3)] != 3 {
 		t.Fatalf("advertise commits after revocation = %d, want 3", host.commits[cplane.Kind(3)])
-	}
-
-	aux := EncodeAux(1, 2, 0x00001001, 0)
-	if len(aux) != auxLen || aux[0] != 1 || aux[1] != 1 || aux[2] != 2 || aux[3] != 0 ||
-		binary.BigEndian.Uint32(aux[4:8]) != 0x00001001 || binary.BigEndian.Uint32(aux[8:12]) != 0 {
-		t.Fatalf("unexpected EncodeAux bytes without prev: %x", aux)
-	}
-	auxPrev := EncodeAux(1, 2, 0x00002002, 0x00001001)
-	if len(auxPrev) != auxLen || auxPrev[3] != auxFlagHasPrevArg ||
-		binary.BigEndian.Uint32(auxPrev[4:8]) != 0x00002002 || binary.BigEndian.Uint32(auxPrev[8:12]) != 0x00001001 {
-		t.Fatalf("unexpected EncodeAux bytes with prev: %x", auxPrev)
 	}
 }
 
@@ -641,5 +637,91 @@ func TestController_ReceivePrefixesFollowGrantedScope(t *testing.T) {
 				t.Errorf("warnings %q, want %q", logs, tc.wantLog)
 			}
 		})
+	}
+}
+
+func TestEncodeAux(t *testing.T) {
+	aux := EncodeAux(1, 2, []uint32{0x1001, 0x2002})
+	want := []byte{auxSchemaVer, 1, 2, 2, 0, 0, 0x10, 0x01, 0, 0, 0x20, 0x02}
+	if !bytes.Equal(aux, want) {
+		t.Fatalf("EncodeAux = %x, want %x", aux, want)
+	}
+	if aux := EncodeAux(1, 0, nil); !bytes.Equal(aux, []byte{auxSchemaVer, 1, 0, 0}) {
+		t.Fatalf("EncodeAux without arguments = %x", aux)
+	}
+	many := make([]uint32, maxSessionArgs+1)
+	for i := range many {
+		many[i] = uint32(i + 1)
+	}
+	aux = EncodeAux(1, 2, many)
+	if len(aux) != auxHeaderLen+4*maxSessionArgs || aux[3] != maxSessionArgs ||
+		binary.BigEndian.Uint32(aux[len(aux)-4:]) != maxSessionArgs {
+		t.Fatalf("EncodeAux of %d arguments = %x, want the first %d", len(many), aux, maxSessionArgs)
+	}
+}
+
+// One SID serves every local session, so the endpoint's aux lists the
+// argument of each: a session whose argument differs from the first one's
+// must not have its traffic dropped in XDP.
+func TestController_AuxAcceptsEverySessionArgument(t *testing.T) {
+	tests := []struct {
+		name       string
+		sessions   string
+		prev       string
+		wantArgs   []uint32
+		wantLogged bool
+	}{
+		{"two sessions with their own arguments",
+			`[{"prefix": "10.1.0.0/24", "session_arg": 4097}, {"prefix": "10.3.0.0/24", "session_arg": 4098}]`, "",
+			[]uint32{4097, 4098}, false},
+		{"a shared argument is listed once",
+			`[{"prefix": "10.1.0.0/24", "session_arg": 4097}, {"prefix": "10.3.0.0/24", "session_arg": 4097}]`, "",
+			[]uint32{4097}, false},
+		{"the previous argument after the sessions'",
+			`[{"prefix": "10.1.0.0/24", "session_arg": 8194}]`, `"prev_session_arg": 4097,`,
+			[]uint32{8194, 4097}, false},
+		{"no sessions accept nothing", `[]`, "", nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newFakeHost()
+			cfg := strings.Replace(retryConfig, `"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}]`,
+				tc.prev+`"local_sessions": `+tc.sessions, 1)
+			if _, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, nil); err != nil {
+				t.Fatal(err)
+			}
+			want := EncodeAux(1, 0, tc.wantArgs)
+			if !bytes.Contains(host.last[cplane.LocalSIDs], want) {
+				t.Fatalf("local SID declaration %x does not carry the aux %x", host.last[cplane.LocalSIDs], want)
+			}
+		})
+	}
+}
+
+// More distinct arguments than the aux holds still load: the endpoint
+// accepts the first maxSessionArgs and the rest are named in a warning.
+func TestController_TooManySessionArguments(t *testing.T) {
+	var sessions []string
+	for i := 0; i <= maxSessionArgs; i++ {
+		sessions = append(sessions, fmt.Sprintf(`{"prefix": "10.1.%d.0/24", "session_arg": %d}`, i, i+1))
+	}
+	cfg := strings.Replace(retryConfig, `"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}]`,
+		`"local_sessions": [`+strings.Join(sessions, ",")+`]`, 1)
+	host := newFakeHost()
+	var warnings []string
+	ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ctrl.cfg.args) != maxSessionArgs || !slices.Equal(ctrl.cfg.unaccepted, []uint32{maxSessionArgs + 1}) {
+		t.Fatalf("accepted %d arguments, left out %v", len(ctrl.cfg.args), ctrl.cfg.unaccepted)
+	}
+	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for [%d]", maxSessionArgs, maxSessionArgs+1)
+	if !slices.Contains(warnings, want) {
+		t.Errorf("warnings %q, want %q", warnings, want)
 	}
 }

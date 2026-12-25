@@ -13,12 +13,14 @@ import (
 )
 
 const (
-	opaqueNLRILen       = 12
-	auxLen              = 12
-	auxSchemaVer        = 1
-	auxFlagHasPrevArg   = 0x01
-	sidArgBits          = 32
-	maxGroupsPerCommit  = 256
+	opaqueNLRILen = 12
+	auxHeaderLen  = 4
+	auxSchemaVer  = 2
+	// maxSessionArgs is how many arguments fit plugin_raw after the header
+	// (OPAQUE_SESSION_MAX_ARGS in plugin-opaque-session).
+	maxSessionArgs     = 63
+	sidArgBits         = 32
+	maxGroupsPerCommit = 256
 )
 
 // SessionSpec describes one local customer prefix advertised over the custom
@@ -52,6 +54,11 @@ type Config struct {
 
 	receive []netip.Prefix
 	clipped []string
+	// args are the session arguments the endpoint accepts: each distinct
+	// session_arg in order, then prev_session_arg, at most maxSessionArgs.
+	// unaccepted are the ones that did not fit.
+	args       []uint32
+	unaccepted []uint32
 }
 
 // OpaqueSessionNLRI is the 12-byte wire schema carried in the custom (AFI, SAFI)
@@ -100,18 +107,21 @@ func DecodeOpaqueSessionNLRI(raw []byte) (OpaqueSessionNLRI, error) {
 	}, nil
 }
 
-// EncodeAux encodes the 12-byte plugin_opaque_session_aux struct shared with the
-// XDP endpoint plugin (network-order __be32 expected_arg and optional prev_expected_arg).
-func EncodeAux(minVer, agreedVer uint8, expectedArg, prevArg uint32) []byte {
-	out := make([]byte, auxLen)
+// EncodeAux encodes the plugin_opaque_session_aux struct shared with the XDP
+// endpoint plugin: a 4-byte header with the argument count, then each accepted
+// argument as a network-order __be32. One SID serves every local session, so
+// the endpoint accepts any of the listed arguments. Arguments past
+// maxSessionArgs are left out.
+func EncodeAux(minVer, agreedVer uint8, args []uint32) []byte {
+	args = args[:min(len(args), maxSessionArgs)]
+	out := make([]byte, auxHeaderLen+4*len(args))
 	out[0] = auxSchemaVer
 	out[1] = minVer
 	out[2] = agreedVer
-	if prevArg != 0 {
-		out[3] = auxFlagHasPrevArg
+	out[3] = byte(len(args))
+	for i, arg := range args {
+		binary.BigEndian.PutUint32(out[auxHeaderLen+4*i:], arg)
 	}
-	binary.BigEndian.PutUint32(out[4:8], expectedArg)
-	binary.BigEndian.PutUint32(out[8:12], prevArg)
 	return out
 }
 
@@ -152,7 +162,31 @@ func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 	if err := parseSessionSpecs(&cfg, grants.HeadendPrefixes); err != nil {
 		return Config{}, err
 	}
+	cfg.args, cfg.unaccepted = acceptedArgs(cfg.LocalSessions, cfg.PrevSessionArg)
 	return cfg, nil
+}
+
+// acceptedArgs lists each distinct session argument in configuration order,
+// then prev (zero means none), and splits off what does not fit the aux.
+func acceptedArgs(sessions []SessionSpec, prev uint32) (args, unaccepted []uint32) {
+	seen := make(map[uint32]struct{}, len(sessions)+1)
+	add := func(arg uint32) {
+		if _, dup := seen[arg]; dup {
+			return
+		}
+		seen[arg] = struct{}{}
+		args = append(args, arg)
+	}
+	for _, s := range sessions {
+		add(s.SessionArg)
+	}
+	if prev != 0 {
+		add(prev)
+	}
+	if len(args) > maxSessionArgs {
+		return args[:maxSessionArgs], args[maxSessionArgs:]
+	}
+	return args, nil
 }
 
 // parseSessionSpecs parses the local sessions and the receive prefixes. The
@@ -299,6 +333,10 @@ func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log 
 		log(cplane.LogWarn, "opaque-session receive prefixes outside the granted headend prefixes: "+
 			strings.Join(cfg.clipped, ", "))
 	}
+	if len(cfg.unaccepted) > 0 {
+		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for %v",
+			maxSessionArgs, cfg.unaccepted))
+	}
 	c := &Controller{
 		cfg:           cfg,
 		client:        client,
@@ -313,13 +351,6 @@ func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log 
 	return c, nil
 }
 
-func (c *Controller) expectedArg() uint32 {
-	if len(c.cfg.LocalSessions) == 0 {
-		return 0
-	}
-	return c.cfg.LocalSessions[0].SessionArg
-}
-
 func (c *Controller) applyLocalSID(agreedVer uint8) error {
 	c.wantAgreed = agreedVer
 	c.sidOwed = true
@@ -329,7 +360,7 @@ func (c *Controller) applyLocalSID(agreedVer uint8) error {
 		Slot:        c.cfg.Slot,
 		DecapVRF:    c.cfg.DecapVRF,
 		ArgumentLen: sidArgBits,
-		AuxRaw:      EncodeAux(c.cfg.MinVer, agreedVer, c.expectedArg(), c.cfg.PrevSessionArg),
+		AuxRaw:      EncodeAux(c.cfg.MinVer, agreedVer, c.cfg.args),
 	}}
 	if err := c.client.ApplyLocalSIDs(sids); err != nil {
 		return err

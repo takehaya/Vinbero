@@ -120,12 +120,14 @@ jobs:
             sudo modprobe vrf
           fi
 
-      # pkg/bpf and pkg/server load this object; they skip without it.
+      # pkg/bpf and pkg/server load the Cplane/Dplane object, and pkg/bpf the
+      # opaque session endpoint; they skip without them.
       - name: Build the Cplane/Dplane packet fixture
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-18 libbpf-dev libelf-dev
           make -C sdk/examples/plugin-custom-cdplane-behavior BPF_CLANG=clang-18
+          make -C sdk/examples/plugin-opaque-session BPF_CLANG=clang-18
 
       # pkg/bpf's TestPluginSlotEquivalence compares these plugins with the
       # built-in programs, TestPluginFlow_SameVerdictForOneELF parses a
