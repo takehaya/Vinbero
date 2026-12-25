@@ -78,11 +78,12 @@ func NewEthernetSegmentServer(mapOps *bpf.MapOperations, reElect func(esi [bpf.E
 
 // warnCircuitsLeft warns when L2 headend circuits carry esi while esi_map no
 // longer says this PE attaches it (es delete, or es create with
-// local_attached=false). The data plane then treats them as single-homed:
-// no DF and no split-horizon check, so a non-DF PE forwards BUM to the
-// multi-homed CE and sends its frames back to the other PEs. Nothing is
-// refused: deleting a segment before its circuits is a teardown order that
-// works once the circuits are gone too.
+// local_attached=false). End.DT2M then leaves them out of nothing: a non-DF
+// PE forwards BUM from remote PEs to the multi-homed CE, and BUM the CE
+// sent through another PE of the segment comes back to it here (the
+// sending side's split-horizon reads the circuit's ESI and still holds).
+// Nothing is refused: deleting a segment before its circuits is a teardown
+// order that works once the circuits are gone too.
 func (s *EthernetSegmentServer) warnCircuitsLeft(esi [bpf.ESILen]byte, change string) {
 	if s.circuits == nil {
 		return
@@ -99,7 +100,7 @@ func (s *EthernetSegmentServer) warnCircuitsLeft(esi [bpf.ESILen]byte, change st
 	for _, c := range cs {
 		names = append(names, circuitName(c))
 	}
-	s.logger.Warn("Ethernet Segment "+change+" while L2 circuits still carry its ESI: they get no DF or split-horizon check and forward BUM as single-homed; delete the circuits or create the segment again as attached",
+	s.logger.Warn("Ethernet Segment "+change+" while L2 circuits still carry its ESI: BUM from remote PEs reaches them whether or not this PE is the DF, and without the receive split-horizon; delete the circuits or create the segment again as attached",
 		zap.String("esi", bpf.FormatESI(esi)), zap.Strings("circuits", names))
 }
 
