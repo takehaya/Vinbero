@@ -48,10 +48,26 @@ type bridgeVlanPort struct {
 	name, bridge string
 }
 
+// linkDumpAttempts is how many times a link dump the kernel interrupts
+// (netlink.ErrDumpInterrupted: the links changed meanwhile) is read.
+const linkDumpAttempts = 5
+
 // netlinkBridgeVlanPorts lists the VLAN devices that are ports of a
 // bridge, by their lower device's ifindex and VLAN ID.
 func netlinkBridgeVlanPorts() (map[portVLAN]bridgeVlanPort, error) {
-	links, err := netlink.LinkList()
+	return bridgeVlanPortsOf(netlink.LinkList)
+}
+
+// bridgeVlanPortsOf is netlinkBridgeVlanPorts over the dump list, read
+// again while the kernel interrupts it.
+func bridgeVlanPortsOf(list func() ([]netlink.Link, error)) (map[portVLAN]bridgeVlanPort, error) {
+	var links []netlink.Link
+	var err error
+	for range linkDumpAttempts {
+		if links, err = list(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
@@ -99,16 +115,21 @@ func (c *L2Circuits) warnBridgedVlanDevice(ac l2AC, dev bridgeVlanPort) {
 		zap.String("vlan_device", dev.name), zap.String("bridge", dev.bridge))
 }
 
-// checkSetup warns about the VLAN device setup above that ckt, just
-// created, is part of. It runs once per create of an AC in a BD, never per
-// frame, MAC or route, and reads the host's links for an AC with a VLAN. A
-// failed read is logged and checks nothing. The create itself warns about
-// the BD's ports on segments.
-func (c *L2Circuits) checkSetup(ckt L2Circuit) {
-	if ckt.Entry == nil || ckt.Entry.BdId == 0 || ckt.VLAN == 0 {
-		return
+// CheckCreated warns about the VLAN device setup above that ckts, just
+// created by one request, are part of. It reads the host's links once for
+// all of them, and not at all when none has a VLAN and a BD; never per
+// frame, MAC or route. A failed read is logged and checks nothing. The
+// creates themselves warn about the BDs' ports on segments.
+func (c *L2Circuits) CheckCreated(ckts []L2Circuit) {
+	acs := make([]l2AC, 0, len(ckts))
+	for _, ckt := range ckts {
+		if ckt.Entry != nil && ckt.Entry.BdId != 0 && ckt.VLAN != 0 {
+			acs = append(acs, l2AC{ifindex: ckt.Link.Ifindex, vlan: ckt.VLAN, bd: ckt.Entry.BdId})
+		}
 	}
-	c.checkBridgedVlanDevices([]l2AC{{ifindex: ckt.Link.Ifindex, vlan: ckt.VLAN, bd: ckt.Entry.BdId}})
+	if len(acs) > 0 {
+		c.checkBridgedVlanDevices(acs)
+	}
 }
 
 // checkBridgedVlanDevices warns for each of acs in a BD with a VLAN whose

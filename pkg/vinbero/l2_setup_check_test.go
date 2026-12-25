@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -29,34 +30,42 @@ func warningsWith(logs *observer.ObservedLogs, text string) []observer.LoggedEnt
 
 const vlanWarning = "VLAN device of an L2 headend circuit is a bridge port"
 
-// A create of an AC with a VLAN in a BD warns when the VLAN device of that
-// VLAN on the same port is a bridge port; an AC without a VLAN, another
-// VLAN, a VLAN device on another port, or an AC of BD 0 does not. The
-// warning tells the BUM modes apart: an xdp-mode BD floods to the ACs'
-// ports from XDP, and only the frames that fall back reach the bridge.
-func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
+// The circuits a request created warn when the VLAN device of an AC's VLAN
+// on the same port is a bridge port; an AC without a VLAN, another VLAN, a
+// VLAN device on another port, or an AC of BD 0 does not. The links are
+// read once per request, and not for a request without an AC that could
+// warn. The warning tells the BUM modes apart: an xdp-mode BD floods to the
+// ACs' ports from XDP, and only the frames that fall back reach the bridge.
+func TestL2CircuitsCheckCreatedWarnsBridgedVlanDevice(t *testing.T) {
 	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
 	l2 := LinkID{Name: "eth2", Ifindex: 12, MAC: macB}
 	ports := map[portVLAN]bridgeVlanPort{{11, 100}: {name: "eth1.100", bridge: "br10"}}
 	links := map[uint32]LinkID{11: l1, 12: l2}
 
 	c, _, logs := observedCircuits(t, links, ports)
-	for _, ckt := range []L2Circuit{
-		circuitOn(l1, 0, 10, [bpf.ESILen]byte{}),
-		circuitOn(l1, 200, 10, [bpf.ESILen]byte{}),
-		circuitOn(l2, 100, 10, [bpf.ESILen]byte{}),
-		circuitOn(l1, 100, 0, [bpf.ESILen]byte{}),
-	} {
-		if err := c.Create(ckt); err != nil {
-			t.Fatal(err)
+	dumps := 0
+	c.bridgeVlanPorts = func() (map[portVLAN]bridgeVlanPort, error) {
+		dumps++
+		return ports, nil
+	}
+	create := func(ckts ...L2Circuit) {
+		t.Helper()
+		for _, ckt := range ckts {
+			if err := c.Create(ckt); err != nil {
+				t.Fatal(err)
+			}
 		}
+		c.CheckCreated(ckts)
 	}
-	if got := warningsWith(logs, vlanWarning); len(got) != 0 {
-		t.Fatalf("warned for %v", got)
+	create(circuitOn(l1, 0, 10, [bpf.ESILen]byte{}), circuitOn(l1, 100, 0, [bpf.ESILen]byte{}))
+	if dumps != 0 {
+		t.Fatalf("%d link dumps for ACs without a VLAN or a BD, want none", dumps)
 	}
-	if err := c.Create(circuitOn(l1, 100, 10, [bpf.ESILen]byte{})); err != nil {
-		t.Fatal(err)
+	create(circuitOn(l1, 200, 10, [bpf.ESILen]byte{}), circuitOn(l2, 100, 10, [bpf.ESILen]byte{}), circuitOn(l2, 300, 10, [bpf.ESILen]byte{}))
+	if got := warningsWith(logs, vlanWarning); len(got) != 0 || dumps != 1 {
+		t.Fatalf("warned for %v after %d link dumps, want none after one", got, dumps)
 	}
+	create(circuitOn(l1, 100, 10, [bpf.ESILen]byte{}))
 	got := warningsWith(logs, vlanWarning)
 	if len(got) != 1 {
 		t.Fatalf("warnings %v, want one", got)
@@ -147,5 +156,35 @@ func TestL2CircuitsCheckBridgeMembers(t *testing.T) {
 	f := got[0].ContextMap()
 	if f["interface"] != "eth1" || fmt.Sprint(f["vlan"]) != "100" || f["vlan_device"] != "eth1.100" || f["bridge"] != "br10" {
 		t.Errorf("fields %v", f)
+	}
+}
+
+// A link dump the kernel interrupts is read again, up to linkDumpAttempts
+// times; another error is not.
+func TestBridgeVlanPortsRetriesInterruptedDump(t *testing.T) {
+	br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "br10"}}
+	vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 6, Name: "eth1.100", ParentIndex: 11, MasterIndex: 5}, VlanId: 100}
+	dumpFailing := func(failures int, err error) (func() ([]netlink.Link, error), *int) {
+		calls := 0
+		return func() ([]netlink.Link, error) {
+			calls++
+			if calls <= failures {
+				return nil, err
+			}
+			return []netlink.Link{br, vlan}, nil
+		}, &calls
+	}
+	list, calls := dumpFailing(linkDumpAttempts-1, netlink.ErrDumpInterrupted)
+	ports, err := bridgeVlanPortsOf(list)
+	if err != nil || *calls != linkDumpAttempts || ports[portVLAN{11, 100}] != (bridgeVlanPort{name: "eth1.100", bridge: "br10"}) {
+		t.Fatalf("after %d interrupted dumps: %v, %v after %d calls", linkDumpAttempts-1, ports, err, *calls)
+	}
+	list, calls = dumpFailing(linkDumpAttempts, netlink.ErrDumpInterrupted)
+	if _, err := bridgeVlanPortsOf(list); !errors.Is(err, netlink.ErrDumpInterrupted) || *calls != linkDumpAttempts {
+		t.Fatalf("every dump interrupted: %v after %d calls, want the error after %d", err, *calls, linkDumpAttempts)
+	}
+	list, calls = dumpFailing(1, errors.New("injected"))
+	if _, err := bridgeVlanPortsOf(list); err == nil || *calls != 1 {
+		t.Fatalf("another error: %v after %d calls, want it after one", err, *calls)
 	}
 }
