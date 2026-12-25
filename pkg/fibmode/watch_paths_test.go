@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
@@ -210,7 +211,7 @@ func TestHandleWarnsWhenTheMapRefusesTheWrite(t *testing.T) {
 func TestStartFailsWhenTheInitialWriteIsRefused(t *testing.T) {
 	m := &fakeMaps{failAll: true}
 	w := New(m, zap.NewNop())
-	err := w.Start(context.Background())
+	_, err := w.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "global FIB lookup mode") {
 		t.Fatalf("Start returned %v, want an error about the global FIB lookup mode", err)
 	}
@@ -412,5 +413,44 @@ func TestWatcherNeverWritesDirectWhenTheStreamFailedDuringRead(t *testing.T) {
 	m.mu.Unlock()
 	if slices.Contains(ops, "mode true true") {
 		t.Errorf("the direct mode was written from a read on a failed stream: writes %v", ops)
+	}
+}
+
+// The stop Start returns waits for the watcher's last write, the full
+// lookup, so the caller can close the maps right after it: the write lands
+// before the close and nothing is written to the closed maps.
+func TestStopWaitsForTheFullLookupWrite(t *testing.T) {
+	fastTimers(t)
+	f := &fakeNS{snap: eligible()}
+	m := &fakeMaps{}
+	w := New(m, zap.NewNop())
+	w.read, w.subscribe = f.read, f.subscribe
+	w.enter = func(netns.NsHandle) error { return nil }
+	stop, err := w.Start(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitMode(t, m, true, true, "eligible namespace")
+	// The last write is slow, as a map write under load may be.
+	m.mu.Lock()
+	m.onMode = func(v4, v6 bool) {
+		if !v4 && !v6 {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	m.mu.Unlock()
+	stop()
+	m.mu.Lock()
+	m.closed = true
+	ops := slices.Clone(m.ops)
+	m.mu.Unlock()
+	if len(ops) == 0 || ops[len(ops)-1] != "mode false false" {
+		t.Fatalf("writes when stop returned: %v, want the full lookup last", ops)
+	}
+	time.Sleep(100 * time.Millisecond)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.ops) != len(ops) {
+		t.Errorf("writes after stop returned: %v", m.ops[len(ops):])
 	}
 }

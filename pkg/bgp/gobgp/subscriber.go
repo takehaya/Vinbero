@@ -28,6 +28,7 @@ func (s *Session) Subscribe(filter bgp.Family, handler bgp.RouteHandler) (func()
 	if srv == nil {
 		return nil, bgp.ErrSessionNotStarted
 	}
+	routerID := s.localRouterID()
 	ctx, cancel := context.WithCancel(context.Background())
 	cbs := gobgpsrv.WatchEventMessageCallbacks{
 		OnPathUpdate: func(paths []*apiutil.Path, _ time.Time) {
@@ -37,6 +38,7 @@ func (s *Session) Subscribe(filter bgp.Family, handler bgp.RouteHandler) (func()
 				if !ok {
 					continue // family Vinbero does not consume
 				}
+				markSRPolicyHeadend(ev.SRPolicy, routerID)
 				if filter != "" && ev.Family != filter {
 					continue
 				}

@@ -117,7 +117,7 @@ The 5 minutes do not grow while data keeps arriving. On HTTP/2, a connection who
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `level` | enum | `info` | `debug` / `info` / `warn` / `error` |
-| `format` | enum | `text` | `text` / `json` |
+| `format` | enum | `text` | `text` / `json`. Both carry the level and the logger name (the `level` and `logger` keys in JSON). JSON also carries the stack trace from `error` up (`stacktrace`); a text entry is one line without it. Any other value uses `text` and logs a warning, whatever the `level` |
 | `no_color` | bool | `false` | Disable colored output (for the journal and the like) |
 | `add_caller` | bool | `false` | Add the caller file:line (for debugging) |
 
@@ -211,6 +211,8 @@ settings:
 
 The number of seconds a deleted SID's address is held for the owner that installed the SID. Packets that arrive at a held address are dropped, and only the same owner can install a SID at that address again. You can list holds with `vinbero sid hold list` and end one with `vinbero sid hold release`. With `0`, a deleted address is freed at once, and holds left by the previous run are also ended at startup.
 
+A hold lasts through a restart only with `settings.pin_maps.enabled: true`, which keeps the held addresses in the pinned maps. The end of a hold is not saved, so a start holds each held address it finds for the whole hold time again. Without `pin_maps` (the default), every hold ends when vinberod stops: after a restart, the address of a SID deleted just before can be allocated to another VRF or plugin while remote nodes still send to it. vinberod logs a warning at startup when this setting is not `0` and `pin_maps` is disabled.
+
 A SID whose prefix is shorter than /48 is never held: it is freed at once at any value, with an info log, and a hold of one left by an earlier version is ended at startup. A held address drops every IPv6 packet of the default VRF under it that no longer SID matches, so a hold of `::/0` or of another short prefix would drop the traffic to every address under it for the whole hold, SRv6 or not. The SIDs of the usual locators are /48 or longer (the uN, uT and End.LBS of an F3216 uSID locator are /48). A classic locator with a short prefix, or a REPLACE-C-SID locator with a short block, can give a shorter SID (block 16, node 8 and function 8 give a /32), and such a SID is not held either.
 
 When you set a value other than `0`, the allocations that avoid held addresses are those done by BGP, EVPN, `vinbero sid create --locator-ref`, and plugins allocating SIDs from a locator. Instead of using an address held for another owner, they allocate the next function value. A request that names a function value is rejected with a message saying that the address is held.
@@ -281,7 +283,7 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 |---|---|---|
 | `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
-| `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored |
+| `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |

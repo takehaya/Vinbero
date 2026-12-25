@@ -49,16 +49,17 @@ RPC で attach した device は state file (`settings.state_path`) の `devices
 
 起動時の順序は次のとおりです。
 
-1. `internal.devices` を attach します。失敗すると起動を中止します
-2. `netresource.Reconcile` が VRF と bridge を復元します
-3. state の `devices` を記録された mode で attach し直します
+1. `netresource.Reconcile` が VRF と bridge を復元します
+2. VRF object を復元し、`ingress_vrf_map` と policy を書きます ([vrf.md](vrf.md#永続化と-boot))。前回の BGP applier が書いた entry を片付けます ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))
+3. `internal.devices` を attach します。失敗すると起動を中止します
+4. state の `devices` を記録された mode で attach し直します
 
-3 は fail-closed にしていません。1 つの veth のために node 全体の data plane を止めないためです。
+4 は fail-closed にしていません。1 つの veth のために node 全体の data plane を止めないためです。
 
 - interface が消えている entry (daemon の停止中に pod が消えた、host が再起動した) と mode が不正な entry は、warning を出して state から外します
 - それ以外の理由で attach に失敗した entry は、warning を出して state に残します。一時的な失敗で device を忘れないためです。次の起動で attach し直し、不要なら `DeviceDetach` で記録を消せます
 - `internal.devices` に移った名前の entry は、config が持ち主になるので外します
-- `graceful_restart` では、1 と 3 で pin した link を引き継ぎ、引き継げなかった device だけを新しく attach します。3 の後、どの device にも引き継がれなかった pin (config から外した device、state から外れた device、attach し直せなかった device) を外します。`DeviceDetach` と interface の消滅でも pin を外します
+- `graceful_restart` では、3 と 4 で pin した link を引き継ぎ、引き継げなかった device だけを新しく attach します。4 の後、どの device にも引き継がれなかった pin (config から外した device、state から外れた device、attach し直せなかった device) を外します。`DeviceDetach` と interface の消滅でも pin を外します
 
 state への書き込みに失敗した場合、attach / detach の結果は残したままエラーを返します。attach は retry すれば state も書き直します。detach の retry は、device が既に外れていても state を書き直して成功します。
 
@@ -68,6 +69,7 @@ interface を削除すると kernel は XDP と TCX を外します。daemon の
 
 - daemon は netlink の link イベント (`RTM_DELLINK`) を購読し、attach 中の interface が削除されると、その記録を閉じて state からも外します。bridge から port が外れたときも `RTM_DELLINK` (family `AF_BRIDGE`) が届くので、名前で引き直して interface が本当に無い (または ifindex が変わった) ことを確かめてから外します
 - 同じ契機で、その interface の `headend_l2` entry も消します。entry の key は ifindex で、interface が消えると名前で指定できなくなるためです。attach していない interface の entry も対象です。xdp モードの BUM の devmap もこのとき組み直します。interface の名前を解決できない `HeadendL2Delete` は、対象ごとの `not found` で返します。名前の間違いや rename された interface も同じです。teardown の途中の呼び出し側は `not found` を「既に無い」として扱えます
+- 同じ契機と 1 分ごとの sweep で、`FdbCreate` がその ifindex を `oif` にして書いた静的な FDB entry も消して log に出します。学習がその MAC を存在する port で取れるようにするためです ([bridge_domain.md](bridge_domain.md))
 - 購読が終わった場合 (受信 buffer の溢れなど) は 1 秒待って購読し直し、失敗するたびに待ち時間を倍にします (最大 30 秒)。購読のたびに、まず全 interface を 1 回 dump して消えた記録を外すので、購読していない間の削除も取りこぼしません。log は encap の next hop の keeper と同じく、状態が変わったときだけ出します ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))
 - link の購読と dump に使う netlink の socket は route の family (`NETLINK_ROUTE`) だけです。そのためにほかの family の socket は開かないので、vinberod の起動で `xfrm_user` などの kernel module が読み込まれることはありません。NIC の RX VLAN offload (下記) は generic netlink の socket (`NETLINK_GENERIC`、`ethtool` family) で読みます。この socket は最初の NIC を attach したときに開きます
 - `DeviceList` は何も変更しません。1 回の dump で interface を引き、消えた interface の記録は一覧から除くだけです
@@ -121,7 +123,7 @@ xdp モードの BUM ([bum_mode.md](bum_mode.md)) の devmap と `bum_tx_map` �
 
 ## 排他
 
-attach の表は `pkg/vinbero` が mutex 1 つで守ります。attach / detach / list / 起動時の再 attach と終了時の一括 detach はこの mutex の下で行い、state file への書き込みもその中で行います。そのため同じ interface への attach と detach が並行しても、kernel と state の順序は入れ替わりません。`DeviceService` の handler は lock を持ちません。
+attach の表は `pkg/vinbero` が mutex 1 つで守ります。attach / detach / list / 起動時の再 attach と終了時の一括 detach はこの mutex の下で行い、memory 上の state の変更もその中で行います。実行時の attach と detach は mutex を放してから state file の書き込みを待つので、その間の attach と detach は 1 回の書き込みにまとまります (attach されていない device の detach のやり直しは mutex の下で書きます)。そのため同じ interface への attach と detach が並行しても、kernel と state の順序は入れ替わりません。`DeviceService` の handler は lock を持ちません。
 
 ## 関連ドキュメント
 

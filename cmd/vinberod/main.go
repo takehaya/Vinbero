@@ -178,11 +178,23 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 // openCplaneStore opens the control-plane plugin store and reserves durable SID
 // identities before config locators or exporters can allocate. This also
 // protects their addresses when BGP is disabled.
-func openCplaneStore(cfg *config.Config, locatorMgr *locator.Manager, bgpEnabled bool, lg *zap.Logger) (*cplane.Store, error) {
+//
+// A store directory that does not exist and cannot be created holds no
+// plugin, so it does not stop the start: the daemon runs without a store,
+// restores nothing, and storeOff gets the reason, which the plugin RPCs
+// then answer with instead of registering plugins a restart would lose.
+// A store that exists and cannot be read stays fatal.
+func openCplaneStore(cfg *config.Config, locatorMgr *locator.Manager, bgpEnabled bool, storeOff func(error), lg *zap.Logger) (*cplane.Store, error) {
 	if !cfg.Setting.CplanePlugins.Enabled {
 		return nil, nil
 	}
 	store, err := cplane.NewStore(cfg.Setting.CplanePlugins.Path)
+	if errors.Is(err, cplane.ErrStoreNotCreated) {
+		lg.Warn("running without the control-plane plugin store: plugins cannot be registered",
+			zap.String("path", cfg.Setting.CplanePlugins.Path), zap.Error(err))
+		storeOff(err)
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open control-plane plugin store: %w", err)
 	}
@@ -290,9 +302,10 @@ func initBGPControlPlane(
 	// no typed nil leaks into an interface when BGP is disabled.
 	bc.session = gobgp.NewSession(lg)
 	// The operator's own advertisements, made over RPC, originate under a
-	// producer name of their own. The SR Policy, EVPN and MUP controllers
-	// stay on the bare session: each has a single writer today, so there is
-	// nothing for a name to separate them from.
+	// producer name of their own, VPN and EVPN alike: the exporters write
+	// the same NLRIs under ProducerExport. The SR Policy and MUP controllers
+	// stay on the bare session: their RPC services are their only writers
+	// and refuse each other's routes themselves.
 	bc.advertiser = bc.session.AsProducer(gobgp.ProducerOperator)
 	bc.srPolicyAdv = bc.session
 	bc.evpnAdv = bc.session.AsEVPNProducer(gobgp.ProducerOperator)
@@ -312,6 +325,13 @@ func initBGPControlPlane(
 		applierOptions(cfg, headendReconciler, vin.GetResourceManager())...,
 	)
 	bc.applier.SetMUPDefaultAllow(cfg.BGP.Global.MupDefaultAllow)
+	// DF election writes through the Ethernet Segment book, under the lock
+	// its creates and deletes take. A segment whose RT4 this PE advertises
+	// takes part in the election from its first RT4 on.
+	if es := vin.EthernetSegments(); es != nil {
+		es.SetRT4AutoAdvertise(cfg.BGP.Global.EVPNAutoAdvertise)
+		bc.applier.SetESBook(es)
+	}
 	// The config vrf_bindings were registered before the applier existed,
 	// so program the uplink instance state (ifindex map) once here; later
 	// runtime mutations re-drive it through the VrfBgpService hook.
@@ -370,8 +390,12 @@ func initEVPNExporter(
 	if !cfg.BGP.Global.EVPNAutoAdvertise {
 		return
 	}
+	// Under its own producer name, for the reason the VRF exporter has one:
+	// an operator's RT2, RT3 or RT4 for the same NLRI is refused rather than
+	// silently replaced, and an operator withdraw does not remove the
+	// exporter's route.
 	bc.evpnExporter = export.NewEVPNExporter(
-		bc.session,
+		bc.session.AsEVPNProducer(gobgp.ProducerExport),
 		vin.GetMapOperations(),
 		locatorMgr,
 		cfg.BGP.Global.NextHop,
@@ -817,7 +841,7 @@ func run(cliCtx *cli.Context) error {
 	// server and the BGP route applier, so locators / VRF bindings created
 	// over RPC are visible to the BGP receive path.
 	locatorMgr := locator.NewManager()
-	cplaneStore, err := openCplaneStore(cfg, locatorMgr, bgpEnabled, lg)
+	cplaneStore, err := openCplaneStore(cfg, locatorMgr, bgpEnabled, xdpPlugins.SetCplaneStoreUnavailable, lg)
 	if err != nil {
 		return err
 	}
@@ -833,14 +857,14 @@ func run(cliCtx *cli.Context) error {
 	}
 
 	var routeDemux *demux.Demux
-	evpnReplay, vpnReplay := makeBGPReplayHooks(bc, &routeDemux, lg)
+	vpnReplay := makeBGPReplayHook(bc, &routeDemux)
 
 	liveProber, proberIntervalMs, proberMultiplier := startOptionalProber(cfg, vin, bc.applier, lg)
 	if liveProber != nil {
 		defer liveProber.Stop()
 	}
 
-	srv := server.NewServer(cfg, vin.GetMapOperations(), vin.GetResourceManager(), vin.GetFDBWatcher(), locatorMgr, vrfBgpMgr, bc.advertiser, bc.srPolicyAdv, bc.evpnAdv, bc.mupAdv, bc.applier, bc.vrfExp, bc.evpnCoord, bc.evpnES, evpnReplay, vpnReplay, lg)
+	srv := server.NewServer(cfg, vin.GetMapOperations(), vin.GetResourceManager(), vin.GetFDBWatcher(), locatorMgr, vrfBgpMgr, bc.advertiser, bc.srPolicyAdv, bc.evpnAdv, bc.mupAdv, bc.applier, bc.vrfExp, bc.evpnCoord, bc.evpnES, vpnReplay, lg)
 	srv.SetNeighWatcher(vin.GetNeighWatcher())
 	srv.SetDeviceAttacher(vin)
 	srv.SetL2Circuits(vin.L2Circuits())
@@ -888,6 +912,9 @@ func run(cliCtx *cli.Context) error {
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
+	// With pin_maps off, the pins an earlier run left go once the start is
+	// complete: a start that failed before here changed nothing they hold.
+	vin.RemoveStaleControlPins()
 	defer func() {
 		if err := shutdown(srv, lg); err != nil {
 			lg.Error("server shutdown error", zap.Error(err))
@@ -947,37 +974,28 @@ func bringUpDaemonDataPlane(
 	})
 }
 
-// makeBGPReplayHooks builds the EVPN and VPN loc-rib replay callbacks wired
-// into the RPC server. routeDemux is populated later in startBGPRuntime; both
-// closures read it through the pointer when invoked, by which time it is set.
-func makeBGPReplayHooks(bc *bgpComponents, routeDemux **demux.Demux, lg *zap.Logger) (func(), func([]bgp.Family) error) {
+// makeBGPReplayHook builds the loc-rib replay callback wired into the RPC
+// server, whose replayer runs it off the RPCs and retries it. routeDemux is
+// populated later in startBGPRuntime; the closure reads it through the
+// pointer when invoked, by which time it is set.
+func makeBGPReplayHook(bc *bgpComponents, routeDemux **demux.Demux) func([]bgp.Family) error {
 	if bc.session == nil {
-		return nil, nil
-	}
-	// evpnReplay rescues EVPN routes that arrived before their import surface
-	// (binding + bridge facet) existed: VrfBridgeAttach / commitBinding fire
-	// it after the surface widens, and the applier re-applies the loc-rib
-	// snapshot idempotently. Independent of evpn_auto_advertise -- a
-	// receive-only PE imports without advertising. The snapshot goes through
-	// the registered built-in view, sharing path history and serialization
-	// with live delivery and claim handoffs.
-	evpnReplay := func() {
-		if err := (*routeDemux).ReplayBuiltin("applier", []bgp.Family{bgp.FamilyEVPN}); err != nil {
-			lg.Warn("EVPN loc-rib replay", zap.Error(err))
-		}
+		return nil
 	}
 	// Re-evaluates the loc-rib of families after a runtime binding change
 	// alters what the L3VPN import-RT filter accepts (a CNI ADD binding a VRF
 	// after the peer's routes were already in the loc-rib, an RT or binding
-	// removed), and EVPN after the source locator is registered. The scope
-	// runs the delivery under the view lock, so the applier counts only the
-	// replay's own failed writes.
-	vpnReplay := func(families []bgp.Family) error {
+	// removed), EVPN after the source locator is registered, and EVPN after
+	// an import surface (binding + bridge facet) widens, which rescues the
+	// routes that arrived before it existed; independent of
+	// evpn_auto_advertise, since a receive-only PE imports without
+	// advertising. The scope runs the delivery under the view lock, so the
+	// applier counts only the replay's own failed writes.
+	return func(families []bgp.Family) error {
 		return bc.applier.ReplayAndReconcile(func(scope apply.ReplayScope) error {
 			return (*routeDemux).ReplayBuiltinScoped("applier", families, scope)
 		})
 	}
-	return evpnReplay, vpnReplay
 }
 
 func startBGPRuntime(
@@ -1057,7 +1075,8 @@ func startBGPRuntime(
 	// drained in-flight route callbacks (LIFO).
 	cleanups = append(cleanups, bc.applier.Close)
 
-	// Writes a unicast route again when the kernel dropped it. Started
+	// Writes a unicast route again when the kernel dropped it, and keeps the
+	// copy of the main table a unicast next hop is resolved over. Started
 	// unconditionally whenever BGP is enabled so peers added or updated
 	// dynamically via BgpPeerService with ipv6_unicast are covered too, before
 	// any route arrives, and stopped before CleanupFIB above.

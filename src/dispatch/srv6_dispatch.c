@@ -67,6 +67,33 @@ static __always_inline int l3_for_kernel_v4(struct iphdr *iph)
     return (d0 & 0xf0) == 0xe0 || iph->daddr == 0xffffffff;
 }
 
+// What becomes of a packet whose SID or headend entry names a slot with no
+// program: a plugin slot before its plugin is registered, or one whose
+// plugin failed to load again after a restart (docs/design/ja/persistence.md).
+// Its behavior or encapsulation did not run, so it is the packet as it
+// arrived. The kernel would forward a headend packet outside the tunnel its
+// entry names, and a SID packet back towards the route that covers the
+// SID: those are dropped and counted (SLOT_EMPTY_DROP). The others go on
+// as before (srv6_fib_kernel_verdict): an address of this node (a SID the
+// kernel owns too, the node's own address under a covering headend entry),
+// a route with a lightweight tunnel of the kernel's own (seg6local, seg6
+// encap), a port that does not forward, and a destination it refuses. A
+// headend packet goes to the kernel; a SID packet first meets the stages
+// after the SID's (xdp_main.c), where a covering headend entry of the
+// global VRF can still encapsulate it.
+//
+// A packet of a tenant VRF (vrf_id != 0, headend entries only) still goes to
+// the kernel: the lookup would run on the ingress port, which for a tagged
+// AC is not the VLAN device enslaved to the VRF, and so would read the main
+// table, not the VRF's. The kernel routes it in the tenant's VRF.
+static __always_inline int slot_empty_verdict(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4,
+                                              __u32 vrf_id)
+{
+    if (vrf_id != 0)
+        return XDP_PASS;
+    return srv6_fib_kernel_verdict(ctx, l3_offset, is_v4, STATS_SLOT_EMPTY_DROP);
+}
+
 // vrf_id selects the VRF whose headend entries the packet is matched against.
 static __always_inline int process_headend_v4(
     struct xdp_md *ctx,
@@ -102,7 +129,9 @@ static __always_inline int process_headend_v4(
     if (tailcall_ctx_write_headend(entry, l3_offset, DISPATCH_HEADEND_V4, entry->mode, flow_hash) == 0)
         bpf_tail_call(ctx, &headend_v4_progs, entry->mode);
 
-    return irb ? xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP) : XDP_PASS;
+    if (irb)
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    return slot_empty_verdict(ctx, l3_offset, 1, vrf_id);
 }
 
 static __always_inline int process_headend_v6(
@@ -136,7 +165,9 @@ static __always_inline int process_headend_v6(
     if (tailcall_ctx_write_headend(entry, l3_offset, DISPATCH_HEADEND_V6, entry->mode, flow_hash) == 0)
         bpf_tail_call(ctx, &headend_v6_progs, entry->mode);
 
-    return irb ? xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP) : XDP_PASS;
+    if (irb)
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    return slot_empty_verdict(ctx, l3_offset, 0, vrf_id);
 }
 
 static __always_inline int process_srv6_decap_nosrh(
@@ -157,13 +188,13 @@ static __always_inline int process_srv6_decap_nosrh(
     if (sid_entry_is_held(entry))
         return XDP_DROP;
 
-    if (!nosrh_dispatchable(entry->action, nh))
+    if (!nosrh_dispatchable(entry->action, nh) && !nosrh_gtp6_d_bound(ctx, entry, ip6h))
         return XDP_PASS;
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_NOSRH, nh, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
 
-    return XDP_PASS;
+    return slot_empty_verdict(ctx, l3_offset, 0, 0);
 }
 
 static __always_inline int process_srv6_localsid(
@@ -195,9 +226,11 @@ static __always_inline int process_srv6_localsid(
     // SID removed from it.
     if (sid_entry_is_held(entry))
         return XDP_DROP;
+    if (endpoint_pop_spent_srh(ctx, l3_offset, entry->action) != 0)
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
 
-    return XDP_PASS;
+    return slot_empty_verdict(ctx, l3_offset, 0, 0);
 }

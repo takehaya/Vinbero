@@ -393,20 +393,28 @@ From a custom controller, the `PluginAux[T]` generic wrapper in the `github.com/
 ```go
 import "github.com/takehaya/vinbero/sdk/go/plugin"
 
+// C: struct my_plugin_aux { __u8 flag; __u32 limit; };
 type MyPluginAux struct {
-    Limit uint32
-    _     [4]byte
-    // (same fixed-size layout as the C struct, LittleEndian)
+    Flag  uint8   `json:"flag"`
+    _     [3]byte // the C padding before limit
+    Limit uint32  `json:"limit"`
 }
 
 aux := plugin.NewPluginAux[MyPluginAux](client, "endpoint", 32)
-idx, _ := aux.Alloc(ctx, MyPluginAux{Limit: 100})
+idx, _ := aux.Alloc(ctx, MyPluginAux{Flag: 1, Limit: 100})
 _    = aux.Update(ctx, idx, MyPluginAux{Limit: 200})
 v, _ := aux.Get(ctx, idx)  // decoded with binary.Read
 _    = aux.Free(ctx, idx)
 ```
 
-`Alloc` / `Update` run `json.Marshal` and the server encodes the result into the C layout using BTF; `Get` decodes the raw bytes with `binary.Read(LittleEndian)`. T must have a fixed-size, LittleEndian, C-compatible layout that matches the BTF type. `sdk/go/plugin/doc.go` spells out the constraints.
+`Alloc` / `Update` run `json.Marshal` and the server encodes the result into the C layout using BTF; `Get` decodes the raw bytes with `binary.Read(NativeEndian)`. T follows four rules:
+
+- It is fixed size: no slices, maps, pointers or strings, and no `int`, `uint` or `uintptr`.
+- Its fields follow the C struct's order, with JSON tags that match the BTF member names, and every padding field is named `_`, since `binary.Read` cannot set a named unexported field.
+- The padding C puts before a member is declared as a `_` field, as in the example above: the server writes each member at its C offset, while `binary.Read` reads the fields packed. A nested struct or array element that ends in padding declares it at the end of its own type. The mirror of a C struct declared `__attribute__((packed))` declares a `_ plugin.Packed` field instead; the structs nested in it keep their padding.
+- It is at most 256 bytes (`SidAuxPluginRawMax`), or, with `_ plugin.Packed`, the sum of its fields' sizes. `NewPluginAux` panics otherwise.
+
+`Get` returns an error, before any RPC, for a T that is not fixed size, has a named unexported field or leaves C padding undeclared. It finds undeclared padding by comparing the offset of each field in Go's layout, which on the 64-bit hosts controllers run on is the C layout, with the offset `binary.Read` reads it from. `sdk/go/plugin/doc.go` spells out the constraints.
 
 ### Constraints
 

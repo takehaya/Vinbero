@@ -330,6 +330,63 @@ func TestAdjacencyNoNeighHandOverLive(t *testing.T) {
 	}
 }
 
+// A link-local adjacency, named with its egress device al-a: every packet
+// of a uA SID and of a classic End.X SID is handed to tc, and
+// bpf_redirect_neigh resolves fe80::b on al-a and sends it there, with one
+// hop spent. The shifted uA DA and the End.X SID's next segment are routed
+// by the node to the DA path, where the packets went before (classic End.X
+// passed them to the kernel; uA dropped them).
+func TestAdjacencyLinkLocalLive(t *testing.T) {
+	e := newAdjLive(t)
+	const (
+		linkLocal = "fe80::b"
+		sidUA     = "fd00:aaaa:ffff:eeee:dddd::" // uA fd00:aaaa:ffff:eeee::/64, then a uN
+		sidEndX   = "fd00:1:100::e3"
+		next      = "2001:db8:2::77" // the End.X SID's next segment
+		inner     = "2001:db8:6::3"  // encapsulated towards End.X by the sender
+	)
+	nsExec(t, e.adj, "ip", "-6", "addr", "add", linkLocal+"/64", "dev", "al-b", "nodad")
+	var nh [16]byte
+	copy(nh[:], net.ParseIP(linkLocal).To16())
+	oif := uint32(e.adjLink.Attrs().Index)
+	must(t, "uA", e.h.mapOps.CreateSidFunction("fd00:aaaa:ffff:eeee::/64", &SidFunctionEntry{Action: actionEndUa},
+		SidAuxSetAdjacencyOif(NewSidAuxUsid(nh, usidBlockLenBytes), oif), OwnerRPC))
+	must(t, "End.X", e.h.mapOps.CreateSidFunction(sidEndX+"/128", &SidFunctionEntry{Action: actionEndX},
+		SidAuxSetAdjacencyOif(NewSidAuxNexthop(nh), oif), OwnerRPC))
+	s, err := e.sndH.LinkByName("al-s")
+	must(t, "sender link", err)
+	for _, sid := range []string{sidUA, sidEndX} {
+		must(t, "sender SID neighbour", e.sndH.NeighSet(&netlink.Neigh{LinkIndex: s.Attrs().Index, Family: netlink.FAMILY_V6,
+			State: netlink.NUD_PERMANENT, IP: net.ParseIP(sid), HardwareAddr: alMACi}))
+		must(t, "sender SID route", e.sndH.RouteAdd(&netlink.Route{LinkIndex: s.Attrs().Index, Dst: hostNet(sid)}))
+	}
+	nsExec(t, e.snd, "ip", "-6", "route", "add", "2001:db8:6::/48", "encap", "seg6", "mode", "encap",
+		"segs", sidEndX+","+next, "dev", "al-s", "mtu", "1400")
+	for _, c := range []struct{ name, to, arrives string }{
+		{"uA", sidUA, alShifted},
+		{"End.X", inner, next},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e.t = t
+			atAdj, atDA := e.capture(e.adj, "al-b"), e.capture(e.dap, "al-d")
+			handed0, tc0 := e.stat("ADJ_HANDED"), e.stat("ADJ_TC_NEIGH")
+			e.sendUDP(c.to, 3)
+			if hops := atAdj.waitFor(c.arrives, 3, 5*time.Second); !bytes.Equal(hops, []byte{63, 63, 63}) {
+				t.Fatalf("hop limits at the adjacency %v, want 63 for each of 3\n%s", hops, e.dump())
+			}
+			if d1, d2 := e.stat("ADJ_HANDED")-handed0, e.stat("ADJ_TC_NEIGH")-tc0; d1 != 3 || d2 != 3 {
+				t.Errorf("ADJ_HANDED +%d, ADJ_TC_NEIGH +%d, want +3 each", d1, d2)
+			}
+			if got := atDA.waitFor(c.arrives, 1, 200*time.Millisecond); len(got) != 0 {
+				t.Errorf("%d packets went the DA's way", len(got))
+			}
+		})
+	}
+	if !neighValid(t, e.adjLink.Attrs().Index, linkLocal) {
+		t.Error("the node has no neighbour entry for the link-local adjacency")
+	}
+}
+
 // A TCP flow through End.X USD whose adjacency the node forgets every few
 // milliseconds: GRO on the uplink merges the decapsulated segments that
 // carry the same hand-over, tc hands each merged skb to bpf_redirect_neigh,

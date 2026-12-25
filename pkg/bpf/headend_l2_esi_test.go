@@ -1,7 +1,9 @@
 package bpf
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -83,4 +85,34 @@ func closedHeadendL2Ext(t *testing.T, objs *BpfObjects) *BpfObjects {
 	broken := *objs
 	broken.HeadendL2ExtMap = closed
 	return &broken
+}
+
+// HeadendL2OnEsi finds the circuits on one segment, with their bridge
+// domains, and no others.
+func TestHeadendL2OnEsi(t *testing.T) {
+	h := newXDPTestHelper(t)
+	esi := [ESILen]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	other := [ESILen]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 11}
+	for _, c := range []struct {
+		ifindex uint32
+		vlan    uint16
+		esi     [ESILen]byte
+	}{{4, 200, esi}, {5, 0, esi}, {6, 300, other}, {7, 400, [ESILen]byte{}}} {
+		if err := h.mapOps.CreateHeadendL2(c.ifindex, c.vlan, headendL2TestEntry(100), c.esi); err != nil {
+			t.Fatalf("CreateHeadendL2: %v", err)
+		}
+		t.Cleanup(func() { _ = h.mapOps.DeleteHeadendL2(c.ifindex, c.vlan) })
+	}
+	got, err := h.mapOps.HeadendL2OnEsi(esi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(got, func(a, b EsiCircuit) int { return cmp.Compare(a.Ifindex, b.Ifindex) })
+	want := []EsiCircuit{{Ifindex: 4, VlanID: 200, BdID: 100}, {Ifindex: 5, VlanID: 0, BdID: 100}}
+	if !slices.Equal(got, want) {
+		t.Errorf("HeadendL2OnEsi = %+v, want %+v", got, want)
+	}
+	if got, err := h.mapOps.HeadendL2OnEsi([ESILen]byte{9}); err != nil || len(got) != 0 {
+		t.Errorf("HeadendL2OnEsi of an unused ESI = %+v, %v", got, err)
+	}
 }

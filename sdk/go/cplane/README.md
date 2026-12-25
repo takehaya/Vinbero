@@ -73,7 +73,7 @@ A guest that never calls `guest.Grants` does not import it.
 A host that does not provide it refuses a guest that imports it at registration, before `Configure` runs.
 
 The host forwards configuration bytes without decoding them.
-Use JSON with a `schema_version` key, decoded by `jsonconfig.Decode`: it requires exactly one object with the expected version, and rejects `null`, repeated keys and keys that do not match the target's json names exactly, at every level, so a misspelled key fails registration rather than taking a default.
+Use JSON with a `schema_version` key, decoded by `jsonconfig.Decode`: it requires exactly one object with the expected version, and rejects `null`, repeated keys and keys that do not match the target's json names exactly, at every level (inside arrays and map values too), and more elements than a fixed-length array holds, so a misspelled key fails registration rather than taking a default.
 `jsonconfig` uses `encoding/json`, which works under both compilers; it is a separate package so the base SDK stays free of reflection.
 
 ```go
@@ -211,7 +211,10 @@ VRF.
 Under an input policy, `Client.ApplyGroups` declares headends per group: each
 `GroupReplace` states one group's whole content under a key the plugin
 chooses, and a declaration names only the groups that changed. A group with no
-headends is deleted; the empty key is reserved. `Sources` names the
+headends is deleted; the empty key is reserved. A key is UTF-8 text that does
+not start with NUL: a BGP route key of an IP, VPN or opaque family is raw
+bytes (a VPN family's starts with the RD), so format it, as RD and prefix or in hex, before
+using it as a key. `Sources` names the
 `Route.SourceHandle` of each path the group was built from; the host derives
 the handle from the path's identity, so an update and its withdrawal carry the
 same one.
@@ -235,9 +238,10 @@ host took nothing of it (its pending limits, a failed chunk, its limit on open
 transactions, a host failure); the host then replays the plugin's input after
 a delay, and what the plugin declares in that replay stands in for the failed
 commit. A group the client can tell the host would not take (a bad key or
-source list, larger than one chunk, a VRF the host does not support) fails
-with a `GroupError` naming it before anything is sent: leave it out, declare
-the others, and do not state that replay's declaration complete.
+source list, text that is not valid UTF-8, larger than one chunk, a VRF the
+host does not support) fails with a `GroupError` naming it before anything is
+sent: leave it out, declare the others, and do not state that replay's
+declaration complete.
 `RouteView` with `TrackPrefixes` keeps the prefixes whose paths changed since
 the last `Applied` (`ChangedPrefixes`; a replay starts the set again, so at
 its end it names every prefix the view holds) and gives the paths of one
@@ -295,9 +299,16 @@ the typed event decoder still exposes their available route fields.
 
 Pass every batch to `view.Update(events)` before computing declarations. A BGP
 replay clears the view and suppresses `Pending()` across batches and ticks until
-its end marker. Markers for other sources do not alter it. An empty completed
-replay is pending too, so stale headend entries can be pruned. The zero value
-accepts live events before any replay marker arrives.
+its end marker. Markers for other sources do not alter it. Without
+`TrackPrefixes`, an empty completed replay is pending too, so stale headend
+entries can be pruned. With `TrackPrefixes`, `Pending()` names changed prefixes
+only, so a replay that changed no prefix (one that delivered no route the
+view keeps, say) leaves it false: a plugin that declares groups calls
+`CompleteGroups` at the end of every replay (when a batch holds the BGP end
+marker), with no groups if none changed, or the host keeps the groups the
+replay did not declare. As above, it does not call it when a
+group of that replay could not be declared. The zero value accepts live events
+before any replay marker arrives.
 
 When `Pending()` is true, use `Range` to compute your desired headend set. For a
 whole-set declaration, call `Applied()` only after the declaration succeeds; on

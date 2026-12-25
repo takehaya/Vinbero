@@ -44,16 +44,33 @@ func ListTableRoutes(family int, table uint32) ([]netlink.Route, error) {
 // kernel interrupted returns netlink.ErrDumpInterrupted with the routes
 // read.
 func ListTableRoutesNoEncap(family int, table uint32) ([]netlink.Route, error) {
+	return ListTableProtocolRoutesNoEncap(family, table, unix.RTPROT_UNSPEC)
+}
+
+// ListTableProtocolRoutesNoEncap is ListTableRoutesNoEncap for the routes of
+// one protocol only (unix.RTPROT_UNSPEC for every protocol). The kernel
+// sends only that protocol's routes under strict checking, and the others
+// are left out here, before their attributes are read, when it sends them
+// all.
+func ListTableProtocolRoutesNoEncap(family int, table uint32, protocol netlink.RouteProtocol) ([]netlink.Route, error) {
 	sock, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
 		return nil, fmt.Errorf("open a route socket: %w", err)
 	}
 	defer sock.Close()
-	// Refused: the kernel sends every table, and the table is checked below.
+	// The timeouts the library gives a socket of its own.
+	if err := sock.SetSendTimeout(&nl.SocketTimeoutTv); err != nil {
+		return nil, fmt.Errorf("set the route socket's send timeout: %w", err)
+	}
+	if err := sock.SetReceiveTimeout(&nl.SocketTimeoutTv); err != nil {
+		return nil, fmt.Errorf("set the route socket's receive timeout: %w", err)
+	}
+	// Refused: the kernel sends every table and protocol, and they are
+	// checked below.
 	_ = unix.SetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
 	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: sock}}
-	msg := &nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}}
+	msg := &nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family), Protocol: uint8(protocol)}}
 	req.AddData(msg)
 	if table < 256 {
 		msg.Table = uint8(table)
@@ -66,6 +83,10 @@ func ListTableRoutesNoEncap(family int, table uint32) ([]netlink.Route, error) {
 	}
 	var routes []netlink.Route
 	for _, m := range msgs {
+		if protocol != unix.RTPROT_UNSPEC && len(m) >= unix.SizeofRtMsg &&
+			nl.DeserializeRtMsg(m).Protocol != uint8(protocol) {
+			continue
+		}
 		r, ok, derr := DecodeRoute(m)
 		if derr != nil {
 			return nil, derr

@@ -32,6 +32,7 @@ func (s *Session) ListRoutes(family bgp.Family, handler bgp.RouteHandler) error 
 	if err != nil {
 		return fmt.Errorf("list routes: %w", err)
 	}
+	routerID := s.localRouterID()
 	return srv.ListPath(apiutil.ListPathRequest{
 		TableType: gobgpapi.TableType_TABLE_TYPE_GLOBAL,
 		Family:    rf,
@@ -44,6 +45,7 @@ func (s *Session) ListRoutes(family bgp.Family, handler bgp.RouteHandler) error 
 			if !ok || ev.Family != family || ev.IsWithdraw {
 				continue // a withdraw here is a route the decoder refuses (RFC 9136 Sec. 3.2)
 			}
+			markSRPolicyHeadend(ev.SRPolicy, routerID)
 			handler(ev)
 		}
 	})

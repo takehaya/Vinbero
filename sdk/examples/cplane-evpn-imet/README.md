@@ -8,6 +8,10 @@ The join uses the IPv6 MP_REACH next hop and Ethernet Tag.
 RDs may differ between RT2 and RT3; the RT3 originator address is not the MP_REACH next hop.
 Equivalent reflected paths collapse; different IMET candidates remain ambiguous and produce no MAC.
 Conflicting RT2 outputs for one MAC are all omitted.
+RT2 outputs of one remote PE with differing SIDs keep the SID that PE had in the last set the controller produced (applied, or previewed with `observe_only`), and the others are omitted until they agree.
+So while a PE re-sends its RT2s with a new End.DT2U SID one by one, its MACs not yet re-sent keep their entries on the old SID, the re-sent ones have none, and all move to the new SID with the last RT2.
+A remote PE with no applied SID among its differing outputs gets no MAC.
+The applied SID is the controller instance's memory: a new instance, after a restart or a reload, starts with none.
 
 The existing builders restrict this example to zero ESI, Ethernet Tag zero, an RT2 End.DT2U SID and an RT3 End.DT2M SID.
 The RT3 service is validated without installing a BUM flood peer.

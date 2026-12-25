@@ -49,6 +49,9 @@ type Watcher struct {
 	// stream; tests replace them.
 	read      func() (*Snapshot, error)
 	subscribe func(st *netlinksub.State) (*subscription, error)
+	// enter moves the watcher's thread into the namespace Start was called
+	// in; tests replace it.
+	enter func(ns netns.NsHandle) error
 
 	st  *netlinksub.State
 	sub *subscription // the open event stream, nil while there is none
@@ -70,34 +73,42 @@ type Watcher struct {
 
 // New returns a Watcher that writes to maps.
 func New(maps Maps, logger *zap.Logger) *Watcher {
-	w := &Watcher{maps: maps, logger: logger, read: Read}
+	w := &Watcher{maps: maps, logger: logger, read: Read, enter: netns.Set}
 	w.subscribe = subscribeEvents
 	w.st = netlinksub.New(logger, "global FIB lookup mode: rules, routes and links")
 	return w
 }
 
 // Start writes the full lookup for both families, then follows the
-// namespace of the calling thread in the background until ctx ends, when
-// it writes the full lookup again.
-func (w *Watcher) Start(ctx context.Context) error {
+// namespace of the calling thread in the background until ctx ends or stop
+// is called, when it writes the full lookup again. stop returns only once
+// that write is done and the watcher writes nothing more, so the caller
+// calls it before it closes the maps.
+func (w *Watcher) Start(ctx context.Context) (stop func(), err error) {
 	ns, err := netns.Get()
 	if err != nil {
-		return fmt.Errorf("global FIB lookup mode: %w", err)
+		return nil, fmt.Errorf("global FIB lookup mode: %w", err)
 	}
 	if err := w.setMode(false, false); err != nil {
 		_ = ns.Close()
-		return fmt.Errorf("global FIB lookup mode: %w", err)
+		return nil, fmt.Errorf("global FIB lookup mode: %w", err)
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer func() { _ = ns.Close() }()
 		runtime.LockOSThread()
-		if err := netns.Set(ns); err != nil {
+		if err := w.enter(ns); err != nil {
 			w.logger.Warn("global FIB lookup mode: cannot enter the network namespace it watches; the global VRF keeps the full lookup", zap.Error(err))
 			return
 		}
 		w.run(ctx.Done())
 	}()
-	return nil
+	return func() {
+		cancel()
+		<-done
+	}, nil
 }
 
 // subscription is an open event stream.

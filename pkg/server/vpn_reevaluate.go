@@ -85,6 +85,18 @@ func (s *Server) buildReplayers() {
 	}
 }
 
+// evpnReplayRequest is what a widened EVPN import surface (a bridge attach,
+// an IRB with ARP/ND suppression, a new EVPN import RT) calls: it asks the
+// replayer for an EVPN replay, which runs off the RPC and outside the VRF
+// mutation lock, and retries a replay that could not read the loc-rib or
+// left a failed write. Nil when BGP is off.
+func (s *Server) evpnReplayRequest() func() {
+	if s.replayer == nil {
+		return nil
+	}
+	return func() { s.replayer.request([]bgp.Family{bgp.FamilyEVPN}) }
+}
+
 // wireRetries has the applier ask the replayers for a pass when a write fails
 // outside one, or when freed room may let a waiting write or refused route
 // succeed.
