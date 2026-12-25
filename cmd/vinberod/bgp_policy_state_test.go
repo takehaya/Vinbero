@@ -223,10 +223,11 @@ func TestBootBGPPolicies_MergePruneAndStartupOrderBeforeListen(t *testing.T) {
 	}
 }
 
-// An ext_community entry the API and the config now refuse because it matches
-// no route still loads from the state file, with a warning, so that a start
-// does not fail over a set or a policy saved before the refusal.
-func TestPrepareBootBGPPolicies_KeepsSavedUnmatchableExtCommunity(t *testing.T) {
+// An ext_community entry the API refuses because it matches no route still
+// loads from the config file and from the state file, with one warning per
+// set or policy, so that a start does not fail over a set or a policy written
+// before the refusal.
+func TestPrepareBootBGPPolicies_KeepsUnmatchableExtCommunity(t *testing.T) {
 	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewResourceManager: %v", err)
@@ -250,18 +251,49 @@ func TestPrepareBootBGPPolicies_KeepsSavedUnmatchableExtCommunity(t *testing.T) 
 	}}); err != nil {
 		t.Fatalf("SaveRuntimeBgpPolicies: %v", err)
 	}
+	cfgList := []string{"rt:65000:1", "rt:4294967296", "rt:65000:01"}
+	cfg := &config.Config{BGP: config.BGPConfig{
+		DefinedSets: []config.BGPDefinedSetConfig{{Type: "ext_community", Name: "cfg-ec", List: cfgList}},
+		Policies: []config.BGPRoutePolicyConfig{{
+			Name: "cfg-pol",
+			Statements: []config.BGPPolicyStatementConfig{{
+				Name:       "10",
+				Conditions: config.BGPPolicyConditionsConfig{ExtCommunitySet: &config.BGPMatchSetRefConfig{Name: "cfg-ec"}},
+				Actions: config.BGPPolicyActionsConfig{
+					Disposition:  "accept",
+					ExtCommunity: &config.BGPCommunityModActionConfig{Op: "remove", Values: []string{"rt:70000:70000", "rt:065000:1"}},
+				},
+			}},
+		}},
+	}}
+	if err := cfg.BGP.ValidatePolicies(nil); err != nil {
+		t.Fatalf("ValidatePolicies: %v", err)
+	}
 	core, logs := observer.New(zap.WarnLevel)
-	plan, err := prepareBootBGPPolicies(&config.Config{}, resMgr, zap.New(core))
+	plan, err := prepareBootBGPPolicies(cfg, resMgr, zap.New(core))
 	if err != nil {
 		t.Fatalf("prepareBootBGPPolicies: %v", err)
+	}
+	if len(plan.configDefinedSets) != 1 || !slices.Equal(plan.configDefinedSets[0].List, cfgList) {
+		t.Fatalf("config defined sets = %+v, want cfg-ec with %v", plan.configDefinedSets, cfgList)
 	}
 	if len(plan.runtimeDefinedSets) != 1 || !slices.Equal(plan.runtimeDefinedSets[0].List, saved) {
 		t.Fatalf("runtime defined sets = %+v, want rt-ec with %v", plan.runtimeDefinedSets, saved)
 	}
-	if len(plan.runtimePolicies) != 1 {
-		t.Fatalf("runtime policies = %+v, want rt-pol", plan.runtimePolicies)
+	if len(plan.configPolicies) != 1 || len(plan.runtimePolicies) != 1 {
+		t.Fatalf("policies = %+v and %+v, want cfg-pol and rt-pol", plan.configPolicies, plan.runtimePolicies)
 	}
-	if n := logs.FilterMessageSnippet("matches no route").Len(); n != 2 {
-		t.Fatalf("warnings about entries that match no route = %d, want 2 (%v)", n, logs.All())
+	warned := logs.FilterMessageSnippet("matches no route").All()
+	var names []string
+	for _, e := range warned {
+		for _, f := range e.Context {
+			if f.Key == "name" || f.Key == "policy" {
+				names = append(names, f.String)
+			}
+		}
+	}
+	slices.Sort(names)
+	if want := []string{"cfg-ec", "cfg-pol", "rt-ec", "rt-pol"}; !slices.Equal(names, want) || len(warned) != len(want) {
+		t.Fatalf("warnings about entries that match no route name %v (%d), want one each for %v", names, len(warned), want)
 	}
 }
