@@ -445,17 +445,22 @@ func TestAListingNotesHeldLinksAndCatchesCarrierBack(t *testing.T) {
 	}
 }
 
-// A link subscription that starts again keeps the times of the losses of
-// carrier, which the next loss on each link replaces, and forgets the marks
-// seen.
-func TestALinkResubscriptionKeepsTheLossesOfCarrier(t *testing.T) {
+// A link subscription that starts again forgets the losses of carrier and
+// the marks seen: a link whose routes are still marked waits the settle
+// delay again from the first read that finds them.
+func TestALinkResubscriptionForgetsTheLossesOfCarrier(t *testing.T) {
 	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
-	w.settleDelay = time.Second
-	w.carrierLost = map[int]time.Time{10: time.Now(), 11: time.Now().Add(-2 * time.Second)}
+	w.settleDelay = time.Hour
+	w.carrierLost = map[int]time.Time{10: time.Now().Add(-2 * time.Hour)}
 	w.marksSeen = map[linkFamily]time.Time{{12, unix.AF_INET}: time.Now()}
 	w.kickHeldAll()
-	if len(w.carrierLost) != 2 || len(w.carrierUpAt) != 2 || len(w.marksSeen) != 0 {
-		t.Errorf("after a resubscription: lost %v, up %v, marks %v", w.carrierLost, w.carrierUpAt, w.marksSeen)
+	if len(w.carrierLost) != 0 || len(w.marksSeen) != 0 {
+		t.Errorf("after a resubscription: lost %v, marks %v", w.carrierLost, w.marksSeen)
+	}
+	marked := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
+	marked.Flags = unix.RTNH_F_LINKDOWN
+	if _, st := w.heldBack(&marked); st != holdWaiting {
+		t.Errorf("a marked route after a resubscription: state %d, want waiting", st)
 	}
 }
 
@@ -527,9 +532,8 @@ func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
 	})
 	t.Run("resubscription", func(t *testing.T) {
 		w := newWatcher(t)
-		w.carrierLost = map[int]time.Time{10: time.Now()}
-		w.kickHeldAll()
-		w.carrierLost[10] = time.Now().Add(-time.Hour) // carrier came back unseen
+		w.carrierLost = map[int]time.Time{10: time.Now().Add(-time.Hour)}
+		w.kickHeldAll() // carrier came back unseen
 		w.onLinkUpdate(carrierEvent(10, false))
 		if _, st := w.heldBack(&marked); st == holdHeld {
 			t.Error("a loss of carrier after a resubscription was held back at once")
@@ -585,5 +589,32 @@ func TestMarksSeenStayForALocalRouteOrTheOtherFamily(t *testing.T) {
 	time.Sleep(2 * w.settleDelay)
 	if _, st := w.heldBack(&marked); st != holdHeld {
 		t.Errorf("a marked route a settle delay later: state %d, want held", st)
+	}
+}
+
+// Neither does an IPv4 route of scope host, which the kernel never marks;
+// and a dormant link (carrier, not running) has its tables pruned, as IPv6
+// marks its routes down.
+func TestMarksSeenStayForAHostRouteAndADormantLinkIsPruned(t *testing.T) {
+	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	w.settleDelay = time.Hour
+	marked := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.10.0.0/24"), 10)
+	marked.Flags = unix.RTNH_F_LINKDOWN
+	w.heldBack(&marked)
+	host := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.9.0.0/24"), 10)
+	host.Type, host.Scope = unix.RTN_UNICAST, netlink.SCOPE_HOST
+	w.noteLive(&host)
+	if len(w.marksSeen) != 1 {
+		t.Errorf("a host route forgot the marks seen: %v", w.marksSeen)
+	}
+	w.takePending()
+	dormant := carrierEvent(11, true)
+	dormant.Flags &^= unix.IFF_RUNNING
+	w.onLinkUpdate(dormant)
+	if _, ok := w.takePending().links[11]; !ok {
+		t.Error("a dormant link was not pruned")
+	}
+	if _, lost := w.carrierLost[11]; lost {
+		t.Error("a dormant link was taken to lose carrier")
 	}
 }

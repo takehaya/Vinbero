@@ -176,7 +176,10 @@ func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int, since uin
 func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]struct{}, since uint64) {
 	adds := r.mode == syncAddMissing || r.mode == syncAddAll
 	readAgain := false
-	down := w.linksWithoutCarrier()
+	var down map[int]struct{}
+	if r.family == unix.AF_UNSPEC {
+		down = w.linksWithoutCarrier()
+	}
 	w.mu.Lock()
 	if w.regGen[table] != r.gen {
 		w.mu.Unlock()
@@ -224,11 +227,12 @@ func (w *RouteWatcher) linksWithoutCarrier() map[int]struct{} {
 
 // noteLive forgets the marks seen (marksSeen) in r's family on the links
 // of the next hops of r that are not down: those links have carrier for
-// that family. Only a unicast route counts: the kernel never marks a local
-// route, and IPv6 marks the routes of a link that is not oper up (dormant)
-// while IPv4 does not. It takes the lock only while marks are noted.
+// that family. Only a unicast route of a scope wider than host counts: the
+// kernel never marks a local route nor an IPv4 route of scope host, and
+// IPv6 marks the routes of a link that is not oper up (dormant) while IPv4
+// does not. It takes the lock only while marks are noted.
 func (w *RouteWatcher) noteLive(r *netlink.Route) {
-	if w.marksSeenN.Load() == 0 || r.Type != unix.RTN_UNICAST {
+	if w.marksSeenN.Load() == 0 || r.Type != unix.RTN_UNICAST || r.Scope >= netlink.SCOPE_HOST {
 		return
 	}
 	live := make([]int, 0, 1+len(r.MultiPath))
@@ -411,22 +415,17 @@ func (w *RouteWatcher) kickHeldThrough(ifindex int) {
 
 // kickHeldAll has every table with a route held back read again with its
 // adds: a link subscription that starts, or starts again, may have missed
-// carrier coming back on any link. A link that lost carrier keeps its time,
-// so the prune of the new subscription does not withdraw a short flap, and
-// the next loss of carrier on it replaces that time, as carrier may have
-// come back meanwhile. The links whose marks were seen start their wait
-// again when seen again.
+// carrier coming back on any link, or deleted links. It forgets every loss
+// of carrier and every mark seen: a link whose routes are still marked
+// starts its wait again from the first read that finds them (heldBack), so
+// neither a stale time nor the prune of the new subscription withdraws a
+// short flap.
 func (w *RouteWatcher) kickHeldAll() {
 	w.pendingMu.Lock()
 	w.carrierUpSeq++
-	w.carrierUpAll, w.carrierUpAt, w.marksSeen = w.carrierUpSeq, nil, nil
+	w.carrierUpAll, w.carrierUpAt = w.carrierUpSeq, nil
+	w.carrierLost, w.marksSeen = nil, nil
 	w.marksSeenN.Store(0)
-	for l := range w.carrierLost {
-		if w.carrierUpAt == nil {
-			w.carrierUpAt = make(map[int]uint64)
-		}
-		w.carrierUpAt[l] = w.carrierUpSeq
-	}
 	w.pendingMu.Unlock()
 	tables := map[uint32]struct{}{}
 	w.mu.RLock()

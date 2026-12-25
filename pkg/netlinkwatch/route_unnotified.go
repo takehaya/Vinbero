@@ -201,7 +201,9 @@ func forwardUpdates[U any](quit <-chan struct{}, updates <-chan U, onUpdate func
 // the other routes through such a link down, which holds them back once a
 // settle delay has passed (heldBack), when the second prune runs. A link
 // that is up and has carrier has the tables with routes held back through
-// it read again (kickCarrierUp). A port leaving a bridge also sends
+// it read again (kickCarrierUp); one with carrier that is not running
+// (dormant) has its tables pruned as well, as IPv6 marks its routes down
+// while IPv4 does not. A port leaving a bridge also sends
 // RTM_DELLINK (family AF_BRIDGE) and is not a deletion; bridge port events
 // of that family say nothing of the link's state.
 func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
@@ -213,11 +215,16 @@ func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	case unix.RTM_DELLINK:
 		w.forgetLink(ifindex)
 	case unix.RTM_NEWLINK:
-		if u.Flags&unix.IFF_UP != 0 && u.Flags&(unix.IFF_RUNNING|unix.IFF_LOWER_UP) != 0 {
-			w.kickCarrierUp(ifindex)
+		if u.Flags&unix.IFF_UP == 0 || u.Flags&(unix.IFF_RUNNING|unix.IFF_LOWER_UP) == 0 {
+			w.noteCarrierLost(ifindex)
+			break
+		}
+		w.kickCarrierUp(ifindex)
+		if u.Flags&unix.IFF_RUNNING != 0 {
 			return
 		}
-		w.noteCarrierLost(ifindex)
+		// Dormant: IPv4 forwards, and IPv6 marks the routes down, which
+		// heldBack waits the settle delay for as for marks it finds alone.
 	default:
 		return
 	}
