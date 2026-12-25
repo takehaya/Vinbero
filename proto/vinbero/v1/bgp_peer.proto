@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package vinbero.v1;
 
+import "google/protobuf/field_mask.proto";
+
 option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
 // BgpPeerService manages BGP neighbors, TCP-AO keychains, and BFD status on
@@ -148,6 +150,10 @@ message BgpPeerStatus {
   string neighbor_interface = 26;
   string peer_group = 27;
   bool dynamic = 28;
+  // Set for an unnumbered peer that waits as pending: why its last try to
+  // add it failed (interface down, neighbor not known yet or not unique,
+  // secret not readable). Empty for a peer the speaker has.
+  string pending_reason = 29;
 }
 
 message BgpTcpAoKey {
@@ -174,8 +180,26 @@ message PeerAddResponse {
 }
 
 message PeerUpdateRequest {
+  // peer names the runtime peer by neighbor or neighbor_interface. Without
+  // update_mask it is the peer's whole new configuration.
   BgpPeerConfig peer = 1;
   bool do_soft_reset_in = 2;
+  // update_mask, when it has paths, makes the update a change of the stored
+  // peer: only the fields it names (paths of BgpPeerConfig such as
+  // "description", "families", "auth" or "bfd.min_tx_ms") are taken from
+  // peer, a named field left at its zero value clears it, and every other
+  // field keeps its stored value, including the ones a peer group fills in.
+  // When the update puts a peer that is in no peer group into one, the
+  // families and timers it does not name and that equal the defaults a peer
+  // outside a group gets (its address's families, hold 90 with keepalive 30,
+  // connect-retry 5) are cleared, so that they come from the group as for a
+  // peer added to it; values that differ from those defaults stay. Otherwise
+  // naming hold_time_sec leaves keepalive_sec as stored; name both.
+  // neighbor and neighbor_interface cannot be named, a bfd setting other
+  // than bfd.enabled needs the peer's own BFD on, and an update that names an
+  // auth field must not leave a non-zero tcp_ao_send_id on a peer whose own
+  // auth mode is not tcp_ao.
+  google.protobuf.FieldMask update_mask = 3;
 }
 
 message PeerUpdateResponse {
@@ -280,6 +304,8 @@ message BgpDynamicNeighborConfig {
 }
 
 message PeerGroupPutRequest {
+  // peer_group is the group's whole configuration: it replaces a runtime
+  // group of the same name.
   BgpPeerGroupConfig peer_group = 1;
 }
 

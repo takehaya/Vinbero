@@ -137,6 +137,12 @@ func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
+	// A runtime AC follows the rename of its attached interface, so the
+	// next start finds its port in its VRF.
+	vin.SetACRenamer(vrfBgpMgr.VRF().RenameRuntimeACsLater)
+	// An AC on a renamed interface keeps its port only while vinberod's
+	// XDP is on it, not on another interface that took its ifindex.
+	vrfBgpMgr.VRF().SetPortCheck(vin.HoldsPort)
 	// Forget runtime attachments whose interface is deleted.
 	if err := vin.WatchDevices(); err != nil {
 		return fmt.Errorf("watch devices: %w", err)
@@ -2282,14 +2288,19 @@ func watchIRBFacets(mgr *vrf.Manager, nw neighSVIRegistrar) error {
 }
 
 func resolveEVPNL3InputTarget(vrfBgpMgr *vrfbgp.Manager, ev bgp.RouteEvent) (string, uint16, bool) {
-	targets := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs)
-	if len(targets) == 0 {
-		return "", 0, false
-	}
-	if targets[0].ID == vrf.GlobalVRFID && vrfBgpMgr.EmptyForFamily(ev.Family) {
+	hostFam := vrfbgp.EVPNL3HostFamily(ev.EVPN)
+	targets, defaultAllow := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs, hostFam)
+	if defaultAllow {
 		return "", 0, true
 	}
-	return targets[0].Name, 0, true
+	// The applier installs a host route in no bridge-only VRF; an RT5 goes
+	// to every VRF that imports it.
+	for _, t := range targets {
+		if hostFam == "" || !vrfBgpMgr.VRF().IsBridgeOnly(t.Name) {
+			return t.Name, 0, true
+		}
+	}
+	return "", 0, false
 }
 
 func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, lg *zap.Logger) error {

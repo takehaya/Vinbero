@@ -21,6 +21,10 @@ var (
 	ErrPolicyNotFound           = errors.New("bgp: policy not found")
 	ErrPolicyInUse              = errors.New("bgp: policy is referenced by an assignment")
 	ErrPolicyAssignmentNotFound = errors.New("bgp: policy assignment not found")
+	// ErrPolicySoftResetFailed wraps the error of the soft reset that follows
+	// a policy assignment change. The change itself is in effect: callers
+	// record it and report the reset error.
+	ErrPolicySoftResetFailed = errors.New("bgp: policy assignment changed, but its soft reset failed")
 )
 
 const (
@@ -294,6 +298,10 @@ type PolicyController interface {
 	PutPolicy(ctx context.Context, policy RoutePolicy) error
 	DeletePolicy(ctx context.Context, name string) error
 	ListPolicies(ctx context.Context) ([]RoutePolicy, error)
+	// SetPolicyAssignment and DeletePolicyAssignment return an error that
+	// wraps ErrPolicySoftResetFailed when the change took effect and only the
+	// soft reset asked for after it failed; any other error means nothing
+	// changed.
 	SetPolicyAssignment(ctx context.Context, assignment PolicyAssignment, softReset bool) error
 	DeletePolicyAssignment(ctx context.Context, target string, dir PolicyDirection, softReset bool) error
 	ListPolicyAssignments(ctx context.Context) ([]PolicyAssignment, error)

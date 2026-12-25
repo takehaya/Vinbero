@@ -289,6 +289,10 @@ type MapOperations struct {
 	// bdLocalEsiPending holds BDs whose local ESI still has to be derived
 	// after a failed attempt. Guarded by headendL2Lifecycle.
 	bdLocalEsiPending map[uint16]struct{}
+	// bdLocalEsiWarned holds the BDs with ports on a segment and no port
+	// table that have been warned about (noteBdLocalEsiOverflow), under
+	// headendL2Lifecycle.
+	bdLocalEsiWarned map[uint16]struct{}
 
 	// bdPeerLifecycle serializes bd_peer create and delete for the same
 	// reason: the operator RPC path and the BGP applier write the forward,

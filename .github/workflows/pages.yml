@@ -22,9 +22,13 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push to a pull request cancels its older run. Every run on main
-  # gets a group of its own; the deploy job's "pages" group orders them.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  # A newer push to a pull request cancels its older run. The runs of main
+  # (pushes and manual runs; the environment deploys main only) share one
+  # group and are never cancelled while they run: they start in the order they were queued, and
+  # a newer one replaces the one still waiting, so the last deploy is of the
+  # newest main. A group per run would let the deploys go in the order
+  # their builds finish, and an older main could replace the newest.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -82,9 +86,6 @@ jobs:
     permissions:
       pages: write
       id-token: write
-    concurrency:
-      group: pages
-      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
