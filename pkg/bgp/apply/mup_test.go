@@ -914,6 +914,12 @@ func TestApplyMUP_T1ST_GTP4SourceEmbedFromT1STSource(t *testing.T) {
 		{"unspecified source falls back to the T2ST", "0.0.0.0",
 			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
 			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"loopback source falls back to the T2ST", "127.0.0.1",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"link-local source falls back to the T2ST", "169.254.0.7",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fh := newFakeHeadend()

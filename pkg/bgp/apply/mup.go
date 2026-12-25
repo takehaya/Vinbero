@@ -767,12 +767,13 @@ func (a *Applier) mupGTP4SrcPrefixForRD(rd string) (netip.Prefix, bool) {
 // binding with the session's UPF IPv4 anchor embedded immediately after the
 // prefix bits, so the peer GW's End.M.GTP4.E extracts it as the GTP-U outer
 // IPv4 source (v4src_position = prefix length). The anchor is the T1ST's own
-// IPv4 Source Address when it carries one (draft-ietf-bess-mup-safi-01
-// §3.3.9 makes it the source of the SRv6 header, and §3.1.5.3 lets an IPv4
-// one be placed in a configured IPv6 prefix). Otherwise it is the IPv4
-// endpoint of a same-RD T2ST whose TEID prefix covers this session's TEID,
-// which finds the UPF only where the controller gives both routes the same
-// TEID. An IPv6 Source Address is not used. ok=false (the caller keeps the
+// IPv4 Source Address when it carries a usable one (draft-ietf-bess-mup-safi-01
+// §3.3.9 makes it the source of the SRv6 header; §3.1.5.3, written for the
+// Source Address TLV, lets an IPv4 source be placed in a configured IPv6
+// prefix). Otherwise it is the IPv4 endpoint of a same-RD T2ST whose TEID
+// prefix covers this session's TEID, which finds the UPF only where the
+// controller's T2ST TEIDs cover the downlink's (the gNB assigns the downlink
+// TEID, the UPF the uplink one). An IPv6 Source Address is not used. ok=false (the caller keeps the
 // plain locator-derived encap source) when no binding carries a prefix for
 // the RD, the session is not GTP4, or no anchor is known yet; a later T2ST
 // or binding mutation re-reconciles the session (see applyMUPT2ST and
@@ -796,12 +797,12 @@ func (a *Applier) mupGTP4DownlinkSrc(r *bgp.MUPRoute, endpoint netip.Addr) ([16]
 	return embedV4AfterPrefix(pfx, anchor), true
 }
 
-// mupT1STSourceV4 returns a T1ST's Source Address when it is a usable IPv4
-// address: not unspecified, multicast or broadcast, which no UPF sends
-// GTP-U from.
+// mupT1STSourceV4 returns a T1ST's Source Address when it is an IPv4 global
+// unicast address (private ones included), the only kind a UPF sends GTP-U
+// from: not unspecified, loopback, link-local, multicast or broadcast.
 func mupT1STSourceV4(r *bgp.MUPRoute) (netip.Addr, bool) {
 	src, err := netip.ParseAddr(r.Source)
-	if err != nil || !src.Is4() || src.IsUnspecified() || src.IsMulticast() || src == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+	if err != nil || !src.Is4() || !src.IsGlobalUnicast() {
 		return netip.Addr{}, false
 	}
 	return src, true
