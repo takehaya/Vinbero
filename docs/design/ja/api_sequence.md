@@ -343,11 +343,12 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: Endpoint SID登録
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
-    R3-->>R3: BPF sid_function_map 書き込み
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
+    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
+    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: Headend ルール設定
@@ -359,10 +360,10 @@ sequenceDiagram
     R1-->>Op: Created
 
     Note over Op,R3: パケットフロー
-    Note right of R3: End.DX4: SRv6 decap → 内部IPv4をFIB lookupで転送<br/>End.DX6: SRv6 decap → 内部IPv6をFIB lookupで転送
+    Note right of R3: End.DX4: SRv6 decap → 内部IPv4を192.0.2.1へ送る<br/>End.DX6: SRv6 decap → 内部IPv6をfc00:34::4へ送る
 ```
 
-**End.DT4/DT6 との違い:** DT系はVRFテーブルで宛先をルーティング、DX系はVRFなしでFIB lookupのみ。
+**End.DT4/DT6 との違い:** DT系はVRFテーブルで宛先をルーティング、DX系はVRFを使わず、`nexthop` が指す adjacency へ内側のパケットを送ります (RFC 8986 Sec.4.4、4.5)。End.DX4 は IPv4 の nexthop を、End.DX6 は IPv6 の nexthop を取ります。End.DX6 の link-local の nexthop は、End.X と同じく interface を指定します。adjacency は End.X の USD flavor と同じように引きます ([adjacency への転送](forwarding_model.md#adjacency-への転送))。neighbour が未解決なら tc へ渡し、経路の無い nexthop と、もう一方の IP version の内側パケットは drop します。data plane が転送できない nexthop (interface の無い link-local のもの、multicast、loopback、予約済みのもの、もう一方の family のもの) は警告を log に残して受け付けますが保存せず、`nexthop` が無いときや `::`、`0.0.0.0` (Linux と同じく nexthop 無しの意味) のときと同じく内側のパケットを入口の interface で引き、拒否するのは IP アドレスでない値と、実在しない interface か互いに違う interface を指す zone と `oif` だけです。この変更の前は、作成時に指定した nexthop を保存せず、その SID もこの lookup で転送していました。作成し直した時点から nexthop へ送ります (再起動をまたいで残った SID は、それまで以前の entry のままです)。v0.1.1 以前の daemon が `plugin_aux_raw` か `plugin_aux_json` を付けて作った DX の SID は、作成し直してください。その bytes を nexthop として読むからです。
 
 ---
 
@@ -377,26 +378,28 @@ sequenceDiagram
 
     Note over Op,V: 基本的な End.X
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
-    V-->>V: nexthop パース → aux map (nexthop variant) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
+    V-->>V: nexthop パース → eth0 を ifindex (2) に解決<br/>→ aux map (nexthop variant、nexthop と oif) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: Flavor付き End.X（PSP: Penultimate Segment Pop）
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
     V-->>V: flavor フラグ設定 → BPF map書き込み
     V-->>Op: Created
 
     Note over Op,V: 確認
 
     Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1",<br/>flavor: NONE}
+    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: NONE}
 ```
 
 **Flavor一覧:**
 - PSP (Penultimate Segment Pop): SL=1の時にSRHを除去して転送
 - USP (Ultimate Segment Pop): SL=0の時にSRHを除去し、次のヘッダの処理をkernelに任せる
 - USD (Ultimate Segment Decapsulation): SL=0の時に外部ヘッダごと除去
+
+global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone (`fe80::1%eth0`、ifindex なら `%2`) か `oif` で指定し、そこへのパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります ([adjacency への転送](forwarding_model.md#adjacency-への転送))。Get と List は、zone を外した `nexthop` と ifindex の `oif` を返します。uA と End.X(REP) も nexthop を同じように受け取ります。data plane が転送できない nexthop (interface の無い link-local のもの、multicast と loopback のもの) は、従来どおり警告を log に残して受け付けます。End.X と、container の最後の uSID の uA はそのパケットを kernel へ渡して DA の経路で届け、shift する uA、End.X(REP)、USD flavor は drop します。global の nexthop に付けた zone は拒否します。
 
 ---
 

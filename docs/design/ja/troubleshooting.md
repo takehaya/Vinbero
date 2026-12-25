@@ -63,15 +63,15 @@ vinbero stats slot reset
 
 | カウンタ | 原因 | 確認・対処 |
 |---|---|---|
-| `DECAP_REDIRECT` | End.DT4/DT6/DT46・End.DX4/DX6 の decap 後 FIB 転送が成功した | 正常系 |
+| `DECAP_REDIRECT` | End.DT4/DT6/DT46・nexthop の無い End.DX4/DX6 の decap 後 FIB 転送が成功した (nexthop があればパケットはその adjacency へ送り、`ADJ_*` の行が当てはまる) | 正常系 |
 | `DECAP_FIB_DROP` | decap 後の内側 FIB が `blackhole` / `unreachable` / `prohibit` で破棄した | `ip route show table <vrf_table>` で VRF 内の経路を確認する |
 | `DECAP_KERNEL` | decap 後のパケットをカーネルへ渡した (同一ポートまたは TC 経由の `NO_NEIGH`) | 一時的な ARP/NDP 解決で増える。継続する場合は隣接到達性を確認する |
 | `DECAP_NOT_HANDED` | VRF table での decap 後 lookup が転送不可 (`NOT_FWDED` 等) またはエラーで破棄した | VRF デバイスの `forwarding` sysctl と経路種別を確認する |
 | `DECAP_META_FAIL` | VRF 内の `NO_NEIGH` で XDP metadata 領域を確保できず破棄した | NIC ドライバの XDP headroom / metadata 対応状況を確認する |
 | `DECAP_TC_NEIGH` | TC へ引き継いだ decap パケットを `bpf_redirect_neigh` で送信した | 正常な隣接解決フォールバック |
-| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DX2V・End.DT2・End.DT2M) で未対応の内側プロトコル (`nexthdr`) を受信した。SRH の有無によらず、L2 decap が受け取るのは Ethernet フレームだけ。L2 decap は、SRH の無い IPv4 や IPv6 の payload のうち、kernel が転送しないもの (この node のアドレスあて) を kernel へ渡す | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
-| `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ | 一時的な NDP 解決で増える |
-| `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した | SID に設定した `nexthop` への経路と NIC の metadata 対応を確認する |
+| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DX2V・End.DT2・End.DT2M) で未対応の内側プロトコル (`nexthdr`) を受信した。SRH の有無によらず、L2 decap が受け取るのは Ethernet フレームだけで、nexthop 付きの End.DX4 / End.DX6 が受け取るのは nexthop と同じ IP version の内側パケットだけ。L2 decap は、SRH の無い IPv4 や IPv6 の payload のうち、kernel が転送しないもの (この node のアドレスあて) を kernel へ渡す | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
+| `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD / nexthop 付きの End.DX4・End.DX6 の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ。link-local の nexthop へは End.X も含めて毎パケット引き継ぐ | 一時的な NDP 解決で増える。link-local の adjacency ではパケットごとに増える |
+| `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した。nexthop が data plane の転送しないもの (interface の無い link-local、multicast、loopback) で、作成時に警告を log に残して受け付けた SID では、shift する uA、End.X(REP)、USD がすべてのパケットをここで破棄する | SID に設定した `nexthop` への経路、作成時の log の警告、NIC の metadata 対応を確認する |
 | `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID prefix・block 長・VRF 紐付けを確認する |
 | `REPLACE_CSID_DROP` | REPLACE-CSID で aux 設定不正、コンテナ境界超過、未解決 FIB、またはローカル再ディスパッチに失敗した | C-SID 長 (16/32 bit) と SRH コンテナ構成を確認する |
 | `GTP_DROP` | H.M.GTP4.D / H.M.GTP6.D / End.M.GTP6.D / End.M.GTP4.E / End.M.GTP6.E で GTP-U 長さ不正、`args_offset` 範囲外、または内側プロトコル異常で破棄した。End.M.GTP6.D では、GTP-U header を解釈できたうえで、外側 IPv6 の Payload Length が SRH、UDP と GTP-U の header、内側 IPv4 packet の 20 byte（IPv6 なら 40 byte）を覆わないとき、またはフレームがその Payload Length より短いときも破棄する | GTP-U パケット形式、外側 IPv6 の Payload Length、SID/Headend の `args_offset` を確認する |

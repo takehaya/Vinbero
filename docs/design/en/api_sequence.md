@@ -343,11 +343,12 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: register endpoint SIDs
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
-    R3-->>R3: write BPF sid_function_map
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
+    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
+    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: configure headend rules
@@ -359,10 +360,10 @@ sequenceDiagram
     R1-->>Op: Created
 
     Note over Op,R3: Packet flow
-    Note right of R3: End.DX4: SRv6 decap → forward the inner IPv4 by FIB lookup<br/>End.DX6: SRv6 decap → forward the inner IPv6 by FIB lookup
+    Note right of R3: End.DX4: SRv6 decap → send the inner IPv4 to 192.0.2.1<br/>End.DX6: SRv6 decap → send the inner IPv6 to fc00:34::4
 ```
 
-Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors only do a FIB lookup, with no VRF.
+Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors send the inner packet to the adjacency `nexthop` names, with no VRF (RFC 8986 Sec.4.4 and 4.5). End.DX4 takes an IPv4 nexthop and End.DX6 an IPv6 one; a link-local End.DX6 nexthop names its interface, as for End.X. The adjacency is looked up as for End.X's USD flavor ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)): an unresolved neighbour goes to tc, a nexthop without a route is dropped, and an inner packet of the other IP version is dropped. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast, loopback or reserved one, or one of the other family) is accepted with a warning in the log and not kept, so that the inner packet is looked up on the ingress interface, as without `nexthop` and with `::` or `0.0.0.0` (no nexthop, as in Linux); only a value that is no IP address, or a zone or `oif` that names no interface or two different ones, is refused. Until this change, a nexthop given at create was not kept and such a SID forwarded by that lookup; it sends to the nexthop once it is created again (a SID kept across a restart keeps its earlier entry until then). A DX SID that a daemon of v0.1.1 or earlier created with `plugin_aux_raw` or `plugin_aux_json` must be created again: those bytes would now be read as its nexthop.
 
 ---
 
@@ -377,26 +378,28 @@ sequenceDiagram
 
     Note over Op,V: Basic End.X
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
-    V-->>V: parse nexthop → write aux map (nexthop variant)<br/>→ write sid_function_map (aux_index!=0)
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
+    V-->>V: parse nexthop → eth0 to its ifindex (2)<br/>→ write aux map (nexthop variant, nexthop + oif)<br/>→ write sid_function_map (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: End.X with a flavor (PSP: Penultimate Segment Pop)
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
     V-->>V: set the flavor flag → write BPF map
     V-->>Op: Created
 
     Note over Op,V: Check
 
     Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1",<br/>flavor: NONE}
+    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: NONE}
 ```
 
 Flavors:
 - PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet
 - USP (Ultimate Segment Pop): removes the SRH at SL=0 and leaves the next header to the kernel
 - USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header
+
+A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop names its interface, with a zone (`fe80::1%eth0`, or `%2` by ifindex) or with `oif`, and every packet to it is handed to tc, which sends it with `bpf_redirect_neigh` ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)). Get and List report it as `nexthop` without the zone and `oif` with the ifindex. uA and End.X(REP) take the nexthop the same way. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast or loopback one) is accepted with a warning in the log, as before: End.X and a uA that is the last uSID of its container hand its packets to the kernel, which sends them along the DA's route, and a uA that shifts, End.X(REP) and the USD flavor drop them. A zone on a global nexthop is refused.
 
 ---
 

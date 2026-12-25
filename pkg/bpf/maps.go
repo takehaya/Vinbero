@@ -1022,6 +1022,37 @@ func NewSidAuxNexthop(nexthop [IPv6AddrLen]uint8) *SidAuxEntry {
 	return entry
 }
 
+// SidAuxAdjOifOffset is where an End.X-family aux (End.X, uA, End.X(REP))
+// keeps the egress ifindex of a link-local nexthop, in the nexthop view and
+// the usid view alike (SID_AUX_ADJ_OIF_OFF in src/core/xdp_prog.h).
+const SidAuxAdjOifOffset = 40
+
+// SidAuxSetAdjacencyOif records in the aux entry of End.X, uA, End.X(REP) or End.DX6
+// the egress device of its link-local nexthop; 0 leaves the nexthop to the
+// FIB. The data plane hands every packet for such an adjacency to tc.
+func SidAuxSetAdjacencyOif(entry *SidAuxEntry, oif uint32) *SidAuxEntry {
+	entry.Nexthop.Oif = oif
+	return entry
+}
+
+// SidAuxAdjacencyOif reads back what SidAuxSetAdjacencyOif recorded.
+func SidAuxAdjacencyOif(entry *SidAuxEntry) uint32 {
+	return entry.Nexthop.Oif
+}
+
+// NewSidAuxDx4Nexthop creates an aux entry for End.DX4 with its IPv4
+// nexthop in the first 4 bytes of the nexthop variant.
+func NewSidAuxDx4Nexthop(nexthop [IPv4AddrLen]uint8) *SidAuxEntry {
+	entry := &SidAuxEntry{}
+	copy(entry.Nexthop.Nexthop[:IPv4AddrLen], nexthop[:])
+	return entry
+}
+
+// SidAuxDx4NexthopData reads back what NewSidAuxDx4Nexthop wrote.
+func SidAuxDx4NexthopData(entry *SidAuxEntry) [IPv4AddrLen]uint8 {
+	return [IPv4AddrLen]uint8(entry.Nexthop.Nexthop[:IPv4AddrLen])
+}
+
 // NewSidAuxL2 creates an aux entry for End.DT2
 func NewSidAuxL2(bdID uint16, bridgeIfindex uint32) *SidAuxEntry {
 	entry := &SidAuxEntry{}
