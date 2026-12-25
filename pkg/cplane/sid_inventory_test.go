@@ -380,11 +380,24 @@ func TestLocalSIDInventoryRejectsForeignDispatch(t *testing.T) {
 			}
 			before := *maps.entries[prefix]
 			next := persistentSet(t, reopenInventory(t, store), inventoryAllocator(t), maps, nil, nil)
-			if _, _, err := next.Apply(ownerA, want, unlimited); err == nil {
-				t.Fatal("accepted foreign dispatch")
-			}
-			if err := next.ReleaseOwner(ownerA); err == nil {
-				t.Fatal("deleted foreign dispatch")
+			got, _, err := next.Apply(ownerA, want, unlimited)
+			if kind == "foreign owner" {
+				// Another owner's SID is nothing of the record's: the
+				// name moves to a new address and unregistering drops
+				// the record, both leaving that SID alone.
+				if err != nil || got[0].SID == out[0].SID {
+					t.Fatalf("declaring past another owner's SID: %v %v", got, err)
+				}
+				if err := next.ReleaseOwner(ownerA); err != nil {
+					t.Fatalf("unregistering past another owner's SID: %v", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("accepted foreign dispatch")
+				}
+				if err := next.ReleaseOwner(ownerA); err == nil {
+					t.Fatal("deleted foreign dispatch")
+				}
 			}
 			if *maps.entries[prefix] != before {
 				t.Fatal("foreign dispatch changed")
