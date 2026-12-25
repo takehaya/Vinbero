@@ -38,11 +38,16 @@
 // lookup. A VLAN-tagged frame (l3_offset past ETH_HLEN) is received by the
 // kernel on the port's VLAN device, whose table this lookup on the port
 // cannot name, so it goes to the kernel unchanged and the kernel answers
-// from that table.
+// from that table. A {port, VLAN} AC need not have a VLAN device, and
+// without one the kernel drops the frame as one for another host, counted
+// only in the port's rx_otherhost_dropped, so it is counted here too
+// (HOP_LIMIT_KERNEL).
 static __always_inline int headend_expired(struct xdp_md *ctx, struct bpf_fib_lookup *p, __u16 l3_offset)
 {
-    if (l3_offset != ETH_HLEN)
+    if (l3_offset != ETH_HLEN) {
+        STATS_INC(STATS_HOP_LIMIT_KERNEL, ctx->data_end - ctx->data);
         return XDP_PASS;
+    }
     p->ifindex = ctx->ingress_ifindex;
     switch (bpf_fib_lookup(ctx, p, sizeof(*p), 0)) {
     case BPF_FIB_LKUP_RET_SUCCESS:

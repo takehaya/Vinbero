@@ -55,6 +55,7 @@ vinbero stats slot reset
 
 | カウンタ | 原因 | 確認・対処 |
 |---|---|---|
+| `HOP_LIMIT_KERNEL` | L3 headend (H.Encaps、H.Encaps.Red、H.Insert、H.Insert.Red) が、TTL か Hop Limit が 1 以下の VLAN tag 付きパケットを、そのまま kernel へ渡した。kernel は port の VLAN device の table で応答する。VLAN device の無い `{port, vlan}` の AC では、他の host あてのフレームとして捨て、port の `rx_otherhost_dropped` にしか数えない | ルーティングループの有無と送信側の初期 TTL / Hop Limit を確認する。送信側に ICMP Time Exceeded を返すには、AC の VLAN device を作る |
 | `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend および End.AS / End.AD 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
 | `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した。End.M.GTP4.E / End.M.GTP6.E では、gNB への経路はあるが隣接 (ARP / NDP) が未解決のため、lookup の答えを付けて TC へ引き継いだ。TC はそれを `bpf_redirect_neigh` で送る (`DECAP_TC_NEIGH` に計上される) | `ip -6 neigh show` (IPv4 の gNB では `ip neigh show`) でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
 | `ECMP_DEAD_DROP` | 自身の segment を持たず ECMP グループだけを参照するエントリで、グループを解決できなかった (`ecmp_group_map` にグループが無いか、path の slot が無い。生存パスが 0 本のときは drop せず全パスへ fail open する) | `vinbero prober status` と BGP 経路の受信状態を確認する |

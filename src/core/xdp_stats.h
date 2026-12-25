@@ -72,6 +72,7 @@ enum stats_counter {
     STATS_L2_NO_FLOOD_DROP   = 51,  // dropped: End.DT2/DT2M flood in a BD with neither a bridge nor an xdp-mode port map
     // A next segment that is a SID of this node (endpoint_local_redispatch).
     STATS_LOCAL_HANDOFF_DROP = 52,  // dropped: that SID is held for removal, or the hand-off to its slot failed (tail-call limit, empty slot)
+    STATS_HOP_LIMIT_KERNEL   = 53,  // passed to kernel: a VLAN-tagged packet an L3 headend would let expire (headend_expired)
     STATS_MAX,
 };
 
