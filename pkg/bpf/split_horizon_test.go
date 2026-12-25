@@ -8,8 +8,10 @@ import (
 )
 
 // TestXDPProgEndDT2MSplitHorizonRX verifies that End.DT2M drops a BUM frame
-// whose outer source IPv6 belongs to a peer sharing a local ESI.
-// Control: same packet with a peer in ESI_B (not local-attached) is forwarded.
+// whose outer source IPv6 belongs to a peer sharing the ES of the BD's
+// local port. Control: same packet with a peer in ESI_B (not local-attached)
+// is forwarded, and so is a frame from a peer on a locally attached ES that
+// no port of the BD is on.
 func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 	esiA, _ := ParseESI("aa:aa:aa:aa:aa:aa:aa:aa:aa:01") // local ES
 	esiB, _ := ParseESI("bb:bb:bb:bb:bb:bb:bb:bb:bb:01") // remote-only ES
@@ -17,11 +19,13 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 	tests := []struct {
 		name         string
 		peerEsi      [ESILen]byte
+		acEsi        [ESILen]byte
 		expectAction uint32
 	}{
-		{"same ES as local → drop", esiA, XDP_DROP},
-		{"different ES → forward (PASS: no bridge)", esiB, XDP_PASS},
-		{"peer single-homing (zero ESI) → forward", [ESILen]byte{}, XDP_PASS},
+		{"same ES as local → drop", esiA, esiA, XDP_DROP},
+		{"different ES → forward (PASS: no bridge)", esiB, esiA, XDP_PASS},
+		{"peer single-homing (zero ESI) → forward", [ESILen]byte{}, esiA, XDP_PASS},
+		{"no port of the BD on the ES → forward", esiA, [ESILen]byte{}, XDP_PASS},
 	}
 
 	for _, tc := range tests {
@@ -35,6 +39,16 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 			// Register local ES
 			if err := h.mapOps.CreateEsi(esiA, NewEsiEntry(EsiConfig{LocalAttached: true})); err != nil {
 				t.Fatalf("CreateEsi: %v", err)
+			}
+
+			// The BD's local port, on the case's ES.
+			hl2 := &HeadendEntry{
+				Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+				NumSegments: 1,
+				BdId:        bdID,
+			}
+			if err := h.mapOps.CreateHeadendL2(1, 100, hl2, tc.acEsi); err != nil {
+				t.Fatalf("CreateHeadendL2: %v", err)
 			}
 
 			// Register the peer (fd00:1:1::1) with the case's ESI

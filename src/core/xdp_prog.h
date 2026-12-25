@@ -626,14 +626,20 @@ struct headend_l2_ext_val {
     __u8 _pad[6];
 } __attribute__((packed));
 
-// BD → local ES lookup for DF judgement. Populated from HeadendL2 side-table
-// whenever an HeadendL2 carries an ESI; BPF reads this on the DT2M RX path
-// to decide "is this PE the DF for this BD's local ES?". One local ES per BD
-// today; multi-ES-per-BD is a future extension.
+// BD → local ES lookup for split horizon and DF judgement. Populated from
+// the HeadendL2 side-table whenever an HeadendL2 carries an ESI: esi is the
+// ESI of the BD's AC with the lowest {ifindex, vlan_id} among those on a
+// segment. With all of the BD's ACs on that segment, the DT2M RX path takes
+// its verdict for the whole frame. flags has BD_LOCAL_ESI_MIXED when other
+// ACs (single-homed ones, or another segment's) share the BD: the verdict
+// is then per port (l2vpn/es_filter.h).
 struct bd_local_esi_val {
     __u8 esi[ESI_LEN];
-    __u8 _pad[6];
+    __u8 flags;               // BD_LOCAL_ESI_*
+    __u8 _pad[5];
 } __attribute__((packed));
+
+#define BD_LOCAL_ESI_MIXED 0x01
 
 // Global IRB policy (single entry, index 0). enabled gates the IRB gateway
 // lookup so bridge domains without IRB bypass the hash lookup.

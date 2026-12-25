@@ -1,0 +1,186 @@
+#ifndef ES_FILTER_H
+#define ES_FILTER_H
+
+// Split horizon and DF filtering of End.DT2M, port by port.
+//
+// A BUM frame from a remote PE must not reach the local ports of an
+// Ethernet Segment that the sending PE also attaches to (split horizon,
+// RFC 7432 section 8.3, here by the sender's address: local bias), nor
+// those of a segment this PE is not the Designated Forwarder of (RFC 7432
+// section 8.5). Every other port of the bridge domain gets the frame: a
+// single-homed host on a PE that is non-DF for some segment, or that
+// shares one with the sender, still receives the broadcasts of the bridge
+// domain.
+//
+// A BD whose ports are all on one segment needs no more than one verdict
+// for the whole frame (bd_local_esi_map, End.DT2M in
+// endpoint/srv6_endpoint_l2.h). A BD that mixes ports of a segment with
+// other ports (single-homed ones, or another segment's) has
+// BD_LOCAL_ESI_MIXED set and its ports in bd_es_port_map. When the
+// verdicts leave out some of its ports but not all, End.DT2M delivers a
+// known unicast itself unless its port is left out, and hands a flood to
+// vinbero_tc_ingress (core/decap_meta.h, DECAP_META_KIND_ES_FLOOD), which
+// sends one copy to each port that is not.
+//
+// Kept out of core/ on purpose: plugins include core/xdp_map.h.
+
+#include <linux/types.h>
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+
+#include "core/xdp_prog.h"
+#include "core/xdp_map.h"
+#include "core/esi.h"
+
+// Bounds of one BD's table. The control plane leaves BD_LOCAL_ESI_MIXED
+// clear for a BD beyond them, which then keeps the verdict of its first
+// segment for the whole frame (pkg/bpf/es_ports.go).
+#define BD_ES_MAX_PORTS 32
+#define BD_ES_MAX_ESIS  8
+// bd_es_port.es of a port on no segment.
+#define BD_ES_PORT_PLAIN 0xff
+
+_Static_assert(BD_ES_MAX_ESIS <= 32, "the verdict masks are 32-bit sets of segments");
+
+struct bd_es_esi {
+    __u8 esi[ESI_LEN];
+    __u8 _pad[2];
+};
+
+struct bd_es_port {
+    __u32 ifindex;            // the AC's device, where a flood copy is sent
+    __u8 es;                  // index into bd_es_ports.esi, or BD_ES_PORT_PLAIN
+    __u8 _pad[3];
+};
+
+struct bd_es_ports {
+    __u8 nports;              // ports in port[], one per device
+    __u8 nesis;               // segments in esi[], each with at least one port
+    __u8 nplain;              // ports on no segment
+    __u8 _pad;
+    struct bd_es_esi esi[BD_ES_MAX_ESIS];
+    struct bd_es_port port[BD_ES_MAX_PORTS];
+};
+
+_Static_assert(sizeof(struct bd_es_ports) == 4 + 12 * BD_ES_MAX_ESIS + 8 * BD_ES_MAX_PORTS, "bd_es_ports layout");
+
+// bd_id -> the BD's ports by segment, only for a BD with BD_LOCAL_ESI_MIXED.
+// The control plane writes the table before it sets the flag and clears the
+// flag before it deletes the table; a frame that finds the flag but no
+// table keeps the verdict of the whole BD.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u32 /* bd_id */);
+    __type(value, struct bd_es_ports);
+    __uint(max_entries, 512);
+    // Not BPF_F_RDONLY_PROG: the verifier reads a pointer argument of a
+    // global function (bd_es_masks) as one it may write through.
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+} bd_es_port_map SEC(".maps");
+
+#define ES_RX_FORWARD       0
+#define ES_RX_SPLIT_HORIZON 1
+#define ES_RX_NON_DF        2
+
+// What a frame from sender may do to the local ports on segment esi. rv is
+// the sender's reverse entry in the frame's BD, or NULL. A segment this PE
+// does not attach (es create --local-attached) filters nothing. The sender
+// shares the segment when RT4 says so (esi_peer_map) or when its reverse
+// entry carries the segment's ESI (the RT2s it advertised in the BD, or an
+// operator's peer). Otherwise only the DF forwards; no DF set yet fails
+// open.
+static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], const struct bd_peer_reverse_val *rv,
+                                         const __u8 sender[IPV6_ADDR_LEN])
+{
+    struct esi_key ek = {};
+    __builtin_memcpy(ek.esi, esi, ESI_LEN);
+    struct esi_entry *e = bpf_map_lookup_elem(&esi_map, &ek);
+    if (!e || !e->local_attached)
+        return ES_RX_FORWARD;
+    struct esi_peer_key pk = {};
+    __builtin_memcpy(pk.esi, esi, ESI_LEN);
+    __builtin_memcpy(pk.src_addr, sender, IPV6_ADDR_LEN);
+    __u8 *present = bpf_map_lookup_elem(&esi_peer_map, &pk);
+    if ((present && *present) || (rv && esi_equal(rv->esi, esi)))
+        return ES_RX_SPLIT_HORIZON;
+    if (!ipv6_is_zero(e->df_pe_src_addr) && !ipv6_equal(e->df_pe_src_addr, e->local_pe_src_addr))
+        return ES_RX_NON_DF;
+    return ES_RX_FORWARD;
+}
+
+static __always_inline struct bd_peer_reverse_val *es_rx_reverse(__u16 bd_id, const __u8 sender[IPV6_ADDR_LEN])
+{
+    struct bd_peer_reverse_key rk = { .bd_id = bd_id };
+    __builtin_memcpy(rk.src_addr, sender, IPV6_ADDR_LEN);
+    return bpf_map_lookup_elem(&bd_peer_reverse_map, &rk);
+}
+
+// The sending PE's address, copied out of the packet: what the global
+// functions below take.
+struct es_sender {
+    __u8 addr[IPV6_ADDR_LEN];
+};
+
+// The segments of table t whose ports a frame from sender must not reach,
+// as two sets of t->esi[] indexes: split horizon in the low 32 bits, non-DF
+// in the high 32 (ES_MASK_SH, ES_MASK_NDF). A global function on purpose:
+// the verifier checks the walk once, not on every path that reaches it.
+__noinline __u64 bd_es_masks(const struct bd_es_ports *t, __u32 bd_id, const struct es_sender *sender)
+{
+    if (!t || !sender)
+        return 0;
+    struct bd_peer_reverse_val *rv = es_rx_reverse((__u16)bd_id, sender->addr);
+    __u32 n = t->nesis;
+    __u32 sh = 0, ndf = 0;
+    for (__u32 i = 0; i < BD_ES_MAX_ESIS; i++) {
+        if (i >= n)
+            break;
+        int v = es_rx_verdict(t->esi[i].esi, rv, sender->addr);
+        if (v == ES_RX_SPLIT_HORIZON)
+            sh |= 1u << i;
+        else if (v == ES_RX_NON_DF)
+            ndf |= 1u << i;
+    }
+    return (__u64)ndf << 32 | sh;
+}
+
+#define ES_MASK_SH(m)  ((__u32)(m))
+#define ES_MASK_NDF(m) ((__u32)((m) >> 32))
+
+// Whether masks m leave out every port of t: it has no port off the
+// segments, and each of its segments is left out.
+static __always_inline bool bd_es_all_left_out(const struct bd_es_ports *t, __u64 m)
+{
+    __u32 n = t->nesis;
+    if (t->nplain || n == 0 || n > BD_ES_MAX_ESIS)
+        return false;
+    __u32 all = (1u << n) - 1;
+    return ((ES_MASK_SH(m) | ES_MASK_NDF(m)) & all) == all;
+}
+
+// The verdict masks m give the port on device ifindex: ES_RX_FORWARD for a
+// device that is not in t (no AC of the BD) or a port on no segment. A
+// global function, as bd_es_masks.
+__noinline int bd_es_port_verdict(const struct bd_es_ports *t, __u32 ifindex, __u64 m)
+{
+    if (!t)
+        return ES_RX_FORWARD;
+    __u32 n = t->nports;
+    for (__u32 i = 0; i < BD_ES_MAX_PORTS; i++) {
+        if (i >= n)
+            break;
+        if (t->port[i].ifindex != ifindex)
+            continue;
+        __u32 es = t->port[i].es;
+        if (es >= BD_ES_MAX_ESIS)
+            return ES_RX_FORWARD;
+        if ((ES_MASK_SH(m) >> es) & 1)
+            return ES_RX_SPLIT_HORIZON;
+        if ((ES_MASK_NDF(m) >> es) & 1)
+            return ES_RX_NON_DF;
+        return ES_RX_FORWARD;
+    }
+    return ES_RX_FORWARD;
+}
+
+#endif // ES_FILTER_H

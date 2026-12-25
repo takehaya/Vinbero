@@ -7,6 +7,7 @@
 #include "core/esi.h"
 #include "core/fdb.h"
 #include "l2vpn/bum_xdp.h"
+#include "l2vpn/es_filter.h"
 #include "core/xdp_redirect.h"
 
 // ========================================================================
@@ -94,11 +95,48 @@ static __always_inline void fdb_learn_remote_mac(
     DEBUG_PRINT("FDB: learned remote MAC, bd_id=%d peer_index=%d\n", bd_id, peer_idx);
 }
 
+// The ports a BUM frame at End.DT2M must not reach when they are some, not
+// all, of the BD's (l2vpn/es_filter.h): t is the BD's table and sh / ndf the
+// segments left out by split horizon / for want of DF. t is NULL when the
+// frame goes to every port, as for End.DT2.
+struct dt2m_es {
+    const struct bd_es_ports *t;
+    __u64 masks;              // bd_es_masks
+    struct es_sender sender;
+};
+
+// Hand a flood that must leave out some ports of the BD to tc
+// (DECAP_META_KIND_ES_FLOOD), which sends a copy to each other port. The
+// bridge would flood to all of them. Without room for the metadata the
+// frame is dropped, as a frame left out of the whole BD is.
+static __always_inline int dt2m_es_flood(struct xdp_md *ctx, __u16 bd_id, const struct dt2m_es *es)
+{
+    __u64 pkt_len = (__u64)((long)ctx->data_end - (long)ctx->data);
+    __u8 tags = xdp_frame_vlan_tags(ctx);
+    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0)
+        return xdp_drop_stat(STATS_ES_FLOOD_META_FAIL, pkt_len);
+    void *data = (void *)(long)ctx->data;
+    struct decap_meta *m = (void *)(long)ctx->data_meta;
+    if ((void *)(m + 1) > data)
+        return xdp_drop_stat(STATS_ES_FLOOD_META_FAIL, pkt_len);
+    __builtin_memset(m, 0, sizeof(*m));
+    m->ifindex = bd_id;
+    m->marker = DECAP_META_MARKER;
+    m->kind = DECAP_META_KIND_ES_FLOOD;
+    m->tags = tags;
+    __builtin_memcpy(m->nh.ipv6_nh, es->sender.addr, IPV6_ADDR_LEN);
+    STATS_INC(STATS_ES_FLOOD_HANDED, pkt_len);
+    return XDP_PASS;
+}
+
 // FDB-based L2 forwarding decision after decapsulation.
 // Looks up destination MAC in fdb_map and returns the appropriate XDP action.
+// es (End.DT2M only, NULL otherwise) names ports the frame must not reach.
 //
 // Returns:
-//   redirect to oif              on local FDB hit (fast path)
+//   redirect to oif              on local FDB hit (fast path), unless es
+//                                leaves out its port (drop)
+//   handed to tc                 on FDB miss or remote hit with es
 //   devmap broadcast             on FDB miss or remote hit in an xdp-mode BD
 //   redirect to bridge_ifindex   on FDB miss or remote hit (when bridge configured)
 //   XDP_PASS                     when no bridge configured
@@ -106,13 +144,16 @@ static __always_inline int fdb_forward_l2(
     struct xdp_md *ctx,
     struct ethhdr *inner_eth,
     __u16 bd_id,
-    __u32 bridge_ifindex)
+    __u32 bridge_ifindex,
+    const struct dt2m_es *es)
 {
     struct fdb_key dk = { .bd_id = bd_id };
     __builtin_memcpy(dk.mac, inner_eth->h_dest, ETH_ALEN);
 
     struct fdb_entry *fdb = bpf_map_lookup_elem(&fdb_map, &dk);
     if (!fdb) {
+        if (es && es->t)
+            return dt2m_es_flood(ctx, bd_id, es);
         // FDB miss in an xdp-mode BD: flood to the local ACs from XDP.
         int flood = bum_xdp_flood_from_tunnel(ctx, bd_id);
         if (flood >= 0)
@@ -128,12 +169,21 @@ static __always_inline int fdb_forward_l2(
 
     union fdb_forward dst = fdb_read_forward(fdb);
     if (!dst.is_remote) {
+        if (es && es->t) {
+            int v = bd_es_port_verdict(es->t, dst.oif, es->masks);
+            if (v == ES_RX_SPLIT_HORIZON)
+                return xdp_drop_ctx(ctx, STATS_SPLIT_HORIZON_RX);
+            if (v == ES_RX_NON_DF)
+                return xdp_drop_ctx(ctx, STATS_NON_DF_DROP);
+        }
         // Local FDB hit: fast-path redirect
         DEBUG_PRINT("FDB: hit local, redirect to ifindex %d\n", dst.oif);
         return xdp_redirect_dev(ctx, dst.oif);
     }
 
     // Remote FDB hit on receiving PE — routing loop or stale entry
+    if (es && es->t)
+        return dt2m_es_flood(ctx, bd_id, es);
     int flood = bum_xdp_flood_from_tunnel(ctx, bd_id);
     if (flood >= 0)
         return flood;
@@ -150,14 +200,15 @@ static __always_inline int fdb_forward_l2(
 // End.DT2: Decapsulation with L2 table lookup (FDB) + remote MAC learning
 // RFC 8986 Section 4.11
 // Strips outer headers (Eth + IPv6 + SRH), learns inner src MAC as remote,
-// then looks up dst MAC in fdb_map for fast-path forwarding.
-static __always_inline int process_end_dt2(
+// then looks up dst MAC in fdb_map for fast-path forwarding. es: see
+// fdb_forward_l2.
+static __always_inline int end_dt2_srh(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
-    struct sid_function_entry *entry,
     struct sid_aux_entry *aux,
-    __u16 l3_offset)
+    __u16 l3_offset,
+    const struct dt2m_es *es)
 {
     if (!aux) return XDP_DROP;
 
@@ -202,18 +253,29 @@ static __always_inline int process_end_dt2(
     }
 
     // 7. FDB forwarding decision
-    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex);
+    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex, es);
 }
 
-// End.DT2 for Reduced SRH (no-SRH) single-segment packets.
-// Same semantics as process_end_dt2 but strips only Eth + IPv6 (no SRH).
-static __always_inline int process_end_dt2_nosrh(
+static __always_inline int process_end_dt2(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
-    __u8 nexthdr,
+    struct ipv6_sr_hdr *srh,
     struct sid_function_entry *entry,
     struct sid_aux_entry *aux,
     __u16 l3_offset)
+{
+    return end_dt2_srh(ctx, ip6h, srh, aux, l3_offset, NULL);
+}
+
+// End.DT2 for Reduced SRH (no-SRH) single-segment packets.
+// Same semantics as end_dt2_srh but strips only Eth + IPv6 (no SRH).
+static __always_inline int end_dt2_nosrh(
+    struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
+    __u8 nexthdr,
+    struct sid_aux_entry *aux,
+    __u16 l3_offset,
+    const struct dt2m_es *es)
 {
     if (!aux) return XDP_DROP;
 
@@ -245,86 +307,74 @@ static __always_inline int process_end_dt2_nosrh(
         fdb_learn_remote_mac(inner_eth, bd_id, peer_idx);
 
     // 6. FDB forwarding decision
-    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex);
+    return fdb_forward_l2(ctx, inner_eth, bd_id, bridge_ifindex, es);
 }
 
-// End.DT2M — RFC 8986 §4.12 + RFC 9252 split-horizon + static DF election (RX).
-// TODO: `dt2m_rx_split_horizon` and `find_peer_index_by_src` both look up
-// bd_peer_reverse_map for the same key; a follow-up can thread peer_idx
+static __always_inline int process_end_dt2_nosrh(
+    struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
+    __u8 nexthdr,
+    struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
+    __u16 l3_offset)
+{
+    return end_dt2_nosrh(ctx, ip6h, nexthdr, aux, l3_offset, NULL);
+}
+
+// End.DT2M — RFC 8986 §4.12 with split horizon (RFC 7432 §8.3, by the
+// sender's address; RFC 9252 §6.3) and DF filtering (RFC 7432 §8.5) per
+// Ethernet Segment of the BD's ports (l2vpn/es_filter.h).
+// TODO: the filter and find_peer_index_by_src both look up
+// bd_peer_reverse_map for the same key; a follow-up can thread the entry
 // through to save one BUM-path hash lookup.
 
-static __always_inline bool dt2m_rx_split_horizon(__u16 bd_id, struct in6_addr *outer_src)
-{
-    if (bd_id == 0)
-        return false;
-
-    // RT2 withdrawal may remove the forwarding peer's reverse ESI while
-    // RT4 still says the sender shares this BD's locally attached ES.
-    __u32 bd_id32 = bd_id;
-    struct bd_local_esi_val *lv = bpf_map_lookup_elem(&bd_local_esi_map, &bd_id32);
-    if (lv && !esi_is_zero(lv->esi) && esi_is_local_attached(lv->esi)) {
-        struct esi_peer_key peer = {};
-        __builtin_memcpy(peer.esi, lv->esi, ESI_LEN);
-        __builtin_memcpy(peer.src_addr, outer_src, IPV6_ADDR_LEN);
-        __u8 *present = bpf_map_lookup_elem(&esi_peer_map, &peer);
-        if (present && *present)
-            return true;
-    }
-
-    // Keep manually configured forwarding peers' existing split-horizon.
-    struct bd_peer_reverse_key rk = { .bd_id = bd_id };
-    __builtin_memcpy(rk.src_addr, outer_src, sizeof(struct in6_addr));
-    struct bd_peer_reverse_val *rv = bpf_map_lookup_elem(&bd_peer_reverse_map, &rk);
-    if (!rv || esi_is_zero(rv->esi))
-        return false;
-    return esi_is_local_attached(rv->esi);
-}
-
-// RFC 7432 §8.5 / RFC 9252: on a PE that attaches to this ES, only the
-// Designated Forwarder forwards BUM to the local AC. Non-DF PEs drop.
-// Decision is per-BD (per local ES), NOT per sender: once the packet reaches
-// the local bridge, the DF rule gates access to the shared CE regardless of
-// which remote PE sent it.
-static __always_inline bool dt2m_non_df_drop(__u16 bd_id)
-{
-    if (bd_id == 0)
-        return false;
-
-    __u32 bd_id32 = bd_id;
-    struct bd_local_esi_val *lv = bpf_map_lookup_elem(&bd_local_esi_map, &bd_id32);
-    if (!lv || esi_is_zero(lv->esi))
-        return false; // BD has no local ES → DF n/a (single-homing)
-
-    struct esi_key ek = {};
-    __builtin_memcpy(ek.esi, lv->esi, ESI_LEN);
-    struct esi_entry *e = bpf_map_lookup_elem(&esi_map, &ek);
-    if (!e || !e->local_attached)
-        return false;
-
-    // DF not configured → fail-open until the operator sets one.
-    if (ipv6_is_zero(e->df_pe_src_addr))
-        return false;
-
-    return !ipv6_equal(e->df_pe_src_addr, e->local_pe_src_addr);
-}
-
-// dt2m_bum_filter returns XDP_DROP (with stats) if the BUM frame should be
-// filtered out, or DT2M_FILTER_CONTINUE (= -1) when the normal DT2 flow
-// should run. Shared by the SRH and noSRH DT2M entrypoints.
+// dt2m_bum_filter returns XDP_DROP (with stats) when the frame must reach
+// no port of the BD, or DT2M_FILTER_CONTINUE (= -1) when the DT2 flow
+// should run; es->t is then set when the frame must not reach some of the
+// ports. A BD without a port on a segment filters nothing. A BD whose ports
+// are all on one segment takes that segment's verdict for the whole frame.
+// Shared by the SRH and noSRH DT2M entrypoints.
 #define DT2M_FILTER_CONTINUE (-1)
 
 static __always_inline int dt2m_bum_filter(
-    struct xdp_md *ctx, __u16 bd_id, struct in6_addr *outer_src)
+    struct xdp_md *ctx, __u16 bd_id, struct in6_addr *outer_src, struct dt2m_es *es)
 {
+    es->t = NULL;
+    if (bd_id == 0)
+        return DT2M_FILTER_CONTINUE;
+    __u32 bd_id32 = bd_id;
+    struct bd_local_esi_val *lv = bpf_map_lookup_elem(&bd_local_esi_map, &bd_id32);
+    if (!lv || esi_is_zero(lv->esi))
+        return DT2M_FILTER_CONTINUE;
+
     void *data_end = (void *)(long)ctx->data_end;
     void *data     = (void *)(long)ctx->data;
     __u64 pkt_len  = data_end - data;
+    __builtin_memcpy(es->sender.addr, outer_src, IPV6_ADDR_LEN);
 
-    if (dt2m_rx_split_horizon(bd_id, outer_src)) {
+    if (lv->flags & BD_LOCAL_ESI_MIXED) {
+        struct bd_es_ports *t = bpf_map_lookup_elem(&bd_es_port_map, &bd_id32);
+        if (t) {
+            __u64 m = bd_es_masks(t, bd_id, &es->sender);
+            if (!m)
+                return DT2M_FILTER_CONTINUE;
+            if (bd_es_all_left_out(t, m)) {
+                STATS_INC(ES_MASK_SH(m) ? STATS_SPLIT_HORIZON_RX : STATS_NON_DF_DROP, pkt_len);
+                return XDP_DROP;
+            }
+            es->t = t;
+            es->masks = m;
+            return DT2M_FILTER_CONTINUE;
+        }
+        // The table is being replaced: the first segment's verdict.
+    }
+
+    int v = es_rx_verdict(lv->esi, es_rx_reverse(bd_id, es->sender.addr), es->sender.addr);
+    if (v == ES_RX_SPLIT_HORIZON) {
         STATS_INC(STATS_SPLIT_HORIZON_RX, pkt_len);
         return XDP_DROP;
     }
-    if (dt2m_non_df_drop(bd_id)) {
+    if (v == ES_RX_NON_DF) {
         STATS_INC(STATS_NON_DF_DROP, pkt_len);
         return XDP_DROP;
     }
@@ -339,12 +389,13 @@ static __always_inline int process_end_dt2m(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
+    struct dt2m_es es = {};
     if (aux) {
-        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr);
+        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr, &es);
         if (act != DT2M_FILTER_CONTINUE)
             return act;
     }
-    return process_end_dt2(ctx, ip6h, srh, entry, aux, l3_offset);
+    return end_dt2_srh(ctx, ip6h, srh, aux, l3_offset, &es);
 }
 
 static __always_inline int process_end_dt2m_nosrh(
@@ -355,12 +406,13 @@ static __always_inline int process_end_dt2m_nosrh(
     struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
+    struct dt2m_es es = {};
     if (aux) {
-        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr);
+        int act = dt2m_bum_filter(ctx, aux->l2.bd_id, &ip6h->saddr, &es);
         if (act != DT2M_FILTER_CONTINUE)
             return act;
     }
-    return process_end_dt2_nosrh(ctx, ip6h, nexthdr, entry, aux, l3_offset);
+    return end_dt2_nosrh(ctx, ip6h, nexthdr, aux, l3_offset, &es);
 }
 
 #endif // SRV6_ENDPOINT_L2_H

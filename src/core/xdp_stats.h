@@ -62,6 +62,10 @@ enum stats_counter {
     STATS_REDIRECT_TC_HANDED = 43,  // handed to tc: the device takes no XDP redirect (a bridge, a VLAN device, ...)
     STATS_REDIRECT_TC_META_FAIL = 44, // redirected in XDP anyway: the driver gave no room for XDP metadata
     STATS_REDIRECT_TC_TX     = 45,  // tc: a handed-over redirect sent with bpf_redirect
+    // End.DT2M floods that must leave out the ports of some Ethernet Segments, not all ports (l2vpn/es_filter.h).
+    STATS_ES_FLOOD_HANDED    = 46,  // handed to tc, which sends a copy to each port left in
+    STATS_ES_FLOOD_META_FAIL = 47,  // dropped: the driver gave no room for XDP metadata
+    STATS_ES_FLOOD_TC_TX     = 48,  // tc: copies sent to the ports left in
     STATS_MAX,
 };
 

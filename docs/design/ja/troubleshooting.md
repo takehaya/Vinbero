@@ -82,8 +82,10 @@ vinbero stats slot reset
 
 | カウンタ | 意味 |
 |---|---|
-| `SPLIT_HORIZON_TX` / `SPLIT_HORIZON_RX` | Multi-homing の Split-Horizon で複製をスキップまたは受信破棄した回数 |
-| `NON_DF_DROP` | 非 DF (Designated Forwarder) PE で DT2M の BUM フレームを破棄した回数 |
+| `SPLIT_HORIZON_TX` / `SPLIT_HORIZON_RX` | Multi-homing の Split-Horizon で複製をスキップまたは受信破棄した回数。port ごとに判定する BD では、tc が flood で外した port の数も `RX` に数える |
+| `NON_DF_DROP` | 非 DF (Designated Forwarder) PE で DT2M の BUM フレームを破棄した回数。port ごとに判定する BD では、tc が flood で外した port の数も数える |
+| `ES_FLOOD_HANDED` / `ES_FLOOD_TC_TX` | segment の port を一部だけ外す End.DT2M の flood を tc へ渡した回数と、tc が残りの port へ送った clone の数 ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。`HANDED` が増えても `TC_TX` が増えないなら、入口のポートで tc が動いていないか、driver が XDP の metadata を skb へ移していない |
+| `ES_FLOOD_META_FAIL` | driver が XDP の metadata を書かせず、そうした flood を tc へ渡せずに破棄した |
 | `BUM_XDP_FLOOD` / `BUM_XDP_LOCAL_FLOOD` / `BUM_XDP_FALLBACK` | XDP モード BUM の複製回数と TC パスへのフォールバック回数 |
 | `BUM_EGRESS_TX` / `BUM_EGRESS_DROP` / `BUM_EGRESS_NO_NEIGH` | devmap egress でのリモート PE 向け複製成功・失敗・隣接未解決数 |
 | `BUM_UPLINK_MISMATCH` / `BUM_PLAN_STALE` / `BUM_PLAN_SURPLUS` / `BUM_SHARED_BUFFER` / `BUM_XDP_META_FAIL` | XDP モード BUM 複製計画の不一致・共有バッファ検出・metadata 確保失敗 |
