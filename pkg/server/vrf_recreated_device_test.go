@@ -9,6 +9,9 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // resolveAlso answers the names in extra and falls back to fakeResolver,
@@ -124,3 +127,126 @@ func TestVrfServer_BridgeDetachChecksTheBridgeTheNameHoldsNow(t *testing.T) {
 		t.Error("facet still present after detach")
 	}
 }
+
+// A create that adopts a bound VRF's device under a new ifindex (the device
+// was re-created outside Vinbero) hands the binding to the exporter again,
+// which re-makes the SIDs it advertises on the new ifindex. A failed
+// hand-over is reported with the VRF, and a create repeated at the same
+// ifindex retries it.
+func TestVrfServer_CreateMovesAutoAdvertiseToARecreatedDevice(t *testing.T) {
+	s, _, dev := newTestVrfServerFull()
+	exp := &fakeVrfExporter{}
+	s.SetExporter(exp)
+	core, logs := observer.New(zap.WarnLevel)
+	s.SetLogger(zap.New(core))
+	create := func() *v1.VrfCreateResponse {
+		t.Helper()
+		resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+			Vrfs: []*v1.Vrf{{Name: "blue", TableId: 100}},
+		}))
+		if err != nil {
+			t.Fatalf("VrfCreate: %v", err)
+		}
+		return resp.Msg
+	}
+	if m := create(); len(m.Errors) != 0 || len(exp.added) != 0 {
+		t.Fatalf("first create: %+v, exporter calls %v; want no call for an unbound VRF", m, exp.added)
+	}
+	binding := vrfbgp.Binding{VRFName: "blue", RD: "65000:1", DefaultLocator: "LOC1", Redistribute: []string{"static"}}
+	s.bindings.(*fakeBindings).bindings = map[string]vrfbgp.Binding{"blue": binding}
+	// A manual SID made on the old device stays there; the create names it.
+	s.sids = &fakeSidTable{refs: map[string]uint32{"fd00:9::/64": 100}}
+	warned := func() int { return logs.FilterField(zap.String("sid", "fd00:9::/64")).Len() }
+
+	// Same ifindex (adopting the device as it is): the exporter gets the
+	// binding, which it compares with what it advertises; nothing to warn.
+	dev.next = 0
+	if m := create(); len(m.Errors) != 0 || !slices.Equal(exp.added, []string{"blue"}) || warned() != 0 {
+		t.Fatalf("adopt at the same ifindex: %+v, exporter calls %v, %d warnings", m, exp.added, warned())
+	}
+	// The device was re-created: 101.
+	m := create()
+	if len(m.Errors) != 0 || len(m.Created) != 1 || m.Created[0].GetIfindex() != 101 {
+		t.Fatalf("adopt of the re-created device: %+v", m)
+	}
+	if len(exp.added) != 2 || exp.enabled["blue"].RD != "65000:1" {
+		t.Fatalf("exporter calls = %v, want the binding of blue again", exp.added)
+	}
+	if warned() != 1 {
+		t.Errorf("warnings naming the SID left on the old ifindex = %d, want 1 (%v)", warned(), logs.All())
+	}
+
+	// Re-created again (102), and the exporter refuses: the VRF comes back
+	// with the cause.
+	exp.addErr = fmt.Errorf("locator gone")
+	m = create()
+	if len(m.Created) != 1 || len(m.Errors) != 1 || !strings.Contains(m.Errors[0].Reason, "locator gone") {
+		t.Fatalf("failed hand-over: %+v, want the VRF and an error naming the cause", m)
+	}
+	// Repeating the create at the same ifindex retries the hand-over.
+	exp.addErr = nil
+	dev.next = 2
+	if m := create(); len(m.Errors) != 0 || m.Created[0].GetIfindex() != 102 || exp.enabled["blue"].RD != "65000:1" {
+		t.Fatalf("repeated create: %+v, exporter %v; want the binding handed over", m, exp.enabled)
+	}
+}
+
+// The IRB facets whose L3 VRF is the re-created bound VRF are set up again
+// on the new device: the SVI is enslaved to it, the IRB gateway carries its
+// ifindex, and the IRB-only SIDs are made again.
+func TestVrfServer_CreateResyncsIRBOnARecreatedL3VRF(t *testing.T) {
+	vrfBgpMgr := vrfbgp.NewManager()
+	mgr := vrfBgpMgr.VRF()
+	var events []string
+	bridges := &fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events}
+	l3Prov := &fakeL3Provider{}
+	coord := NewEvpnCoordinator(&fakeEvpnIRBExporter{}, testFacetResolver(mgr), func(int) error { return nil }, zap.NewNop())
+	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, &fakeNeighReg{})
+	prog := &fakeProgrammer{}
+	irbs := &fakeIRBOps{}
+	s := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, nil, nil, nil)
+	s.SetIRBOps(irbs)
+	ctx := context.Background()
+	createL3 := func() {
+		t.Helper()
+		resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}}}))
+		if err != nil || len(resp.Msg.Errors) != 0 {
+			t.Fatalf("VrfCreate: %v %+v", err, resp)
+		}
+	}
+	createL3()
+	if err := vrfBgpMgr.Bind(vrfbgp.Binding{VRFName: "tenant-a", RD: "65000:1", ExportRTs: []string{"65000:200"}}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if _, err := s.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	if _, err := s.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24"},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach: %v", err)
+	}
+	l3Prov.ensured = nil
+	irbs.configured = nil
+	createL3() // the device is re-created: ifindex 101
+	if !slices.Equal(l3Prov.ensured, []string{"tenant-a"}) {
+		t.Fatalf("IRB L3 SIDs ensured for %v, want [tenant-a]", l3Prov.ensured)
+	}
+	// The SVI is enslaved to the new device again, and the gateway carries
+	// its ifindex.
+	if len(irbs.configured) != 1 || !strings.HasPrefix(irbs.configured[0], "br100:tenant-a:") {
+		t.Fatalf("IRB configured again = %v, want br100 into tenant-a", irbs.configured)
+	}
+	if len(prog.irbGateways) != 1 {
+		t.Fatalf("IRB gateways = %v, want one", prog.irbGateways)
+	}
+	for _, gw := range prog.irbGateways {
+		if gw.L3VrfIfindex != 101 || gw.SviIfindex != 60 {
+			t.Fatalf("IRB gateway = %+v, want the L3 VRF at 101 and the SVI at 60", gw)
+		}
+	}
+}
+
