@@ -94,7 +94,7 @@ The definition is in `src/core/xdp_tailcall.h`. The union sits at byte offset 16
 
 Typical uses:
 
-- `l3_offset`: bound it for the verifier with `TAILCALL_BOUND_L3OFF(tctx, l3_off)` or `if (l3_off > 22)`
+- `l3_offset`: bound it for the verifier. In a `VINBERO_PLUGIN` body, write `if (l3_off > 22) return XDP_DROP;`. In a raw `SEC("xdp")` entry, `TAILCALL_BOUND_L3OFF(tctx, l3_off)` does it and returns through `tailcall_epilogue` itself; in a `VINBERO_PLUGIN` body the wrapper's epilogue would count that dropped packet a second time
 - If `sid_entry.aux_index != 0`, look up `sid_aux_map` again with `aux_index` (0 is the "no aux" sentinel)
 - On the headend side, `headend` holds the segments, the flavor and so on
 
