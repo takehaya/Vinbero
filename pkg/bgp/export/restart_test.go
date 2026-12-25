@@ -324,3 +324,81 @@ func TestRetainedSweepKeepsASharedFunction(t *testing.T) {
 		t.Fatal("the swept SID's function was released while fd00:1:1:12::/64 is still installed")
 	}
 }
+
+// recreateLOC1 deletes LOC1 with force and creates it again with prefix,
+// as an operator can before the sweep of a graceful restart.
+func recreateLOC1(t *testing.T, locs *locator.Manager, prefix string) {
+	t.Helper()
+	loc, ok := locs.Get("LOC1")
+	if !ok {
+		t.Fatal("no LOC1")
+	}
+	if err := locs.Delete("LOC1", true); err != nil {
+		t.Fatal(err)
+	}
+	loc.Prefix = netip.MustParsePrefix(prefix)
+	if err := locs.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A VRF disabled before the sweep gives its earlier SIDs back; if LOC1 is
+// then deleted with force and created again with another prefix, enabling
+// the VRF again must not take back SIDs of the earlier prefix, which are
+// not SIDs of LOC1 any more: it mints new ones in the new prefix, and the
+// sweep removes the earlier ones. A LOC1 created again with the same prefix
+// takes the installed SIDs in again (AddLocatorAndClaim), and the VRF takes
+// them back.
+func TestRetainSIDsAdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+		claim, adopt bool
+	}{
+		{"another prefix", "fd00:2:2::/48", false, false},
+		{"same prefix, taken in again", "fd00:1:1::/48", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, adv, base := newTestExporter(t)
+			inv := earlierRunSIDs(e, base)
+			r := retainEarlierRun(e, inv)
+			e.SetRetainedSIDs(r)
+			if _, err := e.EnableVRF(testBinding()); err != nil {
+				t.Fatalf("EnableVRF: %v", err)
+			}
+			e.DisableVRF("vrf1")
+			recreateLOC1(t, e.locators, tc.prefix)
+			if tc.claim {
+				for _, fn := range []uint32{0x10, 0x11, 0x12} {
+					if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
+						t.Fatalf("take in %#x: %v", fn, err)
+					}
+				}
+			}
+			adv.advertised = nil
+			if _, err := e.EnableVRF(testBinding()); err != nil {
+				t.Fatalf("EnableVRF again: %v", err)
+			}
+			e.OnRoute(testTable, netip.MustParsePrefix("10.0.0.0/24"), true)
+			e.OnRoute(testTable, netip.MustParsePrefix("2001:db8::/64"), true)
+			loc, _ := e.locators.Get("LOC1")
+			if len(adv.advertised) != 2 {
+				t.Fatalf("advertised %d routes, want 2", len(adv.advertised))
+			}
+			for _, a := range adv.advertised {
+				sid := netip.MustParseAddr(a.SRv6SID)
+				if !loc.Prefix.Contains(sid) {
+					t.Errorf("advertised SID %s is outside LOC1 %s", sid, loc.Prefix)
+				}
+			}
+			if got := len(inv.created) == 0; got != tc.adopt {
+				t.Fatalf("took back the earlier SIDs = %v (minted %v), want %v", got, inv.created, tc.adopt)
+			}
+			r.Sweep()
+			for _, sid := range []string{"fd00:1:1:10::/128", "fd00:1:1:11::/128"} {
+				if got := slices.Contains(inv.deleted, sid); got == tc.adopt {
+					t.Errorf("sweep removed %s = %v, want %v", sid, got, !tc.adopt)
+				}
+			}
+		})
+	}
+}

@@ -83,3 +83,35 @@ func (m *MapOperations) StampSidIdentity(prefix string, owner OwnerTag, id sidho
 	}
 	return true, nil
 }
+
+// SidRowNames reports whether the identity row at prefix names an install
+// of id by owner, as an install there would read it: false for a row of
+// another owner or identity, a row holding an unknown identity, or no row.
+// kept is false when these maps keep no identity rows; then nothing can be
+// told from them. It reads the row only, whatever the key holds.
+func (m *MapOperations) SidRowNames(prefix string, owner OwnerTag, id sidhold.Identity) (names, kept bool, err error) {
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		return false, false, err
+	}
+	want, err := sidIdentRowFor(owner, id)
+	if err != nil {
+		return false, false, err
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if m.sidIdents == nil {
+		return false, false, nil
+	}
+	row, hasRow, err := m.sidIdentRow(key)
+	if err != nil {
+		return false, true, err
+	}
+	return hasRow && id != sidhold.Anonymous && row.names(want), true, nil
+}
+
+// IsHeldSidEntry reports whether e is the held marker a removal leaves at a
+// held key: it dispatches nothing and names no owner.
+func IsHeldSidEntry(e SidFunctionEntry) bool {
+	return e == heldSidEntry
+}

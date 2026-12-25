@@ -7,17 +7,21 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
 const (
-	opaqueNLRILen       = 12
-	auxLen              = 12
-	auxSchemaVer        = 1
-	auxFlagHasPrevArg   = 0x01
-	sidArgBits          = 32
-	maxGroupsPerCommit  = 256
+	opaqueNLRILen = 12
+	auxHeaderLen  = 4
+	auxSchemaVer  = 2
+	// maxSessionArgs is how many arguments fit plugin_raw after the header
+	// (OPAQUE_SESSION_MAX_ARGS in plugin-opaque-session).
+	maxSessionArgs     = 63
+	sidArgBits         = 32
+	maxGroupsPerCommit = 256
 )
 
 // SessionSpec describes one local customer prefix advertised over the custom
@@ -50,6 +54,12 @@ type Config struct {
 	ReceivePrefixes  []string      `json:"receive_prefixes"`
 
 	receive []netip.Prefix
+	clipped []string
+	// args are the session arguments the endpoint accepts: each distinct
+	// session_arg in order, then prev_session_arg, at most maxSessionArgs.
+	// unaccepted are the ones that did not fit.
+	args       []uint32
+	unaccepted []uint32
 }
 
 // OpaqueSessionNLRI is the 12-byte wire schema carried in the custom (AFI, SAFI)
@@ -98,18 +108,21 @@ func DecodeOpaqueSessionNLRI(raw []byte) (OpaqueSessionNLRI, error) {
 	}, nil
 }
 
-// EncodeAux encodes the 12-byte plugin_opaque_session_aux struct shared with the
-// XDP endpoint plugin (network-order __be32 expected_arg and optional prev_expected_arg).
-func EncodeAux(minVer, agreedVer uint8, expectedArg, prevArg uint32) []byte {
-	out := make([]byte, auxLen)
+// EncodeAux encodes the plugin_opaque_session_aux struct shared with the XDP
+// endpoint plugin: a 4-byte header with the argument count, then each accepted
+// argument as a network-order __be32. One SID serves every local session, so
+// the endpoint accepts any of the listed arguments. Arguments past
+// maxSessionArgs are left out.
+func EncodeAux(minVer, agreedVer uint8, args []uint32) []byte {
+	args = args[:min(len(args), maxSessionArgs)]
+	out := make([]byte, auxHeaderLen+4*len(args))
 	out[0] = auxSchemaVer
 	out[1] = minVer
 	out[2] = agreedVer
-	if prevArg != 0 {
-		out[3] = auxFlagHasPrevArg
+	out[3] = byte(len(args))
+	for i, arg := range args {
+		binary.BigEndian.PutUint32(out[auxHeaderLen+4*i:], arg)
 	}
-	binary.BigEndian.PutUint32(out[4:8], expectedArg)
-	binary.BigEndian.PutUint32(out[8:12], prevArg)
 	return out
 }
 
@@ -126,7 +139,7 @@ func NegotiateVersion(localMin, localMax, peerMin, peerMax uint8) (uint8, bool) 
 	return agreed, true
 }
 
-func parseConfig(raw []byte) (Config, error) {
+func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 	var cfg Config
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("opaque-session config: %w", err)
@@ -147,13 +160,42 @@ func parseConfig(raw []byte) (Config, error) {
 		return Config{}, fmt.Errorf("opaque-session config: initial_agreed_ver %d outside [%d, %d]",
 			cfg.InitialAgreedVer, cfg.MinVer, cfg.MaxVer)
 	}
-	if err := parseSessionSpecs(&cfg); err != nil {
+	if err := parseSessionSpecs(&cfg, grants.HeadendPrefixes); err != nil {
 		return Config{}, err
 	}
+	cfg.args, cfg.unaccepted = acceptedArgs(cfg.LocalSessions, cfg.PrevSessionArg)
 	return cfg, nil
 }
 
-func parseSessionSpecs(cfg *Config) error {
+// acceptedArgs lists each distinct session argument in configuration order,
+// then prev (zero means none), and splits off what does not fit the aux.
+func acceptedArgs(sessions []SessionSpec, prev uint32) (args, unaccepted []uint32) {
+	seen := make(map[uint32]struct{}, len(sessions)+1)
+	add := func(arg uint32) {
+		if _, dup := seen[arg]; dup {
+			return
+		}
+		seen[arg] = struct{}{}
+		args = append(args, arg)
+	}
+	for _, s := range sessions {
+		add(s.SessionArg)
+	}
+	if prev != 0 {
+		add(prev)
+	}
+	if len(args) > maxSessionArgs {
+		return args[:maxSessionArgs], args[maxSessionArgs:]
+	}
+	return args, nil
+}
+
+// parseSessionSpecs parses the local sessions and the receive prefixes. The
+// receive prefixes default to the granted IPv4 headend prefixes and are
+// clipped to them: the host refuses a whole headend set when one entry falls
+// outside them, so one peer session outside them would otherwise stop every
+// headend update.
+func parseSessionSpecs(cfg *Config, granted []netip.Prefix) error {
 	for i := range cfg.LocalSessions {
 		p, err := netip.ParsePrefix(cfg.LocalSessions[i].Prefix)
 		if err != nil || !p.Addr().Is4() {
@@ -161,20 +203,66 @@ func parseSessionSpecs(cfg *Config) error {
 		}
 		cfg.LocalSessions[i].parsed = p.Masked()
 	}
+	if len(cfg.ReceivePrefixes) == 0 {
+		for _, g := range granted {
+			if g.Addr().Is4() {
+				cfg.receive = append(cfg.receive, g.Masked())
+			}
+		}
+		return nil
+	}
 	for _, s := range cfg.ReceivePrefixes {
 		p, err := netip.ParsePrefix(s)
 		if err != nil || !p.Addr().Is4() {
 			return fmt.Errorf("opaque-session config: invalid receive prefix %q", s)
 		}
-		cfg.receive = append(cfg.receive, p.Masked())
+		kept, whole := clipToScope(p.Masked(), granted)
+		cfg.receive = append(cfg.receive, kept...)
+		if !whole {
+			cfg.clipped = append(cfg.clipped, describeClip(p.Masked(), kept))
+		}
 	}
 	return nil
 }
 
-func (c Config) allowsReceive(p netip.Prefix) bool {
-	if len(c.receive) == 0 {
-		return true
+// maxLogged bounds how many items one warning names. The host refuses a log
+// line longer than 4096 bytes, which would hide the warning altogether.
+const maxLogged = 8
+
+// someOf joins up to maxLogged items and says how many more there are.
+func someOf(items []string) string {
+	if len(items) <= maxLogged {
+		return strings.Join(items, ", ")
 	}
+	return fmt.Sprintf("%s and %d more", strings.Join(items[:maxLogged], ", "), len(items)-maxLogged)
+}
+
+// describeClip says what clipping kept of a configured receive prefix.
+func describeClip(p netip.Prefix, kept []netip.Prefix) string {
+	if len(kept) == 0 {
+		return p.String() + " dropped"
+	}
+	return fmt.Sprintf("%s narrowed to %d granted prefixes", p, len(kept))
+}
+
+// clipToScope returns the part of p inside the granted headend prefixes, and
+// whether that is all of p.
+func clipToScope(p netip.Prefix, granted []netip.Prefix) ([]netip.Prefix, bool) {
+	var kept []netip.Prefix
+	for _, g := range granted {
+		g = g.Masked()
+		switch {
+		case !g.Addr().Is4():
+		case g.Bits() <= p.Bits() && g.Contains(p.Addr()):
+			return []netip.Prefix{p}, true
+		case p.Bits() < g.Bits() && p.Contains(g.Addr()):
+			kept = append(kept, g)
+		}
+	}
+	return kept, false
+}
+
+func (c Config) allowsReceive(p netip.Prefix) bool {
 	for _, allowed := range c.receive {
 		if allowed.Contains(p.Addr()) && p.Bits() >= allowed.Bits() {
 			return true
@@ -205,12 +293,38 @@ type Controller struct {
 	inputWait     bool
 	sawPeerRoutes bool
 	redeclareAdv  bool
+
+	// A declaration that failed stays owed and is declared again at the
+	// next Tick, until the host applies it: the local SID with the aux of
+	// wantAgreed (sidOwed), and without an input context the headend set
+	// (headendOwed). The local SID is also declared again until its first
+	// allocation event arrives (awaitSID), so an event the host could not
+	// queue is not lost for good. An advertisement or headend set the host
+	// refuses to open is not retried at Tick: the host does that for a
+	// capability not granted, or for advertisements the daemon cannot
+	// originate.
+	wantAgreed  uint8
+	sidOwed     bool
+	awaitSID    bool
+	headendOwed bool
+	failing     declKind
 }
+
+// declKind names one kind of declaration, to say its failure once.
+type declKind uint8
+
+const (
+	declLocalSID declKind = 1 << iota
+	declAdvertise
+	declHeadend
+)
 
 // NewFromConfigure starts the controller from the bytes the host passes to
 // configure: raw JSON without an input policy, or an input-policy envelope
-// (tag byte 0x08) whose payload is the JSON configuration.
-func NewFromConfigure(data []byte, features func() uint64, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+// (tag byte 0x08) whose payload is the JSON configuration. grants reads what
+// the registration granted (guest.Grants in WASM).
+func NewFromConfigure(data []byte, features func() uint64, grants func() (cplane.Grants, error),
+	client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
 	if len(data) > 0 && data[0] == 0x08 {
 		var feat uint64
 		if features != nil {
@@ -222,18 +336,33 @@ func NewFromConfigure(data []byte, features func() uint64, client *cplane.Client
 		}
 		data = input.Payload
 	}
-	return NewController(data, client, log)
+	g, err := grants()
+	if err != nil {
+		return nil, fmt.Errorf("opaque-session grants: %w", err)
+	}
+	return NewController(data, g, client, log)
 }
 
-// NewController validates config, declares the parameterized Local SID, and
-// returns a ready Controller.
-func NewController(raw []byte, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+// NewController validates config against grants, declares the parameterized
+// Local SID, and returns a ready Controller.
+func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
 	if log == nil {
 		log = func(cplane.LogLevel, string) {}
 	}
-	cfg, err := parseConfig(raw)
+	cfg, err := parseConfig(raw, grants)
 	if err != nil {
 		return nil, err
+	}
+	if len(cfg.clipped) > 0 {
+		log(cplane.LogWarn, "opaque-session receive prefixes outside the granted headend prefixes: "+someOf(cfg.clipped))
+	}
+	if len(cfg.unaccepted) > 0 {
+		left := make([]string, len(cfg.unaccepted))
+		for i, arg := range cfg.unaccepted {
+			left[i] = strconv.FormatUint(uint64(arg), 10)
+		}
+		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for %s",
+			maxSessionArgs, someOf(left)))
 	}
 	c := &Controller{
 		cfg:           cfg,
@@ -241,6 +370,7 @@ func NewController(raw []byte, client *cplane.Client, log func(cplane.LogLevel, 
 		log:           log,
 		view:          cplane.NewOpaqueRouteView(),
 		dirtyPrefixes: make(map[string]struct{}),
+		awaitSID:      true,
 	}
 	if err := c.applyLocalSID(cfg.InitialAgreedVer); err != nil {
 		return nil, fmt.Errorf("declare local sid: %w", err)
@@ -248,36 +378,44 @@ func NewController(raw []byte, client *cplane.Client, log func(cplane.LogLevel, 
 	return c, nil
 }
 
-func (c *Controller) expectedArg() uint32 {
-	if len(c.cfg.LocalSessions) == 0 {
-		return 0
-	}
-	return c.cfg.LocalSessions[0].SessionArg
-}
-
 func (c *Controller) applyLocalSID(agreedVer uint8) error {
+	c.wantAgreed = agreedVer
+	c.sidOwed = true
 	sids := []cplane.LocalSID{{
 		Name:        c.cfg.LocalSIDName,
 		Locator:     c.cfg.Locator,
 		Slot:        c.cfg.Slot,
 		DecapVRF:    c.cfg.DecapVRF,
 		ArgumentLen: sidArgBits,
-		AuxRaw:      EncodeAux(c.cfg.MinVer, agreedVer, c.expectedArg(), c.cfg.PrevSessionArg),
+		AuxRaw:      EncodeAux(c.cfg.MinVer, agreedVer, c.cfg.args),
 	}}
 	if err := c.client.ApplyLocalSIDs(sids); err != nil {
 		return err
 	}
 	c.agreedVer = agreedVer
+	c.sidOwed = false
+	// The host holds declarations until a replay is published and keeps
+	// only the newest of each kind, moved to the end: advertising again
+	// keeps the advertisement after the local SID it names.
+	if c.localSID != "" {
+		c.advDirty = true
+	}
 	return nil
 }
 
 // Update processes a batch of host events and reconciles advertisements,
 // cooperative version agreement, Local SID aux state, and headend entries.
+//
+// The end of a BGP replay advertises again whenever the SID is known. With an
+// input context the host withdraws the advertisements when the input is lost,
+// and discards an advertisement it held for a replay that a new replay
+// replaces; neither comes with a new allocation event when the SID address
+// stays the same. The advertisement is declared after the local SID the
+// replay end declares again, so the host applies them in that order.
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 	sidUpdated, replayEnded := c.trackEvents(events)
-	if sidUpdated {
+	if sidUpdated || (replayEnded && c.localSID != "") {
 		c.advDirty = true
-		c.reconcileAdvertise()
 	}
 	if c.view.Apply(events) && c.view.Replayed() {
 		if c.cfg.InputContext != "" {
@@ -285,6 +423,9 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		} else {
 			c.reconcilePeerRoutes()
 		}
+	}
+	if c.advDirty {
+		c.reconcileAdvertise()
 	}
 	return nil
 }
@@ -294,6 +435,9 @@ func (c *Controller) trackEvents(events []cplane.Event) (sidUpdated, replayEnded
 		switch ev.Kind {
 		case cplane.EventLocalSID:
 			if ev.LocalSID.Name == c.cfg.LocalSIDName {
+				if ev.LocalSID.SID != "" {
+					c.awaitSID = false
+				}
 				if c.localSID != ev.LocalSID.SID || (c.redeclareAdv && ev.LocalSID.SID != "") {
 					c.localSID = ev.LocalSID.SID
 					c.redeclareAdv = false
@@ -344,20 +488,50 @@ func decodePrefixKey(key []byte) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, int(key[4])).Masked(), true
 }
 
-// Tick retries advertisement when an earlier ApplyAdvertise failed transiently.
+// Tick declares again what the host has not applied yet: the local SID and
+// its aux, the advertisements, and without an input context the headend set.
 func (c *Controller) Tick(_ int64) {
+	if c.sidOwed || c.awaitSID {
+		c.retryLocalSID()
+	}
 	if c.advDirty {
 		c.reconcileAdvertise()
 	}
+	if c.headendOwed && c.view.Replayed() {
+		c.reconcilePeerRoutes()
+	}
 }
+
+func (c *Controller) retryLocalSID() {
+	if err := c.applyLocalSID(c.wantAgreed); err != nil {
+		c.failed(declLocalSID, "opaque-session local sid: "+err.Error())
+		return
+	}
+	c.applied(declLocalSID)
+}
+
+// failed logs a failed declaration, at warning level the first time since
+// the kind last applied and at debug level while it keeps being retried.
+func (c *Controller) failed(kind declKind, msg string) {
+	level := cplane.LogWarn
+	if c.failing&kind != 0 {
+		level = cplane.LogDebug
+	}
+	c.failing |= kind
+	c.log(level, msg)
+}
+
+func (c *Controller) applied(kind declKind) { c.failing &^= kind }
 
 func (c *Controller) reconcileAdvertise() {
 	if c.localSID == "" || len(c.cfg.LocalSessions) == 0 {
 		if err := c.client.ApplyAdvertise(nil); err != nil {
-			c.log(cplane.LogWarn, "opaque-session withdraw: "+err.Error())
+			c.advDirty = !errors.Is(err, cplane.ErrBeginRefused)
+			c.failed(declAdvertise, "opaque-session withdraw: "+err.Error())
 			return
 		}
 		c.advDirty = false
+		c.applied(declAdvertise)
 		return
 	}
 	routes := make([]cplane.AdvertisedRoute, 0, len(c.cfg.LocalSessions))
@@ -369,7 +543,9 @@ func (c *Controller) reconcileAdvertise() {
 			SessionArg: s.SessionArg,
 		})
 		if err != nil {
+			// parseConfig accepted only IPv4 prefixes, so a retry would fail the same way.
 			c.log(cplane.LogError, err.Error())
+			c.advDirty = false
 			return
 		}
 		routes = append(routes, cplane.AdvertisedRoute{
@@ -381,10 +557,12 @@ func (c *Controller) reconcileAdvertise() {
 		})
 	}
 	if err := c.client.ApplyAdvertise(routes); err != nil {
-		c.log(cplane.LogWarn, "opaque-session advertise: "+err.Error())
+		c.advDirty = !errors.Is(err, cplane.ErrBeginRefused)
+		c.failed(declAdvertise, "opaque-session advertise: "+err.Error())
 		return
 	}
 	c.advDirty = false
+	c.applied(declAdvertise)
 }
 
 func (c *Controller) reconcilePeerRoutes() {
@@ -405,7 +583,7 @@ func (c *Controller) reconcileGroups(replayEnded bool) {
 	} else if replayEnded {
 		// On recovery replay after input loss, re-declare the Local SID even
 		// when keeping InitialAgreedVer before peer routes arrive.
-		c.syncAgreedVer(c.agreedVer, len(byPrefix), true)
+		c.syncAgreedVer(c.wantAgreed, len(byPrefix), true)
 	}
 	if replayEnded || c.restating {
 		c.restating = false
@@ -441,15 +619,19 @@ func (c *Controller) collectEvaluated() (map[string]evaluatedRoute, uint8) {
 	return byPrefix, bestAgreed
 }
 
+// syncAgreedVer declares the local SID with bestAgreed in its aux. An aux
+// still owed is declared with bestAgreed even when it equals the version last
+// applied: the owed one was negotiated before it and must not be applied after.
 func (c *Controller) syncAgreedVer(bestAgreed uint8, entryCount int, force bool) {
-	if !force && bestAgreed == c.agreedVer {
+	if !force && !c.sidOwed && bestAgreed == c.agreedVer {
 		return
 	}
 	changed := bestAgreed != c.agreedVer
 	if err := c.applyLocalSID(bestAgreed); err != nil {
-		c.log(cplane.LogWarn, "opaque-session update aux: "+err.Error())
+		c.failed(declLocalSID, "opaque-session update aux: "+err.Error())
 		return
 	}
+	c.applied(declLocalSID)
 	if changed {
 		c.log(cplane.LogInfo, fmt.Sprintf("opaque-session agreed_ver=%d entries=%d", bestAgreed, entryCount))
 	}
@@ -571,8 +753,14 @@ func (c *Controller) applyHeadends(byPrefix map[string]evaluatedRoute) {
 		entries = append(entries, byPrefix[k].entry)
 	}
 	if err := c.client.ApplyHeadendV4(entries); err != nil {
-		c.log(cplane.LogWarn, "opaque-session headend_v4: "+err.Error())
+		// A refused begin is a registration without the headend
+		// capability, which no retry changes.
+		c.headendOwed = !errors.Is(err, cplane.ErrBeginRefused)
+		c.failed(declHeadend, "opaque-session headend_v4: "+err.Error())
+		return
 	}
+	c.headendOwed = false
+	c.applied(declHeadend)
 }
 
 func sortedKeys(m map[string]evaluatedRoute) []string {
