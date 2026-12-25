@@ -3,6 +3,7 @@ package netlinkwatch
 import (
 	"context"
 	"fmt"
+	"net/netip"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -26,10 +27,24 @@ import (
 // still holds one over a link that is still down (listCopies). A link that
 // only lost its carrier keeps its routes, and is not recorded so.
 //
-// Other removals without an event, of the IPv4 routes of a link that loses
-// its last IPv4 address and of the routes over a deleted nexthop object, are
-// not followed: the copy keeps such a route until the program that added it
-// replaces it, or the table is listed again for another reason.
+// The kernel also removes without an event the IPv4 routes through a link
+// that loses its last IPv4 address, and, before Linux 6.9 or so, the IPv4
+// routes whose preferred source was a deleted address, over any link. followAddrs has the IPv4 copy
+// listed again, as a link change does, when an IPv4 address is deleted from a
+// link that a route of the copy goes over, or is the preferred source of a
+// route of the copy, counting those of the events that arrive while it is
+// listed, and when one is deleted before the copy is filled, whose listing
+// may have passed such a route already. The deletions of other addresses,
+// such as those of the links of a VRF, whose routes are in other tables,
+// list nothing, and those that arrive while the copy is listed are taken by
+// one listing. An IPv4 route over a link that the copy takes in within
+// downFor after any IPv4 address of that link is deleted has the table
+// listed again too, as after a link set down: its event may have been read
+// after the address event, and the kernel may have removed it.
+//
+// The routes over a deleted nexthop object are not followed: the copy keeps
+// such a route until the program that added it replaces it, or the table is
+// listed again for another reason.
 
 // subscribeLinks opens the link event stream; closing end ends it.
 func (w *mainRouteWatch) subscribeLinks() (<-chan netlink.LinkUpdate, chan struct{}, error) {
@@ -83,6 +98,62 @@ func (w *mainRouteWatch) readLinks(ctx context.Context, updates <-chan netlink.L
 			}
 		}
 	}
+}
+
+// subscribeAddrs opens the address event stream; closing end ends it.
+func (w *mainRouteWatch) subscribeAddrs() (<-chan netlink.AddrUpdate, chan struct{}, error) {
+	updates, end := make(chan netlink.AddrUpdate, 64), make(chan struct{})
+	if err := netlink.AddrSubscribeWithOptions(updates, end, netlink.AddrSubscribeOptions{
+		Namespace:         &w.ns,
+		ReceiveBufferSize: 1 << 20,
+		ErrorCallback:     w.addrSub.OnError,
+	}); err != nil {
+		close(end)
+		return nil, nil, fmt.Errorf("subscribe to the addresses of the main routing table: %w", err)
+	}
+	return updates, end, nil
+}
+
+// followAddrs follows the address events until ctx ends, and subscribes
+// again each time the subscription ends; the IPv4 copy is listed again then,
+// since an address may have been deleted meanwhile.
+func (w *mainRouteWatch) followAddrs(ctx context.Context) {
+	keepSubscribed(ctx, w.addrSub, w.subscribeAddrs, w.readAddrs, func() { w.requestListing(0, true) })
+}
+
+// readAddrs handles address events until updates is closed or ctx ends.
+func (w *mainRouteWatch) readAddrs(ctx context.Context, updates <-chan netlink.AddrUpdate) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case u, ok := <-updates:
+			if !ok {
+				return
+			}
+			if w.addrDeleted(u) {
+				w.markAddrDeleted(u.LinkIndex)
+			}
+			if w.removesRoutes(u) {
+				w.requestListing(0, true)
+			}
+		}
+	}
+}
+
+// removesRoutes reports whether the kernel may remove, without an event,
+// IPv4 routes of the copy for the address event u: it deletes an IPv4
+// address of a link they go over, or their preferred source
+// (MainTable.mayHoldIPv4).
+func (w *mainRouteWatch) removesRoutes(u netlink.AddrUpdate) bool {
+	return w.addrDeleted(u) && w.table.mayHoldIPv4(u.LinkIndex, netip.AddrFrom4([4]byte(u.LinkAddress.IP)))
+}
+
+// addrDeleted reports whether u deletes an IPv4 address; an IPv6 address
+// deletion removes no route silently.
+func (w *mainRouteWatch) addrDeleted(u netlink.AddrUpdate) bool {
+	addr, ok := netip.AddrFromSlice(u.LinkAddress.IP)
+	return !u.NewAddr && ok && addr.Is4()
 }
 
 // linkState are the flags of a link whose change the kernel may follow by

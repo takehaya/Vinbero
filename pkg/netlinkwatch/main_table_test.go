@@ -513,7 +513,7 @@ func TestRouteOverDownLink(t *testing.T) {
 	w := newMainRouteWatch(0, zap.NewNop(), nil)
 	w.table = filledTable()
 	w.markLink(7, true)
-	if !w.overDownLink([]mainHop{mhop("10.0.0.1", 7)}) || w.overDownLink([]mainHop{mhop("10.0.0.1", 8)}) {
+	if !w.overDownLink(0, []mainHop{mhop("10.0.0.1", 7)}) || w.overDownLink(0, []mainHop{mhop("10.0.0.1", 8)}) {
 		t.Error("over a link set down: want only link 7")
 	}
 	if got := w.downLinks(); !slices.Equal(got, []int{7}) {
@@ -523,14 +523,14 @@ func TestRouteOverDownLink(t *testing.T) {
 	// may come after the kernel removed it, but no longer has a listing
 	// checked again.
 	w.markLink(7, false)
-	if !w.overDownLink([]mainHop{mhop("10.0.0.1", 7)}) {
+	if !w.overDownLink(0, []mainHop{mhop("10.0.0.1", 7)}) {
 		t.Error("link 7 set up again right after it was set down")
 	}
 	if got := w.downLinks(); len(got) != 0 {
 		t.Errorf("down links %v after link 7 is up again", got)
 	}
 	w.markLink(8, false)
-	if w.overDownLink([]mainHop{mhop("10.0.0.1", 8)}) {
+	if w.overDownLink(0, []mainHop{mhop("10.0.0.1", 8)}) {
 		t.Error("link 8 was not set down")
 	}
 	updates := make(chan mainUpdate, 1)
@@ -850,5 +850,183 @@ func TestMainTableKeptWhileHeld(t *testing.T) {
 	waitFilled(t, table, 1)
 	if got := table.Resolve(loopback); listings() != [2]int{0, 2} || !slices.Equal(got, nextHops("fd00:1::3", idx)) {
 		t.Errorf("held again: listings %v, Resolve = %+v", listings(), got)
+	}
+}
+
+// Against the kernel: the IPv4 routes the kernel removes without an event
+// when an address is deleted leave the copy, by a listing: those through a
+// link that loses its last IPv4 address, and those whose preferred source
+// was the address, through another link (Linux 7.0 reports those). The
+// deletion of an address that no route of the copy goes over or comes from
+// lists nothing.
+func TestMainTableFollowsAddressDeletion(t *testing.T) {
+	for _, tc := range []struct {
+		name, del, dev string
+		route          []string
+	}{
+		{"last address of the link", "10.0.0.1/24", "mt0", []string{"via", "10.0.0.2", "dev", "mt0"}},
+		{"preferred source", "10.9.0.1/32", "src0", []string{"via", "10.0.0.2", "dev", "mt0", "src", "10.9.0.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inTestNetns(t)
+			for _, l := range []struct{ name, addr string }{{"mt0", "10.0.0.1/24"}, {"mt1", "10.0.1.1/24"}, {"src0", "10.9.0.1/32"}, {"other0", "10.8.0.1/32"}} {
+				ip(t, "link", "add", l.name, "type", "dummy")
+				ip(t, "link", "set", l.name, "up")
+				ip(t, "addr", "add", l.addr, "dev", l.name)
+			}
+			ip(t, append([]string{"route", "add", "192.0.2.0/24", "proto", "static"}, tc.route...)...)
+			ip(t, "route", "add", "192.0.0.0/16", "via", "10.0.1.2", "proto", "static")
+			mt0, err := netlink.LinkByName("mt0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mt1, err := netlink.LinkByName("mt1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			table := NewMainTable()
+			stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), table, func(MainRouteChanges) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			nh := netip.MustParseAddr("192.0.2.1")
+			table.Hold(nh)
+			waitFilled(t, table, 0)
+			if got := table.Resolve(nh); !slices.Equal(got, nextHops("10.0.0.2", mt0.Attrs().Index)) {
+				t.Fatalf("Resolve(%s) = %+v", nh, got)
+			}
+			listings := func() int {
+				table.mu.RLock()
+				defer table.mu.RUnlock()
+				return table.listings[0]
+			}
+			time.Sleep(1500 * time.Millisecond) // the listings of the links set up are done
+			before := listings()
+			ip(t, "addr", "del", "10.8.0.1/32", "dev", "other0")
+			time.Sleep(300 * time.Millisecond)
+			if n := listings() - before; n != 0 {
+				t.Errorf("the deletion of an address no route is through or from listed the table %d times", n)
+			}
+
+			ip(t, "addr", "del", tc.del, "dev", tc.dev)
+			want := nextHops("10.0.1.2", mt1.Attrs().Index)
+			var got []fib.NextHop
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if got = table.Resolve(nh); slices.Equal(got, want) {
+					return
+				}
+			}
+			t.Fatalf("after the address is deleted, Resolve(%s) = %+v, want %+v", nh, got, want)
+		})
+	}
+}
+
+// An IPv4 address deletion has the copy listed again when the address is on
+// a link a route of the copy goes over or is the preferred source of one,
+// counted through routes added, replaced and removed, also of the events
+// logged while the copy is listed, or before the copy is filled; and an
+// IPv4 route over that link taken in afterwards has it listed again. Other
+// deletions, an IPv6 one, and additions do not, and an IPv6 route over the
+// link is no matter.
+func TestAddressDeletionLists(t *testing.T) {
+	w := newMainRouteWatch(0, zap.NewNop(), nil)
+	w.table = NewMainTable()
+	deleted := func(addr string, ifindex int) netlink.AddrUpdate {
+		a := netip.MustParseAddr(addr)
+		return netlink.AddrUpdate{LinkAddress: net.IPNet{IP: a.AsSlice(), Mask: net.CIDRMask(a.BitLen(), a.BitLen())}, LinkIndex: ifindex}
+	}
+	if !w.removesRoutes(deleted("10.9.0.1", 9)) {
+		t.Error("a deletion before the copy is filled lists nothing")
+	}
+	w.table.beginListing(0)
+	w.table.endListing(0, nil, true)
+	src := func(a string) func(*mainMsg) { return func(m *mainMsg) { m.prefsrc = netip.MustParseAddr(a) } }
+	w.table.Update(added("192.0.2.0/24", via("10.0.0.2", 2), src("10.9.0.1")))
+	w.table.Update(mainUpdate{typ: unix.RTM_NEWROUTE, nlflags: unix.NLM_F_APPEND, msg: msgTo("192.0.2.0/24", via("10.0.0.3", 2), src("10.9.0.1"))})
+	for _, tc := range []struct {
+		u    netlink.AddrUpdate
+		want bool
+	}{
+		{deleted("10.9.0.1", 9), true},  // the preferred source, on another link
+		{deleted("10.0.0.1", 2), true},  // an address of the routes' link
+		{deleted("10.8.0.1", 8), false}, // neither
+		{deleted("fd00::1", 2), false},  // IPv6
+		{netlink.AddrUpdate{LinkAddress: deleted("10.0.0.1", 2).LinkAddress, LinkIndex: 2, NewAddr: true}, false},
+	} {
+		if got := w.removesRoutes(tc.u); got != tc.want {
+			t.Errorf("removesRoutes(%v on %d, new %v) = %v, want %v", tc.u.LinkAddress.IP, tc.u.LinkIndex, tc.u.NewAddr, got, tc.want)
+		}
+	}
+	w.table.beginListing(0)
+	w.table.Update(added("198.51.100.0/24", via("10.0.5.2", 5), src("10.7.0.1")))
+	w.table.Update(added("203.0.113.0/24", via("10.0.6.2", 6), func(m *mainMsg) { m.table = 100 })) // a VRF's
+	w.table.Update(added("203.0.113.0/24", via("10.0.7.2", 7), func(m *mainMsg) {
+		m.protocol, m.metric = unix.RTPROT_BGP, fib.RouteMetric // Vinbero's own
+	}))
+	for _, tc := range []struct {
+		u    netlink.AddrUpdate
+		want bool
+	}{
+		{deleted("10.8.0.1", 8), false}, // during a listing, of no route
+		{deleted("10.0.5.1", 5), true},  // of the link of a route logged meanwhile
+		{deleted("10.7.0.1", 9), true},  // its preferred source
+		{deleted("10.0.0.1", 2), true},  // of the copy listed
+		{deleted("10.0.6.1", 6), false}, // of a route of another table
+		{deleted("10.0.7.1", 7), false}, // of a route of Vinbero's own
+	} {
+		if got := w.removesRoutes(tc.u); got != tc.want {
+			t.Errorf("while listed: removesRoutes(%v on %d) = %v, want %v", tc.u.LinkAddress.IP, tc.u.LinkIndex, got, tc.want)
+		}
+	}
+	w.table.endListing(0, nil, false)
+	w.table.Update(mainUpdate{typ: unix.RTM_NEWROUTE, nlflags: unix.NLM_F_REPLACE, msg: msgTo("192.0.2.0/24", via("10.0.0.4", 2))})
+	w.table.Update(removed("192.0.2.0/24", via("10.0.0.3", 2), src("10.9.0.1")))
+	w.table.Update(removed("198.51.100.0/24", via("10.0.5.2", 5), src("10.7.0.1")))
+	if w.removesRoutes(deleted("10.9.0.1", 9)) || len(w.table.fams[0].srcs) != 0 {
+		t.Errorf("with no route of the source left: sources %v", w.table.fams[0].srcs)
+	}
+
+	over2 := []mainHop{mhop("10.0.0.9", 2)}
+	if w.overDownLink(0, over2) {
+		t.Fatal("setup: link 2 is recorded")
+	}
+	if !w.addrDeleted(deleted("10.0.0.1", 2)) || w.addrDeleted(deleted("fd00::1", 2)) || w.addrDeleted(deleted("::ffff:10.0.0.1", 2)) {
+		t.Error("addrDeleted is not true for the deletion of an IPv4 address only")
+	}
+	w.markAddrDeleted(2)
+	if !w.overDownLink(0, over2) || w.overDownLink(1, []mainHop{mhop("fd00::9", 2)}) || slices.Contains(w.downLinks(), 2) {
+		t.Errorf("after an address deletion on link 2: an IPv4 route over it lists %v, an IPv6 one %v, down links %v; want true, false, without 2",
+			w.overDownLink(0, over2), w.overDownLink(1, []mainHop{mhop("fd00::9", 2)}), w.downLinks())
+	}
+}
+
+// readAddrs records the link of every IPv4 address deletion, also one that
+// lists nothing, so that an IPv4 route over the link read after it lists
+// the copy again; it lists the copy for one that the copy may hold a route of.
+func TestReadAddrs(t *testing.T) {
+	w := newMainRouteWatch(0, zap.NewNop(), nil)
+	w.table = filledTable()
+	w.table.Update(added("192.0.2.0/24", via("10.0.0.2", 2)))
+	updates := make(chan netlink.AddrUpdate)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.readAddrs(t.Context(), updates)
+	}()
+	ipnet := func(a string) net.IPNet {
+		ip := netip.MustParseAddr(a).AsSlice()
+		return net.IPNet{IP: ip, Mask: net.CIDRMask(8*len(ip), 8*len(ip))}
+	}
+	updates <- netlink.AddrUpdate{LinkAddress: ipnet("10.8.0.1"), LinkIndex: 8}
+	updates <- netlink.AddrUpdate{LinkAddress: ipnet("10.0.0.1"), LinkIndex: 2}
+	close(updates)
+	<-done
+	_, relist, _ := w.take()
+	if !relist[0] || relist[1] {
+		t.Errorf("families to list: %v, want IPv4 only", relist)
+	}
+	if !w.overDownLink(0, []mainHop{mhop("10.8.0.9", 8)}) {
+		t.Error("an IPv4 route over the link of an address deleted that listed nothing does not list the copy")
 	}
 }

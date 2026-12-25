@@ -35,9 +35,11 @@ import (
 //
 // WatchMainRoutes keeps each copy current from the route events of its
 // family, which it decodes itself (decodeMainMsg), and lists the family again
-// when events may have been missed, and when a link that some route of the
-// copy goes over is deleted or set up or down: the kernel then removes or
-// revives routes without an event (followLinks).
+// when events may have been missed, when a link that some route of the copy
+// goes over is deleted or set up or down, and when an IPv4 address of such a
+// link, or the preferred source of an IPv4 route of the copy, is deleted: the
+// kernel then removes or revives routes without an event (followLinks,
+// followAddrs).
 type MainTable struct {
 	mu   sync.RWMutex
 	fams [2]familyCopy // IPv4, IPv6 (familyIndex)
@@ -82,8 +84,10 @@ type mainState struct {
 	// lengths some prefix has.
 	lengths [129]int
 	// links and live count the next hops over each interface, all of them
-	// and those that are not dead.
+	// and those that are not dead; srcs counts the routes of each preferred
+	// source.
 	links, live map[int]int
+	srcs        map[netip.Addr]int
 }
 
 // mainUpdate is a route event.
@@ -125,7 +129,10 @@ type mainHop struct {
 func NewMainTable() *MainTable { return &MainTable{keepFor: keepCopyFor} }
 
 func newMainState() mainState {
-	return mainState{routes: make(map[netip.Prefix][]mainRoute), links: make(map[int]int), live: make(map[int]int)}
+	return mainState{
+		routes: make(map[netip.Prefix][]mainRoute), links: make(map[int]int), live: make(map[int]int),
+		srcs: make(map[netip.Addr]int),
+	}
 }
 
 // Resolve returns the next hops of the route the main table, without
@@ -270,6 +277,24 @@ func (t *MainTable) hasLink(fam, ifindex int, live bool) bool {
 		return t.fams[fam].live[ifindex] > 0
 	}
 	return t.fams[fam].links[ifindex] > 0
+}
+
+// mayHoldIPv4 reports whether the IPv4 copy may hold a route over ifindex or
+// with the preferred source src: one of the copy, or a route of the copy
+// that an event logged while it is listed adds, or any route while it is not
+// filled yet, as its first listing may have passed one.
+func (t *MainTable) mayHoldIPv4(ifindex int, src netip.Addr) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	c := &t.fams[0]
+	if !c.filled || c.links[ifindex] > 0 || c.srcs[src] > 0 {
+		return true
+	}
+	return slices.ContainsFunc(c.log, func(u mainUpdate) bool {
+		_, r, ok := copiedRoute(&u.msg)
+		return ok && u.typ == unix.RTM_NEWROUTE && (r.prefsrc == src ||
+			slices.ContainsFunc(r.hops, func(h mainHop) bool { return int(h.ifindex) == ifindex }))
+	})
 }
 
 // resolvable reports whether Resolve looks addr up at all. An IPv4-mapped
@@ -570,7 +595,12 @@ func (t *mainState) putLocked(p netip.Prefix, rs []mainRoute, before int) {
 	}
 }
 
+// countLinks counts r, n times, by the interfaces of its next hops and by its
+// preferred source.
 func (t *mainState) countLinks(r mainRoute, n int) {
+	if r.prefsrc.IsValid() {
+		addCount(t.srcs, r.prefsrc, n)
+	}
 	for _, h := range r.hops {
 		if h.ifindex <= 0 {
 			continue
@@ -582,7 +612,7 @@ func (t *mainState) countLinks(r mainRoute, n int) {
 	}
 }
 
-func addCount(m map[int]int, k, n int) {
+func addCount[K comparable](m map[K]int, k K, n int) {
 	if m[k] += n; m[k] <= 0 {
 		delete(m, k)
 	}
