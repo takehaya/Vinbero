@@ -257,6 +257,31 @@ func TestCreateVrfFailedRollbackKeepsRoutesPending(t *testing.T) {
 	wantUnreachable(t, 400, 0)
 }
 
+// A delete whose IPv6 removal fails keeps only the IPv6 route recorded, so
+// the check of the tables does not add the removed IPv4 route back.
+func TestDeleteVrfPartialRemovalKeepsOnlyWhatIsLeft(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-p", 500, false)
+	routeDel = func(r *netlink.Route) error {
+		if r.Table == 500 && r.Dst.IP.To4() == nil {
+			return unix.EPERM
+		}
+		return netlink.RouteDel(r)
+	}
+	t.Cleanup(func() { routeDel = netlink.RouteDel })
+	if err := m.DeleteVrf("vrf-p"); err == nil {
+		t.Fatal("DeleteVrf with the IPv6 removal failing: want an error")
+	}
+	wantOwns(t, m, "vrf-p", []string{familyIPv6})
+	if n := m.KeepUnreachableDefaults(); n != 0 {
+		t.Errorf("the check put back %d routes after the partial delete, want 0", n)
+	}
+	if n := unreachableCount(t, 500); n[netlink.FAMILY_V4] != 0 || n[netlink.FAMILY_V6] != 1 {
+		t.Errorf("table 500: %v, want only the IPv6 route left", n)
+	}
+}
+
 // A start that fails saves the routes it gave up before: a VRF the config
 // opted out is recorded as opted out, without the routes it removed.
 func TestReconcileFailureSavesTheRoutesItRemoved(t *testing.T) {

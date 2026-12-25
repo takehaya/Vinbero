@@ -167,6 +167,9 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 		return fmt.Errorf("start the SID hold sweep: %w", err)
 	}
 	vin.StartAuxRelease(ctx)
+	// A closed VRF table whose unreachable default was removed by hand gets
+	// it back, instead of sending tenant packets to the main table.
+	vin.StartUnreachableDefaultKeeper(ctx)
 	// internal.bpf.fib_lookup_global "auto": the global VRF's lookups take
 	// the direct lookup while the namespace allows it.
 	if err := vin.StartFibLookupMode(ctx); err != nil {

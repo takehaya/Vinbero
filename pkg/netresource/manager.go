@@ -47,6 +47,10 @@ type ResourceManager struct {
 	memberByName func(name string) (netlink.Link, error)
 	// heldMu guards running, wantOpen, heldOpen and openFailed.
 	heldMu sync.Mutex
+	// keepFailures are the unreachable defaults whose last add back failed
+	// (KeepUnreachableDefaults), so each failure is logged once.
+	keepMu       sync.Mutex
+	keepFailures map[string]bool
 
 	// l3mdevWarned are the warnings KeepL3mdevRule gave (an opted-out VRF,
 	// a rule before the l3mdev rule), so each is given once.
