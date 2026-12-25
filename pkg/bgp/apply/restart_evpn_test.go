@@ -487,6 +487,14 @@ func (f *grFakeIRBNeighOps) ListPermanentLearnedNeigh(sviIfindex int) (map[netip
 	return out, nil
 }
 
+func (f *grFakeIRBNeighOps) ListAllPermanentLearnedNeigh() (map[int]map[netip.Addr]net.HardwareAddr, error) {
+	out := make(map[int]map[netip.Addr]net.HardwareAddr)
+	for idx := range f.entries {
+		out[idx], _ = f.ListPermanentLearnedNeigh(idx)
+	}
+	return out, nil
+}
+
 type orderRecordingEVPNGRFake struct {
 	*evpnGRFake
 	log *[]string

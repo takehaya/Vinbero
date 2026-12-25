@@ -1,8 +1,10 @@
 package apply
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -21,6 +23,7 @@ func TestPurgeEarlierRunSVINeighborsKernel(t *testing.T) {
 	}
 	other := addTestBridge(t, "br1")
 	ops := NewNetlinkIRBNeighOps()
+	purge := NewNetlinkSVINeighPurgeOps()
 	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x10}
 	ours := []string{"10.0.0.1", "2001:db8::1"}
 	for _, ip := range ours {
@@ -34,7 +37,7 @@ func TestPurgeEarlierRunSVINeighborsKernel(t *testing.T) {
 	addTestNeigh(t, br, "10.0.0.2", netlink.NUD_PERMANENT, 0)
 	addTestNeigh(t, br, "10.0.0.3", netlink.NUD_NOARP, netlink.NTF_EXT_LEARNED)
 
-	n, err := PurgeEarlierRunSVINeighbors(ops, []int{br.Attrs().Index})
+	n, err := PurgeEarlierRunSVINeighbors(purge, []int{br.Attrs().Index})
 	if err != nil || n != len(ours) {
 		t.Fatalf("PurgeEarlierRunSVINeighbors = %d, %v; want %d, nil", n, err, len(ours))
 	}
@@ -99,40 +102,63 @@ func neighIPs(t *testing.T, link netlink.Link) map[string]bool {
 	return out
 }
 
-// skippingNeighOps hides one entry from the first list, as a neighbour dump
-// does that skips an entry when the table changes between its messages.
-type skippingNeighOps struct {
-	entries map[netip.Addr]net.HardwareAddr
+// namespaceNeighOps holds permanent extern_learn neighbours per ifindex and
+// counts the lists of the namespace. The first list skips hide, as a
+// neighbour dump does that skips an entry when the table changes between
+// its messages; with keep set, DelPermanentNeigh leaves the entry.
+type namespaceNeighOps struct {
+	entries map[int]map[netip.Addr]net.HardwareAddr
 	hide    netip.Addr
+	keep    bool
+	delErr  map[int]error
 	lists   int
 }
 
-func (f *skippingNeighOps) SetPermanentNeigh(int, netip.Addr, net.HardwareAddr) error { return nil }
+func newNamespaceNeighOps(ifindexes ...int) *namespaceNeighOps {
+	f := &namespaceNeighOps{entries: make(map[int]map[netip.Addr]net.HardwareAddr)}
+	for _, idx := range ifindexes {
+		f.entries[idx] = make(map[netip.Addr]net.HardwareAddr)
+	}
+	return f
+}
 
-func (f *skippingNeighOps) DelPermanentNeigh(_ int, ip netip.Addr) error {
-	delete(f.entries, ip)
+func (f *namespaceNeighOps) DelPermanentNeigh(idx int, ip netip.Addr) error {
+	if err := f.delErr[idx]; err != nil {
+		return err
+	}
+	if !f.keep {
+		delete(f.entries[idx], ip)
+	}
 	return nil
 }
 
-func (f *skippingNeighOps) ListPermanentLearnedNeigh(int) (map[netip.Addr]net.HardwareAddr, error) {
+func (f *namespaceNeighOps) ListAllPermanentLearnedNeigh() (map[int]map[netip.Addr]net.HardwareAddr, error) {
 	f.lists++
-	out := make(map[netip.Addr]net.HardwareAddr)
-	for ip, mac := range f.entries {
-		if f.lists == 1 && ip == f.hide {
-			continue
+	out := make(map[int]map[netip.Addr]net.HardwareAddr)
+	for idx, entries := range f.entries {
+		out[idx] = make(map[netip.Addr]net.HardwareAddr)
+		for ip, mac := range entries {
+			if f.lists == 1 && ip == f.hide {
+				continue
+			}
+			out[idx][ip] = mac
 		}
-		out[ip] = mac
 	}
 	return out, nil
 }
 
+func (f *namespaceNeighOps) left(idx int) int { return len(f.entries[idx]) }
+
+var testNeighMAC = net.HardwareAddr{0x02, 0, 0, 0, 0, 1}
+
 // An entry the first list skipped is found by the next one and removed.
 func TestPurgeEarlierRunSVINeighborsListsAgain(t *testing.T) {
-	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 1}
 	a, b := netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2")
-	ops := &skippingNeighOps{entries: map[netip.Addr]net.HardwareAddr{a: mac, b: mac}, hide: b}
+	ops := newNamespaceNeighOps(7)
+	ops.entries[7][a], ops.entries[7][b] = testNeighMAC, testNeighMAC
+	ops.hide = b
 	n, err := PurgeEarlierRunSVINeighbors(ops, []int{7})
-	if err != nil || n != 2 || len(ops.entries) != 0 {
+	if err != nil || n != 2 || ops.left(7) != 0 {
 		t.Fatalf("PurgeEarlierRunSVINeighbors = %d, %v, left %v; want 2, nil, none", n, err, ops.entries)
 	}
 	if ops.lists != 3 {
@@ -140,15 +166,68 @@ func TestPurgeEarlierRunSVINeighborsListsAgain(t *testing.T) {
 	}
 }
 
-// reappearingNeighOps lists an entry each time, however often it is removed.
-type reappearingNeighOps struct{ skippingNeighOps }
+// The number of lists does not depend on the number of bridges: each pass
+// lists the namespace once for all of them. The neighbours of a bridge that
+// was not named stay, and no bridges means no list.
+func TestPurgeEarlierRunSVINeighborsListsOncePerPass(t *testing.T) {
+	const bridges, other = 50, 1000
+	var named []int
+	ops := newNamespaceNeighOps(other)
+	ops.entries[other][netip.MustParseAddr("10.1.0.1")] = testNeighMAC
+	for i := 1; i <= bridges; i++ {
+		named = append(named, i)
+		ops.entries[i] = map[netip.Addr]net.HardwareAddr{netip.AddrFrom4([4]byte{10, 0, byte(i), 1}): testNeighMAC}
+	}
+	ops.hide = netip.AddrFrom4([4]byte{10, 0, 3, 1})
+	n, err := PurgeEarlierRunSVINeighbors(ops, named)
+	if err != nil || n != bridges {
+		t.Fatalf("PurgeEarlierRunSVINeighbors = %d, %v; want %d, nil", n, err, bridges)
+	}
+	for _, idx := range named {
+		if ops.left(idx) != 0 {
+			t.Errorf("bridge %d keeps %d neighbours", idx, ops.left(idx))
+		}
+	}
+	if ops.left(other) != 1 {
+		t.Error("the neighbour of a bridge that was not named was removed")
+	}
+	if ops.lists != 3 {
+		t.Errorf("%d lists for %d bridges, want 3: one that finds all but one, one that finds that one, one that finds none", ops.lists, bridges)
+	}
 
-func (f *reappearingNeighOps) DelPermanentNeigh(int, netip.Addr) error { return nil }
+	empty := newNamespaceNeighOps()
+	if n, err := PurgeEarlierRunSVINeighbors(empty, nil); n != 0 || err != nil || empty.lists != 0 {
+		t.Errorf("no bridges: %d removed, %v, %d lists; want 0, nil, 0", n, err, empty.lists)
+	}
+}
+
+// A neighbour that cannot be removed is reported and does not stop the
+// others: the entry the first list skipped on another bridge is still
+// found and removed, and the failed one is not tried again.
+func TestPurgeEarlierRunSVINeighborsDeleteFailure(t *testing.T) {
+	const failBr, skipBr = 7, 8
+	ops := newNamespaceNeighOps(failBr, skipBr)
+	ops.entries[failBr][netip.MustParseAddr("10.0.0.1")] = testNeighMAC
+	ops.hide = netip.MustParseAddr("10.0.1.1")
+	ops.entries[skipBr][ops.hide] = testNeighMAC
+	ops.delErr = map[int]error{failBr: errors.New("operation not permitted")}
+	n, err := PurgeEarlierRunSVINeighbors(ops, []int{failBr, skipBr})
+	if err == nil || strings.Count(err.Error(), "operation not permitted") != 1 {
+		t.Errorf("error %v, want the one failed removal reported once", err)
+	}
+	if n != 1 || ops.left(skipBr) != 0 || ops.left(failBr) != 1 {
+		t.Errorf("removed %d, left %v; want the skipped entry of bridge %d removed", n, ops.entries, skipBr)
+	}
+	if ops.lists != 3 {
+		t.Errorf("%d lists, want 3", ops.lists)
+	}
+}
 
 // Entries a list still finds after the last pass are reported.
 func TestPurgeEarlierRunSVINeighborsReportsWhatStays(t *testing.T) {
-	ip := netip.MustParseAddr("10.0.0.1")
-	ops := &reappearingNeighOps{skippingNeighOps{entries: map[netip.Addr]net.HardwareAddr{ip: {0x02, 0, 0, 0, 0, 1}}}}
+	ops := newNamespaceNeighOps(7)
+	ops.entries[7][netip.MustParseAddr("10.0.0.1")] = testNeighMAC
+	ops.keep = true
 	n, err := PurgeEarlierRunSVINeighbors(ops, []int{7})
 	if err == nil || n != sviNeighPurgePasses || ops.lists != sviNeighPurgePasses+1 {
 		t.Fatalf("PurgeEarlierRunSVINeighbors = %d, %v after %d lists; want %d and an error after %d lists",

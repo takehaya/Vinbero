@@ -942,7 +942,7 @@ func bringUpDaemonDataPlane(
 		if err := purgeEarlierBGPState(vin.GetMapOperations(), bgpEnabled, cfg.BGP.Global.LocalASN, cfg.Setting.GracefulRestart.Enabled, lg); err != nil {
 			return err
 		}
-		purgeEarlierSVINeighbors(apply.NewNetlinkIRBNeighOps(), vrfBgpMgr.VRF().List(), bgpEnabled, cfg.Setting.GracefulRestart.Enabled, lg)
+		purgeEarlierSVINeighbors(apply.NewNetlinkSVINeighPurgeOps(), vrfBgpMgr.VRF().List(), bgpEnabled, cfg.Setting.GracefulRestart.Enabled, lg)
 		// After the EVPN sweep, which removes what the applier wrote under
 		// the earlier peer index layout: what is left there stops the start.
 		return vin.GetMapOperations().CheckBdPeerLayout()
@@ -1943,7 +1943,7 @@ func purgeEarlierBGPState(ops apply.PurgeOps, bgpEnabled bool, localASN uint32, 
 // (Applier.SweepRetained). A failure is a warning: the neighbours left
 // answer ARP and ND for hosts that may have gone, and the next start
 // removes them.
-func purgeEarlierSVINeighbors(ops apply.IRBNeighOps, vrfs []vrf.VRF, bgpEnabled, gracefulRestart bool, lg *zap.Logger) {
+func purgeEarlierSVINeighbors(ops apply.SVINeighPurgeOps, vrfs []vrf.VRF, bgpEnabled, gracefulRestart bool, lg *zap.Logger) {
 	n, err := apply.PurgeEarlierRunSVINeighbors(ops, earlierRunSVIs(vrfs, bgpEnabled && gracefulRestart))
 	if err != nil {
 		lg.Warn("an earlier run's SVI neighbours were not all removed; the next start removes them", zap.Error(err))

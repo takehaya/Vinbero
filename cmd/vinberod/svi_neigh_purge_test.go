@@ -13,32 +13,35 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
-// sviNeighOps holds permanent extern_learn neighbours per ifindex.
+// sviNeighOps holds permanent extern_learn neighbours per ifindex; those of
+// a bridge in delErr cannot be removed.
 type sviNeighOps struct {
 	entries map[int]map[netip.Addr]net.HardwareAddr
-	listErr map[int]error
+	delErr  map[int]error
 }
 
-func (f *sviNeighOps) SetPermanentNeigh(idx int, ip netip.Addr, mac net.HardwareAddr) error {
+func (f *sviNeighOps) add(idx int, ip netip.Addr, mac net.HardwareAddr) {
 	if f.entries[idx] == nil {
 		f.entries[idx] = make(map[netip.Addr]net.HardwareAddr)
 	}
 	f.entries[idx][ip] = mac
-	return nil
 }
 
 func (f *sviNeighOps) DelPermanentNeigh(idx int, ip netip.Addr) error {
+	if err := f.delErr[idx]; err != nil {
+		return err
+	}
 	delete(f.entries[idx], ip)
 	return nil
 }
 
-func (f *sviNeighOps) ListPermanentLearnedNeigh(idx int) (map[netip.Addr]net.HardwareAddr, error) {
-	if err := f.listErr[idx]; err != nil {
-		return nil, err
-	}
-	out := make(map[netip.Addr]net.HardwareAddr)
-	for ip, mac := range f.entries[idx] {
-		out[ip] = mac
+func (f *sviNeighOps) ListAllPermanentLearnedNeigh() (map[int]map[netip.Addr]net.HardwareAddr, error) {
+	out := make(map[int]map[netip.Addr]net.HardwareAddr)
+	for idx, entries := range f.entries {
+		out[idx] = make(map[netip.Addr]net.HardwareAddr)
+		for ip, mac := range entries {
+			out[idx][ip] = mac
+		}
 	}
 	return out, nil
 }
@@ -46,8 +49,8 @@ func (f *sviNeighOps) ListPermanentLearnedNeigh(idx int) (map[netip.Addr]net.Har
 // A start removes the SVI neighbours an earlier run wrote on every VRF
 // bridge: with BGP disabled, without graceful restart, and from a bridge
 // that has no IRB any more. Only a start with graceful restart keeps them on
-// a bridge with an IRB, for the applier to inventory and sweep. A bridge
-// that cannot be listed does not stop the others.
+// a bridge with an IRB, for the applier to inventory and sweep. A neighbour
+// that cannot be removed does not stop the others.
 func TestPurgeEarlierSVINeighbors(t *testing.T) {
 	const irbBr, plainBr, failBr = 10, 11, 12
 	vrfs := []vrf.VRF{
@@ -69,9 +72,9 @@ func TestPurgeEarlierSVINeighbors(t *testing.T) {
 		{"graceful restart", true, true, []int{irbBr}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ops := &sviNeighOps{entries: map[int]map[netip.Addr]net.HardwareAddr{}, listErr: map[int]error{failBr: errors.New("dump interrupted")}}
+			ops := &sviNeighOps{entries: map[int]map[netip.Addr]net.HardwareAddr{}, delErr: map[int]error{failBr: errors.New("operation not permitted")}}
 			for _, idx := range []int{irbBr, plainBr, failBr} {
-				_ = ops.SetPermanentNeigh(idx, ip, mac)
+				ops.add(idx, ip, mac)
 			}
 			purgeEarlierSVINeighbors(ops, vrfs, tc.bgp, tc.gracefulRS, zap.NewNop())
 			want := map[int]bool{failBr: true}
@@ -100,7 +103,7 @@ func TestStartRemovesEarlierSVINeighborsBeforeBGP(t *testing.T) {
 	}
 	bringUp, _, _ = strings.Cut(bringUp, "\n}\n")
 	restore := strings.Index(bringUp, "restoreVRFs(")
-	purge := strings.Index(bringUp, "purgeEarlierSVINeighbors(apply.NewNetlinkIRBNeighOps(), vrfBgpMgr.VRF().List(), bgpEnabled, cfg.Setting.GracefulRestart.Enabled, lg)")
+	purge := strings.Index(bringUp, "purgeEarlierSVINeighbors(apply.NewNetlinkSVINeighPurgeOps(), vrfBgpMgr.VRF().List(), bgpEnabled, cfg.Setting.GracefulRestart.Enabled, lg)")
 	if restore < 0 || purge < restore {
 		t.Errorf("bringUpDaemonDataPlane does not call purgeEarlierSVINeighbors after restoreVRFs (at %d, %d)", restore, purge)
 	}
