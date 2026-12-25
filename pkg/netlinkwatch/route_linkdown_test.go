@@ -299,11 +299,12 @@ func TestARemovalListingFindingAHeldRouteBackReadsItsTableWithAdds(t *testing.T)
 	}
 }
 
-// A route found marked through a link whose last event said it has carrier
-// (an event queued before that one, or marks read before the kernel
-// cleared them) is not held back yet: it starts the settle delay and has
-// the link's tables pruned when it has passed, which holds it back only if
-// it is still marked then.
+// A route found marked through a link with no event of a loss of carrier
+// (an event queued before carrier came back, or marks read before the
+// kernel cleared them) waits the settle delay: it adds no prefix, and when
+// the delay has passed the link's tables are pruned and those it was held
+// in are read with their adds, which holds it back only if it is still
+// marked then.
 func TestAMarkedRouteThroughALinkWithCarrierWaitsTheSettleDelay(t *testing.T) {
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
@@ -314,18 +315,51 @@ func TestAMarkedRouteThroughALinkWithCarrierWaitsTheSettleDelay(t *testing.T) {
 	w.onLinkUpdate(carrierEvent(10, true))
 	stale := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
 	stale.Flags = unix.RTNH_F_LINKDOWN
-	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: stale})
-	if !slices.Equal(sink.calls, []sinkCall{call("10.1.0.0/24", true)}) {
-		t.Fatalf("a route through a link with carrier delivered %v", sink.calls)
+	if _, st := w.heldBack(&stale); st != holdWaiting {
+		t.Fatalf("marks first seen: state %d, want waiting", st)
 	}
-	eventually(t, "the prune of the link", func() bool {
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: stale})
+	if len(sink.calls) != 0 {
+		t.Fatalf("a marked route added its prefix: %v", sink.calls)
+	}
+	eventually(t, "the prune of the link and the read of its table", func() bool {
 		w.pendingMu.Lock()
 		defer w.pendingMu.Unlock()
-		_, ok := w.pendingLinks[10]
-		return ok
+		_, pruned := w.pendingLinks[10]
+		_, read := w.pendingUp[100]
+		return pruned && read
 	})
-	if _, held := w.heldBack(&stale); !held {
+	if _, st := w.heldBack(&stale); st != holdHeld {
 		t.Error("a route still marked a settle delay later is not held back")
+	}
+}
+
+// A route waiting the settle delay keeps a prefix that is advertised, from
+// an event or a listing, and adds none.
+func TestAWaitingRouteKeepsAnAdvertisedPrefixAndAddsNone(t *testing.T) {
+	table := &carrierTable{routes: []netlink.Route{
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10),
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), 10),
+	}}
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay = time.Hour
+	w.routeListFamily = table.list
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	first := table.routes[0]
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: first})
+	table.mark(10, unix.RTNH_F_LINKDOWN)
+	w.onLinkUpdate(carrierEvent(10, false))
+	first.Flags = unix.RTNH_F_LINKDOWN
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: first})
+	w.kickReconcileAll()
+	if err := w.pruneGone(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []sinkCall{call("10.1.0.0/24", true), call("10.1.0.0/24", true)}; !slices.Equal(sink.calls, want) {
+		t.Errorf("delivered %v, want %v", sink.calls, want)
 	}
 }
 
@@ -445,12 +479,12 @@ func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
 	t.Run("stale marks", func(t *testing.T) {
 		w := newWatcher(t)
 		w.onLinkUpdate(carrierEvent(10, true))
-		if _, held := w.heldBack(&marked); held {
+		if _, st := w.heldBack(&marked); st == holdHeld {
 			t.Fatal("marks read after carrier came back held the route back")
 		}
-		w.carrierLost[10] = time.Now().Add(-time.Hour) // the marks were stale
+		w.marksSeen[10] = time.Now().Add(-time.Hour) // the marks were stale
 		w.onLinkUpdate(carrierEvent(10, false))
-		if _, held := w.heldBack(&marked); held {
+		if _, st := w.heldBack(&marked); st == holdHeld {
 			t.Error("a new loss of carrier was held back at once")
 		}
 	})
@@ -460,7 +494,7 @@ func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
 		w.kickHeldAll()
 		w.carrierLost[10] = time.Now().Add(-time.Hour) // carrier came back unseen
 		w.onLinkUpdate(carrierEvent(10, false))
-		if _, held := w.heldBack(&marked); held {
+		if _, st := w.heldBack(&marked); st == holdHeld {
 			t.Error("a loss of carrier after a resubscription was held back at once")
 		}
 	})
@@ -481,6 +515,10 @@ func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
 		w.noteListedHeld(100, tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: syncAddMissing}, map[int]struct{}{}, w.carrierSeq())
 		if _, noted := w.held.byLink[10][100]; !noted {
 			t.Error("a listing forgot a link still without carrier")
+		}
+		w.noteListedHeld(100, tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: syncRemove}, map[int]struct{}{}, w.carrierSeq())
+		if p := w.takePending(); p.up != nil {
+			t.Errorf("a prune read again a table for a link still without carrier: %+v", p)
 		}
 	})
 }

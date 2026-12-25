@@ -2,6 +2,7 @@ package netlinkwatch
 
 import (
 	"maps"
+	"net/netip"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -53,50 +54,88 @@ func downLinks(r *netlink.Route) []int {
 		}
 		return []int{r.LinkIndex}
 	}
-	links := make([]int, 0, len(r.MultiPath))
 	for _, nh := range r.MultiPath {
 		if nh == nil || nh.Flags&nexthopDown == 0 {
 			return nil
 		}
+	}
+	links := make([]int, 0, len(r.MultiPath))
+	for _, nh := range r.MultiPath {
 		links = append(links, nh.LinkIndex)
 	}
 	return links
 }
 
-// heldBack returns the links of r, and true, when r is held back: every next
-// hop of r is down, and none of them goes through a link that lost carrier
-// less than a settle delay ago. A link that the last event said has carrier
-// is taken to lose it now, and has its tables pruned a settle delay later.
-func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, bool) {
+// holdState is what a route whose next hops are all down does to its
+// prefix (heldBack).
+type holdState int
+
+const (
+	// holdNone: a next hop is not down; the route is like any other.
+	holdNone holdState = iota
+	// holdWaiting: a link of the route lost carrier less than a settle
+	// delay ago; the route keeps its prefix if it is advertised, and adds
+	// none.
+	holdWaiting
+	// holdHeld: the route neither adds nor keeps its prefix.
+	holdHeld
+)
+
+// heldBack returns the links of r and what r does to its prefix: holdNone
+// when a next hop of r is not down, holdWaiting while one of its links lost
+// carrier less than a settle delay ago, and holdHeld otherwise. A link with
+// no event of a loss of carrier is taken to lose it when its marks are
+// first seen (marksSeen), and has its tables pruned, and those with a route
+// held back through it read with their adds, a settle delay later: the
+// event has not been handled yet, the marks were read before the kernel
+// cleared them, or the link lost carrier before the watcher started.
+func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, holdState) {
 	links := downLinks(r)
 	if links == nil {
-		return nil, false
+		return nil, holdNone
 	}
 	var fresh []int
-	held := true
+	state := holdHeld
 	w.pendingMu.Lock()
 	for _, l := range links {
-		if lost, ok := w.carrierLost[l]; ok {
-			held = held && time.Since(lost) >= w.settleDelay
-			continue
+		lost, ok := w.carrierLost[l]
+		if !ok {
+			lost, ok = w.marksSeen[l]
 		}
-		if _, up := w.carrierUpAt[l]; up && w.settleDelay > 0 {
-			if w.carrierLost == nil {
-				w.carrierLost = make(map[int]time.Time)
+		if !ok && w.settleDelay > 0 {
+			if w.marksSeen == nil {
+				w.marksSeen = make(map[int]time.Time)
 			}
-			w.carrierLost[l] = time.Now()
+			lost = time.Now()
+			w.marksSeen[l] = lost
 			fresh = append(fresh, l)
-			held = false
+		}
+		if time.Since(lost) < w.settleDelay {
+			state = holdWaiting
 		}
 	}
 	w.pendingMu.Unlock()
 	for _, l := range fresh {
 		w.pruneLater(l)
+		time.AfterFunc(w.settleDelay, func() { w.kickHeldThrough(l) })
 	}
-	if !held {
-		return nil, false
+	return links, state
+}
+
+// keepsPrefix reports whether a route in state keeps prefix of table:
+// one waiting does while prefix is advertised.
+func (w *RouteWatcher) keepsPrefix(table uint32, prefix netip.Prefix, state holdState) bool {
+	switch state {
+	case holdNone:
+		return true
+	case holdWaiting:
+		w.mu.RLock()
+		defer w.mu.RUnlock()
+		_, ok := w.added[table][prefix]
+		return ok
+	default:
+		return false
 	}
-	return links, true
 }
 
 // noteHeld records under the table's registration gen that table holds a
@@ -122,11 +161,13 @@ func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int, since uin
 
 // noteListedHeld records the links of the routes a listing of table under r
 // held back (held). A listing of both families read every route of the
-// table: one that adds forgets the links of table it found no held route
-// through, except those still without carrier, as a dump of a table that
-// changes can skip a route; one that does not (a prune or a recheck) has the table read
-// again with its adds instead, since carrier came back on such a link
-// without the watcher seeing it. Carrier coming back on a link of held
+// table. A noted link of table it found no held route through is kept while
+// the link is still without carrier: its route may be gone, or skipped by a
+// dump of a table that changes, and carrier coming back reads the table
+// once more either way. Another such link is forgotten by a listing that
+// adds; one that does not (a prune or a recheck) has the table read again
+// with its adds instead, since carrier came back on the link without the
+// watcher seeing it. Carrier coming back on a link of held
 // after the listing took since has the table read again too. The walk
 // covers only the links noted for table.
 func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]struct{}, since uint64) {
@@ -143,13 +184,14 @@ func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]str
 			if _, ok := held[l]; ok {
 				continue
 			}
+			if _, isDown := down[l]; isDown {
+				continue
+			}
 			if !adds {
 				readAgain = true
 				continue
 			}
-			if _, isDown := down[l]; !isDown {
-				w.held.remove(l, table)
-			}
+			w.held.remove(l, table)
 		}
 	}
 	for l := range held {
@@ -270,6 +312,7 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 	defer w.pendingMu.Unlock()
 	_, wasUp := w.carrierUpAt[ifindex]
 	delete(w.carrierUpAt, ifindex)
+	delete(w.marksSeen, ifindex)
 	if w.settleDelay <= 0 {
 		return
 	}
@@ -292,6 +335,7 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 func (w *RouteWatcher) kickCarrierUp(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
+	delete(w.marksSeen, ifindex)
 	w.carrierUpSeq++
 	if w.carrierUpAt == nil {
 		w.carrierUpAt = make(map[int]uint64)
@@ -326,7 +370,7 @@ func (w *RouteWatcher) kickHeldAll() {
 		}
 	}
 	w.carrierUpSeq++
-	w.carrierUpAll, w.carrierUpAt = w.carrierUpSeq, nil
+	w.carrierUpAll, w.carrierUpAt, w.marksSeen = w.carrierUpSeq, nil, nil
 	for l := range w.carrierLost {
 		if w.carrierUpAt == nil {
 			w.carrierUpAt = make(map[int]uint64)
@@ -362,6 +406,7 @@ func (w *RouteWatcher) forgetLink(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
 	delete(w.carrierUpAt, ifindex)
+	delete(w.marksSeen, ifindex)
 	w.pendingMu.Unlock()
 	w.mu.Lock()
 	w.held.dropLink(ifindex)

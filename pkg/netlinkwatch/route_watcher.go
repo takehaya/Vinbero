@@ -120,6 +120,10 @@ type RouteWatcher struct {
 	// value at that start. Guarded by pendingMu.
 	carrierUpSeq, carrierUpAll uint64
 	carrierUpAt                map[int]uint64
+	// marksSeen holds when routes through each link with no event of a loss
+	// of carrier were first found marked down (heldBack), until the link's
+	// next event. Guarded by pendingMu.
+	marksSeen map[int]time.Time
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -957,7 +961,7 @@ func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int, held map[
 		if !ok || !prefixMatchesFamily(p, r.family) {
 			return
 		}
-		if links, back := w.heldBack(route); back {
+		if links, state := w.heldBack(route); !w.keepsPrefix(table, p, state) {
 			for _, l := range links {
 				held[l] = struct{}{}
 			}
@@ -1138,7 +1142,7 @@ func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]str
 	}
 	if downLinks(r) != nil {
 		since := w.carrierSeq()
-		if links, back := w.heldBack(r); back {
+		if links, state := w.heldBack(r); !w.keepsPrefix(table, prefix, state) {
 			w.noteHeld(table, gen, links, since)
 			return false
 		}
