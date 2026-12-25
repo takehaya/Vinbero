@@ -112,3 +112,42 @@ func TestConfiguredIPv6AddrsLeavesKernelMadeOnes(t *testing.T) {
 		t.Fatalf("configuredIPv6Addrs = %+v, want only 2001:db8::1/64 with NODAD", out)
 	}
 }
+
+// A member port that the rollback of a failed VRF create gives back to no
+// master keeps its configured IPv6 address: the second member, itself a
+// VRF device, is refused by the kernel after the first one moved.
+func TestVrfMemberKeepsItsIPv6AddressesOnARollback(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root (netns)")
+	}
+	withTestNetns(t)
+	m := newTestManager(t)
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ce0"}}); err != nil {
+		t.Fatal(err)
+	}
+	ce0, err := netlink.LinkByName("ce0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(ce0); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := netlink.ParseAddr("2001:db8:1::1/64")
+	a.Flags = unix.IFA_F_NODAD
+	if err := netlink.AddrAdd(ce0, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "ce1"}, Table: 300}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateVrf("vrfx", 100, []string{"ce0", "ce1"}, nil, false); err == nil {
+		t.Fatal("CreateVrf succeeded with a VRF device as a member")
+	}
+	ce0, _ = netlink.LinkByName("ce0")
+	if ce0.Attrs().MasterIndex != 0 {
+		t.Fatalf("ce0 has master %d after the rollback, want none", ce0.Attrs().MasterIndex)
+	}
+	if got := linkAddrs(t, "ce0", netlink.FAMILY_V6); !hasAddr(got, "2001:db8:1::1/64") {
+		t.Fatalf("ce0 after the rollback: %v, want 2001:db8:1::1/64", got)
+	}
+}
