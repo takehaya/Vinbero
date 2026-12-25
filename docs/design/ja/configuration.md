@@ -117,7 +117,7 @@ client が送信を止めた接続は、次の時間で閉じます。`/health` 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
 | `level` | enum | `info` | `debug` / `info` / `warn` / `error` |
-| `format` | enum | `text` | `text` / `json` |
+| `format` | enum | `text` | `text` / `json`。どちらも level と logger 名を出す (JSON では `level` と `logger` の key)。JSON は `error` 以上で stack trace も出す (`stacktrace`)。text は 1 件 1 行で、stack trace は出さない。ほかの値は `text` として扱い、`level` によらず警告を出す |
 | `no_color` | bool | `false` | 色出力を無効化 (journal 等) |
 | `add_caller` | bool | `false` | caller file:line を付ける (debug 用) |
 

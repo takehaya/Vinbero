@@ -53,7 +53,7 @@ func startEVPNUSIDPeer(
 	t.Helper()
 	ctx := context.Background()
 
-	objs, err := bpf.ReadCollection(nil, nil)
+	objs, err := bpf.ReadCollection(map[string]any{"enable_stats": uint8(1)}, nil)
 	if err != nil {
 		t.Fatalf("load BPF collection (needs root): %v", err)
 	}
@@ -157,6 +157,22 @@ func buildVlanTaggedIPv4Frame(t *testing.T, vlanID uint16, srcMAC, dstMAC net.Ha
 	return buf.Bytes()
 }
 
+// statPackets returns the packets the data plane counted under name.
+func statPackets(t *testing.T, m *bpf.MapOperations, name string) uint64 {
+	t.Helper()
+	stats, err := m.ReadStats()
+	if err != nil {
+		t.Fatalf("ReadStats: %v", err)
+	}
+	for _, s := range stats {
+		if s.Name == name {
+			return s.Packets
+		}
+	}
+	t.Fatalf("no counter %s", name)
+	return 0
+}
+
 // TestE2E_EVPNUSID_RoundTripAndDataPlane exercises the full EVPN uSID pipeline
 // across F3216, F4816, and F3232 with two live in-process GoBGP sessions and
 // two live BPF collections:
@@ -170,7 +186,8 @@ func buildVlanTaggedIPv4Frame(t *testing.T, vlanID uint16, srcMAC, dstMAC net.Ha
 //     bd_peer_reverse_map on PE2's masked locator source, and learns the remote
 //     inner source MAC.
 //  5. BPF_PROG_TEST_RUN on PE1 verifies End.DT2M (no SRH) split-horizon drops
-//     BUM from a shared-ESI peer and forwards BUM from an unattached ESI.
+//     BUM from a shared-ESI peer and lets BUM from an unattached ESI reach the
+//     flood.
 func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 	ctx := context.Background()
 
@@ -443,16 +460,20 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 			binary.BigEndian.PutUint16(bumEncap[ethHeaderLen+4:ethHeaderLen+6], uint16(len(bumFrame)))
 			copy(bumEncap[ethHeaderLen+ipv6HeaderLen:], bumFrame)
 
-			// Before local ES attachment: End.DT2M decapsulates and forwards (XDP_PASS, bridgeIfindex=0).
-			bumPassOpts := ebpf.RunOptions{Data: bumEncap, DataOut: make([]byte, 1500), Repeat: 1}
-			bumPassRet, err := pe1.objs.VinberoMain.Run(&bumPassOpts)
+			// Before local ES attachment: End.DT2M decapsulates and floods. The BD has
+			// neither a bridge nor a port map here, so the flood itself drops the frame
+			// (L2_NO_FLOOD_DROP), not the split-horizon filter in front of it.
+			bumFloodOpts := ebpf.RunOptions{Data: bumEncap, DataOut: make([]byte, 1500), Repeat: 1}
+			bumFloodRet, err := pe1.objs.VinberoMain.Run(&bumFloodOpts)
 			if err != nil {
-				t.Fatalf("PE1 End.DT2M forward BPF_PROG_TEST_RUN: %v", err)
+				t.Fatalf("PE1 End.DT2M flood BPF_PROG_TEST_RUN: %v", err)
 			}
-			if bumPassRet != bpf.XDP_PASS {
-				t.Fatalf("PE1 End.DT2M (single-homed) action = %d, want XDP_PASS", bumPassRet)
+			flooded, filtered := statPackets(t, pe1.mapOps, "L2_NO_FLOOD_DROP"), statPackets(t, pe1.mapOps, "SPLIT_HORIZON_RX")
+			if bumFloodRet != bpf.XDP_DROP || flooded != 1 || filtered != 0 {
+				t.Fatalf("PE1 End.DT2M (single-homed) action = %d, flooded %d, split-horizon %d; want XDP_DROP at the flood (1, 0)",
+					bumFloodRet, flooded, filtered)
 			}
-			if !bytes.Equal(bumPassOpts.DataOut, bumFrame) {
+			if !bytes.Equal(bumFloodOpts.DataOut, bumFrame) {
 				t.Errorf("PE1 End.DT2M decapsulated BUM frame does not match original")
 			}
 
@@ -481,8 +502,10 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PE1 End.DT2M split-horizon BPF_PROG_TEST_RUN: %v", err)
 			}
-			if bumDropRet != bpf.XDP_DROP {
-				t.Errorf("PE1 End.DT2M split-horizon action = %d, want XDP_DROP", bumDropRet)
+			flooded, filtered = statPackets(t, pe1.mapOps, "L2_NO_FLOOD_DROP"), statPackets(t, pe1.mapOps, "SPLIT_HORIZON_RX")
+			if bumDropRet != bpf.XDP_DROP || flooded != 1 || filtered != 1 {
+				t.Errorf("PE1 End.DT2M split-horizon action = %d, flooded %d, split-horizon %d; want XDP_DROP before the flood (1, 1)",
+					bumDropRet, flooded, filtered)
 			}
 		})
 	}

@@ -57,7 +57,7 @@ The forwarding tables are divided along the following axes. The axis a table bel
 
 ## Forwarding after decap
 
-After decap, Vinbero looks up the destination of the inner packet with `bpf_fib_lookup`. If the aux has a VRF, the lookup is done on the VRF device (in the VRF's table); otherwise it is done on the ingress interface. Every behavior that decapsulates and then looks up the FIB, such as End.DT4/DT6/DT46, End.DX4/DX6 and the USD flavor, handles the result as in the table below. Only the FIB mode of the service proxy is handled differently, as described later.
+After decap, Vinbero looks up the destination of the inner packet with `bpf_fib_lookup`. If the aux has a VRF, the lookup is done on the VRF device (in the VRF's table); otherwise it is done on the ingress interface. Every behavior that decapsulates and then looks up the FIB, such as End.DT4/DT6/DT46, End.DX4/DX6 without a nexthop and the USD flavor, handles the result as in the table below. Only the FIB mode of the service proxy is handled differently, as described later.
 
 | Lookup result | Looked up on the ingress interface | Looked up on the VRF device |
 |---|---|---|
@@ -95,7 +95,7 @@ The lookup after decap is not given the packet length, so neither the XDP redire
 
 ## Forwarding to an adjacency
 
-uA, End.X(REP) and the End.X-family USD (the USD flavor of End.X, uA and End.X(REP)) send packets to the nexthop (adjacency) set in the SID's aux. Vinbero looks up the nexthop address on the ingress interface with `bpf_fib_lookup` and handles the result as follows.
+uA, End.X(REP), the End.X-family USD (the USD flavor of End.X, uA and End.X(REP)), and End.DX4 and End.DX6 with a nexthop send packets to the nexthop (adjacency) set in the SID's aux. Vinbero looks up the nexthop address on the ingress interface with `bpf_fib_lookup` (End.DX4's IPv4 nexthop with the inner IPv4 source, the others with the inner IPv6 source, if any) and handles the result as follows.
 
 | Lookup result | Handling |
 |---|---|
@@ -107,13 +107,15 @@ Handing a packet with an unresolved neighbour to the kernel with XDP_PASS would 
 
 A packet handed to tc has had the same processing as a redirected one. uA and End.X(REP) advance the DA and decrement the hop limit by 1, and USD decapsulates and decrements the hop limit of the inner packet (the TTL for IPv4) by 1. `bpf_redirect_neigh` does not go through the kernel's forwarding path, so the hop limit is not decremented further.
 
+A link-local nexthop (`fe80::/10`) cannot be looked up with `bpf_fib_lookup`: the kernel always answers `BPF_FIB_LKUP_RET_NOT_FWDED` for a link-local destination. A link-local nexthop therefore names its egress interface, with a zone as in `nexthop: "fe80::1%eth0"` or with its ifindex in `oif` (when both are given they name the same interface). The interface must exist at create time, and its ifindex is kept in the aux next to the nexthop. Packets to such an adjacency, whether from End.X, uA, End.X(REP), the USD flavor of any of them or End.DX6, are not looked up: each is handed to tc with that interface and nexthop. `bpf_redirect_neigh` resolves the neighbour and sends it, so it reaches the same adjacency as a Linux seg6local End.X with `nh6 fe80::1 oif eth0`. Every packet gets a kernel skb and goes through tc, a heavier path than the XDP redirect. If the interface is removed later, tc cannot send the packet and drops it. A driver that gives XDP no room for metadata drops every such packet (`ADJ_META_FAIL`), not only the first ones as for an unresolved neighbour. A nexthop the lookup never answers, a link-local one without an interface or a multicast or loopback one, is accepted with a warning in the log, as before. End.X, and a uA that is the last uSID of its container and so runs End.X, send its packets along the DA's route with the classic End.X handling in the next paragraph; a uA that shifts, End.X(REP) and the USD flavor drop them. End.DX4 and End.DX6 do not keep such a nexthop and look the inner packet up on the ingress interface. An `oif` given with a global nexthop is not used, as before.
+
 Classic End.X (End.X that advances the SRH segment and sends to the adjacency) is handled differently. A packet whose nexthop cannot be looked up, including when the neighbour is unresolved, gets its hop limit restored and is handed to the kernel. Only blackhole, unreachable and prohibit routes are dropped. The kernel looks up the route by the DA (the next segment), so if the DA has a route the packet arrives along the DA's route instead of through the adjacency, and if not, an ICMPv6 unreachable is returned. The adjacency's neighbour is not resolved. Linux seg6local End.X either sends to the adjacency or drops, so this is a known limitation where Vinbero differs from Linux. The behavior is kept so as not to break traffic that arrives along the DA's route.
 
-`vinbero stats show` (with `enable_stats: true`) gains the following counters. Packets of classic End.X are not counted.
+`vinbero stats show` (with `enable_stats: true`) gains the following counters. Of classic End.X, only the packets sent to a link-local adjacency are counted.
 
 | Counter | Meaning |
 |---|---|
-| `ADJ_HANDED` | The adjacency's neighbour was unresolved; handed to tc with the lookup answer attached |
+| `ADJ_HANDED` | The adjacency's neighbour was unresolved; handed to tc with the lookup answer attached. A link-local adjacency hands over every packet, with its egress interface and nexthop |
 | `ADJ_DROP` | The adjacency could not be looked up for a reason other than an unresolved neighbour; dropped |
 | `ADJ_META_FAIL` | The adjacency's neighbour was unresolved, but the driver did not allow writing metadata; dropped |
 | `ADJ_TC_NEIGH` | tc read the adjacency answer and handed the packet to `bpf_redirect_neigh` (an skb merged by GRO counts as one) |

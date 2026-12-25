@@ -186,8 +186,8 @@ func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 // receive buffer overflow) is subscribed again (netlinksub), and the FDB is
 // replayed again, so a MAC learned or moved in between still arrives. A MAC
 // the bridge removed in between stays in fdb_map until an aging pass removes
-// it (fdb_aging_seconds, or the local aging that runs for xdp-mode BDs and
-// MAC sinks).
+// it (fdb_aging_seconds, or the local aging that runs for xdp-mode BDs,
+// tc-mode bridges, MAC sinks and a LocalMACClaimer).
 func (w *FDBWatcher) Start(ctx context.Context) error {
 	if w.subSt == nil {
 		w.subSt = netlinksub.New(w.logger, "FDB")
@@ -699,11 +699,13 @@ func (w *FDBWatcher) recountLearnCaps(before map[uint16]bool) map[uint16]bool {
 }
 
 // ageLocal runs one pass of the above. It does nothing when no BD runs in xdp
-// mode, nobody consumes local MACs and no route applier waits on local MACs
-// going away (LocalMACClaimer).
+// mode, no bridge of a tc-mode BD is registered, nobody consumes local MACs
+// and no route applier waits on local MACs going away (LocalMACClaimer). A
+// tc-mode BD alone keeps it going: a MAC whose bridge entry expired while XDP
+// still saw it is left to this pass (handleNeighUpdate), with or without BGP.
 func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 	w.mu.RLock()
-	idle := w.xdpLearned == nil && len(w.macSinks) == 0 && w.claimer == nil
+	idle := w.xdpLearned == nil && len(w.allowed) == 0 && len(w.macSinks) == 0 && w.claimer == nil
 	w.mu.RUnlock()
 	if idle {
 		return

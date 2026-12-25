@@ -24,7 +24,7 @@ import (
 
 func newLimitTestServer(t *testing.T, cfg *config.Config) *httptest.Server {
 	t.Helper()
-	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
 	s.Setup()
 	ts := httptest.NewServer(s.Mux())
 	t.Cleanup(ts.Close)

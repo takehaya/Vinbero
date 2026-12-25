@@ -353,8 +353,10 @@ type BpfSidAuxEntry struct {
 	Nexthop struct {
 		_       structs.HostLayout
 		Nexthop [16]uint8
+		Pad     [24]uint8
+		Oif     uint32
 	}
-	_ [240]byte
+	_ [212]byte
 }
 
 type BpfSidFunctionEntry struct {

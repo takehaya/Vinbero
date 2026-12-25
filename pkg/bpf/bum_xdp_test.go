@@ -151,7 +151,7 @@ func TestXDPBumTCFallbackMode(t *testing.T) {
 		t.Errorf("BUM_XDP_FLOOD = %d, want 0", n)
 	}
 
-	// After decap: the bridge path (here: no bridge, so XDP_PASS).
+	// After decap: the bridge path (here: no bridge, so dropped).
 	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2M, bumTestBD)
 	installDevmap(t, h.objs.BumLocalMap)
 	enc, err := buildL2EncapsulatedPacket(
@@ -162,8 +162,11 @@ func TestXDPBumTCFallbackMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ret, _ := h.run(enc); ret != XDP_PASS {
-		t.Fatalf("after decap: action = %d, want XDP_PASS", ret)
+	if ret, _ := h.run(enc); ret != XDP_DROP {
+		t.Fatalf("after decap: action = %d, want XDP_DROP", ret)
+	}
+	if n := statCount(t, h.mapOps, "L2_NO_FLOOD_DROP"); n != 1 {
+		t.Errorf("L2_NO_FLOOD_DROP = %d, want 1", n)
 	}
 	if n := statCount(t, h.mapOps, "BUM_XDP_FALLBACK"); n != 1 {
 		t.Errorf("BUM_XDP_FALLBACK = %d, want 1", n)
@@ -270,9 +273,12 @@ func TestXDPBumFloodFromTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// No devmap: the bridge path (here: no bridge, so XDP_PASS).
-	if ret, _ := h.run(pkt); ret != XDP_PASS {
-		t.Fatalf("without a devmap: action = %d, want XDP_PASS", ret)
+	// No devmap: the bridge path (here: no bridge, so dropped).
+	if ret, _ := h.run(pkt); ret != XDP_DROP {
+		t.Fatalf("without a devmap: action = %d, want XDP_DROP", ret)
+	}
+	if n := statCount(t, h.mapOps, "L2_NO_FLOOD_DROP"); n != 1 {
+		t.Errorf("L2_NO_FLOOD_DROP = %d, want 1", n)
 	}
 	if n := statCount(t, h.mapOps, "BUM_XDP_FALLBACK"); n != 1 {
 		t.Errorf("BUM_XDP_FALLBACK = %d, want 1", n)

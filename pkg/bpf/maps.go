@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/sidhold"
 )
@@ -206,6 +207,13 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// staticFdbOifs holds at least every oif a local static FDB entry of
+	// the RPC names, and those of unowned entries the last walk saw
+	// (fdb_static_oif.go); nil until DeleteStaticFdbWhere has walked the
+	// FDB. staticFdbNotes counts the
+	// entries noted in it since. Guarded by controlLifecycle.
+	staticFdbOifs  map[uint32]struct{}
+	staticFdbNotes uint64
 
 	// sidLifecycle serializes the read-modify-write sequences that bind a
 	// SID entry to its aux index: the owner check, the exact-entry read,
@@ -279,8 +287,9 @@ type MapOperations struct {
 	// DeleteBdPeer's reverse-map scan interleaved with a concurrent
 	// CreateBdPeer could delete the new peer's forward entry while leaving
 	// its reverse entry dangling. Probe+create atomicity comes from
-	// CreateBdPeerAtFreeIndex, which every writer (the server RPC path and
-	// the BGP applier alike) uses for new slots, so index allocation never
+	// CreateBdPeerAtFreeIndexOwned, which every writer (the server RPC path
+	// through CreateOperatorBdPeer, the BGP applier and the plugins) uses
+	// for new slots, so index allocation never
 	// races across writers even though they share the index ranges; bare
 	// FindFreeBdPeerIndex answers are stale by the time the lock is
 	// dropped and must not feed a separate create.
@@ -1013,6 +1022,37 @@ func NewSidAuxNexthop(nexthop [IPv6AddrLen]uint8) *SidAuxEntry {
 	return entry
 }
 
+// SidAuxAdjOifOffset is where an End.X-family aux (End.X, uA, End.X(REP))
+// keeps the egress ifindex of a link-local nexthop, in the nexthop view and
+// the usid view alike (SID_AUX_ADJ_OIF_OFF in src/core/xdp_prog.h).
+const SidAuxAdjOifOffset = 40
+
+// SidAuxSetAdjacencyOif records in the aux entry of End.X, uA, End.X(REP) or End.DX6
+// the egress device of its link-local nexthop; 0 leaves the nexthop to the
+// FIB. The data plane hands every packet for such an adjacency to tc.
+func SidAuxSetAdjacencyOif(entry *SidAuxEntry, oif uint32) *SidAuxEntry {
+	entry.Nexthop.Oif = oif
+	return entry
+}
+
+// SidAuxAdjacencyOif reads back what SidAuxSetAdjacencyOif recorded.
+func SidAuxAdjacencyOif(entry *SidAuxEntry) uint32 {
+	return entry.Nexthop.Oif
+}
+
+// NewSidAuxDx4Nexthop creates an aux entry for End.DX4 with its IPv4
+// nexthop in the first 4 bytes of the nexthop variant.
+func NewSidAuxDx4Nexthop(nexthop [IPv4AddrLen]uint8) *SidAuxEntry {
+	entry := &SidAuxEntry{}
+	copy(entry.Nexthop.Nexthop[:IPv4AddrLen], nexthop[:])
+	return entry
+}
+
+// SidAuxDx4NexthopData reads back what NewSidAuxDx4Nexthop wrote.
+func SidAuxDx4NexthopData(entry *SidAuxEntry) [IPv4AddrLen]uint8 {
+	return [IPv4AddrLen]uint8(entry.Nexthop.Nexthop[:IPv4AddrLen])
+}
+
 // NewSidAuxL2 creates an aux entry for End.DT2
 func NewSidAuxL2(bdID uint16, bridgeIfindex uint32) *SidAuxEntry {
 	entry := &SidAuxEntry{}
@@ -1274,7 +1314,16 @@ func SidAuxB6PolicyData(entry *SidAuxEntry) *HeadendEntry {
 // re-bind by the SAME owning SID (idempotent re-apply / CACHE update) is
 // allowed and replaces the entry, returning the previous value so the
 // caller can restore it if a later step of its transaction fails. A bind
-// attempt by a different SID is a conflict.
+// attempt by a different SID is a conflict while that SID is a proxy on
+// this circuit. A binding whose SID is not (a crash between the bind and
+// the SID write, or an unbind that failed) belongs to nobody and is taken
+// over the same way. The callers serialize binds (SidFunctionServer.mu),
+// so the owner cannot appear between the check and the update.
+//
+// An End.AD cache row learned on the circuit is dropped whenever the
+// binding changes (another SID, behavior or inner type): its outer header
+// was learned for the old binding. An identical re-apply keeps it, because
+// End.AD drops return packets while the row is missing.
 func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entry *ServiceIngressEntry) (*ServiceIngressEntry, error) {
 	defer m.encapWrote(serviceIngressDst(entry)...)
 	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
@@ -1292,12 +1341,68 @@ func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entr
 		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
 	}
 	if existing.Sid != entry.Sid {
-		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		owned, err := m.proxySIDOwnsCircuit(existing.Sid, key)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		}
 	}
 	if err := m.objs.ServiceIngressMap.Update(&key, entry, ebpf.UpdateAny); err != nil {
 		return nil, fmt.Errorf("failed to update service ingress entry: %w", err)
 	}
+	if ServiceIngressChanged(&existing, entry) {
+		_ = m.objs.AdCacheMap.Delete(&key)
+	}
 	return &existing, nil
+}
+
+// ServiceIngressChanged reports whether next binds a circuit differently
+// from prev in a way that makes an End.AD cache row learned for prev stale:
+// another SID, behavior or inner type.
+func ServiceIngressChanged(prev, next *ServiceIngressEntry) bool {
+	return prev.Sid != next.Sid || prev.Behavior != next.Behavior || prev.InnerTypeMask != next.InnerTypeMask
+}
+
+// DeleteAdCache drops the End.AD cache row of the circuit {ifindex, vlan};
+// a missing row is no error.
+func (m *MapOperations) DeleteAdCache(ifindex uint32, vlanID uint16) error {
+	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
+	return deleteMapKey(m.objs.AdCacheMap, &key)
+}
+
+// proxySIDOwnsCircuit reports whether the SID sid is a proxy SID (End.AS,
+// End.AD, End.AM) whose return circuit is key. Proxy SIDs are /128, so the
+// longest match of sid/128 is the SID's own entry when it exists.
+func (m *MapOperations) proxySIDOwnsCircuit(sid [16]byte, key ServiceIngressKey) (bool, error) {
+	lpm := LpmKeyV6{Prefixlen: 128, Addr: sid}
+	var fn SidFunctionEntry
+	if err := m.objs.SidFunctionMap.Lookup(&lpm, &fn); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	if fn == heldSidEntry || fn.AuxIndex == 0 {
+		return false, nil
+	}
+	switch vinberov1.Srv6LocalAction(fn.Action) {
+	case vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
+	default:
+		return false, nil
+	}
+	var aux SidAuxEntry
+	if err := m.objs.SidAuxMap.Lookup(uint32(fn.AuxIndex), &aux); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the aux of the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	svc := SidAuxServiceData(&aux)
+	return svc.IfaceIn == key.Ifindex && svc.VlanIn == key.VlanId, nil
 }
 
 // RestoreServiceIngress puts back a previously captured binding (rollback
@@ -2161,7 +2266,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 49
+const StatsMax = 52
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2179,6 +2284,7 @@ var StatsCounterName = [StatsMax]string{
 	"SERVICE_PROXY_DROP", "L2_HAIRPIN_DROP",
 	"REDIRECT_TC_HANDED", "REDIRECT_TC_META_FAIL", "REDIRECT_TC_TX",
 	"ES_FLOOD_HANDED", "ES_FLOOD_META_FAIL", "ES_FLOOD_TC_TX",
+	"SLOT_EMPTY_DROP", "SEGMENTS_LEFT_DROP", "L2_NO_FLOOD_DROP",
 }
 
 type AggregatedStats struct {
@@ -3986,6 +4092,12 @@ func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
 }
 
 func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() error, error) {
+	return m.drainBdPeerReverseExceptLocked(bdID, index, nil)
+}
+
+// drainBdPeerReverseExceptLocked is drainBdPeerReverseLocked that leaves the
+// entry of the source keep in place (nil: none).
+func (m *MapOperations) drainBdPeerReverseExceptLocked(bdID, index uint16, keep *[IPv6AddrLen]byte) (func() error, error) {
 	type drained struct {
 		key BdPeerReverseKey
 		val BdPeerReverseVal
@@ -4009,7 +4121,7 @@ func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() err
 	var rVal BdPeerReverseVal
 	iter := m.objs.BdPeerReverseMap.Iterate()
 	for iter.Next(&rKey, &rVal) {
-		if rKey.BdId == bdID && rVal.Index == index {
+		if rKey.BdId == bdID && rVal.Index == index && (keep == nil || rKey.SrcAddr != *keep) {
 			matching = append(matching, drained{key: rKey, val: rVal})
 		}
 	}
@@ -5079,30 +5191,6 @@ func (m *MapOperations) resolvePluginMap(mapType string) (*ebpf.Map, uint32, uin
 	}
 }
 
-// BdPeerEsiKey identifies a (BD, src_addr) pair for the caller-side
-// ESI lookup table returned by ListBdPeerEsi.
-type BdPeerEsiKey struct {
-	BdId    uint16
-	SrcAddr [IPv6AddrLen]uint8
-}
-
-// ListBdPeerEsi returns a per-peer ESI table built from bd_peer_reverse_map.
-func (m *MapOperations) ListBdPeerEsi() (map[BdPeerEsiKey][ESILen]byte, error) {
-	result := make(map[BdPeerEsiKey][ESILen]byte)
-	var key BdPeerReverseKey
-	var val BdPeerReverseVal
-	iter := m.objs.BdPeerReverseMap.Iterate()
-	for iter.Next(&key, &val) {
-		k := BdPeerEsiKey{BdId: key.BdId}
-		copy(k.SrcAddr[:], key.SrcAddr[:])
-		result[k] = val.Esi
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate bd_peer_reverse_map: %w", err)
-	}
-	return result, nil
-}
-
 // ===== Ethernet Segment (ESI) Map Operations =====
 
 // EsiConfig is the user-facing description of an Ethernet Segment. NewEsiEntry
@@ -5238,6 +5326,9 @@ func (m *MapOperations) GetEsi(esi [ESILen]byte) (*EsiEntry, error) {
 
 // SetEsiDfPe replaces the df_pe_src_addr of an existing ES. Pass an all-zero
 // dfAddr to clear the DF. Returns ErrKeyNotExist if the ESI isn't registered.
+// It reads the entry and writes it back: callers that race a create or
+// delete of the segment serialize with it (vinbero.EthernetSegments' lock).
+// The write only updates, so a delete in between is not undone.
 func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (*EsiEntry, error) {
 	entry, err := m.GetEsi(esi)
 	if err != nil {
@@ -5245,7 +5336,7 @@ func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (
 	}
 	entry.DfPeSrcAddr = dfAddr
 	key := &EsiKey{Esi: esi}
-	if err := m.objs.EsiMap.Put(key, entry); err != nil {
+	if err := m.objs.EsiMap.Update(key, entry, ebpf.UpdateExist); err != nil {
 		return nil, fmt.Errorf("failed to update esi entry: %w", err)
 	}
 	return entry, nil
