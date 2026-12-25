@@ -28,8 +28,9 @@ WORKFLOWS = ROOT / ".github/workflows"
 # A path to a file that is executed or read as a program: shell, Python, the
 # shard weights.
 _FILE_TOKEN = re.compile(r"[\w.-]+(?:/[\w.-]+)*\.(?:sh|py|json)\b")
-_UNITTEST_MODULE = re.compile(r"-m unittest ((?:[\w]+\.)+[\w]+)")
-_MAKE_CALL = re.compile(r"(?<![\w$(-])make((?:[ \t]+[-\w.=/$]+)*)")
+_UNITTEST_MODULE = re.compile(r"-m unittest(?:[ \t]+-\S+)*[ \t]+((?:\w+\.)+\w+)")
+# make where a command starts: a line, or after ; & | ( then do.
+_MAKE_CALL = re.compile(r"(?m)(?:^|[;&|(]|\bthen|\bdo)[ \t]*make((?:[ \t]+[-\w.=/$\"]+)*)")
 # A comment at the start of a line or after white space.
 _COMMENT = re.compile(r"(?m)(?:^|(?<=\s))#.*$")
 _GO_PACKAGE = re.compile(r"(?<![\w/.-])\./((?:pkg|cmd|sdk)/[\w/.-]*?)/?(?:\.\.\.)?(?=[\s'\"]|$)")
@@ -66,6 +67,8 @@ def path_filters(workflow: dict) -> dict[str, list[str]]:
     """The paths: lists of the push and pull_request triggers that have one."""
     # YAML 1.1 reads the bare key "on" as True.
     triggers = workflow.get("on", workflow.get(True)) or {}
+    if not isinstance(triggers, dict):
+        return {}  # on: push or on: [push, pull_request] filters nothing
     return {event: spec["paths"] for event, spec in triggers.items()
             if isinstance(spec, dict) and "paths" in spec}
 
@@ -239,7 +242,9 @@ class TestFiltersCoverWhatRuns(unittest.TestCase):
 
     def test_coverage_follows_make_targets_into_scripts(self):
         cov = Coverage()
-        cov.scan("run: make install-build-tools sdk-archive-verify", ROOT)
+        cov.scan("make install-build-tools sdk-archive-verify", ROOT)
+        self.assertEqual(_UNITTEST_MODULE.findall("python3 -m unittest -v scripts.tests.x"), ["scripts.tests.x"])
+        self.assertEqual(_MAKE_CALL.findall('echo "make sure"\nset -e; make build'), [" build"])
         for f in ("Makefile", "scripts/stage_sdk.sh", "scripts/sdk_archive_verify.sh",
                   "scripts/sdk_docs_verify.py", "scripts/install_build_tools.sh",
                   "scripts/libs/install_utils.sh"):
@@ -266,7 +271,8 @@ class TestUnitJobBuildsTheObjectsItsTestsRead(unittest.TestCase):
     def test_unit_job_builds_every_example_object_its_packages_read(self):
         workflow = load("test.yaml")
         built = set(re.findall(r"make -C sdk/examples/([\w-]+)",
-                               "\n".join(s.get("run", "") for s in workflow["jobs"]["unit-test"]["steps"])))
+                               _COMMENT.sub("", "\n".join(s.get("run", "")
+                                                           for s in workflow["jobs"]["unit-test"]["steps"]))))
         # The packages the other jobs of test.yaml run.
         elsewhere = ("pkg/cplane/", "sdk/go/cplaneharness/")
         read: dict[str, str] = {}

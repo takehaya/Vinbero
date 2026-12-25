@@ -10,7 +10,7 @@ TARBALL="${1:?usage: sdk_archive_verify.sh <tarball> <example dir>...}"
 shift
 [ $# -gt 0 ] || { echo "usage: sdk_archive_verify.sh <tarball> <example dir>..." >&2; exit 2; }
 EXAMPLES=()
-for d in "$@"; do EXAMPLES+=("$(cd "$d" && pwd)"); done
+for d in "$@"; do EXAMPLES+=("$(CDPATH='' cd -- "$d" && pwd)"); done
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

@@ -22,9 +22,9 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push to a pull request cancels its older run. The runs of a
-  # branch that deploy (main, and manual runs) share one group and are never
-  # cancelled while they run: they start in the order they were queued, and
+  # A newer push to a pull request cancels its older run. The runs of main
+  # (pushes and manual runs; the environment deploys main only) share one
+  # group and are never cancelled while they run: they start in the order they were queued, and
   # a newer one replaces the one still waiting, so the last deploy is of the
   # newest main. A group per run would let the deploys go in the order
   # their builds finish, and an older main could replace the newest.
