@@ -22,10 +22,32 @@ type Controller struct {
 	wantLocal  bool
 	canHeadend bool
 	canAdv     bool
+
+	// A declaration that failed stays owed and is declared again at the
+	// next Update or Tick, until the host applies it. The local SID is
+	// declared again until its allocation event arrives: a declaration
+	// refused after configure, or an event the host could not queue, is
+	// otherwise never repeated.
+	localOwed   bool
+	advOwed     bool
+	headendOwed bool
+	failing     declKind
 }
+
+// declKind names one kind of declaration, to say its failure once.
+type declKind uint8
+
+const (
+	declLocalSID declKind = 1 << iota
+	declAdvertise
+	declHeadend
+)
 
 // New validates data against grants, declares the local parameterized SID when
 // configured for origination, and returns a ready Controller.
+//
+// A declaration that fails later is retried from Tick, so register the plugin
+// with a tick interval.
 //
 // A kind the registration grants but the configuration does not use is
 // declared empty, advertisements before the local SID they name: an earlier
@@ -47,6 +69,7 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		log:        log,
 		view:       cplane.NewOpaqueRouteView(),
 		wantLocal:  wantLocal,
+		localOwed:  wantLocal,
 		canAdv:     wantLocal && hasCap(grants, cplane.CapabilityAdvertise),
 		canHeadend: hasCap(grants, cplane.CapabilityHeadend) && len(cfg.receive) > 0,
 	}
@@ -56,12 +79,7 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		}
 	}
 	if c.wantLocal {
-		if err := c.client.ApplyLocalSIDs([]cplane.LocalSID{{
-			Name:        cfg.LocalSIDName,
-			Locator:     cfg.Locator,
-			Slot:        cfg.EndpointSlot,
-			ArgumentLen: cfg.ArgumentLen,
-		}}); err != nil {
+		if err := c.client.ApplyLocalSIDs(c.localSIDs()); err != nil {
 			return nil, fmt.Errorf("opaquecontroller: declare local sid: %w", err)
 		}
 	} else if hasCap(grants, cplane.CapabilityLocalSID) {
@@ -70,6 +88,15 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		}
 	}
 	return c, nil
+}
+
+func (c *Controller) localSIDs() []cplane.LocalSID {
+	return []cplane.LocalSID{{
+		Name:        c.cfg.LocalSIDName,
+		Locator:     c.cfg.Locator,
+		Slot:        c.cfg.EndpointSlot,
+		ArgumentLen: c.cfg.ArgumentLen,
+	}}
 }
 
 // ignoreRefused drops ErrBeginRefused from clearing a kind: the host refuses
@@ -85,29 +112,67 @@ func ignoreRefused(err error) error {
 // Update ingests a host EventBatch and reconciles advertisements and headend
 // entries.
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
-	sidUpdated := false
 	for _, ev := range events {
-		if ev.Kind == cplane.EventLocalSID && ev.LocalSID.Name == c.cfg.LocalSIDName {
-			if c.localSID != ev.LocalSID.SID {
-				c.localSID = ev.LocalSID.SID
-				sidUpdated = true
-			}
+		if ev.Kind != cplane.EventLocalSID || ev.LocalSID.Name != c.cfg.LocalSIDName {
+			continue
+		}
+		if ev.LocalSID.SID != "" {
+			c.localOwed = false
+		}
+		if c.localSID != ev.LocalSID.SID {
+			c.localSID = ev.LocalSID.SID
+			c.advOwed = c.canAdv
 		}
 	}
-	if sidUpdated && c.canAdv {
-		c.reconcileAdvertise()
+	if c.view.Apply(events) && c.canHeadend {
+		c.headendOwed = true
 	}
-	if c.view.Apply(events) && c.view.Replayed() && c.canHeadend {
-		c.reconcileHeadend()
-	}
+	c.declareOwed()
 	return nil
 }
 
-// Tick satisfies the guest.Handlers Tick signature.
-func (c *Controller) Tick(_ int64) {}
+// Tick declares again what the host has not applied yet.
+func (c *Controller) Tick(_ int64) {
+	if c.localOwed {
+		c.declareLocalSID()
+	}
+	c.declareOwed()
+}
+
+func (c *Controller) declareOwed() {
+	if c.advOwed {
+		c.reconcileAdvertise()
+	}
+	// Headends wait for the BGP replay to end, whatever is owed.
+	if c.headendOwed && c.view.Replayed() {
+		c.reconcileHeadend()
+	}
+}
+
+func (c *Controller) declareLocalSID() {
+	if err := c.client.ApplyLocalSIDs(c.localSIDs()); err != nil {
+		c.failed(declLocalSID, "opaquecontroller local sid: "+err.Error())
+		return
+	}
+	c.applied(declLocalSID)
+}
+
+// failed logs a failed declaration, at warning level the first time since
+// the kind last applied and at debug level while it keeps being retried.
+func (c *Controller) failed(kind declKind, msg string) {
+	level := cplane.LogWarn
+	if c.failing&kind != 0 {
+		level = cplane.LogDebug
+	}
+	c.failing |= kind
+	c.log(level, msg)
+}
+
+func (c *Controller) applied(kind declKind) { c.failing &^= kind }
 
 func (c *Controller) reconcileAdvertise() {
 	if c.localSID == "" {
+		c.advOwed = false
 		return
 	}
 	routes := make([]cplane.AdvertisedRoute, 0, len(c.cfg.Sessions))
@@ -118,7 +183,9 @@ func (c *Controller) reconcileAdvertise() {
 			SessionArg: sess.SessionArg,
 		})
 		if err != nil {
+			// parseConfig accepted only IPv4 prefixes, so a retry would fail the same way.
 			c.log(cplane.LogError, err.Error())
+			c.advOwed = false
 			return
 		}
 		routes = append(routes, cplane.AdvertisedRoute{
@@ -131,8 +198,11 @@ func (c *Controller) reconcileAdvertise() {
 		})
 	}
 	if err := c.client.ApplyAdvertise(routes); err != nil {
-		c.log(cplane.LogWarn, "opaquecontroller advertise: "+err.Error())
+		c.failed(declAdvertise, "opaquecontroller advertise: "+err.Error())
+		return
 	}
+	c.advOwed = false
+	c.applied(declAdvertise)
 }
 
 func (c *Controller) reconcileHeadend() {
@@ -160,8 +230,11 @@ func (c *Controller) reconcileHeadend() {
 		entries = append(entries, byPrefix[k])
 	}
 	if err := c.client.ApplyHeadendV4(entries); err != nil {
-		c.log(cplane.LogWarn, "opaquecontroller headend_v4: "+err.Error())
+		c.failed(declHeadend, "opaquecontroller headend_v4: "+err.Error())
+		return
 	}
+	c.headendOwed = false
+	c.applied(declHeadend)
 }
 
 func (c *Controller) buildHeadendEntry(r cplane.Route) (cplane.HeadendEntry, bool) {

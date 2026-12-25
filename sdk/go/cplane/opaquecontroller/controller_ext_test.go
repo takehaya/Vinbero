@@ -20,11 +20,15 @@ import (
 type recordingHost struct {
 	features uint64
 	decls    []declaration
+	// fail is how many more commits of each kind the host refuses, as it
+	// does a set naming a VRF with no BGP binding yet.
+	fail map[cplane.Kind]int
 }
 
 type declaration struct {
-	kind cplane.Kind
-	data []byte
+	kind    cplane.Kind
+	data    []byte
+	refused bool
 }
 
 func (h *recordingHost) Begin(kind cplane.Kind) uint64 {
@@ -36,7 +40,15 @@ func (h *recordingHost) Put(id uint64, data []byte) cplane.Status {
 	h.decls[id-1].data = append(h.decls[id-1].data, data...)
 	return cplane.StatusOK
 }
-func (*recordingHost) Commit(uint64) cplane.Status { return cplane.StatusOK }
+func (h *recordingHost) Commit(id uint64) cplane.Status {
+	kind := h.decls[id-1].kind
+	if h.fail[kind] > 0 {
+		h.fail[kind]--
+		h.decls[id-1].refused = true
+		return cplane.StatusInvalid
+	}
+	return cplane.StatusOK
+}
 func (*recordingHost) Abort(uint64)                {}
 func (h *recordingHost) Features() uint64          { return h.features }
 
@@ -673,5 +685,126 @@ func TestNilLogFunction(t *testing.T) {
 	})
 	if len(host.decls) != 0 {
 		t.Fatalf("declared %d sets into the global VRF", len(host.decls))
+	}
+}
+
+// count is how many declarations of kind were sent and how many of them the
+// host applied.
+func (h *recordingHost) count(kind cplane.Kind) (sent, applied int) {
+	for _, d := range h.decls {
+		if d.kind == kind {
+			sent++
+			if !d.refused {
+				applied++
+			}
+		}
+	}
+	return sent, applied
+}
+
+// A refused advertisement stays owed: Tick declares it again, saying the
+// failure once at warning level, until the host applies it, and then stops.
+func TestAdvertiseRetriedUntilApplied(t *testing.T) {
+	host := &recordingHost{features: allFeatures, fail: map[cplane.Kind]int{cplane.Advertise: 2}}
+	c, logs := newController(t, senderConfig, senderGrants, host)
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	if sent, applied := host.count(cplane.Advertise); sent != 1 || applied != 0 {
+		t.Fatalf("advertisements sent %d, applied %d, want one refused", sent, applied)
+	}
+	c.Tick(1)
+	c.Tick(2)
+	if sent, applied := host.count(cplane.Advertise); sent != 3 || applied != 1 {
+		t.Fatalf("after two ticks, advertisements sent %d, applied %d, want 3 and 1", sent, applied)
+	}
+	c.Tick(3)
+	c.Update(nil)
+	if sent, _ := host.count(cplane.Advertise); sent != 3 {
+		t.Fatalf("declared the applied advertisement again (%d sets)", sent)
+	}
+	if adv := host.declared(t, cplane.Advertise); len(adv[2].AdvertisedRoutes) != 2 {
+		t.Fatalf("retried advertisement %v, want both sessions", adv[2].AdvertisedRoutes)
+	}
+	var warns, debugs int
+	for _, line := range logs.lines {
+		if strings.HasPrefix(line.msg, "opaquecontroller advertise: ") {
+			switch line.level {
+			case cplane.LogWarn:
+				warns++
+			case cplane.LogDebug:
+				debugs++
+			}
+		}
+	}
+	if warns != 1 || debugs != 1 {
+		t.Errorf("logged %d warnings and %d debug lines for two failures, want one of each: %v", warns, debugs, logs.lines)
+	}
+}
+
+// A refused headend set is declared again at the next Tick, but not while a
+// new BGP replay is still running.
+func TestHeadendRetriedUntilApplied(t *testing.T) {
+	host := &recordingHost{features: allFeatures, fail: map[cplane.Kind]int{cplane.HeadendV4: 1}}
+	c, _ := newController(t, receiverConfig, receiverGrants, host)
+	route := routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg))
+	c.Update([]cplane.Event{route, replayEvent(cplane.EventEndOfReplay)})
+	if sent, applied := host.count(cplane.HeadendV4); sent != 1 || applied != 0 {
+		t.Fatalf("headend sets sent %d, applied %d, want one refused", sent, applied)
+	}
+	c.Tick(1)
+	sets := headendSets(t, host)
+	if sent, applied := host.count(cplane.HeadendV4); sent != 2 || applied != 1 ||
+		!protoSliceEqual(sets[1], []*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")}) {
+		t.Fatalf("after a tick, headend sets sent %d, applied %d (%v), want the entry applied", sent, applied, sets)
+	}
+	c.Tick(2)
+	if sent, _ := host.count(cplane.HeadendV4); sent != 2 {
+		t.Fatalf("declared the applied headend set again (%d sets)", sent)
+	}
+
+	host.fail[cplane.HeadendV4] = 1
+	c.Update([]cplane.Event{routeEvent(sessionRoute(t, "10.200.2.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg))})
+	c.Update([]cplane.Event{replayEvent(cplane.EventStartOfReplay), route})
+	c.Tick(3)
+	if sent, applied := host.count(cplane.HeadendV4); sent != 3 || applied != 1 {
+		t.Fatalf("during a replay, headend sets sent %d, applied %d, want the refused one only", sent, applied)
+	}
+	c.Update([]cplane.Event{replayEvent(cplane.EventEndOfReplay)})
+	if sent, applied := host.count(cplane.HeadendV4); sent != 4 || applied != 2 {
+		t.Fatalf("at the replay end, headend sets sent %d, applied %d, want 4 and 2", sent, applied)
+	}
+}
+
+// The local SID is declared again at each Tick until its allocation event
+// arrives, so an allocation refused after configure, or an event the host
+// could not queue, is repeated.
+func TestLocalSIDRedeclaredUntilAllocated(t *testing.T) {
+	host := &recordingHost{features: allFeatures}
+	c, logs := newController(t, senderConfig, senderGrants, host)
+	if sent, _ := host.count(cplane.LocalSIDs); sent != 1 {
+		t.Fatalf("New declared %d local SID sets, want 1", sent)
+	}
+	host.fail = map[cplane.Kind]int{cplane.LocalSIDs: 1}
+	c.Tick(1)
+	c.Tick(2)
+	if sent, applied := host.count(cplane.LocalSIDs); sent != 3 || applied != 2 {
+		t.Fatalf("local SID sets sent %d, applied %d, want 3 and 2", sent, applied)
+	}
+	if !logs.has(cplane.LogWarn, "opaquecontroller local sid: ") {
+		t.Errorf("logs %v, want the local SID warning", logs.lines)
+	}
+	c.Update([]cplane.Event{localSIDEvent("another-plugin-sid", "fd00:1:1:99::")})
+	c.Tick(3)
+	if sent, _ := host.count(cplane.LocalSIDs); sent != 4 {
+		t.Fatalf("another SID's event stopped the redeclaration (%d sets)", sent)
+	}
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	c.Tick(4)
+	if sent, _ := host.count(cplane.LocalSIDs); sent != 4 {
+		t.Fatalf("declared the local SID again after its event (%d sets)", sent)
+	}
+	for _, d := range host.declared(t, cplane.LocalSIDs) {
+		if !protoSliceEqual(d.LocalSids, []*v1.PluginLocalSid{{Name: "slice-session", Locator: "main", Slot: 40, ArgumentLen: 32}}) {
+			t.Errorf("declared local SIDs %v, want the configured one", d.LocalSids)
+		}
 	}
 }
