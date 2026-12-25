@@ -49,6 +49,19 @@ static __always_inline int ipv6_srh_follows(const struct ipv6hdr *ip6h, const vo
            srh->type == IPV6_SRCRT_TYPE_4;
 }
 
+// An IPv4 or IPv6 payload behind the IPv6 header, without an SRH, at an L2
+// SID (End.DT2, End.DT2M, End.DX2V), which takes an Ethernet frame only
+// (nosrh_dispatchable admits the tunnel payloads to its slot). The kernel
+// gets it when it is for this node, as RFC 8986 Sec.4.1.1 lets local
+// configuration process an upper-layer header: a tunnel device of the
+// kernel's own with the SID as its address, say. When the kernel would
+// forward it instead, unchanged towards the route covering the SID, it is
+// dropped as DECAP_PROTO_DROP, as an SRH with such a payload is.
+static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_offset)
+{
+    return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
+}
+
 // Initialize endpoint context and perform common SL checks
 // Returns:
 //   0: Success, context initialized

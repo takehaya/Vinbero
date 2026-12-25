@@ -430,4 +430,53 @@ static __always_inline int srv6_fib_redirect_v4(
     return fib_result_to_xdp_action(ctx, result, out_ifindex);
 }
 
+
+// A packet that Vinbero leaves as it arrived, offered to the kernel: XDP_PASS
+// when the kernel would not forward it, and a drop counted as drop_stat when
+// it would (a resolved route, an unresolved neighbour, or one too big for
+// the path), for the caller cannot have meant it to leave as it is. The
+// kernel keeps an address of this node, a route with a lightweight tunnel
+// of its own (seg6local, seg6 encap: BPF_FIB_LKUP_RET_UNSUPP_LWT), a port
+// that does not forward, and a destination it refuses (no route, a
+// blackhole). The lookup is the one the kernel makes for the packet on its
+// ingress port, ip rules and a VRF port's l3mdev table included. is_v4
+// names the family of the header at l3_offset.
+//
+// __noinline keeps the lookup's parameters off the caller's stack.
+static __noinline int srv6_fib_kernel_verdict(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4,
+                                              enum stats_counter drop_stat)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct bpf_fib_lookup p = {};
+    __u32 flags;
+
+    if (l3_offset > 22)
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+    if (is_v4) {
+        struct iphdr *iph = data + l3_offset;
+        if ((void *)(iph + 1) > data_end)
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+        p.family = AF_INET;
+        p.ipv4_src = iph->saddr;
+        p.ipv4_dst = iph->daddr;
+        flags = srv6_fib_global_flags(AF_INET, &p.ipv4_dst);
+    } else {
+        struct ipv6hdr *ip6h = data + l3_offset;
+        if ((void *)(ip6h + 1) > data_end)
+            return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+        p.family = AF_INET6;
+        __builtin_memcpy(p.ipv6_src, &ip6h->saddr, sizeof(p.ipv6_src));
+        __builtin_memcpy(p.ipv6_dst, &ip6h->daddr, sizeof(p.ipv6_dst));
+        flags = srv6_fib_global_flags(AF_INET6, p.ipv6_dst);
+    }
+    p.ifindex = ctx->ingress_ifindex;
+
+    int ret = bpf_fib_lookup(ctx, &p, sizeof(p), flags);
+    if (ret == BPF_FIB_LKUP_RET_SUCCESS || ret == BPF_FIB_LKUP_RET_NO_NEIGH ||
+        ret == BPF_FIB_LKUP_RET_FRAG_NEEDED)
+        return xdp_drop_ctx(ctx, drop_stat);
+    return XDP_PASS;
+}
+
 #endif // SRV6_FIB_H

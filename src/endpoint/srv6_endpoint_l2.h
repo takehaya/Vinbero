@@ -319,10 +319,9 @@ static __always_inline int end_dt2_nosrh(
 {
     if (!aux) return XDP_DROP;
 
-    // 1. nexthdr must be IPPROTO_ETHERNET: another tunnel payload drops,
-    // as with an SRH (see nosrh_dispatchable).
+    // 1. nexthdr must be IPPROTO_ETHERNET (see l2_nosrh_not_a_frame).
     if (nexthdr != IPPROTO_ETHERNET)
-        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
+        return l2_nosrh_not_a_frame(ctx, l3_offset);
 
     __u16 bd_id = aux->l2.bd_id;
     __u32 bridge_ifindex = aux->l2.bridge_ifindex;

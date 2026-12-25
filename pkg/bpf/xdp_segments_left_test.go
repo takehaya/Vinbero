@@ -69,37 +69,49 @@ func TestXDPProgTerminalSIDDropsSegmentsLeft(t *testing.T) {
 }
 
 // Without an SRH, End.DT2, End.DT2M and End.DX2V take an Ethernet frame
-// only. Another tunnel payload (IPv4 or IPv6 behind the IPv6 header) is
-// dropped as with an SRH, and as the L3 decapsulations drop a payload of
-// the other family.
-func TestXDPProgL2SIDDropsAnL3PayloadWithoutSRH(t *testing.T) {
-	const sid = "fd00:1:5e::30"
+// only. Another tunnel payload (IPv4 or IPv6 behind the IPv6 header) that
+// the kernel would forward, unchanged towards the route covering the SID,
+// is dropped, as with an SRH. One for an address of this node goes to the
+// kernel, which may serve it (a tunnel device of its own, say).
+func TestXDPProgL2SIDTakesNoL3PayloadWithoutSRH(t *testing.T) {
+	port := slotEmptyEnv(t)
+	h := newXDPTestHelperWithStats(t)
 	for _, c := range []struct {
 		name    string
-		install func(h *xdpTestHelper)
+		install func(sid string)
 	}{
-		{"End.DT2", func(h *xdpTestHelper) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2, 100) }},
-		{"End.DT2M", func(h *xdpTestHelper) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2M, 100) }},
-		{"End.DX2V", func(h *xdpTestHelper) { h.createSidFunctionWithTableID(sid+"/128", actionEndDX2V, 10) }},
+		{"End.DT2", func(sid string) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2, 100) }},
+		{"End.DT2M", func(sid string) { h.createSidFunctionWithBD(sid+"/128", actionEndDT2M, 100) }},
+		{"End.DX2V", func(sid string) { h.createSidFunctionWithTableID(sid+"/128", actionEndDX2V, 10) }},
 	} {
-		for _, inner := range []innerPacketType{innerTypeIPv4, innerTypeIPv6} {
-			t.Run(c.name, func(t *testing.T) {
-				h := newXDPTestHelperWithStats(t)
-				c.install(h)
+		for _, d := range []struct {
+			sid  string
+			want uint32
+		}{
+			{"fd00:5e:5e::30", XDP_DROP}, // routed through the port
+			{"fd00:5e::1", XDP_PASS},     // the port's own address
+		} {
+			c.install(d.sid)
+			for _, inner := range []innerPacketType{innerTypeIPv4, innerTypeIPv6} {
 				src, dst := net.ParseIP("10.0.0.1"), net.ParseIP("192.0.2.100")
 				if inner == innerTypeIPv6 {
 					src, dst = net.ParseIP("2001:db8:1::1"), net.ParseIP("2001:db8:2::1")
 				}
-				pkt, err := buildEncapsulatedPacketNoSRH(net.ParseIP("fd00:1:1::1"), net.ParseIP(sid), src, dst, inner)
+				pkt, err := buildEncapsulatedPacketNoSRH(net.ParseIP("fd00:1:1::1"), net.ParseIP(d.sid), src, dst, inner)
 				must(t, "build the packet", err)
+				// Not a subtest: the namespace belongs to this goroutine's thread.
 				delta := statDelta(t, h)
-				if ret, _ := h.run(pkt); ret != XDP_DROP {
-					t.Fatalf("inner %v: action = %d, want XDP_DROP", inner, ret)
+				ret, _ := h.runOnIfindex(pkt, port)
+				var wantDrops uint64
+				if d.want == XDP_DROP {
+					wantDrops = 1
 				}
-				if got := delta("DECAP_PROTO_DROP"); got != 1 {
-					t.Errorf("inner %v: DECAP_PROTO_DROP grew by %d, want 1", inner, got)
+				if ret != d.want || delta("DECAP_PROTO_DROP") != wantDrops {
+					t.Errorf("%s at %s, inner %v: action %d, DECAP_PROTO_DROP +%d; want %d, +%d",
+						c.name, d.sid, inner, ret, delta("DECAP_PROTO_DROP"), d.want, wantDrops)
 				}
-			})
+			}
+			must(t, "delete the SID", h.mapOps.DeleteSidFunction(d.sid+"/128", OwnerRPC))
 		}
 	}
 }
