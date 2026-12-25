@@ -103,6 +103,27 @@ func TestDeviceServer_List(t *testing.T) {
 	}
 }
 
+// Each state of a device's RX VLAN offload has its own value in the list.
+func TestDeviceServer_ListRxVlanOffload(t *testing.T) {
+	states := map[vinbero.RxVlanOffload]v1.RxVlanOffload{
+		vinbero.RxVlanUnknown:   v1.RxVlanOffload_RX_VLAN_OFFLOAD_UNSPECIFIED,
+		vinbero.RxVlanOff:       v1.RxVlanOffload_RX_VLAN_OFFLOAD_OFF,
+		vinbero.RxVlanTurnedOff: v1.RxVlanOffload_RX_VLAN_OFFLOAD_TURNED_OFF,
+		vinbero.RxVlanOn:        v1.RxVlanOffload_RX_VLAN_OFFLOAD_ON,
+		vinbero.RxVlanSoftware:  v1.RxVlanOffload_RX_VLAN_OFFLOAD_SOFTWARE,
+	}
+	for in, want := range states {
+		s := NewDeviceServer(&fakeAttacher{devices: []vinbero.Device{{Name: "eth0", Ifindex: 2, Mode: "driver", RxVlan: in}}})
+		resp, err := s.DeviceList(context.Background(), connect.NewRequest(&v1.DeviceListRequest{}))
+		if err != nil {
+			t.Fatalf("DeviceList: %v", err)
+		}
+		if got := resp.Msg.GetDevices()[0].GetRxVlanOffload(); got != want {
+			t.Errorf("%v: rx_vlan_offload = %v, want %v", in, got, want)
+		}
+	}
+}
+
 func TestDeviceServer_NoAttacher(t *testing.T) {
 	s := NewDeviceServer(nil)
 	if _, err := s.DeviceAttach(context.Background(), connect.NewRequest(&v1.DeviceAttachRequest{Name: "veth1"})); connect.CodeOf(err) != connect.CodeUnimplemented {
