@@ -198,6 +198,13 @@ func mergeRuntimeDefinedSets(
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("runtime_bgp_defined_sets[%d] (%s/%q): %w", i, rec.Type, rec.Name, err)
 		}
+		if err := ds.CheckMatchable(); err != nil {
+			// Saved before vinbero refused such entries: keep the set, and
+			// the meaning GoBGP gave the entry then, rather than fail the
+			// start.
+			lg.Warn("saved BGP defined set has an entry that matches no route; keeping it as saved",
+				zap.String("type", string(ds.Type)), zap.String("name", ds.Name), zap.Error(err))
+		}
 		key := bgp.DefinedSetKey{Type: ds.Type, Name: ds.Name}
 		if _, dup := seen[key]; dup {
 			return nil, nil, false, fmt.Errorf("runtime_bgp_defined_sets[%d]: duplicate defined set %s/%q", i, ds.Type, ds.Name)
@@ -231,6 +238,10 @@ func mergeRuntimePolicies(
 		p, err := managedToRoutePolicy(rec)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("runtime_bgp_policies[%d] (%q): %w", i, rec.Name, err)
+		}
+		if err := p.CheckMatchable(); err != nil {
+			lg.Warn("saved BGP route policy removes an ext_community that matches no route; keeping it as saved",
+				zap.String("policy", p.Name), zap.Error(err))
 		}
 		if _, dup := seen[p.Name]; dup {
 			return nil, nil, false, fmt.Errorf("runtime_bgp_policies[%d]: duplicate policy %q", i, p.Name)

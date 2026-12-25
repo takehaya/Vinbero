@@ -151,12 +151,19 @@ func (c BGPDefinedSetConfig) ToDomain() (bgp.DefinedSet, error) {
 			MaskLengthMax: uint8(p.MaskLengthMax),
 		})
 	}
-	return (bgp.DefinedSet{
+	ds, err := (bgp.DefinedSet{
 		Type:     bgp.DefinedSetType(c.Type),
 		Name:     c.Name,
 		List:     c.List,
 		Prefixes: prefixes,
 	}).Normalize()
+	if err == nil {
+		err = ds.CheckMatchable()
+	}
+	if err != nil {
+		return bgp.DefinedSet{}, err
+	}
+	return ds, nil
 }
 
 func (c BGPRoutePolicyConfig) ToDomain() (bgp.RoutePolicy, error) {
@@ -172,10 +179,17 @@ func (c BGPRoutePolicyConfig) ToDomainWithOpaque(opaqueNames []string) (bgp.Rout
 		}
 		stmts = append(stmts, dom)
 	}
-	return (bgp.RoutePolicy{
+	p, err := (bgp.RoutePolicy{
 		Name:       c.Name,
 		Statements: stmts,
 	}).NormalizeWithOpaque(opaqueNames)
+	if err == nil {
+		err = p.CheckMatchable()
+	}
+	if err != nil {
+		return bgp.RoutePolicy{}, err
+	}
+	return p, nil
 }
 
 func (c BGPPolicyStatementConfig) toDomain() (bgp.PolicyStatement, error) {

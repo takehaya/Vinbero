@@ -8,6 +8,7 @@ import (
 
 	"connectrpc.com/connect"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -219,5 +220,48 @@ func TestBootBGPPolicies_MergePruneAndStartupOrderBeforeListen(t *testing.T) {
 	}
 	if listResp.Msg.Assignments[1].GetTarget() != "global" || !listResp.Msg.Assignments[1].GetConfigOwned() {
 		t.Fatalf("assignment[1] = %+v, want config-owned global", listResp.Msg.Assignments[1])
+	}
+}
+
+// An ext_community entry the API and the config now refuse because it matches
+// no route still loads from the state file, with a warning, so that a start
+// does not fail over a set or a policy saved before the refusal.
+func TestPrepareBootBGPPolicies_KeepsSavedUnmatchableExtCommunity(t *testing.T) {
+	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	saved := []string{"rt:70000:100", "rt:70000:70000", "rt:065000:1"}
+	if err := resMgr.SaveRuntimeBgpDefinedSets([]netresource.ManagedBgpDefinedSet{
+		{Type: "ext_community", Name: "rt-ec", List: saved},
+	}); err != nil {
+		t.Fatalf("SaveRuntimeBgpDefinedSets: %v", err)
+	}
+	if err := resMgr.SaveRuntimeBgpPolicies([]netresource.ManagedBgpRoutePolicy{{
+		Name: "rt-pol",
+		Statements: []netresource.ManagedBgpPolicyStatement{{
+			Name:       "10",
+			Conditions: netresource.ManagedBgpPolicyConditions{ExtCommunitySet: netresource.ManagedBgpMatchSetRef{Name: "rt-ec"}},
+			Actions: netresource.ManagedBgpPolicyActions{
+				Disposition:  "accept",
+				ExtCommunity: netresource.ManagedBgpCommunityModAction{Op: "remove", Values: []string{"rt:4294967296:1"}},
+			},
+		}},
+	}}); err != nil {
+		t.Fatalf("SaveRuntimeBgpPolicies: %v", err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	plan, err := prepareBootBGPPolicies(&config.Config{}, resMgr, zap.New(core))
+	if err != nil {
+		t.Fatalf("prepareBootBGPPolicies: %v", err)
+	}
+	if len(plan.runtimeDefinedSets) != 1 || !slices.Equal(plan.runtimeDefinedSets[0].List, saved) {
+		t.Fatalf("runtime defined sets = %+v, want rt-ec with %v", plan.runtimeDefinedSets, saved)
+	}
+	if len(plan.runtimePolicies) != 1 {
+		t.Fatalf("runtime policies = %+v, want rt-pol", plan.runtimePolicies)
+	}
+	if n := logs.FilterMessageSnippet("matches no route").Len(); n != 2 {
+		t.Fatalf("warnings about entries that match no route = %d, want 2 (%v)", n, logs.All())
 	}
 }
