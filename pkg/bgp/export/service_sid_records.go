@@ -212,20 +212,6 @@ func (r *ServiceSIDRecords) dropAll(sids map[netip.Addr]struct{}) {
 	}
 }
 
-func (r *ServiceSIDRecords) ForgetEarlierRun() {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.recs) == 0 {
-		return
-	}
-	clear(r.recs)
-	clear(r.byKey)
-	r.saveLocked()
-}
-
 // ReserveTargets pre-reserves saved service SID functions in locators for the
 // given boot targets before any exporter or plugin auto-allocates, preventing
 // a newly-added VRF or bridge domain from stealing a saved SID belonging to an
