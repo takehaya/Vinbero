@@ -76,7 +76,8 @@
  *       refuses any plugin store into them, under either ro_enforce
  *       setting. Only fdb_map, headend_l2_ext_map and tailcall_ctx_map,
  *       which vinbero's programs write, are left to the load-time
- *       validator. BREAKING for plugins that write one of the 21 maps:
+ *       validator (and sr_policy_map, linked later without the flag:
+ *       see maps.h). BREAKING for plugins that write one of the 21 maps:
  *       they fail PluginRegister with "write into map forbidden". Plugin
  *       ELFs built against v5 headers that do not write them still load:
  *       the loader gives their shared-map declarations the live flags.
