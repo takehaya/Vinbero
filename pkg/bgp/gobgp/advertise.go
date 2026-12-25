@@ -257,12 +257,8 @@ func (s *Session) withdrawManyAs(_ context.Context, keys []bgp.RouteKey, produce
 			continue
 		}
 		canon[i] = ck
-		path, ok := s.withdrawals[ck]
-		if !ok {
-			continue // a duplicate of a key already in the batch
-		}
 		batch = append(batch, i)
-		paths = append(paths, path)
+		paths = append(paths, s.withdrawals[ck])
 	}
 	if len(paths) == 0 {
 		return errs
@@ -324,11 +320,11 @@ func producerName(p string) string {
 	return p
 }
 
-// addAndTrack adds path to the RIB and records its UUID under key so
-// Withdraw can later delete exactly this path. Re-advertising an
+// addAndTrack adds path to the RIB and records its withdrawal under key
+// so Withdraw can later delete exactly this path. Re-advertising an
 // existing key with the same NLRI is safe: gobgp supersedes the local
-// path with that NLRI on AddPath, so the prior UUID is already invalid and
-// is simply overwritten here. A key whose new path has another NLRI (an RT3
+// path with that NLRI on AddPath, and the record is simply overwritten
+// here. A key whose new path has another NLRI (an RT3
 // or RT4 from another originating router) has its old path withdrawn first
 // (withdrawReplacedLocked), so no orphan path is left in the RIB either.
 func (s *Session) addAndTrack(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey) error {
@@ -343,15 +339,15 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 		return err
 	}
 
-	// Keep the RIB operation and its ownership/UUID commit in one order.
+	// Keep the RIB operation and its ownership/path commit in one order.
 	// Otherwise a completed withdrawal can erase a newer advertisement's
-	// tracking entry, or concurrent advertisements can commit stale UUIDs.
+	// tracking entry, or concurrent advertisements can commit stale paths.
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
 	holder, taken := s.producers[key]
 	if taken && holder != producer {
 		// Refused rather than superseded. There is one local path per
-		// NLRI, so taking it over discards the first producer's UUID: the
+		// NLRI, so taking it over discards the first producer's record: the
 		// second producer's withdraw then removes the route outright,
 		// while the first goes on believing it is advertising and never
 		// puts it back. Whoever got there first keeps it, and the one
