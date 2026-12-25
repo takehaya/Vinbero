@@ -10,8 +10,10 @@ import (
 )
 
 // checkControlOwner also protects untagged entries left by older daemons.
-// LPM Lookup returns covering entries, so only an exact iteration can decide
-// whether an untagged prefix belongs to a previous writer.
+// LPM Lookup returns covering entries, so an untagged prefix of an LPM map
+// is looked for with NextKey (headendKeyPresent), which matches the key
+// exactly in a few lookups whatever the size of the map. The caller holds
+// the lock of the map's writers.
 func checkControlOwner[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap, key *K, owner OwnerTag, lpm bool) (bool, error) {
 	owned, err := checkEntryOwner(owners, key, owner)
 	if err != nil || owned {
@@ -23,31 +25,27 @@ func checkControlOwner[K comparable, V any](main *ebpf.Map, owners *entryOwnerMa
 	if owners == nil {
 		return false, fmt.Errorf("plugin entry requires persistent owner map")
 	}
-	var value V
-	exists := false
-	if lpm {
-		var candidate K
-		it := main.Iterate()
-		for it.Next(&candidate, &value) {
-			if candidate == *key {
-				exists = true
-				break
-			}
-		}
-		if err := it.Err(); err != nil {
-			return false, err
-		}
-	} else {
-		err := main.Lookup(key, &value)
-		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return false, err
-		}
-		exists = err == nil
+	exists, err := controlKeyStored[K, V](main, key, lpm)
+	if err != nil {
+		return false, err
 	}
 	if exists {
 		return false, fmt.Errorf("%w: untagged entry cannot be claimed by %q", ErrEntryOwnerMismatch, owner)
 	}
 	return false, nil
+}
+
+// controlKeyStored reports whether key itself is stored in main.
+func controlKeyStored[K comparable, V any](main *ebpf.Map, key *K, lpm bool) (bool, error) {
+	if lpm {
+		return headendKeyPresent(main, key)
+	}
+	var value V
+	err := main.Lookup(key, &value)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return false, err
+	}
+	return err == nil, nil
 }
 
 // Reserve ownership before exposing a new entry. A failed main-map write
