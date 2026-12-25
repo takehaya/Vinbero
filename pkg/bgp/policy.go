@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 var (
@@ -962,6 +964,9 @@ func validateExtCommunityValue(s string) error {
 	}
 	switch strings.ToLower(prefix) {
 	case "rt", "soo":
+		if _, _, exact := ExactExtCommunityValue(s); exact {
+			return nil
+		}
 		return validateExtCommunityAdminLocal(s, val)
 	case "encap":
 		if _, ok := validEncapTunnels[val]; !ok {
@@ -1044,6 +1049,39 @@ func validateExtCommunityRegexp(s string) error {
 	default:
 		return fmt.Errorf("invalid ext_community subtype in %q (want rt|soo|encap|lb)", s)
 	}
+}
+
+var reExtCommunityExactShape = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*:[0-9]+$`)
+
+// ExactExtCommunityValue reports whether an rt: or soo: ext_community value
+// names one value written as vinbero prints route targets (65000:100,
+// 70000:100, 1.4464:100, 0.65000:100, 192.0.2.1:100), and returns its
+// subtype as written and the parsed value.
+//
+// GoBGP reads a defined set entry or a removal value as a regular expression
+// of the text it prints, which spells a 4-octet AS in the dotted form
+// (1.4464:100) and has no 70000:100. The GoBGP adapter therefore sends such a
+// value as the anchored, escaped text of that one value; anything else (a
+// regular expression, an IPv6 address, an lb: or encap: value) goes to GoBGP
+// as written.
+func ExactExtCommunityValue(s string) (subtype string, id vpnid.ID, ok bool) {
+	sub, val, found := strings.Cut(s, ":")
+	if !found {
+		return "", vpnid.ID{}, false
+	}
+	switch strings.ToLower(sub) {
+	case "rt", "soo":
+	default:
+		return "", vpnid.ID{}, false
+	}
+	if !reExtCommunityExactShape.MatchString(val) || vpnid.ValidateRouteTarget(val) != nil {
+		return "", vpnid.ID{}, false
+	}
+	id, err := vpnid.Parse(val)
+	if err != nil {
+		return "", vpnid.ID{}, false
+	}
+	return sub, id, true
 }
 
 func validateLargeCommunityValue(s string) error {

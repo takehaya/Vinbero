@@ -159,7 +159,7 @@ func TestRoutePolicyNormalize_ConditionsAndActions(t *testing.T) {
 					Med:            &MedModAction{Op: MedModAdd, Value: -50},
 					AsPrepend:      &AsPrependAction{ASN: 0, Repeat: 3},
 					Community:      &CommunityModAction{Op: CommunityModAdd, Values: []string{"65001:100", "no-export"}},
-					ExtCommunity:   &CommunityModAction{Op: CommunityModReplace, Values: []string{"rt:65001:100", "rt:1.0:100", "rt:192.0.2.1:10", "rt:2001:db8::1:10", "soo:65001:200", "encap:gre", "lb:65001:1000", "valid"}},
+					ExtCommunity:   &CommunityModAction{Op: CommunityModReplace, Values: []string{"rt:65001:100", "rt:1.0:100", "rt:65536:100", "soo:4294967295:1", "rt:0.65000:1", "rt:192.0.2.1:10", "rt:2001:db8::1:10", "soo:65001:200", "encap:gre", "lb:65001:1000", "valid"}},
 					LargeCommunity: &CommunityModAction{Op: CommunityModRemove, Values: []string{"^65001:.*:100$"}},
 					NextHop:        "self",
 				},
@@ -239,8 +239,14 @@ func TestRoutePolicyNormalize_ConditionsAndActions(t *testing.T) {
 		{"community add invalid value", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{Community: &CommunityModAction{Op: CommunityModAdd, Values: []string{"65536:1"}}},
 		}}}},
-		{"ext_community add plain 4-octet ASN", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
-			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:65536:1"}}},
+		{"ext_community add 4-octet ASN with a 32-bit value", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:65536:65536"}}},
+		}}}},
+		{"ext_community add 4-octet ASN with a leading zero", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:065536:1"}}},
+		}}}},
+		{"ext_community add ASN beyond 32 bits", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:4294967296:1"}}},
 		}}}},
 		{"ext_community add uppercase validation", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"VALID"}}},
@@ -312,6 +318,33 @@ func TestPolicyAssignmentNormalize(t *testing.T) {
 	for i, b := range bad {
 		if _, err := b.Normalize(); err == nil {
 			t.Errorf("bad[%d] = %+v: expected error, got nil", i, b)
+		}
+	}
+}
+
+func TestExactExtCommunityValue(t *testing.T) {
+	cases := []struct {
+		in, sub, canon string
+		ok             bool
+	}{
+		{"rt:65000:100", "rt", "65000:100", true},
+		{"rt:70000:100", "rt", "70000:100", true},
+		{"rt:1.4464:100", "rt", "70000:100", true},
+		{"rt:0.65000:100", "rt", "0.65000:100", true},
+		{"SOO:192.0.2.1:7", "SOO", "192.0.2.1:7", true},
+		{"rt:70000", "", "", false},
+		{"rt:70000:70000", "", "", false},
+		{"rt:065000:1", "", "", false},
+		{"rt:1.2.3:100", "", "", false},
+		{"rt:65000:.*", "", "", false},
+		{`rt:^1\.4464:100$`, "", "", false},
+		{"rt:2001:db8::1:10", "", "", false},
+		{"lb:65000:1000", "", "", false},
+	}
+	for _, tc := range cases {
+		sub, id, ok := ExactExtCommunityValue(tc.in)
+		if ok != tc.ok || sub != tc.sub || (ok && id.String() != tc.canon) {
+			t.Errorf("ExactExtCommunityValue(%q) = %q, %v, %v; want %q, %q, %v", tc.in, sub, id, ok, tc.sub, tc.canon, tc.ok)
 		}
 	}
 }

@@ -64,6 +64,8 @@ A value outside its range is rejected as an error instead of being truncated. If
 
 The exception is a value that puts an AS of 65535 or lower in the 4-octet AS type. On the wire it is a different value from `65000:100` (2-octet AS type), so it is shown as `0.65000:100` to tell them apart. To import routes from a peer that sends such a value, write the import RT in this form too.
 
+In a route policy, an `ext_community` defined set entry and the value of an `ext_community` action are written as `rt:` or `soo:` followed by a value in the forms above, for example `rt:70000:100`. GoBGP treats a set entry and a `remove` value as a regular expression and compares it with the text it prints a value in, which writes a 4-octet AS dotted (`1.4464:100`). An entry that names one value in the forms above therefore matches that value only: vinbero passes GoBGP the text of that value, anchored and with its dots escaped. `rt:70000:100` and `rt:1.4464:100` match the same route target, and the dot of `rt:1.1:200` does not match `101:200`. Any other entry is a regular expression and goes to GoBGP unchanged, compared with that text. In a regular expression, write a 4-octet AS dotted and escape the dot (`rt:^1\.4464:.*$`). An entry that is only a number (`rt:70000`) is GoBGP's 32-bit community form, read as a 2-octet AS and a number (`1:4464`). Listings show entries as written.
+
 ### Implementation in Vinbero
 
 Vinbero builds this distinguishing and installing out of the following components.
