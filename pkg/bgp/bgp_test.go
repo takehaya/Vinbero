@@ -8,7 +8,7 @@ import (
 // N3 regression: MUPRoute.Family classifies an IPv4-mapped IPv6 endpoint
 // (::ffff:a.b.c.d) as FamilyMUPIPv4. Without Addr.Unmap, netip.Addr.Is4
 // returns false for the mapped form so the route silently falls into
-// FamilyMUPIPv6 and fillMUPExportRTs reads the wrong family's RTs.
+// FamilyMUPIPv6 and mupBindingExportRTs reads the wrong family's RTs.
 func TestMUPRoute_Family_IPv4MappedIPv6(t *testing.T) {
 	cases := []struct {
 		name string

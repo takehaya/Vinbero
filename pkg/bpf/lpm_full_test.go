@@ -2,11 +2,13 @@ package bpf
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"golang.org/x/sys/unix"
 )
 
@@ -220,4 +222,119 @@ func TestFullLPM_HoldWithoutItsMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustCreateAs(t, m, p, OwnerRPC, idB)
+}
+
+// wantSidKeyIndex checks that the index of the keys of sid_function_map
+// holds the keys of the map and the keys whose hold is kept, no more.
+func wantSidKeyIndex(t *testing.T, m *MapOperations) {
+	t.Helper()
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	keys, err := m.sidKeysLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[LpmKeyV6]bool)
+	if err := eachKey(m.objs.SidFunctionMap, func(k *LpmKeyV6) bool {
+		want[*k] = true
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for k := range m.sidHolds {
+		want[k] = true
+	}
+	got := make(map[LpmKeyV6]bool)
+	for _, k := range keys.All() {
+		got[k] = true
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("index of the SID keys %v, want %v", got, want)
+	}
+}
+
+// Every write of a full map keeps the index of the SID keys: a key whose
+// entry a failed write lost leaves it, so an allocation of its range is no
+// longer refused, and a hold whose marker a take-back lost stays in it, so
+// an allocation of its range is refused, also by an index built after the
+// marker was lost, until the hold is released.
+func TestFullLPM_KeyIndexFollowsLostKeys(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	usable := func(rng string, id sidhold.Identity) error {
+		return m.SidAddressUsable(netip.MustParsePrefix(rng), OwnerRPC, id)
+	}
+	wantSidKeyIndex(t, m) // built before the writes
+
+	const removed = "fd00:2:1::1/128"
+	mustCreateAs(t, m, removed, OwnerRPC, idA)
+	failLPMWrites(m, m.objs.SidFunctionMap, unix.ENOSPC, unix.ENOMEM)
+	if err := m.DeleteSidFunction(removed, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	wantSidKeyIndex(t, m)
+	if err := usable("fd00:2:1::/64", idB); err != nil {
+		t.Fatalf("range of a SID removed without a hold: %v", err)
+	}
+
+	const changed = "fd00:2:2::1/128"
+	if err := m.CreateSidFunction(changed, &SidFunctionEntry{Action: 33}, nil, releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	failLPMWrites(m, m.objs.SidFunctionMap, unix.ENOSPC, unix.ENOMEM, unix.ENOMEM)
+	if _, err := m.UpdateSidFunctionInPlace(changed, releaseOwner, 34, nil, 0); !errors.Is(err, unix.ENOMEM) {
+		t.Fatalf("in-place change that loses the entry: %v", err)
+	}
+	wantSidKeyIndex(t, m)
+	if err := usable("fd00:2:2::/64", idB); err != nil {
+		t.Fatalf("range of a SID whose entry was lost: %v", err)
+	}
+
+	const held = "fd00:2:3::1/128"
+	mustCreateAs(t, m, held, OwnerRPC, idA)
+	if err := m.DeleteSidFunction(held, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	failLPMWrites(m, m.objs.SidFunctionMap, unix.ENOSPC, unix.ENOMEM, unix.ENOMEM)
+	if err := createAs(m, held, OwnerRPC, idA); err == nil {
+		t.Fatal("the take-back succeeded through failed writes")
+	}
+	wantSidKeyIndex(t, m)
+	wantHeld(t, usable("fd00:2:3::/64", idB), idA)
+	m.sidLifecycle.Lock()
+	m.sidKeys = nil // built again, after the marker was lost
+	m.sidLifecycle.Unlock()
+	wantSidKeyIndex(t, m)
+	wantHeld(t, usable("fd00:2:3::/64", idB), idA)
+	if err := usable("fd00:2:3::/64", idA); err != nil {
+		t.Fatalf("its own identity: %v", err)
+	}
+	if err := m.ReleaseSidHold(held); err != nil {
+		t.Fatal(err)
+	}
+	wantSidKeyIndex(t, m)
+	if err := usable("fd00:2:3::/64", idB); err != nil {
+		t.Fatalf("range of a released hold: %v", err)
+	}
+}
+
+// A write that fails after putLPM deleted the key and put it back counts as
+// a write, so a SID listing that walked the map meanwhile, and may have
+// missed the key, walks it again.
+func TestFullLPM_FailedRewriteCountsAsAWrite(t *testing.T) {
+	m := holdOps(t, 0, 0)
+	const p = "fd00:2:4::1/128"
+	if err := m.CreateSidFunction(p, &SidFunctionEntry{Action: 33}, nil, releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	before := m.sidWriteCount()
+	failLPMWrites(m, m.objs.SidFunctionMap, unix.ENOSPC, unix.ENOMEM)
+	if _, err := m.UpdateSidFunctionInPlace(p, releaseOwner, 34, nil, 0); !errors.Is(err, unix.ENOMEM) {
+		t.Fatalf("in-place change whose write fails: %v", err)
+	}
+	if entry, ok, _, _, _ := rows(t, m, p); !ok || entry.Action != 33 {
+		t.Fatalf("entry %+v (%v): want the old entry put back", entry, ok)
+	}
+	if after := m.sidWriteCount(); after == before {
+		t.Fatalf("writes %d after a delete and a put-back, want more than %d", after, before)
+	}
 }
