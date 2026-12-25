@@ -1298,7 +1298,7 @@ aux の bytes か decap の VRF を持つ宣言への置き換えは、そのた
 残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
 locator か argument の長さを変える宣言は、これまでどおり entry を消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
-withdraw しないまま作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
+withdraw しないまま作り直します。作り直しに失敗しても、store の有無にかかわらず SID は address を保ちます。次の宣言は参照広告を withdraw してから、同じ address に作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
 scope の外の SID として外すからです。slot を移すときは、古い slot と新しい slot の両方を
 scope に入れて再登録します。
 

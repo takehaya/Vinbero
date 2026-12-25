@@ -421,21 +421,17 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	}
 	auxIndex, err := l.install(owner, got.SID, prefixLen, want, got.generation)
 	if err != nil {
-		if errors.Is(err, errInstallEntryStranded) {
-			strandedGot := got
-			strandedGot.Structure = st
-			strandedGot.argumentLen = want.ArgumentLen
-			strandedGot.prefixLen = prefixLen
-			strandedGot.stranded = true
-			strandedGot.auxIndex = 0
-			l.mu.Lock()
-			current[name] = strandedGot
-			l.mu.Unlock()
-			return AllocatedSID{}, err
-		}
-		l.alloc.ReleaseSID(got.SID)
+		// The address stays the name's, stranded, for the next declaration
+		// to install again: routes that kept naming it across an update in
+		// place (unchangedAddresses) must not follow it to another owner.
+		strandedGot := got
+		strandedGot.Structure = st
+		strandedGot.argumentLen = want.ArgumentLen
+		strandedGot.prefixLen = prefixLen
+		strandedGot.stranded = true
+		strandedGot.auxIndex = 0
 		l.mu.Lock()
-		delete(current, name)
+		current[name] = strandedGot
 		l.mu.Unlock()
 		return AllocatedSID{}, err
 	}

@@ -448,3 +448,45 @@ func TestExampleSlotChangeIsInPlace(t *testing.T) {
 		t.Fatal("the advertisement of a SID changed in place was withdrawn")
 	}
 }
+
+// Without a store, a change in place whose entry is gone falls back to a
+// reinstall; when that fails the plugin's routes still name the address
+// (unchangedAddresses kept them), so the name keeps it, stranded, and the
+// next declaration installs it again at the same address.
+func TestAFailedReinstallKeepsTheAddressWithoutAStore(t *testing.T) {
+	f := newUpdateFixture(t, false)
+	before, err := f.apply(decapSIDDecl(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := before[0].dispatchPrefix()
+	f.maps.mu.Lock()
+	delete(f.maps.entries, prefix)
+	delete(f.maps.owners, prefix)
+	f.maps.failOn = prefix
+	f.maps.mu.Unlock()
+	if _, err := f.apply(decapSIDDecl(2)); err == nil {
+		t.Fatal("the failed reinstall was not reported")
+	}
+	alloc := f.set.alloc.(*fakeAllocator)
+	if n := alloc.releasedCount(); n != 0 {
+		t.Fatalf("released %v after a failed reinstall, want the address kept", alloc.released)
+	}
+	if got, ok := f.set.live[ownerA]["self"]; !ok || got.SID != before[0].SID || !got.stranded {
+		t.Fatalf("record %+v %v, want %s kept stranded", got, ok, before[0].SID)
+	}
+	if _, _, ok := f.set.DecapSID(ownerA, "tenant-a"); ok {
+		t.Fatal("DecapSID answers a SID with no entry")
+	}
+	f.maps.mu.Lock()
+	f.maps.failOn = ""
+	f.maps.mu.Unlock()
+	after, err := f.apply(decapSIDDecl(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after[0].SID != before[0].SID || after[0].stranded || alloc.releasedCount() != 0 {
+		t.Fatalf("retry gave %s (stranded %v, released %v), want %s installed again",
+			after[0].SID, after[0].stranded, alloc.released, before[0].SID)
+	}
+}

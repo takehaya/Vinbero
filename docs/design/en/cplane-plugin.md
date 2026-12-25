@@ -1343,7 +1343,10 @@ pair. SIDs read from the inventory right after a restart that the plugin has not
 and declarations that change the locator or argument length, delete and rebuild the entry as
 before.
 An entry that cannot be found, or that has no owner record, is also rebuilt. In that case it is
-rebuilt without withdrawing the referring advertisements. When re-registration removes the old
+rebuilt without withdrawing the referring advertisements. If the rebuild fails, the SID keeps its
+address, with or without the store: the next declaration withdraws the referring advertisements
+and rebuilds it at the same address.
+When re-registration removes the old
 slot from the scope, it is not a replacement either, because the SID is removed as out of scope
 before the plugin declares it again. To move a slot, re-register with both the old slot and the
 new slot in the scope.
