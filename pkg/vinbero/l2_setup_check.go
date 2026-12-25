@@ -195,8 +195,9 @@ func (c *L2Circuits) checkBridgedVlanDevices(acs []l2AC) {
 }
 
 // CheckSetups warns, at start, about every setup above in the maps,
-// including ACs a version that saved no circuits left in pinned maps. It
-// runs once the bridges of the state file are back.
+// including ACs a version that saved no circuits left in pinned maps. The
+// daemon runs it once the bridges of the state file and of the config are
+// there.
 func (c *L2Circuits) CheckSetups() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

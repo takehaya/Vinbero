@@ -530,11 +530,6 @@ func (v *Vinbero) InitResourceManager() error {
 	if err := resMgr.Reconcile(); err != nil {
 		return fmt.Errorf("reconcile managed resources: %w", err)
 	}
-	// The bridges and their members are back: warn about the
-	// bridge-domain setups the data plane cannot serve.
-	if l2 != nil {
-		l2.CheckSetups()
-	}
 
 	v.resMgr = resMgr
 	v.l2 = l2
