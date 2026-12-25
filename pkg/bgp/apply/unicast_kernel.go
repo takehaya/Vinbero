@@ -152,10 +152,10 @@ func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, r
 	return ok
 }
 
-// unicastAffected are the prefixes with a path whose next hop is in a network
-// c connected or changed the routes of, and those whose route goes over a
-// gateway in a network c connected, found through the indexes; and every
-// prefix with a path when c missed changes.
+// unicastAffected are the prefixes with a path whose next hop, or a gateway
+// it resolved to at the prefix's last write, is in a network c connected or
+// changed the routes of, found through the indexes; and every prefix with a
+// path when c missed changes.
 func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefix {
 	u := a.unicast
 	u.mu.Lock()
@@ -177,8 +177,6 @@ func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefi
 	}
 	for _, n := range slices.Concat(c.Connected, c.Changed) {
 		u.byHop.within(n, over(&u.byHop))
-	}
-	for _, n := range c.Connected {
 		u.byGateway.within(n, over(&u.byGateway))
 	}
 	return prefixes
@@ -211,6 +209,7 @@ func (a *Applier) restoreUnicast(p netip.Prefix, held map[kernelRoute]struct{}) 
 // a.unicast.mu.
 func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, error) {
 	var refused []error
+	var tried []fib.NextHop
 	for _, hop := range a.unicast.nextHops(p) {
 		if hop == nh {
 			break
@@ -220,10 +219,12 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
 			continue
 		}
+		tried = append(tried, via...)
 		err = a.fib.Add(r)
 		switch {
 		case err == nil:
 			a.unicastInstalledLocked(p, unicastRoute{hop: hop, via: via}, refused)
+			a.unicast.setGateways(p, tried)
 			return true, nil
 		case gatewayRefused(err):
 			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
@@ -232,6 +233,7 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 			return err == nil, err
 		}
 	}
+	a.unicast.setGateways(p, tried)
 	return false, nil
 }
 

@@ -261,6 +261,42 @@ func TestUnicastResolvedRouteLostUnreported(t *testing.T) {
 	}
 }
 
+// A path the prefix prefers, which the kernel refused over the gateway its
+// next hop resolved to, is tried again when the routes of that gateway's
+// network change, though the route written went over another path; the
+// gateways it was refused over leave the index when the prefix goes.
+func TestUnicastRefusedResolvedPathTriedAgain(t *testing.T) {
+	for _, change := range []string{"connected", "changed"} {
+		t.Run(change, func(t *testing.T) {
+			a, kf, r := resolvingApplier(t)
+			r.set(loopback, router1)
+			kf.refuse[router1.Gw] = true // its network is gone
+			a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+			a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+			wantRoute(t, kf, sharedPrefix, fib.NextHop{Gw: hopB})
+
+			delete(kf.refuse, router1.Gw)
+			network := []netip.Prefix{netip.MustParsePrefix("fe80::/64")}
+			c := netlinkwatch.MainRouteChanges{Changed: network}
+			if change == "connected" {
+				c = netlinkwatch.MainRouteChanges{Connected: network}
+			}
+			if err := a.kernelRoutesChanged(c); err != nil {
+				t.Fatal(err)
+			}
+			wantRoute(t, kf, sharedPrefix, router1)
+
+			a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+			a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
+			a.unicast.mu.Lock()
+			defer a.unicast.mu.Unlock()
+			if len(a.unicast.byGateway.prefixes) != 0 || len(a.unicast.gateways) != 0 {
+				t.Errorf("gateways still indexed: %v", a.unicast.gateways)
+			}
+		})
+	}
+}
+
 // The index finds the addresses in a network, each zone of one, and forgets
 // an address with its last prefix.
 func TestHopIndex(t *testing.T) {
