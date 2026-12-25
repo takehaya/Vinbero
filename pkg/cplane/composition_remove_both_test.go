@@ -168,3 +168,16 @@ func TestScopePruneRemovesHeadendsDespiteAnUplink(t *testing.T) {
 		t.Errorf("the plugin still owns headends out of scope: %v", got)
 	}
 }
+
+// A composition whose uplink cannot be written still writes its EVPN
+// entries.
+func TestCompositionWritesEVPNDespiteAnUplink(t *testing.T) {
+	p, f := compositionOps(t)
+	f.uplinks[serviceKey(7, "192.0.2.1", 256, 32)] = bpf.OwnerRPC
+	if err := putComposition(p, desiredComposition(1)); err == nil {
+		t.Fatal("the refused uplink was not reported")
+	}
+	if len(f.fdb) != 1 || len(f.peers) != 1 {
+		t.Errorf("%d FDB entries and %d peers written, want 1 and 1", len(f.fdb), len(f.peers))
+	}
+}

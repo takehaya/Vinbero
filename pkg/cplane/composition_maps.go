@@ -75,8 +75,8 @@ type compositionMaps struct {
 	// (ManagerConfig.EVPNEntriesRemoved). May be nil.
 	fdbRemoved func()
 	// flushOwesReplay holds the owners whose flush took restored FDB
-	// entries along and has not succeeded yet: fdbRemoved is called when it
-	// has.
+	// entries along and has not removed the EVPN entries yet: fdbRemoved
+	// is called when it has.
 	flushOwesReplay map[bpf.OwnerTag]struct{}
 }
 
@@ -612,10 +612,10 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 func (s *compositionMaps) apply(owner bpf.OwnerTag, u []uplinkDesired, e []peerDesired) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.applyUplinks(owner, u, true); err != nil {
-		return err
-	}
-	return s.applyEVPN(owner, e, true)
+	// An uplink that cannot be written does not hold back the EVPN
+	// entries: they are written, and a restored entry the declaration
+	// names is handed over rather than swept.
+	return errors.Join(s.applyUplinks(owner, u, true), s.applyEVPN(owner, e, true))
 }
 
 // flush removes everything owner holds, the restored EVPN entries included.

@@ -699,11 +699,12 @@ a daemon restart, service entries, advertisements, local SIDs) are handled stric
 The host deletes them, and until the deletion finishes it holds cleanup pending and stops
 publication. Under `KEEP` and `REMOVE`, this deletion keeps the headend of groups that name
 sources. Even if the deletion fails, the groups that were to be deleted are removed from the
-record and are not written back by a later full apply. The MUP uplinks, the EVPN FDB entries
-and BD peers, and the headends are deleted independently, here as in the other flushes
-(unregistration, a narrowed scope) and in the prune of what a declaration no longer names: one
-that cannot be deleted does not keep the others forwarding, and the failures are reported
-together. In addition to the worker's timer, the
+record and are not written back by a later full apply. A MUP uplink that cannot be deleted does
+not keep the EVPN FDB entries and BD peers forwarding, and service entries that cannot be
+deleted do not keep the headends: the others are deleted all the same, and the deletion
+reports the failure. The other flushes (unregistration, a narrowed scope) do the same, and so
+does a composition for its uplinks and EVPN entries, whether it removes them or writes them.
+In addition to the worker's timer, the
 sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
