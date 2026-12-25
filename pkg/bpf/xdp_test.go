@@ -663,12 +663,12 @@ func TestXDPProgEndDT2(t *testing.T) {
 			XDP_REDIRECT,
 		},
 		{
-			"End.DT2 unknown unicast (pass to kernel)",
+			"End.DT2 unknown unicast (drop without a bridge)",
 			100, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10",
 			[]string{"fd00:1:100::10"}, 0,
 			100, "10.0.0.1", "192.0.2.100", true,
 			0, nil, 0, false,
-			XDP_PASS,
+			XDP_DROP,
 		},
 		{
 			"End.DT2 SL!=0 (drop)",
@@ -755,12 +755,12 @@ func TestXDPProgEndDT2M(t *testing.T) {
 			XDP_REDIRECT,
 		},
 		{
-			"End.DT2M unknown unicast (pass to kernel without bridge)",
+			"End.DT2M unknown unicast (drop without a bridge)",
 			100, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10",
 			[]string{"fd00:1:100::10"}, 0,
 			100, "10.0.0.1", "192.0.2.100", true,
 			0, nil, 0, false,
-			XDP_PASS,
+			XDP_DROP,
 		},
 	}
 
@@ -1795,6 +1795,7 @@ func TestXDPProgEndDX2NoSRH(t *testing.T) {
 func TestXDPProgEndDT2NoSRH(t *testing.T) {
 	h := newXDPTestHelper(t)
 	h.createSidFunctionWithBD("fd00:1:400::10/128", actionEndDT2, 50)
+	h.createFdbEntry(50, net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}, 1)
 
 	pkt, err := buildL2EncapsulatedPacketNoSRH(
 		net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:400::10"),
@@ -1802,11 +1803,8 @@ func TestXDPProgEndDT2NoSRH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to build packet: %v", err)
 	}
-	ret, _ := h.run(pkt)
-	if ret == XDP_REDIRECT || ret == XDP_PASS {
-		t.Logf("SUCCESS: End.DT2 no-SRH decap (ret=%d)", ret)
-	} else {
-		t.Errorf("Unexpected return %d for End.DT2 no-SRH", ret)
+	if ret, _ := h.run(pkt); ret != XDP_REDIRECT {
+		t.Errorf("End.DT2 no-SRH known unicast: action %d, want XDP_REDIRECT", ret)
 	}
 }
 

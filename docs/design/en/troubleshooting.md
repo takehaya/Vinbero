@@ -79,6 +79,7 @@ If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters belo
 | `REDIRECT_TC_HANDED` / `REDIRECT_TC_TX` | A redirect to a device that takes no XDP redirect (a bridge, a VLAN device, ...) was handed to tc, and tc sent it ([forwarding_model.md](forwarding_model.md#redirects-to-devices-that-take-no-xdp-redirect)) | Normal. `TX` can stay below `HANDED`, as GRO merges handed frames into one skb. `HANDED` growing while `TX` stays at 0 means tc does not run on the ingress port, a TCX program before it ends the chain, or the driver does not carry XDP metadata into the skb |
 | `REDIRECT_TC_META_FAIL` | Such a redirect could not be handed to tc, as the driver did not allow writing XDP metadata; native XDP drops it | Check whether the NIC driver supports XDP metadata |
 | `L2_HAIRPIN_DROP` | In an XDP-mode BD, the learned output port equaled the input port, so the frame was discarded to prevent hairpinning | Check which interface each MAC was learned on with `vinbero fdb list` |
+| `L2_NO_FLOOD_DROP` | End.DT2 / End.DT2M had to flood a frame (its destination MAC is not in the FDB, or is behind a remote PE) in a BD with neither a bridge (`bridge_name`) nor an xdp-mode port map, and discarded it. Handed to the kernel, the tenant's frame would enter the stack of the uplink it arrived on | Set `bridge_name` on the SID, or put the BD in xdp mode with its ports, so that the frame has ports to be flooded to. Known unicast to a local FDB entry is not affected |
 
 ### L2VPN BUM / multi-homing
 

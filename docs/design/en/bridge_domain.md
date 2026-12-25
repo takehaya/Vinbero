@@ -88,7 +88,7 @@ Frames that arrive on VLAN 100 of eth0 are handled as BD 100. A port of a VRF th
 After the SRv6 packet is decapsulated, the destination is looked up in the FDB of BD 100.
 
 - `bd_id` selects the FDB table in which the dst MAC of the inner frame is looked up. It is 0-65535; values out of range are rejected.
-- `bridge_name` is the Linux bridge device to flood the frame on when its destination MAC is not in the FDB.
+- `bridge_name` is the Linux bridge device to flood the frame on when its destination MAC is not in the FDB. It may be left out: an xdp-mode BD floods through its port map. With neither, such a frame is dropped and counted as `L2_NO_FLOOD_DROP` ([why](#why-the-decap-side-needs-a-bridge)).
 
 ### ③ BdPeerCreate registers remote PEs in a BD
 
@@ -116,10 +116,10 @@ A BD itself is an ID for scoping the FDB and conceptually needs no Linux bridge.
 
 ### Why the decap side needs a bridge
 
-On an FDB miss, there has to be a way to deliver the decapsulated frame to the local customer ports. Decapsulated frames are received on the uplink (the SRv6 transit interface), so passing them up with XDP_PASS does not get them to the customer ports. With a bridge, they can be flooded to the customer ports that are bridge members.
+On an FDB miss, there has to be a way to deliver the decapsulated frame to the local customer ports. Decapsulated frames are received on the uplink (the SRv6 transit interface), so passing them up with XDP_PASS would not get them to the customer ports. It would hand the tenant's frame to the uplink's own stack instead, as if the underlay had sent it, where a broadcast ARP or a multicast Neighbor Advertisement naming the underlay next hop's address could rewrite this node's neighbour entry for it. Without a bridge, outside an xdp-mode BD, such a frame is therefore dropped and counted as `L2_NO_FLOOD_DROP`; a known unicast to a local FDB entry is still sent to its port. With a bridge, they can be flooded to the customer ports that are bridge members.
 
 ```
-without bridge: decap → XDP_PASS → uplink kernel stack → never reaches the customer port
+without bridge: decap → XDP_DROP (L2_NO_FLOOD_DROP) → never reaches the customer port
 with bridge:    decap → bpf_redirect(bridge_ifindex) → bridge floods → reaches the customer port
 ```
 

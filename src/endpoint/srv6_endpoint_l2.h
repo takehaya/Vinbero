@@ -152,8 +152,8 @@ static __always_inline int dt2m_es_flood(struct xdp_md *ctx, __u16 bd_id, const 
 
 // Flood a frame after an FDB miss, or a remote hit on the receiving PE
 // (a routing loop or a stale entry): to tc when es leaves out some ports of
-// the BD, otherwise through the BD devmap in an xdp-mode BD, the bridge, or
-// the kernel without one.
+// the BD, otherwise through the BD devmap in an xdp-mode BD or the bridge.
+// Without either the frame is dropped.
 static __always_inline int fdb_flood_l2(
     struct xdp_md *ctx,
     __u16 bd_id,
@@ -173,8 +173,11 @@ static __always_inline int fdb_flood_l2(
         DEBUG_PRINT("FDB: flood, redirect to bridge ifindex %d\n", bridge_ifindex);
         return xdp_redirect_dev(ctx, bridge_ifindex);
     }
-    DEBUG_PRINT("FDB: flood, no bridge, passing to kernel\n");
-    return XDP_PASS;
+    // No port to flood to. XDP_PASS would hand the tenant's frame to the
+    // stack of the uplink it arrived on, as if the underlay had sent it: a
+    // broadcast ARP or a multicast NA naming the underlay next hop's address
+    // could rewrite this node's neighbour entry for it.
+    return xdp_drop_ctx(ctx, STATS_L2_NO_FLOOD_DROP);
 }
 
 // Send a frame to its local FDB port oif, unless es leaves that port out
@@ -212,7 +215,7 @@ static __always_inline int fdb_forward_local(
 //   handed to tc                 on FDB miss or remote hit with es
 //   devmap broadcast             on FDB miss or remote hit in an xdp-mode BD
 //   redirect to bridge_ifindex   on FDB miss or remote hit (when bridge configured)
-//   XDP_PASS                     when no bridge configured
+//   drop (L2_NO_FLOOD_DROP)      on FDB miss or remote hit with neither
 static __always_inline int fdb_forward_l2(
     struct xdp_md *ctx,
     struct ethhdr *inner_eth,

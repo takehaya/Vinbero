@@ -79,6 +79,7 @@ vinbero stats slot reset
 | `REDIRECT_TC_HANDED` / `REDIRECT_TC_TX` | XDP の redirect を受けない device (bridge、VLAN device など) への redirect を tc へ渡し、tc が送った ([forwarding_model.md](forwarding_model.md#xdp-の-redirect-を受けない-device-への転送)) | 正常。GRO が渡したフレームを 1 つの skb にまとめるので、`TX` が `HANDED` より少ないこともある。`HANDED` が増えても `TX` が 0 のままなら、入口のポートで tc が動いていないか、その前の TCX の program が chain を終えているか、driver が XDP の metadata を skb へ移していない |
 | `REDIRECT_TC_META_FAIL` | driver が XDP の metadata を書かせず、そうした redirect を tc へ渡せなかった。native XDP では破棄される | NIC driver が XDP の metadata に対応しているか確認する |
 | `L2_HAIRPIN_DROP` | XDP モード BD で学習済み出力ポートが入力ポートと一致したためヘアピン防止で破棄した | `vinbero fdb list` で MAC 学習先インターフェースを確認する |
+| `L2_NO_FLOOD_DROP` | End.DT2 / End.DT2M が、bridge (`bridge_name`) も xdp モードの port の map も無い BD でフレームを flood するところだった (宛先 MAC が FDB に無いか、remote PE の向こうにある) ので破棄した。kernel へ渡すと、tenant のフレームが受信した uplink の stack に入る | SID に `bridge_name` を設定するか、BD を xdp モードにして port を入れ、flood 先の port を用意する。local の FDB entry あての既知のユニキャストには影響しない |
 
 ### L2VPN BUM / Multi-homing
 
