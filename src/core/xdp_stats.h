@@ -54,7 +54,7 @@ enum stats_counter {
     STATS_ECMP_DEAD_DROP     = 36,  // dropped: ECMP group has zero live paths
     STATS_DECAP_PROTO_DROP   = 37,  // dropped: unsupported inner protocol on decap (End.DT46, USD, L2 decap)
     STATS_USID_DROP          = 38,  // dropped: uSID (uN/uA/uT) invalid aux, FIB drop, or re-dispatch failure
-    STATS_REPLACE_CSID_DROP  = 39,  // dropped: REPLACE-CSID invalid aux, SRH bounds, FIB drop, or re-dispatch failure
+    STATS_REPLACE_CSID_DROP  = 39,  // dropped: REPLACE-CSID invalid aux, SRH bounds, or FIB drop
     STATS_GTP_DROP           = 40,  // dropped: GTP-U / MUP validation, args offset, or encap/decap failure
     STATS_SERVICE_PROXY_DROP = 41,  // dropped: service proxy (End.AS/AD/AM) forward or return-circuit failure
     STATS_L2_HAIRPIN_DROP    = 42,  // dropped: L2 unicast same-port hairpin
@@ -66,6 +66,8 @@ enum stats_counter {
     STATS_ES_FLOOD_HANDED    = 46,  // handed to tc, which sends a copy to each port left in
     STATS_ES_FLOOD_META_FAIL = 47,  // not handed: no room for XDP metadata; the BD's segment decides for all its ports
     STATS_ES_FLOOD_TC_TX     = 48,  // tc: copies sent to the ports left in
+    // A next segment that is a SID of this node (endpoint_local_redispatch).
+    STATS_LOCAL_HANDOFF_DROP = 54,  // dropped: that SID is held for removal, or the hand-off to its slot failed (tail-call limit, empty slot)
     STATS_MAX,
 };
 

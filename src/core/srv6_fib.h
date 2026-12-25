@@ -314,6 +314,11 @@ static __always_inline int srv6_fib_redirect(
 
 #define FIB_ENCAP_STRICT_DROP          0
 #define FIB_ENCAP_ALLOW_NO_NEIGH_PASS  1
+// The encap's DA is a SID of this node, which the caller runs next
+// (endpoint_local_redispatch): build the packet, skip the lookup and
+// return ENCAP_BUILT, which is no XDP action.
+#define FIB_ENCAP_BUILD_ONLY           2
+#define ENCAP_BUILT                    0x40
 
 static __always_inline int fib_encap_result_to_xdp_action(
     struct xdp_md *ctx,

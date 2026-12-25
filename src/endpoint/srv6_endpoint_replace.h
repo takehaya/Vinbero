@@ -252,9 +252,7 @@ static __always_inline int replace_exhaust_container(
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     int local_action;
     if (!is_endx && endpoint_local_redispatch(ctx, l3_offset, &local_action))
-        return local_action == XDP_DROP
-                   ? xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP)
-                   : local_action;
+        return local_action;
     // End.X(REP) keeps the ingress context: its aux leading bytes
     // are a real nexthop, not a VRF ifindex. End(REP)/End.T(REP)
     // resolve through aux_vrf_or_ingress_ifindex -- zero for a
@@ -480,9 +478,7 @@ static __always_inline int process_end_replace_core(
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     int local_action;
     if (!is_endx && endpoint_local_redispatch(ctx, l3_offset, &local_action))
-        return local_action == XDP_DROP
-                   ? xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP)
-                   : local_action;
+        return local_action;
     // Same VRF resolution as the R06-R10 branch above.
     return usid_forward(ctx, is_endx ? aux->usid.nexthop : NULL,
                         l3_offset,
