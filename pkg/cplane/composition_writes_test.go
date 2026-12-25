@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -160,5 +161,30 @@ func TestCompositionRemovesEachMACOfStalePeersOnce(t *testing.T) {
 	}
 	if o := maps.peers[bpf.BdPeerKey{BdId: 100, Index: moved.PeerIndex}]; o != p.owner {
 		t.Fatalf("moved MAC points at a slot owned by %q", o)
+	}
+}
+
+// An entry that has the declared value but not the owner's record is
+// written as before: a missing record is put back, and another owner's
+// record refuses the write.
+func TestCompositionWritesAnEqualMACWithoutTheOwnersRecord(t *testing.T) {
+	for _, other := range []bpf.OwnerTag{"", "plugin:other"} {
+		p, maps := evpnUpdateFixture(t)
+		if err := putComposition(p, evpnMACSet(1, 2)); err != nil {
+			t.Fatal(err)
+		}
+		k := fk(100, mustMAC(t, evpnMAC(0)))
+		if other == "" {
+			delete(maps.fdb, k)
+		} else {
+			maps.fdb[k] = other
+		}
+		err := putComposition(p, evpnMACSet(2, 3))
+		if other == "" && (err != nil || maps.fdb[k] != p.owner) {
+			t.Fatalf("missing record: apply = %v, owner %q, want the record put back", err, maps.fdb[k])
+		}
+		if other != "" && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			t.Fatalf("another owner's record: apply = %v, want %v", err, bpf.ErrEntryOwnerMismatch)
+		}
 	}
 }
