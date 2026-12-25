@@ -687,6 +687,9 @@ func TestBumRebuildRestoresEntriesTheKernelRemoved(t *testing.T) {
 	if uint32(link.Attrs().Index) != ac {
 		t.Skipf("the device came back as ifindex %d, not %d", link.Attrs().Index, ac)
 	}
+	if err := netlink.LinkSetUp(link); err != nil { // a move sets it down
+		t.Fatal(err)
+	}
 
 	if err := s.SyncBD(bumTestBD); err != nil {
 		t.Fatal(err)
@@ -744,6 +747,9 @@ func TestBumRebuildLeavesFailedPutsAlone(t *testing.T) {
 		t.Skipf("cannot create a dummy with a chosen ifindex: %v", err)
 	}
 	t.Cleanup(func() { _ = netlink.LinkDel(d) })
+	if err := netlink.LinkSetUp(d); err != nil {
+		t.Fatal(err)
+	}
 	s.retryPoll = 5 * time.Millisecond
 	startWatch(t, s)
 	waitUntil(t, "the slot is not back after its device appeared", func() bool { return !s.retryPending() })
