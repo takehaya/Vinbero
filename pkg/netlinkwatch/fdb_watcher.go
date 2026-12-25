@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -464,7 +465,7 @@ func (w *FDBWatcher) announceIfLocal(sinks []MACSink, bdID uint16, mac net.Hardw
 // unknown means the dump failed: nothing is known about those bridges.
 type bridgeFDB struct {
 	bds     map[uint16]struct{}     // BDs with a registered bridge
-	held    map[bpf.FdbKey]struct{} // every MAC the bridges hold
+	held    map[bpf.FdbKey][]uint32 // every MAC the bridges hold, with the ports they hold it on
 	devices map[bpf.FdbKey]struct{} // the MACs that are a port's or a bridge's own address
 	unknown bool
 }
@@ -477,6 +478,19 @@ func (f *bridgeFDB) holds(k bpf.FdbKey) bool {
 	}
 	_, ok := f.held[k]
 	return ok
+}
+
+// holdsOn reports, for DeleteLearnedFdbOnPorts, whether the bridge still has
+// an entry for k on a port lost selects, or might have. A MAC it holds only on
+// another port is not held there: XDP has seen the host on the lost port
+// since, and the bridge sends no notification about that port.
+func (f *bridgeFDB) holdsOn(lost func(oif uint32) bool) func(bpf.FdbKey) bool {
+	return func(k bpf.FdbKey) bool {
+		if f.unknown {
+			return f.holds(k)
+		}
+		return slices.ContainsFunc(f.held[k], lost)
+	}
 }
 
 // mayAdvertise reports whether a local MAC of the BD may be advertised: the BD
@@ -503,7 +517,7 @@ func (w *FDBWatcher) dumpBridgeFDB() *bridgeFDB {
 	w.mu.RUnlock()
 	f := &bridgeFDB{
 		bds:     make(map[uint16]struct{}, len(bdOf)),
-		held:    make(map[bpf.FdbKey]struct{}),
+		held:    make(map[bpf.FdbKey][]uint32),
 		devices: make(map[bpf.FdbKey]struct{}),
 	}
 	for _, bd := range bdOf {
@@ -525,7 +539,7 @@ func (w *FDBWatcher) dumpBridgeFDB() *bridgeFDB {
 			continue
 		}
 		k := bpf.FdbKey{BdId: bd, Mac: [6]byte(n.HardwareAddr)}
-		f.held[k] = struct{}{}
+		f.held[k] = append(f.held[k], uint32(n.LinkIndex))
 		if w.isDeviceAddress(n) {
 			f.devices[k] = struct{}{}
 		}
@@ -770,9 +784,12 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 // flushes a port in an xdp-mode BD, or the MACs of a tc-mode BD that XDP
 // learned without the bridge: remote PEs would send to the dead port until
 // ageing. A route's or an operator's entry stays, and so does one the
-// bridge of a tc-mode BD still holds: the bridge keeps its static entries
-// over a loss of carrier and sends no notification that would write them
-// back, and it reports the removal of a dynamic one itself. It returns how
+// bridge of a tc-mode BD still holds on a lost port: the bridge keeps its
+// static entries over a loss of carrier and sends no notification that would
+// write them back, and it reports the removal of a dynamic one itself. One it
+// holds on another port goes: the host moved to the lost port without the
+// bridge seeing it, and the bridge's removal from the old port leaves the
+// entry and its RT2 (forgetFromBridge). It returns how
 // many MACs it removed; on an error, those removed before it are withdrawn
 // too. When the dump of the bridges failed, the MACs of tc-mode BDs all stay
 // and the error asks the caller to try again.
@@ -780,7 +797,7 @@ func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
 	kernel := w.dumpBridgeFDB()
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holds)
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holdsOn(lost))
 	if err == nil && kernel.unknown {
 		err = errors.New("the bridge FDB could not be read: the MACs of tc-mode bridge domains stay for now")
 	}
@@ -830,24 +847,38 @@ func (w *FDBWatcher) applyNeighUpdate(update netlink.NeighUpdate, live bool) {
 		w.learnFromBridge(sinks, bdID, &neigh, live)
 
 	case unix.RTM_DELNEIGH:
-		// An expiry of a MAC XDP is still seeing only means the bridge lost
-		// sight of it (the host sends to remote MACs, which XDP encapsulates
-		// past the bridge). Keep it; the aging pass removes it once XDP stops
-		// seeing it too.
-		if neigh.State&netlink.NUD_STALE != 0 && w.mapOps.LocalFdbSeen(bdID, mac, recentlySeen) {
-			return
-		}
-		w.localMu.Lock()
-		defer w.localMu.Unlock()
-		if err := w.mapOps.DeleteLearnedFdb(bdID, net.HardwareAddr(mac), uint32(neigh.LinkIndex)); err != nil {
-			w.logger.Debug("Failed to delete FDB entry from BPF map",
-				zap.String("mac", mac.String()),
-				zap.Uint16("bd_id", bdID),
-				zap.Error(err))
-		}
-		w.notifyMAC(sinks, bdID, mac, false)
-		w.releaseLocal(bdID, mac)
+		w.forgetFromBridge(sinks, bdID, &neigh)
 	}
+}
+
+// forgetFromBridge applies the bridge's removal of one FDB entry: it removes
+// the local entry the bridge's port had and withdraws the MAC. An expiry of a
+// MAC XDP is still seeing only means the bridge lost sight of it (the host
+// sends to remote MACs, which XDP encapsulates past the bridge). Keep it; the
+// aging pass removes it once XDP stops seeing it too. A local entry that
+// DeleteLearnedFdb keeps (on another port, static or owned) keeps its RT2
+// too: on another port, the host moved there and XDP learned it while the
+// bridge still held the old port. A failed delete still withdraws: the bridge
+// says the MAC is gone. The claimer hears of every removal; it keeps its
+// claim while a dynamic local entry is left.
+func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netlink.Neigh) {
+	mac := neigh.HardwareAddr
+	if neigh.State&netlink.NUD_STALE != 0 && w.mapOps.LocalFdbSeen(bdID, mac, recentlySeen) {
+		return
+	}
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	err := w.mapOps.DeleteLearnedFdb(bdID, net.HardwareAddr(mac), uint32(neigh.LinkIndex))
+	if err != nil {
+		w.logger.Debug("Failed to delete FDB entry from BPF map",
+			zap.String("mac", mac.String()),
+			zap.Uint16("bd_id", bdID),
+			zap.Error(err))
+	}
+	if err != nil || !w.mapOps.LocalFdbSeen(bdID, mac, 0) {
+		w.notifyMAC(sinks, bdID, mac, false)
+	}
+	w.releaseLocal(bdID, mac)
 }
 
 // learnFromBridge applies one bridge FDB entry. The address of a bridge port
