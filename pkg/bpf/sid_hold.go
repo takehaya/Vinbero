@@ -258,9 +258,10 @@ type sidInstall struct {
 	key          *LpmKeyV6
 	owner        OwnerTag
 	row          sidIdentRow
-	named        bool // the install names an identity
-	writeRow     bool // a row naming the caller is to be written
-	dropRow      bool // a row names someone else: an identity change, or a row a crash left
+	named        bool        // the install names an identity
+	writeRow     bool        // a row naming the caller is to be written
+	dropRow      bool        // a row names someone else: an identity change, or a row a crash left
+	droppedRow   sidIdentRow // the row dropRow deletes, put back while the old entry stays
 	newKey       bool
 	live         bool             // a live entry is there: old
 	old          SidFunctionEntry // put back when its owner row cannot be written
@@ -309,7 +310,7 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 		if m.sidHoldTime > 0 && hasRow && !(row.owner() == OwnerRPC && owner == OwnerRPC) {
 			return nil, &SIDHeldError{Prefix: lpmKeyV6ToString(key), Owner: row.owner(), Identity: row.identity()}
 		}
-		p.dropRow, p.superseded, p.live, p.old = hasRow, cur.AuxIndex, true, cur
+		p.dropRow, p.droppedRow, p.superseded, p.live, p.old = hasRow, row, cur.AuxIndex, true, cur
 	default: // a row here was left by a crash: it goes first, so it can never name the new SID
 		p.newKey, p.dropRow = true, hasRow
 	}
@@ -419,7 +420,9 @@ func (m *MapOperations) heldError(key *LpmKeyV6, row sidIdentRow, hasRow bool) e
 // writeSidInstall writes p with entry: a row already at the key that names
 // someone else goes first, then a new key's row ahead, the owner row and the
 // entry (writeOwnerAndEntry), and an existing key's row behind. Rows this
-// install added go again when it fails; no failure deletes an entry.
+// install added go again when it fails, and a row it deleted comes back
+// while the live entry it named is still there; no failure deletes an entry.
+// The row goes first so that a crash cannot leave it naming the new entry.
 func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) error {
 	if p.dropRow {
 		if err := m.deleteSidIdentRow(p.key); err != nil {
@@ -441,6 +444,7 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 		if rowAdded {
 			_ = m.deleteSidIdentRow(p.key)
 		}
+		m.restoreDroppedRow(p)
 		var w sidWriteError
 		if errors.As(err, &w) {
 			return m.sidCapacityError(w.what, w.err)
@@ -454,6 +458,26 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 		}
 	}
 	return nil
+}
+
+// restoreDroppedRow puts back the identity row a failed install of p deleted
+// in front of a live entry that is still there, so that entry keeps its
+// identity: its removal holds it for its owner, who can install over it.
+func (m *MapOperations) restoreDroppedRow(p *sidInstall) {
+	if !p.dropRow || !p.live {
+		return
+	}
+	cur, exists, err := m.exactSidFunctionEntry(p.key)
+	if err == nil && (!exists || cur != p.old) {
+		return // the entry is not the one the row named
+	}
+	if err == nil {
+		err = m.sidIdents.Put(p.key, &p.droppedRow)
+	}
+	if err != nil {
+		m.sidLog().Warn("SID identity not put back after a failed install; the SID is unknown",
+			zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(err))
+	}
 }
 
 // writeOwnerAndEntry writes the caller's owner row, unless it is there, and
