@@ -833,6 +833,10 @@ operator から見える制限は次の 3 つです。
 は guest の alloc に確保させてから書きます。呼び出しが返った後、host は
 guest memory への参照を持ちません。linear memory は grow で移動しうる
 ためです。
+host が書いた入力の buffer は呼び出しが返った後に、`handle_events` が返した
+status の buffer は host が写した後に、host が guest の `free` を呼んで返します。
+guest はどちらも解放しません。同じ領域を 2 回 `free` すると、free list を持つ
+allocator は同じ番地を 2 か所に渡します。
 
 guest が export するもの。
 

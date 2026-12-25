@@ -108,6 +108,7 @@ Local SID declarations for a context guest should be made after the replay barri
 | BGP advertisement | `advertise`, context family, VRF/locator scope, allocated SID ownership |
 
 One entry that fails these checks makes the host refuse the whole composition, so a controller should leave such entries out rather than submit them.
+The context family is checked only for a composition's advertisements, which name a context. A set sent with `Client.ApplyAdvertise` names none: the host checks it against the registration as it checks every advertisement (the `advertise` capability, a family the host can originate, the opaque families, VRFs and locators of the scope, SID ownership, the claimed behaviors and the granted metadata), not against the families of the input contexts, so a plugin may originate a family it does not receive.
 The capabilities, the headend prefixes and the VRFs are in the grants (`guest.Grants()`).
 The rest of a MUP uplink's scope is in the envelope: `InputContext.MUPOutput` holds the context's delegated MUP route types, `endpoint_prefixes` and `teid_prefixes`, and `MUPOutputScope.Uplink` reports why the host would refuse an uplink.
 `MUPOutput` is nil when the host does not send it: a host older than the field, or an envelope that would pass `max_buffer_bytes` with it, from which the host leaves it out before the call timeout.

@@ -138,6 +138,7 @@ context guest の local SID の宣言は、replay の barrier の後に行って
 | BGP の広告 | `advertise`、context の family、VRF と locator の scope、確保した SID の所有権 |
 
 これらの検査に通らない entry が 1 つあると、host は composition 全体を拒否するので、controller はそうした entry を送らずに除いてください。
+context の family を検査するのは、context を名指す composition の広告だけです。`Client.ApplyAdvertise` で送る集合は context を名指さないので、host はほかの広告と同じく登録で検査し (`advertise` capability、host が広告できる family か、scope の opaque family と VRF と locator、SID の所有、claim した behavior、許可された metadata)、input context の family では検査しません。plugin は受け取らない family の経路も広告できます。
 capability、headend の prefix、VRF は grants (`guest.Grants()`) にあります。
 MUP の uplink の scope の残りは envelope にあります。`InputContext.MUPOutput` は context が委譲する MUP の route type、`endpoint_prefixes`、`teid_prefixes` を持ち、`MUPOutputScope.Uplink` は host が uplink を拒否する理由を返します。
 host がそれを送らないとき `MUPOutput` は nil です。この field より古い host のときと、それを入れると envelope が `max_buffer_bytes` を超えるときで、後者では host は call timeout より先にこの field を外します。

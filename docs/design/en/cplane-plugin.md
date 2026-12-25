@@ -859,6 +859,10 @@ What crosses the boundary is byte buffers in linear memory, with protobuf carryi
 structure (`proto/vinbero/v1/cplane_plugin.proto`). Buffers are owned by the guest; the
 host has the guest's alloc reserve space before it writes. After a call returns, the host
 holds no reference to guest memory, because linear memory can move when it grows.
+The host calls the guest's `free` for the input buffer it wrote, after the call returns,
+and for the status buffer `handle_events` returned, after it has copied it. The guest must
+not free either: a second `free` of one region makes an allocator with a free list hand
+out the same address twice.
 
 What the guest exports:
 
