@@ -18,7 +18,7 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 
 - PE は、`receive_prefixes` (`pe1.json`、`pe2.json`) の中にある peer の session にだけ headend の entry を入れます。既定は `--headend-prefix` で許可した IPv4 の prefix で、設定した prefix は、log に警告を出したうえで許可の範囲に切り詰めます。host は、entry が 1 つでも許可の外にあると headend の集合全体を拒否するので、許可の外にある peer の session が 1 つあるだけで、headend の更新がすべて止まってしまうためです。
 - argument 付きの SID 1 つがすべての local session を受け持つので、session ごとに違う `session_arg` を使えます。endpoint はそのどれも受け付け、peer がまだ使っている間は `prev_session_arg` も受け付けます。`AuxRaw` に入る argument は異なる値で 63 個までです。入らなかった argument は controller が警告の log に出し、その traffic は drop されます。
-- host が拒否した宣言 (headend の集合、`AuxRaw` を含む local SID、広告) は、host が適用するまで tick ごとに宣言し直します。`test.sh` と同じように、plugin は `--tick-ms` を付けて登録してください。
+- host が拒否した宣言 (`AuxRaw` を含む local SID、広告、`input_context` がない場合の headend の集合) は、host が適用するまで tick ごとに宣言し直します。`test.sh` と同じように、plugin は `--tick-ms` を付けて登録してください。`input_context` がある場合、拒否された headend の group は host が自分で再試行します。host が宣言を開くこと自体を拒否した場合は、宣言し直しません。host がそうするのは、登録で許可していない capability の宣言です。
 
 ## ビルドと実行
 

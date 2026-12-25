@@ -18,7 +18,7 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 
 - A PE installs a headend entry only for a peer session inside `receive_prefixes` (`pe1.json`, `pe2.json`). They default to the IPv4 prefixes granted with `--headend-prefix`, and a configured prefix is clipped to those grants with a warning in the log: the host refuses a whole headend set when one entry falls outside the grants, so one peer session outside them would otherwise stop every headend update.
 - One parameterized SID serves every local session, so the sessions may carry different `session_arg` values: the endpoint accepts each of them, and `prev_session_arg` too while a peer still uses it. `AuxRaw` holds at most 63 distinct arguments; the controller logs a warning naming the ones left out, whose traffic is dropped.
-- A declaration the host refuses (the headend set, the local SID with its `AuxRaw`, the advertisements) is declared again at every tick until the host applies it, so register the plugin with `--tick-ms`, as `test.sh` does.
+- A declaration the host refuses (the local SID with its `AuxRaw`, the advertisements, and without `input_context` the headend set) is declared again at every tick until the host applies it, so register the plugin with `--tick-ms`, as `test.sh` does. With `input_context`, the host retries a refused headend group itself. A declaration the host refuses to open, which it does for a capability the registration does not grant, is not repeated.
 
 ## Build and run
 

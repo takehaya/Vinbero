@@ -578,6 +578,23 @@ func TestController_RefusedHeadendBeginIsNotRetried(t *testing.T) {
 	}
 }
 
+// A registration without the advertise capability, or a daemon that cannot
+// originate routes, has its advertisements refused at begin, which no retry
+// changes, so Tick does not repeat them.
+func TestController_RefusedAdvertiseBeginIsNotRetried(t *testing.T) {
+	host := &refusingKindHost{fakeHost: newFakeHost(), refuse: cplane.Advertise}
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Tick(1)
+	ctrl.Tick(2)
+	if host.begins != 1 {
+		t.Fatalf("opened %d advertise declarations, want the one refused", host.begins)
+	}
+}
+
 // refusingKindHost refuses to open declarations of one kind, as the host does
 // for a capability the registration did not grant.
 type refusingKindHost struct {
