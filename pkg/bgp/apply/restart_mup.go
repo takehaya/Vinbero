@@ -360,7 +360,8 @@ func (a *Applier) releaseRetainedMUPGatesLocked(rm *retainedMUPState, out *Retai
 // retrySweepRetainedMUPLocked lists again the maps whose listing failed and,
 // once SweepRetained ran, removes what they show of the earlier run and
 // retries releasing any retained MUP gates whose release failed. It returns
-// how many listings, removals and releases still fail. Caller holds mupMu.
+// how many listings and releases still fail; a failed removal is counted by
+// the queue it waits in. Caller holds mupMu.
 func (a *Applier) retrySweepRetainedMUPLocked() int {
 	rm := a.mupRetained
 	if rm == nil {
@@ -371,7 +372,10 @@ func (a *Applier) retrySweepRetainedMUPLocked() int {
 	if len(rm.unlisted) > 0 {
 		out.Failed += a.relistRetainedMUPLocked(rm)
 		if rm.swept {
-			a.sweepRetainedMUPEntriesLocked(rm, &out, &errs)
+			// A removal that fails here is queued (mupT1STStale, owned
+			// cleanup), and the tracked pass counts those queues.
+			var entries RetainedSweep
+			a.sweepRetainedMUPEntriesLocked(rm, &entries, &errs)
 		}
 	}
 	if !rm.swept {

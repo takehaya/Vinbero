@@ -159,7 +159,7 @@ func TestRoutePolicyNormalize_ConditionsAndActions(t *testing.T) {
 					Med:            &MedModAction{Op: MedModAdd, Value: -50},
 					AsPrepend:      &AsPrependAction{ASN: 0, Repeat: 3},
 					Community:      &CommunityModAction{Op: CommunityModAdd, Values: []string{"65001:100", "no-export"}},
-					ExtCommunity:   &CommunityModAction{Op: CommunityModReplace, Values: []string{"rt:65001:100", "rt:1.0:100", "rt:192.0.2.1:10", "rt:2001:db8::1:10", "soo:65001:200", "encap:gre", "lb:65001:1000", "valid"}},
+					ExtCommunity:   &CommunityModAction{Op: CommunityModReplace, Values: []string{"rt:65001:100", "rt:1.0:100", "rt:65536:100", "soo:4294967295:1", "rt:0.65000:1", "rt:065000:1", "rt:070000:01", "rt:192.0.2.1:10", "rt:2001:db8::1:10", "soo:65001:200", "encap:gre", "lb:65001:1000", "valid"}},
 					LargeCommunity: &CommunityModAction{Op: CommunityModRemove, Values: []string{"^65001:.*:100$"}},
 					NextHop:        "self",
 				},
@@ -239,8 +239,17 @@ func TestRoutePolicyNormalize_ConditionsAndActions(t *testing.T) {
 		{"community add invalid value", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{Community: &CommunityModAction{Op: CommunityModAdd, Values: []string{"65536:1"}}},
 		}}}},
-		{"ext_community add plain 4-octet ASN", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
-			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:65536:1"}}},
+		{"ext_community add 4-octet ASN with a 32-bit value", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:65536:65536"}}},
+		}}}},
+		{"ext_community add dotted ASN with a 32-bit value", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:1.0:65536"}}},
+		}}}},
+		{"ext_community add IPv4-mapped IPv6 administrator", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:::ffff:192.0.2.1:1"}}},
+		}}}},
+		{"ext_community add ASN beyond 32 bits", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:4294967296:1"}}},
 		}}}},
 		{"ext_community add uppercase validation", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"VALID"}}},
@@ -314,4 +323,88 @@ func TestPolicyAssignmentNormalize(t *testing.T) {
 			t.Errorf("bad[%d] = %+v: expected error, got nil", i, b)
 		}
 	}
+}
+
+func TestExactExtCommunityValue(t *testing.T) {
+	cases := []struct {
+		in, sub, canon string
+		ok             bool
+	}{
+		{"rt:65000:100", "rt", "65000:100", true},
+		{"rt:70000:100", "rt", "70000:100", true},
+		{"rt:1.4464:100", "rt", "70000:100", true},
+		{"rt:0.65000:100", "rt", "0.65000:100", true},
+		{"SOO:192.0.2.1:7", "SOO", "192.0.2.1:7", true},
+		{"rt:70000", "", "", false},
+		{"rt:70000:70000", "", "", false},
+		{"rt:065000:1", "", "", false},
+		{"rt:1.2.3:100", "", "", false},
+		{"rt:65000:.*", "", "", false},
+		{`rt:^1\.4464:100$`, "", "", false},
+		{"rt:2001:db8::1:10", "", "", false},
+		{"lb:65000:1000", "", "", false},
+	}
+	for _, tc := range cases {
+		sub, id, ok := ExactExtCommunityValue(tc.in)
+		if ok != tc.ok || sub != tc.sub || (ok && id.String() != tc.canon) {
+			t.Errorf("ExactExtCommunityValue(%q) = %q, %v, %v; want %q, %q, %v", tc.in, sub, id, ok, tc.sub, tc.canon, tc.ok)
+		}
+	}
+}
+
+func TestCheckMatchable_ExtCommunity(t *testing.T) {
+	good := []string{
+		"rt:65000:100", "rt:70000:100", "rt:1.4464:100", "soo:192.0.2.1:7",
+		"rt:70000", "rt:4294967295", "rt:04294967295", // GoBGP's 32-bit community form
+		"rt:65000:.*", `rt:^1\.4464:.*$`, "rt:2001:db8::1:10", "lb:65000:1000", "encap:vxlan",
+		// No valid value, but one with a dot goes to GoBGP as written, where
+		// a dot is a wildcard (rt:1.2.3:100 matches 10203:100).
+		"rt:1.2.3:100", "rt:65.00:100", "rt:1.2:70000", "soo:192.0.2.300:1",
+		"rt:1.4464:70000", "rt:1.70000:1", "soo:192.0.2.300:70000", "rt:1.2.3.4.5.6.7.8.9.10.11:1",
+	}
+	bad := []string{
+		"rt:4294967296", "rt:04294967296", "rt:4294967296:1", "rt:70000:70000", "rt:65000:4294967296",
+		"rt:065000:1", "rt:65000:01", "soo:4294967296:1",
+	}
+	for _, e := range good {
+		ds, err := DefinedSet{Type: DefinedSetExtCommunity, Name: "s", List: []string{e}}.Normalize()
+		if err != nil {
+			t.Fatalf("Normalize(%q): %v", e, err)
+		}
+		if err := ds.CheckMatchable(); err != nil {
+			t.Errorf("CheckMatchable set entry %q: %v", e, err)
+		}
+		p := rmPolicy(e)
+		if _, err := p.Normalize(); err != nil {
+			t.Fatalf("Normalize remove %q: %v", e, err)
+		}
+		if err := p.CheckMatchable(); err != nil {
+			t.Errorf("CheckMatchable remove %q: %v", e, err)
+		}
+	}
+	for _, e := range bad {
+		// Normalize keeps accepting them, so that a set written before still
+		// loads.
+		ds, err := DefinedSet{Type: DefinedSetExtCommunity, Name: "s", List: []string{"rt:65000:1", e}}.Normalize()
+		if err != nil {
+			t.Fatalf("Normalize(%q): %v", e, err)
+		}
+		if err := ds.CheckMatchable(); err == nil {
+			t.Errorf("CheckMatchable set entry %q: no error", e)
+		}
+		if err := rmPolicy(e).CheckMatchable(); err == nil {
+			t.Errorf("CheckMatchable remove %q: no error", e)
+		}
+	}
+	// Other set types are not ext_community patterns.
+	if err := (DefinedSet{Type: DefinedSetCommunity, Name: "c", List: []string{"rt:70000:70000"}}).CheckMatchable(); err != nil {
+		t.Errorf("CheckMatchable community set: %v", err)
+	}
+}
+
+func rmPolicy(v string) RoutePolicy {
+	return RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+		Name:    "10",
+		Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModRemove, Values: []string{v}}},
+	}}}
 }

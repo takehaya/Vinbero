@@ -98,7 +98,8 @@ func (m *ResourceManager) adoptBridgeDevice(link netlink.Link, name string, plan
 // other record, with a warning: a VRF that listed one would fail to enslave
 // it at the next start. A bridge already gone outside Vinbero, or whose name
 // another kind of device has now, drops only its own name: what went with it
-// is not known.
+// is not known. Nor is it when the interfaces cannot be listed before the
+// delete: the bridge is deleted and drops only its own name.
 func (m *ResourceManager) DeleteBridge(name string) error {
 	link, err := netlink.LinkByName(name)
 	var gone []memberPort
@@ -116,12 +117,18 @@ func (m *ResourceManager) DeleteBridge(name string) error {
 			gone = []memberPort{{name: name}}
 			break
 		}
-		before, err := listLinksRetried()
-		if err != nil {
-			return fmt.Errorf("bridge %s: list the interfaces: %w", name, err)
-		}
+		// A listing that fails does not refuse the delete: without it only
+		// the bridge leaves the member records, as when the listing after
+		// the delete fails.
+		before, listErr := listLinks()
 		if err := netlink.LinkDel(link); err != nil {
 			return fmt.Errorf("delete bridge %s: %w", name, err)
+		}
+		if listErr != nil {
+			m.logger.Warn("bridge deleted, but the interfaces before its delete cannot be listed; only the bridge leaves the member records",
+				zap.String("name", name), zap.Error(listErr))
+			gone = []memberPort{{name: name, link: link}}
+			break
 		}
 		gone = m.linksGoneWith(name, link, before)
 	case errors.As(err, &netlink.LinkNotFoundError{}):
@@ -238,8 +245,11 @@ func (m *ResourceManager) createBridgeNetlink(name string, plan *memberPlan) (ui
 	return uint32(link.Attrs().Index), nil
 }
 
-// listLinksRetried lists the host's interfaces, tried again while the
-// kernel interrupts the dump (an interface changed while it ran).
+// listLinks lists the host's interfaces, tried again while the kernel
+// interrupts the dump (an interface changed while it ran). A variable, so
+// that tests can make the listing fail.
+var listLinks = listLinksRetried
+
 func listLinksRetried() ([]netlink.Link, error) {
 	var err error
 	for range dumpAttempts {
@@ -261,7 +271,7 @@ func listLinksRetried() ([]netlink.Link, error) {
 // second listing fails, only the bridge counts.
 func (m *ResourceManager) linksGoneWith(name string, bridge netlink.Link, before []netlink.Link) []memberPort {
 	bridgePort := memberPort{name: name, link: bridge}
-	after, err := listLinksRetried()
+	after, err := listLinks()
 	if err != nil {
 		m.logger.Warn("bridge deleted, but the interfaces deleted with it cannot be listed; only the bridge leaves the member records",
 			zap.String("name", name), zap.Error(err))

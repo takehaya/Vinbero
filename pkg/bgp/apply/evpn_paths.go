@@ -190,9 +190,7 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 	if ev.IsWithdraw {
 		r, withdrawnPE = nil, ev.EVPN.NextHop
 	} else if bdID, err = a.resolveEVPNRoute(k, r); err != nil {
-		a.logger.Warn("EVPN route is not usable; dropping it and the one its source sent before",
-			zap.Uint8("route_type", uint8(r.Type)), zap.String("rd", r.RD), zap.String("mac", r.MAC),
-			zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err))
+		a.logEVPNUnusable(ev, err)
 		r = nil
 	}
 	change := placeKept
@@ -211,6 +209,21 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 		}
 		a.syncEVPNRoute(k)
 	}
+}
+
+// logEVPNUnusable logs why the route of ev is dropped. Routes no bridge
+// domain imports are only counted while QuietVPNDenials runs: a loc-rib
+// replay delivers every route of the other EVIs a route reflector carries.
+// Caller holds evpnMu.
+func (a *Applier) logEVPNUnusable(ev bgp.RouteEvent, err error) {
+	if a.evpn.quiet && errors.Is(err, errEVPNNotImported) {
+		a.evpn.quietDenied++
+		return
+	}
+	r := ev.EVPN
+	a.logger.Warn("EVPN route is not usable; dropping it and the one its source sent before",
+		zap.Uint8("route_type", uint8(r.Type)), zap.String("rd", r.RD), zap.String("mac", r.MAC),
+		zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err))
 }
 
 // placeChange is what r, about to be recorded for the RT2 k, does to k's place
@@ -262,6 +275,10 @@ func sameL2Target(x, y *bgp.EVPNRoute) bool {
 	return x.SRv6SID == y.SRv6SID && x.ESI == y.ESI && x.NextHop == y.NextHop
 }
 
+// errEVPNNotImported is the reason resolveEVPNRoute gives for a route whose
+// route targets no bridge-domain binding imports.
+var errEVPNNotImported = errors.New("match no bridge-domain binding")
+
 // resolveEVPNRoute checks that r, a route of NLRI k, can be acted on, and
 // returns the bridge domain it is for (0 for a per-ES Ethernet A-D, which is
 // not imported into one).
@@ -286,7 +303,7 @@ func (a *Applier) resolveEVPNRoute(k evpnRouteKey, r *bgp.EVPNRoute) (uint16, er
 	}
 	bdID, ok := a.matchEVPNBD(r.RTs)
 	if !ok {
-		return 0, fmt.Errorf("route targets %v match no bridge-domain binding", r.RTs)
+		return 0, fmt.Errorf("route targets %v: %w", r.RTs, errEVPNNotImported)
 	}
 	if !isUsableSRv6SID(r.SRv6SID) {
 		return 0, fmt.Errorf("SID %q is not a usable IPv6 SID", r.SRv6SID)

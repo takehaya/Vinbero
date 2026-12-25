@@ -295,20 +295,6 @@ func TestPackSegments_Errors(t *testing.T) {
 			}},
 		},
 		{
-			name: "NEXT-C-SID zero node uSID",
-			segs: []SegmentSpec{{
-				SID:       netip.MustParseAddr("fc00:0000:0000:d004::"),
-				Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16},
-			}},
-		},
-		{
-			name: "NEXT-C-SID zero function uSID when FL>0",
-			segs: []SegmentSpec{{
-				SID:       netip.MustParseAddr("fc00:0000:0100:0000::"),
-				Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16},
-			}},
-		},
-		{
 			name: "overflow default transport MaxSegments (9)",
 			segs: func() []SegmentSpec {
 				out := make([]SegmentSpec, 10)

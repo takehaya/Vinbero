@@ -1352,9 +1352,18 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 	defer a.settleMUPSlotsLocked()
 	a.retryMUPOwnedCleanup()
 	// Sessions no binding accepts go first, so that the entries they free
-	// are free when the others move.
+	// are free when the others move. A session that lost only some of its
+	// paths is written again with the path that comes first now.
+	moved := make(map[mupFTEID]struct{})
 	for key, st := range a.mupT2ST {
-		if st.withdrawn || !a.dropUnacceptedMUPPaths(st, "T2ST") {
+		if st.withdrawn {
+			continue
+		}
+		dropped, empty := a.dropUnacceptedMUPPaths(st, "T2ST")
+		if !empty {
+			if dropped {
+				moved[mupFTEIDOf(key)] = struct{}{}
+			}
 			continue
 		}
 		a.logger.Warn("MUP session no longer matches a VRF import RT; removing it",
@@ -1373,7 +1382,6 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 	// session's SID resolvable (resolution is RT-scoped between routes),
 	// but one that waited for another session's entry may find the entry
 	// free in its new VRF.
-	moved := make(map[mupFTEID]struct{})
 	for key, st := range a.mupT2ST {
 		id, _ := a.mupVRFForRoute(st.fam, &st.route)
 		if st.withdrawn || id == st.instance {
@@ -1388,7 +1396,7 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 		a.reconcileMUPT2STGroup(g) // a failed move is retried by reconcileMUPT2ST
 	}
 	for key, st := range a.mupT1ST {
-		if a.dropUnacceptedMUPPaths(st, "T1ST") {
+		if _, empty := a.dropUnacceptedMUPPaths(st, "T1ST"); empty {
 			a.logger.Warn("MUP session no longer matches a VRF import RT; removing it",
 				zap.String("type", "T1ST"), zap.String("rd", st.route.RD),
 				zap.String("ue_prefix", st.route.Prefix), zap.Strings("rts", st.route.RTs))
@@ -1401,21 +1409,22 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 }
 
 // dropUnacceptedMUPPaths drops the paths of a session no binding accepts
-// any more, as an UPDATE with their RTs would, and reports whether none is
-// left; the session's route is then the last one dropped.
-func (a *Applier) dropUnacceptedMUPPaths(st *mupSessionState, typ string) bool {
-	dropped, empty := keepMUPPaths(&st.mupSessionPath, &st.others, func(p mupSessionPath) bool {
+// any more, as an UPDATE with their RTs would, and reports whether it
+// dropped any and whether none is left; the session's route is then the
+// last one dropped.
+func (a *Applier) dropUnacceptedMUPPaths(st *mupSessionState, typ string) (dropped, empty bool) {
+	paths, empty := keepMUPPaths(&st.mupSessionPath, &st.others, func(p mupSessionPath) bool {
 		_, accepted := a.mupVRFForRoute(st.fam, &p.route)
 		return accepted
 	})
 	if !empty {
-		for _, p := range dropped {
+		for _, p := range paths {
 			a.logger.Info("MUP path no longer matches a VRF import RT; dropping it",
 				zap.String("type", typ), zap.String("rd", p.route.RD),
 				zap.Stringer("source", p.source), zap.Strings("rts", p.route.RTs))
 		}
 	}
-	return empty
+	return len(paths) > 0, empty
 }
 
 // reconcileMUPT1STOfRDLocked re-reconciles rd's downlink sessions, each with

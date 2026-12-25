@@ -107,7 +107,22 @@ static __always_inline int do_h_insert_impl(
     // H.Encaps does.
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, new_ip6h, new_eth, &ifindex, vrf_id);
-    return fib_encap_result_to_xdp_action_l3(ctx, fib_result, ifindex, mode, l3_offset);
+    int action = fib_encap_result_to_xdp_action_l3(ctx, fib_result, ifindex,
+                                                   mode, l3_offset);
+    if (action != XDP_PASS)
+        return action;
+    // Every caller spent the packet's hop before the insertion (the H.Insert
+    // programs, or the dispatcher for an IRB-routed packet, and
+    // End.B6.Insert). A packet handed to the kernel is forwarded
+    // by the kernel, which spends it again: give it back, as
+    // endpoint_settle_hop_limit does.
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
+    new_ip6h = (struct ipv6hdr *)(data + l3_offset);
+    if ((void *)(new_ip6h + 1) > data_end)
+        return XDP_DROP;
+    new_ip6h->hop_limit++;
+    return action;
 }
 
 // H.Insert (non-reduced)
