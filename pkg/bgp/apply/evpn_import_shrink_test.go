@@ -154,6 +154,9 @@ type bridgeOps struct{ vrf.BridgeOps }
 
 func (bridgeOps) DeleteBridge(string) error { return nil }
 
+// RecordedMembers reports no record: the detach syncs the facets with it.
+func (bridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) { return nil, nil }
+
 type fdbRegistrar struct{}
 
 func (fdbRegistrar) RegisterBridge(int, uint16)                         {}

@@ -82,7 +82,7 @@ func TestVrfBgp_RefusedFirstBindDropsItsVRF(t *testing.T) {
 			}
 			return during(e, b)
 		}
-		e.s = NewVrfBgpServer(mgr, exp, nil, nil, nil, nil)
+		e.s = NewVrfBgpServer(mgr, exp, nil, nil, nil)
 		if check != nil {
 			e.s.SetVrfRefCheck(check)
 		}

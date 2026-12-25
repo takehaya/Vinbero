@@ -24,6 +24,9 @@ type Vinbero struct {
 	stopSweep func()
 	// stopAuxRelease does the same for the aux index release.
 	stopAuxRelease func()
+	// stopFibMode stops the global FIB lookup mode watcher and waits for its
+	// last write, the full lookup (nil: none runs).
+	stopFibMode func()
 
 	cfg       *config.Config
 	obj       *bpf.BpfObjects
@@ -459,12 +462,24 @@ func (v *Vinbero) StartEncapNeighKeeper(ctx context.Context) error {
 // StartFibLookupMode follows the network namespace and switches each address
 // family of the global VRF's lookups between the full and the direct lookup
 // (pkg/fibmode). A no-op unless internal.bpf.fib_lookup_global is "auto"
-// and the kernel has table-ID lookups.
+// and the kernel has table-ID lookups. It follows until ctx is done or
+// Close stops it; Close waits for the watcher to write the full lookup
+// before it closes the maps. A second call replaces the watcher the first
+// one started.
 func (v *Vinbero) StartFibLookupMode(ctx context.Context) error {
 	if !v.FibLookupGlobalAuto() {
 		return nil
 	}
-	return fibmode.New(v.mapOps, v.logger).Start(ctx)
+	if v.stopFibMode != nil {
+		v.stopFibMode()
+		v.stopFibMode = nil
+	}
+	stop, err := fibmode.New(v.mapOps, v.logger).Start(ctx)
+	if err != nil {
+		return err
+	}
+	v.stopFibMode = stop
+	return nil
 }
 
 const defaultStatePath = "/var/lib/vinbero/state.json"
@@ -657,7 +672,13 @@ func (v *Vinbero) GetConfig() *config.Config {
 func (v *Vinbero) Close() error {
 	var errs []error
 
-	// Before the maps close: a sweep in progress finishes first.
+	// Before the maps close: the FIB lookup mode watcher writes the full
+	// lookup, which pinned programs keep until the next start, and a sweep
+	// in progress finishes.
+	if v.stopFibMode != nil {
+		v.stopFibMode()
+		v.stopFibMode = nil
+	}
 	if v.stopSweep != nil {
 		v.stopSweep()
 		v.stopSweep = nil

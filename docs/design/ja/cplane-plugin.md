@@ -445,12 +445,16 @@ owner と lease が扱うのは同じ key の奪い合いだけです。他人�
 
 input policy を持つ plugin は、headend を group 単位でも宣言できます
 (`PLUGIN_APPLY_KIND_GROUPS`)。group は plugin が key を付けた headend の集合で、
-key は経路の key や prefix など plugin が選びます。1 つの transaction で名前を
+key は prefix など plugin が選ぶ UTF-8 の文字列です。IP、VPN、opaque の family の
+経路の key は byte 列 (VPN の family では RD から始まる) なので、RD と prefix や
+16 進の文字列にしてから使います。1 つの transaction で名前を
 挙げるのは変わった group だけで、各 group について中身の全体
 (`PluginGroupReplace`) を書きます。host はその group が前に持っていた entry
 との差分だけを reconciler に渡し、名前の無い group には触りません。headend が
 空の group は消えます。空の key は composition の headend の group なので使え
-ません。1 つの transaction で同じ key を 2 回書くと拒否します。
+ません。NUL で始まる key は host が使うので拒否します。1 つの transaction で同じ
+key を 2 回書くと拒否します。UTF-8 でない文字列を含む group は chunk ごと復号
+できず、宣言の全体が失敗するので、SDK は送る前にその group を拒否します。
 
 group には input context と source を書きます。entry は composition の entry と
 同じく、その context について capability、scope、encode、VRF を検査します。
@@ -1103,6 +1107,11 @@ headend の宣言を拒否するので、`::/0` の catch-all は書けません
 scope を縮めて VRF を list から外すと、登録時の prune がその VRF の entry を
 消します。名前を失った VRF の entry も範囲外として消します。
 
+plugin の headend entry には `args_offset` が無いので、最後の SID のその位置に
+Args.Mob.Session を書く H.M.GTP4.D と H.M.GTP6.D は mode として拒否します。
+offset 0 で書くと、その SID の locator が上書きされるからです。これらの entry は
+Headendv4Create / Headendv6Create で作ります。
+
 将来は「claim した behavior で自分に配送された経路の prefix」を scope の
 要素として並べられるようにする余地を残しています。いまは採っていません。
 demux の絞り込みが family と claim だけで import RT を見ないため配送集合が
@@ -1547,12 +1556,11 @@ binding の `MaxPrefixes` は、plugin の広告と auto-advertise の広告を�
 数えます。exporter の経路数は `pkg/bgp/export` の側にあってここからは見えない
 ためで、両方が動く VRF はそれぞれの上限まで持てます。
 
-EVPN と MUP と SR Policy の advertise は producer 名を持ちません。SR Policy と
-MUP は書き手が 1 つしか無いので分けるものがありませんが、EVPN は
-auto-advertise の exporter と operator の RPC の 2 つがあり、いまは同じ無名の
-producer です。さらに EVPN の withdraw は producer を見ずに path を消すので、
-名前を付けるだけでは足りず withdraw 側の作り直しが要ります。別の変更として
-残しています。
+MUP と SR Policy の advertise は producer 名を持ちません。書き手はどちらも
+2 つの RPC service で、互いの経路をそれぞれが拒否します。EVPN は session の
+中に auto-advertise の exporter と operator の RPC の 2 つの書き手があり、
+どちらも producer 名を持つ view を通して EVPN 経路を書くので、互いの経路を
+置き換えも取り消しもしません。
 
 conformance harness は scope のうち daemon 無しで判定できる部分だけを見ます。
 prefix が locator に含まれるかと、VRF に binding があるかは daemon の状態に
