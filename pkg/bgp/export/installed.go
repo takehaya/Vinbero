@@ -2,6 +2,7 @@ package export
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
 	"sort"
 	"sync"
@@ -33,9 +34,9 @@ type InstalledSIDOps interface {
 // deletes them, EVPNExporter.Close), and the End.DT4/DT6 when graceful
 // restart is off (RetainSIDs reserves them first when it is on). Such an
 // entry is also recorded when no registered locator has it as a SID of its
-// own any more (under graceful restart RetainSIDs holds it as an orphan
-// too): it still decaps into the device its aux names, which another VRF or
-// bridge domain may hold now. SweepStale deletes those and releases their
+// own any more: it still decaps into the device its aux names, which another
+// VRF or bridge domain may hold now (KeepUnbound leaves it out where
+// something else decides on it). SweepStale deletes those and releases their
 // functions (one outside every locator has none). Every other marked function
 // is released by its owner's delete path (an operator's sid delete, the
 // plugin leftovers sweep), which finds the binding marking recorded.
@@ -62,6 +63,9 @@ type staleEntry struct {
 	action   uint8
 	auxIndex uint16
 	occupied []occupiedFunc
+	// unbound: no registered locator has the entry as a SID of its own,
+	// so it holds no function (KeepUnbound).
+	unbound bool
 }
 
 // MarkInstalledSIDs marks the function of every installed SID of a
@@ -147,20 +151,20 @@ func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 		// No allocation can hand out its address, so there is no
 		// function to keep, but it still decaps into the device it
 		// names and is swept like a bound one.
-		s.markStale(prefix, p, entry, nil)
+		s.markStale(prefix, p, entry, nil, true)
 		return false
 	}
 	if !bound {
 		return false
 	}
-	s.markStale(prefix, p, entry, occupied)
+	s.markStale(prefix, p, entry, occupied, false)
 	return true
 }
 
 // markStale records the entry at prefix for SweepStale when it is an
 // earlier run's exporter SID: a /128 owned by OwnerBuiltin. Only the
 // exporters write such entries.
-func (s *InstalledSIDs) markStale(prefix string, p netip.Prefix, entry *bpf.SidFunctionEntry, occupied []occupiedFunc) {
+func (s *InstalledSIDs) markStale(prefix string, p netip.Prefix, entry *bpf.SidFunctionEntry, occupied []occupiedFunc, unbound bool) {
 	if p.Bits() != 128 || entry == nil {
 		return
 	}
@@ -171,8 +175,24 @@ func (s *InstalledSIDs) markStale(prefix string, p netip.Prefix, entry *bpf.SidF
 		return
 	}
 	if known && owner == bpf.OwnerBuiltin {
-		s.stale[p.Addr()] = staleEntry{action: entry.Action, auxIndex: entry.AuxIndex, occupied: occupied}
+		s.stale[p.Addr()] = staleEntry{action: entry.Action, auxIndex: entry.AuxIndex, occupied: occupied, unbound: unbound}
 	}
+}
+
+// KeepUnbound leaves out of SweepStale the earlier run's exporter SIDs that
+// no registered locator has as its own, so they stay installed. The start
+// calls it under graceful restart, where RetainSIDs holds those SIDs as
+// orphans and its sweep removes them (it leaves one whose locator came back
+// and binds it), and in a start without BGP, which registers none of the
+// config's locators: their SIDs are then outside every locator only because
+// the locators are not loaded.
+func (s *InstalledSIDs) KeepUnbound() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.DeleteFunc(s.stale, func(_ netip.Addr, st staleEntry) bool { return st.unbound })
 }
 
 // bind records the binding of fn in the locator name; false when the
