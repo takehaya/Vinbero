@@ -510,8 +510,16 @@ static __always_inline int endpoint_resolve_adjacency_for(
     if (want_proto == IPPROTO_IPIP)
         return endpoint_resolve_adjacency_v4(ctx, eth, ((struct iphdr *)inner)->saddr, adj, p);
     const void *inner_src6 = NULL;
-    if (inner_proto == IPPROTO_IPV6)
+    if (inner_proto == IPPROTO_IPV6) {
+        // The caller checked this header already, in a branch on another
+        // load of inner_proto. The verifiers up to 6.6 do not connect the
+        // two, so check it here too, behind a barrier that keeps clang from
+        // dropping the check as implied.
+        asm volatile("" : "+r"(inner));
+        if (inner + sizeof(struct ipv6hdr) > (void *)(long)ctx->data_end)
+            return ADJ_UNUSABLE;
         inner_src6 = &((struct ipv6hdr *)inner)->saddr;
+    }
     return endpoint_resolve_adjacency(ctx, eth, inner_src6, adj, p);
 }
 
