@@ -9,14 +9,14 @@ VRF) on Vinbero XDP.
 
 ```mermaid
 graph LR
-    host1[host1<br/>10.0.1.1<br/>2001:db8:1::1] -->|IPv6| router1[router1<br/>fc00:1::1<br/>H.Encaps]
+    host1[host1<br/>172.0.1.1<br/>2001:1::1] -->|IPv6| router1[router1<br/>fc00:1::1<br/>H.Encaps]
     router1 -->|SRv6| router2[router2<br/>fc00:12::2<br/>End]
     router2 -->|SRv6| router3[router3 / Vinbero XDP<br/>SID: fc00:3::3<br/>End.DT6<br/>VRF: vrf100 table 100]
-    router3 -->|IPv6| host2[host2<br/>10.0.1.2<br/>2001:db8:2::1]
+    router3 -->|IPv6| host2[host2<br/>172.0.2.1<br/>2001:2::1]
 ```
 
 **Packet walk (host1 to host2):**
-1. host1 pings 2001:db8:2::1 over IPv6
+1. host1 pings 2001:2::1 over IPv6
 2. router1 runs Linux native H.Encaps and wraps the IPv6 packet in an outer
    IPv6 + SRH
 3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
@@ -61,7 +61,7 @@ sudo ip netns exec dt6-router3 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 ### 3. Test
 
 ```bash
-sudo ip netns exec dt6-host1 ping6 -c 3 2001:db8:2::1
+sudo ip netns exec dt6-host1 ping6 -c 3 2001:2::1
 ```
 
 #### Packet capture
