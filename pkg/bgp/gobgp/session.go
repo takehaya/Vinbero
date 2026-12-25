@@ -10,6 +10,7 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -539,11 +540,11 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	resolved := s.recordAddedPeer(ctx, srv, key, numbered)
 	s.trackPeerGroupMember(key, p)
 	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, resolved); err != nil {
-		return fmt.Errorf("add peer %s policy: %w", key, err)
+		return s.removeHalfAddedPeerLocked(ctx, srv, key, fmt.Errorf("add peer %s policy: %w", key, err))
 	}
 	if p.AdminDown {
 		if err := s.waitPeerAdminState(ctx, srv, resolved, true); err != nil {
-			return fmt.Errorf("add peer %s admin state: %w", key, err)
+			return s.removeHalfAddedPeerLocked(ctx, srv, key, fmt.Errorf("add peer %s admin state: %w", key, err))
 		}
 	}
 	s.setPeerDescription(key, p.Description)
@@ -556,6 +557,32 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 		zap.Bool("bfd_enabled", p.Bfd != nil && p.Bfd.Enabled),
 	)
 	return nil
+}
+
+// removeHalfAddedPeerLocked deletes a peer that GoBGP accepted but whose
+// policy overrides or admin state AddPeer could not finish, so that a failed
+// AddPeer leaves no peer behind: the caller records nothing, and a live peer
+// it does not know of could be neither deleted nor added again. The deletion
+// ignores ctx's cancellation, which may be what failed the add. Callers hold
+// adminMu.
+func (s *Session) removeHalfAddedPeerLocked(ctx context.Context, srv *gobgpsrv.BgpServer, key string, cause error) error {
+	err := s.deleteLivePeerLocked(context.WithoutCancel(ctx), srv, key)
+	if err != nil && !errors.Is(err, bgp.ErrPeerNotFound) {
+		s.logger.Error("BGP peer left in GoBGP after a failed add",
+			zap.String("neighbor", key), zap.NamedError("add_error", cause), zap.Error(err))
+		return fmt.Errorf("%w (removing the peer again failed: %w)", cause, err)
+	}
+	// What recordAddedPeer and trackPeerGroupMember wrote, also under the
+	// interface name it used when it could not resolve an unnumbered peer.
+	s.dynMu.Lock()
+	delete(s.staticPeers, key)
+	if resolved, ok := s.unnumberedAddrs[key]; ok {
+		delete(s.staticPeers, resolved)
+	}
+	delete(s.unnumberedAddrs, key)
+	delete(s.peerGroupMembers, key)
+	s.dynMu.Unlock()
+	return cause
 }
 
 func (s *Session) hasUnnumberedPeer(iface string) bool {
@@ -878,6 +905,12 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 		s.logger.Info("BGP pending unnumbered peer deleted", zap.String("neighbor_interface", strings.TrimSpace(neighbor)))
 		return nil
 	}
+	return s.deleteLivePeerLocked(ctx, srv, neighbor)
+}
+
+// deleteLivePeerLocked removes a peer that is in GoBGP and forgets what the
+// session tracks for it. Callers hold adminMu.
+func (s *Session) deleteLivePeerLocked(ctx context.Context, srv *gobgpsrv.BgpServer, neighbor string) error {
 	found, resolved, err := s.resolveLivePeer(ctx, srv, neighbor, false)
 	if err != nil {
 		return fmt.Errorf("delete peer %s: %w", neighbor, err)
