@@ -29,7 +29,8 @@ type Controller struct {
 	// allocation event arrives: a declaration refused after configure, or
 	// an event the host could not queue, is otherwise never repeated. A
 	// declaration the host refuses to open is not retried: the host does
-	// that for a kind the registration does not grant.
+	// that for a kind the registration does not grant or the daemon
+	// cannot provide.
 	localOwed   bool
 	advOwed     bool
 	headendOwed bool
