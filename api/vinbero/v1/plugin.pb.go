@@ -1138,8 +1138,8 @@ type PluginAuxListRequest struct {
 	MapType string `protobuf:"bytes,1,opt,name=map_type,json=mapType,proto3" json:"map_type,omitempty"`
 	Slot    uint32 `protobuf:"varint,2,opt,name=slot,proto3" json:"slot,omitempty"`
 	// match_slot disambiguates "filter only by map_type" (false) from
-	// "filter by both map_type and slot" (true). With map_type set, a slot
-	// outside the map type's plugin range, 0 included, is refused with
+	// "filter by both map_type and slot" (true). When true with map_type set,
+	// a slot outside the map type's plugin range, 0 included, is refused with
 	// INVALID_ARGUMENT.
 	MatchSlot bool `protobuf:"varint,3,opt,name=match_slot,json=matchSlot,proto3" json:"match_slot,omitempty"`
 }

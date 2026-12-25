@@ -2344,8 +2344,8 @@ type BgpPeerGroupConfig struct {
 	PeerAsn             uint32            `protobuf:"varint,2,opt,name=peer_asn,json=peerAsn,proto3" json:"peer_asn,omitempty"` // Remote AS number; 0 lets members supply their own or accept any ASN on dynamic/unnumbered sessions
 	Description         string            `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	LocalAddress        string            `protobuf:"bytes,4,opt,name=local_address,json=localAddress,proto3" json:"local_address,omitempty"`
-	HoldTimeSec         uint32            `protobuf:"varint,5,opt,name=hold_time_sec,json=holdTimeSec,proto3" json:"hold_time_sec,omitempty"`             // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90)
-	KeepaliveSec        uint32            `protobuf:"varint,6,opt,name=keepalive_sec,json=keepaliveSec,proto3" json:"keepalive_sec,omitempty"`            // KEEPALIVE interval in seconds (< hold_time_sec; 0 = hold_time_sec / 3)
+	HoldTimeSec         uint32            `protobuf:"varint,5,opt,name=hold_time_sec,json=holdTimeSec,proto3" json:"hold_time_sec,omitempty"`             // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0)
+	KeepaliveSec        uint32            `protobuf:"varint,6,opt,name=keepalive_sec,json=keepaliveSec,proto3" json:"keepalive_sec,omitempty"`            // KEEPALIVE interval in seconds (< hold_time_sec when hold_time_sec > 0; 0 = hold_time_sec / 3, or 30 when hold_time_sec is 0)
 	ConnectRetrySec     uint32            `protobuf:"varint,7,opt,name=connect_retry_sec,json=connectRetrySec,proto3" json:"connect_retry_sec,omitempty"` // ConnectRetry timer in seconds (0 = 5)
 	Families            []string          `protobuf:"bytes,8,rep,name=families,proto3" json:"families,omitempty"`                                         // Default address families for members that list none
 	EbgpMultihop        uint32            `protobuf:"varint,9,opt,name=ebgp_multihop,json=ebgpMultihop,proto3" json:"ebgp_multihop,omitempty"`            // eBGP multihop TTL, 0..255 (0 = disabled)
@@ -2355,8 +2355,8 @@ type BgpPeerGroupConfig struct {
 	Bfd                 *BgpPeerBfdConfig `protobuf:"bytes,13,opt,name=bfd,proto3" json:"bfd,omitempty"`
 	ImportPolicies      []string          `protobuf:"bytes,14,rep,name=import_policies,json=importPolicies,proto3" json:"import_policies,omitempty"`                  // BgpPolicyService policy names evaluated on import
 	ExportPolicies      []string          `protobuf:"bytes,15,rep,name=export_policies,json=exportPolicies,proto3" json:"export_policies,omitempty"`                  // BgpPolicyService policy names evaluated on export
-	DefaultImportAction string            `protobuf:"bytes,16,opt,name=default_import_action,json=defaultImportAction,proto3" json:"default_import_action,omitempty"` // "accept" | "reject" (empty = unspecified / accept)
-	DefaultExportAction string            `protobuf:"bytes,17,opt,name=default_export_action,json=defaultExportAction,proto3" json:"default_export_action,omitempty"` // "accept" | "reject" (empty = unspecified / accept)
+	DefaultImportAction string            `protobuf:"bytes,16,opt,name=default_import_action,json=defaultImportAction,proto3" json:"default_import_action,omitempty"` // "accept" | "reject" (empty installs no group assignment when import_policies is empty, falling back to "global", and accepts unmatched routes otherwise)
+	DefaultExportAction string            `protobuf:"bytes,17,opt,name=default_export_action,json=defaultExportAction,proto3" json:"default_export_action,omitempty"` // "accept" | "reject" (empty installs no group assignment when export_policies is empty, falling back to "global", and accepts unmatched routes otherwise)
 	ConfigOwned         bool              `protobuf:"varint,18,opt,name=config_owned,json=configOwned,proto3" json:"config_owned,omitempty"`                          // Output only: declared in config file (PeerGroupPut / PeerGroupDelete refuse it)
 }
 

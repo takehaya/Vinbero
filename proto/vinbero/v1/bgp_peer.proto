@@ -296,8 +296,8 @@ message BgpPeerGroupConfig {
   uint32 peer_asn = 2; // Remote AS number; 0 lets members supply their own or accept any ASN on dynamic/unnumbered sessions
   string description = 3;
   string local_address = 4;
-  uint32 hold_time_sec = 5; // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90)
-  uint32 keepalive_sec = 6; // KEEPALIVE interval in seconds (< hold_time_sec; 0 = hold_time_sec / 3)
+  uint32 hold_time_sec = 5; // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0)
+  uint32 keepalive_sec = 6; // KEEPALIVE interval in seconds (< hold_time_sec when hold_time_sec > 0; 0 = hold_time_sec / 3, or 30 when hold_time_sec is 0)
   uint32 connect_retry_sec = 7; // ConnectRetry timer in seconds (0 = 5)
   repeated string families = 8; // Default address families for members that list none
   uint32 ebgp_multihop = 9; // eBGP multihop TTL, 0..255 (0 = disabled)
@@ -307,8 +307,8 @@ message BgpPeerGroupConfig {
   BgpPeerBfdConfig bfd = 13;
   repeated string import_policies = 14; // BgpPolicyService policy names evaluated on import
   repeated string export_policies = 15; // BgpPolicyService policy names evaluated on export
-  string default_import_action = 16; // "accept" | "reject" (empty = unspecified / accept)
-  string default_export_action = 17; // "accept" | "reject" (empty = unspecified / accept)
+  string default_import_action = 16; // "accept" | "reject" (empty installs no group assignment when import_policies is empty, falling back to "global", and accepts unmatched routes otherwise)
+  string default_export_action = 17; // "accept" | "reject" (empty installs no group assignment when export_policies is empty, falling back to "global", and accepts unmatched routes otherwise)
   bool config_owned = 18; // Output only: declared in config file (PeerGroupPut / PeerGroupDelete refuse it)
 }
 

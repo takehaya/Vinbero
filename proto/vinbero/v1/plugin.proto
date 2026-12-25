@@ -168,8 +168,8 @@ message PluginAuxListRequest {
   string map_type = 1;
   uint32 slot = 2;
   // match_slot disambiguates "filter only by map_type" (false) from
-  // "filter by both map_type and slot" (true). With map_type set, a slot
-  // outside the map type's plugin range, 0 included, is refused with
+  // "filter by both map_type and slot" (true). When true with map_type set,
+  // a slot outside the map type's plugin range, 0 included, is refused with
   // INVALID_ARGUMENT.
   bool match_slot = 3;
 }
