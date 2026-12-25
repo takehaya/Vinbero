@@ -200,6 +200,13 @@ static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
     if (dispatch_type == DISPATCH_NOSRH &&
         !nosrh_dispatchable(next->action, inner_proto))
         return USID_LOOP_PASS_KERNEL;
+    // A spent SRH an inserted policy left in front of the one next serves
+    // (endpoint_pop_spent_srh). da is stale after a pop and not read again.
+    if (dispatch_type == DISPATCH_LOCALSID &&
+        endpoint_pop_spent_srh(ctx, l3_offset, next->action) != 0) {
+        STATS_INC(STATS_SRH_INVALID_DROP, ctx->data_end - ctx->data);
+        return USID_LOOP_DROP;
+    }
     endpoint_handoff(ctx, next, l3_offset, dispatch_type, inner_proto);
     STATS_INC(STATS_USID_DROP, ctx->data_end - ctx->data);
     return USID_LOOP_DROP;
@@ -264,10 +271,16 @@ static __always_inline enum usid_loop_result usid_shift_loop(
     return USID_LOOP_DROP;
 }
 
-static __always_inline int usid_forward(struct xdp_md *ctx, void *dst,
+// Forward after a shift or replace: by the DA, or with adj (the aux of
+// uA or End.X(REP)) via that adjacency, which a link-local one reaches
+// only through tc (endpoint_adj_link_params).
+static __always_inline int usid_forward(struct xdp_md *ctx, const struct sid_aux_entry *adj,
                                         __u16 l3_offset, __u32 fib_ifindex,
                                         enum stats_counter fib_drop_counter)
 {
+    if (adj && adj->nexthop.oif)
+        return endpoint_adj_hand_over_link(ctx, adj, l3_offset);
+    const void *dst = adj ? adj->nexthop.nexthop : NULL;
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
@@ -397,7 +410,7 @@ static __always_inline int process_end_ua_core(
     if (r == USID_UA_DROP)
         return XDP_DROP;
     if (r == USID_UA_SHIFTED)
-        return usid_forward(ctx, aux->usid.nexthop, l3_offset,
+        return usid_forward(ctx, aux, l3_offset,
                             ctx->ingress_ifindex, STATS_USID_DROP);
 
     if (dispatch_type == DISPATCH_NOSRH) {

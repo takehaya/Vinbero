@@ -1,7 +1,9 @@
 package customcontroller
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -396,6 +398,75 @@ func TestRouteWithAnUnusableSIDLeavesTheRestDeclared(t *testing.T) {
 	c.Update(routes(withdrawal(good, false)))
 	if d := declared(host.last(t)); len(d) != 0 {
 		t.Fatalf("declared %v after the withdrawal, want nothing", d)
+	}
+}
+
+// The path chosen for a prefix is the preferred one among the paths whose
+// segment can be declared. A path with a lower RD but a SID the host refuses
+// neither hides the usable path nor makes the host refuse the composition;
+// when it becomes usable it is chosen, and when it turns unusable again the
+// other path comes back.
+func TestUnusablePreferredPathLeavesTheUsableOneChosen(t *testing.T) {
+	host := &compositionHost{}
+	var logs logLines
+	c := policyController(t, host, policyGrants, &logs)
+	usable := vpnRoute("10.2.0.0/24", "fd00:2::1", "pe2", "vpn")
+	usable.RD = "65000:2"
+	preferred := vpnRoute("10.2.0.0/24", "fe80::1", "pe1", "vpn")
+	c.Update(routes(usable, preferred))
+	if d := declared(host.last(t)); len(d) != 1 || d["10.2.0.0/24"] != "vpn fd00:2::1 fd00:feed::1" {
+		t.Fatalf("declared %v, want the usable path of 10.2.0.0/24", d)
+	}
+	if logs.count("not an SRv6 node address") != 1 {
+		t.Fatalf("logs = %v", logs)
+	}
+	fixed := preferred
+	fixed.SRv6SID = "fd00:1::1"
+	c.Update(routes(fixed))
+	if d := declared(host.last(t)); d["10.2.0.0/24"] != "vpn fd00:1::1 fd00:feed::1" {
+		t.Fatalf("declared %v, want the preferred path once usable", d)
+	}
+	c.Update(routes(preferred))
+	if d := declared(host.last(t)); d["10.2.0.0/24"] != "vpn fd00:2::1 fd00:feed::1" {
+		t.Fatalf("declared %v, want the usable path back", d)
+	}
+}
+
+// With headend_argument_len a path whose SID Structure has no room for the
+// argument cannot be declared. A preferred path without one does not remove
+// the entry another path gives the prefix, in a composition and in groups.
+func TestPathWithoutRoomForTheArgumentLeavesTheOtherChosen(t *testing.T) {
+	const argConfig = `{"schema_version":1,"routing":{"headend_source":"fd00:feed::1","headend_argument_len":8,"headend_argument":1%s}}`
+	structure := cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 8}
+	pe2 := sourced(vpnRoute("10.2.0.0/24", "fd00:2::", "pe2", "vpn"), 2)
+	pe2.RD, pe2.SIDStructure = "65000:2", structure
+	pe1 := sourced(vpnRoute("10.2.0.0/24", "fd00:1::", "pe1", "vpn"), 1)
+	for _, groups := range []bool{false, true} {
+		extra := ""
+		if groups {
+			extra = `,"headend_groups":true`
+		}
+		host := &compositionHost{}
+		var logs logLines
+		var calls int
+		c, err := NewFromConfigure(envelope([]byte(fmt.Sprintf(argConfig, extra)), cplane.BGPPathCodec), countingFeatures(&calls), policyGrants, &cplane.Client{Host: host}, logs.log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Update(routes(pe2))
+		c.Update(routes(pe1))
+		if groups {
+			got := groupDeclarations(t, &host.recordingHost)
+			want := "10.2.0.0/24 vpn fd00:2:0:0:100:: 2"
+			if len(got) != 1 || !slices.Equal(got[0].groups, []string{want}) {
+				t.Fatalf("groups: declarations %v, want only %q", got, want)
+			}
+		} else if d := declared(host.last(t)); d["10.2.0.0/24"] != "vpn fd00:2:0:0:100:: fd00:feed::1" {
+			t.Fatalf("composition: declared %v, want PE2's path with the argument", d)
+		}
+		if logs.count("skipping a path for 10.2.0.0/24") != 1 {
+			t.Fatalf("groups=%t: logs = %v", groups, logs)
+		}
 	}
 }
 

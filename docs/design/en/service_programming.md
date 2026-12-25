@@ -23,7 +23,7 @@ The `bpf_tail_call` into `service_return_progs` is kept at a single site inside 
 
 ## IFACE-IN circuit
 
-IFACE-IN is the attachment circuit that receives traffic coming back from the service, and it is dedicated to one proxy segment. As the draft says, the control plane enforces this 1:1 relationship. `CreateServiceIngress` binds `service_ingress_map` with `UpdateNoExist`, and the kernel's atomic existence check rejects a double bind. Only a re-bind for the same SID is allowed, as an update, and it returns the old value for rollback.
+IFACE-IN is the attachment circuit that receives traffic coming back from the service, and it is dedicated to one proxy segment. As the draft says, the control plane enforces this 1:1 relationship. `CreateServiceIngress` binds `service_ingress_map` with `UpdateNoExist`, and the kernel's atomic existence check rejects a double bind. Only a re-bind for the same SID is allowed, as an update, and it returns the old value for rollback. A binding whose SID is no longer a proxy SID on that circuit is taken over the same way by the next proxy SID that binds the circuit, and its End.AD cache row is dropped. Such a binding is left when vinberod stops between the bind and the SID write, or when the unbind of a deleted or moved SID fails (it is only logged); `service_ingress_map` is pinned, so it would otherwise refuse the circuit for good.
 
 When the trigger_prefix of a proxy SID is moved to another circuit or recreated with a non-proxy action, `createOneSidFunction` unbinds the old circuit. The front door runs before `try_l2_headend`, so if the old binding were left in place it would become an orphan and turn that port into a permanent black hole. `SidFunctionServer` serializes create / delete / flush with a mutation mutex so that the capture-then-delete order does not race with a concurrent unbind.
 
@@ -39,7 +39,7 @@ flush works through per-prefix, owner-scoped deletes. Collecting the circuits of
 
 `service_ingress_map` is written by the control plane and read by the data plane, so it is registered in the read-only partition; `ad_cache_map` is written by the forward-path BPF, so it is registered in the read-write partition. `service_return_progs` is not in `ValidTailCallMaps`, so that plugins cannot tail-call into it. `settings.entries.service_ingress.capacity` sets the capacity of both maps together.
 
-`service_ingress_map` is pinned. `ad_cache_map` is not pinned, so that stale cached headers are not replayed into a chain that changed across a restart.
+`service_ingress_map` is pinned. `ad_cache_map` is not pinned, so that stale cached headers are not replayed into a chain that changed across a restart. For the same reason, a re-bind of the same SID that changes its behavior or inner type drops the circuit's row, as an unbind does; an identical re-apply keeps it, because End.AD drops return packets until the row is learned again.
 
 ## End.AS static proxy
 

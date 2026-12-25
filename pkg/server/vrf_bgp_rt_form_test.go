@@ -20,7 +20,7 @@ import (
 // request uses.
 func TestRouteTargetEdits_DottedFourOctetAS(t *testing.T) {
 	mgr := vrfbgp.NewManager()
-	s := NewVrfBgpServer(mgr, nil, nil, nil, nil, nil)
+	s := NewVrfBgpServer(mgr, nil, nil, nil, nil)
 	if err := mgr.Bind(vrfbgp.Binding{VRFName: "a", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
 		bgp.FamilyVPNv4: {RouteTargets: []vrfbgp.RouteTarget{{RT: "70000:100", Direction: vrfbgp.DirectionImport}}},
 	}}); err != nil {
@@ -81,7 +81,7 @@ func TestRouteTargetEdits_DottedFourOctetAS(t *testing.T) {
 // A malformed route target an earlier version saved can still be removed.
 func TestRemoveRouteTarget_SavedMalformed(t *testing.T) {
 	mgr := vrfbgp.NewManager()
-	s := NewVrfBgpServer(mgr, nil, nil, nil, nil, nil)
+	s := NewVrfBgpServer(mgr, nil, nil, nil, nil)
 	if err := mgr.Restore([]vrfbgp.Binding{{VRFName: "a", ImportRTs: []string{"65000:01"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestMupServer_RDSpellings(t *testing.T) {
 // route-target lists, as it checks the route targets of its families.
 func TestBindAndUpdate_RefuseUnencodableRDAndRouteTargets(t *testing.T) {
 	mgr := vrfbgp.NewManager()
-	s := NewVrfBgpServer(mgr, nil, nil, nil, nil, nil)
+	s := NewVrfBgpServer(mgr, nil, nil, nil, nil)
 	if err := mgr.Bind(vrfbgp.Binding{VRFName: "a", RD: "65000:1"}); err != nil {
 		t.Fatal(err)
 	}
