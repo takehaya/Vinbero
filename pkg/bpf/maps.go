@@ -1678,33 +1678,59 @@ func (m *MapOperations) GetSidFunctionExact(triggerPrefix string) (*SidFunctionE
 //
 // sid_function_map is an LPM trie, so Lookup may return a covering entry.
 // An owner row is not proof of an exact dispatch: an interrupted deletion
-// can leave only the owner behind. A hit therefore needs an exact-key scan,
-// both when deleting and when finding the aux superseded by an upsert.
+// can leave only the owner behind. A hit is therefore checked against the
+// stored keys (sidKeyStored), in a few lookups whatever the size of the
+// map, both when deleting and when finding the aux superseded by an
+// upsert. A key that is stored is its own longest match, so the hit is
+// its entry. The caller holds sidLifecycle.
 func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, bool, error) {
 	if m.sidReadFault != nil {
 		if err := m.sidReadFault(); err != nil {
 			return SidFunctionEntry{}, false, err
 		}
 	}
-	var covering SidFunctionEntry
-	if err := m.objs.SidFunctionMap.Lookup(key, &covering); err != nil {
+	var entry SidFunctionEntry
+	if err := m.objs.SidFunctionMap.Lookup(key, &entry); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return SidFunctionEntry{}, false, nil
 		}
 		return SidFunctionEntry{}, false, fmt.Errorf("lookup SID function entry: %w", err)
 	}
-	var k LpmKeyV6
-	var e SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-	for iter.Next(&k, &e) {
-		if k == *key {
-			return e, true, nil
-		}
-	}
-	if err := iter.Err(); err != nil {
+	stored, err := m.sidKeyStored(key)
+	if err != nil {
 		return SidFunctionEntry{}, false, fmt.Errorf("scan SID function map: %w", err)
 	}
-	return SidFunctionEntry{}, false, nil
+	if !stored {
+		return SidFunctionEntry{}, false, nil
+	}
+	return entry, true, nil
+}
+
+// sidKeyStored reports whether key, with its address bytes, is a key of
+// sid_function_map. NextKey (headendKeyPresent) matches the first
+// Prefixlen bits only, as the trie does, which is the same question for
+// every key whose other bits are zero: buildLpmKeyV6 masks them. Only an
+// entry an earlier version installed from an IPv4 prefix keeps other bits
+// (10.0.0.0/8 is stored as ::ffff:10.0.0.0/8, with the bits of ::/8), so a
+// key that could share its bits with one, at most 32 bits long and all of
+// them zero (sidKeyMayAlias), is compared with the stored keys by a walk
+// instead. The caller holds sidLifecycle.
+func (m *MapOperations) sidKeyStored(key *LpmKeyV6) (bool, error) {
+	if sidKeyMayAlias(key) {
+		return headendKeyListed(m.objs.SidFunctionMap, key)
+	}
+	return headendKeyPresent(m.objs.SidFunctionMap, key)
+}
+
+// sidKeyMayAlias reports whether key has the bits of a key an IPv4 prefix
+// gives: at most 32 bits, all zero (the first 80 bits of an IPv4-mapped
+// address are zero). Only such a key can share its bits with a stored key
+// of other address bytes. No IPv4 prefix is installed any more
+// (ValidateSIDPrefix), so the walks it asks for are for an entry an
+// earlier version left or an IPv6 SID inside ::/32 (::/0, ::/16), which no
+// locator gives.
+func sidKeyMayAlias(key *LpmKeyV6) bool {
+	return key.Prefixlen <= 8*IPv4AddrLen && lpmKeyCovers(key, &LpmKeyV6{})
 }
 
 // refuseSidAlias refuses an install at key while the trie holds the same
@@ -1746,8 +1772,8 @@ func (m *MapOperations) heldSidAliasError(k *LpmKeyV6) error {
 func (m *MapOperations) sidAlias(key *LpmKeyV6) (LpmKeyV6, SidFunctionEntry, bool, error) {
 	var k LpmKeyV6
 	var e SidFunctionEntry
-	if key.Prefixlen > 8*IPv4AddrLen {
-		return k, e, false, nil // an IPv4 prefix is never longer
+	if !sidKeyMayAlias(key) {
+		return k, e, false, nil // no IPv4 prefix has its bits
 	}
 	iter := m.objs.SidFunctionMap.Iterate()
 	for iter.Next(&k, &e) {
