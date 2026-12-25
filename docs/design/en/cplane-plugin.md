@@ -771,7 +771,8 @@ SID's address only for the hold, so it is safe if the 25 seconds of propagation 
 fit within the hold. With a hold of 0 (the default) nothing is protected, but the 5-second grace
 for waiting on delivery existed before, so up to 5 seconds is allowed. An operator who wants to
 avoid stale forwarding chooses `REMOVE` or `STRICT`. This check assumes the local node's
-setting is the same across the whole domain.
+setting is the same across the whole domain, and that a node keeps its holds through a
+restart, which needs `settings.pin_maps` there ([configuration.md](configuration.md#settingssid_hold_time_sec)).
 
 For an owner with keyed groups, the sweeper runs a full apply every 30 seconds even without a
 declaration, and repairs entries changed outside the reconciler. When the apply fails, it waits

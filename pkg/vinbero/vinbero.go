@@ -710,6 +710,7 @@ func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *za
 	}
 	// Before RecoverSidHolds: a start with 0 ends the holds it finds.
 	mapOps.SetSidHoldTime(time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second)
+	warnHoldsWithoutPins(cfg, logger)
 	if err := mapOps.OpenSidIdentities(pinDir, logger); err != nil {
 		return fmt.Errorf("open the SID identity rows: %w", err)
 	}
@@ -745,6 +746,20 @@ func (v *Vinbero) RemoveStaleControlPins() {
 			"a later start with pin_maps on takes their entries back unless the pins are removed",
 			zap.String("path", bpf.PinPath(cfg)), zap.Error(err))
 	}
+}
+
+// warnHoldsWithoutPins says at start that, without pin_maps, the SID holds
+// end with the process: the held keys and their identity rows are in maps
+// nobody pins, and the next start finds none. Within the hold time after a
+// restart, an address deleted before it can then be allocated to another
+// VRF or plugin while remote nodes still send to it.
+func warnHoldsWithoutPins(cfg *config.Config, logger *zap.Logger) {
+	if cfg.Setting.SidHoldTimeSec == 0 || cfg.Setting.PinMaps.Enabled {
+		return
+	}
+	logger.Warn("settings.sid_hold_time_sec is set but settings.pin_maps is off: SID holds end when vinberod stops, "+
+		"and the next start may give a just deleted SID's address to another VRF or plugin; enable pin_maps to keep holds through a restart",
+		zap.Uint32("sid_hold_time_sec", cfg.Setting.SidHoldTimeSec))
 }
 
 // migrateStartupPins runs in-place pin migrations before ReadCollection:

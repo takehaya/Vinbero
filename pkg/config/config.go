@@ -635,6 +635,8 @@ type SettingConfig struct {
 	// local SIDs allocate around held addresses. A plugin SID is held for its
 	// plugin's name, the SID's name and its decap VRF, not for the plugin's
 	// module: a plugin registered again under the same name takes it back.
+	// A hold lasts through a restart only with pin_maps: the held keys are
+	// in the pinned maps, and without them a restart ends every hold.
 	SidHoldTimeSec uint32 `yaml:"sid_hold_time_sec,omitempty" default:"0"`
 }
 
