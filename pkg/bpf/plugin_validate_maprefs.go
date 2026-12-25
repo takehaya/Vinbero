@@ -17,20 +17,23 @@ const pseudoBTFID = asm.R3
 // that loads the program: in the daemon, a number in a crafted ELF can be any
 // map vinberod has open, whether or not plugins may see it. The checks on
 // what a program writes go by the map's name and would not notice.
+// Whether the ELF has extern __kconfig variables is looked up once: a lookup
+// by name goes over every type of that name.
 func checkMapReferences(spec *ebpf.CollectionSpec, prog *ebpf.ProgramSpec) error {
+	kconfig := declaresKconfig(spec)
 	for i := range prog.Instructions {
 		in := &prog.Instructions[i]
 		if !in.OpCode.IsDWordLoad() {
 			continue
 		}
-		if err := checkMapReference(spec, in); err != nil {
+		if err := checkMapReference(spec, in, kconfig); err != nil {
 			return fmt.Errorf("plugin program %q, instruction #%d: %w", prog.Name, i, err)
 		}
 	}
 	return nil
 }
 
-func checkMapReference(spec *ebpf.CollectionSpec, in *asm.Instruction) error {
+func checkMapReference(spec *ebpf.CollectionSpec, in *asm.Instruction, kconfig bool) error {
 	switch in.Src {
 	case asm.R0, pseudoBTFID, asm.PseudoFunc:
 		return nil
@@ -45,7 +48,7 @@ func checkMapReference(spec *ebpf.CollectionSpec, in *asm.Instruction) error {
 	switch {
 	case fd != 0:
 		return fmt.Errorf("loads a map by file descriptor %d; refer to a map declared in the ELF by its name", fd)
-	case name == "" && in.Src == asm.PseudoMapValue && declaresKconfig(spec):
+	case name == "" && in.Src == asm.PseudoMapValue && kconfig:
 		// An extern __kconfig variable has no name here: the loader marks
 		// it in metadata it does not export, and puts in the map it makes.
 		return nil
