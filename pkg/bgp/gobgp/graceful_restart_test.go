@@ -465,3 +465,28 @@ func TestGracefulRestartLateNeighborKeepsWithdrawals(t *testing.T) {
 		})
 	}
 }
+
+// A restarted speaker does not wait for a neighbor with admin_down: it opens
+// no session and sends no End-of-RIB, so waiting for it would hold this
+// node's routes back from every other neighbor for the deferral.
+func TestGracefulRestartDoesNotWaitForShutDownNeighbor(t *testing.T) {
+	ctx := context.Background()
+	gr := &bgp.GracefulRestart{RestartTimeSec: 60, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
+	sp := startSpeaker(t)
+	t.Cleanup(func() { _ = sp.Stop(ctx) })
+	h := startHelper(t, true)
+	if err := sp.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
+		t.Fatalf("Advertise: %v", err)
+	}
+	if err := sp.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor: "127.0.0.77", PeerASN: 65077, HoldTimeSec: 30, KeepaliveSec: 10,
+		Families: []bgp.Family{bgp.FamilyVPNv4}, Passive: true, AdminDown: true, GracefulRestart: gr.Clone(),
+	}); err != nil {
+		t.Fatalf("speaker AddPeer 127.0.0.77: %v", err)
+	}
+	addHelperPeer(t, sp, gr.Clone())
+	waitFor(t, "helper learns the route before the deferral ends", 10*time.Second, func() bool {
+		ok, _ := helperHas(t, h, "10.1.0.0/24")
+		return ok
+	})
+}

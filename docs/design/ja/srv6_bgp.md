@@ -569,7 +569,7 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
 - **helper として**: 相手が graceful restart を交換していれば、相手の再起動の間、相手の経路を stale として保ちます。この node の applier には withdraw が届かないので、entry もそのまま残ります。相手が戻って End-of-RIB を送ると、GoBGP が受け直さなかった経路を withdraw し、applier が entry を消します。FRR は既定で helper として動くので、FRR の側に設定は要りません。
   - 相手が戻るときに両側が同時に接続すると、この node から張った接続で session が確立した後に、相手からの接続も届くことがあります。GoBGP はこの接続を最大 5 秒保留し、その間に相手が閉じれば、接続の衝突 (RFC 4271 Section 6.8) とみなして session と stale の経路を保ちます。相手が閉じなければ、前の TCP が切れたことに気付かないまま相手が再起動したとみなし (RFC 4724 Section 4.2)、session を新しい接続に切り替えます。前の再起動から stale のまま残っている経路は、このとき消えます。
 
-上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。
+上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。`admin_down: true` の neighbor は、この node の広告でも、受け直さなかった entry を消す前でも待ちません。session を開かないからです。上の時間のうちに有効にすると、その時点で足した neighbor と同じく、そこから再起動の処理に加わります。entry を消す前には、そのときも待ちません。
 
 ## 今後の BGP SRv6 サービス
 

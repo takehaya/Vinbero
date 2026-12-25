@@ -1303,8 +1303,9 @@ func hasUnnumberedPeerConfig(peers []bgp.PeerConfig) bool {
 // configured with (inheriting PeerGroup families or transport defaults when
 // omitted), plus holdUntilTimeout when any GR-capable peer could not be
 // resolved to a concrete peer address yet (e.g. a pending unnumbered peer
-// whose link is down at boot). A neighbor with no GR families is skipped so it
-// cannot hold the sweep back.
+// whose link is down at boot). A neighbor with no GR families, or one shut
+// down by admin_down, is skipped so it cannot hold the sweep back: it opens
+// no session and sends no End-of-RIB.
 func restartWaits(
 	peers []bgp.PeerConfig,
 	peerGroups []bgp.PeerGroupConfig,
@@ -1318,6 +1319,9 @@ func restartWaits(
 	var waits []apply.RestartPeer
 	holdUntilTimeout := false
 	for _, p := range peers {
+		if p.AdminDown {
+			continue
+		}
 		fams := effectiveRestartFamilies(p, pgIndex)
 		if len(fams) == 0 {
 			continue

@@ -256,6 +256,28 @@ func TestRestartWaits_UnnumberedAndPeerGroupInheritance(t *testing.T) {
 	})
 }
 
+// A neighbor with admin_down opens no session and sends no End-of-RIB, so the
+// sweep does not wait for it, numbered or unnumbered: otherwise one parked
+// neighbor would hold the earlier run's state for restart_time_sec at every
+// restart. An unnumbered one that is down is not a reason to hold until the
+// timer either.
+func TestRestartWaits_SkipsAdminDown(t *testing.T) {
+	gr := &bgp.GracefulRestart{RestartTimeSec: 90, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
+	waits, hold := restartWaits(
+		[]bgp.PeerConfig{
+			{Neighbor: "2001:db8::1", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr},
+			{Neighbor: "2001:db8::9", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr, AdminDown: true},
+			{NeighborInterface: "veth9", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr, AdminDown: true},
+		},
+		nil,
+		func(string) string { return "" },
+		zap.NewNop(),
+	)
+	if hold || len(waits) != 1 || waits[0].Peer != netip.MustParseAddr("2001:db8::1") {
+		t.Fatalf("waits = %+v (hold=%v), want only 2001:db8::1 and no hold", waits, hold)
+	}
+}
+
 // recordingRestorer is a plugin restorer that writes into the exporter's
 // log, so the order of the whole start is one list.
 type recordingRestorer struct {
