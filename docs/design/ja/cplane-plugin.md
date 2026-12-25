@@ -1403,9 +1403,12 @@ service SID として自分の owner で install します。plugin が同じ pr
   取り残されます。
 - unregister では owner の状態の flush が成功してから claim を解放します
   (lifecycle の節)。解放は取得と対称ではありません。取得時は rib を遡って
-  built-in から withdraw しますが、解放時に rib を built-in へ流し直すことは
-  しません。解放後の advertise や、同じ転送 prefix の別 path の更新・withdraw で
-  再評価された経路は built-in に配られ、通常の service SID として扱われます。
+  built-in から withdraw しますが、解放時に、解放した codepoint を持つ path を
+  built-in へ流し直すことはしません。解放後の advertise や、同じ転送 prefix の別 path の
+  更新・withdraw で再評価された経路は built-in に配られ、通常の service SID として
+  扱われます。claim を持つ path が VRF から締め出していた同じ prefix の別の path は、
+  path の変化を待たず、解放の時点で built-in に渡します。unregister、forget、behavior を
+  外す upgrade (登録が引き継いだ後) のどれでも同じです。
   flush が先なので、claim が防いでいた owner 衝突 -- plugin の
   書き込みと built-in の install が同じ prefix を奪い合い、誤った意味の entry が
   traffic を運び続けること -- は起きません。ただし flush が保証するのは衝突が

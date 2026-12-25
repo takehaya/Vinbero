@@ -110,6 +110,64 @@ func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent
 	return s.update(g.routes[paths[0]], false, key, false, isClaimed)
 }
 
+// releaseGroup re-plans one group after the claims on codepoints were
+// released, and returns nil for a group with no path carrying one. Such a
+// path stays withheld: the applier would read its codepoint as an ordinary
+// service SID. The group's other paths get what those claims kept from
+// them. Unlike refresh, it sends nothing that did not change.
+func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]struct{}, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
+	g := s.groups[key]
+	if g == nil || !carriesAny(g.routes, codepoints) {
+		return nil
+	}
+	paths := sortedPaths(g.routes)
+	for _, path := range paths {
+		s.changed(g.routes[path])
+	}
+	// No longer claimed, a path that carries a released codepoint keeps
+	// no VRF from the others; it is only not delivered itself.
+	plan, _ := s.plan(g, isClaimed)
+	for path, route := range g.routes {
+		if _, released := codepoints[route.EndpointBehavior]; released && !isClaimed(route) {
+			plan[path] = builtinDelivery{}
+		}
+	}
+	var actions []bgp.RouteEvent
+	for _, previous := range sortedPaths(g.delivered) {
+		if plan[previous].deliver {
+			continue
+		}
+		gone := g.delivered[previous]
+		gone.IsWithdraw, gone.ExcludedVRFs = true, nil
+		actions = append(actions, gone)
+		delete(g.delivered, previous)
+	}
+	for _, current := range paths {
+		want := plan[current]
+		if !want.deliver {
+			continue
+		}
+		if sent, ok := g.delivered[current]; ok && slices.Equal(sent.ExcludedVRFs, want.excluded) {
+			continue
+		}
+		route := g.routes[current]
+		route.ExcludedVRFs = want.excluded
+		actions = append(actions, route)
+		g.delivered[current] = route
+	}
+	return actions
+}
+
+// carriesAny reports whether a route carries one of codepoints.
+func carriesAny(routes map[routePath]bgp.RouteEvent, codepoints map[uint16]struct{}) bool {
+	for _, route := range routes {
+		if _, ok := codepoints[route.EndpointBehavior]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *builtinDeliveryState) handle(ev bgp.RouteEvent, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	if ev.Source.IsLocal() {
 		return nil

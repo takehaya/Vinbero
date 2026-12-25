@@ -51,6 +51,14 @@ type BuiltinClaimRefresher interface {
 	RefreshBuiltinClaims()
 }
 
+// BuiltinClaimReleaser gives the built-in appliers, once a plugin's claims
+// on codepoints are released, the routes of the same prefixes those claims
+// kept from them, and keeps withholding the paths that carry a released
+// codepoint. *demux.Demux provides it.
+type BuiltinClaimReleaser interface {
+	ReleaseBuiltinClaims(codepoints []uint16)
+}
+
 // QuietSource can add a consumer without replaying to it, for a consumer
 // that takes its own snapshot instead. The manager prefers it: the replay
 // a source performs on registration goes through the live path, where a
@@ -1188,10 +1196,12 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	return nil
 }
 
-// commitClaims makes a registration's claims the ones in force and keeps
-// the built-in appliers off what it claims or has delegated.
+// commitClaims makes a registration's claims the ones in force, keeps the
+// built-in appliers off what it claims or has delegated, and gives them
+// what the codepoints it dropped kept from them.
 func (m *Manager) commitClaims(reg Registration, policy *inputPolicy, previousClaims []uint16, wasInactive bool) {
 	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
+	m.releaseToBuiltins(droppedCodepoints(previousClaims, reg.Behaviors))
 	if (m.claims != nil && len(reg.Behaviors) > 0) || (policy != nil && policy.hasDelegation()) {
 		if r, ok := m.source.(BuiltinRetractor); ok {
 			r.RetractClaimedFromBuiltins()
@@ -1932,11 +1942,26 @@ func (m *Manager) releaseReservations(name string, refresh bool) {
 		// re-advertise retained paths matching those claims. After release,
 		// live updates, refreshes and RIB replay use the current claims and
 		// delegation; they may deliver those paths with built-in semantics.
+		// The release itself hands over only the other paths of their
+		// prefixes, which the claims kept from the built-in appliers.
+		released := m.claims.Claims(name)
 		m.claims.Release(name)
+		m.releaseToBuiltins(released)
 	}
 	m.dropRefusal(name)
 	m.setFlushPending(name, false)
 	m.clearUnrestored(name)
+}
+
+// releaseToBuiltins tells the source that the claims on codepoints were
+// released.
+func (m *Manager) releaseToBuiltins(codepoints []uint16) {
+	if len(codepoints) == 0 {
+		return
+	}
+	if r, ok := m.source.(BuiltinClaimReleaser); ok {
+		r.ReleaseBuiltinClaims(codepoints)
+	}
 }
 
 // teardown stops delivery and closes an instance without touching the

@@ -1454,10 +1454,14 @@ So taking and releasing claims is matched against the flow of routes.
   stranded with nothing to implement them.
 - On unregister, the claim is released only after the flush of the owner's state succeeds
   (see the lifecycle section). Release is not symmetric with taking. When taking, the rib is
-  walked back and routes are withdrawn from the built-in applier; when releasing, the rib is
-  not fed back to the built-in applier. Routes re-evaluated after the release, through an
-  advertise or an update or withdraw of another path for the same forwarding prefix, are
-  delivered to the built-in applier and treated as ordinary service SIDs.
+  walked back and routes are withdrawn from the built-in applier; when releasing, the paths
+  that carry the released codepoint are not fed back to the built-in applier. Routes
+  re-evaluated after the release, through an advertise or an update or withdraw of another path
+  for the same forwarding prefix, are delivered to the built-in applier and treated as ordinary
+  service SIDs. The other paths of a prefix, which a claimed path kept out of a VRF, are handed to
+  the built-in applier at the release itself, without waiting for a path to change. This holds
+  for unregister, for forget, and for an upgrade that drops a behavior (once the registration
+  has taken over).
   Because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
   wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that
