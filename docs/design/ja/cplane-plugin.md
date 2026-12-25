@@ -665,7 +665,8 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
 
 `KEEP` と `REMOVE` では、渡した内容と同じ event や、より新しい event に
 追い越された event では何も変わりません（登録の更新の直後に、前の instance が
-遅れて渡した event があるときを除きます）。影響を受けた path は、その path について
+遅れて渡した event があるときを除きます）。同じかどうかは、replay の写しだけが持つ
+path の `best` を除いて比べます。影響を受けた path は、その path について
 受けた最新の live event か、event を捨てた後に始まった replay の写しを plugin に
 渡すまで有効でなく、それを挙げる宣言は適用しません。それより前に始まった replay
 の写しは、捨てた event より古いことがあるためです。

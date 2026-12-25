@@ -685,7 +685,8 @@ handled the same way.
 
 Under `KEEP` and `REMOVE`, an event equal to what was passed, or an event overtaken by a newer
 one, changes nothing (except when, right after a registration update, the previous instance
-passes an event late). An affected path is not valid until the plugin is passed either the
+passes an event late). Equality leaves out the path's `best` flag, which only a copy from a
+replay carries. An affected path is not valid until the plugin is passed either the
 latest live event received for that path or a copy from a replay that started after the event
 was dropped, and declarations that name it are not applied. A copy from a replay that started
 earlier can be older than the dropped event.

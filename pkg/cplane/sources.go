@@ -262,10 +262,16 @@ func (d *droppedEvent) differsFrom(handed []string, contextKey string, digest [3
 
 // routeDigest is a collision-resistant fingerprint of the complete
 // plugin-visible route state (NLRI, attributes, encoding error, path
-// metadata, communities, and flattened fields).
+// metadata, communities, and flattened fields), except the path's best
+// flag: only a replay's route carries it (live events do not), so an
+// event equal to the replayed route would otherwise differ from it.
 func routeDigest(r *v1.PluginRoute) [32]byte {
 	if r == nil {
 		return [32]byte{}
+	}
+	if md := r.GetBgpPath().GetMetadata(); md != nil && md.Best != nil {
+		r = proto.Clone(r).(*v1.PluginRoute)
+		r.BgpPath.Metadata.Best = nil
 	}
 	b, _ := (proto.MarshalOptions{Deterministic: true}).Marshal(r)
 	return sha256.Sum256(b)
