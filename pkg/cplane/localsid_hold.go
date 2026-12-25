@@ -18,6 +18,7 @@ type sidHoldOps interface {
 	SidAddressUsable(fn netip.Prefix, owner bpf.OwnerTag, id sidhold.Identity) error
 	SidHeldForInstall(prefix string, owner bpf.OwnerTag, id sidhold.Identity) (bool, error)
 	StampSidIdentity(prefix string, owner bpf.OwnerTag, id sidhold.Identity) (bool, error)
+	SidRowNames(prefix string, owner bpf.OwnerTag, id sidhold.Identity) (names, kept bool, err error)
 }
 
 // usableSIDAllocator and usableReservedSIDAllocator are the allocations that
@@ -174,4 +175,70 @@ func (l *LocalSIDSet) checkReinstall(owner bpf.OwnerTag, want LocalSID, got Allo
 		return fmt.Errorf("local sid %s: %w", target, err)
 	}
 	return nil
+}
+
+// identityMoved reports whether what got's prefix holds of got -- its live
+// entry, or the held marker its removal left -- carries another identity
+// than got's record resolves to now: the decap VRF was deleted and made
+// again under its name (another vrf_id), or the identity was unknown (its
+// VRF had no saved vrf_id, or an earlier version installed it with no row
+// and stamping could not name it). It is false when that cannot be told:
+// without identity rows, with a decap VRF that does not resolve (the
+// install refuses that), or with nothing of got at the prefix.
+func (l *LocalSIDSet) identityMoved(owner bpf.OwnerTag, got AllocatedSID) (bool, error) {
+	h, ok := l.sids.(sidHoldOps)
+	if !ok {
+		return false, nil
+	}
+	id, err := l.identityOf(owner, got.Name, got.decapVRF, got.generation)
+	if err != nil {
+		return false, nil
+	}
+	prefix := got.dispatchPrefix()
+	if ours, err := l.ownEntryOrHold(owner, prefix); err != nil || !ours {
+		return false, err
+	}
+	names, kept, err := h.SidRowNames(prefix, owner, id)
+	if err != nil {
+		return false, fmt.Errorf("local sid %q: read the identity of %s: %w", got.Name, prefix, err)
+	}
+	return kept && !names, nil
+}
+
+// ownEntryOrHold reports whether prefix holds owner's live entry or the
+// held marker.
+func (l *LocalSIDSet) ownEntryOrHold(owner bpf.OwnerTag, prefix string) (bool, error) {
+	actual, owned, err := l.sids.GetSidFunctionOwner(prefix)
+	if err != nil {
+		return false, err
+	}
+	if owned {
+		return actual == owner, nil
+	}
+	entry, exists, err := l.exactSIDEntry(prefix)
+	if err != nil {
+		return false, err
+	}
+	return exists && entry != nil && bpf.IsHeldSidEntry(*entry), nil
+}
+
+// identityKept reports whether the identity row at prefix names the install
+// of want by owner at generation, with want's decap VRF as it resolves now:
+// what is pinned there may be taken as want's. A decap VRF that does not
+// resolve keeps nothing, since nothing can be granted for it. Without
+// identity rows the pinned entry alone decides, as before them.
+func (l *LocalSIDSet) identityKept(owner bpf.OwnerTag, prefix string, want LocalSID, generation uint32) (bool, error) {
+	id, err := l.identityOf(owner, want.Name, want.DecapVRF, generation)
+	if err != nil {
+		return false, nil
+	}
+	h, ok := l.sids.(sidHoldOps)
+	if !ok {
+		return true, nil
+	}
+	names, kept, err := h.SidRowNames(prefix, owner, id)
+	if err != nil {
+		return false, fmt.Errorf("read the identity of %s: %w", prefix, err)
+	}
+	return names || !kept, nil
 }

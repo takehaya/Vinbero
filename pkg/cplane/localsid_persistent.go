@@ -7,6 +7,8 @@ import (
 	"sort"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
@@ -160,6 +162,10 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	l.mu.Lock()
 	got, held := l.live[owner][name]
 	l.mu.Unlock()
+	held, retiring, err := l.retiresIdentity(owner, got, want, held)
+	if err != nil {
+		return AllocatedSID{}, false, err
+	}
 	// A current SID on another locator whose entry moveAddress removed
 	// keeps its record until the write that records the new one, which
 	// gives its reservation back (write): the name never loses its
@@ -210,33 +216,88 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	if err := l.clearForInstall(owner, want, got, held, formatSIDPrefix(sid, prefixLen), reservation.Key, generation); err != nil {
 		return AllocatedSID{}, false, err
 	}
-	pending := AllocatedSID{
+	if err := l.retireFor(owner, got, retiring, reservation.Key); err != nil {
+		return AllocatedSID{}, false, err
+	}
+	installed, err := l.installRecorded(owner, want, AllocatedSID{
 		Name: name, SID: sid, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
 		argumentLen: want.ArgumentLen, prefixLen: prefixLen,
 		reservation: reservation, stranded: true, generation: generation,
-	}
-	if err := l.saveSID(owner, pending); err != nil {
+	})
+	if err != nil {
 		return AllocatedSID{}, false, err
+	}
+	l.notifyChangedVRFs(held || retiring, got.decapVRF, installed.decapVRF)
+	return installed, held || retiring, nil
+}
+
+// installRecorded records pending, then installs want at its address and
+// records it installed. A failure leaves pending recorded, for the next
+// declaration to install.
+func (l *LocalSIDSet) installRecorded(owner bpf.OwnerTag, want LocalSID, pending AllocatedSID) (AllocatedSID, error) {
+	if err := l.saveSID(owner, pending); err != nil {
+		return AllocatedSID{}, err
 	}
 	pending.recoverOwnerless = true
 	l.mu.Lock()
-	l.live[owner][name] = pending
+	l.live[owner][pending.Name] = pending
 	l.mu.Unlock()
 
-	auxIndex, err := l.install(owner, sid, prefixLen, want, generation)
+	auxIndex, err := l.install(owner, pending.SID, pending.prefixLen, want, pending.generation)
 	if err != nil {
-		return AllocatedSID{}, false, err
+		return AllocatedSID{}, err
 	}
 	installed := pending
 	installed.auxIndex = auxIndex
 	installed.stranded = false
 	installed.recoverOwnerless = false
 	if err := l.setInstalled(owner, installed); err != nil {
-		return AllocatedSID{}, false, err
+		return AllocatedSID{}, err
 	}
-	l.notifyChangedVRFs(held, got.decapVRF, installed.decapVRF)
-	return installed, held, nil
+	return installed, nil
+}
+
+// retiresIdentity decides, for a declaration of got's name that is not
+// already what got is, whether got no longer carries the identity its
+// record resolves to now (identityMoved). Such a SID is neither adopted,
+// updated nor installed again at its address, where it would serve another
+// VRF under the address peers still route to the old one, and where its
+// removal would hold the address from its own name: the name moves to a
+// new generation's address as if it held nothing (held false), and got is
+// removed only once that address is reserved and free (retireFor). Its record
+// and reservation stay until the write that records the new SID.
+func (l *LocalSIDSet) retiresIdentity(owner bpf.OwnerTag, got AllocatedSID, want LocalSID, held bool) (stillHeld, retiring bool, err error) {
+	if !held || got.matches(want) {
+		return held, false, nil
+	}
+	moved, err := l.identityMoved(owner, got)
+	if err != nil || !moved {
+		return held, false, err
+	}
+	return false, true, nil
+}
+
+// retireFor removes got when it is retiring (retiresIdentity), once the
+// new generation's address under key is reserved and free, withdrawing the
+// routes that name it first. A failure gives that reservation back and
+// leaves got recorded.
+func (l *LocalSIDSet) retireFor(owner bpf.OwnerTag, got AllocatedSID, retiring bool, key string) error {
+	if !retiring {
+		return nil
+	}
+	err := l.prepareSIDRemoval(owner, got)
+	if err == nil {
+		err = l.removePersistentEntry(owner, got)
+	}
+	if err != nil {
+		l.persistentAlloc.ReleaseReservedSID(key)
+		return err
+	}
+	l.logger.Info("a local SID no longer carries the identity it was installed for; its name moves to a new address",
+		zap.String("owner", string(owner)), zap.String("name", got.Name), zap.String("sid", got.SID.String()),
+		zap.String("decap_vrf", got.decapVRF))
+	return nil
 }
 
 func (l *LocalSIDSet) confirmRedeclared(owner bpf.OwnerTag, name string, got AllocatedSID) {

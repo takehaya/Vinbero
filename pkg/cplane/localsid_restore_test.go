@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // grantOf is the VRF ifindex granted to the aux index of sid, and whether
@@ -147,5 +149,165 @@ func TestHeldSIDIsRemovedAgainAfterItsVRFWent(t *testing.T) {
 	}
 	if !heldKeys(t, m)[prefix] {
 		t.Error("the hold ended with the record")
+	}
+}
+
+// vrfObject is the VRF a decap VRF name resolves to in one daemon run.
+type vrfObject struct {
+	ifindex, id uint32
+	saved       bool
+}
+
+// vrfRun is one daemon run over the shared maps m and store: a fresh
+// allocator, a fresh grant map (grants are not pinned), and a resolver
+// that answers vrf for every name.
+func vrfRun(t *testing.T, store *Store, m *bpf.MapOperations, vrf vrfObject) (*LocalSIDSet, *fakeGrantOps) {
+	t.Helper()
+	grants := newFakeGrantOps()
+	set := NewLocalSIDSet(inventoryAllocator(t), m, grants, func(string) (DecapVRF, error) {
+		return DecapVRF{Ifindex: vrf.ifindex, ID: vrf.id, Saved: vrf.saved}, nil
+	})
+	if err := set.enablePersistence(reopenInventory(t, store)); err != nil {
+		t.Fatal(err)
+	}
+	return set, grants
+}
+
+// A SID decaps into tenant-a. Across a restart tenant-a is deleted and made
+// again under its name, as another VRF (another vrf_id). The plugin
+// declares the SID again, unchanged or with another slot. The pinned entry
+// is not adopted into the new VRF, where traffic peers still send to the
+// old address on stale routes would land: the name moves to a new
+// generation's address, decapping into the new VRF, and the old address is
+// held for the old identity when removals hold, and gone otherwise.
+func TestRestoredSIDOfARecreatedVRFMovesToANewAddress(t *testing.T) {
+	objs := holdObjects(t)
+	for _, tc := range []struct {
+		name string
+		hold bool
+		slot uint32
+	}{
+		{"unchanged", false, 33},
+		{"unchanged, held", true, 33},
+		{"new slot", false, 34},
+		{"new slot, held", true, 34},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := holdMapOps(t, objs, true)
+			if !tc.hold {
+				m.SetSidHoldTime(0)
+			}
+			store := newTestStore(t)
+			decl := LocalSID{Name: "x", Locator: "main", Slot: 33, AuxRaw: []byte{1}, DecapVRF: "tenant-a"}
+			first, _ := vrfRun(t, store, m, vrfObject{ifindex: 7, id: 1, saved: true})
+			before, _, err := first.Apply(ownerA, []LocalSID{decl}, unlimited)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := before[0].dispatchPrefix()
+			t.Cleanup(func() { _ = first.ReleaseOwner(ownerA) })
+
+			next, grants := vrfRun(t, store, m, vrfObject{ifindex: 8, id: 2, saved: true})
+			t.Cleanup(func() { _ = next.ReleaseOwner(ownerA) })
+			decl.Slot = tc.slot
+			got, _, err := next.Apply(ownerA, []LocalSID{decl}, unlimited)
+			if err != nil {
+				t.Fatalf("declaring the SID again: %v", err)
+			}
+			if got[0].SID == before[0].SID || got[0].generation != 1 {
+				t.Fatalf("got %s generation %d, want a new generation's address, not %s", got[0].SID, got[0].generation, before[0].SID)
+			}
+			if ifindex, ok := grants.grantOf(got[0]); !ok || ifindex != 8 {
+				t.Errorf("grant of the new SID = %d %v, want the new VRF's 8", ifindex, ok)
+			}
+			if e, ok, err := m.GetSidFunctionExact(got[0].dispatchPrefix()); err != nil || !ok || e.Action != uint8(tc.slot) {
+				t.Errorf("new entry: %+v %v %v", e, ok, err)
+			}
+			e, ok, err := m.GetSidFunctionExact(old)
+			if err != nil || ok != tc.hold || (ok && !bpf.IsHeldSidEntry(*e)) {
+				t.Errorf("old address: %+v %v %v, want held %v", e, ok, err, tc.hold)
+			}
+			if n := len(next.inventoryRecords("", "")); n != 1 {
+				t.Errorf("%d records, want the new one only", n)
+			}
+		})
+	}
+}
+
+// A SID installed while its VRF's vrf_id was not saved has an unknown
+// identity. After a restart, under holds, the plugin moves it to another
+// slot: removing and installing it again at its address would hold the
+// address from the plugin itself, so the name moves to a new address.
+func TestRestoredSIDOfAnUnknownIdentityMovesToANewAddress(t *testing.T) {
+	objs := holdObjects(t)
+	m := holdMapOps(t, objs, true)
+	store := newTestStore(t)
+	decl := LocalSID{Name: "x", Locator: "main", Slot: 33, AuxRaw: []byte{1}, DecapVRF: "tenant-a"}
+	first, _ := vrfRun(t, store, m, vrfObject{ifindex: 7, id: 1})
+	before, _, err := first.Apply(ownerA, []LocalSID{decl}, unlimited)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	next, _ := vrfRun(t, store, m, vrfObject{ifindex: 7, id: 1, saved: true})
+	decl.Slot = 34
+	got, _, err := next.Apply(ownerA, []LocalSID{decl}, unlimited)
+	if err != nil {
+		t.Fatalf("moving the SID to another slot: %v", err)
+	}
+	if got[0].SID == before[0].SID {
+		t.Fatalf("got %s again, want a new address", got[0].SID)
+	}
+	if err := next.ReleaseOwner(ownerA); err != nil {
+		t.Errorf("unregistering: %v", err)
+	}
+}
+
+// A plugin moved its SID from tenant-a to tenant-b, and the old SID was
+// still draining when the daemon restarted. tenant-a is deleted before the
+// plugin declares again. The drain cannot be granted into a VRF that is
+// gone, so it is not adopted -- it is removed once peers no longer hold
+// routes from before the restart -- and the declaration succeeds.
+func TestRestoredDrainIntoAGoneVRFDoesNotFailTheDeclaration(t *testing.T) {
+	f := newHandoverFixture(t)
+	f.apply([]LocalSID{decapSelf("main", 33)})
+	moved := decapSelf("main", 33)
+	moved.DecapVRF = "tenant-b"
+	f.apply([]LocalSID{moved})
+	if !f.set.HoldsDraining(ownerA) {
+		t.Fatal("the move to tenant-b left no drain")
+	}
+
+	f.restart()
+	f.resolve = withoutVRF("tenant-a")
+	if _, err := f.tryApply(moved); err != nil {
+		t.Fatalf("declaring after the drain's VRF went: %v", err)
+	}
+	if f.set.HoldsDraining(ownerA) {
+		t.Error("the drain into the VRF that went is kept")
+	}
+}
+
+// A restored SID decaps into tenant-a, which is deleted before the plugin
+// declares again, now into tenant-b. The old SID cannot serve its routes
+// into a VRF that is gone, so it is not handed over: it is removed and
+// the name moves to a new address in tenant-b.
+func TestRestoredSIDOfAGoneVRFIsNotHandedOver(t *testing.T) {
+	f := newHandoverFixture(t)
+	before := f.apply([]LocalSID{decapSelf("main", 33)})
+
+	f.restart()
+	f.resolve = withoutVRF("tenant-a")
+	moved := decapSelf("main", 33)
+	moved.DecapVRF = "tenant-b"
+	got, err := f.tryApply(moved)
+	if err != nil {
+		t.Fatalf("moving the SID to tenant-b: %v", err)
+	}
+	if got[0].SID == before[0].SID || f.set.HoldsDraining(ownerA) {
+		t.Errorf("got %s, draining %v; want a new address and no drain", got[0].SID, f.set.HoldsDraining(ownerA))
+	}
+	if _, ok := f.maps.entryFor(before[0].dispatchPrefix()); ok {
+		t.Error("the old SID's entry is still installed")
 	}
 }

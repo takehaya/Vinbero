@@ -69,7 +69,7 @@ func (l *LocalSIDSet) handoverCandidate(owner bpf.OwnerTag, got AllocatedSID) (b
 		if !ok {
 			return false, nil
 		}
-		_, ok, err := l.pinnedAsDeclared(reader, owner, got.dispatchPrefix(), got.declaration())
+		_, ok, err := l.pinnedAsDeclared(reader, owner, got.dispatchPrefix(), got.declaration(), got.generation)
 		return ok, err
 	}
 	if got.stranded {
@@ -541,7 +541,7 @@ func (l *LocalSIDSet) pinnedDrain(owner bpf.OwnerTag, got AllocatedSID) (bool, u
 	if !readable {
 		return false, 0, nil
 	}
-	auxIndex, ok, err := l.pinnedAsDeclared(reader, owner, got.dispatchPrefix(), got.declaration())
+	auxIndex, ok, err := l.pinnedAsDeclared(reader, owner, got.dispatchPrefix(), got.declaration(), got.generation)
 	return ok, auxIndex, err
 }
 
