@@ -1550,7 +1550,7 @@ type UnrestoredPlugin struct {
 // recordUnrestored records reg as not restored and returns it with the scope
 // and the input policy of the name's previous record where it has none.
 func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
-	return m.recordUnrestoredWith(reg, cause, Scope{})
+	return m.recordUnrestoredWith(reg, cause, headendSlotsRead{})
 }
 
 // recordStopped is recordUnrestored for a plugin whose state stays in the
@@ -1563,7 +1563,8 @@ func (m *Manager) recordStopped(reg Registration, cause error) Registration {
 	return m.recordUnrestoredWith(reg, cause, m.headendSlotsInUse(reg.Name))
 }
 
-func (m *Manager) recordUnrestoredWith(reg Registration, cause error, headendSlots Scope) Registration {
+func (m *Manager) recordUnrestoredWith(reg Registration, cause error, read headendSlotsRead) Registration {
+	headendSlots := read.slots
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
 	if old, ok := m.unrestored[reg.Name]; ok {
@@ -1572,6 +1573,15 @@ func (m *Manager) recordUnrestoredWith(reg Registration, cause error, headendSlo
 		}
 		if reg.Input == nil {
 			reg.Input = old.input
+		}
+		// A family whose maps were not read -- a registration awaiting
+		// restore reads none, a failed listing leaves one out -- keeps the
+		// slots an earlier record read: the entries may still be there.
+		if !read.v4 {
+			headendSlots.HeadendV4Slots = old.headendSlots.HeadendV4Slots
+		}
+		if !read.v6 {
+			headendSlots.HeadendV6Slots = old.headendSlots.HeadendV6Slots
 		}
 	}
 	m.unrestored[reg.Name] = UnrestoredPlugin{
@@ -1586,12 +1596,20 @@ func (m *Manager) recordUnrestoredWith(reg Registration, cause error, headendSlo
 	return reg
 }
 
+// headendSlotsRead is what headendSlotsInUse read: the slots, and for each
+// family whether its maps were read.
+type headendSlotsRead struct {
+	slots  Scope
+	v4, v6 bool
+}
+
 // headendSlotsInUse returns the plugin slots the headend entries owned by
 // name point at, as the headend slots of a scope. A family whose maps
-// cannot be read is left out, and the failure logged: the record still
-// reserves the plugin's scope.
-func (m *Manager) headendSlotsInUse(name string) Scope {
-	var out Scope
+// cannot be read is left out, marked unread, and the failure logged: the
+// record keeps that family's slots from the name's earlier record, and
+// still reserves the plugin's scope.
+func (m *Manager) headendSlotsInUse(name string) headendSlotsRead {
+	var out headendSlotsRead
 	owner := bpf.OwnerPluginBundle(name)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		held, err := m.headend.OwnedEntries(owner, af)
@@ -1609,9 +1627,9 @@ func (m *Manager) headendSlotsInUse(name string) Scope {
 		}
 		sorted := slices.Sorted(maps.Keys(slots))
 		if af == AFv4 {
-			out.HeadendV4Slots = sorted
+			out.slots.HeadendV4Slots, out.v4 = sorted, true
 		} else {
-			out.HeadendV6Slots = sorted
+			out.slots.HeadendV6Slots, out.v6 = sorted, true
 		}
 	}
 	return out

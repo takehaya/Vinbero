@@ -2321,17 +2321,34 @@ func TestAFailedPruneReservesTheSlotsOfTheEntriesItLeft(t *testing.T) {
 		t.Fatal("the entry the prune could not remove is gone")
 	}
 
-	err = m.Register(context.Background(), Registration{
-		Name: "other", Module: declareModule(t), Capabilities: testCaps(),
-		Scope: mustScope(t, ScopeSpec{
-			Locators: []string{"other-loc"}, VRFs: []string{testVRF},
-			HeadendPrefixes: []string{"10.0.0.0/16"},
-			HeadendV4Slots:  []uint32{slot},
-			EndpointSlots:   []uint32{40},
-		}),
-	})
-	if !errors.Is(err, ErrGrantHeld) {
+	other := func() error {
+		return m.Register(context.Background(), Registration{
+			Name: "other", Module: declareModule(t), Capabilities: testCaps(),
+			Scope: mustScope(t, ScopeSpec{
+				Locators: []string{"other-loc"}, VRFs: []string{testVRF},
+				HeadendPrefixes: []string{"10.0.0.0/16"},
+				HeadendV4Slots:  []uint32{slot},
+				EndpointSlots:   []uint32{40},
+			}),
+		})
+	}
+	if err := other(); !errors.Is(err, ErrGrantHeld) {
 		t.Fatalf("the slot a leftover entry points at was granted to another plugin: %v", err)
+	}
+	// A later record that does not read the maps, as the one a restart
+	// makes for a stored registration awaiting restore, keeps the slots.
+	m.recordUnrestored(Registration{Name: "declare"}, errors.New("registration awaiting restore"))
+	if err := other(); !errors.Is(err, ErrGrantHeld) {
+		t.Fatalf("after a record that did not read the maps, the slot was granted to another plugin: %v", err)
+	}
+	// A record that reads the maps and finds the entry gone frees the slot.
+	ops.failDelete("")
+	if err := ops.DeleteHeadendV4("10.98.0.0/24", bpf.OwnerPluginBundle("declare")); err != nil {
+		t.Fatal(err)
+	}
+	m.recordStopped(Registration{Name: "declare"}, errors.New("prune failed"))
+	if err := other(); err != nil {
+		t.Fatalf("a slot no entry points at any more is still reserved: %v", err)
 	}
 }
 
