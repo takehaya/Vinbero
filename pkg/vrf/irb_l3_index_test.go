@@ -43,3 +43,25 @@ func TestIsSymmetricIRBL3FollowsIRBFacets(t *testing.T) {
 	m.Delete("evi1")
 	check("evi1 deleted", false, false)
 }
+
+// ShapeGen moves with every change IsBridgeOnly or IsSymmetricIRBL3 can see,
+// and not with an AC added to a VRF that already has one.
+func TestShapeGenFollowsFacetsAndFirstAC(t *testing.T) {
+	m := NewManager()
+	step := func(name string, wantChange bool, f func()) {
+		t.Helper()
+		before := m.ShapeGen()
+		f()
+		if changed := m.ShapeGen() != before; changed != wantChange {
+			t.Errorf("%s: ShapeGen changed %v, want %v", name, changed, wantChange)
+		}
+	}
+	step("bridge", true, func() { _, _ = m.SetBridge("evi", Bridge{Name: "br1", BdID: 1}) })
+	step("first AC", true, func() { _, _ = m.AddAC("evi", AC{Interface: "eth1"}) })
+	step("second AC", false, func() { _, _ = m.AddAC("evi", AC{Interface: "eth2"}) })
+	step("one of two ACs removed", false, func() { m.RemoveAC("evi", AC{Interface: "eth2"}) })
+	step("last AC removed", true, func() { m.RemoveAC("evi", AC{Interface: "eth1"}) })
+	step("device", true, func() { _, _ = m.SetDevice("evi", Device{TableID: 1}) })
+	step("bridge removed", true, func() { m.RemoveBridge("evi") })
+	step("deleted", true, func() { m.Delete("evi") })
+}

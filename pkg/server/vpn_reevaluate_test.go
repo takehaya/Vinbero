@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -40,11 +41,25 @@ func TestVPNImportFilterHook(t *testing.T) {
 
 	hook([]vrfbgp.ImportFilterChange{
 		{Family: bgp.FamilyVPNv4, Before: "import:65000:1", After: vrfbgp.ImportFilterDefaultAllow},
-		{Family: bgp.FamilyEVPN, Before: "import:", After: vrfbgp.ImportFilterDefaultAllow},
+		{Family: bgp.FamilyEVPN, Before: "import:", After: vrfbgp.ImportFilterDefaultAllow + vrfbgp.ImportFilterEVPNL3DefaultAllow},
 	})
-	warns := logs.All()
-	if len(warns) != 2 || warns[0].ContextMap()["family"] != string(bgp.FamilyVPNv4) || warns[1].ContextMap()["family"] != string(bgp.FamilyEVPN) {
-		t.Errorf("warnings = %+v, want vpnv4 and evpn", warns)
+	warns := logs.TakeAll()
+	if len(warns) != 2 || warns[0].ContextMap()["family"] != string(bgp.FamilyVPNv4) || !strings.Contains(warns[1].Message, "EVPN L3 routes any more") {
+		t.Errorf("warnings = %+v, want vpnv4 and the return of the EVPN L3 default", warns)
+	}
+
+	// EVPN: only the L3 part has a default; its end is warned about too.
+	hook([]vrfbgp.ImportFilterChange{
+		{Family: bgp.FamilyEVPN, Before: vrfbgp.ImportFilterDefaultAllow + vrfbgp.ImportFilterEVPNL3DefaultAllow, After: "import:evi=65000:1" + vrfbgp.ImportFilterEVPNL3DefaultAllow},
+	})
+	if n := logs.Len(); n != 0 {
+		t.Errorf("an L2-only EVPN binding: %d warnings, want none (EVPN L3 routes stay in the global VRF)", n)
+	}
+	hook([]vrfbgp.ImportFilterChange{
+		{Family: bgp.FamilyEVPN, Before: "import:evi=65000:1" + vrfbgp.ImportFilterEVPNL3DefaultAllow, After: "import:evi=65000:1,tenant=65000:2"},
+	})
+	if warns := logs.TakeAll(); len(warns) != 1 || !strings.Contains(warns[0].Message, "imports EVPN L3 routes now") {
+		t.Errorf("warnings = %+v, want one for the end of the EVPN L3 default", warns)
 	}
 }
 

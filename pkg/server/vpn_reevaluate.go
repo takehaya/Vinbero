@@ -2,6 +2,7 @@ package server
 
 import (
 	"slices"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -31,6 +32,10 @@ func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]
 				continue
 			}
 			families = append(families, c.Family)
+			if c.Family == bgp.FamilyEVPN {
+				warnEVPNL3DefaultChange(c, logger)
+				continue
+			}
 			if c.After == vrfbgp.ImportFilterDefaultAllow {
 				logger.Warn("no VRF binding declares the family any more; it is default-allow again, and every received route of it is installed",
 					zap.String("family", string(c.Family)))
@@ -39,6 +44,22 @@ func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]
 		if len(families) > 0 {
 			request(families)
 		}
+	}
+}
+
+// warnEVPNL3DefaultChange warns when a change of the EVPN import filter ends
+// or restores the default of a node without a binding that imports EVPN L3
+// routes: every received RT5 and host route of an RT2 is installed in the
+// global VRF (vrfbgp.Manager.ImportTargetsForEVPNL3). RT2s and RT3s fail
+// closed without a bridged binding, so EVPN has no other default.
+func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger) {
+	before := strings.HasSuffix(c.Before, vrfbgp.ImportFilterEVPNL3DefaultAllow)
+	after := strings.HasSuffix(c.After, vrfbgp.ImportFilterEVPNL3DefaultAllow)
+	switch {
+	case before && !after:
+		logger.Warn("a VRF binding imports EVPN L3 routes now; the RT5s and RT2 host routes installed in the global VRF move to the VRFs whose import RTs they match, and the others are removed")
+	case !before && after:
+		logger.Warn("no VRF binding imports EVPN L3 routes any more; every received RT5 and RT2 host route is installed in the global VRF again")
 	}
 }
 

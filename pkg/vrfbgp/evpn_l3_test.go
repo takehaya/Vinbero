@@ -103,3 +103,95 @@ func TestImportFilterKey_EVPNFollowsIRBL3VPNImportRTs(t *testing.T) {
 		t.Errorf("import filter changes %v, want evpn among them", changed)
 	}
 }
+
+func evpnBinding(name, rt string) Binding {
+	return Binding{VRFName: name, RD: rt, Families: map[bgp.Family]FamilyPolicy{
+		bgp.FamilyEVPN: {RouteTargets: []RouteTarget{{RT: rt, Direction: DirectionBoth}}},
+	}}
+}
+
+// EVPN L3 routes go to the global VRF until a binding imports them: the
+// binding of a bridge-only VRF (an L2-only EVPN instance) does not end that
+// default, the binding of a VRF that routes does, and unbinding it restores
+// it. Each end and return changes the EVPN import filter key.
+func TestImportTargetsForEVPNL3_DefaultEndsOnlyWithAnL3Binding(t *testing.T) {
+	m := NewManager()
+	var keys []string
+	m.SetImportFilterHook(func(cs []ImportFilterChange) {
+		for _, c := range cs {
+			if c.Family == bgp.FamilyEVPN {
+				keys = append(keys, c.After)
+			}
+		}
+	})
+	global := []string{vrf.GlobalVRFName}
+	check := func(step string, wantAllow bool, want []string) {
+		t.Helper()
+		got, allow := m.ImportTargetsForEVPNL3([]string{"65000:100", "65000:10"}, "")
+		if allow != wantAllow || !slices.Equal(targetNames(got), want) {
+			t.Errorf("%s: RT5 targets %v (default-allow %v), want %v (%v)", step, targetNames(got), allow, want, wantAllow)
+		}
+	}
+	check("no binding", true, global)
+	if _, err := m.VRF().SetBridge("evi100", vrf.Bridge{Name: "br100", BdID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Bind(evpnBinding("evi100", "65000:100")); err != nil {
+		t.Fatal(err)
+	}
+	check("an L2-only EVI bound", true, global)
+	if _, err := m.VRF().SetDevice("tenant", vrf.Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Bind(evpnBinding("tenant", "65000:10")); err != nil {
+		t.Fatal(err)
+	}
+	check("an L3 VRF bound", false, []string{"evi100", "tenant"})
+	if err := m.Unbind("tenant"); err != nil {
+		t.Fatal(err)
+	}
+	check("the L3 VRF unbound", true, global)
+	want := []string{"import:evi100=65000:100" + ImportFilterEVPNL3DefaultAllow,
+		"import:evi100=65000:100,tenant=65000:10", "import:evi100=65000:100" + ImportFilterEVPNL3DefaultAllow}
+	if !slices.Equal(keys, want) {
+		t.Errorf("EVPN import filter keys after each change %q, want %q", keys, want)
+	}
+}
+
+// The default follows the VRFs' facets, not only the bindings: a bound VRF
+// that becomes bridge-only stops counting, and one that gets a device again
+// counts.
+func TestImportTargetsForEVPNL3_DefaultFollowsVRFFacets(t *testing.T) {
+	m := NewManager()
+	if err := m.Bind(evpnBinding("evi100", "65000:100")); err != nil {
+		t.Fatal(err)
+	}
+	if _, allow := m.ImportTargetsForEVPNL3(nil, ""); allow {
+		t.Error("bound VRF without a facet: default-allow, want it ended (the VRF may route)")
+	}
+	if _, err := m.VRF().SetBridge("evi100", vrf.Bridge{Name: "br100", BdID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if _, allow := m.ImportTargetsForEVPNL3(nil, ""); !allow {
+		t.Error("the VRF is bridge-only now: default ended, want default-allow")
+	}
+	if _, err := m.VRF().SetDevice("evi100", vrf.Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if _, allow := m.ImportTargetsForEVPNL3(nil, ""); allow {
+		t.Error("the VRF has a device now: default-allow, want it ended")
+	}
+}
+
+// In a symmetric IRB setup whose L3 VRF has only vpnv4 / vpnv6 RTs, the L3
+// VRF imports host routes, so the default is over: a host route goes to
+// it, and an RT5 none of whose RTs a VRF imports as an EVPN RT goes nowhere.
+func TestImportTargetsForEVPNL3_IRBL3VRFEndsDefault(t *testing.T) {
+	m := irbPE(t, Binding{RD: "65000:10", ImportRTs: []string{"65000:10"}, ExportRTs: []string{"65000:10"}})
+	if got, allow := m.ImportTargetsForEVPNL3([]string{"65000:100", "65000:10"}, bgp.FamilyVPNv4); allow || !slices.Equal(targetNames(got), []string{"evi100", "tenant"}) {
+		t.Errorf("host route: targets %v (default-allow %v), want [evi100 tenant]", targetNames(got), allow)
+	}
+	if got, allow := m.ImportTargetsForEVPNL3([]string{"65000:10"}, ""); allow || len(got) != 0 {
+		t.Errorf("RT5: targets %v (default-allow %v), want none", targetNames(got), allow)
+	}
+}

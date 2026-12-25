@@ -7,6 +7,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -197,18 +198,24 @@ func parseEVPNRT5Prefix(raw string) (bgp.Family, string, bool) {
 	return fam, norm, true
 }
 
+// evpnL3ImportVRFs returns the VRFs an RT5 with route targets rts goes to,
+// without those in excluded (claimed by a plugin), and whether some VRF that
+// routes imports it. A bridge-only VRF is skipped as for the host routes of
+// RT2s (evpnIRBImportVRFs): no packet is looked up in it.
 func (a *Applier) evpnL3ImportVRFs(rts []string, excluded []uint32) ([]uint32, bool) {
 	targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(rts, "")
-	if len(targets) == 0 {
-		return nil, false
-	}
 	vrfs := make([]uint32, 0, len(targets))
+	imported := false
 	for _, t := range targets {
+		if t.ID != vrf.GlobalVRFID && a.vrfBindings.VRF().IsBridgeOnly(t.Name) {
+			continue
+		}
+		imported = true
 		if !slices.Contains(excluded, t.ID) {
 			vrfs = append(vrfs, t.ID)
 		}
 	}
-	return vrfs, true
+	return vrfs, imported
 }
 
 // ImportVRFsForEVPNL3 returns the VRFs the built-in applier places an EVPN

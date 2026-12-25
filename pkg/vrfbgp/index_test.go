@@ -73,8 +73,26 @@ func walkImportTargetsForFamily(m *Manager, rts []string, fam bgp.Family) ([]Imp
 	return targets, false
 }
 
+// walkEVPNL3Key is the EVPN L3 part of ImportFilterKey, counted over every
+// binding: default-allow while no binding of a VRF that routes declares
+// FamilyEVPN (these tests make no IRB facet, so no VRF takes host routes by
+// vpnv4 / vpnv6 RTs).
+func walkEVPNL3Key(m *Manager, fam bgp.Family) string {
+	if fam != bgp.FamilyEVPN {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, b := range m.bindings {
+		if len(b.Families[bgp.FamilyEVPN].RouteTargets) > 0 && !m.vrf.IsBridgeOnly(b.VRFName) {
+			return ""
+		}
+	}
+	return ImportFilterEVPNL3DefaultAllow
+}
+
 func walkImportFilterKey(m *Manager, fam bgp.Family) string {
-	if walkEmptyForFamily(m, fam) {
+	if fam != bgp.FamilyEVPN && walkEmptyForFamily(m, fam) {
 		return ImportFilterDefaultAllow
 	}
 	m.mu.RLock()
@@ -88,7 +106,7 @@ func walkImportFilterKey(m *Manager, fam bgp.Family) string {
 		}
 	}
 	slices.Sort(pairs)
-	return "import:" + strings.Join(slices.Compact(pairs), ",")
+	return "import:" + strings.Join(slices.Compact(pairs), ",") + walkEVPNL3Key(m, fam)
 }
 
 func walkBindingByRD(m *Manager, rd string) (Binding, bool) {

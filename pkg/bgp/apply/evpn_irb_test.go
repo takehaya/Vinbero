@@ -194,10 +194,12 @@ func TestApplier_EVPNIRB_ReplayRescueAfterL3BindingAdded(t *testing.T) {
 			SRv6SID: "fd00:1:1:d2::", L3SRv6SID: "fd00:1:1:d4::", NextHop: "fd00::1",
 		},
 	}
-	// Arrives before tenant-a L3 binding exists -> L2 FDB installed, L3 host route skipped.
+	// Arrives before tenant-a L3 binding exists -> L2 FDB installed, and the
+	// host route goes to the global VRF: no binding imports EVPN L3 routes
+	// yet (the bridge-only evi-100 does not end that default).
 	a.Apply(rt2)
-	if len(fh.v4created) != 0 {
-		t.Fatalf("unexpected L3 host route before L3 VRF binding: %+v", fh.v4created)
+	if len(fh.v4created) != 1 || fh.v4created["10.10.0.10/32"] == nil {
+		t.Fatalf("before the L3 VRF binding: host routes %+v, want 10.10.0.10/32 in the global VRF", fh.v4created)
 	}
 
 	// Bind tenant-a L3 VRF and run ReplayEVPN -> host route rescued!
@@ -221,6 +223,9 @@ func TestApplier_EVPNIRB_ReplayRescueAfterL3BindingAdded(t *testing.T) {
 	}
 	if fh.v4created[fmt.Sprintf("vrf %d 10.10.0.10/32", l3ID)] == nil {
 		t.Fatal("ReplayEVPN did not rescue Dual-TLV RT2 L3 host route after tenant-a binding was added")
+	}
+	if fh.v4created["10.10.0.10/32"] != nil {
+		t.Error("the host route stayed in the global VRF after tenant-a imported it")
 	}
 }
 
