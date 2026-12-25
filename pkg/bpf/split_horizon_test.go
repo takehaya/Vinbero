@@ -10,8 +10,7 @@ import (
 // TestXDPProgEndDT2MSplitHorizonRX verifies that End.DT2M drops a BUM frame
 // whose outer source IPv6 belongs to a peer sharing the ES of the BD's
 // local port. Control: same packet with a peer in ESI_B (not local-attached)
-// is forwarded, and so is a frame from a peer on a locally attached ES that
-// no port of the BD is on.
+// is forwarded.
 func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 	esiA, _ := ParseESI("aa:aa:aa:aa:aa:aa:aa:aa:aa:01") // local ES
 	esiB, _ := ParseESI("bb:bb:bb:bb:bb:bb:bb:bb:bb:01") // remote-only ES
@@ -26,7 +25,9 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 		{"same ES as local → drop", esiA, esiA, XDP_DROP},
 		{"different ES → forward (PASS: no bridge)", esiB, esiA, XDP_PASS},
 		{"peer single-homing (zero ESI) → forward", [ESILen]byte{}, esiA, XDP_PASS},
-		{"no port of the BD on the ES → forward", esiA, [ESILen]byte{}, XDP_PASS},
+		// As before the per-port verdicts: without a port on a segment, the
+		// reverse entry decides for the whole BD.
+		{"no port of the BD on a segment → drop", esiA, [ESILen]byte{}, XDP_DROP},
 		// The reverse entry holds one ESI per PE: the peer may share the
 		// BD's segment too.
 		{"peer on another local ES → drop", esiC, esiA, XDP_DROP},

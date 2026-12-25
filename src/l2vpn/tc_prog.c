@@ -67,8 +67,9 @@ __noinline int tc_es_flood_port(struct __sk_buff *skb, const struct bd_es_port *
         STATS_INC(STATS_NON_DF_DROP, skb->len);
         return 0;
     }
-    STATS_INC(STATS_ES_FLOOD_TC_TX, skb->len);
-    bpf_clone_redirect(skb, p->ifindex, 0);
+    __u32 len = skb->len;
+    if (bpf_clone_redirect(skb, p->ifindex, 0) == 0)
+        STATS_INC(STATS_ES_FLOOD_TC_TX, len);
     return 0;
 }
 

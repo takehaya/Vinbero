@@ -344,8 +344,10 @@ static __always_inline int process_end_dt2_nosrh(
 // dt2m_bum_filter returns XDP_DROP (with stats) when the frame must reach
 // no port of the BD, or DT2M_FILTER_CONTINUE (= -1) when the DT2 flow
 // should run; es->t is then set when the frame must not reach some of the
-// ports. A BD without a port on a segment filters nothing. A BD whose ports
-// are all on one segment takes that segment's verdict for the whole frame.
+// ports. A BD without a port on a segment has no DF check, and split
+// horizon only by the sender's reverse entry, for the whole BD, as before
+// the per-port verdicts. A BD whose ports are all on one segment takes that
+// segment's verdict for the whole frame.
 // Shared by the SRH and noSRH DT2M entrypoints.
 #define DT2M_FILTER_CONTINUE (-1)
 
@@ -357,12 +359,15 @@ static __always_inline int dt2m_bum_filter(
         return DT2M_FILTER_CONTINUE;
     __u32 bd_id32 = bd_id;
     struct bd_local_esi_val *lv = bpf_map_lookup_elem(&bd_local_esi_map, &bd_id32);
-    if (!lv || esi_is_zero(lv->esi))
-        return DT2M_FILTER_CONTINUE;
-
     void *data_end = (void *)(long)ctx->data_end;
     void *data     = (void *)(long)ctx->data;
     __u64 pkt_len  = data_end - data;
+    if (!lv || esi_is_zero(lv->esi)) {
+        if (!es_rx_shares(bd_id, (const __u8 *)outer_src))
+            return DT2M_FILTER_CONTINUE;
+        STATS_INC(STATS_SPLIT_HORIZON_RX, pkt_len);
+        return XDP_DROP;
+    }
     __builtin_memcpy(es->sender.addr, outer_src, IPV6_ADDR_LEN);
 
     if (lv->flags & BD_LOCAL_ESI_MIXED) {

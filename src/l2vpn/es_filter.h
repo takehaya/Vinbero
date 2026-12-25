@@ -101,6 +101,22 @@ static __always_inline bool es_rx_shares(__u16 bd_id, const __u8 sender[IPV6_ADD
     return rv && !esi_is_zero(rv->esi) && esi_is_local_attached(rv->esi);
 }
 
+// es_rx_shares for the per-port verdicts, unless RT4 lists the sender on
+// the segment its reverse entry names: RT4 is then in use for the sender
+// and decides each segment by itself (esi_peer_map), where the reverse
+// entry cannot tell which other segments the PE shares.
+static __always_inline bool es_rx_shares_unless_rt4(__u16 bd_id, const __u8 sender[IPV6_ADDR_LEN])
+{
+    struct bd_peer_reverse_val *rv = es_rx_reverse(bd_id, sender);
+    if (!rv || esi_is_zero(rv->esi) || !esi_is_local_attached(rv->esi))
+        return false;
+    struct esi_peer_key pk = {};
+    __builtin_memcpy(pk.esi, rv->esi, ESI_LEN);
+    __builtin_memcpy(pk.src_addr, sender, IPV6_ADDR_LEN);
+    __u8 *present = bpf_map_lookup_elem(&esi_peer_map, &pk);
+    return !(present && *present);
+}
+
 // The sending PE's address, copied out of the packet: what the global
 // functions below take.
 struct es_sender {
@@ -146,7 +162,7 @@ static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], int rv_shares,
 // The sender as es_rx_segment_verdict takes it, on the stack.
 struct es_from {
     __u8 addr[IPV6_ADDR_LEN];
-    __u8 rv_shares;           // es_rx_shares
+    __u8 rv_shares;           // es_rx_shares_unless_rt4
     __u8 _pad[7];
 };
 
@@ -174,7 +190,7 @@ __noinline __u64 bd_es_masks(const struct bd_es_ports *t, __u32 bd_id, const str
         return 0;
     struct es_from from = {};
     __builtin_memcpy(from.addr, sender->addr, IPV6_ADDR_LEN);
-    from.rv_shares = es_rx_shares((__u16)bd_id, sender->addr);
+    from.rv_shares = es_rx_shares_unless_rt4((__u16)bd_id, sender->addr);
     __u32 n = t->nesis;
     __u32 sh = 0, ndf = 0;
     for (__u32 i = 0; i < BD_ES_MAX_ESIS; i++) {

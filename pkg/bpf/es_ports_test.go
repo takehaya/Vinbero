@@ -290,6 +290,32 @@ func TestXDPProgEndDT2MLearnsNotFromAPEOnTheSegment(t *testing.T) {
 	}
 }
 
+// The sender's reverse entry names ES-1, which it shares with this PE. In a
+// BD with per-port verdicts, once RT4 lists it on ES-1, RT4 alone decides:
+// ES-2, which it does not share, keeps its ports. Without RT4 the reverse
+// entry leaves out every segment, as it cannot tell which ones it shares.
+func TestXDPProgEndDT2MReverseEntryDefersToRT4(t *testing.T) {
+	dst := net.HardwareAddr{0, 0, 0, 0, 0, 2}
+	for _, rt4 := range []bool{true, false} {
+		h := newXDPTestHelperWithStats(t)
+		c := newEsPortCase(t, h, [ESILen]byte{0, 0xe1, 1}, [ESILen]byte{0, 0xe2, 2}, [ESILen]byte{})
+		peer := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, SrcAddr: c.local}
+		must(t, "CreateBdPeer", h.mapOps.CreateBdPeer(100, 0, peer, c.es1, c.sender, true))
+		if rt4 {
+			must(t, "CreateEsiPeer", h.mapOps.CreateEsiPeer(c.es1, c.sender))
+		}
+		h.createFdbEntry(100, dst, 12) // on ES-2
+		ret, _ := c.run(t, c.frame(t, false))
+		want := uint32(XDP_REDIRECT)
+		if !rt4 {
+			want = XDP_DROP
+		}
+		if ret != want {
+			t.Fatalf("RT4 %v: unicast to ES-2's port: action %d, want %d", rt4, ret, want)
+		}
+	}
+}
+
 // A BD whose ports are all on segments takes the verdict for the whole frame
 // when every segment is left out, and it costs no hand-over.
 func TestXDPProgEndDT2MDropsWhenEveryPortIsLeftOut(t *testing.T) {
