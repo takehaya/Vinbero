@@ -1013,9 +1013,10 @@ func TestXDPProgEndDT2FloodsGroupDestination(t *testing.T) {
 	// Outer Ethernet, IPv6 and an SRH of one segment precede the inner frame.
 	const inner = 14 + 40 + 8 + 16
 	copy(pkt[inner:inner+6], bcast)
-	// No bridge in the BD: the flood path leaves the frame to the kernel.
-	if ret, _ := h.run(pkt); ret != XDP_PASS {
-		t.Errorf("action %d, want XDP_PASS (flood), not a redirect to the entry's port", ret)
+	// Neither a bridge nor a port map in the BD: the flood path drops the
+	// frame (L2_NO_FLOOD_DROP). The entry would have redirected it to port 5.
+	if ret, _ := h.run(pkt); ret != XDP_DROP {
+		t.Errorf("action %d, want XDP_DROP (the flood path), not a redirect to the entry's port", ret)
 	}
 }
 
