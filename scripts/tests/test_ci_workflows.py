@@ -10,8 +10,11 @@ the filters to match it.
 """
 from __future__ import annotations
 
+import os
 import re
+import stat
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -283,6 +286,22 @@ class TestSDKArchiveBuildsEveryExample(unittest.TestCase):
                 self.assertRegex(text, r"(?m)^include \$\(MAKEFILE_PLUGIN\)")
 
 
+class TestGenerateProto(unittest.TestCase):
+    def test_a_failing_buf_generate_fails_the_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            for tool, body in (("buf", "echo 'rate limited' >&2; exit 1"), ("goimports", "cat \"$1\"")):
+                exe = bindir / tool
+                exe.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+            work = Path(tmp) / "work"
+            (work / "api").mkdir(parents=True)
+            env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
+            result = subprocess.run(["bash", str(ROOT / "scripts/generate-proto.sh")],
+                                    cwd=work, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertIn("rate limited", result.stderr)
 
 
 if __name__ == "__main__":
