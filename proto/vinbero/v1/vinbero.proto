@@ -571,8 +571,9 @@ message EthernetSegment {
   // means "no DF configured yet" (all attached PEs forward BUM, DF=implicit).
   // With BGP on, a DF given in EsCreate or EsSetDf stays until BGP DF
   // election receives an RT4 of another PE for the ES (not for an ES with an
-  // rd while EVPN auto-advertise is on: BGP DF election decides it from the
-  // start); EsCreate and EsList return the DF esi_map holds.
+  // rd while EVPN auto-advertise is on, whose DF BGP DF election decides at
+  // EsCreate, at start and on each RT4); EsCreate and EsList return the DF
+  // esi_map holds.
   string df_pe_src_addr = 4;
   // redundancy_mode is recorded and listed; no forwarding reads it (see
   // ESI_REDUNDANCY_MODE_SINGLE_ACTIVE).

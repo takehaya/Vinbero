@@ -31,7 +31,7 @@ func esCommand() *cli.Command {
 					&cli.StringFlag{Name: "esi", Required: true, Usage: esiUsage},
 					&cli.BoolFlag{Name: "local-attached", Usage: "This PE attaches to the ES"},
 					&cli.StringFlag{Name: "local-pe", Usage: "Local PE IPv6 (required when --local-attached, used for DF judgement)"},
-					&cli.StringFlag{Name: "df-pe", Usage: "Initial Designated Forwarder IPv6 (optional; set later with df-set). With BGP, it stays until an RT4 of another PE for the segment is received (with --rd and EVPN auto-advertise, DF election decides from the start); DF election decides from then on"},
+					&cli.StringFlag{Name: "df-pe", Usage: "Initial Designated Forwarder IPv6 (optional; set later with df-set). With BGP, it stays until an RT4 of another PE for the segment is received (with --rd and EVPN auto-advertise, DF election decides at create, at start and on each RT4); DF election decides from then on"},
 					&cli.StringFlag{Name: "mode", Value: "ALL_ACTIVE", Usage: "Redundancy mode: SINGLE_HOMING, ALL_ACTIVE, SINGLE_ACTIVE. SINGLE_ACTIVE is recorded but forwards as ALL_ACTIVE: a non-DF PE stops only BUM and still forwards known unicast"},
 					&cli.StringFlag{Name: "rd", Usage: "Route distinguisher for RT4 auto-advertise (with --local-attached; ES-Import RT is derived from the ESI). Empty = no RT4 auto-advertise"},
 				},
