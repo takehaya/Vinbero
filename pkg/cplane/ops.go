@@ -1134,11 +1134,19 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		return p.applyCompositionTxnLocked(txn)
 	}
-	if err := p.settleReleased(txn); err != nil {
+	settleErr := p.settleReleased(txn)
+	if err := p.checkScope(txn); err != nil {
+		if settleErr != nil {
+			return settleErr
+		}
 		return err
 	}
-	if err := p.checkScope(txn); err != nil {
-		return err
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.localSIDs != nil {
+		// Whatever fails from here on.
+		p.localSIDs.ConfirmDeclared(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
+	}
+	if settleErr != nil {
+		return settleErr
 	}
 	switch txn.kind {
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:

@@ -514,6 +514,7 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		return nil, res, err
 	}
 
+	l.confirmDeclared(owner, byName)
 	if err := l.sweepLeftovers(owner); err != nil {
 		return nil, res, err
 	}
@@ -521,6 +522,34 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		return l.applyPersistent(owner, byName, names)
 	}
 	return l.applyVolatileLocked(owner, byName, names)
+}
+
+// ConfirmDeclared is what Apply does first with a set it accepts, for a
+// caller with steps of its own before Apply that can fail: a withdrawal, or a
+// write of the inventory.
+func (l *LocalSIDSet) ConfirmDeclared(owner bpf.OwnerTag, desired []LocalSID, quota int) {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+	if byName, _, err := l.prepareDesired(owner, desired, quota); err == nil {
+		l.confirmDeclared(owner, byName)
+	}
+}
+
+// confirmDeclared ends the wait of each of owner's SIDs kept from a replaced
+// instance (MarkAwaitingRedeclare) whose name desired declares, as it serves
+// or with a change. It does so before anything in the set is applied: what
+// fails must not leave a declared SID to expire, and a change that is not
+// applied yet is tried again with the set. One an earlier run of the daemon
+// left has its entry checked first (adoptPinned). Caller holds opMu.
+func (l *LocalSIDSet) confirmDeclared(owner bpf.OwnerTag, byName map[string]LocalSID) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for name, got := range l.live[owner] {
+		if _, declared := byName[name]; declared && got.awaitingRedeclare {
+			got.awaitingRedeclare = false
+			l.live[owner][name] = got
+		}
+	}
 }
 
 func (l *LocalSIDSet) applyVolatileLocked(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {

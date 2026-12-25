@@ -201,7 +201,6 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 	}
 	prefixLen, st := layoutFromLocator(reservation.Locator, want.ArgumentLen)
 	if held && got.matches(want) {
-		l.confirmRedeclared(owner, name, got)
 		return got, true, nil
 	}
 	if held && got.fromInventory {
@@ -304,16 +303,6 @@ func (l *LocalSIDSet) retireFor(owner bpf.OwnerTag, got AllocatedSID, retiring b
 		zap.String("owner", string(owner)), zap.String("name", got.Name), zap.String("sid", got.SID.String()),
 		zap.String("decap_vrf", got.decapVRF))
 	return nil
-}
-
-func (l *LocalSIDSet) confirmRedeclared(owner bpf.OwnerTag, name string, got AllocatedSID) {
-	if !got.awaitingRedeclare {
-		return
-	}
-	got.awaitingRedeclare = false
-	l.mu.Lock()
-	l.live[owner][name] = got
-	l.mu.Unlock()
 }
 
 func (l *LocalSIDSet) notifyChangedVRFs(held bool, oldVRF, newVRF string) {
