@@ -6,6 +6,7 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -36,6 +37,10 @@ func TestStatusKeepsOneResultPerEvent(t *testing.T) {
 	}
 	if len(st.Results) != 2 || dropped != 200_000-2 || st.Results[1].GetSequence() != 2 {
 		t.Fatalf("kept %d results, left out %d", len(st.Results), dropped)
+	}
+	other := protowire.AppendVarint(protowire.AppendTag(nil, 2, protowire.VarintType), 1)
+	if kept, _, err := boundStatusResults(append(other, bounded...), 5); err != nil || len(kept) != len(bounded) {
+		t.Fatalf("a field other than results was kept: %d bytes of %d, %v", len(kept), len(bounded), err)
 	}
 	if _, _, err := boundStatusResults([]byte{0x0a, 0x05}, 1); err == nil {
 		t.Fatal("a truncated status was accepted")

@@ -12,8 +12,9 @@ const statusResultsField protowire.Number = 1
 
 // boundStatusResults keeps at most limit results of an encoded
 // PluginEventStatus, before it is decoded, and reports how many it left
-// out. Decoding every one first would let a guest make the host allocate a
-// result for every two bytes of a status the buffer limit admits.
+// out, and drops every other field. Decoding every one first would let a
+// guest make the host allocate a result for every two bytes of a status
+// the buffer limit admits.
 func boundStatusResults(raw []byte, limit int) ([]byte, int, error) {
 	kept := 0
 	dropped := 0
@@ -30,13 +31,17 @@ func boundStatusResults(raw []byte, limit int) ([]byte, int, error) {
 		}
 		field := rest[:n+m]
 		rest = rest[n+m:]
-		if num == statusResultsField && typ == protowire.BytesType {
-			if kept >= limit {
-				dropped++
-				continue
-			}
-			kept++
+		if num != statusResultsField || typ != protowire.BytesType {
+			// Results are all a status holds; the decoder would keep
+			// anything else as unknown bytes, growing them a field at a
+			// time.
+			continue
 		}
+		if kept >= limit {
+			dropped++
+			continue
+		}
+		kept++
 		out = append(out, field...)
 	}
 	return out, dropped, nil
