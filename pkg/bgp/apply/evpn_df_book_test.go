@@ -470,3 +470,36 @@ func TestApplier_EVPNDFOperatorSetWithRT4sLeavesElection(t *testing.T) {
 		t.Errorf("DF = %s after the RT4 of the operator's DF is withdrawn, want this PE fd00:1:1::", got)
 	}
 }
+
+// A failed es create that gave the segment another local_pe_src_addr: an
+// RT4 during its save counted this PE's own address as another PE against
+// the entry it wrote. Once the entry is put back the operator's DF still
+// holds, as no RT4 of another PE came.
+func TestApplier_EVPNDFFailedCreateKeepsTheOperatorDF(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	op := netip.MustParseAddr("fd00:9:9::").As16()
+	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{testESI: op}})
+	a.ReelectDF(testESI)
+	// This PE's own RT4, reflected back: not another PE.
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Fatalf("DF = %s before the create, want the operator's fd00:9:9::", got)
+	}
+	prev := *fh.esis[testESI]
+	err := a.WriteOperatorES(testESI, func() error { // es create --local-pe-src-addr fd00:2:2::
+		next := prev
+		next.LocalPeSrcAddr = netip.MustParseAddr("fd00:2:2::").As16()
+		fh.esis[testESI] = &next
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1:1::")})
+		restored := prev
+		fh.esis[testESI] = &restored // the save failed: the entry goes back
+		return errors.New("the state file is not written")
+	})
+	if err == nil {
+		t.Fatal("the failed write's error is lost")
+	}
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s after the failed create, want the operator's fd00:9:9::", got)
+	}
+}
