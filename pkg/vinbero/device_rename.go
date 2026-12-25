@@ -201,8 +201,9 @@ func (v *Vinbero) HoldsPort(ifindex uint32) (bool, error) {
 // attachment that last had it, and never while one has it: an attachment
 // that takes a name clears it (putAttachedLocked on an attach), the one
 // that leaves it records it unless another attachment has it by then (two
-// interfaces swapped names), and it goes with the attachment it points at
-// (removeAttachedLocked). Caller holds v.devMu.
+// interfaces swapped names), a link update of another interface under the
+// name clears it (nameSeenLocked), and it goes with the attachment it
+// points at (removeAttachedLocked). Caller holds v.devMu.
 func (v *Vinbero) noteFormerNameLocked(a *deviceAttachment, old string) {
 	delete(v.formerNames, a.Name)
 	if _, taken := v.attached[old]; taken {
@@ -214,6 +215,16 @@ func (v *Vinbero) noteFormerNameLocked(a *deviceAttachment, old string) {
 	v.formerNames[old] = a
 	if !slices.Contains(a.formerNames, old) {
 		a.formerNames = append(a.formerNames, old)
+	}
+}
+
+// nameSeenLocked forgets name as a former name when a link update says
+// that the interface ifindex, another than the one that had it, has or had
+// it: the update names the interface as it was then, so it holds also for
+// one deleted since, or never attached. Caller holds v.devMu.
+func (v *Vinbero) nameSeenLocked(ifindex int, name string) {
+	if a, ok := v.formerNames[name]; ok && a.Ifindex != ifindex {
+		delete(v.formerNames, name)
 	}
 }
 
@@ -343,6 +354,7 @@ func (v *Vinbero) followRenamedLocked(present map[string]int, f *deviceFollow) {
 // link update reports. A deleted interface is left to the deletion.
 func (v *Vinbero) followRename(h linkLookup, ifindex int, name string) {
 	v.devMu.Lock()
+	v.nameSeenLocked(ifindex, name)
 	a, ok := v.byIfindex[ifindex]
 	if !ok || a.Name == name {
 		v.devMu.Unlock()

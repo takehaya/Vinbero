@@ -160,6 +160,9 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		return
 	}
 	name, ifindex := u.Attrs().Name, u.Attrs().Index
+	v.devMu.Lock()
+	v.nameSeenLocked(ifindex, name)
+	v.devMu.Unlock()
 	if v.bumCopyDevDeleted(ifindex) {
 		return
 	}
