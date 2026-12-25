@@ -1172,8 +1172,14 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		return err
 	}
 	// A plugin stopped before it took over still holds what it was
-	// granted, as a dead holder does.
-	m.commitClaims(reg, policy, previousClaims, wasInactive)
+	// granted, as a dead holder does. One that keeps its predecessor's
+	// outputs, without an input policy, holds the behaviors its
+	// predecessor claimed as well: those outputs may carry them.
+	claims := reg.Behaviors
+	if err != nil && p.ops.generation() == genDeadKept {
+		claims = m.keepPredecessorClaims(reg.Name, previousClaims, reg.Behaviors)
+	}
+	m.commitClaims(claims, policy, previousClaims, wasInactive)
 	if err != nil {
 		return err
 	}
@@ -1202,17 +1208,41 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	return nil
 }
 
-// commitClaims makes a registration's claims the ones in force, keeps the
+// commitClaims makes claims a registration's claims in force, keeps the
 // built-in appliers off what it claims or has delegated, and gives them
 // what the codepoints it dropped kept from them.
-func (m *Manager) commitClaims(reg Registration, policy *inputPolicy, previousClaims []uint16, wasInactive bool) {
-	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
-	m.releaseToBuiltins(droppedCodepoints(previousClaims, reg.Behaviors))
-	if (m.claims != nil && len(reg.Behaviors) > 0) || (policy != nil && policy.hasDelegation()) {
+func (m *Manager) commitClaims(claims []uint16, policy *inputPolicy, previousClaims []uint16, wasInactive bool) {
+	m.exposeCommittedClaims(previousClaims, claims, wasInactive)
+	m.releaseToBuiltins(droppedCodepoints(previousClaims, claims))
+	if (m.claims != nil && len(claims) > 0) || (policy != nil && policy.hasDelegation()) {
 		if r, ok := m.source.(BuiltinRetractor); ok {
 			r.RetractClaimedFromBuiltins()
 		}
 	}
+}
+
+// keepPredecessorClaims claims for name, a plugin whose new instance stopped
+// before it took over and that keeps its predecessor's outputs, the
+// behaviors its predecessor claimed as well as those its registration asks
+// for, and returns them. What the predecessor declared for a behavior the
+// registration drops may still be installed, and the stopped plugin cannot
+// remove it, so the paths carrying the behavior stay away from the
+// built-in appliers until the plugin is registered again or unregistered,
+// either of which releases them. The registration persisted names only
+// its own behaviors, so a restart does not keep them.
+func (m *Manager) keepPredecessorClaims(name string, previousClaims, behaviors []uint16) []uint16 {
+	raw := m.rawClaims()
+	union := unionCodepoints(previousClaims, behaviors)
+	if raw == nil || len(union) == len(behaviors) {
+		return behaviors
+	}
+	if err := raw.Replace(name, union); err != nil {
+		m.logger.Error("could not keep the behaviors of a plugin that stopped before it took over; "+
+			"routes carrying them reach the built-in appliers",
+			zap.String("plugin", name), zap.Error(err))
+		return behaviors
+	}
+	return union
 }
 
 // takeOverOwnerState decides what a new generation does with the state
@@ -1451,44 +1481,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 	regs, listErr := m.store.List()
 	for _, reg := range regs {
 		delegates := m.reserveInputDelegation(reg)
-		if err := m.Register(ctx, reg); err != nil {
-			m.logger.Error("could not restore a plugin from the store",
-				zap.String("plugin", reg.Name), zap.Error(err))
-			// One that is running and only could not be saved applies
-			// its routes itself.
-			if delegates && !m.isPluginLive(reg.Name) {
-				m.warnDelegationKept(reg.Name)
-			}
-			// Its behaviors are re-reserved. Register rolls its own claim
-			// back when it fails -- which is right for an operator's
-			// registration, where nothing was reserved before it -- but a
-			// restore is the other case: the reservation was taken before
-			// the demux started, precisely so routes carrying a codepoint
-			// nothing implements are withheld from the built-in appliers.
-			// Letting the rollback stand would hand them over to be
-			// installed as ordinary service SIDs, which is forwarding that
-			// is silently wrong rather than visibly absent.
-			if len(reg.Behaviors) > 0 && m.claims != nil {
-				if err := m.claims.Replace(reg.Name, reg.Behaviors); err != nil {
-					m.logger.Error("could not keep the behaviors of a plugin that failed to restore; "+
-						"routes carrying them will be installed with the wrong meaning",
-						zap.String("plugin", reg.Name), zap.Error(err))
-				} else {
-					m.logger.Warn("keeping the behaviors of a plugin that could not be restored; "+
-						"routes carrying them are not installed until it is registered again",
-						zap.String("plugin", reg.Name), zap.Uint16s("behaviors", reg.Behaviors))
-				}
-			}
-			// Recorded so it is visible. The daemon is still holding its
-			// state and its claim; an operator who cannot see that has no
-			// way to connect the routes going nowhere to the plugin that
-			// failed to start.
-			m.recordStopped(reg, err)
-			continue
-		}
-		m.clearUnrestored(reg.Name)
-		m.logger.Info("restored a control-plane plugin from the store",
-			zap.String("plugin", reg.Name))
+		m.restoreOne(reg, delegates, m.Register(ctx, reg))
 	}
 
 	// A manifest that would not even load -- an older format, most often --
@@ -1513,6 +1506,56 @@ func (m *Manager) Restore(ctx context.Context) error {
 	}
 	m.logWaitingDrains()
 	return listErr
+}
+
+// restoreOne ends the restore of reg, whose registration returned err:
+// delegates reports whether its input delegation was reserved.
+func (m *Manager) restoreOne(reg Registration, delegates bool, err error) {
+	if errors.Is(err, ErrStoppedBeforeTakeover) {
+		// Registered, as a stopped plugin that holds its state and
+		// claims: not unrestored.
+		m.logger.Error("a restored plugin stopped before it took over",
+			zap.String("plugin", reg.Name), zap.Error(err))
+		return
+	}
+	if err != nil {
+		m.logger.Error("could not restore a plugin from the store",
+			zap.String("plugin", reg.Name), zap.Error(err))
+		// One that is running and only could not be saved applies
+		// its routes itself.
+		if delegates && !m.isPluginLive(reg.Name) {
+			m.warnDelegationKept(reg.Name)
+		}
+		// Its behaviors are re-reserved. Register rolls its own claim
+		// back when it fails -- which is right for an operator's
+		// registration, where nothing was reserved before it -- but a
+		// restore is the other case: the reservation was taken before
+		// the demux started, precisely so routes carrying a codepoint
+		// nothing implements are withheld from the built-in appliers.
+		// Letting the rollback stand would hand them over to be
+		// installed as ordinary service SIDs, which is forwarding that
+		// is silently wrong rather than visibly absent.
+		if len(reg.Behaviors) > 0 && m.claims != nil {
+			if err := m.claims.Replace(reg.Name, reg.Behaviors); err != nil {
+				m.logger.Error("could not keep the behaviors of a plugin that failed to restore; "+
+					"routes carrying them will be installed with the wrong meaning",
+					zap.String("plugin", reg.Name), zap.Error(err))
+			} else {
+				m.logger.Warn("keeping the behaviors of a plugin that could not be restored; "+
+					"routes carrying them are not installed until it is registered again",
+					zap.String("plugin", reg.Name), zap.Uint16s("behaviors", reg.Behaviors))
+			}
+		}
+		// Recorded so it is visible. The daemon is still holding its
+		// state and its claim; an operator who cannot see that has no
+		// way to connect the routes going nowhere to the plugin that
+		// failed to start.
+		m.recordStopped(reg, err)
+		return
+	}
+	m.clearUnrestored(reg.Name)
+	m.logger.Info("restored a control-plane plugin from the store",
+		zap.String("plugin", reg.Name))
 }
 
 // warnDelegationKept logs that the routes delegated to a plugin that could not

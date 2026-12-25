@@ -295,6 +295,61 @@ func TestNarrowingDiedTakingOverRemovesWhatTheNewScopeDrops(t *testing.T) {
 	}
 }
 
+// A plugin whose new instance stops before it takes over keeps what its
+// predecessor held: the behaviors it claimed, whose outputs may still be
+// installed, stay kept from the built-in appliers until the plugin leaves,
+// and so does its ADVERTISE declaration, which a binding edit re-derives.
+func TestDiedTakingOverKeepsWhatThePredecessorHeld(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	m, src, _ := exampleManager(t)
+	src.emit("custom-behavior", customBehaviorRoute("10.0.0.0/24", "fd00:2::100"))
+	waitDelivered(t, m, "custom-behavior")
+	m.mu.Lock()
+	old := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	old.ops.applyMu.Lock()
+	old.ops.holdAdvertiseDeclLocked(nil, 0)
+	old.ops.applyMu.Unlock()
+	dropped := old.reg
+	dropped.Behaviors = nil
+	succ, release, done := registeringInTheWindow(t, m, src, old, customBehaviorRoute("10.0.1.0/24", "fd00:2::102"), dropped)
+	m.markPluginDead(succ)
+	release()
+	stoppedBeforeTakeover(t, <-done)
+	if got := m.rawClaims().Claims("custom-behavior"); !slices.Contains(got, 0x8001) {
+		t.Fatalf("claims %v: the behavior the predecessor claimed went with its outputs still installed", got)
+	}
+	succ.ops.applyMu.Lock()
+	held := succ.ops.advertiseDeclHeld
+	succ.ops.applyMu.Unlock()
+	if !held {
+		t.Fatal("the stopped plugin does not hold its predecessor's ADVERTISE declaration")
+	}
+	if err := m.Unregister(context.Background(), "custom-behavior"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.rawClaims().Claims("custom-behavior"); len(got) != 0 {
+		t.Fatalf("claims %v left after the unregistration", got)
+	}
+}
+
+// A restore whose new instance stopped before it took over registered the
+// plugin, as a stopped one that holds its state: it is not listed as
+// unrestored as well, which would also keep Forget from removing it.
+func TestRestoreStoppedBeforeTakeoverIsNotUnrestored(t *testing.T) {
+	m, _, _ := exampleManager(t)
+	m.mu.Lock()
+	p := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	m.markPluginDead(p)
+	m.restoreOne(p.reg, false, errors.Join(errors.New("cplane: plugin \"custom-behavior\""), ErrStoppedBeforeTakeover))
+	for _, u := range m.Unrestored() {
+		if u.Name == "custom-behavior" {
+			t.Fatalf("listed as unrestored while registered: %+v", u)
+		}
+	}
+}
+
 // An unregistration after that leaves nothing, and nothing in the window
 // can bring the outputs back: not a host reconcile, not the retry timer of
 // either generation.

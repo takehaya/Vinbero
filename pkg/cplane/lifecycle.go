@@ -310,7 +310,7 @@ func (p *PluginOps) owesRemoval() bool {
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
 	if !p.ops.beginHandover() {
-		return m.diedTakingOver(ctx, reg, p)
+		return m.diedTakingOver(ctx, reg, p, old)
 	}
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
 	m.endHandover(ctx, p)
@@ -369,8 +369,10 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 // registration is in force although its plugin is stopped. The
 // registration is persisted, as a failed prune's is, so a restart restores
 // the grants asked for, and it reports the stop; the caller commits its
-// claims, which the stopped plugin holds.
-func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugin) error {
+// claims, which the stopped plugin holds. Kept as a holder, p also takes
+// over what old declared to advertise, less what p may not, and a binding
+// edit old or p left owed, as after a takeover.
+func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p, old *plugin) error {
 	m.finishDiedTakingOver(p)
 	if p.ops.generation() == genDeadKept {
 		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
@@ -379,6 +381,10 @@ func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugi
 			m.logger.Info("removed the state outside a stopped plugin's new capabilities or scope",
 				zap.String("plugin", reg.Name), zap.Int("removed", removed))
 		}
+		if old != nil {
+			p.ops.inheritAdvertiseDeclInScope(old.ops)
+		}
+		m.reconcileOwedBindings(ctx, p)
 	}
 	if err := m.store.Save(reg); err != nil {
 		m.logger.Error("could not persist the registration of a plugin that stopped before it took over",
