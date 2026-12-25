@@ -726,7 +726,7 @@ stats の入力障害 (`input_fault`) には、原因の後に次の replay ま�
 起きた障害の数を示します。reason の無い `INPUT_INCOMPLETE` の入力障害は
 `the plugin reported its input incomplete` です。1 つの status に `INPUT_INCOMPLETE` の result が
 いくつあっても、入力障害は 1 回で、原因は最初の result の reason (512 byte で切る) です。
-host は status を復号する前に、result を渡した event の数に 1 を足した数までに切ります (足した 1 つは、SDK の resolver が work の予算を使い切ったときに各 event の result の後に加える `INPUT_INCOMPLETE` のような、batch 全体の result の分です)。`QUARANTINE` の
+host は status を復号する前に、result を渡した event の数に 1 を足した数までに切ります (足した 1 つは、SDK の resolver が work の予算を使い切ったときに各 event の result の後に加える `INPUT_INCOMPLETE` のような、batch 全体の result の分です)。最初の `INPUT_INCOMPLETE` は、この数を超えた位置にあっても残します。`QUARANTINE` の
 result はその数を数え (`quarantined`)、batch ごとに 1 行にまとめ、同じ reason が続く間は
 1 分に 1 回だけ出します。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
 失敗すると戻ります。削除を終える前に始めた replay は公開できないので、削除を終えた後に

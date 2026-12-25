@@ -751,7 +751,7 @@ number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a re
 holds, the input fails once, for the reason of the first result (cut at 512 bytes). Before it
 decodes a status the host cuts its results to the number of events it delivered plus one, for a result
 about the whole batch such as the `INPUT_INCOMPLETE` the SDK's resolver adds after the result of each event
-when its work budget runs out. `QUARANTINE`
+when its work budget runs out. The first `INPUT_INCOMPLETE` is kept even past that number. `QUARANTINE`
 results are counted (`quarantined`) and logged in one line per batch, at most once a minute while
 the same reason repeats. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done

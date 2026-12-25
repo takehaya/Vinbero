@@ -69,6 +69,31 @@ func TestWorkerDecodesNoMoreResultsThanEvents(t *testing.T) {
 	}
 }
 
+// The first INPUT_INCOMPLETE is kept past the cap: a plugin with two views
+// reports up to two results per event, the incomplete input last.
+func TestStatusKeepsAnInputIncompletePastTheCap(t *testing.T) {
+	st := manyResults(6, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE)
+	st.Results = append(st.Results,
+		&v1.PluginEventResult{Disposition: v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE, Reason: "budget"},
+		&v1.PluginEventResult{Disposition: v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE})
+	raw, err := proto.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounded, dropped, err := boundStatusResults(raw, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got v1.PluginEventStatus
+	if err := proto.Unmarshal(bounded, &got); err != nil {
+		t.Fatal(err)
+	}
+	res := got.GetResults()
+	if len(res) != 5 || dropped != 3 || res[4].GetReason() != "budget" {
+		t.Fatalf("kept %d results (left out %d), want the 4 and the first INPUT_INCOMPLETE", len(res), dropped)
+	}
+}
+
 // A malformed status is ignored without being decoded: the decoder would
 // allocate every result before the fault at its end.
 func TestAMalformedStatusIsNotDecoded(t *testing.T) {
