@@ -21,6 +21,8 @@ const MaxQuotedBytes = 512
 // of failure at a time: the first failure, and every failure whose message
 // differs from the one before, is logged at once; the same message again
 // is counted, and logged at most once every RepeatInterval with the count.
+// Messages that differ only in their numbers (a transaction id, a count)
+// are the same message.
 // A plugin that retries a declaration the host refuses for ever, or
 // refuses every event it is given, then costs the log a line a minute
 // rather than a line a call.
@@ -41,6 +43,7 @@ type RepeatLog struct {
 }
 
 type repeatState struct {
+	// msg is the last message logged, without its numbers.
 	msg string
 	at  time.Time
 	// repeated counts the failures of this kind not logged since the
@@ -86,8 +89,9 @@ func (r *RepeatLog) note(what, msg string) (int, bool) {
 		s = &repeatState{}
 		r.last[what] = s
 	}
+	shape := withoutNumbers(msg)
 	switch {
-	case s.at.IsZero() || s.msg != msg:
+	case s.at.IsZero() || s.msg != shape:
 		allow := r.Allow
 		if allow == nil {
 			allow = r.budget.Allow
@@ -101,8 +105,27 @@ func (r *RepeatLog) note(what, msg string) (int, bool) {
 		return 0, false
 	}
 	repeated := s.repeated
-	s.msg, s.at, s.repeated = msg, at, 0
+	s.msg, s.at, s.repeated = shape, at, 0
 	return repeated, true
+}
+
+// withoutNumbers is msg with every run of digits replaced by one '#'.
+func withoutNumbers(msg string) string {
+	out := make([]byte, 0, len(msg))
+	digits := false
+	for i := 0; i < len(msg); i++ {
+		c := msg[i]
+		if c >= '0' && c <= '9' {
+			if !digits {
+				out = append(out, '#')
+			}
+			digits = true
+			continue
+		}
+		digits = false
+		out = append(out, c)
+	}
+	return string(out)
 }
 
 // SDKChunkBytes is the largest chunk the Go SDK puts by default

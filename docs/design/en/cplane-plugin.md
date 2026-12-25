@@ -892,7 +892,7 @@ A `log` line holds at most 4096 bytes, and lines past 64 a second are dropped, w
 next second giving the number dropped. The warnings for an `apply_begin`, `apply_put` or
 `apply_commit` the host refused are written per kind for the first refusal and whenever the error
 changes; while the same error repeats it is counted and written at most once a minute with that count
-(`repeated`). A line for a changed error counts against the same limit as `log`, and a string the
+(`repeated`). Errors that differ only in their numbers (a transaction id, a count) are the same error. A line for a changed error counts against the same limit as `log`, and a string the
 plugin chose is cut at 512 bytes where the host quotes it.
 
 In the daemon, `on_tick` and `now_monotonic` share the same clock from startup, and

@@ -3,6 +3,7 @@ package wasm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -31,16 +32,22 @@ func TestRepeatLogSaysAFailureOnceAMinuteAndEveryChange(t *testing.T) {
 	if logs.Len() != 3 {
 		t.Fatalf("a failure of another kind wrote no line")
 	}
+	for i := range 100 {
+		r.Warn(logger, "plugin apply_put failed", fmt.Sprintf("no open transaction %d", i))
+	}
+	if logs.Len() != 4 {
+		t.Fatalf("100 failures that differ in a number wrote %d lines, want 1", logs.Len()-3)
+	}
 	for range 10 {
 		r.Warn(logger, "plugin apply_commit failed", "another owner holds the key")
 	}
 	now = now.Add(RepeatInterval)
 	r.Warn(logger, "plugin apply_commit failed", "another owner holds the key")
 	all := logs.All()
-	if len(all) != 4 {
-		t.Fatalf("a failure repeated past the interval wrote %d lines in all, want 4", len(all))
+	if len(all) != 5 {
+		t.Fatalf("a failure repeated past the interval wrote %d lines in all, want 5", len(all))
 	}
-	if got := all[3].ContextMap()["repeated"]; got != int64(10) {
+	if got := all[4].ContextMap()["repeated"]; got != int64(10) {
 		t.Fatalf("the line after the interval says repeated=%v, want 10", got)
 	}
 }
