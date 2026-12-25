@@ -35,6 +35,9 @@ type Vinbero struct {
 	// stopFibMode stops the global FIB lookup mode watcher and waits for its
 	// last write, the full lookup (nil: none runs).
 	stopFibMode func()
+	// stopUnreachableKeep stops the check of the VRF tables' unreachable
+	// defaults and waits for it (nil: none runs).
+	stopUnreachableKeep func()
 
 	cfg      *config.Config
 	obj      *bpf.BpfObjects
@@ -545,6 +548,25 @@ func (v *Vinbero) StartAuxRelease(ctx context.Context) {
 	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseTick(), func() { v.mapOps.ReleaseDueAux() })
 }
 
+// unreachableKeepInterval is how often StartUnreachableDefaultKeeper checks
+// the VRF tables' unreachable defaults.
+var unreachableKeepInterval = 10 * time.Second
+
+// keepUnreachableDefaults is the check; tests replace it.
+var keepUnreachableDefaults = func(m *netresource.ResourceManager) { m.KeepUnreachableDefaults() }
+
+// StartUnreachableDefaultKeeper checks, every unreachableKeepInterval until
+// ctx is done or Close stops it, that the closed VRF tables still end in the
+// unreachable defaults Vinbero added, and puts back one that is gone
+// (netresource.ResourceManager.KeepUnreachableDefaults). Call it after
+// InitResourceManager, once, as StartSidHoldSweep.
+func (v *Vinbero) StartUnreachableDefaultKeeper(ctx context.Context) {
+	if v.resMgr == nil {
+		return
+	}
+	v.stopUnreachableKeep = runSweep(ctx, unreachableKeepInterval, func() { keepUnreachableDefaults(v.resMgr) })
+}
+
 // runSweep calls sweep every interval until ctx is done or the
 // returned stop is called. stop returns only once no sweep runs or will.
 func runSweep(ctx context.Context, interval time.Duration, sweep func()) (stop func()) {
@@ -826,6 +848,10 @@ func (v *Vinbero) Close() error {
 	if v.stopAuxRelease != nil {
 		v.stopAuxRelease()
 		v.stopAuxRelease = nil
+	}
+	if v.stopUnreachableKeep != nil {
+		v.stopUnreachableKeep()
+		v.stopUnreachableKeep = nil
 	}
 
 	if v.fdbWatcher != nil {
