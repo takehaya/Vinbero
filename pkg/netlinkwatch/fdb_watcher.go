@@ -66,6 +66,9 @@ type fdbMapOps interface {
 	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 	ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error)
+	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error)
+	RecountLearnedFdb() ([]uint16, error)
+	FdbLearnFull(bdID uint16) bool
 }
 
 // FdbEventSource yields the local MACs the XDP learner installs in
@@ -183,8 +186,8 @@ func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 // receive buffer overflow) is subscribed again (netlinksub), and the FDB is
 // replayed again, so a MAC learned or moved in between still arrives. A MAC
 // the bridge removed in between stays in fdb_map until an aging pass removes
-// it (fdb_aging_seconds, or the local aging that runs for xdp-mode BDs and
-// MAC sinks).
+// it (fdb_aging_seconds, or the local aging that runs for xdp-mode BDs,
+// tc-mode bridges, MAC sinks and a LocalMACClaimer).
 func (w *FDBWatcher) Start(ctx context.Context) error {
 	if w.subSt == nil {
 		w.subSt = netlinksub.New(w.logger, "FDB")
@@ -207,6 +210,10 @@ func (w *FDBWatcher) Start(ctx context.Context) error {
 	w.wg.Go(func() {
 		defer func() { _ = ns.Close() }()
 		w.follow(ctx, ns, updates, stop, listing, again)
+	})
+
+	w.wg.Go(func() {
+		w.runLearnCapRecount(ctx)
 	})
 
 	// Start aging timer if configured
@@ -336,6 +343,11 @@ func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, c
 	local, err := w.mapOps.LearnFdb(bdID, mac, oif, claim)
 	if err != nil || local || !claim {
 		return local, err
+	}
+	// At its learning cap the BD writes no new entry, so the route's entry
+	// would only be removed and written back.
+	if w.mapOps.FdbLearnFull(bdID) {
+		return false, nil
 	}
 	c := w.localMACClaimer()
 	if c == nil {
@@ -647,12 +659,53 @@ func (w *FDBWatcher) runLocalAging(ctx context.Context) {
 	}
 }
 
+// runLearnCapRecount recounts the dynamic entries of the BDs with a
+// learning cap every localAgingInterval, so the entries removed since (by
+// ageing, a bridge notification or a lost port) free their place within that
+// time. It logs a BD that reaches its cap, once until it falls below it.
+func (w *FDBWatcher) runLearnCapRecount(ctx context.Context) {
+	ticker := time.NewTicker(localAgingInterval)
+	defer ticker.Stop()
+	full := map[uint16]bool{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.done:
+			return
+		case <-ticker.C:
+			full = w.recountLearnCaps(full)
+		}
+	}
+}
+
+// recountLearnCaps runs one recount and returns the BDs now at their cap,
+// logging those that were not before.
+func (w *FDBWatcher) recountLearnCaps(before map[uint16]bool) map[uint16]bool {
+	bds, err := w.mapOps.RecountLearnedFdb()
+	if err != nil {
+		w.logger.Warn("FDB learning cap: recount failed", zap.Error(err))
+		return before
+	}
+	now := make(map[uint16]bool, len(bds))
+	for _, bd := range bds {
+		now[bd] = true
+		if !before[bd] {
+			w.logger.Warn("FDB learning cap reached: new MACs of the bridge domain are flooded, not learned",
+				zap.Uint16("bd_id", bd))
+		}
+	}
+	return now
+}
+
 // ageLocal runs one pass of the above. It does nothing when no BD runs in xdp
-// mode, nobody consumes local MACs and no route applier waits on local MACs
-// going away (LocalMACClaimer).
+// mode, no bridge of a tc-mode BD is registered, nobody consumes local MACs
+// and no route applier waits on local MACs going away (LocalMACClaimer). A
+// tc-mode BD alone keeps it going: a MAC whose bridge entry expired while XDP
+// still saw it is left to this pass (handleNeighUpdate), with or without BGP.
 func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 	w.mu.RLock()
-	idle := w.xdpLearned == nil && len(w.macSinks) == 0 && w.claimer == nil
+	idle := w.xdpLearned == nil && len(w.allowed) == 0 && len(w.macSinks) == 0 && w.claimer == nil
 	w.mu.RUnlock()
 	if idle {
 		return
@@ -709,6 +762,39 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 		w.releaseLocal(a.BDID, a.MAC)
 	}
 	w.logger.Info("FDB aging: deleted stale entries", zap.Int("count", len(aged)))
+}
+
+// ForgetPortMACs removes from fdb_map the MACs learned on the ports lost
+// selects, attachment circuits that went down or away, and withdraws them,
+// as the kernel bridge's flush of a port does in a tc-mode BD. Nothing else
+// flushes a port in an xdp-mode BD, or the MACs of a tc-mode BD that XDP
+// learned without the bridge: remote PEs would send to the dead port until
+// ageing. A route's or an operator's entry stays, and so does one the
+// bridge of a tc-mode BD still holds: the bridge keeps its static entries
+// over a loss of carrier and sends no notification that would write them
+// back, and it reports the removal of a dynamic one itself. It returns how
+// many MACs it removed; on an error, those removed before it are withdrawn
+// too. When the dump of the bridges failed, the MACs of tc-mode BDs all stay
+// and the error asks the caller to try again.
+func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
+	kernel := w.dumpBridgeFDB()
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holds)
+	if err == nil && kernel.unknown {
+		err = errors.New("the bridge FDB could not be read: the MACs of tc-mode bridge domains stay for now")
+	}
+	if len(gone) > 0 {
+		w.mu.RLock()
+		sinks := w.snapshotMACSinks()
+		w.mu.RUnlock()
+		for _, k := range gone {
+			mac := net.HardwareAddr(append([]byte(nil), k.Mac[:]...))
+			w.notifyMAC(sinks, k.BdId, mac, false)
+			w.releaseLocal(k.BdId, mac)
+		}
+	}
+	return len(gone), err
 }
 
 func (w *FDBWatcher) handleNeighUpdate(update netlink.NeighUpdate) {

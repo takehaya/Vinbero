@@ -273,10 +273,10 @@ func TestXDPProgEndDX(t *testing.T) {
 	}{
 		// End.DX4 tests
 		{"End.DX4 SL=0 (decap)", actionEndDX4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::10"}, 0, "10.0.0.1", "192.0.2.100", true},
-		{"End.DX4 SL!=0 (pass)", actionEndDX4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", false},
+		{"End.DX4 SL!=0 (drop)", actionEndDX4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", false},
 		// End.DX6 tests
 		{"End.DX6 SL=0 (decap)", actionEndDX6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::20"}, 0, "2001:db8:1::1", "2001:db8:2::1", true},
-		{"End.DX6 SL!=0 (pass)", actionEndDX6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", false},
+		{"End.DX6 SL!=0 (drop)", actionEndDX6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", false},
 	}
 
 	for _, tt := range tests {
@@ -319,8 +319,8 @@ func TestXDPProgEndDX(t *testing.T) {
 				}
 				t.Logf("SUCCESS: Decapsulation verified (original: %d, decapsulated: %d, action: %d)", originalLen, len(outPkt), ret)
 			} else {
-				if ret != XDP_PASS {
-					t.Errorf("Expected XDP_PASS, got %d", ret)
+				if ret != XDP_DROP {
+					t.Errorf("Expected XDP_DROP for SL!=0, got %d", ret)
 				}
 			}
 		})
@@ -344,7 +344,7 @@ func TestXDPProgEndDX2(t *testing.T) {
 	}{
 		{"End.DX2 SL=0 IPv4 inner", "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::10"}, 0, 100, "10.0.0.1", "192.0.2.100", true, 1, true},
 		{"End.DX2 SL=0 IPv6 inner", "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::20"}, 0, 200, "2001:db8:1::1", "2001:db8:2::1", false, 1, true},
-		{"End.DX2 SL!=0 (pass)", "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, 100, "10.0.0.1", "192.0.2.100", true, 1, false},
+		{"End.DX2 SL!=0 (drop)", "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, 100, "10.0.0.1", "192.0.2.100", true, 1, false},
 	}
 
 	for _, tt := range tests {
@@ -383,8 +383,8 @@ func TestXDPProgEndDX2(t *testing.T) {
 
 				t.Logf("SUCCESS: End.DX2 decapsulation verified (action: %d)", ret)
 			} else {
-				if ret != XDP_PASS {
-					t.Errorf("Expected XDP_PASS for SL!=0 case, got %d", ret)
+				if ret != XDP_DROP {
+					t.Errorf("Expected XDP_DROP for SL!=0 case, got %d", ret)
 				}
 			}
 		})
@@ -425,12 +425,12 @@ func TestXDPProgEndDX2V(t *testing.T) {
 			XDP_DROP,
 		},
 		{
-			"DX2V SL!=0 (pass)",
+			"DX2V SL!=0 (drop)",
 			"fd00:1:100::30/128", 10, 100, 1, true,
 			"fd00:1:1::1", "fd00:1:100::30",
 			[]string{"fd00:1:100::40", "fd00:1:100::30"}, 1,
 			"10.0.0.1", "192.0.2.100", true,
-			XDP_PASS,
+			XDP_DROP,
 		},
 	}
 
@@ -565,15 +565,15 @@ func TestXDPProgEndDT(t *testing.T) {
 	}{
 		// End.DT4 tests
 		{"End.DT4 SL=0 default VRF", actionEndDT4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::10"}, 0, "10.0.0.1", "192.0.2.100", 0, true},
-		{"End.DT4 SL!=0 (pass)", actionEndDT4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
+		{"End.DT4 SL!=0 (drop)", actionEndDT4, true, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10", []string{"fd00:1:100::20", "fd00:1:100::10"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
 		// End.DT6 tests
 		{"End.DT6 SL=0 default VRF", actionEndDT6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::20"}, 0, "2001:db8:1::1", "2001:db8:2::1", 0, true},
-		{"End.DT6 SL!=0 (pass)", actionEndDT6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", 0, false},
+		{"End.DT6 SL!=0 (drop)", actionEndDT6, false, "fd00:1:100::20/128", "fd00:1:1::1", "fd00:1:100::20", []string{"fd00:1:100::30", "fd00:1:100::20"}, 1, "2001:db8:1::1", "2001:db8:2::1", 0, false},
 		// End.DT46 tests (dual-stack: IPv4 inner)
 		{"End.DT46 SL=0 IPv4 inner", actionEndDT46, true, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::30"}, 0, "10.0.0.1", "192.0.2.100", 0, true},
 		// End.DT46 tests (dual-stack: IPv6 inner)
 		{"End.DT46 SL=0 IPv6 inner", actionEndDT46, false, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::30"}, 0, "2001:db8:1::1", "2001:db8:2::1", 0, true},
-		{"End.DT46 SL!=0 (pass)", actionEndDT46, true, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::40", "fd00:1:100::30"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
+		{"End.DT46 SL!=0 (drop)", actionEndDT46, true, "fd00:1:100::30/128", "fd00:1:1::1", "fd00:1:100::30", []string{"fd00:1:100::40", "fd00:1:100::30"}, 1, "10.0.0.1", "192.0.2.100", 0, false},
 		// VRF path tests (vrf_ifindex 999: no such device, the lookup errs → XDP_DROP after decap)
 		{"End.DT4 SL=0 with VRF", actionEndDT4, true, "fd00:1:100::40/128", "fd00:1:1::1", "fd00:1:100::40", []string{"fd00:1:100::40"}, 0, "10.0.0.1", "192.0.2.100", 999, true},
 		{"End.DT6 SL=0 with VRF", actionEndDT6, false, "fd00:1:100::50/128", "fd00:1:1::1", "fd00:1:100::50", []string{"fd00:1:100::50"}, 0, "2001:db8:1::1", "2001:db8:2::1", 999, true},
@@ -625,8 +625,8 @@ func TestXDPProgEndDT(t *testing.T) {
 				}
 				t.Logf("SUCCESS: End.DT decapsulation verified (original: %d, decapsulated: %d, action: %d)", originalLen, len(outPkt), ret)
 			} else {
-				if ret != XDP_PASS {
-					t.Errorf("Expected XDP_PASS, got %d", ret)
+				if ret != XDP_DROP {
+					t.Errorf("Expected XDP_DROP for SL!=0, got %d", ret)
 				}
 			}
 		})
@@ -663,20 +663,20 @@ func TestXDPProgEndDT2(t *testing.T) {
 			XDP_REDIRECT,
 		},
 		{
-			"End.DT2 unknown unicast (pass to kernel)",
+			"End.DT2 unknown unicast (drop without a bridge)",
 			100, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10",
 			[]string{"fd00:1:100::10"}, 0,
 			100, "10.0.0.1", "192.0.2.100", true,
 			0, nil, 0, false,
-			XDP_PASS,
+			XDP_DROP,
 		},
 		{
-			"End.DT2 SL!=0 (pass)",
+			"End.DT2 SL!=0 (drop)",
 			100, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10",
 			[]string{"fd00:1:100::20", "fd00:1:100::10"}, 1,
 			100, "10.0.0.1", "192.0.2.100", true,
 			0, nil, 0, false,
-			XDP_PASS,
+			XDP_DROP,
 		},
 		{
 			"End.DT2 known unicast IPv6 inner (redirect)",
@@ -755,12 +755,12 @@ func TestXDPProgEndDT2M(t *testing.T) {
 			XDP_REDIRECT,
 		},
 		{
-			"End.DT2M unknown unicast (pass to kernel without bridge)",
+			"End.DT2M unknown unicast (drop without a bridge)",
 			100, "fd00:1:100::10/128", "fd00:1:1::1", "fd00:1:100::10",
 			[]string{"fd00:1:100::10"}, 0,
 			100, "10.0.0.1", "192.0.2.100", true,
 			0, nil, 0, false,
-			XDP_PASS,
+			XDP_DROP,
 		},
 	}
 
@@ -829,6 +829,195 @@ func TestXDPProgHeadendL2MacLearning(t *testing.T) {
 		t.Fatalf("src MAC not learned in fdb_map: %v", err)
 	}
 	t.Logf("SUCCESS: src MAC %s learned in fdb_map, oif=%d", srcMAC, fdbEntry.Oif)
+}
+
+// A group source MAC (broadcast or multicast) names no single host: the AC
+// side does not learn it, so a later broadcast is not narrowed to one port.
+func TestXDPProgHeadendL2SkipsGroupSourceMAC(t *testing.T) {
+	h := newXDPTestHelper(t)
+	srcAddr, _ := ParseIPv6("fc00::1")
+	segments, numSegments, _ := ParseSegments([]string{"fc00::200"})
+	bdID := uint16(100)
+	h.createHeadendL2Entry(0, 100, srcAddr, segments, numSegments, bdID)
+	h.createHeadendL2Entry(1, 100, srcAddr, segments, numSegments, bdID)
+	dst := net.HardwareAddr{2, 0, 0, 0, 0, 9}
+	for _, src := range []net.HardwareAddr{
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01},
+		{0x33, 0x33, 0x00, 0x00, 0x00, 0x01},
+	} {
+		pkt, err := buildVlanTaggedARPPacket(100, src, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.run(pkt)
+		if e, err := h.mapOps.GetFdb(bdID, src); err == nil {
+			t.Errorf("source %s learned as %+v, want no entry", src, e)
+		}
+	}
+}
+
+// A BD with a learning cap learns no new MAC once it holds that many dynamic
+// entries, from its circuits, from the core or from the bridge (LearnFdb), and
+// learns again once a recount finds a place free. Another BD is not limited.
+func TestXDPProgFdbLearningCap(t *testing.T) {
+	h := newXDPTestHelper(t)
+	srcAddr, _ := ParseIPv6("fc00::1")
+	segments, numSegments, _ := ParseSegments([]string{"fc00::200"})
+	h.createHeadendL2Entry(0, 100, srcAddr, segments, numSegments, 100)
+	h.createHeadendL2Entry(1, 100, srcAddr, segments, numSegments, 100)
+	h.createHeadendL2Entry(1, 200, srcAddr, segments, numSegments, 200)
+	if err := h.mapOps.SetFdbLearnCaps(map[uint16]uint32{100: 2}); err != nil {
+		t.Fatal(err)
+	}
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	dst := net.HardwareAddr{2, 0, 0, 0, 0, 0x99}
+	send := func(vlan uint16, src net.HardwareAddr) {
+		t.Helper()
+		pkt, err := buildVlanTaggedARPPacket(vlan, src, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.run(pkt)
+	}
+	learned := func(bd uint16, src net.HardwareAddr) bool {
+		_, err := h.mapOps.GetFdb(bd, src)
+		return err == nil
+	}
+	for b := byte(1); b <= 3; b++ {
+		send(100, mac(b))
+		send(200, mac(b))
+	}
+	if !learned(100, mac(1)) || !learned(100, mac(2)) || learned(100, mac(3)) {
+		t.Fatalf("bd 100 learned %v %v %v, want the first two only", learned(100, mac(1)), learned(100, mac(2)), learned(100, mac(3)))
+	}
+	for b := byte(1); b <= 3; b++ {
+		if !learned(200, mac(b)) {
+			t.Errorf("bd 200, which has no cap, did not learn %s", mac(b))
+		}
+	}
+	if local, err := h.mapOps.LearnFdb(100, mac(4), 1, false); err != nil || local {
+		t.Errorf("LearnFdb at the cap = %v, %v; want refused", local, err)
+	}
+	// A frame of a known MAC is not refused.
+	send(100, mac(1))
+	if !learned(100, mac(1)) {
+		t.Fatal("a known MAC was lost")
+	}
+	if err := h.objs.FdbMap.Delete(buildFdbKey(100, mac(2))); err != nil {
+		t.Fatal(err)
+	}
+	send(100, mac(3))
+	if learned(100, mac(3)) {
+		t.Fatal("learned before a recount freed the place")
+	}
+	full, err := h.mapOps.RecountLearnedFdb()
+	if err != nil || len(full) != 0 {
+		t.Fatalf("recount = %v, %v; want bd 100 below its cap", full, err)
+	}
+	send(100, mac(3))
+	if !learned(100, mac(3)) {
+		t.Error("not learned after the recount freed a place")
+	}
+	if full, err := h.mapOps.RecountLearnedFdb(); err != nil || len(full) != 1 || full[0] != 100 {
+		t.Errorf("recount = %v, %v; want bd 100 at its cap", full, err)
+	}
+
+	// A removal by the control plane frees its place at once, and an entry
+	// LearnFdb writes takes one.
+	e, err := h.mapOps.GetFdb(100, mac(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mapOps.DeleteLearnedFdb(100, mac(1), e.Oif); err != nil {
+		t.Fatal(err)
+	}
+	if local, err := h.mapOps.LearnFdb(100, mac(4), 1, false); err != nil || !local {
+		t.Fatalf("LearnFdb after a removal = %v, %v; want written without a recount", local, err)
+	}
+	send(100, mac(5))
+	if learned(100, mac(5)) {
+		t.Error("learned over the cap: LearnFdb's entry was not counted")
+	}
+}
+
+// Every removal or overwrite of a dynamic entry by the control plane takes
+// it off its BD's count at once, without waiting for the recount.
+func TestFdbLearnCapCountFollowsControlPlaneRemovals(t *testing.T) {
+	h := newXDPTestHelper(t)
+	m := h.mapOps
+	must(t, "set the cap", m.SetFdbLearnCaps(map[uint16]uint32{100: 100}))
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	now := CurrentKtimeNs()
+	for b, e := range map[byte]FdbEntry{
+		1: {Oif: 5, LastSeen: now},                    // on a port that is lost
+		2: {Oif: 6, LastSeen: 1},                      // aged
+		3: {IsRemote: 1, PeerIndex: 2, LastSeen: now}, // learned from the core, removed
+		4: {Oif: 6, LastSeen: now},                    // a route's entry takes its place
+		5: {Oif: 6, LastSeen: now},                    // flushed
+		6: {Oif: 6, IsStatic: 1},                      // an operator's, not counted
+	} {
+		e.BdId = 100
+		must(t, "put an entry", h.objs.FdbMap.Put(buildFdbKey(100, mac(b)), &e))
+	}
+	_, err := m.RecountLearnedFdb()
+	must(t, "recount", err)
+	count := func() uint32 {
+		var c BpfFdbLearnCap
+		must(t, "read the count", h.objs.FdbLearnCapMap.Lookup(uint32(100), &c))
+		return c.Count
+	}
+	if got := count(); got != 5 {
+		t.Fatalf("count %d after the recount, want 5", got)
+	}
+	for i, step := range []struct {
+		name string
+		do   func() error
+	}{
+		{"a lost port", func() error {
+			_, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(FdbKey) bool { return false })
+			return err
+		}},
+		{"ageing", func() error { _, err := m.AgeFdbEntries(1_000_000_000, func(FdbKey) bool { return false }); return err }},
+		{"the removal of a remote entry", func() error { _, err := m.DeleteLearnedRemoteFdb(100, mac(3), 2); return err }},
+		{"a route's entry", func() error {
+			return m.CreateFdbOwned(100, mac(4), &FdbEntry{IsRemote: 1, PeerIndex: 3}, OwnerBGPEVPN(65000))
+		}},
+		{"a flush", func() error { _, err := m.FlushFdb(100, true); return err }},
+	} {
+		must(t, step.name, step.do())
+		if got, want := count(), uint32(4-i); got != want {
+			t.Errorf("after %s: count %d, want %d", step.name, got, want)
+		}
+	}
+}
+
+// End.DT2 floods a frame to a group MAC even when the FDB holds an entry for
+// that address: one port must not take the BD's broadcast.
+func TestXDPProgEndDT2FloodsGroupDestination(t *testing.T) {
+	bcast := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	h := newXDPTestHelper(t)
+	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2, 100)
+	// As fdb_learn_source wrote it before it refused group sources.
+	if err := h.objs.FdbMap.Put(buildFdbKey(100, bcast), &FdbEntry{Oif: 5, BdId: 100, LastSeen: CurrentKtimeNs()}); err != nil {
+		t.Fatal(err)
+	}
+	pkt, err := buildL2EncapsulatedPacket(
+		net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:100::10"),
+		[]net.IP{net.ParseIP("fd00:1:100::10")}, 0,
+		100, net.ParseIP("10.0.0.1"), net.ParseIP("192.0.2.100"), true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Outer Ethernet, IPv6 and an SRH of one segment precede the inner frame.
+	const inner = 14 + 40 + 8 + 16
+	copy(pkt[inner:inner+6], bcast)
+	// Neither a bridge nor a port map in the BD: the flood path drops the
+	// frame (L2_NO_FLOOD_DROP). The entry would have redirected it to port 5.
+	if ret, _ := h.run(pkt); ret != XDP_DROP {
+		t.Errorf("action %d, want XDP_DROP (the flood path), not a redirect to the entry's port", ret)
+	}
 }
 
 func TestXDPProgHeadendL2DstMacJudgment(t *testing.T) {
@@ -1795,6 +1984,7 @@ func TestXDPProgEndDX2NoSRH(t *testing.T) {
 func TestXDPProgEndDT2NoSRH(t *testing.T) {
 	h := newXDPTestHelper(t)
 	h.createSidFunctionWithBD("fd00:1:400::10/128", actionEndDT2, 50)
+	h.createFdbEntry(50, net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}, 1)
 
 	pkt, err := buildL2EncapsulatedPacketNoSRH(
 		net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:400::10"),
@@ -1802,11 +1992,8 @@ func TestXDPProgEndDT2NoSRH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to build packet: %v", err)
 	}
-	ret, _ := h.run(pkt)
-	if ret == XDP_REDIRECT || ret == XDP_PASS {
-		t.Logf("SUCCESS: End.DT2 no-SRH decap (ret=%d)", ret)
-	} else {
-		t.Errorf("Unexpected return %d for End.DT2 no-SRH", ret)
+	if ret, _ := h.run(pkt); ret != XDP_REDIRECT {
+		t.Errorf("End.DT2 no-SRH known unicast: action %d, want XDP_REDIRECT", ret)
 	}
 }
 
@@ -3629,7 +3816,14 @@ func TestServiceIngressLifecycle(t *testing.T) {
 	if prev == nil || prev.InnerTypeMask != SvcInnerIPv4 {
 		t.Fatalf("same-SID re-bind did not report the previous binding: %+v", prev)
 	}
-	// Different owning SID: conflict.
+	// Different owning SID while the first is a proxy on this circuit:
+	// conflict.
+	svc := &SidAuxService{IfaceOut: 41, IfaceIn: 41, VlanIn: 7, InnerType: SvcInnerIPv6}
+	if err := h.mapOps.CreateSidFunction("::1/128", &SidFunctionEntry{Action: actionEndAS},
+		NewSidAuxService(svc), OwnerRPC); err != nil {
+		t.Fatalf("create the owning SID: %v", err)
+	}
+	t.Cleanup(func() { _ = h.mapOps.DeleteSidFunction("::1/128", OwnerRPC) })
 	other := *entry
 	other.Sid[15] = 0x02
 	if _, err := h.mapOps.CreateServiceIngress(41, 7, &other); err == nil {
@@ -3768,10 +3962,15 @@ func TestXDPProgEndADForwardAndReplay(t *testing.T) {
 
 	// Hop-limit wobble within the margin must not rewrite the cache;
 	// beyond the margin it must.
+	// The cache holds the outer header after the hop End.AD spends.
+	fwdHop := fwd[14+7]
 	seedHop := val.Hdr[7]
+	if seedHop != fwdHop-1 || val.HopLimit != seedHop {
+		t.Fatalf("cached hop limit = %d (row %d), want %d", seedHop, val.HopLimit, fwdHop-1)
+	}
 	within := make([]byte, len(fwd))
 	copy(within, fwd)
-	within[14+7] = seedHop - 1 // outer hop limit, margin is 2
+	within[14+7] = fwdHop - 1 // outer hop limit, margin is 2
 	if ret, _ := h.run(within); ret != XDP_REDIRECT {
 		t.Fatalf("within-margin forward: expected XDP_REDIRECT, got %d", ret)
 	}
@@ -3805,7 +4004,7 @@ func TestXDPProgEndADForwardAndReplay(t *testing.T) {
 
 	beyond := make([]byte, len(fwd))
 	copy(beyond, fwd)
-	beyond[14+7] = seedHop - 10
+	beyond[14+7] = fwdHop - 10
 	if ret, _ := h.run(beyond); ret != XDP_REDIRECT {
 		t.Fatalf("beyond-margin forward: expected XDP_REDIRECT, got %d", ret)
 	}
@@ -4250,6 +4449,10 @@ func TestXDPProgEndAMForwardAndReturn(t *testing.T) {
 	if out[14+6] != 43 {
 		t.Fatalf("SRH stripped: nexthdr = %d", out[14+6])
 	}
+	// The forward path spends the outer hop.
+	if out[14+7] != fwd[14+7]-1 {
+		t.Fatalf("hop limit towards the service = %d, want %d", out[14+7], fwd[14+7]-1)
+	}
 
 	// Return: the service hands the same packet back on the circuit.
 	// De-masquerading restores DA = Segment List[SL=1] = fc00:4::4.
@@ -4268,6 +4471,11 @@ func TestXDPProgEndAMForwardAndReturn(t *testing.T) {
 	}
 	if out2[18+40+3] != 1 {
 		t.Fatalf("return must not consume SL: got %d", out2[18+40+3])
+	}
+	// Handed to the kernel, which spends a hop of it again: the return
+	// gives back the one the forward path spent.
+	if out2[18+7] != fwd[14+7] {
+		t.Fatalf("hop limit handed to the kernel = %d, want %d", out2[18+7], fwd[14+7])
 	}
 }
 

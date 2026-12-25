@@ -1,6 +1,7 @@
 package locator
 
 import (
+	"container/list"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -26,13 +27,15 @@ var ErrFunctionOutsideAutoRange = errors.New("locator: function value outside fu
 type FunctionAllocator interface {
 	// Allocate returns a free function. When requested is non-nil the
 	// allocator validates that specific value is free and reserves it
-	// (manual mode). When requested is nil it auto-picks the lowest
-	// free value inside [FunctionAutoStart, FunctionAutoEnd].
+	// (manual mode), also when it was freed a moment ago. When requested
+	// is nil it auto-picks a free value inside [FunctionAutoStart,
+	// FunctionAutoEnd] in the order described at recentFreedCap.
 	Allocate(requested *uint32) (uint32, error)
 
 	// Release returns function to the free pool. Releasing a value that
 	// was never allocated is a silent no-op so callers can use Release
-	// to roll back a partial Create without first checking state.
+	// to roll back a partial Create without first checking state. The
+	// cursor of automatic allocation does not move.
 	Release(function uint32)
 
 	// InUse reports whether function is currently allocated.
@@ -43,6 +46,91 @@ var (
 	_ FunctionAllocator = (*bitmapAllocator)(nil)
 	_ FunctionAllocator = (*sparseAllocator)(nil)
 )
+
+// recentFreedCap is how many of the latest releases of the auto range an
+// allocator remembers in order.
+//
+// A released SID can still be named by routes peers have not withdrawn yet;
+// handing its function to the next automatic allocation would deliver that
+// traffic to whatever SID gets it. So automatic allocation goes round the
+// auto range in laps of a cursor, and a release does not move the cursor:
+//
+//   - A function freed in the current lap is skipped until the cursor wraps
+//     past FunctionAutoEnd. A function freed behind the cursor is skipped
+//     because the cursor does not go back before the wrap; one freed ahead of
+//     it is kept in a set the scan skips, and leaves the set when the cursor
+//     passes it.
+//   - A function among the latest recentFreedCap freed is skipped in every
+//     lap, so one freed just before a wrap is not handed out right after it.
+//   - When the scan finds nothing up to FunctionAutoEnd, the lap ends there:
+//     the cursor wraps and the scan goes on from FunctionAutoStart. If every
+//     free function is among the latest freed, the allocation takes the one
+//     of them freed longest ago instead of failing.
+//
+// The memory this takes is bounded by recentFreedCap and by the functions
+// in use ahead of the cursor, not by how many SIDs come and go.
+const recentFreedCap = 4096
+
+// recentFreed holds the latest released functions of the auto range that
+// are still free, freed longest ago first, at most recentFreedCap of them.
+// When bits is not nil, it mirrors the set as a bitmap so a word-wise scan
+// can skip its members.
+type recentFreed struct {
+	order *list.List // of uint32
+	elems map[uint32]*list.Element
+	bits  []uint64
+}
+
+func newRecentFreed(bitmapWords int) recentFreed {
+	r := recentFreed{order: list.New(), elems: make(map[uint32]*list.Element)}
+	if bitmapWords > 0 {
+		r.bits = make([]uint64, bitmapWords)
+	}
+	return r
+}
+
+func (r *recentFreed) contains(f uint32) bool {
+	_, ok := r.elems[f]
+	return ok
+}
+
+// add records f as the latest release, dropping the oldest one when full.
+func (r *recentFreed) add(f uint32) {
+	r.remove(f)
+	if r.order.Len() >= recentFreedCap {
+		r.remove(r.order.Front().Value.(uint32))
+	}
+	r.elems[f] = r.order.PushBack(f)
+	if r.bits != nil {
+		r.bits[f/64] |= uint64(1) << (f % 64)
+	}
+}
+
+func (r *recentFreed) remove(f uint32) {
+	e, ok := r.elems[f]
+	if !ok {
+		return
+	}
+	r.order.Remove(e)
+	delete(r.elems, f)
+	if r.bits != nil {
+		r.bits[f/64] &^= uint64(1) << (f % 64)
+	}
+}
+
+// takeOldest removes and returns the function freed longest ago.
+func (r *recentFreed) takeOldest() (uint32, bool) {
+	if r.order == nil {
+		return 0, false
+	}
+	e := r.order.Front()
+	if e == nil {
+		return 0, false
+	}
+	f := e.Value.(uint32)
+	r.remove(f)
+	return f, true
+}
 
 // NewFunctionAllocator selects bitmapAllocator for FunctionLen <= 24 and
 // sparseAllocator for 24 < FunctionLen <= 32 (e.g. F3232) so wide function
@@ -64,8 +152,13 @@ type bitmapAllocator struct {
 	max         uint32   // inclusive upper bound on storable function
 	autoStart   uint32
 	autoEnd     uint32
-	autoNext    uint32 // hint for the next auto search; rolls forward to avoid scanning from 0 every time
+	autoNext    uint32 // the cursor: the next auto search starts here; only an automatic allocation moves it
 	reserveZero bool   // uSID reserves CSID 0 as the container terminator
+	// ahead: bit i set => function i was freed in this lap ahead of the
+	// cursor, which has not passed it yet. recent: see recentFreedCap. Both
+	// are made at the first release in the auto range.
+	ahead  []uint64
+	recent recentFreed
 }
 
 // NewBitmapAllocator returns an allocator preconfigured for loc. The
@@ -99,30 +192,37 @@ func (a *bitmapAllocator) Allocate(requested *uint32) (uint32, error) {
 		if a.isSetLocked(f) {
 			return 0, fmt.Errorf("%w: function=%d", ErrFunctionInUse, f)
 		}
+		a.forgetFreedLocked(f)
 		a.setLocked(f)
 		return f, nil
 	}
-	// Auto: scan [autoNext, autoEnd] then [autoStart, autoNext-1] using
-	// bits.TrailingZeros64 to skip 64 slots per word. A near-full pool
-	// (FunctionLen=24, 99% occupied) walks ~256K words instead of ~16M
-	// bits.
+	// Auto: scan [autoNext, autoEnd] using bits.TrailingZeros64 to skip 64
+	// slots per word. A near-full pool (FunctionLen=24, 99% occupied) walks
+	// ~256K words instead of ~16M bits.
 	if cand, ok := a.autoFindLocked(a.autoNext, a.autoEnd); ok {
-		a.setLocked(cand)
-		a.advanceAutoNextLocked(cand)
+		a.takeAutoLocked(cand)
 		return cand, nil
 	}
-	if a.autoNext > a.autoStart {
-		if cand, ok := a.autoFindLocked(a.autoStart, a.autoNext-1); ok {
-			a.setLocked(cand)
-			a.advanceAutoNextLocked(cand)
-			return cand, nil
-		}
+	// The lap ends here: what was freed ahead of the cursor is no longer
+	// skipped, and the scan goes on from the start.
+	if a.ahead != nil {
+		clearBitRange(a.ahead, a.autoNext, a.autoEnd)
+	}
+	a.autoNext = a.autoStart
+	if cand, ok := a.autoFindLocked(a.autoStart, a.autoEnd); ok {
+		a.takeAutoLocked(cand)
+		return cand, nil
+	}
+	if cand, ok := a.recent.takeOldest(); ok {
+		a.setLocked(cand)
+		return cand, nil
 	}
 	return 0, ErrPoolExhausted
 }
 
-// autoFindLocked returns the lowest free function in [from, to] (inclusive),
-// or ok=false if every slot in the range is allocated. Word-aligned for
+// autoFindLocked returns the lowest function in [from, to] (inclusive) that
+// is free, was not freed ahead of the cursor in this lap and is not among
+// the latest freed, or ok=false if there is none. Word-aligned for
 // O(slots/64) on the worst case.
 func (a *bitmapAllocator) autoFindLocked(from, to uint32) (uint32, bool) {
 	if from > to {
@@ -134,6 +234,9 @@ func (a *bitmapAllocator) autoFindLocked(from, to uint32) (uint32, bool) {
 	toBit := to % 64
 	for w := fromWord; w <= toWord; w++ {
 		free := ^a.bits[w]
+		if a.ahead != nil {
+			free &^= a.ahead[w] | a.recent.bits[w]
+		}
 		if a.reserveZero && w == 0 {
 			free &^= 1
 		}
@@ -152,12 +255,42 @@ func (a *bitmapAllocator) autoFindLocked(from, to uint32) (uint32, bool) {
 	return 0, false
 }
 
-func (a *bitmapAllocator) advanceAutoNextLocked(cand uint32) {
+// takeAutoLocked takes cand, found by a scan from the cursor, and moves the
+// cursor past it. The functions the scan passed are behind the cursor now,
+// so they leave the ahead set. Past autoEnd the cursor wraps, which ends
+// the lap.
+func (a *bitmapAllocator) takeAutoLocked(cand uint32) {
+	a.setLocked(cand)
+	if a.ahead != nil && cand > a.autoNext {
+		clearBitRange(a.ahead, a.autoNext, cand-1)
+	}
 	if cand == a.autoEnd {
 		a.autoNext = a.autoStart
 	} else {
 		a.autoNext = cand + 1
 	}
+}
+
+// clearBitRange clears bits [from, to] (inclusive) of b.
+func clearBitRange(b []uint64, from, to uint32) {
+	for w := from / 64; w <= to/64; w++ {
+		mask := ^uint64(0)
+		if w == from/64 {
+			mask &^= (uint64(1) << (from % 64)) - 1
+		}
+		if w == to/64 && to%64 < 63 {
+			mask &= (uint64(1) << (to%64 + 1)) - 1
+		}
+		b[w] &^= mask
+	}
+}
+
+func (a *bitmapAllocator) forgetFreedLocked(function uint32) {
+	if a.ahead == nil {
+		return
+	}
+	a.ahead[function/64] &^= uint64(1) << (function % 64)
+	a.recent.remove(function)
 }
 
 func (a *bitmapAllocator) Release(function uint32) {
@@ -170,16 +303,17 @@ func (a *bitmapAllocator) Release(function uint32) {
 		return
 	}
 	a.clearLocked(function)
-	// A released SID can still be named by routes peers have not withdrawn
-	// yet; handing it to the next allocation would deliver that traffic to
-	// whatever SID gets it. So it comes back only after the cursor has
-	// passed every other free function of the auto range: the cursor never
-	// moves back to it, and when the cursor has not reached it yet (it was
-	// taken explicitly, which does not move the cursor), the cursor moves
-	// past it.
-	if function >= a.autoNext && function <= a.autoEnd {
-		a.advanceAutoNextLocked(function)
+	if function < a.autoStart || function > a.autoEnd {
+		return
 	}
+	if a.ahead == nil {
+		a.ahead = make([]uint64, len(a.bits))
+		a.recent = newRecentFreed(len(a.bits))
+	}
+	if function >= a.autoNext {
+		a.ahead[function/64] |= uint64(1) << (function % 64)
+	}
+	a.recent.add(function)
 }
 
 func (a *bitmapAllocator) InUse(function uint32) bool {
@@ -217,6 +351,8 @@ type sparseAllocator struct {
 	autoEnd     uint32
 	autoNext    uint32
 	reserveZero bool
+	ahead       map[uint32]struct{} // freed in this lap ahead of the cursor, which has not passed it yet
+	recent      recentFreed
 }
 
 // NewSparseAllocator returns a map-backed FunctionAllocator configured for loc.
@@ -228,6 +364,8 @@ func NewSparseAllocator(loc *Locator) FunctionAllocator {
 		autoEnd:     loc.FunctionAutoEnd,
 		autoNext:    loc.FunctionAutoStart,
 		reserveZero: loc.reservesZeroFunction(),
+		ahead:       make(map[uint32]struct{}),
+		recent:      newRecentFreed(0),
 	}
 }
 
@@ -237,17 +375,20 @@ func (a *sparseAllocator) Allocate(requested *uint32) (uint32, error) {
 	if requested != nil {
 		return a.allocateExplicitLocked(*requested)
 	}
+	// As in bitmapAllocator.Allocate.
 	if cand, ok := a.autoFindLocked(a.autoNext, a.autoEnd); ok {
-		a.used[cand] = struct{}{}
-		a.advanceAutoNextLocked(cand)
+		a.takeAutoLocked(cand)
 		return cand, nil
 	}
-	if a.autoNext > a.autoStart {
-		if cand, ok := a.autoFindLocked(a.autoStart, a.autoNext-1); ok {
-			a.used[cand] = struct{}{}
-			a.advanceAutoNextLocked(cand)
-			return cand, nil
-		}
+	clear(a.ahead)
+	a.autoNext = a.autoStart
+	if cand, ok := a.autoFindLocked(a.autoStart, a.autoEnd); ok {
+		a.takeAutoLocked(cand)
+		return cand, nil
+	}
+	if cand, ok := a.recent.takeOldest(); ok {
+		a.used[cand] = struct{}{}
+		return cand, nil
 	}
 	return 0, ErrPoolExhausted
 }
@@ -262,6 +403,8 @@ func (a *sparseAllocator) allocateExplicitLocked(f uint32) (uint32, error) {
 	if _, ok := a.used[f]; ok {
 		return 0, fmt.Errorf("%w: function=%d", ErrFunctionInUse, f)
 	}
+	delete(a.ahead, f)
+	a.recent.remove(f)
 	a.used[f] = struct{}{}
 	return f, nil
 }
@@ -277,14 +420,42 @@ func (a *sparseAllocator) autoFindLocked(from, to uint32) (uint32, bool) {
 	end := uint64(to)
 	for cand := start; cand <= end; cand++ {
 		v := uint32(cand)
-		if _, ok := a.used[v]; !ok {
-			return v, true
+		if a.skippedLocked(v) {
+			continue
 		}
+		return v, true
 	}
 	return 0, false
 }
 
-func (a *sparseAllocator) advanceAutoNextLocked(cand uint32) {
+func (a *sparseAllocator) skippedLocked(f uint32) bool {
+	if _, ok := a.used[f]; ok {
+		return true
+	}
+	if _, ok := a.ahead[f]; ok {
+		return true
+	}
+	return a.recent.contains(f)
+}
+
+// takeAutoLocked is bitmapAllocator.takeAutoLocked. The ahead set is
+// walked by member or by function, whichever is fewer, so the walk costs
+// no more than the scan that found cand.
+func (a *sparseAllocator) takeAutoLocked(cand uint32) {
+	a.used[cand] = struct{}{}
+	if n := cand - a.autoNext; n > 0 && len(a.ahead) > 0 {
+		if uint64(len(a.ahead)) < uint64(n) {
+			for f := range a.ahead {
+				if f >= a.autoNext && f < cand {
+					delete(a.ahead, f)
+				}
+			}
+		} else {
+			for f := a.autoNext; f < cand; f++ {
+				delete(a.ahead, f)
+			}
+		}
+	}
 	if cand == a.autoEnd {
 		a.autoNext = a.autoStart
 	} else {
@@ -302,9 +473,13 @@ func (a *sparseAllocator) Release(function uint32) {
 		return
 	}
 	delete(a.used, function)
-	if function >= a.autoNext && function <= a.autoEnd {
-		a.advanceAutoNextLocked(function)
+	if function < a.autoStart || function > a.autoEnd {
+		return
 	}
+	if function >= a.autoNext {
+		a.ahead[function] = struct{}{}
+	}
+	a.recent.add(function)
 }
 
 func (a *sparseAllocator) InUse(function uint32) bool {

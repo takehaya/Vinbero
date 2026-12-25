@@ -52,6 +52,9 @@ func parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6 string) (irbNetl
 // Anycast MAC (locking BR_SET_MAC_ADDR), enslaves the bridge to l3VRFName, brings
 // it up before configuring Anycast IPv4/IPv6 addresses (IFA_F_NODAD on IPv6),
 // disables ICMP redirects best-effort, and persists the ManagedIRB record.
+// It refuses a bridge whose path to the node's stack is closed
+// (ErrIRBBridgeClosed), such as the bridge of a CNI L2 network, before it
+// changes anything.
 // When the record cannot be written, the bridge and the record in memory are
 // put back as they were before the call, and the error says so: a record that
 // stayed in memory would be written by the next save and attached at the next
@@ -63,6 +66,9 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 	}
 	brLink, vrfLink, err := lookupIRBLinks(bridgeName, l3VRFName)
 	if err != nil {
+		return err
+	}
+	if err := checkIRBBridgeOpen(brLink, params.v6 != nil); err != nil {
 		return err
 	}
 
@@ -197,7 +203,9 @@ func (m *ResourceManager) bridgeOwnerLocked(bridge string) string {
 // An IRB whose bridge is gone (no device of the name, or one of another
 // kind: an older vinberod let a bridge with an IRB record be deleted) is
 // dropped from the state with a warning, as a detach of it would do,
-// instead of stopping the start. Any other failure stops it, through fix.
+// instead of stopping the start. One whose bridge is closed to an IRB
+// (ErrIRBBridgeClosed) is logged and kept. Any other failure stops it,
+// through fix.
 // Callers hold m.mu.
 func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) error) error {
 	kept := make([]ManagedIRB, 0, len(m.state.IRBs))
@@ -210,6 +218,16 @@ func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) e
 		}
 		if err == nil {
 			_, err = m.applyIRBRecord(&irb)
+		}
+		if errors.Is(err, ErrIRBBridgeClosed) {
+			// The bridge has changed under the record (a CNI L2 network
+			// took it): the gateway cannot work there, and the rest of
+			// the node can. The record stays for a detach or a repaired
+			// bridge.
+			m.logger.Error("Reconcile: not putting the IRB on its bridge; detach the IRB or repair the bridge",
+				zap.String("bridge", irb.BridgeName), zap.String("vrf", irb.OwnerVRF), zap.Error(err))
+			kept = append(kept, irb)
+			continue
 		}
 		if err != nil {
 			return fix("irb "+irb.BridgeName, err)
@@ -229,6 +247,9 @@ func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB) (func(), error) {
 	}
 	brLink, vrfLink, err := lookupIRBLinks(irb.BridgeName, irb.L3VRF)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkIRBBridgeOpen(brLink, params.v6 != nil); err != nil {
 		return nil, err
 	}
 	if irb.OriginalMAC == "" && len(brLink.Attrs().HardwareAddr) == 6 {

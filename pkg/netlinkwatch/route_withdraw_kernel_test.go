@@ -36,6 +36,7 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.settleDelay, w.pruneEvery, w.listSpacing = 100*time.Millisecond, 0, 0
+	w.linkList = netlink.LinkList // in the test's namespace
 	pruned := make(chan struct{}, 64)
 	w.onPruneDone = func() {
 		select {
@@ -265,6 +266,28 @@ func TestRouteWatcherRemovesTheRoutesOfANexthopWhoseLinkLostCarrier_Kernel(t *te
 	waitCall(t, sink, "10.26.0.0/24", false)
 }
 
+// A bridge loses carrier with its last forwarding port. Its own routes stay
+// advertised, but the kernel deletes the nexthop objects through it with the
+// routes that use them, as for any other link.
+func TestRouteWatcherRemovesTheRoutesOfANexthopWhoseBridgeLostCarrier_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtbrw0")
+	ip(t, "link", "add", "rtbr0", "type", "bridge")
+	ip(t, "link", "add", "rtbp0", "type", "dummy")
+	ip(t, "link", "set", "rtbp0", "master", "rtbr0")
+	ip(t, "link", "set", "rtbp0", "up")
+	ip(t, "link", "set", "rtbr0", "up")
+	ip(t, "nexthop", "add", "id", "81", "dev", "rtbr0")
+	ip(t, "route", "add", "10.33.0.0/24", "nhid", "81", "table", "100", "proto", "static")
+	ip(t, "route", "add", "10.34.0.0/24", "dev", "rtbr0", "table", "100", "proto", "static")
+	waitCall(t, sink, "10.33.0.0/24", true)
+	waitCall(t, sink, "10.34.0.0/24", true)
+
+	notRemovedYet(t, sink, "10.33.0.0/24")
+	ip(t, "link", "set", "rtbp0", "carrier", "off") // rtbr0 stays up
+	waitCall(t, sink, "10.33.0.0/24", false)
+	notRemovedYet(t, sink, "10.34.0.0/24")
+}
+
 // ip runs ip(8) in the test's network namespace: the child inherits the
 // namespace of the locked thread that starts it.
 func ip(t *testing.T, args ...string) {
@@ -276,4 +299,55 @@ func ip(t *testing.T, args ...string) {
 	if out, err := exec.Command(path, args...).CombinedOutput(); err != nil {
 		t.Fatalf("ip %v: %v: %s", args, err, out)
 	}
+}
+
+// A port that loses carrier keeps its routes, marked linkdown, without a
+// route event: the prefixes whose routes all go through it are withdrawn,
+// connected, static and IPv6 alike, a multipath prefix with a leg on another
+// port stays, and carrier coming back advertises them again, with a route
+// added through the port while it had no carrier.
+func TestRouteWatcherWithdrawsThePrefixesOfAPortWithoutCarrier_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtld0")
+	ip(t, "link", "add", "rtld1", "type", "dummy")
+	ip(t, "link", "set", "rtld1", "up")
+	ip(t, "route", "add", "10.30.0.0/24", "dev", "rtld0", "table", "100", "proto", "kernel", "scope", "link")
+	ip(t, "route", "add", "10.31.0.0/24", "dev", "rtld0", "table", "100", "proto", "static")
+	ip(t, "-6", "route", "add", "2001:db8:31::/64", "dev", "rtld0", "table", "100", "proto", "static")
+	ip(t, "route", "add", "10.32.0.0/24", "table", "100", "proto", "static", "nexthop", "dev", "rtld0", "nexthop", "dev", "rtld1")
+	withdrawn := []string{"10.30.0.0/24", "10.31.0.0/24", "2001:db8:31::/64"}
+	for _, cidr := range append(slices.Clone(withdrawn), "10.32.0.0/24") {
+		waitCall(t, sink, cidr, true)
+	}
+
+	ip(t, "link", "set", "rtld0", "carrier", "off") // rtld0 stays up
+	for _, cidr := range withdrawn {
+		waitCall(t, sink, cidr, false)
+	}
+	ip(t, "route", "add", "10.33.0.0/24", "dev", "rtld0", "table", "100", "proto", "static")
+	other, err := netlink.LinkByName("rtld1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker(t, sink, other.Attrs().Index, "10.39.0.1/32", "10.39.0.2/32")
+	assertNotRemoved(t, sink, "10.32.0.0/24")
+	if slices.Contains(sink.get(), sinkCall{table: 100, prefix: netip.MustParsePrefix("10.33.0.0/24"), added: true}) {
+		t.Fatal("a route through a port without carrier was advertised")
+	}
+
+	ip(t, "link", "set", "rtld0", "carrier", "on")
+	for _, cidr := range withdrawn {
+		want := sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: true}
+		eventually(t, cidr+" advertised again", func() bool { return countCalls(sink.get(), want) == 2 })
+	}
+	waitCall(t, sink, "10.33.0.0/24", true)
+}
+
+// A static default route, which the kernel sends without RTA_DST, is
+// redistributed from its route event as 0.0.0.0/0 and ::/0.
+func TestRouteWatcherRedistributesAStaticDefaultRoute_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtdf0")
+	ip(t, "route", "add", "default", "dev", "rtdf0", "table", "100", "proto", "static")
+	ip(t, "-6", "route", "add", "default", "dev", "rtdf0", "table", "100", "proto", "static")
+	waitCall(t, sink, "0.0.0.0/0", true)
+	waitCall(t, sink, "::/0", true)
 }

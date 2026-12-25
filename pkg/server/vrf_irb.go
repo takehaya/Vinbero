@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
@@ -229,7 +230,8 @@ func mapIRBAttachError(err error) error {
 	switch {
 	case errors.Is(err, vrf.ErrUnknownVRF), errors.Is(err, vrf.ErrIRBL3VRFNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, vrf.ErrIRBNoBridge), errors.Is(err, vrf.ErrIRBL3VRFNoDevice):
+	case errors.Is(err, vrf.ErrIRBNoBridge), errors.Is(err, vrf.ErrIRBL3VRFNoDevice),
+		errors.Is(err, netresource.ErrIRBBridgeClosed):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, vrf.ErrIRBConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)

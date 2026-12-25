@@ -216,6 +216,12 @@ type BpfFdbKey struct {
 	Mac  [6]uint8
 }
 
+type BpfFdbLearnCap struct {
+	_     structs.HostLayout
+	Limit uint32
+	Count uint32
+}
+
 type BpfFibGlobalMode struct {
 	_   structs.HostLayout
 	V4  uint8
@@ -347,8 +353,10 @@ type BpfSidAuxEntry struct {
 	Nexthop struct {
 		_       structs.HostLayout
 		Nexthop [16]uint8
+		Pad     [24]uint8
+		Oif     uint32
 	}
-	_ [240]byte
+	_ [212]byte
 }
 
 type BpfSidFunctionEntry struct {
@@ -515,7 +523,9 @@ type BpfMapSpecs struct {
 	FdbEventRb             *ebpf.MapSpec `ebpf:"fdb_event_rb"`
 	FdbHeldBudgetMap       *ebpf.MapSpec `ebpf:"fdb_held_budget_map"`
 	FdbHeldEventMap        *ebpf.MapSpec `ebpf:"fdb_held_event_map"`
+	FdbLearnCapMap         *ebpf.MapSpec `ebpf:"fdb_learn_cap_map"`
 	FdbMap                 *ebpf.MapSpec `ebpf:"fdb_map"`
+	FdbMoveBudgetMap       *ebpf.MapSpec `ebpf:"fdb_move_budget_map"`
 	FdbOwnerMap            *ebpf.MapSpec `ebpf:"fdb_owner_map"`
 	FibGlobalModeMap       *ebpf.MapSpec `ebpf:"fib_global_mode_map"`
 	FibLocalV4Map          *ebpf.MapSpec `ebpf:"fib_local_v4_map"`
@@ -619,7 +629,9 @@ type BpfMaps struct {
 	FdbEventRb             *ebpf.Map `ebpf:"fdb_event_rb"`
 	FdbHeldBudgetMap       *ebpf.Map `ebpf:"fdb_held_budget_map"`
 	FdbHeldEventMap        *ebpf.Map `ebpf:"fdb_held_event_map"`
+	FdbLearnCapMap         *ebpf.Map `ebpf:"fdb_learn_cap_map"`
 	FdbMap                 *ebpf.Map `ebpf:"fdb_map"`
+	FdbMoveBudgetMap       *ebpf.Map `ebpf:"fdb_move_budget_map"`
 	FdbOwnerMap            *ebpf.Map `ebpf:"fdb_owner_map"`
 	FibGlobalModeMap       *ebpf.Map `ebpf:"fib_global_mode_map"`
 	FibLocalV4Map          *ebpf.Map `ebpf:"fib_local_v4_map"`
@@ -693,7 +705,9 @@ func (m *BpfMaps) Close() error {
 		m.FdbEventRb,
 		m.FdbHeldBudgetMap,
 		m.FdbHeldEventMap,
+		m.FdbLearnCapMap,
 		m.FdbMap,
+		m.FdbMoveBudgetMap,
 		m.FdbOwnerMap,
 		m.FibGlobalModeMap,
 		m.FibLocalV4Map,

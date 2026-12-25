@@ -19,9 +19,11 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"github.com/gaissmai/bart"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/sidhold"
 )
@@ -206,6 +208,13 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// staticFdbOifs holds at least every oif a local static FDB entry of
+	// the RPC names, and those of unowned entries the last walk saw
+	// (fdb_static_oif.go); nil until DeleteStaticFdbWhere has walked the
+	// FDB. staticFdbNotes counts the
+	// entries noted in it since. Guarded by controlLifecycle.
+	staticFdbOifs  map[uint32]struct{}
+	staticFdbNotes uint64
 
 	// sidLifecycle serializes the read-modify-write sequences that bind a
 	// SID entry to its aux index: the owner check, the exact-entry read,
@@ -224,6 +233,11 @@ type MapOperations struct {
 	sidHolds    map[LpmKeyV6]time.Time
 	sidLogger   *zap.Logger
 	sidClock    func() time.Time
+	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
+	// nil until first needed. sidWrites counts the writes of the map
+	// (ListSidFunctions). Both guarded by sidLifecycle.
+	sidKeys   *bart.Table[LpmKeyV6]
+	sidWrites uint64
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
 	// install or an in-place change (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
@@ -279,8 +293,9 @@ type MapOperations struct {
 	// DeleteBdPeer's reverse-map scan interleaved with a concurrent
 	// CreateBdPeer could delete the new peer's forward entry while leaving
 	// its reverse entry dangling. Probe+create atomicity comes from
-	// CreateBdPeerAtFreeIndex, which every writer (the server RPC path and
-	// the BGP applier alike) uses for new slots, so index allocation never
+	// CreateBdPeerAtFreeIndexOwned, which every writer (the server RPC path
+	// through CreateOperatorBdPeer, the BGP applier and the plugins) uses
+	// for new slots, so index allocation never
 	// races across writers even though they share the index ranges; bare
 	// FindFreeBdPeerIndex answers are stale by the time the lock is
 	// dropped and must not feed a separate create.
@@ -1013,6 +1028,37 @@ func NewSidAuxNexthop(nexthop [IPv6AddrLen]uint8) *SidAuxEntry {
 	return entry
 }
 
+// SidAuxAdjOifOffset is where an End.X-family aux (End.X, uA, End.X(REP))
+// keeps the egress ifindex of a link-local nexthop, in the nexthop view and
+// the usid view alike (SID_AUX_ADJ_OIF_OFF in src/core/xdp_prog.h).
+const SidAuxAdjOifOffset = 40
+
+// SidAuxSetAdjacencyOif records in the aux entry of End.X, uA, End.X(REP) or End.DX6
+// the egress device of its link-local nexthop; 0 leaves the nexthop to the
+// FIB. The data plane hands every packet for such an adjacency to tc.
+func SidAuxSetAdjacencyOif(entry *SidAuxEntry, oif uint32) *SidAuxEntry {
+	entry.Nexthop.Oif = oif
+	return entry
+}
+
+// SidAuxAdjacencyOif reads back what SidAuxSetAdjacencyOif recorded.
+func SidAuxAdjacencyOif(entry *SidAuxEntry) uint32 {
+	return entry.Nexthop.Oif
+}
+
+// NewSidAuxDx4Nexthop creates an aux entry for End.DX4 with its IPv4
+// nexthop in the first 4 bytes of the nexthop variant.
+func NewSidAuxDx4Nexthop(nexthop [IPv4AddrLen]uint8) *SidAuxEntry {
+	entry := &SidAuxEntry{}
+	copy(entry.Nexthop.Nexthop[:IPv4AddrLen], nexthop[:])
+	return entry
+}
+
+// SidAuxDx4NexthopData reads back what NewSidAuxDx4Nexthop wrote.
+func SidAuxDx4NexthopData(entry *SidAuxEntry) [IPv4AddrLen]uint8 {
+	return [IPv4AddrLen]uint8(entry.Nexthop.Nexthop[:IPv4AddrLen])
+}
+
 // NewSidAuxL2 creates an aux entry for End.DT2
 func NewSidAuxL2(bdID uint16, bridgeIfindex uint32) *SidAuxEntry {
 	entry := &SidAuxEntry{}
@@ -1051,11 +1097,48 @@ func NewSidAuxGtp4e(argsOffset uint8, gtpV4SrcAddr [IPv4AddrLen]uint8, v4srcFrom
 	return entry
 }
 
-// NewSidAuxGtp6d creates an aux entry for End.M.GTP6.D
+// NewSidAuxGtp6d creates an aux entry for End.M.GTP6.D with no SR policy
+// bound: a GTP-U packet without an SRH to the SID goes to the kernel.
 func NewSidAuxGtp6d(argsOffset uint8) *SidAuxEntry {
 	entry := &SidAuxEntry{}
 	entry.Nexthop.Nexthop[0] = argsOffset
 	return entry
+}
+
+// The gtp6d variant of the aux union (src/core/xdp_prog.h): args_offset,
+// num_segments, 6 bytes of padding, src_addr, segments.
+const (
+	gtp6dNumSegmentsOff = 1
+	gtp6dSrcAddrOff     = 8
+	gtp6dSegmentsOff    = gtp6dSrcAddrOff + IPv6AddrLen
+	gtp6dLen            = gtp6dSegmentsOff + MaxSegments*IPv6AddrLen
+)
+
+// NewSidAuxGtp6dPolicy creates an aux entry for End.M.GTP6.D bound to the SR
+// Policy B segments[:numSegments] and the source srcAddr (RFC 9433 §6.3),
+// into which a GTP-U/IPv6 packet without an SRH to the SID is encapsulated.
+func NewSidAuxGtp6dPolicy(argsOffset uint8, srcAddr [IPv6AddrLen]uint8, segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) *SidAuxEntry {
+	entry := NewSidAuxGtp6d(argsOffset)
+	raw := (*[gtp6dLen]byte)(unsafe.Pointer(entry))
+	raw[gtp6dNumSegmentsOff] = numSegments
+	copy(raw[gtp6dSrcAddrOff:gtp6dSegmentsOff], srcAddr[:])
+	for i := range segments {
+		copy(raw[gtp6dSegmentsOff+i*IPv6AddrLen:], segments[i][:])
+	}
+	return entry
+}
+
+// SidAuxGtp6dData extracts the End.M.GTP6.D variant: numSegments 0 means
+// no policy is bound.
+func SidAuxGtp6dData(entry *SidAuxEntry) (argsOffset uint8, srcAddr [IPv6AddrLen]uint8, segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) {
+	raw := (*[gtp6dLen]byte)(unsafe.Pointer(entry))
+	argsOffset = raw[0]
+	numSegments = raw[gtp6dNumSegmentsOff]
+	copy(srcAddr[:], raw[gtp6dSrcAddrOff:gtp6dSegmentsOff])
+	for i := range segments {
+		copy(segments[i][:], raw[gtp6dSegmentsOff+i*IPv6AddrLen:])
+	}
+	return
 }
 
 // NewSidAuxGtp6e creates an aux entry for End.M.GTP6.E
@@ -1274,7 +1357,19 @@ func SidAuxB6PolicyData(entry *SidAuxEntry) *HeadendEntry {
 // re-bind by the SAME owning SID (idempotent re-apply / CACHE update) is
 // allowed and replaces the entry, returning the previous value so the
 // caller can restore it if a later step of its transaction fails. A bind
-// attempt by a different SID is a conflict.
+// attempt by a different SID is a conflict while that SID is a proxy on
+// this circuit. A binding whose SID is not (a crash between the bind and
+// the SID write, or an unbind that failed) belongs to nobody and is taken
+// over the same way. The callers serialize binds (SidFunctionServer.mu),
+// so the owner cannot appear between the check and the update.
+//
+// An End.AD cache row learned on the circuit is dropped when another SID
+// takes the circuit over: its outer header was learned by the SID that held
+// the circuit before. A re-bind by the same SID keeps it, also one that
+// changes the behavior or the inner type: the row was learned by the SID
+// entry still live, which the caller replaces afterwards, so the caller
+// drops it once that write succeeded (a failed write puts the old binding
+// back, and End.AD drops return packets while the row is missing).
 func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entry *ServiceIngressEntry) (*ServiceIngressEntry, error) {
 	defer m.encapWrote(serviceIngressDst(entry)...)
 	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
@@ -1292,12 +1387,61 @@ func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entr
 		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
 	}
 	if existing.Sid != entry.Sid {
-		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		owned, err := m.proxySIDOwnsCircuit(existing.Sid, key)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		}
 	}
 	if err := m.objs.ServiceIngressMap.Update(&key, entry, ebpf.UpdateAny); err != nil {
 		return nil, fmt.Errorf("failed to update service ingress entry: %w", err)
 	}
+	if existing.Sid != entry.Sid {
+		_ = m.objs.AdCacheMap.Delete(&key)
+	}
 	return &existing, nil
+}
+
+// DeleteAdCache drops the End.AD cache row of the circuit {ifindex, vlan};
+// a missing row is no error.
+func (m *MapOperations) DeleteAdCache(ifindex uint32, vlanID uint16) error {
+	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
+	return deleteMapKey(m.objs.AdCacheMap, &key)
+}
+
+// proxySIDOwnsCircuit reports whether the SID sid is a proxy SID (End.AS,
+// End.AD, End.AM) whose return circuit is key. Proxy SIDs are /128, so the
+// longest match of sid/128 is the SID's own entry when it exists.
+func (m *MapOperations) proxySIDOwnsCircuit(sid [16]byte, key ServiceIngressKey) (bool, error) {
+	lpm := LpmKeyV6{Prefixlen: 128, Addr: sid}
+	var fn SidFunctionEntry
+	if err := m.objs.SidFunctionMap.Lookup(&lpm, &fn); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	if fn == heldSidEntry || fn.AuxIndex == 0 {
+		return false, nil
+	}
+	switch vinberov1.Srv6LocalAction(fn.Action) {
+	case vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
+	default:
+		return false, nil
+	}
+	var aux SidAuxEntry
+	if err := m.objs.SidAuxMap.Lookup(uint32(fn.AuxIndex), &aux); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the aux of the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	svc := SidAuxServiceData(&aux)
+	return svc.IfaceIn == key.Ifindex && svc.VlanIn == key.VlanId, nil
 }
 
 // RestoreServiceIngress puts back a previously captured binding (rollback
@@ -1549,7 +1693,7 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 		return err
 	}
-	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
+	m.releaseSupersededBuiltinAux(key, plan.superseded, entry.AuxIndex)
 	return nil
 }
 
@@ -1573,33 +1717,59 @@ func (m *MapOperations) GetSidFunctionExact(triggerPrefix string) (*SidFunctionE
 //
 // sid_function_map is an LPM trie, so Lookup may return a covering entry.
 // An owner row is not proof of an exact dispatch: an interrupted deletion
-// can leave only the owner behind. A hit therefore needs an exact-key scan,
-// both when deleting and when finding the aux superseded by an upsert.
+// can leave only the owner behind. A hit is therefore checked against the
+// stored keys (sidKeyStored), in a few lookups whatever the size of the
+// map, both when deleting and when finding the aux superseded by an
+// upsert. A key that is stored is its own longest match, so the hit is
+// its entry. The caller holds sidLifecycle.
 func (m *MapOperations) exactSidFunctionEntry(key *LpmKeyV6) (SidFunctionEntry, bool, error) {
 	if m.sidReadFault != nil {
 		if err := m.sidReadFault(); err != nil {
 			return SidFunctionEntry{}, false, err
 		}
 	}
-	var covering SidFunctionEntry
-	if err := m.objs.SidFunctionMap.Lookup(key, &covering); err != nil {
+	var entry SidFunctionEntry
+	if err := m.objs.SidFunctionMap.Lookup(key, &entry); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return SidFunctionEntry{}, false, nil
 		}
 		return SidFunctionEntry{}, false, fmt.Errorf("lookup SID function entry: %w", err)
 	}
-	var k LpmKeyV6
-	var e SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-	for iter.Next(&k, &e) {
-		if k == *key {
-			return e, true, nil
-		}
-	}
-	if err := iter.Err(); err != nil {
+	stored, err := m.sidKeyStored(key)
+	if err != nil {
 		return SidFunctionEntry{}, false, fmt.Errorf("scan SID function map: %w", err)
 	}
-	return SidFunctionEntry{}, false, nil
+	if !stored {
+		return SidFunctionEntry{}, false, nil
+	}
+	return entry, true, nil
+}
+
+// sidKeyStored reports whether key, with its address bytes, is a key of
+// sid_function_map. NextKey (headendKeyPresent) matches the first
+// Prefixlen bits only, as the trie does, which is the same question for
+// every key whose other bits are zero: buildLpmKeyV6 masks them. Only an
+// entry an earlier version installed from an IPv4 prefix keeps other bits
+// (10.0.0.0/8 is stored as ::ffff:10.0.0.0/8, with the bits of ::/8), so a
+// key that could share its bits with one, at most 32 bits long and all of
+// them zero (sidKeyMayAlias), is compared with the stored keys by a walk
+// instead. The caller holds sidLifecycle.
+func (m *MapOperations) sidKeyStored(key *LpmKeyV6) (bool, error) {
+	if sidKeyMayAlias(key) {
+		return headendKeyListed(m.objs.SidFunctionMap, key)
+	}
+	return headendKeyPresent(m.objs.SidFunctionMap, key)
+}
+
+// sidKeyMayAlias reports whether key has the bits of a key an IPv4 prefix
+// gives: at most 32 bits, all zero (the first 80 bits of an IPv4-mapped
+// address are zero). Only such a key can share its bits with a stored key
+// of other address bytes. No IPv4 prefix is installed any more
+// (ValidateSIDPrefix), so the walks it asks for are for an entry an
+// earlier version left or an IPv6 SID inside ::/32 (::/0, ::/16), which no
+// locator gives.
+func sidKeyMayAlias(key *LpmKeyV6) bool {
+	return key.Prefixlen <= 8*IPv4AddrLen && lpmKeyCovers(key, &LpmKeyV6{})
 }
 
 // refuseSidAlias refuses an install at key while the trie holds the same
@@ -1641,8 +1811,8 @@ func (m *MapOperations) heldSidAliasError(k *LpmKeyV6) error {
 func (m *MapOperations) sidAlias(key *LpmKeyV6) (LpmKeyV6, SidFunctionEntry, bool, error) {
 	var k LpmKeyV6
 	var e SidFunctionEntry
-	if key.Prefixlen > 8*IPv4AddrLen {
-		return k, e, false, nil // an IPv4 prefix is never longer
+	if !sidKeyMayAlias(key) {
+		return k, e, false, nil // no IPv4 prefix has its bits
 	}
 	iter := m.objs.SidFunctionMap.Iterate()
 	for iter.Next(&k, &e) {
@@ -1656,21 +1826,16 @@ func (m *MapOperations) sidAlias(key *LpmKeyV6) (LpmKeyV6, SidFunctionEntry, boo
 	return k, e, false, nil
 }
 
-// releaseSupersededBuiltinAux frees the aux index an upsert left behind.
-// Plugin-owned indices are left alone: the owner check inside
-// WithOwnerLocked fails for them, and their lifecycle belongs to the
-// PluginAux RPCs. newIdx guards the case where nothing actually changed.
-func (m *MapOperations) releaseSupersededBuiltinAux(oldIdx, newIdx uint16) {
+// releaseSupersededBuiltinAux releases the aux index an upsert of the entry
+// at key left behind (releaseReplacedAux): its decap-VRF grant is withdrawn
+// before the index is freed. Plugin-owned indices are left alone; their
+// lifecycle belongs to the PluginAux RPCs. newIdx guards the case where
+// nothing actually changed. The caller holds sidLifecycle.
+func (m *MapOperations) releaseSupersededBuiltinAux(key *LpmKeyV6, oldIdx, newIdx uint16) {
 	if oldIdx == 0 || oldIdx == newIdx {
 		return
 	}
-	idx := uint32(oldIdx)
-	_ = m.auxAlloc.WithOwnerLocked(idx, AuxOwnerBuiltin, func() error {
-		var zero SidAuxEntry
-		_ = m.objs.SidAuxMap.Put(idx, &zero)
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
-	})
+	m.releaseReplacedAux(key, uint32(oldIdx))
 }
 
 // CreateSidFunctionWithAuxIndex binds a SID function entry to an aux index
@@ -1724,7 +1889,7 @@ func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entr
 	}); err != nil {
 		return err
 	}
-	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
+	m.releaseSupersededBuiltinAux(key, plan.superseded, entry.AuxIndex)
 	return nil
 }
 
@@ -1928,6 +2093,7 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		if existed, err = deleteMapKeyExisted(m.objs.SidFunctionMap, key); err != nil {
 			return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 		}
+		m.sidKeyDeleted(key)
 	}
 	if existed && holding {
 		m.sidLog().Info("SID shorter than the shortest held prefix deleted at once, not held",
@@ -2076,8 +2242,45 @@ func (m *MapOperations) DeleteEndtVRFGrant(auxIndex uint32) error {
 	return nil
 }
 
-// ListSidFunctions returns all SID function entries
+// ListSidFunctions returns all SID function entries. A walk reads each
+// entry with a lookup after its key, and a lookup of a key removed in
+// between answers with the entry of a SID that covers it. Every write of
+// the map is counted in sidWrites under sidLifecycle, so a walk made
+// without the lock is kept only when no write came during it; otherwise it
+// is made again, and after sidListTries walks once more under the lock. A
+// listing so holds up the SID writers only while they keep writing.
 func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error) {
+	for range sidListTries {
+		before := m.sidWriteCount()
+		result, err := m.walkSidFunctions()
+		if m.sidWriteCount() != before {
+			continue // a write came during the walk
+		}
+		return result, err
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	return m.walkSidFunctions()
+}
+
+// sidListTries is how many walks ListSidFunctions makes without
+// sidLifecycle before it takes the lock for one.
+const sidListTries = 3
+
+// sidWriteCount reads sidWrites. It takes sidLifecycle, so a write being
+// made when it is called is counted.
+func (m *MapOperations) sidWriteCount() uint64 {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	return m.sidWrites
+}
+
+// sidListStep, set only by tests, runs at each key of a SID listing's walk.
+var sidListStep func(key LpmKeyV6)
+
+// walkSidFunctions reads every entry of sid_function_map in one walk. The
+// caller holds sidLifecycle, or checks sidWrites around the walk.
+func (m *MapOperations) walkSidFunctions() (map[string]*SidFunctionEntry, error) {
 	result := make(map[string]*SidFunctionEntry)
 
 	var key LpmKeyV6
@@ -2085,6 +2288,9 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 	iter := m.objs.SidFunctionMap.Iterate()
 
 	for iter.Next(&key, &entry) {
+		if sidListStep != nil {
+			sidListStep(key)
+		}
 		if entry == heldSidEntry {
 			continue // R18: a held address is not a SID (ListSidHolds shows it)
 		}
@@ -2129,7 +2335,7 @@ func (m *MapOperations) GetSidSnapshot(triggerPrefix string) (SidSnapshot, bool,
 func (m *MapOperations) ListSidSnapshots() (map[string]SidSnapshot, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	entries, err := m.ListSidFunctions()
+	entries, err := m.walkSidFunctions()
 	if err != nil {
 		return nil, err
 	}
@@ -2161,7 +2367,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 49
+const StatsMax = 53
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2179,6 +2385,8 @@ var StatsCounterName = [StatsMax]string{
 	"SERVICE_PROXY_DROP", "L2_HAIRPIN_DROP",
 	"REDIRECT_TC_HANDED", "REDIRECT_TC_META_FAIL", "REDIRECT_TC_TX",
 	"ES_FLOOD_HANDED", "ES_FLOOD_META_FAIL", "ES_FLOOD_TC_TX",
+	"SLOT_EMPTY_DROP", "SEGMENTS_LEFT_DROP", "L2_NO_FLOOD_DROP",
+	"LOCAL_HANDOFF_DROP",
 }
 
 type AggregatedStats struct {
@@ -2402,6 +2610,14 @@ func (m *MapOperations) ListHeadendV4() (map[string]*HeadendEntry, error) {
 func (m *MapOperations) ListHeadendV4IDs() (map[HeadendID]*HeadendEntry, error) {
 	return listHeadend[HeadendV4Key](&m.headendLifecycle, m.objs.HeadendV4Map, "v4")
 }
+
+// HeadendV4Capacity is how many entries headend_v4_map holds at most, in
+// every VRF together.
+func (m *MapOperations) HeadendV4Capacity() int { return int(m.objs.HeadendV4Map.MaxEntries()) }
+
+// HeadendV6Capacity is how many entries headend_v6_map holds at most, in
+// every VRF together.
+func (m *MapOperations) HeadendV6Capacity() int { return int(m.objs.HeadendV6Map.MaxEntries()) }
 
 // ===== MUP Uplink V4 Map Operations (BGP MUP T2ST / F-TEID) =====
 
@@ -3795,6 +4011,7 @@ func (m *MapOperations) deleteAgedFdbEntryLocked(k FdbKey, now, maxAgeNs uint64)
 	if err := m.objs.FdbMap.Delete(&k); err != nil {
 		return AgedFdbEntry{}, false, nil
 	}
+	m.fdbLearnForgot(k.BdId)
 	if err := m.fdbOwners.Delete(&k); err != nil {
 		return AgedFdbEntry{}, false, err
 	}
@@ -3985,6 +4202,12 @@ func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
 }
 
 func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() error, error) {
+	return m.drainBdPeerReverseExceptLocked(bdID, index, nil)
+}
+
+// drainBdPeerReverseExceptLocked is drainBdPeerReverseLocked that leaves the
+// entry of the source keep in place (nil: none).
+func (m *MapOperations) drainBdPeerReverseExceptLocked(bdID, index uint16, keep *[IPv6AddrLen]byte) (func() error, error) {
 	type drained struct {
 		key BdPeerReverseKey
 		val BdPeerReverseVal
@@ -4008,7 +4231,7 @@ func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() err
 	var rVal BdPeerReverseVal
 	iter := m.objs.BdPeerReverseMap.Iterate()
 	for iter.Next(&rKey, &rVal) {
-		if rKey.BdId == bdID && rVal.Index == index {
+		if rKey.BdId == bdID && rVal.Index == index && (keep == nil || rKey.SrcAddr != *keep) {
 			matching = append(matching, drained{key: rKey, val: rVal})
 		}
 	}
@@ -4460,6 +4683,9 @@ func (m *MapOperations) FlushFdb(bdID uint16, keepStatic bool) (uint32, error) {
 		if err := deleteControlEntry[FdbKey, FdbEntry](m.objs.FdbMap, m.fdbOwners, &key, OwnerRPC, false); err != nil {
 			return count, fmt.Errorf("flush fdb: delete bd=%d mac=%s: %w",
 				key.BdId, net.HardwareAddr(key.Mac[:]), err)
+		}
+		if fdbDynamic(entry) {
+			m.fdbLearnForgot(key.BdId)
 		}
 		count++
 	}
@@ -5075,30 +5301,6 @@ func (m *MapOperations) resolvePluginMap(mapType string) (*ebpf.Map, uint32, uin
 	}
 }
 
-// BdPeerEsiKey identifies a (BD, src_addr) pair for the caller-side
-// ESI lookup table returned by ListBdPeerEsi.
-type BdPeerEsiKey struct {
-	BdId    uint16
-	SrcAddr [IPv6AddrLen]uint8
-}
-
-// ListBdPeerEsi returns a per-peer ESI table built from bd_peer_reverse_map.
-func (m *MapOperations) ListBdPeerEsi() (map[BdPeerEsiKey][ESILen]byte, error) {
-	result := make(map[BdPeerEsiKey][ESILen]byte)
-	var key BdPeerReverseKey
-	var val BdPeerReverseVal
-	iter := m.objs.BdPeerReverseMap.Iterate()
-	for iter.Next(&key, &val) {
-		k := BdPeerEsiKey{BdId: key.BdId}
-		copy(k.SrcAddr[:], key.SrcAddr[:])
-		result[k] = val.Esi
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate bd_peer_reverse_map: %w", err)
-	}
-	return result, nil
-}
-
 // ===== Ethernet Segment (ESI) Map Operations =====
 
 // EsiConfig is the user-facing description of an Ethernet Segment. NewEsiEntry
@@ -5232,16 +5434,24 @@ func (m *MapOperations) GetEsi(esi [ESILen]byte) (*EsiEntry, error) {
 	return &entry, nil
 }
 
+// afterEsiRead runs between SetEsiDfPe's read and write of the entry; tests
+// replace it.
+var afterEsiRead = func() {}
+
 // SetEsiDfPe replaces the df_pe_src_addr of an existing ES. Pass an all-zero
 // dfAddr to clear the DF. Returns ErrKeyNotExist if the ESI isn't registered.
+// It reads the entry and writes it back: callers that race a create or
+// delete of the segment serialize with it (vinbero.EthernetSegments' lock).
+// The write only updates, so a delete in between is not undone.
 func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (*EsiEntry, error) {
 	entry, err := m.GetEsi(esi)
 	if err != nil {
 		return nil, err
 	}
+	afterEsiRead()
 	entry.DfPeSrcAddr = dfAddr
 	key := &EsiKey{Esi: esi}
-	if err := m.objs.EsiMap.Put(key, entry); err != nil {
+	if err := m.objs.EsiMap.Update(key, entry, ebpf.UpdateExist); err != nil {
 		return nil, fmt.Errorf("failed to update esi entry: %w", err)
 	}
 	return entry, nil

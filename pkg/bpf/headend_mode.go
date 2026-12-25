@@ -71,9 +71,11 @@ func HeadendBuiltinModes(mapType string) []uint32 {
 // cannot use. The dispatcher tail-calls into the map's PROG_ARRAY at the
 // entry's mode, so the mode must be one of the map's built-in programs or
 // a plugin slot, [HeadendPluginBase, HeadendProgMax). Any other mode
-// indexes an empty slot: the tail call fails, and the packet goes on
-// unencapsulated (headend_v4, headend_v6) or is dropped (headend_l2, for a
-// BD peer; a circuit whose mode is not an L2 behavior is skipped before).
+// indexes an empty slot: the tail call fails, and the packet is dropped
+// when the kernel would forward it and otherwise goes on unencapsulated
+// (headend_v4, headend_v6; in a tenant VRF it goes on), or is dropped
+// (headend_l2, for a BD peer; a circuit whose mode is not an L2 behavior is
+// skipped before).
 // Whether a plugin is registered in the slot is not checked: an entry may
 // be written before its plugin. The mode is taken as the uint32 it is on
 // the wire, so a value past the uint8 the map stores is refused instead of
@@ -122,4 +124,20 @@ func HeadendModeReadsSrc(mode uint32) bool {
 func IsSRv6NodeAddr(a netip.Addr) bool {
 	return a.Is6() && !a.Is4In6() && a.Zone() == "" && !a.IsUnspecified() &&
 		!a.IsMulticast() && !a.IsLoopback() && !a.IsLinkLocalUnicast()
+}
+
+// IsSRv6Segment reports whether a can be segment i of a headend entry's
+// list, in the order the entry stores it. Segment 0 is the outer
+// destination and must name a node (IsSRv6NodeAddr). Any later segment
+// only travels in the SRH, where RFC 9800 Section 4.2 lets an entry be
+// either an IPv6 address or a REPLACE-C-SID container in packed format.
+// A container's 128 bits can read as any address (::1, ::ffff:x:y, or ones
+// starting with ff or fe80), so such a segment needs only 16 bytes that
+// are there: an IPv4 address, :: and one with a zone (which the 16 stored
+// bytes lose) are refused.
+func IsSRv6Segment(i int, a netip.Addr) bool {
+	if i == 0 {
+		return IsSRv6NodeAddr(a)
+	}
+	return a.Is6() && a.Zone() == "" && !a.IsUnspecified()
 }

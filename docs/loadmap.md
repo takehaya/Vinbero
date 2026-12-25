@@ -55,9 +55,9 @@
 |----------------------|-------------|-------------------------------------------------------------|-----------|
 | Args.Mob.Session     | Supported   | GTP-U mobile session args in SID                            | RFC 9433 Sec.6.1 |
 | End.MAP              |             | Endpoint function with SID argument mapping                 | RFC 9433 Sec.6.2 |
-| End.M.GTP6.D         | Supported   | GTP-U/IPv6 => SRv6                                          | RFC 9433 Sec.6.3 |
+| End.M.GTP6.D         | Supported   | GTP-U/IPv6 => SRv6 (no SRH, policy bound to the SID; also GTP-U behind SL >= 1) | RFC 9433 Sec.6.3 |
 | End.M.GTP6.D.Di      | Supported   | GTP-U/IPv6 => SRv6 with DI (Drop-In)                        | RFC 9433 Sec.6.4 |
-| End.M.GTP6.E         | Supported   | SRv6 => GTP-U/IPv6                                          | RFC 9433 Sec.6.5 |
+| End.M.GTP6.E         | Supported   | SRv6 => GTP-U/IPv6 (gNB from SRH[0]; SL 0 / no SRH: from aux) | RFC 9433 Sec.6.5 |
 | End.M.GTP4.E         | Supported   | SRv6 => GTP-U/IPv4                                          | RFC 9433 Sec.6.6 |
 | End.Limit            |             | Rate limiting function                                      | RFC 9433 Sec.6.8 |
 
@@ -118,4 +118,4 @@ status.
 | SR Policy (SAFI 73)        | Supported | Color-based steering (control + data plane)              | RFC 9256 |
 | BGP MUP (SAFI 85)          | Supported | MUP route exchange (ISD/DSD/T1ST/T2ST, IPv4/IPv6) + apply: GTP4/GTP6 downlink H.Encaps + uplink F-TEID (H.M.GTP4.D_TEID / H.M.GTP6.D_TEID) | draft-mpmz-bess-mup-safi |
 | Automatic advertise        | Partial   | VRF-export driven (config-time bindings and runtime VrfBgpBind RPC): connected/static prefixes auto-advertised as VPNv4/v6, and EVPN RT2/RT3 (local bridge MAC/BUM) and RT4 (local Ethernet Segment) driven by the bridge-device and binding lifecycles. A local SR Policy with `advertise=true` is originated into SAFI 73, and local MUP routes (ISD/DSD/T1ST/T2ST) are originated into SAFI 85 via MupService CRUD | RFC 9252 / 7432 / 9256 / draft-mpmz-bess-mup-safi |
-| EVPN (RT2/3/4)             | Supported | L2VPN over BGP EVPN: RT2 MAC/IP, RT3 Inclusive Multicast, RT4 Ethernet Segment + RFC 8584 DF election / Local-Bias split-horizon (multi-homing). IRB (RT2 L3) and RT5 not yet supported | RFC 9252 / 7432 / 8584 |
+| EVPN (RT2/3/4)             | Supported | L2VPN over BGP EVPN: RT2 MAC/IP, RT3 Inclusive Multicast, RT4 Ethernet Segment + DF election (the lowest PE for the whole segment, not per VLAN as in RFC 7432 §8.5) / Local-Bias split-horizon (multi-homing). IRB (RT2 L3) and RT5 not yet supported | RFC 9252 / 7432 / 8584 |

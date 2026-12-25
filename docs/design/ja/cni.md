@@ -256,7 +256,7 @@ ip -6 route add fd00:2::/48 via 2001:db8:12::2 dev eth0
 sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 ```
 
-`bpf_fib_lookup` は forwarding が無効な interface では失敗するので、この 2 つは必須です。SRv6 は XDP が処理するので `seg6_enabled` は要りません。
+`bpf_fib_lookup` は forwarding が無効な interface では失敗するので、この 2 つは必須です。SRv6 は XDP が処理するので `seg6_enabled` は要りません。ただし、ほかのノードの prober が SID が 2 個以上の SR Policy を通して probe するノードでは要ります ([ecmp.md](ecmp.md#prober))。
 
 同じ node の pod 間の packet は kernel の forwarding を通るので、node の netfilter も通ります。cluster CIDR 以外の宛先をまとめて MASQUERADE する規則 (kindnet の kind-masq-agent など) があると、IPv4 アドレスを持たない host veth では packet が捨てられ、dmesg に `vbXXXXXXXXXXX ate my IP address` と出ます。host veth を NAT の対象から外してください。この規則も node の起動のたびに必要です。
 
@@ -387,6 +387,8 @@ bridge domain の bridge は L2 専用です。IP アドレスも gateway も持
 これらはどれも L2 の転送を壊しません。host veth の XDP は host stack より前に動き、decap の bridge への redirect は L2 送信 (bridge の ingress を通らない) で、FDB 学習も L2 だからです。bridge の filter と sysctl は bridge device の属性で、daemon の再起動では消えません (bridge を作り直すか node を再起動すると消え、次の ADD が入れ直します)。`group_fwd_mask` は port が bridge にいる間だけ残ります。この設定を入れない版の plugin で作った pod の port と、bridge が消えて vinberod が作り直したときに残っていた pod の port には、pod を作り直すまで入りません。CHECK はその pod を失敗として報告します。filter は cls_bpf と clsact qdisc を使い、priority 1、handle 1 に入ります。kernel がこれらを持たないときと、別の filter がすでに同じ場所にあるとき、ADD は失敗します。bridge の ingress のほかの tc filter は、priority が 2 以上ならこの filter が先にすべて drop するので動きません。priority 1 はこの filter 専用にしてください。同じ priority に後から足した filter は、この filter より先に動き、判定を返すとこの filter は動きません。bridge device に TCX の ingress program は付けないでください。TCX は tc filter より先に動き、判定を返すと、この filter は動きません。`br_netfilter` を有効にした node では、bridge を通る IP パケットはこの filter より前に netfilter の規則を通ります。
 
 filter を port でなく bridge に置くのは、vinberod が host veth の ingress に TCX の program を載せていて、その判定が後ろの tc filter を飛ばすからです。予約 group address 宛のフレーム (LLDP、LACP、802.1X など) は、同じ bridge domain のほかの pod にも届くようになります。別 node には、これまでも BUM として届いていました。bridge の STP を有効にしても、pod の port から来た BPDU は bridge が処理せずに転送します。bridge の上に VLAN interface を作っても、pod からのフレームは届きません。**operator は bridge に IP アドレスや gateway を付けないでください。** 付けると分離が崩れます。
+
+同じ理由で、EVPN IRB の gateway (`vinbero vrf irb-attach`) を持つ bridge domain には L2 network を置けません。IRB は bridge に anycast MAC と anycast address を付け、bridge を通る ARP、ND、経路づけする packet を node の stack で受けます。hardening は bridge の IPv6 を無効にして anycast IPv6 address を消し、ARP に答えなくし、bridge が stack に渡すものを filter で捨てるので、その node の host は gateway を失います。そこで ADD と CHECK は、`VrfShow` が VRF に IRB を返す bridge domain を、IRB を detach するか別の bridge domain を使うよう示す error で拒否します。vinberod の側も、`vinbero_cni_drop` の filter を持つ bridge への IRB の attach を拒否します。二つの確認は一つの transaction ではないので、IRB の attach と最初の pod の ADD が同時に走ると両方とも成功することがあります。そのときは pod の CHECK と vinberod の次の起動が bridge を示します。hardening は最後の pod が消えた後も bridge に残ります。IRB に使うには、bridge facet を detach して attach し直し、bridge を作り直します ([vrf.md](vrf.md#bridge-facet))。
 
 vinberod を通さず operator が `headend-l2` などで bridge domain を組む場合も、bridge を VRF device に enslave しない限り同じ露出があります。これは「VRF device に enslave されていない AC」の一例です ([vrf.md](vrf.md#local-sid-と-ac))。bridge に同じ sysctl と、ingress をすべて drop する tc filter を、各 port に同じ `group_fwd_mask` を設定してください。
 

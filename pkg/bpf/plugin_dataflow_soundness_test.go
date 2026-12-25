@@ -697,7 +697,7 @@ func randomFlowStep(r *rand.Rand, fn, funcs int, label func(int) string, steps i
 func flowKfuncs(t *testing.T) *ebpf.CollectionSpec {
 	u64 := &btf.Int{Name: "u64", Size: 8}
 	return &ebpf.CollectionSpec{Types: buildBTFSpec(t, []btf.Type{
-		&btf.Func{Name: "count_it", Type: &btf.FuncProto{Return: u64}, Linkage: btf.ExternFunc},
+		ksyms(&btf.Func{Name: "count_it", Type: &btf.FuncProto{Return: u64}, Linkage: btf.ExternFunc}),
 	})}
 }
 

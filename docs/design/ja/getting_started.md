@@ -128,12 +128,14 @@ vinbero hl2 create \
 vinbero peer create \
   --bd-id 100 \
   --src-addr fc00:1::1 \
+  --remote-src-addr fc00:3::3 \
   --segments fc00:2::1,fc00:3::3
 
 # router3 → router1 へ flood
 vinbero peer create \
   --bd-id 100 \
   --src-addr fc00:3::3 \
+  --remote-src-addr fc00:1::1 \
   --segments fc00:2::2,fc00:1::2
 ```
 

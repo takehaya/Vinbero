@@ -83,14 +83,15 @@ static __always_inline void fdb_learn_remote_mac(
         }
         // Aging metadata is best effort and is not part of the identity CAS.
         existing->last_seen = bpf_ktime_get_ns();
-    } else {
+    } else if (!fdb_learn_full(bd_id)) {
         struct fdb_entry learn_val = {
             .is_remote = 1,
             .peer_index = peer_idx,
             .bd_id = bd_id,
             .last_seen = bpf_ktime_get_ns(),
         };
-        bpf_map_update_elem(&fdb_map, &learn_key, &learn_val, BPF_NOEXIST);
+        if (bpf_map_update_elem(&fdb_map, &learn_key, &learn_val, BPF_NOEXIST) == 0)
+            fdb_learn_counted(bd_id);
     }
     DEBUG_PRINT("FDB: learned remote MAC, bd_id=%d peer_index=%d\n", bd_id, peer_idx);
 }
@@ -152,8 +153,8 @@ static __always_inline int dt2m_es_flood(struct xdp_md *ctx, __u16 bd_id, const 
 
 // Flood a frame after an FDB miss, or a remote hit on the receiving PE
 // (a routing loop or a stale entry): to tc when es leaves out some ports of
-// the BD, otherwise through the BD devmap in an xdp-mode BD, the bridge, or
-// the kernel without one.
+// the BD, otherwise through the BD devmap in an xdp-mode BD or the bridge.
+// Without either the frame is dropped.
 static __always_inline int fdb_flood_l2(
     struct xdp_md *ctx,
     __u16 bd_id,
@@ -173,8 +174,11 @@ static __always_inline int fdb_flood_l2(
         DEBUG_PRINT("FDB: flood, redirect to bridge ifindex %d\n", bridge_ifindex);
         return xdp_redirect_dev(ctx, bridge_ifindex);
     }
-    DEBUG_PRINT("FDB: flood, no bridge, passing to kernel\n");
-    return XDP_PASS;
+    // No port to flood to. XDP_PASS would hand the tenant's frame to the
+    // stack of the uplink it arrived on, as if the underlay had sent it: a
+    // broadcast ARP or a multicast NA naming the underlay next hop's address
+    // could rewrite this node's neighbour entry for it.
+    return xdp_drop_ctx(ctx, STATS_L2_NO_FLOOD_DROP);
 }
 
 // Send a frame to its local FDB port oif, unless es leaves that port out
@@ -206,13 +210,16 @@ static __always_inline int fdb_forward_local(
 // Looks up destination MAC in fdb_map and returns the appropriate XDP action.
 // es (End.DT2M only, NULL otherwise) names ports the frame must not reach.
 //
+// A group (broadcast or multicast) destination is never looked up and
+// takes the miss path.
+//
 // Returns:
 //   redirect to oif              on local FDB hit (fast path), unless es
 //                                leaves out its port (drop)
 //   handed to tc                 on FDB miss or remote hit with es
 //   devmap broadcast             on FDB miss or remote hit in an xdp-mode BD
 //   redirect to bridge_ifindex   on FDB miss or remote hit (when bridge configured)
-//   XDP_PASS                     when no bridge configured
+//   drop (L2_NO_FLOOD_DROP)      on FDB miss or remote hit with neither
 static __always_inline int fdb_forward_l2(
     struct xdp_md *ctx,
     struct ethhdr *inner_eth,
@@ -220,6 +227,10 @@ static __always_inline int fdb_forward_l2(
     __u32 bridge_ifindex,
     const struct dt2m_es *es)
 {
+    // A group destination is flooded: no FDB entry may narrow it to one
+    // port or peer.
+    if (inner_eth->h_dest[0] & 0x01)
+        return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
     struct fdb_key dk = { .bd_id = bd_id };
     __builtin_memcpy(dk.mac, inner_eth->h_dest, ETH_ALEN);
 
@@ -251,11 +262,9 @@ static __always_inline int end_dt2_srh(
 {
     if (!aux) return XDP_DROP;
 
-    // 1. SL must be 0
-    if (srh->segments_left != 0) {
-        DEBUG_PRINT("End.DT2: SL != 0, passing\n");
-        return XDP_PASS;
-    }
+    // 1. SL must be 0 (see decap_and_fib_v4)
+    if (srh->segments_left != 0)
+        return xdp_drop_ctx(ctx, STATS_SEGMENTS_LEFT_DROP);
 
     // 2. nexthdr must be IPPROTO_ETHERNET
     if (srh->nexthdr != IPPROTO_ETHERNET) {
@@ -318,9 +327,9 @@ static __always_inline int end_dt2_nosrh(
 {
     if (!aux) return XDP_DROP;
 
-    // 1. nexthdr must be IPPROTO_ETHERNET
+    // 1. nexthdr must be IPPROTO_ETHERNET (see l2_nosrh_not_a_frame).
     if (nexthdr != IPPROTO_ETHERNET)
-        return XDP_PASS;
+        return l2_nosrh_not_a_frame(ctx, l3_offset);
 
     __u16 bd_id = aux->l2.bd_id;
     __u32 bridge_ifindex = aux->l2.bridge_ifindex;

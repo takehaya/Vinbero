@@ -151,7 +151,7 @@ func TestXDPBumTCFallbackMode(t *testing.T) {
 		t.Errorf("BUM_XDP_FLOOD = %d, want 0", n)
 	}
 
-	// After decap: the bridge path (here: no bridge, so XDP_PASS).
+	// After decap: the bridge path (here: no bridge, so dropped).
 	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2M, bumTestBD)
 	installDevmap(t, h.objs.BumLocalMap)
 	enc, err := buildL2EncapsulatedPacket(
@@ -162,8 +162,11 @@ func TestXDPBumTCFallbackMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ret, _ := h.run(enc); ret != XDP_PASS {
-		t.Fatalf("after decap: action = %d, want XDP_PASS", ret)
+	if ret, _ := h.run(enc); ret != XDP_DROP {
+		t.Fatalf("after decap: action = %d, want XDP_DROP", ret)
+	}
+	if n := statCount(t, h.mapOps, "L2_NO_FLOOD_DROP"); n != 1 {
+		t.Errorf("L2_NO_FLOOD_DROP = %d, want 1", n)
 	}
 	if n := statCount(t, h.mapOps, "BUM_XDP_FALLBACK"); n != 1 {
 		t.Errorf("BUM_XDP_FALLBACK = %d, want 1", n)
@@ -270,9 +273,12 @@ func TestXDPBumFloodFromTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// No devmap: the bridge path (here: no bridge, so XDP_PASS).
-	if ret, _ := h.run(pkt); ret != XDP_PASS {
-		t.Fatalf("without a devmap: action = %d, want XDP_PASS", ret)
+	// No devmap: the bridge path (here: no bridge, so dropped).
+	if ret, _ := h.run(pkt); ret != XDP_DROP {
+		t.Fatalf("without a devmap: action = %d, want XDP_DROP", ret)
+	}
+	if n := statCount(t, h.mapOps, "L2_NO_FLOOD_DROP"); n != 1 {
+		t.Errorf("L2_NO_FLOOD_DROP = %d, want 1", n)
 	}
 	if n := statCount(t, h.mapOps, "BUM_XDP_FALLBACK"); n != 1 {
 		t.Errorf("BUM_XDP_FALLBACK = %d, want 1", n)
@@ -348,6 +354,63 @@ func TestXDPBumLearningEvents(t *testing.T) {
 		ev, ok = nextFdbEvent(t, rd)
 		if !ok || ev.Kind != FdbEventMove || ev.Oif != 1 {
 			t.Fatalf("after a move: event %+v (ok=%v), want MOVE to oif 1", ev, ok)
+		}
+	})
+
+	// A MAC flapping between two ports sends one move per frame: a CPU
+	// reports a bounded number per second, so the ring keeps room for the
+	// adds of other BDs. A move left out still moves the entry, and the
+	// reconciliation lists the MAC as local, which is all an RT2 says.
+	t.Run("a CPU that spent its move budget moves the entry without a report", func(t *testing.T) {
+		h := newXDPBumHelper(t)
+		h.bumAC(1)
+		installFloodDevmaps(t, h.objs)
+		key := buildFdbKey(bumTestBD, src)
+		must(t, "put the entry on port 9", h.objs.FdbMap.Put(key, &FdbEntry{Oif: 9, BdId: bumTestBD, LastSeen: 1}))
+		n, err := ebpf.PossibleCPU()
+		must(t, "count CPUs", err)
+		spent := make([]BpfFdbHeldBudget, n)
+		for i := range spent {
+			spent[i] = BpfFdbHeldBudget{Start: CurrentKtimeNs(), Sent: 64}
+		}
+		must(t, "spend the budget", h.objs.FdbMoveBudgetMap.Put(uint32(0), spent))
+		rd := drainFdbEvents(t, h.objs)
+
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("spent budget: got %+v, want no event", ev)
+		}
+		var got FdbEntry
+		must(t, "read the entry", h.objs.FdbMap.Lookup(key, &got))
+		if got.Oif != 1 || got.IsRemote != 0 {
+			t.Fatalf("entry %+v, want it moved to port 1", got)
+		}
+		local, err := h.mapOps.ListLocalDynamicFdb(bumTestBD)
+		must(t, "list the local MACs", err)
+		if macs := local[bumTestBD]; len(macs) != 1 || macs[0].String() != src.String() {
+			t.Fatalf("reconciliation lists %v, want %s", local, src)
+		}
+
+		// The held reports have a budget of their own.
+		other := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}
+		must(t, "a route holds another MAC", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, other),
+			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		frame := vlanFrame(t, bcast)
+		copy(frame[6:12], other)
+		h.run(frame)
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
+			t.Fatalf("held report with the move budget spent: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
+		}
+
+		// In the next interval the MAC's next move is reported.
+		for i := range spent {
+			spent[i].Start = CurrentKtimeNs() - 2_000_000_000
+		}
+		must(t, "start a new interval", h.objs.FdbMoveBudgetMap.Put(uint32(0), spent))
+		must(t, "the MAC is on port 9 again", h.objs.FdbMap.Put(key, &FdbEntry{Oif: 9, BdId: bumTestBD, LastSeen: 1}))
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventMove || ev.Oif != 1 {
+			t.Fatalf("new interval: event %+v (ok=%v), want MOVE to oif 1", ev, ok)
 		}
 	})
 

@@ -163,22 +163,6 @@ func (a *Applier) inventoryRetainedIRBNeighbors(re *retainedEVPNState) {
 	}
 }
 
-// removeEarlierRunIRBNeighbors sweeps NUD_PERMANENT | NTF_EXT_LEARNED SVI
-// neighbors left by an earlier killed or graceful-restart run when starting
-// without graceful restart. Operator manual NUD_PERMANENT entries (without
-// NTF_EXT_LEARNED) are never listed or removed.
-func (a *Applier) removeEarlierRunIRBNeighbors() {
-	if a.irbNeigh == nil {
-		return
-	}
-	for _, sviIdx := range a.activeIRBSVIIfindexes() {
-		if err := a.sweepPermanentLearnedNeighLocked(sviIdx); err != nil {
-			a.logger.Warn("remove earlier-run SVI permanent learned neighbors",
-				zap.Int("svi_ifindex", sviIdx), zap.Error(err))
-		}
-	}
-}
-
 // inventoryRetainedEVPNFDB records the FDB entries owner holds with the peer
 // index each points at. It reports false when it could not read them.
 func (a *Applier) inventoryRetainedEVPNFDB(re *retainedEVPNState, owner bpf.OwnerTag) bool {
