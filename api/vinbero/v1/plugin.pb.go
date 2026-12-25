@@ -1489,18 +1489,21 @@ type CplanePluginScope struct {
 	// IPv6 unicast prefixes it may advertise: what a plugin legitimately
 	// originates there is its own SID space.
 	Locators []string `protobuf:"bytes,1,rep,name=locators,proto3" json:"locators,omitempty"`
-	// Vrfs are the VRFs this plugin may originate VPN routes into, by name.
-	// The route distinguisher and the route targets come from the VRF's
-	// binding rather than from the plugin, so a plugin cannot name a VPN it
-	// was not given.
+	// Vrfs are the VRFs this plugin may originate VPN and RD-bearing
+	// opaque-family routes into, decapsulate its local SIDs into
+	// (decap_vrf), and install headend entries in, by name. The route
+	// distinguisher and route targets of an advertised route come from the
+	// VRF's binding rather than from the plugin, so a plugin cannot name a
+	// VPN it was not given. The global VRF needs no entry here for a headend
+	// entry.
 	Vrfs []string `protobuf:"bytes,2,rep,name=vrfs,proto3" json:"vrfs,omitempty"`
 	// HeadendPrefixes bound the trigger prefixes this plugin may install
 	// headend entries for, in CIDR form. A declared prefix must be
 	// contained in one of them.
 	//
-	// This is the one surface with no name to bind to: the headend maps are
-	// keyed on the destination prefix alone, with no VRF and no locator in
-	// the key, so the region has to be spelled out.
+	// The headend maps are keyed by VRF and destination prefix, and a prefix
+	// has no owner the way a locator or VRF does, so the region of prefixes
+	// has to be spelled out. The VRF of an entry is checked against vrfs.
 	HeadendPrefixes []string `protobuf:"bytes,3,rep,name=headend_prefixes,json=headendPrefixes,proto3" json:"headend_prefixes,omitempty"`
 	// HeadendV4Slots, HeadendV6Slots and EndpointSlots are the plugin
 	// PROG_ARRAY slots this plugin's own data-plane half occupies (16-31 for

@@ -1247,8 +1247,10 @@ type Headendv4 struct {
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
 	// unknown one is refused (no VRF is created). Responses leave it empty
-	// for the global VRF. The data plane looks up the global VRF only, so an
-	// entry of another VRF is stored, listed and removable but not used.
+	// for the global VRF. The data plane matches a packet against the
+	// entries of its VRF (its ingress access circuit's VRF, an IRB bridge's
+	// target L3 VRF, or the global VRF on a port without an AC) and does not
+	// fall back to the global VRF.
 	VrfName string `protobuf:"bytes,7,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 	// vrf_id is the VRF's id, server-assigned and set in responses. A
 	// request may leave it 0 or repeat the id vrf_name resolves to.
@@ -1888,8 +1890,10 @@ type Headendv6 struct {
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
 	// unknown one is refused (no VRF is created). Responses leave it empty
-	// for the global VRF. The data plane looks up the global VRF only, so an
-	// entry of another VRF is stored, listed and removable but not used.
+	// for the global VRF. The data plane matches a packet against the
+	// entries of its VRF (its ingress access circuit's VRF, an IRB bridge's
+	// target L3 VRF, or the global VRF on a port without an AC) and does not
+	// fall back to the global VRF.
 	VrfName string `protobuf:"bytes,7,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 	// vrf_id is the VRF's id, server-assigned and set in responses. A
 	// request may leave it 0 or repeat the id vrf_name resolves to.
