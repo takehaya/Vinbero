@@ -11,6 +11,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -938,6 +939,107 @@ func TestApplyMUP_T1ST_GTP4SourceEmbedFromT1STSource(t *testing.T) {
 			}
 			if entry.SrcAddr != tc.want {
 				t.Errorf("src = %v, want %v", netip.AddrFrom16(entry.SrcAddr), netip.AddrFrom16(tc.want))
+			}
+		})
+	}
+}
+
+// A downlink installed with the embedded source keeps the source locator's
+// address, so that it is rewritten when the embed goes away while the
+// locator is missing: a re-advertisement with another TEID and no Source
+// Address must not leave the entry of the old TEID in place.
+func TestApplyMUP_T1ST_GTP4EmbedLosesSourceWhileLocatorMissing(t *testing.T) {
+	const (
+		rd       = "65000:100"
+		uePrefix = "10.1.0.1/32"
+	)
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	bindMUPGTP4Src(t, vm, "vrf-mup", rd, "2001:cafe:0:1::/64")
+	lm := testLocatorManager(t)
+	a := NewApplier(fh, lm, vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t1st := func(teid uint32, source string) bgp.RouteEvent {
+		return bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+			Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: uePrefix, Endpoint: "172.16.0.1",
+			TEID: teid, TEIDLen: 32, QFI: 9, Source: source, SRv6SID: "fd00:2:2:b::",
+		}}
+	}
+	a.Apply(t1st(0x100, "192.0.2.7"))
+	before := fh.v4created[uePrefix]
+	if before == nil {
+		t.Fatal("downlink not installed")
+	}
+	if embed := netip.MustParseAddr("2001:cafe:0:1:c000:207::").As16(); before.SrcAddr != embed {
+		t.Fatalf("src = %v, want the embed %v", netip.AddrFrom16(before.SrcAddr), netip.AddrFrom16(embed))
+	}
+	if err := lm.Delete("LOC1", true); err != nil {
+		t.Fatalf("delete locator: %v", err)
+	}
+	a.Apply(t1st(0x200, ""))
+	after := fh.v4created[uePrefix]
+	if after == nil || after.DstAddr == before.DstAddr {
+		t.Fatal("the downlink kept the SID of the old TEID")
+	}
+	if want := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16(); after.SrcAddr != want {
+		t.Errorf("src = %v, want the locator's %v", netip.AddrFrom16(after.SrcAddr), netip.AddrFrom16(want))
+	}
+}
+
+// The same holds for a downlink installed with the embed before the source
+// locator was registered: the locator seen by a later reconcile that leaves
+// the entry as it is, or, if there never was one, the embedded source the
+// entry holds, carries the rewrite.
+func TestApplyMUP_T1ST_GTP4EmbedInstalledWithoutLocatorLosesSource(t *testing.T) {
+	const (
+		rd       = "65000:100"
+		uePrefix = "10.1.0.1/32"
+	)
+	locSrc := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16()
+	t1st := func(teid uint32, source string) bgp.RouteEvent {
+		return bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+			Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: uePrefix, Endpoint: "172.16.0.1",
+			TEID: teid, TEIDLen: 32, QFI: 9, Source: source, SRv6SID: "fd00:2:2:b::",
+		}}
+	}
+	for _, tc := range []struct {
+		name     string
+		register bool // register the locator, reconcile, then delete it
+	}{
+		{"locator seen in between", true},
+		{"locator never registered", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			vm := vrfbgp.NewManager()
+			bindMUPGTP4Src(t, vm, "vrf-mup", rd, "2001:cafe:0:1::/64")
+			lm := locator.NewManager()
+			a := NewApplier(fh, lm, vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			a.Apply(t1st(0x100, "192.0.2.7"))
+			before := fh.v4created[uePrefix]
+			if before == nil {
+				t.Fatal("downlink not installed with the embed alone")
+			}
+			want := before.SrcAddr
+			if tc.register {
+				loc, _ := testLocatorManager(t).Get("LOC1")
+				if err := lm.Add(&loc); err != nil {
+					t.Fatalf("add locator: %v", err)
+				}
+				if err := a.ReconcileTracked(); err != nil {
+					t.Fatalf("ReconcileTracked: %v", err)
+				}
+				if err := lm.Delete("LOC1", true); err != nil {
+					t.Fatalf("delete locator: %v", err)
+				}
+				want = locSrc
+			}
+			a.Apply(t1st(0x200, ""))
+			after := fh.v4created[uePrefix]
+			if after == nil || after.DstAddr == before.DstAddr {
+				t.Fatal("the downlink kept the SID of the old TEID")
+			}
+			if after.SrcAddr != want {
+				t.Errorf("src = %v, want %v", netip.AddrFrom16(after.SrcAddr), netip.AddrFrom16(want))
 			}
 		})
 	}

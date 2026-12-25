@@ -163,9 +163,10 @@ type mupSessionState struct {
 	headendVRF  uint32
 	deferLogged bool
 	// locatorSrc is the source-locator address the session was last written
-	// with (zero if never). While the locator is missing a changed SID is
-	// written with it. It differs from installedSrc when the GTP4 embed
-	// supplied the source.
+	// with, or for a downlink written with the GTP4 embed the one last seen
+	// (zero if never). While the locator is missing a changed SID is written
+	// with it, or with installedSrc when it is zero. It differs from
+	// installedSrc when the GTP4 embed supplied the source.
 	locatorSrc [16]byte
 	// awaitingSource records that the session could not be written for lack
 	// of the source locator and that this was logged, so the reconciles that
@@ -655,6 +656,11 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 		if src, ok = a.mupEncapSource(st, "ue_prefix", r.Prefix); !ok {
 			return true
 		}
+	} else if loc, err := a.encapSource(); err == nil {
+		// Should the embed go away (a re-advertisement without the Source
+		// Address, a withdrawn T2ST anchor) while the source locator is
+		// missing, the downlink is rewritten with this (mupEncapSource).
+		st.locatorSrc = loc
 	}
 	if st.installedSID == composed && st.installedSrc == src && st.headendVRF == vrfID {
 		return true // already programmed with this SID and source, in this VRF
@@ -937,8 +943,14 @@ func (a *Applier) retryMUPT1STStale() int {
 func (a *Applier) mupEncapSource(st *mupSessionState, key, value string) ([16]byte, bool) {
 	src, err := a.encapSource()
 	if err != nil {
+		// An entry already written changes with a source it can carry: the
+		// locator's it was written with or saw last, else the one it holds
+		// (a downlink that only ever had the GTP4 embed).
 		if st.installedSID != "" && st.locatorSrc != ([16]byte{}) {
 			return st.locatorSrc, true
+		}
+		if st.installedSID != "" && st.installedSrc != ([16]byte{}) {
+			return st.installedSrc, true
 		}
 		if st.installedSID == "" && !st.awaitingSource {
 			st.awaitingSource = true
