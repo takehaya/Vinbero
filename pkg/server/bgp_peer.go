@@ -176,7 +176,15 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 	if err := s.requireMgr(); err != nil {
 		return nil, err
 	}
-	pc, err := peerConfigFromProto(req.Msg.GetPeer())
+	in := req.Msg.GetPeer()
+	if paths := req.Msg.GetUpdateMask().GetPaths(); len(paths) > 0 {
+		merged, err := s.maskedPeerUpdateLocked(in, paths)
+		if err != nil {
+			return nil, err
+		}
+		in = merged
+	}
+	pc, err := peerConfigFromProto(in)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}

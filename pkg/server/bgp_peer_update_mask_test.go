@@ -1,0 +1,213 @@
+package server
+
+import (
+	"context"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/auth"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
+	"github.com/takehaya/vinbero/pkg/netresource"
+)
+
+func newMaskTestServer(t *testing.T) (*BgpPeerServer, *netresource.ResourceManager) {
+	t.Helper()
+	ctx := context.Background()
+	sess := gobgp.NewSession(zap.NewNop())
+	if err := sess.Start(ctx, bgp.GlobalConfig{LocalASN: 65001, RouterID: "192.0.2.1", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Stop(ctx) })
+	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	srv := NewBgpPeerServer(sess, resMgr, zap.NewNop())
+	srv.SeedBootState(nil, nil, nil, nil)
+	return srv, resMgr
+}
+
+func maskedUpdate(peer *v1.BgpPeerConfig, paths ...string) *connect.Request[v1.PeerUpdateRequest] {
+	return connect.NewRequest(&v1.PeerUpdateRequest{Peer: peer, UpdateMask: &fieldmaskpb.FieldMask{Paths: paths}})
+}
+
+// A masked update changes only the fields it names: families, multihop, BFD,
+// auth and admin-down of the stored peer survive a description change, in
+// GoBGP and in the persisted runtime state.
+func TestPeerUpdateMaskKeepsUnnamedFields(t *testing.T) {
+	ctx := context.Background()
+	srv, resMgr := newMaskTestServer(t)
+	keyRef := "file:" + writeTestKeyFile(t, t.TempDir(), "md5.key", "secret", 0o600)
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		Neighbor: "198.51.100.2", PeerAsn: 65020, Description: "initial",
+		Families: []string{"vpnv4", "vpnv6", "evpn"}, EbgpMultihop: 2, AdminDown: true,
+		HoldTimeSec: 30, KeepaliveSec: 10,
+		Auth: &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5, Md5PasswordRef: keyRef},
+		Bfd:  &v1.BgpPeerBfdConfig{Enabled: true, MinTxMs: 100, MinRxMs: 100, Multiplier: 3},
+	}})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+	before := clonePeerConfig(srv.runtimePeers["198.51.100.2"])
+
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "198.51.100.2", Description: "spine-1-v2"}, "description")); err != nil {
+		t.Fatalf("PeerUpdate: %v", err)
+	}
+
+	want := before
+	want.Description = "spine-1-v2"
+	got := srv.runtimePeers["198.51.100.2"]
+	if !peerConfigsEqual(got, want) {
+		t.Fatalf("stored peer after a description update:\n got %+v\nwant %+v", got, want)
+	}
+	persisted := resMgr.RuntimeBgpPeers()
+	if len(persisted) != 1 || !slices.Equal(persisted[0].Families, []string{"vpnv4", "vpnv6", "evpn"}) ||
+		persisted[0].EbgpMultihop != 2 || !persisted[0].AdminDown || persisted[0].Description != "spine-1-v2" {
+		t.Fatalf("persisted peer = %+v", persisted)
+	}
+	st, err := srv.PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: "198.51.100.2"}))
+	if err != nil {
+		t.Fatalf("PeerGet: %v", err)
+	}
+	p := st.Msg.GetPeer()
+	if len(p.GetFamilies()) != 3 || p.GetEbgpMultihop() != 2 || !p.GetBfd().GetEnabled() || !p.GetAdminDown() ||
+		p.GetAuth().GetMode() != v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5 || p.GetAuth().GetAuthRef() != keyRef {
+		t.Fatalf("live peer after a description update = %+v", p)
+	}
+
+	// A nested path changes one BFD setting and keeps the others.
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "198.51.100.2", Bfd: &v1.BgpPeerBfdConfig{MinTxMs: 300},
+	}, "bfd.min_tx_ms")); err != nil {
+		t.Fatalf("PeerUpdate bfd.min_tx_ms: %v", err)
+	}
+	if b := srv.runtimePeers["198.51.100.2"].Bfd; b == nil || *b != (bgp.BfdPeerConfig{Enabled: true, MinTxMs: 300, MinRxMs: 100, Multiplier: 3}) {
+		t.Fatalf("bfd after bfd.min_tx_ms = %+v", b)
+	}
+
+	// A named field the request leaves unset is cleared.
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "198.51.100.2"}, "auth", "bfd.enabled")); err != nil {
+		t.Fatalf("PeerUpdate clear auth and bfd: %v", err)
+	}
+	after := srv.runtimePeers["198.51.100.2"]
+	if after.Auth.Mode.Normalized() != auth.AuthModeNone || !after.Auth.MD5PasswordRef.IsEmpty() || after.Bfd != nil || after.EbgpMultihop != 2 {
+		t.Fatalf("peer after clearing auth and bfd = %+v", after)
+	}
+}
+
+// A masked update of a peer group member leaves the fields the group fills in
+// unset, so the member keeps following the group.
+func TestPeerUpdateMaskKeepsPeerGroupInheritance(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := newMaskTestServer(t)
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: &v1.BgpPeerGroupConfig{
+		Name: "spines", PeerAsn: 65030, Families: []string{"vpnv6", "evpn"}, HoldTimeSec: 9, KeepaliveSec: 3,
+	}})); err != nil {
+		t.Fatalf("PeerGroupPut: %v", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		Neighbor: "2001:db8::3", PeerGroup: "spines",
+	}})); err != nil {
+		t.Fatalf("PeerAdd member: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "2001:db8::3", Description: "member"}, "description")); err != nil {
+		t.Fatalf("PeerUpdate member: %v", err)
+	}
+	got := srv.runtimePeers["2001:db8::3"]
+	if got.PeerGroup != "spines" || got.PeerASN != 0 || len(got.Families) != 0 ||
+		got.HoldTimeSec != 0 || got.KeepaliveSec != 0 || got.ConnectRetrySec != 0 || got.Description != "member" {
+		t.Fatalf("member after a description update = %+v, want group fields still unset", got)
+	}
+}
+
+// A peer that moves into a group through a masked update takes the families
+// and timers it does not name from the group, as a peer added to the group
+// does; one that only restates its group keeps its own.
+func TestPeerUpdateMaskJoiningAGroupInherits(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := newMaskTestServer(t)
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: &v1.BgpPeerGroupConfig{
+		Name: "spines", PeerAsn: 65030, Families: []string{"vpnv6", "evpn"}, HoldTimeSec: 9, KeepaliveSec: 3,
+	}})); err != nil {
+		t.Fatalf("PeerGroupPut: %v", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		Neighbor: "2001:db8::3", PeerAsn: 65030,
+	}})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "2001:db8::3", PeerGroup: "spines", ConnectRetrySec: 7,
+	}, "peer_group", "connect_retry_sec")); err != nil {
+		t.Fatalf("PeerUpdate join: %v", err)
+	}
+	got := srv.runtimePeers["2001:db8::3"]
+	if got.PeerGroup != "spines" || len(got.Families) != 0 || got.HoldTimeSec != 0 || got.KeepaliveSec != 0 ||
+		got.ConnectRetrySec != 7 || got.PeerASN != 65030 {
+		t.Fatalf("peer after joining spines = %+v, want families and hold/keepalive unset, connect-retry 7, asn kept", got)
+	}
+	st, err := srv.PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: "2001:db8::3"}))
+	if err != nil {
+		t.Fatalf("PeerGet: %v", err)
+	}
+	if p := st.Msg.GetPeer(); !slices.Equal(p.GetFamilies(), []string{"vpnv6", "evpn"}) || p.GetHoldTimeSec() != 9 {
+		t.Fatalf("live peer after joining spines: families %v hold %d, want the group's", p.GetFamilies(), p.GetHoldTimeSec())
+	}
+
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "2001:db8::3", Families: []string{"evpn"},
+	}, "families")); err != nil {
+		t.Fatalf("PeerUpdate families: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "2001:db8::3", PeerGroup: "spines", Description: "same group",
+	}, "peer_group", "description")); err != nil {
+		t.Fatalf("PeerUpdate same group: %v", err)
+	}
+	if got := srv.runtimePeers["2001:db8::3"]; !slices.Equal(got.Families, []bgp.Family{bgp.FamilyEVPN}) || got.ConnectRetrySec != 7 {
+		t.Fatalf("member after restating its group = %+v, want its own families and connect-retry kept", got)
+	}
+}
+
+func TestPeerUpdateMaskRejectsBadPaths(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := newMaskTestServer(t)
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		Neighbor: "198.51.100.4", PeerAsn: 65040,
+	}})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+	before := clonePeerConfig(srv.runtimePeers["198.51.100.4"])
+	for _, tc := range []struct {
+		name  string
+		peer  *v1.BgpPeerConfig
+		paths []string
+		code  connect.Code
+	}{
+		{"identity", &v1.BgpPeerConfig{Neighbor: "198.51.100.4"}, []string{"neighbor_interface"}, connect.CodeInvalidArgument},
+		{"unknown field", &v1.BgpPeerConfig{Neighbor: "198.51.100.4"}, []string{"bogus"}, connect.CodeInvalidArgument},
+		{"path through a scalar", &v1.BgpPeerConfig{Neighbor: "198.51.100.4"}, []string{"description.x"}, connect.CodeInvalidArgument},
+		{"bfd setting without bfd", &v1.BgpPeerConfig{Neighbor: "198.51.100.4", Bfd: &v1.BgpPeerBfdConfig{MinTxMs: 300}}, []string{"bfd.min_tx_ms"}, connect.CodeInvalidArgument},
+		{"no identity", &v1.BgpPeerConfig{Description: "x"}, []string{"description"}, connect.CodeInvalidArgument},
+		{"unknown peer", &v1.BgpPeerConfig{Neighbor: "198.51.100.5"}, []string{"description"}, connect.CodeNotFound},
+	} {
+		if _, err := srv.PeerUpdate(ctx, maskedUpdate(tc.peer, tc.paths...)); connect.CodeOf(err) != tc.code {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.code)
+		}
+	}
+	got := srv.runtimePeers["198.51.100.4"]
+	if !peerConfigsEqual(got, before) {
+		t.Fatalf("rejected updates changed the peer: %+v, was %+v", got, before)
+	}
+}
+
+func peerConfigsEqual(a, b bgp.PeerConfig) bool {
+	return reflect.DeepEqual(a, b)
+}

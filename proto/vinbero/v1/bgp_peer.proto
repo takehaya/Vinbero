@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package vinbero.v1;
 
+import "google/protobuf/field_mask.proto";
+
 option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
 // BgpPeerService manages BGP neighbors, TCP-AO keychains, and BFD status on
@@ -174,8 +176,21 @@ message PeerAddResponse {
 }
 
 message PeerUpdateRequest {
+  // peer names the runtime peer by neighbor or neighbor_interface. Without
+  // update_mask it is the peer's whole new configuration.
   BgpPeerConfig peer = 1;
   bool do_soft_reset_in = 2;
+  // update_mask, when it has paths, makes the update a change of the stored
+  // peer: only the fields it names (paths of BgpPeerConfig such as
+  // "description", "families", "auth" or "bfd.min_tx_ms") are taken from
+  // peer, a named field left at its zero value clears it, and every other
+  // field keeps its stored value, including the ones a peer group fills in.
+  // When the update moves the peer into another peer group, the families and
+  // timers it does not name are cleared, so that they come from the new group
+  // as for a peer added to it. neighbor and neighbor_interface cannot be
+  // named, and a bfd setting other than bfd.enabled needs the peer's own BFD
+  // on.
+  google.protobuf.FieldMask update_mask = 3;
 }
 
 message PeerUpdateResponse {
