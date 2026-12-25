@@ -42,6 +42,9 @@ type Vinbero struct {
 	stopWatch   func()        // stops WatchDevices; guarded by devMu
 	// stopRedirectWatch stops WatchRedirectTargets; guarded by devMu.
 	stopRedirectWatch func()
+	// renameACs renames the runtime ACs of the devices whose renames
+	// vinberod follows (SetACRenamer); nil renames none. Guarded by devMu.
+	renameACs acRenamer
 	// bumDev is the device the tc BUM copies are cloned into; nil without
 	// one (bum_copy_dev.go). Guarded by devMu.
 	bumDev *bumCopyDev

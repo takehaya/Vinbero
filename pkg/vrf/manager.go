@@ -1844,7 +1844,8 @@ func (m *Manager) warnRenamed(key runtimeACKey, ifindex uint32) {
 		return
 	}
 	m.logger.Warn("AC's interface has another name now (renamed, or this cannot be checked); the port stays in the VRF until "+
-		"the interface is deleted or the AC is removed (vinbero vrf ac-remove), after which it can be added under the new name",
+		"the interface is deleted or the AC is removed (vinbero vrf ac-remove), after which it can be added under the new name. "+
+		"After a restart before that, this AC no longer holds the port: it names the old name",
 		zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN),
 		zap.Uint32("ifindex", ifindex))
 }

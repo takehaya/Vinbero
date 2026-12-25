@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 )
@@ -27,16 +28,18 @@ type nameLookup interface {
 
 // deviceFollow is one pass that follows renames with look, and what the
 // pass changes in the state file: the runtime devices renamed (old name to
-// new), and the attachments forgotten because their interface is gone and
-// another took their name.
+// new), every device renamed, whose runtime ACs follow, and the
+// attachments forgotten because their interface is gone and another took
+// their name.
 type deviceFollow struct {
-	look    nameLookup
-	renames map[string]string
-	gone    []*deviceAttachment
+	look      nameLookup
+	renames   map[string]string
+	acRenames map[string]vrf.InterfaceRename
+	gone      []*deviceAttachment
 }
 
 func newDeviceFollow(look nameLookup) *deviceFollow {
-	return &deviceFollow{look: look, renames: map[string]string{}}
+	return &deviceFollow{look: look, renames: map[string]string{}, acRenames: map[string]vrf.InterfaceRename{}}
 }
 
 // watchLookup is the device watch's nameLookup: it asks with the watch's
@@ -114,6 +117,7 @@ func (v *Vinbero) followLocked(a *deviceAttachment, f *deviceFollow) (bool, erro
 	a.Name = cur
 	v.attached[cur] = a
 	v.noteFormerNameLocked(a, old)
+	f.acRenames[old] = vrf.InterfaceRename{Name: cur, Ifindex: uint32(a.Ifindex)}
 	if a.Config {
 		v.logger.Warn("A device of internal.devices was renamed; it stays attached under its new name, "+
 			"and the next start does not find it until internal.devices names it so",
@@ -173,20 +177,42 @@ func (v *Vinbero) vacateForLocked(name string, f *deviceFollow) error {
 	return nil
 }
 
-// saveFollowLocked writes what f changed to the state file: the forgotten
-// records go first, so a rename to a forgotten name keeps its own. Caller
-// holds v.devMu and calls saved after letting go of it.
+// acRenamer renames the runtime ACs of renamed interfaces (old name to the
+// new name and the ifindex), records the change and returns the wait for
+// its write.
+type acRenamer = func(renames map[string]vrf.InterfaceRename) func() error
+
+// SetACRenamer sets what renames the runtime ACs that name a device whose
+// rename vinberod follows (vrf.Manager.RenameRuntimeACsLater), one of
+// internal.devices too: once the config names it so, the next start finds
+// its ACs under the new name. fn records the change before it returns and
+// returns the wait for the write.
+func (v *Vinbero) SetACRenamer(fn acRenamer) {
+	v.devMu.Lock()
+	defer v.devMu.Unlock()
+	v.renameACs = fn
+}
+
+// saveFollowLocked writes what f changed to the state file: the ACs of the
+// renamed devices go first, so a write that holds a device's new name holds
+// its ACs' too, and a stop in between never leaves a port the next start
+// attaches without the AC that keeps it in its VRF. The forgotten records
+// go before the renamed ones, so a rename to a forgotten name keeps its
+// own. Caller holds v.devMu and calls saved after letting go of it.
 func (v *Vinbero) saveFollowLocked(f *deviceFollow) (saved func()) {
-	if v.resMgr == nil || len(f.renames) == 0 && len(f.gone) == 0 {
-		return func() {}
+	var waits []func() error
+	if v.renameACs != nil && len(f.acRenames) > 0 {
+		waits = append(waits, v.renameACs(f.acRenames))
 	}
-	var gone []string
-	for _, b := range f.gone {
-		if !b.Config {
-			gone = append(gone, b.Name)
+	if v.resMgr != nil && (len(f.renames) > 0 || len(f.gone) > 0) {
+		var gone []string
+		for _, b := range f.gone {
+			if !b.Config {
+				gone = append(gone, b.Name)
+			}
 		}
+		waits = append(waits, v.resMgr.RemoveDevicesLater(gone...), v.resMgr.RenameDevicesLater(f.renames))
 	}
-	waits := []func() error{v.resMgr.RemoveDevicesLater(gone...), v.resMgr.RenameDevicesLater(f.renames)}
 	return func() {
 		for _, wait := range waits {
 			if err := wait(); err != nil {

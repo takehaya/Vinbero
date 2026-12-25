@@ -136,6 +136,9 @@ func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
 }
 
 func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *vrfbgp.Manager) error {
+	// A runtime AC follows the rename of its attached interface, so the
+	// next start finds its port in its VRF.
+	vin.SetACRenamer(vrfBgpMgr.VRF().RenameRuntimeACsLater)
 	// Forget runtime attachments whose interface is deleted.
 	if err := vin.WatchDevices(); err != nil {
 		return fmt.Errorf("watch devices: %w", err)
