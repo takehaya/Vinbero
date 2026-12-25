@@ -54,7 +54,7 @@ vinbero stats slot reset
 | カウンタ | 原因 | 確認・対処 |
 |---|---|---|
 | `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend および End.AS / End.AD 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
-| `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した | `ip -6 neigh show` でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
+| `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した。End.M.GTP4.E / End.M.GTP6.E では、gNB への経路はあるが隣接 (ARP / NDP) が未解決のため、lookup の答えを付けて TC へ引き継いだ。TC はそれを `bpf_redirect_neigh` で送る (`DECAP_TC_NEIGH` に計上される) | `ip -6 neigh show` (IPv4 の gNB では `ip neigh show`) でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
 | `ECMP_DEAD_DROP` | 自身の segment を持たず ECMP グループだけを参照するエントリで、グループを解決できなかった (`ecmp_group_map` にグループが無いか、path の slot が無い。生存パスが 0 本のときは drop せず全パスへ fail open する) | `vinbero prober status` と BGP 経路の受信状態を確認する |
 
 ### Decap / Adjacency / 機能別ドロップ
@@ -66,7 +66,7 @@ vinbero stats slot reset
 | `DECAP_KERNEL` | decap 後のパケットをカーネルへ渡した (同一ポートまたは TC 経由の `NO_NEIGH`) | 一時的な ARP/NDP 解決で増える。継続する場合は隣接到達性を確認する |
 | `DECAP_NOT_HANDED` | VRF table での decap 後 lookup が転送不可 (`NOT_FWDED` 等) またはエラーで破棄した | VRF デバイスの `forwarding` sysctl と経路種別を確認する |
 | `DECAP_META_FAIL` | VRF 内の `NO_NEIGH` で XDP metadata 領域を確保できず破棄した | NIC ドライバの XDP headroom / metadata 対応状況を確認する |
-| `DECAP_TC_NEIGH` | TC へ引き継いだ decap パケットを `bpf_redirect_neigh` で送信した | 正常な隣接解決フォールバック |
+| `DECAP_TC_NEIGH` | TC へ引き継いだ decap パケット、または End.M.GTP4.E / End.M.GTP6.E の GTP-U パケットを `bpf_redirect_neigh` で送信した | 正常な隣接解決フォールバック |
 | `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DT2・End.DX2V) で未対応の内側プロトコル (`nexthdr`) を受信した | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
 | `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ | 一時的な NDP 解決で増える |
 | `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した | SID に設定した `nexthop` への経路と NIC の metadata 対応を確認する |

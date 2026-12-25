@@ -14,6 +14,67 @@
 #include "core/srv6_gtp.h"
 #include "endpoint/srv6_decaps.h"
 #include "core/srv6_fib.h"
+#include "core/decap_meta.h"
+#include "core/xdp_redirect.h"
+
+// ========== Sending what End.M.GTP4.E / End.M.GTP6.E build ==========
+//
+// Both behaviors replace the outer headers of the frame they received with
+// a new IP, UDP and GTP-U header towards the gNB, behind an Ethernet header
+// that keeps the received frame's addresses (gtp_e_save_macs). The lookup p
+// of the new outer header, on the ingress device, decides where it goes:
+//   - SUCCESS: the lookup's addresses are written and the frame redirected.
+//   - BLACKHOLE, UNREACHABLE, PROHIBIT: dropped.
+//   - NO_NEIGH: XDP cannot solicit the gNB or the gateway towards it, and
+//     the kernel's forwarding would drop an IPv4 packet whose source is an
+//     address of this node as a martian. So the lookup's answer goes to tc
+//     (core/decap_meta.h), whose bpf_redirect_neigh resolves the neighbour
+//     and sends the packet.
+//   - anything else (no route, a local destination, forwarding off): the
+//     kernel gets the frame, addressed to this node as it arrived, and
+//     handles it as a packet it received.
+
+// Copy the MAC addresses of the received frame, before any adjust_head.
+// Returns 0, or -1 when the frame is shorter.
+static __always_inline int gtp_e_save_macs(struct xdp_md *ctx, __u8 macs[2 * ETH_ALEN])
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    // The caller's check of the IPv6 header behind the Ethernet header
+    // tells the compiler this one holds, but not the verifier, which knows
+    // that header by another pointer: keep the check.
+    asm volatile("" : "+r"(data));
+    if (data + 2 * ETH_ALEN > data_end)
+        return -1;
+    __builtin_memcpy(macs, data, 2 * ETH_ALEN);
+    return 0;
+}
+
+static __always_inline int gtp_e_fib_action(
+    struct xdp_md *ctx,
+    struct ethhdr *eth,
+    int ret,
+    const struct bpf_fib_lookup *p)
+{
+    __u64 len = ctx->data_end - ctx->data;
+    switch (ret) {
+    case BPF_FIB_LKUP_RET_SUCCESS:
+        __builtin_memcpy(eth->h_dest, p->dmac, ETH_ALEN);
+        __builtin_memcpy(eth->h_source, p->smac, ETH_ALEN);
+        return xdp_redirect_dev(ctx, p->ifindex);
+    case BPF_FIB_LKUP_RET_BLACKHOLE:
+    case BPF_FIB_LKUP_RET_UNREACHABLE:
+    case BPF_FIB_LKUP_RET_PROHIBIT:
+        return XDP_DROP;
+    case BPF_FIB_LKUP_RET_NO_NEIGH:
+        if (!xdp_write_decap_meta(ctx, p, DECAP_META_KIND_DECAP, 0))
+            return xdp_drop_stat(STATS_GTP_DROP, len);
+        STATS_INC(STATS_ENCAP_NO_NEIGH_PASS, len);
+        return XDP_PASS;
+    default:
+        return XDP_PASS;
+    }
+}
 
 // ========== End.M.GTP4.E: SRv6 → GTP-U/IPv4 (RFC 9433) ==========
 //
@@ -117,12 +178,14 @@ static __always_inline int gtp4e_parse_args(
 }
 
 // Build the outer GTP-U/IPv4 encap on top of the already-decapsulated packet
-// ([Eth][Inner IP]) and FIB-redirect to the GTP4 destination. The caller must
-// have just finished the outer-IPv6 (+optional SRH) strip; this helper takes
+// ([Eth][Inner IP]) and send it to the GTP4 destination (gtp_e_fib_action),
+// behind rx_macs, the received frame's addresses. The caller must have
+// just finished the outer-IPv6 (+optional SRH) strip; this helper takes
 // over from re-deriving data pointers through XDP_REDIRECT.
 static __always_inline int gtp4e_build_and_redirect(
     struct xdp_md *ctx,
-    const struct gtp4e_args *args)
+    const struct gtp4e_args *args,
+    const __u8 *rx_macs)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -150,7 +213,8 @@ static __always_inline int gtp4e_build_and_redirect(
     struct udphdr *udph = (struct udphdr *)((void *)outer_iph + sizeof(struct iphdr));
     void *gtpu_start = (void *)(udph + 1);
 
-    // Ethernet: only protocol matters here; FIB redirect rewrites MACs.
+    // The received frame's addresses until the lookup gives the next hop's.
+    __builtin_memcpy(new_eth, rx_macs, 2 * ETH_ALEN);
     new_eth->h_proto = bpf_htons(ETH_P_IP);
 
     // IPv4 header (no options).
@@ -187,7 +251,9 @@ static __always_inline int gtp4e_build_and_redirect(
     if (gtpu_build_headers(gtpu_start, data_end, args->teid, args->qfi, args->rqi, inner_len) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    return srv6_fib_redirect_v4(ctx, outer_iph, new_eth, ctx->ingress_ifindex);
+    struct bpf_fib_lookup p = {};
+    int ret = srv6_fib_lookup_v4_params(ctx, &p, outer_iph, ctx->ingress_ifindex);
+    return gtp_e_fib_action(ctx, new_eth, ret, &p);
 }
 
 // SRH-present (RFC 9433 §6.2 nominal) variant.
@@ -208,6 +274,9 @@ static __always_inline int process_end_m_gtp4_e(
     struct gtp4e_args args;
     if (gtp4e_parse_args(ctx, ip6h, aux, &args) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    __u8 rx_macs[2 * ETH_ALEN];
+    if (gtp_e_save_macs(ctx, rx_macs) != 0)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Accept either IPIP or IPv6 inner.
     __u8 inner_nexthdr = srh->nexthdr;
@@ -218,7 +287,7 @@ static __always_inline int process_end_m_gtp4_e(
     if (srv6_decap(ctx, srh, inner_nexthdr, l3_offset) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    return gtp4e_build_and_redirect(ctx, &args);
+    return gtp4e_build_and_redirect(ctx, &args, rx_macs);
 }
 
 // Reduced-encap variant: outer IPv6 with no SRH (RFC 8986 §4.1.1 single-SID
@@ -231,9 +300,8 @@ static __always_inline int process_end_m_gtp4_e(
 // [Eth][Inner IP] for gtp4e_build_and_redirect(): (1) drop outer L2 + IPv6
 // (l3_offset + sizeof(ipv6hdr)), then (2) re-expand ETH_HLEN so an Ethernet
 // frame fits in front of the inner IP. The new Ethernet header is left
-// uninitialized -- gtp4e_build_and_redirect() rewrites h_proto and bpf_redirect
-// (via the FIB lookup) populates the MACs, so saving / restoring the original
-// eth (as srv6_decap_nosrh does) is unnecessary.
+// uninitialized: gtp4e_build_and_redirect() writes the whole header in front
+// of the outer IPv4, with the received frame's addresses saved here.
 static __always_inline int process_end_m_gtp4_e_nosrh(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -250,6 +318,9 @@ static __always_inline int process_end_m_gtp4_e_nosrh(
     struct gtp4e_args args;
     if (gtp4e_parse_args(ctx, ip6h, aux, &args) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    __u8 rx_macs[2 * ETH_ALEN];
+    if (gtp_e_save_macs(ctx, rx_macs) != 0)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     // Two-step strip so the head ends at [Eth][Inner IP], matching what
     // gtp4e_build_and_redirect() expects (eth = data).
@@ -259,7 +330,7 @@ static __always_inline int process_end_m_gtp4_e_nosrh(
     if (bpf_xdp_adjust_head(ctx, -(int)ETH_HLEN))
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    return gtp4e_build_and_redirect(ctx, &args);
+    return gtp4e_build_and_redirect(ctx, &args, rx_macs);
 }
 
 #endif // SRV6_GTP_ENCAP_H

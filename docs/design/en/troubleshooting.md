@@ -54,7 +54,7 @@ If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters belo
 | Counter | Cause | What to check or do |
 |---|---|---|
 | `ENCAP_FIB_DROP` | `bpf_fib_lookup` for the headend's outer IPv6 returned `blackhole` / `unreachable` / `prohibit` (for the L2 headend and the End.AS / End.AD return path, an unresolved neighbour counts here too) | Check the underlay route with `ip -6 route get <SID>` |
-| `ENCAP_NO_NEIGH_PASS` | For an L3 headend or the End.AM return path, the outer IPv6 route exists but the neighbour (NDP) is unresolved, so the packet went to the kernel with `XDP_PASS` to trigger NDP resolution | Check the next hop state with `ip -6 neigh show`. If the counter keeps rising, check L2 reachability |
+| `ENCAP_NO_NEIGH_PASS` | For an L3 headend or the End.AM return path, the outer IPv6 route exists but the neighbour (NDP) is unresolved, so the packet went to the kernel with `XDP_PASS` to trigger NDP resolution. Also End.M.GTP4.E / End.M.GTP6.E whose route to the gNB exists but whose neighbour (ARP / NDP) is unresolved: the packet went to TC with the lookup's answer, which sends it with `bpf_redirect_neigh` (counted in `DECAP_TC_NEIGH`) | Check the next hop state with `ip -6 neigh show` (`ip neigh show` for an IPv4 gNB). If the counter keeps rising, check L2 reachability |
 | `ECMP_DEAD_DROP` | An entry that refers only to an ECMP group, with no segments of its own, could not resolve the group (the group is not in `ecmp_group_map`, or its path slot is missing; with no live paths the group fails open across all paths instead of dropping) | Check `vinbero prober status` and whether the BGP routes are being received |
 
 ### Decap / adjacency / per-feature drops
@@ -66,7 +66,7 @@ If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters belo
 | `DECAP_KERNEL` | The packet was passed to the kernel after decap (same port, or `NO_NEIGH` via TC) | Rises briefly during ARP/NDP resolution. If it keeps rising, check neighbour reachability |
 | `DECAP_NOT_HANDED` | The lookup in the VRF table after decap could not forward (`NOT_FWDED` and so on) or returned an error, and the packet was discarded | Check the `forwarding` sysctl of the VRF device and the route type |
 | `DECAP_META_FAIL` | On `NO_NEIGH` inside a VRF, the XDP metadata area could not be reserved and the packet was discarded | Check whether the NIC driver supports XDP headroom / metadata |
-| `DECAP_TC_NEIGH` | A decapsulated packet handed to TC was sent with `bpf_redirect_neigh` | Normal fallback for neighbour resolution |
+| `DECAP_TC_NEIGH` | A decapsulated packet handed to TC, or the GTP-U packet of End.M.GTP4.E / End.M.GTP6.E, was sent with `bpf_redirect_neigh` | Normal fallback for neighbour resolution |
 | `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2, End.DT2, End.DX2V) received an unsupported inner protocol (`nexthdr`) | Check that the encap mode of the sending headend matches the receiver's SID action |
 | `ADJ_HANDED` / `ADJ_TC_NEIGH` | For uA / End.X(REP) / End.X USD, an unresolved adjacency neighbour was handed to `bpf_redirect_neigh` in TC | Rises briefly during NDP resolution |
 | `ADJ_DROP` / `ADJ_META_FAIL` | The route to the configured adjacency could not be resolved, or the XDP metadata could not be reserved, and the packet was discarded | Check the route to the `nexthop` set on the SID and the NIC's metadata support |
