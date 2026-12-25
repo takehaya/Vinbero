@@ -9,6 +9,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"google.golang.org/protobuf/proto"
 )
 
 // LocatorServer is the Connect RPC handler for LocatorService. It is a
@@ -146,7 +147,7 @@ func protoToLocator(in *v1.Locator) (locator.Locator, error) {
 			return locator.Locator{}, fmt.Errorf("%s=%d exceeds uint8 range", f.name, f.v)
 		}
 	}
-	return locator.Locator{
+	loc := locator.Locator{
 		Name:              in.GetName(),
 		Prefix:            prefix,
 		BlockLen:          uint8(in.GetBlockLen()),
@@ -156,7 +157,14 @@ func protoToLocator(in *v1.Locator) (locator.Locator, error) {
 		Behavior:          protoToBehavior(in.GetBehavior()),
 		FunctionAutoStart: in.GetFunctionAutoStart(),
 		FunctionAutoEnd:   in.GetFunctionAutoEnd(),
-	}, nil
+	}
+	// A request that sets neither bound gets the default of the behavior;
+	// one that sets either keeps what it set, an unset one being 0, so an
+	// explicit 0 and 0 still means no automatic allocation.
+	if in.FunctionAutoStart == nil && in.FunctionAutoEnd == nil {
+		loc.FunctionAutoStart, loc.FunctionAutoEnd = locator.DefaultFunctionAutoRange(loc.Behavior, loc.FunctionLen)
+	}
+	return loc, nil
 }
 
 func locatorToProto(loc *locator.Locator) *v1.Locator {
@@ -168,8 +176,8 @@ func locatorToProto(loc *locator.Locator) *v1.Locator {
 		FunctionLen:       uint32(loc.FunctionLen),
 		ArgumentLen:       uint32(loc.ArgumentLen),
 		Behavior:          behaviorToProto(loc.Behavior),
-		FunctionAutoStart: loc.FunctionAutoStart,
-		FunctionAutoEnd:   loc.FunctionAutoEnd,
+		FunctionAutoStart: proto.Uint32(loc.FunctionAutoStart),
+		FunctionAutoEnd:   proto.Uint32(loc.FunctionAutoEnd),
 	}
 }
 

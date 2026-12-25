@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	"go.uber.org/zap"
 
@@ -380,7 +381,7 @@ func TestLocatorCreate_ResponseIsNormalized(t *testing.T) {
 		Locators: []*v1.Locator{{
 			Name: "hb", Prefix: "fd00:aaaa:b002::1/48",
 			BlockLen: 32, NodeLen: 16, FunctionLen: 16,
-			Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+			Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, FunctionAutoStart: proto.Uint32(1), FunctionAutoEnd: proto.Uint32(0xfffe),
 		}},
 	}))
 	if err != nil {

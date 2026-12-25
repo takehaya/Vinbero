@@ -107,6 +107,9 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 	}
 	m.reservations[r.Key] = r
 	m.reservedSIDs[sid] = r.Key
+	if e != nil {
+		m.noteFunctionLocked(e, r.Function)
+	}
 	return nil
 }
 
@@ -135,6 +138,7 @@ func (m *Manager) AllocateReservedSID(key, locatorName string) (netip.Addr, SIDR
 	r := SIDReservation{Key: key, Locator: *m.entries[locatorName].loc, Function: b.Function}
 	m.reservations[key] = r
 	m.reservedSIDs[sid] = key
+	m.noteFunctionLocked(m.entries[locatorName], b.Function)
 	return sid, r, nil
 }
 

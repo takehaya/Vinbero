@@ -51,8 +51,16 @@ message Locator {
   uint32 function_len = 5; // Function length in bits.
   uint32 argument_len = 6; // Argument length in bits.
   LocatorBehaviorMode behavior = 7;
-  uint32 function_auto_start = 8; // Inclusive lower bound for auto-allocated functions.
-  uint32 function_auto_end = 9; // Inclusive upper bound for auto-allocated functions.
+  // Inclusive bounds for auto-allocated functions. A create that sets
+  // neither gets the default of the behavior: 0xE000-0xFDFF for a USID
+  // locator with a 16-bit function (0xE0000000-0xFDFFFFFF for 32 bits),
+  // the LIB values that cannot equal a node C-SID of the block, and
+  // 16-65534 for CLASSIC and REPLACE_CSID (ending below the largest value
+  // of a function narrower than 16 bits). A create that sets either keeps
+  // what it set, an unset one being 0: 0 and 0 mean no automatic
+  // allocation. Responses always set both.
+  optional uint32 function_auto_start = 8;
+  optional uint32 function_auto_end = 9;
 }
 
 // LocatorRef points at a locator by name and optionally pins a function
