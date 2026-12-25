@@ -127,6 +127,9 @@ type RouteWatcher struct {
 	// dormant holds the links whose last event said they have carrier and
 	// are not running. Guarded by pendingMu.
 	dormant map[int]struct{}
+	// readLater holds the links with a read of their held tables pending
+	// (readHeldLater). Guarded by pendingMu.
+	readLater map[int]struct{}
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer

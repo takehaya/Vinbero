@@ -559,11 +559,20 @@ func TestStaleMarksAfterCarrierBackWaitAgain(t *testing.T) {
 	stale := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
 	stale.Flags = unix.RTNH_F_LINKDOWN
 	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: stale})
+	w.pendingMu.Lock()
+	armed := len(w.readLater)
+	w.pendingMu.Unlock()
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: stale})
+	w.pendingMu.Lock()
+	if len(w.readLater) != armed || armed != 1 {
+		t.Errorf("%d reads pending after two events, want one", len(w.readLater))
+	}
+	w.pendingMu.Unlock()
 	eventually(t, "the read of the table", func() bool {
 		w.pendingMu.Lock()
 		defer w.pendingMu.Unlock()
 		_, ok := w.pendingUp[100]
-		return ok
+		return ok && len(w.readLater) == 0
 	})
 
 	w.marksSeen[linkFamily{11, unix.AF_INET6}] = time.Now().Add(-time.Hour) // left from a stale read

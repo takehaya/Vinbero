@@ -165,6 +165,8 @@ func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int, since uin
 // said it has carrier (no carrierLost) read with their adds a settle delay
 // later: the event noted may be older than that, and the marks it carries
 // cleared since, after the read that the first sight of them asked for.
+// One such read is pending per link at a time (readLater), however many
+// events come.
 func (w *RouteWatcher) readHeldLater(links []int) {
 	if w.settleDelay <= 0 {
 		return
@@ -172,13 +174,25 @@ func (w *RouteWatcher) readHeldLater(links []int) {
 	w.pendingMu.Lock()
 	var unconfirmed []int
 	for _, l := range links {
-		if _, lost := w.carrierLost[l]; !lost {
-			unconfirmed = append(unconfirmed, l)
+		_, lost := w.carrierLost[l]
+		_, armed := w.readLater[l]
+		if lost || armed {
+			continue
 		}
+		if w.readLater == nil {
+			w.readLater = make(map[int]struct{})
+		}
+		w.readLater[l] = struct{}{}
+		unconfirmed = append(unconfirmed, l)
 	}
 	w.pendingMu.Unlock()
 	for _, l := range unconfirmed {
-		time.AfterFunc(w.settleDelay, func() { w.kickHeldThrough(l) })
+		time.AfterFunc(w.settleDelay, func() {
+			w.pendingMu.Lock()
+			delete(w.readLater, l)
+			w.pendingMu.Unlock()
+			w.kickHeldThrough(l)
+		})
 	}
 }
 
@@ -192,6 +206,11 @@ func (w *RouteWatcher) readHeldLater(links []int) {
 // the table read again. The walk covers only the links noted for table.
 func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]struct{}, since uint64) {
 	forget := r.family == unix.AF_UNSPEC && (r.mode == syncAddMissing || r.mode == syncAddAll)
+	if forget {
+		w.mu.RLock()
+		forget = len(w.held.byTable[table]) > 0
+		w.mu.RUnlock()
+	}
 	var down map[int]struct{}
 	if forget {
 		down = w.linksWithoutCarrier()
