@@ -2,6 +2,7 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -16,7 +17,14 @@ import (
 // mupGRListFake is mupGRFake whose owner listings fail while failList is set.
 type mupGRListFake struct {
 	*mupGRFake
-	failList bool
+	failList, failUplinkDelete bool
+}
+
+func (f *mupGRListFake) DeleteMupUplinkV4Owned(instance uint32, ep string, teid uint32, bits uint8, owner bpf.OwnerTag) error {
+	if f.failUplinkDelete {
+		return errors.New("uplink delete failed")
+	}
+	return f.mupGRFake.DeleteMupUplinkV4Owned(instance, ep, teid, bits, owner)
 }
 
 var errListOwners = errors.New("transient listing error")
@@ -112,5 +120,34 @@ func TestMUPGR_FailedInventoryIsListedAgain(t *testing.T) {
 				t.Errorf("retained MUP state left: %+v", a.mupRetained)
 			}
 		})
+	}
+}
+
+// An earlier-run uplink whose removal fails when the tracked pass lists its
+// map again waits in the owned cleanup and counts as one failure, not as
+// one for the sweep and one for the cleanup.
+func TestMUPGR_FailedRelistedRemovalCountsOnce(t *testing.T) {
+	const asn = 65000
+	dp := &mupGRListFake{mupGRFake: newMUPGRFake()}
+	entry, _ := buildHeadendEntryFrom([16]byte{0xfd}, "fd00:2:2:a::", false)
+	_ = dp.CreateMupUplinkV4Owned(0, "192.0.2.20", 0x20, 32, entry, bpf.OwnerBGPMUP(asn, "65000:100"))
+	dp.failList = true
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", asn, zap.NewNop(), WithGracefulRestart())
+	a.SetTrackedRetry(func() {})
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained reported nothing while the listing fails")
+	}
+	dp.failList = false
+	dp.failUplinkDelete = true
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.MUP != 1 {
+		t.Fatalf("ReconcileTracked = %v, want one MUP failure", fmt.Sprint(err))
+	}
+	dp.failUplinkDelete = false
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	if dp.mupUplink[mupUplinkKey{0, "192.0.2.20", 0x20, 32}] != nil {
+		t.Error("the earlier run's uplink stayed")
 	}
 }

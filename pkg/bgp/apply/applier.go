@@ -134,6 +134,9 @@ type Applier struct {
 	// builtinBehaviors are the endpoint behaviors the applier recognizes;
 	// nil accepts every behavior. See WithBuiltinEndpointBehaviors.
 	builtinBehaviors map[uint16]struct{}
+	// claimedBehavior reports whether a plugin holds a codepoint; nil when
+	// none can. See SetClaimedEndpointBehaviors.
+	claimedBehavior atomic.Pointer[func(uint16) bool]
 	// MUP receive state, guarded by mupMu: the GoBGP RouteHandler goroutine
 	// applies routes (applyMUP), and VrfBgpService mutations re-reconcile
 	// installed downlinks when a binding's GTP4 source prefix changes
@@ -296,7 +299,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		// After the groups, whose paths may name a policy id, are gone.
 		a.srPolicy.removeEarlierRun()
 		a.removeEarlierRunUnicast()
-		a.removeEarlierRunIRBNeighbors()
+		// The SVI neighbours of the earlier run went at the start
+		// (PurgeEarlierRunSVINeighbors).
 	}
 	return a
 }
@@ -420,20 +424,31 @@ func (a *Applier) ApplyLocalSRPolicyCapped(p bgp.SRPolicy, max uint32) error {
 }
 
 // QuietVPNDenials runs replay with per-route import-RT denials summarized in
-// one log line. A loc-rib replay revisits every route a VRF does not import,
-// so warning for each would repeat the whole rib. replay must hold off live
-// delivery for its duration, as ReplayBuiltin does.
+// one log line: VPN and EVPN RT5 routes no VRF imports, and EVPN RT1, RT2 and
+// RT3 routes no bridge domain imports. A loc-rib replay revisits every route
+// this PE does not import, so warning for each would repeat the whole rib.
+// replay must hold off live delivery for its duration, as ReplayBuiltin does.
 func (a *Applier) QuietVPNDenials(replay func() error) error {
 	a.vpnMu.Lock()
 	a.vpnQuiet, a.vpnQuietDenied = true, 0
 	a.vpnMu.Unlock()
+	a.evpnMu.Lock()
+	a.evpn.quiet, a.evpn.quietDenied = true, 0
+	a.evpnMu.Unlock()
 	err := replay()
 	a.vpnMu.Lock()
 	denied := a.vpnQuietDenied
 	a.vpnQuiet = false
 	a.vpnMu.Unlock()
+	a.evpnMu.Lock()
+	evpnDenied := a.evpn.quietDenied
+	a.evpn.quiet = false
+	a.evpnMu.Unlock()
 	if denied > 0 {
 		a.logger.Info("VPN loc-rib replay dropped routes no VRF imports", zap.Int("routes", denied))
+	}
+	if evpnDenied > 0 {
+		a.logger.Info("EVPN loc-rib replay dropped routes no bridge domain imports", zap.Int("routes", evpnDenied))
 	}
 	return err
 }
@@ -524,6 +539,9 @@ func (a *Applier) SetEarlierFDBRemoved(f func()) {
 // hold vpnMu.
 func (a *Applier) flushVPNFreedLocked() {
 	t := a.vpnGroups
+	if a.rt5GW.takeReplayOwed() {
+		t.replay[bgp.FamilyEVPN] = struct{}{}
+	}
 	if a.replaying.Load() {
 		return
 	}

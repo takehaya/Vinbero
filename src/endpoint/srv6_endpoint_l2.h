@@ -83,14 +83,15 @@ static __always_inline void fdb_learn_remote_mac(
         }
         // Aging metadata is best effort and is not part of the identity CAS.
         existing->last_seen = bpf_ktime_get_ns();
-    } else {
+    } else if (!fdb_learn_full(bd_id)) {
         struct fdb_entry learn_val = {
             .is_remote = 1,
             .peer_index = peer_idx,
             .bd_id = bd_id,
             .last_seen = bpf_ktime_get_ns(),
         };
-        bpf_map_update_elem(&fdb_map, &learn_key, &learn_val, BPF_NOEXIST);
+        if (bpf_map_update_elem(&fdb_map, &learn_key, &learn_val, BPF_NOEXIST) == 0)
+            fdb_learn_counted(bd_id);
     }
     DEBUG_PRINT("FDB: learned remote MAC, bd_id=%d peer_index=%d\n", bd_id, peer_idx);
 }
@@ -209,6 +210,9 @@ static __always_inline int fdb_forward_local(
 // Looks up destination MAC in fdb_map and returns the appropriate XDP action.
 // es (End.DT2M only, NULL otherwise) names ports the frame must not reach.
 //
+// A group (broadcast or multicast) destination is never looked up and
+// takes the miss path.
+//
 // Returns:
 //   redirect to oif              on local FDB hit (fast path), unless es
 //                                leaves out its port (drop)
@@ -223,6 +227,10 @@ static __always_inline int fdb_forward_l2(
     __u32 bridge_ifindex,
     const struct dt2m_es *es)
 {
+    // A group destination is flooded: no FDB entry may narrow it to one
+    // port or peer.
+    if (inner_eth->h_dest[0] & 0x01)
+        return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
     struct fdb_key dk = { .bd_id = bd_id };
     __builtin_memcpy(dk.mac, inner_eth->h_dest, ETH_ALEN);
 

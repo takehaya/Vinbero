@@ -1,12 +1,14 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/config"
 )
 
@@ -39,7 +41,7 @@ func TestWarnPassiveGracefulRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			core, logs := observer.New(zapcore.DebugLevel)
-			warnPassiveGracefulRestart(peers, zap.New(core))
+			warnPassiveGracefulRestart(peers, nil, nil, zap.New(core))
 
 			var got []string
 			for _, e := range logs.All() {
@@ -58,5 +60,49 @@ func TestWarnPassiveGracefulRestart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// passive and the families count as the neighbor gets them: a neighbor with
+// no families key negotiates its default family, a group member the group's
+// families, and a member of a passive group is passive. A dynamic neighbor
+// range is always passive; it negotiates the families of its group only, so
+// a range of a group without families is not warned about. A member whose
+// families all fall outside graceful restart, and an active member, are not
+// warned about either.
+func TestWarnPassiveGracefulRestartEffectiveSettings(t *testing.T) {
+	gr := &bgp.GracefulRestart{RestartTimeSec: 90, Families: []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyIPv6Unicast}}
+	pgs := []bgp.PeerGroupConfig{
+		{Name: "pg", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr},
+		{Name: "pg-passive", Families: []bgp.Family{bgp.FamilyVPNv4}, Passive: true, GracefulRestart: gr},
+		{Name: "pg-evpn", Families: []bgp.Family{bgp.FamilyEVPN}, Passive: true, GracefulRestart: gr},
+		{Name: "pg-none", GracefulRestart: gr},
+	}
+	peers := []bgp.PeerConfig{
+		{Neighbor: "2001:db8::1", Passive: true, GracefulRestart: gr},
+		{Neighbor: "2001:db8::2", PeerGroup: "pg", Passive: true, GracefulRestart: gr},
+		{Neighbor: "2001:db8::3", PeerGroup: "pg-passive", GracefulRestart: gr},
+		{Neighbor: "2001:db8::4", PeerGroup: "pg-evpn", GracefulRestart: gr},
+		{Neighbor: "2001:db8::5", PeerGroup: "pg", GracefulRestart: gr},
+	}
+	ranges := []bgp.DynamicNeighborConfig{
+		{Prefix: "2001:db8:1::/64", PeerGroup: "pg"},
+		{Prefix: "2001:db8:2::/64", PeerGroup: "pg-evpn"},
+		{Prefix: "2001:db8:3::/64", PeerGroup: "pg-none"},
+	}
+	core, logs := observer.New(zapcore.WarnLevel)
+	warnPassiveGracefulRestart(peers, pgs, ranges, zap.New(core))
+	var got []string
+	for _, e := range logs.All() {
+		m := e.ContextMap()
+		if n, ok := m["neighbor"].(string); ok {
+			got = append(got, n)
+		} else {
+			got = append(got, m["dynamic_neighbor_prefix"].(string))
+		}
+	}
+	want := []string{"2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8:1::/64"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("warned for %v, want %v", got, want)
 	}
 }
