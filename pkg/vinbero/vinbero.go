@@ -33,6 +33,8 @@ type Vinbero struct {
 	attached  map[string]*deviceAttachment
 	devOps    deviceLinkOps // nil = the kernel; tests replace it
 	stopWatch func()        // stops WatchDevices; guarded by devMu
+	// stopRedirectWatch stops WatchRedirectTargets; guarded by devMu.
+	stopRedirectWatch func()
 	// bumDev is the device the tc BUM copies are cloned into; nil without
 	// one (bum_copy_dev.go). Guarded by devMu.
 	bumDev *bumCopyDev
@@ -664,11 +666,14 @@ func (v *Vinbero) Close() error {
 		v.neighWatcher.Stop()
 	}
 	v.devMu.Lock()
-	stop := v.stopWatch
-	v.stopWatch = nil
+	stop, stopRedirect := v.stopWatch, v.stopRedirectWatch
+	v.stopWatch, v.stopRedirectWatch = nil, nil
 	v.devMu.Unlock()
 	if stop != nil {
 		stop()
+	}
+	if stopRedirect != nil {
+		stopRedirect()
 	}
 	if err := v.closeAllDevices(); err != nil {
 		errs = append(errs, err)

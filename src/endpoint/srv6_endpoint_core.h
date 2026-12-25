@@ -345,7 +345,7 @@ static __always_inline int endpoint_spend_inner_hop(void *inner, __u8 inner_prot
 static __always_inline int endpoint_adj_hand_over(struct xdp_md *ctx, const struct bpf_fib_lookup *p)
 {
     __u64 len = ctx->data_end - ctx->data;
-    if (!xdp_write_decap_meta(ctx, p, DECAP_META_KIND_ADJ)) {
+    if (!xdp_write_decap_meta(ctx, p, DECAP_META_KIND_ADJ, 0)) {
         STATS_INC(STATS_ADJ_META_FAIL, len);
         return XDP_DROP;
     }
@@ -443,7 +443,7 @@ static __always_inline int endpoint_handle_usd_nexthop(
         return XDP_DROP;
     eth->h_proto = bpf_htons(inner_proto == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6);
     if (r == ADJ_RESOLVED)
-        return xdp_redirect_dev(adj.ifindex);
+        return xdp_redirect_dev(ctx, adj.ifindex);
     return endpoint_adj_hand_over(ctx, &adj);
 }
 

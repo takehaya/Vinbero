@@ -176,7 +176,7 @@ static __always_inline int process_end_dx2(
     }
 
     DEBUG_PRINT("End.DX2: Decapsulated, redirect to ifindex %d\n", oif);
-    return xdp_redirect_dev(oif);
+    return xdp_redirect_dev(ctx, oif);
 }
 
 // End.DT4: Decap to IPv4 with VRF table lookup (RFC 8986 Section 4.8)

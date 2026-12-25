@@ -446,7 +446,7 @@ static __always_inline int gtp6e_build_and_redirect(
 
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_and_update(ctx, outer_ip6h, new_eth, &ifindex, ctx->ingress_ifindex);
-    return fib_result_to_xdp_action(fib_result, ifindex);
+    return fib_result_to_xdp_action(ctx, fib_result, ifindex);
 }
 
 // SRH-present (RFC 9433 §6.2 nominal) variant.

@@ -288,11 +288,11 @@ static __always_inline int srv6_fib_lookup_encap(
 }
 
 // Convert FIB lookup result to XDP action (redirect/drop/pass)
-static __always_inline int fib_result_to_xdp_action(int fib_result, __u32 ifindex)
+static __always_inline int fib_result_to_xdp_action(struct xdp_md *ctx, int fib_result, __u32 ifindex)
 {
     switch (fib_result) {
     case FIB_RESULT_REDIRECT:
-        return xdp_redirect_dev(ifindex);
+        return xdp_redirect_dev(ctx, ifindex);
     case FIB_RESULT_DROP:
         return XDP_DROP;
     default:
@@ -309,7 +309,7 @@ static __always_inline int srv6_fib_redirect(
 {
     __u32 out_ifindex;
     int result = srv6_fib_lookup_and_update(ctx, ip6h, eth, &out_ifindex, ifindex);
-    return fib_result_to_xdp_action(result, out_ifindex);
+    return fib_result_to_xdp_action(ctx, result, out_ifindex);
 }
 
 #define FIB_ENCAP_STRICT_DROP          0
@@ -323,7 +323,7 @@ static __always_inline int fib_encap_result_to_xdp_action(
 {
     switch (fib_result) {
     case FIB_RESULT_REDIRECT:
-        return xdp_redirect_dev(ifindex);
+        return xdp_redirect_dev(ctx, ifindex);
     case FIB_RESULT_DROP:
         return xdp_drop_ctx(ctx, STATS_ENCAP_FIB_DROP);
     case FIB_RESULT_NO_NEIGH:
@@ -427,7 +427,7 @@ static __always_inline int srv6_fib_redirect_v4(
 {
     __u32 out_ifindex;
     int result = srv6_fib_lookup_and_update_v4(ctx, iph, eth, &out_ifindex, ifindex);
-    return fib_result_to_xdp_action(result, out_ifindex);
+    return fib_result_to_xdp_action(ctx, result, out_ifindex);
 }
 
 #endif // SRV6_FIB_H
