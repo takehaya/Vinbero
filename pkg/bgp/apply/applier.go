@@ -134,6 +134,9 @@ type Applier struct {
 	// builtinBehaviors are the endpoint behaviors the applier recognizes;
 	// nil accepts every behavior. See WithBuiltinEndpointBehaviors.
 	builtinBehaviors map[uint16]struct{}
+	// claimedBehavior reports whether a plugin holds a codepoint; nil when
+	// none can. See SetClaimedEndpointBehaviors.
+	claimedBehavior atomic.Pointer[func(uint16) bool]
 	// MUP receive state, guarded by mupMu: the GoBGP RouteHandler goroutine
 	// applies routes (applyMUP), and VrfBgpService mutations re-reconcile
 	// installed downlinks when a binding's GTP4 source prefix changes
