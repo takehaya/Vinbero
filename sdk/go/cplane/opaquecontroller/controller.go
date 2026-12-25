@@ -24,11 +24,13 @@ type Controller struct {
 	canHeadend bool
 	canAdv     bool
 
-	// A declaration that failed stays owed and is declared again at the
-	// next Update or Tick, until the host applies it. The local SID is
-	// declared again until its allocation event arrives: a declaration
-	// refused after configure, or an event the host could not queue, is
-	// otherwise never repeated.
+	// An advertisement or headend set that failed stays owed and is
+	// declared again at the next Update or Tick, until the host applies
+	// it. The local SID is declared again at each Tick until its
+	// allocation event arrives: a declaration refused after configure, or
+	// an event the host could not queue, is otherwise never repeated. A
+	// declaration the host refuses to open is not retried: the host does
+	// that for a kind the registration does not grant.
 	localOwed   bool
 	advOwed     bool
 	headendOwed bool
@@ -156,6 +158,7 @@ func (c *Controller) declareOwed() {
 
 func (c *Controller) declareLocalSID() {
 	if err := c.client.ApplyLocalSIDs(c.localSIDs()); err != nil {
+		c.localOwed = !errors.Is(err, cplane.ErrBeginRefused)
 		c.failed(declLocalSID, "opaquecontroller local sid: "+err.Error())
 		return
 	}
@@ -203,6 +206,7 @@ func (c *Controller) reconcileAdvertise() {
 		})
 	}
 	if err := c.client.ApplyAdvertise(routes); err != nil {
+		c.advOwed = !errors.Is(err, cplane.ErrBeginRefused)
 		c.failed(declAdvertise, "opaquecontroller advertise: "+err.Error())
 		return
 	}
@@ -235,6 +239,7 @@ func (c *Controller) reconcileHeadend() {
 		entries = append(entries, byPrefix[k])
 	}
 	if err := c.client.ApplyHeadendV4(entries); err != nil {
+		c.headendOwed = !errors.Is(err, cplane.ErrBeginRefused)
 		c.failed(declHeadend, "opaquecontroller headend_v4: "+err.Error())
 		return
 	}

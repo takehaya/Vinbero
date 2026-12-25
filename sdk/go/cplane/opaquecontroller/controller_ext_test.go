@@ -852,3 +852,57 @@ func TestReceivePrefixesClippedToGrantedScope(t *testing.T) {
 		})
 	}
 }
+
+// A declaration the host refuses to open is for a kind the registration does
+// not grant, which no retry changes, so Tick does not repeat it.
+func TestRefusedBeginIsNotRetried(t *testing.T) {
+	host := &kindRefusingHost{recordingHost: recordingHost{features: allFeatures}, refuse: map[cplane.Kind]bool{}}
+	grants := withGrants(senderGrants, func(g *cplane.Grants) {
+		g.Capabilities = nil // unknown: every kind is tried
+		g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("10.200.0.0/16")}
+	})
+	config := `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,
+		"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1}],"receive_vrf":"vpn-b"}`
+	c := mustNew(t, config, grants, host)
+	host.refuse = map[cplane.Kind]bool{cplane.Advertise: true, cplane.HeadendV4: true, cplane.LocalSIDs: true}
+	c.Tick(1)
+	c.Update([]cplane.Event{
+		localSIDEvent("slice-session", "fd00:1:1:40::"),
+		routeEvent(sessionRoute(t, "10.200.2.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+		replayEvent(cplane.EventEndOfReplay),
+	})
+	refusedOnce := host.refusals
+	c.Tick(2)
+	c.Tick(3)
+	c.Update(nil)
+	if host.refusals != refusedOnce {
+		t.Fatalf("opened %d more refused declarations after the first refusal of each kind", host.refusals-refusedOnce)
+	}
+	if refusedOnce != 3 {
+		t.Fatalf("refused %d declarations, want one of each kind", refusedOnce)
+	}
+}
+
+func mustNew(t *testing.T, config string, grants cplane.Grants, host cplane.Host) *opaquecontroller.Controller {
+	t.Helper()
+	c, err := opaquecontroller.New([]byte(config), grants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// kindRefusingHost refuses to open declarations of the kinds in refuse.
+type kindRefusingHost struct {
+	recordingHost
+	refuse   map[cplane.Kind]bool
+	refusals int
+}
+
+func (h *kindRefusingHost) Begin(kind cplane.Kind) uint64 {
+	if h.refuse[kind] {
+		h.refusals++
+		return 0
+	}
+	return h.recordingHost.Begin(kind)
+}
