@@ -189,6 +189,7 @@ func TestEncodeEVPNIPPrefix_RejectsInvalidInputs(t *testing.T) {
 			r.L3SRv6SID = ""
 		}},
 		{"bad prefix", func(r *bgp.EVPNRoute) { r.Prefix = "not-a-cidr" }},
+		{"IPv4-mapped prefix", func(r *bgp.EVPNRoute) { r.Prefix = "::ffff:10.0.0.0/120" }},
 		{"IPv4 next hop", func(r *bgp.EVPNRoute) { r.NextHop = "192.0.2.1" }},
 		{"loopback SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "::1" }},
 		{"link-local SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "fe80::1" }},
