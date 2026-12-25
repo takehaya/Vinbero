@@ -69,12 +69,12 @@ echo "=========================================="
 print_info "Starting Vinbero on $ns_router1..."
 start_vinbero "$ns_router1" "${VINBERO_CONFIG_RT1}" "/tmp/vinbero_hl2_rt1.log"
 VINBERO_PID_RT1=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 
 print_info "Starting Vinbero on $ns_router3..."
 start_vinbero "$ns_router3" "${VINBERO_CONFIG_RT3}" "/tmp/vinbero_hl2_rt3.log"
 VINBERO_PID_RT3=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8083" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8083"
 
 echo ""
 

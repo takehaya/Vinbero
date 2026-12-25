@@ -131,7 +131,7 @@ print_info "Starting Vinbero on $ns_router3..."
 rm -f /tmp/vinbero_end_dt4_state.json
 start_vinbero "$ns_router3" "${VINBERO_CONFIG}" "/tmp/vinbero_end_dt4_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8082"
 
 print_info "Registering SidFunction (End.DT4) entry with vrf_name=vrf100..."
 ip netns exec "$ns_router3" ${VINBERO_BIN} -s http://127.0.0.1:8082 sid create \
@@ -305,7 +305,7 @@ notbid_log=/tmp/vinbero_end_dt4_notbid.log
 sed '/^  bpf:$/a\    fib_lookup_tbid: "off"' "$VINBERO_CONFIG" > "$notbid_config"
 start_vinbero "$ns_router3" "$notbid_config" "$notbid_log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8082"
 check "vinberod says the VRF tables stay open" grep -q "fib_lookup_tbid is off" "$notbid_log"
 for af in 4 6; do
     check_not "vrf100's table has no IPv$af unreachable default any more" \
