@@ -148,6 +148,10 @@ message BgpPeerStatus {
   string neighbor_interface = 26;
   string peer_group = 27;
   bool dynamic = 28;
+  // Set for an unnumbered peer that waits as pending: why its last try to
+  // add it failed (interface down, neighbor not known yet or not unique,
+  // secret not readable). Empty for a peer the speaker has.
+  string pending_reason = 29;
 }
 
 message BgpTcpAoKey {

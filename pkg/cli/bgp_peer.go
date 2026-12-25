@@ -582,6 +582,11 @@ func printBgpPeersTable(peers []*v1.BgpPeerStatus) {
 		})
 	}
 	printTable(headers, rows)
+	for _, p := range peers {
+		if r := p.GetPendingReason(); r != "" {
+			fmt.Printf("pending %s: %s\n", p.GetNeighborInterface(), r)
+		}
+	}
 }
 
 func printTcpAoKeychainsTable(keychains []*v1.BgpTcpAoKeychain) {

@@ -1104,7 +1104,8 @@ func peerStatusToProto(st bgp.PeerStatus, configOwned bool, authRef string) *v1.
 			TcpAoKeychain: st.TcpAoKeychain,
 			TcpAoSendId:   uint32(st.TcpAoSendID),
 		},
-		ConfigOwned: configOwned,
+		ConfigOwned:   configOwned,
+		PendingReason: st.PendingReason,
 	}
 	if st.Bfd != nil && st.Bfd.Enabled {
 		out.Bfd = &v1.BgpPeerBfdConfig{
