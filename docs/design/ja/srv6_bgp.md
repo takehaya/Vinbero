@@ -248,6 +248,15 @@ operator がローカル定義した SR Policy と BGP で学習した SR Policy
 - 選ぶ順は、segment list を転送に乗せられる経路が先で、次に originator の小さい順、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH の長さ、MED は見ません。
 - 使っている経路が withdraw されるか、peer との session が切れて取り除かれると、残りの経路へ切り替えます。candidate が消えるのは、最後の経路が無くなったときだけです。
 
+### 宛先の headend (route target と NO_ADVERTISE)
+
+SR Policy の広報は、どの headend に宛てたものかを示します (RFC 9830 §4.1)。Vinbero は次の 2 つの形のどちらかで広報します。
+
+- route target を指定したとき (`vinbero bgp advertise-sr-policy` と `vinbero sr-policy create` / `update` の `--route-target`、`BgpSrPolicy` と `SrPolicyDef` の `route_targets`) は、値ごとに宛先の headend の BGP Identifier を、IPv4 アドレス形式の Route Target extended community (Local Administrator は 0) として付けます。route reflector はこの policy を宛先の headend まで運びます。headend ごとにオプションを繰り返して指定します。
+- route target が無いときは NO_ADVERTISE community を付けます。Vinbero が直接送る peer に宛てた広報で、受け取った側は他へ渡さないので、route reflector を通りません。
+
+RFC 9830 に従う受信側は、どちらも無い SR Policy を malformed として扱い、使いません (§4.2.1)。以前のリリースは SR Policy をどちらも付けずに広報していました。そのため、Vinbero の SR Policy を route reflector 経由で配る構成では、宛先の headend を route target で指定する必要があります。upgrade 後は、以前のリリースが保存した policy も NO_ADVERTISE 付きで広報し直すので、route reflector はそれを他へ渡しません。local policy (`SrPolicyDef`) の route target は広報だけについての指定なので、`advertise` が必要です。この node は、route target に関わらず local の candidate を使います。
+
 ## color 紐付け (auto-steering) のメンタルモデル
 
 ### 経路と SR Policy を結ぶ
@@ -544,7 +553,7 @@ flowchart LR
 
 ## 広報方向
 
-Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
+Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。どの SR Policy にも route target か NO_ADVERTISE を付けます ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
 
 ## graceful restart
 

@@ -74,13 +74,25 @@ func srPolicyDefFromFlags(c *cli.Context) (*v1.SrPolicyDef, error) {
 		return nil, err
 	}
 	return &v1.SrPolicyDef{
-		Color:       color,
-		Endpoint:    c.String("endpoint"),
-		Segments:    csvFlag(c.String("segments")),
-		SegmentMeta: meta,
-		Preference:  preference,
-		Advertise:   c.Bool("advertise"),
+		Color:        color,
+		Endpoint:     c.String("endpoint"),
+		Segments:     csvFlag(c.String("segments")),
+		SegmentMeta:  meta,
+		Preference:   preference,
+		Advertise:    c.Bool("advertise"),
+		RouteTargets: c.StringSlice("route-target"),
 	}, nil
+}
+
+// srPolicyRouteTargetFlag names the headends an advertised SR Policy is
+// for (RFC 9830 Section 4.1).
+func srPolicyRouteTargetFlag() cli.Flag {
+	return &cli.StringSliceFlag{
+		Name: "route-target",
+		Usage: "BGP Identifier (IPv4) of a headend the advertised policy is for, sent as a Route Target; repeatable. " +
+			"Needed for the policy to pass a route reflector: without one it is advertised with NO_ADVERTISE, " +
+			"for the peers it is sent to directly",
+	}
 }
 
 func srPolicyCommand() *cli.Command {
@@ -91,6 +103,7 @@ func srPolicyCommand() *cli.Command {
 		&cli.StringFlag{Name: "segment-meta", Usage: "Optional comma-separated per-segment behavior:block/node/func/arg metadata, e.g. 0x0065:48/16/16/0,0x0065:48/16/16/0"},
 		&cli.UintFlag{Name: "preference", Value: 0, Usage: "Candidate path preference (0 = RFC default 100)"},
 		&cli.BoolFlag{Name: "advertise", Usage: "Also advertise this policy into BGP (SAFI 73) using bgp.global.next_hop. update is a full replace: omitting --advertise withdraws a previously advertised policy, so pass it again to keep advertising"},
+		srPolicyRouteTargetFlag(),
 	}
 	keyFlags := []cli.Flag{
 		&cli.UintFlag{Name: "color", Required: true, Usage: "SR Policy color"},

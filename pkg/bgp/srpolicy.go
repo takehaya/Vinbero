@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 )
 
 // Origin identifies what signaled a candidate path (RFC 9256 §2.4).
@@ -81,6 +82,32 @@ type CandidatePath struct {
 	SegmentMeta   []SRPolicySegmentMeta
 	SegmentLists  []WeightedSegmentList
 	LLGRStale     bool
+	// RouteTargets are the headends the candidate path is meant for, by BGP
+	// Identifier: the IPv4 addresses of its IPv4-address-specific Route
+	// Target extended communities (RFC 9830 Section 4.1). An advertised
+	// candidate without one carries the NO_ADVERTISE community instead, so
+	// it reaches only the peers it is sent to directly.
+	RouteTargets []netip.Addr
+}
+
+// ParseSRPolicyRouteTargets parses the route targets of an SR Policy to
+// advertise: each is a headend's BGP Identifier, a non-zero IPv4 address
+// (RFC 9830 Section 4.2.2). The result is sorted and without duplicates, or
+// nil when there are none.
+func ParseSRPolicyRouteTargets(in []string) ([]netip.Addr, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Addr, 0, len(in))
+	for _, s := range in {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !a.Is4() || a.IsUnspecified() {
+			return nil, fmt.Errorf("route target %q: want the BGP Identifier of a headend, a non-zero IPv4 address", s)
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return slices.Compact(out), nil
 }
 
 // Lists returns the candidate path's Segment Lists as the weighted set to

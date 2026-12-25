@@ -180,6 +180,9 @@ func (s *SrPolicyServer) upsertOne(ctx context.Context, def *v1.SrPolicyDef) err
 	advErr := s.syncAdvertise(ctx, def.GetAdvertise(), p)
 	if advErr != nil {
 		rec.Advertise = hadPrev && prev.Advertise
+		if !rec.Advertise {
+			rec.RouteTargets = nil
+		}
 	}
 	s.mu.Lock()
 	prevUnrestored := s.unrestored
@@ -428,13 +431,26 @@ func managedSrPolicyFromPolicy(p bgp.SRPolicy, preference uint32, advertise bool
 		segs[i] = sid.String()
 	}
 	return netresource.ManagedSrPolicy{
-		Color:       p.Color,
-		Endpoint:    p.Endpoint.String(),
-		Preference:  preference,
-		Segments:    segs,
-		SegmentMeta: segmentMetaToManaged(p.Candidates[0].SegmentMeta),
-		Advertise:   advertise,
+		Color:        p.Color,
+		Endpoint:     p.Endpoint.String(),
+		Preference:   preference,
+		Segments:     segs,
+		SegmentMeta:  segmentMetaToManaged(p.Candidates[0].SegmentMeta),
+		Advertise:    advertise,
+		RouteTargets: addrStrings(p.Candidates[0].RouteTargets),
 	}
+}
+
+// addrStrings returns the text form of addrs, or nil when there are none.
+func addrStrings(addrs []netip.Addr) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+	out := make([]string, len(addrs))
+	for i, a := range addrs {
+		out[i] = a.String()
+	}
+	return out
 }
 
 func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, error) {
@@ -450,6 +466,21 @@ func localSRPolicyFromRecord(rec netresource.ManagedSrPolicy) (bgp.SRPolicy, err
 	if err := apply.ValidateSRPolicyCandidate(p.Candidates[0]); err != nil {
 		return bgp.SRPolicy{}, err
 	}
+	return withSRPolicyRouteTargets(p, rec.RouteTargets, rec.Advertise)
+}
+
+// withSRPolicyRouteTargets sets the route targets of local policy p's
+// advertisement. They say which headends the advertisement is for, so a
+// policy that is not advertised cannot have them.
+func withSRPolicyRouteTargets(p bgp.SRPolicy, routeTargets []string, advertise bool) (bgp.SRPolicy, error) {
+	if len(routeTargets) > 0 && !advertise {
+		return bgp.SRPolicy{}, errors.New("route_targets apply to the BGP advertisement and need advertise")
+	}
+	rts, err := bgp.ParseSRPolicyRouteTargets(routeTargets)
+	if err != nil {
+		return bgp.SRPolicy{}, err
+	}
+	p.Candidates[0].RouteTargets = rts
 	return p, nil
 }
 
@@ -466,7 +497,7 @@ func protoToLocalSRPolicy(def *v1.SrPolicyDef) (bgp.SRPolicy, error) {
 	if err := apply.ValidateSRPolicyCandidate(p.Candidates[0]); err != nil {
 		return bgp.SRPolicy{}, err
 	}
-	return p, nil
+	return withSRPolicyRouteTargets(p, def.GetRouteTargets(), def.GetAdvertise())
 }
 
 func protoToSegmentMeta(in []*v1.SrPolicySegmentMeta, segCount int) ([]bgp.SRPolicySegmentMeta, error) {

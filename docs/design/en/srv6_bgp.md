@@ -248,6 +248,15 @@ When several peers (redundant route reflectors, for example) advertise the same 
 - The choice goes by routes whose segment list fits in forwarding first, then lowest originator, lowest peer address and, within the same peer, lowest ADD-PATH path id. Arrival order does not matter. LOCAL_PREF, AS_PATH length and MED are not considered.
 - When the route in use is withdrawn, or removed because the session with its peer dropped, the candidate switches to one of the remaining routes. A candidate disappears only when its last route is gone.
 
+### Intended headends (route targets and NO_ADVERTISE)
+
+An SR Policy advertisement says which headends it is for (RFC 9830 §4.1). Vinbero advertises it in one of two forms:
+
+- With route targets (`--route-target` on `vinbero bgp advertise-sr-policy` and `vinbero sr-policy create` / `update`, `route_targets` in `BgpSrPolicy` and `SrPolicyDef`), each value is the BGP Identifier of an intended headend, sent as an IPv4-address-format Route Target extended community with Local Administrator 0. Route reflectors carry such a policy on to its headends. The option is repeated once per headend.
+- Without route targets, the advertisement carries the NO_ADVERTISE community. It is meant for the peers Vinbero sends it to directly; a receiver does not pass it on, so it does not get through a route reflector.
+
+A receiver that follows RFC 9830 treats an SR Policy with neither as malformed and does not use it (§4.2.1). Earlier releases advertised SR Policies with neither. A setup that relays Vinbero's SR Policies through a route reflector therefore needs route targets naming the headends: after an upgrade, the policies the earlier release stored are advertised again with NO_ADVERTISE, which the route reflector does not pass on. Route targets on a local policy (`SrPolicyDef`) need `advertise`, because they describe only the advertisement; the local candidate is used on this node whatever they say.
+
 ## Mental model of color binding (auto-steering)
 
 ### Binding routes to SR Policies
@@ -544,7 +553,7 @@ flowchart LR
 
 ## Advertising direction
 
-Besides receiving routes and SR Policies, Vinbero can advertise them. It can advertise local customer prefixes as VPN routes with a service SID, and locally defined SR Policies over SAFI 73. Advertised SR Policies are managed by {distinguisher, color, endpoint}, and withdrawals use the same key. MUP can be advertised as well: MUP-C sends T1ST/T2ST, and MUP-GW/MUP-PE each send their own ISD/DSD.
+Besides receiving routes and SR Policies, Vinbero can advertise them. It can advertise local customer prefixes as VPN routes with a service SID, and locally defined SR Policies over SAFI 73. Advertised SR Policies are managed by {distinguisher, color, endpoint}, and withdrawals use the same key. Each carries route targets or NO_ADVERTISE ([Intended headends](#intended-headends-route-targets-and-no_advertise)). MUP can be advertised as well: MUP-C sends T1ST/T2ST, and MUP-GW/MUP-PE each send their own ISD/DSD.
 
 ## graceful restart
 
