@@ -724,6 +724,29 @@ func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *za
 	return nil
 }
 
+// RemoveStaleControlPins removes, with pin_maps off, the control maps an
+// earlier run with pin_maps on left pinned (bpf.RemoveControlPins): nothing
+// this run changes reaches them, so a later start with pin_maps on must
+// begin empty instead of taking back the state of two runs ago. Call it once
+// the start is complete (the RPC server listens): a start that fails before
+// then changed nothing, and going back to pin_maps on after it keeps the
+// pinned state. A pin that cannot be removed does not stop the daemon,
+// which does not use it; the warning names what such a later start would
+// take back. Nothing with pin_maps on.
+func (v *Vinbero) RemoveStaleControlPins() {
+	cfg, logger := v.cfg, v.logger
+	removed, err := bpf.RemoveControlPins(cfg)
+	if len(removed) > 0 {
+		logger.Info("pin_maps is off: removed the control maps an earlier run left pinned",
+			zap.String("path", bpf.PinPath(cfg)), zap.Strings("maps", removed))
+	}
+	if err != nil {
+		logger.Warn("pin_maps is off, and some control maps an earlier run left pinned could not be removed; "+
+			"a later start with pin_maps on takes their entries back unless the pins are removed",
+			zap.String("path", bpf.PinPath(cfg)), zap.Error(err))
+	}
+}
+
 // migrateStartupPins runs in-place pin migrations before ReadCollection:
 // first growing undersized control-plane-only pins (such as
 // sid_function_owner_map from a pre-resize build), then recreating pins left
