@@ -59,6 +59,9 @@ func TestPurgeHeadendVRFsLetsWritersIn(t *testing.T) {
 // maps without headendLifecycle and starts again from the first key when
 // the key it stood on is deleted; the keys before it were counted twice.
 func TestHeadendVRFRefsCountsEachKeyOnce(t *testing.T) {
+	if !lpmNextKeyExact() {
+		t.Skip("NextKey of this kernel is not exact: the count holds off the writers")
+	}
 	m := headendTestOps(t)
 	const n = 200
 	for i := range n {
@@ -84,5 +87,39 @@ func TestHeadendVRFRefsCountsEachKeyOnce(t *testing.T) {
 	}
 	if got := refs.Entries[foreignOwner]; got != n {
 		t.Errorf("counted %d entries of %s, want the %d the walk met", got, foreignOwner, n)
+	}
+}
+
+// On a kernel whose NextKey is not exact, a walk that meets a key deleted
+// under it may skip keys, so the checks of a VRF delete hold off the
+// headend writers for their walks there; a check that skipped the VRF's
+// last entry let the purge after it delete an entry of another producer.
+func TestHeadendVRFChecksHoldTheLockWithoutExactNextKey(t *testing.T) {
+	m := headendTestOps(t)
+	for i := range 50 {
+		if err := m.CreateHeadendV4In(5, fmt.Sprintf("10.0.%d.0/24", i), &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exact := lpmNextKeyExact
+	lpmNextKeyExact = func() bool { return false }
+	t.Cleanup(func() { lpmNextKeyExact = exact })
+	steps, free := 0, 0
+	headendVRFScanStep = func(*ebpf.Map, any) {
+		steps++
+		if m.headendLifecycle.TryLock() {
+			free++
+			m.headendLifecycle.Unlock()
+		}
+	}
+	t.Cleanup(func() { headendVRFScanStep = nil })
+	if refs, err := m.HeadendVRFRefs(5); err != nil || refs.Entries[foreignOwner] != 50 {
+		t.Fatalf("refs %+v %v, want 50 entries", refs, err)
+	}
+	if used, err := m.HeadendVRFInUse(5); err != nil || !used {
+		t.Fatalf("in use %v %v, want true", used, err)
+	}
+	if steps == 0 || free != 0 {
+		t.Errorf("the lock was free at %d of %d keys of the checks' walks", free, steps)
 	}
 }

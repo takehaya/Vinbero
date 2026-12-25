@@ -47,10 +47,24 @@ func (m *MapOperations) headendFamilies() []headendFamily {
 	}
 }
 
+// holdVRFScan holds headendLifecycle for the walks of a VRF's keys on a
+// kernel whose NextKey is not exact (lpmNextKeyExact): there a walk that
+// meets a key deleted under it may go on from another key of the same
+// length and skip the keys in between, so a VRF delete could find no entry
+// where one is. It returns the release.
+func (m *MapOperations) holdVRFScan() func() {
+	if lpmNextKeyExact() {
+		return func() {}
+	}
+	m.headendLifecycle.Lock()
+	return m.headendLifecycle.Unlock
+}
+
 // HeadendVRFInUse reports whether a headend entry or owner record of
 // either family is stored under vrfID. It reads keys only and stops at the
 // first one.
 func (m *MapOperations) HeadendVRFInUse(vrfID uint32) (bool, error) {
+	defer m.holdVRFScan()()
 	for _, f := range m.headendFamilies() {
 		for _, scan := range []func(uint32, func(any, bool) bool) error{f.main, f.owners} {
 			found := false
@@ -77,10 +91,12 @@ type HeadendVRFRefs struct {
 // HeadendVRFRefs counts what vrfID holds in the headend maps under keys an
 // API can name. A malformed key (an impossible prefix length) is not
 // counted: no API lists or removes it, and PurgeHeadendVRFs takes it. The
-// maps are read without headendLifecycle, each owner record right after
-// its key, and each key counts once, even when a walk starts again from
-// the first key because the key it stood on was deleted.
+// maps are read without headendLifecycle where NextKey is exact
+// (holdVRFScan), each owner record right after its key, and each key counts
+// once, even when a walk starts again from the first key because the key
+// it stood on was deleted.
 func (m *MapOperations) HeadendVRFRefs(vrfID uint32) (HeadendVRFRefs, error) {
+	defer m.holdVRFScan()()
 	refs := HeadendVRFRefs{Entries: map[OwnerTag]int{}, OwnerOnly: map[OwnerTag]int{}}
 	for _, f := range m.headendFamilies() {
 		live, entries, err := vrfKeyOwners(f.main, f.ownerMap, vrfID)
