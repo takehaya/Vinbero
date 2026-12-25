@@ -18,8 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// downFor is how long a link set down or deleted is remembered: a route over
-// it that the copy takes in meanwhile has the table listed again.
+// downFor is the default MainTable.downFor.
 const downFor = 10 * time.Second
 
 // familyWatch follows the copy of one family of a MainTable. It is used by
@@ -203,7 +202,7 @@ func (w *mainRouteWatch) readTable(ctx context.Context, fam int, updates <-chan 
 				continue // not a route of the copy
 			}
 			w.add(MainRouteChanges{Changed: []netip.Prefix{p}})
-			if u.typ == unix.RTM_NEWROUTE && w.overDownLink(u.msg.hops) {
+			if u.typ == unix.RTM_NEWROUTE && w.overDownLink(fam, u.msg.hops) {
 				w.requestListing(fam, true)
 			}
 		}
@@ -224,7 +223,7 @@ type linkDown struct {
 func (w *mainRouteWatch) markLink(ifindex int, down bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	maps.DeleteFunc(w.down, func(_ int, d linkDown) bool { return time.Since(d.at) >= downFor })
+	maps.DeleteFunc(w.down, func(_ int, d linkDown) bool { return time.Since(d.at) >= w.table.downFor })
 	if down {
 		w.down[ifindex] = linkDown{at: time.Now(), down: true}
 	} else if d, ok := w.down[ifindex]; ok {
@@ -233,14 +232,39 @@ func (w *mainRouteWatch) markLink(ifindex int, down bool) {
 	}
 }
 
-// overDownLink reports whether one of hops goes over a link set down or
-// deleted lately, whose routes the kernel removes without an event; the
-// route may be gone already.
-func (w *mainRouteWatch) overDownLink(hops []mainHop) bool {
+// markAddrDeleted records that an IPv4 address of a link was deleted, which
+// may remove the IPv4 routes over it without an event, as markLink does for
+// a link set down; the IPv6 routes over it stay.
+func (w *mainRouteWatch) markAddrDeleted(ifindex int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	maps.DeleteFunc(w.addrGone, func(_ int, at time.Time) bool { return time.Since(at) >= w.table.downFor })
+	w.addrGone[ifindex] = time.Now()
+}
+
+// forgetAddrDeleted forgets the IPv4 address deletions of a link that a
+// lookup found an address on (lookUpAddrs).
+func (w *mainRouteWatch) forgetAddrDeleted(ifindex int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.addrGone, ifindex)
+}
+
+// overDownLink reports whether one of hops, of a route of family fam, goes
+// over a link set down or deleted lately, or for IPv4 over one that lost an
+// IPv4 address lately (markAddrDeleted), whose routes the kernel removes
+// without an event; the route may be gone already.
+func (w *mainRouteWatch) overDownLink(fam int, hops []mainHop) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, h := range hops {
-		if d, ok := w.down[int(h.ifindex)]; ok && !h.dead && time.Since(d.at) < downFor {
+		if h.dead {
+			continue
+		}
+		if d, ok := w.down[int(h.ifindex)]; ok && time.Since(d.at) < w.table.downFor {
+			return true
+		}
+		if at, ok := w.addrGone[int(h.ifindex)]; ok && fam == 0 && time.Since(at) < w.table.downFor {
 			return true
 		}
 	}
@@ -254,7 +278,7 @@ func (w *mainRouteWatch) downLinks() []int {
 	defer w.mu.Unlock()
 	var out []int
 	for i, d := range w.down {
-		if time.Since(d.at) >= downFor {
+		if time.Since(d.at) >= w.table.downFor {
 			delete(w.down, i)
 			continue
 		}

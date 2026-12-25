@@ -104,6 +104,77 @@ func pinGrowOnlyMatch(ms *ebpf.MapSpec, old *ebpf.Map) bool {
 	return candidate.Compatible(old) == nil
 }
 
+// DropIncompatibleRebuiltPins removes the pins of pinnedRebuiltMaps that
+// this build cannot reuse: their type, key or value size, max_entries or
+// flags differ, as after an upgrade or a downgrade that changed one. The
+// load then creates them anew and empty, as if they had never been pinned;
+// a program an earlier process left attached keeps the map it holds. Run
+// before ReadCollection. It returns the names of the pins it removed.
+func DropIncompatibleRebuiltPins(cfg *config.Config) ([]string, error) {
+	if cfg == nil || !cfg.Setting.PinMaps.Enabled {
+		return nil, nil
+	}
+	spec, err := LoadBpf()
+	if err != nil {
+		return nil, fmt.Errorf("fail to load bpf spec: %w", err)
+	}
+	if err := overrideMapCapacities(spec, cfg); err != nil {
+		return nil, err
+	}
+	return dropIncompatiblePins(spec, PinPath(cfg), pinnedRebuiltMaps)
+}
+
+// DropRebuiltPins removes the pins of pinnedRebuiltMaps, so the load
+// creates them anew and empty: a start that does not keep what an earlier
+// run left in them. A program an earlier process left attached keeps the
+// maps it holds. Run before ReadCollection. It returns the names of the
+// pins it removed.
+func DropRebuiltPins(cfg *config.Config) ([]string, error) {
+	if cfg == nil || !cfg.Setting.PinMaps.Enabled {
+		return nil, nil
+	}
+	var dropped []string
+	for _, name := range pinnedRebuiltMaps {
+		err := os.Remove(filepath.Join(PinPath(cfg), name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return dropped, fmt.Errorf("removing the pinned %s: %w", name, err)
+		}
+		dropped = append(dropped, name)
+	}
+	return dropped, nil
+}
+
+func dropIncompatiblePins(spec *ebpf.CollectionSpec, pinPath string, names []string) ([]string, error) {
+	var dropped []string
+	for _, name := range names {
+		ms, ok := spec.Maps[name]
+		if !ok {
+			continue
+		}
+		path := filepath.Join(pinPath, name)
+		old, err := ebpf.LoadPinnedMap(path, nil)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err == nil {
+			err = ms.Compatible(old)
+			_ = old.Close()
+		}
+		if err == nil {
+			continue
+		}
+		// Unreadable or of another shape: the load could not reuse it.
+		if rerr := os.Remove(path); rerr != nil {
+			return dropped, fmt.Errorf("removing the pinned %s, which this build cannot use (%v): %w", name, err, rerr)
+		}
+		dropped = append(dropped, name)
+	}
+	return dropped, nil
+}
+
 // MigrateReadOnlyPins prepares the control maps an earlier build pinned for
 // this build's flags.
 //
@@ -285,7 +356,7 @@ func copyMapEntries(from, to *ebpf.Map) error {
 
 // RemoveControlPins removes, at a start with pin_maps off, the control maps
 // an earlier run with pin_maps on left pinned under PinPath: the collection's
-// (pinnedControlMaps), the SID identity rows (SidIdentMapName), and the
+// (pinnedControlMaps and pinnedRebuiltMaps), the SID identity rows (SidIdentMapName), and the
 // copies a migration that stopped half way left beside them. This run keeps
 // its maps unpinned, so what it changes never reaches those pins, and a later
 // start with pin_maps on would otherwise take them back as the state of two
@@ -308,6 +379,7 @@ func RemoveControlPins(cfg *config.Config) ([]string, error) {
 	for _, name := range pinnedControlMaps {
 		names = append(names, name, name+migratingPinSuffix)
 	}
+	names = append(names, pinnedRebuiltMaps...)
 	names = append(names, SidIdentMapName, SidIdentMapName+sidIdentReplacingSuffix)
 	var removed []string
 	var errs error

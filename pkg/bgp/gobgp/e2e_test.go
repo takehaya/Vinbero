@@ -25,13 +25,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// Loopback ports for the two BGP speakers. Non-standard so the test
-// needs no privilege for the listener (BPF map load still needs root).
-const (
-	pe1ListenPort = 10179 // remote PE (route source, plain gobgp)
-	pe2ListenPort = 10180 // Vinbero PE (route sink, gobgp.Session + Applier)
-)
-
 // The VPNv4 route the remote PE advertises across the E2E tests.
 const (
 	e2eVPNPrefix  = "10.0.0.0/24"
@@ -141,6 +134,10 @@ func setupVPNv4Receive(t *testing.T) e2eReceive {
 	applier := apply.NewApplier(mapOps, locMgr, vrfbgp.NewManager(),
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
+	// Loopback ports for the remote PE (route source, plain gobgp) and the
+	// Vinbero PE (route sink, gobgp.Session + Applier).
+	pe1ListenPort, pe2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
+
 	// --- Vinbero PE (PE2): gobgp.Session, the code under test ---
 	pe2 := gobgp.NewSession(zap.NewNop())
 	if err := pe2.Start(ctx, bgp.GlobalConfig{
@@ -172,7 +169,7 @@ func setupVPNv4Receive(t *testing.T) e2eReceive {
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
 			RemoteAddress: "127.0.0.1",
-			RemotePort:    pe2ListenPort,
+			RemotePort:    uint32(pe2ListenPort),
 			LocalAddress:  "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
@@ -267,8 +264,7 @@ func TestE2E_VPNv4BgpToXdpEncap(t *testing.T) {
 	pkt := buildPlainIPv4Packet(t, e2eInnerSrc, e2eInnerDst)
 
 	// Run the real XDP program against the collection the Applier populated.
-	opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1500), Repeat: 1}
-	ret, err := r.objs.VinberoMain.Run(&opts)
+	ret, out, err := runVinberoMain(r.objs.VinberoMain, pkt)
 	if err != nil {
 		t.Fatalf("BPF_PROG_TEST_RUN: %v", err)
 	}
@@ -284,7 +280,28 @@ func TestE2E_VPNv4BgpToXdpEncap(t *testing.T) {
 
 	outerSrc := netip.MustParseAddr(e2eLocatorPfx).As16()
 	sid := netip.MustParseAddr(e2eServiceSID).As16()
-	verifyEncapTowardSID(t, opts.DataOut, outerSrc, sid, e2eInnerSrc, e2eInnerDst)
+	verifyEncapTowardSID(t, out, outerSrc, sid, e2eInnerSrc, e2eInnerDst)
+}
+
+// runVinberoMain runs prog once on pkt. The test run returns the metadata
+// the program leaves in front of the frame; the 4 zero bytes vinbero_main
+// writes on entry (src/core/xdp_meta.h) are taken off.
+func runVinberoMain(prog *ebpf.Program, pkt []byte) (uint32, []byte, error) {
+	type xdpMd struct{ Data, DataEnd, DataMeta, IngressIfindex, RxQueueIndex, EgressIfindex uint32 }
+	var ctxOut xdpMd
+	opts := ebpf.RunOptions{
+		Data: pkt, DataOut: make([]byte, 1600), Repeat: 1,
+		Context: xdpMd{DataEnd: uint32(len(pkt))}, ContextOut: &ctxOut,
+	}
+	ret, err := prog.Run(&opts)
+	if err != nil {
+		return 0, nil, err
+	}
+	out := opts.DataOut
+	if ctxOut.Data == 4 && len(out) >= 4 && bytes.Equal(out[:4], make([]byte, 4)) {
+		out = out[4:]
+	}
+	return ret, out, nil
 }
 
 // buildPlainIPv4Packet assembles an Ethernet/IPv4/ICMP echo frame.

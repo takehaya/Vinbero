@@ -170,7 +170,7 @@ func TestMUPRekeyDeleteFailureRetainsRecoveryDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithHeadendWriter(r))
-	st := &mupSessionState{route: bgp.MUPRoute{RD: "65000:7", Endpoint: "192.0.2.1", TEID: 1, TEIDLen: 32}, installedSID: "fd00:2::1", instance: 0}
+	st := &mupSessionState{mupSessionPath: mupSessionPath{route: bgp.MUPRoute{RD: "65000:7", Endpoint: "192.0.2.1", TEID: 1, TEIDLen: 32}}, installedSID: "fd00:2::1", instance: 0}
 	m.owners4[recoveryKey4(0, "192.0.2.1", 1, 32)] = owner
 	dp := a.mupT2STDataPlane(netip.MustParseAddr(st.route.Endpoint), st.route.Endpoint)
 	if err := a.acquireMUPGate(0, dp.gatePrefix, dp.gateMode, bpf.OwnerBGPMUPGate(65000), dp.createGate); err != nil {

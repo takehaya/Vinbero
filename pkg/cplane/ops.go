@@ -69,6 +69,11 @@ type PluginOps struct {
 	// inputCleanupStrict: the owed cleanup removes every headend, not only
 	// outputs without a source.
 	inputCleanupStrict bool
+	// inputCleanedStrictly: a strict cleanup removed every output of the
+	// owner since the last replay began. Nothing writes one while the input
+	// is not ready, so a further input failure before the next replay owes
+	// no cleanup (failInputAs). Guarded by mu.
+	inputCleanedStrictly bool
 	// handoffUnclean, handoffDecided, handoffKept coordinate the handoff
 	// decision with late reports from a replaced generation. Guarded by mu.
 	handoffUnclean bool
@@ -789,10 +794,14 @@ func (p *PluginOps) RetryPending() {
 		return
 	}
 	if p.strictInputs && !p.inputReady {
-		fault := p.inputFault
+		owed := p.inputCleanupPending
 		p.mu.Unlock()
-		if fault != "" {
-			_ = p.cleanupInput()
+		// Only a cleanup owed or failed runs again. One that succeeded
+		// removed what the failure left, and nothing is written while the
+		// input is not ready: running it again before every batch would
+		// read both headend maps under the apply lock all plugins share.
+		if owed {
+			p.retryInputCleanup()
 		}
 		// A plugin whose routes come from ADVERTISE alone re-derives
 		// them during a replay too (bindingEditWaitsLocked).
@@ -1610,6 +1619,7 @@ func (p *PluginOps) BeginInstance() {
 		p.inputReady = false
 		p.inputReplaying = true
 		p.inputFault = ""
+		p.inputCleanedStrictly = false
 		p.startGroupEpochLocked()
 	}
 }

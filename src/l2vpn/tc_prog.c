@@ -114,18 +114,36 @@ static __always_inline bool tc_pop_neigh_vlan_tags(struct __sk_buff *skb)
     return !skb->vlan_present;
 }
 
+// Mode 2: Encap — a clone Mode 1 made, with its request in cb[]
+// (l2vpn/tc_bum.h). A request for a BD or slot that cannot be is dropped:
+// the key fields are 16 bits wide, and a cut value would name another peer.
+// So is one for a peer the flood does not send to (tc_bum_clone_slot): a
+// request on an AC may be bytes a sender chose.
+static __always_inline int tc_take_copy(struct __sk_buff *skb)
+{
+    __u32 bd_id = skb->cb[1];
+    __u32 index = skb->cb[2];
+    if (bd_id == 0 || bd_id > 0xffff || index >= MAX_BUM_NEXTHOPS)
+        goto drop;
+    struct bd_peer_key pk = { .bd_id = (__u16)bd_id, .index = (__u16)index };
+    struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
+    if (!pe || pe->flood_exclude || tc_peer_on_ac_segment(bd_id, index, skb->cb[4], skb->cb[3]))
+        goto drop;
+    if (pe->mode == SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
+        return tc_do_single_pe_encap_red(skb, bd_id, index);
+    return tc_do_single_pe_encap(skb, bd_id, index);
+
+drop:
+    STATS_INC(STATS_BUM_TC_COPY_DROP, skb->len);
+    return TC_ACT_SHOT;
+}
+
 SEC("tc")
 int vinbero_tc_ingress(struct __sk_buff *skb)
 {
-    // Mode 2: Encap — a clone Mode 1 made, on the copy device or back on
-    // its source AC, with its request in cb[] (l2vpn/tc_bum.h)
-    if (tc_cb_is_copy(skb)) {
-        struct bd_peer_key pk = { .bd_id = (__u16)skb->cb[1], .index = (__u16)skb->cb[2] };
-        struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
-        if (pe && pe->mode == SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
-            return tc_do_single_pe_encap_red(skb, skb->cb[1], skb->cb[2]);
-        return tc_do_single_pe_encap(skb, skb->cb[1], skb->cb[2]);
-    }
+    // A copy on the copy device or back on its source AC.
+    if (tc_cb_is_copy(skb))
+        return tc_take_copy(skb);
 
     // A packet whose next hop has no neighbour entry, after a decap into a
     // VRF, on a configured adjacency or towards the gNB of End.M.GTP4.E /
@@ -154,6 +172,23 @@ int vinbero_tc_ingress(struct __sk_buff *skb)
     __u16 vlan_id;
     if (!tc_read_bum_meta(skb, &vlan_id))
         return TC_ACT_OK;
+
+    // A copy an earlier program of the layout before the copy device made
+    // (TC_CB_ENCAP_MAGIC): it shares the BUM metadata of its frame, and is
+    // on its source AC. Dispatched again, it would be flooded a second time.
+    if (skb->cb[0] == TC_CB_ENCAP_MAGIC && skb->cb[3] == vlan_id && tc_cb_names_ac(skb)) {
+        skb->cb[4] = skb->ifindex;
+        return tc_take_copy(skb);
+    }
+    // A copy tc did not take, with either marker: in flight on the copy
+    // device while it was unnamed, or a request that does not name its AC's
+    // circuit (an AC deleted or moved to another BD while it was on its way,
+    // or bytes a sender chose). It is not flooded again, nor given to the
+    // stack of the device it is on.
+    if (skb->cb[0] == TC_CB_COPY_MAGIC || skb->cb[0] == TC_CB_ENCAP_MAGIC) {
+        STATS_INC(STATS_BUM_TC_COPY_DROP, skb->len);
+        return TC_ACT_SHOT;
+    }
 
     return tc_dispatch_bum_clones(skb, vlan_id);
 }

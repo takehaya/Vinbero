@@ -84,6 +84,23 @@ type inputDelivery struct {
 	// manager.
 	sources *sourceTracker
 	sweeper *sweeper
+	// skipped is told of a route skipped as unnamed (unnamedRoute); nil
+	// outside a manager.
+	skipped func(*v1.PluginRoute)
+}
+
+// unnamedRoute reports whether r is a path the host could not encode and
+// cannot name: it carries an encoding error and no identity. The plugin
+// is never shown it, and could not name it in a group either, so such a
+// route is counted and skipped rather than failing the input. A path the
+// plugin was shown keeps its identity when it later fails to encode
+// (routeContexts withdraws it then).
+func unnamedRoute(r *v1.PluginRoute) bool {
+	if r == nil || r.BgpPath == nil || r.BgpPath.EncodingError == "" {
+		return false
+	}
+	_, ok := inputSDKRoute(r).BGPKey()
+	return !ok
 }
 
 // tracker is the plugin's source tracker, nil for a plugin without an input
@@ -554,6 +571,12 @@ func (d *inputDelivery) prepareRoute(ev *v1.PluginEvent) (*v1.PluginEvent, error
 	}
 	key, ok := inputSDKRoute(r).BGPKey()
 	if !ok {
+		if unnamedRoute(r) {
+			if d.skipped != nil {
+				d.skipped(r)
+			}
+			return nil, nil
+		}
 		return nil, fmt.Errorf("input: missing canonical path identity")
 	}
 	previous := d.held[key]

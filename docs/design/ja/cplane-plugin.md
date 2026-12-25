@@ -620,8 +620,15 @@ instance が替わらないときより多く消すことがあります。
 
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
-`max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
-始まるまで有効な source はありません。composition の headend、source を挙げ
+`max_paths` の 4 倍に 512 (queue と hold が保つ live の event の数) を足した数を
+超えたときは入力を失ったものとして扱い、次の replay が始まるまで有効な source は
+ありません。どの group も挙げず、plugin に渡しておらず、処理中の event も無い path
+は、どの context にも入れない event (どの grant にも合わない経路) では記録せず、
+その event を queue にも入れません。そのため、queue があふれてもこのような event で
+入力を失うことはありません。ただし、replay の開始が queue にある間と公開前の replay の間は、
+このような event もほかの event と同じく記録して queue に入れます。記録する path が上限を
+超えている間と、host が encode できた path の context を input policy が求められないときは、
+記録せずに queue に入れます (後者では worker が入力を失敗させます)。composition の headend、source を挙げ
 ない group、local SID、広告は、この節の対象外です。
 
 ### 入力の喪失と T_stale
@@ -703,6 +710,14 @@ owner の出力を全部消します。対象は、不正な入力、path の識
 `max_paths` の超過、plugin の `INPUT_INCOMPLETE`、記録する path の上限の超過です。
 source を挙げる group を残す削除の途中でこの障害が起きたときも、local SID は
 すべての group を消した後に解放します。
+host が decode できても encode し直せない NLRI (各 field の後ろに余分な octet がある MUP
+の経路など) の path は、decode した値から host が求めた識別子を保ちます。この path は
+どの context にも入らず、その path を渡されていた plugin には withdraw が届きます。
+encode に失敗し、識別子も求められない event は障害にしません。plugin はその path を
+名指しできないので、host は live でも replay でもその event を飛ばし、warning を log に
+出し (最初の 1 回と 1,000 回ごと)、`Manager.StatsFor` が返す plugin の stats の
+`UnnamedRoutes` に数えます。この数は API では返しません。このような live の event は
+queue に入れないので、捨てられることも queue を埋めることもありません。
 
 入力は、障害の後の replay を plugin がすべて受け取り、その replay を公開した時点で
 戻ります。live の event では戻りません。記録する path の上限の超過では、入力の喪失と
@@ -717,12 +732,15 @@ source を挙げる group を残す削除の途中でこの障害が起きたと
 ときは、障害がその replay を取り消したり遅らせたりすることはなく、
 障害の後に入力を失ったときもすぐ replay します。
 
-上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。replay 1 回では、
+上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。待ちは replay の
+終わりからではなく失敗した batch から数えるので、残りの経路に待ちより長くかかる replay では、
+終わるとすぐに次の replay が始まります。replay 1 回では、
 host が rib からその plugin の family の経路を読んで event にし (10,000 経路なら
 10,000 個)、input policy で照合し、`max_paths` 個までの path を plugin に渡します。
-上限を超える path を含む batch は plugin に渡さずに失敗させます。失敗した後は、
-後続の batch ごとに出力の削除をやり直します (削除するものは残っていません)。replay を待つ間は
-`delivery_idle` が false です。
+上限を超える path を含む batch は plugin に渡さずに失敗させます。出力の削除は
+失敗した入力につき 1 回です。また失敗する後続の batch と、次の replay までの live の event
+では削除をやり直さず、replay がまた失敗したときにもう 1 回削除します。失敗した削除は
+成功するまでやり直します。replay を待つ間は `delivery_idle` が false です。
 
 host は原因を障害ごとに 1 回 warning として log に出します。同じ原因で replay が
 また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
@@ -1258,12 +1276,14 @@ install は VRF 名を ifindex へ解決してから grant を書くまでこの
 が解放中の ifindex を指すことがなくなります。install が先なら VrfDelete のチェックが
 grant を見て削除を拒み、VrfDelete が先なら device が消えて install の解決が失敗します。
 この lock は最内側でだけ取り、内側では VRF manager 自身の lock と BPF map しか触らないので
-applyMu や VRF mutation mutex と deadlock しません。VRF mutation mutex をそのまま grant lock に
-流用すると deadlock します。binding 更新は mutation mutex を持ったまま `ReconcileAdvertised`
-で applyMu を取り (mutation mutex から applyMu)、plugin install は applyMu を持ったまま
-mutation mutex を取る (applyMu から mutation mutex) ので、この 2 経路が逆順になるからです。
-VrfDelete 自身は applyMu を取りませんが mutation mutex を binding 側と共有するため、流用すれば
-同じ輪に巻き込まれます。専用の leaf lock はこの逆転に関与しないので安全に閉じられます。
+applyMu や VRF mutation mutex と deadlock しません。VRF mutation mutex は grant lock に流用
+しません。plugin install は applyMu を持ったまま grant lock を取るので、mutation mutex を
+grant lock にすると install が VRF の RPC をすべて待つことになり、mutation mutex を持ったまま
+applyMu を待つ経路があれば deadlock します (mutation mutex から applyMu、applyMu から
+mutation mutex)。binding 更新は mutation mutex の下で applyMu を取りません。mutation mutex を
+放してから `ReconcileAdvertised` で applyMu を取ります。各 plugin の applyMu と GoBGP を待つ間、
+mutation mutex を取る VRF、bridge、CNI、SID port check の RPC を止めないためです。
+専用の leaf lock はこの逆転に関与しないので安全に閉じられます。
 install 側の resolve は manager の記録に加えて kernel の device 実在も照合します。teardown が
 netlink まで済んで state の persist だけ失敗した VrfDelete は error を返して manager に旧記録を
 残すので、manager だけを信じると解放済み ifindex へ grant を書けてしまうためです。
@@ -1336,7 +1356,7 @@ aux の bytes か decap の VRF を持つ宣言への置き換えは、そのた
 有効なときは上の decap VRF と同じように名前を新しい address へ handover し、無効なときは entry を
 消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
-withdraw しないまま作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
+withdraw しないまま作り直します。作り直しに失敗しても、store の有無にかかわらず SID は address を保ちます。次の宣言は参照広告を withdraw してから、同じ address に作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
 scope の外の SID として外すからです。slot を移すときは、古い slot と新しい slot の両方を
 scope に入れて再登録します。
 
@@ -2392,8 +2412,6 @@ Copilot が行数上限でレビューできないためです。以後の追加
   あるのに無名の producer を共有しています。EVPN の withdraw は producer を
   見ずに path を消すので、名前を付けるだけでは足りません。
 - inventory 導入前の local SID と、再起動を跨ぐ広告の追跡。
-- binding 再導出を RPC の critical section の外へ出す。いま commitBinding は共有
-  mutex を握ったまま全 plugin の経路を再広告します。
 - 起動時に decap-grant map を kernel と突き合わせて stale な grant を刈る
   reconcile (data plane 境界の節)。
 - control plane half と data plane half の identity と readiness の結合

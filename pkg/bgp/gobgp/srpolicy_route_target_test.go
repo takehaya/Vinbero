@@ -18,18 +18,12 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
-// Loopback ports of the SR Policy route target tests. A gobgp listener on a
-// non-standard port needs no privilege.
-const (
-	srpRTSenderPort   = 10301
-	srpRTReceiverPort = 10302
-)
-
 // srpRTSender starts a Session that advertises SR Policies to a plain gobgp
 // receiver over iBGP on loopback, and returns both once the session is up.
 func srpRTSender(t *testing.T) (*gobgp.Session, *gobgpsrv.BgpServer) {
 	t.Helper()
 	ctx := context.Background()
+	srpRTSenderPort, srpRTReceiverPort := gobgp.FreePort(t), gobgp.FreePort(t)
 
 	rcv := gobgpsrv.NewBgpServer()
 	go rcv.Serve()
@@ -41,7 +35,7 @@ func srpRTSender(t *testing.T) (*gobgp.Session, *gobgpsrv.BgpServer) {
 	}
 	if err := rcv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf:      &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65000},
-		Transport: &gobgpapi.Transport{RemoteAddress: "127.0.0.1", RemotePort: srpRTSenderPort, LocalAddress: "127.0.0.1"},
+		Transport: &gobgpapi.Transport{RemoteAddress: "127.0.0.1", RemotePort: uint32(srpRTSenderPort), LocalAddress: "127.0.0.1"},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_IP6, Safi: gobgpapi.Family_SAFI_SR_POLICY},
 		}}},
@@ -55,7 +49,7 @@ func srpRTSender(t *testing.T) (*gobgp.Session, *gobgpsrv.BgpServer) {
 	}
 	t.Cleanup(func() { _ = snd.Stop(ctx) })
 	if err := snd.AddPeer(ctx, bgp.PeerConfig{
-		Neighbor: "127.0.0.1", RemotePort: srpRTReceiverPort, PeerASN: 65000,
+		Neighbor: "127.0.0.1", RemotePort: uint16(srpRTReceiverPort), PeerASN: 65000,
 		HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
 		Families: []bgp.Family{bgp.FamilySRPolicyIPv6},
 	}); err != nil {
@@ -152,11 +146,6 @@ func TestSession_SRPolicyCarriesNoAdvertiseOrRouteTargets(t *testing.T) {
 	}
 }
 
-const (
-	srpRTHeadendSenderPort = 10303
-	srpRTHeadendPort       = 10304
-)
-
 // A headend (Session with BGP Identifier 192.0.2.12) receives three
 // candidates of one SR Policy: one whose route target names it, one for
 // another headend, and one with NO_ADVERTISE. Both the live stream and the
@@ -164,7 +153,8 @@ const (
 // 4.2.2).
 func TestSession_ReceivedSRPolicyForAnotherHeadendIsMarked(t *testing.T) {
 	ctx := context.Background()
-	start := func(id string, port int32, peerPort uint16) *gobgp.Session {
+	srpRTHeadendSenderPort, srpRTHeadendPort := gobgp.FreePort(t), gobgp.FreePort(t)
+	start := func(id string, port, peerPort int32) *gobgp.Session {
 		t.Helper()
 		s := gobgp.NewSession(zap.NewNop())
 		if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: id, ListenPort: port}); err != nil {
@@ -172,7 +162,7 @@ func TestSession_ReceivedSRPolicyForAnotherHeadendIsMarked(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = s.Stop(ctx) })
 		if err := s.AddPeer(ctx, bgp.PeerConfig{
-			Neighbor: "127.0.0.1", RemotePort: peerPort, PeerASN: 65000,
+			Neighbor: "127.0.0.1", RemotePort: uint16(peerPort), PeerASN: 65000,
 			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
 			Families: []bgp.Family{bgp.FamilySRPolicyIPv6},
 		}); err != nil {

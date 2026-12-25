@@ -247,7 +247,7 @@ func bgpPeerAddCmd() *cli.Command {
 
 func bgpPeerUpdateCmd() *cli.Command {
 	flags := append(bgpPeerUpdateFlags(),
-		&cli.BoolFlag{Name: "do-soft-reset-in", Usage: "Automatically perform inbound soft reset if required"},
+		&cli.BoolFlag{Name: "do-soft-reset-in", Usage: "Also do the inbound soft reset the update needs, if any (the reply then says needs_soft_reset_in=false)"},
 	)
 	return &cli.Command{
 		Name:  "update",
