@@ -1,13 +1,17 @@
 package bpf
 
 import (
+	"errors"
 	"testing"
+
+	"github.com/cilium/ebpf"
 )
 
 // An operator peer created again with the same entry and ESI keeps its one
 // slot, so each BUM frame still reaches it once. A peer that differs in its
 // segments or ESI, and a peer of the same entry that BGP owns, is another
-// peer. The repeat points the reverse entry it names at the slot it kept.
+// peer. The repeat leaves the slot it kept with the reverse entry it names,
+// and takes over an identical peer that has no owner record.
 func TestCreateOperatorBdPeerKeepsOneSlotPerPeer(t *testing.T) {
 	m := newXDPTestHelper(t).mapOps
 	var noESI [ESILen]byte
@@ -42,14 +46,29 @@ func TestCreateOperatorBdPeerKeepsOneSlotPerPeer(t *testing.T) {
 	if i, created := create(rangeTestPeer(t, 3, false), noESI, rangeTestSrc(3)); i != 4 || !created {
 		t.Fatalf("entry of a BGP peer: index %d, created %v, want a slot of its own", i, created)
 	}
-	// The repeat names another remote source: its reverse entry points at
-	// the kept slot too.
+	// The repeat names another remote source: it becomes the slot's only
+	// reverse entry, so the source given before teaches no MAC for it.
 	if i, created := create(rangeTestPeer(t, 2, false), noESI, rangeTestSrc(9)); i != 2 || created {
 		t.Fatalf("repeat with another remote source: index %d, created %v", i, created)
 	}
 	var rv BdPeerReverseVal
 	if err := m.objs.BdPeerReverseMap.Lookup(&BdPeerReverseKey{BdId: 100, SrcAddr: rangeTestSrc(9)}, &rv); err != nil || rv.Index != 2 {
 		t.Fatalf("reverse entry of the repeat: %+v, %v, want index 2", rv, err)
+	}
+	if err := m.objs.BdPeerReverseMap.Lookup(&BdPeerReverseKey{BdId: 100, SrcAddr: rangeTestSrc(2)}, &rv); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("reverse entry of the source given before: %+v, %v, want none", rv, err)
+	}
+
+	// A peer left without an owner record, as pins of a version without
+	// them hold, is the operator's: the repeat takes it over.
+	if err := m.bdPeerOwners.Delete(&BdPeerKey{BdId: 100, Index: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if i, created := create(rangeTestPeer(t, 2, false), noESI, rangeTestSrc(9)); i != 2 || created {
+		t.Fatalf("repeat of an ownerless peer: index %d, created %v, want index 2 kept", i, created)
+	}
+	if tag, ok, err := m.GetBdPeerOwner(100, 2); err != nil || !ok || tag != OwnerRPC {
+		t.Fatalf("owner of the kept slot: %q %v %v, want %q", tag, ok, err, OwnerRPC)
 	}
 
 	peers, err := m.ListBdPeers()
