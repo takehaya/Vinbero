@@ -320,7 +320,7 @@ type SrPolicyCandidate struct {
 	SegmentMeta         []*SrPolicySegmentMeta `protobuf:"bytes,6,rep,name=segment_meta,json=segmentMeta,proto3" json:"segment_meta,omitempty"`                           // Optional per-segment SRv6 behavior & structure metadata.
 	RouteTargets        []string               `protobuf:"bytes,7,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`                        // Received path: the BGP Identifiers its IPv4-address Route Targets name. Empty for a local path.
 	NotForThisHeadend   bool                   `protobuf:"varint,8,opt,name=not_for_this_headend,json=notForThisHeadend,proto3" json:"not_for_this_headend,omitempty"`    // Received path with Route Targets none of which is this node's BGP Identifier (RFC 9830 Section 4.2.2): kept, never active.
-	InvalidSegmentLists []string               `protobuf:"bytes,9,rep,name=invalid_segment_lists,json=invalidSegmentLists,proto3" json:"invalid_segment_lists,omitempty"` // Received path: each Segment List that cannot be used and why, as "segment list <n>: <reason>", or the reason alone when the path carries no Segment List to judge (RFC 9256 Section 5.1). It is not in segments; a path with no valid list is never active.
+	InvalidSegmentLists []string               `protobuf:"bytes,9,rep,name=invalid_segment_lists,json=invalidSegmentLists,proto3" json:"invalid_segment_lists,omitempty"` // Received path (the one selected for the candidate): each Segment List that cannot be used and why, as "segment list <n>: <reason>", or the reason alone when the path carries no Segment List to judge (RFC 9256 Section 5.1). It is not in segments; a path with no valid list is never active.
 }
 
 func (x *SrPolicyCandidate) Reset() {

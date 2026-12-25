@@ -303,8 +303,9 @@ func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) (bgp.Weighted
 // its metadata, or the reason Vinbero cannot use the segment. Only a Type B
 // segment (an SRv6 SID) is used. A Type A segment is an SR-MPLS label, which
 // an SRv6 headend cannot put on a packet (RFC 9256 Section 5.1 also makes a
-// list mixing SR-MPLS and SRv6 segments invalid). Types C to H carry SR-MPLS
-// SIDs too. Types I to K name an IPv6 node or adjacency and may carry its
+// list mixing SR-MPLS and SRv6 segments invalid). Types C to H are SR-MPLS
+// segments too: they name a node or adjacency and may carry its SR-MPLS SID.
+// Types I to K name an IPv6 node or adjacency and may carry its
 // SRv6 SID (RFC 9831); without one, only a topology database, which Vinbero
 // does not have, could resolve them. GoBGP decodes none of Types C to K
 // today (see decodeSRPolicyTunnel), and one it ever hands over is refused by

@@ -64,4 +64,11 @@ func TestSRPolicyTable_CandidateWithOnlyInvalidListsIsListedAndLoggedOnce(t *tes
 	if n := logs.FilterMessage(msg).Len(); n != 2 {
 		t.Errorf("refusal logged %d times after a path for another headend, want still 2", n)
 	}
+
+	// The same path sent again for this headend is logged.
+	other.NotForThisHeadend = false
+	tbl.apply(policy(100, ep.String(), other), testSource, false)
+	if n := logs.FilterMessage(msg).Len(); n != 3 {
+		t.Errorf("refusal logged %d times after the path became one for this headend, want 3", n)
+	}
 }

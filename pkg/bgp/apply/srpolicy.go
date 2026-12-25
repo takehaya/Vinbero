@@ -370,11 +370,14 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 
 // logInvalidSegmentLists logs the Segment Lists of cp, src's new path for a
 // candidate, that cannot be used, once: when they differ from those of prev,
-// the path src sent before (the zero path when there was none). A path meant
-// for other headends only is not logged: it never becomes active here.
+// the path src sent before (the zero path when there was none), or when the
+// path has just become one for this headend. A path meant for other headends
+// only is not logged: it never becomes active here.
 func (t *srPolicyTable) logInvalidSegmentLists(p bgp.SRPolicy, src bgp.PathSource, cp, prev bgp.CandidatePath) {
-	if cp.NotForThisHeadend || len(cp.InvalidSegmentLists) == 0 ||
-		slices.Equal(cp.InvalidSegmentLists, prev.InvalidSegmentLists) {
+	if cp.NotForThisHeadend || len(cp.InvalidSegmentLists) == 0 {
+		return
+	}
+	if !prev.NotForThisHeadend && slices.Equal(cp.InvalidSegmentLists, prev.InvalidSegmentLists) {
 		return
 	}
 	reasons := make([]string, len(cp.InvalidSegmentLists))

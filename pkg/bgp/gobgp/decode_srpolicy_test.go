@@ -203,7 +203,8 @@ func (j *typeJ) String() string               { return "Type J" }
 func (j *typeJ) MarshalJSON() ([]byte, error) { return []byte(`"Type J"`), nil }
 
 // GoBGP does not decode segments of Type C to K. With RFC 7606 error
-// handling, which GoBGP turns on for every neighbor by default, it discards
+// handling, which GoBGP turns on for every neighbor by default (TreatAsWithdraw
+// in SetDefaultNeighborConfigValues; Vinbero leaves it so), it discards
 // the Tunnel Encapsulation attribute that carries one and keeps the session
 // and the NLRI. The path then reaches Vinbero without a tunnel and its
 // candidate is invalid, never installed with the Type J segment left out.
