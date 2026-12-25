@@ -37,9 +37,16 @@ graph LR
 One bridge domain (bd 100) stretched over SRv6. All three PEs are in provider AS
 65100 and peer iBGP in a full mesh over their loopbacks
 (`2001:db8:ff::1` / `::2` / `::3`) carrying the EVPN family. `ce-mh` reaches both
-`pe1` and `pe2` through a shared Linux bridge with a pinned MAC, so the same
-customer MAC is learned on the one Ethernet Segment ES-1
-(`00:00:00:00:00:00:00:00:00:01`). `core` is a plain IPv6 router that forwards by
+`pe1` and `pe2` through a bond of its two links (a LAG) with a pinned MAC, so
+the same customer MAC is learned on the one Ethernet Segment ES-1
+(`00:00:00:00:00:00:00:00:00:01`). An All-Active segment needs a LAG
+(RFC 7432 Section 8.5). A CE that bridged its two links instead would send the
+BUM one PE delivers (the DF, or either PE before the election) back out on the
+other link, and the other PE would take the remote hosts' MACs as moved onto
+the segment; a bridged network without a LAG belongs on a Single-Active
+segment. The bond is balance-rr, which spreads the frames of a flow over both
+links rather than hashing them to one as the RFC's CE does; no step depends on
+it. `core` is a plain IPv6 router that forwards by
 the outer header.
 
 ## What it proves
@@ -59,7 +66,9 @@ the outer header.
    `pe2`'s End.DT2M reaches the dual-homed `ce-mh` **exactly once**: the DF
    (`pe1`) forwards while the non-DF (`pe2`) drops at `es_rx_verdict`, and
    split-horizon prevents either PE re-flooding the other's BUM back to the
-   shared CE. `ce-remote` therefore sees no duplicate (`DUP!`) replies.
+   shared CE. `ce-remote` therefore sees no duplicate (`DUP!`) replies, and
+   both `pe1` and `pe2` keep the RT2's entry for `ce-remote`'s MAC: no frame of
+   it comes back from the CE onto the segment.
    Before the probes the test waits until every PE's flood list holds the
    other two PEs' End.DT2M SIDs: DF election needs only the `pe1`–`pe2`
    session, and until `pe3` has `pe1`'s RT3 it floods BUM to the non-DF alone.
@@ -97,8 +106,11 @@ make test    SCENARIO=evpn-multihoming
 make destroy SCENARIO=evpn-multihoming
 ```
 
-Needs Docker, containerlab, and sudo. The `vrf` kernel module is not required
-(this is an L2VPN; no customer VRF).
+Needs Docker, containerlab, sudo and the `bonding` kernel module for `ce-mh`,
+which `make deploy` loads with `max_bonds=0` (loaded on demand from the
+container, it would add a `bond0` to the host). Load it without a `mode`
+option: the test checks that the bond is balance-rr. The `vrf` kernel module is not required (this is an
+L2VPN; no customer VRF).
 
 ## How it is wired
 

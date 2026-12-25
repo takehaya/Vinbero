@@ -20,6 +20,9 @@ import (
 // together. *vinbero.L2Circuits satisfies it.
 type l2CircuitBook interface {
 	Create(vinbero.L2Circuit) error
+	// CheckCreated warns about the bridge-domain setups that the circuits
+	// one request created are part of.
+	CheckCreated([]vinbero.L2Circuit)
 	Delete(ifindex uint32, vlan uint16) error
 	DeleteVanished(name string, vlan uint16) (bool, error)
 	Flush() (uint32, error)
@@ -177,7 +180,9 @@ func ifindexToName(ifindex uint32) string {
 	return ""
 }
 
-// HeadendL2Create creates Headend L2 entries
+// HeadendL2Create creates Headend L2 entries. The setup check of the
+// circuits it created reads the host's links once for the request, after
+// the VRF lock is released.
 func (s *HeadendL2Server) HeadendL2Create(
 	ctx context.Context,
 	req *connect.Request[v1.HeadendL2CreateRequest],
@@ -186,12 +191,22 @@ func (s *HeadendL2Server) HeadendL2Create(
 		Created: make([]*v1.HeadendL2, 0),
 		Errors:  make([]*v1.OperationError, 0),
 	}
+	created := s.createCircuits(req.Msg.HeadendL2S, resp)
+	if len(created) > 0 {
+		s.circuits.CheckCreated(created)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+// createCircuits creates headends, one at a time, records each outcome in
+// resp and returns the circuits it created, all under vrfMu.
+func (s *HeadendL2Server) createCircuits(headends []*v1.HeadendL2, resp *v1.HeadendL2CreateResponse) []vinbero.L2Circuit {
 	if s.vrfMu != nil {
 		s.vrfMu.Lock()
 		defer s.vrfMu.Unlock()
 	}
-
-	for _, headend := range req.Msg.HeadendL2S {
+	var created []vinbero.L2Circuit
+	for _, headend := range headends {
 		link, err := s.lookupLink(headend.InterfaceName)
 		if err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
@@ -229,7 +244,8 @@ func (s *HeadendL2Server) HeadendL2Create(
 
 		// The book reads the interface again after the write: one deleted
 		// in between would not have its entry removed by the link watcher.
-		err = s.circuits.Create(vinbero.L2Circuit{Link: link, VLAN: uint16(headend.VlanId), Entry: entry, ESI: esi})
+		ckt := vinbero.L2Circuit{Link: link, VLAN: uint16(headend.VlanId), Entry: entry, ESI: esi}
+		err = s.circuits.Create(ckt)
 		if err != nil {
 			reason := err.Error()
 			if errors.Is(err, vinbero.ErrL2InterfaceGone) {
@@ -243,9 +259,9 @@ func (s *HeadendL2Server) HeadendL2Create(
 		}
 
 		resp.Created = append(resp.Created, headend)
+		created = append(created, ckt)
 	}
-
-	return connect.NewResponse(resp), nil
+	return created
 }
 
 // HeadendL2Delete deletes Headend L2 entries

@@ -55,7 +55,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 End.AS と同じ構造ですが、CACHE を静的設定でなく往路のパケットから学習します。往路は endpoint の標準処理 (SL 減算、DA 更新) を outer に行ったあと、前置できる完成形の outer IPv6 + SRH を `ad_cache_map` に IFACE-IN circuit 単位で保存します。復路は cache を前置して payload_len を再計算するだけです。
 
-SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。
+SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。SRH の Next Header が SID の扱う payload の種類 (IPv4 は 4、IPv6 は 41、Ethernet は 143) でないパケットも、cache を触る前に drop します。どのみち decap で drop されるパケットであり、そのヘッダが cache に入ると、復路はその Next Header に合わないサービスのパケットを、正しい往路のパケットが cache を書き直すまで drop するためです。復路も、cache した SRH の Next Header に合わないパケットを drop します。L3 の回線では、front door が EtherType しか確かめないので、IP の version がその Next Header の示すものでないパケットを、Ethernet の回線では、Next Header が Ethernet (143) でなければどのフレームも drop します。
 
 ### update-skip
 
@@ -83,7 +83,7 @@ inner はサービス由来で信頼境界の外側です。この変更前は l
 
 往路は SL を減算して DA を Segment List[0] (最終 segment) に書き換え、SRH を残したままサービスへ渡します。inner は L3 のみです。配送は静的 MAC 必須です。masquerade 後の DA は chain の最終宛先を指すため、FIB lookup するとサービスを素通りするためです。
 
-復路は in-packet の SRH から DA を Segment List[SL] に復元して FIB へ渡します。SL は変更しません。復元後の DA はパケットごとに SRH から決まり、どの map にもありません。そのため vinberod は、この DA の underlay の next hop を managed の neighbour にできません ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))。IFACE-IN が閉じた VRF table の VRF device に enslave されていると、neighbour が未解決のパケットは kernel に渡っても VRF table で止まります。その next hop の neighbour は、ほかの通信で解決されている必要があります。書き換え前に DA が Segment List[0] であることを確認します。往路の masquerade が必ず DA = Segment List[0] を書くので、それ以外の DA を持つパケットはこの proxy を通っていません。検証を省くと、IFACE-IN にパケットを置ける者による任意宛先注入 primitive になります。
+復路は in-packet の SRH から DA を Segment List[SL] に復元して FIB へ渡します。SL は変更しません。復元後の DA はパケットごとに SRH から決まり、どの map にもありません。そのため vinberod は、この DA の underlay の next hop を managed の neighbour にできません ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))。IFACE-IN が閉じた VRF table の VRF device に enslave されていると、neighbour が未解決のパケットは kernel に渡っても VRF table で止まります。その next hop の neighbour は、ほかの通信で解決されている必要があります。書き換え前に DA が Segment List[0] であることを確認します。往路の masquerade が必ず DA = Segment List[0] を書くので、それ以外の DA を持つパケットはこの proxy を通っていません。この検証は masquerade の形でないパケットを断るだけで、サービスに対する防御にはなりません。比べる 2 つの値はどちらもサービスが書くので、DA = Segment List[0] = V、SL 0 (あるいは好きな segment list) で送るサービスは検証を通り、パケットは SR domain の Segment List[SL] (別の tenant の SID を含みます) へ転送されます。そのため End.AM は、復元する DA についてサービスを信頼します。サービスを信頼できないときは、復路で segment list をパケットではなく SID の設定や cache から取る End.AS か End.AD を使うか、回線のパケットが届いてよい SID を filter で絞ってください。
 
 ## fail-closed 方針
 
@@ -106,7 +106,7 @@ IPv4 の link-local (169.254.0.0/16) 宛てと subnet の directed broadcast 宛
 
 ## 信頼境界
 
-IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp と AM の DA 検証はこの前提に基づきます。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
+IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp はこの前提に基づき、IP の version はサービスが書くので、End.AD が復路の payload を cache した Next Header と照らす検査も同じです。AM の DA 検証はこの前提には基づかず、End.AM は復元する DA についてサービスを信頼します ([End.AM](#endam-masquerading-proxy))。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
 
 ## End.AN SR-aware native
 
