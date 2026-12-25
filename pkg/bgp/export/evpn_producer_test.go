@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"go.uber.org/zap"
@@ -107,7 +108,8 @@ func TestEVPNExporterWithdrawsMACIPOfAHostOnAnotherPE(t *testing.T) {
 	e.OnLocalMAC(100, mac, true)
 	fdb.entries[mac.String()] = &bpf.FdbEntry{IsRemote: 1}
 	e.WithdrawGoneMACs()
-	if n := len(adv.withdrawn); n != 3 || adv.withdrawn[1] != host && adv.withdrawn[2] != host {
+	macOnly := bgp.EVPNMACKey{RD: host.RD, MAC: host.MAC}
+	if len(adv.withdrawn) != 3 || !slices.Contains(adv.withdrawn[1:], host) || !slices.Contains(adv.withdrawn[1:], macOnly) {
 		t.Fatalf("withdrawn = %+v, want the MAC-only and the MAC+IP RT2 of the moved host", adv.withdrawn)
 	}
 	// While the MAC stays remote, neither the neighbour nor the pass brings

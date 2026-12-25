@@ -213,8 +213,9 @@ func (e *EVPNExporter) advertiseHostsOfMACLocked(bdID uint16, st *bdState, key b
 }
 
 // withdrawGoneHostsLocked withdraws the MAC+IP RT2 of every advertised host
-// whose MAC fdb_map holds as remote, and reports whether it withdrew one. The hosts stay in localHosts, so they are advertised again
-// once their MAC is (advertiseHostsOfMACLocked). The caller holds e.mu.
+// whose MAC fdb_map holds as remote, and reports whether it withdrew one.
+// The hosts stay in localHosts, so they are advertised again once their MAC
+// is local (advertiseHostsOfMACLocked). The caller holds e.mu.
 func (e *EVPNExporter) withdrawGoneHostsLocked(bdID uint16, st *bdState) bool {
 	withdrew := false
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
