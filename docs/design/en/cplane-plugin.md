@@ -704,10 +704,11 @@ not keep the EVPN FDB entries and BD peers forwarding, an FDB entry that cannot 
 only the BD peer it points at, and service entries that cannot be deleted do not keep the
 headends: the others are deleted all the same, and the deletion reports the failure. The other
 flushes (unregistration, a narrowed scope) do the same. A composition prunes the uplinks and
-the EVPN entries it no longer names apart, and when an uplink cannot be written it still writes
-its EVPN entries. Within its EVPN entries, though, an FDB entry that cannot be deleted keeps the
-stale BD peers until the retry: deleting a peer deletes the MACs the composition moves to
-another peer, and those are written only after a prune that succeeded. In addition to the worker's timer, the
+the EVPN entries it no longer names separately, and when an uplink cannot be written it still
+writes its EVPN entries. A composition that names MACs, though, keeps its stale BD peers until
+the retry when an FDB entry or a peer cannot be deleted: deleting a peer deletes the MACs the
+composition moves to another peer, and those are written only after a prune that succeeded.
+In addition to the worker's timer, the
 sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that

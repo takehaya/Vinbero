@@ -406,10 +406,10 @@ func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, f
 // pruneStaleEVPN removes the owner's FDB entries the declaration does not
 // name, then its peers the declaration does not keep, each with the FDB
 // entries that point at it. The restored entries no declaration took over
-// (rs) stay. When the declaration names no MAC (a flush), an FDB entry
-// that cannot be removed keeps only the peer it points at
-// (pruneStalePeers). A declaration that names MACs stops at the first
-// failure instead: removing a stale peer removes the MACs the declaration
+// (rs) stay. When the declaration names no MAC (a flush, or a composition
+// without MACs), an FDB entry that cannot be removed keeps only the peer
+// it points at (pruneStalePeers). A declaration that names MACs stops at
+// the first failure instead: removing a stale peer removes the MACs the declaration
 // moves to another peer, which are written again only after a prune that
 // succeeded.
 func (s *compositionMaps) pruneStaleEVPN(

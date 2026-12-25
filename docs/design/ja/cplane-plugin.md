@@ -683,9 +683,10 @@ MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消しま
 消せないときに残すのは、その entry が指す BD peer だけです。service entry を消せなくても
 headend は消します。ほかのものは消したうえで、失敗を返します。ほかの flush (登録の解除、
 scope の縮小) も同じです。composition は、挙げなくなった uplink と EVPN の entry を別々に
-消し、uplink を書けないときも EVPN の entry は書きます。ただし EVPN の entry の中では、
-FDB entry を消せないと、古い BD peer を再試行まで残します。peer を消すと composition が
-別の peer へ移す MAC も消え、その MAC は prune が成功した後にしか書かないためです。
+消し、uplink を書けないときも EVPN の entry は書きます。ただし MAC を挙げる composition
+では、FDB entry か peer を消せないと、古い BD peer を再試行まで残します。peer を消すと
+composition が別の peer へ移す MAC も消え、その MAC は prune が成功した後にしか書かない
+ためです。
 この削除は、worker の timer に加えて sweeper も 1 秒から 15 秒まで間隔を倍に
 しながら再試行します。
 
