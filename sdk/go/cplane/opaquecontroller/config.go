@@ -106,6 +106,9 @@ type Config struct {
 	Sessions        []SessionDeclaration `json:"sessions,omitempty"`
 
 	receive []netip.Prefix
+	// clipped says, per configured receive prefix the granted headend
+	// prefixes do not wholly hold, what was kept of it.
+	clipped []string
 }
 
 func parseConfig(data []byte, g cplane.Grants) (Config, error) {
@@ -173,9 +176,31 @@ func parseConfigPrefixes(cfg *Config, g cplane.Grants) error {
 		if err != nil || !p.Addr().Is4() {
 			return fmt.Errorf("opaquecontroller: receive prefix %q: invalid IPv4 CIDR", raw)
 		}
-		cfg.receive = append(cfg.receive, p.Masked())
+		kept, whole := clipToScope(p.Masked(), g.HeadendPrefixes)
+		cfg.receive = append(cfg.receive, kept...)
+		if !whole {
+			cfg.clipped = append(cfg.clipped, fmt.Sprintf("%s kept as %v", p.Masked(), kept))
+		}
 	}
 	return nil
+}
+
+// clipToScope returns the part of p inside the granted headend prefixes, and
+// whether that is all of p. The host refuses a whole headend set when one
+// entry falls outside them, so a session outside them must not reach the set.
+func clipToScope(p netip.Prefix, granted []netip.Prefix) ([]netip.Prefix, bool) {
+	var kept []netip.Prefix
+	for _, g := range granted {
+		g = g.Masked()
+		switch {
+		case !g.Addr().Is4():
+		case g.Bits() <= p.Bits() && g.Contains(p.Addr()):
+			return []netip.Prefix{p}, true
+		case p.Bits() < g.Bits() && p.Contains(g.Addr()):
+			kept = append(kept, g)
+		}
+	}
+	return kept, false
 }
 
 func (c Config) allowsReceive(p netip.Prefix) bool {

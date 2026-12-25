@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
@@ -60,6 +61,10 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 	cfg, err := parseConfig(data, grants)
 	if err != nil {
 		return nil, err
+	}
+	if len(cfg.clipped) > 0 {
+		log(cplane.LogWarn, fmt.Sprintf("opaquecontroller: receive prefixes outside the granted headend prefixes: %s",
+			strings.Join(cfg.clipped, ", ")))
 	}
 	wantLocal := len(cfg.Sessions) > 0 && cfg.Locator != "" && cfg.EndpointSlot != 0 && hasCap(grants, cplane.CapabilityLocalSID)
 	c := &Controller{

@@ -49,8 +49,8 @@ func (h *recordingHost) Commit(id uint64) cplane.Status {
 	}
 	return cplane.StatusOK
 }
-func (*recordingHost) Abort(uint64)                {}
-func (h *recordingHost) Features() uint64          { return h.features }
+func (*recordingHost) Abort(uint64)       {}
+func (h *recordingHost) Features() uint64 { return h.features }
 
 // declared decodes every declaration of kind, in order, as the daemon would.
 func (h *recordingHost) declared(t *testing.T, kind cplane.Kind) []*v1.PluginApplyChunk {
@@ -381,8 +381,9 @@ func TestAdvertiseDefaultsAndGating(t *testing.T) {
 }
 
 var receiverGrants = cplane.Grants{
-	Capabilities:   []string{cplane.CapabilityHeadend},
-	OpaqueFamilies: []string{"slice_session_v4"},
+	Capabilities:    []string{cplane.CapabilityHeadend},
+	OpaqueFamilies:  []string{"slice_session_v4"},
+	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.200.0.0/16")},
 }
 
 const receiverConfig = `{"behavior":65360,"receive_prefixes":["10.200.0.0/16"],"receive_vrf":"vpn-b","headend_src_addr":"2001:db8::10"}`
@@ -806,5 +807,48 @@ func TestLocalSIDRedeclaredUntilAllocated(t *testing.T) {
 		if !protoSliceEqual(d.LocalSids, []*v1.PluginLocalSid{{Name: "slice-session", Locator: "main", Slot: 40, ArgumentLen: 32}}) {
 			t.Errorf("declared local SIDs %v, want the configured one", d.LocalSids)
 		}
+	}
+}
+
+// Configured receive prefixes are clipped to the granted headend prefixes:
+// the host refuses a whole headend set when one entry falls outside them, so
+// one session outside them would otherwise stop every headend update.
+func TestReceivePrefixesClippedToGrantedScope(t *testing.T) {
+	tests := []struct {
+		name    string
+		receive string
+		want    []*v1.PluginHeadendEntry
+		wantLog string
+	}{
+		{"wider than the grant", `["10.0.0.0/8"]`,
+			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")},
+			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.0.0.0/8 kept as [10.200.0.0/16]"},
+		{"partly outside the grant", `["10.200.1.0/24","10.9.0.0/16"]`,
+			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")},
+			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.9.0.0/16 kept as []"},
+		{"inside the grant", `["10.200.0.0/16"]`,
+			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: allFeatures}
+			c, logs := newController(t, `{"behavior":65360,"receive_vrf":"vpn-b","headend_src_addr":"2001:db8::10","receive_prefixes":`+tc.receive+`}`,
+				receiverGrants, host)
+			c.Update([]cplane.Event{
+				routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+				routeEvent(sessionRoute(t, "10.9.0.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+				replayEvent(cplane.EventEndOfReplay),
+			})
+			sets := headendSets(t, host)
+			if len(sets) != 1 || !protoSliceEqual(sets[0], tc.want) {
+				t.Fatalf("headend sets %v, want one set %v", sets, tc.want)
+			}
+			if tc.wantLog == "" && len(logs.lines) != 0 {
+				t.Errorf("unexpected logs: %v", logs.lines)
+			}
+			if tc.wantLog != "" && !logs.has(cplane.LogWarn, tc.wantLog) {
+				t.Errorf("logs %v, want a warning %q", logs.lines, tc.wantLog)
+			}
+		})
 	}
 }

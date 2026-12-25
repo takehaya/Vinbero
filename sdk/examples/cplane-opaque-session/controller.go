@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
@@ -50,6 +51,7 @@ type Config struct {
 	ReceivePrefixes  []string      `json:"receive_prefixes"`
 
 	receive []netip.Prefix
+	clipped []string
 }
 
 // OpaqueSessionNLRI is the 12-byte wire schema carried in the custom (AFI, SAFI)
@@ -126,7 +128,7 @@ func NegotiateVersion(localMin, localMax, peerMin, peerMax uint8) (uint8, bool) 
 	return agreed, true
 }
 
-func parseConfig(raw []byte) (Config, error) {
+func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 	var cfg Config
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("opaque-session config: %w", err)
@@ -147,13 +149,18 @@ func parseConfig(raw []byte) (Config, error) {
 		return Config{}, fmt.Errorf("opaque-session config: initial_agreed_ver %d outside [%d, %d]",
 			cfg.InitialAgreedVer, cfg.MinVer, cfg.MaxVer)
 	}
-	if err := parseSessionSpecs(&cfg); err != nil {
+	if err := parseSessionSpecs(&cfg, grants.HeadendPrefixes); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
 }
 
-func parseSessionSpecs(cfg *Config) error {
+// parseSessionSpecs parses the local sessions and the receive prefixes. The
+// receive prefixes default to the granted IPv4 headend prefixes and are
+// clipped to them: the host refuses a whole headend set when one entry falls
+// outside them, so one peer session outside them would otherwise stop every
+// headend update.
+func parseSessionSpecs(cfg *Config, granted []netip.Prefix) error {
 	for i := range cfg.LocalSessions {
 		p, err := netip.ParsePrefix(cfg.LocalSessions[i].Prefix)
 		if err != nil || !p.Addr().Is4() {
@@ -161,20 +168,46 @@ func parseSessionSpecs(cfg *Config) error {
 		}
 		cfg.LocalSessions[i].parsed = p.Masked()
 	}
+	if len(cfg.ReceivePrefixes) == 0 {
+		for _, g := range granted {
+			if g.Addr().Is4() {
+				cfg.receive = append(cfg.receive, g.Masked())
+			}
+		}
+		return nil
+	}
 	for _, s := range cfg.ReceivePrefixes {
 		p, err := netip.ParsePrefix(s)
 		if err != nil || !p.Addr().Is4() {
 			return fmt.Errorf("opaque-session config: invalid receive prefix %q", s)
 		}
-		cfg.receive = append(cfg.receive, p.Masked())
+		kept, whole := clipToScope(p.Masked(), granted)
+		cfg.receive = append(cfg.receive, kept...)
+		if !whole {
+			cfg.clipped = append(cfg.clipped, fmt.Sprintf("%s kept as %v", p.Masked(), kept))
+		}
 	}
 	return nil
 }
 
-func (c Config) allowsReceive(p netip.Prefix) bool {
-	if len(c.receive) == 0 {
-		return true
+// clipToScope returns the part of p inside the granted headend prefixes, and
+// whether that is all of p.
+func clipToScope(p netip.Prefix, granted []netip.Prefix) ([]netip.Prefix, bool) {
+	var kept []netip.Prefix
+	for _, g := range granted {
+		g = g.Masked()
+		switch {
+		case !g.Addr().Is4():
+		case g.Bits() <= p.Bits() && g.Contains(p.Addr()):
+			return []netip.Prefix{p}, true
+		case p.Bits() < g.Bits() && p.Contains(g.Addr()):
+			kept = append(kept, g)
+		}
 	}
+	return kept, false
+}
+
+func (c Config) allowsReceive(p netip.Prefix) bool {
 	for _, allowed := range c.receive {
 		if allowed.Contains(p.Addr()) && p.Bits() >= allowed.Bits() {
 			return true
@@ -230,8 +263,10 @@ const (
 
 // NewFromConfigure starts the controller from the bytes the host passes to
 // configure: raw JSON without an input policy, or an input-policy envelope
-// (tag byte 0x08) whose payload is the JSON configuration.
-func NewFromConfigure(data []byte, features func() uint64, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+// (tag byte 0x08) whose payload is the JSON configuration. grants reads what
+// the registration granted (guest.Grants in WASM).
+func NewFromConfigure(data []byte, features func() uint64, grants func() (cplane.Grants, error),
+	client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
 	if len(data) > 0 && data[0] == 0x08 {
 		var feat uint64
 		if features != nil {
@@ -243,18 +278,26 @@ func NewFromConfigure(data []byte, features func() uint64, client *cplane.Client
 		}
 		data = input.Payload
 	}
-	return NewController(data, client, log)
+	g, err := grants()
+	if err != nil {
+		return nil, fmt.Errorf("opaque-session grants: %w", err)
+	}
+	return NewController(data, g, client, log)
 }
 
-// NewController validates config, declares the parameterized Local SID, and
-// returns a ready Controller.
-func NewController(raw []byte, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+// NewController validates config against grants, declares the parameterized
+// Local SID, and returns a ready Controller.
+func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
 	if log == nil {
 		log = func(cplane.LogLevel, string) {}
 	}
-	cfg, err := parseConfig(raw)
+	cfg, err := parseConfig(raw, grants)
 	if err != nil {
 		return nil, err
+	}
+	if len(cfg.clipped) > 0 {
+		log(cplane.LogWarn, "opaque-session receive prefixes outside the granted headend prefixes: "+
+			strings.Join(cfg.clipped, ", "))
 	}
 	c := &Controller{
 		cfg:           cfg,

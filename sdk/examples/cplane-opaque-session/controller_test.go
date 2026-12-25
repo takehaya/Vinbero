@@ -24,6 +24,13 @@ type fakeHost struct {
 	applied []cplane.Kind
 }
 
+// testGrants grants the headend prefixes the tests receive from.
+var testGrants = cplane.Grants{HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")}}
+
+func grantsOf(g cplane.Grants) func() (cplane.Grants, error) {
+	return func() (cplane.Grants, error) { return g, nil }
+}
+
 func newFakeHost() *fakeHost {
 	return &fakeHost{
 		active:  make(map[uint64]cplane.Kind),
@@ -132,7 +139,7 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 		"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}],
 		"receive_prefixes": ["10.2.0.0/24"]
 	}`)
-	ctrl, err := NewController(cfgJSON, client, nil)
+	ctrl, err := NewController(cfgJSON, testGrants, client, nil)
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
@@ -262,7 +269,7 @@ func TestController_GroupsModeIncrementalAndGracefulStartup(t *testing.T) {
 		"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 8194}],
 		"receive_prefixes": ["10.2.0.0/24"]
 	}`)
-	ctrl, err := NewController(cfgJSON, client, nil)
+	ctrl, err := NewController(cfgJSON, testGrants, client, nil)
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
@@ -430,7 +437,7 @@ func TestNewFromConfigure_UnwrapsInputEnvelope(t *testing.T) {
 	enc.String(3, cplane.BGPPathCodec)
 	enc.Message(4, ctx)
 	enc.Uint(5, 4096)
-	ctrl, err := NewFromConfigure(enc, func() uint64 { return cplane.FeatureBGPPath | cplane.FeatureInputContexts }, client, nil)
+	ctrl, err := NewFromConfigure(enc, func() uint64 { return cplane.FeatureBGPPath | cplane.FeatureInputContexts }, grantsOf(testGrants), client, nil)
 	if err != nil {
 		t.Fatalf("NewFromConfigure(envelope): %v", err)
 	}
@@ -487,7 +494,7 @@ func bgpReplay(events ...cplane.Event) []cplane.Event {
 // next Tick rather than waiting for the next route change.
 func TestController_RetriesRefusedHeadends(t *testing.T) {
 	host := newFakeHost()
-	ctrl, err := NewController([]byte(retryConfig), &cplane.Client{Host: host}, nil)
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +519,7 @@ func TestController_RetriesRefusedHeadends(t *testing.T) {
 // under a version range that no longer overlaps.
 func TestController_RetriesRefusedAgreedVersion(t *testing.T) {
 	host := newFakeHost()
-	ctrl, err := NewController([]byte(retryConfig), &cplane.Client{Host: host}, nil)
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +549,7 @@ func TestController_RetriesRefusedAgreedVersion(t *testing.T) {
 // could not queue, is repeated.
 func TestController_RedeclaresLocalSIDUntilAllocated(t *testing.T) {
 	host := newFakeHost()
-	ctrl, err := NewController([]byte(retryConfig), &cplane.Client{Host: host}, nil)
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,7 +574,7 @@ func TestController_RedeclaresLocalSIDUntilAllocated(t *testing.T) {
 func TestController_AdvertisesAgainAtReplayEnd(t *testing.T) {
 	host := newFakeHost()
 	cfg := strings.Replace(retryConfig, `"max_ver": 2,`, `"max_ver": 2, "input_context": "peer-sessions",`, 1)
-	ctrl, err := NewController([]byte(cfg), &cplane.Client{Host: host}, nil)
+	ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,5 +594,52 @@ func TestController_AdvertisesAgainAtReplayEnd(t *testing.T) {
 		if sid < 0 || adv < sid {
 			t.Fatalf("replay %d declared %v, want the local SID and then the advertisements", i+1, host.applied)
 		}
+	}
+}
+
+// The receive prefixes default to the granted IPv4 headend prefixes and a
+// configured one is clipped to them: the host refuses the whole headend set
+// when one entry falls outside them, so a single peer session outside them
+// would otherwise stop every headend update.
+func TestController_ReceivePrefixesFollowGrantedScope(t *testing.T) {
+	tests := []struct {
+		name    string
+		receive string
+		want    int
+		wantLog string
+	}{
+		{"default to the grant", "", 1, ""},
+		{"wider than the grant", `, "receive_prefixes": ["10.0.0.0/8"]`, 1,
+			"opaque-session receive prefixes outside the granted headend prefixes: 10.0.0.0/8 kept as [10.2.0.0/16]"},
+		{"outside the grant", `, "receive_prefixes": ["10.9.0.0/16"]`, 0,
+			"opaque-session receive prefixes outside the granted headend prefixes: 10.9.0.0/16 kept as []"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newFakeHost()
+			cfg := strings.Replace(retryConfig, `,
+	"receive_prefixes": ["10.2.0.0/24"]`, tc.receive, 1)
+			var logs []string
+			ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host},
+				func(level cplane.LogLevel, msg string) {
+					if level == cplane.LogWarn {
+						logs = append(logs, msg)
+					}
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctrl.Update(bgpReplay(peerSession(t, "10.2.2.0/24", 1, 2), peerSession(t, "10.9.0.0/24", 1, 2)))
+			byPrefix, _ := ctrl.collectEvaluated()
+			if len(byPrefix) != tc.want {
+				t.Fatalf("headend entries %v, want %d", byPrefix, tc.want)
+			}
+			if _, ok := byPrefix["10.9.0.0/24"]; ok {
+				t.Fatalf("headend entries %v hold a prefix outside the grant", byPrefix)
+			}
+			if tc.wantLog == "" && len(logs) != 0 || tc.wantLog != "" && !slices.Contains(logs, tc.wantLog) {
+				t.Errorf("warnings %q, want %q", logs, tc.wantLog)
+			}
+		})
 	}
 }

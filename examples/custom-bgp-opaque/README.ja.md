@@ -14,6 +14,10 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 2. data plane での強制を示します。各 PE は、peer の `session_arg` を peer の argument 付き `/64` SID に埋め込み (`cplane.WithSIDArgument`)、自分の local SID の `AuxRaw` に `{agreed_ver, expected_arg}` を書き込みます。XDP の endpoint plugin は、`End.DT4` へ tail call する前に、外側 IPv6 の destination の argument を検査します。
 3. 稼働中の再交渉と、不一致のときの fail-closed を示します。稼働中に `session_arg` を更新すると、相手側の headend と自分の XDP の `AuxRaw` が更新されます。互換性のない version の範囲を広告すると、両側の headend が withdraw され、元に戻すまでトラフィックは遮断されます。
 
+## 設定について
+
+- PE は、`receive_prefixes` (`pe1.json`、`pe2.json`) の中にある peer の session にだけ headend の entry を入れます。既定は `--headend-prefix` で許可した IPv4 の prefix で、設定した prefix は、log に警告を出したうえで許可の範囲に切り詰めます。host は、entry が 1 つでも許可の外にあると headend の集合全体を拒否するので、許可の外にある peer の session が 1 つあるだけで、headend の更新がすべて止まってしまうためです。
+
 ## ビルドと実行
 
 ```sh

@@ -14,6 +14,10 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 2. **Data-plane enforcement**: Each PE embeds the peer's `session_arg` into the peer's parameterized `/64` SID (`cplane.WithSIDArgument`) and programs its own Local SID `AuxRaw` with `{agreed_ver, expected_arg}`. The XDP endpoint plugin checks the outer IPv6 destination argument before tail-calling `End.DT4`.
 3. **Live renegotiation and fail-closed mismatch**: Updating `session_arg` live updates the remote headend and local XDP `AuxRaw`; advertising an incompatible version range withdraws headends on both sides and blocks traffic until restored.
 
+## Configuration notes
+
+- A PE installs a headend entry only for a peer session inside `receive_prefixes` (`pe1.json`, `pe2.json`). They default to the IPv4 prefixes granted with `--headend-prefix`, and a configured prefix is clipped to those grants with a warning in the log: the host refuses a whole headend set when one entry falls outside the grants, so one peer session outside them would otherwise stop every headend update.
+
 ## Build and run
 
 ```sh
