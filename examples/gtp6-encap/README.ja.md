@@ -20,6 +20,8 @@ graph LR
 3. router2: SRv6 を素の IPv6 として transit (localsid なし)
 4. **router3 (End.M.GTP6.E)**: SRv6 を剥離、SID から TEID/QFI を decode して GTP-U/IPv6 で再カプセル化
 
+End.M.GTP6.E が送る GTP-U/IPv6 の UDP checksum は 0 です。RFC 6935 と RFC 6936 が tunnel に認めている値で、受け取る gNB や UPF はこれを受け付ける必要があります。Linux の通常の UDP socket は、`UDP_NO_CHECK6_RX` の socket option を設定しない限り、このパケットを捨てます。
+
 args_offset を 8 にすることで Args.Mob.Session の 5 バイトが /64 locator の外 (byte 8-12) に入り、SID が経路可能なまま保たれます。
 
 ## クイックスタート

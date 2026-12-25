@@ -459,7 +459,10 @@ static __always_inline int gtp6e_build_and_redirect(
     __builtin_memcpy(&outer_ip6h->saddr, args->src_addr, sizeof(struct in6_addr));
     __builtin_memcpy(&outer_ip6h->daddr, args->dst_addr, sizeof(struct in6_addr));
 
-    // UDP header (checksum 0 per RFC 6935/6936 for tunnel-over-IPv6).
+    // UDP header. Checksum 0, which RFC 6935/6936 allow for a tunnel over
+    // IPv6: the receiver must accept it (on Linux, UDP_NO_CHECK6_RX), as
+    // docs/design/en/srv6_bgp.md states. Computing it would mean summing the
+    // whole inner packet.
     udph->source = bpf_htons(GTPU_PORT);
     udph->dest = bpf_htons(GTPU_PORT);
     udph->len = bpf_htons(sizeof(struct udphdr) + gtpu_hdr_len + inner_len);
