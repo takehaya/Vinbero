@@ -276,40 +276,11 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		logger = zap.NewNop()
 	}
 	logger = logger.With(zap.String("plugin", cfg.Name))
-	limits := cfg.Limits.withDefaults()
-
-	if len(cfg.Module) == 0 {
-		return nil, fmt.Errorf("%w: empty module", ErrAdmission)
-	}
-	// WebAssembly memory is at most 65,536 pages (4 GiB); wazero panics on
-	// a larger limit, so a misconfigured one is refused here instead.
-	if limits.MaxMemoryPages > maxMemoryPages {
-		return nil, fmt.Errorf("%w: memory limit %d pages exceeds %d", ErrAdmission, limits.MaxMemoryPages, maxMemoryPages)
-	}
-	if len(cfg.Module) > limits.MaxModuleBytes {
-		return nil, fmt.Errorf("%w: module is %d bytes, limit %d",
-			ErrAdmission, len(cfg.Module), limits.MaxModuleBytes)
-	}
-
-	// wazero allocates what a module declares, such as the size of its
-	// tables, before anything else limits it, so the declarations are
-	// checked and bounded first and the bounded module is what compiles.
-	bounded, err := boundModule(cfg.Module)
+	limits, bounded, err := admitSource(cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	// The bounded module's code is not at the offsets a DWARF section of the
-	// original describes. DWARF would name the wrong source lines in a
-	// trap's stack trace, so it is not used.
-	rtCfg := wazero.NewRuntimeConfig().
-		WithMemoryLimitPages(limits.MaxMemoryPages).
-		WithCloseOnContextDone(true).
-		WithDebugInfoEnabled(false)
-	if cfg.CompilationCache != nil {
-		rtCfg = rtCfg.WithCompilationCache(cfg.CompilationCache)
-	}
-	rt := wazero.NewRuntimeWithConfig(ctx, rtCfg)
+	rt := wazero.NewRuntimeWithConfig(ctx, runtimeConfig(limits, cfg.CompilationCache))
 
 	inst := &Instance{
 		name:    cfg.Name,
@@ -405,6 +376,73 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		zap.Int("config_bytes", len(cfg.ConfigBlob)),
 		zap.Strings("capabilities", cfg.Capabilities.Names()))
 	return inst, nil
+}
+
+// Compile compiles cfg.Module into cfg.CompilationCache as Instantiate
+// would, and runs nothing of it. An Instantiate with the same cache and
+// limits then finds the code compiled. It is how a caller keeps a compile,
+// which no limit bounds in time or memory, out of a lock it holds while it
+// instantiates.
+func Compile(ctx context.Context, cfg Config) error {
+	if cfg.CompilationCache == nil {
+		return errors.New("wasm: compile needs a compilation cache to keep the code in")
+	}
+	limits, bounded, err := admitSource(cfg)
+	if err != nil {
+		return err
+	}
+	rt := wazero.NewRuntimeWithConfig(ctx, runtimeConfig(limits, cfg.CompilationCache))
+	// Closing the runtime leaves the compiled code in the cache: only
+	// closing the compiled module or the cache removes it.
+	defer func() { _ = rt.Close(ctx) }()
+	if _, err := rt.CompileModule(ctx, bounded); err != nil {
+		return fmt.Errorf("%w: compile: %w", ErrAdmission, err)
+	}
+	return nil
+}
+
+// admitSource checks what a module is before anything compiles it and
+// returns the limits it runs under and the bounded module that compiles.
+func admitSource(cfg Config) (Limits, []byte, error) {
+	limits := cfg.Limits.withDefaults()
+	if len(cfg.Module) == 0 {
+		return limits, nil, fmt.Errorf("%w: empty module", ErrAdmission)
+	}
+	// WebAssembly memory is at most 65,536 pages (4 GiB); wazero panics on
+	// a larger limit, so a misconfigured one is refused here instead.
+	if limits.MaxMemoryPages > maxMemoryPages {
+		return limits, nil, fmt.Errorf("%w: memory limit %d pages exceeds %d", ErrAdmission, limits.MaxMemoryPages, maxMemoryPages)
+	}
+	if len(cfg.Module) > limits.MaxModuleBytes {
+		return limits, nil, fmt.Errorf("%w: module is %d bytes, limit %d",
+			ErrAdmission, len(cfg.Module), limits.MaxModuleBytes)
+	}
+	// wazero allocates what a module declares, such as the size of its
+	// tables, before anything else limits it, so the declarations are
+	// checked and bounded first and the bounded module is what compiles.
+	bounded, err := boundModule(cfg.Module)
+	if err != nil {
+		return limits, nil, err
+	}
+	return limits, bounded, nil
+}
+
+// runtimeConfig is the runtime a module of these limits compiles and runs
+// in. Compile and Instantiate share it, so code one compiles into a cache is
+// code the other may run.
+//
+// The bounded module's code is not at the offsets a DWARF section of the
+// original describes. DWARF would name the wrong source lines in a trap's
+// stack trace, so it is not used.
+func runtimeConfig(limits Limits, cache wazero.CompilationCache) wazero.RuntimeConfig {
+	rtCfg := wazero.NewRuntimeConfig().
+		WithMemoryLimitPages(limits.MaxMemoryPages).
+		WithCloseOnContextDone(true).
+		WithDebugInfoEnabled(false)
+	if cache != nil {
+		rtCfg = rtCfg.WithCompilationCache(cache)
+	}
+	return rtCfg
 }
 
 // Name is the plugin's identity.

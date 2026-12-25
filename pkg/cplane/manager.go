@@ -195,6 +195,14 @@ type Manager struct {
 	// registration landing in that window would publish a new instance
 	// whose state the older call then wipes.
 	registerMu sync.Mutex
+	// compileSlot lets one registration compile a module at a time. The
+	// compile runs before registerMu, which it would otherwise hold for as
+	// long as it takes; one at a time it costs no more CPU and memory at
+	// once than when that lock serialized it.
+	compileSlot chan struct{}
+	// beforeCompile, when set, runs on the compile's goroutine before it
+	// compiles. Tests only.
+	beforeCompile func()
 
 	// started is the epoch the monotonic clock a plugin sees counts from.
 	// It is per daemon rather than per instance so a plugin's readings
@@ -452,6 +460,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	leases := reconciler.Leases()
 	snapshots, _ := cfg.Source.(SnapshotSource)
 	m := &Manager{
+		compileSlot:        make(chan struct{}, 1),
 		allowNative:        cfg.AllowNative,
 		resolveInputTarget: cfg.ResolveInputTarget, retryForwardingCleanup: cfg.RetryForwardingCleanup,
 		services: services, resolveMUPInstance: cfg.ResolveMUPInstance,
@@ -1037,15 +1046,27 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if err != nil {
 		return err
 	}
+	reg.Limits = m.limits.Merge(reg.Limits)
+	// The running generation must not borrow bytes an API caller can mutate
+	// after registration: every restart uses the same module and config.
+	reg.Module = bytes.Clone(reg.Module)
+	reg.Config = bytes.Clone(reg.Config)
+	ownRegistrationAuthority(&reg)
+	// What refuses it cheaply refuses it before the compile too, and again
+	// under registerMu, since it may change meanwhile.
+	if err := m.checkRegistrable(reg, policy); err != nil {
+		return err
+	}
+	// Compiled before registerMu: nothing bounds how long a compile takes,
+	// and Unregister, Forget, other registrations and Close take that lock.
+	cache, lease, err := m.compile(ctx, reg)
+	if err != nil {
+		return err
+	}
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
-	m.mu.Lock()
-	closed := m.closed
-	m.mu.Unlock()
-	if closed {
-		return errManagerClosed
-	}
-	if err := m.checkInputRegistration(reg, policy); err != nil {
+	if err := m.checkRegistrable(reg, policy); err != nil {
+		_ = lease.release(ctx)
 		return err
 	}
 	// Slots and locators are exclusive across plugins. A slot holds one
@@ -1057,21 +1078,16 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// another plugin holds is, so a region granted twice is caught before
 	// anything is installed.
 	if err := m.checkGrantsExclusive(reg.Name, reg.Scope); err != nil {
+		_ = lease.release(ctx)
 		return err
 	}
 	previousClaims, err := m.acquirePluginClaims(reg)
 	if err != nil {
+		_ = lease.release(ctx)
 		return err
 	}
 
-	reg.Limits = m.limits.Merge(reg.Limits)
-	// The running generation must not borrow bytes an API caller can mutate
-	// after registration: every restart uses the same module and config.
-	reg.Module = bytes.Clone(reg.Module)
-	reg.Config = bytes.Clone(reg.Config)
-	ownRegistrationAuthority(&reg)
-
-	p, err := m.build(ctx, reg)
+	p, err := m.build(ctx, reg, cache, lease)
 	if err != nil {
 		m.restoreClaims(reg.Name, previousClaims)
 		return err
@@ -1181,6 +1197,18 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		zap.Int("behaviors", len(reg.Behaviors)),
 		zap.Strings("capabilities", reg.Capabilities.Names()))
 	return nil
+}
+
+// checkRegistrable refuses a registration the manager cannot take now: it
+// is closed, or the plugin's input policy is held.
+func (m *Manager) checkRegistrable(reg Registration, policy *inputPolicy) error {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return errManagerClosed
+	}
+	return m.checkInputRegistration(reg, policy)
 }
 
 // takeOverOwnerState decides what a new generation does with the state
@@ -1624,8 +1652,17 @@ func (m *Manager) Forget(name string) error {
 }
 
 // build instantiates a plugin and its delivery worker without publishing
-// it.
-func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) {
+// it. The plugin takes over the compilation cache lease; on an error build
+// releases it.
+func (m *Manager) build(ctx context.Context, reg Registration, cache wazero.CompilationCache, lease *compilationCacheLease) (*plugin, error) {
+	p, err := m.buildPlugin(ctx, reg, cache, lease)
+	if err != nil {
+		_ = lease.release(ctx)
+	}
+	return p, err
+}
+
+func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazero.CompilationCache, lease *compilationCacheLease) (*plugin, error) {
 	policy, err := parseInputPolicy(reg.Input, reg.Families)
 	if err != nil {
 		return nil, err
@@ -1677,11 +1714,10 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 			ops.markGroups = func() error { return m.store.MarkGroups(reg.Name) }
 		}
 	}
-	cache, lease := m.registrationCompilationCache(reg)
 	inst, err := m.instantiate(ctx, reg, config, ops, cache)
 	if err != nil {
-		// Instantiate closed its failed runtime; release only this candidate.
-		_ = lease.release(ctx)
+		// Instantiate closed its failed runtime; build releases only this
+		// candidate's lease.
 		return nil, err
 	}
 	p := &plugin{name: reg.Name, reg: reg, inst: inst, ops: ops, counters: newCounters(), config: config, compilationCache: cache, cacheLease: lease}

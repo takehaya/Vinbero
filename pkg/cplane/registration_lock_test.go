@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -104,4 +105,79 @@ func TestRegisterReplaysOutsideTheRegistrationLock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A module's compile runs before the registration lock. Nothing bounds how
+// long it takes, and Unregister, other registrations and Close take that
+// lock, so none of them waits for it. wazero does not stop a compile when
+// its context ends, yet a registration whose context ends returns at once,
+// and the next compile waits for the abandoned one, so no more than one
+// runs at a time.
+func TestCompileRunsOutsideTheRegistrationLock(t *testing.T) {
+	src := newFakeSource()
+	m, _ := newTestManager(t, src, newFakeClaims())
+	if err := m.Register(context.Background(), Registration{
+		Name: "running", Module: declareModule(t),
+		Capabilities: testCaps(), Scope: testScope(),
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	entered, release := make(chan struct{}, 4), make(chan struct{})
+	var releaseOnce sync.Once
+	unstall := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unstall)
+	m.beforeCompile = func() {
+		entered <- struct{}{}
+		<-release
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	registered := make(chan error, 1)
+	go func() {
+		registered <- m.Register(ctx, Registration{
+			Name: "compiling", Module: declareModule(t),
+			Capabilities: testCaps(), Scope: Scope{},
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the compile did not start")
+	}
+
+	if !returnsWithin(5*time.Second, func() {
+		if err := m.Unregister(context.Background(), "running"); err != nil {
+			t.Errorf("unregister: %v", err)
+		}
+	}) {
+		t.Fatal("Unregister waited for another registration's compile")
+	}
+
+	// A second registration waits for the compile slot, and gives up with
+	// its context.
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer waitCancel()
+	err := m.Register(waitCtx, Registration{
+		Name: "waiting", Module: declareModule(t),
+		Capabilities: testCaps(), Scope: Scope{},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a registration waiting for the compile slot returned %v, want its context's error", err)
+	}
+
+	cancel()
+	select {
+	case err := <-registered:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("a registration given up on during its compile returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a registration given up on waited for its compile to end")
+	}
+
+	if !returnsWithin(5*time.Second, func() { m.Close(context.Background()) }) {
+		t.Fatal("Close waited for a compile")
+	}
+	unstall()
 }

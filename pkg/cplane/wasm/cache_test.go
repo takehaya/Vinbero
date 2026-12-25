@@ -74,3 +74,29 @@ func TestCompilationCacheStillAdmitsAndConfiguresEachInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Compile admits a module as Instantiate does and leaves its code in the
+// cache for an instance to run, without running any of it.
+func TestCompileIntoTheCacheAnInstanceRuns(t *testing.T) {
+	ctx := context.Background()
+	cache := wazero.NewCompilationCache()
+	t.Cleanup(func() { _ = cache.Close(ctx) })
+	if err := Compile(ctx, Config{Module: fixture(t, "echo")}); err == nil {
+		t.Fatal("Compile without a cache to keep the code in succeeded")
+	}
+	if err := Compile(ctx, Config{CompilationCache: cache}); !errors.Is(err, ErrAdmission) {
+		t.Fatalf("Compile of an empty module = %v, want ErrAdmission", err)
+	}
+	if err := Compile(ctx, Config{CompilationCache: cache, Module: fixture(t, "echo"), Limits: Limits{MaxModuleBytes: 8}}); !errors.Is(err, ErrAdmission) {
+		t.Fatalf("Compile of a module over its byte limit = %v, want ErrAdmission", err)
+	}
+	if err := Compile(ctx, Config{CompilationCache: cache, Module: fixture(t, "echo")}); err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	inst := mustInstantiate(t, "echo", Config{CompilationCache: cache})
+	input := []byte("compiled before")
+	got, err := inst.HandleEvents(ctx, input)
+	if err != nil || !bytes.Equal(got, input) {
+		t.Fatalf("instance of a compiled module: %q %v", got, err)
+	}
+}
