@@ -11,6 +11,7 @@ the filters to match it.
 from __future__ import annotations
 
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -256,6 +257,30 @@ class TestUnitJobBuildsTheObjectsItsTestsRead(unittest.TestCase):
         for example, test in sorted(read.items()):
             with self.subTest(example=example):
                 self.assertIn(example, built, f"{test} reads sdk/examples/{example} but the Unit Test job never builds it")
+
+
+class TestSDKArchiveBuildsEveryExample(unittest.TestCase):
+    def test_archive_verify_gets_every_positive_plugin_example(self):
+        out = subprocess.run(["make", "-s", "--no-print-directory", "-C", str(ROOT),
+                              "-f", "Makefile", "-f", "-", "print-plugin-dirs"],
+                             input="print-plugin-dirs:\n\t@echo $(SDK_PLUGIN_DIRS)\n",
+                             check=True, capture_output=True, text=True).stdout.split()
+        negative = {"plugin-counter-evil", "plugin-slot-evil"}
+        examples = {p.parent.name for p in (ROOT / "sdk/examples").glob("*/plugin.c")}
+        self.assertEqual(sorted(Path(d).name for d in out), sorted(examples - negative))
+        rules = makefile_rules((ROOT / "Makefile").read_text(encoding="utf-8"))
+        self.assertIn("$(SDK_PLUGIN_DIRS)", rules["sdk-archive-verify"][1])
+
+    def test_every_plugin_example_takes_the_shipped_makefile_template(self):
+        # sdk_archive_verify.sh builds each example outside the tree with
+        # MAKEFILE_PLUGIN pointing at the template in the tarball.
+        for makefile in sorted((ROOT / "sdk/examples").glob("*/Makefile")):
+            if not (makefile.parent / "plugin.c").is_file():
+                continue
+            with self.subTest(example=makefile.parent.name):
+                text = makefile.read_text(encoding="utf-8")
+                self.assertRegex(text, r"(?m)^MAKEFILE_PLUGIN\s*\?=")
+                self.assertRegex(text, r"(?m)^include \$\(MAKEFILE_PLUGIN\)")
 
 
 

@@ -128,6 +128,9 @@ SDK_ALL_DIRS := $(patsubst %/Makefile,%,$(SDK_EXAMPLES))
 # sdk-test-negative, which expects validate to fail.
 SDK_NEGATIVE_DIRS := sdk/examples/plugin-counter-evil sdk/examples/plugin-slot-evil
 SDK_EXAMPLE_DIRS := $(filter-out $(SDK_NEGATIVE_DIRS),$(SDK_ALL_DIRS))
+# The C plugin examples that must pass validation; sdk-archive-verify builds
+# each against the tarball's headers alone.
+SDK_PLUGIN_DIRS := $(filter-out $(SDK_NEGATIVE_DIRS),$(patsubst %/plugin.c,%,$(wildcard sdk/examples/*/plugin.c)))
 
 .PHONY: install-sdk sdk-build sdk-test sdk-test-negative sdk-clean
 install-sdk: ## Install plugin SDK headers into $(SDK_PREFIX)/include/vinbero
@@ -186,7 +189,7 @@ sdk-archive: sdk-stage ## Build SDK tarball into out/
 
 .PHONY: sdk-archive-verify
 sdk-archive-verify: sdk-archive build ## Verify tarball end-to-end
-	./scripts/sdk_archive_verify.sh $(SDK_TARBALL)
+	./scripts/sdk_archive_verify.sh $(SDK_TARBALL) $(SDK_PLUGIN_DIRS)
 
 ## Docs:
 # The documentation site has a Japanese book in build/site/ja/ and an English
