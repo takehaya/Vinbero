@@ -745,10 +745,18 @@ func (m *MapOperations) sidCapacityError(what string, err error) error {
 // next call; an identity row it cannot delete is removed before the next
 // create at its key or at the next start. The errors are returned joined.
 func (m *MapOperations) EndExpiredSidHolds() (int, error) {
+	ended, err := m.EndExpiredSidHoldPrefixes()
+	return len(ended), err
+}
+
+// EndExpiredSidHoldPrefixes is EndExpiredSidHolds returning the prefixes of
+// the holds it ended: the end of a hold can change which SID function covers
+// an address under it.
+func (m *MapOperations) EndExpiredSidHoldPrefixes() ([]string, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	now := m.sidNow()
-	ended := 0
+	var ended []string
 	var errs error
 	for key, until := range m.sidHolds {
 		if now.Before(until) {
@@ -758,7 +766,7 @@ func (m *MapOperations) EndExpiredSidHolds() (int, error) {
 			errs = errors.Join(errs, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&key), err))
 			continue
 		}
-		ended++
+		ended = append(ended, lpmKeyV6ToString(&key))
 	}
 	return ended, errs
 }

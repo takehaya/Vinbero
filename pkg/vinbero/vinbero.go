@@ -23,6 +23,8 @@ import (
 type Vinbero struct {
 	// stopSweep stops the SID hold sweep and waits for it (nil: none runs).
 	stopSweep func()
+	// sidHoldsEnded runs after a sweep ended a hold (SetSidHoldsEndedHook).
+	sidHoldsEnded atomic.Pointer[func([]string)]
 	// stopAuxRelease does the same for the aux index release.
 	stopAuxRelease func()
 	// stopFibMode stops the global FIB lookup mode watcher and waits for its
@@ -422,13 +424,25 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 		return nil
 	}
 	v.stopSweep = runSweep(ctx, sidHoldSweepInterval(hold), func() {
-		if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
-			v.logger.Warn("SID holds not all ended cleanly; a hold still held is tried again at the next sweep, a leftover identity row goes before the next create at its key or at the next start", zap.Int("ended", n), zap.Error(err))
-		} else if n > 0 {
-			v.logger.Info("SID holds ended", zap.Int("ended", n))
+		ended, err := v.mapOps.EndExpiredSidHoldPrefixes()
+		if err != nil {
+			v.logger.Warn("SID holds not all ended cleanly; a hold still held is tried again at the next sweep, a leftover identity row goes before the next create at its key or at the next start", zap.Int("ended", len(ended)), zap.Error(err))
+		} else if len(ended) > 0 {
+			v.logger.Info("SID holds ended", zap.Int("ended", len(ended)))
+		}
+		if fn := v.sidHoldsEnded.Load(); fn != nil && len(ended) > 0 {
+			(*fn)(ended)
 		}
 	})
 	return nil
+}
+
+// SetSidHoldsEndedHook installs fn, which the SID hold sweep calls with the
+// prefixes of the holds it ended: a held address hides the shorter SID
+// functions that cover it, so the end of a hold can change the function
+// covering an advertised SID. May be called while the sweep runs.
+func (v *Vinbero) SetSidHoldsEndedHook(fn func(prefixes []string)) {
+	v.sidHoldsEnded.Store(&fn)
 }
 
 // StartAuxRelease runs bpf.MapOperations.ReleaseDueAux every

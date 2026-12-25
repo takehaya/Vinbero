@@ -38,6 +38,14 @@ func (s SIDStructure) IsZero() bool {
 	return s == SIDStructure{}
 }
 
+// RFC 8986 Section 10.2 endpoint behavior codepoints of the decapsulating
+// table lookups a MUP DSD signals.
+const (
+	BehaviorEndDT6  uint16 = 0x0012 // End.DT6
+	BehaviorEndDT4  uint16 = 0x0013 // End.DT4
+	BehaviorEndDT46 uint16 = 0x0014 // End.DT46
+)
+
 // RFC 9800 Section 12.1 Table 1 REPLACE-C-SID SRv6 endpoint behavior
 // codepoints originated and consumed by Vinbero.
 const (

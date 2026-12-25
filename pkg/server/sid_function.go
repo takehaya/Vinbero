@@ -91,6 +91,35 @@ type SidFunctionServer struct {
 	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
 	vrfPorts     func() ([]vrf.SIDPort, error)
 	onClaimedSID func(netip.Addr)
+	// followers re-advertise the routes whose attributes come from the SID
+	// function covering their SID or from its locator, after a create,
+	// delete, flush, hold release or locator change.
+	followers []SidFunctionFollower
+}
+
+// SetSidFunctionFollowers installs the servers whose local routes take
+// attributes from the SID function covering their SID (the MUP ISD and DSD).
+// Call before serving.
+func (s *SidFunctionServer) SetSidFunctionFollowers(f ...SidFunctionFollower) {
+	s.followers = f
+}
+
+// followSidFunctions hands the trigger prefixes a create, delete, flush,
+// hold release or locator change touched to the followers. It runs after mu is released, and whether or not
+// the change succeeded: a follower only re-advertises what the maps now
+// give another attribute.
+func (s *SidFunctionServer) followSidFunctions(ctx context.Context, prefixes ...string) {
+	if len(s.followers) == 0 {
+		return
+	}
+	parsed := parseSidPrefixes(prefixes)
+	if len(parsed) == 0 {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	for _, f := range s.followers {
+		f.FollowSidFunctions(ctx, parsed)
+	}
 }
 
 // SetVRFPortCheck installs the lister SidFunctionCreate uses to name the
@@ -132,6 +161,13 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	req *connect.Request[v1.SidFunctionCreateRequest],
 ) (*connect.Response[v1.SidFunctionCreateResponse], error) {
 	resp, err := s.createSidFunctions(req.Msg.SidFunctions)
+	// A request item names the prefix it wrote, also when a locator_ref
+	// allocated it (resolveLocatorRef writes it in).
+	prefixes := make([]string, 0, len(req.Msg.SidFunctions))
+	for _, sf := range req.Msg.SidFunctions {
+		prefixes = append(prefixes, sf.GetTriggerPrefix())
+	}
+	s.followSidFunctions(ctx, prefixes...)
 	if err != nil {
 		return nil, err
 	}
@@ -1109,6 +1145,13 @@ func (s *SidFunctionServer) SidFunctionDelete(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionDeleteRequest],
 ) (*connect.Response[v1.SidFunctionDeleteResponse], error) {
+	resp := s.deleteSidFunctions(req.Msg.TriggerPrefixes)
+	s.followSidFunctions(ctx, req.Msg.TriggerPrefixes...)
+	return connect.NewResponse(resp), nil
+}
+
+// deleteSidFunctions is SidFunctionDelete's change, under mu.
+func (s *SidFunctionServer) deleteSidFunctions(prefixes []string) *v1.SidFunctionDeleteResponse {
 	resp := &v1.SidFunctionDeleteResponse{
 		DeletedTriggerPrefixes: make([]string, 0),
 		Errors:                 make([]*v1.OperationError, 0),
@@ -1117,7 +1160,7 @@ func (s *SidFunctionServer) SidFunctionDelete(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, prefix := range req.Msg.TriggerPrefixes {
+	for _, prefix := range prefixes {
 		if err := s.deleteOneSidFunction(prefix); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: prefix,
@@ -1127,8 +1170,7 @@ func (s *SidFunctionServer) SidFunctionDelete(
 		}
 		resp.DeletedTriggerPrefixes = append(resp.DeletedTriggerPrefixes, prefix)
 	}
-
-	return connect.NewResponse(resp), nil
+	return resp
 }
 
 // entryRemainsAt reports whether an installed SID entry (another prefix
@@ -1287,6 +1329,7 @@ func (s *SidFunctionServer) SidFunctionFlush(
 	ctx context.Context,
 	req *connect.Request[v1.SidFunctionFlushRequest],
 ) (*connect.Response[v1.SidFunctionFlushResponse], error) {
+	defer s.followSidFunctions(ctx, "::/0")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -2616,6 +2659,9 @@ func (s *SidFunctionServer) DeleteLocatorGuarded(name string, force bool) error 
 	if s.locatorMgr == nil {
 		return errors.New("locator manager is not wired up")
 	}
+	if loc, ok := s.locatorMgr.Get(name); ok {
+		defer s.followSidFunctions(context.Background(), loc.Prefix.String())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !force && s.mapOps != nil {
@@ -2679,6 +2725,8 @@ func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 	if s.locatorMgr == nil {
 		return errors.New("locator manager is not wired up")
 	}
+	// The locator of a SID gives its SID Structure (sidStructureFromLocators).
+	defer s.followSidFunctions(context.Background(), loc.Prefix.String())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

@@ -308,6 +308,7 @@ func (s *Server) RestoreBGPRuntimeState(ctx context.Context) error {
 		s.srPolicySrv.Restore(ctx, s.resMgr.RuntimeSrPolicies()),
 		s.mupSrv.Restore(ctx, s.resMgr.RuntimeMupRoutes()),
 		s.bgpRouteSrv.Restore(ctx, s.resMgr.RuntimeBgpRoutes()),
+		settleRestoredMupOwners(s.mupSrv, s.bgpRouteSrv),
 	)
 }
 
@@ -400,6 +401,7 @@ func (s *Server) Setup() {
 		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger))
 	}
 	vrfBgpServer.SetCplaneManager(s.cplaneMgr)
+	vrfBgpServer.SetMupRouteTargetFollowers(s.mupSrv, s.bgpRouteSrv)
 	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer, limit)
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))
@@ -442,6 +444,7 @@ func (s *Server) Setup() {
 	if s.onClaimedSID != nil {
 		sidFunctionServer.SetOnClaimedSID(s.onClaimedSID)
 	}
+	sidFunctionServer.SetSidFunctionFollowers(s)
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()
 		// Under the VRF servers' lock, so the check sees no AC or policy
