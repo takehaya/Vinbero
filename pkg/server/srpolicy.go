@@ -674,14 +674,15 @@ func snapshotToProto(snap *apply.SRPolicySnapshot) *v1.SrPolicyEntry {
 			segs[j] = sid.String()
 		}
 		cands = append(cands, &v1.SrPolicyCandidate{
-			Origin:            originToProto(c.Origin),
-			Distinguisher:     c.Distinguisher,
-			Preference:        c.Preference,
-			Segments:          segs,
-			SegmentMeta:       segmentMetaToProto(c.SegmentMeta),
-			Active:            c.Active,
-			RouteTargets:      addrStrings(c.RouteTargets),
-			NotForThisHeadend: c.NotForThisHeadend,
+			Origin:              originToProto(c.Origin),
+			Distinguisher:       c.Distinguisher,
+			Preference:          c.Preference,
+			Segments:            segs,
+			SegmentMeta:         segmentMetaToProto(c.SegmentMeta),
+			Active:              c.Active,
+			RouteTargets:        addrStrings(c.RouteTargets),
+			NotForThisHeadend:   c.NotForThisHeadend,
+			InvalidSegmentLists: invalidSegmentListStrings(c.InvalidSegmentLists),
 		})
 	}
 	return &v1.SrPolicyEntry{
@@ -690,6 +691,17 @@ func snapshotToProto(snap *apply.SRPolicySnapshot) *v1.SrPolicyEntry {
 		PolicyId:   snap.PolicyID,
 		Candidates: cands,
 	}
+}
+
+func invalidSegmentListStrings(lists []bgp.InvalidSegmentList) []string {
+	if len(lists) == 0 {
+		return nil
+	}
+	out := make([]string, len(lists))
+	for i, l := range lists {
+		out[i] = l.String()
+	}
+	return out
 }
 
 func originToProto(o bgp.Origin) v1.SrPolicyOrigin {
