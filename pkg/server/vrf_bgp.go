@@ -21,6 +21,9 @@ import (
 type VrfExporter interface {
 	AddVRF(b vrfbgp.Binding) error
 	RemoveVRF(vrfName string)
+	// AdvertisedIfindex is the ifindex of the VRF device the exporter's
+	// state for vrfName names, 0 when it has none.
+	AdvertisedIfindex(vrfName string) uint32
 }
 
 // MupBindingReconciler is the runtime hook a binding mutation drives for the

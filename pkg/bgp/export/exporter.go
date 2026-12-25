@@ -876,6 +876,18 @@ func (e *Exporter) RemoveVRF(vrfName string) {
 	e.removeVRFLocked(vrfName, dropPersistedRecords)
 }
 
+// AdvertisedIfindex returns the ifindex of the VRF device that vrfName's
+// state names (its SIDs decap into it, and its table is the one watched),
+// and 0 when the exporter has no state for vrfName.
+func (e *Exporter) AdvertisedIfindex(vrfName string) uint32 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if st, ok := e.vrfs[vrfName]; ok {
+		return st.ifindex
+	}
+	return 0
+}
+
 func (e *Exporter) removeVRFLocked(vrfName string, policy recordPolicy) {
 	if table, watched, ok := e.disableVRFWithWatch(vrfName, policy); ok && watched {
 		e.watcher.UnregisterTable(table)
