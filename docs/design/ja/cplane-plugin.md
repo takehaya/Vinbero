@@ -1376,7 +1376,10 @@ bytes か slot だけを変えて宣言し直すと、host は dispatch entry �
 新しい aux を別の aux index に書き、decap SID ならその index の grant を書いてから、同じ
 key の entry を新しい slot と aux index に書き換えます。LPM trie の 1 key の書き換えは
 読む側から見て一度に起きるので、packet は古い組か新しい組のどちらかで処理され、SID が
-見つからない瞬間はありません。address も変わらないので、その SID を使う経路は withdraw
+見つからない瞬間はありません。例外は、満杯の LPM trie の entry の書き換えを拒む kernel
+([getting_started.md](getting_started.md#前提条件)) で `sid_function_map` が満杯のときで、host は
+entry を消してから書き直し、書き直しに失敗すると古い entry を書き戻します (それにも失敗すると、SID は
+entry の無いままになり、変更は error を返します)。address も変わらないので、その SID を使う経路は withdraw
 しません。古い aux index は、entry を読み終えた packet がまだ使っているかもしれないので
 1 秒待ち、grant を消してから解放します。解放に失敗すると、その index と SID の prefix を
 log に出し、解放できるまで約 0.1 秒ごとに試します。それまで grant が残るので、その VRF の

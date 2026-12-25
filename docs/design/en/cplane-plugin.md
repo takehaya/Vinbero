@@ -1428,6 +1428,10 @@ deleting it. It writes the new aux to another aux index, writes that index's gra
 SID, and then rewrites the entry of the same key with the new slot and aux index. Rewriting one
 key of an LPM trie happens at once from the reader's point of view, so a packet is processed with
 either the old pair or the new pair, and there is no instant when the SID cannot be found. The
+exception is a full `sid_function_map` on a kernel that refuses to change an entry of a full LPM
+trie ([getting_started.md](getting_started.md#prerequisites)): the host deletes the entry and
+writes it again, and if that write fails, writes the old entry back (if that fails too, the SID has
+no entry and the change returns an error). The
 address does not change either, so routes using that SID are not withdrawn. The old aux index may
 still be in use by packets that have finished reading the entry, so the host waits 1 second,
 deletes the grant, and then releases it. If the release fails, the index and the SID's prefix are
