@@ -65,13 +65,15 @@ message BgpPeerAuth {
 }
 
 // BgpPeerBfdConfig configures built-in BFD for a peer or peer group. When
-// enabled is false, the remaining fields are ignored.
+// enabled is false, the remaining fields are ignored. On a peer in a
+// peer_group, zero-valued fields inherit from the group's BFD config before
+// applying the defaults below.
 message BgpPeerBfdConfig {
   bool enabled = 1;
-  uint32 min_tx_ms = 2; // Desired minimum TX interval in ms (0..4294967; 0 = 1000 ms)
-  uint32 min_rx_ms = 3; // Required minimum RX interval in ms (0..4294967; 0 = 1000 ms)
-  uint32 multiplier = 4; // Detection multiplier (0..255; 0 = 3)
-  bool multihop = 5; // Multihop BFD (RFC 5883, UDP 4784) instead of single-hop (RFC 5881, UDP 3784)
+  uint32 min_tx_ms = 2; // Desired minimum TX interval in ms (0..4294967; 0 = group value or 1000 ms)
+  uint32 min_rx_ms = 3; // Required minimum RX interval in ms (0..4294967; 0 = group value or 1000 ms)
+  uint32 multiplier = 4; // Detection multiplier (0..255; 0 = group value or 3)
+  bool multihop = 5; // Multihop BFD (RFC 5883, UDP 4784) instead of single-hop (RFC 5881, UDP 3784; false inherits true from peer_group)
 }
 
 message BgpPeerConfig {
@@ -296,7 +298,7 @@ message BgpPeerGroupConfig {
   uint32 peer_asn = 2; // Remote AS number; 0 lets members supply their own or accept any ASN on dynamic/unnumbered sessions
   string description = 3;
   string local_address = 4;
-  uint32 hold_time_sec = 5; // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0)
+  uint32 hold_time_sec = 5; // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0 on the group, while member sessions inheriting 0 default to 90)
   uint32 keepalive_sec = 6; // KEEPALIVE interval in seconds (< hold_time_sec when hold_time_sec > 0; 0 = hold_time_sec / 3, or 30 when hold_time_sec is 0)
   uint32 connect_retry_sec = 7; // ConnectRetry timer in seconds (0 = 5)
   repeated string families = 8; // Default address families for members that list none

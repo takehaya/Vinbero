@@ -257,17 +257,19 @@ func (x *BgpPeerAuth) GetTcpAoSendId() uint32 {
 }
 
 // BgpPeerBfdConfig configures built-in BFD for a peer or peer group. When
-// enabled is false, the remaining fields are ignored.
+// enabled is false, the remaining fields are ignored. On a peer in a
+// peer_group, zero-valued fields inherit from the group's BFD config before
+// applying the defaults below.
 type BgpPeerBfdConfig struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
 	Enabled    bool   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
-	MinTxMs    uint32 `protobuf:"varint,2,opt,name=min_tx_ms,json=minTxMs,proto3" json:"min_tx_ms,omitempty"` // Desired minimum TX interval in ms (0..4294967; 0 = 1000 ms)
-	MinRxMs    uint32 `protobuf:"varint,3,opt,name=min_rx_ms,json=minRxMs,proto3" json:"min_rx_ms,omitempty"` // Required minimum RX interval in ms (0..4294967; 0 = 1000 ms)
-	Multiplier uint32 `protobuf:"varint,4,opt,name=multiplier,proto3" json:"multiplier,omitempty"`            // Detection multiplier (0..255; 0 = 3)
-	Multihop   bool   `protobuf:"varint,5,opt,name=multihop,proto3" json:"multihop,omitempty"`                // Multihop BFD (RFC 5883, UDP 4784) instead of single-hop (RFC 5881, UDP 3784)
+	MinTxMs    uint32 `protobuf:"varint,2,opt,name=min_tx_ms,json=minTxMs,proto3" json:"min_tx_ms,omitempty"` // Desired minimum TX interval in ms (0..4294967; 0 = group value or 1000 ms)
+	MinRxMs    uint32 `protobuf:"varint,3,opt,name=min_rx_ms,json=minRxMs,proto3" json:"min_rx_ms,omitempty"` // Required minimum RX interval in ms (0..4294967; 0 = group value or 1000 ms)
+	Multiplier uint32 `protobuf:"varint,4,opt,name=multiplier,proto3" json:"multiplier,omitempty"`            // Detection multiplier (0..255; 0 = group value or 3)
+	Multihop   bool   `protobuf:"varint,5,opt,name=multihop,proto3" json:"multihop,omitempty"`                // Multihop BFD (RFC 5883, UDP 4784) instead of single-hop (RFC 5881, UDP 3784; false inherits true from peer_group)
 }
 
 func (x *BgpPeerBfdConfig) Reset() {
@@ -2344,7 +2346,7 @@ type BgpPeerGroupConfig struct {
 	PeerAsn             uint32            `protobuf:"varint,2,opt,name=peer_asn,json=peerAsn,proto3" json:"peer_asn,omitempty"` // Remote AS number; 0 lets members supply their own or accept any ASN on dynamic/unnumbered sessions
 	Description         string            `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	LocalAddress        string            `protobuf:"bytes,4,opt,name=local_address,json=localAddress,proto3" json:"local_address,omitempty"`
-	HoldTimeSec         uint32            `protobuf:"varint,5,opt,name=hold_time_sec,json=holdTimeSec,proto3" json:"hold_time_sec,omitempty"`             // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0)
+	HoldTimeSec         uint32            `protobuf:"varint,5,opt,name=hold_time_sec,json=holdTimeSec,proto3" json:"hold_time_sec,omitempty"`             // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0 on the group, while member sessions inheriting 0 default to 90)
 	KeepaliveSec        uint32            `protobuf:"varint,6,opt,name=keepalive_sec,json=keepaliveSec,proto3" json:"keepalive_sec,omitempty"`            // KEEPALIVE interval in seconds (< hold_time_sec when hold_time_sec > 0; 0 = hold_time_sec / 3, or 30 when hold_time_sec is 0)
 	ConnectRetrySec     uint32            `protobuf:"varint,7,opt,name=connect_retry_sec,json=connectRetrySec,proto3" json:"connect_retry_sec,omitempty"` // ConnectRetry timer in seconds (0 = 5)
 	Families            []string          `protobuf:"bytes,8,rep,name=families,proto3" json:"families,omitempty"`                                         // Default address families for members that list none
