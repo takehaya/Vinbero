@@ -1747,8 +1747,9 @@ Only a native registration that passed the content checks gets `PERMISSION_DENIE
 
 Restore goes through the same checks. So when the daemon or its configuration changes after a
 registration was stored, a registration that was accepted before can stop passing. Examples are a
-manifest that an earlier daemon stored with `ipv4_unicast` included, and a manifest whose grant
-names an opaque family that has been removed from the configuration.
+manifest that an earlier daemon stored with `ipv4_unicast` included, a manifest whose grant
+names an opaque family that has been removed from the configuration, and a native registration
+whose identity differs from the rebuilt daemon's.
 That plugin does not start. The reason appears in the unrestored section of `stats` and in the log.
 The behavior claims, delegations from the built-in applier, pinned state and manifest remain, so the
 affected routes do not reach the built-in applier, but they are not updated either until the plugin
@@ -1783,6 +1784,16 @@ registration as is. When the cause is `ipv4_unicast`, do the following.
   `unregister` or a RIB replay.
   If it was also written in the subscribed families, remove it there too when registering again.
   Other input policy errors are fixed the same way.
+
+A native registration stores the identity of the daemon that accepted it: a hash of the Go version,
+`go.mod`, `go.sum` and the Go sources, tests aside, of the control-plane SDK (`sdk/go/cplane`) and
+the native adapters (`pkg/cplane/native`); `identity.go` lists them. A daemon built with a change to any of them, or with another Go version,
+refuses to restore the native plugins stored with an identity, and the log and `stats` give the
+reason as `native implementation identity changed` (or `native implementation ... unavailable` when
+the build also dropped the implementation's stored version). WASM plugins are not affected. Register the plugin again
+under the same name with the flags it was registered with, for example
+`vinbero plugin cplane register --name <plugin> --native <implementation ID> ...`; that registration
+stores the running daemon's identity.
 
 A plugin that is not to be brought back is removed with `unregister` or `forget`. Both release the
 claims and delegations once the store deletion succeeds, and hand the delegated routes to the

@@ -1685,7 +1685,8 @@ capability が何であれ観測と log だけをする plugin として起動�
 
 restore も同じ検査を通します。そのため、保存した後に daemon や設定が変わると、以前は
 受け付けた登録が通らなくなることがあります。以前の daemon が `ipv4_unicast` を含めて
-保存した manifest や、設定から外した opaque family を grant に書いた manifest がそうです。
+保存した manifest、設定から外した opaque family を grant に書いた manifest、build し直した
+daemon と identity が違う native の登録がそうです。
 その plugin は起動しません。`stats` の unrestored 枠と log に理由が出ます。
 behavior の claim、built-in からの委譲、pinned state、manifest は残るので、該当する
 経路が built-in に渡ることはありませんが、plugin を戻すまで更新もされません。
@@ -1718,6 +1719,16 @@ daemon を再起動すれば、保存した登録のまま restore されます�
   更新のほか、別の plugin の `unregister` や RIB replay でも渡ります。
   購読の family にも書いていた場合は、登録し直すときにそちらも外します。
   input policy のほかの誤りも同じ手順で直します。
+
+native の登録は、受け付けた daemon の identity を保存します。identity は、Go の version、
+`go.mod`、`go.sum`、control-plane SDK (`sdk/go/cplane`) と native adapter (`pkg/cplane/native`)
+の Go の source (test を除く) の hash で、`identity.go` がそれを挙げます。このどれかを変えて build した daemon や、別の Go の version で build した daemon は、
+identity とともに保存した native plugin の restore を拒否し、log と `stats` は理由を
+`native implementation identity changed` と示します (build が保存した実装の version も無くした
+ときは `native implementation ... unavailable` です)。WASM の plugin には影響しません。
+plugin は、登録したときと同じ flag で、同じ名前で登録し直します。たとえば
+`vinbero plugin cplane register --name <plugin> --native <implementation ID> ...` です。その登録は
+動いている daemon の identity を保存します。
 
 戻さないと決めた plugin は `unregister` か `forget` で除きます。どちらも store から
 削除できた後に claim と委譲を解放し、委譲していた経路を built-in に渡します。daemon を
