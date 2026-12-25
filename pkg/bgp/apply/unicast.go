@@ -381,10 +381,10 @@ func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 
 // unicastInstalledLocked records that the kernel took p's route r, after it
 // refused the next hops p prefers with the errors refused, and leaves p
-// pending with them when retry is set (installUnicastLocked). A retry that
-// ends as the one before it did, over the same route with the same errors,
-// is not logged again: the unicast pass counts it with the prefixes still
-// pending. Callers hold a.unicast.mu.
+// pending with them when retry is set (installUnicastLocked). A write of a
+// prefix waiting so that ends as the one before it did, over the same route
+// with the same errors, is not logged again: the unicast pass counts it with
+// the prefixes still pending. Callers hold a.unicast.mu.
 func (a *Applier) unicastInstalledLocked(p netip.Prefix, r unicastRoute, refused []error, retry bool) {
 	u := a.unicast
 	cause := errors.Join(refused...)

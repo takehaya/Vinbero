@@ -260,8 +260,9 @@ func TestUnicastTransientFailureIsRetried(t *testing.T) {
 	}
 }
 
-// A retry over the same route is warned about again when its errors change:
-// here a third path, preferred to the one written, that fails too.
+// A write of a waiting prefix over the same route is warned about again when
+// its errors change: here an UPDATE brings a third path, preferred to the one
+// written, that fails too. The pass after it ends the same way and is not.
 func TestUnicastRetryWarnsWhenCauseChanges(t *testing.T) {
 	fromC := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8:ff::1")}
 	kf := newRefusingFib()
