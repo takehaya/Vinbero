@@ -13,9 +13,16 @@ on:
       - 'src/**'
       - 'pkg/**'
       - 'cmd/**'
+      - 'Makefile'
       - 'scripts/go_test_shards.py'
       - 'scripts/cplane_test_seconds.json'
       - 'scripts/tests/test_go_test_shards.py'
+      - 'scripts/install_build_tools.sh'
+      - 'scripts/libs/install_utils.sh'
+      - 'scripts/stage_sdk.sh'
+      - 'scripts/sdk_archive_verify.sh'
+      - 'scripts/sdk_docs_verify.py'
+      - 'scripts/sdk_test_negative.sh'
       - '.github/workflows/test.yaml'
       - '.github/workflows/ci-gate.yaml'
   pull_request:
@@ -29,9 +36,16 @@ on:
       - 'src/**'
       - 'pkg/**'
       - 'cmd/**'
+      - 'Makefile'
       - 'scripts/go_test_shards.py'
       - 'scripts/cplane_test_seconds.json'
       - 'scripts/tests/test_go_test_shards.py'
+      - 'scripts/install_build_tools.sh'
+      - 'scripts/libs/install_utils.sh'
+      - 'scripts/stage_sdk.sh'
+      - 'scripts/sdk_archive_verify.sh'
+      - 'scripts/sdk_docs_verify.py'
+      - 'scripts/sdk_test_negative.sh'
       - '.github/workflows/test.yaml'
       - '.github/workflows/ci-gate.yaml'
 
@@ -140,10 +154,12 @@ jobs:
       # built-in End, TestPluginFlow_SameVerdictForOneELF parses a
       # negative plugin many times, and
       # TestValidatePluginCollection_ProgramTypeFromELF reads the program type
-      # of plugin-counter and of a negative plugin. They skip when their
-      # objects are missing.
+      # of plugin-counter and of a negative plugin, and
+      # TestValidateRealInteropPluginPasses validates plugin-custom-behavior.
+      # They skip when their objects are missing.
       - name: Build the plugin slot fixtures
         run: |
+          make -C sdk/examples/plugin-custom-behavior BPF_CLANG=clang-18
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
           make -C sdk/examples/plugin-counter BPF_CLANG=clang-18
@@ -227,7 +243,7 @@ jobs:
 
       # The wasm artifacts the controller and parity tests load.
       - name: Build shared control-plane controllers
-        run: make cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior
+        run: make cplane-parity-wasm
 
       - name: Build the dedicated Cplane/Dplane packet fixture
         run: |
@@ -364,7 +380,7 @@ jobs:
 
       - name: Run the plugin runtime and harness tests against the rebuilt artifacts
         run: |
-          make cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior
+          make cplane-parity-wasm
           VINBERO_CPLANE_PARITY=1 go test -timeout 35m ./pkg/cplane/... ./sdk/go/cplane/... ./sdk/go/cplaneharness/
 
   integration-test:
