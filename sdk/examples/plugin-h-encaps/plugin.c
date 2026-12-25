@@ -10,12 +10,17 @@
 // headend_v4 plugin slot it lets the cost of a plugin slot be compared with
 // the built-in program (pkg/bpf/plugin_slot_bench_test.go).
 //
-// Two differences from the built-in, both deliberate:
+// Three differences from the built-in, all deliberate:
 //   - No SR Policy steering. A headend entry with a policy_id is dropped.
 //   - No redirect. A plugin cannot call bpf_redirect (ForbiddenHelpers), so
 //     when the FIB resolves the first segment the packet goes to the
 //     kernel, which forwards it. The built-in redirects it from XDP instead,
 //     with the next hop's MAC addresses; the plugin leaves the frame's own.
+//   - No tenant VRF. A packet from a tenant AC (vrf_id != 0) is dropped.
+//     The kernel would route the outer header in the VRF table of the port
+//     it came in on, which ends in an unreachable default and may hold a
+//     tenant route that covers the SID; the built-in looks it up in the
+//     main table and redirects it itself.
 
 #include <linux/types.h>
 #include <linux/bpf.h>
@@ -83,7 +88,6 @@ static __always_inline int plugin_h_encaps_segments(void *dst, void *data_end,
 struct plugin_h_encaps_args {
     __u16 inner_total_len;
     __u16 l3_offset;
-    __u32 vrf_id;
 };
 
 static __noinline int plugin_h_encaps_encap(struct xdp_md *ctx, struct ethhdr *saved_eth,
@@ -129,10 +133,11 @@ static __noinline int plugin_h_encaps_encap(struct xdp_md *ctx, struct ethhdr *s
     // must not carry them to the kernel: addressed to another host, it would
     // be dropped as PACKET_OTHERHOST instead of forwarded. So the lookup
     // writes them into a scratch header and the frame keeps the addresses it
-    // came in with.
+    // came in with. Only vrf 0 gets here, whose lookup runs on the ingress
+    // port as the kernel's own does.
     struct ethhdr next_hop;
     __u32 oif;
-    int fib = srv6_fib_lookup_encap(ctx, outer, &next_hop, &oif, args->vrf_id);
+    int fib = srv6_fib_lookup_encap(ctx, outer, &next_hop, &oif, 0);
     return fib == FIB_RESULT_DROP ? XDP_DROP : XDP_PASS;
 }
 
@@ -142,6 +147,10 @@ static __always_inline int plugin_h_encaps_v4(struct xdp_md *ctx, struct ethhdr 
 {
     if (entry->policy_id != 0)
         return XDP_DROP;
+    // Handed to the kernel, the outer header would be routed in the tenant
+    // VRF's table (see the differences above).
+    if (vrf_id != 0)
+        return XDP_DROP;
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return XDP_DROP;
 
@@ -150,7 +159,6 @@ static __always_inline int plugin_h_encaps_v4(struct xdp_md *ctx, struct ethhdr 
     struct plugin_h_encaps_args args = {
         .inner_total_len = bpf_ntohs(iph->tot_len),
         .l3_offset = l3_offset,
-        .vrf_id = vrf_id,
     };
     return plugin_h_encaps_encap(ctx, &saved_eth, entry, &args);
 }

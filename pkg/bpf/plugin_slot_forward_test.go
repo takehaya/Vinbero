@@ -55,3 +55,48 @@ func TestPluginSlotPassesResolvedFrameUnaddressed(t *testing.T) {
 	encaps := newSlotEncapsScenario(t, h, encapsPlugin, slotEncapsFrame(t), []string{"fc00:e00::1"})
 	checkPluginPassesResolved(t, h, e, encaps, e.global, -1)
 }
+
+// plugin-h-encaps drops a packet from a tenant AC. Handed to the kernel, its
+// outer header would be routed in the VRF table of the port it came in on,
+// which ends in an unreachable default, not in the main table the built-in
+// looks it up in.
+func TestPluginHEncapsDropsTenantPacket(t *testing.T) {
+	requireBPF(t)
+	h := newXDPTestHelper(t)
+	encapsPlugin := loadSlotPlugin(t, h, slotPluginEncapsObject, slotPluginEncapsProgram, nil, false)
+	e := newEncapVrfEnv(t)
+
+	const vrf = 1
+	s := newSlotEncapsScenario(t, h, encapsPlugin, slotEncapsFrame(t), []string{"fc00:e00::1"})
+	src, err := ParseIPv6("fc00::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs, n, err := ParseSegments([]string{"fc00:e00::1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.point = func(slot uint32) {
+		entry := &HeadendEntry{Mode: uint8(slot), NumSegments: n, SrcAddr: src, Segments: segs}
+		if err := h.mapOps.CreateHeadendV4In(vrf, slotBenchTrigger, entry, OwnerRPC); err != nil {
+			t.Fatalf("point the tenant headend entry at slot %d: %v", slot, err)
+		}
+	}
+	if err := h.mapOps.SetIngressPolicy(true, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mapOps.SetIngressVrf(map[IngressACKey]uint32{{Ifindex: e.tenant}: vrf}); err != nil {
+		t.Fatal(err)
+	}
+
+	arms := s.arms()
+	arms[0].apply(t)
+	if ret, out := h.runOnIfindex(s.frame, e.tenant); !e.redirectedToGateway(ret, out) {
+		t.Fatalf("%s from the tenant AC: ret %d dst MAC %x, want XDP_REDIRECT to the gateway %s",
+			arms[0].name, ret, out[0:6], e.gwMAC)
+	}
+	arms[2].apply(t)
+	if ret, _ := h.runOnIfindex(s.frame, e.tenant); ret != XDP_DROP {
+		t.Errorf("%s from the tenant AC: action %d, want XDP_DROP (%d)", arms[2].name, ret, XDP_DROP)
+	}
+}
