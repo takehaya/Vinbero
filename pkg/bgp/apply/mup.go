@@ -1493,13 +1493,17 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 }
 
 // uninstallMUPT2ST removes an uplink session's F-TEID entry and releases its
-// endpoint gate reference. A failure retains the state and dependency for retry.
+// endpoint gate reference. A failure retains the state and dependency for
+// retry; an entry another owner holds counts as removed.
 func (a *Applier) uninstallMUPT2ST(st *mupSessionState) bool {
 	r := &st.route
 	endpoint, _ := netip.ParseAddr(r.Endpoint)
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	if st.installedSID != "" {
-		if err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
+		// An entry another owner holds now is not this session's to remove
+		// (as for a downlink, removeMUPT1STEntry).
+		err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD))
+		if err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 			a.logger.Error("withdraw MUP T2ST uplink entry; retaining gate",
 				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
 			return a.mupFailed()
