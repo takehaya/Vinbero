@@ -69,8 +69,9 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 // decodeSRPolicyReach returns the headends an SR Policy path is for: the
 // addresses of its IPv4-address-specific Route Targets, sorted and without
 // duplicates, which RFC 9830 Section 4.2.2 matches against the receiver's
-// BGP Identifier; whether it carries a Route Target of another format, which
-// cannot name one; and whether it carries NO_ADVERTISE.
+// BGP Identifier; whether it carries a Route Target of another format
+// (two-octet or four-octet AS, or IPv6 address), which cannot name one; and
+// whether it carries NO_ADVERTISE.
 func decodeSRPolicyReach(attrs []gobgppkt.PathAttributeInterface) ([]netip.Addr, bool, bool) {
 	var rts []netip.Addr
 	otherRTs, noAdvertise := false, false
@@ -88,10 +89,19 @@ func decodeSRPolicyReach(attrs []gobgppkt.PathAttributeInterface) ([]netip.Addr,
 					otherRTs = true
 				}
 			}
+		case *gobgppkt.PathAttributeIP6ExtendedCommunities:
+			otherRTs = otherRTs || slices.ContainsFunc(attr.Value, isIPv6RouteTarget)
 		}
 	}
 	slices.SortFunc(rts, netip.Addr.Compare)
 	return slices.Compact(rts), otherRTs, noAdvertise
+}
+
+// isIPv6RouteTarget reports whether c, from the IPv6 Address Specific
+// Extended Community attribute (RFC 5701), is a Route Target.
+func isIPv6RouteTarget(c gobgppkt.ExtendedCommunityInterface) bool {
+	ip6, ok := c.(*gobgppkt.IPv6AddressSpecificExtended)
+	return ok && ip6.IsTransitive && ip6.SubType == gobgppkt.EC_SUBTYPE_ROUTE_TARGET
 }
 
 // routeTarget reports whether c is a Route Target (a transitive two-octet

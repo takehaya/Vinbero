@@ -257,7 +257,7 @@ SR Policy の広報は、どの headend に宛てたものかを示します (RF
 
 RFC 9830 に従う受信側は、どちらも無い SR Policy を malformed として扱い、使いません (§4.2.1)。以前のリリースは SR Policy をどちらも付けずに広報していました。そのため、Vinbero の SR Policy を route reflector 経由で配る構成では、宛先の headend を route target で指定する必要があります。upgrade 後は、以前のリリースが保存した policy も NO_ADVERTISE 付きで広報し直すので、route reflector はそれを他へ渡しません。local policy (`SrPolicyDef`) の route target は広報だけについての指定なので、`advertise` が必要です。この node は、route target に関わらず local の candidate を使います。
 
-受信した candidate path が Route Target を持つとき、その宛先は IPv4 アドレス形式の Route Target が指す headend です。他の形式の Route Target はどの headend も指しません。Route Target を持ち、そのどれもこの node の BGP Identifier (`bgp.global.router_id`) でない candidate は、別の headend に宛てたものです。その candidate は保持し、`SrPolicyList` (`vinbero sr-policy list --json`) は `route_targets` と `not_for_this_headend` 付きで返しますが、active にはしません (§4.2.2)。`vinbero sr-policy list` の表では active でない candidate として表示します。route target も NO_ADVERTISE も無い candidate は RFC 9830 では malformed ですが、使います。以前のリリースを動かす送信側の SR Policy はどちらも付いていないので、それを使い続けられるようにするためです。
+受信した candidate path が Route Target を持つとき、その宛先は IPv4 アドレス形式の Route Target が指す headend です。他の形式の Route Target はどの headend も指しません。Route Target を持ち、そのどれもこの node の BGP Identifier (`bgp.global.router_id`) でない candidate は、別の headend に宛てたものです。その candidate は保持し、`SrPolicyList` (`vinbero --json sr-policy list`) は `route_targets` と `not_for_this_headend` 付きで返しますが、active にはしません (§4.2.2)。`vinbero sr-policy list` の表では active でない candidate として表示します。route target も NO_ADVERTISE も無い candidate は RFC 9830 では malformed ですが、使います。以前のリリースを動かす送信側の SR Policy はどちらも付いていないので、それを使い続けられるようにするためです。
 
 ## color 紐付け (auto-steering) のメンタルモデル
 
