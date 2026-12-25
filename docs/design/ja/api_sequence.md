@@ -305,7 +305,7 @@ sequenceDiagram
 
 ## L3 Headend (IPv6)
 
-IPv6トラフィックへのSRv6挿入。H.InsertはSRHを既存IPv6ヘッダに挿入し、H.Encapsは外側IPv6ヘッダで完全にカプセル化する。
+IPv6トラフィックへのSRv6挿入。H.InsertはSRHを既存IPv6ヘッダに挿入し、H.Encapsは外側IPv6ヘッダで完全にカプセル化する。H.Insert と H.Insert.Red は、Hop-by-Hop Options header を持つパケットをそのまま kernel へ渡し、kernel は policy を使わずに入口の経路 (VRF device に enslave した AC なら VRF の table) で転送する。そこに経路が無ければ、vinberod が管理する VRF の unreachable default のときのように、ICMPv6 Destination Unreachable を返す。RFC 8200 Sec.4.1 はこの header を IPv6 header の直後に置くので、SRH はその後ろに入れることになるが、Vinbero の SID は IPv6 header の直後の SRH しか読まないためである ([usid.md](usid.md))。H.Encaps はこのパケットも丸ごと運ぶ。
 
 ```mermaid
 sequenceDiagram

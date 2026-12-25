@@ -305,7 +305,7 @@ sequenceDiagram
 
 ## L3 Headend (IPv6)
 
-Adds SRv6 to IPv6 traffic. H.Insert inserts an SRH into the existing IPv6 header, and H.Encaps fully encapsulates the packet in an outer IPv6 header.
+Adds SRv6 to IPv6 traffic. H.Insert inserts an SRH into the existing IPv6 header, and H.Encaps fully encapsulates the packet in an outer IPv6 header. H.Insert and H.Insert.Red hand a packet with a Hop-by-Hop Options header to the kernel unchanged, which forwards it by its own routes for the ingress (the VRF's table for an AC enslaved to a VRF device), without the policy; with no route there, as under the unreachable default of a VRF vinberod manages, it answers with an ICMPv6 Destination Unreachable. RFC 8200 Sec.4.1 keeps that header right after the IPv6 header, so the SRH would have to go behind it, where Vinbero's SIDs do not look for one: they read an SRH only right after the IPv6 header ([usid.md](usid.md)). H.Encaps carries such a packet whole.
 
 ```mermaid
 sequenceDiagram
