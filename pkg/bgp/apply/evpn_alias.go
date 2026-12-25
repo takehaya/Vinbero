@@ -430,16 +430,13 @@ func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16,
 	a.reconcileESKey(esDestKey{bdID: bdID, esi: r.ESI})
 }
 
-// aliasable reports whether m's PE is attached and every per-ES route that says
-// so declares the segment all-active. One that says Single-Active forbids
-// aliasing: spreading flows over it would black-hole those that reach a non-DF.
+// aliasable reports whether m's PE is attached to a segment no per-ES route of
+// which, from any PE, says Single-Active. One that does forbids aliasing the
+// whole segment: in single-active mode only the DF forwards, so spreading flows
+// over the PEs would black-hole those that reach a non-DF, and the MACs the
+// Single-Active PE advertises must not be sent to a group of the others.
 func (t *evpnTable) aliasable(m esMemberKey) bool {
-	for _, e := range t.esAD[m] {
-		if e.singleActive {
-			return false
-		}
-	}
-	return len(t.esAD[m]) > 0
+	return t.esSingleActive[m.esi] == 0 && len(t.esAD[m]) > 0
 }
 
 // esADAllStale reports whether every per-ES A-D route attaching m is marked
@@ -458,8 +455,9 @@ func (t *evpnTable) esADAllStale(m esMemberKey) bool {
 }
 
 // collectESMembers derives the aliasing member set for one {bd, ESI} from
-// the route state: every PE with a per-EVI A-D for it whose per-ES A-D
-// declares the segment all-active. Whenever at least one non-stale member PE is
+// the route state: every PE with a per-EVI A-D for it that is attached by a
+// per-ES A-D, unless a per-ES A-D of any PE says Single-Active, which leaves
+// the set empty. Whenever at least one non-stale member PE is
 // active, LLGR_STALE member PEs are excluded (RFC 9494 §4.4). Deterministically
 // ordered and deduped by SID (two PEs advertising one anycast SID are one
 // forwarding outcome), then capped at what the data plane programs -- the same
@@ -491,6 +489,9 @@ func compareESMembers(x, y esMember) int {
 }
 
 func (a *Applier) collectESMembers(dk esDestKey) []esMember {
+	if a.evpn.esSingleActive[dk.esi] > 0 {
+		return nil // no member is aliasable (see aliasable)
+	}
 	// A PE can hold several per-EVI ADs for one {bd, ESI} (one per RD and
 	// source); non-stale beats LLGR_STALE, then the lowest SID (and reduced
 	// before classic on a tie) represents it deterministically.

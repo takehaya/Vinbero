@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -75,6 +76,7 @@ type fakeHeadend struct {
 	fdbDeletes                       int // DeleteFdb calls
 	bdPeerDelErr                     error
 	esis                             map[[bpf.ESILen]byte]*bpf.EsiEntry
+	esiGetErr                        error // GetEsi fails with it while set
 	esPeers                          map[esPeerKey]struct{}
 	esPeerCreateErr, esPeerDeleteErr error
 	esPeerCreates, esPeerDeletes     int
@@ -212,9 +214,12 @@ func (f *fakeHeadend) ListBdPeers() (map[bpf.BdPeerKey]*bpf.HeadendEntry, error)
 // GetEsi / SetEsiDfPe model the esi_map for DF election tests. A test seeds an
 // ESI (local-attached or not) into f.esis; SetEsiDfPe records the elected DF.
 func (f *fakeHeadend) GetEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
+	if f.esiGetErr != nil {
+		return nil, f.esiGetErr
+	}
 	e, ok := f.esis[esi]
 	if !ok {
-		return nil, errors.New("esi not found")
+		return nil, fmt.Errorf("esi not found: %w", ebpf.ErrKeyNotExist)
 	}
 	return e, nil
 }
@@ -222,7 +227,7 @@ func (f *fakeHeadend) GetEsi(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
 func (f *fakeHeadend) SetEsiDfPe(esi [bpf.ESILen]byte, dfAddr [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
 	e, ok := f.esis[esi]
 	if !ok {
-		return nil, errors.New("esi not found")
+		return nil, fmt.Errorf("esi not found: %w", ebpf.ErrKeyNotExist)
 	}
 	e.DfPeSrcAddr = dfAddr
 	return e, nil

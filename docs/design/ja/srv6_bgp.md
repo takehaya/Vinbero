@@ -359,7 +359,7 @@ flowchart LR
 
 ### EVPN の経路を複数の neighbor から受けた場合
 
-route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。RT2 と RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。RT1 は選ばずに、すべての経路を数えます。per-ES の経路がどれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱い、per-EVI の経路が指す PE のうち接続しているものを aliasing の member にします。RT4 も neighbor ごとに数えます。
+route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。RT2 と RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。RT1 は選ばずに、すべての経路を数えます。per-ES の経路がどれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱い、per-EVI の経路が指す PE のうち接続しているものを aliasing の member にします。ただし、segment の per-ES の経路のどれかが Single-Active と言っていれば、どの PE のものであっても aliasing しません ([ecmp.md](./ecmp.md) を参照)。RT4 も neighbor ごとに数えます。
 
 - 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
 - 選んだ経路が withdraw されると、残りの経路へ切り替えます。切り替えでは、新しい bd_peer を用意し、RT2 なら FDB エントリを書き換えてから、古い bd_peer を外します。bd_peer の index が満杯のときなど、選んだ経路の bd_peer を用意できない間は、次の順の経路を使います。どの経路も用意できなければ、古い bd_peer を外して index を空けてからもう一度試します。ただし、RT2 の経路が古い bd_peer と同じ SID を指していて、その bd_peer の書き直しに失敗したときは、古い状態を残し、追跡している状態を書き直す処理でやり直します。古い bd_peer を外すと、作り直しに source locator が要り、locator が無い間は MAC を失うためです。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。bd_peer を外すときは、data plane がその bd_peer の背後で学習した remote の MAC も、index を別の bd_peer に渡す前に消します。残すと、同じ index に入る別の bd_peer へ既知 unicast が届くためです。
@@ -413,7 +413,9 @@ flowchart TB
 
 ### DF election の収束 (RT4 と es create の到着順)
 
-DF election が書き込むのは、operator が local 接続を宣言した (es create) ESI だけです。spoof された RT4 で phantom な ES を作らせないためです。ただし RT4 と es create の到着順は決まりません。そこで membership (RT4 で学習した PE の集合) は local 接続の有無に関わらず常に記録し (件数に上限を設けて crafted RT4 の氾濫を防ぎ)、es create を契機に election を再実行します。RT4 が es create より先に来ても membership に残るので、後から local 接続を宣言した時点で正しい DF を選べます。逆順なら RT4 受信時の election で収束します。どちらの順序でも同じ DF に落ち着きます。
+DF election が書き込むのは、operator が local 接続を宣言した (es create) ESI だけです。spoof された RT4 で phantom な ES を作らせないためです。ただし RT4 と es create の到着順は決まりません。そこで membership (RT4 で学習した PE の集合) は local 接続の有無に関わらず常に記録し、es create を契機に election を再実行します。RT4 が es create より先に来ても membership に残るので (下に述べる上限で受け付けなかった場合を除きます)、後から local 接続を宣言した時点で正しい DF を選べます。逆順なら RT4 受信時の election で収束します。下に述べる上限でその segment の RT4 を受け付けなかった場合を除き、どちらの順序でも同じ DF に落ち着きます。member が 32 個を超えると、どれを残すかは届いた順で決まります。
+
+crafted RT4 の氾濫で membership が際限なく増えないよう、件数には上限があります。segment ごとに member PE 32 個、全体で segment 256 個と path 8192 本です。自 PE が接続する segment には後の 2 つを当てず、member 32 個と member ごとの path 8 本 (RD と neighbor の違い。接続より前に記録した path は消しません) だけを当てます。ほかの segment の RT4 が表を埋めても、その segment の PE が election から漏れないようにするためです。自 PE が接続する segment の数は `esi_map` (256 entry) で抑えられます。上限で受け付けなかった RT4 は保存しません。その segment が後から接続されたときは、接続を最初に読み取った処理 (es create か、その segment の次の RT4) が EVPN 経路の replay を求め、replay がその RT4 を取り込みます。replay が済むまでの election には、その RT4 は入りません。すでに接続している segment では、その segment の path が withdraw されて、受け付けなかった RT4 が入る空き (member の枠、または path の上限に達した member の path) ができたときに replay を求めます。PE の新しい address を受け付けられないまま、古い address が withdraw された場合がこれに当たります。`esi_peer_map` (split-horizon が読む map) に書くのは接続している segment の member だけで、es delete か、接続しない設定の es create で消します。ほかの segment に当てる上限を表が超えているときにこうして接続を外した segment は、membership から消します。segment の作成と削除を繰り返して表が際限なく増えないようにするためです。その segment を再び作成すると、RT4 を replay します。
 
 ```mermaid
 flowchart TB
