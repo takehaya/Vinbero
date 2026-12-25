@@ -75,3 +75,26 @@ func TestBGPRuntimeStartsKernelRouteWatchBeforeDemux(t *testing.T) {
 		t.Error("startBGPRuntime does not unconditionally start WatchKernelRoutes between CleanupFIB and routeDemux.Stop")
 	}
 }
+
+// The start warns about the bridge-domain setups the data plane cannot
+// serve once restoreVRFs has made the bridges of the state file and of the
+// config: checked earlier, a VLAN device in a bridge the config creates
+// would not be seen.
+func TestDataPlaneBringUpChecksL2SetupsAfterRestoringVRFs(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bringUp, ok := strings.Cut(string(body), "\nfunc bringUpDaemonDataPlane(")
+	if !ok {
+		t.Fatal("bringUpDaemonDataPlane not found in main.go")
+	}
+	bringUp, _, _ = strings.Cut(bringUp, "\n}\n")
+	_, afterRestore, ok := strings.Cut(bringUp, "restoreVRFs(")
+	if !ok {
+		t.Fatal("bringUpDaemonDataPlane does not call restoreVRFs")
+	}
+	if !strings.Contains(afterRestore, ".CheckSetups()") {
+		t.Error("bringUpDaemonDataPlane does not call CheckSetups after restoreVRFs")
+	}
+}
