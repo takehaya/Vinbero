@@ -17,6 +17,7 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 ## 設定について
 
 - PE は、`receive_prefixes` (`pe1.json`、`pe2.json`) の中にある peer の session にだけ headend の entry を入れます。既定は `--headend-prefix` で許可した IPv4 の prefix で、設定した prefix は、log に警告を出したうえで許可の範囲に切り詰めます。host は、entry が 1 つでも許可の外にあると headend の集合全体を拒否するので、許可の外にある peer の session が 1 つあるだけで、headend の更新がすべて止まってしまうためです。
+- host が拒否した宣言 (headend の集合、`AuxRaw` を含む local SID、広告) は、host が適用するまで tick ごとに宣言し直します。`test.sh` と同じように、plugin は `--tick-ms` を付けて登録してください。
 
 ## ビルドと実行
 

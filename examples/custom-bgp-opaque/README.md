@@ -17,6 +17,7 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 ## Configuration notes
 
 - A PE installs a headend entry only for a peer session inside `receive_prefixes` (`pe1.json`, `pe2.json`). They default to the IPv4 prefixes granted with `--headend-prefix`, and a configured prefix is clipped to those grants with a warning in the log: the host refuses a whole headend set when one entry falls outside the grants, so one peer session outside them would otherwise stop every headend update.
+- A declaration the host refuses (the headend set, the local SID with its `AuxRaw`, the advertisements) is declared again at every tick until the host applies it, so register the plugin with `--tick-ms`, as `test.sh` does.
 
 ## Build and run
 
