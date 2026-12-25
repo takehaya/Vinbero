@@ -18,8 +18,10 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // drops the shared NLRI the other still lists).
 //
 // The route shape is the same `BgpMupRoute` the explicit advertise path uses.
-// The whole service requires the in-process BGP speaker (--bgp-enabled);
-// without it the RPCs fail with FailedPrecondition.
+// `bgp.global.mup_max_routes` caps how many local MUP routes this service
+// holds (0 = unlimited; new routes past the cap are reported in
+// OperationError). The whole service requires the in-process BGP speaker
+// (--bgp-enabled); without it the RPCs fail with FailedPrecondition.
 service MupService {
   rpc MupCreate(MupCreateRequest) returns (MupCreateResponse);
   rpc MupUpdate(MupUpdateRequest) returns (MupUpdateResponse);

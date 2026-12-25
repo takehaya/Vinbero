@@ -2594,9 +2594,15 @@ type CplaneInputPolicy struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Version  uint32                `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	// Policy schema version; must be 1.
+	Version uint32 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	// Up to 64 named input contexts (unique names of 1..63 bytes, each with
+	// 1..64 grants).
 	Contexts []*CplaneInputContext `protobuf:"bytes,2,rep,name=contexts,proto3" json:"contexts,omitempty"`
-	MaxPaths uint32                `protobuf:"varint,3,opt,name=max_paths,json=maxPaths,proto3" json:"max_paths,omitempty"`
+	// Maximum concurrent paths the host holds in the plugin's input view; 0
+	// means 4096, at most 65536. Reaching it fails the input strictly,
+	// removing the plugin's outputs until a replay completes.
+	MaxPaths uint32 `protobuf:"varint,3,opt,name=max_paths,json=maxPaths,proto3" json:"max_paths,omitempty"`
 	// Opt-in grouping of contiguous snapshot replay route events and already
 	// queued live BGP route events, without waiting. 0 or 1 preserves one
 	// delivery per call; 2..16 caps events per call. START_OF_REPLAY,
@@ -2695,11 +2701,11 @@ type CplaneInputContext struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Name   string              `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Grants []*CplaneInputGrant `protobuf:"bytes,2,rep,name=grants,proto3" json:"grants,omitempty"`
+	Name   string              `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`     // Unique within the policy, 1..63 bytes
+	Grants []*CplaneInputGrant `protobuf:"bytes,2,rep,name=grants,proto3" json:"grants,omitempty"` // 1..64 grants
 	// Empty explicitly selects the global MUP instance when delegation is granted.
 	MupVrf       string `protobuf:"bytes,3,opt,name=mup_vrf,json=mupVrf,proto3" json:"mup_vrf,omitempty"`
-	BridgeDomain uint32 `protobuf:"varint,4,opt,name=bridge_domain,json=bridgeDomain,proto3" json:"bridge_domain,omitempty"`
+	BridgeDomain uint32 `protobuf:"varint,4,opt,name=bridge_domain,json=bridgeDomain,proto3" json:"bridge_domain,omitempty"` // 1..65535 when delegate_evpn is true
 	// Session route types (3=ST1, 4=ST2) delegated from the built-in applier.
 	DelegateMupTypes []uint32 `protobuf:"varint,5,rep,packed,name=delegate_mup_types,json=delegateMupTypes,proto3" json:"delegate_mup_types,omitempty"`
 	DelegateEvpn     bool     `protobuf:"varint,6,opt,name=delegate_evpn,json=delegateEvpn,proto3" json:"delegate_evpn,omitempty"`
@@ -2801,12 +2807,19 @@ type CplaneInputGrant struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// Families must be among the ones the plugin subscribes to.
+	// 1..8 families, each among the ones the plugin subscribes to.
 	// "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
-	Families     []string `protobuf:"bytes,1,rep,name=families,proto3" json:"families,omitempty"`
+	Families []string `protobuf:"bytes,1,rep,name=families,proto3" json:"families,omitempty"`
+	// Up to 128 route targets; required for RT-based families (vpnv4, vpnv6,
+	// evpn, mup_ipv4, mup_ipv6, and RD-bearing opaque families) and forbidden
+	// on others.
 	RouteTargets []string `protobuf:"bytes,2,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
-	Prefixes     []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`
-	Peers        []string `protobuf:"bytes,4,rep,name=peers,proto3" json:"peers,omitempty"`
+	// Up to 128 IPv4/IPv6 CIDR prefixes; required for ipv6_unicast and
+	// sr_policy_ipv6, forbidden on non-RD opaque families.
+	Prefixes []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`
+	// Up to 128 peer addresses or CIDR prefixes; required for non-RT families
+	// (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).
+	Peers []string `protobuf:"bytes,4,rep,name=peers,proto3" json:"peers,omitempty"`
 }
 
 func (x *CplaneInputGrant) Reset() {

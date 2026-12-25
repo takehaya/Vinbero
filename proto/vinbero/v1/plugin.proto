@@ -437,8 +437,14 @@ message CplanePluginForgetRequest {
 message CplanePluginForgetResponse {}
 
 message CplaneInputPolicy {
+  // Policy schema version; must be 1.
   uint32 version = 1;
+  // Up to 64 named input contexts (unique names of 1..63 bytes, each with
+  // 1..64 grants).
   repeated CplaneInputContext contexts = 2;
+  // Maximum concurrent paths the host holds in the plugin's input view; 0
+  // means 4096, at most 65536. Reaching it fails the input strictly,
+  // removing the plugin's outputs until a replay completes.
   uint32 max_paths = 3;
   // Opt-in grouping of contiguous snapshot replay route events and already
   // queued live BGP route events, without waiting. 0 or 1 preserves one
@@ -479,11 +485,11 @@ enum CplaneInputLoss {
 }
 
 message CplaneInputContext {
-  string name = 1;
-  repeated CplaneInputGrant grants = 2;
+  string name = 1; // Unique within the policy, 1..63 bytes
+  repeated CplaneInputGrant grants = 2; // 1..64 grants
   // Empty explicitly selects the global MUP instance when delegation is granted.
   string mup_vrf = 3;
-  uint32 bridge_domain = 4;
+  uint32 bridge_domain = 4; // 1..65535 when delegate_evpn is true
   // Session route types (3=ST1, 4=ST2) delegated from the built-in applier.
   repeated uint32 delegate_mup_types = 5;
   bool delegate_evpn = 6;
@@ -493,10 +499,17 @@ message CplaneInputContext {
 }
 
 message CplaneInputGrant {
-  // Families must be among the ones the plugin subscribes to.
+  // 1..8 families, each among the ones the plugin subscribes to.
   // "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
   repeated string families = 1;
+  // Up to 128 route targets; required for RT-based families (vpnv4, vpnv6,
+  // evpn, mup_ipv4, mup_ipv6, and RD-bearing opaque families) and forbidden
+  // on others.
   repeated string route_targets = 2;
+  // Up to 128 IPv4/IPv6 CIDR prefixes; required for ipv6_unicast and
+  // sr_policy_ipv6, forbidden on non-RD opaque families.
   repeated string prefixes = 3;
+  // Up to 128 peer addresses or CIDR prefixes; required for non-RT families
+  // (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).
   repeated string peers = 4;
 }
