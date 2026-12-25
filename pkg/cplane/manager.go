@@ -524,20 +524,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
-	// A crash during first publication can leave inventory before the
-	// registration manifest exists. Keep those owners visible and their
-	// grants reserved, including when their WASM cannot be loaded.
-	for name, scope := range m.localSIDs.inventoryScopes() {
-		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
-	}
-	owners, err := services.inventoryOwners()
-	if err != nil {
+	if err := m.recordInventoryOwners(); err != nil {
 		return nil, err
-	}
-	for owner := range owners {
-		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
-			m.recordUnrestored(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
-		}
 	}
 	if cfg.Store != nil {
 		for _, u := range cfg.Store.Unloadable() {
@@ -559,6 +547,27 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		go m.drainLoop(ticks, stopTicks)
 	}
 	return m, nil
+}
+
+// recordInventoryOwners records the owners of the local SID and forwarding
+// inventories as not restored. A crash during first publication can leave
+// inventory before the registration manifest exists: this keeps those owners
+// visible and their grants reserved, including when their WASM cannot be
+// loaded.
+func (m *Manager) recordInventoryOwners() error {
+	for name, scope := range m.localSIDs.inventoryScopes() {
+		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
+	}
+	owners, err := m.services.inventoryOwners()
+	if err != nil {
+		return err
+	}
+	for owner := range owners {
+		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
+			m.recordUnrestored(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
+		}
+	}
+	return nil
 }
 
 // drainInterval is how often draining local SIDs are advanced.
