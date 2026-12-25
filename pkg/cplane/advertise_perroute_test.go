@@ -1,7 +1,9 @@
 package cplane
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/netip"
 	"testing"
@@ -284,5 +286,51 @@ func TestAStagedDeclarationRefusedAtThePublicationIsHeld(t *testing.T) {
 	}
 	if n := ops.PendingDeclarations(); n != 0 {
 		t.Fatalf("%d declarations pending after the held one applied", n)
+	}
+}
+
+// A binding edit that moves one route onto a key another producer leases
+// leaves that route to be retried, and a retry advertises only it: the
+// routes already on the wire as they resolve are not originated again, one
+// BGP update each, before every batch for as long as the key is held.
+func TestARetryAdvertisesOnlyTheRoutesNotOnTheWire(t *testing.T) {
+	const unchanged = 200
+	ops, set, bindings := twoVRFOps(t)
+	adv := set.adv.(*fakeAdvertiser)
+	routes := []*v1.PluginAdvertisedRoute{routeInB("10.200.0.0/24")}
+	for i := range unchanged {
+		routes = append(routes, declaredVPNRoute(fmt.Sprintf("10.7.%d.0/24", i)))
+	}
+	if err := declareAdvertise(t, ops, routes...); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	var moved AdvertisedRoute
+	for _, r := range set.LiveRoutes(ownerA) {
+		if r.VRF == "vpn-b" {
+			moved = r
+		}
+	}
+	moved.RD = "65000:3"
+	if err := set.leases.Acquire(LeaseAdvertise, moved.key(), ownerB); err != nil {
+		t.Fatalf("taking the new key: %v", err)
+	}
+	bindings.set("vpn-b", vrfbgp.Binding{VRFName: "vpn-b", RD: "65000:3", ExportRTs: []string{"65000:3"}}.Normalize())
+	if _, err := ops.ReconcileAdvertised(context.Background()); err == nil {
+		t.Fatal("a reconcile onto a key another producer holds reported success")
+	}
+	count := func() int {
+		adv.mu.Lock()
+		defer adv.mu.Unlock()
+		return len(adv.advertise)
+	}
+	before := count()
+	for range 5 {
+		ops.RetryPending()
+	}
+	if n := count() - before; n != 0 {
+		t.Fatalf("5 retries made %d advertisements while the only route left out stays leased", n)
+	}
+	if n := set.LiveCount(ownerA); n != unchanged {
+		t.Fatalf("the plugin originates %d routes, want the %d unchanged ones", n, unchanged)
 	}
 }
