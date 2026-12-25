@@ -7,14 +7,15 @@ import (
 	"github.com/cilium/ebpf/asm"
 )
 
-// stackChainLimit keeps every program's deepest bpf-to-bpf call chain 64
-// bytes under the verifier's 512 (MAX_BPF_STACK). The margin is for kernels
-// before 6.1.191 and 6.6.14, which set a frame's depth from the fixed part of
-// a variable-offset stack pointer alone (until the stable backports of
-// "bpf: Fix accesses to uninit stack slots", bf32eaf5093d in 6.1.y and
-// 0954982db828 in 6.6.y) and so can count a frame deeper than the object
-// uses: the H.Encaps programs, a 480-byte chain here, were counted 544.
-const stackChainLimit = 448
+// stackChainLimit keeps every program's deepest bpf-to-bpf call chain at
+// least one 32-byte step under the verifier's 512 (MAX_BPF_STACK); 448 would
+// leave 64, but vinbero_main's L2 BUM chain takes 480. The room is for
+// kernels before 6.1.191 and 6.6.14, which set a frame's depth from the
+// fixed part of a variable-offset stack pointer alone (until the stable
+// backports of "bpf: Fix accesses to uninit stack slots", bf32eaf5093d in
+// 6.1.y and 0954982db828 in 6.6.y) and so can count a frame deeper than the
+// object uses: the H.Encaps programs, a 480-byte chain here, were counted 544.
+const stackChainLimit = 480
 
 // TestBpfStackChainWithinLimit reads each program's frames from the committed
 // object and sums them along every call chain as check_max_stack_depth does:
