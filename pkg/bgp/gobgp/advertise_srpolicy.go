@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 
-	"github.com/google/uuid"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
@@ -15,7 +14,7 @@ import (
 var _ bgp.SRPolicyController = (*Session)(nil)
 
 // PushPolicy advertises a local SR Policy (SAFI 73) into the BGP RIB. The
-// policy carries exactly one candidate path; the gobgp path UUID is
+// policy carries exactly one candidate path; its BGP path is
 // recorded under the {color, endpoint, distinguisher} key so a later
 // WithdrawPolicy removes that exact path.
 func (s *Session) PushPolicy(_ context.Context, p bgp.SRPolicy) error {
@@ -42,18 +41,16 @@ func (s *Session) WithdrawPolicy(_ context.Context, key bgp.SRPolicyKey) error {
 	rk := srPolicyAdvKey(key.Color, key.Endpoint, key.Distinguisher)
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
-	id, ok := s.advertised[rk]
-	if !ok {
+	if _, ok := s.advertised[rk]; !ok {
 		return nil
 	}
 	// Drop the tracking entry only after gobgp confirms the delete, so a
 	// failed DeletePath leaves the policy still withdrawable on retry.
-	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
+	if err := s.deleteLocalPathLocked(srv, rk); err != nil {
 		return fmt.Errorf("withdraw SR Policy {color=%d, endpoint=%s, dist=%d}: %w",
 			key.Color, key.Endpoint, key.Distinguisher, err)
 	}
-	delete(s.advertised, rk)
-	delete(s.producers, rk)
+	s.forgetLocked(rk)
 	return nil
 }
 

@@ -17,7 +17,7 @@ import (
 var _ bgp.EVPNController = (*Session)(nil)
 
 // PushEVPNMac advertises a local EVPN RT2 (MAC/IP) into the BGP RIB. The
-// gobgp path UUID is recorded under the {RD, EthernetTag, MAC, IPAddr} key so a
+// path is recorded under the {RD, EthernetTag, MAC, IPAddr} key so a
 // later WithdrawEVPNMac removes that exact path without clobbering sibling
 // MAC-only or dual-stack MAC+IP paths for the same MAC.
 func (s *Session) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
@@ -49,7 +49,7 @@ func (s *Session) WithdrawEVPNMac(ctx context.Context, key bgp.EVPNMACKey) error
 // cannot blur the boundary with the rest of the tuple; Prefix holds the
 // EthernetTag, the normalized lowercase MAC, and (when ipAddr != "") the
 // normalized unmapped host IP separated by '/', preventing MAC-only, MAC+IPv4,
-// and MAC+IPv6 routes on the same MAC from overwriting each other's path UUIDs.
+// and MAC+IPv6 routes on the same MAC from overwriting each other's paths.
 func evpnAdvKey(rd string, etag uint32, mac, ipAddr string) bgp.RouteKey {
 	normMAC := mac
 	if hw, err := net.ParseMAC(mac); err == nil && len(hw) == 6 {
@@ -443,7 +443,7 @@ func encodeEVPNEthernetSegmentPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 
 // PushEVPNEthernetAD advertises a local EVPN RT1 (Ethernet A-D) into the BGP
 // RIB. The EthernetTag selects the form: MAX-ET emits the per-ES route, any
-// other tag the per-EVI route. The path UUID is tracked under
+// other tag the per-EVI route. The path is tracked under
 // {RD, ESI, EthernetTag} for a later withdraw.
 func (s *Session) PushEVPNEthernetAD(ctx context.Context, r bgp.EVPNRoute) error {
 	return s.pushEVPNEthernetADAs(ctx, r, "")
@@ -556,7 +556,7 @@ func evpnPrefixSIDAttr(sid netip.Addr, behavior gobgppkt.SRBehavior, st bgp.SIDS
 }
 
 // PushEVPNIPPrefix advertises a local EVPN RT5 (IP Prefix, RFC 9136 / RFC 9252
-// §6.5) into the BGP RIB. The path UUID is tracked under canonical
+// §6.5) into the BGP RIB. The path is tracked under canonical
 // {RD, EthernetTag, Prefix} so a later WithdrawEVPNIPPrefix removes it.
 func (s *Session) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
 	srv := s.bgpServer()

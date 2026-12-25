@@ -35,10 +35,10 @@ import (
 // usable; construct one with NewSession. Start / Stop are not safe for
 // concurrent use -- the daemon drives them from a single goroutine.
 //
-// It also satisfies bgp.RouteAdvertiser; advertised tracks the gobgp
-// path UUID for each advertised route so Withdraw can delete the exact
-// path. advMu guards that map since advertise / withdraw can be driven
-// from concurrent RPC handlers.
+// It also satisfies bgp.RouteAdvertiser; advertised tracks each advertised
+// route (with the gobgp path UUID AddPath returned) and withdrawals the
+// path Withdraw deletes it by. advMu guards those maps since advertise /
+// withdraw can be driven from concurrent RPC handlers.
 //
 // srvMu guards the server handle itself: Start / Stop publish and clear
 // it while RPC handlers read it, so the pointer must not be touched
@@ -58,11 +58,15 @@ type Session struct {
 	advMu      sync.Mutex
 	advertised map[bgp.RouteKey]uuid.UUID
 	producers  map[bgp.RouteKey]string
-	// withdrawals holds, for an EVPN key, the withdrawal of the NLRI the
-	// key's path was advertised with. The key does not always name the
-	// whole NLRI (an RT3 or RT4 key leaves out the originating router), so
-	// the session keeps what it sent. Guarded by advMu.
+	// withdrawals holds, for each key, the withdrawal of the NLRI the
+	// key's path was advertised with, which is how the session withdraws
+	// it. The key does not always name the whole NLRI (an RT3 or RT4 key
+	// leaves out the originating router), so the session keeps what it
+	// sent. Guarded by advMu.
 	withdrawals map[bgp.RouteKey]*apiutil.Path
+	// paths is the key each local path in withdrawals is recorded under.
+	// Guarded by advMu.
+	paths map[pathID]bgp.RouteKey
 
 	// descMu guards per-peer operator descriptions. GoBGP's
 	// NeighborConfig.Equal includes Description, so passing Description into
@@ -130,6 +134,7 @@ func NewSession(logger *zap.Logger) *Session {
 		advertised:           make(map[bgp.RouteKey]uuid.UUID),
 		producers:            make(map[bgp.RouteKey]string),
 		withdrawals:          make(map[bgp.RouteKey]*apiutil.Path),
+		paths:                make(map[pathID]bgp.RouteKey),
 		descriptions:         make(map[string]string),
 		keyHashes:            make(map[string]map[tcpAoKeyID][32]byte),
 		definedSets:          make(map[bgp.DefinedSetKey]bgp.DefinedSet),
