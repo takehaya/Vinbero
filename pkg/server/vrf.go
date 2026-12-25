@@ -399,9 +399,11 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 // on its device. A bound VRF's binding goes to the exporter again on every
 // create: the exporter compares the binding and the device's ifindex with
 // what it advertises and does nothing when they match, so a create repeated
-// after a failed hand-over retries it. When the create adopted the device
-// under another ifindex than the record had (the device was re-created
-// outside Vinbero, or the VRF had no device facet), the exporter's
+// after a failed hand-over retries it; a refusal the create did not cause
+// is logged, not returned (handOverBindingLocked). When the create
+// adopted the device under another ifindex than the record had (the device
+// was re-created outside Vinbero, or the VRF had no device facet), the
+// exporter's
 // End.DT4/DT6/DT46 SIDs were made with the old ifindex, and their decap
 // would go to a missing device or to whichever device has that ifindex now:
 // the exporter re-makes them and re-sends the VRF's routes once, as a
@@ -415,8 +417,8 @@ func (s *VrfServer) followDeviceLocked(name string, prevIfindex, ifindex uint32)
 		return nil
 	}
 	var errs []error
-	if err := s.handOverBindingLocked(name); err != nil {
-		errs = append(errs, fmt.Errorf("auto advertise is not on the device's ifindex %d (repeat the create or vrf-bgp bind): %w", ifindex, err))
+	if err := s.handOverBindingLocked(name, prevIfindex, ifindex); err != nil {
+		errs = append(errs, err)
 	}
 	if ifindex == prevIfindex {
 		return wrapCreated(errs)
@@ -431,8 +433,14 @@ func (s *VrfServer) followDeviceLocked(name string, prevIfindex, ifindex uint32)
 }
 
 // handOverBindingLocked hands the binding of VRF name, if it has one, to
-// the exporter, if auto-advertise is on. Caller holds s.mu.
-func (s *VrfServer) handOverBindingLocked(name string) error {
+// the exporter, if auto-advertise is on, for a create that found the device
+// at ifindex and the record at prevIfindex. A refusal is returned when the
+// create moved the device, or when it leaves the exporter advertising the
+// VRF on another ifindex or no longer advertising it. Otherwise the create
+// did not cause it (a binding restored at startup that could not be
+// enabled, or one the exporter keeps advertising on this device), and it is
+// logged. Caller holds s.mu.
+func (s *VrfServer) handOverBindingLocked(name string, prevIfindex, ifindex uint32) error {
 	if s.exporter == nil {
 		return nil
 	}
@@ -440,7 +448,17 @@ func (s *VrfServer) handOverBindingLocked(name string) error {
 	if !bound {
 		return nil
 	}
-	return s.exporter.AddVRF(b)
+	before := s.exporter.AdvertisedIfindex(name)
+	err := s.exporter.AddVRF(b)
+	if err == nil {
+		return nil
+	}
+	if ifindex != prevIfindex || (before != 0 && s.exporter.AdvertisedIfindex(name) != ifindex) {
+		return fmt.Errorf("auto advertise is not on the device's ifindex %d (repeat the create or vrf-bgp bind): %w", ifindex, err)
+	}
+	s.logger.Warn("auto-advertise refuses the binding of the VRF; bind it again once what it names is in place",
+		zap.String("vrf", name), zap.Uint32("ifindex", ifindex), zap.Error(err))
+	return nil
 }
 
 // wrapCreated is the error of a create whose device is in place but whose

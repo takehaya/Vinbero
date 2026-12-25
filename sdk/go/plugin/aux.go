@@ -25,20 +25,25 @@ type PluginAux[T any] struct {
 	client  vinberov1connect.PluginServiceClient
 	mapType string
 	slot    uint32
+	// layoutErr says why Get cannot decode T from the bytes the daemon
+	// writes; nil when it can. Alloc, Update and Free do not depend on it.
+	layoutErr error
 }
 
 // NewPluginAux binds a PluginAux helper to a specific (map_type, slot) pair.
 // The owner tag server-side is derived from this pair, so all subsequent
 // calls on the same PluginAux target the same plugin slot. Panics if T
-// is larger than SidAuxPluginRawMax — that is a programming error the
-// caller should fix at compile time, not at runtime in production.
+// is larger than SidAuxPluginRawMax (the sum of its fields' sizes when T
+// declares _ Packed) — that is a programming error the caller should fix at
+// compile time, not at runtime in production.
 func NewPluginAux[T any](client vinberov1connect.PluginServiceClient, mapType string, slot uint32) *PluginAux[T] {
-	var zero T
-	if size := reflect.TypeOf(zero).Size(); size > SidAuxPluginRawMax {
+	t := reflect.TypeOf((*T)(nil)).Elem()
+	size, layoutErr := decodeLayout(t)
+	if size > SidAuxPluginRawMax {
 		panic(fmt.Sprintf("PluginAux[T] size %d exceeds SidAuxPluginRawMax (%d); "+
 			"split T into smaller pieces", size, SidAuxPluginRawMax))
 	}
-	return &PluginAux[T]{client: client, mapType: mapType, slot: slot}
+	return &PluginAux[T]{client: client, mapType: mapType, slot: slot, layoutErr: layoutErr}
 }
 
 // expectedOwner renders the owner tag this helper's (map_type, slot) pair
@@ -104,9 +109,13 @@ func (p *PluginAux[T]) Update(ctx context.Context, idx uint32, v T) error {
 // encoding/binary with NativeEndian. NativeEndian matches the server's
 // BTF encoder (see pkg/server/plugin_aux_encode.go) and the BPF data
 // plane's natural alignment. T must satisfy the constraints listed in
-// the package doc.
+// the package doc: a T with padding before a field in the C layout, which
+// encoding/binary would not skip, gives an error here.
 func (p *PluginAux[T]) Get(ctx context.Context, idx uint32) (T, error) {
 	var zero T
+	if p.layoutErr != nil {
+		return zero, p.layoutErr
+	}
 	resp, err := p.client.PluginAuxGet(ctx, connect.NewRequest(&v1.PluginAuxGetRequest{
 		Index:   idx,
 		MapType: p.mapType,

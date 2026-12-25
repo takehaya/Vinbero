@@ -28,6 +28,11 @@ graph LR
 4. **router3 (End.M.GTP6.E)** strips SRv6, decodes TEID and QFI from the SID,
    and re-encapsulates as GTP-U/IPv6
 
+End.M.GTP6.E sends the GTP-U/IPv6 with a UDP checksum of zero, which RFC 6935
+and RFC 6936 allow for tunnels, so the receiving gNB or UPF must accept it. A
+plain Linux UDP socket drops such a packet unless the `UDP_NO_CHECK6_RX` socket
+option is set.
+
 With args_offset 8 the five Args.Mob.Session bytes land outside the /64
 locator (bytes 8-12), so the SID stays routable.
 
