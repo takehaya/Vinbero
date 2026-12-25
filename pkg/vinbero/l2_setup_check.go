@@ -2,26 +2,25 @@ package vinbero
 
 import (
 	"cmp"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/cilium/ebpf"
-	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 )
 
 // The checks below warn about bridge-domain setups the data plane accepts
-// but cannot serve. They refuse nothing: each setup works in part (a port
+// but cannot serve. They refuse nothing: each setup works in part (a BD
 // whose segments this PE is the DF of, a bridge that only carries local
 // frames), and a refusal would take that away from a running node.
 //
-//   - ACs of one port in a BD on different Ethernet Segments, or on a
-//     segment and on none. Split horizon and the DF filter decide per port
-//     at best, so a BUM frame from a remote PE leaves that port for all of
-//     its ACs or for none of them, by the verdict of one segment.
+//   - A BD whose ACs are on more than one segment, or on a segment and on
+//     none, that the per-port filter cannot take (ACs with different VLAN
+//     IDs, too many ACs or segments). The data plane warns about it when a
+//     create makes the BD such a BD (bpf.MapOperations.deriveBdLocalEsi),
+//     and CheckSetups at start.
 //   - An AC with a VLAN whose VLAN device on the same port is a bridge
 //     port. A frame decapsulated from a remote PE keeps the AC's tag, and
 //     the VLAN device adds a second one when the frame leaves through it.
@@ -34,7 +33,6 @@ type l2AC struct {
 	ifindex uint32
 	vlan    uint16
 	bd      uint16
-	esi     [bpf.ESILen]byte
 }
 
 // portVLAN is a VLAN ID on a port.
@@ -74,72 +72,17 @@ func netlinkBridgeVlanPorts() (map[portVLAN]bridgeVlanPort, error) {
 	return out, nil
 }
 
-// headendL2ACs reads the ACs in the maps that keep selects (all of them
-// when it is nil), with their ESIs: only those it keeps cost an ESI lookup.
-func headendL2ACs(maps l2CircuitMaps, keep func(bpf.HeadendL2Key, *bpf.HeadendEntry) bool) ([]l2AC, error) {
+// headendL2ACs reads the ACs in the maps.
+func headendL2ACs(maps l2CircuitMaps) ([]l2AC, error) {
 	entries, err := maps.ListHeadendL2()
 	if err != nil {
 		return nil, err
 	}
 	acs := make([]l2AC, 0, len(entries))
 	for k, e := range entries {
-		if keep != nil && !keep(k, e) {
-			continue
-		}
-		esi, err := maps.GetHeadendL2Esi(k.Ifindex, k.VlanId)
-		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return nil, err
-		}
-		acs = append(acs, l2AC{ifindex: k.Ifindex, vlan: k.VlanId, bd: e.BdId, esi: esi})
+		acs = append(acs, l2AC{ifindex: k.Ifindex, vlan: k.VlanId, bd: e.BdId})
 	}
 	return acs, nil
-}
-
-// l2PortKey is one port of one BD.
-type l2PortKey struct {
-	bd      uint16
-	ifindex uint32
-}
-
-// mixedSegmentPorts returns, sorted, the ports of a BD whose ACs in that BD
-// are not all on the same segment (zero counting as none). A BD of 0 has no
-// flooding and is left out.
-func mixedSegmentPorts(acs []l2AC) map[l2PortKey][]l2AC {
-	byPort := map[l2PortKey][]l2AC{}
-	for _, ac := range acs {
-		if ac.bd == 0 {
-			continue
-		}
-		k := l2PortKey{ac.bd, ac.ifindex}
-		byPort[k] = append(byPort[k], ac)
-	}
-	for k, port := range byPort {
-		if !slices.ContainsFunc(port, func(ac l2AC) bool { return ac.esi != port[0].esi }) {
-			delete(byPort, k)
-			continue
-		}
-		slices.SortFunc(port, func(a, b l2AC) int { return cmp.Compare(a.vlan, b.vlan) })
-	}
-	return byPort
-}
-
-// warnMixedSegmentPort logs a port of a BD whose ACs are on different
-// segments.
-func (c *L2Circuits) warnMixedSegmentPort(k l2PortKey, port []l2AC) {
-	vlans := make([]string, 0, len(port))
-	for _, ac := range port {
-		esi := "none"
-		if ac.esi != ([bpf.ESILen]byte{}) {
-			esi = hex.EncodeToString(ac.esi[:])
-		}
-		vlans = append(vlans, fmt.Sprintf("vlan %d: esi %s", ac.vlan, esi))
-	}
-	c.logger.Warn("the ACs of one port in a bridge domain are on different Ethernet Segments, or on one and on none; "+
-		"split horizon and the DF filter cannot tell them apart, so a BUM frame from a remote PE leaves the port for all of them "+
-		"or for none of them by the verdict of one segment: a multi-homed CE can get it twice, and a host behind another AC of the port not at all. "+
-		"Put the ACs of each segment on a port of their own",
-		zap.Uint16("bd_id", k.bd), zap.String("interface", c.linkName(k.ifindex)), zap.Uint32("ifindex", k.ifindex),
-		zap.Strings("acs", vlans))
 }
 
 // warnBridgedVlanDevice logs an AC whose VLAN device is a bridge port.
@@ -152,31 +95,16 @@ func (c *L2Circuits) warnBridgedVlanDevice(ac l2AC, dev bridgeVlanPort) {
 		zap.String("vlan_device", dev.name), zap.String("bridge", dev.bridge))
 }
 
-// checkSetup warns about the setups above that ckt, just created, is part
-// of. It runs once per create of an AC in a BD, never per frame, MAC or
-// route. The segment check walks the entries of headend_l2_map (the
-// create of an AC on a segment walks it once more to derive the BD's
-// local ESI) and reads the ESIs of the ACs on ckt's port in ckt's BD only.
-// The VLAN device check, for an AC with a VLAN, reads the host's links. A
-// failed read is logged and checks nothing.
+// checkSetup warns about the VLAN device setup above that ckt, just
+// created, is part of. It runs once per create of an AC in a BD, never per
+// frame, MAC or route, and reads the host's links for an AC with a VLAN. A
+// failed read is logged and checks nothing. The create itself warns about
+// the BD's ports on segments.
 func (c *L2Circuits) checkSetup(ckt L2Circuit) {
-	if ckt.Entry == nil || ckt.Entry.BdId == 0 {
+	if ckt.Entry == nil || ckt.Entry.BdId == 0 || ckt.VLAN == 0 {
 		return
 	}
-	if ckt.VLAN != 0 {
-		c.checkBridgedVlanDevices([]l2AC{{ifindex: ckt.Link.Ifindex, vlan: ckt.VLAN, bd: ckt.Entry.BdId}})
-	}
-	k := l2PortKey{ckt.Entry.BdId, ckt.Link.Ifindex}
-	acs, err := headendL2ACs(c.maps, func(key bpf.HeadendL2Key, e *bpf.HeadendEntry) bool {
-		return key.Ifindex == k.ifindex && e.BdId == k.bd
-	})
-	if err != nil {
-		c.logger.Warn("bridge-domain setup check skipped", zap.Error(err))
-		return
-	}
-	if port, ok := mixedSegmentPorts(acs)[k]; ok {
-		c.warnMixedSegmentPort(k, port)
-	}
+	c.checkBridgedVlanDevices([]l2AC{{ifindex: ckt.Link.Ifindex, vlan: ckt.VLAN, bd: ckt.Entry.BdId}})
 }
 
 // checkBridgedVlanDevices warns for each of acs in a BD with a VLAN whose
@@ -202,26 +130,18 @@ func (c *L2Circuits) checkBridgedVlanDevices(acs []l2AC) {
 func (c *L2Circuits) CheckSetups() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	acs, err := headendL2ACs(c.maps, nil)
+	if err := c.maps.CheckBdLocalEsi(); err != nil {
+		c.logger.Warn("bridge-domain segment check skipped", zap.Error(err))
+	}
+	acs, err := headendL2ACs(c.maps)
 	if err != nil {
-		c.logger.Warn("bridge-domain setup check skipped", zap.Error(err))
+		c.logger.Warn("bridge VLAN port check skipped", zap.Error(err))
 		return
 	}
 	slices.SortFunc(acs, func(a, b l2AC) int {
 		return cmp.Or(cmp.Compare(a.ifindex, b.ifindex), cmp.Compare(a.vlan, b.vlan))
 	})
 	c.checkBridgedVlanDevices(acs)
-	mixed := mixedSegmentPorts(acs)
-	keys := make([]l2PortKey, 0, len(mixed))
-	for k := range mixed {
-		keys = append(keys, k)
-	}
-	slices.SortFunc(keys, func(a, b l2PortKey) int {
-		return cmp.Or(cmp.Compare(a.bd, b.bd), cmp.Compare(a.ifindex, b.ifindex))
-	})
-	for _, k := range keys {
-		c.warnMixedSegmentPort(k, mixed[k])
-	}
 }
 
 // CheckBridgeMembers warns for each of members, just made ports of bridge,

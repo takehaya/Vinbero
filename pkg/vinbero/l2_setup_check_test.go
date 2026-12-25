@@ -3,7 +3,6 @@ package vinbero
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -27,58 +26,7 @@ func warningsWith(logs *observer.ObservedLogs, text string) []observer.LoggedEnt
 	return logs.FilterMessageSnippet(text).TakeAll()
 }
 
-const (
-	mixedWarning = "on different Ethernet Segments"
-	vlanWarning  = "VLAN device of an L2 headend circuit is a bridge port"
-)
-
-// A create warns when it leaves ACs of one port in a BD on different
-// segments, or on a segment and on none, and not otherwise: ACs of one
-// segment on a port, segments on ports of their own, a port shared by two
-// BDs, and BD 0 are what split horizon and the DF filter can serve.
-func TestL2CircuitsCreateWarnsMixedSegmentPort(t *testing.T) {
-	var none [bpf.ESILen]byte
-	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
-	l2 := LinkID{Name: "eth2", Ifindex: 12, MAC: macB}
-	links := map[uint32]LinkID{11: l1, 12: l2}
-	cases := []struct {
-		name string
-		acs  []L2Circuit
-		warn bool
-	}{
-		{"two segments on one port", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, esi2)}, true},
-		{"a segment and none on one port", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, none)}, true},
-		{"none then a segment on one port", []L2Circuit{circuitOn(l1, 100, 10, none), circuitOn(l1, 200, 10, esi1)}, true},
-		{"one segment on one port", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, esi1)}, false},
-		{"segments on ports of their own", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l2, 100, 10, esi2)}, false},
-		{"one port in two BDs", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 20, esi2)}, false},
-		{"BD 0", []L2Circuit{circuitOn(l1, 100, 0, esi1), circuitOn(l1, 200, 0, esi2)}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			c, _, logs := observedCircuits(t, links, nil)
-			for _, ckt := range tc.acs {
-				if err := c.Create(ckt); err != nil {
-					t.Fatal(err)
-				}
-			}
-			got := warningsWith(logs, mixedWarning)
-			if tc.warn != (len(got) == 1) {
-				t.Fatalf("warnings %v, want one: %v", got, tc.warn)
-			}
-			if !tc.warn {
-				return
-			}
-			f := got[0].ContextMap()
-			if fmt.Sprint(f["bd_id"]) != "10" || f["interface"] != "eth1" {
-				t.Errorf("fields %v", f)
-			}
-			if acs := fmt.Sprint(f["acs"]); !strings.Contains(acs, "vlan 100: ") || !strings.Contains(acs, "vlan 200: ") {
-				t.Errorf("acs %s, want both", acs)
-			}
-		})
-	}
-}
+const vlanWarning = "VLAN device of an L2 headend circuit is a bridge port"
 
 // A create of an AC with a VLAN in a BD warns when the VLAN device of that
 // VLAN on the same port is a bridge port; an AC without a VLAN, another
@@ -117,25 +65,42 @@ func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
 }
 
 // At start every such setup in the maps is warned about once, including
-// ACs with no record in the state file.
+// ACs with no record in the state file: the VLAN device here, and the BD's
+// ports on segments by the data plane's check, which runs once. A create
+// leaves the segments to the data plane, which warns as it derives the BD.
 func TestL2CircuitsCheckSetupsAtStart(t *testing.T) {
 	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
 	ports := map[portVLAN]bridgeVlanPort{{11, 100}: {name: "eth1.100", bridge: "br10"}}
 	c, m, logs := observedCircuits(t, map[uint32]LinkID{11: l1}, ports)
-	for _, ckt := range []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, esi2)} {
-		if err := m.CreateHeadendL2(ckt.Link.Ifindex, ckt.VLAN, ckt.Entry, ckt.ESI); err != nil {
-			t.Fatal(err)
-		}
+	if err := c.Create(circuitOn(l1, 200, 10, esi1)); err != nil {
+		t.Fatal(err)
+	}
+	if m.bdChecks != 0 || logs.Len() != 0 {
+		t.Fatalf("a create ran %d BD checks and logged %v", m.bdChecks, logs.All())
+	}
+	ckt := circuitOn(l1, 100, 10, esi2)
+	if err := m.CreateHeadendL2(ckt.Link.Ifindex, ckt.VLAN, ckt.Entry, ckt.ESI); err != nil {
+		t.Fatal(err)
 	}
 	c.CheckSetups()
-	if got := warningsWith(logs, mixedWarning); len(got) != 1 {
-		t.Errorf("segment warnings %v, want one", got)
+	if m.bdChecks != 1 {
+		t.Errorf("%d BD checks, want one", m.bdChecks)
 	}
 	if got := warningsWith(logs, vlanWarning); len(got) != 1 {
 		t.Errorf("VLAN device warnings %v, want one", got)
 	}
-	if n := logs.Len(); n != 2 {
-		t.Errorf("%d warnings, want 2", n)
+	if n := logs.Len(); n != 1 {
+		t.Errorf("%d warnings, want 1", n)
+	}
+
+	// A BD check that fails is logged and the VLAN check still runs.
+	m.failBdCheck = true
+	c.CheckSetups()
+	if got := warningsWith(logs, "bridge-domain segment check skipped"); len(got) != 1 {
+		t.Errorf("skip warnings %v, want one", got)
+	}
+	if got := warningsWith(logs, vlanWarning); len(got) != 2 {
+		t.Errorf("VLAN device warnings %v after a failed BD check, want a second one", got)
 	}
 }
 

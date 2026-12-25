@@ -27,6 +27,9 @@ type l2CircuitMaps interface {
 	HasHeadendL2(ifindex uint32) (bool, error)
 	DeleteHeadendL2Where(match func(ifindex uint32) bool) (int, error)
 	ListHeadendL2() (map[bpf.HeadendL2Key]*bpf.HeadendEntry, error)
+	// CheckBdLocalEsi warns about the BDs whose ports on a segment get no
+	// per-port table (CheckSetups).
+	CheckBdLocalEsi() error
 }
 
 // l2CircuitStore keeps the circuit records. *netresource.ResourceManager
