@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -186,12 +187,19 @@ func (m *ResourceManager) applyIRBNetlink(
 		}
 	}
 
-	// Lock BR_SET_MAC_ADDR before enslaving so bridge MAC stays fixed across port churn.
-	if err := netlink.LinkSetHardwareAddr(brLink, params.mac); err != nil {
-		return fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
-	}
-	if len(prevMAC) == 6 {
-		rollbackSteps = append(rollbackSteps, func() { _ = netlink.LinkSetHardwareAddr(brLink, prevMAC) })
+	// Lock BR_SET_MAC_ADDR before enslaving so bridge MAC stays fixed across
+	// port churn. Only a MAC that differs is set: the kernel answers every
+	// set, of the same MAC too, with NETDEV_CHANGEADDR, on which ARP and ND
+	// flush the bridge's neighbours, the permanent SVI neighbours that a
+	// restart keeps included. A bridge that has the anycast MAC already got
+	// it from an earlier set, which locked it.
+	if !slices.Equal(prevMAC, params.mac) {
+		if err := netlink.LinkSetHardwareAddr(brLink, params.mac); err != nil {
+			return fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
+		}
+		if len(prevMAC) == 6 {
+			rollbackSteps = append(rollbackSteps, func() { _ = netlink.LinkSetHardwareAddr(brLink, prevMAC) })
+		}
 	}
 
 	// Enslave to L3 VRF and bring link UP before adding Anycast IPv4/IPv6 so
