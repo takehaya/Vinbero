@@ -399,20 +399,31 @@ func (a *Applier) ApplyLocalSRPolicyCapped(p bgp.SRPolicy, max uint32) error {
 }
 
 // QuietVPNDenials runs replay with per-route import-RT denials summarized in
-// one log line. A loc-rib replay revisits every route a VRF does not import,
-// so warning for each would repeat the whole rib. replay must hold off live
-// delivery for its duration, as ReplayBuiltin does.
+// one log line: VPN and EVPN RT5 routes no VRF imports, and EVPN RT1, RT2 and
+// RT3 routes no bridge domain imports. A loc-rib replay revisits every route
+// this PE does not import, so warning for each would repeat the whole rib.
+// replay must hold off live delivery for its duration, as ReplayBuiltin does.
 func (a *Applier) QuietVPNDenials(replay func() error) error {
 	a.vpnMu.Lock()
 	a.vpnQuiet, a.vpnQuietDenied = true, 0
 	a.vpnMu.Unlock()
+	a.evpnMu.Lock()
+	a.evpn.quiet, a.evpn.quietDenied = true, 0
+	a.evpnMu.Unlock()
 	err := replay()
 	a.vpnMu.Lock()
 	denied := a.vpnQuietDenied
 	a.vpnQuiet = false
 	a.vpnMu.Unlock()
+	a.evpnMu.Lock()
+	evpnDenied := a.evpn.quietDenied
+	a.evpn.quiet = false
+	a.evpnMu.Unlock()
 	if denied > 0 {
 		a.logger.Info("VPN loc-rib replay dropped routes no VRF imports", zap.Int("routes", denied))
+	}
+	if evpnDenied > 0 {
+		a.logger.Info("EVPN loc-rib replay dropped routes no bridge domain imports", zap.Int("routes", evpnDenied))
 	}
 	return err
 }

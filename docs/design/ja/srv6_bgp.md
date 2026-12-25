@@ -111,7 +111,7 @@ XDP の data plane は、受信が headend エントリを引いて H.Encaps し
 
 > **binding を減らすときの注意**: `vinbero vrf-bgp unbind`、`vrf-bgp rt remove`、`vrf-bgp family remove` などで、vpnv4 / vpnv6 の RT を持つ binding が 1 つも無くなると、その family は default-allow に戻り、受信済みの経路がすべて data plane に入ります。binding が無いノードを起動したときと同じ結果です。このとき vinberod は warning を 1 回出します。ある tenant の経路を外したいだけなら、最後の binding を消す代わりに、残す側の import RT を持つ binding を置いてください。
 
-binding の変更による評価し直しは、RPC とは別の goroutine で非同期に行い、RPC はその完了を待ちません。binding の変更は、どの経路で行われても binding の管理側が 1 回ずつ検出するので、後の変更で元に戻った変更も評価し直されます。実行中に届いた要求は次の 1 回にまとめます。評価し直しで落とした経路は、経路ごとではなく件数で 1 行だけ log に出します。
+binding の変更による評価し直しは、RPC とは別の goroutine で非同期に行い、RPC はその完了を待ちません。binding の変更は、どの経路で行われても binding の管理側が 1 回ずつ検出するので、後の変更で元に戻った変更も評価し直されます。実行中に届いた要求は次の 1 回にまとめます。評価し直しと、後で述べる loc-rib の受け取り直しで落とした経路は、経路ごとではなく件数で 1 行だけ log に出します。どの VRF も取り込まない VPN と EVPN RT5 の経路で 1 行、どの bridge domain も取り込まない EVPN RT1、RT2、RT3 の経路で別の 1 行です。
 
 #### 書き込みに失敗したときの再試行
 

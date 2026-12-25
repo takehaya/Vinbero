@@ -111,7 +111,7 @@ Whether a received route is imported is decided once, when the route arrives. go
 
 > Take care when you reduce bindings. When `vinbero vrf-bgp unbind`, `vrf-bgp rt remove`, `vrf-bgp family remove` or a similar command leaves no binding with vpnv4 / vpnv6 RTs, that family returns to default-allow and every received route enters the data plane. The result is the same as starting a node with no binding. vinberod logs a warning once when this happens. If you only want to remove one tenant's routes, keep a binding with the import RTs of the tenants that stay instead of deleting the last binding.
 
-Re-evaluation after a binding change runs asynchronously in a goroutine separate from the RPC, and the RPC does not wait for it to finish. The binding manager detects each binding change once, whichever path made it, so a change that a later change reverted is still re-evaluated. Requests that arrive during a run are merged into the next run. Routes dropped by re-evaluation are logged as a count on one line, not route by route.
+Re-evaluation after a binding change runs asynchronously in a goroutine separate from the RPC, and the RPC does not wait for it to finish. The binding manager detects each binding change once, whichever path made it, so a change that a later change reverted is still re-evaluated. Requests that arrive during a run are merged into the next run. Routes dropped by re-evaluation, and by the loc-rib re-fetches described below, are logged as a count on one line, not route by route: VPN and EVPN RT5 routes no VRF imports on one line, EVPN RT1, RT2 and RT3 routes no bridge domain imports on another.
 
 #### Retrying failed writes
 

@@ -358,6 +358,10 @@ type evpnTable struct {
 	// writeFailed records that a write of tracked EVPN state (a segment, a
 	// route in routePending or the removal of a bd_peer) failed while evpnMu was held; see Applier.flushTrackedFailure.
 	writeFailed bool
+	// quiet and quietDenied count the RT1s, RT2s and RT3s no bridge domain
+	// imports instead of logging each one while QuietVPNDenials runs.
+	quiet       bool
+	quietDenied int
 	// learnedBehind are the indexes of bd_peers the applier removed whose
 	// learned MACs are still to be removed, and learnedDangling records
 	// that the start could not remove the learned MACs that point at no
