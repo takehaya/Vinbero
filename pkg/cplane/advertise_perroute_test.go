@@ -356,10 +356,11 @@ func TestATakeoverKeepsARouteWaitingForItsSID(t *testing.T) {
 		t.Fatalf("ops: %v", err)
 	}
 	succ.applyMu = old.applyMu
+	// The manager takes the owner's state over before the publication.
+	succ.inheritAdvertiseDeclInScope(old)
 	if err := succ.Publish(); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	succ.inheritAdvertiseDeclInScope(old)
 	if err := commitLocalSIDs(t, succ,
 		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
 		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
@@ -415,5 +416,65 @@ func TestJoinBoundedCountsTheRest(t *testing.T) {
 	got := joinBounded(errs).Error()
 	if want := fmt.Sprintf("and %d more", 20-maxWaitReasons); !strings.HasSuffix(got, want) || strings.Contains(got, "route 19") {
 		t.Fatalf("joined: %q, want the first %d and %q", got, maxWaitReasons, want)
+	}
+}
+
+// A newer ADVERTISE declaration that was discarded before it applied -- the
+// instance that staged it restarted before its publication -- does not keep
+// the standing declaration from its local SID apply: a route waiting for its
+// SID goes out once the SID is allocated.
+func TestADiscardedStagedDeclarationDoesNotHoldBackASIDWait(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	early := declaredVPNRoute("10.6.0.0/24")
+	early.Srv6Sid = "fd00:1::2"
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), early); !acceptedWaiting(err) {
+		t.Fatalf("commit: err = %v, want it accepted with a route waiting", err)
+	}
+	ops.BeginInstance()
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatalf("staged advertise: %v", err)
+	}
+	ops.BeginInstance()
+	if err := ops.Publish(); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := commitLocalSIDs(t, ops,
+		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
+		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	if got := livePrefixes(set, ownerA); got["10.6.0.0/24"] == "" {
+		t.Fatalf("after the SID was allocated the plugin originates %v, want 10.6.0.0/24 too", got)
+	}
+}
+
+// While a newer ADVERTISE declaration is held for retry -- refused at the
+// publication, which the plugin was not told -- a binding edit does not put
+// back a route of the kept declaration that the newer one leaves out.
+func TestABindingEditDoesNotAdvertiseFromADeclarationAHeldOneReplaces(t *testing.T) {
+	ops, set, bindings := advertiseOps(t, NewLeases())
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	blue, _ := bindings.Get(testVRF)
+	bindings.remove(testVRF)
+	if _, err := ops.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatalf("unbind: %v", err)
+	}
+	ops.quotas.MaxAdvertisedRoutes = 1
+	ops.mu.Lock()
+	ops.published = false
+	ops.mu.Unlock()
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.0.1.0/24"), declaredVPNRoute("10.0.2.0/24")); err != nil {
+		t.Fatalf("staged advertise: %v", err)
+	}
+	if err := ops.Publish(); err == nil {
+		t.Fatal("the publication applied a declaration over the quota")
+	}
+	bindings.set(testVRF, blue)
+	_, _ = ops.ReconcileAdvertised(t.Context())
+	ops.RetryPending()
+	if got := livePrefixes(set, ownerA); got["10.7.0.0/24"] != "" {
+		t.Fatalf("the plugin originates %v, with 10.7.0.0/24 from the declaration the held one replaces", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -77,9 +78,13 @@ type PluginOps struct {
 	// Guarded by applyMu.
 	advertiseWaitReason error
 	lastDesired         map[v1.PluginApplyKind]uint64
-	// advertiseRefusedSeq is the newest ADVERTISE commit refused when it
-	// was made (newerAdvertiseCommittedLocked).
-	advertiseRefusedSeq        uint64
+	// publishingAdvertise is the newest ADVERTISE commit among the staged
+	// ones a Publish is applying, 0 outside one
+	// (newerAdvertiseCommittedLocked). Guarded by mu.
+	publishingAdvertise uint64
+	// appliedSIDs is the plugin's local SID addresses after its last local
+	// SID apply (reconcileAfterLocalSIDsLocked). Guarded by applyMu.
+	appliedSIDs                map[netip.Addr]struct{}
 	latestComposition          *applyTxn
 	strictInputs               bool
 	inputReady, inputReplaying bool
@@ -744,7 +749,17 @@ func (p *PluginOps) Publish() error {
 	p.published = true
 	staged := p.staged
 	p.staged = nil
+	for _, txn := range staged {
+		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
+		}
+	}
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.publishingAdvertise = 0
+		p.mu.Unlock()
+	}()
 
 	// Every staged declaration is applied, not just up to the first
 	// failure: they are separate statements about separate sets, and
@@ -952,11 +967,6 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	if err := p.applySuperseding(txn); err != nil {
 		if p.strictInputs {
 			p.holdForRetry(txn)
-		}
-		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && !acceptedWaiting(err) {
-			p.mu.Lock()
-			p.advertiseRefusedSeq = txn.seq
-			p.mu.Unlock()
 		}
 		return err
 	}
@@ -1176,7 +1186,7 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 			}
 		}
 	}
-	p.reconcileAfterLocalSIDsLocked()
+	p.reconcileAfterLocalSIDsLocked(allocated)
 	p.markApplied(txn)
 	return nil
 }
@@ -1190,8 +1200,24 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 // re-derived from a declaration a composition committed since replaced.
 // Nor from one a newer ADVERTISE commit replaces, which its own apply, or
 // the publication, applies next. Called with applyMu held.
-func (p *PluginOps) reconcileAfterLocalSIDsLocked() {
+//
+// A plugin restates its local SID set on every event, so an apply that left
+// the plugin's addresses as they were re-derives only while a route waits:
+// the routes on the wire already resolved against these addresses.
+func (p *PluginOps) reconcileAfterLocalSIDsLocked(allocated []AllocatedSID) {
+	sids := make(map[netip.Addr]struct{}, len(allocated))
+	for _, a := range allocated {
+		sids[a.SID] = struct{}{}
+	}
+	same := p.appliedSIDs != nil && maps.Equal(sids, p.appliedSIDs)
+	p.appliedSIDs = sids
 	if p.advertise == nil || !p.advertiseDeclHeld || p.declSupersededLocked() || p.newerAdvertiseCommittedLocked() {
+		return
+	}
+	p.mu.Lock()
+	waiting := p.advertiseWaiting > 0 || p.advertiseReconcileOwed
+	p.mu.Unlock()
+	if same && !waiting {
 		return
 	}
 	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
@@ -1205,15 +1231,38 @@ func (p *PluginOps) reconcileAfterLocalSIDsLocked() {
 	}
 }
 
-// newerAdvertiseCommittedLocked reports whether an ADVERTISE declaration was
-// committed after the kept one and is still to be applied, as one staged
-// before the publication is; not one refused at its commit, which the plugin
-// was told of (advertiseRefusedSeq). Called with applyMu held; it takes p.mu.
+// newerAdvertiseHeldLocked reports whether an ADVERTISE declaration committed
+// after the kept one is held for retry (holdRefused), refused at the
+// publication. A binding edit then only withdraws: the held one may leave out
+// what the kept one declares, for as long as it is refused. Called with
+// applyMu held; it takes p.mu.
+func (p *PluginOps) newerAdvertiseHeldLocked() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	held := p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE]
+	return held != nil && held.seq > p.advertiseDeclSeq
+}
+
+// newerAdvertiseCommittedLocked reports whether an ADVERTISE declaration
+// committed after the kept one is still to be applied: one a Publish is
+// applying, one staged, or one held for retry (holdRefused). Called with
+// applyMu held; it takes p.mu.
 func (p *PluginOps) newerAdvertiseCommittedLocked() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	last := p.lastDesired[v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE]
-	return last > p.advertiseDeclSeq && last != p.advertiseRefusedSeq
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE
+	if p.publishingAdvertise > p.advertiseDeclSeq {
+		return true
+	}
+	if held := p.pending[kind]; held != nil && held.seq > p.advertiseDeclSeq {
+		return true
+	}
+	for _, txn := range p.staged {
+		if txn.kind == kind && txn.seq > p.advertiseDeclSeq {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {

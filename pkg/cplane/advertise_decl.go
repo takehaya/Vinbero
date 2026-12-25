@@ -226,6 +226,16 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 		p.setAdvertiseReconcileOwed(err != nil || !p.declAppliedOverLocked())
 		return n, err
 	}
+	if p.newerAdvertiseHeldLocked() {
+		// A newer ADVERTISE declaration is still to be applied -- held
+		// for retry after the host refused it at the publication -- and
+		// may leave out what the kept one declares: the edit only takes
+		// away what the bindings refuse or moved until it applies, which
+		// re-derives it.
+		n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{withdrawOnly: true})
+		p.setAdvertiseReconcileOwed(err != nil)
+		return n, err
+	}
 	// Routes a rebuild still owes withdrawing are not the plugin's to keep,
 	// nor to take for a declaration: they go first.
 	if err := p.payRebuildWithdrawLocked(); err != nil {

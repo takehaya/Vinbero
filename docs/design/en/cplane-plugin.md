@@ -1028,7 +1028,8 @@ the plugin does not hold the SID, another producer holds the key, BGP or the enc
 once the binding's values are filled in, and so on. A declaration staged before the plugin was
 published returned 0 at its commit, so when the host refuses it at the publication it holds it,
 retries it with the worker's timer and counts it in `pending_declarations` until it applies or a
-newer declaration replaces it.
+newer declaration replaces it. While it is held, a binding edit only withdraws routes of the
+declaration it replaces, and puts none back.
 
 The commit then returns 4 and logs how many routes were declared, how many wait, and why. The
 accepted declaration has replaced the previous one, and the host advertises a waiting route once

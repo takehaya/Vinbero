@@ -997,7 +997,8 @@ behavior、quota、宣言の時点で binding の上限を超えるとき、opaq
 SID を plugin が持っていない、key を別の producer が持っている、binding の値を入れた経路を
 BGP か encoder が拒む、などです。公開前に staged になった宣言は commit で 0 を返している
 ので、公開の時点で拒否したときは host が保持し、worker の timer で再試行して、適用できるか
-新しい宣言に置き換わるまで `pending_declarations` に数えます。
+新しい宣言に置き換わるまで `pending_declarations` に数えます。保持している間の binding の変更は、
+それが置き換える宣言の経路を withdraw するだけで、戻しません。
 
 commit はこのとき 4 を返し、宣言した経路の数、待っている経路の数と、その理由を log に
 残します。受け付けた宣言は前の宣言を置き換えており、待っている経路は出せるようになった
