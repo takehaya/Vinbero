@@ -289,6 +289,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		a.resetEVPNGroups()
 		a.vpnGroups.reset()
 		a.reserveTriggerGroups(dp)
+		// After the groups, whose paths may name a policy id, are gone.
+		a.srPolicy.removeEarlierRun()
 		a.removeEarlierRunUnicast()
 		a.removeEarlierRunIRBNeighbors()
 	}

@@ -2871,7 +2871,8 @@ func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
 }
 
 // HighestSRPolicyIDInUse returns the largest policy_id the persisted data
-// plane still refers to, or 0 when nothing does.
+// plane still refers to, or 0 when nothing does. With an error it returns
+// the largest id read before the failure.
 //
 // It exists for restart. sr_policy_map and the headend maps are pinned, so
 // after vinberod restarts the old entries keep forwarding while the control
@@ -2882,11 +2883,11 @@ func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
 // Seeding the allocator above this value keeps ids disjoint from whatever
 // survived.
 //
-// Both sources matter. The headend maps give the ids that are actually
-// referenced, which is the correctness requirement: reassigning one of them
-// mis-steers live traffic. sr_policy_map adds the ids that hold an
-// installed transport list, so a new policy does not overwrite a surviving
-// one that no entry happens to reference yet.
+// Both sources matter. The headend maps and the ECMP paths give the ids
+// that are actually referenced, which is the correctness requirement:
+// reassigning one of them mis-steers live traffic. sr_policy_map adds the
+// ids that hold an installed transport list, so a new policy does not
+// overwrite a surviving one that no entry happens to reference yet.
 func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 	var highest uint32
 	raise := func(id uint32) {
@@ -2902,33 +2903,48 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 		raise(policyID)
 	}
 	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("iterate sr_policy_map: %w", err)
+		return highest, fmt.Errorf("iterate sr_policy_map: %w", err)
 	}
 
-	// Iterate the headend maps directly rather than through ListHeadendV*:
-	// this runs at startup against maps that may be large and pinned, and
-	// only one number is wanted, so materializing every entry into a
+	// Iterate the maps directly rather than through ListHeadendV*: this
+	// runs at startup against maps that may be large and pinned, and only
+	// one number is wanted, so materializing every entry into a
 	// string-keyed map would be pure waste. Every VRF's entries count.
-	var entry HeadendEntry
+	if err := m.eachSRPolicyRef(raise); err != nil {
+		return highest, err
+	}
+	return highest, nil
+}
 
+// eachSRPolicyRef calls f with the policy_id of every entry of headend_v4/v6_map
+// (every VRF) and ecmp_path_map, 0 included.
+func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
+	var entry HeadendEntry
 	var k4 HeadendV4Key
-	iter = m.objs.HeadendV4Map.Iterate()
+	iter := m.objs.HeadendV4Map.Iterate()
 	for iter.Next(&k4, &entry) {
-		raise(entry.PolicyId)
+		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("iterate headend v4 map: %w", err)
+		return fmt.Errorf("iterate headend v4 map: %w", err)
 	}
-
 	var k6 HeadendV6Key
 	iter = m.objs.HeadendV6Map.Iterate()
 	for iter.Next(&k6, &entry) {
-		raise(entry.PolicyId)
+		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("iterate headend v6 map: %w", err)
+		return fmt.Errorf("iterate headend v6 map: %w", err)
 	}
-	return highest, nil
+	var pk EcmpPathKey
+	iter = m.objs.EcmpPathMap.Iterate()
+	for iter.Next(&pk, &entry) {
+		f(entry.PolicyId)
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("iterate ecmp path map: %w", err)
+	}
+	return nil
 }
 
 // ListSRPolicyIDs returns every policy_id currently stored in sr_policy_map.
@@ -2944,6 +2960,23 @@ func (m *MapOperations) ListSRPolicyIDs() ([]uint32, error) {
 		return nil, fmt.Errorf("iterate sr_policy_map: %w", err)
 	}
 	return ids, nil
+}
+
+// ReferencedSRPolicyIDs returns every non-zero policy_id a headend entry
+// refers to: the triggers of headend_v4/v6_map of every VRF and the ECMP
+// paths of ecmp_path_map, which the XDP program composes with sr_policy_map.
+// An sr_policy_map entry none of them names forwards nothing.
+func (m *MapOperations) ReferencedSRPolicyIDs() (map[uint32]struct{}, error) {
+	refs := make(map[uint32]struct{})
+	err := m.eachSRPolicyRef(func(id uint32) {
+		if id != 0 {
+			refs[id] = struct{}{}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return refs, nil
 }
 
 // GetSRPolicy returns the transport SID list installed for policyID, or

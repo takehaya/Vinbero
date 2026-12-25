@@ -366,9 +366,11 @@ settings:
 
 pin されるのは map だけで、control plane 側の採番状態は再起動で消えます。`sr_policy_map` の policy_id は applier が in-memory に採番しますが、その id を参照する `headend_*_map` のエントリは pin で生き残ります。素朴に 0 から採番し直すと、生き残ったエントリが指す id を新しい policy に割り当ててしまい、その prefix が無関係な policy の transport SID list に steer されます。BGP が再広告してエントリを上書きするまで誤転送が続きます。
 
-そこで applier は起動時に `HighestSRPolicyIDInUse` で、pin された状態がまだ参照している最大の policy_id を調べ、その上から採番を再開します。参照元は 2 つあります。`sr_policy_map` の key は install 済み policy を示し、`headend_v4/v6_map` のエントリが持つ policy_id は実際の参照を示します。誤転送を防ぐうえで本質的なのは後者です。policy が withdraw 済みで `sr_policy_map` に entry が無くても、headend 側が id を指したままなら再利用は危険だからです。
+そこで applier は起動時に `HighestSRPolicyIDInUse` で、pin された状態がまだ参照している最大の policy_id を調べ、その上から採番を再開します。参照元は 2 つあります。`sr_policy_map` の key は install 済み policy を示し、`headend_v4/v6_map` のエントリと `ecmp_path_map` の path が持つ policy_id は実際の参照を示します。誤転送を防ぐうえで本質的なのは後者です。policy が withdraw 済みで `sr_policy_map` に entry が無くても、headend 側が id を指したままなら再利用は危険だからです。
 
-生き残った id は使い切りで、対応する policy が再広告されると新しい id を取ります。id は uint32 なので枯渇は実質問題になりません。
+`graceful_restart` なしでは、生き残った id は使い切りで、対応する policy が再広告されると新しい id を取ります。`graceful_restart` では {color, endpoint} と policy_id の対応を `state.json` に保存し、再び受け取った policy は保存した id を取り戻します。id は uint32 なので枯渇は実質問題になりません。
+
+`--bgp-enabled` で `graceful_restart` なしの起動では、前回の `sr_policy_map` の entry を BGP の applier を作るときに消します。起動処理が前回の trigger と ECMP group を消した後で、経路が届く前です。`headend_v4/v6_map` の trigger か `ecmp_path_map` の path がまだ指している entry は使われているので残します。消せなかった entry は [書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) の仕組みで消し直します。起動時に map を読めなかったときは、消す処理全体をその仕組みでやり直します。これが無いと、再起動のたびに policy 1 つにつき 1 entry が残り、数回の再起動で `sr_policy_map` (`sr_policy.capacity`) が埋まります。`graceful_restart` では、entry は掃除まで残します ([graceful restart](#graceful-restart))。BGP を無効にした起動では次の `--bgp-enabled` の起動まで残りますが、起動処理が BGP の trigger を消すので、その間に entry を指すものはありません。
 
 ### pin の互換条件
 

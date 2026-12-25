@@ -63,7 +63,8 @@ type policyMapOps interface {
 	// HighestSRPolicyIDInUse reports the largest policy_id the persisted
 	// data plane still refers to, so the allocator can start above it after
 	// a restart instead of reusing an id a surviving headend entry points
-	// at. Returns 0 when the maps are empty or unpinned.
+	// at. Returns 0 when the maps are empty or unpinned, and with an error
+	// the largest id read before it.
 	HighestSRPolicyIDInUse() (uint32, error)
 }
 
@@ -192,6 +193,10 @@ type srPolicyTable struct {
 	retaining      bool
 	retainedIDs    map[policyKey]uint32
 	retainedMapIDs map[uint32]struct{}
+	// earlierPending is set when a start without graceful restart could not
+	// read the maps to remove the earlier run's entries (removeEarlierRun);
+	// the tracked pass tries again.
+	earlierPending bool
 	persister      *srPolicyPersister
 	// onTransportChange, when set, is invoked -- outside the table lock --
 	// after a reconcile changes the transport installed for a key. Steered
@@ -236,8 +241,9 @@ func newSRPolicyTable(mapOps policyMapOps, logger *zap.Logger) *srPolicyTable {
 	// unseeded allocator rather than refuse to build the applier.
 	highest, err := mapOps.HighestSRPolicyIDInUse()
 	if err != nil {
-		t.logger.Error("read policy ids in use; id allocation restarts from 1 "+
-			"and may collide with entries that survived a restart", zap.Error(err))
+		t.nextID = highest
+		t.logger.Error("read policy ids in use; id allocation resumes above the ids read "+
+			"and may collide with entries that survived a restart", zap.Uint32("highest_read", highest), zap.Error(err))
 		return t
 	}
 	if highest > 0 {
@@ -402,8 +408,11 @@ func (t *srPolicyTable) notifyRoomFreed(freed bool) {
 
 // retryFailed writes or removes again the map entries whose write or removal
 // failed, and reports how many still fail. It visits only those keys, so its
-// cost does not grow with the number of policies.
+// cost does not grow with the number of policies; only while the earlier
+// run's entries wait for their removal (retryEarlierRun) does it read the
+// maps, first, so that the room they free serves the writes.
 func (t *srPolicyTable) retryFailed() int {
+	pendingEarlier := t.retryEarlierRun()
 	t.mu.Lock()
 	var changed []policyKey
 	for _, key := range t.failedRemovalsFirstLocked() {
@@ -414,7 +423,7 @@ func (t *srPolicyTable) retryFailed() int {
 		// A policy reaped by the removal that failed goes now.
 		t.gc(key, st)
 	}
-	n := len(t.failed)
+	n := len(t.failed) + pendingEarlier
 	// What this pass removed came before its writes and served them; a
 	// write still failing is in n, which asks for the next pass.
 	t.freed = false
