@@ -50,11 +50,16 @@ func NewCallBudget(parent context.Context, timeout time.Duration) (context.Conte
 // PauseBudget stops the budget of the call ctx belongs to until the
 // returned function is called. A host function calls it before it waits
 // for something another plugin, or the host itself, holds. Without a
-// budget in ctx, or after the budget ended, it does nothing. Pauses nest.
-func PauseBudget(ctx context.Context) (resume func()) {
+// budget in ctx it does nothing. Pauses nest.
+//
+// resume reports whether the budget still runs. It may have ended while
+// paused, with the parent, or at the resume itself when the timer had
+// come due just before the pause: the host function then gives up what
+// it waited for rather than doing work the call is no longer allowed.
+func PauseBudget(ctx context.Context) (resume func() bool) {
 	b, ok := ctx.Value(budgetKey{}).(*callBudget)
 	if !ok || b == nil {
-		return func() {}
+		return func() bool { return true }
 	}
 	return b.pause()
 }
@@ -83,11 +88,11 @@ func (b *callBudget) Value(key any) any {
 	return b.parent.Value(key)
 }
 
-func (b *callBudget) pause() func() {
+func (b *callBudget) pause() func() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.err != nil {
-		return func() {}
+		return func() bool { return false }
 	}
 	b.paused++
 	if b.paused == 1 {
@@ -96,7 +101,10 @@ func (b *callBudget) pause() func() {
 		b.remaining -= time.Since(b.since)
 	}
 	var once sync.Once
-	return func() { once.Do(b.resume) }
+	return func() bool {
+		once.Do(b.resume)
+		return b.Err() == nil
+	}
 }
 
 func (b *callBudget) resume() {

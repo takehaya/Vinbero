@@ -116,9 +116,10 @@ type HostOps interface {
 // PausingCommitter is a HostOps whose commit may wait for work of other
 // plugins or of the host before it applies. It calls pause before such a
 // wait and the function pause returns after it, so the call budget does not
-// count the wait.
+// count the wait. When that function reports that the budget ended, the
+// commit applies nothing: the call is a timeout whatever it does next.
 type PausingCommitter interface {
-	ApplyCommitPausing(generation uint64, pause func() (resume func())) error
+	ApplyCommitPausing(generation uint64, pause func() (resume func() bool)) error
 }
 
 // ApplyCommit commits through ops for a call running under ctx. Through a
@@ -126,7 +127,7 @@ type PausingCommitter interface {
 // call's budget.
 func ApplyCommit(ctx context.Context, ops HostOps, generation uint64) error {
 	if pc, ok := ops.(PausingCommitter); ok {
-		return pc.ApplyCommitPausing(generation, func() func() { return PauseBudget(ctx) })
+		return pc.ApplyCommitPausing(generation, func() func() bool { return PauseBudget(ctx) })
 	}
 	return ops.ApplyCommit(generation)
 }

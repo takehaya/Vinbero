@@ -903,8 +903,11 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 // pause stops (wasm.PausingCommitter). The reconcile waits for applyMu,
 // which every plugin of the manager and the host's own repairs take, and
 // that wait is the work of others: pause, when not nil, stops the budget
-// for it. The reconcile itself counts.
-func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func()) error {
+// for it. The reconcile itself counts. A budget that ended by the time
+// the wait did leaves the commit unapplied and not held for retry
+// (errBudgetEnded): the call is a timeout and the instance restarts, and
+// applying first would restart it over a declaration it just applied.
+func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bool) error {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
 	if !ok {
@@ -927,13 +930,17 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func()) e
 	// This declaration supersedes anything of the same kind still waiting
 	// to be retried (applySuperseding).
 	if err := p.applySupersedingPausing(txn, pause); err != nil {
-		if p.strictInputs {
+		if p.strictInputs && !errors.Is(err, errBudgetEnded) {
 			p.holdForRetry(txn)
 		}
 		return err
 	}
 	return nil
 }
+
+// errBudgetEnded: the budget of the call committing ended while the commit
+// waited for applyMu, so it applied nothing (lockApply).
+var errBudgetEnded = errors.New("apply commit: the call ran out of its budget while it waited to apply")
 
 func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
 	return txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
@@ -1013,18 +1020,23 @@ func (p *PluginOps) settleReleased(txn *applyTxn) error {
 
 // lockApply takes applyMu. Held, it is the work of another plugin or of the
 // host, which pause, when not nil, leaves out of the budget of the call
-// waiting for it.
-func (p *PluginOps) lockApply(pause func() func()) {
+// waiting for it. It reports false, with applyMu not held, when that
+// budget ended by the time applyMu was free.
+func (p *PluginOps) lockApply(pause func() func() bool) bool {
 	if pause == nil {
 		p.applyMu.Lock()
-		return
+		return true
 	}
 	if p.applyMu.TryLock() {
-		return
+		return true
 	}
 	resume := pause()
 	p.applyMu.Lock()
-	resume()
+	if !resume() {
+		p.applyMu.Unlock()
+		return false
+	}
+	return true
 }
 
 // applyTransaction is the reconcile itself, shared by a live commit and by
@@ -1048,8 +1060,10 @@ func (p *PluginOps) applySuperseding(txn *applyTxn) error {
 
 // applySupersedingPausing is applySuperseding for a live commit; pause is
 // lockApply's.
-func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func()) error {
-	p.lockApply(pause)
+func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool) error {
+	if !p.lockApply(pause) {
+		return errBudgetEnded
+	}
 	defer p.applyMu.Unlock()
 	if err := p.applyTransactionLocked(txn); err != nil {
 		return err

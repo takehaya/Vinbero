@@ -54,8 +54,47 @@ func TestCallBudgetCountsOnlyRunningTime(t *testing.T) {
 	if !doneWithin(ctx, 5*time.Second) || !errors.Is(ctx.Err(), context.Canceled) {
 		t.Fatalf("budget outlived its parent: %v", ctx.Err())
 	}
-	if PauseBudget(context.Background()) == nil {
-		t.Fatal("PauseBudget without a budget returned nil")
+	if resume := PauseBudget(context.Background()); resume == nil || !resume() {
+		t.Fatal("PauseBudget without a budget did not report it running")
+	}
+}
+
+// resume reports whether the budget still runs: it does after a pause
+// that left time, and not after one the parent ended during, one taken
+// once the budget ended, or one whose timer came due just before it.
+func TestResumeReportsTheBudgetEnded(t *testing.T) {
+	ctx, cancel := NewCallBudget(context.Background(), time.Hour)
+	defer cancel()
+	if !PauseBudget(ctx)() {
+		t.Fatal("a budget with time left was reported ended")
+	}
+
+	parent, stop := context.WithCancel(context.Background())
+	ctx, cancel = NewCallBudget(parent, time.Hour)
+	defer cancel()
+	resume := PauseBudget(ctx)
+	stop()
+	if resume() {
+		t.Fatal("a budget whose parent ended during the pause was reported running")
+	}
+	if PauseBudget(ctx)() {
+		t.Fatal("a pause taken after the budget ended was reported running")
+	}
+
+	ctx, cancel = NewCallBudget(context.Background(), time.Hour)
+	defer cancel()
+	b := ctx.(*callBudget)
+	resume = PauseBudget(ctx)
+	// As if the timer had come due just before the pause and its callback
+	// had not run yet: the pause stopped it with nothing left.
+	b.mu.Lock()
+	b.remaining = 0
+	b.mu.Unlock()
+	if resume() {
+		t.Fatal("a budget with nothing left at the resume was reported running")
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("a budget with nothing left at the resume: %v, want DeadlineExceeded", ctx.Err())
 	}
 }
 
@@ -68,13 +107,15 @@ type waitingOps struct {
 	pauses bool
 }
 
-func (w *waitingOps) ApplyCommitPausing(gen uint64, pause func() func()) error {
-	resume := func() {}
+func (w *waitingOps) ApplyCommitPausing(gen uint64, pause func() func() bool) error {
+	resume := func() bool { return true }
 	if w.pauses {
 		resume = pause()
 	}
 	time.Sleep(w.wait)
-	resume()
+	if !resume() {
+		return errors.New("the budget ended during the wait")
+	}
 	return w.ApplyCommit(gen)
 }
 

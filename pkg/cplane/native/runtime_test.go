@@ -302,13 +302,15 @@ type pausingRecorder struct {
 	pauses bool
 }
 
-func (p *pausingRecorder) ApplyCommitPausing(gen uint64, pause func() func()) error {
-	resume := func() {}
+func (p *pausingRecorder) ApplyCommitPausing(gen uint64, pause func() func() bool) error {
+	resume := func() bool { return true }
 	if p.pauses {
 		resume = pause()
 	}
 	time.Sleep(p.wait)
-	resume()
+	if !resume() {
+		return errors.New("the budget ended during the wait")
+	}
 	return p.ApplyCommit(gen)
 }
 

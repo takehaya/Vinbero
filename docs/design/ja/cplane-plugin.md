@@ -1634,6 +1634,9 @@ budget を使い切った plugin が instance を失い、input policy の下で
 `STRICT` ではすべての出力が、restart の replay が公開するまで削除されるため
 です。budget が除くのは applyMu の待ちだけです。reconcile の中でほかの lock
 (built-in の applier と共有する headend の writer など) を待つ時間は数えます。
+applyMu が空いたときに budget が尽きていた commit (待ち始めたちょうどそのときに
+時間が尽きたもの) は何も適用しません。その呼び出しは timeout になり、instance は
+それを適用しないまま作り直されます。
 
 binding の `MaxPrefixes` は、plugin の広告と auto-advertise の広告を別々に
 数えます。exporter の経路数は `pkg/bgp/export` の側にあってここからは見えない

@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
@@ -236,5 +239,59 @@ func TestCommitWaitingForAnotherReconcileKeepsTheInstance(t *testing.T) {
 	}
 	if stats.Restarts != 0 {
 		t.Fatalf("a call whose commit waited for another reconcile was failed: %d restarts", stats.Restarts)
+	}
+}
+
+// A commit whose call budget ends while it waits for another reconcile
+// applies nothing: the call is a timeout and its instance restarts, and
+// a commit applied first would restart it over what it just applied. One
+// whose budget still runs when the lock is free applies.
+func TestCommitWhoseBudgetEndedDuringTheWaitAppliesNothing(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		maps := newFakeHeadendOps()
+		p := vrfPluginOps(t, maps, nil, ScopeSpec{HeadendPrefixes: []string{"10.0.0.0/8"}})
+		g, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{headendIn("", "10.1.0.0/16", "fd00:a::1")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.ApplyPut(g, chunk); err != nil {
+			t.Fatal(err)
+		}
+		// Another reconcile holds the lock until the commit has paused.
+		p.applyMu.Lock()
+		paused := make(chan struct{})
+		pause := func() func() bool {
+			close(paused)
+			return func() bool { return running }
+		}
+		done := make(chan error, 1)
+		go func() { done <- p.ApplyCommitPausing(g, pause) }()
+		select {
+		case <-paused:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the commit did not pause while the lock was held")
+		}
+		p.applyMu.Unlock()
+		err = <-done
+		applied := len(sortedV4(maps))
+		if running {
+			if err != nil || applied != 1 {
+				t.Fatalf("a commit whose budget still ran: err %v, %d entries applied, want 1", err, applied)
+			}
+			continue
+		}
+		if !errors.Is(err, errBudgetEnded) {
+			t.Fatalf("a commit whose budget ended during the wait returned %v, want errBudgetEnded", err)
+		}
+		if applied != 0 {
+			t.Fatalf("a commit whose budget ended during the wait applied %d entries", applied)
+		}
+		if n := p.PendingDeclarations(); n != 0 {
+			t.Fatalf("%d declarations held for retry after the budget ended", n)
+		}
 	}
 }
