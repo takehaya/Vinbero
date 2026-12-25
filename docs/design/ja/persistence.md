@@ -17,7 +17,7 @@
 | 実行時の locator (`locator create`) | `state.json` | binding の適用と広告より前に復元。同じ名前か prefix の locator を config が宣言していれば config が優先 ([locator](#locator)) |
 | L2 headend の回線 (`hl2 create`) と ESI | `state.json` | VRF table を閉じるかの判断と XDP attach より前に復元 ([L2 headend の回線](#l2-headend-の回線)) |
 | Ethernet Segment (`es create`、`es df-set` / `df-clear`) | `state.json` | 回線より前、XDP attach より前に復元 ([Ethernet Segment](#ethernet-segment)) |
-| cplane plugin の module、SID 名と割り当て | cplane store (有効時) | locator 登録より前に予約を復元。再宣言が pin した entry と同じなら entry を残して grant だけ書き、違えば作り直す |
+| cplane plugin の module、SID 名と割り当て | cplane store (有効時) | locator 登録より前に予約を復元。再宣言が pin した entry と同じなら entry を残して grant だけ書き、locator、argument の長さ、decap VRF を変える再宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移し、それ以外の違いなら作り直す |
 | auto-advertise の service SID (End.DT4 / DT6 / DT2U / DT2M) と広告 | `state.json` + binding / locator | 起動時に `service_sids` に保存された SID を同じ VRF / bridge domain と locator で再利用する (`pin_maps` や `graceful_restart` の有無を問わない) ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
 | SID function / aux (`sid create`)、SID owner | `pin_maps` | 起動時および実行時の `locator create` で、pin 済み / 既存 entry の canonical な SID の function を locator の allocator で使用中に戻す ([locator](#locator)) |
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP の applier が書いた entry は、BGP の有無にかかわらず起動時に全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。BGP を有効にした `graceful_restart` の起動では、同じ ASN の VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
@@ -567,7 +567,7 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 | EVPN auto-advertise | 相手の経路 (stale)、End.DT2 / DT2M の SID | 起動時に有効にする bridge domain は SID を引き継ぎ、RT3 と、bridge の FDB にある MAC の RT2 を広告し直す。`state.json` から戻した Ethernet Segment も経路を広告し直す。neighbor を足す前に済ませるので、この node の End-of-RIB より先に届く。bridge から消えた MAC は、この node の End-of-RIB で相手が消す |
 | operator の RPC の entry (`sid`、`hv4` / `hv6`、`peer`、`fdb` など) | pin した map の entry (`pin_maps` で残り、`graceful_restart` には関係しない) | そのまま |
 | operator の BGP 広告 (`bgp advertise-*`)・MUP (`mup create`)・local SR Policy (`sr-policy`) | `state.json`、および graceful restart の family では相手の経路 (stale) | neighbor を足す前に `state.json` から再登録・再広告する。graceful restart の family の経路はこの node の End-of-RIB より前に更新され、それ以外は session 確立後に再広告される |
-| cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、違えば作り直す。宣言しなかった entry は消す。headend などは、経路が届く前に宣言すると、その間 entry が消える。input policy が bridge domain を委譲している plugin の EVPN の FDB entry と bridge domain の peer は、掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
+| cplane plugin | 登録 (cplane store。`settings.cplane_plugins.enabled` で `--bgp-enabled` のとき)、pin した map の entry | neighbor を足す前に restore し、最初の宣言を最大 5 秒待つ。local SID は、宣言が pin した entry と同じなら entry を残し、locator、argument の長さ、decap VRF を変える宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移し、それ以外の違いなら作り直す。宣言しなかった entry は消す。headend などは、経路が届く前に宣言すると、その間 entry が消える。input policy が bridge domain を委譲している plugin の EVPN の FDB entry と bridge domain の peer は、掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry)) |
 | XDP plugin | 登録の記録 | 起動の初め (device の attach、cplane plugin の restore、差し替えより前) に、記録した ELF を同じ slot に load し直す。plugin が自分で持つ map は空から始まる |
 
 対象外のもの:
@@ -610,7 +610,7 @@ cplane plugin が書いた entry (`PluginEvpnForward`) は、次のように扱�
 
 plugin の local SID と、それを使う VRF の経路には、次の限界があります。
 
-- 再起動の前と違う宣言 (aux、slot、argument の長さ、locator) の SID は、entry を消してから作り直すので、その間その SID は止まります。decap VRF を変える宣言は拒否します ([cplane-plugin.md](cplane-plugin.md))。
+- 再起動の後の最初の宣言で aux か slot を変えた SID は、entry を消してから作り直すので、その間その SID は止まります。locator、argument の長さ、decap VRF を変える宣言は、名前を新しい address へ移します。古い SID は、その entry が記録どおりに pin されていれば (`pin_maps`) drain する間転送を続け、そうでなければすぐに消えます ([cplane-plugin.md](cplane-plugin.md#data-plane-境界と-aux))。
 - input policy を持つ plugin は、restore が登録まで進むと状態をいったん全部消してから宣言し直すので、前回の entry を引き継がず、その SID は宣言し直すまで止まります ([cplane-plugin.md](cplane-plugin.md#local-sid-と-daemon-再起動))。
 - plugin の最初の宣言が 5 秒の待ちに間に合わないと、その SID を使う VRF の経路は、この node の End-of-RIB の後に BGP に入ります。相手はその間、その経路を消します。
 - 記録した XDP plugin を load し直せなかった slot は空のままです。登録し直すまで、その slot に dispatch する SID と headend entry の packet は、kernel が転送するものなら落として `SLOT_EMPTY_DROP` に数え、転送しないもの (この node のアドレスあて、経路の無い宛先) は先へ進めます。tenant の VRF の headend entry のパケットは kernel へ渡し、kernel がその VRF で経路を引きます。その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。

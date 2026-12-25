@@ -1198,22 +1198,40 @@ domain へ転送しうる曖昧な挙動なので、fail-closed にします。p
 (advertise と同じ集合) を host が確かめます。
 
 すでにある SID の decap VRF を変える再宣言 (別の VRF に変える、外す、新しく付ける) は、
-宣言の全体を拒否し、その SID はそのまま残します。同じ名前の SID は address が変わらない
-ので、古い VRF の経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての
-packet を、新しい VRF へ decap してしまうからです。別の VRF へ移すときは、新しい名前で
-SID を宣言し (新しい address になります)、経路が移ってから古い名前を外します。拒否した
-宣言は、plugin の経路の withdraw よりも前に断るので、plugin が広告している経路もそのまま
-です。
+plugin store が有効なとき (`settings.cplane_plugins.enabled`、既定) は handover になります。
+名前は新しい generation の新しい address を得て、その address を plugin に知らせます。古い SID は
+entry と古い VRF の grant と、それを指す経路を持ったまま drain します。古い SID は、plugin の
+どの経路も 30 秒の間それを指さず、change hook がそれ抜きで動いた後か、10 分たった後に消えます。
+10 分たったときは、まだそれを指す経路を先に withdraw します。locator か argument の長さを変える
+再宣言も同じように handover にします。動いている address の entry の VRF は変わらないので、古い VRF の
+経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての packet は、古い VRF へ
+decap されます。store が有効なら、input policy を持つ plugin の置き換えも scope の中の local
+SID を残すので、input policy があっても handover になります。ただし、置き換えは先に plugin の
+経路を withdraw し、置き換えた後の instance が 5 秒以内に宣言し直さない SID は消します。
+input の fault、終わっていない input の cleanup、置き換えられる instance が処理し残した input、
+前の失敗から残っている flush のどれかがあるときだけ、置き換えは store が無効なときと同じく SID も消します。drain 中の SID は、
+その locator、slot、VRF を scope が許可しなくなるとすぐに消えます。そのため SID を移すときは、
+先に scope に新しい VRF か locator を加え、drain が終わってから (変えてから長くて 10 分後)
+古いものを外します。VRF か locator を 2 つ許可する scope からは、それらの既定値が決まらないので、
+宣言のほかの部分にどちらを使うかを plugin に指定する必要があります。
 
-この拒否は、同じ名前で持っている SID だけが対象です。SID を外すと (scope の縮小、
+store が無効なときは、再起動をまたいで drain を保つものが無いので、decap VRF を変える再宣言は
+宣言の全体を拒否し、その SID はそのまま残します。同じ名前の SID は address が変わらないので、古い
+VRF の経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての packet を、新しい
+VRF へ decap してしまうからです。別の VRF へ移すときは、新しい名前で SID を宣言し (新しい
+address になります)、経路が移ってから古い名前を外します。拒否した宣言は、plugin の経路の
+withdraw よりも前に断るので、plugin が広告している経路もそのままです。
+
+この handover と拒否は、同じ名前で持っている SID だけが対象です。SID を外すと (scope の縮小、
 unregister、宣言から名前を外す)、その address は locator に返ります。locator の割り当ての
 位置は戻らないので、次の割り当てがすぐにその address を取ることはありません。ただし、割り当てが
 auto の範囲を一周したときと、daemon の再起動の後 (位置は範囲の先頭から始まります) には、
 外した address が別の VRF の SID になり、withdraw をまだ処理していない相手の packet がそこへ
-decap されることがあります。これは既知の制約です。input policy を持たず、SID に別の名前を付けられる
-plugin なら避けられます。scope に新しい VRF を加えてから新しい名前で宣言し、経路が移って
-から古い名前と古い VRF を外します。input policy を持つ plugin は scope を変えると状態を
-いったん全部消すので、この順序を取れません。例の plugin (`cplane-custom-behavior`) も、
+decap されることがあります。これは既知の制約です。store が有効なら、handover で SID を移せば
+避けられます。store が無効なときは、input policy を持たず、SID に別の名前を付けられる plugin
+なら避けられます。scope に新しい VRF を加えてから新しい名前で宣言し、経路が移ってから古い
+名前と古い VRF を外します。store が無効なとき、input policy を持つ plugin は scope を変えると
+状態をいったん全部消すので、この順序を取れません。例の plugin (`cplane-custom-behavior`) も、
 SID の名前が `self` 1 つに決まっているので取れません。
 
 grant の書き込みと VRF 削除は 1 本の leaf lock を共有します。plugin の local SID
@@ -1295,8 +1313,10 @@ aux の bytes か decap の VRF を持つ宣言への置き換えは、そのた
 (decap SID なら grant も 1 つ) 使い、古い index は 1 秒後に空きに戻ります。1 つの SID を 1 秒の
 間に 2 回変えると、index を 3 つ使います。1 秒の間のこのような置き換えの数が空きの index の数を
 超えると、足りない分の宣言は失敗し、古い組のまま
-残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID と、
-locator か argument の長さを変える宣言は、これまでどおり entry を消して作り直します。
+残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID は、
+これまでどおり entry を消して作り直します。locator か argument の長さを変える宣言は、store が
+有効なときは上の decap VRF と同じように名前を新しい address へ handover し、無効なときは entry を
+消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
 withdraw しないまま作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
 scope の外の SID として外すからです。slot を移すときは、古い slot と新しい slot の両方を
@@ -2224,7 +2244,9 @@ SID は未確認として扱い、plugin が再宣言するまで経路の広報
 inventory の記録と同じで、pin した map にもその宣言どおりの entry (同じ owner と prefix、
 同じ slot で flavor 無し、この host が割り当てた aux とその中身、aux が要らない宣言なら
 aux 無し) があれば、entry を消さずに引き継ぎ、decap の grant だけを書きます。grant の
-map は pin しないので、再起動の後は空だからです。一致しなければ dispatch を撤去して
+map は pin しないので、再起動の後は空だからです。pin した entry が記録どおりの SID で、
+locator、argument の長さ、decap VRF を変える再宣言は handover になります
+([data plane 境界と aux](#data-plane-境界と-aux))。それ以外で一致しなければ dispatch を撤去して
 再作成し、この間に短い転送断があります。map の読み取りや VRF の解決、grant の書き込みに
 失敗したときは、何も消さずに宣言を失敗させ、次の再試行で引き継ぎます。この判定は
 `pin_maps` や `graceful_restart` の設定に関係なく同じです。aux index と VRF ifindex は

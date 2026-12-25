@@ -1229,25 +1229,46 @@ cannot forge a grant, which is stronger than the best-effort `checkROWrites`. Th
 that decap_vrf is in the plugin's scope VRF set (the same set as advertise).
 
 A re-declaration that changes the decap VRF of an existing SID (changing it to another VRF,
-removing it, or adding one) refuses the whole declaration and leaves the SID as it is. A SID
-with the same name keeps its address, so a packet for the old VRF arriving while the peer has
-not yet processed the withdraw of the old VRF's route would be decapped into the new VRF. To
-move to another VRF, declare a SID under a new name (it gets a new address), and remove the old
-name once the routes have moved. A refused declaration is turned down before any withdraw of
-the plugin's routes, so the routes the plugin advertises stay as they are too.
+removing it, or adding one) is a handover when the plugin store is enabled
+(`settings.cplane_plugins.enabled`, the default). The name gets a new address under a new
+generation, which is reported to the plugin, and the old SID keeps its entry, its grant for the
+old VRF and the routes naming it while it drains. It is removed once no route of the plugin has
+named it for 30 seconds and the change hook has run without it, or after 10 minutes, when the
+routes still naming it are withdrawn first. A re-declaration that changes the locator or the
+argument length is handed over the same way. No entry changes VRF under a live address, so a
+packet for the old VRF that arrives while a peer has not yet processed the withdraw of the old
+VRF's route is still decapped into the old VRF. With the store enabled, a replacement of a plugin
+with an input policy keeps its in-scope local SIDs too, so the handover works with an input policy
+as well, but the replacement withdraws the plugin's routes first, and a SID the replacement does
+not declare again within 5 seconds is removed. Only an input fault, a pending input cleanup, input
+the replaced instance left unprocessed or a flush still pending from an earlier failure makes the
+replacement flush the SIDs as with the store disabled. A draining SID whose locator, slot or VRF the scope no longer grants is removed at once,
+so to move a SID, add the new VRF or locator to the scope first and remove the old one once the
+drain has ended, at most 10 minutes after the change. A scope that grants two VRFs or locators no
+longer gives a default for them, so the plugin has to be told which one to use for the rest of its
+declaration.
 
-This refusal covers only a SID held under the same name. Removing a SID (narrowed scope,
-unregister, dropping the name from the declaration) returns its address to the locator. The
-locator's allocation position does not go back, so the next allocation does not take that
+With the store disabled, nothing would keep a drain across a restart, so a re-declaration that
+changes the decap VRF refuses the whole declaration and leaves the SID as it is. A SID with the same name keeps its
+address, so a packet for the old VRF arriving while the peer has not yet processed the withdraw
+of the old VRF's route would be decapped into the new VRF. To move to another VRF, declare a SID
+under a new name (it gets a new address), and remove the old name once the routes have moved. A
+refused declaration is turned down before any withdraw of the plugin's routes, so the routes the
+plugin advertises stay as they are too.
+
+The handover and this refusal cover only a SID held under the same name. Removing a SID (narrowed
+scope, unregister, dropping the name from the declaration) returns its address to the locator.
+The locator's allocation position does not go back, so the next allocation does not take that
 address right away. However, when allocation wraps around the auto range, and after a daemon
 restart (the position starts from the beginning of the range), a removed address can become a
 SID of another VRF, and packets from a peer that has not yet processed the withdraw can be
-decapped there. This is a known constraint. A plugin without an input policy that can give the
-SID another name can avoid it: add the new VRF to the scope, declare under a new name, and once
-the routes have moved, remove the old name and the old VRF. For a plugin with an input policy, a
-scope change deletes all of its state once, so it cannot follow this order. The example plugin
-(`cplane-custom-behavior`) cannot either, because its SID name is fixed to the single name
-`self`.
+decapped there. This is a known constraint. With the store enabled, moving a SID by a handover
+avoids it. With the store disabled, a plugin without an input policy that can give the SID
+another name can avoid it: add the new VRF to the scope, declare under a new name, and once the
+routes have moved, remove the old name and the old VRF. With the store disabled, a scope change
+deletes all of the state of a plugin with an input policy once, so such a plugin cannot follow
+this order. The example plugin (`cplane-custom-behavior`) cannot either, because its SID name is
+fixed to the single name `self`.
 
 Grant writes and VRF deletion share one leaf lock. A plugin's local SID install holds this lock
 from resolving the VRF name to an ifindex until writing the grant, and VrfDelete wraps
@@ -1339,9 +1360,10 @@ Each replacement with a declaration that has aux bytes or a decap VRF uses one n
 one grant for a decap SID), and the old index becomes free again after 1 second. Changing one SID
 twice within 1 second uses three indexes. When the number of such replacements within 1 second
 exceeds the number of free indexes, the declarations that do not fit fail and stay with the old
-pair. SIDs read from the inventory right after a restart that the plugin has not declared again,
-and declarations that change the locator or argument length, delete and rebuild the entry as
-before.
+pair. SIDs read from the inventory right after a restart that the plugin has not declared again
+delete and rebuild the entry as before. Declarations that change the locator or argument length
+hand the name over to a new address with the store enabled, as described for the decap VRF
+above, and delete and rebuild the entry with the store disabled.
 An entry that cannot be found, or that has no owner record, is also rebuilt. In that case it is
 rebuilt without withdrawing the referring advertisements. When re-registration removes the old
 slot from the scope, it is not a replacement either, because the SID is removed as out of scope
@@ -2279,8 +2301,11 @@ restart are treated as unconfirmed and are not used to advertise routes until th
 again. If the re-declaration matches the inventory record and the pinned map also has the entry as
 declared (same owner and prefix, same slot with no flavor, an aux allocated by this host with the same
 content, or no aux if the declaration needs none), the entry is taken over without being deleted, and
-only the decap grant is written. The grant map is not pinned, so it is empty after a restart. If they
-do not match, the dispatch is removed and recreated, with a brief forwarding outage in between. When
+only the decap grant is written. The grant map is not pinned, so it is empty after a restart. A
+re-declaration that changes the locator, argument length or decap VRF of a SID whose pinned entry is
+as recorded is a handover ([The data plane boundary and aux](#the-data-plane-boundary-and-aux)). In
+other cases where they do not match, the dispatch is removed and recreated, with a brief forwarding
+outage in between. When
 reading the map, resolving the VRF or writing the grant fails, nothing is deleted, the declaration
 fails, and the next retry takes over. This decision is the same regardless of the `pin_maps` and
 `graceful_restart` settings. The aux index and VRF ifindex are not stored; they are recomputed from the
