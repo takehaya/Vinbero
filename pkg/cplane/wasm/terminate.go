@@ -46,7 +46,13 @@ import (
 // plus the code of one function body once, done before its first charge
 // (or after a check, before the next charge), and one bulk or table
 // instruction or host function call, which still runs to its end once
-// started.
+// started: random_get over all of 64 MiB took up to 160 milliseconds. Two
+// costs outside the guest's code are not counted either. wazero grows the
+// guest's stack in Go, doubling and copying it, up to about 50 MB in each
+// call: a deep recursion of wide frames returned up to 91 milliseconds
+// late. And the first store to each page of linear memory takes a page
+// fault of about 2 microseconds, once in the life of an instance: a guest
+// storing to fresh pages returned up to 34 milliseconds late.
 var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 
 // FuelPerCheck is the fuel the guest may spend between two checks for the
@@ -59,8 +65,8 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 // 1), and a chain of loads that each miss the cache over 64 MiB 18 to 53,
 // which the weight brings to 3 to 9 a unit of fuel. So the guest runs at
 // most about 4.5 milliseconds between two checks, besides the one body and
-// one instruction: a call stopped by its timeout returned at most 6.3
-// milliseconds late. A charge costs a few instructions inline; a check,
+// one instruction: a call of such code stopped by its timeout returned at
+// most 6.3 milliseconds late. A charge costs a few instructions inline; a check,
 // once for every FuelPerCheck, is lost in the noise: a call of the route
 // composition example took 2 to 5 percent longer than with neither charges
 // nor checks, and no different with 2^18 or 2^20.

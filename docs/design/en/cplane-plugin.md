@@ -1860,9 +1860,13 @@ reference to one, so `call_indirect` reaches only the module's own functions; no
 toolchains does either. Between two checks the guest then does at most 2^19 units of work, plus the
 code of one function body once and one such instruction or host function call, so the budget stops
 such a guest too, although an instruction or host call that has started, such as one `memory.fill`,
-still runs to its end. On a loaded x86-64 host straight-line code took at
-most 8.6 ns a byte, and loads that each miss the cache 3 to 9 ns a unit, so 2^19 units take about
-5 ms: a guest stopped by its budget returned at most 6.3 ms late. A charge is a few instructions,
+still runs to its end (`random_get` over all of 64 MiB took up to 160 ms). On a loaded x86-64 host
+straight-line code took at most 8.6 ns a byte, and loads that each miss the cache 3 to 9 ns a unit,
+so 2^19 units take about 5 ms: a guest running such code returned at most 6.3 ms late. Two costs
+outside the guest's code are not counted either. wazero grows the guest's stack in Go, doubling and
+copying it, up to about 50 MB in each call: a deep recursion of wide frames returned up to 91 ms
+late. And the first store to each page of linear memory takes a page fault of about 2 µs, once in
+the life of an instance: a guest storing to fresh pages returned up to 34 ms late. A charge is a few instructions,
 and a call into the route composition example took 2 to 5 percent longer than without any of this
 (3,800 sessions, one ISD change per call). The rewritten code is at other offsets, so the host does
 not use DWARF sections, and the stack trace of a trap shows no source lines.

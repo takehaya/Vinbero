@@ -1805,10 +1805,16 @@ wazero が Go で実行する `ref.func` の前には host が検査を置きま
 guest が行う処理は、2^19 単位までと、関数 1 つの本体の code を 1 回と、こう
 した命令か host の関数の呼び出し 1 つまでになり、budget はこうした guest も
 止めます。ただし、始まった命令や host の呼び出し (1 回の `memory.fill` など)
-は最後まで走ります。負荷のある x86-64 の host で測ると、
-一続きの code は 1 byte あたり最大 8.6 ns、cache を外す load は 1 単位あた
-り 3 から 9 ns かかったので、2^19 単位は 5 ms ほどです。budget で止められた
-guest は最大 6.3 ms 遅れて戻りました。差し引きは数命令で、route composition
+は最後まで走ります (64 MiB 全体への `random_get` は最大 160 ms かかりまし
+た)。負荷のある x86-64 の host で測ると、一続きの code は 1 byte あたり最大
+8.6 ns、cache を外す load は 1 単位あたり 3 から 9 ns かかったので、2^19 単
+位は 5 ms ほどです。そうした code を走らせる guest は最大 6.3 ms 遅れて戻り
+ました。guest の code の外にある 2 つの費用も数えません。wazero は guest の
+stack を Go で 2 倍にして写すことで伸ばし、call 1 回につき 50 MB ほどまで伸
+ばします。幅の広い frame で深く再帰する guest は最大 91 ms 遅れて戻りまし
+た。また linear memory の各 page への最初の store は 2 µs ほどの page fault
+を起こします。instance の生涯で page ごとに 1 回だけですが、新しい page に
+store する guest は最大 34 ms 遅れて戻りました。差し引きは数命令で、route composition
 の例への call は、これらが無いときより 2 から 5 % 長くかかりました (3,800
 session、call ごとに ISD を 1 つ変更)。書き換えた code は位置がずれるので、
 host は DWARF の section を使わず、trap の stack trace は source の行を示しま
