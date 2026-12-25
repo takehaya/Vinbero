@@ -94,7 +94,7 @@ struct tailcall_ctx {
 
 主な用途:
 
-- `l3_offset`: verifier 対策に `TAILCALL_BOUND_L3OFF(tctx, l3_off)` か `if (l3_off > 22)` でバウンドする
+- `l3_offset`: verifier 対策にバウンドする。`VINBERO_PLUGIN` の本体では `if (l3_off > 22) return XDP_DROP;` と書く。素の `SEC("xdp")` の entry では `TAILCALL_BOUND_L3OFF(tctx, l3_off)` がこれを行い、自分で `tailcall_epilogue` を通して return する。`VINBERO_PLUGIN` の本体で使うと、ラッパーの epilogue がその drop した packet をもう一度数える
 - `sid_entry.aux_index != 0` なら `aux_index` で `sid_aux_map` を再 lookup (0 は "aux なし" sentinel)
 - Headend 系なら `headend` に segments/flavor 等が入る
 
