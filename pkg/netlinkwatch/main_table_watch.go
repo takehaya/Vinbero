@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -27,10 +28,13 @@ type familyWatch struct {
 	name    string
 	sub     *netlinksub.State
 	listing *netlinksub.Listing
-	// stop ends the subscription of a copy kept (keepFamily), nil when none
-	// is; done is closed once it has ended.
-	stop func()
-	done chan struct{}
+	// stop ends the subscription of a copy kept (startCopy), nil when none
+	// is; done is closed once it has ended. subscribed is set while the
+	// subscription is open: the copy is listed only then, as events missed
+	// otherwise would leave it stale.
+	stop       func()
+	done       chan struct{}
+	subscribed atomic.Bool
 	// again fires for the next attempt of a failed listing, dropAt when the
 	// copy is to be dropped because no next hop of the family is held.
 	again, dropAt <-chan time.Time
@@ -78,8 +82,14 @@ func (w *mainRouteWatch) startCopy(ctx context.Context, fam int) {
 	go func(done chan struct{}) {
 		defer close(done)
 		keepSubscribed(ctx, f.sub, func() (<-chan mainUpdate, chan struct{}, error) { return w.subscribeTable(fam) },
-			func(ctx context.Context, updates <-chan mainUpdate) { w.readTable(ctx, fam, updates) },
-			func() { w.requestListing(fam, false) })
+			func(ctx context.Context, updates <-chan mainUpdate) {
+				w.readTable(ctx, fam, updates)
+				f.subscribed.Store(false)
+			},
+			func() {
+				f.subscribed.Store(true)
+				w.requestListing(fam, false)
+			})
 	}(f.done)
 }
 
@@ -89,6 +99,7 @@ func (w *mainRouteWatch) dropCopy(fam int) {
 	f.stop()
 	<-f.done
 	f.stop, f.done, f.again, f.dropAt = nil, nil, nil, nil
+	f.subscribed.Store(false)
 	w.table.drop(fam)
 	w.logger.Info("dropped the copy of the main table: no next hop to resolve over it", zap.String("family", f.name))
 }
@@ -262,7 +273,7 @@ func (w *mainRouteWatch) downLinks() []int {
 func (w *mainRouteWatch) listCopies(c *MainRouteChanges, relist [2]bool) (recheck [2]bool) {
 	for fam := range w.fams {
 		f := &w.fams[fam]
-		if !relist[fam] || f.stop == nil {
+		if !relist[fam] || f.stop == nil || !f.subscribed.Load() {
 			continue
 		}
 		w.table.beginListing(fam)

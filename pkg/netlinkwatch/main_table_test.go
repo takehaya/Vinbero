@@ -153,7 +153,7 @@ func TestMainTableResolve(t *testing.T) {
 		"fd00:2::1":          nil,                                    // connected by a route of the metric of a gateway route
 		"fd00:a::1":          nextHops("fe80::1", 2, "fd00:a::1", 3), // the dead next hop is left out
 		"fe80::1":            nil,                                    // link-local
-		"::ffff:192.168.1.1": nextHops("fe80::8", 2),                 // IPv4-mapped: among the IPv6 routes
+		"::ffff:192.168.1.1": nil,                                    // IPv4-mapped: an IPv4 gateway to the kernel
 		"10.1.2.3":           nil,                                    // IPv4 in a connected network, behind a router too
 		"192.0.2.9":          nil,                                    // connected by a route of a higher metric
 		"192.168.1.1":        nextHops("10.0.0.254", 5),
@@ -322,14 +322,19 @@ func TestMainTableListing(t *testing.T) {
 		msgTo("::/0", via("fe80::1", 2)),
 		msgTo("192.168.0.0/16", via("10.0.0.1", 5)), // of the other family
 	}
-	// The event reports its change itself; the listing reports the others.
+	// An event during the listing is reported, and applied, and reported
+	// again, once the listing is done; until then the copy stays as it was.
 	if _, ok := table.Update(added("fd00:c::/48", via("fe80::1", 2))); !ok {
 		t.Error("an event during the listing changed nothing")
+	}
+	if got := table.Resolve(netip.MustParseAddr("fd00:a::1")); !slices.Equal(got, nextHops("fe80::1", 2)) {
+		t.Errorf("during the listing the copy resolves to %+v", got)
 	}
 	changed := table.endListing(1, listed, true)
 	slices.SortFunc(changed, byAddr)
 	want := []netip.Prefix{
-		netip.MustParsePrefix("fd00:a::/48"), netip.MustParsePrefix("fd00:b::/48"), netip.MustParsePrefix("fd00:ff::/48"),
+		netip.MustParsePrefix("fd00:a::/48"), netip.MustParsePrefix("fd00:b::/48"), netip.MustParsePrefix("fd00:c::/48"),
+		netip.MustParsePrefix("fd00:ff::/48"),
 	}
 	if !slices.Equal(changed, want) {
 		t.Errorf("changed = %v, want %v", changed, want)
@@ -341,7 +346,9 @@ func TestMainTableListing(t *testing.T) {
 		t.Errorf("an IPv4 route of the IPv6 listing resolves to %+v", got)
 	}
 	table.beginListing(1)
-	if changed := table.endListing(1, nil, false); changed != nil || len(table.prefixes()) != 5 {
+	table.Update(added("fd00:d::/48", via("fe80::1", 2)))
+	if changed := table.endListing(1, nil, false); !slices.Equal(changed, []netip.Prefix{netip.MustParsePrefix("fd00:d::/48")}) ||
+		len(table.prefixes()) != 6 {
 		t.Errorf("a failed listing changed %v, left %v", changed, table.prefixes())
 	}
 
@@ -667,6 +674,13 @@ func TestMainTableEventsMatchListing(t *testing.T) {
 	ip(t, "route", "append", "192.168.0.0/16", "via", "10.0.1.3")
 	ip(t, "route", "append", "192.168.0.0/16", "via", "10.0.1.4", "proto", "static")
 	ip(t, "route", "del", "192.168.0.0/16", "via", "10.0.1.2", "proto", "static")
+	// A replace by a route of the other kind, sibling or not, takes the first
+	// route's place.
+	ip(t, "-6", "route", "add", "fd00:dd::/48", "dev", "mt0", "proto", "static")
+	ip(t, "-6", "route", "replace", "fd00:dd::/48", "via", "fd00:2::2", "dev", "mt1", "proto", "static")
+	ip(t, "-6", "route", "add", "fd00:cc::/48", "via", "fd00:2::2", "dev", "mt1", "proto", "static")
+	ip(t, "-6", "route", "append", "fd00:cc::/48", "via", "fd00:2::3", "dev", "mt1", "proto", "static")
+	ip(t, "-6", "route", "replace", "fd00:cc::/48", "dev", "mt0", "proto", "static")
 	ip(t, "-6", "route", "add", "fd00:ee::/48", "via", "fd00:2::2", "dev", "mt1", "proto", "static")
 	ip(t, "-6", "route", "del", "fd00:ee::/48") // a last event to wait for
 
@@ -679,6 +693,8 @@ func TestMainTableEventsMatchListing(t *testing.T) {
 	for addr, want := range map[string][]fib.NextHop{
 		"fd00:1::9":   nil, // connected, beside the gateway route
 		"fd00:ff::1":  nextHops("fd00:2::2", idx, "fd00:2::3", idx),
+		"fd00:dd::1":  nextHops("fd00:2::2", idx),
+		"fd00:cc::1":  nil, // on link
 		"192.168.1.1": nextHops("10.0.1.3", idx),
 	} {
 		if got := table.Resolve(netip.MustParseAddr(addr)); !slices.Equal(got, want) {

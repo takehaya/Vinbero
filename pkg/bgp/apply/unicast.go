@@ -199,18 +199,17 @@ func (u *unicastHeld) dropInstalled(p netip.Prefix) { delete(u.installed, p) }
 
 // setGateways records, after a write of p, the gateways p's next hops
 // resolved to: tried, those of the paths the write tried, and those of the
-// route p has (byGateway). An IPv6 link-local gateway is left out: the kernel
-// takes one on its interface without looking it up, so no route makes it
-// take or refuse one, and every link has a link-local network.
+// route p has (byGateway). An IPv6 link-local gateway is in it too: with
+// skip_notify_on_dev_down, a route over one that the kernel removed with its
+// link without a report is found when the link's link-local network is
+// connected again, though every link's link-local network then reaches the
+// prefixes over any link-local gateway.
 func (u *unicastHeld) setGateways(p netip.Prefix, tried []fib.NextHop) {
 	for _, gw := range u.gateways[p] {
 		u.byGateway.remove(gw, p)
 	}
 	var gws []netip.Addr
 	for _, nh := range slices.Concat(tried, u.installed[p].via) {
-		if nh.Gw.Is6() && nh.Gw.IsLinkLocalUnicast() {
-			continue
-		}
 		if !slices.Contains(gws, nh.Gw) {
 			gws = append(gws, nh.Gw)
 		}

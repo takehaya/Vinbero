@@ -138,7 +138,7 @@ IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと
 - 使っている経路が withdraw されると、残りの経路へ切り替えます。kernel の経路を消すのは、最後の経路が withdraw されたときだけです。withdraw の後も、いちばん優先する経路を使ったままなら、kernel には書き込みません (書き直し待ちの prefix は書き直します)。
 - plugin が経路の 1 つを claim すると、同じ prefix のほかの peer の経路も applier には渡らず、kernel の経路は消えます。claim された経路が無くなると、残りの経路を書き込みます。
 
-### IPv6 unicast の next hop と kernel の経路
+### unicast の next hop と kernel の経路
 
 kernel は、直結の network にある address だけを経路の gateway として受け付けます。BGP の next hop が別の経路の先にあるとき (router を挟んだ iBGP の peer の loopback など)、vinberod は next hop を解決します。vinberod 自身の経路 (protocol `bgp`、metric 986) を除いた main table で next hop を引き、見つけた経路の gateway と interface で経路を書き込みます。見つけた経路に next hop が複数あれば、そのすべてを使う multipath の経路にします。したがって、経路が自分自身や、自分を通って解決される別の BGP 経路を通って解決されることはありません。
 

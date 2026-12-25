@@ -138,7 +138,7 @@ IPv6 unicast routes go into the kernel FIB. Routes are remembered per peer (per 
 - When the route in use is withdrawn, the prefix switches to one of the remaining routes. The kernel route is deleted only when the last route is withdrawn. If the most preferred route is still in use after a withdraw, nothing is written to the kernel (a prefix pending rewrite is rewritten).
 - When a plugin claims one of the routes, the other peers' routes for the same prefix stop reaching the applier as well, and the kernel route is deleted. When the claimed route goes away, one of the remaining routes is chosen and written again.
 
-### IPv6 unicast next hops and kernel routes
+### Unicast next hops and kernel routes
 
 The kernel accepts as the gateway of a route only an address on a directly connected network. When the BGP next hop lies behind another route, such as the loopback of an iBGP peer behind a router, vinberod resolves it: it looks the next hop up in the main table without vinberod's own routes (protocol `bgp`, metric 986), and writes the route over the gateway and interface of the route it finds, or over all of them as a multipath route when that route has several. So a route never resolves over itself or over another BGP route that resolves over it.
 

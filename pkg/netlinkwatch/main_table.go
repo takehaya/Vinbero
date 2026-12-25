@@ -141,14 +141,13 @@ func newMainState() mainState {
 //   - the route used is not a unicast route (blackhole, unreachable, ...), has
 //     an encapsulation or an onlink next hop, or no next hop of it is up,
 //   - only the default route covers addr: a next hop is not resolved over it,
-//   - addr is link-local or has a zone,
+//   - addr is link-local, IPv4-mapped or has a zone,
 //   - the copy of addr's family is not filled (see MainTable).
 //
 // The route used is that of the longest prefix, with the lowest metric, the
 // first of that metric whose next hops are not all dead. A next hop of it
 // without a gateway (one member of a multipath route) is returned as addr
-// over that member's interface. An IPv4-mapped addr is looked up among the
-// IPv6 routes, as the kernel looks up such a gateway.
+// over that member's interface.
 func (t *MainTable) Resolve(addr netip.Addr) []fib.NextHop {
 	if t == nil || !resolvable(addr) {
 		return nil
@@ -260,14 +259,15 @@ func (t *MainTable) hasLink(fam, ifindex int, live bool) bool {
 	return t.fams[fam].links[ifindex] > 0
 }
 
-// resolvable reports whether Resolve looks addr up at all.
+// resolvable reports whether Resolve looks addr up at all. An IPv4-mapped
+// address is not looked up: pkg/fib gives it to the kernel as an IPv4
+// gateway, as before.
 func resolvable(addr netip.Addr) bool {
-	return addr.IsValid() && addr.Zone() == "" && !addr.IsLinkLocalUnicast()
+	return addr.IsValid() && addr.Zone() == "" && !addr.IsLinkLocalUnicast() && !addr.Is4In6()
 }
 
 // familyIndex is the index in MainTable.fams of the copy addr is looked up
-// in: an IPv4-mapped address is an IPv6 one, as the kernel looks up such a
-// gateway among the IPv6 routes.
+// in.
 func familyIndex(a netip.Addr) int {
 	if a.Is4() {
 		return 0
@@ -335,8 +335,10 @@ func (t *MainTable) drop(fam int) {
 // with a TOS or a source prefix or to a link-local network, and of the
 // default route, which no next hop is resolved over, change nothing.
 //
-// Before the copy of the event's family is filled, an event changes nothing;
-// while it is listed, the event is kept to be applied on top of the listing.
+// Before the copy of the event's family is filled, an event changes nothing.
+// While the family is listed, the copy stays as it is and the event is kept
+// to be applied on top of the listing (endListing), which reports its prefix
+// again.
 func (t *MainTable) Update(u mainUpdate) (netip.Prefix, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -344,10 +346,19 @@ func (t *MainTable) Update(u mainUpdate) (netip.Prefix, bool) {
 	if c.log != nil {
 		c.log = append(c.log, u)
 	}
-	if !c.filled {
+	switch {
+	case !c.filled:
 		return netip.Prefix{}, false
+	case c.log != nil:
+		return changedBy(u)
 	}
 	return c.updateLocked(u)
+}
+
+// changedBy is the prefix whose routes u changes, if any (updateLocked).
+func changedBy(u mainUpdate) (netip.Prefix, bool) {
+	p, _, ok := copiedRoute(&u.msg)
+	return p, ok && p.Bits() > 0 && (u.typ == unix.RTM_NEWROUTE || u.typ == unix.RTM_DELROUTE)
 }
 
 func (t *mainState) updateLocked(u mainUpdate) (netip.Prefix, bool) {
@@ -456,7 +467,8 @@ func sameIPv4Hop(a, b mainHop) bool {
 // event of one has the next hops of all of them; any other takes the place
 // of the route of its metric over the same next hops, which the kernel holds
 // once. NLM_F_REPLACE replaces the first route of the metric that is a
-// sibling, or not, as r is. Otherwise r goes after the routes of its metric.
+// sibling, or not, as r is, or the first one when none is. Otherwise r goes
+// after the routes of its metric.
 func (t *mainState) addIPv6Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 	if r.ecmp() {
 		// An event of a sibling has its next hop first, a listing the first
@@ -472,6 +484,9 @@ func (t *mainState) addIPv6Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 		}
 		return !e.ecmp() && sameIPv6Hops(e, r)
 	})
+	if k < 0 && nlflags&unix.NLM_F_REPLACE != 0 && i < j {
+		k = 0 // with none of r's kind, the kernel replaces the first route of the metric
+	}
 	if k >= 0 {
 		t.countLinks(rs[i+k], -1)
 		rs[i+k] = r
@@ -571,17 +586,20 @@ func (t *MainTable) beginListing(fam int) {
 // endListing replaces the copy of family fam by the routes listed, in the
 // order listed, with the events that arrived since beginListing applied on
 // top, and returns the prefixes whose routes differ from before, the default
-// route left out. A listing that fills the copy returns the family's default
-// prefix instead: every next hop of the family may resolve differently. The
-// copy is built from the listing before it is locked, so that Resolve does
-// not wait for that. With ok false (the listing failed), the copy stays as it
-// was and stops recording.
+// route left out, and those of the events. A listing that fills the copy
+// returns the family's default prefix instead: every next hop of the family
+// may resolve differently. The copy does not change while it is listed
+// (Update), so the new one is built and compared with it without the lock:
+// Resolve, and Update, wait only for the events to be applied. With ok false
+// (the listing failed), the events are applied to the copy as it was.
 func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) []netip.Prefix {
+	c := &t.fams[fam]
 	if !ok {
 		t.mu.Lock()
-		t.fams[fam].log = nil
-		t.mu.Unlock()
-		return nil
+		defer t.mu.Unlock()
+		changed := c.applyLogLocked(&c.mainState)
+		c.log = nil
+		return changed
 	}
 	fresh := familyCopy{mainState: newMainState(), filled: true}
 	for i := range listed {
@@ -594,21 +612,33 @@ func (t *MainTable) endListing(fam int, listed []mainMsg, ok bool) []netip.Prefi
 			fresh.addIPv4Locked(p, r, unix.NLM_F_APPEND) // a dump lists the routes of a metric in order
 		}
 	}
-	t.mu.Lock()
-	c := &t.fams[fam]
-	for _, u := range c.log {
-		fresh.updateLocked(u)
+	// Only this goroutine writes c.routes and c.filled (endListing, drop).
+	filled := c.filled
+	var changed []netip.Prefix
+	if filled {
+		changed = changedPrefixes(c.routes, fresh.routes)
 	}
-	old, filled := c.routes, c.filled
+	t.mu.Lock()
+	changed = append(changed, c.applyLogLocked(&fresh.mainState)...)
 	*c = fresh
 	t.listings[fam]++
 	t.mu.Unlock()
 	if !filled {
 		return []netip.Prefix{netip.PrefixFrom(zeroAddr(familyAF(fam)), 0)}
 	}
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return changedPrefixes(old, c.routes)
+	return changed
+}
+
+// applyLogLocked applies the events logged while c was listed to s, and
+// returns the prefixes they changed.
+func (c *familyCopy) applyLogLocked(s *mainState) []netip.Prefix {
+	var changed []netip.Prefix
+	for _, u := range c.log {
+		if p, ok := s.updateLocked(u); ok {
+			changed = append(changed, p)
+		}
+	}
+	return changed
 }
 
 // familyAF is the address family of the copy at index fam.

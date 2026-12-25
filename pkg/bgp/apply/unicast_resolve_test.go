@@ -325,9 +325,9 @@ func TestUnicastResolvedRouteLostUnreported(t *testing.T) {
 // A path the prefix prefers, which the kernel refused over the gateway its
 // next hop resolved to, is tried again when that gateway's network is
 // connected again, though the route written went over another path; the
-// gateways it was refused over leave the index when the prefix goes. An IPv6
-// link-local gateway, which the kernel takes without a lookup, is not indexed:
-// every link's link-local network would reach the prefixes over one.
+// gateways it was refused over leave the index when the prefix goes. A route
+// over an IPv6 link-local gateway that the kernel removed without a report
+// is written again when the link-local network is connected again.
 func TestUnicastRefusedResolvedPathTriedAgain(t *testing.T) {
 	a, kf, r := resolvingApplier(t)
 	r.set(loopback, routerG)
@@ -345,11 +345,11 @@ func TestUnicastRefusedResolvedPathTriedAgain(t *testing.T) {
 	r.set(loopback, router1)
 	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
 	wantRoute(t, kf, sharedPrefix, router1)
-	a.unicast.mu.Lock()
-	if _, ok := a.unicast.byGateway.prefixes[router1.Gw]; ok || len(a.unicast.gateways) != 0 {
-		t.Errorf("link-local gateway indexed: %v", a.unicast.gateways)
+	kf.removeOutside(sharedPrefix)
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fe80::/64")}}); err != nil {
+		t.Fatal(err)
 	}
-	a.unicast.mu.Unlock()
+	wantRoute(t, kf, sharedPrefix, router1)
 
 	r.set(loopback, routerG)
 	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
