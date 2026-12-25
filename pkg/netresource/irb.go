@@ -89,6 +89,12 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 		OriginalMAC:      origMAC,
 	}
 	if err := m.saveSwapped(swapIRB(bridgeName, &rec), "IRB on bridge "+bridgeName); err != nil {
+		if had && tracked == rec {
+			// The record on disk already says this IRB is applied: what
+			// the call put back on the bridge stays. The write that
+			// failed was another change's.
+			return err
+		}
 		undo()
 		return fmt.Errorf("%w (the IRB changes to bridge %s are undone; retry the attach)", err, bridgeName)
 	}

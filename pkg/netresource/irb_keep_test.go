@@ -434,3 +434,28 @@ func TestIRB_NeedMACSet(t *testing.T) {
 		}
 	}
 }
+
+// An unchanged re-attach that repairs the bridge keeps the repair when a
+// write fails: the record on disk already names this IRB, and the write
+// that failed held another change.
+func TestIRB_UnchangedReattachKeepsItsRepairOnAFailedWrite(t *testing.T) {
+	m, _ := irbTestSetup(t)
+	writeHook(t, func([]byte) error { return errors.New("disk full") })
+	if err := m.Save(); err == nil {
+		t.Fatal("Save succeeded with the state write failing")
+	}
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4, _ := netlink.ParseAddr("10.10.0.1/24")
+	if err := netlink.AddrDel(br, v4); err != nil {
+		t.Fatalf("AddrDel: %v", err)
+	}
+	if err := m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:00", "10.10.0.1/24", "2001:db8:10::1/64", "evi-100", "asymmetric", true); err == nil {
+		t.Fatal("ConfigureIRB succeeded with the state write failing")
+	}
+	if got := linkAddrs(t, "br100", netlink.FAMILY_V4); !hasAddr(got, "10.10.0.1/24") {
+		t.Fatalf("the failed write took the repaired address off again: %v", got)
+	}
+}
