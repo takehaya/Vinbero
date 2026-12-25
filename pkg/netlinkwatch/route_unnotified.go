@@ -31,9 +31,9 @@ import (
 // resort for an RTM_NEWROUTE that comes later still, every table is pruned
 // at a fixed interval as well.
 //
-// A link that loses carrier keeps its routes, marked down; the prunes of its
-// event withdraw those held back, and carrier coming back has them read
-// again with their adds (route_linkdown.go).
+// A link that loses carrier keeps its routes; the prunes of its event
+// withdraw those held back, and carrier coming back has them read again
+// with their adds (route_linkdown.go).
 
 const (
 	// defaultSettleDelay is the least wait before the second prune of an
@@ -93,7 +93,7 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.linkSt, func(ch chan<- netlink.LinkUpdate, done <-chan struct{}) error {
 				return sub(ch, done, netlink.LinkSubscribeOptions{ReceiveBufferSize: 1 << 20, ErrorCallback: w.linkSt.OnError})
-			}, w.onLinkUpdate, w.kickHeldAll)
+			}, w.onLinkUpdate, w.listLinks)
 		})
 	}
 	if sub := w.addrSubscribe; sub != nil {
@@ -142,9 +142,8 @@ func (w *RouteWatcher) pruneEveryInterval(quit <-chan struct{}) {
 // followPrunes keeps one subscription open until quit is closed, handing
 // each event to onUpdate and, each time it is subscribed, calling
 // onSubscribed when it is not nil and then asking for a prune of every
-// table. A
-// subscription that ends is opened again after a wait that grows with each
-// failed attempt (netlinksub).
+// table. A subscription that ends is opened again after a wait that grows
+// with each failed attempt (netlinksub).
 func followPrunes[U any](w *RouteWatcher, quit <-chan struct{}, st *netlinksub.State, subscribe func(ch chan<- U, done <-chan struct{}) error, onUpdate func(U), onSubscribed func()) {
 	restored := false
 	for {
@@ -195,18 +194,16 @@ func forwardUpdates[U any](quit <-chan struct{}, updates <-chan U, onUpdate func
 }
 
 // onLinkUpdate prunes the tables with routes through a link that is
-// deleted, down, or without carrier: the kernel drops a link's IPv4 routes
-// when it is set down, and the static ones do not come back when it is set
-// up again; it deletes the nexthop objects of a link that loses carrier,
-// with the routes that use them, without an RTM_DELNEXTHOP; and it marks
-// the other routes through such a link down, which holds them back once a
-// settle delay has passed (heldBack), when the second prune runs. A link
-// that is up and has carrier has the tables with routes held back through
-// it read again (kickCarrierUp); one with carrier that is not running
-// (dormant) has its tables pruned as well, as IPv6 marks its routes down
-// while IPv4 does not. A port leaving a bridge also sends
-// RTM_DELLINK (family AF_BRIDGE) and is not a deletion; bridge port events
-// of that family say nothing of the link's state.
+// deleted, down, or without carrier, at once and a settle delay later: the
+// kernel drops a link's IPv4 routes when it is set down, and the static ones
+// do not come back when it is set up again; it deletes the nexthop objects
+// of a link that loses carrier, with the routes that use them, without an
+// RTM_DELNEXTHOP; and the routes it keeps through the link are held back
+// once the link has been so for the settle delay (heldBack). A link that
+// forwards again has the tables held through it read again (noteLinkFlags).
+// A port leaving a bridge also sends RTM_DELLINK (family AF_BRIDGE) and is
+// not a deletion; bridge port events of that family say nothing of the
+// link's state.
 func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	if u.Family == unix.AF_BRIDGE {
 		return
@@ -214,18 +211,11 @@ func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	ifindex := deletedLinkIndex(u)
 	switch u.Header.Type {
 	case unix.RTM_DELLINK:
-		w.forgetLink(ifindex)
+		w.noteLinkFlags(ifindex, forwarding)
 	case unix.RTM_NEWLINK:
-		if u.Flags&unix.IFF_UP == 0 || u.Flags&(unix.IFF_RUNNING|unix.IFF_LOWER_UP) == 0 {
-			w.noteCarrierLost(ifindex)
-			break
-		}
-		dormant := u.Flags&unix.IFF_RUNNING == 0
-		w.kickCarrierUp(ifindex, dormant)
-		if !dormant {
+		if !w.noteLinkFlags(ifindex, u.Flags) {
 			return
 		}
-		// IPv4 forwards, and IPv6 marks the routes down.
 	default:
 		return
 	}

@@ -104,32 +104,16 @@ type RouteWatcher struct {
 	// syncAddMissing for kickReconcileAll, syncAddAll for kickResyncAll.
 	pendingMode syncMode
 	// pendingUp are the tables the pending prune reads with their adds
-	// (syncAddMissing), as carrier came back on a link they hold a route
-	// held back through (kickCarrierUp).
+	// (syncAddMissing), as a link they hold a route held back through
+	// forwards again (route_linkdown.go).
 	pendingUp map[uint32]struct{}
-	// carrierLost holds when each link that is without carrier, or down,
-	// was first seen so; a route through it is held back only a settle delay
-	// later (heldBack). Guarded by pendingMu.
-	carrierLost map[int]time.Time
-	// held holds, per link and per table, the watched tables with a route
-	// held back through a link (heldBack). Guarded by mu.
-	held heldIndex
-	// carrierUpSeq counts carrier coming back (kickCarrierUp) and link
-	// subscriptions starting (kickHeldAll); carrierUpAt holds its value at
-	// the last time on each link since the last start, and carrierUpAll its
-	// value at that start. Guarded by pendingMu.
-	carrierUpSeq, carrierUpAll uint64
-	carrierUpAt                map[int]uint64
-	// marksSeen holds when routes of each family through each link with no
-	// event of a loss of carrier were first found marked down (heldBack),
-	// until the link's next event. Guarded by pendingMu.
-	marksSeen map[linkFamily]time.Time
-	// dormant holds the links whose last event said they have carrier and
-	// are not running. Guarded by pendingMu.
-	dormant map[int]struct{}
-	// readLater holds the links with a read of their held tables pending
-	// (readHeldLater). Guarded by pendingMu.
-	readLater map[int]struct{}
+	// linkDown holds since when each link does not forward each family,
+	// and downTables the tables with a route held back or waiting through
+	// each link (heldBack). Guarded by pendingMu.
+	linkDown   map[linkFamily]time.Time
+	downTables map[int]map[uint32]struct{}
+	// linkList lists the links (listLinks; nil: never).
+	linkList func() ([]netlink.Link, error)
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -199,6 +183,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		done:      make(chan struct{}),
 
 		linkSubscribe:    netlink.LinkSubscribeWithOptions,
+		linkList:         defaultLinkList,
 		addrSubscribe:    netlink.AddrSubscribeWithOptions,
 		nexthopSubscribe: subscribeNexthops,
 		linkGone:         make(chan struct{}, 1),
@@ -280,8 +265,8 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 	delete(w.watched, table)
 	delete(w.added, table)
 	delete(w.regGen, table)
-	w.held.dropTable(table)
 	w.mu.Unlock()
+	w.forgetDownTable(table)
 }
 
 // Start subscribes to route updates in the calling thread's network
@@ -295,10 +280,8 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // prefix only once the table holds no redistributed route for it
 // (recheckRemoved). A link deleted or set down, a deleted IPv4 address and a
 // deleted nexthop object make it remove the prefixes whose route the kernel
-// dropped with them without an RTM_DELROUTE (followUnnotified). A route
-// whose next hops are all down (a link without carrier) does not keep its
-// prefix once the link has been so for a settle delay, and carrier coming
-// back adds it again (route_linkdown.go). These
+// dropped with them without an RTM_DELROUTE (followUnnotified), and holds
+// back the routes through links without carrier (route_linkdown.go). These
 // listings read whole tables, so after one, the next waits until four times
 // as long as it took has passed (at most 10 seconds), and handles the events
 // of that time together (listingGate): a removal on a large table can wait
@@ -319,6 +302,9 @@ func (w *RouteWatcher) Start(ctx context.Context) error {
 		_ = linkNs.Close()
 		return err
 	}
+	// Before the first resync, so a route through a port down already
+	// waits and adds nothing.
+	w.listLinks()
 	w.wg.Go(func() {
 		defer func() { _ = ns.Close() }()
 		w.follow(ctx, ns, updates, stop)
@@ -329,6 +315,9 @@ func (w *RouteWatcher) Start(ctx context.Context) error {
 	})
 	return nil
 }
+
+// defaultLinkList is the linkList of a new watcher (tests replace it).
+var defaultLinkList = netlink.LinkList
 
 // deletedLinkIndex extracts the interface's ifindex from a link event,
 // returning 0 when unavailable (which falls back to a full prune of all
@@ -410,7 +399,7 @@ func (w *RouteWatcher) takePendingLinks() (map[int]struct{}, bool) {
 
 // pendingPrune is a prune asked for: the links whose routes may be gone (or
 // all), what it delivers besides removals (kickPruneAs), and the tables it
-// reads with their adds (kickCarrierUp).
+// reads with their adds (kickAddBack).
 type pendingPrune struct {
 	links map[int]struct{}
 	all   bool
@@ -837,7 +826,7 @@ type tableReg struct {
 
 // listTables is resync (syncAddAll) and pruneGone. The tables of up are
 // read whole, with at least the adds of syncAddMissing; a prune asked for
-// only them (kickCarrierUp) reads no other table.
+// only them (kickAddBack) reads no other table.
 func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, all bool, up map[uint32]struct{}) error {
 	w.mu.RLock()
 	tables := make(map[uint32]tableReg, len(w.watched))
@@ -880,19 +869,17 @@ func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, 
 // fails then. The adds come from the last listing: a route gone by then, or
 // replaced by one that is not redistributed, is not added.
 func (w *RouteWatcher) syncOneTable(table uint32, r tableReg) error {
-	held, since := map[int]struct{}{}, w.carrierSeq()
-	present, err := w.listPresent(table, r, r.family, held)
+	present, err := w.listPresent(table, r, r.family)
 	if err != nil {
 		return err
 	}
 	latest := present
 	if w.missingAny(table, r, present) {
-		if latest, err = w.listPresent(table, r, unix.AF_UNSPEC, held); err != nil {
+		if latest, err = w.listPresent(table, r, unix.AF_UNSPEC); err != nil {
 			return err
 		}
 		addPresent(present, latest)
 	}
-	w.noteListedHeld(table, r, held, since)
 	gone, untracked := w.reconcileAddedLocked(table, r, present)
 	if r.order != nil {
 		// The order in which the prefixes lost their last route: a prefix
@@ -958,19 +945,15 @@ func addPresent(dst, src map[netip.Prefix]map[int]struct{}) {
 
 // listPresent lists the redistributed prefixes of one table and of r's
 // family, each with the outgoing interface indices of its routes, from a
-// dump of family dump. A route held back (heldBack) gives no prefix; its
-// links are added to held.
-func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int, held map[int]struct{}) (map[netip.Prefix]map[int]struct{}, error) {
+// dump of family dump. A route held back (heldBack) gives no prefix.
+func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int) (map[netip.Prefix]map[int]struct{}, error) {
 	present := map[netip.Prefix]map[int]struct{}{}
 	err := w.eachTableRoute(dump, table, func(route *netlink.Route) {
 		p, ok := redistributed(r.protos, route)
 		if !ok || !prefixMatchesFamily(p, r.family) {
 			return
 		}
-		if links, state := w.heldBack(route); !w.keepsPrefix(table, p, state) {
-			for _, l := range links {
-				held[l] = struct{}{}
-			}
+		if !w.keepsPrefix(table, p, w.heldBack(table, p, route)) {
 			return
 		}
 		if present[p] == nil {
@@ -1138,20 +1121,15 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 // sink, recording its outgoing interface indices (removals go through
 // noteRemoved and recheckRemoved instead). A route checked against a
 // registration that was replaced meanwhile is dropped: the new one may not
-// redistribute its protocol, and would then drop its removal. A route held
-// back (heldBack) is not forwarded. It reports whether the route is
-// forwarded.
+// redistribute its protocol, and would then drop its removal. It reports
+// whether the route is forwarded (not held back, heldBack).
 func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) bool {
 	prefix, ok := redistributed(protos, r)
 	if !ok {
 		return false
 	}
-	if downLinks(r) != nil {
-		since := w.carrierSeq()
-		if links, state := w.heldBack(r); !w.keepsPrefix(table, prefix, state) {
-			w.noteHeld(table, gen, links, since)
-			return false
-		}
+	if !w.keepsPrefix(table, prefix, w.heldBack(table, prefix, r)) {
+		return false
 	}
 	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
 	return true
@@ -1162,10 +1140,7 @@ func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]str
 // reaches a destination of its own (skippedRouteTypes), whose prefix is not
 // IPv6 link-local or multicast (skippedPrefixes). It is the one check of every
 // route the watcher adds, keeps or removes, so the underlay, the built-in
-// VPN and EVPN RT5 and the claimed exports all leave out the same routes. Of
-// the routes it passes, those whose next hops are all down are held back
-// (heldBack): they neither add nor keep a prefix, and their removal is
-// rechecked like any other.
+// VPN and EVPN RT5 and the claimed exports all leave out the same routes.
 func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, bool) {
 	if _, allow := protos[int(r.Protocol)]; !allow {
 		return netip.Prefix{}, false
@@ -1173,12 +1148,9 @@ func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, boo
 	if _, skip := skippedRouteTypes[r.Type]; skip {
 		return netip.Prefix{}, false
 	}
-	// Both route decoders give a default route the destination 0.0.0.0/0 or
-	// ::/0, so it is redistributed like any other prefix: a static default
-	// in a VRF table is how a PE sends the other PEs of the VPN a default.
-	// The unreachable default Vinbero adds to a VRF table is of protocol
-	// boot, and the underlay leaves /0 out (export). Only a route built
-	// without a destination has none.
+	// Both decoders give a default route 0.0.0.0/0 or ::/0, so a static
+	// default is redistributed (a PE sending the VPN a default); Vinbero's
+	// unreachable default is protocol boot. Only a built route lacks Dst.
 	if r.Dst == nil {
 		return netip.Prefix{}, false
 	}

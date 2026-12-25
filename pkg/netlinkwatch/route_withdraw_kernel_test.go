@@ -36,6 +36,7 @@ func kernelWatch(t *testing.T, name string) (netlink.Link, *lockedSink) {
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
 	w.settleDelay, w.pruneEvery, w.listSpacing = 100*time.Millisecond, 0, 0
+	w.linkList = netlink.LinkList // in the test's namespace
 	pruned := make(chan struct{}, 64)
 	w.onPruneDone = func() {
 		select {
