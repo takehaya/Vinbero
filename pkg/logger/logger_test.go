@@ -39,14 +39,17 @@ func TestJSONEntriesCarryLevelNameAndStacktrace(t *testing.T) {
 	}
 }
 
-// The text format names the logger and prints the stack trace of an error
-// too.
-func TestTextEntriesCarryNameAndStacktrace(t *testing.T) {
+// The text format names the logger too, and keeps an error on one line: no
+// stack trace.
+func TestTextEntriesCarryNameOnOneLine(t *testing.T) {
 	out := logError(t, config.LoggerConfig{Format: "text", NoColor: true})
-	for _, want := range []string{"ERROR", "fdb.watcher", "boom", "logError"} {
+	for _, want := range []string{"ERROR", "fdb.watcher", "boom"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("text output %q lacks %q", out, want)
 		}
+	}
+	if n := strings.Count(out, "\n"); n != 1 {
+		t.Errorf("text output has %d lines, want 1: %q", n, out)
 	}
 }
 

@@ -16,9 +16,10 @@ import (
 )
 
 // NewLogger builds the daemon's logger on stderr from internal.logger. Both
-// formats carry the level, the logger name and, from error up, the stack
-// trace. A format other than text or json is logged with a warning and the
-// text format is used.
+// formats carry the level and the logger name; JSON also carries the stack
+// trace from error up. The text format leaves the trace out, so that an
+// entry stays one line. A format other than text or json is logged with a
+// warning and the text format is used.
 func NewLogger(cfg config.LoggerConfig) (*zap.Logger, func(context.Context) error, error) {
 	return newLogger(cfg, zapcore.AddSync(os.Stderr))
 }
@@ -30,7 +31,6 @@ func newLogger(cfg config.LoggerConfig, ws zapcore.WriteSyncer) (*zap.Logger, fu
 		NameKey:        "logger",
 		MessageKey:     "msg",
 		CallerKey:      "caller",
-		StacktraceKey:  "stacktrace",
 		EncodeTime:     func(t time.Time, enc zapcore.PrimitiveArrayEncoder) { enc.AppendString(t.Format(time.RFC3339)) },
 		EncodeDuration: zapcore.StringDurationEncoder,
 		EncodeCaller:   zapcore.ShortCallerEncoder,
@@ -41,6 +41,7 @@ func newLogger(cfg config.LoggerConfig, ws zapcore.WriteSyncer) (*zap.Logger, fu
 	format := strings.ToLower(cfg.Format)
 	if format == "json" {
 		encCfg.EncodeLevel = zapcore.LowercaseLevelEncoder
+		encCfg.StacktraceKey = "stacktrace"
 		enc = zapcore.NewJSONEncoder(encCfg)
 	} else {
 		if cfg.NoColor || runtime.GOOS == "windows" {
