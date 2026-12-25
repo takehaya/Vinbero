@@ -213,7 +213,10 @@ func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	case unix.RTM_DELLINK:
 		w.noteLinkFlags(ifindex, forwarding)
 	case unix.RTM_NEWLINK:
-		if !w.noteLinkFlags(ifindex, linkFlags(u.Link, u.Flags)) {
+		w.noteLinkFlags(ifindex, linkFlags(u.Link, u.Flags))
+		// From the link's own flags, a bridge's too: its routes are not
+		// held back, but the kernel drops its nexthop objects as well.
+		if u.Flags&unix.IFF_UP != 0 && u.Flags&unix.IFF_RUNNING != 0 {
 			return
 		}
 	default:

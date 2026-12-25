@@ -266,6 +266,28 @@ func TestRouteWatcherRemovesTheRoutesOfANexthopWhoseLinkLostCarrier_Kernel(t *te
 	waitCall(t, sink, "10.26.0.0/24", false)
 }
 
+// A bridge loses carrier with its last forwarding port. Its own routes stay
+// advertised, but the kernel deletes the nexthop objects through it with the
+// routes that use them, as for any other link.
+func TestRouteWatcherRemovesTheRoutesOfANexthopWhoseBridgeLostCarrier_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtbrw0")
+	ip(t, "link", "add", "rtbr0", "type", "bridge")
+	ip(t, "link", "add", "rtbp0", "type", "dummy")
+	ip(t, "link", "set", "rtbp0", "master", "rtbr0")
+	ip(t, "link", "set", "rtbp0", "up")
+	ip(t, "link", "set", "rtbr0", "up")
+	ip(t, "nexthop", "add", "id", "81", "dev", "rtbr0")
+	ip(t, "route", "add", "10.33.0.0/24", "nhid", "81", "table", "100", "proto", "static")
+	ip(t, "route", "add", "10.34.0.0/24", "dev", "rtbr0", "table", "100", "proto", "static")
+	waitCall(t, sink, "10.33.0.0/24", true)
+	waitCall(t, sink, "10.34.0.0/24", true)
+
+	notRemovedYet(t, sink, "10.33.0.0/24")
+	ip(t, "link", "set", "rtbp0", "carrier", "off") // rtbr0 stays up
+	waitCall(t, sink, "10.33.0.0/24", false)
+	notRemovedYet(t, sink, "10.34.0.0/24")
+}
+
 // ip runs ip(8) in the test's network namespace: the child inherits the
 // namespace of the locked thread that starts it.
 func ip(t *testing.T, args ...string) {

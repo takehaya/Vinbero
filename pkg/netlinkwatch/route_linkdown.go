@@ -131,7 +131,7 @@ func (w *RouteWatcher) keepsPrefix(table uint32, prefix netip.Prefix, state hold
 
 // setLinkFlagsLocked records link's state from its flags and returns its
 // tables when a family forwards again. The caller holds w.pendingMu.
-func (w *RouteWatcher) setLinkFlagsLocked(link int, flags uint32, now time.Time) (back map[uint32]struct{}, down bool) {
+func (w *RouteWatcher) setLinkFlagsLocked(link int, flags uint32, now time.Time) (back map[uint32]struct{}) {
 	v4, v6 := downFamilies(flags)
 	cameBack := false
 	for fam, isDown := range map[int]bool{unix.AF_INET: v4, unix.AF_INET6: v6} {
@@ -152,17 +152,16 @@ func (w *RouteWatcher) setLinkFlagsLocked(link int, flags uint32, now time.Time)
 		back = w.downTables[link]
 		delete(w.downTables, link)
 	}
-	return back, v4 || v6
+	return back
 }
 
-// noteLinkFlags records link's state from an event, has its tables read
-// again when it forwards again, and reports whether it is down.
-func (w *RouteWatcher) noteLinkFlags(link int, flags uint32) bool {
+// noteLinkFlags records link's state from an event and has its tables read
+// again when it forwards again.
+func (w *RouteWatcher) noteLinkFlags(link int, flags uint32) {
 	w.pendingMu.Lock()
-	back, down := w.setLinkFlagsLocked(link, flags, time.Now())
+	back := w.setLinkFlagsLocked(link, flags, time.Now())
 	w.pendingMu.Unlock()
 	w.kickAddBack(back)
-	return down
 }
 
 // listLinks reads every link's state, when the watcher and each link
@@ -184,13 +183,11 @@ func (w *RouteWatcher) listLinks() {
 	for _, l := range links {
 		a := l.Attrs()
 		seen[a.Index] = struct{}{}
-		tables, _ := w.setLinkFlagsLocked(a.Index, linkFlags(l, a.RawFlags), now)
-		maps.Copy(back, tables)
+		maps.Copy(back, w.setLinkFlagsLocked(a.Index, linkFlags(l, a.RawFlags), now))
 	}
 	for k := range w.linkDown {
 		if _, ok := seen[k.link]; !ok {
-			tables, _ := w.setLinkFlagsLocked(k.link, forwarding, now)
-			maps.Copy(back, tables)
+			maps.Copy(back, w.setLinkFlagsLocked(k.link, forwarding, now))
 		}
 	}
 	w.pendingMu.Unlock()
