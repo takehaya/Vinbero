@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -96,6 +97,14 @@ func TestPeerUpdateMaskKeepsUnnamedFields(t *testing.T) {
 	}
 	if b := srv.runtimePeers["198.51.100.2"].Bfd; b == nil || *b != (bgp.BfdPeerConfig{Enabled: true, MinTxMs: 300, MinRxMs: 100, Multiplier: 3}) {
 		t.Fatalf("bfd after bfd.min_tx_ms = %+v", b)
+	}
+
+	// admin_down named false brings up a peer that PeerDisable took down.
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "198.51.100.2"}, "admin_down")); err != nil {
+		t.Fatalf("PeerUpdate admin_down: %v", err)
+	}
+	if srv.runtimePeers["198.51.100.2"].AdminDown {
+		t.Fatal("admin_down named false left the peer down")
 	}
 
 	// A named field the request leaves unset is cleared.
@@ -229,6 +238,74 @@ func TestPeerUpdateMaskJoiningAGroupKeepsGivenValues(t *testing.T) {
 	if !slices.Equal(got.Families, []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyEVPN}) || got.HoldTimeSec != 90 || got.KeepaliveSec != 5 ||
 		got.ConnectRetrySec != 0 {
 		t.Fatalf("peer after joining timers = %+v, want its families and 90/5 kept and connect-retry from the group", got)
+	}
+}
+
+// A peer joining a group that names only keepalive does not keep the
+// default hold, as a peer added to the group with only keepalive is
+// rejected; one that names only hold takes keepalive from hold.
+func TestPeerUpdateMaskJoiningAGroupPairsTimers(t *testing.T) {
+	ctx := context.Background()
+	srv, _ := newMaskTestServer(t)
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: &v1.BgpPeerGroupConfig{
+		Name: "g", PeerAsn: 65030, HoldTimeSec: 9, KeepaliveSec: 3,
+	}})); err != nil {
+		t.Fatalf("PeerGroupPut: %v", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{Neighbor: "198.51.100.7", PeerAsn: 65030}})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "198.51.100.7", PeerGroup: "g", KeepaliveSec: 2,
+	}, "peer_group", "keepalive_sec")); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("join naming only keepalive: err = %v, want InvalidArgument", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "198.51.100.7", PeerGroup: "g", HoldTimeSec: 60,
+	}, "peer_group", "hold_time_sec")); err != nil {
+		t.Fatalf("join naming only hold: %v", err)
+	}
+	if got := srv.runtimePeers["198.51.100.7"]; got.HoldTimeSec != 60 || got.KeepaliveSec != 20 {
+		t.Fatalf("peer after joining with hold 60 = %+v, want 60/20", got)
+	}
+}
+
+// A TCP-AO peer keeps its keychain and send ID through an unrelated update,
+// and the send ID changes alone.
+func TestPeerUpdateMaskKeepsTCPAO(t *testing.T) {
+	if err := gobgp.ProbeTCPAO(); err != nil {
+		t.Skipf("TCP-AO not available: %v", err)
+	}
+	ctx := context.Background()
+	srv, _ := newMaskTestServer(t)
+	dir := t.TempDir()
+	keys := make([]*v1.BgpTcpAoKey, 0, 2)
+	for _, id := range []uint32{1, 2} {
+		ref := "file:" + writeTestKeyFile(t, dir, fmt.Sprintf("ao%d.key", id), fmt.Sprintf("ao-master-key-%d", id), 0o600)
+		keys = append(keys, &v1.BgpTcpAoKey{SendId: id, ReceiveId: id, Algorithm: v1.BgpTcpAoAlgorithm_BGP_TCP_AO_ALGORITHM_HMAC_SHA1_96, MasterKeyRef: ref})
+	}
+	if _, err := srv.TcpAoKeychainPut(ctx, connect.NewRequest(&v1.TcpAoKeychainPutRequest{Keychain: &v1.BgpTcpAoKeychain{Name: "kc1", Keys: keys}})); err != nil {
+		t.Fatalf("TcpAoKeychainPut: %v", err)
+	}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
+		Neighbor: "198.51.100.8", PeerAsn: 65080,
+		Auth: &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO, TcpAoKeychain: "kc1", TcpAoSendId: 1},
+	}})); err != nil {
+		t.Fatalf("PeerAdd: %v", err)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{Neighbor: "198.51.100.8", Description: "ao"}, "description")); err != nil {
+		t.Fatalf("PeerUpdate description: %v", err)
+	}
+	if a := srv.runtimePeers["198.51.100.8"].Auth; a.Mode.Normalized() != auth.AuthModeTCPAO || a.TcpAoKeychain != "kc1" || a.TcpAoSendID != 1 {
+		t.Fatalf("auth after a description update = %+v", a)
+	}
+	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "198.51.100.8", Auth: &v1.BgpPeerAuth{TcpAoSendId: 2},
+	}, "auth.tcp_ao_send_id")); err != nil {
+		t.Fatalf("PeerUpdate send id: %v", err)
+	}
+	if a := srv.runtimePeers["198.51.100.8"].Auth; a.Mode.Normalized() != auth.AuthModeTCPAO || a.TcpAoKeychain != "kc1" || a.TcpAoSendID != 2 {
+		t.Fatalf("auth after a send id update = %+v", a)
 	}
 }
 

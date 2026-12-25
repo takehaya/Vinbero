@@ -52,7 +52,7 @@ func (s *BgpPeerServer) maskedPeerUpdateLocked(in *v1.BgpPeerConfig, paths []str
 // the merged peer rejects the other auth fields of another mode.
 func checkMaskedSettingsApply(out *v1.BgpPeerConfig, paths []string) error {
 	if !out.GetBfd().GetEnabled() && namesBfdSetting(paths) {
-		return errors.New("update_mask names a bfd setting but the peer has no BFD setting of its own; name bfd.enabled too")
+		return errors.New("update_mask names a bfd setting but the peer's own BFD is off; turn it on with bfd.enabled")
 	}
 	namesSendID := slices.Contains(paths, "auth") || slices.Contains(paths, "auth.tcp_ao_send_id")
 	if namesSendID && out.GetAuth().GetTcpAoSendId() != 0 &&
@@ -74,10 +74,16 @@ func clearUnnamedPeerDefaults(out *v1.BgpPeerConfig, prev bgp.PeerConfig, paths 
 		slices.Equal(prev.Families, defaultPeerFamilies(prev.Neighbor, prev.NeighborInterface)) {
 		out.Families = nil
 	}
+	// Hold and keepalive were defaulted as a pair: one gives way when it is
+	// at its default and the other is named or at its default too.
 	defHold, defKeepalive, defRetry := normalizePeerTimers(0, 0, 0)
-	if !slices.Contains(paths, "hold_time_sec") && !slices.Contains(paths, "keepalive_sec") &&
-		prev.HoldTimeSec == defHold && prev.KeepaliveSec == defKeepalive {
-		out.HoldTimeSec, out.KeepaliveSec = 0, 0
+	holdNamed, keepaliveNamed := slices.Contains(paths, "hold_time_sec"), slices.Contains(paths, "keepalive_sec")
+	holdDefault, keepaliveDefault := prev.HoldTimeSec == defHold, prev.KeepaliveSec == defKeepalive
+	if !holdNamed && holdDefault && (keepaliveNamed || keepaliveDefault) {
+		out.HoldTimeSec = 0
+	}
+	if !keepaliveNamed && keepaliveDefault && (holdNamed || holdDefault) {
+		out.KeepaliveSec = 0
 	}
 	if !slices.Contains(paths, "connect_retry_sec") && prev.ConnectRetrySec == defRetry {
 		out.ConnectRetrySec = 0

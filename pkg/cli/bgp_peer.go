@@ -296,6 +296,9 @@ func bgpPeerUpdateFlags() []cli.Flag {
 		switch f := f.(type) {
 		case *cli.UintFlag:
 			f.Value, f.DefaultText = 0, "unchanged"
+			if f.Name == "peer-asn" {
+				f.Usage = "Peer autonomous system number"
+			}
 		case *cli.StringFlag:
 			if f.Name == "neighbor" || f.Name == "interface" {
 				continue
