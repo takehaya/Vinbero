@@ -31,8 +31,12 @@ type InstalledSIDOps interface {
 // Built-in entries that reach it are the earlier run's exporter SIDs that
 // nothing took back: the EVPN End.DT2U/DT2M after a crash (a clean stop
 // deletes them, EVPNExporter.Close), and the End.DT4/DT6 when graceful
-// restart is off (RetainSIDs reserves them first when it is on). SweepStale
-// deletes those and releases their functions. Every other marked function
+// restart is off (RetainSIDs reserves them first when it is on). Such an
+// entry is also recorded when no registered locator has it as a SID of its
+// own any more (under graceful restart RetainSIDs holds it as an orphan
+// too): it still decaps into the device its aux names, which another VRF or
+// bridge domain may hold now. SweepStale deletes those and releases their
+// functions (one outside every locator has none). Every other marked function
 // is released by its owner's delete path (an operator's sid delete, the
 // plugin leftovers sweep), which finds the binding marking recorded.
 type InstalledSIDs struct {
@@ -110,7 +114,9 @@ func MarkInstalledSIDs(sidOps InstalledSIDOps, locators *locator.Manager, logger
 // registered locator of which the address is a canonical SID gets the
 // binding; every other locator that contains it has the function occupied,
 // so an entry inside nested locators is kept from all of them. A built-in
-// owned entry it bound is remembered for SweepStale.
+// owned /128 it bound, or that no registered locator has as a SID of its
+// own (its locator was removed or given another prefix while the daemon was
+// down), is remembered for SweepStale.
 func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 	p, err := netip.ParsePrefix(prefix)
 	if err != nil {
@@ -135,19 +141,38 @@ func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 		claimed = true
 		bound = s.bind(prefix, locs[i].Name, fn)
 	}
+	if !claimed {
+		// No locator has it as a SID of its own: an exporter SID of an
+		// earlier run whose locator is gone or now has another prefix.
+		// No allocation can hand out its address, so there is no
+		// function to keep, but it still decaps into the device it
+		// names and is swept like a bound one.
+		s.markStale(prefix, p, entry, nil)
+		return false
+	}
 	if !bound {
 		return false
 	}
+	s.markStale(prefix, p, entry, occupied)
+	return true
+}
+
+// markStale records the entry at prefix for SweepStale when it is an
+// earlier run's exporter SID: a /128 owned by OwnerBuiltin. Only the
+// exporters write such entries.
+func (s *InstalledSIDs) markStale(prefix string, p netip.Prefix, entry *bpf.SidFunctionEntry, occupied []occupiedFunc) {
+	if p.Bits() != 128 || entry == nil {
+		return
+	}
 	owner, known, err := s.sidOps.GetSidFunctionOwner(prefix)
 	if err != nil {
-		s.logger.Warn("read an installed SID's owner; its function stays in use",
+		s.logger.Warn("read an installed SID's owner; it is not removed as an earlier run's exporter SID",
 			zap.String("sid", prefix), zap.Error(err))
-		return true
+		return
 	}
-	if known && owner == bpf.OwnerBuiltin && p.Bits() == 128 && entry != nil {
-		s.stale[sid] = staleEntry{action: entry.Action, auxIndex: entry.AuxIndex, occupied: occupied}
+	if known && owner == bpf.OwnerBuiltin {
+		s.stale[p.Addr()] = staleEntry{action: entry.Action, auxIndex: entry.AuxIndex, occupied: occupied}
 	}
-	return true
 }
 
 // bind records the binding of fn in the locator name; false when the
