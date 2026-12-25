@@ -226,3 +226,28 @@ func TestKeepEarlierDF_ListsTheMembersAgainAtTheEnd(t *testing.T) {
 		t.Error("the member of the earlier run stays in esi_peer_map after the map could be listed")
 	}
 }
+
+// While a segment is held, the DF the earlier run elected stands over the
+// DF the state file records for the operator: this PE, elected DF before
+// the restart, keeps forwarding BUM to the segment until the hold ends,
+// instead of handing the DF to the recorded PE before any RT4 is back. Once
+// the hold ends with no RT4 of another PE, the operator's DF holds again.
+func TestKeepEarlierDF_HeldDFStandsOverTheOperatorDF(t *testing.T) {
+	fh := newFakeHeadend()
+	seedLocalEsi(fh, testESI, "fd00:9:9::")
+	fh.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:9:9::").As16()
+	vm := vrfbgp.NewManager()
+	a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{
+		testESI: netip.MustParseAddr("fd00:2:2::").As16(),
+	}})
+	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+	a.ElectRestoredDF(testESI)
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s while held, want this PE fd00:9:9:: as the earlier run elected it", got)
+	}
+	a.EVPNEndOfRIB()
+	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
+		t.Errorf("DF = %s after the hold with no RT4, want the operator's fd00:2:2::", got)
+	}
+}

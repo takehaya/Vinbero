@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -49,13 +51,33 @@ var interfaceName = func(idx uint32) (string, bool) {
 // The digest is taken over canonicalMessage, not over the protobuf wire
 // encoding, whose byte form the protobuf library does not promise to keep.
 func operatorIdentity(sidFunc *v1.SidFunction) (sidhold.Identity, error) {
-	canon, err := canonicalMessage(sidFunc.ProtoReflect(), true)
+	canon, err := canonicalMessage(unzonedNexthop(sidFunc).ProtoReflect(), true)
 	if err != nil {
 		var none sidhold.Identity
 		return none, fmt.Errorf("identify the request: %w", err)
 	}
 	sum := sha256.Sum256([]byte(canon))
 	return sidhold.Operator(hex.EncodeToString(sum[:16])), nil
+}
+
+// unzonedNexthop writes a nexthop with a zone (fe80::1%eth0) the way Get
+// reports it, the address in nexthop and the device in oif, so that both
+// ways of naming one link-local adjacency are one identity. A zone that
+// names no device, or another device than oif, is left as written; the
+// create refuses it.
+func unzonedNexthop(sidFunc *v1.SidFunction) *v1.SidFunction {
+	a, err := netip.ParseAddr(sidFunc.GetNexthop())
+	if err != nil || a.Zone() == "" {
+		return sidFunc
+	}
+	idx, err := zoneIfindex(a.Zone())
+	if err != nil || (sidFunc.GetOif() != 0 && sidFunc.GetOif() != idx) {
+		return sidFunc
+	}
+	c := proto.Clone(sidFunc).(*v1.SidFunction)
+	c.Nexthop = a.WithZone("").String()
+	c.Oif = idx
+	return c
 }
 
 // canonicalMessage writes every set field of m in field-number order as

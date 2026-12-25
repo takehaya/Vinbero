@@ -103,3 +103,44 @@ func TestReleaseLastReferenceRemovesLegacyGate(t *testing.T) {
 		t.Errorf("legacy gate left, owner %q", o)
 	}
 }
+
+// A MUP gate owner record whose entry is gone (the daemon stopped between
+// the entry delete and the record delete, with pinned maps) is pruned at
+// start like an unreferenced gate. Otherwise it refuses every other owner's
+// headend on the prefix. A referenced gate's record stays.
+func TestPruneUnreferencedMUPGatesRemovesRecordWithoutEntry(t *testing.T) {
+	maps := newVRFMaps()
+	r, err := NewReconciler(maps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		vrf     = 7
+		orphan  = "192.0.2.1/32"
+		kept    = "192.0.2.2/32"
+		v6      = "2001:db8::1/128"
+		session = bpf.OwnerTag("bgp:65000:mup-gate:s")
+	)
+	mode := uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)
+	if err := r.SetGateReferences(AFv4, vrf, kept, mode, session, 1); err != nil {
+		t.Fatal(err)
+	}
+	maps.o4[ID{VRF: vrf, Prefix: orphan}] = MUPGateOwner
+	maps.o6[ID{VRF: vrf, Prefix: v6}] = MUPGateOwner
+
+	if err := r.PruneUnreferencedMUPGates(); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if o, ok, _ := maps.GetHeadendV4OwnerIn(vrf, orphan); ok {
+		t.Errorf("v4 owner record without an entry left: %q", o)
+	}
+	if o, ok, _ := maps.GetHeadendV6OwnerIn(vrf, v6); ok {
+		t.Errorf("v6 owner record without an entry left: %q", o)
+	}
+	if o, ok, _ := maps.GetHeadendV4OwnerIn(vrf, kept); !ok || o != MUPGateOwner {
+		t.Errorf("referenced gate: owner %q, %v", o, ok)
+	}
+	if err := maps.CreateHeadendV4In(vrf, orphan, &bpf.HeadendEntry{Mode: 1}, "plugin:other"); err != nil {
+		t.Errorf("another owner's headend on the freed prefix: %v", err)
+	}
+}

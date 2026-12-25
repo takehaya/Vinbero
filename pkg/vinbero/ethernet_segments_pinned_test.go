@@ -112,3 +112,13 @@ func TestEthernetSegmentsRestoreRemovesUnrecordedEntries(t *testing.T) {
 		}
 	}
 }
+
+// The DF restore keeps is not the operator's: the book records the state
+// file's DF (none here) as the one the operator gave.
+func TestEthernetSegmentsRestoreRecordsTheOperatorDFNotTheKeptOne(t *testing.T) {
+	m, res := earlierRun(t)
+	s := restartOver(t, m, res, true)
+	if df, ok := s.OperatorDF(esi1); ok {
+		t.Errorf("OperatorDF = %v, want none: the kept DF was elected, not given", df)
+	}
+}

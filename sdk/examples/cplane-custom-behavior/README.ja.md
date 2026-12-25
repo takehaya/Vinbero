@@ -44,7 +44,9 @@ withdraw は family、RD、masked prefix、peer、ADD-PATH ID で照合します
 input policy が prefix も RD もなしで path を withdraw したときは、BGP path の識別子で照合します。
 BGP の withdraw は behavior の属性を持ちません。
 1 つの prefix の複数の path は、選択までは別々に保持します。
-この example は最小の RD を選び、次に peer、次に数値の path ID で選びます。
+この example は、segment を宣言できる path のうち、最小の RD を選び、次に peer、次に数値の path ID で選びます。
+SID が SRv6 の node address でない path (link-local、IPv4-mapped) と、SID Structure に `headend_argument_len` の argument を入れる余地のない path は外します (各 batch の最初の数件は 1 件ずつ warning を出し、残りは件数だけを出します)。
+そのため、こうした path が同じ prefix のほかの path を隠すことも、host が宣言の全体を拒否することもありません。
 
 SDK は BGP の replay の開始から終了まで、batch と tick をまたいで headend の宣言を保留します。
 完了した snapshot が空のときも空集合を宣言し、古い entry を取り除きます。

@@ -256,7 +256,7 @@ ip -6 route add fd00:2::/48 via 2001:db8:12::2 dev eth0
 sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 ```
 
-`bpf_fib_lookup` は forwarding が無効な interface では失敗するので、この 2 つは必須です。SRv6 は XDP が処理するので `seg6_enabled` は要りません。
+`bpf_fib_lookup` は forwarding が無効な interface では失敗するので、この 2 つは必須です。SRv6 は XDP が処理するので `seg6_enabled` は要りません。ただし、ほかのノードの prober が SID が 2 個以上の SR Policy を通して probe するノードでは要ります ([ecmp.md](ecmp.md#prober))。
 
 同じ node の pod 間の packet は kernel の forwarding を通るので、node の netfilter も通ります。cluster CIDR 以外の宛先をまとめて MASQUERADE する規則 (kindnet の kind-masq-agent など) があると、IPv4 アドレスを持たない host veth では packet が捨てられ、dmesg に `vbXXXXXXXXXXX ate my IP address` と出ます。host veth を NAT の対象から外してください。この規則も node の起動のたびに必要です。
 

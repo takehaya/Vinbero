@@ -18,6 +18,9 @@ func TestBdPeerCommands(t *testing.T) {
 		{name: "create", rpc: create,
 			args: []string{"peer", "create", "--bd-id", "100", "--src-addr", "fc00:1::1", "--segments", "fc00:2::1,fc00:3::3"},
 			want: &v1.BdPeerCreateRequest{Peers: []*v1.BdPeer{{BdId: 100, SrcAddr: "fc00:1::1", Segments: []string{"fc00:2::1", "fc00:3::3"}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2}}}},
+		{name: "create with the remote source", rpc: create,
+			args: []string{"peer", "create", "--bd-id", "100", "--src-addr", "fc00:1::1", "--remote-src-addr", "fc00:3::3", "--segments", "fc00:2::1,fc00:3::3"},
+			want: &v1.BdPeerCreateRequest{Peers: []*v1.BdPeer{{BdId: 100, SrcAddr: "fc00:1::1", RemoteSrcAddr: "fc00:3::3", Segments: []string{"fc00:2::1", "fc00:3::3"}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2}}}},
 		{name: "create reduced, multi-homed", rpc: create,
 			args: []string{"bd-peer", "create", "--bd-id", "100", "--src-addr", "fc00:1::1", "--segments", "fc00:3::3", "--mode", "H.Encaps.L2.Red", "--esi", esi},
 			want: &v1.BdPeerCreateRequest{Peers: []*v1.BdPeer{{BdId: 100, SrcAddr: "fc00:1::1", Segments: []string{"fc00:3::3"}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED, Esi: esi}}}},
@@ -40,7 +43,7 @@ func TestBdPeerCommands(t *testing.T) {
 	del.resp = &v1.BdPeerDeleteResponse{DeletedBdIds: []uint32{100}}
 	flush.resp = &v1.BdPeerFlushResponse{DeletedCount: 2}
 	list.resp = &v1.BdPeerListResponse{Peers: []*v1.BdPeer{
-		{BdId: 100, SrcAddr: "fc00:1::1", Segments: []string{"fc00:2::1", "fc00:3::3"}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2},
+		{BdId: 100, SrcAddr: "fc00:1::1", RemoteSrcAddr: "fc00:3::3", Segments: []string{"fc00:2::1", "fc00:3::3"}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2},
 		{BdId: 200, SrcAddr: "fc00:1::2", Segments: []string{"fc00:4::4"}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED, Esi: esi},
 	}}
 	run := vinberoCLI(t, create, del, flush, list)
@@ -64,8 +67,8 @@ func TestBdPeerCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRows(t, out, []map[string]string{
-		{"BD_ID": "100", "SRC ADDR": "fc00:1::1", "SEGMENTS": "fc00:2::1,fc00:3::3", "MODE": "H_ENCAPS_L2", "ESI": ""},
-		{"BD_ID": "200", "SRC ADDR": "fc00:1::2", "SEGMENTS": "fc00:4::4", "MODE": "H_ENCAPS_L2_RED", "ESI": esi},
+		{"BD_ID": "100", "SRC ADDR": "fc00:1::1", "REMOTE SRC": "fc00:3::3", "SEGMENTS": "fc00:2::1,fc00:3::3", "MODE": "H_ENCAPS_L2", "ESI": ""},
+		{"BD_ID": "200", "SRC ADDR": "fc00:1::2", "REMOTE SRC": "", "SEGMENTS": "fc00:4::4", "MODE": "H_ENCAPS_L2_RED", "ESI": esi},
 	})
 	checkJSON(t, run, list.resp.Peers, "peer", "list")
 }

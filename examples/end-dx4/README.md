@@ -24,7 +24,7 @@ graph LR
 3. router2 runs End on fc00:2::1: decrement SL, move to the next segment
 4. **router3 (Vinbero XDP)** runs End.DX4 on fc00:3::3:
    - strips the outer IPv6 + SRH headers
-   - forwards the inner IPv4 packet via a FIB lookup
+   - forwards the inner IPv4 packet via a FIB lookup (the SID has no `--nexthop`; with one it sends the packet to that adjacency)
 5. host2 receives the ping
 
 ## Quick start

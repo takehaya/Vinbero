@@ -226,7 +226,7 @@ RPC は、state.json への書き込みが成功したときだけ成功を返�
 ]
 ```
 
-`df_pe_src_addr` は operator が `es create` / `df-set` / `df-clear` で決めた DF です。BGP の DF 選出が書いた DF は記録しません。`rd` は RT4 の auto-advertise に使う RD で、`esi_map` には無いのでここにだけ残ります。
+`df_pe_src_addr` は operator が `es create` / `df-set` / `df-clear` で決めた DF です。BGP の DF 選出が書いた DF は記録しません。起動時には記録した DF を `esi_map` に書き、BGP の DF 選出がその segment について他の PE の RT4 を受けるまで、それが DF のままです。前回の run が選んだ DF を残す graceful restart (下の一覧の最後の項目) では、記録した DF が効くのは、他の PE の RT4 が無いまま保持が終わったときです。例外は EVPN auto-advertise が有効なときの `rd` を持つ segment で、ESI が下に述べる確認を通らない場合を除き、起動時に BGP の DF 選出が DF を決めます ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。`rd` は RT4 の auto-advertise に使う RD で、`esi_map` には無いのでここにだけ残ります。
 
 Ethernet Segment は `pin_maps` の有無にかかわらず state.json から戻ります。`pin_maps` では `esi_map` と `esi_peer_map` も pin しますが、起動のたびに組み立て直す state として扱います (`pkg/bpf/bpf.go` の `pinnedRebuiltMaps`)。中身を残さない起動は load の前に 2 つの pin を消すので、どちらの map も空で始まり、前回の run が attach したまま残した program は自分の map をそのまま使い続けます。復元は `esi_map` を state.json から書き、state.json に無い entry を消します。`esi_peer_map` は BGP の applier が受信した RT4 から書きます。graceful restart は DF と member を残します (下の最後の項目)。
 
@@ -617,7 +617,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
 - 再起動の前と違う宣言 (aux、slot、argument の長さ、locator) の SID は、entry を消してから作り直すので、その間その SID は止まります。decap VRF を変える宣言は拒否します ([cplane-plugin.md](cplane-plugin.md))。
 - input policy を持つ plugin は、restore が登録まで進むと状態をいったん全部消してから宣言し直すので、前回の entry を引き継がず、その SID は宣言し直すまで止まります ([cplane-plugin.md](cplane-plugin.md#local-sid-と-daemon-再起動))。
 - plugin の最初の宣言が 5 秒の待ちに間に合わないと、その SID を使う VRF の経路は、この node の End-of-RIB の後に BGP に入ります。相手はその間、その経路を消します。
-- 記録した XDP plugin を load し直せなかった slot は空のままです。登録し直すまで、その slot に dispatch する SID あての packet は落ち、その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。
+- 記録した XDP plugin を load し直せなかった slot は空のままです。登録し直すまで、その slot に dispatch する SID と headend entry の packet は、kernel が転送するものなら落として `SLOT_EMPTY_DROP` に数え、転送しないもの (この node のアドレスあて、経路の無い宛先) は先へ進めます。tenant の VRF の headend entry のパケットは kernel へ渡し、kernel がその VRF で経路を引きます。その SID を使う VRF の経路も広報しません。登録し直せるのは RPC server の起動の後、つまり差し替えの後です。
 - XDP plugin が自分で持つ map (counter など) は、再起動で空から始まります。
 
 完全に止めたいとき (相手にも経路を消させたいとき) は、`graceful_restart.enabled` を false にして再起動してから止めます。
