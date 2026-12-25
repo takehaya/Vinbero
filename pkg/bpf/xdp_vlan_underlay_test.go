@@ -259,16 +259,34 @@ func TestXDPProgEndAMReturnPopsCircuitVlan(t *testing.T) {
 // An unresolved adjacency neighbour hands the packet to tc, which sends it
 // out of the adjacency's device: it must leave without the ingress tag,
 // as a redirect does. uA and End.X(REP) rewrite the packet in place; the
-// decapsulating paths drop the tag with the outer headers.
+// decapsulating paths drop the tag with the outer headers. A link-local
+// adjacency, which every path hands over, classic End.X included, does the
+// same.
 func TestXDPProgAdjacencyHandOverPopsIngressVlan(t *testing.T) {
 	requireScratchNetns(t)
 	adjacencyEnv(t)
-	var nh [16]byte
-	copy(nh[:], net.ParseIP(adjUnresolved).To16())
+	veth, err := netlink.LinkByName("uadj-a")
+	must(t, "uadj-a", err)
+	type adjCase struct {
+		path    adjPath
+		nexthop string
+		oif     uint32
+	}
+	var cases []adjCase
 	for _, p := range adjPaths() {
+		cases = append(cases, adjCase{p, adjUnresolved, 0})
+	}
+	for _, p := range append(adjPaths(), classicEndXPath()) {
+		p.name += " link-local"
+		cases = append(cases, adjCase{p, "fe80::99", uint32(veth.Attrs().Index)})
+	}
+	for _, c := range cases {
+		p := c.path
 		t.Run(p.name, func(t *testing.T) {
 			h := newXDPTestHelper(t)
-			p.install(h, nh)
+			var nh [16]byte
+			copy(nh[:], net.ParseIP(c.nexthop).To16())
+			p.install(h, nh, c.oif)
 			pkt, err := p.build()
 			must(t, "build", err)
 			ret, out := h.run(tagFrame(pkt, 100))

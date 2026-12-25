@@ -33,7 +33,7 @@ func newMupBindNode(t *testing.T) *mupBindNode {
 	n := &mupBindNode{mgr: vrfbgp.NewManager(), adv: &fakeMUPController{}, badv: &fakeMUPController{}}
 	n.mup = NewMupServer(n.adv, mupTestNH, 0, n.mgr, nil)
 	n.bgp = NewBgpRouteServer(&fakeAdvertiser{}, nil, nil, n.badv, n.mgr, nil)
-	n.vrfs = NewVrfBgpServer(n.mgr, nil, nil, nil, nil, nil)
+	n.vrfs = NewVrfBgpServer(n.mgr, nil, nil, nil, nil)
 	n.vrfs.SetMupRouteTargetFollowers(n.mup, n.bgp)
 	return n
 }

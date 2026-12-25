@@ -416,7 +416,7 @@ func TestBgpPeerServer_InterrogateRegressions(t *testing.T) {
 	}
 	defer func() { _ = sess.Stop(ctx) }()
 
-	httpSrv := NewServer(&config.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
+	httpSrv := NewServer(&config.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
 	httpSrv.SetPeerManager(sess)
 	if _, err := httpSrv.BgpPeerServer().PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
 		Peer: &v1.BgpPeerConfig{Neighbor: "198.51.100.61", PeerAsn: 65061},

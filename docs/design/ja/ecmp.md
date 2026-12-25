@@ -97,6 +97,15 @@ path の識別は `{rd, PathSource}` です。RD が PE を、`PathSource` が p
 
 program する member は SID で dedupe して SID 順に並べ、8 本で打ち切ります。並び順を固定するのは見た目のためではありません。data plane は member 数の剰余で path を選ぶので、Go の map 反復順に依存すると同じ path 集合でも reconcile のたびに flow の分散先が変わってしまいます。同じ SID に解決する path は転送結果が同じなので dedupe します。両方 program すると、その PE の取り分だけが黙って倍になります。
 
+import され、使える service SID をもつ path はすべて member になり (上のとおり SID ごとに 1 つ)、どの member も同じ weight です。優先するのは、宛先の path に fresh なものが 1 本でもある間、LLGR で stale になった path を外すことだけです。LOCAL_PREF、AS_PATH の長さ、MED など、BGP の best path 選択の基準は見ません。[srv6_bgp.md](srv6_bgp.md) のほかの経路と同じです。PE1 が LOCAL_PREF 200、PE2 が LOCAL_PREF 50 で同じ prefix を別の RD で広告し、両方の path がこのノードに届くと、flow の約半分が PE2 へ送られます。SID が 8 個を超えると並べた順で先頭の 8 個を残すので、優先したい PE が group から外れることもあります。SID は数値でなく文字列として並べます (`fc00:0:10::` は `fc00:0:9::` より前です)。1 台の PE に送り、別の PE を予備に置く構成は、主の PE が生きている間に予備の path がこのノードに届かないときにだけ成り立ちます。
+
+- PE が同じ RD を使い、このノードは best path だけを送る route reflector から経路を受け取る (このノードへの ADD-PATH の送信を使わない)。route reflector が LOCAL_PREF で選び、主の PE が withdraw すると予備の path を代わりに送ります。
+- 予備の PE は、主の PE が生きている間その prefix を広告しない。たとえば、主の経路を import したら自分の経路を withdraw する構成です。
+
+ある PE をまったく使わないなら、このノードの import policy (`vinbero bgp policy`) でその PE の経路を reject します。その PE が付ける community で、このノードと直接 peer している PE なら neighbor のアドレスでも照合できます。reject した経路は withdraw と同じに扱うので、その PE は、ほかの PE がすべて withdraw しても使いません。受信済みの経路を評価し直すのは soft reset (`vinbero bgp policy assign set --soft-reset`) の後です。
+
+BGP の優先度で member を選ぶ機能はありません。
+
 追跡するのは、宛先 (`{VRF, family, prefix}`) がノード全体で 4096 個まで、1 つの宛先の path が 32 本までです。どちらも、path を大量に送る peer への上限です。path の上限では、member を選ぶのと同じ順 (SID、同じ SID なら由来 (L3VPN / EVPN RT5)、RD、Ethernet Tag、peer、ADD-PATH の識別子の順) で先頭の 32 本を残し、それより後になる path を捨てます。どの path を残すかは到着順に依存しません。宛先の上限を超えた prefix は捨てます。捨てた経路は記録しないので、withdraw で枠が空いたときに、捨てた経路の family (L3VPN なら `vpnv4` / `vpnv6`、EVPN RT5 なら `evpn`) の loc-rib を受け取り直して ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行)) 改めて取り込みます。
 
 trigger エントリには group_id に加えて先頭 member の segments も入れます。data plane は group を解決できないとき trigger 自身の segments に fallback するので、reconcile の途中の窓で drop でなく単一 path 転送に degrade します。前回の起動の trigger は、pin した map に残っていても起動時に消します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。
@@ -186,7 +195,9 @@ mass withdraw の後も RT2 の経路は BGP に残っていて、loc-rib の re
 
 `pkg/prober` が group member ごとの生死を検知し、`ecmp_live_map` へ 8 byte の bitmap を書きます。prober は速いマスク、BGP withdraw は遅い真実、という分担です。既定 (interval 100ms、multiplier 3) では検知まで約 300ms で、BGP の hold time より 2 桁速く劣化 path を外せます。
 
-probe は SRv6 self-probe です。member の segment list の transport 部分を SRH に載せた ICMPv6 echo request を、広告元 PE の routable address (BGP next hop) を最終宛先として送ります。remote 側に必要なのは kernel の ICMPv6 応答だけで、BFD のような相手側実装を要求しません。member の終端 segment は remote の service SID なので probe の経路に含めません。service SID は End ではないため、segments left が残った SRH 付き packet はそこで drop され、probe が成立しないからです。next hop が取れない member は unprobeable として常に up に固定します。probe できないことを理由に path を落とすと、単なる情報不足が reroute に化けるためです。
+probe は SRv6 self-probe です。member の segment list の transport 部分を SRH に載せた ICMPv6 echo request を、広告元 PE の routable address (BGP next hop) を最終宛先として送ります。remote 側に必要なのは kernel の ICMPv6 応答と、probe が SRH を持つときの `seg6_enabled` (下に述べます) だけで、BFD のような相手側実装を要求しません。member の終端 segment は remote の service SID なので probe の経路に含めません。service SID は End ではないため、segments left が残った SRH 付き packet はそこで drop され、probe が成立しないからです。next hop が取れない member は unprobeable として常に up に固定します。probe できないことを理由に path を落とすと、単なる情報不足が reroute に化けるためです。
+
+probe が SRH を持つのは、member が SR Policy に載り、その active な candidate path の segment list に SID が 2 個以上あるときです。最後の SID は下の steered path で述べるとおり probe から除くので、SID が 1 個なら素の echo になります。残りの SID は probe 用に別に詰めるので、install 時に 1 個の segment に詰まる list でも probe は SRH を持ちます。Linux は、`net.ipv6.conf.all` と packet が届いた interface の両方で `seg6_enabled` が有効でないかぎり、SRH 付きの packet を Segments Left を見る前に捨てます。probe の宛先は SID でなく PE の loopback なので、Vinbero の PE でも probe は kernel に渡ります。`seg6_enabled` が kernel の既定の 0 のままの PE では、こうした probe に応答がなく (PE の手前の segment が PSP 付きの End などで SRH を外す場合を除きます)、prober は正常な path を down にします。seg6local の route でなく kernel 自身の SRH 処理で扱う、Linux ノードの素のアドレスの waypoint も同じです。こうした SR Policy を通して probe される PE では、probe が届きうる interface ごとに `sysctl -w net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.<interface>.seg6_enabled=1` を設定し、後から作る interface のために `net.ipv6.conf.default.seg6_enabled=1` も設定してください。再起動後も残るよう、host の sysctl の設定ファイルに書いてください。
 
 送信は IPPROTO_RAW socket で IPv6 + SRH + ICMPv6 を自前で組みます (checksum は RFC 8200 に従い最終宛先で計算)。受信は ICMPv6 raw socket に echo reply だけを通す kernel filter を掛けます。reply は送信元 address と、probe ごとの乱数 cookie (echo payload) の一致で照合するので、無関係な process の ping や偽装 reply が dead path を up に保てません。判定は送信時に前回 round の応答有無を畳む方式で、直前 round の probe への遅延応答も生存として数えるため、RTT が 2 interval 未満の path まで扱えます。multiplier 回連続の無応答で down、同じ回数の連続応答で up に戻るヒステリシスを持ちます。
 
@@ -202,7 +213,7 @@ transport 自身の終端 segment は journey に含めません。SR Policy の
 
 interop 検証は sr-policy-2site の failure-injection (waypoint End SID の削除で down、復元で up) が担います。
 
-probe の宛先は PE の loopback であり、service SID (locator 配下) そのものではありません。L3VPN と EVPN の member entry は service SID 1 個なので、probe は素の echo に縮退します。したがって underlay で loopback への経路は生きているのに locator prefix への経路だけが失われる障害は検出できません。この shared-fate 前提 (loopback と locator は同じ underlay 経路を辿る) は一般的な PE 設計では成り立ちますが、意図的に分けている網では prober の保証が弱まります。locator 配下の routable address を probe する拡張は後続です。
+probe の宛先は PE の loopback であり、service SID (locator 配下) そのものではありません。L3VPN と EVPN の member entry は service SID 1 個なので、steer しない member の probe は素の echo に縮退します。したがって underlay で loopback への経路は生きているのに locator prefix への経路だけが失われる障害は検出できません。この shared-fate 前提 (loopback と locator は同じ underlay 経路を辿る) は一般的な PE 設計では成り立ちますが、意図的に分けている網では prober の保証が弱まります。locator 配下の routable address を probe する拡張は後続です。
 
 ## 制約と今後
 

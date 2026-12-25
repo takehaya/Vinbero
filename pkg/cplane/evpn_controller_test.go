@@ -347,9 +347,10 @@ func TestEVPNControllerRemoteConflictWithdrawal(t *testing.T) {
 				t.Fatal("conflicting input did not drain")
 			}
 			// A rejected whole set used to leave this unrelated MAC installed.
+			// The conflicting remote keeps the segment it was applied with.
 			unrelated.IsWithdraw = true
 			source.emit("imet", unrelated)
-			check(nil, 0)
+			check(map[string]string{a.EVPN.MAC: "fd00:2::1"}, 1)
 			b.IsWithdraw = true
 			source.emit("imet", b)
 			check(map[string]string{a.EVPN.MAC: "fd00:2::1"}, 1)

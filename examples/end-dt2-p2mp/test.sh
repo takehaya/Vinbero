@@ -120,8 +120,8 @@ vbctl_pe1 hl2 create \
   --interface "${TOPO_NS_PREFIX}rt1h1" --vlan-id 100 \
   --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3 --bd-id 100
 
-vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3
-vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --segments fc00:2::1,fc00:4::4
+vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --remote-src-addr fc00:3::3 --segments fc00:2::1,fc00:3::3
+vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --remote-src-addr fc00:4::4 --segments fc00:2::1,fc00:4::4
 
 # PE2: End.DT2 + H.Encaps.L2 (return) + BdPeer
 print_info "Configuring PE2 (End.DT2 + return path)..."
@@ -135,7 +135,7 @@ vbctl_pe2 hl2 create \
   --interface "${TOPO_NS_PREFIX}rt3h3" --vlan-id 100 \
   --src-addr fc00:3::3 --segments fc00:2::2,fc00:1::2 --bd-id 100
 
-vbctl_pe2 peer create --bd-id 100 --src-addr fc00:3::3 --segments fc00:2::2,fc00:1::2
+vbctl_pe2 peer create --bd-id 100 --src-addr fc00:3::3 --remote-src-addr fc00:1::1 --segments fc00:2::2,fc00:1::2
 
 # PE3: End.DT2 + H.Encaps.L2 (return) + BdPeer
 print_info "Configuring PE3 (End.DT2 + return path)..."
@@ -146,7 +146,7 @@ vbctl_pe3 hl2 create \
   --interface "${TOPO_NS_PREFIX}rt4h4" --vlan-id 100 \
   --src-addr fc00:4::4 --segments fc00:2::2,fc00:1::2 --bd-id 100
 
-vbctl_pe3 peer create --bd-id 100 --src-addr fc00:4::4 --segments fc00:2::2,fc00:1::2
+vbctl_pe3 peer create --bd-id 100 --src-addr fc00:4::4 --remote-src-addr fc00:1::1 --segments fc00:2::2,fc00:1::2
 
 sleep 1
 print_success "All PEs configured"
@@ -332,9 +332,9 @@ vbctl_pe1 peer delete --bd-id 100
 bum_round "vbbum-none" 0 0
 # Re-create in the original order so each peer gets its old slot back (the
 # remote MACs learned earlier still point at those slots).
-vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3
+vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --remote-src-addr fc00:3::3 --segments fc00:2::1,fc00:3::3
 bum_round "vbbum-pe2" 1 0
-vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --segments fc00:2::1,fc00:4::4
+vbctl_pe1 peer create --bd-id 100 --src-addr fc00:1::1 --remote-src-addr fc00:4::4 --segments fc00:2::1,fc00:4::4
 bum_round "vbbum-both-2" 1 1
 
 print_info "Detaching PE1's AC and attaching it again..."
