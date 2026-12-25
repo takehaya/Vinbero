@@ -639,6 +639,20 @@ func (m *ResourceManager) configTable(name string) (uint32, bool) {
 	return 0, false
 }
 
+// startOptOutLocked is the unreachable-default setting the start gives the
+// record v (decideUnreachableLocked): the config's when it declares the VRF
+// on the record's table, else the recorded one, else false.
+func (m *ResourceManager) startOptOutLocked(v ManagedVrf) bool {
+	no, declared := m.configNoUnreachable[v.Name]
+	if table, ok := m.configTable(v.Name); declared && ok && table != v.TableID {
+		declared = false
+	}
+	if declared {
+		return no
+	}
+	return v.OptedOut()
+}
+
 // decideUnreachableLocked settles the record's unreachable-default setting
 // at boot: the config's when it declares the VRF on the record's table,
 // else the recorded one, else (a record from before the setting existed)
@@ -646,19 +660,13 @@ func (m *ResourceManager) configTable(name string) (uint32, bool) {
 // Callers hold m.mu.
 func (m *ResourceManager) decideUnreachableLocked(idx int) error {
 	v := &m.state.VRFs[idx]
-	no, declared := m.configNoUnreachable[v.Name]
-	if table, ok := m.configTable(v.Name); declared && ok && table != v.TableID {
-		m.logger.Warn("the config declares the VRF on another table than its record; the config's no_unreachable_default is not applied to the record",
-			zap.String("vrf", v.Name), zap.Uint32("table_id", v.TableID), zap.Uint32("config_table_id", table))
-		declared = false
+	if table, ok := m.configTable(v.Name); ok && table != v.TableID {
+		if _, declared := m.configNoUnreachable[v.Name]; declared {
+			m.logger.Warn("the config declares the VRF on another table than its record; the config's no_unreachable_default is not applied to the record",
+				zap.String("vrf", v.Name), zap.Uint32("table_id", v.TableID), zap.Uint32("config_table_id", table))
+		}
 	}
-	switch {
-	case declared:
-	case v.NoUnreachableDefault != nil:
-		no = *v.NoUnreachableDefault
-	default:
-		no = false
-	}
+	no := m.startOptOutLocked(*v)
 	if v.NoUnreachableDefault != nil && *v.NoUnreachableDefault != no {
 		m.logger.Info("VRF unreachable-default setting changed by the config",
 			zap.String("vrf", v.Name), zap.Bool("no_unreachable_default", no))

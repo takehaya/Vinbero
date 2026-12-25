@@ -99,22 +99,50 @@ func TestReconcileFailureKeepsTheRoutesItAdded(t *testing.T) {
 	wantUnreachable(t, 100, 0)
 }
 
+// restartManager starts again from m's state file.
+func restartManager(t *testing.T, m *ResourceManager) *ResourceManager {
+	t.Helper()
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	return m2
+}
+
 // A create that ends right after its routes went in, before its record was
-// saved, leaves no route to the operator: the next start removes the routes
-// of a create without a record, and gives those of an adopt to the VRF's
-// record.
+// saved, leaves no route to the operator. Without a record, the routes stay
+// while the VRF device is on the table, which keeps its ports' lookups
+// closed, and the first start after the device has gone removes them. The
+// routes of an adopt go to the VRF's record.
 func TestCreateVrfCrashAfterRouteAdd(t *testing.T) {
 	withTestNetns(t)
 	m := newTestManager(t)
 	createVrfOrSkip(t, m, "vrf-keep", 900, false)
 
 	restart := crashAtRouteAdd(t, m.statePath)
-	createVrfOrSkip(t, m, "vrf-new", 100, false)
+	addTestDummy(t, "port-x")
+	if _, err := m.CreateVrf("vrf-new", 100, []string{"port-x"}, nil, false); err != nil {
+		t.Fatalf("CreateVrf vrf-new: %v", err)
+	}
 	m = restart()
-	wantUnreachable(t, 100, 0)
 	if _, ok := m.GetVrfByName("vrf-new"); ok {
 		t.Error("the create that never saved its record has one")
 	}
+	wantUnreachable(t, 100, 1)
+	m = restartManager(t, m) // the device is still there
+	wantUnreachable(t, 100, 1)
+	dev, err := netlink.LinkByName("vrf-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(dev); err != nil {
+		t.Fatal(err)
+	}
+	m = restartManager(t, m)
+	wantUnreachable(t, 100, 0)
 
 	// A tracked VRF that did not own the routes: the operator's were there at
 	// its create and went later.
@@ -134,6 +162,91 @@ func TestCreateVrfCrashAfterRouteAdd(t *testing.T) {
 	wantUnreachable(t, 200, 0)
 	if st, _ := os.ReadFile(m.statePath); strings.Contains(string(st), "unreachable_default_pending") {
 		t.Errorf("state still has pending routes: %s", st)
+	}
+}
+
+// pendingOnSharedTable leaves on table the routes of a create of vrf-y that
+// ended before its record was saved, with vrf-y's device still there, on the
+// table of the tracked vrf-x, which does not own them; vrf-x opts out when
+// optOut is set.
+func pendingOnSharedTable(t *testing.T, m *ResourceManager, table uint32, optOut bool) {
+	t.Helper()
+	createVrfOrSkip(t, m, "vrf-x", table, optOut)
+	if optOut {
+		addOperatorUnreachable(t, table) // the routes vrf-y's create added
+	}
+	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-y"}, Table: table}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.state.VRFs[0].UnreachableDefaultAdded = nil
+	m.state.UnreachablePending = []PendingUnreachable{{VRF: "vrf-y", TableID: table, Families: []string{familyIPv4, familyIPv6}}}
+	m.mu.Unlock()
+	if err := m.persist(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Routes pending without a record on a table another tracked VRF uses go to
+// that VRF's record, also while the device of the create that left them is
+// on the table: they close the table for that VRF anyway, and the start can
+// open it for an L2 headend circuit only if a record owns them.
+func TestPendingRoutesOnASharedTableGoToTheTrackedVrf(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	pendingOnSharedTable(t, m, 700, false)
+	m = restartManager(t, m)
+	wantOwns(t, m, "vrf-x", []string{familyIPv4, familyIPv6})
+	if st, _ := os.ReadFile(m.statePath); strings.Contains(string(st), "unreachable_default_pending") {
+		t.Errorf("state still has pending routes: %s", st)
+	}
+}
+
+// When the config opts that VRF out, the routes stay pending while the
+// device is there, as on a table no tracked VRF uses.
+func TestPendingRoutesStayWhenTheSharedVrfOptsOut(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	pendingOnSharedTable(t, m, 710, false)
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.SetConfigUnreachableDefault(map[string]bool{"vrf-x": true})
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantUnreachable(t, 710, 1)
+	wantOwns(t, m2, "vrf-x", nil)
+	if st, _ := os.ReadFile(m2.statePath); !strings.Contains(string(st), `"vrf": "vrf-y"`) {
+		t.Errorf("state = %s, want the routes still pending for vrf-y", st)
+	}
+}
+
+// Nor when the record of that VRF opts out and the config takes the opt-out
+// away: the routes are never removed during the start.
+func TestPendingRoutesStayWhenTheSharedVrfOptsIn(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	pendingOnSharedTable(t, m, 720, true)
+	routeDel = func(r *netlink.Route) error {
+		if r.Table == 720 {
+			t.Errorf("the start removed %v from table 720", r.Dst)
+		}
+		return netlink.RouteDel(r)
+	}
+	t.Cleanup(func() { routeDel = netlink.RouteDel })
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.SetConfigUnreachableDefault(map[string]bool{"vrf-x": false})
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantUnreachable(t, 720, 1)
+	if st, _ := os.ReadFile(m2.statePath); !strings.Contains(string(st), `"vrf": "vrf-y"`) {
+		t.Errorf("state = %s, want the routes still pending for vrf-y", st)
 	}
 }
 

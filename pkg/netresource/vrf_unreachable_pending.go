@@ -2,9 +2,11 @@ package netresource
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 )
 
@@ -123,6 +125,43 @@ func (m *ResourceManager) settlePending(name string, table uint32, families []st
 	return m.waitDurable(g)
 }
 
+// keepForDeviceLocked reports whether the routes of p, pending without a
+// record, stay because the VRF device p.VRF is still on the table
+// (vrfDeviceOnTable). They do not when another tracked VRF uses the table
+// that opts out neither by its record nor by the setting the start gives it
+// (startOptOutLocked): releaseRoutesLocked gives them to that VRF, which
+// keeps them. Nor when the tables are kept open. Callers hold m.mu.
+func (m *ResourceManager) keepForDeviceLocked(p PendingUnreachable) bool {
+	if m.tablesOpen || slices.ContainsFunc(m.state.VRFs, func(o ManagedVrf) bool {
+		return o.Name != p.VRF && o.TableID == p.TableID && !o.OptedOut() && !m.startOptOutLocked(o)
+	}) {
+		return false
+	}
+	return m.vrfDeviceOnTable(p.VRF, p.TableID)
+}
+
+// vrfDeviceOnTable reports whether the VRF device name is on table. A
+// lookup that fails for another reason than a missing link counts as the
+// device being there, with a warning: the routes then stay.
+func (m *ResourceManager) vrfDeviceOnTable(name string, table uint32) bool {
+	link, err := linkByName(name)
+	switch {
+	case errors.As(err, &netlink.LinkNotFoundError{}):
+		return false
+	case err != nil:
+		m.logger.Warn("cannot look up the VRF device of a create that ended before its record was saved; its unreachable defaults stay pending",
+			zap.String("vrf", name), zap.Uint32("table_id", table), zap.Error(err))
+		return true
+	}
+	vrf, ok := link.(*netlink.Vrf)
+	if !ok || vrf.Table != table {
+		return false
+	}
+	m.logger.Info("a VRF create ended before its record was saved and the device is still there; its unreachable defaults stay pending until the VRF is created again or the device goes",
+		zap.String("vrf", name), zap.Uint32("table_id", table))
+	return true
+}
+
 func (m *ResourceManager) pendingIndexLocked(name string, table uint32) int {
 	return slices.IndexFunc(m.state.UnreachablePending, func(p PendingUnreachable) bool {
 		return p.VRF == name && p.TableID == table
@@ -144,15 +183,23 @@ func mergeFamilies(a, b []string) []string {
 // recorded as pending and not settled before it ended. The VRF's record on
 // the table, if there is one, owns the families from now on: a removal
 // finds a family whose add never happened gone, and the next add puts it
-// in. Without such a record the create never saved one, and the routes go as
-// a deleted VRF's do (releaseRoutesLocked); one whose removal fails stays
-// pending for the next start. Callers hold m.mu.
+// in. Without such a record the create never saved one. While the VRF's
+// device is still on the table, its ports' lookups end on the routes, so
+// they stay, and stay pending (keepForDeviceLocked): a create of the VRF
+// takes them as its own, and a start after the device has gone removes
+// them. Otherwise the routes
+// go as a deleted VRF's do (releaseRoutesLocked); one whose removal fails
+// stays pending for the next start. Callers hold m.mu.
 func (m *ResourceManager) resolvePendingLocked() {
 	var kept []PendingUnreachable
 	for _, p := range m.state.UnreachablePending {
 		i := slices.IndexFunc(m.state.VRFs, func(v ManagedVrf) bool { return v.Name == p.VRF && v.TableID == p.TableID })
 		if i >= 0 {
 			m.state.VRFs[i].addUnreachableFamilies(p.Families)
+			continue
+		}
+		if m.keepForDeviceLocked(p) {
+			kept = append(kept, p)
 			continue
 		}
 		if left, err := m.releaseRoutesLocked(p.VRF, p.TableID, p.Families); err != nil {
