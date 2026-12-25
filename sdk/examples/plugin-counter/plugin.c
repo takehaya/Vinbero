@@ -1,6 +1,10 @@
 // plugin_counter.c — Minimal Vinbero plugin example
 //
-// Counts packets dispatched to its slot and passes them through. The
+// Counts packets dispatched to its slot and hands them to vinbero's
+// built-in End (RFC 8986 Section 4.1), which advances the segment list and
+// forwards them: the SID is an End that counts. Returning XDP_PASS instead
+// would give the packet to the kernel with the SID still its destination,
+// and the kernel, which does not own the SID, would not process it. The
 // amount added per packet is configurable via plugin aux: set
 // `plugin_counter_aux.increment` from the CLI
 // (--plugin-aux-json '{"increment":10}').
@@ -44,7 +48,11 @@ VINBERO_PLUGIN(plugin_counter)
     if (counter)
         __sync_fetch_and_add(counter, (__u64)step);
 
-    return XDP_PASS;
+    // The built-in End reads the SID entry the dispatcher left in tctx and
+    // returns through tailcall_epilogue itself.
+    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
+    // Only reached when End's slot is empty.
+    return XDP_DROP;
 }
 
 char _license[] SEC("license") = "GPL";
