@@ -864,13 +864,14 @@ function page(href, {version = 'main', siteRoot = '', pathToRoot = '', failVersi
         self.assertIn("run: python3 docs/website/build.py --strict $SITE_BUILD_FLAGS", workflow)
 
     def test_deploys_publish_the_newest_main(self):
-        # One group for every run that deploys, never cancelled while it
-        # runs: runs start in the order they were queued and the newest
-        # replaces the one waiting. A group per run lets an older main
-        # whose build ends later deploy over the newest.
+        # One group for the runs of main, never cancelled while one runs:
+        # runs start in the order they were queued and the newest replaces
+        # the one waiting. A group per run lets an older main whose build
+        # ends later deploy over the newest; a manual run of another branch
+        # must not replace a waiting run of main.
         workflow = (ROOT / ".github/workflows/pages.yml").read_text()
         head = workflow[workflow.index("\nconcurrency:"):workflow.index("\njobs:")]
-        self.assertIn("group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'deploy' }}", head)
+        self.assertIn("group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}", head)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", head)
         self.assertNotIn("run_id", head)
         # A second, job-level group would again order the deploys by the

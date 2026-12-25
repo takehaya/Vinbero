@@ -22,13 +22,13 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push to a pull request cancels its older run. The runs that
-  # deploy (main and manual runs) share one group and are never cancelled
-  # while they run: they start in the order they were queued, and a newer
-  # one replaces the one still waiting, so the last deploy is of the newest
-  # main. A group per run would let the deploys go in the order their
-  # builds finish, and an older main could replace the newest.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'deploy' }}
+  # A newer push to a pull request cancels its older run. The runs of a
+  # branch that deploy (main, and manual runs) share one group and are never
+  # cancelled while they run: they start in the order they were queued, and
+  # a newer one replaces the one still waiting, so the last deploy is of the
+  # newest main. A group per run would let the deploys go in the order
+  # their builds finish, and an older main could replace the newest.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
