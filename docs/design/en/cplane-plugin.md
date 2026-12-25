@@ -206,11 +206,15 @@ view converges there. Events that do not fit in the queue when the hold is relea
 also dropped and go back to snapshot debt, so while overload persists, this convergence is
 postponed to the next replay. Nothing overtakes, but the view of a plugin that overflows
 constantly stays behind.
-The hold keeps one event per path, the newest: an event of a path the hold already has an event of
-replaces it, and takes the place of the newer one, so the plugin is handed each path's newest state
-in the order the newest events arrived and never an intermediate state the newest replaced. A path
-that changes many times during a long replay therefore holds one place of the hold's 256, and only
-more changing paths than that overflow it. A replay the hold overflowed is not published, and the
+The hold keeps one event per path, the newest: an event of a path whose held event shows the path to
+the plugin (an advertisement that, under an input policy, matches a context) replaces it, and takes
+the place of the newer one, so the plugin is handed each path's newest state in the order the newest
+events arrived and never an intermediate state the newest replaced. A held withdrawal, or a route the
+policy matches to no context, keeps its place and the newer event takes one of its own: moving the
+newest event behind other paths' events would show the path in between and could take the plugin
+past `max_paths` where the arrival order did not. A path whose attributes change many times during a
+long replay therefore holds one place of the hold's 256, and only more changing paths than that
+overflow it; a path that is withdrawn and advertised again holds one more place per withdrawal. A replay the hold overflowed is not published, and the
 next one waits 100 ms, doubling up to 5 s while replays keep ending that way, rather than starting
 at once under the same churn.
 

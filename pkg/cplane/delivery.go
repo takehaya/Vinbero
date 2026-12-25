@@ -163,6 +163,10 @@ type worker struct {
 	// same path replaced in the hold. It is not a drop: the plugin is
 	// handed the newer state of the path.
 	onSuperseded func(*v1.PluginEventBatch)
+	// replaceable, when set, reports whether a held live route may be
+	// replaced by a newer event of its path: only one that shows the path
+	// to the plugin may (holdLocked). Unset, any may.
+	replaceable func(*v1.PluginEventBatch) bool
 	// halted reports that the plugin was stopped for good (the restart
 	// limit, a death while taking over): the batches still queued are not
 	// handed to its instance, whose memory a trap left undefined, and are
@@ -275,10 +279,18 @@ func (w *worker) submitDelivery(next delivery) bool {
 // events arrived, and a path changing quickly during a long replay does not
 // fill the hold. It reports whether next is held, and the batch it replaced
 // if any. The caller holds w.mu.
+//
+// Only a held route that shows the path to the plugin is replaced. Moving
+// the newest event later leaves the path, between the two places, in the
+// state it had before the replaced one; after a route that showed it, that
+// is at most as many paths as the plugin was shown, so max_paths holds
+// wherever it held in arrival order. A withdrawal, or a route the input
+// policy matches to no context, keeps its place, and the newer event takes
+// one of its own.
 func (w *worker) holdLocked(next delivery) (held bool, replaced *v1.PluginEventBatch) {
 	key, keyed := heldPathKey(next)
 	if keyed {
-		if i, ok := w.heldPaths[key]; ok && eventSeq(next) > eventSeq(w.pending[i]) {
+		if i, ok := w.heldPaths[key]; ok && eventSeq(next) > eventSeq(w.pending[i]) && w.replaceableLocked(w.pending[i]) {
 			replaced = w.pending[i].batch
 			w.pending[i] = delivery{superseded: true}
 			// The replaced one will never be delivered.
@@ -304,6 +316,16 @@ func (w *worker) holdLocked(next delivery) (held bool, replaced *v1.PluginEventB
 	w.heldCount++
 	w.compactHoldLocked()
 	return true, nil
+}
+
+// replaceableLocked reports whether the held route d shows its path to the
+// plugin, so a newer event of the path may replace it. The caller holds
+// w.mu.
+func (w *worker) replaceableLocked(d delivery) bool {
+	if d.batch.Events[0].GetRoute().GetIsWithdraw() {
+		return false
+	}
+	return w.replaceable == nil || w.replaceable(d.batch)
 }
 
 // compactHoldLocked drops the superseded places once they are as many as

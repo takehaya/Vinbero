@@ -1739,6 +1739,9 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		p.worker.onSuperseded = func(batch *v1.PluginEventBatch) {
 			sources.superseded(batch.Events[0].GetSequence())
 		}
+		p.worker.replaceable = func(batch *v1.PluginEventBatch) bool {
+			return policy.shows(batch.Events[0].GetRoute())
+		}
 		p.worker.onUnhandled = func() { m.replacedUnhandled(p) }
 		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
 		sources.wake = p.input.sweeper.wake
