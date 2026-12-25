@@ -89,9 +89,10 @@ type mainRouteWatch struct {
 // A non-nil table keeps the copy of a family while a next hop of it is held
 // (MainTable.Hold), current from the route events of the family and by
 // listing it again when its events were missed, when a link a route of the
-// copy goes over changes (followLinks), and when an IPv4 address of such a
-// link, or the preferred source of an IPv4 route of the copy, is deleted
-// (followAddrs), until stop. The changes it makes are in Changed. Its
+// copy goes over changes (followLinks), when an IPv4 address of such a link,
+// or the preferred source of an IPv4 route of the copy, is deleted, and when
+// an IPv4 address is added to a link that a dead next hop of the copy goes
+// over (followAddrs), until stop. The changes it makes are in Changed. Its
 // subscriptions and listings are retried on their own: one
 // that fails leaves the other family and the changes above as they are.
 func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, handle func(MainRouteChanges) error) (stop func(), err error) {

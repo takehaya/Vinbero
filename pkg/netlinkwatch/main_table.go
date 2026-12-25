@@ -36,10 +36,11 @@ import (
 // WatchMainRoutes keeps each copy current from the route events of its
 // family, which it decodes itself (decodeMainMsg), and lists the family again
 // when events may have been missed, when a link that some route of the copy
-// goes over is deleted or set up or down, and when an IPv4 address of such a
-// link, or the preferred source of an IPv4 route of the copy, is deleted: the
-// kernel then removes or revives routes without an event (followLinks,
-// followAddrs).
+// goes over is deleted or set up or down, when such a link loses its last
+// IPv4 address or the preferred source of an IPv4 route of the copy is
+// deleted, and when an IPv4 address is added to a link that a dead next hop
+// of the copy goes over: the kernel then removes or revives routes without
+// an event (followLinks, followAddrs).
 type MainTable struct {
 	mu   sync.RWMutex
 	fams [2]familyCopy // IPv4, IPv6 (familyIndex)
@@ -47,6 +48,10 @@ type MainTable struct {
 	// keepFor is how long a family's copy is kept after its last next hop is
 	// released.
 	keepFor time.Duration
+	// downFor is how long WatchMainRoutes remembers a link set down or
+	// deleted, or one an IPv4 address of was deleted: a route over it that
+	// the copy takes in meanwhile has the table listed again.
+	downFor time.Duration
 
 	hmu sync.Mutex
 	// held counts the next hops held, by family.
@@ -127,7 +132,7 @@ type mainHop struct {
 }
 
 // NewMainTable returns an empty table, which holds no family.
-func NewMainTable() *MainTable { return &MainTable{keepFor: keepCopyFor} }
+func NewMainTable() *MainTable { return &MainTable{keepFor: keepCopyFor, downFor: downFor} }
 
 func newMainState() mainState {
 	return mainState{
@@ -269,6 +274,11 @@ func (r *mainRoute) via(addr netip.Addr) []fib.NextHop {
 	return out
 }
 
+// over reports whether a next hop of r goes over ifindex.
+func (r *mainRoute) over(ifindex int) bool {
+	return slices.ContainsFunc(r.hops, func(h mainHop) bool { return int(h.ifindex) == ifindex })
+}
+
 // hasLink reports whether a route of the copy of family fam has a next hop
 // over ifindex; with live, one that is not dead.
 func (t *MainTable) hasLink(fam, ifindex int, live bool) bool {
@@ -280,22 +290,47 @@ func (t *MainTable) hasLink(fam, ifindex int, live bool) bool {
 	return t.fams[fam].links[ifindex] > 0
 }
 
-// mayHoldIPv4 reports whether the IPv4 copy may hold a route over ifindex or
-// with the preferred source src: one of the copy, or a route of the copy
-// that an event logged while it is listed adds, or any route while it is not
-// filled yet, as its first listing may have passed one.
-func (t *MainTable) mayHoldIPv4(ifindex int, src netip.Addr) bool {
+// mayHoldIPv4 reports whether the IPv4 copy may hold a route over ifindex
+// (over) or with the preferred source src (from): one of the copy, or a route
+// of the copy that an event logged while it is listed adds, or any route
+// while it is not filled yet, as its first listing may have passed one.
+func (t *MainTable) mayHoldIPv4(ifindex int, src netip.Addr) (over, from bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	c := &t.fams[0]
-	if !c.filled || c.links[ifindex] > 0 || c.srcs[src] > 0 {
-		return true
+	if !c.filled {
+		return true, true
 	}
-	return slices.ContainsFunc(c.log, func(u mainUpdate) bool {
+	over, from = c.links[ifindex] > 0, c.srcs[src] > 0
+	for _, u := range c.log {
+		if over && from {
+			break
+		}
 		_, r, ok := copiedRoute(&u.msg)
-		return ok && u.typ == unix.RTM_NEWROUTE && (r.prefsrc == src ||
-			slices.ContainsFunc(r.hops, func(h mainHop) bool { return int(h.ifindex) == ifindex }))
-	})
+		if !ok || u.typ != unix.RTM_NEWROUTE {
+			continue
+		}
+		from = from || src.IsValid() && r.prefsrc == src
+		over = over || r.over(ifindex)
+	}
+	return over, from
+}
+
+// mayHoldDeadIPv4 reports whether the IPv4 copy may hold a dead next hop
+// over ifindex, which the kernel revives without an event when an IPv4
+// address is added to the link: one of the copy, or, while the copy is
+// listed, a route that may go over ifindex (mayHoldIPv4), which the listing
+// may have read before the address was added.
+func (t *MainTable) mayHoldDeadIPv4(ifindex int) bool {
+	t.mu.RLock()
+	c := &t.fams[0]
+	dead, listed := c.links[ifindex] > c.live[ifindex], c.log != nil
+	t.mu.RUnlock()
+	if dead || !listed {
+		return dead
+	}
+	over, _ := t.mayHoldIPv4(ifindex, netip.Addr{})
+	return over
 }
 
 // resolvable reports whether Resolve looks addr up at all. An IPv4-mapped

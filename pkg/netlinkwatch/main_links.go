@@ -28,8 +28,14 @@ import (
 // only lost its carrier keeps its routes, and is not recorded so.
 //
 // The kernel also removes without an event the IPv4 routes through a link
-// that loses its last IPv4 address, and, before Linux 6.9 or so, the IPv4
-// routes whose preferred source was a deleted address, over any link. followAddrs has the IPv4 copy
+// that loses its last IPv4 address, and marks dead the next hops over it of
+// a multipath route; it revives those, again without an event, when an IPv4
+// address is added to the link, which has the IPv4 copy listed again when it
+// has a dead next hop over the link, or, while it is listed, a route that
+// may go over it, which the listing may have read before. Before Linux 6.9
+// or so it also removes the IPv4 routes whose preferred source was a deleted
+// address, over any link. IPv6 routes stay when the addresses of a link are
+// deleted, even all of them. followAddrs has the IPv4 copy
 // listed again, as a link change does, when an IPv4 address is deleted from a
 // link that a route of the copy goes over, or is the preferred source of a
 // route of the copy, counting those of the events that arrive while it is
@@ -131,6 +137,9 @@ func (w *mainRouteWatch) readAddrs(ctx context.Context, updates <-chan netlink.A
 			if !ok {
 				return
 			}
+			if w.addrAdded(u) {
+				w.requestListing(0, true)
+			}
 			if w.addrDeleted(u) {
 				w.markAddrDeleted(u.LinkIndex)
 			}
@@ -146,7 +155,19 @@ func (w *mainRouteWatch) readAddrs(ctx context.Context, updates <-chan netlink.A
 // address of a link they go over, or their preferred source
 // (MainTable.mayHoldIPv4).
 func (w *mainRouteWatch) removesRoutes(u netlink.AddrUpdate) bool {
-	return w.addrDeleted(u) && w.table.mayHoldIPv4(u.LinkIndex, netip.AddrFrom4([4]byte(u.LinkAddress.IP)))
+	if !w.addrDeleted(u) {
+		return false
+	}
+	over, from := w.table.mayHoldIPv4(u.LinkIndex, netip.AddrFrom4([4]byte(u.LinkAddress.IP)))
+	return over || from
+}
+
+// addrAdded reports whether u adds an IPv4 address to a link that the copy
+// may hold a dead next hop over (MainTable.mayHoldDeadIPv4), which the kernel
+// revives without an event.
+func (w *mainRouteWatch) addrAdded(u netlink.AddrUpdate) bool {
+	addr, ok := netip.AddrFromSlice(u.LinkAddress.IP)
+	return u.NewAddr && ok && addr.Is4() && w.table.mayHoldDeadIPv4(u.LinkIndex)
 }
 
 // addrDeleted reports whether u deletes an IPv4 address; an IPv6 address

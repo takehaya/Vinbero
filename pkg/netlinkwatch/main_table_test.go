@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1058,6 +1059,73 @@ func TestMainTableFollowsAddressDeletion(t *testing.T) {
 			t.Fatalf("after the address is deleted, Resolve(%s) = %+v, want %+v", nh, got, want)
 		})
 	}
+}
+
+// Against the kernel: the deletion of the last IPv4 address of a link has
+// the copy take the dead hop
+// of a multipath route over it, and an address added again, more than
+// downFor and the second listing later, has it take the hop the kernel
+// revives without an event.
+// The IPv6 routes over the link stay as they are when all its IPv6
+// addresses are deleted and one is added again.
+func TestMainTableFollowsAddressAddedAgain(t *testing.T) {
+	inTestNetns(t)
+	for _, l := range []struct{ name, v4, v6 string }{{"mt0", "10.0.0.1/24", "2001:db8::1/64"}, {"mt1", "10.0.1.1/24", "2001:db8:1::1/64"}} {
+		ip(t, "link", "add", l.name, "type", "dummy")
+		ip(t, "link", "set", l.name, "up")
+		ip(t, "addr", "add", l.v4, "dev", l.name)
+		ip(t, "-6", "addr", "add", l.v6, "dev", l.name, "nodad")
+	}
+	ip(t, "route", "add", "192.0.2.0/24", "proto", "static", "nexthop", "via", "10.0.0.2", "dev", "mt0", "nexthop", "via", "10.0.1.2", "dev", "mt1")
+	ip(t, "-6", "route", "add", "2001:db8:99::/64", "proto", "static", "nexthop", "via", "2001:db8::2", "dev", "mt0", "nexthop", "via", "2001:db8:1::2", "dev", "mt1")
+	mt0, err := netlink.LinkByName("mt0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt1, err := netlink.LinkByName("mt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := NewMainTable()
+	table.downFor = 300 * time.Millisecond
+	stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), table, func(MainRouteChanges) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	nh4, nh6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8:99::1")
+	table.Hold(nh4)
+	table.Hold(nh6)
+	waitFilled(t, table, 0, 1)
+	both4 := nextHops("10.0.0.2", mt0.Attrs().Index, "10.0.1.2", mt1.Attrs().Index)
+	both6 := nextHops("2001:db8::2", mt0.Attrs().Index, "2001:db8:1::2", mt1.Attrs().Index)
+	resolves := func(nh netip.Addr, want []fib.NextHop, what string) {
+		t.Helper()
+		var got []fib.NextHop
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if got = table.Resolve(nh); slices.Equal(got, want) {
+				return
+			}
+		}
+		out, _ := exec.Command("ip", "route", "show", "table", "main").CombinedOutput()
+		t.Fatalf("%s: Resolve(%s) = %+v, want %+v; kernel:\n%s", what, nh, got, want, out)
+	}
+	resolves(nh4, both4, "at the start")
+	resolves(nh6, both6, "at the start")
+	time.Sleep(1500 * time.Millisecond) // the listings of the links set up are done
+	ip(t, "addr", "del", "10.0.0.1/24", "dev", "mt0")
+	resolves(nh4, nextHops("10.0.1.2", mt1.Attrs().Index), "after the last address is deleted")
+	time.Sleep(defaultSettleDelay + 3*table.downFor) // after the second listing, and downFor
+	ip(t, "addr", "add", "10.0.0.1/24", "dev", "mt0")
+	resolves(nh4, both4, "after the address is added again")
+
+	ip(t, "-6", "addr", "flush", "dev", "mt0")
+	if out, err := exec.Command("ip", "-6", "route", "show", "2001:db8:99::/64").CombinedOutput(); err != nil || strings.Contains(string(out), "dead") {
+		t.Fatalf("the kernel marked an IPv6 next hop dead when the addresses of its link were deleted (%v):\n%s", err, out)
+	}
+	ip(t, "-6", "addr", "add", "2001:db8::1/64", "dev", "mt0", "nodad")
+	time.Sleep(300 * time.Millisecond)
+	resolves(nh6, both6, "after the IPv6 addresses are deleted and one is added again")
 }
 
 // Against the kernel: a nexthop object replaced in place leaves the copy what

@@ -18,8 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// downFor is how long a link set down or deleted is remembered: a route over
-// it that the copy takes in meanwhile has the table listed again.
+// downFor is the default MainTable.downFor.
 const downFor = 10 * time.Second
 
 // familyWatch follows the copy of one family of a MainTable. It is used by
@@ -224,7 +223,7 @@ type linkDown struct {
 func (w *mainRouteWatch) markLink(ifindex int, down bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	maps.DeleteFunc(w.down, func(_ int, d linkDown) bool { return time.Since(d.at) >= downFor })
+	maps.DeleteFunc(w.down, func(_ int, d linkDown) bool { return time.Since(d.at) >= w.table.downFor })
 	if down {
 		w.down[ifindex] = linkDown{at: time.Now(), down: true}
 	} else if d, ok := w.down[ifindex]; ok {
@@ -239,7 +238,7 @@ func (w *mainRouteWatch) markLink(ifindex int, down bool) {
 func (w *mainRouteWatch) markAddrDeleted(ifindex int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	maps.DeleteFunc(w.addrGone, func(_ int, at time.Time) bool { return time.Since(at) >= downFor })
+	maps.DeleteFunc(w.addrGone, func(_ int, at time.Time) bool { return time.Since(at) >= w.table.downFor })
 	w.addrGone[ifindex] = time.Now()
 }
 
@@ -254,10 +253,10 @@ func (w *mainRouteWatch) overDownLink(fam int, hops []mainHop) bool {
 		if h.dead {
 			continue
 		}
-		if d, ok := w.down[int(h.ifindex)]; ok && time.Since(d.at) < downFor {
+		if d, ok := w.down[int(h.ifindex)]; ok && time.Since(d.at) < w.table.downFor {
 			return true
 		}
-		if at, ok := w.addrGone[int(h.ifindex)]; ok && fam == 0 && time.Since(at) < downFor {
+		if at, ok := w.addrGone[int(h.ifindex)]; ok && fam == 0 && time.Since(at) < w.table.downFor {
 			return true
 		}
 	}
@@ -271,7 +270,7 @@ func (w *mainRouteWatch) downLinks() []int {
 	defer w.mu.Unlock()
 	var out []int
 	for i, d := range w.down {
-		if time.Since(d.at) >= downFor {
+		if time.Since(d.at) >= w.table.downFor {
 			delete(w.down, i)
 			continue
 		}
