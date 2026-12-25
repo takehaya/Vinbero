@@ -244,6 +244,8 @@ SR Policy は path の定義で、{color, endpoint} で識別します (RFC 9256
 
 candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と Tunnel Encapsulation 属性で表します (RFC 9830, SAFI 73)。distinguisher は同じ {color, endpoint} に対する複数の出し手を区別します。
 
+BGP で受けた candidate は複数の Segment List を持てます。Vinbero が使う Segment List は、すべての segment が Type B (SRv6 SID) で、その SID が IPv6 アドレスであるものだけです。ほかの segment を 1 つでも含む list は、list ごと invalid にします (RFC 9256 §5.1)。残りの segment だけに縮めて使うことはしません。`<P1, adjacency, PE>` を `<P1, PE>` として入れると、traffic が送り手の求めた経路を外れるからです。Type A の segment は SR-MPLS の label です。Type C〜K は node、adjacency、prefix を名指すもので、SID に直すには Vinbero の持たない topology database が要ります。weight が 0 の list と、segment を持たない list も invalid です。candidate は残りの list で続き、有効な list が 1 つも残らない candidate は選ばれず、preference が次の candidate が選ばれます。GoBGP は Type C〜K の segment を decode しません。それを含む Tunnel Encapsulation 属性を捨て (RFC 7606 の attribute discard)、session は保ちます。このため、そうした candidate は list を 1 つも持たずに届き、ほかの list が有効でも選ばれません。`SrPolicyList` は使わない list を理由とともに `invalid_segment_lists` に示し (`vinbero sr-policy list` では `INVALID_LISTS` 列)、vinberod は変わるたびに 1 度 log に出します。SID の検証を求める segment の V-flag には従いません。Type B だけの list はこれまでどおり使います。
+
 ### active の選び方
 
 同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate と、別の headend に宛てた candidate は選びません ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。
@@ -611,7 +613,7 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
 - RFC 9830 — Advertising SR Policies in BGP (SAFI 73 NLRI、Tunnel Encap、Segment Type B)
 - RFC 9012 — Tunnel Encapsulation 属性 (§4.3 Color Extended Community)
 - RFC 8986 — SRv6 Network Programming (End / End.DT4 / End.DT6 / End.DT2U / End.DT2M / H.Encaps)
-- RFC 9831 — SR Policy の segment type 拡張 (Type C〜K、現状は範囲外)
+- RFC 9831 — SR Policy の segment type 拡張 (Type C〜K。含む list は使いません)
 - RFC 7432 — BGP MPLS-Based Ethernet VPN (EVPN の route type RT2/RT3/RT4)
 - RFC 8584 — EVPN の default DF election (ordinal modulo。Vinbero の election はこれと異なります。上の multi-homing を参照)
 - RFC 9433 — SRv6 Mobile User Plane (End.M.GTP4.E / End.DT4 / Args.Mob.Session ほかの GTP behavior、§6.6 の IPv4 source address embed)

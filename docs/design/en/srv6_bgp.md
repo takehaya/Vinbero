@@ -244,6 +244,8 @@ One SR Policy groups several candidate paths and selects one of them as active. 
 
 When carried over BGP, a candidate is expressed by the NLRI {distinguisher, color, endpoint} and the Tunnel Encapsulation attribute (RFC 9830, SAFI 73). The distinguisher tells apart several originators for the same {color, endpoint}.
 
+A candidate received over BGP may carry several Segment Lists. Vinbero uses a Segment List only when every segment in it is of Type B, an SRv6 SID, and that SID is an IPv6 address. A list with any other segment is invalid as a whole (RFC 9256 §5.1). It is never shortened to the segments that remain, because `<P1, adjacency, PE>` installed as `<P1, PE>` would take traffic off the path the sender asked for. A Type A segment is an SR-MPLS label. Types C to K name a node, an adjacency or a prefix, and turning one into a SID needs a topology database that Vinbero does not have. A list with weight 0, or with no segment, is invalid too. The candidate goes on with its other lists, and a candidate left with no valid list is not selected, so the next candidate by preference is. GoBGP does not decode segments of Types C to K. It discards the Tunnel Encapsulation attribute that carries one (the attribute discard of RFC 7606) and keeps the session, so such a candidate arrives with no lists at all and is not selected, even when its other lists are valid. `SrPolicyList` gives each refused list with the reason in `invalid_segment_lists` (the `INVALID_LISTS` column of `vinbero sr-policy list`), and vinberod logs them once each time they change. The V-flag of a segment, which asks for the SID to be verified, is not acted on. A list of Type B segments only is used as before.
+
 ### Selecting the active path
 
 When the same {color, endpoint} has several candidates, one is selected as active by highest preference first, then strongest origin, then lowest originator, and finally highest distinguisher (RFC 9256 §2.9). A candidate whose segment list is empty, or too long to fit in forwarding, is not selected, and neither is one meant for another headend ([Intended headends](#intended-headends-route-targets-and-no_advertise)).
@@ -611,7 +613,7 @@ This document is the home for SRv6 over BGP, so services added later go here too
 - RFC 9830: Advertising SR Policies in BGP (SAFI 73 NLRI, Tunnel Encap, Segment Type B)
 - RFC 9012: Tunnel Encapsulation attribute (§4.3 Color Extended Community)
 - RFC 8986: SRv6 Network Programming (End / End.DT4 / End.DT6 / End.DT2U / End.DT2M / H.Encaps)
-- RFC 9831: SR Policy segment type extensions (Types C to K, currently out of scope)
+- RFC 9831: SR Policy segment type extensions (Types C to K; a list with one is not used)
 - RFC 7432: BGP MPLS-Based Ethernet VPN (EVPN route types RT2/RT3/RT4)
 - RFC 8584: EVPN default DF election (ordinal modulo; Vinbero's election differs, see multi-homing above)
 - RFC 9433: SRv6 Mobile User Plane (End.M.GTP4.E / End.DT4 / Args.Mob.Session and the other GTP behaviors, §6.6 IPv4 source address embedding)
