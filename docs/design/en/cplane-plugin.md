@@ -2200,8 +2200,10 @@ The example is in `sdk/examples/cplane-custom-behavior`. It builds its headend f
 does not use reflection, and its compatibility with the generated protobuf types the daemon uses is
 tested.
 The registration is read with `guest.Grants()`, and the configuration is decoded as JSON with `jsonconfig`.
-`jsonconfig` requires `schema_version` and, at every level, refuses unknown keys, keys whose case
-does not match the json name, duplicate keys in the same object, `null`, and multiple JSON values.
+`jsonconfig` requires `schema_version` and, at every level (inside arrays and map values too),
+refuses unknown keys, keys whose case does not match the json name, duplicate keys in the same
+object, `null`, and multiple JSON values. It also refuses more elements than a fixed-length Go array
+holds.
 It uses `encoding/json`, so it is a package separate from the base SDK.
 
 A harness for trying a plugin without a daemon is in `sdk/go/cplaneharness`.

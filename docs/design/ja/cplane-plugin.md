@@ -2151,7 +2151,7 @@ headend を組み立て、input policy が無いときは適用失敗後に tick
 登録内容は `guest.Grants()` で読み、設定は `jsonconfig` で JSON として decode します。
 `jsonconfig` は `schema_version` を必須とし、未知の key、大文字小文字が json 名と
 一致しない key、同じ object 内で重複した key、`null`、複数の JSON 値を、どの階層でも
-拒否します。`encoding/json` を使うので base SDK とは別 package にしています。
+(配列の中と map の値の中でも) 拒否します。固定長の Go の配列より多い要素も拒否します。`encoding/json` を使うので base SDK とは別 package にしています。
 
 daemon 無しで試すための harness が `sdk/go/cplaneharness` にあります。
 daemon と同じ runtime を回し、capability 面だけ記録用に差し替えます。
