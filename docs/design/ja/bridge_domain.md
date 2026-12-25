@@ -168,7 +168,7 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 ### 学習の保護
 
-ローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。
+XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
 
 ### bridge の local エントリーと ageing
 
@@ -178,6 +178,8 @@ tc モードの BD では、kernel の bridge の FDB を `fdb_map` に写し、
 - bridge が持っている MAC の寿命は kernel が決めます。`settings.fdb_aging_seconds` の ageing は、bridge が持っている local MAC を消しません。`ageing_time` で消えたときの通知で withdraw します。static エントリーも bridge が消すまで残ります
 - XDP が直近 30 秒以内に見ている MAC は、bridge が ageing で消しても `fdb_map` にも RT2 にも残します。ホストが remote とだけ通信していると bridge からは見えないためです。XDP からも見えなくなると ageing で消えます
 - それより長く静かだった MAC は bridge の ageing で RT2 を取り下げます。XDP がまた学習すると、ageing の周期ごとに RT2 に戻します
+
+どちらのモードの BD でも、RT2 を広告した MAC が `fdb_map` の local エントリーでなくなったときは、次の周期（`fdb_aging_seconds: 0` なら 30 秒ごと、そうでなければ `fdb_aging_seconds` ごと）に RT2 を取り下げます。ホストが別の PE に移り、core から届いたフレームで data plane がその MAC を remote として学習し直したときや、受信した RT2 がその MAC を書き換えたときです。どちらも通知を出さず、local の ageing は remote のエントリーを見ないためです。ageing で消えた remote のエントリーも、その MAC の RT2 が残っていれば取り下げます。
 
 ## 設定例
 

@@ -168,7 +168,7 @@ The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to P
 
 ### Protecting what was learned
 
-Local learning does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3").
+Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
 
 ### Local entries of the bridge and ageing
 
@@ -178,6 +178,8 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
 - The kernel decides how long the MACs held by the bridge live. Ageing by `settings.fdb_aging_seconds` does not remove local MACs that the bridge holds. When a MAC is removed by `ageing_time`, the notification triggers a withdraw. Static entries also stay until the bridge removes them
 - A MAC that XDP has seen within the last 30 seconds stays in `fdb_map` and in RT2 even if the bridge ages it out, because a host that talks only to remote hosts is invisible to the bridge. Once XDP stops seeing it too, it is removed by ageing
 - For a MAC that has been quiet for longer than that, bridge ageing withdraws the RT2. When XDP learns it again, it goes back into RT2 at the next ageing cycle
+
+In a BD of either mode, when a MAC whose RT2 this PE advertises is no longer a local entry of `fdb_map`, the RT2 is withdrawn at the next cycle (every 30 seconds with `fdb_aging_seconds: 0`, otherwise every `fdb_aging_seconds`). That happens when the host moves to another PE and the data plane learns the MAC again as remote from a frame that came through the core, or when a received RT2 writes over the MAC. Neither sends a notification, and local ageing does not look at remote entries. A remote entry removed by ageing also withdraws an RT2 still advertised for its MAC.
 
 ## Configuration examples
 

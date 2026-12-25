@@ -90,17 +90,17 @@ sed -e "/- ${TOPO_NS_PREFIX}rt1h1/d" \
 print_info "Starting PE1 (router1)..."
 start_vinbero "$ns_router1" "$(bum_mode_config /tmp/vinbero_p2mp_pe1_base.yaml /tmp/vinbero_p2mp_pe1_bum.yaml)" "/tmp/vinbero_p2mp_pe1.log"
 VINBERO_PID_PE1=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 
 print_info "Starting PE2 (router3)..."
 start_vinbero "$ns_router3" "$(bum_mode_config "${SCRIPT_DIR}/vinbero_pe2.yaml" /tmp/vinbero_p2mp_pe2_bum.yaml)" "/tmp/vinbero_p2mp_pe2.log"
 VINBERO_PID_PE2=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8083" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8083"
 
 print_info "Starting PE3 (router4)..."
 start_vinbero "$ns_router4" "$(bum_mode_config "${SCRIPT_DIR}/vinbero_pe3.yaml" /tmp/vinbero_p2mp_pe3_bum.yaml)" "/tmp/vinbero_p2mp_pe3.log"
 VINBERO_PID_PE3=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router4" "127.0.0.1:8084" 10
+wait_vinbero_ready "$ns_router4" "127.0.0.1:8084"
 
 BUM_EFFECTIVE=$(bum_effective_mode /tmp/vinbero_p2mp_pe1.log)
 print_info "BUM replication runs in mode ${BUM_EFFECTIVE}"
@@ -382,7 +382,7 @@ rm -f "$PE1_PIN_DIR/headend_l2_map"
 start_vinbero "$ns_router1" "$(bum_mode_config /tmp/vinbero_p2mp_pe1_base.yaml /tmp/vinbero_p2mp_pe1_bum.yaml)" \
     /tmp/vinbero_p2mp_pe1_restart.log
 VINBERO_PID_PE1=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 15
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 if vbctl_pe1 --json hl2 list | grep -q '"vlan_id": 100'; then
     print_success "PE1 restored its L2 headend circuit"
     TESTS_PASSED=$((TESTS_PASSED + 1))

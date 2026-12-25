@@ -3,6 +3,7 @@ package netlinkwatch
 import (
 	"errors"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -22,7 +23,7 @@ type fakeFdbMapOps struct {
 	gone      map[string]bool               // MACs LocalFdbSeen reports as no longer in fdb_map
 }
 
-func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32) (bool, error) {
+func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
 	if f.createErr != nil {
 		return false, f.createErr
 	}
@@ -246,10 +247,12 @@ func TestDumpBridgeSkipsAdvertiseWhenSyncFails(t *testing.T) {
 	}
 }
 
-// The aging pass withdraws RT2 for each aged locally-learned MAC (so an
-// aging-removed entry does not stay advertised with no data-plane entry), but
-// not for EVPN-received (remote) entries, which were never advertised.
-func TestAgeAndWithdrawWithdrawsLocalNotRemote(t *testing.T) {
+// ageAndWithdraw reports every aged entry to the sink as removed, a remote
+// one too: a MAC this PE advertised turns remote without an event when the
+// data plane learns it from a frame that came through the core (the host
+// moved to another PE), and its RT2 must not stay advertised once the entry
+// ages. The sink withdraws only what it advertised.
+func TestAgeAndWithdrawReportsLocalAndRemote(t *testing.T) {
 	local := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
 	remote := net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}
 	sink := &fakeMACSink{}
@@ -259,12 +262,46 @@ func TestAgeAndWithdrawWithdrawsLocalNotRemote(t *testing.T) {
 		{BDID: 100, MAC: remote, IsRemote: true},
 	}
 	w.ageAndWithdraw(1e9)
-	if len(sink.events) != 1 {
-		t.Fatalf("only the local aged MAC should be withdrawn, got %+v", sink.events)
+	want := []macEvent{{bdID: 100, mac: local.String()}, {bdID: 100, mac: remote.String()}}
+	if !slices.Equal(sink.events, want) {
+		t.Errorf("withdraw events = %+v, want %+v", sink.events, want)
 	}
-	ev := sink.events[0]
-	if ev.bdID != 100 || ev.mac != local.String() || ev.added {
-		t.Errorf("withdraw event = %+v, want bd 100 delete of %s", ev, local)
+}
+
+// reconcilingSink is a MACSink that counts the reconciliation passes it is
+// asked to withdraw gone MACs in.
+type reconcilingSink struct {
+	fakeMACSink
+	passes int
+}
+
+func (r *reconcilingSink) WithdrawGoneMACs() { r.passes++ }
+
+// Each reconciliation pass, of the local ageing and of fdb_aging_seconds,
+// asks a sink that can to withdraw what it advertised for MACs that are no
+// longer local entries, even when the list of local entries fails: the data
+// plane turns a local entry remote without an event.
+func TestReconcileAsksSinksToWithdrawGoneMACs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		listErr error
+		pass    func(w *FDBWatcher)
+	}{
+		{"local ageing", nil, func(w *FDBWatcher) { w.ageLocal(1e9) }},
+		{"fdb_aging_seconds", nil, func(w *FDBWatcher) { w.ageAndWithdraw(1e9) }},
+		{"list fails", errors.New("boom"), func(w *FDBWatcher) { w.ageLocal(1e9) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &reconcilingSink{}
+			w, ops := newSinkTestWatcher(sink)
+			if tc.listErr != nil {
+				w.mapOps = &listErrOps{fakeFdbMapOps: ops, err: tc.listErr}
+			}
+			tc.pass(w)
+			if sink.passes != 1 {
+				t.Errorf("WithdrawGoneMACs ran %d times, want 1", sink.passes)
+			}
+		})
 	}
 }
 

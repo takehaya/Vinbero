@@ -42,7 +42,7 @@ echo ""
 print_info "Starting Vinbero on $ns_router2..."
 start_vinbero "$ns_router2" "${VINBERO_CONFIG}" "/tmp/vinbero_end_ut_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router2" "127.0.0.1:8093" 10
+wait_vinbero_ready "$ns_router2" "127.0.0.1:8093"
 
 print_info "Registering the uT SID (locator-prefix entry, /48, vrf100)..."
 ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8093 \

@@ -42,12 +42,12 @@ echo ""
 print_info "Starting Vinbero on $ns_router1..."
 start_vinbero "$ns_router1" "${SCRIPT_DIR}/vinbero_router1.yaml" "/tmp/vinbero_gtp6_r1.log"
 PIDS="$VINBERO_LAST_PID $PIDS"
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 
 print_info "Starting Vinbero on $ns_router3..."
 start_vinbero "$ns_router3" "${SCRIPT_DIR}/vinbero_router3.yaml" "/tmp/vinbero_gtp6_r3.log"
 PIDS="$VINBERO_LAST_PID $PIDS"
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8083" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8083"
 
 # Phase 2: Register entries.
 # router1 H.M.GTP6.D: intercept a raw GTP-U/IPv6 tunnel to 2001:db8:caf::/64 and

@@ -112,7 +112,7 @@ echo "=========================================="
 print_info "Starting Vinbero on $ns_router1..."
 start_vinbero "$ns_router1" "${VINBERO_CONFIG}" "/tmp/vinbero_ecmp_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 
 # Resolve NDP towards both next hops first: bpf_fib_lookup returns NO_NEIGH
 # for unresolved neighbors and the headend would drop the first flows.

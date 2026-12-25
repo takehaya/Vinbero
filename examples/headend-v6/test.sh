@@ -61,7 +61,7 @@ echo "=========================================="
 print_info "Starting Vinbero on $ns_router1..."
 start_vinbero "$ns_router1" "${VINBERO_CONFIG}" "/tmp/vinbero_headend_v6_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 
 print_info "Registering HeadendV6 entry..."
 ip netns exec "$ns_router1" ${VINBERO_BIN} -s http://127.0.0.1:8082 hv6 create \

@@ -46,12 +46,12 @@ echo "=========================================="
 print_info "Starting Vinbero on $ns_router1..."
 start_vinbero "$ns_router1" "${SCRIPT_DIR}/vinbero_router1.yaml" "/tmp/vinbero_gtp4_r1.log"
 PIDS="$VINBERO_LAST_PID $PIDS"
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 
 print_info "Starting Vinbero on $ns_router3..."
 start_vinbero "$ns_router3" "${SCRIPT_DIR}/vinbero_router3.yaml" "/tmp/vinbero_gtp4_r3.log"
 PIDS="$VINBERO_LAST_PID $PIDS"
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8083" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8083"
 
 # Phase 2: Register entries
 # Note: End.M.GTP4.E uses /56 prefix because Args.Mob.Session (args_offset=7)
