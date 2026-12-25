@@ -456,6 +456,7 @@ func (e *Exporter) onClaimedRoute(st *vrfState, prefix netip.Prefix, added bool)
 		st.local[prefix] = struct{}{}
 	} else {
 		delete(st.local, prefix)
+		delete(st.refused, prefix)
 	}
 	path, ok, readErr := e.resolveClaimedLocked(st)
 	if !ok && !c.current.sid.IsValid() {
@@ -524,8 +525,8 @@ func (e *Exporter) advertiseClaimedLocked(st *vrfState, prefix netip.Prefix) (wi
 		return nil, false
 	}
 	if err := e.advertiser.Advertise(context.Background(), vr); err != nil {
-		e.logger.Error("advertise VRF-local prefix",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix), zap.Error(err))
+		logAdvertiseError(e.logger, st.refused, prefix, "advertise VRF-local prefix", err,
+			zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix))
 		if have {
 			return e.withdrawClaimedLocked(st, key), true
 		}
@@ -533,6 +534,7 @@ func (e *Exporter) advertiseClaimedLocked(st *vrfState, prefix netip.Prefix) (wi
 	}
 	e.deletePendingWithdrawLocked(key)
 	st.advertised[key] = struct{}{}
+	delete(st.refused, prefix)
 	c.sent[key] = c.current
 	e.logger.Info("auto-advertised VRF-local prefix",
 		zap.String("vrf", st.binding.VRFName), zap.String("prefix", vr.Prefix),

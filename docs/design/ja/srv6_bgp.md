@@ -187,7 +187,7 @@ binding の RT は family と方向ごとに持ちます。`vinbero vrf-bgp upda
 
 binding の `max_prefixes` は、その VRF から広報する経路の数の上限です。どの prefix が上限の内に入るかは、経路が届いた順で決まります。上限で出せなかった prefix は覚えていて、広報済みの経路が取り消されて枠が空くと、prefix の小さい順に広報します。main table の IPv6 prefix を IPv6 unicast で出す underlay の広報も、`bgp.global.underlay_max_prefixes` の上限を同じように扱います。
 
-広報や取り消しが失敗した prefix は、timer で再試行します。同じ経路を `vinbero bgp advertise-vpn` (underlay では `advertise-unicast`) や plugin などほかの出し手が広報している間は、BGP の経路が 1 つなので広報を断られます。その経路が取り消されると、再試行で広報します。間隔は 200 ms から始まり、失敗が続くたびに倍にして 10 秒までのばし、残りが無くなると 200 ms に戻ります。table から消えた prefix は再試行で広報しません。unbind や bind し直しのときに取り消せなかった経路も、取り消せるまで再試行します。underlay の prefix の広報と取り消しも同じように再試行します。
+広報や取り消しが失敗した prefix は、timer で再試行します。同じ経路を `vinbero bgp advertise-vpn` (underlay では `advertise-unicast`) や plugin などほかの出し手が広報している間は、BGP の経路が 1 つなので広報を断られます。その経路が取り消されると、再試行で広報します。断られたことは経路ごとに (1 つの prefix の VPN 経路と EVPN RT5 経路は別々に) 1 回だけ warning で log に出し、その後の再試行では debug level で出します。経路を広報できたとき、prefix が table から消えたとき、ほかの理由で広報に失敗したときは、次に断られたときにまた warning で出します。ほかの理由の失敗は、試すたびに error で出します。VPN、EVPN RT5、underlay の経路のどれも同じです。間隔は 200 ms から始まり、失敗が続くたびに倍にして 10 秒までのばし、残りが無くなると 200 ms に戻ります。table から消えた prefix は再試行で広報しません。unbind や bind し直しのときに取り消せなかった経路も、取り消せるまで再試行します。underlay の prefix の広報と取り消しも同じように再試行します。
 
 binding の `endpoint_behavior` は、auto-advertise が経路に付ける service SID の出所を決めます。0 (既定) は上のとおり、`default_locator` から割り当てた End.DT4 / End.DT6 の SID です。0x8000 から 0xFFFE の値は control plane plugin が claim する behavior の codepoint で、その VRF の経路を plugin の SID で広報します ([cplane-plugin.md](cplane-plugin.md#vrf-の-auto-advertise-を-plugin-の-sid-で出す))。それ以外の値は、config の読み込み、`vinbero vrf-bgp bind`、state file からの復元のどれでも拒否します。config には 10 進か `0x` 付きの整数で書きます。小数などの整数でない値も読み込みで拒否します。
 

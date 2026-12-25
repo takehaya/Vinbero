@@ -2,6 +2,7 @@ package export
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/netip"
 	"slices"
@@ -24,6 +25,10 @@ type prefixExport struct {
 	// finds the next one without walking the table. A claimed-behavior VRF
 	// does not keep it (claimed.go).
 	waiting map[netip.Prefix]struct{}
+	// refused are the prefixes of local whose route another producer
+	// advertises, so the refusal is logged once rather than at every retry
+	// (logAdvertiseError).
+	refused map[netip.Prefix]struct{}
 	// atLimit is set once the table crosses into the max_prefixes-capped
 	// state, so the cap-reached warning logs once per crossing instead of
 	// once per prefix held back. A withdraw that frees a place clears it.
@@ -35,7 +40,31 @@ func newPrefixExport() prefixExport {
 		local:      make(map[netip.Prefix]struct{}),
 		advertised: make(map[bgp.RouteKey]struct{}),
 		waiting:    make(map[netip.Prefix]struct{}),
+		refused:    make(map[netip.Prefix]struct{}),
 	}
+}
+
+// logAdvertiseError logs the failed advertisement of key. An advertisement
+// refused because another producer (an operator's RPC, a plugin) advertises
+// the same route is tried again at every retry and goes through once that
+// producer withdraws its route, so it is logged once, as a warning, and at
+// debug level while it stays refused. refused holds the keys so logged; the
+// caller deletes a key once it is advertised or no longer held. Any other
+// error is logged at error level each time and ends the mark, so a later
+// refusal is logged again.
+func logAdvertiseError[K comparable](logger *zap.Logger, refused map[K]struct{}, key K, msg string, err error, fields ...zap.Field) {
+	fields = append(fields, zap.Error(err))
+	if !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		delete(refused, key)
+		logger.Error(msg, fields...)
+		return
+	}
+	if _, logged := refused[key]; logged {
+		logger.Debug(msg, fields...)
+		return
+	}
+	refused[key] = struct{}{}
+	logger.Warn(msg+"; another producer advertises the same route, it is advertised once that one is withdrawn", fields...)
 }
 
 // exportRoute is the route of one local prefix: its key, the call that
@@ -80,6 +109,7 @@ func (e *Exporter) exportAddLocked(t exportTarget, p netip.Prefix) (failed bool)
 func (e *Exporter) exportRemoveLocked(t exportTarget, p netip.Prefix) (failed bool) {
 	delete(t.set.local, p)
 	delete(t.set.waiting, p)
+	delete(t.set.refused, p)
 	r, _ := t.route(p)
 	if _, ok := t.set.advertised[r.key]; !ok {
 		// Never advertised (held back by the cap, refused, or without an
@@ -211,8 +241,8 @@ func (e *Exporter) exportAdvertiseLocked(t exportTarget, p netip.Prefix) (failed
 		return false
 	}
 	if err := r.advertise(); err != nil {
-		e.logger.Error("advertise "+t.kind+" prefix",
-			append(slices.Clone(r.fields), zap.String("prefix", r.key.Prefix), zap.Error(err))...)
+		logAdvertiseError(e.logger, t.set.refused, p, "advertise "+t.kind+" prefix", err,
+			append(slices.Clone(r.fields), zap.String("prefix", r.key.Prefix))...)
 		return true
 	}
 	// A binding disabled before may have left the same route's withdrawal
@@ -220,6 +250,7 @@ func (e *Exporter) exportAdvertiseLocked(t exportTarget, p netip.Prefix) (failed
 	e.deletePendingWithdrawLocked(r.key)
 	t.set.advertised[r.key] = struct{}{}
 	delete(t.set.waiting, p)
+	delete(t.set.refused, p)
 	e.logger.Info("auto-advertised "+t.kind+" prefix",
 		append(slices.Clone(r.fields), zap.String("prefix", r.key.Prefix))...)
 	return false
@@ -264,6 +295,8 @@ func (e *Exporter) builtinAddLocked(st *vrfState, p netip.Prefix) (failed bool) 
 func (e *Exporter) builtinRemoveLocked(st *vrfState, p netip.Prefix) (failed bool) {
 	delete(st.local, p)
 	delete(st.waiting, p)
+	delete(st.refused, p)
+	delete(st.evpnRT5Refused, p)
 	if st.binding.EVPNRT5.Enabled && e.evpnRT5 != nil {
 		_, rt5Key := e.buildEVPNRT5Route(st, p)
 		if err := e.withdrawOneEVPNRT5Locked(st, rt5Key); err != nil {
@@ -357,15 +390,16 @@ func (e *Exporter) builtinAdvertiseVPNLocked(st *vrfState, p netip.Prefix) (fail
 		return false
 	}
 	if err := e.advertiser.Advertise(context.Background(), vr); err != nil {
-		e.logger.Error("advertise VRF-local prefix",
+		logAdvertiseError(e.logger, st.refused, p, "advertise VRF-local prefix", err,
 			zap.String("vrf", st.binding.VRFName), zap.String("sid", vr.SRv6SID),
-			zap.String("prefix", vr.Prefix), zap.Error(err))
+			zap.String("prefix", vr.Prefix))
 		return true
 	}
 	e.deletePendingWithdrawLocked(key)
 	st.advertised[key] = struct{}{}
 	st.incPrefixRef(vr.Prefix)
 	delete(st.waiting, p)
+	delete(st.refused, p)
 	e.logger.Info("auto-advertised VRF-local prefix",
 		zap.String("vrf", st.binding.VRFName), zap.String("sid", vr.SRv6SID),
 		zap.String("prefix", vr.Prefix))

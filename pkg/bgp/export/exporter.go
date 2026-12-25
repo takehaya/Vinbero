@@ -109,6 +109,8 @@ type vrfState struct {
 	dt46SID netip.Addr
 	prefixExport
 	evpnRT5Advertised map[bgp.EVPNIPPrefixKey]struct{}
+	// evpnRT5Refused is prefixExport.refused for the EVPN RT5 routes.
+	evpnRT5Refused map[netip.Prefix]struct{}
 	// prefixRefs counts active advertisements per normalized prefix across
 	// both L3VPN and EVPN RT5 so MaxPrefixes admission is O(1).
 	prefixRefs map[string]int
@@ -454,6 +456,7 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	st.v4SID, st.v6SID = v4SID, v6SID
 	if b.EVPNRT5.Enabled {
 		st.evpnRT5Advertised = make(map[bgp.EVPNIPPrefixKey]struct{})
+		st.evpnRT5Refused = make(map[netip.Prefix]struct{})
 		if b.EVPNRT5.UseDT46 {
 			dt46SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT46)
 			if err != nil {

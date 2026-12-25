@@ -953,23 +953,12 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 	return nil
 }
 
-// logPushErrorLocked logs the failed push of the RT2 key. A push refused
-// because another producer advertises the same route is logged once, until
-// the key is pushed or no longer local: it is pushed again at every pass,
-// and goes through once that producer withdraws its route. The caller holds
-// e.mu.
+// logPushErrorLocked logs the failed push of the RT2 key, through
+// logAdvertiseError: a push refused because another producer advertises the
+// same route is logged once, until the key is pushed or no longer local. The
+// caller holds e.mu.
 func (e *EVPNExporter) logPushErrorLocked(st *bdState, key bgp.EVPNMACKey, msg string, err error, fields ...zap.Field) {
-	fields = append(fields, zap.Error(err))
-	if !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
-		e.logger.Error(msg, fields...)
-		return
-	}
-	if _, logged := st.refused[key]; logged {
-		e.logger.Debug(msg, fields...)
-		return
-	}
-	st.refused[key] = struct{}{}
-	e.logger.Warn(msg+"; another producer advertises the same route, it is advertised once that one is withdrawn", fields...)
+	logAdvertiseError(e.logger, st.refused, key, msg, err, fields...)
 }
 
 // withdrawMACLocked withdraws an advertised RT2. One whose withdraw fails
