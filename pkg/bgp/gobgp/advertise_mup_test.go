@@ -313,3 +313,35 @@ func TestEncodeMUPRefusesUnusableSID(t *testing.T) {
 	_, err := encodeMUPDSDPath(route)
 	checkValidateError(t, "encodeMUPDSDPath with a zoned SID", err, "")
 }
+
+// A DSD signals the End.DT* behavior its route names (that of the SID
+// function executing the SID), and End.DT4 / End.DT6 by its address family
+// when it names none.
+func TestEncodeMUPDSD_EndpointBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		address  string
+		behavior uint16
+		want     uint16
+	}{
+		{"End.DT46 named", "192.0.2.1", bgp.BehaviorEndDT46, uint16(gobgppkt.END_DT46)},
+		{"End.DT4 named for an IPv6 address", "2001:db8::1", bgp.BehaviorEndDT4, uint16(gobgppkt.END_DT4)},
+		{"IPv4 address, none named", "192.0.2.1", 0, uint16(gobgppkt.END_DT4)},
+		{"IPv6 address, none named", "2001:db8::1", 0, uint16(gobgppkt.END_DT6)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeDSD, RD: "65000:1", Address: tc.address,
+				SRv6SID: "fd00:d:0:1::", NextHop: "fd00:1::1", EndpointBehavior: tc.behavior,
+			}
+			p, err := encodeMUPDSDPath(in)
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			got := decodeMUPRoute(p)
+			if got == nil || got.EndpointBehavior != tc.want {
+				t.Fatalf("decoded = %+v, want endpoint behavior %#x", got, tc.want)
+			}
+		})
+	}
+}

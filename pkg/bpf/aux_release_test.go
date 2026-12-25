@@ -79,7 +79,8 @@ func TestInPlaceChange_KeepsTheOldIndexForTheGracePeriod(t *testing.T) {
 // with the index and the SID, also when each try fails with another error,
 // and is tried again until it succeeds. A lost one would leave a grant that
 // makes VrfDelete refuse until the next start. That holds for the old index
-// of an in-place change and for the index of a held SID alike.
+// of an in-place change, for the index of a held SID and for the index an
+// upsert replaced alike.
 func TestAuxRelease_RetriesAFailedRelease(t *testing.T) {
 	const prefix = "fd00:1:a14::2/128"
 	for name, change := range map[string]func(*MapOperations) error{
@@ -88,6 +89,9 @@ func TestAuxRelease_RetriesAFailedRelease(t *testing.T) {
 			return err
 		},
 		"held": func(m *MapOperations) error { return m.DeleteSidFunction(prefix, releaseOwner) },
+		"upserted": func(m *MapOperations) error {
+			return m.CreateSidFunction(prefix, &SidFunctionEntry{Action: 33}, NewSidAuxPluginRaw([]byte{2}), releaseOwner)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, idx, advance := releaseOps(t, prefix)
@@ -395,5 +399,49 @@ func TestReleaseDueAux_FreesTheIndexOfAnEntryNotPutBack(t *testing.T) {
 	if n := m.ReleaseDueAux(); n != 1 || m.AuxIndexOwner(oldIdx) != "" || m.AuxIndexOwner(uint32(entry.AuxIndex)) != AuxOwnerBuiltin {
 		t.Fatalf("released %d, owner of the old index %q, of the new %q; want only the old one free",
 			n, m.AuxIndexOwner(oldIdx), m.AuxIndexOwner(uint32(entry.AuxIndex)))
+	}
+}
+
+// An upsert releases the builtin index of the entry it replaces as a
+// removal does: the grant goes before the index is freed, so the next SID
+// the index is handed to does not inherit the old decap VRF.
+func TestCreateSidFunction_UpsertWithdrawsTheSupersededGrant(t *testing.T) {
+	const prefix = "fd00:1:a14:17::1/128"
+	m, idx, _ := releaseOps(t, prefix)
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction(prefix, entry, NewSidAuxPluginRaw([]byte{2}), releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	if uint32(entry.AuxIndex) == idx {
+		t.Fatalf("the upsert kept aux index %d", idx)
+	}
+	if m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+		t.Fatalf("superseded index %d: owner %q, granted %v; want it free without its grant",
+			idx, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
+
+// An upsert that releases an index also drops the record of it an earlier
+// release left queued: kept, the record would free the index once it was
+// handed to another SID.
+func TestCreateSidFunction_UpsertDropsAQueuedRecordOfTheIndex(t *testing.T) {
+	const prefix = "fd00:1:a14:17::2/128"
+	m, idx, _ := releaseOps(t, prefix)
+	key, err := buildInstallLpmKeyV6(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.releaseAuxAt(key, idx, m.sidNow().Add(time.Hour))
+	if err := m.CreateSidFunction(prefix, &SidFunctionEntry{Action: 33}, NewSidAuxPluginRaw([]byte{2}), releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	if m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+		t.Fatalf("superseded index %d: owner %q, granted %v; want it free without its grant",
+			idx, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+	for _, r := range m.auxReleases {
+		if r.idx == idx {
+			t.Fatalf("a record of released index %d is still queued", idx)
+		}
 	}
 }

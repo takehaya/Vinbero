@@ -32,11 +32,19 @@ type esStore interface {
 }
 
 // EthernetSegments keeps the Ethernet Segments made over the API in esi_map
-// and in the state file together. Every change of either goes through it and
-// runs under its lock: the RPCs, the restore at boot and the BGP DF
-// election's write of the designated forwarder (WriteDF), which is not
-// recorded.
+// and in the state file together. Every change of either goes through it:
+// the RPCs, the restore at boot and the BGP DF election's write of the
+// designated forwarder (WriteDF), which is not recorded.
 type EthernetSegments struct {
+	// saveMu makes each change of the operator (Create, Delete, SetDF) one
+	// step, from its read of the saved records to the end of their write,
+	// so that two of them cannot store an older list of segments over a
+	// newer one. DF election never takes it.
+	saveMu sync.Mutex
+	// mu guards each read and write of a segment's esi_map entry and the
+	// fields below. It is never held while the state file is written: DF
+	// election takes it (WriteDF, OperatorDF) under the lock every EVPN route
+	// apply holds, so the applies would otherwise wait for the disk.
 	mu    sync.Mutex
 	maps  esiMaps
 	store esStore // nil: nothing is saved
@@ -118,8 +126,9 @@ func (s *EthernetSegments) Get(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error) {
 
 // WriteDF writes the designated forwarder the BGP DF election chose into
 // esi's entry, and records nothing. It runs under the lock the segment's
-// creates and deletes take, so the read and write of the entry cannot put
-// back one a create replaced or a delete removed in between. It wraps
+// creates and deletes take around their map writes, so the read and write
+// of the entry cannot put back one a create replaced or a delete removed in
+// between, and does not wait for a state file write of theirs. It wraps
 // ebpf.ErrKeyNotExist when there is no such segment.
 func (s *EthernetSegments) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error {
 	s.mu.Lock()
@@ -197,9 +206,33 @@ func (s *EthernetSegments) previous(esi [bpf.ESILen]byte) (*bpf.EsiEntry, error)
 	return prev, err
 }
 
+// replace writes entry for esi (nil removes it) and returns the entry it
+// replaced, nil when there was none.
+func (s *EthernetSegments) replace(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) (*bpf.EsiEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, err := s.previous(esi)
+	if err != nil {
+		return nil, fmt.Errorf("read the Ethernet Segment: %w", err)
+	}
+	if entry != nil {
+		return prev, s.maps.CreateEsi(esi, entry)
+	}
+	if prev == nil {
+		return nil, nil
+	}
+	if err := s.maps.DeleteEsi(esi); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil, err
+	}
+	return prev, nil
+}
+
 // putBack writes prev back for esi, or removes the entry when there was none,
-// after a change that failed with cause.
+// after a change that failed with cause. A DF that election wrote since goes
+// with it; the applier elects again (Applier.WriteOperatorES).
 func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *bpf.EsiEntry, cause error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var err error
 	if prev != nil {
 		err = s.maps.CreateEsi(esi, prev)
@@ -216,13 +249,10 @@ func (s *EthernetSegments) putBack(esi [bpf.ESILen]byte, prev *bpf.EsiEntry, cau
 // advertised with. When the save fails the map gets the entry it had back,
 // so a failed create changes neither the map nor the state file.
 func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev, err := s.previous(esi)
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	prev, err := s.replace(esi, entry)
 	if err != nil {
-		return fmt.Errorf("read the Ethernet Segment the create replaces: %w", err)
-	}
-	if err := s.maps.CreateEsi(esi, entry); err != nil {
 		return err
 	}
 	if s.store != nil {
@@ -237,6 +267,8 @@ func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd 
 			return s.putBack(esi, prev, fmt.Errorf("the Ethernet Segment is not created: %w", err))
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.recordLocked(esi, entry.DfPeSrcAddr, rd)
 	return nil
 }
@@ -244,25 +276,20 @@ func (s *EthernetSegments) Create(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, rd 
 // Delete removes the segment from the map and the state file and reports
 // whether there was one. When the save fails the entry is written back.
 func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev, err := s.previous(esi)
-	if err != nil {
-		return false, fmt.Errorf("read the Ethernet Segment: %w", err)
-	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	var recs []netresource.ManagedEthernetSegment
 	i := -1
 	if s.store != nil {
 		recs = s.store.EthernetSegments()
 		i = indexOfSegment(recs, esi)
 	}
+	prev, err := s.replace(esi, nil)
+	if err != nil {
+		return false, err
+	}
 	if prev == nil && i < 0 {
 		return false, nil
-	}
-	if prev != nil {
-		if err := s.maps.DeleteEsi(esi); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return false, err
-		}
 	}
 	if i >= 0 {
 		if err := s.store.SaveEthernetSegments(slices.Delete(recs, i, i+1)); err != nil {
@@ -273,6 +300,8 @@ func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
 			return false, s.putBack(esi, prev, cause)
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	delete(s.operatorDF, esi)
 	delete(s.withRD, esi)
 	return true, nil
@@ -282,39 +311,56 @@ func (s *EthernetSegments) Delete(esi [bpf.ESILen]byte) (bool, error) {
 // saves it. The map's entry wraps ebpf.ErrKeyNotExist when there is no such
 // segment. When the save fails the previous forwarder is written back.
 func (s *EthernetSegments) SetDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev, err := s.maps.GetEsi(esi)
-	if err != nil {
-		return nil, err
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	var recs []netresource.ManagedEthernetSegment
+	i := -1
+	if s.store != nil {
+		recs = s.store.EthernetSegments()
+		i = indexOfSegment(recs, esi)
 	}
-	entry, err := s.maps.SetEsiDfPe(esi, df)
-	if err != nil {
-		return nil, err
-	}
-	if s.store == nil {
-		s.recordDFLocked(esi, df)
-		return entry, nil
-	}
-	recs := s.store.EthernetSegments()
-	i := indexOfSegment(recs, esi)
-	if i < 0 {
-		s.recordDFLocked(esi, df)
-		return entry, nil
+	prevDF, entry, err := s.setDFEntry(esi, df, i < 0)
+	if err != nil || i < 0 {
+		return entry, err
 	}
 	recs[i].DfPeSrcAddr = ""
 	if df != ([bpf.IPv6AddrLen]byte{}) {
 		recs[i].DfPeSrcAddr = bpf.FormatIPv6(df)
 	}
-	if err := s.store.SaveEthernetSegments(recs); err != nil {
+	err = s.store.SaveEthernetSegments(recs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		// A DF that election wrote since goes too; the applier elects
+		// again (Applier.WriteOperatorDF).
 		cause := fmt.Errorf("the designated forwarder is not changed: %w", err)
-		if _, uerr := s.maps.SetEsiDfPe(esi, prev.DfPeSrcAddr); uerr != nil {
+		if _, uerr := s.maps.SetEsiDfPe(esi, prevDF); uerr != nil {
 			return nil, fmt.Errorf("%w; putting the previous one back failed: %v", cause, uerr)
 		}
 		return nil, cause
 	}
 	s.recordDFLocked(esi, df)
 	return entry, nil
+}
+
+// setDFEntry writes df into esi's entry and returns the DF it replaced and the
+// entry. With record it records df as the operator's too: there is nothing
+// to save first.
+func (s *EthernetSegments) setDFEntry(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte, record bool) ([bpf.IPv6AddrLen]byte, *bpf.EsiEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, err := s.maps.GetEsi(esi)
+	if err != nil {
+		return [bpf.IPv6AddrLen]byte{}, nil, err
+	}
+	entry, err := s.maps.SetEsiDfPe(esi, df)
+	if err != nil {
+		return prev.DfPeSrcAddr, nil, err
+	}
+	if record {
+		s.recordDFLocked(esi, df)
+	}
+	return prev.DfPeSrcAddr, entry, nil
 }
 
 // restore writes the saved segments into esi_map at boot, before the L2

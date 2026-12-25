@@ -230,8 +230,11 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 		if err != nil {
 			return "", nil, fmt.Errorf("segment %d of %q: %w", i, in.GetTriggerPrefix(), err)
 		}
-		if !bpf.IsSRv6NodeAddr(addr) {
-			return "", nil, fmt.Errorf("segment %d of %q (%s) is not an IPv6 node address", i, in.GetTriggerPrefix(), s)
+		// The first segment is the outer destination; a later one may be
+		// a packed REPLACE-C-SID container (bpf.IsSRv6Segment).
+		if !bpf.IsSRv6Segment(i, addr) {
+			return "", nil, fmt.Errorf("segment %d of %q (%s) is not an IPv6 node address or, after the first, a packed C-SID container",
+				i, in.GetTriggerPrefix(), s)
 		}
 		entry.Segments[i] = addr.As16()
 	}
