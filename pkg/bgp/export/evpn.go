@@ -259,13 +259,11 @@ func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IP
 	if hadPrev && prev.localPE != src {
 		// The old RT4 names an address this PE no longer elects with, so it
 		// goes first, whether or not the RD changed: kept up after a failed
-		// push it would stay a candidate at the peers. Under the same RD the
-		// order matters too: the originating router's IP is part of the RT4
-		// NLRI, so the new push would not supersede the old path, and the
-		// session tracks an RT4 by RD and ESI only, so the old path could not
-		// be withdrawn after it. The session fails a withdrawal only when it
-		// is stopped (the push below then fails too) or when the path is no
-		// longer in the RIB, so a failure is logged and the push goes on.
+		// push it would stay a candidate at the peers. Under another RD the
+		// new push does not touch it, since the session takes it for another
+		// route. The session fails a withdrawal only when it is stopped (the
+		// push below then fails too), so a failure is logged and the push
+		// goes on.
 		e.disableESLocked(esi)
 		hadPrev = false
 	}

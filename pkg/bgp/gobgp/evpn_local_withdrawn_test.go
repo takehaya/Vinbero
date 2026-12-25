@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,5 +173,53 @@ func TestWithdrawEVPNMacAfterGoBGPWithdrewIt(t *testing.T) {
 	}
 	if _, ok := localEVPNNLRIs(t, srv)[ourNLRI]; ok {
 		t.Fatal("RT2 still in the RIB after its withdraw")
+	}
+}
+
+// TestEVPNRT3AndRT4ReplacedOnNewNextHop covers an RT3 and an RT4 pushed
+// again under the same key with another next hop, which is the originating
+// router of their NLRI: the new route replaces the old one, and the
+// withdraw leaves neither in the RIB.
+func TestEVPNRT3AndRT4ReplacedOnNewNextHop(t *testing.T) {
+	s := newTestSession(t)
+	startTestSession(t, s)
+	srv := s.bgpServer()
+	ctx := context.Background()
+	esi := [10]byte{0x03, 0x02, 0, 0, 0, 0, 0x01, 0, 0, 0x01}
+
+	imet := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: "65000:100", RTs: []string{"65000:100"},
+		SRv6SID: "fd00:2::20", NextHop: "2001:db8::1",
+	}
+	es := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeEthernetSegment, RD: "65000:100", ESI: esi,
+		ESImportRT: "02:00:00:00:01:00", NextHop: "2001:db8::1",
+	}
+	for _, nh := range []string{"2001:db8::1", "2001:db8::2"} {
+		imet.NextHop, es.NextHop = nh, nh
+		if err := s.PushEVPNInclusiveMulticast(ctx, imet); err != nil {
+			t.Fatalf("PushEVPNInclusiveMulticast(%s): %v", nh, err)
+		}
+		if err := s.PushEVPNEthernetSegment(ctx, es); err != nil {
+			t.Fatalf("PushEVPNEthernetSegment(%s): %v", nh, err)
+		}
+	}
+	got := localEVPNNLRIs(t, srv)
+	if len(got) != 2 {
+		t.Fatalf("local EVPN paths after the second push = %v, want only the RT3 and RT4 from 2001:db8::2", got)
+	}
+	for nlri := range got {
+		if !strings.Contains(nlri, "[ip:2001:db8::2]") {
+			t.Fatalf("local EVPN path %s is not from the new next hop", nlri)
+		}
+	}
+	if err := s.WithdrawEVPNInclusiveMulticast(ctx, bgp.EVPNMcastKey{RD: imet.RD}); err != nil {
+		t.Fatalf("WithdrawEVPNInclusiveMulticast: %v", err)
+	}
+	if err := s.WithdrawEVPNEthernetSegment(ctx, bgp.EVPNESKey{RD: es.RD, ESI: esi}); err != nil {
+		t.Fatalf("WithdrawEVPNEthernetSegment: %v", err)
+	}
+	if got := localEVPNNLRIs(t, srv); len(got) != 0 {
+		t.Fatalf("local EVPN paths after the withdraws = %v, want none", got)
 	}
 }

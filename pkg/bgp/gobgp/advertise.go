@@ -350,9 +350,11 @@ func producerName(p string) string {
 
 // addAndTrack adds path to the RIB and records its UUID under key so
 // Withdraw can later delete exactly this path. Re-advertising an
-// existing key is safe: gobgp supersedes the local path with the same
-// NLRI on AddPath, so the prior UUID is already invalid and is simply
-// overwritten here -- no orphan path is left in the RIB.
+// existing key with the same NLRI is safe: gobgp supersedes the local
+// path with that NLRI on AddPath, so the prior UUID is already invalid and
+// is simply overwritten here. A key whose new path has another NLRI (an RT3
+// or RT4 from another originating router) has its old path withdrawn first
+// (withdrawReplacedLocked), so no orphan path is left in the RIB either.
 func (s *Session) addAndTrack(srv *gobgpsrv.BgpServer, path *apiutil.Path, key bgp.RouteKey) error {
 	return s.addAndTrackAs(srv, path, key, "")
 }
@@ -384,14 +386,19 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 	}
 	s.producers[key] = producer
 
-	resps, err := srv.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
 	// The claim is released on every failure path, or a route that was
-	// never advertised would keep the key from anyone else forever.
+	// never advertised would keep the key from anyone else forever. A key
+	// whose path is still live (a failed re-advertisement) keeps it.
 	release := func() {
-		if _, live := s.advertised[key]; !live && !taken {
+		if _, live := s.advertised[key]; !live {
 			delete(s.producers, key)
 		}
 	}
+	if err := s.withdrawReplacedLocked(srv, key, path); err != nil {
+		release()
+		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
+	}
+	resps, err := srv.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
 	if err != nil {
 		release()
 		return fmt.Errorf("advertise %s: %w", key.Prefix, err)
@@ -408,6 +415,31 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 	if key.Family == bgp.FamilyEVPN {
 		s.withdrawals[key] = &apiutil.Path{Family: path.Family, Nlri: path.Nlri, Withdrawal: true}
 	}
+	return nil
+}
+
+// withdrawReplacedLocked withdraws the path key holds when path, which is
+// to take its place, has another NLRI. The key of an RT3 or RT4 leaves out
+// the originating router, which is part of the NLRI: advertised again from
+// another address, the route is a second path in gobgp, not a replacement
+// of the first, and once the key holds the second the first could be
+// withdrawn by nothing short of a restart. So the first goes before the
+// second is added. When the withdraw fails nothing has changed, and the
+// key still holds the first. When the add fails after it, which gobgp does
+// only while it stops, neither route is advertised and the key holds
+// nothing; the error says the route was not advertised. The caller holds
+// s.advMu.
+func (s *Session) withdrawReplacedLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey, path *apiutil.Path) error {
+	old, ok := s.withdrawals[key]
+	if !ok || old.Nlri.String() == path.Nlri.String() {
+		return nil
+	}
+	if err := srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{old}}); err != nil {
+		return fmt.Errorf("withdraw the route it replaces, %s: %w", old.Nlri, err)
+	}
+	// The producer keeps its claim on the key for the path to come.
+	delete(s.advertised, key)
+	delete(s.withdrawals, key)
 	return nil
 }
 

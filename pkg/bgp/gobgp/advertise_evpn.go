@@ -70,8 +70,10 @@ func evpnAdvKey(rd string, etag uint32, mac, ipAddr string) bgp.RouteKey {
 }
 
 // PushEVPNInclusiveMulticast advertises a local EVPN RT3 (Inclusive Multicast)
-// into the BGP RIB. The path UUID is tracked under {RD, EthernetTag} so a
-// later WithdrawEVPNInclusiveMulticast removes that exact path.
+// into the BGP RIB. The path is tracked under {RD, EthernetTag} so a later
+// WithdrawEVPNInclusiveMulticast removes that exact path. Pushed again with
+// another next hop, which is the originating router of the NLRI, the new
+// route replaces the old one: the old one is withdrawn first.
 func (s *Session) PushEVPNInclusiveMulticast(_ context.Context, r bgp.EVPNRoute) error {
 	srv := s.bgpServer()
 	if srv == nil {
@@ -92,7 +94,9 @@ func (s *Session) WithdrawEVPNInclusiveMulticast(ctx context.Context, key bgp.EV
 
 // evpnImetKey synthesizes the advertised-path tracking key for an RT3
 // (Inclusive Multicast Ethernet Tag). RD goes in the dedicated RD field;
-// Prefix holds only the EthernetTag.
+// Prefix holds only the EthernetTag. The originating router, which the
+// NLRI also holds, is left out: one key is one route, whatever address it
+// is sent from (see withdrawReplacedLocked).
 func evpnImetKey(rd string, etag uint32) bgp.RouteKey {
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
@@ -342,8 +346,10 @@ func parseUnicastRouterMAC(raw string) (gobgppkt.ExtendedCommunityInterface, err
 }
 
 // PushEVPNEthernetSegment advertises a local EVPN RT4 (Ethernet Segment) into
-// the BGP RIB so peers learn this PE attaches to the segment. The path UUID is
-// tracked under {RD, ESI} for a later withdraw.
+// the BGP RIB so peers learn this PE attaches to the segment. The path is
+// tracked under {RD, ESI} for a later withdraw. Pushed again with another
+// next hop, which is the originating router of the NLRI, the new route
+// replaces the old one, as for an RT3.
 func (s *Session) PushEVPNEthernetSegment(_ context.Context, r bgp.EVPNRoute) error {
 	srv := s.bgpServer()
 	if srv == nil {
@@ -363,7 +369,8 @@ func (s *Session) WithdrawEVPNEthernetSegment(ctx context.Context, key bgp.EVPNE
 }
 
 // evpnEsKey synthesizes the advertised-path tracking key for an RT4. RD goes in
-// the dedicated RD field; Prefix holds only the fixed-width hex ESI.
+// the dedicated RD field; Prefix holds only the fixed-width hex ESI, not the
+// originating router of the NLRI (see evpnImetKey).
 func evpnEsKey(rd string, esi [10]byte) bgp.RouteKey {
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
