@@ -51,7 +51,9 @@ type PackedSegments struct {
 //     other SID, a classic End with a uSID-shaped structure included, emits
 //     verbatim.
 //   - Consecutive NEXT-C-SID SIDs sharing (block, LBL, LNL) pack into uSID
-//     containers zero-padded at the tail.
+//     containers zero-padded at the tail. A NEXT-C-SID SID that cannot be
+//     split into uSIDs (a zero node or function, or bits set beyond its
+//     function) emits verbatim.
 //   - Consecutive REPLACE-C-SID SIDs sharing (block, LBL, LNL+FL) emit the
 //     first SID verbatim and pack subsequent C-SIDs from position K-1 downward
 //     to position 0; when another 128-bit SID follows and the run ends at
@@ -74,10 +76,7 @@ func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) 
 			out = append(out, segs[i].SID)
 			i++
 		case bgp.SIDClassNextCSID:
-			next, compressed, err := packNextCSIDRun(segs, i, &out)
-			if err != nil {
-				return PackedSegments{}, err
-			}
+			next, compressed := packNextCSIDRun(segs, i, &out)
 			reduced = reduced || compressed
 			i = next
 		case bgp.SIDClassReplaceCSID:
@@ -144,48 +143,53 @@ func allZeroBytes(b []byte) bool {
 	return true
 }
 
-func nextCSIDSpecBytes(idx int, spec SegmentSpec) (blockBytes, csidBytes int, hasFunc bool, raw [16]byte, err error) {
-	if err = validatePackSID(idx, spec.SID); err != nil {
-		return 0, 0, false, raw, err
-	}
+// nextCSIDParts splits a NEXT-C-SID SID into its block and uSIDs. ok is
+// false when the SID cannot be compressed as its structure describes: a
+// zero node or function uSID, or bits set beyond the function (an argument,
+// or a container packed already). RFC 9800 Section 6.2 pushes such a SID as
+// it is.
+func nextCSIDParts(spec SegmentSpec) (blockBytes, csidBytes int, hasFunc bool, raw [16]byte, ok bool) {
 	blockBytes = int(spec.Structure.LocatorBlockLen) / 8
 	csidBytes = int(spec.Structure.LocatorNodeLen) / 8
 	hasFunc = spec.Structure.FunctionLen != 0
 	raw = spec.SID.As16()
 	if allZeroBytes(raw[blockBytes : blockBytes+csidBytes]) {
-		return 0, 0, false, raw, fmt.Errorf("segment[%d]: NEXT-C-SID node uSID must be non-zero", idx)
+		return 0, 0, false, raw, false
 	}
 	tailStart := blockBytes + csidBytes
 	if hasFunc {
-		if allZeroBytes(raw[blockBytes+csidBytes : blockBytes+2*csidBytes]) {
-			return 0, 0, false, raw, fmt.Errorf("segment[%d]: NEXT-C-SID function uSID must be non-zero", idx)
+		if allZeroBytes(raw[tailStart : tailStart+csidBytes]) {
+			return 0, 0, false, raw, false
 		}
 		tailStart += csidBytes
 	}
 	if !allZeroBytes(raw[tailStart:]) {
-		return 0, 0, false, raw, fmt.Errorf("segment[%d]: NEXT-C-SID has non-zero trailing bits beyond function", idx)
+		return 0, 0, false, raw, false
 	}
-	return blockBytes, csidBytes, hasFunc, raw, nil
+	return blockBytes, csidBytes, hasFunc, raw, true
 }
 
-func sameNextCSIDRun(spec SegmentSpec, blockBytes, csidBytes int, block []byte) bool {
-	if packClass(spec) != bgp.SIDClassNextCSID {
-		return false
+// nextCSIDRunMember reports whether spec continues a NEXT-C-SID run with the
+// given block and uSID length, and returns its parts when it does.
+func nextCSIDRunMember(spec SegmentSpec, blockBytes, csidBytes int, block []byte) (hasFunc bool, raw [16]byte, ok bool) {
+	if validatePackSID(0, spec.SID) != nil || packClass(spec) != bgp.SIDClassNextCSID {
+		return false, raw, false
 	}
-	if int(spec.Structure.LocatorBlockLen)/8 != blockBytes || int(spec.Structure.LocatorNodeLen)/8 != csidBytes {
-		return false
+	b, c, hasFunc, raw, ok := nextCSIDParts(spec)
+	if !ok || b != blockBytes || c != csidBytes || !bytes.Equal(raw[:blockBytes], block) {
+		return false, raw, false
 	}
-	if !spec.SID.IsValid() || !spec.SID.Is6() || spec.SID.Is4In6() || spec.SID.IsUnspecified() {
-		return false
-	}
-	raw := spec.SID.As16()
-	return bytes.Equal(raw[:blockBytes], block)
+	return hasFunc, raw, true
 }
 
-func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, bool, error) {
-	blockBytes, csidBytes, firstHasFunc, firstRaw, err := nextCSIDSpecBytes(start, segs[start])
-	if err != nil {
-		return start, false, err
+// packNextCSIDRun packs the NEXT-C-SID run starting at segs[start] and
+// returns the index after it. A first SID that cannot be split emits
+// verbatim as a run of one.
+func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, bool) {
+	blockBytes, csidBytes, firstHasFunc, firstRaw, ok := nextCSIDParts(segs[start])
+	if !ok {
+		*out = append(*out, segs[start].SID)
+		return start + 1, false
 	}
 	slotsPerContainer := (16 - blockBytes) / csidBytes
 	var container [16]byte
@@ -216,10 +220,10 @@ func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, boo
 
 	appendSegment(firstRaw, firstHasFunc)
 	end := start + 1
-	for end < len(segs) && sameNextCSIDRun(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes]) {
-		_, _, hasFunc, raw, err := nextCSIDSpecBytes(end, segs[end])
-		if err != nil {
-			return end, false, err
+	for end < len(segs) {
+		hasFunc, raw, ok := nextCSIDRunMember(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes])
+		if !ok {
+			break
 		}
 		appendSegment(raw, hasFunc)
 		end++
@@ -228,7 +232,7 @@ func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, boo
 		*out = append(*out, netip.AddrFrom16(container))
 	}
 	emitted := len(*out) - startOut
-	return end, emitted < (end - start), nil
+	return end, emitted < (end - start)
 }
 
 func validateReplaceCSIDSpec(idx int, spec SegmentSpec) (blockBytes, csidBytes int, raw [16]byte, err error) {

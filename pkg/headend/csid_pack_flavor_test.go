@@ -114,3 +114,62 @@ func TestPackSegments_OnlyCSIDFlavorSIDsCompress(t *testing.T) {
 		})
 	}
 }
+
+// A NEXT-C-SID SID that cannot be split into uSIDs goes out as it is
+// (RFC 9800 Section 6.2, last paragraph of the method) instead of failing
+// the whole list.
+func TestPackSegments_UnsplittableNextCSIDEmitsVerbatim(t *testing.T) {
+	f3216Func := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}
+	f3216Node := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}
+
+	cases := []struct {
+		name string
+		segs []SegmentSpec
+		want []netip.Addr
+	}{
+		{
+			name: "uN SIDs described with their locator's function length",
+			segs: specsOf(f3216Func, behaviorEndNextCSID, "fc00:0:1::", "fc00:0:2::"),
+			want: addrs("fc00:0:1::", "fc00:0:2::"),
+		},
+		{
+			name: "a container packed already",
+			segs: specsOf(f3216Node, behaviorEndNextCSID, "fc00:0:1:2:3::"),
+			want: addrs("fc00:0:1:2:3::"),
+		},
+		{
+			name: "zero node uSID",
+			segs: specsOf(f3216Func, 0, "fc00:0:0:d004::"),
+			want: addrs("fc00:0:0:d004::"),
+		},
+		{
+			name: "zero function uSID",
+			segs: specsOf(f3216Func, 0, "fc00:0:100::"),
+			want: addrs("fc00:0:100::"),
+		},
+		{
+			name: "an unsplittable SID inside a run ends it and the run resumes after it",
+			segs: specsOf(f3216Node, behaviorEndNextCSID,
+				"fc00:0:1::", "fc00:0:2::", "fc00:0:3:4:5::", "fc00:0:6::", "fc00:0:7::"),
+			want: addrs("fc00:0:1:2::", "fc00:0:3:4:5::", "fc00:0:6:7::"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PackSegments(tc.segs, PackOptions{ForSRPolicyTransport: true})
+			if err != nil {
+				t.Fatalf("PackSegments: %v", err)
+			}
+			if !slices.Equal(got.Segments, tc.want) {
+				t.Fatalf("got %v, want %v", got.Segments, tc.want)
+			}
+		})
+	}
+
+	// An unusable address is still refused.
+	bad := specsOf(f3216Node, behaviorEndNextCSID, "fc00:0:1::")
+	bad = append(bad, SegmentSpec{SID: netip.MustParseAddr("::ffff:10.0.0.1"), Structure: f3216Node, Behavior: behaviorEndNextCSID})
+	if _, err := PackSegments(bad, PackOptions{}); err == nil {
+		t.Fatal("PackSegments accepted a 4-in-6 segment inside a NEXT-C-SID run")
+	}
+}
