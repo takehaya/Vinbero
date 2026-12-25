@@ -149,8 +149,8 @@ func (p *PluginOps) askRecoveryAfterStrictFailureLocked(reason string, now time.
 func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
 	r := &p.recovery
 	r.failedSince, r.uncaused = true, true
-	// A replay recovered the input, which was lost or trapped since: a
-	// new run, whose wait owes nothing to the strict failures before.
+	// What owes the cleanup ended a recovered run already (markInputLost,
+	// failInputAs); this keeps it so for any other.
 	p.endRecoveredRunLocked()
 	if r.failures == 0 {
 		// A run that no strict failure began: a lost input. A strict
@@ -179,8 +179,9 @@ func (p *PluginOps) replayBeganLocked() {
 	p.recovery.failedSince, p.recovery.uncaused = false, false
 }
 
-// noteRecoveredLocked ends the failures of a run when a replay made the
-// input ready. The caller holds p.mu.
+// noteRecoveredLocked records that a replay made the input of a run
+// ready, and the cause and count the log says. The failures stay for
+// inputRecoveryQuiet. The caller holds p.mu.
 func (p *PluginOps) noteRecoveredLocked(now time.Time) {
 	r := &p.recovery
 	if r.failures == 0 || !r.recoveredAt.IsZero() {
