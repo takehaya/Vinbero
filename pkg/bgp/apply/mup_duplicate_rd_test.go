@@ -962,4 +962,16 @@ func TestApplyMUP_StandbyLoggedAgainAfterDeferral(t *testing.T) {
 			}
 		})
 	}
+	t.Run("T1ST refused layout", func(t *testing.T) {
+		d := newDupRDApplier(t, newMUPOwnedUplinkFake())
+		d.Apply(dupT1ST("65100:1", 0x100, false))
+		d.Apply(dupT1ST("65100:2", 0x100, false))
+		refused := dupT1ST("65100:2", 0x100, false)
+		refused.MUP.SIDStructure = bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 8}
+		d.Apply(refused)
+		d.Apply(dupT1ST("65100:2", 0x100, false))
+		if n := d.logs.FilterMessageSnippet(msg).Len(); n != 2 {
+			t.Fatalf("standby logged %d times, want 2", n)
+		}
+	})
 }

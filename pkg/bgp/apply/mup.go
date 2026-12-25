@@ -607,6 +607,9 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 
 	composed, offset, ok := a.composeMUPT1ST(st, endpoint)
 	if !ok {
+		// Not installable: a wait for another session's entry after this
+		// is a new one (logMUPStandby).
+		st.heldBy = ""
 		return true
 	}
 
@@ -688,9 +691,7 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 			a.uninstallMUPT1ST(st)
 		}
 		// Log the deferral only on the transition into it, not on every unrelated
-		// ISD/DSD event that re-reconciles this still-deferred session. A wait
-		// for another session's entry after it is a new one (logMUPStandby).
-		st.heldBy = ""
+		// ISD/DSD event that re-reconciles this still-deferred session.
 		if !st.deferLogged {
 			a.logger.Info("MUP T1ST downlink deferred (no interwork SID yet)",
 				zap.String("ue_prefix", r.Prefix), zap.String("endpoint", r.Endpoint))
