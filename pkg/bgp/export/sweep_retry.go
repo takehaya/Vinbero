@@ -53,7 +53,7 @@ func (s *SweepRetrier) Pending(pending int) {
 }
 
 func (s *SweepRetrier) scheduleLocked(pending int) {
-	s.logger.Warn("graceful restart: earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying",
+	s.logger.Warn("earlier-run SIDs could not be removed; they keep decapsulating until removed, retrying",
 		zap.Int("pending", pending), zap.Duration("retry_in", s.delay))
 	s.timer = time.AfterFunc(s.delay, s.retry)
 }
@@ -78,7 +78,7 @@ func (s *SweepRetrier) retry() {
 		return
 	}
 	if pending == 0 {
-		s.logger.Info("graceful restart: removed the earlier-run SIDs left by the sweep", zap.Int("removed", removed))
+		s.logger.Info("removed the earlier-run SIDs left by the sweep", zap.Int("removed", removed))
 		return
 	}
 	s.delay = min(2*s.delay, s.max)
