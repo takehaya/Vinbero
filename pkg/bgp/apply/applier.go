@@ -317,22 +317,27 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 // BGP-learned prefixes. It is meant for graceful shutdown so those
 // routes do not outlive the process. Nothing stays recorded, so neither a
 // unicast pass still running nor a late withdraw installs a route again after
-// it. Headend map
-// entries are owner-tagged and reconciled separately.
+// it. When the kernel's routes cannot be listed, it removes the routes this
+// run recorded (written, or still to be written or removed) and returns the
+// listing's error, which says that routes outside that record, such as an
+// earlier run's, were not checked. Headend map entries are owner-tagged and
+// reconciled separately.
 func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
+	recorded := a.unicast.recordedPrefixesLocked()
 	clear(a.unicast.paths)
 	clear(a.unicast.installed)
 	clear(a.unicast.pending)
-	routes, err := a.fib.List()
 	var errs []error
+	prefixes, err := a.listedUnicast()
 	if err != nil {
-		errs = append(errs, fmt.Errorf("list BGP FIB routes: %w", err))
-	} else {
-		for _, r := range routes {
-			if derr := a.fib.Delete(r.Prefix); derr != nil {
-				errs = append(errs, derr)
-			}
+		prefixes = recorded
+		errs = append(errs, fmt.Errorf("list BGP FIB routes (removing the %d this run recorded; any other is not checked): %w",
+			len(recorded), err))
+	}
+	for _, p := range prefixes {
+		if derr := a.fib.Delete(p); derr != nil {
+			errs = append(errs, derr)
 		}
 	}
 	a.unicast.mu.Unlock()
@@ -340,6 +345,19 @@ func (a *Applier) CleanupFIB() error {
 		errs = append(errs, irbErr)
 	}
 	return errors.Join(errs...)
+}
+
+// listedUnicast are the prefixes of the kernel routes fib.List reports.
+func (a *Applier) listedUnicast() ([]netip.Prefix, error) {
+	routes, err := a.fib.List()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Prefix, 0, len(routes))
+	for _, r := range routes {
+		out = append(out, r.Prefix)
+	}
+	return out, nil
 }
 
 // Apply is the bgp.RouteHandler entry point.

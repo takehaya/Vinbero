@@ -59,6 +59,21 @@ type unicastHeld struct {
 	pending   map[netip.Prefix]struct{}
 }
 
+// recordedPrefixesLocked are the prefixes whose kernel route this run wrote
+// or still has to write or remove, in no order. The caller holds u.mu.
+func (u *unicastHeld) recordedPrefixesLocked() []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(u.installed)+len(u.pending))
+	for p := range u.installed {
+		out = append(out, p)
+	}
+	for p := range u.pending {
+		if _, ok := u.installed[p]; !ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func newUnicastHeld() *unicastHeld {
 	return &unicastHeld{
 		paths:     make(map[netip.Prefix]map[bgp.PathSource]unicastPath),
