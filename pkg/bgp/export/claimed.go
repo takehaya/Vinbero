@@ -581,9 +581,15 @@ func (e *Exporter) retryPendingWithdrawsLocked(targetVRF string, targetBehaviors
 		return nil
 	}
 	var firstErr error
-	for _, wire := range slices.SortedFunc(maps.Keys(e.pendingWithdraw), compareRouteKeys) {
+	wires := slices.SortedFunc(maps.Keys(e.pendingWithdraw), compareRouteKeys)
+	keys := make([]bgp.RouteKey, len(wires))
+	for i, wire := range wires {
+		keys[i] = e.pendingWithdraw[wire].key
+	}
+	for i, err := range e.withdrawRoutes(keys) {
+		wire := wires[i]
 		meta := e.pendingWithdraw[wire]
-		if err := e.advertiser.Withdraw(context.Background(), meta.key); err != nil {
+		if err != nil {
 			e.logger.Error("retry pending withdraw",
 				zap.String("vrf", meta.vrf), zap.String("prefix", meta.key.Prefix),
 				zap.String("rd", meta.key.RD), zap.Error(err))

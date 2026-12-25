@@ -11,8 +11,14 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 ## What it demonstrates
 
 1. **Bidirectional cooperative negotiation over a custom BGP family (L4 + L1)**: Each PE advertises its local prefix, supported policy version range `[min_ver, max_ver]`, and 32-bit `session_arg` in a fixed 12-byte opaque NLRI (5-byte prefix primary key). Both peers independently compute `agreed_ver = min(local.max_ver, peer.max_ver)` in one BGP exchange with zero oscillation.
-2. **Data-plane enforcement**: Each PE embeds the peer's `session_arg` into the peer's parameterized `/64` SID (`cplane.WithSIDArgument`) and programs its own Local SID `AuxRaw` with `{agreed_ver, expected_arg}`. The XDP endpoint plugin checks the outer IPv6 destination argument before tail-calling `End.DT4`.
+2. **Data-plane enforcement**: Each PE embeds the peer's `session_arg` into the peer's parameterized `/64` SID (`cplane.WithSIDArgument`) and programs its own Local SID `AuxRaw` with `agreed_ver` and the `session_arg` of each of its local sessions. The XDP endpoint plugin checks the outer IPv6 destination argument before tail-calling `End.DT4`.
 3. **Live renegotiation and fail-closed mismatch**: Updating `session_arg` live updates the remote headend and local XDP `AuxRaw`; advertising an incompatible version range withdraws headends on both sides and blocks traffic until restored.
+
+## Configuration notes
+
+- A PE installs a headend entry only for a peer session inside `receive_prefixes` (`pe1.json`, `pe2.json`). They default to the IPv4 prefixes granted with `--headend-prefix`, and a configured prefix is clipped to those grants with a warning in the log: the host refuses a whole headend set when one entry falls outside the grants, so one peer session outside them would otherwise stop every headend update.
+- One parameterized SID serves every local session, so the sessions may carry different `session_arg` values: the endpoint accepts each of them, and `prev_session_arg` too while a peer still uses it. `AuxRaw` holds at most 63 distinct arguments; the controller logs a warning that names the first eight left out and counts the rest. Their traffic is dropped.
+- A declaration the host refuses (the local SID with its `AuxRaw`, the advertisements, and without `input_context` the headend set) is declared again at every tick until the host applies it, so register the plugin with `--tick-ms`, as `test.sh` does. With `input_context`, the host replays the input to repair a refused headend group, up to five times in a row. The headend set and the advertisements are not declared again at a tick when the host refuses to open them, which it does when the registration does not grant their capability, and for the advertisements when the daemon cannot originate routes. With `input_context`, the host refuses to open every declaration while an input is incomplete; a refused local SID is still declared again at every tick until the recovery replay, whose end declares the local SID and the advertisements again.
 
 ## Build and run
 
