@@ -226,6 +226,16 @@ func TestNewClearingRefusedIsNotAnError(t *testing.T) {
 	}
 }
 
+// A clear the host accepted with a withdrawal it retries on its own
+// (StatusWaiting) stands, so it does not fail the configuration.
+func TestNewClearingAcceptedWithAWithdrawalOwedIsNotAnError(t *testing.T) {
+	host := &recordingHost{features: allFeatures, waiting: map[cplane.Kind]int{cplane.Advertise: 1}}
+	c, err := opaquecontroller.New([]byte(`{"locator":"main","endpoint_slot":40}`), senderGrants, &cplane.Client{Host: host}, nil)
+	if err != nil || c == nil {
+		t.Fatalf("New = (%v, %v), want a controller", c, err)
+	}
+}
+
 // refusingHost refuses to open every declaration.
 type refusingHost struct {
 	recordingHost

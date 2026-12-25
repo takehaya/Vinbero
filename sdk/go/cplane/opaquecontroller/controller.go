@@ -112,7 +112,9 @@ func (c *Controller) localSIDs() []cplane.LocalSID {
 // to open a declaration of a kind the registration does not grant, and then
 // there is nothing of that kind to clear.
 func ignoreRefused(err error) error {
-	if errors.Is(err, cplane.ErrBeginRefused) {
+	// Accepted with a withdrawal the host retries on its own, the empty
+	// set stands as well.
+	if cplane.Accepted(err) || errors.Is(err, cplane.ErrBeginRefused) {
 		return nil
 	}
 	return err

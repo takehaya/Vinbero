@@ -18,7 +18,8 @@ const (
 	// previous declaration of its kind, with part of it not applied yet:
 	// routes of an advertisement set that wait for a VRF binding, a local
 	// SID, a lease or BGP, and that the host advertises on its own once
-	// they can go out. Commit returns it as an *ApplyError; Accepted tells
+	// they can go out, or the withdrawal of a route the set leaves out,
+	// which the host retries. Commit returns it as an *ApplyError; Accepted tells
 	// it apart from a refusal.
 	StatusWaiting
 )

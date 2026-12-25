@@ -558,7 +558,9 @@ func (c *Controller) segment(route cplane.Route) (string, error) {
 // that cannot begin is unavailable (e.g. a headend-only receiver has no sender
 // capabilities). Once cleanup can begin, every failed commit stays retryable.
 func (c *Controller) optionalCleanup(err error) bool {
-	if err == nil || errors.Is(err, cplane.ErrBeginRefused) {
+	// Accepted with a withdrawal the host retries on its own, the empty
+	// set stands as well.
+	if cplane.Accepted(err) || errors.Is(err, cplane.ErrBeginRefused) {
 		return true
 	}
 	c.log(cplane.LogWarn, err.Error())

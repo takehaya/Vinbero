@@ -525,7 +525,7 @@ func (c *Controller) applied(kind declKind) { c.failing &^= kind }
 
 func (c *Controller) reconcileAdvertise() {
 	if c.localSID == "" || len(c.cfg.LocalSessions) == 0 {
-		if err := c.client.ApplyAdvertise(nil); err != nil {
+		if err := c.client.ApplyAdvertise(nil); !cplane.Accepted(err) {
 			c.advDirty = !errors.Is(err, cplane.ErrBeginRefused)
 			c.failed(declAdvertise, "opaque-session withdraw: "+err.Error())
 			return
