@@ -64,3 +64,45 @@ func TestFailingTickStopsAtTheRestartLimit(t *testing.T) {
 		t.Fatalf("a plugin whose every tick fails is still running after %d failed ticks", maxRestarts+1)
 	}
 }
+
+// A tick that succeeds before the instance is replayed ends no run of failed
+// ticks: an on_tick that fails on what the plugin holds succeeds on the
+// empty instance a failure left, and its failures would never add up.
+func TestTickBeforeTheReplayKeepsTheTickFailures(t *testing.T) {
+	src := newFakeSource()
+	m, _ := newTestManager(t, src, newFakeClaims())
+	if err := m.Register(context.Background(), Registration{
+		Name: "ticks", Module: declareModule(t), Families: []bgp.Family{bgp.FamilyVPNv4},
+		Capabilities: testCaps(), Scope: testScope(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, "ticks")
+	m.mu.Lock()
+	p := m.plugins["ticks"]
+	p.replayed = false
+	p.tickFailures = maxRestarts
+	m.mu.Unlock()
+	onWorker(t, p, func() {
+		if err := m.tick(p); err != nil {
+			t.Error(err)
+		}
+	})
+	m.mu.Lock()
+	failures := p.tickFailures
+	p.replayed = true
+	m.mu.Unlock()
+	if failures != maxRestarts {
+		t.Fatalf("a tick before the replay left %d failed ticks, want %d", failures, maxRestarts)
+	}
+	onWorker(t, p, func() {
+		if err := m.tick(p); err != nil {
+			t.Error(err)
+		}
+	})
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p.tickFailures != 0 {
+		t.Fatalf("a tick after the replay left %d failed ticks, want 0", p.tickFailures)
+	}
+}
