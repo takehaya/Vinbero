@@ -150,6 +150,58 @@ static __always_inline int dt2m_es_flood(struct xdp_md *ctx, __u16 bd_id, const 
     return XDP_PASS;
 }
 
+// Flood a frame after an FDB miss, or a remote hit on the receiving PE
+// (a routing loop or a stale entry): to tc when es leaves out some ports of
+// the BD, otherwise through the BD devmap in an xdp-mode BD, the bridge, or
+// the kernel without one.
+static __always_inline int fdb_flood_l2(
+    struct xdp_md *ctx,
+    __u16 bd_id,
+    __u32 bridge_ifindex,
+    const struct dt2m_es *es)
+{
+    if (es && es->t) {
+        int r = dt2m_es_flood(ctx, bd_id, es);
+        if (r != DT2M_ES_FALLBACK)
+            return r;
+    }
+    // In an xdp-mode BD: flood to the local ACs from XDP.
+    int flood = bum_xdp_flood_from_tunnel(ctx, bd_id);
+    if (flood >= 0)
+        return flood;
+    if (bridge_ifindex != 0) {
+        DEBUG_PRINT("FDB: flood, redirect to bridge ifindex %d\n", bridge_ifindex);
+        return xdp_redirect_dev(ctx, bridge_ifindex);
+    }
+    DEBUG_PRINT("FDB: flood, no bridge, passing to kernel\n");
+    return XDP_PASS;
+}
+
+// Send a frame to its local FDB port oif, unless es leaves that port out
+// (drop). A device es's table does not know is flooded to the ports left
+// in, as for a miss.
+static __always_inline int fdb_forward_local(
+    struct xdp_md *ctx,
+    __u16 bd_id,
+    __u32 oif,
+    const struct dt2m_es *es)
+{
+    if (es && es->t) {
+        int v = bd_es_port_verdict(es->t, oif, es->masks);
+        if (v == ES_RX_NOT_A_PORT) {
+            int r = dt2m_es_flood(ctx, bd_id, es);
+            if (r != DT2M_ES_FALLBACK)
+                return r;
+        } else if (v == ES_RX_SPLIT_HORIZON) {
+            return xdp_drop_ctx(ctx, STATS_SPLIT_HORIZON_RX);
+        } else if (v == ES_RX_NON_DF) {
+            return xdp_drop_ctx(ctx, STATS_NON_DF_DROP);
+        }
+    }
+    DEBUG_PRINT("FDB: hit local, redirect to ifindex %d\n", oif);
+    return xdp_redirect_dev(ctx, oif);
+}
+
 // FDB-based L2 forwarding decision after decapsulation.
 // Looks up destination MAC in fdb_map and returns the appropriate XDP action.
 // es (End.DT2M only, NULL otherwise) names ports the frame must not reach.
@@ -172,59 +224,12 @@ static __always_inline int fdb_forward_l2(
     __builtin_memcpy(dk.mac, inner_eth->h_dest, ETH_ALEN);
 
     struct fdb_entry *fdb = bpf_map_lookup_elem(&fdb_map, &dk);
-    if (!fdb) {
-        if (es && es->t) {
-            int r = dt2m_es_flood(ctx, bd_id, es);
-            if (r != DT2M_ES_FALLBACK)
-                return r;
-        }
-        // FDB miss in an xdp-mode BD: flood to the local ACs from XDP.
-        int flood = bum_xdp_flood_from_tunnel(ctx, bd_id);
-        if (flood >= 0)
-            return flood;
-        // FDB miss: redirect to bridge device for flooding.
-        if (bridge_ifindex != 0) {
-            DEBUG_PRINT("FDB: miss, redirect to bridge ifindex %d\n", bridge_ifindex);
-            return xdp_redirect_dev(ctx, bridge_ifindex);
-        }
-        DEBUG_PRINT("FDB: miss, no bridge, passing to kernel\n");
-        return XDP_PASS;
-    }
-
+    if (!fdb)
+        return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
     union fdb_forward dst = fdb_read_forward(fdb);
-    if (!dst.is_remote) {
-        if (es && es->t) {
-            int v = bd_es_port_verdict(es->t, dst.oif, es->masks);
-            // Not a device of the table: its port is not known, so the
-            // frame is flooded to the ports left in, as for a miss.
-            if (v == ES_RX_NOT_A_PORT) {
-                int r = dt2m_es_flood(ctx, bd_id, es);
-                if (r != DT2M_ES_FALLBACK)
-                    return r;
-            }
-            if (v == ES_RX_SPLIT_HORIZON)
-                return xdp_drop_ctx(ctx, STATS_SPLIT_HORIZON_RX);
-            if (v == ES_RX_NON_DF)
-                return xdp_drop_ctx(ctx, STATS_NON_DF_DROP);
-        }
-        // Local FDB hit: fast-path redirect
-        DEBUG_PRINT("FDB: hit local, redirect to ifindex %d\n", dst.oif);
-        return xdp_redirect_dev(ctx, dst.oif);
-    }
-
-    // Remote FDB hit on receiving PE — routing loop or stale entry
-    if (es && es->t) {
-        int r = dt2m_es_flood(ctx, bd_id, es);
-        if (r != DT2M_ES_FALLBACK)
-            return r;
-    }
-    int flood = bum_xdp_flood_from_tunnel(ctx, bd_id);
-    if (flood >= 0)
-        return flood;
-    DEBUG_PRINT("FDB: hit remote on receiver, redirect to bridge\n");
-    if (bridge_ifindex != 0)
-        return xdp_redirect_dev(ctx, bridge_ifindex);
-    return XDP_PASS;
+    if (!dst.is_remote)
+        return fdb_forward_local(ctx, bd_id, dst.oif, es);
+    return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
 }
 
 // ========================================================================

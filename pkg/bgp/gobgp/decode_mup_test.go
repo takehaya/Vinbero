@@ -210,6 +210,46 @@ func TestDecodeMUP_SegmentIDIgnoresInterworkSegment(t *testing.T) {
 	}
 }
 
+// The IPv4 address and 4-octet AS forms of the Direct Segment Identifier
+// (draft-ietf-bess-mup-safi-01 §3.2.2, §3.2.3) are read with their sub-type,
+// their six octets split after the second; their Interwork Segment
+// counterparts are not.
+func TestDecodeMUP_SegmentIDForms(t *testing.T) {
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
+	nlri := gobgppkt.NewMUPType2SessionTransformedRoute(rd, 64, netip.MustParseAddr("192.0.2.100"), teidAddr(0x11223344))
+	v4Direct, err := gobgppkt.NewMUPIPv4AddressSpecificExtended(gobgppkt.EC_SUBTYPE_MUP_DIRECT_SEG_IPV4, netip.MustParseAddr("198.51.100.7"), 0x1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4Interwork, err := gobgppkt.NewMUPIPv4AddressSpecificExtended(gobgppkt.EC_SUBTYPE_MUP_INTERWORK_SEG_IPV4, netip.MustParseAddr("198.51.100.7"), 0x1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		ec   gobgppkt.ExtendedCommunityInterface
+		typ  uint8
+		s2   uint16
+		s4   uint32
+	}{
+		{"IPv4 address", v4Direct, bgp.MUPSegmentIDIPv4Address, 0xc633, 0x64071234},
+		{"4-octet AS", gobgppkt.NewMUPFourOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_MUP_DIRECT_SEG_4_OCTET_AS, 4200000001, 7), bgp.MUPSegmentID4OctetAS, 0xfa56, 0xea010007},
+		{"interwork IPv4 address", v4Interwork, 0, 0, 0},
+		{"interwork 4-octet AS", gobgppkt.NewMUPFourOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_MUP_INTERWORK_SEG_4_OCTET_AS, 4200000001, 7), 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ext := &gobgppkt.PathAttributeExtendedCommunities{Value: []gobgppkt.ExtendedCommunityInterface{tc.ec}}
+			got := decodeMUPRoute(mupPath(nlri, ext))
+			if got == nil {
+				t.Fatal("decodeMUPRoute returned nil")
+			}
+			if got.SegmentIDType != tc.typ || got.SegmentID2 != tc.s2 || got.SegmentID4 != tc.s4 {
+				t.Errorf("segment id = %d %04x:%08x, want %d %04x:%08x", got.SegmentIDType, got.SegmentID2, got.SegmentID4, tc.typ, tc.s2, tc.s4)
+			}
+		})
+	}
+}
+
 // IPv6 T2ST: EndpointAddressLength covers the 128-bit endpoint plus the TEID
 // prefix bits, so teidLen = EndpointAddressLength - 128.
 func TestDecodeMUP_T2ST_IPv6(t *testing.T) {

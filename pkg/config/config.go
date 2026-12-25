@@ -342,7 +342,8 @@ type VrfBindingConfig struct {
 	// MupGTP4SourcePrefix enables RFC 9433 §6.6 source-address embedding for
 	// MUP GTP4 downlink (T1ST) installs received under this binding's RD:
 	// the downlink outer IPv6 source becomes this prefix with the session's
-	// UPF IPv4 anchor (the same-RD T2ST endpoint) embedded right after the
+	// UPF IPv4 anchor (the T1ST's IPv4 Source Address, else the endpoint of a
+	// same-RD T2ST whose TEID prefix covers the T1ST's) embedded right after the
 	// prefix bits, so the peer GW's End.M.GTP4.E can extract it as the GTP-U
 	// outer IPv4 source (its v4src_position equals this prefix length). The
 	// prefix length must leave room for the 32-bit IPv4 address (<= 96);

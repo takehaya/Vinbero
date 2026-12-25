@@ -11,6 +11,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -474,6 +475,47 @@ func TestApplyMUP_T2ST_ResolvesViaDSD(t *testing.T) {
 	})
 }
 
+// A T2ST resolves through the DSD whose Direct Segment Identifier has its
+// sub-type and its value (draft-ietf-bess-mup-safi-01 §3.2, §3.3.12): the
+// sub-type gives the value's format, so the same six octets in another form
+// are another segment.
+func TestApplyMUP_T2ST_ResolvesViaDSDOfTheSameSegmentIDForm(t *testing.T) {
+	const (
+		rd       = "65100:1"
+		endpoint = "192.0.2.100"
+		direct   = "fd00:d:0:1::"
+	)
+	// 4199995073:7 in the 4-octet AS form and 250.86.214.193:7 in the IPv4
+	// form have the same six octets.
+	const seg2, seg4 = uint16(0xfa56), uint32(0xd6c10007)
+	for _, tc := range []struct {
+		name        string
+		dsd, t2st   uint8
+		wantInstall bool
+	}{
+		{"2-octet AS", bgp.MUPSegmentID2OctetAS, bgp.MUPSegmentID2OctetAS, true},
+		{"IPv4 address", bgp.MUPSegmentIDIPv4Address, bgp.MUPSegmentIDIPv4Address, true},
+		{"4-octet AS", bgp.MUPSegmentID4OctetAS, bgp.MUPSegmentID4OctetAS, true},
+		{"4-octet AS against IPv4 address", bgp.MUPSegmentIDIPv4Address, bgp.MUPSegmentID4OctetAS, false},
+		{"2-octet AS against 4-octet AS", bgp.MUPSegmentID4OctetAS, bgp.MUPSegmentID2OctetAS, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplier(t, fh)
+			dsd := mupDSD(rd, "10.0.0.1", seg2, seg4, direct)
+			dsd.MUP.SegmentIDType = tc.dsd
+			a.Apply(dsd)
+			t2st := mupT2ST(rd, endpoint, 0x100, 32, seg2, seg4, "") // no own SID
+			t2st.MUP.SegmentIDType = tc.t2st
+			a.Apply(t2st)
+			_, installed := fh.mupUplink[mupUplinkKey{0, endpoint, 0x100, 32}]
+			if installed != tc.wantInstall {
+				t.Errorf("uplink installed = %v, want %v", installed, tc.wantInstall)
+			}
+		})
+	}
+}
+
 // When a discovery route is updated in place (same table key, new SID), the
 // dependent session must re-resolve and re-Put the data-plane entry with the new
 // SID -- and for T2ST the gate must NOT be churned (its ref-count is unchanged).
@@ -580,11 +622,13 @@ func TestApplyMUP_DSD_SegmentIDCollisionDeterministic(t *testing.T) {
 	}
 }
 
-// A withdraw whose TEID does not match the currently-installed T1ST is for a
-// superseded session (a newer T1ST on the same UE prefix replaced it) and must
-// NOT tear down the active downlink. (The {RD,prefix}-only key would otherwise
-// let a stale withdraw remove a live install.)
-func TestApplyMUP_T1ST_SupersededWithdrawIgnored(t *testing.T) {
+// A T1ST's NLRI key is {RD, prefix}, so a withdraw from the path the session
+// came from removes it whatever TEID the withdraw carries: GoBGP sends one with
+// the new TEID when its import policy refuses a re-advertisement, and nothing
+// else would remove the downlink afterwards. A withdraw from another path
+// with another TEID is for that path's T1ST (a newer advertisement replaced
+// it) and must not tear down the downlink.
+func TestApplyMUP_T1ST_WithdrawFromOwnPathIgnoresTEID(t *testing.T) {
 	const (
 		rd   = "65100:1"
 		ue   = "10.1.0.1/32"
@@ -592,27 +636,39 @@ func TestApplyMUP_T1ST_SupersededWithdrawIgnored(t *testing.T) {
 		isdP = "172.16.0.0/24"
 		isid = "fd00:a:0:1::"
 	)
-	fh := newFakeHeadend()
-	a := newMUPApplier(t, fh)
-	a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
-	a.Apply(mupT1ST(rd, ue, gnb, 0x100, 9, "")) // TEID 0x100
-	a.Apply(mupT1ST(rd, ue, gnb, 0x200, 9, "")) // TEID 0x200 supersedes (same UE prefix)
-
-	wdOld := mupT1ST(rd, ue, gnb, 0x100, 9, "") // withdraw the superseded TEID
-	wdOld.IsWithdraw = true
-	a.Apply(wdOld)
-	if len(fh.v4deleted) != 0 {
-		t.Errorf("a superseded-TEID withdraw tore down the live downlink; deleted=%v", fh.v4deleted)
-	}
-	if _, ok := fh.v4created[ue]; !ok {
-		t.Error("downlink headend missing after a superseded-TEID withdraw")
-	}
-
-	wdCur := mupT1ST(rd, ue, gnb, 0x200, 9, "") // withdraw the current TEID
-	wdCur.IsWithdraw = true
-	a.Apply(wdCur)
-	if len(fh.v4deleted) != 1 || fh.v4deleted[0] != ue {
-		t.Errorf("withdrawing the current TEID did not tear down the downlink; deleted=%v", fh.v4deleted)
+	peer1 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::1")}
+	peer2 := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::2")}
+	for _, tc := range []struct {
+		name    string
+		teid    uint32
+		from    bgp.PathSource
+		removed bool
+	}{
+		{"same path, the installed TEID", 0x200, peer1, true},
+		{"same path, another TEID", 0x100, peer1, true},
+		{"local path, another TEID", 0x100, bgp.PathSource{}, false},
+		{"other peer, another TEID", 0x100, peer2, false},
+		{"other peer, the installed TEID", 0x200, peer2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplier(t, fh)
+			a.Apply(mupISD(rd, isdP, isid, bgp.SIDStructure{}))
+			for _, teid := range []uint32{0x100, 0x200} { // 0x200 replaces 0x100
+				adv := mupT1ST(rd, ue, gnb, teid, 9, "")
+				adv.Source = peer1
+				a.Apply(adv)
+			}
+			wd := mupT1ST(rd, ue, gnb, tc.teid, 9, "")
+			wd.Source = tc.from
+			wd.IsWithdraw = true
+			a.Apply(wd)
+			_, tracked := a.mupT1ST[mupT1STKey{rd: rd, prefix: ue}]
+			deleted := len(fh.v4deleted) == 1 && fh.v4deleted[0] == ue
+			if tracked == tc.removed || deleted != tc.removed {
+				t.Errorf("tracked=%v deleted=%v (v4deleted=%v), want removed=%v", tracked, deleted, fh.v4deleted, tc.removed)
+			}
+		})
 	}
 }
 
@@ -820,6 +876,172 @@ func TestApplyMUP_T1ST_GTP4SourceEmbed(t *testing.T) {
 	if entry.SrcAddr != plainSrc {
 		t.Errorf("src after T2ST withdraw = %v, want plain encap source %v",
 			netip.AddrFrom16(entry.SrcAddr), netip.AddrFrom16(plainSrc))
+	}
+}
+
+// A T1ST's own IPv4 Source Address is the anchor the GTP4 embed uses
+// (draft-ietf-bess-mup-safi-01 §3.3.9, §3.1.5.3): the gNB's TEID of the
+// downlink and the UPF's TEID of the uplink usually differ, so no T2ST
+// matches it. Without a usable IPv4 Source the same-RD T2ST that covers the
+// TEID still gives the anchor, and an IPv6 Source is not used.
+func TestApplyMUP_T1ST_GTP4SourceEmbedFromT1STSource(t *testing.T) {
+	const (
+		rd       = "65000:100"
+		uePrefix = "10.1.0.1/32"
+		gnb      = "172.16.0.1"
+	)
+	plainSrc := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16()
+	for _, tc := range []struct {
+		name   string
+		source string
+		t2st   []bgp.MUPRoute
+		want   [16]byte
+	}{
+		{"own source, no T2ST", "192.0.2.7", nil, netip.MustParseAddr("2001:cafe:0:1:c000:207::").As16()},
+		{"own source over a T2ST with the same TEID", "192.0.2.7",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:c000:207::").As16()},
+		{"own source, two UPFs aggregate the TEID", "172.16.0.9",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.5", TEID: 0, TEIDLen: 0}, {Endpoint: "172.16.0.9", TEID: 0, TEIDLen: 0}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:9::").As16()},
+		{"no source, T2ST with another TEID", "",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x9000, TEIDLen: 32}}, plainSrc},
+		{"no source, T2ST covering the TEID", "",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"IPv6 source falls back to the T2ST", "2001:db8::7",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"unspecified source falls back to the T2ST", "0.0.0.0",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"loopback source falls back to the T2ST", "127.0.0.1",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"link-local source falls back to the T2ST", "169.254.0.7",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplierWithGTP4Src(t, fh, rd, "2001:cafe:0:1::/64")
+			for _, r := range tc.t2st {
+				r.Type, r.RD = bgp.MUPRouteTypeT2ST, rd
+				a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &r})
+			}
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: uePrefix, Endpoint: gnb,
+				TEID: 0x100, TEIDLen: 32, QFI: 9, Source: tc.source, SRv6SID: "fd00:2:2:b::",
+			}})
+			entry := fh.v4created[uePrefix]
+			if entry == nil {
+				t.Fatal("downlink not installed")
+			}
+			if entry.SrcAddr != tc.want {
+				t.Errorf("src = %v, want %v", netip.AddrFrom16(entry.SrcAddr), netip.AddrFrom16(tc.want))
+			}
+		})
+	}
+}
+
+// A downlink installed with the embedded source keeps the source locator's
+// address, so that it is rewritten when the embed goes away while the
+// locator is missing: a re-advertisement with another TEID and no Source
+// Address must not leave the entry of the old TEID in place.
+func TestApplyMUP_T1ST_GTP4EmbedLosesSourceWhileLocatorMissing(t *testing.T) {
+	const (
+		rd       = "65000:100"
+		uePrefix = "10.1.0.1/32"
+	)
+	fh := newFakeHeadend()
+	vm := vrfbgp.NewManager()
+	bindMUPGTP4Src(t, vm, "vrf-mup", rd, "2001:cafe:0:1::/64")
+	lm := testLocatorManager(t)
+	a := NewApplier(fh, lm, vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t1st := func(teid uint32, source string) bgp.RouteEvent {
+		return bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+			Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: uePrefix, Endpoint: "172.16.0.1",
+			TEID: teid, TEIDLen: 32, QFI: 9, Source: source, SRv6SID: "fd00:2:2:b::",
+		}}
+	}
+	a.Apply(t1st(0x100, "192.0.2.7"))
+	before := fh.v4created[uePrefix]
+	if before == nil {
+		t.Fatal("downlink not installed")
+	}
+	if embed := netip.MustParseAddr("2001:cafe:0:1:c000:207::").As16(); before.SrcAddr != embed {
+		t.Fatalf("src = %v, want the embed %v", netip.AddrFrom16(before.SrcAddr), netip.AddrFrom16(embed))
+	}
+	if err := lm.Delete("LOC1", true); err != nil {
+		t.Fatalf("delete locator: %v", err)
+	}
+	a.Apply(t1st(0x200, ""))
+	after := fh.v4created[uePrefix]
+	if after == nil || after.DstAddr == before.DstAddr {
+		t.Fatal("the downlink kept the SID of the old TEID")
+	}
+	if want := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16(); after.SrcAddr != want {
+		t.Errorf("src = %v, want the locator's %v", netip.AddrFrom16(after.SrcAddr), netip.AddrFrom16(want))
+	}
+}
+
+// The same holds for a downlink installed with the embed before the source
+// locator was registered: the locator seen by a later reconcile that leaves
+// the entry as it is, or, if there never was one, the embedded source the
+// entry holds, carries the rewrite.
+func TestApplyMUP_T1ST_GTP4EmbedInstalledWithoutLocatorLosesSource(t *testing.T) {
+	const (
+		rd       = "65000:100"
+		uePrefix = "10.1.0.1/32"
+	)
+	locSrc := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16()
+	t1st := func(teid uint32, source string) bgp.RouteEvent {
+		return bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+			Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: uePrefix, Endpoint: "172.16.0.1",
+			TEID: teid, TEIDLen: 32, QFI: 9, Source: source, SRv6SID: "fd00:2:2:b::",
+		}}
+	}
+	for _, tc := range []struct {
+		name     string
+		register bool // register the locator, reconcile, then delete it
+	}{
+		{"locator seen in between", true},
+		{"locator never registered", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			vm := vrfbgp.NewManager()
+			bindMUPGTP4Src(t, vm, "vrf-mup", rd, "2001:cafe:0:1::/64")
+			lm := locator.NewManager()
+			a := NewApplier(fh, lm, vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			a.Apply(t1st(0x100, "192.0.2.7"))
+			before := fh.v4created[uePrefix]
+			if before == nil {
+				t.Fatal("downlink not installed with the embed alone")
+			}
+			want := before.SrcAddr
+			if tc.register {
+				loc, _ := testLocatorManager(t).Get("LOC1")
+				if err := lm.Add(&loc); err != nil {
+					t.Fatalf("add locator: %v", err)
+				}
+				if err := a.ReconcileTracked(); err != nil {
+					t.Fatalf("ReconcileTracked: %v", err)
+				}
+				if err := lm.Delete("LOC1", true); err != nil {
+					t.Fatalf("delete locator: %v", err)
+				}
+				want = locSrc
+			}
+			a.Apply(t1st(0x200, ""))
+			after := fh.v4created[uePrefix]
+			if after == nil || after.DstAddr == before.DstAddr {
+				t.Fatal("the downlink kept the SID of the old TEID")
+			}
+			if after.SrcAddr != want {
+				t.Errorf("src = %v, want %v", netip.AddrFrom16(after.SrcAddr), netip.AddrFrom16(want))
+			}
+		})
 	}
 }
 
@@ -1447,6 +1669,78 @@ func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T
 			a.Apply(next)
 			if n := len(a.mupT1ST); n != tc.want {
 				t.Errorf("%d sessions tracked, want %d", n, tc.want)
+			}
+		})
+	}
+}
+
+// A T2ST whose endpoint is the unspecified address names no UPF: it is not
+// an uplink the data plane can key (so no write is tried and retried) and not
+// an anchor for the GTP4 source embed, which would otherwise embed 0.0.0.0
+// ahead of a real endpoint.
+func TestApplyMUP_T2ST_UnspecifiedEndpointIgnored(t *testing.T) {
+	const rd = "65000:100"
+	for _, ep := range []string{"0.0.0.0", "::"} {
+		t.Run(ep, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplierWithGTP4Src(t, fh, rd, "::/0")
+			retries := 0
+			a.SetTrackedRetry(func() { retries++ })
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeT2ST, RD: rd, Endpoint: ep, TEID: 0x100, TEIDLen: 24,
+				SRv6SID: "fd00:3:3:c::",
+			}})
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: "10.1.0.1/32", Endpoint: "172.16.0.1",
+				TEID: 0x100, TEIDLen: 32, QFI: 9, SRv6SID: "fd00:2:2:b::",
+			}})
+			if len(a.mupT2ST) != 0 {
+				t.Errorf("T2ST with endpoint %s tracked", ep)
+			}
+			if retries != 0 {
+				t.Errorf("a retry was asked for %d times", retries)
+			}
+			entry := fh.v4created["10.1.0.1/32"]
+			if entry == nil {
+				t.Fatal("downlink not installed")
+			}
+			if want := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16(); entry.SrcAddr != want {
+				t.Errorf("src = %v, want the locator's %v", netip.AddrFrom16(entry.SrcAddr), netip.AddrFrom16(want))
+			}
+		})
+	}
+}
+
+// A T1ST whose gNB endpoint is the unspecified address or does not parse
+// names no gNB: it installs no downlink, and as a re-advertisement it
+// removes the downlink of the earlier T1ST it replaces on the same path.
+func TestApplyMUP_T1ST_UnusableEndpointReplacesSession(t *testing.T) {
+	const (
+		rd = "65100:1"
+		ue = "10.1.0.1/32"
+	)
+	peer := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8::1")}
+	for _, ep := range []string{"0.0.0.0", "::", "not-an-address"} {
+		t.Run(ep, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplier(t, fh)
+			a.Apply(mupISD(rd, "0.0.0.0/0", "fd00:a:0:1::", bgp.SIDStructure{}))
+			fresh := mupT1ST(rd, "10.1.0.2/32", ep, 0x100, 9, "fd00:2:2:b::")
+			a.Apply(fresh)
+			if fh.v4created["10.1.0.2/32"] != nil {
+				t.Errorf("downlink installed toward gNB %s", ep)
+			}
+			first := mupT1ST(rd, ue, "172.16.0.1", 0x100, 9, "")
+			first.Source = peer
+			a.Apply(first)
+			if fh.v4created[ue] == nil {
+				t.Fatal("downlink not installed")
+			}
+			next := mupT1ST(rd, ue, ep, 0x200, 9, "")
+			next.Source = peer
+			a.Apply(next)
+			if fh.v4created[ue] != nil || len(a.mupT1ST) != 0 {
+				t.Errorf("the replaced downlink stayed (sessions %d)", len(a.mupT1ST))
 			}
 		})
 	}
