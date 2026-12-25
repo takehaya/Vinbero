@@ -165,7 +165,10 @@ type Manager struct {
 	// ifindexExists tells a deleted interface from a renamed one
 	// (IfindexExists; tests replace it).
 	ifindexExists func(ifindex uint32) (bool, error)
-	logger        *zap.Logger
+	// portCheck tells whether the data plane is still on the interface of
+	// an ifindex (SetPortCheck); nil when nothing tells. Guarded by mu.
+	portCheck func(ifindex uint32) (bool, error)
+	logger    *zap.Logger
 	// store receives the persistent state on Save; nil until SetStore. dirty
 	// says the state changed since the last successful Save, guarded by mu.
 	// saveMu spans the snapshot and the write so an older snapshot cannot
@@ -193,10 +196,12 @@ type Manager struct {
 	// sets restoreDone. Guarded by mu.
 	restored    map[string]struct{}
 	restoreDone bool
-	// goneMu guards goneACs, the ACs Reconcile has already warned
-	// about, so a stale AC is reported once rather than on every reconcile.
-	goneMu  sync.Mutex
-	goneACs map[runtimeACKey]struct{}
+	// goneMu guards goneACs and renamedACs, the ACs Reconcile has already
+	// warned about as gone or as renamed, so a stale AC is reported once
+	// rather than on every reconcile.
+	goneMu     sync.Mutex
+	goneACs    map[runtimeACKey]struct{}
+	renamedACs map[runtimeACKey]struct{}
 	// resolved is the interface name -> ifindex mapping of the last
 	// reconcile, and confirm the check that lets the next reuse an entry
 	// (CacheResolved; nil asks the resolver every time). Guarded by
@@ -217,6 +222,9 @@ type Manager struct {
 	// deleting are the VRFs whose deletion has started (StartDelete):
 	// LookupID refuses them. Guarded by mu.
 	deleting map[string]struct{}
+	// symIRBL3 counts, per L3 VRF name, the Symmetric IRB facets that
+	// route into it (IsSymmetricIRBL3). Guarded by mu.
+	symIRBL3 map[string]int
 }
 
 type runtimeACKey struct {
@@ -238,7 +246,9 @@ func NewManager() *Manager {
 		unsavedDeletes: make(map[string]uint64),
 		configOrigin:   make(map[string]struct{}),
 		goneACs:        make(map[runtimeACKey]struct{}),
+		renamedACs:     make(map[runtimeACKey]struct{}),
 		deleting:       make(map[string]struct{}),
+		symIRBL3:       make(map[string]int),
 	}
 }
 
@@ -551,6 +561,7 @@ func (m *Manager) RemoveAC(name string, ac AC) (removed bool) {
 	}
 	m.goneMu.Lock()
 	delete(m.goneACs, runtimeACKey{name, ac})
+	delete(m.renamedACs, runtimeACKey{name, ac})
 	m.goneMu.Unlock()
 	return removed
 }
@@ -629,6 +640,7 @@ func (m *Manager) DeleteIfBare(name string, id uint32) bool {
 }
 
 func (m *Manager) deleteLocked(name string, v *VRF) {
+	m.noteIRBLocked(v.IRB, -1)
 	delete(m.byName, name)
 	delete(m.byID, v.ID)
 	delete(m.deleting, name)
@@ -1665,6 +1677,12 @@ type resolvedACs struct {
 	programmed map[runtimeACKey]uint32
 	// configSkipped: an AC of the config is left out.
 	configSkipped bool
+	// renamed are the runtime ACs whose name no interface has while the
+	// interface they had is still there: they keep its ifindex.
+	renamed map[runtimeACKey]bool
+	// claimed are the runtime ACs left out because an AC of another VRF
+	// (the vrf_id) resolved by name to the port they would keep.
+	claimed map[runtimeACKey]uint32
 }
 
 func (r resolvedACs) equal(o resolvedACs) bool {
@@ -1695,7 +1713,7 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 		}
 		if last == nil && !res.configSkipped || last != nil && res.equal(*last) {
 			m.setResolved(r.next)
-			m.noteSkipped(snaps, res.programmed)
+			m.noteSkipped(snaps, res)
 			return res, nil
 		}
 		last = &res
@@ -1704,49 +1722,112 @@ func (m *Manager) resolveACs(snaps []acSnapshot, resolve func(string) (uint32, e
 }
 
 func (m *Manager) resolveACsOnce(snaps []acSnapshot, r *acResolver) (resolvedACs, error) {
-	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}}
+	res := resolvedACs{mapping: map[bpf.IngressACKey]uint32{}, programmed: map[runtimeACKey]uint32{}, renamed: map[runtimeACKey]bool{}, claimed: map[runtimeACKey]uint32{}}
+	var kept []keptAC
 	for _, s := range snaps {
 		for _, ac := range s.acs {
-			key := runtimeACKey{s.name, ac}
-			idx, err := r.ifindex(ac.Interface)
-			if errors.Is(err, ErrInterfaceGone) {
-				err = m.mayBeGone(s, ac, err)
-				if err == nil {
-					res.configSkipped = res.configSkipped || !s.runtime[ac]
-					if s.withIf[ac] {
-						res.gone = append(res.gone, key)
-					} else {
-						res.programmed[key] = 0
-					}
-					continue
-				}
-			}
+			idx, ok, err := m.resolveAC(r, &res, s, ac)
 			if err != nil {
 				return resolvedACs{}, fmt.Errorf("vrf %q: resolve %q: %w", s.name, ac.Interface, err)
 			}
-			// AddAC blocks the same {interface, vlan} across VRFs, but two
-			// distinct interface names can still resolve to one ifindex; surface
-			// that as a fatal config error rather than letting classification
-			// depend on iteration order.
-			mk := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
-			if owner, dup := res.mapping[mk]; dup && owner != s.id {
-				return resolvedACs{}, fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
-					s.name, idx, ac.VLAN, owner)
+			switch {
+			case !ok:
+			case res.renamed[runtimeACKey{s.name, ac}]:
+				kept = append(kept, keptAC{s, ac, idx})
+			default:
+				if err := res.claim(s, ac, idx); err != nil {
+					return resolvedACs{}, err
+				}
 			}
-			res.mapping[mk] = s.id
-			res.programmed[key] = idx
 		}
+	}
+	// An AC whose interface has its name wins the port over one kept on a
+	// renamed interface, whatever the order of the VRFs: the interface was
+	// renamed to the name another VRF's AC waited for (or names it now).
+	for _, k := range kept {
+		key := runtimeACKey{k.s.name, k.ac}
+		owner, dup := res.mapping[bpf.IngressACKey{Ifindex: k.idx, VlanId: k.ac.VLAN}]
+		if !dup || owner == k.s.id {
+			res.mapping[bpf.IngressACKey{Ifindex: k.idx, VlanId: k.ac.VLAN}] = k.s.id
+			res.programmed[key] = k.idx
+			continue
+		}
+		delete(res.renamed, key)
+		res.claimed[key] = owner
+		res.leaveOut(k.s, k.ac)
 	}
 	return res, nil
 }
 
-// noteSkipped warns about the ACs the reconcile skips, each once per
-// disappearance.
-func (m *Manager) noteSkipped(snaps []acSnapshot, programmed map[runtimeACKey]uint32) {
+// keptAC is a runtime AC kept on the ifindex its interface had (mayBeGone).
+type keptAC struct {
+	s   acSnapshot
+	ac  AC
+	idx uint32
+}
+
+// claim puts ac, resolved to idx, into the mapping. AddAC blocks the same
+// {interface, vlan} across VRFs, but two distinct interface names can still
+// resolve to one ifindex; that is a fatal config error rather than a
+// classification that depends on iteration order.
+func (res *resolvedACs) claim(s acSnapshot, ac AC, idx uint32) error {
+	mk := bpf.IngressACKey{Ifindex: idx, VlanId: ac.VLAN}
+	if owner, dup := res.mapping[mk]; dup && owner != s.id {
+		return fmt.Errorf("vrf %q: ingress {ifindex %d, vlan %d} already claimed by vrf_id %d (two interfaces resolve to the same ifindex)",
+			s.name, idx, ac.VLAN, owner)
+	}
+	res.mapping[mk] = s.id
+	res.programmed[runtimeACKey{s.name, ac}] = idx
+	return nil
+}
+
+// resolveAC returns the ifindex of ac's interface, and false when the
+// reconcile leaves ac out, which it records in res. Caller resolves with r.
+func (m *Manager) resolveAC(r *acResolver, res *resolvedACs, s acSnapshot, ac AC) (uint32, bool, error) {
+	idx, err := r.ifindex(ac.Interface)
+	if !errors.Is(err, ErrInterfaceGone) {
+		return idx, err == nil, err
+	}
+	keep, err := m.mayBeGone(s, ac, err)
+	if err != nil {
+		return 0, false, err
+	}
+	if keep != 0 {
+		res.renamed[runtimeACKey{s.name, ac}] = true
+		return keep, true, nil
+	}
+	res.leaveOut(s, ac)
+	return 0, false, nil
+}
+
+// leaveOut records that the reconcile leaves ac out as one whose interface
+// is gone: a runtime AC that goes with its interface is removed, any other
+// is skipped.
+func (res *resolvedACs) leaveOut(s acSnapshot, ac AC) {
+	key := runtimeACKey{s.name, ac}
+	res.configSkipped = res.configSkipped || !s.runtime[ac]
+	if s.withIf[ac] {
+		res.gone = append(res.gone, key)
+	} else {
+		res.programmed[key] = 0
+	}
+}
+
+// noteSkipped warns about the ACs the reconcile skips, and the runtime ACs
+// it keeps on a renamed interface, each once per disappearance.
+func (m *Manager) noteSkipped(snaps []acSnapshot, res resolvedACs) {
 	for _, s := range snaps {
 		for _, ac := range s.acs {
 			key := runtimeACKey{s.name, ac}
-			switch idx, ok := programmed[key]; {
+			if res.renamed[key] {
+				m.warnRenamed(key, res.programmed[key])
+			} else {
+				m.noteRenamed(key, false)
+			}
+			if owner, ok := res.claimed[key]; ok {
+				m.warnClaimed(key, owner, s.withIf[ac])
+			}
+			switch idx, ok := res.programmed[key]; {
 			case ok && idx == 0:
 				m.warnGone(key, s.runtime[ac])
 			case ok:
@@ -1756,31 +1837,101 @@ func (m *Manager) noteSkipped(snaps []acSnapshot, programmed map[runtimeACKey]ui
 	}
 }
 
-// mayBeGone returns nil when a reconcile may leave out ac, whose name no
-// interface has (goneErr), and otherwise the error that fails it: a
-// config-declared AC that never resolved, at start, or one the API is adding
-// is a mistake to report. So is a config-declared AC whose interface is still
-// there under another name: without its entry the port's packets would be
-// classified into the global VRF.
-func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) error {
-	if s.runtime[ac] {
-		return nil
-	}
+// mayBeGone decides about ac, whose name no interface has (goneErr). It
+// returns 0 when a reconcile may leave ac out, and otherwise the ifindex
+// whose entry ac keeps or the error that fails the reconcile. A
+// config-declared AC that never resolved, at start, or one the API is
+// adding is a mistake to report. An AC whose interface is still there under
+// another name, with the data plane on it (SetPortCheck), or may be, must
+// keep its port: without its entry the port's packets would be classified
+// into the global VRF. A runtime AC keeps the
+// ifindex it had, with a warning, so that one rename does not fail every
+// AC and policy change; a config-declared one fails the reconcile, which
+// leaves ingress_vrf_map as it is.
+func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) (uint32, error) {
 	last, ok := s.programmed[ac]
-	if !ok {
-		return goneErr
-	}
-	if last == 0 {
-		return nil
+	if !ok || last == 0 {
+		if s.runtime[ac] || ok {
+			return 0, nil
+		}
+		return 0, goneErr
 	}
 	exists, err := m.ifindexExists(last)
-	if err != nil {
-		return fmt.Errorf("%w; check whether ifindex %d, which it had, still exists: %w", goneErr, last, err)
+	if check := m.portChecker(); exists && err == nil && check != nil {
+		exists, err = check(last)
 	}
-	if exists {
-		return fmt.Errorf("%w; ifindex %d, which it had, still exists under another name", goneErr, last)
+	switch {
+	case s.runtime[ac] && (exists || err != nil):
+		return last, nil
+	case s.runtime[ac], err == nil && !exists:
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("%w; check whether ifindex %d, which it had, still exists: %w", goneErr, last, err)
+	default:
+		return 0, fmt.Errorf("%w; ifindex %d, which it had, still exists under another name", goneErr, last)
 	}
-	return nil
+}
+
+// SetPortCheck sets what tells whether the data plane is still on the
+// interface of an ifindex (vinbero.Vinbero.HoldsPort). An AC whose name no
+// interface has keeps the port of the ifindex it last had only while check
+// says so too, besides the ifindex existing: an interface that took the
+// ifindex of a deleted one is not the AC's. Without it, the ifindex
+// existing is enough.
+func (m *Manager) SetPortCheck(check func(ifindex uint32) (bool, error)) {
+	m.mu.Lock()
+	m.portCheck = check
+	m.mu.Unlock()
+}
+
+func (m *Manager) portChecker() func(ifindex uint32) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.portCheck
+}
+
+// warnRenamed warns once per rename that a runtime AC keeps the port of
+// ifindex, which no longer has the AC's name.
+func (m *Manager) warnRenamed(key runtimeACKey, ifindex uint32) {
+	if !m.noteRenamed(key, true) {
+		return
+	}
+	m.logger.Warn("AC's interface has another name now (renamed, or this cannot be checked); the port stays in the VRF until "+
+		"the interface is deleted or the AC is removed (vinbero vrf ac-remove), after which it can be added under the new name. "+
+		"After a restart before that, this AC no longer holds the port: it names the old name",
+		zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN),
+		zap.Uint32("ifindex", ifindex))
+}
+
+// warnClaimed warns once that a runtime AC, whose interface has another
+// name now, lost its port to an AC of another VRF (owner, the vrf_id) that
+// names the interface by its new name. It counts as a disappearance, so the
+// skip that follows is not reported again.
+func (m *Manager) warnClaimed(key runtimeACKey, owner uint32, withIf bool) {
+	if !m.noteGone(key, true) {
+		return
+	}
+	what := "it is skipped until it is removed (vinbero vrf ac-remove)"
+	if withIf {
+		what = "it goes as one whose interface is gone (remove_with_interface)"
+	}
+	m.logger.Warn("AC's interface has another name now, which an AC of another VRF names: that AC takes the port, and "+what,
+		zap.String("vrf", key.vrf), zap.String("interface", key.ac.Interface), zap.Uint16("vlan", key.ac.VLAN),
+		zap.Uint32("claimed_by_vrf_id", owner))
+}
+
+// noteRenamed records whether a runtime AC is kept on a renamed interface
+// and reports whether that is news.
+func (m *Manager) noteRenamed(key runtimeACKey, renamed bool) bool {
+	m.goneMu.Lock()
+	defer m.goneMu.Unlock()
+	_, known := m.renamedACs[key]
+	if renamed {
+		m.renamedACs[key] = struct{}{}
+	} else {
+		delete(m.renamedACs, key)
+	}
+	return renamed && !known
 }
 
 // warnGone warns once per disappearance that the AC is skipped, and says what
@@ -1846,6 +1997,7 @@ func (m *Manager) dropGoneACs(gone []runtimeACKey) (dropped bool) {
 		delete(m.runtimeACs, key)
 		m.goneMu.Lock()
 		delete(m.goneACs, key)
+		delete(m.renamedACs, key)
 		m.goneMu.Unlock()
 		m.dirty = true
 		dropped = true
