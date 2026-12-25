@@ -253,36 +253,72 @@ func enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int) (func(), e
 }
 
 // replaceIRBAddrs installs new Anycast addresses before deleting stale ones
-// (make-before-break) so an add failure never leaves the bridge without its prior IPs.
+// (make-before-break) so an add failure never leaves the bridge without its
+// prior IPs. The rollback takes off only the addresses the bridge did not
+// have before the call, and puts back the prior ones it deleted: a start or
+// a first attach over a bridge that has an anycast address already (the
+// previous run's, or the operator's) keeps it when a later step fails.
 func replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, prevIPv4, prevIPv6 string, rollbackSteps *[]func()) error {
 	bridgeName := brLink.Attrs().Name
-	if params.v4 != nil {
-		if err := netlink.AddrReplace(brLink, params.v4); err != nil {
-			return fmt.Errorf("set anycast_ipv4 %s on %s: %w", params.v4Str, bridgeName, err)
+	had, err := linkAddrSet(brLink)
+	if err != nil {
+		return fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
+	}
+	for _, a := range []struct {
+		addr      *netlink.Addr
+		key, cidr string
+	}{{params.v4, "anycast_ipv4", params.v4Str}, {params.v6, "anycast_ipv6", params.v6Str}} {
+		if a.addr == nil {
+			continue
 		}
-		if params.v4Str != prevIPv4 {
-			*rollbackSteps = append(*rollbackSteps, func() { _ = netlink.AddrDel(brLink, params.v4) })
+		if err := netlink.AddrReplace(brLink, a.addr); err != nil {
+			return fmt.Errorf("set %s %s on %s: %w", a.key, a.cidr, bridgeName, err)
+		}
+		if !had[a.addr.IPNet.String()] {
+			addr := a.addr
+			*rollbackSteps = append(*rollbackSteps, func() { _ = netlink.AddrDel(brLink, addr) })
 		}
 	}
-	if params.v6 != nil {
-		if err := netlink.AddrReplace(brLink, params.v6); err != nil {
-			return fmt.Errorf("set anycast_ipv6 %s on %s: %w", params.v6Str, bridgeName, err)
+	for _, p := range []struct{ key, prev, cur string }{
+		{"anycast_ipv4", prevIPv4, params.v4Str}, {"anycast_ipv6", prevIPv6, params.v6Str},
+	} {
+		if p.prev == "" || p.prev == p.cur {
+			continue
 		}
-		if params.v6Str != prevIPv6 {
-			*rollbackSteps = append(*rollbackSteps, func() { _ = netlink.AddrDel(brLink, params.v6) })
+		if err := delAddrCIDR(brLink, p.prev); err != nil {
+			return fmt.Errorf("remove prior %s %s from %s: %w", p.key, p.prev, bridgeName, err)
 		}
-	}
-	if prevIPv4 != "" && prevIPv4 != params.v4Str {
-		if err := delAddrCIDR(brLink, prevIPv4); err != nil {
-			return fmt.Errorf("remove prior anycast_ipv4 %s from %s: %w", prevIPv4, bridgeName, err)
-		}
-	}
-	if prevIPv6 != "" && prevIPv6 != params.v6Str {
-		if err := delAddrCIDR(brLink, prevIPv6); err != nil {
-			return fmt.Errorf("remove prior anycast_ipv6 %s from %s: %w", prevIPv6, bridgeName, err)
+		if addr, err := parseAnycastAddr(p.prev); err == nil && had[addr.IPNet.String()] {
+			*rollbackSteps = append(*rollbackSteps, func() { _ = netlink.AddrReplace(brLink, addr) })
 		}
 	}
 	return nil
+}
+
+// linkAddrSet returns the addresses of link, as prefixes, of both families.
+func linkAddrSet(link netlink.Link) (map[string]bool, error) {
+	list, err := netlink.AddrList(link, netlink.FAMILY_ALL)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(list))
+	for _, a := range list {
+		set[a.IPNet.String()] = true
+	}
+	return set, nil
+}
+
+// parseAnycastAddr parses a recorded anycast address the way
+// parseIRBNetlinkParams does: an IPv6 one without DAD.
+func parseAnycastAddr(cidr string) (*netlink.Addr, error) {
+	addr, err := netlink.ParseAddr(cidr)
+	if err != nil {
+		return nil, err
+	}
+	if addr.IP.To4() == nil {
+		addr.Flags = unix.IFA_F_NODAD
+	}
+	return addr, nil
 }
 
 func (m *ResourceManager) teardownIRBNetlink(tracked ManagedIRB) error {
