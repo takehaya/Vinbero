@@ -2882,11 +2882,14 @@ func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
 // Seeding the allocator above this value keeps ids disjoint from whatever
 // survived.
 //
-// Both sources matter. The headend maps give the ids that are actually
-// referenced, which is the correctness requirement: reassigning one of them
-// mis-steers live traffic. sr_policy_map adds the ids that hold an
-// installed transport list, so a new policy does not overwrite a surviving
-// one that no entry happens to reference yet.
+// Both sources matter. The headend maps and ecmp_path_map give the ids
+// that are actually referenced, which is the correctness requirement:
+// reassigning one of them mis-steers live traffic. An ECMP member carries
+// its own policy_id, so a path of a group can refer to an id that no
+// headend entry names (only the first path's id is copied into the
+// headend entry). sr_policy_map adds the ids that hold an installed
+// transport list, so a new policy does not overwrite a surviving one that
+// no entry happens to reference yet.
 func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 	var highest uint32
 	raise := func(id uint32) {
@@ -2927,6 +2930,15 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 	}
 	if err := iter.Err(); err != nil {
 		return 0, fmt.Errorf("iterate headend v6 map: %w", err)
+	}
+
+	var pk EcmpPathKey
+	iter = m.objs.EcmpPathMap.Iterate()
+	for iter.Next(&pk, &entry) {
+		raise(entry.PolicyId)
+	}
+	if err := iter.Err(); err != nil {
+		return 0, fmt.Errorf("iterate ecmp path map: %w", err)
 	}
 	return highest, nil
 }
