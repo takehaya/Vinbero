@@ -89,6 +89,12 @@ inner はサービス由来で信頼境界の外側です。この変更前は l
 
 FIB miss の扱いは AS / AD と AM で分けます。AS と AD は復路で新しい outer encapsulation を組み立てるため、FIB miss を XDP_DROP に統一します。組み立て済みの SR パケットを service 側の kernel stack に渡すのは意図した経路ではないためです。AM は service 由来の well-formed な SRv6 パケットの DA を書き換えるだけで新規に組み立てないため、FIB miss 時に kernel へ渡して routing させるのは妥当です。
 
+## このノードの次の segment
+
+proxy の次の segment が同じノードの SID のことがあります。たとえば egress PE で VPN の decap の前に firewall を置く `[End.AS, End.DT4]` です。この SID を FIB で引くと、パケットを捨てるか (経路が無い、ノードのアドレス、blackhole)、encap したままノードの外へ送ってしまいます (SID を含む経路がある)。そこで復路は FIB を引く前に新しい DA を `sid_function_map` で引き、見つかればその SID の behavior を同じ処理の中で動かします。End と同じです ([forwarding_model.md](forwarding_model.md#転送の-lookup-chain))。End.AS と End.AD は先に outer header を組み立て、End.AM は先に DA を戻します。その先のパケットの扱いは次の SID の behavior が決め、その SID 自身の FIB miss の扱いもそれに従います。AS と AD の復路は FIB miss で捨てますが、End はそのようなパケットを kernel へ渡します。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel の tail call の上限、または program の無い slot) は、パケットを捨てて `LOCAL_HANDOFF_DROP` を数えます。
+
+これは global VRF の IFACE-IN だけです。tenant の VRF の AC である IFACE-IN では、復路はこれまでどおり次の segment を FIB で引くので、tenant の回線はこの経路で local SID に届きません ([vrf.md](vrf.md#local-sid-と-ac))。そのような chain の次の segment は別のノードに置いてください。global VRF では、End.AS は次の segment を operator が設定した静的な CACHE から、End.AD は SR domain から proxy SID に届いた SRv6 パケットから cache した header から取ります。End.AM は service が返すパケットの SRH から取ります。その SRH を書くのは service で、DA の確認が縛るのは service 自身も書く Segment List[0] だけなので、service はこのノードの SID を含めてどの SID でも指定できます。これは global VRF が proxy の回線ではないどの port にも与える範囲です。そのような port では local SID が動くためです。この範囲を持たせてはいけない service は、tenant の VRF の AC に置いてください。
+
 front door は、circuit の payload 型に合わないフレーム (IPv4 circuit の ARP など) を kernel に渡します。L3 circuit では、payload 型に合っていても次のパケットを kernel に渡します。Neighbor Discovery や link-local と multicast 宛てのパケットを drop したり proxy へ encap したりすると、circuit の neighbour 状態や routing protocol を維持できないためです。予約済みの IPv4 の 240.0.0.0/4 も、unicast の宛先としては使わないので kernel に渡します。
 
 - IPv6: Neighbor Discovery のメッセージ (ICMPv6 の type 133 から 137。gateway の global アドレスへの unicast の Neighbor Solicitation も含みます)、multicast (ff00::/8) と link-local (fe80::/10) 宛て。判定は headend の lookup と同じです ([forwarding_model.md](forwarding_model.md))

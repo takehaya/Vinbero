@@ -36,7 +36,7 @@ func sidFunctionCommand() *cli.Command {
 					&cli.StringFlag{Name: "nexthop", Usage: "Next-hop address (End.X, uA, End.X(REP), End.DX6: IPv6; End.DX4: IPv4); a link-local one names its interface: fe80::1%eth0, or --oif"},
 					&cli.UintFlag{Name: "oif", Usage: "Output interface index (required for End.DX2; the interface of a link-local End.X, uA, End.X(REP) or End.DX6 nexthop)"},
 					&cli.StringFlag{Name: "flavor", Usage: "SRv6 flavor (PSP, USP, USD)"},
-					&cli.StringFlag{Name: "segments", Usage: "Policy segment list, comma-separated IPv6 (End.B6: 1 to 9, End.B6.Encaps: 1 to 10)"},
+					&cli.StringFlag{Name: "segments", Usage: "Policy segment list, comma-separated IPv6 (End.B6: 1 to 9, End.B6.Encaps and End.M.GTP6.D: 1 to 10)"},
 					&cli.StringFlag{Name: "headend-mode", Usage: "Policy mode: H_INSERT or H_INSERT_RED for End.B6, H_ENCAPS or H_ENCAPS_RED for End.B6.Encaps"},
 					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in the SID: 0..7 for END_M_GTP4_E, 1..11 for END_M_GTP6_D (required: 0 would overwrite the last SID's locator), 0..11 for END_M_GTP6_E and END_M_GTP6_D_DI (which does not read it) (END_M_GTP4_E/END_M_GTP6_E need a trigger prefix of at most offset*8 bits, e.g. /56 for 7)"},
 					&cli.StringFlag{Name: "gtp-v4-src-addr", Usage: "GTP4 outer IPv4 source address (for End.M.GTP4.E)"},

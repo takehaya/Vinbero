@@ -49,16 +49,17 @@ Devices attached over RPC are recorded, by name and mode, under `devices` in the
 
 The startup order is as follows.
 
-1. Attach `internal.devices`. If this fails, startup is aborted
-2. `netresource.Reconcile` restores the VRFs and bridges
-3. Attach the `devices` in the state again, in their recorded modes
+1. `netresource.Reconcile` restores the VRFs and bridges
+2. The VRF objects are restored, `ingress_vrf_map` and the policy are written ([vrf.md](vrf.md#persistence-and-boot)), and the entries the previous BGP applier wrote are cleaned up ([vrf.md](vrf.md#removing-bgp-entries-at-startup))
+3. Attach `internal.devices`. If this fails, startup is aborted
+4. Attach the `devices` in the state again, in their recorded modes
 
-Step 3 is not fail-closed, so that one veth does not stop the data plane of the whole node.
+Step 4 is not fail-closed, so that one veth does not stop the data plane of the whole node.
 
 - Entries whose interface is gone (the pod went away while the daemon was stopped, or the host rebooted) and entries with an invalid mode are dropped from the state with a warning
 - Entries that failed to attach for any other reason stay in the state with a warning, so that a transient failure does not make the daemon forget the device. They are attached again at the next startup, and if they are no longer needed, `DeviceDetach` removes the record
 - Entries whose name has moved to `internal.devices` are dropped, because the config now owns them
-- With `graceful_restart`, steps 1 and 3 take over the pinned links, and only the devices whose link could not be taken over are attached anew. After step 3, pins that no device took over (devices removed from the config, devices dropped from the state, devices that could not be attached again) are removed. `DeviceDetach` and the disappearance of an interface also remove the pin
+- With `graceful_restart`, steps 3 and 4 take over the pinned links, and only the devices whose link could not be taken over are attached anew. After step 4, pins that no device took over (devices removed from the config, devices dropped from the state, devices that could not be attached again) are removed. `DeviceDetach` and the disappearance of an interface also remove the pin
 
 If writing the state fails, the result of the attach / detach is kept and an error is returned. A retried attach also rewrites the state. A retried detach rewrites the state and succeeds even if the device is already detached.
 
@@ -122,7 +123,7 @@ The devmap and `bum_tx_map` of xdp-mode BUM ([bum_mode.md](bum_mode.md)) are bui
 
 ## Mutual exclusion
 
-`pkg/vinbero` guards the attach table with a single mutex. Attach, detach, list, the re-attach at startup and the bulk detach at shutdown all run under this mutex, and the state file is written inside it too. So even if an attach and a detach of the same interface run concurrently, their order in the kernel and in the state cannot be swapped. The `DeviceService` handlers hold no lock.
+`pkg/vinbero` guards the attach table with a single mutex. Attach, detach, list, the re-attach at startup and the bulk detach at shutdown all run under this mutex, and so does the change to the state in memory. A runtime attach or detach waits for the state file to be written after it lets go of the mutex, so the attaches and detaches made meanwhile share one write (a retried detach of a device that is no longer attached writes under the mutex). So even if an attach and a detach of the same interface run concurrently, their order in the kernel and in the state cannot be swapped. The `DeviceService` handlers hold no lock.
 
 ## Related documents
 
