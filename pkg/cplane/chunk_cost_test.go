@@ -1,10 +1,12 @@
 package cplane
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -52,11 +54,36 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 	for range 100_000 {
 		attrs.AdvertisedRoutes[0].LargeCommunities = append(attrs.AdvertisedRoutes[0].LargeCommunities, &v1.PluginLargeCommunity{})
 	}
+	cases := map[string][]byte{}
 	for name, m := range map[string]*v1.PluginApplyChunk{
 		"empty headends": empties, "empty segments": segments, "sources": sources,
 		"groups": groups, "route attributes": attrs,
 	} {
-		raw := marshal(t, m)
+		cases[name] = marshal(t, m)
+	}
+	// Counts across the growth steps of a slice and its size classes.
+	for _, n := range []int{1, 7, 255, 257, 1000, 4097, 30_001, 69_805, 150_000} {
+		m := &v1.PluginApplyChunk{}
+		for range n {
+			m.HeadendEntries = append(m.HeadendEntries, &v1.PluginHeadendEntry{})
+		}
+		cases[fmt.Sprintf("%d empty headends", n)] = marshal(t, m)
+		cases[fmt.Sprintf("%d empty segments", n)] = marshal(t, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{{Segments: make([]string, n)}}})
+	}
+	// A group whose sources come in packed records of one value each:
+	// every record makes the decoder reallocate the whole slice.
+	var group []byte
+	group = protowire.AppendTag(group, 1, protowire.BytesType)
+	group = protowire.AppendString(group, "k")
+	for range 5000 {
+		group = protowire.AppendTag(group, 3, protowire.BytesType)
+		group = protowire.AppendBytes(group, []byte{0})
+	}
+	var records []byte
+	records = protowire.AppendTag(records, 9, protowire.BytesType)
+	records = protowire.AppendBytes(records, group)
+	cases["packed records of one source"] = records
+	for name, raw := range cases {
 		cost, err := chunkCost(raw)
 		if err != nil {
 			t.Fatal(err)

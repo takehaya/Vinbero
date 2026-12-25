@@ -3,6 +3,7 @@ package cplane
 import (
 	"fmt"
 	"reflect"
+	"sort"
 	"sync"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -13,23 +14,21 @@ import (
 )
 
 const (
-	// costStringSlack is what a decoded string or bytes value costs beyond
-	// its wire bytes: its allocation rounded up to a size class.
-	costStringSlack = 16
 	// costMaxDepth bounds how deep the walk follows nested messages.
 	costMaxDepth = 32
 	// countedFields is how many field numbers a message's repeated fields
-	// are counted for; a list above it is charged as the largest growth.
+	// are counted for. No message a chunk carries has a field above it;
+	// a list above it is charged as the largest growth of each element.
 	countedFields = 32
 	// maxGrowth is the most a slice grown one append at a time allocates
 	// over its life, per element of its final length.
-	maxGrowth = 5
+	maxGrowth = 6
 )
 
 // chunkCost is what decoding the chunk allocates: its wire bytes, plus the
-// struct of every message in it at any depth, the slack of every string
-// and bytes value, and the arrays every repeated field allocates as it
-// grows to its length. It reads the wire format without decoding, so a
+// struct of every message in it at any depth, the allocation of every
+// string and bytes value, and the arrays every repeated field allocates as
+// it grows to its length. It reads the wire format without decoding, so a
 // chunk is measured before the host allocates anything for it.
 //
 // The wire bytes alone bound nothing: an empty element is two bytes on the
@@ -50,7 +49,9 @@ func messageCost(raw []byte, md protoreflect.MessageDescriptor, depth int) (int,
 		return 0, fmt.Errorf("message nested deeper than %d", costMaxDepth)
 	}
 	cost := len(raw) + structSize(md)
+	// lists counts the elements of each repeated field so far.
 	var lists [countedFields]int
+	var appended [countedFields]bool
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		if n < 0 {
@@ -74,83 +75,133 @@ func messageCost(raw []byte, md protoreflect.MessageDescriptor, depth int) (int,
 		if !fd.IsList() {
 			continue
 		}
-		if typ == protowire.BytesType && fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind &&
-			fd.Kind() != protoreflect.StringKind && fd.Kind() != protoreflect.BytesKind {
-			// Packed scalars are counted first and allocated once.
-			cost += roundClass(elements * elementSize(fd))
+		size, scan := elementSize(fd)
+		if int(num) >= countedFields {
+			cost += elements * maxGrowth * size
 			continue
 		}
-		if int(num) < countedFields {
-			lists[num] += elements
+		if isPacked(fd, typ) {
+			// Each packed record reallocates the slice to its new length
+			// at once, copying what it held: records of one value each
+			// cost the square of their number.
+			alloc, _ := allocSize((lists[num]+elements)*size, scan)
+			cost += alloc
 		} else {
-			cost += elements * maxGrowth * elementSize(fd)
+			appended[num] = true
 		}
+		lists[num] += elements
 	}
 	for num, k := range lists {
-		if k > 0 {
-			cost += growthCost(k, elementSize(md.Fields().ByNumber(protowire.Number(num))))
+		if appended[num] {
+			size, scan := elementSize(md.Fields().ByNumber(protowire.Number(num)))
+			cost += growthCost(k, size, scan)
 		}
 	}
 	return cost, nil
+}
+
+// isPacked reports whether a field occurrence is a packed record of
+// scalars.
+func isPacked(fd protoreflect.FieldDescriptor, typ protowire.Type) bool {
+	switch fd.Kind() {
+	case protoreflect.MessageKind, protoreflect.GroupKind, protoreflect.StringKind, protoreflect.BytesKind:
+		return false
+	}
+	return typ == protowire.BytesType
 }
 
 // fieldCost is what one occurrence of field fd on the wire costs beyond
 // its wire bytes and the slice of a repeated field, and how many elements
 // it adds to that slice.
 func fieldCost(fd protoreflect.FieldDescriptor, typ protowire.Type, value []byte, depth int) (int, int, error) {
-	switch fd.Kind() {
+	kind := fd.Kind()
+	if typ != protowire.BytesType {
+		return 0, 1, nil // a scalar, or a wire type the decoder refuses
+	}
+	inner, n := protowire.ConsumeBytes(value)
+	if n < 0 {
+		return 0, 0, protowire.ParseError(n)
+	}
+	switch kind {
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		if typ != protowire.BytesType {
-			return 0, 1, nil // refused by the decoder
-		}
-		inner, n := protowire.ConsumeBytes(value)
-		if n < 0 {
-			return 0, 0, protowire.ParseError(n)
-		}
 		c, err := messageCost(inner, fd.Message(), depth+1)
 		return c, 1, err
 	case protoreflect.StringKind, protoreflect.BytesKind:
-		return costStringSlack, 1, nil
+		// The value's own allocation, past the wire bytes counted already.
+		alloc, _ := allocSize(len(inner), false)
+		return alloc - len(inner), 1, nil
 	}
-	if fd.IsList() && typ == protowire.BytesType {
-		inner, n := protowire.ConsumeBytes(value)
-		if n < 0 {
-			return 0, 0, protowire.ParseError(n)
-		}
-		return 0, packedCount(fd.Kind(), inner), nil
-	}
-	return 0, 1, nil
+	return 0, packedCount(kind, inner), nil
 }
 
 // elementSize is the size of one element of the slice of repeated field
-// fd: a pointer for a message, a header for a string, at most a word for a
-// scalar.
-func elementSize(fd protoreflect.FieldDescriptor) int {
+// fd, and whether the slice holds pointers: a pointer for a message, a
+// header for a string or bytes, at most a word for a scalar.
+func elementSize(fd protoreflect.FieldDescriptor) (int, bool) {
 	switch fd.Kind() {
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		return 8
-	case protoreflect.StringKind, protoreflect.BytesKind:
-		return 16
+		return 8, true
+	case protoreflect.StringKind:
+		return 16, true
+	case protoreflect.BytesKind:
+		return 24, true
 	}
-	return 8
+	return 8, false
 }
 
 // growthCost is what a slice of k elements of size bytes allocates when
-// it is grown one append at a time: every array it outgrows and the last.
-func growthCost(k, size int) int {
+// it is grown one append at a time: every array it outgrows and the last,
+// as the runtime grows and rounds it.
+func growthCost(k, size int, scan bool) int {
 	total := 0
 	for c := 0; c < k; {
-		switch {
-		case c == 0:
-			c = 1
-		case c < 256:
-			c *= 2
-		default:
-			c += (c + 3*256) / 4
-		}
-		total += roundClass(c * size)
+		alloc, usable := allocSize(nextCap(c+1, c)*size, scan)
+		total += alloc
+		c = usable / size
 	}
 	return total
+}
+
+// nextCap is the capacity append grows a slice of capacity old to when it
+// needs newLen (runtime.nextslicecap).
+func nextCap(newLen, old int) int {
+	if newLen > 2*old {
+		return newLen
+	}
+	if old < 256 {
+		return 2 * old
+	}
+	c := old
+	for c < newLen {
+		c += (c + 3*256) >> 2
+	}
+	return c
+}
+
+// sizeClasses are the allocator's small object sizes (runtime.class_to_size).
+var sizeClasses = [...]int{8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256,
+	288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792,
+	2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376, 6144, 6528, 6784, 6912, 8192, 9472, 9728, 10240,
+	10880, 12288, 13568, 14336, 16384, 18432, 19072, 20480, 21760, 24576, 27264, 28672, 32768}
+
+// allocSize is what the allocator takes for an object of n bytes, and how
+// many of them the object may use (runtime.roundupsize): a small object is
+// rounded up to its size class, after a header of 8 bytes when it holds
+// pointers and is larger than 512 bytes; a large one to whole pages.
+func allocSize(n int, scan bool) (alloc, usable int) {
+	if n <= 0 {
+		return 0, 0
+	}
+	req := n
+	if scan && n > 512 {
+		req += 8
+	}
+	if req <= sizeClasses[len(sizeClasses)-1] {
+		class := sizeClasses[sort.SearchInts(sizeClasses[:], req)]
+		return class, class - (req - n)
+	}
+	pages := (n + 8191) &^ 8191
+	return pages, pages
 }
 
 // packedCount is how many values a packed repeated scalar holds: one per
@@ -171,18 +222,6 @@ func packedCount(kind protoreflect.Kind, packed []byte) int {
 	return n
 }
 
-// roundClass rounds an allocation up to at least the allocator's size
-// class: 16 bytes up to 256, 64 above it, 8 KiB pages above 32 KiB.
-func roundClass(n int) int {
-	switch {
-	case n <= 256:
-		return (n + 15) &^ 15
-	case n <= 32<<10:
-		return (n + 63) &^ 63
-	}
-	return (n + 8191) &^ 8191
-}
-
 var structSizes sync.Map // protoreflect.FullName -> int
 
 // structSize is the allocation of the generated struct of md.
@@ -193,7 +232,7 @@ func structSize(md protoreflect.MessageDescriptor) int {
 	size := 256
 	if mt, err := protoregistry.GlobalTypes.FindMessageByName(md.FullName()); err == nil {
 		if t := reflect.TypeOf(mt.Zero().Interface()); t.Kind() == reflect.Pointer {
-			size = roundClass(int(t.Elem().Size()))
+			size, _ = allocSize(int(t.Elem().Size()), true)
 		}
 	}
 	structSizes.Store(md.FullName(), size)
