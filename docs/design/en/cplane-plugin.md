@@ -749,7 +749,9 @@ since, starts again from 1 second. When a replay for an input loss or a trap is 
 the fault neither cancels nor delays it, and an input loss after the fault is replayed at once as
 well.
 
-A plugin that stays over its limit gets one replay every 5 minutes. In one replay the host reads
+A plugin that stays over its limit gets one replay every 5 minutes. The wait counts from the
+batch that failed, not from the end of its replay, so a replay whose remaining routes take longer
+than the wait is followed by the next one as soon as it ends. In one replay the host reads
 the routes of the plugin's families from the rib and makes them events (10,000 events for 10,000
 routes), matches them against the input policy and hands up to `max_paths` paths to the plugin.
 A batch that contains a path over the limit fails without reaching the plugin. The output deletion

@@ -728,7 +728,9 @@ encode に失敗し、識別子も求められない event は障害にしませ
 ときは、障害がその replay を取り消したり遅らせたりすることはなく、
 障害の後に入力を失ったときもすぐ replay します。
 
-上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。replay 1 回では、
+上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。待ちは replay の
+終わりからではなく失敗した batch から数えるので、残りの経路に待ちより長くかかる replay では、
+終わるとすぐに次の replay が始まります。replay 1 回では、
 host が rib からその plugin の family の経路を読んで event にし (10,000 経路なら
 10,000 個)、input policy で照合し、`max_paths` 個までの path を plugin に渡します。
 上限を超える path を含む batch は plugin に渡さずに失敗させます。出力の削除は
