@@ -355,6 +355,29 @@ func TestOnRouteWithdrawMirrorsAdvertise(t *testing.T) {
 	}
 }
 
+// IPv4 link-local prefixes are ordinary unicast inside a VRF (a static route
+// to a metadata address, a /30 on a tunnel): they are advertised as VPNv4
+// and withdrawn like any other prefix.
+func TestOnRouteAdvertisesIPv4LinkLocalPrefixes(t *testing.T) {
+	for _, cidr := range []string{"169.254.169.254/32", "169.254.10.0/30"} {
+		t.Run(cidr, func(t *testing.T) {
+			e, adv, _ := newTestExporter(t)
+			if _, err := e.EnableVRF(testBinding()); err != nil {
+				t.Fatalf("EnableVRF: %v", err)
+			}
+			prefix := netip.MustParsePrefix(cidr)
+			e.OnRoute(testTable, prefix, true)
+			if len(adv.advertised) != 1 || adv.advertised[0].Family != bgp.FamilyVPNv4 || adv.advertised[0].Prefix != cidr {
+				t.Fatalf("advertised %+v, want %s as vpnv4", adv.advertised, cidr)
+			}
+			e.OnRoute(testTable, prefix, false)
+			if len(adv.withdrawn) != 1 || adv.withdrawn[0].Family != bgp.FamilyVPNv4 || adv.withdrawn[0].Prefix != cidr {
+				t.Errorf("withdrawn %+v, want %s as vpnv4", adv.withdrawn, cidr)
+			}
+		})
+	}
+}
+
 func TestDisableVRFWithdrawsAllAndReleases(t *testing.T) {
 	e, adv, sid := newTestExporter(t)
 	if _, err := e.EnableVRF(testBinding()); err != nil {
