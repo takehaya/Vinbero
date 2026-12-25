@@ -99,6 +99,17 @@ This includes reflected copies of one route and different RDs that map to the sa
 An uplink also claims its endpoint `/32` as a shared MUP gate, so a downlink with that exact trigger conflicts across output types.
 All successful raw builder outputs contribute to that collision check before either list is reduced; the controller omits every claimant without giving one output type priority.
 A pair that fails the builder's profile checks is also omitted, allowing its previous output to be withdrawn in the next complete set.
+
+The host refuses a whole composition that holds one entry outside the registration's grants, so the writing build leaves such entries out instead.
+It reads the grants with `guest.Grants()` and the context's MUP output scope (delegated route types, `endpoint_prefixes` and `teid_prefixes`) from the configure envelope.
+A downlink is left out without the `headend` capability, with its trigger prefix outside the headend scope, or in a VRF other than the global one that is not granted, and so is an uplink without the `mup` capability, with its endpoint `/32` gate outside the headend scope, without ST2 delegated, or with its endpoint or TEID outside the context's scope.
+The rest of the set is applied, so one peer's session for a UE outside `--headend-prefix` no longer stops the withdrawals and new sessions of the others.
+The check runs after the collision check above, so it never brings in an entry that a wider scope would leave out as ambiguous.
+An entry is logged when it is first left out, not at every revision that still leaves it out, and the revision log counts all of them as `out_of_scope`.
+The host passes a plugin at most 64 log lines a second, so when one revision newly leaves out more than eight entries, the controller logs eight and counts the rest in one line.
+Grants are fixed for an instance; registering again with a wider scope starts a new instance whose replay brings those sessions in.
+A host that does not send the MUP output scope, or one whose envelope would pass `max_buffer_bytes` with it, leaves the ST2 delegation, endpoint and TEID checks to the host, as before.
+The observing build has no client, reads no grants and counts every buildable entry.
 The first profile supports GTP4 ST1+ISD and ST2+DSD; ST2+ISD and GTP6 writes are unsupported.
 Missing, duplicate, and unsupported Direct Segment communities are distinct from a valid zero-valued community.
 

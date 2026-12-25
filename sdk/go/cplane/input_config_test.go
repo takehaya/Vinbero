@@ -1,6 +1,7 @@
 package cplane_test
 
 import (
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -22,6 +23,12 @@ func TestDecodeInputConfigMatchesHostProtobuf(t *testing.T) {
 		Contexts: []*v1.PluginInputContext{
 			{Name: "l2", Families: []string{"evpn"}},
 			{Name: "v4", Families: []string{"vpnv4", "ipv4_unicast"}},
+			{Name: "mobile", Families: []string{"mup_ipv4"}, MupOutput: &v1.PluginMupOutputScope{
+				DelegateMupTypes: []uint32{3, 4},
+				EndpointPrefixes: []string{"192.0.2.0/24", "2001:db8::/32"},
+				TeidPrefixes:     []string{"0/0", "268435456/4"},
+			}},
+			{Name: "none", Families: []string{"mup_ipv4"}, MupOutput: &v1.PluginMupOutputScope{}},
 		},
 		MaxPaths:      1024,
 		CallTimeoutMs: 2000,
@@ -46,6 +53,13 @@ func TestDecodeInputConfigMatchesHostProtobuf(t *testing.T) {
 		Contexts: []cplane.InputContext{
 			{Name: "l2", Families: []string{"evpn"}},
 			{Name: "v4", Families: []string{"vpnv4", "ipv4_unicast"}},
+			// Present, unlike the nil of a host that does not say.
+			{Name: "mobile", Families: []string{"mup_ipv4"}, MUPOutput: &cplane.MUPOutputScope{
+				DelegatedTypes: []uint32{3, 4},
+				Endpoints:      []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("2001:db8::/32")},
+				TEIDs:          []cplane.TEIDPrefix{{Value: 0, Bits: 0}, {Value: 0x10000000, Bits: 4}},
+			}},
+			{Name: "none", Families: []string{"mup_ipv4"}, MUPOutput: &cplane.MUPOutputScope{}},
 		},
 		MaxPaths:      1024,
 		CallTimeoutMs: 2000,
@@ -219,5 +233,47 @@ func TestDecodeInputConfigRejectsMalformedFields(t *testing.T) {
 				t.Fatalf("accepted %s: %+v", tc.name, got)
 			}
 		})
+	}
+}
+
+// The guest reads the MUP output scope only in the form the host writes; a
+// value it would have to guess at fails configure instead of narrowing or
+// widening what the controller writes.
+func TestDecodeInputConfigRefusesMalformedMUPOutputScope(t *testing.T) {
+	for _, scope := range []*v1.PluginMupOutputScope{
+		{EndpointPrefixes: []string{"192.0.2.1/24"}}, // not masked
+		{EndpointPrefixes: []string{"192.0.2.1"}},    // not a prefix
+		{TeidPrefixes: []string{"0x100/24"}},         // not decimal
+		{TeidPrefixes: []string{"1/4"}},              // not masked
+		{TeidPrefixes: []string{"0/33"}},             // too long
+		{TeidPrefixes: []string{"4294967296/32"}},    // too large
+		{TeidPrefixes: []string{"0"}},                // no length
+		{DelegateMupTypes: []uint32{3}, TeidPrefixes: []string{"/"}},
+	} {
+		data, err := proto.Marshal(&v1.PluginInputConfig{Version: 1, Codec: cplane.BGPPathCodec,
+			Contexts: []*v1.PluginInputContext{{Name: "c", Families: []string{"mup_ipv4"}, MupOutput: scope}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cplane.DecodeInputConfig(data, inputFeatures); err == nil {
+			t.Errorf("scope %v accepted", scope)
+		}
+	}
+}
+
+// Uplink refuses what normalizeMupUplink refuses before it looks at the
+// endpoint scope: an endpoint that is not a global unicast IPv4 address
+// falls in a scope that names it and is still refused by the host.
+func TestMUPOutputScopeUplinkNeedsAGTP4Endpoint(t *testing.T) {
+	s := &cplane.MUPOutputScope{DelegatedTypes: []uint32{cplane.MUPTypeST2},
+		Endpoints: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("0.0.0.0/0")},
+		TEIDs:     []cplane.TEIDPrefix{{}}}
+	for _, endpoint := range []string{"2001:db8::1", "224.0.0.1", "169.254.0.1", "127.0.0.1", "0.0.0.0"} {
+		if got := s.Uplink(netip.MustParseAddr(endpoint), 1, 32); got != "GTP4 endpoint required" {
+			t.Errorf("Uplink(%s) = %q, want GTP4 endpoint required", endpoint, got)
+		}
+	}
+	if got := s.Uplink(netip.MustParseAddr("192.0.2.1"), 1, 32); got != "" {
+		t.Errorf("Uplink(192.0.2.1) = %q, want it allowed", got)
 	}
 }

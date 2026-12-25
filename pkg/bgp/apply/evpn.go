@@ -19,11 +19,16 @@ import (
 )
 
 // EVPN RT4 membership is bounded so a peer flooding crafted Ethernet Segment
-// routes cannot grow the in-memory tables without limit.
+// routes cannot grow the in-memory tables without limit. maxTrackedESIs and
+// maxESPaths bound the table as a whole; a segment this PE attaches is not
+// held to them, only to maxMembersPerESI and maxPathsPerESMember, so RT4s of
+// other segments cannot keep its peers out (see esAdmits). The segments this
+// PE attaches are bounded by esi_map.
 const (
-	maxTrackedESIs   = 256                               // distinct ESIs whose membership we track
-	maxMembersPerESI = 32                                // member PE sources per ESI (DF candidates)
-	maxESPaths       = maxTrackedESIs * maxMembersPerESI // includes duplicate paths/RDs
+	maxTrackedESIs      = 256                               // distinct ESIs whose membership we track
+	maxMembersPerESI    = 32                                // member PE sources per ESI (DF candidates)
+	maxESPaths          = maxTrackedESIs * maxMembersPerESI // includes duplicate paths/RDs
+	maxPathsPerESMember = 8                                 // paths (RDs, sources) per member of an attached ESI
 )
 
 // fdbBdOps is the subset of bpf.MapOperations the EVPN applier writes:
@@ -267,6 +272,21 @@ type evpnTable struct {
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
+	// esLocal holds the ESIs esi_map last said this PE attaches, as read on
+	// each RT4 and by ReelectDF. Only their members are written to
+	// esi_peer_map: the data plane consults no other.
+	esLocal map[[bpf.ESILen]byte]struct{}
+	// esRefusedForeign records that an RT4 of a segment this PE does not
+	// attach was refused at a limit, and esRefusedLocal the attached
+	// segments that refused one at their own. Neither RT4 is kept: an EVPN
+	// replay takes it in once a read sees the segment attached
+	// (attachedLocked) or, for an attached one, once the removal of a path
+	// frees room on it (esRoomFreedLocked). esReplayOwed is that replay until
+	// the capacity retry is installed (handESReplayOwedLocked). All guarded
+	// by esMu.
+	esRefusedForeign bool
+	esRefusedLocal   map[[bpf.ESILen]byte]struct{}
+	esReplayOwed     bool
 	// macsByES indexes the MACs each PE taught us on each Ethernet Segment.
 	// It exists for mass withdraw (RFC 7432 §8.2): when a PE withdraws its
 	// per-ES Ethernet A-D route it is saying the whole segment is gone, and
@@ -281,6 +301,11 @@ type evpnTable struct {
 	// {bd, ESI}, and macContribs the RT2 ledger entries sharing one data-plane
 	// {bd, MAC} key.
 	esAD map[esMemberKey]map[esADPath]esADEntry
+	// esSingleActive counts, per ESI, the paths in esAD that set the
+	// Single-Active bit, whichever PE they attach: one is enough to keep the
+	// whole segment from being aliased (see collectESMembers). Kept by
+	// putESAD and dropESAD.
+	esSingleActive map[[bpf.ESILen]byte]int
 	// perESRoutes and perEVIRoutes count the Ethernet A-D NLRIs in paths.
 	perESRoutes  int
 	perEVIRoutes int
@@ -392,6 +417,9 @@ func newEVPNTable() *evpnTable {
 		irbNeigh:         make(map[irbNeighDPKey]irbNeighInstalled),
 		irbNeighPending:  make(map[irbNeighDPKey]struct{}),
 		mobility:         newMobilityTable(),
+		esLocal:          make(map[[bpf.ESILen]byte]struct{}),
+		esRefusedLocal:   make(map[[bpf.ESILen]byte]struct{}),
+		esSingleActive:   make(map[[bpf.ESILen]byte]int),
 	}
 }
 
@@ -1566,12 +1594,39 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 // over RT4. The operator path calls it right after `es create` marks an ESI
 // locally attached, so an RT4 that arrived before the local attach -- recorded
 // in esMembers but skipped by election at the time, since electDF gates on local
-// attachment -- is finally acted on. Safe to call for an unattached ESI (no-op).
+// attachment -- is finally acted on. For an unattached ESI it elects nothing.
+//
+// The server calls it after every write of an ESI that succeeded, deletes
+// included, and SyncESAttachment after one that failed, so esLocal follows
+// esi_map: a segment no longer attached has its members taken out of
+// esi_peer_map. When an RT4 was refused at a limit while the
+// ESI was not attached, the first read that sees it attached asks for an EVPN
+// replay, which takes it in.
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
+	entry := a.syncESAttachmentLocked(esi)
+	a.electDF(esi, entry)
+}
+
+// SyncESAttachment does what ReelectDF does except elect: it brings the
+// applier's record of whether this PE attaches esi, and so esi_peer_map, in
+// line with esi_map. The server calls it after a write of the segment that
+// failed and was put back, which must not change the DF.
+func (a *Applier) SyncESAttachment(esi [bpf.ESILen]byte) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	a.syncESAttachmentLocked(esi)
+}
+
+// syncESAttachmentLocked reads esi's entry, writes esi_peer_map to match, and
+// asks for the replay a newly attached segment is owed (see attachedLocked).
+// It returns the entry for electDF. Caller holds esMu.
+func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
+	entry, _ := a.refreshESLocal(esi)
 	a.syncESPeers()
-	a.electDF(esi)
+	a.handESReplayOwedLocked()
+	return entry
 }
 
 // electDF runs the RFC 8584 default DF election for an ESI and writes the
@@ -1580,11 +1635,11 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 // PE's own local source; sorted numerically, the DF is index (ETag mod N).
 // ELAN uses a single Ethernet Tag (0), so this picks the lowest PE in the
 // ordered list -- deterministic and identical across PEs that see the same
-// membership. The caller must hold a.evpn.esMu (it reads esMembers).
-func (a *Applier) electDF(esi [bpf.ESILen]byte) {
-	entry, err := a.fdbBd.GetEsi(esi)
-	if err != nil || entry == nil || entry.LocalAttached == 0 {
-		return // not locally attached: membership recorded only, no map write
+// membership. entry is esi's esi_map entry as refreshESLocal read it (nil when
+// the read failed). The caller must hold a.evpn.esMu (it reads esMembers).
+func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
+	if entry == nil || entry.LocalAttached == 0 {
+		return // not locally attached (or unread): membership recorded only, no map write
 	}
 	local := netip.AddrFrom16(entry.LocalPeSrcAddr)
 	// The server requires a local PE source when an ES is locally attached, but

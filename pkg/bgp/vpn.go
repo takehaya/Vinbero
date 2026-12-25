@@ -104,3 +104,10 @@ type RouteAdvertiser interface {
 	AdvertiseUnicast(ctx context.Context, r UnicastRoute) error
 	Withdraw(ctx context.Context, key RouteKey) error
 }
+
+// BatchWithdrawer is a RouteAdvertiser that also withdraws several routes in
+// one call. WithdrawMany returns one error per key, in the order of keys:
+// nil where Withdraw would have returned nil.
+type BatchWithdrawer interface {
+	WithdrawMany(ctx context.Context, keys []RouteKey) []error
+}

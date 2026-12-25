@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
@@ -14,6 +18,21 @@ type fakeHost struct {
 	active  map[uint64]cplane.Kind
 	staged  map[uint64][][]byte
 	commits map[cplane.Kind]int
+	// fail is how many more commits of each kind the host refuses, and
+	// refused how many it did refuse.
+	fail    map[cplane.Kind]int
+	refused map[cplane.Kind]int
+	// applied lists the kinds of the commits the host accepted, in order,
+	// and last holds the chunks of the newest accepted commit of each kind.
+	applied []cplane.Kind
+	last    map[cplane.Kind][]byte
+}
+
+// testGrants grants the headend prefixes the tests receive from.
+var testGrants = cplane.Grants{HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")}}
+
+func grantsOf(g cplane.Grants) func() (cplane.Grants, error) {
+	return func() (cplane.Grants, error) { return g, nil }
 }
 
 func newFakeHost() *fakeHost {
@@ -21,6 +40,9 @@ func newFakeHost() *fakeHost {
 		active:  make(map[uint64]cplane.Kind),
 		staged:  make(map[uint64][][]byte),
 		commits: make(map[cplane.Kind]int),
+		fail:    make(map[cplane.Kind]int),
+		refused: make(map[cplane.Kind]int),
+		last:    make(map[cplane.Kind][]byte),
 	}
 }
 
@@ -42,9 +64,17 @@ func (h *fakeHost) Put(gen uint64, chunk []byte) cplane.Status {
 
 func (h *fakeHost) Commit(gen uint64) cplane.Status {
 	kind := h.active[gen]
-	h.commits[kind]++
+	data := bytes.Join(h.staged[gen], nil)
 	delete(h.active, gen)
 	delete(h.staged, gen)
+	if h.fail[kind] > 0 {
+		h.fail[kind]--
+		h.refused[kind]++
+		return cplane.StatusInvalid
+	}
+	h.commits[kind]++
+	h.applied = append(h.applied, kind)
+	h.last[kind] = data
 	return cplane.StatusOK
 }
 
@@ -116,7 +146,7 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 		"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}],
 		"receive_prefixes": ["10.2.0.0/24"]
 	}`)
-	ctrl, err := NewController(cfgJSON, client, nil)
+	ctrl, err := NewController(cfgJSON, testGrants, client, nil)
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
@@ -169,6 +199,10 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 	if ctrl.agreedVer != 2 {
 		t.Fatalf("agreedVer = %d, want 2", ctrl.agreedVer)
 	}
+	// The end of the replay advertises again under the known SID.
+	if host.commits[cplane.Kind(3)] != 2 {
+		t.Fatalf("advertise commits after the replay = %d, want 2", host.commits[cplane.Kind(3)])
+	}
 	if host.commits[cplane.Kind(1)] != 1 {
 		t.Fatalf("headend_v4 commits = %d, want 1", host.commits[cplane.Kind(1)])
 	}
@@ -205,19 +239,9 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 		Kind:     cplane.EventLocalSID,
 		LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: ""},
 	}})
-	if host.commits[cplane.Kind(3)] != 2 {
-		t.Fatalf("advertise commits after revocation = %d, want 2", host.commits[cplane.Kind(3)])
-	}
-
-	aux := EncodeAux(1, 2, 0x00001001, 0)
-	if len(aux) != auxLen || aux[0] != 1 || aux[1] != 1 || aux[2] != 2 || aux[3] != 0 ||
-		binary.BigEndian.Uint32(aux[4:8]) != 0x00001001 || binary.BigEndian.Uint32(aux[8:12]) != 0 {
-		t.Fatalf("unexpected EncodeAux bytes without prev: %x", aux)
-	}
-	auxPrev := EncodeAux(1, 2, 0x00002002, 0x00001001)
-	if len(auxPrev) != auxLen || auxPrev[3] != auxFlagHasPrevArg ||
-		binary.BigEndian.Uint32(auxPrev[4:8]) != 0x00002002 || binary.BigEndian.Uint32(auxPrev[8:12]) != 0x00001001 {
-		t.Fatalf("unexpected EncodeAux bytes with prev: %x", auxPrev)
+	// The aux update on the mismatch advertised again, then the revocation withdrew.
+	if host.commits[cplane.Kind(3)] != 4 {
+		t.Fatalf("advertise commits after revocation = %d, want 4", host.commits[cplane.Kind(3)])
 	}
 }
 
@@ -242,7 +266,7 @@ func TestController_GroupsModeIncrementalAndGracefulStartup(t *testing.T) {
 		"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 8194}],
 		"receive_prefixes": ["10.2.0.0/24"]
 	}`)
-	ctrl, err := NewController(cfgJSON, client, nil)
+	ctrl, err := NewController(cfgJSON, testGrants, client, nil)
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
@@ -410,11 +434,396 @@ func TestNewFromConfigure_UnwrapsInputEnvelope(t *testing.T) {
 	enc.String(3, cplane.BGPPathCodec)
 	enc.Message(4, ctx)
 	enc.Uint(5, 4096)
-	ctrl, err := NewFromConfigure(enc, func() uint64 { return cplane.FeatureBGPPath | cplane.FeatureInputContexts }, client, nil)
+	ctrl, err := NewFromConfigure(enc, func() uint64 { return cplane.FeatureBGPPath | cplane.FeatureInputContexts }, grantsOf(testGrants), client, nil)
 	if err != nil {
 		t.Fatalf("NewFromConfigure(envelope): %v", err)
 	}
 	if ctrl.cfg.InputContext != "peer-sessions" {
 		t.Fatalf("InputContext = %q, want peer-sessions", ctrl.cfg.InputContext)
+	}
+}
+
+const retryConfig = `{
+	"schema_version": 1,
+	"family": "slice_session",
+	"behavior": 32770,
+	"locator": "LOC1",
+	"slot": 32,
+	"decap_vrf": "vrf-cust",
+	"headend_vrf": "vrf-cust",
+	"headend_src": "fd00:100::",
+	"next_hop": "2001:db8:ff::1",
+	"min_ver": 1,
+	"max_ver": 2,
+	"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}],
+	"receive_prefixes": ["10.2.0.0/24"]
+}`
+
+func peerSession(t *testing.T, prefix string, minVer, maxVer uint8) cplane.Event {
+	t.Helper()
+	p := netip.MustParsePrefix(prefix)
+	nlri, err := EncodeOpaqueSessionNLRI(OpaqueSessionNLRI{Prefix: p, MinVer: minVer, MaxVer: maxVer, SessionArg: 0x2002})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := p.Addr().As4()
+	return cplane.Event{Kind: cplane.EventRoute, Route: cplane.Route{
+		Family:           "slice_session",
+		OpaqueNLRI:       nlri,
+		OpaqueRouteKey:   []byte{a[0], a[1], a[2], a[3], byte(p.Bits())},
+		SRv6SID:          "fd00:200:0:10::",
+		EndpointBehavior: 32770,
+		SIDStructure:     cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32},
+	}}
+}
+
+func sidEvent(sid string) cplane.Event {
+	return cplane.Event{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: sid}}
+}
+
+func bgpReplay(events ...cplane.Event) []cplane.Event {
+	out := []cplane.Event{{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource}}
+	out = append(out, events...)
+	return append(out, cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource})
+}
+
+// Without an input context, a refused headend set is declared again at the
+// next Tick rather than waiting for the next route change.
+func TestController_RetriesRefusedHeadends(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	host.fail[cplane.HeadendV4] = 1
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	if host.refused[cplane.HeadendV4] != 1 || host.commits[cplane.HeadendV4] != 0 {
+		t.Fatalf("headend sets refused %d, applied %d, want one refused", host.refused[cplane.HeadendV4], host.commits[cplane.HeadendV4])
+	}
+	ctrl.Tick(1)
+	if host.commits[cplane.HeadendV4] != 1 {
+		t.Fatalf("headend sets applied after a tick = %d, want 1", host.commits[cplane.HeadendV4])
+	}
+	ctrl.Tick(2)
+	if host.commits[cplane.HeadendV4] != 1 {
+		t.Fatalf("declared the applied headend set again (%d)", host.commits[cplane.HeadendV4])
+	}
+}
+
+// A refused aux update keeps the agreed version owed: the next Tick declares
+// the local SID again with it, so the endpoint stops accepting traffic
+// under a version range that no longer overlaps.
+func TestController_RetriesRefusedAgreedVersion(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	if ctrl.agreedVer != 2 {
+		t.Fatalf("agreedVer = %d, want 2", ctrl.agreedVer)
+	}
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 3, 3)})
+	if host.refused[cplane.LocalSIDs] != 1 || ctrl.agreedVer != 2 {
+		t.Fatalf("aux refused %d times, agreedVer %d, want one refusal and 2 kept", host.refused[cplane.LocalSIDs], ctrl.agreedVer)
+	}
+	before := host.commits[cplane.LocalSIDs]
+	ctrl.Tick(1)
+	if ctrl.agreedVer != 0 || host.commits[cplane.LocalSIDs] != before+1 {
+		t.Fatalf("after a tick agreedVer = %d with %d local SID commits, want 0 and %d", ctrl.agreedVer, host.commits[cplane.LocalSIDs], before+1)
+	}
+	ctrl.Tick(2)
+	if host.commits[cplane.LocalSIDs] != before+1 {
+		t.Fatalf("declared the applied aux again (%d local SID commits)", host.commits[cplane.LocalSIDs])
+	}
+}
+
+// An aux update that is still owed when the negotiation moves back to the
+// version last applied is replaced by that version, not applied later over it.
+func TestController_OwedAgreedVersionFollowsNegotiation(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	if ctrl.agreedVer != 0 || !ctrl.sidOwed {
+		t.Fatalf("agreedVer = %d (owed %v), want 0 with version 2 owed", ctrl.agreedVer, ctrl.sidOwed)
+	}
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 3, 3)})
+	ctrl.Tick(1)
+	if ctrl.agreedVer != 0 || ctrl.sidOwed {
+		t.Fatalf("after the peer moved to an incompatible range, agreedVer = %d (owed %v), want 0 applied", ctrl.agreedVer, ctrl.sidOwed)
+	}
+}
+
+// A registration without the headend capability has its headend set refused
+// at begin, which no retry changes, so Tick does not repeat it.
+func TestController_RefusedHeadendBeginIsNotRetried(t *testing.T) {
+	host := &refusingKindHost{fakeHost: newFakeHost(), refuse: cplane.HeadendV4}
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	ctrl.Tick(1)
+	ctrl.Tick(2)
+	if host.begins != 1 {
+		t.Fatalf("opened %d headend declarations, want the one refused", host.begins)
+	}
+}
+
+// A registration without the advertise capability, or a daemon that cannot
+// originate routes, has its advertisements refused at begin, which no retry
+// changes, so Tick does not repeat them.
+func TestController_RefusedAdvertiseBeginIsNotRetried(t *testing.T) {
+	host := &refusingKindHost{fakeHost: newFakeHost(), refuse: cplane.Advertise}
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Tick(1)
+	ctrl.Tick(2)
+	if host.begins != 1 {
+		t.Fatalf("opened %d advertise declarations, want the one refused", host.begins)
+	}
+}
+
+// refusingKindHost refuses to open declarations of one kind, as the host does
+// for a capability the registration did not grant.
+type refusingKindHost struct {
+	*fakeHost
+	refuse cplane.Kind
+	begins int
+}
+
+func (h *refusingKindHost) Begin(kind cplane.Kind) uint64 {
+	if kind == h.refuse {
+		h.begins++
+		return 0
+	}
+	return h.fakeHost.Begin(kind)
+}
+
+// The local SID is declared again at each Tick until its allocation event
+// arrives, so a declaration refused after configure, or an event the host
+// could not queue, is repeated.
+func TestController_RedeclaresLocalSIDUntilAllocated(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Tick(1)
+	ctrl.Tick(2)
+	if host.refused[cplane.LocalSIDs] != 1 || host.commits[cplane.LocalSIDs] != 2 {
+		t.Fatalf("local SID sets refused %d, applied %d, want 1 and 2", host.refused[cplane.LocalSIDs], host.commits[cplane.LocalSIDs])
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Tick(3)
+	if host.commits[cplane.LocalSIDs] != 2 {
+		t.Fatalf("declared the local SID again after its event (%d)", host.commits[cplane.LocalSIDs])
+	}
+}
+
+// With an input context, the end of each BGP replay advertises again once the
+// SID is known, after declaring the local SID again. The host withdraws the
+// advertisements when the input is lost and discards one held for a replay
+// that a new replay replaces, and a SID allocated again at the same address
+// brings no new event.
+func TestController_AdvertisesAgainAtReplayEnd(t *testing.T) {
+	host := newFakeHost()
+	cfg := strings.Replace(retryConfig, `"max_ver": 2,`, `"max_ver": 2, "input_context": "peer-sessions",`, 1)
+	ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update(bgpReplay())
+	if host.commits[cplane.Advertise] != 0 {
+		t.Fatalf("advertised %d times before the SID was known", host.commits[cplane.Advertise])
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	if host.commits[cplane.Advertise] != 1 {
+		t.Fatalf("advertise commits after the SID event = %d, want 1", host.commits[cplane.Advertise])
+	}
+	for i := 0; i < 2; i++ {
+		host.applied = nil
+		ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+		sid := slices.Index(host.applied, cplane.LocalSIDs)
+		adv := slices.Index(host.applied, cplane.Advertise)
+		if sid < 0 || adv < sid {
+			t.Fatalf("replay %d declared %v, want the local SID and then the advertisements", i+1, host.applied)
+		}
+	}
+}
+
+// The receive prefixes default to the granted IPv4 headend prefixes and a
+// configured one is clipped to them: the host refuses the whole headend set
+// when one entry falls outside them, so a single peer session outside them
+// would otherwise stop every headend update.
+func TestController_ReceivePrefixesFollowGrantedScope(t *testing.T) {
+	tests := []struct {
+		name    string
+		receive string
+		want    int
+		wantLog string
+	}{
+		{"default to the grant", "", 1, ""},
+		{"wider than the grant", `, "receive_prefixes": ["10.0.0.0/8"]`, 1,
+			"opaque-session receive prefixes outside the granted headend prefixes: 10.0.0.0/8 narrowed to 1 granted prefixes"},
+		{"outside the grant", `, "receive_prefixes": ["10.9.0.0/16"]`, 0,
+			"opaque-session receive prefixes outside the granted headend prefixes: 10.9.0.0/16 dropped"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newFakeHost()
+			cfg := strings.Replace(retryConfig, `,
+	"receive_prefixes": ["10.2.0.0/24"]`, tc.receive, 1)
+			var logs []string
+			ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host},
+				func(level cplane.LogLevel, msg string) {
+					if level == cplane.LogWarn {
+						logs = append(logs, msg)
+					}
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctrl.Update(bgpReplay(peerSession(t, "10.2.2.0/24", 1, 2), peerSession(t, "10.9.0.0/24", 1, 2)))
+			byPrefix, _ := ctrl.collectEvaluated()
+			if len(byPrefix) != tc.want {
+				t.Fatalf("headend entries %v, want %d", byPrefix, tc.want)
+			}
+			if _, ok := byPrefix["10.9.0.0/24"]; ok {
+				t.Fatalf("headend entries %v hold a prefix outside the grant", byPrefix)
+			}
+			if tc.wantLog == "" && len(logs) != 0 || tc.wantLog != "" && !slices.Contains(logs, tc.wantLog) {
+				t.Errorf("warnings %q, want %q", logs, tc.wantLog)
+			}
+		})
+	}
+}
+
+func TestEncodeAux(t *testing.T) {
+	aux := EncodeAux(1, 2, []uint32{0x1001, 0x2002})
+	want := []byte{auxSchemaVer, 1, 2, 2, 0, 0, 0x10, 0x01, 0, 0, 0x20, 0x02}
+	if !bytes.Equal(aux, want) {
+		t.Fatalf("EncodeAux = %x, want %x", aux, want)
+	}
+	if aux := EncodeAux(1, 0, nil); !bytes.Equal(aux, []byte{auxSchemaVer, 1, 0, 0}) {
+		t.Fatalf("EncodeAux without arguments = %x", aux)
+	}
+	many := make([]uint32, maxSessionArgs+1)
+	for i := range many {
+		many[i] = uint32(i + 1)
+	}
+	aux = EncodeAux(1, 2, many)
+	if len(aux) != auxHeaderLen+4*maxSessionArgs || aux[3] != maxSessionArgs ||
+		binary.BigEndian.Uint32(aux[len(aux)-4:]) != maxSessionArgs {
+		t.Fatalf("EncodeAux of %d arguments = %x, want the first %d", len(many), aux, maxSessionArgs)
+	}
+}
+
+// One SID serves every local session, so the endpoint's aux lists the
+// argument of each: a session whose argument differs from the first one's
+// must not have its traffic dropped in XDP.
+func TestController_AuxAcceptsEverySessionArgument(t *testing.T) {
+	tests := []struct {
+		name       string
+		sessions   string
+		prev       string
+		wantArgs   []uint32
+		wantLogged bool
+	}{
+		{"two sessions with their own arguments",
+			`[{"prefix": "10.1.0.0/24", "session_arg": 4097}, {"prefix": "10.3.0.0/24", "session_arg": 4098}]`, "",
+			[]uint32{4097, 4098}, false},
+		{"a shared argument is listed once",
+			`[{"prefix": "10.1.0.0/24", "session_arg": 4097}, {"prefix": "10.3.0.0/24", "session_arg": 4097}]`, "",
+			[]uint32{4097}, false},
+		{"the previous argument after the sessions'",
+			`[{"prefix": "10.1.0.0/24", "session_arg": 8194}]`, `"prev_session_arg": 4097,`,
+			[]uint32{8194, 4097}, false},
+		{"no sessions accept nothing", `[]`, "", nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newFakeHost()
+			cfg := strings.Replace(retryConfig, `"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}]`,
+				tc.prev+`"local_sessions": `+tc.sessions, 1)
+			if _, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, nil); err != nil {
+				t.Fatal(err)
+			}
+			want := EncodeAux(1, 0, tc.wantArgs)
+			if !bytes.Contains(host.last[cplane.LocalSIDs], want) {
+				t.Fatalf("local SID declaration %x does not carry the aux %x", host.last[cplane.LocalSIDs], want)
+			}
+		})
+	}
+}
+
+// More distinct arguments than the aux holds still load: the endpoint
+// accepts the first maxSessionArgs and the rest are named in a warning.
+func TestController_TooManySessionArguments(t *testing.T) {
+	const extra = 500
+	var sessions []string
+	for i := 0; i < maxSessionArgs+extra; i++ {
+		sessions = append(sessions, fmt.Sprintf(`{"prefix": "10.%d.%d.0/24", "session_arg": %d}`, 1+i/256, i%256, i+1))
+	}
+	cfg := strings.Replace(retryConfig, `"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}]`,
+		`"local_sessions": [`+strings.Join(sessions, ",")+`]`, 1)
+	host := newFakeHost()
+	var warnings []string
+	ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ctrl.cfg.args) != maxSessionArgs || len(ctrl.cfg.unaccepted) != extra || ctrl.cfg.unaccepted[0] != maxSessionArgs+1 {
+		t.Fatalf("accepted %d arguments, left out %d starting %v", len(ctrl.cfg.args), len(ctrl.cfg.unaccepted), ctrl.cfg.unaccepted[:1])
+	}
+	// The warning names a few and counts the rest: the host refuses a log
+	// line longer than 4096 bytes.
+	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for 64, 65, 66, 67, 68, 69, 70, 71 and %d more",
+		maxSessionArgs, extra-maxLogged)
+	if !slices.Contains(warnings, want) {
+		t.Errorf("warnings %q, want %q", warnings, want)
+	}
+}
+
+// Every local SID declaration made once the SID is known is followed by the
+// advertisements. The host keeps only the newest held declaration of a kind
+// and moves it to the end, so a version change handled after a replay end but
+// before publication would otherwise put the advertisement before the SID.
+func TestController_AdvertisesAfterEveryLocalSIDDeclaration(t *testing.T) {
+	host := newFakeHost()
+	cfg := strings.Replace(retryConfig, `"max_ver": 2,`, `"max_ver": 2, "input_context": "peer-sessions",`, 1)
+	ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	host.applied = nil
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 3, 3)})
+	if n := len(host.applied); n == 0 || host.applied[n-1] != cplane.Advertise || !slices.Contains(host.applied, cplane.LocalSIDs) {
+		t.Fatalf("a version change declared %v, want the local SID and then the advertisements", host.applied)
+	}
+	host.applied = nil
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 1, 2)})
+	ctrl.Tick(1)
+	if !slices.Equal(host.applied, []cplane.Kind{cplane.Groups, cplane.LocalSIDs, cplane.Advertise}) {
+		t.Fatalf("a retried aux declared %v, want the groups, then the local SID and the advertisements", host.applied)
 	}
 }

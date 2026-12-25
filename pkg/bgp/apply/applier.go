@@ -247,6 +247,26 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	// A policy's installed transport changing invalidates the probe journeys
 	// registered for the groups steered onto it; the hook re-registers them.
 	a.srPolicy.onTransportChange = a.reprobeSRPolicy
+	// A policy whose map write or removal failed is retried by the tracked
+	// pass; one that failed during a replay waits for the pass after it.
+	a.srPolicy.onWriteFailed = func() {
+		if !a.replaying.Load() {
+			a.trackedRetry.ask()
+		}
+	}
+	// A removal that freed room while a write waits asks for the tracked
+	// pass at once, outside the retry's cool-down, as an ECMP group's
+	// does; during a replay the pass after it makes the write.
+	a.srPolicy.onRoomFreed = func() {
+		if a.replaying.Load() {
+			return
+		}
+		if f := a.onCapacityFreed.Load(); f != nil {
+			(*f)(nil)
+			return
+		}
+		a.trackedRetry.ask()
+	}
 	// Runs before the BGP session starts, so it cannot race a route event.
 	// Under graceful restart, earlier-run forwarding state across all built-in
 	// families is inventoried and retained until SweepRetained; without it,
@@ -266,9 +286,12 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	} else {
 		a.srPolicy.initGracefulRestart(a.srPolicyStore, false)
 		a.resetMUPOwned()
+		a.flushTrackedFailure(&a.mupWriteFailed)
 		a.resetEVPNGroups()
 		a.vpnGroups.reset()
 		a.reserveTriggerGroups(dp)
+		// After the groups, whose paths may name a policy id, are gone.
+		a.srPolicy.removeEarlierRun()
 		a.removeEarlierRunUnicast()
 		a.removeEarlierRunIRBNeighbors()
 	}
@@ -370,7 +393,9 @@ func (a *Applier) HasLocalSRPolicy(color uint32, endpoint netip.Addr) bool {
 
 // ApplyLocalSRPolicyCapped installs a local SR Policy, rejecting a NEW one when
 // it would exceed max (0 = unlimited). The count check and the install are
-// atomic, so the SrPolicyService cap holds under concurrent RPCs.
+// atomic, so the SrPolicyService cap holds under concurrent RPCs. A policy
+// whose sr_policy_map write fails is recorded all the same, and the tracked
+// pass writes it (ListSRPolicies shows it inactive until then).
 func (a *Applier) ApplyLocalSRPolicyCapped(p bgp.SRPolicy, max uint32) error {
 	return a.srPolicy.applyLocalCapped(p, max)
 }
@@ -435,12 +460,15 @@ func (a *Applier) SetTrackedRetry(f func()) {
 
 // SetCapacityRetry installs what the applier calls when it freed room that
 // something waits for. It removed an ECMP group or a VPN trigger while a VPN
-// prefix waits for a write that failed: the failure may have been for want of
-// that room (a full ecmp_group_map, a graceful restart whose earlier groups
+// prefix waits for a write that failed, or an sr_policy_map entry while an SR
+// Policy does: the failure may have been for want of that room (a full
+// ecmp_group_map or sr_policy_map, a graceful restart whose earlier groups
 // took the room), so f is called with no family and asks for the tracked
 // pass. Or a removal made room for VPN routes a bound refused, which are not
 // tracked: f is called with their families and asks for a replay of those,
-// which runs the tracked pass after it. Either way the work runs now, not at
+// which runs the tracked pass after it. An RT4 refused at a membership limit
+// asks for an EVPN replay the same way, once there is room for it (see
+// evpnTable.esRefusedForeign). Either way the work runs now, not at
 // the end of a retry cool-down. f must not block or call back into the
 // applier. What was freed before it is set is handed to f when it is set.
 func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
@@ -451,6 +479,9 @@ func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
 	a.evpnMu.Lock()
 	a.handEVPNReplayOwedLocked()
 	a.evpnMu.Unlock()
+	a.evpn.esMu.Lock()
+	a.handESReplayOwedLocked()
+	a.evpn.esMu.Unlock()
 }
 
 // SetEarlierFDBRemoved installs what the applier calls after the restart

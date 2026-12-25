@@ -329,7 +329,7 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 
 // adopt hands a kept SID minted for vrf, that decaps into ifindex with
 // action, from locatorName, to the caller, which owns it from now on like
-// one it minted.
+// one it minted. The SID must still be bound to locatorName (boundTo).
 func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uint8) (netip.Addr, bool) {
 	if r == nil || vrf == "" {
 		return netip.Addr{}, false
@@ -337,7 +337,7 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
-		if k.vrf == vrf && k.locator == locatorName && k.ifindex == ifindex && k.action == action {
+		if k.vrf == vrf && k.locator == locatorName && k.ifindex == ifindex && k.action == action && r.boundTo(sid, locatorName) {
 			delete(r.kept, sid)
 			r.adopted[sid] = k
 			r.logger.Info("graceful restart: service SID of the earlier run kept",
@@ -349,9 +349,22 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 	return netip.Addr{}, false
 }
 
+// boundTo reports whether sid is still bound to the locator named
+// locatorName. A locator deleted with force and created again under the same
+// name, with another prefix or layout, before the sweep no longer binds the
+// SIDs reserved in the earlier one: such a SID is not one of its SIDs, so it
+// stays kept for the sweep and the caller mints a new one. A locator created
+// again with the same layout takes the installed SID in again
+// (AddLocatorAndClaim), and it is handed back.
+func (r *RetainedSIDs) boundTo(sid netip.Addr, locatorName string) bool {
+	b, ok := r.locators.BindingOf(sid)
+	return ok && b.LocatorName == locatorName
+}
+
 // adoptL2 hands a kept L2 service SID (End.DT2 or End.DT2M) minted for bdID,
 // that decaps into bridgeIfindex with action, from locatorName, to the EVPN
-// exporter, which owns it from now on like one it minted.
+// exporter, which owns it from now on like one it minted. The SID must still
+// be bound to locatorName (boundTo).
 func (r *RetainedSIDs) adoptL2(bdID uint16, locatorName string, bridgeIfindex uint32, action uint8) (netip.Addr, bool) {
 	if r == nil || bdID == 0 {
 		return netip.Addr{}, false
@@ -359,7 +372,7 @@ func (r *RetainedSIDs) adoptL2(bdID uint16, locatorName string, bridgeIfindex ui
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
-		if k.bdID == bdID && k.locator == locatorName && k.ifindex == bridgeIfindex && k.action == action {
+		if k.bdID == bdID && k.locator == locatorName && k.ifindex == bridgeIfindex && k.action == action && r.boundTo(sid, locatorName) {
 			delete(r.kept, sid)
 			r.adopted[sid] = k
 			r.logger.Info("graceful restart: L2 service SID of the earlier run kept",

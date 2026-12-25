@@ -148,7 +148,7 @@ RT1 Ethernet A-D を decode します。従来は decode 自体が無く、appli
 
 1 つの NLRI 型が 2 つの異なる主張を運び、Ethernet Tag で区別します。per-ES (tag = MAX-ET) は segment 全体についての主張で、その withdraw が mass withdraw の signal になります。MAC を 1 つずつ withdraw するのを待たずに、障害リンクから収束できます (RFC 7432 8.2)。per-EVI (それ以外の tag) は 1 つの broadcast domain についての主張で、その SRv6 SID が aliasing を可能にします。他の PE からしか学習していない MAC 宛のトラフィックの送り先になるためです。
 
-Single-Active bit は per-ES 経路の ESI Label extended community から読みます。これが立っていると aliasing は禁止です。single-active では DF だけが転送するので、ES を広告している PE 群に分散させると non-DF に届いた分が black-hole します。
+Single-Active bit は per-ES 経路の ESI Label extended community から読みます。どの PE の経路で立っていても、segment 全体で aliasing は禁止です。single-active では DF だけが転送するので、ES を広告している PE 群に分散させると non-DF に届いた分が black-hole します。PE によって mode が食い違う segment (mode の切り替え中などに、ある PE は Single-Active、別の PE は All-Active と言う) も aliasing しません。All-Active の PE だけで group を作ると、Single-Active の PE の MAC までその group へ向かい、segment を転送していないかもしれない PE に届くからです。各 MAC は、それを広告した PE へ送ります。
 
 transposition の取り出し元も 2 形式で違います。per-EVI は RT2 と同じく NLRI の MPLS label から取りますが、per-ES はその label を 0 にして、ESI Label extended community の 24-bit label に Argument を載せます (RFC 9252)。per-ES で NLRI label を読むと transposed bits が落ち、まったく別の場所を指す SID を組み立てます。gobgp は両者とも 3 バイトの raw 値として decode するので単位は揃っています。
 
@@ -162,7 +162,7 @@ per-EVI A-D が運ぶ SID を使い、multi-homed segment への転送を PE 群
 
 group の置き場所は既存の bd_peer 機構を再利用します。`{bridge domain, ESI}` ごとに合成の ES peer を 1 つ作り、その `headend_entry` に group_id を持たせます。segment 上で学習した MAC の FDB エントリは、広告元 PE の bd_peer ではなくこの ES peer を指します。`l2_headend.c` の FDB hit 側は `ecmp_resolve_headend` を通してから tail_call するだけなので、side table も新規 map も増えません。ES peer は flood slot (`0..MAX_BUM_NEXTHOPS-1`) の外、Ethernet Segment の peer の範囲 (index 32〜63、[bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数)) に置き、あわせて flood-exclude を立てるので、BUM 複製から構造的に見えません。MAC 学習もこの範囲を指す FDB エントリは書き換えません。
 
-group の member は、per-EVI A-D を広告している PE のうち、per-ES A-D で all-active を宣言している PE の per-EVI SID です。同じ per-EVI の経路を複数の neighbor から受けたときは、それぞれが指す PE をすべて候補にします。member 集合は経路 state (`eviAD` / `esAD` の台帳) から reconcile のたびに導出し、SID で決定的に sort、同一 SID (anycast) は dedupe、データプレーンの上限 8 で cap します。L3VPN の `vpngroup` と同じ判断です。group_id は `0x80000000` 以上を EVPN 用に区切り、L3VPN 側の allocator と衝突しないようにします。owner は `OwnerBGPEVPNGroup` で、再起動時に前世代の group を sweep してから rib replay で再構築します。
+group の member は、per-EVI A-D を広告している PE のうち、per-ES A-D で segment に接続している PE の per-EVI SID です。segment の per-ES A-D のどれかが Single-Active と言っていれば、どの PE のものであっても member は無く、aliasing しません。同じ per-EVI の経路を複数の neighbor から受けたときは、それぞれが指す PE をすべて候補にします。member 集合は経路 state (`eviAD` / `esAD` の台帳) から reconcile のたびに導出し、SID で決定的に sort、同一 SID (anycast) は dedupe、データプレーンの上限 8 で cap します。L3VPN の `vpngroup` と同じ判断です。group_id は `0x80000000` 以上を EVPN 用に区切り、L3VPN 側の allocator と衝突しないようにします。owner は `OwnerBGPEVPNGroup` で、再起動時に前世代の group を sweep してから rib replay で再構築します。
 
 FDB が特定の PE でなく segment を指すことは、multi-PE same-MAC の withdraw 欠陥の修正でもあります。all-active では複数 PE が同じ MAC を各自の RD で広告しますが、データプレーンの key `{bd, MAC}` は 1 つしかありません。従来は最初の 1 PE の withdraw が共有エントリごと消していました。今は contribution を `{bd, MAC}` ごとに数え、最後の contribution が消えたときだけ FDB を削除します。aliasing が無い形 (ESI ゼロや A-D 不在) で複数 PE が同じ MAC を広告していた場合、FDB を書いた contribution が消えたときは、生き残った contribution のうち、広告が最後に届いたもので FDB を再 install します。
 
@@ -176,7 +176,7 @@ aliasing が効いている segment では、withdraw はまず group から当�
 
 withdraw が名指しする PE は、その neighbor から受けていた per-ES の経路から引きます。実際の BGP withdraw は MP_UNREACH で NLRI (`{RD, ESI}`) だけを運び、next hop 属性を持たないためです。当初の実装は event の next hop に依存していて、unit test の合成 event (next hop 入り) では通るのに wire の withdraw は黙って落ちる、という形で evpn-multihoming の interop 検証が見つけた欠陥でした。受けた覚えの無い経路の withdraw は、next hop が無ければ no-op にします。
 
-PE が segment に接続しているかどうかは、`{ESI, PE}` を指す per-ES の経路の数 (`esAD`) で決めます。route reflector が 2 台あるときや、PE が VRF ごとの RD で per-ES の経路を複数広告するときは、最後の 1 本が withdraw されるまで mass withdraw は働きません。Single-Active bit は、そのうち 1 本でも立っていれば aliasing をしません。
+PE が segment に接続しているかどうかは、`{ESI, PE}` を指す per-ES の経路の数 (`esAD`) で決めます。route reflector が 2 台あるときや、PE が VRF ごとの RD で per-ES の経路を複数広告するときは、最後の 1 本が withdraw されるまで mass withdraw は働きません。Single-Active bit は、どの PE のものであれ segment の per-ES の経路 1 本にでも立っていれば、その segment を aliasing しません。
 
 single-homed の MAC (ESI が全ゼロ) は index しません。属する segment が無いので、per-ES の withdraw がその MAC についての主張になり得ないためです。per-EVI の withdraw は mass withdraw として扱わず、group の member を 1 つ外すだけです。member が尽きたら group と ES peer を畳み、FDB エントリを広告元 PE の bd_peer に戻します。
 

@@ -79,7 +79,7 @@ func replay(events []cplane.Event) []cplane.Event {
 func TestObserveOnlyDefault(t *testing.T) {
 	r := &recorder{}
 	var logs []string
-	c, err := New(inputConfig(""), r, func(_ cplane.LogLevel, s string) { logs = append(logs, s) })
+	c, err := New(inputConfig(""), testGrants, r, func(_ cplane.LogLevel, s string) { logs = append(logs, s) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestObserveOnlyDefault(t *testing.T) {
 func TestBuilderFailureKeepsLaterOutputs(t *testing.T) {
 	r := &recorder{}
 	var warnings []string
-	c, err := New(inputConfig(`,"observe_only":false`), r, func(level cplane.LogLevel, message string) {
+	c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, func(level cplane.LogLevel, message string) {
 		if level == cplane.LogWarn {
 			warnings = append(warnings, message)
 		}
@@ -118,7 +118,7 @@ func TestBuilderFailureKeepsLaterOutputs(t *testing.T) {
 
 func TestWriteWithdrawAndEmptyReplay(t *testing.T) {
 	r := &recorder{}
-	c, err := New(inputConfig(`,"observe_only":false`), r, nil)
+	c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestWriteWithdrawAndEmptyReplay(t *testing.T) {
 
 func TestRetryUsesLatestReadyRevision(t *testing.T) {
 	r := &recorder{fail: true}
-	c, err := New(inputConfig(`,"observe_only":false`), r, nil)
+	c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestReplayAndIncompleteSuppressRetry(t *testing.T) {
 	for _, reason := range []string{"replay", "incomplete"} {
 		t.Run(reason, func(t *testing.T) {
 			r := &recorder{fail: true}
-			c, err := New(inputConfig(`,"observe_only":false`), r, nil)
+			c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -207,7 +207,7 @@ func TestReplayAndIncompleteSuppressRetry(t *testing.T) {
 }
 
 func TestConfigFailsClosed(t *testing.T) {
-	if _, err := New(inputConfig(`,"observe_only":false`), nil, nil); err == nil {
+	if _, err := New(inputConfig(`,"observe_only":false`), testGrants, nil, nil); err == nil {
 		t.Fatal("observation artifact accepted writing configuration")
 	}
 	for name, payload := range map[string]string{
@@ -220,14 +220,14 @@ func TestConfigFailsClosed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			input := inputConfig("")
 			input.Payload = []byte(payload)
-			if _, err := New(input, nil, nil); err == nil {
+			if _, err := New(input, testGrants, nil, nil); err == nil {
 				t.Fatal("invalid config accepted")
 			}
 		})
 	}
 	input := inputConfig("")
 	input.Contexts[0].Families = []string{"mup_ipv4"}
-	if _, err := New(input, nil, nil); err == nil {
+	if _, err := New(input, testGrants, nil, nil); err == nil {
 		t.Fatal("missing family grant accepted")
 	}
 }
@@ -251,7 +251,7 @@ func (*wireHost) Abort(uint64)                  { panic("unexpected abort") }
 
 func TestClientTransportCommitFailure(t *testing.T) {
 	h := &wireHost{status: cplane.StatusInternal}
-	c, err := New(inputConfig(`,"observe_only":false`), &cplane.Client{Host: h}, nil)
+	c, err := New(inputConfig(`,"observe_only":false`), testGrants, &cplane.Client{Host: h}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,4 +264,10 @@ func TestClientTransportCommitFailure(t *testing.T) {
 	if h.commits != 2 || c.handledRevision == 0 {
 		t.Fatal("client failure not retried")
 	}
+}
+
+// testGrants covers every entry the fixtures build.
+var testGrants = cplane.Grants{
+	Capabilities:    []string{cplane.CapabilityHeadend, cplane.CapabilityMUP},
+	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.0/24")},
 }

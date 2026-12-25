@@ -11,7 +11,7 @@ The policy defines named contexts and grants by family, route target, peer, and 
 Route-target families require explicit RT grants; unicast grants require both peer and prefix restrictions.
 Each grant combines its restrictions with AND; multiple grants combine with OR.
 A path may belong to several contexts, but the View stores it once.
-The configure envelope contains only context names and families, the most paths the host delivers at once, the call timeout of a WASM instance, plus the operator's original payload and codec identifier.
+The configure envelope contains only context names and families, each context's MUP output scope, the most paths the host delivers at once, the call timeout of a WASM instance, plus the operator's original payload and codec identifier.
 The guest cannot enlarge that catalog.
 
 ```go
@@ -105,6 +105,13 @@ Local SID declarations for a context guest should be made after the replay barri
 | MUP uplink | `mup` and `headend`, delegated ST2, endpoint and TEID scopes, host-resolved MUP VRF |
 | EVPN remote MAC or flood peer | `evpn`, delegated bridge domain, host-assigned peer index |
 | BGP advertisement | `advertise`, context family, VRF/locator scope, allocated SID ownership |
+
+One entry that fails these checks makes the host refuse the whole composition, so a controller should leave such entries out rather than submit them.
+The capabilities, the headend prefixes and the VRFs are in the grants (`guest.Grants()`).
+The rest of a MUP uplink's scope is in the envelope: `InputContext.MUPOutput` holds the context's delegated MUP route types, `endpoint_prefixes` and `teid_prefixes`, and `MUPOutputScope.Uplink` reports why the host would refuse an uplink.
+`MUPOutput` is nil when the host does not send it: a host older than the field, or an envelope that would pass `max_buffer_bytes` with it, from which the host leaves it out before the call timeout.
+A guest built with an SDK older than the field ignores it.
+The shared `mupcontroller` takes the grants in `New` and leaves out what either does not allow (see the [route composition example](examples/cplane-route-composition/README.md#updates-and-recovery)).
 
 MUP sessions are handed away from built-ins only by explicit delegation matching the context grants and host-resolved target VRF.
 EVPN delegation similarly checks the bridge domain.

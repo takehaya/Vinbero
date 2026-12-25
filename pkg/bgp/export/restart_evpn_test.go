@@ -127,3 +127,53 @@ func TestRetainSIDs_L2AdoptionMismatchRejectionAndSweep(t *testing.T) {
 		t.Fatalf("adopted bd 100 SIDs deleted by sweep: %v", inv.deleted)
 	}
 }
+
+// A bridge domain disabled before the sweep gives its earlier L2 SIDs back;
+// if LOC1 is then deleted with force and created again with another prefix,
+// enabling the bridge domain again mints new SIDs in the new prefix instead
+// of taking back the earlier ones (which it then refused as not allocated
+// from LOC1, until the sweep), and the sweep removes the earlier ones.
+func TestRetainSIDs_L2AdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
+	e, adv, base := newTestEVPNExporter(t)
+	inv := &inventorySidOps{fakeSidOps: base, entries: map[string]*bpf.SidFunctionEntry{},
+		owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+	e.sidOps = inv
+	inv.addL2("fd00:1:1:10::/128", endpointActionDT2U, 100, 50, bpf.OwnerBuiltin)
+	inv.addL2("fd00:1:1:11::/128", endpointActionDT2M, 100, 50, bpf.OwnerBuiltin)
+	recs := NewServiceSIDRecords(&memSIDStore{recs: []ServiceSIDRecord{
+		{SID: netip.MustParseAddr("fd00:1:1:10::"), VRF: "evi100", BdID: 100, Action: endpointActionDT2U},
+		{SID: netip.MustParseAddr("fd00:1:1:11::"), VRF: "evi100", BdID: 100, Action: endpointActionDT2M},
+	}}, zap.NewNop())
+	r := RetainSIDsWithBridges(inv, e.locators, recs, nil, mapBridgeResolver{100: 50}, zap.NewNop())
+	e.SetRetainedSIDs(r)
+	e.SetServiceSIDRecords(recs)
+	if err := e.EnableBD(evpnTestBinding(), 100, 50); err != nil {
+		t.Fatalf("EnableBD: %v", err)
+	}
+	e.DisableBD(100)
+	recreateLOC1(t, e.locators, "fd00:2:2::/48")
+	adv.pushedMcast = nil
+	if err := e.EnableBD(evpnTestBinding(), 100, 50); err != nil {
+		t.Fatalf("EnableBD again: %v", err)
+	}
+	newPrefix := netip.MustParsePrefix("fd00:2:2::/48")
+	if len(e.SIDsForBD(100)) != 2 || len(adv.pushedMcast) != 1 {
+		t.Fatalf("bridge domain 100 has SIDs %v and RT3 %v, want two SIDs and one RT3", e.SIDsForBD(100), adv.pushedMcast)
+	}
+	for _, p := range e.SIDsForBD(100) {
+		if !newPrefix.Contains(netip.MustParsePrefix(p).Addr()) {
+			t.Errorf("bridge domain 100 uses %s, outside LOC1 %s", p, newPrefix)
+		}
+	}
+	for _, m := range adv.pushedMcast {
+		if !newPrefix.Contains(netip.MustParseAddr(m.SRv6SID)) {
+			t.Errorf("RT3 advertises %s, outside LOC1 %s", m.SRv6SID, newPrefix)
+		}
+	}
+	r.Sweep()
+	for _, sid := range []string{"fd00:1:1:10::/128", "fd00:1:1:11::/128"} {
+		if !slices.Contains(inv.deleted, sid) {
+			t.Errorf("the sweep did not remove %s (deleted %v)", sid, inv.deleted)
+		}
+	}
+}
