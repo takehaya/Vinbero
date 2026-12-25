@@ -889,6 +889,8 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 	_, flags, err := v.resolveMode(a.Mode)
 	if err == nil {
 		a.xdpTaken, a.tcTaken = false, false
+		// As at attach, the offload goes off before the new XDP link.
+		v.recheckRxVlanLocked(a)
 		err = v.openLinks(a, flags)
 	}
 	if err != nil {
@@ -909,15 +911,14 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 // the TC programs clone. Under graceful restart the links stay pinned, so
 // the devices stay attached for the next process, and so does what
 // vinberod turned off on them: the next process finds it in the record.
+// Every other record is restored, also those of an earlier process whose
+// devices this one did not get to attach again (a start that failed).
 func (v *Vinbero) closeAllDevices() error {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	err := v.closeAttachments(false, slices.Collect(maps.Values(v.attached))...)
-	for _, a := range v.attached {
-		if !a.kept {
-			v.restoreRxVlanLocked(a.Name, a.Ifindex, nil)
-		}
-	}
+	maps.DeleteFunc(v.attached, func(_ string, a *deviceAttachment) bool { return !a.kept })
+	v.restoreUnattachedRxVlanLocked()
 	clear(v.attached)
 	return errors.Join(err, v.closeBumCopyDevLocked())
 }

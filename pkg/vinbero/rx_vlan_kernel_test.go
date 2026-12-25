@@ -55,8 +55,19 @@ func TestRxVlan_Kernel(t *testing.T) {
 	t.Cleanup(func() { driverDevice = orig })
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	all := rxVlanFeatures
+	// Restored after the Close below (cleanups run last first), which stops
+	// the watch that reads it.
+	origSweep := linkSweepInterval
+	t.Cleanup(func() { linkSweepInterval = origSweep })
+	linkSweepInterval = time.Hour
 
 	v := newKernelVinbero(t, statePath)
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = v.Close()
+		}
+	})
 	d, err := v.AttachDevice("rxa0", "")
 	if err != nil {
 		t.Fatalf("AttachDevice: %v", err)
@@ -73,8 +84,6 @@ func TestRxVlan_Kernel(t *testing.T) {
 	}
 
 	// Turned on again while attached: the watch turns it off.
-	defer func(d time.Duration) { linkSweepInterval = d }(linkSweepInterval)
-	linkSweepInterval = time.Hour
 	if err := v.WatchDevices(); err != nil {
 		t.Fatalf("WatchDevices: %v", err)
 	}
@@ -117,6 +126,7 @@ func TestRxVlan_Kernel(t *testing.T) {
 	if on := rxVlanOn(t, "rxa0"); len(on) != 0 {
 		t.Fatalf("after the second attach: on %v", on)
 	}
+	closed = true
 	if err := v.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

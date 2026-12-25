@@ -27,8 +27,11 @@ type fakeNIC struct {
 	// readErr fails the reads; readErrAfterSet the reads after a change.
 	readErr, readErrAfterSet error
 	changed                  bool
-	// onSet runs before each change.
-	onSet func()
+	// onSet runs before each change, afterSet after it.
+	onSet, afterSet func()
+	// setErrAfter fails a change the device made.
+	setErrAfter error
+	id          string
 }
 
 // fakeRxVlanOps keeps the offload of the fake devices by ifindex; a device
@@ -47,7 +50,7 @@ func (f *fakeRxVlanOps) link(ifindex int) (rxVlanLink, error) {
 	if !ok {
 		return rxVlanLink{gone: true}, nil
 	}
-	return rxVlanLink{driver: !n.software, xdp: n.xdp}, nil
+	return rxVlanLink{driver: !n.software, xdp: n.xdp, id: n.id}, nil
 }
 
 func (f *fakeRxVlanOps) read(ifindex int) (rxVlanReading, error) {
@@ -64,7 +67,7 @@ func (f *fakeRxVlanOps) read(ifindex int) (rxVlanReading, error) {
 	if n.software {
 		return rxVlanReading{software: true}, nil
 	}
-	var r rxVlanReading
+	r := rxVlanReading{id: n.id}
 	for _, name := range rxVlanFeatures {
 		if n.on[name] {
 			r.on = append(r.on, name)
@@ -91,7 +94,10 @@ func (f *fakeRxVlanOps) set(ifindex int, names []string, on bool) error {
 			n.on[name] = on
 		}
 	}
-	return nil
+	if n.afterSet != nil {
+		n.afterSet()
+	}
+	return n.setErrAfter
 }
 
 // nicOn is a NIC with both RX VLAN features on and changeable.
@@ -562,5 +568,302 @@ func TestRxVlan_RecordPerStateFile(t *testing.T) {
 	}
 	if len(rxB.sets) != 0 || nic.anyOn() {
 		t.Errorf("the other daemon changed the device: sets %v, on %v", rxB.sets, nic.on)
+	}
+}
+
+// A record that cannot be written leaves the device as it is: a change no
+// later process could undo is not made. The device is listed as on, with
+// the warning that names the consequence.
+func TestRxVlan_UnwritableRecordLeavesTheDeviceAlone(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	if err := os.Mkdir(statePath+rxVlanSuffix+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, statePath)
+	nic := nicOn()
+	rx := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}
+	core, logs := observer.New(zap.WarnLevel)
+	withRxVlan(v, rx, core)
+	d, err := v.AttachDevice("eth1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rx.sets) != 0 || d.RxVlan != RxVlanOn || len(v.rxBook.Devices) != 0 {
+		t.Fatalf("sets %v, state %v, records %v; want no change, on, none", rx.sets, d.RxVlan, v.rxBook.Devices)
+	}
+	if logs.FilterMessageSnippet("untagged").Len() != 1 {
+		t.Errorf("warnings = %v", logs.All())
+	}
+}
+
+// A change the kernel made though the request failed (its answer lost) is
+// found by the read after it: the record stays and the detach turns the
+// offload back on.
+func TestRxVlan_FailedRequestThatChangedTheDevice(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	nic := nicOn()
+	nic.setErrAfter = unix.ENOBUFS
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	d, err := v.AttachDevice("eth1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nic.anyOn() || d.RxVlan != RxVlanTurnedOff {
+		t.Fatalf("after attach: on %v, state %v; want off, turned-off", nic.on, d.RxVlan)
+	}
+	nic.setErrAfter = nil
+	if err := v.DetachDevice("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] {
+		t.Errorf("after detach: %v, want both back on", nic.on)
+	}
+}
+
+// A read that fails after the change lists the offload as unknown, not as
+// turned off.
+func TestRxVlan_ReadFailingAfterTheChangeIsUnknown(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, "")
+	nic := nicOn()
+	nic.readErrAfterSet = errors.New("transient")
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	d, err := v.AttachDevice("eth1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.RxVlan != RxVlanUnknown {
+		t.Errorf("state = %v, want unknown", d.RxVlan)
+	}
+}
+
+// A record file that cannot be read now is not written over: the device of
+// this start is left as it is, and once the file can be read the sweep
+// turns back on what the earlier process turned off.
+func TestRxVlan_UnreadableRecordIsReadLater(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth1", "eth2")
+	nic1, nic2 := nicOn(), nicOn()
+	v1 := newTestVinbero(t, ops, statePath)
+	withRxVlan(v1, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic1}}, nil)
+	if _, err := v1.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.resMgr.RemoveDevices("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	// The process dies; its record cannot be read for now.
+	recPath := statePath + rxVlanSuffix
+	if err := os.Rename(recPath, recPath+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(recPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	v2 := newTestVinbero(t, ops, statePath)
+	rx2 := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic1, 11: nic2}}
+	withRxVlan(v2, rx2, nil)
+	if _, err := v2.AttachDevice("eth2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.ReconcileDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if len(rx2.sets) != 0 {
+		t.Fatalf("sets = %v with the record unread, want none", rx2.sets)
+	}
+	if err := os.Remove(recPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(recPath+".aside", recPath); err != nil {
+		t.Fatal(err)
+	}
+	v2.recheckAllRxVlan()
+	if !nic1.on[featRxVlanCtag] || !nic1.on[featRxVlanStag] {
+		t.Errorf("eth1 after the record was read: %v, want both back on", nic1.on)
+	}
+	if nic2.anyOn() {
+		t.Errorf("eth2 after the record was read: %v, want off", nic2.on)
+	}
+	if err := v2.DetachDevice("eth2"); err != nil {
+		t.Fatal(err)
+	}
+	if !nic2.on[featRxVlanCtag] || !nic2.on[featRxVlanStag] {
+		t.Errorf("eth2 after detach: %v, want both back on", nic2.on)
+	}
+}
+
+// Without the kernel's boot ID a record cannot be told from one of an
+// earlier boot: nothing is changed.
+func TestRxVlan_NoBootIDNoChange(t *testing.T) {
+	orig := bootID
+	bootID = func() string { return "" }
+	t.Cleanup(func() { bootID = orig })
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	rx := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nicOn()}}
+	withRxVlan(v, rx, nil)
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(rx.sets) != 0 {
+		t.Errorf("sets = %v, want none", rx.sets)
+	}
+}
+
+// A record file that is not a book is dropped with a warning and written
+// over.
+func TestRxVlan_MalformedRecordIsDropped(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(statePath+rxVlanSuffix, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, statePath)
+	nic := nicOn()
+	core, logs := observer.New(zap.WarnLevel)
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, core)
+	d, err := v.AttachDevice("eth1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nic.anyOn() || d.RxVlan != RxVlanTurnedOff || logs.FilterMessageSnippet("cannot be parsed").Len() != 1 {
+		t.Errorf("on %v, state %v, warnings %v", nic.on, d.RxVlan, logs.All())
+	}
+}
+
+// A record names its device, not only its ifindex: another NIC on the
+// ifindex, or the same ifindex in another network namespace, is left alone.
+func TestRxVlan_RecordOfAnotherDeviceIsDropped(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth1")
+	nic := nicOn()
+	nic.id = "netns 1:1 aa:bb:cc:00:00:01"
+	v1 := newTestVinbero(t, ops, statePath)
+	withRxVlan(v1, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if _, err := v1.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.resMgr.RemoveDevices("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	other := &fakeNIC{on: map[string]bool{}, fixed: map[string]bool{}, id: "netns 1:2 aa:bb:cc:00:00:01"}
+	v2 := newTestVinbero(t, ops, statePath)
+	rx2 := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: other}}
+	withRxVlan(v2, rx2, nil)
+	if err := v2.ReconcileDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if len(rx2.sets) != 0 || len(v2.rxBook.Devices) != 0 {
+		t.Errorf("sets %v, records %v; want none", rx2.sets, v2.rxBook.Devices)
+	}
+}
+
+// A driver that clears one wanted feature while the other is on (ice)
+// brings it on when the other goes off; the attach turns that one off too,
+// and the detach puts both back as wanted.
+func TestRxVlan_FeatureThatComesOnWithTheOtherOff(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, "")
+	nic := &fakeNIC{on: map[string]bool{featRxVlanCtag: true}, fixed: map[string]bool{}}
+	wantStag := true
+	nic.afterSet = func() {
+		if !nic.on[featRxVlanCtag] && wantStag {
+			nic.on[featRxVlanStag] = true
+			wantStag = false
+		}
+	}
+	rx := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}
+	withRxVlan(v, rx, nil)
+	d, err := v.AttachDevice("eth1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nic.anyOn() || d.RxVlan != RxVlanTurnedOff {
+		t.Fatalf("after attach: on %v, state %v, sets %v", nic.on, d.RxVlan, rx.sets)
+	}
+	if err := v.DetachDevice("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	if want := "10 rx-vlan-hw-parse,rx-vlan-stag-hw-parse on"; rx.sets[len(rx.sets)-1] != want {
+		t.Errorf("sets = %v, want the last %q", rx.sets, want)
+	}
+}
+
+// A start that fails before it attaches the devices of the earlier process
+// again still turns back on what that process turned off, at its stop.
+func TestRxVlan_FailedStartRestoresEarlierRecords(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth1")
+	nic := nicOn()
+	v1 := newTestVinbero(t, ops, statePath)
+	withRxVlan(v1, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if _, err := v1.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	v2 := newTestVinbero(t, ops, statePath)
+	withRxVlan(v2, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if err := v2.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] {
+		t.Errorf("after the stop of a failed start: %v, want both back on", nic.on)
+	}
+}
+
+// A graceful restart that attaches a device again (the replace failed)
+// turns the offload off before the new XDP link, as an attach does.
+func TestRxVlan_ReattachTurnsItOffFirst(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth1")
+	pins := newFakePins(ops)
+	nic := nicOn()
+	v1 := newPinnedVinbero(t, ops, pins, statePath, "eth1")
+	withRxVlan(v1, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if err := v1.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.closeAllDevices(); err != nil {
+		t.Fatal(err)
+	}
+	v2 := newPinnedVinbero(t, ops, pins, statePath, "eth1")
+	withRxVlan(v2, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if err := v2.AttachConfigDevices(); err != nil {
+		t.Fatal(err)
+	}
+	nic.on[featRxVlanCtag] = true
+	attaches, atSet := ops.attaches, -1
+	nic.onSet = func() { atSet = ops.attaches }
+	ops.replaceErr = errors.New("replace unsupported")
+	if err := v2.TakeOverPrograms(); err != nil {
+		t.Fatal(err)
+	}
+	if ops.attaches != attaches+1 || nic.anyOn() || atSet != attaches {
+		t.Errorf("XDP attaches %d, on %v, offload changed after %d attaches; want one attach, off, changed before it",
+			ops.attaches-attaches, nic.on, atSet-attaches)
+	}
+}
+
+// The log of a restore names the features turned back on.
+func TestRxVlan_RestoreLogNamesTheFeatures(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, "")
+	core, logs := observer.New(zap.InfoLevel)
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nicOn()}}, core)
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.DetachDevice("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	e := logs.FilterMessageSnippet("detached device back on").All()
+	if len(e) != 1 {
+		t.Fatalf("logs = %v", logs.All())
+	}
+	if got := e[0].ContextMap()["features"]; !slices.Equal(got.([]any), []any{featRxVlanCtag, featRxVlanStag}) {
+		t.Errorf("features = %v", got)
 	}
 }

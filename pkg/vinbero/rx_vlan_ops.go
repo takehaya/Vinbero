@@ -15,6 +15,10 @@ type rxVlanReading struct {
 	// software: the device has a link kind (veth, bond, vlan, ...); no NIC
 	// takes the tag out on it, and on and fixed are not read.
 	software bool
+	// id tells the device from another that takes its ifindex later: the
+	// daemon's network namespace and the NIC's permanent MAC address, when
+	// the driver gives one.
+	id string
 	// on are the rxVlanFeatures in effect; fixed are those of them the
 	// device does not let change.
 	on, fixed []string
@@ -25,6 +29,7 @@ type rxVlanLink struct {
 	gone   bool // no interface has the ifindex
 	driver bool // a device a driver registered (driverDevice)
 	xdp    bool // an XDP program is attached to it
+	id     string
 }
 
 // rxVlanOps is the kernel surface of the RX VLAN offload handling. Tests
@@ -46,10 +51,11 @@ var driverDevice = func(l netlink.Link) bool { return l.Type() == "device" }
 // use: the route one to tell a NIC from a software device, the generic one
 // only for a NIC.
 type kernelRxVlanOps struct {
-	ns netns.NsHandle
-	mu sync.Mutex
-	h  *netlink.Handle // NETLINK_ROUTE
-	c  *ethtoolConn
+	ns   netns.NsHandle
+	nsID string // the namespace's device and inode
+	mu   sync.Mutex
+	h    *netlink.Handle // NETLINK_ROUTE
+	c    *ethtoolConn
 }
 
 // openRxVlanOps binds the kernel surface to the network namespace of the
@@ -60,7 +66,17 @@ func openRxVlanOps() rxVlanOps {
 	if err != nil {
 		return failedRxVlanOps{fmt.Errorf("read the daemon's network namespace: %w", err)}
 	}
-	return &kernelRxVlanOps{ns: ns}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(ns), &st); err != nil {
+		_ = ns.Close()
+		return failedRxVlanOps{fmt.Errorf("read the daemon's network namespace: %w", err)}
+	}
+	return &kernelRxVlanOps{ns: ns, nsID: fmt.Sprintf("netns %d:%d", st.Dev, st.Ino)}
+}
+
+// id is rxVlanReading.id of l.
+func (k *kernelRxVlanOps) id(l netlink.Link) string {
+	return k.nsID + " " + l.Attrs().PermHWAddr.String()
 }
 
 func (k *kernelRxVlanOps) handle() (*netlink.Handle, error) {
@@ -127,7 +143,7 @@ func (k *kernelRxVlanOps) read(ifindex int) (rxVlanReading, error) {
 	if err != nil {
 		return rxVlanReading{}, err
 	}
-	var r rxVlanReading
+	r := rxVlanReading{id: k.id(l)}
 	for _, name := range rxVlanFeatures {
 		if !f.active[name] {
 			continue
@@ -157,7 +173,7 @@ func (k *kernelRxVlanOps) link(ifindex int) (rxVlanLink, error) {
 		return rxVlanLink{}, fmt.Errorf("look up ifindex %d: %w", ifindex, err)
 	}
 	x := l.Attrs().Xdp
-	return rxVlanLink{driver: driverDevice(l), xdp: x != nil && x.Attached}, nil
+	return rxVlanLink{driver: driverDevice(l), xdp: x != nil && x.Attached, id: k.id(l)}, nil
 }
 
 // failedRxVlanOps fails every call with err.

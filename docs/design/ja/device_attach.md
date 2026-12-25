@@ -80,11 +80,11 @@ RX VLAN offload (`rx-vlan-hw-parse`。ethtool では `rxvlan` とも呼びます
 
 vinberod は attach する device ごとに offload を次のように扱います。
 
-- XDP と TCX の link を載せる前に、2 つの feature を ethtool netlink で読みます。有効で、device が変更を許すものを無効にし、log に出します。その後 attach に失敗したら有効に戻します。無効にしたものは、device が data plane から外れるときに有効に戻します。外れるのは `DeviceDetach`、graceful restart でない daemon の停止、graceful restart で attach し直せなかった device、次の起動で attach しなくなった device です。operator が先に無効にしていた feature は無効のままです
+- XDP と TCX の link を載せる前に、2 つの feature を ethtool netlink で読みます。有効で、device が変更を許すものを無効にし、log に出し、要求の結果に関わらず読み直します (kernel が変更した後に要求が失敗することがあります)。両方を同時に有効にできない driver (ice) は、802.1Q の feature が無効になると、求められている 802.1ad の feature を有効にするので、vinberod はそれも無効にします。graceful restart で program を差し替えられず device を attach し直すときも、新しい XDP の link の前に同じことをします。その後 attach に失敗したら有効に戻します。無効にしたものは、device が data plane から外れるときに有効に戻します。外れるのは `DeviceDetach`、graceful restart でない daemon の停止、graceful restart で attach し直せなかった device、次の起動で attach しなくなった device です。有効に戻すときは、`ethtool -K` と同じく device が求める設定を書きます。operator が先に無効にしていた feature は無効のままです
 - feature を変更できない device (有効のまま固定) と、変更に失敗した device (権限が無い、driver が拒否した) は、これまでどおり attach します。今転送している port は転送を続けます。vinberod は上の結果を述べた warning を出します
 - offload を無効にすると driver の設定が変わります。多くの driver は register の書き込みか firmware の command で反映します (ixgbe、i40e、ice、mlx5、igb、igc、nfp)。ring を作り直す driver や device を reset する driver もあり (bnxt_en、mlx4、e1000e)、その間 port は転送を止めます。attach のときと detach のときの両方です。XDP を attach しただけで offload を無効にする driver はありません
 - device watch は、attach 中の NIC の link 更新のたびに (`ethtool -K eth1 rxvlan on` のような feature の変更でも届きます) と定期の sweep で feature を読み直し、有効に戻されたものを無効にして warning を出します。offload が有効のまま変えられない device の warning は繰り返しません
-- vinberod は無効にしたものを ifindex ごとに、kernel の boot ID と一緒に `<state_path>.rx-vlan-offload` に記録します。lock file と同じく state file ごとの file です。記録は変更の前に書き、feature が有効に戻るか device が消えるまで消さないので、crash でも要求の失敗でも失われません。graceful restart では daemon が止まっても device は attach したまま残り、offload も無効のまま残ります。次の process はこの記録を読み、後の detach で offload を有効に戻します。crash の後は、次の起動が attach し直さない device の offload を有効に戻します。XDP の program がまだ載っている device (detach に失敗した link) の offload は無効のままにし、lookup や要求に失敗した復元も記録に残します。どちらも device watch の sweep がやり直します。記録は device を ifindex で指すので、attach 中に改名された NIC (改名で data plane から外れます) も offload が有効に戻り、その ifindex を今 software の device が持っていれば記録を消すだけです。別の boot の記録は捨てます。reboot の後、driver は自身の既定値で始まるためです
+- vinberod は無効にしたものを ifindex ごとに、kernel の boot ID と一緒に `<state_path>.rx-vlan-offload` に記録します。lock file と同じく state file ごとの file です。記録は変更の前に書き、feature が有効に戻るか、device が消えるか、要求の後も device の feature が有効なままになるまで消さないので、crash でも要求の失敗でも失われません。記録を書けない変更はしません。その device は offload が有効のまま (`on`)、上の warning と一緒に attach します。読めない記録の file は次に見るときに読み直し、それまで上書きしません。読めるまで vinberod は offload を変更しません。kernel の boot ID を読めないときも変更しません。中身が記録でない file は warning を出して捨てます。graceful restart では daemon が止まっても device は attach したまま残り、offload も無効のまま残ります。次の process はこの記録を読み、後の detach で offload を有効に戻します。crash の後は、次の起動が attach し直さない device の offload を有効に戻します。起動がそれらを attach する前に失敗したときは、その停止が有効に戻します。XDP の program がまだ載っている device (detach に失敗した link) の offload は無効のままにし、lookup や要求に失敗した復元も記録に残します。どちらも device watch の sweep がやり直します。記録は device を ifindex で指すので、attach 中に改名された NIC (改名で data plane から外れます) も offload が有効に戻ります。記録には daemon の network namespace と、driver が与えていれば NIC の永続 MAC address も持たせます。その ifindex を今 software の device か別の NIC が持っている記録と、別の network namespace で作った記録は、消すだけです。別の boot の記録は捨てます。reboot の後、driver は自身の既定値で始まるためです
 - software の device (veth、bond、team、vlan、macvlan など link kind を持つ device) は変更せず、log も出しません。その device 自身の feature は tag を外しません。tag がフレームの外にあるのは、フレームを渡す側の device がそこに置いたときです。`tx-vlan-hw-insert` が有効な (既定値) veth の peer や、自身の offload を持つ bond の port がそうです。vinberod はどちらも変更しません。peer が tag 付きのフレームを送る veth では、peer の `tx-vlan-hw-insert` (と `tx-vlan-stag-hw-insert`) を無効にします
 - feature を持たない device (virtio_net、ena、gve など) には何もせず、log も出しません
 
@@ -96,7 +96,7 @@ vinberod は attach する device ごとに offload を次のように扱いま�
 | `turned-off` | vinberod が offload を無効にし、detach で有効に戻します |
 | `on` | offload が有効で、vinberod は無効にできませんでした。tag 付きのフレームは tag の無い状態で XDP に届きます |
 | `software` | software の device です。フレームを渡す側の device で決まります |
-| `unknown` | feature を読めませんでした (理由は warning に出ます) |
+| `unknown` | feature を読めませんでした。変更の直後に読めなかったときもこれです (理由は warning に出ます)。そのとき無効にした feature は記録に残ります |
 
 ## bridge member の実行時追加
 
