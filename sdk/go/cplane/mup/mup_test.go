@@ -106,7 +106,9 @@ func TestDirectSegmentPresenceAndKinds(t *testing.T) {
 		{"duplicate", []bgp.ExtendedCommunityInterface{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 0, 0), bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 0, 0)}, resolve.Ambiguous, "duplicate"},
 		{"different", []bgp.ExtendedCommunityInterface{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 1, 2), bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 1, 3)}, resolve.Ambiguous, "duplicate"},
 		{"mixed", []bgp.ExtendedCommunityInterface{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 1, 2), bgp.NewUnknownExtended(bgp.EC_TYPE_MUP, []byte{3})}, resolve.Invalid, "mixed"},
-		{"new-direct-format", []bgp.ExtendedCommunityInterface{bgp.NewUnknownExtended(bgp.EC_TYPE_MUP, []byte{1})}, resolve.Invalid, "unsupported"},
+		{"undecoded-direct-format", []bgp.ExtendedCommunityInterface{bgp.NewUnknownExtended(bgp.EC_TYPE_MUP, []byte{1})}, resolve.Invalid, "unsupported"},
+		{"interwork", []bgp.ExtendedCommunityInterface{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_INTERWORK_SEG, 1, 2)}, resolve.Invalid, "unsupported"},
+		{"two-forms", []bgp.ExtendedCommunityInterface{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 1, 2), bgp.NewMUPFourOctetAsSpecificExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG_4_OCTET_AS, 1, 2)}, resolve.Ambiguous, "duplicate"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -345,5 +347,55 @@ func TestST1ZeroTEIDIsTreatedAsWithdraw(t *testing.T) {
 	e.Update([]cplane.Event{st1(0)})
 	if got := p.Results(); len(got) != 0 {
 		t.Errorf("pairs after TEID 0 = %v, want none", got)
+	}
+}
+
+// Each of the three Direct Segment forms the host reads (2-octet AS, IPv4
+// address, 4-octet AS) identifies a direct segment, read from the wire. Two
+// identifiers match only when the sub-type and the six octets both do, so
+// the same octets in another form select no DSD.
+func TestDirectRuleReadsEveryDirectSegmentForm(t *testing.T) {
+	ipv4, err := bgp.NewMUPIPv4AddressSpecificExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG_IPV4, addr("192.0.2.77"), 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forms := []struct {
+		community bgp.ExtendedCommunityInterface
+		want      DirectSegment
+	}{
+		{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 0xc000, 0x024d0009), DirectSegment{High: 0xc000, Low: 0x024d0009, SubType: DirectSegment2OctetAS}},
+		{ipv4, DirectSegment{High: 0xc000, Low: 0x024d0009, SubType: DirectSegmentIPv4Address}},
+		{bgp.NewMUPFourOctetAsSpecificExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG_4_OCTET_AS, 0xc000024d, 9), DirectSegment{High: 0xc000, Low: 0x024d0009, SubType: DirectSegment4OctetAS}},
+	}
+	ext := func(c bgp.ExtendedCommunityInterface) *bgp.PathAttributeExtendedCommunities {
+		return bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{c})
+	}
+	for i, st := range forms {
+		for j, dsd := range forms {
+			e, _ := engine(t)
+			plan, err := resolve.Register(e, resolve.Rule[ST2, DSD]{Name: "uplink", Context: "mobile", Left: ST2Selector(), Right: DSDSelector(), Match: resolve.Equal(resolve.Left(ST2DirectSegment), resolve.Right(DSDDirectSegment)), Choose: resolve.Unique})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := event(t, bgp.NewMUPType2SessionTransformedRoute(rd(), 64, addr("192.0.2.1"), teid(7)), "192.0.2.10", ext(st.community))
+			d := event(t, bgp.NewMUPDirectSegmentDiscoveryRoute(rd(), addr("192.0.2.2")), "192.0.2.11", ext(dsd.community), sidAttribute(bgp.END_DT4))
+			e.Update([]cplane.Event{{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource}, s, d, {Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource}})
+			result := plan.Results()
+			if i != j {
+				if len(result) != 0 {
+					t.Errorf("ST2 form %d matched DSD form %d: %v", i, j, result)
+				}
+				continue
+			}
+			if len(result) != 1 {
+				t.Fatalf("form %d: results %v, want one pair", i, result)
+			}
+			if got := result[0].Left.Direct; got.State != resolve.Present || got.Value != st.want {
+				t.Errorf("form %d: ST2 segment %+v, want %+v", i, got, st.want)
+			}
+			if _, err := BuildUplink(result[0], addr("fd00:feed::1")); err != nil {
+				t.Errorf("form %d: %v", i, err)
+			}
+		}
 	}
 }
