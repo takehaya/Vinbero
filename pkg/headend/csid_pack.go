@@ -90,7 +90,7 @@ func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) 
 			out = append(out, segs[i].SID)
 			i++
 		case bgp.SIDClassNextCSID:
-			next, compressed := packNextCSIDRun(segs, i, &out)
+			next, compressed := packNextCSIDRun(segs, i, opts.ForSRPolicyTransport, &out)
 			reduced = reduced || compressed
 			i = next
 		case bgp.SIDClassReplaceCSID:
@@ -212,7 +212,7 @@ func nextCSIDRunMember(spec SegmentSpec, blockBytes, csidBytes int, block []byte
 // packNextCSIDRun packs the NEXT-C-SID run starting at segs[start] and
 // returns the index after it. A first SID that cannot be split emits
 // verbatim as a run of one.
-func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, bool) {
+func packNextCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, out *[]netip.Addr) (int, bool) {
 	blockBytes, csidBytes, firstHasFunc, firstRaw, ok := nextCSIDParts(segs[start])
 	if !ok {
 		*out = append(*out, segs[start].SID)
@@ -255,7 +255,8 @@ func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, boo
 		appendSegment(raw, hasFunc)
 		end++
 	}
-	if end < len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) {
+	if end < len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) &&
+		!pspBeforeUltimate(segs, end, forSRPolicyTransport) {
 		used := blockBytes + usedSlots*csidBytes
 		if tail, ok := nextRunTail(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes], 16-used); ok {
 			copy(container[used:], tail)
@@ -267,6 +268,23 @@ func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, boo
 	}
 	emitted := len(*out) - startOut
 	return end, emitted < (end - start)
+}
+
+// pspBeforeUltimate reports whether segs[end] is the ultimate SID of the
+// list and segs[end-1] has the PSP flavor. RFC 9800 Section 6.3 rule 2 then
+// keeps the ultimate SID out of the container, so that the SRH is popped at
+// the penultimate segment.
+func pspBeforeUltimate(segs []SegmentSpec, end int, forSRPolicyTransport bool) bool {
+	if forSRPolicyTransport || end != len(segs)-1 {
+		return false
+	}
+	switch segs[end-1].Behavior {
+	case 0x002C, 0x002E, 0x0030, 0x0032, // End with NEXT-CSID and PSP
+		0x0035, 0x0037, 0x0039, 0x003B, // End.X with NEXT-CSID and PSP
+		0x0056, 0x0058, 0x005A, 0x005C: // End.T with NEXT-CSID and PSP
+		return true
+	}
+	return false
 }
 
 // nextRunTail reports whether spec, the SID right after a NEXT-C-SID run,

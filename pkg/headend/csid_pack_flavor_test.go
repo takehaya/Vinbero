@@ -403,6 +403,12 @@ func TestPackSegments_NextRunEndsWithPlainSID(t *testing.T) {
 			want: addrs("fc00:0:1:2:3:4:5:0", "fc00:0:6:1::"),
 		},
 		{
+			name: "F4816 run and End.X",
+			segs: cat(specsOf(bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16}, behaviorEndNextCSID, "fc00:0:0:1::"),
+				end(bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}, behaviorEndX, "fc00:0:0:2:e001::")),
+			want: addrs("fc00:0:0:1:2:e001::"),
+		},
+		{
 			name: "argument not zero",
 			segs: cat(run("fc00:0:1::"), end(f3216FuncArg, behaviorEnd, "fc00:0:2:1::7")),
 			want: addrs("fc00:0:1::", "fc00:0:2:1::7"),
@@ -441,7 +447,30 @@ func TestPackSegments_NextRunEndsWithPlainSID(t *testing.T) {
 			if !slices.Equal(got.Segments, tc.want) {
 				t.Fatalf("got %v, want %v", got.Segments, tc.want)
 			}
+			if wantReduced := len(tc.want) < len(tc.segs); got.Reduced != wantReduced {
+				t.Errorf("Reduced = %v, want %v", got.Reduced, wantReduced)
+			}
 		})
+	}
+
+	// RFC 9800 Section 6.3 rule 2: the ultimate SID stays out of the
+	// container of a penultimate SID with the PSP flavor, unless a service
+	// SID follows the packed list.
+	psp := cat(specsOf(f3216Node, 0x002C, "fc00:0:1::"), end(f3216Func, behaviorEnd, "fc00:0:2:1::"))
+	for _, tc := range []struct {
+		opts PackOptions
+		want []netip.Addr
+	}{
+		{PackOptions{}, addrs("fc00:0:1::", "fc00:0:2:1::")},
+		{PackOptions{ForSRPolicyTransport: true}, addrs("fc00:0:1:2:1::")},
+	} {
+		got, err := PackSegments(psp, tc.opts)
+		if err != nil {
+			t.Fatalf("PackSegments(%+v): %v", tc.opts, err)
+		}
+		if !slices.Equal(got.Segments, tc.want) {
+			t.Fatalf("PackSegments(%+v) = %v, want %v", tc.opts, got.Segments, tc.want)
+		}
 	}
 
 	// At the transport limit: groups of two uN and a classic End fit one
