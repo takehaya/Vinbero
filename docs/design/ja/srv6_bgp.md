@@ -489,7 +489,7 @@ T1ST/T2ST のセッション経路は、L3VPN と同じく RT で取り込み可
 L3VPN/EVPN は service SID を経路自身の Prefix-SID で運びますが、MUP は加えて、セッション経路が segment discovery 経路から SID を解決できます (RFC 9433 §3)。controller はセッション状態だけを配り、SID は各 gateway/PE が相手の discovery 経路から引きます。
 
 - T1ST → ISD: gNB endpoint を含む ISD prefix の longest-match で interwork SID を解決します。
-- T2ST → DSD: 同じ segment id を持つ DSD から direct SID を解決します。
+- T2ST → DSD: 同じ segment id を持つ DSD から direct SID を解決します。segment id は MUP Extended Community の Direct Segment Identifier で、3 つの形式 (draft-ietf-bess-mup-safi-01 §3.2 の 2-octet AS、IPv4 address、4-octet AS) のどれでも読みます。sub-type が値の形式を決めるので、sub-type と 6 octet の値の両方が一致するときに同じ segment id とします (§3.3.12)。Vinbero が広報する DSD と T2ST は 2-octet AS の形式だけを使います。Go の control-plane SDK の MUP projection (`sdk/go/cplane/mup`) も 2-octet AS の形式だけを読み、ほかの 2 つは `unsupported_mup_community` として退けます。
 - セッション経路が自分の Prefix-SID を載せる構成も可能で、その場合は discovery で解決できないときの fallback になります。
 
 解決は同じ VPN の中に限定します。所属の判定は L3VPN と同じく RT で行い、セッション経路と discovery 経路の RT リストが少なくとも 1 つ重なるときだけ解決の候補にします。RD は広報者ごとに経路を一意にする鍵であって VPN の境界ではないので、cross-vendor 構成で同じ VPN の経路が別々の RD で届いても解決できます。別 VPN の経路がより具体的な prefix や同じ segment id を広報して他セッションの SID を奪うことは、RT が重ならない限り起きません。

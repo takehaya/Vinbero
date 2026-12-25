@@ -474,6 +474,47 @@ func TestApplyMUP_T2ST_ResolvesViaDSD(t *testing.T) {
 	})
 }
 
+// A T2ST resolves through the DSD whose Direct Segment Identifier has its
+// sub-type and its value (draft-ietf-bess-mup-safi-01 §3.2, §3.3.12): the
+// sub-type gives the value's format, so the same six octets in another form
+// are another segment.
+func TestApplyMUP_T2ST_ResolvesViaDSDOfTheSameSegmentIDForm(t *testing.T) {
+	const (
+		rd       = "65100:1"
+		endpoint = "192.0.2.100"
+		direct   = "fd00:d:0:1::"
+	)
+	// 4199995073:7 in the 4-octet AS form and 250.86.214.193:7 in the IPv4
+	// form have the same six octets.
+	const seg2, seg4 = uint16(0xfa56), uint32(0xd6c10007)
+	for _, tc := range []struct {
+		name        string
+		dsd, t2st   uint8
+		wantInstall bool
+	}{
+		{"2-octet AS", bgp.MUPSegmentID2OctetAS, bgp.MUPSegmentID2OctetAS, true},
+		{"IPv4 address", bgp.MUPSegmentIDIPv4Address, bgp.MUPSegmentIDIPv4Address, true},
+		{"4-octet AS", bgp.MUPSegmentID4OctetAS, bgp.MUPSegmentID4OctetAS, true},
+		{"4-octet AS against IPv4 address", bgp.MUPSegmentIDIPv4Address, bgp.MUPSegmentID4OctetAS, false},
+		{"2-octet AS against 4-octet AS", bgp.MUPSegmentID4OctetAS, bgp.MUPSegmentID2OctetAS, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplier(t, fh)
+			dsd := mupDSD(rd, "10.0.0.1", seg2, seg4, direct)
+			dsd.MUP.SegmentIDType = tc.dsd
+			a.Apply(dsd)
+			t2st := mupT2ST(rd, endpoint, 0x100, 32, seg2, seg4, "") // no own SID
+			t2st.MUP.SegmentIDType = tc.t2st
+			a.Apply(t2st)
+			_, installed := fh.mupUplink[mupUplinkKey{0, endpoint, 0x100, 32}]
+			if installed != tc.wantInstall {
+				t.Errorf("uplink installed = %v, want %v", installed, tc.wantInstall)
+			}
+		})
+	}
+}
+
 // When a discovery route is updated in place (same table key, new SID), the
 // dependent session must re-resolve and re-Put the data-plane entry with the new
 // SID -- and for T2ST the gate must NOT be churned (its ref-count is unchanged).

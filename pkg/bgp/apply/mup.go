@@ -221,14 +221,19 @@ const (
 )
 
 // mupSegIDNone is the sentinel value mupSegID returns when the BGP MUP Extended
-// Community is absent. A genuinely-zero segment id is indistinguishable from
-// absent and therefore cannot drive DSD resolution (it falls back to the route's
-// own SID), which is acceptable: 0 is not a valid advertised segment id here.
+// Community is absent. A genuinely-zero segment id of the 2-octet AS form is
+// indistinguishable from absent and therefore cannot drive DSD resolution (it
+// falls back to the route's own SID), which is acceptable: 0 is not a valid
+// advertised segment id here.
 const mupSegIDNone uint64 = 0
 
-// mupSegID packs the two halves of a BGP MUP Extended Community segment id into
-// one comparable key (see mupSegIDNone for the absent case).
-func mupSegID(s2 uint16, s4 uint32) uint64 { return uint64(s2)<<32 | uint64(s4) }
+// mupSegID packs a route's Direct Segment Identifier, its sub-type and its
+// six octets, into one comparable key (see mupSegIDNone for the absent case).
+// The sub-type gives the value's format (draft-ietf-bess-mup-safi-01 §3.2),
+// so the same six octets in two forms are two segments.
+func mupSegID(r *bgp.MUPRoute) uint64 {
+	return uint64(r.SegmentIDType)<<48 | uint64(r.SegmentID2)<<32 | uint64(r.SegmentID4)
+}
 
 // rtsIntersect reports whether two route-target lists share at least one
 // RT. MUP segment-discovery and session routes resolve against each other
@@ -401,7 +406,7 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 				zap.String("rd", r.RD), zap.String("address", r.Address))
 			return
 		}
-		seg := mupSegID(r.SegmentID2, r.SegmentID4)
+		seg := mupSegID(r)
 		// A same-VPN segment-id collision (two DSDs, same id, different SID)
 		// still resolves deterministically in resolveDirectSID (lowest SID),
 		// but the operator should know about the ambiguity.
@@ -409,7 +414,8 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 			for ek, ev := range a.mupDSD {
 				if ek.address != r.Address && rtsIntersect(ev.rts, r.RTs) && ev.segID == seg && ev.sid != r.SRv6SID {
 					a.logger.Warn("MUP DSD segment-id collision; resolution is deterministic but ambiguous",
-						zap.String("rd", r.RD), zap.Uint64("segment_id", seg),
+						zap.String("rd", r.RD), zap.Uint8("segment_id_type", r.SegmentIDType),
+						zap.Uint64("segment_id", seg&(1<<48-1)),
 						zap.String("address", r.Address), zap.String("other_address", ek.address))
 					break
 				}
@@ -472,7 +478,7 @@ func mupISDBefore(sid string, k mupISDKey, bestSID string, best mupISDKey) bool 
 // pick deterministically -- the lexicographically lowest SID -- so a
 // benign duplicate cannot make the F-TEID flap across reconciles.
 func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
-	seg := mupSegID(r.SegmentID2, r.SegmentID4)
+	seg := mupSegID(r)
 	if seg == mupSegIDNone {
 		return r.SRv6SID
 	}
