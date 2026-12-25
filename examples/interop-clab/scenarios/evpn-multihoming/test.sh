@@ -5,7 +5,7 @@
 # the remote PE for ce-remote. It proves:
 #   1. RT2/RT3/RT4 are exchanged (pe3 learns ce-mh's MAC; pe1 learns ce-remote's);
 #   2. pe1 and pe2 independently elect the same DF (pe1, the lower encap source)
-#      from each other's RT4 (RFC 8584);
+#      from each other's RT4;
 #   3. data plane both directions: ce-mh <-> ce-remote over SRv6 EVPN;
 #   4. once every PE floods to the other two PEs' End.DT2M SIDs (RT3), BUM
 #      reaches ce-mh exactly once -- the DF forwards, the non-DF drops
