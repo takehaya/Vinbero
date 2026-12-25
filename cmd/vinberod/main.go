@@ -829,6 +829,7 @@ func run(cliCtx *cli.Context) error {
 	// server and the BGP route applier, so locators / VRF bindings created
 	// over RPC are visible to the BGP receive path.
 	locatorMgr := locator.NewManager()
+	locatorMgr.SetLogger(lg)
 	cplaneStore, err := openCplaneStore(cfg, locatorMgr, bgpEnabled, lg)
 	if err != nil {
 		return err

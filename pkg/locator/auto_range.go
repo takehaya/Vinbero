@@ -58,3 +58,25 @@ func (l *Locator) GIBFunction(function uint32) bool {
 	lo, _, ok := libBand(l.Behavior, l.FunctionLen)
 	return ok && function < lo
 }
+
+// NodeCSID returns the node C-SID of a NEXT-C-SID locator: the NodeLen bits
+// of its prefix after the block. ok is false for any other locator.
+func (l *Locator) NodeCSID() (csid uint32, ok bool) {
+	if l.Behavior != BehaviorNextCSID || !l.Prefix.IsValid() || !l.Prefix.Addr().Is6() {
+		return 0, false
+	}
+	p16 := l.Prefix.Masked().Addr().As16()
+	return uint32(readBits(p16[:], uint(l.BlockLen), uint(l.NodeLen))), true
+}
+
+// sameBlock reports whether l and o are NEXT-C-SID locators of one block with
+// one C-SID width: the same block length, node and function lengths, and
+// block bits. A function of another width cannot equal a node C-SID.
+func (l *Locator) sameBlock(o *Locator) bool {
+	if l.Behavior != BehaviorNextCSID || o.Behavior != BehaviorNextCSID || l.BlockLen != o.BlockLen ||
+		l.NodeLen != o.NodeLen || l.FunctionLen != o.FunctionLen {
+		return false
+	}
+	a, b := l.Prefix.Masked().Addr().As16(), o.Prefix.Masked().Addr().As16()
+	return readBits(a[:], 0, uint(l.BlockLen)) == readBits(b[:], 0, uint(l.BlockLen))
+}
