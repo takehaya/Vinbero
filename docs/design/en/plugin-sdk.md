@@ -59,11 +59,15 @@ VINBERO_PLUGIN(packet_counter)
     if (counter)
         __sync_fetch_and_add(counter, 1);
 
-    return XDP_PASS;
+    // Hand the packet to the built-in End.
+    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
+    return XDP_DROP;
 }
 
 char _license[] SEC("license") = "GPL";
 ```
+
+The counter does not return `XDP_PASS` for the packets it counts. `XDP_PASS` hands the packet to the kernel with the SID still its destination, and the kernel, which does not own the SID, does not process it. The counter tail-calls the built-in End instead, which advances the segment list and forwards the packet, so the SID acts as an End that counts. The `return XDP_DROP;` after it runs only when End's slot is empty. `sdk/examples/plugin-counter/` is this plugin with an increment set in the aux.
 
 `tctx` is the context the dispatcher passes in, and `ctx` is the `struct xdp_md *`. The body receives both as arguments.
 

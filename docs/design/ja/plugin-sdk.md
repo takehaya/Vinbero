@@ -59,11 +59,15 @@ VINBERO_PLUGIN(packet_counter)
     if (counter)
         __sync_fetch_and_add(counter, 1);
 
-    return XDP_PASS;
+    // Hand the packet to the built-in End.
+    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
+    return XDP_DROP;
 }
 
 char _license[] SEC("license") = "GPL";
 ```
+
+この counter は、数えたパケットに `XDP_PASS` を返しません。`XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡り、その SID を持たないカーネルは処理しません。代わりに built-in の End に tail call し、End が segment list を進めて転送するので、SID はパケットを数える End として働きます。その後の `return XDP_DROP;` は、End の slot が空のときだけ実行されます。`sdk/examples/plugin-counter/` は、この plugin に aux で増分を設定できるようにしたものです。
 
 `tctx` はディスパッチャが渡すコンテキスト、`ctx` は `struct xdp_md *`。どちらも本体引数として受け取れます。
 
