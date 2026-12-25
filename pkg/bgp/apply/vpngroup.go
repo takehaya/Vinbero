@@ -842,9 +842,9 @@ func groupFingerprint(ms []*vpnPath, src [16]byte) []string {
 // earlier takes the locator's new prefix if it changed, and so do the EVPN
 // peers and aliasing groups (an EVPN route that waited for the locator is not
 // retried here, so the caller replays the EVPN loc-rib for those); a write or
-// removal that failed is retried, including the earlier run's VPN triggers
-// and groups the graceful restart sweep could not remove, except those of
-// kernel routes (ReconcileUnicast). Without the source locator the work that
+// removal that failed is retried, including sr_policy_map entries and the
+// earlier run's VPN triggers and groups the graceful restart sweep could not
+// remove, except those of kernel routes (ReconcileUnicast). Without the source locator the work that
 // needs no source still runs: removals, dissolves, GTP4-embed downlinks and
 // membership changes of entries already written (with the source they
 // carry). It returns a *TrackedWriteError when some write still failed, so
@@ -868,7 +868,7 @@ func (a *Applier) ReconcileTracked() error {
 	release()
 	a.vpnMu.Unlock()
 
-	vpnFailed += a.sweepDeferredSRPolicyIfReady()
+	srFailed := a.sweepDeferredSRPolicyIfReady() + a.srPolicy.retryFailed()
 
 	a.mupMu.Lock()
 	release = a.vrfBindings.VRF().HoldIDs()
@@ -887,8 +887,8 @@ func (a *Applier) ReconcileTracked() error {
 	a.evpn.writeFailed = false
 	a.evpnMu.Unlock()
 
-	if vpnFailed+mupFailed+evpnFailed > 0 {
-		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed}
+	if vpnFailed+mupFailed+evpnFailed+srFailed > 0 {
+		return &TrackedWriteError{VPN: vpnFailed, MUP: mupFailed, EVPN: evpnFailed, SRPolicy: srFailed}
 	}
 	return nil
 }

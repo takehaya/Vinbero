@@ -93,7 +93,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			if descriptor.Write {
 				client = &cplane.Client{Host: h}
 			}
-			i.controller, err = mupcontroller.New(input, client, h.log)
+			i.controller, err = mupcontroller.New(input, grants, client, h.log)
 		case EVPNIMET:
 			input, decodeErr := decodeInput(cfg.ConfigBlob)
 			if decodeErr != nil {

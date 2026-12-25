@@ -492,21 +492,28 @@ func (c *Controller) forwarding() []cplane.ForwardingHeadend {
 	return set
 }
 
+// resolveSegment is the segment of prefix's headend entry. A route whose
+// segment the host would refuse is skipped: the host refuses a whole
+// declaration with one such entry, so a single peer's route would otherwise
+// stop the additions and withdrawals of every other.
 func (c *Controller) resolveSegment(prefix string, route cplane.Route) (string, bool) {
-	if c.config.HeadendArgumentLen == 0 {
-		return route.SRv6SID, true
-	}
-	base, err := netip.ParseAddr(route.SRv6SID)
+	seg, err := netip.ParseAddr(route.SRv6SID)
 	if err != nil {
 		c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: invalid SRv6 SID %q: %v", prefix, route.SRv6SID, err))
 		return "", false
 	}
-	withArg, err := cplane.WithSIDArgument(base, route.SIDStructure, uint8(c.config.HeadendArgumentLen), c.config.HeadendArgument)
-	if err != nil {
-		c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: %v", prefix, err))
+	if c.config.HeadendArgumentLen > 0 {
+		seg, err = cplane.WithSIDArgument(seg, route.SIDStructure, uint8(c.config.HeadendArgumentLen), c.config.HeadendArgument)
+		if err != nil {
+			c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: %v", prefix, err))
+			return "", false
+		}
+	}
+	if !seg.Is6() || seg.Is4In6() || seg.Zone() != "" || !seg.IsGlobalUnicast() {
+		c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: segment %s is not an SRv6 node address", prefix, seg))
 		return "", false
 	}
-	return withArg.String(), true
+	return seg.String(), true
 }
 
 // The example has no overlapping open transactions. In ABI 1 an optional kind

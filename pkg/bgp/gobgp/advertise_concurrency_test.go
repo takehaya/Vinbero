@@ -2,10 +2,12 @@ package gobgp
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"sync"
 	"testing"
 
+	"github.com/google/uuid"
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -168,12 +170,52 @@ func TestAdvertisementFailurePreservesOwnership(t *testing.T) {
 		t.Fatal("nil replacement path unexpectedly advertised")
 	}
 	assertOwned()
-	// Remove the actual path behind the ledger to force a GoBGP delete error.
+	// An IPv6 unicast route is withdrawn by its NLRI, so one GoBGP no
+	// longer holds is gone: the withdrawal succeeds and forgets it.
 	if err := srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{path}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.withdrawAs(context.Background(), key, "owner"); err == nil {
+	if err := s.withdrawAs(context.Background(), key, "owner"); err != nil {
+		t.Fatalf("withdrawal of a route GoBGP already removed: %v", err)
+	}
+	s.advMu.Lock()
+	_, tracked := s.advertised[key]
+	_, owned := s.producers[key]
+	s.advMu.Unlock()
+	if tracked || owned {
+		t.Fatal("a withdrawn route is still tracked")
+	}
+}
+
+// A route withdrawn by its UUID (any family but VPN and IPv6 unicast)
+// stays tracked, under its owner, when GoBGP fails to delete it.
+func TestFailedWithdrawByUUIDPreservesOwnership(t *testing.T) {
+	name := bgp.Family("test_opaque_failed_withdraw")
+	registerOpaqueTestFamily(t, opaqueTestSpec(name))
+	s := newTestSession(t)
+	startTestSession(t, s)
+	nlri := opaqueTestNLRI(t)
+	owner := s.AsProducer("owner")
+	if err := owner.AdvertiseOpaque(context.Background(), bgp.OpaqueRoute{Family: name, NLRI: nlri, NextHop: "2001:db8::1"}); err != nil {
+		t.Fatalf("AdvertiseOpaque: %v", err)
+	}
+	key := bgp.RouteKey{Family: name, OpaqueKey: hex.EncodeToString(nlri[:8])}
+	s.advMu.Lock()
+	id, ok := s.advertised[key]
+	s.advMu.Unlock()
+	if !ok {
+		t.Fatal("the route is not tracked")
+	}
+	// Remove the actual path behind the ledger to force a GoBGP delete error.
+	if err := s.bgpServer().DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Withdraw(context.Background(), key); err == nil {
 		t.Fatal("withdrawal of a missing UUID unexpectedly succeeded")
 	}
-	assertOwned()
+	s.advMu.Lock()
+	defer s.advMu.Unlock()
+	if s.advertised[key] != id || s.producers[key] != "owner" {
+		t.Fatalf("failed withdrawal changed the live UUID or owner")
+	}
 }

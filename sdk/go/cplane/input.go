@@ -26,6 +26,9 @@ const MaxInputPaths = 65536
 type InputContext struct {
 	Name     string
 	Families []string
+	// MUPOutput is what the context lets a MUP uplink name. Nil means a
+	// host that does not say, not an empty scope.
+	MUPOutput *MUPOutputScope
 }
 
 func DecodeInputConfig(data []byte, features uint64) (InputConfig, error) {
@@ -57,22 +60,8 @@ func DecodeInputConfig(data []byte, features uint64) (InputConfig, error) {
 			case 3:
 				out.Codec = string(d.Bytes)
 			case 4:
-				var ctx InputContext
-				if err := decodeMessage(d.Bytes, func(c *wire.Decoder) bool {
-					switch c.Field {
-					case 1:
-						if c.Type != wire.Bytes {
-							return false
-						}
-						ctx.Name = string(c.Bytes)
-					case 2:
-						if c.Type != wire.Bytes {
-							return false
-						}
-						ctx.Families = append(ctx.Families, string(c.Bytes))
-					}
-					return true
-				}); err != nil {
+				ctx, err := decodeInputContext(d.Bytes)
+				if err != nil {
 					return false
 				}
 				out.Contexts = append(out.Contexts, ctx)
@@ -100,4 +89,30 @@ func DecodeInputConfig(data []byte, features uint64) (InputConfig, error) {
 		seen[ctx.Name] = true
 	}
 	return out, nil
+}
+
+func decodeInputContext(data []byte) (InputContext, error) {
+	var ctx InputContext
+	err := decodeMessage(data, func(c *wire.Decoder) bool {
+		if c.Field > 3 {
+			return true
+		}
+		if c.Type != wire.Bytes {
+			return false
+		}
+		switch c.Field {
+		case 1:
+			ctx.Name = string(c.Bytes)
+		case 2:
+			ctx.Families = append(ctx.Families, string(c.Bytes))
+		case 3:
+			scope, err := decodeMUPOutputScope(c.Bytes)
+			if err != nil {
+				return false
+			}
+			ctx.MUPOutput = &scope
+		}
+		return true
+	})
+	return ctx, err
 }

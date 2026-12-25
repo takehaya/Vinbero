@@ -67,7 +67,7 @@ message SrPolicyCandidate {
   uint32 distinguisher = 2;
   uint32 preference = 3;
   repeated string segments = 4;
-  bool active = 5; // True for the currently selected best path.
+  bool active = 5; // True for the path whose transport is written in sr_policy_map.
   repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata.
 }
 

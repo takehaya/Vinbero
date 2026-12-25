@@ -137,7 +137,8 @@ func scaleController(t testing.TB, sink *scaleSink) *mupcontroller.Controller {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := mupcontroller.New(input, sink, func(cplane.LogLevel, string) {})
+	grants := cplane.Grants{Capabilities: []string{cplane.CapabilityHeadend, cplane.CapabilityMUP}, HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.64.0.0/10")}}
+	c, err := mupcontroller.New(input, grants, sink, func(cplane.LogLevel, string) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +235,7 @@ func BenchmarkCompositionScale(b *testing.B) {
 			}
 		}
 	case "native", "wasm":
-		cfg := wasm.Config{Name: "scale-bench", ConfigBlob: configuration(false), Ops: ops, Capabilities: wasm.Capabilities{wasm.CapMUP: {}},
+		cfg := wasm.Config{Name: "scale-bench", ConfigBlob: configuration(false), Grants: compositionGrants, Ops: ops, Capabilities: wasm.Capabilities{wasm.CapMUP: {}},
 			Limits: wasm.Limits{MaxMemoryPages: benchmarkMemoryPages(b)}}
 		var instance eventInstance
 		var err error

@@ -18,7 +18,9 @@ package export
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -410,26 +412,10 @@ func (e *Exporter) halt(detached bool) {
 // the flat ExportRTs sees populated Families in buildVPNRoute.
 func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	b = b.Normalize()
-	if b.RD == "" {
-		return 0, fmt.Errorf("vrf %q: rd is required for auto advertise", b.VRFName)
-	}
 	claimed := b.EndpointBehavior != 0
-	if claimed && b.EVPNRT5.Enabled {
-		return 0, fmt.Errorf("vrf %q: evpn_rt5 is not supported with claimed endpoint_behavior %d", b.VRFName, b.EndpointBehavior)
-	}
-	if b.DefaultLocator == "" && !claimed {
-		return 0, fmt.Errorf("vrf %q: default_locator is required for auto advertise", b.VRFName)
-	}
-
-	ifindex, table, err := e.resolver.Resolve(b.VRFName)
+	ifindex, table, err := e.resolveEnable(b)
 	if err != nil {
-		return 0, fmt.Errorf("resolve vrf %q: %w", b.VRFName, err)
-	}
-	// A VRF must own a dedicated table. The reserved main/local/default tables
-	// belong to the underlay path (RT_TABLE_MAIN) and the rest of the system; a
-	// VRF resolving to one of them would mis-dispatch in OnRoute.
-	if table == unix.RT_TABLE_MAIN || table == unix.RT_TABLE_LOCAL || table == unix.RT_TABLE_DEFAULT {
-		return 0, fmt.Errorf("vrf %q: routing table %d is reserved", b.VRFName, table)
+		return 0, err
 	}
 
 	e.mu.Lock()
@@ -437,15 +423,8 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	if _, ok := e.vrfs[b.VRFName]; ok {
 		return 0, fmt.Errorf("vrf %q: already enabled", b.VRFName)
 	}
-	// Two VRFs resolving to the same routing table would collide in byTable,
-	// silently mis-attributing one VRF's prefixes to the other's RD/RT/SID.
-	// Reject the second one instead.
-	if existing, ok := e.byTable[table]; ok {
-		return 0, fmt.Errorf("vrf %q: routing table %d is already exported by vrf %q",
-			b.VRFName, table, existing.binding.VRFName)
-	}
-	if other, conflict := e.claimedRDConflictLocked(b); conflict {
-		return 0, claimedRDConflictError(b, other)
+	if err := e.enableConflictLocked(b, table); err != nil {
+		return 0, err
 	}
 
 	st := &vrfState{
@@ -494,6 +473,80 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 	return table, nil
 }
 
+// resolveEnable runs the checks of EnableVRF that need no lock: the
+// binding's own fields and its VRF device. It returns the device's ifindex
+// and routing table.
+func (e *Exporter) resolveEnable(b vrfbgp.Binding) (uint32, uint32, error) {
+	if b.RD == "" {
+		return 0, 0, fmt.Errorf("vrf %q: rd is required for auto advertise", b.VRFName)
+	}
+	claimed := b.EndpointBehavior != 0
+	if claimed && b.EVPNRT5.Enabled {
+		return 0, 0, fmt.Errorf("vrf %q: evpn_rt5 is not supported with claimed endpoint_behavior %d", b.VRFName, b.EndpointBehavior)
+	}
+	if b.DefaultLocator == "" && !claimed {
+		return 0, 0, fmt.Errorf("vrf %q: default_locator is required for auto advertise", b.VRFName)
+	}
+	ifindex, table, err := e.resolver.Resolve(b.VRFName)
+	if err != nil {
+		return 0, 0, fmt.Errorf("resolve vrf %q: %w", b.VRFName, err)
+	}
+	// A VRF must own a dedicated table. The reserved main/local/default tables
+	// belong to the underlay path (RT_TABLE_MAIN) and the rest of the system; a
+	// VRF resolving to one of them would mis-dispatch in OnRoute.
+	if table == unix.RT_TABLE_MAIN || table == unix.RT_TABLE_LOCAL || table == unix.RT_TABLE_DEFAULT {
+		return 0, 0, fmt.Errorf("vrf %q: routing table %d is reserved", b.VRFName, table)
+	}
+	return ifindex, table, nil
+}
+
+// enableConflictLocked refuses b when another enabled VRF exports its
+// routing table, or when the RD rule of claimed-behavior VRFs forbids it.
+// The VRF's own current enablement, which a re-bind replaces, does not
+// count. The caller holds e.mu.
+func (e *Exporter) enableConflictLocked(b vrfbgp.Binding, table uint32) error {
+	// Two VRFs resolving to the same routing table would collide in byTable,
+	// silently mis-attributing one VRF's prefixes to the other's RD/RT/SID.
+	// Reject the second one instead.
+	if existing, ok := e.byTable[table]; ok && existing.binding.VRFName != b.VRFName {
+		return fmt.Errorf("vrf %q: routing table %d is already exported by vrf %q",
+			b.VRFName, table, existing.binding.VRFName)
+	}
+	if other, conflict := e.claimedRDConflictLocked(b); conflict {
+		return claimedRDConflictError(b, other)
+	}
+	return nil
+}
+
+// checkRebind returns the error enableAndWatch would return for b for a
+// reason it can tell without changing anything: the checks of EnableVRF, a
+// default locator that is not registered, and a redistribute keyword the
+// watcher does not know. AddVRF calls it before it tears the VRF's current
+// enablement down, so a binding refused for one of these reasons leaves the
+// current one advertising with the same SIDs. A failure only an attempt
+// can show (a SID that cannot be installed, a table listing that fails)
+// still comes after the teardown.
+func (e *Exporter) checkRebind(b vrfbgp.Binding) error {
+	// In the order enableAndWatch meets them, so a binding with several
+	// faults is refused with the error it was refused with before.
+	_, table, err := e.resolveEnable(b)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	err = e.enableConflictLocked(b, table)
+	e.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if b.EndpointBehavior == 0 {
+		if _, ok := e.locators.Get(b.DefaultLocator); !ok {
+			return fmt.Errorf("vrf %q: install End.DT4 SID: %w: %q", b.VRFName, locator.ErrLocatorNotFound, b.DefaultLocator)
+		}
+	}
+	return netlinkwatch.ValidateRedistribute(b.Redistribute)
+}
+
 // enableClaimedLocked registers st, a VRF whose binding names a plugin's
 // endpoint behavior. Nothing is minted or installed: the SID is the
 // plugin's, and it is looked up now only so the log says whether the VRF can
@@ -536,8 +589,10 @@ func (e *Exporter) disableVRFWithWatch(vrfName string, policy recordPolicy) (uin
 	}
 	watched := !st.irbOnly
 	e.setDirtyLocked(vrfName, false)
-	for key := range st.advertised {
-		if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
+	keys := slices.SortedFunc(maps.Keys(st.advertised), compareRouteKeys)
+	for i, err := range e.withdrawRoutes(keys) {
+		key := keys[i]
+		if err != nil {
 			e.logger.Warn("withdraw on disable",
 				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
 			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
@@ -619,14 +674,37 @@ func (e *Exporter) Close() {
 	_ = e.retryPendingWithdrawsLocked("", nil)
 	e.retryPendingEVPNRT5WithdrawsLocked()
 	if e.underlay != nil {
-		for key := range e.underlay.advertised {
-			if err := e.advertiser.Withdraw(context.Background(), key); err != nil {
+		keys := slices.SortedFunc(maps.Keys(e.underlay.advertised), compareRouteKeys)
+		for i, err := range e.withdrawRoutes(keys) {
+			if err != nil {
 				e.logger.Warn("withdraw underlay on close",
-					zap.String("prefix", key.Prefix), zap.Error(err))
+					zap.String("prefix", keys[i].Prefix), zap.Error(err))
 			}
 		}
 		e.underlay = nil
 	}
+}
+
+// withdrawRoutes withdraws keys and returns one error per key, in the order
+// of keys. An advertiser that can withdraw several routes in one call
+// (bgp.BatchWithdrawer, as the gobgp session does) gets them all at once:
+// withdrawing them one by one makes gobgp look up each route on its own, and
+// a VRF of many routes then holds e.mu for a time that grows with the square
+// of its size.
+func (e *Exporter) withdrawRoutes(keys []bgp.RouteKey) []error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if bw, ok := e.advertiser.(bgp.BatchWithdrawer); ok {
+		if errs := bw.WithdrawMany(context.Background(), keys); len(errs) == len(keys) {
+			return errs
+		}
+	}
+	errs := make([]error, len(keys))
+	for i, key := range keys {
+		errs[i] = e.advertiser.Withdraw(context.Background(), key)
+	}
+	return errs
 }
 
 // AddVRF enables a VRF binding at runtime (e.g. from a VrfBgpBind RPC)
@@ -678,6 +756,9 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 		return err
 	} else if promoted {
 		return nil
+	}
+	if err := e.checkRebind(b); err != nil {
+		return err
 	}
 	e.removeVRFLocked(b.VRFName, keepPersistedRecords)
 	return e.enableAndWatch(b, true)

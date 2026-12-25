@@ -63,12 +63,25 @@ func configurationWithCodec(observe bool, codec string) []byte {
 	b.Message(4, ctx)
 	return b
 }
+
+// compositionGrants are the grants the manager would encode for a writing
+// registration covering the triggers and gates of the fixtures here: the
+// controller leaves out what they do not cover.
+var compositionGrants = func() []byte {
+	data, err := proto.Marshal(&v1.PluginGrants{Version: 1, Capabilities: []string{"headend", "mup"},
+		HeadendPrefixes: []string{"10.0.0.0/8", "192.0.2.0/24", "2001:db8::/32"}})
+	if err != nil {
+		panic(err)
+	}
+	return data
+}()
+
 func config(r *recorder, observe bool) Config {
 	id := MUPComposition
 	if observe {
 		id = MUPCompositionObserver
 	}
-	return Config{Config: wasm.Config{Name: "test", Ops: r, ConfigBlob: configuration(observe), Capabilities: wasm.Capabilities{wasm.CapMUP: {}}}, Implementation: id, Version: ImplementationVersion}
+	return Config{Config: wasm.Config{Name: "test", Ops: r, ConfigBlob: configuration(observe), Grants: compositionGrants, Capabilities: wasm.Capabilities{wasm.CapMUP: {}}}, Implementation: id, Version: ImplementationVersion}
 }
 func replay() []byte {
 	var batch wire.Encoder
