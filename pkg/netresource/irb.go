@@ -78,7 +78,7 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 		origMAC = brLink.Attrs().HardwareAddr.String()
 	}
 
-	undo, err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6)
+	undo, err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6, nil)
 	if err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func (m *ResourceManager) TeardownIRB(bridgeName string) error {
 		if !changed {
 			return err
 		}
-		if _, rerr := m.applyIRBRecord(&tracked); rerr != nil {
+		if _, rerr := m.applyIRBRecord(&tracked, nil); rerr != nil {
 			return fmt.Errorf("%w; putting the IRB back on bridge %s failed too: %v", err, bridgeName, rerr)
 		}
 		return fmt.Errorf("%w (the IRB is back on bridge %s; retry the detach)", err, bridgeName)
@@ -205,9 +205,18 @@ func (m *ResourceManager) bridgeOwnerLocked(bridge string) string {
 // dropped from the state with a warning, as a detach of it would do,
 // instead of stopping the start. One whose bridge is closed to an IRB
 // (ErrIRBBridgeClosed) is logged and kept. Any other failure stops it,
-// through fix.
-// Callers hold m.mu.
+// through fix. The addresses of the namespace are listed once for all of
+// them (linkAddrIndex); when that fails, each bridge's are listed on their
+// own. Callers hold m.mu.
 func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) error) error {
+	if len(m.state.IRBs) == 0 {
+		return nil
+	}
+	addrs, err := listHostAddrs()
+	if err != nil {
+		m.logger.Warn("Reconcile: cannot list the addresses of the namespace; listing those of each IRB bridge instead", zap.Error(err))
+		addrs = nil
+	}
 	kept := make([]ManagedIRB, 0, len(m.state.IRBs))
 	for _, irb := range m.state.IRBs {
 		br, err := bridgeLink(irb.BridgeName)
@@ -217,7 +226,7 @@ func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) e
 			continue
 		}
 		if err == nil {
-			_, err = m.applyIRBRecord(&irb)
+			_, err = m.applyIRBRecord(&irb, addrs)
 		}
 		if errors.Is(err, ErrIRBBridgeClosed) {
 			// The bridge has changed under the record (a CNI L2 network
@@ -240,7 +249,8 @@ func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) e
 
 // applyIRBRecord puts a recorded IRB on its bridge and returns the undo of
 // what it changed. It fills in the original MAC when the record has none.
-func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB) (func(), error) {
+// addrs is a start's index of the addresses, nil outside a start.
+func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB, addrs linkAddrIndex) (func(), error) {
 	params, err := parseIRBNetlinkParams(irb.AnycastMAC, irb.AnycastIPv4, irb.AnycastIPv6)
 	if err != nil {
 		return nil, err
@@ -255,7 +265,7 @@ func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB) (func(), error) {
 	if irb.OriginalMAC == "" && len(brLink.Attrs().HardwareAddr) == 6 {
 		irb.OriginalMAC = brLink.Attrs().HardwareAddr.String()
 	}
-	return m.applyIRBNetlink(brLink, vrfLink, params, true, irb.AnycastIPv4, irb.AnycastIPv6)
+	return m.applyIRBNetlink(brLink, vrfLink, params, true, irb.AnycastIPv4, irb.AnycastIPv6, addrs)
 }
 
 func lookupIRBLinks(bridgeName, l3VRFName string) (netlink.Link, netlink.Link, error) {
@@ -281,6 +291,7 @@ func (m *ResourceManager) applyIRBNetlink(
 	params irbNetlinkParams,
 	alreadyTracked bool,
 	prevIPv4, prevIPv6 string,
+	addrs linkAddrIndex,
 ) (undo func(), err error) {
 	bridgeName := brLink.Attrs().Name
 	vrfIdx := vrfLink.Attrs().Index
@@ -291,10 +302,11 @@ func (m *ResourceManager) applyIRBNetlink(
 
 	// The addresses before any step: a master change below takes the
 	// IPv6 ones off for a moment (keepIPv6Addrs puts them back).
-	had, err := linkAddrSet(brLink)
+	before, err := addrs.of(brLink)
 	if err != nil {
 		return nil, fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
 	}
+	had := prefixSet(before)
 	prevMAC := append(net.HardwareAddr(nil), brLink.Attrs().HardwareAddr...)
 	var rollbackSteps []func()
 	rollback := func() {
@@ -316,7 +328,7 @@ func (m *ResourceManager) applyIRBNetlink(
 
 	// Enslave to L3 VRF and bring link UP before adding Anycast IPv4/IPv6 so
 	// master transitions never flush newly installed IPv6 addresses.
-	masterUndo, err := m.enslaveBridgeToVRF(brLink, vrfLink, prevMaster)
+	masterUndo, err := m.enslaveBridgeToVRF(brLink, vrfLink, prevMaster, before)
 	if err != nil {
 		rollback()
 		return nil, err
@@ -387,10 +399,12 @@ func (m *ResourceManager) needMACSet(br netlink.Link, want net.HardwareAddr) boo
 }
 
 // enslaveBridgeToVRF moves the bridge to the L3 VRF and returns the undo.
-// Both keep the bridge's configured IPv6 addresses (keepIPv6Addrs), which
-// the VRF driver's cycle of the bridge would take off: the operator's, and
-// a prior anycast address that a rollback must leave on the bridge.
-func (m *ResourceManager) enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int) (func(), error) {
+// Both keep the bridge's configured IPv6 addresses, which the VRF driver's
+// cycle of the bridge would take off: the operator's, and a prior anycast
+// address that a rollback must leave on the bridge. The move takes them
+// from before, the bridge's addresses now (keepListedIPv6Addrs); the undo
+// lists them again (keepIPv6Addrs).
+func (m *ResourceManager) enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int, before []netlink.Addr) (func(), error) {
 	bridgeName := brLink.Attrs().Name
 	if prevMaster == vrfLink.Attrs().Index {
 		return nil, nil
@@ -399,7 +413,7 @@ func (m *ResourceManager) enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevM
 	if prevMaster != 0 {
 		prevMasterLink, _ = netlink.LinkByIndex(prevMaster)
 	}
-	err := m.keepIPv6Addrs(brLink, func() error {
+	err := m.keepListedIPv6Addrs(brLink, before, func() error {
 		if prevMaster != 0 {
 			if err := netlink.LinkSetNoMaster(brLink); err != nil {
 				return fmt.Errorf("unenslave bridge %s from prior master: %w", bridgeName, err)
@@ -467,17 +481,13 @@ func replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, had map[strin
 	return nil
 }
 
-// linkAddrSet returns the addresses of link, as prefixes, of both families.
-func linkAddrSet(link netlink.Link) (map[string]bool, error) {
-	list, err := addrListRetried(link, netlink.FAMILY_ALL)
-	if err != nil {
-		return nil, err
-	}
+// prefixSet returns the addresses of list as prefixes.
+func prefixSet(list []netlink.Addr) map[string]bool {
 	set := make(map[string]bool, len(list))
 	for _, a := range list {
 		set[a.IPNet.String()] = true
 	}
-	return set, nil
+	return set
 }
 
 // parseAnycastAddr parses a recorded anycast address the way
