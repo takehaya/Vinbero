@@ -518,8 +518,10 @@ the meantime, or no apply wrote to the map, the host does a full apply of what t
 holds, which removes entries no group's record has. It does not when the apply that failed
 after changing the map was the composition's and that composition is held for retry: that retry
 is a full apply when it succeeds, and writes the entries again when it fails. When this full
-apply fails, it is not tried again until the worker's next retry (15 seconds later), and its
-failure is shown as the group failure meanwhile. It does not count as a failure of a replay's
+apply fails, it is not tried again within 14 seconds; after that, the next retry of the
+pending groups tries it (before an event batch, after a GROUPS commit, when a replay is
+published, or on the worker's 15-second timer). Until then its failure is shown as the group
+failure. It does not count as a failure of a replay's
 removal. This removes the partly written entries of
 a group whose declaration was dropped because its source was withdrawn, or which a replay did
 not declare.

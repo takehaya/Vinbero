@@ -501,8 +501,10 @@ map で 1 件ずつ確かめ、owner の entry として残っていないもの
 ときは、記録どおりの全量 apply をして、どの group の記録にも無い entry を消します。
 ただし、map を変え始めた後に失敗したのが composition の apply で、その composition を
 再試行のために持っている間はしません。その再試行が成功すれば全量 apply になり、
-失敗すれば消した entry をまた書くためです。この全量 apply が失敗したときは、worker の
-次の再試行 (15 秒後) まで試し直さず、その間は失敗を group の失敗として表示し続けます。
+失敗すれば消した entry をまた書くためです。この全量 apply が失敗したときは、
+14 秒の間は試し直さず、その後に保留中の group を再試行するとき (event の batch の
+前、GROUPS の commit の後、replay の公開のとき、worker の 15 秒の timer のとき) に
+試し直します。それまでは失敗を group の失敗として表示し続けます。
 replay の削除の失敗とは数えません。
 宣言が source の取り下げで捨てられた group や replay で宣言されなかった group の
 書きかけの entry は、これで消えます。
