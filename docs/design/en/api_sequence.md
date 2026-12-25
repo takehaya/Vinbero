@@ -397,7 +397,7 @@ sequenceDiagram
 Flavors:
 - PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet
 - USP (Ultimate Segment Pop): removes the SRH at SL=0 and leaves the next header to the kernel
-- USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header
+- USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header of an IPv4 or IPv6 payload; any other payload, such as an ICMPv6 echo request to the SID, goes to the kernel as without USD
 
 A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop names its interface, with a zone (`fe80::1%eth0`, or `%2` by ifindex) or with `oif`, and every packet to it is handed to tc, which sends it with `bpf_redirect_neigh` ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)). Get and List report it as `nexthop` without the zone and `oif` with the ifindex. uA and End.X(REP) take the nexthop the same way. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast or loopback one) is accepted with a warning in the log, as before: End.X and a uA that is the last uSID of its container hand its packets to the kernel, which sends them along the DA's route, and a uA that shifts, End.X(REP) and the USD flavor drop them. A zone on a global nexthop is refused.
 

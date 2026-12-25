@@ -397,7 +397,7 @@ sequenceDiagram
 **Flavor一覧:**
 - PSP (Penultimate Segment Pop): SL=1の時にSRHを除去して転送
 - USP (Ultimate Segment Pop): SL=0の時にSRHを除去し、次のヘッダの処理をkernelに任せる
-- USD (Ultimate Segment Decapsulation): SL=0の時に外部ヘッダごと除去
+- USD (Ultimate Segment Decapsulation): SL=0の時に、IPv4 か IPv6 の payload なら外部ヘッダごと除去。それ以外の payload (SID あての ICMPv6 echo request など) は、USD の無い SID と同じく kernel へ渡す
 
 global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone (`fe80::1%eth0`、ifindex なら `%2`) か `oif` で指定し、そこへのパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります ([adjacency への転送](forwarding_model.md#adjacency-への転送))。Get と List は、zone を外した `nexthop` と ifindex の `oif` を返します。uA と End.X(REP) も nexthop を同じように受け取ります。data plane が転送できない nexthop (interface の無い link-local のもの、multicast と loopback のもの) は、従来どおり警告を log に残して受け付けます。End.X と、container の最後の uSID の uA はそのパケットを kernel へ渡して DA の経路で届け、shift する uA、End.X(REP)、USD flavor は drop します。global の nexthop に付けた zone は拒否します。
 
