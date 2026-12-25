@@ -232,7 +232,7 @@ The routes written carry protocol `bgp` and metric 986. `ip -6 route show proto 
 
 The color extended community (RFC 9012) is a 32-bit tag that attaches to a route the intent of sending it over a particular path. A color on a VPN route means that traffic for that route should go onto the specified path instead of straight to the bare service SID.
 
-A color only states an intent, namely which group of paths to use. The SR Policy holds the content of the path, the list of transport segments to pass through. A route with color 0 is not steered and goes straight to the service SID.
+A color only states an intent, namely which group of paths to use. The SR Policy holds the content of the path, the list of transport segments to pass through. A route with color 0 is not steered and goes straight to the service SID. A route with several color extended communities is steered by the highest color only. If no SR Policy has that color and the route's next hop as its endpoint, the route goes straight to the service SID, even when one of its lower colors has a policy. RFC 9256 Section 8.4.1 would instead take the highest color that has a valid policy.
 
 ## SR Policy
 

@@ -232,7 +232,7 @@ port の carrier が落ちても、kernel はその port を通る経路を tabl
 
 color extended community (RFC 9012) は、経路に特定の path を通すという意図を付ける 32bit のタグです。VPN 経路に color が付いていると、その経路宛のトラフィックを、bare な service SID へ直行させるのではなく、指定の path 上に乗せたい、という意味になります。
 
-color はあくまで意図 (どの path グループか) であり、path の中身そのものではありません。path の中身 (通すべき transport segment の並び) は SR Policy が持ちます。color が 0 の経路は steering されず、service SID へ直行します。
+color はあくまで意図 (どの path グループか) であり、path の中身そのものではありません。path の中身 (通すべき transport segment の並び) は SR Policy が持ちます。color が 0 の経路は steering されず、service SID へ直行します。color extended community を複数持つ経路は、いちばん大きい color だけで steering します。その color を持ち、経路の next hop を endpoint とする SR Policy がなければ、小さいほうの color に policy があっても、経路は service SID へ直行します。RFC 9256 Section 8.4.1 では、有効な policy を持つ color のうちいちばん大きいものを使います。
 
 ## SR Policy
 
