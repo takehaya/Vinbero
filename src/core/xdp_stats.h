@@ -66,6 +66,8 @@ enum stats_counter {
     STATS_ES_FLOOD_HANDED    = 46,  // handed to tc, which sends a copy to each port left in
     STATS_ES_FLOOD_META_FAIL = 47,  // not handed: no room for XDP metadata; the BD's segment decides for all its ports
     STATS_ES_FLOOD_TC_TX     = 48,  // tc: copies sent to the ports left in
+    // Packets the entry they matched cannot serve
+    STATS_SLOT_EMPTY_DROP    = 49,  // dropped: the SID's or headend entry's slot has no program, and the kernel would forward the packet as it is
     STATS_MAX,
 };
 

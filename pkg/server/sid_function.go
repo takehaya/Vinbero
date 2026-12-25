@@ -1276,8 +1276,9 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 }
 
 // validateSidAction refuses an action no program runs: the dispatcher's
-// tail call to an empty slot fails and the packet goes to the kernel
-// unprocessed. That covers 0 (an update that forgot its action), the
+// tail call to an empty slot fails and the packet is not processed
+// (dropped when the kernel would forward it, handed to the kernel
+// otherwise). That covers 0 (an update that forgot its action), the
 // built-in values without a program (End.BM, End.S, End.BPF, 31) and
 // anything at or past EndpointProgMax that is not a mapped alias. A plugin
 // slot is accepted before its plugin is registered, as it was.
