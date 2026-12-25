@@ -21,6 +21,8 @@ type host struct {
 	active               context.Context
 	logWindow            time.Time
 	logCount, logDropped int
+	// applyLog bounds the warnings a refused apply call writes.
+	applyLog wasm.RepeatLog
 }
 
 // Grants decodes the same PluginGrants bytes a WASM guest reads through
@@ -39,7 +41,7 @@ func (h *host) Begin(kind cplane.Kind) uint64 {
 	}
 	generation, err := h.ops.ApplyBegin(uint32(kind))
 	if err != nil {
-		h.logger.Warn("plugin apply_begin failed", zap.Uint32("kind", uint32(kind)), zap.Error(err))
+		h.applyLog.Warn(h.logger, "plugin apply_begin failed", err.Error(), zap.Uint32("kind", uint32(kind)))
 		return 0
 	}
 	return generation
@@ -50,7 +52,7 @@ func (h *host) Put(generation uint64, chunk []byte) cplane.Status {
 		return cplane.StatusInvalid
 	}
 	if err := h.ops.ApplyPut(generation, append([]byte(nil), chunk...)); err != nil {
-		h.logger.Warn("plugin apply_put failed", zap.Error(err))
+		h.applyLog.Warn(h.logger, "plugin apply_put failed", err.Error())
 		return cplane.StatusInvalid
 	}
 	return cplane.StatusOK
@@ -65,7 +67,7 @@ func (h *host) Commit(generation uint64) cplane.Status {
 		return cplane.StatusInternal
 	}
 	if err := h.ops.ApplyCommit(generation); err != nil {
-		h.logger.Warn("plugin apply_commit failed", zap.Error(err))
+		h.applyLog.Warn(h.logger, "plugin apply_commit failed", err.Error())
 		var denied interface{ Denied() bool }
 		if errors.As(err, &denied) && denied.Denied() {
 			return cplane.StatusDenied
@@ -83,6 +85,19 @@ func (h *host) Abort(generation uint64) {
 
 // These limits match wasm/host.go. Calls are serialized by Instance.mu.
 func (h *host) log(level cplane.LogLevel, message string) {
+	if !h.logAllowed() {
+		return
+	}
+	if len(message) > 4096 {
+		h.logger.Warn("plugin log rejected: message too long", zap.Int("length", len(message)), zap.Int("limit", 4096))
+		return
+	}
+	h.ops.Log(int32(level), message)
+}
+
+// logAllowed is the plugin's log budget, which the warnings of its refused
+// apply calls spend as well (applyLog).
+func (h *host) logAllowed() bool {
 	now := time.Now()
 	if now.Sub(h.logWindow) >= time.Second {
 		if h.logDropped > 0 {
@@ -92,12 +107,8 @@ func (h *host) log(level cplane.LogLevel, message string) {
 	}
 	if h.logCount >= 64 {
 		h.logDropped++
-		return
+		return false
 	}
 	h.logCount++
-	if len(message) > 4096 {
-		h.logger.Warn("plugin log rejected: message too long", zap.Int("length", len(message)), zap.Int("limit", 4096))
-		return
-	}
-	h.ops.Log(int32(level), message)
+	return true
 }

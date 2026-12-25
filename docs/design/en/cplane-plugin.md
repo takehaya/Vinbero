@@ -884,6 +884,13 @@ neither stdout nor a filesystem, so without log a plugin author has no way to in
 Without a clock, liveness logic cannot be written. No other nondeterministic input is added
 until it is needed.
 
+A `log` line holds at most 4096 bytes, and lines past 64 a second are dropped, with one line the
+next second giving the number dropped. The warnings for an `apply_begin`, `apply_put` or
+`apply_commit` the host refused are written per kind for the first refusal and whenever the error
+changes; while the same error repeats it is counted and written at most once a minute with that count
+(`repeated`). A line for a changed error counts against the same limit as `log`, and a string the
+plugin chose is cut at 512 bytes where the host quotes it.
+
 In the daemon, `on_tick` and `now_monotonic` share the same clock from startup, and
 recreating an instance does not move its origin. In the harness, the time advanced with
 `Tick(elapsed)` is also read by the host function, and it carries over across a restart.

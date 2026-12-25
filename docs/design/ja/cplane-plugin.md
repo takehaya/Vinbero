@@ -859,6 +859,12 @@ stdout も filesystem も無いので log が無いと plugin 作者に調査手
 ません。clock が無いと liveness 系のロジックが書けません。それ以外の
 非決定入力は必要になるまで足しません。
 
+`log` は 1 行 4096 byte までで、1 秒に 64 行を超える分は捨て、捨てた数を次の秒に 1 行で出します。
+`apply_begin`、`apply_put`、`apply_commit` を host が拒否したときの warning も、種類ごとに
+最初の 1 回と error が変わったときに出し、同じ error が続く間は数えて 1 分に 1 回だけ
+その数 (`repeated`) とともに出します。error が変わったときの行は `log` と同じ上限に数え、
+plugin が決めた文字列を引用するときは 512 byte で切ります。
+
 daemon では `on_tick` と `now_monotonic` が起動時からの同じ clock を共有し、
 instance を作り直しても原点を変えません。harness では `Tick(elapsed)` で
 進めた時刻を host function からも読み、restart 後にも引き継ぎます。

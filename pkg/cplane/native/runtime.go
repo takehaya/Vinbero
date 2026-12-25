@@ -77,6 +77,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 		logger = zap.NewNop()
 	}
 	h := &host{ops: cfg.Ops, grants: cfg.Grants, logger: logger.With(zap.String("plugin", cfg.Name)), limit: limit}
+	h.applyLog.Allow = h.logAllowed
 	i := &Instance{host: h, limit: limit, timeout: timeout}
 	err = i.call(ctx, func() error {
 		grants, grantsErr := h.Grants()
