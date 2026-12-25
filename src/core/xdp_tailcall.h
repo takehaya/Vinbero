@@ -47,7 +47,7 @@ struct tailcall_ctx {
     __u16 l3_offset;        // Distance from packet start to L3 header (14/18/22).
                             // Unused for DISPATCH_HEADEND_L2 (set to 0 by dispatcher).
     __u8  dispatch_type;    // DISPATCH_LOCALSID / DISPATCH_NOSRH / DISPATCH_HEADEND_V{4,6} / DISPATCH_HEADEND_L2
-    __u8  inner_proto;      // For DISPATCH_NOSRH: nexthdr (IPPROTO_IPIP/IPV6/ETHERNET)
+    __u8  inner_proto;      // For DISPATCH_NOSRH: nexthdr (IPPROTO_IPIP/IPV6/ETHERNET; UDP for End.M.GTP6.D)
     __u8  slot;             // Tail-call target slot. Physical type is u8 (0-255);
                             // logically bounded to slot_stats_* map size (64/32)
                             // and masked on read in tailcall_epilogue. Denormalized

@@ -13,12 +13,15 @@
 #include "headend/srv6_headend_utils.h"
 #include "core/srv6_fib.h"
 
-// H.Encaps.L2: Prepend [Outer Eth][Outer IPv6][SRH] before the L2 frame (RFC 8986 Section 5.1)
-static __noinline int do_h_encaps_l2(
+// H.Encaps.L2: Prepend [Outer Eth][Outer IPv6][SRH] before the L2 frame (RFC 8986 Section 5.1).
+// mode is FIB_ENCAP_STRICT_DROP, or FIB_ENCAP_BUILD_ONLY when the first
+// segment is a SID of this node that the caller runs next (End.AS return).
+static __noinline int do_h_encaps_l2_mode(
     struct xdp_md *ctx,
     struct headend_entry *entry,
     __u16 l2_frame_len,
-    __u32 vrf_id)
+    __u32 vrf_id,
+    __u8 mode)
 {
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS) {
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
@@ -64,11 +67,22 @@ static __noinline int do_h_encaps_l2(
     if (copy_segments_to_srh(srh_segments, data_end, entry->segments, entry->num_segments) != 0) {
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     }
+    if (mode == FIB_ENCAP_BUILD_ONLY)
+        return ENCAP_BUILT;
 
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, outer_ip6h, new_eth, &ifindex, vrf_id);
     // After encap, must not return XDP_PASS (stale pointers in caller)
     return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, FIB_ENCAP_STRICT_DROP);
+}
+
+static __always_inline int do_h_encaps_l2(
+    struct xdp_md *ctx,
+    struct headend_entry *entry,
+    __u16 l2_frame_len,
+    __u32 vrf_id)
+{
+    return do_h_encaps_l2_mode(ctx, entry, l2_frame_len, vrf_id, FIB_ENCAP_STRICT_DROP);
 }
 
 // H.Encaps.L2.Red single-segment: no SRH, just outer Eth + IPv6 + inner L2

@@ -124,6 +124,17 @@ type fakeVrfExporter struct {
 	addErr   error
 	failOnRD string                    // AddVRF fails for a binding whose RD equals this
 	enabled  map[string]vrfbgp.Binding // current enabled state, modelling the real exporter
+	ifindex  map[string]uint32         // AdvertisedIfindex of an enabled VRF
+	// keepOnErr makes addErr a refusal before the teardown, which leaves
+	// the VRF enabled as it was.
+	keepOnErr bool
+}
+
+func (f *fakeVrfExporter) AdvertisedIfindex(name string) uint32 {
+	if _, ok := f.enabled[name]; !ok {
+		return 0
+	}
+	return f.ifindex[name]
 }
 
 // AddVRF models the real Exporter: it removes any prior enablement before
@@ -133,7 +144,9 @@ func (f *fakeVrfExporter) AddVRF(b vrfbgp.Binding) error {
 		f.enabled = make(map[string]vrfbgp.Binding)
 	}
 	if f.addErr != nil {
-		delete(f.enabled, b.VRFName)
+		if !f.keepOnErr {
+			delete(f.enabled, b.VRFName)
+		}
 		return f.addErr
 	}
 	if f.failOnRD != "" && b.RD == f.failOnRD {

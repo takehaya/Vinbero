@@ -200,3 +200,31 @@ func TestAllocationKeepsTheLayoutItWasCutFrom(t *testing.T) {
 		t.Error("releasing the old allocation freed the new locator's SID")
 	}
 }
+
+// An explicit request inside the auto range that usable refuses is rolled
+// back without moving the cursor: the next automatic SID is the next one,
+// neither the one freed just before nor one past the requested function.
+func TestAllocateUsableSID_RefusedExplicitLeavesTheCursor(t *testing.T) {
+	m := NewManager()
+	loc := makeClassic48(t)
+	if err := m.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := m.AllocateSID(loc.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.AllocateSID(loc.Name, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.ReleaseSID(first)
+	explicit := uint32(0x100)
+	refused := errors.New("refused")
+	if _, _, err := m.AllocateUsableSID(loc.Name, &explicit, func(netip.Prefix) error { return refused }); !errors.Is(err, refused) {
+		t.Fatalf("explicit request: got %v, want the refusal", err)
+	}
+	next, b, err := m.AllocateSID(loc.Name, nil)
+	if err != nil || b.Function != 0x12 {
+		t.Fatalf("next automatic SID: got %v %+v %v, want function 0x12 (%v was freed in this lap)", next, b, err, first)
+	}
+}

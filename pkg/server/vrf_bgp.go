@@ -21,6 +21,9 @@ import (
 type VrfExporter interface {
 	AddVRF(b vrfbgp.Binding) error
 	RemoveVRF(vrfName string)
+	// AdvertisedIfindex is the ifindex of the VRF device the exporter's
+	// state for vrfName names, 0 when it has none.
+	AdvertisedIfindex(vrfName string) uint32
 }
 
 // MupBindingReconciler is the runtime hook a binding mutation drives for the
@@ -388,8 +391,8 @@ func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
 
 // applyBinding hands updated to the exporter, saves it, hands it to the EVPN
 // coordinator and binds it, undoing the earlier steps when a later one fails.
-// What EVPN auto-advertise would refuse is checked first, so it does not
-// cost the VRF the routes it advertises now. EVPN comes after the save: its
+// What Bind and EVPN auto-advertise would refuse is checked first, so it does
+// not cost the VRF the routes it advertises now. EVPN comes after the save: its
 // failures leave the bridge domain as it was, so neither a state file that
 // cannot be written nor a refused enable touches the RT2s and RT3.
 //
@@ -400,6 +403,12 @@ func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
 // binding without them is left to notifyBindingCommit, which disables the
 // bridge domain once the binding is committed.
 func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) error {
+	// What Bind refuses in the binding itself is refused before the
+	// exporter, which withdraws the VRF's routes and deletes its SIDs for a
+	// binding without redistribute.
+	if err := s.mgr.Check(updated); err != nil {
+		return err
+	}
 	evpn := s.evpn != nil && len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
 	if evpn {
 		if err := s.evpn.Check(updated); err != nil {
