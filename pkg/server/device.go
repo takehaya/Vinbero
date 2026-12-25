@@ -136,5 +136,20 @@ func deviceError(err error) error {
 }
 
 func deviceToProto(d vinbero.Device) *v1.Device {
-	return &v1.Device{Name: d.Name, Ifindex: uint32(d.Ifindex), Mode: d.Mode, Config: d.Config}
+	return &v1.Device{Name: d.Name, Ifindex: uint32(d.Ifindex), Mode: d.Mode, Config: d.Config,
+		RxVlanOffload: rxVlanToProto(d.RxVlan)}
+}
+
+func rxVlanToProto(s vinbero.RxVlanOffload) v1.RxVlanOffload {
+	switch s {
+	case vinbero.RxVlanOff:
+		return v1.RxVlanOffload_RX_VLAN_OFFLOAD_OFF
+	case vinbero.RxVlanTurnedOff:
+		return v1.RxVlanOffload_RX_VLAN_OFFLOAD_TURNED_OFF
+	case vinbero.RxVlanOn:
+		return v1.RxVlanOffload_RX_VLAN_OFFLOAD_ON
+	case vinbero.RxVlanSoftware:
+		return v1.RxVlanOffload_RX_VLAN_OFFLOAD_SOFTWARE
+	}
+	return v1.RxVlanOffload_RX_VLAN_OFFLOAD_UNSPECIFIED
 }

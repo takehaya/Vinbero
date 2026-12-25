@@ -228,6 +228,33 @@ func TestHighestSRPolicyIDInUse(t *testing.T) {
 		}
 	})
 
+	t.Run("an ECMP member's reference counts", func(t *testing.T) {
+		// The group's trigger mirrors only its first path, so the policy of
+		// a later member is named in ecmp_path_map alone. Reassigning that
+		// id would steer the flows hashed onto that member onto another
+		// policy's transport.
+		h := newXDPTestHelper(t)
+		if err := h.mapOps.UpsertSRPolicy(1, transport); err != nil {
+			t.Fatalf("UpsertSRPolicy: %v", err)
+		}
+		paths := []EcmpPath{{Entry: entryWith(1), Weight: 1}, {Entry: entryWith(2), Weight: 1}}
+		if err := h.mapOps.PutEcmpGroup(7, paths, OwnerRPC); err != nil {
+			t.Fatalf("PutEcmpGroup: %v", err)
+		}
+		trigger := entryWith(1)
+		trigger.GroupId = 7
+		if err := h.mapOps.CreateHeadendV4("192.0.2.0/24", trigger, OwnerRPC); err != nil {
+			t.Fatalf("CreateHeadendV4: %v", err)
+		}
+		got, err := h.mapOps.HighestSRPolicyIDInUse()
+		if err != nil {
+			t.Fatalf("HighestSRPolicyIDInUse: %v", err)
+		}
+		if got != 2 {
+			t.Errorf("got %d, want 2 (the second member's policy)", got)
+		}
+	})
+
 	t.Run("unsteered entries do not raise the floor", func(t *testing.T) {
 		// policy_id 0 means "not steered"; it must not be mistaken for a
 		// reference, or every plain VPN route would inflate the id space.

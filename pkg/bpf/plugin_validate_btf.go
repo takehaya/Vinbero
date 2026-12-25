@@ -34,6 +34,7 @@ var expectedMapValueTypes = map[string]string{
 	"irb_policy_map":      "irb_policy",
 	"bd_irb_gw_map":       "bd_irb_gw_val",
 	"svi_to_bd_map":       "svi_to_bd_val",
+	"sr_policy_map":       "sr_policy_value",
 }
 
 // expectedMapKeyTypes pins BTF key-type names the same way, for the shared

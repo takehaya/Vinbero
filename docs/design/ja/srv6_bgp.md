@@ -138,17 +138,24 @@ IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと
 - 使っている経路が withdraw されると、残りの経路へ切り替えます。kernel の経路を消すのは、最後の経路が withdraw されたときだけです。withdraw の後も、いちばん優先する経路を使ったままなら、kernel には書き込みません (書き直し待ちの prefix は書き直します)。
 - plugin が経路の 1 つを claim すると、同じ prefix のほかの peer の経路も applier には渡らず、kernel の経路は消えます。claim された経路が無くなると、残りの経路を書き込みます。
 
-### IPv6 unicast の next hop と kernel の経路
+### unicast の next hop と kernel の経路
 
-BGP の next hop は、そのまま kernel の経路の gateway にします。kernel は直結の network にある gateway だけを受け付けるので、next hop が別の経路の先にある経路 (router を挟んだ iBGP の peer の loopback など) は書き込めません。next hop を直結の gateway まで解決する処理はありません。
+kernel は、直結の network にある address だけを経路の gateway として受け付けます。BGP の next hop が別の経路の先にあるとき (router を挟んだ iBGP の peer の loopback など)、vinberod は next hop を解決します。vinberod 自身の経路 (protocol `bgp`、metric 986) を除いた main table で next hop を引き、見つけた経路の gateway と interface で経路を書き込みます。見つけた経路に next hop が複数あれば、そのすべてを使う multipath の経路にします。したがって、経路が自分自身や、自分を通って解決される別の BGP 経路を通って解決されることはありません。
+
+- 見つける経路は、いちばん長く一致する prefix の経路のうち metric のいちばん小さいもので、kernel の選び方と同じです。default route、転送しない経路 (blackhole、unreachable、prohibit など)、encapsulation や `onlink` の next hop を持つ経路、kernel が next hop を書かない nexthop object を通る経路 (`net.ipv4.nexthop_compat_mode` が 0 のとき) では解決しません。multipath の経路は、next hop の 1 つがこれに当たる間は同じ扱いです。source prefix や TOS を持つ経路と、kernel が dead にした next hop は使いません。link-local の next hop、zone 付きの next hop、IPv4-mapped の next hop は解決しません。
+- 直結の network にある next hop は、これまでどおり gateway にします。したがって、これまで kernel が受け付けた経路は同じ形で書き込みます。
+- next hop が解決できない間は、これまでどおり next hop をそのまま kernel に渡し、kernel はそれを受け付けません。その間、prefix はほかの peer の経路を書き込めればその経路を使い、書き込めなければ書き直し待ちになります。next hop が解決できるようになると書き込みます。前に書き込んだ経路は、その間も残ります。
+- vinberod が main table の family (IPv4 または IPv6) の写しを持つのは、その family の解決できる next hop (link-local、zone 付き、IPv4-mapped でないもの) を持つ path がある間だけです。そのような path が最後になくなってから 5 分後に写しを捨てます。その間に session が戻れば、table を読み直さずに済みます。写しは、main table にあるその family の経路 1 つあたり約 230 byte の memory を使います (100 万経路で約 220 MiB)。写しを作るときに、その family を 1 度読みます。読み終える前に来た最初の経路は、next hop が解決できないものとして書き込み、読み終えた後に書き直します。
+- 写しは main table の route の event で更新します。ある network への経路が変わると、その network にある next hop のうち解決先の gateway が変わったものを使う prefix だけを書き直します。写しに経路がある interface が up や down にされる、carrier を得るか失う、消されると、その family を読み直し、1 秒後にもう一度読み直します。down にされたか消された interface を通る経路が写しに残っている間は、10 秒まで 1 秒ごとに読み直します。kernel がそのような経路を知らせずに消したり戻したりするためです。読み込みの最中に main table の経路 (vinberod 自身の経路を含みます) が消えたときは、kernel の dump がほかの経路を飛ばすことがあるので、読み直します。消える経路が続く間は、読み直しまでの待ちを 1 秒から 30 秒まで延ばすので、変化が絶えなければ、その family を 30 秒ごとに読み直すことになります。ほかの理由で kernel が知らせずに消す経路 (interface の最後の IPv4 address が消えた、nexthop object が消えた) は、置き換えられるか、その family を読み直すまで写しに残ります。
+- `ip route show proto bgp metric 986` (IPv6 では `ip -6`) に出るのは解決した gateway で、BGP の next hop ではありません。log の `unicast route installed` には両方が出ます。
 
 interface が down になると、kernel はその interface を通る経路を消します。BGP の session が別の interface で続いていれば peer は経路を送り直さないので、BGP が有効な間は vinberod が main table の変化を見て書き直します (実行中に `BgpPeerService` で追加・更新した neighbor から `ipv6_unicast` を受ける場合も含みます)。
 
 - kernel から vinberod の経路 (protocol `bgp`、metric 986) が消えると、すぐに書き直します。ほかの peer の経路に届く next hop があれば、その経路に切り替わります。どれも書き込めなければ、書き直し待ちになります。ほかのプログラムが消した場合も同じです。別の metric の BGP 経路の削除は無視します。
 - gateway を持たない経路 (address を付けたときの connected の経路など、protocol は問いません) が main table に加わると、その中に next hop がある prefix のうち、優先する経路が kernel に無いものを書き込みます。5 分の待ちの間でも、すぐに書き込みます。別の経路に切り替わっていた prefix は、優先する経路に戻ります。
-- 変化の監視が途切れて (受信 buffer の溢れなど) 再開したときは、すべての prefix を kernel の経路と比べ、無いものを書き込みます。
-- `net.ipv6.route.skip_notify_on_dev_down` が 1 だと、interface が down になって消えた経路を kernel が知らせません。この場合、別の peer の経路へは切り替わらず、network が直結に戻ったときに書き直します。
-- carrier だけが落ちた場合は、kernel は経路を消しません。
+- 変化の監視が途切れて (受信 buffer の溢れなど) 再開したときは、すべての prefix を kernel の経路と比べ、無いものを書き込みます。main table の写しを保つ監視が途切れたときは、その family を読み直し、経路の変わった network の先にある prefix だけを調べます。
+- `net.ipv6.route.skip_notify_on_dev_down` が 1 だと、interface が down になって消えた経路を kernel が知らせません。IPv4 の経路では、常に知らせません。next hop をそのまま gateway にした prefix は、別の peer の経路へは切り替わらず、network が直結に戻ったときに書き直します。next hop を解決した prefix は、interface が down になった後の読み直しで next hop が解決できなくなったと分かれば、別の peer の経路へ切り替わります。書き込んだ gateway の network が直結に戻ったときか、読み直しで next hop の解決先が変わったときに書き直します。
+- carrier だけが落ちた場合は、kernel は経路を消しません。`ignore_routes_with_linkdown` を設定していれば、その interface を通る経路で解決した next hop は、kernel が次に使う経路で解決し直します。
 - graceful restart で前回の起動が残した経路が、peer が経路を送り直す前に消えた場合は、送り直されるまで書き込みません。
 
 ### service SID の運び方 (transposition)
@@ -239,7 +246,7 @@ candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と T
 
 ### active の選び方
 
-同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate は選びません。
+同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate と、別の headend に宛てた candidate は選びません ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。
 
 originator は candidate を出した node で、AS 番号とアドレスの組です。AS 番号、アドレスの順に比べます。BGP で学習した candidate では、AS 番号は AS_PATH の最後の AS です。最後が AS_SET ならその中の最小の AS、confederation の segment を除いて AS が無ければ peer の AS とします。アドレスは、IPv4 アドレス形式の Route Origin community、ORIGINATOR_ID、peer の Router ID の順に、最初にあるものを使います (RFC 9830 §2.1)。Route Origin community が複数あれば、最小のアドレスを使います。
 
@@ -247,8 +254,19 @@ operator がローカル定義した SR Policy と BGP で学習した SR Policy
 
 同じ NLRI を複数の peer (冗長な route reflector など) が広告しても、candidate は 1 つです。経路は peer ごと (ADD-PATH では path ごと) に覚え、その中から 1 本を選んで candidate の preference と segment list にします。
 
-- 選ぶ順は、segment list を転送に乗せられる経路が先で、次に originator の小さい順、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH の長さ、MED は見ません。
+- 選ぶ順は、この headend に宛てた、segment list を転送に乗せられる経路が先で、次に originator の小さい順、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH の長さ、MED は見ません。
 - 使っている経路が withdraw されるか、peer との session が切れて取り除かれると、残りの経路へ切り替えます。candidate が消えるのは、最後の経路が無くなったときだけです。
+
+### 宛先の headend (route target と NO_ADVERTISE)
+
+SR Policy の広報は、どの headend に宛てたものかを示します (RFC 9830 §4.1)。Vinbero は次の 2 つの形のどちらかで広報します。
+
+- route target を指定したとき (`vinbero bgp advertise-sr-policy` と `vinbero sr-policy create` / `update` の `--route-target`、`BgpSrPolicy` と `SrPolicyDef` の `route_targets`) は、値ごとに宛先の headend の BGP Identifier を、IPv4 アドレス形式の Route Target extended community (Local Administrator は 0) として付けます。route reflector はこの policy を宛先の headend まで運びます。headend ごとにオプションを繰り返して指定します。
+- route target が無いときは NO_ADVERTISE community を付けます。Vinbero が直接送る peer に宛てた広報で、受け取った側は他へ渡さないので、route reflector を通りません。
+
+RFC 9830 に従う受信側は、どちらも無い SR Policy を malformed として扱い、使いません (§4.2.1)。以前のリリースは SR Policy をどちらも付けずに広報していました。そのため、Vinbero の SR Policy を route reflector 経由で配る構成では、宛先の headend を route target で指定する必要があります。upgrade 後は、以前のリリースが保存した policy も NO_ADVERTISE 付きで広報し直すので、route reflector はそれを他へ渡しません。local policy (`SrPolicyDef`) の route target は広報だけについての指定なので、`advertise` が必要です。この node は、route target に関わらず local の candidate を使います。
+
+受信した candidate path が Route Target を持つとき、その宛先は IPv4 アドレス形式の Route Target が指す headend です。他の形式の Route Target はどの headend も指しません。Route Target を持ち、そのどれもこの node の BGP Identifier (`bgp.global.router_id`) でない candidate は、別の headend に宛てたものです。その candidate は保持し、`SrPolicyList` (`vinbero --json sr-policy list`) は `route_targets` と `not_for_this_headend` 付きで返しますが、active にはしません (§4.2.2)。`vinbero sr-policy list` の表では active でない candidate として表示します。route target も NO_ADVERTISE も無い candidate は RFC 9830 では malformed ですが、使います。以前のリリースを動かす送信側の SR Policy はどちらも付いていないので、それを使い続けられるようにするためです。
 
 ## color 紐付け (auto-steering) のメンタルモデル
 
@@ -375,7 +393,7 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
 
 別の PE から自 PE の port へ移った host は、その PE が広告した RT2 に代わって local になります (RFC 7432 §15)。
 
-- tc モードの BD の kernel の bridge が、受信した RT2 が FDB エントリを持っている MAC を port で学習したと通知すると、applier はそのエントリを外し、代わりに local のエントリを書きます。その間に RT2 のエントリが書かれることはありません。local のエントリを書けなかったときは、RT2 のエントリを書き戻します。EVPN の自動広告は、その MAC を、受信した RT2 の MAC Mobility の sequence number の最大値と、自 PE がその MAC に以前広告した値の最大値のうち、大きい方より 1 大きい値で広告します。RT2 の sequence number は、どの neighbor から届いた経路も含めたうちの最大値で、どれかの経路が sticky なら RT2 も sticky です。以前広告した値より大きくするのは、GoBGP が次の照合で取り下げるまでその RT2 を持っていてそれより小さい値の local の RT2 を受け付けないか、値の大きい RT2 を受け取って自分でその RT2 を取り下げていることがあり、EVPN の自動広告は値が変わったときにしか RT2 を送り直さないためです。自 PE が引き継いでいない MAC は MAC Mobility の extended community を付けずに広告します。このとき GoBGP は、その MAC の RT2 を別の PE から受け取っていれば、それらの RT2 の値のうち最大のものに 1 を足した extended community を付けます。どの RT2 も extended community を持たないときの値は 0 です。これを行うのは bridge の通知だけです。resubscribe や bind の後に bridge の FDB を読み直すときは行いません。bridge が、すでに移っていった host をまだ持っていることがあるためです。xdp モードの BD では、置き換えられないエントリを持つ MAC からのフレームを data plane が通知しないので、その MAC は remote のエントリが無くなってから local になります。
+- tc モードの BD の kernel の bridge が、受信した RT2 が FDB エントリを持っている MAC を port で学習したと通知すると、applier はそのエントリを外し、代わりに local のエントリを書きます。その間に RT2 のエントリが書かれることはありません。local のエントリを書けなかったときは、RT2 のエントリを書き戻します。EVPN の自動広告は、その MAC を、受信した RT2 の MAC Mobility の sequence number の最大値と、自 PE がその MAC に以前広告した値の最大値のうち、大きい方より 1 大きい値で広告します。RT2 の sequence number は、どの neighbor から届いた経路も含めたうちの最大値で、どれかの経路が sticky なら RT2 も sticky です。以前広告した値より大きくするのは、GoBGP が次の照合で取り下げるまでその RT2 を持っていてそれより小さい値の local の RT2 を受け付けないか、値の大きい RT2 を受け取って自分でその RT2 を取り下げていることがあり、EVPN の自動広告は値が変わったときにしか RT2 を送り直さないためです。自 PE が引き継いでいない MAC は MAC Mobility の extended community を付けずに広告します。このとき GoBGP は、その MAC の RT2 を別の PE から受け取っていれば、それらの RT2 の値のうち最大のものに 1 を足した extended community を付けます。どの RT2 も extended community を持たないときの値は 0 です。これを行うのは bridge の通知だけです。resubscribe や bind の後に bridge の FDB を読み直すときは行いません。bridge が、すでに移っていった host をまだ持っていることがあるためです。xdp モードの BD では、ローカルの port から来たフレームの送信元 MAC が、XDP の学習で置き換えられない remote のエントリ (受信した RT2 のもの、core から学習したもの) を持つと、data plane が MAC ごとに 1 秒に 1 回まで、CPU ごとに 1 秒に 64 回まで通知し、kernel の bridge が学習したときと同じ手順で MAC を引き継ぎます。core から学習したエントリには local のエントリを上書きし、RT2 のエントリは上と同じく applier が譲ります。引き継がないとき (sticky な RT2、operator のエントリなど) はエントリがそのまま残り、1 秒後にまた通知します。core から学習した remote のエントリは、segment の port から来たフレームでは通知しません。その host はその segment のもう一方の PE 経由でもこの PE に届き、そのフレームのたびにエントリが remote に戻るためです。そのエントリはこれまでどおり remote のまま残ります。
 - 受信した RT2 が local の MAC を書き換えるのは、sequence number が、自 PE がその MAC に付けて広告している値 (引き継いでいない MAC では 0) より大きいときか、sticky のときだけです。それ以外の RT2 は書き込まずに台帳に残し、local のエントリが無くなったときに書き込みます。bridge や ageing が消したときと、core から届いたフレームで data plane がその MAC を remote として学習し直したときで、後者は次の照合 (30 秒ごと、または `fdb_aging_seconds` ごと) で気づきます。これにより、広告した PE と共有する segment で自 PE が学習した MAC も local のまま残ります。EVPN の自動広告の RT2 は ESI が 0 なので、経路からは segment を見分けられないためです。受信した RT2 が MAC を取ったときは、次の照合で local の RT2 を取り下げます ([bridge_domain.md](./bridge_domain.md) を参照)。
 - どれかの neighbor から sticky の RT2 が届いている MAC は、local の port に移りません (RFC 7432 §15.2)。
 - 自 PE が接続する segment の ESI を持つ RT2 は、移動とみなしません。host が両方の PE の local にいるためです (RFC 7432 §14.1)。local の MAC を書き換えず、その RT2 が FDB エントリを持っているときに MAC を引き継いでも移動として数えません。ただし引き継ぐときは sequence number を 1 上げます。GoBGP は、その MAC について別の PE から受け取ったどの RT2 よりも大きい値を持たない local の RT2 を受け付けないためです。
@@ -398,9 +416,13 @@ route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だ
   - type 5 (AS): AS 番号 4 octet、local discriminator 4 octet、最後の 1 octet は 0x00 です。
   - type 6 以上は定義がないので受け付けません。
   - 最後の octet が 0x00 でない type 1、2、4、5 の ESI は、受信した GoBGP が UPDATE を不正として session を切ります。そのため 1 つの誤った入力が、その経路を受け取るほかの node の BGP session を落とします。type 6 以上は GoBGP の受信側は通しますが、RFC 7432 に type が無いので vinberod は広告しません。
-- BUM が来たとき、DF だけが顧客へ流し、非 DF は drop します (data plane の dt2m_non_df_drop)。これで二重配送が消えます。
+- BUM が来たとき、DF だけが顧客へ流し、非 DF はその segment の port へ送りません (data plane の `es_rx_verdict`、[es_filter.h](../../../src/l2vpn/es_filter.h))。これで二重配送が消えます。
 - split-horizon (RFC 9252 Local Bias) は、ある PE が受けた BUM を、同じ ES の別 PE 経由で共有顧客へ再 flood しないようにします。受信フレームの outer source (相手 PE の encap source) を鍵に、その PE 向けの flood を抑えます。
-  - 受信側の End.DT2M は、frame の outer source が、その BD で自分が接続する ES の member だと RT4 で分かった PE なら drop します。RT4 の membership で決まらないときは、その PE の `bd_peer_reverse_map` のエントリが持つ ESI で判定します。この ESI は、その PE から受けて bridge domain に取り込んでいる RT2 すべてから決めます (同じ MAC の FDB エントリをほかの RT2 が持っていても数えます)。ESI が 0 でない RT2 が 1 つでもあればその ESI (ESI が複数あれば値の最も小さいもの) にし、すべて single-homed なら 0 にします。最後に受けた RT2 の ESI は使いません。そのため、ES の MAC をすべて withdraw して single-homed の MAC だけが残った PE は、RT4 の membership で決まらない限り、split-horizon で drop されません。PE が ES の MAC を広報したあとに single-homed の MAC を広報しても、ESI は 0 に戻りません。PE が 1 つの bridge domain で、outer source が同じになる End.DT2U SID を複数使っていても、エントリは 1 つで、ESI はそのすべての SID の RT2 から決めます。それらの SID の peer は、`bd_peer_l2_ext_map` にも同じ ESI を持ちます。plugin が `vinbero_l2_dst_peer_esi` で読むのはこの ESI です。ESI が 0 のときは `bd_peer_l2_ext_map` にエントリを置かないので、`vinbero_l2_dst_peer_esi` は出力の ESI をすべて 0 にして -1 を返します。エントリが指す SID の RT2 がすべて withdraw されたときは、RT2 が残っているほかの SID の peer を指すように書き直します。
+  - 受信側の End.DT2M は、frame の outer source が、その BD で自分が接続する ES の member だと RT4 で分かった PE なら、その ES の port へ送りません。RT4 の membership で決まらないときは、その PE の `bd_peer_reverse_map` のエントリが持つ ESI が自分の接続する ES のどれかであれば、BD のどの segment の port へも送りません。エントリは PE ごとに ESI を 1 つしか持たず、その PE がほかにどの segment を共有しているかは分からないためです。ただし port ごとに判定する BD では、その ESI の segment について RT4 がその PE を member としているなら、どの segment も RT4 だけで判定します。この ESI は、その PE から受けて bridge domain に取り込んでいる RT2 すべてから決めます (同じ MAC の FDB エントリをほかの RT2 が持っていても数えます)。ESI が 0 でない RT2 が 1 つでもあればその ESI (ESI が複数あれば値の最も小さいもの) にし、すべて single-homed なら 0 にします。最後に受けた RT2 の ESI は使いません。そのため、ES の MAC をすべて withdraw して single-homed の MAC だけが残った PE は、RT4 の membership で決まらない限り、split-horizon で drop されません。PE が ES の MAC を広報したあとに single-homed の MAC を広報しても、ESI は 0 に戻りません。PE が 1 つの bridge domain で、outer source が同じになる End.DT2U SID を複数使っていても、エントリは 1 つで、ESI はそのすべての SID の RT2 から決めます。それらの SID の peer は、`bd_peer_l2_ext_map` にも同じ ESI を持ちます。plugin が `vinbero_l2_dst_peer_esi` で読むのはこの ESI です。ESI が 0 のときは `bd_peer_l2_ext_map` にエントリを置かないので、`vinbero_l2_dst_peer_esi` は出力の ESI をすべて 0 にして -1 を返します。エントリが指す SID の RT2 がすべて withdraw されたときは、RT2 が残っているほかの SID の peer を指すように書き直します。
+- DF と split-horizon が外すのは、BD 全体ではなくその segment の port だけです (RFC 7432 §8.3 / §8.5)。BD の port がすべて 1 つの segment にあるときは、これまでどおりフレームごとに 1 回判定し、外すなら drop します。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD では、port ごとに判定します。port は AC の device です。segment の port を持たない BD では DF の判定をしません。split-horizon は、これまでどおり、相手 PE の `bd_peer_reverse_map` のエントリの ESI が自分の接続する ES なら BD 全体で drop します。
+  - 何も外さないフレームは、これまでどおり bridge (xdp モードでは devmap) へ渡します。すべての port を外すフレームは drop します。一部の port を外す flood は、送信元 PE のアドレスを XDP の metadata に入れて tc へ渡し、`vinbero_tc_ingress` が残りの port の device へ 1 つずつ clone を送ります。driver が XDP の metadata を書かせず tc へ渡せないときは、表を持たない BD と同じく BD 全体に 1 つの判定を使います。BUM モードが tc でも xdp でも同じです。bridge の flood を使わないので、kernel bridge が外すべき port へ flood することはありません。そのかわり、AC でない bridge の port へは送らず、STP など bridge の機能もこの flood には効きません。表にない device (bridge が VLAN device 上で学習した MAC など) 宛ての既知 unicast は、一部の port を外す flood として tc へ渡します。segment を共有する PE からのフレームでは、送信元 MAC を remote として学習しません。その MAC は segment 上の host で、この PE では local かもしれないためです。外す port 宛ての既知 unicast は drop し、ほかの port 宛ては今までどおり送ります。
+  - control plane は BD の AC から port の表 (`bd_es_port_map`) を作ります。表に入るのは 32 device、8 segment までです。AC の VLAN ID が揃っていない BD も表を持ちません。tc が送る clone は送信元の AC の tag のままで、bridge が tag を書き換える構成の frame と同じにならないためです。表を持たない BD は、segment にある AC のうち (ifindex, VLAN) が最も小さいものの segment の判定を BD 全体に使い、警告を記録します。
+  - 送信側は、`bd-peer create --esi` で ESI を付けた flood peer を、送信元 AC と同じ segment なら複製しません。この ESI は、その peer の BD の port がすべてその segment にあることを宣言します。RT3 (IMET) は ESI を運ばないので、BGP で作る flood peer はどれも複製し、外す port は受信側が決めます。
 
 ```mermaid
 flowchart TB
@@ -408,7 +430,7 @@ flowchart TB
     DF["End.DT2M (DF = pe1)"]
     NDF["End.DT2M (非 DF = pe2)"]
     CE["共有 CE<br/>1 回だけ受信"]
-    DROP["drop<br/>(dt2m_non_df_drop)"]
+    DROP["segment の port へは送らない<br/>(es_rx_verdict)"]
     SRC -->|RT3 で両 PE へ flood| DF
     SRC -->|RT3 で両 PE へ flood| NDF
     DF -->|forward| CE
@@ -439,7 +461,7 @@ flowchart TB
 
 ### data plane の分担
 
-control plane は何を install するかを決め、eBPF/XDP の data plane がそれを高速に実行します。XDP headend が unicast フレームを End.DT2U SID へ H.Encaps.L2 し、End.DT2 / End.DT2M で decap して bridge domain へ渡します。BUM は peer ごとの TC の clone で各 flood 先へ複製し、copy device 上の vinbero_tc_ingress が encap します ([BUM 転送](fdb_vrf.md#bum転送))。送信側の PE は clone の前に split-horizon を効かせ、受信側の PE は End.DT2M で DF drop と split-horizon を効かせます。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) と `evpn-multihoming` (RT4 DF + split-horizon) を参照してください。
+control plane は何を install するかを決め、eBPF/XDP の data plane がそれを高速に実行します。XDP headend が unicast フレームを End.DT2U SID へ H.Encaps.L2 し、End.DT2 / End.DT2M で decap して bridge domain へ渡します。BUM は peer ごとの TC の clone で各 flood 先へ複製し、copy device 上の vinbero_tc_ingress が encap します ([BUM 転送](fdb_vrf.md#bum転送))。送信側の PE は clone の前に split-horizon を効かせ、受信側の PE は End.DT2M で DF と split-horizon により segment の port を外します。interop の検証構成は `examples/interop-clab/scenarios/evpn-2site` (RT2/RT3) と `evpn-multihoming` (RT4 DF + split-horizon) を参照してください。
 
 ```mermaid
 flowchart LR
@@ -546,7 +568,7 @@ flowchart LR
 
 ## 広報方向
 
-Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
+Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。どの SR Policy にも route target か NO_ADVERTISE を付けます ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
 
 ## graceful restart
 

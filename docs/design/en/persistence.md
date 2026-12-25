@@ -297,7 +297,7 @@ With `graceful_restart: true`, while pinned entries and links remain and the dae
 
 The following BGP control state registered through the API is saved in `state.json`, with or without `pin_maps`.
 
-- `runtime_sr_policies`: local SR Policies registered with `SrPolicyCreate` / `SrPolicyUpdate` (including whether `advertise: true` is set). Removed by `SrPolicyDelete`
+- `runtime_sr_policies`: local SR Policies registered with `SrPolicyCreate` / `SrPolicyUpdate` (including whether `advertise: true` is set, and its route targets). Removed by `SrPolicyDelete`
 - `runtime_mup_routes`: local MUP routes registered with `MupCreate` / `MupUpdate` (ISD / DSD / T1ST / T2ST). Removed by `MupDelete`
 - `runtime_bgp_routes`: routes advertised manually through `BgpRouteService` (`bgp advertise-vpn` / `advertise-unicast` / `advertise-sr-policy` / `advertise-evpn-*` / `advertise-mup`). Removed by the matching `bgp withdraw*`
 
@@ -367,7 +367,7 @@ The following are not persisted:
 
 Only the maps are pinned; the control plane's numbering state is lost on restart. The applier numbers the policy_ids of `sr_policy_map` in memory, but the `headend_*_map` entries that refer to those ids survive through pinning. Naively numbering from 0 again would give an id that a surviving entry points to to a new policy, and that prefix would be steered into an unrelated policy's transport SID list. The misforwarding would last until BGP re-advertises and overwrites the entry.
 
-So at startup the applier calls `HighestSRPolicyIDInUse` to find the largest policy_id that the pinned state still refers to, and resumes numbering above it. There are two sources of references. The keys of `sr_policy_map` show installed policies, and the policy_ids held by `headend_v4/v6_map` entries and `ecmp_path_map` paths show actual references. Preventing misforwarding depends on the latter: even if a policy was withdrawn and has no entry in `sr_policy_map`, reusing its id is dangerous while the headend side still points to it.
+So at startup the applier calls `HighestSRPolicyIDInUse` to find the largest policy_id that the pinned state still refers to, and resumes numbering above it. There are two sources of references. The keys of `sr_policy_map` show installed policies, and the policy_ids held by `headend_v4/v6_map` entries and `ecmp_path_map` paths show actual references. Preventing misforwarding depends on the latter: even if a policy was withdrawn and has no entry in `sr_policy_map`, reusing its id is dangerous while the headend side still points to it. A path of an ECMP group carries its own policy_id, and the group's headend entry copies only the first path's, so a later path can be the only reference to its id.
 
 Without `graceful_restart`, surviving ids are single-use: when the corresponding policy is advertised again, it gets a new id. Under `graceful_restart`, the {color, endpoint} to policy_id mapping is saved in `state.json`, and a policy received again takes its saved id back. Ids are uint32, so running out is not a practical concern.
 

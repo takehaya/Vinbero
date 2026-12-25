@@ -95,8 +95,8 @@ type candidateID struct {
 type candidatePaths map[bgp.PathSource]bgp.CandidatePath
 
 // selected is the path that stands for the candidate: RFC 9256 Section 2.5
-// has BGP supply one path per NLRI. An installable path goes before one that
-// is not, then the order is by Originator (the lower one, as between
+// has BGP supply one path per NLRI. A usable path goes before one that is
+// not, then the order is by Originator (the lower one, as between
 // candidates), peer address and ADD-PATH identifier. It does not depend on
 // which path arrived last, so nodes and runs with the same paths choose alike.
 // BGP's own preference (LOCAL_PREF, AS path, MED) is not looked at: a received
@@ -117,8 +117,8 @@ func (c candidatePaths) selected() bgp.CandidatePath {
 // as the path of the candidate both were received for. Non-stale paths are
 // preferred over LLGR_STALE paths (RFC 9494 §4.4).
 func betterSource(aSrc bgp.PathSource, a bgp.CandidatePath, bSrc bgp.PathSource, b bgp.CandidatePath) bool {
-	if installable(a) != installable(b) {
-		return installable(a)
+	if usable(a) != usable(b) {
+		return usable(a)
 	}
 	if a.LLGRStale != b.LLGRStale {
 		return !a.LLGRStale
@@ -747,8 +747,8 @@ func ValidateSRPolicyCandidate(c bgp.CandidatePath) error {
 
 // bestCandidate selects the active candidate path (RFC 9256 §2.9 subset) and
 // returns it together with its packed transport list. Each candidate is the
-// path its sources select for it; it is eligible only if that path packs into
-// an installable transport list. Among eligible candidates the winner is the
+// path its sources select for it; it is eligible only if that path is meant
+// for this headend and packs into an installable transport list. Among eligible candidates the winner is the
 // strict order in betterCandidate. ok is false when none is eligible.
 func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, []netip.Addr, bool) {
 	var best bgp.CandidatePath
@@ -756,6 +756,9 @@ func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, []n
 	found := false
 	for _, paths := range cands {
 		c := paths.selected()
+		if c.NotForThisHeadend {
+			continue
+		}
 		packed, err := packCandidateTransport(c)
 		if err != nil || len(packed) == 0 || len(packed) >= bpf.MaxSegments {
 			continue
@@ -774,6 +777,14 @@ func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, []n
 // service SID.
 func installable(c bgp.CandidatePath) bool {
 	return ValidateSRPolicyCandidate(c) == nil
+}
+
+// usable reports whether c can become active here: it is meant for this
+// headend (RFC 9830 Section 4.2.2) and installable. A candidate whose route
+// targets name other headends only is valid and kept, so the list shows it,
+// but never used.
+func usable(c bgp.CandidatePath) bool {
+	return !c.NotForThisHeadend && installable(c)
 }
 
 // betterCandidate reports whether a should win over b: non-stale before
@@ -822,6 +833,10 @@ type CandidateSnapshot struct {
 	SegmentMeta   []bgp.SRPolicySegmentMeta
 	Active        bool
 	LLGRStale     bool
+	// RouteTargets and NotForThisHeadend are those of the path (see
+	// bgp.CandidatePath).
+	RouteTargets      []netip.Addr
+	NotForThisHeadend bool
 }
 
 // list returns a snapshot of every known policy, marking the candidate whose
@@ -836,13 +851,15 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 		for cid, paths := range st.candidates {
 			cp := paths.selected()
 			snap.Candidates = append(snap.Candidates, CandidateSnapshot{
-				Origin:        cp.Origin,
-				Distinguisher: cp.Distinguisher,
-				Preference:    cp.Preference,
-				SegmentList:   slices.Clone(cp.SegmentList),
-				SegmentMeta:   slices.Clone(cp.SegmentMeta),
-				Active:        hasActive && cid == active,
-				LLGRStale:     cp.LLGRStale,
+				Origin:            cp.Origin,
+				Distinguisher:     cp.Distinguisher,
+				Preference:        cp.Preference,
+				SegmentList:       slices.Clone(cp.SegmentList),
+				SegmentMeta:       slices.Clone(cp.SegmentMeta),
+				Active:            hasActive && cid == active,
+				LLGRStale:         cp.LLGRStale,
+				RouteTargets:      slices.Clone(cp.RouteTargets),
+				NotForThisHeadend: cp.NotForThisHeadend,
 			})
 		}
 		out = append(out, snap)
@@ -861,6 +878,9 @@ func (st *policyState) written() (candidateID, bool) {
 	}
 	holds := func(paths candidatePaths) (bgp.CandidatePath, bool) {
 		cp := paths.selected()
+		if cp.NotForThisHeadend {
+			return cp, false
+		}
 		packed, err := packCandidateTransport(cp)
 		return cp, err == nil && slices.Equal(packed, st.installed)
 	}

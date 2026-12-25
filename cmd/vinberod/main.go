@@ -921,6 +921,12 @@ func bringUpDaemonDataPlane(
 		if err := restoreVRFs(cfg.VRFs, bindingVRFs, bgpEnabled, vrfBgpMgr.VRF(), vin.GetMapOperations(), vin.GetMapOperations(), vin.GetResourceManager(), lg); err != nil {
 			return err
 		}
+		// The bridges of the state file and of the config are there now,
+		// with their members: warn about the bridge-domain setups the data
+		// plane cannot serve.
+		if l2 := vin.L2Circuits(); l2 != nil {
+			l2.CheckSetups()
+		}
 		if err := purgeEarlierBGPState(vin.GetMapOperations(), bgpEnabled, cfg.BGP.Global.LocalASN, cfg.Setting.GracefulRestart.Enabled, lg); err != nil {
 			return err
 		}
@@ -1051,7 +1057,8 @@ func startBGPRuntime(
 	// drained in-flight route callbacks (LIFO).
 	cleanups = append(cleanups, bc.applier.Close)
 
-	// Writes a unicast route again when the kernel dropped it. Started
+	// Writes a unicast route again when the kernel dropped it, and keeps the
+	// copy of the main table a unicast next hop is resolved over. Started
 	// unconditionally whenever BGP is enabled so peers added or updated
 	// dynamically via BgpPeerService with ipv6_unicast are covered too, before
 	// any route arrives, and stopped before CleanupFIB above.
