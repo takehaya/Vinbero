@@ -3,7 +3,6 @@ package gobgp
 import (
 	"context"
 	"errors"
-	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -20,15 +19,7 @@ import (
 
 func policyFreePort(t *testing.T) int32 {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	port := int32(l.Addr().(*net.TCPAddr).Port)
-	if err := l.Close(); err != nil {
-		t.Fatalf("close listener: %v", err)
-	}
-	return port
+	return freePort(t)
 }
 
 func startPolicyTestSession(t *testing.T, asn uint32, routerID string, port int32, deferListen bool) *Session {
