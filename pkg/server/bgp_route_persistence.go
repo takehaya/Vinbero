@@ -110,121 +110,120 @@ func persistAppendUnrestored[V any](p *bgpRoutePersistence, dst *[]V, vals ...V)
 	p.mu.Unlock()
 }
 
-func filterOut[V any](in []V, match func(V) bool) []V {
-	if len(in) == 0 || match == nil {
-		return in
-	}
-	var out []V
-	changed := false
-	for i, v := range in {
-		if match(v) {
-			if !changed {
-				out = append(out, in[:i]...)
-				changed = true
-			}
-			continue
-		}
-		if changed {
-			out = append(out, v)
-		}
-	}
-	if !changed {
-		return in
-	}
-	return out
-}
-
-func persistBgpUpsert[K comparable, V any](p *bgpRoutePersistence, m map[K]V, key K, val V, unrestored *[]V, match func(V) bool) (prev V, hadPrev bool, err error) {
+// persistBgpUpsert sets the record of key in memory for the batch b and
+// drops the unrestored records match selects. rollback puts BGP back to prev
+// (withdraws key when !hadPrev) when the batch's save fails. The caller
+// holds s.opMu.
+func persistBgpUpsert[K comparable, V any](b *routeBatch, p *bgpRoutePersistence, m map[K]V, key K, val V, unrestored *[]V, match func(V) bool, rollback func(ctx context.Context, key K, prev V, hadPrev bool) error) {
 	p.mu.Lock()
-	prev, hadPrev = m[key]
-	prevUnrestored := *unrestored
-	*unrestored = filterOut(prevUnrestored, match)
+	prev, hadPrev := m[key]
+	dropUnrestored(b, &p.mu, unrestored, match)
 	m[key] = val
-	snap := p.snapshot()
-	store := p.store
 	p.mu.Unlock()
-	if store != nil {
-		if err := store.SaveRuntimeBgpRoutes(snap); err != nil {
-			p.mu.Lock()
-			*unrestored = prevUnrestored
-			if hadPrev {
-				m[key] = prev
-			} else {
-				delete(m, key)
-			}
-			p.mu.Unlock()
-			return prev, hadPrev, err
+	b.change(func() {
+		p.mu.Lock()
+		if hadPrev {
+			m[key] = prev
+		} else {
+			delete(m, key)
 		}
-	}
-	return prev, hadPrev, nil
+		p.mu.Unlock()
+	}, func(ctx context.Context) error { return rollback(ctx, key, prev, hadPrev) })
 }
 
-func persistBgpDelete[K comparable, V any](p *bgpRoutePersistence, m map[K]V, key K, unrestored *[]V, match func(V) bool) (prev V, hadPrev bool, prevUnrestored []V, err error) {
+// bgpDeletion is the record of key a withdraw removed from memory: the live
+// one (prev, if hadPrev) and the unrestored ones (removed).
+type bgpDeletion[K comparable, V any] struct {
+	p          *bgpRoutePersistence
+	m          map[K]V
+	key        K
+	unrestored *[]V
+	prev       V
+	hadPrev    bool
+	removed    []V
+	// repeat is set when an earlier entry of the request named key; this
+	// one changes nothing, withdraws nothing and reports that entry's
+	// result.
+	repeat bool
+}
+
+func (d bgpDeletion[K, V]) changed() bool { return d.hadPrev || len(d.removed) > 0 }
+
+// reinsert puts the records back after the withdraw failed; the batch saves
+// them again.
+func (d bgpDeletion[K, V]) reinsert(b *routeBatch) {
+	if !d.changed() {
+		return
+	}
+	d.p.mu.Lock()
+	if d.hadPrev {
+		d.m[d.key] = d.prev
+	}
+	*d.unrestored = append(*d.unrestored, d.removed...)
+	d.p.mu.Unlock()
+	b.reinserted()
+}
+
+// persistBgpDelete removes the record of key, and the unrestored records
+// match selects, from memory for the batch b. The caller withdraws the route
+// after the save (withdrawAfterSave). The caller holds s.opMu.
+func persistBgpDelete[K comparable, V any](b *routeBatch, p *bgpRoutePersistence, m map[K]V, key K, unrestored *[]V, match func(V) bool) bgpDeletion[K, V] {
+	d := bgpDeletion[K, V]{p: p, m: m, key: key, unrestored: unrestored}
+	if first, ok := b.claim(key); !ok {
+		b.sameAs(first, nil)
+		d.repeat = true
+		return d
+	}
 	p.mu.Lock()
-	prev, hadPrev = m[key]
-	prevUnrestored = *unrestored
-	nextUnrestored := filterOut(prevUnrestored, match)
-	if !hadPrev && len(nextUnrestored) == len(prevUnrestored) {
-		p.mu.Unlock()
-		return prev, false, prevUnrestored, nil
+	defer p.mu.Unlock()
+	d.prev, d.hadPrev = m[key]
+	d.removed = dropUnrestored(b, &p.mu, unrestored, match)
+	if !d.hadPrev {
+		return d
 	}
 	delete(m, key)
-	*unrestored = nextUnrestored
-	snap := p.snapshot()
-	store := p.store
-	p.mu.Unlock()
-	if store != nil {
-		if err := store.SaveRuntimeBgpRoutes(snap); err != nil {
-			p.mu.Lock()
-			if hadPrev {
-				m[key] = prev
-			}
-			*unrestored = prevUnrestored
-			p.mu.Unlock()
-			return prev, false, prevUnrestored, err
-		}
-	}
-	return prev, hadPrev, prevUnrestored, nil
-}
-
-func persistBgpDeleteUnrestored[V any](p *bgpRoutePersistence, unrestored *[]V, match func(V) bool) (bool, error) {
-	p.mu.Lock()
-	prevUnrestored := *unrestored
-	nextUnrestored := filterOut(prevUnrestored, match)
-	if len(nextUnrestored) == len(prevUnrestored) {
+	b.change(func() {
+		p.mu.Lock()
+		m[key] = d.prev
 		p.mu.Unlock()
-		return false, nil
-	}
-	*unrestored = nextUnrestored
-	snap := p.snapshot()
-	store := p.store
-	p.mu.Unlock()
-	if store != nil {
-		if err := store.SaveRuntimeBgpRoutes(snap); err != nil {
-			p.mu.Lock()
-			*unrestored = prevUnrestored
-			p.mu.Unlock()
-			return false, err
-		}
-	}
-	return true, nil
+	}, nil)
+	return d
 }
 
-func persistBgpReinsert[K comparable, V any](p *bgpRoutePersistence, m map[K]V, key K, prev V, hadPrev bool, unrestored *[]V, prevUnrestored []V) error {
-	p.mu.Lock()
-	if hadPrev {
-		m[key] = prev
+// withdrawAfterSave withdraws the route of d once the batch saved its
+// removal, and puts the records back when the withdraw fails.
+func withdrawAfterSave[K comparable, V any](b *routeBatch, d bgpDeletion[K, V], withdraw func(context.Context) error) {
+	if d.repeat {
+		return
 	}
-	*unrestored = prevUnrestored
-	snap := p.snapshot()
-	store := p.store
-	p.mu.Unlock()
-	if store != nil {
-		if err := store.SaveRuntimeBgpRoutes(snap); err != nil {
-			return fmt.Errorf("re-persist BGP route after rollback: %w", err)
+	b.after(func(ctx context.Context) error {
+		if err := withdraw(ctx); err != nil {
+			d.reinsert(b)
+			return err
 		}
+		return nil
+	})
+}
+
+// persistBgpDeleteUnrestored removes the unrestored records match selects
+// from memory for the batch b and reports whether there were any.
+func persistBgpDeleteUnrestored[V any](b *routeBatch, p *bgpRoutePersistence, unrestored *[]V, match func(V) bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(dropUnrestored(b, &p.mu, unrestored, match)) > 0
+}
+
+// saveRoutes saves the records of every route as memory holds them. The
+// caller holds s.opMu.
+func (s *BgpRouteServer) saveRoutes() error {
+	s.persist.mu.RLock()
+	snap := s.persist.snapshot()
+	store := s.persist.store
+	s.persist.mu.RUnlock()
+	if store == nil {
+		return nil
 	}
-	return nil
+	return store.SaveRuntimeBgpRoutes(snap)
 }
 
 func canonicalPrefix(s string) string {
@@ -789,7 +788,7 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 		RTs:                slices.Clone(rts),
 		ESI:                esi,
 		EthernetTag:        ethernetTag,
-		Prefix:             pfx.Masked().String(),
+		Prefix:             canonicalPrefix(pfx.String()), // the encoder refuses a mapped one
 		GWIPAddr:           gwIP,
 		L3SRv6SID:          sid,
 		L3EndpointBehavior: endpointBehavior,
