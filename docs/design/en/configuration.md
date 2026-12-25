@@ -288,13 +288,13 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
-| `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries |
+| `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) is refused before anything is written |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
 | `limits.max_memory_pages` | `1024` (64 MiB) | Limit on WASM linear memory, in 64 KiB pages. The maximum is 65536 (4 GiB); larger values are rejected at startup |
 | `limits.call_timeout_ms` | `2000` | Time limit for one call into the guest. When it is exceeded, the instance is recreated |
-| `limits.max_buffer_bytes` | `4194304` (4 MiB) | Maximum size of one event batch or return value |
+| `limits.max_buffer_bytes` | `4194304` (4 MiB) | Maximum size of one event batch, return value or `apply_put` chunk. The Go SDK puts chunks of up to 32 KiB, so below 32768 the daemon warns at startup and native controllers size their chunks to this limit. A WASM plugin's chunk over it is refused and logged |
 
 ```yaml
 settings:
