@@ -150,7 +150,9 @@ func (s *BgpPeerServer) PeerAdd(ctx context.Context, req *connect.Request[v1.Pee
 	}
 	pc.GracefulRestart = s.cloneGRLocked()
 	key := pc.Key()
-	if err := s.mgr.AddPeer(ctx, pc); err != nil {
+	// A cancelled request must not stop AddPeer between GoBGP's add and the
+	// record below, as for the other peer RPCs.
+	if err := s.mgr.AddPeer(context.WithoutCancel(ctx), pc); err != nil {
 		return nil, classifyPeerError(err)
 	}
 	s.runtimePeers[key] = clonePeerConfig(pc)
