@@ -26,8 +26,11 @@ Packets flow in this order:
 1. host1 sends a ping.
 2. router1 encapsulates it with Linux's native H.Encaps, using the Segment List [fc00:2::32, fc00:3::3].
 3. router2 (Vinbero XDP) tail-calls into the plugin at fc00:2::32.
-   - `plugin_counter` counts the packet and returns XDP_PASS.
-4. The kernel stack carries out the rest of the SRv6 processing.
+   - `plugin_counter` counts the packet and tail-calls vinbero's built-in End in `sid_endpoint_progs`.
+   - End advances the segment list to fc00:3::3 and forwards the packet to router3.
+4. router3 owns fc00:3::3 and the segment list has ended, so its kernel decapsulates the packet and answers the ping.
+
+The plugin does not return `XDP_PASS`: that would hand the packet to router2's kernel with fc00:2::32 still its destination, and the kernel, which does not own the SID, would not process it.
 
 ## Plugin implementation
 
@@ -46,7 +49,9 @@ VINBERO_PLUGIN(plugin_counter)
     if (counter)
         __sync_fetch_and_add(counter, 1);
 
-    return XDP_PASS;
+    // Hand the packet to the built-in End.
+    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
+    return XDP_DROP;
 }
 ```
 

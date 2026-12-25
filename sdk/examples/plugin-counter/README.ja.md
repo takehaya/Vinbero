@@ -27,8 +27,11 @@ graph LR
 1. host1 が ping を送信します。
 2. router1 が Linux の native の H.Encaps でカプセル化します。Segment List は [fc00:2::32, fc00:3::3] です。
 3. router2 (Vinbero XDP) が、fc00:2::32 で plugin に tail call します。
-   - `plugin_counter` がパケットを数えて XDP_PASS を返します。
-4. カーネルのスタックが、残りの SRv6 の処理を続けます。
+   - `plugin_counter` がパケットを数え、`sid_endpoint_progs` にある vinbero の built-in の End に tail call します。
+   - End が segment list を fc00:3::3 に進め、パケットを router3 へ転送します。
+4. router3 は fc00:3::3 を持ち、segment list も終わっているので、カーネルがパケットを decap して ping に応答します。
+
+plugin は `XDP_PASS` を返しません。返すと、パケットは fc00:2::32 を宛先にしたまま router2 のカーネルへ渡り、その SID を持たないカーネルは処理しません。
 
 ## plugin の実装
 
@@ -47,7 +50,9 @@ VINBERO_PLUGIN(plugin_counter)
     if (counter)
         __sync_fetch_and_add(counter, 1);
 
-    return XDP_PASS;
+    // Hand the packet to the built-in End.
+    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
+    return XDP_DROP;
 }
 ```
 
