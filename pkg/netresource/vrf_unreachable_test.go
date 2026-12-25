@@ -656,3 +656,29 @@ func TestDeleteVrfKeepsOperatorRouteAtUnreachableMetric(t *testing.T) {
 		}
 	}
 }
+
+// A config that declares a VRF on another table than its record, with the
+// opt-out, does not opt the record out: the config's VRF is refused when the
+// config is applied, and the record's table keeps its routes and setting.
+func TestReconcileConfigOnAnotherTableKeepsRecordSetting(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-mv", 100, false)
+
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.SetConfigUnreachableDefault(map[string]bool{"vrf-mv": true})
+	m2.SetConfigVrfDevices([]ConfigVrfDevice{{Name: "vrf-mv", TableID: 200}})
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantUnreachable(t, 100, 1)
+	if got, _ := m2.GetVrfByName("vrf-mv"); got.OptedOut() || len(got.UnreachableDefaultAdded) != 2 {
+		t.Errorf("record = %+v, want it not opted out and still owning both routes", got)
+	}
+	if _, err := m2.CreateVrf("vrf-mv", 200, nil, nil, true); err == nil {
+		t.Error("the config's VRF on table 200: want it refused")
+	}
+}

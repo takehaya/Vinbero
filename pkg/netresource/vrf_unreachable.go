@@ -588,21 +588,40 @@ func (m *ResourceManager) SetTablesClosed(closed bool) {
 // for each VRF it declares with a kernel device, by name. Reconcile applies
 // it to the state's records before it touches any table, so a setting in
 // the config takes effect on the first start after it is written, over
-// whatever the state file recorded. Call it before Reconcile.
+// whatever the state file recorded. A record on another table than the one
+// SetConfigVrfDevices gives the VRF keeps its own setting: the config's VRF
+// is refused when the config is applied, and its setting is not for that
+// table. Call it before Reconcile.
 func (m *ResourceManager) SetConfigUnreachableDefault(noUnreachableDefault map[string]bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.configNoUnreachable = noUnreachableDefault
 }
 
+// configTable returns the table the config gives the VRF name
+// (SetConfigVrfDevices).
+func (m *ResourceManager) configTable(name string) (uint32, bool) {
+	for _, d := range m.configDevices {
+		if d.Name == name {
+			return d.TableID, true
+		}
+	}
+	return 0, false
+}
+
 // decideUnreachableLocked settles the record's unreachable-default setting
-// at boot: the config's when it declares the VRF, else the recorded one,
-// else (a record from before the setting existed) the default, which adds
-// the routes. A record that now opts out releases the routes it added.
+// at boot: the config's when it declares the VRF on the record's table,
+// else the recorded one, else (a record from before the setting existed)
+// the default, which adds the routes. A record that now opts out releases the routes it added.
 // Callers hold m.mu.
 func (m *ResourceManager) decideUnreachableLocked(idx int) error {
 	v := &m.state.VRFs[idx]
 	no, declared := m.configNoUnreachable[v.Name]
+	if table, ok := m.configTable(v.Name); declared && ok && table != v.TableID {
+		m.logger.Warn("the config declares the VRF on another table than its record; the config's no_unreachable_default is not applied to the record",
+			zap.String("vrf", v.Name), zap.Uint32("table_id", v.TableID), zap.Uint32("config_table_id", table))
+		declared = false
+	}
 	switch {
 	case declared:
 	case v.NoUnreachableDefault != nil:
