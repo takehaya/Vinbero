@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/vinbero"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
@@ -232,17 +233,20 @@ func setDFError(esiStr string, err error) error {
 }
 
 func protoToEsiCfg(e *v1.EthernetSegment) (bpf.EsiConfig, error) {
-	localPE, err := bpf.ParseIPv6(e.LocalPeSrcAddr)
-	if err != nil {
+	var localPE [bpf.IPv6AddrLen]byte
+	var err error
+	if e.LocalAttached {
+		if localPE, err = electingAddr("local_pe_src_addr", e.LocalPeSrcAddr); err != nil {
+			return bpf.EsiConfig{}, fmt.Errorf("%w (needed for DF judgement when local_attached=true)", err)
+		}
+	} else if localPE, err = bpf.ParseIPv6(e.LocalPeSrcAddr); err != nil {
 		return bpf.EsiConfig{}, fmt.Errorf("local_pe_src_addr: %w", err)
 	}
-	dfPE, err := bpf.ParseIPv6(e.DfPeSrcAddr)
-	if err != nil {
-		return bpf.EsiConfig{}, fmt.Errorf("df_pe_src_addr: %w", err)
-	}
-	var zero [bpf.IPv6AddrLen]byte
-	if e.LocalAttached && localPE == zero {
-		return bpf.EsiConfig{}, errors.New("local_pe_src_addr required when local_attached=true (needed for DF judgement)")
+	var dfPE [bpf.IPv6AddrLen]byte
+	if e.DfPeSrcAddr != "" {
+		if dfPE, err = electingAddr("df_pe_src_addr", e.DfPeSrcAddr); err != nil {
+			return bpf.EsiConfig{}, err
+		}
 	}
 	return bpf.EsiConfig{
 		LocalAttached:  e.LocalAttached,
@@ -250,6 +254,28 @@ func protoToEsiCfg(e *v1.EthernetSegment) (bpf.EsiConfig, error) {
 		LocalPeSrcAddr: localPE,
 		DfPeSrcAddr:    dfPE,
 	}, nil
+}
+
+// electingAddr parses a PE address that DF election orders or compares:
+// local_pe_src_addr of an attached segment, or a DF the operator gives. It
+// must be an address a remote PE can name in its RT4, as
+// bgp.ValidateIPv6NextHop requires. For any other local address EVPN
+// auto-advertise sends no RT4, so the other PEs of the segment leave this PE
+// out and more than one PE can be the DF (election itself skips an
+// IPv4-mapped one and writes no DF at all). A DF that is no PE's address
+// makes every PE of the segment a non-DF. "" and :: are refused too: a zero
+// DF in esi_map means none, and every PE then forwards BUM to the segment
+// (es df-clear is the way to clear it). Only the RPCs check this; a segment
+// restored from the state file is loaded as it was saved.
+func electingAddr(field, addr string) ([bpf.IPv6AddrLen]byte, error) {
+	if _, err := bgp.ValidateIPv6NextHop(addr); err != nil {
+		return [bpf.IPv6AddrLen]byte{}, fmt.Errorf("%s %w", field, err)
+	}
+	a, err := bpf.ParseIPv6(addr) // refuses a zone, which the wire does not carry
+	if err != nil {
+		return a, fmt.Errorf("%s: %w", field, err)
+	}
+	return a, nil
 }
 
 func (s *EthernetSegmentServer) entryToProto(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) *v1.EthernetSegment {
@@ -436,9 +462,9 @@ func (s *EthernetSegmentServer) EsSetDf(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	df, err := bpf.ParseIPv6(req.Msg.DfPeSrcAddr)
+	df, err := electingAddr("df_pe_src_addr", req.Msg.DfPeSrcAddr)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("df_pe_src_addr: %w", err))
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	entry, err := s.setDF(esi, df)
 	if err != nil {
