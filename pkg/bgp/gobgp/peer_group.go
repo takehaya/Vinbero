@@ -115,7 +115,11 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 
 	s.dynMu.Lock()
 	s.peerGroups[norm.Name] = norm.Clone()
+	retryPending := s.retryPendingGroupMembersNowLocked(norm.Name)
 	s.dynMu.Unlock()
+	if retryPending {
+		s.wakePendingUnnumbered()
+	}
 
 	if exists {
 		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, plan); err != nil {

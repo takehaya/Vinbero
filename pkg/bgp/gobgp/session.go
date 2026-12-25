@@ -96,6 +96,7 @@ type Session struct {
 	staticPeers          map[string]struct{}
 	unnumberedAddrs      map[string]string
 	pendingUnnumbered    map[string]bgp.PeerConfig
+	pendingRetries       map[string]pendingRetry
 	peerGroupMembers     map[string]bgp.PeerConfig
 	admittedDynamic      map[dynamicRangeKey]map[string]struct{}
 	pendingDynamicPolicy map[string]struct{}
@@ -143,6 +144,7 @@ func NewSession(logger *zap.Logger) *Session {
 		staticPeers:          make(map[string]struct{}),
 		unnumberedAddrs:      make(map[string]string),
 		pendingUnnumbered:    make(map[string]bgp.PeerConfig),
+		pendingRetries:       make(map[string]pendingRetry),
 		peerGroupMembers:     make(map[string]bgp.PeerConfig),
 		admittedDynamic:      make(map[dynamicRangeKey]map[string]struct{}),
 		pendingDynamicPolicy: make(map[string]struct{}),
@@ -300,6 +302,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.staticPeers)
 	clear(s.unnumberedAddrs)
 	clear(s.pendingUnnumbered)
+	clear(s.pendingRetries)
 	clear(s.peerGroupMembers)
 	clear(s.admittedDynamic)
 	clear(s.pendingDynamicPolicy)
@@ -582,7 +585,7 @@ func (s *Session) hasUnnumberedPeer(iface string) bool {
 
 func (s *Session) queuePendingUnnumbered(iface string, p bgp.PeerConfig, cause error) {
 	s.dynMu.Lock()
-	s.pendingUnnumbered[iface] = clonePeerConfig(p)
+	s.setPendingUnnumberedLocked(iface, p, cause)
 	s.dynMu.Unlock()
 	s.setPeerDescription(iface, p.Description)
 	s.wakePendingUnnumbered()
@@ -716,6 +719,7 @@ func (s *Session) updatePendingUnnumbered(key string, p bgp.PeerConfig, pgPtr *b
 	}
 	s.dynMu.Lock()
 	s.pendingUnnumbered[key] = clonePeerConfig(p)
+	s.retryPendingNowLocked(key)
 	s.dynMu.Unlock()
 	s.setPeerDescription(key, p.Description)
 	s.wakePendingUnnumbered()
@@ -785,6 +789,14 @@ func (s *Session) ResetPeer(ctx context.Context, neighbor string, dir bgp.ResetD
 	if found == nil || resolved == "" {
 		if _, pending := s.getPendingUnnumbered(neighbor); pending {
 			if dir == bgp.ResetHard {
+				// adminMu waits out a worker try in progress, which
+				// would otherwise record its failure after this and
+				// push the next try back again.
+				s.adminMu.Lock()
+				s.dynMu.Lock()
+				s.retryPendingNowLocked(strings.TrimSpace(neighbor))
+				s.dynMu.Unlock()
+				s.adminMu.Unlock()
 				s.wakePendingUnnumbered()
 			}
 			return nil
@@ -963,6 +975,7 @@ func (s *Session) deletePendingUnnumbered(key string) bool {
 	_, ok := s.pendingUnnumbered[raw]
 	if ok {
 		delete(s.pendingUnnumbered, raw)
+		delete(s.pendingRetries, raw)
 		delete(s.peerGroupMembers, raw)
 	}
 	s.dynMu.Unlock()

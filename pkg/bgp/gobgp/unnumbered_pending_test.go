@@ -1,14 +1,21 @@
 package gobgp
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/auth"
 )
 
 // ambiguousNeighborLink builds a netns whose veth has a link-local address
@@ -80,8 +87,8 @@ func TestBootUnnumberedPeerWithTwoLinkLocalNeighborsIsPending(t *testing.T) {
 
 	sp.mustCall(t, liveHelperCmd{Op: "add_boot_peer", Peer: peer})
 	st := sp.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: iface}).PeerStatus
-	if st == nil || st.NeighborInterface != iface || st.Neighbor != "" {
-		t.Fatalf("boot peer status = %+v, want pending on %s", st, iface)
+	if st == nil || st.NeighborInterface != iface || st.Neighbor != "" || !strings.Contains(st.PendingReason, "found 2 link-local neighbors") {
+		t.Fatalf("boot peer status = %+v, want pending on %s with the two-neighbor reason", st, iface)
 	}
 	sp.mustCall(t, liveHelperCmd{Op: "start_listening"})
 
@@ -95,4 +102,126 @@ func TestBootUnnumberedPeerWithTwoLinkLocalNeighborsIsPending(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("pending peer on %s was not added to fe80::a once fe80::b was gone", iface)
+}
+
+// A pending unnumbered peer whose tries fail with an error that stays (here
+// an MD5 secret file that is gone) is logged once per reason, tried again
+// after a wait that grows, and shows the reason in its status. A hard reset
+// tries it again at once.
+func TestPendingUnnumberedPeerLogsEachReasonOnceAndBacksOff(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	s := NewSession(zap.New(core))
+	s.unnumberedRetryInterval = 20 * time.Millisecond
+	ctx := context.Background()
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.1", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Stop(context.Background()) })
+
+	secret := filepath.Join(t.TempDir(), "md5.key")
+	if err := os.WriteFile(secret, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// lo is up and has no IPv6 link-local neighbor, so the peer is queued
+	// as pending.
+	peer := bgp.PeerConfig{
+		NeighborInterface: "lo", PeerASN: 65001,
+		Auth: auth.PeerAuth{Mode: auth.AuthModeMD5, MD5PasswordRef: auth.AuthRef("file:" + secret)},
+	}
+	if err := s.AddPeer(ctx, peer); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	st, err := s.GetPeer(ctx, "lo")
+	if err != nil || !strings.Contains(st.PendingReason, noLinkLocalNeighMsg) {
+		t.Fatalf("pending status = %+v, %v; want the reason %q", st, err, noLinkLocalNeighMsg)
+	}
+
+	if err := os.Remove(secret); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+
+	var secretLogs int
+	for _, e := range logs.All() {
+		if e.ContextMap()["neighbor_interface"] == "lo" && strings.Contains(fmt.Sprint(e.ContextMap()["error"]), secret) {
+			secretLogs++
+		}
+	}
+	if secretLogs != 1 {
+		t.Fatalf("logged the gone secret %d times, want once: %v", secretLogs, logs.All())
+	}
+	s.dynMu.Lock()
+	r := s.pendingRetries["lo"]
+	s.dynMu.Unlock()
+	// Without a growing wait the worker tries every 20 ms plus 25 ms of
+	// settle time, some 30 times in 1.5 s; doubling from 40 ms it tries
+	// about 6 times.
+	if r.failures == 0 || r.failures > 9 {
+		t.Fatalf("retry state after 1.5 s = %+v, want a few failures", r)
+	}
+	st, err = s.GetPeer(ctx, "lo")
+	if err != nil || !strings.Contains(st.PendingReason, secret) {
+		t.Fatalf("pending status = %+v, %v; want the reason to name %s", st, err, secret)
+	}
+
+	if err := os.WriteFile(secret, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Push the next try far out, so that only the reset can bring it.
+	s.dynMu.Lock()
+	r = s.pendingRetries["lo"]
+	r.next = time.Now().Add(time.Hour)
+	s.pendingRetries["lo"] = r
+	s.dynMu.Unlock()
+	if err := s.ResetPeer(ctx, "lo", bgp.ResetHard, ""); err != nil {
+		t.Fatalf("ResetPeer: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		st, err = s.GetPeer(ctx, "lo")
+		if err == nil && strings.Contains(st.PendingReason, noLinkLocalNeighMsg) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending status after the secret is back and a reset = %+v, %v; want the reason %q", st, err, noLinkLocalNeighMsg)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A change of a peer group tries its pending members again at the next
+// tick, as a change of the peer itself does, instead of after their wait.
+func TestPeerGroupChangeRetriesPendingMembersNow(t *testing.T) {
+	s := NewSession(zap.NewNop())
+	s.unnumberedRetryInterval = time.Hour
+	ctx := context.Background()
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: "10.255.0.1", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Stop(context.Background()) })
+	group := bgp.PeerGroupConfig{Name: "pg-retry", PeerASN: 65001, Description: "v1"}
+	if err := s.PutPeerGroup(ctx, group); err != nil {
+		t.Fatalf("PutPeerGroup: %v", err)
+	}
+	// lo has no IPv6 link-local neighbor: the member is queued as pending.
+	if err := s.AddPeer(ctx, bgp.PeerConfig{NeighborInterface: "lo", PeerGroup: "pg-retry"}); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	// Let the worker's first try, woken by AddPeer, finish; with an
+	// interval of an hour it then waits.
+	time.Sleep(200 * time.Millisecond)
+	s.dynMu.Lock()
+	s.pendingRetries["lo"] = pendingRetry{reason: "held", failures: 5, next: time.Now().Add(time.Hour)}
+	s.dynMu.Unlock()
+
+	group.Description = "v2"
+	if err := s.PutPeerGroup(ctx, group); err != nil {
+		t.Fatalf("PutPeerGroup v2: %v", err)
+	}
+	s.dynMu.Lock()
+	r := s.pendingRetries["lo"]
+	s.dynMu.Unlock()
+	if r.failures != 0 || !r.next.IsZero() {
+		t.Fatalf("retry state after the group change = %+v, want the next try at the next tick", r)
+	}
 }

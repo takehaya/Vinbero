@@ -360,6 +360,8 @@ A peer whose neighbor cannot be determined does not stop the start: it waits as 
 - the interface is missing or down, or has no link-local address or neighbour entry yet;
 - the interface has two or more link-local neighbour entries that are not FAILED. This happens when the peer is replaced while vinberod is stopped and the old entry stays STALE, or when the peer uses two link-local addresses. `ip -6 neigh flush dev <interface>` removes the old entry.
 
+A pending peer appears below the table of `vinbero bgp peer get` and `list` as a line `pending <interface>: <reason>` (`BgpPeerStatus.pending_reason` over Connect RPC). The log gets a warning when the peer becomes pending and when the reason of an error that stays changes, and at no other time. While the link is not ready, the peer is tried every 0.5 seconds. For an error that stays (two or more neighbour entries, an MD5 secret that cannot be read, a TCP-AO keychain or send_id that GoBGP does not have), each try doubles the wait, up to 30 seconds. A change of the settings of the peer or its peer group, and `vinbero bgp peer reset --neighbor <interface>` (a hard reset) try it again at once. When the cause is fixed outside the peer (the old neighbour entry flushed, the secret readable again), this reset tries it again without waiting.
+
 Once vinberod is running, `vinbero bgp peer add` (PeerAdd) refuses a peer whose interface has two or more link-local neighbour entries, and the peer is not added. A configuration that is wrong without looking at the neighbour table (an MD5 secret that cannot be read, a peer group that does not exist) still stops the start, as before.
 
 ### `bgp.vrf_bindings[]`
