@@ -1610,11 +1610,10 @@ A binding's `MaxPrefixes` counts plugin advertisements and auto-advertise advert
 separately. The exporter's route count lives in `pkg/bgp/export` and is not visible from here,
 so a VRF where both run can hold up to each limit.
 
-EVPN, MUP and SR Policy advertises have no producer name. SR Policy and MUP have only one writer
-each, so there is nothing to separate, but EVPN has two, the auto-advertise exporter and operator
-RPCs, which are currently the same anonymous producer. Moreover, an EVPN withdraw deletes the path
-without looking at the producer, so adding a name is not enough; the withdraw side has to be
-rebuilt. This is left as a separate change.
+MUP and SR Policy advertises have no producer name. Their writers are two RPC services each, and
+those refuse each other's routes themselves. EVPN has two writers in the session, the
+auto-advertise exporters and operator RPCs, and both write their EVPN routes through views with
+their producer names, so neither replaces or withdraws the other's route.
 
 The conformance harness checks only the part of scope that can be decided without a daemon.
 Whether a prefix is inside a locator and whether a VRF has a binding depend on daemon state, so
