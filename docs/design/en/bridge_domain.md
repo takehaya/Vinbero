@@ -105,7 +105,7 @@ After the SRv6 packet is decapsulated, the destination is looked up in the FDB o
 This adds a remote PE to BD 100. When BUM traffic occurs, a copy is sent to every PE registered here.
 
 - `bd_id` is 1-65535. BD 0 is for circuits that use no BD and does not look up peers, so it is rejected.
-- `segments` is one or more IPv6 addresses. BUM copies are encapsulated with these segments. `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes.
+- `segments` is one or more IPv6 addresses. BUM copies are encapsulated with these segments. The first entry of `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes; a later entry of `segments` may be a packed REPLACE-C-SID container (RFC 9800) and only has to be IPv6.
 - `mode` is H.Encaps.L2 (the default), H.Encaps.L2.Red, or a headend_l2 plugin slot (16-31). With a slot, unicast to this peer goes through the plugin. There is no check that a plugin is registered in the slot, so until one is, unicast to this peer is discarded. BUM copies are encapsulated with H.Encaps.L2.
 
 The `oif` of a static entry created with `FdbCreate` must be the ifindex of an interface on this host. Static entries are not replaced by learning, so if you write an ifindex that does not exist, frames to that MAC received by End.DT2 are redirected to that ifindex and discarded until the entry is deleted. Unicast frames that come in from a local port are discarded in the same way in an xdp-mode BD that has a devmap. In a tc-mode BD, and in a BD without a devmap, they are passed to the bridge and follow the bridge's forwarding from there. A static entry in BD 0 can be created, because End.DT2 with `bd_id` 0 looks it up.
