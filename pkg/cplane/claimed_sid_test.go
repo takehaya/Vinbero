@@ -771,9 +771,11 @@ func TestUpgradeBuildFailureDoesNotAdvertiseNewClaim(t *testing.T) {
 		t.Fatal("initial 0x8001 SID not resolved")
 	}
 
-	// Upgrade with broken WASM bytes claiming 0x8002 instead of 0x8001.
+	// Upgrade claiming 0x8002 instead of 0x8001 whose build fails after
+	// the claims are taken: the module compiles, before them, and its
+	// configure refuses the config.
 	badUpgrade := Registration{
-		Name: "custom-behavior", Module: []byte("not valid wasm"), Config: []byte(cfgJSON),
+		Name: "custom-behavior", Module: examplePlugin(t), Config: []byte(`{"schema_version":`),
 		Behaviors: []uint16{0x8002}, Capabilities: caps, Scope: scope,
 	}
 	if err := m.Register(ctx, badUpgrade); err == nil {
