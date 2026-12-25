@@ -214,13 +214,13 @@ func TestTCBumProgramLoaded(t *testing.T) {
 //   - XDP writes correct BUM metadata marker+vlan_id (TestXDPBumMetaWrite)
 
 // runTCEncapCopy runs the tc path's encapsulation of one BUM copy (the
-// clone tc_dispatch_bum_clones sends back to the AC with the peer in cb[])
-// and returns the output packet. The test run returns the packet as the
+// clone tc_dispatch_bum_clones sends back to the AC, lo here, without a copy
+// device, with the peer in cb[]) and returns the output packet. The test run returns the packet as the
 // program left it, so the outer headers are there whether the outer lookup
 // redirects the copy or drops it.
 func (h *tcTestHelper) runTCEncapCopy(pkt []byte, bdID, index uint16, vlanID uint32) []byte {
 	h.t.Helper()
-	ctx := skBuffCtx{Ifindex: 1, Cb: [5]uint32{vnbuMarker, uint32(bdID), uint32(index), vlanID}}
+	ctx := skBuffCtx{Ifindex: 1, Cb: [5]uint32{tcCopyMarker, uint32(bdID), uint32(index), vlanID, 1}}
 	opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1600), Context: ctx, ContextOut: &skBuffCtx{}, Repeat: 1}
 	if _, err := h.objs.VinberoTcIngress.Run(&opts); err != nil {
 		h.t.Fatalf("tc test run: %v", err)

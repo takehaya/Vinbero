@@ -126,17 +126,19 @@ func (e *bumOuterEnv) xdpCopy(t *testing.T) (uint32, net.HardwareAddr) {
 // tcCopyGateway runs the tc path's encapsulation of the frame's copy to
 // the BD's peer (the clone tc_dispatch_bum_clones makes) and returns the MAC
 // it was sent to, or nil when the copy was dropped. It runs the copy as
-// tc_dispatch_bum_clones makes it, on another device (the copy device's
-// place) with the source AC in cb[4], and as an earlier program made it, on
-// the AC with garbage in cb[4]; both must take the same path.
+// tc_dispatch_bum_clones makes it, on the copy device (another device here)
+// with the source AC in cb[4], and as it makes it without a copy device,
+// back on the AC; both must take the same path.
 func (e *bumOuterEnv) tcCopyGateway(t *testing.T) net.HardwareAddr {
 	t.Helper()
+	must(t, "name the copy device", e.h.mapOps.SetTCBumCopyDevice(e.up))
 	got := e.tcCopyGatewayCtx(t, skBuffCtx{Ifindex: e.up,
 		Cb: [5]uint32{tcCopyMarker, uint32(bumTestBD), 0, bumOuterBDVlan, e.tenant}})
-	earlier := e.tcCopyGatewayCtx(t, skBuffCtx{Ifindex: e.tenant,
-		Cb: [5]uint32{vnbuMarker, uint32(bumTestBD), 0, bumOuterBDVlan, 0xdd}})
-	if !bytes.Equal(got, earlier) {
-		t.Errorf("tc BUM copy through the copy device sent to %s, an earlier program's copy on the AC to %s", got, earlier)
+	must(t, "unname the copy device", e.h.mapOps.SetTCBumCopyDevice(0))
+	onAC := e.tcCopyGatewayCtx(t, skBuffCtx{Ifindex: e.tenant,
+		Cb: [5]uint32{tcCopyMarker, uint32(bumTestBD), 0, bumOuterBDVlan, e.tenant}})
+	if !bytes.Equal(got, onAC) {
+		t.Errorf("tc BUM copy through the copy device sent to %s, the copy back on the AC to %s", got, onAC)
 	}
 	return got
 }
@@ -315,5 +317,68 @@ func TestBumProbeAsksEachVRFOfADevice(t *testing.T) {
 	want := []UplinkQuery{{AC: 1, VrfID: 1, Src: src, Dst: segs[0]}, {AC: 1, VrfID: 0, Src: src, Dst: segs[0]}}
 	if !slices.Equal(queries, want) {
 		t.Errorf("queries = %+v, want one per VRF: %+v", queries, want)
+	}
+}
+
+// tc takes a BUM copy request from skb->cb only on a device the copies are
+// cloned into: the copy device, or the source AC that cb[4] names (without
+// a copy device, or one named while the copy was on its way). Elsewhere the
+// bytes are a qdisc's, GRO's or a veth peer's, and the frame goes on as it
+// is. A request on that device whose slot does
+// not fit in the 16-bit key is dropped, not cut to another slot. The copy
+// leaves without the request, so a veth peer's tc does not take it again.
+func TestTCBumCopyRequestOnlyOnTheCopyDevice(t *testing.T) {
+	e := newBumOuterEnv(t)
+	e.setVrf(t, 1)
+	req := func(ifindex, slot, src uint32) skBuffCtx {
+		return skBuffCtx{Ifindex: ifindex, Cb: [5]uint32{tcCopyMarker, uint32(bumTestBD), slot, bumOuterBDVlan, src}}
+	}
+	run := func(ctx skBuffCtx) (uint32, []byte, skBuffCtx) {
+		t.Helper()
+		pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1"), net.ParseIP("10.97.0.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		overrideDstMAC(pkt, bcast)
+		var out skBuffCtx
+		opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1600), Context: ctx, ContextOut: &out, Repeat: 1}
+		ret, err := e.h.objs.VinberoTcIngress.Run(&opts)
+		if err != nil {
+			t.Fatalf("tc test run: %v", err)
+		}
+		return ret, opts.DataOut[:len(pkt)], out
+	}
+	frame, _ := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1"), net.ParseIP("10.97.0.1"))
+	overrideDstMAC(frame, bcast)
+
+	for _, c := range []struct {
+		name    string
+		copyDev uint32
+		ctx     skBuffCtx
+	}{
+		{"on a port that is neither the copy device nor the source AC", e.up, req(e.tenant, 0, e.up)},
+		{"on a port that is not the source AC, without a copy device", 0, req(e.up, 0, e.tenant)},
+	} {
+		must(t, "name the copy device", e.h.mapOps.SetTCBumCopyDevice(c.copyDev))
+		ret, out, _ := run(c.ctx)
+		if ret != uint32(TC_ACT_OK) || !bytes.Equal(out, frame) {
+			t.Errorf("%s: tc returned %d with the frame changed %v; want TC_ACT_OK and the frame as it is",
+				c.name, ret, !bytes.Equal(out, frame))
+		}
+	}
+
+	must(t, "name the copy device", e.h.mapOps.SetTCBumCopyDevice(e.up))
+	if ret, _, _ := run(req(e.tenant, 0, e.tenant)); ret != tcActRedirect {
+		t.Errorf("copy back on its source AC while a copy device is named: tc returned %d, want TC_ACT_REDIRECT", ret)
+	}
+	if ret, _, _ := run(req(e.up, 1<<16, e.tenant)); ret != uint32(TC_ACT_SHOT) {
+		t.Errorf("slot 1<<16: tc returned %d, want TC_ACT_SHOT (slot 0 is the BD's peer)", ret)
+	}
+	ret, _, out := run(req(e.up, 0, e.tenant))
+	if ret != tcActRedirect {
+		t.Fatalf("copy on the copy device: tc returned %d, want TC_ACT_REDIRECT", ret)
+	}
+	if out.Cb[0] != 0 {
+		t.Errorf("the copy left with cb[0] %#x, want 0", out.Cb[0])
 	}
 }

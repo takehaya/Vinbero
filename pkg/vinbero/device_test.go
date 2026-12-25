@@ -45,6 +45,8 @@ type fakeLinkOps struct {
 	// program on; replaceErr fails it.
 	replaced   []string
 	replaceErr error
+	// onReplace, when set, runs at every replace, failed ones included.
+	onReplace func(name string)
 	// calls lists every attach ("attach xdp:<ifindex>") and replace
 	// ("replace tc:<ifindex>") in order.
 	calls []string
@@ -114,6 +116,9 @@ func (f *fakeLinkOps) attachTC(ifindex int) (link.Link, error) {
 }
 
 func (f *fakeLinkOps) replace(l link.Link, kind string) error {
+	if f.onReplace != nil {
+		f.onReplace(l.(*fakeLink).name)
+	}
 	if f.replaceErr != nil {
 		return f.replaceErr
 	}

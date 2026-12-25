@@ -9,7 +9,7 @@ Bridge Domain（BD）の BUM（broadcast、未知 unicast、multicast）フレ�
 
 `tc` は、下の copy device を除いて、これまでと同じ動作です。`xdp` を設定しない限り、xdp モードの命令列も動きません（`bum_xdp_enabled` 定数が 0 のとき、xdp モードの分岐は verifier が取り除きます）。
 
-tc モードは、BUM フレームのリモートへのコピーを vinberod が作る copy device (`vinbero-bum`) の ingress に clone し、そこで encap して uplink へ送ります。copy device には XDP の program が無いので、コピーが XDP の program をもう一度通ることはありません。仕組みと、copy device を作れないときの動作は [fdb_vrf.md](fdb_vrf.md#bum転送) を参照してください。
+tc モードは、BUM フレームのリモートへのコピーを vinberod が作る copy device (`vinbero-bum`) の ingress に clone し、そこで encap して uplink へ送ります。copy device には XDP の program が無いので、コピーが XDP の program をもう一度通ることはありません。tc はコピーの要求を、copy device の上か、要求が名指す送信元の AC (copy device が無いときのコピーの行き先) の上でだけ `skb->cb` から読み、コピーを送る前に消します。そのため、veth で直接つないだ 2 つの node は、generic XDP でも、相手のコピーを要求として受け取りません。仕組みと、copy device を作れないときの動作は [fdb_vrf.md](fdb_vrf.md#bum転送) を参照してください。
 
 ## flood slot と BD の node 数
 

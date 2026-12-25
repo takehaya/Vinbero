@@ -118,13 +118,19 @@ SEC("tc")
 int vinbero_tc_ingress(struct __sk_buff *skb)
 {
     // Mode 2: Encap — a clone Mode 1 made, on the copy device or back on
-    // its source AC, with its request in cb[] (l2vpn/tc_bum.h)
+    // its source AC, with its request in cb[] (l2vpn/tc_bum.h). A request
+    // for a BD or slot that cannot be is dropped: the key fields are 16
+    // bits wide, and a cut value would name another peer.
     if (tc_cb_is_copy(skb)) {
-        struct bd_peer_key pk = { .bd_id = (__u16)skb->cb[1], .index = (__u16)skb->cb[2] };
+        __u32 bd_id = skb->cb[1];
+        __u32 index = skb->cb[2];
+        if (bd_id == 0 || bd_id > 0xffff || index >= MAX_BUM_NEXTHOPS)
+            return TC_ACT_SHOT;
+        struct bd_peer_key pk = { .bd_id = (__u16)bd_id, .index = (__u16)index };
         struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
         if (pe && pe->mode == SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
-            return tc_do_single_pe_encap_red(skb, skb->cb[1], skb->cb[2]);
-        return tc_do_single_pe_encap(skb, skb->cb[1], skb->cb[2]);
+            return tc_do_single_pe_encap_red(skb, bd_id, index);
+        return tc_do_single_pe_encap(skb, bd_id, index);
     }
 
     // A packet whose next hop has no neighbour entry, after a decap into a

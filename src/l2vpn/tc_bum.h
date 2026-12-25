@@ -54,17 +54,27 @@ struct {
 
 // A tc BUM copy carries its request in skb->cb[]: the magic (cb[0]), the BD
 // (cb[1]), the flood slot (cb[2]), the circuit's VLAN as XDP read it (cb[3])
-// and the source AC (cb[4]). TC_CB_COPY_MAGIC marks this layout.
-// TC_CB_ENCAP_MAGIC (BUM_META_MARKER) is the layout before the copy device:
-// the copy is on its source AC, and cb[4] is not the request's, but
-// whatever the stack left there. A program of that layout runs until a
-// graceful restart replaces it, so its copies are still taken.
-#define TC_CB_COPY_MAGIC  0x564E4243 // "VNBC"
-#define TC_CB_ENCAP_MAGIC BUM_META_MARKER
+// and the source AC (cb[4]).
+#define TC_CB_COPY_MAGIC 0x564E4243 // "VNBC"
 
+// Whether skb is a copy tc_dispatch_bum_clones made: it carries the magic
+// and is on a device the copies are cloned into, the copy device or the
+// source AC that cb[4] names (without a copy device, or one named while the
+// copy was on its way). On any other device skb->cb is not this program's
+// request: a qdisc or GRO of this node, or the stack of a veth peer, leaves
+// its own bytes there, and a copy sent on from a node, this one or another,
+// carries no magic (the encapsulation clears it before the redirect). A
+// copy in flight on the copy device while it is unnamed is not taken, and
+// the device, whose peer is down, sends it nowhere.
 static __always_inline bool tc_cb_is_copy(const struct __sk_buff *skb)
 {
-    return skb->cb[0] == TC_CB_COPY_MAGIC || skb->cb[0] == TC_CB_ENCAP_MAGIC;
+    if (skb->cb[0] != TC_CB_COPY_MAGIC)
+        return false;
+    if (skb->ifindex == skb->cb[4])
+        return true;
+    __u32 key = 0;
+    __u32 *dev = bpf_map_lookup_elem(&tc_bum_copy_dev_map, &key);
+    return dev && *dev && skb->ifindex == *dev;
 }
 
 // A tc BUM copy takes at most this many VLAN tags out of skb->vlan_tci into
@@ -260,15 +270,8 @@ static __noinline int tc_do_single_pe_encap_impl(
 {
     __u16 vlan_id = (__u16)skb->cb[3];
     // The copy is on the copy device (tc_bum_copy_dev_map) or back on its
-    // source AC, which cb[4] names. A copy an earlier program made
-    // (TC_CB_ENCAP_MAGIC) is on its source AC.
-    // Both fields are loaded before the choice: a choice between the two
-    // ctx offsets followed by one load is refused by the verifier.
-    __u32 src_if = skb->ifindex;
-    __u32 cb_if = skb->cb[4];
-    asm volatile("" : "+r"(cb_if));
-    if (skb->cb[0] == TC_CB_COPY_MAGIC)
-        src_if = cb_if;
+    // source AC; cb[4] names the AC either way.
+    __u32 src_if = skb->cb[4];
     // The source AC's ingress VRF, resolved as the front door did for the
     // frame: the AC with the frame's VLAN.
     __u32 vrf_id;
@@ -335,6 +338,9 @@ static __noinline int tc_do_single_pe_encap_impl(
     if (tc_restore_vlan_tags(skb, new_headers_len, &tags) != 0)
         return TC_ACT_SHOT;
 
+    // The copy leaves without the request: through a veth, skb->cb reaches
+    // the peer's tc program as it is.
+    skb->cb[0] = 0;
     return bpf_redirect(ifindex, 0);
 }
 
