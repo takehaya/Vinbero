@@ -34,7 +34,7 @@ func (m *ResourceManager) keepIPv6Addrs(port netlink.Link, change func() error) 
 func (m *ResourceManager) keepIPv6AddrsOf(ports []netlink.Link, change func() error) error {
 	keep := make([][]netlink.Addr, len(ports))
 	for i, port := range ports {
-		before, err := netlink.AddrList(port, netlink.FAMILY_V6)
+		before, err := addrListRetried(port, netlink.FAMILY_V6)
 		if err != nil {
 			m.logger.Warn("cannot read the IPv6 addresses of a port before its master changes; they are not kept if the change removes them",
 				zap.String("port", port.Attrs().Name), zap.Error(err))
@@ -71,7 +71,7 @@ func configuredIPv6Addrs(list []netlink.Addr) []netlink.Addr {
 // addBackIPv6Addrs adds the addresses of keep that port does not have.
 func (m *ResourceManager) addBackIPv6Addrs(port netlink.Link, keep []netlink.Addr) {
 	name := port.Attrs().Name
-	now, err := netlink.AddrList(port, netlink.FAMILY_V6)
+	now, err := addrListRetried(port, netlink.FAMILY_V6)
 	if err != nil {
 		m.logger.Warn("cannot read the IPv6 addresses of a port after its master changed; adding back all it had",
 			zap.String("port", name), zap.Error(err))
@@ -93,4 +93,17 @@ func (m *ResourceManager) addBackIPv6Addrs(port netlink.Link, keep []netlink.Add
 		m.logger.Info("Added back an IPv6 address a port lost when its master changed",
 			zap.String("port", name), zap.String("address", a.IPNet.String()))
 	}
+}
+
+// addrListRetried lists the addresses of link, tried again while the kernel
+// interrupts the dump (an address changed while it ran).
+func addrListRetried(link netlink.Link, family int) ([]netlink.Addr, error) {
+	var err error
+	for range dumpAttempts {
+		var list []netlink.Addr
+		if list, err = netlink.AddrList(link, family); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			return list, err
+		}
+	}
+	return nil, err
 }

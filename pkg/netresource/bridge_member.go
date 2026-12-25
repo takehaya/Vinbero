@@ -34,12 +34,19 @@ func (m *ResourceManager) enslave(port, master netlink.Link, move bool) error {
 		return fmt.Errorf("%w: interface %s is enslaved to another device (ifindex %d); release it first",
 			ErrEnslavedElsewhere, port.Attrs().Name, cur)
 	}
-	return m.keepIPv6Addrs(port, func() error {
+	set := func() error {
 		if err := netlink.LinkSetMaster(port, master); err != nil {
 			return fmt.Errorf("enslave %s to %s: %w", port.Attrs().Name, master.Attrs().Name, err)
 		}
 		return nil
-	})
+	}
+	// Only a VRF device cycles its ports. A port that has no master and goes
+	// into a bridge (a pod's veth) keeps its addresses: no address dump for
+	// it.
+	if _, toVrf := master.(*netlink.Vrf); !toVrf && port.Attrs().MasterIndex == 0 {
+		return set()
+	}
+	return m.keepIPv6Addrs(port, set)
 }
 
 // AddBridgeMember enslaves one more port to a managed bridge and records it

@@ -397,7 +397,7 @@ func replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, had map[strin
 
 // linkAddrSet returns the addresses of link, as prefixes, of both families.
 func linkAddrSet(link netlink.Link) (map[string]bool, error) {
-	list, err := netlink.AddrList(link, netlink.FAMILY_ALL)
+	list, err := addrListRetried(link, netlink.FAMILY_ALL)
 	if err != nil {
 		return nil, err
 	}
