@@ -80,7 +80,7 @@ func mustBootLocators(t *testing.T, path string, b locatorBoot) *locatorNode {
 
 func classicLocator(name, prefix string) *v1.Locator {
 	return &v1.Locator{Name: name, Prefix: prefix, BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
-		Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff}
+		Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC, FunctionAutoStart: proto.Uint32(1), FunctionAutoEnd: proto.Uint32(0xffff)}
 }
 
 // create returns the per-locator error, "" on success.
@@ -130,7 +130,7 @@ func TestLocatorRestart_RoundTripAndDelete(t *testing.T) {
 		t.Fatal(reason)
 	}
 	usid := &v1.Locator{Name: "U1", Prefix: "fc00:0:2::/48", BlockLen: 32, NodeLen: 16, FunctionLen: 16,
-		Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, FunctionAutoStart: 0xe000, FunctionAutoEnd: 0xefff}
+		Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, FunctionAutoStart: proto.Uint32(0xe000), FunctionAutoEnd: proto.Uint32(0xefff)}
 	if reason := n.create(t, usid); reason != "" {
 		t.Fatal(reason)
 	}
@@ -305,7 +305,7 @@ func TestLocatorRestart_KeepsStoredReservations(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	n := mustBootLocators(t, path, locatorBoot{})
 	l := classicLocator("LOC1", "fd00:1::/48")
-	l.FunctionAutoStart, l.FunctionAutoEnd = 5, 6
+	l.FunctionAutoStart, l.FunctionAutoEnd = proto.Uint32(5), proto.Uint32(6)
 	if reason := n.create(t, l); reason != "" {
 		t.Fatal(reason)
 	}
@@ -372,7 +372,7 @@ func TestSavedLocators_ReplaceCSIDRoundTrip(t *testing.T) {
 	if reason := n.create(t, &v1.Locator{
 		Name: "API-REP16", Prefix: "fd00:aabb:ccde::/48",
 		BlockLen: 48, NodeLen: 0, FunctionLen: 16, ArgumentLen: 0,
-		Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_REPLACE_CSID, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+		Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_REPLACE_CSID, FunctionAutoStart: proto.Uint32(1), FunctionAutoEnd: proto.Uint32(0xfffe),
 	}); reason != "" {
 		t.Fatalf("create API-REP16: %s", reason)
 	}
