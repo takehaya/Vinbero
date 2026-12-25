@@ -292,7 +292,11 @@ EVPN と MUP は別の NLRI の識別子が必要なので、この view では�
 宣言を計算する前に、すべての batch を `view.Update(events)` に渡します。
 BGP の replay は view を空にし、終わりの marker が来るまで、batch と tick をまたいで `Pending()` を抑えます。
 ほかの source の marker は、これを変えません。
-空のまま完了した replay も pending になるので、古い headend の entry を prune できます。
+`TrackPrefixes` を使わない場合は、空のまま完了した replay も pending になるので、古い headend の entry を prune できます。
+`TrackPrefixes` を使う場合の `Pending()` は変わった prefix だけを表すので、経路を 1 つも渡さなかった replay の後は false のままです。
+group を宣言する plugin は、replay が終わるたび (batch に BGP の終わりの marker があるとき) に `CompleteGroups` を呼びます。
+変わった group が無ければ group を渡さずに呼びます。
+呼ばないと、host は replay で宣言されなかった group を残します。
 ゼロ値の view は、replay の marker が届く前でも live の event を受け付けます。
 
 `Pending()` が true のときは、`Range` で望む headend の集合を計算します。

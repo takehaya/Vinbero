@@ -297,9 +297,14 @@ the typed event decoder still exposes their available route fields.
 
 Pass every batch to `view.Update(events)` before computing declarations. A BGP
 replay clears the view and suppresses `Pending()` across batches and ticks until
-its end marker. Markers for other sources do not alter it. An empty completed
-replay is pending too, so stale headend entries can be pruned. The zero value
-accepts live events before any replay marker arrives.
+its end marker. Markers for other sources do not alter it. Without
+`TrackPrefixes`, an empty completed replay is pending too, so stale headend
+entries can be pruned. With `TrackPrefixes`, `Pending()` names changed prefixes
+only, so a replay that delivered no route leaves it false: a plugin that
+declares groups calls `CompleteGroups` at the end of every replay (when a batch
+holds the BGP end marker), with no groups if none changed, or the host keeps
+the groups the replay did not declare. The zero value accepts live events
+before any replay marker arrives.
 
 When `Pending()` is true, use `Range` to compute your desired headend set. For a
 whole-set declaration, call `Applied()` only after the declaration succeeds; on
