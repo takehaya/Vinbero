@@ -36,17 +36,20 @@ func (f *cleanupFib) Delete(p netip.Prefix) error {
 }
 
 // CleanupFIB removes every route List reports, so a graceful shutdown leaves
-// no RTPROT_BGP entry behind. A failed listing aborts before any delete (the
-// caller must not half-clean a set it could not read), while one failed
-// delete must not keep the others in the kernel.
+// no RTPROT_BGP entry behind. A failed listing still removes the routes this
+// run recorded, written or pending, and is returned, while one failed delete
+// must not keep the others in the kernel.
 func TestCleanupFIB(t *testing.T) {
 	errList := errors.New("list failed")
 	errDelete := errors.New("delete failed")
 	p1 := netip.MustParsePrefix("2001:db8:1::/48")
 	p2 := netip.MustParsePrefix("2001:db8:2::/48")
+	p3 := netip.MustParsePrefix("2001:db8:3::/48")
 
 	cases := []struct {
 		name        string
+		installed   []netip.Prefix
+		pending     []netip.Prefix
 		inventory   []fib.Route
 		listErr     error
 		deleteErr   map[netip.Prefix]error
@@ -62,10 +65,19 @@ func TestCleanupFIB(t *testing.T) {
 			wantDeleted: []netip.Prefix{p1, p2},
 		},
 		{
-			name:      "a list failure is returned before anything is deleted",
+			name:      "a list failure removes nothing without a record",
 			inventory: []fib.Route{{Prefix: p1}},
 			listErr:   errList,
 			wantErr:   errList,
+		},
+		{
+			name:        "a list failure removes the recorded routes and is returned",
+			installed:   []netip.Prefix{p1, p2},
+			pending:     []netip.Prefix{p2, p3},
+			inventory:   []fib.Route{{Prefix: p1}},
+			listErr:     errList,
+			wantDeleted: []netip.Prefix{p1, p2, p3},
+			wantErr:     errList,
 		},
 		{
 			name:        "one failed delete does not stop the others",
@@ -79,7 +91,14 @@ func TestCleanupFIB(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &cleanupFib{inventory: tc.inventory, listErr: tc.listErr, deleteErr: tc.deleteErr}
-			err := (&Applier{fib: f, unicast: newUnicastHeld()}).CleanupFIB()
+			held := newUnicastHeld()
+			for _, p := range tc.installed {
+				held.installed[p] = unicastRoute{hop: netip.MustParseAddr("fd00:1::2")}
+			}
+			for _, p := range tc.pending {
+				held.pending[p] = struct{}{}
+			}
+			err := (&Applier{fib: f, unicast: held}).CleanupFIB()
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("CleanupFIB() = %v, want nil", err)
@@ -87,6 +106,7 @@ func TestCleanupFIB(t *testing.T) {
 			} else if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("CleanupFIB() = %v, want an error wrapping %v", err, tc.wantErr)
 			}
+			slices.SortFunc(f.deleted, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
 			if !slices.Equal(f.deleted, tc.wantDeleted) {
 				t.Fatalf("deleted %v, want %v", f.deleted, tc.wantDeleted)
 			}

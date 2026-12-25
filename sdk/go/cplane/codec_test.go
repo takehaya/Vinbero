@@ -307,3 +307,24 @@ func TestHeadendVRFNeedsTheHostFeature(t *testing.T) {
 		t.Errorf("set naming a VRF on a host with the feature = %v, %d commits", err, h.commits)
 	}
 }
+
+// A reason that is not valid UTF-8, such as one that quotes a route key,
+// still reaches the host: its protobuf decoding of the status would fail
+// on it and drop every result of the batch, the InputIncomplete too.
+func TestEncodeResultsKeepsAReasonTheHostCanDecode(t *testing.T) {
+	data := cplane.EncodeResults([]cplane.EventResult{
+		{Sequence: 3, Disposition: cplane.Quarantine, Reason: "route key \x00\x00\xfd\xe8 refused"},
+		{Sequence: 4, Disposition: cplane.InputIncomplete, Reason: "lost \xff"},
+	})
+	var status v1.PluginEventStatus
+	if err := proto.Unmarshal(data, &status); err != nil {
+		t.Fatal(err)
+	}
+	want := &v1.PluginEventStatus{Results: []*v1.PluginEventResult{
+		{Sequence: 3, Disposition: v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE, Reason: "route key \x00\x00\ufffd refused"},
+		{Sequence: 4, Disposition: v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE, Reason: "lost \ufffd"},
+	}}
+	if !proto.Equal(&status, want) {
+		t.Fatalf("status = %v", &status)
+	}
+}

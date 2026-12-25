@@ -79,7 +79,8 @@ static __always_inline struct headend_entry *resolve_sr_policy(
 //   N>=2: Reduced SRH with N-1 entries (S1 omitted).
 //         segments_left = N-1, first_segment = N-2.
 //
-// Returns: XDP action (XDP_REDIRECT, XDP_DROP, or XDP_PASS)
+// Returns: XDP action (XDP_REDIRECT, XDP_DROP, or XDP_PASS), or ENCAP_BUILT
+// for allow_pass FIB_ENCAP_BUILD_ONLY
 static __always_inline int do_h_encaps_impl(
     struct xdp_md *ctx,
     struct ethhdr *saved_eth,
@@ -156,6 +157,9 @@ static __always_inline int do_h_encaps_impl(
     __builtin_memcpy(new_eth, saved_eth, sizeof(struct ethhdr));
     new_eth->h_proto = bpf_htons(ETH_P_IPV6);
 
+    if (allow_pass == FIB_ENCAP_BUILD_ONLY)
+        return ENCAP_BUILT;
+
     // FIB lookup and redirect
     __u32 ifindex;
     int fib_result = srv6_fib_lookup_encap(ctx, outer_ip6h, new_eth, &ifindex, vrf_id);
@@ -174,7 +178,7 @@ struct h_encaps_args {
 };
 
 // Noinline subprogram to limit verifier scope.
-// End.B6.Encaps calls both core and red_core; inlining both into the same
+// End.B6.Encaps once called both core and red_core; inlining both into the same
 // tail call target exceeds the verifier's state tracking on kernel 6.1.
 static __noinline int __do_h_encaps_subprog(
     struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
@@ -195,11 +199,15 @@ static __always_inline int do_h_encaps_core(
     return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
 }
 
-static __always_inline int do_h_encaps_strict_core(
+// H.Encaps or H.Encaps.Red with the FIB_ENCAP_* mode the caller chooses:
+// FIB_ENCAP_BUILD_ONLY when the first segment is a SID of this node, which
+// the caller runs next (End.AS return, End.B6.Encaps).
+static __always_inline int do_h_encaps_mode_core(
     struct xdp_md *ctx, struct ethhdr *saved_eth, struct headend_entry *entry,
-    __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, __u16 l3_offset)
+    __u8 inner_proto, __u16 inner_total_len, __u32 vrf_id, bool reduced,
+    __u8 mode, __u16 l3_offset)
 {
-    struct h_encaps_args args = { inner_proto, false, FIB_ENCAP_STRICT_DROP, 0, inner_total_len, l3_offset, vrf_id };
+    struct h_encaps_args args = { inner_proto, reduced, mode, 0, inner_total_len, l3_offset, vrf_id };
     return __do_h_encaps_subprog(ctx, saved_eth, entry, &args);
 }
 

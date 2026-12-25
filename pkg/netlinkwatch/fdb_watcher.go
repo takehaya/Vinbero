@@ -183,8 +183,8 @@ func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 // receive buffer overflow) is subscribed again (netlinksub), and the FDB is
 // replayed again, so a MAC learned or moved in between still arrives. A MAC
 // the bridge removed in between stays in fdb_map until an aging pass removes
-// it (fdb_aging_seconds, or the local aging that runs for xdp-mode BDs and
-// MAC sinks).
+// it (fdb_aging_seconds, or the local aging that runs for xdp-mode BDs,
+// tc-mode bridges, MAC sinks and a LocalMACClaimer).
 func (w *FDBWatcher) Start(ctx context.Context) error {
 	if w.subSt == nil {
 		w.subSt = netlinksub.New(w.logger, "FDB")
@@ -350,9 +350,10 @@ func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, c
 }
 
 // StartXDPEvents delivers XDP-learned local MACs to the MAC sinks as adds.
-// The data plane already wrote the fdb_map entry, so nothing is synced
-// here; aging withdraws them through the usual ageAndWithdraw path. The
-// source is closed on Stop.
+// For an add or a move the data plane already wrote the fdb_map entry, so
+// nothing is synced; for FdbEventRemoteHeld the local entry is written here
+// once the remote one gives way. Aging withdraws them through the usual
+// ageAndWithdraw path. The source is closed on Stop.
 func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 	w.wg.Go(func() {
 		<-w.done
@@ -647,11 +648,13 @@ func (w *FDBWatcher) runLocalAging(ctx context.Context) {
 }
 
 // ageLocal runs one pass of the above. It does nothing when no BD runs in xdp
-// mode, nobody consumes local MACs and no route applier waits on local MACs
-// going away (LocalMACClaimer).
+// mode, no bridge of a tc-mode BD is registered, nobody consumes local MACs
+// and no route applier waits on local MACs going away (LocalMACClaimer). A
+// tc-mode BD alone keeps it going: a MAC whose bridge entry expired while XDP
+// still saw it is left to this pass (handleNeighUpdate), with or without BGP.
 func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 	w.mu.RLock()
-	idle := w.xdpLearned == nil && len(w.macSinks) == 0 && w.claimer == nil
+	idle := w.xdpLearned == nil && len(w.allowed) == 0 && len(w.macSinks) == 0 && w.claimer == nil
 	w.mu.RUnlock()
 	if idle {
 		return

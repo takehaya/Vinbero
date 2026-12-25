@@ -34,10 +34,17 @@ func (p *PluginOps) beginInputReplay() {
 	p.inputEpoch++
 	p.inputReady = false
 	p.inputReplaying = true
+	// A strict failure from here on is a failure of this replay.
+	p.replayBeganLocked()
 	// A failed cleanup must finish before a replay can authorize new writes.
+	// This replay cannot publish then: another is asked for, unless one is
+	// asked for already (the cleanup may have failed again after the
+	// replay asked for was taken).
 	if !p.inputCleanupPending {
 		p.inputFault = ""
-		p.inputRecoveryReplay = false
+		p.dropRecoveryRequestLocked()
+	} else if !p.inputRecoveryReplay {
+		p.replayCannotPublishLocked(time.Now())
 	}
 	p.open = map[uint64]*applyTxn{}
 	p.staged = nil
@@ -67,6 +74,7 @@ func (p *PluginOps) markInputReady() error {
 	}
 	p.inputReady = true
 	p.inputReplaying = false
+	p.noteRecoveredLocked(time.Now())
 	return nil
 }
 
@@ -107,7 +115,8 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.inputReady = false
 	p.inputReplaying = false
 	p.inputFault = "delivery queue lost input"
-	p.inputRecoveryReplay = true
+	p.askRecoveryNowLocked()
+	p.endRecoveredRunLocked()
 	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.pending = nil
@@ -121,30 +130,53 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.groups.sources.armCleanupNow()
 }
 
+// inputRecoveryAsk is the replay an input failure asks for.
+type inputRecoveryAsk int
+
+const (
+	// recoverByRestart: none; the restart that follows replays the input.
+	// A replay asked for before stays asked for.
+	recoverByRestart inputRecoveryAsk = iota
+	// recoverNow: a replay as soon as the owed cleanup is done.
+	recoverNow
+	// recoverAfterWait: a replay after the wait of a run of strict
+	// failures (input_recovery.go).
+	recoverAfterWait
+)
+
 // failInput fails the input for a fault that means the host cannot present
 // a correct input (malformed input, INPUT_INCOMPLETE): every output is
-// removed.
-func (p *PluginOps) failInput(reason string) error { return p.failInputAs(reason, true) }
+// removed, and the input is replayed after a wait (input_recovery.go).
+// Manager.failInputStrictly also logs the failure and schedules the
+// replay.
+func (p *PluginOps) failInput(reason string) error {
+	return p.failInputAs(reason, true, recoverAfterWait)
+}
 
 // failInputSparing fails the input for a trap: under keep or remove the
 // outputs that name no source are removed, and the groups naming one are
 // affected from now (sourceTracker.affectAll) and restated by the restart's
-// replay.
+// replay. Under strict, every output is removed.
 func (p *PluginOps) failInputSparing(reason string) error {
 	if !p.perGroup() {
-		return p.failInput(reason)
+		return p.failInputAs(reason, true, recoverByRestart)
 	}
 	if p.strictInputs {
 		p.groups.sources.affectAll()
 	}
-	return p.failInputAs(reason, false)
+	return p.failInputAs(reason, false, recoverNow)
 }
 
 // failInputAs also runs on a dead plugin, whose worker still prepares and
 // delivers what was queued before the death.
-func (p *PluginOps) failInputAs(reason string, strict bool) error {
+func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk) error {
 	if !p.strictInputs {
 		return nil
+	}
+	if reason == "" {
+		// The fault is what holds the input until a replay after it
+		// (markInputReady): it must not be empty.
+		reason = "input failed without a reason"
 	}
 	p.applyMu.Lock()
 	p.mu.Lock()
@@ -158,7 +190,15 @@ func (p *PluginOps) failInputAs(reason string, strict bool) error {
 	p.inputReplaying = false
 	p.latestComposition = nil
 	p.inputFault = reason
-	p.inputRecoveryReplay = !strict
+	switch ask {
+	case recoverNow:
+		p.askRecoveryNowLocked()
+		p.endRecoveredRunLocked()
+	case recoverByRestart:
+		p.endRecoveredRunLocked()
+	case recoverAfterWait:
+		p.askRecoveryAfterStrictFailureLocked(reason, time.Now())
+	}
 	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.open = map[uint64]*applyTxn{}
@@ -374,14 +414,16 @@ func (p *PluginOps) InputState() (bool, string, bool) {
 }
 
 // A replay started before cleanup completed cannot authorize writes. Request a
-// fresh barrier after transient queue-loss cleanup; malformed inputs stay stopped.
+// fresh barrier once the cleanup of a lost input, a trap or a strict input
+// failure is done; after a strict failure, not before its wait is over
+// (input_recovery.go).
 func (p *PluginOps) takeInputRecoveryReplay() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.inputRecoveryReplay || p.inputCleanupPending {
+	if !p.inputRecoveryReplay || p.inputCleanupPending || !p.recoveryDueLocked(time.Now()) {
 		return false
 	}
-	p.inputRecoveryReplay = false
+	p.dropRecoveryRequestLocked()
 	return true
 }
 

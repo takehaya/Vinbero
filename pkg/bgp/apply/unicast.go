@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 
 	"go.uber.org/zap"
@@ -35,7 +36,23 @@ func defaultResolveIface(name string) (int, error) {
 // A prefix without a path is not in it.
 //
 // installed are the prefixes whose route this run wrote to the kernel and did
-// not ask it to remove since, with the next hop last written.
+// not ask it to remove since, with the BGP next hop of the path last written
+// and the gateways it was written over when the next hop was resolved.
+//
+// byHop indexes paths by next hop, so a change of the kernel's routes to a
+// network reaches the prefixes behind it (kernelRoutesChanged), and hopVia
+// has, for a next hop in it, the gateways it resolved to when the prefixes
+// over it were last written or looked at, so a change that leaves that as it
+// was reaches none of them. byGateway indexes the prefixes by the gateways
+// their next hops resolved to at their last write (gateways): those of the
+// route written, and those of the paths preferred to it that the kernel
+// refused. So a network connected again reaches the routes over a gateway in
+// it, which the kernel may have removed without a report, and the prefixes
+// that may move back to the path they prefer. resolver
+// is the MainTable that a next hop is resolved over (nil before
+// WatchKernelRoutes and after it stops: the next hop is then the gateway);
+// it holds each next hop of byHop, so it keeps the copy of a family only
+// while a path has a next hop of that family.
 //
 // pending are the prefixes whose last kernel write failed: one still to be
 // removed, when the prefix has no path, and otherwise one still to be
@@ -55,15 +72,69 @@ type unicastPath struct {
 type unicastHeld struct {
 	mu        sync.Mutex
 	paths     map[netip.Prefix]map[bgp.PathSource]unicastPath
-	installed map[netip.Prefix]netip.Addr
+	installed map[netip.Prefix]unicastRoute
 	pending   map[netip.Prefix]struct{}
+	byHop     hopIndex
+	byGateway hopIndex
+	gateways  map[netip.Prefix][]netip.Addr
+	hopVia    map[netip.Addr][]fib.NextHop
+	resolver  nextHopResolver
+}
+
+// nextHopResolver resolves a next hop (netlinkwatch.MainTable). A next hop is
+// held from the time a path over it is recorded until the last such path is
+// dropped.
+type nextHopResolver interface {
+	Resolve(netip.Addr) []fib.NextHop
+	Hold(netip.Addr)
+	Release(netip.Addr)
+}
+
+// unicastRoute is the kernel route written for a prefix: over the BGP next
+// hop hop, as its gateway when via is nil, and otherwise over the gateways
+// via that hop resolved to.
+type unicastRoute struct {
+	hop netip.Addr
+	via []fib.NextHop
+}
+
+// logFields describe r, the route of p, in a log line.
+func (r unicastRoute) logFields(p netip.Prefix) []zap.Field {
+	fields := []zap.Field{zap.String("prefix", p.String()), zap.Stringer("nexthop", r.hop)}
+	if len(r.via) > 0 {
+		gws := make([]string, len(r.via))
+		for i, nh := range r.via {
+			gws[i] = nh.Gw.String()
+		}
+		fields = append(fields, zap.Strings("resolved_gateways", gws))
+	}
+	return fields
+}
+
+// recordedPrefixesLocked are the prefixes whose kernel route this run wrote
+// or still has to write or remove, in no order. The caller holds u.mu.
+func (u *unicastHeld) recordedPrefixesLocked() []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(u.installed)+len(u.pending))
+	for p := range u.installed {
+		out = append(out, p)
+	}
+	for p := range u.pending {
+		if _, ok := u.installed[p]; !ok {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func newUnicastHeld() *unicastHeld {
 	return &unicastHeld{
 		paths:     make(map[netip.Prefix]map[bgp.PathSource]unicastPath),
-		installed: make(map[netip.Prefix]netip.Addr),
+		installed: make(map[netip.Prefix]unicastRoute),
 		pending:   make(map[netip.Prefix]struct{}),
+		byHop:     newHopIndex(),
+		byGateway: newHopIndex(),
+		gateways:  make(map[netip.Prefix][]netip.Addr),
+		hopVia:    make(map[netip.Addr][]fib.NextHop),
 	}
 }
 
@@ -72,15 +143,129 @@ func (u *unicastHeld) setPath(p netip.Prefix, src bgp.PathSource, nextHop netip.
 	if u.paths[p] == nil {
 		u.paths[p] = make(map[bgp.PathSource]unicastPath)
 	}
+	old, ok := u.paths[p][src]
 	u.paths[p][src] = unicastPath{nextHop: nextHop, llgrStale: llgrStale}
+	if ok && old.nextHop == nextHop {
+		return
+	}
+	if ok {
+		u.unindexPath(old.nextHop, p)
+	}
+	if _, known := u.byHop.prefixes[nextHop]; !known && nextHop.IsValid() && u.resolver != nil {
+		u.resolver.Hold(nextHop)
+	}
+	u.byHop.add(nextHop, p)
 }
 
 // dropPath forgets src's path for p.
 func (u *unicastHeld) dropPath(p netip.Prefix, src bgp.PathSource) {
+	if old, ok := u.paths[p][src]; ok {
+		u.unindexPath(old.nextHop, p)
+	}
 	delete(u.paths[p], src)
 	if len(u.paths[p]) == 0 {
 		delete(u.paths, p)
 	}
+}
+
+// unindexPath takes a path of p over nh out of byHop, and forgets what nh
+// resolved to with its last path.
+func (u *unicastHeld) unindexPath(nh netip.Addr, p netip.Prefix) {
+	u.byHop.remove(nh, p)
+	if _, ok := u.byHop.prefixes[nh]; !ok {
+		delete(u.hopVia, nh)
+		if nh.IsValid() && u.resolver != nil {
+			u.resolver.Release(nh)
+		}
+	}
+}
+
+// setResolver makes r the resolver, and holds the next hops of byHop in it.
+func (u *unicastHeld) setResolver(r nextHopResolver) {
+	u.resolver = r
+	if r == nil {
+		return
+	}
+	for nh := range u.byHop.prefixes {
+		r.Hold(nh)
+	}
+}
+
+// forget forgets every path and route (CleanupFIB).
+func (u *unicastHeld) forget() {
+	if u.resolver != nil {
+		for nh := range u.byHop.prefixes {
+			u.resolver.Release(nh)
+		}
+	}
+	clear(u.paths)
+	clear(u.installed)
+	clear(u.pending)
+	u.byHop.clear()
+	u.byGateway.clear()
+	clear(u.gateways)
+	clear(u.hopVia)
+}
+
+// setInstalled records r as p's route.
+func (u *unicastHeld) setInstalled(p netip.Prefix, r unicastRoute) { u.installed[p] = r }
+
+// dropInstalled forgets p's route.
+func (u *unicastHeld) dropInstalled(p netip.Prefix) { delete(u.installed, p) }
+
+// setGateways records, after a write of p, the gateways p's next hops
+// resolved to: tried, those of the paths the write tried, and those of the
+// route p has (byGateway). An IPv6 link-local gateway is in it with its
+// interface as the zone: with skip_notify_on_dev_down, a route over one that
+// the kernel removed with its link without a report is found when that link's
+// link-local network is connected again (MainRouteChanges.LinkLocal), and the
+// link-local network of another link does not reach it.
+func (u *unicastHeld) setGateways(p netip.Prefix, tried []fib.NextHop) {
+	for _, gw := range u.gateways[p] {
+		u.byGateway.remove(gw, p)
+	}
+	var gws []netip.Addr
+	for _, nh := range slices.Concat(tried, u.installed[p].via) {
+		gw := nh.Gw
+		if gw.Is6() && gw.IsLinkLocalUnicast() {
+			gw = gw.WithZone(strconv.Itoa(nh.Ifindex))
+		}
+		if !slices.Contains(gws, gw) {
+			gws = append(gws, gw)
+		}
+	}
+	if len(gws) == 0 {
+		delete(u.gateways, p)
+		return
+	}
+	u.gateways[p] = gws
+	for _, gw := range gws {
+		u.byGateway.add(gw, p)
+	}
+}
+
+// resolved are the gateways the kernel route of a prefix over nh goes over
+// now: nil when nh itself is the gateway (unicastRoute). When they are not
+// those of hopVia, a prefix over nh may be written over them now, and hopVia
+// forgets nh.
+func (u *unicastHeld) resolved(nh netip.Addr) []fib.NextHop {
+	if u.resolver == nil {
+		return nil
+	}
+	via := u.resolver.Resolve(nh)
+	if old, ok := u.hopVia[nh]; ok && !slices.Equal(old, via) {
+		delete(u.hopVia, nh)
+	}
+	return via
+}
+
+// resolvesAgain reports whether nh resolves to other gateways than those of
+// hopVia, or hopVia has none for it, and records those it resolves to now.
+func (u *unicastHeld) resolvesAgain(nh netip.Addr) bool {
+	old, ok := u.hopVia[nh]
+	via := u.resolved(nh)
+	u.hopVia[nh] = via
+	return !ok || !slices.Equal(old, via)
 }
 
 // nextHops are the next hops of p's paths, each once, in the order they are
@@ -110,10 +295,10 @@ func (u *unicastHeld) nextHops(p netip.Prefix) []netip.Addr {
 // routed reports whether p's kernel route is already over the next hop p
 // prefers and no write of p is pending.
 func (u *unicastHeld) routed(p netip.Prefix) bool {
-	nh, ok := u.installed[p]
+	r, ok := u.installed[p]
 	_, pending := u.pending[p]
 	hops := u.nextHops(p)
-	return ok && !pending && len(hops) > 0 && hops[0] == nh
+	return ok && !pending && len(hops) > 0 && hops[0] == r.hop
 }
 
 // writeUnicastLocked makes p's kernel route what its recorded paths ask for:
@@ -141,7 +326,8 @@ func (a *Applier) unicastPendingLocked(p netip.Prefix) {
 // a.unicast.mu.
 func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 	u := a.unicast
-	delete(u.installed, p)
+	u.dropInstalled(p)
+	u.setGateways(p, nil)
 	if err := a.fib.Delete(p); err != nil {
 		a.unicastPendingLocked(p)
 		return err
@@ -159,43 +345,58 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 // a.unicast.mu.
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 	var refused []error
+	var tried []fib.NextHop
+	defer func() { a.unicast.setGateways(p, tried) }()
 	for _, nh := range a.unicast.nextHops(p) {
-		r, err := a.buildUnicastRoute(p, nh)
+		r, via, err := a.buildUnicastRoute(p, nh)
 		if err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", nh, err))
 			continue
 		}
+		tried = append(tried, via...)
 		if err := a.fib.Add(r); err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", nh, err))
 			continue
 		}
-		a.unicastInstalledLocked(p, nh, refused)
+		a.unicastInstalledLocked(p, unicastRoute{hop: nh, via: via}, refused)
 		return nil
 	}
 	a.unicastPendingLocked(p)
 	return errors.Join(refused...)
 }
 
-// unicastInstalledLocked records that the kernel took p's route over nh, after
-// it refused the next hops p prefers with the errors refused. Callers hold
+// unicastInstalledLocked records that the kernel took p's route r, after it
+// refused the next hops p prefers with the errors refused. Callers hold
 // a.unicast.mu.
-func (a *Applier) unicastInstalledLocked(p netip.Prefix, nh netip.Addr, refused []error) {
+func (a *Applier) unicastInstalledLocked(p netip.Prefix, r unicastRoute, refused []error) {
 	if len(refused) > 0 {
 		a.logger.Warn("unicast route installed over a less preferred path", zap.String("prefix", p.String()),
-			zap.Stringer("nexthop", nh), zap.Error(errors.Join(refused...)))
+			zap.Stringer("nexthop", r.hop), zap.Error(errors.Join(refused...)))
 	}
 	delete(a.unicast.pending, p)
-	a.unicast.installed[p] = nh
+	a.unicast.setInstalled(p, r)
 }
 
-// buildUnicastRoute builds the kernel FIB route for p over nextHop, resolving
-// any interface zone (e.g. "fe80::1%veth0") to its ifindex and stripping the
-// zone before handing the route to fib.Injector. If a zoned interface does not
-// exist yet, an error is returned so the caller marks the prefix pending retry.
-func (a *Applier) buildUnicastRoute(p netip.Prefix, nextHop netip.Addr) (fib.Route, error) {
+// buildUnicastRoute builds the kernel FIB route for p over nextHop, and
+// returns the gateways nextHop resolved to, nil when nextHop is the gateway.
+//
+// A next hop the main table reaches over a gateway, such as an iBGP peer's
+// loopback behind a router, is resolved to that route's gateways and
+// interfaces (MainTable.Resolve), since the kernel takes only a gateway it
+// reaches directly. Any other next hop is the route's gateway, as the kernel
+// gets it: one in a directly connected network, and one the kernel is to
+// refuse, which leaves p pending. An interface zone (e.g. "fe80::1%veth0") is
+// resolved to its ifindex and stripped before the route is handed to
+// fib.Injector. If a zoned interface does not exist yet, an error is returned
+// so the caller marks the prefix pending retry.
+func (a *Applier) buildUnicastRoute(p netip.Prefix, nextHop netip.Addr) (fib.Route, []fib.NextHop, error) {
 	r := fib.Route{Prefix: p}
 	if !nextHop.IsValid() {
-		return r, nil
+		return r, nil, nil
+	}
+	if via := a.unicast.resolved(nextHop); len(via) > 0 {
+		r.NextHops = via
+		return r, via, nil
 	}
 	nh := fib.NextHop{Gw: nextHop.WithZone("")}
 	if zone := nextHop.Zone(); zone != "" {
@@ -205,14 +406,14 @@ func (a *Applier) buildUnicastRoute(p netip.Prefix, nextHop netip.Addr) (fib.Rou
 		}
 		ifi, err := resolve(zone)
 		if err != nil {
-			return fib.Route{}, fmt.Errorf("resolve interface %q: %w", zone, err)
+			return fib.Route{}, nil, fmt.Errorf("resolve interface %q: %w", zone, err)
 		}
 		nh.Ifindex = ifi
 	} else if nh.Gw.Is6() && nh.Gw.IsLinkLocalUnicast() {
-		return fib.Route{}, fmt.Errorf("link-local IPv6 next hop %s requires an interface zone", nextHop)
+		return fib.Route{}, nil, fmt.Errorf("link-local IPv6 next hop %s requires an interface zone", nextHop)
 	}
 	r.NextHops = []fib.NextHop{nh}
-	return r, nil
+	return r, nil, nil
 }
 
 // ReconcileUnicast is the unicast pass: it writes the kernel routes of the

@@ -445,12 +445,16 @@ owner と lease が扱うのは同じ key の奪い合いだけです。他人�
 
 input policy を持つ plugin は、headend を group 単位でも宣言できます
 (`PLUGIN_APPLY_KIND_GROUPS`)。group は plugin が key を付けた headend の集合で、
-key は経路の key や prefix など plugin が選びます。1 つの transaction で名前を
+key は prefix など plugin が選ぶ UTF-8 の文字列です。IP、VPN、opaque の family の
+経路の key は byte 列 (VPN の family では RD から始まる) なので、RD と prefix や
+16 進の文字列にしてから使います。1 つの transaction で名前を
 挙げるのは変わった group だけで、各 group について中身の全体
 (`PluginGroupReplace`) を書きます。host はその group が前に持っていた entry
 との差分だけを reconciler に渡し、名前の無い group には触りません。headend が
 空の group は消えます。空の key は composition の headend の group なので使え
-ません。1 つの transaction で同じ key を 2 回書くと拒否します。
+ません。NUL で始まる key は host が使うので拒否します。1 つの transaction で同じ
+key を 2 回書くと拒否します。UTF-8 でない文字列を含む group は chunk ごと復号
+できず、宣言の全体が失敗するので、SDK は送る前にその group を拒否します。
 
 group には input context と source を書きます。entry は composition の entry と
 同じく、その context について capability、scope、encode、VRF を検査します。
@@ -700,6 +704,40 @@ owner の出力を全部消します。対象は、不正な入力、path の識
 source を挙げる group を残す削除の途中でこの障害が起きたときも、local SID は
 すべての group を消した後に解放します。
 
+入力は、障害の後の replay を plugin がすべて受け取り、その replay を公開した時点で
+戻ります。live の event では戻りません。記録する path の上限の超過では、入力の喪失と
+同じく削除を終えた後にすぐ replay します。そのほかの障害では、原因が続いているかも
+しれないので、待ちを置いて replay します (peer が古い経路を取り下げる前に新しい経路
+を広告して、`max_paths` を一時的に超えた場合などは、待ちの後の replay で戻ります)。
+待ちは最初の障害の後が 1 秒で、replay がまた失敗するたびに倍にし、5 分を上限に
+します。障害は replay 1 回につき 1 回と数えます。失敗した入力の後続の batch がまた
+失敗しても数えません。入力を戻した replay の公開から 1 分以内の障害は続きとして
+数えます。1 分を過ぎた障害と、入力を戻した replay の後に入力の喪失や trap があった
+ときの障害は、1 秒から数え直します。すでに入力の喪失や trap による replay を待っている
+ときは、障害がその replay を取り消したり遅らせたりすることはなく、
+障害の後に入力を失ったときもすぐ replay します。
+
+上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。replay 1 回では、
+host が rib からその plugin の family の経路を読んで event にし (10,000 経路なら
+10,000 個)、input policy で照合し、`max_paths` 個までの path を plugin に渡します。
+上限を超える path を含む batch は plugin に渡さずに失敗させます。失敗した後は、
+後続の batch ごとに出力の削除をやり直します (削除するものは残っていません)。replay を待つ間は
+`delivery_idle` が false です。
+
+host は原因を障害ごとに 1 回 warning として log に出します。同じ原因で replay が
+また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
+stats の入力障害 (`input_fault`) には、原因の後に次の replay までの時間と、続けて
+起きた障害の数を示します。reason の無い `INPUT_INCOMPLETE` の入力障害は
+`the plugin reported its input incomplete` です。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
+失敗すると戻ります。削除を終える前に始めた replay は公開できないので、削除を終えた後に
+もう一度 replay します。すでに replay を求めていなければ、この replay は、また失敗した
+replay の後と同じだけ待ちます (入力を戻した replay の後に入力の喪失や trap があったときは
+1 秒から数えます)。時々失敗する削除のたびに replay することはありません。
+削除が終わらないまま待ちが過ぎたときは、出力を削除した後に replay することを入力障害に
+示します。rib の読み出しに失敗した replay は、
+障害の待ちとは別に、読み出しが成功するまで 100 ms から倍にして 5 秒を上限に繰り返します。
+host が plugin を止めた (dead) ときは replay しません。入力障害は止めた原因のまま変わりません。
+
 T_stale は input policy の `stale_seconds` で決まります。0 は 5 秒で、指定できる
 のは 1 から 30 秒です (`STRICT` では 0 のみ)。配送を待つ猶予と、影響を受けた group
 を残す上限の両方に使います。登録は、T_stale が `settings.sid_hold_time_sec` で
@@ -712,8 +750,9 @@ message は設定の名前と許す値を示します。
 を hold の間だけ止めるので、伝搬にかかる 25 秒と T_stale が hold に収まれば安全
 です。hold が 0 (既定) のときは何も守れませんが、配送を待つ 5 秒の猶予は以前から
 あるので、5 秒までは許します。古い転送を避けたい operator は `REMOVE` または
-`STRICT` を選びます。この検査は、自 node の設定を domain 全体で同じものとみなして
-います。
+`STRICT` を選びます。この検査は、自 node の設定を domain 全体で同じものとみなし、
+node が再起動しても保留を続けるものとみなしています。再起動を越えて保留を続けるには、
+その node で `settings.pin_maps` が要ります ([configuration.md](configuration.md#settingssid_hold_time_sec))。
 
 keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ごとに全量 apply
 をして、reconciler の外で変わった entry を直します。apply が失敗したときは、次の
@@ -1071,6 +1110,11 @@ headend の宣言を拒否するので、`::/0` の catch-all は書けません
 
 scope を縮めて VRF を list から外すと、登録時の prune がその VRF の entry を
 消します。名前を失った VRF の entry も範囲外として消します。
+
+plugin の headend entry には `args_offset` が無いので、最後の SID のその位置に
+Args.Mob.Session を書く H.M.GTP4.D と H.M.GTP6.D は mode として拒否します。
+offset 0 で書くと、その SID の locator が上書きされるからです。これらの entry は
+Headendv4Create / Headendv6Create で作ります。
 
 将来は「claim した behavior で自分に配送された経路の prefix」を scope の
 要素として並べられるようにする余地を残しています。いまは採っていません。
@@ -1444,7 +1488,7 @@ session 側で producer を記録し、withdraw は自分が出した経路に�
 生きた経路を消し、消された側は広告し続けているつもりのままになります。
 
 重複した advertise も拒否します。1 NLRI に 1 path しか無いので、上書きは
-先に出した producer の UUID を捨てることになり、後から出した側が withdraw
+先に出した producer の path の記録を捨てることになり、後から出した側が withdraw
 すると経路自体が消えるのに、先に出した側は広告中のつもりで戻しません。
 先に出した方が保持し、拒否された側には理由を返します。
 
@@ -1514,12 +1558,11 @@ binding の `MaxPrefixes` は、plugin の広告と auto-advertise の広告を�
 数えます。exporter の経路数は `pkg/bgp/export` の側にあってここからは見えない
 ためで、両方が動く VRF はそれぞれの上限まで持てます。
 
-EVPN と MUP と SR Policy の advertise は producer 名を持ちません。SR Policy と
-MUP は書き手が 1 つしか無いので分けるものがありませんが、EVPN は
-auto-advertise の exporter と operator の RPC の 2 つがあり、いまは同じ無名の
-producer です。さらに EVPN の withdraw は producer を見ずに path を消すので、
-名前を付けるだけでは足りず withdraw 側の作り直しが要ります。別の変更として
-残しています。
+MUP と SR Policy の advertise は producer 名を持ちません。書き手はどちらも
+2 つの RPC service で、互いの経路をそれぞれが拒否します。EVPN は session の
+中に auto-advertise の exporter と operator の RPC の 2 つの書き手があり、
+どちらも producer 名を持つ view を通して EVPN 経路を書くので、互いの経路を
+置き換えも取り消しもしません。
 
 conformance harness は scope のうち daemon 無しで判定できる部分だけを見ます。
 prefix が locator に含まれるかと、VRF に binding があるかは daemon の状態に
@@ -1610,7 +1653,7 @@ capability が何であれ観測と log だけをする plugin として起動�
 | code | 拒否の理由 |
 |---|---|
 | `INVALID_ARGUMENT` | 登録の内容の誤り。名前、family、module、plugin が受け付けない config、input policy (route target の無い grant、未知の family、範囲外の値など)、委譲に要る capability や scope の不足が当たる。内容か、それが前提とする daemon の設定を直さない限り通らない。 |
-| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録されている、または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。 |
+| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録されている、または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。起動時に plugin store の directory を作れなかったときも、plugin のすべての呼び出しがこれを返す。message は path を示し、使える path で再起動するまで続く ([persistence.md](persistence.md))。 |
 | `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
 | `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure を最後まで実行できなかった場合も含む。 |
 
@@ -2120,7 +2163,7 @@ headend を組み立て、input policy が無いときは適用失敗後に tick
 登録内容は `guest.Grants()` で読み、設定は `jsonconfig` で JSON として decode します。
 `jsonconfig` は `schema_version` を必須とし、未知の key、大文字小文字が json 名と
 一致しない key、同じ object 内で重複した key、`null`、複数の JSON 値を、どの階層でも
-拒否します。`encoding/json` を使うので base SDK とは別 package にしています。
+(配列の中と map の値の中でも) 拒否します。固定長の Go の配列より多い要素も拒否します。`encoding/json` を使うので base SDK とは別 package にしています。
 
 daemon 無しで試すための harness が `sdk/go/cplaneharness` にあります。
 daemon と同じ runtime を回し、capability 面だけ記録用に差し替えます。

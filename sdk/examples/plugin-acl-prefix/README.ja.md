@@ -10,7 +10,8 @@ rule は plugin aux (`vinbero_ipv6_prefix_t`) にあり、`--plugin-aux-json` �
   server の BTF に基づく JSON encoder が、`"fc00:12::/64"` を plugin が読む packed な `{prefix_len=64, _pad, addr}` に変換します。
 - plugin はパケットごとに外側の IPv6 の src を調べます。
   それが `prefix_len` bit で `deny_src` に一致し、かつ `action == 1` (DROP) なら、パケットを drop します。
-  それ以外の場合は通常の SRv6 の pipeline に渡します。
+  それ以外のパケットは `bpf_tail_call` で vinbero の built-in の End に渡します。End が segment list を進めて転送するので、SID は ACL の付いた End として働きます。
+  `XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡り、その SID を持たないカーネルは処理しません。
 - 同じ plugin の slot を指し、異なる aux の rule を持つ SID を 2 つ作ります。
   rule を plugin 自身の map ではなく aux に置くのは、このためです。
 
@@ -51,5 +52,5 @@ sudo ip netns exec plgacl-router2 \
   server が BTF から読み取れるように `plugin_acl_prefix_aux` を宣言しています。
 - `Makefile` は `sdk/c/Makefile.plugin` の薄いラッパーです。
 - `setup.sh` と `teardown.sh` は、3 台のルータの netns トポロジを作り、片付けます。
-- `test.sh` は、drop と pass を確かめる E2E のテストです。
+- `test.sh` は E2E のテストです。drop の SID を通る probe には応答がなく、pass の SID を通る probe には応答があることを確かめます。
 - `vinbero_config.yaml` は、router2 の daemon の実行時の設定です。

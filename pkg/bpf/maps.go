@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/sidhold"
 )
@@ -206,6 +207,13 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// staticFdbOifs holds at least every oif a local static FDB entry of
+	// the RPC names, and those of unowned entries the last walk saw
+	// (fdb_static_oif.go); nil until DeleteStaticFdbWhere has walked the
+	// FDB. staticFdbNotes counts the
+	// entries noted in it since. Guarded by controlLifecycle.
+	staticFdbOifs  map[uint32]struct{}
+	staticFdbNotes uint64
 
 	// sidLifecycle serializes the read-modify-write sequences that bind a
 	// SID entry to its aux index: the owner check, the exact-entry read,
@@ -279,8 +287,9 @@ type MapOperations struct {
 	// DeleteBdPeer's reverse-map scan interleaved with a concurrent
 	// CreateBdPeer could delete the new peer's forward entry while leaving
 	// its reverse entry dangling. Probe+create atomicity comes from
-	// CreateBdPeerAtFreeIndex, which every writer (the server RPC path and
-	// the BGP applier alike) uses for new slots, so index allocation never
+	// CreateBdPeerAtFreeIndexOwned, which every writer (the server RPC path
+	// through CreateOperatorBdPeer, the BGP applier and the plugins) uses
+	// for new slots, so index allocation never
 	// races across writers even though they share the index ranges; bare
 	// FindFreeBdPeerIndex answers are stale by the time the lock is
 	// dropped and must not feed a separate create.
@@ -1013,6 +1022,37 @@ func NewSidAuxNexthop(nexthop [IPv6AddrLen]uint8) *SidAuxEntry {
 	return entry
 }
 
+// SidAuxAdjOifOffset is where an End.X-family aux (End.X, uA, End.X(REP))
+// keeps the egress ifindex of a link-local nexthop, in the nexthop view and
+// the usid view alike (SID_AUX_ADJ_OIF_OFF in src/core/xdp_prog.h).
+const SidAuxAdjOifOffset = 40
+
+// SidAuxSetAdjacencyOif records in the aux entry of End.X, uA, End.X(REP) or End.DX6
+// the egress device of its link-local nexthop; 0 leaves the nexthop to the
+// FIB. The data plane hands every packet for such an adjacency to tc.
+func SidAuxSetAdjacencyOif(entry *SidAuxEntry, oif uint32) *SidAuxEntry {
+	entry.Nexthop.Oif = oif
+	return entry
+}
+
+// SidAuxAdjacencyOif reads back what SidAuxSetAdjacencyOif recorded.
+func SidAuxAdjacencyOif(entry *SidAuxEntry) uint32 {
+	return entry.Nexthop.Oif
+}
+
+// NewSidAuxDx4Nexthop creates an aux entry for End.DX4 with its IPv4
+// nexthop in the first 4 bytes of the nexthop variant.
+func NewSidAuxDx4Nexthop(nexthop [IPv4AddrLen]uint8) *SidAuxEntry {
+	entry := &SidAuxEntry{}
+	copy(entry.Nexthop.Nexthop[:IPv4AddrLen], nexthop[:])
+	return entry
+}
+
+// SidAuxDx4NexthopData reads back what NewSidAuxDx4Nexthop wrote.
+func SidAuxDx4NexthopData(entry *SidAuxEntry) [IPv4AddrLen]uint8 {
+	return [IPv4AddrLen]uint8(entry.Nexthop.Nexthop[:IPv4AddrLen])
+}
+
 // NewSidAuxL2 creates an aux entry for End.DT2
 func NewSidAuxL2(bdID uint16, bridgeIfindex uint32) *SidAuxEntry {
 	entry := &SidAuxEntry{}
@@ -1051,11 +1091,48 @@ func NewSidAuxGtp4e(argsOffset uint8, gtpV4SrcAddr [IPv4AddrLen]uint8, v4srcFrom
 	return entry
 }
 
-// NewSidAuxGtp6d creates an aux entry for End.M.GTP6.D
+// NewSidAuxGtp6d creates an aux entry for End.M.GTP6.D with no SR policy
+// bound: a GTP-U packet without an SRH to the SID goes to the kernel.
 func NewSidAuxGtp6d(argsOffset uint8) *SidAuxEntry {
 	entry := &SidAuxEntry{}
 	entry.Nexthop.Nexthop[0] = argsOffset
 	return entry
+}
+
+// The gtp6d variant of the aux union (src/core/xdp_prog.h): args_offset,
+// num_segments, 6 bytes of padding, src_addr, segments.
+const (
+	gtp6dNumSegmentsOff = 1
+	gtp6dSrcAddrOff     = 8
+	gtp6dSegmentsOff    = gtp6dSrcAddrOff + IPv6AddrLen
+	gtp6dLen            = gtp6dSegmentsOff + MaxSegments*IPv6AddrLen
+)
+
+// NewSidAuxGtp6dPolicy creates an aux entry for End.M.GTP6.D bound to the SR
+// Policy B segments[:numSegments] and the source srcAddr (RFC 9433 §6.3),
+// into which a GTP-U/IPv6 packet without an SRH to the SID is encapsulated.
+func NewSidAuxGtp6dPolicy(argsOffset uint8, srcAddr [IPv6AddrLen]uint8, segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) *SidAuxEntry {
+	entry := NewSidAuxGtp6d(argsOffset)
+	raw := (*[gtp6dLen]byte)(unsafe.Pointer(entry))
+	raw[gtp6dNumSegmentsOff] = numSegments
+	copy(raw[gtp6dSrcAddrOff:gtp6dSegmentsOff], srcAddr[:])
+	for i := range segments {
+		copy(raw[gtp6dSegmentsOff+i*IPv6AddrLen:], segments[i][:])
+	}
+	return entry
+}
+
+// SidAuxGtp6dData extracts the End.M.GTP6.D variant: numSegments 0 means
+// no policy is bound.
+func SidAuxGtp6dData(entry *SidAuxEntry) (argsOffset uint8, srcAddr [IPv6AddrLen]uint8, segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) {
+	raw := (*[gtp6dLen]byte)(unsafe.Pointer(entry))
+	argsOffset = raw[0]
+	numSegments = raw[gtp6dNumSegmentsOff]
+	copy(srcAddr[:], raw[gtp6dSrcAddrOff:gtp6dSegmentsOff])
+	for i := range segments {
+		copy(segments[i][:], raw[gtp6dSegmentsOff+i*IPv6AddrLen:])
+	}
+	return
 }
 
 // NewSidAuxGtp6e creates an aux entry for End.M.GTP6.E
@@ -1274,7 +1351,16 @@ func SidAuxB6PolicyData(entry *SidAuxEntry) *HeadendEntry {
 // re-bind by the SAME owning SID (idempotent re-apply / CACHE update) is
 // allowed and replaces the entry, returning the previous value so the
 // caller can restore it if a later step of its transaction fails. A bind
-// attempt by a different SID is a conflict.
+// attempt by a different SID is a conflict while that SID is a proxy on
+// this circuit. A binding whose SID is not (a crash between the bind and
+// the SID write, or an unbind that failed) belongs to nobody and is taken
+// over the same way. The callers serialize binds (SidFunctionServer.mu),
+// so the owner cannot appear between the check and the update.
+//
+// An End.AD cache row learned on the circuit is dropped whenever the
+// binding changes (another SID, behavior or inner type): its outer header
+// was learned for the old binding. An identical re-apply keeps it, because
+// End.AD drops return packets while the row is missing.
 func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entry *ServiceIngressEntry) (*ServiceIngressEntry, error) {
 	defer m.encapWrote(serviceIngressDst(entry)...)
 	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
@@ -1292,12 +1378,68 @@ func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entr
 		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
 	}
 	if existing.Sid != entry.Sid {
-		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		owned, err := m.proxySIDOwnsCircuit(existing.Sid, key)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		}
 	}
 	if err := m.objs.ServiceIngressMap.Update(&key, entry, ebpf.UpdateAny); err != nil {
 		return nil, fmt.Errorf("failed to update service ingress entry: %w", err)
 	}
+	if ServiceIngressChanged(&existing, entry) {
+		_ = m.objs.AdCacheMap.Delete(&key)
+	}
 	return &existing, nil
+}
+
+// ServiceIngressChanged reports whether next binds a circuit differently
+// from prev in a way that makes an End.AD cache row learned for prev stale:
+// another SID, behavior or inner type.
+func ServiceIngressChanged(prev, next *ServiceIngressEntry) bool {
+	return prev.Sid != next.Sid || prev.Behavior != next.Behavior || prev.InnerTypeMask != next.InnerTypeMask
+}
+
+// DeleteAdCache drops the End.AD cache row of the circuit {ifindex, vlan};
+// a missing row is no error.
+func (m *MapOperations) DeleteAdCache(ifindex uint32, vlanID uint16) error {
+	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
+	return deleteMapKey(m.objs.AdCacheMap, &key)
+}
+
+// proxySIDOwnsCircuit reports whether the SID sid is a proxy SID (End.AS,
+// End.AD, End.AM) whose return circuit is key. Proxy SIDs are /128, so the
+// longest match of sid/128 is the SID's own entry when it exists.
+func (m *MapOperations) proxySIDOwnsCircuit(sid [16]byte, key ServiceIngressKey) (bool, error) {
+	lpm := LpmKeyV6{Prefixlen: 128, Addr: sid}
+	var fn SidFunctionEntry
+	if err := m.objs.SidFunctionMap.Lookup(&lpm, &fn); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	if fn == heldSidEntry || fn.AuxIndex == 0 {
+		return false, nil
+	}
+	switch vinberov1.Srv6LocalAction(fn.Action) {
+	case vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
+	default:
+		return false, nil
+	}
+	var aux SidAuxEntry
+	if err := m.objs.SidAuxMap.Lookup(uint32(fn.AuxIndex), &aux); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the aux of the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	svc := SidAuxServiceData(&aux)
+	return svc.IfaceIn == key.Ifindex && svc.VlanIn == key.VlanId, nil
 }
 
 // RestoreServiceIngress puts back a previously captured binding (rollback
@@ -1893,7 +2035,8 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if exists && cur == heldSidEntry {
 		return false, nil
 	}
-	if exists && m.sidHoldTime > 0 && m.sidIdents != nil {
+	holding := m.sidHoldTime > 0 && m.sidIdents != nil
+	if exists && holding && sidHoldable(key) {
 		if err := m.holdSidLocked(key, cur); err != nil {
 			return false, err
 		}
@@ -1927,6 +2070,10 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		if existed, err = deleteMapKeyExisted(m.objs.SidFunctionMap, key); err != nil {
 			return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 		}
+	}
+	if existed && holding {
+		m.sidLog().Info("SID shorter than the shortest held prefix deleted at once, not held",
+			zap.String("prefix", triggerPrefix), zap.Int("min_held_prefix_len", minHeldSidPrefixLen))
 	}
 
 	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree
@@ -2156,7 +2303,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 46
+const StatsMax = 53
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2173,6 +2320,9 @@ var StatsCounterName = [StatsMax]string{
 	"DECAP_PROTO_DROP", "USID_DROP", "REPLACE_CSID_DROP", "GTP_DROP",
 	"SERVICE_PROXY_DROP", "L2_HAIRPIN_DROP",
 	"REDIRECT_TC_HANDED", "REDIRECT_TC_META_FAIL", "REDIRECT_TC_TX",
+	"ES_FLOOD_HANDED", "ES_FLOOD_META_FAIL", "ES_FLOOD_TC_TX",
+	"SLOT_EMPTY_DROP", "SEGMENTS_LEFT_DROP", "L2_NO_FLOOD_DROP",
+	"LOCAL_HANDOFF_DROP",
 }
 
 type AggregatedStats struct {
@@ -3343,8 +3493,8 @@ func (m *MapOperations) DeleteEcmpLive(groupID uint32) error {
 
 // CreateHeadendL2 adds a headend L2 entry to the map (keyed by port + VLAN).
 // esi is the 10-byte RFC 7432 ESI of this local AC; all-zero means
-// single-homing and skips the side-table write. The BD's local ESI is derived
-// from its ACs (see deriveBdLocalEsi).
+// single-homing and skips the side-table write. The BD's local ESI and port
+// table are derived from its ACs (see deriveBdLocalEsi).
 func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte) error {
 	defer m.encapWrote(headendDst(entry)...)
 	key := buildHeadendL2Key(ifindex, vlanID)
@@ -3371,11 +3521,25 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	} else if err := deleteMapKey(m.objs.HeadendL2ExtMap, key); err != nil {
 		errs = append(errs, fmt.Errorf("failed to delete headend L2 ESI ext: %w", err))
 	}
-	// A plain AC that was already plain cannot change the BD's ESI.
-	if esi != zero || hadESI {
+	// A plain AC that was already plain changes nothing in a BD without a
+	// port on a segment; in one with such a port it can make the BD's
+	// ports mixed, or no longer.
+	if esi != zero || hadESI || m.anyBdLocalEsi(touched) {
 		errs = append(errs, m.settleBdLocalEsi(touched...))
 	}
 	return errors.Join(errs...)
+}
+
+// anyBdLocalEsi reports whether one of bds has a port on a segment (an entry
+// in bd_local_esi_map), or cannot tell.
+func (m *MapOperations) anyBdLocalEsi(bds []uint16) bool {
+	for _, bd := range bds {
+		var v BpfBdLocalEsiVal
+		if err := m.objs.BdLocalEsiMap.Lookup(uint32(bd), &v); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteHeadendL2 removes a headend L2 entry from the map. The BD's local ESI
@@ -3435,47 +3599,6 @@ func (m *MapOperations) settleBdLocalEsi(bds ...uint16) error {
 		delete(m.bdLocalEsiPending, bd)
 	}
 	return errors.Join(errs...)
-}
-
-// deriveBdLocalEsi sets bd_local_esi_map[bd] to the ESI of the BD's AC on a
-// segment with the lowest key, or removes it when none is on a segment. It is
-// the one rule for every change, so a plain AC created or removed never
-// flips the result. The caller holds headendL2Lifecycle.
-func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
-	var (
-		key    HeadendL2Key
-		entry  HeadendEntry
-		first  HeadendL2Key
-		chosen bool
-		esi    [ESILen]byte
-	)
-	iter := m.objs.HeadendL2Map.Iterate()
-	for iter.Next(&key, &entry) {
-		if entry.BdId != bd {
-			continue
-		}
-		var ext BpfHeadendL2ExtVal
-		if err := m.objs.HeadendL2ExtMap.Lookup(&key, &ext); err != nil {
-			if errors.Is(err, ebpf.ErrKeyNotExist) {
-				continue
-			}
-			return fmt.Errorf("read headend_l2 ESI ext for bd %d: %w", bd, err)
-		}
-		if !chosen || key.Ifindex < first.Ifindex || (key.Ifindex == first.Ifindex && key.VlanId < first.VlanId) {
-			chosen, first, esi = true, key, ext.Esi
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("scan headend_l2 for bd %d: %w", bd, err)
-	}
-	bdKey := uint32(bd)
-	if !chosen {
-		return deleteMapKey(m.objs.BdLocalEsiMap, &bdKey)
-	}
-	if err := m.objs.BdLocalEsiMap.Put(&bdKey, &BpfBdLocalEsiVal{Esi: esi}); err != nil {
-		return fmt.Errorf("failed to put bd_local_esi entry: %w", err)
-	}
-	return nil
 }
 
 // HasHeadendL2 reports whether headend_l2_map holds any entry for ifindex,
@@ -4006,6 +4129,12 @@ func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
 }
 
 func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() error, error) {
+	return m.drainBdPeerReverseExceptLocked(bdID, index, nil)
+}
+
+// drainBdPeerReverseExceptLocked is drainBdPeerReverseLocked that leaves the
+// entry of the source keep in place (nil: none).
+func (m *MapOperations) drainBdPeerReverseExceptLocked(bdID, index uint16, keep *[IPv6AddrLen]byte) (func() error, error) {
 	type drained struct {
 		key BdPeerReverseKey
 		val BdPeerReverseVal
@@ -4029,7 +4158,7 @@ func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() err
 	var rVal BdPeerReverseVal
 	iter := m.objs.BdPeerReverseMap.Iterate()
 	for iter.Next(&rKey, &rVal) {
-		if rKey.BdId == bdID && rVal.Index == index {
+		if rKey.BdId == bdID && rVal.Index == index && (keep == nil || rKey.SrcAddr != *keep) {
 			matching = append(matching, drained{key: rKey, val: rVal})
 		}
 	}
@@ -4761,6 +4890,14 @@ func (m *MapOperations) GetSharedReadOnlyMaps() map[string]*ebpf.Map {
 		// BPF_F_RDONLY_PROG, so the kernel refuses a plugin write structurally,
 		// not only the validator.
 		"plugin_endt_vrf_map": m.objs.PluginEndtVrfMap,
+		// Written only by the control plane (SR Policy applier and RPC); a
+		// headend reads the transport SIDs of a headend_entry's policy_id
+		// here, and a miss means "bare service SID", so a plugin must see
+		// the live map, not an empty copy. Its definition in the data plane
+		// has no BPF_F_RDONLY_PROG yet, so only the validator stops a plugin
+		// write: it refuses every write it finds to an integrity map, but it
+		// cannot follow every pointer (plugin-sdk.md, "known gap").
+		"sr_policy_map": m.objs.SrPolicyMap,
 	}
 }
 
@@ -4825,6 +4962,7 @@ func SharedReadOnlyMapNames() []string {
 		"ecmp_live_map",
 		"service_ingress_map",
 		"plugin_endt_vrf_map",
+		"sr_policy_map",
 	}
 }
 
@@ -5087,30 +5225,6 @@ func (m *MapOperations) resolvePluginMap(mapType string) (*ebpf.Map, uint32, uin
 	}
 }
 
-// BdPeerEsiKey identifies a (BD, src_addr) pair for the caller-side
-// ESI lookup table returned by ListBdPeerEsi.
-type BdPeerEsiKey struct {
-	BdId    uint16
-	SrcAddr [IPv6AddrLen]uint8
-}
-
-// ListBdPeerEsi returns a per-peer ESI table built from bd_peer_reverse_map.
-func (m *MapOperations) ListBdPeerEsi() (map[BdPeerEsiKey][ESILen]byte, error) {
-	result := make(map[BdPeerEsiKey][ESILen]byte)
-	var key BdPeerReverseKey
-	var val BdPeerReverseVal
-	iter := m.objs.BdPeerReverseMap.Iterate()
-	for iter.Next(&key, &val) {
-		k := BdPeerEsiKey{BdId: key.BdId}
-		copy(k.SrcAddr[:], key.SrcAddr[:])
-		result[k] = val.Esi
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate bd_peer_reverse_map: %w", err)
-	}
-	return result, nil
-}
-
 // ===== Ethernet Segment (ESI) Map Operations =====
 
 // EsiConfig is the user-facing description of an Ethernet Segment. NewEsiEntry
@@ -5246,6 +5360,9 @@ func (m *MapOperations) GetEsi(esi [ESILen]byte) (*EsiEntry, error) {
 
 // SetEsiDfPe replaces the df_pe_src_addr of an existing ES. Pass an all-zero
 // dfAddr to clear the DF. Returns ErrKeyNotExist if the ESI isn't registered.
+// It reads the entry and writes it back: callers that race a create or
+// delete of the segment serialize with it (vinbero.EthernetSegments' lock).
+// The write only updates, so a delete in between is not undone.
 func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (*EsiEntry, error) {
 	entry, err := m.GetEsi(esi)
 	if err != nil {
@@ -5253,7 +5370,7 @@ func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (
 	}
 	entry.DfPeSrcAddr = dfAddr
 	key := &EsiKey{Esi: esi}
-	if err := m.objs.EsiMap.Put(key, entry); err != nil {
+	if err := m.objs.EsiMap.Update(key, entry, ebpf.UpdateExist); err != nil {
 		return nil, fmt.Errorf("failed to update esi entry: %w", err)
 	}
 	return entry, nil

@@ -6,12 +6,19 @@
 #include <bpf/bpf_helpers.h>
 
 // The hand-over of a packet whose next hop has no neighbour entry, from the
-// XDP program to the tc ingress program of the same port. Two lookups use it
-// (the kind byte says which, for the counters): the inner lookup after a
-// decap into a VRF, described below, and the lookup of a configured
-// adjacency (uA, End.X(REP), End.X-family USD), which the kernel would not
-// repeat either: given the packet, it routes by the destination address, not
-// via the adjacency (endpoint/srv6_endpoint_core.h, endpoint_adj_hand_over).
+// XDP program to the tc ingress program of the same port. Three lookups hand
+// a packet over this way (the kind byte picks tc's counter; the GTP-U one
+// shares the decap kind): the inner lookup after a decap into a VRF,
+// described below; the lookup of a configured adjacency (uA, End.X(REP),
+// End.X-family USD, End.DX4 and End.DX6 with a nexthop, and End.X too when
+// the adjacency is link-local, which bpf_fib_lookup never resolves), which
+// the kernel would not repeat either: given the packet, it routes by the
+// destination address, not via the adjacency
+// (endpoint/srv6_endpoint_core.h, endpoint_adj_hand_over); and the lookup of
+// the GTP-U header End.M.GTP4.E and End.M.GTP6.E build towards the gNB, whose
+// IPv4 packet the kernel would drop as a martian when its source is an
+// address of this node (endpoint/srv6_gtp_encap.h, gtp_e_fib_action, kind
+// DECAP).
 //
 // After End.DT4/DT6/DT46 (or a plugin's L3 decap) looked the inner packet up
 // in a VRF and the lookup answered BPF_FIB_LKUP_RET_NO_NEIGH, the XDP program
@@ -47,6 +54,11 @@
 // A redirect to a device that takes no XDP redirect (core/xdp_redirect.h):
 // tc sends the frame, as it is, with bpf_redirect to ifindex; nh is unused.
 #define DECAP_META_KIND_REDIRECT 3
+// A flood after End.DT2M that must leave out the ports of some Ethernet
+// Segments (l2vpn/es_filter.h): ifindex holds the bridge domain, nh.ipv6_nh
+// the sending PE's address, tags the frame's own VLAN tags. tc sends one
+// copy to each port of the BD the segments' verdicts leave in.
+#define DECAP_META_KIND_ES_FLOOD 4
 
 // The most VLAN tags of a frame that the hand-over of a redirect tells
 // apart (core/xdp_redirect.h); a frame with more counts as this many.

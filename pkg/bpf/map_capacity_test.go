@@ -56,6 +56,7 @@ func TestOverrideMapCapacities(t *testing.T) {
 		"headend_l2_map":          2051,
 		"headend_l2_ext_map":      2051,
 		"bd_local_esi_map":        2051,
+		"bd_es_port_map":          2051,
 		"fdb_map":                 2052,
 		"fdb_owner_map":           2052,
 		"bd_peer_map":             2053,
@@ -111,7 +112,8 @@ func TestOverrideMapCapacities(t *testing.T) {
 // TestControlOnlyResizablePinsNotReferencedByBPF verifies the safety invariant
 // behind MigrateControlOnlyPins: no compiled BPF program references any map in
 // controlOnlyResizablePins, while the BPF-referenced side maps added alongside
-// it (bd_peer_l2_ext_map, headend_l2_ext_map, bd_local_esi_map) are indeed
+// it (bd_peer_l2_ext_map, headend_l2_ext_map, bd_local_esi_map,
+// bd_es_port_map) are indeed
 // referenced by programs and therefore never eligible for in-place swap.
 func TestControlOnlyResizablePinsNotReferencedByBPF(t *testing.T) {
 	spec, err := LoadBpf()
@@ -137,7 +139,7 @@ func TestControlOnlyResizablePinsNotReferencedByBPF(t *testing.T) {
 			t.Errorf("%s is referenced by BPF programs %v and must not be in controlOnlyResizablePins", name, progs)
 		}
 	}
-	for _, name := range []string{"bd_peer_l2_ext_map", "headend_l2_ext_map", "bd_local_esi_map"} {
+	for _, name := range []string{"bd_peer_l2_ext_map", "headend_l2_ext_map", "bd_local_esi_map", "bd_es_port_map"} {
 		if len(referenced[name]) == 0 {
 			t.Errorf("expected BPF programs to reference %s, found none", name)
 		}
@@ -260,6 +262,7 @@ func TestSidFunctionCapacityAboveDefault(t *testing.T) {
 		"headend_l2_map":         objs.HeadendL2Map,
 		"headend_l2_ext_map":     objs.HeadendL2ExtMap,
 		"bd_local_esi_map":       objs.BdLocalEsiMap,
+		"bd_es_port_map":         objs.BdEsPortMap,
 		"bd_peer_map":            objs.BdPeerMap,
 		"bd_peer_owner_map":      objs.BdPeerOwnerMap,
 		"bd_peer_reverse_map":    objs.BdPeerReverseMap,

@@ -54,14 +54,36 @@ func (s *PluginServer) SetCplaneManager(m CplaneManager) {
 	s.cplane = m
 }
 
+// SetCplaneStoreUnavailable records why the daemon runs without the
+// control-plane plugin store it was configured with. The plugin RPCs then
+// answer FailedPrecondition with that reason, which names the path, instead
+// of registering plugins the operator expects to outlive a restart. Call
+// before Setup.
+func (s *PluginServer) SetCplaneStoreUnavailable(err error) {
+	s.cplaneStoreErr = err
+}
+
+// cplaneReady is the error a control-plane plugin RPC answers with when no
+// plugin can run, nil when one can.
+func (s *PluginServer) cplaneReady() error {
+	if s.cplaneStoreErr != nil {
+		return connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("control-plane plugins are off: %w", s.cplaneStoreErr))
+	}
+	if s.cplane == nil {
+		return connect.NewError(connect.CodeUnimplemented,
+			errors.New("control-plane plugins are not enabled on this daemon"))
+	}
+	return nil
+}
+
 // CplanePluginRegister starts or upgrades a control-plane plugin.
 func (s *PluginServer) CplanePluginRegister(
 	ctx context.Context,
 	req *connect.Request[v1.CplanePluginRegisterRequest],
 ) (*connect.Response[v1.CplanePluginRegisterResponse], error) {
-	if s.cplane == nil {
-		return nil, connect.NewError(connect.CodeUnimplemented,
-			errors.New("control-plane plugins are not enabled on this daemon"))
+	if err := s.cplaneReady(); err != nil {
+		return nil, err
 	}
 	msg := req.Msg
 
@@ -134,9 +156,8 @@ func (s *PluginServer) CplanePluginUnregister(
 	ctx context.Context,
 	req *connect.Request[v1.CplanePluginUnregisterRequest],
 ) (*connect.Response[v1.CplanePluginUnregisterResponse], error) {
-	if s.cplane == nil {
-		return nil, connect.NewError(connect.CodeUnimplemented,
-			errors.New("control-plane plugins are not enabled on this daemon"))
+	if err := s.cplaneReady(); err != nil {
+		return nil, err
 	}
 	if err := s.cplane.Unregister(ctx, req.Msg.GetName()); err != nil {
 		return nil, cplaneRPCError(err)
@@ -151,9 +172,8 @@ func (s *PluginServer) CplanePluginList(
 	_ context.Context,
 	_ *connect.Request[v1.CplanePluginListRequest],
 ) (*connect.Response[v1.CplanePluginListResponse], error) {
-	if s.cplane == nil {
-		return nil, connect.NewError(connect.CodeUnimplemented,
-			errors.New("control-plane plugins are not enabled on this daemon"))
+	if err := s.cplaneReady(); err != nil {
+		return nil, err
 	}
 	names := s.cplane.List()
 	sort.Strings(names)
@@ -169,9 +189,8 @@ func (s *PluginServer) CplanePluginStats(
 	_ context.Context,
 	req *connect.Request[v1.CplanePluginStatsRequest],
 ) (*connect.Response[v1.CplanePluginStatsResponse], error) {
-	if s.cplane == nil {
-		return nil, connect.NewError(connect.CodeUnimplemented,
-			errors.New("control-plane plugins are not enabled on this daemon"))
+	if err := s.cplaneReady(); err != nil {
+		return nil, err
 	}
 	var stats []cplane.PluginStats
 	if name := req.Msg.GetName(); name != "" {
@@ -259,9 +278,8 @@ func (s *PluginServer) CplanePluginForget(
 	_ context.Context,
 	req *connect.Request[v1.CplanePluginForgetRequest],
 ) (*connect.Response[v1.CplanePluginForgetResponse], error) {
-	if s.cplane == nil {
-		return nil, connect.NewError(connect.CodeUnimplemented,
-			errors.New("control-plane plugins are not enabled on this daemon"))
+	if err := s.cplaneReady(); err != nil {
+		return nil, err
 	}
 	if err := s.cplane.Forget(req.Msg.GetName()); err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, err)
