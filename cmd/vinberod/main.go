@@ -1024,7 +1024,7 @@ func startBGPRuntime(
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
 	peers := peerPlan.allPeers
-	warnPassiveGracefulRestart(peers, lg)
+	warnPassiveGracefulRestart(peers, peerPlan.allPeerGroups, peerPlan.allDynamicNeighbors, lg)
 	// Registered before the Start attempt so a partial failure (global up,
 	// peers half-added) still gets torn down. Under graceful restart the
 	// sessions close without a NOTIFICATION (gobgp.Session.Stop), so the
@@ -1711,24 +1711,51 @@ type peerListener interface {
 // warnPassiveGracefulRestart logs one warning for each neighbor that is
 // passive and negotiates graceful restart for at least one of its families
 // (the families whose forwarding state the neighbor keeps for this node, as
-// the capability lists them). After a restart such a session comes
-// back only when the neighbor (the helper) connects, and some helpers do not
-// connect while they wait for a restarting peer: the session then stays down
-// until their wait, the Restart Time this node advertises, is over, and by
-// then this node may have removed the earlier run's state for the neighbor's
-// routes (settings.graceful_restart.restart_time_sec).
-func warnPassiveGracefulRestart(peers []bgp.PeerConfig, lg *zap.Logger) {
+// the capability lists them), and for each dynamic neighbor range whose
+// peer group does: this node never connects to a range neighbor. passive
+// and the families count as the neighbor gets them, from its peer group or
+// by default. After a restart such a session comes back only when the
+// neighbor (the helper) connects, and some helpers do not connect while
+// they wait for a restarting peer: the session then stays down until their
+// wait, the Restart Time this node advertises, is over, and by then this
+// node may have removed the earlier run's state for the neighbor's routes
+// (settings.graceful_restart.restart_time_sec).
+func warnPassiveGracefulRestart(peers []bgp.PeerConfig, peerGroups []bgp.PeerGroupConfig, ranges []bgp.DynamicNeighborConfig, lg *zap.Logger) {
+	pgIndex := make(map[string]bgp.PeerGroupConfig, len(peerGroups))
+	for _, pg := range peerGroups {
+		pgIndex[pg.Name] = pg
+	}
 	for _, p := range peers {
-		if !p.Passive || p.GracefulRestart == nil ||
-			!slices.ContainsFunc(p.Families, func(f bgp.Family) bool { return slices.Contains(p.GracefulRestart.Families, f) }) {
+		if !p.Passive && !pgIndex[p.PeerGroup].Passive {
 			continue
 		}
-		lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+
-			"and some helpers do not connect while they wait for a restarting peer, so the session can stay down "+
-			"until the Restart Time is over",
-			zap.String("neighbor", p.Key()),
-			zap.Uint32("restart_time_sec", p.GracefulRestart.RestartTimeSec))
+		warnPassiveGRNeighbor(p, pgIndex, zap.String("neighbor", p.Key()), lg)
 	}
+	for _, dn := range ranges {
+		// A range neighbor negotiates graceful restart only for the
+		// families of its peer group: a group without families sends no
+		// tuple.
+		pg, ok := pgIndex[dn.PeerGroup]
+		if !ok || len(pg.Families) == 0 {
+			continue
+		}
+		member := bgp.PeerConfig{PeerGroup: pg.Name, GracefulRestart: pg.GracefulRestart}
+		warnPassiveGRNeighbor(member, pgIndex, zap.String("dynamic_neighbor_prefix", dn.Prefix), lg)
+	}
+}
+
+// warnPassiveGRNeighbor logs the warning of warnPassiveGracefulRestart for
+// p, which this node does not connect to, when it negotiates graceful
+// restart for one of its families.
+func warnPassiveGRNeighbor(p bgp.PeerConfig, pgIndex map[string]bgp.PeerGroupConfig, who zap.Field, lg *zap.Logger) {
+	if p.GracefulRestart == nil || len(effectiveRestartFamilies(p, pgIndex)) == 0 {
+		return
+	}
+	lg.Warn("graceful restart with a passive neighbor: after a restart this node waits for the neighbor to connect, "+
+		"and some helpers do not connect while they wait for a restarting peer, so the session can stay down "+
+		"until the Restart Time is over",
+		who,
+		zap.Uint32("restart_time_sec", p.GracefulRestart.RestartTimeSec))
 }
 
 // addBGPPeersThenListen registers every neighbor with the started speaker,
