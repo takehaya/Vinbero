@@ -1393,7 +1393,9 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	if p.ops.pruneFlushesOwner() {
 		m.ownerFlushed(reg.Name)
 	}
-	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
+	// What an event the predecessor was not handed said comes with the replay.
+	// Only under an input policy may an output rest on an input that failed.
+	if old != nil && p.ops.strictInputs && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
 	return nil
