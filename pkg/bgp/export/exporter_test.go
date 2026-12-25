@@ -373,8 +373,8 @@ func TestOnRouteAdvertisesIPv4LinkLocalPrefixes(t *testing.T) {
 				t.Fatalf("advertised %+v and withdrew %+v, want %s advertised", adv.advertised, adv.withdrawn, cidr)
 			}
 			want := bgp.RouteKey{Family: bgp.FamilyVPNv4, Prefix: cidr, RD: "65000:7"}
-			if got := adv.advertised[0].Key(); got != want {
-				t.Fatalf("advertised %+v, want %+v", got, want)
+			if got := adv.advertised[0]; got.Key() != want || !slices.Equal(got.RTs, []string{"65000:100"}) {
+				t.Fatalf("advertised %+v with RTs %v, want %+v with RT 65000:100", got.Key(), got.RTs, want)
 			}
 			e.OnRoute(testTable, prefix, false)
 			if len(adv.withdrawn) != 1 || adv.withdrawn[0] != want {
