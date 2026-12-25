@@ -103,7 +103,14 @@ func newDecapLive(t *testing.T, inVRF bool) *decapLive {
 func newLiveNode(t *testing.T) *decapLive {
 	t.Helper()
 	requireScratchNetns(t)
-	e := &decapLive{t: t, h: newXDPTestHelperWithStats(t)}
+	return newLiveNodeWith(t, newXDPTestHelperWithStats(t))
+}
+
+// newLiveNodeWith is newLiveNode on the collection of h.
+func newLiveNodeWith(t *testing.T, h *xdpTestHelper) *decapLive {
+	t.Helper()
+	requireScratchNetns(t)
+	e := &decapLive{t: t, h: h}
 	setSysctl(t, "/proc/sys/net/ipv6/conf/default/accept_dad", "0")
 	enableIPForwarding(t)
 

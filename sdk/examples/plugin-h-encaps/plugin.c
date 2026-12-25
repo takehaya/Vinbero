@@ -10,11 +10,20 @@
 // headend_v4 plugin slot it lets the cost of a plugin slot be compared with
 // the built-in program (pkg/bpf/plugin_slot_bench_test.go).
 //
-// Two differences from the built-in, both deliberate:
-//   - No SR Policy steering. A headend entry with a policy_id is dropped.
+// Three differences from the built-in, all deliberate:
+//   - No SR Policy steering. A headend entry with a policy_id is dropped,
+//     unless the packet comes from a tenant AC (next item).
 //   - No redirect. A plugin cannot call bpf_redirect (ForbiddenHelpers), so
 //     when the FIB resolves the first segment the packet goes to the
-//     kernel, which forwards it. The built-in redirects it from XDP instead.
+//     kernel, which forwards it. The built-in redirects it from XDP instead,
+//     with the next hop's MAC addresses; the plugin leaves the frame's own.
+//   - No tenant VRF. A packet from a tenant AC (vrf_id != 0) goes to the
+//     built-in H.Encaps and gets what the built-in gives a tenant packet:
+//     an outer lookup in the main table and, normally, a redirect from
+//     XDP. Handed to the kernel by the plugin, the outer header would
+//     be routed in the VRF table of the ingress port when that port is
+//     enslaved to the VRF device: a table that ends in an unreachable
+//     default and may hold a tenant route that covers the SID.
 
 #include <linux/types.h>
 #include <linux/bpf.h>
@@ -82,7 +91,6 @@ static __always_inline int plugin_h_encaps_segments(void *dst, void *data_end,
 struct plugin_h_encaps_args {
     __u16 inner_total_len;
     __u16 l3_offset;
-    __u32 vrf_id;
 };
 
 static __noinline int plugin_h_encaps_encap(struct xdp_md *ctx, struct ethhdr *saved_eth,
@@ -124,8 +132,15 @@ static __noinline int plugin_h_encaps_encap(struct xdp_md *ctx, struct ethhdr *s
     __builtin_memcpy(eth, saved_eth, sizeof(*eth));
     eth->h_proto = bpf_htons(ETH_P_IPV6);
 
+    // A resolved lookup writes the next hop's MAC addresses, and the frame
+    // must not carry them to the kernel: addressed to another host, it would
+    // be dropped as PACKET_OTHERHOST instead of forwarded. So the lookup
+    // writes them into a scratch header and the frame keeps the addresses it
+    // came in with. Only vrf 0 gets here, whose lookup runs on the ingress
+    // port as the kernel's own does.
+    struct ethhdr next_hop;
     __u32 oif;
-    int fib = srv6_fib_lookup_encap(ctx, outer, eth, &oif, args->vrf_id);
+    int fib = srv6_fib_lookup_encap(ctx, outer, &next_hop, &oif, 0);
     return fib == FIB_RESULT_DROP ? XDP_DROP : XDP_PASS;
 }
 
@@ -133,6 +148,14 @@ static __always_inline int plugin_h_encaps_v4(struct xdp_md *ctx, struct ethhdr 
                                               struct iphdr *iph, struct headend_entry *entry,
                                               __u32 vrf_id, __u16 l3_offset)
 {
+    // A packet from a tenant AC goes to the built-in H.Encaps (see the
+    // differences above), with or without a policy. It reads the same entry
+    // from tctx.
+    if (vrf_id != 0) {
+        bpf_tail_call(ctx, &headend_v4_progs, SRV6_HEADEND_BEHAVIOR_H_ENCAPS);
+        // Only reached when the built-in's slot is empty.
+        return XDP_DROP;
+    }
     if (entry->policy_id != 0)
         return XDP_DROP;
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
@@ -143,7 +166,6 @@ static __always_inline int plugin_h_encaps_v4(struct xdp_md *ctx, struct ethhdr 
     struct plugin_h_encaps_args args = {
         .inner_total_len = bpf_ntohs(iph->tot_len),
         .l3_offset = l3_offset,
-        .vrf_id = vrf_id,
     };
     return plugin_h_encaps_encap(ctx, &saved_eth, entry, &args);
 }
