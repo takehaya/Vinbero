@@ -83,6 +83,22 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 	records = protowire.AppendTag(records, 9, protowire.BytesType)
 	records = protowire.AppendBytes(records, group)
 	cases["packed records of one source"] = records
+	// The same field alternating packed and unpacked: each unpacked value
+	// grows the slice a packed record left full.
+	group = protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), "k")
+	for range 1500 {
+		group = protowire.AppendTag(group, 3, protowire.BytesType)
+		group = protowire.AppendBytes(group, []byte{0})
+		group = protowire.AppendTag(group, 3, protowire.VarintType)
+		group = protowire.AppendVarint(group, 0)
+	}
+	cases["packed and unpacked sources"] = protowire.AppendBytes(protowire.AppendTag(nil, 9, protowire.BytesType), group)
+	// Fields the chunk does not define, kept as unknown bytes.
+	var unknown []byte
+	for range 200_000 {
+		unknown = protowire.AppendVarint(protowire.AppendTag(unknown, 11, protowire.VarintType), 0)
+	}
+	cases["unknown fields"] = unknown
 	for name, raw := range cases {
 		cost, err := chunkCost(raw)
 		if err != nil {

@@ -1373,7 +1373,7 @@ local SID の宣言には、plugin が持っている SID の数までも入れ�
 宣言の大きさは許される entry 1 件あたり 3072 byte までで、16 MiB を下回りません。大きさは wire の
 byte 数ではなく、復号したときに host が確保する量で数えます (message ごとの構造体、文字列、
 repeated field の配列)。空の entry は wire では 2 byte でも復号すると 100 byte を超えるからです。
-10 個の segment を持つ headend は約 1.9 KiB です。host は chunk を復号する前にこの大きさと
+10 個の segment を持つ headend は約 1.2 KiB です。host は chunk を復号する前にこの大きさと
 transaction の有無を調べ、超える chunk は復号せずに拒否します。
 envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
 既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。

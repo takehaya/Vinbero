@@ -1425,7 +1425,7 @@ set can be declared again after the quota is lowered.
 A declaration's size limit is 3072 bytes per allowed entry, and the limit is never below 16 MiB. The size
 is not the wire size but what the host allocates to decode it (the struct of each message, strings, and the
 arrays of repeated fields), because an empty entry is 2 bytes on the wire and over 100 decoded. A headend
-with ten segments is about 1.9 KiB. The host checks this size and that the transaction exists before it
+with ten segments is about 1.2 KiB. The host checks this size and that the transaction exists before it
 decodes a chunk, and refuses a chunk over the limit without decoding it.
 With an old host that does not send the envelope's `max_paths`, or a guest built with an old SDK
 that does not know the field, the default stays at 4096 paths, so holding more routes than that

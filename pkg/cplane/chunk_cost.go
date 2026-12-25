@@ -48,10 +48,16 @@ func messageCost(raw []byte, md protoreflect.MessageDescriptor, depth int) (int,
 	if depth > costMaxDepth {
 		return 0, fmt.Errorf("message nested deeper than %d", costMaxDepth)
 	}
-	cost := len(raw) + structSize(md)
-	// lists counts the elements of each repeated field so far.
-	var lists [countedFields]int
-	var appended [countedFields]bool
+	cost := structSize(md)
+	if depth == 0 {
+		// The wire bytes once, which stand for the string and bytes
+		// values the decoder copies out of them.
+		cost += len(raw)
+	}
+	// lists holds the length and capacity of each repeated field's slice
+	// as the decoder grows it, and unknown the unknown fields it keeps.
+	var lists [countedFields]struct{ n, c int }
+	unknown := 0
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		if n < 0 {
@@ -65,7 +71,10 @@ func messageCost(raw []byte, md protoreflect.MessageDescriptor, depth int) (int,
 		raw = raw[n+m:]
 		fd := md.Fields().ByNumber(num)
 		if fd == nil {
-			continue // kept as unknown bytes, counted as wire bytes
+			// Appended to the message's unknown bytes, which grow as a
+			// slice does.
+			unknown += n + m
+			continue
 		}
 		c, elements, err := fieldCost(fd, typ, value, depth)
 		if err != nil {
@@ -80,22 +89,26 @@ func messageCost(raw []byte, md protoreflect.MessageDescriptor, depth int) (int,
 			cost += elements * maxGrowth * size
 			continue
 		}
+		l := &lists[num]
 		if isPacked(fd, typ) {
-			// Each packed record reallocates the slice to its new length
-			// at once, copying what it held: records of one value each
-			// cost the square of their number.
-			alloc, _ := allocSize((lists[num]+elements)*size, scan)
+			// Each packed record reallocates the slice to exactly its new
+			// length (make, not append), copying what it held: records of
+			// one value each cost the square of their number.
+			alloc, _ := allocSize((l.n+elements)*size, scan)
 			cost += alloc
-		} else {
-			appended[num] = true
+			l.n += elements
+			l.c = l.n
+			continue
 		}
-		lists[num] += elements
+		if l.n+1 > l.c {
+			alloc, usable := allocSize(nextCap(l.n+1, l.c)*size, scan)
+			cost += alloc
+			l.c = usable / size
+		}
+		l.n++
 	}
-	for num, k := range lists {
-		if appended[num] {
-			size, scan := elementSize(md.Fields().ByNumber(protowire.Number(num)))
-			cost += growthCost(k, size, scan)
-		}
+	if unknown > 0 {
+		cost += growthCost(unknown, 1, false)
 	}
 	return cost, nil
 }

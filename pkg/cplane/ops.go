@@ -518,16 +518,17 @@ const (
 // bytes, which bound nothing: an empty entry is two bytes on the wire and
 // over a hundred decoded. The limit grows with the entry limit, so a
 // declaration the quota admits is not refused for its size: 3072 bytes per
-// entry hold a headend with ten full-length segments (about 1.9 KiB
-// decoded from 514 wire bytes, 2.5 KiB as a composition's forwarding
-// headend), against about 350 for a typical headend. At the entry ceiling
-// that is 384 MiB.
+// entry hold a headend with ten full-length segments (about 1.2 KiB
+// decoded from 514 wire bytes, 1.3 KiB as a composition's forwarding
+// headend) with room for larger advertisements. At the entry ceiling that
+// is 384 MiB.
 const (
 	minTransactionBytes   = 16 << 20
 	transactionEntryBytes = 3072
 )
 
-// byteLimit is how many wire bytes a transaction of kind may carry.
+// byteLimit is how many bytes a transaction of kind may hold, as
+// chunkCost charges them.
 func (p *PluginOps) byteLimit(kind v1.PluginApplyKind) int {
 	if p.maxBytes > 0 {
 		return p.maxBytes
