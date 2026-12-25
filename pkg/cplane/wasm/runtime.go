@@ -364,8 +364,9 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 	// WASM executions. Normal plugin logs use vinbero.log and its rate limit.
 	instCtx, cancelInst := inst.callContext(ctx)
 	mod, err := rt.InstantiateModule(instCtx, compiled, modCfg)
+	failed := callFailed(instCtx, err)
 	cancelInst()
-	if err != nil {
+	if failed {
 		_ = rt.Close(ctx)
 		return nil, fmt.Errorf("wasm: instantiate %q: %w", cfg.Name, inst.classify(instCtx, err))
 	}

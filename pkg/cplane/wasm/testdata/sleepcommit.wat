@@ -1,6 +1,6 @@
-;; Sleeps through WASI poll_oneoff for far longer than any call budget and
-;; then declares the batch it was handed, so a test can check that a commit
-;; made after the budget ran out does not apply.
+;; Declares the batch it was handed, sleeps through WASI poll_oneoff for far
+;; longer than any call budget and then commits, so a test can check that a
+;; commit made after the budget ran out does not apply.
 (module
   (import "wasi_snapshot_preview1" "poll_oneoff"
     (func $poll (param i32 i32 i32 i32) (result i32)))
@@ -32,13 +32,13 @@
 
   (func (export "handle_events") (param $ptr i32) (param $len i32) (result i64)
     (local $gen i64)
-    (call $sleep)
     (local.set $gen (call $begin (i32.const 0)))
     (if (i64.eqz (local.get $gen)) (then (return (i64.const 0))))
     (if (i32.ne (call $put (local.get $gen) (local.get $ptr) (local.get $len)) (i32.const 0))
       (then
         (call $abort (local.get $gen))
         (return (i64.const 0))))
+    (call $sleep)
     (drop (call $commit (local.get $gen)))
     (i64.const 0))
 

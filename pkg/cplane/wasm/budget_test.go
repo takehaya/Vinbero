@@ -108,7 +108,10 @@ func TestCommitAfterTheBudgetRanOutIsRefused(t *testing.T) {
 	// it and returned success.
 	for range 20 {
 		ops := &recordingOps{}
-		inst := mustInstantiate(t, "sleepcommit", Config{Ops: ops, Limits: Limits{CallTimeout: 5 * time.Millisecond}})
+		inst := mustInstantiate(t, "sleepcommit", Config{Ops: ops})
+		// A short budget for this call only: instantiation under it could
+		// run out on a loaded runner before the late commit is reached.
+		inst.limits.CallTimeout = 5 * time.Millisecond
 		_, err := inst.HandleEvents(context.Background(), []byte("x"))
 		_, _, commits, _ := ops.snapshot()
 		if len(commits) != 0 {
