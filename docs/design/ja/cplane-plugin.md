@@ -770,7 +770,8 @@ input policy を持つ plugin を restore するとき、host は replay の前�
   記録 (store の名前ごとの印) がある plugin です。同じ名前の plugin がこの daemon
   で動いていない登録に限ります。daemon の起動時の restore と、restore できなかった
   plugin を operator が登録し直す場合です。印が無いとき (印を書く前の build から
-  の upgrade) と、印を読めないときは、これまでどおり消します。
+  の upgrade) と、印を読めないときは、headend の entry をこれまでどおり消します。
+  local SID は、印の有無によらず次のように残します。
 - 復元では、owner の headend の entry のうち、新しい登録の scope に入るものを、
   出力 1 つごとに 1 つの group にします。この group は source を持ちません。永続
   inventory に残っている local SID も、新しい登録の scope に入るものは消さずに
@@ -783,7 +784,8 @@ input policy を持つ plugin を restore するとき、host は replay の前�
   残します。graceful restart が無効なら、起動した時点で決まったものとします。
   決まった後に始まった replay の最初の完全な宣言で、引き取られなかった group を
   消します。replay がどうなっても、決まってから 5 秒たてば残りの復元 group と
-  未引き継ぎの local SID を消します。
+  未引き継ぎの local SID を消します。local SID の宣言が復元した SID を外すと、その SID は
+  すぐに消します。
 
 `settings.graceful_restart.enabled` のときは、plugin の EVPN の entry
 (`PluginEvpnForward`) も、daemon の再起動をまたいで同じように残します。composition は
@@ -822,8 +824,10 @@ operator から見える制限は次の 3 つです。
   場合を含みます)、復元した group と未引き継ぎの local SID はほかの出力と一緒に
   消えます。replay で宣言し直すまで戻りません。
 - 引き取るのは、同じ名前の plugin が動いていない登録だけです。復元した group や
-  未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、owner の出力を
-  すべて消し、新しい登録の replay で作り直します。
+  未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、復元した group と
+  owner のほかの出力を消し、新しい登録の replay で作り直します。新しい scope に入る local
+  SID は、input policy を持つ plugin のほかの置き換えと同じく残し、replay が 5 秒以内に
+  宣言しなければ消します。
 
 ## ABI
 
@@ -1767,7 +1771,7 @@ built-in に届きません。
   input policy は登録されている間は変えられないので、同じ名前の登録は必ずこの flush を行います。
   再試行の状態は memory にだけ持ち、保存しません。
   削除の途中で daemon が止まっても、次の起動で登録を restore し、その登録が replay の前に owner を flush します。
-  ただし、前回の run で group を宣言した plugin は、残った headend を復元した group として引き取ります。
+  ただし、前回の run で group を宣言した plugin は、残った headend を復元した group として引き取ります。inventory に残っている local SID は、その印の有無によらず残します。
   詳しくは [daemon の再起動と復元した group](#daemon-の再起動と復元した-group) を見てください。
 - 登録の更新では、新しい instance が旧 instance より先に current になります。
   新しい instance が owner の状態を書いたり消したりできるのは、旧 instance を止めて状態の引継ぎ (または権限外の撤去) を終えてからです。
@@ -2264,11 +2268,15 @@ VRF へ decap されるからです。名前は handover と同じく新しい g
 無くなった) があると宣言は失敗しますが、宣言が変えずに繰り返す他の復元済み SID は名前の順に関係なく
 引き継ぐので、plugin が失敗する SID を宣言し続ける間も grant を持って転送を続けます。
 
-この引き継ぎが効くのは、input policy を持たない plugin だけです。input policy を持つ
-plugin は、restore が登録まで進むと、前の generation が無いので scope の prune が flush に
-なり、local SID を含む状態をいったん全部消してから、replay の後の宣言で作り直します。その間、
-その plugin の SID は止まり、SID を使う経路も広報しません。restore が登録の前に失敗した
-plugin は、状態を消さずに持ったまま、経路を広報しません。
+input policy を持つ plugin も、復元した local SID を引き継ぎます。key を持つ group を宣言した
+という印が store にあるかどうかによりません ([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。
+restore が登録まで進むと、新しい登録の scope に入る local SID は install されたまま残ります。
+plugin が同じ内容で宣言し直した SID は、その場で引き継ぎ、decap の grant を書き直します (grant
+の map は pin しません)。scope の外の SID は
+すぐに消します。広告と service entry は消す (graceful restart で残す EVPN の entry を除きます)
+ので、SID を使う経路は、replay の後の宣言で初めて広報し直します。headend の entry を復元した
+group として残すのは、印があるときだけです。plugin の宣言が外した復元 SID はその宣言で消し、
+plugin が一度も宣言しない復元 SID は、graceful restart の同期が決まってから 5 秒たてば消します。restore が登録の前に失敗した plugin は、状態を消さずに持ったまま、経路を広報しません。
 
 daemon は plugin を BGP の neighbor を足す前に restore し、すべての plugin が最初の宣言を
 反映するまで、全体で最大 5 秒待ちます。plugin の SID で広報する VRF の経路を、この node の

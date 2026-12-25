@@ -795,8 +795,9 @@ the host now takes over the headend without deleting it.
   that it declared groups with keys in the previous run. It is limited to registrations where
   no plugin of the same name is running in this daemon: the restore at daemon startup, and an
   operator registering again a plugin that could not be restored. When there is no mark (an
-  upgrade from a build before the mark was written) or the mark cannot be read, the outputs are
-  deleted as before.
+  upgrade from a build before the mark was written) or the mark cannot be read, the headend
+  entries are deleted as before. The local SIDs are kept as described below with or without the
+  mark.
 - On restore, among the owner's headend entries, those within the new registration's scope
   become one group per output. These groups have no sources. Local SIDs remaining in the
   persistent inventory that are within the new registration's scope are also kept rather than
@@ -809,7 +810,8 @@ the host now takes over the headend without deleting it.
   synchronization is settled. If graceful restart is disabled, it counts as settled at
   startup. The first complete declaration of a replay started after it is settled deletes the
   groups that were not taken over. Whatever happens to the replay, the remaining restored groups
-  and local SIDs not yet taken over are deleted 5 seconds after it is settled.
+  and local SIDs not yet taken over are deleted 5 seconds after it is settled. A declaration of
+  local SIDs that leaves a restored SID out deletes it at once.
 
 With `settings.graceful_restart.enabled`, the EVPN entries of a plugin (`PluginEvpnForward`)
 are kept across the daemon's restart in the same way. This needs no mark, because a composition
@@ -850,7 +852,9 @@ There are three limits an operator sees.
   other outputs. They do not come back until the replay declares them again.
 - Only registrations where no plugin of the same name is running take over. Registering
   again, while it is running, a plugin that has restored groups or local SIDs not yet taken
-  over deletes all of the owner's outputs and rebuilds them from the new registration's replay.
+  over deletes the restored groups and the owner's other outputs and rebuilds them from the new
+  registration's replay. Its local SIDs within the new scope are kept as for any replacement of
+  a plugin with an input policy, and go if the replay does not declare them within 5 seconds.
 
 ## ABI
 
@@ -1832,7 +1836,7 @@ Refresh, for example from another plugin's `unregister`.
   The input policy cannot be changed while the plugin is registered, so a registration under the same name always performs this flush.
   The retry state is kept only in memory and is not persisted.
   If the daemon stops in the middle of the deletion, the next startup restores the registration, and that registration flushes the owner before the replay.
-  However, a plugin that declared groups in the previous run takes over the remaining headend as restored groups.
+  However, a plugin that declared groups in the previous run takes over the remaining headend as restored groups, and the local SIDs still in the inventory are kept with or without that mark.
   See [Daemon restart and restored groups](#daemon-restart-and-restored-groups) for details.
 - On a registration update, the new instance becomes current first, before the old instance is stopped.
   The new instance can write or delete the owner's state only after the old instance has stopped and the state takeover (or the removal of what is out of permission) has finished.
@@ -2324,12 +2328,17 @@ restart. A SID that cannot be applied (its locator or VRF is gone) still fails t
 other restored SIDs the declaration repeats unchanged are taken over regardless of name order, so they
 keep forwarding with their grants while the plugin keeps declaring the failing one.
 
-This takeover works only for plugins without an input policy. For a plugin with an input policy, once
-restore gets as far as registration, there is no previous generation, so the scope prune becomes a
-flush: all state, local SIDs included, is deleted once and rebuilt by the declarations after the replay.
-Meanwhile, that plugin's SIDs are down, and routes using the SIDs are not advertised either. A plugin
-whose restore failed before registration keeps its state without deleting it and does not advertise
-routes.
+A plugin with an input policy takes over its restored local SIDs too, whether or not the store marks
+it as having declared keyed groups ([Daemon restart and restored groups](#daemon-restart-and-restored-groups)).
+Once restore gets as far as registration, its local SIDs within the new registration's scope stay
+installed, and those it declares again with the same content are taken over in place and get their
+decap grants back (the grant map is not pinned). Those outside the scope are deleted at once. Its advertisements and service entries are
+deleted (except the EVPN entries kept with graceful restart), so the routes using its SIDs are
+advertised again only by its declarations after the replay. Its headend entries are kept as restored
+groups only with the mark. A restored SID that a declaration of the plugin leaves out is deleted by
+that declaration, and one the plugin never declares is deleted 5 seconds after graceful restart
+synchronization is settled. A plugin whose restore failed before registration keeps its state without
+deleting it and does not advertise routes.
 
 The daemon restores plugins before adding BGP neighbors and waits at most 5 seconds until every plugin
 has applied its first declaration. This gets the VRF routes advertised with plugin SIDs into BGP before this
