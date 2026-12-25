@@ -32,7 +32,7 @@ var _ esPeerInventory = (*bpf.MapOperations)(nil)
 // received are added, and the end of the hold removes the ones no RT4
 // brought back. A segment's hold ends at once when the DF the earlier run
 // elected loses its last RT4 (that PE left the segment), and at an es
-// create or es delete of it (ReelectDF).
+// create, es delete, es df-set or es df-clear of it (endHoldLocked).
 //
 // The members of a segment that is not held are taken as written too, so
 // syncESPeers removes those no RT4 brings back. Call before the BGP session
@@ -103,6 +103,18 @@ func (a *Applier) heldDFLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, df net
 		return df, false
 	}
 	return netip.AddrFrom16(earlier), true
+}
+
+// endHoldLocked ends esi's hold for an operator's write of the segment (es
+// create, es delete, es df-set, es df-clear): what the earlier run elected
+// no longer stands over it. It reports whether esi was held. Caller holds
+// esMu.
+func (a *Applier) endHoldLocked(esi [bpf.ESILen]byte) bool {
+	if _, held := a.evpn.esHeld[esi]; !held {
+		return false
+	}
+	delete(a.evpn.esHeld, esi)
+	return true
 }
 
 // endHoldIfDFGoneLocked ends the hold of peer's segment when peer is the DF

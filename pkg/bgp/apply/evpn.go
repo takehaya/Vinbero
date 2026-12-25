@@ -1628,7 +1628,7 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	// The operator wrote the segment: its DF holds again until another
 	// PE's RT4 is there to elect from.
 	delete(a.evpn.esElected, esi)
-	delete(a.evpn.esHeld, esi)
+	a.endHoldLocked(esi)
 	entry := a.syncESAttachmentLocked(esi)
 	a.electDF(esi, entry)
 }
@@ -1638,6 +1638,9 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 func (a *Applier) ElectRestoredDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
+	// The start wrote the segment from the state file: its DF holds again
+	// until another PE's RT4 is there to elect from, as after es create.
+	delete(a.evpn.esElected, esi)
 	entry := a.syncESAttachmentLocked(esi)
 	a.electDF(esi, entry)
 }
@@ -1652,6 +1655,10 @@ func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) erro
 	defer a.evpn.esMu.Unlock()
 	if err := write(); err != nil {
 		return err
+	}
+	// The operator's DF is not to be overridden by the earlier run's.
+	if a.endHoldLocked(esi) {
+		a.syncESPeers()
 	}
 	// With RT4s of other PEs election still decides: at the next RT4, or
 	// when they are withdrawn, as after es create.

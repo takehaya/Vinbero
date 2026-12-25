@@ -272,3 +272,43 @@ func TestKeepEarlierDF_InterimDFWithdrawnKeepsTheHold(t *testing.T) {
 		t.Errorf("held %v, want the segment still held", a.evpn.esHeld)
 	}
 }
+
+// es df-set during the hold ends it: the DF the operator writes is not put
+// back by the earlier run's at the next RT4, such as when that DF went away
+// while this PE was down and its RT4 never comes back.
+func TestKeepEarlierDF_DFSetEndsTheHold(t *testing.T) {
+	a, fh := restartedESApplier(t, true, nil)
+	if err := a.WriteOperatorDF(testESI, func() error { // es df-set fd00:9:9::
+		_, err := fh.SetEsiDfPe(testESI, netip.MustParseAddr("fd00:9:9::").As16())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.evpn.esHeld) != 0 {
+		t.Errorf("held %v after es df-set, want none", a.evpn.esHeld)
+	}
+	if hasESPeer(fh, "fd00:2:2::") {
+		t.Error("the earlier run's member stays after es df-set ended the hold")
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:a:a::")})
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s after the next RT4, want this PE fd00:9:9::, not the earlier run's DF", got)
+	}
+}
+
+// The restored segments are elected at start as after es create: an RT4 of
+// another PE that came and went before then does not keep the recorded
+// operator DF from holding again.
+func TestElectRestoredDF_OperatorDFHoldsAgain(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:9:9::")
+	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{
+		testESI: netip.MustParseAddr("fd00:2:2::").As16(),
+	}})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:a:a::")})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fd00:a:a::")})
+	a.ElectRestoredDF(testESI)
+	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
+		t.Errorf("DF = %s after the restored election, want the operator's fd00:2:2::", got)
+	}
+}
