@@ -125,6 +125,22 @@ func (p *PluginOps) askRecoveryAfterStrictFailureLocked(reason string, now time.
 	}
 }
 
+// replayCannotPublishLocked asks for another replay when one began while
+// the cleanup was owed and no replay is asked for. It counts as a replay
+// that failed, and waits like one: a cleanup that keeps failing now and
+// then must not start a replay each time. The caller holds p.mu.
+func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
+	r := &p.recovery
+	r.failedSince = true
+	if !r.recoveredAt.IsZero() && now.Sub(r.recoveredAt) >= inputRecoveryQuiet {
+		r.failures = 0
+	}
+	r.recoveredAt = time.Time{}
+	r.failures++
+	p.inputRecoveryReplay = true
+	r.at = now.Add(r.wait(r.failures))
+}
+
 // noteRecoveredLocked ends the failures of a run when a replay made the
 // input ready. The caller holds p.mu.
 func (p *PluginOps) noteRecoveredLocked(now time.Time) {

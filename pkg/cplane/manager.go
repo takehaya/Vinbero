@@ -1728,6 +1728,10 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		for _, ev := range batch.Events {
 			if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY && ev.ReplaySource == ReplaySourceBGP {
 				ops.beginInputReplay()
+				// A replay that began during a cleanup asked for another.
+				m.mu.Lock()
+				m.armInputRecoveryLocked(p)
+				m.mu.Unlock()
 			}
 		}
 		return p.input.prepare(batch)

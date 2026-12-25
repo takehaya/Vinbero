@@ -748,8 +748,11 @@ plugin's stats (`input_fault`) shows, after the cause, the time until the next r
 number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a reason is
 `the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done
-cannot be published, so the host replays once more after the deletion. A plugin the host stopped (dead) is not replayed, and its input fault
-stays the cause it was stopped for.
+cannot be published, so the host replays once more after the deletion; that replay waits as one
+after a replay that failed again, so a deletion that fails now and then does not cost a replay each
+time. A replay whose reading of the rib fails is retried on its own schedule (100 ms, doubling, at
+most 5 seconds) until a reading succeeds, without the wait of the fault. A plugin the host stopped
+(dead) is not replayed, and its input fault stays the cause it was stopped for.
 
 T_stale is set by the input policy's `stale_seconds`. 0 means 5 seconds, and the allowed range
 is 1 to 30 seconds (only 0 under `STRICT`). It is used both as the grace period for waiting on

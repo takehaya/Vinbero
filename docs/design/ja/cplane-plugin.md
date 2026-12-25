@@ -725,8 +725,10 @@ stats の入力障害 (`input_fault`) には、原因の後に次の replay ま�
 起きた障害の数を示します。reason の無い `INPUT_INCOMPLETE` の入力障害は
 `the plugin reported its input incomplete` です。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
 失敗すると戻ります。削除を終える前に始めた replay は公開できないので、削除を終えた後に
-もう一度 replay します。host が plugin を止めた (dead) ときは replay しません。入力障害は
-止めた原因のまま変わりません。
+もう一度 replay します。この replay は、また失敗した replay の後と同じだけ待ちます。
+時々失敗する削除のたびに replay することはありません。rib の読み出しに失敗した replay は、
+障害の待ちとは別に、読み出しが成功するまで 100 ms から倍にして 5 秒を上限に繰り返します。
+host が plugin を止めた (dead) ときは replay しません。入力障害は止めた原因のまま変わりません。
 
 T_stale は input policy の `stale_seconds` で決まります。0 は 5 秒で、指定できる
 のは 1 から 30 秒です (`STRICT` では 0 のみ)。配送を待つ猶予と、影響を受けた group

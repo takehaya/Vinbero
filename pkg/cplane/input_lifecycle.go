@@ -37,14 +37,14 @@ func (p *PluginOps) beginInputReplay() {
 	// A strict failure from here on is a failure of this replay.
 	p.recovery.failedSince = false
 	// A failed cleanup must finish before a replay can authorize new writes.
-	// This replay cannot publish then: one is asked for once the cleanup
-	// is done, unless one is asked for already (the cleanup may have failed
-	// again after the replay asked for was taken).
+	// This replay cannot publish then: another is asked for, unless one is
+	// asked for already (the cleanup may have failed again after the
+	// replay asked for was taken).
 	if !p.inputCleanupPending {
 		p.inputFault = ""
 		p.dropRecoveryRequestLocked()
 	} else if !p.inputRecoveryReplay {
-		p.askRecoveryNowLocked()
+		p.replayCannotPublishLocked(time.Now())
 	}
 	p.open = map[uint64]*applyTxn{}
 	p.staged = nil

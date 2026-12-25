@@ -277,7 +277,9 @@ func TestStrictInputFailureDoesNotRenewATakenReplay(t *testing.T) {
 
 // A replay that begins while the cleanup is owed cannot publish; once the
 // cleanup is done, another is asked for, even if the replay asked for was
-// taken before the cleanup failed again.
+// taken before the cleanup failed again. It waits as one after a replay
+// that failed: a cleanup that fails now and then must not start a replay
+// each time.
 func TestReplayBeganDuringACleanupAsksForAnother(t *testing.T) {
 	p, f := compositionOps(t)
 	p.mu.Lock()
@@ -290,6 +292,9 @@ func TestReplayBeganDuringACleanupAsksForAnother(t *testing.T) {
 	if !p.takeInputRecoveryReplay() {
 		t.Fatal("the replay was not asked for")
 	}
+	p.mu.Lock()
+	p.recovery.delay, p.recovery.maxDelay = time.Hour, 4*time.Hour
+	p.mu.Unlock()
 	f.failV6Inventory = true
 	p.RetryPending()
 	if _, _, pending := p.InputState(); !pending {
@@ -301,6 +306,19 @@ func TestReplayBeganDuringACleanupAsksForAnother(t *testing.T) {
 	}
 	f.failV6Inventory = false
 	p.RetryPending()
+	// It waits like a replay that failed: the second in a row.
+	p.mu.Lock()
+	failures, wait := p.recovery.failures, time.Until(p.recovery.at)
+	p.mu.Unlock()
+	if failures != 2 || wait <= time.Hour {
+		t.Fatalf("failures %d, wait %s; want the second failure, waiting two hours", failures, wait)
+	}
+	if p.takeInputRecoveryReplay() {
+		t.Fatal("the replay was taken before its wait was over")
+	}
+	p.mu.Lock()
+	p.recovery.at = time.Now()
+	p.mu.Unlock()
 	if !p.takeInputRecoveryReplay() {
 		t.Fatal("no replay was asked for after the cleanup")
 	}
