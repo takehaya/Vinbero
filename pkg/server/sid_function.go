@@ -1615,8 +1615,8 @@ func (s *SidFunctionServer) buildActionAux(
 		return buildGtp4eAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
-		// End.M.GTP6.D writes the arguments into the next SID, not its own
-		// DA, so its trigger prefix may be a /128.
+		// End.M.GTP6.D writes the arguments into the last SID, never its
+		// own DA, so its trigger prefix may be a /128.
 		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
 		if err != nil {
 			return nil, err

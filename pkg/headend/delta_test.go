@@ -155,8 +155,8 @@ func TestApplyDeltaFallsBackToTheFullSet(t *testing.T) {
 }
 
 // A refusal -- a bad change, a quota, another owner's key or lease --
-// happens before anything is written, keeps the records, and returns a
-// zero stamp so the caller's next apply is full.
+// happens before anything is written, keeps the records, and returns the
+// stamp it was given, so the caller's next apply is still a delta.
 func TestApplyDeltaRefusesBeforeWriting(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -200,18 +200,87 @@ func TestApplyDeltaRefusesBeforeWriting(t *testing.T) {
 			} else if tc.want != nil && !isQuota && !errors.Is(err, tc.want) {
 				t.Errorf("err = %v, want %v", err, tc.want)
 			}
-			if next != 0 || calls != 0 {
-				t.Errorf("stamp %d, full %d after a refusal", next, calls)
+			if next != stamp || calls != 0 || ChangedMaps(err) {
+				t.Errorf("stamp %d (was %d), full %d, changed maps %t after a refusal", next, stamp, calls, ChangedMaps(err))
 			}
 			wantWrites(t, maps)
+			// The caller's next delta is applied as one, reading no owner map.
+			maps.reads()
+			if _, again, err := r.ApplyDelta(ownerA, next, []Change{put4("10.0.0.6/32", 6)}, -1, fullOf(nil, &calls)); err != nil || calls != 0 || again == 0 {
+				t.Fatalf("delta after the refusal: stamp %d, full %d, err %v", again, calls, err)
+			}
+			wantReads(t, maps, 0, 1)
 			// The records were kept: the same set through ApplySet is a diff.
-			if res := mustApply(t, r, ownerA, declare(1, 2), -1); res != (Result{Unchanged: 2}) {
+			if res := mustApply(t, r, ownerA, append(declare(1, 2), Desired{TriggerPrefix: "10.0.0.6/32", Entry: entry(6)}), -1); res != (Result{Unchanged: 3}) {
 				t.Errorf("records after the refusal = %+v", res)
 			}
 			if holder, held := r.leases.HolderOf(ownership.LeaseHeadendV4, "10.0.0.5/32"); held && holder == ownerA {
 				t.Error("a refused delta kept a lease")
 			}
 		})
+	}
+}
+
+// A full apply that the quota refuses before writing keeps the records and
+// returns the stamp it was given: once the records are fresh again the
+// caller's next apply is a delta. One that fails after it wrote drops the
+// records and returns zero.
+func TestApplyDeltaFullRefusalKeepsTheStamp(t *testing.T) {
+	maps := newCountedMaps()
+	r, clock := newRecordingReconciler(t, maps)
+	stamp := deltaStart(t, r, ownerA, declare(1, 2))
+	clock.advance(DefaultFullApplyInterval)
+
+	var calls int
+	_, next, err := r.ApplyDelta(ownerA, stamp, []Change{put4("10.0.0.3/32", 3)}, 2, fullOf(declare(1, 2, 3), &calls))
+	if err == nil || calls != 1 {
+		t.Fatalf("full apply over the quota: full %d err %v", calls, err)
+	}
+	if next != stamp || r.stamp(ownerA) != stamp || ChangedMaps(err) {
+		t.Fatalf("stamp %d, records %d after a refused full apply, was %d (%v)", next, r.stamp(ownerA), stamp, err)
+	}
+
+	maps.failCreate[ID{Prefix: "10.0.0.3/32"}] = true
+	_, next, err = r.ApplyDelta(ownerA, next, []Change{put4("10.0.0.3/32", 3)}, -1, fullOf(declare(1, 2, 3), &calls))
+	if err == nil || calls != 2 {
+		t.Fatalf("full apply with a failing write: full %d err %v", calls, err)
+	}
+	if next != 0 || !ChangedMaps(err) {
+		t.Errorf("stamp %d after a full apply that failed while writing (%v)", next, err)
+	}
+	if r.record(ownerA, AFv4) != nil || r.record(ownerA, AFv6) != nil {
+		t.Error("records kept after a full apply that failed while writing")
+	}
+
+	// A refusal against records another apply has since changed hands
+	// back the caller's own stamp, not theirs: the caller's next apply is
+	// full.
+	maps.failCreate = map[ID]bool{}
+	stamp = deltaStart(t, r, ownerA, declare(1, 2))
+	if _, err := r.ApplySet(ownerA, AFv4, declare(1, 2, 4), -1); err != nil {
+		t.Fatal(err)
+	}
+	_, next, err = r.ApplyDelta(ownerA, stamp, []Change{put4("10.0.0.3/32", 3)}, 2, fullOf(declare(1, 2, 3), &calls))
+	if err == nil || next != stamp || next == r.stamp(ownerA) {
+		t.Fatalf("refused full apply after another apply: stamp %d, records %d, was %d, err %v", next, r.stamp(ownerA), stamp, err)
+	}
+	before := calls
+	if _, _, err := r.ApplyDelta(ownerA, next, []Change{put4("10.0.0.3/32", 3)}, -1, fullOf(declare(1, 2, 3), &calls)); err != nil || calls != before+1 {
+		t.Fatalf("apply after the refusal: full %d times, err %v", calls-before, err)
+	}
+
+	// The same with no record at all: dropping the records leaves no
+	// stamp to change, and the caller's stamp is still not handed back.
+	maps.failCreate = map[ID]bool{}
+	stamp = deltaStart(t, r, ownerA, declare(1, 2))
+	r.ForgetApplied(ownerA)
+	maps.failCreate[ID{Prefix: "10.0.0.3/32"}] = true
+	_, next, err = r.ApplyDelta(ownerA, stamp, []Change{put4("10.0.0.3/32", 3)}, -1, fullOf(declare(1, 2, 3), &calls))
+	if err == nil {
+		t.Fatal("full apply with a failing write and no record succeeded")
+	}
+	if next != 0 || !ChangedMaps(err) {
+		t.Errorf("stamp %d after a full apply with no record that failed while writing (%v)", next, err)
 	}
 }
 
@@ -263,8 +332,8 @@ func TestApplyDeltaFailureAfterChangeAppliesNextInFull(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected the injected failure")
 			}
-			if next != 0 || r.record(ownerA, AFv4) != nil || r.record(ownerA, AFv6) != nil {
-				t.Fatalf("stamp %d and records kept after a failure that changed the maps", next)
+			if next != 0 || r.record(ownerA, AFv4) != nil || r.record(ownerA, AFv6) != nil || !ChangedMaps(err) {
+				t.Fatalf("stamp %d, records kept or not reported (%v) after a failure that changed the maps", next, err)
 			}
 			if holder, held := r.leases.HolderOf(ownership.LeaseHeadendV4, "10.0.0.6/32"); held {
 				t.Errorf("unwritten 10.0.0.6/32 kept a lease for %q", holder)
@@ -365,8 +434,8 @@ func TestApplyDeltaLateRefusalReleasesItsLeases(t *testing.T) {
 			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
-			if next != 0 || calls != 0 {
-				t.Errorf("stamp %d, full %d after a refusal", next, calls)
+			if next != stamp || calls != 0 {
+				t.Errorf("stamp %d (was %d), full %d after a refusal", next, stamp, calls)
 			}
 			wantWrites(t, maps.countedMaps)
 			if holder, held := r.leases.HolderOf(ownership.LeaseHeadendV4, "10.0.0.5/32"); held {

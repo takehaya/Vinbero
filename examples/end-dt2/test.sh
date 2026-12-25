@@ -59,7 +59,7 @@ echo "=========================================="
 print_info "Starting Vinbero on $ns_router1 (H.Encaps.L2)..."
 start_vinbero "$ns_router1" "${VINBERO_CONFIG_RT1}" "/tmp/vinbero_dt2_rt1.log"
 VINBERO_PID_RT1=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router1" "127.0.0.1:8082" 10
+wait_vinbero_ready "$ns_router1" "127.0.0.1:8082"
 
 # Register H.Encaps.L2 on router1 (forward path)
 print_info "Registering HeadendL2 on router1..."
@@ -81,7 +81,7 @@ vbctl_rt1 peer create \
 print_info "Starting Vinbero on $ns_router3 (H.Encaps.L2 return)..."
 start_vinbero "$ns_router3" "${VINBERO_CONFIG_RT3}" "/tmp/vinbero_dt2_rt3.log"
 VINBERO_PID_RT3=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router3" "127.0.0.1:8083" 10
+wait_vinbero_ready "$ns_router3" "127.0.0.1:8083"
 
 # Register H.Encaps.L2 on router3 (return path)
 print_info "Registering HeadendL2 on router3..."

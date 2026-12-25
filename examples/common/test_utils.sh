@@ -92,14 +92,16 @@ restart_vinbero() {
     kill -"$sig" "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     start_vinbero "$ns" "$config" "$log" || return 1
-    wait_vinbero_ready "$ns" "$addr" 15
+    wait_vinbero_ready "$ns" "$addr"
 }
 
 # Wait for vinbero's health endpoint to respond.
-# Polls /health every second until ready or timeout.
+# Polls /health every second until ready or timeout. vinberod answers once the
+# kernel has verified its BPF programs, which takes a second or two on an idle
+# host and has taken more than 10 on a busy CI runner.
 # Usage: wait_vinbero_ready <namespace> <bind_addr> [timeout_sec]
 wait_vinbero_ready() {
-    local ns="$1" addr="$2" timeout="${3:-10}"
+    local ns="$1" addr="$2" timeout="${3:-60}"
     local elapsed=0
     while [ $elapsed -lt $timeout ]; do
         if ip netns exec "$ns" curl -sf "http://${addr}/health" > /dev/null 2>&1; then

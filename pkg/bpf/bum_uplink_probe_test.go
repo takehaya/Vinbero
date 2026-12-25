@@ -704,8 +704,8 @@ func TestBumRebuildRestoresEntriesTheKernelRemoved(t *testing.T) {
 }
 
 // A slot whose uplink device is gone cannot be added. Rebuilds with nothing
-// new then neither replace the devmaps nor repeat the warning, and the slot
-// comes back when the device does.
+// new then neither replace the devmaps nor repeat the warning, and the
+// retry brings the slot back when the device does, with no other event.
 func TestBumRebuildLeavesFailedPutsAlone(t *testing.T) {
 	h := newXDPBumHelper(t)
 	core, logs := observer.New(zap.WarnLevel)
@@ -735,15 +735,18 @@ func TestBumRebuildLeavesFailedPutsAlone(t *testing.T) {
 	if n := logs.FilterMessageSnippet("cannot add a flood slot").Len(); n != 1 {
 		t.Errorf("warned %d times, want 1", n)
 	}
+	if !s.retryPending() {
+		t.Fatal("a slot left out because its device is gone is not retried")
+	}
 
 	d := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "bumabs", Index: int(absent)}}
 	if err := netlink.LinkAdd(d); err != nil {
 		t.Skipf("cannot create a dummy with a chosen ifindex: %v", err)
 	}
 	t.Cleanup(func() { _ = netlink.LinkDel(d) })
-	if err := s.SyncBD(bumTestBD); err != nil {
-		t.Fatal(err)
-	}
+	s.retryPoll = 5 * time.Millisecond
+	startWatch(t, s)
+	waitUntil(t, "the slot is not back after its device appeared", func() bool { return !s.retryPending() })
 	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != absent {
 		t.Errorf("after the device appeared: slot uplink = %d, want %d", got, absent)
 	}
@@ -894,6 +897,7 @@ func watchRebuilds(t *testing.T, s *BumDevmapSync, resolved chan struct{}) (sub 
 	sub = &routeSub{
 		routes:   make(chan netlink.RouteUpdate, 1),
 		nexthops: make(chan struct{}, 1),
+		skipped:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -917,8 +921,9 @@ func watchRebuilds(t *testing.T, s *BumDevmapSync, resolved chan struct{}) (sub 
 	}
 }
 
-// A rebuild follows a route update, a nexthop object update, and a rise of
-// the egress program's resync counter: everything the kernel does not send
+// A rebuild follows a route update, a nexthop object update, a route message
+// the library could not decode, and a rise of the egress program's resync
+// counter: everything the kernel does not send
 // an event for. Without a rise a poll does nothing.
 func TestBumWatchRebuilds(t *testing.T) {
 	h := newXDPBumHelper(t)
@@ -944,6 +949,8 @@ func TestBumWatchRebuilds(t *testing.T) {
 	wait("a route update")
 	sub.nexthops <- struct{}{}
 	wait("a nexthop update")
+	sub.skipped <- struct{}{}
+	wait("a skipped route message")
 
 	raise := func(n uint64) {
 		t.Helper()
@@ -995,4 +1002,81 @@ func TestBumSubscribesToNexthops(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no event on the nexthop subscription")
 	}
+}
+
+// WatchRoutes rebuilds once it is subscribed: an uplink that changed after
+// the first build, before the watch could see an event for it, is followed
+// before WatchRoutes returns.
+func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upB := dummyIfindex(t, "bumw-up1"), dummyIfindex(t, "bumw-up2")
+	var cur atomic.Uint32
+	cur.Store(upA)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: cur.Load(), Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	cur.Store(upB) // no event announces it
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := s.WatchRoutes(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != upB {
+		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
+	}
+}
+
+// WatchRoutes subscribes before its first rebuild reads anything: a route
+// change while that rebuild runs reaches the watch, which rebuilds again.
+func TestBumWatchRoutesSubscribesBeforeItReads(t *testing.T) {
+	h := newXDPBumHelper(t)
+	upA, upB := dummyIfindex(t, "bums-up1"), dummyIfindex(t, "bums-up2")
+	link, err := netlink.LinkByIndex(int(upA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		t.Fatal(err)
+	}
+	var cur atomic.Uint32
+	cur.Store(upA)
+	var during atomic.Bool
+	routeErr := make(chan error, 1)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		up := cur.Load()
+		if during.CompareAndSwap(true, false) {
+			// The route changes while the first rebuild runs, after it
+			// read this answer.
+			cur.Store(upB)
+			_, dst, _ := net.ParseCIDR("fd00:99::/64")
+			routeErr <- netlink.RouteAdd(&netlink.Route{LinkIndex: int(upA), Dst: dst})
+		}
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.NewNop())
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+	during.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := s.WatchRoutes(ctx, 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-routeErr:
+		if err != nil {
+			t.Fatalf("add a route: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WatchRoutes did not rebuild at its start")
+	}
+	waitUntil(t, "the route change during the first rebuild was missed", func() bool {
+		s.mu.Lock() // no rebuild frees the devmap while it is read
+		defer s.mu.Unlock()
+		return devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex == upB
+	})
 }

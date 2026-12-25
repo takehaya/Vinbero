@@ -14,7 +14,10 @@ import (
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 )
 
-var _ netlinkwatch.NeighSink = (*EVPNExporter)(nil)
+var (
+	_ netlinkwatch.NeighSink     = (*EVPNExporter)(nil)
+	_ netlinkwatch.MACReconciler = (*EVPNExporter)(nil)
+)
 
 // BDIRBExportConfig configures EVPN IRB RT2 MAC+IP origination for one bridge
 // domain. In Symmetric mode (Asymmetric=false), L3Info MUST be resolved via

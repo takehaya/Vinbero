@@ -46,8 +46,12 @@ type View struct {
 	// repeated key lookup. Changes to the key set discard the ordering.
 	ordered []*stored
 	limits  Limits
-	bytes   int
-	status  Status
+	// The host's call timeout from the configure envelope, zero when the
+	// host does not say. A View does not use it; it is kept for what
+	// evaluates the View.
+	callTimeoutMs uint32
+	bytes         int
+	status        Status
 }
 
 func NewView(config cplane.InputConfig, limits Limits) (*View, error) {
@@ -66,7 +70,7 @@ func NewView(config cplane.InputConfig, limits Limits) (*View, error) {
 	if limits.MaxPaths < 1 || limits.MaxBytes < 1 {
 		return nil, fmt.Errorf("routes: positive limits required")
 	}
-	v := &View{catalog: map[string]map[string]bool{}, paths: map[cplane.BGPPathKey]*stored{}, limits: limits}
+	v := &View{catalog: map[string]map[string]bool{}, paths: map[cplane.BGPPathKey]*stored{}, limits: limits, callTimeoutMs: config.CallTimeoutMs}
 	for _, ctx := range config.Contexts {
 		if ctx.Name == "" || v.catalog[ctx.Name] != nil || len(ctx.Families) == 0 {
 			return nil, fmt.Errorf("routes: invalid context %q", ctx.Name)
@@ -83,6 +87,11 @@ func (v *View) Status() Status                     { return v.status }
 func (v *View) Limits() Limits                     { return v.limits }
 func (v *View) Allows(context, family string) bool { return v.catalog[context][family] }
 func (v *View) Len() int                           { return len(v.paths) }
+
+// CallTimeoutMs is the host's call timeout from the configure envelope in
+// milliseconds, or zero when the host does not send one: a host that predates
+// the field, or a native controller.
+func (v *View) CallTimeoutMs() uint32 { return v.callTimeoutMs }
 func (v *View) Range(visit func(Entry)) {
 	if !v.status.Ready {
 		return

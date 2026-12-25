@@ -179,6 +179,8 @@ In a tc-mode BD, the kernel bridge's FDB is copied into `fdb_map`, and EVPN auto
 - A MAC that XDP has seen within the last 30 seconds stays in `fdb_map` and in RT2 even if the bridge ages it out, because a host that talks only to remote hosts is invisible to the bridge. Once XDP stops seeing it too, it is removed by ageing
 - For a MAC that has been quiet for longer than that, bridge ageing withdraws the RT2. When XDP learns it again, it goes back into RT2 at the next ageing cycle
 
+In a BD of either mode, when a MAC whose RT2 this PE advertises is no longer a local entry of `fdb_map`, the RT2 is withdrawn at the next cycle (every 30 seconds with `fdb_aging_seconds: 0`, otherwise every `fdb_aging_seconds`). That happens when the host moves to another PE and the data plane learns the MAC again as remote from a frame that came through the core, or when a received RT2 writes over the MAC. Neither sends a notification, and local ageing does not look at remote entries. A remote entry removed by ageing also withdraws an RT2 still advertised for its MAC.
+
 ## Configuration examples
 
 ### Minimal P2P setup without a BD

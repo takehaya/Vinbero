@@ -42,7 +42,7 @@ trap stop_daemon EXIT
 start_daemon() {
     start_vinbero "$ns_router3" "$VINBERO_CONFIG" "$VINBERO_LOG"
     VINBERO_PID=$VINBERO_LAST_PID
-    wait_vinbero_ready "$ns_router3" "$ADDR" 10
+    wait_vinbero_ready "$ns_router3" "$ADDR"
 }
 
 vbctl() {

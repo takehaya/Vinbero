@@ -105,7 +105,7 @@ EOF
 print_info "Starting vinberod..."
 start_vinbero "$NS" "$CFG" "$LOG"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$NS" "$BIND" 10
+wait_vinbero_ready "$NS" "$BIND"
 
 ESI="00:11:22:33:44:55:66:77:88:99"
 PE1="fc00:1::1"

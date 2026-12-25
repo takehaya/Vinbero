@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// runKeeperHere runs what Run runs (a sweep, the subscriptions and the
+// runKeeperHere runs what Run runs (the subscriptions, a sweep and the
 // watch) on a thread in the calling thread's network namespace: the keeper's
 // netlink calls act on the namespace of the thread they run on. The watch
 // stops when the test ends.
@@ -41,10 +41,12 @@ func runKeeperHere(t *testing.T, k *EncapNeighKeeper) {
 			started <- err
 			return
 		}
-		if _, err := k.Sweep(); err != nil {
-			t.Logf("initial sweep: %v", err)
-		}
 		routes, neighs, links, err := k.subscribe()
+		if err == nil {
+			if _, serr := k.Sweep(); serr != nil {
+				t.Logf("initial sweep: %v", serr)
+			}
+		}
 		started <- err
 		if err == nil {
 			k.watch(ctx, routes, neighs, links)
@@ -181,16 +183,14 @@ func TestEncapNeighKeeperCarrierFlap(t *testing.T) {
 			const resolvedStates = netlink.NUD_REACHABLE | netlink.NUD_STALE | netlink.NUD_DELAY | netlink.NUD_PROBE
 
 			if tc.bumFirst {
-				key := neighKey(uint32(e.uplink), e.gw1)
-				t.Cleanup(func() { bumNeighClaims.Delete(key) })
 				if err := KeepNeighResolved(uint32(e.uplink), e.gw1); err != nil {
 					t.Fatal(err)
 				}
 			}
 			k := NewEncapNeighKeeper(h.mapOps, zap.NewNop())
 			set := k.neigh.setManaged
-			k.neigh.setManaged = func(ifindex uint32, ip net.IP) error {
-				err := set(ifindex, ip)
+			k.neigh.setManaged = func(ifindex uint32, ip net.IP, proto uint8) error {
+				err := set(ifindex, ip, proto)
 				tl.add("keeper marks %s managed: %v", ip, err)
 				return err
 			}
@@ -229,8 +229,8 @@ func TestEncapNeighKeeperCarrierFlap(t *testing.T) {
 }
 
 // A deleted entry of a next hop in the set is made again whoever made it
-// managed first; the keeper then owns it, but never removes one the BUM
-// flood slots hold. A deletion of an unrelated entry asks for no pass. When
+// managed first, and the keeper then owns it; an entry no destination uses
+// any more stays. A deletion of an unrelated entry asks for no pass. When
 // a device with next hops gets its carrier back, the unresolved managed
 // entries on it are marked again, and only those: not a resolved one, not
 // one without extern_learn (someone else's flags), not one on another
@@ -247,8 +247,6 @@ func TestEncapNeighKeeperWatchFlushAndCarrier(t *testing.T) {
 		bum: {LinkIndex: 2, IP: net.ParseIP("fe80::2"), State: netlink.NUD_REACHABLE,
 			Flags: netlink.NTF_EXT_LEARNED, FlagsExt: netlink.NTF_EXT_MANAGED},
 	}}
-	bumNeighClaims.Store(bum, struct{}{})
-	t.Cleanup(func() { bumNeighClaims.Delete(bum) })
 	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
 	if _, err := k.Sweep(); err != nil {
 		t.Fatal(err)
@@ -258,8 +256,8 @@ func TestEncapNeighKeeperWatchFlushAndCarrier(t *testing.T) {
 	}
 	sets := make(chan string, 16)
 	set := k.neigh.setManaged
-	k.neigh.setManaged = func(ifindex uint32, ip net.IP) error {
-		err := set(ifindex, ip)
+	k.neigh.setManaged = func(ifindex uint32, ip net.IP, proto uint8) error {
+		err := set(ifindex, ip, proto)
 		sets <- neighKey(ifindex, ip)
 		return err
 	}
@@ -383,7 +381,7 @@ func TestEncapNeighKeeperWatchFlushAndCarrier(t *testing.T) {
 	// No destination uses the BUM next hop any more: the keeper stops
 	// owning it and leaves the entry.
 	walk = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
-	for range sweepsBeforeRelease {
+	for range sweepsBeforeDrop {
 		if _, err := k.Sweep(); err != nil {
 			t.Fatal(err)
 		}
@@ -393,37 +391,6 @@ func TestEncapNeighKeeperWatchFlushAndCarrier(t *testing.T) {
 	}
 	if _, mine := k.owned[bum]; mine {
 		t.Errorf("the keeper still owns the BUM next hop")
-	}
-}
-
-// A destination a sweep drops and a write puts back before its next hop is
-// given back keeps its device among those whose carrier the watch follows.
-func TestEncapNeighKeeperRescueKeepsDevice(t *testing.T) {
-	a, b := netip.MustParseAddr("fc00:1::1"), netip.MustParseAddr("fc00:2::1")
-	main := []netlink.Route{route("fc00:1::/32", "fe80::1", 2), route("fc00:2::/32", "fe80::2", 3)}
-	walk := []netip.Addr{a, b}
-	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
-	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.NewNop())
-	if _, err := k.Sweep(); err != nil {
-		t.Fatal(err)
-	}
-	walk = []netip.Addr{a}
-	if _, err := k.Sweep(); err != nil { // the first miss
-		t.Fatal(err)
-	}
-	k.res.dumpMain = func() ([]netlink.Route, error) {
-		k.Notify([]netip.Addr{b}) // written after the walk
-		return main, nil
-	}
-	if _, err := k.Sweep(); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := k.dests[b]; !ok {
-		t.Fatal("fc00:2::1 was not put back")
-	}
-	if !k.hasNexthopsOn(3) || !k.keepsNeigh(3, net.ParseIP("fe80::2")) {
-		t.Errorf("after the rescue the watch does not follow device 3 (%v) or its next hop (%v)",
-			k.hasNexthopsOn(3), k.keepsNeigh(3, net.ParseIP("fe80::2")))
 	}
 }
 

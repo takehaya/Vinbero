@@ -121,6 +121,7 @@ func TestFDBWatcherResubscribesAndReplays(t *testing.T) {
 type fakeRouteSubs struct {
 	mu    sync.Mutex
 	chans []chan<- netlink.RouteUpdate
+	onErr func(error) // the ErrorCallback of the last subscription
 }
 
 func (f *fakeRouteSubs) subscribe(ch chan<- netlink.RouteUpdate, _ <-chan struct{}, o netlink.RouteSubscribeOptions) error {
@@ -130,6 +131,7 @@ func (f *fakeRouteSubs) subscribe(ch chan<- netlink.RouteUpdate, _ <-chan struct
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.chans = append(f.chans, ch)
+	f.onErr = o.ErrorCallback
 	return nil
 }
 
@@ -156,6 +158,9 @@ func TestRouteWatcherResyncsAfterResubscribe(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	subs := &fakeRouteSubs{}
 	w.subscribe = subs.subscribe
+	// Only the route resubscription lists the table: no prune can make its
+	// change in its place.
+	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe, w.pruneEvery = nil, nil, nil, 0
 	w.routeList = func(tb uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -215,6 +220,9 @@ func TestRouteWatcherResyncRemovesFirst(t *testing.T) {
 	w := NewRouteWatcher(sink, zap.NewNop())
 	subs := &fakeRouteSubs{}
 	w.subscribe = subs.subscribe
+	// Only the route resubscription lists the table: no prune can make its
+	// change in its place.
+	w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe, w.pruneEvery = nil, nil, nil, 0
 	w.routeList = func(uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -280,6 +288,9 @@ func TestWatchersRetryAFailedListing(t *testing.T) {
 		w := NewRouteWatcher(sink, zap.NewNop())
 		subs := &fakeRouteSubs{}
 		w.subscribe = subs.subscribe
+		// Only the route resubscription lists the table: no prune can take
+		// the failure in its place.
+		w.linkSubscribe, w.addrSubscribe, w.nexthopSubscribe, w.pruneEvery = nil, nil, nil, 0
 		w.routeList = func(uint32) ([]netlink.Route, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -348,6 +359,16 @@ func (f *fakeLinkSubs) subscribe(ch chan<- netlink.LinkUpdate, _ <-chan struct{}
 	return nil
 }
 
+// install has w follow f for its link events, leaves the address and
+// nexthop events out, and prunes once per event and never on a timer.
+func (f *fakeLinkSubs) install(w *RouteWatcher) {
+	w.linkSubscribe = f.subscribe
+	w.addrSubscribe = nil
+	w.nexthopSubscribe = nil
+	w.settleDelay = 0
+	w.pruneEvery = 0
+}
+
 func (f *fakeLinkSubs) last() (chan<- netlink.LinkUpdate, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -370,9 +391,10 @@ func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	links := &fakeLinkSubs{}
-	w.linkSubscribe = links.subscribe
+	links.install(w)
 	w.routeList = func(uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -401,10 +423,12 @@ func TestRouteWatcherRemovesRoutesOfADeletedLink(t *testing.T) {
 	port := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_DELLINK}}
 	port.Family = unix.AF_BRIDGE
 	ch <- port
-	ch <- netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	up := netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK}}
+	up.Flags = unix.IFF_UP | unix.IFF_RUNNING | unix.IFF_LOWER_UP
+	ch <- up
 	time.Sleep(50 * time.Millisecond)
 	if listed() != n0 || len(sink.get()) != 3 {
-		t.Errorf("a bridge port leaving or a new link listed the tables (%d -> %d) or delivered %v", n0, listed(), sink.get()[3:])
+		t.Errorf("a bridge port leaving or a link that is up listed the tables (%d -> %d) or delivered %v", n0, listed(), sink.get()[3:])
 	}
 
 	// The pod veth of 10.1.0.2 is deleted; its route went with it.
@@ -441,9 +465,10 @@ func TestRouteWatcherRetriesAFailedPrune(t *testing.T) {
 	lists := 0
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	w.listSpacing = 0 // passes run in event order; route_gate_test.go covers the wait
 	w.subscribe = (&fakeRouteSubs{}).subscribe
 	links := &fakeLinkSubs{}
-	w.linkSubscribe = links.subscribe
+	links.install(w)
 	w.routeList = func(uint32) ([]netlink.Route, error) {
 		mu.Lock()
 		defer mu.Unlock()

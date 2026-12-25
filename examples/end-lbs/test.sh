@@ -42,7 +42,7 @@ echo ""
 print_info "Starting Vinbero on $ns_router2..."
 start_vinbero "$ns_router2" "${VINBERO_CONFIG}" "/tmp/vinbero_end_lbs_test.log"
 VINBERO_PID=$VINBERO_LAST_PID
-wait_vinbero_ready "$ns_router2" "127.0.0.1:8097" 10
+wait_vinbero_ready "$ns_router2" "127.0.0.1:8097"
 
 print_info "Registering the End.LBS SID (target block fd77:7777:7777::/48)..."
 ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8097 \

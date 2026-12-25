@@ -105,7 +105,18 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Install containerlab
-        run: bash -c "$(curl -sL https://get.containerlab.dev)"
+        # The site sometimes answers with an error page instead of the script.
+        run: |
+          for i in 1 2 3 4 5; do
+            if curl -fsSL https://get.containerlab.dev -o "$RUNNER_TEMP/get-containerlab.sh" &&
+              head -n 1 "$RUNNER_TEMP/get-containerlab.sh" | grep -q '^#!' &&
+              bash "$RUNNER_TEMP/get-containerlab.sh"; then
+              exit 0
+            fi
+            echo "containerlab install failed (attempt $i)" >&2
+            sleep $((i * 5))
+          done
+          exit 1
 
       - name: Ensure vrf kernel module
         # GitHub Actions ubuntu-latest ships an Azure-tuned kernel whose
