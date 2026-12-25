@@ -42,6 +42,7 @@ If the memory limit is too small for that many paths, the guest runs out of memo
 It keys paths by host-supplied identity, including peer and ADD-PATH ID, independently of attributes.
 An attribute replacement removes the old value before decoding the replacement.
 Malformed attributes quarantine that path; missing identity or exceeded budgets invalidate the whole input until a new complete replay, which the host starts itself after a wait.
+A path the host decoded but cannot encode again keeps its identity when the host can derive it from the decoded fields; it is in no context, so a path the plugin was shown gets the key-only withdrawal below; one whose identity cannot be derived either is not delivered and does not invalidate the input, and the host logs it and counts it (`UnnamedRoutes` in the plugin's stats in `Manager.StatsFor`, which the API does not carry).
 The host sends a key-only withdrawal when a path loses its last authorized context, without disclosing its new attributes.
 `Range` yields packet models borrowed read-only for that callback; `gobgppath.Encode` copies them before serialization.
 The byte budget measures retained encoded data plus accounting overhead, not the Go runtime's exact heap consumption.
