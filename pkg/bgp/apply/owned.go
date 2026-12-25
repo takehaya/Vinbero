@@ -147,18 +147,42 @@ func (a *Applier) RetryMUPOwnedCleanup() {
 	}
 }
 
+// retryMUPOwnedCleanup removes the remnants still pending and releases the
+// recovery gates they no longer need. What is still left (mupOwnedCleanupLeft)
+// is recorded as a failed write, so that whoever runs it asks for the tracked
+// pass: nothing else comes back for a remnant a VRF move left in the VRF its
+// session left, which forwards there until it is removed.
 func (a *Applier) retryMUPOwnedCleanup() {
 	recovery := a.mupRecovery
 	if recovery == nil {
 		return
 	}
-	if recovery.rescan && !a.scanMUPOwned() {
-		return
+	if !recovery.rescan || a.scanMUPOwned() {
+		keep := a.sweepPendingMUPUplinks(recovery)
+		owner := bpf.OwnerTag(string(bpf.OwnerBGPMUPGate(a.localASN)) + ":recovery")
+		a.keepMUPRecoveryGates(recovery, keep, owner)
+		a.releaseUnusedMUPRecoveryGates(recovery, keep, owner)
 	}
-	keep := a.sweepPendingMUPUplinks(recovery)
-	owner := bpf.OwnerTag(string(bpf.OwnerBGPMUPGate(a.localASN)) + ":recovery")
-	a.keepMUPRecoveryGates(recovery, keep, owner)
-	a.releaseUnusedMUPRecoveryGates(recovery, keep, owner)
+	if a.mupOwnedCleanupLeft() > 0 {
+		a.mupFailed()
+	}
+}
+
+// mupOwnedCleanupLeft counts what the owned cleanup still has to do: one for
+// an inventory it could not read, else the remnants still to remove, else the
+// recovery gates whose release failed (a gate stays recorded while a remnant
+// needs it, so with none pending each one recorded is a failed release).
+func (a *Applier) mupOwnedCleanupLeft() int {
+	recovery := a.mupRecovery
+	switch {
+	case recovery == nil:
+		return 0
+	case recovery.rescan:
+		return 1
+	case len(recovery.pending) > 0:
+		return len(recovery.pending)
+	}
+	return len(recovery.gates)
 }
 
 func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGateKey]netip.Addr {

@@ -266,6 +266,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	} else {
 		a.srPolicy.initGracefulRestart(a.srPolicyStore, false)
 		a.resetMUPOwned()
+		a.flushTrackedFailure(&a.mupWriteFailed)
 		a.resetEVPNGroups()
 		a.vpnGroups.reset()
 		a.reserveTriggerGroups(dp)
