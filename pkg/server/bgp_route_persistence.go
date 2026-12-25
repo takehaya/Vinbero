@@ -711,11 +711,14 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 		esi = parsed
 	}
 	if routerMAC != "" {
-		hw, err := net.ParseMAC(routerMAC)
-		if err != nil || len(hw) != 6 {
-			return bgp.EVPNRoute{}, fmt.Errorf("invalid router_mac %q: must be 48-bit MAC", routerMAC)
+		// A multicast or all-zero MAC is refused, as for an RT2. A VRF
+		// binding's evpn_rt5.router_mac is not checked this way: the config,
+		// the bind RPC and the state file share one parser, and refusing it
+		// there would stop a start an earlier version accepted.
+		routerMAC, err = parseRouterMAC(routerMAC)
+		if err != nil {
+			return bgp.EVPNRoute{}, err
 		}
-		routerMAC = hw.String()
 	}
 	route := bgp.EVPNRoute{
 		Type:               bgp.EVPNRouteTypeIPPrefix,
@@ -778,9 +781,16 @@ func validateEvpnMacIRBFields(ipAddr, l3SID string, l3RTs []string, routerMAC st
 	if routerMAC == "" {
 		return "", nil
 	}
-	rm, err := net.ParseMAC(routerMAC)
+	return parseRouterMAC(routerMAC)
+}
+
+// parseRouterMAC checks and normalizes the MAC of a Router's MAC extended
+// community, which names this PE's own MAC: a multicast or all-zero one is
+// refused.
+func parseRouterMAC(raw string) (string, error) {
+	rm, err := net.ParseMAC(raw)
 	if err != nil || len(rm) != 6 || rm[0]&0x01 != 0 || (rm[0]|rm[1]|rm[2]|rm[3]|rm[4]|rm[5]) == 0 {
-		return "", fmt.Errorf("invalid router_mac %q: must be a 48-bit non-zero unicast MAC", routerMAC)
+		return "", fmt.Errorf("invalid router_mac %q: must be a 48-bit non-zero unicast MAC", raw)
 	}
 	return rm.String(), nil
 }

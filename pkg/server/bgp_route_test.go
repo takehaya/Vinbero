@@ -935,3 +935,41 @@ func TestBgpRoute_AdvertiseAndWithdrawEvpnPrefix(t *testing.T) {
 		t.Errorf("withdrawn key = %+v", fe.prefixWithdrawn[0])
 	}
 }
+
+// The Router's MAC of a manual RT5 names this PE's own MAC, so a multicast
+// or all-zero one is refused, as for an RT2. One saved by an earlier version
+// is reported at restore and kept, not advertised.
+func TestBgpRoute_EvpnPrefixRefusesNonUnicastRouterMAC(t *testing.T) {
+	for _, mac := range []string{"01:00:5e:00:00:01", "00:00:00:00:00:00"} {
+		t.Run(mac, func(t *testing.T) {
+			fe := &fakeEvpnAdv{}
+			s := NewBgpRouteServer(&fakeAdvertiser{}, nil, fe, nil, nil, nil)
+			resp, err := s.BgpAdvertiseEvpnPrefix(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnPrefixRequest{
+				Prefixes: []*v1.BgpEvpnPrefix{{
+					Rd: "65000:100", RouteTargets: []string{"65000:200"},
+					Prefix: "10.50.0.0/24", Sid: "fd00:1:1:40::", NextHop: "2001:db8::1", RouterMac: mac,
+				}},
+			}))
+			if err != nil {
+				t.Fatalf("BgpAdvertiseEvpnPrefix: %v", err)
+			}
+			if len(resp.Msg.Errors) != 1 || len(fe.prefixPushed) != 0 {
+				t.Fatalf("errors=%v pushed=%d, want one per-item error and nothing pushed", resp.Msg.Errors, len(fe.prefixPushed))
+			}
+
+			saved := netresource.ManagedBgpEvpnPrefix{
+				RD: "65000:100", RouteTargets: []string{"65000:200"},
+				Prefix: "10.50.0.0/24", SID: "fd00:1:1:40::", NextHop: "2001:db8::1", RouterMAC: mac,
+			}
+			if err := s.Restore(context.Background(), &netresource.ManagedBgpRoutes{EvpnPrefix: []netresource.ManagedBgpEvpnPrefix{saved}}); err == nil {
+				t.Fatal("Restore of a saved RT5 with that router MAC returned no error to warn about")
+			}
+			if len(fe.prefixPushed) != 0 {
+				t.Errorf("restore advertised the saved RT5: %+v", fe.prefixPushed)
+			}
+			if kept := s.persist.snapshot().EvpnPrefix; len(kept) != 1 || kept[0].RouterMAC != mac {
+				t.Errorf("state after restore = %+v, want the saved RT5 kept", kept)
+			}
+		})
+	}
+}
