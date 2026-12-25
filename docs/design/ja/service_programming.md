@@ -21,6 +21,8 @@ SR-unaware なサービスは SRv6 を理解しないため、proxy behavior は
 
 `service_return_progs` への `bpf_tail_call` は `try_service_return` 内の 1 箇所だけに保ちます。同一 PROG_ARRAY への lexical site が 2 つ以上あると XDP_REDIRECT が silent drop する既知の問題があるためです。この不変条件は behavior を追加するときも守ります。
 
+proxy とその service を 1 回通るごとに、パケットが運び続ける寿命をそれぞれ 1 hop 使います。End.AD と End.AM は往路で segment list を進めるので、End と同じくそこで外側の Hop Limit を確かめて 1 減らします。Hop Limit が 1 以下のパケットは捨てて `HOP_LIMIT_DROP` に数えます。End.AD は減らしたヘッダを cache し、End.AM は減らしたパケットを service へ送ります。End.AM の復路は service が返したヘッダのまま転送し、パケットを kernel へ渡すときは、kernel がもう一度減らすので 1 戻します。End.AS と End.AD の復路は service が返したパケットを encap するので、headend と同じくその TTL (IPv6 では Hop Limit) を 1 減らします ([forwarding_model.md](forwarding_model.md))。TTL か Hop Limit が 1 以下のパケットは、IFACE-IN が専用の回線なので kernel へは渡さず、捨てて `HOP_LIMIT_DROP` に数えます。End.AS は復路のたびに Hop Limit 64 の外側ヘッダを新しく作り、End.AD は cache した hop limit を update-skip の margin に収まる間は使い続けるので、この減算が無いと、同じ proxy へ戻ってくる誤った chain では、service が TTL を変えない限りパケットが回り続けます。Ethernet の回線のフレームには IP の寿命が無いので、そのままにします。往路で service へ送る payload は、static MAC mode でも FIB mode でも減らしません。FIB mode で service 側の neighbour が未解決のために kernel へ渡した payload は kernel が減らすので、neighbour が解決するまで、そのパケットは 2 hop を使います。
+
 ## IFACE-IN circuit
 
 IFACE-IN はサービスからの戻りを受ける attachment circuit で、1 proxy segment 専用です。draft のとおり control plane が 1:1 を enforce します。`service_ingress_map` の bind は `CreateServiceIngress` が `UpdateNoExist` で行い、kernel 側の atomic な存在検査で二重 bind を弾きます。同一 SID の再 bind だけは update として許し、rollback 用に旧値を返します。bind が指す SID がもうその circuit の proxy SID でなければ、次にその circuit を bind する proxy SID が同じように引き継ぎ、End.AD の cache の行は消します。このような bind は、bind と SID の書き込みの間に vinberod が止まったときや、削除または移動した SID の unbind が失敗したとき (log に出すだけ) に残ります。`service_ingress_map` は pin するので、引き継がなければその circuit はずっと拒否されます。
