@@ -446,6 +446,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	if n := cfg.DefaultLimits.MaxBufferBytes; n > 0 && n < wasm.SDKChunkBytes {
+		logger.Warn("max_buffer_bytes is below the chunk the Go SDK puts; a WASM plugin built on it is refused "+
+			"each declaration larger than the limit", zap.Int("max_buffer_bytes", n), zap.Int("sdk_chunk_bytes", wasm.SDKChunkBytes))
+	}
 	if cfg.RetryForwardingCleanup != nil {
 		cfg.RetryForwardingCleanup()
 	}

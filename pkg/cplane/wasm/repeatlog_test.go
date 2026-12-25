@@ -94,3 +94,31 @@ func TestTruncateCutsAtARuneBoundary(t *testing.T) {
 		t.Fatal("Truncate changed a string within the bound")
 	}
 }
+
+type refusalRecorder struct {
+	failingOps
+	refused []uint64
+}
+
+func (r *refusalRecorder) RefusePut(generation uint64, _ string) {
+	r.refused = append(r.refused, generation)
+}
+
+// A chunk over max_buffer_bytes is refused with a line that names the
+// limit and the SDK's chunk, and recorded like a refusal of ApplyPut.
+func TestAChunkOverTheBufferLimitIsSaidAndRecorded(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	ops := &refusalRecorder{}
+	inst := &Instance{logger: zap.New(core), ops: ops, limits: Limits{MaxBufferBytes: 16 << 10}}
+	for range 100 {
+		if st := inst.hostApplyPut(context.Background(), nil, 7, 0, 20<<10); st != StatusInvalid {
+			t.Fatalf("status %d for a chunk over the limit", st)
+		}
+	}
+	if len(ops.refused) != 100 || ops.refused[0] != 7 {
+		t.Fatalf("refusals recorded: %v", ops.refused)
+	}
+	if logs.Len() != 1 || !strings.Contains(logs.All()[0].ContextMap()["error"].(string), "Go SDK") {
+		t.Fatalf("lines: %v", logs.All())
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
 func manyResults(n int, d v1.PluginEventDisposition) *v1.PluginEventStatus {
@@ -88,5 +89,19 @@ func TestInputIncompleteResultsOfAStatusFailTheInputOnce(t *testing.T) {
 	p.ops.mu.Unlock()
 	if after-before != 1 {
 		t.Fatalf("one status failed the input %d times", after-before)
+	}
+}
+
+// A buffer limit below the SDK's chunk is said when the manager starts.
+func TestABufferLimitBelowTheSDKChunkIsSaid(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	m, err := NewManager(ManagerConfig{Source: newFakeSource(), Claims: newFakeClaims(), Headend: newFakeHeadendOps(),
+		Logger: zap.New(core), DefaultLimits: wasm.Limits{MaxBufferBytes: 16 << 10}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	if logs.FilterMessageSnippet("max_buffer_bytes").Len() != 1 {
+		t.Fatalf("lines: %v", logs.All())
 	}
 }

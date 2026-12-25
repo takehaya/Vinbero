@@ -25,6 +25,12 @@ type host struct {
 	applyLog wasm.RepeatLog
 }
 
+// client is the SDK client a controller declares through. Its chunks fit
+// the buffer limit, which the host enforces on each put.
+func (h *host) client() *cplane.Client {
+	return &cplane.Client{Host: h, MaxChunkBytes: min(h.limit, wasm.SDKChunkBytes)}
+}
+
 // Grants decodes the same PluginGrants bytes a WASM guest reads through
 // vinbero.grants, so both backends hand the controller identical values.
 func (h *host) Grants() (cplane.Grants, error) { return cplane.DecodeGrants(h.grants) }
@@ -48,7 +54,11 @@ func (h *host) Begin(kind cplane.Kind) uint64 {
 }
 
 func (h *host) Put(generation uint64, chunk []byte) cplane.Status {
-	if h.canceled() || generation == 0 || generation > math.MaxInt64 || len(chunk) > h.limit {
+	if h.canceled() || generation == 0 || generation > math.MaxInt64 {
+		return cplane.StatusInvalid
+	}
+	if len(chunk) > h.limit {
+		wasm.RefusePut(h.ops, &h.applyLog, h.logger, generation, len(chunk), h.limit)
 		return cplane.StatusInvalid
 	}
 	if err := h.ops.ApplyPut(generation, append([]byte(nil), chunk...)); err != nil {

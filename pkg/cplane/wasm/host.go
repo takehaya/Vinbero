@@ -206,6 +206,7 @@ func (i *Instance) hostApplyPut(_ context.Context, mod api.Module, generation in
 		return StatusInvalid
 	}
 	if length < 0 || int(length) > i.limits.MaxBufferBytes {
+		RefusePut(i.ops, &i.applyLog, i.logger, uint64(generation), int(length), i.limits.MaxBufferBytes)
 		return StatusInvalid
 	}
 	var chunk []byte

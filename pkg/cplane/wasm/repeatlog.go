@@ -1,6 +1,7 @@
 package wasm
 
 import (
+	"fmt"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -102,6 +103,31 @@ func (r *RepeatLog) note(what, msg string) (int, bool) {
 	repeated := s.repeated
 	s.msg, s.at, s.repeated = msg, at, 0
 	return repeated, true
+}
+
+// SDKChunkBytes is the largest chunk the Go SDK puts by default
+// (cplane.Client.MaxChunkBytes). A buffer limit below it refuses the SDK's
+// larger declarations.
+const SDKChunkBytes = 32 << 10
+
+// PutRefuser is the part of HostOps that records a put the runtime refused
+// before calling ApplyPut, as ApplyPut records its own refusals.
+type PutRefuser interface {
+	RefusePut(generation uint64, reason string)
+}
+
+// RefusePut says that a runtime refused a chunk of length bytes over the
+// buffer limit, and records it in ops when ops records refused puts.
+func RefusePut(ops HostOps, log *RepeatLog, logger *zap.Logger, generation uint64, length, limit int) {
+	reason := fmt.Sprintf("apply put: chunk is %d bytes, limit %d (max_buffer_bytes)", length, limit)
+	if r, ok := ops.(PutRefuser); ok {
+		r.RefusePut(generation, reason)
+	}
+	msg := "the chunk is larger than max_buffer_bytes"
+	if limit < SDKChunkBytes {
+		msg += fmt.Sprintf("; the Go SDK puts chunks of up to %d bytes unless told less", SDKChunkBytes)
+	}
+	log.Warn(logger, "plugin apply_put failed", msg, zap.Int("length", length), zap.Int("max_buffer_bytes", limit))
 }
 
 // LogBudget is a log budget of its own for lines the host writes about a

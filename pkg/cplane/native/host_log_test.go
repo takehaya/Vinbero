@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -32,5 +33,42 @@ func TestNativeRefusedApplyCallsDoNotFloodTheLog(t *testing.T) {
 	}
 	if logs.Len() != 3 {
 		t.Fatalf("1000 refused begins, puts and commits wrote %d lines, want one for each kind", logs.Len())
+	}
+}
+
+type chunkOps struct {
+	refusingOps
+	gen  uint64
+	puts []int
+}
+
+func (o *chunkOps) ApplyBegin(uint32) (uint64, error) { o.gen++; return o.gen, nil }
+func (o *chunkOps) ApplyPut(_ uint64, chunk []byte) error {
+	o.puts = append(o.puts, len(chunk))
+	return nil
+}
+func (o *chunkOps) ApplyCommit(uint64) error { return nil }
+
+// A native controller's chunks fit a buffer limit below the SDK's default
+// chunk, so its declaration is not refused for their size.
+func TestNativeChunksFitTheBufferLimit(t *testing.T) {
+	ops := &chunkOps{}
+	h := &host{ops: ops, logger: zap.NewNop(), limit: 4 << 10, active: context.Background()}
+	var entries []cplane.HeadendEntry
+	for i := range 200 {
+		entries = append(entries, cplane.HeadendEntry{TriggerPrefix: fmt.Sprintf("10.0.%d.0/24", i), Segments: []string{"2001:db8::1", "2001:db8::2"}})
+	}
+	if err := h.client().ApplyHeadendV4(entries); err != nil {
+		t.Fatalf("a declaration under a 4 KiB buffer limit: %v", err)
+	}
+	total := 0
+	for _, n := range ops.puts {
+		if n > h.limit {
+			t.Fatalf("a chunk of %d bytes over the limit of %d", n, h.limit)
+		}
+		total += n
+	}
+	if total <= h.limit {
+		t.Fatalf("the declaration is %d bytes; the test needs it over the limit", total)
 	}
 }
