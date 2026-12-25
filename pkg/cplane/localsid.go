@@ -220,7 +220,9 @@ type LocalSIDSet struct {
 	behind bool
 	// rehook holds, per owner, the decap VRFs whose change hook must run
 	// again: the hook that was to advertise a held drain again, after a
-	// failed one withdrew it, failed too (runDrainHook). Under mu.
+	// failed one withdrew it, failed too (runDrainHook), or the hook for a
+	// drain that stopped or started answering DecapSID failed
+	// (notifyEndedDrains). Under mu.
 	rehook map[bpf.OwnerTag]map[string]bool
 	// now is the clock drain deadlines are set by. Never nil.
 	now func() time.Time

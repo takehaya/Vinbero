@@ -585,12 +585,17 @@ func (l *LocalSIDSet) removePersistentSettling(owner bpf.OwnerTag, got Allocated
 		r.DrainDeadline = max(next.deadline.Unix(), 1)
 		r.DrainPhase = next.stored().String()
 	}
-	return l.writeDropping(records, func() {
+	var ended []string
+	if err := l.writeDropping(records, func() {
 		l.raiseGenerationLocked(owner, got.Name, got.generation)
 		delete(l.live[owner], got.Name)
 		l.trimHighGenLocked(owner, got.Name)
-		l.applyDrainsLocked(owner, to)
-	})
+		ended = l.applyDrainsLocked(owner, to)
+	}); err != nil {
+		return err
+	}
+	l.notifyEndedDrains(owner, ended, "")
+	return nil
 }
 
 // prepareSIDRemoval marks got unconfirmed, so DecapSID stops answering with
@@ -851,7 +856,8 @@ func (l *LocalSIDSet) settleOrphanHeldDrainsLocked(owner bpf.OwnerTag) error {
 		return fmt.Errorf("record that orphaned held local SIDs now drain: %w", err)
 	}
 	l.mu.Lock()
-	l.applyDrainsLocked(owner, to)
+	ended := l.applyDrainsLocked(owner, to)
 	l.mu.Unlock()
+	l.notifyEndedDrains(owner, ended, "")
 	return nil
 }
