@@ -148,6 +148,10 @@ type policyState struct {
 	// REPLACE-C-SID containers are never sliced mid-container). nil when no
 	// intermediate transport segments need to be traversed by the probe.
 	probeTransport []netip.Addr
+	// waitsForRoom records that the key is in srPolicyTable.failed because
+	// its write found sr_policy_map full (roomCanCure), so a removal may let
+	// it succeed.
+	waitsForRoom bool
 }
 
 // setPath records src's path for candidate cid, in place of the one src sent
@@ -215,8 +219,8 @@ type srPolicyTable struct {
 	// freed records that an sr_policy_map entry was removed since the
 	// last look; onRoomFreed, when set, is invoked -- outside the table
 	// lock -- when that happened outside retryFailed while a key waits for
-	// a write or a removal that failed, so the applier asks for a tracked
-	// pass at once (the write may have failed for want of that room).
+	// a write that found the map full, so the applier asks for a tracked
+	// pass at once (the write may succeed in that room).
 	freed       bool
 	onRoomFreed func()
 }
@@ -390,12 +394,32 @@ func (t *srPolicyTable) notifyWriteFailed(failed bool) {
 }
 
 // takeRoomFreedLocked reports whether an entry was removed since the last
-// look while some key waits for a failed write or removal, and clears the
-// record. Caller holds t.mu.
+// look while some key waits for a write that found the map full, and clears
+// the record. A removal that failed, or a write that failed otherwise, is not
+// waiting for room: the failure's own series of tracked passes retries it.
+// It looks at the failing keys only. Caller holds t.mu.
 func (t *srPolicyTable) takeRoomFreedLocked() bool {
-	freed := t.freed && len(t.failed) > 0
+	freed := t.freed && t.roomWaitingLocked()
 	t.freed = false
 	return freed
+}
+
+// roomWaitingLocked reports whether a failing key waits for room. Caller
+// holds t.mu.
+func (t *srPolicyTable) roomWaitingLocked() bool {
+	for key := range t.failed {
+		if st := t.byKey[key]; st != nil && st.waitsForRoom {
+			return true
+		}
+	}
+	return false
+}
+
+// settledLocked records that the map entry of key matches st again. Caller
+// holds t.mu.
+func (t *srPolicyTable) settledLocked(key policyKey, st *policyState) {
+	delete(t.failed, key)
+	st.waitsForRoom = false
 }
 
 // notifyRoomFreed fires the room-freed hook. Must be called without t.mu
@@ -564,6 +588,7 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 			// or the graceful restart sweep for a retained id, retries.
 			if st.installed != nil {
 				t.failed[key] = struct{}{}
+				st.waitsForRoom = false
 			}
 			return
 		}
@@ -601,16 +626,17 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 					zap.Uint32("policy_id", st.id), zap.Error(err))
 				// The old transport stays in the map; retryFailed removes it.
 				t.failed[key] = struct{}{}
+				st.waitsForRoom = false
 				return false
 			}
 			st.installed = nil
 			st.probeTransport = nil
 			delete(t.retainedMapIDs, st.id)
-			delete(t.failed, key)
+			t.settledLocked(key, st)
 			t.freed = true
 			return true
 		}
-		delete(t.failed, key)
+		t.settledLocked(key, st)
 		if st.probeTransport != nil {
 			st.probeTransport = nil
 			return true
@@ -629,7 +655,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 	if !installedChanged {
 		// Another candidate with the same transport needs no write.
 		st.installedFrom = bestID
-		delete(t.failed, key)
+		t.settledLocked(key, st)
 	}
 	if !installedChanged && !probeChanged {
 		return false // active path and probe transport unchanged; skip redundant work
@@ -642,6 +668,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 			// entry, so the routes go to their service SID); retryFailed
 			// writes it again.
 			t.failed[key] = struct{}{}
+			st.waitsForRoom = roomCanCure(err)
 			return false
 		}
 		// Clone so `installed` does not alias the packed slice: the
@@ -649,7 +676,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		st.installed = slices.Clone(packed)
 		st.installedFrom = bestID
 		delete(t.retainedMapIDs, st.id)
-		delete(t.failed, key)
+		t.settledLocked(key, st)
 		t.logger.Info("SR Policy active path installed",
 			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
 			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed)))

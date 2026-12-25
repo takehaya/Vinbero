@@ -152,10 +152,12 @@ type vpnDest struct {
 	// destination can hold both L3VPN (vpnv4/vpnv6) and EVPN RT5 (evpn)
 	// paths, so each refused family is tracked separately for replay.
 	refused map[bgp.Family]struct{}
-	// writeFailed records that the last reconcile failed to write the group
-	// or the trigger: the destination waits for a retry, which room freed in
-	// the data plane may let succeed (vpnGroupTable.freed).
-	writeFailed bool
+	// waitsForRoom records that the last reconcile failed to write the group
+	// or the trigger because a map was full (roomCanCure): room freed in the
+	// data plane may let the retry succeed (vpnGroupTable.freed). Any other
+	// failure is retried by the tracked pass's own series, not at every
+	// removal.
+	waitsForRoom bool
 	// groupWritten and triggerWritten record that a write of the group or
 	// the trigger succeeded and the entry has not been removed since, so
 	// removing it frees room in the data plane.
@@ -281,12 +283,12 @@ func (t *vpnGroupTable) deleteFailed(err error) bool {
 }
 
 // writeWaiting reports whether some destination waits for a write that
-// failed.
+// failed for want of room.
 func (t *vpnGroupTable) writeWaiting() bool {
 	for _, d := range t.dests {
 		// One whose last path went away waits for its retirement, which
 		// the tracked pass retries anyway, not for room.
-		if d.writeFailed && len(d.paths) > 0 {
+		if d.waitsForRoom && len(d.paths) > 0 {
 			return true
 		}
 	}
@@ -689,10 +691,11 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	if len(ms) == 0 {
 		return a.retireVPNGroup(dk, d)
 	}
-	// Only a write this reconcile makes and fails waits for room: one that
-	// waits for the source locator, or whose entries cannot be built, waits
-	// for something freed room does not bring.
-	d.writeFailed = false
+	// Only a write this reconcile makes and fails on a full map waits for
+	// room: one that waits for the source locator, whose entries cannot be
+	// built, or whose write fails otherwise (an entry another owner holds)
+	// waits for something freed room does not bring.
+	d.waitsForRoom = false
 	// One source for the whole write, so the fingerprint records the
 	// source the entries actually carry.
 	src, err := a.encapSource()
@@ -770,7 +773,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		// and returns the group to fail-open until a retry rebuilds it.
 		a.prober.Unregister(d.groupID)
 		d.probed = false
-		d.writeFailed = true
+		d.waitsForRoom = roomCanCure(err)
 		return a.vpnFailed()
 	}
 	// Registered immediately after the group write: PutEcmpGroup resets the
@@ -808,13 +811,16 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	}
 	trigger.GroupId = d.groupID
 	if err := a.createTrigger(dk.vrf, dk.family, dk.prefix, trigger); err != nil {
+		// An entry another owner holds (an operator's headend for the same
+		// VRF and prefix) refuses every retry the same way: room freed
+		// elsewhere does not ask for a pass for it.
 		a.logger.Error("install ECMP trigger",
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
-		d.writeFailed = true
+		d.waitsForRoom = roomCanCure(err)
 		return a.vpnFailed()
 	}
 	d.installed = fingerprint
-	d.writeFailed = false
+	d.waitsForRoom = false
 	d.setTrigger(ms[0])
 	d.stampOnly(ms)
 	a.releaseHeldPolicies(d, nil)

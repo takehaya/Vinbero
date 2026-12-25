@@ -1,7 +1,6 @@
 package apply
 
 import (
-	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -811,7 +810,7 @@ func TestEVPNRT5_WithdrawFreesRoomForWaitingWrite(t *testing.T) {
 				a.Apply(rt2)
 			}
 
-			fh.putEcmpErr = errors.New("ecmp_group_map full")
+			fh.putEcmpErr = errMapFull("ecmp_group_map")
 			a.Apply(bgp.RouteEvent{
 				Family: bgp.FamilyVPNv4, Source: src,
 				VPN: &bgp.VPNRoute{
