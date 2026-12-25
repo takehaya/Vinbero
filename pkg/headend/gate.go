@@ -1,6 +1,7 @@
 package headend
 
 import (
+	"errors"
 	"fmt"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -93,10 +94,8 @@ func (r *Reconciler) SetGateReferences(af Family, vrfID uint32, prefix string, m
 		if err := r.writeGate(af, ID{VRF: vrfID, Prefix: key}, mode); err != nil {
 			return err
 		}
-	} else {
-		if err := r.remove(af, ID{VRF: vrfID, Prefix: key}, MUPGateOwner); err != nil {
-			return err
-		}
+	} else if err := r.removeGate(af, ID{VRF: vrfID, Prefix: key}); err != nil {
+		return err
 	}
 	if refs == 0 {
 		delete(held, owner)
@@ -107,6 +106,17 @@ func (r *Reconciler) SetGateReferences(af Family, vrfID uint32, prefix string, m
 		delete(r.gateRefs, id)
 	} else {
 		r.gateRefs[id] = held
+	}
+	return nil
+}
+
+// removeGate deletes the shared gate entry once nobody references it. An
+// entry another owner holds is no gate of ours: a reference kept for it
+// (KeepGateReferences records one even when the write is refused) has nothing
+// to remove, and deleting it again could never succeed.
+func (r *Reconciler) removeGate(af Family, key ID) error {
+	if err := r.remove(af, key, MUPGateOwner); err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+		return err
 	}
 	return nil
 }
