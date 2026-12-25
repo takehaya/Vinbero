@@ -1,5 +1,7 @@
 {
  "github.com/takehaya/vinbero/pkg/cplane": {
+  "TestAdvertiseModel": 6.4,
+  "TestAdvertiseModelRandom": 24.3,
   "TestBGPObserverBackendReplay": 18.7,
   "TestBoundIsReadUnderTheApplyLock": 1.5,
   "TestCDplaneMalformedConfigPreservesRunningInstance": 92.9,

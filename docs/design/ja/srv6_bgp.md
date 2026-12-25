@@ -140,17 +140,24 @@ IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと
 - 使っている経路が withdraw されると、残りの経路へ切り替えます。kernel の経路を消すのは、最後の経路が withdraw されたときだけです。withdraw の後も、いちばん優先する経路を使ったままなら、kernel には書き込みません (書き直し待ちの prefix は書き直します)。
 - plugin が経路の 1 つを claim すると、同じ prefix のほかの peer の経路も applier には渡らず、kernel の経路は消えます。claim された経路が無くなると、残りの経路を書き込みます。
 
-### IPv6 unicast の next hop と kernel の経路
+### unicast の next hop と kernel の経路
 
-BGP の next hop は、そのまま kernel の経路の gateway にします。kernel は直結の network にある gateway だけを受け付けるので、next hop が別の経路の先にある経路 (router を挟んだ iBGP の peer の loopback など) は書き込めません。next hop を直結の gateway まで解決する処理はありません。
+kernel は、直結の network にある address だけを経路の gateway として受け付けます。BGP の next hop が別の経路の先にあるとき (router を挟んだ iBGP の peer の loopback など)、vinberod は next hop を解決します。vinberod 自身の経路 (protocol `bgp`、metric 986) を除いた main table で next hop を引き、見つけた経路の gateway と interface で経路を書き込みます。見つけた経路に next hop が複数あれば、そのすべてを使う multipath の経路にします。したがって、経路が自分自身や、自分を通って解決される別の BGP 経路を通って解決されることはありません。
+
+- 見つける経路は、いちばん長く一致する prefix の経路のうち metric のいちばん小さいもので、kernel の選び方と同じです。default route、転送しない経路 (blackhole、unreachable、prohibit など)、encapsulation や `onlink` の next hop を持つ経路、kernel が next hop を書かない nexthop object を通る経路 (`net.ipv4.nexthop_compat_mode` が 0 のとき) では解決しません。multipath の経路は、next hop の 1 つがこれに当たる間は同じ扱いです。source prefix や TOS を持つ経路と、kernel が dead にした next hop は使いません。link-local の next hop、zone 付きの next hop、IPv4-mapped の next hop は解決しません。
+- 直結の network にある next hop は、これまでどおり gateway にします。したがって、これまで kernel が受け付けた経路は同じ形で書き込みます。
+- next hop が解決できない間は、これまでどおり next hop をそのまま kernel に渡し、kernel はそれを受け付けません。その間、prefix はほかの peer の経路を書き込めればその経路を使い、書き込めなければ書き直し待ちになります。next hop が解決できるようになると書き込みます。前に書き込んだ経路は、その間も残ります。
+- vinberod が main table の family (IPv4 または IPv6) の写しを持つのは、その family の解決できる next hop (link-local、zone 付き、IPv4-mapped でないもの) を持つ path がある間だけです。そのような path が最後になくなってから 5 分後に写しを捨てます。その間に session が戻れば、table を読み直さずに済みます。写しは、main table にあるその family の経路 1 つあたり約 230 byte の memory を使います (100 万経路で約 220 MiB)。写しを作るときに、その family を 1 度読みます。読み終える前に来た最初の経路は、next hop が解決できないものとして書き込み、読み終えた後に書き直します。
+- 写しは main table の route の event で更新します。ある network への経路が変わると、その network にある next hop のうち解決先の gateway が変わったものを使う prefix だけを書き直します。写しに経路がある interface が up や down にされる、carrier を得るか失う、消されると、その family を読み直し、1 秒後にもう一度読み直します。down にされたか消された interface を通る経路が写しに残っている間は、10 秒まで 1 秒ごとに読み直します。kernel がそのような経路を知らせずに消したり戻したりするためです。読み込みの最中に main table の経路 (vinberod 自身の経路を含みます) が消えたときは、kernel の dump がほかの経路を飛ばすことがあるので、読み直します。消える経路が続く間は、読み直しまでの待ちを 1 秒から 30 秒まで延ばすので、変化が絶えなければ、その family を 30 秒ごとに読み直すことになります。ほかの理由で kernel が知らせずに消す経路 (interface の最後の IPv4 address が消えた、nexthop object が消えた) は、置き換えられるか、その family を読み直すまで写しに残ります。
+- `ip route show proto bgp metric 986` (IPv6 では `ip -6`) に出るのは解決した gateway で、BGP の next hop ではありません。log の `unicast route installed` には両方が出ます。
 
 interface が down になると、kernel はその interface を通る経路を消します。BGP の session が別の interface で続いていれば peer は経路を送り直さないので、BGP が有効な間は vinberod が main table の変化を見て書き直します (実行中に `BgpPeerService` で追加・更新した neighbor から `ipv6_unicast` を受ける場合も含みます)。
 
 - kernel から vinberod の経路 (protocol `bgp`、metric 986) が消えると、すぐに書き直します。ほかの peer の経路に届く next hop があれば、その経路に切り替わります。どれも書き込めなければ、書き直し待ちになります。ほかのプログラムが消した場合も同じです。別の metric の BGP 経路の削除は無視します。
 - gateway を持たない経路 (address を付けたときの connected の経路など、protocol は問いません) が main table に加わると、その中に next hop がある prefix のうち、優先する経路が kernel に無いものを書き込みます。5 分の待ちの間でも、すぐに書き込みます。別の経路に切り替わっていた prefix は、優先する経路に戻ります。
-- 変化の監視が途切れて (受信 buffer の溢れなど) 再開したときは、すべての prefix を kernel の経路と比べ、無いものを書き込みます。
-- `net.ipv6.route.skip_notify_on_dev_down` が 1 だと、interface が down になって消えた経路を kernel が知らせません。この場合、別の peer の経路へは切り替わらず、network が直結に戻ったときに書き直します。
-- carrier だけが落ちた場合は、kernel は経路を消しません。
+- 変化の監視が途切れて (受信 buffer の溢れなど) 再開したときは、すべての prefix を kernel の経路と比べ、無いものを書き込みます。main table の写しを保つ監視が途切れたときは、その family を読み直し、経路の変わった network の先にある prefix だけを調べます。
+- `net.ipv6.route.skip_notify_on_dev_down` が 1 だと、interface が down になって消えた経路を kernel が知らせません。IPv4 の経路では、常に知らせません。next hop をそのまま gateway にした prefix は、別の peer の経路へは切り替わらず、network が直結に戻ったときに書き直します。next hop を解決した prefix は、interface が down になった後の読み直しで next hop が解決できなくなったと分かれば、別の peer の経路へ切り替わります。書き込んだ gateway の network が直結に戻ったときか、読み直しで next hop の解決先が変わったときに書き直します。
+- carrier だけが落ちた場合は、kernel は経路を消しません。`ignore_routes_with_linkdown` を設定していれば、その interface を通る経路で解決した next hop は、kernel が次に使う経路で解決し直します。
 - graceful restart で前回の起動が残した経路が、peer が経路を送り直す前に消えた場合は、送り直されるまで書き込みません。
 
 ### service SID の運び方 (transposition)
@@ -241,7 +248,7 @@ candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と T
 
 ### active の選び方
 
-同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate は選びません。
+同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate と、別の headend に宛てた candidate は選びません ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。
 
 originator は candidate を出した node で、AS 番号とアドレスの組です。AS 番号、アドレスの順に比べます。BGP で学習した candidate では、AS 番号は AS_PATH の最後の AS です。最後が AS_SET ならその中の最小の AS、confederation の segment を除いて AS が無ければ peer の AS とします。アドレスは、IPv4 アドレス形式の Route Origin community、ORIGINATOR_ID、peer の Router ID の順に、最初にあるものを使います (RFC 9830 §2.1)。Route Origin community が複数あれば、最小のアドレスを使います。
 
@@ -249,8 +256,19 @@ operator がローカル定義した SR Policy と BGP で学習した SR Policy
 
 同じ NLRI を複数の peer (冗長な route reflector など) が広告しても、candidate は 1 つです。経路は peer ごと (ADD-PATH では path ごと) に覚え、その中から 1 本を選んで candidate の preference と segment list にします。
 
-- 選ぶ順は、segment list を転送に乗せられる経路が先で、次に originator の小さい順、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH の長さ、MED は見ません。
+- 選ぶ順は、この headend に宛てた、segment list を転送に乗せられる経路が先で、次に originator の小さい順、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH の長さ、MED は見ません。
 - 使っている経路が withdraw されるか、peer との session が切れて取り除かれると、残りの経路へ切り替えます。candidate が消えるのは、最後の経路が無くなったときだけです。
+
+### 宛先の headend (route target と NO_ADVERTISE)
+
+SR Policy の広報は、どの headend に宛てたものかを示します (RFC 9830 §4.1)。Vinbero は次の 2 つの形のどちらかで広報します。
+
+- route target を指定したとき (`vinbero bgp advertise-sr-policy` と `vinbero sr-policy create` / `update` の `--route-target`、`BgpSrPolicy` と `SrPolicyDef` の `route_targets`) は、値ごとに宛先の headend の BGP Identifier を、IPv4 アドレス形式の Route Target extended community (Local Administrator は 0) として付けます。route reflector はこの policy を宛先の headend まで運びます。headend ごとにオプションを繰り返して指定します。
+- route target が無いときは NO_ADVERTISE community を付けます。Vinbero が直接送る peer に宛てた広報で、受け取った側は他へ渡さないので、route reflector を通りません。
+
+RFC 9830 に従う受信側は、どちらも無い SR Policy を malformed として扱い、使いません (§4.2.1)。以前のリリースは SR Policy をどちらも付けずに広報していました。そのため、Vinbero の SR Policy を route reflector 経由で配る構成では、宛先の headend を route target で指定する必要があります。upgrade 後は、以前のリリースが保存した policy も NO_ADVERTISE 付きで広報し直すので、route reflector はそれを他へ渡しません。local policy (`SrPolicyDef`) の route target は広報だけについての指定なので、`advertise` が必要です。この node は、route target に関わらず local の candidate を使います。
+
+受信した candidate path が Route Target を持つとき、その宛先は IPv4 アドレス形式の Route Target が指す headend です。他の形式の Route Target はどの headend も指しません。Route Target を持ち、そのどれもこの node の BGP Identifier (`bgp.global.router_id`) でない candidate は、別の headend に宛てたものです。その candidate は保持し、`SrPolicyList` (`vinbero --json sr-policy list`) は `route_targets` と `not_for_this_headend` 付きで返しますが、active にはしません (§4.2.2)。`vinbero sr-policy list` の表では active でない candidate として表示します。route target も NO_ADVERTISE も無い candidate は RFC 9830 では malformed ですが、使います。以前のリリースを動かす送信側の SR Policy はどちらも付いていないので、それを使い続けられるようにするためです。
 
 ## color 紐付け (auto-steering) のメンタルモデル
 
@@ -552,7 +570,7 @@ flowchart LR
 
 ## 広報方向
 
-Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
+Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。どの SR Policy にも route target か NO_ADVERTISE を付けます ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。
 
 ## graceful restart
 
