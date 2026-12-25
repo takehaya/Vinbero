@@ -561,7 +561,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	_ = helper.WithdrawEVPNIPPrefix(ctx, bgp.EVPNIPPrefixKey{RD: "65001:41", EthernetTag: 0, Prefix: "10.50.2.0/24"})
 	_ = helper.Withdraw(ctx, bgp.RouteKey{Family: bgp.FamilyVPNv4, Prefix: "10.60.2.0/24", RD: "65001:61"})
 	_ = helper.WithdrawPolicy(ctx, bgp.SRPolicyKey{Color: 200, Endpoint: epPolicy, Distinguisher: 1})
-	_ = helper.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: "65001:70", Prefix: "10.70.0.2/32", TEID: 0x72})
+	_ = helper.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: "65001:70", Prefix: "10.70.0.2/32"})
 	_ = helper.WithdrawMUPT2ST(ctx, bgp.MUPT2STKey{RD: "65001:70", Endpoint: "192.0.2.72", TEID: 0x72, TEIDLen: 32})
 	_ = helperV4.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{v4GonePath}})
 	_ = helper.Withdraw(ctx, bgp.RouteKey{Family: bgp.FamilyIPv6Unicast, Prefix: "2001:db8:72::/64"})

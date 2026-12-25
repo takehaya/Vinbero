@@ -307,3 +307,196 @@ func addHelperRoute(t *testing.T, h *gobgpsrv.BgpServer, prefix string) {
 		t.Fatalf("helper AddPath: %v", err)
 	}
 }
+
+// addHelperRange adds the helper to s through a peer group and a dynamic
+// neighbor range, as vinberod does for bgp.dynamic_neighbors. The group has
+// graceful restart gr.
+func addHelperRange(t *testing.T, s *gobgp.Session, gr *bgp.GracefulRestart) {
+	t.Helper()
+	ctx := context.Background()
+	if err := s.PutPeerGroup(ctx, bgp.PeerGroupConfig{
+		Name: "leafs", PeerASN: 65001, HoldTimeSec: 30, KeepaliveSec: 10,
+		Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr,
+	}); err != nil {
+		t.Fatalf("speaker PutPeerGroup: %v", err)
+	}
+	if err := s.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{
+		Prefix: "127.0.0.0/24", PeerGroup: "leafs", AllowOpenImport: true,
+	}); err != nil {
+		t.Fatalf("speaker AddDynamicNeighbor: %v", err)
+	}
+}
+
+// addAwaitedPeer adds a passive neighbor that never connects, like a
+// neighbor that is down. A restarted speaker waits for its End-of-RIB.
+func addAwaitedPeer(t *testing.T, s *gobgp.Session, gr *bgp.GracefulRestart) {
+	t.Helper()
+	if err := s.AddPeer(context.Background(), bgp.PeerConfig{
+		Neighbor: "127.0.0.77", PeerASN: 65077, HoldTimeSec: 30, KeepaliveSec: 10,
+		Families: []bgp.Family{bgp.FamilyVPNv4}, Passive: true, GracefulRestart: gr,
+	}); err != nil {
+		t.Fatalf("speaker AddPeer 127.0.0.77: %v", err)
+	}
+}
+
+// helperSeesGRFlags returns the Restart State bit and the Forwarding State
+// bit of VPNv4 in the OPEN the helper received from the speaker, once the
+// session is established.
+func helperSeesGRFlags(t *testing.T, h *gobgpsrv.BgpServer) (restart, forwarding, established bool) {
+	t.Helper()
+	_ = h.ListPeer(context.Background(), &gobgpapi.ListPeerRequest{}, func(p *gobgpapi.Peer) {
+		if p.GetState().GetSessionState() != gobgpapi.PeerState_SESSION_STATE_ESTABLISHED {
+			return
+		}
+		caps, err := apiutil.UnmarshalCapabilities(p.GetState().GetRemoteCap())
+		if err != nil {
+			t.Fatalf("unmarshal remote capabilities: %v", err)
+		}
+		for _, c := range caps {
+			if g, ok := c.(*gobgppkt.CapGracefulRestart); ok {
+				established = true
+				restart = g.Flags&0x08 != 0
+				for _, tu := range g.Tuples {
+					forwarding = tu.Flags&0x80 != 0
+				}
+			}
+		}
+	})
+	return restart, forwarding, established
+}
+
+// A neighbor of a dynamic neighbor range gets the Restart State and
+// Forwarding State bits after a graceful restart, like a static neighbor, and
+// keeps this node's routes while the restarted speaker waits for another
+// neighbor that is down. Without the bits the helper would delete them at
+// the OPEN (RFC 4724 Section 4.2) and get them back only at the end of the
+// deferral.
+func TestGracefulRestartKeepsRoutesOverDynamicNeighbor(t *testing.T) {
+	ctx := context.Background()
+	gr := &bgp.GracefulRestart{RestartTimeSec: 6, Families: []bgp.Family{bgp.FamilyVPNv4}}
+	ports := newGRPorts(t)
+	sp := startSpeaker(t, ports)
+	h := startHelper(t, ports, true)
+	addHelperRange(t, sp, gr.Clone())
+	waitHelperEstablished(t, h)
+	if err := sp.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
+		t.Fatalf("Advertise: %v", err)
+	}
+	waitFor(t, "helper learns the route", 10*time.Second, func() bool {
+		ok, _ := helperHas(t, h, "10.1.0.0/24")
+		return ok
+	})
+	stopSpeaker(t, sp)
+	waitFor(t, "helper marks the route stale", 10*time.Second, func() bool {
+		_, stale := helperHas(t, h, "10.1.0.0/24")
+		return stale
+	})
+
+	restarted := startSpeaker(t, ports)
+	t.Cleanup(func() { _ = restarted.Stop(ctx) })
+	if err := restarted.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
+		t.Fatalf("Advertise after restart: %v", err)
+	}
+	g := gr.Clone()
+	g.Restarting = true
+	addAwaitedPeer(t, restarted, g.Clone())
+	addHelperRange(t, restarted, g.Clone())
+	checked := false
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		present, stale := helperHas(t, h, "10.1.0.0/24")
+		if !present {
+			t.Fatal("the helper dropped the route the restarted speaker advertises again")
+		}
+		if r, f, up := helperSeesGRFlags(t, h); up && !checked {
+			checked = true
+			if !r || !f {
+				t.Fatalf("OPEN of the restarted speaker to the range neighbor: Restart State bit %v, Forwarding State bit %v, want both", r, f)
+			}
+		}
+		if checked && !stale {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("helper did not settle: %v", helperPaths(t, h))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A neighbor added late with the restart flag of the boot configuration (an
+// unnumbered neighbor whose link comes up late) does not defer the routes of
+// the established sessions: the restart is over, or the routes already went
+// to a session. A withdrawal made meanwhile reaches the established neighbor;
+// a deferral would have held it back, and the advertisement at its end
+// carries only the best paths.
+func TestGracefulRestartLateNeighborKeepsWithdrawals(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// rangeGR is the graceful restart of the range neighbor's group.
+		rangeGR bool
+	}{
+		{"restart over", true},
+		{"routes already sent", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			gr := &bgp.GracefulRestart{RestartTimeSec: 60, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
+			ports := newGRPorts(t)
+			sp := startSpeaker(t, ports)
+			t.Cleanup(func() { _ = sp.Stop(ctx) })
+			h := startHelper(t, ports, true)
+			if err := sp.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
+				t.Fatalf("Advertise: %v", err)
+			}
+			var groupGR *bgp.GracefulRestart
+			if tt.rangeGR {
+				groupGR = gr.Clone()
+			}
+			addHelperRange(t, sp, groupGR)
+			waitFor(t, "helper learns the route", 30*time.Second, func() bool {
+				ok, _ := helperHas(t, h, "10.1.0.0/24")
+				return ok
+			})
+
+			addAwaitedPeer(t, sp, gr.Clone())
+			if err := sp.Withdraw(ctx, bgp.RouteKey{Family: bgp.FamilyVPNv4, RD: "65002:1", Prefix: "10.1.0.0/24"}); err != nil {
+				t.Fatalf("Withdraw: %v", err)
+			}
+			if err := sp.Advertise(ctx, speakerRoute("10.2.0.0/24")); err != nil {
+				t.Fatalf("Advertise 2: %v", err)
+			}
+			waitFor(t, "helper learns the second route and loses the first", 5*time.Second, func() bool {
+				second, _ := helperHas(t, h, "10.2.0.0/24")
+				first, _ := helperHas(t, h, "10.1.0.0/24")
+				return second && !first
+			})
+		})
+	}
+}
+
+// A restarted speaker does not wait for a neighbor with admin_down: it opens
+// no session and sends no End-of-RIB, so waiting for it would hold this
+// node's routes back from every other neighbor for the deferral.
+func TestGracefulRestartDoesNotWaitForShutDownNeighbor(t *testing.T) {
+	ctx := context.Background()
+	gr := &bgp.GracefulRestart{RestartTimeSec: 60, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
+	ports := newGRPorts(t)
+	sp := startSpeaker(t, ports)
+	t.Cleanup(func() { _ = sp.Stop(ctx) })
+	h := startHelper(t, ports, true)
+	if err := sp.Advertise(ctx, speakerRoute("10.1.0.0/24")); err != nil {
+		t.Fatalf("Advertise: %v", err)
+	}
+	if err := sp.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor: "127.0.0.77", PeerASN: 65077, HoldTimeSec: 30, KeepaliveSec: 10,
+		Families: []bgp.Family{bgp.FamilyVPNv4}, Passive: true, AdminDown: true, GracefulRestart: gr.Clone(),
+	}); err != nil {
+		t.Fatalf("speaker AddPeer 127.0.0.77: %v", err)
+	}
+	addHelperPeer(t, sp, gr.Clone())
+	waitFor(t, "helper learns the route before the deferral ends", 10*time.Second, func() bool {
+		ok, _ := helperHas(t, h, "10.1.0.0/24")
+		return ok
+	})
+}

@@ -721,12 +721,19 @@ func definedSetFromProto(m *v1.BgpDefinedSet) (bgp.DefinedSet, error) {
 			MaskLengthMax: uint8(p.GetMaskLengthMax()),
 		})
 	}
-	return (bgp.DefinedSet{
+	ds, err := (bgp.DefinedSet{
 		Type:     typ,
 		Name:     m.GetName(),
 		List:     slices.Clone(m.GetList()),
 		Prefixes: prefixes,
 	}).Normalize()
+	if err == nil {
+		err = ds.CheckMatchable()
+	}
+	if err != nil {
+		return bgp.DefinedSet{}, err
+	}
+	return ds, nil
 }
 
 func definedSetToProto(d bgp.DefinedSet, configOwned bool) *v1.BgpDefinedSet {
@@ -761,10 +768,17 @@ func routePolicyFromProto(m *v1.BgpRoutePolicy) (bgp.RoutePolicy, error) {
 		}
 		stmts = append(stmts, dom)
 	}
-	return (bgp.RoutePolicy{
+	p, err := (bgp.RoutePolicy{
 		Name:       m.GetName(),
 		Statements: stmts,
 	}).Normalize()
+	if err == nil {
+		err = p.CheckMatchable()
+	}
+	if err != nil {
+		return bgp.RoutePolicy{}, err
+	}
+	return p, nil
 }
 
 func statementFromProto(m *v1.BgpPolicyStatement) (bgp.PolicyStatement, error) {

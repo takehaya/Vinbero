@@ -22,9 +22,10 @@ const (
 )
 
 // Create and Update both upsert the local MUP route keyed by its route type and
-// the type's identifying fields (ISD: rd+prefix; DSD: rd+address; T1ST:
-// rd+prefix+teid; T2ST: rd+endpoint+teid+teid_len). An empty next_hop defaults
-// to bgp.global.next_hop.
+// the fields of its NLRI key (ISD: rd+prefix; DSD: rd+address; T1ST:
+// rd+prefix; T2ST: rd+endpoint+teid+teid_len). A T1ST's TEID is not part of
+// its key, so a new TEID for a prefix replaces the route. An empty next_hop
+// defaults to bgp.global.next_hop.
 type MupCreateRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -214,7 +215,7 @@ func (x *MupUpdateResponse) GetErrors() []*OperationError {
 }
 
 // Delete reuses BgpMupRoute (like BgpWithdrawMup): only the route type and its
-// identifying fields are read; the rest are ignored.
+// key fields are read; the rest are ignored, a T1ST's TEID too.
 type MupDeleteRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
