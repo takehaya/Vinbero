@@ -21,19 +21,23 @@ var _ esPeerInventory = (*bpf.MapOperations)(nil)
 // them, and the RT4s the members came from are not all back before a
 // peer's End-of-RIB. The hold ends at the first End-of-RIB for EVPN from
 // any peer (EVPNEndOfRIB), or at the restart sweep (SweepRetained) when
-// none comes. Until then an election writes the DF it elects from the RT4s
-// it has when that is another PE, but does not make this PE the DF in
-// place of another PE: an RT4 of a lower PE may still be on its way. (A
-// partial set elects this PE only too early, never another PE wrongly as
-// far as this PE's forwarding goes: it forwards BUM only as the DF.) The members the earlier run wrote stay in esi_peer_map, those of
-// the RT4s received are added, and the end of the hold removes the ones no
-// RT4 brought back. A segment's hold ends at once when the DF it keeps
-// loses its last RT4 (that PE left the segment), and at an es create or es
-// delete of it (ReelectDF). The members of a
-// segment that is not held are taken as written too, so syncESPeers removes
-// those no RT4 brings back. Call before the BGP session starts, also with
-// no segment to hold; without graceful restart it does nothing (a start
-// then begins with esi_peer_map empty).
+// none comes.
+//
+// Until then an election writes the DF it elects from the RT4s it has when
+// that is another PE, and the DF the earlier run elected where it would
+// make this PE the DF in place of another PE: an RT4 of a lower PE may
+// still be on its way. (A partial candidate set can be wrong only by
+// electing this PE too early: this PE forwards BUM only as the DF.) The
+// members the earlier run wrote stay in esi_peer_map, those of the RT4s
+// received are added, and the end of the hold removes the ones no RT4
+// brought back. A segment's hold ends at once when the DF the earlier run
+// elected loses its last RT4 (that PE left the segment), and at an es
+// create or es delete of it (ReelectDF).
+//
+// The members of a segment that is not held are taken as written too, so
+// syncESPeers removes those no RT4 brings back. Call before the BGP session
+// starts, also with no segment to hold; without graceful restart it does
+// nothing (a start then begins with esi_peer_map empty).
 func (a *Applier) KeepEarlierDF(esis [][bpf.ESILen]byte) {
 	if a.retained == nil {
 		return
@@ -44,14 +48,18 @@ func (a *Applier) KeepEarlierDF(esis [][bpf.ESILen]byte) {
 		a.evpn.esPeersUnlisted = true
 		return
 	}
-	if len(esis) == 0 {
-		return
-	}
-	if a.evpn.esHeld == nil {
-		a.evpn.esHeld = make(map[[bpf.ESILen]byte]struct{}, len(esis))
-	}
 	for _, esi := range esis {
-		a.evpn.esHeld[esi] = struct{}{}
+		entry, err := a.fdbBd.GetEsi(esi)
+		if err != nil {
+			continue // elected as at any start
+		}
+		if a.evpn.esHeld == nil {
+			a.evpn.esHeld = make(map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte, len(esis))
+		}
+		a.evpn.esHeld[esi] = entry.DfPeSrcAddr
+	}
+	if len(a.evpn.esHeld) == 0 {
+		return
 	}
 	a.logger.Info("graceful restart: keeping the earlier run's EVPN DF and Ethernet Segment members until BGP has delivered the RT4s again",
 		zap.Int("segments", len(a.evpn.esHeld)), zap.Int("members", len(a.evpn.esApplied)))
@@ -85,24 +93,25 @@ func (a *Applier) esHeldLocked(esi [bpf.ESILen]byte) bool {
 	return held
 }
 
-// keepsHeldDFLocked reports whether electDF keeps esi's DF instead of
-// writing df, the DF it elected: the segment is held, df is this PE, and
-// the DF the earlier run left is another PE. Caller holds esMu.
-func (a *Applier) keepsHeldDFLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, df netip.Addr) bool {
-	if !a.esHeldLocked(esi) || df != netip.AddrFrom16(entry.LocalPeSrcAddr) {
-		return false
+// heldDFLocked returns the DF electDF writes for a held esi instead of df,
+// the DF it elected: the DF the earlier run elected when df is this PE and
+// that one is another PE. ok is false when df stands. Caller holds esMu.
+func (a *Applier) heldDFLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, df netip.Addr) (netip.Addr, bool) {
+	earlier, held := a.evpn.esHeld[esi]
+	if !held || df != netip.AddrFrom16(entry.LocalPeSrcAddr) ||
+		earlier == [bpf.IPv6AddrLen]byte{} || earlier == entry.LocalPeSrcAddr {
+		return df, false
 	}
-	cur := entry.DfPeSrcAddr
-	return cur != [bpf.IPv6AddrLen]byte{} && cur != entry.LocalPeSrcAddr
+	return netip.AddrFrom16(earlier), true
 }
 
 // endHoldIfDFGoneLocked ends the hold of peer's segment when peer is the DF
-// the hold keeps and has just lost its last RT4 path: it left the segment,
-// and keeping it as DF would leave the segment with no PE forwarding BUM to
-// it until the hold ends. entry is the segment's esi_map entry. Caller holds
-// esMu.
-func (a *Applier) endHoldIfDFGoneLocked(peer esPeerKey, entry *bpf.EsiEntry) {
-	if entry == nil || !a.esHeldLocked(peer.esi) || a.evpn.esRefs[peer] > 0 || entry.DfPeSrcAddr != peer.source {
+// the earlier run elected and has just lost its last RT4 path: it left the
+// segment, and keeping it as DF would leave the segment with no PE
+// forwarding BUM to it until the hold ends. Caller holds esMu.
+func (a *Applier) endHoldIfDFGoneLocked(peer esPeerKey) {
+	earlier, held := a.evpn.esHeld[peer.esi]
+	if !held || a.evpn.esRefs[peer] > 0 || earlier != peer.source {
 		return
 	}
 	delete(a.evpn.esHeld, peer.esi)

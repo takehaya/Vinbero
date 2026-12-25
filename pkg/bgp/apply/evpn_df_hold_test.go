@@ -251,3 +251,24 @@ func TestKeepEarlierDF_HeldDFStandsOverTheOperatorDF(t *testing.T) {
 		t.Errorf("DF = %s after the hold with no RT4, want the operator's fd00:2:2::", got)
 	}
 }
+
+// A PE the hold let become DF, since its RT4 showed it lower than this PE,
+// withdrawing again does not end the hold: the DF the earlier run elected
+// has not been heard from yet, and comes back as DF.
+func TestKeepEarlierDF_InterimDFWithdrawnKeepsTheHold(t *testing.T) {
+	a, fh := restartedESApplier(t, true, nil)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:5:5::")})
+	if got := dfAddr(fh, testESI); got != "fd00:5:5::" {
+		t.Fatalf("DF = %s after the RT4 of fd00:5:5::, want it", got)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fd00:5:5::")})
+	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
+		t.Errorf("DF = %s after fd00:5:5:: withdrew, want the earlier run's fd00:2:2:: back", got)
+	}
+	if !hasESPeer(fh, "fd00:2:2::") {
+		t.Error("the earlier run's member fd00:2:2:: left esi_peer_map while the segment is held")
+	}
+	if len(a.evpn.esHeld) != 1 {
+		t.Errorf("held %v, want the segment still held", a.evpn.esHeld)
+	}
+}

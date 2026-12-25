@@ -71,7 +71,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 			return // still retry failed map operations in the deferred sync
 		}
 		a.removeESPathLocked(k, old)
-		a.endHoldIfDFGoneLocked(old, entry)
+		a.endHoldIfDFGoneLocked(old)
 	}
 	if ev.IsWithdraw {
 		return

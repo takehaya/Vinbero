@@ -286,9 +286,9 @@ type evpnTable struct {
 	esLocal map[[bpf.ESILen]byte]struct{}
 	// esHeld holds the attached ESIs whose DF and members are kept as an
 	// earlier run left them until the first End-of-RIB for EVPN or the
-	// restart sweep (KeepEarlierDF).
+	// restart sweep, with the DF that run elected (KeepEarlierDF).
 	// Guarded by esMu.
-	esHeld map[[bpf.ESILen]byte]struct{}
+	esHeld map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte
 	// esPeersUnlisted records that KeepEarlierDF could not list the
 	// members the earlier run left in esi_peer_map; the end of the hold
 	// lists them again. Guarded by esMu.
@@ -1751,12 +1751,10 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	op, opKept := a.keptOperatorDF(esi, len(cands))
 	switch {
 	case a.esHeldLocked(esi):
-		// What the earlier run elected stands over the recorded operator
-		// DF until the hold ends (KeepEarlierDF).
-		if a.keepsHeldDFLocked(esi, entry, df) {
-			a.logger.Info("EVPN DF kept as the earlier run elected it until the first End-of-RIB for EVPN",
-				zap.String("df", netip.AddrFrom16(entry.DfPeSrcAddr).String()), zap.Int("candidates", len(cands)))
-			return
+		// What the earlier run elected stands over this PE and over the
+		// recorded operator DF until the hold ends (KeepEarlierDF).
+		if held, ok := a.heldDFLocked(esi, entry, df); ok {
+			df, msg = held, "EVPN DF kept as the earlier run elected it until the first End-of-RIB for EVPN"
 		}
 	case opKept:
 		df, msg = netip.AddrFrom16(op), "EVPN DF kept as the operator set it: no RT4 of another PE"
