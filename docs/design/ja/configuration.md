@@ -305,6 +305,31 @@ WASM の plugin が使っている memory は `vinbero plugin cplane stats` の 
 
 `max_memory_pages` は上限で、前もって確保はしません。linear memory は guest が使った分だけ伸びるので、memory を回収できる plugin なら、上限を上げても使う量は変わりません。その代わり、異常な plugin 1 つが使える memory も上限まで増えます (既定で 64 MiB。8 plugin なら最悪 512 MiB)。GC が呼び出しの間に動かない古い SDK で作った module は、上限まで heap を伸ばすことがあります。同じ名前で登録し直すときは新しい instance を作ってから古いものを閉じるので、その間は 1 plugin が上限の 2 倍まで持ちえます。linear memory は daemon の Go heap に載り、伸ばす間は古い buffer と新しい buffer が一時的に並ぶので、daemon の RSS は linear memory の増分の 3 倍ほどまで増えることがあります。
 
+WebAssembly の table は linear memory ではなく、`max_memory_pages` の対象外です。wazero は table を daemon の Go heap に 1 entry 8 byte で持つので、host は設定の無い固定の上限で別に抑えます。1 つの plugin の table は全部合わせて 1,048,576 entry (8 MiB。`table.grow` で table を伸ばすときは Go が余分の容量を持つことがあります) までです。table の初期の大きさの合計がそれを超える module は登録の時点で拒否し、error に上限を書きます。上限から初期の大きさの合計を引いた残りは伸ばせる分で、table の順に配ります。各 table の最大値は、初期の大きさに前の table が残した伸ばせる分を足した値で、table が宣言した最大値のほうが小さければその値です。最大値を超える `table.grow` は失敗して guest に -1 を返します。linear memory と同じく上限は instance ごとなので、登録し直す間は古い instance と新しい instance で一時的に 2 倍まで持ちえます。SDK の例を Go で build した module は 6,400 から 8,300 entry ほどの table を 1 つ、TinyGo で build した module は数百 entry の table を 1 つ使います。
+
+host は module が宣言するほかのものも compile の前に読みます。section、名前、関数や element や data の vector の長さや数が module 自身の byte に収まらない module は拒否します。wazero はそれを確かめる前に確保するからです。wazero は module が宣言する項目ごとに、encoding がどれだけ短くても構造体を持ち、項目によってはそれ以上のことをします。local は 7 byte で 2^32 − 1 個を宣言でき、compiler は関数の引数の数の 2 乗に沿って時間と memory を使い、1 つの関数の中の block、loop、if の数の 2 乗に沿って時間を使い、call のたびに戻り値 1 つにつき値を 1 つ持ち、型ごとに入口の関数を compile し、global をすべての関数で宣言し、call のたびに可変の global をすべて読み直します。そこで host は、宣言が次の固定の上限を超える module を拒否し、error に上限を書きます。上限に設定はありません。
+
+| module が宣言するもの | 上限 | SDK の例での最大 |
+|---|---|---|
+| 関数 1 つの local | 50,000 | 671 (TinyGo。Go では 20) |
+| 全関数の local | 1,048,576 | 18,400 ほど |
+| 関数の型の引数 | 1,000 | 60 (TinyGo。Go では 9) |
+| 関数の型の戻り値 | 16 | 1 |
+| 関数 1 つの block、loop、if (host が置く code (counter の差し引き 1 つを 2 つと数える) と、型が関数の型である block の引数と戻り値を含む) | 10,000 | 2,448 (Go。TinyGo では 1,771) |
+| 型 | 10,000 | 98 |
+| import | 10,000 | 25 |
+| 関数 | 100,000 | 4,133 |
+| table | 100 | 1 |
+| global | 1,000 | 8 |
+| 可変の global | 100 | 8 (Go。TinyGo では 1) |
+| export | 10,000 | 13 |
+| element segment | 10,000 | 1 |
+| 全 element segment の entry | 1,048,576 | table の大きさより少ない |
+| data segment | 1,048,576 | 71,761 |
+| name section の entry | 1,048,576 | 1,310 (TinyGo。Go は書かない) |
+
+これで wazero が module のために確保して持ち続ける量は、宣言された数ではなく module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の大きさの何倍にもなりえます。wazero が compile するのは、plugin の設計で述べる counter と検査を host が加えた module の写しです。SDK の例では写しは元より 11 から 20 % 大きくなります。counter からの差し引きは 1 つ 20 byte ほどで、2 byte の call の後にも置くので、call だけの module は 12 倍になりえます。そこで host は、写しが元の 3 倍と 64 KiB を超える module を、上限を示す error で拒否します。写しの compile にはその大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。差し引きはそれぞれ call を中に持つ if なので、関数 1 つの block、loop、if の上限に 2 つと数え、検査は loop なので 1 つと数えます。これで、それらが関数 1 つの compile に足す費用を抑えます (上限いっぱいの、差し引きを伴う 4,999 個の call は 0.5 秒で compile できました)。ただし、そうした関数の多い module の compile 全体は抑えません。また、可変の global の上限と合わせて、call の後に wazero が可変の global を読み直すための memory を関数 1 つあたり 200 MiB ほどに抑えます。counter は host が加える可変の global で、この上限には数えません。型が関数の型である block、loop、if (multi-value block。対応する toolchain はどれも出力しません) は、その型の引数と戻り値の数も同じ上限に数えます。wazero の compiler は loop の先頭でそれぞれに値を 1 つ持つからです (同じ型の block と if も同じく数えます)。引数が 1,000 個の型の loop を 3,000 個持つ 12 KB の関数は、compile に 3.6 秒と 391 MiB かかりました。TinyGo は関数の中の map literal の entry をそれぞれ call にするので、数千 entry のそうした literal は上限を超えます (6,000 entry のもので 18,017)。package の水準で宣言すれば、TinyGo は plugin の compile の時点で map を作ります。これらの上限は wazero の compiler が module の大きさより速く増やす費用のすべてを抑えるわけではありません。分岐や、後ろへ分岐する loop の後で読む local も、byte 数よりはるかに大きな費用がかかります。1,000 個の local を 1,000 個のそうした loop の後で読む 11 KB の関数は compile に約 3 秒と 240 MiB、loop が 2,000 個の 18 KB の関数は 6 秒と 475 MiB かかりました。数百 KB の module でも、daemon が compile に数分と数 GB を使うことがありえます。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式) は拒否します。対応する toolchain はどれもそれを出力しません。table や global を import する module も拒否します。host も WASI もそれを提供しないからです。
+
 上限の目安として、MUP の合成 controller (`sdk/examples/cplane-route-composition`) で session (ST1) の数ごとに測った linear memory の大きさ (replay と 200 回の更新の後、複数回の最大) を示します。
 
 | session | Go 1.27.3 で build | Go 1.25.5 で build |
