@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 )
 
 // hookSeen is one change hook call and what DecapSID answered for
@@ -136,5 +137,45 @@ func TestReleasingAHeldNameRunsItsVRFHook(t *testing.T) {
 	}
 	if got := hookedVRFs(*seen); !slices.Equal(got, []string{"tenant-a"}) {
 		t.Fatalf("hooks %v, want [tenant-a]", got)
+	}
+}
+
+// A drain deadline read back from the inventory is never further away than
+// a new drain's: one written while the clock ran years ahead ends a drain
+// deadline from the restart, not years later.
+func TestARestoredDrainDeadlineIsBounded(t *testing.T) {
+	f := newHandoverFixture(t)
+	setAt := f.clock
+	f.clock = setAt.Add(5 * 365 * 24 * time.Hour)
+	before := f.apply([]LocalSID{selfDecl("main", 33, 0)})[0]
+	f.apply([]LocalSID{selfDecl("second", 33, 0)})
+	if got := time.Unix(f.records().Records[0].DrainDeadline, 0); !got.Equal(f.clock.Add(drainDeadline)) {
+		t.Fatalf("stored deadline %s, want %s", got, f.clock.Add(drainDeadline))
+	}
+
+	f.clock = setAt
+	f.restart()
+	if d := f.set.drainsOf(ownerA)[0].drain; d.phase != drainDraining || !d.deadline.Equal(setAt.Add(drainDeadline)) {
+		t.Fatalf("restored drain %+v, want draining until %s", d, setAt.Add(drainDeadline))
+	}
+	// Its plugin is not restored: only the deadline ends the drain.
+	for _, at := range []time.Duration{drainDeadline, drainDeadline + drainGrace} {
+		if err := f.set.DrainWithoutRoutes(ownerA, setAt.Add(at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.set.OwnsSID(ownerA, before.SID) {
+		t.Fatal("the restored drain outlived a new drain's deadline")
+	}
+
+	// A deadline the clock has not run past is kept as stored.
+	g := newHandoverFixture(t)
+	g.apply([]LocalSID{selfDecl("main", 33, 0)})
+	g.apply([]LocalSID{selfDecl("second", 33, 0)})
+	stored := g.records().Records[0].DrainDeadline
+	g.clock = g.clock.Add(time.Minute)
+	g.restart()
+	if d := g.set.drainsOf(ownerA)[0].drain; d.deadline.Unix() != stored {
+		t.Fatalf("restored deadline %s, want the stored %s", d.deadline, time.Unix(stored, 0))
 	}
 }

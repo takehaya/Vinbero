@@ -45,8 +45,13 @@ func (l *LocalSIDSet) enablePersistence(store *Store) error {
 		if r.Draining {
 			// The drain resumes in its stored phase: a held one stays held
 			// until its name's SID installs; a draining one keeps its
-			// deadline.
-			got.drain = drainState{phase: drainDraining, deadline: time.Unix(r.DrainDeadline, 0)}
+			// deadline, but never one further away than a new drain's, which
+			// a clock set wrong when it was written could have given it.
+			deadline := time.Unix(r.DrainDeadline, 0)
+			if latest := l.now().Add(drainDeadline); deadline.After(latest) {
+				deadline = latest
+			}
+			got.drain = drainState{phase: drainDraining, deadline: deadline}
 			if r.DrainPhase == drainHeld.String() {
 				got.drain = drainState{phase: drainHeld}
 			}
