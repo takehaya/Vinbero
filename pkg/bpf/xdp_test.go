@@ -1238,8 +1238,7 @@ func TestXDPBumMetaWrite(t *testing.T) {
 				// DataOut should be inputLen + 8 (metadata prepended)
 				expectedLen := inputLen + 8
 				if len(out) != expectedLen {
-					t.Skipf("DataOut length %d (expected %d) — kernel may not include metadata in BPF_PROG_RUN output", len(out), expectedLen)
-					return
+					t.Fatalf("DataOut length %d, want %d: the BUM metadata alone, 8 bytes, in front of the frame", len(out), expectedLen)
 				}
 
 				// First 8 bytes = __u64 metadata

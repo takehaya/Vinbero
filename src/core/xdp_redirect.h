@@ -21,6 +21,8 @@
 #include <stdbool.h>
 #include <linux/if_ether.h>
 #include <bpf/bpf_helpers.h>
+
+#include "core/xdp_meta.h"
 #include <bpf/bpf_endian.h>
 
 #include "core/xdp_stats.h"
@@ -237,17 +239,6 @@ static __always_inline int xdp_redirect_dev_l3(struct xdp_md *ctx, __u32 ifindex
     if (act == XDP_REDIRECT)
         return XDP_REDIRECT;
     return act == XDP_HAND_TO_TC ? XDP_HAND_TO_TC : XDP_DROP;
-}
-
-// Drop the metadata a frame arrived with. A frame redirected in from
-// another native XDP program keeps that program's metadata, and the BUM
-// egress program must only ever see metadata this program wrote.
-static __always_inline void xdp_meta_clear(struct xdp_md *ctx)
-{
-    void *data = (void *)(long)ctx->data;
-    void *meta = (void *)(long)ctx->data_meta;
-    if (meta < data)
-        bpf_xdp_adjust_meta(ctx, (int)(data - meta));
 }
 
 #endif // XDP_REDIRECT_H

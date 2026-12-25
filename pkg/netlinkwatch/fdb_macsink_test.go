@@ -21,6 +21,7 @@ type fakeFdbMapOps struct {
 	aged      []bpf.AgedFdbEntry            // returned by AgeFdbEntries (the entries it removed)
 	local     map[uint16][]net.HardwareAddr // returned by ListLocalDynamicFdb (XDP-learned MACs)
 	gone      map[string]bool               // MACs LocalFdbSeen reports as no longer in fdb_map
+	elsewhere map[string]bool               // MACs whose entry DeleteLearnedFdb keeps (it is on another port)
 	onPort    map[uint32][]bpf.FdbKey       // learned local entries per port, for DeleteLearnedFdbOnPorts
 	portErr   error                         // returned by DeleteLearnedFdbOnPorts after its removals
 	full      []uint16                      // returned by RecountLearnedFdb
@@ -31,10 +32,18 @@ func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ 
 		return false, f.createErr
 	}
 	f.created = append(f.created, mac.String())
+	delete(f.gone, mac.String())
 	return true, nil
 }
 func (f *fakeFdbMapOps) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, _ uint32) error {
+	if f.elsewhere[mac.String()] {
+		return nil
+	}
 	f.deleted = append(f.deleted, mac.String())
+	if f.gone == nil {
+		f.gone = make(map[string]bool)
+	}
+	f.gone[mac.String()] = true
 	return nil
 }
 func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {

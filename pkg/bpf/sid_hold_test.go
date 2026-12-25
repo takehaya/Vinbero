@@ -629,15 +629,14 @@ func TestSidHold_FailedPutBackKeepsTheNewEntrysAux(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1500), Repeat: 1}
-		ret, err := m.objs.VinberoMain.Run(&opts)
+		ret, out, err := runXDPProg(m.objs.VinberoMain, pkt, xdpMdCtx{})
 		if err != nil || ret != XDP_PASS {
 			t.Fatalf("hold %v: run = %d, %v", hold, ret, err)
 		}
-		if out := opts.DataOut[:len(pkt)]; out[ethHeaderLen+6] != 43 { // IPv6 next header: SRH kept
+		if out = out[:len(pkt)]; out[ethHeaderLen+6] != 43 { // IPv6 next header: SRH kept
 			t.Errorf("hold %v: next header %d: the packet was not handled by the new End.X entry", hold, out[ethHeaderLen+6])
 		}
-		verifyDAAndSL(t, opts.DataOut, "fd00:1:100::9", 1)
+		verifyDAAndSL(t, out, "fd00:1:100::9", 1)
 	}
 }
 
