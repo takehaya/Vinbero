@@ -44,7 +44,7 @@ xdp モードで 1 つの BD に入れられる数（ローカル AC のデバ�
 
 ローカルの既知 unicast は bridge を通さず、FDB の出力ポートへ `bpf_redirect` します（入力ポートと同じなら破棄）。devmap のない BD では、これまでどおり bridge に渡します。
 
-受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ。generic XDP では egress program なし）へ broadcast します。DF と RX split horizon の判定はその前に行われ、変わりません。
+受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ。generic XDP では egress program なし）へ broadcast します。DF と RX split horizon の判定はその前に行われ、変わりません。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD で一部の port を外す flood は、tc モードと同じく tc へ渡し、tc が残りの port へ送ります ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。
 
 devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD のモードから組み立て直します（HeadendL2 / BdPeer の作成・削除のたび、起動時、経路の変化時）。新しい内側の map を作ってから、外側の map のエントリーを差し替えます。内側の map の大きさは、入れるエントリー数（ローカル AC のデバイスと slot の数）を 2 のべき乗に切り上げた値（最小 4）です。broadcast は DEVMAP_HASH のバケットをすべてたどるので、小さい BD は小さい devmap で済みます。
 
@@ -59,7 +59,7 @@ xdp モードで正しく扱えない BD には、control plane は devmap を�
 
 このような BD は、BUM も既知 unicast も TC モードと同じ経路（TC の複製と bridge）を通り、BUM は `BUM_XDP_FALLBACK` に数えます。理由は、状態が変わったときに 1 回、警告としてログに出します。構成が直れば、次の組み立てで xdp モードに戻ります。MAC 学習の通知（次段落）は、その間も XDP の学習から出ます。
 
-xdp モードの BD では kernel の bridge が MAC を学習しないため、XDP の学習（新規・移動）を ring buffer（`fdb_event_rb`）で通知し、EVPN RT2 の自動広告に使います。その BD の bridge の FDB 通知は無視します。取りこぼしは FDB エージングの周期で `fdb_map` から補います。tc モードの BD では、bridge が持っているローカルの MAC は bridge が自分のエージング（既定 300 秒）で消し、その通知で RT2 を取り下げます。bridge が持っていない MAC（remote だけと通信するホストを XDP が学習し直したもの）は `fdb_aging_seconds: 0` のときも 300 秒使われなければ消えて RT2 を取り下げます。xdp モードの BD の MAC は bridge に載らないので、`fdb_aging_seconds: 0` のときは、vinberod が 30 秒ごとに、その BD のローカルの MAC のうち 300 秒使われていないものを消して RT2 を取り下げ、あわせて取りこぼしを補います。
+xdp モードの BD では kernel の bridge が MAC を学習しないため、XDP の学習（新規・移動）と、学習で置き換えられない remote のエントリを持つ MAC のローカルの port からのフレーム（MAC ごとに 1 秒に 1 回まで、[srv6_bgp.md](srv6_bgp.md)）を ring buffer（`fdb_event_rb`）で通知し、EVPN RT2 の自動広告に使います。その BD の bridge の FDB 通知は無視します。取りこぼしは FDB エージングの周期で `fdb_map` から補います。tc モードの BD では、bridge が持っているローカルの MAC は bridge が自分のエージング（既定 300 秒）で消し、その通知で RT2 を取り下げます。bridge が持っていない MAC（remote だけと通信するホストを XDP が学習し直したもの）は `fdb_aging_seconds: 0` のときも 300 秒使われなければ消えて RT2 を取り下げます。xdp モードの BD の MAC は bridge に載らないので、`fdb_aging_seconds: 0` のときは、vinberod が 30 秒ごとに、その BD のローカルの MAC のうち 300 秒使われていないものを消して RT2 を取り下げ、あわせて取りこぼしを補います。
 
 ### 複製計画（plan）
 

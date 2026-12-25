@@ -56,7 +56,7 @@ the outer header.
    L2 domain across the SRv6 core.
 4. **BUM single delivery.** A BUM frame flooded from `pe3` toward both `pe1` and
    `pe2`'s End.DT2M reaches the dual-homed `ce-mh` **exactly once**: the DF
-   (`pe1`) forwards while the non-DF (`pe2`) drops at `dt2m_non_df_drop`, and
+   (`pe1`) forwards while the non-DF (`pe2`) drops at `es_rx_verdict`, and
    split-horizon prevents either PE re-flooding the other's BUM back to the
    shared CE. `ce-remote` therefore sees no duplicate (`DUP!`) replies.
    Before the probes the test waits until every PE's flood list holds the
