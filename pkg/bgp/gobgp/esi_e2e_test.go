@@ -18,12 +18,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/evpn"
 )
 
-// Loopback ports of the ESI tests. Unprivileged: no BPF, no namespaces.
-const (
-	esiTxPort = 10181 // the Vinbero speaker (gobgp.Session)
-	esiRxPort = 10182 // the receiving plain GoBGP
-)
-
 var evpnFamily = &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN}
 
 // startEVPNReceiver starts a plain GoBGP that peers with 127.0.0.1:txPort and
@@ -72,6 +66,8 @@ func peerState(rx *gobgpsrv.BgpServer) gobgpapi.PeerState_SessionState {
 // This is what keeps the validation from being stricter than needed.
 func TestE2E_ValidESIsAreAcceptedByReceiver(t *testing.T) {
 	ctx := context.Background()
+	esiTxPort := gobgp.FreePort(t) // the Vinbero speaker (gobgp.Session)
+	esiRxPort := gobgp.FreePort(t) // the receiving plain GoBGP
 	tx := gobgp.NewSession(zap.NewNop())
 	if err := tx.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: esiTxPort}); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -133,8 +129,9 @@ func TestE2E_ValidESIsAreAcceptedByReceiver(t *testing.T) {
 // route never leaves the process.
 func TestE2E_InvalidESIIsNotSent(t *testing.T) {
 	ctx := context.Background()
+	esiTxPort := gobgp.FreePort(t)
 	tx := gobgp.NewSession(zap.NewNop())
-	if err := tx.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: esiTxPort + 10}); err != nil {
+	if err := tx.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: esiTxPort}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = tx.Stop(ctx) })
@@ -158,11 +155,12 @@ func TestE2E_InvalidESIIsNotSent(t *testing.T) {
 // (EthernetSegmentIdentifier.DecodeFromBytes). The route is never accepted.
 func TestE2E_ReceiverRejectsNonzeroReservedOctet(t *testing.T) {
 	ctx := context.Background()
+	esiTxPort, esiRxPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	txSrv := gobgpsrv.NewBgpServer()
 	go txSrv.Serve()
 	t.Cleanup(func() { txSrv.Stop() })
 	if err := txSrv.StartBgp(ctx, &gobgpapi.StartBgpRequest{
-		Global: &gobgpapi.Global{Asn: 65002, RouterId: "10.0.0.2", ListenPort: esiTxPort + 20},
+		Global: &gobgpapi.Global{Asn: 65002, RouterId: "10.0.0.2", ListenPort: esiTxPort},
 	}); err != nil {
 		t.Fatalf("StartBgp: %v", err)
 	}
@@ -175,7 +173,7 @@ func TestE2E_ReceiverRejectsNonzeroReservedOctet(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("AddPeer: %v", err)
 	}
-	rx := startEVPNReceiver(t, esiRxPort+20, esiTxPort+20)
+	rx := startEVPNReceiver(t, esiRxPort, esiTxPort)
 	waitFor(t, "session established", 30*time.Second, func() bool {
 		return peerState(rx) == gobgpapi.PeerState_SESSION_STATE_ESTABLISHED
 	})

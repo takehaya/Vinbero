@@ -371,13 +371,7 @@ func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
 
 func freeLocalTCPPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	return int(freePort(t))
 }
 
 func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {

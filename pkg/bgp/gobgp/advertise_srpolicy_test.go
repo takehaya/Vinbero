@@ -141,7 +141,7 @@ func (s *Session) advertisedLen() int {
 func TestSession_AdvertiseSRPolicyLifecycle(t *testing.T) {
 	s := NewSession(zap.NewNop())
 	ctx := context.Background()
-	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.9", ListenPort: 10251}); err != nil {
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65100, RouterID: "10.255.0.9", ListenPort: freePort(t)}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Stop(ctx) })

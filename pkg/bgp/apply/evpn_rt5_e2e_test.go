@@ -37,20 +37,17 @@ import (
 func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	ctx := context.Background()
 	const (
-		asn          = 65001
-		pe1Port      = 10191
-		pe2Port      = 10192
-		rrPort       = 10193
-		pe1RestartPt = 10194
-		rrRestartPt  = 10195
-		pe1NH        = "2001:db8::1"
-		rt5V4Prefix  = "10.50.0.0/24"
-		rt5V6Prefix  = "2001:db8:50::/48"
-		rt5V4SID     = "fd00:1:1:40::"
-		rt5V6SID     = "fd00:1:1:60::"
-		vpnV4SID     = "fd00:1:1:41::"
-		tenantRT     = "65000:200"
+		asn         = 65001
+		pe1NH       = "2001:db8::1"
+		rt5V4Prefix = "10.50.0.0/24"
+		rt5V6Prefix = "2001:db8:50::/48"
+		rt5V4SID    = "fd00:1:1:40::"
+		rt5V6SID    = "fd00:1:1:60::"
+		vpnV4SID    = "fd00:1:1:41::"
+		tenantRT    = "65000:200"
 	)
+	pe1Port, pe2Port, rrPort := apply.FreePort(t), apply.FreePort(t), apply.FreePort(t)
+	pe1RestartPt, rrRestartPt, pe3Port := apply.FreePort(t), apply.FreePort(t), apply.FreePort(t)
 
 	// PE2: Vinbero receiver wired with FakeDataPlane, Applier, Demux, VrfBgpServer.
 	dp := apply.NewFakeDataPlane()
@@ -142,8 +139,8 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 
 	// iBGP Route Reflector (127.0.0.3) connects PE1 (127.0.0.1:pe1Port) and PE2 (127.0.0.2:pe2Port).
 	rr := startIBGPRR(t, asn, rrPort, "127.0.0.3", []rrClient{
-		{addr: "127.0.0.1", port: pe1Port},
-		{addr: "127.0.0.2", port: pe2Port},
+		{addr: "127.0.0.1", port: uint32(pe1Port)},
+		{addr: "127.0.0.2", port: uint32(pe2Port)},
 	})
 	_ = rr
 	waitPeerEstablished(t, pe1)
@@ -295,7 +292,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 	}
 	pe3 := gobgp.NewSession(zap.NewNop())
 	if err := pe3.Start(ctx, bgp.GlobalConfig{
-		LocalASN: asn, RouterID: "10.0.0.5", ListenPort: 10196,
+		LocalASN: asn, RouterID: "10.0.0.5", ListenPort: pe3Port,
 	}); err != nil {
 		t.Fatalf("PE3 Start: %v", err)
 	}
@@ -307,8 +304,8 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 		t.Fatalf("PE3 AddPeer: %v", err)
 	}
 	_ = startIBGPRR(t, asn, rrRestartPt, "127.0.0.4", []rrClient{
-		{addr: "127.0.0.1", port: pe1RestartPt},
-		{addr: "127.0.0.5", port: 10196},
+		{addr: "127.0.0.1", port: uint32(pe1RestartPt)},
+		{addr: "127.0.0.5", port: uint32(pe3Port)},
 	})
 	waitPeerEstablished(t, pe1Restarted)
 	waitPeerEstablished(t, pe3)

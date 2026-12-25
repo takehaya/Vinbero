@@ -25,13 +25,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// Loopback ports for the two BGP speakers. Non-standard so the test
-// needs no privilege for the listener (BPF map load still needs root).
-const (
-	pe1ListenPort = 10179 // remote PE (route source, plain gobgp)
-	pe2ListenPort = 10180 // Vinbero PE (route sink, gobgp.Session + Applier)
-)
-
 // The VPNv4 route the remote PE advertises across the E2E tests.
 const (
 	e2eVPNPrefix  = "10.0.0.0/24"
@@ -141,6 +134,10 @@ func setupVPNv4Receive(t *testing.T) e2eReceive {
 	applier := apply.NewApplier(mapOps, locMgr, vrfbgp.NewManager(),
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
+	// Loopback ports for the remote PE (route source, plain gobgp) and the
+	// Vinbero PE (route sink, gobgp.Session + Applier).
+	pe1ListenPort, pe2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
+
 	// --- Vinbero PE (PE2): gobgp.Session, the code under test ---
 	pe2 := gobgp.NewSession(zap.NewNop())
 	if err := pe2.Start(ctx, bgp.GlobalConfig{
@@ -172,7 +169,7 @@ func setupVPNv4Receive(t *testing.T) e2eReceive {
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
 			RemoteAddress: "127.0.0.1",
-			RemotePort:    pe2ListenPort,
+			RemotePort:    uint32(pe2ListenPort),
 			LocalAddress:  "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{

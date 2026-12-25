@@ -205,6 +205,11 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist updated peer %s: %w", key, err))
 	}
 	res, err := s.mgr.UpdatePeer(context.WithoutCancel(ctx), pc, req.Msg.GetDoSoftResetIn())
+	if errors.Is(err, bgp.ErrPeerSoftResetFailed) {
+		// The update is in effect and saved; only the soft reset in failed.
+		return nil, connect.NewError(connect.CodeInternal,
+			fmt.Errorf("peer %s updated and saved; run a soft reset in of the peer again: %w", key, err))
+	}
 	if err != nil {
 		s.recoverFailedPeerUpdateLocked(context.WithoutCancel(ctx), prev, pc.AdminDown != prev.AdminDown)
 		return nil, classifyPeerError(err)
