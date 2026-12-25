@@ -32,6 +32,10 @@ type fakeNIC struct {
 	// setErrAfter fails a change the device made.
 	setErrAfter error
 	id          string
+	// sticky features stay on when a change turns them off without an
+	// error (the driver's set_features failed); wantOff are those whose
+	// wanted bit the change cleared all the same.
+	sticky, wantOff map[string]bool
 }
 
 // fakeRxVlanOps keeps the offload of the fake devices by ifindex; a device
@@ -90,8 +94,16 @@ func (f *fakeRxVlanOps) set(ifindex int, names []string, on bool) error {
 	}
 	n.changed = true
 	for _, name := range names {
-		if !n.fixed[name] {
+		switch {
+		case n.fixed[name]:
+		case n.sticky[name] && !on:
+			if n.wantOff == nil {
+				n.wantOff = map[string]bool{}
+			}
+			n.wantOff[name] = true
+		default:
 			n.on[name] = on
+			delete(n.wantOff, name)
 		}
 	}
 	if n.afterSet != nil {
@@ -951,5 +963,35 @@ func TestRxVlan_LaterTurnOffIsNotReportedAsTurnedOn(t *testing.T) {
 	}
 	if n := logs.FilterMessageSnippet("was turned on").Len(); n != 0 {
 		t.Errorf("warnings = %v", logs.All())
+	}
+}
+
+// A feature the driver keeps on though the request was accepted (its
+// set_features failed) has its wanted bit put back, so no later feature
+// update turns it off unrecorded; once the driver lets it go, the next look
+// turns it off and records it.
+func TestRxVlan_FeatureTheDriverKeptOnIsWantedAgain(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, "")
+	nic := nicOn()
+	nic.sticky = map[string]bool{featRxVlanCtag: true}
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	d, err := v.AttachDevice("eth1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nic.wantOff) != 0 || d.RxVlan != RxVlanOn || slices.Contains(v.rxBook.features(10), featRxVlanCtag) {
+		t.Fatalf("after attach: wanted off %v, state %v, records %v", nic.wantOff, d.RxVlan, v.rxBook.Devices)
+	}
+	nic.sticky = nil
+	v.recheckAllRxVlan()
+	if nic.anyOn() || device(t, v, "eth1").RxVlan != RxVlanTurnedOff {
+		t.Fatalf("after the recheck: on %v, state %v", nic.on, device(t, v, "eth1").RxVlan)
+	}
+	if err := v.DetachDevice("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] {
+		t.Errorf("after detach: %v, want both back on", nic.on)
 	}
 }

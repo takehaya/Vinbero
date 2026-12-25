@@ -332,9 +332,10 @@ func (v *Vinbero) applyRxVlanLocked(name string, ifindex int, prev RxVlanOffload
 // the device as it is. The device is read again whatever the request
 // returned, since a request can fail after the kernel made the change: a
 // feature still on is no longer recorded (nothing to turn back on) and
-// counts as fixed. A read that fails returns the error, the offload being
-// unknown, and keeps the record: the features were on before, so turning
-// them back on later is right either way. prev is as for applyRxVlanLocked:
+// counts as fixed, and what the device wants of it is put back on. A read
+// that fails returns the error, the offload being unknown, and keeps the
+// record: the features were on before, so turning them back on later is
+// right either way. prev is as for applyRxVlanLocked:
 // a device already known to keep the offload on is tried again without a
 // new warning. Caller holds v.devMu.
 func (v *Vinbero) turnOffRxVlanLocked(name string, ifindex int, r rxVlanReading, turn []string, prev RxVlanOffload) (rxVlanReading, []string, error) {
@@ -363,8 +364,17 @@ func (v *Vinbero) turnOffRxVlanLocked(name string, ifindex int, r rxVlanReading,
 		}
 	}
 	if len(kept) > 0 {
-		v.rxVlanBookLocked().drop(ifindex, kept)
-		v.saveRxVlanLocked()
+		// The request cleared what the device wants even where the driver
+		// kept the feature on (its set_features failed, or fix_features
+		// holds it). Put that back: otherwise a later feature update of
+		// the device turns it off with no record, and asking for off again
+		// changes nothing the kernel compares, so the driver is never asked
+		// again. With it back, the next look asks anew. When that fails the
+		// record stays, and the restore puts it back later.
+		if err := ops.set(ifindex, kept, true); err == nil {
+			v.rxVlanBookLocked().drop(ifindex, kept)
+			v.saveRxVlanLocked()
+		}
 		for _, n := range kept {
 			if !slices.Contains(after.fixed, n) {
 				after.fixed = append(after.fixed, n)

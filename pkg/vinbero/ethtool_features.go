@@ -183,9 +183,11 @@ func trimNUL(b []byte) []byte {
 }
 
 // setFeatures turns the named features of ifindex on or off with
-// ETHTOOL_MSG_FEATURES_SET; the others stay as they are. The kernel leaves
-// a feature the device cannot change as it is, without an error: read the
-// features again to see what took effect.
+// ETHTOOL_MSG_FEATURES_SET; the others stay as they are. The request sets
+// what the device wants; the kernel leaves a feature the device cannot
+// change as it is, and keeps the new wanted bits also when the driver fails
+// to apply them, without an error either way: read the features again to
+// see what took effect.
 func (c *ethtoolConn) setFeatures(ifindex int, names []string, on bool) error {
 	req := ethtoolRequest(c.family, unix.ETHTOOL_MSG_FEATURES_SET, ifindex, unix.ETHTOOL_FLAG_OMIT_REPLY)
 	// A verbose bit set with a mask: each listed bit is changed, to on when
