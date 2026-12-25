@@ -1,6 +1,10 @@
 package cplane
 
-import "github.com/takehaya/vinbero/sdk/go/cplane/wire"
+import (
+	"strings"
+
+	"github.com/takehaya/vinbero/sdk/go/cplane/wire"
+)
 
 func decodeMessage(data []byte, field func(*wire.Decoder) bool) error {
 	d := wire.NewDecoder(data)
@@ -37,13 +41,17 @@ func DecodeEvents(data []byte) ([]Event, error) {
 }
 
 // EncodeResults encodes the optional per-event disposition returned to the host.
+// A reason that is not valid UTF-8 (one that quotes a route key's raw bytes,
+// say) is sent with each invalid run replaced by U+FFFD: the host decodes the
+// status as protobuf, and one string it cannot decode would lose every result
+// of the batch, an InputIncomplete with them.
 func EncodeResults(results []EventResult) []byte {
 	var out wire.Encoder
 	for _, result := range results {
 		var r wire.Encoder
 		r.Uint(1, result.Sequence)
 		r.Uint(2, uint64(result.Disposition))
-		r.String(3, result.Reason)
+		r.String(3, strings.ToValidUTF8(result.Reason, "\uFFFD"))
 		out.Message(1, r)
 	}
 	return out

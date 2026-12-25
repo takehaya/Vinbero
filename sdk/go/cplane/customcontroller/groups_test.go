@@ -291,9 +291,13 @@ func TestUnusablePathDeclaresAnEmptyGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad := sourced(vpnRoute("10.1.0.0/24", "not-an-address", "a", "blue"), 1)
+	good := sourced(vpnRoute("10.1.0.0/24", "fd00:2::", "a", "blue"), 1)
+	good.SIDStructure = cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 8}
+	arg.Update(routes(good))
+	bad := good
+	bad.SRv6SID = "not-an-address"
 	arg.Update(routes(bad))
-	if got := groupDeclarations(t, argHost); len(got) != 1 || !slices.Equal(got[0].groups, []string{"10.1.0.0/24 "}) {
+	if got := groupDeclarations(t, argHost); len(got) != 2 || !slices.Equal(got[1].groups, []string{"10.1.0.0/24 "}) {
 		t.Fatalf("unresolvable segment: %v, want the prefix declared empty", got)
 	}
 	argHost.calls = nil

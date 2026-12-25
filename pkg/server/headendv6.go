@@ -209,6 +209,13 @@ func (s *Headendv6Server) protoToEntry(headend *v1.Headendv6) (*bpf.HeadendEntry
 	if headend.ArgsOffset > 11 {
 		return nil, fmt.Errorf("args_offset must be 0-11, got %d", headend.ArgsOffset)
 	}
+	// It writes them into the last SID, so offset 0 would overwrite that
+	// SID's locator (requireGtpArgsOffset).
+	if headend.Mode == v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D {
+		if err := requireGtpArgsOffset("H_M_GTP6_D", headend.ArgsOffset); err != nil {
+			return nil, err
+		}
+	}
 
 	entry, err := buildL3HeadendEntry(bpf.MapTypeHeadendV6, headend.Mode, headend.SrcAddr, headend.DstAddr, headend.Segments)
 	if err != nil {

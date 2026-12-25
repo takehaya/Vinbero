@@ -5,11 +5,11 @@
 # the remote PE for ce-remote. It proves:
 #   1. RT2/RT3/RT4 are exchanged (pe3 learns ce-mh's MAC; pe1 learns ce-remote's);
 #   2. pe1 and pe2 independently elect the same DF (pe1, the lower encap source)
-#      from each other's RT4 (RFC 8584);
+#      from each other's RT4;
 #   3. data plane both directions: ce-mh <-> ce-remote over SRv6 EVPN;
 #   4. once every PE floods to the other two PEs' End.DT2M SIDs (RT3), BUM
 #      reaches ce-mh exactly once -- the DF forwards, the non-DF drops
-#      (dt2m_non_df_drop), and split-horizon stops a PE re-flooding the other's
+#      (es_rx_verdict), and split-horizon stops a PE re-flooding the other's
 #      BUM back to the shared CE -- so ce-remote sees no duplicate replies;
 #   5. RT1 aliasing: both PEs advertise per-ES (all-active) + per-EVI A-D, so
 #      pe3 folds ES-1 into one EVPN ECMP group with a member per PE;
@@ -97,7 +97,7 @@ fi
 
 # --- 2. DF election: pe1 and pe2 agree DF = pe1 (lowest encap source) -------
 echo ""
-echo "[2] DF election (RFC 8584; lowest PE source wins)"
+echo "[2] DF election (lowest PE source wins)"
 # Assert the DF_PE column on both PEs equals fd00:100:: (pe1). Both PEs run the
 # election independently, so agreement proves they computed the same result.
 if retry df_is "$PE1" "$DF_SRC"; then

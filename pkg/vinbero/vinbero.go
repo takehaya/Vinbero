@@ -24,6 +24,9 @@ type Vinbero struct {
 	stopSweep func()
 	// stopAuxRelease does the same for the aux index release.
 	stopAuxRelease func()
+	// stopFibMode stops the global FIB lookup mode watcher and waits for its
+	// last write, the full lookup (nil: none runs).
+	stopFibMode func()
 
 	cfg       *config.Config
 	obj       *bpf.BpfObjects
@@ -63,7 +66,14 @@ type Vinbero struct {
 	linkPinDir string
 	// gen names this load when it pinned objects of its own
 	// (pinGeneration); "" otherwise.
-	gen    string
+	gen string
+
+	// rxOps is the kernel surface of the RX VLAN offload handling (nil:
+	// the kernel; tests replace it). rxBook is what vinberod turned off
+	// (rx_vlan.go); guarded by devMu.
+	rxOps  rxVlanOps
+	rxBook *rxVlanBook
+
 	logger *zap.Logger
 }
 
@@ -111,6 +121,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		linkPinDir: linkPinDir,
 		logger:     logger,
 	}
+	v.rxOps = openRxVlanOps()
 	gr := cfg.Setting.GracefulRestart.Enabled
 	if gr {
 		v.dropUnusedGenerations()
@@ -451,12 +462,24 @@ func (v *Vinbero) StartEncapNeighKeeper(ctx context.Context) error {
 // StartFibLookupMode follows the network namespace and switches each address
 // family of the global VRF's lookups between the full and the direct lookup
 // (pkg/fibmode). A no-op unless internal.bpf.fib_lookup_global is "auto"
-// and the kernel has table-ID lookups.
+// and the kernel has table-ID lookups. It follows until ctx is done or
+// Close stops it; Close waits for the watcher to write the full lookup
+// before it closes the maps. A second call replaces the watcher the first
+// one started.
 func (v *Vinbero) StartFibLookupMode(ctx context.Context) error {
 	if !v.FibLookupGlobalAuto() {
 		return nil
 	}
-	return fibmode.New(v.mapOps, v.logger).Start(ctx)
+	if v.stopFibMode != nil {
+		v.stopFibMode()
+		v.stopFibMode = nil
+	}
+	stop, err := fibmode.New(v.mapOps, v.logger).Start(ctx)
+	if err != nil {
+		return err
+	}
+	v.stopFibMode = stop
+	return nil
 }
 
 const defaultStatePath = "/var/lib/vinbero/state.json"
@@ -649,7 +672,13 @@ func (v *Vinbero) GetConfig() *config.Config {
 func (v *Vinbero) Close() error {
 	var errs []error
 
-	// Before the maps close: a sweep in progress finishes first.
+	// Before the maps close: the FIB lookup mode watcher writes the full
+	// lookup, which pinned programs keep until the next start, and a sweep
+	// in progress finishes.
+	if v.stopFibMode != nil {
+		v.stopFibMode()
+		v.stopFibMode = nil
+	}
 	if v.stopSweep != nil {
 		v.stopSweep()
 		v.stopSweep = nil
@@ -678,6 +707,8 @@ func (v *Vinbero) Close() error {
 	if err := v.closeAllDevices(); err != nil {
 		errs = append(errs, err)
 	}
+	// After the devices, whose offload the close turns back on.
+	v.closeRxVlanOps()
 	if err := v.releaseGeneration(); err != nil {
 		errs = append(errs, err)
 	}
@@ -700,6 +731,7 @@ func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *za
 	}
 	// Before RecoverSidHolds: a start with 0 ends the holds it finds.
 	mapOps.SetSidHoldTime(time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second)
+	warnHoldsWithoutPins(cfg, logger)
 	if err := mapOps.OpenSidIdentities(pinDir, logger); err != nil {
 		return fmt.Errorf("open the SID identity rows: %w", err)
 	}
@@ -712,6 +744,43 @@ func openSidIdentities(cfg *config.Config, mapOps *bpf.MapOperations, logger *za
 		logger.Info("SID rows checked at start", zap.Int("held", holds), zap.Int("stale_rows_deleted", stale))
 	}
 	return nil
+}
+
+// RemoveStaleControlPins removes, with pin_maps off, the control maps an
+// earlier run with pin_maps on left pinned (bpf.RemoveControlPins): nothing
+// this run changes reaches them, so a later start with pin_maps on must
+// begin empty instead of taking back the state of two runs ago. Call it once
+// the start is complete (the RPC server listens): a start that fails before
+// then changed nothing, and going back to pin_maps on after it keeps the
+// pinned state. A pin that cannot be removed does not stop the daemon,
+// which does not use it; the warning names what such a later start would
+// take back. Nothing with pin_maps on.
+func (v *Vinbero) RemoveStaleControlPins() {
+	cfg, logger := v.cfg, v.logger
+	removed, err := bpf.RemoveControlPins(cfg)
+	if len(removed) > 0 {
+		logger.Info("pin_maps is off: removed the control maps an earlier run left pinned",
+			zap.String("path", bpf.PinPath(cfg)), zap.Strings("maps", removed))
+	}
+	if err != nil {
+		logger.Warn("pin_maps is off, and some control maps an earlier run left pinned could not be removed; "+
+			"a later start with pin_maps on takes their entries back unless the pins are removed",
+			zap.String("path", bpf.PinPath(cfg)), zap.Error(err))
+	}
+}
+
+// warnHoldsWithoutPins says at start that, without pin_maps, the SID holds
+// end with the process: the held keys and their identity rows are in maps
+// nobody pins, and the next start finds none. Within the hold time after a
+// restart, an address deleted before it can then be allocated to another
+// VRF or plugin while remote nodes still send to it.
+func warnHoldsWithoutPins(cfg *config.Config, logger *zap.Logger) {
+	if cfg.Setting.SidHoldTimeSec == 0 || cfg.Setting.PinMaps.Enabled {
+		return
+	}
+	logger.Warn("settings.sid_hold_time_sec is set but settings.pin_maps is off: SID holds end when vinberod stops, "+
+		"and the next start may give a just deleted SID's address to another VRF or plugin; enable pin_maps to keep holds through a restart",
+		zap.Uint32("sid_hold_time_sec", cfg.Setting.SidHoldTimeSec))
 }
 
 // migrateStartupPins runs in-place pin migrations before ReadCollection:

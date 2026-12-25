@@ -72,11 +72,18 @@ type bdState struct {
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
 	waiting map[bgp.EVPNMACKey]struct{}
+	// refused are the MACs and hosts of local and localHosts whose RT2
+	// another producer (an operator's RPC) advertises, so the refusal is
+	// logged once rather than at every pass that pushes it again.
+	refused map[bgp.EVPNMACKey]struct{}
 	// localHosts, advertisedHosts, waitingHosts track local SVI ARP/ND host
 	// bindings ({RD, ETag, MAC, IP}) for Symmetric EVPN IRB Dual-TLV RT2.
 	localHosts      map[bgp.EVPNMACKey]struct{}
 	advertisedHosts map[bgp.EVPNMACKey]struct{}
 	waitingHosts    map[bgp.EVPNMACKey]struct{}
+	// hostsByMAC holds the keys of localHosts by MAC, so a MAC that is
+	// local again finds its hosts without walking localHosts.
+	hostsByMAC map[string]map[bgp.EVPNMACKey]struct{}
 	// atLimit is set once the BD crosses into the MaxPrefixes-capped state, so the
 	// cap-reached warning fires once per crossing rather than per flooded MAC.
 	atLimit bool
@@ -223,7 +230,7 @@ type esAdvert struct {
 }
 
 // EnableES advertises an EVPN RT4 (Ethernet Segment route) for a locally-attached
-// Ethernet Segment so peers run RFC 8584 DF election with this PE as a candidate.
+// Ethernet Segment so peers run DF election with this PE as a candidate.
 // The RT4 names this PE by localPE, the segment's local_pe_src_addr: it is the
 // originating router's IP and the next hop, because every PE of the segment
 // elects the DF over the RT4 next hops of the others and its own
@@ -259,13 +266,11 @@ func (e *EVPNExporter) EnableES(esi [bpf.ESILen]byte, rd string, localPE [bpf.IP
 	if hadPrev && prev.localPE != src {
 		// The old RT4 names an address this PE no longer elects with, so it
 		// goes first, whether or not the RD changed: kept up after a failed
-		// push it would stay a candidate at the peers. Under the same RD the
-		// order matters too: the originating router's IP is part of the RT4
-		// NLRI, so the new push would not supersede the old path, and the
-		// session tracks an RT4 by RD and ESI only, so the old path could not
-		// be withdrawn after it. The session fails a withdrawal only when it
-		// is stopped (the push below then fails too) or when the path is no
-		// longer in the RIB, so a failure is logged and the push goes on.
+		// push it would stay a candidate at the peers. Under another RD the
+		// new push does not touch it, since the session takes it for another
+		// route. The session fails a withdrawal only when it is stopped (the
+		// push below then fails too), so a failure is logged and the push
+		// goes on.
 		e.disableESLocked(esi)
 		hadPrev = false
 	}
@@ -539,9 +544,11 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		local:           make(map[bgp.EVPNMACKey]struct{}),
 		advertised:      make(map[bgp.EVPNMACKey]uint32),
 		waiting:         make(map[bgp.EVPNMACKey]struct{}),
+		refused:         make(map[bgp.EVPNMACKey]struct{}),
 		localHosts:      make(map[bgp.EVPNMACKey]struct{}),
 		advertisedHosts: make(map[bgp.EVPNMACKey]struct{}),
 		waitingHosts:    make(map[bgp.EVPNMACKey]struct{}),
+		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 	}
 	e.bds[bdID] = st
 	e.pushRT3Locked(bdID, st)
@@ -700,18 +707,36 @@ func (e *EVPNExporter) withdrawBDRoutesLocked(bdID uint16, st *bdState) {
 			e.logger.Warn("withdraw RT3 on disable", zap.Uint16("bd_id", bdID), zap.Error(err))
 		}
 	}
-	for key := range st.advertised {
-		if err := e.evpn.WithdrawEVPNMac(context.Background(), key); err != nil {
-			e.logger.Warn("withdraw RT2 on disable",
-				zap.Uint16("bd_id", bdID), zap.String("mac", key.MAC), zap.Error(err))
-		}
-	}
+	keys := slices.Collect(maps.Keys(st.advertised))
 	for key := range st.advertisedHosts {
-		if err := e.evpn.WithdrawEVPNMac(context.Background(), key); err != nil {
-			e.logger.Warn("withdraw Dual-TLV RT2 on disable",
-				zap.Uint16("bd_id", bdID), zap.String("mac", key.MAC), zap.String("ip", key.IPAddr), zap.Error(err))
+		keys = append(keys, key)
+	}
+	for i, err := range e.withdrawMACs(keys) {
+		if err != nil {
+			e.logger.Warn("withdraw RT2 on disable", zap.Uint16("bd_id", bdID),
+				zap.String("mac", keys[i].MAC), zap.String("ip", keys[i].IPAddr), zap.Error(err))
 		}
 	}
+}
+
+// withdrawMACs withdraws the RT2s of keys and returns one error per key, in
+// the order of keys. An advertiser that can withdraw several in one call
+// (bgp.EVPNMACBatchWithdrawer, as the gobgp session does) gets them all at
+// once, so disabling a bridge domain of many MACs is one RIB update.
+func (e *EVPNExporter) withdrawMACs(keys []bgp.EVPNMACKey) []error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if bw, ok := e.evpn.(bgp.EVPNMACBatchWithdrawer); ok {
+		if errs := bw.WithdrawEVPNMacs(context.Background(), keys); len(errs) == len(keys) {
+			return errs
+		}
+	}
+	errs := make([]error, len(keys))
+	for i, key := range keys {
+		errs[i] = e.evpn.WithdrawEVPNMac(context.Background(), key)
+	}
+	return errs
 }
 
 func (e *EVPNExporter) disableBDLocked(bdID uint16, policy recordPolicy) {
@@ -742,10 +767,12 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 	if added {
 		st.local[key] = struct{}{}
 		_ = e.advertiseMACLocked(bdID, st, key)
+		e.advertiseHostsOfMACLocked(bdID, st, key)
 		return
 	}
 	delete(st.local, key)
 	delete(st.waiting, key)
+	delete(st.refused, key)
 	if _, ok := st.advertised[key]; !ok {
 		// Never advertised (a failed push, or a MAC we did not originate): skip
 		// the withdraw so we do not touch another owner's same-NLRI path.
@@ -758,7 +785,8 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 }
 
 // WithdrawGoneMACs withdraws the RT2 of every advertised MAC that is no
-// longer a local entry of fdb_map, in every enabled bridge domain, and lets
+// longer a local entry of fdb_map, and the MAC+IP RT2 of every host whose
+// MAC is a remote entry, in every enabled bridge domain, and lets
 // the MACs the cap held back take the places that frees. The data plane
 // turns a local entry into a remote one when a frame from the MAC arrives
 // through the core (the host moved to another PE), and a received RT2 that
@@ -766,8 +794,8 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // and ageing passes remote entries by. The FDBWatcher calls this from its
 // periodic reconciliation (netlinkwatch.MACReconciler), so such an RT2 is
 // withdrawn within one pass instead of drawing traffic for good. It looks
-// up each advertised MAC once, as the pass already does for every local
-// entry it re-announces.
+// up each advertised MAC and host once, as the pass already does for every
+// local entry it re-announces.
 func (e *EVPNExporter) WithdrawGoneMACs() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -781,6 +809,9 @@ func (e *EVPNExporter) WithdrawGoneMACs() {
 			if e.withdrawMACLocked(bdID, st, key) == nil {
 				withdrew = true
 			}
+		}
+		if e.withdrawGoneHostsLocked(bdID, st) {
+			withdrew = true
 		}
 		if withdrew {
 			e.refillAllRT2Locked(bdID, st)
@@ -829,6 +860,7 @@ func (e *EVPNExporter) forgetGoneMACLocked(bdID uint16, st *bdState, key bgp.EVP
 	}
 	delete(st.local, key)
 	delete(st.waiting, key)
+	delete(st.refused, key)
 	return true
 }
 
@@ -927,15 +959,24 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		MobilitySeq:      seq,
 	}
 	if err := e.evpn.PushEVPNMac(context.Background(), r); err != nil {
-		e.logger.Error("advertise RT2 for local MAC",
-			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.Error(err))
+		e.logPushErrorLocked(st, key, "advertise RT2 for local MAC", err,
+			zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC))
 		return err
 	}
 	st.advertised[key] = seq
 	delete(st.waiting, key)
+	delete(st.refused, key)
 	e.logger.Info("auto-advertised local MAC as EVPN RT2",
 		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("sid", r.SRv6SID), zap.Uint32("seq", seq))
 	return nil
+}
+
+// logPushErrorLocked logs the failed push of the RT2 key, through
+// logAdvertiseError: a push refused because another producer advertises the
+// same route is logged once, until the key is pushed or no longer local. The
+// caller holds e.mu.
+func (e *EVPNExporter) logPushErrorLocked(st *bdState, key bgp.EVPNMACKey, msg string, err error, fields ...zap.Field) {
+	logAdvertiseError(e.logger, st.refused, key, msg, err, fields...)
 }
 
 // withdrawMACLocked withdraws an advertised RT2. One whose withdraw fails

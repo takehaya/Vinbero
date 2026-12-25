@@ -419,9 +419,13 @@ echo "Split horizon on an Ethernet Segment"
 echo "=========================================="
 a=$((NUM_PES - 1))
 b=$NUM_PES
-print_info "PE $a and PE $b attach ESI $ESI; PE $a advertises a MAC on it"
+print_info "PE $a and PE $b attach ESI $ESI with their circuit; PE $a advertises a MAC on it"
 for i in "$a" "$b"; do
     vbctl "$i" es create --esi "$ESI" --local-attached --local-pe "$(loc "$i")::" --mode ALL_ACTIVE
+    # The circuit is the port on the segment: split horizon leaves out only
+    # the ports of the segment, so a BD with no port on it gets no check.
+    vbctl "$i" hl2 create --interface "ebs-a$i" --vlan-id 0 \
+        --src-addr "$(loc "$i"):2::" --segments "$(loc "$i"):2::" --bd-id 100 --esi "$ESI" > /dev/null
 done
 # A MAC on the segment behind PE a: its RT2 carries the ESI, which PE b
 # writes into PE a's RT2 peer (and its reverse entry, which the receive

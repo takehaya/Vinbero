@@ -55,8 +55,10 @@ func statDelta(t *testing.T, h *xdpTestHelper) func(name string) uint64 {
 }
 
 type adjPath struct {
-	name    string
-	install func(h *xdpTestHelper, nh [16]byte)
+	name string
+	// install creates the SID with the adjacency nh, reached on oif when
+	// that is not 0 (a link-local adjacency).
+	install func(h *xdpTestHelper, nh [16]byte, oif uint32)
 	build   func() ([]byte, error)
 	sid     net.IP // the packet's DA on arrival
 	// What leaves: the (shifted) DA of a forwarded packet, or the inner
@@ -71,14 +73,11 @@ func adjPaths() []adjPath {
 	ua := net.ParseIP("fd00:aaaa:ffff:cccc::")
 	endx := net.ParseIP("fd00:1:100::e1")
 	repl := replDA(0x11112222, 0)
-	uaUSD := func(h *xdpTestHelper, nh [16]byte) {
-		h.createSidFunctionUsid("fd00:aaaa:ffff:cccc::/64", actionEndUa, flavorUSD, nh, usidBlockLenBytes)
+	uaUSD := func(h *xdpTestHelper, nh [16]byte, oif uint32) {
+		h.createAdjacencySID("fd00:aaaa:ffff:cccc::/64", actionEndUa, flavorUSD, NewSidAuxUsid(nh, usidBlockLenBytes), oif)
 	}
-	endxUSD := func(h *xdpTestHelper, nh [16]byte) {
-		entry := &SidFunctionEntry{Action: actionEndX, Flavor: flavorUSD}
-		if err := h.mapOps.CreateSidFunction("fd00:1:100::e1/128", entry, NewSidAuxNexthop(nh), OwnerRPC); err != nil {
-			h.t.Fatalf("create End.X USD: %v", err)
-		}
+	endxUSD := func(h *xdpTestHelper, nh [16]byte, oif uint32) {
+		h.createAdjacencySID("fd00:1:100::e1/128", actionEndX, flavorUSD, NewSidAuxNexthop(nh), oif)
 	}
 	src := net.ParseIP("fd00:1:1::1")
 	in6s, in6d := net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2")
@@ -86,8 +85,8 @@ func adjPaths() []adjPath {
 	return []adjPath{
 		{
 			name: "uA",
-			install: func(h *xdpTestHelper, nh [16]byte) {
-				h.createSidFunctionUsid("fd00:aaaa:ffff:cccc::/64", actionEndUa, 0, nh, usidBlockLenBytes)
+			install: func(h *xdpTestHelper, nh [16]byte, oif uint32) {
+				h.createAdjacencySID("fd00:aaaa:ffff:cccc::/64", actionEndUa, 0, NewSidAuxUsid(nh, usidBlockLenBytes), oif)
 			},
 			build:  func() ([]byte, error) { return buildUsidIPv6Packet(src, net.ParseIP("fd00:aaaa:ffff:cccc:dddd::"), 64) },
 			sid:    net.ParseIP("fd00:aaaa:ffff:cccc:dddd::"),
@@ -95,8 +94,8 @@ func adjPaths() []adjPath {
 		},
 		{
 			name: "End.X(REP)",
-			install: func(h *xdpTestHelper, nh [16]byte) {
-				h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndXReplace, 0, nh, 4)
+			install: func(h *xdpTestHelper, nh [16]byte, oif uint32) {
+				h.createAdjacencySID("fd00:aabb:ccdd:1111:2222::/80", actionEndXReplace, 0, NewSidAuxReplace(nh, replBlockBytes, 4), oif)
 			},
 			build: func() ([]byte, error) {
 				segs := []net.IP{mkContainer32(0, 0, 0, 0), mkContainer32(0x510500aa, 0x510500bb, 0x510500cc, 0x510500dd)}
@@ -141,8 +140,8 @@ func adjPaths() []adjPath {
 		},
 		{
 			name: "End.X(REP) USD SRH terminal",
-			install: func(h *xdpTestHelper, nh [16]byte) {
-				h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndXReplace, flavorUSD, nh, 4)
+			install: func(h *xdpTestHelper, nh [16]byte, oif uint32) {
+				h.createAdjacencySID("fd00:aabb:ccdd:1111:2222::/80", actionEndXReplace, flavorUSD, NewSidAuxReplace(nh, replBlockBytes, 4), oif)
 			},
 			build: func() ([]byte, error) {
 				return buildEncapsulatedPacket(src, repl, []net.IP{repl}, 0, in6s, in6d, innerTypeIPv6)
@@ -150,6 +149,33 @@ func adjPaths() []adjPath {
 			sid:    repl,
 			wantDA: in6d, decap: true, wantHop: 63,
 		},
+	}
+}
+
+// createAdjacencySID installs a SID of the End.X family with aux, whose
+// adjacency is reached on oif when that is not 0.
+func (h *xdpTestHelper) createAdjacencySID(prefix string, action, flavor uint8, aux *SidAuxEntry, oif uint32) {
+	h.t.Helper()
+	entry := &SidFunctionEntry{Action: action, Flavor: flavor}
+	if err := h.mapOps.CreateSidFunction(prefix, entry, SidAuxSetAdjacencyOif(aux, oif), OwnerRPC); err != nil {
+		h.t.Fatalf("create %s: %v", prefix, err)
+	}
+}
+
+// classicEndXPath is classic End.X: one segment advanced, then sent via
+// the adjacency.
+func classicEndXPath() adjPath {
+	sid, final := net.ParseIP("fd00:1:100::e2"), net.ParseIP("2001:db8:f::1")
+	return adjPath{
+		name: "End.X",
+		install: func(h *xdpTestHelper, nh [16]byte, oif uint32) {
+			h.createAdjacencySID("fd00:1:100::e2/128", actionEndX, 0, NewSidAuxNexthop(nh), oif)
+		},
+		build: func() ([]byte, error) {
+			return buildSRv6Packet(net.ParseIP("fd00:1:1::1"), sid, []net.IP{final, sid}, 1)
+		},
+		sid:    sid,
+		wantDA: final, wantHop: 63,
 	}
 }
 
@@ -202,7 +228,7 @@ func TestXDPProgAdjacencyNoNeighHandsOver(t *testing.T) {
 	for _, p := range adjPaths() {
 		t.Run(p.name, func(t *testing.T) {
 			h := newXDPTestHelperWithStats(t)
-			p.install(h, nh)
+			p.install(h, nh, 0)
 			pkt, err := p.build()
 			must(t, "build", err)
 			delta := statDelta(t, h)
@@ -236,7 +262,7 @@ func TestXDPProgAdjacencyUnroutableDrops(t *testing.T) {
 	for _, p := range adjPaths() {
 		t.Run(p.name, func(t *testing.T) {
 			h := newXDPTestHelperWithStats(t)
-			p.install(h, nh)
+			p.install(h, nh, 0)
 			pkt, err := p.build()
 			must(t, "build", err)
 			delta := statDelta(t, h)
@@ -294,6 +320,48 @@ func TestXDPProgEndXClassicUnresolvedPassesToKernel(t *testing.T) {
 			for _, name := range []string{"ADJ_HANDED", "ADJ_DROP", "ADJ_META_FAIL"} {
 				if got := delta(name); got != 0 {
 					t.Errorf("%s +%d, want +0 (classic End.X is not counted)", name, got)
+				}
+			}
+		})
+	}
+}
+
+// A link-local adjacency, named with its egress device: bpf_fib_lookup never
+// answers for a link-local address, so every packet on every path, classic
+// End.X included, goes to tc with that device and the link-local next hop,
+// already processed as for a redirect. No neighbour entry or route is
+// involved. Before, classic End.X passed the packet to the kernel, which
+// routed it by the DA, and every other path dropped it.
+func TestXDPProgAdjacencyLinkLocalHandsOver(t *testing.T) {
+	requireScratchNetns(t)
+	adjacencyEnv(t)
+	veth, err := netlink.LinkByName("uadj-a")
+	must(t, "uadj-a", err)
+	oif := uint32(veth.Attrs().Index)
+	const linkLocal = "fe80::99"
+	var nh [16]byte
+	copy(nh[:], net.ParseIP(linkLocal).To16())
+	for _, p := range append(adjPaths(), classicEndXPath()) {
+		t.Run(p.name, func(t *testing.T) {
+			h := newXDPTestHelperWithStats(t)
+			p.install(h, nh, oif)
+			pkt, err := p.build()
+			must(t, "build", err)
+			for i := 0; i < 2; i++ {
+				delta := statDelta(t, h)
+				ret, out := h.run(pkt)
+				if ret != XDP_PASS {
+					t.Fatalf("packet %d: got %d, want XDP_PASS with the hand-over", i, ret)
+				}
+				meta, frame := splitDecapMeta(t, out, decapKindAdj)
+				if meta.ifindex != oif || meta.family != unix.AF_INET6 || !meta.nexthop.Equal(net.ParseIP(linkLocal)) {
+					t.Errorf("hand-over = %+v, want egress %d and next hop %s", meta, oif, linkLocal)
+				}
+				p.checkLeaving(t, frame)
+				for name, want := range map[string]uint64{"ADJ_HANDED": 1, "ADJ_DROP": 0, "ADJ_META_FAIL": 0} {
+					if got := delta(name); got != want {
+						t.Errorf("packet %d: %s +%d, want +%d", i, name, got, want)
+					}
 				}
 			}
 		})
