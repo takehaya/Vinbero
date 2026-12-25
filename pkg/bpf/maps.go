@@ -234,8 +234,10 @@ type MapOperations struct {
 	sidLogger   *zap.Logger
 	sidClock    func() time.Time
 	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
-	// nil until first needed. Guarded by sidLifecycle.
-	sidKeys *bart.Table[LpmKeyV6]
+	// nil until first needed. sidWrites counts the writes of the map
+	// (ListSidFunctions). Both guarded by sidLifecycle.
+	sidKeys   *bart.Table[LpmKeyV6]
+	sidWrites uint64
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
 	// install or an in-place change (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
@@ -2212,8 +2214,45 @@ func (m *MapOperations) DeleteEndtVRFGrant(auxIndex uint32) error {
 	return nil
 }
 
-// ListSidFunctions returns all SID function entries
+// ListSidFunctions returns all SID function entries. A walk reads each
+// entry with a lookup after its key, and a lookup of a key removed in
+// between answers with the entry of a SID that covers it. Every write of
+// the map is counted in sidWrites under sidLifecycle, so a walk made
+// without the lock is kept only when no write came during it; otherwise it
+// is made again, and after sidListTries walks once more under the lock. A
+// listing so holds up the SID writers only while they keep writing.
 func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error) {
+	for range sidListTries {
+		before := m.sidWriteCount()
+		result, err := m.walkSidFunctions()
+		if m.sidWriteCount() != before {
+			continue // a write came during the walk
+		}
+		return result, err
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	return m.walkSidFunctions()
+}
+
+// sidListTries is how many walks ListSidFunctions makes without
+// sidLifecycle before it takes the lock for one.
+const sidListTries = 3
+
+// sidWriteCount reads sidWrites. It takes sidLifecycle, so a write being
+// made when it is called is counted.
+func (m *MapOperations) sidWriteCount() uint64 {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	return m.sidWrites
+}
+
+// sidListStep, set only by tests, runs at each key of a SID listing's walk.
+var sidListStep func(key LpmKeyV6)
+
+// walkSidFunctions reads every entry of sid_function_map in one walk. The
+// caller holds sidLifecycle, or checks sidWrites around the walk.
+func (m *MapOperations) walkSidFunctions() (map[string]*SidFunctionEntry, error) {
 	result := make(map[string]*SidFunctionEntry)
 
 	var key LpmKeyV6
@@ -2221,6 +2260,9 @@ func (m *MapOperations) ListSidFunctions() (map[string]*SidFunctionEntry, error)
 	iter := m.objs.SidFunctionMap.Iterate()
 
 	for iter.Next(&key, &entry) {
+		if sidListStep != nil {
+			sidListStep(key)
+		}
 		if entry == heldSidEntry {
 			continue // R18: a held address is not a SID (ListSidHolds shows it)
 		}
@@ -2265,7 +2307,7 @@ func (m *MapOperations) GetSidSnapshot(triggerPrefix string) (SidSnapshot, bool,
 func (m *MapOperations) ListSidSnapshots() (map[string]SidSnapshot, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	entries, err := m.ListSidFunctions()
+	entries, err := m.walkSidFunctions()
 	if err != nil {
 		return nil, err
 	}

@@ -35,18 +35,21 @@ func (m *MapOperations) sidKeysLocked() (*bart.Table[LpmKeyV6], error) {
 	return keys, nil
 }
 
-// sidKeyPut records in the index a key just written to sid_function_map.
-// The trie keeps one key per prefix, with the bytes of its last write.
-// The caller holds sidLifecycle.
+// sidKeyPut records in the index a key just written to sid_function_map,
+// and counts the write (sidWrites). The trie keeps one key per prefix,
+// with the bytes of its last write. The caller holds sidLifecycle.
 func (m *MapOperations) sidKeyPut(key *LpmKeyV6) {
+	m.sidWrites++
 	if m.sidKeys != nil {
 		m.sidKeys.Insert(sidKeyPrefix(key), *key)
 	}
 }
 
 // sidKeyDeleted removes from the index a key just deleted from
-// sid_function_map, or found absent there. The caller holds sidLifecycle.
+// sid_function_map, or found absent there, and counts the write
+// (sidWrites). The caller holds sidLifecycle.
 func (m *MapOperations) sidKeyDeleted(key *LpmKeyV6) {
+	m.sidWrites++
 	if m.sidKeys != nil {
 		m.sidKeys.Delete(sidKeyPrefix(key))
 	}

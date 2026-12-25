@@ -215,3 +215,105 @@ func TestSidAddressUsableFollowsWrites(t *testing.T) {
 		t.Fatalf("after a removal without a hold: %v", err)
 	}
 }
+
+// A listing keeps only a walk no SID write came during. A walk reads each
+// entry with a lookup after its key, and a SID removed between them was
+// listed under its own key with the entry of the uN SID that covers it.
+// The walk itself leaves sidLifecycle free.
+func TestListSidFunctionsKeepsAWalkNoWriteCameDuring(t *testing.T) {
+	m := holdOps(t, 0, 0)
+	mustCreateAs(t, m, sidScaleCovering, OwnerRPC, idA)
+	const narrow = "fd00:9::1/128"
+	m.sidLifecycle.Lock()
+	listed := make(chan error, 1)
+	go func() {
+		_, err := m.ListSidFunctions()
+		listed <- err
+	}()
+	select {
+	case err := <-listed:
+		m.sidLifecycle.Unlock()
+		t.Fatalf("the listing finished while a writer held sidLifecycle: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	m.sidLifecycle.Unlock()
+	if err := <-listed; err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 100 {
+		mustCreateAs(t, m, fmt.Sprintf("fd00:9::%x/128", 0x100+i), OwnerRPC, idA)
+	}
+	steps, held := 0, 0
+	sidListStep = func(LpmKeyV6) {
+		steps++
+		if !m.sidLifecycle.TryLock() {
+			held++
+			return
+		}
+		m.sidLifecycle.Unlock()
+	}
+	t.Cleanup(func() { sidListStep = nil })
+	all, err := m.ListSidFunctions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 101 || held != 0 {
+		t.Errorf("listed %d SIDs, want 101; the lock was held at %d of %d keys of the walk", len(all), held, steps)
+	}
+
+	// The key the walk has just read is removed: that walk is not kept.
+	var removed string
+	sidListStep = func(key LpmKeyV6) {
+		if removed == "" {
+			removed = lpmKeyV6ToString(&key)
+			if err := m.DeleteSidFunction(removed, OwnerRPC); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	all, err = m.ListSidFunctions()
+	sidListStep = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := all[removed]; ok || len(all) != 100 {
+		t.Errorf("listed %d SIDs after %s was removed during the walk, %s among them: %v", len(all), removed, removed, ok)
+	}
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := m.CreateSidFunctionAs(narrow, &SidFunctionEntry{Action: actionEndX}, nil, OwnerRPC, idB); err != nil {
+				done <- err
+				return
+			}
+			if err := m.DeleteSidFunction(narrow, OwnerRPC); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	for range 2000 {
+		all, err := m.ListSidFunctions()
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		if e, ok := all[narrow]; ok && e.Action != actionEndX {
+			t.Errorf("%s listed with the entry %+v of %s", narrow, e, sidScaleCovering)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
