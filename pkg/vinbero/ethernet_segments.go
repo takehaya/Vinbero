@@ -9,6 +9,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/netresource"
@@ -87,11 +88,40 @@ func NewEthernetSegments(maps esiMaps, store esStore, logger *zap.Logger) *Ether
 }
 
 // SetRT4AutoAdvertise tells the book that EVPN auto-advertise is on, so a
-// segment with an RD has its RT4 advertised. Call before serving.
+// segment with an RD has its RT4 advertised. vinberod calls it once at start
+// when the BGP speaker is on, before serving, so it also warns about the
+// restored segments whose addresses DF election cannot use.
 func (s *EthernetSegments) SetRT4AutoAdvertise(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rt4Auto = on
+	s.warnAddrsElectionCannotUseLocked()
+}
+
+// warnAddrsElectionCannotUseLocked warns about each saved segment with an
+// address es create and es df-set refuse while the BGP speaker is on: an
+// attached segment's local_pe_src_addr, or a DF, that no PE can name in an
+// RT4. Such a segment was saved while BGP was off, where the static DF check
+// compares bytes only; it stays as it is. Caller holds mu.
+func (s *EthernetSegments) warnAddrsElectionCannotUseLocked() {
+	if s.store == nil {
+		return
+	}
+	for _, r := range s.store.EthernetSegments() {
+		if r.LocalAttached {
+			s.warnAddrElectionCannotUse(r.ESI, "local_pe_src_addr", r.LocalPeSrcAddr)
+		}
+		if r.DfPeSrcAddr != "" {
+			s.warnAddrElectionCannotUse(r.ESI, "df_pe_src_addr", r.DfPeSrcAddr)
+		}
+	}
+}
+
+func (s *EthernetSegments) warnAddrElectionCannotUse(esi, field, addr string) {
+	if _, err := bgp.ValidateIPv6NextHop(addr); err != nil {
+		s.logger.Warn("Ethernet Segment in the state file has an address BGP DF election cannot use; no PE can name it in an RT4, so more than one PE or none may be the DF (create the segment again with a routable IPv6 address)",
+			zap.String("esi", esi), zap.String("field", field), zap.String("addr", addr))
+	}
 }
 
 // recordLocked keeps what the operator gave esi: its DF (all-zero is none)
