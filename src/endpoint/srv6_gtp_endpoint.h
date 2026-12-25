@@ -392,15 +392,16 @@ static __always_inline int gtp6e_parse_args(
 
 // RFC 9433 §6.5 S01 (upper-layer processing): with Segments Left 1, the gNB
 // address is SRH[0], the last segment, behind this SID. It replaces the aux
-// destination in out. Returns 0, or -1 when the SRH holds no SRH[1] (this
-// SID) or the packet is shorter than SRH[0].
+// destination in out. The SRH may hold this SID as SRH[1] or leave it out,
+// as a reduced SRH does (RFC 8754 §4.1.1, H.Encaps.Red). Returns 0, or -1
+// when the SRH holds no SRH[0] or the packet is shorter than it.
 static __always_inline int gtp6e_dst_from_srh(
     struct xdp_md *ctx,
     struct ipv6_sr_hdr *srh,
     struct gtp6e_args *out)
 {
     void *data_end = (void *)(long)ctx->data_end;
-    if (!srh_has_segment(srh, 1))
+    if (!srh_has_segment(srh, 0))
         return -1;
     __u8 *seg0 = (__u8 *)srh + 8;
     if ((void *)(seg0 + IPV6_ADDR_LEN) > data_end)

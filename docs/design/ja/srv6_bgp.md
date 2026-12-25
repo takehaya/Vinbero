@@ -538,7 +538,7 @@ GTP4 の downlink では、outer IPv6 の送信元が GTP-U の外側 IPv4 送�
 
 egress 側の End.M.GTP4.E / End.M.GTP6.E は、SRH 付きの encap に加えて、SRH を省いた reduced encap (RFC 8986 §4.1.1) の単一 SID パケットも受理します。H.Encaps reduced で出す送信側との interop のためです。
 
-End.M.GTP6.E は、RFC 9433 §6.5 の定める形、つまり最後から 2 番目の SID としても動きます。Segments Left が 1 のときは SRH[0] の gNB へ GTP-U を送るので、1 つの SID で何台の gNB にも送れます。Segments Left が 0 のときと reduced encap のときは、SID の `dst_addr` が gNB です。この形は Vinbero 独自のもので、1 つの SID が送れる gNB は 1 台です。Vinbero の T1ST の downlink はこの形で送ります (interwork SID だけを segment にした H.Encaps)。Segments Left が 2 以上のパケットと、Segments Left が 1 で SRH[0] の後ろに SID の無いパケットは drop し、`SRH_INVALID_DROP` に数えます。End.M.GTP4.E では Segments Left が 0 でないパケットを同じく drop します (RFC 9433 §6.6)。End.M.GTP4.E は最後の SID で、gNB は引数から取るからです。
+End.M.GTP6.E は、RFC 9433 §6.5 の定める形、つまり最後から 2 番目の SID としても動きます。Segments Left が 1 のときは、SRH がこの SID も持つか省くか (reduced SRH) によらず、SRH[0] の gNB へ GTP-U を送るので、1 つの SID で何台の gNB にも送れます。Segments Left が 0 のときと reduced encap のときは、SID の `dst_addr` が gNB です。この形は Vinbero 独自のもので、1 つの SID が送れる gNB は 1 台です。Vinbero の T1ST の downlink はこの形で送ります (interwork SID だけを segment にした H.Encaps)。Segments Left が 2 以上のパケットは drop し、`SRH_INVALID_DROP` に数えます。End.M.GTP4.E では Segments Left が 0 でないパケットを同じく drop します (RFC 9433 §6.6)。End.M.GTP4.E は最後の SID で、gNB は引数から取るからです。
 
 End.M.GTP6.E が送る GTP-U/IPv6 の UDP checksum は 0 です。RFC 6935 と RFC 6936 が tunnel に認めている値なので、gNB は checksum 0 の UDP over IPv6 を受け付ける必要があります。Linux の通常の UDP socket は、`UDP_NO_CHECK6_RX` の socket option を設定しない限り、これを捨てます。checksum は内側パケット全体にかかるので計算していません。End.M.GTP4.E の checksum も 0 ですが、UDP over IPv4 ではどの受信側も 0 を受け付けます。
 

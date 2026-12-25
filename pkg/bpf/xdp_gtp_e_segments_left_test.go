@@ -8,9 +8,10 @@ import (
 
 // End.M.GTP6.E takes the form RFC 9433 §6.5 gives it, as the penultimate
 // SID: Segments Left 1 with the gNB in SRH[0], which then is the GTP-U
-// destination, not the SID's aux address. Segments Left 0 keeps the aux
-// address, Vinbero's own form. Any other Segments Left, or an SRH without
-// this SID behind SRH[0], is dropped (S02-S03).
+// destination, not the SID's aux address, whether the SRH holds the SID as
+// SRH[1] or leaves it out (a reduced SRH, H.Encaps.Red). Segments Left 0
+// keeps the aux address, Vinbero's own form. Any other Segments Left is
+// dropped (S02-S03).
 func TestXDPProgEndMGtp6ESegmentsLeft(t *testing.T) {
 	auxDst := net.ParseIP("2001:db8::2")
 	gnb := net.ParseIP("2001:db8:9::9")
@@ -18,13 +19,13 @@ func TestXDPProgEndMGtp6ESegmentsLeft(t *testing.T) {
 		name     string
 		before   []string // SRH[0].. before the SID, the last segment first
 		sl       uint8
-		lastOne  bool // set Last Entry to 0, so the SRH holds no SRH[1]
+		reduced  bool // leave the SID out of the SRH
 		wantDrop bool
 		wantDst  net.IP
 	}{
 		{"Segments Left 0, the gNB from aux", nil, 0, false, false, auxDst},
 		{"Segments Left 1, the gNB from SRH[0]", []string{gnb.String()}, 1, false, false, gnb},
-		{"Segments Left 1 without SRH[1]", []string{gnb.String()}, 1, true, true, nil},
+		{"Segments Left 1, reduced SRH", []string{gnb.String()}, 1, true, false, gnb},
 		{"Segments Left 2", []string{gnb.String(), "fc00:5::5"}, 2, false, true, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -41,13 +42,12 @@ func TestXDPProgEndMGtp6ESegmentsLeft(t *testing.T) {
 			for _, s := range c.before {
 				segs = append(segs, net.ParseIP(s))
 			}
-			segs = append(segs, da)
+			if !c.reduced {
+				segs = append(segs, da)
+			}
 			pkt, err := buildSRv6PacketWithInnerIPv4(net.ParseIP("fc00::1"), da, segs, c.sl,
 				net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
 			must(t, "build", err)
-			if c.lastOne {
-				pkt[ethHeaderLen+ipv6HeaderLen+4] = 0
-			}
 			delta := statDelta(t, h)
 			ret, out := h.run(pkt)
 			if c.wantDrop {
