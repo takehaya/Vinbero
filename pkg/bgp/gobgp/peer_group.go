@@ -1038,6 +1038,7 @@ func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 
 	cbs := gobgpsrv.WatchEventMessageCallbacks{
 		OnPeerUpdate: func(ev *apiutil.WatchEventMessage_PeerEvent, _ time.Time) {
+			s.warnMissingExtendedNexthop(ev)
 			req := s.evaluateDynamicPeerEvent(ev)
 			if req.addr == "" {
 				return
