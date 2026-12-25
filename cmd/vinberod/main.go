@@ -261,7 +261,7 @@ func initBGPControlPlane(
 	// Then every other installed SID's function, so no allocation hands out
 	// the address of an entry that is still installed.
 	if ops := vin.GetMapOperations(); ops != nil {
-		bc.installedSIDs = markInstalledSIDs(ops, locatorMgr, gracefulRestart, lg.Named("bgp.export"))
+		bc.installedSIDs = markInstalledSIDs(ops, locatorMgr, bgpEnabled, gracefulRestart, lg.Named("bgp.export"))
 	}
 	if !bgpEnabled {
 		return bc, nil
@@ -1196,9 +1196,15 @@ func startBGPRuntime(
 // markInstalledSIDs keeps the installed SIDs' functions from new
 // allocations. Without graceful restart every stale exporter SID is swept at
 // once; with graceful restart both stale L3 and stale L2 service SIDs wait for
-// newRestartSync's sweep after End-of-RIB.
-func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, gracefulRestart bool, lg *zap.Logger) *export.InstalledSIDs {
+// newRestartSync's sweep after End-of-RIB. An exporter SID outside every
+// registered locator is swept only with BGP on and graceful restart off:
+// under graceful restart RetainSIDs' sweep removes it, and without BGP the
+// config's locators are not registered, so it may be one of theirs.
+func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, bgpEnabled, gracefulRestart bool, lg *zap.Logger) *export.InstalledSIDs {
 	installed := export.MarkInstalledSIDs(ops, locs, lg)
+	if !bgpEnabled || gracefulRestart {
+		installed.KeepUnbound()
+	}
 	if !gracefulRestart {
 		installed.SweepStale()
 	}

@@ -289,3 +289,36 @@ func TestSweepStaleLeavesARemovedOrReplacedEntry(t *testing.T) {
 		t.Fatal("a removed or replaced entry's function was released")
 	}
 }
+
+// An earlier run's exporter SIDs that no registered locator has as a SID of
+// its own any more (the daemon crashed without graceful restart and the
+// locator was given another prefix, or another structure, before the next
+// start) are swept too: they still decap into the device their aux names.
+// They hold no function, so the sweep releases none, and a function another
+// SID holds stays with it.
+func TestSweepStaleRemovesExporterSIDsOutsideEveryLocator(t *testing.T) {
+	f := newInstalledFake()
+	f.owners["fd00:9::/128"] = bpf.OwnerBuiltin           // the locator's earlier prefix
+	f.owners["fd00:1:1:10::1/128"] = bpf.OwnerBuiltin     // argument bits set in LOC1
+	f.owners["fd00:9::1/128"] = bpf.OwnerRPC              // an operator's SID stays
+	f.owners["fd00:9::2/64"] = bpf.OwnerPluginBundle("p") // not an exporter shape
+	m := installedLocators(t)
+	held := uint32(0x10)
+	if _, _, err := m.AllocateSID("LOC1", &held); err != nil {
+		t.Fatal(err)
+	}
+	s := MarkInstalledSIDs(f, m, zap.NewNop())
+	if want := []string{"fd00:1:1:10::1", "fd00:9::"}; !slices.Equal(stale(s), want) {
+		t.Fatalf("stale exporter SIDs %v, want %v", stale(s), want)
+	}
+	if n := s.SweepStale(); n != 2 {
+		t.Fatalf("SweepStale removed %d, want 2", n)
+	}
+	slices.Sort(f.deleted)
+	if want := []string{"fd00:1:1:10::1/128", "fd00:9::/128"}; !slices.Equal(f.deleted, want) {
+		t.Fatalf("deleted %v, want %v", f.deleted, want)
+	}
+	if free(t, m, 0x10) {
+		t.Fatal("the sweep released function 0x10, which another SID holds")
+	}
+}

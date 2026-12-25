@@ -47,6 +47,7 @@ var integrityMapNames = map[string]struct{}{
 	"tailcall_ctx_map":      {},
 	"sid_aux_map":           {},
 	"sid_function_map":      {},
+	"sr_policy_map":         {}, // Steering of every route on a policy; no BPF_F_RDONLY_PROG.
 	MapNameSidEndpointProgs: {},
 	MapNameHeadendV4Progs:   {},
 	MapNameHeadendV6Progs:   {},

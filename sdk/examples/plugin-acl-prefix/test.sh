@@ -97,12 +97,15 @@ ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8083 \
     --plugin-aux-json '{"deny_src": "fc00:99::/64", "action": 1}'
 
 # ==========================================
-# Phase 5: Two encap routes on router1 — one per SID.
+# Phase 5: Two encap routes on router1 — one per SID. The last segment,
+#          fc00:3::3, is router3's own address, so router3 decapsulates
+#          the packet and answers the probe to fc00:3::33 or fc00:3::34
+#          (both on its lo, see setup.sh).
 # ==========================================
 ip netns exec "$ns_router1" ip -6 route replace fc00:3::33 \
-    encap seg6 mode encap segs fc00:2::33,fc00:3::33 dev "${TOPO_NS_PREFIX}rt1rt2"
+    encap seg6 mode encap segs fc00:2::33,fc00:3::3 dev "${TOPO_NS_PREFIX}rt1rt2"
 ip netns exec "$ns_router1" ip -6 route replace fc00:3::34 \
-    encap seg6 mode encap segs fc00:2::34,fc00:3::34 dev "${TOPO_NS_PREFIX}rt1rt2"
+    encap seg6 mode encap segs fc00:2::34,fc00:3::3 dev "${TOPO_NS_PREFIX}rt1rt2"
 
 print_success "Both SIDs and routes configured"
 
@@ -122,14 +125,28 @@ ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8083 stats reset 
 ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8083 stats slot reset --type endpoint || true
 
 # Send 3 probes through the DROP SID. Outer src after router1 encap is
-# fc00:12::1 — inside deny_src fc00:12::/64, so the plugin drops.
+# fc00:12::1 — inside deny_src fc00:12::/64, so the plugin drops and no
+# reply comes back.
 print_info "Sending 3 probes through fc00:2::33 (should DROP)..."
-ip netns exec "$ns_host1" ping6 -c 3 -W 2 fc00:3::33 > /dev/null 2>&1 || true
+if ip netns exec "$ns_host1" ping6 -c 3 -W 2 fc00:3::33 > /dev/null 2>&1; then
+    print_error "a probe through the DROP SID fc00:2::33 got a reply"
+    FAILED=$((FAILED + 1))
+else
+    print_success "no reply through the DROP SID fc00:2::33"
+    PASSED=$((PASSED + 1))
+fi
 
 # Send 3 probes through the PASS SID. deny_src fc00:99::/64 does not
-# match the outer src, so the plugin passes.
+# match the outer src, so the plugin hands the packet to the built-in
+# End, which forwards it to router3, and the reply comes back.
 print_info "Sending 3 probes through fc00:2::34 (should PASS)..."
-ip netns exec "$ns_host1" ping6 -c 3 -W 2 fc00:3::34 > /dev/null 2>&1 || true
+if ip netns exec "$ns_host1" ping6 -c 3 -W 2 fc00:3::34 > /dev/null 2>&1; then
+    print_success "reply through the PASS SID fc00:2::34"
+    PASSED=$((PASSED + 1))
+else
+    print_error "no reply through the PASS SID fc00:2::34: the allowed packet was not forwarded"
+    FAILED=$((FAILED + 1))
+fi
 
 print_info "Global stats:"
 ip netns exec "$ns_router2" ${VINBERO_BIN} -s http://127.0.0.1:8083 stats show

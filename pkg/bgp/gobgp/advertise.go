@@ -168,7 +168,159 @@ func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer strin
 	}
 	// Drop the tracking entry only after gobgp confirms the delete, so a
 	// failed DeletePath leaves the route still withdrawable on retry.
-	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
+	if err := deleteLocalPath(srv, key, id); err != nil {
+		return fmt.Errorf("withdraw %s: %w", key.Prefix, err)
+	}
+	delete(s.advertised, key)
+	delete(s.producers, key)
+	return nil
+}
+
+// deleteLocalPath removes the local path advertised under key, whose
+// gobgp UUID is id.
+//
+// gobgp finds a path by UUID by walking its whole RIB, every family, for
+// each UUID it matches, so withdrawing the routes of a VRF one by one costs
+// the number of routes times the size of the RIB. A VPN or IPv6 unicast key
+// names its NLRI, so it is withdrawn by that path instead, at a cost that
+// does not depend on the RIB. gobgp keeps one local path per NLRI, and the
+// session lets only the producer holding a key withdraw it, so the path is
+// the one the key's UUID names. Other families go by UUID.
+func deleteLocalPath(srv *gobgpsrv.BgpServer, key bgp.RouteKey, id uuid.UUID) error {
+	if path, ok := withdrawPath(key); ok {
+		return srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{path}})
+	}
+	return srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}})
+}
+
+// withdrawPath builds the withdrawal of the path a canonical VPN or IPv6
+// unicast key names, as encodeVPNPath and encodeUnicastPath build its NLRI.
+// It reports false for a key of another family, or one it cannot encode.
+func withdrawPath(key bgp.RouteKey) (*apiutil.Path, bool) {
+	var (
+		family gobgppkt.Family
+		nlri   gobgppkt.NLRI
+		err    error
+	)
+	switch key.Family {
+	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
+		family, err = vinberoFamilyToAPI(key.Family)
+		if err != nil {
+			return nil, false
+		}
+		rd, rerr := parseRD(key.RD)
+		prefix, perr := parseNLRIPrefix(key.Family, key.Prefix)
+		if rerr != nil || perr != nil {
+			return nil, false
+		}
+		nlri, err = gobgppkt.NewLabeledVPNIPAddrPrefix(prefix.Masked(), *gobgppkt.NewMPLSLabelStack(0), rd)
+	case bgp.FamilyIPv6Unicast:
+		family = gobgppkt.RF_IPv6_UC
+		prefix, perr := parseNLRIPrefix(key.Family, key.Prefix)
+		if perr != nil {
+			return nil, false
+		}
+		nlri, err = gobgppkt.NewIPAddrPrefix(prefix.Masked())
+	default:
+		return nil, false
+	}
+	if err != nil {
+		return nil, false
+	}
+	return &apiutil.Path{Family: family, Nlri: nlri, Withdrawal: true}, true
+}
+
+// WithdrawMany is Withdraw for several routes at once.
+func (s *Session) WithdrawMany(ctx context.Context, keys []bgp.RouteKey) []error {
+	return s.withdrawManyAs(ctx, keys, "")
+}
+
+// withdrawManyAs is withdrawAs for several keys. It returns one error per
+// key, in the order of keys, nil for a key withdrawn, never advertised, or
+// held by another producer (left alone, as withdrawAs does).
+//
+// The VPN and IPv6 unicast routes go to gobgp in one DeletePath, which
+// takes them all or none (it changes the RIB only once every path is
+// read). When it fails, each is withdrawn on its own, so one route that
+// cannot be withdrawn does not keep the others advertised, and each key
+// gets its own error. Keys of other families are withdrawn one by one.
+func (s *Session) withdrawManyAs(_ context.Context, keys []bgp.RouteKey, producer string) []error {
+	errs := make([]error, len(keys))
+	srv := s.bgpServer()
+	if srv == nil {
+		for i := range errs {
+			errs[i] = bgp.ErrSessionNotStarted
+		}
+		return errs
+	}
+	s.advMu.Lock()
+	defer s.advMu.Unlock()
+	var (
+		batch []int // indexes into keys
+		canon = make([]bgp.RouteKey, len(keys))
+		paths []*apiutil.Path
+	)
+	for i, key := range keys {
+		ck, ok := s.ownedKeyLocked(key, producer, &errs[i])
+		if !ok {
+			continue
+		}
+		canon[i] = ck
+		path, ok := withdrawPath(ck)
+		if !ok {
+			errs[i] = s.deleteTrackedLocked(srv, ck)
+			continue
+		}
+		batch = append(batch, i)
+		paths = append(paths, path)
+	}
+	if len(paths) == 0 {
+		return errs
+	}
+	err := srv.DeletePath(apiutil.DeletePathRequest{Paths: paths})
+	if err == nil {
+		for _, i := range batch {
+			delete(s.advertised, canon[i])
+			delete(s.producers, canon[i])
+		}
+		return errs
+	}
+	s.logger.Warn("withdraw routes in one call failed; withdrawing them one by one",
+		zap.Int("routes", len(paths)), zap.Error(err))
+	for _, i := range batch {
+		errs[i] = s.deleteTrackedLocked(srv, canon[i])
+	}
+	return errs
+}
+
+// ownedKeyLocked canonicalizes key and reports whether producer holds it,
+// so withdrawManyAs withdraws it. A key that cannot be canonicalized sets
+// *errp; one never advertised, or held by another producer (logged as in
+// withdrawAs), is not withdrawn and is no error. The caller holds s.advMu.
+func (s *Session) ownedKeyLocked(key bgp.RouteKey, producer string, errp *error) (bgp.RouteKey, bool) {
+	ck, err := s.canonicalRouteKey(key)
+	if err != nil {
+		*errp = err
+		return ck, false
+	}
+	if _, ok := s.advertised[ck]; !ok {
+		return ck, false
+	}
+	if holder := s.producers[ck]; holder != producer {
+		s.logger.Warn("not withdrawing a route another producer advertised",
+			zap.String("prefix", ck.Prefix),
+			zap.String("rd", ck.RD),
+			zap.String("holder", producerName(holder)),
+			zap.String("caller", producerName(producer)))
+		return ck, false
+	}
+	return ck, true
+}
+
+// deleteTrackedLocked withdraws the tracked route under the canonical key
+// and forgets it once gobgp has. The caller holds s.advMu.
+func (s *Session) deleteTrackedLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey) error {
+	if err := deleteLocalPath(srv, key, s.advertised[key]); err != nil {
 		return fmt.Errorf("withdraw %s: %w", key.Prefix, err)
 	}
 	delete(s.advertised, key)
@@ -530,7 +682,11 @@ type ProducerSession struct {
 	producer string
 }
 
-var _ bgp.RouteAdvertiser = (*ProducerSession)(nil)
+var (
+	_ bgp.RouteAdvertiser = (*ProducerSession)(nil)
+	_ bgp.BatchWithdrawer = (*ProducerSession)(nil)
+	_ bgp.BatchWithdrawer = (*Session)(nil)
+)
 
 // AsProducer returns a view of this session that names producer on
 // everything it advertises, and withdraws only what it advertised.
@@ -573,6 +729,11 @@ func (p *ProducerSession) AdvertiseUnicast(_ context.Context, r bgp.UnicastRoute
 // another producer advertised alone.
 func (p *ProducerSession) Withdraw(ctx context.Context, key bgp.RouteKey) error {
 	return p.session.withdrawAs(ctx, key, p.producer)
+}
+
+// WithdrawMany is Withdraw for several routes at once.
+func (p *ProducerSession) WithdrawMany(ctx context.Context, keys []bgp.RouteKey) []error {
+	return p.session.withdrawManyAs(ctx, keys, p.producer)
 }
 
 // ValidateVPNRoute, ValidateUnicastRoute and CanonicalRD ask the encoder

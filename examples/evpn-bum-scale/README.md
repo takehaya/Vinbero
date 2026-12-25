@@ -44,8 +44,9 @@ Run with `BUM_MODE=tc` (default), `xdp` or `xdp-native`:
    request from host 1: each remote PE receives exactly one copy from the
    core, each remote host exactly one, no PE sends a copy back into the core,
    and the sender's host gets none back.
-4. Split horizon on an Ethernet Segment: PE 8 and PE 9 attach the same ESI
-   and PE 8 advertises a MAC on it (RT2 with the ESI). A broadcast from host 8 reaches
+4. Split horizon on an Ethernet Segment: PE 8 and PE 9 attach the same ESI,
+   with their circuit to the host on that segment, and PE 8 advertises a MAC
+   on it (RT2 with the ESI). A broadcast from host 8 reaches
    every PE once, PE 9 drops it (`SPLIT_HORIZON_RX`) and host 9 gets no copy;
    the other hosts get one each.
 

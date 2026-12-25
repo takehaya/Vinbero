@@ -196,3 +196,70 @@ func TestMUPRekeyDeleteFailureRetainsRecoveryDependency(t *testing.T) {
 		t.Fatal("rekey remnant did not converge")
 	}
 }
+
+// What the startup cleanup could not do (an unreadable inventory, a remnant
+// it could not remove, the release of a gate no remnant needs any more) asks
+// for the tracked pass, at startup and on each later try that still fails,
+// and the tracked pass reports it as failing until it is done.
+func TestMUPStartupCleanupLeftAsksForTrackedPass(t *testing.T) {
+	owner := bpf.OwnerBGPMUP(65000, "65000:7")
+	for _, tc := range []struct {
+		name string
+		set  func(m *recoveryMaps, on bool)
+	}{
+		{"inventory", func(m *recoveryMaps, on bool) { m.failInventory = on }},
+		{"remnant removal", func(m *recoveryMaps, on bool) { m.failDelete = on }},
+		{"gate release", func(m *recoveryMaps, on bool) { m.failGateDelete = on }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &recoveryMaps{fakeHeadend: newFakeHeadend(), owners4: map[bpf.MupUplinkV4Key]bpf.OwnerTag{
+				recoveryKey4(0, "192.0.2.1", 1, 32): owner,
+			}}
+			// The first removal fails in every case, so that the remnant's
+			// gate is recorded and the gate case has one to release.
+			m.failDelete = true
+			tc.set(m, true)
+			a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+			requests := 0
+			a.SetTrackedRetry(func() { requests++ })
+			if requests == 0 {
+				t.Error("the startup cleanup left work and did not ask for the tracked pass")
+			}
+			m.failDelete = false
+			tc.set(m, true)
+			requests = 0
+			a.RetryMUPOwnedCleanup()
+			if requests == 0 {
+				t.Error("a later try that still fails did not ask for the tracked pass")
+			}
+			var twe *TrackedWriteError
+			if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.MUP == 0 {
+				t.Errorf("tracked pass with cleanup left = %v, want a MUP failure", err)
+			}
+			tc.set(m, false)
+			if err := a.ReconcileTracked(); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.owners4) != 0 || m.v4created["192.0.2.1/32"] != nil {
+				t.Errorf("cleanup did not converge: owners=%v gate=%v", m.owners4, m.v4created["192.0.2.1/32"])
+			}
+		})
+	}
+}
+
+// A remnant whose entry another owner holds by the time the cleanup tries
+// again is no remnant any more: it is not retried or reported for ever.
+func TestMUPStartupCleanupDropsRemnantAnotherOwnerHolds(t *testing.T) {
+	owner := bpf.OwnerBGPMUP(65000, "65000:7")
+	key := recoveryKey4(0, "192.0.2.1", 1, 32)
+	m := &recoveryMaps{fakeHeadend: newFakeHeadend(), owners4: map[bpf.MupUplinkV4Key]bpf.OwnerTag{key: owner}, failDelete: true}
+	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	m.failDelete = false
+	m.owners4[key] = bpf.OwnerPluginBundle("other")
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass = %v, want no failure for an entry another owner holds", err)
+	}
+	if len(a.mupRecovery.pending) != 0 || m.owners4[key] != bpf.OwnerPluginBundle("other") {
+		t.Errorf("pending=%v owner=%v", a.mupRecovery.pending, m.owners4[key])
+	}
+}

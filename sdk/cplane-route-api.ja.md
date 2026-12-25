@@ -12,7 +12,7 @@ route target を使う family には、明示的な RT の grant が必要です
 unicast の grant には、peer と prefix の両方の制限が必要です。
 1 つの grant の中の制限は AND で組み合わさり、複数の grant は OR で組み合わさります。
 1 つの path が複数の context に属することはありますが、View はその path を 1 回だけ保存します。
-configure の envelope に入るのは、context の名前と family、host が一度に渡す path の最大数、WASM の instance の call timeout、それに operator の元の payload と codec の識別子だけです。
+configure の envelope に入るのは、context の名前と family、context ごとの MUP の出力の scope、host が一度に渡す path の最大数、WASM の instance の call timeout、それに operator の元の payload と codec の識別子だけです。
 guest はその catalog を広げられません。
 
 ```go
@@ -133,6 +133,13 @@ context guest の local SID の宣言は、replay の barrier の後に行って
 | MUP の uplink | `mup` と `headend`、委譲された ST2、endpoint と TEID の scope、host が解決した MUP の VRF |
 | EVPN の remote MAC か flood peer | `evpn`、委譲された bridge domain、host が割り当てた peer の index |
 | BGP の広告 | `advertise`、context の family、VRF と locator の scope、確保した SID の所有権 |
+
+これらの検査に通らない entry が 1 つあると、host は composition 全体を拒否するので、controller はそうした entry を送らずに除いてください。
+capability、headend の prefix、VRF は grants (`guest.Grants()`) にあります。
+MUP の uplink の scope の残りは envelope にあります。`InputContext.MUPOutput` は context が委譲する MUP の route type、`endpoint_prefixes`、`teid_prefixes` を持ち、`MUPOutputScope.Uplink` は host が uplink を拒否する理由を返します。
+host がそれを送らないとき `MUPOutput` は nil です。この field より古い host のときと、それを入れると envelope が `max_buffer_bytes` を超えるときで、後者では host は call timeout より先にこの field を外します。
+この field より古い SDK でビルドした guest は、これを無視します。
+共有の `mupcontroller` は `New` で grants を受け取り、どちらかが許さないものを除きます ([経路合成の example](examples/cplane-route-composition/README.ja.md#更新と回復) を参照)。
 
 MUP の session が built-in から渡されるのは、context の grant と、host が解決した対象の VRF に合う明示的な委譲があるときだけです。
 EVPN の委譲も、同じように bridge domain を検査します。

@@ -28,12 +28,19 @@ type EvpnEsHook interface {
 
 type EthernetSegmentServer struct {
 	mapOps *bpf.MapOperations
-	// reElect re-runs BGP DF election for an ESI after a local attach. It is
-	// nil when the in-process BGP speaker is disabled. Without it, an RT4 that
-	// arrived before `es create` would never elect a DF (the applier skipped it
-	// at receive time because the ESI was not yet locally attached).
+	// reElect re-runs BGP DF election for an ESI after each write of it that
+	// succeeded, deletes included. It is nil when the in-process BGP speaker
+	// is disabled. Without it, an RT4 that arrived before `es create` would
+	// never elect a DF (the applier skipped it at receive time because the
+	// ESI was not yet locally attached), and the applier would not learn
+	// which segments are attached.
 	reElect func(esi [bpf.ESILen]byte)
-	evpn    EvpnEsHook // RT4 auto-advertise hook; nil when off
+	// syncAttachment brings the applier's record of the segment's attachment
+	// in line with esi_map without electing a DF. It runs after a write that
+	// failed and was put back: an RT4 may have read the map in between, and
+	// a failed RPC must not change the DF. nil when BGP is off.
+	syncAttachment func(esi [bpf.ESILen]byte)
+	evpn           EvpnEsHook // RT4 auto-advertise hook; nil when off
 	// segments writes esi_map and the state file together; nil writes the
 	// map only.
 	segments *vinbero.EthernetSegments
@@ -48,6 +55,19 @@ type EthernetSegmentServer struct {
 
 func NewEthernetSegmentServer(mapOps *bpf.MapOperations, reElect func(esi [bpf.ESILen]byte), evpn EvpnEsHook, logger *zap.Logger) *EthernetSegmentServer {
 	return &EthernetSegmentServer{mapOps: mapOps, reElect: reElect, evpn: evpn, logger: logger}
+}
+
+// SetAttachmentSync installs syncAttachment. Call before serving.
+func (s *EthernetSegmentServer) SetAttachmentSync(f func(esi [bpf.ESILen]byte)) {
+	s.syncAttachment = f
+}
+
+// syncAfterFailure tells the applier to read the segment's attachment again
+// after a write that failed.
+func (s *EthernetSegmentServer) syncAfterFailure(esi [bpf.ESILen]byte) {
+	if s.syncAttachment != nil {
+		s.syncAttachment(esi)
+	}
 }
 
 // SetSegments hands the server the Ethernet Segment book that saves them.
@@ -174,13 +194,16 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if err := s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()); err != nil {
+		s.syncAfterFailure(esi)
 		return err
 	}
 	// A local attach is what lets DF election write esi_map. Re-run it now
 	// so an RT4 received before this create (recorded in the applier's
 	// membership but skipped at the time) elects a DF without waiting for
-	// the next BGP event.
-	if cfg.LocalAttached && s.reElect != nil {
+	// the next BGP event. It runs for a segment that is not attached too:
+	// the applier writes the RT4 members of attached segments only to
+	// esi_peer_map, and an upsert to local_attached=false takes them out.
+	if s.reElect != nil {
 		s.reElect(esi)
 	}
 	// If EVPN auto-advertise is on and this ES is locally attached with an RD,
@@ -237,8 +260,16 @@ func (s *EthernetSegmentServer) deleteOne(esi [bpf.ESILen]byte) (bool, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	existed, err := s.deleteEsi(esi)
-	if err != nil || !existed {
-		return existed, err
+	if err != nil {
+		s.syncAfterFailure(esi)
+		return false, err
+	}
+	if !existed {
+		return false, nil
+	}
+	// The applier takes the segment's RT4 members out of esi_peer_map.
+	if s.reElect != nil {
+		s.reElect(esi)
 	}
 	if s.evpn != nil {
 		s.evpn.DisableES(esi)

@@ -63,6 +63,8 @@ type triggerInventory interface {
 var (
 	_ retainedInventory = (*bpf.MapOperations)(nil)
 	_ triggerInventory  = (*bpf.MapOperations)(nil)
+	// Without it removeEarlierRun would silently remove nothing.
+	_ srPolicyRefInventory = (*bpf.MapOperations)(nil)
 )
 
 // reserveTriggerGroups keeps new groups off the ids the triggers left in place
@@ -265,6 +267,9 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 
 	if vpnClear {
 		srRemoved, srFailed, srErrs := a.srPolicy.sweepRetained()
+		// The earlier run's entries share sr_policy_map with this run's:
+		// a policy whose write did not fit beside them fits now.
+		a.srPolicy.notifyRoomFreedIfWaiting()
 		out.SRPolicies += srRemoved
 		out.Failed += srFailed
 		errs = append(errs, srErrs...)
@@ -311,13 +316,15 @@ func (a *Applier) sweepDeferredSRPolicyIfReady() int {
 	if !a.srPolicy.hasPendingSweep() {
 		return 0
 	}
+	// Also the removals a start without graceful restart could not make
+	// (removeEarlierRun), hence no "graceful restart:" in the messages.
 	removed, failed, errs := a.srPolicy.sweepRetained()
 	if removed > 0 {
-		a.logger.Info("graceful restart: removed SR Policy state of the earlier run",
+		a.logger.Info("removed SR Policy state of the earlier run",
 			zap.Int("sr_policies", removed), zap.Int("failed", failed))
 	}
 	if err := errors.Join(errs...); err != nil {
-		a.logger.Warn("graceful restart: SR Policy state of the earlier run could not be removed", zap.Error(err))
+		a.logger.Warn("SR Policy state of the earlier run could not be removed", zap.Error(err))
 	}
 	return failed
 }

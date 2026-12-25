@@ -18,15 +18,18 @@ import (
 // routes ask for, whatever order they came in.
 type evpnModel map[evpnRouteKey]map[bgp.PathSource]*bgp.EVPNRoute
 
-// attached is whether a per-ES route names m's PE, and aliasable whether none
-// of them says Single-Active.
+// attached is whether a per-ES route names m's PE, and aliasable whether it is
+// and no per-ES route of the segment, whichever PE it names, says
+// Single-Active.
 func (m evpnModel) attached(mk esMemberKey) (attached, aliasable bool) {
 	aliasable = true
 	for k, paths := range m {
 		for _, r := range paths {
-			if k.perES() && r.ESI == mk.esi && r.NextHop == mk.pe {
-				attached, aliasable = true, aliasable && !r.SingleActive
+			if !k.perES() || r.ESI != mk.esi {
+				continue
 			}
+			aliasable = aliasable && !r.SingleActive
+			attached = attached || r.NextHop == mk.pe
 		}
 	}
 	return attached, attached && aliasable
@@ -306,7 +309,7 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 				e := a.evpn
 				for name, n := range map[string]int{
 					"paths": len(e.paths), "peers": len(e.peers), "fdb": len(e.fdb), "mcast": len(e.mcast), "floods": len(e.floods),
-					"macsByES": len(e.macsByES), "rt2ByES": len(e.rt2ByES), "esAD": len(e.esAD), "eviAD": len(e.eviAD), "esDests": len(e.esDests),
+					"macsByES": len(e.macsByES), "rt2ByES": len(e.rt2ByES), "esAD": len(e.esAD), "esSingleActive": len(e.esSingleActive), "eviAD": len(e.eviAD), "esDests": len(e.esDests),
 					"macContribs": len(e.macContribs), "fdbFrom": len(e.fdbFrom), "esPending": len(e.esPending),
 					"routePending": len(e.routePending), "places": len(e.places), "fdbUnknown": len(e.fdbUnknown), "perESRoutes": e.perESRoutes, "perEVIRoutes": e.perEVIRoutes,
 				} {

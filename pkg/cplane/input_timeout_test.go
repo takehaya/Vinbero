@@ -113,7 +113,7 @@ func TestEnvelopeAtTheBufferLimitLeavesTheTimeoutOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	without, err := policy.configure([]byte(config), 0)
+	without, err := policy.configure([]byte(config), 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
