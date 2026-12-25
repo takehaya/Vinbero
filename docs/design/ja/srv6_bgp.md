@@ -216,6 +216,17 @@ auto-advertise は kernel の経路の event を購読してから、binding の
 
 port の carrier が落ちても、kernel はその port を通る経路を table に残し、経路の event を送りません。carrier が戻ったときも送りません。このため auto-advertise は、link の通知と、vinberod の起動時と link の購読を始めるたびに行うすべての link の読み出しから、port ごとの状態を追います。port は up で carrier がある (`IFF_RUNNING` か `IFF_LOWER_UP`) 間は IPv4 を、up で running (`IFF_RUNNING`) の間は IPv6 を転送します。dormant の port が転送するのは IPv4 だけです。next hop がすべて、その family を転送しない port を通る unicast の経路は、それらの port がどれもその状態になって 1 秒 (2 回目の読み直しまでの待ち) が経つと、table に無い経路として扱います。その 1 秒の間は、広報している prefix を残し、広報していない prefix は広報しません。carrier の喪失の通知を受けると、table をすぐと 1 秒から 2 秒後に読み直し、2 回目の読み直しで、そうした経路しか残っていない prefix を取り消します。このため、1 秒以内に carrier が戻れば BGP の update は出ません。2 回目の読み直しより長く carrier が落ちると、その port だけを通る prefix ごとに取り消しが 1 回出て、carrier が戻ったときに広報が 1 回出ます。通知かすべての link の読み出しで port が転送に戻ったか無くなったことがわかると、そうした経路のあった table を読み直して prefix を広報し直します。その間に足された経路も広報します。vinberod の起動前から carrier の無い port を通る経路は広報しません。multipath の経路は、転送する port を通る next hop が 1 つでもあれば prefix を残します。同じ prefix にほかの port を通る経路があるときも残します。local の経路、scope が host の経路、next hop の device を持たない経路 (blackhole の経路など)、bridge を通る経路は、carrier によらず広報します。bridge は、どの port も転送していない間は carrier がありませんが、それを通る IRB は bridge domain のリモートの host に届くためです。main table の IPv6 prefix を出す underlay の広報と、plugin の SID で出す VRF の広報も同じです。
 
+### VPNv4 の経路と Extended Next Hop Encoding
+
+auto-advertise の VPNv4 の経路は、IPv6 address の `bgp.global.next_hop` を next hop にします。API で広報する経路は指定した next hop のままで、`::` と `0.0.0.0` は GoBGP が session の local address に置き換えます。IPv6 で張った session では IPv6 address です。RFC 8950 section 4 では、IPv4 の family (VPNv4 を含みます) の経路を IPv6 の next hop で送ってよいのは、OPEN の Extended Next Hop Encoding capability (capability code 5) にその family と next hop の AFI IPv6 の組を載せた peer だけです。GoBGP は、この組を載せなかった peer にはそうした経路を送りません。session は Established になり、VPNv6 の経路は届きますが、IPv6 の next hop を持つ VPNv4 の経路は peer に届きません。
+
+peer 側でこの capability を送るように設定してください。
+
+- Vinbero と GoBGP は、設定した IPv4 の family (`ipv4_unicast` と `vpnv4`) ごとに、この組を必ず送ります。
+- FRR は、interface を指定した neighbor (unnumbered) と `neighbor <peer> capability extended-nexthop` を設定した neighbor にだけ、IPv6 で張った session で、IPv4 unicast、IPv4 labeled unicast、VPNv4 の組を送ります。global address で指定した IPv6 の neighbor には既定では送らず、IPv4 で張った session ではどの設定でも送りません。IPv6 の next hop を持つ VPNv4 の経路を FRR に送るには、IPv6 で session を張ってください。
+
+session が Established になったとき、vinberod は、peer と交換した family のうち peer がこの組を載せなかったものを 1 行の warning にまとめて出します。message は `BGP peer did not advertise the Extended Next Hop Encoding capability (RFC 8950) for these families` で始まり、`peer` に peer の address (unnumbered では interface 名と address)、`families` に family の名前を載せます。対象は、どの session でも VPNv4 (IPv4 で張った session で、VPNv4 の経路がどれも IPv4 の next hop を持ち、送られている場合も含みます) と、IPv6 で張った session の IPv4 unicast です。IPv4 で張った session の IPv4 unicast は対象にしません。GoBGP は、eBGP の peer に送る受信経路と next hop が未指定の経路に、session の IPv4 address を入れるためです。global の IPv6 の next hop で受けた経路を iBGP の peer へ IPv4 の session でそのまま渡すときと、export policy で IPv6 の next hop を付けたときは、送られないのに warning は出ません。warning は session が Established になるたびに 1 回で、経路ごとには出しません。送らなかった経路は、`vinbero --json bgp peer get --neighbor <peer>` の `family_counts` の `advertised` に数えません。
+
 ## IPv6 unicast の経路
 
 受信した `ipv6_unicast` の経路は、kernel の main table に書きます。data plane は encap の外側の next hop を kernel の FIB で引くためです。
