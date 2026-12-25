@@ -69,7 +69,7 @@ vinbero stats slot reset
 | `DECAP_NOT_HANDED` | VRF table での decap 後 lookup が転送不可 (`NOT_FWDED` 等) またはエラーで破棄した | VRF デバイスの `forwarding` sysctl と経路種別を確認する |
 | `DECAP_META_FAIL` | VRF 内の `NO_NEIGH` で XDP metadata 領域を確保できず破棄した | NIC ドライバの XDP headroom / metadata 対応状況を確認する |
 | `DECAP_TC_NEIGH` | TC へ引き継いだ decap パケットを `bpf_redirect_neigh` で送信した | 正常な隣接解決フォールバック |
-| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DT2・End.DX2V) で未対応の内側プロトコル (`nexthdr`) を受信した。SRH の有無によらず、L2 decap が受け取るのは Ethernet フレームだけ。SRH の無い IPv4 や IPv6 の payload のうち、kernel が転送しないもの (この node のアドレスあて) は kernel へ渡す | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
+| `DECAP_PROTO_DROP` | End.DT46 / USD / L2 decap (End.DX2・End.DX2V・End.DT2・End.DT2M) で未対応の内側プロトコル (`nexthdr`) を受信した。SRH の有無によらず、L2 decap が受け取るのは Ethernet フレームだけ。L2 decap は、SRH の無い IPv4 や IPv6 の payload のうち、kernel が転送しないもの (この node のアドレスあて) を kernel へ渡す | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
 | `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ | 一時的な NDP 解決で増える |
 | `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した | SID に設定した `nexthop` への経路と NIC の metadata 対応を確認する |
 | `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID prefix・block 長・VRF 紐付けを確認する |
