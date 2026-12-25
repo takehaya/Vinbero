@@ -2158,11 +2158,11 @@ func watchIRBFacets(mgr *vrf.Manager, nw neighSVIRegistrar) error {
 }
 
 func resolveEVPNL3InputTarget(vrfBgpMgr *vrfbgp.Manager, ev bgp.RouteEvent) (string, uint16, bool) {
-	targets := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs)
+	targets, defaultAllow := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs, vrfbgp.EVPNL3HostFamily(ev.EVPN))
 	if len(targets) == 0 {
 		return "", 0, false
 	}
-	if targets[0].ID == vrf.GlobalVRFID && vrfBgpMgr.EmptyForFamily(ev.Family) {
+	if defaultAllow {
 		return "", 0, true
 	}
 	return targets[0].Name, 0, true

@@ -217,6 +217,9 @@ type Manager struct {
 	// deleting are the VRFs whose deletion has started (StartDelete):
 	// LookupID refuses them. Guarded by mu.
 	deleting map[string]struct{}
+	// symIRBL3 counts, per L3 VRF name, the Symmetric IRB facets that
+	// route into it (IsSymmetricIRBL3). Guarded by mu.
+	symIRBL3 map[string]int
 }
 
 type runtimeACKey struct {
@@ -239,6 +242,7 @@ func NewManager() *Manager {
 		configOrigin:   make(map[string]struct{}),
 		goneACs:        make(map[runtimeACKey]struct{}),
 		deleting:       make(map[string]struct{}),
+		symIRBL3:       make(map[string]int),
 	}
 }
 
@@ -629,6 +633,7 @@ func (m *Manager) DeleteIfBare(name string, id uint32) bool {
 }
 
 func (m *Manager) deleteLocked(name string, v *VRF) {
+	m.noteIRBLocked(v.IRB, -1)
 	delete(m.byName, name)
 	delete(m.byID, v.ID)
 	delete(m.deleting, name)

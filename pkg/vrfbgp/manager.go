@@ -631,6 +631,11 @@ func (m *Manager) mutateLocked(mutate func(), affected ...Binding) {
 			if !slices.Contains(families, fam) {
 				families = append(families, fam)
 			}
+			// The vpnv4 / vpnv6 import RTs of an IRB L3 VRF also place
+			// EVPN host routes (irbHostRouteImportersLocked).
+			if (fam == bgp.FamilyVPNv4 || fam == bgp.FamilyVPNv6) && !slices.Contains(families, bgp.FamilyEVPN) {
+				families = append(families, bgp.FamilyEVPN)
+			}
 		}
 	}
 	slices.Sort(families)
@@ -840,6 +845,9 @@ func (m *Manager) importFilterKeyLocked(fam bgp.Family) string {
 			pairs = append(pairs, name+"="+rt)
 		}
 	}
+	if fam == bgp.FamilyEVPN {
+		pairs = append(pairs, m.irbHostRouteImportPairsLocked()...)
+	}
 	slices.Sort(pairs)
 	return "import:" + strings.Join(slices.Compact(pairs), ",")
 }
@@ -877,18 +885,6 @@ func (m *Manager) ImportTargetsForFamily(rts []string, fam bgp.Family) (targets 
 		}
 	}
 	return targets, false
-}
-
-// ImportTargetsForEVPNL3 returns every VRF that imports EVPN L3 routes
-// (RT5 IP Prefix) matching rts, without requiring a bridge facet. When no
-// binding declares FamilyEVPN with any RT, default-allow routes to the global
-// VRF.
-func (m *Manager) ImportTargetsForEVPNL3(rts []string) []ImportTarget {
-	targets, defaultAllow := m.ImportTargetsForFamily(rts, bgp.FamilyEVPN)
-	if defaultAllow {
-		return []ImportTarget{{Name: vrf.GlobalVRFName, ID: vrf.GlobalVRFID}}
-	}
-	return targets
 }
 
 // imports reports whether rt applies in the import direction.

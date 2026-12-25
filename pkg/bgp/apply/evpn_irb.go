@@ -154,25 +154,48 @@ func normalizeEVPNMAC(raw string) string {
 	return strings.ToLower(raw)
 }
 
-func (a *Applier) evpnIRBImportVRFs(rts []string, excluded []uint32) ([]uint32, bool) {
-	targets := a.vrfBindings.ImportTargetsForEVPNL3(rts)
-	if len(targets) == 0 {
-		return nil, false
-	}
-	vrfs := make([]uint32, 0, len(targets))
+// evpnIRBImportVRFs returns the VRFs the host route of a Dual-TLV RT2 with
+// route targets rts and IP family hostFam goes to, without those in excluded
+// (claimed by a plugin), and whether there is one. noL3 says that no VRF
+// that can route takes it, excluded or not.
+func (a *Applier) evpnIRBImportVRFs(rts []string, hostFam bgp.Family, excluded []uint32) (vrfs []uint32, ok, noL3 bool) {
+	targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(rts, hostFam)
+	noL3 = true
 	for _, t := range targets {
-		if slices.Contains(excluded, t.ID) {
-			continue
-		}
 		if t.ID != vrf.GlobalVRFID && a.vrfBindings.VRF().IsBridgeOnly(t.Name) {
 			continue
 		}
-		vrfs = append(vrfs, t.ID)
+		noL3 = false
+		if !slices.Contains(excluded, t.ID) {
+			vrfs = append(vrfs, t.ID)
+		}
 	}
-	if len(vrfs) == 0 {
-		return nil, false
+	return vrfs, len(vrfs) > 0, noL3
+}
+
+// irbUnimportedSets bounds irbUnimported: past it the record starts again,
+// so a peer sending ever new route target sets costs memory it bounds and,
+// at worst, a repeated line per set.
+const irbUnimportedSets = 1024
+
+// noteIRBHostRouteUnimported logs, once per route target set, that an RT2
+// carries an L3 SID for a host route no L3 VRF imports. The caller holds
+// vpnMu.
+func (a *Applier) noteIRBHostRouteUnimported(r *bgp.EVPNRoute) {
+	rts := slices.Clone(r.RTs)
+	slices.Sort(rts)
+	key := strings.Join(slices.Compact(rts), ",")
+	if _, seen := a.irbUnimported[key]; seen {
+		return
 	}
-	return vrfs, true
+	if a.irbUnimported == nil || len(a.irbUnimported) >= irbUnimportedSets {
+		a.irbUnimported = make(map[string]struct{})
+	}
+	a.irbUnimported[key] = struct{}{}
+	a.logger.Warn("EVPN RT2 carries an L3 SID but no L3 VRF imports its route targets; its host route is not installed "+
+		"(bind the L3 VRF with these EVPN import RTs, or, for the L3 VRF of a symmetric IRB bridge domain without EVPN RTs, with them as vpnv4/vpnv6 import RTs); "+
+		"logged once per route target set",
+		zap.Strings("rts", r.RTs), zap.String("rd", r.RD), zap.String("ip", r.IPAddr))
 }
 
 func (a *Applier) logEVPNIRBDiagnostic(r *bgp.EVPNRoute, prefix string, diag vpnDiagnostic) {
@@ -237,7 +260,10 @@ func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSour
 		a.removeVPNRoute(rk, nil)
 		return
 	}
-	vrfs, importAllowed := a.evpnIRBImportVRFs(r.RTs, excluded)
+	vrfs, importAllowed, noL3 := a.evpnIRBImportVRFs(r.RTs, fam, excluded)
+	if noL3 {
+		a.noteIRBHostRouteUnimported(r)
+	}
 	vr := &bgp.VPNRoute{
 		Family:           fam,
 		Prefix:           hostPrefix,

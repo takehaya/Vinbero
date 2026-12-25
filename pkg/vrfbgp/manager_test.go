@@ -777,7 +777,7 @@ func TestManager_GlobalBindingIsSaved(t *testing.T) {
 
 func TestManager_ImportTargetsForEVPNL3(t *testing.T) {
 	m := NewManager()
-	targets := m.ImportTargetsForEVPNL3([]string{"65000:200"})
+	targets, _ := m.ImportTargetsForEVPNL3([]string{"65000:200"}, "")
 	if len(targets) != 1 || targets[0].Name != vrf.GlobalVRFName || targets[0].ID != vrf.GlobalVRFID {
 		t.Fatalf("empty EVPN targets = %+v, want global default-allow", targets)
 	}
@@ -800,11 +800,11 @@ func TestManager_ImportTargetsForEVPNL3(t *testing.T) {
 		t.Fatal("MatchImportForFamily(FamilyEVPN) must still require Bridge != nil for L2")
 	}
 
-	targets = m.ImportTargetsForEVPNL3([]string{"65000:200"})
+	targets, _ = m.ImportTargetsForEVPNL3([]string{"65000:200"}, "")
 	if len(targets) != 1 || targets[0].Name != "vrf-l3" || targets[0].ID == 0 {
 		t.Fatalf("ImportTargetsForEVPNL3(65000:200) = %+v, want vrf-l3 (ID != 0)", targets)
 	}
-	if got := m.ImportTargetsForEVPNL3([]string{"65000:999"}); len(got) != 0 {
+	if got, _ := m.ImportTargetsForEVPNL3([]string{"65000:999"}, ""); len(got) != 0 {
 		t.Fatalf("ImportTargetsForEVPNL3(65000:999) = %+v, want empty", got)
 	}
 	if err := m.Bind(Binding{

@@ -361,6 +361,15 @@ flowchart LR
     MC --> DP
 ```
 
+### Installing received L3 routes (RT5 / RT2 host routes)
+
+An RT5 (IP Prefix) and the host route of an RT2 that carries an IP address and an L3 service SID (Dual-TLV, symmetric IRB) are L3 routes. They are installed as headend entries of a VRF, like an L3VPN route, and need no bridge facet. A VRF with a bridge facet and neither a kernel device nor ACs takes none of them.
+
+- An RT5 goes to every VRF whose binding has one of its RTs as an EVPN import RT.
+- A host route goes to the same VRFs, and also to the L3 VRF of a symmetric IRB bridge domain whose binding has no EVPN import RT: that VRF takes an IPv4 host route by its vpnv4 import RTs and an IPv6 host route by its vpnv6 import RTs. This is the rule auto-advertise follows for the RT2 of a host behind such a bridge domain, which carries the bridge domain's EVPN export RTs and the L3 VRF's EVPN export RTs or, when the L3 VRF has none, its vpnv4 and vpnv6 export RTs. Two Vinbero PEs whose L3 VRFs are bound alike, with EVPN RTs or with vpnv4 / vpnv6 RTs only, so install each other's host routes. A VRF that is neither, with no EVPN import RT and no symmetric IRB facet routing into it, imports no EVPN route by its vpnv4 / vpnv6 RTs. To import from a PE that puts other RTs on its RT2s, as FRR does with the RTs of the L3 VNI, give the L3 VRF those RTs as EVPN import RTs.
+- Attaching or detaching a symmetric IRB facet re-evaluates the EVPN loc-rib when its L3 VRF takes host routes by vpnv4 / vpnv6 import RTs, and so does a change of that VRF's vpnv4 / vpnv6 import RTs.
+- An RT2 with an L3 SID whose host route no VRF that routes takes is logged as a warning once per set of RTs, not once per route.
+
 ### When EVPN routes arrive from several neighbors
 
 With two route reflectors, routes for the same NLRI arrive once per neighbor. The applier remembers RT1 (per-ES and per-EVI), RT2 and RT3 routes per neighbor (per path with ADD-PATH). For RT2 and RT3, one route per NLRI is chosen and applied to the data plane. RT1 is not chosen; every route is counted. As long as any one per-ES route points at a PE, that PE is treated as attached to the segment, and among the PEs that per-EVI routes point at, the attached ones become aliasing members, unless a per-ES route of the segment from any PE says Single-Active (see [ecmp.md](./ecmp.md)). RT4 is also counted per neighbor.

@@ -361,6 +361,15 @@ flowchart LR
     MC --> DP
 ```
 
+### 受信した L3 経路のインストール (RT5 / RT2 の host route)
+
+RT5 (IP Prefix) と、IP アドレスと L3 service SID を持つ RT2 (Dual-TLV、symmetric IRB) の host route は L3 の経路です。L3VPN の経路と同じく VRF の headend エントリとして install し、bridge facet を必要としません。bridge facet を持ち、kernel device も AC も持たない VRF には入れません。
+
+- RT5 は、その RT のどれかを EVPN import RT に持つ binding の VRF すべてに入れます。
+- host route も同じ VRF に入れます。加えて、EVPN import RT を持たない binding の VRF が symmetric IRB の bridge domain の L3 VRF なら、IPv4 の host route をその vpnv4 import RT で、IPv6 の host route をその vpnv6 import RT で取り込みます。これは auto-advertise がそのような bridge domain の配下の host の RT2 に付ける RT と同じ規則です。その RT2 には bridge domain の EVPN export RT と、L3 VRF の EVPN export RT、L3 VRF が持たなければその vpnv4 と vpnv6 の export RT が付きます。L3 VRF を同じ形で bind した Vinbero の PE 同士は、EVPN RT でも vpnv4 / vpnv6 の RT だけでも、互いの host route を install します。EVPN import RT も、そこへ route する symmetric IRB facet も持たない VRF は、vpnv4 / vpnv6 の RT で EVPN の経路を取り込みません。RT2 に別の RT を付ける PE (L3 VNI の RT を付ける FRR など) から取り込むには、その RT を L3 VRF の EVPN import RT にします。
+- symmetric IRB facet の attach と detach は、その L3 VRF が vpnv4 / vpnv6 の import RT で host route を取り込むとき、EVPN の loc-rib を評価し直します。その VRF の vpnv4 / vpnv6 の import RT を変えたときも同じです。
+- L3 SID を持つのに、route する VRF のどれにも host route が入らない RT2 は、経路ごとではなく RT の組ごとに 1 度 warning を出します。
+
 ### EVPN の経路を複数の neighbor から受けた場合
 
 route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。RT2 と RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。RT1 は選ばずに、すべての経路を数えます。per-ES の経路がどれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱い、per-EVI の経路が指す PE のうち接続しているものを aliasing の member にします。ただし、segment の per-ES の経路のどれかが Single-Active と言っていれば、どの PE のものであっても aliasing しません ([ecmp.md](./ecmp.md) を参照)。RT4 も neighbor ごとに数えます。

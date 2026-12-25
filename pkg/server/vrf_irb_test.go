@@ -614,3 +614,51 @@ func TestVrfServer_IRBAsymmetricAndSuppressionLifecycle(t *testing.T) {
 		t.Errorf("detach teardown rollback did not resync prev asymmetric SVI neighbors: synced=%v", neighSync.synced)
 	}
 }
+
+// Attaching and detaching a symmetric IRB facet asks for a replay of the
+// EVPN loc-rib when its L3 VRF takes host routes by vpnv4 / vpnv6 import RTs,
+// which it does only while such a facet routes into it; an L3 VRF with an
+// EVPN import RT takes them either way.
+func TestVrfServer_IRBAttachDetachReplaysHostRoutesOfVPNBoundL3VRF(t *testing.T) {
+	run := func(t *testing.T, l3 vrfbgp.Binding) int {
+		t.Helper()
+		mgr := vrf.NewManager()
+		var events []string
+		bindings := &fakeBindings{bindings: map[string]vrfbgp.Binding{"tenant-a": l3.Normalize()}}
+		s := NewVrfServer(mgr, &fakeProgrammer{}, &fakeVrfDeviceOps{}, &fakeSidTable{}, bindings,
+			&fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events},
+			&fakeFdbRegistrar{events: &events}, nil, nil, nil, nil)
+		s.SetIRBOps(&fakeIRBOps{})
+		replays := 0
+		s.SetReplayRequest(func(families []bgp.Family) {
+			if len(families) == 1 && families[0] == bgp.FamilyEVPN {
+				replays++
+			}
+		})
+		ctx := context.Background()
+		if resp, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}}})); err != nil || len(resp.Msg.Errors) > 0 {
+			t.Fatalf("VrfCreate: %v %+v", err, resp.Msg.GetErrors())
+		}
+		if _, err := s.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100}})); err != nil {
+			t.Fatalf("VrfBridgeAttach: %v", err)
+		}
+		if _, err := s.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{VrfName: "evi-100", Irb: &v1.VrfIrb{
+			L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24",
+		}})); err != nil {
+			t.Fatalf("VrfIrbAttach: %v", err)
+		}
+		if _, err := s.VrfIrbDetach(ctx, connect.NewRequest(&v1.VrfIrbDetachRequest{VrfName: "evi-100"})); err != nil {
+			t.Fatalf("VrfIrbDetach: %v", err)
+		}
+		return replays
+	}
+	if got := run(t, vrfbgp.Binding{VRFName: "tenant-a", ImportRTs: []string{"65000:10"}}); got != 2 {
+		t.Errorf("L3 VRF bound by vpnv4/vpnv6 RTs: %d EVPN replays for an attach and a detach, want 2", got)
+	}
+	if got := run(t, vrfbgp.Binding{VRFName: "tenant-a", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+		bgp.FamilyVPNv4: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:10", Direction: vrfbgp.DirectionBoth}}},
+		bgp.FamilyEVPN:  {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:10", Direction: vrfbgp.DirectionImport}}},
+	}}); got != 0 {
+		t.Errorf("L3 VRF with an EVPN import RT: %d EVPN replays, want 0", got)
+	}
+}

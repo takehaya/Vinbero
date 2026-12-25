@@ -124,6 +124,10 @@ type Applier struct {
 	vpnQuietDenied int
 	vpnGroups      *vpnGroupTable
 	rt5GW          *rt5GWState
+	// irbUnimported holds the route target sets of the RT2s with an L3 SID
+	// that no L3 VRF imported, so each set is logged once
+	// (noteIRBHostRouteUnimported). Guarded by vpnMu.
+	irbUnimported map[string]struct{}
 	// mupDefaultAllow forces every MUP session route through the historical
 	// default-allow path even when some VRF binding has declared a mup_ipv*
 	// family. It is the escape hatch for the asymmetric-expansion case where

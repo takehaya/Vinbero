@@ -7,6 +7,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 const maxRT5PendingGW = 4096
@@ -172,7 +173,8 @@ func (a *Applier) resolveGWByVRFLocked(gwIP string) map[uint32]rt5GWTarget {
 		if !ok {
 			continue
 		}
-		for _, t := range a.vrfBindings.ImportTargetsForEVPNL3(cand.rts) {
+		targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(cand.rts, "")
+		for _, t := range targets {
 			if prev, exists := bestByVRF[t.ID]; !exists || rt5GWTargetBetter(cand, prev) {
 				bestByVRF[t.ID] = cand
 			}
@@ -196,7 +198,7 @@ func parseEVPNRT5Prefix(raw string) (bgp.Family, string, bool) {
 }
 
 func (a *Applier) evpnL3ImportVRFs(rts []string, excluded []uint32) ([]uint32, bool) {
-	targets := a.vrfBindings.ImportTargetsForEVPNL3(rts)
+	targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(rts, "")
 	if len(targets) == 0 {
 		return nil, false
 	}
@@ -224,7 +226,7 @@ func (a *Applier) ImportVRFsForEVPNL3(r *bgp.EVPNRoute) []uint32 {
 		if r.IPAddr == "" || r.L3SRv6SID == "" {
 			return nil
 		}
-		vrfs, _ := a.evpnIRBImportVRFs(r.RTs, nil)
+		vrfs, _, _ := a.evpnIRBImportVRFs(r.RTs, vrfbgp.EVPNL3HostFamily(r), nil)
 		return vrfs
 	default:
 		return nil
