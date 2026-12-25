@@ -370,10 +370,26 @@ func TestPluginRestoreFailureOrSlownessDoesNotBlockNeighbors(t *testing.T) {
 // A peer may hold the earlier run's routes for up to its Hold Time plus
 // that run's Restart Time, neither known here: the horizon is the largest
 // both can be, whatever graceful_restart says now and whether or not the
-// earlier run's maps survived.
+// earlier run's maps survived. With long-lived graceful restart the
+// configured Long-Lived Stale Time comes on top.
 func TestPeerRoutesHeldUntil(t *testing.T) {
 	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	if got := peerRoutesHeldUntil(start); !got.Equal(start.Add((65535 + 4095) * time.Second)) {
-		t.Fatalf("%v, want start + 65535s + 4095s", got)
+	for _, tc := range []struct {
+		name string
+		gr   config.GracefulRestartConfig
+		want time.Duration
+	}{
+		{"no graceful restart", config.GracefulRestartConfig{}, (65535 + 4095) * time.Second},
+		{"graceful restart", config.GracefulRestartConfig{Enabled: true, RestartTimeSec: 90}, (65535 + 4095) * time.Second},
+		{"long-lived graceful restart", config.GracefulRestartConfig{
+			Enabled: true, RestartTimeSec: 90,
+			LongLived: config.LongLivedGRConfig{Enabled: true, RestartTimeSec: 16777215},
+		}, (65535 + 4095 + 16777215) * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := peerRoutesHeldUntil(start, tc.gr); !got.Equal(start.Add(tc.want)) {
+				t.Fatalf("%v, want start + %v", got, tc.want)
+			}
+		})
 	}
 }

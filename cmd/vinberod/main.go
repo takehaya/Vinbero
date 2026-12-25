@@ -493,8 +493,19 @@ const maxHoldTimeSec = 65535
 // configuration -- so the largest each can be is used. It holds whether or
 // not the earlier run's maps survived: its drains come back from the
 // inventory either way, and removing one gives its address back.
-func peerRoutesHeldUntil(start time.Time) time.Time {
-	return start.Add((maxHoldTimeSec + config.MaxRestartTimeSec) * time.Second)
+//
+// With long-lived graceful restart a peer keeps the routes as LLGR-stale for
+// the Long-Lived Stale Time after the Restart Time (RFC 9494), so a SID they
+// name must not go to another use before that is over either. Its largest
+// value, about 194 days, would hold a drained SID back for that long at
+// every start, so the stale time configured now is added: an earlier run
+// with a longer one is not covered.
+func peerRoutesHeldUntil(start time.Time, gr config.GracefulRestartConfig) time.Time {
+	held := time.Duration(maxHoldTimeSec+config.MaxRestartTimeSec) * time.Second
+	if gr.Enabled && gr.LongLived.Enabled {
+		held += time.Duration(gr.LongLived.RestartTimeSec) * time.Second
+	}
+	return start.Add(held)
 }
 
 func buildDaemonCplaneManager(
@@ -734,7 +745,7 @@ func run(cliCtx *cli.Context) error {
 	restarted := cfg.Setting.GracefulRestart.Enabled && bpf.PinnedStateExists(cfg)
 	// Whether or not this run restarts gracefully, an earlier one may have,
 	// and its drains come back from the inventory even when its maps did not.
-	peerRoutesUntil := peerRoutesHeldUntil(time.Now())
+	peerRoutesUntil := peerRoutesHeldUntil(time.Now(), cfg.Setting.GracefulRestart)
 	vin, err := vinbero.NewVinbero(cfg, lg)
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
