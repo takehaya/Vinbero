@@ -189,6 +189,95 @@ func TestPendingUnnumberedPeerLogsEachReasonOnceAndBacksOff(t *testing.T) {
 	}
 }
 
+// An edit of an Established unnumbered peer whose neighbour entry is missing
+// while its link is up fails, and the session stays up; before, the peer was
+// deleted and added again, which reset the session.
+func TestEstablishedUnnumberedPeerIsNotDemotedForAMissingNeighborEntry(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root / CAP_NET_ADMIN for Linux netns live test")
+	}
+	pid := os.Getpid() % 100000
+	ns1 := fmt.Sprintf("vb-es1-%d", pid)
+	ns2 := fmt.Sprintf("vb-es2-%d", pid)
+	veth1 := fmt.Sprintf("vbesa%d", pid)
+	veth2 := fmt.Sprintf("vbesb%d", pid)
+	runIP(t, "netns", "add", ns1)
+	t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns1).Run() })
+	runIP(t, "netns", "add", ns2)
+	t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns2).Run() })
+	runIP(t, "link", "add", veth1, "type", "veth", "peer", "name", veth2)
+	runIP(t, "link", "set", veth1, "netns", ns1)
+	runIP(t, "link", "set", veth2, "netns", ns2)
+	for _, nv := range [][2]string{{ns1, veth1}, {ns2, veth2}} {
+		runIP(t, "-n", nv[0], "link", "set", "lo", "up")
+		runNetnsCmd(t, nv[0], "sysctl", "-q", "-w", "net.ipv6.conf."+nv[1]+".accept_dad=0")
+		runIP(t, "-n", nv[0], "link", "set", nv[1], "up")
+	}
+
+	sp1 := startNetnsSpeaker(t, ns1)
+	sp2 := startNetnsSpeaker(t, ns2)
+	sp1.mustCall(t, liveHelperCmd{Op: "start", ASN: 65301, RouterID: "10.211.0.1", ListenPort: 179, DeferListen: true})
+	sp2.mustCall(t, liveHelperCmd{Op: "start", ASN: 65302, RouterID: "10.211.0.2", ListenPort: 179, DeferListen: true})
+	// Long timers: no keepalive refills the flushed entry during the edits.
+	group := bgp.PeerGroupConfig{Name: "pg-es", PeerASN: 65301, HoldTimeSec: 180, KeepaliveSec: 60, ConnectRetrySec: 1, Description: "v1"}
+	sp2.mustCall(t, liveHelperCmd{Op: "put_peer_group", PeerGroup: &group})
+	member := &bgp.PeerConfig{NeighborInterface: veth2, PeerGroup: "pg-es", Passive: true}
+	sp2.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: member})
+	sp2.mustCall(t, liveHelperCmd{Op: "start_listening"})
+	sp1.mustCall(t, liveHelperCmd{Op: "add_peer", Peer: &bgp.PeerConfig{
+		NeighborInterface: veth1, PeerASN: 65302, HoldTimeSec: 180, KeepaliveSec: 60, ConnectRetrySec: 1,
+	}})
+	sp1.mustCall(t, liveHelperCmd{Op: "start_listening"})
+	waitHelperPeerState(t, sp1, veth1, "established", 15*time.Second)
+	before := waitHelperPeerState(t, sp2, veth2, "established", 15*time.Second)
+	// Let the first UPDATEs and their ACKs go, which would bring the entry
+	// back after the flush.
+	time.Sleep(time.Second)
+
+	runIP(t, "-n", ns2, "-6", "neigh", "flush", "dev", veth2)
+	group.Description = "v2"
+	if resp := sp2.call(t, liveHelperCmd{Op: "put_peer_group", PeerGroup: &group}); !strings.Contains(resp.Err, noLinkLocalNeighMsg) {
+		t.Fatalf("PutPeerGroup with the entry missing: err = %q, want %q", resp.Err, noLinkLocalNeighMsg)
+	}
+	runIP(t, "-n", ns2, "-6", "neigh", "flush", "dev", veth2)
+	member.Description = "edited"
+	if resp := sp2.call(t, liveHelperCmd{Op: "update_peer", Peer: member}); !strings.Contains(resp.Err, noLinkLocalNeighMsg) {
+		t.Fatalf("UpdatePeer with the entry missing: err = %q, want %q", resp.Err, noLinkLocalNeighMsg)
+	}
+
+	after := sp2.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: veth2}).PeerStatus
+	if after == nil || after.SessionState != "established" || after.Neighbor != before.Neighbor ||
+		after.UptimeUnixSec != before.UptimeUnixSec || after.Flops != before.Flops {
+		t.Fatalf("session after the failed edits = %+v, want the session of %+v", after, before)
+	}
+	// The group update was refused before GoBGP was asked and did not reach
+	// the rollback, whose GoBGP update would fail on the held member.
+	if logged := sp2.mustCall(t, liveHelperCmd{Op: "logged_peers", LogMessage: "failed to roll back GoBGP peer group after member update error"}).LoggedPeers; len(logged) != 0 {
+		t.Fatalf("rolled back the refused group update: %v", logged)
+	}
+
+	// With the carrier lost the link is dead although veth2 is still set
+	// up: the edit is accepted and the peer goes back to pending.
+	runIP(t, "-n", ns1, "link", "set", veth1, "down")
+	// The kernel updates the operational state that RUNNING reflects
+	// after the carrier change; wait for it.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		out, _ := exec.Command("ip", "-n", ns2, "link", "show", "dev", veth2).CombinedOutput()
+		if strings.Contains(string(out), "NO-CARRIER") && !strings.Contains(string(out), "state UP") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s kept its carrier: %s", veth2, out)
+		}
+	}
+	member.Description = "edited-without-carrier"
+	sp2.mustCall(t, liveHelperCmd{Op: "update_peer", Peer: member})
+	pending := sp2.mustCall(t, liveHelperCmd{Op: "get_peer", Neighbor: veth2}).PeerStatus
+	if pending == nil || pending.Neighbor != "" || pending.Description != "edited-without-carrier" {
+		t.Fatalf("peer after an edit without carrier = %+v, want it pending with the edit", pending)
+	}
+}
+
 // A change of a peer group tries its pending members again at the next
 // tick, as a change of the peer itself does, instead of after their wait.
 func TestPeerGroupChangeRetriesPendingMembersNow(t *testing.T) {

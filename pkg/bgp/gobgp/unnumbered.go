@@ -114,18 +114,45 @@ func hasLocalLinkLocalIPv6(ifname string) bool {
 	return false
 }
 
-// unnumberedLinkResolvable reports whether GoBGP's SetDefaultNeighborConfigValues
-// can currently resolve the IPv6 link-local peer and local address for ifname.
-// Returns false only for link-down / unresolved-neighbor conditions that should
-// demote the peer to pending; non-pending errors (such as multiple neighbors on
-// a non-p2p link) still return true so GoBGP surfaces them.
-func unnumberedLinkResolvable(ifname string) bool {
+// unnumberedLinkLookupErr reports why GoBGP's SetDefaultNeighborConfigValues
+// cannot currently resolve the IPv6 link-local peer and local address for
+// ifname, or nil if it can. It returns only link-down / unresolved-neighbor
+// conditions that should demote the peer to pending; for other errors (such
+// as multiple neighbors on a non-p2p link) it returns nil so GoBGP surfaces
+// them.
+func unnumberedLinkLookupErr(ifname string) error {
 	if !isInterfaceUp(ifname) || !hasLocalLinkLocalIPv6(ifname) {
+		return errUnnumberedLinkUnavailable
+	}
+	if _, err := gobgpoc.GetIPv6LinkLocalNeighborAddress(ifname); isUnnumberedPendingErr(err) {
+		return err
+	}
+	return nil
+}
+
+// unnumberedSessionHoldsLink reports whether a live unnumbered peer stays in
+// the speaker although the lookup of its neighbor failed: its session is
+// Established and its interface is up, has carrier and has a link-local
+// address, so only the neighbour entry is missing (flushed by hand, or dropped
+// by a carrier flap shorter than the hold time), and the next packet to the
+// peer brings it back. Demoting such a peer would reset a working session for
+// an edit; the edit fails instead and can be sent again. A peer on a link that
+// is down or has lost its carrier is still demoted, so that the dead link does
+// not block peer and peer-group updates.
+func unnumberedSessionHoldsLink(live *gobgpapi.Peer, iface string) bool {
+	if live.GetState().GetSessionState() != gobgpapi.PeerState_SESSION_STATE_ESTABLISHED {
 		return false
 	}
-	_, err := gobgpoc.GetIPv6LinkLocalNeighborAddress(ifname)
-	return !isUnnumberedPendingErr(err)
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil || ifi.Flags&(net.FlagUp|net.FlagRunning) != net.FlagUp|net.FlagRunning {
+		return false
+	}
+	return hasLocalLinkLocalIPv6(iface)
 }
+
+// errUnnumberedMemberHeld marks the refusal of a peer-group update because a
+// member is held (unnumberedSessionHoldsLink).
+var errUnnumberedMemberHeld = errors.New("established unnumbered member's neighbor cannot be looked up")
 
 var errUnnumberedLinkUnavailable = errors.New("unnumbered interface link or link-local neighbor unavailable")
 
