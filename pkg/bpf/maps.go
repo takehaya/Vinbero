@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/sidhold"
 )
@@ -206,6 +207,13 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// staticFdbOifs holds at least every oif a local static FDB entry of
+	// the RPC names, and those of unowned entries the last walk saw
+	// (fdb_static_oif.go); nil until DeleteStaticFdbWhere has walked the
+	// FDB. staticFdbNotes counts the
+	// entries noted in it since. Guarded by controlLifecycle.
+	staticFdbOifs  map[uint32]struct{}
+	staticFdbNotes uint64
 
 	// sidLifecycle serializes the read-modify-write sequences that bind a
 	// SID entry to its aux index: the owner check, the exact-entry read,
@@ -1275,7 +1283,16 @@ func SidAuxB6PolicyData(entry *SidAuxEntry) *HeadendEntry {
 // re-bind by the SAME owning SID (idempotent re-apply / CACHE update) is
 // allowed and replaces the entry, returning the previous value so the
 // caller can restore it if a later step of its transaction fails. A bind
-// attempt by a different SID is a conflict.
+// attempt by a different SID is a conflict while that SID is a proxy on
+// this circuit. A binding whose SID is not (a crash between the bind and
+// the SID write, or an unbind that failed) belongs to nobody and is taken
+// over the same way. The callers serialize binds (SidFunctionServer.mu),
+// so the owner cannot appear between the check and the update.
+//
+// An End.AD cache row learned on the circuit is dropped whenever the
+// binding changes (another SID, behavior or inner type): its outer header
+// was learned for the old binding. An identical re-apply keeps it, because
+// End.AD drops return packets while the row is missing.
 func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entry *ServiceIngressEntry) (*ServiceIngressEntry, error) {
 	defer m.encapWrote(serviceIngressDst(entry)...)
 	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
@@ -1293,12 +1310,68 @@ func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entr
 		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
 	}
 	if existing.Sid != entry.Sid {
-		return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		owned, err := m.proxySIDOwnsCircuit(existing.Sid, key)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			return nil, fmt.Errorf("iface_in %d vlan %d is already bound to another proxy segment", ifindex, vlanID)
+		}
 	}
 	if err := m.objs.ServiceIngressMap.Update(&key, entry, ebpf.UpdateAny); err != nil {
 		return nil, fmt.Errorf("failed to update service ingress entry: %w", err)
 	}
+	if ServiceIngressChanged(&existing, entry) {
+		_ = m.objs.AdCacheMap.Delete(&key)
+	}
 	return &existing, nil
+}
+
+// ServiceIngressChanged reports whether next binds a circuit differently
+// from prev in a way that makes an End.AD cache row learned for prev stale:
+// another SID, behavior or inner type.
+func ServiceIngressChanged(prev, next *ServiceIngressEntry) bool {
+	return prev.Sid != next.Sid || prev.Behavior != next.Behavior || prev.InnerTypeMask != next.InnerTypeMask
+}
+
+// DeleteAdCache drops the End.AD cache row of the circuit {ifindex, vlan};
+// a missing row is no error.
+func (m *MapOperations) DeleteAdCache(ifindex uint32, vlanID uint16) error {
+	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
+	return deleteMapKey(m.objs.AdCacheMap, &key)
+}
+
+// proxySIDOwnsCircuit reports whether the SID sid is a proxy SID (End.AS,
+// End.AD, End.AM) whose return circuit is key. Proxy SIDs are /128, so the
+// longest match of sid/128 is the SID's own entry when it exists.
+func (m *MapOperations) proxySIDOwnsCircuit(sid [16]byte, key ServiceIngressKey) (bool, error) {
+	lpm := LpmKeyV6{Prefixlen: 128, Addr: sid}
+	var fn SidFunctionEntry
+	if err := m.objs.SidFunctionMap.Lookup(&lpm, &fn); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	if fn == heldSidEntry || fn.AuxIndex == 0 {
+		return false, nil
+	}
+	switch vinberov1.Srv6LocalAction(fn.Action) {
+	case vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
+		vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
+	default:
+		return false, nil
+	}
+	var aux SidAuxEntry
+	if err := m.objs.SidAuxMap.Lookup(uint32(fn.AuxIndex), &aux); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the aux of the SID bound to iface_in %d vlan %d: %w", key.Ifindex, key.VlanId, err)
+	}
+	svc := SidAuxServiceData(&aux)
+	return svc.IfaceIn == key.Ifindex && svc.VlanIn == key.VlanId, nil
 }
 
 // RestoreServiceIngress puts back a previously captured binding (rollback
