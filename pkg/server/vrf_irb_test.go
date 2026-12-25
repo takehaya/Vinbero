@@ -277,7 +277,7 @@ func TestVrfServer_IRBCoordinatorAndNeighWatcherSync(t *testing.T) {
 	vrfSrv := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, nil, nil, nil)
 	vrfSrv.SetIRBOps(irbs)
 	vrfSrv.SetNeighWatcher(neigh)
-	bgpSrv := NewVrfBgpServer(vrfBgpMgr, nil, coord, nil, nil, nil)
+	bgpSrv := NewVrfBgpServer(vrfBgpMgr, nil, coord, nil, nil)
 	ctx := context.Background()
 
 	if _, err := vrfSrv.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{
@@ -374,7 +374,7 @@ func TestVrfBgpBind_FirstEVIBindPassesFallbackLocatorToIRB(t *testing.T) {
 	vrfSrv := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, nil, nil, nil)
 	vrfSrv.SetIRBOps(irbs)
 	vrfSrv.SetNeighWatcher(neigh)
-	bgpSrv := NewVrfBgpServer(vrfBgpMgr, nil, coord, nil, nil, nil)
+	bgpSrv := NewVrfBgpServer(vrfBgpMgr, nil, coord, nil, nil)
 	ctx := context.Background()
 
 	// Create tenant-a + evi-100 + attach IRB BEFORE evi-100 is bound to BGP.
@@ -419,7 +419,7 @@ func TestVrfBgpBind_FirstEVIBindPassesFallbackLocatorToIRB(t *testing.T) {
 	// must still run SyncIRBForL3VRF on the error path so IRB L3 SIDs stay in
 	// sync with the restored binding.
 	failingExp := &fakeVrfExporter{addErr: errors.New("exporter rejected re-bind")}
-	bgpSrvFail := NewVrfBgpServer(vrfBgpMgr, failingExp, coord, nil, nil, nil)
+	bgpSrvFail := NewVrfBgpServer(vrfBgpMgr, failingExp, coord, nil, nil)
 	l3Prov.ensured = nil
 	resp, err := bgpSrvFail.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{

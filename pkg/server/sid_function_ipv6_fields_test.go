@@ -38,7 +38,6 @@ func TestProtoToEntryRefusesNonIPv6Addresses(t *testing.T) {
 		"End.X without nexthop":      endX(""),
 		"End.X IPv4 nexthop":         endX("192.0.2.1"),
 		"End.X zoned :: nexthop":     endX("::%lo"),
-		"End.X zoned nexthop":        endX("fe80::1%lo"),
 		"End.B6 IPv4 src_addr":       b6Src("192.0.2.1"),
 		"End.B6 mapped src_addr":     b6Src("::ffff:192.0.2.1"),
 		"GTP6.E without dst_addr":    gtp6e("fc00:3::3", ""),

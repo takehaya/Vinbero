@@ -226,7 +226,7 @@ Ethernet Segments created with `vinbero es create` (`EsCreate`) are saved in `ru
 ]
 ```
 
-`df_pe_src_addr` is the DF that the operator set with `es create` / `df-set` / `df-clear`. A DF written by BGP DF election is not recorded. `rd` is the RD used for RT4 auto-advertise; it is not in `esi_map`, so it is kept only here.
+`df_pe_src_addr` is the DF that the operator set with `es create` / `df-set` / `df-clear`. A DF written by BGP DF election is not recorded. At startup the recorded DF goes into `esi_map` and stays the DF until BGP DF election receives an RT4 of another PE for the segment. A segment with an `rd` while EVPN auto-advertise is on is the exception: BGP DF election decides its DF at start, unless its ESI fails the check below ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon)). `rd` is the RD used for RT4 auto-advertise; it is not in `esi_map`, so it is kept only here.
 
 `esi_map` is not pinned, so Ethernet Segments come back from state.json with or without `pin_maps`.
 
@@ -613,7 +613,7 @@ Plugin local SIDs and the routes of the VRFs that use them have these limits:
 - A SID whose declaration differs from before the restart (aux, slot, argument length, locator) is recreated after its entry is deleted, so the SID stops in between. A declaration that changes the decap VRF is refused ([cplane-plugin.md](cplane-plugin.md)).
 - A plugin with an input policy clears all its state once the restore gets as far as registration and then declares again, so it does not take over the previous entries, and its SIDs stop until it declares again ([cplane-plugin.md](cplane-plugin.md#local-sids-and-daemon-restart)).
 - If a plugin's first declaration misses the 5-second wait, the routes of the VRFs that use its SIDs enter BGP after this node's End-of-RIB. Peers delete those routes in the meantime.
-- A slot whose recorded XDP plugin could not be loaded again stays empty. Until the plugin is registered again, packets to SIDs that dispatch to that slot are dropped, and the routes of VRFs that use those SIDs are not advertised. Registering again is possible only after the RPC server starts, that is, after the replacement.
+- A slot whose recorded XDP plugin could not be loaded again stays empty. Until the plugin is registered again, packets to SIDs and headend entries that dispatch to that slot are dropped and counted as `SLOT_EMPTY_DROP` when the kernel would forward them, and go on when it would not (an address of this node, a destination without a route); the packets of a headend entry in a tenant VRF go to the kernel, which routes them in that VRF. The routes of VRFs that use those SIDs are not advertised. Registering again is possible only after the RPC server starts, that is, after the replacement.
 - Maps that an XDP plugin owns itself (counters and the like) start empty after a restart.
 
 To stop completely, so that peers also delete the routes, set `graceful_restart.enabled` to false, restart, and then stop.

@@ -10,7 +10,7 @@
 #       ES-1 (pe1+pe2 local_attached)
 #
 # pe1 and pe2 advertise their attachment to ES-1 as BGP EVPN RT4 (Ethernet
-# Segment, ES-Import RT) and run RFC 8584 DF election; only the elected DF
+# Segment, ES-Import RT) and run DF election; only the elected DF
 # forwards BUM toward ce-mh, and RFC 9252 Local-Bias split-horizon stops a PE
 # from re-flooding the other's BUM back to the shared CE. All three PEs are in
 # provider AS 65100 and peer iBGP full-mesh over their loopbacks carrying the

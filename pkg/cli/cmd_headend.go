@@ -24,7 +24,7 @@ func headendV4Command() *cli.Command {
 					&cli.StringFlag{Name: "src-addr", Required: true, Usage: "Outer IPv6 source address"},
 					&cli.StringFlag{Name: "segments", Usage: "Segment list (comma-separated); every mode needs one except H_M_GTP4_D_TEID and the plugin slots"},
 					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_ENCAPS_RED, H_M_GTP4_D, H_M_GTP4_D_TEID, or a headend_v4 plugin slot 16-31)"},
-					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID, 0..7 (for H.M.GTP4.D)"},
+					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in the last SID for H.M.GTP4.D: 1..7, required (0 would overwrite the SID's locator); the other modes do not use it"},
 					headendVRFFlag(),
 				},
 				Action: func(c *cli.Context) error {
@@ -135,7 +135,7 @@ func headendV6Command() *cli.Command {
 					&cli.StringFlag{Name: "src-addr", Required: true},
 					&cli.StringFlag{Name: "segments", Usage: "Segment list (comma-separated); every mode needs one except H_M_GTP6_D_TEID and the plugin slots"},
 					&cli.StringFlag{Name: "mode", Value: "H_ENCAPS", Usage: "Headend mode (H_ENCAPS, H_ENCAPS_RED, H_INSERT, H_INSERT_RED, H_M_GTP6_D, H_M_GTP6_D_TEID, or a headend_v6 plugin slot 16-31)"},
-					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in SID, 0..11 (for H.M.GTP6.D)"},
+					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in the last SID for H.M.GTP6.D: 1..11, required (0 would overwrite the SID's locator); the other modes do not use it"},
 					headendVRFFlag(),
 				},
 				Action: func(c *cli.Context) error {

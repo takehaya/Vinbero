@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"slices"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplane/evpn"
@@ -37,6 +38,9 @@ type Controller struct {
 	client          CompositionClient
 	log             func(cplane.LogLevel, string)
 	handledRevision uint64
+	// applied is the segments of each remote in the last set handed over,
+	// the one dropAmbiguousRemotes keeps while a remote's RT2s disagree.
+	applied map[string][]string
 }
 
 type peerKey struct {
@@ -117,6 +121,7 @@ func (c *Controller) reconcile() {
 		}
 	}
 	c.handledRevision = status.Revision
+	c.recordApplied(set.EVPN)
 	c.log(cplane.LogInfo, fmt.Sprintf("revision %d observe_only=%t static_macs=%d", set.Revision, c.observeOnly, len(set.EVPN)))
 }
 
@@ -168,31 +173,56 @@ func (c *Controller) dropAmbiguousMACs(set *cplane.Composition) {
 	set.EVPN = out
 }
 
-// dropAmbiguousRemotes removes every entry of a remote source seen with
-// differing segments.
+// dropAmbiguousRemotes keeps one set of segments per remote source. When
+// a remote's entries differ, as while a PE re-sends its RT2s with a new
+// SID one by one, the entries with the segments last handed over for it
+// stay and only the others are removed, so its MACs keep their static
+// entries until the set agrees again. A remote with no such entry loses
+// every entry. Each such remote is logged once per revision. The segments
+// are this instance's memory: a new instance starts with none.
 func (c *Controller) dropAmbiguousRemotes(set *cplane.Composition) {
 	// One authorized context maps a remote source to one unicast reverse peer.
 	// Remove every conflicting peer after MAC filtering so its invalid set
 	// cannot prevent independent MAC withdrawals from reaching the host.
 	first := map[string]int{}
 	conflicts := map[string]bool{}
+	held := map[string]bool{}
 	for i, entry := range set.EVPN {
+		if slices.Equal(c.applied[entry.RemoteSrc], entry.Segments) {
+			held[entry.RemoteSrc] = true
+		}
 		at, exists := first[entry.RemoteSrc]
 		if !exists {
 			first[entry.RemoteSrc] = i
 			continue
 		}
-		if !reflect.DeepEqual(set.EVPN[at].Segments, entry.Segments) {
+		if !slices.Equal(set.EVPN[at].Segments, entry.Segments) {
 			conflicts[entry.RemoteSrc] = true
 		}
 	}
 	out := set.EVPN[:0]
+	logged := map[string]bool{}
 	for _, entry := range set.EVPN {
-		if conflicts[entry.RemoteSrc] {
-			c.log(cplane.LogWarn, "ambiguous remote peer: "+entry.RemoteSrc)
+		if conflicts[entry.RemoteSrc] && (!held[entry.RemoteSrc] || !slices.Equal(c.applied[entry.RemoteSrc], entry.Segments)) {
+			if !logged[entry.RemoteSrc] {
+				c.log(cplane.LogWarn, "ambiguous remote peer: "+entry.RemoteSrc)
+				logged[entry.RemoteSrc] = true
+			}
 			continue
 		}
 		out = append(out, entry)
 	}
 	set.EVPN = out
+}
+
+// recordApplied remembers the segments of each remote in a set handed over.
+// After dropAmbiguousRemotes every entry of a remote has the same ones.
+func (c *Controller) recordApplied(entries []cplane.EVPNForward) {
+	applied := make(map[string][]string, len(entries))
+	for _, entry := range entries {
+		if _, done := applied[entry.RemoteSrc]; !done {
+			applied[entry.RemoteSrc] = slices.Clone(entry.Segments)
+		}
+	}
+	c.applied = applied
 }

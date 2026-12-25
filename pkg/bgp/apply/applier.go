@@ -166,9 +166,9 @@ type Applier struct {
 	// evpnMu and vpnMu.
 	evpnSerialMu sync.Mutex
 	// evpnMu serializes the EVPN receive state (evpnTable.peers/fdb/mcast)
-	// between the GoBGP RouteHandler goroutine (applyEVPN) and the RPC-driven
-	// ReplayEVPN (VrfBridgeAttach / commitBinding re-pull the loc-rib after
-	// the EVPN import surface widens). Same pattern as mupMu.
+	// between the GoBGP RouteHandler goroutine (applyEVPN) and a replay of
+	// the loc-rib (ReplayEVPN, or the server's loc-rib replayer after the
+	// EVPN import surface widens). Same pattern as mupMu.
 	evpnMu sync.Mutex
 	// trackedRetry asks for another ReconcileTracked pass (see
 	// SetTrackedRetry). The receive path and the RPC-driven reconciles use
