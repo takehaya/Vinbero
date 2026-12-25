@@ -76,14 +76,18 @@ func TestEthernetSegmentServer_SaveFailure(t *testing.T) {
 	elected := 0
 	synced := 0
 	var sawLocalPE netip.Addr // the local PE address in esi_map at the last resync
-	s := NewEthernetSegmentServer(nil, func([bpf.ESILen]byte) { elected++ }, hook, zap.NewNop())
+	// The applier elects again inside its write (WriteOperatorES), before
+	// the operator's next one; the server must not elect after it.
+	s := NewEthernetSegmentServer(nil, func([bpf.ESILen]byte) { t.Error("the server elected outside the applier's write") }, hook, zap.NewNop())
 	s.SetOperatorWrite(func(esi [bpf.ESILen]byte, write func() error) error {
 		err := write()
 		if err != nil {
 			synced++
 			sawLocalPE = netip.AddrFrom16(m[esi].LocalPeSrcAddr)
+			return err
 		}
-		return err
+		elected++
+		return nil
 	})
 	s.SetSegments(vinbero.NewEthernetSegments(m, res, zap.NewNop()))
 	es := &v1.EthernetSegment{Esi: "01:00:00:00:00:00:00:00:01:00", LocalAttached: true, LocalPeSrcAddr: "fc00:1::1",

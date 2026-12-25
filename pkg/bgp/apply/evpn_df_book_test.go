@@ -359,6 +359,60 @@ func TestApplier_EVPNDFOperatorWritesRunOneAtATime(t *testing.T) {
 	}
 }
 
+// Two es df-set of one segment at once: the first one's elections, its
+// own follow-up included, are not the second one's, so the second's DF is
+// not elected over at once.
+func TestApplier_EVPNDFOverlappingOperatorWritesKeepTheirOwnElections(t *testing.T) {
+	a, fh := evpnApplier(t)
+	seedLocalEsi(fh, testESI, "fd00:1:1::")
+	book := &fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}}
+	a.SetESBook(book)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+	aDone, bDone := make(chan struct{}), make(chan error)
+	y := netip.MustParseAddr("fd00:2:2::").As16()
+	if err := a.WriteOperatorDF(testESI, func() error { // an es df-set whose write elects
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+		go func() {
+			bDone <- a.WriteOperatorDF(testESI, func() error { // es df-set fd00:2:2::
+				<-aDone // its save waits for the first one's
+				book.operator[testESI] = y
+				_, err := fh.SetEsiDfPe(testESI, y)
+				return err
+			})
+		}()
+		time.Sleep(50 * time.Millisecond) // the second one begins meanwhile
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(aDone)
+	if err := <-bDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
+		t.Errorf("DF = %s after the second df-set, want its fd00:2:2:: until the next RT4", got)
+	}
+}
+
+// es create's write elects again once it succeeded, inside the write, so an
+// es df-set that follows is not elected over by it: the DF the df-set gives
+// holds until the next RT4.
+func TestApplier_EVPNDFCreateElectsBeforeTheNextOperatorWrite(t *testing.T) {
+	a, fh := evpnApplier(t)
+	book := &fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}}
+	a.SetESBook(book)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:0:2::")})
+	if err := a.WriteOperatorES(testESI, func() error { // es create
+		seedLocalEsi(fh, testESI, "fd00:1:1::")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := dfAddr(fh, testESI); got != "fd00:0:2::" {
+		t.Fatalf("DF = %s after the create, want fd00:0:2:: elected from the RT4 that came before it", got)
+	}
+}
+
 // An RT4 that elects while es create gives the segment another
 // local_pe_src_addr must not write the old entry back: the create waits for
 // the election's write and its entry stays.

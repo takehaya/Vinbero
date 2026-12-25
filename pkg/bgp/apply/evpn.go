@@ -1611,15 +1611,19 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 // in esMembers but skipped by election at the time, since electDF gates on local
 // attachment -- is finally acted on. For an unattached ESI it elects nothing.
 //
-// The server calls it after every write of an ESI that succeeded, deletes
-// included (one that failed is followed up by WriteOperatorES), so esLocal
-// follows esi_map: a segment no longer attached has its members taken out
-// of esi_peer_map. When an RT4 was refused at a limit while the
+// WriteOperatorES does the same after every write of an ESI that
+// succeeded, deletes included, so esLocal follows esi_map: a segment no
+// longer attached has its members taken out of esi_peer_map. When an RT4 was refused at a limit while the
 // ESI was not attached, the first read that sees it attached asks for an EVPN
 // replay, which takes it in.
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
+	a.reelectDFLocked(esi)
+}
+
+// reelectDFLocked is ReelectDF. Caller holds esMu.
+func (a *Applier) reelectDFLocked(esi [bpf.ESILen]byte) {
 	// The operator wrote the segment: its DF holds again until another
 	// PE's RT4 is there to elect from.
 	delete(a.evpn.esElected, esi)
@@ -1679,10 +1683,11 @@ func (a *Applier) noteESElectionLocked(esi [bpf.ESILen]byte) {
 
 // WriteOperatorES runs write, the operator's es create or es delete of esi
 // (esi_map and the state file), outside the election lock (see
-// operatorWrite). The server follows a write that succeeded with
-// ReelectDF.
+// operatorWrite), and does what ReelectDF does after a write that
+// succeeded, before the operator's next write: an es df-set that came in
+// between would be elected over.
 func (a *Applier) WriteOperatorES(esi [bpf.ESILen]byte, write func() error) error {
-	return a.operatorWrite(esi, write, nil)
+	return a.operatorWrite(esi, write, func(bool) { a.reelectDFLocked(esi) })
 }
 
 // WriteOperatorDF runs write, the operator's change of esi's DF (es df-set,

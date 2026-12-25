@@ -40,8 +40,9 @@ type EthernetSegmentServer struct {
 	// segment (warnCircuitsLeft); nil checks nothing.
 	circuits esCircuitLister
 	// reElect re-runs BGP DF election for an ESI after each write of it that
-	// succeeded, deletes included. It is nil when the in-process BGP speaker
-	// is disabled. Without it, an RT4 that arrived before `es create` would
+	// succeeded, deletes included, when there is no operatorWrite (which
+	// does it itself; see writeSegment). It is nil when the in-process BGP
+	// speaker is disabled. Without it, an RT4 that arrived before `es create` would
 	// never elect a DF (the applier skipped it at receive time because the
 	// ESI was not yet locally attached), and the applier would not learn
 	// which segments are attached.
@@ -126,12 +127,32 @@ func (s *EthernetSegmentServer) SetOperatorDFWrite(f func(esi [bpf.ESILen]byte, 
 }
 
 // writeSegment runs write, a create or delete of esi, through
-// operatorWrite.
-func (s *EthernetSegmentServer) writeSegment(esi [bpf.ESILen]byte, write func() error) error {
-	if s.operatorWrite == nil {
-		return write()
+// operatorWrite, which runs DF election again once it succeeds, before the
+// operator's next write of a segment. Without one it runs reElect itself.
+//
+// Election runs again after a create so that an RT4 received before it
+// (recorded in the applier's membership but skipped then, as the segment
+// was not attached) elects a DF without waiting for the next BGP event. It
+// runs for a segment that is not attached and after a delete too: the
+// applier writes the RT4 members of attached segments only to
+// esi_peer_map, and takes out those of one no longer attached.
+// write reports whether it changed anything (a delete of no segment
+// does not).
+func (s *EthernetSegmentServer) writeSegment(esi [bpf.ESILen]byte, write func() (bool, error)) (bool, error) {
+	var changed bool
+	if s.operatorWrite != nil {
+		err := s.operatorWrite(esi, func() error {
+			var err error
+			changed, err = write()
+			return err
+		})
+		return changed, err
 	}
-	return s.operatorWrite(esi, write)
+	changed, err := write()
+	if err == nil && changed && s.reElect != nil {
+		s.reElect(esi)
+	}
+	return changed, err
 }
 
 // SetSegments hands the server the Ethernet Segment book that saves them.
@@ -293,7 +314,9 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if err := s.writeSegment(esi, func() error { return s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()) }); err != nil {
+	if _, err := s.writeSegment(esi, func() (bool, error) {
+		return true, s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd())
+	}); err != nil {
 		return nil, err
 	}
 	s.afterCreate(esi, cfg, e)
@@ -318,15 +341,6 @@ func (s *EthernetSegmentServer) asCreated(esi [bpf.ESILen]byte, e *v1.EthernetSe
 // afterCreate runs the hooks that follow a create that succeeded. Caller
 // holds opMu.
 func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiConfig, e *v1.EthernetSegment) {
-	// A local attach is what lets DF election write esi_map. Re-run it now
-	// so an RT4 received before this create (recorded in the applier's
-	// membership but skipped at the time) elects a DF without waiting for
-	// the next BGP event. It runs for a segment that is not attached too:
-	// the applier writes the RT4 members of attached segments only to
-	// esi_peer_map, and an upsert to local_attached=false takes them out.
-	if s.reElect != nil {
-		s.reElect(esi)
-	}
 	if !cfg.LocalAttached {
 		s.warnCircuitsLeft(esi, "created as not attached")
 	}
@@ -385,21 +399,12 @@ func (s *EthernetSegmentServer) EsDelete(
 func (s *EthernetSegmentServer) deleteOne(esi [bpf.ESILen]byte) (bool, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	var existed bool
-	err := s.writeSegment(esi, func() error {
-		var err error
-		existed, err = s.deleteEsi(esi)
-		return err
-	})
+	existed, err := s.writeSegment(esi, func() (bool, error) { return s.deleteEsi(esi) })
 	if err != nil {
 		return false, err
 	}
 	if !existed {
 		return false, nil
-	}
-	// The applier takes the segment's RT4 members out of esi_peer_map.
-	if s.reElect != nil {
-		s.reElect(esi)
 	}
 	if s.evpn != nil {
 		s.evpn.DisableES(esi)
