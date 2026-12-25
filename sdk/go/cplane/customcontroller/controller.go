@@ -308,7 +308,9 @@ func (c *Controller) reconcile() {
 			PrefixSIDSubSubTLVs: c.config.PrefixSIDSubSubTLVs,
 			LargeCommunities:    c.config.LargeCommunities,
 		}})
-		if err == nil {
+		// Accepted with the route waiting (its VRF unbound, say), it stands:
+		// the host advertises it once it can go out.
+		if cplane.Accepted(err) {
 			c.advertisePending = false
 		} else if errors.Is(err, cplane.ErrBeginRefused) {
 			c.advertisePending, c.advertiseUnavailable = false, true

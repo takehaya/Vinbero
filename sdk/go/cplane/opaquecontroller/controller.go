@@ -207,7 +207,9 @@ func (c *Controller) reconcileAdvertise() {
 			OpaqueNLRI:       nlri,
 		})
 	}
-	if err := c.client.ApplyAdvertise(routes); err != nil {
+	// Accepted with routes waiting, the declaration stands: the host
+	// advertises them once they can go out.
+	if err := c.client.ApplyAdvertise(routes); !cplane.Accepted(err) {
 		c.advOwed = !errors.Is(err, cplane.ErrBeginRefused)
 		c.failed(declAdvertise, "opaquecontroller advertise: "+err.Error())
 		return
