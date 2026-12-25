@@ -235,21 +235,124 @@ func TestHeldLinksFollowTheTablesAndLinks(t *testing.T) {
 	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: held})
 	held.Table, held.LinkIndex = 101, 11
 	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: held})
-	if len(w.heldDown[10]) != 1 || len(w.heldDown[11]) != 1 {
-		t.Fatalf("held links %v, want 10 in table 100 and 11 in table 101", w.heldDown)
+	if len(w.held.byLink[10]) != 1 || len(w.held.byLink[11]) != 1 {
+		t.Fatalf("held links %v, want 10 in table 100 and 11 in table 101", w.held.byLink)
 	}
 	w.UnregisterTable(100)
-	if _, ok := w.heldDown[10]; ok {
-		t.Errorf("unregistered table still noted: %v", w.heldDown)
+	if _, ok := w.held.byLink[10]; ok {
+		t.Errorf("unregistered table still noted: %v", w.held.byLink)
 	}
 	w.onLinkUpdate(linkDelEvent(11))
-	if len(w.heldDown) != 0 {
-		t.Errorf("deleted link still noted: %v", w.heldDown)
+	if len(w.held.byLink) != 0 {
+		t.Errorf("deleted link still noted: %v", w.held.byLink)
 	}
 	// Carrier on a link with nothing held asks for no listing.
 	w.takePending()
 	w.onLinkUpdate(carrierEvent(12, true))
 	if p := w.takePending(); p.up != nil || p.all || p.links != nil {
 		t.Errorf("carrier back on a link with nothing held asked for %+v", p)
+	}
+}
+
+// Carrier that comes back unnoticed is caught by the next listing of both
+// families that only removes (a dual-stack table with other prefixes): it
+// finds the noted route no longer marked and has the table read again with
+// its adds.
+func TestARemovalListingFindingAHeldRouteBackReadsItsTableWithAdds(t *testing.T) {
+	const oif = 10
+	table := &carrierTable{routes: []netlink.Route{
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), oif),
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), oif+1),
+		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "2001:db8:2::/64"), oif+1),
+	}}
+	table.mark(oif, unix.RTNH_F_LINKDOWN)
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay = 0
+	w.routeListFamily = table.list
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.resync(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.calls) != 2 || len(w.held.byLink[oif]) != 1 {
+		t.Fatalf("calls %v, held %v: want the prefixes of the other link advertised and the link noted", sink.calls, w.held.byLink)
+	}
+	sink.calls = nil
+	table.mark(oif, 0) // carrier back, its event missed
+	w.kickPruneAll()
+	if err := w.pruneGone(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.calls) != 0 {
+		t.Fatalf("a removal-only listing delivered %v", sink.calls)
+	}
+	if err := w.pruneGone(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sink.calls, []sinkCall{call("10.1.0.0/24", true)}) {
+		t.Fatalf("the read after it delivered %v", sink.calls)
+	}
+	if len(w.held.byLink) != 0 {
+		t.Errorf("link still noted after its table was read with adds: %v", w.held.byLink)
+	}
+}
+
+// A route found marked after carrier came back (a listing or an event that
+// read the flags before the kernel cleared them) is read again a settle
+// delay after carrier came back.
+func TestCarrierBackReadsAgainTheTablesNotedAfterIt(t *testing.T) {
+	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	w.settleDelay = 50 * time.Millisecond
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	w.onLinkUpdate(carrierEvent(10, true))
+	if p := w.takePending(); p.up != nil {
+		t.Fatalf("carrier back with nothing held asked for %+v", p)
+	}
+	stale := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
+	stale.Flags = unix.RTNH_F_LINKDOWN
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: stale})
+	eventually(t, "the second read", func() bool {
+		w.pendingMu.Lock()
+		defer w.pendingMu.Unlock()
+		_, ok := w.pendingUp[100]
+		return ok
+	})
+}
+
+// A read for carrier coming back reads only the tables with a route held
+// back through the link, not every table with a prefix of unknown links.
+func TestCarrierBackReadsOnlyTheTablesHeldThroughTheLink(t *testing.T) {
+	read := map[uint32]int{}
+	var mu sync.Mutex
+	sink := &fakeSink{}
+	w := NewRouteWatcher(sink, zap.NewNop())
+	w.settleDelay = 0
+	w.routeListFamily = func(_ int, table uint32) ([]netlink.Route, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		read[table]++
+		return nil, nil
+	}
+	for _, table := range []uint32{100, 101} {
+		if err := w.RegisterTable(table, []string{"static"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
+	held.Flags = unix.RTNH_F_LINKDOWN
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: held})
+	unknown := newRoute(101, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24")) // no oif
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: unknown})
+	w.takePending()
+	w.onLinkUpdate(carrierEvent(10, true))
+	if err := w.pruneGone(); err != nil {
+		t.Fatal(err)
+	}
+	if read[100] == 0 || read[101] != 0 {
+		t.Errorf("tables read %v, want only 100", read)
 	}
 }

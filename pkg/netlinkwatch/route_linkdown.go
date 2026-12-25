@@ -17,8 +17,12 @@ import (
 // not make its prefix advertised, as if the table did not hold it
 // (heldBack). A link event without carrier already has the tables with routes
 // through the link read again (onLinkUpdate); the held routes found there
-// are noted per link in heldDown, and carrier coming back on the link has
-// those tables read again with their adds (kickCarrierUp).
+// are noted per link and table in held, and carrier coming back on the link
+// has those tables read again with their adds (kickCarrierUp), at once and
+// a settle delay later, for a route found marked while carrier came back.
+// A listing that only removes and finds a noted route no longer marked has
+// its table read again with its adds, so carrier that came back unnoticed
+// is caught then as well.
 //
 // A link that comes back within a settle delay costs no update: a route
 // through a link that lost carrier less than w.settleDelay ago is not held
@@ -37,7 +41,8 @@ const nexthopDown = unix.RTNH_F_LINKDOWN | unix.RTNH_F_DEAD
 // or one that uses a nexthop object, whose route messages carry no next hop
 // while net.ipv4.nexthop_compat_mode is 0) is never down: the kernel
 // marks no local route, and deletes the nexthop objects of a link that
-// loses carrier with the routes that use them.
+// loses carrier with the routes that use them, or takes them out of their
+// groups, whose routes keep the other members.
 func downLinks(r *netlink.Route) []int {
 	if len(r.MultiPath) == 0 {
 		if r.Flags&nexthopDown == 0 {
@@ -83,49 +88,93 @@ func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int) {
 		return
 	}
 	for _, l := range links {
-		w.addHeldLocked(l, table)
+		w.held.add(l, table)
 	}
 }
 
 // noteListedHeld records the links of the routes a listing of table under r
 // held back (held). A listing of both families read every route of the
-// table, so it also forgets the links of table it found no held route
-// through. The walk covers only the links with a held route.
+// table: one that adds forgets the links of table it found no held route
+// through, and one that only removes has the table read again with its adds
+// instead, since carrier came back on such a link without the watcher
+// seeing it. The walk covers only the links noted for table.
 func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]struct{}) {
+	readAgain := false
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.regGen[table] != r.gen {
-		return
-	}
-	if r.family == unix.AF_UNSPEC {
-		for l, tables := range w.heldDown {
-			if _, ok := held[l]; ok {
-				continue
-			}
-			delete(tables, table)
-			if len(tables) == 0 {
-				delete(w.heldDown, l)
+	if w.regGen[table] == r.gen {
+		if r.family == unix.AF_UNSPEC {
+			for l := range w.held.byTable[table] {
+				if _, ok := held[l]; ok {
+					continue
+				}
+				if r.mode == syncRemove {
+					readAgain = true
+					continue
+				}
+				w.held.remove(l, table)
 			}
 		}
+		for l := range held {
+			w.held.add(l, table)
+		}
 	}
-	for l := range held {
-		w.addHeldLocked(l, table)
+	w.mu.Unlock()
+	if readAgain {
+		w.kickAddBack(map[uint32]struct{}{table: {}})
 	}
 }
 
-// addHeldLocked records a route of table held back through link. The
-// caller holds w.mu.
-func (w *RouteWatcher) addHeldLocked(link int, table uint32) {
+// heldIndex holds the watched tables with a route held back through each
+// link, and the links of each table, so that both a link event and a
+// listing of one table touch only their own entries. Guarded by w.mu.
+type heldIndex struct {
+	byLink  map[int]map[uint32]struct{}
+	byTable map[uint32]map[int]struct{}
+}
+
+// add records a route of table held back through link.
+func (h *heldIndex) add(link int, table uint32) {
 	if link <= 0 {
 		return
 	}
-	if w.heldDown == nil {
-		w.heldDown = make(map[int]map[uint32]struct{})
+	if h.byLink == nil {
+		h.byLink = make(map[int]map[uint32]struct{})
+		h.byTable = make(map[uint32]map[int]struct{})
 	}
-	if w.heldDown[link] == nil {
-		w.heldDown[link] = make(map[uint32]struct{})
+	if h.byLink[link] == nil {
+		h.byLink[link] = make(map[uint32]struct{})
 	}
-	w.heldDown[link][table] = struct{}{}
+	if h.byTable[table] == nil {
+		h.byTable[table] = make(map[int]struct{})
+	}
+	h.byLink[link][table] = struct{}{}
+	h.byTable[table][link] = struct{}{}
+}
+
+// remove forgets the routes of table held back through link.
+func (h *heldIndex) remove(link int, table uint32) {
+	delete(h.byLink[link], table)
+	if len(h.byLink[link]) == 0 {
+		delete(h.byLink, link)
+	}
+	delete(h.byTable[table], link)
+	if len(h.byTable[table]) == 0 {
+		delete(h.byTable, table)
+	}
+}
+
+// dropTable forgets table, which is no longer watched.
+func (h *heldIndex) dropTable(table uint32) {
+	for l := range h.byTable[table] {
+		h.remove(l, table)
+	}
+}
+
+// dropLink forgets link, which is deleted.
+func (h *heldIndex) dropLink(link int) {
+	for t := range h.byLink[link] {
+		h.remove(link, t)
+	}
 }
 
 // noteCarrierLost records when ifindex was first seen without carrier (or
@@ -149,15 +198,23 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 // kickCarrierUp has the tables with a route held back through ifindex read
 // again with their adds (syncAddMissing), when ifindex is up and has
 // carrier: the kernel cleared the flags of its next hops without an event.
-// A table keeps the link noted until a listing of it finds no held route
-// through it, so carrier that comes back while a listing reads the table
-// has it read again.
+// It does so again a settle delay later, for the tables noted meanwhile by a
+// listing or a route event that found the flags before they were cleared.
 func (w *RouteWatcher) kickCarrierUp(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
 	w.pendingMu.Unlock()
+	w.kickHeldThrough(ifindex)
+	if w.settleDelay > 0 {
+		time.AfterFunc(w.settleDelay, func() { w.kickHeldThrough(ifindex) })
+	}
+}
+
+// kickHeldThrough has the tables with a route held back through ifindex
+// read again with their adds.
+func (w *RouteWatcher) kickHeldThrough(ifindex int) {
 	w.mu.RLock()
-	tables := maps.Clone(w.heldDown[ifindex])
+	tables := maps.Clone(w.held.byLink[ifindex])
 	w.mu.RUnlock()
 	w.kickAddBack(tables)
 }
@@ -171,8 +228,8 @@ func (w *RouteWatcher) kickHeldAll() {
 	w.pendingMu.Unlock()
 	tables := map[uint32]struct{}{}
 	w.mu.RLock()
-	for _, ts := range w.heldDown {
-		maps.Copy(tables, ts)
+	for t := range w.held.byTable {
+		tables[t] = struct{}{}
 	}
 	w.mu.RUnlock()
 	w.kickAddBack(tables)
@@ -198,6 +255,6 @@ func (w *RouteWatcher) forgetLink(ifindex int) {
 	delete(w.carrierLost, ifindex)
 	w.pendingMu.Unlock()
 	w.mu.Lock()
-	delete(w.heldDown, ifindex)
+	w.held.dropLink(ifindex)
 	w.mu.Unlock()
 }

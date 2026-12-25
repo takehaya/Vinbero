@@ -111,9 +111,9 @@ type RouteWatcher struct {
 	// was first seen so; a route through it is held back only a settle delay
 	// later (heldBack). Guarded by pendingMu.
 	carrierLost map[int]time.Time
-	// heldDown holds, per link, the watched tables with a route held back
-	// through it (heldBack). Guarded by mu.
-	heldDown map[int]map[uint32]struct{}
+	// held holds, per link and per table, the watched tables with a route
+	// held back through a link (heldBack). Guarded by mu.
+	held heldIndex
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -264,12 +264,7 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 	delete(w.watched, table)
 	delete(w.added, table)
 	delete(w.regGen, table)
-	for l, tables := range w.heldDown {
-		delete(tables, table)
-		if len(tables) == 0 {
-			delete(w.heldDown, l)
-		}
-	}
+	w.held.dropTable(table)
 	w.mu.Unlock()
 }
 
@@ -825,7 +820,8 @@ type tableReg struct {
 }
 
 // listTables is resync (syncAddAll) and pruneGone. The tables of up are
-// read whole, with at least the adds of syncAddMissing.
+// read whole, with at least the adds of syncAddMissing; a prune asked for
+// only them (kickCarrierUp) reads no other table.
 func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, all bool, up map[uint32]struct{}) error {
 	w.mu.RLock()
 	tables := make(map[uint32]tableReg, len(w.watched))
@@ -833,6 +829,9 @@ func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, 
 		fam := unix.AF_UNSPEC
 		if _, back := up[t]; back {
 			tables[t] = tableReg{protos: p, gen: w.regGen[t], family: fam, mode: max(mode, syncAddMissing)}
+			continue
+		}
+		if mode == syncRemove && !all && len(deletedLinks) == 0 && len(up) > 0 {
 			continue
 		}
 		if mode == syncRemove {
