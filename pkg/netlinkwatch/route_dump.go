@@ -92,6 +92,15 @@ func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)
 	return err
 }
 
+// headerTable is the table the header of a route of table says: the table
+// itself below 256, RT_TABLE_COMPAT above, where RTA_TABLE holds it.
+func headerTable(table uint32) uint32 {
+	if table < 256 {
+		return table
+	}
+	return unix.RT_TABLE_COMPAT
+}
+
 // primeReceive sends one small request (the link with index 1, the
 // loopback device of every namespace) on the socket of sockets and receives
 // the answer, an error included. The kernel builds the first part of a dump
@@ -120,11 +129,14 @@ func primeReceive(sockets map[int]*nl.SocketHandle) {
 // length (the default route). An error is a message that is not a
 // well-formed route message.
 func parseDumpedRoute(m []byte, family int, table uint32) (netlink.Route, bool, error) {
-	// The header says the family and whether the route is cloned: such a
-	// route is skipped before its attributes are read.
+	// The header says the family, whether the route is cloned and, for a
+	// table below 256, the table (RT_TABLE_COMPAT for any other, as the
+	// kernel writes it): a route of none of the listing is skipped before
+	// its attributes are read.
 	if len(m) >= unix.SizeofRtMsg {
 		msg := nl.DeserializeRtMsg(m)
-		if family != unix.AF_UNSPEC && int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 {
+		if family != unix.AF_UNSPEC && int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 ||
+			uint32(msg.Table) != headerTable(table) {
 			return netlink.Route{}, false, nil
 		}
 	}

@@ -216,13 +216,16 @@ func decodeRouteAttr(r *netlink.Route, msg *nl.RtMsg, typ uint16, v []byte) erro
 }
 
 // decodeMultipath decodes the members of an RTA_MULTIPATH attribute. The
-// members, and their vias, share one array each, so a route takes the same
+// members share one array, and so do their vias, so a route takes the same
 // few allocations whatever its number of next hops.
 func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
-	count := countNexthops(v)
+	count, viaCount := countNexthops(v)
 	infos := make([]netlink.NexthopInfo, count)
 	hops := make([]*netlink.NexthopInfo, 0, count)
 	var vias []netlink.Via
+	if viaCount > 0 {
+		vias = make([]netlink.Via, 0, viaCount)
+	}
 	for len(v) > 0 {
 		if len(v) < unix.SizeofRtNexthop {
 			return nil, errors.New("RTA_MULTIPATH: short next hop")
@@ -240,11 +243,10 @@ func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
 			case unix.RTA_GATEWAY:
 				info.Gw = net.IP(a)
 			case unix.RTA_VIA:
-				if vias == nil {
-					vias = make([]netlink.Via, count)
-				}
-				info.Via = &vias[i]
-				return info.Via.Decode(a)
+				vias = append(vias, netlink.Via{}) // within the count: no move
+				via := &vias[len(vias)-1]
+				info.Via = via
+				return via.Decode(a)
 			}
 			return nil
 		})
@@ -257,19 +259,25 @@ func decodeMultipath(v []byte) ([]*netlink.NexthopInfo, error) {
 	return hops, nil
 }
 
-// countNexthops counts the members of an RTA_MULTIPATH attribute up to the
-// first one whose length does not fit, which decodeMultipath reports.
-func countNexthops(v []byte) int {
-	count := 0
+// countNexthops counts the members of an RTA_MULTIPATH attribute, and
+// those with a via, up to the first member whose length does not fit,
+// which decodeMultipath reports.
+func countNexthops(v []byte) (members, vias int) {
 	for len(v) >= unix.SizeofRtNexthop {
 		n := int(nl.DeserializeRtNexthop(v).RtNexthop.Len)
 		if n < unix.SizeofRtNexthop || n > len(v) {
 			break
 		}
-		count++
+		members++
+		_ = eachAttr(v[unix.SizeofRtNexthop:n], func(typ uint16, _ []byte) error {
+			if typ == unix.RTA_VIA {
+				vias++
+			}
+			return nil
+		})
 		v = v[min(rtaAlign(n), len(v)):]
 	}
-	return count
+	return members, vias
 }
 
 // rtaAlign rounds n up to the alignment of a route attribute, which is
