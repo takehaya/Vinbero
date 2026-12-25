@@ -157,7 +157,7 @@ static __always_inline int decap_fib_forward_v6_impl(
     __u32 fib_ifindex,
     bool neigh_only)
 {
-    struct bpf_fib_lookup p = {};
+    struct bpf_fib_lookup p = { .flowinfo = ipv6_flow_label(ip6h) };
     srv6_fib_v6_params_set(&p, &ip6h->saddr, &ip6h->daddr, srv6_fib_dev(fib_ifindex), 0);
     int ret = bpf_fib_lookup(ctx, &p, sizeof(p), srv6_fib_dev_flags(fib_ifindex, AF_INET6, p.ipv6_dst));
     if (!neigh_only && decap_fib_leaves(ctx, ret, fib_ifindex) && ipv6_spend_hop(ip6h) != 0)

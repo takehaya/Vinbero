@@ -39,6 +39,8 @@ The service programming return path carries a label for the same reason. On the 
 
 This is a change in on-the-wire behavior on upgrade. The outer flow label used to be always 0, but from this version on, L3 and GTP encapsulation and the End.AS and End.AD return paths carry a non-zero label. External checks or tests that assume the label bytes match exactly need to be updated.
 
+The data plane's own IPv6 FIB lookups for a packet it forwards pass the packet's flow label to `bpf_fib_lookup` as `flowinfo`, so the kernel's multipath hash spreads flows over a route with several next hops as it does for a packet it forwards itself. These are the transit lookups (End, End.X, End.T, uN, uA, uT), the outer lookup of an encapsulation (which uses the label written above, or the packet's own label for H.Insert; End.B6.Encaps writes label 0) and the lookup of a decapsulated IPv6 packet. Before, they passed 0, and every flow between one pair of PEs took the same next hop at a Vinbero transit node whatever its label. On upgrade, existing flows may move to another member of a multipath route once. The lookups of BUM copies keep `flowinfo` 0, because the control plane's uplink probe makes the same lookup and must pick the same uplink ([bum_mode.md](bum_mode.md)). The Traffic Class is not passed, as before: passing it would make these lookups match the `dscp` / `tos` selectors of the ip rules, as the kernel's own forwarding does, and change the table a DSCP rule sends a packet to. The VRF lookup of IRB routing also keeps `flowinfo` 0.
+
 ## Atomicity of updates
 
 No double buffering is used; a convention on the order of writes absorbs inconsistencies during an update.

@@ -46,4 +46,17 @@ static __always_inline int ipv6_spend_hop(struct ipv6hdr *ip6h)
     return 0;
 }
 
+// The 20-bit flow label of ip6h in network order, as bpf_fib_lookup's
+// flowinfo takes it. The kernel feeds it into the multipath hash of an IPv6
+// route with several next hops (rt6_multipath_hash), as it does for a packet
+// it forwards itself, so the flows of one source and destination pair can
+// take different paths. The Traffic Class is left out, as these lookups
+// always left it: passing it would make them match the ip rules' dscp / tos
+// selectors, which the kernel's own forwarding does, and change the table
+// a DSCP rule sends a packet to.
+static __always_inline __be32 ipv6_flow_label(const struct ipv6hdr *ip6h)
+{
+    return *(const __be32 *)ip6h & bpf_htonl(0x000FFFFF);
+}
+
 #endif // IP_HOP_H

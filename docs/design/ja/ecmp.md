@@ -39,6 +39,8 @@ service programming の復路も同じ理由で label を持ちます。End.AS �
 
 これはアップグレード時の wire 挙動の変更です。従来 outer flow label は常に 0 でしたが、この版から L3 と GTP の encap、および End.AS と End.AD の復路は非ゼロの label を持ちます。label のバイト一致を前提にした外部の検査やテストは更新が必要です。
 
+データプレーンが転送するパケットのために自分で引く IPv6 の FIB lookup は、パケットの flow label を `flowinfo` として `bpf_fib_lookup` に渡します。そのため kernel の multipath hash は、kernel 自身が転送するパケットと同じく、next hop を複数持つ経路でフローを分散させます。対象は、中継の lookup (End、End.X、End.T、uN、uA、uT)、encap の外側の lookup (上で書いた label、H.Insert ではパケット自身の label を使います。End.B6.Encaps は label 0 を書きます)、decap した IPv6 パケットの lookup です。以前は 0 を渡していたので、Vinbero の中継ノードでは、label によらず同じ PE の組の全フローが同じ next hop を通っていました。アップグレード時には、既存のフローが multipath 経路の別の member へ 1 回だけ移ることがあります。BUM の複製の lookup は `flowinfo` を 0 のままにします。control plane の uplink probe が同じ lookup をして同じ uplink を選ぶ必要があるためです ([bum_mode.md](bum_mode.md))。Traffic Class はこれまでどおり渡しません。渡すと、kernel 自身の転送と同じくこれらの lookup が ip rule の `dscp` / `tos` の条件と照合され、DSCP の rule がパケットを送る table が変わるためです。IRB の routing の VRF lookup も `flowinfo` を 0 のままにします。
+
 ## 更新の atomicity
 
 double buffer は使わず、書き込み順序の規約で更新中の不整合を吸収します。
