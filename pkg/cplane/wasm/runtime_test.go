@@ -624,19 +624,19 @@ func TestTimedOutCallLogsNoFailedFree(t *testing.T) {
 }
 
 // The reason a refused configuration carries is valid UTF-8 of at most
-// maxConfigureReasonBytes, whatever bytes the guest wrote.
+// MaxQuotedBytes, whatever bytes the guest wrote.
 func TestConfigureReasonIsBoundedValidUTF8(t *testing.T) {
 	for name, in := range map[string]struct {
 		s   string
 		cut bool
 	}{
 		"short":                {"unknown key", false},
-		"rune split at cut":    {strings.Repeat("a", maxConfigureReasonBytes-1) + "é", true},
-		"multibyte everywhere": {strings.Repeat("設定", 200)[:maxConfigureReasonBytes], true},
-		"invalid bytes grow":   {strings.Repeat("\xffa", maxConfigureReasonBytes/2), true},
+		"rune split at cut":    {strings.Repeat("a", MaxQuotedBytes-1) + "é", true},
+		"multibyte everywhere": {strings.Repeat("設定", 200)[:MaxQuotedBytes], true},
+		"invalid bytes grow":   {strings.Repeat("\xffa", MaxQuotedBytes/2), true},
 	} {
 		got := cutReason(in.s, in.cut)
-		if len(got) > maxConfigureReasonBytes || !utf8.ValidString(got) {
+		if len(got) > MaxQuotedBytes || !utf8.ValidString(got) {
 			t.Errorf("%s: %d bytes, valid=%t", name, len(got), utf8.ValidString(got))
 		}
 		if in.cut != strings.HasSuffix(got, "...") {

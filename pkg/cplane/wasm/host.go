@@ -134,7 +134,7 @@ func (i *Instance) noteConfigureReason(mod api.Module, level, ptr, length int32)
 	if !i.configuring {
 		return
 	}
-	n := min(int(length), maxConfigureReasonBytes)
+	n := min(int(length), MaxQuotedBytes)
 	raw, ok := mod.Memory().Read(uint32(ptr), uint32(n))
 	if !ok {
 		return
@@ -143,7 +143,7 @@ func (i *Instance) noteConfigureReason(mod api.Module, level, ptr, length int32)
 }
 
 // cutReason makes s valid UTF-8 without control characters, which become
-// spaces, and at most maxConfigureReasonBytes long, cut on a rune boundary
+// spaces, and at most MaxQuotedBytes long, cut on a rune boundary
 // and ending in "..." when anything was left out. The reason reaches the
 // operator's terminal in an RPC error, not only a log that escapes it.
 func cutReason(s string, cut bool) string {
@@ -153,10 +153,10 @@ func cutReason(s string, cut bool) string {
 		}
 		return r
 	}, strings.ToValidUTF8(s, "\uFFFD"))
-	if !cut && len(s) <= maxConfigureReasonBytes {
+	if !cut && len(s) <= MaxQuotedBytes {
 		return s
 	}
-	end := min(maxConfigureReasonBytes-len("..."), len(s))
+	end := min(MaxQuotedBytes-len("..."), len(s))
 	for end > 0 && end < len(s) && !utf8.RuneStart(s[end]) {
 		end--
 	}
@@ -169,10 +169,6 @@ const (
 	logLevelWarn  = 2
 	logLevelError = 3
 )
-
-// maxConfigureReasonBytes bounds the guest's line a refused configuration
-// is reported with: a reason is a sentence.
-const maxConfigureReasonBytes = 512
 
 // maxLogMessageBytes bounds one line a plugin writes. A log line is a
 // sentence; anything longer is a payload going somewhere it should not.
