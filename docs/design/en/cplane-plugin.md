@@ -749,8 +749,9 @@ number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a re
 `the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done
 cannot be published, so the host replays once more after the deletion. Unless a replay is already
-asked for, that replay waits as one after a replay that failed again, so a deletion that fails now
-and then does not cost a replay each time. While the deletion is not done and the wait is over, the
+asked for, that replay waits as one after a replay that failed again (from 1 second when the input
+was lost after the replay that brought it back), so a deletion that fails now and then does not cost
+a replay each time. While the deletion is not done and the wait is over, the
 input fault says that the host replays once the outputs are removed. A replay whose reading of the rib fails is retried on its own schedule (100 ms, doubling, at
 most 5 seconds) until a reading succeeds, without the wait of the fault. A plugin the host stopped
 (dead) is not replayed, and its input fault stays the cause it was stopped for.

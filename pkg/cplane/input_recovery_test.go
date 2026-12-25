@@ -422,6 +422,12 @@ func TestReplayBeganDuringACleanupAfterALossIsNotStrict(t *testing.T) {
 	if _, fault, _ := p.inputStateForStats(); strings.Contains(fault, "strict") {
 		t.Fatalf("fault %q calls a lost input a strict failure", fault)
 	}
+	p.mu.Lock()
+	p.recovery.at = time.Now().Add(-time.Second)
+	p.mu.Unlock()
+	if _, fault, _ := p.inputStateForStats(); !strings.Contains(fault, "replays the input once its outputs are removed") {
+		t.Fatalf("fault %q; want the replay said to wait for the removal", fault)
+	}
 	p.RetryPending()
 	p.mu.Lock()
 	p.recovery.at = time.Now()
@@ -461,8 +467,30 @@ func TestStrictFailureAfterARecoveryAndALossIsNamed(t *testing.T) {
 	p.takeRecovered()
 	p.noteInputLoss()
 	takeReplayThenFailCleanup(t, p, f)
+	p.mu.Lock()
+	failures := p.recovery.failures
+	p.mu.Unlock()
+	if failures != 1 {
+		t.Fatalf("the lost input continued the run: failure %d in a row, want 1", failures)
+	}
 	_ = p.failInput("input: max_paths exceeded")
 	if n, ok := p.takeStrictFailureNotice(); !ok || n.reason != "input: max_paths exceeded" {
 		t.Fatalf("notice %+v, %v; want the failure that came back named", n, ok)
+	}
+}
+
+// A removal owed to the end of a handover is not said to be done.
+func TestStrictInputFailureWarningNamesARemovalOwedToAHandover(t *testing.T) {
+	m, _, _, p, logs := recoveryManager(t, time.Hour, time.Hour)
+	forceGeneration(p.ops, genTakingOver)
+	t.Cleanup(func() { forceGeneration(p.ops, genHolds) })
+	if err := m.failInputStrictly(p, "input: max_paths exceeded"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, pending := p.ops.InputState(); !pending {
+		t.Fatal("the removal was not left to the handover")
+	}
+	if logs.FilterMessageSnippet("removing its outputs is not done").Len() != 1 || strictFailureWarnings(logs) != 0 {
+		t.Fatalf("warnings %v; want the removal said not done", logs.All())
 	}
 }

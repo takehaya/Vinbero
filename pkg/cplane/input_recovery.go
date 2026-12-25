@@ -19,9 +19,10 @@ import (
 // The replay waits inputRecoveryDelay after the first failure and twice as
 // long after each further one in a row, up to inputRecoveryMaxDelay. A
 // failure counts once per replay: the later batches of an input that
-// already failed fail again and change nothing. A run ends when the replay
-// that recovered the input is followed by inputRecoveryQuiet without a
-// strict failure. The log names the cause once per failure, not per replay
+// already failed fail again and change nothing. A replay that began while
+// the cleanup was owed cannot publish and counts as one that failed. A run
+// ends when the replay that recovered the input is followed by
+// inputRecoveryQuiet without a strict failure, or by a lost input. The log names the cause once per failure, not per replay
 // that fails again with the same cause; the plugin's input fault names it,
 // and when the next replay starts, until it does.
 //
@@ -51,7 +52,8 @@ type inputRecovery struct {
 	// unless a test shortens them.
 	delay, maxDelay time.Duration
 	// failures counts the strict failures in a row, at most one per
-	// replay.
+	// replay, and the replays that began while the cleanup was owed
+	// (replayCannotPublishLocked).
 	failures int
 	// failedSince: a strict failure since the last replay began, or the
 	// replay began while the cleanup was owed (replayCannotPublishLocked).
@@ -141,13 +143,14 @@ func (p *PluginOps) askRecoveryAfterStrictFailureLocked(reason string, now time.
 func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
 	r := &p.recovery
 	r.failedSince, r.uncaused = true, true
-	if !r.recoveredAt.IsZero() && now.Sub(r.recoveredAt) >= inputRecoveryQuiet {
+	if !r.recoveredAt.IsZero() {
+		// A replay recovered the input, which was lost since: a new
+		// run, whose wait owes nothing to the strict failures before.
 		r.failures = 0
 	}
-	if r.failures == 0 || !r.recoveredAt.IsZero() {
-		// A run that no strict failure began, or one whose input a
-		// replay recovered: the input was lost since. A strict failure
-		// in this replay is a cause to name.
+	if r.failures == 0 {
+		// A run that no strict failure began: a lost input. A strict
+		// failure in this replay is a cause to name.
 		r.logged = p.inputFault
 	}
 	r.recoveredAt = time.Time{}
