@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"github.com/gaissmai/bart"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
@@ -232,6 +233,9 @@ type MapOperations struct {
 	sidHolds    map[LpmKeyV6]time.Time
 	sidLogger   *zap.Logger
 	sidClock    func() time.Time
+	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
+	// nil until first needed. Guarded by sidLifecycle.
+	sidKeys *bart.Table[LpmKeyV6]
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
 	// install or an in-place change (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
@@ -2059,6 +2063,7 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		if existed, err = deleteMapKeyExisted(m.objs.SidFunctionMap, key); err != nil {
 			return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 		}
+		m.sidKeyDeleted(key)
 	}
 	if existed && holding {
 		m.sidLog().Info("SID shorter than the shortest held prefix deleted at once, not held",

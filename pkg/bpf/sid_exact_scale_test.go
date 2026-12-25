@@ -1,7 +1,9 @@
 package bpf
 
 import (
+	"errors"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -121,5 +123,95 @@ func TestSidHeldRemovalDoesNotWalkTheMap(t *testing.T) {
 	}
 	if took > 10*walk {
 		t.Errorf("%d held removals in a map of %d took %.1f walks", removals, count, float64(took)/float64(walk))
+	}
+}
+
+// The allocation check reads the keys that lie in the function range
+// from an index of the map's keys, and the held keys that cover it by a
+// lookup per prefix length. It used to walk the map, and every hold, once
+// per address an allocator handed out.
+func TestSidAddressUsableDoesNotWalkTheMap(t *testing.T) {
+	const n, checks = 4000, 200
+	m := sidScaleOps(t, n)
+	count, walk := sidWalk(t, m)
+	usable := func(fn string) error {
+		return m.SidAddressUsable(netip.MustParsePrefix(fn), OwnerRPC, idB)
+	}
+	if err := usable("fd00:9::/64"); !errors.Is(err, ErrSIDHeld) {
+		t.Fatalf("the range of %d stored SIDs: %v, want refused", n, err)
+	}
+	took := fastestOf3(func() {
+		for i := range checks {
+			if err := usable(fmt.Sprintf("fd00:9:0:%x::/64", 0x100+i)); err != nil {
+				t.Fatalf("a free range under %s: %v", sidScaleCovering, err)
+			}
+		}
+	})
+	t.Logf("%d checks %v, one walk of %d keys %v", checks, took, count, walk)
+	if took > 10*walk {
+		t.Errorf("%d checks in a map of %d took %.1f walks", checks, count, float64(took)/float64(walk))
+	}
+
+	few := holdOps(t, holdTime, 0)
+	many := holdOps(t, holdTime, 0)
+	for i := range 100_000 {
+		k := *mustKey(t, fmt.Sprintf("fd00:7:%x:%x::/64", i>>16, i&0xffff))
+		if i < 1000 {
+			few.sidHolds[k] = holdNow.Add(holdTime)
+		}
+		many.sidHolds[k] = holdNow.Add(holdTime)
+	}
+	// Enough checks that each run takes milliseconds, not microseconds.
+	const holdChecks = 2000
+	timeOf := func(m *MapOperations) time.Duration {
+		return fastestOf3(func() {
+			for i := range holdChecks {
+				if err := m.SidAddressUsable(netip.MustParsePrefix(fmt.Sprintf("fd00:8:0:%x::/64", i)), OwnerRPC, idB); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+	tFew, tMany := timeOf(few), timeOf(many)
+	t.Logf("%d checks beside 1000 holds %v, beside 100000 holds %v", holdChecks, tFew, tMany)
+	if tMany > 10*tFew {
+		t.Errorf("%d checks took %v beside 100000 holds, %v beside 1000", holdChecks, tMany, tFew)
+	}
+}
+
+// The index of the keys follows the writes made after it was built: an
+// install, a hold, the end of a hold and a removal without one.
+func TestSidAddressUsableFollowsWrites(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const fn, sid = "fd00:3:1:10::/64", "fd00:3:1:10::7/128"
+	usable := func() error { return m.SidAddressUsable(netip.MustParsePrefix(fn), OwnerRPC, idB) }
+	if err := usable(); err != nil {
+		t.Fatalf("an empty map refuses: %v", err)
+	}
+	mustCreateAs(t, m, sid, OwnerRPC, idA)
+	wantHeld(t, usable(), idA)
+	if err := m.DeleteSidFunction(sid, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	err := usable()
+	wantHeld(t, err, idA)
+	var held *SIDHeldError
+	if errors.As(err, &held) && held.Until.IsZero() {
+		t.Errorf("a held key is refused as live: %v", err)
+	}
+	if err := m.ReleaseSidHold(sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := usable(); err != nil {
+		t.Fatalf("after the hold ended: %v", err)
+	}
+	m.sidHoldTime = 0
+	mustCreateAs(t, m, sid, OwnerRPC, idA)
+	wantHeld(t, usable(), idA)
+	if err := m.DeleteSidFunction(sid, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := usable(); err != nil {
+		t.Fatalf("after a removal without a hold: %v", err)
 	}
 }
