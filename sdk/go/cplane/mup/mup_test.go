@@ -75,6 +75,14 @@ func TestSelectorsAndGTP4Builders(t *testing.T) {
 	if err != nil || out.Entry.Segments[0] != "fd00:a:0:1ac:1000:126:0:100" {
 		t.Fatalf("RQI %v %v", out, err)
 	}
+	// The downlink is in the global VRF unless the context names another.
+	if out.Entry.VRF != "" {
+		t.Fatalf("downlink VRF %q without one in the context", out.Entry.VRF)
+	}
+	ctx.VRF = "vrf-mobile"
+	if out, err = BuildDownlink(pair, ctx); err != nil || out.Entry.VRF != "vrf-mobile" {
+		t.Fatalf("downlink VRF %+v %v, want vrf-mobile", out, err)
+	}
 	ext := bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{bgp.NewMUPExtended(bgp.EC_SUBTYPE_MUP_DIRECT_SEG, 0, 0)})
 	st2 := ST2Selector().Project(entry(bgp.NewMUPType2SessionTransformedRoute(rd(), 56, addr("192.0.2.9"), teid(0xabcdef12)), ext))
 	dsd := DSDSelector().Project(entry(bgp.NewMUPDirectSegmentDiscoveryRoute(rd(), addr("192.0.2.10")), ext, sidAttribute(bgp.END_DT4)))
