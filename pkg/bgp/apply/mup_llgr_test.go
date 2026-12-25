@@ -4,8 +4,11 @@ import (
 	"net/netip"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // stale is ev as the path that peer goes on announcing under LLGR.
@@ -131,5 +134,50 @@ func TestApplyMUP_T1ST_GTP4AnchorStaleLastAmongEqualPrefixes(t *testing.T) {
 	a.Apply(mupAnchorT2ST(rd, "172.16.0.1", 0x100, 32))
 	if got, want := fh.v4created[ue].SrcAddr, netip.MustParseAddr("ac10:1::").As16(); got != want {
 		t.Fatalf("src = %v, want 172.16.0.1 again once it is fresh", netip.AddrFrom16(got))
+	}
+}
+
+// A binding change that leaves a T2ST only its LLGR_STALE path ranks it
+// below a fresh T2ST of the same TEID prefix length as the GTP4 anchor.
+func TestApplyMUP_T1ST_GTP4AnchorAfterABindingChangeLeavesOnlyAStalePath(t *testing.T) {
+	const (
+		rd = "65000:100"
+		ue = "10.1.0.1/32"
+	)
+	pfx, err := vrfbgp.ParseMUPGTP4SourcePrefix("::/0", rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := func(vm *vrfbgp.Manager, rts ...string) {
+		pol := vrfbgp.FamilyPolicy{}
+		for _, rt := range rts {
+			pol.RouteTargets = append(pol.RouteTargets, vrfbgp.RouteTarget{RT: rt, Direction: vrfbgp.DirectionImport})
+		}
+		if err := vm.Bind(vrfbgp.Binding{VRFName: "vrf-a", RD: rd, MupGTP4SourcePrefix: pfx,
+			Families: map[bgp.Family]vrfbgp.FamilyPolicy{bgp.FamilyMUPIPv4: pol}}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+	}
+	vm := vrfbgp.NewManager()
+	bind(vm, "100:1", "100:2")
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	withRT := func(ev bgp.RouteEvent, rt string) bgp.RouteEvent {
+		ev.MUP.RTs = []string{rt}
+		return ev
+	}
+	a.Apply(withRT(mupAnchorT1ST(rd, ue, "172.16.1.1", 0x100), "100:2"))
+	a.Apply(fromPath(withRT(mupAnchorT2ST(rd, "172.16.0.1", 0x100, 32), "100:1"), mupRR1, false, false))
+	a.Apply(fromPath(withRT(mupAnchorT2ST(rd, "172.16.0.1", 0x100, 32), "100:2"), mupRR2, true, false))
+	a.Apply(withRT(mupAnchorT2ST(rd, "172.16.0.2", 0x100, 32), "100:2"))
+	id, _ := vm.VRF().IDForName("vrf-a")
+	src := func() netip.Addr { return netip.AddrFrom16(fh.v4created[fakeHeadendKey(id, ue)].SrcAddr) }
+	if got := src(); got != netip.MustParseAddr("ac10:1::") {
+		t.Fatalf("src = %v, want 172.16.0.1 embedded while its fresh path is there", got)
+	}
+	bind(vm, "100:2")
+	a.ReconcileMUPUplinkInstances()
+	if got := src(); got != netip.MustParseAddr("ac10:2::") {
+		t.Fatalf("src = %v, want the fresh 172.16.0.2 once 172.16.0.1 has only its stale path", got)
 	}
 }

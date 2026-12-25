@@ -1493,6 +1493,10 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 		}
 		return a.mupFailed()
 	}
+	// Every change of the session's route is followed by this evaluation:
+	// one that turned it LLGR_STALE or fresh (a binding change that drops
+	// only its fresh paths) moves it among the anchors.
+	a.reconcileMUPT1STGroupsOf(a.refileMUPT2STAnchor(key, st))
 	r := &st.route
 	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated in applyMUPT2ST
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
