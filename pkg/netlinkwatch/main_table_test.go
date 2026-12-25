@@ -418,6 +418,24 @@ func TestMainTableFailedFill(t *testing.T) {
 	}
 }
 
+// A next hop waits for its family's copy until a listing fills it; one
+// Resolve does not look up never does.
+func TestMainTableWaits(t *testing.T) {
+	table := NewMainTable()
+	v4, v6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")
+	if !table.Waits(v4) || !table.Waits(v6) || table.Waits(netip.MustParseAddr("fe80::1")) || table.Waits(netip.Addr{}) {
+		t.Fatal("an empty table: Waits is not true for the next hops it looks up only")
+	}
+	table.beginListing(0)
+	table.endListing(0, nil, true)
+	if table.Waits(v4) || !table.Waits(v6) {
+		t.Error("after the IPv4 copy is filled, an IPv4 next hop still waits, or an IPv6 one does not")
+	}
+	if (*MainTable)(nil).Waits(v4) {
+		t.Error("a nil table waits")
+	}
+}
+
 // rtAttr is a route attribute as the kernel sends it.
 func rtAttr(typ int, v []byte) []byte { return nl.NewRtAttr(typ, v).Serialize() }
 

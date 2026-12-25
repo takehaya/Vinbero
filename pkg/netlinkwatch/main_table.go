@@ -184,6 +184,19 @@ func (t *MainTable) Resolve(addr netip.Addr) []fib.NextHop {
 	return best.via(addr)
 }
 
+// Waits reports whether addr is a next hop that Resolve looks up but does
+// not yet, as the copy of its family is not filled: a gateway the kernel
+// refuses meanwhile may resolve once it is, and the listing that fills it
+// reports the family in Changed.
+func (t *MainTable) Waits(addr netip.Addr) bool {
+	if t == nil || !resolvable(addr) {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return !t.fams[familyIndex(addr)].filled
+}
+
 // used is the route of rs the kernel uses: the first whose next hops are not
 // all dead.
 func used(rs []mainRoute) *mainRoute {
