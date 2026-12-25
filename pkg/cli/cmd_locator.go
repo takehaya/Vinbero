@@ -61,8 +61,8 @@ func locatorCommand() *cli.Command {
 					&cli.UintFlag{Name: "function-len", Required: true, Usage: "Function length in bits"},
 					&cli.UintFlag{Name: "argument-len", Value: 0, Usage: "Argument length in bits"},
 					&cli.StringFlag{Name: "behavior", Value: "classic", Usage: "SID layout: classic | usid | replace_csid"},
-					&cli.UintFlag{Name: "function-auto-start", Usage: "Auto-allocator lower bound (default 0x10 when --function-auto-end is given; with neither given, the daemon's default: 0xE000..0xFDFF for a 16-bit usid locator, 0xE0000000..0xFDFFFFFF for 32 bits, 0x10..0xFFFE otherwise, ending below the largest value of a function narrower than 16 bits)"},
-					&cli.UintFlag{Name: "function-auto-end", Usage: "Auto-allocator upper bound (default 0xFFFE when --function-auto-start is given; see --function-auto-start)"},
+					&cli.UintFlag{Name: "function-auto-start", Usage: "Auto-allocator lower bound. Give it together with --function-auto-end: with only --function-auto-end, it is 0x10, below the default band of a usid locator. With neither, the daemon's default: 0xE000..0xFDFF for a 16-bit usid locator, 0xE0000000..0xFDFFFFFF for 32 bits, 0x10..0xFFFE otherwise, ending below the largest value of a function narrower than 16 bits"},
+					&cli.UintFlag{Name: "function-auto-end", Usage: "Auto-allocator upper bound. Give it together with --function-auto-start: with only --function-auto-start, it is 0xFFFE; see --function-auto-start"},
 				},
 				Action: func(c *cli.Context) error {
 					behavior, err := resolveLocatorBehavior(c.String("behavior"))

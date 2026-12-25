@@ -399,7 +399,7 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip
 	if e.loc.FunctionAutoStart == 0 && e.loc.FunctionAutoEnd == 0 {
 		// 0 and 0 mean no automatic allocation. The allocator would still
 		// hand out function 0 of a locator that does not reserve it.
-		return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no automatic range (function_auto_start and function_auto_end are 0); name the function, or set function_auto_start / function_auto_end",
+		return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no automatic range (function_auto_start and function_auto_end are 0); name the function, or set both function_auto_start and function_auto_end (a bound left out reads as 16 or 65534)",
 			ErrPoolExhausted, locatorName)
 	}
 	var skipped []uint32
@@ -411,7 +411,7 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip
 	for {
 		fn, err := e.alloc.Allocate(nil)
 		if errors.Is(err, ErrPoolExhausted) {
-			return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no free function in its automatic range %#x-%#x; widen function_auto_start / function_auto_end (bgp.locators[] in the config, or the locator's create request)",
+			return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no free function in its automatic range %#x-%#x; widen it by setting both function_auto_start and function_auto_end (a bound left out reads as 16 or 65534) in bgp.locators[], or both --function-auto-start and --function-auto-end of vinbero locator create",
 				err, locatorName, e.loc.FunctionAutoStart, e.loc.FunctionAutoEnd)
 		}
 		if err != nil {

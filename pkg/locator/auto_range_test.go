@@ -250,7 +250,10 @@ func TestManager_WarnsGIBFunctionOfRestoredReservation(t *testing.T) {
 	}
 }
 
-// An exhausted automatic range names the settings that widen it.
+// An exhausted automatic range names the settings that widen it, and that
+// both bounds have to be written: a bound left out reads as 16 or 65534, so
+// writing only function_auto_end of a uSID locator would move its start back
+// to 16, among the node C-SIDs.
 func TestManager_ExhaustedRangeNamesTheSetting(t *testing.T) {
 	m := NewManager()
 	u := usidLocator("U", "fc00:0:b002::/48", 0xe000, 0xe001)
@@ -266,7 +269,8 @@ func TestManager_ExhaustedRangeNamesTheSetting(t *testing.T) {
 	if !errors.Is(err, ErrPoolExhausted) {
 		t.Fatalf("third allocation: %v, want ErrPoolExhausted", err)
 	}
-	for _, want := range []string{`"U"`, "0xe000-0xe001", "function_auto_start", "function_auto_end"} {
+	for _, want := range []string{`"U"`, "0xe000-0xe001", "both function_auto_start and function_auto_end",
+		"left out reads as 16 or 65534", "--function-auto-start and --function-auto-end"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not name %s", err, want)
 		}
@@ -282,8 +286,12 @@ func TestManager_ZeroRangeHandsOutNothing(t *testing.T) {
 	if err := m.Add(&c); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	if sid, _, err := m.AllocateSID("C", nil); !errors.Is(err, ErrPoolExhausted) {
+	sid, _, err := m.AllocateSID("C", nil)
+	if !errors.Is(err, ErrPoolExhausted) {
 		t.Fatalf("automatic allocation from a 0-0 locator: %s, %v; want ErrPoolExhausted", sid, err)
+	}
+	if !strings.Contains(err.Error(), "both function_auto_start and function_auto_end") {
+		t.Errorf("error %q does not ask for both bounds", err)
 	}
 	fn := uint32(0)
 	if sid, _, err := m.AllocateSID("C", &fn); err != nil || sid != netip.MustParseAddr("fd00:3::") {
