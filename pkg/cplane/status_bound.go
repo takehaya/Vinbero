@@ -76,7 +76,8 @@ func resultIncomplete(value []byte) bool {
 			if m < 0 {
 				return false
 			}
-			incomplete = v == uint64(v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE)
+			// The decoder keeps the low 32 bits of an enum.
+			incomplete = int32(v) == int32(v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE)
 		}
 		m := protowire.ConsumeFieldValue(num, typ, inner)
 		if m < 0 {
