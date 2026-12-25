@@ -158,8 +158,12 @@ func TestOverflowReplayPreservesOtherPluginProgress(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
+			// The hold keeps one event per path, so fill it with distinct
+			// paths of the session.
 			for i := 0; i < deliveryQueueDepth; i++ {
-				if !src.emit(a.Name, session) {
+				held := session
+				held.Source.PathID = uint32(i + 1)
+				if !src.emit(a.Name, held) {
 					t.Fatal("A subscription disappeared")
 				}
 			}

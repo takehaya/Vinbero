@@ -1730,6 +1730,9 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		p.worker.contextBytes = proto.Size(contexts)
 		p.worker.afterBatch = ops.sweepDelivered
 		p.worker.onDrop = func(batch *v1.PluginEventBatch) { m.dropInput(p, batch) }
+		p.worker.onSuperseded = func(batch *v1.PluginEventBatch) {
+			sources.superseded(batch.Events[0].GetSequence())
+		}
 		p.worker.onUnhandled = func() { m.replacedUnhandled(p) }
 		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
 		sources.wake = p.input.sweeper.wake
@@ -2201,6 +2204,7 @@ func (m *Manager) snapshot(p *plugin) {
 	// both the EOR and all held live events, so an incomplete drain cannot
 	// prune inherited state through an earlier EOR completion.
 	replayOK := false
+	readOK := false
 	defer func() {
 		p.worker.endSnapshot()
 		p.worker.submitBarrier(func() {
@@ -2208,8 +2212,20 @@ func (m *Manager) snapshot(p *plugin) {
 				m.publish(p, inst)
 			}
 		})
+		// A replay whose hold overflowed is not published and owes the
+		// next one, which would otherwise start at once under the same
+		// churn and end the same way, rebuilding the plugin's view
+		// back to back: the next one waits, longer each time.
+		overflowed := p.worker.takeHoldOverflow()
 		m.mu.Lock()
 		p.snapshotting = false
+		if readOK {
+			if overflowed {
+				p.backOffSnapshotLocked()
+			} else {
+				p.snapshotBackoff = 0
+			}
+		}
 		m.mu.Unlock()
 		// A drop while this one was running left the view incomplete
 		// again. Repay it now rather than waiting for an event that may
@@ -2239,12 +2255,7 @@ func (m *Manager) snapshot(p *plugin) {
 		// opportunity rather than leaving the plugin to prune what it
 		// could not see.
 		m.mu.Lock()
-		if p.snapshotBackoff == 0 {
-			p.snapshotBackoff = snapshotRetryMin
-		} else {
-			p.snapshotBackoff = min(p.snapshotBackoff*2, snapshotRetryMax)
-		}
-		p.snapshotRetryAt = time.Now().Add(p.snapshotBackoff)
+		p.backOffSnapshotLocked()
 		m.mu.Unlock()
 		p.worker.owe()
 		m.logger.Warn("replaying the rib to a plugin failed",
@@ -2253,14 +2264,25 @@ func (m *Manager) snapshot(p *plugin) {
 	}
 	m.mu.Lock()
 	p.snapshotRetryAt = time.Time{}
-	p.snapshotBackoff = 0
 	m.mu.Unlock()
+	readOK = true
 	p.worker.submitCompletion(m.endOfReplayBatch(ReplaySourceBGP), func() {
 		replayOK = true
 	})
 	p.counters.addSnapshot()
 	m.logger.Info("replayed the rib to a plugin",
 		zap.String("plugin", p.name), zap.Int("routes", count))
+}
+
+// backOffSnapshotLocked makes the next replay wait, twice as long as the
+// last wait up to snapshotRetryMax. The caller holds m.mu.
+func (p *plugin) backOffSnapshotLocked() {
+	if p.snapshotBackoff == 0 {
+		p.snapshotBackoff = snapshotRetryMin
+	} else {
+		p.snapshotBackoff = min(p.snapshotBackoff*2, snapshotRetryMax)
+	}
+	p.snapshotRetryAt = time.Now().Add(p.snapshotBackoff)
 }
 
 // publish is called on the worker after its replay barrier. An end marker

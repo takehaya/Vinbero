@@ -617,11 +617,13 @@ func TestHoldDropIsTheLiveDrop(t *testing.T) {
 			for len(p.worker.pending) < deliveryQueueDepth {
 				p.worker.pending = append(p.worker.pending, delivery{batch: &v1.PluginEventBatch{}, live: true})
 			}
+			p.worker.heldCount = deliveryQueueDepth
 			p.worker.mu.Unlock()
 			t.Cleanup(func() {
 				p.worker.mu.Lock()
 				p.worker.holding = false
 				p.worker.pending = nil
+				p.worker.heldCount = 0
 				p.worker.mu.Unlock()
 			})
 			src.emit("custom-behavior", changed)

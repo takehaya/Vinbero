@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
 // deliveryQueueDepth is how many event batches may wait for one plugin.
@@ -43,6 +44,9 @@ type delivery struct {
 	// preparation or the guest, or left behind by a stopped worker.
 	lost func()
 	live bool
+	// superseded marks a held live route a newer event of its path replaced
+	// in the hold. It is never sent.
+	superseded bool
 	// claimed is marked once the worker dequeues the delivery or abandon()
 	// drains it from the queue, so sentToQueue only reports deliveries that
 	// landed in the queue after abandon() already ran.
@@ -113,6 +117,15 @@ type worker struct {
 	// is the order the plugin is entitled to assume.
 	holding bool
 	pending []delivery
+	// heldPaths indexes, while holding, the newest held live route of each
+	// path in pending, and heldCount counts the held deliveries no newer one
+	// superseded: a path that changes while the replay runs holds one place,
+	// its newest event, not one per change (holdLocked).
+	heldPaths map[sdk.BGPPathKey]int
+	heldCount int
+	// holdOverflowed is set when the hold dropped a live route since the
+	// replay began; the replay that ends so waits before the next one.
+	holdOverflowed bool
 	// leftover is the coalescer's lookahead the worker held when it
 	// stopped. abandoned is set once abandon took what the stopped worker
 	// accepted and will never deliver: a delivery that reaches the queue
@@ -143,6 +156,10 @@ type worker struct {
 	// beforeBlockingSend, when set, runs in enqueueBlocking after its stop
 	// check. Tests only.
 	beforeBlockingSend func()
+	// onSuperseded is told of a held live route that a newer event of the
+	// same path replaced in the hold. It is not a drop: the plugin is
+	// handed the newer state of the path.
+	onSuperseded func(*v1.PluginEventBatch)
 	// halted reports that the plugin was stopped for good (the restart
 	// limit, a death while taking over): the batches still queued are not
 	// handed to its instance, whose memory a trap left undefined, and are
@@ -212,9 +229,12 @@ func (w *worker) submitDelivery(next delivery) bool {
 	if w.holding {
 		// A snapshot is in flight. Hold this until it finishes rather
 		// than letting it be overtaken by an older copy of the same NLRI.
-		if len(w.pending) < deliveryQueueDepth {
-			w.pending = append(w.pending, next)
+		held, replaced := w.holdLocked(next)
+		if held {
 			w.mu.Unlock()
+			if replaced != nil && w.onSuperseded != nil {
+				w.onSuperseded(replaced)
+			}
 			return true
 		}
 		// Too far behind to hold any more. Drop, and owe another
@@ -222,6 +242,9 @@ func (w *worker) submitDelivery(next delivery) bool {
 		w.dropped++
 		w.processed++
 		w.oweRouteLocked(next)
+		if next.live {
+			w.holdOverflowed = true
+		}
 		w.mu.Unlock()
 		return false
 	}
@@ -245,6 +268,108 @@ func (w *worker) submitDelivery(next delivery) bool {
 		}
 		return false
 	}
+}
+
+// holdLocked adds next to the hold. A live route of a path the hold already
+// has a route of replaces it, in the place of the newer one: the plugin is
+// handed each path's newest state after the replay, in the order the newest
+// events arrived, and a path changing quickly during a long replay does not
+// fill the hold. It reports whether next is held, and the batch it replaced
+// if any. The caller holds w.mu.
+func (w *worker) holdLocked(next delivery) (held bool, replaced *v1.PluginEventBatch) {
+	key, keyed := heldPathKey(next)
+	if keyed {
+		if i, ok := w.heldPaths[key]; ok && eventSeq(next) > eventSeq(w.pending[i]) {
+			replaced = w.pending[i].batch
+			w.pending[i] = delivery{superseded: true}
+			// The replaced one will never be delivered.
+			w.processed++
+			w.heldPaths[key] = len(w.pending)
+			w.pending = append(w.pending, next)
+			w.compactHoldLocked()
+			return true, replaced
+		}
+	}
+	if w.heldCount >= deliveryQueueDepth {
+		return false, nil
+	}
+	if keyed {
+		if w.heldPaths == nil {
+			w.heldPaths = make(map[sdk.BGPPathKey]int)
+		}
+		if i, ok := w.heldPaths[key]; !ok || eventSeq(next) > eventSeq(w.pending[i]) {
+			w.heldPaths[key] = len(w.pending)
+		}
+	}
+	w.pending = append(w.pending, next)
+	w.heldCount++
+	w.compactHoldLocked()
+	return true, nil
+}
+
+// compactHoldLocked drops the superseded places once they are as many as
+// the held ones, so the hold's slice stays within twice its bound. The
+// caller holds w.mu.
+func (w *worker) compactHoldLocked() {
+	if len(w.pending) < 2*deliveryQueueDepth {
+		return
+	}
+	n := len(w.pending)
+	kept := w.pending[:0]
+	for _, d := range w.pending {
+		if !d.superseded {
+			kept = append(kept, d)
+		}
+	}
+	clear(w.pending[len(kept):n])
+	w.pending = kept
+	clear(w.heldPaths)
+	for i, d := range w.pending {
+		if key, ok := heldPathKey(d); ok {
+			if j, seen := w.heldPaths[key]; !seen || eventSeq(d) > eventSeq(w.pending[j]) {
+				w.heldPaths[key] = i
+			}
+		}
+	}
+}
+
+// takeHoldLocked empties the hold and returns what it held, without the
+// superseded places. The caller holds w.mu.
+func (w *worker) takeHoldLocked() []delivery {
+	held := make([]delivery, 0, w.heldCount)
+	for _, d := range w.pending {
+		if !d.superseded {
+			held = append(held, d)
+		}
+	}
+	w.pending, w.heldPaths, w.heldCount = nil, nil, 0
+	return held
+}
+
+// heldPathKey is the path a held live route is of, if it names one.
+func heldPathKey(d delivery) (sdk.BGPPathKey, bool) {
+	if d.superseded || !liveRoute(d) {
+		return sdk.BGPPathKey{}, false
+	}
+	return inputSDKRoute(d.batch.Events[0].GetRoute()).BGPKey()
+}
+
+// eventSeq is the sequence of a held live route's event.
+func eventSeq(d delivery) uint64 {
+	if d.batch == nil || len(d.batch.Events) == 0 {
+		return 0
+	}
+	return d.batch.Events[0].GetSequence()
+}
+
+// takeHoldOverflow reports, and clears, whether the hold dropped a live
+// route since the replay began.
+func (w *worker) takeHoldOverflow() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	overflowed := w.holdOverflowed
+	w.holdOverflowed = false
+	return overflowed
 }
 
 // run consumes the queue, and fires the periodic callback, until stopped.
@@ -537,8 +662,8 @@ func (w *worker) abandon() (any bool) {
 		return false
 	}
 	w.abandoned = true
-	left := append(w.leftover, w.pending...)
-	w.leftover, w.pending = nil, nil
+	left := append(w.leftover, w.takeHoldLocked()...)
+	w.leftover = nil
 	for done := false; !done; {
 		select {
 		case d := <-w.queue:
@@ -625,6 +750,7 @@ func (w *worker) beginSnapshot() uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.holding = true
+	w.holdOverflowed = false
 	w.snapshotEpoch++
 	return w.snapshotEpoch
 }
@@ -648,13 +774,12 @@ func (w *worker) endSnapshot() {
 	// the RPC, which would never return.
 	for round := 0; round < maxDrainRounds; round++ {
 		w.mu.Lock()
-		if len(w.pending) == 0 {
+		held := w.takeHoldLocked()
+		if len(held) == 0 {
 			w.holding = false
 			w.mu.Unlock()
 			return
 		}
-		held := w.pending
-		w.pending = nil
 		w.mu.Unlock()
 
 		for _, next := range held {
@@ -678,7 +803,7 @@ func (w *worker) endSnapshot() {
 	// same snapshot.
 	w.mu.Lock()
 	var lost, unrun []delivery
-	for _, next := range w.pending {
+	for _, next := range w.takeHoldLocked() {
 		select {
 		case w.queue <- next:
 			if w.abandoned {
@@ -689,10 +814,12 @@ func (w *worker) endSnapshot() {
 			w.dropped++
 			w.processed++
 			w.oweRouteLocked(next)
+			if next.live {
+				w.holdOverflowed = true
+			}
 			lost = append(lost, next)
 		}
 	}
-	w.pending = nil
 	w.holding = false
 	w.mu.Unlock()
 	for _, next := range lost {
