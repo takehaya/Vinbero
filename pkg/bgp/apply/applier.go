@@ -883,15 +883,27 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 		u.setPath(prefix, src, nextHop, llgrStale)
 	}
 	if err := a.writeUnicastLocked(prefix); err != nil {
-		msg := "install unicast route"
-		if len(u.paths[prefix]) == 0 {
-			msg = "withdraw unicast route"
-		}
-		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
+		a.logUnicastWriteError(prefix, err)
 		return
 	}
 	if r, ok := u.installed[prefix]; ok {
 		a.logger.Info("unicast route installed", r.logFields(prefix)...)
+	}
+}
+
+// logUnicastWriteError logs the failed write of prefix's route with its
+// prefix, unless the install awaits the copy of the main table, which the
+// write after the copy is filled reports if it is refused again, or was
+// logged already. Callers hold a.unicast.mu.
+func (a *Applier) logUnicastWriteError(prefix netip.Prefix, err error) {
+	switch {
+	case errors.Is(err, errAwaitingCopy):
+		a.logger.Debug("unicast route waits for the routes its next hops are resolved over", zap.String("prefix", prefix.String()), zap.Error(err))
+	case errors.Is(err, errReported):
+	case len(a.unicast.paths[prefix]) == 0:
+		a.logger.Error("withdraw unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
+	default:
+		a.logger.Error("install unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
 	}
 }
 

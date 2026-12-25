@@ -2,14 +2,18 @@ package netlinkwatch
 
 import (
 	"context"
+	"maps"
 	"net"
 	"net/netip"
+	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
@@ -121,11 +125,11 @@ func TestMainTableResolve(t *testing.T) {
 		added("fd00:dead::/48", func(m *mainMsg) { m.typ = unix.RTN_BLACKHOLE }),
 		added("fd00:e::/48", via("fe80::1", 2), func(m *mainMsg) { m.encap = true }),
 		added("fd00:f::/48", via("fd00:9::1", 2), func(m *mainMsg) { m.hops[0].opaque = true }),
-		added("fd00:c::/48", via("fe80::1", 2), func(m *mainMsg) { m.nhid = true }),
+		added("fd00:c::/48", via("fe80::1", 2), func(m *mainMsg) { m.nhid = 7 }),
 		added("fe80::/64", via("fd00:ff::9", 2)), // a link-local network is left out
 		added("fd00:2::/64", via("fe80::1", 2)),
 		added("fd00:2::/64", dev(3)), // not a sibling: a route of its own of the same metric
-		added("fd00:b::/48", func(m *mainMsg) { m.nhid = true }),
+		added("fd00:b::/48", func(m *mainMsg) { m.nhid = 7 }),
 		added("fd00:a::/48", multipath(mhop("fe80::1", 2), mhop("", 3), dead)),
 		added("::ffff:192.168.0.0/112", via("fe80::8", 2)),
 		added("10.0.0.0/8", dev(5), metric(256)),
@@ -418,6 +422,160 @@ func TestMainTableFailedFill(t *testing.T) {
 	}
 }
 
+// A next hop waits for its family's copy until a listing fills it; one
+// Resolve does not look up never does.
+func TestMainTableWaits(t *testing.T) {
+	table := NewMainTable()
+	v4, v6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")
+	if !table.Waits(v4) || !table.Waits(v6) || table.Waits(netip.MustParseAddr("fe80::1")) || table.Waits(netip.Addr{}) {
+		t.Fatal("an empty table: Waits is not true for the next hops it looks up only")
+	}
+	table.beginListing(0)
+	table.endListing(0, nil, true)
+	if table.Waits(v4) || !table.Waits(v6) {
+		t.Error("after the IPv4 copy is filled, an IPv4 next hop still waits, or an IPv6 one does not")
+	}
+	if (*MainTable)(nil).Waits(v4) {
+		t.Error("a nil table waits")
+	}
+}
+
+// A route over a nexthop object that is replaced in place, which the kernel
+// sends again with NLM_F_REPLACE, takes the place of the route over that
+// object, not of the first route of its metric: a connected route of the
+// prefix and metric stays. A replace of a route not over an object, or over
+// one no route of the metric goes over, still takes the first one's place,
+// and an IPv6 route over an object is removed by its own object.
+func TestMainTableNexthopObjectReplaced(t *testing.T) {
+	nhid := func(id uint32) func(*mainMsg) { return func(m *mainMsg) { m.nhid = id } }
+	flagged := func(u mainUpdate, flags uint16) mainUpdate {
+		u.nlflags = flags
+		return u
+	}
+	replaced := func(u mainUpdate) mainUpdate { return flagged(u, unix.NLM_F_REPLACE) }
+	for _, tc := range []struct {
+		name, prefix, onLink, gw1, gw2 string
+	}{
+		{"IPv4", "192.168.0.0/16", "192.168.1.1", "10.0.0.2", "10.0.0.3"},
+		{"IPv6", "2001:db8::/64", "2001:db8::9", "fd00:1::2", "fd00:1::3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := filledTable()
+			addr := netip.MustParseAddr(tc.onLink)
+			table.Update(added(tc.prefix, dev(2)))
+			table.Update(flagged(added(tc.prefix, via(tc.gw1, 3), nhid(5)), unix.NLM_F_APPEND))
+			table.Update(replaced(added(tc.prefix, via(tc.gw2, 3), nhid(5))))
+			if got := table.Resolve(addr); got != nil {
+				t.Errorf("after the object was replaced, Resolve(%s) = %+v, want nil: the connected route is gone", addr, got)
+			}
+			fam := familyIndex(addr)
+			table.mu.RLock()
+			rs := slices.Clone(table.fams[fam].routes[netip.MustParsePrefix(tc.prefix)])
+			table.mu.RUnlock()
+			if len(rs) != 2 || rs[0].nhid != 0 || rs[1].nhid != 5 || rs[1].hops[0].gw != netip.MustParseAddr(tc.gw2) {
+				t.Errorf("routes %+v, want the connected one and the one over object 5 via %s", rs, tc.gw2)
+			}
+			if table.fams[fam].links[3] != 1 {
+				t.Errorf("next hops over link 3: %d, want 1", table.fams[fam].links[3])
+			}
+			table.Update(replaced(added(tc.prefix, via(tc.gw1, 3), nhid(6))))
+			if got := table.Resolve(addr); !slices.Equal(got, nextHops(tc.gw1, 3)) {
+				t.Errorf("a replace over another object: Resolve(%s) = %+v, want over %s", addr, got, tc.gw1)
+			}
+			if fam == 1 {
+				// The removal of one of two routes over different objects
+				// with the same next hops leaves the other.
+				table.Update(flagged(added(tc.prefix, via(tc.gw1, 3), nhid(7)), unix.NLM_F_APPEND))
+				table.Update(removed(tc.prefix, via(tc.gw1, 3), nhid(7)))
+				table.mu.RLock()
+				rs := slices.Clone(table.fams[fam].routes[netip.MustParsePrefix(tc.prefix)])
+				table.mu.RUnlock()
+				if len(rs) != 2 || rs[0].nhid != 6 || rs[1].nhid != 5 {
+					t.Errorf("after the route over object 7 was removed: %+v, want those over 6 and 5", rs)
+				}
+			}
+		})
+	}
+}
+
+// A route over a nexthop object is the route over that object, whatever
+// next hops and type its events spell out: a removal with the object's next hops of
+// now, after a member of its group was deleted without a route event,
+// removes it, and an event of it from before a listing that spells out the
+// object's later next hops adds no second one.
+func TestMainTableRouteOverObjectByObject(t *testing.T) {
+	nhid := func(m *mainMsg) { m.nhid = 5 }
+	flagged := func(u mainUpdate, flags uint16) mainUpdate {
+		u.nlflags = flags
+		return u
+	}
+	replaced := func(u mainUpdate) mainUpdate { return flagged(u, unix.NLM_F_REPLACE) }
+	for _, tc := range []struct{ name, prefix, gw1, gw2 string }{
+		{"IPv4", "192.168.0.0/16", "10.0.0.2", "10.0.0.3"},
+		{"IPv6", "2001:db8::/64", "fd00:1::2", "fd00:1::3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := filledTable()
+			fam := familyIndex(netip.MustParsePrefix(tc.prefix).Addr())
+			both := multipath(mhop(tc.gw1, 3), mhop(tc.gw2, 3))
+			table.Update(added(tc.prefix, both, nhid))
+			table.Update(removed(tc.prefix, via(tc.gw1, 3), nhid))
+			if len(table.prefixes()) != 0 || len(table.fams[fam].links) != 0 {
+				t.Fatalf("after the removal: prefixes %v, links %v", table.prefixes(), table.fams[fam].links)
+			}
+
+			// The object is replaced by a blackhole one: the kernel then
+			// gives its routes that type.
+			table.Update(flagged(added(tc.prefix, dev(2)), unix.NLM_F_APPEND))
+			table.Update(flagged(added(tc.prefix, via(tc.gw1, 3), nhid), unix.NLM_F_APPEND))
+			table.Update(replaced(added(tc.prefix, nhid, func(m *mainMsg) { m.typ = unix.RTN_BLACKHOLE })))
+			table.Update(removed(tc.prefix, dev(2)))
+			table.Update(removed(tc.prefix, nhid, func(m *mainMsg) { m.typ = unix.RTN_BLACKHOLE }))
+			if len(table.prefixes()) != 0 {
+				t.Fatalf("after the routes were removed: routes %+v", table.fams[fam].routes)
+			}
+			if fam == 0 {
+				// An unreachable route over the object is a route of its own.
+				unreachable := func(m *mainMsg) { m.typ = unix.RTN_UNREACHABLE }
+				table.Update(added(tc.prefix, via(tc.gw1, 3), nhid))
+				table.Update(flagged(added(tc.prefix, via(tc.gw1, 3), nhid, unreachable), unix.NLM_F_APPEND))
+				table.Update(removed(tc.prefix, via(tc.gw1, 3), nhid, unreachable))
+				if got := table.Resolve(netip.MustParseAddr("192.168.1.1")); !slices.Equal(got, nextHops(tc.gw1, 3)) {
+					t.Errorf("after the unreachable route was removed: Resolve = %+v, want over %s", got, tc.gw1)
+				}
+				// Both routes over the object, of either type, turn blackhole
+				// with it, and back.
+				table.Update(flagged(added(tc.prefix, via(tc.gw1, 3), nhid, unreachable), unix.NLM_F_APPEND))
+				blackhole := func(m *mainMsg) { m.typ = unix.RTN_BLACKHOLE }
+				table.Update(replaced(added(tc.prefix, nhid, blackhole)))
+				table.Update(replaced(added(tc.prefix, nhid, blackhole)))
+				rs := table.fams[fam].routes[netip.MustParsePrefix(tc.prefix)]
+				if len(rs) != 2 || rs[0].typ != unix.RTN_BLACKHOLE || rs[1].typ != unix.RTN_BLACKHOLE || table.fams[fam].links[3] != 0 {
+					t.Errorf("after the object turned blackhole: %+v, links %v", rs, table.fams[fam].links)
+				}
+				table.Update(replaced(added(tc.prefix, via(tc.gw1, 3), nhid)))
+				table.Update(replaced(added(tc.prefix, via(tc.gw1, 3), nhid, unreachable)))
+				if got := table.Resolve(netip.MustParseAddr("192.168.1.1")); !slices.Equal(got, nextHops(tc.gw1, 3)) {
+					t.Errorf("after the object turned back: Resolve = %+v, want over %s", got, tc.gw1)
+				}
+				table.Update(removed(tc.prefix, via(tc.gw1, 3), nhid, unreachable))
+				table.Update(removed(tc.prefix, via(tc.gw1, 3), nhid))
+			}
+
+			table.beginListing(fam)
+			table.Update(added(tc.prefix, via(tc.gw1, 3), nhid))
+			listed := msgTo(tc.prefix, via(tc.gw2, 3), nhid)
+			table.endListing(fam, []mainMsg{listed}, true)
+			table.mu.RLock()
+			rs := slices.Clone(table.fams[fam].routes[netip.MustParsePrefix(tc.prefix)])
+			table.mu.RUnlock()
+			if len(rs) != 1 || rs[0].hops[0].gw != netip.MustParseAddr(tc.gw2) {
+				t.Errorf("after the listing: %+v, want the one route over the object as listed", rs)
+			}
+		})
+	}
+}
+
 // rtAttr is a route attribute as the kernel sends it.
 func rtAttr(typ int, v []byte) []byte { return nl.NewRtAttr(typ, v).Serialize() }
 
@@ -470,8 +628,9 @@ func TestDecodeMainMsg(t *testing.T) {
 		rtAttr(unix.RTA_DST, []byte{198, 51, 100, 0}),
 		rtAttr(unix.RTA_OIF, u32(6)),
 		rtAttr(unix.RTA_PREFSRC, []byte{192, 0, 2, 1}),
+		rtAttr(rtaNHID, u32(5)),
 		rtAttr(unix.RTA_VIA, append([]byte{unix.AF_INET6, 0}, netip.MustParseAddr("fe80::4").AsSlice()...)))
-	if msg, _, err = decodeMainMsg(via4); err != nil || msg.dst != netip.MustParsePrefix("198.51.100.0/24") || !msg.onlink ||
+	if msg, _, err = decodeMainMsg(via4); err != nil || msg.dst != netip.MustParsePrefix("198.51.100.0/24") || !msg.onlink || msg.nhid != 5 ||
 		msg.prefsrc != netip.MustParseAddr("192.0.2.1") || !slices.Equal(msg.hops, []mainHop{mhop("fe80::4", 6)}) {
 		t.Errorf("decoded %+v, %v", msg, err)
 	}
@@ -495,7 +654,7 @@ func TestRouteOverDownLink(t *testing.T) {
 	w := newMainRouteWatch(0, zap.NewNop(), nil)
 	w.table = filledTable()
 	w.markLink(7, true)
-	if !w.overDownLink([]mainHop{mhop("10.0.0.1", 7)}) || w.overDownLink([]mainHop{mhop("10.0.0.1", 8)}) {
+	if !w.overDownLink(0, []mainHop{mhop("10.0.0.1", 7)}) || w.overDownLink(0, []mainHop{mhop("10.0.0.1", 8)}) {
 		t.Error("over a link set down: want only link 7")
 	}
 	if got := w.downLinks(); !slices.Equal(got, []int{7}) {
@@ -505,14 +664,14 @@ func TestRouteOverDownLink(t *testing.T) {
 	// may come after the kernel removed it, but no longer has a listing
 	// checked again.
 	w.markLink(7, false)
-	if !w.overDownLink([]mainHop{mhop("10.0.0.1", 7)}) {
+	if !w.overDownLink(0, []mainHop{mhop("10.0.0.1", 7)}) {
 		t.Error("link 7 set up again right after it was set down")
 	}
 	if got := w.downLinks(); len(got) != 0 {
 		t.Errorf("down links %v after link 7 is up again", got)
 	}
 	w.markLink(8, false)
-	if w.overDownLink([]mainHop{mhop("10.0.0.1", 8)}) {
+	if w.overDownLink(0, []mainHop{mhop("10.0.0.1", 8)}) {
 		t.Error("link 8 was not set down")
 	}
 	updates := make(chan mainUpdate, 1)
@@ -832,5 +991,469 @@ func TestMainTableKeptWhileHeld(t *testing.T) {
 	waitFilled(t, table, 1)
 	if got := table.Resolve(loopback); listings() != [2]int{0, 2} || !slices.Equal(got, nextHops("fd00:1::3", idx)) {
 		t.Errorf("held again: listings %v, Resolve = %+v", listings(), got)
+	}
+}
+
+// Against the kernel: the IPv4 routes the kernel removes without an event
+// when an address is deleted leave the copy, by a listing: those through a
+// link that loses its last IPv4 address, and those whose preferred source
+// was the address, through another link (Linux 7.0 reports those). The
+// deletion of an address that no route of the copy goes over or comes from
+// lists nothing.
+func TestMainTableFollowsAddressDeletion(t *testing.T) {
+	for _, tc := range []struct {
+		name, del, dev string
+		route          []string
+	}{
+		{"last address of the link", "10.0.0.1/24", "mt0", []string{"via", "10.0.0.2", "dev", "mt0"}},
+		{"preferred source", "10.9.0.1/32", "src0", []string{"via", "10.0.0.2", "dev", "mt0", "src", "10.9.0.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inTestNetns(t)
+			for _, l := range []struct{ name, addr string }{{"mt0", "10.0.0.1/24"}, {"mt1", "10.0.1.1/24"}, {"src0", "10.9.0.1/32"}, {"other0", "10.8.0.1/32"}} {
+				ip(t, "link", "add", l.name, "type", "dummy")
+				ip(t, "link", "set", l.name, "up")
+				ip(t, "addr", "add", l.addr, "dev", l.name)
+			}
+			ip(t, append([]string{"route", "add", "192.0.2.0/24", "proto", "static"}, tc.route...)...)
+			ip(t, "route", "add", "192.0.0.0/16", "via", "10.0.1.2", "proto", "static")
+			mt0, err := netlink.LinkByName("mt0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mt1, err := netlink.LinkByName("mt1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			table := NewMainTable()
+			stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), table, func(MainRouteChanges) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			nh := netip.MustParseAddr("192.0.2.1")
+			table.Hold(nh)
+			waitFilled(t, table, 0)
+			if got := table.Resolve(nh); !slices.Equal(got, nextHops("10.0.0.2", mt0.Attrs().Index)) {
+				t.Fatalf("Resolve(%s) = %+v", nh, got)
+			}
+			listings := func() int {
+				table.mu.RLock()
+				defer table.mu.RUnlock()
+				return table.listings[0]
+			}
+			time.Sleep(1500 * time.Millisecond) // the listings of the links set up are done
+			before := listings()
+			ip(t, "addr", "del", "10.8.0.1/32", "dev", "other0")
+			time.Sleep(300 * time.Millisecond)
+			if n := listings() - before; n != 0 {
+				t.Errorf("the deletion of an address no route is through or from listed the table %d times", n)
+			}
+
+			ip(t, "addr", "del", tc.del, "dev", tc.dev)
+			want := nextHops("10.0.1.2", mt1.Attrs().Index)
+			var got []fib.NextHop
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if got = table.Resolve(nh); slices.Equal(got, want) {
+					return
+				}
+			}
+			t.Fatalf("after the address is deleted, Resolve(%s) = %+v, want %+v", nh, got, want)
+		})
+	}
+}
+
+// Against the kernel: an IPv4 address deleted from a link that keeps another
+// lists nothing, also one with a network of its own; the deletion of its last one has the copy take the dead hop
+// of a multipath route over it, and an address added again, more than
+// downFor and the second listing later, has it take the hop the kernel
+// revives without an event.
+// The IPv6 routes over the link stay as they are when all its IPv6
+// addresses are deleted and one is added again.
+func TestMainTableFollowsAddressAddedAgain(t *testing.T) {
+	inTestNetns(t)
+	for _, l := range []struct{ name, v4, v6 string }{{"mt0", "10.0.0.1/24", "2001:db8::1/64"}, {"mt1", "10.0.1.1/24", "2001:db8:1::1/64"}} {
+		ip(t, "link", "add", l.name, "type", "dummy")
+		ip(t, "link", "set", l.name, "up")
+		ip(t, "addr", "add", l.v4, "dev", l.name)
+		ip(t, "-6", "addr", "add", l.v6, "dev", l.name, "nodad")
+	}
+	ip(t, "addr", "add", "10.0.5.1/32", "dev", "mt0")
+	ip(t, "addr", "add", "10.0.6.1/24", "dev", "mt0")
+	ip(t, "route", "add", "192.0.2.0/24", "proto", "static", "nexthop", "via", "10.0.0.2", "dev", "mt0", "nexthop", "via", "10.0.1.2", "dev", "mt1")
+	ip(t, "-6", "route", "add", "2001:db8:99::/64", "proto", "static", "nexthop", "via", "2001:db8::2", "dev", "mt0", "nexthop", "via", "2001:db8:1::2", "dev", "mt1")
+	mt0, err := netlink.LinkByName("mt0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt1, err := netlink.LinkByName("mt1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := NewMainTable()
+	table.downFor = 300 * time.Millisecond
+	stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), table, func(MainRouteChanges) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	nh4, nh6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8:99::1")
+	table.Hold(nh4)
+	table.Hold(nh6)
+	waitFilled(t, table, 0, 1)
+	both4 := nextHops("10.0.0.2", mt0.Attrs().Index, "10.0.1.2", mt1.Attrs().Index)
+	both6 := nextHops("2001:db8::2", mt0.Attrs().Index, "2001:db8:1::2", mt1.Attrs().Index)
+	resolves := func(nh netip.Addr, want []fib.NextHop, what string) {
+		t.Helper()
+		var got []fib.NextHop
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if got = table.Resolve(nh); slices.Equal(got, want) {
+				return
+			}
+		}
+		out, _ := exec.Command("ip", "route", "show", "table", "main").CombinedOutput()
+		t.Fatalf("%s: Resolve(%s) = %+v, want %+v; kernel:\n%s", what, nh, got, want, out)
+	}
+	resolves(nh4, both4, "at the start")
+	resolves(nh6, both6, "at the start")
+	listings := func() int {
+		table.mu.RLock()
+		defer table.mu.RUnlock()
+		return table.listings[0]
+	}
+	time.Sleep(1500 * time.Millisecond) // the listings of the links set up are done
+	before := listings()
+	for _, vip := range []string{"10.0.5.1/32", "10.0.6.1/24"} {
+		ip(t, "addr", "del", vip, "dev", "mt0")
+		time.Sleep(300 * time.Millisecond)
+		if n := listings() - before; n != 0 {
+			t.Errorf("the deletion of %s from a link that keeps another address listed the table %d times", vip, n)
+		}
+	}
+
+	ip(t, "addr", "del", "10.0.0.1/24", "dev", "mt0")
+	resolves(nh4, nextHops("10.0.1.2", mt1.Attrs().Index), "after the last address is deleted")
+	time.Sleep(defaultSettleDelay + 3*table.downFor) // after the second listing, and downFor
+	ip(t, "addr", "add", "10.0.0.1/24", "dev", "mt0")
+	resolves(nh4, both4, "after the address is added again")
+
+	ip(t, "-6", "addr", "flush", "dev", "mt0")
+	if out, err := exec.Command("ip", "-6", "route", "show", "2001:db8:99::/64").CombinedOutput(); err != nil || strings.Contains(string(out), "dead") {
+		t.Fatalf("the kernel marked an IPv6 next hop dead when the addresses of its link were deleted (%v):\n%s", err, out)
+	}
+	ip(t, "-6", "addr", "add", "2001:db8::1/64", "dev", "mt0", "nodad")
+	time.Sleep(300 * time.Millisecond)
+	resolves(nh6, both6, "after the IPv6 addresses are deleted and one is added again")
+}
+
+// Against the kernel: a nexthop object replaced in place leaves the copy what
+// a listing of the table makes of it, with the connected route of the same
+// prefix and metric before the route over the object.
+func TestMainTableNexthopObjectReplacedInKernel(t *testing.T) {
+	inTestNetns(t)
+	ip(t, "link", "add", "mt0", "type", "dummy")
+	ip(t, "link", "set", "mt0", "up")
+	ip(t, "-6", "addr", "add", "fd00:1::1/64", "dev", "mt0", "nodad")
+	ip(t, "addr", "add", "10.0.0.1/24", "dev", "mt0")
+	ip(t, "link", "add", "mt2", "type", "dummy")
+	ip(t, "link", "set", "mt2", "up")
+	path, err := exec.LookPath("ip")
+	if err != nil {
+		t.Skipf("ip(8): %v", err)
+	}
+	if out, err := exec.Command(path, "nexthop", "add", "id", "5", "via", "10.0.0.2", "dev", "mt0").CombinedOutput(); err != nil {
+		t.Skipf("nexthop objects: %v: %s", err, out)
+	}
+	ip(t, "nexthop", "add", "id", "6", "via", "fd00:1::2", "dev", "mt0")
+	ip(t, "route", "add", "192.168.0.0/16", "dev", "mt2", "proto", "static")
+	ip(t, "route", "append", "192.168.0.0/16", "nhid", "5", "proto", "static")
+	ip(t, "-6", "route", "add", "2001:db8::/64", "dev", "mt2", "proto", "static")
+	ip(t, "-6", "route", "append", "2001:db8::/64", "nhid", "6", "proto", "static")
+	table := NewMainTable()
+	stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), table, func(MainRouteChanges) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	v4, v6 := netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("2001:db8::9")
+	table.Hold(v4)
+	table.Hold(v6)
+	waitFilled(t, table, 0, 1)
+	ip(t, "nexthop", "replace", "id", "5", "via", "10.0.0.3", "dev", "mt0")
+	ip(t, "nexthop", "replace", "id", "6", "via", "fd00:1::3", "dev", "mt0")
+	// Last events to wait for.
+	ip(t, "route", "add", "192.0.2.0/24", "via", "10.0.0.2", "proto", "static")
+	ip(t, "-6", "route", "add", "fd00:ee::/48", "via", "fd00:1::2", "proto", "static")
+	for _, a := range []string{"192.0.2.1", "fd00:ee::1"} {
+		for deadline := time.Now().Add(5 * time.Second); table.Resolve(netip.MustParseAddr(a)) == nil; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the copy did not follow the events: Resolve(%s) = nil", a)
+			}
+		}
+	}
+	for _, a := range []netip.Addr{v4, v6} {
+		if got := table.Resolve(a); got != nil {
+			t.Errorf("Resolve(%s) = %+v, want nil: the prefix is connected", a, got)
+		}
+	}
+	for fam := range table.fams {
+		table.beginListing(fam)
+		listed, err := listMainTable(familyAF(fam))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed, _ := table.endListing(fam, listed, true); len(changed) != 0 {
+			t.Errorf("a listing changed %v", changed)
+		}
+	}
+}
+
+// mayHoldIPv4 tells apart a route over the link of an address and one with
+// it as preferred source, counting the routes the events logged while the
+// copy is listed add, and every route before the copy is filled.
+func TestMayHoldIPv4(t *testing.T) {
+	table := NewMainTable()
+	holds := func(ifindex int, src string) [2]bool {
+		over, from := table.mayHoldIPv4(ifindex, netip.MustParseAddr(src))
+		return [2]bool{over, from}
+	}
+	if got := holds(9, "10.9.0.1"); got != [2]bool{true, true} {
+		t.Errorf("before the copy is filled: %v, want both", got)
+	}
+	table.beginListing(0)
+	table.endListing(0, nil, true)
+	src := func(a string) func(*mainMsg) { return func(m *mainMsg) { m.prefsrc = netip.MustParseAddr(a) } }
+	table.Update(added("192.0.2.0/24", via("10.0.0.2", 2), src("10.9.0.1")))
+	table.Update(mainUpdate{typ: unix.RTM_NEWROUTE, nlflags: unix.NLM_F_APPEND, msg: msgTo("192.0.2.0/24", via("10.0.0.3", 2), src("10.9.0.1"))})
+	for _, tc := range []struct {
+		ifindex int
+		src     string
+		want    [2]bool
+	}{
+		{9, "10.9.0.1", [2]bool{false, true}}, // the preferred source, on another link
+		{2, "10.0.0.1", [2]bool{true, false}}, // an address of the routes' link
+		{2, "10.9.0.1", [2]bool{true, true}},
+		{8, "10.8.0.1", [2]bool{false, false}}, // neither
+	} {
+		if got := holds(tc.ifindex, tc.src); got != tc.want {
+			t.Errorf("mayHoldIPv4(%d, %s) = %v, want %v", tc.ifindex, tc.src, got, tc.want)
+		}
+	}
+	table.beginListing(0)
+	table.Update(added("198.51.100.0/24", via("10.0.5.2", 5), src("10.7.0.1")))
+	table.Update(added("203.0.113.0/24", via("10.0.6.2", 6), func(m *mainMsg) { m.table = 100 })) // a VRF's
+	table.Update(added("203.0.113.0/24", via("10.0.7.2", 7), func(m *mainMsg) {
+		m.protocol, m.metric = unix.RTPROT_BGP, fib.RouteMetric // Vinbero's own
+	}))
+	for _, tc := range []struct {
+		ifindex int
+		src     string
+		want    [2]bool
+	}{
+		{8, "10.8.0.1", [2]bool{false, false}}, // during a listing, of no route
+		{5, "10.0.5.1", [2]bool{true, false}},  // of the link of a route logged meanwhile
+		{9, "10.7.0.1", [2]bool{false, true}},  // its preferred source
+		{2, "10.0.0.1", [2]bool{true, false}},  // of the copy listed
+		{6, "10.0.6.1", [2]bool{false, false}}, // of a route of another table
+		{7, "10.0.7.1", [2]bool{false, false}}, // of a route of Vinbero's own
+	} {
+		if got := holds(tc.ifindex, tc.src); got != tc.want {
+			t.Errorf("while listed: mayHoldIPv4(%d, %s) = %v, want %v", tc.ifindex, tc.src, got, tc.want)
+		}
+	}
+	table.endListing(0, nil, false)
+	table.Update(mainUpdate{typ: unix.RTM_NEWROUTE, nlflags: unix.NLM_F_REPLACE, msg: msgTo("192.0.2.0/24", via("10.0.0.4", 2))})
+	table.Update(removed("192.0.2.0/24", via("10.0.0.3", 2), src("10.9.0.1")))
+	table.Update(removed("198.51.100.0/24", via("10.0.5.2", 5), src("10.7.0.1")))
+	if got := holds(9, "10.9.0.1"); got[1] || len(table.fams[0].srcs) != 0 {
+		t.Errorf("with no route of the source left: %v, sources %v", got, table.fams[0].srcs)
+	}
+	// The kernel's route to the network of an address, which it removes
+	// with an event, does not count by its source, during a listing either.
+	kernel := func(m *mainMsg) { m.protocol, m.scope = unix.RTPROT_KERNEL, unix.RT_SCOPE_LINK }
+	table.Update(added("10.0.9.0/24", dev(2), src("10.0.9.1"), kernel))
+	table.beginListing(0)
+	table.Update(added("10.0.8.0/24", dev(2), src("10.0.8.1"), kernel))
+	if got, got2 := holds(9, "10.0.9.1"), holds(9, "10.0.8.1"); got[1] || got2[1] || len(table.fams[0].srcs) != 0 {
+		t.Errorf("the kernel's routes of an address count by their source: %v %v, sources %v", got, got2, table.fams[0].srcs)
+	}
+	table.endListing(0, nil, false)
+}
+
+// addrWatch is a watch over a filled table with a route over link 2, a
+// multipath one over links 3 and 4 whose hop over 4 is dead, and one from
+// the preferred source 10.9.0.1; the links of has have an IPv4 address, and
+// lookups counts the lookups of each link.
+func addrWatch(t *testing.T, has map[int]bool) (w *mainRouteWatch, lookups map[int]int) {
+	t.Helper()
+	w = newMainRouteWatch(0, zap.NewNop(), nil)
+	w.table = filledTable()
+	w.table.Update(added("192.0.2.0/24", via("10.0.0.2", 2)))
+	dead := mhop("10.0.4.2", 4)
+	dead.dead = true
+	w.table.Update(added("198.51.100.0/24", multipath(mhop("10.0.3.2", 3), dead)))
+	w.table.Update(added("203.0.113.0/24", via("10.0.3.3", 3), func(m *mainMsg) { m.prefsrc = netip.MustParseAddr("10.9.0.1") }))
+	lookups = map[int]int{}
+	w.hasIPv4 = func(ifindex int) bool {
+		lookups[ifindex]++
+		return has[ifindex]
+	}
+	return w, lookups
+}
+
+func addrEvent(addr string, ifindex int, add bool) netlink.AddrUpdate {
+	ip := netip.MustParseAddr(addr).AsSlice()
+	return netlink.AddrUpdate{LinkAddress: net.IPNet{IP: ip, Mask: net.CIDRMask(8*len(ip), 8*len(ip))}, LinkIndex: ifindex, NewAddr: add}
+}
+
+// readAddrs looks a link up once for a burst of address deletions on it, and
+// lists the IPv4 copy only when the link has no IPv4 address left; it records
+// the link of every IPv4 address deletion, so that an IPv4 route over it
+// read after lists the copy again.
+func TestReadAddrs(t *testing.T) {
+	read := func(w *mainRouteWatch, events ...netlink.AddrUpdate) (relist [2]bool) {
+		updates := make(chan netlink.AddrUpdate, len(events))
+		for _, u := range events {
+			updates <- u
+		}
+		close(updates)
+		w.readAddrs(t.Context(), updates)
+		_, relist, _ = w.take()
+		return relist
+	}
+	w, lookups := addrWatch(t, map[int]bool{2: true})
+	if relist := read(w, addrEvent("10.8.0.1", 8, false), addrEvent("10.0.0.9", 2, false), addrEvent("10.0.0.8", 2, false)); relist[0] {
+		t.Error("deletions of a link without routes and of a link that keeps an address listed the copy")
+	}
+	if !maps.Equal(lookups, map[int]int{2: 1}) {
+		t.Errorf("lookups %v, want link 2 once", lookups)
+	}
+	if !w.overDownLink(0, []mainHop{mhop("10.8.0.9", 8)}) {
+		t.Error("an IPv4 route over the link of an address deleted that listed nothing does not list the copy")
+	}
+	if w.overDownLink(0, []mainHop{mhop("10.0.0.9", 2)}) {
+		t.Error("an IPv4 route over a link that a lookup found an address on lists the copy")
+	}
+	if w.overDownLink(1, []mainHop{mhop("fd00::9", 8)}) {
+		t.Error("an IPv6 route over the link of an IPv4 address deleted lists the copy")
+	}
+
+	w, lookups = addrWatch(t, nil)
+	if relist := read(w, addrEvent("10.0.0.1", 2, false), addrEvent("10.0.0.9", 2, false), addrEvent("10.0.3.1", 3, false)); !relist[0] || relist[1] {
+		t.Errorf("deletions of the last addresses of links routed over: families listed %v, want IPv4 only", relist)
+	}
+	if len(lookups) != 1 {
+		t.Errorf("lookups %v, want one: the listing asked for covers the other link", lookups)
+	}
+
+	w, lookups = addrWatch(t, nil)
+	if relist := read(w, addrEvent("10.9.0.1", 9, false), addrEvent("10.0.0.1", 2, false)); !relist[0] || len(lookups) != 0 {
+		t.Errorf("a deletion of a preferred source: listed %v, lookups %v; want a listing, none", relist[0], lookups)
+	}
+	w, lookups = addrWatch(t, map[int]bool{2: true})
+	if relist := read(w, addrEvent("10.0.0.1", 2, false), addrEvent("10.0.0.1", 2, true)); !relist[0] || len(lookups) != 0 {
+		t.Errorf("an address deleted and added again before the lookup: listed %v, lookups %v; want a listing, none", relist[0], lookups)
+	}
+	w, _ = addrWatch(t, nil)
+	if relist := read(w, addrEvent("fd00::1", 2, false), addrEvent("::ffff:10.0.0.1", 2, false), addrEvent("fd00::1", 4, true)); relist[0] || relist[1] {
+		t.Errorf("IPv6 addresses listed %v", relist)
+	}
+	if w.overDownLink(0, []mainHop{mhop("10.0.0.9", 2)}) {
+		t.Error("an IPv6 address deletion recorded the link")
+	}
+}
+
+// An IPv4 address added to a link lists the IPv4 copy when the copy has a
+// dead next hop over it, which the kernel revives, also one that a listing
+// meanwhile may have read, and within downFor after a lookup of the link
+// that found another address, which may be the one added.
+func TestAddressAdditionLists(t *testing.T) {
+	w, _ := addrWatch(t, map[int]bool{2: true})
+	a := addrChecks{pending: map[int]bool{}, kept: map[int]time.Time{}}
+	read := func(events ...netlink.AddrUpdate) bool {
+		for _, u := range events {
+			w.readAddr(u, &a)
+		}
+		w.lookUpAddrs(&a)
+		_, relist, _ := w.take()
+		return relist[0]
+	}
+	for _, tc := range []struct {
+		name string
+		u    netlink.AddrUpdate
+		want bool
+	}{
+		{"of a link with a dead hop", addrEvent("10.0.4.1", 4, true), true},
+		{"of a link with live hops only", addrEvent("10.0.3.1", 3, true), false},
+		{"of a link without routes", addrEvent("10.0.8.1", 8, true), false},
+	} {
+		if got := read(tc.u); got != tc.want {
+			t.Errorf("an addition %s listed %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if read(addrEvent("10.0.0.9", 2, false)) {
+		t.Fatal("a deletion on a link that keeps an address listed the copy")
+	}
+	if !read(addrEvent("10.0.0.1", 2, true)) {
+		t.Error("an addition after a lookup that found an address did not list the copy")
+	}
+	if !w.overDownLink(0, []mainHop{mhop("10.0.0.9", 2)}) {
+		t.Error("after that addition, an IPv4 route over the link does not list the copy")
+	}
+	if read(addrEvent("10.0.0.7", 2, true)) {
+		t.Error("a second addition listed the copy")
+	}
+	w.table.downFor = time.Millisecond
+	read(addrEvent("10.0.0.9", 2, false))
+	time.Sleep(2 * time.Millisecond)
+	if read(addrEvent("10.0.0.1", 2, true)) {
+		t.Error("an addition downFor after the lookup listed the copy")
+	}
+
+	w.table.beginListing(0)
+	if !read(addrEvent("10.0.3.1", 3, true)) || read(addrEvent("10.0.8.1", 8, true)) {
+		t.Error("while listed, an addition lists the copy only for a link that a route goes over")
+	}
+	w.table.Update(added("192.168.0.0/16", via("10.0.8.2", 8)))
+	if !read(addrEvent("10.0.8.1", 8, true)) {
+		t.Error("while listed, an addition to the link of a route logged meanwhile did not list the copy")
+	}
+}
+
+// Against the kernel: linkHasIPv4 looks the link up in the namespace of the
+// watch, whatever thread it runs on, and finds its IPv4 addresses only.
+func TestLinkHasIPv4(t *testing.T) {
+	inTestNetns(t)
+	ns, err := netns.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.Close()
+	ip(t, "link", "add", "mt0", "type", "dummy")
+	ip(t, "link", "set", "mt0", "up")
+	ip(t, "-6", "addr", "add", "2001:db8::1/64", "dev", "mt0", "nodad")
+	mt0, err := netlink.LinkByName("mt0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newMainRouteWatch(ns, zap.NewNop(), nil)
+	has := func() bool {
+		got := make(chan bool)
+		go func() { got <- w.hasIPv4(mt0.Attrs().Index) }() // on a thread of the host's namespace
+		return <-got
+	}
+	if has() {
+		t.Error("a link with an IPv6 address only has an IPv4 address")
+	}
+	ip(t, "addr", "add", "10.0.0.1/24", "dev", "mt0")
+	if !has() {
+		t.Error("a link with an IPv4 address has none")
+	}
+	ip(t, "addr", "del", "10.0.0.1/24", "dev", "mt0")
+	if has() {
+		t.Error("a link whose IPv4 address was deleted still has one")
+	}
+	if w.hasIPv4(1 << 20) {
+		t.Error("a link that does not exist has an IPv4 address")
 	}
 }
