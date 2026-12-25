@@ -339,6 +339,9 @@ type evpnTable struct {
 	esPending  map[esDestKey]struct{}
 	esSrc      [bpf.IPv6AddrLen]byte
 	esSrcValid bool
+	// esStarved holds the segments that found no ES peer index or segment
+	// table slot, for the release of one to reconcile again.
+	esStarved esStarvation
 	// routePending holds the RT2s and RT3s a write failed for, for the next
 	// ReconcileTracked to sync again.
 	routePending map[evpnRouteKey]struct{}
