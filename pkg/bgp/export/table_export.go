@@ -22,8 +22,7 @@ type prefixExport struct {
 	local      map[netip.Prefix]struct{}
 	advertised map[bgp.RouteKey]struct{}
 	// waiting are the prefixes of local the cap held back, so a withdraw
-	// finds the next one without walking the table. A claimed-behavior VRF
-	// does not keep it (claimed.go).
+	// finds the next one without walking the table.
 	waiting map[netip.Prefix]struct{}
 	// refused are the prefixes of local whose route another producer
 	// advertises, so the refusal is logged once rather than at every retry
