@@ -139,6 +139,11 @@ type worker struct {
 	// beforeBlockingSend, when set, runs in enqueueBlocking after its stop
 	// check. Tests only.
 	beforeBlockingSend func()
+	// halted reports that the plugin was stopped for good (the restart
+	// limit, a death while taking over): the batches still queued are not
+	// handed to its instance, whose memory a trap left undefined, and are
+	// reported as unrun instead.
+	halted func() bool
 }
 
 // newWorker starts the delivery goroutine for one plugin.
@@ -282,7 +287,12 @@ func (w *worker) run() {
 				carry <- *following
 			}
 			ok := true
-			if next.batch != nil {
+			switch {
+			case next.batch == nil:
+			case w.halted != nil && w.halted():
+				ok = false
+				w.reportUnrun(next)
+			default:
 				ok = w.deliverBatch(next.batch)
 			}
 			if ok && next.complete != nil {

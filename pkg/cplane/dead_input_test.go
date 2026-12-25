@@ -41,8 +41,8 @@ func wantStopped(t *testing.T, m *Manager, name, cause string) {
 
 // A plugin that fails on every route dies on the ones queued ahead of the
 // replay its first failure asked for, and the worker then reaches that
-// replay. Its start clears the fault of a running plugin; the cause a
-// stopped one died of stays.
+// replay. Its start would clear the fault of a running plugin; a stopped
+// one is not handed it, and the cause it died of stays.
 func TestReplayQueuedBeforeTheDeathKeepsTheFault(t *testing.T) {
 	for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT} {
 		t.Run(loss.String(), func(t *testing.T) {
@@ -85,10 +85,12 @@ func TestReplayQueuedBeforeTheDeathKeepsTheFault(t *testing.T) {
 			}
 			close(hold)
 			waitFor(t, "the death", p.isDead)
-			waitFor(t, "the replay to be prepared after the death", replayed.Load)
 			onWorker(t, p, func() {})
 			if late.Load() {
 				t.Fatal("setup: the replay was not queued before the death")
+			}
+			if replayed.Load() {
+				t.Fatal("the replay queued before the death was prepared for the stopped plugin")
 			}
 			wantStopped(t, m, p.name, fmt.Sprintf("route trap %d", maxRestarts+1))
 		})

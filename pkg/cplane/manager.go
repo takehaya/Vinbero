@@ -1707,6 +1707,9 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 			m.mu.Unlock()
 		})
 
+	// What is still queued when the plugin is stopped goes nowhere: a
+	// stopped plugin's instance is not called again.
+	p.worker.halted = p.isDead
 	if policy != nil {
 		p.worker.maxBatchEvents = policy.maxBatchEvents
 		p.worker.maxBatchBytes = reg.Limits.MaxBufferBytes

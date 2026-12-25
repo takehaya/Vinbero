@@ -1721,6 +1721,7 @@ built-in に届きません。
   配送か tick が成功するとリセットします。replay の途中の配送 (開始の印など) は数えないので、replay される
   経路で毎回失敗する plugin も上限で止まります。
   input policy を持たない plugin は、止めた後も状態を残します。
+  止めた時点で queue に残っている event は止めた instance に渡しません。WASM の instance は、trap か budget 超過で失敗した呼び出しの後はどの呼び出しも拒否します。失敗した呼び出しが memory を不定にしたので、止めた plugin はそれ以上何も宣言しません。
   止めた後の広告と headend は fail-static で、以後の network の変化を映し
   ません。短時間の障害では撤去より安全ですが、長く放置すると古い経路を
   広告し続けることになります。この判断は daemon が下せないので operator に

@@ -1783,6 +1783,7 @@ Refresh, for example from another plugin's `unregister`.
   the start marker) do not count, so a plugin that fails every time on a replayed route also stops at
   the limit.
   A plugin without an input policy keeps its state after it stops.
+  The events still queued when it stops are not handed to the stopped instance, and a WASM instance refuses every call after one that trapped or ran out of time: the failed call left its memory undefined, so a stopped plugin declares nothing more.
   Advertisements and headend after a stop are fail-static and do not reflect later network changes.
   For a short failure this is safer than removal, but left for long it keeps advertising stale
   routes. The daemon cannot make this decision, so it is handed back to the operator. A stopped plugin

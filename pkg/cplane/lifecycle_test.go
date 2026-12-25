@@ -452,8 +452,9 @@ func TestWindowFailuresThroughTheWorker(t *testing.T) {
 				src.emit(succ.name, ev4(t))
 			})
 			drained(t, succ)
-			if calls.get() != 2 {
-				t.Fatalf("%d failing calls, want 2", calls.get())
+			// The second is not handed to the dead generation.
+			if calls.get() != 1 {
+				t.Fatalf("%d failing calls, want 1", calls.get())
 			}
 		}, true},
 		{"a failed input preparation", func(t *testing.T, src *fakeSource, succ *plugin) {
@@ -533,9 +534,10 @@ func TestWindowFailuresThroughTheWorker(t *testing.T) {
 }
 
 // A death during the handover driven from the generation's own worker: two
-// failing calls while the handover is inside its flush. The first is
-// recorded without a fence, the second moves nothing, and neither restarts
-// it; it dies as the holder once the handover ends.
+// failing calls queued while the handover is inside its flush. The first is
+// recorded without a fence, the second is not handed to the dead
+// generation, and nothing restarts it; it dies as the holder once the
+// handover ends.
 func TestDeathDuringTheHandoverThroughTheWorker(t *testing.T) {
 	m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m, src, ops, old)
@@ -547,8 +549,10 @@ func TestDeathDuringTheHandoverThroughTheWorker(t *testing.T) {
 			src.emit(succ.name, vpnPath(t, "10.1.3.0/24", "fd00:2::4"))
 			src.emit(succ.name, vpnPath(t, "10.1.4.0/24", "fd00:2::5"))
 		})
-		waitFor(t, "two failing calls handled", func() bool { return calls.get() == 2 })
 		drained(t, succ)
+		if n := calls.get(); n != 1 {
+			t.Errorf("%d failing calls handled, want 1", n)
+		}
 		during, fencedDuring = succ.ops.generation(), fenced(succ)
 	})
 	if err != nil {
