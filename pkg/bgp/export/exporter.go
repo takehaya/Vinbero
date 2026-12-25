@@ -122,6 +122,12 @@ type vrfState struct {
 	// for Symmetric EVPN IRB Dual-TLV RT2 origination (empty Redistribute,
 	// not registered with RouteWatcher, not indexed in byTable).
 	irbOnly bool
+	// irbUsed is set, for a VRF that is not irbOnly, while the symmetric IRB
+	// of a bridge domain uses its SIDs (EnsureIRBL3SIDs), and cleared when
+	// none does any more (ReleaseIRBL3SIDs). A binding that takes
+	// redistribute off such a VRF makes it irbOnly with the same SIDs
+	// (demoteToIRBOnly).
+	irbUsed bool
 }
 
 // underlayState tracks the IPv6 unicast underlay prefixes the main routing
@@ -595,19 +601,7 @@ func (e *Exporter) disableVRFWithWatch(vrfName string, policy recordPolicy) (uin
 		return 0, false, false
 	}
 	watched := !st.irbOnly
-	e.setDirtyLocked(vrfName, false)
-	keys := slices.SortedFunc(maps.Keys(st.advertised), compareRouteKeys)
-	for i, err := range e.withdrawRoutes(keys) {
-		key := keys[i]
-		if err != nil {
-			e.logger.Warn("withdraw on disable",
-				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
-			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
-			continue
-		}
-		e.deletePendingWithdrawLocked(key)
-	}
-	e.withdrawAllEVPNRT5Locked(st)
+	e.withdrawVRFLocked(vrfName, st)
 	if st.claimed == nil {
 		e.removeEndpointSID(st.v4SID, policy)
 		e.removeEndpointSID(st.v6SID, policy)
@@ -621,6 +615,24 @@ func (e *Exporter) disableVRFWithWatch(vrfName string, policy recordPolicy) (uin
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
 	return st.table, watched, true
+}
+
+// withdrawVRFLocked withdraws every VPN and EVPN RT5 route advertised for
+// st; a withdrawal that fails is kept and retried. The caller holds e.mu.
+func (e *Exporter) withdrawVRFLocked(vrfName string, st *vrfState) {
+	e.setDirtyLocked(vrfName, false)
+	keys := slices.SortedFunc(maps.Keys(st.advertised), compareRouteKeys)
+	for i, err := range e.withdrawRoutes(keys) {
+		key := keys[i]
+		if err != nil {
+			e.logger.Warn("withdraw on disable",
+				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
+			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
+			continue
+		}
+		e.deletePendingWithdrawLocked(key)
+	}
+	e.withdrawAllEVPNRT5Locked(st)
 }
 
 // ActiveServiceSIDs returns the End.DT4 and End.DT6 SIDs currently active for
@@ -753,7 +765,7 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	// Holding opMu across the remove-then-enable makes this atomic against a
 	// concurrent AddVRF / RemoveVRF for the same VRF.
 	if len(b.Redistribute) == 0 {
-		if e.keepIRBOnlyOnEmptyRedistribute(b) {
+		if e.keepIRBOnlyOnEmptyRedistribute(b) || e.demoteToIRBOnly(b) {
 			return nil
 		}
 		e.removeVRFLocked(b.VRFName, dropPersistedRecords)
@@ -767,8 +779,19 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	if err := e.checkRebind(b); err != nil {
 		return err
 	}
+	irbUsed := e.irbUsedBy(b.VRFName)
 	e.removeVRFLocked(b.VRFName, keepPersistedRecords)
-	return e.enableAndWatch(b, true)
+	if err := e.enableAndWatch(b, true); err != nil {
+		return err
+	}
+	if irbUsed {
+		e.mu.Lock()
+		if st, ok := e.vrfs[b.VRFName]; ok {
+			st.irbUsed = true
+		}
+		e.mu.Unlock()
+	}
+	return nil
 }
 
 // vrfAdvertiseUnchanged reports whether re-enabling b would produce the

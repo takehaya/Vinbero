@@ -104,6 +104,7 @@ func (e *Exporter) reuseExistingIRBL3SIDsLocked(
 	}
 	if !st.irbOnly {
 		info := e.buildL3IRBInfoLocked(st, l3RTs)
+		st.irbUsed = st.irbUsed || info.Ready
 		e.mu.Unlock()
 		return info, true, nil
 	}
@@ -200,8 +201,8 @@ func (e *Exporter) mintIRBL3SIDsLocked(
 }
 
 // ReleaseIRBL3SIDs tears down an IRB-only L3 VRF's End.DT4/End.DT6 SIDs once
-// no bridge domain references it via IRB. Active redistributed VRFs are left
-// untouched.
+// no bridge domain references it via IRB. A redistributed VRF keeps its
+// SIDs and only stops counting as used by IRB.
 func (e *Exporter) ReleaseIRBL3SIDs(l3VRFName string) {
 	if e == nil || l3VRFName == "" {
 		return
@@ -211,6 +212,9 @@ func (e *Exporter) ReleaseIRBL3SIDs(l3VRFName string) {
 	e.mu.Lock()
 	st, ok := e.vrfs[l3VRFName]
 	irbOnly := ok && st.irbOnly
+	if ok {
+		st.irbUsed = false
+	}
 	e.mu.Unlock()
 	if irbOnly {
 		e.disableVRF(l3VRFName, dropPersistedRecords)
@@ -334,6 +338,7 @@ func (e *Exporter) rollbackPromoteIRBLocked(vrfName string, table uint32, prevBi
 			cur.dt46SID = netip.Addr{}
 		}
 		cur.irbOnly = true
+		cur.irbUsed = false
 		cur.binding = prevBinding
 		delete(e.byTable, table)
 	}
@@ -369,9 +374,89 @@ func (e *Exporter) promoteIRBStateLocked(b vrfbgp.Binding, table uint32) (prevBi
 	prevBinding = st.binding
 	st.binding = b
 	st.irbOnly = false
+	st.irbUsed = true
 	if b.EVPNRT5.Enabled && st.evpnRT5Advertised == nil {
 		st.evpnRT5Advertised = make(map[bgp.EVPNIPPrefixKey]struct{})
 	}
 	e.byTable[table] = st
 	return prevBinding, mintedDT46, obsoleteDT46, nil
+}
+
+// irbUsedBy reports whether the symmetric IRB of a bridge domain uses the
+// SIDs of the VRF vrfName advertises.
+func (e *Exporter) irbUsedBy(vrfName string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.vrfs[vrfName]
+	return ok && !st.irbOnly && st.irbUsed
+}
+
+// demoteToIRBOnly takes b, a binding without redistribute, for a VRF that
+// advertises and whose SIDs the symmetric IRB of a bridge domain uses: the
+// VRF's VPN and EVPN RT5 routes are withdrawn and its table is no longer
+// watched, and it stays an IRB-only VRF with the same End.DT4 / End.DT6
+// SIDs and records, which the MAC+IP RT2s go on naming. As an IRB-only VRF
+// it holds an End.DT46 SID exactly when b uses one. It returns false, and
+// changes nothing, when b cannot keep the SIDs (another VRF object,
+// locator or device, a plugin's endpoint behavior, no L3 export RT, SIDs
+// its locator no longer counts); AddVRF then disables the VRF, and the IRB
+// sync that follows the bind mints new ones. Caller holds e.opMu.
+func (e *Exporter) demoteToIRBOnly(b vrfbgp.Binding) bool {
+	ifindex, table, err := e.resolver.Resolve(b.VRFName)
+	if err != nil {
+		return false
+	}
+	e.mu.Lock()
+	st, ok := e.vrfs[b.VRFName]
+	if !ok || !e.demotableLocked(st, b, ifindex, table) || !e.fitDT46Locked(st, b) {
+		e.mu.Unlock()
+		return false
+	}
+	e.withdrawVRFLocked(b.VRFName, st)
+	updated := b
+	if updated.DefaultLocator == "" {
+		updated.DefaultLocator = st.binding.DefaultLocator
+	}
+	st.binding = updated
+	st.irbOnly = true
+	st.irbUsed = false
+	st.prefixExport = newPrefixExport()
+	st.prefixRefs = make(map[string]int)
+	st.evpnRT5Advertised = nil
+	delete(e.byTable, st.table)
+	e.mu.Unlock()
+	e.watcher.UnregisterTable(table)
+	e.logger.Info("VRF no longer redistributes; its service SIDs stay for IRB",
+		zap.String("vrf", b.VRFName), zap.Uint32("table", table))
+	return true
+}
+
+// demotableLocked reports whether st, a VRF that advertises, can become
+// IRB-only under b with its SIDs. The caller holds e.mu.
+func (e *Exporter) demotableLocked(st *vrfState, b vrfbgp.Binding, ifindex, table uint32) bool {
+	return !st.irbOnly && st.irbUsed && st.claimed == nil && b.EndpointBehavior == 0 &&
+		b.VRFID == st.binding.VRFID && st.ifindex == ifindex && st.table == table &&
+		(b.DefaultLocator == "" || b.DefaultLocator == st.binding.DefaultLocator) &&
+		len(resolveIRBL3ExportRTs(b)) > 0 &&
+		e.l3SIDsCurrentLocked(st, st.binding.DefaultLocator)
+}
+
+// fitDT46Locked gives st the End.DT46 SID of an IRB-only VRF under b: one
+// when b uses End.DT46, none when it does not. It returns false when the
+// SID cannot be installed. The caller holds e.mu.
+func (e *Exporter) fitDT46Locked(st *vrfState, b vrfbgp.Binding) bool {
+	switch {
+	case b.EVPNRT5.UseDT46 && !st.dt46SID.IsValid():
+		sid, err := e.installEndpointSID(bindingVRF(b), st.binding.DefaultLocator, st.ifindex, endpointActionDT46)
+		if err != nil {
+			e.logger.Warn("install the End.DT46 SID of an IRB-only VRF; its SIDs are made again",
+				zap.String("vrf", b.VRFName), zap.Error(err))
+			return false
+		}
+		st.dt46SID = sid
+	case !b.EVPNRT5.UseDT46 && st.dt46SID.IsValid():
+		e.removeEndpointSID(st.dt46SID, dropPersistedRecords)
+		st.dt46SID = netip.Addr{}
+	}
+	return true
 }
