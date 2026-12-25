@@ -339,7 +339,10 @@ message BgpMupRoute {
   uint32 teid = 6; // t1st exact TEID / t2st TEID-prefix value (bits past teid_len are cleared)
   uint32 teid_len = 7; // t2st significant TEID prefix bits (t1st: 32)
   uint32 qfi = 8; // t1st QoS Flow Identifier
-  uint32 rqi = 9; // t1st Reflective QoS Indicator
+  // t1st Reflective QoS Indicator. Kept with the route and returned by
+  // MupList, but not advertised: the T1ST NLRI has no RQI field, so a
+  // receiving PE builds the GTP arguments of the session with RQI 0.
+  uint32 rqi = 9;
   string endpoint = 10; // t1st gNB N3 address / t2st GTP tunnel endpoint
   string source = 11; // t1st optional source address
   uint32 segment_id2 = 12; // BGP MUP Extended Community segment id (16-bit half)

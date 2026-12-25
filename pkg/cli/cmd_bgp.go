@@ -572,7 +572,7 @@ func mupRouteFlags(requireNextHop bool) []cli.Flag {
 		&cli.UintFlag{Name: "teid", Usage: "GTP-U TEID (t1st exact / t2st prefix value)"},
 		&cli.UintFlag{Name: "teid-len", Value: 32, Usage: "t2st significant TEID prefix bits (t1st: 32)"},
 		&cli.UintFlag{Name: "qfi", Usage: "t1st QoS Flow Identifier"},
-		&cli.UintFlag{Name: "rqi", Usage: "t1st Reflective QoS Indicator"},
+		&cli.UintFlag{Name: "rqi", Usage: "t1st Reflective QoS Indicator, kept with the route but not advertised (the T1ST NLRI has no RQI field)"},
 		&cli.StringFlag{Name: "endpoint", Usage: "t1st gNB N3 address / t2st GTP tunnel endpoint"},
 		&cli.StringFlag{Name: "source", Usage: "t1st optional source address"},
 		&cli.UintFlag{Name: "segment-id2", Usage: "MUP Extended Community segment id (16-bit half)"},
