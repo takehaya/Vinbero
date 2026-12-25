@@ -327,8 +327,8 @@ type VrfBindingConfig struct {
 	// Recognized values are "connected" (RTPROT_KERNEL) and "static"
 	// (RTPROT_STATIC). Routes Vinbero itself installed (RTPROT_BGP) are never
 	// redistributed, so a received route is not re-advertised back out, and
-	// neither are broadcast, anycast and multicast routes and link-local and
-	// multicast prefixes (pkg/netlinkwatch).
+	// neither are broadcast, anycast and multicast routes and IPv6 link-local
+	// and multicast prefixes (pkg/netlinkwatch).
 	Redistribute []string `yaml:"redistribute,omitempty"`
 	// MaxPrefixes caps how many prefixes auto-advertise originates for this VRF
 	// (0 = unlimited), bounding the blast radius of a VRF-route flood.
