@@ -61,11 +61,12 @@ func TestPluginSlotPassesResolvedFrameUnaddressed(t *testing.T) {
 	checkPluginPassesResolved(t, h, e, encaps, e.global, -1)
 }
 
-// plugin-h-encaps drops a packet from a tenant AC. Handed to the kernel, its
-// outer header would be routed in the VRF table of the port it came in on,
-// which ends in an unreachable default, not in the main table the built-in
-// looks it up in.
-func TestPluginHEncapsDropsTenantPacket(t *testing.T) {
+// plugin-h-encaps hands a packet from a tenant AC to the built-in H.Encaps,
+// which looks the outer header up in the main table and redirects it.
+// Handed to the kernel, the outer header would be routed in the VRF table
+// of the ingress port, which is enslaved to the VRF device here and ends in
+// an unreachable default.
+func TestPluginHEncapsHandsTenantPacketToBuiltin(t *testing.T) {
 	requireBPF(t)
 	h := newXDPTestHelper(t)
 	encapsPlugin := loadSlotPlugin(t, h, slotPluginEncapsObject, slotPluginEncapsProgram, nil, false)
@@ -96,13 +97,15 @@ func TestPluginHEncapsDropsTenantPacket(t *testing.T) {
 
 	arms := s.arms()
 	arms[0].apply(t)
-	if ret, out := h.runOnIfindex(s.frame, e.tenant); !e.redirectedToGateway(ret, out) {
+	wantRet, want := h.runOnIfindex(s.frame, e.tenant)
+	if !e.redirectedToGateway(wantRet, want) {
 		t.Fatalf("%s from the tenant AC: ret %d dst MAC %x, want XDP_REDIRECT to the gateway %s",
-			arms[0].name, ret, out[0:6], e.gwMAC)
+			arms[0].name, wantRet, want[0:6], e.gwMAC)
 	}
 	arms[2].apply(t)
-	if ret, _ := h.runOnIfindex(s.frame, e.tenant); ret != XDP_DROP {
-		t.Errorf("%s from the tenant AC: action %d, want XDP_DROP (%d)", arms[2].name, ret, XDP_DROP)
+	if ret, got := h.runOnIfindex(s.frame, e.tenant); ret != wantRet || !bytes.Equal(got, want) {
+		t.Errorf("%s from the tenant AC: action %d, want the built-in's XDP_REDIRECT (%d)\n got %x\nwant %x",
+			arms[2].name, ret, wantRet, got, want)
 	}
 }
 

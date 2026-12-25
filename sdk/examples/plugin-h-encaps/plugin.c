@@ -16,11 +16,12 @@
 //     when the FIB resolves the first segment the packet goes to the
 //     kernel, which forwards it. The built-in redirects it from XDP instead,
 //     with the next hop's MAC addresses; the plugin leaves the frame's own.
-//   - No tenant VRF. A packet from a tenant AC (vrf_id != 0) is dropped.
-//     The kernel would route the outer header in the VRF table of the port
-//     it came in on, which ends in an unreachable default and may hold a
-//     tenant route that covers the SID; the built-in looks it up in the
-//     main table and redirects it itself.
+//   - No tenant VRF. A packet from a tenant AC (vrf_id != 0) goes to the
+//     built-in H.Encaps, which looks the outer header up in the main table
+//     and redirects it itself. Handed to the kernel, the outer header would
+//     be routed in the VRF table of the ingress port when that port is
+//     enslaved to the VRF device: a table that ends in an unreachable
+//     default and may hold a tenant route that covers the SID.
 
 #include <linux/types.h>
 #include <linux/bpf.h>
@@ -147,10 +148,13 @@ static __always_inline int plugin_h_encaps_v4(struct xdp_md *ctx, struct ethhdr 
 {
     if (entry->policy_id != 0)
         return XDP_DROP;
-    // Handed to the kernel, the outer header would be routed in the tenant
-    // VRF's table (see the differences above).
-    if (vrf_id != 0)
+    // A packet from a tenant AC goes to the built-in H.Encaps (see the
+    // differences above). It reads the same entry from tctx.
+    if (vrf_id != 0) {
+        bpf_tail_call(ctx, &headend_v4_progs, SRV6_HEADEND_BEHAVIOR_H_ENCAPS);
+        // Only reached when the built-in's slot is empty.
         return XDP_DROP;
+    }
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return XDP_DROP;
 

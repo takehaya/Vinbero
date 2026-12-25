@@ -17,9 +17,9 @@ built-in の H.Encaps との違いは次のとおりです。
   plugin は `bpf_redirect` を呼べないので、FIB が最初の segment を解決すると、パケットはカーネルへ渡り、カーネルが転送します。
   built-in は next hop の MAC address を書いて XDP から redirect します。
   plugin は frame の MAC address を変えません。自分宛てでない frame はカーネルが捨てるからです。
-- tenant の VRF は扱いません。tenant の AC (入口の VRF が 0 でないもの) から来たパケットは drop されます。
-  カーネルへ渡すと、外側のヘッダは入ってきた port の VRF の table で引かれます。その table は unreachable の default で終わり、SID を含む tenant の経路を持つこともあります。
+- tenant の VRF は扱いません。tenant の AC (入口の VRF が 0 でないもの) から来たパケットは、`bpf_tail_call` で built-in の H.Encaps に渡します。
   built-in は外側のヘッダを main table で引き、自分で redirect します。
+  カーネルへ渡すと、入口の port が VRF device に enslave されているとき、外側のヘッダはその VRF の table で引かれます。その table は unreachable の default で終わり、SID を含む tenant の経路を持つこともあります。
 
 ## ビルドと登録
 

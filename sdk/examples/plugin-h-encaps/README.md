@@ -22,11 +22,13 @@ Where it differs from the built-in H.Encaps:
   built-in redirects it from XDP with the next hop's MAC addresses. The
   plugin leaves the frame's own, because the kernel drops a frame
   addressed to another host.
-- No tenant VRF. A packet from a tenant AC (an ingress VRF other than 0) is
-  dropped. Handed to the kernel, its outer header would be routed in the
-  VRF table of the port it came in on, which ends in an unreachable default
-  and may hold a tenant route that covers the SID. The built-in looks the
+- No tenant VRF. A packet from a tenant AC (an ingress VRF other than 0)
+  goes to the built-in H.Encaps through `bpf_tail_call`, which looks the
   outer header up in the main table and redirects the packet itself.
+  Handed to the kernel, its outer header would be routed in the VRF table
+  of the ingress port when that port is enslaved to the VRF device, a
+  table that ends in an unreachable default and may hold a tenant route
+  that covers the SID.
 
 ## Build and register
 
