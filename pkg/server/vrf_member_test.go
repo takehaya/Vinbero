@@ -9,9 +9,14 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/config"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/takehaya/vinbero/pkg/vinbero"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // VrfBridgeMemberAdd / Remove drive the bridge ops of the attached facet and
@@ -240,5 +245,18 @@ func TestVrfServer_BridgeMembersChecked(t *testing.T) {
 	}
 	if want := []string{"br100:eth2.100", "br100:eth3.200"}; !slices.Equal(checked, want) {
 		t.Errorf("checked %v, want %v", checked, want)
+	}
+}
+
+// Setup hands the VRF service the L2 circuits' bridge member check, so the
+// members VrfBridgeAttach and VrfBridgeMemberAdd enslave are checked.
+func TestSetupInstallsTheBridgeMemberCheck(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.InternalConfig.Server.BindAddress = lifecycleAddr
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
+	s.SetL2Circuits(vinbero.NewL2Circuits(nil, nil, nil))
+	s.Setup()
+	if s.vrfSrv == nil || s.vrfSrv.bridgeMembers == nil {
+		t.Fatal("Setup did not install the bridge member check")
 	}
 }

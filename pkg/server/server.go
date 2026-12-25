@@ -107,6 +107,7 @@ type Server struct {
 	bgpPolicySrv *BgpPolicyServer
 	srPolicySrv  *SrPolicyServer
 	mupSrv       *MupServer
+	vrfSrv       *VrfServer // set by Setup
 	peerMgr      bgp.PeerManager
 	policyCtrl   bgp.PolicyController
 }
@@ -558,6 +559,7 @@ func (s *Server) Setup() {
 	if s.vrfPolicyStore != nil {
 		vrfServer.SetPolicyStore(s.vrfPolicyStore)
 	}
+	s.vrfSrv = vrfServer
 	path, handler = vinberov1connect.NewVrfServiceHandler(vrfServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered VrfService", zap.String("path", path))
