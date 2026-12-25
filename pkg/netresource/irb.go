@@ -204,11 +204,11 @@ func (m *ResourceManager) bridgeOwnerLocked(bridge string) string {
 // kind: an older vinberod let a bridge with an IRB record be deleted) is
 // dropped from the state with a warning, as a detach of it would do,
 // instead of stopping the start. One whose bridge is closed to an IRB
-// (ErrIRBBridgeClosed) is logged and kept. Any other failure stops it,
-// through fix. The addresses of the namespace are listed once for all of
+// (ErrIRBBridgeClosed) is logged and kept. Any other failure stops it
+// (reconcileFix). The addresses of the namespace are listed once for all of
 // them (linkAddrIndex); when that fails, each bridge's are listed on their
 // own. Callers hold m.mu.
-func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) error) error {
+func (m *ResourceManager) reconcileIRBsLocked() error {
 	if len(m.state.IRBs) == 0 {
 		return nil
 	}
@@ -239,7 +239,7 @@ func (m *ResourceManager) reconcileIRBsLocked(fix func(what string, err error) e
 			continue
 		}
 		if err != nil {
-			return fix("irb "+irb.BridgeName, err)
+			return m.reconcileFix("irb "+irb.BridgeName, err)
 		}
 		kept = append(kept, irb)
 	}

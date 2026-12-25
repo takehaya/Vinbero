@@ -120,16 +120,25 @@ func buildTestIPv4Packet(t *testing.T, srcIP, dstIP net.IP, payload []byte) []by
 	return buf.Bytes()
 }
 
+// runXDP runs prog once on pkt. The 4 zero bytes of metadata vinbero_main
+// writes on entry (src/core/xdp_meta.h) are taken off the output.
 func runXDP(t *testing.T, prog *ebpf.Program, pkt []byte) (uint32, []byte) {
 	t.Helper()
+	ctx := struct{ Data, DataEnd, DataMeta, IngressIfindex, RxQueueIndex, EgressIfindex uint32 }{DataEnd: uint32(len(pkt))}
+	ctxOut := ctx
 	opts := ebpf.RunOptions{
-		Data:    pkt,
-		DataOut: make([]byte, 1500),
-		Repeat:  1,
+		Data:       pkt,
+		DataOut:    make([]byte, 1500),
+		Context:    ctx,
+		ContextOut: &ctxOut,
+		Repeat:     1,
 	}
 	ret, err := prog.Run(&opts)
 	if err != nil {
 		t.Fatalf("VinberoMain.Run: %v", err)
+	}
+	if out := opts.DataOut; ctxOut.Data == 4 && len(out) >= 4 && out[0]|out[1]|out[2]|out[3] == 0 {
+		return ret, out[4:]
 	}
 	return ret, opts.DataOut
 }

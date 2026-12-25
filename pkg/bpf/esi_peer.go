@@ -6,7 +6,7 @@ import (
 )
 
 // CreateEsiPeer records an exact IPv6 source as an RT4 member of an ES.
-// Only the host writes this unpinned map; local attachment is checked by BPF.
+// Only the host writes this map; local attachment is checked by BPF.
 func (m *MapOperations) CreateEsiPeer(esi [ESILen]byte, source [IPv6AddrLen]byte) error {
 	if esi == [ESILen]byte{} {
 		return fmt.Errorf("all-zero ESI is reserved as single-homing sentinel")
@@ -31,4 +31,26 @@ func (m *MapOperations) DeleteEsiPeer(esi [ESILen]byte, source [IPv6AddrLen]byte
 		return fmt.Errorf("failed to delete ESI peer membership: %w", err)
 	}
 	return nil
+}
+
+// EsiPeer is one entry of esi_peer_map: source is an RT4 member of esi.
+type EsiPeer struct {
+	Esi    [ESILen]byte
+	Source [IPv6AddrLen]byte
+}
+
+// ListEsiPeers returns every entry of esi_peer_map. Under graceful restart
+// the map is pinned, so it holds the members the earlier run wrote.
+func (m *MapOperations) ListEsiPeers() ([]EsiPeer, error) {
+	var out []EsiPeer
+	var key BpfEsiPeerKey
+	var present uint8
+	iter := m.objs.EsiPeerMap.Iterate()
+	for iter.Next(&key, &present) {
+		out = append(out, EsiPeer{Esi: key.Esi, Source: key.SrcAddr})
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate esi_peer_map: %w", err)
+	}
+	return out, nil
 }

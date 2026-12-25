@@ -21,10 +21,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// Loopback port the Vinbero PE of the session test below listens on. It must
-// not collide with the ports other packages' tests listen on.
-const attrPE2ListenPort = 10196
-
 // The uDT4 SID FRR advertises with `format usid-f3216`: the wire carries the
 // block+node only, the function uSID (0x0001) travels in the high 16 bits of
 // the 20-bit VPN label (label 16), and the SID Structure is 32/16/16/0 with
@@ -88,6 +84,7 @@ func frrVPNUpdate(t *testing.T, prefix string, label uint32, withStructure bool)
 func startAttrUpdatePipeline(t *testing.T) (*rawSpeaker, <-chan programmedEntry) {
 	t.Helper()
 	ctx := context.Background()
+	attrPE2ListenPort := freePort(t) // the Vinbero PE
 
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65100, zap.NewNop())

@@ -116,7 +116,7 @@ type BpfBumPlan struct {
 	Len        uint16
 	N_uplinks  uint8
 	Shared     uint8
-	Hairpin    uint8
+	Decap      uint8
 	Pad        uint8
 	VrfId      uint32
 	Up         [8]struct {
