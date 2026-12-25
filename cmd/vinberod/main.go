@@ -2247,6 +2247,17 @@ func loadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf
 			Mode:             v.IRB.Mode,
 			ArpNdSuppression: v.IRB.ArpNdSuppression,
 		}, irbOps); err != nil {
+			if errors.Is(err, netresource.ErrIRBBridgeClosed) {
+				// The bridge cannot be a gateway (a CNI L2 network
+				// has it, or IPv6 is off on it; the error says
+				// which): the rest of the node can still start.
+				msg := "Not attaching the configured IRB: its bridge cannot carry a gateway (see the error)"
+				if cur, ok := mgr.Get(v.Name); ok && cur.IRB != nil {
+					msg = "The recorded IRB is not on its bridge, which cannot carry a gateway (see the error); fix the bridge or detach the IRB (vinbero vrf irb-detach)"
+				}
+				lg.Error(msg, zap.String("vrf", v.Name), zap.Error(err))
+				continue
+			}
 			return err
 		}
 	}
