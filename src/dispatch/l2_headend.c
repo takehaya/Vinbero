@@ -53,6 +53,11 @@ static __always_inline void fdb_learn_source(
     __u8 bum_mode,
     __u16 vlan_id)
 {
+    // A group address (the I/G bit) names no single host: as an entry it
+    // would send the BD's broadcast or multicast to one port. The remote
+    // learner, the control plane and the kernel bridge refuse it too.
+    if (eth->h_source[0] & 0x01)
+        return;
     struct fdb_key key = { .bd_id = bd_id };
     __builtin_memcpy(key.mac, eth->h_source, ETH_ALEN);
     struct fdb_entry *existing = bpf_map_lookup_elem(&fdb_map, &key);

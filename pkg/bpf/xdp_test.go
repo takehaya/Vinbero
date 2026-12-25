@@ -831,6 +831,59 @@ func TestXDPProgHeadendL2MacLearning(t *testing.T) {
 	t.Logf("SUCCESS: src MAC %s learned in fdb_map, oif=%d", srcMAC, fdbEntry.Oif)
 }
 
+// A group source MAC (broadcast or multicast) names no single host: the AC
+// side does not learn it, so a later broadcast is not narrowed to one port.
+func TestXDPProgHeadendL2SkipsGroupSourceMAC(t *testing.T) {
+	h := newXDPTestHelper(t)
+	srcAddr, _ := ParseIPv6("fc00::1")
+	segments, numSegments, _ := ParseSegments([]string{"fc00::200"})
+	bdID := uint16(100)
+	h.createHeadendL2Entry(0, 100, srcAddr, segments, numSegments, bdID)
+	h.createHeadendL2Entry(1, 100, srcAddr, segments, numSegments, bdID)
+	dst := net.HardwareAddr{2, 0, 0, 0, 0, 9}
+	for _, src := range []net.HardwareAddr{
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01},
+		{0x33, 0x33, 0x00, 0x00, 0x00, 0x01},
+	} {
+		pkt, err := buildVlanTaggedARPPacket(100, src, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.run(pkt)
+		if e, err := h.mapOps.GetFdb(bdID, src); err == nil {
+			t.Errorf("source %s learned as %+v, want no entry", src, e)
+		}
+	}
+}
+
+// End.DT2 floods a frame to a group MAC even when the FDB holds an entry for
+// that address: one port must not take the BD's broadcast.
+func TestXDPProgEndDT2FloodsGroupDestination(t *testing.T) {
+	bcast := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	h := newXDPTestHelper(t)
+	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2, 100)
+	// As fdb_learn_source wrote it before it refused group sources.
+	if err := h.objs.FdbMap.Put(buildFdbKey(100, bcast), &FdbEntry{Oif: 5, BdId: 100, LastSeen: CurrentKtimeNs()}); err != nil {
+		t.Fatal(err)
+	}
+	pkt, err := buildL2EncapsulatedPacket(
+		net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:100::10"),
+		[]net.IP{net.ParseIP("fd00:1:100::10")}, 0,
+		100, net.ParseIP("10.0.0.1"), net.ParseIP("192.0.2.100"), true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Outer Ethernet, IPv6 and an SRH of one segment precede the inner frame.
+	const inner = 14 + 40 + 8 + 16
+	copy(pkt[inner:inner+6], bcast)
+	// No bridge in the BD: the flood path leaves the frame to the kernel.
+	if ret, _ := h.run(pkt); ret != XDP_PASS {
+		t.Errorf("action %d, want XDP_PASS (flood), not a redirect to the entry's port", ret)
+	}
+}
+
 func TestXDPProgHeadendL2DstMacJudgment(t *testing.T) {
 	h := newXDPTestHelper(t)
 	bdID := uint16(100)

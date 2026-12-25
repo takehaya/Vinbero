@@ -206,6 +206,9 @@ static __always_inline int fdb_forward_local(
 // Looks up destination MAC in fdb_map and returns the appropriate XDP action.
 // es (End.DT2M only, NULL otherwise) names ports the frame must not reach.
 //
+// A group (broadcast or multicast) destination is never looked up and
+// takes the miss path.
+//
 // Returns:
 //   redirect to oif              on local FDB hit (fast path), unless es
 //                                leaves out its port (drop)
@@ -220,6 +223,10 @@ static __always_inline int fdb_forward_l2(
     __u32 bridge_ifindex,
     const struct dt2m_es *es)
 {
+    // A group destination is flooded: no FDB entry may narrow it to one
+    // port or peer.
+    if (inner_eth->h_dest[0] & 0x01)
+        return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
     struct fdb_key dk = { .bd_id = bd_id };
     __builtin_memcpy(dk.mac, inner_eth->h_dest, ETH_ALEN);
 

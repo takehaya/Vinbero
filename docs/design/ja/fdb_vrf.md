@@ -96,7 +96,7 @@ copy device は、vinberod が起動時に作る veth です。相手側の端 (
 
 XDPがbridgeより先にフレームを処理するため、H.Encaps.L2処理時にXDP側でsrc MACを `fdb_map` に書き込みます。bridgeに頼らずXDPだけでFDB構築が可能です。FDBウォッチャーはXDP_PASSで落ちたフレームの学習を補助します。
 
-XDP のローカル学習はリモートエントリを上書きしません。End.DT2で学習されたリモートMACが、H.Encaps.L2側のローカル学習で壊されることを防ぎます。kernel の bridge が port で学習したと通知した MAC はそれを置き換え、受信した RT2 にも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
+XDP のローカル学習はリモートエントリを上書きしません。End.DT2で学習されたリモートMACが、H.Encaps.L2側のローカル学習で壊されることを防ぎます。group bit の立った送信元 MAC (broadcast と multicast) は学習せず、group MAC 宛ての frame は FDB を引かずに flood します。kernel の bridge が port で学習したと通知した MAC はそれを置き換え、受信した RT2 にも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
 
 ### BPF map
 

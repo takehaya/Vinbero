@@ -96,7 +96,7 @@ The same VLAN can be bound to a different BD on each port. Untagged traffic is e
 
 XDP sees frames before the bridge does, so during H.Encaps.L2 processing XDP writes the src MAC into `fdb_map` itself. The FDB can be built by XDP alone, without relying on the bridge. The FDB watcher helps by learning from the frames that XDP handed to the kernel with XDP_PASS.
 
-Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering remote MACs learned by End.DT2. A MAC the kernel bridge reports learning on a port does replace them, and takes the place of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
+Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering remote MACs learned by End.DT2. A source MAC with the group bit (broadcast or multicast) is not learned, and a frame to a group MAC is flooded without an FDB lookup. A MAC the kernel bridge reports learning on a port does replace them, and takes the place of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
 
 ### BPF maps
 
