@@ -17,18 +17,20 @@ SDK ヘッダの使い方と、`VINBERO_PLUGIN` マクロを含む契約の詳�
 
 ```mermaid
 graph LR
-    host1[host1<br/>172.0.1.1] -->|IPv4| router1[router1<br/>H.Encaps]
-    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter]
-    router2 -->|SRv6| router3[router3<br/>End]
-    router3 -->|IPv4| host2[host2<br/>172.0.2.1]
+    host1[host1<br/>fc00:101::1] -->|IPv6| router1[router1<br/>H.Encaps]
+    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter + End]
+    router2 -->|SRv6| router3[router3<br/>fc00:3::3, decap]
 ```
 
 パケットは次の順に流れます。
-1. host1 が ping を送信します。
+1. host1 が fc00:3::3 へ ping6 を送信します。
 2. router1 が Linux の native の H.Encaps でカプセル化します。Segment List は [fc00:2::32, fc00:3::3] です。
 3. router2 (Vinbero XDP) が、fc00:2::32 で plugin に tail call します。
-   - `plugin_counter` がパケットを数えて XDP_PASS を返します。
-4. カーネルのスタックが、残りの SRv6 の処理を続けます。
+   - `plugin_counter` がパケットを数え、`sid_endpoint_progs` にある vinbero の built-in の End に tail call します。
+   - End が segment list を fc00:3::3 に進め、パケットを router3 へ転送します。
+4. router3 は fc00:3::3 を持ち、segment list も終わっているので、カーネルがパケットを decap して ping に応答します。
+
+plugin は `XDP_PASS` を返しません。返すと、パケットは fc00:2::32 を宛先にしたまま router2 のカーネルへ渡り、その SID を持たないカーネルは処理しません。
 
 ## plugin の実装
 
@@ -47,7 +49,9 @@ VINBERO_PLUGIN(plugin_counter)
     if (counter)
         __sync_fetch_and_add(counter, 1);
 
-    return XDP_PASS;
+    // Hand the packet to the built-in End.
+    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
+    return XDP_DROP;
 }
 ```
 
@@ -90,6 +94,10 @@ sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8
 # SID を plugin に向ける
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   sid create --trigger-prefix fc00:2::32/128 --action 32
+
+# router1 の encap の経路を plugin の SID に向ける
+sudo ip netns exec plgcnt-router1 ip -6 route replace fc00:3::/64 \
+  encap seg6 mode encap segs fc00:2::32,fc00:3::3 dev plgcnt-rt1rt2
 ```
 
 ### 3. テスト
