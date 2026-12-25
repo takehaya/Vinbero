@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 )
 
 // Origin identifies what signaled a candidate path (RFC 9256 §2.4).
@@ -81,6 +82,64 @@ type CandidatePath struct {
 	SegmentMeta   []SRPolicySegmentMeta
 	SegmentLists  []WeightedSegmentList
 	LLGRStale     bool
+	// RouteTargets are the headends the candidate path is meant for, by BGP
+	// Identifier: the IPv4 addresses of its IPv4-address-specific Route
+	// Target extended communities (RFC 9830 Section 4.1). An advertised
+	// candidate without one carries the NO_ADVERTISE community instead, so
+	// it reaches only the peers it is sent to directly.
+	RouteTargets []netip.Addr
+	// OtherRouteTargets is set on a received candidate path that carries a
+	// Route Target of another format than IPv4 address. It cannot name a BGP
+	// Identifier, but it still makes the path one with route targets (RFC
+	// 9830 Section 4.2.2).
+	OtherRouteTargets bool
+	// NoAdvertise is set on a received candidate path that carries the
+	// NO_ADVERTISE community.
+	NoAdvertise bool
+	// NotForThisHeadend is set on a received candidate path whose route
+	// targets name other headends only (RFC 9830 Section 4.2.2). It is
+	// valid and kept, but never becomes active here.
+	NotForThisHeadend bool
+}
+
+// ForHeadend reports whether the candidate path is meant for the headend
+// whose BGP Identifier is id: it carries no Route Target, or one of its
+// IPv4-address Route Targets is id (RFC 9830 Section 4.2.2). A received
+// candidate path with neither route targets nor NO_ADVERTISE, which Section
+// 4.2.1 calls malformed, is taken as meant for every headend, as earlier
+// releases sent their SR Policies so.
+func (c CandidatePath) ForHeadend(id netip.Addr) bool {
+	if len(c.RouteTargets) == 0 && !c.OtherRouteTargets {
+		return true
+	}
+	return slices.Contains(c.RouteTargets, id)
+}
+
+// MaxSRPolicyRouteTargets bounds the route targets of an advertised SR
+// Policy, as for other routes, so the UPDATE fits a BGP message.
+const MaxSRPolicyRouteTargets = 128
+
+// ParseSRPolicyRouteTargets parses the route targets of an SR Policy to
+// advertise: each is a headend's BGP Identifier, a non-zero IPv4 address
+// (RFC 9830 Section 4.2.2), and there are at most MaxSRPolicyRouteTargets.
+// The result is sorted and without duplicates, or nil when there are none.
+func ParseSRPolicyRouteTargets(in []string) ([]netip.Addr, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > MaxSRPolicyRouteTargets {
+		return nil, fmt.Errorf("%d route targets, at most %d", len(in), MaxSRPolicyRouteTargets)
+	}
+	out := make([]netip.Addr, 0, len(in))
+	for _, s := range in {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !a.Is4() || a.IsUnspecified() {
+			return nil, fmt.Errorf("route target %q: want the BGP Identifier of a headend, a non-zero IPv4 address", s)
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return slices.Compact(out), nil
 }
 
 // Lists returns the candidate path's Segment Lists as the weighted set to
