@@ -625,9 +625,9 @@ func TestApplyMUP_DSD_SegmentIDCollisionDeterministic(t *testing.T) {
 // A T1ST's NLRI key is {RD, prefix}, so a withdraw from the path the session
 // came from removes it whatever TEID the withdraw carries: GoBGP sends one with
 // the new TEID when its import policy refuses a re-advertisement, and nothing
-// else would remove the downlink afterwards. A withdraw from another path
-// with another TEID is for that path's T1ST (a newer advertisement replaced
-// it) and must not tear down the downlink.
+// else would remove the downlink afterwards. A withdraw from another path,
+// whatever its TEID, is for that path only, and must not tear down the
+// downlink of a path it did not send.
 func TestApplyMUP_T1ST_WithdrawFromOwnPathIgnoresTEID(t *testing.T) {
 	const (
 		rd   = "65100:1"
@@ -648,7 +648,7 @@ func TestApplyMUP_T1ST_WithdrawFromOwnPathIgnoresTEID(t *testing.T) {
 		{"same path, another TEID", 0x100, peer1, true},
 		{"local path, another TEID", 0x100, bgp.PathSource{}, false},
 		{"other peer, another TEID", 0x100, peer2, false},
-		{"other peer, the installed TEID", 0x200, peer2, true},
+		{"other peer, the installed TEID", 0x200, peer2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fh := newFakeHeadend()
@@ -1618,7 +1618,7 @@ func TestApplyMUP_TransposedISDBlocksShorterISD(t *testing.T) {
 // A T1ST's NLRI key is {RD, prefix}, so an advertisement the applier does not
 // install (no VRF imports it, or its TEID is 0) replaces what the same path
 // advertised before, whatever TEID that had. Another path (a different peer or
-// path ID) removes the session only when the TEIDs match.
+// path ID) did not send the session's route, so it leaves it, whatever its TEID.
 func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T) {
 	const (
 		rd  = "65100:1"
@@ -1638,7 +1638,7 @@ func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T
 		{"unimported with a new TEID, same path", 0x200, testRTDirect, peer1, 0},
 		{"unimported with a new TEID, other peer", 0x200, testRTDirect, peer2, 1},
 		{"unimported with a new TEID, other path ID", 0x200, testRTDirect, peer1Path2, 1},
-		{"unimported with the same TEID, other peer", 0x100, testRTDirect, peer2, 0},
+		{"unimported with the same TEID, other peer", 0x100, testRTDirect, peer2, 1},
 		{"TEID 0, same path", 0, testRTInterwork, peer1, 0},
 		{"TEID 0, other peer", 0, testRTInterwork, peer2, 1},
 	} {
