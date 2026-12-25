@@ -346,7 +346,10 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 		if withdraw {
 			st.dropPath(cid, src)
 		} else {
-			if err := ValidateSRPolicyCandidate(cp); err != nil {
+			// A path whose lists were all refused is logged, once per change,
+			// by logInvalidSegmentLists with the reasons instead.
+			allRefused := len(cp.SegmentLists) == 0 && len(cp.InvalidSegmentLists) > 0
+			if err := ValidateSRPolicyCandidate(cp); err != nil && !allRefused {
 				t.logger.Warn("SR Policy candidate path is not installable",
 					zap.Uint32("color", p.Color), zap.Stringer("endpoint", p.Endpoint),
 					zap.Uint32("distinguisher", cp.Distinguisher), zap.Stringer("origin", cp.Origin),

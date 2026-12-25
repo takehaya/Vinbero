@@ -178,13 +178,35 @@ func TestDecodeSRPolicy_NoTunnelIsRecorded(t *testing.T) {
 	}
 }
 
+// typeJ is a Type J segment as RFC 9831 Section 2.8 puts it on the wire with
+// its SRv6 SID: an IPv6 link-local adjacency (interface IDs and node
+// addresses of both ends) and the SID, 58 octets of value.
+type typeJ struct {
+	gobgppkt.TunnelEncapSubTLV
+	sid netip.Addr
+}
+
+func (j *typeJ) Serialize() ([]byte, error) {
+	v := make([]byte, 58)
+	v[0] = 0x20 // S-flag: the SRv6 SID is present
+	copy(v[6:22], netip.MustParseAddr("fe80::1").AsSlice())
+	copy(v[26:42], netip.MustParseAddr("fe80::2").AsSlice())
+	copy(v[42:58], j.sid.AsSlice())
+	return append([]byte{byte(gobgppkt.TypeJ), byte(len(v))}, v...), nil
+}
+func (j *typeJ) DecodeFromBytes([]byte) error { return errors.New("not decoded") }
+func (j *typeJ) Len() int                     { return 60 }
+func (j *typeJ) String() string               { return "Type J" }
+func (j *typeJ) MarshalJSON() ([]byte, error) { return []byte(`"Type J"`), nil }
+
 // GoBGP does not decode segments of Type C to K. With RFC 7606 error
 // handling, which GoBGP turns on for every neighbor by default, it discards
 // the Tunnel Encapsulation attribute that carries one and keeps the session
 // and the NLRI. The path then reaches Vinbero without a tunnel and its
 // candidate is invalid, never installed with the Type J segment left out.
-// Should GoBGP start handing these segments over, this test fails and
-// decodeSegment has to learn them.
+// The segment here is a well-formed Type J with its SRv6 SID; should GoBGP
+// start handing such segments over, this test fails and decodeSegment has to
+// learn them.
 func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
 	p, err := encodeSRPolicyPath(bgp.SRPolicy{
 		Color:            100,
@@ -198,19 +220,24 @@ func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeSRPolicyPath: %v", err)
 	}
-	// The UPDATE Vinbero itself sends for the policy (ORIGIN, NO_ADVERTISE,
-	// Tunnel Encapsulation, MP_REACH_NLRI).
+	// Put the Type J between the two Type B segments of the UPDATE Vinbero
+	// itself sends for the policy (ORIGIN, NO_ADVERTISE, Tunnel
+	// Encapsulation, MP_REACH_NLRI).
+	tlvs, _ := findSRPolicyTunnel(p.Attrs)
+	var list *gobgppkt.TunnelEncapSubTLVSRSegmentList
+	for _, tlv := range tlvs {
+		if l, ok := tlv.(*gobgppkt.TunnelEncapSubTLVSRSegmentList); ok {
+			list = l
+		}
+	}
+	if list == nil || len(list.Segments) != 2 {
+		t.Fatalf("encoded tunnel = %v, want one list of two segments", tlvs)
+	}
+	list.Segments = slices.Insert(list.Segments, 1, gobgppkt.TunnelEncapSubTLVInterface(&typeJ{sid: netip.MustParseAddr("fd00:5::e")}))
 	raw, err := gobgppkt.NewBGPUpdateMessage(nil, p.Attrs, nil).Serialize()
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
-	// The Type B segment sub-TLV: type 13, length 18, flags, reserved, SID.
-	sid := netip.MustParseAddr("fd00:1::2").AsSlice()
-	at := slices.Index(windows(raw, 4+len(sid)), string(append([]byte{13, 18, 0, 0}, sid...)))
-	if at < 0 {
-		t.Fatal("Type B segment not found in the UPDATE")
-	}
-	raw[at] = 15 // Type J
 	msg, err := gobgppkt.ParseBGPMessage(raw)
 	var me *gobgppkt.MessageError
 	if !errors.As(err, &me) || me.ErrorHandling != gobgppkt.ERROR_HANDLING_ATTRIBUTE_DISCARD {
@@ -225,15 +252,6 @@ func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
 	if len(cp.InvalidSegmentLists) != 1 || cp.InvalidSegmentLists[0].Index != 0 {
 		t.Errorf("invalid lists = %v, want the missing tunnel", cp.InvalidSegmentLists)
 	}
-}
-
-// windows returns every n-byte window of b as a string, by start offset.
-func windows(b []byte, n int) []string {
-	var out []string
-	for i := 0; i+n <= len(b); i++ {
-		out = append(out, string(b[i:i+n]))
-	}
-	return out
 }
 
 // A non-IPv6 (IPv4) transport SID makes the whole segment list unusable: the

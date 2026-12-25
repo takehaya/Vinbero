@@ -34,6 +34,9 @@ func TestSRPolicyTable_CandidateWithOnlyInvalidListsIsListedAndLoggedOnce(t *tes
 	if n := logs.FilterMessage(msg).Len(); n != 1 {
 		t.Errorf("refusal logged %d times for one path sent twice, want 1", n)
 	}
+	if n := logs.FilterMessage("SR Policy candidate path is not installable").Len(); n != 0 {
+		t.Errorf("a path with only refused lists was also logged %d times as not installable, want 0", n)
+	}
 
 	for _, c := range tbl.list()[0].Candidates {
 		want := []bgp.InvalidSegmentList(nil)
