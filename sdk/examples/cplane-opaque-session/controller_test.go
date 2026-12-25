@@ -239,8 +239,9 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 		Kind:     cplane.EventLocalSID,
 		LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: ""},
 	}})
-	if host.commits[cplane.Kind(3)] != 3 {
-		t.Fatalf("advertise commits after revocation = %d, want 3", host.commits[cplane.Kind(3)])
+	// The aux update on the mismatch advertised again, then the revocation withdrew.
+	if host.commits[cplane.Kind(3)] != 4 {
+		t.Fatalf("advertise commits after revocation = %d, want 4", host.commits[cplane.Kind(3)])
 	}
 }
 
@@ -776,5 +777,32 @@ func TestController_TooManySessionArguments(t *testing.T) {
 	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for [%d]", maxSessionArgs, maxSessionArgs+1)
 	if !slices.Contains(warnings, want) {
 		t.Errorf("warnings %q, want %q", warnings, want)
+	}
+}
+
+// Every local SID declaration made once the SID is known is followed by the
+// advertisements. The host keeps only the newest held declaration of a kind
+// and moves it to the end, so a version change handled after a replay end but
+// before publication would otherwise put the advertisement before the SID.
+func TestController_AdvertisesAfterEveryLocalSIDDeclaration(t *testing.T) {
+	host := newFakeHost()
+	cfg := strings.Replace(retryConfig, `"max_ver": 2,`, `"max_ver": 2, "input_context": "peer-sessions",`, 1)
+	ctrl, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	host.applied = nil
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 3, 3)})
+	if n := len(host.applied); n == 0 || host.applied[n-1] != cplane.Advertise || !slices.Contains(host.applied, cplane.LocalSIDs) {
+		t.Fatalf("a version change declared %v, want the local SID and then the advertisements", host.applied)
+	}
+	host.applied = nil
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 1, 2)})
+	ctrl.Tick(1)
+	if !slices.Equal(host.applied, []cplane.Kind{cplane.Groups, cplane.LocalSIDs, cplane.Advertise}) {
+		t.Fatalf("a retried aux declared %v, want the groups, then the local SID and the advertisements", host.applied)
 	}
 }

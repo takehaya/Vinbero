@@ -367,6 +367,12 @@ func (c *Controller) applyLocalSID(agreedVer uint8) error {
 	}
 	c.agreedVer = agreedVer
 	c.sidOwed = false
+	// The host holds declarations until a replay is published and keeps
+	// only the newest of each kind, moved to the end: advertising again
+	// keeps the advertisement after the local SID it names.
+	if c.localSID != "" {
+		c.advDirty = true
+	}
 	return nil
 }
 
