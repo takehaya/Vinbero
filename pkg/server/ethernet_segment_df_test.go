@@ -46,8 +46,8 @@ func TestEthernetSegmentServer_CreateAnswersWithMapDF(t *testing.T) {
 	}
 }
 
-// es df-set and es df-clear write through the applier's election lock.
-func TestEthernetSegmentServer_SetDfWritesUnderElectionLock(t *testing.T) {
+// es df-set and es df-clear write through the applier.
+func TestEthernetSegmentServer_SetDfWritesThroughTheApplier(t *testing.T) {
 	m := memEsiMap{}
 	s := NewEthernetSegmentServer(nil, nil, nil, zap.NewNop())
 	esi, _ := bpf.ParseESI("01:00:00:00:00:00:00:00:01:00")
@@ -68,12 +68,37 @@ func TestEthernetSegmentServer_SetDfWritesUnderElectionLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	if calls != 2 {
-		t.Errorf("operator DF writes through the election lock = %d, want 2", calls)
+		t.Errorf("operator DF writes through the applier = %d, want 2", calls)
+	}
+}
+
+// es df-set answers with the DF esi_map holds once the applier is done, as
+// es create does: election may have written another one meanwhile.
+func TestEthernetSegmentServer_SetDfAnswersWithMapDF(t *testing.T) {
+	m := memEsiMap{}
+	esi, _ := bpf.ParseESI("01:00:00:00:00:00:00:00:01:00")
+	m[esi] = bpf.EsiEntry{LocalAttached: 1}
+	elected, _ := bpf.ParseIPv6("fc00:1::1")
+	s := NewEthernetSegmentServer(nil, nil, nil, zap.NewNop())
+	s.SetOperatorDFWrite(func(esi [bpf.ESILen]byte, write func() error) error {
+		if err := write(); err != nil {
+			return err
+		}
+		_, err := m.SetEsiDfPe(esi, elected) // an RT4 elected meanwhile
+		return err
+	})
+	s.SetSegments(vinbero.NewEthernetSegments(m, nil, zap.NewNop()))
+	resp, err := s.EsSetDf(context.Background(), connect.NewRequest(&v1.EsSetDfRequest{Esi: "01:00:00:00:00:00:00:00:01:00", DfPeSrcAddr: "fc00:2::2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.Msg.Updated.DfPeSrcAddr; got != "fc00:1::1" {
+		t.Errorf("df-set answered DF %s, want fc00:1::1 that esi_map holds", got)
 	}
 }
 
 // lockCheckingEsiMap fails the test when the DF is written outside the
-// election lock.
+// applier's operatorDF.
 type lockCheckingEsiMap struct {
 	memEsiMap
 	locked *bool
@@ -82,7 +107,7 @@ type lockCheckingEsiMap struct {
 
 func (l lockCheckingEsiMap) SetEsiDfPe(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
 	if !*l.locked {
-		l.t.Error("DF written outside the election lock")
+		l.t.Error("DF written outside the applier's operatorDF")
 	}
 	return l.memEsiMap.SetEsiDfPe(esi, df)
 }

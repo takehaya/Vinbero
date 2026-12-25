@@ -328,6 +328,10 @@ type PeerStatus struct {
 	BfdEnabled        bool
 	Bfd               *BfdPeerConfig
 	BfdState          *BfdPeerState
+	// PendingReason is set for an unnumbered peer that is not added to the
+	// speaker yet: why its last try failed (the link is down, its neighbor
+	// is not known yet or not unique, its MD5 secret cannot be read).
+	PendingReason string
 }
 
 type ResetDirection uint8
@@ -339,9 +343,18 @@ const (
 	ResetSoftBoth
 )
 
+// UpdatePeerResult is the outcome of PeerManager.UpdatePeer.
 type UpdatePeerResult struct {
+	// NeedsSoftResetIn is true when GoBGP says the update needs an inbound
+	// soft reset (the peer's policy differs from the one GoBGP stored at the
+	// peer's last add or update) and none has been done for it yet.
 	NeedsSoftResetIn bool
 }
+
+// ErrPeerSoftResetFailed wraps the error of the inbound soft reset that
+// UpdatePeer does after an update when asked to. The update itself is in
+// effect: callers record it and report the reset error.
+var ErrPeerSoftResetFailed = errors.New("bgp: peer updated, but its soft reset in failed")
 
 // TcpAoKeySummary is the read-only metadata of one key in a TCP-AO keychain.
 // Raw master keys are never returned.
@@ -367,6 +380,9 @@ type Session interface {
 
 type PeerManager interface {
 	Session
+	// UpdatePeer applies p to a live peer. With doSoftResetIn it also does
+	// the inbound soft reset that the update needs, if any; an error that
+	// wraps ErrPeerSoftResetFailed means only that reset failed.
 	UpdatePeer(ctx context.Context, p PeerConfig, doSoftResetIn bool) (UpdatePeerResult, error)
 	ResetPeer(ctx context.Context, neighbor string, dir ResetDirection, communication string) error
 	EnablePeer(ctx context.Context, neighbor string) error

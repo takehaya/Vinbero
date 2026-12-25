@@ -124,6 +124,13 @@ type Applier struct {
 	vpnQuietDenied int
 	vpnGroups      *vpnGroupTable
 	rt5GW          *rt5GWState
+	// irbUnimported holds the route target sets of the RT2s with an L3 SID
+	// that no L3 VRF imported, so each set is logged once
+	// (noteIRBHostRouteUnimported). Guarded by vpnMu.
+	irbUnimported map[string]struct{}
+	// evpnL3DefaultLogged says noteEVPNL3Default has logged since EVPN L3
+	// routes last were not default-allow. Guarded by vpnMu.
+	evpnL3DefaultLogged bool
 	// mupDefaultAllow forces every MUP session route through the historical
 	// default-allow path even when some VRF binding has declared a mup_ipv*
 	// family. It is the escape hatch for the asymmetric-expansion case where
@@ -134,6 +141,9 @@ type Applier struct {
 	// builtinBehaviors are the endpoint behaviors the applier recognizes;
 	// nil accepts every behavior. See WithBuiltinEndpointBehaviors.
 	builtinBehaviors map[uint16]struct{}
+	// claimedBehavior reports whether a plugin holds a codepoint; nil when
+	// none can. See SetClaimedEndpointBehaviors.
+	claimedBehavior atomic.Pointer[func(uint16) bool]
 	// MUP receive state, guarded by mupMu: the GoBGP RouteHandler goroutine
 	// applies routes (applyMUP), and VrfBgpService mutations re-reconcile
 	// installed downlinks when a binding's GTP4 source prefix changes
@@ -153,8 +163,8 @@ type Applier struct {
 	mupT1ST      map[mupT1STKey]*mupSessionState
 	mupT2ST      map[mupT2STKey]*mupSessionState
 	mupSlots     mupSlotTable
-	mupISD       map[mupISDKey]mupISDEntry
-	mupDSD       map[mupDSDKey]mupDSDEntry
+	mupISD       map[mupISDKey]*mupISDEntry
+	mupDSD       map[mupDSDKey]*mupDSDEntry
 	mupGateRefs  map[mupGateKey]int
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]struct{}
@@ -231,8 +241,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		evpn:         newEVPNTable(),
 		mupT1ST:      make(map[mupT1STKey]*mupSessionState),
 		mupT2ST:      make(map[mupT2STKey]*mupSessionState),
-		mupISD:       make(map[mupISDKey]mupISDEntry),
-		mupDSD:       make(map[mupDSDKey]mupDSDEntry),
+		mupISD:       make(map[mupISDKey]*mupISDEntry),
+		mupDSD:       make(map[mupDSDKey]*mupDSDEntry),
 		mupGateRefs:  make(map[mupGateKey]int),
 		mupGateDebt:  make(map[mupGateKey]int),
 		mupT1STStale: make(map[mupT1STEntry]struct{}),
@@ -293,7 +303,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		// After the groups, whose paths may name a policy id, are gone.
 		a.srPolicy.removeEarlierRun()
 		a.removeEarlierRunUnicast()
-		a.removeEarlierRunIRBNeighbors()
+		// The SVI neighbours of the earlier run went at the start
+		// (PurgeEarlierRunSVINeighbors).
 	}
 	return a
 }
@@ -383,7 +394,7 @@ func (a *Applier) Apply(ev bgp.RouteEvent) {
 	case ev.EVPN != nil:
 		a.applyEVPN(ev)
 	case ev.MUP != nil:
-		a.applyMUP(ev.Family, ev.MUP, ev.Source, ev.IsWithdraw)
+		a.applyMUP(ev.Family, ev.MUP, mupPathOrigin{source: ev.Source, llgrStale: ev.LLGRStale}, ev.IsWithdraw)
 	}
 }
 
@@ -417,20 +428,31 @@ func (a *Applier) ApplyLocalSRPolicyCapped(p bgp.SRPolicy, max uint32) error {
 }
 
 // QuietVPNDenials runs replay with per-route import-RT denials summarized in
-// one log line. A loc-rib replay revisits every route a VRF does not import,
-// so warning for each would repeat the whole rib. replay must hold off live
-// delivery for its duration, as ReplayBuiltin does.
+// one log line: VPN and EVPN RT5 routes no VRF imports, and EVPN RT1, RT2 and
+// RT3 routes no bridge domain imports. A loc-rib replay revisits every route
+// this PE does not import, so warning for each would repeat the whole rib.
+// replay must hold off live delivery for its duration, as ReplayBuiltin does.
 func (a *Applier) QuietVPNDenials(replay func() error) error {
 	a.vpnMu.Lock()
 	a.vpnQuiet, a.vpnQuietDenied = true, 0
 	a.vpnMu.Unlock()
+	a.evpnMu.Lock()
+	a.evpn.quiet, a.evpn.quietDenied = true, 0
+	a.evpnMu.Unlock()
 	err := replay()
 	a.vpnMu.Lock()
 	denied := a.vpnQuietDenied
 	a.vpnQuiet = false
 	a.vpnMu.Unlock()
+	a.evpnMu.Lock()
+	evpnDenied := a.evpn.quietDenied
+	a.evpn.quiet = false
+	a.evpnMu.Unlock()
 	if denied > 0 {
 		a.logger.Info("VPN loc-rib replay dropped routes no VRF imports", zap.Int("routes", denied))
+	}
+	if evpnDenied > 0 {
+		a.logger.Info("EVPN loc-rib replay dropped routes no bridge domain imports", zap.Int("routes", evpnDenied))
 	}
 	return err
 }
@@ -521,6 +543,9 @@ func (a *Applier) SetEarlierFDBRemoved(f func()) {
 // hold vpnMu.
 func (a *Applier) flushVPNFreedLocked() {
 	t := a.vpnGroups
+	if a.rt5GW.takeReplayOwed() {
+		t.replay[bgp.FamilyEVPN] = struct{}{}
+	}
 	if a.replaying.Load() {
 		return
 	}
@@ -858,15 +883,27 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 		u.setPath(prefix, src, nextHop, llgrStale)
 	}
 	if err := a.writeUnicastLocked(prefix); err != nil {
-		msg := "install unicast route"
-		if len(u.paths[prefix]) == 0 {
-			msg = "withdraw unicast route"
-		}
-		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
+		a.logUnicastWriteError(prefix, err)
 		return
 	}
 	if r, ok := u.installed[prefix]; ok {
 		a.logger.Info("unicast route installed", r.logFields(prefix)...)
+	}
+}
+
+// logUnicastWriteError logs the failed write of prefix's route with its
+// prefix, unless the install awaits the copy of the main table, which the
+// write after the copy is filled reports if it is refused again, or was
+// logged already. Callers hold a.unicast.mu.
+func (a *Applier) logUnicastWriteError(prefix netip.Prefix, err error) {
+	switch {
+	case errors.Is(err, errAwaitingCopy):
+		a.logger.Debug("unicast route waits for the routes its next hops are resolved over", zap.String("prefix", prefix.String()), zap.Error(err))
+	case errors.Is(err, errReported):
+	case len(a.unicast.paths[prefix]) == 0:
+		a.logger.Error("withdraw unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
+	default:
+		a.logger.Error("install unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
 	}
 }
 

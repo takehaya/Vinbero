@@ -18,13 +18,13 @@ func TestPruneDevicesConfirmsUnderLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	v.pruneDevices(map[string]int{}) // a dump from before both attachments
+	v.pruneDevices(map[string]int{}, ops) // a dump from before both attachments
 	if len(v.attached) != 2 {
 		t.Fatalf("attachments made after the dump were dropped: %v", v.attached)
 	}
 
 	delete(ops.ifindexes, "veth2")
-	v.pruneDevices(map[string]int{})
+	v.pruneDevices(map[string]int{}, ops)
 	if _, ok := v.attached["veth2"]; ok || len(v.attached) != 1 {
 		t.Errorf("attachments = %v, want only veth1", v.attached)
 	}

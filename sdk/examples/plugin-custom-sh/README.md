@@ -42,6 +42,8 @@ vinbero stats show
 ## Limitations
 
 - The plugin runs only at HOOK BETA (post-BD-forwarding). It is not called on the `dst==LOCAL` or BUM paths, which wait for HOOK ALPHA in Phase 3+.
+- `vinbero_l2_dst_peer_esi` answers per peer, not per MAC. The dispatcher reaches the plugin only for a peer whose mode is its slot, which BGP never sets (an operator sets it with `bd-peer create --mode`), so it gets the ESI given to that peer with `bd-peer create --esi`. That ESI declares that all of the peer's ports in the BD are on that segment.
+  The plugin therefore drops known unicast from an AC on that segment to every MAC behind the peer, by the same rule by which the built-in BUM path copies nothing to the peer. Give a peer an ESI only when all of its ports in the BD are on the segment.
 - `vinbero_l2_dst_peer_esi` assumes that the inner Ethernet header and an FDB entry exist.
   On an FDB miss, that is, for a flow not yet learned, dst_esi comes back all zero and the filter passes the frame.
 - Overriding the DF election logic is out of scope for this sample; that needs Phase 3 HOOK ALPHA and a control plane plugin.

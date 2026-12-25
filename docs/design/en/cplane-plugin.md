@@ -643,8 +643,14 @@ period, more may be deleted than when the instance does not change.
 
 When two paths map to the same source handle, the handle is not treated as valid, the groups
 that name it are deleted, and an error is logged once. When the recorded paths exceed 4 times
-`max_paths`, it is treated as input loss, and no source is valid until the next replay
-starts. The composition headend, groups that name no sources, local SIDs and advertisements
+`max_paths` plus 512 (the live events the queue and the hold keep), it is treated as input loss,
+and no source is valid until the next replay starts. A path that no group names, that the plugin
+is not shown and that has no event in flight is not recorded for an event that puts it in no
+context (a route no grant matches), and the host does not queue such an event, so a full queue
+cannot lose the input to it. Such events are recorded and queued as others are while a replay's
+start is queued or the replay is not published yet. They are queued without a record while the
+recorded paths are over the bound, and when the input policy cannot compute the contexts of a path
+the host encoded, so that the worker fails the input on it. The composition headend, groups that name no sources, local SIDs and advertisements
 are outside the scope of this section.
 
 ### Input loss and T_stale
@@ -692,16 +698,20 @@ passes them to the new instance at takeover. Traps are recorded the same way. Gr
 previous instance made deletion targets are deleted before the takeover.
 
 Outputs that name no sources (composition, groups that name no sources, groups restored after
-a daemon restart, service entries, advertisements, local SIDs) are handled strictly as before.
-The host deletes them, and until the deletion finishes it holds cleanup pending and stops
-publication. Under `KEEP` and `REMOVE`, this deletion keeps the headend of groups that name
-sources. Even if the deletion fails, the groups that were to be deleted are removed from the
-record and are not written back by a later full apply. In addition to the worker's timer, the
-sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
+a daemon restart, service entries, advertisements, local SIDs) are deleted by the host, and
+until the deletion finishes it holds cleanup pending and stops publication. There is one
+exception. After a daemon restart, and only under `KEEP`, this deletion leaves out the headend,
+local SIDs and EVPN entries that the previous run left
+([daemon restart and restored groups](#daemon-restart-and-restored-groups)). Under `KEEP` and
+`REMOVE`, this deletion keeps the headend of groups that name sources. Even if the deletion
+fails, the groups that were to be deleted are removed from the record and are not written back
+by a later full apply. In addition to the worker's timer, the sweeper retries this deletion
+with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
 name no sources are deleted, and groups that name sources are kept and declared again in the
-restart's replay. However, if the trapped delivery contained an event that withdraws a source,
+restart's replay. The exception above holds here too: under `KEEP`, what the previous run left
+stays. However, if the trapped delivery contained an event that withdraws a source,
 the groups that name that source are deleted before the restart (see the source withdrawal
 section). Groups the replay has not yet reached are treated as affected from the time of the trap.
 Even if the replay keeps failing, they disappear after T_stale under `KEEP` and at once under
@@ -730,6 +740,13 @@ before all of the owner's outputs are deleted. These are invalid input, an event
 identifier, exceeding `max_paths`, the plugin's `INPUT_INCOMPLETE`, and exceeding the limit of
 recorded paths. Even when this fault happens in the middle of a deletion that keeps groups that
 name sources, local SIDs are released after all groups are deleted.
+A path whose NLRI the host decoded but cannot encode again (a MUP route with octets past its
+fields, for example) keeps the identifier the host derives from the decoded fields; it is in no
+context, and a plugin that was shown the path gets its withdrawal. An event whose encoding failed
+and whose identifier cannot be derived either is not a fault: the plugin could not name its path,
+so the host skips it, live and in a replay, logs a warning (the first and every 1,000th) and counts
+it in `UnnamedRoutes` of the plugin's stats in `Manager.StatsFor`, which the API does not carry.
+Such a live event is not queued, so it is never dropped and cannot fill the queue.
 
 The input comes back when the plugin has taken the whole replay after the fault and that replay
 is published. A live event does not bring it back. When the limit of recorded paths is exceeded,
@@ -745,18 +762,27 @@ since, starts again from 1 second. When a replay for an input loss or a trap is 
 the fault neither cancels nor delays it, and an input loss after the fault is replayed at once as
 well.
 
-A plugin that stays over its limit gets one replay every 5 minutes. In one replay the host reads
+A plugin that stays over its limit gets one replay every 5 minutes. The wait counts from the
+batch that failed, not from the end of its replay, so a replay whose remaining routes take longer
+than the wait is followed by the next one as soon as it ends. In one replay the host reads
 the routes of the plugin's families from the rib and makes them events (10,000 events for 10,000
 routes), matches them against the input policy and hands up to `max_paths` paths to the plugin.
-A batch that contains a path over the limit fails without reaching the plugin. After the failure,
-each later batch runs the output deletion again (nothing is left to delete). While the replay waits,
-`delivery_idle` is false.
+A batch that contains a path over the limit fails without reaching the plugin. The output deletion
+runs once for the failure: the later batches that fail again, and the live events until the next
+replay, delete nothing more, and a replay that fails again runs it once more. A deletion that failed
+is retried until it succeeds. While the replay waits, `delivery_idle` is false.
 
 The host logs the cause as a warning once per fault, and not again when a replay fails again for
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
 plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
 number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a reason is
-`the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
+`the plugin reported its input incomplete`. However many `INPUT_INCOMPLETE` results one status
+holds, the input fails once, for the reason of the first result (cut at 512 bytes). Before it
+decodes a status the host cuts its results to the number of events it delivered plus one, for a result
+about the whole batch such as the `INPUT_INCOMPLETE` the SDK's resolver adds after the result of each event
+when its work budget runs out. The first `INPUT_INCOMPLETE` is kept even past that number. `QUARANTINE`
+results are counted (`quarantined`) and logged in one line per batch, at most once a minute while
+the same reason repeats. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done
 cannot be published, so the host replays once more after the deletion. Unless a replay is already
 asked for, that replay waits as one after a replay that failed again (from 1 second after an input
@@ -800,8 +826,9 @@ the host now takes over the headend without deleting it.
   that it declared groups with keys in the previous run. It is limited to registrations where
   no plugin of the same name is running in this daemon: the restore at daemon startup, and an
   operator registering again a plugin that could not be restored. When there is no mark (an
-  upgrade from a build before the mark was written) or the mark cannot be read, the outputs are
-  deleted as before.
+  upgrade from a build before the mark was written) or the mark cannot be read, the headend
+  entries are deleted as before. The local SIDs are kept as described below with or without the
+  mark.
 - On restore, among the owner's headend entries, those within the new registration's scope
   become one group per output. These groups have no sources. Local SIDs remaining in the
   persistent inventory that are within the new registration's scope are also kept rather than
@@ -814,7 +841,8 @@ the host now takes over the headend without deleting it.
   synchronization is settled. If graceful restart is disabled, it counts as settled at
   startup. The first complete declaration of a replay started after it is settled deletes the
   groups that were not taken over. Whatever happens to the replay, the remaining restored groups
-  and local SIDs not yet taken over are deleted 5 seconds after it is settled.
+  and local SIDs not yet taken over are deleted 5 seconds after it is settled. A declaration of
+  local SIDs that leaves a restored SID out deletes it at once.
 
 With `settings.graceful_restart.enabled`, the EVPN entries of a plugin (`PluginEvpnForward`)
 are kept across the daemon's restart in the same way. This needs no mark, because a composition
@@ -842,20 +870,58 @@ states all of the plugin's EVPN entries each time.
   settled. A deletion that fails is tried again every second.
 - Until they are deleted, the kept entries are held beside the declared ones, so for that
   time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
-- A flush of the owner (unregistration, registering again while running, input cleanup)
-  deletes the kept entries with the rest.
+- A flush of the owner (unregistration, registering again while running) deletes the kept
+  entries with the rest. Whether an input cleanup keeps them depends on `on_input_loss`, as
+  described next.
+
+When the daemon restarts, the peers send their routes again all at once, and that is when a
+plugin's queue is most likely to overflow. What happens to the outputs the previous run left
+(headend, local SIDs, and the EVPN entries kept under graceful restart) when the queue overflows
+or an instance traps while they exist depends on `on_input_loss`.
+
+| `on_input_loss` | Outputs the previous run left |
+|---|---|
+| `KEEP` (default) | Kept. Only the limits after a restart described above delete them |
+| `REMOVE` | Deleted at once, together with the other outputs that name no sources |
+| `STRICT` | Deleted at once, together with all of the plugin's outputs |
+
+- `KEEP` keeps them because, until the routes have been read again, the host cannot tell whether
+  an output of the previous run is still correct. What the dropped events said is settled by the
+  replay's declaration, as in a restart that loses no input. Dropped events are counted in
+  `dropped_events` and made up for by a replay.
+- Outputs that a declaration naming no sources had taken over are not deleted under `KEEP`
+  either: they go back to the restored state with the value written last. Outputs that such a
+  declaration created in this run are deleted. An output taken over by a group that names
+  sources is handled as part of that group (see the input loss and T_stale section).
+- A kept local SID keeps its address and waits to be declared again, also when a declaration of
+  this run changed its settings at that address. A local SID of the previous run that is draining
+  goes on draining, whichever run began the drain. When a declaration of this run moved a local
+  SID to another address, the SID at the new address is an output of this run.
+- An output of the previous run that a declaration of this run deleted is an output of this run
+  when it is declared again. When everything the previous run left had been taken over and the
+  plugin is registered again while running, the new registration counts all of it as outputs of
+  this run.
+- `KEEP` protects these outputs only for a time. The headend and EVPN entries are protected until
+  the first complete declaration of a replay started after synchronization is settled has been
+  applied, or until 5 seconds after it is settled, whichever comes first. Local SIDs are
+  protected until 5 seconds after it is settled. A queue overflow after that deletes them like
+  the other outputs that name no sources.
+- When the plugin stops, and for faults where the host cannot show correct input, everything is
+  deleted under any setting, including what the previous run left.
 
 There are three limits an operator sees.
 
 - The limit after settlement is fixed at 5 seconds and cannot be changed by configuration.
   Outputs the replay did not declare again within those 5 seconds (including local SIDs not
   yet taken over) disappear for a while and are written again when they are declared.
-- If input is lost, including by a queue overflow, while restored groups or local SIDs not
-  yet taken over exist, the restored groups and those local SIDs disappear together with the
-  other outputs. They do not come back until the replay declares them again.
+- When `on_input_loss` is `REMOVE` or `STRICT`, a queue overflow while outputs of the previous
+  run exist deletes those outputs, and they do not come back until the replay declares them
+  again. Only `KEEP` protects them from the burst of routes after a restart.
 - Only registrations where no plugin of the same name is running take over. Registering
   again, while it is running, a plugin that has restored groups or local SIDs not yet taken
-  over deletes all of the owner's outputs and rebuilds them from the new registration's replay.
+  over deletes the restored groups and the owner's other outputs and rebuilds them from the new
+  registration's replay. Its local SIDs within the new scope are kept as for any replacement of
+  a plugin with an input policy, and go if the replay does not declare them within 5 seconds.
 
 ## ABI
 
@@ -893,6 +959,13 @@ What the host provides. All are imported from the `vinbero` module.
 neither stdout nor a filesystem, so without log a plugin author has no way to investigate.
 Without a clock, liveness logic cannot be written. No other nondeterministic input is added
 until it is needed.
+
+A `log` line holds at most 4096 bytes, and lines past 64 a second are dropped, with one line the
+next second giving the number dropped. The warnings for an `apply_begin`, `apply_put` or
+`apply_commit` the host refused are written per kind for the first refusal and whenever the error
+changes; while the same error repeats it is counted and written at most once a minute with that count
+(`repeated`); the line of a changed error carries the number of failures not written since the line before (`unlogged_before`). Errors that differ only in their numbers (a transaction id, a count) are the same error. A line for a changed error counts against the same limit as `log`, and a string the
+plugin chose is cut at 512 bytes where the host quotes it.
 
 In the daemon, `on_tick` and `now_monotonic` share the same clock from startup, and
 recreating an instance does not move its origin. In the harness, the time advanced with
@@ -1127,6 +1200,9 @@ this window. Declaring the same prefix in the global VRF and in another VRF give
 encapsulates packets arriving from a tenant port is declared in that VRF
 ([vrf.md](vrf.md#vrfs-of-headend-entries)).
 The gate of a MUP composition uplink is also placed in the VRF of the uplink's instance.
+A MUP composition downlink is a headend entry like the others and goes into the VRF it names, not into the instance of the context's `mup_vrf`.
+The shared MUP controller names the VRF of its `downlink_vrf` setting, the global VRF without it, while the built-in applier puts an ST1's downlink in the VRF that imports the route
+([route composition example](../../../sdk/examples/cplane-route-composition/README.md#enable-forwarding)).
 
 The host shows that it supports headend VRF with a bit in `input_features`
 (`FeatureHeadendVRF`, 4). An old host that does not know the field ignores the VRF and writes into
@@ -1234,25 +1310,46 @@ cannot forge a grant, which is stronger than the best-effort `checkROWrites`. Th
 that decap_vrf is in the plugin's scope VRF set (the same set as advertise).
 
 A re-declaration that changes the decap VRF of an existing SID (changing it to another VRF,
-removing it, or adding one) refuses the whole declaration and leaves the SID as it is. A SID
-with the same name keeps its address, so a packet for the old VRF arriving while the peer has
-not yet processed the withdraw of the old VRF's route would be decapped into the new VRF. To
-move to another VRF, declare a SID under a new name (it gets a new address), and remove the old
-name once the routes have moved. A refused declaration is turned down before any withdraw of
-the plugin's routes, so the routes the plugin advertises stay as they are too.
+removing it, or adding one) is a handover when the plugin store is enabled
+(`settings.cplane_plugins.enabled`, the default). The name gets a new address under a new
+generation, which is reported to the plugin, and the old SID keeps its entry, its grant for the
+old VRF and the routes naming it while it drains. It is removed once no route of the plugin has
+named it for 30 seconds and the change hook has run without it, or after 10 minutes, when the
+routes still naming it are withdrawn first. A re-declaration that changes the locator or the
+argument length is handed over the same way. No entry changes VRF under a live address, so a
+packet for the old VRF that arrives while a peer has not yet processed the withdraw of the old
+VRF's route is still decapped into the old VRF. With the store enabled, a replacement of a plugin
+with an input policy keeps its in-scope local SIDs too, so the handover works with an input policy
+as well, but the replacement withdraws the plugin's routes first, and a SID the replacement does
+not declare again within 5 seconds is removed. Only an input fault, a pending input cleanup, input
+the replaced instance left unprocessed or a flush still pending from an earlier failure makes the
+replacement flush the SIDs as with the store disabled. A draining SID whose locator, slot or VRF the scope no longer grants is removed at once,
+so to move a SID, add the new VRF or locator to the scope first and remove the old one once the
+drain has ended, at most 10 minutes after the change. A scope that grants two VRFs or locators no
+longer gives a default for them, so the plugin has to be told which one to use for the rest of its
+declaration.
 
-This refusal covers only a SID held under the same name. Removing a SID (narrowed scope,
-unregister, dropping the name from the declaration) returns its address to the locator. The
-locator's allocation position does not go back, so the next allocation does not take that
+With the store disabled, nothing would keep a drain across a restart, so a re-declaration that
+changes the decap VRF refuses the whole declaration and leaves the SID as it is. A SID with the same name keeps its
+address, so a packet for the old VRF arriving while the peer has not yet processed the withdraw
+of the old VRF's route would be decapped into the new VRF. To move to another VRF, declare a SID
+under a new name (it gets a new address), and remove the old name once the routes have moved. A
+refused declaration is turned down before any withdraw of the plugin's routes, so the routes the
+plugin advertises stay as they are too.
+
+The handover and this refusal cover only a SID held under the same name. Removing a SID (narrowed
+scope, unregister, dropping the name from the declaration) returns its address to the locator.
+The locator's allocation position does not go back, so the next allocation does not take that
 address right away. However, when allocation wraps around the auto range, and after a daemon
 restart (the position starts from the beginning of the range), a removed address can become a
 SID of another VRF, and packets from a peer that has not yet processed the withdraw can be
-decapped there. This is a known constraint. A plugin without an input policy that can give the
-SID another name can avoid it: add the new VRF to the scope, declare under a new name, and once
-the routes have moved, remove the old name and the old VRF. For a plugin with an input policy, a
-scope change deletes all of its state once, so it cannot follow this order. The example plugin
-(`cplane-custom-behavior`) cannot either, because its SID name is fixed to the single name
-`self`.
+decapped there. This is a known constraint. With the store enabled, moving a SID by a handover
+avoids it. With the store disabled, a plugin without an input policy that can give the SID
+another name can avoid it: add the new VRF to the scope, declare under a new name, and once the
+routes have moved, remove the old name and the old VRF. With the store disabled, a scope change
+deletes all of the state of a plugin with an input policy once, so such a plugin cannot follow
+this order. The example plugin (`cplane-custom-behavior`) cannot either, because its SID name is
+fixed to the single name `self`.
 
 Grant writes and VRF deletion share one leaf lock. A plugin's local SID install holds this lock
 from resolving the VRF name to an ifindex until writing the grant, and VrfDelete wraps
@@ -1261,14 +1358,15 @@ way a grant never points at an ifindex being released. If install comes first, V
 sees the grant and refuses the deletion; if VrfDelete comes first, the device is gone and the
 install's resolution fails.
 This lock is taken only innermost, and inside it only the VRF manager's own lock and BPF maps are
-touched, so it does not deadlock with applyMu or the VRF mutation mutex. Reusing the VRF mutation
-mutex as the grant lock would deadlock. A binding update takes applyMu in `ReconcileAdvertised`
-while holding the mutation mutex (mutation mutex, then applyMu), and a plugin install would take the
-mutation mutex while holding applyMu (applyMu, then mutation mutex), so these two paths run in
-opposite orders.
-VrfDelete itself does not take applyMu, but it shares the mutation mutex with the binding side,
-so reusing it would draw VrfDelete into the same cycle. The dedicated leaf lock takes no part in
-this inversion, so it closes the window safely.
+touched, so it does not deadlock with applyMu or the VRF mutation mutex. The VRF mutation mutex
+is not reused as the grant lock. A plugin install takes the grant lock while holding applyMu, so
+with the mutation mutex in its place an install would wait for every VRF RPC, and a path that
+waits for applyMu while holding the mutation mutex would deadlock with it (mutation mutex, then
+applyMu; applyMu, then mutation mutex). A binding update does not take applyMu under the mutation
+mutex: it releases the mutation mutex before `ReconcileAdvertised` takes applyMu, so that its wait
+for each plugin's applyMu and for GoBGP does not hold up the VRF, bridge, CNI and SID port check
+RPCs, which take the mutation mutex. The dedicated leaf lock takes no part in this inversion, so
+it closes the window safely.
 The install side's resolve checks that the kernel device exists in addition to the manager's
 record. A VrfDelete whose teardown got through netlink but whose state persist failed returns an
 error and leaves the old record in the manager, so trusting only the manager would allow writing
@@ -1344,11 +1442,15 @@ Each replacement with a declaration that has aux bytes or a decap VRF uses one n
 one grant for a decap SID), and the old index becomes free again after 1 second. Changing one SID
 twice within 1 second uses three indexes. When the number of such replacements within 1 second
 exceeds the number of free indexes, the declarations that do not fit fail and stay with the old
-pair. SIDs read from the inventory right after a restart that the plugin has not declared again,
-and declarations that change the locator or argument length, delete and rebuild the entry as
-before.
+pair. SIDs read from the inventory right after a restart that the plugin has not declared again
+delete and rebuild the entry as before. Declarations that change the locator or argument length
+hand the name over to a new address with the store enabled, as described for the decap VRF
+above, and delete and rebuild the entry with the store disabled.
 An entry that cannot be found, or that has no owner record, is also rebuilt. In that case it is
-rebuilt without withdrawing the referring advertisements. When re-registration removes the old
+rebuilt without withdrawing the referring advertisements. If the rebuild fails, the SID keeps its
+address, with or without the store: the next declaration withdraws the referring advertisements
+and rebuilds it at the same address.
+When re-registration removes the old
 slot from the scope, it is not a replacement either, because the SID is removed as out of scope
 before the plugin declares it again. To move a slot, re-register with both the old slot and the
 new slot in the scope.
@@ -1424,7 +1526,18 @@ quotas, and composition uses the sum of the headend and advertisement quotas. Th
 4096 and the upper bound 131072; even with an unlimited quota, one declaration is capped there.
 A local SID declaration can also hold up to the number of SIDs the plugin holds, so that the held
 set can be declared again after the quota is lowered.
-A declaration's size limit is 512 bytes (wire size) per allowed entry, and the limit is never below 16 MiB.
+A declaration's size is not its wire size but what the host allocates to decode it (the struct of each
+message, strings, and the arrays of repeated fields), because an empty entry is 2 bytes on the wire and
+over 100 decoded. The limit is twice the earlier limit on the wire size (512 bytes per allowed entry,
+never below 16 MiB) plus 6144 bytes per entry. An entry the host takes, in the form a protobuf encoder
+writes, even alone in a chunk, costs no more than twice its wire size plus 6144 bytes (a headend with ten
+segments is about 1.2 KiB for 514 bytes; a route with 32 large communities and 16 sub-sub-TLVs of 1 byte,
+among the costliest per wire byte, about 4.6 KiB for 269), so a declaration within the earlier limit is
+still within it. Only forms no encoder writes (unknown fields, which the host does not read, a field given
+more than once, packed values split over records) and a group without headends naming small numbers as
+sources (the host hands out only large ones) cost more. At the default quotas the limit is 56 MiB,
+80 MiB for a composition. The host checks this size and that the transaction exists before it decodes
+a chunk, and refuses a chunk over the limit without decoding it.
 With an old host that does not send the envelope's `max_paths`, or a guest built with an old SDK
 that does not know the field, the default stays at 4096 paths, so holding more routes than that
 needs both host and guest at this version. Without the envelope's call timeout, from an old host or
@@ -1489,6 +1602,10 @@ So taking and releasing claims is matched against the flow of routes.
   claims, delegations and store registration. Forget of a plugin that still has an inventory of
   local SIDs or forwarding state is refused; use unregister in that case. Forget does not touch
   state left in the maps, because the daemon does not know what it is for.
+  The RPC answers `FAILED_PRECONDITION` while the plugin runs or holds such an inventory,
+  `NOT_FOUND` for a name that is not an unrestored plugin, `INVALID_ARGUMENT` for a name the
+  store does not accept as a plugin name (a manifest put into the store directory by hand),
+  and `INTERNAL` when the daemon fails, for example to remove the plugin from the store.
 
 - When a claim is taken, any routes in the rib with that behavior are redelivered to the
   built-in applier as withdraws. A claim by itself only decides where routes that arrive from
@@ -1715,7 +1832,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
 | `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. Every plugin call also answers this when the plugin store directory could not be created at startup; the message names the path, and it lasts until a restart with a usable path ([persistence.md](persistence.md)). |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
-| `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module that could not finish initialization or configure. |
+| `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module or a native controller that could not finish initialization or configure, for example by a panic or by overrunning the call deadline. |
 
 The registration checks look at the request's content (family, input policy, scope) first and the
 backend after it, and only then check conflicts with other plugins. Even on a daemon with native disabled,
@@ -1726,8 +1843,9 @@ Only a native registration that passed the content checks gets `PERMISSION_DENIE
 
 Restore goes through the same checks. So when the daemon or its configuration changes after a
 registration was stored, a registration that was accepted before can stop passing. Examples are a
-manifest that an earlier daemon stored with `ipv4_unicast` included, and a manifest whose grant
-names an opaque family that has been removed from the configuration.
+manifest that an earlier daemon stored with `ipv4_unicast` included, a manifest whose grant
+names an opaque family that has been removed from the configuration, and a native registration
+whose identity differs from the rebuilt daemon's.
 That plugin does not start. The reason appears in the unrestored section of `stats` and in the log.
 The behavior claims, delegations from the built-in applier, pinned state and manifest remain, so the
 affected routes do not reach the built-in applier, but they are not updated either until the plugin
@@ -1762,6 +1880,16 @@ registration as is. When the cause is `ipv4_unicast`, do the following.
   `unregister` or a RIB replay.
   If it was also written in the subscribed families, remove it there too when registering again.
   Other input policy errors are fixed the same way.
+
+A native registration stores the identity of the daemon that accepted it: a hash of the Go version,
+`go.mod`, `go.sum` and the Go sources, tests aside, of the control-plane SDK (`sdk/go/cplane`) and
+the native adapters (`pkg/cplane/native`); `identity.go` lists them. A daemon built with a change to any of them, or with another Go version,
+refuses to restore every stored native plugin, and the log and `stats` give the
+reason as `native implementation identity changed` (or `native implementation ... unavailable` when
+the build also dropped the implementation's stored version). WASM plugins are not affected. Register the plugin again
+under the same name with the flags it was registered with, for example
+`vinbero plugin cplane register --name <plugin> --native <implementation ID> ...`; that registration
+stores the running daemon's identity.
 
 A plugin that is not to be brought back is removed with `unregister` or `forget`. Both release the
 claims and delegations once the store deletion succeeds, and hand the delegated routes to the
@@ -1815,7 +1943,7 @@ Refresh, for example from another plugin's `unregister`.
   The input policy cannot be changed while the plugin is registered, so a registration under the same name always performs this flush.
   The retry state is kept only in memory and is not persisted.
   If the daemon stops in the middle of the deletion, the next startup restores the registration, and that registration flushes the owner before the replay.
-  However, a plugin that declared groups in the previous run takes over the remaining headend as restored groups.
+  However, a plugin that declared groups in the previous run takes over the remaining headend as restored groups, and the local SIDs still in the inventory are kept with or without that mark.
   See [Daemon restart and restored groups](#daemon-restart-and-restored-groups) for details.
 - On a registration update, the new instance becomes current first, before the old instance is stopped.
   The new instance can write or delete the owner's state only after the old instance has stopped and the state takeover (or the removal of what is out of permission) has finished.
@@ -2286,8 +2414,11 @@ restart are treated as unconfirmed and are not used to advertise routes until th
 again. If the re-declaration matches the inventory record and the pinned map also has the entry as
 declared (same owner and prefix, same slot with no flavor, an aux allocated by this host with the same
 content, or no aux if the declaration needs none), the entry is taken over without being deleted, and
-only the decap grant is written. The grant map is not pinned, so it is empty after a restart. If they
-do not match, the dispatch is removed and recreated, with a brief forwarding outage in between. When
+only the decap grant is written. The grant map is not pinned, so it is empty after a restart. A
+re-declaration that changes the locator, argument length or decap VRF of a SID whose pinned entry is
+as recorded is a handover ([The data plane boundary and aux](#the-data-plane-boundary-and-aux)). In
+other cases where they do not match, the dispatch is removed and recreated, with a brief forwarding
+outage in between. When
 reading the map, resolving the VRF or writing the grant fails, nothing is deleted, the declaration
 fails, and the next retry takes over. This decision is the same regardless of the `pin_maps` and
 `graceful_restart` settings. The aux index and VRF ifindex are not stored; they are recomputed from the
@@ -2306,12 +2437,17 @@ restart. A SID that cannot be applied (its locator or VRF is gone) still fails t
 other restored SIDs the declaration repeats unchanged are taken over regardless of name order, so they
 keep forwarding with their grants while the plugin keeps declaring the failing one.
 
-This takeover works only for plugins without an input policy. For a plugin with an input policy, once
-restore gets as far as registration, there is no previous generation, so the scope prune becomes a
-flush: all state, local SIDs included, is deleted once and rebuilt by the declarations after the replay.
-Meanwhile, that plugin's SIDs are down, and routes using the SIDs are not advertised either. A plugin
-whose restore failed before registration keeps its state without deleting it and does not advertise
-routes.
+A plugin with an input policy takes over its restored local SIDs too, whether or not the store marks
+it as having declared keyed groups ([Daemon restart and restored groups](#daemon-restart-and-restored-groups)).
+Once restore gets as far as registration, its local SIDs within the new registration's scope stay
+installed, and those it declares again with the same content are taken over in place and get their
+decap grants back (the grant map is not pinned). Those outside the scope are deleted at once. Its advertisements and service entries are
+deleted (except the EVPN entries kept with graceful restart), so the routes using its SIDs are
+advertised again only by its declarations after the replay. Its headend entries are kept as restored
+groups only with the mark. A restored SID that a declaration of the plugin leaves out is deleted by
+that declaration, and one the plugin never declares is deleted 5 seconds after graceful restart
+synchronization is settled. A plugin whose restore failed before registration keeps its state without
+deleting it and does not advertise routes.
 
 The daemon restores plugins before adding BGP neighbors and waits at most 5 seconds until every plugin
 has applied its first declaration. This gets the VRF routes advertised with plugin SIDs into BGP before this
@@ -2393,8 +2529,6 @@ The next candidates are:
   they share an anonymous producer. An EVPN withdraw deletes the path without looking at the producer,
   so adding a name is not enough.
 - Tracking of local SIDs from before the inventory was introduced, and of advertisements across restarts.
-- Moving binding re-derivation out of the RPC critical section. Currently commitBinding
-  re-advertises every plugin's routes while holding the shared mutex.
 - A reconcile at startup that checks the decap-grant map against the kernel and prunes stale grants
   (see the data plane boundary section).
 - Tying together the identity and readiness of the control plane half and the data plane half

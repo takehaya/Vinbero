@@ -3,6 +3,8 @@ package cli
 import (
 	"testing"
 
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
 )
@@ -119,24 +121,71 @@ func TestBgpPeerCLICommands(t *testing.T) {
 			},
 		},
 		{
-			name: "peer update",
+			// Only the description is named: the server keeps every other
+			// setting of the peer.
+			name: "peer update description",
 			args: []string{
 				"bgp", "peer", "update",
-				"--neighbor", "2001:db8::2", "--peer-asn", "65002",
+				"--neighbor", "2001:db8::2",
 				"--description", "spine-1-v2", "--do-soft-reset-in",
 			},
 			rpc: peerUpdate,
 			want: &v1.PeerUpdateRequest{
 				Peer: &v1.BgpPeerConfig{
-					Neighbor:        "2001:db8::2",
-					PeerAsn:         65002,
-					Description:     "spine-1-v2",
-					HoldTimeSec:     90,
-					KeepaliveSec:    30,
-					ConnectRetrySec: 5,
-					Auth:            &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+					Neighbor:    "2001:db8::2",
+					Description: "spine-1-v2",
+					Auth:        &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE},
+					Bfd:         &v1.BgpPeerBfdConfig{},
 				},
 				DoSoftResetIn: true,
+				UpdateMask:    &fieldmaskpb.FieldMask{Paths: []string{"description"}},
+			},
+		},
+		{
+			name: "peer update hold time, one bfd setting and the md5 reference",
+			args: []string{
+				"bgp", "peer", "update", "--interface", "eth1",
+				"--hold-time", "60", "--bfd-min-tx-ms", "300",
+				"--md5-password-ref", "env:MD5_KEY",
+			},
+			rpc: peerUpdate,
+			want: &v1.PeerUpdateRequest{
+				Peer: &v1.BgpPeerConfig{
+					NeighborInterface: "eth1",
+					HoldTimeSec:       60,
+					KeepaliveSec:      20,
+					Auth: &v1.BgpPeerAuth{
+						Mode:           v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE,
+						Md5PasswordRef: "env:MD5_KEY",
+					},
+					Bfd: &v1.BgpPeerBfdConfig{MinTxMs: 300},
+				},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{
+					"hold_time_sec", "auth.md5_password_ref", "bfd.min_tx_ms", "keepalive_sec",
+				}},
+			},
+		},
+		{
+			name: "peer update auth mode, families cleared, bfd off",
+			args: []string{
+				"bgp", "peer", "update", "--neighbor", "2001:db8::2",
+				"--auth-mode", "tcp_ao", "--tcp-ao-keychain", "kc1", "--tcp-ao-send-id", "1",
+				"--families", "", "--bfd=false", "--admin-down=false",
+			},
+			rpc: peerUpdate,
+			want: &v1.PeerUpdateRequest{
+				Peer: &v1.BgpPeerConfig{
+					Neighbor: "2001:db8::2",
+					Auth: &v1.BgpPeerAuth{
+						Mode:          v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_TCP_AO,
+						TcpAoKeychain: "kc1",
+						TcpAoSendId:   1,
+					},
+					Bfd: &v1.BgpPeerBfdConfig{},
+				},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{
+					"families", "admin_down", "auth", "auth.tcp_ao_keychain", "auth.tcp_ao_send_id", "bfd.enabled",
+				}},
 			},
 		},
 		{
@@ -341,4 +390,37 @@ func TestBgpPeerCLICommands(t *testing.T) {
 			want: &v1.DynamicNeighborListRequest{},
 		},
 	})
+}
+
+// An update that names no setting would send an empty mask, which the server
+// reads as a whole new configuration; the CLI refuses it.
+func TestBgpPeerUpdateNeedsASetting(t *testing.T) {
+	peerUpdate := &rpc[v1.PeerUpdateRequest, v1.PeerUpdateResponse]{
+		procedure: vinberov1connect.BgpPeerServicePeerUpdateProcedure,
+		resp:      &v1.PeerUpdateResponse{},
+	}
+	checkRejected(t, peerUpdate, []rejectCase{
+		{name: "neighbor only", args: []string{"bgp", "peer", "update", "--neighbor", "2001:db8::2", "--do-soft-reset-in"}, wantErr: "nothing to update"},
+	})
+}
+
+// Every setting flag of peer update has a path, and every path names a field
+// of BgpPeerConfig, so a flag added later cannot be ignored by update.
+func TestBgpPeerUpdatePathsCoverFlags(t *testing.T) {
+	paths := map[string]string{}
+	for _, p := range bgpPeerUpdatePaths {
+		paths[p.flag] = p.path
+		if _, err := fieldmaskpb.New(&v1.BgpPeerConfig{}, p.path); err != nil {
+			t.Errorf("--%s maps to %q: %v", p.flag, p.path, err)
+		}
+	}
+	for _, f := range bgpPeerConfigFlags() {
+		name := f.Names()[0]
+		if name == "neighbor" || name == "interface" {
+			continue
+		}
+		if _, ok := paths[name]; !ok {
+			t.Errorf("--%s has no update_mask path", name)
+		}
+	}
 }

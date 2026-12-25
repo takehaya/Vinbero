@@ -66,7 +66,7 @@ func evpnModule(t *testing.T) []byte {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "out", "cplane-evpn-imet.wasm"))
 	if err != nil {
 		if os.Getenv("VINBERO_CPLANE_PARITY") == "1" {
-			t.Fatal("make cplane-evpn-imet: ", err)
+			t.Fatal("build every parity module with make cplane-parity-wasm: ", err)
 		}
 		t.Skip("make cplane-evpn-imet: ", err)
 	}

@@ -17,6 +17,8 @@
 // As many arguments as fit plugin_raw after the 4-byte header.
 #define OPAQUE_SESSION_MAX_ARGS 63
 
+// cplane-opaque-session writes this aux raw, with args in network byte order
+// as they appear in the SID. plugin_aux_json stores integers in host order.
 struct plugin_opaque_session_aux {
     __u8 schema_version;
     __u8 min_ver;

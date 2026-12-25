@@ -70,7 +70,7 @@ MAC学習により、2回目以降のユニキャストは不要なPEに送ら�
 eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います。Vinbero が管理し unreachable default で閉じた VRF の port はポートにできず、`HeadendL2Create` はエラーになります (encap と BUM のコピーの外側を、その interface で VRF table から引いて止まってしまうため。[vrf.md](vrf.md#encap-の外側の経路))。
 
 - `bd_id: 100` を指定すると、MAC学習とFDB判定が有効になります。BD の peer の `src_addr` と segment で encap するので、回線の `segments` は省略でき、回線の `src_addr` と `segments` は encap に使われません。
-- `bd_id` を省略すると0となり、全フレームを回線の `segments` で直接encapします。この場合 `segments` は 1 個以上必要で、`segments` と `src_addr` は他の node から届く IPv6 のユニキャストアドレス (loopback、link-local、multicast、IPv4-mapped を除く) に限ります。
+- `bd_id` を省略すると0となり、全フレームを回線の `segments` で直接encapします。この場合 `segments` は 1 個以上必要で、`segments` の先頭と `src_addr` は他の node から届く IPv6 のユニキャストアドレス (loopback、link-local、multicast、IPv4-mapped を除く) に限ります。`segments` の 2 個目以降は packed の REPLACE-C-SID container (RFC 9800) でもよく、IPv6 であればよいです。
 - `bd_id` は 0-65535、`vlan_id` は 0-4095 です。範囲外の値は、切り詰めて別の BD や VLAN にせず拒否します。以前の版が 4095 を超える `vlan_id` で保存した回線は、`hl2 delete` で消せます。
 - `src_addr` は、この PE が peer へ送る frame の outer source です。`remote_src_addr` は、peer からこの PE に届く frame の outer source、つまり peer 側の `src_addr` です。End.DT2 は、outer source が `remote_src_addr` の frame の inner source MAC をこの peer へ学習し、peer の `esi` をその frame に当てます。省略すると `src_addr` を使います。この field が無かったころと同じ動作で、相手の PE がこちらの `src_addr` で送ってこない限り、どの frame にも一致せず、相手側の MAC 宛ての unicast は flood され続けます。BGP の EVPN で同じ bridge domain に経路を受けている PE や、plugin が MAC を持つ peer を置く PE を `remote_src_addr` に指定しないでください。逆引きの entry は PE ごとに 1 つで、先に書いた側が持つため、後から来た側 (この create、その PE の RT2 の peer、または plugin の peer) は書けません。
 - `src_addr`、`segments`、`mode`、`esi` が同じ operator の peer がすでにあれば、新しい flood slot を取らずに成功を返し、その peer の slot に書き直します。その slot の逆引きは、この要求の `remote_src_addr` (省略時は `src_addr`) だけになり、前に指定した source は外れます。owner の記録が無い同じ内容の peer (owner を記録しない版が pin した map に残ったもの) も operator の peer として扱います。client の再試行や、`pin_maps` で残った map に設定 script をもう一度流しても、新しい slot は増えません。ただし、これより前の版が同じ peer をすでに 2 つの slot に入れていた場合、書き直すのは番号の小さい slot だけで、もう 1 つは残ります。BD の operator の peer を `peer delete --bd-id` ですべて消してから作り直してください。
@@ -108,10 +108,10 @@ SRv6パケットをdecapした後、BD 100のFDBで宛先を検索します。
 BD 100にリモートPEを追加します。BUM trafficが発生すると、ここに登録された全PEにコピーが送出されます。
 
 - `bd_id` は 1-65535 です。BD 0 は BD を使わない回線のためのもので、peer を引かないので拒否します。
-- `segments` は 1 個以上の IPv6 アドレスです。BUM のコピーはこの segment で encap します。`segments` と `src_addr` は、他の node から届く IPv6 のユニキャストアドレスに限ります。
+- `segments` は 1 個以上の IPv6 アドレスです。BUM のコピーはこの segment で encap します。`segments` の先頭と `src_addr` は、他の node から届く IPv6 のユニキャストアドレスに限ります。`segments` の 2 個目以降は packed の REPLACE-C-SID container (RFC 9800) でもよく、IPv6 であればよいです。
 - `mode` は H.Encaps.L2 (省略時)、H.Encaps.L2.Red、または headend_l2 の plugin の slot (16-31) です。slot を指定すると、この peer への unicast は plugin を通ります。slot に plugin が登録されているかは検査しないので、登録するまで、この peer への unicast は捨てられます。BUM のコピーは H.Encaps.L2 で encap します。
 
-`FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その entry を削除するまで、End.DT2 で受けたその MAC 宛てのフレームはその ifindex への redirect になって捨てられます。ローカルの port から入るユニキャストフレームも、xdp mode で devmap を持つ BD では同じく捨てられます。tc mode の BD と devmap を持たない BD では bridge に渡し、その先は bridge の転送に従います。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。静的な entry の interface が削除されると、vinberod はその entry を消し (link watcher が削除の通知で、または次の sweep で。sweep は watch の購読中に 1 分ごとに動きます)、BD、MAC、ifindex を付けて `Removed a static FDB entry of a deleted interface` を log に出します。学習がその MAC を存在する port で取れるようにするためです。対象は `FdbCreate` が書いた entry です。XDP plugin が `fdb_map` に書いたものなど持ち主の記録の無いローカルの静的な entry も、watcher が FDB を走査するときに消します。走査するのは起動後に 1 回と、その後はその走査で見つけた entry か、それ以降に `FdbCreate` が書いた entry の interface が削除されたときだけです。EVPN と control-plane plugin の entry はそれぞれの持ち主が消します。同じ名前で作り直した interface は別の ifindex を持つので、entry を作り直してください。
+`FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その entry を削除するまで、End.DT2 で受けたその MAC 宛てのフレームはその ifindex への redirect になって捨てられます。ローカルの port から入るユニキャストフレームも、xdp mode で devmap を持つ BD では同じく捨てられます。tc mode の BD と devmap を持たない BD では bridge に渡し、その先は bridge の転送に従います。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。静的な entry の interface が削除されると、vinberod はその entry を消し (link watcher が削除の通知で、または次の sweep で。sweep は watch の購読中に 1 分ごとに動きます)、BD、MAC、ifindex を付けて `Removed a static FDB entry of a deleted interface` を log に出します。学習がその MAC を存在する port で取れるようにするためです。対象は `FdbCreate` が書いた entry です。XDP plugin が `fdb_map` に書いたものなど持ち主の記録の無いローカルの静的な entry も、watcher が FDB を走査するときに消します。走査するのは起動後に 1 回と、その後はその走査で見つけた entry か、それ以降に `FdbCreate` が書いた entry の interface が削除されたときだけです。EVPN と control-plane plugin の entry はそれぞれの持ち主が消します。同じ名前で作り直した interface は別の ifindex を持つので、entry を作り直してください。別の network namespace に移した interface (`ip link set X netns N`) もここでは削除として扱います。watcher がその interface が無いと判断した時点で entry を消し、interface を戻しても (たいてい同じ ifindex を持ちます) entry は戻りません。
 
 ## Linux bridgeとの関係
 
@@ -151,10 +151,10 @@ bridge domain の bridge は L2 専用です。IP アドレスも gateway も持
 
 ### data plane が扱えない構成
 
-vinberod は次の 2 つの構成を受け付けますが、data plane はこれらを扱えません。回線 (`HeadendL2Create`) や bridge の member (`VrfBridgeAttach`、`VrfBridgeMemberAdd`) がこの構成を作ったときと、起動時に見つけたものごとに、警告を log に出します。どちらも一部は動くので、拒否はしません。
+vinberod は次の 2 つの構成を受け付けますが、data plane はこれらを扱えません。どちらも一部は動くので、拒否はしません。
 
-- **1 つの BD で、同じ port の AC が異なる Ethernet Segment にある**構成。segment にある AC とない AC が混ざる場合も同じです (`HeadendL2Create` の `esi`)。flood のコピーは、port のどの AC 宛てでも届いたフレームのまま port から出るので、split horizon と DF filter は AC ごとに判定できません。remote PE からの BUM フレームは、1 つの segment の判定で、その port のすべての AC に出るか、どれにも出ないかのどちらかになります。そのため、multi-homing の CE に同じフレームが 2 つ届いたり、同じ port の別の AC の先の host には届かなかったりします。segment ごとに AC を別の port に置いてください。警告は `the ACs of one port in a bridge domain are on different Ethernet Segments` で始まります。
-- **AC の VLAN device を bridge の member にする**構成。たとえば AC `{eth0, 100}` に対して `eth0.100` を bridge に入れる場合です。remote PE から届いて decap したフレームは AC の tag 100 を持ったままなので、`eth0.100` から出るときに 2 つ目の tag が付きます。bridge が flood する BUM フレーム (tc の BUM モードではすべて) と、bridge が学習した FDB エントリが `eth0.100` を指している間の既知 unicast がこれに当たります。その port の先の host は、ARP など remote PE からの broadcast を受け取れません。port そのもの (`eth0`) を bridge の member にしてください。警告は `the VLAN device of an L2 headend circuit is a bridge port` で始まります。
+- **AC が異なる Ethernet Segment にあるか、segment にある AC とない AC が混ざり、その AC を port ごとの filter が扱えない BD** (`HeadendL2Create` の `esi`)。BD の AC の VLAN ID がすべて同じではない場合と、BD の AC が 32 を超えるか、port のある segment が 8 を超える場合です。同じ port の 2 つの AC が異なる segment にあるとき (segment にある AC とない AC のときも) は、VLAN ID が異なるので、必ずこれに当たります。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD で、split horizon と DF filter が port ごとに判定するには port の表が要ります ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。表が無いと、1 つの AC の segment の判定が BD のすべての port に使われ、remote PE からの BUM フレームは BD のすべての port に出るか、どの port にも出ないかのどちらかになります。そのため、multi-homing の CE に同じフレームが 2 つ届いたり、別の port の先の host には届かなかったりします。BD のすべての AC に同じ VLAN ID を付け、AC ごとに別の port に置き、AC は 32 まで、segment は 8 までにしてください。回線の作成で BD がこの構成になったときと、起動時に見つけたものごとに、vinberod は警告を log に出します。警告は `bridge domain mixes ports of an Ethernet Segment` で始まり、BD と理由と、判定を使う segment を示します。
+- **AC の VLAN device を bridge の member にする**構成。たとえば AC `{eth0, 100}` に対して `eth0.100` を bridge に入れる場合です。remote PE から届いて decap したフレームは AC の tag 100 を持ったままなので、`eth0.100` から出るときに 2 つ目の tag が付きます。tc の BUM モードでは、bridge が flood するすべての BUM フレームと、bridge が学習した FDB エントリが `eth0.100` を指している間の既知 unicast がこれに当たります。xdp の BUM モードでは、XDP が AC の port へ flood し、その BD の bridge の FDB 通知は無視するので、これに当たるのは bridge へ fallback したフレーム (`BUM_XDP_FALLBACK` に数えるもの) だけです。BD に devmap が無い間などがこれに当たります ([bum_mode.md](bum_mode.md#xdp-モードの経路))。xdp の BUM 複製を使えない kernel では、xdp モードを設定した BD は tc モードで動き、tc モードと同じようにこれに当たります ([bum_mode.md](bum_mode.md#コピーがバッファを共有するカーネル))。その port の先の host は、ARP など remote PE からの broadcast を受け取れません。port そのもの (`eth0`) を bridge の member にしてください。回線 (`HeadendL2Create`) や bridge の member (`VrfBridgeAttach`、`VrfBridgeMemberAdd`) がこの構成を作ったときと、起動時に見つけたものごとに、vinberod は警告を log に出します。警告は `the VLAN device of an L2 headend circuit is a bridge port` で始まります。
 
 ## MAC学習の仕組み
 
@@ -178,7 +178,7 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 ### 学習の保護
 
-XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
+XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
 
 ### bridge の local エントリーと ageing
 
@@ -188,8 +188,11 @@ tc モードの BD では、kernel の bridge の FDB を `fdb_map` に写し、
 - bridge が持っている MAC の寿命は kernel が決めます。`settings.fdb_aging_seconds` の ageing は、bridge が持っている local MAC を消しません。`ageing_time` で消えたときの通知で withdraw します。static エントリーも bridge が消すまで残ります
 - XDP が直近 30 秒以内に見ている MAC は、bridge が ageing で消しても `fdb_map` にも RT2 にも残します。ホストが remote とだけ通信していると bridge からは見えないためです。XDP からも見えなくなると ageing で消えます
 - それより長く静かだった MAC は bridge の ageing で RT2 を取り下げます。XDP がまた学習すると、ageing の周期ごとに RT2 に戻します
+- ホストが別の port に移り、remote とだけ通信していると、XDP は `fdb_map` の entry を新しい port に書き換えますが、bridge は古い port に MAC を持ったままです。古い port の MAC を bridge が消しても (port の down や ageing)、`fdb_map` の entry は新しい port にあるので残し、RT2 も取り下げません
 
 どちらのモードの BD でも、RT2 を広告した MAC が `fdb_map` の local エントリーでなくなったときは、次の周期（`fdb_aging_seconds: 0` なら 30 秒ごと、そうでなければ `fdb_aging_seconds` ごと）に RT2 を取り下げます。ホストが別の PE に移り、core から届いたフレームで data plane がその MAC を remote として学習し直したときや、受信した RT2 がその MAC を書き換えたときです。どちらも通知を出さず、local の ageing は remote のエントリーを見ないためです。ageing で消えた remote のエントリーも、その MAC の RT2 が残っていれば取り下げます。
+
+attachment circuit が動かなくなったとき（carrier を失ったときや down にされたとき）や、その interface が削除されたときは、どちらのモードの BD でも、vinberod はその port で学習した MAC をすぐに `fdb_map` から消し、RT2 を取り下げます。kernel の bridge が転送をやめた port を flush するのと同じです。xdp モードの BD ではこれをする bridge がなく、それらの MAC は ageing まで残り、ほかの PE がそれらに送ったフレームは失われていました。static のエントリー (削除された interface のものは前述のとおり消えます)、route が書いたエントリー、tc モードの BD で bridge がその port にまだ持っているエントリーは残ります。bridge は carrier を失っても static のエントリーを残し、動的なエントリーは自分で消して通知するからです。bridge がその MAC を別の port に持っているときは消します。ホストが bridge に見えないまま失われた port に移ったので、bridge が古い port の MAC を消しても、`fdb_map` のエントリーと RT2 は残るためです。また動くようになった circuit は、次のフレームから MAC を学習します。link の監視は XDP を attach した interface について、続けて届いた link の通知を処理し終えるたびに、それぞれの interface の状態を読み直してから、その間に失われた port をまとめて 1 回の `fdb_map` の走査で確かめます。1 分ごとにも確かめるので、見落とした喪失もそのときに拾います。FDB の監視が動き出す前と、走査が失敗した後は、次の走査か 1 分ごとの確認まで消すのを待ちます。
 
 ## 設定例
 

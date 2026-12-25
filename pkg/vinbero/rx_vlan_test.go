@@ -426,7 +426,7 @@ func TestRxVlan_GoneInterfaceIsOnlyForgotten(t *testing.T) {
 	}
 	delete(ops.ifindexes, "eth1")
 	delete(rx.nics, 10)
-	v.pruneDevices(map[string]int{})
+	v.pruneDevices(map[string]int{}, ops)
 	if len(rx.sets) != 1 {
 		t.Errorf("sets = %v, want only the turn-off at attach", rx.sets)
 	}
@@ -519,9 +519,10 @@ func TestRxVlan_RestoreRetriedBySweep(t *testing.T) {
 	}
 }
 
-// An attached NIC that is renamed leaves the data plane (its name is gone)
-// and gets its offload back: the record names the device by ifindex. A
-// software device that took the ifindex of a gone NIC is not changed.
+// An attached NIC that is renamed stays on the data plane under its new
+// name, with its offload off and its record kept. A software device that
+// took the ifindex of a gone NIC is not changed: the record names the
+// device by ifindex, and goes.
 func TestRxVlan_RestoreByIfindex(t *testing.T) {
 	ops := newFakeLinkOps("eth1", "eth2")
 	v := newTestVinbero(t, ops, "")
@@ -538,12 +539,13 @@ func TestRxVlan_RestoreByIfindex(t *testing.T) {
 	delete(ops.ifindexes, "eth2")
 	veth := &fakeNIC{software: true, on: map[string]bool{}, fixed: map[string]bool{}}
 	rx.nics[11] = veth
-	v.pruneDevices(maps.Clone(ops.ifindexes))
-	if !nic1.on[featRxVlanCtag] || !nic1.on[featRxVlanStag] {
-		t.Errorf("the renamed NIC: %v, want both back on", nic1.on)
+	v.pruneDevices(maps.Clone(ops.ifindexes), ops)
+	if _, ok := v.attached["uplink0"]; !ok || nic1.anyOn() {
+		t.Errorf("the renamed NIC: attached %v, offload %v; want attached as uplink0 with both off", v.attached, nic1.on)
 	}
-	if len(veth.on) != 0 || len(v.rxBook.Devices) != 0 {
-		t.Errorf("the software device on the gone NIC's ifindex: %v, records %v", veth.on, v.rxBook.Devices)
+	if len(veth.on) != 0 || len(v.rxBook.Devices) != 1 || v.rxBook.Devices[0].Ifindex != 10 {
+		t.Errorf("the software device on the gone NIC's ifindex: %v, records %v; want unchanged, and only the renamed NIC's record",
+			veth.on, v.rxBook.Devices)
 	}
 }
 

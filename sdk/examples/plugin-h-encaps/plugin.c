@@ -10,7 +10,7 @@
 // headend_v4 plugin slot it lets the cost of a plugin slot be compared with
 // the built-in program (pkg/bpf/plugin_slot_bench_test.go).
 //
-// Three differences from the built-in, all deliberate:
+// Four differences from the built-in, all deliberate:
 //   - No SR Policy steering. A headend entry with a policy_id is dropped,
 //     unless the packet comes from a tenant AC (next item).
 //   - No redirect. A plugin cannot call bpf_redirect (ForbiddenHelpers), so
@@ -24,6 +24,10 @@
 //     be routed in the VRF table of the ingress port when that port is
 //     enslaved to the VRF device: a table that ends in an unreachable
 //     default and may hold a tenant route that covers the SID.
+//   - An expiring packet (TTL 1 or less) goes to the kernel unchanged,
+//     whatever the kernel's route for it. The built-in first makes the
+//     kernel's lookup and drops one the kernel would not forward, as the
+//     kernel's ICMP unreachable would end a traceroute there.
 
 #include <linux/types.h>
 #include <linux/bpf.h>
@@ -101,6 +105,17 @@ static __noinline int plugin_h_encaps_encap(struct xdp_md *ctx, struct ethhdr *s
     if (srh_entries < 1 || srh_entries > MAX_SEGMENTS)
         return XDP_DROP;
     int srh_len = 8 + 16 * srh_entries;
+
+    // The packet spends one hop of its TTL here, as in the built-in, unless
+    // the dispatcher's IRB routing spent it. One that would expire goes to
+    // the kernel unchanged (see the differences above).
+    __u16 l3_offset = args->l3_offset;
+    if (l3_offset > ETH_HLEN + 8)
+        return XDP_DROP;
+    struct iphdr *iph = (void *)(long)ctx->data + l3_offset;
+    CHECK_BOUND(iph, (void *)(long)ctx->data_end, sizeof(*iph));
+    if (!tailcall_ctx_is_irb_routed() && ipv4_spend_hop(iph) != 0)
+        return XDP_PASS;
 
     // The VLAN tags, if any, are dropped with the inner L2 header.
     int vlan_len = args->l3_offset - ETH_HLEN;

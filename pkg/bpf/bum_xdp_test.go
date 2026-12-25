@@ -263,6 +263,7 @@ func TestXDPBumTCModeLocalUnicastPasses(t *testing.T) {
 
 func TestXDPBumFloodFromTunnel(t *testing.T) {
 	h := newXDPBumHelper(t)
+	pinCPU(t)
 	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2M, bumTestBD)
 	pkt, err := buildL2EncapsulatedPacket(
 		net.ParseIP("fd00:1:1::1"), net.ParseIP("fd00:1:100::10"),
@@ -290,6 +291,24 @@ func TestXDPBumFloodFromTunnel(t *testing.T) {
 	}
 	if n := statCount(t, h.mapOps, "BUM_XDP_LOCAL_FLOOD"); n != 1 {
 		t.Errorf("BUM_XDP_LOCAL_FLOOD = %d, want 1", n)
+	}
+
+	// Generic XDP: the flood's plan says it is one after decap, so the
+	// egress program on the local devmap's entries sends each copy as it
+	// is, also the one out of the device the packet came in on (an AC on
+	// the uplink).
+	if err := h.objs.BumTestParamsMap.Put(uint32(0), &BpfBumTestParams{IngressIfindex: 1, EgressIfindex: 1}); err != nil {
+		t.Fatal(err)
+	}
+	frame := bumFrame(t)
+	opts := ebpf.RunOptions{Data: frame, DataOut: make([]byte, 1600), Repeat: 1}
+	ret, err := h.objs.BumRemoteEgressTest.Run(&opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ret != XDP_PASS || !bytes.Equal(opts.DataOut[:len(frame)], frame) {
+		t.Errorf("copy of the flood after decap: action = %d, frame changed = %v; want XDP_PASS, unchanged",
+			ret, !bytes.Equal(opts.DataOut[:len(frame)], frame))
 	}
 }
 
@@ -354,6 +373,63 @@ func TestXDPBumLearningEvents(t *testing.T) {
 		ev, ok = nextFdbEvent(t, rd)
 		if !ok || ev.Kind != FdbEventMove || ev.Oif != 1 {
 			t.Fatalf("after a move: event %+v (ok=%v), want MOVE to oif 1", ev, ok)
+		}
+	})
+
+	// A MAC flapping between two ports sends one move per frame: a CPU
+	// reports a bounded number per second, so the ring keeps room for the
+	// adds of other BDs. A move left out still moves the entry, and the
+	// reconciliation lists the MAC as local, which is all an RT2 says.
+	t.Run("a CPU that spent its move budget moves the entry without a report", func(t *testing.T) {
+		h := newXDPBumHelper(t)
+		h.bumAC(1)
+		installFloodDevmaps(t, h.objs)
+		key := buildFdbKey(bumTestBD, src)
+		must(t, "put the entry on port 9", h.objs.FdbMap.Put(key, &FdbEntry{Oif: 9, BdId: bumTestBD, LastSeen: 1}))
+		n, err := ebpf.PossibleCPU()
+		must(t, "count CPUs", err)
+		spent := make([]BpfFdbHeldBudget, n)
+		for i := range spent {
+			spent[i] = BpfFdbHeldBudget{Start: CurrentKtimeNs(), Sent: 64}
+		}
+		must(t, "spend the budget", h.objs.FdbMoveBudgetMap.Put(uint32(0), spent))
+		rd := drainFdbEvents(t, h.objs)
+
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("spent budget: got %+v, want no event", ev)
+		}
+		var got FdbEntry
+		must(t, "read the entry", h.objs.FdbMap.Lookup(key, &got))
+		if got.Oif != 1 || got.IsRemote != 0 {
+			t.Fatalf("entry %+v, want it moved to port 1", got)
+		}
+		local, err := h.mapOps.ListLocalDynamicFdb(bumTestBD)
+		must(t, "list the local MACs", err)
+		if macs := local[bumTestBD]; len(macs) != 1 || macs[0].String() != src.String() {
+			t.Fatalf("reconciliation lists %v, want %s", local, src)
+		}
+
+		// The held reports have a budget of their own.
+		other := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}
+		must(t, "a route holds another MAC", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, other),
+			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		frame := vlanFrame(t, bcast)
+		copy(frame[6:12], other)
+		h.run(frame)
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
+			t.Fatalf("held report with the move budget spent: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
+		}
+
+		// In the next interval the MAC's next move is reported.
+		for i := range spent {
+			spent[i].Start = CurrentKtimeNs() - 2_000_000_000
+		}
+		must(t, "start a new interval", h.objs.FdbMoveBudgetMap.Put(uint32(0), spent))
+		must(t, "the MAC is on port 9 again", h.objs.FdbMap.Put(key, &FdbEntry{Oif: 9, BdId: bumTestBD, LastSeen: 1}))
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventMove || ev.Oif != 1 {
+			t.Fatalf("new interval: event %+v (ok=%v), want MOVE to oif 1", ev, ok)
 		}
 	})
 
@@ -748,9 +824,10 @@ func TestBumPlanFromIngress(t *testing.T) {
 	}
 }
 
-// An AC on the device that is also the uplink of the BD's slots: that
-// device's local entry carries the egress program too, and its copies are
-// the slots' encapsulated ones plus one unchanged for the AC.
+// An AC on the device that is also the uplink of the BD's slots: its copies
+// are the slots' encapsulated ones plus one unchanged for the AC. Every
+// entry of both devmaps carries the egress program, which drops the copy
+// back to the source AC.
 func TestBumACOnUplink(t *testing.T) {
 	c := newEgressCase(t)
 	nh := c.nexthop.String()
@@ -768,11 +845,11 @@ func TestBumACOnUplink(t *testing.T) {
 	if flood[c.uplink].ProgFD == 0 {
 		t.Error("the AC on the uplink has no egress program in the flood devmap")
 	}
-	if flood[1].ProgFD != 0 {
-		t.Error("an AC that is no uplink got the egress program")
+	if flood[1].ProgFD == 0 {
+		t.Error("an AC that is no uplink has no egress program in the flood devmap")
 	}
-	if local := devmapEntries(t, c.h.objs.BumLocalMap, bumTestBD); local[c.uplink].ProgFD != 0 {
-		t.Error("the post-decap devmap got the egress program")
+	if local := devmapEntries(t, c.h.objs.BumLocalMap, bumTestBD); local[c.uplink].ProgFD == 0 || local[1].ProgFD == 0 {
+		t.Error("an AC has no egress program in the post-decap devmap")
 	}
 
 	for _, slot := range []uint16{0, 1} {
@@ -806,13 +883,20 @@ func TestBumACOnUplink(t *testing.T) {
 			t.Fatalf("plan = %d uplinks, first %+v; want uplink 1 (the source AC), n 2, local 0", plan.N_uplinks, plan.Up[0])
 		}
 		// Two slot copies (sent elsewhere by the FIB: dropped as a
-		// mismatch here), then the source AC's own copy: surplus.
+		// mismatch here), then the source AC's own copy: dropped and not
+		// counted, as on every flood, and then a surplus copy.
 		for range 2 {
 			c.egress(t, 1, 1, false, l2)
 		}
 		before := statCount(t, c.h.mapOps, "BUM_PLAN_SURPLUS")
 		if ret, _ := c.egress(t, 1, 1, false, l2); ret != XDP_DROP {
 			t.Fatalf("hairpin copy: action = %d, want XDP_DROP", ret)
+		}
+		if n := statCount(t, c.h.mapOps, "BUM_PLAN_SURPLUS"); n != before {
+			t.Errorf("BUM_PLAN_SURPLUS = %d after the source AC's own copy, want %d", n, before)
+		}
+		if ret, _ := c.egress(t, 1, 1, false, l2); ret != XDP_DROP {
+			t.Fatalf("copy past the source AC's own: action = %d, want XDP_DROP", ret)
 		}
 		if n := statCount(t, c.h.mapOps, "BUM_PLAN_SURPLUS"); n != before+1 {
 			t.Errorf("BUM_PLAN_SURPLUS = %d, want %d", n, before+1)

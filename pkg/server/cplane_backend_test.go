@@ -171,3 +171,27 @@ func TestCplaneRegisterRefusalCodes(t *testing.T) {
 		t.Errorf("a daemon failure maps to %v", code)
 	}
 }
+
+// A Forget the manager refuses names the cause in its code: a plugin that
+// still runs or holds state is a failed precondition, a name that is not an
+// unrestored plugin is not found, and the daemon's own failures, such as
+// removing the plugin from the store, are internal.
+func TestCplaneForgetErrorCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want connect.Code
+	}{
+		{"running", fmt.Errorf("cplane: %w: \"p\" is running", cplane.ErrPluginInUse), connect.CodeFailedPrecondition},
+		{"not unrestored", fmt.Errorf("cplane: %w: \"p\"", cplane.ErrPluginNotRegistered), connect.CodeNotFound},
+		{"store removal failed", errors.New("cplane: remove plugin \"p\" from the store: read-only file system"), connect.CodeInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &PluginServer{cplane: &fakeCplane{forgetErr: tc.err}, logger: zap.NewNop()}
+			_, err := s.CplanePluginForget(context.Background(), connect.NewRequest(&v1.CplanePluginForgetRequest{Name: "p"}))
+			if connect.CodeOf(err) != tc.want || !errors.Is(err, tc.err) {
+				t.Fatalf("forget = %v (%v), want %v", err, connect.CodeOf(err), tc.want)
+			}
+		})
+	}
+}

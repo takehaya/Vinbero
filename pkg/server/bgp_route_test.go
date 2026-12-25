@@ -935,3 +935,56 @@ func TestBgpRoute_AdvertiseAndWithdrawEvpnPrefix(t *testing.T) {
 		t.Errorf("withdrawn key = %+v", fe.prefixWithdrawn[0])
 	}
 }
+
+// A mapped prefix shorter than /96 masks to a plain IPv6 prefix (/0 to
+// ::/0). The RPC keeps it as given, so the encoder still sees, and refuses,
+// the mapped form. A withdraw of a mapped prefix never reaches the session,
+// where masking would name a real ::/0; it only clears a record an earlier
+// version saved that restore kept back.
+func TestBgpRoute_EvpnPrefixKeepsMappedPrefixUnmasked(t *testing.T) {
+	ctx := context.Background()
+	fe := &fakeEvpnAdv{}
+	s := NewBgpRouteServer(&fakeAdvertiser{}, nil, fe, nil, nil, nil)
+	if _, err := s.BgpAdvertiseEvpnPrefix(ctx, connect.NewRequest(&v1.BgpAdvertiseEvpnPrefixRequest{
+		Prefixes: []*v1.BgpEvpnPrefix{{
+			Rd: "65000:100", RouteTargets: []string{"65000:200"},
+			Prefix: "::ffff:10.0.0.1/0", Sid: "fd00:1:1:40::", NextHop: "2001:db8::1",
+		}},
+	})); err != nil {
+		t.Fatalf("BgpAdvertiseEvpnPrefix: %v", err)
+	}
+	if len(fe.prefixPushed) != 1 || fe.prefixPushed[0].Prefix != "::ffff:10.0.0.1/0" {
+		t.Fatalf("pushed %+v, want the prefix ::ffff:10.0.0.1/0 as given", fe.prefixPushed)
+	}
+
+	withdraw := func(prefix string) *v1.BgpWithdrawEvpnPrefixResponse {
+		t.Helper()
+		resp, err := s.BgpWithdrawEvpnPrefix(ctx, connect.NewRequest(&v1.BgpWithdrawEvpnPrefixRequest{
+			Keys: []*v1.BgpEvpnPrefixKey{{Rd: "65000:100", Prefix: prefix}},
+		}))
+		if err != nil {
+			t.Fatalf("BgpWithdrawEvpnPrefix(%s): %v", prefix, err)
+		}
+		return resp.Msg
+	}
+	if resp := withdraw("::ffff:10.0.0.9/0"); len(resp.Errors) != 1 || len(fe.prefixWithdrawn) != 0 {
+		t.Errorf("mapped withdraw without a saved record: errors=%v session withdraws=%+v, want one error and none", resp.Errors, fe.prefixWithdrawn)
+	}
+
+	// The fake refuses everything here; the real encoder refuses this
+	// prefix (TestEncodeEVPNIPPrefix_RejectsInvalidInputs).
+	fe.err = errors.New("refused")
+	saved := netresource.ManagedBgpEvpnPrefix{RD: "65000:100", Prefix: "::ffff:10.0.0.0/120", SID: "fd00:1:1:40::", NextHop: "2001:db8::1"}
+	if err := s.Restore(ctx, &netresource.ManagedBgpRoutes{EvpnPrefix: []netresource.ManagedBgpEvpnPrefix{saved}}); err == nil {
+		t.Fatal("Restore with a refusing session returned no error")
+	}
+	fe.err = nil
+	if resp := withdraw("::ffff:10.0.0.0/120"); len(resp.Errors) != 0 || len(resp.Withdrawn) != 1 || len(fe.prefixWithdrawn) != 0 {
+		t.Errorf("withdraw of the kept record: errors=%v withdrawn=%d session withdraws=%+v, want it cleared without the session", resp.Errors, len(resp.Withdrawn), fe.prefixWithdrawn)
+	}
+	for _, r := range s.persist.snapshot().EvpnPrefix {
+		if r.Prefix == "::ffff:10.0.0.0/120" {
+			t.Errorf("the kept record is still saved: %+v", r)
+		}
+	}
+}

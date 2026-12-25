@@ -157,7 +157,7 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御 map です。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。stats / slot_stats / PROG_ARRAY / `ecmp_live_map` などは pin しません (`settings.graceful_restart` では、PROG_ARRAY を load ごとの名前で pin します。[persistence.md](persistence.md#xdp-program-の-attach))。既存の pin を使える条件 (key サイズを含む) は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
+pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御 map です。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。Ethernet Segment の `esi_map` と `esi_peer_map` (`pinnedRebuiltMaps`) も pin しますが、中身を残すのは graceful restart だけで、layout の違う pin は起動を止めずに作り直します ([persistence.md](persistence.md#ethernet-segment))。stats / slot_stats / PROG_ARRAY / `ecmp_live_map` などは pin しません (`settings.graceful_restart` では、PROG_ARRAY を load ごとの名前で pin します。[persistence.md](persistence.md#xdp-program-の-attach))。既存の pin を使える条件 (key サイズを含む) は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
 
 ### `settings.graceful_restart.*`
 
@@ -167,6 +167,10 @@ vinberod を再起動しても (計画した停止でも crash でも)、転送�
 |---|---|---|---|
 | `enabled` | bool | `false` | graceful restart を有効にする |
 | `restart_time_sec` | uint | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
+| `families` | 文字列の list | すべて | Graceful Restart を negotiate する family。`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast` と `bgp.global.opaque_families` の名前を書けます。キーがなければ、そのすべてです。`enabled` のとき、知らない名前があると設定の読み込みで失敗します |
+| `long_lived.enabled` | bool | `false` | Long-Lived Graceful Restart (RFC 9494) も negotiate する。`enabled` が必要です |
+| `long_lived.restart_time_sec` | uint | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
+| `long_lived.families` | 文字列の list | Graceful Restart の family | Long-Lived Graceful Restart を negotiate する family。`families` を書いたときは、そのどれかでなければなりません |
 
 ```yaml
 settings:
@@ -237,6 +241,7 @@ Bridge Domain の BUM 複製モード。詳細は [bum_mode.md](bum_mode.md) を
 | `bum_mode` | string | `tc` | 全 BD の既定。`tc` か `xdp`。`xdp` は `internal.bpf.device_mode` が `generic` か `driver` のときに使え、PREEMPT_RT のカーネルでは使えない。generic XDP の broadcast のコピーがバッファを共有するカーネルでは、起動時に検出して tc で動く |
 | `bridge_domains[].bd_id` | int | - | 上書きする BD |
 | `bridge_domains[].bum_mode` | string | 既定に従う | その BD のモード |
+| `bridge_domains[].max_learned_macs` | int | `0` (上限なし) | その BD が `fdb_map` に持てる動的なエントリーの数の上限。data plane が circuit や core から学習した MAC と、kernel の bridge が通知した MAC を数えます (bridge 自身の FDB には上限を設けません)。上限を超えると、新しい MAC からのフレームは転送しますが MAC は `fdb_map` に書かず、その MAC 宛てのフレームは flood します。tc モードの BD では、bridge が学習した port にそのフレームを届けます。route や RPC が書いたエントリーは数えません |
 
 ```yaml
 settings:
@@ -245,11 +250,15 @@ settings:
     bridge_domains:
       - bd_id: 200
         bum_mode: tc
+      - bd_id: 300
+        max_learned_macs: 500
 ```
+
+`fdb_map` は全 BD の MAC で共有する 1 つの table です (`settings.entries.fdb.capacity`)。上限がないと、多くの送信元 MAC からフレームを送る circuit が 1 つあれば table が埋まり、どの BD も新しい MAC を学習できなくなり、route や RPC によるエントリーの書き込みも失敗します。`max_learned_macs` で BD ごとの取り分を抑えられます。vinberod がエントリーを消すと (ageing、circuit の喪失、bridge の通知、flush)、その分はすぐに空きます。上限は厳密ではありません。同時に学習する CPU があるときや、vinberod が数を書く間に data plane が数を足したときは、30 秒ごとに数え直すまで、BD が上限をいくらか超えることがあります。上限に達した BD では、ほかの PE からこの PE に移ってきたホストも引き継ぎません。ほかの PE の RT2 のエントリーは、その PE が RT2 を取り下げるまで残ります。BD が上限に達すると vinberod は warning を log に出します。
 
 ### `settings.entries.*.capacity`
 
-各 BPF map の `max_entries`。ELF 上のコンパイル時値は 1024 ですが、このキーで **ロード時に拡張**できます (縮小は kernel 仕様上不可)。
+各 BPF map の `max_entries` で、ロード時に決まります。キーがなければ下の表のデフォルトになり、ELF にコンパイルした値より小さいことがあります。ELF では `fdb_map` が 8192、ECMP group の table が 4096 (`ecmp_path_map` は 32768) ですが、ロード時は 1024 (`ecmp_path_map` は 8192) です。`capacity: 0` と書くと ELF の値のままです。pin した map は作ったときの大きさのままなので、capacity を変えると pin と合わなくなります ([persistence.md](persistence.md#pin-の互換条件))。
 
 | キー | デフォルト | 対応 map |
 |---|---|---|
@@ -257,13 +266,13 @@ settings:
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
-| `fdb.capacity` | `1024` | `fdb_map` |
+| `fdb.capacity` | `1024` | `fdb_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` はこの 8 倍) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` と `ad_cache_map` (どちらも proxy circuit がキー) |
-| `max_segments` | `10` | SRv6 segment list の最大長 |
+| `max_segments` | `10` | 効果はありません。segment list は最大 10 個で、data plane の build 時に決まります。別の値も受け付け、vinberod は起動時に warning を出します |
 
 ```yaml
 settings:
@@ -272,7 +281,6 @@ settings:
       capacity: 8192
     fdb:
       capacity: 65536
-    max_segments: 10
 ```
 
 ### `settings.cplane_plugins.*`
@@ -284,13 +292,13 @@ control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 
 | `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
 | `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先。directory がなく作れないときも起動は止めず、store なしで動いて plugin の RPC を断る ([persistence.md](persistence.md)) |
-| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限。1 回の宣言は 131072 件まで |
+| `quotas.max_headend_entries` | `4096` | 1 plugin が持てる headend の key (v4 と v6 の合計)。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、書き込む前に拒否する |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
 | `limits.max_memory_pages` | `1024` (64 MiB) | WASM の linear memory の上限。単位は 64 KiB の page。最大 65536 (4 GiB) で、それを超える値は起動時に拒否する |
 | `limits.call_timeout_ms` | `2000` | guest を 1 回呼ぶときの時間の上限。超えると instance を作り直す |
-| `limits.max_buffer_bytes` | `4194304` (4 MiB) | 1 回の event batch や返り値の大きさの上限 |
+| `limits.max_buffer_bytes` | `4194304` (4 MiB) | 1 回の event batch や返り値、`apply_put` の chunk の大きさの上限。Go SDK は chunk を 32 KiB までにまとめるので、32768 未満にすると、daemon は起動時に warning を出し、native の controller は chunk をこの上限に合わせます。WASM の plugin の大きすぎる chunk は拒否し、log に出します |
 
 ```yaml
 settings:
@@ -352,6 +360,21 @@ host は module が宣言するほかのものも compile の前に読みます�
 | `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 (秒未満は切り捨て) | session の Hold Time が `hold_time_sec` のときの KEEPALIVE の間隔。`hold_time_sec` より小さくする。0 は省略と同じ |
 
 Hold Time は、両端が OPEN で申し出た値の小さいほうになります。相手が 0 を申し出た session では、KEEPALIVE を定期的に送りません。相手が短い Hold Time を申し出たときは、`keepalive_sec` によらずその 3 分の 1 の間隔で KEEPALIVE を送ります。`hold_time_sec` だけを短くした場合も、省略した `keepalive_sec` はその 3 分の 1 (秒未満は切り捨て、`hold_time_sec: 5` なら 1 秒) になります。以前の版は省略された `keepalive_sec` を 30 秒とし、範囲を検査しませんでした。そのため、`hold_time_sec: 9` だけを書き、相手がそれより長い Hold Time を申し出た session は、UPDATE が 9 秒途切れると相手に切られ、65535 を超える `hold_time_sec` は OPEN で切り詰められていました。範囲を外れる値と、`hold_time_sec` 以上の `keepalive_sec` は、この版から読み込みで止まります。
+
+### `bgp.peers[].neighbor_interface`
+
+`neighbor` の代わりに `neighbor_interface` を書いた peer (unnumbered peer) は、その interface の IPv6 link-local の neighbour を相手にします。相手の address は Linux の neighbour table から決めるので、GoBGP が扱える point-to-point link でだけ使えます。
+
+相手が決まらない peer は、起動を止めずに pending として待たせ、決まった時点で追加します。次の場合がこれにあたります。
+
+- interface が無いか down している。link-local address や neighbour entry がまだ無い。
+- FAILED でない link-local の neighbour entry が 2 つ以上ある。vinberod を止めている間に相手を入れ替えると、古い entry が STALE のまま残ってこうなります。相手が link-local address を 2 つ使っている場合も同じです。古い entry は `ip -6 neigh flush dev <interface>` で消せます。
+
+pending の peer は、`vinbero bgp peer get` と `list` の表の下に `pending <interface>: <理由>` の行として出ます (Connect RPC では `BgpPeerStatus.pending_reason`)。log には、pending にしたときと、続く error の理由が変わったときだけ warning を出します。link の準備を待つ間は 0.5 秒ごとに試します。理由が続く error (neighbour entry が 2 つ以上ある、MD5 の secret が読めない、GoBGP に TCP-AO の keychain や send_id が無いなど) のときは、試すたびに間隔を倍にして 30 秒まで延ばします。peer やその peer group の設定を変えたときと、`vinbero bgp peer reset --neighbor <interface>` (hard reset) のときは、すぐに試し直します。古い neighbour entry を消したときや secret を読めるように戻したときなど、peer の外で原因を直したときは、この reset で待ち時間を待たずに試し直せます。
+
+追加済みの unnumbered peer の設定や、その peer が属す peer group を変えるときも、GoBGP は相手を引き直します。interface が down しているか carrier を失っていれば、peer を pending に戻して変更を受け付け、link が戻ったところで新しい設定で追加します。session が Established で、link が up のまま neighbour entry だけが無いとき (手で flush した直後や、Hold Time より短い carrier の断の後) は、session を切らないように peer を残し、変更をエラーにします。entry は相手へ次に packet (KEEPALIVE など) を送ったときに戻り、その後に同じ変更を送り直せば通ります。
+
+起動したあとの `vinbero bgp peer add` (PeerAdd) では、neighbour entry が 2 つ以上ある interface の peer はエラーになり、追加されません。neighbour table を見なくても誤りとわかる設定 (読めない MD5 の secret や、無い peer group など) は、以前と同じく起動を止めます。
 
 ### `bgp.vrf_bindings[]`
 

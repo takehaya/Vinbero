@@ -82,6 +82,28 @@ func TestEsiMapCRUD(t *testing.T) {
 	}
 }
 
+// SetEsiDfPe only updates the entry it read: a delete of the segment
+// between its read and its write is not undone.
+func TestEsiMapSetDfPeDoesNotRecreateDeleted(t *testing.T) {
+	h := newXDPTestHelper(t)
+	esi, _ := ParseESI("aa:bb:cc:dd:ee:ff:00:11:22:33")
+	if err := h.mapOps.CreateEsi(esi, &EsiEntry{LocalAttached: 1}); err != nil {
+		t.Fatalf("CreateEsi: %v", err)
+	}
+	afterEsiRead = func() {
+		if err := h.mapOps.DeleteEsi(esi); err != nil {
+			t.Errorf("DeleteEsi: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterEsiRead = func() {} })
+	if _, err := h.mapOps.SetEsiDfPe(esi, [IPv6AddrLen]byte{15: 1}); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("SetEsiDfPe of a segment deleted after its read: %v, want ErrKeyNotExist", err)
+	}
+	if e, err := h.mapOps.GetEsi(esi); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("the deleted segment is back: %+v, %v", e, err)
+	}
+}
+
 func TestEsiMapZeroESIRejected(t *testing.T) {
 	h := newXDPTestHelper(t)
 	var zero [ESILen]byte

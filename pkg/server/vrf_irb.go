@@ -8,7 +8,9 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // VrfIrbAttach attaches Symmetric EVPN IRB to a VRF's bridge facet (SVI),
@@ -92,7 +94,40 @@ func (s *VrfServer) VrfIrbAttach(
 		attached = cur
 	}
 	s.syncIRBAfterAttachLocked(vrfName, attached, prevIRB)
+	var l3VRFs []string
+	if prevIRB != nil {
+		l3VRFs = append(l3VRFs, prevIRB.L3VRF)
+	}
+	if attached.IRB != nil {
+		l3VRFs = append(l3VRFs, attached.IRB.L3VRF)
+	}
+	s.replayIRBHostRoutes(l3VRFs...)
 	return connect.NewResponse(&v1.VrfIrbAttachResponse{Vrf: vrfToProto(attached)}), nil
+}
+
+// replayIRBHostRoutes asks for a replay of the EVPN loc-rib when one of
+// l3VRFs takes the host routes of Dual-TLV RT2s by its vpnv4 / vpnv6 import
+// RTs, which it does only while a Symmetric IRB facet routes into it
+// (vrfbgp.Binding.IRBHostRouteRTFamily): attaching or detaching such a facet
+// changes where those routes go, and the import filter itself is unchanged,
+// so nothing else re-evaluates them. An L3 VRF with EVPN import RTs takes
+// them either way and needs no replay.
+func (s *VrfServer) replayIRBHostRoutes(l3VRFs ...string) {
+	if s.requestReplay == nil || s.bindings == nil {
+		return
+	}
+	for _, name := range l3VRFs {
+		b, bound := s.bindings.Get(name)
+		if !bound {
+			continue
+		}
+		for _, fam := range []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6} {
+			if b.IRBHostRouteRTFamily(vrfbgp.DirectionImport, fam) == fam && len(b.IRBHostRouteRTs(vrfbgp.DirectionImport, fam)) > 0 {
+				s.requestReplay([]bgp.Family{bgp.FamilyEVPN})
+				return
+			}
+		}
+	}
 }
 
 func (s *VrfServer) syncIRBAfterAttachLocked(vrfName string, attached vrf.VRF, prevIRB *vrf.IRB) {
@@ -185,6 +220,7 @@ func (s *VrfServer) VrfIrbDetach(
 	if s.irbNeigh != nil {
 		s.irbNeigh.ClearIRBNeighborsForBD(v.Bridge.BdID, int(v.Bridge.Ifindex))
 	}
+	s.replayIRBHostRoutes(prevIRB.L3VRF)
 	return connect.NewResponse(&v1.VrfIrbDetachResponse{}), nil
 }
 
@@ -223,7 +259,8 @@ func mapIRBAttachError(err error) error {
 	switch {
 	case errors.Is(err, vrf.ErrUnknownVRF), errors.Is(err, vrf.ErrIRBL3VRFNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, vrf.ErrIRBNoBridge), errors.Is(err, vrf.ErrIRBL3VRFNoDevice):
+	case errors.Is(err, vrf.ErrIRBNoBridge), errors.Is(err, vrf.ErrIRBL3VRFNoDevice),
+		errors.Is(err, netresource.ErrIRBBridgeClosed):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, vrf.ErrIRBConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)

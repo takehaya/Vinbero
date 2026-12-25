@@ -20,6 +20,7 @@ built-in の H.Encaps との違いは次のとおりです。
 - tenant の VRF は扱いません。tenant の AC (入口の VRF が 0 でないもの) から来たパケットは、policy の有無によらず `bpf_tail_call` で built-in の H.Encaps に渡します。
   built-in が tenant のパケットに行う処理、つまり外側のヘッダの main table での lookup と、通常は XDP からの redirect を受けます。
   カーネルへ渡すと、入口の port が VRF device に enslave されているとき、外側のヘッダはその VRF の table で引かれます。その table は unreachable の default で終わり、SID を含む tenant の経路を持つこともあります。
+- 寿命が尽きるパケット (TTL が 1 以下) は、カーネルにどんな経路があっても、そのままカーネルへ渡します。built-in は先にカーネルと同じ lookup をして、カーネルが転送しないパケットは捨てます。カーネルの ICMP unreachable では traceroute がこのノードで終わってしまうためです。それ以外では、どちらもルータと同じく TTL を 1 hop 使います。
 
 ## ビルドと登録
 

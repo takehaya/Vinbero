@@ -5,14 +5,17 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
+	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 func gobgpStatementName(policyName, stmtName string) string {
@@ -445,7 +448,7 @@ func (s *Session) softResetPolicyDirection(ctx context.Context, srv *gobgpsrv.Bg
 		req.Direction = gobgpapi.ResetPeerRequest_DIRECTION_OUT
 	}
 	if err := srv.ResetPeer(ctx, req); err != nil {
-		return fmt.Errorf("soft-reset %s (%s): %w", dir, addr, err)
+		return fmt.Errorf("%w: soft-reset %s (%s): %w", bgp.ErrPolicySoftResetFailed, dir, addr, err)
 	}
 	s.logger.Info("BGP policy soft-reset applied",
 		zap.String("target", addr),
@@ -586,8 +589,55 @@ func definedSetToAPI(d bgp.DefinedSet) *gobgpapi.DefinedSet {
 		}
 		return out
 	}
+	if d.Type == bgp.DefinedSetExtCommunity {
+		out.List = make([]string, len(d.List))
+		for i, e := range d.List {
+			out.List[i] = extCommunityPatternToAPI(e)
+		}
+		return out
+	}
 	out.List = slices.Clone(d.List)
 	return out
+}
+
+// extCommunityPatternToAPI is the pattern GoBGP gets for an ext_community set
+// entry or removal value. GoBGP matches a pattern as a regular expression
+// against the text it prints a value in, which spells a 4-octet AS dotted, so
+// rt:70000:100 would never match and the dot of rt:1.1:200 would also match
+// 101:200. A pattern naming one value (bgp.ExactExtCommunityValue) is sent as
+// the anchored, escaped text of that value: rt:^1\.4464:100$. Any other
+// pattern is a regular expression the operator wrote and goes unchanged.
+func extCommunityPatternToAPI(p string) string {
+	sub, text, ok := gobgpExtCommunityText(bgp.ExactExtCommunityValue(p))
+	if !ok {
+		return p
+	}
+	return sub + ":^" + regexp.QuoteMeta(text) + "$"
+}
+
+// extCommunityValueToAPI is the value GoBGP gets for an ext_community add or
+// replace. GoBGP parses 70000:100 as a 2-octet AS cut to 16 bits, so a
+// 4-octet AS goes in the dotted form it parses as one.
+func extCommunityValueToAPI(v string) string {
+	sub, text, ok := gobgpExtCommunityText(bgp.ExtCommunityActionValue(v))
+	if !ok {
+		return v
+	}
+	return sub + ":" + text
+}
+
+// gobgpExtCommunityText returns the text GoBGP prints a parsed rt: or soo:
+// value in, and false when there is no value.
+func gobgpExtCommunityText(sub string, id vpnid.ID, exact bool) (subtype, text string, ok bool) {
+	if !exact {
+		return "", "", false
+	}
+	b := id.RouteTarget()
+	ec, err := gobgppkt.ParseExtended(b[:])
+	if err != nil {
+		return "", "", false
+	}
+	return sub, ec.String(), true
 }
 
 func policyToAPI(p bgp.RoutePolicy) (*gobgpapi.Policy, error) {
@@ -677,7 +727,7 @@ func actionsToAPI(a bgp.PolicyActions) *gobgpapi.Actions {
 	out := &gobgpapi.Actions{
 		RouteAction:    routeDispositionToAPI(a.Disposition),
 		Community:      communityModToAPI(a.Community),
-		ExtCommunity:   communityModToAPI(a.ExtCommunity),
+		ExtCommunity:   extCommunityModToAPI(a.ExtCommunity),
 		LargeCommunity: communityModToAPI(a.LargeCommunity),
 	}
 	if a.LocalPref != nil {
@@ -735,6 +785,21 @@ func communityModToAPI(c *bgp.CommunityModAction) *gobgpapi.CommunityAction {
 		Type:        typ,
 		Communities: slices.Clone(c.Values),
 	}
+}
+
+func extCommunityModToAPI(c *bgp.CommunityModAction) *gobgpapi.CommunityAction {
+	out := communityModToAPI(c)
+	if out == nil {
+		return nil
+	}
+	conv := extCommunityValueToAPI
+	if c.Op == bgp.CommunityModRemove {
+		conv = extCommunityPatternToAPI
+	}
+	for i, v := range out.Communities {
+		out.Communities[i] = conv(v)
+	}
+	return out
 }
 
 func policyDirectionToAPI(dir bgp.PolicyDirection) gobgpapi.PolicyDirection {

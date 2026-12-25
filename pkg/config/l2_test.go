@@ -26,6 +26,20 @@ func TestL2BumModeConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "a learning cap per bridge domain, none by default",
+			yaml: "internal:\n  bpf:\n    device_mode: driver\nsettings:\n  l2:\n    bridge_domains:\n      - bd_id: 300\n        max_learned_macs: 500\n      - bd_id: 400\n        bum_mode: tc\n",
+			check: func(t *testing.T, c *Config) {
+				l2 := &c.Setting.L2
+				caps := l2.FdbLearnCaps()
+				if len(caps) != 1 || caps[300] != 500 {
+					t.Errorf("caps = %v, want only bd 300 at 500", caps)
+				}
+				if l2.EffectiveBumMode(300) != BumModeValueTC || l2.AnyXDP() {
+					t.Errorf("a cap alone changed the BUM mode")
+				}
+			},
+		},
+		{
 			name: "xdp default with generic XDP",
 			yaml: "internal:\n  bpf:\n    device_mode: generic\nsettings:\n  l2:\n    bum_mode: xdp\n    bridge_domains:\n      - bd_id: 200\n        bum_mode: tc\n",
 			check: func(t *testing.T, c *Config) {

@@ -33,7 +33,7 @@ func parityModule(t testing.TB, observer bool) []byte {
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "out", name))
 	if err != nil {
 		if os.Getenv("VINBERO_CPLANE_PARITY") == "1" {
-			t.Fatal("build fresh parity artifacts with make cplane-route-composition cplane-route-composition-observer: ", err)
+			t.Fatal("build every parity module with make cplane-parity-wasm: ", err)
 		}
 		t.Skip("build parity artifacts with make cplane-route-composition cplane-route-composition-observer")
 	}

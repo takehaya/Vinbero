@@ -18,55 +18,62 @@
 
 // resolve_sr_policy applies color-based SR Policy steering (RFC 9252 §8).
 // When entry->policy_id is set and sr_policy_map has a transport list for
-// it, it builds an effective headend_entry in *out whose segment list is
-// <transport SIDs> ++ <entry's service SID(s)> and returns out. Otherwise
-// (no steering, lookup miss = withdrawn policy, or composed list too long)
-// it returns entry unchanged so the route encaps to its bare service SID
-// -- the fallback path. The transport is shared per policy in the map, so
-// a policy change is one map write and never rewrites this route's entry.
-static __always_inline struct headend_entry *resolve_sr_policy(
-    struct headend_entry *entry, struct headend_entry *out)
+// it, it rewrites *entry in place into the effective entry whose segment
+// list is <transport SIDs> ++ <entry's service SID(s)>. Otherwise (no
+// steering, lookup miss = withdrawn policy, or composed list too long) it
+// leaves entry unchanged so the route encaps to its bare service SID -- the
+// fallback path. The transport is shared per policy in the map, so a policy
+// change is one map write and never rewrites this route's entry.
+//
+// entry is the per-CPU tail-call context's copy (&tctx->headend), which the
+// dispatcher writes for every packet and nothing reads after this program,
+// so composing there needs no copy on the stack. A 208-byte copy there made
+// the deepest call chain of the H.Encaps programs 480 bytes, and kernels
+// before 6.1.191 and 6.6.14 count a variable-offset read of that copy below
+// its real offset (by the fixed part of the pointer alone), which pushed the
+// chain past the verifier's 512-byte limit.
+static __always_inline void resolve_sr_policy(struct headend_entry *entry)
 {
     if (entry->policy_id == 0)
-        return entry;
+        return;
     // A malformed service SID list (num_segments out of range) must not be
     // composed: with num_segments==0 the transport alone would form a valid
     // composed entry whose service SID is missing, and that bypasses the
-    // caller's num_segments check. Return the entry unchanged so do_h_encaps_*
-    // validates the original count and DROPs it.
+    // caller's num_segments check. Leave the entry unchanged so
+    // do_h_encaps_* validates the original count and DROPs it.
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return entry;
+        return;
     __u32 pid = entry->policy_id;
     struct sr_policy_value *pol = bpf_map_lookup_elem(&sr_policy_map, &pid);
     if (!pol)
-        return entry; // policy absent/withdrawn -> bare service SID
+        return; // policy absent/withdrawn -> bare service SID
     __u8 tlen = pol->len;
     if (tlen < 1 || tlen > MAX_SEGMENTS)
-        return entry;
+        return;
     __u16 total = (__u16)tlen + (__u16)entry->num_segments;
     if (total < 1 || total > MAX_SEGMENTS)
-        return entry; // composed list would overflow the SRH -> fall back
+        return; // composed list would overflow the SRH -> fall back
 
-    __builtin_memset(out, 0, sizeof(*out));
-    out->mode = entry->mode;
-    out->policy_id = 0; // composed entry is terminal; never re-resolve
-    out->num_segments = (__u8)total;
-    __builtin_memcpy(out->src_addr, entry->src_addr, IPV6_ADDR_LEN);
-
-    // Destination index k is constant per unrolled iteration (stack-safe);
-    // the service-segment source index is a bounded variable read from the
-    // entry's segment array (same idiom as copy_segments_to_srh).
+    // Move the service SIDs up by tlen, highest index first, so each source
+    // is read before a lower destination overwrites it; then write the
+    // transport below them. Destination index k is constant per unrolled
+    // iteration; the source index is a bounded variable (same idiom as
+    // copy_segments_to_srh).
     #pragma unroll
-    for (__u8 k = 0; k < MAX_SEGMENTS; k++) {
-        if (k < tlen) {
-            __builtin_memcpy(out->segments[k], pol->segs[k], IPV6_ADDR_LEN);
-        } else if (k < total) {
+    for (int k = MAX_SEGMENTS - 1; k >= 0; k--) {
+        if (k >= tlen && k < total) {
             __u8 sidx = k - tlen;
             if (sidx < MAX_SEGMENTS)
-                __builtin_memcpy(out->segments[k], entry->segments[sidx], IPV6_ADDR_LEN);
+                __builtin_memcpy(entry->segments[k], entry->segments[sidx], IPV6_ADDR_LEN);
         }
     }
-    return out;
+    #pragma unroll
+    for (__u8 k = 0; k < MAX_SEGMENTS; k++) {
+        if (k < tlen)
+            __builtin_memcpy(entry->segments[k], pol->segs[k], IPV6_ADDR_LEN);
+    }
+    entry->num_segments = (__u8)total;
+    entry->policy_id = 0; // composed entry is terminal; never re-resolve
 }
 
 // Unified H.Encaps / H.Encaps.Red core implementation (RFC 8986 Section 5.1)
@@ -228,8 +235,7 @@ static __always_inline int do_h_encaps_v4(
     struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    struct headend_entry composed;
-    entry = resolve_sr_policy(entry, &composed);
+    resolve_sr_policy(entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -244,8 +250,7 @@ static __always_inline int do_h_encaps_v6(
     struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *inner_ip6h,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    struct headend_entry composed;
-    entry = resolve_sr_policy(entry, &composed);
+    resolve_sr_policy(entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -260,8 +265,7 @@ static __always_inline int do_h_encaps_red_v4(
     struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    struct headend_entry composed;
-    entry = resolve_sr_policy(entry, &composed);
+    resolve_sr_policy(entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -276,8 +280,7 @@ static __always_inline int do_h_encaps_red_v6(
     struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *inner_ip6h,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    struct headend_entry composed;
-    entry = resolve_sr_policy(entry, &composed);
+    resolve_sr_policy(entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 

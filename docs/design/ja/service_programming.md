@@ -21,6 +21,8 @@ SR-unaware なサービスは SRv6 を理解しないため、proxy behavior は
 
 `service_return_progs` への `bpf_tail_call` は `try_service_return` 内の 1 箇所だけに保ちます。同一 PROG_ARRAY への lexical site が 2 つ以上あると XDP_REDIRECT が silent drop する既知の問題があるためです。この不変条件は behavior を追加するときも守ります。
 
+proxy とその service を 1 回通るごとに、パケットが運び続ける寿命をそれぞれ 1 hop 使います。End.AD と End.AM は往路で segment list を進めるので、End と同じくそこで外側の Hop Limit を確かめて 1 減らします。Hop Limit が 1 以下のパケットは捨てて `HOP_LIMIT_DROP` に数えます。End.AD は減らしたヘッダを cache し、End.AM は減らしたパケットを service へ送ります。End.AM の復路は service が返したヘッダのまま転送し、パケットを kernel へ渡すときは、kernel がもう一度減らすので 1 戻します。End.AS と End.AD の復路は service が返したパケットを encap するので、headend と同じくその TTL (IPv6 では Hop Limit) を 1 減らします ([forwarding_model.md](forwarding_model.md))。TTL か Hop Limit が 1 以下のパケットは、IFACE-IN が専用の回線なので kernel へは渡さず、捨てて `HOP_LIMIT_DROP` に数えます。End.AS は復路のたびに Hop Limit 64 の外側ヘッダを新しく作り、End.AD は cache した hop limit を update-skip の margin に収まる間は使い続けるので、この減算が無いと、同じ proxy へ戻ってくる誤った chain では、service が TTL を変えない限りパケットが回り続けます。Ethernet の回線のフレームには IP の寿命が無いので、そのままにします。往路で service へ送る payload は、static MAC mode でも FIB mode でも減らしません。FIB mode で service 側の neighbour が未解決のために kernel へ渡した payload は kernel が減らすので、neighbour が解決するまで、そのパケットは 2 hop を使います。
+
 ## IFACE-IN circuit
 
 IFACE-IN はサービスからの戻りを受ける attachment circuit で、1 proxy segment 専用です。draft のとおり control plane が 1:1 を enforce します。`service_ingress_map` の bind は `CreateServiceIngress` が `UpdateNoExist` で行い、kernel 側の atomic な存在検査で二重 bind を弾きます。同一 SID の再 bind だけは update として許し、rollback 用に旧値を返します。bind が指す SID がもうその circuit の proxy SID でなければ、次にその circuit を bind する proxy SID が同じように引き継ぎ、End.AD の cache の行は消します。このような bind は、bind と SID の書き込みの間に vinberod が止まったときや、削除または移動した SID の unbind が失敗したとき (log に出すだけ) に残ります。`service_ingress_map` は pin するので、引き継がなければその circuit はずっと拒否されます。
@@ -39,7 +41,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 `service_ingress_map` は control plane が書き data plane が読むため read-only partition、`ad_cache_map` は往路の BPF が書くため read-write partition に登録します。`service_return_progs` は plugin から tail call させないため `ValidTailCallMaps` には含めません。容量は `settings.entries.service_ingress.capacity` で両 map まとめて設定します。
 
-`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。同じ理由で、同一 SID の再 bind で behavior か inner type が変わるときも、unbind と同じくその circuit の行を消します。内容が同じ再適用では消しません。End.AD は行を学習し直すまで復路の packet を drop するからです。
+`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。同じ理由で、proxy SID を作り直すときは、新しい SID の entry を書き込んだあとにその circuit の行を消します。ただし、置き換えた entry が同じ action、同じ circuit、同じ inner type だったときは消しません。行はその entry が受けた往路の packet から学習したものだからです。binding ではなく置き換えた entry で判断するので、前の作成が bind と SID の書き込みの間で止まり、新しい binding と古い entry が残ったときも同じ扱いになります。内容が同じ再適用では行を消しません。End.AD は行を学習し直すまで復路の packet を drop するからです。作成が失敗したときも消しません。古い binding を戻すので、古い entry が行とともに使われ続けます。
 
 ## End.AS 静的 proxy
 
@@ -53,7 +55,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 End.AS と同じ構造ですが、CACHE を静的設定でなく往路のパケットから学習します。往路は endpoint の標準処理 (SL 減算、DA 更新) を outer に行ったあと、前置できる完成形の outer IPv6 + SRH を `ad_cache_map` に IFACE-IN circuit 単位で保存します。復路は cache を前置して payload_len を再計算するだけです。
 
-SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。
+SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。SRH の Next Header が SID の扱う payload の種類 (IPv4 は 4、IPv6 は 41、Ethernet は 143) でないパケットも、cache を触る前に drop します。どのみち decap で drop されるパケットであり、そのヘッダが cache に入ると、復路はその Next Header に合わないサービスのパケットを、正しい往路のパケットが cache を書き直すまで drop するためです。復路も、cache した SRH の Next Header に合わないパケットを drop します。L3 の回線では、front door が EtherType しか確かめないので、IP の version がその Next Header の示すものでないパケットを、Ethernet の回線では、Next Header が Ethernet (143) でなければどのフレームも drop します。
 
 ### update-skip
 
@@ -81,7 +83,7 @@ inner はサービス由来で信頼境界の外側です。この変更前は l
 
 往路は SL を減算して DA を Segment List[0] (最終 segment) に書き換え、SRH を残したままサービスへ渡します。inner は L3 のみです。配送は静的 MAC 必須です。masquerade 後の DA は chain の最終宛先を指すため、FIB lookup するとサービスを素通りするためです。
 
-復路は in-packet の SRH から DA を Segment List[SL] に復元して FIB へ渡します。SL は変更しません。復元後の DA はパケットごとに SRH から決まり、どの map にもありません。そのため vinberod は、この DA の underlay の next hop を managed の neighbour にできません ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))。IFACE-IN が閉じた VRF table の VRF device に enslave されていると、neighbour が未解決のパケットは kernel に渡っても VRF table で止まります。その next hop の neighbour は、ほかの通信で解決されている必要があります。書き換え前に DA が Segment List[0] であることを確認します。往路の masquerade が必ず DA = Segment List[0] を書くので、それ以外の DA を持つパケットはこの proxy を通っていません。検証を省くと、IFACE-IN にパケットを置ける者による任意宛先注入 primitive になります。
+復路は in-packet の SRH から DA を Segment List[SL] に復元して FIB へ渡します。SL は変更しません。復元後の DA はパケットごとに SRH から決まり、どの map にもありません。そのため vinberod は、この DA の underlay の next hop を managed の neighbour にできません ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))。IFACE-IN が閉じた VRF table の VRF device に enslave されていると、neighbour が未解決のパケットは kernel に渡っても VRF table で止まります。その next hop の neighbour は、ほかの通信で解決されている必要があります。書き換え前に DA が Segment List[0] であることを確認します。往路の masquerade が必ず DA = Segment List[0] を書くので、それ以外の DA を持つパケットはこの proxy を通っていません。この検証は masquerade の形でないパケットを断るだけで、サービスに対する防御にはなりません。比べる 2 つの値はどちらもサービスが書くので、DA = Segment List[0] = V、SL 0 (あるいは好きな segment list) で送るサービスは検証を通り、パケットは SR domain の Segment List[SL] (別の tenant の SID を含みます) へ転送されます。そのため End.AM は、復元する DA についてサービスを信頼します。サービスを信頼できないときは、復路で segment list をパケットではなく SID の設定や cache から取る End.AS か End.AD を使うか、回線のパケットが届いてよい SID を filter で絞ってください。
 
 ## fail-closed 方針
 
@@ -104,7 +106,7 @@ IPv4 の link-local (169.254.0.0/16) 宛てと subnet の directed broadcast 宛
 
 ## 信頼境界
 
-IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp と AM の DA 検証はこの前提に基づきます。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
+IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp はこの前提に基づき、IP の version はサービスが書くので、End.AD が復路の payload を cache した Next Header と照らす検査も同じです。AM の DA 検証はこの前提には基づかず、End.AM は復元する DA についてサービスを信頼します ([End.AM](#endam-masquerading-proxy))。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
 
 ## End.AN SR-aware native
 

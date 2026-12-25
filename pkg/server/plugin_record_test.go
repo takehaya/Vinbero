@@ -542,8 +542,8 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 
 	unregister := connect.NewRequest(&v1.PluginUnregisterRequest{MapType: bpf.MapTypeEndpoint, Index: slot})
 	mapOps.SetEndpointSlotHooks(nil, func(uint32) error { return errors.New("withdrawal failed") })
-	if _, err := next.PluginUnregister(ctx, unregister); err == nil {
-		t.Fatal("unregister succeeded although its hook failed")
+	if _, err := next.PluginUnregister(ctx, unregister); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("unregister whose hook failed = %v, want internal", err)
 	}
 	if recs, _ := next.records.list(); len(recs) != 1 {
 		t.Fatal("a failed unregister lost the record")
@@ -561,8 +561,8 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 	if err := next.records.save(req, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := next.PluginUnregister(ctx, unregister); err == nil {
-		t.Fatal("unregister of an empty slot succeeded")
+	if _, err := next.PluginUnregister(ctx, unregister); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("unregister of an empty slot = %v, want not found", err)
 	}
 	if recs, _ := next.records.list(); len(recs) != 0 {
 		t.Fatal("unregister of an empty slot kept the stale record")

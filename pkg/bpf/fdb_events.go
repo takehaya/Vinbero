@@ -16,7 +16,10 @@ import (
 // the core, and has the route applier give up a route's entry (MAC
 // Mobility) first. The data plane sends it at most once a second per MAC
 // (fdb_held_event_map) and 64 times a second per CPU, and for an entry
-// learned from the core only on a port on no segment.
+// learned from the core only on a port on no segment. FdbEventMove, a local
+// MAC that moved to another port, is sent at most 64 times a second per CPU
+// (fdb_move_budget_map); the entry moves all the same, and the
+// reconciliation re-announces a MAC whose move was not sent.
 const (
 	FdbEventAdd        uint8 = 1
 	FdbEventMove       uint8 = 2

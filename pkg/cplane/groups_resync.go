@@ -5,6 +5,7 @@ import (
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"go.uber.org/zap"
 )
 
@@ -52,6 +53,12 @@ const (
 func (p *PluginOps) refuseGroupsLocked(reason string) {
 	p.groupRefused, p.groupRefusalNew = reason, true
 	p.refusal.refuse(reason)
+}
+
+// RefusePut records a put the runtime refused before ApplyPut, as
+// ApplyPut records its own refusals.
+func (p *PluginOps) RefusePut(generation uint64, reason string) {
+	p.refuseGroupsOf(generation, reason)
 }
 
 // refuseGroupsOf records the refusal if generation is an open GROUPS
@@ -288,3 +295,5 @@ func (p *PluginOps) endUnstatedLocked() {
 		p.logger.Info("plugin stated its groups declaration complete")
 	}
 }
+
+var _ wasm.PutRefuser = (*PluginOps)(nil)

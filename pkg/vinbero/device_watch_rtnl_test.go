@@ -66,11 +66,11 @@ func TestHandleLinkUpdateSkipsRTNLForUntrackedInterfaces(t *testing.T) {
 	ops := newFakeLinkOps()
 	ops.open["xdp:42"] = 1
 	ops.open["tc:42"] = 1
-	v.attached["vb-live"] = &deviceAttachment{
+	v.putAttachedLocked(&deviceAttachment{
 		Device: Device{Name: "vb-live", Ifindex: 42},
 		xdp:    &fakeLink{ops: ops, name: "xdp:42"},
 		tc:     &fakeLink{ops: ops, name: "tc:42"},
-	}
+	})
 
 	h := &countingLinkLookup{
 		byName:  map[string]netlink.Link{},
@@ -99,10 +99,11 @@ func TestHandleLinkUpdateSkipsRTNLForUntrackedInterfaces(t *testing.T) {
 	}
 
 	// 4. Out-of-band deletion of attached L3 device (no headend_l2): confirms
-	// with LinkByName only (no LinkByIndex) and forgets the attachment.
+	// with LinkByIndex only (the ifindex, whatever its name) and forgets the
+	// attachment.
 	v.handleLinkUpdate(h, linkUpdate(unix.AF_UNSPEC, unix.RTM_DELLINK, "vb-live", 42))
-	if h.nameCalls != 1 || h.indexCalls != 0 {
-		t.Fatalf("attached L3 RTM_DELLINK RTNL calls: name=%d index=%d, want 1/0", h.nameCalls, h.indexCalls)
+	if h.nameCalls != 0 || h.indexCalls != 1 {
+		t.Fatalf("attached L3 RTM_DELLINK RTNL calls: name=%d index=%d, want 0/1", h.nameCalls, h.indexCalls)
 	}
 	if _, ok := v.attached["vb-live"]; ok {
 		t.Fatal("out-of-band deleted attachment was not forgotten")
@@ -185,7 +186,7 @@ func TestHandleLinkUpdateStaleLiveInterfacePreservesState(t *testing.T) {
 		esi: map[circuitKey][bpf.ESILen]byte{},
 	}
 	v := newWatchTestVinbero(l2Maps, &fakeL2Store{})
-	v.attached["eth55"] = &deviceAttachment{Device: Device{Name: "eth55", Ifindex: 55}}
+	v.putAttachedLocked(&deviceAttachment{Device: Device{Name: "eth55", Ifindex: 55}})
 	live := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth55", Index: 55}}
 	h := &countingLinkLookup{
 		byName:  map[string]netlink.Link{"eth55": live},
@@ -193,8 +194,8 @@ func TestHandleLinkUpdateStaleLiveInterfacePreservesState(t *testing.T) {
 	}
 
 	v.handleLinkUpdate(h, linkUpdate(unix.AF_UNSPEC, unix.RTM_DELLINK, "eth55", 55))
-	if h.nameCalls != 1 || h.indexCalls != 0 {
-		t.Fatalf("live stale RTM_DELLINK calls: name=%d index=%d, want 1/0", h.nameCalls, h.indexCalls)
+	if h.nameCalls != 0 || h.indexCalls != 1 {
+		t.Fatalf("live stale RTM_DELLINK calls: name=%d index=%d, want 0/1", h.nameCalls, h.indexCalls)
 	}
 	if _, ok := v.attached["eth55"]; !ok {
 		t.Fatal("stale RTM_DELLINK dropped live attachment")

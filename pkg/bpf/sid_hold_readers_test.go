@@ -80,7 +80,11 @@ func TestSidHold_SweepEndsExpiredHolds(t *testing.T) {
 		}
 	}
 	sweep(59*time.Second, 0, first, second)
-	sweep(time.Minute, 1, second)
+	now = holdNow.Add(time.Minute)
+	if ended, err := m.EndExpiredSidHoldPrefixes(); err != nil || len(ended) != 1 || ended[0] != first {
+		t.Fatalf("EndExpiredSidHoldPrefixes = %v, %v; want [%s]", ended, err, first)
+	}
+	sweep(time.Minute, 0, second)
 	if _, exists, err := m.exactSidFunctionEntry(mustKey(t, first)); err != nil || exists {
 		t.Errorf("%s after its hold: exists %v, %v", first, exists, err)
 	}

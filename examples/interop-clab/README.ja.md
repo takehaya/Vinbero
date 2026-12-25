@@ -101,6 +101,10 @@ make all SCENARIO=l3vpn-2site     # シナリオを明示して選ぶ
 
 コンテナの名前は `clab-<scenario>-<node>` の形で、たとえば `clab-l3vpn-2site-pe-tokyo` になります。
 
+## FRR の peer と VPNv4
+
+Vinbero は VPNv4 の経路を IPv6 の next hop で送ります。RFC 8950 では、これを送ってよいのは Extended Next Hop Encoding capability に VPNv4 を載せた peer だけです。global の IPv6 address で指定した neighbor に FRR がこれを載せるのは、`neighbor <peer> capability extended-nexthop` を設定したときだけで、ここの FRR の config はどれもこれを設定しています。設定しないと、session は張れて VPNv6 は通りますが、VPNv4 の経路は FRR に届かず、vinberod が peer と `vpnv4` を載せた warning を出します ([srv6_bgp.md](../../docs/design/ja/srv6_bgp.md#vpnv4-の経路と-extended-next-hop-encoding))。
+
 ## シナリオの追加方法
 
 1. 少なくとも `clab.yml` と `test.sh` を含む `scenarios/<name>/` を作ります。

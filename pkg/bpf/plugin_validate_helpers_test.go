@@ -172,7 +172,7 @@ func TestValidatePluginCollection_KfuncArgumentsByPrototype(t *testing.T) {
 		}
 		return &btf.Func{Name: name, Type: proto, Linkage: btf.ExternFunc}
 	}
-	types := buildBTFSpec(t, []btf.Type{kfunc("no_args"), kfunc("two_args", ptr, ptr)})
+	types := buildBTFSpec(t, []btf.Type{ksyms(kfunc("no_args"), kfunc("two_args", ptr, ptr))})
 	for _, tc := range []struct {
 		kfunc string
 		arg   asm.Register

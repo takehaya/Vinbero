@@ -63,7 +63,7 @@ func outputEntry(segments []string, source string, mode uint8) (bpf.HeadendEntry
 	e.Mode = mode
 	e.NumSegments = uint8(len(segments))
 	for i, raw := range segments {
-		a, err := outputAddress(raw)
+		a, err := outputSegment(i, raw)
 		if err != nil {
 			return e, err
 		}
@@ -71,6 +71,20 @@ func outputEntry(segments []string, source string, mode uint8) (bpf.HeadendEntry
 	}
 	e.DstAddr = e.Segments[0]
 	return e, nil
+}
+
+// outputSegment parses segment i of an output's list. The first is the
+// outer destination and must be a usable address (outputAddress); a later
+// one may be a packed REPLACE-C-SID container (bpf.IsSRv6Segment).
+func outputSegment(i int, raw string) (netip.Addr, error) {
+	if i == 0 {
+		return outputAddress(raw)
+	}
+	a, e := netip.ParseAddr(raw)
+	if e != nil || !bpf.IsSRv6Segment(i, a) {
+		return a, fmt.Errorf("IPv6 address or packed C-SID container required: %q", raw)
+	}
+	return a, nil
 }
 
 type compositionDesired struct {
@@ -104,8 +118,8 @@ func (p *PluginOps) normalizeForwardingHeadend(h *v1.PluginForwardingHeadend, ou
 	if _, err = outputAddress(h.Entry.SrcAddr); err != nil {
 		return err
 	}
-	for _, seg := range h.Entry.Segments {
-		if _, err = outputAddress(seg); err != nil {
+	for i, seg := range h.Entry.Segments {
+		if _, err = outputSegment(i, seg); err != nil {
 			return err
 		}
 	}

@@ -687,6 +687,9 @@ func TestBumRebuildRestoresEntriesTheKernelRemoved(t *testing.T) {
 	if uint32(link.Attrs().Index) != ac {
 		t.Skipf("the device came back as ifindex %d, not %d", link.Attrs().Index, ac)
 	}
+	if err := netlink.LinkSetUp(link); err != nil { // a move sets it down
+		t.Fatal(err)
+	}
 
 	if err := s.SyncBD(bumTestBD); err != nil {
 		t.Fatal(err)
@@ -744,6 +747,9 @@ func TestBumRebuildLeavesFailedPutsAlone(t *testing.T) {
 		t.Skipf("cannot create a dummy with a chosen ifindex: %v", err)
 	}
 	t.Cleanup(func() { _ = netlink.LinkDel(d) })
+	if err := netlink.LinkSetUp(d); err != nil {
+		t.Fatal(err)
+	}
 	s.retryPoll = 5 * time.Millisecond
 	startWatch(t, s)
 	waitUntil(t, "the slot is not back after its device appeared", func() bool { return !s.retryPending() })
@@ -1021,11 +1027,11 @@ func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur.Store(upB) // no event announces it
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := s.WatchRoutes(ctx, time.Hour); err != nil {
+	stop, err := s.WatchRoutes(context.Background(), time.Hour)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(stop)
 	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != upB {
 		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
 	}
@@ -1061,11 +1067,11 @@ func TestBumWatchRoutesSubscribesBeforeItReads(t *testing.T) {
 	h.bumAC(1)
 	createFloodPeer(t, h, 0)
 	during.Store(true)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := s.WatchRoutes(ctx, 10*time.Millisecond); err != nil {
+	stop, err := s.WatchRoutes(context.Background(), 10*time.Millisecond)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(stop)
 	select {
 	case err := <-routeErr:
 		if err != nil {

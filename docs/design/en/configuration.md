@@ -157,7 +157,7 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-The pinned maps are the control maps listed in `pinnedControlMaps` in `pkg/bpf/bpf.go`: SIDs (`sid_function_map`, `sid_aux_map`), headends (`headend_v4_map`, `headend_v6_map`, `headend_l2_map`), the FDB and bd_peer, MUP F-TEID, `dx2v_map`, `sr_policy_map`, ECMP groups and `service_ingress_map`, each with its owner map. stats, slot_stats, PROG_ARRAY, `ecmp_live_map` and the like are not pinned. With `settings.graceful_restart`, PROG_ARRAY is pinned under a per-load name ([persistence.md](persistence.md#attaching-the-xdp-program)). For the conditions under which an existing pin can be reused, including the key size, see [persistence.md](persistence.md#pin-compatibility-conditions).
+The pinned maps are the control maps listed in `pinnedControlMaps` in `pkg/bpf/bpf.go`: SIDs (`sid_function_map`, `sid_aux_map`), headends (`headend_v4_map`, `headend_v6_map`, `headend_l2_map`), the FDB and bd_peer, MUP F-TEID, `dx2v_map`, `sr_policy_map`, ECMP groups and `service_ingress_map`, each with its owner map. The Ethernet Segments' `esi_map` and `esi_peer_map` (`pinnedRebuiltMaps`) are pinned too, but kept only by a graceful restart, and a pin of either with another layout is replaced instead of refusing the start ([persistence.md](persistence.md#ethernet-segment)). stats, slot_stats, PROG_ARRAY, `ecmp_live_map` and the like are not pinned. With `settings.graceful_restart`, PROG_ARRAY is pinned under a per-load name ([persistence.md](persistence.md#attaching-the-xdp-program)). For the conditions under which an existing pin can be reused, including the key size, see [persistence.md](persistence.md#pin-compatibility-conditions).
 
 ### `settings.graceful_restart.*`
 
@@ -167,6 +167,10 @@ This option keeps forwarding while vinberod restarts, whether the stop is planne
 |---|---|---|---|
 | `enabled` | bool | `false` | Enable graceful restart |
 | `restart_time_sec` | uint | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
+| `families` | list of strings | all | Families that negotiate Graceful Restart: `vpnv4`, `vpnv6`, `evpn`, `sr_policy_ipv6`, `mup_ipv4`, `mup_ipv6`, `ipv4_unicast`, `ipv6_unicast` and the names of `bgp.global.opaque_families`. Without the key, all of them do. With `enabled`, an unknown name fails loading the configuration |
+| `long_lived.enabled` | bool | `false` | Negotiate Long-Lived Graceful Restart (RFC 9494) as well. Needs `enabled` |
+| `long_lived.restart_time_sec` | uint | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds): how long the peer keeps this node's routes, marked LLGR_STALE, after the Restart Time has run out |
+| `long_lived.families` | list of strings | the Graceful Restart families | Families that negotiate Long-Lived Graceful Restart. When `families` is set, each must be in it |
 
 ```yaml
 settings:
@@ -237,6 +241,7 @@ BUM replication mode of Bridge Domains. See [bum_mode.md](bum_mode.md) for detai
 | `bum_mode` | string | `tc` | Default for all BDs: `tc` or `xdp`. `xdp` is available when `internal.bpf.device_mode` is `generic` or `driver`, and not on PREEMPT_RT kernels. On kernels where the broadcast copies of generic XDP share a buffer, this is detected at startup and the BD runs in tc mode |
 | `bridge_domains[].bd_id` | int | - | BD to override |
 | `bridge_domains[].bum_mode` | string | follows the default | Mode for that BD |
+| `bridge_domains[].max_learned_macs` | int | `0` (no cap) | Most dynamic entries the BD may have in `fdb_map`: the MACs the data plane learns on its circuits or from the core, and those the kernel bridge reports (the bridge's own FDB is not capped). Beyond it a frame from a new MAC is still forwarded, but the MAC is not written to `fdb_map` and frames to it are flooded; in a tc mode BD the bridge still delivers them to the port it learned. Entries a route or an RPC writes are not counted |
 
 ```yaml
 settings:
@@ -245,11 +250,15 @@ settings:
     bridge_domains:
       - bd_id: 200
         bum_mode: tc
+      - bd_id: 300
+        max_learned_macs: 500
 ```
+
+`fdb_map` is one table for the MACs of every BD (`settings.entries.fdb.capacity`). Without a cap, one circuit that sends from many source MACs can fill it, after which no BD learns a new MAC and the entries a route or an RPC writes fail too. `max_learned_macs` keeps a BD below its share. A place is free again as soon as vinberod removes an entry (by ageing, a lost circuit, a bridge notification or a flush). The cap is soft: CPUs that learn at the same moment, and additions the data plane makes while vinberod writes the count, can take a BD some entries over it until the count is taken again, every 30 seconds. At the cap a host that moves here from another PE is not taken over either: the entry of the other PE's RT2 stays until that PE withdraws it. vinberod logs a warning when a BD reaches its cap.
 
 ### `settings.entries.*.capacity`
 
-`max_entries` of each BPF map. The compile-time value in the ELF is 1024, but these keys can raise it at load time. The kernel does not allow shrinking it.
+`max_entries` of each BPF map, set at load time. Without the key a map gets the default below, which can be smaller than the size compiled into the ELF: `fdb_map` is 8192 there, and the ECMP group tables 4096 (`ecmp_path_map` 32768), but they are loaded with 1024 (`ecmp_path_map` 8192). `capacity: 0` keeps the ELF size. A pinned map keeps the size it was created with, so a changed capacity makes the pin incompatible ([persistence.md](persistence.md#pin-compatibility-conditions)).
 
 | Key | Default | Map |
 |---|---|---|
@@ -257,13 +266,13 @@ settings:
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
-| `fdb.capacity` | `1024` | `fdb_map` |
+| `fdb.capacity` | `1024` | `fdb_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` is 8 times this) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` and `ad_cache_map` (both keyed by proxy circuit) |
-| `max_segments` | `10` | Maximum length of an SRv6 segment list |
+| `max_segments` | `10` | Has no effect: a segment list holds at most 10 segments, fixed when the data plane is built. Another value is accepted, and vinberod logs a warning at start |
 
 ```yaml
 settings:
@@ -272,7 +281,6 @@ settings:
       capacity: 8192
     fdb:
       capacity: 65536
-    max_segments: 10
 ```
 
 ### `settings.cplane_plugins.*`
@@ -284,13 +292,13 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
-| `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries |
+| `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) is refused before anything is written |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
 | `limits.max_memory_pages` | `1024` (64 MiB) | Limit on WASM linear memory, in 64 KiB pages. The maximum is 65536 (4 GiB); larger values are rejected at startup |
 | `limits.call_timeout_ms` | `2000` | Time limit for one call into the guest. When it is exceeded, the instance is recreated |
-| `limits.max_buffer_bytes` | `4194304` (4 MiB) | Maximum size of one event batch or return value |
+| `limits.max_buffer_bytes` | `4194304` (4 MiB) | Maximum size of one event batch, return value or `apply_put` chunk. The Go SDK puts chunks of up to 32 KiB, so below 32768 the daemon warns at startup and native controllers size their chunks to this limit. A WASM plugin's chunk over it is refused and logged |
 
 ```yaml
 settings:
@@ -352,6 +360,21 @@ The default of 64 MiB corresponds to the memory this controller needs for 8,192 
 | `keepalive_sec` | uint32 | one third of `hold_time_sec` (fractions of a second truncated) | KEEPALIVE interval when the session's Hold Time is `hold_time_sec`. Must be smaller than `hold_time_sec`. 0 is the same as omitting it |
 
 The Hold Time is the smaller of the values the two ends offer in OPEN. On a session where the peer offered 0, KEEPALIVEs are not sent periodically. When the peer offers a shorter Hold Time, KEEPALIVEs are sent at one third of it, regardless of `keepalive_sec`. If you shorten only `hold_time_sec`, an omitted `keepalive_sec` also becomes one third of it, truncated to whole seconds, so `hold_time_sec: 5` gives 1 second. Earlier versions set an omitted `keepalive_sec` to 30 seconds and did not check ranges. As a result, a session with only `hold_time_sec: 9` written, where the peer offered a longer Hold Time, was torn down by the peer when UPDATEs paused for 9 seconds, and a `hold_time_sec` above 65535 was truncated in OPEN. From this version on, out-of-range values and a `keepalive_sec` equal to or greater than `hold_time_sec` stop loading.
+
+### `bgp.peers[].neighbor_interface`
+
+A peer with `neighbor_interface` instead of `neighbor` (an unnumbered peer) peers with the IPv6 link-local neighbour on that interface. The peer's address comes from the Linux neighbour table, so this works only on the point-to-point links GoBGP supports.
+
+A peer whose neighbor cannot be determined does not stop the start: it waits as pending and is added once its neighbor is known. This is the case when:
+
+- the interface is missing or down, or has no link-local address or neighbour entry yet;
+- the interface has two or more link-local neighbour entries that are not FAILED. This happens when the peer is replaced while vinberod is stopped and the old entry stays STALE, or when the peer uses two link-local addresses. `ip -6 neigh flush dev <interface>` removes the old entry.
+
+A pending peer appears below the table of `vinbero bgp peer get` and `list` as a line `pending <interface>: <reason>` (`BgpPeerStatus.pending_reason` over Connect RPC). The log gets a warning when the peer becomes pending and when the reason of an error that stays changes, and at no other time. While the link is not ready, the peer is tried every 0.5 seconds. For an error that stays (two or more neighbour entries, an MD5 secret that cannot be read, a TCP-AO keychain or send_id that GoBGP does not have), each try doubles the wait, up to 30 seconds. A change of the settings of the peer or its peer group, and `vinbero bgp peer reset --neighbor <interface>` (a hard reset) try it again at once. When the cause is fixed outside the peer (the old neighbour entry flushed, the secret readable again), this reset tries it again without waiting.
+
+A change to the settings of an unnumbered peer that was added, or to the peer group it belongs to, makes GoBGP look up the neighbor again. If the interface is down or has lost its carrier, the peer goes back to pending, the change is accepted, and the peer is added with the new settings once the link is back. If the session is Established and the link is up but only the neighbour entry is missing (just after a manual flush, or after a carrier loss shorter than the Hold Time), the peer is kept so that its session is not reset, and the change fails. The entry comes back when the next packet (a KEEPALIVE, for example) goes to the peer; the same change sent again after that succeeds.
+
+Once vinberod is running, `vinbero bgp peer add` (PeerAdd) refuses a peer whose interface has two or more link-local neighbour entries, and the peer is not added. A configuration that is wrong without looking at the neighbour table (an MD5 secret that cannot be read, a peer group that does not exist) still stops the start, as before.
 
 ### `bgp.vrf_bindings[]`
 

@@ -16,6 +16,7 @@ The `routing` object is the one [`customcontroller`](../../go/cplane/customcontr
 Values the registration already decides (the claimed behavior, the headend scope, and a single locator, VRF or endpoint slot) can be left out, and the plugin reads them from its registration when it starts.
 A configured value that disagrees with the registration fails registration with an error naming both values.
 Configuration values grant nothing: the host checks every declaration against the registration.
+This controller does not support input policies: register it without `--input-policy`.
 
 Receiver, registered with `--behavior 0x8001 --headend-prefix 10.2.0.0/24 --vrf vrf-cust`, whose customer port is an access circuit of `vrf-cust`:
 
@@ -28,7 +29,7 @@ Receiver, registered with `--behavior 0x8001 --headend-prefix 10.2.0.0/24 --vrf 
 }
 ```
 
-Advertiser and local endpoint, registered with `--locator LOC2 --vrf vrf-cust --endpoint-slot 32`:
+Advertiser and local endpoint, registered with `--behavior 0x8001 --locator LOC2 --vrf vrf-cust --endpoint-slot 32` (the host advertises only a behavior the registration claims, so an advertiser needs `--behavior`):
 
 ```json
 {
@@ -48,7 +49,7 @@ Advertiser and local endpoint, registered with `--locator LOC2 --vrf vrf-cust --
 | --- | --- |
 | `schema_version` | Required; currently `1` |
 | `routing` | Required object containing the routing parameters |
-| `routing.behavior` | Endpoint behavior, 1–65535; defaults to the claimed behavior when exactly one is claimed, otherwise `32769` (`0x8001`) |
+| `routing.behavior` | Endpoint behavior, 1–65535; defaults to the claimed behavior when exactly one is claimed and to `32769` (`0x8001`) when none is claimed, and is required when several are claimed. An advertised behavior must be claimed by the registration, unless it is End.DT4 |
 | `routing.headend_prefixes` | IPv4 prefixes restricting accepted routes; defaults to the IPv4 prefixes of the headend scope, or to accepting no routes when the scope has only IPv6 prefixes |
 | `routing.locator`, `routing.slot` | Locator and endpoint slot (32–63) for the SID; each defaults to the scope's only value |
 | `routing.decap_vrf` | Required with SID allocation, and requests one; selects a host-authorized VRF grant, separate from endpoint aux bytes |

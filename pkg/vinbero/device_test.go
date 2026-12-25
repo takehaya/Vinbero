@@ -36,7 +36,13 @@ func (l *fakeLink) Close() error {
 
 type fakeLinkOps struct {
 	ifindexes map[string]int // the interfaces that exist
-	lookupErr error          // a lookup failure that says nothing about existence
+	// reused marks the ifindexes another interface took after the one
+	// attached there was deleted: the XDP link is off them.
+	reused map[int]bool
+	// altnames marks the names in ifindexes that are another name of an
+	// interface, not its name (ip link property add altname).
+	altnames  map[string]bool
+	lookupErr error // a lookup failure that says nothing about existence
 	xdpErr    error
 	tcErr     error
 	open      map[string]int // live links per "xdp:<ifindex>" / "tc:<ifindex>"
@@ -45,6 +51,8 @@ type fakeLinkOps struct {
 	// program on; replaceErr fails it.
 	replaced   []string
 	replaceErr error
+	// onReplace, when set, runs at every replace, failed ones included.
+	onReplace func(name string)
 	// calls lists every attach ("attach xdp:<ifindex>") and replace
 	// ("replace tc:<ifindex>") in order.
 	calls []string
@@ -85,11 +93,25 @@ func (f *fakeLinkOps) ifindex(name string) (int, error) {
 	return 0, fmt.Errorf("%w: %s", ErrNoInterface, name)
 }
 
+func (f *fakeLinkOps) name(ifindex int) (string, error) {
+	if f.lookupErr != nil {
+		return "", f.lookupErr
+	}
+	for n, i := range f.ifindexes {
+		if i == ifindex && !f.altnames[n] {
+			return n, nil
+		}
+	}
+	return "", fmt.Errorf("%w: ifindex %d", ErrNoInterface, ifindex)
+}
+
 func (f *fakeLinkOps) links() (map[string]int, error) {
 	if f.lookupErr != nil {
 		return nil, f.lookupErr
 	}
-	return maps.Clone(f.ifindexes), nil
+	out := maps.Clone(f.ifindexes)
+	maps.DeleteFunc(out, func(n string, _ int) bool { return f.altnames[n] })
+	return out, nil
 }
 
 func (f *fakeLinkOps) attachXDP(ifindex int, _ link.XDPAttachFlags) (link.Link, error) {
@@ -114,6 +136,9 @@ func (f *fakeLinkOps) attachTC(ifindex int) (link.Link, error) {
 }
 
 func (f *fakeLinkOps) replace(l link.Link, kind string) error {
+	if f.onReplace != nil {
+		f.onReplace(l.(*fakeLink).name)
+	}
 	if f.replaceErr != nil {
 		return f.replaceErr
 	}
@@ -152,6 +177,10 @@ func (f *fakeLinkOps) removeBumCopyDev(ifindex int) error {
 		f.removed++
 	}
 	return nil
+}
+
+func (f *fakeLinkOps) xdpLinkOn(l link.Link, ifindex int) (bool, error) {
+	return !f.reused[ifindex] && f.open[l.(*fakeLink).name] > 0, nil
 }
 
 // live is the number of links not closed yet.
@@ -355,11 +384,11 @@ func TestDevices_StaleAttachments(t *testing.T) {
 
 	// A deletion event for another ifindex (the name was reused) is ignored.
 	idx1 := v.attached["veth1"].Ifindex
-	v.linkDeleted("veth1", idx1+100)
+	v.linkDeleted(idx1 + 100)
 	if len(v.attached) != 3 {
 		t.Error("deletion of another ifindex dropped veth1")
 	}
-	v.linkDeleted("veth1", idx1)
+	v.linkDeleted(idx1)
 	if _, ok := v.attached["veth1"]; ok || ops.live() != 4 {
 		t.Errorf("veth1 still attached after its deletion (links %v)", ops.open)
 	}
@@ -370,7 +399,7 @@ func TestDevices_StaleAttachments(t *testing.T) {
 	// The sweep forgets whatever is not present any more.
 	delete(ops.ifindexes, "veth3")
 	present, _ := ops.links()
-	v.pruneDevices(present)
+	v.pruneDevices(present, ops)
 	if got := v.resMgr.ListDevices(); len(got) != 1 || got[0].Name != "veth2" {
 		t.Errorf("state devices after the sweep = %v, want only veth2", got)
 	}
@@ -591,7 +620,7 @@ func TestDetachDevice_RepeatWaitsForTheFirstWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.devMu.Lock()
-	_, firstSaved, err := v.detachLocked("veth1") // the first detach, not yet waiting
+	_, _, firstSaved, err := v.detachLocked("veth1") // the first detach, not yet waiting
 	v.devMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -676,9 +705,10 @@ func TestAttachedIfindex_PreservesUncertainDetachAndRollback(t *testing.T) {
 		t.Fatalf("after taken-over XDP rollback: AttachedIfindex = (%d, %v), want (%d, true)", idx, ok, wantIdx1)
 	}
 
-	// Rename + failed Unpin on detach: even though the old name is no longer
-	// found by v.alive (so DetachDevice swallows closeErr), the raw unpin error
-	// must keep the original ifindex marked uncertain.
+	// Rename + failed Unpin on detach, before the device watch followed the
+	// rename: the interface is still there under its new name, so the
+	// detach reports the error, and the raw unpin error keeps the original
+	// ifindex marked uncertain.
 	ops.tcErr = nil
 	ops.ifindexes["vb2"] = 30
 	if _, err := v.AttachDevice("vb2", ""); err != nil {
@@ -687,8 +717,8 @@ func TestAttachedIfindex_PreservesUncertainDetachAndRollback(t *testing.T) {
 	delete(ops.ifindexes, "vb2")
 	ops.ifindexes["vb2-renamed"] = 30
 	pins.unpinErr = errors.New("bpffs read-only")
-	if err := v.DetachDevice("vb2"); err != nil {
-		t.Fatalf("DetachDevice renamed vb2: %v", err)
+	if err := v.DetachDevice("vb2"); err == nil {
+		t.Fatal("DetachDevice renamed vb2 with failing Unpin succeeded, want error")
 	}
 	if idx, ok := v.AttachedIfindex("vb2"); !ok || idx != 30 {
 		t.Fatalf("after renamed failed-Unpin detach: AttachedIfindex = (%d, %v), want (30, true)", idx, ok)

@@ -274,3 +274,50 @@ func TestXDPProgLearnedFdbBGPReplacement(t *testing.T) {
 		t.Fatalf("wrong BGP peer after kernel/BPF learning: got=%v want=%v", got, f.peerSID[1])
 	}
 }
+
+// Only the unowned dynamic local entries on a lost port go; static, remote,
+// owned entries, those keep keeps (a tc-mode bridge holds them) and those
+// of other ports stay.
+func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	entries := map[byte]FdbEntry{
+		1: {Oif: 5, BdId: 100, LastSeen: 1},                    // learned on the lost port
+		2: {Oif: 5, BdId: 200, LastSeen: 1},                    // the same port in another BD
+		3: {Oif: 6, BdId: 100, LastSeen: 1},                    // another port
+		4: {Oif: 5, BdId: 100, IsStatic: 1},                    // an operator's static entry
+		5: {IsRemote: 1, PeerIndex: 7, BdId: 100, LastSeen: 1}, // remote
+		7: {Oif: 5, BdId: 100, LastSeen: 1},                    // the bridge holds it
+	}
+	for b, e := range entries {
+		e := e
+		if err := m.objs.FdbMap.Put(buildFdbKey(e.BdId, mac(b)), &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.CreateFdbOwned(100, mac(6), &FdbEntry{Oif: 5, LastSeen: 1}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	held := *buildFdbKey(100, mac(7))
+	removed, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(k FdbKey) bool { return k == held })
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[FdbKey]bool{}
+	for _, k := range removed {
+		got[k] = true
+	}
+	want := map[FdbKey]bool{*buildFdbKey(100, mac(1)): true, *buildFdbKey(200, mac(2)): true}
+	if len(got) != len(want) || !got[*buildFdbKey(100, mac(1))] || !got[*buildFdbKey(200, mac(2))] {
+		t.Fatalf("removed %v, want %v", removed, want)
+	}
+	for b, e := range entries {
+		_, err := m.GetFdb(e.BdId, mac(b))
+		if gone := err != nil; gone != (b <= 2) {
+			t.Errorf("entry %d %+v: gone %v", b, e, gone)
+		}
+	}
+	if _, err := m.GetFdb(100, mac(6)); err != nil {
+		t.Errorf("the owned entry was removed: %v", err)
+	}
+}

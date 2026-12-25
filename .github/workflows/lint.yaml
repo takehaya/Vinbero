@@ -122,6 +122,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
+      # The path filters of the other workflows against the scripts, Makefile
+      # targets and packages they run, the example objects the Unit Test job
+      # must build, and the scripts these depend on. This workflow runs for
+      # every change, so a change of any of them is checked.
+      - name: Check what the workflows run
+        run: python3 -m unittest -v scripts.tests.test_ci_workflows
+
       - name: Check complexity (cccc)
         uses: moznion/cccc-action@v1
         with:

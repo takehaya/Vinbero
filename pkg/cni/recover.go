@@ -364,7 +364,9 @@ func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline ti
 // writing its record and creating its veth among them, is left to that
 // command. The command's own attachment (selfID, selfIf) is the command's
 // to undo, and a record of an older plugin has no network configuration to
-// release its address with; both are left alone.
+// release its address with; both are left alone. vinberod is the command's
+// (daemon), not the one at the recorded server: a node has one, and the
+// operator may have moved its address since the record was written.
 //
 // A sweep ends after sweepBudget. Each record gives vinberod sweepAsk to
 // answer; once it did not, the rest of the sweep does not ask it again
@@ -372,7 +374,7 @@ func waitForDaemon(ctx context.Context, daemon Daemon, a Attachment, deadline ti
 // one. The sweep starts at a random record, so one that uses up the budget
 // every time does not keep the others from being undone. It returns how
 // many it undid.
-func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf string) int {
+func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, daemon Daemon, selfID, selfIf string) int {
 	ctx, cancel := context.WithTimeout(ctx, sweepBudget)
 	defer cancel()
 	if !store.sweepDue(time.Now(), sweepInterval) {
@@ -404,7 +406,7 @@ func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf 
 		if ask < 0 && a.needsDaemon() {
 			continue
 		}
-		undone, unreachable, err := p.sweepOne(ctx, store, a.ContainerID, a.IfName, ask)
+		undone, unreachable, err := p.sweepOne(ctx, store, daemon, a.ContainerID, a.IfName, ask)
 		if unreachable {
 			ask = -1
 		}
@@ -423,7 +425,7 @@ func (p *Plugin) sweepOrphans(ctx context.Context, store *Store, selfID, selfIf 
 // no command holds that lock, and if the record is still there and its
 // host veth still gone once the lock is held. It reports whether it undid
 // it, and whether vinberod did not answer (ask: undo.ask).
-func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName string, ask time.Duration) (undone, unreachable bool, err error) {
+func (p *Plugin) sweepOne(ctx context.Context, store *Store, daemon Daemon, containerID, ifName string, ask time.Duration) (undone, unreachable bool, err error) {
 	lock, err := store.tryLockAttachment(containerID, ifName)
 	if errors.Is(err, errLockBusy) {
 		return false, false, nil
@@ -443,14 +445,14 @@ func (p *Plugin) sweepOne(ctx context.Context, store *Store, containerID, ifName
 	if _, ok := links[a.HostVeth]; ok {
 		return false, false, nil
 	}
-	unreachable, err = p.undoOrphan(withHeldLock(ctx, lock), store, a, ask)
+	unreachable, err = p.undoOrphan(withHeldLock(ctx, lock), store, daemon, a, ask)
 	return true, unreachable, err
 }
 
 // undoOrphan undoes an attachment with the network configuration and
 // CNI_ARGS its ADD recorded, as its DEL would have, without waiting for an
-// unreachable vinberod, and reports whether it was.
-func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment, ask time.Duration) (bool, error) {
+// unreachable vinberod (daemon, the command's), and reports whether it was.
+func (p *Plugin) undoOrphan(ctx context.Context, store *Store, daemon Daemon, a Attachment, ask time.Duration) (bool, error) {
 	conf, err := ParseTeardownConf(a.Conf)
 	if err != nil {
 		return false, fmt.Errorf("recorded network configuration: %w", err)
@@ -464,6 +466,6 @@ func (p *Plugin) undoOrphan(ctx context.Context, store *Store, a Attachment, ask
 	if err := u.check(); err != nil {
 		return false, fmt.Errorf("recorded network configuration: %w", err)
 	}
-	unreachable, err := p.teardown(ctx, p.Daemon(conf.Server), store, a, u)
+	unreachable, err := p.teardown(ctx, daemon, store, a, u)
 	return unreachable || daemonUnreachable(err), err
 }

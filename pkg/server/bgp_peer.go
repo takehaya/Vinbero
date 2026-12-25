@@ -150,7 +150,9 @@ func (s *BgpPeerServer) PeerAdd(ctx context.Context, req *connect.Request[v1.Pee
 	}
 	pc.GracefulRestart = s.cloneGRLocked()
 	key := pc.Key()
-	if err := s.mgr.AddPeer(ctx, pc); err != nil {
+	// A cancelled request must not stop AddPeer between GoBGP's add and the
+	// record below, as for the other peer RPCs.
+	if err := s.mgr.AddPeer(context.WithoutCancel(ctx), pc); err != nil {
 		return nil, classifyPeerError(err)
 	}
 	s.runtimePeers[key] = clonePeerConfig(pc)
@@ -176,7 +178,15 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 	if err := s.requireMgr(); err != nil {
 		return nil, err
 	}
-	pc, err := peerConfigFromProto(req.Msg.GetPeer())
+	in := req.Msg.GetPeer()
+	if paths := req.Msg.GetUpdateMask().GetPaths(); len(paths) > 0 {
+		merged, err := s.maskedPeerUpdateLocked(in, paths)
+		if err != nil {
+			return nil, err
+		}
+		in = merged
+	}
+	pc, err := peerConfigFromProto(in)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -195,8 +205,13 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist updated peer %s: %w", key, err))
 	}
 	res, err := s.mgr.UpdatePeer(context.WithoutCancel(ctx), pc, req.Msg.GetDoSoftResetIn())
+	if errors.Is(err, bgp.ErrPeerSoftResetFailed) {
+		// The update is in effect and saved; only the soft reset in failed.
+		return nil, connect.NewError(connect.CodeInternal,
+			fmt.Errorf("peer %s updated and saved; run a soft reset in of the peer again: %w", key, err))
+	}
 	if err != nil {
-		s.recoverFailedPeerUpdateLocked(context.WithoutCancel(ctx), prev)
+		s.recoverFailedPeerUpdateLocked(context.WithoutCancel(ctx), prev, pc.AdminDown != prev.AdminDown)
 		return nil, classifyPeerError(err)
 	}
 	status, err := s.peerStatusProtoLocked(ctx, key)
@@ -209,15 +224,33 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 	}), nil
 }
 
-func (s *BgpPeerServer) recoverFailedPeerUpdateLocked(ctx context.Context, prev bgp.PeerConfig) {
+// recoverFailedPeerUpdateLocked puts the record and GoBGP back to prev after
+// a failed UpdatePeer. The update may have reached GoBGP before the step that
+// failed (the admin-state wait, the policy overrides), so prev is pushed to a
+// peer that is still there as well: otherwise GoBGP would run the new config
+// while PeerGet's record and the next start use prev. When the update changed
+// the admin state, GoBGP may still hold that change queued (a timed-out wait
+// for it), and pushing prev reads the admin state before the queued change
+// lands, so prev's admin state is asked for again after it.
+func (s *BgpPeerServer) recoverFailedPeerUpdateLocked(ctx context.Context, prev bgp.PeerConfig, adminChanged bool) {
 	key := prev.Key()
-	if _, getErr := s.mgr.GetPeer(ctx, key); errors.Is(getErr, bgp.ErrPeerNotFound) {
+	_, getErr := s.mgr.GetPeer(ctx, key)
+	switch {
+	case errors.Is(getErr, bgp.ErrPeerNotFound):
 		if addErr := s.mgr.AddPeer(ctx, prev); addErr != nil {
 			s.logger.Error("peer disappeared after failed update and restore failed",
 				zap.String("neighbor", key), zap.Error(addErr))
 			delete(s.runtimePeers, key)
 			_ = s.persistPeersLocked()
 			return
+		}
+	case getErr == nil:
+		if _, uerr := s.mgr.UpdatePeer(ctx, prev, false); uerr != nil {
+			s.logger.Error("failed to put the previous peer config back after update failure",
+				zap.String("neighbor", key), zap.Error(uerr))
+		}
+		if adminChanged {
+			s.restoreAdminStateLocked(ctx, key, prev.AdminDown)
 		}
 	}
 	s.runtimePeers[key] = prev
@@ -353,6 +386,7 @@ func (s *BgpPeerServer) PeerEnable(ctx context.Context, req *connect.Request[v1.
 			p.AdminDown = true
 			s.runtimePeers[neighbor] = p
 			_ = s.persistPeersLocked()
+			s.restoreAdminStateLocked(context.WithoutCancel(ctx), neighbor, true)
 		}
 		return nil, classifyPeerError(err)
 	}
@@ -386,10 +420,37 @@ func (s *BgpPeerServer) PeerDisable(ctx context.Context, req *connect.Request[v1
 			p.AdminDown = false
 			s.runtimePeers[neighbor] = p
 			_ = s.persistPeersLocked()
+			s.restoreAdminStateLocked(context.WithoutCancel(ctx), neighbor, false)
 		}
 		return nil, classifyPeerError(err)
 	}
 	return connect.NewResponse(&v1.PeerDisableResponse{}), nil
+}
+
+// restoreAdminStateLocked puts a runtime peer's admin state in GoBGP back to
+// its record after a failed PeerEnable or PeerDisable. GoBGP may have taken
+// the change before the step that failed (the admin-state wait), and the
+// record was reverted, so without this the peer would keep the new state
+// until the next start brings back the old one. GoBGP's FSM ignores a
+// request for the admin state a peer already has.
+func (s *BgpPeerServer) restoreAdminStateLocked(ctx context.Context, neighbor string, down bool) {
+	if _, err := s.mgr.GetPeer(ctx, neighbor); err != nil {
+		if !errors.Is(err, bgp.ErrPeerNotFound) {
+			s.logger.Error("failed to look up the peer to put its admin state back after a failed change",
+				zap.String("neighbor", neighbor), zap.Bool("admin_down", down), zap.Error(err))
+		}
+		return
+	}
+	var err error
+	if down {
+		err = s.mgr.DisablePeer(ctx, neighbor, "")
+	} else {
+		err = s.mgr.EnablePeer(ctx, neighbor)
+	}
+	if err != nil {
+		s.logger.Error("failed to put the peer's admin state back after a failed change",
+			zap.String("neighbor", neighbor), zap.Bool("admin_down", down), zap.Error(err))
+	}
 }
 
 func (s *BgpPeerServer) TcpAoKeychainPut(ctx context.Context, req *connect.Request[v1.TcpAoKeychainPutRequest]) (*connect.Response[v1.TcpAoKeychainPutResponse], error) {
@@ -408,6 +469,9 @@ func (s *BgpPeerServer) TcpAoKeychainPut(ctx context.Context, req *connect.Reque
 	}
 	if err := preflightKeychainSecrets(spec); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if err := s.checkKeychainKeepsSendIDsLocked(spec); err != nil {
+		return nil, err
 	}
 	prev, hadPrev := s.runtimeKeychains[spec.Name]
 	s.runtimeKeychains[spec.Name] = cloneKeychainSpec(spec)
@@ -597,6 +661,37 @@ func (s *BgpPeerServer) keychainReferencedByLocked(name string) string {
 		}
 	}
 	return ""
+}
+
+// checkKeychainKeepsSendIDsLocked refuses a keychain whose keys drop a
+// send_id that a peer or peer group of either owner still uses. GoBGP checks
+// only the peers it runs, not a pending unnumbered peer, and the next start
+// refuses a saved peer whose send_id its keychain lacks, so the API must not
+// save such a keychain. The walk is over the configured peers and groups,
+// not over BGP sessions or routes, as TcpAoKeychainDelete's.
+func (s *BgpPeerServer) checkKeychainKeepsSendIDsLocked(kc auth.TcpAoKeychainSpec) error {
+	check := func(owner string, a auth.PeerAuth) error {
+		if a.Mode.Normalized() != auth.AuthModeTCPAO || a.TcpAoKeychain != kc.Name || kc.HasSendID(a.TcpAoSendID) {
+			return nil
+		}
+		return connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("tcp-ao keychain %q must keep send_id %d, which %s uses", kc.Name, a.TcpAoSendID, owner))
+	}
+	for _, peers := range []map[string]bgp.PeerConfig{s.configPeers, s.runtimePeers} {
+		for neighbor, p := range peers {
+			if err := check("peer "+neighbor, p.Auth); err != nil {
+				return err
+			}
+		}
+	}
+	for _, groups := range []map[string]bgp.PeerGroupConfig{s.configPeerGroups, s.runtimePeerGroups} {
+		for name, pg := range groups {
+			if err := check("peer group "+name, pg.Auth); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *BgpPeerServer) cloneGRLocked() *bgp.GracefulRestart {
@@ -861,11 +956,7 @@ func peerConfigFromProto(in *v1.BgpPeerConfig) (bgp.PeerConfig, error) {
 		return bgp.PeerConfig{}, err
 	}
 	if len(families) == 0 && pgName == "" {
-		if iface != "" {
-			families = []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
-		} else {
-			families = defaultFamiliesForNeighbor(neighbor)
-		}
+		families = defaultPeerFamilies(neighbor, iface)
 	}
 	peerAuth, err := peerAuthFromProto(in.GetAuth())
 	if err != nil {
@@ -941,6 +1032,16 @@ func parseOptionalAddr(raw string) (string, error) {
 		return "", err
 	}
 	return addr.String(), nil
+}
+
+// defaultPeerFamilies are the families of a peer outside a peer group that
+// names none: IPv4 and IPv6 unicast for an unnumbered peer, the unicast
+// family of its address otherwise.
+func defaultPeerFamilies(neighbor, iface string) []bgp.Family {
+	if iface != "" {
+		return []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+	}
+	return defaultFamiliesForNeighbor(neighbor)
 }
 
 func defaultFamiliesForNeighbor(neighbor string) []bgp.Family {
@@ -1104,7 +1205,8 @@ func peerStatusToProto(st bgp.PeerStatus, configOwned bool, authRef string) *v1.
 			TcpAoKeychain: st.TcpAoKeychain,
 			TcpAoSendId:   uint32(st.TcpAoSendID),
 		},
-		ConfigOwned: configOwned,
+		ConfigOwned:   configOwned,
+		PendingReason: st.PendingReason,
 	}
 	if st.Bfd != nil && st.Bfd.Enabled {
 		out.Bfd = &v1.BgpPeerBfdConfig{

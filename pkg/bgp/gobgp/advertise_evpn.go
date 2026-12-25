@@ -716,6 +716,11 @@ func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey,
 	if err != nil {
 		return bgp.RouteKey{}, fmt.Errorf("parse prefix %q: %w", prefixStr, err)
 	}
+	if pfx.Addr().Is4In6() {
+		// No RT5 is advertised under a mapped prefix, and masking one may
+		// name a real route (::ffff:10.0.0.1/0 is ::/0).
+		return bgp.RouteKey{}, fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; use its IPv4 form (for /96 and longer) or the plain IPv6 prefix", prefixStr)
+	}
 	pfx = pfx.Masked()
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
@@ -764,6 +769,12 @@ func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error
 	if err != nil {
 		return nil, bgp.RouteKey{}, fmt.Errorf("parse prefix %q: %w", r.Prefix, err)
 	}
+	if pfx.Addr().Is4In6() {
+		// It would go out as an IPv6 RT5 that a receiver unmaps and then
+		// cannot fit the length to (Vinbero reads no prefix at all); the
+		// VPNv6 encoder refuses it too.
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; use its IPv4 form (for /96 and longer) or the plain IPv6 prefix", r.Prefix)
+	}
 	pfx = pfx.Masked()
 	nh, err := netip.ParseAddr(r.NextHop)
 	if err != nil || !nh.Is6() || nh.Is4In6() || nh.IsUnspecified() {
@@ -772,6 +783,12 @@ func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error
 	gw, err := parseEVPNIPPrefixGW(r.GWIPAddr, pfx.Addr().Is4())
 	if err != nil {
 		return nil, bgp.RouteKey{}, err
+	}
+	if r.ESI != ([10]byte{}) && !gw.IsUnspecified() {
+		// RFC 9136 Sec. 3.2: the ESI and the GW IP Address name the
+		// overlay index and must not both be non-zero; a receiver treats
+		// such a route as a withdraw.
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 cannot carry both a non-zero ESI and gw_ip_addr %q", r.GWIPAddr)
 	}
 	if r.L3SRv6SID == "" && (!gw.IsValid() || gw.IsUnspecified()) {
 		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 requires either L3 SRv6 SID or non-unspecified GW IP address")

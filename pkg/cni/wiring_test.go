@@ -270,8 +270,9 @@ type fakeDaemon struct {
 	// ifindexOf, when set, finds the device EnsureVRF answers with, for tests
 	// with a VRF in the kernel.
 	ifindexOf func(vrf string) uint32
-	// bindErr, when set, is EnsureBinding's answer.
-	bindErr error
+	// bindErr, when set, is EnsureBinding's answer, and otherBinding
+	// BindingReady's.
+	bindErr, otherBinding error
 	// bridgeIfindex is the ifindex EnsureBridgeDomain answers with.
 	bridgeIfindex uint32
 }
@@ -289,6 +290,9 @@ func (f *fakeDaemon) VRFReady(ctx context.Context, name string, _ uint32) (uint3
 	return ifindex, f.r.do("rpc vrf-show %s", name)
 }
 func (f *fakeDaemon) BindingReady(_ context.Context, b Binding) (bool, error) {
+	if f.otherBinding != nil {
+		return false, f.otherBinding
+	}
 	return f.ready, f.r.do("rpc vrf-bgp-list %s", b.VRF)
 }
 func (f *fakeDaemon) EnsureVRF(ctx context.Context, name string, table uint32) (uint32, bool, error) {

@@ -38,6 +38,14 @@ func (s SIDStructure) IsZero() bool {
 	return s == SIDStructure{}
 }
 
+// RFC 8986 Section 10.2 endpoint behavior codepoints of the decapsulating
+// table lookups a MUP DSD signals.
+const (
+	BehaviorEndDT6  uint16 = 0x0012 // End.DT6
+	BehaviorEndDT4  uint16 = 0x0013 // End.DT4
+	BehaviorEndDT46 uint16 = 0x0014 // End.DT46
+)
+
 // RFC 9800 Section 12.1 Table 1 REPLACE-C-SID SRv6 endpoint behavior
 // codepoints originated and consumed by Vinbero.
 const (
@@ -61,8 +69,44 @@ func IsReplaceCSIDBehavior(code uint16) bool {
 		(code >= 0x007F && code <= 0x008D)
 }
 
+// IsNextCSIDBehavior reports whether code is one of the RFC 9800 Section
+// 12.1 Table 1 NEXT-CSID SRv6 endpoint behavior codepoints (End, End.X and
+// End.T with their PSP/USP/USD combinations, End.B6.Encaps, End.B6.Encaps.Red,
+// End.BM, End.LBS and End.XLBS with NEXT-CSID).
+func IsNextCSIDBehavior(code uint16) bool {
+	return (code >= 0x002B && code <= 0x0032) ||
+		(code >= 0x0034 && code <= 0x003B) ||
+		(code >= 0x0055 && code <= 0x0061)
+}
+
+// ValidForCompression reports whether the structure meets the three
+// conditions of RFC 9800 Section 6.1: LBL is not 0, LNL+FL is not 0, and AL
+// is 128-LBL-LNL-FL. A source must treat any other structure as unknown,
+// which makes the SID not compressible.
+func (s SIDStructure) ValidForCompression() bool {
+	lnfl := int(s.LocatorNodeLen) + int(s.FunctionLen)
+	return s.LocatorBlockLen != 0 && lnfl != 0 &&
+		int(s.ArgumentLen) == 128-int(s.LocatorBlockLen)-lnfl
+}
+
+// HasNextCSIDLayout reports whether the block, node and function lengths are
+// one of the uniform byte-aligned NEXT-C-SID layouts Vinbero packs and
+// shifts: F3216 (32/16), F4816 (48/16) or F3232 (32/32), with a function
+// length of 0 or equal to the node length. The argument length is not
+// looked at.
+func (s SIDStructure) HasNextCSIDLayout() bool {
+	if s.FunctionLen != 0 && s.FunctionLen != s.LocatorNodeLen {
+		return false
+	}
+	return (s.LocatorBlockLen == 32 && s.LocatorNodeLen == 16) ||
+		(s.LocatorBlockLen == 48 && s.LocatorNodeLen == 16) ||
+		(s.LocatorBlockLen == 32 && s.LocatorNodeLen == 32)
+}
+
 // Classification classifies the SID using the signalled endpoint behavior
-// codepoint and SID Structure Sub-Sub-TLV.
+// codepoint and SID Structure Sub-Sub-TLV. It is the shape heuristic the
+// service route appliers use to choose H.Encaps.Red; the SR Policy packer
+// (pkg/headend) uses its own rule, which needs a C-SID flavor codepoint.
 //
 //   - RFC 9800 Table 1 REPLACE-C-SID behaviors classify as SIDClassReplaceCSID.
 //   - Supported uniform byte-aligned NEXT-C-SID layouts (F3216 32/16, F4816
@@ -80,15 +124,7 @@ func (s SIDStructure) Classification(endpointBehavior uint16) SIDClass {
 }
 
 func (s SIDStructure) isNextCSIDStructure() bool {
-	if s.ArgumentLen != 0 {
-		return false
-	}
-	if s.FunctionLen != 0 && s.FunctionLen != s.LocatorNodeLen {
-		return false
-	}
-	return (s.LocatorBlockLen == 32 && s.LocatorNodeLen == 16) ||
-		(s.LocatorBlockLen == 48 && s.LocatorNodeLen == 16) ||
-		(s.LocatorBlockLen == 32 && s.LocatorNodeLen == 32)
+	return s.ArgumentLen == 0 && s.HasNextCSIDLayout()
 }
 
 // IsUSID reports whether the structure describes a NEXT-C-SID service SID

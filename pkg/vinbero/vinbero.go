@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -22,22 +23,42 @@ import (
 type Vinbero struct {
 	// stopSweep stops the SID hold sweep and waits for it (nil: none runs).
 	stopSweep func()
+	// sidHoldsEnded runs after a sweep ended a hold (SetSidHoldsEndedHook).
+	sidHoldsEnded atomic.Pointer[func([]string)]
 	// stopAuxRelease does the same for the aux index release.
 	stopAuxRelease func()
+	// stopBumRoutes and stopEncapNeigh stop the xdp BUM route watch and the
+	// encapsulation next-hop keeper and wait for a rebuild or pass in
+	// progress (nil: none runs).
+	stopBumRoutes  func()
+	stopEncapNeigh func()
 	// stopFibMode stops the global FIB lookup mode watcher and waits for its
 	// last write, the full lookup (nil: none runs).
 	stopFibMode func()
+	// stopUnreachableKeep stops the check of the VRF tables' unreachable
+	// defaults and waits for it (nil: none runs).
+	stopUnreachableKeep func()
 
-	cfg       *config.Config
-	obj       *bpf.BpfObjects
-	mapOps    *bpf.MapOperations
-	devices   []net.Interface // internal.devices, resolved at startup
-	devMu     sync.Mutex      // guards attached
-	attached  map[string]*deviceAttachment
-	devOps    deviceLinkOps // nil = the kernel; tests replace it
-	stopWatch func()        // stops WatchDevices; guarded by devMu
+	cfg      *config.Config
+	obj      *bpf.BpfObjects
+	mapOps   *bpf.MapOperations
+	devices  []net.Interface // internal.devices, resolved at startup
+	devMu    sync.Mutex      // guards attached and byIfindex
+	attached map[string]*deviceAttachment
+	// byIfindex holds the same attachments by the ifindex of their
+	// interface, which a rename does not change (putAttachedLocked).
+	byIfindex map[int]*deviceAttachment
+	// formerNames holds attachments by the names their interfaces had
+	// before renames vinberod followed, for AttachedIfindex; a name goes
+	// once an attachment has it again or the attachment goes.
+	formerNames map[string]*deviceAttachment
+	devOps      deviceLinkOps // nil = the kernel; tests replace it
+	stopWatch   func()        // stops WatchDevices; guarded by devMu
 	// stopRedirectWatch stops WatchRedirectTargets; guarded by devMu.
 	stopRedirectWatch func()
+	// renameACs renames the runtime ACs of the devices whose renames
+	// vinberod follows (SetACRenamer); nil renames none. Guarded by devMu.
+	renameACs acRenamer
 	// bumDev is the device the tc BUM copies are cloned into; nil without
 	// one (bum_copy_dev.go). Guarded by devMu.
 	bumDev *bumCopyDev
@@ -58,6 +79,19 @@ type Vinbero struct {
 	l2              *L2Circuits        // set by InitResourceManager
 	es              *EthernetSegments  // set by InitResourceManager
 	bumSync         *bpf.BumDevmapSync // nil unless a BD runs in xdp BUM mode
+
+	// portFDB holds fdbWatcher once it runs, read by the link watcher,
+	// which starts first. Tests replace it.
+	portFDB atomic.Pointer[portMACs]
+	// lostPorts holds the attached ports whose MACs were forgotten since
+	// they stopped running (device_watch.go); stoppedPorts and gonePorts
+	// the stopped and the deleted ones whose MACs are still to be
+	// forgotten. Used only by the link watcher's goroutine.
+	lostPorts    map[uint32]struct{}
+	stoppedPorts map[uint32]struct{}
+	gonePorts    map[uint32]struct{}
+	flushFailed  bool // the last flush failed: only the sweep tries again
+
 	// pins keeps the device links pinned under settings.graceful_restart;
 	// nil otherwise. linkPinDir is where they are pinned, under the pin_maps
 	// path; it is set whether or not pin_maps is on, so a start without
@@ -67,6 +101,11 @@ type Vinbero struct {
 	// gen names this load when it pinned objects of its own
 	// (pinGeneration); "" otherwise.
 	gen string
+	// keepSegments is true when esi_map and esi_peer_map hold what the
+	// earlier run's programs, still attached, forward with: the DF it
+	// elected and the RT4 members it learned are kept until BGP has
+	// delivered the RT4s again (EthernetSegments.KeptDF).
+	keepSegments bool
 
 	// rxOps is the kernel surface of the RX VLAN offload handling (nil:
 	// the kernel; tests replace it). rxBook is what vinberod turned off
@@ -77,7 +116,11 @@ type Vinbero struct {
 	logger *zap.Logger
 }
 
-func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
+func NewVinbero(cfg *config.Config, logger *zap.Logger, opts ...StartOption) (*Vinbero, error) {
+	var so startOptions
+	for _, o := range opts {
+		o(&so)
+	}
 	linkPinDir := filepath.Join(bpf.PinPath(cfg), "links")
 	if !cfg.Setting.GracefulRestart.Enabled {
 		// What a graceful restart run left attached goes first: a start
@@ -85,6 +128,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		// the earlier programs forwarding with nobody updating their maps.
 		(&Vinbero{linkPinDir: linkPinDir, logger: logger}).detachLeftoverLinksLocked()
 	}
+	warnIgnoredSettings(cfg, logger)
 	if err := configureStartupBumXDP(cfg, logger); err != nil {
 		return nil, err
 	}
@@ -101,6 +145,10 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	if err := migrateStartupPins(cfg, logger); err != nil {
 		return nil, err
 	}
+	keepSegments, err := prepareSegmentPins(cfg, linkPinDir, so.forgetSegments, logger)
+	if err != nil {
+		return nil, err
+	}
 
 	obj, err := bpf.ReadCollection(cfg.BpfConstants(), cfg)
 	if err != nil {
@@ -113,13 +161,14 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	}
 
 	v := &Vinbero{
-		cfg:        cfg,
-		obj:        obj,
-		mapOps:     mapOps,
-		devices:    devices,
-		bumSync:    bumSync,
-		linkPinDir: linkPinDir,
-		logger:     logger,
+		cfg:          cfg,
+		obj:          obj,
+		mapOps:       mapOps,
+		devices:      devices,
+		bumSync:      bumSync,
+		linkPinDir:   linkPinDir,
+		keepSegments: keepSegments,
+		logger:       logger,
 	}
 	v.rxOps = openRxVlanOps()
 	gr := cfg.Setting.GracefulRestart.Enabled
@@ -138,6 +187,17 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	}
 	v.startBumFlood(pinned)
 	return v, nil
+}
+
+// warnIgnoredSettings warns about a setting that is read and has no
+// effect. settings.entries.max_segments is one: a segment list holds
+// bpf.MaxSegments segments, fixed when the data plane is built. A config
+// that sets it to another value still starts, as it always did.
+func warnIgnoredSettings(cfg *config.Config, logger *zap.Logger) {
+	if n := cfg.Setting.Entries.MaxSegments; n != bpf.MaxSegments {
+		logger.Warn("settings.entries.max_segments has no effect: a segment list holds at most the number of segments the data plane is built with",
+			zap.Int("max_segments", n), zap.Int("in_effect", bpf.MaxSegments))
+	}
 }
 
 func configureStartupBumXDP(cfg *config.Config, logger *zap.Logger) error {
@@ -204,6 +264,10 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 		_ = mapOps.CloseSidIdentities()
 		return nil, nil, fmt.Errorf("recover the flood slots of the bridge domains: %w", err)
 	}
+	if err := mapOps.SetFdbLearnCaps(cfg.Setting.L2.FdbLearnCaps()); err != nil {
+		_ = mapOps.CloseSidIdentities()
+		return nil, nil, fmt.Errorf("set the FDB learning caps: %w", err)
+	}
 	var bumSync *bpf.BumDevmapSync
 	if l2 := &cfg.Setting.L2; l2.ConfiguresXDP() {
 		native := cfg.InternalConfig.BpfOptions.DeviceMode == "driver"
@@ -214,6 +278,45 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 		}
 	}
 	return mapOps, bumSync, nil
+}
+
+// StartOption changes how NewVinbero starts.
+type StartOption func(*startOptions)
+
+type startOptions struct {
+	forgetSegments bool
+}
+
+// ForgetEarlierSegments makes the start elect the Ethernet Segments' DF and
+// learn their members anew even under graceful restart: vinberod passes it
+// when BGP is off, as nothing would elect again or update the members.
+func ForgetEarlierSegments() StartOption {
+	return func(o *startOptions) { o.forgetSegments = true }
+}
+
+// prepareSegmentPins decides whether this start keeps what esi_map and
+// esi_peer_map hold, before the load opens their pins: only a graceful
+// restart whose earlier programs, still attached, forward with these very
+// maps does. Any other start removes their pins, so the load creates them
+// empty and the earlier programs keep theirs untouched until they are
+// replaced; the members are learned again, as when the maps were not
+// pinned.
+func prepareSegmentPins(cfg *config.Config, linkPinDir string, forget bool, logger *zap.Logger) (bool, error) {
+	if !cfg.Setting.PinMaps.Enabled {
+		return false, nil
+	}
+	if cfg.Setting.GracefulRestart.Enabled && !forget && segmentPinsLive(linkPinDir, bpf.PinPath(cfg), logger) {
+		return true, nil
+	}
+	dropped, err := bpf.DropRebuiltPins(cfg)
+	if err != nil {
+		return false, fmt.Errorf("fail to remove the pinned Ethernet Segment maps of an earlier run: %w", err)
+	}
+	if len(dropped) > 0 {
+		logger.Info("the Ethernet Segment maps an earlier run pinned are not kept; this start builds them again",
+			zap.Strings("maps", dropped))
+	}
+	return false, nil
 }
 
 // startBumFlood builds the xdp BUM flood devmaps. They close the reference
@@ -372,12 +475,29 @@ func checkBumXDPKernel(realtimePath string) error {
 }
 
 // StartBumRouteWatch rebuilds the xdp-mode devmaps on routing changes, so a
-// flood slot follows its peer's uplink. A no-op without xdp-mode BDs.
+// flood slot follows its peer's uplink, until ctx is done or Close stops it;
+// Close waits for a rebuild in progress before it closes the maps. A second
+// call replaces the watch the first one started. A no-op without xdp-mode
+// BDs.
 func (v *Vinbero) StartBumRouteWatch(ctx context.Context) error {
 	if v.bumSync == nil {
 		return nil
 	}
-	return v.bumSync.WatchRoutes(ctx, bumRouteDebounce)
+	stop, err := v.bumSync.WatchRoutes(ctx, bumRouteDebounce)
+	if err != nil {
+		return err // the watch running, if any, goes on
+	}
+	stopIfRunning(&v.stopBumRoutes)
+	v.stopBumRoutes = stop
+	return nil
+}
+
+// stopIfRunning calls *stop unless it is nil, and clears it.
+func stopIfRunning(stop *func()) {
+	if *stop != nil {
+		(*stop)()
+		*stop = nil
+	}
 }
 
 const bumRouteDebounce = 200 * time.Millisecond
@@ -392,13 +512,25 @@ func (v *Vinbero) StartSidHoldSweep(ctx context.Context) error {
 		return nil
 	}
 	v.stopSweep = runSweep(ctx, sidHoldSweepInterval(hold), func() {
-		if n, err := v.mapOps.EndExpiredSidHolds(); err != nil {
-			v.logger.Warn("SID holds not all ended cleanly; a hold still held is tried again at the next sweep, a leftover identity row goes before the next create at its key or at the next start", zap.Int("ended", n), zap.Error(err))
-		} else if n > 0 {
-			v.logger.Info("SID holds ended", zap.Int("ended", n))
+		ended, err := v.mapOps.EndExpiredSidHoldPrefixes()
+		if err != nil {
+			v.logger.Warn("SID holds not all ended cleanly; a hold still held is tried again at the next sweep, a leftover identity row goes before the next create at its key or at the next start", zap.Int("ended", len(ended)), zap.Error(err))
+		} else if len(ended) > 0 {
+			v.logger.Info("SID holds ended", zap.Int("ended", len(ended)))
+		}
+		if fn := v.sidHoldsEnded.Load(); fn != nil && len(ended) > 0 {
+			(*fn)(ended)
 		}
 	})
 	return nil
+}
+
+// SetSidHoldsEndedHook installs fn, which the SID hold sweep calls with the
+// prefixes of the holds it ended: a held address hides the shorter SID
+// functions that cover it, so the end of a hold can change the function
+// covering an advertised SID. May be called while the sweep runs.
+func (v *Vinbero) SetSidHoldsEndedHook(fn func(prefixes []string)) {
+	v.sidHoldsEnded.Store(&fn)
 }
 
 // StartAuxRelease runs bpf.MapOperations.ReleaseDueAux every
@@ -414,6 +546,25 @@ func (v *Vinbero) StartAuxRelease(ctx context.Context) {
 		v.stopAuxRelease()
 	}
 	v.stopAuxRelease = runSweep(ctx, bpf.AuxReleaseTick(), func() { v.mapOps.ReleaseDueAux() })
+}
+
+// unreachableKeepInterval is how often StartUnreachableDefaultKeeper checks
+// the VRF tables' unreachable defaults.
+var unreachableKeepInterval = 10 * time.Second
+
+// keepUnreachableDefaults is the check; tests replace it.
+var keepUnreachableDefaults = func(m *netresource.ResourceManager) { m.KeepUnreachableDefaults() }
+
+// StartUnreachableDefaultKeeper checks, every unreachableKeepInterval until
+// ctx is done or Close stops it, that the closed VRF tables still end in the
+// unreachable defaults Vinbero added, and puts back one that is gone
+// (netresource.ResourceManager.KeepUnreachableDefaults). Call it after
+// InitResourceManager, once, as StartSidHoldSweep.
+func (v *Vinbero) StartUnreachableDefaultKeeper(ctx context.Context) {
+	if v.resMgr == nil {
+		return
+	}
+	v.stopUnreachableKeep = runSweep(ctx, unreachableKeepInterval, func() { keepUnreachableDefaults(v.resMgr) })
 }
 
 // runSweep calls sweep every interval until ctx is done or the
@@ -452,11 +603,20 @@ func sidHoldSweepInterval(hold time.Duration) time.Duration {
 // StartEncapNeighKeeper keeps the underlay next hop of every encapsulation a
 // managed neighbour (bpf.EncapNeighKeeper), so an encapsulation never waits
 // for other traffic to resolve it. It sweeps once before returning and keeps
-// following map writes, route changes and deleted neighbour entries.
+// following map writes, route changes and deleted neighbour entries until
+// ctx is done or Close stops it; Close waits for a pass in progress before
+// it closes the maps. A second call replaces the keeper the first one
+// started.
 func (v *Vinbero) StartEncapNeighKeeper(ctx context.Context) error {
 	k := bpf.NewEncapNeighKeeper(v.mapOps, v.logger)
 	v.mapOps.SetEncapChangeHook(k.Notify)
-	return k.Run(ctx)
+	stop, err := k.Run(ctx)
+	if err != nil {
+		return err
+	}
+	stopIfRunning(&v.stopEncapNeigh)
+	v.stopEncapNeigh = stop
+	return nil
 }
 
 // StartFibLookupMode follows the network namespace and switches each address
@@ -537,6 +697,7 @@ func (v *Vinbero) InitResourceManager() error {
 	var es *EthernetSegments
 	if v.mapOps != nil {
 		es = NewEthernetSegments(v.mapOps, resMgr, v.logger)
+		es.keepEarlierDF = v.keepSegments
 		if err := es.restore(); err != nil {
 			return fmt.Errorf("%w (repair the state file, settings.state_path, and restart)", err)
 		}
@@ -595,6 +756,7 @@ func (v *Vinbero) StartFDBWatcher(ctx context.Context, register func(*netlinkwat
 	if err := v.fdbWatcher.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start FDB watcher: %w", err)
 	}
+	v.portFDB.Store(&portMACs{v.fdbWatcher})
 	if v.bumSync != nil {
 		events, err := v.mapOps.NewFdbEventReader()
 		if err != nil {
@@ -672,13 +834,13 @@ func (v *Vinbero) GetConfig() *config.Config {
 func (v *Vinbero) Close() error {
 	var errs []error
 
-	// Before the maps close: the FIB lookup mode watcher writes the full
-	// lookup, which pinned programs keep until the next start, and a sweep
-	// in progress finishes.
-	if v.stopFibMode != nil {
-		v.stopFibMode()
-		v.stopFibMode = nil
-	}
+	// Before the maps close: the watches that read and write them stop, a
+	// rebuild, pass or sweep in progress finishes first, and the FIB lookup
+	// mode watcher writes the full lookup, which pinned programs keep until
+	// the next start.
+	stopIfRunning(&v.stopBumRoutes)
+	stopIfRunning(&v.stopEncapNeigh)
+	stopIfRunning(&v.stopFibMode)
 	if v.stopSweep != nil {
 		v.stopSweep()
 		v.stopSweep = nil
@@ -687,8 +849,15 @@ func (v *Vinbero) Close() error {
 		v.stopAuxRelease()
 		v.stopAuxRelease = nil
 	}
+	if v.stopUnreachableKeep != nil {
+		v.stopUnreachableKeep()
+		v.stopUnreachableKeep = nil
+	}
 
 	if v.fdbWatcher != nil {
+		// The link watcher, stopped below, starts no flush through it any
+		// more; one already running finishes while the maps are open.
+		v.portFDB.Store(nil)
 		v.fdbWatcher.Stop()
 	}
 	if v.neighWatcher != nil {
@@ -788,6 +957,15 @@ func warnHoldsWithoutPins(cfg *config.Config, logger *zap.Logger) {
 // sid_function_owner_map from a pre-resize build), then recreating pins left
 // by an earlier build without BPF_F_RDONLY_PROG.
 func migrateStartupPins(cfg *config.Config, logger *zap.Logger) error {
+	dropped, err := bpf.DropIncompatibleRebuiltPins(cfg)
+	if err != nil {
+		return fmt.Errorf("fail to migrate pinned maps: %w", err)
+	}
+	if len(dropped) > 0 {
+		logger.Warn("removed pinned maps of another layout that every start builds again; "+
+			"the Ethernet Segments' DF is elected again and their members are learned from RT4s again",
+			zap.Strings("maps", dropped))
+	}
 	grown, err := bpf.MigrateControlOnlyPins(cfg)
 	if err != nil {
 		return fmt.Errorf("fail to migrate pinned maps: %w", err)

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type recordingProg struct {
@@ -394,10 +396,18 @@ func (fakeBootBridgeOps) RecordedMembers() (map[string][]string, map[string][]st
 	return nil, nil
 }
 
-type fakeBootIRBOps struct{ calls int }
+type fakeBootIRBOps struct {
+	calls int
+	// err is the answer for the bridge errBridge, or for all when it is empty.
+	err       error
+	errBridge string
+}
 
-func (f *fakeBootIRBOps) ConfigureIRB(string, string, string, string, string, string, string, bool) error {
+func (f *fakeBootIRBOps) ConfigureIRB(bridge, _, _, _, _, _, _ string, _ bool) error {
 	f.calls++
+	if f.errBridge == "" || bridge == f.errBridge {
+		return f.err
+	}
 	return nil
 }
 func (f *fakeBootIRBOps) TeardownIRB(string) error { return nil }
@@ -428,5 +438,50 @@ func TestLoadVRFs_ForwardReferenceIRB(t *testing.T) {
 	v, _ := mgr.Get("evi-100")
 	if v.IRB == nil || v.IRB.L3VRF != "tenant-a" {
 		t.Fatalf("evi-100 IRB = %+v", v.IRB)
+	}
+}
+
+// A configured IRB whose bridge cannot carry a gateway (the bridge of a CNI
+// L2 network) is left out with an error log that names it, and the rest of
+// the config loads: such a bridge must not keep vinberod from starting.
+func TestLoadVRFs_IRBOnClosedBridgeDoesNotStopTheStart(t *testing.T) {
+	cfg := config.VRFsConfig{
+		Entries: []config.VRFConfig{
+			{Name: "tenant-a", TableID: 100},
+			{
+				Name:   "evi-100",
+				Bridge: &config.VRFBridgeConfig{Name: "br100", BdID: 100},
+				IRB:    &config.VRFIRBConfig{L3VRF: "tenant-a", AnycastMAC: "02:00:00:00:01:00", AnycastIPv4: "10.10.0.1/24"},
+			},
+			{
+				Name:   "evi-200",
+				Bridge: &config.VRFBridgeConfig{Name: "br200", BdID: 200},
+				IRB:    &config.VRFIRBConfig{L3VRF: "tenant-a", AnycastMAC: "02:00:00:00:02:00", AnycastIPv4: "10.20.0.1/24"},
+			},
+		},
+	}
+	mgr := vrf.NewManager()
+	irbOps := &fakeBootIRBOps{errBridge: "br100", err: fmt.Errorf("bridge br100 is the bridge of a vinbero CNI L2 network: %w", netresource.ErrIRBBridgeClosed)}
+	core, logs := observer.New(zap.ErrorLevel)
+	if err := loadVRFs(cfg, mgr, fakeBootDeviceOps{}, fakeBootBridgeOps{}, irbOps, zap.New(core)); err != nil {
+		t.Fatalf("loadVRFs stopped at an IRB on a closed bridge: %v", err)
+	}
+	if irbOps.calls != 2 {
+		t.Errorf("ConfigureIRB calls = %d, want 2 (the second IRB is still attached)", irbOps.calls)
+	}
+	if logs.FilterField(zap.String("vrf", "evi-100")).Len() == 0 {
+		t.Errorf("no error log names evi-100: %v", logs.All())
+	}
+	if v, _ := mgr.Get("evi-100"); v.IRB != nil {
+		t.Errorf("evi-100 has the IRB its bridge refused: %+v", v.IRB)
+	}
+	if v, _ := mgr.Get("evi-200"); v.IRB == nil {
+		t.Error("evi-200 lost its IRB to the refusal on br100")
+	}
+
+	// Any other IRB failure still stops the start.
+	irbOps = &fakeBootIRBOps{err: errors.New("boom")}
+	if err := loadVRFs(cfg, vrf.NewManager(), fakeBootDeviceOps{}, fakeBootBridgeOps{}, irbOps, zap.NewNop()); err == nil {
+		t.Fatal("loadVRFs went on past an IRB failure of another kind")
 	}
 }

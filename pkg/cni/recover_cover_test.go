@@ -210,7 +210,7 @@ func TestSweepOneLeavesABusyAttachment(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.calls = nil
-	if n := p.sweepOrphans(context.Background(), s, "self", "net1"); n != 0 {
+	if n := p.sweepOrphans(context.Background(), s, p.Daemon(""), "self", "net1"); n != 0 {
 		t.Errorf("the sweep counted %d undone attachments while the command held the lock", n)
 	}
 	if len(r.calls) != 0 {
@@ -220,7 +220,7 @@ func TestSweepOneLeavesABusyAttachment(t *testing.T) {
 		t.Fatal("the sweep dropped a record whose command held the lock")
 	}
 	s.releaseAttachment(lock, "c1", "net1")
-	if n := p.sweepOrphans(context.Background(), s, "self", "net1"); n != 1 {
+	if n := p.sweepOrphans(context.Background(), s, p.Daemon(""), "self", "net1"); n != 1 {
 		t.Errorf("the sweep after the lock was free undid %d attachments, want 1", n)
 	}
 	if _, ok, _ := s.Get("c1", "net1"); ok {

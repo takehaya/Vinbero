@@ -152,3 +152,49 @@ func TestLinksGoneWithKeepsANameMadeAgain(t *testing.T) {
 		t.Fatalf("gone = %v, want [br-again dm-gone]", names)
 	}
 }
+
+// A bridge whose interfaces cannot be listed before the delete (the kernel
+// interrupts every dump) is deleted all the same, and only its name leaves
+// the members.
+func TestDeleteBridgeListingInterruptedDropsOnlyItsName(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	if _, err := m.CreateBridge("br-i269", 273, nil, "evi-i269"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	br, err := netlink.LinkByName("br-i269")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "bri269.10", ParentIndex: br.Attrs().Index}, VlanId: 10}
+	if err := netlink.LinkAdd(vlan); err != nil {
+		t.Fatalf("add vlan: %v", err)
+	}
+	if _, err := m.CreateVrf("red-i269", 273, []string{"br-i269", "bri269.10"}, nil, false); errors.Is(err, unix.EOPNOTSUPP) {
+		t.Skipf("kernel lacks the vrf module: %v", err)
+	} else if err != nil {
+		t.Fatalf("CreateVrf: %v", err)
+	}
+	listed := 0
+	orig := listLinks
+	listLinks = func() ([]netlink.Link, error) {
+		if listed++; listed == 1 {
+			return nil, netlink.ErrDumpInterrupted
+		}
+		return orig()
+	}
+	defer func() { listLinks = orig }()
+
+	if err := m.DeleteBridge("br-i269"); err != nil {
+		t.Fatalf("DeleteBridge: %v", err)
+	}
+	if _, err := netlink.LinkByName("br-i269"); err == nil {
+		t.Fatal("the bridge is still there")
+	}
+	if _, ok := m.GetBridgeByName("br-i269"); ok {
+		t.Fatal("the bridge record is still there")
+	}
+	if vrfs, _ := m.RecordedMembers(); !slices.Equal(vrfs["red-i269"], []string{"bri269.10"}) {
+		t.Fatalf("VRF members = %v, want [bri269.10]", vrfs["red-i269"])
+	}
+}

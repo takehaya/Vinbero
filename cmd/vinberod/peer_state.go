@@ -42,7 +42,11 @@ func (defaultBootAuthProber) ProbeTCPMD5() error { return gobgp.ProbeTCPMD5() }
 func (defaultBootAuthProber) ProbeTCPAO() error  { return gobgp.ProbeTCPAO() }
 
 type bootPeerSession interface {
-	peerListener
+	// AddBootPeer adds a neighbor at start. An unnumbered peer whose
+	// neighbor its link's neighbour table does not single out is queued as
+	// pending with the reason instead of failing the start.
+	AddBootPeer(ctx context.Context, p bgp.PeerConfig) error
+	StartListening(ctx context.Context) error
 	PutTcpAoKeychain(ctx context.Context, kc auth.TcpAoKeychainSpec) error
 	PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) error
 	AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighborConfig) error
@@ -297,7 +301,7 @@ func applyBootBGPPeersThenListen(
 		}
 	}
 	for _, p := range plan.allPeers {
-		if err := session.AddPeer(ctx, p); err != nil {
+		if err := session.AddBootPeer(ctx, p); err != nil {
 			return err
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -280,6 +281,13 @@ func TestSrPolicyServer_ListTranslatesSnapshot(t *testing.T) {
 			Preference:  200,
 			SegmentList: []netip.Addr{netip.MustParseAddr("fd00:2::1")},
 			Active:      true,
+		}, {
+			Origin:        bgp.OriginBGP,
+			Distinguisher: 2,
+			InvalidSegmentLists: []bgp.InvalidSegmentList{
+				{Index: 2, Reason: "its weight is 0"},
+				{Reason: "the SR Policy tunnel carries no Segment List"},
+			},
 		}},
 	}}}
 	s := NewSrPolicyServer(ctrl, nil, "", 0)
@@ -294,7 +302,14 @@ func TestSrPolicyServer_ListTranslatesSnapshot(t *testing.T) {
 	if e.Color != 100 || e.Endpoint != "2001:db8::2" || e.PolicyId != 5 {
 		t.Errorf("entry key = {%d,%s,%d}", e.Color, e.Endpoint, e.PolicyId)
 	}
-	if len(e.Candidates) != 1 || e.Candidates[0].Origin != v1.SrPolicyOrigin_SR_POLICY_ORIGIN_BGP || !e.Candidates[0].Active {
-		t.Errorf("candidate = %+v, want one active BGP candidate", e.Candidates)
+	if len(e.Candidates) != 2 || e.Candidates[0].Origin != v1.SrPolicyOrigin_SR_POLICY_ORIGIN_BGP || !e.Candidates[0].Active {
+		t.Fatalf("candidates = %+v, want an active BGP candidate first", e.Candidates)
+	}
+	if got := e.Candidates[0].InvalidSegmentLists; got != nil {
+		t.Errorf("active candidate invalid_segment_lists = %q, want none", got)
+	}
+	want := []string{"segment list 2: its weight is 0", "the SR Policy tunnel carries no Segment List"}
+	if got := e.Candidates[1].InvalidSegmentLists; !slices.Equal(got, want) {
+		t.Errorf("invalid_segment_lists = %q, want %q", got, want)
 	}
 }

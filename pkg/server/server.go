@@ -52,15 +52,16 @@ type Server struct {
 	evpnCoord    *EvpnCoordinator           // EVPN RT2/RT3 BD lifecycle (device + binding axes); nil when off
 	evpnES       EvpnEsHook                 // EVPN RT4 auto-advertise ES hook; nil when off
 	esReElectDF  func(esi [bpf.ESILen]byte) // applier DF re-election; nil when BGP is off
-	esSync       func(esi [bpf.ESILen]byte) // applier ES attachment resync without election; nil when BGP is off
 	mupSrc       MupBindingReconciler       // MUP binding-state reconcile hook; nil when BGP is off
 	irbNeigh     IRBNeighborSyncer          // SVI permanent neighbor sync/clear hook; nil when BGP is off
 	tracked      TrackedReconciler          // writes tracked routes after the source locator is registered; nil when BGP is off
 	vpnReplay    func([]bgp.Family) error   // loc-rib replay (VPN import filter changed, EVPN after the source locator); nil when BGP is off
 	logger       *zap.Logger
 	mux          *http.ServeMux
-	// esDFWrite runs es df-set / df-clear under the applier's DF election
-	// lock; nil when BGP is off.
+	// esWrite and esDFWrite run es create / delete and es df-set /
+	// df-clear through the applier (Applier.WriteOperatorES,
+	// WriteOperatorDF); nil when BGP is off.
+	esWrite   func(esi [bpf.ESILen]byte, write func() error) error
 	esDFWrite func(esi [bpf.ESILen]byte, write func() error) error
 
 	// lifecycleMu makes starting to listen and Shutdown exclude each other:
@@ -160,7 +161,7 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 	if srPolicyApplier != nil {
 		s.srPolicyCtrl = srPolicyApplier
 		s.esReElectDF = srPolicyApplier.ReelectDF
-		s.esSync = srPolicyApplier.SyncESAttachment
+		s.esWrite = srPolicyApplier.WriteOperatorES
 		s.esDFWrite = srPolicyApplier.WriteOperatorDF
 		s.mupSrc = srPolicyApplier
 		s.irbNeigh = srPolicyApplier
@@ -308,6 +309,7 @@ func (s *Server) RestoreBGPRuntimeState(ctx context.Context) error {
 		s.srPolicySrv.Restore(ctx, s.resMgr.RuntimeSrPolicies()),
 		s.mupSrv.Restore(ctx, s.resMgr.RuntimeMupRoutes()),
 		s.bgpRouteSrv.Restore(ctx, s.resMgr.RuntimeBgpRoutes()),
+		settleRestoredMupOwners(s.mupSrv, s.bgpRouteSrv),
 	)
 }
 
@@ -397,9 +399,10 @@ func (s *Server) Setup() {
 		}
 		// The manager reports every binding mutation that changed what the
 		// import-RT filter accepts, whichever path made it.
-		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger))
+		s.vrfBgpMgr.SetImportFilterHook(vpnImportFilterHook(requestReplay, s.logger, s.vrfBgpMgr))
 	}
 	vrfBgpServer.SetCplaneManager(s.cplaneMgr)
+	vrfBgpServer.SetMupRouteTargetFollowers(s.mupSrv, s.bgpRouteSrv)
 	vrfBgpPath, vrfBgpHandler := vinberov1connect.NewVrfBgpServiceHandler(vrfBgpServer, limit)
 	s.mux.Handle(vrfBgpPath, vrfBgpHandler)
 	s.logger.Info("Registered VrfBgpService", zap.String("path", vrfBgpPath))
@@ -442,6 +445,7 @@ func (s *Server) Setup() {
 	if s.onClaimedSID != nil {
 		sidFunctionServer.SetOnClaimedSID(s.onClaimedSID)
 	}
+	sidFunctionServer.SetSidFunctionFollowers(s)
 	if s.vrfBgpMgr != nil {
 		vrfMgr := s.vrfBgpMgr.VRF()
 		// Under the VRF servers' lock, so the check sees no AC or policy
@@ -505,7 +509,7 @@ func (s *Server) Setup() {
 	if s.segments != nil {
 		esServer.SetSegments(s.segments)
 	}
-	esServer.SetAttachmentSync(s.esSync)
+	esServer.SetOperatorWrite(s.esWrite)
 	esServer.SetOperatorDFWrite(s.esDFWrite)
 	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer, limit)
 	s.mux.Handle(path, handler)

@@ -201,7 +201,7 @@ func TestMupServer_PushFailureNotStored(t *testing.T) {
 func TestMupServer_DeleteWithdrawsAndDrops(t *testing.T) {
 	adv := &fakeMUPController{}
 	s := NewMupServer(adv, mupTestNH, 0, nil, nil)
-	t2st := &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 200, TeidLen: 24}
+	t2st := &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 0xc8000000, TeidLen: 24}
 	mupCreate(t, s, t2st)
 	resp, err := s.MupDelete(context.Background(), connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{t2st}}))
 	if err != nil {
@@ -213,8 +213,8 @@ func TestMupServer_DeleteWithdrawsAndDrops(t *testing.T) {
 	if len(adv.wdT2ST) != 1 {
 		t.Fatalf("delete must withdraw the t2st route; wdT2ST=%d", len(adv.wdT2ST))
 	}
-	if k := adv.wdT2ST[0]; k.RD != "65000:1" || k.Endpoint != "2001:db8::9" || k.TEID != 200 || k.TEIDLen != 24 {
-		t.Errorf("withdraw key = %+v, want {65000:1, 2001:db8::9, 200, 24}", k)
+	if k := adv.wdT2ST[0]; k.RD != "65000:1" || k.Endpoint != "2001:db8::9" || k.TEID != 0xc8000000 || k.TEIDLen != 24 {
+		t.Errorf("withdraw key = %+v, want {65000:1, 2001:db8::9, 0xc8000000, 24}", k)
 	}
 	if got := mupListRoutes(t, s); len(got) != 0 {
 		t.Errorf("the deleted route must be dropped from the table; List=%d", len(got))
@@ -245,7 +245,7 @@ func TestMupServer_UpdateReplacesInPlace(t *testing.T) {
 }
 
 // The route type is part of the local key, so an ISD {rd,prefix} and a T1ST
-// {rd,prefix,teid=0} with the same rd+prefix are two distinct entries.
+// {rd,prefix} with the same rd+prefix are two distinct entries.
 func TestMupServer_TypeDisambiguatesKey(t *testing.T) {
 	adv := &fakeMUPController{}
 	s := NewMupServer(adv, mupTestNH, 0, nil, nil)
@@ -292,7 +292,7 @@ func TestMupServer_ListRoundTrips(t *testing.T) {
 		&v1.BgpMupRoute{RouteType: "isd", Rd: "65000:1", Prefix: "172.16.0.0/24"},
 		&v1.BgpMupRoute{RouteType: "dsd", Rd: "65000:1", Address: "10.0.0.1"},
 		&v1.BgpMupRoute{RouteType: "t1st", Rd: "65000:1", Prefix: "10.0.0.2/32", Teid: 100, Qfi: 5, Rqi: 1},
-		&v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 200, TeidLen: 24, SegmentId2: 7},
+		&v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 0xc8000000, TeidLen: 24, SegmentId2: 7},
 	)
 	byType := map[string]*v1.BgpMupRoute{}
 	for _, r := range mupListRoutes(t, s) {
@@ -426,7 +426,9 @@ func TestMupServer_BindingWithoutMUPFamilyKeepsEmptyRTs(t *testing.T) {
 // When the SID belongs to a registered locator, MupCreate populates the
 // SRv6 SID Structure on the advertised route so the receiver can derive the
 // locator-block length. Without this a receiver defaults it to 0 and leaves
-// the DSD NEXT_HOP_UNREACHABLE through BGP NHT.
+// the DSD NEXT_HOP_UNREACHABLE through BGP NHT. A DSD's End.DT* takes no
+// argument, so its argument length is 0 whatever the locator's
+// (RFC 9252 §3.2.1.1).
 func TestMupServer_FillsSIDStructureFromLocator(t *testing.T) {
 	adv := &fakeMUPController{}
 	locMgr := locator.NewManager()
@@ -448,7 +450,7 @@ func TestMupServer_FillsSIDStructureFromLocator(t *testing.T) {
 		t.Fatalf("expected 1 DSD push, got %d", len(adv.pushedDSD))
 	}
 	got := adv.pushedDSD[0].SIDStructure
-	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 64}
+	want := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 0}
 	if got != want {
 		t.Errorf("SIDStructure = %+v, want %+v", got, want)
 	}
@@ -726,7 +728,8 @@ func TestMupServer_ISDStructureWithoutReaderUsesLocator(t *testing.T) {
 }
 
 // Only the ISD follows the interwork function. DSD and T1ST keep the locator
-// layout even for a SID the End.M.GTP4.E covers.
+// layout even for a SID the End.M.GTP4.E covers; the DSD's without an
+// argument, and with a warning that no End.DT* executes its SID.
 func TestMupServer_NonISDStructureStaysLocatorDerived(t *testing.T) {
 	s, adv, logs := mupLayoutServer(t, newFakeSidFunctions(t, gtp4eSidFunction("fd00:a:0:100::/56", 7)))
 	mupCreate(t, s,
@@ -736,14 +739,16 @@ func TestMupServer_NonISDStructureStaysLocatorDerived(t *testing.T) {
 	if len(adv.pushedDSD) != 1 || len(adv.pushedT1ST) != 1 {
 		t.Fatalf("pushes: dsd=%d t1st=%d, want 1 each", len(adv.pushedDSD), len(adv.pushedT1ST))
 	}
-	if got := adv.pushedDSD[0].SIDStructure; got != mupGWLocatorLayout {
-		t.Errorf("DSD SIDStructure = %+v, want %+v", got, mupGWLocatorLayout)
+	dsdLayout := mupGWLocatorLayout
+	dsdLayout.ArgumentLen = 0
+	if got := adv.pushedDSD[0].SIDStructure; got != dsdLayout {
+		t.Errorf("DSD SIDStructure = %+v, want %+v", got, dsdLayout)
 	}
 	if got := adv.pushedT1ST[0].SIDStructure; got != mupGWLocatorLayout {
 		t.Errorf("T1ST SIDStructure = %+v, want %+v", got, mupGWLocatorLayout)
 	}
-	if logs.Len() != 0 {
-		t.Errorf("unexpected warnings: %v", logs.All())
+	if warns := logs.All(); len(warns) != 1 || warns[0].ContextMap()["address"] != "10.0.0.2" {
+		t.Errorf("warnings = %v, want the DSD's alone", warns)
 	}
 }
 

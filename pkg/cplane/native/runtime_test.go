@@ -292,3 +292,35 @@ func TestHostStatusOwnershipAndLogLimits(t *testing.T) {
 	}
 }
 func fmtWrappedDenied() error { return errors.Join(errors.New("wrapped"), deniedError{}) }
+
+// A controller that fails to finish its configure, by a panic or by overrunning
+// the call deadline, is the daemon's failure, not a config it refused, so the
+// error is not an admission refusal. A config it refuses still is.
+func TestInstantiateConfigureFailureIsNotAnAdmission(t *testing.T) {
+	const id = "test-configure"
+	extensions[id] = extension{build: func(config []byte, _ cplane.Grants, _ *cplane.Client, _ func(cplane.LogLevel, string)) (controller, error) {
+		switch string(config) {
+		case "panic":
+			panic("configure bug")
+		case "slow":
+			time.Sleep(50 * time.Millisecond)
+			return nil, nil
+		}
+		return nil, errors.New("config refused")
+	}}
+	t.Cleanup(func() { delete(extensions, id) })
+	for _, tc := range []struct {
+		config    string
+		admission bool
+	}{{"panic", false}, {"slow", false}, {"refused", true}} {
+		t.Run(tc.config, func(t *testing.T) {
+			_, err := Instantiate(context.Background(), Config{Config: wasm.Config{
+				Name: "p", ConfigBlob: []byte(tc.config), Ops: &recorder{},
+				Limits: wasm.Limits{CallTimeout: 10 * time.Millisecond},
+			}, Implementation: id, Version: ImplementationVersion})
+			if err == nil || errors.Is(err, wasm.ErrAdmission) != tc.admission {
+				t.Fatalf("instantiate = %v, want an admission refusal %v", err, tc.admission)
+			}
+		})
+	}
+}

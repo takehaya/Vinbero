@@ -523,13 +523,23 @@ func TestGroupsRetireKeepsTheHandoffClean(t *testing.T) {
 	}
 }
 
-// Pending bytes count each group as a transaction does, field framing
-// included.
+// Pending bytes count each group as a transaction charges a chunk
+// carrying it alone, what decoding it costs included.
 func TestGroupsPendingBytesCountFraming(t *testing.T) {
 	p, _ := compositionOps(t)
 	p.beginInputReplay()
-	// What one chunk carrying one such group holds on the wire.
-	p.maxBytes = 2 * proto.Size(&v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{{Key: "x"}}})
+	raw, err := proto.Marshal(&v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{{Key: "x"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := chunkCost(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one <= len(raw) {
+		t.Fatalf("a group costs %d, no more than its %d wire bytes", one, len(raw))
+	}
+	p.maxBytes = 2 * one
 	for _, key := range []string{"x", "y"} {
 		if err := putGroups(p, &v1.PluginGroupReplace{Key: key}); err != nil {
 			t.Fatalf("%s within the limit: %v", key, err)

@@ -14,9 +14,9 @@ const opaqueEndpointBehavior = 0xFFFF
 // WithBuiltinEndpointBehaviors gives the applier the endpoint behaviors it
 // recognizes. RFC 9252 Sec. 3.2.1 says a receiver MUST ignore a SID that has
 // an argument (a non-zero Argument length) and an unrecognized behavior: it
-// cannot know where the argument goes or what it means. A behavior a plugin
-// claims is recognized too, but its routes never reach the applier. Without
-// this option the applier accepts every behavior.
+// cannot know where the argument goes or what it means. Without this option
+// the applier accepts every behavior other than a claimed one (see
+// SetClaimedEndpointBehaviors).
 func WithBuiltinEndpointBehaviors(codepoints []uint16) Option {
 	return func(a *Applier) {
 		a.builtinBehaviors = make(map[uint16]struct{}, len(codepoints))
@@ -26,9 +26,30 @@ func WithBuiltinEndpointBehaviors(codepoints []uint16) Option {
 	}
 }
 
+// SetClaimedEndpointBehaviors gives the applier the plugins' claims; call it
+// before routes arrive. A route whose behavior a plugin claims goes to the
+// plugin, but the L3 Service SID of an IRB RT2 has a behavior of its own,
+// which the route does not go by. A claimed codepoint there is the plugin's
+// and not the IANA behavior of that value, so the applier does not
+// recognize it even when it is in the recognized set. A claim made or
+// released later applies to such a SID when its route is delivered again.
+func (a *Applier) SetClaimedEndpointBehaviors(claimed func(uint16) bool) {
+	if claimed == nil {
+		a.claimedBehavior.Store(nil)
+		return
+	}
+	a.claimedBehavior.Store(&claimed)
+}
+
 // recognizesBehavior reports whether the applier knows behavior b.
 func (a *Applier) recognizesBehavior(b uint16) bool {
-	if a.builtinBehaviors == nil || b == 0 || b == opaqueEndpointBehavior {
+	if b == 0 || b == opaqueEndpointBehavior {
+		return true
+	}
+	if claimed := a.claimedBehavior.Load(); claimed != nil && (*claimed)(b) {
+		return false
+	}
+	if a.builtinBehaviors == nil {
 		return true
 	}
 	_, ok := a.builtinBehaviors[b]

@@ -10,6 +10,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 )
 
 // SidFunctionReader reads the installed SID function that covers a SID
@@ -97,6 +98,79 @@ func interworkArgsOffset(sids SidFunctionReader, sid string, want v1.Srv6LocalAc
 	}
 	off, _, _ := bpf.SidAuxGtp6eData(aux)
 	return off, nil
+}
+
+// dsdBehaviors maps the decapsulating actions a DSD's SID function may have
+// to the endpoint behavior the DSD signals.
+var dsdBehaviors = map[v1.Srv6LocalAction]uint16{
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4:  bgp.BehaviorEndDT4,
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6:  bgp.BehaviorEndDT6,
+	v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46: bgp.BehaviorEndDT46,
+}
+
+// dsdEndpointBehavior returns the End.DT4 / End.DT6 / End.DT46 behavior of
+// the SID function covering a DSD's SID. An error means no such function
+// covers it: the encoder then signals End.DT4 or End.DT6 by the DSD's
+// address family.
+func dsdEndpointBehavior(sids SidFunctionReader, sid string) (uint16, error) {
+	entry, err := sids.GetSidFunction(sid)
+	if err != nil {
+		return 0, fmt.Errorf("no SID function covers the SID: %w", err)
+	}
+	action := v1.Srv6LocalAction(entry.Action)
+	behavior, ok := dsdBehaviors[action]
+	if !ok {
+		return 0, fmt.Errorf("SID function covering the SID is %s, not End.DT4, End.DT6 or End.DT46", action)
+	}
+	return behavior, nil
+}
+
+// replaceCSIDBehaviors maps an End.DT* codepoint to its REPLACE-C-SID
+// flavor (RFC 9800 §12.1), which a SID of a REPLACE-C-SID locator signals.
+var replaceCSIDBehaviors = map[uint16]uint16{
+	bgp.BehaviorEndDT4:  bgp.BehaviorEndDT4ReplaceCSID,
+	bgp.BehaviorEndDT6:  bgp.BehaviorEndDT6ReplaceCSID,
+	bgp.BehaviorEndDT46: bgp.BehaviorEndDT46ReplaceCSID,
+}
+
+// fillMUPSIDAttrs gives mr the SID Structure (fillMUPSIDStructure) and, for a
+// DSD, the endpoint behavior it is advertised with (dsdBehavior).
+func fillMUPSIDAttrs(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.MUPRoute {
+	mr.SIDStructure = fillMUPSIDStructure(mr, locators, layout)
+	if mr.Type != bgp.MUPRouteTypeDSD || mr.SRv6SID == "" || mr.EndpointBehavior != 0 {
+		return mr
+	}
+	mr.EndpointBehavior = dsdBehavior(mr, locators, layout)
+	return mr
+}
+
+// dsdBehavior returns the behavior a DSD signals: the End.DT4 / End.DT6 /
+// End.DT46 of the SID function covering its SID, in its REPLACE-C-SID flavor
+// when the SID's locator is a REPLACE-C-SID one, as VPN routes signal it. When
+// no End.DT* covers the SID, or the server reads no SID functions, it is the
+// address family's End.DT4 / End.DT6: 0 (the encoder's default) on other
+// locators.
+func dsdBehavior(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) uint16 {
+	var behavior uint16
+	if layout.sids != nil {
+		b, err := dsdEndpointBehavior(layout.sids, mr.SRv6SID)
+		if err != nil {
+			layout.logger.Warn("DSD signals the End.DT* behavior of its address family",
+				zap.String("sid", mr.SRv6SID), zap.String("address", mr.Address), zap.Error(err))
+		}
+		behavior = b
+	}
+	loc, ok := locatorOfSIDString(mr.SRv6SID, locators)
+	if !ok || loc.Behavior != locator.BehaviorReplaceCSID {
+		return behavior
+	}
+	if behavior == 0 {
+		behavior = bgp.BehaviorEndDT6
+		if addr, err := netip.ParseAddr(mr.Address); err == nil && addr.Unmap().Is4() {
+			behavior = bgp.BehaviorEndDT4
+		}
+	}
+	return replaceCSIDBehaviors[behavior]
 }
 
 // formatSIDStructure renders a structure as LBL/LNL/FL/AL for the log.

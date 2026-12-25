@@ -39,6 +39,8 @@ service programming の復路も同じ理由で label を持ちます。End.AS �
 
 これはアップグレード時の wire 挙動の変更です。従来 outer flow label は常に 0 でしたが、この版から L3 と GTP の encap、および End.AS と End.AD の復路は非ゼロの label を持ちます。label のバイト一致を前提にした外部の検査やテストは更新が必要です。
 
+データプレーンが転送するパケットのために自分で引く IPv6 の FIB lookup は、パケットの flow label を `flowinfo` として `bpf_fib_lookup` に渡します。そのため kernel の multipath hash は、kernel 自身が転送するパケットと同じく、next hop を複数持つ経路でフローを分散させます。対象は、中継の lookup (End、End.X、End.T、uN、uA、uT)、encap の外側の lookup (上で書いた label、H.Insert ではパケット自身の label を使います。End.B6.Encaps は label 0 を書きます)、decap した IPv6 パケットの lookup です。以前は 0 を渡していたので、Vinbero の中継ノードでは、label によらず同じ PE の組の全フローが同じ next hop を通っていました。アップグレード時には、既存のフローが multipath 経路の別の member へ 1 回だけ移ることがあります。BUM の複製の lookup は `flowinfo` を 0 のままにします。control plane の uplink probe が同じ lookup をして同じ uplink を選ぶ必要があるためです ([bum_mode.md](bum_mode.md))。Traffic Class はこれまでどおり渡しません。渡すと、kernel 自身の転送と同じくこれらの lookup が ip rule の `dscp` / `tos` の条件と照合され、DSCP の rule がパケットを送る table が変わるためです。IRB の routing の VRF lookup も `flowinfo` を 0 のままにします。
+
 ## 更新の atomicity
 
 double buffer は使わず、書き込み順序の規約で更新中の不整合を吸収します。
@@ -170,6 +172,8 @@ transposition の取り出し元も 2 形式で違います。per-EVI は RT2 �
 per-EVI A-D が運ぶ SID を使い、multi-homed segment への転送を PE 群への ECMP group にします (RFC 7432 8.4)。
 
 group の置き場所は既存の bd_peer 機構を再利用します。`{bridge domain, ESI}` ごとに合成の ES peer を 1 つ作り、その `headend_entry` に group_id を持たせます。segment 上で学習した MAC の FDB エントリは、広告元 PE の bd_peer ではなくこの ES peer を指します。`l2_headend.c` の FDB hit 側は `ecmp_resolve_headend` を通してから tail_call するだけなので、side table も新規 map も増えません。ES peer は flood slot (`0..MAX_BUM_NEXTHOPS-1`) の外、Ethernet Segment の peer の範囲 (index 32〜63、[bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数)) に置き、あわせて flood-exclude を立てるので、BUM 複製から構造的に見えません。MAC 学習もこの範囲を指す FDB エントリは書き換えません。
+
+aliasing できる segment は bridge domain ごとに 32 個 (この範囲の大きさ)、全体で 1024 個までです。入りきらない segment は PE ごとの転送のまま残り、そのことを待ち始めたときに記録します (同じ理由で待つ間は記録し直しません)。同じ bridge domain の別の segment が最後の member を失って group を畳み、index が空くと、空きを待っていた segment を ESI の順に試し、空きを取らなかった最初の segment で止めます。全体の上限で断られた segment は、どこかの segment が最後の member を失ったとき、または再試行を待つ segment が取り直すはずだった枠を手放したときに、bridge domain と ESI の順に同じように試します。この試し直しは、断られた後に range が埋まった segment を飛ばして続けます。書き込みに失敗して group を外した segment や、source locator が無いために畳んだ segment は、その場で待っている segment に場所を渡さず、自分の再試行で組み直します。ただし、その前に別の segment が抜けて試し直しが走ると、空いていた場所を待っていた segment が取ることがあります。再試行より先に最後の member を失ったときは、その場所を待っている segment に渡します。待っていた segment が再試行などで場所を取ったときも、次に待っている segment を試します。空きが 1 つとは限らないためです。空きを待つ間は、再試行を待つ (pending の) とき以外、その segment の経路が届いても `bd_peer_map` を読み直しません。ただし、daemon が RPC の外で行う EVPN 経路の replay (binding や bridge の変更の後、source locator を登録した後、再起動の sweep が前の世代の peer を消した後、ほかの表に空きができた後) では探し直します。sweep が前の世代の ES peer を消したときは、その replay が空いた index に segment を組みます。operator が置いたこの範囲の peer を消しても replay は求めないので、その segment はそうした次の replay まで待ちます。`bd_peer_map` を読めずに index を探せなかったときと、group id を取れなかったときは、書き込みの失敗と同じく再試行します。
 
 group の member は、per-EVI A-D を広告している PE のうち、per-ES A-D で segment に接続している PE の per-EVI SID です。segment の per-ES A-D のどれかが Single-Active と言っていれば、どの PE のものであっても member は無く、aliasing しません。同じ per-EVI の経路を複数の neighbor から受けたときは、それぞれが指す PE をすべて候補にします。member 集合は経路 state (`eviAD` / `esAD` の台帳) から reconcile のたびに導出し、SID で決定的に sort、同一 SID (anycast) は dedupe、データプレーンの上限 8 で cap します。L3VPN の `vpngroup` と同じ判断です。group_id は `0x80000000` 以上を EVPN 用に区切り、L3VPN 側の allocator と衝突しないようにします。owner は `OwnerBGPEVPNGroup` で、再起動時に前世代の group を sweep してから rib replay で再構築します。
 

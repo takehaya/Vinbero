@@ -29,6 +29,8 @@ func handleExtendedLiveHelperCmd(ctx context.Context, sess *Session, cmd liveHel
 		return helperErrResp(sess.PutPolicy(ctx, *cmd.Policy))
 	case "put_peer_group":
 		return helperErrResp(sess.PutPeerGroup(ctx, *cmd.PeerGroup))
+	case "add_boot_peer":
+		return helperErrResp(sess.AddBootPeer(ctx, *cmd.Peer))
 	case "add_dynamic_neighbor":
 		return helperErrResp(sess.AddDynamicNeighbor(ctx, *cmd.DynamicNeighbor))
 	case "peer_statuses":
@@ -369,13 +371,7 @@ func TestPeerGroupAndDynamicNeighborGuards(t *testing.T) {
 
 func freeLocalTCPPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	return int(freePort(t))
 }
 
 func TestPeerGroupHitlessDescriptionAndPolicyRestoreOnDelete(t *testing.T) {

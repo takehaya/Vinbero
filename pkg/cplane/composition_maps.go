@@ -395,7 +395,7 @@ func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.
 // by the peer each points at, and per BD the ones whose entry is gone (an
 // owner record left without its entry). The declaration keeps none of
 // them where they are; the ones it names are written again at their own
-// peer.
+// peer, so one an earlier run left stays so (restoredEVPN.leftFdb).
 type stalePeerMacs struct {
 	byPeer  map[bpf.BdPeerKey][]bpf.FdbKey
 	orphans map[uint16][]bpf.FdbKey
@@ -475,10 +475,12 @@ func (s *compositionMaps) pruneStaleEVPN(
 		}
 		if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
 			errs = append(errs, err)
-		} else {
-			removed[fk] = true
+			continue
 		}
+		removed[fk] = true
+		rs.removedFdb(fk)
 	}
+	rs.forgetGoneFdb(owner, fdbs, macWant)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -524,8 +526,11 @@ func (s *compositionMaps) pruneStalePeers(
 			// Restored FDB entries no declaration took over still forward
 			// over it: it is restored again, and goes with them.
 			rs.peers[pk] = struct{}{}
-		} else if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
-			return err
+		} else {
+			if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
+				return err
+			}
+			rs.removedPeer(pk)
 		}
 		for _, k := range identities[pk] {
 			delete(current, k)
@@ -730,6 +735,24 @@ func (s *compositionMaps) flush(owner bpf.OwnerTag) error {
 		s.fdbRemoved()
 	}
 	return nil
+}
+
+// flushNotLeft removes what owner holds but the EVPN entries an earlier run
+// of the daemon left: those no declaration took over, and those one did,
+// which are restored again.
+func (s *compositionMaps) flushNotLeft(owner bpf.OwnerTag) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.giveBackLeft(owner); err != nil {
+		return err
+	}
+	if err := s.applyUplinks(owner, nil, true); err != nil {
+		return err
+	}
+	return s.applyEVPN(owner, nil, true)
 }
 
 func countOwner[K comparable](entries map[K]bpf.OwnerTag, owner bpf.OwnerTag) int {

@@ -15,8 +15,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// dummyIfindex creates a dummy link: devmap entries must name a device
-// that exists.
+// dummyIfindex creates a dummy link, up: devmap entries must name a device
+// that exists, and the sync leaves one that is down out.
 func dummyIfindex(t *testing.T, name string) uint32 {
 	t.Helper()
 	d := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
@@ -26,6 +26,9 @@ func dummyIfindex(t *testing.T, name string) uint32 {
 	t.Cleanup(func() { _ = netlink.LinkDel(d) })
 	l, err := netlink.LinkByName(name)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
 		t.Fatal(err)
 	}
 	return uint32(l.Attrs().Index)
@@ -134,8 +137,8 @@ func TestBumDevmapSync(t *testing.T) {
 	if got := sortedKeys(flood); !slices.Equal(got, want) {
 		t.Fatalf("flood devmap keys = %#x, want %#x", got, want)
 	}
-	if flood[1].ProgFD != 0 || flood[1].Ifindex != 1 {
-		t.Errorf("AC entry = %+v, want ifindex 1 without a program", flood[1])
+	if flood[1].ProgFD == 0 || flood[1].Ifindex != 1 {
+		t.Errorf("AC entry = %+v, want ifindex 1 with the egress program", flood[1])
 	}
 	// The kernel reports the attached program by ID, not by fd.
 	info, err := s.egress.Info()

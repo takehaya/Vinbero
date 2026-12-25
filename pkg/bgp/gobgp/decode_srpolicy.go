@@ -1,8 +1,10 @@
 package gobgp
 
 import (
+	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -38,19 +40,24 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	if !ok || !endpoint.Is6() {
 		return nil
 	}
-	preference, lists := decodeSRPolicyTunnel(p.Attrs)
+	preference, lists, invalid := decodeSRPolicyTunnel(p.Attrs)
+	if p.Withdrawal {
+		// A withdrawal carries no tunnel to judge.
+		invalid = nil
+	}
 	llgrStale, _ := decodeLLGRCommunities(p.Attrs)
 	rts, otherRTs, noAdvertise := decodeSRPolicyReach(p.Attrs)
 	cand := bgp.CandidatePath{
-		Origin:            bgp.OriginBGP,
-		Originator:        srPolicyOriginator(p),
-		Distinguisher:     nlri.Distinguisher,
-		Preference:        preference,
-		SegmentLists:      lists,
-		LLGRStale:         llgrStale,
-		RouteTargets:      rts,
-		OtherRouteTargets: otherRTs,
-		NoAdvertise:       noAdvertise,
+		Origin:              bgp.OriginBGP,
+		Originator:          srPolicyOriginator(p),
+		Distinguisher:       nlri.Distinguisher,
+		Preference:          preference,
+		SegmentLists:        lists,
+		InvalidSegmentLists: invalid,
+		LLGRStale:           llgrStale,
+		RouteTargets:        rts,
+		OtherRouteTargets:   otherRTs,
+		NoAdvertise:         noAdvertise,
 	}
 	// SegmentList is the single-list view every current consumer reads: the
 	// first usable list, which is also what gets programmed until weighted
@@ -205,87 +212,134 @@ func originAS(p *apiutil.Path) uint32 {
 }
 
 // decodeSRPolicyTunnel walks the SR Policy tunnel sub-TLVs once and returns
-// the candidate path's preference and its Segment Lists:
+// the candidate path's preference, its valid Segment Lists and those it
+// cannot use:
 //   - Preference sub-TLV (RFC 9830 type 12); RFC 9256 default when absent.
 //   - every Segment List sub-TLV (type 128), each with the share from its
 //     nested Weight sub-TLV, or SRPolicyDefaultWeight when it carries none.
-//     Only Type B (SRv6 SID) segments are understood -- Type I/J/K
-//     (RFC 9831) carry node/adjacency descriptors needing a SID/topology DB
-//     Vinbero lacks, so they are skipped.
 //
-// A malformed list is dropped on its own rather than taking the candidate
-// with it. That is the opposite of what a single-list decoder should do: with
-// one list, discarding it and leaving the candidate ineligible is right,
-// because steering onto a lower-preference alternate is safer than steering
-// along a path built from a list we could not read. With several, the other
-// lists are independent statements about how to reach the same endpoint, and
-// dropping them all because one was bad would take down a policy that is
-// still perfectly usable. A candidate whose lists are ALL unusable still ends
-// up ineligible, which preserves the original behaviour for the single-list
-// case.
-func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bgp.WeightedSegmentList) {
+// A Segment List is valid only when Vinbero can use every segment of it as
+// written (decodeSegmentList). One that is not is invalid as a whole, as RFC
+// 9256 Section 5.1 requires, and never shortened to the segments that are
+// left: <P1, adjacency, PE> installed as <P1, PE> would steer traffic off the
+// path the sender asked for while the policy looked up.
+//
+// An invalid list is refused on its own rather than taking the candidate with
+// it: the other lists are independent statements about how to reach the same
+// endpoint, and the candidate path stays usable with them. A candidate whose
+// lists are ALL invalid has no valid list and so is invalid itself, and the
+// next candidate by preference is taken. A path with no SR Policy tunnel, or
+// with a tunnel of no Segment List, counts as one invalid entry of Index 0.
+func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bgp.WeightedSegmentList, []bgp.InvalidSegmentList) {
 	preference := uint32(bgp.SRPolicyDefaultPreference)
+	tlvs, ok := findSRPolicyTunnel(attrs)
+	if !ok {
+		// GoBGP refuses a Tunnel Encapsulation attribute it cannot decode,
+		// one with a segment of Type C to K among them, and drops it from
+		// the path (RFC 7606 attribute discard), so such a path arrives here
+		// without its tunnel.
+		return preference, nil, []bgp.InvalidSegmentList{{Reason: "the path carries no SR Policy tunnel: " +
+			"its Tunnel Encapsulation attribute is absent, has no SR Policy tunnel, or was discarded as " +
+			"malformed or carrying a segment of Type C to K, which the BGP decoder does not read " +
+			"(the preference shown is the default)"}}
+	}
 	var lists []bgp.WeightedSegmentList
-	for _, tlv := range srPolicyTunnelSubTLVs(attrs) {
+	var invalid []bgp.InvalidSegmentList
+	n := 0
+	for _, tlv := range tlvs {
 		switch v := tlv.(type) {
 		case *gobgppkt.TunnelEncapSubTLVSRPreference:
 			preference = v.Preference
 		case *gobgppkt.TunnelEncapSubTLVSRSegmentList:
-			weight, ok := segmentListWeight(v)
-			if !ok {
+			n++
+			l, reason := decodeSegmentList(v)
+			if reason != "" {
+				invalid = append(invalid, bgp.InvalidSegmentList{Index: n, Reason: reason})
 				continue
 			}
-			segments, meta, ok := decodeSegmentList(v)
-			if !ok {
-				continue
-			}
-			lists = append(lists, bgp.WeightedSegmentList{
-				Segments:    segments,
-				SegmentMeta: meta,
-				Weight:      weight,
-			})
+			lists = append(lists, l)
 		}
 	}
-	return preference, lists
+	if n == 0 {
+		invalid = append(invalid, bgp.InvalidSegmentList{Reason: "the SR Policy tunnel carries no Segment List"})
+	}
+	return preference, lists, invalid
 }
 
-// decodeSegmentList extracts one Segment List's transport SIDs and optional
-// per-segment SRv6 Endpoint Behavior and SID Structure metadata. ok is false
-// when the list cannot be used as written. When no segment carries metadata,
-// the returned metadata slice is nil.
-func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) ([]netip.Addr, []bgp.SRPolicySegmentMeta, bool) {
+// decodeSegmentList extracts one Segment List's share, transport SIDs and
+// optional per-segment SRv6 Endpoint Behavior and SID Structure metadata.
+// reason is empty when the list is valid, and says why it is not otherwise.
+// When no segment carries metadata, the returned metadata slice is nil. The
+// V-flag of a segment is not acted on: Vinbero does not verify SIDs.
+func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) (bgp.WeightedSegmentList, string) {
+	weight, ok := segmentListWeight(v)
+	if !ok {
+		return bgp.WeightedSegmentList{}, "its weight is 0"
+	}
 	var segments []netip.Addr
 	var metas []bgp.SRPolicySegmentMeta
 	hasMeta := false
-	for _, seg := range v.Segments {
-		b, ok := seg.(*gobgppkt.SegmentTypeB)
-		if !ok {
-			continue // Type I/J/K etc.: unsupported, skip
-		}
-		addr, ok := netip.AddrFromSlice(b.SID)
-		// A transport SID must be an SRv6 (IPv6) SID. A malformed or IPv4
-		// SID makes this whole list unusable -- dropping just that SID
-		// would steer along a path the advertiser never described.
-		if !ok || !addr.Is6() {
-			return nil, nil, false
+	for i, seg := range v.Segments {
+		addr, meta, reason := decodeSegment(seg)
+		if reason != "" {
+			return bgp.WeightedSegmentList{}, fmt.Sprintf("segment %d %s", i+1, reason)
 		}
 		segments = append(segments, addr)
-		meta := decodeSegmentTypeBMeta(b)
-		if !meta.IsZero() {
-			hasMeta = true
-		}
+		hasMeta = hasMeta || !meta.IsZero()
 		metas = append(metas, meta)
 	}
-	// A list that named no usable segment carries no path; treating it as
-	// an empty-but-valid list would install a policy that encapsulates to
+	// A list that names no segment carries no path; treating it as an
+	// empty-but-valid list would install a policy that encapsulates to
 	// nothing.
 	if len(segments) == 0 {
-		return nil, nil, false
+		return bgp.WeightedSegmentList{}, "it carries no segment"
 	}
 	if !hasMeta {
 		metas = nil
 	}
-	return segments, metas, true
+	return bgp.WeightedSegmentList{Segments: segments, SegmentMeta: metas, Weight: weight}, ""
+}
+
+// decodeSegment returns the SRv6 SID of one segment of a Segment List and
+// its metadata, or the reason Vinbero cannot use the segment. Only a Type B
+// segment (an SRv6 SID) is used. A Type A segment is an SR-MPLS label, which
+// an SRv6 headend cannot put on a packet (RFC 9256 Section 5.1 also makes a
+// list mixing SR-MPLS and SRv6 segments invalid). Types C to H are SR-MPLS
+// segments too: they name a node or adjacency and may carry its SR-MPLS SID.
+// Types I to K name an IPv6 node or adjacency and may carry its
+// SRv6 SID (RFC 9831); without one, only a topology database, which Vinbero
+// does not have, could resolve them. GoBGP decodes none of Types C to K
+// today (see decodeSRPolicyTunnel), and one it ever hands over is refused by
+// the default case until this function learns to read its SID.
+func decodeSegment(seg gobgppkt.TunnelEncapSubTLVInterface) (netip.Addr, bgp.SRPolicySegmentMeta, string) {
+	switch s := seg.(type) {
+	case *gobgppkt.SegmentTypeB:
+		addr, ok := netip.AddrFromSlice(s.SID)
+		if !ok || !usableSegmentSID(addr) {
+			return netip.Addr{}, bgp.SRPolicySegmentMeta{}, "is of Type B but its SID is not a global-scope IPv6 unicast address"
+		}
+		return addr, decodeSegmentTypeBMeta(s), ""
+	case *gobgppkt.SegmentTypeA:
+		return netip.Addr{}, bgp.SRPolicySegmentMeta{}, "is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry"
+	default:
+		return netip.Addr{}, bgp.SRPolicySegmentMeta{}, fmt.Sprintf("is of segment type %s, which names no SRv6 SID Vinbero can use", segmentTypeCode(seg))
+	}
+}
+
+// segmentTypeCode returns the type code a segment has on the wire, or "?"
+// when it cannot be encoded.
+func segmentTypeCode(seg gobgppkt.TunnelEncapSubTLVInterface) string {
+	b, err := seg.Serialize()
+	if err != nil || len(b) == 0 {
+		return "?"
+	}
+	return strconv.Itoa(int(b[0]))
+}
+
+// usableSegmentSID reports whether addr can be a segment of an SRv6 segment
+// list: a global-scope IPv6 unicast address that is not IPv4-mapped.
+func usableSegmentSID(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && addr.IsGlobalUnicast()
 }
 
 func decodeSegmentTypeBMeta(b *gobgppkt.SegmentTypeB) bgp.SRPolicySegmentMeta {
@@ -326,9 +380,10 @@ func segmentListWeight(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) (uint32, bool
 	return v.Weight.Weight, true
 }
 
-// srPolicyTunnelSubTLVs returns the sub-TLVs of the SR Policy tunnel
-// (Tunnel Type 15) within the Tunnel Encapsulation attribute, or nil.
-func srPolicyTunnelSubTLVs(attrs []gobgppkt.PathAttributeInterface) []gobgppkt.TunnelEncapSubTLVInterface {
+// findSRPolicyTunnel returns the sub-TLVs of the SR Policy tunnel (Tunnel
+// Type 15) within the Tunnel Encapsulation attribute. ok is false when the
+// path carries no such tunnel.
+func findSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) ([]gobgppkt.TunnelEncapSubTLVInterface, bool) {
 	for _, a := range attrs {
 		te, ok := a.(*gobgppkt.PathAttributeTunnelEncap)
 		if !ok {
@@ -336,9 +391,9 @@ func srPolicyTunnelSubTLVs(attrs []gobgppkt.PathAttributeInterface) []gobgppkt.T
 		}
 		for _, tlv := range te.Value {
 			if tlv.Type == gobgppkt.TUNNEL_TYPE_SR_POLICY {
-				return tlv.Value
+				return tlv.Value, true
 			}
 		}
 	}
-	return nil
+	return nil, false
 }

@@ -10,7 +10,8 @@
 #   4. once every PE floods to the other two PEs' End.DT2M SIDs (RT3), BUM
 #      reaches ce-mh exactly once -- the DF forwards, the non-DF drops
 #      (es_rx_verdict), and split-horizon stops a PE re-flooding the other's
-#      BUM back to the shared CE -- so ce-remote sees no duplicate replies;
+#      BUM back to the shared CE -- so ce-remote sees no duplicate replies,
+#      and neither PE of ES-1 takes ce-remote's MAC as moved onto the segment;
 #   5. RT1 aliasing: both PEs advertise per-ES (all-active) + per-EVI A-D, so
 #      pe3 folds ES-1 into one EVPN ECMP group with a member per PE;
 #   6. RT1 mass withdraw: withdrawing pe2's per-ES route shrinks the group to
@@ -62,8 +63,6 @@ retry_n() {
 # A MAC installed from a received RT2 is remote and route-owned, which the
 # daemon marks static. A MAC the data plane learned from traffic is local (an
 # oif) or remote without is_static, so flooded traffic alone cannot pass this.
-# ce-mh's bridge forwards between its two ES legs, so pe1 can learn ce-remote's
-# MAC from a frame pe2 delivered before the pe1-pe3 session is even up.
 rt2_mac_installed() {
     local container=$1 mac=$2 entries
     entries=$(docker exec "$container" vbctl --json fdb list 2>/dev/null) || return 1
@@ -78,6 +77,15 @@ sys.exit(0 if any(e.get("bd_id") == 100 and e.get("mac", "").lower() == sys.argv
 echo "=============================================="
 echo " evpn-multihoming interop (RT4 DF + split-horizon)"
 echo "=============================================="
+
+# The bond must deliver what either leg receives: in active-backup the backup
+# leg drops its frames, which would hide a second copy from the BUM probes.
+if docker exec "$CE_MH" grep -q 'Bonding Mode: load balancing (round-robin)' /proc/net/bonding/bond0; then
+    ok "ce-mh bonds its two ES legs in balance-rr"
+else
+    ng "ce-mh's bond0 is not a balance-rr bond (a bonding module option may set another mode)"
+    dexec "$CE_MH" cat /proc/net/bonding/bond0 || true
+fi
 
 # --- 1. RT2 exchange --------------------------------------------------------
 echo ""
@@ -208,6 +216,29 @@ if [ "$arp_ok" -eq 1 ]; then
         echo "$replies" | sed 's/^/      /'
     fi
 fi
+
+# ce-mh bonds its legs, so no frame of ce-remote enters the segment from the
+# CE side: neither PE of ES-1 may take ce-remote's MAC as moved onto its
+# segment port, at any time since the start (the whole log is read). A CE that
+# bridged its legs would send the BUM one PE delivers (the DF, or either PE
+# before the election) back out on the other leg, and that PE would replace
+# the RT2's entry with a local one.
+moved_onto_segment() {
+    docker exec "$1" grep -F 'EVPN MAC moved to a local port' /var/log/vinberod.log 2>/dev/null \
+        | grep -F "\"$CE_REMOTE_MAC\""
+}
+for pe in "$PE1" "$PE2"; do
+    name=${pe##*-}
+    if moved=$(moved_onto_segment "$pe"); then
+        ng "$name took ce-remote's MAC as moved onto ES-1"
+        echo "$moved" | sed 's/^/      /'
+    elif rt2_mac_installed "$pe" "$CE_REMOTE_MAC"; then
+        ok "$name keeps ce-remote's RT2 entry after the BUM probes"
+    else
+        ng "$name lost ce-remote's RT2 entry after the BUM probes"
+        dexec "$pe" vbctl --json fdb list || true
+    fi
+done
 
 # --- 5. RT1 aliasing: pe3 aggregates ES-1 into one ECMP group ---------------
 echo ""

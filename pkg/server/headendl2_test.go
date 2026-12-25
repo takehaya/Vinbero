@@ -16,6 +16,7 @@ import (
 // fakeBook is an l2CircuitBook that records what the server asks of it.
 type fakeBook struct {
 	create   func(vinbero.L2Circuit) error
+	check    func([]vinbero.L2Circuit)
 	del      func(ifindex uint32, vlan uint16) error
 	vanished func(name string, vlan uint16) (bool, error)
 }
@@ -25,6 +26,11 @@ func (f *fakeBook) Create(c vinbero.L2Circuit) error {
 		return nil
 	}
 	return f.create(c)
+}
+func (f *fakeBook) CheckCreated(c []vinbero.L2Circuit) {
+	if f.check != nil {
+		f.check(c)
+	}
 }
 func (f *fakeBook) Delete(ifindex uint32, vlan uint16) error { return f.del(ifindex, vlan) }
 func (f *fakeBook) DeleteVanished(name string, vlan uint16) (bool, error) {
@@ -163,5 +169,46 @@ func TestHeadendL2CreateHoldsVRFLock(t *testing.T) {
 	}
 	if !vrfMu.TryLock() {
 		t.Fatal("the lock is still held after the create")
+	}
+}
+
+// The setup check of a request's circuits runs once, for all the circuits
+// it created and none it refused, after the VRF lock is released: it reads
+// the host's links, which grow with the pods' veths on a CNI node.
+func TestHeadendL2CreateChecksSetupsOncePerRequest(t *testing.T) {
+	s := NewHeadendL2Server(nil)
+	vrfMu := &sync.Mutex{}
+	s.SetClosedVRFCheck(func(uint32) (string, bool, error) { return "", false, nil }, vrfMu)
+	var checked [][]vinbero.L2Circuit
+	s.SetCircuits(&fakeBook{check: func(c []vinbero.L2Circuit) {
+		if !vrfMu.TryLock() {
+			t.Error("the setup check runs under the VRF mutation lock")
+		} else {
+			vrfMu.Unlock()
+		}
+		checked = append(checked, c)
+	}})
+	s.lookupLink = lookupLo
+	circuit := func(name string, vlan uint32) *v1.HeadendL2 {
+		return &v1.HeadendL2{InterfaceName: name, VlanId: vlan, SrcAddr: "fc00::1", Segments: []string{"fc00::2"}, BdId: 100}
+	}
+	resp, err := s.HeadendL2Create(context.Background(), connect.NewRequest(&v1.HeadendL2CreateRequest{
+		HeadendL2S: []*v1.HeadendL2{circuit("lo", 100), circuit("vbtypo0test", 100), circuit("lo", 200)},
+	}))
+	if err != nil || len(resp.Msg.Created) != 2 {
+		t.Fatalf("HeadendL2Create: %v, %+v", err, resp.Msg)
+	}
+	if len(checked) != 1 || len(checked[0]) != 2 || checked[0][0].VLAN != 100 || checked[0][1].VLAN != 200 {
+		t.Fatalf("setup checks %+v, want one of the circuits on VLAN 100 and 200", checked)
+	}
+
+	checked = nil
+	if _, err := s.HeadendL2Create(context.Background(), connect.NewRequest(&v1.HeadendL2CreateRequest{
+		HeadendL2S: []*v1.HeadendL2{circuit("vbtypo0test", 100)},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if len(checked) != 0 {
+		t.Fatalf("a request that created nothing ran setup checks %+v", checked)
 	}
 }

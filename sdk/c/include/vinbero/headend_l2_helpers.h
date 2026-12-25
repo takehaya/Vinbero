@@ -131,6 +131,17 @@ static __always_inline int vinbero_l2_lookup_esi(__u32 ifindex, __u16 vlan_id,
  * still have its inner Ethernet header at ctx->data — i.e. call this
  * BEFORE bpf_xdp_adjust_head or any other header manipulation.
  *
+ * The answer is per peer, not per MAC: every MAC behind the peer gets
+ * the peer's ESI. For a peer made with `bd-peer create --esi` that ESI
+ * declares that all of the peer's ports in the BD are on that segment,
+ * and the built-in BUM path skips such a peer for a source AC on the
+ * segment by the same rule. The unicast peer BGP makes for a PE from
+ * RT2 carries the lowest non-zero ESI among that PE's RT2s in the BD
+ * (docs/design/en/srv6_bgp.md), so it can carry a segment's ESI while
+ * some of its MACs are single-homed. The dispatcher reaches a
+ * headend_l2 plugin only for a peer whose mode is the plugin's slot,
+ * which BGP never sets, so there it sees the operator's ESI.
+ *
  * Note: BD-peer ESI is only available after BD forwarding has chosen a
  * remote peer; the dispatcher already gives the plugin a chance to
  * observe this state via tctx->headend, but the peer_index that maps

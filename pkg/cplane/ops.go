@@ -69,6 +69,11 @@ type PluginOps struct {
 	// inputCleanupStrict: the owed cleanup removes every headend, not only
 	// outputs without a source.
 	inputCleanupStrict bool
+	// inputCleanedStrictly: a strict cleanup removed every output of the
+	// owner since the last replay began. Nothing writes one while the input
+	// is not ready, so a further input failure before the next replay owes
+	// no cleanup (failInputAs). Guarded by mu.
+	inputCleanedStrictly bool
 	// handoffUnclean, handoffDecided, handoffKept coordinate the handoff
 	// decision with late reports from a replaced generation. Guarded by mu.
 	handoffUnclean bool
@@ -513,22 +518,39 @@ const (
 
 // A transaction's memory is capped as well as its entry count. The byte
 // limit is generous next to any real desired set and small next to what an
-// unbounded one costs a daemon that must not be restarted to recover. It
-// grows with the entry limit, so a declaration the quota admits is not
-// refused for its size: 512 wire bytes per entry holds a headend with ten
-// full-length segments (about 506 bytes), against about 80 for a typical
-// headend or advertised route. At the entry ceiling that is 64 MiB.
+// unbounded one costs a daemon that must not be restarted to recover. A
+// chunk is charged what decoding it allocates (chunkCost), not its wire
+// bytes, which bound nothing: an empty entry is two bytes on the wire and
+// over a hundred decoded.
+//
+// The limit was once on the wire bytes alone: 512 per entry the entry
+// limit allows, never below 16 MiB. An entry the host takes, in the form
+// a protobuf encoder writes, costs at most twice its wire bytes and 6144
+// more, in a chunk of its own as well (a headend with ten full-length
+// segments about 1.2 KiB for 514 wire bytes; a route with 32 large
+// communities and 16 sub-sub-TLVs of one byte, among the costliest per
+// wire byte, about 4.6 KiB for 269), so the limit on the cost is twice
+// that wire limit and 6144 per entry: nothing the wire limit took is
+// refused for its size. Only forms no encoder writes (unknown fields, a
+// field given more than once, packed values split over records) and a
+// group without headends naming small numbers as sources, where the host
+// hands out only large ones, cost more. At the
+// default quotas the limit is 56 MiB, 80 MiB for a composition; at the
+// entry ceiling 896 MiB.
 const (
-	minTransactionBytes   = 16 << 20
-	transactionEntryBytes = 512
+	minTransactionWireBytes   = 16 << 20
+	transactionWireEntryBytes = 512
+	transactionEntryBytes     = 6144
 )
 
-// byteLimit is how many wire bytes a transaction of kind may carry.
+// byteLimit is how many bytes a transaction of kind may hold, as
+// chunkCost charges them.
 func (p *PluginOps) byteLimit(kind v1.PluginApplyKind) int {
 	if p.maxBytes > 0 {
 		return p.maxBytes
 	}
-	return max(minTransactionBytes, p.entryLimit(kind)*transactionEntryBytes)
+	entries := p.entryLimit(kind)
+	return 2*max(minTransactionWireBytes, entries*transactionWireEntryBytes) + entries*transactionEntryBytes
 }
 
 // entryLimit is how many entries a transaction of kind may carry.
@@ -586,6 +608,13 @@ func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 }
 
 func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
+	// The transaction and the cost of the chunk are checked before it is
+	// decoded: decoding is what allocates, and a chunk is refused for
+	// what it would cost, not after the host has paid for it.
+	size, err := p.chunkFits(generation, chunk)
+	if err != nil {
+		return err
+	}
 	var msg v1.PluginApplyChunk
 	if err := proto.Unmarshal(chunk, &msg); err != nil {
 		return fmt.Errorf("apply put: decode chunk: %w", err)
@@ -606,7 +635,6 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 		return fmt.Errorf("apply put: transaction %d would hold %d entries, limit %d",
 			generation, len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared, limit)
 	}
-	size := chunkSize(&msg)
 	if limit := p.byteLimit(txn.kind); txn.bytes+size > limit {
 		return fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d",
 			generation, txn.bytes+size, limit)
@@ -658,6 +686,30 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	txn.routes = append(txn.routes, routes...)
 	txn.sids = append(txn.sids, sids...)
 	return nil
+}
+
+// chunkFits measures a chunk for an open transaction without decoding it,
+// and refuses one the transaction cannot take.
+func (p *PluginOps) chunkFits(generation uint64, chunk []byte) (int, error) {
+	p.mu.Lock()
+	txn, ok := p.open[generation]
+	var kind v1.PluginApplyKind
+	held := 0
+	if ok {
+		kind, held = txn.kind, txn.bytes
+	}
+	p.mu.Unlock()
+	if !ok {
+		return 0, fmt.Errorf("apply put: no open transaction %d", generation)
+	}
+	size, err := chunkCost(chunk)
+	if err != nil {
+		return 0, fmt.Errorf("apply put: %w", err)
+	}
+	if limit := p.byteLimit(kind); held+size > limit {
+		return 0, fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d", generation, held+size, limit)
+	}
+	return size, nil
 }
 
 // Publish applies whatever the plugin declared before it was registered,
@@ -742,10 +794,14 @@ func (p *PluginOps) RetryPending() {
 		return
 	}
 	if p.strictInputs && !p.inputReady {
-		fault := p.inputFault
+		owed := p.inputCleanupPending
 		p.mu.Unlock()
-		if fault != "" {
-			_ = p.cleanupInput()
+		// Only a cleanup owed or failed runs again. One that succeeded
+		// removed what the failure left, and nothing is written while the
+		// input is not ready: running it again before every batch would
+		// read both headend maps under the apply lock all plugins share.
+		if owed {
+			p.retryInputCleanup()
 		}
 		// A plugin whose routes come from ADVERTISE alone re-derives
 		// them during a replay too (bindingEditWaitsLocked).
@@ -1414,15 +1470,6 @@ func kindName(kind v1.PluginApplyKind) string {
 	}
 }
 
-// chunkSize is what one chunk costs the host to keep.
-//
-// The wire size is the right measure: it is what the guest actually sent,
-// it covers every field including the repeated and string ones a count
-// ignores, and it does not depend on how the decoded form is laid out.
-func chunkSize(msg *v1.PluginApplyChunk) int {
-	return proto.Size(msg)
-}
-
 // isStale reports whether a newer declaration of this kind has already been
 // applied. It only reads: the high-water mark is advanced by markApplied,
 // after the reconcile succeeds.
@@ -1572,6 +1619,7 @@ func (p *PluginOps) BeginInstance() {
 		p.inputReady = false
 		p.inputReplaying = true
 		p.inputFault = ""
+		p.inputCleanedStrictly = false
 		p.startGroupEpochLocked()
 	}
 }

@@ -210,8 +210,8 @@ func (s *Session) deleteLocalPathLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKe
 
 // pathID is how gobgp tells local paths apart: the family and the route key
 // of the NLRI, which for every family the session advertises is the NLRI's
-// String. A tracking key can be finer than it: a MUP Type 1 ST route is
-// tracked by its TEID too, and gobgp keys it by RD and prefix only.
+// String. A tracking key can differ from it, so two keys can name one path,
+// and an advertisement under one of them can replace the other's.
 type pathID struct {
 	family gobgppkt.Family
 	nlri   string

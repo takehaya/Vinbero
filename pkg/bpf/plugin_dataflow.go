@@ -221,6 +221,9 @@ type pluginFlow struct {
 	mapChecked uint64
 	mapNoKptr  uint64
 	kptrTypes  map[btf.Type]bool
+	// kfuncs holds the prototype of each kfunc of coll by name
+	// (kfuncPrototype).
+	kfuncs map[string]*btf.FuncProto
 }
 
 // analyzePluginFlow runs the analysis to its fixed point. An error means that
@@ -1170,7 +1173,7 @@ func (f *pluginFlow) enterCallbacks(in *asm.Instruction, fn int, st *flowState) 
 	}
 	args := argsAll
 	if in.IsKfuncCall() {
-		args = kfuncArgs(in.Reference(), f.coll) // only these reach the kfunc
+		args = kfuncArgs(f.kfuncPrototype(in.Reference())) // only these reach the kfunc
 	}
 	for r := asm.R1; r <= asm.R5; r++ {
 		if st.regs[r].code == 0 || !args.has(r) {
@@ -1562,7 +1565,7 @@ func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 			f.applyWrites(target, fn, st)
 		}
 	} else {
-		written, _ := writtenArgs(*in, f.coll)
+		written, _ := f.writtenArgs(*in)
 		if r1 := st.regs[asm.R1]; !r1.unknown() && onlyQueries(*in, f.coll, f.mapNames(r1)) {
 			written = argsNone // a Bloom filter peek reads its value
 		}
@@ -1572,16 +1575,16 @@ func (f *pluginFlow) stepCall(i, fn int, st *flowState) {
 			}
 		}
 		f.applyCallbackWrites(in, fn, st)
-		ret = callReturn(in, f.coll, st)
+		ret = f.callReturn(in, st)
 	}
 	f.define(i, st, ret)
 	clear(st.regs[asm.R1:asm.R6])
 }
 
 // callReturn returns the origin of the return value of a helper or a kfunc.
-func callReturn(in *asm.Instruction, coll *ebpf.CollectionSpec, st *flowState) origin {
+func (f *pluginFlow) callReturn(in *asm.Instruction, st *flowState) origin {
 	if in.IsKfuncCall() {
-		if kfuncReturnsNumber(in.Reference(), coll) {
+		if kfuncReturnsNumber(f.kfuncPrototype(in.Reference())) {
 			return scalarValue
 		}
 		return unknownValue

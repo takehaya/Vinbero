@@ -68,6 +68,11 @@ type ManagedMupRoute struct {
 	SegmentID4   uint32   `json:"segment_id4,omitempty"`
 	SRv6SID      string   `json:"srv6_sid,omitempty"`
 	NextHop      string   `json:"next_hop,omitempty"`
+	// RouteTargetsFrom says where the route's route targets come from:
+	// "request" (RouteTargets holds them) or "binding" (they follow the VRF
+	// binding of the RD, and RouteTargets is empty). Empty in a record of an
+	// earlier version, which saved either kind in RouteTargets.
+	RouteTargetsFrom string `json:"route_targets_from,omitempty"`
 }
 
 func (r *ManagedMupRoute) UnmarshalJSON(data []byte) error {

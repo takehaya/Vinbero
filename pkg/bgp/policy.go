@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 var (
@@ -19,6 +21,10 @@ var (
 	ErrPolicyNotFound           = errors.New("bgp: policy not found")
 	ErrPolicyInUse              = errors.New("bgp: policy is referenced by an assignment")
 	ErrPolicyAssignmentNotFound = errors.New("bgp: policy assignment not found")
+	// ErrPolicySoftResetFailed wraps the error of the soft reset that follows
+	// a policy assignment change. The change itself is in effect: callers
+	// record it and report the reset error.
+	ErrPolicySoftResetFailed = errors.New("bgp: policy assignment changed, but its soft reset failed")
 )
 
 const (
@@ -292,6 +298,10 @@ type PolicyController interface {
 	PutPolicy(ctx context.Context, policy RoutePolicy) error
 	DeletePolicy(ctx context.Context, name string) error
 	ListPolicies(ctx context.Context) ([]RoutePolicy, error)
+	// SetPolicyAssignment and DeletePolicyAssignment return an error that
+	// wraps ErrPolicySoftResetFailed when the change took effect and only the
+	// soft reset asked for after it failed; any other error means nothing
+	// changed.
 	SetPolicyAssignment(ctx context.Context, assignment PolicyAssignment, softReset bool) error
 	DeletePolicyAssignment(ctx context.Context, target string, dir PolicyDirection, softReset bool) error
 	ListPolicyAssignments(ctx context.Context) ([]PolicyAssignment, error)
@@ -962,7 +972,13 @@ func validateExtCommunityValue(s string) error {
 	}
 	switch strings.ToLower(prefix) {
 	case "rt", "soo":
-		return validateExtCommunityAdminLocal(s, val)
+		if strings.Count(val, ":") > 1 {
+			return validateExtCommunityIPv6AdminLocal(s, val)
+		}
+		if _, err := vpnid.Parse(val); err != nil {
+			return fmt.Errorf("invalid ext_community %q: %w", s, err)
+		}
+		return nil
 	case "encap":
 		if _, ok := validEncapTunnels[val]; !ok {
 			return fmt.Errorf("invalid encap ext_community %q", s)
@@ -975,42 +991,22 @@ func validateExtCommunityValue(s string) error {
 	}
 }
 
-func validateExtCommunityAdminLocal(full, val string) error {
+// validateExtCommunityIPv6AdminLocal checks an rt: or soo: value whose
+// administrator is an IPv6 address (RFC 5701), which vpnid does not take.
+func validateExtCommunityIPv6AdminLocal(full, val string) error {
 	idx := strings.LastIndexByte(val, ':')
-	if idx <= 0 || idx == len(val)-1 {
-		return fmt.Errorf("invalid ext_community %q: want <admin>:<local>", full)
-	}
 	admin, local := val[:idx], val[idx+1:]
-	if addr, err := netip.ParseAddr(admin); err == nil && addr.Zone() == "" && !addr.Is4In6() {
-		if addr.Is6() {
-			canon := addr.String()
-			if !isHexASCII(admin[0]) || !isHexASCII(admin[len(admin)-1]) ||
-				!isHexASCII(canon[0]) || !isHexASCII(canon[len(canon)-1]) {
-				return fmt.Errorf("invalid ext_community %q: IPv6 address must start and end with a hex digit", full)
-			}
-		}
-		if _, err := strconv.ParseUint(local, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: local admin must fit uint16", full)
-		}
-		return nil
+	addr, err := netip.ParseAddr(admin)
+	if err != nil || !addr.Is6() || addr.Zone() != "" || addr.Is4In6() || local == "" {
+		return fmt.Errorf("invalid ext_community %q: want <AS>:<local>, <IPv4>:<local> or <IPv6>:<local>", full)
 	}
-	if hi, lo, dotted := strings.Cut(admin, "."); dotted {
-		if _, err := strconv.ParseUint(hi, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: 4-octet ASN high half out of uint16 range", full)
-		}
-		if _, err := strconv.ParseUint(lo, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: 4-octet ASN low half out of uint16 range", full)
-		}
-		if _, err := strconv.ParseUint(local, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: local admin for 4-octet ASN must fit uint16", full)
-		}
-		return nil
+	canon := addr.String()
+	if !isHexASCII(admin[0]) || !isHexASCII(admin[len(admin)-1]) ||
+		!isHexASCII(canon[0]) || !isHexASCII(canon[len(canon)-1]) {
+		return fmt.Errorf("invalid ext_community %q: IPv6 address must start and end with a hex digit", full)
 	}
-	if _, err := strconv.ParseUint(admin, 10, 16); err != nil {
-		return fmt.Errorf("invalid ext_community %q: 2-octet ASN out of uint16 range (use dotted high.low:local for 4-octet ASNs)", full)
-	}
-	if _, err := strconv.ParseUint(local, 10, 32); err != nil {
-		return fmt.Errorf("invalid ext_community %q: local admin must fit uint32", full)
+	if _, err := strconv.ParseUint(local, 10, 16); err != nil {
+		return fmt.Errorf("invalid ext_community %q: local admin must fit uint16", full)
 	}
 	return nil
 }
@@ -1044,6 +1040,122 @@ func validateExtCommunityRegexp(s string) error {
 	default:
 		return fmt.Errorf("invalid ext_community subtype in %q (want rt|soo|encap|lb)", s)
 	}
+}
+
+var (
+	reDecimalNumber          = regexp.MustCompile(`^[0-9]+$`)
+	reExtCommunityExactShape = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*:[0-9]+$`)
+)
+
+// ExactExtCommunityValue reports whether an rt: or soo: ext_community pattern
+// names one value written as vinbero prints route targets (65000:100,
+// 70000:100, 1.4464:100, 0.65000:100, 192.0.2.1:100), and returns its
+// subtype as written and the parsed value. A leading zero makes it no such
+// pattern: ^065000:1$ never matched, and must not start to.
+//
+// GoBGP reads a defined set entry or a removal value as a regular expression
+// of the text it prints, which spells a 4-octet AS in the dotted form
+// (1.4464:100) and has no 70000:100. The GoBGP adapter therefore sends such a
+// value as the anchored, escaped text of that one value; anything else (a
+// regular expression, an IPv6 address, an lb: or encap: value) goes to GoBGP
+// as written.
+func ExactExtCommunityValue(s string) (subtype string, id vpnid.ID, ok bool) {
+	return parseExtCommunityID(s, true)
+}
+
+// ExtCommunityActionValue is ExactExtCommunityValue for an add or replace
+// value, which names a value rather than matching text: leading zeros are
+// dropped, as in other route targets written outside a binding.
+func ExtCommunityActionValue(s string) (subtype string, id vpnid.ID, ok bool) {
+	return parseExtCommunityID(s, false)
+}
+
+func parseExtCommunityID(s string, strict bool) (string, vpnid.ID, bool) {
+	sub, val, found := strings.Cut(s, ":")
+	if !found {
+		return "", vpnid.ID{}, false
+	}
+	switch strings.ToLower(sub) {
+	case "rt", "soo":
+	default:
+		return "", vpnid.ID{}, false
+	}
+	if !reExtCommunityExactShape.MatchString(val) || (strict && vpnid.ValidateRouteTarget(val) != nil) {
+		return "", vpnid.ID{}, false
+	}
+	id, err := vpnid.Parse(val)
+	if err != nil {
+		return "", vpnid.ID{}, false
+	}
+	return sub, id, true
+}
+
+// checkExtCommunityPatternMatchable refuses an rt: or soo: pattern that can
+// match no route target, so that a set or a removal written with it does not
+// silently do nothing. It looks only at patterns of digits and one colon,
+// which GoBGP reads as the literal text ^pattern$: one that is no valid route
+// target (rt:70000:70000, rt:065000:1) matches no text GoBGP prints. A bare
+// number is the 32-bit form GoBGP splits into a 2-octet AS and a value (70000
+// is 1:4464); one that does not fit 32 bits matches nothing. Any other
+// pattern, also one with a dot, goes to GoBGP as written.
+func checkExtCommunityPatternMatchable(s string) error {
+	sub, val, found := strings.Cut(s, ":")
+	if !found {
+		return nil
+	}
+	switch strings.ToLower(sub) {
+	case "rt", "soo":
+	default:
+		return nil
+	}
+	if reDecimalNumber.MatchString(val) {
+		// GoBGP parses it with strconv.ParseUint, leading zeros and all.
+		if _, err := strconv.ParseUint(val, 10, 32); err != nil {
+			return fmt.Errorf("ext_community %q matches no route: %s does not fit 32 bits (want %s:<admin>:<value>)", s, val, sub)
+		}
+		return nil
+	}
+	if !reCommunityExact.MatchString(val) {
+		return nil
+	}
+	if err := vpnid.ValidateRouteTarget(val); err != nil {
+		return fmt.Errorf("ext_community %q matches no route: %w", s, err)
+	}
+	return nil
+}
+
+// CheckMatchable refuses an ext_community entry that can match no route
+// (see checkExtCommunityPatternMatchable). Normalize accepts such an entry,
+// so that one written before vinbero refused it still loads: the API refuses
+// what an operator writes, and the daemon warns at start about the config
+// file and the saved state.
+func (d DefinedSet) CheckMatchable() error {
+	if d.Type != DefinedSetExtCommunity {
+		return nil
+	}
+	for i, e := range d.List {
+		if err := checkExtCommunityPatternMatchable(e); err != nil {
+			return fmt.Errorf("%s defined set %q[%d]: %w", d.Type, d.Name, i, err)
+		}
+	}
+	return nil
+}
+
+// CheckMatchable refuses an ext_community removal value that can match no
+// route, like DefinedSet.CheckMatchable.
+func (p RoutePolicy) CheckMatchable() error {
+	for _, st := range p.Statements {
+		act := st.Actions.ExtCommunity
+		if act == nil || act.Op != CommunityModRemove {
+			continue
+		}
+		for i, v := range act.Values {
+			if err := checkExtCommunityPatternMatchable(v); err != nil {
+				return fmt.Errorf("policy %q statement %q: ext_community[%d]: %w", p.Name, st.Name, i, err)
+			}
+		}
+	}
+	return nil
 }
 
 func validateLargeCommunityValue(s string) error {

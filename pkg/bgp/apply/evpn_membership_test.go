@@ -487,26 +487,32 @@ func TestEVPNMembershipRefusedRT4ReplayedAfterFailedAttachRead(t *testing.T) {
 	}
 }
 
-// SyncESAttachment follows esi_map like ReelectDF but elects nothing, so a DF
-// the operator set is left as it is.
+// A write of the operator that failed, with no election while it was in
+// flight, follows esi_map like ReelectDF but elects nothing, so a DF the
+// operator set is left as it is.
 //
 // Nor does it ask for a replay, which would elect, unless the segment is newly
 // attached: an RT4 of another segment refused at the table limit does not
 // make a failed write of an attached segment replay the routes.
-func TestEVPNMembershipSyncAttachmentDoesNotElect(t *testing.T) {
+func TestEVPNMembershipFailedWriteDoesNotElect(t *testing.T) {
 	a, f := evpnApplier(t)
+	failedWrite := func() {
+		if err := a.WriteOperatorES(testESI, func() error { return errors.New("save failed") }); err == nil {
+			t.Fatal("the failed write's error is lost")
+		}
+	}
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2::")})
 	seedLocalEsi(f, testESI, "fd00:3::")
 	f.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:9::").As16()
-	a.SyncESAttachment(testESI)
+	failedWrite()
 	if len(f.esPeers) != 1 || dfAddr(f, testESI) != "fd00:9::" {
-		t.Fatalf("SyncESAttachment: esi_peer_map %v, DF %s (want the operator's fd00:9::)", f.esPeers, dfAddr(f, testESI))
+		t.Fatalf("failed write: esi_peer_map %v, DF %s (want the operator's fd00:9::)", f.esPeers, dfAddr(f, testESI))
 	}
 	fillForeignSegments(a)
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(foreignESI(maxTrackedESIs), "fd00:7::1")})
 	asks := replayAsks(a)
-	a.SyncESAttachment(testESI)
+	failedWrite()
 	if *asks != 0 || dfAddr(f, testESI) != "fd00:9::" {
-		t.Fatalf("SyncESAttachment of an attached segment asked for %d replays, DF %s", *asks, dfAddr(f, testESI))
+		t.Fatalf("failed write of an attached segment asked for %d replays, DF %s", *asks, dfAddr(f, testESI))
 	}
 }

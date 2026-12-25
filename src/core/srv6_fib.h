@@ -10,6 +10,7 @@
 #include "core/xdp_prog.h"
 #include "core/xdp_stats.h"
 #include "core/xdp_redirect.h"
+#include "core/ip_hop.h"
 
 // FIB lookup result codes
 #define FIB_RESULT_REDIRECT  0   // Success, redirect to ifindex
@@ -142,7 +143,15 @@ static __always_inline __u32 srv6_fib_dev_flags(__u32 ifindex, __u8 family, cons
 
 // Fill zeroed params for the IPv6 FIB lookup the data plane makes and return
 // the flags to run it with. Family, the device the lookup runs on, source and
-// destination are set; flowinfo and L4 stay 0. vrf_id is the ingress VRF of
+// destination are set; L4 stays 0, and so does flowinfo, which a caller that
+// forwards a packet sets to the packet's flow label (ipv6_flow_label) so the
+// kernel's multipath hash spreads the flows of one address pair: the transit
+// lookups (srv6_fib_lookup_v6_core, the uSID shift), the encapsulations'
+// outer lookups (srv6_fib_lookup_encap) and the decapsulated packet's lookup.
+// IRB's VRF lookup (irb_fib_lookup_v6), which picks a bridge domain's SVI and
+// host, still passes 0.
+// A BUM copy's lookup and the control plane's uplink probe keep it 0, so they
+// keep agreeing (srv6_fib_lookup_outer). vrf_id is the ingress VRF of
 // the packet whose outer header is looked up, 0 for every lookup that is not
 // an encapsulation's outer header.
 //
@@ -157,7 +166,9 @@ static __always_inline __u32 srv6_fib_dev_flags(__u32 ifindex, __u8 family, cons
 // kernel without BPF_FIB_LOOKUP_TBID (fib_lookup_tbid 0) a tenant packet takes
 // the ingress-device lookup too, and the VRF tables are left open.
 //
-// Every IPv6 lookup goes through here: the XDP path (srv6_fib_lookup_v6_core,
+// Every IPv6 lookup of a next hop goes through here (the headend's check of
+// an expiring packet, headend_expired, makes the kernel's own lookup
+// instead): the XDP path (srv6_fib_lookup_v6_core,
 // which takes its flags from srv6_fib_dev_flags, and srv6_fib_lookup_outer),
 // the BUM copies of both paths and the control plane's uplink probe
 // (bum_uplink_probe), so a change to the inputs reaches each of them. A BUM
@@ -239,7 +250,7 @@ static __always_inline int srv6_fib_lookup_v6_core(
     void *dst,
     __u32 ifindex)
 {
-    struct bpf_fib_lookup fib_params = {};
+    struct bpf_fib_lookup fib_params = { .flowinfo = ipv6_flow_label(ip6h) };
     srv6_fib_v6_params_set(&fib_params, &ip6h->saddr, dst, srv6_fib_dev(ifindex), 0);
     int ret = bpf_fib_lookup(ctx, &fib_params, sizeof(fib_params),
                              srv6_fib_dev_flags(ifindex, AF_INET6, fib_params.ipv6_dst));
@@ -258,9 +269,26 @@ static __always_inline int srv6_fib_lookup_and_update(
 }
 
 // The lookup for an encapsulation's new outer header (ip6h->daddr) on
-// ifindex, the device the packet came in on (the source AC for a BUM copy).
-// vrf_id is the packet's ingress VRF: see srv6_fib_v6_params_set. ctx is an
-// xdp_md or an __sk_buff.
+// ifindex, the device the packet came in on (the source AC for a BUM copy),
+// with flowinfo for the multipath hash. vrf_id is the packet's ingress VRF:
+// see srv6_fib_v6_params_set. ctx is an xdp_md or an __sk_buff.
+static __always_inline int srv6_fib_lookup_outer_flow(
+    void *ctx,
+    struct ipv6hdr *ip6h,
+    struct ethhdr *eth,
+    __u32 *out_ifindex,
+    __u32 ifindex,
+    __u32 vrf_id,
+    __be32 flowinfo)
+{
+    struct bpf_fib_lookup fib_params = { .flowinfo = flowinfo };
+    int ret = srv6_fib_lookup_v6_params(ctx, &fib_params, &ip6h->saddr, &ip6h->daddr, ifindex, vrf_id);
+    return srv6_fib_v6_result(ret, &fib_params, eth, out_ifindex);
+}
+
+// srv6_fib_lookup_outer_flow with flowinfo 0, for a BUM copy: the control
+// plane's uplink probe (bum_uplink_probe) makes the same lookup without a
+// flow label and must pick the same uplink.
 static __always_inline int srv6_fib_lookup_outer(
     void *ctx,
     struct ipv6hdr *ip6h,
@@ -269,14 +297,13 @@ static __always_inline int srv6_fib_lookup_outer(
     __u32 ifindex,
     __u32 vrf_id)
 {
-    struct bpf_fib_lookup fib_params = {};
-    int ret = srv6_fib_lookup_v6_params(ctx, &fib_params, &ip6h->saddr, &ip6h->daddr, ifindex, vrf_id);
-    return srv6_fib_v6_result(ret, &fib_params, eth, out_ifindex);
+    return srv6_fib_lookup_outer_flow(ctx, ip6h, eth, out_ifindex, ifindex, vrf_id, 0);
 }
 
-// The lookup for a headend's new outer header on the ingress device. vrf_id
-// is the packet's ingress VRF (tailcall_ctx.vrf_id, passed down by the
-// caller).
+// The lookup for a headend's new outer header on the ingress device, with
+// the outer header's flow label (the inner flow's hash, or the packet's own
+// label for an insertion). vrf_id is the packet's ingress VRF
+// (tailcall_ctx.vrf_id, passed down by the caller).
 static __always_inline int srv6_fib_lookup_encap(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -284,7 +311,8 @@ static __always_inline int srv6_fib_lookup_encap(
     __u32 *out_ifindex,
     __u32 vrf_id)
 {
-    return srv6_fib_lookup_outer(ctx, ip6h, eth, out_ifindex, ctx->ingress_ifindex, vrf_id);
+    return srv6_fib_lookup_outer_flow(ctx, ip6h, eth, out_ifindex, ctx->ingress_ifindex, vrf_id,
+                                      ipv6_flow_label(ip6h));
 }
 
 // Convert FIB lookup result to XDP action (redirect/drop/pass)

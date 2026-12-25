@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -108,6 +109,70 @@ func TestXDPProgSRPolicyCompose(t *testing.T) {
 			return
 		}
 	})
+
+	// The program composes in place, moving the service SIDs up past the
+	// transport: with a shift smaller than the service list (1 under 3),
+	// a copy in the wrong order would repeat S1.
+	for _, tc := range []struct {
+		name    string
+		mode    vinberov1.Srv6HeadendBehavior
+		v6      bool
+		tlen    int
+		service int
+	}{
+		{"H.Encaps v4, 1 transport under 3 services", vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS, false, 1, 3},
+		{"H.Encaps.Red v6, 1 transport under 3 services", vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED, true, 1, 3},
+		{"H.Encaps v6, 7 transport under 3 services", vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS, true, 7, 3},
+		{"H.Encaps.Red v4, 7 transport under 3 services", vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED, false, 7, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newXDPTestHelper(t)
+			const policyID = 11
+			var want [MaxSegments][IPv6AddrLen]uint8
+			tr := make([]netip.Addr, tc.tlen)
+			for i := range tr {
+				tr[i] = netip.AddrFrom16([16]byte{0xfd, 0x00, 0x07, 15: byte(i + 1)})
+				want[i] = tr[i].As16()
+			}
+			entry := &HeadendEntry{Mode: uint8(tc.mode), NumSegments: uint8(tc.service), PolicyId: policyID, SrcAddr: srcAddr}
+			for i := range tc.service {
+				entry.Segments[i] = [16]byte{0xfd, 0x00, 0x05, 15: byte(i + 1)}
+				want[tc.tlen+i] = entry.Segments[i]
+			}
+			n := tc.tlen + tc.service
+			src, dst := net.IP(pktSrc), net.IP(pktDst)
+			var pkt []byte
+			var err error
+			if tc.v6 {
+				src, dst = net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8:1::100")
+				pkt, err = buildSimpleIPv6Packet(src, dst)
+				err = errors.Join(err, h.mapOps.CreateHeadendV6("2001:db8:1::/48", entry, OwnerRPC))
+			} else {
+				pkt, err = buildSimpleIPv4Packet(pktSrc, pktDst)
+				err = errors.Join(err, h.mapOps.CreateHeadendV4("192.0.2.0/24", entry, OwnerRPC))
+			}
+			if err = errors.Join(err, h.mapOps.UpsertSRPolicy(policyID, tr)); err != nil {
+				t.Fatal(err)
+			}
+			ret, out := h.run(pkt)
+			if ret != XDP_PASS {
+				t.Fatalf("expected XDP_PASS, got %d", ret)
+			}
+			if !verifyOuterIPv6Header(t, out, srcAddr, want[0]) {
+				return
+			}
+			inSRH := n
+			if tc.mode == vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED {
+				inSRH = n - 1
+				if !verifyReducedSRHStructure(t, out, inSRH, convertSegmentsToBytes(want, n)[:inSRH]) {
+					return
+				}
+			} else if !verifySRHStructure(t, out, n, convertSegmentsToBytes(want, n)) {
+				return
+			}
+			verifyInnerPacket(t, out, inSRH, src, dst, !tc.v6)
+		})
+	}
 
 	t.Run("GetSRPolicy round-trips", func(t *testing.T) {
 		h := newXDPTestHelper(t)

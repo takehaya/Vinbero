@@ -77,6 +77,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 		logger = zap.NewNop()
 	}
 	h := &host{ops: cfg.Ops, grants: cfg.Grants, logger: logger.With(zap.String("plugin", cfg.Name)), limit: limit}
+	h.applyLog.Allow = h.logAllowed
 	i := &Instance{host: h, limit: limit, timeout: timeout}
 	err = i.call(ctx, func() error {
 		grants, grantsErr := h.Grants()
@@ -91,7 +92,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			}
 			var client mupcontroller.CompositionClient
 			if descriptor.Write {
-				client = &cplane.Client{Host: h}
+				client = h.client()
 			}
 			i.controller, err = mupcontroller.New(input, grants, client, h.log)
 		case EVPNIMET:
@@ -99,11 +100,11 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			if decodeErr != nil {
 				return decodeErr
 			}
-			i.controller, err = evpncontroller.New(input, &cplane.Client{Host: h}, h.log)
+			i.controller, err = evpncontroller.New(input, h.client(), h.log)
 		case CustomBehavior:
-			i.controller, err = customcontroller.NewFromConfigure(cfg.ConfigBlob, inputFeatures, grants, &cplane.Client{Host: h}, h.log)
+			i.controller, err = customcontroller.NewFromConfigure(cfg.ConfigBlob, inputFeatures, grants, h.client(), h.log)
 		case CustomCDplaneBehavior:
-			i.controller, err = cdplanecontroller.New(cfg.ConfigBlob, grants, &cplane.Client{Host: h}, h.log)
+			i.controller, err = cdplanecontroller.New(cfg.ConfigBlob, grants, h.client(), h.log)
 		case BGPObserver:
 			i.controller, err = bgpobserver.New(wasm.InputFeatureBGPPath, h.log)
 		default:
@@ -111,11 +112,16 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			if !ok {
 				return fmt.Errorf("native: no constructor for %q", cfg.Implementation)
 			}
-			i.controller, err = ext.build(cfg.ConfigBlob, grants, &cplane.Client{Host: h}, h.log)
+			i.controller, err = ext.build(cfg.ConfigBlob, grants, h.client(), h.log)
 		}
 		return err
 	})
 	if err != nil {
+		if i.closed || ctx.Err() != nil {
+			// The controller panicked or overran its deadline, or the caller
+			// gave up: none of these is a config the controller refused.
+			return nil, fmt.Errorf("native configure: %w", err)
+		}
 		return nil, fmt.Errorf("%w: native configure: %w", wasm.ErrAdmission, err)
 	}
 	return i, nil

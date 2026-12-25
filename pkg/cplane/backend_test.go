@@ -159,13 +159,17 @@ func TestNativeFailedReplacementAndRestart(t *testing.T) {
 		t.Fatal("idle")
 	}
 	old := m.plugins[reg.Name]
-	before := *f.v4["10.0.0.1/32"]
+	first, ok := f.getV4("10.0.0.1/32")
+	if !ok {
+		t.Fatal("no headend entry after the registration")
+	}
+	before := *first
 	bad := reg
 	bad.Config = []byte(`{"context":"missing"}`)
 	if err = m.Register(ctx, bad); err == nil {
 		t.Fatal("invalid replacement accepted")
 	}
-	if m.plugins[reg.Name] != old || f.v4["10.0.0.1/32"] == nil || *f.v4["10.0.0.1/32"] != before {
+	if kept, ok := f.getV4("10.0.0.1/32"); m.plugins[reg.Name] != old || !ok || *kept != before {
 		t.Fatal("failed replacement disturbed running state")
 	}
 	// Simulate the worker observing a closed instance, exercising the shared restart factory.
@@ -179,7 +183,7 @@ func TestNativeFailedReplacementAndRestart(t *testing.T) {
 	for time.Now().Before(deadline) {
 		if m.WaitIdle(reg.Name, 100*time.Millisecond) {
 			st, _ := m.StatsFor(reg.Name)
-			if !st.Dead && st.Snapshots >= 2 && st.AppliedRevision == st.DesiredRevision && f.v4["10.0.0.1/32"] != nil {
+			if _, ok := f.getV4("10.0.0.1/32"); ok && !st.Dead && st.Snapshots >= 2 && st.AppliedRevision == st.DesiredRevision {
 				return
 			}
 		}

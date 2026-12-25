@@ -63,6 +63,15 @@ The write policy delegates ST1 and ST2 processing for the global MUP instance (`
 It bounds ST2 outputs to endpoints in `192.0.2.0/24` and permits all TEIDs with `0/0`.
 The command grants headend keys for downlink trigger prefixes in `10.0.0.0/24` and uplink endpoint gates in `192.0.2.0/24`.
 Choose these scopes deliberately: delegation hands the selected built-in processing to the plugin, including routes the builders cannot turn into an output.
+
+The downlinks go into the global VRF unless the operator configuration names another one in `"downlink_vrf"`.
+The data plane looks a packet up in the VRF of the AC it arrives on, so a downlink encapsulates only the packets of ACs in its VRF.
+The built-in MUP applier puts the downlink of an ST1 in the VRF that imports the route, and the host puts the plugin's uplinks in the MUP instance of `mup_vrf`, but it does not move a downlink.
+For a policy whose `mup_vrf` names a VRF, which the registration must already grant with `--vrf`, set `"downlink_vrf"` to the same name.
+Without it, the downlinks are written into the global VRF and miss the packets of that VRF's ACs, and two registrations whose contexts delegate different VRFs collide on a UE prefix they both receive, so the host refuses the composition of the second.
+`"global"` also names the global VRF, and an empty string is refused.
+The writing build refuses a VRF the registration does not grant, since the host would refuse every downlink in it, and the host refuses the whole composition while the VRF does not exist.
+Naming a VRF needs a host that reports the headend VRF feature; the SDK does not send the composition to one that does not.
 Input policy changes require unregistering and completing cleanup before registering again.
 To return to observation, unregister the writing instance and register with the observation command above.
 
@@ -136,7 +145,7 @@ Adding or upgrading native implementations requires rebuilding the daemon.
 To check both builds from the repository root:
 
 ```sh
-make cplane-route-composition cplane-route-composition-observer
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/native
 ```
 

@@ -1,14 +1,17 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"os"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -158,5 +161,29 @@ func TestLoadLoadsOnlyTheRegisteredProgram(t *testing.T) {
 	}
 	if slotProgram(32) == 0 {
 		t.Fatal("the plugin is not in its slot")
+	}
+}
+
+// A map the ELF names in bytes that are not UTF-8 is listed under a valid
+// name, so PluginList, which lists every plugin in one message, stays
+// encodable.
+func TestPluginListEncodesAMapNameThatIsNotUTF8(t *testing.T) {
+	s, _, _ := endpointSlots(t)
+	spec := &ebpf.CollectionSpec{
+		Programs: map[string]*ebpf.ProgramSpec{"good": xdpReturn(2)},
+		Maps:     map[string]*ebpf.MapSpec{"m\xff": {Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1}},
+	}
+	if err := s.load(&v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 32, Program: "good"}, spec); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := s.PluginList(context.Background(), connect.NewRequest(&v1.PluginListRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proto.Marshal(resp.Msg); err != nil {
+		t.Fatalf("PluginList does not encode: %v", err)
+	}
+	if got := resp.Msg.GetPlugins()[0].GetOwnedMapNames(); len(got) != 1 || got[0] != "m\uFFFD" {
+		t.Fatalf("owned maps %q", got)
 	}
 }

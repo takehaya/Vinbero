@@ -39,6 +39,13 @@ type MupBindingReconciler interface {
 	ReconcileMUPUplinkInstances()
 }
 
+// MupRouteTargetFollower re-advertises the local MUP routes of an RD whose
+// route targets follow the RD's binding, after that binding changed.
+// *MupServer and *BgpRouteServer satisfy it.
+type MupRouteTargetFollower interface {
+	FollowBindingRouteTargets(ctx context.Context, rd string)
+}
+
 // VrfBgpServer is the Connect RPC handler for VrfBgpService, a thin
 // adapter over vrfbgp.Manager. When auto-advertise is on it also drives the
 // L3VPN VrfExporter and the EVPN coordinator so a runtime bind/unbind
@@ -63,13 +70,24 @@ type VrfBgpServer struct {
 	// cplane re-derives what control-plane plugins advertise. A plugin
 	// names a VRF and the host fills in the route distinguisher, the route
 	// targets and the cap from this binding, so an edit here has to reach
-	// the paths that took their values from it. Nil where no plugin
-	// manager was built, which is every daemon without BGP.
+	// the paths that took their values from it. It is called after mu is
+	// released (followBindingEdit). Nil where no plugin manager was
+	// built, which is every daemon without BGP.
 	cplane CplaneManager
 	// vrfRefCheck refuses the deletion of a VRF id that headend state still
 	// names (VrfServer.checkHeadendRefs). nil keeps every VRF object a
 	// refused bind created.
 	vrfRefCheck func(name string, id uint32) error
+	// mupRTs re-advertise the local MUP routes whose route targets come
+	// from a binding when its RD or its MUP export route targets change,
+	// after mu is released (followBindingEdit).
+	mupRTs []MupRouteTargetFollower
+}
+
+// SetMupRouteTargetFollowers installs the servers whose local MUP routes
+// follow the export route targets of their binding. Call before serving.
+func (s *VrfBgpServer) SetMupRouteTargetFollowers(f ...MupRouteTargetFollower) {
+	s.mupRTs = f
 }
 
 // SetVrfRefCheck installs the check a refused bind runs, under the VRF id
@@ -241,9 +259,37 @@ func (s *VrfBgpServer) applyExporterBinding(updated, prev vrfbgp.Binding, existe
 func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
 	s.notifyEVPNBindingCommit(prev, updated, existed)
 	s.notifyMUPBindingCommit(prev, updated, existed)
+}
+
+// followBindingEdit re-advertises the local MUP routes of the RDs mupRDs
+// whose route targets follow their binding, and re-derives what the
+// control-plane plugins advertise, after a binding changed. Callers run it
+// after releasing s.mu: both wait for GoBGP, the plugins also for each
+// plugin's apply lock, and s.mu is the lock every VRF, bridge, CNI and SID
+// port check takes. Each MUP follower and each plugin reads the bindings
+// under its own lock when its turn comes, so a call after the last edit of
+// a batch covers them all, and of two racing edits the later call sees
+// both.
+func (s *VrfBgpServer) followBindingEdit(mupRDs []string) {
+	s.followMUPExportRTs(mupRDs...)
 	if s.cplane != nil {
 		s.cplane.ReconcileAdvertised(context.Background())
 	}
+}
+
+// commitUnderLock runs commit under s.mu and, when it returns no error,
+// which means a binding was committed, runs followBindingEdit with the RDs
+// it returned after the lock is released.
+func (s *VrfBgpServer) commitUnderLock(commit func() ([]string, error)) error {
+	mupRDs, err := func() ([]string, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return commit()
+	}()
+	if err == nil {
+		s.followBindingEdit(mupRDs)
+	}
+	return err
 }
 
 func (s *VrfBgpServer) notifyEVPNBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
@@ -286,7 +332,9 @@ func (s *VrfBgpServer) notifyMUPBindingCommit(prev, updated vrfbgp.Binding, exis
 
 // commitBinding swaps the binding in the manager and re-drives the exporter
 // and EVPN coordinator. Every mutation RPC funnels through here so the
-// manager + exporter + EVPN state stays in lock-step. Caller must hold s.mu.
+// manager + exporter + EVPN state stays in lock-step. Caller must hold s.mu,
+// and after a success owes a followBindingEdit with the RDs it returns once
+// it has released it (commitUnderLock).
 //
 // A binding the config file does not declare is saved to the state file
 // before the manager holds it. A success means the binding is applied and
@@ -308,18 +356,18 @@ func (s *VrfBgpServer) notifyMUPBindingCommit(prev, updated vrfbgp.Binding, exis
 // Normalize runs before the exporter reads ExportRTs and EVPN reads
 // Families: a caller that set only Families (or only the legacy lists)
 // would otherwise hand the exporter a half-populated binding.
-func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
+func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) ([]string, error) {
 	if updated.VRFName == "" {
-		return vrfbgp.ErrEmptyVRFName
+		return nil, vrfbgp.ErrEmptyVRFName
 	}
 	prev, existed := s.mgr.Get(updated.VRFName)
 	if err := updated.CheckLegacyRTs(prev); err != nil {
-		return err
+		return nil, err
 	}
 	updated = updated.Normalize()
 	v, created, err := s.mgr.VRF().EnsureNew(updated.VRFName)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s.mgr.VRF().TrySave()
 	updated.VRFID = v.ID
@@ -331,10 +379,10 @@ func (s *VrfBgpServer) commitBinding(updated vrfbgp.Binding) error {
 		if s.evpn != nil {
 			s.evpn.SyncIRBForL3VRF(updated.VRFName)
 		}
-		return err
+		return nil, err
 	}
 	s.notifyBindingCommit(prev, updated, existed)
-	return nil
+	return mupExportRDsChanged(existed, prev, updated), nil
 }
 
 // dropRefusedVRF deletes the VRF object a refused bind created (R24), the
@@ -462,6 +510,38 @@ func importRTsForFamily(b vrfbgp.Binding, fam bgp.Family) []string {
 	return out
 }
 
+// followMUPExportRTs has the local MUP routes of each RD re-advertised with
+// the route targets its binding gives them now.
+func (s *VrfBgpServer) followMUPExportRTs(rds ...string) {
+	for _, rd := range rds {
+		if rd == "" {
+			continue
+		}
+		for _, f := range s.mupRTs {
+			f.FollowBindingRouteTargets(context.Background(), rd)
+		}
+	}
+}
+
+// mupExportRDsChanged returns the RDs whose binding a mutation may have given
+// other MUP export route targets. A new binding can also make its RD
+// ambiguous (two bindings with one RD give none), and a moved RD leaves its
+// routes and takes over others.
+func mupExportRDsChanged(existed bool, prev, updated vrfbgp.Binding) []string {
+	if !existed {
+		return []string{updated.RD}
+	}
+	if prev.RD != updated.RD {
+		return []string{prev.RD, updated.RD}
+	}
+	for _, fam := range []bgp.Family{bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6} {
+		if !slices.Equal(prev.ExportRTsForFamily(fam), updated.ExportRTsForFamily(fam)) {
+			return []string{updated.RD}
+		}
+	}
+	return nil
+}
+
 // mupUplinkFieldsChanged reports whether a binding mutation can move a T2ST's
 // resolved VRF, so an unrelated edit (max_prefixes, a vpnv4 RT) does not re-run
 // the O(sessions) re-key walk. Only the binding's MUP import RT policy matters:
@@ -505,12 +585,18 @@ func (s *VrfBgpServer) VrfBgpBind(
 		Bound:  make([]*v1.VrfBgpBinding, 0),
 		Errors: make([]*v1.OperationError, 0),
 	}
+	var mupRDs []string
 	for _, b := range req.Msg.Bindings {
-		if bound, opErr := s.bindOne(b); opErr != nil {
+		bound, rds, opErr := s.bindOne(b)
+		if opErr != nil {
 			resp.Errors = append(resp.Errors, opErr)
-		} else {
-			resp.Bound = append(resp.Bound, bound)
+			continue
 		}
+		resp.Bound = append(resp.Bound, bound)
+		mupRDs = append(mupRDs, rds...)
+	}
+	if len(resp.Bound) > 0 {
+		s.followBindingEdit(mupRDs)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -518,22 +604,26 @@ func (s *VrfBgpServer) VrfBgpBind(
 // bindOne binds one VRF and drives the exporter, holding s.mu so manager
 // and exporter mutations are atomic against a concurrent same-VRF
 // bind/unbind. The response reflects the normalized stored state (legacy
-// and Families both populated by vrfbgp.Binding.Normalize).
-func (s *VrfBgpServer) bindOne(b *v1.VrfBgpBinding) (*v1.VrfBgpBinding, *v1.OperationError) {
+// and Families both populated by vrfbgp.Binding.Normalize). The caller
+// runs followBindingEdit with the RDs it returns after the batch.
+func (s *VrfBgpServer) bindOne(b *v1.VrfBgpBinding) (*v1.VrfBgpBinding, []string, *v1.OperationError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	binding, err := protoToBinding(b)
 	if err != nil {
-		return nil, &v1.OperationError{TriggerPrefix: b.GetVrfName(), Reason: err.Error()}
+		return nil, nil, &v1.OperationError{TriggerPrefix: b.GetVrfName(), Reason: err.Error()}
 	}
-	if err := s.commitBinding(binding); err != nil {
-		return nil, &v1.OperationError{TriggerPrefix: b.GetVrfName(), Reason: err.Error()}
+	mupRDs, err := s.commitBinding(binding)
+	if err != nil {
+		return nil, nil, &v1.OperationError{TriggerPrefix: b.GetVrfName(), Reason: err.Error()}
 	}
 	stored, _ := s.mgr.Get(binding.VRFName)
-	return bindingToProto(stored), nil
+	return bindingToProto(stored), mupRDs, nil
 }
 
-func (s *VrfBgpServer) unbindSingleVRF(name string) error {
+// unbindSingleVRF unbinds one VRF under s.mu and returns the RD whose MUP
+// routes the caller re-advertises after releasing it (followBindingEdit).
+func (s *VrfBgpServer) unbindSingleVRF(name string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, existed := s.mgr.Get(name)
@@ -550,7 +640,7 @@ func (s *VrfBgpServer) unbindSingleVRF(name string) error {
 		err = s.mgr.Unbind(name)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Withdraw Dual-TLV RT2 host routes on any IRB bridge referencing this L3
 	// VRF BEFORE RemoveVRF deletes its End.DT4/End.DT6 SIDs from sid_function_map.
@@ -570,7 +660,10 @@ func (s *VrfBgpServer) unbindSingleVRF(name string) error {
 		(len(importRTsForFamily(prev, bgp.FamilyMUPIPv4)) > 0 || len(importRTsForFamily(prev, bgp.FamilyMUPIPv6)) > 0) {
 		s.mupSrc.ReconcileMUPUplinkInstances()
 	}
-	return nil
+	if !existed {
+		return nil, nil
+	}
+	return []string{prev.RD}, nil
 }
 
 func (s *VrfBgpServer) VrfBgpUnbind(
@@ -582,8 +675,10 @@ func (s *VrfBgpServer) VrfBgpUnbind(
 		Errors:          make([]*v1.OperationError, 0),
 	}
 	unbound := false
+	var mupRDs []string
 	for _, name := range req.Msg.VrfNames {
-		if err := s.unbindSingleVRF(name); err != nil {
+		rds, err := s.unbindSingleVRF(name)
+		if err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: name,
 				Reason:        err.Error(),
@@ -591,10 +686,11 @@ func (s *VrfBgpServer) VrfBgpUnbind(
 			continue
 		}
 		unbound = true
+		mupRDs = append(mupRDs, rds...)
 		resp.UnboundVrfNames = append(resp.UnboundVrfNames, name)
 	}
-	if unbound && s.cplane != nil {
-		s.cplane.ReconcileAdvertised(context.Background())
+	if unbound {
+		s.followBindingEdit(mupRDs)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -633,22 +729,28 @@ func (s *VrfBgpServer) UpdateBinding(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, existed := s.mgr.Get(binding.VRFName); !existed {
-		// UpdateBinding is by name "update" and the design table reserves
-		// row-creation semantics for VrfBgpBind. Reject typoed --vrf names
-		// here so a typo registers as NotFound instead of a stray new binding.
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found (use VrfBgpBind to create)", binding.VRFName))
+	var stored vrfbgp.Binding
+	err = s.commitUnderLock(func() ([]string, error) {
+		if _, existed := s.mgr.Get(binding.VRFName); !existed {
+			// UpdateBinding is by name "update" and the design table reserves
+			// row-creation semantics for VrfBgpBind. Reject typoed --vrf names
+			// here so a typo registers as NotFound instead of a stray new binding.
+			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found (use VrfBgpBind to create)", binding.VRFName))
+		}
+		mupRDs, err := s.commitBinding(binding)
+		if err != nil {
+			// commitBinding failures are dominantly input-driven (missing rd /
+			// default_locator, unknown locator) surfaced by the exporter, so
+			// surface as InvalidArgument; rare infrastructure failures still
+			// carry the underlying error message for the operator.
+			return nil, connect.NewError(commitCode(err), err)
+		}
+		stored, _ = s.mgr.Get(binding.VRFName)
+		return mupRDs, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if err := s.commitBinding(binding); err != nil {
-		// commitBinding failures are dominantly input-driven (missing rd /
-		// default_locator, unknown locator) surfaced by the exporter, so
-		// surface as InvalidArgument; rare infrastructure failures still
-		// carry the underlying error message for the operator.
-		return nil, connect.NewError(commitCode(err), err)
-	}
-	stored, _ := s.mgr.Get(binding.VRFName)
 	return connect.NewResponse(&v1.UpdateBindingResponse{Binding: bindingToProto(stored)}), nil
 }
 
@@ -664,34 +766,44 @@ func (s *VrfBgpServer) BatchModifyRouteTargets(
 	if vrfName == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf_name is required"))
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, ok := s.mgr.Get(vrfName)
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found", vrfName))
-	}
-	scratch := cloneBinding(b)
-	for i, op := range req.Msg.GetOps() {
-		if err := applyRouteTargetOp(&scratch, op); err != nil {
-			// Preserve a mutator's typed connect code so a batch call
-			// returns the same gRPC code the single-call RPC would for the
-			// same failure; wrap a bare error as InvalidArgument. Wrap the
-			// inner *connect.Error's underlying error -- not the connect.Error
-			// itself -- so the outer NewError prepends its code once instead of
-			// rendering "code: op[i]: code: msg".
-			var cerr *connect.Error
-			if errors.As(err, &cerr) {
-				return nil, connect.NewError(cerr.Code(), fmt.Errorf("op[%d]: %w", i, cerr.Unwrap()))
-			}
-			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("op[%d]: %w", i, err))
+	var stored vrfbgp.Binding
+	err := s.commitUnderLock(func() ([]string, error) {
+		b, ok := s.mgr.Get(vrfName)
+		if !ok {
+			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found", vrfName))
 		}
+		scratch := cloneBinding(b)
+		for i, op := range req.Msg.GetOps() {
+			if err := applyRouteTargetOp(&scratch, op); err != nil {
+				return nil, routeTargetOpError(i, err)
+			}
+		}
+		mupRDs, err := s.commitBinding(scratch)
+		if err != nil {
+			// Same input-driven failure dominance as UpdateBinding.
+			return nil, connect.NewError(commitCode(err), err)
+		}
+		stored, _ = s.mgr.Get(vrfName)
+		return mupRDs, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if err := s.commitBinding(scratch); err != nil {
-		// Same input-driven failure dominance as UpdateBinding.
-		return nil, connect.NewError(commitCode(err), err)
-	}
-	stored, _ := s.mgr.Get(vrfName)
 	return connect.NewResponse(&v1.BatchModifyRouteTargetsResponse{Binding: bindingToProto(stored)}), nil
+}
+
+// routeTargetOpError is the error of a batch whose op i failed. It keeps a
+// mutator's typed connect code, so a batch call returns the same gRPC code
+// the single-call RPC would for the same failure, and wraps a bare error as
+// InvalidArgument. It wraps the inner *connect.Error's underlying error --
+// not the connect.Error itself -- so the outer NewError prepends its code
+// once instead of rendering "code: op[i]: code: msg".
+func routeTargetOpError(i int, err error) error {
+	var cerr *connect.Error
+	if errors.As(err, &cerr) {
+		return connect.NewError(cerr.Code(), fmt.Errorf("op[%d]: %w", i, cerr.Unwrap()))
+	}
+	return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("op[%d]: %w", i, err))
 }
 
 // AddRouteTarget adds (or extends the direction bitmask of) one RT under one
@@ -805,32 +917,40 @@ func (s *VrfBgpServer) RemoveFamily(
 
 // mutateOne is the shared body of the per-RT and per-family mutation RPCs:
 // it loads the binding under s.mu, applies the mutation on a clone, commits
-// via commitBinding, and returns the stored view on the wire. A mutator
+// via commitBinding, re-advertises what follows the binding after releasing
+// s.mu (followBindingEdit), and
+// returns the stored view on the wire. A mutator
 // that returns a typed *connect.Error has its code preserved; any other
 // error is wrapped as InvalidArgument.
 func (s *VrfBgpServer) mutateOne(vrfName string, mutate func(*vrfbgp.Binding) error) (*v1.VrfBgpBinding, error) {
 	if vrfName == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf_name is required"))
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, ok := s.mgr.Get(vrfName)
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found", vrfName))
-	}
-	scratch := cloneBinding(b)
-	if err := mutate(&scratch); err != nil {
-		var cerr *connect.Error
-		if errors.As(err, &cerr) {
-			return nil, err
+	var stored vrfbgp.Binding
+	err := s.commitUnderLock(func() ([]string, error) {
+		b, ok := s.mgr.Get(vrfName)
+		if !ok {
+			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found", vrfName))
 		}
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		scratch := cloneBinding(b)
+		if err := mutate(&scratch); err != nil {
+			var cerr *connect.Error
+			if errors.As(err, &cerr) {
+				return nil, err
+			}
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		mupRDs, err := s.commitBinding(scratch)
+		if err != nil {
+			// Same input-driven failure dominance as UpdateBinding.
+			return nil, connect.NewError(commitCode(err), err)
+		}
+		stored, _ = s.mgr.Get(vrfName)
+		return mupRDs, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if err := s.commitBinding(scratch); err != nil {
-		// Same input-driven failure dominance as UpdateBinding.
-		return nil, connect.NewError(commitCode(err), err)
-	}
-	stored, _ := s.mgr.Get(vrfName)
 	return bindingToProto(stored), nil
 }
 

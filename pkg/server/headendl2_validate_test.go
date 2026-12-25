@@ -78,6 +78,7 @@ func TestL2EntryAddressesOnlyWhereRead(t *testing.T) {
 		{"BD, loopback source", &v1.HeadendL2{BdId: 100, SrcAddr: "::1", Segments: segs("fc00::1")}, true},
 		{"BD, loopback segment", &v1.HeadendL2{BdId: 100, SrcAddr: "fc00::9", Segments: segs("::1")}, true},
 		{"BD, unparsable source", &v1.HeadendL2{BdId: 100, SrcAddr: "nope"}, false},
+		{"no BD, container after the first", &v1.HeadendL2{SrcAddr: "fc00::9", Segments: segs("fc00::1 ::1")}, true},
 	} {
 		if _, err := circuitEntry(tc.hl2); (err == nil) != tc.ok {
 			t.Errorf("%s: circuitEntry = %v, want ok=%v", tc.name, err, tc.ok)
@@ -85,6 +86,12 @@ func TestL2EntryAddressesOnlyWhereRead(t *testing.T) {
 	}
 	if _, err := bdPeerEntry(&v1.BdPeer{BdId: 100, SrcAddr: "::1", Segments: segs("fc00::1")}); err == nil {
 		t.Error("bdPeerEntry took a loopback source")
+	}
+	if _, err := bdPeerEntry(&v1.BdPeer{BdId: 100, SrcAddr: "fc00::9", Segments: segs("fc00::1 ff01:8:7:6:5:4:3:2")}); err != nil {
+		t.Errorf("bdPeerEntry refused a packed C-SID container after the first segment: %v", err)
+	}
+	if _, err := bdPeerEntry(&v1.BdPeer{BdId: 100, SrcAddr: "fc00::9", Segments: segs("::1 fc00::1")}); err == nil {
+		t.Error("bdPeerEntry took a loopback outer destination")
 	}
 }
 

@@ -175,7 +175,7 @@ func TestGracefulRestart_KernelDeletedDeviceUnpins(t *testing.T) {
 	if err := netlink.LinkDel(l); err != nil {
 		t.Fatal(err)
 	}
-	v.linkDeleted("kgr2", ifindex)
+	v.linkDeleted(ifindex)
 	entries, err := os.ReadDir(filepath.Join(pinDir, "links"))
 	if err != nil {
 		t.Fatal(err)

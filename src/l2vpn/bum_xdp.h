@@ -184,9 +184,64 @@ struct {
     __type(value, struct fdb_held_budget);
 } fdb_held_budget_map SEC(".maps");
 
+// FDB_EVENT_MOVE reports a CPU sends per FDB_HELD_EVENT_INTERVAL_NS at most,
+// in a budget of their own so that a MAC flapping between two ports (a loop,
+// a duplicated MAC) neither fills fdb_event_rb, which would hold back the
+// adds of every BD, nor silences the held reports. The entry moves all the
+// same; a move left out changes nothing the control plane advertises (an RT2
+// names no port), and the reconciliation re-announces every local MAC.
+#define FDB_MOVE_EVENTS_PER_CPU 64
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fdb_held_budget);
+} fdb_move_budget_map SEC(".maps");
+
+// Per-BD cap on the dynamic entries of fdb_map, opt-in
+// (settings.l2.bridge_domains[].max_learned_macs). fdb_map is one hash for
+// every BD, so without a cap one circuit sending from many source MACs can
+// fill it for all of them. Only a BD with a cap has an entry. count is the
+// BD's dynamic entries: a learner adds one for each entry it inserts, the
+// control plane takes off each one it removes, and recounts them every 30
+// seconds. A cap is soft: CPUs that learn at the same moment, and additions
+// made while the control plane writes count, may take a BD some entries
+// over until the recount.
+struct fdb_learn_cap {
+    __u32 limit;
+    __u32 count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u32);
+    __type(value, struct fdb_learn_cap);
+    __uint(max_entries, BUM_MAX_BDS);
+} fdb_learn_cap_map SEC(".maps");
+
+// Whether bd_id has reached its cap, so a learner must not insert a new
+// entry. Asked only before an insert, never for an entry that exists.
+static __always_inline bool fdb_learn_full(__u16 bd_id)
+{
+    __u32 k = bd_id;
+    struct fdb_learn_cap *c = bpf_map_lookup_elem(&fdb_learn_cap_map, &k);
+    return c && c->count >= c->limit;
+}
+
+// Count an entry a learner inserted into bd_id against its cap.
+static __always_inline void fdb_learn_counted(__u16 bd_id)
+{
+    __u32 k = bd_id;
+    struct fdb_learn_cap *c = bpf_map_lookup_elem(&fdb_learn_cap_map, &k);
+    if (c)
+        __sync_fetch_and_add(&c->count, 1);
+}
+
 // ===== Per-frame replication plan =====
 //
-// bum_seq numbers the AC-side BUM frames of each CPU; frame seq's plan is
+// bum_seq numbers the AC-side BUM frames of each CPU, and in generic XDP
+// the floods after decap too (bum_plan_decap_flood); frame seq's plan is
 // bum_plan_ring[seq % BUM_PLAN_RING_SIZE] of the same CPU. How the egress
 // program learns the seq of a copy depends on the XDP mode:
 //
@@ -225,7 +280,7 @@ struct bum_plan {
     __u16 len;                // frame length as broadcast
     __u8 n_uplinks;
     __u8 shared;              // remote copies seen on the ingress buffer
-    __u8 hairpin;             // a planned slot's uplink is the source AC
+    __u8 decap;               // generic XDP: a flood after decap, whose copies leave as they are
     __u8 _pad;
     __u32 vrf_id;             // the source AC's ingress VRF (the front door's):
                               // the copies' outer lookup (srv6_fib_lookup_outer)
@@ -303,10 +358,10 @@ static __always_inline void bum_fdb_event_emit(__u16 bd_id, const __u8 *mac, __u
 }
 
 // Native XDP: hand the frame's seq and source AC to the copies.
-// vinbero_main has cleared any metadata the frame arrived with.
+// It replaces the 4 bytes vinbero_main left (core/xdp_meta.h).
 static __always_inline int bum_xdp_meta_write(struct xdp_md *ctx, __u64 seq, __u32 src_if)
 {
-    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct bum_xdp_meta)))
+    if (xdp_meta_set_len(ctx, (int)sizeof(struct bum_xdp_meta)))
         return -1;
     struct bum_xdp_meta *m = (void *)(long)ctx->data_meta;
     if ((void *)(m + 1) > (void *)(long)ctx->data)
@@ -342,11 +397,10 @@ __noinline int bum_plan_uplink_item(const struct bum_plan *plan, __u32 uplink)
 
 // Add flood slot index to plan item u unless its peer is missing,
 // flood_exclude, or on the source AC's Ethernet Segment (src_ext, NULL when
-// the AC has none): the tc path's per-peer checks. hairpin: the item's
-// uplink is the source AC. Inline on purpose: a global function would halve
+// the AC has none): the tc path's per-peer checks. Inline on purpose: a global function would halve
 // what vinbero_main costs the verifier but add a call per peer to every
 // frame, and inline it stays well inside the limit on every kernel.
-static __always_inline void bum_plan_add_slot(struct bum_plan *plan, __u64 u, __u32 bd_id, __u32 index, bool hairpin,
+static __always_inline void bum_plan_add_slot(struct bum_plan *plan, __u64 u, __u32 bd_id, __u32 index,
                                               const struct headend_l2_ext_val *src_ext, __u64 pkt_len)
 {
     if (!plan || u >= BUM_PLAN_MAX_UPLINKS || index >= MAX_BUM_NEXTHOPS)
@@ -366,8 +420,6 @@ static __always_inline void bum_plan_add_slot(struct bum_plan *plan, __u64 u, __
     }
     plan->up[u].slots |= 1u << index;
     plan->up[u].n++;
-    if (hairpin)
-        plan->hairpin = 1;
 }
 
 static __always_inline int bum_resolve_slot_uplink(
@@ -423,9 +475,12 @@ static __always_inline int bum_resolve_slot_uplink(
 // slots or not, so the egress program can tell a device's surplus copies
 // from the copy of a local AC on the same device (item.local).
 //
-// The broadcast excludes the ingress device, unless a planned slot uses it
-// as its uplink (an AC and an uplink on one port): then the ingress AC gets
-// a copy too, which the egress program drops (item.local is 0 for it).
+// The broadcast includes the ingress device, and the egress program, on
+// every entry, drops the copy back to the source AC (bum_remote_egress).
+// BPF_F_EXCLUDE_INGRESS would leave out the upper devices of the ingress
+// device too: a VLAN device on the port that is another AC of the BD, or
+// an uplink, and with more than 8 of them the kernel refuses the whole
+// broadcast (get_upper_ifindexes).
 //
 // Returns the XDP action, BUM_BCAST_NO_DEVMAP when the BD has no devmap or
 // a slot key misses, or BUM_BCAST_NO_META.
@@ -469,7 +524,7 @@ __noinline int bum_xdp_broadcast(struct xdp_md *ctx, __u32 bd_id, __u32 vlan_id)
     plan->len = (__u16)pkt_len;
     plan->n_uplinks = 0;
     plan->shared = 0;
-    plan->hairpin = 0;
+    plan->decap = 0;
     __u32 vrf_id;
     ingress_vrf_lookup(src_if, (__u16)vlan_id, &vrf_id);
     plan->vrf_id = vrf_id;
@@ -495,18 +550,15 @@ __noinline int bum_xdp_broadcast(struct xdp_md *ctx, __u32 bd_id, __u32 vlan_id)
         __u64 u = 0;
         if (bum_resolve_slot_uplink(plan, flood, uplink, src_if, &prev_uplink, &prev_u, &u) != 0)
             return BUM_BCAST_NO_DEVMAP;
-        bum_plan_add_slot(plan, u, bd_id, i, uplink == src_if, src_esi_set ? src_ext : NULL, pkt_len);
+        bum_plan_add_slot(plan, u, bd_id, i, src_esi_set ? src_ext : NULL, pkt_len);
     }
 
     if (bum_xdp_native && bum_xdp_meta_write(ctx, seq, src_if) != 0)
         return BUM_BCAST_NO_META;
     STATS_INC(STATS_BUM_XDP_FLOOD, pkt_len);
     if (local)
-        return bpf_redirect_map(local, 0, BPF_F_BROADCAST | BPF_F_EXCLUDE_INGRESS);
-    __u64 flags = BPF_F_BROADCAST;
-    if (!plan->hairpin)
-        flags |= BPF_F_EXCLUDE_INGRESS;
-    return bpf_redirect_map(flood, 0, flags);
+        return bpf_redirect_map(local, 0, BPF_F_BROADCAST);
+    return bpf_redirect_map(flood, 0, BPF_F_BROADCAST);
 }
 
 // Whether the control plane serves the BD in xdp mode: it has a devmap. A
@@ -550,6 +602,31 @@ static __always_inline int bum_xdp_flood_from_ac(struct xdp_md *ctx, __u16 bd_id
     return bum_mark_for_tc(ctx, BUM_MODE_XDP, vlan_id);
 }
 
+// Generic XDP: write a plan that names the broadcast of a flood after
+// decap, so the egress program on the local devmap's entries sends its
+// copies as they are. Generic XDP runs the devmap programs of a broadcast
+// before the CPU takes another frame, so the CPU's latest plan is the
+// broadcast's (bum_egress_frame). Returns -1 when it cannot be written.
+static __always_inline int bum_plan_decap_flood(__u16 bd_id, __u64 pkt_len)
+{
+    __u32 zero = 0;
+    __u64 *seqp = bpf_map_lookup_elem(&bum_seq, &zero);
+    if (!seqp)
+        return -1;
+    __u64 seq = (*seqp)++;
+    __u32 k = seq & (BUM_PLAN_RING_SIZE - 1);
+    struct bum_plan *plan = bpf_map_lookup_elem(&bum_plan_ring, &k);
+    if (!plan)
+        return -1;
+    plan->seq = seq;
+    plan->src_ifindex = 0;
+    plan->bd_id = bd_id;
+    plan->len = (__u16)pkt_len;
+    plan->n_uplinks = 0;
+    plan->decap = 1;
+    return 0;
+}
+
 // Flood after decap in an xdp-mode BD: local ACs only. Returns -1 when the
 // BD is not in xdp mode or has no devmap, so the caller keeps its bridge path.
 static __always_inline int bum_xdp_flood_from_tunnel(struct xdp_md *ctx, __u16 bd_id)
@@ -565,6 +642,10 @@ static __always_inline int bum_xdp_flood_from_tunnel(struct xdp_md *ctx, __u16 b
     __u32 key = bd_id;
     void *inner = bpf_map_lookup_elem(&bum_local_map, &key);
     if (!inner) {
+        STATS_INC(STATS_BUM_XDP_FALLBACK, pkt_len);
+        return -1;
+    }
+    if (!bum_xdp_native && bum_plan_decap_flood(bd_id, pkt_len) != 0) {
         STATS_INC(STATS_BUM_XDP_FALLBACK, pkt_len);
         return -1;
     }

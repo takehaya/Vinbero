@@ -21,7 +21,8 @@ var _ bgp.RouteLister = (*Session)(nil)
 // into Path.PeerAddress. Re-applying an own EVPN RT3 would otherwise
 // install a self-pointing BUM peer. The decode is the same pathToRouteEvent
 // the live watch uses (ListPath builds paths with the same converter), and
-// rib-resident paths always carry Withdrawal=false.
+// rib-resident paths always carry Withdrawal=false, so the only withdraw it
+// can return is a route it treats as one, which a snapshot leaves out.
 func (s *Session) ListRoutes(family bgp.Family, handler bgp.RouteHandler) error {
 	srv := s.bgpServer()
 	if srv == nil {
@@ -41,8 +42,8 @@ func (s *Session) ListRoutes(family bgp.Family, handler bgp.RouteHandler) error 
 				continue // locally originated (this node's own advertisement)
 			}
 			ev, ok := pathToRouteEventWithMetadata(p, true)
-			if !ok || ev.Family != family {
-				continue
+			if !ok || ev.Family != family || ev.IsWithdraw {
+				continue // a withdraw here is a route the decoder refuses (RFC 9136 Sec. 3.2)
 			}
 			markSRPolicyHeadend(ev.SRPolicy, routerID)
 			handler(ev)

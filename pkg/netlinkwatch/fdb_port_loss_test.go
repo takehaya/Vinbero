@@ -1,0 +1,130 @@
+package netlinkwatch
+
+import (
+	"errors"
+	"net"
+	"slices"
+	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+// The MACs learned on a lost port are withdrawn from every sink and released
+// to the claimer, so an RT2 that stood aside for them is installed again.
+// Those of other ports stay, and the ones removed before an error are
+// withdrawn too.
+func TestForgetPortMACsWithdrawsTheLostPortsMACs(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	claimer := &fakeClaimer{ops: &routeHeldOps{fakeFdbMapOps: ops}}
+	w.SetLocalMACClaimer(claimer)
+	a := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	b := bpf.FdbKey{BdId: 200, Mac: [6]byte{2, 0, 0, 0, 0, 2}}
+	other := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 3}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {a, b}, 6: {other}}
+	ops.portErr = errors.New("map error")
+
+	n, err := w.ForgetPortMACs(func(oif uint32) bool { return oif == 5 })
+	if n != 2 || err == nil {
+		t.Fatalf("ForgetPortMACs = %d, %v; want 2 and the error", n, err)
+	}
+	want := []macEvent{
+		{bdID: 100, mac: net.HardwareAddr(a.Mac[:]).String(), added: false},
+		{bdID: 200, mac: net.HardwareAddr(b.Mac[:]).String(), added: false},
+	}
+	if !slices.Equal(sink.events, want) {
+		t.Errorf("sink events = %+v, want %+v", sink.events, want)
+	}
+	if len(claimer.releases) != 2 {
+		t.Errorf("claimer releases = %v, want both MACs", claimer.releases)
+	}
+	if len(ops.onPort[6]) != 1 {
+		t.Errorf("the MAC of another port was removed: %+v", ops.onPort)
+	}
+}
+
+// A BD that reaches its learning cap is logged once, and again only after it
+// fell below it.
+func TestRecountLearnCapsLogsABDAtItsCapOnce(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	ops := &fakeFdbMapOps{full: []uint16{100}}
+	w := &FDBWatcher{mapOps: ops, logger: zap.New(core), done: make(chan struct{})}
+	full := w.recountLearnCaps(nil)
+	full = w.recountLearnCaps(full)
+	ops.full = nil
+	full = w.recountLearnCaps(full)
+	ops.full = []uint16{100}
+	w.recountLearnCaps(full)
+	if n := logs.FilterMessageSnippet("learning cap reached").Len(); n != 2 {
+		t.Errorf("logged %d times, want 2", n)
+	}
+}
+
+// In a tc-mode BD a MAC the bridge still holds stays: the bridge keeps an
+// operator's static entry over a loss of carrier and would never write it
+// back, and it reports the removal of a dynamic one itself.
+func TestForgetPortMACsKeepsWhatATCModeBridgeHolds(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink) // bridge 10 of BD 100, tc mode
+	pinned := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	xdpOnly := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 2}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {pinned, xdpOnly}}
+	w.neighList = func(int, int) ([]netlink.Neigh, error) {
+		return []netlink.Neigh{{LinkIndex: 5, MasterIndex: 10, HardwareAddr: net.HardwareAddr(pinned.Mac[:]),
+			State: netlink.NUD_NOARP, Flags: netlink.NTF_MASTER}}, nil
+	}
+	n, err := w.ForgetPortMACs(func(oif uint32) bool { return oif == 5 })
+	if n != 1 || err != nil {
+		t.Fatalf("ForgetPortMACs = %d, %v; want 1, nil", n, err)
+	}
+	if !slices.Equal(ops.onPort[5], []bpf.FdbKey{pinned}) {
+		t.Errorf("left on port 5: %+v, want the bridge's entry only", ops.onPort[5])
+	}
+	want := []macEvent{{bdID: 100, mac: net.HardwareAddr(xdpOnly.Mac[:]).String(), added: false}}
+	if !slices.Equal(sink.events, want) {
+		t.Errorf("sink events = %+v, want %+v", sink.events, want)
+	}
+}
+
+// A MAC the bridge holds on another port than the lost one goes: XDP saw the
+// host move to the lost port without the bridge, and the bridge's later
+// removal of its old port's entry leaves the entry on the lost port and its
+// RT2.
+func TestForgetPortMACsRemovesWhatTheBridgeHoldsOnAnotherPort(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink) // bridge 10 of BD 100, tc mode
+	moved := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 3}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {moved}}
+	w.neighList = func(int, int) ([]netlink.Neigh, error) {
+		return []netlink.Neigh{{LinkIndex: 3, MasterIndex: 10, HardwareAddr: net.HardwareAddr(moved.Mac[:]),
+			State: netlink.NUD_REACHABLE, Flags: netlink.NTF_MASTER}}, nil
+	}
+	n, err := w.ForgetPortMACs(func(oif uint32) bool { return oif == 5 })
+	if n != 1 || err != nil {
+		t.Fatalf("ForgetPortMACs = %d, %v; want 1, nil", n, err)
+	}
+	want := []macEvent{{bdID: 100, mac: net.HardwareAddr(moved.Mac[:]).String(), added: false}}
+	if !slices.Equal(sink.events, want) {
+		t.Errorf("sink events = %+v, want %+v", sink.events, want)
+	}
+}
+
+// When the bridges' FDB cannot be read, the MACs of tc-mode BDs stay and the
+// caller is told to try again.
+func TestForgetPortMACsAsksForARetryWithoutTheBridgeFDB(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink) // bridge 10 of BD 100, tc mode
+	k := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {k}}
+	w.neighList = func(int, int) ([]netlink.Neigh, error) { return nil, errors.New("dump failed") }
+	n, err := w.ForgetPortMACs(func(oif uint32) bool { return oif == 5 })
+	if n != 0 || err == nil {
+		t.Fatalf("ForgetPortMACs = %d, %v; want 0 and an error", n, err)
+	}
+	if !slices.Equal(ops.onPort[5], []bpf.FdbKey{k}) || len(sink.events) != 0 {
+		t.Errorf("left %+v, sink events %+v; want the entry kept and nothing withdrawn", ops.onPort[5], sink.events)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
 // deliveryQueueDepth is how many event batches may wait for one plugin.
@@ -74,6 +75,8 @@ type worker struct {
 	handler      func(ctx context.Context, batch []byte) ([]byte, error)
 	onFail       func(err error)
 	onStatus     func(*v1.PluginEventStatus)
+	// statusLog bounds the warnings about the statuses the plugin returns.
+	statusLog wasm.RepeatLog
 	// tick fires the plugin's periodic callback. It runs on this
 	// goroutine like everything else, so a tick can never overlap an event
 	// batch inside the guest.
@@ -471,10 +474,11 @@ func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
 		w.onStatus(&v1.PluginEventStatus{})
 		return true
 	}
+	status = w.boundStatus(status, len(batch.Events))
 	var msg v1.PluginEventStatus
 	if err := proto.Unmarshal(status, &msg); err != nil {
-		w.logger.Warn("plugin returned an undecodable status",
-			zap.String("plugin", w.name), zap.Error(err))
+		w.statusLog.Warn(w.logger, "plugin returned an undecodable status", err.Error(),
+			zap.String("plugin", w.name))
 		// The guest handled the batch successfully. Ignore the malformed
 		// report, including any partially decoded fields, without losing
 		// a replay completion or counting this call as a runtime failure.
@@ -580,6 +584,14 @@ func (w *worker) takeSnapshotDebt() bool {
 	owed := w.owesSnapshot
 	w.owesSnapshot = false
 	return owed
+}
+
+// owesReplay reports whether a drop left the plugin's view incomplete and
+// no replay has taken the debt yet.
+func (w *worker) owesReplay() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.owesSnapshot
 }
 
 // owe records that the plugin still needs a snapshot.

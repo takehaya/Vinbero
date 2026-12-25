@@ -10,6 +10,7 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -100,6 +101,7 @@ type Session struct {
 	staticPeers          map[string]struct{}
 	unnumberedAddrs      map[string]string
 	pendingUnnumbered    map[string]bgp.PeerConfig
+	pendingRetries       map[string]pendingRetry
 	peerGroupMembers     map[string]bgp.PeerConfig
 	admittedDynamic      map[dynamicRangeKey]map[string]struct{}
 	pendingDynamicPolicy map[string]struct{}
@@ -148,6 +150,7 @@ func NewSession(logger *zap.Logger) *Session {
 		staticPeers:          make(map[string]struct{}),
 		unnumberedAddrs:      make(map[string]string),
 		pendingUnnumbered:    make(map[string]bgp.PeerConfig),
+		pendingRetries:       make(map[string]pendingRetry),
 		peerGroupMembers:     make(map[string]bgp.PeerConfig),
 		admittedDynamic:      make(map[dynamicRangeKey]map[string]struct{}),
 		pendingDynamicPolicy: make(map[string]struct{}),
@@ -305,6 +308,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.staticPeers)
 	clear(s.unnumberedAddrs)
 	clear(s.pendingUnnumbered)
+	clear(s.pendingRetries)
 	clear(s.peerGroupMembers)
 	clear(s.admittedDynamic)
 	clear(s.pendingDynamicPolicy)
@@ -488,7 +492,24 @@ func (s *Session) lookupPeerGroupCopy(name string) (*bgp.PeerGroupConfig, bool) 
 // For an unnumbered peer whose interface is down or has no IPv6 link-local
 // neighbor yet, AddPeer queues the peer as pending and retries in the
 // background so boot and operator workflows are not blocked by a down link.
+// An unnumbered peer whose interface has more than one link-local neighbor
+// is refused: GoBGP supports only point-to-point links.
 func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
+	return s.addPeer(ctx, p, false)
+}
+
+// AddBootPeer is AddPeer for a neighbor vinberod restores when it starts,
+// from the configuration or the state file. It also queues as pending an
+// unnumbered peer whose interface has more than one link-local neighbor
+// (isUnnumberedNeighborAmbiguousErr), with the reason in its status, so that
+// the neighbour table of one link does not keep the daemon from starting. A
+// configuration that is wrong without looking at the neighbour table still
+// fails as with AddPeer.
+func (s *Session) AddBootPeer(ctx context.Context, p bgp.PeerConfig) error {
+	return s.addPeer(ctx, p, true)
+}
+
+func (s *Session) addPeer(ctx context.Context, p bgp.PeerConfig, queueAmbiguous bool) error {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
 	srv := s.bgpServer()
@@ -525,7 +546,7 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 		}
 		return addUnnumberedPeerWithPrime(ctx, srv, peer, p.NeighborInterface)
 	}); err != nil {
-		if !numbered && isUnnumberedPendingErr(err) {
+		if !numbered && (isUnnumberedPendingErr(err) || queueAmbiguous && isUnnumberedNeighborAmbiguousErr(err)) {
 			s.queuePendingUnnumbered(key, p, err)
 			return nil
 		}
@@ -539,11 +560,11 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	resolved := s.recordAddedPeer(ctx, srv, key, numbered)
 	s.trackPeerGroupMember(key, p)
 	if err := s.reconcilePeerPolicyOverrides(ctx, srv, pgPtr, resolved); err != nil {
-		return fmt.Errorf("add peer %s policy: %w", key, err)
+		return s.removeHalfAddedPeerLocked(ctx, srv, key, fmt.Errorf("add peer %s policy: %w", key, err))
 	}
 	if p.AdminDown {
 		if err := s.waitPeerAdminState(ctx, srv, resolved, true); err != nil {
-			return fmt.Errorf("add peer %s admin state: %w", key, err)
+			return s.removeHalfAddedPeerLocked(ctx, srv, key, fmt.Errorf("add peer %s admin state: %w", key, err))
 		}
 	}
 	s.setPeerDescription(key, p.Description)
@@ -558,6 +579,32 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 	return nil
 }
 
+// removeHalfAddedPeerLocked deletes a peer that GoBGP accepted but whose
+// policy overrides or admin state AddPeer could not finish, so that a failed
+// AddPeer leaves no peer behind: the caller records nothing, and a live peer
+// it does not know of could be neither deleted nor added again. The deletion
+// ignores ctx's cancellation, which may be what failed the add. Callers hold
+// adminMu.
+func (s *Session) removeHalfAddedPeerLocked(ctx context.Context, srv *gobgpsrv.BgpServer, key string, cause error) error {
+	err := s.deleteLivePeerLocked(context.WithoutCancel(ctx), srv, key)
+	if err != nil && !errors.Is(err, bgp.ErrPeerNotFound) {
+		s.logger.Error("BGP peer left in GoBGP after a failed add",
+			zap.String("neighbor", key), zap.NamedError("add_error", cause), zap.Error(err))
+		return fmt.Errorf("%w (removing the peer again failed: %w)", cause, err)
+	}
+	// What recordAddedPeer and trackPeerGroupMember wrote, also under the
+	// interface name it used when it could not resolve an unnumbered peer.
+	s.dynMu.Lock()
+	delete(s.staticPeers, key)
+	if resolved, ok := s.unnumberedAddrs[key]; ok {
+		delete(s.staticPeers, resolved)
+	}
+	delete(s.unnumberedAddrs, key)
+	delete(s.peerGroupMembers, key)
+	s.dynMu.Unlock()
+	return cause
+}
+
 func (s *Session) hasUnnumberedPeer(iface string) bool {
 	s.dynMu.Lock()
 	defer s.dynMu.Unlock()
@@ -570,11 +617,11 @@ func (s *Session) hasUnnumberedPeer(iface string) bool {
 
 func (s *Session) queuePendingUnnumbered(iface string, p bgp.PeerConfig, cause error) {
 	s.dynMu.Lock()
-	s.pendingUnnumbered[iface] = clonePeerConfig(p)
+	s.setPendingUnnumberedLocked(iface, p, cause)
 	s.dynMu.Unlock()
 	s.setPeerDescription(iface, p.Description)
 	s.wakePendingUnnumbered()
-	s.logger.Warn("BGP unnumbered peer neighbor not yet discovered; queued for retry",
+	s.logger.Warn("BGP unnumbered peer neighbor not determined; queued for retry",
 		zap.String("neighbor_interface", iface),
 		zap.String("peer_group", p.PeerGroup),
 		zap.Error(cause),
@@ -660,7 +707,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		})
 		return uerr
 	}); err != nil {
-		if p.NeighborInterface != "" && isUnnumberedPendingErr(err) {
+		if p.NeighborInterface != "" && isUnnumberedPendingErr(err) && !unnumberedSessionHoldsLink(existing, key) {
 			if derr := s.demoteLiveUnnumberedLocked(ctx, srv, key, resolvedAddr, p, err); derr != nil {
 				return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, derr)
 			}
@@ -689,7 +736,29 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		zap.Uint32("peer_asn", p.PeerASN),
 		zap.Bool("needs_soft_reset_in", resp.GetNeedsSoftResetIn()),
 	)
-	return bgp.UpdatePeerResult{NeedsSoftResetIn: resp.GetNeedsSoftResetIn()}, nil
+	return s.softResetInAfterUpdate(ctx, srv, afterAddr, resp.GetNeedsSoftResetIn(), doSoftResetIn)
+}
+
+// softResetInAfterUpdate does the inbound soft reset that an update asked for
+// and GoBGP says it needs (the peer's policy differs from the one GoBGP
+// stored at the peer's last add or update). GoBGP's UpdatePeer only reports the need and never reads
+// DoSoftResetIn, so the reset is done here. The result says whether a reset
+// is still needed; a failed reset wraps bgp.ErrPeerSoftResetFailed, because
+// the update itself is in effect.
+func (s *Session) softResetInAfterUpdate(ctx context.Context, srv *gobgpsrv.BgpServer, addr string, needed, asked bool) (bgp.UpdatePeerResult, error) {
+	if !needed || !asked {
+		return bgp.UpdatePeerResult{NeedsSoftResetIn: needed}, nil
+	}
+	if err := srv.ResetPeer(ctx, &gobgpapi.ResetPeerRequest{
+		Address:   addr,
+		Soft:      true,
+		Direction: gobgpapi.ResetPeerRequest_DIRECTION_IN,
+	}); err != nil {
+		return bgp.UpdatePeerResult{NeedsSoftResetIn: true},
+			fmt.Errorf("%w: soft-reset in (%s): %w", bgp.ErrPeerSoftResetFailed, addr, err)
+	}
+	s.logger.Info("BGP peer soft-reset in after update", zap.String("neighbor", addr))
+	return bgp.UpdatePeerResult{}, nil
 }
 
 func (s *Session) updatePendingUnnumbered(key string, p bgp.PeerConfig, pgPtr *bgp.PeerGroupConfig) (bool, error) {
@@ -704,6 +773,7 @@ func (s *Session) updatePendingUnnumbered(key string, p bgp.PeerConfig, pgPtr *b
 	}
 	s.dynMu.Lock()
 	s.pendingUnnumbered[key] = clonePeerConfig(p)
+	s.retryPendingNowLocked(key)
 	s.dynMu.Unlock()
 	s.setPeerDescription(key, p.Description)
 	s.wakePendingUnnumbered()
@@ -773,6 +843,14 @@ func (s *Session) ResetPeer(ctx context.Context, neighbor string, dir bgp.ResetD
 	if found == nil || resolved == "" {
 		if _, pending := s.getPendingUnnumbered(neighbor); pending {
 			if dir == bgp.ResetHard {
+				// adminMu waits out a worker try in progress, which
+				// would otherwise record its failure after this and
+				// push the next try back again.
+				s.adminMu.Lock()
+				s.dynMu.Lock()
+				s.retryPendingNowLocked(strings.TrimSpace(neighbor))
+				s.dynMu.Unlock()
+				s.adminMu.Unlock()
 				s.wakePendingUnnumbered()
 			}
 			return nil
@@ -878,6 +956,12 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 		s.logger.Info("BGP pending unnumbered peer deleted", zap.String("neighbor_interface", strings.TrimSpace(neighbor)))
 		return nil
 	}
+	return s.deleteLivePeerLocked(ctx, srv, neighbor)
+}
+
+// deleteLivePeerLocked removes a peer that is in GoBGP and forgets what the
+// session tracks for it. Callers hold adminMu.
+func (s *Session) deleteLivePeerLocked(ctx context.Context, srv *gobgpsrv.BgpServer, neighbor string) error {
 	found, resolved, err := s.resolveLivePeer(ctx, srv, neighbor, false)
 	if err != nil {
 		return fmt.Errorf("delete peer %s: %w", neighbor, err)
@@ -951,6 +1035,7 @@ func (s *Session) deletePendingUnnumbered(key string) bool {
 	_, ok := s.pendingUnnumbered[raw]
 	if ok {
 		delete(s.pendingUnnumbered, raw)
+		delete(s.pendingRetries, raw)
 		delete(s.peerGroupMembers, raw)
 	}
 	s.dynMu.Unlock()

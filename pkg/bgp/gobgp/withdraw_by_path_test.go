@@ -86,7 +86,7 @@ func globalPathCount(t *testing.T, srv *gobgpsrv.BgpServer, f gobgppkt.Family) i
 // withdrawal reaches a neighbor, which no longer holds the route, and the
 // session no longer tracks it.
 func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
-	const port = 10261
+	port := freePort(t)
 	opaque := bgp.Family("test_opaque_withdraw_neighbor")
 	spec := opaqueTestSpec(opaque)
 	registerOpaqueTestFamily(t, spec)
@@ -115,7 +115,7 @@ func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
 		apis = append(apis, f.api)
 	}
 	s := startWithdrawSpeaker(t, port, vfams)
-	nb := withdrawNeighbor(t, port, apis)
+	nb := withdrawNeighbor(t, uint32(port), apis)
 	waitEstablishedWithNeighbor(t, s)
 	ctx := context.Background()
 
@@ -180,13 +180,13 @@ func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
 		"MUP ISD": func() error { return s.WithdrawMUPISD(ctx, bgp.MUPISDKey{RD: isd.RD, Prefix: isd.Prefix}) },
 		"MUP DSD": func() error { return s.WithdrawMUPDSD(ctx, bgp.MUPDSDKey{RD: dsd.RD, Address: dsd.Address}) },
 		"MUP T1ST": func() error {
-			return s.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: t1st.RD, Prefix: t1st.Prefix, TEID: t1st.TEID})
+			return s.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: t1st.RD, Prefix: t1st.Prefix})
 		},
 		"MUP T2ST": func() error {
 			return s.WithdrawMUPT2ST(ctx, bgp.MUPT2STKey{RD: t2st.RD, Endpoint: t2st.Endpoint, TEID: t2st.TEID, TEIDLen: t2st.TEIDLen})
 		},
 		"MUP T1ST IPv6": func() error {
-			return s.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: t1st6.RD, Prefix: t1st6.Prefix, TEID: t1st6.TEID})
+			return s.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: t1st6.RD, Prefix: t1st6.Prefix})
 		},
 		"SR Policy": func() error {
 			return s.WithdrawPolicy(ctx, bgp.SRPolicyKey{Color: 100, Endpoint: netip.MustParseAddr("2001:db8::2"), Distinguisher: 1})
@@ -214,35 +214,48 @@ func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
 	}
 }
 
-// gobgp keys a MUP Type 1 ST route by RD and prefix, and the session tracks
-// it by its TEID too. When the UE behind a prefix moves to another TEID, the
-// second advertisement replaces the first path; withdrawing the first TEID
-// afterwards must not remove the route of the second.
-func TestWithdrawMUPT1STOfAReplacedTEIDKeepsTheRoute(t *testing.T) {
+// twoKeysOfOnePath returns two MUP Type 1 ST paths that differ in their TEID
+// only, which gobgp keeps as one path, and a tracking key for each. The MUP
+// methods track both under one key, so the tests below bring their own.
+func twoKeysOfOnePath(t *testing.T) (paths [2]*apiutil.Path, keys [2]bgp.RouteKey) {
+	t.Helper()
+	for i := range paths {
+		path, err := encodeMUPT1STPath(bgp.MUPRoute{Type: bgp.MUPRouteTypeT1ST, RD: "65000:100", Prefix: "10.0.0.1/32",
+			TEID: uint32(100 * (i + 1)), TEIDLen: 32, QFI: 9,
+			Endpoint: "203.0.113.5", SRv6SID: "fd00:2:2:b::", NextHop: "2001:db8::1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths[i] = path
+		keys[i] = bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: "65000:100", Prefix: fmt.Sprintf("test-key:%d", i)}
+	}
+	return paths, keys
+}
+
+// An advertisement under another key replaces the path of the first when
+// gobgp keeps one path for both. Withdrawing the first key afterwards must
+// not remove the route of the second.
+func TestWithdrawOfAReplacedKeyKeepsTheRoute(t *testing.T) {
 	s := newTestSession(t)
 	startTestSession(t, s)
 	ctx := context.Background()
-	first := bgp.MUPRoute{Type: bgp.MUPRouteTypeT1ST, RD: "65000:100", Prefix: "10.0.0.1/32", TEID: 100, TEIDLen: 32, QFI: 9,
-		Endpoint: "203.0.113.5", SRv6SID: "fd00:2:2:b::", NextHop: "2001:db8::1"}
-	second := first
-	second.TEID = 200
-	second.Endpoint = "203.0.113.6"
-	for _, r := range []bgp.MUPRoute{first, second} {
-		if err := s.PushMUPT1ST(ctx, r); err != nil {
-			t.Fatalf("PushMUPT1ST TEID %d: %v", r.TEID, err)
+	paths, keys := twoKeysOfOnePath(t)
+	for i := range paths {
+		if err := s.addAndTrack(s.bgpServer(), paths[i], keys[i]); err != nil {
+			t.Fatalf("advertise under %v: %v", keys[i], err)
 		}
 	}
 	if n := localPathCount(t, s, bgp.FamilyMUPIPv4); n != 1 {
-		t.Fatalf("%d MUP paths, want the second TEID's only", n)
+		t.Fatalf("%d MUP paths, want the second key's only", n)
 	}
-	if err := s.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: first.RD, Prefix: first.Prefix, TEID: first.TEID}); err != nil {
-		t.Fatalf("withdraw the replaced TEID: %v", err)
+	if err := s.Withdraw(ctx, keys[0]); err != nil {
+		t.Fatalf("withdraw the replaced key: %v", err)
 	}
 	if n := localPathCount(t, s, bgp.FamilyMUPIPv4); n != 1 {
-		t.Fatalf("withdrawing the replaced TEID left %d MUP paths, want 1", n)
+		t.Fatalf("withdrawing the replaced key left %d MUP paths, want 1", n)
 	}
-	if err := s.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: second.RD, Prefix: second.Prefix, TEID: second.TEID}); err != nil {
-		t.Fatalf("withdraw the current TEID: %v", err)
+	if err := s.Withdraw(ctx, keys[1]); err != nil {
+		t.Fatalf("withdraw the current key: %v", err)
 	}
 	if n := localPathCount(t, s, bgp.FamilyMUPIPv4); n != 0 {
 		t.Fatalf("%d MUP paths after both withdrawals, want none", n)
@@ -260,25 +273,16 @@ func TestAdvertiseRefusesAnotherProducersPathUnderAnotherKey(t *testing.T) {
 	s := newTestSession(t)
 	startTestSession(t, s)
 	srv := s.bgpServer()
-	r := bgp.MUPRoute{Type: bgp.MUPRouteTypeT1ST, RD: "65000:100", Prefix: "10.0.0.1/32", TEID: 100, TEIDLen: 32, QFI: 9,
-		Endpoint: "203.0.113.5", SRv6SID: "fd00:2:2:b::", NextHop: "2001:db8::1"}
-	push := func(r bgp.MUPRoute, producer string) error {
-		path, err := encodeMUPT1STPath(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s.addAndTrackAs(srv, path, mupT1STAdvKey(r.RD, r.Prefix, r.TEID), producer)
-	}
-	if err := push(r, "first"); err != nil {
+	paths, keys := twoKeysOfOnePath(t)
+	if err := s.addAndTrackAs(srv, paths[0], keys[0], "first"); err != nil {
 		t.Fatalf("first producer: %v", err)
 	}
-	r.TEID = 200
-	if err := push(r, "second"); err == nil {
+	if err := s.addAndTrackAs(srv, paths[1], keys[1], "second"); err == nil {
 		t.Fatal("a second producer took over the path under another key")
 	}
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
-	if len(s.advertised) != 1 || len(s.producers) != 1 || s.producers[mupT1STAdvKey("65000:100", "10.0.0.1/32", 100)] != "first" {
+	if len(s.advertised) != 1 || len(s.producers) != 1 || s.producers[keys[0]] != "first" {
 		t.Errorf("the refused advertisement changed the ledger: %v", s.producers)
 	}
 }

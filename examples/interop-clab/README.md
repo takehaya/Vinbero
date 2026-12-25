@@ -112,6 +112,10 @@ make all SCENARIO=l3vpn-2site     # pick a scenario explicitly
 Containers are named `clab-<scenario>-<node>` (e.g.
 `clab-l3vpn-2site-pe-tokyo`).
 
+## FRR peers and VPNv4
+
+Vinbero sends its VPNv4 routes with an IPv6 next hop, and RFC 8950 allows that only to a peer that lists VPNv4 in its Extended Next Hop Encoding capability. FRR lists it for a neighbor given by a global IPv6 address only with `neighbor <peer> capability extended-nexthop`, which every FRR config here carries. Without it the session comes up and VPNv6 works, but no VPNv4 route reaches FRR and vinberod logs a warning that names the peer and `vpnv4` ([srv6_bgp.md](../../docs/design/en/srv6_bgp.md#vpnv4-routes-and-extended-next-hop-encoding)).
+
 ## How to add a scenario
 
 1. Create `scenarios/<name>/` with at least a `clab.yml` and a

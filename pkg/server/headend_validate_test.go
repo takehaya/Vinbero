@@ -73,6 +73,17 @@ func TestHeadendL3EntryChecks(t *testing.T) {
 		{"v6 mode omitted", true, hUnspec, segs("fc00::1"), "", false},
 		{"v6 L2 mode", true, hEncapsL2R, segs("fc00::1"), "", false},
 		{"v6 H.Encaps without segments", true, hEncaps, nil, "", false},
+		// RFC 9800 Section 4.2: after the outer destination, a segment may be a
+		// packed REPLACE-C-SID container, which can read as any address.
+		{"v6 container ::1 after the first", true, hEncaps, segs("fc00::1 ::1"), "", true},
+		{"v6 container ff01:: after the first", true, hEncaps, segs("fc00::1 ff01:8:7:6:5:4:3:2"), "", true},
+		{"v6 container fe80: after the first", true, hEncaps, segs("fc00::1 fe80:8:7:6:5:4:3:2"), "", true},
+		{"v4 container ::ffff:x:y after the first", false, hEncaps, segs("fc00::1 ::ffff:0.3.0.2"), "", true},
+		{"v6 H.Encaps.Red container after the first", true, v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_RED, segs("fc00::1 ::1"), "", true},
+		{"v6 container as the first", true, hEncaps, segs("::1 fc00::1"), "", false},
+		{"v6 IPv4 after the first", true, hEncaps, segs("fc00::1 192.0.2.9"), "", false},
+		{"v6 unspecified after the first", true, hEncaps, segs("fc00::1 ::"), "", false},
+		{"v6 zone after the first", true, hEncaps, segs("fc00::1 fc00::2%eth0"), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error

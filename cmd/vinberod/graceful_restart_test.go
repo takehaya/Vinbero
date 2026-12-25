@@ -256,6 +256,28 @@ func TestRestartWaits_UnnumberedAndPeerGroupInheritance(t *testing.T) {
 	})
 }
 
+// A neighbor with admin_down opens no session and sends no End-of-RIB, so the
+// sweep does not wait for it, numbered or unnumbered: otherwise one parked
+// neighbor would hold the earlier run's state for restart_time_sec at every
+// restart. An unnumbered one that is down is not a reason to hold until the
+// timer either.
+func TestRestartWaits_SkipsAdminDown(t *testing.T) {
+	gr := &bgp.GracefulRestart{RestartTimeSec: 90, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true}
+	waits, hold := restartWaits(
+		[]bgp.PeerConfig{
+			{Neighbor: "2001:db8::1", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr},
+			{Neighbor: "2001:db8::9", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr, AdminDown: true},
+			{NeighborInterface: "veth9", Families: []bgp.Family{bgp.FamilyVPNv4}, GracefulRestart: gr, AdminDown: true},
+		},
+		nil,
+		func(string) string { return "" },
+		zap.NewNop(),
+	)
+	if hold || len(waits) != 1 || waits[0].Peer != netip.MustParseAddr("2001:db8::1") {
+		t.Fatalf("waits = %+v (hold=%v), want only 2001:db8::1 and no hold", waits, hold)
+	}
+}
+
 // recordingRestorer is a plugin restorer that writes into the exporter's
 // log, so the order of the whole start is one list.
 type recordingRestorer struct {
@@ -348,10 +370,26 @@ func TestPluginRestoreFailureOrSlownessDoesNotBlockNeighbors(t *testing.T) {
 // A peer may hold the earlier run's routes for up to its Hold Time plus
 // that run's Restart Time, neither known here: the horizon is the largest
 // both can be, whatever graceful_restart says now and whether or not the
-// earlier run's maps survived.
+// earlier run's maps survived. With long-lived graceful restart the
+// configured Long-Lived Stale Time comes on top.
 func TestPeerRoutesHeldUntil(t *testing.T) {
 	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	if got := peerRoutesHeldUntil(start); !got.Equal(start.Add((65535 + 4095) * time.Second)) {
-		t.Fatalf("%v, want start + 65535s + 4095s", got)
+	for _, tc := range []struct {
+		name string
+		gr   config.GracefulRestartConfig
+		want time.Duration
+	}{
+		{"no graceful restart", config.GracefulRestartConfig{}, (65535 + 4095) * time.Second},
+		{"graceful restart", config.GracefulRestartConfig{Enabled: true, RestartTimeSec: 90}, (65535 + 4095) * time.Second},
+		{"long-lived graceful restart", config.GracefulRestartConfig{
+			Enabled: true, RestartTimeSec: 90,
+			LongLived: config.LongLivedGRConfig{Enabled: true, RestartTimeSec: 16777215},
+		}, (65535 + 4095 + 16777215) * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := peerRoutesHeldUntil(start, tc.gr); !got.Equal(start.Add(tc.want)) {
+				t.Fatalf("%v, want start + %v", got, tc.want)
+			}
+		})
 	}
 }

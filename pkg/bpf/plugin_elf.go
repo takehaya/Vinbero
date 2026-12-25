@@ -61,6 +61,18 @@ const (
 	// that name with the name of every .kconfig variable. 4 GiB of them take about
 	// a tenth of a second; the samples take less than 1 MiB.
 	maxPluginRelocatedNames = 4 << 30
+	// maxPluginSharedTypeName bounds the types in .BTF that share a name
+	// the parser, the validator or the server looks up (lookedUpTypeNames),
+	// flavours (a suffix from the last "___" on) aside. The BTF library looks
+	// a type up among every type of its name and drops the other flavours one
+	// at a time, so a lookup costs the square of their number, and the parser
+	// looks up the name of each data section: 40,000 flavours of one name
+	// take more than a tenth of a second per lookup. The BTF of a whole Linux
+	// 7.0 kernel has at most 272 types of one name (bpf_kfunc declaration
+	// tags). Other names are not bounded: clang names the static variable of
+	// each bpf_printk in a function f "f.____fmt.N", all "f._" up to the last
+	// "___".
+	maxPluginSharedTypeName = 512
 )
 
 // How the parser's copies relate to what the file holds.
@@ -113,11 +125,11 @@ func checkPluginELF(raw []byte) error {
 		return err
 	}
 	relocations := pluginRelocations(f)
-	variableNames, err := checkPluginSymbols(f, &copies, relocations+pluginInstructions(f))
+	variableNames, programs, err := checkPluginSymbols(f, &copies, relocations+pluginInstructions(f))
 	if err != nil {
 		return err
 	}
-	typesSize, err := checkPluginTypes(f, &copies)
+	typesSize, err := checkPluginTypes(f, &copies, lookedUpTypeNames(f, programs))
 	if err != nil {
 		return err
 	}
@@ -203,45 +215,44 @@ func checkPluginSectionNames(raw []byte, copies *copyBudget) error {
 // checkPluginSymbols bounds the symbol names and the code the parser copies
 // for each program, and checks that variables lie inside their section: the
 // daemon writes its constants to where the symbol says. It returns the names
-// the parser may make variables of.
-func checkPluginSymbols(f *elf.File, copies *copyBudget, lookups int) (map[string]bool, error) {
+// the parser may make variables of, and those it may make programs of.
+func checkPluginSymbols(f *elf.File, copies *copyBudget, lookups int) (variables map[string]bool, programs []string, err error) {
 	symtab := f.SectionByType(elf.SHT_SYMTAB)
 	if symtab == nil {
-		return nil, nil // the parser refuses the ELF
+		return nil, nil, nil // the parser refuses the ELF
 	}
 	if int(symtab.Link) >= len(f.Sections) || f.Sections[symtab.Link].Type != elf.SHT_STRTAB {
-		return nil, fmt.Errorf("the symbol table has no string table")
+		return nil, nil, fmt.Errorf("the symbol table has no string table")
 	}
 	names, err := f.Sections[symtab.Link].Data()
 	if err != nil {
-		return nil, fmt.Errorf("read the symbol names: %w", err)
+		return nil, nil, fmt.Errorf("read the symbol names: %w", err)
 	}
 	longest := longestString(names)
 	if err := copies.take("symbol names", elfNameCopies*int(symtab.Size/elf.Sym64Size), longest); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := checkRelocatedNames("symbol names", lookups, longest); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	symbols, err := f.Symbols()
 	if err != nil {
-		return nil, fmt.Errorf("read the symbols: %w", err)
+		return nil, nil, fmt.Errorf("read the symbols: %w", err)
 	}
-	variables := map[string]bool{}
-	programs := 0
+	variables = map[string]bool{}
 	for _, sym := range symbols {
 		if int(sym.Section) >= len(f.Sections) {
 			continue // not in a section, such as SHN_ABS
 		}
 		sec := f.Sections[sym.Section]
 		if isProgramSymbol(sec, sym) {
-			programs++
+			programs = append(programs, sym.Name)
 		}
 		if !isPluginDataSection(sec.Name) {
 			continue
 		}
 		if sym.Value > sec.Size || sym.Size > sec.Size-sym.Value {
-			return nil, fmt.Errorf("symbol %q does not fit in section %q", sym.Name, sec.Name)
+			return nil, nil, fmt.Errorf("symbol %q does not fit in section %q", sym.Name, sec.Name)
 		}
 		if isVariableSymbol(sym) {
 			variables[sym.Name] = true
@@ -253,7 +264,7 @@ func checkPluginSymbols(f *elf.File, copies *copyBudget, lookups int) (map[strin
 			code += int(sec.Size)
 		}
 	}
-	return variables, copies.take("programs", programs, code*parsedCodeFactor)
+	return variables, programs, copies.take("programs", len(programs), code*parsedCodeFactor)
 }
 
 // isVariableSymbol reports whether the parser makes a variable of sym, a
@@ -328,7 +339,7 @@ func countVariables(vars *btf.Datasec, names map[string]bool) int {
 // relocations in .BTF.ext refer to, and returns the size of the decoded types.
 // The strings are counted where they are referred to: the string table also
 // holds the source lines of the line info, which the parser copies once each.
-func checkPluginTypes(f *elf.File, copies *copyBudget) (int, error) {
+func checkPluginTypes(f *elf.File, copies *copyBudget, lookedUp map[string]bool) (int, error) {
 	sec := f.Section(".BTF")
 	if sec == nil {
 		return 0, nil
@@ -347,6 +358,9 @@ func checkPluginTypes(f *elf.File, copies *copyBudget) (int, error) {
 	if err := copies.take("type names", btfDecodes, decoded.names); err != nil {
 		return 0, err
 	}
+	if err := checkSharedTypeNames(decoded, lookedUp); err != nil {
+		return 0, err
+	}
 	if ext := f.Section(".BTF.ext"); ext != nil {
 		if err := copies.take("CO-RE access strings", 1, accessStringsSize(ext, f.ByteOrder, decoded.strings)); err != nil {
 			return 0, err
@@ -354,6 +368,65 @@ func checkPluginTypes(f *elf.File, copies *copyBudget) (int, error) {
 		return decoded.size, copies.take("ext info section names", 1, extInfoNamesSize(ext, f.ByteOrder, decoded.strings))
 	}
 	return decoded.size, nil
+}
+
+// lookedUpTypeNames returns the names, up to the last "___", that the parser,
+// the validator and the server look BTF types up by: each section's, those of
+// .kconfig, .ksyms and .maps, and <program>_aux for each symbol the parser
+// may make a program of. A new lookup by name belongs here. The library cuts
+// a name it looks up only at a "___" after its first byte, unlike the names
+// it indexes.
+func lookedUpTypeNames(f *elf.File, programs []string) map[string]bool {
+	names := map[string]bool{}
+	add := func(name string) {
+		if i := strings.LastIndex(name, "___"); i > 0 {
+			name = name[:i]
+		}
+		if name != "" {
+			names[name] = true
+		}
+	}
+	for _, name := range []string{".kconfig", ".ksyms", ".maps"} {
+		add(name)
+	}
+	for _, sec := range f.Sections {
+		add(sec.Name)
+	}
+	for _, program := range programs {
+		add(program + "_aux")
+	}
+	return names
+}
+
+// essentialTypeName returns the name of a type up to its last "___", as the
+// BTF library's index of names keeps it.
+func essentialTypeName(name string) string {
+	if i := strings.LastIndex(name, "___"); i != -1 {
+		return name[:i]
+	}
+	return name
+}
+
+// checkSharedTypeNames refuses more than maxPluginSharedTypeName types of one
+// of the names lookedUp, counted as the BTF library indexes them: up to the
+// last "___". Anonymous types are not indexed.
+func checkSharedTypeNames(decoded btfTypes, lookedUp map[string]bool) error {
+	counts := make(map[string]int)
+	for _, off := range decoded.typeNames {
+		n := decoded.strings.length(off)
+		if n == 0 {
+			continue
+		}
+		name := essentialTypeName(string(decoded.table[off : int(off)+n]))
+		if !lookedUp[name] {
+			continue
+		}
+		counts[name]++
+		if counts[name] > maxPluginSharedTypeName {
+			return fmt.Errorf("more than %d types share the name %.64q in .BTF", maxPluginSharedTypeName, name)
+		}
+	}
+	return nil
 }
 
 // extInfoNamesSize returns what the parser's copies of the section names in
@@ -413,6 +486,10 @@ func extInfoPartNamesSize(ext []byte, off, length uint32, order binary.ByteOrder
 type btfTypes struct {
 	size, names int
 	strings     btfStrings
+	// table is the string table, and typeNames the offset of each type's
+	// name in it.
+	table     []byte
+	typeNames []uint32
 }
 
 // btfStrings holds, for each offset into a BTF string table, the length of the
@@ -476,7 +553,7 @@ func decodedTypesSize(raw []byte, order binary.ByteOrder) (btfTypes, error) {
 	if hdr.Magic != 0xeb9f || end > uint64(len(raw)) || strEnd > uint64(len(raw)) {
 		return btfTypes{}, fmt.Errorf("bad header")
 	}
-	decoded := btfTypes{strings: newBTFStrings(raw[strStart:strEnd])}
+	decoded := btfTypes{strings: newBTFStrings(raw[strStart:strEnd]), table: raw[strStart:strEnd]}
 	types := raw[start:end]
 	params := []int{0}      // by type ID, 0 for what is not a prototype
 	var prototypes []uint32 // of each function
@@ -495,6 +572,7 @@ func decodedTypesSize(raw []byte, order binary.ByteOrder) (btfTypes, error) {
 			return btfTypes{}, io.ErrUnexpectedEOF
 		}
 		decoded.names += decoded.strings.copied(order.Uint32(types))
+		decoded.typeNames = append(decoded.typeNames, order.Uint32(types))
 		if kind != btfKindDatasec {
 			decoded.names += memberNames(types[12+fixed:length], perMember, order, decoded.strings)
 		}

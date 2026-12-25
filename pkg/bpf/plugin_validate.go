@@ -117,9 +117,10 @@ var ValidTailCallMaps = []string{
 // decisions must flow through the epilogue or a vinbero PROG_ARRAY.
 // bpf_xdp_adjust_meta belongs here because XDP metadata is a redirect decision
 // too: the tc ingress program of the port sends a packet where its metadata
-// says (src/core/decap_meta.h, src/l2vpn/bum_meta.h), and the front door clears
-// what a frame arrives with before a plugin runs, so a plugin that could make
-// room for metadata could write that decision itself.
+// says (src/core/decap_meta.h, src/l2vpn/bum_meta.h), and the front door
+// replaces what a frame arrives with by 4 bytes of its own before a plugin
+// runs (src/core/xdp_meta.h), too short for that decision, so a plugin that
+// could make room for metadata could write it itself.
 var ForbiddenHelpers = map[asm.BuiltinFunc]string{
 	asm.FnRedirect:      "bpf_redirect",
 	asm.FnRedirectMap:   "bpf_redirect_map",
@@ -560,7 +561,7 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 		return
 	}
 	someBloom := peeksSomeBloomFilter(in, c.coll, c.flow.mapNames(r1))
-	written, listed := writtenArgs(in, c.coll)
+	written, listed := c.flow.writtenArgs(in)
 	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {

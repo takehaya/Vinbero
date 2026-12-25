@@ -8,6 +8,11 @@ on:
       - '**.c'
       - 'src/**'
       - 'pkg/bpf/*.o'
+      # The loader, its load tests and the library it loads with: a change
+      # of any can make an older kernel refuse the objects.
+      - 'pkg/bpf/*.go'
+      - 'go.mod'
+      - 'go.sum'
       - 'pkg/cplane/evpn_packet_test.go'
       - 'pkg/cplane/evpn_packet_wire_test.go'
       - '.github/workflows/bpf_load_test.yaml'
@@ -18,6 +23,9 @@ on:
       - '**.c'
       - 'src/**'
       - 'pkg/bpf/*.o'
+      - 'pkg/bpf/*.go'
+      - 'go.mod'
+      - 'go.sum'
       - 'pkg/cplane/evpn_packet_test.go'
       - 'pkg/cplane/evpn_packet_wire_test.go'
       - '.github/workflows/bpf_load_test.yaml'
@@ -47,8 +55,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A tag without a patch level is the newest of its series. The two
+        # with one are older: their verifiers count the stack of a call chain
+        # differently from the newest of the same series.
         kernel:
+          - "6.1.112"
           - "6.1"
+          - "6.6.10"
           - "6.6"
           - "6.12"
           - "7.0"

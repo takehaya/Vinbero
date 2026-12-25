@@ -65,6 +65,7 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	}
 	seen := make(map[string]bool, len(txn.groups))
 	kept := make([]*v1.PluginGroupReplace, 0, len(txn.groups))
+	keptBytes := make([]int, 0, len(txn.groups))
 	entries, bytes := p.groupEntries, p.groupBytes
 	for _, g := range txn.groups {
 		if err := checkGroup(g); err != nil {
@@ -81,12 +82,13 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 			continue
 		}
 		kept = append(kept, g)
+		keptBytes = append(keptBytes, groupBytes(g))
 		if old := p.groupDecl[g.Key]; old != nil {
 			entries -= old.entries
 			bytes -= old.bytes
 		}
 		entries += groupsCount([]*v1.PluginGroupReplace{g})
-		bytes += groupBytes(g)
+		bytes += keptBytes[len(keptBytes)-1]
 	}
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
 	if limit := p.entryLimit(kind); entries > limit {
@@ -98,8 +100,8 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	if p.groupDecl == nil {
 		p.groupDecl = make(map[string]*pendingGroup, len(kept))
 	}
-	for _, g := range kept {
-		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: groupBytes(g)}
+	for i, g := range kept {
+		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: keptBytes[i]}
 		if p.groupEpoch {
 			if p.groupEpochKeys == nil {
 				p.groupEpochKeys = map[string]bool{}
@@ -123,10 +125,17 @@ func (p *PluginOps) groupSweepDueLocked() bool {
 	return p.groupEpoch && p.groupComplete && p.groupRefused == ""
 }
 
-// groupBytes is what one group counts against the byte limit: its size in
-// a chunk, field framing included, as a transaction counts it.
+// groupBytes is what one group counts against the byte limit: what holding
+// it decoded costs, as a transaction charges a chunk (chunkCost).
 func groupBytes(g *v1.PluginGroupReplace) int {
-	return proto.Size(&v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{g}})
+	chunk := &v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{g}}
+	raw, err := proto.Marshal(chunk)
+	if err == nil {
+		if cost, err := chunkCost(raw); err == nil {
+			return cost
+		}
+	}
+	return maxGrowth * proto.Size(chunk)
 }
 
 // pendingLimitError refuses a declaration that would hold more pending
@@ -245,6 +254,10 @@ func (p *PluginOps) applyPendingGroups() error {
 	}
 	if len(p.groupDecl) == 0 {
 		p.groupDecl = nil
+	}
+	if sweepRestored && sweepErr == nil {
+		// Every output an earlier run left is declared again or gone.
+		p.groups.left = nil
 	}
 	if sweep && sweepErr == nil && p.inputEpoch == epoch {
 		p.groupEpoch, p.groupComplete = false, false
@@ -481,6 +494,7 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 		p.groups.stamp = stamp
 		if headend.ChangedMaps(err) {
 			p.groups.unsure = true
+			txn.forgetLeft()
 		}
 		return err
 	}

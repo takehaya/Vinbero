@@ -50,6 +50,9 @@ func parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6 string) (irbNetl
 // Anycast MAC (locking BR_SET_MAC_ADDR), enslaves the bridge to l3VRFName, brings
 // it up before configuring Anycast IPv4/IPv6 addresses (IFA_F_NODAD on IPv6),
 // disables ICMP redirects best-effort, and persists the ManagedIRB record.
+// It refuses a bridge whose path to the node's stack is closed
+// (ErrIRBBridgeClosed), such as the bridge of a CNI L2 network, before it
+// changes anything.
 func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
 	params, err := parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6)
 	if err != nil {
@@ -57,6 +60,9 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 	}
 	brLink, vrfLink, err := lookupIRBLinks(bridgeName, l3VRFName)
 	if err != nil {
+		return err
+	}
+	if err := checkIRBBridgeOpen(brLink, params.v6 != nil); err != nil {
 		return err
 	}
 
@@ -139,6 +145,9 @@ func (m *ResourceManager) reconcileIRBLocked(irb *ManagedIRB) error {
 	}
 	brLink, vrfLink, err := lookupIRBLinks(irb.BridgeName, irb.L3VRF)
 	if err != nil {
+		return err
+	}
+	if err := checkIRBBridgeOpen(brLink, params.v6 != nil); err != nil {
 		return err
 	}
 	if irb.OriginalMAC == "" && len(brLink.Attrs().HardwareAddr) == 6 {

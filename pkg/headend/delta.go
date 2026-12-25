@@ -206,20 +206,25 @@ func (d *deltaApply) plan(c Change, key ID) {
 	d.write[c.Family] = append(d.write[c.Family], key)
 }
 
-// checkQuota refuses an owner total after the delta above quota.
+// checkQuota refuses an owner total after the delta above quota, or a
+// family above its map's capacity.
 func (d *deltaApply) checkQuota(quota int) error {
-	if quota < 0 {
-		return nil
-	}
 	total := 0
 	for _, af := range []Family{AFv4, AFv6} {
 		rec := d.recs[af]
-		total += len(rec.entries) - len(d.remove[af])
+		n := len(rec.entries) - len(d.remove[af])
 		for _, key := range d.write[af] {
 			if _, ok := rec.entries[key]; !ok {
-				total++
+				n++
 			}
 		}
+		if err := enforceCapacity(d.ops, af, n); err != nil {
+			return err
+		}
+		total += n
+	}
+	if quota < 0 {
+		return nil
 	}
 	return enforceEntryQuota(total, quota)
 }

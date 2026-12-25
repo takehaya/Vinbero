@@ -84,10 +84,31 @@ func prepareBootBGPPolicies(
 	if err := validateBootPolicyDAG(plan); err != nil {
 		return nil, err
 	}
+	warnUnmatchableBootPolicies(plan, lg)
 	if err := prunePromotedRuntimePolicies(resMgr, prunedSets, keptSets, prunedPols, keptPols, prunedAssigns, keptAssigns); err != nil {
 		return nil, err
 	}
 	return plan, nil
+}
+
+// warnUnmatchableBootPolicies logs one warning per defined set or policy, from
+// the config file or the saved state, with an ext_community entry or removal
+// value that matches no route. The API refuses such a value, but one written
+// before it did still loads as written, so that an upgrade does not fail the
+// start.
+func warnUnmatchableBootPolicies(plan *bootBGPPolicyPlan, lg *zap.Logger) {
+	for _, ds := range plan.allDefinedSets {
+		if err := ds.CheckMatchable(); err != nil {
+			lg.Warn("BGP defined set has an entry that matches no route; loading it as written",
+				zap.String("type", string(ds.Type)), zap.String("name", ds.Name), zap.Error(err))
+		}
+	}
+	for _, p := range plan.allPolicies {
+		if err := p.CheckMatchable(); err != nil {
+			lg.Warn("BGP route policy removes an ext_community that matches no route; loading it as written",
+				zap.String("policy", p.Name), zap.Error(err))
+		}
+	}
 }
 
 // applyBootBGPPolicies installs defined sets, policies, and global/per-neighbor

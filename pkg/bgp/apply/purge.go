@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -379,6 +380,115 @@ func PurgeDanglingLearnedFDB(ops fdbBdOps, logger *zap.Logger) (int, error) {
 		return n, errors.New("the learned MACs that point at a removed peer could not all be removed (each failure is logged above)")
 	}
 	return n, nil
+}
+
+// SVINeighPurgeOps lists the permanent extern_learn neighbours of the whole
+// network namespace and removes them, for PurgeEarlierRunSVINeighbors.
+type SVINeighPurgeOps interface {
+	ListAllPermanentLearnedNeigh() (map[int]map[netip.Addr]net.HardwareAddr, error)
+	DelPermanentNeigh(sviIfindex int, ip netip.Addr) error
+}
+
+// NewNetlinkSVINeighPurgeOps returns the Linux netlink SVINeighPurgeOps.
+func NewNetlinkSVINeighPurgeOps() SVINeighPurgeOps { return netlinkIRBNeighOps{} }
+
+// PurgeEarlierRunSVINeighbors removes, at a start before any route is
+// received, the SVI neighbour entries an earlier run's applier wrote on the
+// bridge devices sviIfindexes: those with both NUD_PERMANENT and
+// NTF_EXT_LEARNED, the state and the flag SetPermanentNeigh sets. An
+// operator's permanent entry without extern_learn, and the NUD_NOARP
+// extern_learn entries an EVPN daemon such as FRR writes, are not listed
+// and stay. It returns how many it removed and every failure.
+//
+// Each pass lists the neighbours of the whole namespace once, keeps those
+// of sviIfindexes and removes them, so the number of lists does not depend
+// on the number of bridges. It lists again until a list finds none but
+// those it failed to remove: the kernel resumes a neighbour dump that takes
+// more than one message at a position in its hash table, so an entry added
+// or removed meanwhile can make it skip one of ours, and it does not report
+// the dump as interrupted. A list that still finds some after the last
+// pass is an error.
+func PurgeEarlierRunSVINeighbors(ops SVINeighPurgeOps, sviIfindexes []int) (int, error) {
+	bridges := make(map[int]bool, len(sviIfindexes))
+	for _, idx := range sviIfindexes {
+		if idx > 0 {
+			bridges[idx] = true
+		}
+	}
+	if len(bridges) == 0 {
+		return 0, nil
+	}
+	n := 0
+	failed := make(map[sviNeighKey]bool)
+	var errs []error
+	for pass := 0; ; pass++ {
+		learned, err := listSVINeighbors(ops, bridges, failed)
+		if err != nil {
+			return n, errors.Join(append(errs, fmt.Errorf("list the permanent extern_learn neighbours: %w", err))...)
+		}
+		if len(learned) == 0 {
+			return n, errors.Join(errs...)
+		}
+		if pass == sviNeighPurgePasses {
+			left := slices.Sorted(maps.Keys(learned))
+			return n, errors.Join(append(errs, fmt.Errorf("bridges with ifindex %v still have permanent extern_learn neighbours after %d removals", left, pass))...)
+		}
+		removed, delErrs := deleteSVINeighbors(ops, learned, failed)
+		n += removed
+		errs = append(errs, delErrs...)
+	}
+}
+
+// sviNeighPurgePasses bounds how often PurgeEarlierRunSVINeighbors removes
+// what a list found.
+const sviNeighPurgePasses = 3
+
+type sviNeighKey struct {
+	ifindex int
+	ip      netip.Addr
+}
+
+// listSVINeighbors lists the namespace once and returns the entries of the
+// bridges, by ifindex, without those whose removal failed; a bridge
+// without any is left out.
+func listSVINeighbors(ops SVINeighPurgeOps, bridges map[int]bool, failed map[sviNeighKey]bool) (map[int]map[netip.Addr]net.HardwareAddr, error) {
+	all, err := ops.ListAllPermanentLearnedNeigh()
+	if err != nil {
+		return nil, err
+	}
+	for idx, entries := range all {
+		if !bridges[idx] {
+			delete(all, idx)
+			continue
+		}
+		for ip := range entries {
+			if failed[sviNeighKey{idx, ip}] {
+				delete(entries, ip)
+			}
+		}
+		if len(entries) == 0 {
+			delete(all, idx)
+		}
+	}
+	return all, nil
+}
+
+// deleteSVINeighbors removes learned and adds those it could not remove to
+// failed.
+func deleteSVINeighbors(ops SVINeighPurgeOps, learned map[int]map[netip.Addr]net.HardwareAddr, failed map[sviNeighKey]bool) (int, []error) {
+	n := 0
+	var errs []error
+	for ifindex, entries := range learned {
+		for ip := range entries {
+			if err := ops.DelPermanentNeigh(ifindex, ip); err != nil {
+				failed[sviNeighKey{ifindex, ip}] = true
+				errs = append(errs, fmt.Errorf("delete the neighbour %s of ifindex %d: %w", ip, ifindex, err))
+				continue
+			}
+			n++
+		}
+	}
+	return n, errs
 }
 
 // purgeBuiltinMUPUplinks removes the MUP uplink entries the applier of

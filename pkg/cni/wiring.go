@@ -82,8 +82,8 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
 	ctx := withHeldLock(context.Background(), lock)
-	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	daemon := p.Daemon(conf.Server)
+	defer func() { op.swept(p.sweepOrphans(ctx, store, daemon, args.ContainerID, args.IfName)) }()
 	u := undoFor(Attachment{}, conf, args, false)
 
 	if err := p.undoPrevious(ctx, daemon, store, conf, args); err != nil {
@@ -347,18 +347,22 @@ func (p *Plugin) provisionVRF(ctx context.Context, daemon Daemon, store *Store, 
 		if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
 			return err
 		}
-		if bound, err := daemon.BindingReady(ctx, *b); err != nil || bound {
+		bound, err := daemon.BindingReady(ctx, *b)
+		if bound || hasBinding(err) {
+			store.forgetBound(ctx, conf.VRF)
+		}
+		if err != nil || bound {
 			return err
 		}
 	}
-	return store.withNodeLock(ctx, func() error { return p.makeVRF(ctx, daemon, conf, b) })
+	return store.withNodeLock(ctx, func() error { return p.makeVRF(ctx, daemon, store, conf, b) })
 }
 
 // makeVRF creates the VRF and binds it (b may be nil), as far as they are
-// missing. A VRF made here whose binding vinberod refuses is deleted again:
-// it would keep the tableId of a configuration that never worked, and refuse
-// the corrected one.
-func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, conf *NetConf, b *Binding) error {
+// missing. A VRF made here for a binding is marked until the binding is made,
+// and deleted again when vinberod refuses the binding, in this ADD or a later
+// one (settleBinding).
+func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, store *Store, conf *NetConf, b *Binding) error {
 	// VrfCreate adopts a kernel VRF of the name: that one is not ours to
 	// delete.
 	hadDevice, err := p.Net.HasHostLink(conf.VRF)
@@ -372,13 +376,12 @@ func (p *Plugin) makeVRF(ctx context.Context, daemon Daemon, conf *NetConf, b *B
 	if err := p.Net.CheckVRF(conf.VRF, conf.TableID, ifindex); err != nil || b == nil {
 		return err
 	}
-	err = daemon.EnsureBinding(ctx, *b)
-	if err != nil && created && !hadDevice && !daemonUnreachable(err) {
-		// vinberod just answered: what is left of ctx does not matter.
-		if derr := p.deleteUnusedVRF(context.WithoutCancel(ctx), daemon, conf, ifindex); derr != nil {
-			warnf("vrf %s, created for a binding vinberod refused, stays: %v", conf.VRF, derr)
-		}
+	madeHere := created && !hadDevice
+	if madeHere {
+		markMade(store, conf, ifindex)
 	}
+	err = daemon.EnsureBinding(ctx, *b)
+	p.settleBinding(ctx, daemon, store, conf, ifindex, madeHere, err)
 	return err
 }
 
@@ -465,7 +468,8 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
 	ctx := withHeldLock(context.Background(), lock)
-	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
+	daemon := p.Daemon(conf.Server)
+	defer func() { op.swept(p.sweepOrphans(ctx, store, daemon, args.ContainerID, args.IfName)) }()
 	a, ok, _, err := readRecord(store, args, conf)
 	if err != nil {
 		return err
@@ -478,7 +482,7 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	if !ok {
 		undoIt = p.teardownUnrecorded
 	}
-	withoutDaemon, err := undoIt(ctx, p.Daemon(conf.Server), store, a, u)
+	withoutDaemon, err := undoIt(ctx, daemon, store, a, u)
 	if withoutDaemon {
 		op.withoutDaemon()
 	}

@@ -35,8 +35,10 @@ func parseSRv6Addr(field, s string) ([bpf.IPv6AddrLen]uint8, error) {
 	return a.As16(), nil
 }
 
-// parseSRv6Segments parses a segment list: at most bpf.MaxSegments IPv6
-// addresses, none of them empty or unspecified, and at least min of them.
+// parseSRv6Segments parses a segment list: at most bpf.MaxSegments of
+// them, none empty or unspecified, and at least min. The first is the outer
+// destination and must name a node; a later one may also be a packed
+// REPLACE-C-SID container (bpf.IsSRv6Segment).
 func parseSRv6Segments(segments []string, min int) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, uint8, error) {
 	var out [bpf.MaxSegments][bpf.IPv6AddrLen]uint8
 	if len(segments) < min {
@@ -46,16 +48,24 @@ func parseSRv6Segments(segments []string, min int) ([bpf.MaxSegments][bpf.IPv6Ad
 		return out, 0, fmt.Errorf("too many segments: %d (max %d)", len(segments), bpf.MaxSegments)
 	}
 	for i, s := range segments {
-		addr, err := parseSRv6Addr(fmt.Sprintf("segment %d", i), s)
-		if err != nil {
-			return out, 0, err
-		}
-		if addr == ([bpf.IPv6AddrLen]uint8{}) {
+		if s == "" || s == "::" {
 			return out, 0, fmt.Errorf("segment %d is empty or the unspecified address", i)
 		}
-		out[i] = addr
+		a, err := netip.ParseAddr(s)
+		if err != nil || !bpf.IsSRv6Segment(i, a) {
+			return out, 0, fmt.Errorf("segment %d %q is not %s", i, s, segmentKind(i))
+		}
+		out[i] = a.As16()
 	}
 	return out, uint8(len(segments)), nil
+}
+
+// segmentKind says what segment i of a list has to be, for an error.
+func segmentKind(i int) string {
+	if i == 0 {
+		return "an IPv6 address of an SRv6 node (the outer destination)"
+	}
+	return "an IPv6 address or a packed C-SID container"
 }
 
 // headendMode checks mode against the PROG_ARRAY of the headend map

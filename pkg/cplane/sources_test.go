@@ -858,14 +858,21 @@ func TestSourcesStampIsReadWithTheCheck(t *testing.T) {
 // live until the next replay starts.
 func TestSourceTrackerOverBoundLosesInput(t *testing.T) {
 	m, src, _, p := sourcesManager(t, customInputPolicy(1, 1))
-	entered, release := stall(t, p)
-	outside := func(i int) bgp.RouteEvent {
-		return customInputRoute(t, "10.2."+string(rune('0'+i))+".0/24", "fd00:2::1", "65000:9", false)
+	if want := sourcePathsPerMaxPath*1 + sourcePathsInFlight; p.input.sources.limit != want {
+		t.Fatalf("bound %d, want %d", p.input.sources.limit, want)
 	}
-	src.emit("custom-behavior", outside(0))
+	// A bound the queue can reach without dropping.
+	p.input.sources.mu.Lock()
+	p.input.sources.limit = sourcePathsPerMaxPath
+	p.input.sources.mu.Unlock()
+	entered, release := stall(t, p)
+	inGrant := func(i int) bgp.RouteEvent {
+		return customInputRoute(t, "10.2."+string(rune('0'+i))+".0/24", "fd00:2::1", "65000:1", false)
+	}
+	src.emit("custom-behavior", inGrant(0))
 	waitEntered(t, entered)
 	for i := 1; i <= sourcePathsPerMaxPath; i++ {
-		src.emit("custom-behavior", outside(i))
+		src.emit("custom-behavior", inGrant(i))
 		if _, fault, _ := p.ops.InputState(); fault != "" {
 			t.Fatalf("input lost at %d paths", i)
 		}
@@ -876,7 +883,7 @@ func TestSourceTrackerOverBoundLosesInput(t *testing.T) {
 	emitted := make(chan struct{})
 	go func() {
 		defer close(emitted)
-		src.emit("custom-behavior", outside(sourcePathsPerMaxPath+1))
+		src.emit("custom-behavior", inGrant(sourcePathsPerMaxPath+1))
 	}()
 	select {
 	case <-emitted:

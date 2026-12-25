@@ -37,15 +37,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-const (
-	liveGRSpeakerPort   = 10211
-	liveGRHelperPortA   = 10212
-	liveGRHelperPortB   = 10213
-	liveLLGRSpeakerPort = 10214
-	liveLLGRHelperPortA = 10215
-	liveLLGRHelperPortB = 10216
-)
-
 // memFIB records kernel unicast FIB routes in memory so the live test verifies
 // unicast GR retention/sweep without modifying host routing tables.
 type memFIB struct {
@@ -273,6 +264,8 @@ func TestLiveFullFamilyGRAndLLGR(t *testing.T) {
 
 func testLivePart1FullFamilyGR(t *testing.T) {
 	ctx := context.Background()
+	liveGRSpeakerPort := gobgp.FreePort(t)
+	liveGRHelperPortA, liveGRHelperPortB := gobgp.FreePort(t), gobgp.FreePort(t)
 	pinDir := fmt.Sprintf("/sys/fs/bpf/vinbero_test_gr_%d_%d", os.Getpid(), time.Now().UnixNano())
 	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
 	pinCfg := &config.Config{}
@@ -331,11 +324,11 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	// Start Helper speaker A (127.0.0.2, AS 65001) for EVPN/VPNv4/VPNv6/SRPolicy/MUP/IPv6Unicast
 	// and Helper speaker B (127.0.0.3, AS 65003) for IPv4Unicast.
 	helper := startLiveHelperSession(t, "127.0.0.2", helperASN, "10.0.1.1", liveGRHelperPortA,
-		"127.0.0.1", liveGRSpeakerPort, localASN, allFams, grBoot1)
+		"127.0.0.1", uint16(liveGRSpeakerPort), localASN, allFams, grBoot1)
 	t.Cleanup(func() { _ = helper.Stop(ctx) })
 
 	helperV4 := startRawIPv4UnicastHelper(t, "127.0.0.3", 65003, "10.0.1.3", liveGRHelperPortB,
-		"127.0.0.1", liveGRSpeakerPort, localASN, 120, 3600)
+		"127.0.0.1", uint32(liveGRSpeakerPort), localASN, 120, 3600)
 	t.Cleanup(helperV4.Stop)
 
 	// Helper advertises 2 routes per family (1 kept across restart, 1 withdrawn during restart).
@@ -568,7 +561,7 @@ func testLivePart1FullFamilyGR(t *testing.T) {
 	_ = helper.WithdrawEVPNIPPrefix(ctx, bgp.EVPNIPPrefixKey{RD: "65001:41", EthernetTag: 0, Prefix: "10.50.2.0/24"})
 	_ = helper.Withdraw(ctx, bgp.RouteKey{Family: bgp.FamilyVPNv4, Prefix: "10.60.2.0/24", RD: "65001:61"})
 	_ = helper.WithdrawPolicy(ctx, bgp.SRPolicyKey{Color: 200, Endpoint: epPolicy, Distinguisher: 1})
-	_ = helper.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: "65001:70", Prefix: "10.70.0.2/32", TEID: 0x72})
+	_ = helper.WithdrawMUPT1ST(ctx, bgp.MUPT1STKey{RD: "65001:70", Prefix: "10.70.0.2/32"})
 	_ = helper.WithdrawMUPT2ST(ctx, bgp.MUPT2STKey{RD: "65001:70", Endpoint: "192.0.2.72", TEID: 0x72, TEIDLen: 32})
 	_ = helperV4.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{v4GonePath}})
 	_ = helper.Withdraw(ctx, bgp.RouteKey{Family: bgp.FamilyIPv6Unicast, Prefix: "2001:db8:72::/64"})
@@ -965,6 +958,8 @@ func ecmpMemberSIDs(t *testing.T, m *bpf.MapOperations, groupID uint32) []string
 
 func testLivePart2LLGR(t *testing.T) {
 	ctx := context.Background()
+	liveLLGRSpeakerPort := gobgp.FreePort(t)
+	liveLLGRHelperPortA, liveLLGRHelperPortB := gobgp.FreePort(t), gobgp.FreePort(t)
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
 		t.Skipf("BPF collection load failed (needs root): %v", err)
@@ -1010,9 +1005,9 @@ func testLivePart2LLGR(t *testing.T) {
 
 	// Peer A (will drop TCP without NOTIFICATION; GR=2s, LLGR=15s) and healthy Peer B.
 	helperA := startRawLLGRHelper(t, "127.0.0.2", 65001, "10.0.2.1", liveLLGRHelperPortA,
-		"127.0.0.1", liveLLGRSpeakerPort, localASN, 2, 15, false)
+		"127.0.0.1", uint32(liveLLGRSpeakerPort), localASN, 2, 15, false)
 	helperB := startRawLLGRHelper(t, "127.0.0.3", 65003, "10.0.2.3", liveLLGRHelperPortB,
-		"127.0.0.1", liveLLGRSpeakerPort, localASN, 30, 30, false)
+		"127.0.0.1", uint32(liveLLGRSpeakerPort), localASN, 30, 30, false)
 	t.Cleanup(helperB.Stop)
 
 	// Advertise NO_LLGR route, sole-path route, and shared ECMP route from Peer A + Peer B.
@@ -1047,7 +1042,7 @@ func testLivePart2LLGR(t *testing.T) {
 	// Reconnect Peer A with short GR=1s, LLGR=2s and re-advertise 10.90.2.0/24 + 10.90.3.0/24:
 	// ECMP group must restore BOTH members once Peer A sends EoR!
 	helperA2 := startRawLLGRHelper(t, "127.0.0.2", 65001, "10.0.2.1", liveLLGRHelperPortA,
-		"127.0.0.1", liveLLGRSpeakerPort, localASN, 1, 2, true)
+		"127.0.0.1", uint32(liveLLGRSpeakerPort), localASN, 1, 2, true)
 	addRawVPNv4Path(t, helperA2, 65001, 2, "10.90.2.0/24", "fd00:a:a:2::", "2001:db8::a", nil)
 	addRawVPNv4Path(t, helperA2, 65001, 3, "10.90.3.0/24", "fd00:a:a:3::", "2001:db8::a", nil)
 

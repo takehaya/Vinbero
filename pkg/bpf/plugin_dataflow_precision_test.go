@@ -272,10 +272,10 @@ func TestPluginFlow_KconfigIsNumber(t *testing.T) {
 // a pointer returns something the analysis does not know.
 func TestPluginFlow_KfuncReturnType(t *testing.T) {
 	u64 := &btf.Int{Name: "u64", Size: 8}
-	types := buildBTFSpec(t, []btf.Type{
+	types := buildBTFSpec(t, []btf.Type{ksyms(
 		&btf.Func{Name: "count_it", Type: &btf.FuncProto{Return: u64}, Linkage: btf.ExternFunc},
 		&btf.Func{Name: "find_it", Type: &btf.FuncProto{Return: &btf.Pointer{Target: u64}}, Linkage: btf.ExternFunc},
-	})
+	)})
 	for _, tc := range []struct {
 		kfunc string
 		ok    bool
@@ -750,7 +750,7 @@ func TestPluginFlow_KfuncNumberStoredAtUnknownPlace(t *testing.T) {
 		Maps:     map[string]*ebpf.MapSpec{"plugin_counter_map": {Name: "plugin_counter_map"}},
 		Programs: map[string]*ebpf.ProgramSpec{"flow": prog},
 		Types: buildBTFSpec(t, []btf.Type{
-			&btf.Func{Name: "count_it", Type: &btf.FuncProto{Return: u64}, Linkage: btf.ExternFunc},
+			ksyms(&btf.Func{Name: "count_it", Type: &btf.FuncProto{Return: u64}, Linkage: btf.ExternFunc}),
 		}),
 	}
 	if _, err := ValidatePluginCollection(spec, "flow", roSet()); err != nil {

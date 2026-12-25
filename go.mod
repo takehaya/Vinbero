@@ -70,8 +70,13 @@ require (
 //     neighbors are configured, so vinberod can refuse connections until
 //     its neighbors are added;
 //   - a connection collision no longer counts as a restart of the peer, which
-//     made the graceful-restart helper drop the peer's stale routes.
-// The pseudo-version pins the head of the fork's
-// fix/collision-not-a-restart-v4.11.0 branch. If these land in upstream gobgp
-// the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.0.20261219235617-6ce56f4fde35
+//     made the graceful-restart helper drop the peer's stale routes;
+//   - a neighbor of a dynamic range takes part in our own graceful restart
+//     when its peer group does; a peer takes part only within its restart
+//     window after the start (Hold Time, Restart Time and Long-Lived Stale
+//     Time) and in families whose routes have not gone to a session yet; a
+//     peer that is shut down is not waited for.
+// The tag v4.11.0-mup-draft01.1 is on the head of the fork's
+// fix/dynamic-neighbor-restart-state-v4.11.0 branch. If these land in
+// upstream gobgp the replace directive can be dropped.
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.1

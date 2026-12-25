@@ -224,11 +224,25 @@ func (d *rpcDaemon) BindingReady(ctx context.Context, b Binding) (bool, error) {
 	}
 	for _, cur := range list.Msg.GetBindings() {
 		if cur.GetVrfName() == b.VRF {
-			err := checkBinding(cur, b)
-			return err == nil, err
+			if err := checkBinding(cur, b); err != nil {
+				return false, otherBindingError{err}
+			}
+			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// otherBindingError is BindingReady's refusal of the binding the VRF has:
+// the VRF is bound, only not as the network configuration says.
+type otherBindingError struct{ error }
+
+func (e otherBindingError) Unwrap() error { return e.error }
+
+// hasBinding reports whether err says the VRF has a binding (another one).
+func hasBinding(err error) bool {
+	var other otherBindingError
+	return errors.As(err, &other)
 }
 
 func (d *rpcDaemon) EnsureBinding(ctx context.Context, b Binding) error {
@@ -388,8 +402,10 @@ func (d *rpcDaemon) DeviceAttached(ctx context.Context, ifname string) (bool, er
 
 // EnsureBridgeDomain verifies the pre-declared bridge facet is on the VRF
 // with the configured bd_id. The plugin does not create bridge domains, so a
-// missing or mismatched facet is a node-configuration error. The ifindex it
-// returns is the bridge vinberod watches and redirects to.
+// missing or mismatched facet is a node-configuration error, and so is an
+// IRB on the VRF: hardening the bridge would take the gateway's addresses
+// and its ARP and ND off the node. The ifindex it returns is the bridge
+// vinberod watches and redirects to.
 func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, bdID uint32) (uint32, error) {
 	ctx, cancel := d.bound(ctx)
 	defer cancel()
@@ -410,6 +426,10 @@ func (d *rpcDaemon) EnsureBridgeDomain(ctx context.Context, vrf, bridge string, 
 		}
 		if br.GetBdId() != bdID {
 			return 0, fmt.Errorf("vrf %s bridge %s has bd_id %d, the network configuration says %d", vrf, bridge, br.GetBdId(), bdID)
+		}
+		if v.GetIrb() != nil {
+			return 0, fmt.Errorf("vrf %s bridge %s carries an EVPN IRB gateway: an L2 network closes the bridge's path to the node's stack, which the gateway needs; "+
+				"use another bridge domain for the network, or detach the IRB (vinbero vrf irb-detach --vrf %s)", vrf, bridge, vrf)
 		}
 		return br.GetIfindex(), nil
 	}
