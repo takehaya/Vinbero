@@ -11,14 +11,16 @@
 // the built-in program (pkg/bpf/plugin_slot_bench_test.go).
 //
 // Three differences from the built-in, all deliberate:
-//   - No SR Policy steering. A headend entry with a policy_id is dropped.
+//   - No SR Policy steering. A headend entry with a policy_id is dropped,
+//     unless the packet comes from a tenant AC (next item).
 //   - No redirect. A plugin cannot call bpf_redirect (ForbiddenHelpers), so
 //     when the FIB resolves the first segment the packet goes to the
 //     kernel, which forwards it. The built-in redirects it from XDP instead,
 //     with the next hop's MAC addresses; the plugin leaves the frame's own.
 //   - No tenant VRF. A packet from a tenant AC (vrf_id != 0) goes to the
-//     built-in H.Encaps, which looks the outer header up in the main table
-//     and redirects it itself. Handed to the kernel, the outer header would
+//     built-in H.Encaps and gets what the built-in gives a tenant packet:
+//     an outer lookup in the main table and, normally, a redirect from
+//     XDP. Handed to the kernel by the plugin, the outer header would
 //     be routed in the VRF table of the ingress port when that port is
 //     enslaved to the VRF device: a table that ends in an unreachable
 //     default and may hold a tenant route that covers the SID.
@@ -146,15 +148,16 @@ static __always_inline int plugin_h_encaps_v4(struct xdp_md *ctx, struct ethhdr 
                                               struct iphdr *iph, struct headend_entry *entry,
                                               __u32 vrf_id, __u16 l3_offset)
 {
-    if (entry->policy_id != 0)
-        return XDP_DROP;
     // A packet from a tenant AC goes to the built-in H.Encaps (see the
-    // differences above). It reads the same entry from tctx.
+    // differences above), with or without a policy. It reads the same entry
+    // from tctx.
     if (vrf_id != 0) {
         bpf_tail_call(ctx, &headend_v4_progs, SRV6_HEADEND_BEHAVIOR_H_ENCAPS);
         // Only reached when the built-in's slot is empty.
         return XDP_DROP;
     }
+    if (entry->policy_id != 0)
+        return XDP_DROP;
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return XDP_DROP;
 

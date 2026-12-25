@@ -12,7 +12,8 @@
  * or stats observed by user space. scratch_map is per-CPU and safe for
  * transient buffering. sr_policy_map does not carry BPF_F_RDONLY_PROG
  * yet: unlike the other maps no vinbero program writes, only the
- * load-time validator refuses a plugin store into it. Earlier vinbero
+ * load-time validator refuses a plugin store into it, and it cannot follow
+ * every pointer (plugin-sdk.md, "known gap"). Earlier vinbero
  * versions gave a plugin an empty sr_policy_map of its own; a plugin that
  * wrote into that copy is now refused at registration.
  *

@@ -130,8 +130,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang-18 libbpf-dev libelf-dev
           make -C sdk/examples/plugin-custom-cdplane-behavior BPF_CLANG=clang-18
 
-      # pkg/bpf's TestPluginSlotEquivalence compares these plugins with the
-      # built-in programs, TestPluginExamplesHandAllowedPacketsToEnd checks
+      # pkg/bpf's TestPluginSlotEquivalence and plugin_slot_forward_test.go
+      # compare these plugins with the built-in programs,
+      # TestPluginSDKMapsAreLinked reads the maps plugin-counter declares,
+      # TestPluginExamplesHandAllowedPacketsToEnd checks
       # that the ACL and counter examples hand what they allow to the
       # built-in End, TestPluginFlow_SameVerdictForOneELF parses a
       # negative plugin many times, and

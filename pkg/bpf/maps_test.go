@@ -74,7 +74,9 @@ var pluginUnlinkedSDKMaps = map[string]string{
 // declares that is in neither shared list reaches the plugin as an empty
 // copy, and a lookup in it misses forever: sr_policy_map did, so a headend
 // plugin read every policy as withdrawn and sent its packets to the bare
-// service SID.
+// service SID. Maps that other core headers declare (core/srv6_fib.h,
+// core/xdp_redirect.h) are not checked here: a plugin that includes them
+// gets empty copies, which is harmless for the ones they declare today.
 func TestPluginSDKMapsAreLinked(t *testing.T) {
 	const object = "../../sdk/examples/plugin-counter/plugin.o"
 	spec, err := ebpf.LoadCollectionSpec(object)

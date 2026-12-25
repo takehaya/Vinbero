@@ -12,13 +12,13 @@ FIB が解決するときにカーネルへ渡すパケットは、`pkg/bpf/plug
 
 built-in の H.Encaps との違いは次のとおりです。
 
-- SR Policy の steering はしません。policy (color) を持つ headend の entry は drop されます。
+- SR Policy の steering はしません。policy (color) を持つ headend の entry は drop されます。ただし tenant の AC から来たパケットは、次の次の項目のとおり built-in に渡します。
 - redirect はしません。
   plugin は `bpf_redirect` を呼べないので、FIB が最初の segment を解決すると、パケットはカーネルへ渡り、カーネルが転送します。
   built-in は next hop の MAC address を書いて XDP から redirect します。
   plugin は frame の MAC address を変えません。自分宛てでない frame はカーネルが捨てるからです。
-- tenant の VRF は扱いません。tenant の AC (入口の VRF が 0 でないもの) から来たパケットは、`bpf_tail_call` で built-in の H.Encaps に渡します。
-  built-in は外側のヘッダを main table で引き、自分で redirect します。
+- tenant の VRF は扱いません。tenant の AC (入口の VRF が 0 でないもの) から来たパケットは、policy の有無によらず `bpf_tail_call` で built-in の H.Encaps に渡します。
+  built-in が tenant のパケットに行う処理、つまり外側のヘッダの main table での lookup と、通常は XDP からの redirect を受けます。
   カーネルへ渡すと、入口の port が VRF device に enslave されているとき、外側のヘッダはその VRF の table で引かれます。その table は unreachable の default で終わり、SID を含む tenant の経路を持つこともあります。
 
 ## ビルドと登録
