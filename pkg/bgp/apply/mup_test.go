@@ -1673,3 +1673,40 @@ func TestApplyMUP_T1ST_RefusedReadvertisementReplacesOwnSessionOnly(t *testing.T
 		})
 	}
 }
+
+// A T2ST whose endpoint is the unspecified address names no UPF: it is not
+// an uplink the data plane can key (so no write is tried and retried) and not
+// an anchor for the GTP4 source embed, which would otherwise embed 0.0.0.0
+// ahead of a real endpoint.
+func TestApplyMUP_T2ST_UnspecifiedEndpointIgnored(t *testing.T) {
+	const rd = "65000:100"
+	for _, ep := range []string{"0.0.0.0", "::"} {
+		t.Run(ep, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplierWithGTP4Src(t, fh, rd, "::/0")
+			retries := 0
+			a.SetTrackedRetry(func() { retries++ })
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeT2ST, RD: rd, Endpoint: ep, TEID: 0x100, TEIDLen: 24,
+				SRv6SID: "fd00:3:3:c::",
+			}})
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: "10.1.0.1/32", Endpoint: "172.16.0.1",
+				TEID: 0x100, TEIDLen: 32, QFI: 9, SRv6SID: "fd00:2:2:b::",
+			}})
+			if len(a.mupT2ST) != 0 {
+				t.Errorf("T2ST with endpoint %s tracked", ep)
+			}
+			if retries != 0 {
+				t.Errorf("a retry was asked for %d times", retries)
+			}
+			entry := fh.v4created["10.1.0.1/32"]
+			if entry == nil {
+				t.Fatal("downlink not installed")
+			}
+			if want := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16(); entry.SrcAddr != want {
+				t.Errorf("src = %v, want the locator's %v", netip.AddrFrom16(entry.SrcAddr), netip.AddrFrom16(want))
+			}
+		})
+	}
+}

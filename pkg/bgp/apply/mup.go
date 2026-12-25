@@ -1037,8 +1037,10 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 		a.reconcileMUPT1STForGTP4Src(r.RD)
 		return
 	}
-	if _, err := netip.ParseAddr(r.Endpoint); err != nil {
-		a.logger.Error("parse MUP T2ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
+	if ep, err := netip.ParseAddr(r.Endpoint); err != nil || ep.IsUnspecified() {
+		// The unspecified address names no UPF: the data plane keys no uplink
+		// on it, and it is no anchor for the GTP4 source embed.
+		a.logger.Error("unusable MUP T2ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
 		return
 	}
 	// Update the route in place on a re-advertise so installedSID (and the gate
