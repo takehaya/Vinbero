@@ -39,9 +39,11 @@ const (
 // times the calls in it, on the daemon's Go heap: a 15 KB module of 1,000
 // mutable globals and one function of 2,000 calls took 420 MiB. With
 // MaxFunctionBlocks bounding the calls of a function, the reloads take at
-// most about 200 MiB to compile a function: 100 mutable globals and 9,999
-// calls took 250 MiB, and the same calls without the globals 56 MiB. The SDK examples define at most 8 (Go; 1 with
-// TinyGo).
+// most about 200 MiB to compile a function: 100 mutable globals, the
+// counter the bounds pass adds, and 4,999 calls, each with its charge and
+// its call to the refuel function, took 267 MiB, and the same calls
+// without the globals 59 MiB. The SDK examples define at most 8 (Go; 1
+// with TinyGo); the limit does not count the counter.
 const MaxMutableGlobals = 100
 
 // The bounds pass reads the encodings of WebAssembly 2.0 and refuses later
@@ -76,8 +78,38 @@ type moduleScan struct {
 	// together, which a block of that type adds to MaxFunctionBlocks.
 	typeValues []uint32
 	locals     uint64
-	functions  uint32
-	names      uint64
+	// funcImports, functions and globals are the functions the module
+	// imports and defines, and the globals it defines; the pass appends a
+	// function and a global, and the guest must name neither.
+	funcImports uint32
+	functions   uint32
+	globals     uint32
+	// fuelGlobalAdded records that the counter has been given a global
+	// section, the module's own or one the pass inserts.
+	fuelGlobalAdded bool
+	names           uint64
+}
+
+// functionSpace returns the functions the module imports and defines.
+func (s *moduleScan) functionSpace() uint32 { return s.funcImports + s.functions }
+
+// fuel returns where the counter and the refuel function are: after the
+// module's own globals and functions.
+func (s *moduleScan) fuel() fuelSites {
+	return fuelSites{global: s.globals, refuel: s.functionSpace()}
+}
+
+// refuelType is the index of the type the pass appends for the refuel
+// function, () -> (), after the module's own types.
+func (s *moduleScan) refuelType() uint32 { return uint32(len(s.typeValues)) }
+
+// checkIndex refuses an index past the n items of a kind the module
+// declares.
+func checkIndex(kind string, idx, n uint32) error {
+	if idx >= n {
+		return fmt.Errorf("names %s %d, the module declares %d", kind, idx, n)
+	}
+	return nil
 }
 
 // MaxNames bounds the entries of a module's name section: function names,
@@ -93,11 +125,11 @@ var sectionChecks = map[byte]func(*wasmReader, *moduleScan) error{
 	sectionCustom:    checkCustomSection,
 	sectionType:      checkTypeSection,
 	sectionImport:    checkImportSection,
-	sectionFunction:  checkIndexSection,
+	sectionFunction:  checkFunctionSection,
 	sectionMemory:    checkMemorySection,
 	sectionGlobal:    checkGlobalSection,
 	sectionExport:    checkExportSection,
-	sectionStart:     checkSingleIndex,
+	sectionStart:     checkStartSection,
 	sectionElement:   checkElementSection,
 	sectionDataCount: checkSingleIndex,
 	sectionData:      checkDataSection,
@@ -334,21 +366,21 @@ const (
 const globalMutable = 1
 
 // checkImportSection reads imports: two names and a description.
-func checkImportSection(r *wasmReader, _ *moduleScan) error {
+func checkImportSection(r *wasmReader, s *moduleScan) error {
 	// Two empty names, a kind and an index: four bytes.
 	n, err := r.count(4)
 	if err != nil {
 		return err
 	}
 	for i := range n {
-		if err := checkImport(r); err != nil {
+		if err := s.checkImport(r); err != nil {
 			return fmt.Errorf("import %d: %w", i, err)
 		}
 	}
 	return nil
 }
 
-func checkImport(r *wasmReader) error {
+func (s *moduleScan) checkImport(r *wasmReader) error {
 	if _, err := r.vec(); err != nil {
 		return err
 	}
@@ -361,7 +393,11 @@ func checkImport(r *wasmReader) error {
 	}
 	switch kind {
 	case importFunc:
-		_, err = r.u32()
+		var idx uint32
+		if idx, err = r.u32(); err == nil {
+			err = checkIndex("type", idx, s.refuelType())
+			s.funcImports++
+		}
 	case importTable:
 		// An imported table would not count against MaxTableEntries, and
 		// neither the host nor WASI exports one to link it to.
@@ -379,10 +415,18 @@ func checkImport(r *wasmReader) error {
 	return err
 }
 
-// checkIndexSection reads a vector of indices, as the function section is.
-func checkIndexSection(r *wasmReader, _ *moduleScan) error {
-	_, err := r.indices()
-	return err
+// checkFunctionSection reads the type index of every function the module
+// defines.
+func checkFunctionSection(r *wasmReader, s *moduleScan) error {
+	return r.indicesBelow("type", s.refuelType())
+}
+
+func checkStartSection(r *wasmReader, s *moduleScan) error {
+	idx, err := r.u32()
+	if err != nil {
+		return err
+	}
+	return checkIndex("function", idx, s.functionSpace())
 }
 
 func checkSingleIndex(r *wasmReader, _ *moduleScan) error {
@@ -431,7 +475,7 @@ func checkGlobalType(r *wasmReader) (bool, error) {
 	return mutability == globalMutable, err
 }
 
-func checkGlobalSection(r *wasmReader, _ *moduleScan) error {
+func checkGlobalSection(r *wasmReader, s *moduleScan) error {
 	// A type, a mutability and an expression of at least its end: three
 	// bytes.
 	n, err := r.count(3)
@@ -449,29 +493,47 @@ func checkGlobalSection(r *wasmReader, _ *moduleScan) error {
 				return fmt.Errorf("defines more than %d mutable globals, the limit for a module", MaxMutableGlobals)
 			}
 		}
-		if err := r.constExpr(); err != nil {
+		if err := s.constExpr(r); err != nil {
 			return fmt.Errorf("global %d: %w", i, err)
 		}
 	}
+	s.globals = n
 	return nil
 }
 
-func checkExportSection(r *wasmReader, _ *moduleScan) error {
+func checkExportSection(r *wasmReader, s *moduleScan) error {
 	// An empty name, a kind and an index: three bytes.
 	n, err := r.count(3)
 	if err != nil {
 		return err
 	}
-	for range n {
-		if _, err := r.vec(); err != nil {
-			return err
+	for i := range n {
+		if err := s.checkExport(r); err != nil {
+			return fmt.Errorf("export %d: %w", i, err)
 		}
-		if _, err := r.byte(); err != nil {
-			return err
-		}
-		if _, err := r.u32(); err != nil {
-			return err
-		}
+	}
+	return nil
+}
+
+// checkExport reads one export and refuses one of a function or global
+// the module does not declare.
+func (s *moduleScan) checkExport(r *wasmReader) error {
+	if _, err := r.vec(); err != nil {
+		return err
+	}
+	kind, err := r.byte()
+	if err != nil {
+		return err
+	}
+	idx, err := r.u32()
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case importFunc:
+		return checkIndex("function", idx, s.functionSpace())
+	case importGlobal:
+		return checkIndex("global", idx, s.globals)
 	}
 	return nil
 }
@@ -488,7 +550,7 @@ const (
 // a slice of its own for every entry, even one written in a single byte,
 // for as long as the module is compiled; no table could hold more entries
 // at once.
-func checkElementSection(r *wasmReader, _ *moduleScan) error {
+func checkElementSection(r *wasmReader, s *moduleScan) error {
 	// Flags, and an expression or a kind, and an empty vector: three bytes.
 	n, err := r.count(3)
 	if err != nil {
@@ -496,7 +558,7 @@ func checkElementSection(r *wasmReader, _ *moduleScan) error {
 	}
 	var entries uint64
 	for i := range n {
-		e, err := checkElementSegment(r)
+		e, err := s.checkElementSegment(r)
 		if err != nil {
 			return fmt.Errorf("element segment %d: %w", i, err)
 		}
@@ -512,7 +574,7 @@ func checkElementSection(r *wasmReader, _ *moduleScan) error {
 // with bit 0, a declared one), and bit 2 initializers given as expressions
 // rather than function indices. It returns how many entries the segment
 // holds.
-func checkElementSegment(r *wasmReader) (uint32, error) {
+func (s *moduleScan) checkElementSegment(r *wasmReader) (uint32, error) {
 	flags, err := r.u32()
 	if err != nil {
 		return 0, err
@@ -527,7 +589,7 @@ func checkElementSegment(r *wasmReader) (uint32, error) {
 		}
 	}
 	if active {
-		if err := r.constExpr(); err != nil {
+		if err := s.constExpr(r); err != nil {
 			return 0, err
 		}
 	}
@@ -538,9 +600,9 @@ func checkElementSegment(r *wasmReader) (uint32, error) {
 		}
 	}
 	if flags&elemExpressions == 0 {
-		return r.indices()
+		return r.indicesBelowCount("function", s.functionSpace())
 	}
-	return r.constExprs()
+	return s.constExprs(r)
 }
 
 // elementKind reads the byte that types a segment: the element kind 0x00
@@ -567,32 +629,32 @@ const (
 	dataActiveWithIndex = 2
 )
 
-func checkDataSection(r *wasmReader, _ *moduleScan) error {
+func checkDataSection(r *wasmReader, s *moduleScan) error {
 	// Flags and an empty vector: two bytes.
 	n, err := r.count(2)
 	if err != nil {
 		return err
 	}
 	for i := range n {
-		if err := checkDataSegment(r); err != nil {
+		if err := s.checkDataSegment(r); err != nil {
 			return fmt.Errorf("data segment %d: %w", i, err)
 		}
 	}
 	return nil
 }
 
-func checkDataSegment(r *wasmReader) error {
+func (s *moduleScan) checkDataSegment(r *wasmReader) error {
 	flags, err := r.u32()
 	if err != nil {
 		return err
 	}
 	switch flags {
 	case dataActive:
-		err = r.constExpr()
+		err = s.constExpr(r)
 	case dataPassive:
 	case dataActiveWithIndex:
 		if _, err = r.u32(); err == nil {
-			err = r.constExpr()
+			err = s.constExpr(r)
 		}
 	default:
 		err = fmt.Errorf("flags %d are not supported", flags)
@@ -657,28 +719,39 @@ func (r *wasmReader) valueType() error {
 	return nil
 }
 
-// indices reads a vector of LEB128 indices and returns its length.
-func (r *wasmReader) indices() (uint32, error) {
-	n, err := r.count(1)
+// indicesBelowCount reads a vector of LEB128 indices, refusing one of n or
+// more, and returns its length.
+func (r *wasmReader) indicesBelowCount(kind string, n uint32) (uint32, error) {
+	count, err := r.count(1)
 	if err != nil {
 		return 0, err
 	}
-	for range n {
-		if _, err := r.u32(); err != nil {
+	for range count {
+		idx, err := r.u32()
+		if err != nil {
+			return 0, err
+		}
+		if err := checkIndex(kind, idx, n); err != nil {
 			return 0, err
 		}
 	}
-	return n, nil
+	return count, nil
+}
+
+// indicesBelow is indicesBelowCount without the length.
+func (r *wasmReader) indicesBelow(kind string, n uint32) error {
+	_, err := r.indicesBelowCount(kind, n)
+	return err
 }
 
 // constExprs reads a vector of constant expressions and returns its length.
-func (r *wasmReader) constExprs() (uint32, error) {
+func (s *moduleScan) constExprs(r *wasmReader) (uint32, error) {
 	n, err := r.count(1)
 	if err != nil {
 		return 0, err
 	}
 	for range n {
-		if err := r.constExpr(); err != nil {
+		if err := s.constExpr(r); err != nil {
 			return 0, err
 		}
 	}
@@ -686,8 +759,10 @@ func (r *wasmReader) constExprs() (uint32, error) {
 }
 
 // constExpr reads a constant expression up to its end, accepting the
-// instructions WebAssembly 2.0 allows in one.
-func (r *wasmReader) constExpr() error {
+// instructions WebAssembly 2.0 allows in one. A global.get in one may name
+// only an imported global, and the pass refuses those, so it is refused;
+// a ref.func must name a function the module declares.
+func (s *moduleScan) constExpr(r *wasmReader) error {
 	for {
 		op, err := r.byte()
 		if err != nil {
@@ -695,6 +770,19 @@ func (r *wasmReader) constExpr() error {
 		}
 		if op == opEnd {
 			return nil
+		}
+		if op == opGlobalGet {
+			return errors.New("global.get in a constant expression may name only an imported global")
+		}
+		if op == opRefFunc {
+			idx, err := r.u32()
+			if err != nil {
+				return err
+			}
+			if err := checkIndex("function", idx, s.functionSpace()); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := r.constImmediate(op); err != nil {
 			return err
@@ -727,8 +815,6 @@ func (r *wasmReader) constImmediate(op byte) error {
 		_, err = r.take(4)
 	case opF64Const:
 		_, err = r.take(8)
-	case opGlobalGet, opRefFunc:
-		_, err = r.u32()
 	case opRefNull:
 		err = r.refType()
 	case opPrefixVec:

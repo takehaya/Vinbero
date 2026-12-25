@@ -1776,19 +1776,35 @@ goroutine は thread を握ったままになり、GC は daemon のほかの go
 部止めてそれを待ちます。loop の無い code でも短いとは限りません。自分を 2 回
 呼ぶ関数は 1 段ごとに処理が倍になり、自分を呼んだ後に一続きの code を持つ関
 数は call が戻るたびに frame ごとにその code を走らせ、関数の本体には linear
-memory 全体への `memory.fill` を何度でも並べられます。そこで host は module
-を compile する前に、各関数の先頭と、`call` と `call_indirect` の後と、
+memory 全体への `memory.fill` を何度でも並べられます。各関数の先頭と各 call
+の後に空の loop を置けば wazero はそこでも検査しますが、検査のたびに guest
+の code から host に出て戻り、call 1 回は検査を 2 つ通ります。これで route
+composition の例 (`sdk/examples/cplane-route-composition`、Go で build) への
+call は 30 から 40 % 遅くなりました。
+
+そこで host は module を compile する前に、guest が名前で指せない global を
+counter として加え、検査を置くはずだった場所で counter から差し引きます。
+loop で始まらない各関数の先頭と、`call` と `call_indirect` の後で、guest は
+関数の本体の残りが行いうる最大の処理を counter から引きます。その量は残りの
+code の byte 数で、load と store は 1 つにつき 16 を足します。本体の中の
+code は、loop の先頭 (wazero はそこで必ず検査します) へ戻る分岐のほかは前に
+しか進まないので、次の差し引きまでにそれより多くの処理をする道筋はありませ
+ん。counter が 0 を下回ったときだけ、guest は検査 (空の loop) を通り、
+counter を 2^19 に戻します。長さが 1 MiB 未満の定数である `memory.copy` と
+`memory.fill` の前では、その長さ (16 byte ごとに 1) も差し引きます。ほかの
 `memory.grow` と bulk memory や table の命令 (`memory.init`、`memory.copy`、
 `memory.fill`、`table.init`、`table.copy`、`table.grow`、`table.fill`) の前
-に空の loop を置きます。これで 2 つの検査の間に guest が走らせるのは、関数 1
-つの本体の code を 1 回とこうした命令 1 つまでになり、処理は module の大きさ
-と memory や table の上限で抑えられ、budget はこうした guest も止めます。た
-だし、始まった命令 (1 回の `memory.fill` など) は最後まで走ります。検査のた
-びに guest の code から host に出て戻り、関数呼び出し 1 回は呼ばれた関数の先
-頭と call の後の 2 つの検査を通るので、guest の関数呼び出しはこれまでより重く
-なります。x86-64 で測ると、空の関数の呼び出しに約 3 倍の時間がかかりました。
-置いた loop の分だけ code の位置がずれるので、host は
-DWARF の section を使わず、trap の stack trace は source の行を示しません。
+には host が検査を置きます。これで 2 つの検査の間に guest が行う処理は、
+2^19 単位までと、関数 1 つの本体の code を 1 回と、こうした命令 1 つまでに
+なり、budget はこうした guest も止めます。ただし、始まった命令 (1 回の
+`memory.fill` など) は最後まで走ります。負荷のある x86-64 の host で測ると、
+一続きの code は 1 byte あたり最大 8.6 ns、cache を外す load は 1 単位あた
+り 3 から 9 ns かかったので、2^19 単位は 5 ms ほどです。budget で止められた
+guest は最大 6.3 ms 遅れて戻りました。差し引きは数命令で、route composition
+の例への call は、これらが無いときより 2 から 3 % 長くかかりました (3,800
+session、call ごとに ISD を 1 つ変更)。書き換えた code は位置がずれるので、
+host は DWARF の section を使わず、trap の stack trace は source の行を示しま
+せん。
 
 instantiate 自体も同じ budget の下で走らせます。WebAssembly の start
 section は spec 上 instantiate 中に実行されるので、これも guest の code

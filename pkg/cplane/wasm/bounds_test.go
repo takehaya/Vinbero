@@ -522,7 +522,7 @@ const budgetTimeout = 200 * time.Millisecond
 // 2^31 calls and runs no loop. The batch is empty, so the budget is spent on
 // handle_events alone and not on alloc.
 // wazero checks for the end of the budget only at a loop head, so without
-// the checks the host inserts at every function entry and after every call
+// the charges the host inserts at every function entry and after every call
 // (either alone stops this fixture) the call would run to its end, seconds
 // later, with the daemon's garbage collector waiting on it.
 func TestCallBudgetStopsGuestWithoutLoops(t *testing.T) {
@@ -546,18 +546,6 @@ func TestCallBudgetStopsGuestWithoutLoops(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("budget took %s to fire", elapsed)
-	}
-}
-
-// appendS32 appends v as signed LEB128.
-func appendS32(b []byte, v int32) []byte {
-	for {
-		c := byte(v & 0x7f)
-		v >>= 7
-		if (v == 0 && c&0x40 == 0) || (v == -1 && c&0x40 != 0) {
-			return append(b, c)
-		}
-		b = append(b, c|0x80)
 	}
 }
 
@@ -616,8 +604,8 @@ func plugin(pages, tableEntries uint32, work, helper []byte) []byte {
 }
 
 // A function that runs straight-line code and then calls itself does that
-// code in every frame on the way down, with no return in between. The check
-// at the start of every function stops it.
+// code in every frame on the way down, with no return in between. The
+// charge at the start of every function stops it.
 func TestCallBudgetStopsGuestAsCallsDescend(t *testing.T) {
 	const depth, stores = 20000, 50000
 	// helper(n): store a byte at address 2, stores times, then if n {
@@ -666,7 +654,7 @@ func TestCallBudgetStopsGuestAsCallsDescend(t *testing.T) {
 
 // A function that calls itself and then runs straight-line code does that
 // code in every frame as the calls return, with no function entry in
-// between. A check after every call stops it; without one, the call runs
+// between. A charge after every call stops it; without one, the call runs
 // every frame's code and is told only at its return that the budget is over.
 func TestCallBudgetStopsGuestAsCallsReturn(t *testing.T) {
 	const depth, stores = 20000, 50000
@@ -713,7 +701,8 @@ func TestCallBudgetStopsGuestAsCallsReturn(t *testing.T) {
 // thousands of times with no loop and no call. wazero runs each fill as a
 // native loop around memmove with no check in it, so without a check before
 // each the call runs every fill and is told only afterwards, at its return,
-// that the budget is over.
+// that the budget is over. Each fill here is longer than maxFuelBulkBytes,
+// so it gets a check rather than a charge.
 func TestCallBudgetStopsBulkInstructionsWithoutLoops(t *testing.T) {
 	const pages = 1024 // 64 MiB, the default limit
 	// Each fill covers all memory past the first page, which holds the
@@ -752,14 +741,177 @@ func TestCallBudgetStopsBulkInstructionsWithoutLoops(t *testing.T) {
 	}
 }
 
-// Every function starts with a check, every call is followed by one, and
-// every instruction whose work grows with an operand -- memory.grow and the
-// bulk memory and table instructions -- is preceded by one. Other
-// instructions are left alone, and the body is otherwise copied byte for
-// byte.
-func TestTerminationChecksArePlaced(t *testing.T) {
+// A memory.fill of a constant length is charged its length rather than
+// checked, but a body of many such fills still stops at the budget: each is
+// charged before it runs. Charged only at the start of the body, the fills
+// would run to its end, 2.5 GiB of them over all of linear memory, before a
+// check.
+func TestCallBudgetStopsConstantLengthFills(t *testing.T) {
+	const pages = 1024 // 64 MiB, the default limit
+	// Fill 2^20-1 bytes, the longest length charged rather than checked,
+	// at each MiB of memory but the first in turn.
+	var work []byte
+	for i := range 2500 {
+		work = appendS32(append(work, opI32Const), int32(1+i%63)<<20)
+		work = append(work, opI32Const, 0, opI32Const, 0xff, 0xff, 0x3f, opPrefixMisc, 11, 0)
+	}
+	inst, err := Instantiate(context.Background(), Config{
+		Name:   "constant-fills",
+		Module: plugin(pages, 1, work, []byte{0, opEnd}),
+		Ops:    &recordingOps{},
+		Limits: Limits{CallTimeout: 50 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatalf("instantiate: %v", err)
+	}
+	defer func() { _ = inst.Close(context.Background()) }()
+	start := time.Now()
+	_, err = inst.HandleEvents(context.Background(), nil)
+	if err == nil {
+		t.Fatalf("2,500 fills of 1 MiB returned successfully after %s", time.Since(start))
+	}
+	if !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	started, finished := markers(t, inst)
+	if !started {
+		t.Fatal("handle_events never started")
+	}
+	if finished {
+		t.Fatalf("all fills ran (%s); the call was stopped only at its return", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("budget took %s to fire", elapsed)
+	}
+}
+
+// The pass appends a global (the counter), a function (refuel) and its
+// type. A module that names any of them, which wazero would have refused
+// before they were added, is refused: a guest that could set the counter
+// would never be checked, and a guest that could call refuel could do so
+// in place of the charges.
+func TestGuestCannotNameWhatThePassAdds(t *testing.T) {
+	// One type, () -> (), one function, one table, no global: the counter
+	// is global 0, refuel function 1 and its type 1.
+	types := wasmSection(sectionType, 1, 0x60, 0, 0)
+	funcs := wasmSection(sectionFunction, 1, 0)
+	table := wasmSection(sectionTable, 1, refTypeFuncref, limitsMinOnly, 1)
+	codeOf := func(ins ...byte) []byte {
+		body := append([]byte{0}, ins...)
+		body = append(body, opEnd)
+		return wasmSection(sectionCode, append(appendU32([]byte{1}, uint32(len(body))), body...)...)
+	}
+	export := func(kind, idx byte) []byte {
+		return wasmSection(sectionExport, 1, 1, 'x', kind, idx)
+	}
+	refused := map[string][]byte{
+		"global.get":      wasmModule(types, funcs, codeOf(opGlobalGet, 0, 0x1a)),
+		"global.set":      wasmModule(types, funcs, codeOf(opI32Const, 0, opGlobalSet, 0)),
+		"call":            wasmModule(types, funcs, codeOf(opCall, 1)),
+		"ref.func":        wasmModule(types, funcs, codeOf(opRefFunc, 1, 0x1a)),
+		"call_indirect":   wasmModule(types, funcs, table, codeOf(opI32Const, 0, opCallIndirect, 1, 0)),
+		"block type":      wasmModule(types, funcs, codeOf(opBlock, 1, opEnd)),
+		"function type":   wasmModule(types, wasmSection(sectionFunction, 1, 1), codeOf()),
+		"import type":     wasmModule(types, wasmSection(sectionImport, 1, 1, 'm', 1, 'f', importFunc, 1)),
+		"export global":   wasmModule(types, funcs, export(importGlobal, 0), codeOf()),
+		"export function": wasmModule(types, funcs, export(importFunc, 1), codeOf()),
+		"start":           wasmModule(types, funcs, wasmSection(sectionStart, 1), codeOf()),
+		"element index":   wasmModule(types, funcs, table, wasmSection(sectionElement, 1, 0, opI32Const, 0, opEnd, 1, 1), codeOf()),
+		"element expr":    wasmModule(types, funcs, table, wasmSection(sectionElement, 1, 4, opI32Const, 0, opEnd, 1, opRefFunc, 1, opEnd), codeOf()),
+		"global init":     wasmModule(types, funcs, wasmSection(sectionGlobal, 1, 0x7f, 0, opGlobalGet, 0, opEnd), codeOf()),
+	}
+	for name, bin := range refused {
+		if _, err := boundModule(bin); !errors.Is(err, ErrAdmission) {
+			t.Errorf("%s: error = %v, want ErrAdmission", name, err)
+		}
+	}
+	// The same names one lower are the module's own and are accepted, and
+	// so is a module that declares a global of its own, which the counter
+	// follows.
+	accepted := map[string][]byte{
+		"call":          wasmModule(types, funcs, codeOf(opCall, 0)),
+		"call_indirect": wasmModule(types, funcs, table, codeOf(opI32Const, 0, opCallIndirect, 0, 0)),
+		"block type":    wasmModule(types, funcs, codeOf(opBlock, 0, opEnd)),
+		"export":        wasmModule(types, funcs, export(importFunc, 0), codeOf()),
+		"element":       wasmModule(types, funcs, table, wasmSection(sectionElement, 1, 0, opI32Const, 0, opEnd, 1, 0), codeOf()),
+		"own global":    wasmModule(types, funcs, wasmSection(sectionGlobal, 1, 0x7f, 1, opI32Const, 0, opEnd), codeOf(opGlobalGet, 0, 0x1a)),
+	}
+	ctx := context.Background()
+	rt := wazero.NewRuntime(ctx)
+	defer func() { _ = rt.Close(ctx) }()
+	for name, bin := range accepted {
+		bounded, err := boundModule(bin)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if _, err := rt.CompileModule(ctx, bounded); err != nil {
+			t.Errorf("%s: compile the bounded module: %v", name, err)
+		}
+	}
+}
+
+// A charge takes about 20 bytes and follows every call, which may take
+// two, so the pass refuses a module it would make more than
+// MaxRewriteGrowth times larger: wazero takes memory and time to compile
+// in proportion to the module it compiles.
+func TestRewriteGrowthIsBounded(t *testing.T) {
+	// Functions of 4,000 calls each, within the limit on blocks.
+	module := func(functions int) []byte {
+		types := wasmSection(sectionType, 1, 0x60, 0, 0)
+		funcs := appendU32(nil, uint32(functions))
+		funcs = append(funcs, make([]byte, functions)...)
+		body := append([]byte{0}, bytes.Repeat([]byte{opCall, 0}, 4000)...)
+		body = append(body, opEnd)
+		code := appendU32(nil, uint32(functions))
+		for range functions {
+			code = append(appendU32(code, uint32(len(body))), body...)
+		}
+		return wasmModule(types, wasmSection(sectionFunction, funcs...), wasmSection(sectionCode, code...))
+	}
+	_, err := boundModule(module(20))
+	want := fmt.Sprintf("more than %d times", MaxRewriteGrowth)
+	if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("160 KB of calls: error = %v, want an admission error with %q", err, want)
+	}
+	// One such function stays within the slack.
+	if _, err := boundModule(module(1)); err != nil {
+		t.Fatalf("8 KB of calls: %v", err)
+	}
+}
+
+// testFuel is where a module of one function and no globals keeps the
+// counter (global 0) and the refuel function (function 1).
+var testFuel = fuelSites{global: 0, refuel: 1}
+
+// testScan is the scan of such a module, with one type.
+func testScan() *moduleScan {
+	return &moduleScan{typeValues: []uint32{0}, functions: 1}
+}
+
+// charge is the code a charge of fuel inserts.
+func charge(fuel uint64) []byte { return testFuel.appendCharge(nil, fuel) }
+
+func join(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+// A function is charged at its start the fuel of its whole body, and after
+// every call the fuel of the rest of it. A memory.copy or memory.fill of a
+// constant length is charged its length's fuel before it, and
+// memory.grow, the other bulk and table instructions and a bulk
+// instruction of a length that is not constant get a check before them.
+// Other instructions are left alone, and the body is otherwise copied byte
+// for byte.
+func TestChargesAndChecksArePlaced(t *testing.T) {
 	check := []byte{0x03, 0x40, 0x0b}    // loop (empty) end
-	plain := []byte{opI32Const, 0, 0x1a} // i32.const 0, drop
+	plain := []byte{opI32Const, 0, 0x1a} // i32.const 0, drop: fuel 3
+	end := []byte{opEnd}                 // fuel 1
+	locals := []byte{1, 2, 0x7f}         // two i32 locals
 	bulk := map[string][]byte{
 		"memory.grow": {opMemoryGrow, 0},
 		"memory.init": {opPrefixMisc, 8, 0, 0},
@@ -778,53 +930,66 @@ func TestTerminationChecksArePlaced(t *testing.T) {
 		// the 0x01 after it as nop.
 		"simd 0xba": {opPrefixVec, 0xba, 0x01},
 	}
-	locals := []byte{1, 2, 0x7f} // two i32 locals
-	join := func(parts ...[]byte) []byte {
-		var out []byte
-		for _, p := range parts {
-			out = append(out, p...)
-		}
-		return out
-	}
-	for name, ins := range bulk {
-		body := join(locals, plain, ins, plain, []byte{opEnd})
-		want := join(locals, check, plain, check, ins, plain, []byte{opEnd})
-		got, err := (&moduleScan{}).boundBody(body)
+	place := func(name string, body, want []byte) {
+		t.Helper()
+		got, err := testScan().boundBody(body)
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Errorf("%s: %v", name, err)
+			return
 		}
 		if !bytes.Equal(got, want) {
-			t.Errorf("%s: got % x, want % x", name, got, want)
+			t.Errorf("%s:\n got % x\nwant % x", name, got, want)
 		}
 	}
-	// A call is followed by a check, which runs when it returns.
+	// The length of these is not a constant: a drop comes before them.
+	for name, ins := range bulk {
+		fuel := uint64(3 + len(ins) + 3 + 1)
+		place(name, join(locals, plain, ins, plain, end),
+			join(locals, charge(fuel), plain, check, ins, plain, end))
+	}
+	for name, ins := range unchecked {
+		fuel := uint64(3 + len(ins) + 1)
+		place(name, join(locals, plain, ins, end), join(locals, charge(fuel), plain, ins, end))
+	}
+	// A call is followed by a charge of what is left of the body.
 	for name, ins := range map[string][]byte{
 		"call":          {opCall, 0},
 		"call_indirect": {opCallIndirect, 0, 0},
 	} {
-		body := join(locals, plain, ins, plain, []byte{opEnd})
-		want := join(locals, check, plain, ins, check, plain, []byte{opEnd})
-		if got, err := (&moduleScan{}).boundBody(body); err != nil || !bytes.Equal(got, want) {
-			t.Errorf("%s: got % x (%v), want % x", name, got, err, want)
-		}
+		fuel := uint64(3 + len(ins) + 3 + 1)
+		place(name, join(locals, plain, ins, plain, end),
+			join(locals, charge(fuel), plain, ins, charge(3+1), plain, end))
 	}
-	// Each of two bulk instructions in a row gets its own check.
-	fill := bulk["memory.fill"]
-	body := join(locals, fill, fill, []byte{opEnd})
-	want := join(locals, check, check, fill, check, fill, []byte{opEnd})
-	if got, err := (&moduleScan{}).boundBody(body); err != nil || !bytes.Equal(got, want) {
-		t.Errorf("two fills: got % x (%v), want % x", got, err, want)
+	// A memory.fill or memory.copy of a constant length is charged its
+	// length, one for every 16 bytes and one more, and the rest of the
+	// body; a second one is charged again.
+	operands := []byte{opI32Const, 0, opI32Const, 0}
+	fill := []byte{opPrefixMisc, 11, 0}
+	n32 := []byte{opI32Const, 32}
+	place("constant fills", join(locals, operands, n32, fill, operands, n32, fill, end),
+		join(locals, charge(2*(4+2+3)+1), operands, n32, charge(3+4+2+3+1+3), fill,
+			operands, n32, charge(3+1+3), fill, end))
+	// A length past maxFuelBulkBytes, or negative, gets a check.
+	for name, n := range map[string][]byte{
+		"2^20":    {opI32Const, 0x80, 0x80, 0xc0, 0x00},
+		"-1":      {opI32Const, 0x7f},
+		"5 bytes": {opI32Const, 0x80, 0x80, 0x80, 0x80, 0x00},
+	} {
+		fuel := uint64(len(operands) + len(n) + 3 + 1)
+		place("fill of "+name, join(locals, operands, n, fill, end),
+			join(locals, charge(fuel), operands, n, check, fill, end))
 	}
-	for name, ins := range unchecked {
-		body := join(locals, plain, ins, []byte{opEnd})
-		want := join(locals, check, plain, ins, []byte{opEnd})
-		got, err := (&moduleScan{}).boundBody(body)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if !bytes.Equal(got, want) {
-			t.Errorf("%s: got % x, want % x", name, got, want)
-		}
+	// A load or store weighs fuelPerMemoryAccess more than its bytes.
+	load := []byte{0x28, 2, 0} // i32.load
+	place("i32.load", join(locals, plain[:2], load, plain[2:], end),
+		join(locals, charge(2+3+fuelPerMemoryAccess+1+1), plain[:2], load, plain[2:], end))
+	// A body that starts with a loop is checked at its head and not
+	// charged at its start.
+	place("loop first", join(locals, check, plain, end), join(locals, check, plain, end))
+	// A charge above FuelPerCheck takes the counter below zero whatever it
+	// holds, so it is written as FuelPerCheck+1.
+	if got, want := charge(FuelPerCheck+100), charge(FuelPerCheck+1); !bytes.Equal(got, want) {
+		t.Errorf("a charge past FuelPerCheck: got % x, want % x", got, want)
 	}
 }
 
@@ -848,33 +1013,46 @@ func repeatedBody(seq []byte, n int) []byte {
 // wazero's compiler takes time that grows with the square of the blocks,
 // loops and ifs in one function, and memory that grows with the mutable
 // globals times its calls, so a function may hold at most
-// MaxFunctionBlocks, counting the check at its start and the one after each
-// call.
+// MaxFunctionBlocks, counting each charge of the counter, an if with a
+// call in it, twice, and a check before a bulk instruction once.
 func TestTooManyBlocksInAFunctionAreRefused(t *testing.T) {
 	want := fmt.Sprintf("more than %d blocks, loops and ifs", MaxFunctionBlocks)
-	for name, seq := range map[string][]byte{
-		"blocks": {opBlock, blockTypeEmpty, opEnd},
-		"loops":  {opLoop, blockTypeEmpty, opEnd},
-		"ifs":    {opI32Const, 0, opIf, blockTypeEmpty, opEnd},
-		"calls":  {opCall, 0},
-		// A check follows each call_indirect and precedes each memory.grow
-		// and bulk instruction.
-		"call_indirects": {opI32Const, 0, opCallIndirect, 0, 0},
-		"memory.grows":   {opI32Const, 0, opMemoryGrow, 0, 0x1a},
-		"memory.fills":   {opI32Const, 0, opI32Const, 0, opI32Const, 0, opPrefixMisc, 11, 0},
+	zeros := []byte{opI32Const, 0, opI32Const, 0}
+	nops := bytes.Repeat([]byte{0x01}, 20)
+	for name, tt := range map[string]struct {
+		seq    []byte
+		weight int
+	}{
+		"blocks": {[]byte{opBlock, blockTypeEmpty, opEnd}, 1},
+		"loops":  {[]byte{opLoop, blockTypeEmpty, opEnd}, 1},
+		"ifs":    {[]byte{opI32Const, 0, opIf, blockTypeEmpty, opEnd}, 1},
+		// The nops keep the charges within MaxRewriteGrowth.
+		"calls": {join([]byte{opCall, 0}, nops), chargeBlocks},
+		// A charge follows each call_indirect, a check precedes each
+		// memory.grow and each memory.fill of a length that is not
+		// constant, and a charge each memory.fill of a constant one.
+		"call_indirects":        {join([]byte{opI32Const, 0, opCallIndirect, 0, 0}, nops), chargeBlocks},
+		"memory.grows":          {[]byte{opI32Const, 0, opMemoryGrow, 0, 0x1a}, 1},
+		"memory.fills":          {join(zeros, []byte{opI32Const, 0, 0x45, opPrefixMisc, 11, 0}), 1},
+		"constant memory.fills": {join(zeros, []byte{opI32Const, 0, opPrefixMisc, 11, 0}), chargeBlocks},
 	} {
-		// The check at the start of the function makes one more.
-		_, err := boundModule(repeatedBody(seq, MaxFunctionBlocks))
+		// A body that does not start with a loop is charged at its start.
+		start := chargeBlocks
+		if tt.seq[0] == opLoop {
+			start = 0
+		}
+		fits := (MaxFunctionBlocks - start) / tt.weight
+		_, err := boundModule(repeatedBody(tt.seq, fits+1))
 		if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: error = %v, want an admission error with %q", name, err, want)
 		}
-		if _, err := boundModule(repeatedBody(seq, MaxFunctionBlocks-1)); err != nil {
+		if _, err := boundModule(repeatedBody(tt.seq, fits)); err != nil {
 			t.Errorf("%s: a function at the limit was refused: %v", name, err)
 		}
 	}
-	// A block and a call, with the check after it, make two.
-	mixed := []byte{opBlock, blockTypeEmpty, opEnd, opCall, 0}
-	if _, err := boundModule(repeatedBody(mixed, MaxFunctionBlocks/2)); !errors.Is(err, ErrAdmission) {
+	// A block and a call, with the charge after it, make three.
+	mixed := join([]byte{opBlock, blockTypeEmpty, opEnd, opCall, 0}, nops)
+	if _, err := boundModule(repeatedBody(mixed, MaxFunctionBlocks/3)); !errors.Is(err, ErrAdmission) {
 		t.Errorf("blocks and calls over the limit together: error = %v, want ErrAdmission", err)
 	}
 }
@@ -903,8 +1081,8 @@ func TestMultiValueBlocksCountTheirTypesValues(t *testing.T) {
 		return wasmModule(wasmSection(sectionType, types...),
 			wasmSection(sectionFunction, 1, 0), wasmSection(sectionCode, code...))
 	}
-	// The check at the start and each loop with its type's 1,000 values.
-	over := MaxFunctionBlocks / (params + 1)
+	// The charge at the start and each loop with its type's 1,000 values.
+	over := (MaxFunctionBlocks - chargeBlocks) / (params + 1)
 	_, err := boundModule(module(over + 1))
 	want := fmt.Sprintf("more than %d blocks, loops and ifs", MaxFunctionBlocks)
 	if !errors.Is(err, ErrAdmission) || !strings.Contains(err.Error(), want) {

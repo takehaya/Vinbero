@@ -1837,18 +1837,29 @@ preempted, so until it gets there the goroutine running it holds its thread, and
 waits for it with every other goroutine of the daemon stopped. Code without loops is not short for that:
 a function that calls itself twice doubles the work with every level, a function that calls itself and
 then runs straight-line code runs that code once for every frame as the calls return, and a function
-body can repeat a `memory.fill` of the whole linear memory many times. Before compiling a module, the
-host therefore puts an empty loop at the start of every function, after every `call` and
-`call_indirect`, and before every `memory.grow` and bulk memory or table instruction (`memory.init`,
-`memory.copy`, `memory.fill`, `table.init`, `table.copy`, `table.grow`, `table.fill`). Between two
-checks the guest then runs at most the code of one function body once and one such instruction, so the
-work is bounded by the size of the module and by the memory and table limits, and the budget stops such
-a guest too, although an instruction that has started, such as one `memory.fill`, still runs to its end.
-Each check leaves guest code for the host and comes back, and a function call passes two checks, at
-the start of the callee and after the call, so function calls in the guest cost more than before: a
-call to an empty function took about three times as long when measured on x86-64. The inserted loops
-move the code, so the host does not use DWARF sections, and the stack trace
-of a trap shows no source lines.
+body can repeat a `memory.fill` of the whole linear memory many times. An empty loop at the start of
+every function and after every call would make wazero check there, but each check leaves guest code
+for the host and comes back, and a call passes two of them: that made a call into the route composition
+example (`sdk/examples/cplane-route-composition`, built with Go) 30 to 40 percent slower.
+
+So before compiling a module the host gives it a counter, a global the guest cannot name, and charges
+it where those checks would go. At the start of every function that does not start with a loop, and
+after every `call` and `call_indirect`, the guest subtracts from the counter the most work the rest of
+the function body can do: its bytes of code, with each load and store weighing 16 more. Code in a body
+moves only forward unless it branches back to the head of a loop, where wazero checks anyway, so no
+path does more than that before the next charge. Only when the counter goes below zero does the guest
+pass a check, an empty loop, and set the counter back to 2^19. Before a `memory.copy` or `memory.fill`
+whose length is a constant below 1 MiB the guest also charges that length, one for every 16 bytes.
+Before every other `memory.grow` and bulk memory or table instruction (`memory.init`, `memory.copy`,
+`memory.fill`, `table.init`, `table.copy`, `table.grow`, `table.fill`) the host puts a check. Between
+two checks the guest then does at most 2^19 units of work, plus the code of one function body once and
+one such instruction, so the budget stops such a guest too, although an instruction that has started,
+such as one `memory.fill`, still runs to its end. On a loaded x86-64 host straight-line code took at
+most 8.6 ns a byte, and loads that each miss the cache 3 to 9 ns a unit, so 2^19 units take about
+5 ms: a guest stopped by its budget returned at most 6.3 ms late. A charge is a few instructions,
+and a call into the route composition example took 2 to 3 percent longer than without any of this
+(3,800 sessions, one ISD change per call). The rewritten code is at other offsets, so the host does
+not use DWARF sections, and the stack trace of a trap shows no source lines.
 
 instantiate itself also runs under the same budget. By the spec, a WebAssembly start section runs
 during instantiate, so it is guest code too. Without a budget, a module that loops forever in its

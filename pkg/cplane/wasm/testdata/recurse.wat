@@ -1,6 +1,6 @@
 ;; Makes about 2^31 calls without a loop: $f calls itself twice per level,
 ;; 30 levels deep. wazero checks for a closed module only at the head of a
-;; loop, so without the checks the host inserts at every function entry and
+;; loop, so without the charges the host inserts at every function entry and
 ;; after every call the call budget would not stop this, and the daemon's
 ;; garbage collector would wait for it to finish with every other goroutine
 ;; stopped.

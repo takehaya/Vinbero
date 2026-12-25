@@ -26,10 +26,11 @@ type Limits struct {
 	//
 	// wazero has no fuel metering: the only way to stop a running guest is
 	// to cancel its context, which closes the module. wazero notices that at
-	// the head of a loop, and the host adds such a check at the start of
-	// every function, after every call and before memory.grow and every
-	// bulk instruction (terminationCheck), so code without loops is stopped
-	// too. A call that overruns therefore costs the instance, not just the
+	// the head of a loop. The host charges a counter at the start of every
+	// function and after every call, and checks when it runs out, and
+	// checks before memory.grow and every bulk instruction whose length is
+	// not a small constant (terminationCheck), so code without loops is
+	// stopped too. A call that overruns therefore costs the instance, not just the
 	// call, and the plugin is re-instantiated and replayed. Budgets are per
 	// call rather than per batch of work for that reason -- a long replay is
 	// delivered in chunks so each chunk gets its own budget, instead of one

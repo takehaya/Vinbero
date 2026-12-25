@@ -71,8 +71,10 @@ var errMalformed = errors.New("malformed module")
 // table.grow past the limit fails the way the specification says a failed
 // grow does, by returning -1 to the guest.
 //
-// It also inserts the termination checks described at terminationCheck, so
-// that the call timeout stops a guest that runs without loops.
+// It also inserts the counter and the termination checks described at
+// terminationCheck, so that the call timeout stops a guest that runs
+// without loops, and refuses a module that names the global, function or
+// type it adds for them.
 func boundModule(bin []byte) ([]byte, error) {
 	if len(bin) < len(wasmHeader) || string(bin[:len(wasmHeader)]) != string(wasmHeader) {
 		return nil, fmt.Errorf("%w: not a WebAssembly 1.0 binary", ErrAdmission)
@@ -87,7 +89,35 @@ func boundModule(bin []byte) ([]byte, error) {
 			return nil, fmt.Errorf("%w: %w", ErrAdmission, err)
 		}
 	}
+	out = scan.addFuelGlobal(out, sectionCode)
+	if limit := MaxRewriteGrowth*len(bin) + rewriteSlack; len(out) > limit {
+		return nil, fmt.Errorf("%w: the termination checks would make the module %d bytes, more than %d times its %d bytes and %d more, the limit", ErrAdmission, len(out), MaxRewriteGrowth, len(bin), rewriteSlack)
+	}
 	return out, nil
+}
+
+// addFuelGlobal appends a global section holding only the counter before a
+// section of the given id, if the module has functions, has no global
+// section of its own and the section is one that comes after it.
+func (s *moduleScan) addFuelGlobal(out []byte, id byte) []byte {
+	if s.functions == 0 || s.fuelGlobalAdded || id == sectionCustom || sectionOrder[id] <= sectionOrder[sectionGlobal] {
+		return out
+	}
+	s.fuelGlobalAdded = true
+	payload := append([]byte{1}, fuelGlobal()...)
+	out = append(out, sectionGlobal)
+	out = appendU32(out, uint32(len(payload)))
+	return append(out, payload...)
+}
+
+// appendItem returns a vector section's payload, which check has read,
+// with one more item, b, at its end.
+func appendItem(payload, b []byte) []byte {
+	r := &wasmReader{b: payload}
+	n, _ := r.u32()
+	out := appendU32(make([]byte, 0, len(payload)+len(b)+5), n+1)
+	out = append(out, payload[r.off:]...)
+	return append(out, b...)
 }
 
 // boundSection reads one section and appends it, rewritten if it needs to
@@ -108,6 +138,7 @@ func (s *moduleScan) boundSection(r *wasmReader, out []byte) ([]byte, error) {
 	if err := s.checkItemCount(id, payload); err != nil {
 		return nil, err
 	}
+	out = s.addFuelGlobal(out, id)
 	var bounded []byte
 	switch id {
 	case sectionTable:
@@ -116,6 +147,8 @@ func (s *moduleScan) boundSection(r *wasmReader, out []byte) ([]byte, error) {
 		if bounded, err = s.boundCode(payload); err != nil {
 			err = fmt.Errorf("code section: %w", err)
 		}
+	case sectionType, sectionFunction, sectionGlobal:
+		bounded, err = s.addFuelItem(id, payload)
 	default:
 		if err := s.checkSection(id, payload); err != nil {
 			return nil, fmt.Errorf("section %d: %w", id, err)
@@ -128,6 +161,29 @@ func (s *moduleScan) boundSection(r *wasmReader, out []byte) ([]byte, error) {
 	out = append(out, id)
 	out = appendU32(out, uint32(len(bounded)))
 	return append(out, bounded...), nil
+}
+
+// addFuelItem reads a type, function or global section and appends to it
+// what the counter needs: the type and the function of refuel, and the
+// counter itself. A module without functions is left as it is.
+func (s *moduleScan) addFuelItem(id byte, payload []byte) ([]byte, error) {
+	if err := s.checkSection(id, payload); err != nil {
+		return nil, fmt.Errorf("section %d: %w", id, err)
+	}
+	switch {
+	case id == sectionType:
+		// The type is appended whether or not the module has functions:
+		// the function section, which tells, comes after.
+		return appendItem(payload, []byte{0x60, 0, 0}), nil
+	case s.functions == 0:
+		return payload, nil
+	case id == sectionFunction:
+		// refuelType is the count of the module's own types.
+		return appendItem(payload, appendU32(nil, s.refuelType())), nil
+	default:
+		s.fuelGlobalAdded = true
+		return appendItem(payload, fuelGlobal()), nil
+	}
 }
 
 // tableType is one entry of the table section.
