@@ -82,6 +82,7 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 		// the earlier programs forwarding with nobody updating their maps.
 		(&Vinbero{linkPinDir: linkPinDir, logger: logger}).detachLeftoverLinksLocked()
 	}
+	warnIgnoredSettings(cfg, logger)
 	if err := configureStartupBumXDP(cfg, logger); err != nil {
 		return nil, err
 	}
@@ -135,6 +136,17 @@ func NewVinbero(cfg *config.Config, logger *zap.Logger) (*Vinbero, error) {
 	}
 	v.startBumFlood(pinned)
 	return v, nil
+}
+
+// warnIgnoredSettings warns about a setting that is read and has no
+// effect. settings.entries.max_segments is one: a segment list holds
+// bpf.MaxSegments segments, fixed when the data plane is built. A config
+// that sets it to another value still starts, as it always did.
+func warnIgnoredSettings(cfg *config.Config, logger *zap.Logger) {
+	if n := cfg.Setting.Entries.MaxSegments; n != bpf.MaxSegments {
+		logger.Warn("settings.entries.max_segments has no effect: a segment list holds at most the number of segments the data plane is built with",
+			zap.Int("max_segments", n), zap.Int("in_effect", bpf.MaxSegments))
+	}
 }
 
 func configureStartupBumXDP(cfg *config.Config, logger *zap.Logger) error {

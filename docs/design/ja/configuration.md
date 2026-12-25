@@ -261,7 +261,7 @@ settings:
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` はこの 8 倍) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` と `ad_cache_map` (どちらも proxy circuit がキー) |
-| `max_segments` | `10` | SRv6 segment list の最大長 |
+| `max_segments` | `10` | 効果はありません。segment list は最大 10 個で、data plane の build 時に決まります。別の値も受け付け、vinberod は起動時に warning を出します |
 
 ```yaml
 settings:
@@ -270,7 +270,6 @@ settings:
       capacity: 8192
     fdb:
       capacity: 65536
-    max_segments: 10
 ```
 
 ### `settings.cplane_plugins.*`
