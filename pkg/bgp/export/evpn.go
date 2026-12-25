@@ -112,7 +112,10 @@ type EVPNExporter struct {
 	srcLocator string
 	logger     *zap.Logger
 	bds        map[uint16]*bdState
-	irbCfg     map[uint16]*BDIRBExportConfig
+	// bdsByRD indexes bds by canonical RD, so an enable finds the other
+	// bridge domains with its RD without a walk of bds.
+	bdsByRD map[string]map[uint16]struct{}
+	irbCfg  map[uint16]*BDIRBExportConfig
 	// es maps a locally-attached Ethernet Segment ID to the RD and address its
 	// RT4 was advertised with, so DisableES can build the withdraw key and
 	// EnableES can tell a changed address. RT4 carries no SRv6 SID, so there is
@@ -188,6 +191,7 @@ func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manag
 		nextHop:  nextHop,
 		logger:   logger.Named("bgp.export.evpn"),
 		bds:      make(map[uint16]*bdState),
+		bdsByRD:  make(map[string]map[uint16]struct{}),
 		irbCfg:   make(map[uint16]*BDIRBExportConfig),
 		es:       make(map[[bpf.ESILen]byte]esAdvert),
 	}
@@ -219,6 +223,53 @@ func (e *EVPNExporter) warnSourceLocatorMismatchLocked(b vrfbgp.Binding, bdID ui
 		zap.String("vrf", b.VRFName), zap.Uint16("bd_id", bdID),
 		zap.String("default_locator", b.DefaultLocator), zap.String("source_locator", e.srcLocator),
 		zap.String("derived_source", remoteSrc), zap.String("outer_source", src.Prefix.Masked().Addr().String()))
+}
+
+// warnSharedRDLocked reports another enabled bridge domain with b's RD. Their
+// RT3s have one key (the RD and Ethernet Tag 0), so the later one replaces
+// the other's (readvertiseSharedRT3Locked brings it back when that one is
+// withdrawn); their RT2s for one MAC have one key too. RFC 7432 Sec. 7.9
+// gives each MAC-VRF an RD of its own. Both stay enabled, as before. The
+// caller holds e.mu.
+func (e *EVPNExporter) warnSharedRDLocked(b vrfbgp.Binding, bdID uint16) {
+	for other := range e.bdsByRD[vpnid.Canonical(b.RD)] {
+		if other == bdID {
+			continue
+		}
+		e.logger.Warn("EVPN bridge domains share an RD; the later RT3 replaces the other's, so remote PEs flood BUM to one of them only. Give each bridge domain an RD of its own",
+			zap.String("vrf", b.VRFName), zap.Uint16("bd_id", bdID), zap.String("rd", b.RD),
+			zap.String("other_vrf", e.bds[other].binding.VRFName), zap.Uint16("other_bd_id", other))
+	}
+}
+
+// readvertiseSharedRT3Locked advertises again the RT3 of the other enabled
+// bridge domains with rd, after the RT3 of bdID was withdrawn: it had their
+// key, so the withdrawal took theirs too. The caller holds e.mu.
+func (e *EVPNExporter) readvertiseSharedRT3Locked(bdID uint16, rd string) {
+	for other := range e.bdsByRD[vpnid.Canonical(rd)] {
+		if st := e.bds[other]; other != bdID && st != nil {
+			st.rt3Advertised = false
+			e.pushRT3Locked(other, st)
+		}
+	}
+}
+
+// indexBDRDLocked records bdID under rd in bdsByRD. The caller holds e.mu.
+func (e *EVPNExporter) indexBDRDLocked(bdID uint16, rd string) {
+	k := vpnid.Canonical(rd)
+	if e.bdsByRD[k] == nil {
+		e.bdsByRD[k] = make(map[uint16]struct{})
+	}
+	e.bdsByRD[k][bdID] = struct{}{}
+}
+
+// unindexBDRDLocked drops bdID from rd in bdsByRD. The caller holds e.mu.
+func (e *EVPNExporter) unindexBDRDLocked(bdID uint16, rd string) {
+	k := vpnid.Canonical(rd)
+	delete(e.bdsByRD[k], bdID)
+	if len(e.bdsByRD[k]) == 0 {
+		delete(e.bdsByRD, k)
+	}
 }
 
 // esAdvert is what an Ethernet Segment's RT4 was advertised with: the RD and
@@ -550,7 +601,12 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		waitingHosts:    make(map[bgp.EVPNMACKey]struct{}),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 	}
+	if prior := e.bds[bdID]; prior != nil {
+		e.unindexBDRDLocked(bdID, prior.binding.RD)
+	}
+	e.warnSharedRDLocked(b, bdID)
 	e.bds[bdID] = st
+	e.indexBDRDLocked(bdID, b.RD)
 	e.pushRT3Locked(bdID, st)
 	e.logger.Info("bridge domain enabled for EVPN auto advertise",
 		zap.String("vrf", b.VRFName), zap.Uint16("bd_id", bdID), zap.String("rd", b.RD),
@@ -696,6 +752,7 @@ func (e *EVPNExporter) Detach() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	clear(e.bds)
+	clear(e.bdsByRD)
 	clear(e.irbCfg)
 	clear(e.es)
 }
@@ -706,6 +763,7 @@ func (e *EVPNExporter) withdrawBDRoutesLocked(bdID uint16, st *bdState) {
 			bgp.EVPNMcastKey{RD: st.binding.RD, EthernetTag: 0}); err != nil {
 			e.logger.Warn("withdraw RT3 on disable", zap.Uint16("bd_id", bdID), zap.Error(err))
 		}
+		e.readvertiseSharedRT3Locked(bdID, st.binding.RD)
 	}
 	keys := slices.Collect(maps.Keys(st.advertised))
 	for key := range st.advertisedHosts {
@@ -749,6 +807,7 @@ func (e *EVPNExporter) disableBDLocked(bdID uint16, policy recordPolicy) {
 	_ = e.removeL2SID(st.sid, policy)
 	_ = e.removeL2SID(st.dt2mSID, policy)
 	delete(e.bds, bdID)
+	e.unindexBDRDLocked(bdID, st.binding.RD)
 	e.logger.Info("bridge domain disabled for EVPN auto advertise", zap.Uint16("bd_id", bdID))
 }
 

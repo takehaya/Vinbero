@@ -17,14 +17,12 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
-// srPolicySourcesPort is the port of the receiving session.
-const srPolicySourcesPort = 10195
-
 // Two peers announce one SR Policy NLRI over real sessions. Each path arrives
 // as its own event with its own source and originator, and when one peer goes
 // away only its path is withdrawn: the other is not delivered again.
 func TestSubscribe_SRPolicyPathsOfTwoPeers(t *testing.T) {
 	ctx := context.Background()
+	srPolicySourcesPort := gobgp.FreePort(t) // the port of the receiving session
 	receiver := gobgp.NewSession(zap.NewNop())
 	if err := receiver.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.9", ListenPort: srPolicySourcesPort}); err != nil {
 		t.Fatalf("receiver Start: %v", err)
@@ -67,7 +65,7 @@ func TestSubscribe_SRPolicyPathsOfTwoPeers(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("receiver AddPeer %s: %v", p.addr, err)
 		}
-		p.srv = startSRPolicyPeer(t, p.addr, p.routerID)
+		p.srv = startSRPolicyPeer(t, p.addr, p.routerID, srPolicySourcesPort)
 	}
 	for _, p := range peers {
 		waitFor(t, "the SR Policy of "+p.addr, 30*time.Second, func() bool { return len(received(p.addr, 1, false)) > 0 })
@@ -96,8 +94,8 @@ func TestSubscribe_SRPolicyPathsOfTwoPeers(t *testing.T) {
 }
 
 // startSRPolicyPeer runs a plain gobgp on addr that announces one SR Policy
-// to the receiving session.
-func startSRPolicyPeer(t *testing.T, addr, routerID string) *gobgpsrv.BgpServer {
+// to the receiving session on receiverPort.
+func startSRPolicyPeer(t *testing.T, addr, routerID string, receiverPort int32) *gobgpsrv.BgpServer {
 	t.Helper()
 	ctx := context.Background()
 	srv := gobgpsrv.NewBgpServer()
@@ -112,7 +110,7 @@ func startSRPolicyPeer(t *testing.T, addr, routerID string) *gobgpsrv.BgpServer 
 	if err := srv.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: srPolicySourcesPort, LocalAddress: addr,
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(receiverPort), LocalAddress: addr,
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_IP6, Safi: gobgpapi.Family_SAFI_SR_POLICY},

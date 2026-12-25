@@ -315,8 +315,8 @@ func decodeSegment(seg gobgppkt.TunnelEncapSubTLVInterface) (netip.Addr, bgp.SRP
 	switch s := seg.(type) {
 	case *gobgppkt.SegmentTypeB:
 		addr, ok := netip.AddrFromSlice(s.SID)
-		if !ok || !addr.Is6() {
-			return netip.Addr{}, bgp.SRPolicySegmentMeta{}, "is of Type B but its SID is not an IPv6 address"
+		if !ok || !usableSegmentSID(addr) {
+			return netip.Addr{}, bgp.SRPolicySegmentMeta{}, "is of Type B but its SID is not a global-scope IPv6 unicast address"
 		}
 		return addr, decodeSegmentTypeBMeta(s), ""
 	case *gobgppkt.SegmentTypeA:
@@ -334,6 +334,12 @@ func segmentTypeCode(seg gobgppkt.TunnelEncapSubTLVInterface) string {
 		return "?"
 	}
 	return strconv.Itoa(int(b[0]))
+}
+
+// usableSegmentSID reports whether addr can be a segment of an SRv6 segment
+// list: a global-scope IPv6 unicast address that is not IPv4-mapped.
+func usableSegmentSID(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && addr.IsGlobalUnicast()
 }
 
 func decodeSegmentTypeBMeta(b *gobgppkt.SegmentTypeB) bgp.SRPolicySegmentMeta {

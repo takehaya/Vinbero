@@ -89,6 +89,29 @@ func TestForgetPortMACsKeepsWhatATCModeBridgeHolds(t *testing.T) {
 	}
 }
 
+// A MAC the bridge holds on another port than the lost one goes: XDP saw the
+// host move to the lost port without the bridge, and the bridge's later
+// removal of its old port's entry leaves the entry on the lost port and its
+// RT2.
+func TestForgetPortMACsRemovesWhatTheBridgeHoldsOnAnotherPort(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink) // bridge 10 of BD 100, tc mode
+	moved := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 3}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {moved}}
+	w.neighList = func(int, int) ([]netlink.Neigh, error) {
+		return []netlink.Neigh{{LinkIndex: 3, MasterIndex: 10, HardwareAddr: net.HardwareAddr(moved.Mac[:]),
+			State: netlink.NUD_REACHABLE, Flags: netlink.NTF_MASTER}}, nil
+	}
+	n, err := w.ForgetPortMACs(func(oif uint32) bool { return oif == 5 })
+	if n != 1 || err != nil {
+		t.Fatalf("ForgetPortMACs = %d, %v; want 1, nil", n, err)
+	}
+	want := []macEvent{{bdID: 100, mac: net.HardwareAddr(moved.Mac[:]).String(), added: false}}
+	if !slices.Equal(sink.events, want) {
+		t.Errorf("sink events = %+v, want %+v", sink.events, want)
+	}
+}
+
 // When the bridges' FDB cannot be read, the MACs of tc-mode BDs stay and the
 // caller is told to try again.
 func TestForgetPortMACsAsksForARetryWithoutTheBridgeFDB(t *testing.T) {

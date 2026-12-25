@@ -163,8 +163,8 @@ type Applier struct {
 	mupT1ST      map[mupT1STKey]*mupSessionState
 	mupT2ST      map[mupT2STKey]*mupSessionState
 	mupSlots     mupSlotTable
-	mupISD       map[mupISDKey]mupISDEntry
-	mupDSD       map[mupDSDKey]mupDSDEntry
+	mupISD       map[mupISDKey]*mupISDEntry
+	mupDSD       map[mupDSDKey]*mupDSDEntry
 	mupGateRefs  map[mupGateKey]int
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]struct{}
@@ -241,8 +241,8 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		evpn:         newEVPNTable(),
 		mupT1ST:      make(map[mupT1STKey]*mupSessionState),
 		mupT2ST:      make(map[mupT2STKey]*mupSessionState),
-		mupISD:       make(map[mupISDKey]mupISDEntry),
-		mupDSD:       make(map[mupDSDKey]mupDSDEntry),
+		mupISD:       make(map[mupISDKey]*mupISDEntry),
+		mupDSD:       make(map[mupDSDKey]*mupDSDEntry),
 		mupGateRefs:  make(map[mupGateKey]int),
 		mupGateDebt:  make(map[mupGateKey]int),
 		mupT1STStale: make(map[mupT1STEntry]struct{}),
@@ -394,7 +394,7 @@ func (a *Applier) Apply(ev bgp.RouteEvent) {
 	case ev.EVPN != nil:
 		a.applyEVPN(ev)
 	case ev.MUP != nil:
-		a.applyMUP(ev.Family, ev.MUP, ev.Source, ev.IsWithdraw)
+		a.applyMUP(ev.Family, ev.MUP, mupPathOrigin{source: ev.Source, llgrStale: ev.LLGRStale}, ev.IsWithdraw)
 	}
 }
 

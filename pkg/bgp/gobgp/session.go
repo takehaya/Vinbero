@@ -736,7 +736,29 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		zap.Uint32("peer_asn", p.PeerASN),
 		zap.Bool("needs_soft_reset_in", resp.GetNeedsSoftResetIn()),
 	)
-	return bgp.UpdatePeerResult{NeedsSoftResetIn: resp.GetNeedsSoftResetIn()}, nil
+	return s.softResetInAfterUpdate(ctx, srv, afterAddr, resp.GetNeedsSoftResetIn(), doSoftResetIn)
+}
+
+// softResetInAfterUpdate does the inbound soft reset that an update asked for
+// and GoBGP says it needs (the peer's policy differs from the one GoBGP
+// stored at the peer's last add or update). GoBGP's UpdatePeer only reports the need and never reads
+// DoSoftResetIn, so the reset is done here. The result says whether a reset
+// is still needed; a failed reset wraps bgp.ErrPeerSoftResetFailed, because
+// the update itself is in effect.
+func (s *Session) softResetInAfterUpdate(ctx context.Context, srv *gobgpsrv.BgpServer, addr string, needed, asked bool) (bgp.UpdatePeerResult, error) {
+	if !needed || !asked {
+		return bgp.UpdatePeerResult{NeedsSoftResetIn: needed}, nil
+	}
+	if err := srv.ResetPeer(ctx, &gobgpapi.ResetPeerRequest{
+		Address:   addr,
+		Soft:      true,
+		Direction: gobgpapi.ResetPeerRequest_DIRECTION_IN,
+	}); err != nil {
+		return bgp.UpdatePeerResult{NeedsSoftResetIn: true},
+			fmt.Errorf("%w: soft-reset in (%s): %w", bgp.ErrPeerSoftResetFailed, addr, err)
+	}
+	s.logger.Info("BGP peer soft-reset in after update", zap.String("neighbor", addr))
+	return bgp.UpdatePeerResult{}, nil
 }
 
 func (s *Session) updatePendingUnnumbered(key string, p bgp.PeerConfig, pgPtr *bgp.PeerGroupConfig) (bool, error) {

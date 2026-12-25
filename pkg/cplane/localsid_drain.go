@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -266,10 +267,8 @@ func (l *LocalSIDSet) handover(owner bpf.OwnerTag, got AllocatedSID, want LocalS
 	if err := l.setInstalled(owner, installed); err != nil {
 		return AllocatedSID{}, err
 	}
+	// setInstalled ran the hook for got's VRF, which got stopped answering.
 	_ = l.changed(installed.decapVRF, nil)
-	if got.decapVRF != "" && got.decapVRF != installed.decapVRF {
-		_ = l.changed(got.decapVRF, nil)
-	}
 	l.logger.Info("handed a local SID over to a new address; the old one drains",
 		zap.String("owner", string(owner)), zap.String("name", want.Name),
 		zap.String("old_sid", got.SID.String()), zap.String("sid", installed.SID.String()))
@@ -395,8 +394,10 @@ func (l *LocalSIDSet) setInstalled(owner bpf.OwnerTag, installed AllocatedSID) e
 	}
 	l.mu.Lock()
 	l.live[owner][installed.Name] = installed
-	l.applyDrainsLocked(owner, to)
+	ended := l.applyDrainsLocked(owner, to)
 	l.mu.Unlock()
+	// The caller runs the hook for installed's own VRF.
+	l.notifyEndedDrains(owner, ended, installed.decapVRF)
 	return nil
 }
 
@@ -435,8 +436,9 @@ func (l *LocalSIDSet) settleReleasedLocked(owner bpf.OwnerTag, desired []LocalSI
 		return fmt.Errorf("record that the old addresses of released local SIDs now drain: %w", err)
 	}
 	l.mu.Lock()
-	l.applyDrainsLocked(owner, to)
+	ended := l.applyDrainsLocked(owner, to)
 	l.mu.Unlock()
+	l.notifyEndedDrains(owner, ended, "")
 	return nil
 }
 
@@ -456,13 +458,37 @@ func (l *LocalSIDSet) settlements(owner bpf.OwnerTag, names map[string]bool) map
 }
 
 // applyDrainsLocked gives owner's drains in to their new state, once it is
-// written. Caller holds l.mu.
-func (l *LocalSIDSet) applyDrainsLocked(owner bpf.OwnerTag, to map[drainKey]drainState) {
+// written. It returns the decap VRFs of the drains DecapSID answered and no
+// longer does, for notifyEndedDrains. Caller holds l.mu.
+func (l *LocalSIDSet) applyDrainsLocked(owner bpf.OwnerTag, to map[drainKey]drainState) []string {
+	var ended []string
 	for i := range l.draining[owner] {
 		got := &l.draining[owner][i]
-		if next, ok := to[drainKey{got.Name, got.generation}]; ok {
-			got.drain = next
-			got.awaitingRedeclare = false
+		next, ok := to[drainKey{got.Name, got.generation}]
+		if !ok {
+			continue
+		}
+		if got.decapVRF != "" && !got.stranded && got.drain.phase.answers() && !next.phase.answers() {
+			ended = append(ended, got.decapVRF)
+		}
+		got.drain = next
+		got.awaitingRedeclare = false
+	}
+	return ended
+}
+
+// notifyEndedDrains runs the change hook for each VRF a drain stopped or
+// started answering in, except skip, whose hook the caller runs: the VRF is
+// resolved again with what DecapSID answers now. A hook that fails is run
+// again by the drain loop (retryRehooks). Caller does not hold l.mu.
+func (l *LocalSIDSet) notifyEndedDrains(owner bpf.OwnerTag, vrfs []string, skip string) {
+	slices.Sort(vrfs)
+	for _, vrf := range slices.Compact(vrfs) {
+		if vrf == skip {
+			continue
+		}
+		if err := l.changed(vrf, nil); err != nil {
+			l.setRehook(owner, vrf, true)
 		}
 	}
 }
@@ -533,6 +559,10 @@ func (l *LocalSIDSet) adoptRestoredDrain(owner bpf.OwnerTag, got AllocatedSID) e
 		d.auxIndex = auxIndex
 		d.stranded, d.recoverOwnerless, d.fromInventory = false, false, false
 	})
+	if got.drain.phase.answers() && got.decapVRF != "" {
+		// A held drain answers DecapSID again from here on.
+		l.notifyEndedDrains(owner, []string{got.decapVRF}, "")
+	}
 	return nil
 }
 
@@ -570,16 +600,23 @@ func (l *LocalSIDSet) removeDraining(owner bpf.OwnerTag, got AllocatedSID) error
 }
 
 func (l *LocalSIDSet) releaseDraining(owner bpf.OwnerTag) error {
-	return l.releaseDrainingIf(owner, nil)
+	return l.releaseDrainingIf(owner, nil, false)
 }
 
 // releaseDrainingIf removes every draining SID of owner while allow (when
-// non-nil) continues to return true.
-func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool) error {
+// non-nil) continues to return true. With keepLeft the ones an earlier run
+// left stay (ReleaseNotLeftIf).
+func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool, keepLeft bool) error {
 	var firstErr error
+	if keepLeft {
+		l.awaitLeftDrains(owner)
+	}
 	for _, got := range l.drainsOf(owner) {
 		if allow != nil && !allow() {
 			break
+		}
+		if keepLeft && got.leftByEarlierRun() {
+			continue
 		}
 		// A write that failed for an earlier drain stops the rest.
 		if err := l.catchUp(); err != nil {
@@ -590,6 +627,18 @@ func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool) e
 		}
 	}
 	return firstErr
+}
+
+// awaitLeftDrains makes owner's held drains an earlier run left wait for
+// their name's declaration again: without it expireRestored lets them drain.
+func (l *LocalSIDSet) awaitLeftDrains(owner bpf.OwnerTag) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.draining[owner] {
+		if got := &l.draining[owner][i]; got.drain.phase == drainHeld && got.leftByEarlierRun() {
+			got.awaitingRedeclare = true
+		}
+	}
 }
 
 // MarkRoutesReplayed records that owner's routes have been applied in this
@@ -747,8 +796,8 @@ func (l *LocalSIDSet) setRehook(owner bpf.OwnerTag, vrf string, pending bool) {
 	l.rehook[owner][vrf] = true
 }
 
-// retryRehooks runs again each change hook of owner's that failed to
-// advertise a held drain again, until it succeeds.
+// retryRehooks runs again each change hook of owner's that failed after a
+// held drain changed what DecapSID answers (rehook), until it succeeds.
 func (l *LocalSIDSet) retryRehooks(owner bpf.OwnerTag) error {
 	l.mu.Lock()
 	vrfs := make([]string, 0, len(l.rehook[owner]))
@@ -760,7 +809,7 @@ func (l *LocalSIDSet) retryRehooks(owner bpf.OwnerTag) error {
 	var errs []error
 	for _, vrf := range vrfs {
 		if err := l.changed(vrf, nil); err != nil {
-			errs = append(errs, fmt.Errorf("local sid: advertise again what a failed change hook withdrew in VRF %q: %w", vrf, err))
+			errs = append(errs, fmt.Errorf("local sid: resolve VRF %q again after a failed change hook: %w", vrf, err))
 			continue
 		}
 		l.setRehook(owner, vrf, false)

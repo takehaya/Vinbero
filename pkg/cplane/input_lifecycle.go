@@ -34,8 +34,10 @@ func (p *PluginOps) beginInputReplay() {
 	p.inputEpoch++
 	p.inputReady = false
 	p.inputReplaying = true
-	// A strict failure from here on is a failure of this replay.
+	// A strict failure from here on is a failure of this replay, and
+	// cleans up once more (failInputAs).
 	p.replayBeganLocked()
+	p.inputCleanedStrictly = false
 	// A failed cleanup must finish before a replay can authorize new writes.
 	// This replay cannot publish then: another is asked for, unless one is
 	// asked for already (the cleanup may have failed again after the
@@ -74,6 +76,7 @@ func (p *PluginOps) markInputReady() error {
 	}
 	p.inputReady = true
 	p.inputReplaying = false
+	p.inputCleanedStrictly = false
 	p.noteRecoveredLocked(time.Now())
 	return nil
 }
@@ -185,6 +188,12 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 		p.applyMu.Unlock()
 		return nil
 	}
+	// A strict cleanup since the replay began removed every output, and
+	// none was written since: this failure owes no cleanup. The later
+	// batches of a replay that failed, and the live events after it, fail
+	// again one by one; each would otherwise read both headend maps under
+	// the apply lock all plugins share.
+	cleaned := p.inputCleanedStrictly && !p.inputCleanupPending
 	p.inputCleanupStrict = p.inputCleanupStrict || strict
 	p.inputReady = false
 	p.inputReplaying = false
@@ -199,18 +208,25 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	case recoverAfterWait:
 		p.askRecoveryAfterStrictFailureLocked(reason, time.Now())
 	}
-	p.inputCleanupPending = true
+	if cleaned {
+		p.inputCleanupStrict = false
+	} else {
+		p.inputCleanupPending = true
+	}
 	p.inputEpoch++
 	p.open = map[uint64]*applyTxn{}
 	p.pending = nil
 	p.staged = nil
 	p.startGroupEpochLocked()
-	strict = p.inputCleanupStrict
+	strict = p.inputCleanupStrict || cleaned
 	p.mu.Unlock()
 	if strict {
 		p.groups.sources.inputFailedStrictly()
 	}
 	p.applyMu.Unlock()
+	if cleaned {
+		return nil
+	}
 	return p.cleanupInput()
 }
 
@@ -271,6 +287,9 @@ func (p *PluginOps) cleanupInputLocked() error {
 	removes := p.gen.removesOwnerState()
 	// A dead plugin's cleanup removes everything (cleanupDead).
 	strict := p.inputCleanupStrict || p.gen.fenced()
+	// What an earlier run left goes at the restart's bounds instead
+	// (groups_restored.go).
+	keepsLeft := !strict && p.keepsLeftLocked(time.Now())
 	p.mu.Unlock()
 	if !removes {
 		// Owed to the handover's end, or to the successor; not to the
@@ -288,14 +307,18 @@ func (p *PluginOps) cleanupInputLocked() error {
 		}
 	}
 	if p.services != nil {
-		if err := p.services.flush(p.owner); err != nil {
+		flush := p.services.flush
+		if keepsLeft {
+			flush = p.services.flushNotLeft
+		}
+		if err := flush(p.owner); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	p.compositionValid = false
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
-	strict, errs = p.pruneAndReleaseSIDsLocked(strict, errs)
+	strict, errs = p.pruneAndReleaseSIDsLocked(strict, keepsLeft, errs)
 	err := errors.Join(errs...)
 	p.mu.Lock()
 	// A strict loss that arrived while a sparing cleanup ran is still
@@ -304,6 +327,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	p.inputCleanupPending = err != nil || again
 	if err == nil && strict {
 		p.inputCleanupStrict = false
+		p.inputCleanedStrictly = true
 	}
 	p.mu.Unlock()
 	owed := err
@@ -311,6 +335,11 @@ func (p *PluginOps) cleanupInputLocked() error {
 		owed = errStrictCleanupOwed
 	}
 	p.groups.sources.noteCleanup(time.Now(), cleanupToken, owed)
+	if keepsLeft {
+		// What the cleanup gave back is removed at the bound by the
+		// sweeper, which may have found nothing left to wait for before.
+		p.groups.sources.wake()
+	}
 	return err
 }
 
@@ -318,11 +347,17 @@ func (p *PluginOps) cleanupInputLocked() error {
 // headend removal succeeds. If a sparing cleanup is promoted to strict while
 // pruning or while waiting on LocalSIDSet.opMu, ReleaseOwnerIf aborts without
 // removing SIDs and this immediately runs the strict headend prune before
-// releasing local SIDs. The caller holds applyMu.
-func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, errs []error) (bool, []error) {
-	errs = append(errs, p.pruneHeadendsExceptLocked(strict)...)
+// releasing local SIDs. keepsLeft is whether the sparing cleanup keeps what
+// an earlier run left; a promoted one removes the service entries it kept,
+// too. The caller holds applyMu.
+func (p *PluginOps) pruneAndReleaseSIDsLocked(strict, keepsLeft bool, errs []error) (bool, []error) {
+	errs = append(errs, p.pruneHeadendsExceptLocked(strict, keepsLeft)...)
 	if len(errs) == 0 && p.localSIDs != nil {
-		if err := p.localSIDs.ReleaseOwnerIf(p.owner, func() bool { return p.releasesSIDs(strict) }); err != nil {
+		release := p.localSIDs.ReleaseOwnerIf
+		if keepsLeft {
+			release = p.localSIDs.ReleaseNotLeftIf
+		}
+		if err := release(p.owner, func() bool { return p.releasesSIDs(strict) }); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -330,8 +365,13 @@ func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, errs []error) (bool, 
 		return strict, errs
 	}
 	// Promoted to strict while sparing cleanup ran or waited on LocalSIDSet.opMu:
-	// remove all remaining sourced headends first, then release local SIDs.
-	errs = append(errs, p.pruneHeadendsExceptLocked(true)...)
+	// remove all remaining headends first, then release local SIDs.
+	if keepsLeft && p.services != nil {
+		if err := p.services.flush(p.owner); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, p.pruneHeadendsExceptLocked(true, false)...)
 	if len(errs) == 0 && p.localSIDs != nil {
 		if err := p.localSIDs.ReleaseOwner(p.owner); err != nil {
 			errs = append(errs, err)
@@ -345,15 +385,19 @@ func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, errs []error) (bool, 
 var errStrictCleanupOwed = errors.New("a strict input loss arrived during the cleanup")
 
 // pruneHeadendsExceptLocked removes the owner's headends but those of the
-// groups naming a source, which a cleanup that is not strict keeps. The
+// groups naming a source, which a cleanup that is not strict keeps, and,
+// with keepsLeft, those an earlier run of the daemon left. The
 // groups it removes leave the store and the tracker whether or not the
 // prune succeeded: they are owed removal while the cleanup is pending,
 // and a full apply of the store must not write them back. The caller
 // holds applyMu.
-func (p *PluginOps) pruneHeadendsExceptLocked(strict bool) []error {
-	keep := p.groups.sourced()
-	if strict {
-		keep = nil
+func (p *PluginOps) pruneHeadendsExceptLocked(strict, keepsLeft bool) []error {
+	var keep map[string]bool
+	if !strict {
+		if keepsLeft {
+			p.groups.giveBackLeft()
+		}
+		keep = p.groups.sparedByCleanup(keepsLeft)
 	}
 	var errs []error
 	if len(keep) == 0 {
