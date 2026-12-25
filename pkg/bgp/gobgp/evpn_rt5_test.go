@@ -206,6 +206,7 @@ func TestEncodeEVPNIPPrefix_RejectsInvalidInputs(t *testing.T) {
 		}},
 		{"bad prefix", func(r *bgp.EVPNRoute) { r.Prefix = "not-a-cidr" }},
 		{"IPv4-mapped prefix", func(r *bgp.EVPNRoute) { r.Prefix = "::ffff:10.0.0.0/120" }},
+		{"IPv4-mapped prefix that masks to ::/0", func(r *bgp.EVPNRoute) { r.Prefix = "::ffff:10.0.0.1/0" }},
 		{"IPv4 next hop", func(r *bgp.EVPNRoute) { r.NextHop = "192.0.2.1" }},
 		{"loopback SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "::1" }},
 		{"link-local SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "fe80::1" }},
@@ -438,5 +439,18 @@ func TestPathToRouteEvent_RT5WithESIAndGWIsAWithdraw(t *testing.T) {
 				t.Errorf("route key = {%s %s}, want {65000:1 10.30.0.0/24}", ev.EVPN.RD, ev.EVPN.Prefix)
 			}
 		})
+	}
+}
+
+// A withdraw key under a mapped prefix is refused rather than masked:
+// ::ffff:10.0.0.1/0 would otherwise take back a real ::/0.
+func TestEVPNIPPrefixKey_RefusesMappedPrefix(t *testing.T) {
+	for _, pfx := range []string{"::ffff:10.0.0.1/0", "::ffff:10.0.0.0/120"} {
+		if rk, err := evpnIPPrefixKey("65000:100", 0, pfx); err == nil {
+			t.Errorf("evpnIPPrefixKey(%s) = %+v, want an error", pfx, rk)
+		}
+	}
+	if _, err := evpnIPPrefixKey("65000:100", 0, "::/0"); err != nil {
+		t.Errorf("evpnIPPrefixKey(::/0): %v", err)
 	}
 }

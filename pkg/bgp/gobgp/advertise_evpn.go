@@ -730,6 +730,11 @@ func evpnIPPrefixKey(rdStr string, etag uint32, prefixStr string) (bgp.RouteKey,
 	if err != nil {
 		return bgp.RouteKey{}, fmt.Errorf("parse prefix %q: %w", prefixStr, err)
 	}
+	if pfx.Addr().Is4In6() {
+		// No RT5 is advertised under a mapped prefix, and masking one may
+		// name a real route (::ffff:10.0.0.1/0 is ::/0).
+		return bgp.RouteKey{}, fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; give the IPv4 prefix", prefixStr)
+	}
 	pfx = pfx.Masked()
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
