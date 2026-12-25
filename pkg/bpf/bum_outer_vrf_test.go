@@ -382,3 +382,31 @@ func TestTCBumCopyRequestOnlyOnTheCopyDevice(t *testing.T) {
 		t.Errorf("the copy left with cb[0] %#x, want 0", out.Cb[0])
 	}
 }
+
+// A tc-mode BUM copy that tc drops on the copy device is counted in
+// BUM_TC_COPY_DROP: a slot that does not fit the key, and a slot with no
+// peer.
+func TestTCBumCopyDropIsCounted(t *testing.T) {
+	e := newBumOuterEnv(t)
+	e.setVrf(t, 1)
+	must(t, "name the copy device", e.h.mapOps.SetTCBumCopyDevice(e.up))
+	before := readStatPackets(t, e.h)["BUM_TC_COPY_DROP"]
+	for _, slot := range []uint32{1 << 16, 3} {
+		pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1"), net.ParseIP("10.97.0.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := skBuffCtx{Ifindex: e.up, Cb: [5]uint32{tcCopyMarker, uint32(bumTestBD), slot, bumOuterBDVlan, e.tenant}}
+		opts := ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 1600), Context: ctx, ContextOut: &skBuffCtx{}, Repeat: 1}
+		ret, err := e.h.objs.VinberoTcIngress.Run(&opts)
+		if err != nil {
+			t.Fatalf("tc test run: %v", err)
+		}
+		if ret != uint32(TC_ACT_SHOT) {
+			t.Errorf("slot %#x: tc returned %d, want TC_ACT_SHOT", slot, ret)
+		}
+	}
+	if got := readStatPackets(t, e.h)["BUM_TC_COPY_DROP"] - before; got != 2 {
+		t.Errorf("BUM_TC_COPY_DROP rose by %d, want 2", got)
+	}
+}

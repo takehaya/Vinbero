@@ -124,8 +124,10 @@ int vinbero_tc_ingress(struct __sk_buff *skb)
     if (tc_cb_is_copy(skb)) {
         __u32 bd_id = skb->cb[1];
         __u32 index = skb->cb[2];
-        if (bd_id == 0 || bd_id > 0xffff || index >= MAX_BUM_NEXTHOPS)
+        if (bd_id == 0 || bd_id > 0xffff || index >= MAX_BUM_NEXTHOPS) {
+            STATS_INC(STATS_BUM_TC_COPY_DROP, skb->len);
             return TC_ACT_SHOT;
+        }
         struct bd_peer_key pk = { .bd_id = (__u16)bd_id, .index = (__u16)index };
         struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
         if (pe && pe->mode == SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)

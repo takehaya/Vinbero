@@ -70,6 +70,9 @@ enum stats_counter {
     STATS_SLOT_EMPTY_DROP    = 49,  // dropped: the SID's or headend entry's slot has no program, and the kernel would forward the packet as it is
     STATS_SEGMENTS_LEFT_DROP = 50,  // dropped: Segments Left != 0 at a SID that ends the segment list (decap, cross-connect)
     STATS_L2_NO_FLOOD_DROP   = 51,  // dropped: End.DT2/DT2M flood in a BD with neither a bridge nor an xdp-mode port map
+    // tc-mode BUM copies that are lost (l2vpn/tc_bum.h)
+    STATS_BUM_TC_COPY_DROP   = 52,  // tc: a copy dropped: no such peer, too many tags, no room for the headers, or no route or neighbour for the outer header
+    STATS_BUM_TC_CLONE_FAIL  = 53,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
     STATS_MAX,
 };
 
