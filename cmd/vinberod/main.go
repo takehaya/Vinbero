@@ -1057,7 +1057,8 @@ func startBGPRuntime(
 	// drained in-flight route callbacks (LIFO).
 	cleanups = append(cleanups, bc.applier.Close)
 
-	// Writes a unicast route again when the kernel dropped it. Started
+	// Writes a unicast route again when the kernel dropped it, and keeps the
+	// copy of the main table a unicast next hop is resolved over. Started
 	// unconditionally whenever BGP is enabled so peers added or updated
 	// dynamically via BgpPeerService with ipv6_unicast are covered too, before
 	// any route arrives, and stopped before CleanupFIB above.
