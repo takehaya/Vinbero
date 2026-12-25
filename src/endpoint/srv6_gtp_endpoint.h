@@ -158,7 +158,8 @@ static __always_inline int gtp6d_restore_outer_headers(
 //    and spends a hop of the Hop Limit
 // 4. Encodes Args.Mob.Session into the last SID (SRH[0]), and into the new
 //    DA when that is the last SID
-// 5. FIB lookup + redirect. Like the other endpoints that forward the packet
+// 5. Run the next SID when it is one of this node (endpoint_local_redispatch),
+//    otherwise FIB lookup + redirect. Like the other endpoints that forward the packet
 //    they received, a redirect pops the ingress VLAN tags and XDP_PASS keeps
 //    them for the VLAN device the frame arrived on.
 //
@@ -263,7 +264,15 @@ static __always_inline int process_end_m_gtp6_d(
                          gtp_info.teid, gtp_info.qfi, gtp_info.rqi) != 0)
         return XDP_DROP;
 
+    // The next segment can be a SID of this node (an SRGW that is also the
+    // PE, [End.M.GTP6.D, End.DT4]): run it.
+    int local_action;
+    if (endpoint_local_redispatch(ctx, l3_offset, &local_action))
+        return local_action;
+
     // FIB lookup and redirect
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
     struct ethhdr *new_eth = data;
     if ((void *)(new_eth + 1) > data_end)
         return XDP_DROP;
