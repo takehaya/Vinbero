@@ -62,6 +62,21 @@ instructions (the check goes by distance in the object file, not by path). Make
 such a function `__always_inline`, or keep the `bpf_tail_call` in the
 entry (`docs/design/en/plugin-sdk.md`).
 
+When an `endpoint` plugin hands a packet to a built-in slot of
+`sid_endpoint_progs`, the built-in ignores the plugin SID's own
+`sid_aux_entry`, so behaviors that require their own aux (`End.X`, `End.DX2`,
+`End.DX2V`, `End.DT2`, `End.DT2M`, `End.B6*`, `End.M.GTP*`, service proxies,
+uSID and `REPLACE-CSID`) drop the packet. Built-in L3 decapsulation
+(`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4`, `End.DX6`) reads the
+decapsulation VRF only from `plugin_endt_vrf_map`, which only a control-plane
+plugin allocating a local SID with `decap_vrf` populates; without that grant
+(including every SID created with `vinbero sid create`), the packet is
+dropped. Built-in `End`, `End.AN` and `End.T` advance the segment list when
+`Segments Left > 0`; at the end of the segment list with the `USD` flavor,
+they require the same VRF grant without an SRH (reduced encap), while with an
+SRH (`Segments Left == 0`) they decapsulate an IPv4 or IPv6 payload into the
+table of the ingress interface without a VRF grant.
+
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns
 through `tailcall_epilogue`:

@@ -122,6 +122,12 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 組み込みの endpoint (`sid_endpoint_progs` の組み込み slot) は、`tailcall_ctx.vrf_id` が 0 でなければ処理せずに drop します。local SID は global VRF の入口にだけ使えるためです。
 
+`endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は `tctx->sid_entry` (`action` は plugin 範囲の `32..63`) に対して動き、plugin の SID の `sid_aux_entry` は読みません。
+
+- 固有の aux を要する組み込み behavior (`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.B6`、`End.B6.Encaps`、`End.M.GTP6.D`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS`) は aux が `NULL` になるためパケットを drop します。
+- 組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`、SRH の有無を問わない) は、decapsulation 先の VRF を `plugin_endt_vrf_map[sid_entry.aux_index]` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った SID も含めて入口の table には戻さず drop します。
+- 組み込みの `End`、`End.AN`、`End.T` は `Segments Left > 0` のとき segment list を進めます。`USD` flavor の plugin SID で segment list の終端に達したときは、SRH 無し (reduced encap) では `plugin_endt_vrf_map` の VRF grant が無ければ drop しますが、SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。
+
 種類をまたぐ tail call を拒否するのは、`struct tailcall_ctx` の union を endpoint と headend の program が別の型として読むためです。endpoint の plugin から H.Encaps に渡すと、SID の flavor が segment 数として読まれ、segment は同じ CPU が直前に処理した別のパケットのものになります。組み込みの program の側でも `dispatch_type` を確かめ、種類の合わない context なら drop します。headend の 3 つの PROG_ARRAY の間では tail call できますが、渡す先の program が読む形のパケットであることは plugin が確かめてください。たとえば `headend_l2` の slot では `l3_offset` が 0 なので、VLAN タグの付いたフレームを `headend_v4_progs` の H.Encaps に渡すと、IPv4 ヘッダを誤った位置から読みます。
 
 `VINBERO_PLUGIN` を使う場合は `return XDP_DROP;` のように素の return で OK — ラッパーが必ず `tailcall_epilogue` を通します。`TAILCALL_PARSE_SRH` など直書きしたい高度なケースでは `SEC("xdp") int name(...)` を自分で書き、手動で `tailcall_epilogue` を呼んでください。
@@ -135,7 +141,10 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 プログラムは `SEC("xdp")` でなければなりません。型を示さない section 名 (`SEC("plugin")` など) の program は、XDP として検査し load します。cilium/ebpf は section 名を前方一致で型に結び付けるので、`SEC("tc_acl")` や `SEC("socket_filter")` のように別の型の名前で始まる section はその型になり、拒否します。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言する map の型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) と、作られるだけで XDP の program からは使えない `STACK_TRACE` に限ります。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは、使っていなくても拒否します。map-in-map の内側の map も同じです。
 
-`tailcall_epilogue` を通らない return の検査は簡易なものです。entry の関数の exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかどうかだけを、命令の並び順で見ます。別の経路の呼び出しの近くにある素の return や、`bpf_tail_call` が失敗した後の素の return は通ってしまい、その経路のパケットは統計に数えられません。逆に、`tailcall_epilogue` を呼ぶ `__noinline` の関数を通して return する entry (`return finish(ctx, action);`) は、どの経路も epilogue を通るとしても、その exit の手前 64 命令以内にほかの経路の `tailcall_epilogue` か `bpf_tail_call` の呼び出しがなければ拒否します。検査は entry の関数の中の呼び出ししか見ないためです。そのような関数は `__always_inline` にするか、`tailcall_epilogue` を呼ばずに action を返す関数にして、entry で `return tailcall_epilogue(ctx, finish(ctx, action));` と書いてください。`finish` の中でも epilogue を呼ぶと、1 つのパケットを 2 回数えます。確実に数えるには `VINBERO_PLUGIN` を使ってください。
+確実に統計を数えるには `VINBERO_PLUGIN` を使ってください。`tailcall_epilogue` を通らない return の静的検査は、entry 関数の各 exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかだけを命令の並び順で見ます。
+
+- 数えずに通る例: 別の経路の呼び出しから 64 命令以内にある素の return や、`bpf_tail_call` が失敗した後の素の return は検査を通り、その経路のパケットは統計に入りません。
+- epilogue を通るのに拒否される例: `tailcall_epilogue` を呼ぶ `__noinline` の関数で return する entry (`return finish(ctx, action);`) は、entry 関数の中の呼び出ししか見ないため、64 命令以内に別経路の呼び出しが無ければ拒否されます。`finish` を `__always_inline` にするか、`finish` では epilogue を呼ばずに action だけ返して entry で `return tailcall_epilogue(ctx, finish(ctx, action));` と書いてください。両方で epilogue を呼ぶと 1 パケットを 2 回数えます。
 
 CLI で事前チェック可能:
 
