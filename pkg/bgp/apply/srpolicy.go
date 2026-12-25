@@ -138,6 +138,10 @@ type policyState struct {
 	// installed is the packed transport SID list last written to sr_policy_map,
 	// or nil when no map entry exists. Used to skip redundant writes.
 	installed []netip.Addr
+	// installedFrom is the candidate whose transport installed holds. A write
+	// that failed leaves the earlier candidate's transport in the map, and
+	// list reports that candidate as the active one, not the one waiting.
+	installedFrom candidateID
 	// probeTransport is the packed transport prefix for liveness probes
 	// (built from the active candidate's uncompressed segments[:len-1] so
 	// REPLACE-C-SID containers are never sliced mid-container). nil when no
@@ -195,12 +199,28 @@ type srPolicyTable struct {
 	// the liveness prober's registrations embed the transport itself, so the
 	// applier uses this hook to re-register the affected groups.
 	onTransportChange func(policyKey)
+	// failed holds the keys whose sr_policy_map entry does not match the
+	// table because a write or a removal failed (a full map, for one).
+	// retryFailed makes them again from the tracked pass.
+	failed map[policyKey]struct{}
+	// onWriteFailed, when set, is invoked -- outside the table lock -- after
+	// a write or a removal for a key failed outside retryFailed, so the
+	// applier asks for a tracked pass.
+	onWriteFailed func()
+	// freed records that an sr_policy_map entry was removed since the
+	// last look; onRoomFreed, when set, is invoked -- outside the table
+	// lock -- when that happened outside retryFailed while a key waits for
+	// a write or a removal that failed, so the applier asks for a tracked
+	// pass at once (the write may have failed for want of that room).
+	freed       bool
+	onRoomFreed func()
 }
 
 func newSRPolicyTable(mapOps policyMapOps, logger *zap.Logger) *srPolicyTable {
 	t := &srPolicyTable{
 		mapOps: mapOps,
 		byKey:  make(map[policyKey]*policyState),
+		failed: make(map[policyKey]struct{}),
 		logger: logger.Named("srpolicy"),
 	}
 	// Start the id space above anything the pinned data plane still refers
@@ -258,13 +278,19 @@ func (t *srPolicyTable) ref(color uint32, endpoint netip.Addr) uint32 {
 func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) {
 	key := policyKey{color: color, endpoint: endpoint}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	st := t.byKey[key]
 	if st == nil || st.refs == 0 {
+		t.mu.Unlock()
 		return
 	}
 	st.refs--
+	was := t.failedLocked(key)
 	t.gc(key, st)
+	failed := !was && t.failedLocked(key)
+	freed := t.takeRoomFreedLocked()
+	t.mu.Unlock()
+	t.notifyWriteFailed(failed)
+	t.notifyRoomFreed(freed)
 }
 
 // idOf returns the policy_id already reserved for {color, endpoint}, or 0
@@ -286,9 +312,14 @@ func (t *srPolicyTable) idOf(color uint32, endpoint netip.Addr) uint32 {
 func (t *srPolicyTable) apply(p bgp.SRPolicy, src bgp.PathSource, withdraw bool) {
 	key := policyKey{color: p.Color, endpoint: p.Endpoint}
 	t.mu.Lock()
+	was := t.failedLocked(key)
 	changed := t.applyLocked(p, src, withdraw)
+	failed := !was && t.failedLocked(key)
+	freed := t.takeRoomFreedLocked()
 	t.mu.Unlock()
 	t.notifyTransportChange(changed, key)
+	t.notifyWriteFailed(failed)
+	t.notifyRoomFreed(freed)
 }
 
 // applyLocked is apply with t.mu already held, so a caller that must decide and
@@ -336,6 +367,86 @@ func (t *srPolicyTable) notifyTransportChange(changed bool, key policyKey) {
 	}
 }
 
+// failedLocked reports whether the map entry of key still waits for a write
+// or a removal that failed. Caller holds t.mu.
+func (t *srPolicyTable) failedLocked(key policyKey) bool {
+	_, ok := t.failed[key]
+	return ok
+}
+
+// notifyWriteFailed fires the write-failed hook. Callers pass true only when
+// a key went from matching the map to failing: a key already failing has a
+// retry asked for. Must be called without t.mu held.
+func (t *srPolicyTable) notifyWriteFailed(failed bool) {
+	if failed && t.onWriteFailed != nil {
+		t.onWriteFailed()
+	}
+}
+
+// takeRoomFreedLocked reports whether an entry was removed since the last
+// look while some key waits for a failed write or removal, and clears the
+// record. Caller holds t.mu.
+func (t *srPolicyTable) takeRoomFreedLocked() bool {
+	freed := t.freed && len(t.failed) > 0
+	t.freed = false
+	return freed
+}
+
+// notifyRoomFreed fires the room-freed hook. Must be called without t.mu
+// held.
+func (t *srPolicyTable) notifyRoomFreed(freed bool) {
+	if freed && t.onRoomFreed != nil {
+		t.onRoomFreed()
+	}
+}
+
+// retryFailed writes or removes again the map entries whose write or removal
+// failed, and reports how many still fail. It visits only those keys, so its
+// cost does not grow with the number of policies.
+func (t *srPolicyTable) retryFailed() int {
+	t.mu.Lock()
+	var changed []policyKey
+	for _, key := range t.failedRemovalsFirstLocked() {
+		st := t.byKey[key]
+		if t.reconcile(key, st) {
+			changed = append(changed, key)
+		}
+		// A policy reaped by the removal that failed goes now.
+		t.gc(key, st)
+	}
+	n := len(t.failed)
+	// What this pass removed came before its writes and served them; a
+	// write still failing is in n, which asks for the next pass.
+	t.freed = false
+	t.mu.Unlock()
+	for _, key := range changed {
+		t.notifyTransportChange(true, key)
+	}
+	return n
+}
+
+// failedRemovalsFirstLocked returns the keys of t.failed whose state is
+// still there, those that wait for a removal (no usable candidate) before
+// those that wait for a write, so that the room the removals free serves the
+// writes of the same pass. It drops the keys whose state is gone. Caller
+// holds t.mu.
+func (t *srPolicyTable) failedRemovalsFirstLocked() []policyKey {
+	var removals, writes []policyKey
+	for key := range t.failed {
+		st := t.byKey[key]
+		if st == nil {
+			delete(t.failed, key)
+			continue
+		}
+		if _, _, ok := bestCandidate(st.candidates); ok {
+			writes = append(writes, key)
+		} else {
+			removals = append(removals, key)
+		}
+	}
+	return append(removals, writes...)
+}
+
 // ErrSRPolicyLimitReached is returned by applyLocalCapped when a NEW local SR
 // Policy would exceed the configured cap.
 var ErrSRPolicyLimitReached = errors.New("local SR Policy limit reached")
@@ -358,9 +469,17 @@ func (t *srPolicyTable) applyLocalCapped(p bgp.SRPolicy, max uint32) error {
 			return ErrSRPolicyLimitReached
 		}
 	}
+	key := policyKey{color: p.Color, endpoint: p.Endpoint}
+	was := t.failedLocked(key)
 	changed := t.applyLocked(p, bgp.PathSource{}, false)
+	failed := !was && t.failedLocked(key)
+	freed := t.takeRoomFreedLocked()
 	t.mu.Unlock()
-	t.notifyTransportChange(changed, policyKey{color: p.Color, endpoint: p.Endpoint})
+	t.notifyTransportChange(changed, key)
+	// The policy is recorded either way: a write the map refused is made by
+	// the tracked pass, and SrPolicyList shows it inactive until then.
+	t.notifyWriteFailed(failed)
+	t.notifyRoomFreed(freed)
 	return nil
 }
 
@@ -432,14 +551,19 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 			t.logger.Error("gc: delete sr_policy_map entry",
 				zap.Uint32("policy_id", st.id), zap.Error(err))
 			// Keep the state (and its id) so the stale map entry is never
-			// orphaned under a reused id. A later candidate withdraw or
-			// ReconcileTracked sweep retries the delete.
+			// orphaned under a reused id. The tracked pass (retryFailed),
+			// or the graceful restart sweep for a retained id, retries.
+			if st.installed != nil {
+				t.failed[key] = struct{}{}
+			}
 			return
 		}
 		st.installed = nil
 		st.probeTransport = nil
 		delete(t.retainedMapIDs, st.id)
+		t.freed = true
 	}
+	delete(t.failed, key)
 	delete(t.byKey, key)
 	if st.id != 0 {
 		t.freeIDs = append(t.freeIDs, st.id)
@@ -453,6 +577,11 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 // t.mu and owes a notifyTransportChange after releasing it when the result is
 // true.
 func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
+	if st.id == 0 {
+		// The id space ran out (allocID logged it): the key never steers,
+		// and policy_id 0 is not a map key, so there is nothing to write.
+		return false
+	}
 	best, packed, ok := bestCandidate(st.candidates)
 	if !ok {
 		// No usable candidate: drop the map entry so referencing routes
@@ -461,13 +590,18 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 			if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
 				t.logger.Error("delete sr_policy_map entry",
 					zap.Uint32("policy_id", st.id), zap.Error(err))
+				// The old transport stays in the map; retryFailed removes it.
+				t.failed[key] = struct{}{}
 				return false
 			}
 			st.installed = nil
 			st.probeTransport = nil
 			delete(t.retainedMapIDs, st.id)
+			delete(t.failed, key)
+			t.freed = true
 			return true
 		}
+		delete(t.failed, key)
 		if st.probeTransport != nil {
 			st.probeTransport = nil
 			return true
@@ -480,8 +614,14 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 			zap.Uint32("policy_id", st.id), zap.Error(perr))
 		probeTr = nil
 	}
+	bestID := candidateID{origin: best.Origin, distinguisher: best.Distinguisher}
 	installedChanged := !slices.Equal(st.installed, packed)
 	probeChanged := !slices.Equal(st.probeTransport, probeTr)
+	if !installedChanged {
+		// Another candidate with the same transport needs no write.
+		st.installedFrom = bestID
+		delete(t.failed, key)
+	}
 	if !installedChanged && !probeChanged {
 		return false // active path and probe transport unchanged; skip redundant work
 	}
@@ -489,12 +629,18 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		if err := t.mapOps.UpsertSRPolicy(st.id, packed); err != nil {
 			t.logger.Error("upsert sr_policy_map entry",
 				zap.Uint32("policy_id", st.id), zap.Error(err))
+			// The map keeps what it held (the earlier transport, or no
+			// entry, so the routes go to their service SID); retryFailed
+			// writes it again.
+			t.failed[key] = struct{}{}
 			return false
 		}
 		// Clone so `installed` does not alias the packed slice: the
 		// diff-skip above must compare against a stable snapshot.
 		st.installed = slices.Clone(packed)
+		st.installedFrom = bestID
 		delete(t.retainedMapIDs, st.id)
+		delete(t.failed, key)
 		t.logger.Info("SR Policy active path installed",
 			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
 			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed)))
@@ -656,7 +802,9 @@ type SRPolicySnapshot struct {
 
 // CandidateSnapshot is one candidate path within an SRPolicySnapshot. One
 // that several peers announce appears once, as the path selected for it.
-// Active marks the path currently installed in the data plane.
+// Active marks the path whose transport is written in sr_policy_map: none
+// while the write of the selected path waits for a retry and the map holds
+// no entry, the earlier path while the map still holds its transport.
 type CandidateSnapshot struct {
 	Origin        bgp.Origin
 	Distinguisher uint32
@@ -667,15 +815,15 @@ type CandidateSnapshot struct {
 	LLGRStale     bool
 }
 
-// list returns a snapshot of every known policy, marking the active
-// candidate per key.
+// list returns a snapshot of every known policy, marking the candidate whose
+// transport is written in sr_policy_map per key.
 func (t *srPolicyTable) list() []SRPolicySnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	out := make([]SRPolicySnapshot, 0, len(t.byKey))
 	for key, st := range t.byKey {
-		best, _, hasBest := bestCandidate(st.candidates)
 		snap := SRPolicySnapshot{Color: key.color, Endpoint: key.endpoint, PolicyID: st.id}
+		active, hasActive := st.written()
 		for cid, paths := range st.candidates {
 			cp := paths.selected()
 			snap.Candidates = append(snap.Candidates, CandidateSnapshot{
@@ -684,13 +832,44 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 				Preference:    cp.Preference,
 				SegmentList:   slices.Clone(cp.SegmentList),
 				SegmentMeta:   slices.Clone(cp.SegmentMeta),
-				Active:        hasBest && cid.origin == best.Origin && cid.distinguisher == best.Distinguisher,
+				Active:        hasActive && cid == active,
 				LLGRStale:     cp.LLGRStale,
 			})
 		}
 		out = append(out, snap)
 	}
 	return out
+}
+
+// written returns the candidate whose transport sr_policy_map holds: the
+// one written, while its path still packs to that transport, or else the
+// first by betterCandidate among those whose path does (another candidate
+// with the same transport, when the write that would replace it failed).
+// ok is false when the map holds no entry or no candidate's transport.
+func (st *policyState) written() (candidateID, bool) {
+	if st.installed == nil {
+		return candidateID{}, false
+	}
+	holds := func(paths candidatePaths) (bgp.CandidatePath, bool) {
+		cp := paths.selected()
+		packed, err := packCandidateTransport(cp)
+		return cp, err == nil && slices.Equal(packed, st.installed)
+	}
+	if paths, ok := st.candidates[st.installedFrom]; ok {
+		if _, match := holds(paths); match {
+			return st.installedFrom, true
+		}
+	}
+	var best bgp.CandidatePath
+	var bestID candidateID
+	found := false
+	for cid, paths := range st.candidates {
+		cp, match := holds(paths)
+		if match && (!found || betterCandidate(cp, best)) {
+			best, bestID, found = cp, cid, true
+		}
+	}
+	return bestID, found
 }
 
 // hasLocalCandidate reports whether key has an operator-defined (local)

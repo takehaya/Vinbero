@@ -265,6 +265,9 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 
 	if vpnClear {
 		srRemoved, srFailed, srErrs := a.srPolicy.sweepRetained()
+		// The earlier run's entries share sr_policy_map with this run's:
+		// a policy whose write did not fit beside them fits now.
+		a.srPolicy.notifyRoomFreedIfWaiting()
 		out.SRPolicies += srRemoved
 		out.Failed += srFailed
 		errs = append(errs, srErrs...)

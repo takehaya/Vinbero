@@ -117,7 +117,7 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 
 受け取り直し、locator の登録、受信経路の処理で data plane への書き込みや撤去に失敗した場合は、同じ goroutine が再試行します (unicast の kernel の経路は、別の goroutine が再試行します)。再試行の中身は、失敗に必要なものだけです。
 
-- applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。graceful restart の掃除で消せなかった前回の VPN の trigger と ECMP group の撤去も、ここでやり直します。
+- applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment、sr_policy_map の SR Policy の entry) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。graceful restart の掃除で消せなかった前回の VPN の trigger と ECMP group の撤去も、ここでやり直します。
 - IPv6 unicast の prefix は、kernel への書き込みか撤去に失敗すると書き直し待ちになり、unicast の kernel の経路だけを書き直す処理で書き直します。kernel にまだ経路が無い prefix の最初の書き込みも、claim していた plugin が経路を手放した後の書き込みも同じです。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちは、書き込みか撤去が成功するまで続きます。
   - 経路を書き込めない間も、kernel に前の経路があれば消しません。gobgp は変わらない経路を送り直さないので、消すと、広告されている prefix の経路が無いままになりえます。graceful restart で前回の起動が残した経路も、受け直した prefix のものは書き込めるまで残します。
   - 再試行の回数、間隔、止まった後の 5 分は、ほかの family と別に数えます。next hop に届かない経路は peer が広告している限り失敗し続けうるので、一緒に数えると、L3VPN、MUP、EVPN の再試行まで止まったままになるためです。binding の変更や locator の登録では、unicast の経路を書き直しません。
@@ -277,6 +277,8 @@ flowchart LR
 経路と SR Policy の到着順は問いません。経路が先なら policy_id を予約し、その時点ではテーブルが空なので転送は service SID へ fallback します。後から SR Policy が来れば同じ policy_id に transport が入り、経路を書き換えずに steering が始まります。逆順でも同じ番号に収束します。
 
 policy_id は、それを指す経路の数で参照を数えます。経路も candidate も無くなった {color, endpoint} は table から外し、空いた番号は free list (slice) に戻して次の {color, endpoint} で再利用します。
+
+sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR Policy は table に残り、経路は map にあるものを使い続けます。前の transport か、entry が無ければ service SID への直行です。撤去に失敗したときも、同じように古い transport が残ります。applier は、前述の追跡している状態の再試行の中で entry を書き直し、または撤去し直します。policy の再広告は要りません。書き込みを待つ SR Policy がある間に、ほかの SR Policy の entry の撤去や、graceful restart の掃除による前回の entry の撤去で空きができたときは、ECMP group のときと同じく、再試行が止まった後の 5 分の間でもすぐにその再試行を行います。書き込みを拒まれた local の SR Policy でも `SrPolicyCreate` は成功します。`SrPolicyList` (`vinbero sr-policy list`) は、transport が sr_policy_map に入っている candidate だけを active と表示します。最初の書き込みを拒まれた policy には active な candidate がなく、新しく選んだ candidate の書き込みを拒まれている間は、map に transport が残っている candidate が active のままです。graceful restart では、前回の起動がその policy の policy_id に残した transport を、前回のほかの entry と同じく掃除まで残します。この起動が書いたものではないので、その間 active と表示する candidate はありません。掃除がそれを消した後は、書き込みが通るまで、経路は probe と同じく service SID へ直行します。
 
 ### 転送時の合成
 

@@ -234,14 +234,15 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 	}
 	clear(t.retainedIDs)
 
-	stateByID := make(map[uint32]*policyState, len(t.byKey))
-	for _, st := range t.byKey {
+	keyByID := make(map[uint32]policyKey, len(t.byKey))
+	for k, st := range t.byKey {
 		if st.id != 0 {
-			stateByID[st.id] = st
+			keyByID[st.id] = k
 		}
 	}
 	for id := range t.retainedMapIDs {
-		if st := stateByID[id]; st != nil && st.installed != nil {
+		k, adopted := keyByID[id]
+		if adopted && t.byKey[k].installed != nil {
 			delete(t.retainedMapIDs, id)
 			continue
 		}
@@ -253,6 +254,7 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 			continue
 		}
 		delete(t.retainedMapIDs, id)
+		t.freed = true
 		removed++
 	}
 
@@ -269,6 +271,16 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 	t.mu.Unlock()
 	p.trigger()
 	return removed, failed, errs
+}
+
+// notifyRoomFreedIfWaiting fires the room-freed hook when an entry was
+// removed outside the tracked pass (by SweepRetained) while a key waits for a
+// write or a removal that failed. Must be called without t.mu held.
+func (t *srPolicyTable) notifyRoomFreedIfWaiting() {
+	t.mu.Lock()
+	freed := t.takeRoomFreedLocked()
+	t.mu.Unlock()
+	t.notifyRoomFreed(freed)
 }
 
 func (t *srPolicyTable) hasPendingSweep() bool {
